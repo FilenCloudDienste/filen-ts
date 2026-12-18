@@ -319,14 +319,19 @@ describe("PdfViewer", () => {
 
 	it("turns the pages from the Rotate group", async () => {
 		await mount()
+		// The page in view renders again at each turn (a fit reads page 1 unscaled meanwhile); a page far from the view
+		// holds no view to render.
+		await show(1)
+		pages.get(1)?.getViewport.mockClear()
 		fireEvent.click(screen.getByRole("button", { name: "Rotate clockwise" }))
 
 		await waitFor(() => {
-			expect(pages.get(1)?.getViewport).toHaveBeenLastCalledWith({ scale: 1.5, rotation: 90 })
+			expect(pages.get(1)?.getViewport).toHaveBeenCalledWith({ scale: 1.5, rotation: 90 })
 		})
+		pages.get(1)?.getViewport.mockClear()
 		fireEvent.click(screen.getByRole("button", { name: "Rotate counterclockwise" }))
 		await waitFor(() => {
-			expect(pages.get(1)?.getViewport).toHaveBeenLastCalledWith({ scale: 1.5, rotation: 0 })
+			expect(pages.get(1)?.getViewport).toHaveBeenCalledWith({ scale: 1.5, rotation: 0 })
 		})
 	})
 
@@ -440,13 +445,16 @@ describe("PdfViewer", () => {
 		expect(fireEvent.keyDown(scroller, { key: "0", code: "Digit0", ctrlKey: true })).toBe(false)
 		expect(await within(row).findByRole("button", { name: "Zoom level, 100%" })).toBeTruthy()
 
+		await show(1)
+		pages.get(1)?.getViewport.mockClear()
 		expect(fireEvent.keyDown(scroller, { key: "]", code: "BracketRight", ctrlKey: true })).toBe(false)
 		await waitFor(() => {
-			expect(pages.get(1)?.getViewport).toHaveBeenLastCalledWith({ scale: 1.5, rotation: 90 })
+			expect(pages.get(1)?.getViewport).toHaveBeenCalledWith({ scale: 1.5, rotation: 90 })
 		})
+		pages.get(1)?.getViewport.mockClear()
 		expect(fireEvent.keyDown(scroller, { key: "[", code: "BracketLeft", ctrlKey: true })).toBe(false)
 		await waitFor(() => {
-			expect(pages.get(1)?.getViewport).toHaveBeenLastCalledWith({ scale: 1.5, rotation: 0 })
+			expect(pages.get(1)?.getViewport).toHaveBeenCalledWith({ scale: 1.5, rotation: 0 })
 		})
 
 		expect(fireEvent.keyDown(scroller, { key: "\\", code: "Backslash", ctrlKey: true })).toBe(false)

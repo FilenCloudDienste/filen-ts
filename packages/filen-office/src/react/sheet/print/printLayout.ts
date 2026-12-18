@@ -202,6 +202,21 @@ export interface OverPlacement {
 	readonly clip: SheetBox
 }
 
+function boxMeets(box: SheetBox, left: number, top: number, right: number, bottom: number): boolean {
+	return box.x < right && box.x + box.width > left && box.y < bottom && box.y + box.height > top
+}
+
+// Whether a box on the sheet's whole axes reaches into a page's own rows and columns (OverPlacement.meets).
+export function meetsPage(axes: OverPlacement["axes"], page: PrintPage, box: SheetBox): boolean {
+	return boxMeets(
+		box,
+		axes.cols.offset(page.cols.first),
+		axes.rows.offset(page.rows.first),
+		axes.cols.offset(page.cols.last + 1),
+		axes.rows.offset(page.rows.last + 1)
+	)
+}
+
 export function overPlacement(sheet: PrintedSheet, page: PrintPage, view: GridView): OverPlacement {
 	const axes = wholeAxes(sheet.layout, sheet.rowSizes)
 	const left = axes.cols.offset(page.cols.first)
@@ -219,7 +234,7 @@ export function overPlacement(sheet: PrintedSheet, page: PrintPage, view: GridVi
 
 			return { x: mirrored ? view.width - x - box.width : x, y: paneY + box.y - top, width: box.width, height: box.height }
 		},
-		meets: box => box.x < right && box.x + box.width > left && box.y < bottom && box.y + box.height > top,
+		meets: box => boxMeets(box, left, top, right, bottom),
 		clip: { x: mirrored ? view.width - paneX - (right - left) : paneX, y: paneY, width: right - left, height: bottom - top }
 	}
 }
@@ -388,7 +403,8 @@ function familyOf(name: string | undefined): string {
 	return name === undefined || name === "" ? "Calibri" : name
 }
 
-function sheetPages(sheet: PrintJobSheet): number {
+// A sheet's pages: its cells' and its notes list's.
+export function sheetPages(sheet: PrintJobSheet): number {
 	return sheet.pagination.pages.length + sheet.notesAtEnd.length
 }
 

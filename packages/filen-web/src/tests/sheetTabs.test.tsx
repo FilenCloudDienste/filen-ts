@@ -46,9 +46,9 @@ function show(model: SheetGridModel) {
 
 	return render(
 		<GridHarness model={model}>
-			{grid => (
+			{() => (
 				<SheetTabs
-					grid={grid}
+					model={model}
 					canEdit
 					run={run}
 				/>

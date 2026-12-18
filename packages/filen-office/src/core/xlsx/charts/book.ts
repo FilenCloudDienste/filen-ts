@@ -8,7 +8,7 @@ import { refState } from "../refs/state"
 import { chartReferences, isPivotChart } from "./cache"
 import { chartNames, hiddenSignature } from "./cells"
 import { MAX_CHART_AREAS, chartAreas, type ChartArea, type ChartNameLookup } from "./refs"
-import { CHART_TYPE } from "./parts"
+import { CHART_TYPE, CHARTEX_TYPE } from "./parts"
 import { drawingReader } from "../../drawingml/reader"
 import { parseXml } from "../../xml/index"
 
@@ -40,6 +40,13 @@ function sameAreas(a: readonly ChartArea[] | null, b: readonly ChartArea[] | nul
 			area.range.endCol === other.range.endCol
 		)
 	})
+}
+
+// A chart part: a classic chart's (§21.2) or an Office 2016 chart's (chartex), whose data caches are refreshed alike.
+function isChartType(contentType: string): boolean {
+	const type = contentType.toLowerCase()
+
+	return type === CHART_TYPE || type === CHARTEX_TYPE
 }
 
 export class ChartBook {
@@ -107,8 +114,7 @@ export class ChartBook {
 		if (this.sourceCharts === null) {
 			const out = new Map<string, string>()
 
-			for (const part of this.workbook.parts.parts())
-				if (part.contentType.toLowerCase() === CHART_TYPE) out.set(partKey(part.name), part.name)
+			for (const part of this.workbook.parts.parts()) if (isChartType(part.contentType)) out.set(partKey(part.name), part.name)
 
 			this.sourceCharts = out
 		}
@@ -117,7 +123,7 @@ export class ChartBook {
 
 		for (const [name, write] of this.workbook.changes.parts) {
 			if (write === null) out.delete(partKey(name))
-			else if (write.contentType.toLowerCase() === CHART_TYPE) out.set(partKey(name), name)
+			else if (isChartType(write.contentType)) out.set(partKey(name), name)
 		}
 
 		return [...out.values()]

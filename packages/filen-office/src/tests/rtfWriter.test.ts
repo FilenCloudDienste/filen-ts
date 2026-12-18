@@ -1,6 +1,6 @@
 import { strFromU8, strToU8, unzipSync } from "fflate"
 import { TextSelection } from "prosemirror-state"
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it } from "vitest"
 import { readRtf } from "../core/rtf/index"
 import { encodeText } from "../core/rtf/write/encode"
 import { openRtfSource, proveRtf, writeRtf, type RtfSource } from "../core/rtf/write/writer"
@@ -81,6 +81,30 @@ describe("RTF writer", () => {
 		expect(text(await bodyXml(written.bytes))).toBe(
 			"New First paragraph here\nSecond bold paragraph\nThird one in red\nFourth paragraph text\nA1 cell\nB1 cell\nFifth café paragraph"
 		)
+	})
+
+	it("keeps a cell ending in a nested table byte for byte when another cell of its row is edited", async () => {
+		const nested = "\\pard\\intbl\\itap2 N1\\nestcell{\\*\\nesttableprops\\trowd\\cellx2000\\nestrow}"
+		const bytes = latin1(
+			"{\\rtf1\\ansi\\ansicpg1252\\deff0{\\fonttbl{\\f0\\froman Times New Roman;}}" +
+				`\\trowd\\cellx3000\\cellx6000\\pard\\intbl A1 cell\\cell${nested}\\row\\pard After\\par}`
+		)
+		const editing = await editRtf(bytes)
+		const session = editing.session
+		const a1 = paragraphs(session.state.doc, true).find(paragraph => paragraph.node.textContent === "A1 cell")
+
+		if (a1 === undefined) throw new Error("no A1")
+
+		expect(session.dispatch(session.state.tr.insertText("New ", a1.pos + 1))).toBe(true)
+
+		const written = await saveRtf(editing)
+		const out = strFromU8(written.bytes, true)
+
+		// The cell's synthetic last paragraph (after its nested table) pairs with itself: nothing new is written there.
+		expect(written.written).toBe(1)
+		expect(out).toContain(`${nested}\\row`)
+		expect(out).not.toContain("{\\pard\\plain\\intbl\\cell}")
+		expect(out).toContain("New A1 cell")
 	})
 
 	it("writes the scripted edits so that the file reads back as the edit made it", async () => {
@@ -462,32 +486,59 @@ describe("RTF writer, large documents", () => {
 		expect(out).toContain(" Note 1.}")
 	})
 
-	it("proves a table of thousands of rows without a table of its rows' common pairs", { timeout: budget(60_000) }, async () => {
+	it(
+		"saves a table of thousands of rows with its first row taken out and its last edited, keeping every row between",
+		{ timeout: budget(60_000) },
+		async () => {
+			let body = ""
+
+			for (let k = 0; k < 2100; k++)
+				body += `\\trowd\\trgaph108\\trleft-108\\cellx3000\\cellx6000\\pard\\plain\\intbl A${k}\\cell B${k}\\cell\\row\n`
+
+			const source = await opened(latin1(`${NOTED_HEADER}${body}\\pard\\plain After\\par\n}`))
+			const proof = await proveRtf(source)
+
+			expect(proof.locked).toEqual([])
+			expect(proof.written).toBe(4201)
+
+			// A middle of 2100 x 2099 rows once had no pairs (past 4M cells): rows went by position, each one off by
+			// one, and every row was written anew.
+			const xml = strFromU8(await source.translation.read("word/document.xml"))
+			const firstRow = xml.indexOf("<w:tr")
+			const edited = (xml.slice(0, firstRow) + xml.slice(xml.indexOf("</w:tr>") + "</w:tr>".length)).replace(
+				">A2099<",
+				">Typed A2099<"
+			)
+			const written = await writeRtf(source, { parts: new Map([["word/document.xml", strToU8(edited)]]) })
+			const out = strFromU8(written.bytes, true)
+
+			expect(written.written).toBe(1)
+			expect(out).not.toContain("A0\\cell")
+			expect(out).toContain("Typed A2099")
+			expect(out).toContain("\\trowd\\trgaph108\\trleft-108\\cellx3000\\cellx6000\\pard\\plain\\intbl A1\\cell B1\\cell\\row\n")
+			expect(out).toContain("\\trowd\\trgaph108\\trleft-108\\cellx3000\\cellx6000\\pard\\plain\\intbl A1050\\cell B1050\\cell\\row\n")
+			expect(out).toContain("\\trowd\\trgaph108\\trleft-108\\cellx3000\\cellx6000\\pard\\plain\\intbl A2098\\cell B2098\\cell\\row\n")
+			expect(out).toContain("\\pard\\plain After\\par\n")
+		}
+	)
+
+	it("keeps every paragraph between two edits thousands of paragraphs apart", { timeout: budget(60_000) }, async () => {
 		let body = ""
 
-		for (let k = 0; k < 2000; k++)
-			body += `\\trowd\\trgaph108\\trleft-108\\cellx3000\\cellx6000\\pard\\plain\\intbl A${k}\\cell B${k}\\cell\\row\n`
+		for (let k = 0; k < 3000; k++) body += `\\pard\\plain\\f0\\fs24 Text ${k} here\\par\n`
 
-		const source = await opened(latin1(`${NOTED_HEADER}${body}\\pard\\plain After\\par\n}`))
-		let largest = 0
+		const source = await opened(latin1(`${NOTED_HEADER}${body}}`))
+		const xml = strFromU8(await source.translation.read("word/document.xml"))
+		const edited = xml.replace(">Text 0 here<", ">Typed text 0 here<").replace(">Text 2999 here<", ">Typed text 2999 here<")
+		// A middle of 2998 x 2998 blocks once had no pairs (past 4M cells) and wrote every block anew.
+		const written = await writeRtf(source, { parts: new Map([["word/document.xml", strToU8(edited)]]) })
+		const out = strFromU8(written.bytes, true)
 
-		// Every Uint32Array the proof makes, measured: the rows x rows table would be 16 MB.
-		vi.stubGlobal(
-			"Uint32Array",
-			class extends Uint32Array {
-				constructor(...args: ConstructorParameters<typeof Uint32Array>) {
-					super(...args)
-					largest = Math.max(largest, this.length)
-				}
-			}
-		)
-
-		const proof = await proveRtf(source)
-
-		vi.unstubAllGlobals()
-		expect(proof.locked).toEqual([])
-		expect(proof.written).toBe(4001)
-		expect(largest).toBeLessThan(1_000_000)
+		expect(written.written).toBe(2)
+		expect(out).toContain("Typed text 0 here")
+		expect(out).toContain("Typed text 2999 here")
+		expect(out).toContain("\\pard\\plain\\f0\\fs24 Text 1500 here\\par\n")
+		expect(text(await bodyXml(written.bytes)).split("\n")).toHaveLength(3000)
 	})
 
 	it("adds a list after 200,000 lists of the source, numbering it after the largest", { timeout: budget(120_000) }, async () => {

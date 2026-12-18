@@ -14,9 +14,10 @@ export default defineConfig({
 	// virtual:office-fonts (the viewer's font URLs), virtual:office-hyphenation, virtual:spellcheck-assets,
 	// virtual:pdfjs-assets, virtual:three-assets, virtual:ocr-assets and virtual:mermaid-frame resolve in tests as in the app.
 	plugins: [
-		// Components a test must run the way the app builds them, through the React Compiler (vite.config.ts).
+		// Components a test must run the way the app builds them, through the React Compiler (vite.config.ts): the
+		// spreadsheet view's tests count what its memoization saves.
 		babel({
-			include: /\/src\/tests\/compiled\/[^/]+\.tsx?$/,
+			include: /\/src\/(tests\/compiled\/[^/]+|features\/spreadsheet\/.+)\.tsx?$/,
 			presets: ["@babel/preset-typescript"],
 			plugins: [["babel-plugin-react-compiler", {}]]
 		}),

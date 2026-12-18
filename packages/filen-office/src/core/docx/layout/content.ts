@@ -148,6 +148,10 @@ const FIELD_SHOWN_RESULT = 4
 // Word's footnote separator is 144 pt wide (2 in); the continuation separator spans the column.
 export const NOTE_SEPARATOR_WIDTH = points(144)
 
+// What objects of no item are keyed by besides their look (ObjectTable.idOfLook).
+const LOOK_SEPARATOR = 0
+const LOOK_CHECKBOX = 1
+
 export interface ContentServices {
 	readonly model: DocxModel
 	readonly resolver: PropertyResolver
@@ -351,9 +355,6 @@ export class ContentBuilder {
 	private story: StoryContext | undefined = undefined
 	private format: ParagraphFormat | undefined = undefined
 	private columnWidth = 0
-	private readonly separators = new Map<number, number>()
-	// Check box objects by size and state.
-	private readonly boxes = new Map<number, number>()
 	private readonly map: number[] = []
 
 	constructor(services: ContentServices) {
@@ -1087,13 +1088,10 @@ export class ContentBuilder {
 	private checkbox(checked: boolean, run: ResolvedRunProps, revision: TrackedLook): void {
 		const services = this.services
 		const side = halfPoints(run.size)
-		const key = Math.round(side * 8) * 2 + (checked ? 1 : 0)
-		let id = this.boxes.get(key)
-
-		if (id === undefined) {
-			id = services.objects.add(ObjectKind.CHECKBOX, -1, -1, checked ? 1 : 0, side, side, side, undefined, undefined, undefined)
-			this.boxes.set(key, id)
-		}
+		const key = (Math.round(side * 8) * 2 + (checked ? 1 : 0)) * 2 + LOOK_CHECKBOX
+		const id = services.objects.idOfLook(key, () =>
+			services.objects.add(ObjectKind.CHECKBOX, -1, -1, checked ? 1 : 0, side, side, side, undefined, undefined, undefined)
+		)
 
 		this.builder.object(services.styles.style(run, "ascii", revision), side, side, 0, id)
 		this.out.empty = false
@@ -1103,13 +1101,10 @@ export class ContentBuilder {
 		const services = this.services
 		const kind = continuation ? ObjectKind.CONTINUATION_SEPARATOR : ObjectKind.SEPARATOR
 		const width = continuation ? this.columnWidth : Math.min(this.columnWidth, NOTE_SEPARATOR_WIDTH)
-		const key = Math.round(width * 8) * 2 + (continuation ? 1 : 0)
-		let id = this.separators.get(key)
-
-		if (id === undefined) {
-			id = services.objects.add(kind, -1, -1, -1, width, 1, 1, undefined, undefined, undefined)
-			this.separators.set(key, id)
-		}
+		const key = (Math.round(width * 8) * 2 + (continuation ? 1 : 0)) * 2 + LOOK_SEPARATOR
+		const id = services.objects.idOfLook(key, () =>
+			services.objects.add(kind, -1, -1, -1, width, 1, 1, undefined, undefined, undefined)
+		)
 
 		this.builder.object(services.styles.style(run, "ascii", revision), width, halfPoints(run.size) * 0.35, 0, id)
 		this.out.empty = false

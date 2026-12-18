@@ -759,7 +759,8 @@ function patchLine(deck: Deck, node: SlideNode, op: OpOf<"shape"> & { kind: "pat
 
 		const src = level.shape.src
 
-		if (src?.format !== "pptx") return undefined
+		// A placeholder Reset Slide put back to its layout's formatting draws no source line of its own.
+		if (src?.format !== "pptx" || level.shape.formatReset === true) return undefined
 
 		return source?.sourceLine === undefined ? refused("notImplemented", "a source line") : source.sourceLine(src)
 	})

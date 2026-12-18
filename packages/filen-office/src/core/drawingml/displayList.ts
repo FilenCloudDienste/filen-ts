@@ -284,6 +284,8 @@ export interface ImageTile {
 	readonly align: TileAlign
 	// An explicit tile: `width` x `height` units placed by `matrix` (tile space to the item's local space),
 	// mirrored per `flip`; tx, ty, sx, sy and align are then unused. `clamp` draws it once, without repeats.
+	// On an implicit tile (no `width`), `matrix` places the plane the tiles are laid out in (tx, ty, sx, sy and align
+	// against the item's box there) into the item's local space: a turned plane keeps a rotWithShape="0" fill upright.
 	readonly width?: number
 	readonly height?: number
 	readonly matrix?: readonly number[]
@@ -427,6 +429,12 @@ export type TextUnderline = (typeof UNDERLINES)[number]
 
 export const isTextUnderline = vocabulary(UNDERLINES)
 
+// A glyph outline (a:rPr a:ln): its colour and width, points.
+export interface TextOutline {
+	readonly color: Rgba
+	readonly width: number
+}
+
 export interface TextRun {
 	readonly text: string
 	// Points.
@@ -445,6 +453,8 @@ export interface TextRun {
 	readonly spacing: number
 	// A line break run (a:br).
 	readonly lineBreak: boolean
+	// The glyphs' outline, drawn over their fill; absent for none.
+	readonly outline?: TextOutline
 }
 
 export interface TextParagraph {
@@ -455,13 +465,18 @@ export interface TextParagraph {
 	readonly indent: number
 	// Line spacing as a fraction of single (> 0) or exact points (< 0, negated); 0 for the default.
 	readonly lineSpacing: number
-	// Points.
+	// Space before and after the paragraph: a fraction of the largest size on the line next to it (> 0, a:spcPct)
+	// or exact points (< 0, negated); 0 for none.
 	readonly spaceBefore: number
 	readonly spaceAfter: number
 	readonly rtl: boolean
-	// The bullet character with its font, or empty.
+	// The bullet as drawn (a character or an automatic number) with the font of a bullet character, or empty.
 	readonly bullet: string
 	readonly bulletFont: string
+	// The bullet's colour; absent: the first run's.
+	readonly bulletColor?: Rgba
+	// The bullet's size: a fraction of the first run's (> 0) or exact points (< 0, negated); absent: the run's.
+	readonly bulletSize?: number
 	readonly runs: readonly TextRun[]
 	// The size of the end-of-paragraph mark (for empty paragraphs), points.
 	readonly endSize: number
@@ -508,7 +523,7 @@ export type DrawingText =
 			readonly stretch?: boolean
 	  }
 
-// a:outerShdw (only outer shadows are drawn).
+// a:outerShdw (only outer shadows are drawn): the item's silhouette offset by dx, dy (drawing space) and blurred.
 export interface Shadow {
 	readonly color: Rgba
 	readonly blur: number
@@ -516,6 +531,9 @@ export interface Shadow {
 	readonly dy: number
 	readonly sx: number
 	readonly sy: number
+	// The shadow's own shape (scaled and skewed about its alignment point) as a transform of the item's local space,
+	// applied before the offset; absent for a plain offset copy.
+	readonly matrix?: readonly number[]
 }
 
 // A clip region: path commands in the list's command and coordinate arrays, placed into drawing space by
@@ -637,9 +655,11 @@ function paintKey(paint: Paint): string {
 		case "image": {
 			const tile = paint.tile
 			const explicit =
-				tile === undefined || tile.width === undefined
+				tile === undefined
 					? ""
-					: `,${tile.width},${tile.height},${tile.matrix?.join(":") ?? ""},${tile.clamp === true ? 1 : 0}`
+					: tile.width === undefined
+						? `,${tile.matrix?.join(":") ?? ""}`
+						: `,${tile.width},${tile.height},${tile.matrix?.join(":") ?? ""},${tile.clamp === true ? 1 : 0}`
 
 			return `i${paint.image},${insetKey(paint.stretch)},${tile === undefined ? "" : `${tile.tx},${tile.ty},${tile.sx},${tile.sy},${tile.flip},${tile.align}${explicit}`}`
 		}

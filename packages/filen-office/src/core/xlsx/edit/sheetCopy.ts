@@ -36,6 +36,8 @@ import { relationshipType } from "../write/index"
 import { utf8Part } from "../write/markup"
 import { OWN_SHEET_SECTIONS } from "../write/sheet"
 import type { XlsxDocument } from "./document"
+import { reportLogged } from "./format"
+import { CellLog } from "./history"
 import { newSheetPart, relativeTarget, sheetNameRefusal } from "./structure-basic"
 
 // A sheet duplicated (Excel's "Move or Copy" with "Create a copy"): its cells, formats, sizes, merges, views,
@@ -782,12 +784,31 @@ export async function duplicateSheet(
 
 		if (shown !== undefined && shown.size > 0) document.shownResults.set(id, new Map(shown))
 
-		document.dropEngine()
 		document.structureChanged()
 		sink.sheets()
 	}
+	// The copy put into the live engine in place where the workbook's order has it, its cells and names given: what that
+	// recalculates elsewhere (INDIRECT naming it, 3-D spans across it) logged the first time, put back from the log after.
+	const log = new CellLog()
+	let logged = false
+	const engineAdd = async (sink: SheetChangeSink): Promise<void> => {
+		const moved = await document.insertEngineSheet(id)
+
+		if (moved !== null)
+			document.syncEngine(names.before, new Map([[id, document.sheetCells(id)]]), logged ? null : log, sink, moved, !logged)
+
+		if (logged) log.restore(document.restoreCell, "after")
+		else {
+			log.seal((s, r, c) => document.state(s, r, c))
+			logged = true
+		}
+
+		reportLogged(log, sink, "content")
+	}
 
 	forward(changes)
+	await document.loadTables()
+	await engineAdd(changes)
 
 	return {
 		bytes: 4096 + store.estimateBytes() + plan.parts.reduce((sum, op) => sum + op.bytes.length, 0),
@@ -808,14 +829,22 @@ export async function duplicateSheet(
 			if (names.after.length !== names.before.length) changeLog.workbookSection("definedNames")
 			if (sharedStrings > 0) workbook.sharedStrings.adjustReferences(-sharedStrings)
 
-			document.dropEngine()
 			document.structureChanged()
 			await document.loadTables()
+
+			// Out of the live engine in place with its names; what the log holds of what that recalculates as it was.
+			const removed = await document.removeEngineSheet(id)
+
+			if (removed !== null) document.syncEngine(names.after, new Map(), null, sink, removed, false)
+
+			log.restore(document.restoreCell, "before")
+			reportLogged(log, sink, "content")
 			sink.sheets()
 		},
 		redo: async sink => {
 			forward(sink)
 			await document.loadTables()
+			await engineAdd(sink)
 		}
 	}
 }

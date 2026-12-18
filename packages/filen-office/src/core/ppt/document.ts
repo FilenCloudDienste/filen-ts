@@ -21,6 +21,7 @@ import {
 	type PptRecord
 } from "./records"
 import {
+	colorIndex,
 	pp9Records,
 	readMasterStyle,
 	readRuler,
@@ -29,6 +30,7 @@ import {
 	withoutControls,
 	type MasterStyle,
 	type ParaProps,
+	type PptColor,
 	type Ruler,
 	type TextBlock
 } from "./text"
@@ -156,6 +158,20 @@ export interface FontEntry {
 	readonly name: string
 	readonly charset: number
 	readonly pitchFamily: number
+	// The font's embedded faces (FontEmbedDataBlob, §2.9.4: Embedded OpenType data), views of the stream, by style
+	// (recInstance: 0 regular, 1 bold, 2 italic, 3 bold italic).
+	readonly embedded?: Partial<Record<EmbeddedFontStyle, Uint8Array>>
+}
+
+export type EmbeddedFontStyle = "regular" | "bold" | "italic" | "boldItalic"
+
+export const EMBEDDED_FONT_STYLES: readonly EmbeddedFontStyle[] = ["regular", "bold", "italic", "boldItalic"]
+
+export interface PptFonts {
+	readonly fonts: FontEntry[]
+	// FontEmbedDataBlobs no font can carry: no FontEntityAtom before them, a style past bold italic, a style already
+	// given, or no data.
+	readonly unreadEmbeds: number
 }
 
 export interface Hyperlink {
@@ -201,9 +217,35 @@ export interface OleObject {
 	readonly linked: boolean
 }
 
+// SlideShowDocInfoAtom ([MS-PPT] §2.6): how the deck plays as a slide show.
+export interface PptShowInfo {
+	readonly penColor: PptColor | undefined
+	// Kiosk restart after inactivity (ms; read only in kiosk mode).
+	readonly restartMs: number
+	// The 1-based slide range played (read only with fUseSlideRange).
+	readonly startSlide: number
+	readonly endSlide: number
+	// The named show played (read only with fUseNamedShow).
+	readonly namedShow: string
+	// fAutoAdvance: slides advance on their timings.
+	readonly useTimings: boolean
+	// fWillSkipBuilds: animations do not play.
+	readonly skipBuilds: boolean
+	readonly useSlideRange: boolean
+	readonly useNamedShow: boolean
+	// fBrowseMode: browsed by an individual (a window); fKioskMode: browsed at a kiosk (full screen, looping).
+	readonly browse: boolean
+	readonly kiosk: boolean
+	readonly skipNarration: boolean
+	readonly loop: boolean
+}
+
 export interface PptDocument {
 	readonly file: PptFile
 	readonly slideSize: { readonly x: number; readonly y: number }
+	// DocumentAtom.slideSizeType (SlideSizeEnum): 0 on-screen 4:3, 1 letter, 2 A4, 3 35mm, 4 overhead,
+	// 5 banner, 6 custom.
+	readonly slideSizeType: number
 	readonly notesSize: { readonly x: number; readonly y: number }
 	readonly firstSlideNumber: number
 	// DocumentAtom.fOmitTitlePlace: title slides show no date, footer or slide number.
@@ -211,6 +253,8 @@ export interface PptDocument {
 	readonly notesMasterPersistId: number
 	readonly handoutMasterPersistId: number
 	readonly fonts: readonly FontEntry[]
+	// Embedded font data the fonts cannot carry (FontEmbedDataBlobs out of place or repeated).
+	readonly unreadFontEmbeds: number
 	// DocumentTextInfoContainer's TextMasterStyleAtoms by text type.
 	readonly styles: ReadonlyMap<number, MasterStyle>
 	readonly defaultRuler: Ruler | undefined
@@ -221,6 +265,8 @@ export interface PptDocument {
 	readonly oleObjects: ReadonlyMap<number, OleObject>
 	readonly media: ReadonlySet<number>
 	readonly namedShows: readonly { readonly name: string; readonly slideIds: readonly number[] }[]
+	// Absent: the file has no SlideShowDocInfoAtom, and the show plays with PowerPoint's defaults.
+	readonly show: PptShowInfo | undefined
 	readonly slideHF: HeadersFooters | undefined
 	readonly notesHF: HeadersFooters | undefined
 	readonly blips: readonly BlipStoreEntry[]
@@ -231,24 +277,54 @@ function cString(file: PptFile, record: PptRecord): string {
 	return withoutControls(utf16Text(file.stream, record.start, record.end))
 }
 
-function readFonts(file: PptFile, collection: PptRecord | undefined): FontEntry[] {
+// §2.9.1 FontCollectionContainer: each FontCollectionEntry is a FontEntityAtom and up to four FontEmbedDataBlobs
+// after it (a deck saved with its fonts embedded).
+function readFonts(file: PptFile, collection: PptRecord | undefined): PptFonts {
 	const fonts: FontEntry[] = []
+	let unreadEmbeds = 0
 
-	if (collection === undefined) return fonts
+	if (collection === undefined) return { fonts, unreadEmbeds }
+
+	const data = file.stream
+	// The entry the blobs that follow belong to (undefined after an atom that could not be read).
+	let current: { readonly index: number; embedded: Partial<Record<EmbeddedFontStyle, Uint8Array>> | undefined } | undefined
 
 	for (const atom of kids(file, collection)) {
-		if (atom.type !== RT.fontEntityAtom || atom.end - atom.start < 68) continue
+		if (atom.type === RT.fontEntityAtom) {
+			current = undefined
 
-		const data = file.stream
+			if (atom.end - atom.start < 68) continue
 
-		fonts[atom.instance] = {
-			name: withoutControls(utf16Text(data, atom.start, atom.start + 64)),
-			charset: data[atom.start + 64] ?? 0,
-			pitchFamily: data[atom.start + 67] ?? 0
+			// A second atom for the same index (a damaged file) replaces the first: its faces are counted.
+			const replaced = fonts[atom.instance]?.embedded
+
+			if (replaced !== undefined) unreadEmbeds += Object.keys(replaced).length
+
+			fonts[atom.instance] = {
+				name: withoutControls(utf16Text(data, atom.start, atom.start + 64)),
+				charset: data[atom.start + 64] ?? 0,
+				pitchFamily: data[atom.start + 67] ?? 0
+			}
+			current = { index: atom.instance, embedded: undefined }
+		} else if (atom.type === RT.fontEmbedDataBlob) {
+			const style = EMBEDDED_FONT_STYLES[atom.instance]
+
+			if (current === undefined || style === undefined || atom.end <= atom.start || current.embedded?.[style] !== undefined) {
+				unreadEmbeds++
+
+				continue
+			}
+
+			current.embedded ??= {}
+			current.embedded[style] = data.subarray(atom.start, atom.end)
+
+			const font = fonts[current.index]
+
+			if (font !== undefined) fonts[current.index] = { ...font, embedded: current.embedded }
 		}
 	}
 
-	return fonts
+	return { fonts, unreadEmbeds }
 }
 
 // §2.4.14.3: SlidePersistAtom (or MasterPersistAtom, NotesPersistAtom: the same first 20 bytes' layout for the ids
@@ -508,6 +584,34 @@ function readNamedShows(file: PptFile, container: PptRecord | undefined): PptDoc
 	return out
 }
 
+// SlideShowDocInfoAtom ([MS-PPT] §2.6, rh.recLen 0x50): penColor, restartTime, startSlide, endSlide, namedShow (32 UTF-16
+// units, NUL-terminated) and the flags (bit 0 fAutoAdvance, 1 fWillSkipBuilds, 2 fUseSlideRange, 3 fUseNamedShow,
+// 4 fBrowseMode, 5 fKioskMode, 6 fWillSkipNarration, 7 fLoopContinuously). A shorter atom is not read.
+function readShowInfo(file: PptFile, atom: PptRecord | undefined): PptShowInfo | undefined {
+	if (atom === undefined || atom.end - atom.start < 78) return undefined
+
+	const data = file.stream
+	const at = atom.start
+	const flags = u16(data, at + 76)
+	const signed16 = (offset: number): number => (u16(data, at + offset) << 16) >> 16
+
+	return {
+		penColor: colorIndex(data, at),
+		restartMs: u32(data, at + 4) | 0,
+		startSlide: signed16(8),
+		endSlide: signed16(10),
+		namedShow: withoutControls(utf16Text(data, at + 12, at + 76)),
+		useTimings: (flags & 0x01) !== 0,
+		skipBuilds: (flags & 0x02) !== 0,
+		useSlideRange: (flags & 0x04) !== 0,
+		useNamedShow: (flags & 0x08) !== 0,
+		browse: (flags & 0x10) !== 0,
+		kiosk: (flags & 0x20) !== 0,
+		skipNarration: (flags & 0x40) !== 0,
+		loop: (flags & 0x80) !== 0
+	}
+}
+
 // §2.4.1 DocumentContainer, through the persist directory (§3.3 Part 2).
 export function readDocument(file: PptFile): PptDocument {
 	const container = persistRecord(file, file.directory.current.docPersistIdRef, RT.document)
@@ -543,19 +647,22 @@ export function readDocument(file: PptFile): PptDocument {
 		})
 
 	const outline9 = readOutline9(file, docInfo)
+	const fonts = readFonts(
+		file,
+		environmentRecords.find(record => record.type === RT.fontCollection)
+	)
 
 	return {
 		file,
 		slideSize: { x: u32(data, atom.start), y: u32(data, atom.start + 4) },
+		slideSizeType: u16(data, atom.start + 34),
 		notesSize: { x: u32(data, atom.start + 8), y: u32(data, atom.start + 12) },
 		notesMasterPersistId: u32(data, atom.start + 24),
 		handoutMasterPersistId: u32(data, atom.start + 28),
 		firstSlideNumber: u16(data, atom.start + 32),
 		omitTitlePlaceholders: (data[atom.start + 37] ?? 0) !== 0,
-		fonts: readFonts(
-			file,
-			environmentRecords.find(record => record.type === RT.fontCollection)
-		),
+		fonts: fonts.fonts,
+		unreadFontEmbeds: fonts.unreadEmbeds,
 		styles,
 		defaultRuler,
 		// §2.4.14: recInstance 0 the slides, 1 the masters, 2 the notes.
@@ -564,6 +671,7 @@ export function readDocument(file: PptFile): PptDocument {
 		notes: readList(file, listOf(2), outline9),
 		...readExObjects(file, find(records, RT.externalObjectList)),
 		namedShows: readNamedShows(file, find(records, RT.namedShows)),
+		show: readShowInfo(file, find(records, RT.slideShowDocInfoAtom)),
 		slideHF: readHeadersFooters(
 			file,
 			headersFooters.find(record => record.instance === 3)

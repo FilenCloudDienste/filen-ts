@@ -4,7 +4,7 @@ import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetCommandOf, type SheetRange, t
 import { defineSheetFeature, type SheetChangeSink, type SheetHandled } from "../../sheet/registry"
 import { formulaTranslator } from "../../sheet/refs/formulaRefs"
 import { sortStateMarkup } from "../../sheet/filter/autoFilter"
-import { BLANK_SORT_VALUE, sortOrder, type SortValue } from "../../sheet/sort/order"
+import { BLANK_SORT_VALUE, sortOrder, sortValueScratch, type SortValue } from "../../sheet/sort/order"
 import type { CellWrite, SheetStore } from "../model/store"
 import { CARRIED, CellKind, ColFlag, FormulaKind, RowFlag, SLOT_BLOCK, type XlsxSheetModel } from "../model/types"
 import type { EngineCell, RecalculatedCell } from "../../sheet/formula/index"
@@ -16,7 +16,7 @@ import { unshare } from "./cells"
 import { reportLogged } from "./format"
 import type { XlsxDocument } from "./document"
 import { CellLog, StoreSnapshot, cellKeyOf, rowState, type ShownResult } from "./history"
-import { filterTargets, loadTables, readCell, sortStateParts, sortValueOf, tableBody, type FilterTable, type SortStateEdit } from "./filter"
+import { fillCellSortValue, filterTargets, loadTables, sortStateParts, tableBody, type FilterTable, type SortStateEdit } from "./filter"
 import { moveAnnotations } from "./sortAnnotations"
 
 // Sort (sort.apply): the rows of a range ordered by up to 64 keys (columns of the range), or its columns by rows
@@ -391,6 +391,7 @@ export async function sortRange(
 	}
 
 	let cells = gatherCells(store, area, rows, lineCount)
+	const sortScratch = sortValueScratch()
 	const valueOf = (line: number, position: number): SortValue => {
 		const slot = slotAt(cells, line, position)
 
@@ -399,7 +400,7 @@ export async function sortRange(
 		const row = rows ? firstLine + line : position
 		const col = rows ? position : firstLine + line
 
-		return sortValueOf(readCell(document, model, row, col, slot, false), caseSensitive)
+		return fillCellSortValue(document, model, row, col, slot, caseSensitive, sortScratch)
 	}
 	const order = sortOrder(visible.length, keys, (key, item) => valueOf(visible[item] ?? 0, keys[key]?.index ?? 0))
 	// The line each visible place takes its cells from.
@@ -435,7 +436,7 @@ export async function sortRange(
 	// Built from the cells as they stand before the sort, so the sort is what it recalculates.
 	if (moves.length > 0 && document.engine === null && document.allReady && document.hasFormulas) {
 		await document.loadTables()
-		document.buildEngine(changes)
+		await document.buildEngineSliced(changes, slicing === undefined ? document.hostClock() : sliceClock(slicing))
 	}
 
 	const before = new StoreSnapshot(store, true)

@@ -220,6 +220,13 @@ function atLastLine(plugin: Plugin, ast: Node, state: PluginState, tails: Set<nu
 			const columns = range.end.row === Number.POSITIVE_INFINITY
 
 			if (columns || range.end.col === Number.POSITIVE_INFINITY) {
+				// Columns (rows) the engine leaves unread across as well (wholeRanges.ts): the empty rest is no number of
+				// empty lines like the last.
+				if (
+					columns ? value.width() !== range.end.col - range.start.col + 1 : value.height() !== range.end.row - range.start.row + 1
+				)
+					return null
+
 				tails.add(wholeTail(value) / (columns ? value.width() : value.height()))
 
 				return lastLine(range, columns)

@@ -11,7 +11,7 @@ import type { XlsxDocument } from "../../xlsx/edit/document"
 import { SheetConditionalFormats, type CfLook } from "./conditional"
 import type { RangeStatistics } from "./statistics"
 import { FormulaError, type Scalar } from "./formula/values"
-import { DocumentFormulaHost, slotValue } from "./host"
+import { DocumentFormulaHost, engineFailed, engineLoading, loadEngine, loadSpills, slotValue } from "./host"
 import { readConditionalFormats } from "./rules"
 import { SectionCache } from "./sections"
 import "./layers"
@@ -185,6 +185,10 @@ function idOf(value: object | null): number {
 	return id
 }
 
+// Past the most distinct sets of a look's other parts one tile can hold (extraKey: one per cell at most). The key of a
+// look is its solid fill (-1 for none) times this, plus its extras' number, so every rgb keeps its own run of keys.
+const LOOK_EXTRAS = TILE_ROWS * TILE_COLS + 1
+
 class TileLook {
 	private readonly document: XlsxDocument
 	private readonly model: XlsxSheetModel
@@ -193,8 +197,10 @@ class TileLook {
 	private readonly out = new NumFmtOutput()
 	private readonly colorOf: (color: XlsxColor | undefined) => number
 	readonly layers = new TileLayers()
-	// Interned looks by what made them: equal cells intern once per tile.
-	private readonly interned = new Map<string, number>()
+	// Interned looks by what made them (lookKey): equal cells intern once per tile.
+	private readonly interned = new Map<number, Map<number, Map<number, number>>>()
+	// The parts of a look other than its base and solid fill, by their text: a number each (0: none of them).
+	private readonly extraKeys = new Map<string, number>()
 
 	constructor(document: XlsxDocument, model: XlsxSheetModel, tile: SheetTileBuilder) {
 		this.document = document
@@ -230,15 +236,51 @@ class TileLook {
 			look.numFmt !== null || look.font?.color !== undefined
 				? this.shown(look.numFmt === null ? this.document.styles.numFmt(xf) : numFmt(look.numFmt), value)
 				: null
-		const fill = look.fill === null ? "" : look.fill.kind === "solid" ? String(look.fill.rgb) : `d${String(idOf(look.fill.fill))}`
-		const key = `${found >= 0 ? `s${String(tile.style(found))}` : `x${String(xf)}`}|${String(xf)}|${String(idOf(look.font))}|${fill}|${String(idOf(look.top))},${String(idOf(look.bottom))},${String(idOf(look.left))},${String(idOf(look.right))}|${String(shown?.color ?? -1)}|${look.numFmt === null ? 0 : 1}`
+		// The look as numbers, built into no text for the common cell (a colour scale's fill alone): the cell's own style
+		// in the tile (or, without an entry, its xf's), its xf, the solid fill, and the rest.
+		const base = found >= 0 ? tile.style(found) : -1 - xf
+		const byXf = this.interned.get(base) ?? new Map<number, Map<number, number>>()
+		const byFill = byXf.get(xf) ?? new Map<number, number>()
+		const key = (look.fill?.kind === "solid" ? look.fill.rgb : -1) * LOOK_EXTRAS + this.extraKey(look, shown)
 		const entry = found >= 0 ? found : tile.entry(row, col)
-		const known = this.interned.get(key)
+		const known = byFill.get(key)
 
 		if (known !== undefined) tile.setStyle(entry, known)
-		else this.interned.set(key, this.restyle(entry, xf, found >= 0, look, shown))
+		else {
+			byFill.set(key, this.restyle(entry, xf, found >= 0, look, shown))
+			byXf.set(xf, byFill)
+			this.interned.set(base, byXf)
+		}
 
 		this.extras(entry, row, col, value, look, code, shown)
+	}
+
+	// The parts of a look besides its base and solid fill as a number below LOOK_EXTRAS: 0 for none (no text built), else
+	// one per distinct set of them in the tile.
+	private extraKey(look: CfLook, shown: { text: string; color: number } | null): number {
+		const dxfFill = look.fill?.kind === "dxf" ? look.fill.fill : null
+
+		if (
+			look.font === null &&
+			dxfFill === null &&
+			look.top === null &&
+			look.bottom === null &&
+			look.left === null &&
+			look.right === null &&
+			look.numFmt === null &&
+			shown === null
+		)
+			return 0
+
+		const text = `${String(idOf(look.font))}|${String(idOf(dxfFill))}|${String(idOf(look.top))},${String(idOf(look.bottom))},${String(idOf(look.left))},${String(idOf(look.right))}|${String(shown?.color ?? -1)}|${look.numFmt === null ? 0 : 1}`
+		let key = this.extraKeys.get(text)
+
+		if (key === undefined) {
+			key = this.extraKeys.size + 1
+			this.extraKeys.set(text, key)
+		}
+
+		return key
 	}
 
 	// The cell's render style with the rules' look over it, interned and set; its index.
@@ -380,6 +422,7 @@ export function conditionalTile(context: SheetReadContext<XlsxDocument>, tile: S
 	if (rules.length === 0) return
 
 	formats.later = readsLater(context, tile.sheet, formats)
+	engineLater(context, tile.sheet, formats)
 
 	// Each rule's cells of the tile, once per set of ranges, from the parts that meet the tile.
 	const covered = new Uint8Array(TILE_ROWS * TILE_COLS)
@@ -430,6 +473,31 @@ export function conditionalTile(context: SheetReadContext<XlsxDocument>, tile: S
 	})
 
 	looks.layers.finish(tile)
+}
+
+// Rules whose formulas only the workbook's engine calculates, on a tile built while it has none (dropped since the ready
+// hook built it: the workbook declared view-only, a failed calculation, a locale change): the engine is built again in
+// the session's own turn, and the rules' tiles patched then. What its ready hook or another tile started is waited for.
+function engineLater(context: SheetReadContext<XlsxDocument>, sheet: SheetId, formats: SheetConditionalFormats): void {
+	const document = context.doc
+	const later = context.later
+
+	if (
+		later === undefined ||
+		document.engine !== null ||
+		!document.allReady ||
+		document.isClosed ||
+		engineLoading(document) ||
+		engineFailed(context) ||
+		!formats.readsEngine()
+	)
+		return
+
+	later(sheet, async own => {
+		await loadEngine(own)
+
+		return { ranges: own.doc.engine === null ? [] : formats.lookRanges() }
+	})
 }
 
 // Statistics with many bands to read again (a structure edit, a large paste) are read in turns of the session's slicing
@@ -486,6 +554,18 @@ export const conditionalFormattingFeature = defineSheetFeature<XlsxDocument>({
 
 		if (formats === null) return { ranges: [] }
 
+		const read = formats.sheetsRead()
+
+		// A spill range reads which arrays are dynamic from the workbook's metadata part, read once before the rules
+		// are calculated; tiles built before then are sent again.
+		if (read.spills) await loadSpills(context)
+
+		// Formulas only the workbook's engine calculates are calculated with it, built first (by the session where its
+		// build shows results anew, which go out as a change); tiles built before then are sent again.
+		const engine = read.engine && document.engine === null
+
+		if (engine) await loadEngine(context)
+
 		// Statistics over the rules' ranges, sliced (a worker host gives none: its own turns then); tiles built meanwhile
 		// leave those rules out and are sent again.
 		formats.warming = true
@@ -498,7 +578,6 @@ export const conditionalFormattingFeature = defineSheetFeature<XlsxDocument>({
 			formats.warming = false
 		}
 
-		const read = formats.sheetsRead()
 		const waiting = document.workbook.sheets.filter(
 			entry =>
 				entry.id !== sheet &&
@@ -507,7 +586,7 @@ export const conditionalFormattingFeature = defineSheetFeature<XlsxDocument>({
 				(read.all || [...read.names].some(name => name.toUpperCase() === entry.name.toUpperCase()))
 		)
 
-		if (waiting.length === 0) return { ranges: warmed }
+		if (waiting.length === 0) return { ranges: read.spills || engine ? formats.lookRanges() : warmed }
 
 		for (const entry of waiting) await document.ready(entry.id, context.slicing, context.signal)
 

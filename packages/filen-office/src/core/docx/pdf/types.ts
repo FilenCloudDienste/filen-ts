@@ -179,6 +179,12 @@ export interface DocxPdfDocument {
 	readonly objects: ReadonlyMap<number, DocxPdfObject>
 	// Image bytes by part name, for the drawings' images.
 	readonly media: ReadonlyMap<string, Uint8Array>
+	// Pictures not in `media`, read as the pages need them so they are not all held at once: by part name, the
+	// first and last index in `pages` that draws it (read before the first, let go after the last).
+	readonly mediaPages?: ReadonlyMap<string, readonly [number, number]>
+	// Reads a picture of mediaPages (null: none to draw). Not plain data: a snapshot posted to another realm goes
+	// without it and is given one there.
+	readonly readMedia?: (partName: string) => Promise<Uint8Array | null>
 	// Bookmarks (internal link targets) by name.
 	readonly destinations: ReadonlyMap<string, { readonly page: number; readonly y: number }>
 	readonly outline: readonly DocxPdfOutlineEntry[]

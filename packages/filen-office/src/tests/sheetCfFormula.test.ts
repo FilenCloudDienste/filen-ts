@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest"
 import { FormulaEvaluator, ruleTruth, type FormulaHost } from "../core/sheet/cf/formula/evaluate"
 import { parseFormula } from "../core/sheet/cf/formula/syntax"
 import { FormulaError, Unsupported, numberText, type FormulaRef, type Scalar } from "../core/sheet/cf/formula/values"
-import { meetsValidation } from "../core/sheet/dv/validate"
+import { listItems, meetsValidation } from "../core/sheet/dv/validate"
 import type { DvRule } from "../core/sheet/dv/rules"
 import { budget } from "./timing"
 
@@ -15,7 +15,8 @@ function grid(
 	cells: Record<string, Scalar>,
 	names: Record<string, string> = {},
 	sheets: Record<string, number> = { One: 0 },
-	extent: { readonly rows: number; readonly cols: number } = { rows: 100, cols: 30 }
+	extent: { readonly rows: number; readonly cols: number } = { rows: 100, cols: 30 },
+	spills: Record<string, { readonly rows: number; readonly cols: number }> = {}
 ): FormulaHost {
 	const key = (sheet: number, row: number, col: number): string => `${String(sheet)}:${String(row)}:${String(col)}`
 	const map = new Map<string, Scalar>()
@@ -54,6 +55,13 @@ function grid(
 			for (const [row, col, value] of found) visit(row, col, value)
 		},
 		extent: () => extent,
+		spill: (sheet, row, col) =>
+			Object.entries(spills).find(([address]) => {
+				const match = /^(?:(\w+)!)?([A-Z]+)(\d+)$/u.exec(address)
+				const column = [...(match?.[2] ?? "")].reduce((acc, char) => acc * 26 + char.charCodeAt(0) - 64, 0) - 1
+
+				return sheets[match?.[1] ?? "One"] === sheet && Number(match?.[3]) - 1 === row && column === col
+			})?.[1] ?? null,
 		sheetByName: name => sheets[Object.keys(sheets).find(candidate => candidate.toUpperCase() === name.toUpperCase()) ?? ""] ?? null,
 		definedName: name => names[name.toUpperCase()] ?? null,
 		today: () => 45_000,
@@ -93,6 +101,16 @@ describe("rule formulas", () => {
 		expect(evaluate(host, '"x"+1')).toBe(FormulaError.VALUE)
 		expect(evaluate(host, "1/0")).toBe(FormulaError.DIV0)
 		expect(evaluate(host, "50%")).toBe(0.5)
+	})
+
+	it("gives 0 to the power 0 as #NUM! and to a negative power as #DIV/0!, by POWER and ^ alike", () => {
+		const host = grid({ A1: 0 })
+
+		for (const formula of ["0^0", "POWER(0,0)", "A1^B1", "POWER(A1,B1)"]) expect(evaluate(host, formula)).toBe(FormulaError.NUM)
+		for (const formula of ["0^-1", "POWER(0,-1)"]) expect(evaluate(host, formula)).toBe(FormulaError.DIV0)
+		expect(evaluate(host, "POWER(2,10)")).toBe(1024)
+		expect(evaluate(host, "POWER(-8,1/3)")).toBe(FormulaError.NUM)
+		expect(evaluate(host, "POWER(10,400)")).toBe(FormulaError.NUM)
 	})
 
 	it("calculates the functions rules use", () => {
@@ -226,6 +244,36 @@ describe("rule formulas", () => {
 		expect(evaluate(host, "B1=B2")).toBe(false)
 		expect(evaluate(host, "B2>B1")).toBe(true)
 		expect(evaluate(host, 'COUNTIF(A1:A3,"="&(A1+A2))')).toBe(1)
+	})
+
+	// Excel's 32,767-character text cap: longer text is #VALUE!, refused before a hostile rule builds it.
+	it("gives #VALUE! for text past 32,767 characters", () => {
+		const long = "a".repeat(32_767)
+		const host = grid({ A1: long, A2: "b".repeat(20_000), A3: "@@", A4: "ß".repeat(20_000) })
+
+		expect(evaluate(host, 'LEN(REPT("a",32767))')).toBe(32_767)
+		expect(evaluate(host, 'REPT("a",32768)')).toBe(FormulaError.VALUE)
+		expect(evaluate(host, 'LEN(A1&"")')).toBe(32_767)
+		expect(evaluate(host, 'A1&"b"')).toBe(FormulaError.VALUE)
+		expect(evaluate(host, 'REPT("a",32767)&REPT("a",32767)')).toBe(FormulaError.VALUE)
+		expect(evaluate(host, "CONCATENATE(A2,A2)")).toBe(FormulaError.VALUE)
+		expect(evaluate(host, "CONCAT(A1:A2)")).toBe(FormulaError.VALUE)
+		expect(evaluate(host, "LEN(CONCAT(A2,A2:A2))")).toBe(FormulaError.VALUE)
+		expect(evaluate(host, 'LEN(SUBSTITUTE(REPT("a",32767),"a",REPT("b",3000)))>0')).toBe(FormulaError.VALUE)
+		expect(evaluate(host, 'SUBSTITUTE(REPT("a",32767),"a",REPT("b",32767))')).toBe(FormulaError.VALUE)
+		expect(evaluate(host, 'LEN(SUBSTITUTE(A1,"a","bb",2))')).toBe(FormulaError.VALUE)
+		expect(evaluate(host, 'LEN(SUBSTITUTE(A1,"aa","b"))')).toBe(16_384)
+		expect(evaluate(host, 'LEN(SUBSTITUTE(REPT("ab",100),"a","xyz"))')).toBe(400)
+		expect(evaluate(host, "TEXT(A2,A3)")).toBe(FormulaError.VALUE)
+		expect(evaluate(host, 'LEN(TEXT(A2,"@"))')).toBe(20_000)
+		expect(evaluate(host, "UPPER(A4)")).toBe(FormulaError.VALUE)
+		expect(evaluate(host, 'ADDRESS(1,1,1,TRUE,REPT("\'",32767))')).toBe(FormulaError.VALUE)
+		expect(evaluate(host, 'ADDRESS(1,1,1,TRUE,"it\'s")')).toBe("'it''s'!$A$1")
+		expect(evaluate(host, 'ADDRESS(1,1,4,TRUE,"Data")')).toBe("Data!A1")
+		expect(evaluate(host, 'LEN(ADDRESS(1,1,4,TRUE,REPT("a",32764)))')).toBe(32_767)
+		expect(evaluate(host, 'ADDRESS(1,1,4,TRUE,REPT("a",32765))')).toBe(FormulaError.VALUE)
+		// A rule built on capped text is simply false, never a broken sheet.
+		expect(ruleTruth(evaluate(host, 'LEN(SUBSTITUTE(REPT("a",32767),"a",REPT("b",3000)))>0'))).toBe(false)
 	})
 })
 
@@ -423,6 +471,7 @@ describe("rule formulas evaluated as one pass", () => {
 				host.forEach(ref, visit)
 			},
 			extent: sheet => host.extent(sheet),
+			spill: (sheet, row, col) => host.spill(sheet, row, col),
 			sheetByName: name => host.sheetByName(name),
 			definedName: (name, sheet) => host.definedName(name, sheet),
 			today: () => host.today(),
@@ -525,5 +574,54 @@ describe("rule formulas evaluated as one pass", () => {
 		expect(meetsValidation(rule, { sheet: 0, row: 2, col: 0 }, "x", host)).toBe(false)
 		expect(meetsValidation(rule, { sheet: 0, row: 2, col: 0 }, "z", host)).toBe(true)
 		expect(meetsValidation(rule, { sheet: 0, row: 0, col: 0 }, "y", host)).toBe(false)
+	})
+})
+
+describe("spill range references in rule formulas", () => {
+	// A1 spills Red, Green, Blue over A1:A3; D1 holds a dynamic array blocked (#SPILL!); C1 a plain value.
+	const host = grid(
+		{ A1: "Red", A2: "Green", A3: "Blue", A4: "Extra", C1: 1, D1: FormulaError.of("#SPILL!") },
+		{},
+		{ One: 0 },
+		{ rows: 100, cols: 30 },
+		{ A1: { rows: 3, cols: 1 }, D1: { rows: 2, cols: 1 } }
+	)
+
+	it("read what the array at the cell spills over now, #REF! where it holds none", () => {
+		expect(evaluate(host, "COUNTA(_xlfn.ANCHORARRAY($A$1))")).toBe(3)
+		expect(evaluate(host, "ROWS(_xlfn.ANCHORARRAY(A1))")).toBe(3)
+		expect(evaluate(host, "_xlfn.ANCHORARRAY($C$1)")).toEqual(FormulaError.REF)
+		expect(evaluate(host, "_xlfn.ANCHORARRAY($A$1:$A$2)")).toEqual(FormulaError.REF)
+		expect(evaluate(host, "_xlfn.ANCHORARRAY($D$1)")).toEqual(FormulaError.of("#SPILL!"))
+	})
+
+	it("offer and accept a list's items from it", () => {
+		const rule: DvRule = {
+			ranges: [{ startRow: 0, startCol: 1, endRow: 0, endCol: 1 }],
+			type: "list",
+			operator: "between",
+			formula1: "_xlfn.ANCHORARRAY($A$1)",
+			formula2: null,
+			allowBlank: false,
+			hideDropDown: false,
+			showInputMessage: false,
+			showErrorMessage: true,
+			errorStyle: "stop",
+			errorTitle: null,
+			error: null,
+			promptTitle: null,
+			prompt: null,
+			extended: false
+		}
+		const cell = { sheet: 0, row: 0, col: 1 }
+		const items = listItems(rule, cell, host, (sheet, row, col) => {
+			const text = String(host.value(sheet, row, col))
+
+			return { text, input: text }
+		})
+
+		expect(items?.map(item => item.text)).toEqual(["Red", "Green", "Blue"])
+		expect(meetsValidation(rule, cell, "green", host)).toBe(true)
+		expect(meetsValidation(rule, cell, "Extra", host)).toBe(false)
 	})
 })

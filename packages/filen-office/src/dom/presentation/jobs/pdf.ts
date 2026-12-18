@@ -2,8 +2,11 @@ import type { PdfBlobLike, PdfDecodedImage } from "../../../core/pdfwrite/index"
 import { refused, type SlideRef } from "../../../core/presentation/model"
 import { handoutPage, pageCount, type HandoutsPerPage, type SlideExport } from "../../../core/presentation/pages"
 import type { DocxPdfExportReport } from "../../docx/pdfClient"
-import { PresentationPdf, type PresentationPdfReport } from "../pdf"
+import type { SlideLayer } from "../../../core/presentation/output"
+import { PresentationPdf, type PresentationPdfEffects, type PresentationPdfReport } from "../pdf"
 import { presentationJobsRealm, registerFaces, type JobsRealm } from "../raster"
+import type { RealmCanvas } from "../services"
+import { DecodedPictures, rasterizeLayerEffects } from "../thumbs"
 import type { JobDefinition, JobSession } from "./registry"
 
 // PDF of slides (one per page), notes pages (one per slide) or handouts (1, 2, 3, 4, 6 or 9 slides per page), read
@@ -46,6 +49,26 @@ async function svgPixels(realm: JobsRealm, session: JobSession, part: string, si
 	} finally {
 		bitmap.close()
 	}
+}
+
+// A layer's outer effects drawn by the realm's canvas, its pictures read from the session and decoded once for the
+// export (a master's picture on every slide).
+async function effectsPixels(
+	canvas: RealmCanvas,
+	pictures: DecodedPictures,
+	session: JobSession,
+	layer: SlideLayer,
+	size: { readonly width: number; readonly height: number },
+	pixelsPerPx: number
+): Promise<PresentationPdfEffects | undefined> {
+	const image = session.image
+	const raster = await rasterizeLayerEffects(layer, size, pixelsPerPx, {
+		canvas,
+		pictures,
+		read: async part => (image === undefined ? null : ((await image(part))?.bytes ?? null))
+	})
+
+	return raster === undefined ? undefined : { box: raster.box, image: { width: raster.width, height: raster.height, rgba: raster.rgba } }
 }
 
 // The PDF's report as the Word document's export gives it: a picture left out is content the pages lack.
@@ -95,6 +118,8 @@ export const pdfJob: JobDefinition<"pdf"> = {
 		if (realm.fonts !== undefined) await registerFaces(realm.fonts, faces)
 
 		const image = session.image
+		const canvas = realm.canvas
+		const pictures = canvas === undefined ? undefined : new DecodedPictures()
 		const pdf = await PresentationPdf.create(
 			{
 				assets: realm.assets,
@@ -111,7 +136,13 @@ export const pdfJob: JobDefinition<"pdf"> = {
 			{
 				faces,
 				image: part => (image === undefined ? Promise.resolve(null) : image(part)),
-				...(realm.canvas?.svg === undefined ? {} : { svg: (part: string, side: number) => svgPixels(realm, session, part, side) })
+				...(realm.canvas?.svg === undefined ? {} : { svg: (part: string, side: number) => svgPixels(realm, session, part, side) }),
+				...(canvas === undefined || pictures === undefined
+					? {}
+					: {
+							effects: (layer: SlideLayer, size: { readonly width: number; readonly height: number }, pixelsPerPx: number) =>
+								effectsPixels(canvas, pictures, session, layer, size, pixelsPerPx)
+						})
 			}
 		)
 
@@ -152,6 +183,7 @@ export const pdfJob: JobDefinition<"pdf"> = {
 			return { kind: "done", bytes: result.size, contentType: "application/pdf", pdf: reportOf(result.report) }
 		} finally {
 			pdf.close()
+			pictures?.clear()
 		}
 	}
 }

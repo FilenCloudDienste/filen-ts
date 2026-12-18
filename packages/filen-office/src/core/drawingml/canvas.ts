@@ -46,11 +46,13 @@ import {
 	boundsThrough,
 	clamp,
 	finite,
-	genericFamily,
+	fontFamilyOf,
+	FONT_FAMILY,
 	index,
 	insetOf,
 	lineBaseline,
 	linearGradientLine,
+	linePieces,
 	MAX_COORD,
 	matrixOf,
 	mixRgba,
@@ -64,8 +66,6 @@ import {
 	rgbaOf,
 	runPx,
 	stopCount,
-	symbolBullet,
-	type BodyLine,
 	type Matrix,
 	type RunBudget
 } from "./paintShared"
@@ -193,8 +193,7 @@ const MAX_SURFACE_SIDE = 4096
 const MAX_SURFACE_PIXELS = 4096 * 2048
 // Rows recoloured at a time.
 const RECOLOR_BAND = 128
-// A drawing's family list (an internal alias and a generic family), and a text style's CSS font (page.ts's rule).
-const FONT_FAMILY = /^(?:"[A-Za-z0-9_-]{1,128}", )?(?:serif|sans-serif|monospace)$/
+// A text style's CSS font (page.ts's rule).
 const CSS_FONT =
 	/^(?:italic )?\d{1,4} \d{1,5}(?:\.\d{1,3})? ?px (?:"[A-Za-z0-9_-]{1,128}", )?(?:serif|sans-serif|monospace|cursive|fantasy|system-ui)$/
 const FALLBACK_FONT = "400 16px serif"
@@ -224,6 +223,30 @@ export function canvasColor(color: Rgba): string {
 // Device pixels per unit of `m` (the square root of its area scale).
 function scaleOf(m: Matrix): number {
 	return Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2]))
+}
+
+// A picture recoloured for its effects: `from` the decode it was made from, `canvas` the result (null when no scratch
+// canvas could be had, the decode then drawn as it is).
+interface Recolored<I> {
+	readonly from: I
+	readonly canvas: I | null
+}
+
+// Recoloured pictures, by paint context and image: a context lives as long as its decodes (a slide's thumbnail, its
+// effect copies and its show layers all paint through one), so a picture is recoloured once for all of them, not on
+// every paint. Both keys are weak: an entry goes with its context or its drawing.
+const recoloredPictures = new WeakMap<CanvasPaintContext<CanvasSized>, WeakMap<DrawingImage, Recolored<CanvasSized>>>()
+
+function recoloredOf<I extends CanvasSized>(context: CanvasPaintContext<I>): WeakMap<DrawingImage, Recolored<I>> {
+	let cache = recoloredPictures.get(context)
+
+	if (cache === undefined) {
+		cache = new WeakMap()
+		recoloredPictures.set(context, cache)
+	}
+
+	// Only this context's pictures are ever stored under it, so they are its own I.
+	return cache as WeakMap<DrawingImage, Recolored<I>>
 }
 
 function px3(value: number): string {
@@ -361,7 +384,6 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 	private readonly runs: RunBudget = { left: MAX_RUNS }
 	private readonly chains = new Map<number, readonly number[] | undefined>()
 	private readonly patterns = new Map<number, CanvasPatternLike | null>()
-	private readonly recolored = new Map<DrawingImage, I | null>()
 	// The scratch canvas masked outlines and meshes draw on, grown as they need (never tiles or recoloured pictures,
 	// which stay referenced).
 	private scratchSurface: CanvasSurface<I> | undefined = undefined
@@ -369,16 +391,20 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 	private ctx: Canvas2DLike<I>
 	private readonly data: DrawingData
 	private readonly context: CanvasPaintContext<I>
+	private readonly recolored: WeakMap<DrawingImage, Recolored<I>>
 	// Drawing space → device.
 	private readonly base: Matrix
 	// The item being drawn: its local space → device.
 	private local: Matrix = IDENTITY_MATRIX
+	// A shadow's silhouette is being drawn (castShadow).
+	private casting = false
 
 	constructor(ctx: Canvas2DLike<I>, data: DrawingData, base: Matrix, context: CanvasPaintContext<I>) {
 		this.ctx = ctx
 		this.data = data
 		this.base = base
 		this.context = context
+		this.recolored = recoloredOf(context)
 	}
 
 	private place(m: Matrix): void {
@@ -651,8 +677,11 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 					break
 			}
 
-			this.shadow(index(data.itemInts[i + ItemInt.SHADOW]))
+			const shadow = index(data.itemInts[i + ItemInt.SHADOW])
+
 			this.local = multiply(this.base, matrixOf(data.itemFloats, f))
+
+			if (!this.castShadow(shadow, i, f, flags)) this.shadow(shadow)
 
 			switch (data.itemInts[i + ItemInt.KIND]) {
 				case ItemKind.PATH:
@@ -672,25 +701,181 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		}
 	}
 
-	// a:outerShdw as the context's shadow, offset and blurred in drawing space (the canvas takes device pixels).
-	private shadow(shadowIndex: number): void {
+	// The drawable shadow at an index: undefined for none, or one out of range.
+	private shadowAt(shadowIndex: number): Shadow | undefined {
 		const shadow: Shadow | undefined = shadowIndex < 0 ? undefined : this.data.shadows[shadowIndex]
 
-		if (shadow === undefined || shadow === null) return
+		if (shadow === undefined || shadow === null) return undefined
 
-		const color = rgbaOf(shadow.color)
 		const { dx, dy, blur } = shadow
 
-		if (!Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(blur)) return
-		if (Math.abs(dx) > 4096 || Math.abs(dy) > 4096 || blur < 0 || blur > 1024 || (color & 255) === 0) return
+		if (!Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(blur)) return undefined
+		if (Math.abs(dx) > 4096 || Math.abs(dy) > 4096 || blur < 0 || blur > 1024 || (rgbaOf(shadow.color) & 255) === 0) return undefined
 
+		return shadow
+	}
+
+	// The context's shadow, offset (dx, dy) and blurred in drawing space, plus `away` device px along x.
+	private castWith(shadow: Shadow, away: number): void {
 		const m = this.base
 
-		this.ctx.shadowColor = canvasColor(color)
-		this.ctx.shadowOffsetX = m[0] * dx + m[2] * dy
-		this.ctx.shadowOffsetY = m[1] * dx + m[3] * dy
+		this.ctx.shadowColor = canvasColor(rgbaOf(shadow.color))
+		this.ctx.shadowOffsetX = m[0] * shadow.dx + m[2] * shadow.dy + away
+		this.ctx.shadowOffsetY = m[1] * shadow.dx + m[3] * shadow.dy
 		// SVG's stdDeviation is blur / 2; a canvas shadow's σ is shadowBlur / 2.
-		this.ctx.shadowBlur = blur * scaleOf(m)
+		this.ctx.shadowBlur = shadow.blur * scaleOf(m)
+	}
+
+	// a:outerShdw as the context's shadow, offset and blurred in drawing space (the canvas takes device pixels).
+	private shadow(shadowIndex: number): void {
+		const shadow = this.shadowAt(shadowIndex)
+
+		if (shadow !== undefined) this.castWith(shadow, 0)
+	}
+
+	// A shadow with its own shape (scaled or skewed, Shadow.matrix) under a path or picture item: the item's silhouette
+	// drawn through that transform wholly left of the canvas (device x < 0, wherever the drawing is placed on it), its
+	// canvas shadow carried back onto it, so only the shadow lands; the item itself then draws without one. False when
+	// the item's shadow is a plain offset copy.
+	private castShadow(shadowIndex: number, i: number, f: number, flags: number): boolean {
+		const shadow = this.shadowAt(shadowIndex)
+		const kind = this.data.itemInts[i + ItemInt.KIND]
+
+		if (shadow === undefined || !Array.isArray(shadow.matrix) || (kind !== ItemKind.PATH && kind !== ItemKind.IMAGE)) return false
+
+		const transform = matrixOf(shadow.matrix)
+
+		if (!transform.every(Number.isFinite)) return false
+
+		const { ctx } = this
+		const local = this.local
+		const silhouette = multiply(this.base, multiply(matrixOf(this.data.itemFloats, f), transform))
+		const reach = this.reach(i, f, silhouette)
+
+		if (reach === undefined) return false
+
+		const away = Math.max(0, reach)
+
+		ctx.save()
+
+		try {
+			this.castWith(shadow, away)
+			this.local = multiply([1, 0, 0, 1, -away, 0], silhouette)
+			this.casting = true
+
+			if (kind === ItemKind.PATH) this.pathSilhouette(i, f, flags)
+			else this.imageSilhouette(i, f)
+		} finally {
+			this.casting = false
+			this.local = local
+			ctx.restore()
+		}
+
+		return true
+	}
+
+	// The device x (px) an item's silhouette reaches rightmost under `m` (its local space -> device): its path's points
+	// (a curve stays within its control points) or its box, widened by its outline (miter joins and line ends included)
+	// and a pixel of antialiasing; undefined when it has no finite extent.
+	private reach(i: number, f: number, m: Matrix): number | undefined {
+		const { data } = this
+		const ints = data.itemInts
+		const coords = data.coords
+		const first = index(ints[i + ItemInt.FIRST_COMMAND])
+		const count = index(ints[i + ItemInt.COMMAND_COUNT])
+		let at = index(ints[i + ItemInt.FIRST_COORD])
+		let reach = -Infinity
+		const point = (x: number, y: number): void => {
+			reach = Math.max(reach, m[0] * x + m[2] * y + m[4])
+		}
+
+		if (first >= 0 && count > 0 && at >= 0) {
+			const end = Math.min(data.commands.length, first + count)
+
+			for (let k = first; k < end; k++) {
+				const needed = PATH_COMMAND_COORDS[data.commands[k] ?? -1] ?? -1
+
+				if (needed < 0 || at + needed > coords.length) break
+
+				for (let c = 0; c + 1 < needed; c += 2)
+					point(clamp(coords[at + c], -MAX_COORD, MAX_COORD, 0), clamp(coords[at + c + 1], -MAX_COORD, MAX_COORD, 0))
+
+				at += needed
+			}
+		} else {
+			const [x, y, width, height] = this.box(f)
+
+			point(x, y)
+			point(x + width, y)
+			point(x, y + height)
+			point(x + width, y + height)
+		}
+
+		const stroke = index(ints[i + ItemInt.STROKE])
+		const line: Stroke | undefined = stroke < 0 ? undefined : data.strokes[stroke]
+		// Half the width times the miter limit at a join; line ends reach a few widths.
+		const outline =
+			line === undefined || line === null
+				? 0
+				: (clamp(line.width, 0, 10_000, 1) || 1) *
+					(clamp(line.miterLimit, 1, 100, 8) / 2 + 6) *
+					(Math.hypot(m[0], m[1]) + Math.hypot(m[2], m[3]))
+		const total = reach + outline + 1
+
+		return Number.isFinite(total) ? total : undefined
+	}
+
+	// A path item's fill and outline as the shadow sees them: area paints (clipped to the path) fill solid.
+	private pathSilhouette(i: number, f: number, flags: number): void {
+		const { ctx, data } = this
+		const ints = data.itemInts
+		const rule = (flags & ItemFlag.EVEN_ODD) !== 0 ? "evenodd" : "nonzero"
+		const box = this.box(f)
+		const fill = index(ints[i + ItemInt.FILL])
+		const paint = fill < 0 ? undefined : data.paints[fill]
+
+		if (!this.path(i)) return
+
+		if (paint !== undefined && paint !== null) {
+			const style = this.styleOf(fill, paint, box, flags & ITEM_FILL_MODIFIER_MASK)
+
+			if (style !== null) {
+				ctx.fillStyle = style === undefined ? canvasColor(0x000000ff) : style
+				ctx.fill(rule)
+			}
+		}
+
+		const stroke = index(ints[i + ItemInt.STROKE])
+		const line: Stroke | undefined = stroke < 0 ? undefined : data.strokes[stroke]
+
+		if (line !== undefined && line !== null) this.strokePath(line, box, i, rule)
+	}
+
+	// A picture item as the shadow sees it: the picture itself (its transparency casts none), or its clip shape solid.
+	private imageSilhouette(i: number, f: number): void {
+		const { ctx, data } = this
+		const [x, y, width, height] = this.box(f)
+
+		if (!(width > 0 && height > 0)) return
+
+		const image = data.images[index(data.itemInts[i + ItemInt.REF])]
+		const cropped = image !== undefined && image !== null && insetOf(image.crop, -10, 1).some(side => side < 0)
+
+		ctx.fillStyle = canvasColor(0x000000ff)
+
+		// A clip (the shape, or a padding crop's box) would cut the far-off copy away with its shadow.
+		if (index(data.itemInts[i + ItemInt.COMMAND_COUNT]) > 0) {
+			if (this.path(i)) ctx.fill("nonzero")
+
+			return
+		}
+
+		this.place(this.local)
+
+		const decoded = image === undefined || image === null || cropped ? undefined : this.source(image, this.local, width, height)
+
+		if (image === undefined || image === null || decoded === undefined) ctx.fillRect(x, y, width, height)
+		else this.pictureOn(ctx, decoded, image, x, y, width, height)
 	}
 
 	private box(f: number): Box {
@@ -889,11 +1074,13 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 					break
 				}
 
-				// Stretched over the box minus a:fillRect (an implicit tile is approximated the same way).
+				// Stretched over the box minus a:fillRect (an implicit tile is approximated the same way, in the plane its
+				// matrix places).
 				const [left, top, right, bottom] = insetOf(paint.stretch, -10, 1)
+				const m = tile !== undefined && Array.isArray(tile.matrix) ? multiply(this.local, matrixOf(tile.matrix)) : this.local
 
-				this.place(this.local)
-				this.picture(image, x + left * width, y + top * height, width * (1 - left - right), height * (1 - top - bottom))
+				this.place(m)
+				this.picture(image, m, x + left * width, y + top * height, width * (1 - left - right), height * (1 - top - bottom))
 				break
 			}
 			case "shaded": {
@@ -946,7 +1133,7 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 
 		if (tile.clamp === true) {
 			this.place(m)
-			this.picture(image, 0, 0, width, height)
+			this.picture(image, m, 0, 0, width, height)
 
 			return
 		}
@@ -965,12 +1152,11 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		const pixelsWide = Math.max(1, Math.round(cellWidth * scale))
 		const pixelsHigh = Math.max(1, Math.round(cellHeight * scale))
 		const surface = this.context.surface?.(pixelsWide, pixelsHigh)
-		const decoded = this.source(image)
-
-		if (surface === undefined || decoded === undefined) return
-
 		const sx = pixelsWide / cellWidth
 		const sy = pixelsHigh / cellHeight
+		const decoded = this.source(image, [sx, 0, 0, sy, 0, 0], width, height)
+
+		if (surface === undefined || decoded === undefined) return
 		const copies: readonly (readonly [number, number])[] = [
 			[1, 1],
 			...(flipX ? ([[-1, 1]] as const) : []),
@@ -1070,7 +1256,8 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 				closedCommands(this.data.commands, index(ints[i + ItemInt.FIRST_COMMAND]), index(ints[i + ItemInt.COMMAND_COUNT]))
 		)
 
-		if (mask !== undefined && this.maskedStroke(i, mask, dashList, rule)) return
+		// A shadow's far-off silhouette outlines as one pen (the mask's scratch layer covers on-canvas bounds only).
+		if (mask !== undefined && !this.casting && this.maskedStroke(i, mask, dashList, rule)) return
 
 		ctx.stroke()
 	}
@@ -1190,50 +1377,67 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 
 	// --- Pictures ---
 
-	// The decoded picture to draw for an image, recoloured once per painting when its effects ask for it.
-	private source(image: DrawingImage): I | undefined {
+	// The decoded picture to draw for an image, recoloured when its effects ask for it. The picture is drawn into
+	// (width, height) of `m`'s space (its crop's part of it, as pictureOn draws), so it is recoloured at the pixels that
+	// box shows at most, never past its decode or the scratch budget. The recoloured canvas is kept with the paint
+	// context and grows when a later paint shows the picture larger.
+	private source(image: DrawingImage, m: Matrix, width: number, height: number): I | undefined {
 		const decoded = this.context.image(image)
 
 		if (decoded === undefined || !recolors(image)) return decoded
 
+		const [left, top, right, bottom] = insetOf(image.crop, -10, 1)
+		const cropWidth = Math.max(1 - left - right, 0.0001)
+		const cropHeight = Math.max(1 - top - bottom, 0.0001)
+		// The whole picture's device pixels along each of its axes.
+		const shownWidth = Math.ceil((Math.hypot(m[0], m[1]) * Math.abs(width)) / cropWidth)
+		const shownHeight = Math.ceil((Math.hypot(m[2], m[3]) * Math.abs(height)) / cropHeight)
 		const known = this.recolored.get(image)
+		// The surface for (w, h) device pixels: never past the decode, then within the scratch budget.
+		const capped = (w: number, h: number): readonly [number, number] => {
+			const wide = clamp(w, 1, Math.max(decoded.width, 1), 1)
+			const high = clamp(h, 1, Math.max(decoded.height, 1), 1)
+			const scale = Math.min(1, MAX_SURFACE_SIDE / wide, MAX_SURFACE_SIDE / high, Math.sqrt(MAX_SURFACE_PIXELS / (wide * high)))
 
-		if (known !== undefined) return known ?? decoded
+			return [Math.max(1, Math.floor(wide * scale)), Math.max(1, Math.floor(high * scale))]
+		}
 
-		const scale = Math.min(
-			1,
-			MAX_SURFACE_SIDE / Math.max(decoded.width, 1),
-			Math.sqrt(MAX_SURFACE_PIXELS / Math.max(decoded.width * decoded.height, 1))
-		)
-		const width = Math.max(1, Math.floor(decoded.width * scale))
-		const height = Math.max(1, Math.floor(decoded.height * scale))
-		const surface = this.context.surface?.(width, height)
+		const need = capped(shownWidth, shownHeight)
+		const held = known?.from === decoded ? known.canvas : undefined
+
+		if (held === null) return decoded
+		if (held !== undefined && held.width >= need[0] && held.height >= need[1]) return held
+
+		// Grown to cover what it held too, unless the budget would then cut it below what this paint needs.
+		const grown = held === undefined ? need : capped(Math.max(shownWidth, held.width), Math.max(shownHeight, held.height))
+		const [surfaceWidth, surfaceHeight] = grown[0] >= need[0] && grown[1] >= need[1] ? grown : need
+		const surface = this.context.surface?.(surfaceWidth, surfaceHeight)
 
 		if (surface === undefined) {
-			this.recolored.set(image, null)
+			this.recolored.set(image, { from: decoded, canvas: null })
 
 			return decoded
 		}
 
-		surface.context.drawImage(decoded, 0, 0, width, height)
+		surface.context.drawImage(decoded, 0, 0, surfaceWidth, surfaceHeight)
 
 		// In bands, so the pixels held at once stay bounded.
-		for (let top = 0; top < height; top += RECOLOR_BAND) {
-			const rows = Math.min(RECOLOR_BAND, height - top)
-			const band = surface.context.getImageData(0, top, width, rows)
+		for (let top = 0; top < surfaceHeight; top += RECOLOR_BAND) {
+			const rows = Math.min(RECOLOR_BAND, surfaceHeight - top)
+			const band = surface.context.getImageData(0, top, surfaceWidth, rows)
 
 			recolorPixels(band.data, image)
 			surface.context.putImageData(band, 0, top)
 		}
 
-		this.recolored.set(image, surface.canvas)
+		this.recolored.set(image, { from: decoded, canvas: surface.canvas })
 
 		return surface.canvas
 	}
 
 	// Draws `image` into (x, y, width, height) of the current space with its crop and opacity.
-	private picture(image: DrawingImage, x: number, y: number, width: number, height: number): void {
-		const decoded = this.source(image)
+	private picture(image: DrawingImage, m: Matrix, x: number, y: number, width: number, height: number): void {
+		const decoded = this.source(image, m, width, height)
 
 		if (decoded === undefined) {
 			this.placeholder(x, y, width, height)
@@ -1316,7 +1520,7 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		this.place(this.local)
 
 		if (image === undefined || image === null) this.placeholder(x, y, width, height)
-		else this.picture(image, x, y, width, height)
+		else this.picture(image, this.local, x, y, width, height)
 	}
 
 	// --- Text ---
@@ -1324,7 +1528,7 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 	private family(textIndex: number, font: string): string {
 		const resolved = Array.isArray(this.data.textFonts) ? this.data.textFonts[textIndex] : undefined
 
-		return typeof resolved === "string" && FONT_FAMILY.test(resolved) ? resolved : genericFamily(font)
+		return typeof resolved === "string" && FONT_FAMILY.test(resolved) ? resolved : fontFamilyOf(this.data.runFonts, font)
 	}
 
 	private runFont(run: TextRun, size: number, family: string): string {
@@ -1400,6 +1604,26 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		}
 
 		return width
+	}
+
+	// Strokes a run's glyph outline (a:rPr a:ln) over its fill, in the current font; `scale` is the autofit scale.
+	private outline(text: string, run: TextRun, x: number, y: number, scale: number): void {
+		const outline = run.outline
+
+		if (typeof outline !== "object" || outline === null) return
+
+		const color = rgbaOf(outline.color)
+
+		if ((color & 255) === 0) return
+
+		const { ctx } = this
+
+		ctx.save()
+		ctx.strokeStyle = canvasColor(color)
+		ctx.lineWidth = Math.max(0.1, clamp(outline.width, 0, 100, 0.75) * PX_PER_PT * scale)
+		ctx.lineJoin = "round"
+		ctx.strokeText(text, x, y)
+		ctx.restore()
 	}
 
 	private runState(run: TextRun, size: number, family: string): void {
@@ -1540,19 +1764,36 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		}
 	}
 
-	// Rich text laid out as the SVG painter lays it out: a line per paragraph or line break, no wrapping, anchored in
-	// the box (rotated with the body and its vertical direction).
+	// Rich text wrapped at the text rectangle's width (or a column's), anchored in the box (rotated with the body and
+	// its vertical direction).
 	private bodyItem(text: Extract<DrawingText, { kind: "body" }>, f: number): void {
 		const body = text.body
 
 		if (typeof body !== "object" || body === null || !Array.isArray(text.paragraphs)) return
 
-		const frame = bodyFrame(body, text.paragraphs, this.box(f), this.runs)
+		const { ctx } = this
+		// The context's font changes only when the run (or its size) does.
+		let stateRun: TextRun | undefined
+		let statePx = 0
+		const use = (run: TextRun, px: number): void => {
+			if (run === stateRun && px === statePx) return
+
+			this.runState(run, px, fontFamilyOf(this.data.runFonts, run.font))
+			stateRun = run
+			statePx = px
+		}
+		const measure = (value: string, run: TextRun, px: number): number => {
+			use(run, px)
+
+			return ctx.measureText(value).width
+		}
+		const frame = bodyFrame(body, text.paragraphs, this.box(f), this.runs, measure)
 
 		if (frame === null) return
 
-		const { left, right, rotation, cx, cy, scale } = frame
+		const { left, right, rotation, cx, cy, scale, columnStep } = frame
 		let cursor = frame.top
+		let column = 0
 
 		if (rotation !== 0) {
 			const radians = (rotation * Math.PI) / 180
@@ -1562,52 +1803,32 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 			this.place(multiply(this.local, [cos, sin, -sin, cos, cx - cos * cx + sin * cy, cy - sin * cx - cos * cy]))
 		}
 
-		this.ctx.textAlign = "left"
+		ctx.textAlign = "left"
 
 		for (const line of frame.lines) {
+			if (line.column !== column) {
+				column = line.column
+				cursor = frame.top
+			}
+
+			const shift = column * columnStep
+
 			cursor += line.before
-			this.bodyLine(line, left, right, lineBaseline(line, cursor), scale)
+
+			const baseline = lineBaseline(line, cursor)
+
+			for (const piece of linePieces(line, left + shift, right + shift, measure, scale)) {
+				const run = piece.run
+				const size = runPx(run, scale)
+				const raise = clamp(run.baseline, -1, 1, 0) * clamp(run.size, 1, 1000, 11) * PX_PER_PT * scale
+				const color = rgbaOf(run.color)
+
+				use(run, size)
+				this.show(piece.text, run, piece.x, baseline - raise, size, (color & 255) === 0 ? null : canvasColor(color))
+				this.outline(piece.text, run, piece.x, baseline - raise, scale)
+			}
+
 			cursor += line.height + line.after
-		}
-	}
-
-	private bodyLine(line: BodyLine, left: number, right: number, baseline: number, scale: number): void {
-		const { ctx } = this
-		const paragraph = line.paragraph
-		const runs = paragraph.runs
-		const marginLeft = clamp(paragraph.marginLeft, -10_000, 10_000, 0) + (line.first ? clamp(paragraph.indent, -10_000, 10_000, 0) : 0)
-		const pieces: { readonly text: string; readonly run: TextRun; readonly size: number; readonly width: number }[] = []
-		const firstRun = runs[line.from]
-		const add = (value: string, run: TextRun): void => {
-			if (value === "") return
-
-			const size = runPx(run, scale)
-
-			this.runState(run, size, genericFamily(run.font))
-			pieces.push({ text: value, run, size, width: ctx.measureText(value).width })
-		}
-
-		if (line.first && typeof paragraph.bullet === "string" && paragraph.bullet !== "" && firstRun !== undefined)
-			add(`${symbolBullet(paragraph.bulletFont) ? "•" : paragraph.bullet} `, { ...firstRun, baseline: 0 })
-
-		for (let r = line.from; r < line.to; r++) {
-			const run = runs[r]
-
-			if (run !== undefined && typeof run.text === "string") add(run.caps === "all" ? run.text.toUpperCase() : run.text, run)
-		}
-
-		if (pieces.length === 0) return
-
-		const widths = pieces.reduce((sum, piece) => sum + piece.width, 0)
-		let x = paragraph.align === "ctr" ? (left + right) / 2 - widths / 2 : paragraph.align === "r" ? right - widths : left + marginLeft
-
-		for (const piece of pieces) {
-			const shift = clamp(piece.run.baseline, -1, 1, 0) * clamp(piece.run.size, 1, 1000, 11) * PX_PER_PT * scale
-			const color = rgbaOf(piece.run.color)
-
-			this.runState(piece.run, piece.size, genericFamily(piece.run.font))
-			this.show(piece.text, piece.run, x, baseline - shift, piece.size, (color & 255) === 0 ? null : canvasColor(color))
-			x += piece.width
 		}
 	}
 }
@@ -2049,25 +2270,42 @@ class CanvasTextPainter<I> {
 	}
 
 	// Shadows and glows behind the glyphs, as the DOM painter's text-shadow draws them (a glow: two unoffset shadows at
-	// its radius and half of it): each the canvas shadow of a copy drawn far off the canvas, so only the shadow lands.
-	// `placed` is the transform the copy is drawn under (the base with the fragment's width scale); the shadow offset is
-	// a device-space distance, so the copy's displacement comes from `placed` and the shadow's own from the base.
+	// its radius and half of it): each the canvas shadow of a copy drawn wholly left of the canvas (device x < 0,
+	// wherever the page is placed on it), so only the shadow lands. `placed` is the transform the glyphs are drawn
+	// under (the base with the fragment's width scale); the copy is moved `away` device px left, and the shadow offset
+	// (device px) carries it back plus the shadow's own offset through the base.
 	private effects(effects: CanvasTextEffects, placed: Matrix, text: string, x: number, y: number, fill: unknown): void {
 		const { ctx } = this
 		const m = this.base
 		const scale = scaleOf(m)
-		// Far beyond the page in page px, carried back by the shadow offset in device px.
-		const away = Math.max(clamp(this.text.page.width, 0, MAX_COORD, 0), clamp(this.text.page.height, 0, MAX_COORD, 0), 1) * 4
+		const width = clamp(ctx.measureText(text).width, 0, MAX_COORD, 0)
+		// The glyphs' reach around their origin, in placed px: their advance, and the page's size for their height.
+		const reach = Math.max(width, clamp(this.text.page.width, 0, MAX_COORD, 0), clamp(this.text.page.height, 0, MAX_COORD, 0), 1)
+		let right = -Infinity
+
+		for (const [px, py] of [
+			[x - reach, y - reach],
+			[x + width + reach, y - reach],
+			[x - reach, y + reach],
+			[x + width + reach, y + reach]
+		] as const) {
+			right = Math.max(right, placed[0] * px + placed[2] * py + placed[4])
+		}
+
+		if (!Number.isFinite(right)) return
+
+		const away = Math.max(0, right + 1)
 		const cast = (color: number, blur: number, dx: number, dy: number): void => {
 			if ((color & 255) === 0) return
 
 			ctx.save()
+			ctx.setTransform(placed[0], placed[1], placed[2], placed[3], placed[4] - away, placed[5])
 			ctx.shadowColor = canvasColor(color)
 			ctx.shadowBlur = Math.max(0, blur) * scale
-			ctx.shadowOffsetX = placed[0] * away + m[0] * dx + m[2] * dy
-			ctx.shadowOffsetY = placed[1] * away + m[1] * dx + m[3] * dy
+			ctx.shadowOffsetX = away + m[0] * dx + m[2] * dy
+			ctx.shadowOffsetY = m[1] * dx + m[3] * dy
 			ctx.fillStyle = fill === null ? "#000000" : fill
-			ctx.fillText(text, x - away, y)
+			ctx.fillText(text, x, y)
 			ctx.restore()
 		}
 

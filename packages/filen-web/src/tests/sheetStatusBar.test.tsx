@@ -121,9 +121,9 @@ describe("the status bar", () => {
 
 		const { container } = render(
 			<GridHarness model={model}>
-				{grid => (
+				{() => (
 					<SheetStatusBar
-						grid={grid}
+						model={model}
 						session={sessionOf(model)}
 						cellless={false}
 					/>
@@ -168,9 +168,9 @@ describe("the status bar's circular references", () => {
 
 		render(
 			<GridHarness model={model}>
-				{grid => (
+				{() => (
 					<SheetStatusBar
-						grid={grid}
+						model={model}
 						session={sessionOf(model)}
 						cellless={false}
 					/>

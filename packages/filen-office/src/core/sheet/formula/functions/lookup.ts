@@ -3,9 +3,12 @@ import { lastLineValue, uniformTail, type Plugin } from "./blankTails"
 import {
 	ARRAY_ARGUMENTS,
 	naError,
+	refError,
 	SheetFunctionPlugin,
 	unmodeledError,
+	unwrap,
 	valueError,
+	type PluginAst,
 	type PluginCall,
 	type PluginScalar,
 	type PluginState
@@ -140,6 +143,102 @@ export function installWildcardMatch(): void {
 		const index = search.advancedFind(value => typeof value === "string" && test(value), range, FIRST)
 
 		return index < 0 ? naError() : index + 1
+	}
+}
+
+type TableSearch = { readonly ordering: "asc" | "none"; readonly ifNoMatch: "returnLowerBound" | "returnNotFound" }
+type DoLookup = (key: PluginScalar, table: SimpleRangeValue, index: number, search: TableSearch) => unknown
+
+interface TableLookupHost {
+	runFunction(args: PluginAst[], state: PluginState, metadata: unknown, run: (...args: never[]) => unknown): unknown
+	metadata(name: string): unknown
+	doVlookup: DoLookup
+	doHlookup: DoLookup
+}
+
+type TableLookup = (this: TableLookupHost, ast: PluginCall, state: PluginState) => unknown
+
+const SORTED: TableSearch = { ordering: "asc", ifNoMatch: "returnLowerBound" }
+const UNSORTED: TableSearch = { ordering: "none", ifNoMatch: "returnNotFound" }
+
+// A table_array written as one of these is a reference or an array already, read as it is.
+const AS_WRITTEN: ReadonlySet<string> = new Set([
+	"CELL_REFERENCE",
+	"CELL_RANGE",
+	"COLUMN_RANGE",
+	"ROW_RANGE",
+	"NAMED_EXPRESSION",
+	"ARRAY",
+	"ERROR"
+])
+
+// A call's arguments with its table_array (the second) calculated as an array, by the call's arguments.
+const arrayTables = new WeakMap<readonly PluginAst[], PluginAst[]>()
+
+// The arguments of a lookup whose table_array is calculated (CHOOSE({1,2},B:B,A:A), A1:A9&B1:B9) with that calculated
+// as an array, as Excel reads an argument that takes one (the engine would read it at the formula's row in an ordinary
+// formula, so CHOOSE gave one column): the table wrapped in ARRAYFORMULA, whose value a range passes through as it is.
+function tableArguments(args: PluginAst[], state: PluginState): PluginAst[] {
+	const table = args[1]
+
+	if (table === undefined || state.arraysFlag || AS_WRITTEN.has(unwrap(table).type)) return args
+
+	let wrapped = arrayTables.get(args)
+
+	if (wrapped === undefined) {
+		const call = { type: "FUNCTION_CALL", procedureName: "ARRAYFORMULA", args: [table] } as unknown as PluginAst
+
+		wrapped = [...args]
+		wrapped[1] = call
+		arrayTables.set(args, wrapped)
+	}
+
+	return wrapped
+}
+
+// VLOOKUP or HLOOKUP over any table_array: a range, an array constant or a computed array (CHOOSE({1,2},B:B,A:A),
+// FILTER, SORT, VSTACK), as Excel and LibreOffice take it (support.microsoft.com "VLOOKUP function"). The engine's own
+// gave #VALUE! for anything but a range, though its search reads an array as well; a range still searches as the
+// engine's own did (its column index, the whole-column reads of wholeRanges.ts).
+function tableLookup(name: "VLOOKUP" | "HLOOKUP"): TableLookup {
+	const across = name === "HLOOKUP"
+
+	return function (ast, state) {
+		return this.runFunction(
+			tableArguments(ast.args, state),
+			state,
+			this.metadata(name),
+			(key: PluginScalar, table: SimpleRangeValue, index: number, sorted: boolean) => {
+				const range = table.range
+				const size = across ? (range ?? table).height() : (range ?? table).width()
+
+				if (index < 1) return valueError()
+				if (index > size) return refError()
+
+				const search = sorted ? SORTED : UNSORTED
+				const value = key === EmptyValue ? 0 : key
+
+				return across ? this.doHlookup(value, table, index - 1, search) : this.doVlookup(value, table, index - 1, search)
+			}
+		)
+	}
+}
+
+let tableLookups = false
+
+// The engine's VLOOKUP and HLOOKUP over arrays as well as ranges (tableLookup). Once.
+export function installTableLookups(): void {
+	if (tableLookups) return
+
+	tableLookups = true
+
+	for (const name of ["VLOOKUP", "HLOOKUP"] as const) {
+		const plugin = HyperFormula.getFunctionPlugin(name)
+		const method = plugin?.implementedFunctions[name]?.method
+
+		if (plugin === undefined || method === undefined) continue
+
+		;(plugin.prototype as unknown as Record<string, TableLookup>)[method] = tableLookup(name)
 	}
 }
 

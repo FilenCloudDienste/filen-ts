@@ -1266,11 +1266,14 @@ describe("paged layout of edits", { timeout: 60_000 }, () => {
 			select(session, 3)
 			rowLayouts.mockClear()
 			session.dispatch(session.state.tr.insertText("x"))
-			await settleAll(editor)
+			await finishLayout(editor.layout)
+			await editor.whenSettled()
 
 			// Two attempts to float it (on its page, then the next) and the rows flowing on the pages laid out
-			// again: none of them the whole table.
+			// again: none of them the whole table (the pages out of view are laid out again only when shown).
 			expect(rowLayouts.mock.calls.length).toBeLessThan(300)
+
+			await settleAll(editor)
 
 			const saved = await saveDocx({ pkg, context, sessions: editor.sessions })
 

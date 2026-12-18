@@ -14,7 +14,8 @@ import { refused, type Deck, type FillProps, type Refused, type ShapeNode } from
 import { findShape } from "../../../presentation/edit/changes"
 import { crc32, type Slicing } from "../../../opc/index"
 import { decodeUtf8, escapeAttribute } from "../../../xml/index"
-import { pictureSize, type OdpPackageView } from "../../read/document"
+import { MAX_SIZED_PICTURE_BYTES, pictureSize } from "../../../opc/pictureSize"
+import type { OdpPackageView } from "../../read/document"
 import type { Fragment } from "../../read/context"
 import type { OdpEmitContext, OdpEmitFamily, OdpStylesApi } from "../emit"
 import { OdpStyles, declared, hexColor, percent, pt, setProperty, styleChanges, type StyleChanges } from "../styles"
@@ -122,9 +123,6 @@ function entryPath(part: string): string {
 	return part.startsWith("/") ? part.slice(1) : part
 }
 
-// Largest image whose header the engine reads for a crop (the reader's own clip limit).
-const MAX_SIZED_BYTES = 64 * 1024 * 1024
-
 // Before a crop of a source picture applies: its image's own size from the entry's header, which the crop's fo:clip
 // is written in (the engine awaits this; apply refuses the crop when the size stays unknown).
 export async function prepareOdpPictureOp(deck: Deck, op: DeckOp, opc: OdpPackageView, slicing?: Slicing): Promise<void> {
@@ -139,7 +137,7 @@ export async function prepareOdpPictureOp(deck: Deck, op: DeckOp, opc: OdpPackag
 	const name = entryPath(fill.part)
 	const entry = opc.entry(name)
 
-	if (entry === undefined || entry.uncompressedSize > MAX_SIZED_BYTES) return
+	if (entry === undefined || entry.uncompressedSize > MAX_SIZED_PICTURE_BYTES) return
 
 	const size = pictureSize(await opc.read(name, slicing))
 

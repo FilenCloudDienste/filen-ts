@@ -4,8 +4,9 @@ import { useTranslation } from "react-i18next"
 import { CheckIcon, MoreHorizontalIcon, PlusIcon } from "lucide-react"
 import { cn } from "@filen/shared"
 import { newSheetName, type SheetCommand, type SheetId, type SheetSummary } from "@filen/office/core/sheet"
-import type { SheetGridState } from "@filen/office/react/sheet"
+import type { SheetGridModel } from "@filen/office/react/sheet"
 import { toast } from "sonner"
+import { useGridFields, type GridFields } from "@/features/spreadsheet/hooks/useGridFields"
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
@@ -65,7 +66,7 @@ const DROPDOWN_PARTS: MenuParts = {
 
 // Whether the workbook's structure is protected now: asked of the session after every change (one small query, here
 // only; the ribbon reads the answer).
-function useStructureLocked(grid: SheetGridState, wanted: boolean): boolean {
+function useStructureLocked(grid: GridFields<"sheet" | "state">, wanted: boolean): boolean {
 	const { model, sheet, state } = grid
 	const locked = workbookStructureLocks.useValue(model)
 
@@ -97,9 +98,14 @@ function useStructureLocked(grid: SheetGridState, wanted: boolean): boolean {
 // between them (roving tabindex); F2 or a double click renames. Each tab's menu (right click, long press, or the
 // active tab's ⋯ button) inserts, duplicates, renames, deletes, moves, hides, colours and protects; the workbook's
 // structure protection turns the sheet changes off.
-export function SheetTabs({ grid, canEdit, run }: { grid: SheetGridState; canEdit: boolean; run: (command: SheetCommand) => void }) {
+// What the tabs show (the layout for its protection, which the tab menu reads through the model): a selection move
+// or an entry's keystroke changes none of it.
+const TAB_FIELDS = ["sheets", "sheet", "state", "layout"] as const
+
+export function SheetTabs({ model, canEdit, run }: { model: SheetGridModel; canEdit: boolean; run: (command: SheetCommand) => void }) {
 	const { t } = useTranslation(["preview", "common"])
-	const { model, sheets } = grid
+	const grid = useGridFields(model, TAB_FIELDS)
+	const { sheets } = grid
 	const shown = sheets.filter(sheet => sheet.state === "visible")
 	const hidden = sheets.filter(sheet => sheet.state === "hidden")
 	const activeIndex = Math.max(

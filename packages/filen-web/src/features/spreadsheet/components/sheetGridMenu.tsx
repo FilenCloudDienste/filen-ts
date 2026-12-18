@@ -15,9 +15,9 @@ import {
 import { singleOrCountKey } from "@/lib/i18n"
 import { useEscapeClosesMenu } from "@/features/spreadsheet/components/menuEscape"
 import { useLocalPane } from "@/features/spreadsheet/menus/localPane"
-import { FREEZE_ITEMS, MERGE_ITEMS, freezeEnabled, freezeTo, selectionHasMerge } from "@/features/spreadsheet/menus/structureCommands"
+import { FREEZE_ITEMS, MERGE_ITEMS, freezeEnabled, selectionHasMerge } from "@/features/spreadsheet/menus/structureCommands"
 import { useMergeCommands } from "@/features/spreadsheet/menus/useMergeCommands"
-import { selectionSpans, spanCount, unhideSpans } from "@/features/spreadsheet/menus/structure.logic"
+import { selectionSpans, spanCount, unhideSpans, type FreezeCell } from "@/features/spreadsheet/menus/structure.logic"
 import type { SheetRibbonActions } from "@/features/spreadsheet/toolbar/sheetToolbar"
 
 // The structural items, in menu order; a separator follows each axis's delete. `after` inserts past the
@@ -67,7 +67,10 @@ const HIDE_ITEMS = [
 ] as const
 
 // The ribbon's own handlers, so the clipboard with its refusals, and the dialogs, are reached one way.
-export type SheetGridMenuActions = Pick<SheetRibbonActions, "copy" | "paste" | "insertCells" | "deleteCells"> & {
+export type SheetGridMenuActions = Pick<
+	SheetRibbonActions,
+	"copy" | "paste" | "insertCells" | "deleteCells" | "freeze" | "freezeOrigin"
+> & {
 	formatCells: () => void
 }
 
@@ -110,7 +113,13 @@ export function SheetGridMenu({
 	const textFile = text === true
 	const merges = useMergeCommands(grid)
 	const [menuOpen, setOpen] = useState(false)
+	// The first row and column the grid showed as the menu opened: Freeze Panes freezes from them.
+	const [origin, setOrigin] = useState<FreezeCell>({ row: 0, col: 0 })
 	const setMenuOpen = (open: boolean): void => {
+		if (open && actions !== undefined) {
+			setOrigin(actions.freezeOrigin())
+		}
+
 		setOpen(open)
 		onOpenChange?.(open)
 	}
@@ -141,7 +150,7 @@ export function SheetGridMenu({
 
 	// A chartsheet or dialog sheet has no cells: only the features' groups (its chart's) are shown.
 	const cellless = celllessSheet(grid, sheet)
-	const freezes = (canEdit || textFile) && !cellless
+	const freezes = actions !== undefined && (canEdit || textFile) && !cellless
 	// Excel's Insert… and Delete… ask how cells shift; whole rows or columns have their own items below.
 	const cellDialogs = actions !== undefined && wholeAxis(selection) === null
 
@@ -302,9 +311,9 @@ export function SheetGridMenu({
 									{FREEZE_ITEMS.map(item => (
 										<ContextMenuItem
 											key={item.target}
-											disabled={!freezeEnabled(grid, item.target)}
+											disabled={!freezeEnabled(grid, item.target, origin)}
 											onClick={() => {
-												freezeTo(grid, item.target)
+												actions.freeze(item.target)
 											}}
 										>
 											{t(item.key)}

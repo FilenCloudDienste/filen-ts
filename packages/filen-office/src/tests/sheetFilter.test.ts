@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import { readAutoFilter, writeAutoFilter, columnMarkup, criteriaMarkup, parseA1Range } from "../core/sheet/filter/autoFilter"
 import { FilterTest, datePeriod, filterContext, type FilterCell, type SheetFilterCriteria } from "../core/sheet/filter/criteria"
+import { entryCount } from "../core/sheet/axisRuns"
 import { AxisFlag, type SheetCommandResult, type SheetLayout, type SheetOpened } from "../core/sheet/protocol"
 import { SortType } from "../core/sheet/sort/order"
 import { slotValue } from "../core/sheet/cf/host"
@@ -253,8 +254,9 @@ function ok(result: SheetCommandResult): void {
 function hiddenRows(layout: SheetLayout): number[] {
 	const out: number[] = []
 
+	// An entry may stand for a run of rows.
 	layout.rows.indices.forEach((row, k) => {
-		if (((layout.rows.flags[k] ?? 0) & AxisFlag.HIDDEN) !== 0) out.push(row)
+		if (((layout.rows.flags[k] ?? 0) & AxisFlag.HIDDEN) !== 0) for (let n = 0; n < entryCount(layout.rows, k); n++) out.push(row + n)
 	})
 
 	return out
@@ -551,6 +553,65 @@ describe("filter commands", () => {
 		])
 		expect(counts?.kind).toBe("number")
 		opened.session.close()
+	})
+
+	it("grows the sheet's filter over rows typed directly below it when a filter is applied, reapplied or listed", async () => {
+		// The filter covers A1:B4; rows 5 and 6 were typed under it (row 5 only in B), row 7 is empty and row 8 is apart.
+		const below: Fixture = {
+			sheets: [
+				{
+					name: "Data",
+					body:
+						(FRUIT.sheets[0]?.body ?? "").replace("</sheetData>", '<row r="8"><c r="A8" t="s"><v>3</v></c></row></sheetData>') +
+						'<autoFilter ref="A1:B4"/>'
+				}
+			],
+			sharedStrings: STRINGS(["Fruit", "Count", "apple", "pear", "fig"])
+		}
+		const opened = await open(below)
+		const sheet = opened.info.sheets[0]!.id
+		const values = await opened.session.query("filter.values", { sheet, row: 0, col: 0, limit: 100 })
+
+		expect(values?.items.map(item => item.text)).toEqual(["apple", "fig", "pear"])
+
+		ok(
+			await opened.session.command({
+				type: "filter.column",
+				sheet,
+				row: 0,
+				col: 0,
+				criteria: { kind: "values", values: ["apple"], blank: false, dates: [] }
+			})
+		)
+		expect(hiddenRows(await opened.session.layout(sheet))).toEqual([2, 4, 5])
+
+		const saved = parts(await savedBytes(opened.session))
+
+		expect(saved["xl/worksheets/sheet1.xml"]).toContain('<autoFilter ref="A1:B6">')
+		expect(saved["xl/workbook.xml"]).toContain(
+			'<definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">Data!$A$1:$B$6</definedName>'
+		)
+		opened.session.close()
+
+		// A filter whose criteria were saved on the shorter range takes the new rows in on reapply.
+		const filtered = await open({
+			...below,
+			sheets: [
+				{
+					name: "Data",
+					body: (below.sheets[0]?.body ?? "").replace(
+						'<autoFilter ref="A1:B4"/>',
+						'<autoFilter ref="A1:B4"><filterColumn colId="0"><filters><filter val="apple"/></filters></filterColumn></autoFilter>'
+					)
+				}
+			]
+		})
+		const filteredSheet = filtered.info.sheets[0]!.id
+
+		ok(await filtered.session.command({ type: "filter.reapply", sheet: filteredSheet, row: 0, col: 0 }))
+		expect(hiddenRows(await filtered.session.layout(filteredSheet))).toEqual([2, 4, 5])
+		expect(parts(await savedBytes(filtered.session))["xl/worksheets/sheet1.xml"]).toContain('<autoFilter ref="A1:B6">')
+		filtered.session.close()
 	})
 
 	it("filters a table through its own part", async () => {

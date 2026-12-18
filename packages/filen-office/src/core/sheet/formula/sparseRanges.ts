@@ -1,4 +1,5 @@
 import { CellError, EmptyValue, HyperFormula, SimpleRangeValue } from "hyperformula"
+import { providedSheet } from "./providedCells"
 
 // Large finite blocks (SUM(L1:AO69000)) as the engine reads them. HyperFormula joins every address of a finite range
 // to the range's vertex and makes an empty cell of each one the sheet holds nothing at: two million of them for that
@@ -10,14 +11,18 @@ import { CellError, EmptyValue, HyperFormula, SimpleRangeValue } from "hyperform
 // spilling into it as it spills, and rows or columns inserted into it add what the sheet stores there (nothing,
 // unless an array moved in) instead of an empty cell for each address. What the engine's empty cells did besides is
 // done for the block itself: its far corner keeps an empty cell (the sheet's height and width reach it, as the
-// engine's structural edits and whole ranges read them); rows or columns inserted into it or removed from it, a cell
+// engine's structural edits read them); rows or columns inserted into it or removed from it, a cell
 // of it cleared, and its sheet cleared, mark it for recalculation; and what reads one of its cells (getCellDependents)
-// includes it. A block under a whole column or row, or on a placeholder sheet merged into a renamed one, is left to
-// the engine's own join, which those join to every cell of it. An address with no cell reads as an empty
-// value whether or not it has a vertex, so every function reads what it read before: the aggregations of the
-// engine's reduce (SUM, COUNT, AVERAGE, …) read the stored cells alone, in the row-by-row order the engine reads
-// addresses in, the empty values they leave out (or count as 0) left aside. What reads a block whole
-// (SimpleRangeValue: SUMPRODUCT, COUNTIF, COUNTBLANK, INDEX) still reads every address, at no build cost.
+// includes it. A block under a whole column or row stays joined to its stored cells: wholeRanges.ts joins the whole
+// range to the cells stored in it alone too, and a cell written there later is joined to both, so the full join's
+// empty cells changed nothing a formula reads (and cost an empty cell for each of up to MAX_RANGE_CELLS addresses of
+// every such block, past what memory holds for a few of them). A block on a placeholder sheet merged into a renamed
+// one, or under a whole range moved over by such a merge, is left to the engine's own join, which the merge joins to
+// every cell of it. An address with no cell reads as an empty value whether or not it has a vertex, so every function
+// reads what it read before: the aggregations of the engine's reduce (SUM, COUNT, AVERAGE, …) read the stored cells
+// alone, in the row-by-row order the engine reads addresses in, the empty values they leave out (or count as 0) left
+// aside. What reads a block whole (SimpleRangeValue: SUMPRODUCT, COUNTIF, COUNTBLANK, INDEX) still reads every
+// address, at no build cost.
 //
 // A defined name whose value is a block has its value exported at each recalculation, every address of it twice
 // (ContentChanges.add, Exporter.exportChange), though nothing reads a name's change: it is read only if asked for.
@@ -123,6 +128,10 @@ interface GraphPrototype {
 // the full join of every block there (mergeSheets below).
 const registries = new WeakMap<object, Map<number, Set<RangeVertex>>>()
 
+// Whole columns and rows of a sheet a placeholder sheet was merged into, as they stood after the merge: the engine's
+// merge joined them to the cells it rerouted, so a block under one is joined in full, as the engine joins it.
+const mergedWholes = new WeakSet<RangeVertex>()
+
 // Visits the graph's blocks of one sheet still in it (a block nothing reads any more is dropped from the graph by the
 // engine, and from the registry here as it is met).
 function eachBlock(graph: DependencyGraph, sheet: number, visit: (vertex: RangeVertex) => void): void {
@@ -187,9 +196,8 @@ function joinCorner(graph: DependencyGraph, vertex: RangeVertex): void {
 }
 
 // The engine's own join of a block, every address an empty cell joined to it, as if it had never been joined sparsely:
-// where a whole column or row comes to cover it, or a placeholder sheet is merged with its sheet, what the engine
-// does with those cells (joins them to the whole range, reroutes the placeholder's to them, marks them) is not
-// repeated here.
+// where a placeholder sheet is merged with its sheet, what the engine does with those cells (reroutes the
+// placeholder's to them, marks them) is not repeated here.
 function densify(graph: DependencyGraph, vertex: RangeVertex): void {
 	registries.get(graph)?.get(vertex.range.start.sheet)?.delete(vertex)
 
@@ -202,38 +210,6 @@ function densify(graph: DependencyGraph, vertex: RangeVertex): void {
 
 		graph.graph.addEdge(cell.id ?? cell.vertex, id)
 	}
-}
-
-function isWhole(range: Partial<CellRange>): range is CellRange {
-	return typeof range.isFinite === "function" && range.start !== undefined && range.end !== undefined && !range.isFinite()
-}
-
-// Where a sheet's tracked blocks in the columns `spans` cover (`columns`) end, one row past the last (in the rows
-// they cover, one column past): the engine's empty cells of a block stood in every column and row of it, and
-// wholeRanges.ts ends a whole column (row) one past the last cell stored in the columns (rows) covered. 0 for none.
-export function blockReach(
-	dependencyGraph: object,
-	sheet: number,
-	spans: readonly (readonly [number, number])[],
-	columns: boolean
-): number {
-	let reach = 0
-
-	eachBlock(dependencyGraph as DependencyGraph, sheet, vertex => {
-		const { start, end } = vertex.range
-		const first = columns ? start.col : start.row
-		const last = columns ? end.col : end.row
-
-		for (const [from, to] of spans) {
-			if (from <= last && first <= to) {
-				reach = Math.max(reach, (columns ? end.row : end.col) + 1)
-
-				break
-			}
-		}
-	})
-
-	return reach
 }
 
 // The cells a sheet stores in `range`, each with its vertex. In no particular order: the sparse storage keeps a map of
@@ -305,13 +281,12 @@ function joinStored(graph: DependencyGraph, vertex: RangeVertex, part: CellRange
 // Joins the block a formula reads to the cells stored in it, in place of the engine's every address; false where the
 // engine joins it itself: a block in reach of THRESHOLD, one row longer than a range in the graph (it reads that
 // range's result and its own last row), an array's own cells, of a sheet the workbook lacks, or under a whole column
-// or row (in the graph, or read by the same formula: `wholes`), whose range the engine joins to every cell of the
-// block it holds.
+// or row a placeholder sheet's merge moved over (mergedWholes), which the engine joins to every cell of the block it
+// holds.
 function joinSparse(
 	graph: DependencyGraph,
 	dependency: unknown,
 	endId: number,
-	wholes: readonly CellRange[],
 	RangeVertexClass: new (range: CellRange) => RangeVertex
 ): boolean {
 	const range = dependency as Partial<CellRange>
@@ -337,9 +312,8 @@ function joinSparse(
 	if (graph.rangeMapping.findSmallerRange(block).smallerRangeVertex !== undefined) return false
 	if (graph.arrayMapping.getArray(block) !== undefined || graph.isPlaceholder(start.sheet)) return false
 
-	for (const whole of wholes) if (block.intersectionWith(whole) !== undefined) return false
-
-	for (const whole of graph.graph.getInfiniteRanges()) if (block.intersectionWith(whole.range) !== undefined) return false
+	for (const whole of graph.graph.getInfiniteRanges())
+		if (mergedWholes.has(whole) && block.intersectionWith(whole.range) !== undefined) return false
 
 	const cells = storage(graph, start.sheet)
 
@@ -438,6 +412,36 @@ function blockValues(
 
 		if (value instanceof CellError) into.push(value)
 		else if (value !== undefined) into.push(mapFunction(value))
+	}
+
+	// Value cells held apart (providedCells.ts) read in their place among the stored ones, both in row order.
+	const held = providedSheet(graph.addressMapping, sheet)
+
+	if (held !== undefined && held.any(start.row, end.row, start.col, end.col)) {
+		const width = end.col - start.col + 1
+		const stored: { index: number; row: number; col: number; vertex: unknown }[] = []
+		let next = 0
+
+		eachStored(cells, range, (row, col, vertex) =>
+			stored.push({ index: (row - start.row) * width + col - start.col, row, col, vertex })
+		)
+		stored.sort((a, b) => a.index - b.index)
+
+		held.forEachValueIn(start.row, end.row, start.col, end.col, (row, col, parsed) => {
+			const index = (row - start.row) * width + col - start.col
+
+			for (let entry = stored[next]; entry !== undefined && entry.index < index; entry = stored[++next])
+				read(entry.row, entry.col, entry.vertex)
+
+			const value = coercionFunction(parsed)
+
+			if (value instanceof CellError) into.push(value)
+			else if (value !== undefined) into.push(mapFunction(value))
+		})
+
+		for (let entry = stored[next]; entry !== undefined; entry = stored[++next]) read(entry.row, entry.col, entry.vertex)
+
+		return true
 	}
 
 	if (Array.isArray(mapping)) {
@@ -658,21 +662,12 @@ export function installSparseRanges(licenseKey: string): void {
 				return
 			}
 
-			const wholes = dependencies.filter((dependency): dependency is CellRange => isWhole(dependency as Partial<CellRange>))
-
-			// A whole column or row over a block joined sparsely: the block is joined in full first, as the engine would
-			// have it when the whole range is joined to the cells stored in it.
-			for (const whole of wholes) {
-				for (const vertex of blocks(this, whole.start.sheet))
-					if (vertex.range.intersectionWith(whole) !== undefined) densify(this, vertex)
-			}
-
 			let rest: unknown[] | null = null
 
 			for (let index = 0; index < dependencies.length; index++) {
 				const dependency = dependencies[index]
 
-				if (joinSparse(this, dependency, endId, wholes, RangeVertexClass)) {
+				if (joinSparse(this, dependency, endId, RangeVertexClass)) {
 					rest ??= dependencies.slice(0, index)
 
 					continue
@@ -749,6 +744,8 @@ export function installSparseRanges(licenseKey: string): void {
 			}
 
 			merge.call(this, keep, placeholder)
+
+			for (const whole of this.graph.getInfiniteRanges()) if (whole.range.start.sheet === keep) mergedWholes.add(whole)
 		}
 
 		// An array formula spilling into a block: the engine joins it there through the empty cells it takes over.

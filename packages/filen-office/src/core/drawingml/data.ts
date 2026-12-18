@@ -21,6 +21,9 @@ export interface DrawingData {
 	// Per text: the font family list the engine resolved for it (an internal alias and a generic family),
 	// or "" for none.
 	readonly textFonts?: readonly string[]
+	// Per typeface (TextRun.font): the font family list to draw it in, in textFonts' form. Body runs and bullets, and
+	// texts without a textFonts entry, draw in their typeface's entry, else in a generic family.
+	readonly runFonts?: ReadonlyMap<string, string>
 	// The surface the drawing starts on (0xRRGGBBAA), absent for a transparent one.
 	readonly background?: number
 }

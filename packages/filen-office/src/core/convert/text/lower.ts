@@ -1,5 +1,6 @@
 import { appendAll } from "../../arrays"
 import { MAX_TABLE_COLUMNS } from "../../docx/props/parse"
+import { parseFraction } from "../../drawingml/reader"
 import { symbolTable, symbolToUnicode } from "../../fonts/symbols"
 import { ByteKeyMap } from "../../odt/write/byteKeys"
 import { paragraphAttributes, runAttributes } from "../../odt/write/inverse"
@@ -35,6 +36,8 @@ export interface Theme {
 export class LoweredIds {
 	readonly hyperlinks = new Map<string, string>()
 	readonly pictures = new Map<string, string>()
+	// Pictures (by part) shown cropped: the writer needs their own size for fo:clip.
+	readonly cropped = new Set<string>()
 	private readonly byTarget = new Map<string, string>()
 
 	hyperlink(target: string): string {
@@ -1380,7 +1383,10 @@ export class Lowering {
 		if (holder < 0) return
 
 		const placement = document.localName(holder)
-		const blip = this.descendant(holder, "blip")
+		// A picture's own blip first: in a group, a shape's picture fill can come before it.
+		const picture = this.descendant(holder, "pic")
+		const pictureBlip = picture < 0 ? -1 : this.descendant(picture, "blip")
+		const blip = pictureBlip >= 0 ? pictureBlip : this.descendant(holder, "blip")
 		const embed = blip < 0 ? undefined : (document.attribute(blip, "r:embed") ?? document.attribute(blip, "r:link"))
 		const relationship = embed === undefined ? undefined : this.links.relationship(embed)
 		const boxes = this.descendants(holder, "txbxContent")
@@ -1407,8 +1413,8 @@ export class Lowering {
 		])
 
 		// A picture, or a single text box shape: a frame of its own.
-		if (relationship !== undefined && !relationship.external && boxes.length === 0 && this.descendants(holder, "pic").length > 0) {
-			state.out += `${runOpen}<w:drawing><wp:${placement}${attributes}>${inner}<a:blip r:embed="${this.ids.picture(relationship.target)}"/></wp:${placement}></w:drawing></w:r>`
+		if (relationship !== undefined && !relationship.external && boxes.length === 0 && picture >= 0) {
+			state.out += `${runOpen}<w:drawing><wp:${placement}${attributes}>${inner}${this.pictureLook(holder, blip, relationship.target)}</wp:${placement}></w:drawing></w:r>`
 
 			return
 		}
@@ -1425,6 +1431,73 @@ export class Lowering {
 		this.lossy.add("drawing")
 
 		for (const box of boxes) state.after.push(this.boxBlocks(box))
+	}
+
+	// A picture's blip as the converter's picture writer reads it: its id with the adjustments ODF has a form for
+	// (a:alphaModFix, a:grayscl, a:biLevel, a:lum: draw:image-opacity, draw:color-mode, draw:luminance and
+	// draw:contrast), its crop (a:srcRect, fo:clip) and its turn and flips (pic:spPr a:xfrm, draw:transform and
+	// style:mirror). Any other effect on the picture is counted.
+	private pictureLook(holder: number, blip: number, part: string): string {
+		const document = this.document
+		const numbers = (node: number, names: readonly string[]): string => {
+			let out = ""
+
+			for (const name of names) {
+				// ST_Percentage: thousandths of a percent, or "50%" (Strict).
+				const value = parseFraction(document.attribute(node, name) ?? "", Number.NaN) * 100000
+
+				if (Number.isFinite(value) && value !== 0) out += ` ${name}="${String(Math.round(value))}"`
+			}
+
+			return out
+		}
+		let effects = ""
+		let lost = false
+
+		for (let effect = document.firstChildElement(blip); effect >= 0; effect = document.nextSiblingElement(effect)) {
+			switch (document.localName(effect)) {
+				case "alphaModFix":
+					// An unreadable amount keeps the opaque default, as the painters read it.
+					effects += `<a:alphaModFix amt="${String(Math.round(parseFraction(document.attribute(effect, "amt") ?? "", 1) * 100000))}"/>`
+					break
+				case "grayscl":
+					effects += "<a:grayscl/>"
+					break
+				case "biLevel":
+					effects += "<a:biLevel/>"
+					break
+				case "lum":
+					effects += `<a:lum${numbers(effect, ["bright", "contrast"])}/>`
+					break
+				case "extLst":
+					// Artistic effects (a14:imgEffect); the other extensions (local DPI, photo editing) change nothing shown.
+					if (this.descendant(effect, "imgEffect") >= 0) lost = true
+					break
+				default:
+					lost = true
+			}
+		}
+
+		// The crop and the turn are the picture's own (pic:blipFill, pic:spPr), never another shape's in a group.
+		let picture = document.parent(blip)
+
+		while (picture >= 0 && picture !== holder && document.localName(picture) !== "pic") picture = document.parent(picture)
+
+		if (picture === holder) picture = -1
+
+		const fill = picture < 0 ? -1 : this.child(picture, "blipFill")
+		const source = fill < 0 ? -1 : this.child(fill, "srcRect")
+		const crop = source < 0 ? "" : numbers(source, ["l", "t", "r", "b"])
+		const shape = picture < 0 ? -1 : this.child(picture, "spPr")
+		const xfrm = shape < 0 ? -1 : this.child(shape, "xfrm")
+		const turn = xfrm < 0 ? "" : numbers(xfrm, ["rot"])
+		const flips =
+			xfrm < 0 ? "" : ["flipH", "flipV"].map(name => (isTrue(document.attribute(xfrm, name)) ? ` ${name}="1"` : "")).join("")
+
+		if (lost) this.lossy.add("drawing")
+		if (crop !== "") this.ids.cropped.add(part)
+
+		return `<a:blip r:embed="${this.ids.picture(part)}"${effects === "" ? "/>" : `>${effects}</a:blip>`}${crop === "" ? "" : `<a:srcRect${crop}/>`}${turn === "" && flips === "" ? "" : `<a:xfrm${turn}${flips}/>`}`
 	}
 
 	// A text box shape's insets (wps:bodyPr), outline (a:ln) and fill (a:solidFill) as the
@@ -2276,4 +2349,9 @@ function readAll(document: XmlDocument, container: number): Props {
 	readProps(document, container, props)
 
 	return props
+}
+
+// An xsd:boolean attribute that is on.
+function isTrue(value: string | undefined): boolean {
+	return value === "1" || value === "true"
 }

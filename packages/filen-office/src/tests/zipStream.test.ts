@@ -115,8 +115,10 @@ describe("ZipArchive.stream", () => {
 
 	it("stops inflating once the entry outgrows its declared size", async () => {
 		const bomb = deflateRawSync(new Uint8Array(64 * 1024 * 1024))
+		// Declared as large as its compressed bytes, so it passes the compressed-size bound when opened.
+		const declared = bomb.length
 		const archive = await ZipArchive.open(
-			bytesSource(buildZip([{ name: "bomb", data: new Uint8Array(1000), compressed: bomb, uncompressedSize: 1000 }]))
+			bytesSource(buildZip([{ name: "bomb", data: new Uint8Array(declared), compressed: bomb, uncompressedSize: declared }]))
 		)
 		let seen = 0
 		const message = await failure(async () => {
@@ -124,7 +126,7 @@ describe("ZipArchive.stream", () => {
 		})
 
 		expect(message).toContain("inflates past its declared size")
-		expect(seen).toBeLessThanOrEqual(1000)
+		expect(seen).toBeLessThanOrEqual(declared)
 	})
 
 	for (const [label, inflate] of [

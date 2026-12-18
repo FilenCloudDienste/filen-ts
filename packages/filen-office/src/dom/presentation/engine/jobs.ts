@@ -29,6 +29,7 @@ import { odpParts } from "./open/odp"
 import { pptPassword } from "./open/ppt"
 import { pptxPassword } from "./open/pptx"
 import { readImage, renderNodeFor, renderSlideFor, sessionFaces, viewParts } from "./view"
+import { holdSlide } from "./residency"
 
 // jobsPort(port): the presentation worker's side of a jobs worker (one per export or conversion). The jobs worker
 // reads the open session through the port, unsaved edits included and never a serialized deck: renders, the deck's
@@ -164,6 +165,17 @@ function emptyDrawing(width: number, height: number): SlideRender["background"] 
 // it; without one, the notes master's art alone (its placeholders left out); without a master, the slide in the
 // default master's box.
 async function notesPage(context: CallContext, ref: SlideRef): Promise<NotesPageExport> {
+	// The slide and its notes kept parsed until the page is read from them.
+	const release = holdSlide(context.session, ref)
+
+	try {
+		return await notesPageHeld(context, ref)
+	} finally {
+		release()
+	}
+}
+
+async function notesPageHeld(context: CallContext, ref: SlideRef): Promise<NotesPageExport> {
 	const deck = context.session.deck
 	const parts = viewParts(deck)
 
@@ -255,7 +267,16 @@ async function answer(context: CallContext, method: JobPortMethod, args: readonl
 		case "exportSlides": {
 			const out: SlideExport[] = []
 
-			for (const ref of refs(args[0])) out.push(exportOf(session, await renderSlideFor(context, ref)))
+			for (const ref of refs(args[0])) {
+				// Kept parsed until its layers' kinds are read from it.
+				const release = holdSlide(session, ref)
+
+				try {
+					out.push(exportOf(session, await renderSlideFor(context, ref)))
+				} finally {
+					release()
+				}
+			}
 
 			return out
 		}

@@ -4,7 +4,7 @@ import type { PdfFontFaceRequest, PdfFontSet, PdfShapedText } from "../pdfwrite/
 import type { PdfGradient } from "../pdfwrite/shading"
 import type { PdfImageData } from "../pdfwrite/images"
 import type { PdfImage, PdfPage } from "../pdfwrite/page"
-import type { PdfImageSource } from "../pdfwrite/writer"
+import type { PdfImageSource, PlacedSize } from "../pdfwrite/writer"
 import { closedCommands, commandBounds, compoundMask, type CompoundMask } from "./compoundLine"
 import type { DrawingData } from "./data"
 import {
@@ -34,8 +34,11 @@ import {
 	finite,
 	index,
 	insetOf,
+	bulletRunOf,
+	bulletShown,
 	lineBaseline,
 	linearGradientLine,
+	linePieces,
 	MAX_COORD,
 	matrixOf,
 	mixRgba,
@@ -47,9 +50,8 @@ import {
 	recolors,
 	rgbaFrom,
 	runPx,
+	runShown,
 	stopCount,
-	symbolBullet,
-	type BodyLine,
 	type RunBudget
 } from "./paintShared"
 import { averageShade } from "./shade"
@@ -66,14 +68,14 @@ import { layoutBlock } from "./textBlock"
 // caller opens the marked content (a Figure, or an artifact) around it.
 
 // Shadows are not drawn, and text takes the export's fonts.
-export type PdfDrawingData = Omit<DrawingData, "shadows" | "textFonts">
+export type PdfDrawingData = Omit<DrawingData, "shadows" | "textFonts" | "runFonts">
 
 export interface PdfDrawingContext {
 	readonly page: PdfPage
 	readonly fonts: PdfFontSet
 	// The picture of a drawing image as drawn (recoloured: see pictureSource), written once per export (undefined:
-	// it does not draw).
-	image(image: DrawingImage): Promise<PdfImage | undefined>
+	// it does not draw). `size` is where it is about to be drawn (PdfImageSource.size), for pictureSource.
+	image(image: DrawingImage, size?: PlacedSize): Promise<PdfImage | undefined>
 	// The family text without a typeface of its own is drawn in.
 	readonly defaultFamily: string
 	// Every colour drawn as its grey (a sheet printed in black and white).
@@ -87,13 +89,17 @@ export function pictureKey(image: DrawingImage, key: string): string {
 	return `${key}|${image.grayscale ? 1 : 0}|${String(image.biLevel)}|${String(image.brightness)}|${String(image.contrast)}|${String(image.duotone)}|${String(image.colorChange)}`
 }
 
-// The image source for a drawing image's bytes: recoloured as the screen draws it (decoded, then written as pixels).
-export function pictureSource(image: DrawingImage, data: PdfImageData, key: string | undefined): PdfImageSource {
-	if (!recolors(image)) return key === undefined ? { data } : { data, key }
+// The image source for a drawing image's bytes: recoloured as the screen draws it (decoded, then written as pixels),
+// at most the pixels its drawn `size` needs.
+export function pictureSource(image: DrawingImage, data: PdfImageData, key: string | undefined, size?: PlacedSize): PdfImageSource {
+	const sized = size === undefined ? {} : { size }
+
+	if (!recolors(image)) return key === undefined ? { data, ...sized } : { data, key, ...sized }
 
 	return {
 		data,
 		...(key === undefined ? {} : { key: pictureKey(image, key) }),
+		...sized,
 		transform: rgba => recolorPixels(new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.length), image)
 	}
 }
@@ -511,6 +517,13 @@ class DrawingPainter {
 				}
 
 				const [left, top, right, bottom] = insetOf(paint.stretch, -10, 10)
+				// An implicit tile's plane (its matrix) is where the stretched picture lands.
+				const plane = tile !== undefined && Array.isArray(tile.matrix) ? matrixOf(tile.matrix) : undefined
+
+				if (plane !== undefined) {
+					page.saveState()
+					page.concat(plane)
+				}
 
 				await this.drawPicture(
 					image,
@@ -520,6 +533,8 @@ class DrawingPainter {
 					height * (1 - top - bottom),
 					opacity
 				)
+
+				if (plane !== undefined) page.restoreState()
 				break
 			}
 			default:
@@ -679,7 +694,12 @@ class DrawingPainter {
 			return
 		}
 
-		const picture = await this.context.image(image)
+		const [left, top, right, bottom] = insetOf(image.crop, -10, 1)
+		// The whole picture behind one cell, its crop included.
+		const picture = await this.context.image(
+			image,
+			page.placedSize(width / Math.max(0.0001, 1 - left - right), height / Math.max(0.0001, 1 - top - bottom), m)
+		)
 
 		if (picture === undefined) return
 
@@ -716,11 +736,11 @@ class DrawingPainter {
 
 		if (!(cropWidth > 0.0001 && cropHeight > 0.0001)) return
 
-		const picture = await this.context.image(image)
+		const page = this.page
+		const picture = await this.context.image(image, page.placedSize(width / cropWidth, height / cropHeight))
 
 		if (picture === undefined) return
 
-		const page = this.page
 		const alpha = clamp(image.alpha, 0, 1, 1) * opacity
 		const cropped = left !== 0 || top !== 0 || right !== 0 || bottom !== 0
 
@@ -773,8 +793,7 @@ class DrawingPainter {
 	}
 
 	private async shape(raw: string, run: TextRun, rtl: boolean): Promise<PdfShapedText> {
-		// Whitespace controls show as spaces, as SVG text with xml:space="preserve" shows them.
-		const text = /[\t\n\f\r]/.test(raw) ? raw.replace(/[\t\n\f\r]/g, " ") : raw
+		const text = spaced(raw)
 		const fonts = this.context.fonts
 		const request = this.request(run)
 		const pending = fonts.prepare(text, 0, text.length, request)
@@ -800,8 +819,13 @@ class DrawingPainter {
 		const natural = (shaped.width * size) / 1000 + letter * text.length
 		const faux = shaped.runs[0]
 		const fill = this.alpha(this.color(color ?? run.color >>> 0), opacity)
+		// The glyph outline (a:rPr a:ln), its width scaled with the run's size as drawn.
+		const outline = typeof run.outline === "object" && run.outline !== null ? run.outline : undefined
+		const stroke = outline === undefined ? 0 : this.alpha(this.color(outline.color >>> 0), opacity)
+		const filled = (fill & 255) !== 0
+		const stroked = outline !== undefined && (stroke & 255) !== 0
 
-		if ((fill & 255) === 0 || shaped.runs.length === 0) return natural
+		if ((!filled && !stroked) || shaped.runs.length === 0) return natural
 
 		page.text(shaped.runs, {
 			x,
@@ -811,8 +835,16 @@ class DrawingPainter {
 			text,
 			...(letter !== 0 && { letterSpacing: letter }),
 			...(faux?.fauxItalic === true && { transform: [1, 0, -FAUX_ITALIC, 1] }),
-			...(faux?.fauxBold === true && { render: "fillStroke", strokeWidth: size / 30 })
+			...(stroked
+				? {
+						render: filled ? "fillStroke" : "stroke",
+						strokeColor: stroke,
+						strokeWidth: Math.max(0.1, (clamp(outline.width, 0, 100, 0.75) * size) / clamp(run.size, 1, 1000, 11))
+					}
+				: faux?.fauxBold === true && { render: "fillStroke", strokeWidth: size / 30 })
 		})
+
+		if (!filled) return natural
 
 		const thickness = Math.max(0.5, size / 14)
 
@@ -973,16 +1005,53 @@ class DrawingPainter {
 		page.restoreState()
 	}
 
-	// Rich text laid out as the SVG painter lays it out: a line per paragraph or line break, no wrapping, anchored
-	// in the box (rotated with the body and its vertical direction).
+	// Rich text wrapped at the text rectangle's width (or a column's), anchored in the box (rotated with the body
+	// and its vertical direction).
 	private async bodyItem(text: Extract<DrawingText, { kind: "body" }>, f: number, opacity: number): Promise<void> {
 		const body = text.body
-		const frame = bodyFrame(body, text.paragraphs, this.box(f), this.runs)
+		const fonts = this.context.fonts
+
+		if (typeof body !== "object" || body === null || !Array.isArray(text.paragraphs)) return
+
+		// The faces the runs (and bullets) need, loaded first, so the wrap measures synchronously. The same paragraphs
+		// and runs bodyLines skips are skipped here.
+		let budget = this.runs.left
+
+		for (const paragraph of text.paragraphs) {
+			if (budget <= 0) break
+			if (paragraph === undefined || paragraph === null || !Array.isArray(paragraph.runs)) continue
+
+			const runs = paragraph.runs
+			const count = Math.min(runs.length, budget)
+			const bulletRun = bulletRunOf(paragraph)
+
+			if (bulletRun !== undefined) await this.prepare(bulletShown(paragraph), bulletRun)
+
+			for (let r = 0; r < count; r++) {
+				const run = runs[r]
+
+				if (run !== undefined && run !== null) await this.prepare(runShown(run), run)
+			}
+
+			budget -= count
+		}
+
+		const measure = (value: string, run: TextRun, px: number): number => {
+			const shown = spaced(value)
+			const letter = clamp(run.spacing, -100, 100, 0) * PX_PER_PT
+
+			return (
+				(fonts.shape(shown, 0, shown.length, this.request(run), { level: 0, flags: 0, bidi: true }).width * px) / 1000 +
+				letter * shown.length
+			)
+		}
+		const frame = bodyFrame(body, text.paragraphs, this.box(f), this.runs, measure)
 
 		if (frame === null) return
 
-		const { left, right, rotation, cx, cy, scale } = frame
+		const { left, right, rotation, cx, cy, scale, columnStep } = frame
 		let cursor = frame.top
+		let column = 0
 		const page = this.page
 
 		page.saveState()
@@ -996,9 +1065,24 @@ class DrawingPainter {
 		}
 
 		for (const line of frame.lines) {
+			if (line.column !== column) {
+				column = line.column
+				cursor = frame.top
+			}
+
+			const shift = column * columnStep
+
 			cursor += line.before
 
-			await this.bodyLine(line, left, right, lineBaseline(line, cursor), scale, opacity)
+			const baseline = lineBaseline(line, cursor)
+
+			for (const piece of linePieces(line, left + shift, right + shift, measure, scale)) {
+				const run = piece.run
+				const raise = clamp(run.baseline, -1, 1, 0) * clamp(run.size, 1, 1000, 11) * PX_PER_PT * scale
+				const shaped = await this.shape(piece.text, run, line.paragraph.rtl)
+
+				this.show(shaped, piece.text, run, piece.x, baseline - raise, runPx(run, scale), opacity)
+			}
 
 			cursor += line.height + line.after
 		}
@@ -1006,49 +1090,21 @@ class DrawingPainter {
 		page.restoreState()
 	}
 
-	private async bodyLine(line: BodyLine, left: number, right: number, baseline: number, scale: number, opacity: number): Promise<void> {
-		const paragraph = line.paragraph
-		const runs = paragraph.runs
-		const marginLeft = clamp(paragraph.marginLeft, -10_000, 10_000, 0) + (line.first ? clamp(paragraph.indent, -10_000, 10_000, 0) : 0)
-		const pieces: {
-			readonly text: string
-			readonly run: TextRun
-			readonly shaped: PdfShapedText
-			readonly size: number
-			readonly width: number
-		}[] = []
-		const firstRun = runs[line.from]
-		const add = async (value: string, run: TextRun): Promise<void> => {
-			if (value === "") return
+	// Loads the faces `raw` needs in `run`'s font.
+	private async prepare(raw: string, run: TextRun): Promise<void> {
+		const text = spaced(raw)
 
-			const size = runPx(run, scale)
-			const shaped = await this.shape(value, run, paragraph.rtl)
-			const letter = clamp(run.spacing, -100, 100, 0) * PX_PER_PT
+		if (text === "") return
 
-			pieces.push({ text: value, run, shaped, size, width: (shaped.width * size) / 1000 + letter * value.length })
-		}
+		const pending = this.context.fonts.prepare(text, 0, text.length, this.request(run))
 
-		if (line.first && paragraph.bullet !== "" && firstRun !== undefined)
-			await add(`${symbolBullet(paragraph.bulletFont) ? "•" : paragraph.bullet} `, { ...firstRun, baseline: 0 })
-
-		for (let r = line.from; r < line.to; r++) {
-			const run = runs[r]
-
-			if (run !== undefined) await add(run.caps === "all" ? run.text.toUpperCase() : run.text, run)
-		}
-
-		if (pieces.length === 0) return
-
-		const widths = pieces.reduce((sum, piece) => sum + piece.width, 0)
-		let x = paragraph.align === "ctr" ? (left + right) / 2 - widths / 2 : paragraph.align === "r" ? right - widths : left + marginLeft
-
-		for (const piece of pieces) {
-			const shift = clamp(piece.run.baseline, -1, 1, 0) * clamp(piece.run.size, 1, 1000, 11) * PX_PER_PT * scale
-
-			this.show(piece.shaped, piece.text, piece.run, x, baseline - shift, piece.size, opacity)
-			x += piece.width
-		}
+		if (pending !== undefined) await pending
 	}
+}
+
+// Whitespace controls show as spaces, as SVG text with xml:space="preserve" shows them.
+function spaced(raw: string): string {
+	return /[\t\n\f\r]/.test(raw) ? raw.replace(/[\t\n\f\r]/g, " ") : raw
 }
 
 // Paints `data` onto the context's page through `placement` (drawing px to page px).

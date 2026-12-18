@@ -6,6 +6,8 @@ import { readRtf, readSpan, type RtfPreserved, type RtfReadResult } from "../rea
 import type { Block, SourceBlock, SourceParagraph, SourceRow, SourceTable } from "../story"
 import { RtfTokenizer, Token } from "../tokenizer"
 import { RtfAborted, jobOf, turn, type RtfJob as Job, type RtfTurns } from "../turns"
+import { fnv } from "../../odt/write/edited"
+import { matchBlocks } from "../../odt/write/match"
 import {
 	BODY_PART,
 	SPAN_REACH,
@@ -263,48 +265,48 @@ interface Skeleton {
 	readonly opens: number
 }
 
-// A diff of two lists by an equality: the pairs kept, in order (the longest common subsequence where it is
-// small enough to find, else what the common head and tail give).
-function commonPairs(n: number, m: number, same: (i: number, j: number) => boolean): [number, number][] {
-	let head = 0
+// Keys no block of the other side has: a source block that cannot be kept, an edited block that must be written.
+const UNKEPT = "a"
+const UNPAIRED = "b"
+// Added to the key of a cell's last paragraph (what may be kept there ends the cell).
+const CELL_END = "|end"
 
-	while (head < n && head < m && same(head, head)) head++
+// A block's key for commonPairs: its markup's FNV-1a hash and length (UNKEPT for no block).
+function blockKey(document: XmlDocument, node: number): string {
+	if (node < 0) return UNKEPT
 
-	let tail = 0
+	const raw = document.raw(node)
 
-	while (tail < n - head && tail < m - head && same(n - 1 - tail, m - 1 - tail)) tail++
+	return `${fnv(raw)}:${raw.length}`
+}
 
+// Whether a source block can be kept as `node` of `document`: a paragraph's end is the role the node needs (\\sect
+// where it holds section properties; \\par, or nothing at the story's end, where it does not, its end then written
+// anew).
+function fitsOwn(bytes: Uint8Array, source: SourceBlock, document: XmlDocument, node: number): boolean {
+	if (source.kind !== "p" || source.from < 0) return true
+
+	const term = termOf(bytes, source)
+
+	if (hasSection(document, node)) return term === "sect"
+
+	return term === "par" || term === ""
+}
+
+// A diff of two lists by their blocks' keys (hashed once, matched in linear space: odt/write/match.ts), each pair
+// then confirmed by `same` (the bytes themselves and what else a kept block needs): the pairs kept, in order.
+function commonPairs(aKeys: readonly string[], bKeys: readonly string[], same: (i: number, j: number) => boolean): [number, number][] {
 	const pairs: [number, number][] = []
 
-	for (let k = 0; k < head; k++) pairs.push([k, k])
+	if (aKeys.length === 0 || bKeys.length === 0) return pairs
 
-	const a = n - head - tail
-	const b = m - head - tail
+	const matched = matchBlocks(aKeys, bKeys)
 
-	if (a > 0 && b > 0 && a * b <= 4_000_000) {
-		const table = new Uint32Array((a + 1) * (b + 1))
-		const at = (i: number, j: number): number => i * (b + 1) + j
+	for (let i = 0; i < matched.length; i++) {
+		const j = matched[i] ?? -1
 
-		for (let i = a - 1; i >= 0; i--)
-			for (let j = b - 1; j >= 0; j--)
-				table[at(i, j)] = same(head + i, head + j)
-					? (table[at(i + 1, j + 1)] ?? 0) + 1
-					: Math.max(table[at(i + 1, j)] ?? 0, table[at(i, j + 1)] ?? 0)
-
-		let i = 0
-		let j = 0
-
-		while (i < a && j < b) {
-			if (same(head + i, head + j)) {
-				pairs.push([head + i, head + j])
-				i++
-				j++
-			} else if ((table[at(i + 1, j)] ?? 0) >= (table[at(i, j + 1)] ?? 0)) i++
-			else j++
-		}
+		if (j >= 0 && same(i, j)) pairs.push([i, j])
 	}
-
-	for (let k = tail; k > 0; k--) pairs.push([n - k, m - k])
 
 	return pairs
 }
@@ -323,6 +325,8 @@ interface ContainerState {
 	readonly editedSection: number
 	// Per edited block: kept or written (filled by each run).
 	ops: Op[]
+	// commonPairs' keys per block, found on the first run (a source block that cannot be kept is UNKEPT).
+	keys?: { readonly original: readonly string[]; readonly edited: readonly string[] } | undefined
 }
 
 // The proof's verdict per container: the blocks (indices into the container's blocks) that did not read back.
@@ -597,35 +601,55 @@ class RtfWriter {
 		const blocks = container.blocks
 		const last = editedBlocks.length - 1
 		// The role a paragraph at edited index j needs, against the source's.
-		const fits = (source: SourceBlock, j: number): boolean => {
-			if (source.kind !== "p") return true
-			if (source.from < 0) return true
-
-			const term = termOf(bytes, source)
-			const section = hasSection(edited, editedBlocks[j] ?? -1)
-
-			if (section) return term === "sect"
-
-			// Ended by nothing (the story's last) or a word another place has: kept, its end written anew.
-			return term === "par" || term === ""
-		}
+		const fits = (source: SourceBlock, j: number): boolean => fitsOwn(bytes, source, edited, editedBlocks[j] ?? -1)
 		// A kept paragraph whose end must change (the story's last no longer last): \\par in place of what ended it.
 		const reterm = (source: SourceBlock, j: number): void => {
 			if (source.kind !== "p" || source.from < 0 || j === last) return
 			if (termOf(bytes, source) === "") plan.splice(source.end, source.end, out => out.word("par"))
 		}
-		const pairs = this.prove
-			? []
-			: commonPairs(originalBlocks.length, editedBlocks.length, (i, j) => {
-					const source = blocks[i]
+		let keys = state.keys
 
-					return (
-						source !== undefined &&
-						forced?.has(j) !== true &&
-						sameBytes(original, originalBlocks[i] ?? -1, edited, editedBlocks[j] ?? -1) &&
-						fits(source, j)
+		if (keys === undefined && !this.prove) {
+			const originalKeys: string[] = []
+			const editedKeys: string[] = []
+
+			for (let i = 0; i < originalBlocks.length; i++) {
+				const source = blocks[i]
+				const node = originalBlocks[i] ?? -1
+
+				// An edited block with these bytes has this one's section properties, so the role it needs is this one's.
+				originalKeys.push(source !== undefined && fitsOwn(bytes, source, original, node) ? blockKey(original, node) : UNKEPT)
+
+				if (i % PLAN_RUN === PLAN_RUN - 1 && due?.() === true) yield
+			}
+
+			for (let j = 0; j < editedBlocks.length; j++) {
+				editedKeys.push(blockKey(edited, editedBlocks[j] ?? -1))
+
+				if (j % PLAN_RUN === PLAN_RUN - 1 && due?.() === true) yield
+			}
+
+			keys = { original: originalKeys, edited: editedKeys }
+			state.keys = keys
+		}
+
+		const pairs =
+			this.prove || keys === undefined
+				? []
+				: commonPairs(
+						keys.original,
+						forced === undefined ? keys.edited : keys.edited.map((key, j) => (forced.has(j) ? UNPAIRED : key)),
+						(i, j) => {
+							const source = blocks[i]
+
+							return (
+								source !== undefined &&
+								forced?.has(j) !== true &&
+								sameBytes(original, originalBlocks[i] ?? -1, edited, editedBlocks[j] ?? -1) &&
+								fits(source, j)
+							)
+						}
 					)
-				})
 		const ops: Op[] = []
 		let i = 0
 		let j = 0
@@ -1051,8 +1075,8 @@ class RtfWriter {
 			this.prove || forcedTable
 				? []
 				: commonPairs(
-						originalRows.length,
-						editedRows.length,
+						originalRows.map((row, a) => (source.rows[a] === undefined ? UNKEPT : blockKey(original, row))),
+						editedRows.map(row => blockKey(edited, row)),
 						(a, b) => source.rows[a] !== undefined && sameBytes(original, originalRows[a] ?? -1, edited, editedRows[b] ?? -1)
 					)
 		let a = 0
@@ -1158,27 +1182,45 @@ class RtfWriter {
 			if (originalBlocks.length !== sources.length) throw new RtfWriteRefusal("map", "cell blocks")
 
 			const last = editedBlocks.length - 1
+			const ends = (term: string): boolean => (depth >= 2 ? term === "nestcell" : term === "cell" || term === "row")
 			const fits = (source: SourceBlock, k: number): boolean => {
 				if (source.kind !== "p" || source.from < 0) return true
 
 				const term = termOf(this.source.bytes, source)
 
-				if (k !== last) return term === "par"
+				return k === last ? ends(term) : term === "par"
+			}
+			// A paragraph's key says which place it can be kept at: the cell's last (ending it) or another (\\par).
+			const originalKey = (block: number, x: number): string => {
+				const source = sources[x]
 
-				return depth >= 2 ? term === "nestcell" : term === "cell" || term === "row"
+				if (source === undefined) return UNKEPT
+				if (source.kind !== "p") return blockKey(original, block)
+				// A synthetic paragraph (no source bytes) is always its cell's last block.
+				if (source.from < 0) return `${blockKey(original, block)}${CELL_END}`
+
+				const term = termOf(this.source.bytes, source)
+
+				return term === "par" ? blockKey(original, block) : ends(term) ? `${blockKey(original, block)}${CELL_END}` : UNKEPT
 			}
 			const pairs =
 				this.prove || forcedTable
 					? []
-					: commonPairs(originalBlocks.length, editedBlocks.length, (x, y) => {
-							const source = sources[x]
+					: commonPairs(
+							originalBlocks.map(originalKey),
+							editedBlocks.map((block, y) =>
+								y === last ? `${blockKey(edited, block)}${CELL_END}` : blockKey(edited, block)
+							),
+							(x, y) => {
+								const source = sources[x]
 
-							return (
-								source !== undefined &&
-								sameBytes(original, originalBlocks[x] ?? -1, edited, editedBlocks[y] ?? -1) &&
-								fits(source, y)
-							)
-						})
+								return (
+									source !== undefined &&
+									sameBytes(original, originalBlocks[x] ?? -1, edited, editedBlocks[y] ?? -1) &&
+									fits(source, y)
+								)
+							}
+						)
 			let x = 0
 			let y = 0
 			// Inside the row (after its definitions): where the cell's first paragraph's content starts.

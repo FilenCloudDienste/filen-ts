@@ -20,7 +20,7 @@ import {
 	type TextRun
 } from "../../../core/drawingml/index"
 import { compoundBands, compoundMask, type MaskStroke } from "../../../core/drawingml/compoundLine"
-import { pathGradientCircle, type Stroke } from "../../../core/drawingml/displayList"
+import { multiply, pathGradientCircle, type Stroke } from "../../../core/drawingml/displayList"
 import { lumTransfer } from "../../../core/drawingml/lum"
 import {
 	averageColor,
@@ -28,10 +28,14 @@ import {
 	bodyFrame,
 	clamp,
 	finite,
-	genericFamily,
+	fontFamilyOf,
+	FONT_FAMILY,
 	index,
 	insetOf,
+	invert,
 	lineBaseline,
+	linePieces,
+	matrixOf,
 	MAX_COORD,
 	mixRgba,
 	mod,
@@ -41,8 +45,6 @@ import {
 	rgbaOf,
 	runPx,
 	stopCount,
-	symbolBullet,
-	type BodyLine,
 	type RunBudget
 } from "../../../core/drawingml/paintShared"
 import { layoutBlock } from "../../../core/drawingml/textBlock"
@@ -62,13 +64,45 @@ export interface DrawingPaintContext {
 	// units per local unit of the paint), now and when the zoom changes; the paint draws its mean colour
 	// without it.
 	shade?(image: SVGImageElement, paint: Extract<Paint, { kind: "shaded" }>, localScale: number): void
-	// The advance width (px) of `text` in a CSS font shorthand, for text the renderer wraps; estimated
-	// without it.
+	// The advance width (px) of `text` in a CSS font shorthand, for text the renderer wraps (NaN: estimated);
+	// a canvas of `document` without it.
 	measureText?(text: string, font: string): number
 }
 
-// A font family list the engine resolved for a text (an internal alias and a generic family).
-const FONT_FAMILY = /^(?:"[A-Za-z0-9_-]{1,128}", )?(?:serif|sans-serif|monospace)$/
+// One measuring context per document, made when first asked for (null: the document has none); a document gone takes
+// its context with it.
+const measureContexts = new WeakMap<Document, CanvasRenderingContext2D | null>()
+
+function measureContext(document: Document): CanvasRenderingContext2D | null {
+	let context = measureContexts.get(document)
+
+	if (context === undefined) {
+		try {
+			context = document.createElement("canvas").getContext("2d")
+		} catch {
+			context = null
+		}
+
+		measureContexts.set(document, context)
+	}
+
+	return context
+}
+
+// Advance widths through a canvas of the document; NaN without one (the painter then estimates). Every painter of a
+// document shares one context: the font is set on each call.
+export function textMeasurer(document: Document): (text: string, font: string) => number {
+	let context: CanvasRenderingContext2D | null | undefined
+
+	return (text, font) => {
+		if (context === undefined) context = measureContext(document)
+		if (context === null) return Number.NaN
+
+		context.font = font
+
+		return context.measureText(text).width
+	}
+}
 
 const SVG_NS = "http://www.w3.org/2000/svg"
 const XML_NS = "http://www.w3.org/XML/1998/namespace"
@@ -237,17 +271,6 @@ function patternPath(preset: string): string | undefined {
 	return d
 }
 
-function textAnchor(align: string): "start" | "middle" | "end" {
-	switch (align) {
-		case "ctr":
-			return "middle"
-		case "r":
-			return "end"
-		default:
-			return "start"
-	}
-}
-
 class Painter {
 	readonly root: SVGSVGElement
 	private defsElement: SVGDefsElement | undefined = undefined
@@ -264,10 +287,12 @@ class Painter {
 	private opacity = 1
 	private readonly data: DrawingData
 	private readonly context: DrawingPaintContext
+	private readonly measureText: (text: string, font: string) => number
 
 	constructor(data: DrawingData, context: DrawingPaintContext) {
 		this.data = data
 		this.context = context
+		this.measureText = context.measureText ?? textMeasurer(context.document)
 		this.root = this.el("svg")
 	}
 
@@ -360,10 +385,17 @@ class Painter {
 			if (chain === undefined) continue
 
 			const blend = blendMode(flags)
-			const shadow = this.shadow(index(ints[i + ItemInt.SHADOW]))
+			const shadowIndex = index(ints[i + ItemInt.SHADOW])
+			const kind = ints[i + ItemInt.KIND]
+			const cast = kind === ItemKind.PATH || kind === ItemKind.IMAGE ? this.castShadow(shadowIndex, f, element) : undefined
+			const shadow = cast === undefined ? this.shadow(shadowIndex) : undefined
 			let content: SVGElement = element
 
-			if (shadow !== undefined) {
+			if (cast !== undefined) {
+				content = this.el("g")
+				content.appendChild(cast)
+				content.appendChild(element)
+			} else if (shadow !== undefined) {
 				// Wrapped so the offset applies in drawing space, not scaled or rotated by the item's matrix.
 				content = this.el("g")
 				content.setAttribute("filter", `url(#${shadow})`)
@@ -688,8 +720,14 @@ class Painter {
 	// What a clamped tile or a shaded paint draws: one image in the item's local space (placed by the tile's
 	// matrix), clipped by the item's own outline: crisp at any scale, unlike a pattern cell spanning the plane.
 	// A shaded paint's raster comes from the context at the resolution it is drawn at (`localScale`: drawing
-	// units per local unit). Undefined when the paint is neither, or cannot be drawn so.
-	private imageFill(paintIndex: number, localScale: number): { content: SVGElement; placement: string } | undefined {
+	// units per local unit); `boxWidth` x `boxHeight` is the item's box. Undefined when the paint is neither, or
+	// cannot be drawn so.
+	private imageFill(
+		paintIndex: number,
+		localScale: number,
+		boxWidth: number,
+		boxHeight: number
+	): { content: SVGElement; placement: string } | undefined {
 		const paint: Paint | undefined = this.data.paints[paintIndex]
 
 		if (paint === undefined || paint === null) return undefined
@@ -712,10 +750,9 @@ class Painter {
 			return { content: image, placement: "" }
 		}
 
-		const tile = paint.kind === "image" ? paint.tile : undefined
+		const tile = paint.kind === "image" ? explicitTile(paint, boxWidth, boxHeight) : undefined
 
-		if (paint.kind !== "image" || tile === undefined || tile === null || tile.clamp !== true || tile.width === undefined)
-			return undefined
+		if (paint.kind !== "image" || tile === undefined || tile.clamp !== true || tile.width === undefined) return undefined
 
 		const width = clamp(tile.width, 0, MAX_COORD, 0)
 		const height = clamp(tile.height ?? 0, 0, MAX_COORD, 0)
@@ -766,7 +803,7 @@ class Painter {
 		const path = this.el("path")
 		const transform = this.transform(f)
 		const [, , width, height] = this.box(f)
-		const image = this.imageFill(index(ints[i + ItemInt.FILL]), this.localScale(f))
+		const image = this.imageFill(index(ints[i + ItemInt.FILL]), this.localScale(f), width, height)
 
 		if (image !== undefined) {
 			const shape = this.el("path")
@@ -994,10 +1031,11 @@ class Painter {
 				if (flat) return this.color(mixRgba(rgbaOf(paint.foreground), rgbaOf(paint.background), 0.5))
 
 				return this.pattern(paintIndex, paint)
-			case "image":
-				return paint.tile !== undefined && paint.tile !== null && paint.tile.width !== undefined
-					? this.tilePaint(paintIndex, paint, paint.tile)
-					: this.imagePaint(paintIndex, paint)
+			case "image": {
+				const tile = explicitTile(paint, width, height)
+
+				return tile === undefined ? this.imagePaint(paintIndex, paint) : this.tilePaint(paintIndex, paint, tile)
+			}
 			case "gradient":
 				if (stopCount(paint.stops) === 0) return "none"
 
@@ -1517,19 +1555,110 @@ class Painter {
 		return group
 	}
 
-	private shadow(shadowIndex: number): string | undefined {
+	// The item's shadow when it can be drawn: finite, bounded and not fully transparent.
+	private shadowAt(shadowIndex: number): Shadow | undefined {
 		const shadow: Shadow | undefined = shadowIndex < 0 ? undefined : this.data.shadows[shadowIndex]
 
 		if (shadow === undefined || shadow === null) return undefined
+
+		const { dx, dy, blur } = shadow
+
+		if (!Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(blur)) return undefined
+		if (Math.abs(dx) > 4096 || Math.abs(dy) > 4096 || blur < 0 || blur > 1024 || alphaOf(rgbaOf(shadow.color)) === 0) return undefined
+
+		return shadow
+	}
+
+	// The user-space filter region around the drawing, wide enough for an offset and blurred copy.
+	private shadowRegion(filter: SVGFilterElement, dx: number, dy: number, blur: number): void {
+		const width = clamp(this.data.width, 0, MAX_COORD, 0)
+		const height = clamp(this.data.height, 0, MAX_COORD, 0)
+		// A user-space region: a bounding-box region is empty for straight lines and would hide them.
+		const margin = Math.abs(dx) + Math.abs(dy) + blur * 3 + 16
+
+		filter.setAttribute("filterUnits", "userSpaceOnUse")
+		filter.setAttribute("x", fmt(-width - margin))
+		filter.setAttribute("y", fmt(-height - margin))
+		filter.setAttribute("width", fmt(width * 3 + margin * 2))
+		filter.setAttribute("height", fmt(height * 3 + margin * 2))
+	}
+
+	// A shadow with its own shape (scaled or skewed, Shadow.matrix) under a path or picture item: the item drawn
+	// again through that transform, offset in drawing space and filled with the blurred shadow colour, under the
+	// item. Undefined when the shadow is a plain offset copy (or its transform cannot be applied).
+	private castShadow(shadowIndex: number, f: number, element: SVGElement): SVGElement | undefined {
+		const shadow = this.shadowAt(shadowIndex)
+		const transform = shadow?.matrix
+
+		if (shadow === undefined || !Array.isArray(transform) || transform.length < 6) return undefined
+
+		for (let k = 0; k < 6; k++) if (!Number.isFinite(transform[k])) return undefined
+
+		const item = matrixOf(this.data.itemFloats, f)
+		const inverse = invert(item)
+
+		if (inverse === null) return undefined
+
+		// The element is already placed by the item's matrix: item * shadow * item^-1 turns that into item * shadow.
+		const through = multiply(multiply(item, transform), inverse)
+
+		if (!through.every(value => Number.isFinite(value) && Math.abs(value) <= MAX_COORD)) return undefined
+
+		const color = rgbaOf(shadow.color)
+		const blur = shadow.blur
+		const key = `c${color},${fmt(blur)}`
+		let filterId = this.shadowIds.get(key)
+
+		if (filterId === undefined) {
+			filterId = this.id("s")
+
+			const filter = this.el("filter")
+			const flood = this.el("feFlood")
+			const composite = this.el("feComposite")
+			const blurred = this.el("feGaussianBlur")
+
+			filter.setAttribute("id", filterId)
+			this.shadowRegion(filter, 0, 0, blur)
+			flood.setAttribute("flood-color", hex(color))
+			flood.setAttribute("flood-opacity", fmt(alphaOf(color)))
+			composite.setAttribute("in2", "SourceAlpha")
+			composite.setAttribute("operator", "in")
+			blurred.setAttribute("stdDeviation", fmt(blur / 2))
+			filter.appendChild(flood)
+			filter.appendChild(composite)
+			filter.appendChild(blurred)
+			this.defs().appendChild(filter)
+			this.shadowIds.set(key, filterId)
+		}
+
+		if (element.id === "") element.setAttribute("id", this.id("o"))
+
+		const group = this.el("g")
+		const use = this.el("use")
+		const placed = this.matrixAttribute(through)
+
+		// The filter works in the group's space: the offset is in drawing space, the blur unscaled.
+		if (shadow.dx !== 0 || shadow.dy !== 0) group.setAttribute("transform", `translate(${fmt(shadow.dx)} ${fmt(shadow.dy)})`)
+
+		group.setAttribute("filter", `url(#${filterId})`)
+		use.setAttribute("href", `#${element.id}`)
+
+		if (placed !== "") use.setAttribute("transform", placed)
+
+		group.appendChild(use)
+
+		return group
+	}
+
+	private shadow(shadowIndex: number): string | undefined {
+		const shadow = this.shadowAt(shadowIndex)
+
+		if (shadow === undefined) return undefined
 
 		const color = rgbaOf(shadow.color)
 		const dx = shadow.dx
 		const dy = shadow.dy
 		const blur = shadow.blur
-
-		if (!Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(blur)) return undefined
-		if (Math.abs(dx) > 4096 || Math.abs(dy) > 4096 || blur < 0 || blur > 1024 || alphaOf(color) === 0) return undefined
-
 		const key = `${color},${fmt(dx)},${fmt(dy)},${fmt(blur)}`
 		const cached = this.shadowIds.get(key)
 
@@ -1538,17 +1667,9 @@ class Painter {
 		const id = this.id("s")
 		const filter = this.el("filter")
 		const drop = this.el("feDropShadow")
-		const width = clamp(this.data.width, 0, MAX_COORD, 0)
-		const height = clamp(this.data.height, 0, MAX_COORD, 0)
-		// A user-space region: a bounding-box region is empty for straight lines and would hide them.
-		const margin = Math.abs(dx) + Math.abs(dy) + blur * 3 + 16
 
 		filter.setAttribute("id", id)
-		filter.setAttribute("filterUnits", "userSpaceOnUse")
-		filter.setAttribute("x", fmt(-width - margin))
-		filter.setAttribute("y", fmt(-height - margin))
-		filter.setAttribute("width", fmt(width * 3 + margin * 2))
-		filter.setAttribute("height", fmt(height * 3 + margin * 2))
+		this.shadowRegion(filter, dx, dy, blur)
 		drop.setAttribute("dx", fmt(dx))
 		drop.setAttribute("dy", fmt(dy))
 		drop.setAttribute("stdDeviation", fmt(blur / 2))
@@ -1608,15 +1729,14 @@ class Painter {
 
 		if (paintIndex < 0) return element
 
-		const image = this.imageFill(paintIndex, this.localScale(f))
+		const [, , width, height] = this.box(f)
+		const image = this.imageFill(paintIndex, this.localScale(f), width, height)
 
 		if (image !== undefined) {
 			element.removeAttribute("fill-opacity")
 
 			return this.clippedFill(element, element.getAttribute("transform") ?? "", image)
 		}
-
-		const [, , width, height] = this.box(f)
 
 		element.removeAttribute("fill-opacity")
 		this.applyPaint(element, "fill", paintIndex, width, height, 0)
@@ -1628,7 +1748,7 @@ class Painter {
 	private family(textIndex: number, font: string): string {
 		const resolved = Array.isArray(this.data.textFonts) ? this.data.textFonts[textIndex] : undefined
 
-		return typeof resolved === "string" && FONT_FAMILY.test(resolved) ? resolved : genericFamily(font)
+		return typeof resolved === "string" && FONT_FAMILY.test(resolved) ? resolved : fontFamilyOf(this.data.runFonts, font)
 	}
 
 	// Text the renderer lays out in its rectangle: measured greedy wrapping, cut to the height, trimmed,
@@ -1645,7 +1765,7 @@ class Painter {
 		const family = this.family(textIndex, run.font)
 		const font = `${run.italic === true ? "italic " : ""}${run.bold === true ? 700 : 400} ${fmt(size)}px ${family}`
 		const measure = (value: string): number => {
-			const measured = this.context.measureText?.(value, font)
+			const measured = this.measureText(value, font)
 
 			return typeof measured === "number" && Number.isFinite(measured) && measured >= 0 ? measured : value.length * size * 0.55
 		}
@@ -1718,11 +1838,11 @@ class Painter {
 		return group
 	}
 
-	// Rich text laid out simply: a line per paragraph or line break, no wrapping, anchored in the box.
+	// Rich text wrapped at the text rectangle's width (or a column's), anchored in the box (rotated with the body and
+	// its vertical direction).
 	private textItem(i: number, f: number): SVGElement | undefined {
-		const text: DrawingText | undefined = this.data.texts[index(this.data.itemInts[i + ItemInt.REF])]
-
 		const textIndex = index(this.data.itemInts[i + ItemInt.REF])
+		const text: DrawingText | undefined = this.data.texts[textIndex]
 
 		if (text !== undefined && text !== null && text.kind === "glyphs") return this.glyphItem(text, textIndex, f)
 		if (text !== undefined && text !== null && text.kind === "block") return this.blockItem(text, textIndex, f)
@@ -1734,12 +1854,22 @@ class Painter {
 
 		if (typeof body !== "object" || body === null) return undefined
 
-		const frame = bodyFrame(body, text.paragraphs, this.box(f), this.runs)
+		const measure = (value: string, run: TextRun, px: number): number => {
+			const letter = clamp(run.spacing, -100, 100, 0) * PX_PER_PT * value.length
+			const font = `${run.italic === true ? "italic " : ""}${run.caps === "small" ? "small-caps " : ""}${
+				run.bold === true ? 700 : 400
+			} ${fmt(px)}px ${fontFamilyOf(this.data.runFonts, run.font)}`
+			const measured = this.measureText(value, font)
+
+			return (Number.isFinite(measured) && measured >= 0 ? measured : value.length * px * 0.55) + letter
+		}
+		const frame = bodyFrame(body, text.paragraphs, this.box(f), this.runs, measure)
 
 		if (frame === null) return undefined
 
-		const { left, right, rotation, cx, cy, scale } = frame
+		const { left, right, rotation, cx, cy, scale, columnStep } = frame
 		let cursor = frame.top
+		let column = 0
 		const group = this.el("g")
 		let transform = this.transform(f)
 
@@ -1747,12 +1877,40 @@ class Painter {
 		if (transform !== "") group.setAttribute("transform", transform)
 
 		for (const line of frame.lines) {
+			if (line.column !== column) {
+				column = line.column
+				cursor = frame.top
+			}
+
+			const shift = column * columnStep
+
 			cursor += line.before
 
 			const baseline = lineBaseline(line, cursor)
-			const element = this.line(line, left, right, baseline, scale)
+			const pieces = linePieces(line, left + shift, right + shift, measure, scale)
 
-			if (element !== undefined) group.appendChild(element)
+			if (pieces.length > 0) {
+				// Each piece at its measured place, so the browser's own layout cannot move the wrap.
+				const element = this.el("text")
+
+				element.setAttributeNS(XML_NS, "xml:space", "preserve")
+
+				for (const piece of pieces) {
+					const run = piece.run
+					const span = pieces.length === 1 ? element : this.el("tspan")
+					const raise = clamp(run.baseline, -1, 1, 0) * clamp(run.size, 1, 1000, 11) * PX_PER_PT * scale
+
+					span.setAttribute("x", fmt(piece.x))
+					span.setAttribute("y", fmt(baseline - raise))
+					span.textContent = piece.text
+					this.runStyle(span, run, scale)
+					this.runOutline(span, run, scale)
+
+					if (span !== element) element.appendChild(span)
+				}
+
+				group.appendChild(element)
+			}
 
 			cursor += line.height + line.after
 		}
@@ -1760,63 +1918,7 @@ class Painter {
 		return group.firstChild === null ? undefined : group
 	}
 
-	private line(line: BodyLine, left: number, right: number, baseline: number, scale: number): SVGElement | undefined {
-		const paragraph = line.paragraph
-		const runs = paragraph.runs
-		const anchor = textAnchor(paragraph.align)
-		const marginLeft = clamp(paragraph.marginLeft, -10_000, 10_000, 0) + (line.first ? clamp(paragraph.indent, -10_000, 10_000, 0) : 0)
-		const x = anchor === "middle" ? (left + right) / 2 : anchor === "end" ? right : left + marginLeft
-		const element = this.el("text")
-		const bullet = line.first && typeof paragraph.bullet === "string" && paragraph.bullet !== "" ? paragraph.bullet : ""
-		let parts = bullet === "" ? 0 : 1
-
-		for (let r = line.from; r < line.to; r++) if (runs[r] !== undefined) parts++
-
-		if (parts === 0) return undefined
-
-		element.setAttribute("x", fmt(x))
-		element.setAttribute("y", fmt(baseline))
-		element.setAttributeNS(XML_NS, "xml:space", "preserve")
-
-		if (anchor !== "start") element.setAttribute("text-anchor", anchor)
-
-		const firstRun = runs[line.from]
-
-		if (bullet !== "") {
-			const span = parts === 1 ? element : this.el("tspan")
-
-			span.textContent = `${symbolBullet(paragraph.bulletFont) ? "•" : bullet} `
-
-			if (firstRun !== undefined) this.runStyle(span, firstRun, scale)
-			if (span !== element) element.appendChild(span)
-		}
-
-		// A raised or lowered run shifts the following text too, so the next run shifts back.
-		let shift = 0
-
-		for (let r = line.from; r < line.to; r++) {
-			const run = runs[r]
-
-			if (run === undefined) continue
-
-			const span = parts === 1 ? element : this.el("tspan")
-			const raw = typeof run.text === "string" ? run.text : ""
-			const baselineShift = clamp(run.baseline, -1, 1, 0) * clamp(run.size, 1, 1000, 11) * PX_PER_PT * scale
-
-			span.textContent = run.caps === "all" ? raw.toUpperCase() : raw
-			this.runStyle(span, run, scale)
-
-			if (baselineShift !== 0 || shift !== 0) span.setAttribute("dy", fmt(shift - baselineShift))
-
-			shift = baselineShift
-
-			if (span !== element) element.appendChild(span)
-		}
-
-		return element
-	}
-
-	private runStyle(element: SVGElement, run: TextRun, scale: number, family: string = genericFamily(run.font)): void {
+	private runStyle(element: SVGElement, run: TextRun, scale: number, family: string = fontFamilyOf(this.data.runFonts, run.font)): void {
 		const color = rgbaOf(run.color)
 		const alpha = alphaOf(color)
 		const spacing = clamp(run.spacing, -100, 100, 0) * PX_PER_PT
@@ -1825,9 +1927,12 @@ class Painter {
 
 		element.setAttribute("font-size", fmt(runPx(run, scale)))
 		element.setAttribute("font-family", family)
-		element.setAttribute("fill", hex(color))
 
-		if (alpha < 1) element.setAttribute("fill-opacity", fmt(alpha))
+		// A transparent run (an outline-only one) fills nothing.
+		if (alpha === 0) element.setAttribute("fill", "none")
+		else element.setAttribute("fill", hex(color))
+
+		if (alpha > 0 && alpha < 1) element.setAttribute("fill-opacity", fmt(alpha))
 		if (run.bold === true) element.setAttribute("font-weight", "bold")
 		if (run.italic === true) element.setAttribute("font-style", "italic")
 		if (run.caps === "small") element.setAttribute("font-variant", "small-caps")
@@ -1837,6 +1942,22 @@ class Painter {
 				"text-decoration",
 				underline && strike ? "underline line-through" : underline ? "underline" : "line-through"
 			)
+	}
+
+	// A run's glyph outline (a:rPr a:ln) stroked over its fill, as the canvas and PDF painters draw it; `scale` is the
+	// autofit scale.
+	private runOutline(element: SVGElement, run: TextRun, scale: number): void {
+		const outline = run.outline
+
+		if (typeof outline !== "object" || outline === null) return
+
+		const color = rgbaOf(outline.color)
+
+		if ((color & 255) === 0) return
+
+		setColor(element, "stroke", color)
+		element.setAttribute("stroke-width", fmt(Math.max(0.1, clamp(outline.width, 0, 100, 0.75) * PX_PER_PT * scale)))
+		element.setAttribute("stroke-linejoin", "round")
 	}
 }
 
@@ -1869,6 +1990,31 @@ function placeholderStyle(element: SVGElement, filled: boolean): void {
 	element.style.setProperty("stroke", "var(--fo-placeholder-stroke, #c8c8c8)")
 	element.setAttribute("stroke-width", "1")
 	element.setAttribute("vector-effect", "non-scaling-stroke")
+}
+
+// The explicit tile a picture fill draws: its own, or an implicit tile placed in a plane (its matrix) stretched once
+// over the `width` x `height` box there, as the canvas and PDF painters draw it. Undefined when the picture is drawn stretched.
+function explicitTile(paint: Extract<Paint, { kind: "image" }>, width: number, height: number): ImageTile | undefined {
+	const tile = paint.tile
+
+	if (tile === undefined || tile === null) return undefined
+	if (tile.width !== undefined) return tile
+	if (!Array.isArray(tile.matrix)) return undefined
+
+	const [left, top, right, bottom] = insetOf(paint.stretch, -10, 1)
+	const tileWidth = width * (1 - left - right)
+	const tileHeight = height * (1 - top - bottom)
+
+	if (!(tileWidth > 0 && tileHeight > 0)) return undefined
+
+	return {
+		...tile,
+		flip: "none",
+		width: tileWidth,
+		height: tileHeight,
+		matrix: multiply(tile.matrix, [1, 0, 0, 1, width * left, height * top]),
+		clamp: true
+	}
 }
 
 export function paintDrawing(data: DrawingData, context: DrawingPaintContext): SVGSVGElement {

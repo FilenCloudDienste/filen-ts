@@ -4,7 +4,7 @@ import { listMarkerText, markVanishes } from "../layout/content"
 import { numberText } from "../layout/fields"
 import { NoteNumbering, type NoteNumberingSnapshot } from "../layout/notes"
 import { revisionHidden } from "../model/kinds"
-import { NumberingCounters, type CounterSnapshot } from "../numbering/index"
+import { NumberingCounters, sameCounts, type CounterSnapshot } from "../numbering/index"
 import type { PagedEditor } from "../paged/index"
 import { symbolTable, symbolText } from "../../fonts/index"
 import type { NotePositionProps } from "../props/index"
@@ -58,24 +58,6 @@ interface TableCount {
 	readonly after: RowState
 }
 
-function sameLists(a: CounterSnapshot | undefined, b: CounterSnapshot | undefined): boolean {
-	if (a === undefined || b === undefined) return a === b
-	if (a.sets.size !== b.sets.size || a.overridesApplied.size !== b.overridesApplied.size) return false
-
-	for (const [id, set] of a.sets) {
-		const other = b.sets.get(id)
-
-		if (other === undefined || other.values.length !== set.values.length || other.active.length !== set.active.length) return false
-
-		for (let k = 0; k < set.values.length; k++) if (set.values[k] !== other.values[k]) return false
-		for (let k = 0; k < set.active.length; k++) if (set.active[k] !== other.active[k]) return false
-	}
-
-	for (const [id, applied] of a.overridesApplied) if (b.overridesApplied.get(id) !== applied) return false
-
-	return true
-}
-
 function sameState(a: RowState, b: RowState): boolean {
 	if (a.news.size !== b.news.size) return false
 
@@ -86,7 +68,7 @@ function sameState(a: RowState, b: RowState): boolean {
 		a.notes.endnoteNext === b.notes.endnoteNext &&
 		a.notes.footnotes === b.notes.footnotes &&
 		a.notes.endnotes === b.notes.endnotes &&
-		sameLists(a.lists, b.lists)
+		sameCounts(a.lists, b.lists)
 	)
 }
 

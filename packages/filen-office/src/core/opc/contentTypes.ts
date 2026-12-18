@@ -78,6 +78,10 @@ export interface ContentTypeChanges {
 	// Add, or change the type of, an Override by part name.
 	readonly overrides?: readonly { readonly partName: string; readonly contentType: string }[]
 	readonly removeOverrides?: readonly string[]
+	// Remove Overrides by part key (see partKey), as ContentTypes.overrides holds them: not decoded again.
+	readonly removeOverrideKeys?: readonly string[]
+	// Remove Defaults by extension key (see partKey), as ContentTypes.defaults holds them: not decoded again.
+	readonly removeDefaultKeys?: readonly string[]
 }
 
 // [Content_Types].xml with `changes` spliced in: existing entries change in place, new Defaults go before
@@ -121,7 +125,20 @@ export function editContentTypes(bytes: Uint8Array, changes: ContentTypeChanges)
 		}
 	}
 
+	const removedDefaults = new Set(changes.removeDefaultKeys)
+
+	// Every Default for the extension, repeats included.
+	if (removedDefaults.size > 0)
+		for (let node = document.firstChildElement(root); node >= 0; node = document.nextSiblingElement(node))
+			if (
+				namespaces.is(node, CONTENT_TYPES_NAMESPACE, "Default") &&
+				removedDefaults.has(partKey(document.attribute(node, "Extension") ?? ""))
+			)
+				editor.remove(node)
+
 	const removed = new Set((changes.removeOverrides ?? []).map(partKey))
+
+	for (const key of changes.removeOverrideKeys ?? []) removed.add(key)
 
 	for (const key of removed) {
 		const existing = overrides.get(key)

@@ -69,14 +69,17 @@ function field(text: string): string {
 
 declare module "./protocol" {
 	interface SheetCommandMap {
-		// Rows above and columns left of the scrolling pane kept in view (0 and 0 unfreeze); `topRow` and `leftCol`
-		// name the scrolling pane's first cell (by default the first after the frozen ones). A workbook writes it
-		// into the sheet's view; a text file, which cannot hold it, keeps it in the session (the app keeps it beside
-		// the file and gives it again at the next open).
+		// Rows above and columns left of the scrolling pane kept in view (0 and 0 unfreeze); `firstRow` and
+		// `firstCol` name the first frozen row and column (by default the sheet's first: a view scrolled down freezes
+		// from the first row it shows); `topRow` and `leftCol` name the scrolling pane's first cell (by default the
+		// first after the frozen ones). A workbook writes it into the sheet's view; a text file, which cannot hold it,
+		// keeps it in the session (the app keeps it beside the file and gives it again at the next open).
 		"view.freeze": {
 			readonly sheet: SheetId
 			readonly rows: number
 			readonly cols: number
+			readonly firstRow?: number
+			readonly firstCol?: number
 			readonly topRow?: number
 			readonly leftCol?: number
 		}
@@ -774,21 +777,26 @@ export const textFeature = defineSheetFeature<TextSheetDocument>({
 			info: { write: false },
 			run: (context, command) => {
 				const { rows, cols } = command
-				const topRow = command.topRow ?? rows
-				const leftCol = command.leftCol ?? cols
+				// An axis with nothing frozen starts at the sheet's first.
+				const firstRow = rows > 0 ? (command.firstRow ?? 0) : 0
+				const firstCol = cols > 0 ? (command.firstCol ?? 0) : 0
+				const topRow = command.topRow ?? firstRow + rows
+				const leftCol = command.leftCol ?? firstCol + cols
 
 				if (
-					![rows, cols, topRow, leftCol].every(Number.isInteger) ||
+					![rows, cols, firstRow, firstCol, topRow, leftCol].every(Number.isInteger) ||
 					rows < 0 ||
 					cols < 0 ||
-					topRow < rows ||
-					leftCol < cols ||
+					firstRow < 0 ||
+					firstCol < 0 ||
+					topRow < firstRow + rows ||
+					leftCol < firstCol + cols ||
 					topRow >= SHEET_MAX_ROWS ||
 					leftCol >= SHEET_MAX_COLS
 				)
 					return { refused: { reason: "tooLarge" } }
 
-				context.doc.pane = rows === 0 && cols === 0 ? null : { rows, cols, firstRow: 0, firstCol: 0, topRow, leftCol }
+				context.doc.pane = rows === 0 && cols === 0 ? null : { rows, cols, firstRow, firstCol, topRow, leftCol }
 				context.changes.layout(TEXT_SHEET)
 
 				return null

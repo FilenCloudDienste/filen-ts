@@ -2,10 +2,12 @@ import type { SfntFont } from "../../fonts/sfnt"
 import { pdfName, pdfRaw, type PdfRef } from "../objects"
 import type { PdfObjectSink } from "../writer"
 import { subsetTrueType } from "./subset"
+import { subsetCff } from "./subsetCff"
 
 // One embedded face as a Type0 font (ISO 32000-1 §9.7): Identity-H, a CIDFontType2 with a subset TrueType
-// program (FontFile2) or a CIDFontType0 with the whole CFF-flavoured OpenType program (FontFile3 /OpenType),
-// widths in /W, and a ToUnicode CMap (§9.10.3).
+// program (FontFile2) or a CIDFontType0 with a CFF-flavoured OpenType program (FontFile3 /OpenType) whose unused
+// glyphs are emptied (whole when the face forbids subsetting or its CFF is not one subsetCff reads), widths in /W,
+// and a ToUnicode CMap (§9.10.3).
 //
 // TrueType: character codes (CIDs) are numbered densely from 1 and mapped to glyphs by a CIDToGIDMap stream.
 // Each code is one glyph with one text, so the same glyph can stand for different text (a reordered syllable,
@@ -115,7 +117,10 @@ export class EmbeddedPdfFont {
 
 		for (const code of codes) used[glyphOfCode(code)] = 1
 
-		const baseFont = `${subsetTag(this.postScriptName, used)}+${this.postScriptName}`
+		// CFF: the subset program, or undefined when the face goes in whole (then without a subset tag, §9.6.4).
+		const cffProgram = cff && (sfnt.fsType & NO_SUBSETTING) === 0 ? subsetCff(sfnt, used) : undefined
+		const baseFont =
+			cff && cffProgram === undefined ? this.postScriptName : `${subsetTag(this.postScriptName, used)}+${this.postScriptName}`
 		const info = this.info
 		const descriptorRef = sink.allocate()
 		const programRef = sink.allocate()
@@ -125,7 +130,7 @@ export class EmbeddedPdfFont {
 		let subsetGlyphs: Uint16Array | undefined
 
 		if (cff) {
-			await sink.stream(programRef, { Subtype: pdfName("OpenType") }, sfnt.bytes, { compress: true })
+			await sink.stream(programRef, { Subtype: pdfName("OpenType") }, cffProgram ?? sfnt.bytes, { compress: true })
 		} else {
 			// A font that forbids subsetting goes in whole (rebuilt as one font, for collections).
 			if ((sfnt.fsType & NO_SUBSETTING) !== 0) used.fill(1)

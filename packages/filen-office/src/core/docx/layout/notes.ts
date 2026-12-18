@@ -4,7 +4,7 @@ import { Ns } from "../model/namespaces"
 import { partReader } from "../model/reader"
 import type { NotePositionProps } from "../props/types"
 import { NOTE_SEPARATOR_WIDTH, type NoteNumbers, type PageValues, type StoryContext } from "./content"
-import { ref, refItem, refPart } from "./edits"
+import { ref, refPart } from "./edits"
 import { numberText } from "./fields"
 import type { Engine, FootnoteSink, PageFrame } from "./flow"
 import { PageGraphic, Layer, PageOutput, Region, SourceFlag } from "./output"
@@ -58,6 +58,11 @@ function readNotePr(model: DocxModel, node: number, endnote: boolean): NoteSetti
 // Where the document's notes of a kind go, as its settings say.
 export function documentNotePosition(model: DocxModel, endnote: boolean): string {
 	return readNotePr(model, endnote ? model.settings.endnotePr : model.settings.footnotePr, endnote).position
+}
+
+// How the document's notes of a kind restart their numbering, as its settings say.
+export function documentNoteRestart(model: DocxModel, endnote: boolean): string {
+	return readNotePr(model, endnote ? model.settings.endnotePr : model.settings.footnotePr, endnote).restart
 }
 
 function override(base: NoteSettings, section: NotePositionProps | undefined, position: string | undefined): NoteSettings {
@@ -162,17 +167,9 @@ export class NoteNumbering implements NoteNumbers {
 		this.paragraphRefs = 0
 	}
 
-	// Numbers assigned to references of `part` items for which `keep` holds, to carry into a snapshot.
-	assignedWhere(keep: (part: number, item: number) => boolean): [number, string][] {
-		const out: [number, string][] = []
-
-		for (const [key, text] of this.assigned) {
-			const reference = Math.floor(key / 2)
-
-			if (keep(refPart(reference), refItem(reference))) out.push([key, text])
-		}
-
-		return out
+	// Numbers assigned to references, by note key (ref(part, item) * 2, plus 1 for an endnote).
+	get numbers(): ReadonlyMap<number, string> {
+		return this.assigned
 	}
 
 	// Forgets the numbers of references in parts for which `drop` holds (layout numbers them again), then

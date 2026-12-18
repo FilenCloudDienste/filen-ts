@@ -3,7 +3,7 @@ import { sliceClock, type SliceClock, type Slicing } from "../slicing"
 import { decodeUtf8, isUtf8 } from "../xml/utf8"
 import { crc32 } from "./crc32"
 import { ZipError } from "./errors"
-import { inflateInto, type InflateInput } from "./inflateIndex"
+import { deflateCeiling, inflateInto, type InflateInput } from "./inflateIndex"
 import type { ByteSource } from "./io"
 
 export const EOCD_SIGNATURE = 0x06054b50
@@ -324,6 +324,12 @@ function readCentralDirectory(directory: Uint8Array, delta: number, limits: ZipL
 
 		if (method === METHOD_STORED && compressedSize !== uncompressedSize) {
 			throw new ZipError("corrupt", `Stored entry ${name} declares two sizes`)
+		}
+
+		// A deflate stream needs at most deflateCeiling bytes for its output; anything past that inflates to nothing
+		// (empty blocks, each rebuilding its tables) and would only cost the reader time on every read of the entry.
+		if (method === METHOD_DEFLATE && compressedSize > deflateCeiling(uncompressedSize)) {
+			throw new ZipError("corrupt", `Entry ${name} has more compressed bytes than its declared size can need`)
 		}
 
 		const size = method === METHOD_STORED ? compressedSize : uncompressedSize
@@ -780,7 +786,17 @@ export class ZipArchive {
 	// untouched pages stay unbacked) and by the overflow cut-off; CPU by both plus one step. The CRC is taken
 	// as the output arrives.
 	private async inflate(entry: ZipEntry, dataOffset: number, clock: SliceClock | undefined): Promise<Uint8Array> {
-		const out = new Uint8Array(entry.uncompressedSize)
+		let out: Uint8Array
+
+		// The declared size is within the limits, but the host may still have no room for it.
+		try {
+			out = new Uint8Array(entry.uncompressedSize)
+		} catch (error) {
+			if (error instanceof RangeError) throw new ZipError("tooLarge", `No memory for ${entry.name}`)
+
+			throw error
+		}
+
 		let written = 0
 		let crc = 0
 		let overflow = false

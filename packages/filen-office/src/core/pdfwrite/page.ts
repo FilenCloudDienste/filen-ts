@@ -307,6 +307,14 @@ export class PdfPage extends ContentBuilder {
 		return true
 	}
 
+	// The size on the page (px) of a width × height box in the current space, after `matrix` when given (applied
+	// before the current transform): the PdfImageSource.size of a picture about to be drawn into that box.
+	placedSize(width: number, height: number, matrix?: Matrix): readonly [number, number] {
+		const [a, b, c, d] = matrix === undefined ? this.state.ctm : multiply(matrix, this.state.ctm)
+
+		return [(Math.hypot(a, b) * Math.abs(width)) / 0.75, (Math.hypot(c, d) * Math.abs(height)) / 0.75]
+	}
+
 	// Draws an image into the box (px), upright for its EXIF orientation unless `asStored`.
 	drawImage(image: PdfImage, x: number, y: number, width: number, height: number, asStored: boolean = false): this {
 		this.live()

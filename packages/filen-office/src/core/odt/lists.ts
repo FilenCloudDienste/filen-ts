@@ -1,6 +1,8 @@
 import { parseLength, type OdfListLevel, type OdfListStyle, type OdfStyleResolver, type OdfStyleSheet, type StyleScope } from "../odf/index"
 import { fontFamily, runProperties, type Attributes, type PropsSink } from "./props"
 import { esc, REL, twips } from "./wml"
+import { NUMBER_FORMATS } from "./numberFormats"
+import { LATIN_CAPITAL_SEQUENCE, LATIN_SMALL_SEQUENCE, libreOfficeFormat } from "../docx/numbering/libreoffice"
 
 // ODF list styles (Part 3 §16.32) as WordprocessingML abstract numbering, and list instances as w:num:
 // text:list starts a new list unless it continues one (text:continue-numbering, text:continue-list), and a
@@ -8,25 +10,53 @@ import { esc, REL, twips } from "./wml"
 // shares its counters unless a w:startOverride restarts a level (ECMA-376 Part 1 §17.9.27), so a style's later
 // lists override each level with its start value.
 
-// style:num-format (Part 3 §19.500) as w:numFmt: the formats page numbers and notes take (an unknown one is none of
-// theirs), which list levels take with more.
-export const NUMBER_FORMATS: Readonly<Record<string, string>> = {
-	"1": "decimal",
-	a: "lowerLetter",
-	A: "upperLetter",
-	i: "lowerRoman",
-	I: "upperRoman"
-}
-
-const FORMATS: Readonly<Record<string, string>> = {
+// The list formats ST_NumberFormat draws as LibreOffice does: its identifiers (i18npool DefaultNumberingProvider)
+// with their w:numFmt. "a" and "A" are these with style:num-letter-sync (§19.501: aa, bb past z); the formats
+// without a counterpart are LibreOffice sequences (libreOfficeFormat). Written back by the first that reads as it.
+export const LIST_FORMATS: Readonly<Record<string, string>> = {
 	...NUMBER_FORMATS,
 	"": "none",
 	"1st": "ordinal",
-	"١, ٢, ٣, ...": "arabicAlpha",
+	One: "cardinalText",
+	First: "ordinalText",
+	"01, 02, 03, ...": "decimalZero",
+	"א, י, ק, ...": "hebrew1",
+	"*, †, ‡, §, **, ††, ...": "chicago",
 	"一, 二, 三, ...": "chineseCounting",
 	"①, ②, ③, ...": "decimalEnclosedCircle",
 	"Ⅰ, Ⅱ, Ⅲ, ...": "upperRoman",
-	"ⅰ, ⅱ, ⅲ, ...": "lowerRoman"
+	"ⅰ, ⅱ, ⅲ, ...": "lowerRoman",
+	"१, २, ३, ...": "hindiNumbers",
+	"1, 2, 3, ...": "decimalFullWidth",
+	"一, 二, 三, ... (ko)": "koreanDigital2",
+	"일, 이, 삼, ...": "koreanCounting",
+	"일, 이, 삼, ... (ko-x-digital)": "koreanDigital",
+	// Fixed tables that cycle past the last symbol in both (bRecycleSymbol).
+	"ㄱ, ㄴ, ㄷ, ...": "chosung",
+	"가, 나, 다, ...": "ganada",
+	"ア, イ, ウ, ...": "aiueoFullWidth",
+	"ｱ, ｲ, ｳ, ...": "aiueo",
+	"イ, ロ, ハ, ...": "irohaFullWidth",
+	"ｲ, ﾛ, ﾊ, ...": "iroha"
+}
+
+// A level's style:num-format and style:num-letter-sync as w:numFmt with its w:format; undefined for a format
+// neither Word nor a LibreOffice sequence draws.
+export function listNumberFormat(format: string, letterSync: boolean): { readonly format: string; readonly custom?: string } | undefined {
+	if ((format === "a" || format === "A") && !letterSync) {
+		const custom = format === "a" ? LATIN_SMALL_SEQUENCE : LATIN_CAPITAL_SEQUENCE
+
+		return { format: libreOfficeFormat(custom)?.word ?? "decimal", custom }
+	}
+
+	const word = Object.hasOwn(LIST_FORMATS, format) ? LIST_FORMATS[format] : undefined
+
+	if (word !== undefined) return { format: word }
+
+	const sequence = libreOfficeFormat(format)
+
+	// The Latin keys are no style:num-format of their own (theirs is "a" or "A").
+	return sequence === undefined || sequence.odf !== format ? undefined : { format: sequence.word, custom: format }
 }
 
 // Where a level puts its label and text (§20.431 text:list-level-position-and-space-mode).
@@ -257,6 +287,7 @@ export class Lists {
 
 	private levelXml(level: OdfListLevel | undefined, number: number, scope: StyleScope, sink: PropsSink): string {
 		let format = "none"
+		let customFormat = ""
 		let text = ""
 		let font = ""
 		let bulletFont = false
@@ -282,11 +313,15 @@ export class Lists {
 			if (id === undefined) sink.lossy("listLevel")
 			else picture = `<w:lvlPicBulletId w:val="${id}"/>`
 		} else if (level !== undefined) {
-			const numFormat = level.attributes.get("style:num-format") ?? "1"
+			const numFormat = listNumberFormat(
+				level.attributes.get("style:num-format") ?? "1",
+				level.attributes.get("style:num-letter-sync") === "true"
+			)
 
-			format = FORMATS[numFormat] ?? "decimal"
+			format = numFormat?.format ?? "decimal"
+			customFormat = numFormat?.custom === undefined ? "" : ` w:format="${esc(numFormat.custom)}"`
 
-			if (FORMATS[numFormat] === undefined) sink.lossy("listLevel")
+			if (numFormat === undefined) sink.lossy("listLevel")
 
 			const display = Math.max(1, Math.min(number, Number(level.attributes.get("text:display-levels") ?? "1") || 1))
 			const parts: string[] = []
@@ -335,7 +370,7 @@ export class Lists {
 		if ((relative !== undefined && relative !== "100%") || (fontSize?.endsWith("%") === true && fontSize !== "100%"))
 			sink.lossy("listLevel")
 
-		return `<w:lvl w:ilvl="${number - 1}"><w:start w:val="${levelStart(level)}"/><w:numFmt w:val="${format}"/>${suffix}<w:lvlText w:val="${esc(text)}"/>${picture}<w:lvlJc w:val="${jc}"/><w:pPr>${tab}${indent}</w:pPr>${rPr === "" ? "" : `<w:rPr>${rPr}</w:rPr>`}</w:lvl>`
+		return `<w:lvl w:ilvl="${number - 1}"><w:start w:val="${levelStart(level)}"/><w:numFmt w:val="${format}"${customFormat}/>${suffix}<w:lvlText w:val="${esc(text)}"/>${picture}<w:lvlJc w:val="${jc}"/><w:pPr>${tab}${indent}</w:pPr>${rPr === "" ? "" : `<w:rPr>${rPr}</w:rPr>`}</w:lvl>`
 	}
 
 	// A character style's text properties with inheritance; none for a name no text style has.

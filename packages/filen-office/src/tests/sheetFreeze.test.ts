@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest"
+import { bytesSource } from "../core/opc/index"
+import { openXlsxSession } from "../core/sheet/commands"
+import type { SheetSession } from "../core/sheet/session"
 import { openTextSession } from "../core/sheet/text"
+import type { XlsxDocument } from "../core/xlsx/edit/document"
+import { freezePanes } from "../core/xlsx/edit/freeze"
 import { encodeUtf8 } from "../core/xml/index"
 import { parts } from "./xlsxWriteFixtures"
-import { IMMEDIATE, cells, openFixture, savedBytes, changeOf } from "./sheetSessionFixtures"
+import { IMMEDIATE, buildFixture, cells, openFixture, savedBytes, changeOf } from "./sheetSessionFixtures"
 
 // Frozen panes: written into the sheet's first view (§18.3.1.66), shown in the layout; a text file keeps them in
 // the session alone.
@@ -188,6 +193,98 @@ describe("sheet session: frozen panes", () => {
 		session.close()
 	})
 
+	it("freezes from the first row and column a scrolled view shows, as Excel and Calc do", async () => {
+		// Scrolled to C300, frozen at D305: rows 300-304 and column C stay in view, not rows 1-304 (which would fill
+		// the window and leave nothing to scroll).
+		const opened = await openXlsxSession(
+			bytesSource(
+				buildFixture({
+					sheets: [
+						{
+							name: "One",
+							body: '<sheetViews><sheetView tabSelected="1" workbookViewId="0" topLeftCell="C300"><selection activeCell="D305" sqref="D305"/></sheetView></sheetViews><sheetData/>'
+						}
+					]
+				})
+			),
+			{ kind: "xlsx", slicing: IMMEDIATE },
+			() => undefined
+		)
+
+		if (opened.kind !== "opened") throw new Error(opened.kind)
+
+		const session = opened.session as SheetSession<XlsxDocument>
+		const sheet = opened.info.sheets[0]!.id
+
+		await session.document.ready(sheet)
+
+		const laidOut: number[] = []
+		const step = freezePanes(
+			session.document,
+			sheet,
+			{ rows: 5, cols: 1, firstRow: 299, firstCol: 2 },
+			{ layout: id => laidOut.push(id) }
+		)
+
+		expect(step !== null && "undo" in step).toBe(true)
+		expect(laidOut).toEqual([sheet])
+		expect(session.document.model(sheet)?.view).toMatchObject({
+			frozen: { rows: 5, cols: 1, topLeftRow: 304, topLeftCol: 3 },
+			topRow: 299,
+			leftCol: 2
+		})
+		expect((await session.layout(sheet)).pane).toEqual({ rows: 5, cols: 1, firstRow: 299, firstCol: 2, topRow: 304, leftCol: 3 })
+
+		// Past the sheet's last row once counted from the first frozen one.
+		expect(freezePanes(session.document, sheet, { rows: 2, cols: 0, firstRow: 1_048_575 }, { layout: () => undefined })).toEqual({
+			refused: { reason: "tooLarge" }
+		})
+		// A scrolling pane that starts inside the frozen rows.
+		expect(freezePanes(session.document, sheet, { rows: 5, cols: 0, firstRow: 299, topRow: 300 }, { layout: () => undefined })).toEqual(
+			{
+				refused: { reason: "tooLarge" }
+			}
+		)
+
+		// Unfreezing keeps the view where it starts.
+		freezePanes(session.document, sheet, { rows: 0, cols: 0 }, { layout: () => undefined })
+		expect(session.document.model(sheet)?.view).toMatchObject({ frozen: null, topRow: 299, leftCol: 2 })
+		session.close()
+	})
+
+	it("writes a frozen block that starts past the first row and column as Excel does", async () => {
+		const opened = await openXlsxSession(
+			bytesSource(
+				buildFixture({
+					sheets: [
+						{
+							name: "One",
+							body: '<sheetViews><sheetView tabSelected="1" workbookViewId="0" topLeftCell="C300"><selection activeCell="D305" sqref="D305"/></sheetView></sheetViews><sheetData/>'
+						}
+					]
+				})
+			),
+			{ kind: "xlsx", slicing: IMMEDIATE },
+			() => undefined
+		)
+
+		if (opened.kind !== "opened") throw new Error(opened.kind)
+
+		const session = opened.session as SheetSession<XlsxDocument>
+		const sheet = opened.info.sheets[0]!.id
+
+		await session.document.ready(sheet)
+		freezePanes(session.document, sheet, { rows: 5, cols: 1, firstRow: 299, firstCol: 2 }, { layout: () => undefined })
+		// An edit, so the save writes the sheet.
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[0, 0, "1"]]) }))
+
+		const saved = parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
+
+		expect(saved).toContain('topLeftCell="C300"')
+		expect(saved).toContain('<pane xSplit="1" ySplit="5" topLeftCell="D305" activePane="bottomRight" state="frozen"/>')
+		session.close()
+	})
+
 	it("refuses a split past the sheet", async () => {
 		const { session, info } = await openFixture({ sheets: [{ name: "One", body: "<sheetData/>" }] })
 		const result = await session.command({ type: "view.freeze", sheet: info.sheets[0]!.id, rows: 1_048_576, cols: 0 })
@@ -208,5 +305,41 @@ describe("sheet session: frozen panes", () => {
 		expect(change.state.dirty).toBe(false)
 		expect((await opened.session.layout(0)).pane).toEqual({ rows: 1, cols: 0, firstRow: 0, firstCol: 0, topRow: 1, leftCol: 0 })
 		opened.session.close()
+	})
+
+	it("freezes a text file from the first row and column a scrolled view shows", async () => {
+		const opened = await openTextSession(encodeUtf8("a,b\n1,2\n"), { kind: "csv", slicing: IMMEDIATE }, () => undefined)
+
+		if (opened.kind !== "opened") throw new Error(opened.kind)
+
+		const { session } = opened
+		const change = changeOf(await session.command({ type: "view.freeze", sheet: 0, rows: 5, cols: 1, firstRow: 299, firstCol: 2 }))
+
+		expect(change.layouts[0]?.layout.pane).toEqual({ rows: 5, cols: 1, firstRow: 299, firstCol: 2, topRow: 304, leftCol: 3 })
+
+		// An axis with nothing frozen starts at the sheet's first.
+		changeOf(await session.command({ type: "view.freeze", sheet: 0, rows: 2, cols: 0, firstRow: 10, firstCol: 7 }))
+		expect((await session.layout(0)).pane).toEqual({ rows: 2, cols: 0, firstRow: 10, firstCol: 0, topRow: 12, leftCol: 0 })
+
+		const refused = async (command: { rows: number; cols: number; firstRow?: number; firstCol?: number; topRow?: number }) => {
+			const result = await session.command({ type: "view.freeze", sheet: 0, ...command })
+
+			return result.ok ? null : result.refusal.reason
+		}
+
+		expect(await refused({ rows: 1, cols: 0, firstRow: -1 })).toBe("tooLarge")
+		expect(await refused({ rows: 1, cols: 0, firstRow: 1.5 })).toBe("tooLarge")
+		// A scrolling pane that starts inside the frozen rows.
+		expect(await refused({ rows: 5, cols: 0, firstRow: 299, topRow: 300 })).toBe("tooLarge")
+		session.close()
+	})
+
+	it("takes the first frozen row and column from the command in a workbook", async () => {
+		const { session, info } = await openFixture({ sheets: [{ name: "One", body: "<sheetData/>" }] })
+		const sheet = info.sheets[0]!.id
+		const change = changeOf(await session.command({ type: "view.freeze", sheet, rows: 5, cols: 0, firstRow: 299, firstCol: 4 }))
+
+		expect(change.layouts[0]?.layout.pane).toEqual({ rows: 5, cols: 0, firstRow: 299, firstCol: 0, topRow: 304, leftCol: 0 })
+		session.close()
 	})
 })

@@ -73,6 +73,7 @@ export interface PdfViewerState {
 		readonly caseSensitive: boolean
 		// False while the query is being searched.
 		readonly done: boolean
+		// The matches found so far: while not `done`, a search under way adds to them.
 		readonly count: number
 		// There are more matches than `count` (PDF_FIND_LIMIT).
 		readonly capped: boolean
@@ -179,16 +180,6 @@ export function pdfPageRotation(own: number, rotation: number): number {
 
 export function pdfZoomPercent(scale: number): number {
 	return Math.round((scale / PDF_BASE_SCALE) * 100)
-}
-
-export type PdfPageAction = "render" | "evict" | "idle"
-
-// What a page's canvas should do. Outside the evict margin it is released whether or not it finished: a render
-// cancelled midway had already sized its canvas.
-export function pdfPageAction(withinExtendedView: boolean, rendered: boolean): PdfPageAction {
-	if (!withinExtendedView) return "evict"
-
-	return rendered ? "idle" : "render"
 }
 
 // A page whose painted canvas went stale on a zoom keeps showing it, stretched, and renders again this long after

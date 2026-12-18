@@ -6,6 +6,7 @@ import {
 	type SheetRenderStyle,
 	type SheetSessionApi
 } from "../core/sheet/protocol"
+import { axisEntryAt } from "../core/sheet/axisRuns"
 import { borderPresetEdges } from "../core/sheet/style/borders"
 import { SheetStore } from "../core/xlsx/model/store"
 import { inThreadSheetHost } from "../dom/sheet/host"
@@ -71,7 +72,7 @@ async function look(
 	if (entry !== null) return open.styles.get(entry.style) ?? {}
 
 	const layout = await open.session.layout(open.sheet)
-	const rowAt = layout.rows.indices.indexOf(row)
+	const rowAt = axisEntryAt(layout.rows, row)
 	const colAt = layout.cols.indices.indexOf(col)
 	const style =
 		rowAt >= 0 && (layout.rows.flags[rowAt] ?? 0) & 64

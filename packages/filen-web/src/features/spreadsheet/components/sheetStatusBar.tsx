@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react"
 import { useTranslation } from "react-i18next"
 import type { SheetQueryRequest, SheetSelectionStats, SheetSessionApi } from "@filen/office/core/sheet"
-import type { SheetGridState } from "@filen/office/react/sheet"
+import type { SheetGridModel } from "@filen/office/react/sheet"
+import { useGridFields } from "@/features/spreadsheet/hooks/useGridFields"
 import { circularStatus, LatestQuery, singleCell, statusSummary } from "@/features/spreadsheet/components/sheetStatusBar.logic"
 
 type StatsRequest = SheetQueryRequest<"selectionStats">
@@ -9,8 +10,12 @@ type StatsRequest = SheetQueryRequest<"selectionStats">
 // Excel's status bar under the sheet tabs: the Average, Count and Sum of the selection's cells, worked out in the
 // session's worker beside the cells (one walk over the cells the sheet holds, only for a selection of more than one
 // cell, only the latest selection asked).
-export function SheetStatusBar({ grid, session, cellless }: { grid: SheetGridState; session: SheetSessionApi; cellless: boolean }) {
+// What the summary reads: an entry's keystrokes change none of it.
+const STATUS_FIELDS = ["failed", "selection", "sheet", "state", "engine", "circular"] as const
+
+export function SheetStatusBar({ model, session, cellless }: { model: SheetGridModel; session: SheetSessionApi; cellless: boolean }) {
 	const { t } = useTranslation("preview")
+	const grid = useGridFields(model, STATUS_FIELDS)
 	const [stats, setStats] = useState<SheetSelectionStats | null>(null)
 	const [query] = useState(
 		() =>

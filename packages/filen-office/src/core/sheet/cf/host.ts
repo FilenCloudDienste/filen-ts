@@ -1,16 +1,96 @@
 import type { SheetId, SheetRange } from "../protocol"
+import type { SheetReadContext } from "../registry"
 import type { SheetStore } from "../../xlsx/model/store"
-import { CellKind, SLOT_BLOCK, type XlsxSheetModel } from "../../xlsx/model/types"
+import { CellKind, FormulaKind, SLOT_BLOCK, type XlsxSheetModel } from "../../xlsx/model/types"
 import { cellKeyOf } from "../../xlsx/edit/history"
 import { dateSerial, isoSerial } from "../numfmt/date"
+import { sliceClock } from "../../slicing"
 import type { XlsxDocument } from "../../xlsx/edit/document"
-import type { FormulaHost } from "./formula/evaluate"
-import { FormulaError, Unsupported, type FormulaRef, type Scalar } from "./formula/values"
+import type { FormulaHost, FormulaPosition } from "./formula/evaluate"
+import { FormulaError, Unsupported, type FormulaRef, type FormulaValue, type Scalar } from "./formula/values"
+import { engineValue, type EntryCell } from "./engine"
 
 // What a rule's formula reads from a workbook: its cells' values (a formula cell's result as the session shows it),
 // its sheets by name, its defined names and today's date from the session's clock.
 
 const DAY_MS = 86_400_000
+
+// Which arrays are dynamic (what `spill` reads) comes from the workbook's metadata part, read once.
+export async function loadSpills(context: SheetReadContext<XlsxDocument>): Promise<void> {
+	await context.doc.loadDynamicArrays()
+}
+
+// The workbook's engine, for rules whose formulas only it calculates (FormulaHost.calculate), built from every sheet:
+// here where its build shows nothing (no result the file lacks or calculates again on open), else by the session
+// (SheetReadContext.engine), which sends what it shows as a change and keeps it built while the workbook is viewed.
+// What asks while a build is under way waits for it, unless it runs in the session's queue (a query): a build waiting
+// its turn there would wait for that call, which then builds the engine itself (the other build finds it built).
+export function loadEngine(context: SheetReadContext<XlsxDocument>): Promise<void> {
+	const document = context.doc
+
+	if (document.engine !== null || engineFailed(context)) return Promise.resolve()
+
+	// Builds are told apart by how the session builds for them (SheetReadContext.engine, one for calls in its queue).
+	const key = context.engine ?? document
+	const loads = engineLoads.get(document) ?? new Map<object, Promise<void>>()
+	let loading = loads.get(key)
+
+	if (loading === undefined) {
+		loading = buildEngine(context).finally(() => {
+			loads.delete(key)
+
+			if (loads.size === 0) engineLoads.delete(document)
+		})
+		loads.set(key, loading)
+		engineLoads.set(document, loads)
+	}
+
+	return loading
+}
+
+const engineLoads = new WeakMap<XlsxDocument, Map<object, Promise<void>>>()
+
+// Whether loadEngine is building the workbook's engine now.
+export function engineLoading(document: XlsxDocument): boolean {
+	return engineLoads.has(document)
+}
+
+// A build that failed (it threw, or left the workbook without an engine) is not tried again for the same cells and
+// settings: every tile or check asking would build the whole workbook anew. Cells edited (an edit, undo or redo) or new
+// settings (a locale change) are tried with again.
+const engineFailures = new WeakMap<XlsxDocument, { readonly edited: number; readonly settings: object }>()
+
+// Whether the workbook's engine failed to build for the cells and settings the context reads.
+export function engineFailed(context: SheetReadContext<XlsxDocument>): boolean {
+	const failure = engineFailures.get(context.doc)
+
+	return failure !== undefined && failure.edited === context.edited && failure.settings === context.doc.settings
+}
+
+async function buildEngine(context: SheetReadContext<XlsxDocument>): Promise<void> {
+	const document = context.doc
+	const failure = { edited: context.edited, settings: document.settings }
+
+	try {
+		// The engine is built from every sheet, with the tables and dynamic arrays (loadTables) its formulas read.
+		await document.readyAllSheets(context.slicing, context.signal)
+
+		if (document.allReady) await document.loadTables()
+
+		if (document.engine !== null || !document.allReady || document.isClosed) return
+
+		if (!document.hasMissingResults)
+			await document.buildEngineSliced(undefined, context.slicing === undefined ? document.hostClock() : sliceClock(context.slicing))
+		else await context.engine?.()
+	} catch (error) {
+		if (context.signal?.aborted !== true && !document.isClosed) engineFailures.set(document, failure)
+
+		throw error
+	}
+
+	if (document.engine === null && !document.isClosed && context.signal?.aborted !== true) engineFailures.set(document, failure)
+	else engineFailures.delete(document)
+}
 
 // A model's cell value at a slot, or of a formula cell whose result the session shows without storing it.
 export function slotValue(document: XlsxDocument, model: XlsxSheetModel, row: number, col: number, slot: number): Scalar {
@@ -97,6 +177,23 @@ export class DocumentFormulaHost implements FormulaHost {
 		return { rows: store.rowExtent, cols: store.colExtent }
 	}
 
+	// What the cell's dynamic array spills over: its formula's range, which follows every calculation of it
+	// (XlsxDocument resizeSpill). A legacy array formula over a block is no spill (A1# on it is #REF! in Excel).
+	spill(sheet: SheetId, row: number, col: number): { readonly rows: number; readonly cols: number } | null {
+		const store = this.model(sheet).store as SheetStore
+		const slot = store.locate(row, col)
+		const id = slot < 0 ? -1 : store.formula(slot)
+
+		if (id < 0 || store.formulas.kind(id) !== FormulaKind.ARRAY) return null
+
+		const formula = store.formulas.formula(id)
+		const ref = formula.ref
+
+		if (ref === null || ref.startRow !== row || ref.startCol !== col || !this.document.isDynamicArray(formula.cellMetadata)) return null
+
+		return { rows: ref.endRow - ref.startRow + 1, cols: ref.endCol - ref.startCol + 1 }
+	}
+
 	sheetByName(name: string): SheetId | null {
 		const upper = name.toUpperCase()
 
@@ -124,5 +221,22 @@ export class DocumentFormulaHost implements FormulaHost {
 
 	today(): number {
 		return Math.floor(this.now())
+	}
+
+	calculate(formula: string, position: FormulaPosition, entry?: EntryCell): FormulaValue | undefined {
+		const engine = this.document.engine
+		const index = this.document.engineIndex(position.sheet)
+		const name = this.document.entry(position.sheet)?.name
+
+		if (engine === null || index < 0 || name === undefined) return undefined
+
+		return engineValue(
+			engine,
+			index,
+			name,
+			formula,
+			position,
+			entry === undefined ? undefined : { cell: entry, names: text => this.definedName(text, entry.sheet) }
+		)
 	}
 }

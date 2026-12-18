@@ -1,9 +1,12 @@
 import { appendAll, minOf } from "../../arrays"
 import { BytePieces, crc32 } from "../../opc/index"
-import { OdfPackage, OdfStyleResolver, elementName, parseLength, parseRelativeLength, type StyleScope } from "../../odf/index"
+import { OdfNs, OdfPackage, OdfStyleResolver, elementName, parseLength, parseRelativeLength, type StyleScope } from "../../odf/index"
 import { RtfAborted, jobOf, turn, type RtfJob, type RtfTurns } from "../../rtf/turns"
 import type { RtfLockedBlock } from "../../rtf/write/proof"
 import { Namespaces, decodeUtf8, encodeUtf8, parseXml, type XmlDocument } from "../../xml/index"
+import { libreOfficeFormat, wordFormatSequence } from "../../docx/numbering/libreoffice"
+import { LIST_FORMATS } from "../lists"
+import { NOTE_RESTARTS, NUMBER_FORMATS } from "../numberFormats"
 import { MAX_COLUMNS } from "../tables"
 import { dateCode, FIELDS_AS_TEXT, referenceCode } from "../translator"
 import type { OdtTranslation } from "../types"
@@ -30,12 +33,14 @@ import {
 	type ParagraphAttributes
 } from "./inverse"
 import {
+	NOTE_PROPERTIES,
 	PARAGRAPH_SKIPPED,
 	StyleChains,
 	canonicalElement,
 	childNamed,
 	descendant,
 	readProps,
+	type NoteNumbering,
 	type PropertyValue,
 	type Props
 } from "./meaning"
@@ -512,7 +517,8 @@ class OdtWrite {
 			for (let child = document.firstChildElement(sectPr); child >= 0; child = document.nextSiblingElement(child)) {
 				const local = document.localName(child)
 
-				if (local === "headerReference" || local === "footerReference") continue
+				// Note numbering is the document's (EditedDocument.notes, written as text:notes-configuration).
+				if (local === "headerReference" || local === "footerReference" || NOTE_PROPERTIES.has(local)) continue
 				if (local === "type" && document.attribute(child, "w:val") === "nextPage") continue
 				// A split section's restart of page numbering went with its first part (written where it was).
 				if (local === "pgNumType" && (split.has(sectPr) || split.has(pairs.get(sectPr) ?? -1))) continue
@@ -550,7 +556,8 @@ class OdtWrite {
 
 			const layout = layouts[k]?.layout
 
-			if (layout === undefined) {
+			// No page layout, or the unnamed default one (style:default-page-layout) of a document without master pages.
+			if (layout === undefined || (layout === "" && this.plan.sheet.masterPages.size === 0)) {
 				this.firstPageLayout(edited, before.length)
 
 				return
@@ -764,16 +771,19 @@ class OdtWrite {
 		for (let child = eDoc.firstChildElement(edited); child >= 0; child = eDoc.nextSiblingElement(child)) {
 			const local = eDoc.localName(child)
 
-			if (local !== "pgSz" && local !== "pgMar" && local !== "cols" && local !== "type")
+			if (local !== "pgSz" && local !== "pgMar" && local !== "cols" && local !== "type" && !NOTE_PROPERTIES.has(local))
 				throw new OdtWriteRefusal("sections", `the section property ${local}`)
 		}
 
 		const properties = `<style:page-layout-properties fo:page-width="${twipsPoints(value("pgSz", "w"))}" fo:page-height="${twipsPoints(value("pgSz", "h"))}" style:print-orientation="${eDoc.attribute(childNamed(eDoc, edited, "pgSz"), "w:orient") === "landscape" ? "landscape" : "portrait"}" fo:margin-top="${twipsPoints(value("pgMar", "top"))}" fo:margin-bottom="${twipsPoints(value("pgMar", "bottom"))}" fo:margin-left="${twipsPoints(value("pgMar", "left"))}" fo:margin-right="${twipsPoints(value("pgMar", "right"))}"${columns === "" ? "/>" : `>${columns}</style:page-layout-properties>`}`
 		const registry = this.styles.registry
+		// Mirrored as the edit set the document, else as the source's default page layout was (Pages: no master page).
+		const mirrored = this.doc.mirror ?? this.plan.sheet.defaultPageLayout?.usage === "mirrored"
 		const layout = registry.element(
-			`page-layout\u0000${properties}`,
+			`page-layout\u0000${mirrored ? "mirrored\u0000" : ""}${properties}`,
 			"pm",
-			name => `<style:page-layout${this.styles.declarations} style:name="${esc(name)}">${properties}</style:page-layout>`
+			name =>
+				`<style:page-layout${this.styles.declarations} style:name="${esc(name)}"${mirrored ? ' style:page-usage="mirrored"' : ""}>${properties}</style:page-layout>`
 		)
 		const master = registry.name("Standard")
 		const page = `<style:master-page${this.styles.declarations} style:name="${esc(master)}" style:page-layout-name="${esc(layout)}"/>`
@@ -1527,7 +1537,18 @@ class OdtWrite {
 
 					if (patch.start < start || patch.end > end) throw new OdtWriteRefusal("sections", "page setup outside its page layout")
 
-					const markup = `${decodeUtf8(bytes.subarray(start, patch.start))}${patch.text}${decodeUtf8(bytes.subarray(patch.end, end))}`
+					const patched = `${decodeUtf8(bytes.subarray(start, patch.start))}${patch.text}${decodeUtf8(bytes.subarray(patch.end, end))}`
+					const mirror = this.doc.mirror
+					// A copy mirrors its margins as the edit set the document's.
+					const markup =
+						mirror === undefined
+							? patched
+							: mirroredTag(
+									patched,
+									mirror,
+									attributeOf(styles, namespaces, child, "style:page-usage"),
+									styleAttribute(namespaces, child, "page-usage")
+								)
 
 					return this.styles.registry.element(`page-layout\u0000${markup}`, `${name}_`, made =>
 						markup.replace(
@@ -1631,7 +1652,14 @@ class OdtWrite {
 		const now = read(eDoc, after)
 
 		for (const local of new Set([...was.keys(), ...now.keys()])) {
-			if (local === "pgSz" || local === "pgMar" || local === "cols" || local === "headerReference" || local === "footerReference")
+			if (
+				local === "pgSz" ||
+				local === "pgMar" ||
+				local === "cols" ||
+				local === "headerReference" ||
+				local === "footerReference" ||
+				NOTE_PROPERTIES.has(local)
+			)
 				continue
 			if (local === "pgNumType" && splitSection) continue
 			// Starting on a new page is what a section does without w:type.
@@ -1758,6 +1786,184 @@ class OdtWrite {
 		const open = decodeUtf8(styles.raw(layout)).match(/^<[^>]*?(?=\/?>)/u)?.[0] ?? ""
 
 		return { start: styles.start(layout), end: styles.end(layout), text: `${open}>${children}</${styles.name(layout)}>` }
+	}
+
+	// A start tag of styles.xml rewritten by `edit`: in the rewrite that already starts there, else on its own.
+	private patchStartTag(node: number, edit: (text: string) => string): void {
+		const styles = this.plan.stylesDocument
+		const start = styles.start(node)
+		const replacements = this.styles.replacements
+		const index = replacements.findIndex(item => item.start === start && item.end > start)
+		const existing = replacements[index]
+
+		if (existing !== undefined) {
+			replacements[index] = { ...existing, text: edit(existing.text) }
+
+			return
+		}
+
+		const end = styles.isSelfClosing(node) ? styles.end(node) : styles.contentStart(node)
+
+		replacements.push({ start, end, text: edit(decodeUtf8(this.plan.stylesBytes.subarray(start, end))) })
+	}
+
+	// Mirror margins switched (w:mirrorMargins, document-wide): every page layout's pages mirror theirs, or no longer
+	// do (style:page-usage "mirrored" or "all"); a layout for left or right pages only keeps that. With no master
+	// page, the pages are the default page layout's (Pages): it is switched too.
+	private writeMirror(): void {
+		const mirror = this.doc.mirror
+
+		if (mirror === undefined) return
+
+		const styles = this.plan.stylesDocument
+		const namespaces = new Namespaces(styles)
+		const root = styles.documentElement()
+		const defaultPages = this.plan.sheet.masterPages.size === 0
+
+		for (let container = styles.firstChildElement(root); container >= 0; container = styles.nextSiblingElement(container)) {
+			const name = elementName(styles, namespaces, container)
+
+			if (name !== "office:styles" && name !== "office:automatic-styles") continue
+
+			for (let node = styles.firstChildElement(container); node >= 0; node = styles.nextSiblingElement(node)) {
+				const element = elementName(styles, namespaces, node)
+
+				if (
+					element !== "style:page-layout" &&
+					!(defaultPages && name === "office:styles" && element === "style:default-page-layout")
+				)
+					continue
+
+				const usage = attributeOf(styles, namespaces, node, "style:page-usage")
+
+				if (mirror ? (usage ?? "all") === "all" : usage === "mirrored") {
+					const attribute = styleAttribute(namespaces, node, "page-usage")
+
+					this.patchStartTag(node, text => mirroredTag(text, mirror, usage, attribute))
+				}
+			}
+		}
+	}
+
+	// Note numbering the edit changed (EditedDocument.notes): each kind's text:notes-configuration in office:styles
+	// (Part 3 §16.29.3) rewritten, or added where there is none.
+	private writeNotes(): void {
+		const notes = this.doc.notes
+
+		if (notes === undefined) return
+
+		const styles = this.plan.stylesDocument
+		const namespaces = new Namespaces(styles)
+		const root = styles.documentElement()
+		const configurations = (["footnote", "endnote"] as const).map(kind => ({
+			kind,
+			attributes: notesConfiguration(kind, notes[kind], this.plan.sheet.notesConfiguration.get(kind)?.get("text:start-numbering-at")),
+			found: false
+		}))
+
+		for (let container = styles.firstChildElement(root); container >= 0; container = styles.nextSiblingElement(container)) {
+			if (elementName(styles, namespaces, container) !== "office:styles") continue
+
+			for (let node = styles.firstChildElement(container); node >= 0; node = styles.nextSiblingElement(node)) {
+				if (elementName(styles, namespaces, node) !== "text:notes-configuration") continue
+
+				const kind = attributeOf(styles, namespaces, node, "text:note-class") ?? "footnote"
+				const configuration = configurations.find(item => item.kind === kind)
+
+				if (configuration === undefined) continue
+
+				configuration.found = true
+				this.patchStartTag(node, text => {
+					let out = text
+
+					for (const [name, value] of configuration.attributes) {
+						const colon = name.indexOf(":")
+						const attribute = styleAttribute(namespaces, node, name.slice(colon + 1), name.slice(0, colon) as "style" | "text")
+
+						if (value !== undefined || attribute.present === true)
+							out = retag(
+								out,
+								attribute.name,
+								attribute.present === true,
+								value === undefined ? "" : `${attribute.declare} ${attribute.name}="${esc(value)}"`
+							)
+					}
+
+					return out
+				})
+			}
+		}
+
+		for (const { kind, attributes, found } of configurations) {
+			let markup = ""
+
+			for (const [name, value] of attributes) if (value !== undefined) markup += ` ${name}="${esc(value)}"`
+
+			// Numbering as the defaults have it needs none.
+			if (found || markup === ` style:num-format="1"${kind === "footnote" ? ' text:start-numbering-at="document"' : ""}`) continue
+
+			this.newStylesMarkup.push(`<text:notes-configuration${this.styles.declarations} text:note-class="${kind}"${markup}/>`)
+		}
+	}
+
+	// Different even and odd headers switched (w:evenAndOddHeaders): on, each master page showing a header (footer)
+	// gains an empty one for left pages, as Word starts even pages' (style:header-left); off, left
+	// pages show the header again (style:display="false" on style:header-left, its content kept, as LibreOffice
+	// writes a header shared by left and right pages).
+	private writeEvenAndOdd(): void {
+		const on = this.doc.evenAndOdd
+
+		if (on === undefined) return
+
+		const styles = this.plan.stylesDocument
+		const namespaces = new Namespaces(styles)
+		const root = styles.documentElement()
+		const shown = (node: number | undefined): node is number =>
+			node !== undefined && attributeOf(styles, namespaces, node, "style:display") !== "false"
+
+		for (let container = styles.firstChildElement(root); container >= 0; container = styles.nextSiblingElement(container)) {
+			if (elementName(styles, namespaces, container) !== "office:master-styles") continue
+
+			for (let master = styles.firstChildElement(container); master >= 0; master = styles.nextSiblingElement(master)) {
+				if (elementName(styles, namespaces, master) !== "style:master-page") continue
+
+				const regions = new Map<string, number>()
+
+				for (let region = styles.firstChildElement(master); region >= 0; region = styles.nextSiblingElement(region))
+					regions.set(elementName(styles, namespaces, region), region)
+
+				for (const kind of ["header", "footer"] as const) {
+					const main = regions.get(`style:${kind}`)
+					const left = regions.get(`style:${kind}-left`)
+
+					if (!on) {
+						if (shown(left)) {
+							const attribute = styleAttribute(namespaces, left, "display")
+
+							this.patchStartTag(left, text => hiddenTag(text, attribute))
+						}
+
+						continue
+					}
+
+					if (!shown(main) || shown(left)) continue
+
+					if (left === undefined) {
+						const at = styles.end(main)
+
+						this.styles.replacements.push({ start: at, end: at, text: `<style:${kind}-left${this.styles.declarations}/>` })
+					} else {
+						const start = styles.start(left)
+						const end = styles.end(left)
+
+						if (this.styles.replacements.some(item => item.start < end && start < item.end))
+							throw new OdtWriteRefusal("header", "a hidden left-page header or footer the edit rewrote")
+
+						this.styles.replacements.push({ start, end, text: `<${styles.name(left)}/>` })
+					}
+				}
+			}
+		}
 	}
 
 	// Headers and footers whose spacing became a paragraph of their own (layout name, kind, spacing in twips).
@@ -2460,6 +2666,9 @@ class OdtWrite {
 		await this.writeStories(job)
 		this.fixRegionTables()
 		this.placeSpacers()
+		this.writeMirror()
+		this.writeEvenAndOdd()
+		this.writeNotes()
 		this.recordChanges()
 
 		if (this.newMasters.length > 0 && this.masterAt !== undefined) {
@@ -2557,7 +2766,9 @@ class OdtWrite {
 			result.pictures.size > 0 ||
 			this.changes.length > 0 ||
 			this.droppedChanges ||
-			doc.tracking !== undefined
+			doc.tracking !== undefined ||
+			doc.mirror !== undefined ||
+			doc.evenAndOdd !== undefined
 		)
 			return undefined
 		if (doc.masters.size > 0 || doc.forced.size > 0 || this.newLists.size > 0 || this.newMasters.length > 0) return undefined
@@ -3780,7 +3991,7 @@ class OdtWrite {
 			for (let child = document.firstChildElement(sectPr); child >= 0; child = document.nextSiblingElement(child)) {
 				const local = document.localName(child)
 
-				if (local !== "cols" && local !== "type") out += canonicalElement(document, child)
+				if (local !== "cols" && local !== "type" && !NOTE_PROPERTIES.has(local)) out += canonicalElement(document, child)
 			}
 
 			return out
@@ -5208,6 +5419,15 @@ function newListStyle(
 	return { style, outline: false }
 }
 
+// w:numFmt as style:num-format: the first ODF format that reads as it (lists.ts LIST_FORMATS). decimalFullWidth2
+// draws as decimalFullWidth.
+const ODF_LIST_FORMATS: ReadonlyMap<string, string> = new Map([
+	...Object.entries(LIST_FORMATS)
+		.map(([odf, word]) => [word, odf] as const)
+		.reverse(),
+	["decimalFullWidth2", "1, 2, 3, ..."]
+])
+
 // A w:lvl as an ODF list level style (Part 3 §16.33 to §16.35, §16.37), "" for a level past the nine ODF has; undefined for
 // what has no form. `element`: text:list-level-style (a list style's -bullet/-number) or text:outline-level-style.
 export function levelStyle(
@@ -5242,17 +5462,13 @@ export function levelStyle(
 		return `<text:list-level-style-bullet text:level="${ilvl + 1}" text:bullet-char="${esc(text === "" ? "•" : text)}">${properties}${font === undefined ? "" : `<style:text-properties style:font-name="${esc(fonts.face(font))}"/>`}</text:list-level-style-bullet>`
 	}
 
-	const formats: Readonly<Record<string, string>> = {
-		decimal: "1",
-		lowerLetter: "a",
-		upperLetter: "A",
-		lowerRoman: "i",
-		upperRoman: "I",
-		none: ""
-	}
-	const numFormat = formats[format]
+	const sequence = libreOfficeFormat(numbering.attribute(childNamed(numbering, level, "numFmt"), "w:format"))
+	const numFormat = sequence?.odf ?? ODF_LIST_FORMATS.get(format) ?? wordFormatSequence(format)?.odf
 
 	if (numFormat === undefined) return undefined
+
+	// Word's letters repeat past z (aa, bb): style:num-letter-sync; LibreOffice's own continue (aa, ab).
+	const sync = sequence === undefined && (numFormat === "a" || numFormat === "A") ? ' style:num-letter-sync="true"' : ""
 
 	// lvlText "%1." with the levels it shows: the prefix, the levels from the first shown to this one, the suffix.
 	const match = /^([^%]*)((?:%\d[^%]*?)*%\d)?([^%]*)$/u.exec(text)
@@ -5266,7 +5482,7 @@ export function levelStyle(
 
 	const tag = element === "text:outline-level-style" ? element : "text:list-level-style-number"
 
-	return `<${tag} text:level="${ilvl + 1}" style:num-format="${numFormat}"${match[1] === "" ? "" : ` style:num-prefix="${esc(match[1] ?? "")}"`}${match[3] === "" ? "" : ` style:num-suffix="${esc(match[3] ?? "")}"`}${display > 1 ? ` text:display-levels="${display}"` : ""}${start === "1" ? "" : ` text:start-value="${esc(start)}"`}>${properties}</${tag}>`
+	return `<${tag} text:level="${ilvl + 1}" style:num-format="${esc(numFormat)}"${sync}${match[1] === "" ? "" : ` style:num-prefix="${esc(match[1] ?? "")}"`}${match[3] === "" ? "" : ` style:num-suffix="${esc(match[3] ?? "")}"`}${display > 1 ? ` text:display-levels="${display}"` : ""}${start === "1" ? "" : ` text:start-value="${esc(start)}"`}>${properties}</${tag}>`
 }
 
 // Segments' spans in the written stream: each moved by the replacements of others before it, grown by its own (one
@@ -5548,4 +5764,91 @@ export async function proveOdt(source: OdtSource, turns?: RtfTurns): Promise<Odt
 	}
 
 	return { locked, written: result.written, reasons: why }
+}
+
+// An attribute of the style (or `space`) namespace to write into an existing start tag of styles.xml: under the
+// prefix the document binds to it there, else under one the tag declares (`declare`), as written elements declare
+// theirs. `present`: the tag has it already.
+interface StyleAttribute {
+	readonly name: string
+	readonly declare: string
+	readonly present?: boolean
+}
+
+function styleAttribute(namespaces: Namespaces, node: number, local: string, space: "style" | "text" = "style"): StyleAttribute {
+	const document = namespaces.document
+
+	// One already there is replaced under its own name.
+	for (const attribute of document.attributes(node))
+		if (canonicalAttribute(namespaces, node, attribute.name) === `${space}:${local}`)
+			return { name: attribute.name, declare: "", present: true }
+
+	const scope = namespaces.inScope(node)
+
+	for (const [prefix, uri] of scope) if (prefix !== "" && uri === OdfNs[space]) return { name: `${prefix}:${local}`, declare: "" }
+
+	let prefix: string = space
+
+	for (let k = 1; scope.has(prefix); k++) prefix = `${space}${k}`
+
+	return { name: `${prefix}:${local}`, declare: ` xmlns:${prefix}="${OdfNs[space]}"` }
+}
+
+// Each note number format and footnote restart as the attribute value an OpenDocument text reads back as it.
+const inverse = (table: Readonly<Record<string, string>>): ReadonlyMap<string, string> =>
+	new Map(Object.entries(table).map(([odf, wml]) => [wml, odf]))
+const NOTE_FORMATS = inverse(NUMBER_FORMATS)
+const NOTE_RESTART_VALUES = inverse(NOTE_RESTARTS)
+
+// A note numbering's text:notes-configuration attributes (canonical name -> value, undefined for none); refused where
+// ODF has no form for it. `restartedAt`: the source's text:start-numbering-at for footnotes.
+function notesConfiguration(
+	kind: "footnote" | "endnote",
+	numbering: NoteNumbering,
+	restartedAt: string | undefined
+): ReadonlyMap<string, string | undefined> {
+	const format = NOTE_FORMATS.get(numbering.format)
+	const start = Number(numbering.start)
+	const restart = NOTE_RESTART_VALUES.get(numbering.restart)
+
+	if (format === undefined)
+		throw new OdtWriteRefusal("settings", `${kind}s numbered ${numbering.format} have no form in an OpenDocument text`)
+	if (!Number.isInteger(start) || start < 1)
+		throw new OdtWriteRefusal("settings", `${kind}s numbered from ${numbering.start} have no form in an OpenDocument text`)
+	// Endnotes number through the document (text:start-numbering-at is the footnotes'); "chapter" restarts at each
+	// chapter heading, not each section: kept where the source restarts so, never written for a section restart.
+	if (restart === undefined || (kind === "endnote" && restart !== "document") || (restart === "chapter" && restartedAt !== "chapter"))
+		throw new OdtWriteRefusal("settings", `${kind}s restarting ${numbering.restart} have no form in an OpenDocument text`)
+
+	return new Map([
+		["style:num-format", format],
+		// The number before the first (translate.ts notesProperties).
+		["text:start-value", start === 1 ? undefined : String(start - 1)],
+		["text:start-numbering-at", kind === "footnote" ? restart : undefined]
+	])
+}
+
+// Markup starting with a start tag whose attribute `name` (one already there, of a name with no regex
+// metacharacter but ".") is dropped, then `added` (attributes) put at its end.
+function retag(text: string, name: string, present: boolean, added: string): string {
+	return text.replace(/^<[^>]*>/u, open => {
+		const kept = present ? open.replace(new RegExp(`\\s${name.replaceAll(".", "\\.")}\\s*=\\s*("[^"]*"|'[^']*')`, "u"), "") : open
+
+		return added === "" ? kept : kept.replace(/\s*(\/?>)$/u, `${added}$1`)
+	})
+}
+
+// Markup starting with a style:page-layout start tag (its style:page-usage `usage`), its pages mirrored (an
+// all-pages layout) or no longer.
+function mirroredTag(text: string, on: boolean, usage: string | undefined, attribute: StyleAttribute): string {
+	if (on && (usage ?? "all") === "all")
+		return retag(text, attribute.name, usage !== undefined, `${attribute.declare} ${attribute.name}="mirrored"`)
+	if (!on && usage === "mirrored") return retag(text, attribute.name, true, "")
+
+	return text
+}
+
+// Markup starting with a master page region's start tag, the region hidden (style:display="false").
+function hiddenTag(text: string, attribute: StyleAttribute): string {
+	return retag(text, attribute.name, true, `${attribute.declare} ${attribute.name}="false"`)
 }

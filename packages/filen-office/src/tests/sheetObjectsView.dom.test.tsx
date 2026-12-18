@@ -43,8 +43,30 @@ interface ShownOptions {
 async function shown(
 	bytes: Uint8Array,
 	options: ShownOptions = {}
-): Promise<{ model: SheetGridModel; container: HTMLElement; scroll: { top: number; width: number; height: number } }> {
+): Promise<{
+	model: SheetGridModel
+	container: HTMLElement
+	scroll: { top: number; width: number; height: number }
+	select: (key: number | null) => void
+}> {
 	const scroll = { top: 0, width: 800, height: 600 }
+	// The selected object, as the sheet holds it.
+	let selection: number | null = null
+	const selectionListeners = new Set<() => void>()
+	const subscribeSelection = (listener: () => void): (() => void) => {
+		selectionListeners.add(listener)
+
+		return () => {
+			selectionListeners.delete(listener)
+		}
+	}
+	const select = (key: number | null): void => {
+		selection = key
+
+		act(() => {
+			for (const listener of selectionListeners) listener()
+		})
+	}
 	let model: SheetGridModel | null = null
 	const opened = await inThreadSheetHost().open(bytes.slice(), { kind: "xlsx", slicing: IMMEDIATE }, event => model?.handleEvent(event))
 
@@ -100,6 +122,8 @@ async function shown(
 		},
 		focus: () => undefined
 	} as unknown as SheetGridHandle
+	// A ref, as SheetBody passes it: the same object on every render.
+	const handleRef = { current: handle }
 	const source: SheetObjectSource = {
 		render: (sheet, key, stamp, since) =>
 			session.query("drawing.render", { sheet, key, stamp, ...(since === undefined ? {} : { since }) }),
@@ -114,16 +138,17 @@ async function shown(
 		// Follows the model as SheetBody does.
 		useSyncExternalStore(model.subscribe, model.getSnapshot)
 
+		const selected = useSyncExternalStore(subscribeSelection, () => selection)
 		const layout = model.layout(0)
 
 		return (
 			<SheetObjects
 				grid={model}
-				handle={{ current: handle }}
+				handle={handleRef}
 				sheet={0}
 				drawings={layout?.extensions?.drawings}
 				source={source}
-				selected={null}
+				selected={selected}
 				canEdit
 				onSelect={() => undefined}
 				onMove={options.onMove ?? (() => Promise.resolve(true))}
@@ -137,7 +162,7 @@ async function shown(
 	act(() => root?.render(<Objects />))
 	await flush()
 
-	return { model, container, scroll }
+	return { model, container, scroll, select }
 }
 
 function pointer(element: HTMLElement, type: string, x: number, y: number): void {
@@ -329,6 +354,127 @@ describe("pictures over the grid as they scroll", () => {
 		}
 
 		expect(drawn()).toEqual(["Big 0", "Big 1", "Big 2", "Big 3", "Big 4", "Big 5"])
+	}, 60_000)
+
+	it("writes styles only for the objects in view, and none that did not change", async () => {
+		const { model, scroll, container } = await shown(DRAWINGS_BYTES)
+
+		for (let k = 0; k < 3; k++) {
+			const inserted = await act(() =>
+				model.command({
+					type: "drawing.insertImage",
+					sheet: 0,
+					placement: { from: { row: 400 + k * 400, col: 1, rowOff: 0, colOff: 0 } },
+					bytes: PNG.slice(),
+					name: `Far ${String(k)}`,
+					alt: ""
+				})
+			)
+
+			expect(inserted.ok).toBe(true)
+		}
+
+		await flush()
+
+		const element = (name: string): HTMLElement => {
+			const found = container.querySelector<HTMLElement>(`[aria-label="${name}"]`)
+
+			if (found === null) throw new Error(`no ${name}`)
+
+			return found
+		}
+		const pane = (name: string): HTMLElement => element(name).parentElement as HTMLElement
+		const step = async (top: number): Promise<void> => {
+			scroll.top = top
+			act(() => model.repaint())
+			await flush()
+		}
+
+		// Far below the view: hidden, never placed.
+		expect(pane("Far 0").style.visibility).toBe("hidden")
+		expect(element("Far 0").style.transform).toBe("")
+		expect(pane("Picture 1").style.visibility).toBe("visible")
+
+		// A scroll moves what is in view and writes nothing on the others.
+		const before = element("Picture 1").style.transform
+
+		await step(20)
+
+		expect(element("Picture 1").style.transform).not.toBe(before)
+		expect(element("Far 0").style.transform).toBe("")
+		expect(pane("Far 1").style.visibility).toBe("hidden")
+
+		// A frame that moves nothing writes nothing: a style changed behind place()'s back stays.
+		element("Picture 1").style.width = "123px"
+		await step(20)
+
+		expect(element("Picture 1").style.width).toBe("123px")
+
+		// Scrolled to it: placed and shown; what went out of view is hidden.
+		await step(400 * 20)
+
+		expect(pane("Far 0").style.visibility).toBe("visible")
+		expect(element("Far 0").style.transform).not.toBe("")
+		expect(pane("Picture 1").style.visibility).toBe("hidden")
+		expect(pane("Far 2").style.visibility).toBe("hidden")
+
+		// And back: shown where it is again.
+		await step(0)
+
+		expect(pane("Picture 1").style.visibility).toBe("visible")
+		expect(element("Picture 1").style.transform).toBe(before)
+	}, 60_000)
+
+	it("places an object selected far out of view before it takes the keys", async () => {
+		const { model, container, select } = await shown(DRAWINGS_BYTES)
+		const inserted = await act(() =>
+			model.command({
+				type: "drawing.insertImage",
+				sheet: 0,
+				placement: { from: { row: 2000, col: 1, rowOff: 0, colOff: 0 } },
+				bytes: PNG.slice(),
+				name: "Far away",
+				alt: ""
+			})
+		)
+
+		expect(inserted.ok).toBe(true)
+		await flush()
+
+		const element = container.querySelector<HTMLElement>('[aria-label="Far away"]')
+		const pane = element?.parentElement
+
+		if (element === null || pane === null || pane === undefined) throw new Error("no far object")
+
+		expect(pane.style.visibility).toBe("hidden")
+		expect(element.style.transform).toBe("")
+
+		const key = Number(element.dataset["objectKey"])
+		// What the pane is as the object takes the keys (a hidden one takes none).
+		const atFocus: { visibility: string; transform: string }[] = []
+
+		vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function (this: HTMLElement) {
+			if (this === element) atFocus.push({ visibility: pane.style.visibility, transform: element.style.transform })
+		})
+
+		select(key)
+		await flush()
+
+		expect(atFocus).toHaveLength(1)
+		expect(atFocus[0]?.visibility).toBe("visible")
+		expect(atFocus[0]?.transform).not.toBe("")
+		// And it stays placed while selected, frame after frame.
+		act(() => model.repaint())
+		await flush()
+
+		expect(pane.style.visibility).toBe("visible")
+
+		// Unselected, it is out of view again.
+		select(null)
+		act(() => model.repaint())
+		await flush()
+
+		expect(pane.style.visibility).toBe("hidden")
 	}, 60_000)
 
 	it("shows a cropped picture far larger than its box from a copy at the box's size", async () => {
@@ -868,6 +1014,26 @@ describe("dragging and keys on an object", () => {
 
 		expect(element.style.transform).not.toBe(before)
 		expect(model.cellsVersion()).toBe(cells)
+	})
+
+	it("keeps a dragged object shown when it is dragged past the view's edge", async () => {
+		vi.spyOn(Element.prototype, "setPointerCapture").mockImplementation(() => undefined)
+
+		const { container } = await shown(DRAWINGS_BYTES)
+		const element = container.querySelector<HTMLElement>('[aria-label="Picture 1"]')
+		const pane = element?.parentElement
+
+		if (element === null || pane === null || pane === undefined) throw new Error("no picture")
+
+		const before = element.style.transform
+
+		// Far below the view (600px high).
+		pointer(element, "pointerdown", 10, 10)
+		pointer(element, "pointermove", 10, 5000)
+		await flush()
+
+		expect(pane.style.visibility).toBe("visible")
+		expect(element.style.transform).not.toBe(before)
 	})
 
 	it("puts a dropped object back where it is when the move rejects, leaving no rejection unhandled", async () => {

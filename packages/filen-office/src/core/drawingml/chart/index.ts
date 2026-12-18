@@ -17,6 +17,7 @@ import {
 } from "./axes"
 import { chartDate1904, type ErrorBarData } from "./data"
 import { drawChartex } from "./chartex"
+import { decodeXstring } from "../../xlsx/model/strings"
 import { formatNumber } from "./format"
 import { CHART_TEXT_EN, ChartBuilder, PX_PER_PT, estimateHeight, estimateWidth, labelBody, type ChartText, type Rect } from "./builder"
 import { emitLabels, type PendingLabel } from "./labels"
@@ -221,7 +222,7 @@ function titleParagraphs(
 	}
 
 	const cached = reader.child(reader.child(reader.child(tx, D.C, "strRef"), D.C, "strCache"), D.C, "pt")
-	const text = cached >= 0 ? reader.text(reader.child(cached, D.C, "v")) : fallback
+	const text = cached >= 0 ? decodeXstring(reader.text(reader.child(cached, D.C, "v"))) : fallback
 
 	return { paragraphs: [plainParagraph(text, defaults)], rotation: 0 }
 }

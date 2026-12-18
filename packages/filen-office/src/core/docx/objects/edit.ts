@@ -19,6 +19,7 @@ import { tableMap } from "../edit/tables/map"
 import { paddedGrid } from "../edit/tables/ops"
 import { vmlAltText, type DrawingInfo } from "../model/drawings"
 import { Ns } from "../model/namespaces"
+import { resolveSection } from "../styles/resolve"
 import type { StoryPart } from "../model/index"
 import { EMU_PER_INCH, naturalExtent, sniffImage, type DocxImageInfo, type DocxImageRefusal } from "./images"
 
@@ -697,9 +698,11 @@ function availableBox(context: DocumentCommandContext, state: EditorState): { re
 	const body = model.body === undefined ? undefined : model.parts[model.body.part]
 	const props =
 		section === undefined || body === undefined || section.sectPr < 0 ? undefined : store.section(body.document, section.sectPr)
-	const margins = props?.pageMargins
+	// As layout lays the page out: Word's defaults, the file's size held to Word's limits.
+	const setup = resolveSection(props ?? {})
+	const margins = setup.margins
 	// A negative top or bottom margin is a fixed one: its size all the same.
-	const textHeight = (props?.pageSize?.height ?? 15840) - Math.abs(margins?.top ?? 1440) - Math.abs(margins?.bottom ?? 1440)
+	const textHeight = setup.pageHeight - Math.abs(margins.top) - Math.abs(margins.bottom)
 	const height = Math.max(1, Math.round(Math.max(textHeight, 288) * EMU_PER_TWIP))
 
 	for (let d = $from.depth - 1; d >= 2; d--) {
@@ -723,10 +726,9 @@ function availableBox(context: DocumentCommandContext, state: EditorState): { re
 
 	if (props === undefined) return { width: Math.round(DEFAULT_TEXT_WIDTH * EMU_PER_TWIP), height }
 
-	const pageWidth = props.pageSize?.width ?? 12240
-	const columns = Math.max(1, props.columns?.count ?? 1)
-	const text = pageWidth - (margins?.left ?? 1440) - (margins?.right ?? 1440) - (margins?.gutter ?? 0)
-	const column = (text - (props.columns?.space ?? 720) * (columns - 1)) / columns
+	const columns = Math.max(1, setup.columns.count)
+	const text = setup.pageWidth - margins.left - margins.right - margins.gutter
+	const column = (text - setup.columns.space * (columns - 1)) / columns
 
 	return { width: Math.max(1, Math.round(Math.max(column, 288) * EMU_PER_TWIP)), height }
 }

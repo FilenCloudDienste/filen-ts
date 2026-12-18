@@ -1,6 +1,6 @@
 import { findPattern } from "../../core/docx/findPattern"
 import { LINE_INTS, LineInt } from "../../core/text/displayList"
-import { nfcWithMap } from "../../core/text/nfc"
+import { nfcWithMap, type NfcText } from "../../core/text/nfc"
 import { DOCX_FIND_LIMIT, FIND_INTS, type DocxFindOptions } from "./protocol"
 
 // Find over laid-out pages. A match belongs to the page whose line holds its first character, so a paragraph
@@ -57,20 +57,146 @@ export function lineOf(page: FindablePage, source: number, at: number): number {
 	return -1
 }
 
-export function findMatches(pages: Iterable<FindablePage | undefined>, query: string, options: DocxFindOptions = {}): Int32Array {
-	const out: number[] = []
-	const pattern = findPattern(query, options)
+// Each source's lines on a page, in text order: `lines` holds line indices grouped by source, source k's from
+// first[k] to first[k + 1]. Lets a page's matches find their lines in one walk instead of a line scan per match.
+interface SourceLines {
+	readonly first: Int32Array
+	readonly lines: Int32Array
+}
 
-	if (pattern === null) return new Int32Array(0)
+function sourceLines(page: FindablePage): SourceLines {
+	const first = new Int32Array(page.sourceCount + 1)
+	const lines = new Int32Array(page.lineCount)
+	const ints = page.lineInts
 
-	// One past the limit: whoever shows the matches can tell there are more.
-	const limit = (options.limit ?? DOCX_FIND_LIMIT) + 1
+	for (let line = 0; line < page.lineCount; line++) {
+		const source = ints[line * LINE_INTS + LineInt.SOURCE] ?? -1
 
-	for (const page of pages) {
-		if (page === undefined) continue
+		if (source >= 0 && source < page.sourceCount) first[source + 1] = (first[source + 1] ?? 0) + 1
+	}
 
-		for (let source = 0; source < page.sourceCount; source++) {
-			const { text, starts, ends } = nfcWithMap(page.sourceTexts[source] ?? "")
+	for (let source = 0; source < page.sourceCount; source++) first[source + 1] = (first[source + 1] ?? 0) + (first[source] ?? 0)
+
+	const next = first.slice(0, page.sourceCount)
+
+	for (let line = 0; line < page.lineCount; line++) {
+		const source = ints[line * LINE_INTS + LineInt.SOURCE] ?? -1
+
+		if (source < 0 || source >= page.sourceCount) continue
+
+		const at = next[source] ?? 0
+
+		lines[at] = line
+		next[source] = at + 1
+	}
+
+	// A paragraph's lines run in text order; anything else is put in it.
+	for (let source = 0; source < page.sourceCount; source++) {
+		const from = first[source] ?? 0
+		const to = first[source + 1] ?? 0
+		let sorted = true
+
+		for (let k = from + 1; k < to && sorted; k++) {
+			sorted =
+				(ints[(lines[k - 1] ?? 0) * LINE_INTS + LineInt.TEXT_START] ?? 0) <=
+				(ints[(lines[k] ?? 0) * LINE_INTS + LineInt.TEXT_START] ?? 0)
+		}
+
+		if (!sorted) {
+			lines
+				.subarray(from, to)
+				.sort((a, b) => (ints[a * LINE_INTS + LineInt.TEXT_START] ?? 0) - (ints[b * LINE_INTS + LineInt.TEXT_START] ?? 0))
+		}
+	}
+
+	return { first, lines }
+}
+
+// A page's matches for one query: source, start, end per match (FIND_PAGE_INTS), without the page index, so a page
+// moved to another index (same lines, same texts) keeps them.
+const FIND_PAGE_INTS = 3
+
+interface PageMatches {
+	readonly sourceTexts: readonly string[]
+	readonly matches: Int32Array
+}
+
+// Find over laid-out pages that keeps each page's matches for the current query, so searching again as more pages
+// arrive (or after an edit replaces some) scans only pages it has not seen. A page is known by its line array and
+// texts, which a laid-out page never changes (a page laid out again is a new page). A paragraph split over pages
+// carries the same text string on each: its NFC form is kept from one page to the next.
+export class DocxFinder {
+	private key: string | undefined = undefined
+	private pages = new WeakMap<Int32Array, PageMatches>()
+	private lastText: string | undefined = undefined
+	private lastNfc: NfcText | undefined = undefined
+
+	find(pages: Iterable<FindablePage | undefined>, query: string, options: DocxFindOptions = {}): Int32Array {
+		const pattern = findPattern(query, options)
+
+		if (pattern === null) return new Int32Array(0)
+
+		// One past the limit: whoever shows the matches can tell there are more.
+		const limit = (options.limit ?? DOCX_FIND_LIMIT) + 1
+		const key = `${options.caseSensitive === true ? 1 : 0}${options.wholeWord === true ? 1 : 0}${limit}:${query}`
+
+		if (key !== this.key) {
+			this.key = key
+			this.pages = new WeakMap()
+		}
+
+		const out: number[] = []
+
+		pages: for (const page of pages) {
+			if (page === undefined) continue
+
+			const { matches } = this.pageMatches(page, pattern, limit)
+
+			for (let k = 0; k < matches.length; k += FIND_PAGE_INTS) {
+				out.push(page.index, matches[k] ?? 0, matches[k + 1] ?? 0, matches[k + 2] ?? 0)
+
+				if (out.length / FIND_INTS >= limit) break pages
+			}
+		}
+
+		return Int32Array.from(out)
+	}
+
+	clear(): void {
+		this.key = undefined
+		this.pages = new WeakMap()
+		this.lastText = undefined
+		this.lastNfc = undefined
+	}
+
+	private nfc(text: string): NfcText {
+		if (text !== this.lastText || this.lastNfc === undefined) {
+			this.lastText = text
+			this.lastNfc = nfcWithMap(text)
+		}
+
+		return this.lastNfc
+	}
+
+	// The page's matches (at most `limit`), searched once per query.
+	private pageMatches(page: FindablePage, pattern: RegExp, limit: number): PageMatches {
+		const kept = this.pages.get(page.lineInts)
+
+		if (kept !== undefined && kept.sourceTexts === page.sourceTexts) return kept
+
+		const out: number[] = []
+		const { first, lines } = sourceLines(page)
+		const ints = page.lineInts
+
+		sources: for (let source = 0; source < page.sourceCount; source++) {
+			const from = first[source] ?? 0
+			const to = first[source + 1] ?? 0
+
+			// No line of the paragraph on this page: nothing of it can match here.
+			if (from === to) continue
+
+			const { text, starts, ends } = this.nfc(page.sourceTexts[source] ?? "")
+			let line = from
 
 			pattern.lastIndex = 0
 
@@ -88,14 +214,29 @@ export function findMatches(pages: Iterable<FindablePage | undefined>, query: st
 				const start = starts === null ? found : (starts[found] ?? found)
 				const end = ends === null ? foundEnd : (ends[foundEnd - 1] ?? foundEnd)
 
-				if (lineOf(page, source, start) < 0) continue
+				// Matches run forward, and so do the paragraph's lines: the line holding this match's start is
+				// at or after the last one's.
+				while (line < to && (ints[(lines[line] ?? 0) * LINE_INTS + LineInt.TEXT_END] ?? 0) <= start) line++
 
-				out.push(page.index, source, start, end)
+				// Past the paragraph's last line here: the rest of it is on another page.
+				if (line >= to) continue sources
 
-				if (out.length / FIND_INTS >= limit) return Int32Array.from(out)
+				if (start < (ints[(lines[line] ?? 0) * LINE_INTS + LineInt.TEXT_START] ?? 0)) continue
+
+				out.push(source, start, end)
+
+				if (out.length / FIND_PAGE_INTS >= limit) break sources
 			}
 		}
-	}
 
-	return Int32Array.from(out)
+		const matches: PageMatches = { sourceTexts: page.sourceTexts, matches: Int32Array.from(out) }
+
+		this.pages.set(page.lineInts, matches)
+
+		return matches
+	}
+}
+
+export function findMatches(pages: Iterable<FindablePage | undefined>, query: string, options: DocxFindOptions = {}): Int32Array {
+	return new DocxFinder().find(pages, query, options)
 }

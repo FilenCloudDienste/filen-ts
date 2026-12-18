@@ -43,7 +43,8 @@ import {
 	type PdfStructOptions,
 	type PdfTextOptions,
 	type PdfTextRun,
-	type PdfWriter
+	type PdfWriter,
+	type PlacedSize
 } from "../../pdfwrite/index"
 import { mathText } from "./math"
 import { mathLayout } from "../layout/math"
@@ -1583,7 +1584,7 @@ export class DocxPagePainter {
 
 				// The drawing's frame scaled onto the object's box, as the renderer's SVG viewBox does.
 				await paintDrawingPdf(
-					{ page, fonts: context.fonts, image: image => this.image(image), defaultFamily: DRAWING_FAMILY },
+					{ page, fonts: context.fonts, image: (image, size) => this.image(image, size), defaultFamily: DRAWING_FAMILY },
 					drawing,
 					[sx, 0, 0, sy, x, y]
 				)
@@ -1633,8 +1634,9 @@ export class DocxPagePainter {
 		await this.paintBoxText(id)
 	}
 
-	// A drawing's picture, written once per export; one the PDF cannot carry is reported, not drawn.
-	private async image(image: DrawingImage): Promise<PdfImage | undefined> {
+	// A drawing's picture drawn at `size` (PdfImageSource.size), written once per export at the pixels its largest
+	// drawn size needs; one the PDF cannot carry is reported, not drawn.
+	private async image(image: DrawingImage, size: PlacedSize | undefined): Promise<PdfImage | undefined> {
 		const part = image.partName
 		const bytes =
 			part === undefined || image.handling === "placeholder" || image.handling === "metafile"
@@ -1648,7 +1650,7 @@ export class DocxPagePainter {
 		}
 
 		try {
-			return await this.context.writer.image(pictureSource(image, bytes, part))
+			return await this.context.writer.image(pictureSource(image, bytes, part, size))
 		} catch (error) {
 			if (!(error instanceof PdfWriteError)) throw error
 
@@ -1696,6 +1698,15 @@ export class DocxPagePainter {
 		for (const item of layout.items) {
 			if (item.kind === "text") {
 				const runs = shape(item.text, item.italic).runs
+				const scaleX = item.scaleX ?? 1
+				const scaleY = item.scaleY ?? 1
+				const scaled = scaleX !== 1 || scaleY !== 1
+
+				// A stretched glyph (a growing n-ary, an arrow over its base) scaled about its origin.
+				if (scaled) {
+					page.saveState()
+					page.concat([scaleX, 0, 0, scaleY, item.x * (1 - scaleX), item.y * (1 - scaleY)])
+				}
 
 				page.text(runs as readonly PdfTextRun[], {
 					x: item.x,
@@ -1705,6 +1716,8 @@ export class DocxPagePainter {
 					text: item.text,
 					width: item.width
 				})
+
+				if (scaled) page.restoreState()
 			} else if (item.kind === "rule") {
 				page.fillColor(BLACK).rect(item.x, item.y, item.width, item.height).fill()
 			} else if (item.points.length >= 4) {

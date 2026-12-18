@@ -420,8 +420,116 @@ export interface MeaningParts {
 	readonly target: (id: string) => string
 	// A header or footer part's relationship id -> the meaning of its blocks.
 	readonly story?: (id: string) => string
+	// The document's w:evenAndOddHeaders; undefined reads even pages' references as they are.
+	readonly evenAndOdd?: boolean
+	// How the document's settings number notes (DocumentSettings.notes); undefined: the defaults.
+	readonly notes?: NotesNumbering
+	// Whether a header or footer part's relationship id shows nothing (blankStory): an even pages' one reads as
+	// BLANK_STORY then, the same as none named under w:evenAndOddHeaders.
+	readonly blank?: (id: string) => boolean
 	// What each block's meaning is kept as (a digest of it: a long document's meanings are compared, not read).
 	readonly compact?: (text: string) => string
+}
+
+// What an even pages' header or footer showing nothing means (see blankStory): none named, or a blank one.
+export const BLANK_STORY = "blank"
+
+// Paragraph properties that show on an empty paragraph.
+const VISIBLE_PARAGRAPH = new Set(["pBdr", "shd"])
+// What an empty story may hold besides paragraph and run properties.
+const BLANK_PARTS = new Set(["hdr", "ftr", "p", "r", "bookmarkStart", "bookmarkEnd", "proofErr", "lastRenderedPageBreak"])
+
+// Whether a header or footer part shows nothing: empty paragraphs only, whatever their spacing. Read so for even
+// pages' only (MeaningParts.blank), where Word shows none in its place: an odd page's keeps its spacing's meaning.
+export function blankStory(document: XmlDocument): boolean {
+	const stack = [document.documentElement()]
+
+	for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
+		const local = document.localName(node)
+
+		if (local === "pPr") {
+			for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
+				if (VISIBLE_PARAGRAPH.has(document.localName(child))) return false
+			}
+
+			continue
+		}
+
+		if (local === "rPr") continue
+		if (!BLANK_PARTS.has(local)) return false
+
+		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) stack.push(child)
+	}
+
+	return true
+}
+
+// How notes of a kind are numbered (w:numFmt, w:numStart, w:numRestart values), the defaults where none is named.
+// ODF numbers each kind document-wide (text:notes-configuration, Part 3 §16.29.3): a section's own numbering is read
+// as the whole document's would be (sectionNotes).
+export interface NoteNumbering {
+	readonly format: string
+	readonly start: string
+	readonly restart: string
+}
+
+export type NotesNumbering = Readonly<Record<"footnote" | "endnote", NoteNumbering>>
+
+export const NOTE_PROPERTIES: ReadonlyMap<string, "footnote" | "endnote"> = new Map([
+	["footnotePr", "footnote"],
+	["endnotePr", "endnote"]
+])
+const NOTE_NUMBERING = new Set(["numFmt", "numStart", "numRestart"])
+export const DEFAULT_NUMBERING: NoteNumbering = { format: "decimal", start: "1", restart: "continuous" }
+export const DEFAULT_NOTES: NotesNumbering = { footnote: DEFAULT_NUMBERING, endnote: DEFAULT_NUMBERING }
+
+// `base` with what a w:footnotePr or w:endnotePr (`node`) numbers otherwise; its other children (`other`, canonical).
+export function noteNumberingOf(document: XmlDocument, node: number, base: NoteNumbering, other?: (child: number) => void): NoteNumbering {
+	let { format, start, restart } = base
+
+	for (let item = document.firstChildElement(node); item >= 0; item = document.nextSiblingElement(item)) {
+		const local = document.localName(item)
+		const value = document.attribute(item, "w:val")
+
+		if (!NOTE_NUMBERING.has(local)) other?.(item)
+		else if (value === undefined) continue
+		else if (local === "numFmt") format = value
+		else if (local === "numStart") start = value
+		else restart = value
+	}
+
+	return { format, start, restart }
+}
+
+// Note numbering of a section (`sectPr`): its own over the document's (`base`, settings); its other note properties
+// (a w:pos of its own) as `other` canonical elements.
+export function sectionNotes(document: XmlDocument, sectPr: number, base: NotesNumbering, other?: (text: string) => void): NotesNumbering {
+	let footnote = base.footnote
+	let endnote = base.endnote
+
+	for (let child = document.firstChildElement(sectPr); child >= 0; child = document.nextSiblingElement(child)) {
+		const kind = NOTE_PROPERTIES.get(document.localName(child))
+
+		if (kind === undefined) continue
+
+		let rest = ""
+		const read = noteNumberingOf(document, child, kind === "footnote" ? footnote : endnote, item => {
+			rest += canonicalElement(document, item)
+		})
+
+		if (kind === "footnote") footnote = read
+		else endnote = read
+
+		if (rest !== "") other?.(`<${document.localName(child)}>${rest}`)
+	}
+
+	return footnote === base.footnote && endnote === base.endnote ? base : { footnote, endnote }
+}
+
+export function notesKey(notes: NotesNumbering): string {
+	const key = (numbering: NoteNumbering): string => `${numbering.format} ${numbering.start} ${numbering.restart}`
+
+	return `footnotes:${key(notes.footnote)} endnotes:${key(notes.endnote)}`
 }
 
 const PAGE_PROPERTIES = new Set(["headerReference", "footerReference", "pgSz", "pgMar", "pgBorders", "pgNumType", "titlePg", "vAlign"])
@@ -443,8 +551,9 @@ function sectionText(document: XmlDocument, node: number, parts: MeaningParts, i
 
 		if (!continuous && (local === "headerReference" || local === "footerReference")) {
 			const id = document.attribute(child, "r:id") ?? ""
+			const type = document.attribute(child, "w:type") ?? "default"
 
-			inherited.set(`${local}:${document.attribute(child, "w:type") ?? "default"}`, parts.story?.(id) ?? id)
+			inherited.set(`${local}:${type}`, type === "even" && parts.blank?.(id) === true ? BLANK_STORY : (parts.story?.(id) ?? id))
 		}
 	}
 
@@ -457,7 +566,7 @@ function sectionText(document: XmlDocument, node: number, parts: MeaningParts, i
 		// A section on the page before it (an ODF text:section) shows that page: its page properties are the page's.
 		if (continuous && PAGE_PROPERTIES.has(local)) continue
 
-		if (local === "headerReference" || local === "footerReference") continue
+		if (local === "headerReference" || local === "footerReference" || NOTE_PROPERTIES.has(local)) continue
 		else if (local !== "sectPrChange") {
 			const form = canonicalElement(document, child)
 
@@ -480,7 +589,23 @@ function sectionText(document: XmlDocument, node: number, parts: MeaningParts, i
 		}
 	}
 
-	if (!continuous) for (const [key, story] of inherited) out.push(`${key}:${story}`)
+	// Notes as numbered there: the section's own numbering over the document's (ODF's is the whole document's).
+	out.push(notesKey(sectionNotes(document, node, parts.notes ?? DEFAULT_NOTES, text => out.push(text))))
+
+	if (!continuous) {
+		for (const [key, story] of inherited) {
+			// Even pages' headers and footers show only under w:evenAndOddHeaders (in settings).
+			if (parts.evenAndOdd !== false || !key.endsWith(":even")) out.push(`${key}:${story}`)
+		}
+
+		// Under it, even pages a section names no header or footer for show an empty one.
+		if (parts.evenAndOdd === true) {
+			for (const kind of ["headerReference", "footerReference"]) {
+				if (!inherited.has(`${kind}:even`) && (inherited.has(`${kind}:default`) || inherited.has(`${kind}:first`)))
+					out.push(`${kind}:even:${BLANK_STORY}`)
+			}
+		}
+	}
 
 	return out.sort().join("")
 }

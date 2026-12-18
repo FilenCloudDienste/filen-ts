@@ -2,12 +2,26 @@ import type { DocDecryption } from "../../doc/decrypt"
 import { DocError } from "../../doc/errors"
 import { convertDocToDocx, docxPackage, type ProtectionKeyHash } from "../../doc/toDocx/index"
 import { nativeDeflate } from "../../docx/write/zip"
-import { bytesSource, memorySink, writeZip, ZipArchive, type ZipPlanItem } from "../../opc/index"
+import {
+	addRelationships,
+	bytesSource,
+	CONTENT_TYPES_PART,
+	editContentTypes,
+	memorySink,
+	parseContentTypes,
+	parseRelationships,
+	partKey,
+	writeZip,
+	ZipArchive,
+	type ContentTypes,
+	type Relationships,
+	type ZipEntry,
+	type ZipPlanItem
+} from "../../opc/index"
 import { isRtf, readRtf, type RtfReadResult } from "../../rtf/reader"
 import { translateOdt } from "../../odt/translate"
 import type { OdtTranslation } from "../../odt/types"
 import { RtfAborted, jobOf, turn, type RtfJob, type RtfTurns } from "../../rtf/turns"
-import { decodeUtf8, encodeUtf8 } from "../../xml/index"
 import { standaloneParts } from "./odtPackage"
 import { LossyCounts, TextConversionError, type TextLossyKind, type TextRefusalReason } from "./report"
 import { relsName, STORY } from "./shared"
@@ -250,11 +264,11 @@ const DOC_REFUSALS: Readonly<Record<string, TextRefusalReason>> = {
 export async function docToDocx(source: Uint8Array, options: ToDocxOptions): Promise<ToDocxResult> {
 	if (isRtf(source)) return rtfToDocx(source, options)
 	if (source[0] === 0x50 && source[1] === 0x4b) {
-		const archive = await wordPackage(source)
+		const word = await wordPackage(source)
 
-		if (archive !== undefined) {
+		if (word !== undefined) {
 			try {
-				return await asDocx(source, archive, options)
+				return await asDocx(source, word, options)
 			} catch (error) {
 				return rethrow(error)
 			}
@@ -284,16 +298,6 @@ export async function docToDocx(source: Uint8Array, options: ToDocxOptions): Pro
 	}
 }
 
-async function wordPackage(source: Uint8Array): Promise<ZipArchive | undefined> {
-	try {
-		const archive = await ZipArchive.open(bytesSource(source))
-
-		return archive.get("word/document.xml") !== undefined && archive.get("[Content_Types].xml") !== undefined ? archive : undefined
-	} catch {
-		return undefined
-	}
-}
-
 const DOCUMENT_MAIN = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
 // Main parts of a macro-enabled document, a template and a macro-enabled template (ECMA-376 Part 1 §11.3.10, [MS-OFFMACRO2]).
 const OTHER_MAINS = new Set([
@@ -302,76 +306,130 @@ const OTHER_MAINS = new Set([
 	"application/vnd.ms-word.template.macroenabledtemplate.main+xml"
 ])
 const VBA_PROJECT = "http://schemas.microsoft.com/office/2006/relationships/vbaProject"
-const ELEMENT = (local: string): RegExp => new RegExp(`<${local}\\b[^>]*?/>`, "gu")
-const attribute = (element: string, name: string): string | undefined => new RegExp(`\\s${name}="([^"]*)"`, "u").exec(element)?.[1]
+const VBA_PART = /vbaProject/iu
+const CONTENT_TYPES = partKey(CONTENT_TYPES_PART)
+const ROOT_RELS = "_rels/.rels"
+// Transitional and Strict (ECMA-376 Part 1 §11.3.10, ISO/IEC 29500-1 Strict).
+const OFFICE_DOCUMENT: ReadonlySet<string> = new Set([
+	"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
+	"http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument"
+])
+// On a part key (see partKey), so a .rels part stored under any case or percent-encoding of its name is found.
+const RELS_PART = /^(.*?)_rels\/([^/]*)\.rels$/u
 
-// The part a relationship of `source` targets (an internal one): its package name.
-function target(source: string, value: string): string {
-	const base = value.startsWith("/") ? [] : source.split("/").slice(0, -1)
+// A WordprocessingML package: its archive, its main part (the package's officeDocument relationship, by part key) and
+// content types, and its entries by part key (OPC names compare case-insensitively, percent-decoded).
+interface WordPackage {
+	readonly archive: ZipArchive
+	readonly main: string
+	readonly types: ContentTypes
+	readonly typesBytes: Uint8Array
+	readonly byKey: ReadonlyMap<string, ZipEntry>
+}
 
-	for (const segment of value.replace(/^\//u, "").split("/")) {
-		if (segment === "..") base.pop()
-		else if (segment !== "." && segment !== "") base.push(segment)
+async function wordPackage(source: Uint8Array): Promise<WordPackage | undefined> {
+	try {
+		const archive = await ZipArchive.open(bytesSource(source))
+		const byKey = new Map<string, ZipEntry>()
+
+		for (const entry of archive.entries) {
+			const key = partKey(entry.name)
+
+			if (!byKey.has(key)) byKey.set(key, entry)
+		}
+
+		const rootRels = byKey.get(ROOT_RELS)
+		const typesEntry = byKey.get(CONTENT_TYPES)
+
+		if (rootRels === undefined || typesEntry === undefined) return undefined
+
+		const office = parseRelationships(await archive.read(rootRels), "").all.find(
+			item => OFFICE_DOCUMENT.has(item.type) && item.partName !== undefined
+		)
+		const main = office?.partName === undefined ? undefined : partKey(office.partName)
+
+		if (main === undefined || !byKey.has(main)) return undefined
+
+		const typesBytes = await archive.read(typesEntry)
+		const types = parseContentTypes(typesBytes)
+		const mainType = (types.typeOf(main) ?? "").toLowerCase()
+
+		return mainType === DOCUMENT_MAIN || OTHER_MAINS.has(mainType) ? { archive, main, types, typesBytes, byKey } : undefined
+	} catch {
+		return undefined
 	}
-
-	return base.join("/")
 }
 
 // A WordprocessingML package renamed .doc, as a .docx: a macro-enabled document's or a template's main part typed as a
 // document's, its macros (the VBA project its main part relates, and what that relates) left out and counted. A
-// .docx is its own bytes.
-async function asDocx(source: Uint8Array, archive: ZipArchive, options: ToDocxOptions): Promise<ToDocxResult> {
+// .docx is its own bytes. The .rels parts and [Content_Types].xml are read with the XML parser (any prefix, quote,
+// entity or element form) and edited in place, so everything else in them stays byte for byte.
+async function asDocx(source: Uint8Array, word: WordPackage, options: ToDocxOptions): Promise<ToDocxResult> {
+	const { archive, main, types, typesBytes, byKey } = word
 	const job = jobOf(options.turns)
 	const lossy = new LossyCounts()
-	const text = async (name: string): Promise<string | undefined> => {
-		const entry = archive.get(name)
-
-		return entry === undefined ? undefined : decodeUtf8(await archive.read(entry))
-	}
-	const replaced = new Map<string, string>()
-	// Every part's internal relationships, by the part that holds them ("" the package's).
-	const related = new Map<string, { readonly type: string; readonly target: string }[]>()
+	const replaced = new Map<string, Uint8Array>()
+	// Every part's internal relationships, by the key (partKey) of the part that holds them ("" the package's).
+	const related = new Map<string, Relationships>()
+	const relsEntries: { entry: ZipEntry; owner: string; key: string }[] = []
+	let documentRels: { entry: ZipEntry; bytes: Uint8Array } | undefined
 
 	for (const entry of archive.entries) {
-		const match = /^(.*?)_rels\/([^/]+)\.rels$/u.exec(entry.name)
+		const match = RELS_PART.exec(partKey(entry.name))
 
 		if (match === null) continue
 
-		const owner = `${match[1] ?? ""}${match[2] ?? ""}`
-		const xml = (await text(entry.name)) ?? ""
+		const key = `${match[1] ?? ""}${match[2] ?? ""}`
+		// The source the targets resolve against: the key, its literal "%" escaped so partKey decodes a target once.
+		const owner = key.replaceAll("%", "%25")
 
-		related.set(
-			owner,
-			(xml.match(ELEMENT("Relationship")) ?? [])
-				.filter(element => attribute(element, "TargetMode") !== "External")
-				.map(element => ({ type: attribute(element, "Type") ?? "", target: target(owner, attribute(element, "Target") ?? "") }))
-		)
+		relsEntries.push({ entry, owner, key })
+
+		if (key === main && documentRels === undefined) {
+			documentRels = { entry, bytes: await archive.read(entry) }
+			related.set(key, parseRelationships(documentRels.bytes, owner))
+		}
 	}
 
-	const MAIN = "word/document.xml"
-	const projects = (related.get(MAIN) ?? []).filter(item => item.type === VBA_PROJECT).map(item => item.target)
+	const vba = (related.get(main)?.all ?? []).filter(item => item.type === VBA_PROJECT)
+	const macros = vba.length
+	const retyped = OTHER_MAINS.has((types.typeOf(main) ?? "").toLowerCase())
+
+	// A .docx as it is: no other part's relationships are read, so a quirky one it never touches does not refuse it.
+	if (!retyped && macros === 0) return { bytes: source, lossy }
+
+	// The whole relationship graph only matters for finding what only the macros relate.
+	if (macros > 0)
+		for (const { entry, owner, key } of relsEntries)
+			if (!related.has(key)) related.set(key, parseRelationships(await archive.read(entry), owner))
+
+	const targets = (relationships: Relationships | undefined): string[] =>
+		(relationships?.all ?? []).flatMap(item => (item.partName === undefined ? [] : [partKey(item.partName)]))
 	// The VBA projects and what they relate, transitively: what the macros are.
 	const reached = new Set<string>()
 
-	for (const start of projects) {
-		const stack = [start]
+	for (const item of vba) {
+		if (item.partName === undefined) continue
+
+		const stack = [partKey(item.partName)]
 
 		for (let name = stack.pop(); name !== undefined; name = stack.pop()) {
 			if (reached.has(name)) continue
-			if (name === MAIN || name === "[Content_Types].xml" || name === "" || name.endsWith(".rels"))
+			if (name === main || name === CONTENT_TYPES || name.endsWith(".rels"))
 				throw new TextConversionError("corrupt", `A VBA project relates ${name}.`)
 
 			reached.add(name)
-
-			for (const item of related.get(name) ?? []) stack.push(item.target)
+			for (const target of targets(related.get(name))) stack.push(target)
 		}
 	}
 
 	// Left out: what only the macros relate; a part anything else relates stays.
 	const kept = new Set<string>()
 
-	for (const [owner, items] of related)
-		if (!reached.has(owner)) for (const item of items) if (!(owner === MAIN && item.type === VBA_PROJECT)) kept.add(item.target)
+	for (const [owner, relationships] of related)
+		if (!reached.has(owner))
+			for (const item of relationships.all)
+				if (item.partName !== undefined && !(owner === main && item.type === VBA_PROJECT)) kept.add(partKey(item.partName))
 
 	const removed = new Set<string>()
 
@@ -381,47 +439,45 @@ async function asDocx(source: Uint8Array, archive: ZipArchive, options: ToDocxOp
 			removed.add(relsName(name))
 		}
 
-	const documentRels = relsName(MAIN)
-	const withoutMacros = ((await text(documentRels)) ?? "").replace(ELEMENT("Relationship"), element =>
-		attribute(element, "Type") === VBA_PROJECT ? "" : element
-	)
-	const macros = projects.length
-
-	if (macros > 0) {
+	if (macros > 0 && documentRels !== undefined) {
 		lossy.add("macros", macros)
-		replaced.set(documentRels, withoutMacros)
+		replaced.set(documentRels.entry.name, addRelationships(documentRels.bytes, [], new Set(vba.map(item => item.id))).bytes)
 	}
 
-	const types = (await text("[Content_Types].xml")) ?? ""
-	let retyped = false
-	const written = types
-		.replace(ELEMENT("Override"), element => {
-			const part = (attribute(element, "PartName") ?? "").replace(/^\//u, "")
+	// A Default typing VBA projects goes only when no part left relies on it (one without an Override).
+	const relied = new Set<string>()
 
-			if (removed.has(part)) return ""
-			if (part === "word/document.xml" && OTHER_MAINS.has((attribute(element, "ContentType") ?? "").toLowerCase())) {
-				retyped = true
+	for (const key of byKey.keys()) {
+		if (removed.has(key) || types.overrides.has(key) || (retyped && key === main)) continue
 
-				return element.replace(/\sContentType="[^"]*"/u, ` ContentType="${DOCUMENT_MAIN}"`)
-			}
+		const dot = key.lastIndexOf(".")
 
-			return element
+		if (dot > key.lastIndexOf("/")) relied.add(key.slice(dot + 1))
+	}
+
+	const typesName = byKey.get(CONTENT_TYPES)?.name ?? CONTENT_TYPES_PART
+	const mainName = byKey.get(main)?.name ?? main
+
+	replaced.set(
+		typesName,
+		editContentTypes(typesBytes, {
+			overrides: retyped ? [{ partName: mainName, contentType: DOCUMENT_MAIN }] : [],
+			removeOverrideKeys: [...types.overrides.keys()].filter(key => removed.has(key)),
+			removeDefaultKeys: [...types.defaults].flatMap(([extension, type]) =>
+				VBA_PART.test(type) && !relied.has(extension) ? [extension] : []
+			)
 		})
-		.replace(ELEMENT("Default"), element => (/vbaProject/iu.test(attribute(element, "ContentType") ?? "") ? "" : element))
-
-	if (!retyped && macros === 0) return { bytes: source, lossy }
-
-	replaced.set("[Content_Types].xml", written)
+	)
 	await turn(job)
 
 	const items: ZipPlanItem[] = archive.entries
-		.filter(entry => !removed.has(entry.name))
+		.filter(entry => !removed.has(partKey(entry.name)))
 		.map(entry => {
-			const markup = replaced.get(entry.name)
+			const bytes = replaced.get(entry.name)
 
-			return markup === undefined
+			return bytes === undefined
 				? { kind: "copy", entry }
-				: { kind: "data", name: entry.name, bytes: encodeUtf8(markup), compress: true, template: entry }
+				: { kind: "data", name: entry.name, bytes, compress: true, template: entry }
 		})
 
 	return { bytes: await zipped(items, job, source), lossy }

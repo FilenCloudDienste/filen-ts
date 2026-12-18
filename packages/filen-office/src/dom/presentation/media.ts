@@ -10,7 +10,7 @@ import {
 } from "../../core/opc/index"
 import { deflateBound, InflateIndex } from "../../core/opc/inflateIndex"
 import { MEDIA_LIMITS, sniffMedia, type MediaContainer } from "../../core/opc/mediaPolicy"
-import { pictureSize } from "../../core/odp/read/document"
+import { pictureSize } from "../../core/opc/pictureSize"
 import { chartWritesOf, commitChartWrites, type ChartWrites } from "../../core/presentation/edit/apply/chart"
 import { commitInsertedMedia, insertedMediaAdded, insertedMediaId, registerInsertedMedia } from "../../core/presentation/edit/apply/media"
 import { commitInsertedImages, insertedImagesAdded } from "../../core/presentation/edit/apply/picture"

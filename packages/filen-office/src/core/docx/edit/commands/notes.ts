@@ -1,3 +1,6 @@
+import type { DocxEditContext } from "../context"
+import { NUMBER_FORMATS } from "../../../odt/numberFormats"
+import { documentNoteRestart } from "../../layout/notes"
 import { choiceArg, field, hasControl, intArg, optional, stringArg, type DocxCommandInfo, type DocxCommandParser } from "./base"
 
 // Footnotes and endnotes.
@@ -23,6 +26,45 @@ export type DocxNotePosition = "pageBottom" | "beneathText" | "sectEnd" | "docEn
 export const DOCX_NOTE_POSITIONS: Readonly<Record<DocxNoteKind, readonly DocxNotePosition[]>> = {
 	footnote: ["pageBottom", "beneathText"],
 	endnote: ["sectEnd", "docEnd"]
+}
+// Saved back as an OpenDocument text, notes stay where its translation puts them: footnotes at the page's foot,
+// endnotes at the document's end (text:notes-configuration's other places have no WordprocessingML form there).
+const ODT_NOTE_POSITIONS: Readonly<Record<DocxNoteKind, readonly DocxNotePosition[]>> = {
+	footnote: ["pageBottom"],
+	endnote: ["docEnd"]
+}
+
+// Where notes of `kind` may go in the document `context` edits (note.options refuses any other).
+export function notePositions(context: DocxEditContext, kind: DocxNoteKind): readonly DocxNotePosition[] {
+	return (context.format === "odt" ? ODT_NOTE_POSITIONS : DOCX_NOTE_POSITIONS)[kind]
+}
+
+// The number formats an OpenDocument text has for notes (style:num-format, as its translation reads them).
+const ODT_FORMATS: ReadonlySet<string> = new Set(Object.values(NUMBER_FORMATS))
+const ODT_NOTE_NUMBER_FORMATS: readonly DocxNoteNumberFormat[] = DOCX_NOTE_NUMBER_FORMATS.filter(format => ODT_FORMATS.has(format))
+
+// The number formats notes may take in the document `context` edits (note.options refuses any other).
+export function noteNumberFormats(context: DocxEditContext): readonly DocxNoteNumberFormat[] {
+	return context.format === "odt" ? ODT_NOTE_NUMBER_FORMATS : DOCX_NOTE_NUMBER_FORMATS
+}
+
+// How numbering of each kind of note may restart (endnotes never on each page, ST_RestartNumber in w:endnotePr).
+const NOTE_RESTARTS: Readonly<Record<DocxNoteKind, readonly DocxNoteRestart[]>> = {
+	footnote: ["continuous", "eachSect", "eachPage"],
+	endnote: ["continuous", "eachSect"]
+}
+// In an OpenDocument text endnotes number through the document (text:start-numbering-at is the footnotes'), and
+// footnotes restart on each page or at each chapter heading, never each section: "eachSect" is a file's own chapter
+// restart as read, kept only there.
+const ODT_FOOTNOTE_RESTARTS: readonly DocxNoteRestart[] = ["continuous", "eachPage"]
+const ODT_ENDNOTE_RESTARTS: readonly DocxNoteRestart[] = ["continuous"]
+
+// How numbering of notes of `kind` may restart in the document `context` edits (note.options refuses any other).
+export function noteRestarts(context: DocxEditContext, kind: DocxNoteKind): readonly DocxNoteRestart[] {
+	if (context.format !== "odt") return NOTE_RESTARTS[kind]
+	if (kind === "endnote") return ODT_ENDNOTE_RESTARTS
+
+	return documentNoteRestart(context.model, false) === "eachSect" ? NOTE_RESTARTS.footnote : ODT_FOOTNOTE_RESTARTS
 }
 
 // Word's custom marks: a few characters shown instead of the number.

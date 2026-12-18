@@ -180,6 +180,81 @@ describe("data validation in a session", () => {
 		session.close()
 	})
 
+	// The rules' own evaluator lacks these functions: the workbook's engine calculates them, built for it in a workbook
+	// with no formula, the entry under check spelled into the formula in its cell's place.
+	it("checks rules calling functions only the workbook's engine calculates, and lists what they give", async () => {
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="C1" t="inlineStr"><is><t>b</t></is></c></row><row r="2"><c r="C2" t="inlineStr"><is><t>a</t></is></c></row>' +
+						'<row r="3"><c r="C3" t="inlineStr"><is><t>b</t></is></c></row><row r="4"><c r="C4"><v>7</v></c></row></sheetData>' +
+						'<dataValidations count="4">' +
+						'<dataValidation type="custom" showErrorMessage="1" sqref="A1:A5"><formula1>TRUNC(A1)=A1</formula1></dataValidation>' +
+						'<dataValidation type="custom" showErrorMessage="1" sqref="B1"><formula1>ISNUMBER(_xlfn.XMATCH(B1,$C$1:$C$3))</formula1></dataValidation>' +
+						'<dataValidation type="list" showErrorMessage="1" sqref="D1"><formula1>_xlfn.UNIQUE($C$1:$C$3)</formula1></dataValidation>' +
+						'<dataValidation type="whole" operator="lessThanOrEqual" showErrorMessage="1" sqref="E1"><formula1>_xlfn.MAXIFS($C$1:$C$4,$C$1:$C$4,"&gt;0")</formula1></dataValidation>' +
+						"</dataValidations>"
+				}
+			]
+		})
+		const check = (row: number, col: number, input: string) => session.query("validation.check", { sheet, row, col, input })
+
+		expect(await check(2, 0, "4")).toBeNull()
+		expect(await check(2, 0, "4.5")).not.toBeNull()
+		expect(await check(0, 1, "a")).toBeNull()
+		expect(await check(0, 1, "z")).not.toBeNull()
+		expect(await check(0, 3, "a")).toBeNull()
+		expect(await check(0, 3, "z")).not.toBeNull()
+		expect(await check(0, 4, "7")).toBeNull()
+		expect(await check(0, 4, "8")).not.toBeNull()
+		// A typed formula only the engine calculates is checked by its result.
+		expect(await check(2, 0, "=TRUNC(9.5)")).toBeNull()
+		expect(await check(0, 4, "=TRUNC(9.5)")).not.toBeNull()
+		expect((await session.query("validation.list", { sheet, row: 0, col: 3 }))?.items.map(item => item.text)).toEqual(["b", "a"])
+		session.close()
+	})
+
+	// The engine reads the entry's cell as it stands: spelled into the formula only where the formula names the cell
+	// itself. Reached otherwise (a defined name, INDIRECT, OFFSET, a 3D reference), nothing is judged, as with what the
+	// rules cannot calculate at all; a name reaching other cells is calculated.
+	it("judges no entry a rule only the engine calculates reads other than by its cell's own reference", async () => {
+		const rule = (sqref: string, formula: string) =>
+			`<dataValidation type="custom" showErrorMessage="1" sqref="${sqref}"><formula1>${formula}</formula1></dataValidation>`
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1"><v>4.5</v></c><c r="B1"><v>4.5</v></c><c r="C1"><v>4.5</v></c><c r="D1"><v>4.5</v></c>' +
+						'<c r="E1"><v>4.5</v></c><c r="F1"><v>4.5</v></c><c r="H1"><v>2</v></c></row></sheetData>' +
+						'<dataValidations count="6">' +
+						rule("A1", "TRUNC(Me)=Me") +
+						rule("B1", "TRUNC(Deep)=Deep") +
+						rule("C1", 'TRUNC(INDIRECT("C1"))=C1') +
+						rule("D1", "TRUNC(OFFSET(D1,0,0))=D1") +
+						rule("E1", "TRUNC(SUM(One:Two!E1))=E1") +
+						rule("F1", "TRUNC(F1)=F1+Other-2") +
+						"</dataValidations>"
+				},
+				{ name: "Two", body: "<sheetData/>" }
+			],
+			workbookTail:
+				'<definedNames><definedName name="Me">One!$A$1</definedName><definedName name="Deep">Inner</definedName><definedName name="Inner">One!$B$1</definedName><definedName name="Other">One!$H$1</definedName></definedNames>'
+		})
+		const check = (col: number, input: string) => session.query("validation.check", { sheet, row: 0, col, input })
+
+		for (const col of [0, 1, 2, 3, 4]) {
+			expect(await check(col, "4")).toBeNull()
+			expect(await check(col, "4.5")).toBeNull()
+		}
+
+		expect(await check(5, "4")).toBeNull()
+		expect(await check(5, "4.5")).not.toBeNull()
+		session.close()
+	})
+
 	it("compares an entry with its bounds and list to 15 significant digits", async () => {
 		const { session, sheet } = await open({
 			sheets: [

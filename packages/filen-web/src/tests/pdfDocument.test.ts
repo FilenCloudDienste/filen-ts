@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 import * as legacy from "pdfjs-dist/legacy/build/pdf.mjs"
 import "pdfjs-dist/legacy/build/pdf.worker.mjs"
 import { openPdf, pdfLinks, PdfFinder, PDF_FIND_INTS, resolveDestination, type PdfJs, type PdfSource } from "@filen/office/dom/pdf"
+import { pendingRedactionRects } from "@/features/pdf/print/pdfPrint"
 
 // @filen/office's PDF loader, links and find against the real pdf.js, in its legacy build with the in-thread
 // worker (as a page that cannot start a worker runs it; the import above installs that worker).
@@ -153,6 +154,39 @@ describe("PDF links on pdf.js", () => {
 		)
 
 		expect(targets.map(target => target?.page)).toEqual([3, 2])
+		await opening.destroy()
+	})
+})
+
+describe("PDF print redaction marks on pdf.js", () => {
+	it("fills every pending redaction mark, whatever its print and hidden flags", async () => {
+		const bytes = buildPdf([
+			{
+				lines: ["Secret"],
+				annots: [
+					"<< /Type /Annot /Subtype /Redact /Rect [10 10 20 20] >>",
+					"<< /Type /Annot /Subtype /Redact /Rect [30 30 40 40] /F 0 >>",
+					"<< /Type /Annot /Subtype /Redact /Rect [50 50 60 60] /F 2 >>",
+					"<< /Type /Annot /Subtype /Redact /Rect [70 70 80 80] /F 32 >>",
+					"<< /Type /Annot /Subtype /Redact /Rect [90 90 100 100] /QuadPoints [90 100 100 100 90 90 100 90] /F 4 >>",
+					"<< /Type /Annot /Subtype /Link /Rect [20 340 120 360] /Border [0 0 0] /A << /S /URI /URI (https://example.com) >> >>"
+				]
+			}
+		])
+		const { document, opening } = await open({ kind: "bytes", bytes })
+		const page = await document.getPage(1)
+
+		// What the print intent alone would have filled: only the mark flagged to print.
+		expect(
+			(await page.getAnnotations({ intent: "print" })).filter(annotation => Reflect.get(annotation as object, "subtype") === "Redact")
+		).toHaveLength(1)
+		expect(await pendingRedactionRects(page)).toEqual([
+			[10, 10, 20, 20],
+			[30, 30, 40, 40],
+			[50, 50, 60, 60],
+			[70, 70, 80, 80],
+			[90, 90, 100, 100]
+		])
 		await opening.destroy()
 	})
 })

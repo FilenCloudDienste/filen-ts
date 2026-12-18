@@ -11,6 +11,7 @@ import {
 	PdfFinder,
 	PDF_BASE_SCALE,
 	PDF_FIND_INTS,
+	PDF_FIND_LIMIT,
 	type PdfDestination,
 	type PdfFindResult,
 	type PdfViewerCommand,
@@ -39,14 +40,47 @@ interface FindState {
 	readonly open: boolean
 	readonly query: string
 	readonly caseSensitive: boolean
+	// The matches found so far (a search under way hands them over as it goes), null before the first.
 	readonly result: PdfFindResult | null
+	// The search of `query` finished: `result` holds every match.
+	readonly complete: boolean
 	readonly active: number
 	// The page in view when the query was searched: the first match from it on becomes active.
 	readonly from: number
 	readonly reveal: number
 }
 
-const CLOSED: FindState = { open: false, query: "", caseSensitive: false, result: null, active: -1, from: 1, reveal: 0 }
+const CLOSED: FindState = {
+	open: false,
+	query: "",
+	caseSensitive: false,
+	result: null,
+	complete: false,
+	active: -1,
+	from: 1,
+	reveal: 0
+}
+
+// The find state with `result` (so far, or all of it once `complete`) for its query. The first match from the page
+// the query was searched on becomes active once found; a current match (found before, or stepped to) stays, as
+// later matches only add on after it. With none from that page on, a complete result starts at its first match.
+function withFindResult(previous: FindState, result: PdfFindResult, complete: boolean): FindState {
+	let active = previous.active
+
+	if (active < 0) {
+		for (let match = 0; match < result.matches.length / PDF_FIND_INTS; match++) {
+			if ((result.matches[match * PDF_FIND_INTS] ?? 0) >= previous.from) {
+				active = match
+
+				break
+			}
+		}
+
+		if (active < 0 && complete && result.matches.length > 0) active = 0
+	}
+
+	return { ...previous, result, complete, active, reveal: active === previous.active ? previous.reveal : previous.reveal + 1 }
+}
 
 // The search over the document's text gives the page a turn every slice.
 const FIND_SLICING: Slicing = {
@@ -145,7 +179,11 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 	const searching = find.open && find.query.length > 0 ? find.query : null
 	const caseSensitive = find.caseSensitive
 
-	if (finder.document !== document) setFinder({ document, finder: new PdfFinder(document, FIND_SLICING) })
+	// A new document is searched afresh: nothing of the old one's matches (nor the current one) carries over.
+	if (finder.document !== document) {
+		setFinder({ document, finder: new PdfFinder(document, FIND_SLICING) })
+		setFind(previous => ({ ...previous, result: null, complete: false, active: -1, from: Math.min(page, document.numPages) }))
+	}
 
 	// Ctrl/Cmd+wheel zooms: a native, non-passive listener, as React's wheel handler is passive and could not stop
 	// the browser's own page zoom. A plain wheel scrolls.
@@ -267,27 +305,20 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 		const signal = { aborted: false }
 		const current = finder.finder
 
-		void current.search(searching, caseSensitive, signal).then(result => {
-			if (result === null || signal.aborted) return
+		const forQuery = (previous: FindState): boolean =>
+			previous.open && previous.query === searching && previous.caseSensitive === caseSensitive
 
-			setFind(previous => {
-				if (!previous.open || previous.query !== searching || previous.caseSensitive !== caseSensitive) return previous
+		void current
+			.search(searching, caseSensitive, signal, PDF_FIND_LIMIT, partial => {
+				if (signal.aborted) return
 
-				let active = -1
-
-				for (let match = 0; match < result.matches.length / PDF_FIND_INTS; match++) {
-					if ((result.matches[match * PDF_FIND_INTS] ?? 0) >= previous.from) {
-						active = match
-
-						break
-					}
-				}
-
-				if (active < 0 && result.matches.length > 0) active = 0
-
-				return { ...previous, result, active, reveal: active < 0 ? previous.reveal : previous.reveal + 1 }
+				setFind(previous => (forQuery(previous) && !previous.complete ? withFindResult(previous, partial, false) : previous))
 			})
-		})
+			.then(result => {
+				if (result === null || signal.aborted) return
+
+				setFind(previous => (forQuery(previous) ? withFindResult(previous, result, true) : previous))
+			})
 
 		return () => {
 			signal.aborted = true
@@ -499,6 +530,7 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 					query: command.query,
 					caseSensitive: nextCase,
 					result: null,
+					complete: false,
 					active: -1,
 					from: page
 				}))
@@ -513,7 +545,21 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 
 					if (count === 0) return previous
 
-					return { ...previous, active: (previous.active + step + count) % count, reveal: previous.reveal + 1 }
+					// None current yet while the search runs: every match so far is before the page searched from. Previous
+					// takes the last of them, the nearest earlier one; Next waits, so the next result still picks the first
+					// match from that page. Wrapping waits for the complete result; until then a step stops at either end.
+					if (previous.active < 0 && !previous.complete && step > 0) return previous
+
+					const active =
+						previous.active < 0
+							? step > 0
+								? 0
+								: count - 1
+							: previous.complete
+								? (previous.active + step + count) % count
+								: Math.min(Math.max(previous.active + step, 0), count - 1)
+
+					return { ...previous, active, reveal: previous.reveal + 1 }
 				})
 				break
 			}
@@ -541,7 +587,7 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 			open: find.open,
 			query: find.query,
 			caseSensitive: find.caseSensitive,
-			done: find.query.length === 0 || find.result !== null,
+			done: find.query.length === 0 || find.complete,
 			count,
 			capped: find.result?.capped ?? false,
 			active: find.active

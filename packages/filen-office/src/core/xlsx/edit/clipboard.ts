@@ -278,14 +278,16 @@ interface CutPlan {
 	readonly parts: MovePlan
 }
 
-// The workbook's names as before or after the cut. The engine cannot take a name's new formula: it is dropped, and
-// built again from the cells and names as they then are when an edit next needs it.
-function setNames(document: XlsxDocument, names: readonly XlsxDefinedName[]): void {
+// The workbook's names as before or after the cut: the live engine takes them in place, and what reads them is
+// recalculated, stored into `log` (none on undo and redo, whose log puts back what the edit changed).
+function setNames(document: XlsxDocument, names: readonly XlsxDefinedName[], log: CellLog | null, sink: SheetChangeSink): void {
 	const workbook = document.workbook
+	const before = workbook.definedNames.slice()
 
 	spliceAll(workbook.definedNames, 0, workbook.definedNames.length, names)
 	workbook.changes.workbookSection("definedNames")
-	document.dropEngine()
+
+	if (document.engine !== null) document.syncEngine(before, new Map(), log, sink, [], log !== null)
 }
 
 function isLetter(code: number): boolean {
@@ -539,7 +541,7 @@ function applyCut(document: XlsxDocument, cut: XlsxClip, plan: CutPlan, log: Cel
 
 	plan.parts.apply()
 
-	if (plan.names !== null) setNames(document, plan.names.after)
+	if (plan.names !== null) setNames(document, plan.names.after, log, changes)
 
 	changes.content(cut.sheet, cut.grid.range)
 }
@@ -685,15 +687,17 @@ export async function pasteClip(
 	return {
 		bytes: handled.bytes,
 		undo: async sink => {
-			await handled.undo(sink)
 			parts.revert()
 
-			if (names !== null) setNames(document, names.before)
+			// The names first: the cells' undo then puts back what the edit logged as it was.
+			if (names !== null) setNames(document, names.before, null, sink)
+
+			await handled.undo(sink)
 		},
 		redo: async sink => {
 			parts.apply()
 
-			if (names !== null) setNames(document, names.after)
+			if (names !== null) setNames(document, names.after, null, sink)
 
 			await handled.redo(sink)
 		}

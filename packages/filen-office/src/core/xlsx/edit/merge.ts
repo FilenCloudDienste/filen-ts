@@ -217,7 +217,7 @@ export async function mergeCells(
 	// Built from the cells as they stand before the merge, so dropped values are what it recalculates.
 	if (document.engine === null && document.allReady && document.hasFormulas) {
 		await document.loadTables()
-		document.buildEngine(changes)
+		await document.buildEngineSliced(changes, document.hostClock())
 	}
 
 	const log = new CellLog()

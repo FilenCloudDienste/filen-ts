@@ -64,7 +64,6 @@ import {
 	isMacPlatform,
 	roundedGeneral,
 	type SheetGridModel,
-	type SheetGridState,
 	type SheetShortcut
 } from "@filen/office/react/sheet"
 import { Button } from "@/components/ui/button"
@@ -92,10 +91,11 @@ import { clearFilters, openCustomSort, quickSort, reapplyFilters, toggleFilter }
 import { clearTarget } from "@/features/spreadsheet/data/sortFilter.logic"
 import { SortFilterMenu } from "@/features/spreadsheet/data/sortFilterMenu"
 import { FormatCellsDialog } from "@/features/spreadsheet/dialogs/formatCells"
+import { useGridFields, type GridFields } from "@/features/spreadsheet/hooks/useGridFields"
 import { openSheetFind } from "@/features/spreadsheet/find/findState"
 import { FreezeMenu } from "@/features/spreadsheet/menus/freezeMenu"
 import { MergeMenu } from "@/features/spreadsheet/menus/mergeMenu"
-import { selectionSpans, spanCount, unhideSpans } from "@/features/spreadsheet/menus/structure.logic"
+import { selectionSpans, spanCount, unhideSpans, type FreezeCell, type FreezeTarget } from "@/features/spreadsheet/menus/structure.logic"
 import { requestImage } from "@/features/spreadsheet/objects/insertRequests"
 import { objectsEditable } from "@/features/spreadsheet/objects/objects.logic"
 import { TAB_COLORS, cssColor } from "@/features/spreadsheet/tabs/sheetTabs.logic"
@@ -147,7 +147,7 @@ interface ActiveCell {
 
 // The active cell's format, asked of the session when the active cell or what it shows changes. The last cell's
 // stays until this one's arrives, so the controls do not flicker while the arrows move on.
-function useActiveCell(grid: SheetGridState, wanted: boolean): ActiveCell | undefined {
+function useActiveCell(grid: GridFields<"sheet" | "selection" | "state">, wanted: boolean): ActiveCell | undefined {
 	const { model, sheet, selection, state } = grid
 	const { row, col } = selection.active
 	const [cell, setCell] = useState<ActiveCell | undefined>(undefined)
@@ -258,11 +258,15 @@ export interface SheetRibbonActions {
 	deleteCells: () => void
 	// The selection's rows or columns fitted to their content.
 	autofit: (axis: SheetAxis) => void
+	// Frozen panes, from the first row and column the grid shows.
+	freeze: (target: FreezeTarget) => void
+	// The first row and column the grid shows, which Freeze Panes freezes from.
+	freezeOrigin: () => FreezeCell
 	commands: SheetRibbonCommands
 }
 
 export interface SheetToolbarProps {
-	grid: SheetGridState
+	model: SheetGridModel
 	// Nothing edits (a view-only or failed workbook, while editing waits to become possible).
 	disabled: boolean
 	// A workbook (a text file holds no formats).
@@ -350,7 +354,7 @@ function CommandMenu({
 }
 
 // Format ▾'s hide and unhide, worked out only while the menu is open.
-function HideItems({ grid, run }: { grid: SheetGridState; run: (command: SheetCommand) => void }) {
+function HideItems({ grid, run }: { grid: GridFields<"sheet" | "selection" | "layout">; run: (command: SheetCommand) => void }) {
 	const { t } = useTranslation("preview")
 	const items = [
 		{ axis: "rows", hide: "previewSheetHideRows", hideSingle: "previewSheetHideRowsSingle", unhide: "previewSheetUnhideRows" },
@@ -416,9 +420,12 @@ function tabsOf(t: (key: PreviewKey) => string, formats: boolean, object: SheetR
 	]
 }
 
-export function SheetToolbar({ grid, disabled, formats, onFormat, actions, viewOnly, file, status }: SheetToolbarProps) {
+// What the ribbon reads of the grid: an entry's keystrokes and the active cell's text change none of it.
+const TOOLBAR_FIELDS = ["sheet", "sheets", "selection", "state", "layout", "showFormulas"] as const
+
+export function SheetToolbar({ model, disabled, formats, onFormat, actions, viewOnly, file, status }: SheetToolbarProps) {
 	const { t } = useTranslation("preview")
-	const model: SheetGridModel = grid.model
+	const grid = useGridFields(model, TOOLBAR_FIELDS)
 	const [mac] = useState(isMacPlatform)
 	const bindings = useBindings()
 	const wanted = formats && !disabled
@@ -1550,6 +1557,8 @@ export function SheetToolbar({ grid, disabled, formats, onFormat, actions, viewO
 						<FreezeMenu
 							grid={grid}
 							disabled={noCells}
+							onFreeze={actions.freeze}
+							origin={actions.freezeOrigin}
 						/>
 					)
 				})

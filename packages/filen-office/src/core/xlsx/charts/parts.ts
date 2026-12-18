@@ -10,6 +10,8 @@ import type { DrawingWrites } from "../drawings/writes"
 // [MS-ODRAWXML] §2.1.48, §2.1.30) and the drawing of shapes drawn over it (§14.2.3).
 
 export const CHART_TYPE = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml"
+// An Office 2016 chart (waterfall, histogram, treemap and the like; [MS-ODRAWXML] §2.1.12 chartex).
+export const CHARTEX_TYPE = "application/vnd.ms-office.chartex+xml"
 export const CHART_STYLE_TYPE = "application/vnd.ms-office.chartstyle+xml"
 export const CHART_COLORS_TYPE = "application/vnd.ms-office.chartcolorstyle+xml"
 export const CHART_SHAPES_TYPE = "application/vnd.openxmlformats-officedocument.drawingml.chartshapes+xml"

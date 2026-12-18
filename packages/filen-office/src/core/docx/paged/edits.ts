@@ -352,6 +352,8 @@ export class DocumentEdits implements LayoutEdits {
 	// Stories other than the body whose block structure changed: their blocks (refs).
 	readonly stories = new Map<number, Float64Array>()
 	private readonly overlays = new Map<number, OverlayPart>()
+	// The source blocks (refs) live overlay records stand for, ascending; undefined once records came or went.
+	private sourceRefs: Float64Array | undefined = undefined
 	// Stories of the document itself; those after them belong to overlay parts.
 	readonly storyCount: number
 	private readonly bodyIndex: number
@@ -834,6 +836,33 @@ export class DocumentEdits implements LayoutEdits {
 		return this.recordAt(part, item)?.base ?? -1
 	}
 
+	sourcesWithin(part: number, start: number, end: number): boolean {
+		let refs = this.sourceRefs
+
+		if (refs === undefined) {
+			const bases: number[] = []
+
+			for (const record of this.overlayRecords()) if (record.base >= 0) bases.push(record.base)
+
+			refs = Float64Array.from(bases).sort()
+			this.sourceRefs = refs
+		}
+
+		// The first source at or after the range's start.
+		const from = ref(part, start)
+		let low = 0
+		let high = refs.length
+
+		while (low < high) {
+			const middle = (low + high) >> 1
+
+			if ((refs[middle] ?? 0) < from) low = middle + 1
+			else high = middle
+		}
+
+		return low < refs.length && (refs[low] ?? 0) < ref(part, end)
+	}
+
 	bodyPart(part: number): boolean {
 		return part === this.bodyIndex || this.bodyParts.has(part)
 	}
@@ -1143,6 +1172,7 @@ export class DocumentEdits implements LayoutEdits {
 
 		records.splice(at, 0, record)
 		overlay.byItem.set(record.item, record)
+		this.sourceRefs = undefined
 	}
 
 	// Drops a block laid out from an overlay part, and the part with its last block.
@@ -1157,6 +1187,7 @@ export class DocumentEdits implements LayoutEdits {
 
 		if (records[at] === record) {
 			overlay.dropped.add(record)
+			this.sourceRefs = undefined
 
 			if (overlay.byItem.get(record.item) === record) overlay.byItem.delete(record.item)
 		}

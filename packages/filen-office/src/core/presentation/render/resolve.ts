@@ -76,9 +76,15 @@ export function levelSource(services: RenderServices, shape: ShapeNode): LevelSo
 	const reader = drawingReader(document)
 	const element = drawableElement(reader, src.node)
 	const local = reader.local(element)
-	const properties = reader.child(element, D.P, local === "grpSp" ? "grpSpPr" : "spPr")
+	// A placeholder Reset Slide put back to its layout's formatting reads none of its source spPr (model.ts formatReset).
+	const properties = shape.formatReset === true ? -1 : reader.child(element, D.P, local === "grpSp" ? "grpSpPr" : "spPr")
 
-	return { reader, part: src.part, element, properties: properties >= 0 ? properties : reader.child(element, D.Dsp, "spPr") }
+	return {
+		reader,
+		part: src.part,
+		element,
+		properties: properties >= 0 || shape.formatReset === true ? properties : reader.child(element, D.Dsp, "spPr")
+	}
 }
 
 export interface ResolveLevel {
@@ -266,7 +272,7 @@ export function writeBlipFill(writer: ScratchWriter, levels: readonly ResolveLev
 
 			return fill !== undefined && fill !== "none" && fill.kind === "picture"
 				? fillXml(fill, image)
-						.replace(/^<a:blipFill>/, "<p:blipFill>")
+						.replace(/^<a:blipFill/, "<p:blipFill")
 						.replace(/<\/a:blipFill>$/, "</p:blipFill>")
 				: undefined
 		},

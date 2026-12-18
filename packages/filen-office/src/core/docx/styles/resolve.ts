@@ -1069,18 +1069,64 @@ export class PropertyResolver {
 	}
 }
 
+// Word's page sizes, in twips: 0.1 to 22 inches; Word sets no text narrower or shorter than the smallest page.
+export const PAGE_MIN_TWIPS = 144
+export const PAGE_MAX_TWIPS = 31680
+
+const clampTwips = (value: number, min: number): number => Math.min(PAGE_MAX_TWIPS, Math.max(min, value))
+
+// Margins (positive parts eating into `extent`) that leave less than PAGE_MIN_TWIPS of text, which Word refuses
+// to set, scaled down to leave half of `extent`. `signed` (top and bottom): a negative margin fixes the edge and
+// counts by its size, so it scales with the others and keeps its sign. Otherwise (left and right) a negative
+// margin, past the page edge, gives room and stays as it is.
+function fitMargins(extent: number, values: readonly number[], signed: boolean): number[] {
+	let loss = 0
+	let used = 0
+
+	for (const value of values) {
+		const size = signed ? Math.abs(value) : value
+
+		used += size
+
+		if (size > 0) loss += size
+	}
+
+	if (extent - used >= PAGE_MIN_TWIPS || loss <= 0) return values.slice()
+
+	const excess = Math.max(PAGE_MIN_TWIPS, extent / 2) - (extent - used)
+	const factor = Math.max(0, (loss - excess) / loss)
+
+	return values.map(value => ((signed ? Math.abs(value) : value) > 0 ? Math.trunc(value * factor) : value))
+}
+
 // Word's defaults for whatever a w:sectPr leaves out: US Letter portrait, 1" margins, 0.5" header and
-// footer distance, one column with 0.5" spacing.
+// footer distance, one column with 0.5" spacing. A file's page size is held to Word's limits and its
+// margins to leave text room (an untrusted file must not make pages one glyph wide, or beyond a PDF's 200").
 export function resolveSection(direct: SectionProps): ResolvedSectionProps {
 	const size = direct.pageSize
 	const margins = direct.pageMargins
 	const columns = direct.columns
-	let width = size?.width ?? 12240
-	let height = size?.height ?? 15840
+	let width = clampTwips(size?.width ?? 12240, PAGE_MIN_TWIPS)
+	let height = clampTwips(size?.height ?? 15840, PAGE_MIN_TWIPS)
 	const orient = size?.orient ?? (width > height ? "landscape" : "portrait")
 
 	// Some producers set orient without swapping the dimensions.
 	if (orient === "landscape" && width < height) [width, height] = [height, width]
+
+	const [left = 0, right = 0, gutter = 0] = fitMargins(
+		width,
+		[
+			clampTwips(margins?.left ?? 1440, -PAGE_MAX_TWIPS),
+			clampTwips(margins?.right ?? 1440, -PAGE_MAX_TWIPS),
+			clampTwips(margins?.gutter ?? 0, 0)
+		],
+		false
+	)
+	const [top = 0, bottom = 0] = fitMargins(
+		height,
+		[clampTwips(margins?.top ?? 1440, -PAGE_MAX_TWIPS), clampTwips(margins?.bottom ?? 1440, -PAGE_MAX_TWIPS)],
+		true
+	)
 
 	return {
 		type: direct.type ?? "nextPage",
@@ -1088,18 +1134,18 @@ export function resolveSection(direct: SectionProps): ResolvedSectionProps {
 		pageHeight: height,
 		orient,
 		margins: {
-			top: margins?.top ?? 1440,
-			right: margins?.right ?? 1440,
-			bottom: margins?.bottom ?? 1440,
-			left: margins?.left ?? 1440,
-			header: margins?.header ?? 720,
-			footer: margins?.footer ?? 720,
-			gutter: margins?.gutter ?? 0
+			top,
+			right,
+			bottom,
+			left,
+			header: clampTwips(margins?.header ?? 720, -PAGE_MAX_TWIPS),
+			footer: clampTwips(margins?.footer ?? 720, -PAGE_MAX_TWIPS),
+			gutter
 		},
 		columns: {
 			...columns,
 			count: columns?.count ?? (columns?.columns !== undefined && columns.equalWidth === false ? columns.columns.length : 1),
-			space: columns?.space ?? 720,
+			space: clampTwips(columns?.space ?? 720, 0),
 			equalWidth: columns?.equalWidth ?? true,
 			separator: columns?.separator ?? false
 		},

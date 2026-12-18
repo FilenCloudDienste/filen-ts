@@ -4,7 +4,7 @@ import { defineSheetFeature, type SheetReadContext } from "../registry"
 import { typedSerial, type XlsxDocument } from "../../xlsx/edit/document"
 import { entryYear, readEntry } from "../../xlsx/edit/cells"
 import { setValidation } from "../../xlsx/edit/dv"
-import { DocumentFormulaHost } from "../cf/host"
+import { DocumentFormulaHost, loadEngine, loadSpills } from "../cf/host"
 import { SectionCache } from "../cf/sections"
 import { formulaSheets } from "../cf/formula/evaluate"
 import { FormulaError, textNumber, type Scalar } from "../cf/formula/values"
@@ -104,9 +104,14 @@ export function validations(context: SheetReadContext<XlsxDocument>, sheet: Shee
 }
 
 // The sheets a rule's formula reads (names followed), read before it is evaluated: every sheet for one that reads a
-// sheet only known when it runs.
+// sheet only known when it runs, and the workbook's engine for one only it calculates.
 async function readNamedSheets(context: SheetReadContext<XlsxDocument>, sheet: SheetId, formula: string): Promise<void> {
 	const read = formulaSheets(formula, sheet, stateOf(context.doc).host)
+
+	if (read.engine) await loadEngine(context)
+
+	// A spill range reads which arrays are dynamic from the workbook's metadata part, read once.
+	if (read.spills) await loadSpills(context)
 
 	for (const entry of context.doc.workbook.sheets) {
 		if (entry.model !== null || entry.kind !== "worksheet") continue
@@ -271,7 +276,14 @@ export const dataValidationFeature = defineSheetFeature<XlsxDocument>({
 					if (formula !== null) await readNamedSheets(context, request.sheet, formula)
 
 				const host = stateOf(context.doc).host
-				const value = entryValue(context, request, request.input, host)
+				let value = entryValue(context, request, request.input, host)
+
+				// A formula only the workbook's engine calculates: with the engine.
+				if (value === undefined && context.doc.engine === null) {
+					await loadEngine(context)
+
+					value = entryValue(context, request, request.input, host)
+				}
 
 				// A cleared cell is never checked; a value not calculated here is not judged.
 				if (value === null || value === undefined) return null

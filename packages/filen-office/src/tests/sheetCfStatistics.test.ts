@@ -288,11 +288,11 @@ describe("conditional format statistics", () => {
 	it("leaves undecided what a rule it cannot calculate would decide", async () => {
 		const { session, look } = await open(
 			`<sheetData>${numbers(2, i => 10 * (i + 1))}</sheetData>` +
-				// The first rule's function is not calculated here: below it, A1 takes no fill and stops; A2 keeps the
-				// second rule's font but not its fill, which the first rule's fill would decide.
-				'<conditionalFormatting sqref="A1"><cfRule type="expression" dxfId="0" priority="1" stopIfTrue="1"><formula>XLOOKUP(1,$A$1:$A$2,$A$1:$A$2)=1</formula></cfRule>' +
+				// The first rule's function is not calculated here, nor by the workbook's engine: below it, A1 takes no fill
+				// and stops; A2 keeps the second rule's font but not its fill, which the first rule's fill would decide.
+				'<conditionalFormatting sqref="A1"><cfRule type="expression" dxfId="0" priority="1" stopIfTrue="1"><formula>WEBSERVICE("https://example.com")="x"</formula></cfRule>' +
 				'<cfRule type="cellIs" dxfId="1" priority="2" operator="greaterThan"><formula>5</formula></cfRule></conditionalFormatting>' +
-				'<conditionalFormatting sqref="A2"><cfRule type="expression" dxfId="2" priority="3"><formula>XLOOKUP(1,$A$1:$A$2,$A$1:$A$2)=1</formula></cfRule>' +
+				'<conditionalFormatting sqref="A2"><cfRule type="expression" dxfId="2" priority="3"><formula>WEBSERVICE("https://example.com")="x"</formula></cfRule>' +
 				'<cfRule type="cellIs" dxfId="1" priority="4" operator="greaterThan"><formula>5</formula></cfRule></conditionalFormatting>'
 		)
 

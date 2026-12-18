@@ -9,13 +9,16 @@ import {
 	recolorPixels
 } from "../core/drawingml/canvas"
 import type { DrawingData } from "../core/drawingml/data"
+import { uprightPathGradient } from "../core/drawingml/fill"
 import {
 	DrawingList,
 	IDENTITY,
 	ItemFlag,
 	ItemKind,
+	multiply,
 	rgba,
 	type DrawingImage,
+	type ImageTile,
 	type Paint,
 	type Stroke,
 	type TextRun
@@ -213,6 +216,40 @@ describe("canvas painter: paths", () => {
 		expect((area?.fill as RecordedGradient).args).toEqual([0, 0, 0, 0, 0, 1])
 	})
 
+	it.each(["circle", "rect"] as const)("draws an upright %s path gradient with no turn as the path gradient itself", kind => {
+		const stops = {
+			offsets: new Float32Array([0, 0.4, 1]),
+			colors: new Uint32Array([rgba("FFFFFF"), rgba("00FF00"), rgba("000000")])
+		}
+		const path: Extract<Paint, { kind: "path" }> = {
+			kind: "path",
+			shape: kind,
+			stops,
+			focus: { left: 0.3, top: 0.2, right: 0.5, bottom: 0.6 }
+		}
+		const placement = { matrix: IDENTITY, width: 100, height: 50, flipH: false, flipV: false }
+		const area = (fill: Paint): { transform: readonly number[]; gradient: RecordedGradient } => {
+			const ctx = new RecordingCanvas()
+
+			paintDrawingCanvas(ctx, shape(fill), [1, 0, 0, 1, 0, 0], NO_IMAGES)
+
+			const rect = ctx.ops("fillRect")[0]
+
+			return { transform: rect?.transform ?? [], gradient: rect?.fill as RecordedGradient }
+		}
+		const plain = area(path)
+
+		for (const turn of [0, 360]) {
+			const upright = area(uprightPathGradient(path, placement, turn))
+
+			expect(upright.gradient.kind).toBe("radial")
+			expect(upright.gradient.args).toEqual(plain.gradient.args)
+			upright.transform.forEach((value, k) => expect(value).toBeCloseTo(plain.transform[k] ?? NaN, 6))
+			expect(upright.gradient.stops.map(([, color]) => color)).toEqual(plain.gradient.stops.map(([, color]) => color))
+			upright.gradient.stops.forEach(([offset], k) => expect(offset).toBeCloseTo(plain.gradient.stops[k]?.[0] ?? NaN, 6))
+		}
+	})
+
 	it("repeats a metafile gradient's stops over every period it covers", () => {
 		const ctx = new RecordingCanvas()
 		const stops = { offsets: new Float32Array([0, 1]), colors: new Uint32Array([rgba("FF0000"), rgba("0000FF")]) }
@@ -310,6 +347,60 @@ describe("canvas painter: paths", () => {
 		paintDrawingCanvas(ctx, shape({ kind: "solid", color: rgba("FFFFFF") }, { shadow: true }), [2, 0, 0, 2, 0, 0], NO_IMAGES)
 
 		expect(ctx.ops("fill")[0]?.shadow).toEqual(["#00000080", 8, 6, 4])
+	})
+
+	it("casts a scaled shadow from a far-off silhouette through the shadow's own transform", () => {
+		const plain = shape({ kind: "solid", color: rgba("FFFFFF") }, { shadow: true })
+		const [shadow] = plain.shadows
+		const ctx = new RecordingCanvas()
+
+		expect(shadow).toBeDefined()
+
+		// Squashed to half height toward the box's bottom edge.
+		paintDrawingCanvas(
+			ctx,
+			{ ...plain, shadows: shadow === undefined ? [] : [{ ...shadow, matrix: [1, 0, 0, 0.5, 0, 25] }] },
+			[2, 0, 0, 2, 0, 0],
+			NO_IMAGES
+		)
+
+		const [silhouette, item] = ctx.ops("fill")
+		// Just past its right edge (device x 200, a pixel of antialiasing) to the left of the canvas, carried back by
+		// the shadow's offset (device px).
+		const away = 201
+
+		expect(silhouette?.transform).toEqual([2, 0, 0, 1, -away, 50])
+		expect(silhouette?.shadow).toEqual(["#00000080", 8, 2 * 3 + away, 4])
+		expect(item?.transform).toEqual([2, 0, 0, 2, 0, 0])
+		expect(item?.shadow[2]).toBe(0)
+		expect(item?.shadow[3]).toBe(0)
+		expect(ctx.depth).toBe(0)
+	})
+
+	it("casts a shaped shadow's silhouette left of the canvas wherever the drawing is placed on it", () => {
+		// A layer's drawing is only its shape's box, placed far right on the slide by the layer matrix.
+		const plain = shape({ kind: "solid", color: rgba("FFFFFF") }, { shadow: true, stroke: { ...LINE, width: 4 } })
+		const [shadow] = plain.shadows
+		const ctx = new RecordingCanvas()
+
+		paintDrawingCanvas(
+			ctx,
+			{ ...plain, shadows: shadow === undefined ? [] : [{ ...shadow, matrix: [1, 0, 0, 0.5, 0, 25] }] },
+			[2, 0, 0, 2, 1400, 0],
+			NO_IMAGES
+		)
+
+		const [silhouette] = ctx.ops("fill")
+		const [outline] = ctx.ops("stroke")
+		const m = silhouette?.transform ?? []
+		// The rectangle's right edge plus the outline's widest reach (device px).
+		const right = (m[0] ?? 0) * 100 + (m[4] ?? 0) + 4 * 2 * (outline?.miterLimit ?? 10)
+
+		expect(m[4]).toBeLessThan(1400)
+		expect(right).toBeLessThan(0)
+		// Carried back exactly onto the drawing's placement plus the shadow's own offset.
+		expect((m[4] ?? 0) + (silhouette?.shadow[2] ?? 0)).toBeCloseTo(1400 + 2 * 3, 6)
+		expect(ctx.depth).toBe(0)
 	})
 
 	it("skips hidden items and hides an item whose clip chain is malformed", () => {
@@ -445,7 +536,8 @@ describe("canvas painter: pictures", () => {
 		const surfaces = recordingSurfaces()
 		const tall: RecordedImage = { width: 10, height: 300, name: "tall" }
 
-		paintDrawingCanvas(ctx, pictureData(image({ grayscale: true })), [1, 0, 0, 1, 0, 0], {
+		// Drawn 3x tall, so all 300 decoded rows show.
+		paintDrawingCanvas(ctx, pictureData(image({ grayscale: true })), [1, 0, 0, 3, 0, 0], {
 			image: () => tall,
 			surface: surfaces.surface
 		})
@@ -454,6 +546,68 @@ describe("canvas painter: pictures", () => {
 
 		expect(scratch?.ops("getImageData").map(call => call.args[3])).toEqual([128, 128, 44])
 		expect(ctx.ops("drawImage")[0]?.args[0]).toBe("surface0")
+	})
+
+	it("recolours a picture once per paint context, at the pixels it is drawn at", () => {
+		const surfaces = recordingSurfaces()
+		const grey = pictureData(image({ grayscale: true }))
+		let current: RecordedImage = decoded
+		const context = { image: (): RecordedImage => current, surface: surfaces.surface }
+		const paint = (matrix: readonly number[]): RecordingCanvas => {
+			const ctx = new RecordingCanvas()
+
+			paintDrawingCanvas(ctx, grey, matrix, context)
+
+			return ctx
+		}
+
+		// A 400x200 decode drawn at 200x100 device pixels is recoloured at 200x100.
+		expect(paint([1, 0, 0, 1, 0, 0]).ops("drawImage")[0]?.args[0]).toBe("surface0")
+		expect([surfaces.made[0]?.width, surfaces.made[0]?.height]).toEqual([200, 100])
+
+		// Painted again (an effect copy, the next thumbnail) or smaller: the same recoloured canvas, nothing redone.
+		expect(paint([1, 0, 0, 1, -5000, 0]).ops("drawImage")[0]?.args[0]).toBe("surface0")
+		expect(paint([0.5, 0, 0, 0.5, 0, 0]).ops("drawImage")[0]?.args[0]).toBe("surface0")
+		expect(surfaces.made).toHaveLength(1)
+		expect(surfaces.made[0]?.ops("getImageData")).toHaveLength(1)
+
+		// Shown larger: recoloured again, at most at the decode's own size.
+		expect(paint([4, 0, 0, 4, 0, 0]).ops("drawImage")[0]?.args[0]).toBe("surface1")
+		expect([surfaces.made[1]?.width, surfaces.made[1]?.height]).toEqual([400, 200])
+
+		// Another decode of it (a release and decode again): recoloured from that one.
+		current = { width: 400, height: 200, name: "again" }
+		expect(paint([1, 0, 0, 1, 0, 0]).ops("drawImage")[0]?.args[0]).toBe("surface2")
+		expect(surfaces.made[2]?.ops("drawImage")[0]?.args[0]).toBe("again")
+
+		// Another context recolours for itself.
+		const ctx = new RecordingCanvas()
+
+		paintDrawingCanvas(ctx, grey, [1, 0, 0, 1, 0, 0], { image: () => current, surface: surfaces.surface })
+		expect(ctx.ops("drawImage")[0]?.args[0]).toBe("surface3")
+	})
+
+	it("reuses a recoloured picture the scratch budget cut below what it shows", () => {
+		const surfaces = recordingSurfaces()
+		const huge: RecordedImage = { width: 4096, height: 4096, name: "huge" }
+		const context = { image: (): RecordedImage => huge, surface: surfaces.surface }
+		const grey = pictureData(image({ grayscale: true }))
+		const paint = (): unknown => {
+			const ctx = new RecordingCanvas()
+
+			paintDrawingCanvas(ctx, grey, [30, 0, 0, 30, 0, 0], context)
+
+			return ctx.ops("drawImage")[0]?.args[0]
+		}
+
+		// Shown at 6000x3000, held to the decode's 4096 wide, then to the pixel budget.
+		expect(paint()).toBe("surface0")
+		expect(surfaces.made[0]?.width).toBeLessThan(4096)
+		expect((surfaces.made[0]?.width ?? 0) * (surfaces.made[0]?.height ?? 0)).toBeLessThanOrEqual(4096 * 2048)
+
+		// The same paint again: the capped canvas, no new surface.
+		expect(paint()).toBe("surface0")
+		expect(surfaces.made).toHaveLength(1)
 	})
 
 	it("applies grey, contrast, bi-level, duotone and colour change as the SVG filter chain does", () => {
@@ -471,6 +625,34 @@ describe("canvas painter: pictures", () => {
 		expect(pixel({ duotone: [rgba("000000"), rgba("FF0000")] }, [255, 255, 255])).toEqual([255, 0, 0, 255])
 		expect(pixel({ contrast: 0.5 }, [191, 128, 64])).toEqual([255, 129, 0, 255])
 		expect(pixel({ colorChange: [rgba("00FF00"), rgba("0000FF", 0)] }, [0, 255, 0])).toEqual([0, 0, 255, 0])
+	})
+
+	it("draws an implicit tile stretched in the plane its matrix places", () => {
+		const paint = (tile: ImageTile): RecordingCanvas => {
+			const ctx = new RecordingCanvas()
+			const list = new DrawingList()
+
+			list.width = 100
+			list.height = 50
+
+			const fill = list.paint({ kind: "image", image: list.image(image()), stretch: undefined, tile })
+			const [command, coord] = rectangle(list, 0, 0, 100, 50)
+
+			list.addItem(ItemKind.PATH, [2, 0, 0, 2, 10, 0], 0, 0, 100, 50, command, coord, fill, -1, -1, -1, 0, 0)
+			paintDrawingCanvas(ctx, dataOf(list), [1, 0, 0, 1, 0, 0], { image: () => decoded })
+
+			return ctx
+		}
+		const tile: ImageTile = { tx: 0, ty: 0, sx: 1, sy: 1, flip: "none", align: "tl" }
+		// Turned back 90 degrees about the box's centre (50, 25).
+		const plane = [0, -1, 1, 0, 25, 75]
+
+		expect(paint(tile).ops("drawImage")[0]?.transform).toEqual([2, 0, 0, 2, 10, 0])
+
+		const turned = paint({ ...tile, matrix: plane }).ops("drawImage")[0]
+
+		expect(turned?.args).toEqual(["bitmap", 0, 0, 100, 50])
+		expect(turned?.transform).toEqual(multiply([2, 0, 0, 2, 10, 0], plane))
 	})
 
 	it("lists the pictures to decode once each, hidden items skipped", () => {
@@ -556,7 +738,15 @@ describe("canvas painter: text pages", () => {
 
 		expect(glows.map(call => call.shadow[1])).toEqual([4, 2])
 		expect(glows.map(call => call.shadow[0])).toEqual(["#ffc00099", "#ffc00099"])
-		expect(glows.every(call => (call.args[1] as number) + call.shadow[2] === 0)).toBe(true)
+		// Each copy moved left of the canvas in device px, carried back by its shadow's offset onto the glyphs.
+		expect(
+			glows.every(
+				call =>
+					call.args[1] === glyphs?.args[1] &&
+					(call.transform[4] ?? 0) + (call.shadow[2] as number) === glyphs?.transform[4] &&
+					(call.transform[4] ?? 0) < (glyphs?.transform[4] ?? 0)
+			)
+		).toBe(true)
 
 		const outline = ctx.ops("strokeText")
 
@@ -594,15 +784,19 @@ describe("canvas painter: text pages", () => {
 		// The fragment at x 0 scaled about it: the base times [0.8, 0, 0, 1, 0, 0].
 		const placed = [1.6, 0, 0, 2, 10, 5] as const
 
-		expect(shadow?.transform).toEqual(placed)
+		// The copy: under the placed transform moved `away` device px left, the glyphs at their own origin.
+		const away = placed[4] - (shadow?.transform[4] ?? 0)
+
+		expect(shadow?.transform).toEqual([1.6, 0, 0, 2, placed[4] - away, 5])
+		expect(away).toBeGreaterThan(0)
 
 		const x = (shadow?.args[1] as number) ?? 0
-		const away = -x
 
-		expect(shadow?.shadow[2]).toBeCloseTo(placed[0] * away + base[0] * 3 + base[2] * 2, 9)
-		expect(shadow?.shadow[3]).toBeCloseTo(placed[1] * away + base[1] * 3 + base[3] * 2, 9)
+		expect(x).toBe(0)
+		expect(shadow?.shadow[2]).toBeCloseTo(away + base[0] * 3 + base[2] * 2, 9)
+		expect(shadow?.shadow[3]).toBeCloseTo(base[1] * 3 + base[3] * 2, 9)
 		// Where the shadow lands: the glyphs' device origin moved by the shadow's offset in drawing space.
-		expect(placed[0] * x + placed[4] + (shadow?.shadow[2] ?? 0)).toBeCloseTo(base[4] + base[0] * 3, 9)
+		expect(placed[0] * x + placed[4] - away + (shadow?.shadow[2] ?? 0)).toBeCloseTo(base[4] + base[0] * 3, 9)
 
 		const mirrored = fills.filter(call => (call.transform[3] ?? 0) < 0)
 

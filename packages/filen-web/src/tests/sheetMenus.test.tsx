@@ -42,7 +42,10 @@ function hiddenRows(model: SheetGridModel): number[] {
 
 	layout?.rows.indices.forEach((index, k) => {
 		if (((layout.rows.flags[k] ?? 0) & AxisFlag.HIDDEN) !== 0) {
-			out.push(index)
+			// An entry may stand for a run of rows (SheetAxisLayout.counts).
+			for (let n = 0; n < (layout.rows.counts?.[k] ?? 1); n++) {
+				out.push(index + n)
+			}
 		}
 	})
 
@@ -330,10 +333,10 @@ describe("a text file's frozen panes", () => {
 		const view = shown(first)
 
 		act(() => {
-			freezeTo(stateOf(first), "topRow")
+			freezeTo(stateOf(first), "topRow", null)
 		})
 		await waitFor(() => {
-			expect(kv.get("spreadsheet.pane.v1.panes")).toEqual({ rows: 1, cols: 0, topRow: 1, leftCol: 0 })
+			expect(kv.get("spreadsheet.pane.v1.panes")).toEqual({ rows: 1, cols: 0, firstRow: 0, firstCol: 0, topRow: 1, leftCol: 0 })
 		})
 		view.unmount()
 
@@ -343,6 +346,28 @@ describe("a text file's frozen panes", () => {
 		shown(second)
 		await waitFor(() => {
 			expect(second.getSnapshot().layout?.pane).toEqual({ rows: 1, cols: 0, firstRow: 0, firstCol: 0, topRow: 1, leftCol: 0 })
+		})
+	})
+
+	it("freeze again from the first row they were kept from, and from the sheet's first when that was not kept", async () => {
+		kv.clear()
+		kv.set("spreadsheet.pane.v1.panes", { rows: 1, cols: 0, firstRow: 1, firstCol: 0, topRow: 2, leftCol: 0 })
+
+		const scrolled = await openGrid(csv.slice(), "csv")
+		const view = shown(scrolled)
+
+		await waitFor(() => {
+			expect(scrolled.getSnapshot().layout?.pane).toEqual({ rows: 1, cols: 0, firstRow: 1, firstCol: 0, topRow: 2, leftCol: 0 })
+		})
+		view.unmount()
+
+		kv.set("spreadsheet.pane.v1.panes", { rows: 1, cols: 0, topRow: 1, leftCol: 0 })
+
+		const earlier = await openGrid(csv.slice(), "csv")
+
+		shown(earlier)
+		await waitFor(() => {
+			expect(earlier.getSnapshot().layout?.pane).toEqual({ rows: 1, cols: 0, firstRow: 0, firstCol: 0, topRow: 1, leftCol: 0 })
 		})
 	})
 })
@@ -394,6 +419,8 @@ describe("the grid menu's clipboard and cell items", () => {
 			paste: (values: boolean) => calls.push(values ? "pasteValues" : "paste"),
 			insertCells: () => calls.push("insertCells"),
 			deleteCells: () => calls.push("deleteCells"),
+			freeze: () => calls.push("freeze"),
+			freezeOrigin: () => ({ row: 0, col: 0 }),
 			formatCells: () => calls.push("formatCells")
 		}
 		const view = render(

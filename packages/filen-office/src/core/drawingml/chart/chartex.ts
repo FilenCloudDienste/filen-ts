@@ -15,6 +15,7 @@ import {
 	type Rect
 } from "./builder"
 import { MAX_POINTS, MAX_SERIES, pointBudget, type PointBudget } from "./data"
+import { decodeXstring } from "../../xlsx/model/strings"
 import { formatNumber } from "./format"
 import { backgroundColor, mutedText, seriesColor, textColor } from "./palette"
 import { computeScale, scaleTicks, type Scale } from "./scale"
@@ -107,7 +108,7 @@ function readLevel(reader: DrawingReader, level: number, budget: PointBudget, in
 
 		if (!(index >= 0 && index < limit)) continue
 
-		into(index, reader.text(pt))
+		into(index, decodeXstring(reader.text(pt)))
 		written = Math.max(written, index + 1)
 	}
 
@@ -120,6 +121,12 @@ function readLevel(reader: DrawingReader, level: number, budget: PointBudget, in
 	budget.remaining -= count
 
 	return count
+}
+
+// How strongly a cx:data dimension holds the plotted values: "val", else a hierarchy's "size", else the first other
+// numeric dimension.
+export function dimensionRank(type: string, numeric: boolean): number {
+	return type === "val" ? 3 : type === "size" ? 2 : numeric ? 1 : 0
 }
 
 function readDimension(reader: DrawingReader, data: number, budget: PointBudget): Dimension {
@@ -155,8 +162,7 @@ function readDimension(reader: DrawingReader, data: number, budget: PointBudget)
 			continue
 		}
 
-		// The plotted values: "val", else a hierarchy's "size", else the first other numeric dimension.
-		const rank = type === "val" ? 3 : type === "size" ? 2 : numeric ? 1 : 0
+		const rank = dimensionRank(type, numeric)
 		const level = reader.child(child, D.Cx, "lvl")
 
 		if (!numeric || rank <= valueRank || level < 0) continue
@@ -206,7 +212,7 @@ function dataReader(reader: DrawingReader, root: number): (id: number) => Dimens
 }
 
 function textOf(reader: DrawingReader, tx: number): string {
-	return reader.text(reader.child(reader.child(tx, D.Cx, "txData"), D.Cx, "v"))
+	return decodeXstring(reader.text(reader.child(reader.child(tx, D.Cx, "txData"), D.Cx, "v")))
 }
 
 const EMPTY: Dimension = { levels: [], values: new Float64Array(0), count: 0, format: "General" }

@@ -50,11 +50,16 @@ export function platformRandom(length: number): Uint8Array {
 
 const ZERO_IV = new Uint8Array(16)
 
-async function aesCbc(key: Uint8Array, iv: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
-	const subtle = platform().subtle
-	const handle = await subtle.importKey("raw", key, "AES-CBC", false, ["encrypt"])
+function importAesKey(key: Uint8Array): Promise<CryptoKeyHandle> {
+	return platform().subtle.importKey("raw", key, "AES-CBC", false, ["encrypt"])
+}
 
-	return new Uint8Array(await subtle.encrypt({ name: "AES-CBC", iv }, handle, data))
+async function aesCbcWith(handle: CryptoKeyHandle, iv: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
+	return new Uint8Array(await platform().subtle.encrypt({ name: "AES-CBC", iv }, handle, data))
+}
+
+async function aesCbc(key: Uint8Array, iv: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
+	return aesCbcWith(await importAesKey(key), iv, data)
 }
 
 // AES-CBC without padding: `data` is a whole number of blocks.
@@ -245,18 +250,29 @@ export async function standardSecurityKey(password: string, random: RandomBytes 
 	return { dictionary: { O, U, OE, UE, Perms, P: ALL_PERMISSIONS }, fileKey }
 }
 
-// The handler of a key made by standardSecurityKey: strings and streams get a fresh IV each (`random`).
+// The handler of a key made by standardSecurityKey: strings and streams get a fresh IV each (`random`). The file key
+// is imported once, on the first encrypt, and that non-extractable key encrypts every string and stream after it.
 export function securityOfKey(key: PdfSecurityKey, random: RandomBytes = platformRandom): SecurityHandler {
-	const fileKey = key.fileKey.slice()
+	if (key.fileKey.length !== 32) throw new PdfWriteError("password", "The PDF security key is not an AES-256 key")
 
-	if (fileKey.length !== 32) throw new PdfWriteError("password", "The PDF security key is not an AES-256 key")
+	const fileKey = key.fileKey.slice()
+	let handle: Promise<CryptoKeyHandle> | undefined
 
 	return {
 		dictionary: key.dictionary,
 		encrypt: async data => {
+			if (handle === undefined) {
+				handle = importAesKey(fileKey)
+				// The imported key holds the secret from here on: the raw copy is wiped once WebCrypto has it.
+				void handle.then(
+					() => fileKey.fill(0),
+					() => undefined
+				)
+			}
+
 			const iv = random(16)
 
-			return concat([iv, await aesCbc(fileKey, iv, data)])
+			return concat([iv, await aesCbcWith(await handle, iv, data)])
 		}
 	}
 }

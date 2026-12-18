@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { createRef } from "react"
 import { cleanup, render, screen } from "@testing-library/react"
 import type { SheetKind } from "@filen/office/core/sheet"
-import type { SheetGridHandle, SheetGridState } from "@filen/office/react/sheet"
+import type { SheetGridHandle, SheetGridModel, SheetGridSnapshot } from "@filen/office/react/sheet"
 import "@/lib/i18n"
 import { preview } from "@/locales/en/preview"
 import { openGrid, ribbonActions, workbook } from "@/tests/sheetMenusFixtures"
@@ -29,19 +29,46 @@ afterEach(() => {
 	cleanup()
 })
 
-function asKind(grid: SheetGridState, kind: SheetKind): SheetGridState {
+function asKind<T extends SheetGridSnapshot>(grid: T, kind: SheetKind): T {
 	return { ...grid, sheets: grid.sheets.map(sheet => ({ ...sheet, kind })) }
+}
+
+// The model with every sheet of `kind`, for a control that reads the snapshot from it: one snapshot per model's.
+function asKindModel(model: SheetGridModel, kind: SheetKind): SheetGridModel {
+	let source: SheetGridSnapshot | null = null
+	let shown: SheetGridSnapshot | null = null
+	const getSnapshot = (): SheetGridSnapshot => {
+		const snapshot = model.getSnapshot()
+
+		if (snapshot !== source || shown === null) {
+			source = snapshot
+			shown = asKind(snapshot, kind)
+		}
+
+		return shown
+	}
+
+	return new Proxy(model, {
+		get: (target, key): unknown => {
+			if (key === "getSnapshot") return getSnapshot
+
+			const value: unknown = Reflect.get(target, key, target)
+
+			return value
+		}
+	})
 }
 
 async function renderControls(kind: SheetKind): Promise<void> {
 	const model = await openGrid(await workbook([{ name: "One", rows: [["a", 1]] }]), "xlsx")
+	const shown = asKindModel(model, kind)
 
 	render(
 		<GridHarness model={model}>
 			{grid => (
 				<>
 					<SheetToolbar
-						grid={asKind(grid, kind)}
+						model={shown}
 						disabled={false}
 						formats
 						onFormat={() => undefined}

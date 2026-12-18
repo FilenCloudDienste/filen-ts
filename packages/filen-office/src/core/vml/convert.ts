@@ -10,6 +10,7 @@ import {
 	type DashPreset,
 	type DrawingImage,
 	type GradientStops,
+	type ImageTile,
 	type Inset,
 	type Paint,
 	type Rgba,
@@ -27,6 +28,7 @@ import { parseVmlColor } from "./color"
 import { emitVmlPath, ellipseArc, evaluateFormulas, type CoordinateMap, type VmlSegment } from "./path"
 import {
 	lengthPx,
+	parseAngleValue,
 	parseFractionValue,
 	parseLength,
 	parseNumbers,
@@ -63,6 +65,19 @@ const DRAWABLE: ReadonlySet<string> = new Set(["shape", "rect", "roundrect", "ov
 const LINE_LIKE: ReadonlySet<string> = new Set(["line", "polyline", "curve"])
 
 const WHITE = "FFFFFF"
+// A pattern fill's bitmap is one of Office's 8x8 pattern masks, repeated from the shape's corner at one px per mask
+// pixel, as Office draws it at 100%.
+const PATTERN_TILE: ImageTile = {
+	tx: 0,
+	ty: 0,
+	sx: 1,
+	sy: 1,
+	flip: "none",
+	align: "tl",
+	width: 8,
+	height: 8,
+	matrix: [1, 0, 0, 1, 0, 0]
+}
 const BLACK = "000000"
 const KAPPA = 0.5522847498307936
 
@@ -451,7 +466,7 @@ class VmlWalker {
 					ellipsePath(list, box.w, box.h)
 					break
 				case "arc":
-					arcPath(list, box.w, box.h, Number(props.attr("startangle") ?? 0) || 0, Number(props.attr("endangle") ?? 90) || 0)
+					arcPath(list, box.w, box.h, parseAngleValue(props.attr("startangle"), 0), parseAngleValue(props.attr("endangle"), 90))
 					open = true
 					break
 				default:
@@ -608,7 +623,7 @@ class VmlWalker {
 			const stops = gradientStops(props.childAttr("fill", "colors"), base, opacity, color2, opacity2, focus, theme)
 
 			if (type === "gradient") {
-				const angle = Number.parseFloat(props.childAttr("fill", "angle") ?? "0") || 0
+				const angle = parseAngleValue(props.childAttr("fill", "angle"), 0)
 
 				// VML angles turn counter-clockwise, DrawingML's clockwise; VML 0 is DrawingML 270.
 				return list.paint({ kind: "linear", stops, angle: (((270 - angle) % 360) + 360) % 360, scaled: false })
@@ -627,13 +642,19 @@ class VmlWalker {
 
 		if (type === "tile" || type === "frame" || type === "pattern") {
 			const id = props.childAttrNs("fill", D.R, "id") ?? props.childAttrNs("fill", D.O, "relid")
-			const image = id === undefined ? -1 : this.imageIndex(id, NO_CROP, opacity, false, -1, 0, 0)
+			// A pattern's bitmap is a two-colour mask Office paints in the fill colour (its black pixels) and color2 (its
+			// white ones), as LibreOffice recolours it: a duotone from the one to the other.
+			const duotone: readonly [Rgba, Rgba] | null =
+				type === "pattern" ? [rgba(base, 1), rgba(parseVmlColor(props.childAttr("fill", "color2"), theme, base) ?? WHITE, 1)] : null
+			const image = id === undefined ? -1 : this.imageIndex(id, NO_CROP, opacity, false, -1, 0, 0, duotone)
 
 			if (image >= 0) {
 				const paint: Paint =
 					type === "frame"
 						? { kind: "image", image, stretch: NO_CROP, tile: undefined }
-						: { kind: "image", image, stretch: undefined, tile: { tx: 0, ty: 0, sx: 1, sy: 1, flip: "none", align: "tl" } }
+						: type === "pattern"
+							? { kind: "image", image, stretch: undefined, tile: PATTERN_TILE }
+							: { kind: "image", image, stretch: undefined, tile: { tx: 0, ty: 0, sx: 1, sy: 1, flip: "none", align: "tl" } }
 
 				return list.paint(paint)
 			}
@@ -718,7 +739,8 @@ class VmlWalker {
 		grayscale: boolean,
 		biLevel: number,
 		brightness: number,
-		contrast: number
+		contrast: number,
+		duotone: readonly [Rgba, Rgba] | null = null
 	): number {
 		const target = this.context.images(id)
 		const extras = { crop, alpha, grayscale, biLevel, brightness, contrast }
@@ -731,7 +753,7 @@ class VmlWalker {
 			format,
 			handling: imageHandling(format),
 			svgPartName: undefined,
-			duotone: null,
+			duotone,
 			colorChange: null,
 			...extras
 		}

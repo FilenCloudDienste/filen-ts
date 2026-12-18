@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest"
+import { axisEntryAt, entryCount } from "../core/sheet/axisRuns"
 import { AxisFlag } from "../core/sheet/protocol"
 import { withHidden } from "../core/xlsx/edit/hide"
 import { ColFlag } from "../core/xlsx/model/types"
@@ -47,7 +48,14 @@ describe("sheet session: rows and columns hidden", () => {
 		const colLayout = cols.layouts[0]?.layout.cols
 
 		expect(
-			rowLayout === undefined ? [] : [...rowLayout.indices].filter((_, k) => ((rowLayout.flags[k] ?? 0) & AxisFlag.HIDDEN) !== 0)
+			// A run of alike rows is one entry.
+			rowLayout === undefined
+				? []
+				: [...rowLayout.indices].flatMap((first, k) =>
+						((rowLayout.flags[k] ?? 0) & AxisFlag.HIDDEN) !== 0
+							? Array.from({ length: entryCount(rowLayout, k) }, (_, n) => first + n)
+							: []
+					)
 		).toEqual([0, 1])
 		expect(
 			colLayout === undefined ? [] : [...colLayout.indices].filter((_, k) => ((colLayout.flags[k] ?? 0) & AxisFlag.HIDDEN) !== 0)
@@ -107,7 +115,7 @@ describe("sheet session: rows and columns hidden", () => {
 
 		const layout = change.layouts[0]?.layout.rows
 		const hidden = (row: number): boolean => {
-			const at = layout === undefined ? -1 : [...layout.indices].indexOf(row)
+			const at = layout === undefined ? -1 : axisEntryAt(layout, row)
 
 			return at >= 0 && ((layout?.flags[at] ?? 0) & AxisFlag.HIDDEN) !== 0
 		}

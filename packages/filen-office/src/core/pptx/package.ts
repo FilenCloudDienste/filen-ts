@@ -106,6 +106,35 @@ function rootTag(head: Uint8Array): string {
 // How much of a slide part the hidden-flag peek reads: its root start tag, namespace declarations and all.
 const HEAD_BYTES = 64 * 1024
 
+// Independent part reads at open (.rels parts, each slide's relationships and hidden-flag peek) kept in flight at once:
+// over a range source each read is a round trip to the page, so a large deck must not pay them one after another.
+const OPEN_READS_IN_FLIGHT = 16
+
+// fn over every item, at most `limit` calls pending at a time; the results in the items' order.
+async function mapInFlight<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+	const results = new Array<R>(items.length)
+	let next = 0
+	// Set by the first failure: the other workers stop taking items (the batch rejects with that failure).
+	let failed = false
+	const worker = async (): Promise<void> => {
+		while (!failed && next < items.length) {
+			const index = next++
+
+			try {
+				results[index] = await fn(items[index] as T)
+			} catch (error) {
+				failed = true
+
+				throw error
+			}
+		}
+	}
+
+	await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+
+	return results
+}
+
 // The streams at the root of the binary formats a .pptx name may hide.
 const LEGACY_STREAMS = ["PowerPoint Document", "WordDocument", "Workbook", "Book"]
 
@@ -260,17 +289,17 @@ async function openParts(opc: OpcPackage, options: PptxOpenOptions): Promise<Ppt
 
 			if (provisional.kind === "tooLarge") return policyRefusal(provisional)
 
-			const relationships: Relationships[] = []
+			const sources: string[] = []
 
 			for (const entry of entries) {
 				if (!entry.name.toLowerCase().endsWith(".rels")) continue
 
 				const source = relsSource(entry.name)
 
-				if (source !== undefined) relationships.push(await opc.relationships(source))
+				if (source !== undefined) sources.push(source)
 			}
 
-			targets = mediaTargets(relationships)
+			targets = mediaTargets(await mapInFlight(sources, OPEN_READS_IN_FLIGHT, source => opc.relationships(source)))
 		}
 
 		const policy = checkPackage(entries, contentTypes, targets)
@@ -1084,12 +1113,18 @@ export class PptxParts {
 			bySlideId.set(slide.id, ref)
 		}
 
-		// A slide whose layout is not in any master's list (a damaged deck): its layout is listed and parsed on its
-		// own, so inheritance still finds it.
-		for (const ref of deck.slides) {
+		// Each slide's relationships and hidden flag, read slides at a time (independent reads, each a round trip
+		// over a range source).
+		const slideHeads = await mapInFlight(deck.slides, OPEN_READS_IN_FLIGHT, async ref => {
 			const part = this.slideParts.get(ref) ?? ""
-			const slideRels = await this.opc.relationships(part.slice(1))
+			const [relationships, hidden] = await Promise.all([this.opc.relationships(part.slice(1)), this.peekHidden(part)])
 
+			return { ref, relationships, hidden }
+		})
+
+		// A slide whose layout is not in any master's list (a damaged deck): its layout is listed and parsed on its
+		// own, so inheritance still finds it. In slide order, so the layout list does not depend on read timing.
+		for (const { ref, relationships: slideRels, hidden } of slideHeads) {
 			for (const layoutPart of relatedParts(slideRels, "slideLayout")) {
 				if (this.byPart.has(partKey(layoutPart)) || !this.opc.has(layoutPart)) continue
 
@@ -1099,7 +1134,7 @@ export class PptxParts {
 				await this.parse(layout, "layout", layoutPart)
 			}
 
-			if (await this.peekHidden(part)) this.hiddenAtOpen.add(ref)
+			if (hidden) this.hiddenAtOpen.add(ref)
 		}
 
 		deck.sections = readSections(context, root, bySlideId)

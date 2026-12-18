@@ -338,7 +338,7 @@ const PROPERTY_CONTAINERS = new Set(["spPr", "grpSpPr"])
 function sourceGroup(docs: SourceDocuments | undefined, shape: ShapeNode, locals: ReadonlySet<string>): SourceRef | undefined {
 	const src = shape.src
 
-	if (docs === undefined || src === undefined || src.format !== "pptx") return undefined
+	if (docs === undefined || src === undefined || src.format !== "pptx" || shape.formatReset === true) return undefined
 
 	const document = docs.document(src.part)
 

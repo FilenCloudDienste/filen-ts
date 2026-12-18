@@ -978,7 +978,7 @@ export function caretSection(editor: PagedEditor): number {
 
 	if (kind === "header" || kind === "footer") {
 		const page = pageOfCaret(editor)
-		const section = page === undefined ? undefined : editor.page(page)?.section
+		const section = page === undefined ? undefined : editor.pageInfo(page)?.section
 
 		if (section !== undefined) return Math.min(Math.max(0, section), states.length - 1)
 	}

@@ -87,6 +87,27 @@ export function parseFractionValue(text: string | undefined, fallback: number): 
 	return value
 }
 
+// VML angles in degrees: "90", "-45.5", or fixed-point degrees "5898240fd" (1/65536 degree). The bare
+// "f" suffix is read the same way. Anything else after the number is invalid and reads as the fallback.
+export function parseAngleValue(text: string | undefined, fallback: number): number {
+	if (text === undefined) return fallback
+
+	const trimmed = text.trim().toLowerCase()
+
+	if (trimmed === "") return fallback
+
+	const suffix = trimmed.endsWith("fd") ? 2 : trimmed.endsWith("f") ? 1 : 0
+	const digits = suffix === 0 ? trimmed : trimmed.slice(0, -suffix).trimEnd()
+
+	if (digits === "") return fallback
+
+	const value = Number(digits)
+
+	if (!Number.isFinite(value)) return fallback
+
+	return suffix === 0 ? value : value / 65536
+}
+
 // "x,y" pairs ("10,20", "10pt,20pt", ",5"): empty members are 0.
 export function parsePair(text: string | undefined, fallback: readonly [number, number]): [Length, Length] {
 	const zero: Length = { value: 0, unit: false }
@@ -227,8 +248,7 @@ export interface Flip {
 // The style's "flip" ("x", "y", "x y") plus the rotation in degrees.
 export function parseTransform(style: ReadonlyMap<string, string>): Flip & { readonly rotation: number } {
 	const flip = (style.get("flip") ?? "").toLowerCase()
-	// Degrees, or fixed point ("5898240f", 1/65536 degree).
-	const rotation = parseFractionValue(style.get("rotation"), 0)
+	const rotation = parseAngleValue(style.get("rotation"), 0)
 
 	return { rotation, flipH: flip.includes("x"), flipV: flip.includes("y") }
 }

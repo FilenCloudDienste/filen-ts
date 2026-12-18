@@ -16,7 +16,7 @@ import {
 } from "hyperformula"
 import type { AxisEdit } from "../model/edits"
 import type { SheetLocale } from "../protocol"
-import { runSliced, type SliceClock } from "../../slicing"
+import { drain, runSliced, type SliceClock } from "../../slicing"
 import { cellName } from "../refs/cellRef"
 import {
 	formulaInputs,
@@ -30,7 +30,7 @@ import {
 import { cellKey, cellKeyCol, cellKeyRow, MAX_COLUMNS, MAX_ROWS } from "../model/model"
 import type { SizeAxis } from "../sizes/sizes"
 import { registerSheetFunctions } from "./functions"
-import { installIndirect, withIndirect, type IndirectHost, type IndirectRead } from "./functions/indirect"
+import { installIndirect, withIndirect, type IndirectHost, type IndirectRead, type SheetReader } from "./functions/indirect"
 import { spillError, withSpill, type SpillHost, type SpillSize } from "./functions/spill"
 import {
 	ERROR_TEXT as EXCEL_ERROR_TEXT,
@@ -49,8 +49,11 @@ import { installErrorValues } from "./errorValues"
 import { installExactSearch } from "./exactSearch"
 import { installSharedRanges } from "./sharedRanges"
 import { installSparseRanges } from "./sparseRanges"
-import { installWholeRanges, WholeRanges, withWholeRanges } from "./wholeRanges"
+import { installWholeRanges, wholeReadCells, WholeRanges, withWholeRanges, type Extent } from "./wholeRanges"
 import { installCircles, withCircles, type CircleHost, type Iteration } from "./iteration"
+import { installCompactGraph } from "./compactGraph"
+import { installProvidedCells, materialize, providedSheet } from "./providedCells"
+import { buildSteps, type BuildSheet } from "./slicedBuild"
 
 // HyperFormula over a workbook, for recalculating what an edit changes. Built only once the workbook has a
 // formula to care about, and kept in step with the workbook from then on (cells, inserted and deleted rows
@@ -79,6 +82,16 @@ export interface RecalculatedCell {
 	root?: { readonly sheet: number; readonly row: number; readonly col: number }
 	// What a #NAME? did not know: a function or a name, as written.
 	unknown?: { readonly kind: "function" | "name"; readonly name: string }
+}
+
+// A value FormulaEngine.calculate gives: an error by its text ("#N/A").
+export type CalculatedValue = RecalculatedCell["value"] | { readonly error: string }
+
+// What FormulaEngine.calculate gives, row-major.
+export interface CalculatedValues {
+	readonly rows: number
+	readonly cols: number
+	readonly values: readonly CalculatedValue[]
 }
 
 // The engine's words for what a #NAME? did not know (HyperFormula's ErrorMessage.FunctionName and
@@ -115,6 +128,11 @@ export interface EngineSheet {
 	rows: (RawCellContent | HeldResult)[][]
 	// Its formula cells that carry a fallback or hold a result, or spill (EngineCell.spill).
 	formulas: EngineCell[]
+	// Its value cells given apart from `rows` (which then holds its formula cells), in row-major order, yielding
+	// between parts; read again where the engine is built again.
+	values?: BuildSheet["values"]
+	// One past its last row and column holding a cell, where `rows` holds formulas alone.
+	extent?: { readonly height: number; readonly width: number }
 }
 
 // A block of cells a dynamic array would spill over, 0-based and inclusive.
@@ -243,15 +261,6 @@ const READ_PART = 4_096
 // Cells a dynamic array spills written and evaluated between yields to a slice clock: a few milliseconds of work.
 const SPILL_PART = 4_096
 
-// Runs sliced steps to their end without yielding.
-function drain<T>(steps: Generator<void, T>): T {
-	for (;;) {
-		const step = steps.next()
-
-		if (step.done === true) return step.value
-	}
-}
-
 // A recalculated cell's key in a batch's changes.
 function changeKey(address: SimpleCellAddress): string {
 	return `${String(address.sheet)},${String(address.row)},${String(address.col)}`
@@ -304,10 +313,16 @@ let running: HeldAnswer | null = null
 const HELD = "FILEN.HELD"
 
 // FILEN.HELD(id): the result held under `id`. It is recalculated at each inserted or deleted row or column, which is
-// a held result's inputs changing.
+// a held result's inputs changing. FILEN.HELD(id, formula): the same, the formula it stands in for kept beside it,
+// never calculated: the engine moves its references with the cells and recalculates the held result when what it
+// reads changes.
 class HeldResultPlugin extends FunctionPlugin {
 	static override implementedFunctions: ImplementedFunctions = {
-		[HELD]: { method: "held", parameters: [{ argumentType: FunctionArgumentType.ANY }], isDependentOnSheetStructureChange: true }
+		[HELD]: {
+			method: "held",
+			parameters: [{ argumentType: FunctionArgumentType.ANY }, { argumentType: FunctionArgumentType.ANY, optionalArg: true }],
+			isDependentOnSheetStructureChange: true
+		}
 	}
 
 	held(ast: { readonly args: readonly { readonly value?: unknown }[] }, state: { readonly formulaAddress: SimpleCellAddress }): unknown {
@@ -325,6 +340,7 @@ function registerHeld(): void {
 	HyperFormula.registerFunctionPlugin(HeldResultPlugin, { enGB: { [HELD]: HELD } })
 	registerSheetFunctions()
 	guardFunctionPlugins()
+	installCompactGraph(LICENSE_KEY)
 	installWholeRanges(LICENSE_KEY)
 	installSparseRanges(LICENSE_KEY)
 	installSharedRanges(LICENSE_KEY)
@@ -333,6 +349,7 @@ function registerHeld(): void {
 	installIndirect(LICENSE_KEY)
 	installLiftTracking()
 	installCircles(LICENSE_KEY)
+	installProvidedCells(LICENSE_KEY)
 	registered = true
 }
 
@@ -383,98 +400,144 @@ function engineConfig(date1904: DateBase, locale: SheetLocale | undefined): Part
 	}
 }
 
-// Collects the sheets one formula reads whole columns or rows of together (wholeRanges.ts), its defined names
-// included when there are any.
+// Links the sheets one formula reads whole columns or rows of together (wholeRanges.ts): false where it refuses to, as
+// the whole ranges already read would read past MAX_RANGE_CELLS once they end together.
 interface WholeLink {
-	names(): boolean
-	add(sheets: ReadonlySet<string>, names: readonly string[], own: number): void
+	add(sheets: ReadonlySet<string>): boolean
+}
+
+// A whole column (row) range a defined name reads, through the names it names in turn: its sheet's name and how many
+// columns (rows) it spans.
+interface NamedWhole {
+	readonly sheet: string
+	readonly columns: boolean
+	readonly span: number
 }
 
 // The most cells a sheet's whole-column (whole-row) references may read in all at one recalculation, once a cell
 // written far past the cells they cover makes them reach that far (about four seconds of the engine's reading).
 const MAX_SHEET_READS = 8_388_608
 
+// One past the last row and column of a sheet that holds anything.
 interface SheetExtent {
 	readonly name: string
 	readonly height: number
 	readonly width: number
 }
 
+// A whole column (row) range a formula reads: wholeReadCells of it, its sheet's extent read through `extentOf`.
+interface WholeRead {
+	readonly sheet: SheetExtent
+	readonly columns: boolean
+	readonly span: number
+}
+
+interface Unreadable {
+	// Told of each whole column (row) range read: its sheet and the columns (rows) it spans.
+	readonly reach?: (sheet: string, cols: number, rows: number) => void
+	// Sheets (upper-case names) whose whole columns and rows no formula is given.
+	readonly heavy?: ReadonlySet<string>
+	readonly link?: WholeLink
+	// The whole ranges the defined names a formula names read; none without defined names.
+	readonly named?: ((names: readonly string[], own: number) => NamedWhole[]) | undefined
+	// The extent a sheet's whole ranges read to: the most of the sheets whose whole ranges end with its (wholeRanges.ts).
+	readonly extentOf?: (sheet: SheetExtent) => Extent
+	// Where given, the whole ranges read are added to it and left unchecked (wholeReadsPast), for a check once every
+	// formula is linked; `reach` is not told of them.
+	readonly deferred?: WholeRead[]
+}
+
+// Whether the engine would read a whole range past MAX_RANGE_CELLS.
+function wholeReadsPast(read: WholeRead, extentOf: (sheet: SheetExtent) => Extent = sheet => sheet): boolean {
+	const extent = extentOf(read.sheet)
+
+	return wholeReadCells(read.columns, read.span, extent.height, extent.width) > MAX_RANGE_CELLS
+}
+
 // Why the engine is not given a formula: it names a sheet the workbook lacks ("sheet": the engine would keep a
 // placeholder for it, and fails on the cell when it is written next), or a range past what the engine can read
-// ("range"), a whole column or row of a sheet in `heavy` (upper-case names) included. Null when it is given.
-function unreadable(
-	content: unknown,
-	sheets: readonly SheetExtent[],
-	own: number,
-	reach?: (sheet: string, cols: number, rows: number) => void,
-	heavy?: ReadonlySet<string>,
-	link?: WholeLink
-): "sheet" | "range" | null {
+// ("range"): a block past MAX_RANGE_CELLS, a whole column or row read past it, directly or through a defined name
+// (wholeReadsPast), or of a sheet in `heavy`. Null when it is given.
+function unreadable(content: unknown, sheets: readonly SheetExtent[], own: number, options: Unreadable = {}): "sheet" | "range" | null {
 	if (typeof content !== "string" || !content.startsWith("=") || content.startsWith(`=${HELD}(`)) return null
 
+	const { reach, heavy, link, named, extentOf, deferred } = options
 	// A formula naming no other sheet and no range reads whole columns only through defined names.
 	const plain = !content.includes("!") && !content.includes(":")
 
-	if (plain && link?.names() !== true) return null
+	if (plain && named === undefined) return null
 
 	const inputs = formulaInputs(content.slice(1))
-	const refs = inputs.refs
+	const wholes: WholeRead[] = []
 
-	// The sheets whose whole columns or rows this formula reads, which then end together (wholeRanges.ts).
-	if (link !== undefined) {
-		const whole = new Set<string>()
+	for (const read of named === undefined || inputs.names.length === 0 ? [] : named(inputs.names, own)) {
+		const sheet = sheets.find(known => sameSheet(known.name, read.sheet))
 
-		for (const ref of refs) {
-			if (ref.area.kind === "cell" || ref.lastSheet !== null) continue
-
-			const named = ref.sheet === null ? sheets[own] : sheets.find(sheet => sameSheet(sheet.name, ref.sheet ?? ""))
-
-			if (named !== undefined) whole.add(named.name)
-		}
-
-		link.add(whole, inputs.names, own)
+		if (sheet !== undefined) wholes.push({ sheet, columns: read.columns, span: read.span })
 	}
 
-	if (plain) return null
+	if (!plain) {
+		for (const ref of inputs.refs) {
+			// The engine has no 3-D references: one left here is not spelled sheet by sheet (spanned).
+			if (ref.lastSheet !== null) return "sheet"
 
-	for (const ref of refs) {
-		// The engine has no 3-D references: one left here is not spelled sheet by sheet (spanned).
-		if (ref.lastSheet !== null) return "sheet"
+			const first = ref.sheet === null ? sheets[own] : sheets.find(sheet => sameSheet(sheet.name, ref.sheet ?? ""))
 
-		const first = ref.sheet === null ? sheets[own] : sheets.find(sheet => sameSheet(sheet.name, ref.sheet ?? ""))
+			if (first === undefined) return "sheet"
 
-		if (first === undefined) return "sheet"
+			const area = ref.area
 
-		const area = ref.area
+			if (!area.range && area.kind === "cell") continue
 
-		if (!area.range && area.kind === "cell") continue
-		if (area.kind !== "cell" && heavy?.has(first.name.toUpperCase()) === true) return "range"
+			const cols = Math.abs(area.endCol - area.startCol) + 1
+			const rows = Math.abs(area.endRow - area.startRow) + 1
 
-		const cols = Math.abs(area.endCol - area.startCol) + 1
-		const rows = Math.abs(area.endRow - area.startRow) + 1
+			// A block of cells is read address by address, past the sheet's own cells too: its whole size counts.
+			if (area.kind === "cell") {
+				if (rows * cols > MAX_RANGE_CELLS) return "range"
 
-		// A block of cells is read address by address, past the sheet's own cells too: its whole size counts. A whole
-		// column (row) is read only as far as the sheet reaches.
-		if (area.kind === "cell") {
-			if (rows * cols > MAX_RANGE_CELLS) return "range"
+				continue
+			}
 
-			continue
+			wholes.push({ sheet: first, columns: area.kind === "cols", span: area.kind === "cols" ? cols : rows })
 		}
-
-		const top = area.kind === "cols" ? 0 : Math.min(area.startRow, area.endRow)
-		const bottom = area.kind === "cols" ? first.height - 1 : Math.min(Math.max(area.startRow, area.endRow), first.height - 1)
-		const left = area.kind === "rows" ? 0 : Math.min(area.startCol, area.endCol)
-		const right = area.kind === "rows" ? first.width - 1 : Math.min(Math.max(area.startCol, area.endCol), first.width - 1)
-
-		if (Math.max(0, bottom - top + 1) * Math.max(0, right - left + 1) > MAX_RANGE_CELLS) return "range"
-
-		// What it would read were the sheet to reach its last row or column.
-		if (area.kind === "cols") reach?.(first.name, cols, 0)
-		else reach?.(first.name, 0, rows)
 	}
+
+	if (wholes.length === 0) return null
+	if (heavy !== undefined && wholes.some(read => heavy.has(read.sheet.name.toUpperCase()))) return "range"
+	// The sheets whose whole columns or rows this formula reads end together.
+	if (link !== undefined && !link.add(new Set(wholes.map(read => read.sheet.name)))) return "range"
+
+	// Deferred, the caller tells `reach` of the reads once they pass.
+	if (deferred !== undefined) {
+		appendAll(deferred, wholes)
+
+		return null
+	}
+
+	if (wholes.some(read => wholeReadsPast(read, extentOf))) return "range"
+	if (reach !== undefined) reachAll(wholes, reach)
 
 	return null
+}
+
+// Tells `reach` what each whole range would read were its sheet to reach its last row or column.
+function reachAll(reads: readonly WholeRead[], reach: (sheet: string, cols: number, rows: number) => void): void {
+	for (const read of reads) reach(read.sheet.name, read.columns ? read.span : 0, read.columns ? 0 : read.span)
+}
+
+// Whether a defined name's expression reads a block of cells past MAX_RANGE_CELLS, as unreadable holds a formula for:
+// the engine reads a name's block address by address when it builds and exports it so at every recalculation (a print
+// area of entire rows would take gigabytes), the sheet's empty cells too. This is the one check of it: refusedNames
+// refuses such a name, and what reads it keeps its result, as a formula reading the block itself does.
+function readsPastRangeCells(expression: string): boolean {
+	if (!expression.includes(":")) return false
+
+	return formulaInputs(expression).refs.some(
+		({ area }) =>
+			area.kind === "cell" &&
+			(Math.abs(area.endRow - area.startRow) + 1) * (Math.abs(area.endCol - area.startCol) + 1) > MAX_RANGE_CELLS
+	)
 }
 
 // Whether a formula reads its own cell (a reference to it, or a range holding it, on its own sheet): a circle, whatever
@@ -562,11 +625,10 @@ function unreadableShows(reason: "sheet" | "range"): RawCellContent {
 // to the sheet's width and height, which a cell at the grid's far edge makes past what memory holds.
 function serializedSheet(engine: HyperFormula, id: number): RawCellContent[][] {
 	const rows: RawCellContent[][] = []
-
-	for (const [address] of engine.dependencyGraph.addressMapping.sheetEntries(id)) {
+	const write = (address: SimpleCellAddress): void => {
 		const content = engine.getCellSerialized(address)
 
-		if (content === null || content === undefined) continue
+		if (content === null || content === undefined) return
 
 		while (rows.length <= address.row) rows.push([])
 
@@ -576,6 +638,11 @@ function serializedSheet(engine: HyperFormula, id: number): RawCellContent[][] {
 
 		row[address.col] = content
 	}
+	const mapping = engine.dependencyGraph.addressMapping
+
+	for (const [address] of mapping.sheetEntries(id)) write(address)
+
+	providedSheet(mapping, id)?.forEach((row, col) => write({ sheet: id, row, col }))
 
 	return rows
 }
@@ -603,12 +670,20 @@ function heldInterpreterValue(value: RawCellContent): number | string | boolean 
 }
 
 export class FormulaEngine {
-	private engine: HyperFormula
+	private engine!: HyperFormula
+	// The build a deferred constructor left (buildSteps).
+	private unbuilt: Generator<void, void> | null = null
 	// Grid sheet index (worksheets only, as the grid lists them) → engine sheet id.
 	private readonly sheetIds: number[] = []
 	// Held results by id (FILEN.HELD's first argument), as the engine's functions give them.
 	private readonly heldValues: (number | string | boolean | CellError)[] = []
-	private readonly held: ((sheet: number, row: number, col: number) => void) | undefined
+	private readonly held: ((sheet: number, row: number, col: number, holds?: boolean) => void) | undefined
+	// The dynamic arrays and data tables an edit left giving UNMODELED, held at what they gave last with their formula
+	// kept beside (FILEN.HELD(id, formula)), by id: where the held result was last calculated, and whether it was since
+	// (what the formula reads changed), so the formula is tried again.
+	private readonly unmodeled = new Map<number, { address: SimpleCellAddress; due: boolean }>()
+	// The cells whose formula was tried again in this follow, by changeKey: the id each is held under again.
+	private readonly retried = new Map<string, number>()
 	private readonly config: Partial<ConfigParams>
 	// Per sheet (upper-case name), the widest span of columns a formula reads to the sheet's last row, and of rows it
 	// reads to its last column: what a cell written past the sheet's reach makes the engine read.
@@ -644,6 +719,13 @@ export class FormulaEngine {
 	// (cellKey(row, col)): the formula as written, given again when rows or columns of a sheet it spans move,
 	// where the engine would move that sheet's part of the span alone.
 	private readonly spans = new Map<number, Map<number, string>>()
+	// The formula vertices that calculated SHEET or SHEETS: their results follow the sheets' order and count.
+	private readonly sheetReaders = new Set<SheetReader>()
+	// How many sheetReaders held after they were last pruned of the vertices the engine let go of: a formula given
+	// again, cleared or deleted leaves its old vertex here until the set grows past twice this (pruneSheetReaders), so
+	// no more of them are held than live ones were then. Infinity while a build calculates: the engine is not yet
+	// this.engine, and every reader is its own.
+	private sheetReadersKept = Infinity
 	// Each engine sheet id's grid index while the first build calculates (sheetIds is filled after it).
 	private building: number[] | null = null
 	// Where its whole-column and whole-row references end (wholeRanges.ts).
@@ -705,6 +787,8 @@ export class FormulaEngine {
 	// INDIRECT calculates again at the next recalculation.
 	private sheetsChanged = false
 	private depth = 0
+	// While a formula written to no cell calculates (unwritten): what its INDIRECT reads is no cell's.
+	private loose = false
 	// The workbook's iterative calculation; null: circles show 0 and are reported (circularCells).
 	private readonly iteration: EngineIteration | null
 	// The formula vertices on circles the engine calculated (iteration.ts), and those held at their stored results
@@ -731,6 +815,8 @@ export class FormulaEngine {
 			return { text: named.expression, sheet: scope ?? own }
 		},
 		read: (address, read) => {
+			if (this.loose) return
+
 			const key = changeKey(address)
 			const known = this.indirectReads.get(key)
 
@@ -751,21 +837,68 @@ export class FormulaEngine {
 			return sheet < 0 ? null : shown(sheet, at.row, at.col)
 		},
 		calcA1: () => this.calcA1,
-		withheld: name => this.withheld.has(name.toUpperCase())
+		withheld: name => this.withheld.has(name.toUpperCase()),
+		readers: () => this.indirectReads.values(),
+		position: id => (this.building === null ? this.sheetIndex(id) : (this.building[id] ?? -1)),
+		sheetReader: vertex => {
+			this.sheetReaders.add(vertex)
+
+			if (this.sheetReaders.size > 2 * this.sheetReadersKept) this.pruneSheetReaders()
+		}
 	}
+	// Links sheets as a build reads them: what reads past MAX_RANGE_CELLS once they end together is held after every
+	// formula is linked.
 	private readonly link: WholeLink = {
-		names: () => this.definedNames.size > 0,
-		add: (sheets, names, own) => {
-			const all = new Set(sheets)
+		add: sheets => {
+			if (sheets.size > 1) this.whole.link([...sheets])
 
-			for (const name of names) for (const sheet of this.namedWhole(name, own, new Set())) all.add(sheet)
-
-			if (all.size > 1) this.whole.link([...all])
+			return true
 		}
 	}
 
-	// The sheets whose whole columns or rows a defined name reads, through the names it names in turn.
-	private namedWhole(name: string, own: number, seen: Set<EngineName>): string[] {
+	// Links sheets as an edit writes a formula: refused where a whole range already given to the engine would read past
+	// MAX_RANGE_CELLS once they end together.
+	private readonly editLink: WholeLink = {
+		add: sheets => {
+			if (sheets.size < 2) return true
+
+			const graph = this.engine.dependencyGraph
+			const members = new Set<string>()
+			let height = 0
+			let width = 0
+
+			this.sheetIds.forEach((id, index) => {
+				const name = this.sheetNames[index] ?? ""
+
+				if (![...sheets].some(sheet => this.whole.linked(sheet, name))) return
+
+				const extent = this.whole.extent(graph, id)
+
+				members.add(name.toUpperCase())
+				height = Math.max(height, extent.height)
+				width = Math.max(width, extent.width)
+			})
+
+			// One sheet of each group the formula reads: more than one, and the groups end together from now on.
+			const groups = [...sheets].filter((sheet, index, all) => all.findIndex(other => this.whole.linked(other, sheet)) === index)
+
+			if (groups.length > 1 && this.readsPast(members, height, width)) return false
+
+			this.whole.link([...sheets])
+
+			return true
+		}
+	}
+
+	// The whole ranges defined names read, as a formula naming them on sheet `own` reads them.
+	private readonly namedReads = (names: readonly string[], own: number): NamedWhole[] => {
+		const seen = new Set<EngineName>()
+
+		return names.flatMap(name => this.namedWhole(name, own, seen))
+	}
+
+	// The whole columns and rows a defined name reads, through the names it names in turn.
+	private namedWhole(name: string, own: number, seen: Set<EngineName>): NamedWhole[] {
 		const named = this.definedNames.get(`${String(own)}|${name}`) ?? this.definedNames.get(`-1|${name}`)
 
 		if (named === undefined || seen.has(named)) return []
@@ -774,19 +907,88 @@ export class FormulaEngine {
 
 		const at = named.scope ?? own
 		const inputs = formulaInputs(named.expression)
-		const sheets: string[] = []
+		const reads: NamedWhole[] = []
 
 		for (const ref of inputs.refs) {
-			if (ref.area.kind === "cell" || ref.lastSheet !== null) continue
+			const area = ref.area
+
+			if (area.kind === "cell" || ref.lastSheet !== null) continue
 
 			const sheet = ref.sheet === null ? this.sheetNames[at] : this.sheetNames.find(known => sameSheet(known, ref.sheet ?? ""))
+			const columns = area.kind === "cols"
 
-			if (sheet !== undefined) sheets.push(sheet)
+			if (sheet !== undefined)
+				reads.push({
+					sheet,
+					columns,
+					span: columns ? Math.abs(area.endCol - area.startCol) + 1 : Math.abs(area.endRow - area.startRow) + 1
+				})
 		}
 
-		for (const inner of inputs.names) appendAll(sheets, this.namedWhole(inner, at, seen))
+		for (const inner of inputs.names) appendAll(reads, this.namedWhole(inner, at, seen))
 
-		return sheets
+		return reads
+	}
+
+	// What unreadable reads defined names with: none without them.
+	private named(): Unreadable["named"] {
+		return this.definedNames.size > 0 ? this.namedReads : undefined
+	}
+
+	// Each sheet's extent as its whole ranges read it: the most of the sheets linked with it (wholeRanges.ts), read once
+	// the links stand.
+	private linkedExtents(extents: readonly SheetExtent[]): (sheet: SheetExtent) => Extent {
+		const known = new Map<SheetExtent, Extent>()
+
+		return sheet => {
+			let extent = known.get(sheet)
+
+			if (extent === undefined) {
+				let height = 0
+				let width = 0
+
+				for (const other of extents) {
+					if (other !== sheet && !this.whole.linked(other.name, sheet.name)) continue
+
+					height = Math.max(height, other.height)
+					width = Math.max(width, other.width)
+				}
+
+				extent = { height, width }
+				known.set(sheet, extent)
+			}
+
+			return extent
+		}
+	}
+
+	// Whether a defined name's expression (scoped to a grid sheet, or none) reads a whole column or row past what the
+	// engine can read: the engine reads a name's value at every recalculation, read or not.
+	private nameReadsPast(
+		expression: string,
+		extents: readonly SheetExtent[],
+		scope: number | undefined,
+		extentOf: (sheet: SheetExtent) => Extent
+	): boolean {
+		return unreadable(`=${expression}`, extents, scope ?? 0, { reach: this.reach, named: this.named(), extentOf }) === "range"
+	}
+
+	// Whether the whole ranges of these sheets (upper-case names) given to the engine, as wide as the most any formula
+	// reads of each (reaches), would read past MAX_RANGE_CELLS were the sheets' filled cells to end at `height` and
+	// `width`.
+	private readsPast(sheets: ReadonlySet<string>, height: number, width: number): boolean {
+		for (const sheet of sheets) {
+			const reach = this.reaches.get(sheet)
+
+			if (
+				reach !== undefined &&
+				(wholeReadCells(true, reach.cols, height, width) > MAX_RANGE_CELLS ||
+					wholeReadCells(false, reach.rows, height, width) > MAX_RANGE_CELLS)
+			)
+				return true
+		}
+
+		return false
 	}
 
 	// `held`: told of each cell this engine comes to hold on its own account (a formula it fails on), by grid sheet
@@ -800,18 +1002,20 @@ export class FormulaEngine {
 	// its own rewrite of the user's). `calcA1`: the workbook came from an .ods file, whose INDIRECT also reads
 	// LibreOffice's Calc A1 text (Sheet.A1). `iteration`: the workbook's iterative calculation, none without it.
 	// `withheld`: the workbook's defined names left out of `names` (upper case), which INDIRECT does not take for missing.
+	// `deferred`: the build is left for buildSteps to run.
 	constructor(
 		sheets: readonly EngineSheet[],
 		names: readonly EngineName[],
 		date1904: DateBase = false,
-		held?: (sheet: number, row: number, col: number) => void,
+		held?: (sheet: number, row: number, col: number, holds?: boolean) => void,
 		rows?: (sheet: number, row: number) => number,
 		locale?: SheetLocale,
 		blocking?: (sheet: number, range: SpillRange) => boolean,
 		shownFormula?: (sheet: number, row: number, col: number) => string | null,
 		calcA1 = false,
 		iteration: EngineIteration | null = null,
-		withheld: ReadonlySet<string> = new Set()
+		withheld: ReadonlySet<string> = new Set(),
+		deferred = false
 	) {
 		this.iteration =
 			iteration === null
@@ -834,49 +1038,142 @@ export class FormulaEngine {
 		for (const named of names) this.definedNames.set(`${String(named.scope ?? -1)}|${named.name.toUpperCase()}`, named)
 		registerHeld()
 
+		const steps = this.constructing(sheets, names, held)
+
+		if (deferred) this.unbuilt = steps
+		else drain(steps)
+	}
+
+	// The build a constructor told to defer left, to run in steps (a build sliced between the host's turns); the engine
+	// is not used before they end.
+	buildSteps(): Generator<void, void> {
+		const steps = this.unbuilt
+
+		if (steps === null) throw new Error("spreadsheet: engine built already")
+
+		this.unbuilt = null
+
+		return steps
+	}
+
+	// The engine's build a part at a time, each part in the engine's calculation context, all of them one run.
+	private *buildParts(steps: Generator<void, HyperFormula>): Generator<void, HyperFormula> {
+		let first = true
+
+		for (;;) {
+			const step = this.run(() => {
+				this.inBuild = true
+
+				try {
+					return steps.next()
+				} finally {
+					this.inBuild = false
+				}
+			}, !first)
+
+			first = false
+
+			if (step.done === true) return step.value
+
+			yield
+		}
+	}
+
+	// The build, yielding every READ_PART cells read and between the parts of the engine's own build and calculation.
+	private *constructing(
+		sheets: readonly EngineSheet[],
+		names: readonly EngineName[],
+		held: ((sheet: number, row: number, col: number, holds?: boolean) => void) | undefined
+	): Generator<void, void> {
+		let visited = 0
+
 		// A null-prototype record: a sheet named "__proto__" is a key like any other.
 		const contents = Object.create(null) as Record<string, RawCellContent[][]>
 
 		const extents: SheetExtent[] = sheets.map(sheet => ({
 			name: sheet.name,
-			height: sheet.rows.length,
-			width: sheet.rows.reduce((width, row) => Math.max(width, row.length), 0)
+			height: Math.max(sheet.rows.length, sheet.extent?.height ?? 0),
+			width: sheet.rows.reduce((width, row) => Math.max(width, row.length), sheet.extent?.width ?? 0)
 		}))
 		const missing: { sheet: number; row: number; col: number }[] = []
 		const spannedCells: { sheet: number; row: number; col: number; formula: string }[] = []
+		const fallbacks = sheets.map(() => new Map<number, RawCellContent>())
+		// The formulas reading whole columns or rows, checked once every formula has linked the sheets it reads.
+		const wholeCells: { sheet: number; row: number; col: number; given: unknown; reads: WholeRead[] }[] = []
+		const reads: WholeRead[] = []
+		const throughNames = this.named()
+		const settle = (sheet: number, rowIndex: number, col: number, given: unknown, reason: "sheet" | "range" | null): void => {
+			const row = sheets[sheet]?.rows[rowIndex]
 
-		sheets.forEach((sheet, index) => {
-			const fallbacks = new Map<number, RawCellContent>()
+			if (row === undefined) return
+
+			if (reason === null || held === undefined) {
+				if (row[col] !== given && typeof given === "string") spannedCells.push({ sheet, row: rowIndex, col, formula: given })
+
+				return
+			}
+
+			row[col] = this.holding(new HeldResult(fallbacks[sheet]?.get(cellKey(rowIndex, col)) ?? unreadableShows(reason)))
+			missing.push({ sheet, row: rowIndex, col })
+		}
+
+		for (let index = 0; index < sheets.length; index++) {
+			const sheet = sheets[index] as EngineSheet
 
 			for (const cell of sheet.formulas) {
 				const row = sheet.rows[cell.row]
 
 				if (row !== undefined && cell.content instanceof HeldResult) row[cell.col] = this.holding(cell.content)
-				if (cell.fallback !== undefined) fallbacks.set(cellKey(cell.row, cell.col), cell.fallback)
+				if (cell.fallback !== undefined) fallbacks[index]?.set(cellKey(cell.row, cell.col), cell.fallback)
 			}
 
-			sheet.rows.forEach((row, rowIndex) => {
-				row.forEach((given, col) => {
+			for (let rowIndex = 0; rowIndex < sheet.rows.length; rowIndex++) {
+				const row = sheet.rows[rowIndex] ?? []
+
+				for (let col = 0; col < row.length; col++) {
+					const given = row[col]
+
+					// A hole of a sparse row is no cell.
+					if (!(col in row)) continue
+
 					const value = spanned(given, this.sheetNames)
 
 					if (value !== given) row[col] = value
 
-					const reason = unreadable(value, extents, index, this.reach, undefined, this.link)
+					reads.length = 0
 
-					if (reason === null || held === undefined) {
-						if (value !== given && typeof given === "string")
-							spannedCells.push({ sheet: index, row: rowIndex, col, formula: given })
+					const reason = unreadable(value, extents, index, {
+						link: this.link,
+						named: throughNames,
+						deferred: reads
+					})
 
-						return
-					}
+					if (reason === null && reads.length > 0) wholeCells.push({ sheet: index, row: rowIndex, col, given, reads: [...reads] })
+					else settle(index, rowIndex, col, given, reason)
+				}
 
-					row[col] = this.holding(new HeldResult(fallbacks.get(cellKey(rowIndex, col)) ?? unreadableShows(reason)))
-					missing.push({ sheet: index, row: rowIndex, col })
-				})
-			})
+				visited += row.length
+
+				if (visited >= READ_PART) {
+					visited = 0
+
+					yield
+				}
+			}
 
 			contents[sheet.name] = sheet.rows as RawCellContent[][]
-		})
+		}
+
+		const extentOf = this.linkedExtents(extents)
+
+		for (const cell of wholeCells) {
+			const past = cell.reads.some(read => wholeReadsPast(read, extentOf))
+
+			// Only what the engine is given reaches: a held formula reads nothing.
+			if (!past) reachAll(cell.reads, this.reach)
+
+			settle(cell.sheet, cell.row, cell.col, cell.given, past ? "range" : null)
+		}
 
 		for (const cell of missing) this.held?.(cell.sheet, cell.row, cell.col)
 
@@ -888,6 +1185,12 @@ export class FormulaEngine {
 			sheets.map(sheet => sheet.name),
 			names
 		)
+
+		// A name reading a whole column or row past what the engine can read: its value is read at every recalculation.
+		names.forEach((entry, index) => {
+			if (!refused.has(index) && this.nameReadsPast(entry.expression, extents, entry.scope, extentOf)) refused.add(index)
+		})
+
 		const namedExpressions = names.flatMap((named, index) => {
 			const sheet = named.scope === undefined ? undefined : sheets[named.scope]
 			const scope = sheet === undefined ? undefined : order.indexOf(sheet.name)
@@ -897,15 +1200,15 @@ export class FormulaEngine {
 				: [{ name: named.name, expression: `=${named.expression}`, ...(scope !== undefined && { scope }) }]
 		})
 
-		const build = (): HyperFormula => {
-			this.inBuild = true
-
-			try {
-				return this.run(() => HyperFormula.buildFromSheets(contents, this.config, namedExpressions))
-			} finally {
-				this.inBuild = false
-			}
-		}
+		const valuesOf = new Map(sheets.map(sheet => [sheet.name, sheet.values]))
+		const build = (): Generator<void, HyperFormula> =>
+			this.buildParts(
+				buildSteps(
+					order.map(name => ({ name, rows: contents[name] ?? [], values: valuesOf.get(name) })),
+					{ ...this.config, licenseKey: LICENSE_KEY },
+					namedExpressions
+				)
+			)
 
 		// The dynamic arrays, each over what the file has it spill over.
 		sheets.forEach(sheet => {
@@ -937,8 +1240,9 @@ export class FormulaEngine {
 
 		// While the first build calculates, the engine's sheet ids are the record's key order.
 		this.building = order.map(name => sheets.findIndex(sheet => sheet.name === name))
-		this.engine = build()
+		this.engine = yield* build()
 		this.building = null
+		this.sheetReadersKept = this.sheetReaders.size
 
 		for (const sheet of sheets) {
 			const id = this.engine.getSheetId(sheet.name)
@@ -950,17 +1254,28 @@ export class FormulaEngine {
 			this.sheetIds.push(id)
 		}
 
-		sheets.forEach((sheet, index) => {
+		for (let index = 0; index < sheets.length; index++) {
 			const id = this.sheetIds[index]
+			const rows = sheets[index]?.rows ?? []
 
-			if (id === undefined) return
+			if (id === undefined) continue
 
-			sheet.rows.forEach((row, rowIndex) => {
+			for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+				const row = rows[rowIndex] ?? []
+
 				row.forEach((value, col) => {
 					if (typeof value === "string" && CALLS_TOTAL.test(value)) this.noteTotal(id, rowIndex, col, value)
 				})
-			})
-		})
+
+				visited += row.length
+
+				if (visited >= READ_PART) {
+					visited = 0
+
+					yield
+				}
+			}
+		}
 
 		for (const cell of spannedCells) {
 			const id = this.sheetIds[cell.sheet]
@@ -991,7 +1306,10 @@ export class FormulaEngine {
 
 			this.engine.destroy()
 			this.cycled.clear()
-			this.engine = build()
+			this.sheetReaders.clear()
+			this.sheetReadersKept = Infinity
+			this.engine = yield* build()
+			this.sheetReadersKept = this.sheetReaders.size
 
 			for (const address of circled) this.heldCircle(address)
 
@@ -1001,8 +1319,9 @@ export class FormulaEngine {
 		}
 
 		this.seeds = null
+		yield
 		this.settle(pending, new Map())
-		this.followDynamic(new Map(), true)
+		yield* this.following(new Map(), true)
 		this.snapshotSpills()
 		this.spilling = true
 	}
@@ -1169,7 +1488,8 @@ export class FormulaEngine {
 	}
 
 	// The defined names the engine cannot take, by index: syntax it has no reading for (it would take some as
-	// names whose value is a parse error). `sheets` are the grid's worksheet names, which a name's scope indexes.
+	// names whose value is a parse error), or a block past what it can read (readsPastRangeCells). `sheets` are the
+	// grid's worksheet names, which a name's scope indexes.
 	static refusedNames(sheets: readonly string[], names: readonly EngineName[]): Set<number> {
 		const refused = new Set<number>()
 
@@ -1188,7 +1508,11 @@ export class FormulaEngine {
 
 				const expression = `=${named.expression}`
 
-				if (!engine.validateFormula(expression) || !engine.isItPossibleToAddNamedExpression(named.name, expression, scope))
+				if (
+					readsPastRangeCells(named.expression) ||
+					!engine.validateFormula(expression) ||
+					!engine.isItPossibleToAddNamedExpression(named.name, expression, scope)
+				)
 					refused.add(index)
 			})
 		} finally {
@@ -1199,12 +1523,13 @@ export class FormulaEngine {
 	}
 
 	// Runs work that may calculate: the held-result functions answer from this engine meanwhile.
-	private run<T>(work: () => T): T {
+	// `continued`: a part of the run before it (a build's step), not another.
+	private run<T>(work: () => T, continued = false): T {
 		const previous = running
 
 		running = this.answer
 
-		if (this.depth++ === 0) this.runs++
+		if (this.depth++ === 0 && !continued) this.runs++
 
 		try {
 			return withCircles(this.circles, () =>
@@ -1220,6 +1545,20 @@ export class FormulaEngine {
 		}
 	}
 
+	// A formula written to no cell calculated (calculateFormula, which evaluates it at the sheet's A1): what its INDIRECT
+	// reads is not recorded as that cell's, which may hold an INDIRECT of its own.
+	private unwritten<T>(work: () => T): T {
+		const previous = this.loose
+
+		this.loose = true
+
+		try {
+			return this.run(work)
+		} finally {
+			this.loose = previous
+		}
+	}
+
 	// After a calculation that changed `changes`: INDIRECT and spill references calculated again where a cell they read
 	// changed (every one of them with `all`), and what dynamic arrays spilled written beside them, round by round with
 	// what that changes in turn, all added to `changes`. An INDIRECT the run calculated read a changed value cell after
@@ -1228,8 +1567,263 @@ export class FormulaEngine {
 		drain(this.following(changes, all))
 	}
 
-	// followDynamic in steps: a large spill is written and read back a part at a time.
+	// followDynamic in steps: a large spill is written and read back a part at a time. A dynamic array or data table
+	// the changes leave giving what the engine cannot tell Excel's for is held at what it gave last, as a build holds
+	// it, and what that recalculates followed too.
 	private *following(changes: Map<string, RecalculatedCell>, all = false): Generator<void, void> {
+		yield* this.followingRounds(changes, all)
+
+		const restored = this.restoringUnmodeled()
+
+		if (restored.size > 0) {
+			yield* this.followingRounds(restored)
+
+			for (const [key, cell] of restored) changes.set(key, cell)
+		}
+
+		const held = yield* this.holdingUnmodeled(changes)
+
+		if (held.size === 0) return
+
+		yield* this.followingRounds(held)
+
+		for (const [key, cell] of held) changes.set(key, cell)
+	}
+
+	// The formulas held for giving UNMODELED whose held result was recalculated since (what they read changed), given
+	// back to the engine to be tried again; what that recalculated, returned. holdingUnmodeled holds again those that
+	// still give it and lets the others go.
+	private restoringUnmodeled(): Map<string, RecalculatedCell> {
+		const restored = new Map<string, RecalculatedCell>()
+
+		if (this.building !== null || this.unmodeled.size === 0) return restored
+
+		const due: { readonly id: number; readonly address: SimpleCellAddress; readonly formula: string }[] = []
+
+		for (const [id, hold] of this.unmodeled) {
+			if (!hold.due) continue
+
+			hold.due = false
+
+			const formula = this.heldFormula(id, hold.address)
+
+			// Written over since: nothing of it is left to try.
+			if (formula === null) {
+				this.unmodeled.delete(id)
+
+				continue
+			}
+
+			due.push({ id, address: hold.address, formula })
+		}
+
+		if (due.length === 0) return restored
+
+		for (const { id } of due) this.unmodeled.delete(id)
+
+		this.collect(
+			this.run(() =>
+				this.batched(() => {
+					for (const { address, formula } of due) this.engine.setCellContents(address, formula)
+				})
+			),
+			restored
+		)
+
+		for (const { id, address } of due) {
+			const key = changeKey(address)
+
+			this.retried.set(key, id)
+
+			if (restored.has(key)) continue
+
+			// Giving what it was held at: reported all the same, as no longer held.
+			const sheet = this.sheetIndex(address.sheet)
+			const value: unknown = this.cellValue(this.engine, address)
+
+			if (sheet >= 0)
+				restored.set(key, {
+					sheet,
+					row: address.row,
+					col: address.col,
+					value: exported(value),
+					...this.errorOf(value, address, at => this.sheetIds.indexOf(at))
+				})
+		}
+
+		return restored
+	}
+
+	// The formula the held result `id` at `address` was given beside it, as the engine reads it; null where the cell
+	// holds something else now.
+	private heldFormula(id: number, address: SimpleCellAddress): string | null {
+		const formula = this.engine.getCellFormula(address)
+		const prefix = `=${HELD}(${String(id)},`
+
+		return formula?.startsWith(prefix) === true && formula.endsWith(")") ? this.readable(`=${formula.slice(prefix.length, -1)}`) : null
+	}
+
+	// A formula as the engine writes it back, in text it reads again: it writes sheet names that need quotes bare.
+	private readable(formula: string): string {
+		return this.sheetIds.some(id => sheetNameNeedsQuotes(this.engine.getSheetName(id) ?? ""))
+			? `=${quoteSheetNames(formula.slice(1))}`
+			: formula
+	}
+
+	// The spilling formulas among `changes` that give UNMODELED for themselves, held at the values they last gave (the
+	// cells they spilled over keep theirs), their formula kept beside to be tried again once what it reads changes, and
+	// reported stale; what holding them recalculated, returned. Those tried again (restoringUnmodeled) that no longer
+	// give it are let go: the caller told, and each reported as it is now.
+	private *holdingUnmodeled(changes: Map<string, RecalculatedCell>): Generator<void, Map<string, RecalculatedCell>> {
+		const recalculated = new Map<string, RecalculatedCell>()
+
+		try {
+			yield* this.holdingUnmodeledCells(changes, recalculated)
+		} finally {
+			for (const [key, id] of this.retried) {
+				if (this.unmodeled.has(id)) continue
+
+				this.heldValues[id] = 0
+
+				const cell = changes.get(key)
+
+				if (cell !== undefined) this.held?.(cell.sheet, cell.row, cell.col, false)
+			}
+
+			this.retried.clear()
+		}
+
+		return recalculated
+	}
+
+	// The spilling formulas among `exportedChanges` added to `into` (those already in it kept), as collecting reads
+	// them: what holdingUnmodeled checks, without reading back every cell recalculated.
+	private *spillOrigins(exportedChanges: ReturnType<HyperFormula["batch"]>, into: Map<string, RecalculatedCell>): Generator<void, void> {
+		if (this.building !== null || !this.spilling || this.spills.size === 0) return
+
+		let read = 0
+
+		for (const change of exportedChanges) {
+			if (++read % READ_PART === 0) yield
+
+			if (!("address" in change)) continue
+
+			const key = changeKey(change.address)
+
+			if (into.has(key) || !this.spills.has(key)) continue
+
+			const sheet = this.sheetIndex(change.address.sheet)
+
+			if (sheet < 0) continue
+
+			const value: unknown = this.cellValue(this.engine, change.address)
+
+			into.set(key, {
+				sheet,
+				row: change.address.row,
+				col: change.address.col,
+				value: exported(value),
+				...this.errorOf(value, change.address, id => this.sheetIds.indexOf(id))
+			})
+		}
+	}
+
+	private *holdingUnmodeledCells(
+		changes: Map<string, RecalculatedCell>,
+		recalculated: Map<string, RecalculatedCell>
+	): Generator<void, void> {
+		if (this.building !== null || !this.spilling || this.spills.size === 0) return
+
+		const holds: {
+			readonly key: string
+			readonly address: SimpleCellAddress
+			readonly value: RawCellContent
+			readonly formula: string | undefined
+			readonly id: number
+		}[] = []
+		let checked = 0
+
+		for (const [key, cell] of changes) {
+			if (++checked % READ_PART === 0) yield
+
+			if (cell.spilled === true) continue
+
+			const spill = this.spills.get(key)
+			const last = spill?.values[0]?.[0]
+
+			if (spill === undefined || last === undefined) continue
+
+			const value = this.cellValue(this.engine, spill.address)
+
+			if (
+				value instanceof DetailedCellError &&
+				value.type === ErrorType.ERROR &&
+				value.message === UNMODELED &&
+				value.address === this.engine.simpleCellAddressToString(spill.address, -1)
+			) {
+				const formula = this.engine.getCellFormula(spill.address)
+
+				holds.push({
+					key,
+					address: spill.address,
+					value: spilledContent(last),
+					formula: formula === undefined ? undefined : this.readable(formula),
+					id: this.retried.get(key) ?? this.heldValues.length
+				})
+
+				if (!this.retried.has(key)) this.heldValues.push(0)
+			}
+		}
+
+		if (holds.length === 0) return
+
+		// Held cells written over since: let go, so what is kept stays as many as are held.
+		for (const [id, hold] of this.unmodeled) if (this.heldFormula(id, hold.address) === null) this.unmodeled.delete(id)
+
+		this.collect(
+			this.run(() =>
+				this.batched(() => {
+					for (const hold of holds) {
+						this.heldValues[hold.id] = heldInterpreterValue(hold.value)
+						this.engine.setCellContents(
+							hold.address,
+							hold.formula === undefined
+								? `=${HELD}(${String(hold.id)})`
+								: `=${HELD}(${String(hold.id)},${hold.formula.slice(1)})`
+						)
+					}
+				})
+			),
+			recalculated
+		)
+
+		for (const hold of holds) {
+			const sheet = this.sheetIndex(hold.address.sheet)
+			const value: unknown = this.cellValue(this.engine, hold.address)
+
+			// Tried again once what the formula reads changes (its held result recalculated), not for holding it now.
+			if (hold.formula !== undefined) this.unmodeled.set(hold.id, { address: hold.address, due: false })
+
+			// Its span (a 3-D reference) stays noted: moved rows or columns give it again, to be held again if need be.
+			if (sheet >= 0) this.held?.(sheet, hold.address.row, hold.address.col)
+
+			if (sheet < 0) continue
+
+			const cell: RecalculatedCell = {
+				sheet,
+				row: hold.address.row,
+				col: hold.address.col,
+				value: exported(value),
+				...this.errorOf(value, hold.address, id => this.sheetIds.indexOf(id)),
+				stale: true
+			}
+
+			recalculated.set(hold.key, cell)
+			changes.set(hold.key, cell)
+		}
+	}
+
+	private *followingRounds(changes: Map<string, RecalculatedCell>, all = false): Generator<void, void> {
 		let round: ReadonlyMap<string, RecalculatedCell> = changes
 		let every = all || this.sheetsChanged
 
@@ -1653,9 +2247,14 @@ export class FormulaEngine {
 	private restoreNames(names: readonly EngineName[]): void {
 		if (names.length === 0) return
 
+		const extents = this.sheetExtents()
+
 		for (const named of names) {
 			const scope = named.scope === undefined ? undefined : this.sheetIds[named.scope]
 			const expression = `=${named.expression}`
+
+			// Left cut where its whole columns or rows would read past what the engine can read now.
+			if (this.nameReadsPast(named.expression, extents, named.scope, extent => this.extentOf(extent))) continue
 
 			if (this.engine.isItPossibleToChangeNamedExpression(named.name, expression, scope))
 				this.engine.changeNamedExpression(named.name, expression, scope)
@@ -1878,6 +2477,13 @@ export class FormulaEngine {
 	// What FILEN.HELD gives in the cell at `address`, recorded as recalculated while an edit is.
 	private readonly answer: HeldAnswer = (id, address) => {
 		this.recorded?.set(changeKey(address), address)
+
+		const hold = this.unmodeled.get(id)
+
+		if (hold !== undefined) {
+			hold.address = address
+			hold.due = true
+		}
 
 		return this.heldValues[id] ?? new CellError(ErrorType.VALUE)
 	}
@@ -2230,8 +2836,17 @@ export class FormulaEngine {
 		this.deferred = null
 
 		if (!report) {
-			this.run(() => this.engine.resumeEvaluation())
+			const resumed = this.run(() => this.engine.resumeEvaluation())
+
 			yield* this.settling(deferred.pending, new Map())
+
+			// A formula held for giving UNMODELED whose inputs the sets wrote back is tried again, and a dynamic array or
+			// data table they leave giving it held, unreported as the rest: only those, of what was recalculated, read.
+			const restored = this.restoringUnmodeled()
+
+			yield* this.spillOrigins(resumed, restored)
+
+			if (restored.size > 0) yield* this.holdingUnmodeled(restored)
 
 			return []
 		}
@@ -2259,9 +2874,40 @@ export class FormulaEngine {
 
 	// The cells given, one by one, evaluation suspended by the caller.
 	private write(id: number, sheet: number, cells: readonly EngineCell[]): void {
+		// Value cells held apart made vertices of their own at once (each alone walks the sheet's ranges).
+		if (cells.length > 1)
+			materialize(
+				this.engine.dependencyGraph,
+				cells.map(cell => ({ sheet: id, row: cell.row, col: cell.col }))
+			)
+
 		// The sheets as far as the engine has seen them, read once, when a formula needs them.
 		let known: SheetExtent[] | null = null
 		const extents = (): SheetExtent[] => (known ??= this.sheetExtents())
+		// A formula's whole ranges read as far as every cell written here makes the sheet reach, whatever their order.
+		let height = 0
+		let width = 0
+
+		for (const cell of cells) {
+			if (cell.content === null || cell.content === undefined || cell.content === "") continue
+
+			height = Math.max(height, cell.row + 1)
+			width = Math.max(width, cell.col + 1)
+		}
+
+		const own = this.sheetNames[sheet] ?? ""
+		const options: Unreadable = {
+			reach: this.reach,
+			link: this.editLink,
+			named: this.named(),
+			extentOf: extent => {
+				const linked = this.extentOf(extent)
+
+				return this.whole.linked(extent.name, own)
+					? { height: Math.max(linked.height, height), width: Math.max(linked.width, width) }
+					: linked
+			}
+		}
 
 		for (const cell of cells) {
 			const address = { sheet: id, row: cell.row, col: cell.col }
@@ -2280,10 +2926,7 @@ export class FormulaEngine {
 
 			try {
 				const given = spanned(cell.content, this.sheetNames)
-				const read =
-					typeof given === "string" && given.startsWith("=")
-						? unreadable(given, extents(), sheet, this.reach, undefined, this.link)
-						: null
+				const read = typeof given === "string" && given.startsWith("=") ? unreadable(given, extents(), sheet, options) : null
 				const reason = this.held === undefined ? null : read
 
 				// A formula reading its own cell is a circle: held at its stored result now, rather than found by the
@@ -2389,9 +3032,19 @@ export class FormulaEngine {
 
 	// Whether an insert inside a block of cells the engine reads (A1:Z2, rows inserted at row 2) makes it past
 	// MAX_RANGE_CELLS: the engine widens the block and reads its every address, the empty ones too. A whole column or
-	// row is read only as far as the sheet reaches.
+	// row is read as far as the sheet's filled cells reach, which an insert before them moves further (readsPast).
 	private outgrownBy(id: number, edit: AxisEdit): boolean {
 		const rows = edit.axis === "rows"
+		const graph = this.engine.dependencyGraph
+		const extent = this.whole.extent(graph, id)
+
+		if (edit.at < (rows ? extent.height : extent.width)) {
+			const linked = this.whole.groupExtent(graph, id)
+			const height = rows ? Math.max(linked.height, extent.height + edit.count) : linked.height
+			const width = rows ? linked.width : Math.max(linked.width, extent.width + edit.count)
+
+			if (this.readsPast(this.whole.groupNames(graph, id), height, width)) return true
+		}
 
 		for (const vertex of this.engine.dependencyGraph.rangeMapping.rangesInSheet(id)) {
 			const { start, end } = vertex.range
@@ -2522,30 +3175,45 @@ export class FormulaEngine {
 		return [...changes.values()]
 	}
 
-	// Adds a sheet; what INDIRECT names by sheet name may be it now: every INDIRECT is calculated again, and what that
+	// Adds a sheet last; what INDIRECT names by sheet name may be it now: every INDIRECT is calculated again, and what that
 	// changes returned.
 	addSheet(name: string): RecalculatedCell[] {
-		return drain(this.addingSheet(name))
+		return drain(this.insertingSheet(this.sheetIds.length, name))
 	}
 
-	// addSheet, a part at a time between yields to `clock`.
-	async addSheetSliced(name: string, clock?: SliceClock): Promise<RecalculatedCell[]> {
-		return await runSliced(this.addingSheet(name), clock)
+	// Inserts an empty sheet at grid index `sheet` (its cells given after it with set), the sheets from there on one
+	// further: 3-D spans taking it in read it, and every INDIRECT is calculated again; what that changes returned.
+	insertSheet(sheet: number, name: string): RecalculatedCell[] {
+		return drain(this.insertingSheet(sheet, name))
 	}
 
-	private *addingSheet(name: string): Generator<void, RecalculatedCell[]> {
-		const added = this.run(() => this.engine.addSheet(name))
-		const id = this.engine.getSheetId(added)
+	// insertSheet, a part at a time between yields to `clock`.
+	async insertSheetSliced(sheet: number, name: string, clock?: SliceClock): Promise<RecalculatedCell[]> {
+		return await runSliced(this.insertingSheet(sheet, name), clock)
+	}
 
-		if (id === undefined) {
-			throw new Error(`spreadsheet: engine has no sheet ${name}`)
-		}
+	private *insertingSheet(sheet: number, name: string): Generator<void, RecalculatedCell[]> {
+		const at = Math.max(0, Math.min(sheet, this.sheetIds.length))
+		const before = this.sheetNames
+		const changes = yield* this.recordingSteps(
+			() =>
+				this.batched(() => {
+					const added = this.engine.addSheet(name)
+					const id = this.engine.getSheetId(added)
 
-		this.sheetIds.push(id)
-		this.sheetNames = [...this.sheetNames, added]
-		this.sheetsChanged = true
+					if (id === undefined) throw new Error(`spreadsheet: engine has no sheet ${name}`)
 
-		return yield* this.sheetNamesChanged()
+					this.renumberScopes(scope => (scope >= at ? scope + 1 : scope))
+					this.sheetIds.splice(at, 0, id)
+					this.sheetNames = [...before.slice(0, at), added, ...before.slice(at)]
+					this.sheetsChanged = true
+					this.respell(before)
+					this.resheet()
+				}),
+			null
+		)
+
+		return [...changes.values()]
 	}
 
 	// The cells holding INDIRECT as last calculated, by grid sheet index.
@@ -2573,16 +3241,23 @@ export class FormulaEngine {
 
 	// Removes the last sheet (an added one being undone).
 	removeLastSheet(): RecalculatedCell[] {
-		return drain(this.removingLastSheet())
+		return drain(this.removingSheet(this.sheetIds.length - 1))
 	}
 
-	// removeLastSheet, a part at a time between yields to `clock`.
-	async removeLastSheetSliced(clock?: SliceClock): Promise<RecalculatedCell[]> {
-		return await runSliced(this.removingLastSheet(), clock)
+	// Removes the sheet at grid index `sheet`, the sheets after it one nearer: its own names go, 3-D spans that took it in
+	// read the sheets left, what read it reads a sheet the engine no longer has (#REF!), and every INDIRECT is calculated
+	// again; what that changes returned.
+	removeSheet(sheet: number): RecalculatedCell[] {
+		return drain(this.removingSheet(sheet))
 	}
 
-	private *removingLastSheet(): Generator<void, RecalculatedCell[]> {
-		const id = this.sheetIds.at(-1)
+	// removeSheet, a part at a time between yields to `clock`.
+	async removeSheetSliced(sheet: number, clock?: SliceClock): Promise<RecalculatedCell[]> {
+		return await runSliced(this.removingSheet(sheet), clock)
+	}
+
+	private *removingSheet(sheet: number): Generator<void, RecalculatedCell[]> {
+		const id = this.sheetIds[sheet]
 
 		if (id === undefined) return []
 
@@ -2590,24 +3265,13 @@ export class FormulaEngine {
 
 		this.ensureCopies(width * height)
 
-		const last = this.sheetIds.length - 1
+		const before = this.sheetNames
 
-		// A name of the sheet's own goes with it, and the deletions made on it with their undo.
-		for (const [key, named] of this.definedNames) if (named.scope === last) this.definedNames.delete(key)
-
-		for (let index = this.cutNames.length - 1; index >= 0; index--) {
-			const cut = this.cutNames[index]
-
-			if (cut === undefined) continue
-
-			for (const [key, entry] of cut.names) if (entry.before.scope === last) cut.names.delete(key)
-
-			// Another sheet's deletion stays though it no longer holds a name: its undo still takes its own record.
-			if (cut.sheet === last) this.cutNames.splice(index, 1)
-		}
-
-		this.sheetIds.pop()
-		this.sheetNames = this.sheetNames.slice(0, -1)
+		// A name of the sheet's own goes with it (the engine drops its own copy), and the deletions made on it with their
+		// undo; another sheet's deletion stays though it no longer holds a name: its undo still takes its own record.
+		this.renumberScopes(scope => (scope === sheet ? null : scope > sheet ? scope - 1 : scope))
+		this.sheetIds.splice(sheet, 1)
+		this.sheetNames = before.filter((_name, index) => index !== sheet)
 		this.totals.delete(id)
 		this.spans.delete(id)
 		this.whole.reset()
@@ -2616,7 +3280,225 @@ export class FormulaEngine {
 
 		this.sheetsChanged = true
 
-		return [...(yield* this.recordingSteps(() => this.engine.removeSheet(id), null)).values()]
+		const changes = yield* this.recordingSteps(
+			() =>
+				this.batched(() => {
+					this.engine.removeSheet(id)
+					this.respell(before)
+					this.resheet()
+				}),
+			null
+		)
+
+		return [...changes.values()]
+	}
+
+	// Moves the sheet at grid index `from` to `to`, the sheets between one place over: 3-D spans read the sheets now
+	// between their ends; what that changes returned.
+	moveSheet(from: number, to: number): RecalculatedCell[] {
+		return drain(this.movingSheet(from, to))
+	}
+
+	private *movingSheet(from: number, to: number): Generator<void, RecalculatedCell[]> {
+		const count = this.sheetIds.length
+
+		if (from === to || from < 0 || to < 0 || from >= count || to >= count) return []
+
+		const before = this.sheetNames
+		// Grid index before → after.
+		const order = before.map((_name, index) => index)
+
+		order.splice(to, 0, ...order.splice(from, 1))
+
+		const placed = new Array<number>(count)
+
+		order.forEach((was, index) => {
+			placed[was] = index
+		})
+
+		const ids = order.map(index => this.sheetIds[index] ?? -1)
+
+		this.renumberScopes(scope => placed[scope] ?? scope)
+		spliceAll(this.sheetIds, 0, count, ids)
+		this.sheetNames = order.map(index => before[index] ?? "")
+
+		if (this.spans.size === 0 && this.sheetReaders.size === 0) return []
+
+		const changes = yield* this.recordingSteps(
+			() =>
+				this.batched(() => {
+					this.respell(before)
+					this.resheet()
+				}),
+			null
+		)
+
+		return [...changes.values()]
+	}
+
+	// The defined names' scopes and the deletion records' sheets after the sheets' grid indices changed: `map` gives an
+	// index's new one, null for a sheet gone (its names and records go with it).
+	private renumberScopes(map: (index: number) => number | null): void {
+		const scoped = (named: EngineName): EngineName | null => {
+			if (named.scope === undefined) return named
+
+			const scope = map(named.scope)
+
+			return scope === null ? null : scope === named.scope ? named : { ...named, scope }
+		}
+		const keyOf = (named: EngineName): string => `${String(named.scope ?? -1)}|${named.name.toUpperCase()}`
+		const names = [...this.definedNames.values()]
+
+		this.definedNames.clear()
+
+		for (const named of names) {
+			const next = scoped(named)
+
+			if (next !== null) this.definedNames.set(keyOf(next), next)
+		}
+
+		for (let index = this.cutNames.length - 1; index >= 0; index--) {
+			const cut = this.cutNames[index]
+
+			if (cut === undefined) continue
+
+			const sheet = map(cut.sheet)
+
+			if (sheet === null) {
+				this.cutNames.splice(index, 1)
+
+				continue
+			}
+
+			const entries = new Map<string, CutName>()
+
+			for (const entry of cut.names.values()) {
+				const before = scoped(entry.before)
+
+				if (before !== null) entries.set(keyOf(before), { ...entry, before })
+			}
+
+			this.cutNames[index] = { ...cut, sheet, names: entries }
+		}
+	}
+
+	// The formulas that read the sheets' order or count (SHEET, SHEETS) calculated again, after sheets were inserted,
+	// removed or moved; those gone from the engine let go of. Run with evaluation suspended.
+	private resheet(): void {
+		const graph = this.engine.dependencyGraph.graph
+
+		for (const vertex of this.sheetReaders) {
+			if (graph.hasNode(vertex)) graph.markNodeAsDirty(vertex)
+			else this.sheetReaders.delete(vertex)
+		}
+
+		this.sheetReadersKept = this.sheetReaders.size
+	}
+
+	// The SHEET and SHEETS readers the engine no longer holds (their formula given again, cleared or deleted) let go of,
+	// with the result each still caches.
+	private pruneSheetReaders(): void {
+		const graph = this.engine.dependencyGraph.graph
+
+		for (const vertex of this.sheetReaders) {
+			if (!graph.hasNode(vertex)) this.sheetReaders.delete(vertex)
+		}
+
+		this.sheetReadersKept = this.sheetReaders.size
+	}
+
+	// The formulas with a 3-D reference given again where the sheets their spans take in changed from `before` (the
+	// grid's sheet names before a sheet was added, removed or moved). Run with evaluation suspended.
+	private respell(before: readonly string[]): void {
+		for (const [owner, cells] of this.spans) {
+			for (const [key, formula] of cells) {
+				const now = spanned(formula, this.sheetNames)
+
+				// One that no longer spans (an end gone): its caller gives the rewritten formula.
+				if (now === formula || now === spanned(formula, before)) continue
+
+				this.engine.setCellContents({ sheet: owner, row: cellKeyRow(key), col: cellKeyCol(key) }, now)
+			}
+		}
+	}
+
+	// The defined names given anew (added, or their expression changed: `named`) and taken away (`removed`, by name and
+	// grid scope), as a build would hold them: what reads them recalculated, and every INDIRECT, which may read one by
+	// its text; what that changes returned. Throws EngineStaleError, changing nothing, where the engine cannot hold a
+	// name as given (syntax it has no reading for, a whole column or row past what it reads): the caller builds it again.
+	setNames(
+		named: readonly EngineName[],
+		removed: readonly { readonly name: string; readonly scope: number | undefined }[] = []
+	): RecalculatedCell[] {
+		return drain(this.settingNames(named, removed))
+	}
+
+	private *settingNames(
+		named: readonly EngineName[],
+		removed: readonly { readonly name: string; readonly scope: number | undefined }[]
+	): Generator<void, RecalculatedCell[]> {
+		if (named.length === 0 && removed.length === 0) return []
+
+		const keyOf = (name: string, scope: number | undefined): string => `${String(scope ?? -1)}|${name.toUpperCase()}`
+		const scopeId = (scope: number | undefined): number | undefined => {
+			if (scope === undefined) return undefined
+
+			const id = this.sheetIds[scope]
+
+			if (id === undefined) throw new EngineStaleError()
+
+			return id
+		}
+		const extents = this.sheetExtents()
+
+		// Every name checked before any changes, so a refusal leaves the engine as it was.
+		for (const entry of named) {
+			const expression = `=${entry.expression}`
+			const scope = scopeId(entry.scope)
+			const known = this.engine.getNamedExpression(entry.name, scope) !== undefined
+
+			if (
+				readsPastRangeCells(entry.expression) ||
+				!this.engine.validateFormula(expression) ||
+				!(known
+					? this.engine.isItPossibleToChangeNamedExpression(entry.name, expression, scope)
+					: this.engine.isItPossibleToAddNamedExpression(entry.name, expression, scope)) ||
+				this.nameReadsPast(entry.expression, extents, entry.scope, extent => this.extentOf(extent))
+			)
+				throw new EngineStaleError()
+		}
+
+		for (const entry of removed) scopeId(entry.scope)
+
+		this.sheetsChanged = true
+
+		const changes = yield* this.recordingSteps(
+			() =>
+				this.batched(() => {
+					for (const entry of removed) {
+						const scope = scopeId(entry.scope)
+
+						this.definedNames.delete(keyOf(entry.name, entry.scope))
+
+						if (this.engine.getNamedExpression(entry.name, scope) !== undefined)
+							this.engine.removeNamedExpression(entry.name, scope)
+					}
+
+					for (const entry of named) {
+						const scope = scopeId(entry.scope)
+						const expression = `=${entry.expression}`
+
+						this.definedNames.set(keyOf(entry.name, entry.scope), entry)
+
+						if (this.engine.getNamedExpression(entry.name, scope) === undefined)
+							this.engine.addNamedExpression(entry.name, expression, scope)
+						else this.engine.changeNamedExpression(entry.name, expression, scope)
+					}
+				}),
+			null
+		)
+
+		return [...changes.values()]
 	}
 
 	// Renames a sheet: every INDIRECT is calculated again, and what that changes returned.
@@ -2681,13 +3563,12 @@ export class FormulaEngine {
 	// jump (a cell written far below the cells they cover; growing as data does is left alone): null when not, else the
 	// sheets (upper-case names) whose whole-column and whole-row references are held for it.
 	private outgrows(id: number, cells: readonly EngineCell[]): ReadonlySet<string> | null {
-		const name = (this.engine.getSheetName(id) ?? "").toUpperCase()
-		const reach = this.reaches.get(name)
-
-		if (reach === undefined) return null
-
 		const graph = this.engine.dependencyGraph
-		const { width, height } = this.engine.getSheetDimensions(id)
+		const group = this.whole.groupNames(graph, id)
+
+		if (![...group].some(name => this.reaches.has(name))) return null
+
+		const { width, height } = this.whole.extent(graph, id)
 		const ends = this.whole.ends(graph, id)
 		let rows = height
 		let cols = width
@@ -2706,8 +3587,11 @@ export class FormulaEngine {
 			if (reads.cols) coveredCols = Math.max(coveredCols, cell.col + 1)
 		}
 
-		if ((rows > height && reach.cols * rows > MAX_RANGE_CELLS) || (cols > width && reach.rows * cols > MAX_RANGE_CELLS))
-			return new Set()
+		if (rows > height || cols > width) {
+			const linked = this.whole.groupExtent(graph, id)
+
+			if (this.readsPast(group, Math.max(linked.height, rows), Math.max(linked.width, cols))) return new Set()
+		}
 
 		if (coveredRows <= 2 * ends.rows && coveredCols <= 2 * ends.cols) return null
 
@@ -2715,7 +3599,7 @@ export class FormulaEngine {
 
 		return (coveredRows > 2 * ends.rows && load.rows * coveredRows > MAX_SHEET_READS) ||
 			(coveredCols > 2 * ends.cols && load.cols * coveredCols > MAX_SHEET_READS)
-			? this.whole.groupNames(graph, id)
+			? group
 			: null
 	}
 
@@ -2760,6 +3644,31 @@ export class FormulaEngine {
 		const before = new Map<string, { address: SimpleCellAddress; value: unknown }>()
 		const holds: SimpleCellAddress[] = []
 
+		const hold = (
+			row: RawCellContent[],
+			col: number,
+			address: SimpleCellAddress,
+			own: boolean,
+			was: unknown,
+			reason: "sheet" | "range"
+		): void => {
+			const stored = own ? fallbacks.get(cellKey(address.row, col)) : rawValue(was)
+
+			row[col] = this.holding(new HeldResult(stored ?? unreadableShows(reason)))
+			holds.push(address)
+		}
+		// The formulas reading whole columns or rows, checked once every formula has linked the sheets it reads.
+		const wholeCells: {
+			row: RawCellContent[]
+			col: number
+			address: SimpleCellAddress
+			own: boolean
+			was: unknown
+			reads: WholeRead[]
+		}[] = []
+		const reads: WholeRead[] = []
+		const throughNames = this.named()
+
 		this.reaches.clear()
 
 		names.forEach((name, index) => {
@@ -2772,27 +3681,45 @@ export class FormulaEngine {
 					const address = { sheet: id, row: rowIndex, col }
 					const own = index === sheet && fallbacks.has(cellKey(rowIndex, col))
 					const was: unknown = own ? undefined : this.cellValue(old, address)
-					const reason = unreadable(value, extents, index, this.reach, heavy, this.link)
+
+					reads.length = 0
+
+					const reason = unreadable(value, extents, index, {
+						heavy,
+						link: this.link,
+						named: throughNames,
+						deferred: reads
+					})
 
 					before.set(changeKey(address), { address, value: was })
 
-					if (reason === null) return
-
-					const stored = own ? fallbacks.get(cellKey(rowIndex, col)) : rawValue(was)
-
-					row[col] = this.holding(new HeldResult(stored ?? unreadableShows(reason)))
-					holds.push(address)
+					if (reason !== null) hold(row, col, address, own, was, reason)
+					else if (reads.length > 0) wholeCells.push({ row, col, address, own, was, reads: [...reads] })
 				})
 			})
 		})
 
+		const extentOf = this.linkedExtents(extents)
+
+		for (const cell of wholeCells)
+			if (cell.reads.some(read => wholeReadsPast(read, extentOf))) hold(cell.row, cell.col, cell.address, cell.own, cell.was, "range")
+			else reachAll(cell.reads, this.reach)
+
 		const order = Object.keys(contents)
-		const named = old.getAllNamedExpressionsSerialized().map(entry => {
+		const named = old.getAllNamedExpressionsSerialized().flatMap(entry => {
 			const scope = entry.scope === undefined ? undefined : order.indexOf(old.getSheetName(entry.scope) ?? "")
+			const expression = serialized(entry.expression)
 
-			const { scope: _scope, ...global } = { ...entry, expression: serialized(entry.expression) }
+			// A name reading a whole column or row past what the engine can read now: left out, as a build leaves it.
+			if (
+				typeof expression === "string" &&
+				this.nameReadsPast(expression.replace(/^=/u, ""), extents, scope === undefined || scope < 0 ? undefined : scope, extentOf)
+			)
+				return []
 
-			return scope === undefined || scope < 0 ? global : { ...global, scope }
+			const { scope: _scope, ...global } = { ...entry, expression }
+
+			return [scope === undefined || scope < 0 ? global : { ...global, scope }]
 		})
 
 		// The circles the old engine had: what the build finds again is no new one; what it held for being on one is
@@ -2816,8 +3743,10 @@ export class FormulaEngine {
 		}
 
 		old.destroy()
-		// What INDIRECT read was the old engine's (its sheet ids); the build records it again.
+		// What INDIRECT read was the old engine's (its sheet ids); the build records it again, and the SHEET readers.
 		this.indirectReads.clear()
+		this.sheetReaders.clear()
+		this.sheetReadersKept = Infinity
 
 		// The new engine numbers the sheets in grid order: the dynamic arrays under their new ids before it calculates.
 		const spills = [...this.spills.values()]
@@ -2838,6 +3767,7 @@ export class FormulaEngine {
 		} finally {
 			this.inBuild = false
 			this.building = null
+			this.sheetReadersKept = this.sheetReaders.size
 		}
 
 		const ids = names.map(name => this.engine.getSheetId(name) ?? -1)
@@ -2926,12 +3856,15 @@ export class FormulaEngine {
 		// What set() would hold is not calculated here either: the engine reads a block's every address.
 		if (
 			(formula.includes(":") || formula.includes("!")) &&
-			unreadable(spanned(formula, this.sheetNames), this.sheetExtents(), sheet) !== null
+			unreadable(spanned(formula, this.sheetNames), this.sheetExtents(), sheet, {
+				named: this.named(),
+				extentOf: extent => this.extentOf(extent)
+			}) !== null
 		)
 			return false
 
 		try {
-			const { value, lifted } = this.run(() => trackLifts(() => this.engine.calculateFormula(formula, id)))
+			const { value, lifted } = this.unwritten(() => trackLifts(() => this.engine.calculateFormula(formula, id)))
 
 			return lifted || Array.isArray(value)
 		} catch {
@@ -2951,12 +3884,15 @@ export class FormulaEngine {
 		if (this.deferred !== null) return "busy"
 		if (
 			(formula.includes(":") || formula.includes("!")) &&
-			unreadable(spanned(formula, this.sheetNames), this.sheetExtents(), sheet) !== null
+			unreadable(spanned(formula, this.sheetNames), this.sheetExtents(), sheet, {
+				named: this.named(),
+				extentOf: extent => this.extentOf(extent)
+			}) !== null
 		)
 			return null
 
 		try {
-			const value = this.run(() => this.engine.calculateFormula(formula, id))
+			const value = this.unwritten(() => this.engine.calculateFormula(formula, id))
 			const rows = Array.isArray(value) ? value.length : 1
 			const cols = Array.isArray(value) ? (value[0]?.length ?? 0) : 1
 			const first: unknown = Array.isArray(value) ? value[0]?.[0] : value
@@ -2968,13 +3904,58 @@ export class FormulaEngine {
 		}
 	}
 
-	// The engine's sheets as far as it has seen them, by grid sheet index.
-	private sheetExtents(): SheetExtent[] {
-		return this.sheetIds.map(sheetId => {
-			const { width, height } = this.engine.getSheetDimensions(sheetId)
+	// A formula's values on a sheet (as givesArray takes it, its references read from A1), written to no cell, row by
+	// row: what conditional formats and data validations calculate with the workbook's functions (cf/engine.ts). "busy"
+	// and null as preview gives them.
+	calculate(sheet: number, formula: string): CalculatedValues | "busy" | null {
+		const id = this.sheetIds[sheet]
 
-			return { name: this.engine.getSheetName(sheetId) ?? "", height, width }
-		})
+		if (id === undefined) return null
+		if (this.deferred !== null) return "busy"
+		if (
+			(formula.includes(":") || formula.includes("!")) &&
+			unreadable(spanned(formula, this.sheetNames), this.sheetExtents(), sheet, {
+				named: this.named(),
+				extentOf: extent => this.extentOf(extent)
+			}) !== null
+		)
+			return null
+
+		let value: unknown
+
+		try {
+			value = this.unwritten(() => this.engine.calculateFormula(formula, id))
+		} catch {
+			return null
+		}
+
+		const rows: readonly unknown[][] = Array.isArray(value) ? (value as unknown[][]) : [[value]]
+		const cols = rows[0]?.length ?? 0
+		const values: CalculatedValue[] = []
+
+		for (const row of rows)
+			for (let col = 0; col < cols; col++) {
+				const held: unknown = row[col]
+				const shown = typeof held === "number" ? heldNumber(held) : held
+
+				values.push(shown instanceof DetailedCellError ? { error: String(exported(shown)) } : exported(shown))
+			}
+
+		return { rows: rows.length, cols, values }
+	}
+
+	// The engine's sheets as far as they hold anything, by grid sheet index.
+	private sheetExtents(): SheetExtent[] {
+		const graph = this.engine.dependencyGraph
+
+		return this.sheetIds.map(sheetId => ({ name: this.engine.getSheetName(sheetId) ?? "", ...this.whole.extent(graph, sheetId) }))
+	}
+
+	// A sheet's extent as its whole ranges read it now: the most of the sheets linked with it (wholeRanges.ts).
+	private extentOf(extent: SheetExtent): Extent {
+		const id = this.engine.getSheetId(extent.name)
+
+		return id === undefined ? extent : this.whole.groupExtent(this.engine.dependencyGraph, id)
 	}
 
 	// Whether a value is an error, and the cell it comes from where that is another one (the engine names the cell
@@ -3062,5 +4043,7 @@ export class FormulaEngine {
 
 	destroy(): void {
 		this.engine.destroy()
+		this.sheetReaders.clear()
+		this.sheetReadersKept = 0
 	}
 }

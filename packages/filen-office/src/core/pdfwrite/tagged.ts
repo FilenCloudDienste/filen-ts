@@ -1,5 +1,6 @@
 import { PdfWriteError } from "./errors"
-import { pdfName, type PdfDict, type PdfRef, type PdfValue } from "./objects"
+import { ByteWriter } from "./bytes"
+import { pdfName, PdfRaw, PdfRef, type PdfDict, type PdfValue } from "./objects"
 
 // The logical structure of a tagged PDF (ISO 32000-1 §14.7-14.8; ISO 14289-1 for PDF/UA): a tree of
 // structure elements in reading order whose leaves are marked-content sequences (MCIDs on a page) and
@@ -83,40 +84,74 @@ export interface PdfStructOptions {
 	readonly bbox?: readonly [number, number, number, number]
 }
 
-// A kid of an element: another element (its index, >= 0), marked content on a page (-1 - (page * MCID_SPAN +
-// mcid)), or an annotation. Numbers, not objects: a tagged spreadsheet holds a structure element per cell.
-type Kid = number | { readonly kind: "objr"; readonly page: number; readonly ref: PdfRef }
-
+// The tree lives in typed arrays, not an object per element: a tagged spreadsheet holds a structure element per
+// cell. A kid of an element is a number in a list linked through `kidNext`: another element (its index, >= 0 and
+// below OBJR_BASE), marked content on a page (-1 - (page * MCID_SPAN + mcid)), or an annotation (OBJR_BASE + its
+// index in `objrs`).
 const MCID_SPAN = 2 ** 24
+const OBJR_BASE = 2 ** 40
 
 function mcrKid(page: number, mcid: number): number {
 	return -1 - (page * MCID_SPAN + mcid)
 }
 
-const NO_OPTIONS: PdfStructOptions = Object.freeze({})
-
-interface Node {
-	readonly type: string
-	readonly parent: number
-	readonly options: PdfStructOptions
-	kids: Kid[]
-	page: number
-	closed: boolean
+function mcrPage(kid: number): number {
+	return Math.floor((-1 - kid) / MCID_SPAN)
 }
 
+const NO_OPTIONS: PdfStructOptions = Object.freeze({})
+
+// Number tree nodes (the parent tree, ISO 32000-1 §7.9.7) hold at most this many keys or kids each.
+export const PARENT_TREE_FANOUT = 64
+
+// Grown by doubling; the new tail is zero (callers set every slot they hand out).
+function grow<T extends { readonly length: number; set(source: ArrayLike<number>): void }>(
+	array: T,
+	needed: number,
+	make: (length: number) => T
+): T {
+	if (needed <= array.length) return array
+
+	const next = make(Math.max(needed, array.length * 2))
+
+	next.set(array)
+
+	return next
+}
+
+const int32 = (length: number): Int32Array<ArrayBuffer> => new Int32Array(length)
+const float64 = (length: number): Float64Array<ArrayBuffer> => new Float64Array(length)
+
 export class StructTree {
-	private readonly nodes: Node[] = []
-	private readonly stack: number[] = []
+	private count = 1
+	private types = new Uint16Array(64)
+	private parents = new Int32Array(64)
+	// The page an element's own content starts on (-1: none yet).
+	private pages = new Int32Array(64)
+	private firstKids = new Int32Array(64)
+	private lastKids = new Int32Array(64)
+	private closed = new Uint8Array(64)
+	// Only elements opened with options.
+	private readonly options = new Map<number, PdfStructOptions>()
+	private readonly typeNames: string[] = ["Document"]
+	private readonly typeIds = new Map<string, number>([["Document", 0]])
+	private kidValues = new Float64Array(64)
+	private kidNext = new Int32Array(64)
+	private kidCount = 0
+	private readonly objrs: { readonly page: number; readonly ref: PdfRef }[] = []
+	private readonly stack: number[] = [0]
 	private readonly roles = new Map<string, string>()
-	// Per page index: its parent tree key, and the element of each MCID.
+	// Per page index: the element of each MCID.
+	private readonly pageMcids = new Map<number, { nodes: Int32Array; length: number }>()
 	private readonly pageKeys = new Map<number, number>()
-	private readonly pageMcids = new Map<number, number[]>()
-	private readonly annotationKeys: { key: number; node: number }[] = []
-	private nextKey = 0
+	// Per parent tree key, in order: the page whose MCIDs it maps (>= 0), or -1 - the element of an annotation.
+	private readonly keys: number[] = []
 
 	constructor() {
-		this.nodes.push({ type: "Document", parent: -1, options: {}, kids: [], page: -1, closed: false })
-		this.stack.push(0)
+		this.parents[0] = -1
+		this.pages[0] = -1
+		this.firstKids[0] = -1
+		this.lastKids[0] = -1
 	}
 
 	get root(): number {
@@ -127,8 +162,43 @@ export class StructTree {
 		return this.stack[this.stack.length - 1] ?? 0
 	}
 
+	// Elements, the Document root included.
+	get size(): number {
+		return this.count
+	}
+
 	typeOf(node: number): string {
-		return this.nodes[node]?.type ?? "Span"
+		return node >= 0 && node < this.count ? (this.typeNames[this.types[node] ?? 0] ?? "Span") : "Span"
+	}
+
+	private typeId(type: string): number {
+		let id = this.typeIds.get(type)
+
+		if (id === undefined) {
+			if (this.typeNames.length > 0xffff) throw new PdfWriteError("state", "Too many structure types")
+
+			id = this.typeNames.length
+			this.typeNames.push(type)
+			this.typeIds.set(type, id)
+		}
+
+		return id
+	}
+
+	private addKid(node: number, value: number): void {
+		const kid = this.kidCount++
+
+		this.kidValues = grow(this.kidValues, kid + 1, float64)
+		this.kidNext = grow(this.kidNext, kid + 1, int32)
+		this.kidValues[kid] = value
+		this.kidNext[kid] = -1
+
+		const last = this.lastKids[node] ?? -1
+
+		if (last === -1) this.firstKids[node] = kid
+		else this.kidNext[last] = kid
+
+		this.lastKids[node] = kid
 	}
 
 	open(type: string, options: PdfStructOptions = NO_OPTIONS): number {
@@ -147,10 +217,31 @@ export class StructTree {
 		}
 
 		const parent = this.current
-		const id = this.nodes.length
+		const id = this.count
+		const typeIndex = this.typeId(type)
 
-		this.nodes.push({ type, parent, options, kids: [], page: -1, closed: false })
-		this.nodes[parent]?.kids.push(id)
+		if (id + 1 > this.types.length) {
+			const needed = id + 1
+
+			this.types = grow(this.types, needed, length => new Uint16Array(length))
+			this.parents = grow(this.parents, needed, int32)
+			this.pages = grow(this.pages, needed, int32)
+			this.firstKids = grow(this.firstKids, needed, int32)
+			this.lastKids = grow(this.lastKids, needed, int32)
+			this.closed = grow(this.closed, needed, length => new Uint8Array(length))
+		}
+
+		this.types[id] = typeIndex
+		this.parents[id] = parent
+		this.pages[id] = -1
+		this.firstKids[id] = -1
+		this.lastKids[id] = -1
+		this.closed[id] = 0
+
+		if (options !== NO_OPTIONS) this.options.set(id, options)
+
+		this.count++
+		this.addKid(parent, id)
 		this.stack.push(id)
 
 		return id
@@ -161,37 +252,33 @@ export class StructTree {
 			throw new PdfWriteError("unbalanced", "Structure elements must close in the order they opened")
 
 		this.stack.pop()
-
-		const entry = this.nodes[node]
-
-		if (entry !== undefined) {
-			entry.closed = true
-			// Kids arrays grow in steps; a closed element keeps exactly its own.
-			entry.kids = entry.kids.slice()
-		}
+		this.closed[node] = 1
 	}
 
 	// A new MCID on `page` for content of `node`.
 	mark(node: number, page: number): number {
-		const entry = this.nodes[node]
-
-		if (entry === undefined || entry.closed)
+		if (!(node >= 0 && node < this.count) || this.closed[node] === 1)
 			throw new PdfWriteError("state", "Marked content for a closed or unknown structure element")
 
 		let mcids = this.pageMcids.get(page)
 
 		if (mcids === undefined) {
-			mcids = []
+			mcids = { nodes: new Int32Array(64), length: 0 }
 			this.pageMcids.set(page, mcids)
-			this.pageKeys.set(page, this.nextKey++)
+			this.pageKeys.set(page, this.keys.length)
+			this.keys.push(page)
 		}
 
 		const mcid = mcids.length
 
-		mcids.push(node)
-		entry.kids.push(mcrKid(page, mcid))
+		if (mcid >= MCID_SPAN) throw new PdfWriteError("state", "Too much marked content on one page")
 
-		if (entry.page === -1) entry.page = page
+		mcids.nodes = grow(mcids.nodes, mcid + 1, int32)
+		mcids.nodes[mcid] = node
+		mcids.length++
+		this.addKid(node, mcrKid(page, mcid))
+
+		if (this.pages[node] === -1) this.pages[node] = page
 
 		return mcid
 	}
@@ -202,17 +289,16 @@ export class StructTree {
 
 	// The /StructParent key of an annotation on `page` belonging to `node`.
 	annotation(node: number, page: number, ref: PdfRef): number {
-		const entry = this.nodes[node]
+		if (!(node >= 0 && node < this.count)) throw new PdfWriteError("state", "Annotation for an unknown structure element")
 
-		if (entry === undefined) throw new PdfWriteError("state", "Annotation for an unknown structure element")
+		this.addKid(node, OBJR_BASE + this.objrs.length)
+		this.objrs.push({ page, ref })
 
-		entry.kids.push({ kind: "objr", page, ref })
+		if (this.pages[node] === -1) this.pages[node] = page
 
-		if (entry.page === -1) entry.page = page
+		const key = this.keys.length
 
-		const key = this.nextKey++
-
-		this.annotationKeys.push({ key, node })
+		this.keys.push(-1 - node)
 
 		return key
 	}
@@ -229,45 +315,57 @@ export class StructTree {
 		if (this.stack.length !== 1) throw new PdfWriteError("unbalanced", "Structure elements left open")
 
 		const rootRef = allocate()
-		const refs = this.nodes.map(() => allocate())
-		// Pages of descendants, for elements whose own content starts deeper.
-		const firstPage = (node: number): number => {
-			const entry = this.nodes[node]
+		const count = this.count
+		// Object numbers, not PdfRef objects, until each is written; all allocated before the first pause, which
+		// allocates object streams of its own.
+		const ids = new Int32Array(count)
 
-			if (entry === undefined) return -1
-			if (entry.page !== -1) return entry.page
+		for (let index = 0; index < count; index++) ids[index] = allocate().id
 
-			for (const kid of entry.kids) {
-				const page = typeof kid !== "number" ? kid.page : kid >= 0 ? firstPage(kid) : Math.floor((-1 - kid) / MCID_SPAN)
+		const refOf = (node: number): PdfRef => new PdfRef(ids[node] ?? 0)
+		const kidValues = this.kidValues
+		const kidNext = this.kidNext
+		// The page an element starts on: its own content's, else that of its first kid with one. Kids are opened
+		// after their parent, so a pass from the last element back sees every kid's first.
+		const first = new Int32Array(count)
 
-				if (page !== -1) return page
+		for (let node = count - 1; node >= 0; node--) {
+			let page = this.pages[node] ?? -1
+
+			for (let kid = this.firstKids[node] ?? -1; page === -1 && kid !== -1; kid = kidNext[kid] ?? -1) {
+				const value = kidValues[kid] ?? 0
+
+				page = value >= OBJR_BASE ? (this.objrs[value - OBJR_BASE]?.page ?? -1) : value >= 0 ? (first[value] ?? -1) : mcrPage(value)
 			}
 
-			return -1
+			first[node] = page
 		}
 
-		for (let index = 0; index < this.nodes.length; index++) {
-			const node = this.nodes[index]
-			const ref = refs[index]
-
-			if (node === undefined || ref === undefined) continue
+		for (let index = 0; index < count; index++) {
 			if (index % 256 === 255) await pause()
 
-			const page = firstPage(index)
+			const page = first[index] ?? -1
 			const pageRef = page === -1 ? undefined : pages[page]
-			const kids: PdfValue[] = node.kids.map(kid => {
-				if (typeof kid === "number") {
-					if (kid >= 0) return refs[kid] ?? null
+			const kids: PdfValue[] = []
 
-					const kidPage = Math.floor((-1 - kid) / MCID_SPAN)
-					const mcid = (-1 - kid) % MCID_SPAN
+			for (let kid = this.firstKids[index] ?? -1; kid !== -1; kid = kidNext[kid] ?? -1) {
+				const value = kidValues[kid] ?? 0
 
-					return kidPage === page ? mcid : { Type: pdfName("MCR"), Pg: pages[kidPage] ?? null, MCID: mcid }
+				if (value >= OBJR_BASE) {
+					const objr = this.objrs[value - OBJR_BASE]
+
+					if (objr !== undefined) kids.push({ Type: pdfName("OBJR"), Pg: pages[objr.page] ?? null, Obj: objr.ref })
+				} else if (value >= 0) {
+					kids.push(refOf(value))
+				} else {
+					const kidPage = mcrPage(value)
+					const mcid = (-1 - value) % MCID_SPAN
+
+					kids.push(kidPage === page ? mcid : { Type: pdfName("MCR"), Pg: pages[kidPage] ?? null, MCID: mcid })
 				}
+			}
 
-				return { Type: pdfName("OBJR"), Pg: pages[kid.page] ?? null, Obj: kid.ref }
-			})
-			const o = node.options
+			const o = this.options.get(index) ?? NO_OPTIONS
 			const attributes: PdfDict[] = []
 
 			if (o.scope !== undefined || o.rowSpan !== undefined || o.colSpan !== undefined) {
@@ -286,10 +384,10 @@ export class StructTree {
 				attributes.push({ O: pdfName("Layout"), BBox: [x0 * 0.75, height - y1 * 0.75, x1 * 0.75, height - y0 * 0.75] })
 			}
 
-			object(ref, {
+			object(refOf(index), {
 				Type: pdfName("StructElem"),
-				S: pdfName(node.type),
-				P: index === 0 ? rootRef : (refs[node.parent] ?? rootRef),
+				S: pdfName(this.typeOf(index)),
+				P: index === 0 ? rootRef : refOf(this.parents[index] ?? 0),
 				Pg: pageRef,
 				K: kids.length === 1 ? kids[0] : kids,
 				Alt: o.alt,
@@ -301,37 +399,104 @@ export class StructTree {
 			})
 		}
 
-		const nums: PdfValue[] = []
-		const entries: { key: number; value: PdfValue }[] = []
-
-		for (const [page, mcids] of this.pageMcids) {
-			const key = this.pageKeys.get(page)
-
-			if (key !== undefined) entries.push({ key, value: mcids.map(node => refs[node] ?? null) })
-		}
-
-		for (const { key, node } of this.annotationKeys) entries.push({ key, value: refs[node] ?? null })
-
-		entries.sort((a, b) => a.key - b.key)
-
-		for (const entry of entries) nums.push(entry.key, entry.value)
-
-		const parentTree = allocate()
-
-		object(parentTree, { Nums: nums })
-
+		const parentTree = await this.writeParentTree(allocate, object, pause, ids)
 		const roleMap: Record<string, PdfValue> = {}
 
 		for (const [type, role] of this.roles) roleMap[type] = pdfName(role)
 
 		object(rootRef, {
 			Type: pdfName("StructTreeRoot"),
-			K: refs[0] ?? null,
+			K: refOf(0),
 			ParentTree: parentTree,
-			ParentTreeNextKey: this.nextKey,
+			ParentTreeNextKey: this.keys.length,
 			RoleMap: this.roles.size === 0 ? undefined : roleMap
 		})
 
 		return rootRef
+	}
+
+	// The parent tree (§14.7.4.4) as a number tree: one /Nums object for a few keys, else leaves of at most
+	// PARENT_TREE_FANOUT keys under balanced /Kids levels, so no single object holds every page. A page's MCID array
+	// is written as raw syntax, without a PdfRef per element.
+	private async writeParentTree(
+		allocate: () => PdfRef,
+		object: (ref: PdfRef, value: PdfValue) => void,
+		pause: () => Promise<void>,
+		ids: Int32Array
+	): Promise<PdfRef> {
+		const keys = this.keys
+		const out = new ByteWriter()
+		const nums = (from: number, to: number): PdfRaw => {
+			out.reset()
+			out.byte(0x5b)
+
+			for (let key = from; key < to; key++) {
+				const entry = keys[key] ?? -1
+
+				if (key > from) out.space()
+
+				out.int(key).space()
+
+				if (entry < 0) {
+					out.int(ids[-1 - entry] ?? 0).ascii(" 0 R")
+					continue
+				}
+
+				const mcids = this.pageMcids.get(entry)
+
+				out.byte(0x5b)
+
+				for (let mcid = 0; mcid < (mcids?.length ?? 0); mcid++) {
+					if (mcid > 0) out.space()
+
+					out.int(ids[mcids?.nodes[mcid] ?? 0] ?? 0).ascii(" 0 R")
+				}
+
+				out.byte(0x5d)
+			}
+
+			out.byte(0x5d)
+
+			// Serialized at once by `object`, so a view of the reused buffer is enough.
+			return new PdfRaw(out.view())
+		}
+		const root = allocate()
+
+		if (keys.length <= PARENT_TREE_FANOUT) {
+			object(root, { Nums: nums(0, keys.length) })
+
+			return root
+		}
+
+		let level: { readonly ref: PdfRef; readonly low: number; readonly high: number }[] = []
+
+		for (let from = 0; from < keys.length; from += PARENT_TREE_FANOUT) {
+			const to = Math.min(keys.length, from + PARENT_TREE_FANOUT)
+			const ref = allocate()
+
+			object(ref, { Limits: [from, to - 1], Nums: nums(from, to) })
+			level.push({ ref, low: from, high: to - 1 })
+			await pause()
+		}
+
+		while (level.length > PARENT_TREE_FANOUT) {
+			const next: typeof level = []
+
+			for (let from = 0; from < level.length; from += PARENT_TREE_FANOUT) {
+				const group = level.slice(from, from + PARENT_TREE_FANOUT)
+				const low = group[0]?.low ?? 0
+				const high = group[group.length - 1]?.high ?? 0
+				const ref = allocate()
+
+				object(ref, { Limits: [low, high], Kids: group.map(kid => kid.ref) })
+				next.push({ ref, low, high })
+			}
+
+			level = next
+		}
+
+		object(root, { Kids: level.map(kid => kid.ref) })
+
+		return root
 	}
 }

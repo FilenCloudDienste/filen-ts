@@ -147,27 +147,86 @@ export function deflateBound(size: number): number {
 	return size + 5 * Math.ceil(size / 16_383) + 1024
 }
 
+// The most compressed bytes any real encoder's deflate stream of `size` bytes can take: every literal under a 15-bit
+// code (the longest RFC 1951 allows; fixed codes take at most 9 bits) is 15/8 of the size, and the rest leaves room for
+// block headers and flush markers. Unlike deflateBound it holds without a stored-block fallback (old .NET
+// DeflateStream grows incompressible media by up to 12.5%), and it still bounds the empty blocks a reader can be fed
+// linearly in the declared size.
+export function deflateCeiling(size: number): number {
+	return 2 * size + 64 * Math.ceil(size / 16_383) + 1024
+}
+
 function corrupt(what: string): ZipError {
 	return new ZipError("corrupt", `Damaged deflate data: ${what}`)
 }
 
-// A canonical Huffman decoding table (RFC 1951 §3.2.2) for lengths[from, from + count): indexed by the next `bits`
-// input bits (least significant first), each entry symbol << 4 | code length (0: no code). Returns `bits`.
-function buildTable(lengths: Uint8Array, from: number, count: number, table: Uint16Array): number {
-	const counts = new Uint16Array(16)
+// A decoding table's first level: indexed by the next (up to) ROOT_BITS input bits, it holds every code that short and
+// a link to a second-level table for the longer ones (zlib's layout). Building one costs O(2^ROOT_BITS + symbols)
+// whatever the code lengths, so a run of block headers that inflate to nothing costs time linear in its input; a
+// single-level table of 15-bit codes cost 2^15 per header.
+const ROOT_BITS = 9
+// An entry: symbol << 5 | code length (1-15), or a link: offset << 5 | LINK | the second level's index bits. 0: no code.
+const LINK = 16
+// The most entries a table of `count` symbols takes: the root, then its second levels, at most
+// count + 3 * 2^(15 - ROOT_BITS). Canonical codes take the code space from 0 up in order of length (RFC 1951 §3.2.2),
+// and the over-subscription check keeps them inside it, so the root entries with a second level are, in code order,
+// all full but the last, and their longest codes never get shorter. A full second level holding one code length has
+// one entry per code: at most `count` together. Any other one is the last (at most 2^(15 - ROOT_BITS) entries) or
+// holds two lengths, so its longest code is longer than every earlier one's: one per longest length up to 15, at most
+// 2^(16 - ROOT_BITS) entries together.
+const SECOND_LEVELS = 3 << (15 - ROOT_BITS)
+const LITERAL_TABLE = (1 << ROOT_BITS) + 288 + SECOND_LEVELS
+const DISTANCE_TABLE = (1 << ROOT_BITS) + 32 + SECOND_LEVELS
+
+// Scratch for buildTable and dynamicHeader, which run to completion without yielding (one is in use at a time).
+const COUNTS = new Uint16Array(16)
+const NEXT = new Uint16Array(16)
+// The symbols with a code, and their codes bit-reversed.
+const SYMBOLS = new Uint16Array(320)
+const CODES = new Uint16Array(320)
+// Per root entry with longer codes under it: the second level's index bits; and those root entries, in order.
+const SUB_BITS = new Uint8Array(1 << ROOT_BITS)
+const PREFIXES = new Uint16Array(1 << ROOT_BITS)
+const CODE_LENGTHS = new Uint8Array(19)
+const CODE_LENGTH_TABLE = new Uint32Array(1 << 7)
+// Bytes bit-reversed.
+const REVERSED = (() => {
+	const table = new Uint8Array(256)
+
+	for (let k = 0; k < 256; k++) {
+		let value = 0
+
+		for (let bit = 0; bit < 8; bit++) value |= ((k >>> bit) & 1) << (7 - bit)
+
+		table[k] = value
+	}
+
+	return table
+})()
+
+// A canonical Huffman decoding table (RFC 1951 §3.2.2) for lengths[from, from + count), in the two-level layout
+// above, indexed by input bits least significant first. Returns the root's index bits. Past the root's fill it only
+// visits the symbols that have a code and the second levels they need.
+function buildTable(lengths: Uint8Array, from: number, count: number, table: Uint32Array): number {
+	const counts = COUNTS
+	const next = NEXT
+	const symbols = SYMBOLS
+	let present = 0
 	let max = 0
+
+	counts.fill(0)
 
 	for (let k = 0; k < count; k++) {
 		const length = lengths[from + k] as number
 
+		if (length === 0) continue
+
 		counts[length] = (counts[length] as number) + 1
+		symbols[present++] = k
 
 		if (length > max) max = length
 	}
 
-	counts[0] = 0
-
-	const next = new Uint16Array(16)
 	let code = 0
 	let left = 1
 
@@ -180,28 +239,66 @@ function buildTable(lengths: Uint8Array, from: number, count: number, table: Uin
 		next[length] = code
 	}
 
-	const bits = Math.max(1, max)
-	const size = 1 << bits
+	const bits = Math.min(Math.max(1, max), ROOT_BITS)
+	const rootSize = 1 << bits
+	const rootMask = rootSize - 1
+	const codes = CODES
+	const subBits = SUB_BITS
+	const prefixes = PREFIXES
+	let subtables = 0
 
-	table.fill(0, 0, size)
+	table.fill(0, 0, rootSize)
 
-	for (let symbol = 0; symbol < count; symbol++) {
-		const length = lengths[from + symbol] as number
-
-		if (length === 0) continue
-
+	for (let k = 0; k < present; k++) {
+		const length = lengths[from + (symbols[k] as number)] as number
 		const assigned = next[length] as number
 
 		next[length] = assigned + 1
 
 		// The code's bits reversed: the stream sends Huffman codes most significant bit first.
-		let reversed = 0
+		const reversed = (((REVERSED[assigned & 255] as number) << 8) | (REVERSED[assigned >>> 8] as number)) >>> (16 - length)
 
-		for (let k = 0; k < length; k++) reversed |= ((assigned >>> k) & 1) << (length - 1 - k)
+		codes[k] = reversed
 
-		const entry = (symbol << 4) | length
+		if (length > bits) {
+			const prefix = reversed & rootMask
+			const sub = subBits[prefix] as number
 
-		for (let at = reversed; at < size; at += 1 << length) table[at] = entry
+			if (sub === 0) prefixes[subtables++] = prefix
+			if (length - bits > sub) subBits[prefix] = length - bits
+		}
+	}
+
+	// Second levels, each sized for the longest code under its root entry: together within the bound on LITERAL_TABLE.
+	let used = rootSize
+
+	for (let k = 0; k < subtables; k++) {
+		const prefix = prefixes[k] as number
+		const sub = subBits[prefix] as number
+
+		subBits[prefix] = 0
+		table[prefix] = (used << 5) | LINK | sub
+		table.fill(0, used, used + (1 << sub))
+		used += 1 << sub
+	}
+
+	for (let k = 0; k < present; k++) {
+		const symbol = symbols[k] as number
+		const length = lengths[from + symbol] as number
+		const reversed = codes[k] as number
+		const entry = (symbol << 5) | length
+
+		if (length <= bits) {
+			for (let at = reversed; at < rootSize; at += 1 << length) table[at] = entry
+
+			continue
+		}
+
+		const link = table[reversed & rootMask] as number
+		const base = link >>> 5
+		const size = 1 << (link & 15)
+
+		for (let at = reversed >>> bits; at < size; at += 1 << (length - bits)) table[base + at] = entry
 	}
 
 	return bits
@@ -230,8 +327,8 @@ class Inflater {
 	private stored = 0
 	private lengths: Uint8Array | undefined
 	private literals = 0
-	private readonly literalTable = new Uint16Array(1 << 15)
-	private readonly distanceTable = new Uint16Array(1 << 15)
+	private readonly literalTable = new Uint32Array(LITERAL_TABLE)
+	private readonly distanceTable = new Uint32Array(DISTANCE_TABLE)
 	private literalBits = 0
 	private distanceBits = 0
 	// The tables hold the fixed code (built once per decoder however many fixed blocks follow).
@@ -351,11 +448,14 @@ class Inflater {
 
 		if (literals > 286 || distances > 30) throw corrupt("too many codes")
 
-		const codeLengths = new Uint8Array(19)
+		const codeLengths = CODE_LENGTHS
+
+		codeLengths.fill(0)
 
 		for (let k = 0; k < codes; k++) codeLengths[CODE_LENGTH_ORDER[k] as number] = this.bits(3)
 
-		const table = new Uint16Array(1 << 7)
+		// Code length codes are at most 7 bits: the table is one level.
+		const table = CODE_LENGTH_TABLE
 		const bits = buildTable(codeLengths, 0, 19, table)
 		const mask = (1 << bits) - 1
 		const total = literals + distances
@@ -373,7 +473,7 @@ class Inflater {
 
 			this.pos = pos + length
 
-			const symbol = entry >>> 4
+			const symbol = entry >>> 5
 
 			if (symbol < 16) {
 				lengths[k++] = symbol
@@ -492,8 +592,10 @@ class Inflater {
 			const buf = this.buf
 			const literalTable = this.literalTable
 			const distanceTable = this.distanceTable
-			const literalMask = (1 << this.literalBits) - 1
-			const distanceMask = (1 << this.distanceBits) - 1
+			const literalBits = this.literalBits
+			const distanceBits = this.distanceBits
+			const literalMask = (1 << literalBits) - 1
+			const distanceMask = (1 << distanceBits) - 1
 			// Input bits that may be consumed before stopping for more (the last symbol may take 48 bits).
 			const limit = end ? (this.valid + PAD - 9) * 8 : (this.valid - 9) * 8
 			const outStart = this.o
@@ -508,14 +610,18 @@ class Inflater {
 				const symbolStart = pos
 				let at = pos >>> 3
 				let word = ((buf[at] as number) | ((buf[at + 1] as number) << 8) | ((buf[at + 2] as number) << 16)) >>> (pos & 7)
-				const entry = literalTable[word & literalMask] as number
+				let entry = literalTable[word & literalMask] as number
+
+				if ((entry & LINK) !== 0)
+					entry = literalTable[(entry >>> 5) + ((word >>> literalBits) & ((1 << (entry & 15)) - 1))] as number
+
 				const length = entry & 15
 
 				if (length === 0) throw corrupt("an unknown literal/length code")
 
 				pos += length
 
-				const symbol = entry >>> 4
+				const symbol = entry >>> 5
 
 				if (symbol < 256) {
 					if (o >= stopAt) {
@@ -561,14 +667,20 @@ class Inflater {
 				at = pos >>> 3
 				word = ((buf[at] as number) | ((buf[at + 1] as number) << 8) | ((buf[at + 2] as number) << 16)) >>> (pos & 7)
 
-				const distanceEntry = distanceTable[word & distanceMask] as number
+				let distanceEntry = distanceTable[word & distanceMask] as number
+
+				if ((distanceEntry & LINK) !== 0)
+					distanceEntry = distanceTable[
+						(distanceEntry >>> 5) + ((word >>> distanceBits) & ((1 << (distanceEntry & 15)) - 1))
+					] as number
+
 				const distanceLength = distanceEntry & 15
 
 				if (distanceLength === 0) throw corrupt("an unknown distance code")
 
 				pos += distanceLength
 
-				const code = distanceEntry >>> 4
+				const code = distanceEntry >>> 5
 
 				if (code > 29) throw corrupt("an invalid distance code")
 

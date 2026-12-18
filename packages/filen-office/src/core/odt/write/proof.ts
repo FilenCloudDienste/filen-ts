@@ -8,11 +8,11 @@ import { RtfAborted, turn, type RtfJob } from "../../rtf/turns"
 import { assertWellFormed, assertWellFormedSliced, decodeUtf8, encodeUtf8, parseXml, type Slicing, type XmlDocument } from "../../xml/index"
 import { translateOdt } from "../translate"
 import { OdtWriteRefusal } from "./emit"
-import { Meaning } from "./meaning"
+import { blankStory, Meaning } from "./meaning"
 import { runMeaning, translateRun, type SpanFrame } from "./span"
 import type { OdtSource } from "./source"
 import { BODY_PART, OdtPlan, type Segment } from "./plan"
-import { bodyOf, EditedDocument, equalBytes, relationshipsOf, RELS_PART, type WriteResult } from "./edited"
+import { bodyOf, EditedDocument, equalBytes, relationshipsOf, RELS_PART, settingsOf, type WriteResult } from "./edited"
 import { META, savedMeta, THUMBNAIL, withoutThumbnail } from "./package"
 
 // The proof of a save: the written file translated again and compared with what the edit made.
@@ -43,7 +43,15 @@ async function meaningOf(
 
 	if (body === undefined) return { blocks: [], sections: [] }
 
+	const settingsXml = parts("word/settings.xml")
+	const settings = settingsXml === undefined ? undefined : settingsOf(settingsXml)
 	const stories = new Map<string, string>()
+	const blanks = new Map<string, boolean>()
+	const storyDocument = (id: string): XmlDocument | undefined => {
+		const relationship = rels.get(id)
+
+		return relationship === undefined ? undefined : parts(`word/${relationship.target}`)
+	}
 	const target = (id: string): string => {
 		const relationship = rels.get(id)
 
@@ -62,23 +70,37 @@ async function meaningOf(
 		comments: parts("word/comments.xml"),
 		target,
 		compact: digestOf,
+		...(settings === undefined ? {} : { evenAndOdd: settings.evenAndOdd, notes: settings.notes }),
 		story: id => {
 			const known = stories.get(id)
 
 			if (known !== undefined) return known
 
-			const relationship = rels.get(id)
-			const name = relationship === undefined ? undefined : `word/${relationship.target}`
-			const document = name === undefined ? undefined : parts(name)
+			const document = storyDocument(id)
 			const text = document === undefined ? "?" : digestOf(meaning.story(document, document.documentElement()).join("\u0002"))
 
 			stories.set(id, text)
 
 			return text
+		},
+		blank: id => {
+			const known = blanks.get(id)
+
+			if (known !== undefined) return known
+
+			const document = storyDocument(id)
+			const blank = document !== undefined && blankStory(document)
+
+			blanks.set(id, blank)
+
+			return blank
 		}
 	})
 
-	return meaning.bodyIn(body, bodyOf(body), job === undefined ? undefined : async () => (job.due() ? turn(job) : undefined))
+	const read = await meaning.bodyIn(body, bodyOf(body), job === undefined ? undefined : async () => (job.due() ? turn(job) : undefined))
+
+	// Mirror margins are the whole document's: read with its sections.
+	return settings?.mirror === true ? { blocks: read.blocks, sections: [...read.sections, "mirrorMargins"] } : read
 }
 
 // What the edit means (verify's expectation); the same from one write to the next.

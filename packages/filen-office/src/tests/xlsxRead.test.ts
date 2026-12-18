@@ -654,6 +654,15 @@ describe("xlsx reader: workbook", () => {
 		})
 
 		expect([macros.variant, macros.macros]).toEqual(["xlsm", true])
+
+		// Excel 4.0 macro sheets alone are macros too (Excel keeps them only in a macro-enabled workbook).
+		const xlm = await open({ sheets: [{}, { type: "xlMacrosheet", xml: `<xm:macrosheet xmlns:xm="${SML}"/>` }] })
+
+		expect([xlm.variant, xlm.macros, xlm.sheets[1]?.kind]).toEqual(["xlsm", true, "macrosheet"])
+
+		const plain = await open({ sheets: [{}] })
+
+		expect([plain.variant, plain.macros]).toEqual(["xlsx", false])
 	})
 
 	it("reads Strict workbooks", async () => {

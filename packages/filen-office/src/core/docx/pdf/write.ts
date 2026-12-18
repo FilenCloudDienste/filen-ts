@@ -102,6 +102,28 @@ export async function writeDocxPdf(doc: DocxPdfDocument, options: DocxPdfOptions
 	}
 }
 
+const NO_PARTS: readonly string[] = []
+
+// By page: the pictures of doc.mediaPages read before it is painted and let go after (undefined: none to read).
+function mediaPlan(doc: DocxPdfDocument): { reads: string[][]; releases: string[][] } | undefined {
+	const pages = doc.mediaPages
+
+	if (pages === undefined || pages.size === 0 || doc.readMedia === undefined) return undefined
+
+	const reads: string[][] = []
+	const releases: string[][] = []
+
+	for (const [part, [first, last]] of pages) {
+		const read = (reads[first] ??= [])
+		const release = (releases[last] ??= [])
+
+		read.push(part)
+		release.push(part)
+	}
+
+	return { reads, releases }
+}
+
 async function write(doc: DocxPdfDocument, options: DocxPdfOptions): Promise<DocxPdfResult> {
 	const sources = doc.faces.map(faceSource)
 	const fonts = new PdfFontSet({
@@ -140,6 +162,9 @@ async function write(doc: DocxPdfDocument, options: DocxPdfOptions): Promise<Doc
 			...(style.language === undefined ? {} : { language: style.language })
 		}))
 		const refused = new Map<DocxPdfRefusal, number>()
+		// The pictures held: those given, and those read for the page being painted and until their last page.
+		const held = new Map(doc.media)
+		const plan = mediaPlan(doc)
 		const context: PagePaintContext = {
 			writer,
 			fonts,
@@ -151,7 +176,7 @@ async function write(doc: DocxPdfDocument, options: DocxPdfOptions): Promise<Doc
 						doc.lang ?? options.lang
 					)
 				: [],
-			media: doc.media,
+			media: held,
 			seen: new Set(),
 			heading: 0,
 			refused,
@@ -169,12 +194,21 @@ async function write(doc: DocxPdfDocument, options: DocxPdfOptions): Promise<Doc
 
 			if (data === undefined) continue
 
+			for (const part of plan?.reads[index] ?? NO_PARTS) {
+				const bytes = held.has(part) ? undefined : await doc.readMedia?.(part)
+
+				if (options.signal?.aborted === true) throw abortError(options.signal)
+				if (bytes !== undefined && bytes !== null) held.set(part, bytes)
+			}
+
 			const page = writer.beginPage(data.width, data.height)
 			const painter = new DocxPagePainter(context, page, data)
 
 			await painter.paint()
 			painter.closeAll()
 			await writer.endPage(page)
+
+			for (const part of plan?.releases[index] ?? NO_PARTS) held.delete(part)
 			options.onProgress?.(index + 1, total)
 		}
 

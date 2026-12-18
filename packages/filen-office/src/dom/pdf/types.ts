@@ -63,7 +63,7 @@ export interface PdfPage<S = unknown> {
 	// The page's structure tree (a tagged PDF's), null without one. pdf.js's documents only.
 	getStructTree?(): Promise<unknown>
 	getTextContent(params?: { readonly includeMarkedContent?: boolean }): Promise<PdfTextContent>
-	getAnnotations(params: { intent: "display" | "print" }): Promise<unknown[]>
+	getAnnotations(params: { intent: "display" | "print" | "any" }): Promise<unknown[]>
 	cleanup(): unknown
 }
 

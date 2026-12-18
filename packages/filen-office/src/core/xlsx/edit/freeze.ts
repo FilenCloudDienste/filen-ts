@@ -7,34 +7,49 @@ import { setSheetView } from "./structure-view"
 // Frozen panes (ECMA-376 Part 1 §18.3.1.66 pane, state "frozen"): the rows above and the columns left of the
 // scrolling pane stay in view. Written into the sheet's first view: xSplit and ySplit count the frozen columns and
 // rows from the view's first cell (MS-OI29500 §2.1.640 d), the pane's topLeftCell is the scrolling pane's first
-// cell, and the active pane is the one that scrolls. The rows and columns frozen here start at the sheet's first, so
-// a frozen axis starts the view there too.
+// cell, and the active pane is the one that scrolls. As in Excel and Calc, the frozen rows (columns) need not start at
+// the sheet's first: a view scrolled down freezes from the first row it shows, and the view then starts there.
 
 // "view.freeze" is declared with the text sessions' own handler (core/sheet/text.ts), which keeps it in the
 // session alone.
 
+export interface FreezeRequest {
+	// How many rows and columns are frozen (0 and 0 unfreeze).
+	readonly rows: number
+	readonly cols: number
+	// The first frozen row and column (by default the sheet's first): where the view starts on a frozen axis.
+	readonly firstRow?: number
+	readonly firstCol?: number
+	// The scrolling pane's first cell (by default the first after the frozen ones).
+	readonly topRow?: number
+	readonly leftCol?: number
+}
+
 export function freezePanes(
 	document: XlsxDocument,
 	sheet: SheetId,
-	rows: number,
-	cols: number,
-	topRow: number | undefined,
-	leftCol: number | undefined,
+	request: FreezeRequest,
 	changes: { layout(sheet: SheetId): void }
 ): SheetHandled {
 	const model = document.model(sheet)
-	const top = topRow ?? rows
-	const left = leftCol ?? cols
+	const { rows, cols } = request
+	// An axis with nothing frozen keeps where the view starts.
+	const firstRow = rows > 0 ? (request.firstRow ?? 0) : 0
+	const firstCol = cols > 0 ? (request.firstCol ?? 0) : 0
+	const top = request.topRow ?? firstRow + rows
+	const left = request.leftCol ?? firstCol + cols
 
 	if (model === null || document.entry(sheet)?.kind !== "worksheet") return { refused: { reason: "unsupported", detail: "sheet" } }
 	if (
-		![rows, cols, top, left].every(Number.isInteger) ||
+		![rows, cols, firstRow, firstCol, top, left].every(Number.isInteger) ||
 		rows < 0 ||
 		cols < 0 ||
-		rows >= SHEET_MAX_ROWS ||
-		cols >= SHEET_MAX_COLS ||
-		top < rows ||
-		left < cols ||
+		firstRow < 0 ||
+		firstCol < 0 ||
+		firstRow + rows >= SHEET_MAX_ROWS ||
+		firstCol + cols >= SHEET_MAX_COLS ||
+		top < firstRow + rows ||
+		left < firstCol + cols ||
 		top >= SHEET_MAX_ROWS ||
 		left >= SHEET_MAX_COLS
 	)
@@ -43,8 +58,8 @@ export function freezePanes(
 	const before = model.view
 	const frozen = rows === 0 && cols === 0 ? null : { rows, cols, topLeftRow: top, topLeftCol: left }
 	const current = before.frozen
-	const viewTop = rows > 0 ? 0 : before.topRow
-	const viewLeft = cols > 0 ? 0 : before.leftCol
+	const viewTop = rows > 0 ? firstRow : before.topRow
+	const viewLeft = cols > 0 ? firstCol : before.leftCol
 
 	if (
 		viewTop === before.topRow &&
@@ -83,8 +98,7 @@ export const freezeFeature = defineSheetFeature<XlsxDocument>({
 	commands: {
 		"view.freeze": {
 			info: { write: true },
-			run: (context, command) =>
-				freezePanes(context.doc, command.sheet, command.rows, command.cols, command.topRow, command.leftCol, context.changes)
+			run: (context, command) => freezePanes(context.doc, command.sheet, command, context.changes)
 		}
 	}
 })

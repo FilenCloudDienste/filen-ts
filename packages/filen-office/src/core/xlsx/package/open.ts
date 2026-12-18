@@ -221,13 +221,6 @@ async function open(source: ByteSource, options: XlsxOpenOptions): Promise<XlsxO
 
 	if (isAborted(signal)) return failure("aborted", "Opening was aborted")
 
-	const macros = workbookRelationships.all.some(relationship => relationshipKind(relationship.type) === "vbaProject")
-
-	variant ??= "xlsx"
-
-	if (macros && variant === "xlsx") variant = "xlsm"
-	if (macros && variant === "xltx") variant = "xltm"
-
 	// A sheet's part is its own and a sheet part: one another sheet already has, or a part of another kind
 	// (the workbook, styles, shared strings, theme), would take the sheet's edits and lose them on save. Such a
 	// sheet is left without a part: it does not load, which leaves the workbook view-only.
@@ -258,6 +251,17 @@ async function open(source: ByteSource, options: XlsxOpenOptions): Promise<XlsxO
 			model: null
 		}
 	})
+	// Macros: a VBA project, or an Excel 4.0 (XLM) macro sheet, which Excel too keeps only in a macro-enabled
+	// workbook and blocks with its macro settings.
+	const macros =
+		workbookRelationships.all.some(relationship => relationshipKind(relationship.type) === "vbaProject") ||
+		sheets.some(sheet => sheet.kind === "macrosheet")
+
+	variant ??= "xlsx"
+
+	if (macros && variant === "xlsx") variant = "xlsm"
+	if (macros && variant === "xltx") variant = "xltm"
+
 	const definedNames: XlsxDefinedName[] = facts.names.map(record =>
 		sourcedName(
 			record,

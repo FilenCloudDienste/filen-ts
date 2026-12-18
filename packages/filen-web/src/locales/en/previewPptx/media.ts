@@ -23,6 +23,8 @@ export const previewPptxMedia = {
 	previewPptxMediaReading: "Adding {{name}}…",
 	/** Presentation editor — error toast: the chosen file is not a video or audio file */
 	previewPptxMediaNotMedia: "This file isn't a video or audio file.",
+	/** Presentation editor — error toast: a file dropped on the slide is not a picture, video or audio file */
+	previewPptxDropUnsupported: "Only pictures, videos and audio files can be added to a slide.",
 	/** Presentation editor — error toast: the chosen media file is over the size limit (4 GB) */
 	previewPptxMediaTooLarge: "Media files can be at most 4 GB.",
 	/** Presentation editor — error toast: the media file could not be read or inserted */

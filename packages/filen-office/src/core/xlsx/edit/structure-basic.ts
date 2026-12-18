@@ -213,10 +213,15 @@ export async function moveAxis(
 	await turn(clock)
 	forward()
 
-	// Whether the deletion cut a name of one cell: undone, the engine is built again from the workbook as it was.
-	const cutCellName =
-		cellNames.size > 0 &&
-		document.workbook.definedNames.some(name => cellNames.has(nameKey(name)) && absoluteCell(name.formula) === null)
+	// The names of one cell the deletion cut (upper case): undone, the formulas reading them are given again, the
+	// engine having left them #REF! where it spelled the cell.
+	const cutCellNames = new Set(
+		cellNames.size === 0
+			? []
+			: document.workbook.definedNames
+					.filter(name => cellNames.has(nameKey(name)) && absoluteCell(name.formula) === null)
+					.map(name => name.name.toUpperCase())
+	)
 	const inherited = type === "insert" ? await inheritFormat(document, sheet, model, axis, at, count, post, clock) : null
 
 	await document.loadTables()
@@ -244,13 +249,7 @@ export async function moveAxis(
 
 			if (clock !== undefined && live !== null) await clock.pause()
 
-			if (live !== null && cutCellName) {
-				// The cells, the names and the results shown are back: the engine is built from them, each formula reading
-				// the name of one cell reading that cell again.
-				document.dropEngine()
-
-				if (document.hasFormulas && document.allReady) document.buildEngine(sink)
-			} else if (live !== null) {
+			if (live !== null) {
 				await document.guardedSliced(() =>
 					// The edit's undo, so told: a deletion's puts back the defined names it cut.
 					type === "insert"
@@ -278,6 +277,11 @@ export async function moveAxis(
 								: cells
 						)
 					}
+
+					// The cells, the names and the results shown are back: each formula reading a cut name of one cell
+					// reads that cell again (nameCellsMoved spelled it so).
+					for (const [formulaSheet, cells] of document.cellsNaming(document.namesReading(cutCellNames)))
+						engineSet(document, formulaSheet, cells)
 				}
 			}
 
@@ -581,13 +585,10 @@ export async function addSheet(
 
 		if (activeAfter !== activeBefore) workbook.changes.workbookSection("bookViews")
 
-		const engine = document.engine
-
-		if (engine !== null) {
+		// Into the live engine where the workbook's order has it (3-D spans across it read it).
+		if (document.engine !== null) {
 			const clock = clockOf()
-			const results = await document.guardedSliced(() => engine.addSheetSliced(entry.name, clock))
-
-			if (document.engine === engine) document.engineSheets.push(id)
+			const results = (await document.insertEngineSheet(id, clock)) ?? []
 
 			if (logged) await document.restoreLogSliced(log, "after", clock)
 			else {
@@ -614,19 +615,11 @@ export async function addSheet(
 			workbook.activeTab = activeBefore
 			workbook.changes.removeRelationship(workbook.workbookPart, relationship.id)
 
-			const engine = document.engine
-
 			const clock = clockOf()
 
-			if (engine !== null && document.engineSheets.at(-1) === id) {
-				await document.guardedSliced(() => engine.removeLastSheetSliced(clock))
-				document.engineSheets.pop()
-			} else if (engine !== null && document.engineIndex(id) >= 0) {
-				// An engine built since the sheet was added holds it in the workbook's order, not last: it cannot take the
-				// sheet out, and the next edit builds one without it.
-				document.dropEngine()
-			}
-
+			// Out of the live engine in place, wherever it holds it (one built since the sheet was added too); what that
+			// recalculates is the log's to give back.
+			await document.removeEngineSheet(id, clock)
 			await document.restoreLogSliced(log, "before", clock)
 			reportLogged(log, sink, "content")
 			sink.sheets()

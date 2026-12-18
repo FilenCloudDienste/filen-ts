@@ -96,6 +96,8 @@ export interface FixtureLayout {
 export interface FixtureOptions {
 	readonly slides: readonly FixtureSlide[]
 	readonly layouts?: readonly FixtureLayout[]
+	// Layouts written after `layouts` (numbered on from them) that the master's sldLayoutIdLst does not list.
+	readonly unlistedLayouts?: readonly FixtureLayout[]
 	// Markup inside p:presentation after p:notesSz (defaultTextStyle, custShowLst, extLst, modifyVerifier).
 	readonly presentation?: string
 	readonly presentationAttributes?: string
@@ -205,7 +207,9 @@ export function buildPptx(options: FixtureOptions): Uint8Array {
 		presentationRels.push(["rId3", "notesMaster", "notesMasters/notesMaster1.xml"])
 	}
 
-	layouts.forEach((layout, index) => {
+	const allLayouts = [...layouts, ...(options.unlistedLayouts ?? [])]
+
+	allLayouts.forEach((layout, index) => {
 		const n = index + 1
 		const part = `ppt/slideLayouts/slideLayout${n}.xml`
 

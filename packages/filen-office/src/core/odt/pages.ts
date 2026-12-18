@@ -8,7 +8,7 @@ import {
 	type OdfStyleSheet
 } from "../odf/index"
 import { blockXml, MarkupFlow, paragraph, type Block, type Flow } from "./flow"
-import { NUMBER_FORMATS } from "./lists"
+import { NUMBER_FORMATS } from "./numberFormats"
 import { border, layoutRtl } from "./props"
 import type { Translator } from "./translator"
 import type { OdtOrigin } from "./types"
@@ -131,13 +131,30 @@ export class Pages {
 	// Each section's master page and page layout, in the order their sectPr come.
 	readonly sections: { readonly master: string; readonly layout: string | undefined; readonly start: string }[] = []
 	readonly evenAndOdd: boolean
+	// Pages mirror their margins (style:page-usage "mirrored"): w:mirrorMargins. `mirrorMixed`: only
+	// some page styles do, which WordprocessingML (all pages or none) cannot hold.
+	readonly mirror: boolean
+	readonly mirrorMixed: boolean
 	private nextPart = 1
 
 	constructor(translator: Translator) {
 		this.translator = translator
-		this.evenAndOdd = [...translator.sheet.masterPages.values()].some(master =>
+
+		const sheet = translator.sheet
+		const masters = [...sheet.masterPages.values()]
+
+		this.evenAndOdd = masters.some(master =>
 			master.regions.some(region => region.display && (region.kind === "header-left" || region.kind === "footer-left"))
 		)
+
+		const usages = new Set(
+			masters.length === 0
+				? [sheet.defaultPageLayout?.usage ?? "all"]
+				: masters.map(master => masterLayout(sheet, master)?.usage ?? "all")
+		)
+
+		this.mirror = usages.has("mirrored")
+		this.mirrorMixed = this.mirror && usages.size > 1
 	}
 
 	// The master page the next block is on when nothing but it is set (no columns open); undefined otherwise.

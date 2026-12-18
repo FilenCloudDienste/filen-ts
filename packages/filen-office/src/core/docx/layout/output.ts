@@ -286,6 +286,38 @@ function remap(map: Int32Array, base: number, from: number, to: number): [number
 
 const NO_MARKS = new Float32Array(0)
 
+// The arrays of an evicted page, shared by all of them (nothing writes a finished page's arrays).
+let EMPTY_OUTPUT: OutputView | undefined
+
+function emptyOutput(): OutputView {
+	EMPTY_OUTPUT ??= {
+		text: new TextLayout().compact(),
+		graphicCount: 0,
+		graphicFloats: new Float32Array(0),
+		graphicInts: new Int32Array(0),
+		objectCount: 0,
+		objectFloats: new Float32Array(0),
+		objectInts: new Int32Array(0),
+		sourceCount: 0,
+		sourceInts: new Int32Array(0),
+		sourceTexts: [],
+		sourceParts: new Int32Array(0),
+		sourceOwners: new Int32Array(0),
+		sourceMarks: NO_MARKS,
+		marked: false,
+		sourceMapPool: new Int32Array(0),
+		sourceMapRanges: new Int32Array(0),
+		clipCount: 0,
+		clipFloats: new Float32Array(0),
+		clipInts: new Int32Array(0),
+		turnCount: 0,
+		turnFloats: new Float32Array(0),
+		turnInts: new Int32Array(0)
+	}
+
+	return EMPTY_OUTPUT
+}
+
 // Moves the edges source `source` records (sourceMarks) by dx.
 function shiftMarks(marks: Float32Array, source: number, dx: number): void {
 	const at = source * SOURCE_MARK_FLOATS
@@ -1105,6 +1137,11 @@ export class PageDisplayList implements OutputView {
 	readonly bodyLast: number
 	// Footnotes referenced on the page (by story), wherever they are placed.
 	readonly footnotes: readonly number[]
+	// False for an evicted page (see evicted()): what it shows is gone, laid out again on demand.
+	readonly resident: boolean
+	// Stands for what the page shows as one layout of it gave it: shared by its moved copies, its evicted stand-in
+	// and the same page laid out again from that stand-in; new whenever the page is laid out otherwise.
+	readonly content: object
 
 	constructor(
 		output: OutputView,
@@ -1119,9 +1156,13 @@ export class PageDisplayList implements OutputView {
 			bodyLast: number
 			footnotes?: readonly number[]
 		},
-		// Share the arrays of a finished page instead of copying them.
-		shared = false
+		// Share the arrays of a finished page (or of an evicted one's few) instead of copying them.
+		shared = false,
+		resident = true,
+		content?: object
 	) {
+		this.resident = shared && output instanceof PageDisplayList ? output.resident && resident : resident
+		this.content = content ?? (shared && output instanceof PageDisplayList ? output.content : {})
 		this.index = info.index
 		this.number = info.number
 		this.numberText = info.numberText
@@ -1131,7 +1172,7 @@ export class PageDisplayList implements OutputView {
 		this.bodyFirst = info.bodyFirst
 		this.bodyLast = info.bodyLast
 		this.footnotes = info.footnotes ?? NO_FOOTNOTES
-		if (output instanceof PageDisplayList && shared) {
+		if (shared) {
 			this.text = output.text
 			this.graphicCount = output.graphicCount
 			this.graphicFloats = output.graphicFloats
@@ -1199,6 +1240,80 @@ export class PageDisplayList implements OutputView {
 			this.clipInts.byteLength +
 			this.turnFloats.byteLength +
 			this.turnInts.byteLength
+		)
+	}
+
+	// The page without what it shows: its place, number, size and which paragraphs of which parts it holds (sources,
+	// without their text), all an index of the pages reads. Nothing else is kept; the page is laid out again to be read.
+	evicted(): PageDisplayList {
+		if (!this.resident) return this
+
+		// The other per-source arrays are left empty: nothing reads them of an evicted page.
+		const output: OutputView = {
+			...emptyOutput(),
+			sourceCount: this.sourceCount,
+			sourceInts: this.sourceInts,
+			sourceParts: this.sourceParts
+		}
+
+		return new PageDisplayList(
+			output,
+			{
+				index: this.index,
+				number: this.number,
+				numberText: this.numberText,
+				section: this.section,
+				width: this.width,
+				height: this.height,
+				bodyFirst: this.bodyFirst,
+				bodyLast: this.bodyLast,
+				footnotes: this.footnotes
+			},
+			true,
+			false,
+			this.content
+		)
+	}
+
+	// This evicted page under a new content token: it is to be laid out otherwise than the layout it stood for gave.
+	relaid(): PageDisplayList {
+		return new PageDisplayList(
+			this,
+			{
+				index: this.index,
+				number: this.number,
+				numberText: this.numberText,
+				section: this.section,
+				width: this.width,
+				height: this.height,
+				bodyFirst: this.bodyFirst,
+				bodyLast: this.bodyLast,
+				footnotes: this.footnotes
+			},
+			true,
+			false,
+			{}
+		)
+	}
+
+	// This page (laid out again for an evicted `stub`, showing what it showed) as the page `stub` stands for.
+	restoring(stub: PageDisplayList): PageDisplayList {
+		return new PageDisplayList(
+			this,
+			{
+				index: stub.index,
+				number: this.number,
+				numberText: this.numberText,
+				section: this.section,
+				width: this.width,
+				height: this.height,
+				bodyFirst: this.bodyFirst,
+				bodyLast: this.bodyLast,
+				footnotes: this.footnotes
+			},
+			true,
+			true,
+			stub.content
 		)
 	}
 

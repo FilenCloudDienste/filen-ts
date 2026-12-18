@@ -172,8 +172,9 @@ export async function editedLayout(bytes: Uint8Array): Promise<EditedLayout> {
 
 // Every page's lines (geometry, flags, text) and fragments (geometry, text range, the style's font and
 // size): two layouts of the same text agree whatever parts and items their sources came from.
+// Pages an editor evicted are read as they show (laid out again).
 export function pageDigest(layout: DocumentLayout): string[] {
-	return layout.pages.map(page => digestPage(layout, page))
+	return Array.from(layout.shownPages(), page => digestPage(layout, page))
 }
 
 function round(value: number | undefined): number {

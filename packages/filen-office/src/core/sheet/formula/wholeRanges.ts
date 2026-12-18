@@ -1,8 +1,9 @@
 import { EmptyValue, HyperFormula, SimpleRangeValue } from "hyperformula"
 import { MAX_COLUMNS, MAX_ROWS } from "../model/model"
+import { MAX_RANGE_CELLS } from "../refs/formulaRefs"
+import { providedSheet } from "./providedCells"
 import { compareLookup, lookupValue, sameClass, type Lookup } from "./functions/values"
 import type { PluginScalar } from "./functions/plugin"
-import { blockReach } from "./sparseRanges"
 
 // Whole-column (A:A) and whole-row (1:1) references, as far as the engine reads them. HyperFormula ends one at the
 // sheet's height (or width), so a single cell written in the grid's last row makes every whole-column reference of
@@ -11,7 +12,13 @@ import { blockReach } from "./sparseRanges"
 // them and for the sheets a formula pairs with it, so paired ranges keep one size (SUMIFS(A:A,B:B,…),
 // SUMIFS(One!B:B,Two!A:A,…)). Past that end every covered column is empty, so what a reference sums, counts or finds
 // is unchanged; what reads Excel's full 1,048,576 rows (ROWS, blank counts, the last match) adds the empty rest
-// itself (functions/plugin.ts wholeTail).
+// itself (functions/plugin.ts wholeTail). Only cells holding something count: the empty cells the engine keeps for
+// what finite ranges read (and a sparse block's far corner, sparseRanges.ts) are read as empty wherever the end is.
+//
+// Across, a whole range keeps its columns (rows) unless reading them to that end would take more than
+// MAX_RANGE_CELLS cells (A:XFD, 1:1048576): then it reads them only as far as the last filled column (row) of its
+// sheets, every one past that empty in every row it reads, and its cells read are at most wholeReadCells. The
+// formula engine holds a formula that would read more (formulaEngine.ts unreadable).
 
 type Graph = HyperFormula["dependencyGraph"]
 
@@ -34,9 +41,17 @@ interface Axis {
 	end: number
 }
 
+// One past the last filled row (height) and column (width).
+export interface Extent {
+	readonly height: number
+	readonly width: number
+}
+
 interface SheetState {
 	columns: Axis
 	rows: Axis
+	// The sheet's filled cells' extent; null until read.
+	extent: Extent | null
 }
 
 function covers(spans: readonly [number, number][], first: number, last: number): boolean {
@@ -66,6 +81,14 @@ interface Storage {
 	getHeight(): number
 }
 
+// The engine's empty-cell vertex class's prototype (not exported), found from a throwaway engine.
+let emptyPrototype: object | null = null
+
+// Whether a vertex of the engine's cell storage holds something: a value, a formula or an array's cell.
+function filled(vertex: unknown): boolean {
+	return typeof vertex === "object" && vertex !== null && Object.getPrototypeOf(vertex) !== emptyPrototype
+}
+
 function lastRowIn(storage: Storage, spans: readonly [number, number][]): number {
 	if (spans.length === 0) return 0
 
@@ -79,7 +102,7 @@ function lastRowIn(storage: Storage, spans: readonly [number, number][]): number
 
 				if (!(rows instanceof Map)) continue
 
-				for (const row of rows.keys() as Iterable<number>) if (row > last) last = row
+				for (const [row, vertex] of rows as Map<number, unknown>) if (row > last && filled(vertex)) last = row
 			}
 		}
 
@@ -94,7 +117,7 @@ function lastRowIn(storage: Storage, spans: readonly [number, number][]): number
 		if (!Array.isArray(line)) continue
 
 		for (const [first, end] of spans) {
-			for (let col = first; col <= Math.min(end, line.length - 1); col++) if (line[col] !== undefined) return row + 1
+			for (let col = first; col <= Math.min(end, line.length - 1); col++) if (filled(line[col])) return row + 1
 		}
 	}
 
@@ -111,8 +134,19 @@ function lastColumnIn(storage: Storage, spans: readonly [number, number][]): num
 		for (const [col, rows] of mapping as Map<number, unknown>) {
 			if (col <= last || !(rows instanceof Map)) continue
 
+			const column = rows as Map<number, unknown>
+
 			for (const [first, end] of spans) {
-				for (let row = first; row <= end && col > last; row++) if (rows.has(row)) last = col
+				if (column.size <= end - first + 1) {
+					for (const [row, vertex] of column) {
+						if (row >= first && row <= end && filled(vertex)) {
+							last = col
+							break
+						}
+					}
+				} else for (let row = first; row <= end && col > last; row++) if (filled(column.get(row))) last = col
+
+				if (col === last) break
 			}
 		}
 
@@ -128,7 +162,7 @@ function lastColumnIn(storage: Storage, spans: readonly [number, number][]): num
 			if (!Array.isArray(line)) continue
 
 			for (let col = line.length - 1; col > last; col--) {
-				if (line[col] !== undefined) {
+				if (filled(line[col])) {
 					last = col
 					break
 				}
@@ -139,6 +173,57 @@ function lastColumnIn(storage: Storage, spans: readonly [number, number][]): num
 	return last + 1
 }
 
+// One past the last filled row and column of a sheet's cells.
+function filledExtent(storage: Storage): Extent {
+	const mapping = storage.mapping
+	let height = 0
+	let width = 0
+
+	if (mapping instanceof Map) {
+		for (const [col, rows] of mapping as Map<number, unknown>) {
+			if (!(rows instanceof Map)) continue
+
+			for (const [row, vertex] of rows as Map<number, unknown>) {
+				if (!filled(vertex)) continue
+
+				height = Math.max(height, row + 1)
+				width = Math.max(width, col + 1)
+			}
+		}
+
+		return { height, width }
+	}
+
+	if (!Array.isArray(mapping)) return { height: storage.getHeight(), width: MAX_COLUMNS }
+
+	mapping.forEach((line: unknown, row) => {
+		if (!Array.isArray(line)) return
+
+		for (let col = line.length - 1; col >= width; col--) {
+			if (filled(line[col])) {
+				width = col + 1
+				break
+			}
+		}
+
+		if (line.some(filled)) height = row + 1
+	})
+
+	return { height, width }
+}
+
+// The most cells a whole-column (`columns`) or whole-row range of `span` columns (rows) reads where its sheets'
+// filled cells end at `height` and `width` (its sheet's, or the most of the sheets whose whole ranges end with it):
+// down (across) one past the last filled row (column), across (down) its every column (row) unless that reads more
+// than MAX_RANGE_CELLS, else as far as the last filled one.
+export function wholeReadCells(columns: boolean, span: number, height: number, width: number): number {
+	const along = columns ? Math.min(MAX_ROWS, height + 1) : Math.min(MAX_COLUMNS, width + 1)
+
+	if (span * along <= MAX_RANGE_CELLS) return span * along
+
+	return along * Math.min(span, Math.max(1, columns ? width : height))
+}
+
 // One engine's whole-range ends, by engine sheet id.
 export class WholeRanges {
 	private graph: Graph | null = null
@@ -146,6 +231,12 @@ export class WholeRanges {
 	// Each sheet's group's end (one past its last covered cell), by engine sheet id, as read last; cleared on a change.
 	private readonly columnEnds = new Map<number, number>()
 	private readonly rowEnds = new Map<number, number>()
+	// Each sheet's group's filled extent (the most of its sheets'), by engine sheet id, as read last; cleared on a change.
+	private readonly extents = new Map<number, Extent>()
+	// Counts every change of what the ends read: the last across computed (read for every address of the range the
+	// engine walks) is kept while it stands.
+	private version = 0
+	private last: { range: WholeRange; version: number; across: number } | null = null
 	// Sheets whose whole columns (rows) one formula pairs (SUMIFS(One!B:B,Two!A:A,…)), by upper-case name: a union of
 	// them, by each one's parent. Their ranges end in one place, so the pairs keep one size.
 	private readonly links = new Map<string, string>()
@@ -153,6 +244,8 @@ export class WholeRanges {
 	private changed(): void {
 		this.columnEnds.clear()
 		this.rowEnds.clear()
+		this.extents.clear()
+		this.version++
 	}
 
 	private use(graph: Graph): void {
@@ -168,7 +261,7 @@ export class WholeRanges {
 		let state = this.sheets.get(sheet)
 
 		if (state === undefined) {
-			state = { columns: { spans: [], end: -1 }, rows: { spans: [], end: -1 } }
+			state = { columns: { spans: [], end: -1 }, rows: { spans: [], end: -1 }, extent: null }
 			this.sheets.set(sheet, state)
 			this.seed(graph, sheet, state)
 		}
@@ -204,6 +297,11 @@ export class WholeRanges {
 		for (let parent = this.links.get(at); parent !== undefined && parent !== at; parent = this.links.get(at)) at = parent
 
 		return at
+	}
+
+	// Whether two sheets (by name, any case) have their whole ranges end together.
+	linked(one: string, other: string): boolean {
+		return this.root(one.toUpperCase()) === this.root(other.toUpperCase())
 	}
 
 	// Sheets (by name, any case) that one formula reads whole columns or rows of together.
@@ -256,19 +354,81 @@ export class WholeRanges {
 
 		if (axis.end < 0) {
 			const storage = this.storage(graph, sheet)
+			const held = providedSheet(graph.addressMapping, sheet)
 
-			// A block joined to its stored cells alone (sparseRanges.ts) counts as stored in every cell, as the engine's
-			// own join stores an empty cell at each.
 			axis.end =
 				storage === null || axis.spans.length === 0
 					? 0
-					: Math.max(
-							columns ? lastRowIn(storage, axis.spans) : lastColumnIn(storage, axis.spans),
-							blockReach(graph, sheet, axis.spans, columns)
-						)
+					: columns
+						? Math.max(lastRowIn(storage, axis.spans), held?.lastRowIn(axis.spans) ?? 0)
+						: Math.max(lastColumnIn(storage, axis.spans), held?.lastColumnIn(axis.spans) ?? 0)
 		}
 
 		return axis.end
+	}
+
+	// One past the sheet's last filled row and column.
+	extent(graph: Graph, sheet: number): Extent {
+		const state = this.state(graph, sheet)
+
+		if (state.extent === null) {
+			const storage = this.storage(graph, sheet)
+			const held = providedSheet(graph.addressMapping, sheet)?.filledExtent()
+			const extent = storage === null ? { height: 0, width: 0 } : filledExtent(storage)
+
+			state.extent =
+				held === undefined ? extent : { height: Math.max(extent.height, held.height), width: Math.max(extent.width, held.width) }
+		}
+
+		return state.extent
+	}
+
+	// The most of the extents of the sheets whose whole ranges end with this sheet's.
+	groupExtent(graph: Graph, sheet: number): Extent {
+		this.use(graph)
+
+		const known = this.extents.get(sheet)
+
+		if (known !== undefined) return known
+
+		let height = 0
+		let width = 0
+
+		for (const member of this.group(graph, sheet)) {
+			const extent = this.extent(graph, member)
+
+			height = Math.max(height, extent.height)
+			width = Math.max(width, extent.width)
+		}
+
+		const extent = { height, width }
+
+		this.extents.set(sheet, extent)
+
+		return extent
+	}
+
+	// How many columns of a whole-column range (rows of a whole-row one) the engine reads: wholeReadCells.
+	across(graph: Graph, range: WholeRange, columns: boolean): number {
+		this.use(graph)
+
+		const last = this.last
+
+		if (last !== null && last.range === range && last.version === this.version) return last.across
+
+		const span = columns ? range.end.col - range.start.col + 1 : range.end.row - range.start.row + 1
+		const along = columns ? this.height(graph, range) : this.width(graph, range)
+		let across = span
+
+		if (span * along > MAX_RANGE_CELLS) {
+			const extent = this.groupExtent(graph, range.sheet)
+
+			across = Math.min(span, Math.max(1, columns ? extent.width : extent.height))
+		}
+
+		this.last = { range, version: this.version, across }
+
+		return across
 	}
 
 	// One past the last covered cell of the sheet's group, along whole columns (`columns`) or whole rows.
@@ -360,14 +520,24 @@ export class WholeRanges {
 
 		if (state === undefined) return
 
+		const extent = state.extent
+
+		if (extent !== null && (row >= extent.height || col >= extent.width)) {
+			state.extent = { height: Math.max(extent.height, row + 1), width: Math.max(extent.width, col + 1) }
+			this.extents.clear()
+			this.version++
+		}
+
 		if (state.columns.end >= 0 && row >= state.columns.end && covers(state.columns.spans, col, col)) {
 			state.columns.end = row + 1
 			this.columnEnds.clear()
+			this.version++
 		}
 
 		if (state.rows.end >= 0 && col >= state.rows.end && covers(state.rows.spans, row, row)) {
 			state.rows.end = col + 1
 			this.rowEnds.clear()
+			this.version++
 		}
 	}
 
@@ -389,7 +559,7 @@ export class WholeRanges {
 	}
 }
 
-interface SearchRange extends WholeRange {
+export interface SearchRange extends WholeRange {
 	isFinite(): boolean
 	effectiveEndRow(graph: unknown): number
 	effectiveEndColumn(graph: unknown): number
@@ -401,8 +571,11 @@ interface SearchValues {
 	valuesFromTopLeftCorner(): unknown[]
 }
 
+// The dependency graph as a search reads it.
+export type SearchGraph = GraphInternals & { getScalarValue(address: Address & { readonly sheet: number }): unknown }
+
 interface SearchInternals {
-	readonly dependencyGraph: GraphInternals & { getScalarValue(address: Address & { readonly sheet: number }): unknown }
+	readonly dependencyGraph: SearchGraph
 }
 
 type BasicFind = (
@@ -421,7 +594,7 @@ interface SearchPrototype {
 
 // A whole range's stored cells as the values a search reads, in the order it reads them (row by row), each with its
 // position in the range's values; null where the range is not whole or fills most of what it spans.
-function storedValues(graph: SearchInternals["dependencyGraph"], range: SearchRange): { values: unknown[]; at: number[] } | null {
+export function storedValues(graph: SearchGraph, range: SearchRange): { values: unknown[]; at: number[] } | null {
 	const columns = range.end.row === Number.POSITIVE_INFINITY
 	const endRow = range.effectiveEndRow(graph)
 	const endCol = range.effectiveEndColumn(graph)
@@ -437,9 +610,20 @@ function storedValues(graph: SearchInternals["dependencyGraph"], range: SearchRa
 
 	const found: { address: Address; at: number }[] = []
 
-	for (const address of storedIn(storage, range, columns ? endRow : endCol, columns)) {
-		found.push({ address, at: (address.row - range.start.row) * width + (address.col - range.start.col) })
+	const at = (row: number, col: number): number => (row - range.start.row) * width + (col - range.start.col)
+
+	for (const address of storedIn(storage, range, columns ? endRow : endCol, columns, columns ? endCol : endRow)) {
+		found.push({ address, at: at(address.row, address.col) })
 	}
+
+	// Value cells held apart (providedCells.ts).
+	const held = providedSheet(graph.addressMapping, range.sheet)
+	const visit = (row: number, col: number): void => {
+		found.push({ address: { row, col }, at: at(row, col) })
+	}
+
+	if (columns) held?.forEachIn(0, endRow, range.start.col, endCol, visit)
+	else held?.forEachIn(range.start.row, endRow, 0, endCol, visit)
 
 	// Most of the range filled: reading it whole costs no more.
 	if (found.length * 4 > width * height) return null
@@ -645,17 +829,23 @@ interface GraphInternals {
 
 type ProcessDependencies = (this: GraphInternals, dependencies: unknown[], end: { idInGraph?: number }) => void
 
-// The stored cells of a whole-column (whole-row) range up to its end.
-function* storedIn(storage: Storage, range: WholeRange, end: number, columns: boolean): Generator<Address> {
+// The stored cells of a whole-column (whole-row) range up to its end, in its columns (rows) up to `acrossEnd`.
+function* storedIn(
+	storage: Storage,
+	range: WholeRange,
+	end: number,
+	columns: boolean,
+	acrossEnd = columns ? range.end.col : range.end.row
+): Generator<Address> {
 	const mapping = storage.mapping
 
 	if (mapping instanceof Map) {
 		for (const [col, rows] of mapping as Map<number, unknown>) {
 			if (!(rows instanceof Map)) continue
-			if (columns ? col < range.start.col || col > range.end.col : col > end) continue
+			if (columns ? col < range.start.col || col > acrossEnd : col > end) continue
 
 			for (const row of rows.keys() as Iterable<number>) {
-				if (columns ? row <= end : row >= range.start.row && row <= range.end.row) yield { row, col }
+				if (columns ? row <= end : row >= range.start.row && row <= acrossEnd) yield { row, col }
 			}
 		}
 
@@ -664,14 +854,14 @@ function* storedIn(storage: Storage, range: WholeRange, end: number, columns: bo
 
 	if (!Array.isArray(mapping)) return
 
-	const [first, last] = columns ? [0, Math.min(end, mapping.length - 1)] : [range.start.row, Math.min(range.end.row, mapping.length - 1)]
+	const [first, last] = columns ? [0, Math.min(end, mapping.length - 1)] : [range.start.row, Math.min(acrossEnd, mapping.length - 1)]
 
 	for (let row = first; row <= last; row++) {
 		const line: unknown = mapping[row]
 
 		if (!Array.isArray(line)) continue
 
-		const [from, to] = columns ? [range.start.col, Math.min(range.end.col, line.length - 1)] : [0, Math.min(end, line.length - 1)]
+		const [from, to] = columns ? [range.start.col, Math.min(acrossEnd, line.length - 1)] : [0, Math.min(end, line.length - 1)]
 
 		for (let col = from; col <= to; col++) if (line[col] !== undefined) yield { row, col }
 	}
@@ -686,7 +876,7 @@ export function installWholeRanges(licenseKey: string): void {
 
 	installed = true
 
-	const probe = HyperFormula.buildFromArray([[], [null, null, "=SUM(1:1)"], [null, "=SUM(A:A)"]], { licenseKey })
+	const probe = HyperFormula.buildFromArray([[], [null, null, "=SUM(1:1)"], [null, "=SUM(A:A)", "=D4"]], { licenseKey })
 
 	try {
 		const graphPrototype = Object.getPrototypeOf(probe.dependencyGraph) as { processCellDependencies: ProcessDependencies }
@@ -787,18 +977,38 @@ export function installWholeRanges(licenseKey: string): void {
 
 			if (range === undefined) continue
 
-			const prototype = Object.getPrototypeOf(range) as { effectiveHeight?: EffectiveExtent; effectiveWidth?: EffectiveExtent }
+			const prototype = Object.getPrototypeOf(range) as {
+				effectiveHeight?: EffectiveExtent
+				effectiveWidth?: EffectiveExtent
+				effectiveEndRow?: EffectiveExtent
+				effectiveEndColumn?: EffectiveExtent
+			}
 
 			if (range.end.row === Number.POSITIVE_INFINITY) {
 				prototype.effectiveHeight = function (graph) {
 					return active === null ? graph.getSheetHeight(this.sheet) : active.height(graph, this)
 				}
+				prototype.effectiveWidth = function (graph) {
+					return active === null ? this.end.col - this.start.col + 1 : active.across(graph, this, true)
+				}
+				prototype.effectiveEndColumn = function (graph) {
+					return active === null ? this.end.col : this.start.col + active.across(graph, this, true) - 1
+				}
 			} else if (range.end.col === Number.POSITIVE_INFINITY) {
 				prototype.effectiveWidth = function (graph) {
 					return active === null ? graph.getSheetWidth(this.sheet) : active.width(graph, this)
 				}
+				prototype.effectiveHeight = function (graph) {
+					return active === null ? this.end.row - this.start.row + 1 : active.across(graph, this, false)
+				}
+				prototype.effectiveEndRow = function (graph) {
+					return active === null ? this.end.row : this.start.row + active.across(graph, this, false) - 1
+				}
 			}
 		}
+
+		// A reference to an empty cell holds the engine's empty-cell vertex there.
+		emptyPrototype = Object.getPrototypeOf(probe.dependencyGraph.addressMapping.getCell({ sheet: 0, row: 3, col: 3 }) ?? {}) as object
 	} finally {
 		probe.destroy()
 	}

@@ -20,10 +20,11 @@ import {
 import { DriveFilePickerDialog } from "@/features/drive/components/driveFilePickerDialog"
 import { narrowToAnyFile } from "@/features/drive/lib/download"
 import { anyFileTypeFacts, type DriveItem } from "@/features/drive/lib/item"
-import { itemTypeExtension, previewCategoryForExtension } from "@/features/drive/lib/preview.logic"
+import { fileTypeExtension, itemTypeExtension, previewCategoryForExtension } from "@/features/drive/lib/preview.logic"
 import { useRibbonDialog } from "@/features/presentation/components/ribbon/ribbonDialogs"
 import type { PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
 import { canvasImage, posterFromSource } from "@/features/presentation/lib/poster"
+import { sourceKind } from "@/features/preview/lib/docxImages.logic"
 import {
 	holdPreviewStreamAlive,
 	previewStreamIdOf,
@@ -266,6 +267,19 @@ export function isMediaFile(kind: MediaKind): (item: DriveItem) => boolean {
 	return item => previewCategoryForExtension(itemTypeExtension(item)) === kind
 }
 
+// What a file dropped on the slide goes in as, by its type (its MIME type, else its extension): a picture, a video or
+// audio clip, or nothing (refused). Everything the picture importer takes or refuses by name (EMF, WMF, DIB, any image/
+// type, HEIC, AVIF, no type at all) goes to it, so its own checks and refusals apply.
+export function droppedFileKind(file: { readonly name: string; readonly type: string }): "picture" | MediaKind | undefined {
+	if (sourceKind(file) !== "other") return "picture"
+
+	const category = previewCategoryForExtension(fileTypeExtension(file.name, file.type))
+
+	if (category === "image" || category === "rawImage") return "picture"
+
+	return category === "video" || category === "audio" ? category : undefined
+}
+
 type Picked = { readonly kind: "file"; readonly file: File } | { readonly kind: "drive"; readonly item: DriveItem }
 
 // Inserts `media` as `shape` on `slide` and selects it once the slide shows it, as every other insert does; the length
@@ -370,6 +384,18 @@ async function insertMedia(
 			})
 		}
 	}
+}
+
+// Inserts a medium from this device (one dropped on the slide) into the slide in view; resolves once it is in (or
+// refused, with a toast).
+export async function insertMediaFile(
+	editor: PresentationRibbonEditor,
+	file: File,
+	kind: MediaKind,
+	signal: AbortSignal,
+	t: TFunction<"preview">
+): Promise<void> {
+	await insertMedia(editor, { kind: "file", file }, kind, signal, t)
 }
 
 export interface MediaInsertControls {

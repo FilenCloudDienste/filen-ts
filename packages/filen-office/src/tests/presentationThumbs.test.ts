@@ -153,7 +153,8 @@ describe("slide raster", () => {
 		expect(fills[0]?.transform).toEqual([0.1, 0, 0, 0.1, 0, 0])
 		// Text of the title placeholder lands after its outline, at its layer's offset.
 		expect(ctx.ops("fillText").length).toBeGreaterThan(0)
-		expect(ctx.ops("fillText")[0]?.transform[4]).toBeCloseTo((838_200 / 9525) * 0.1)
+		// The glyphs themselves (copies casting a text shadow are moved off the canvas, their shadows offset back).
+		expect(ctx.ops("fillText").find(call => call.shadow[2] === 0)?.transform[4]).toBeCloseTo((838_200 / 9525) * 0.1)
 	})
 
 	it("decodes each picture part once, at most twice the thumbnail width, and closes it after", async () => {

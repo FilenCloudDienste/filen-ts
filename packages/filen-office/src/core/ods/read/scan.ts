@@ -294,8 +294,7 @@ function isSpace(b: number | undefined): boolean {
 
 // Elements one capture may hold, and its bytes: past either the file is refused, not read in part.
 const MAX_CAPTURE = 64 * 1024 * 1024
-// Bytes of one unfinished tag, comment or other markup carried from push to push: each push scans it again from its
-// start, so it is bounded as the text a capture holds is.
+// Bytes of one unfinished tag, comment or other markup carried from push to push.
 const MAX_CARRIED_TAG = 4 * 1024 * 1024
 const MAX_DEPTH = 4096
 const MAX_ATTRIBUTES = 256
@@ -382,6 +381,12 @@ export class OdsScanner {
 	// "<text:p>" and "</text:p>" under the prefixes in force.
 	private paragraphOpen: Uint8Array = new Uint8Array(0)
 	private paragraphClose: Uint8Array = new Uint8Array(0)
+	// The unfinished text run, markup or tag carried at the start of the carry was already searched up to here (an
+	// offset into the carry, 0 for none), so the next push goes on from there instead of from its start: each byte is
+	// scanned once however many pushes a long run spans. For a tag, the quote it was inside and whether it declared.
+	private resume = 0
+	private resumeQuote = 0
+	private resumeDeclares = false
 	// Bytes scanned so far, for errors.
 	private offset = 0
 	tags = 0
@@ -474,7 +479,7 @@ export class OdsScanner {
 
 			// The unread tail moves to the start of the carry (it may already be there).
 			if (bytes.buffer === this.carry.buffer && bytes.byteOffset === this.carry.byteOffset) {
-				this.carry.copyWithin(0, used, used + left)
+				if (used > 0) this.carry.copyWithin(0, used, used + left)
 			} else {
 				this.reserve(left).set(bytes.subarray(used))
 			}
@@ -490,14 +495,22 @@ export class OdsScanner {
 	// Bytes consumed: everything up to the first unfinished tag (or text run, while text is wanted or captured).
 	private scan(bytes: Uint8Array, final: boolean): number {
 		const end = bytes.length
+		// Where the search for the end of the carried item (at 0) goes on.
+		const resume = this.resume
 		let i = 0
+
+		this.resume = 0
 
 		while (i < end) {
 			if (bytes[i] !== LT) {
-				let lt = bytes.indexOf(LT, i)
+				let lt = bytes.indexOf(LT, i === 0 ? resume : i)
 
 				if (lt < 0) {
-					if (!final && (this.wantText || this.captureElement >= 0)) return i
+					if (!final && (this.wantText || this.captureElement >= 0)) {
+						this.resume = end - i
+
+						return i
+					}
 
 					lt = end
 				}
@@ -515,9 +528,16 @@ export class OdsScanner {
 			const next = bytes[i + 1]
 
 			if (next === BANG || next === QUESTION) {
-				const close = markupEnd(bytes, i)
+				const close = markupEnd(bytes, i, i === 0 ? resume : 0)
 
-				if (close < 0) return final ? this.fail("Markup is not closed") : i
+				if (close < 0) {
+					if (final) this.fail("Markup is not closed")
+
+					// The last two bytes may begin its terminator.
+					this.resume = Math.max(0, end - i - 2)
+
+					return i
+				}
 				if (this.captureElement >= 0) this.capture(bytes, i, close)
 				else if (this.wantText && isCData(bytes, i)) this.handler.text(decodeCData(bytes, i + 9, close - 3))
 
@@ -526,9 +546,15 @@ export class OdsScanner {
 				continue
 			}
 
-			const close = this.tagEnd(bytes, i)
+			const close = this.tagEnd(bytes, i, i === 0 ? resume : 0)
 
-			if (close < 0) return final ? this.fail("A tag is not closed") : i
+			if (close < 0) {
+				if (final) this.fail("A tag is not closed")
+
+				this.resume -= i
+
+				return i
+			}
 
 			this.tags++
 
@@ -543,12 +569,32 @@ export class OdsScanner {
 		return i
 	}
 
-	// After the start or end tag whose "<" is at `i` (quoted values may hold ">"), -1 when it is not complete. Notes
-	// whether an attribute name starting "xmlns" follows white space (a namespace declaration).
-	private tagEnd(bytes: Uint8Array, i: number): number {
+	// After the start or end tag whose "<" is at `i` (quoted values may hold ">"), -1 when it is not complete (then
+	// `resume` says where to go on once more bytes are in). Notes whether an attribute name starting "xmlns" follows
+	// white space (a namespace declaration). `from`: a carried tag at 0 was scanned up to there before.
+	private tagEnd(bytes: Uint8Array, i: number, from: number): number {
 		const length = bytes.length
 		let j = i + 1
 		let declares = false
+		// Where the bytes outside quoted values last began: the "xmlns" test looks four bytes ahead, so the bytes
+		// before an incomplete end are tested again with more bytes in.
+		let unquoted = j
+
+		if (from > j) {
+			j = from
+			declares = this.resumeDeclares
+			unquoted = from
+
+			const quote = this.resumeQuote
+
+			if (quote !== 0) {
+				while (j < length && bytes[j] !== quote) j++
+
+				if (j >= length) return this.unfinishedTag(length, quote, declares)
+
+				unquoted = ++j
+			}
+		}
 
 		while (j < length) {
 			const b = bytes[j]
@@ -565,9 +611,9 @@ export class OdsScanner {
 
 				while (j < length && bytes[j] !== b) j++
 
-				if (j >= length) return -1
+				if (j >= length) return this.unfinishedTag(length, b, declares)
 
-				j++
+				unquoted = ++j
 			} else if (b === LT) {
 				return this.fail("A tag is not closed")
 			} else {
@@ -585,6 +631,14 @@ export class OdsScanner {
 				j++
 			}
 		}
+
+		return this.unfinishedTag(Math.max(unquoted, length - 4), 0, declares)
+	}
+
+	private unfinishedTag(at: number, quote: number, declares: boolean): -1 {
+		this.resume = at
+		this.resumeQuote = quote
+		this.resumeDeclares = declares
 
 		return -1
 	}
@@ -1023,10 +1077,11 @@ function isCData(bytes: Uint8Array, i: number): boolean {
 	return bytes[i + 2] === 91 && bytes[i + 3] === 67 && bytes[i + 8] === 91
 }
 
-// After a comment, CDATA section or processing instruction at `i`; -1 when not complete.
-function markupEnd(bytes: Uint8Array, i: number): number {
+// After a comment, CDATA section or processing instruction at `i`; -1 when not complete. `from`: the bytes before it
+// were searched for the terminator already.
+function markupEnd(bytes: Uint8Array, i: number, from: number): number {
 	if (bytes[i + 1] === QUESTION) {
-		for (let at = bytes.indexOf(QUESTION, i + 2); at >= 0; at = bytes.indexOf(QUESTION, at + 1)) {
+		for (let at = bytes.indexOf(QUESTION, Math.max(i + 2, from)); at >= 0; at = bytes.indexOf(QUESTION, at + 1)) {
 			if (at + 1 >= bytes.length) return -1
 			if (bytes[at + 1] === GT) return at + 2
 		}
@@ -1037,7 +1092,7 @@ function markupEnd(bytes: Uint8Array, i: number): number {
 	if (i + 3 >= bytes.length) return -1
 
 	if (bytes[i + 2] === 45 && bytes[i + 3] === 45) {
-		for (let at = bytes.indexOf(45, i + 4); at >= 0; at = bytes.indexOf(45, at + 1)) {
+		for (let at = bytes.indexOf(45, Math.max(i + 4, from)); at >= 0; at = bytes.indexOf(45, at + 1)) {
 			if (at + 2 >= bytes.length) return -1
 			if (bytes[at + 1] === 45 && bytes[at + 2] === GT) return at + 3
 		}
@@ -1048,7 +1103,7 @@ function markupEnd(bytes: Uint8Array, i: number): number {
 	if (i + 9 > bytes.length) return -1
 
 	if (isCData(bytes, i)) {
-		for (let at = bytes.indexOf(93, i + 9); at >= 0; at = bytes.indexOf(93, at + 1)) {
+		for (let at = bytes.indexOf(93, Math.max(i + 9, from)); at >= 0; at = bytes.indexOf(93, at + 1)) {
 			if (at + 2 >= bytes.length) return -1
 			if (bytes[at + 1] === 93 && bytes[at + 2] === GT) return at + 3
 		}

@@ -74,7 +74,10 @@ export interface PageRect {
 
 // The pages as currently shown, by index (a relayout under way may still show earlier pages).
 export interface PageSource {
+	// With what it shows (laid out again when it was evicted).
 	page(index: number): PageDisplayList | undefined
+	// As shown, evicted or not (its sources are there either way); page() by default.
+	info?(index: number): PageDisplayList | undefined
 }
 
 interface Located {
@@ -377,6 +380,42 @@ export class PagedGeometry {
 		return found
 	}
 
+	// Whether page `index` has a source of this story's paragraph `item` of `part` in the region, read from its sources.
+	private shows(index: number, part: number, item: number): boolean {
+		const page = this.pages.info?.(index) ?? this.pages.page(index)
+
+		if (page === undefined) return false
+
+		const story = this.story.story.story.index
+
+		for (let source = 0; source < page.sourceCount; source++) {
+			const at = source * SOURCE_INTS
+
+			if (
+				page.sourceParts[source] === part &&
+				page.sourceInts[at + SourceInt.ITEM] === item &&
+				page.sourceInts[at + SourceInt.REGION] === this.region &&
+				page.sourceInts[at + SourceInt.STORY] === story
+			)
+				return true
+		}
+
+		return false
+	}
+
+	// Whether `page` has a source of this story in the region, read from its sources.
+	private showsStory(page: PageDisplayList): boolean {
+		const story = this.story.story.story.index
+
+		for (let source = 0; source < page.sourceCount; source++) {
+			const at = source * SOURCE_INTS
+
+			if (page.sourceInts[at + SourceInt.REGION] === this.region && page.sourceInts[at + SourceInt.STORY] === story) return true
+		}
+
+		return false
+	}
+
 	// A line of the paragraph at `block` on the pages shown: its page, source and located paragraph.
 	private sourceOf(block: { node: Node; pos: number }): { page: PageDisplayList; source: number; located: Located } | undefined {
 		const key = this.story.keyOf(block.pos, block.node)
@@ -385,6 +424,9 @@ export class PagedGeometry {
 		if (key === undefined || entry === undefined) return undefined
 
 		for (const index of this.index.pagesOf(entry)) {
+			// A long block's pages without the paragraph are passed over unread (an evicted one is not laid out again).
+			if (!this.shows(index, key.part, key.item)) continue
+
 			const page = this.pages.page(index)
 
 			if (page === undefined) continue
@@ -489,6 +531,8 @@ export class PagedGeometry {
 		const order = this.preferred >= 0 && pages.includes(this.preferred) ? [this.preferred, ...pages] : pages
 
 		for (const index of order) {
+			if (!this.shows(index, key.part, key.item)) continue
+
 			const page = this.pages.page(index)
 
 			if (page === undefined) continue
@@ -626,10 +670,17 @@ export class PagedGeometry {
 
 		if (next >= 0) return this.atLine(page, next, this.goalOn(page, caret.line, next, goalX, dir))
 
-		// The first (last) line of the next (previous) page with a line of the story.
+		// The first (last) line of the next (previous) page with a line of the story. Pages without a source of the
+		// story in the region are passed over unread (an evicted one is not laid out again).
 		for (;;) {
 			index += dir
-			page = this.pages.page(index)
+
+			const info = this.pages.info?.(index) ?? this.pages.page(index)
+
+			if (info === undefined) return undefined
+			if (!this.showsStory(info)) continue
+
+			page = info.resident ? info : this.pages.page(index)
 
 			if (page === undefined) return undefined
 

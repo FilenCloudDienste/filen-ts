@@ -401,7 +401,7 @@ export async function setCells(
 	// Built from the cells as they stand before this edit, so the edit is what it recalculates.
 	if (document.engine === null && document.allReady && (document.hasFormulas || entries.some(entry => entry.type === "formula"))) {
 		await document.loadTables()
-		document.buildEngine(changes)
+		await document.buildEngineSliced(changes, clock ?? document.hostClock())
 	}
 
 	const log = new CellLog()

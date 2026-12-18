@@ -1,9 +1,10 @@
-import type { MathElement, MathNode } from "../../math/index"
+import { MathFrame, type MathElement, type MathNode } from "../../math/index"
 
 // An equation laid out from its MathML tree with TeX's layout rules in simplified form (script sizes and
-// shifts, fraction and radical clearances, n-ary operators, tables), without the math font's MATH table: the
-// box it takes in a line (close enough for line heights and wrapping), and what to draw in it (tokens, fraction
-// bars, radical signs), so a drawing of the equation (PDF export) fills exactly the box layout reserved.
+// shifts, fraction and radical clearances, n-ary operators, tables, stretchy operators, m:borderBox frames),
+// without the math font's MATH table: the box it takes in a line (close enough for line heights and wrapping), and
+// what to draw in it (tokens, fraction bars, radical signs, stretched fences, frames), so a drawing of the equation
+// (PDF export) fills exactly the box layout reserved.
 
 export interface MathBox {
 	readonly width: number
@@ -16,7 +17,8 @@ export interface MathBox {
 export type MathMeasure = (text: string, size: number) => number
 
 // What to draw, in px from the box's left edge on its baseline, y down. Text runs have the width measured for
-// them; rules are filled rectangles; strokes are open polylines (x, y pairs) of a line `width` thick.
+// them (a stretched glyph is drawn scaled by scaleX and scaleY about its origin); rules are filled rectangles;
+// strokes are open polylines (x, y pairs) of a line `width` thick.
 export type MathItem =
 	| {
 			readonly kind: "text"
@@ -26,6 +28,8 @@ export type MathItem =
 			readonly size: number
 			readonly width: number
 			readonly italic: boolean
+			readonly scaleX?: number
+			readonly scaleY?: number
 	  }
 	| { readonly kind: "rule"; readonly x: number; readonly y: number; readonly width: number; readonly height: number }
 	| { readonly kind: "stroke"; readonly points: readonly number[]; readonly width: number }
@@ -62,6 +66,83 @@ const RELATIONS = new Set([..."=<>≤≥≠≈≡≅∼≃∝→←↔⇒⇐⇔�
 const BINARY = new Set([..."+−-±∓×÷·∗∘∪∩⊕⊗⊖∧∨"])
 // Nesting deeper than this is measured as its text only.
 const MAX_DEPTH = 64
+// Room between an m:borderBox's lines and its content (as the DOM painter's padding).
+const FRAME_PADDING = 0.15
+// How much bigger than its glyph what a stretchy operator spans must be for it to grow.
+const STRETCH_THRESHOLD = 1.001
+// Of the em: how deep a stretched horizontal brace or bracket is.
+const BRACE_DEPTH = 0.4
+// Stretchy operators that stretch along the line (over and under bars, braces, arrows); any other stretches up
+// and down, to the height of what shares its row (MathML Core §3.2.4.2: fences, separators, a growing n-ary).
+const HORIZONTAL = new Set([..."‾_¯⏞⏟⏜⏝⎴⎵→←↔⇒⇐⇔⟶⟵⟷↼⇀↽⇁"])
+const BARS = new Set([..."‾_¯"])
+
+// Stretched fences drawn as polylines: points (across 0 to 1, along 0 to 1) of an upright fence; a horizontal
+// brace or bracket is the upright one turned (across becomes down, along becomes right).
+type Shape = readonly (readonly number[])[]
+
+function arc(across: (along: number) => number): readonly number[] {
+	const out: number[] = []
+
+	for (let k = 0; k <= 12; k++) out.push(across(k / 12), k / 12)
+
+	return out
+}
+
+function mirror(shape: Shape): Shape {
+	return shape.map(line => line.map((value, k) => (k % 2 === 0 ? 1 - value : value)))
+}
+
+const OPEN_PAREN: Shape = [arc(along => 0.85 - 0.7 * Math.sin(Math.PI * along))]
+const OPEN_BRACKET: Shape = [[0.85, 0, 0.25, 0, 0.25, 1, 0.85, 1]]
+const OPEN_BRACE: Shape = [[0.85, 0, 0.5, 0.04, 0.5, 0.46, 0.15, 0.5, 0.5, 0.54, 0.5, 0.96, 0.85, 1]]
+const OPEN_ANGLE: Shape = [[0.85, 0, 0.15, 0.5, 0.85, 1]]
+const LEFT_CEILING: Shape = [[0.85, 0, 0.25, 0, 0.25, 1]]
+const LEFT_FLOOR: Shape = [[0.25, 0, 0.25, 1, 0.85, 1]]
+const SHAPES: ReadonlyMap<string, Shape> = new Map([
+	["(", OPEN_PAREN],
+	[")", mirror(OPEN_PAREN)],
+	["[", OPEN_BRACKET],
+	["]", mirror(OPEN_BRACKET)],
+	["{", OPEN_BRACE],
+	["}", mirror(OPEN_BRACE)],
+	["⟨", OPEN_ANGLE],
+	["〈", OPEN_ANGLE],
+	["⟩", mirror(OPEN_ANGLE)],
+	["〉", mirror(OPEN_ANGLE)],
+	["⌈", LEFT_CEILING],
+	["⌉", mirror(LEFT_CEILING)],
+	["⌊", LEFT_FLOOR],
+	["⌋", mirror(LEFT_FLOOR)],
+	["|", [[0.5, 0, 0.5, 1]]],
+	["∣", [[0.5, 0, 0.5, 1]]],
+	[
+		"‖",
+		[
+			[0.3, 0, 0.3, 1],
+			[0.7, 0, 0.7, 1]
+		]
+	],
+	[
+		"∥",
+		[
+			[0.3, 0, 0.3, 1],
+			[0.7, 0, 0.7, 1]
+		]
+	],
+	// Over and under: the upright shape turned, its outer side up.
+	["⏞", OPEN_BRACE],
+	["⏟", mirror(OPEN_BRACE)],
+	["⏜", OPEN_PAREN],
+	["⏝", mirror(OPEN_PAREN)],
+	["⎴", OPEN_BRACKET],
+	["⎵", mirror(OPEN_BRACKET)]
+])
+
+// What a stretchy operator is stretched to: the extent of its row (up and down), or the width of its base.
+type Stretch =
+	| { readonly kind: "vertical"; readonly ascent: number; readonly descent: number }
+	| { readonly kind: "horizontal"; readonly width: number }
 
 interface Style {
 	readonly size: number
@@ -113,21 +194,55 @@ function rule(style: Style): number {
 	return Math.max(1, RULE * style.size)
 }
 
-// Children side by side.
+const EMBELLISHING = new Set(["msub", "msup", "msubsup", "munder", "mover", "munderover", "mmultiscripts"])
+
+// Whether `node` is an operator stretching up and down in its row: a stretchy mo, or one with scripts or limits
+// (an embellished operator: a growing n-ary).
+function stretchesVertically(node: MathNode): boolean {
+	if (typeof node === "string") return false
+
+	if (node.tag === "mo") return node.attributes?.stretchy === true && !HORIZONTAL.has(text(node))
+
+	const base = node.children[0]
+
+	return EMBELLISHING.has(node.tag) && base !== undefined && stretchesVertically(base)
+}
+
+// Children side by side: stretchy operators laid out last, to the height of the others.
 function row(nodes: readonly MathNode[], style: Style, measure: MathMeasure, depth: number): MathLayout {
 	let width = 0
 	let ascent = 0
 	let descent = 0
 	const items: MathItem[] = []
+	const laidOut: (MathLayout | undefined)[] = []
+	let stretchy = false
 
 	for (const node of nodes) {
+		if (stretchesVertically(node)) {
+			stretchy = true
+			laidOut.push(undefined)
+
+			continue
+		}
+
 		const own = typeof node === "string" ? token(node, style, measure, false) : laid(node, style, measure, depth + 1)
+
+		laidOut.push(own)
+		ascent = Math.max(ascent, own.box.ascent)
+		descent = Math.max(descent, own.box.descent)
+	}
+
+	const stretch: Stretch | undefined = stretchy ? { kind: "vertical", ascent, descent } : undefined
+
+	nodes.forEach((node, k) => {
+		const own =
+			laidOut[k] ?? (typeof node === "string" ? token(node, style, measure, false) : laid(node, style, measure, depth + 1, stretch))
 
 		moved(own.items, width, 0, items)
 		width += own.box.width
 		ascent = Math.max(ascent, own.box.ascent)
 		descent = Math.max(descent, own.box.descent)
-	}
+	})
 
 	return { box: { width, ascent, descent }, items }
 }
@@ -148,13 +263,87 @@ function identifier(node: MathElement, style: Style, measure: MathMeasure): Math
 	return token(value, style, measure, node.tag === "mi" && [...value].length === 1 && node.attributes?.mathvariant !== "normal")
 }
 
-function operator(node: MathElement, style: Style, measure: MathMeasure): MathLayout {
+// `shape` (SHAPES) as strokes over the box x, y (its top), width by height; `turned` for a horizontal one.
+function shapeStrokes(shape: Shape, x: number, y: number, width: number, height: number, turned: boolean, style: Style): MathItem[] {
+	return shape.map(line => {
+		const points: number[] = []
+
+		for (let k = 0; k + 1 < line.length; k += 2) {
+			const across = line[k] ?? 0
+			const along = line[k + 1] ?? 0
+
+			if (turned) points.push(x + along * width, y + across * height)
+			else points.push(x + across * width, y + along * height)
+		}
+
+		return { kind: "stroke" as const, points, width: rule(style) }
+	})
+}
+
+// A stretchy operator's glyph `value` (natural layout `own`, set at `size`) stretched to `stretch`, at x 0; or
+// undefined where it is already as big.
+function stretched(value: string, own: MathLayout, size: number, stretch: Stretch, style: Style): MathLayout | undefined {
+	const natural = own.box
+	const shape = SHAPES.get(value)
+
+	if (stretch.kind === "horizontal") {
+		const width = stretch.width
+
+		if (!(width > natural.width * STRETCH_THRESHOLD)) return undefined
+
+		if (BARS.has(value)) {
+			const thickness = rule(style)
+
+			return {
+				box: { width, ascent: thickness, descent: 0 },
+				items: [{ kind: "rule", x: 0, y: -thickness, width, height: thickness }]
+			}
+		}
+
+		if (shape !== undefined) {
+			const depth = BRACE_DEPTH * size
+
+			// The along axis runs left to right; across runs down (outer side first).
+			return { box: { width, ascent: depth, descent: 0 }, items: shapeStrokes(shape, 0, -depth, width, depth, true, style) }
+		}
+
+		const item = own.items[0]
+
+		if (item === undefined || item.kind !== "text" || !(item.width > 0)) return undefined
+
+		return { box: { width, ascent: natural.ascent, descent: natural.descent }, items: [{ ...item, scaleX: width / item.width }] }
+	}
+
+	// Symmetric about the math axis (MathML Core §3.2.4.2), covering the row above and below it.
+	const axis = AXIS * style.size
+	const half = Math.max(stretch.ascent - axis, stretch.descent + axis)
+	const top = -(axis + half)
+
+	// Grown only where the row is taller than the glyph (not by rounding).
+	if (!(2 * half > (natural.ascent + natural.descent) * STRETCH_THRESHOLD)) return undefined
+
+	const box = { width: natural.width, ascent: axis + half, descent: Math.max(0, half - axis) }
+
+	if (shape !== undefined) return { box, items: shapeStrokes(shape, 0, top, natural.width, 2 * half, false, style) }
+
+	const item = own.items[0]
+
+	if (item === undefined || item.kind !== "text") return undefined
+
+	const scaleY = (2 * half) / ((ASCENT + DESCENT) * size)
+
+	return { box, items: [{ ...item, y: top + ASCENT * size * scaleY, scaleY }] }
+}
+
+function operator(node: MathElement, style: Style, measure: MathMeasure, stretch: Stretch | undefined): MathLayout {
 	const value = text(node)
 	const attributes = node.attributes
 	const em = style.size
 	const large = attributes?.largeop === true && style.display
 	const size = large ? em * DISPLAY_OPERATOR : em
-	const own = token(value, { ...style, size }, measure, false)
+	const natural = token(value, { ...style, size }, measure, false)
+	const own =
+		(stretch !== undefined && attributes?.stretchy === true ? stretched(value, natural, size, stretch, style) : undefined) ?? natural
 	const infix = attributes?.form === undefined || attributes.form === "infix"
 	const inScript = style.level > 0
 	const space =
@@ -311,29 +500,78 @@ function radical(x: number, sign: number, width: number, top: number, bottom: nu
 	}
 }
 
-function laid(node: MathElement, style: Style, measure: MathMeasure, depth: number): MathLayout {
+// m:borderBox's frame around `inner`: as the DOM painter draws it, a line on each side the frame has, padding
+// inside it, and the strikes across the padded box.
+function framed(inner: MathLayout, frame: number, style: Style): MathLayout {
+	const line = rule(style)
+	const padding = FRAME_PADDING * style.size
+	const side = (bit: number): number => ((frame & bit) !== 0 ? line : 0)
+	const left = padding + side(MathFrame.LEFT)
+	const right = padding + side(MathFrame.RIGHT)
+	const ascent = inner.box.ascent + padding + side(MathFrame.TOP)
+	const descent = inner.box.descent + padding + side(MathFrame.BOTTOM)
+	const width = left + inner.box.width + right
+	const items: MathItem[] = []
+
+	moved(inner.items, left, 0, items)
+
+	if ((frame & MathFrame.TOP) !== 0) items.push({ kind: "rule", x: 0, y: -ascent, width, height: line })
+	if ((frame & MathFrame.BOTTOM) !== 0) items.push({ kind: "rule", x: 0, y: descent - line, width, height: line })
+	if ((frame & MathFrame.LEFT) !== 0) items.push({ kind: "rule", x: 0, y: -ascent, width: line, height: ascent + descent })
+	if ((frame & MathFrame.RIGHT) !== 0) items.push({ kind: "rule", x: width - line, y: -ascent, width: line, height: ascent + descent })
+
+	// The padded box, inside the lines.
+	const x0 = side(MathFrame.LEFT)
+	const x1 = width - side(MathFrame.RIGHT)
+	const y0 = -ascent + side(MathFrame.TOP)
+	const y1 = descent - side(MathFrame.BOTTOM)
+
+	if ((frame & MathFrame.STRIKE_HORIZONTAL) !== 0)
+		items.push({ kind: "rule", x: x0, y: (y0 + y1 - line) / 2, width: x1 - x0, height: line })
+	if ((frame & MathFrame.STRIKE_VERTICAL) !== 0)
+		items.push({ kind: "rule", x: (x0 + x1 - line) / 2, y: y0, width: line, height: y1 - y0 })
+	if ((frame & MathFrame.STRIKE_UP) !== 0) items.push({ kind: "stroke", points: [x0, y1, x1, y0], width: line })
+	if ((frame & MathFrame.STRIKE_DOWN) !== 0) items.push({ kind: "stroke", points: [x0, y0, x1, y1], width: line })
+
+	return { box: { width, ascent, descent }, items }
+}
+
+// `stretch`: what a stretchy operator (or the one this embellishes) is stretched to.
+function laid(node: MathElement, style: Style, measure: MathMeasure, depth: number, stretch?: Stretch): MathLayout {
+	const own = content(node, style, measure, depth, stretch)
+	const frame = node.attributes?.frame
+
+	return frame === undefined || frame === 0 || depth > MAX_DEPTH ? own : framed(own, frame, style)
+}
+
+// A stretchy mo script of a base `width` wide, stretched along it (an over or under bar, a group character).
+function horizontal(node: MathNode | undefined, width: number): Stretch | undefined {
+	return typeof node === "object" && node.tag === "mo" && node.attributes?.stretchy === true ? { kind: "horizontal", width } : undefined
+}
+
+function content(node: MathElement, style: Style, measure: MathMeasure, depth: number, stretch: Stretch | undefined): MathLayout {
 	if (depth > MAX_DEPTH) return token(text(node), style, measure, false)
 
 	const attributes = node.attributes
 	const em = style.size
 	const children = node.children
-	const at = (k: number): MathLayout => {
+	const at = (k: number, along?: Stretch): MathLayout => {
 		const child = children[k]
 
 		return child === undefined
 			? NOTHING
 			: typeof child === "string"
 				? token(child, style, measure, false)
-				: laid(child, style, measure, depth + 1)
+				: laid(child, style, measure, depth + 1, along)
 	}
-	const scriptAt = (k: number, levels = 1): MathLayout | undefined => {
+	const scriptAt = (k: number, levels = 1, along?: Stretch): MathLayout | undefined => {
 		const child = children[k]
 
 		return child === undefined
 			? undefined
 			: typeof child === "string"
 				? token(child, scripted(style, levels), measure, false)
-				: laid(child, scripted(style, levels), measure, depth + 1)
+				: laid(child, scripted(style, levels), measure, depth + 1, along)
 	}
 
 	switch (node.tag) {
@@ -342,7 +580,7 @@ function laid(node: MathElement, style: Style, measure: MathMeasure, depth: numb
 		case "mtext":
 			return identifier(node, style, measure)
 		case "mo":
-			return operator(node, style, measure)
+			return operator(node, style, measure, stretch)
 		case "mspace":
 			return {
 				box: {
@@ -446,11 +684,11 @@ function laid(node: MathElement, style: Style, measure: MathMeasure, depth: numb
 			}
 		}
 		case "msub":
-			return scripts(at(0), scriptAt(1), undefined, style)
+			return scripts(at(0, stretch), scriptAt(1), undefined, style)
 		case "msup":
-			return scripts(at(0), undefined, scriptAt(1), style)
+			return scripts(at(0, stretch), undefined, scriptAt(1), style)
 		case "msubsup":
-			return scripts(at(0), scriptAt(1), scriptAt(2), style)
+			return scripts(at(0, stretch), scriptAt(1), scriptAt(2), style)
 		case "munder":
 		case "mover":
 		case "munderover": {
@@ -460,23 +698,26 @@ function laid(node: MathElement, style: Style, measure: MathMeasure, depth: numb
 			// Limits of an inline n-ary operator sit beside it as scripts.
 			if (operatorBase && !style.display && base?.attributes?.movablelimits !== false) {
 				return node.tag === "munder"
-					? scripts(at(0), scriptAt(1), undefined, style)
+					? scripts(at(0, stretch), scriptAt(1), undefined, style)
 					: node.tag === "mover"
-						? scripts(at(0), undefined, scriptAt(1), style)
-						: scripts(at(0), scriptAt(1), scriptAt(2), style)
+						? scripts(at(0, stretch), undefined, scriptAt(1), style)
+						: scripts(at(0, stretch), scriptAt(1), scriptAt(2), style)
 			}
 
 			const accent = attributes?.accent === true
-			const under = node.tag === "mover" ? undefined : scriptAt(1)
-			const over = node.tag === "munder" ? undefined : scriptAt(node.tag === "mover" ? 1 : 2, accent ? 0 : 1)
+			const own = at(0, stretch)
+			const width = own.box.width
+			const overAt = node.tag === "mover" ? 1 : 2
+			const under = node.tag === "mover" ? undefined : scriptAt(1, 1, horizontal(children[1], width))
+			const over = node.tag === "munder" ? undefined : scriptAt(overAt, accent ? 0 : 1, horizontal(children[overAt], width))
 
-			return limits(at(0), under, over, accent, style)
+			return limits(own, under, over, accent, style)
 		}
 		case "mmultiscripts": {
 			let width = 0
 			let ascent = 0
 			let descent = 0
-			const base = at(0)
+			const base = at(0, stretch)
 			const items: MathItem[] = [...base.items]
 			let x = base.box.width
 

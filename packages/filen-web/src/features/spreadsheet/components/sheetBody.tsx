@@ -50,7 +50,7 @@ import {
 	ribbonCommands,
 	type SheetBodyExtension
 } from "@/features/spreadsheet/components/sheetExtension"
-import { selectionSpans } from "@/features/spreadsheet/menus/structure.logic"
+import { selectionSpans, viewOrigin, type FreezeCell, type FreezeTarget } from "@/features/spreadsheet/menus/structure.logic"
 import { structureShortcut } from "@/features/spreadsheet/menus/structureShortcuts"
 import { useMergeCommands } from "@/features/spreadsheet/menus/useMergeCommands"
 import { useMoveReplace } from "@/features/spreadsheet/components/moveReplaceDialog"
@@ -67,6 +67,7 @@ import { isLegacySheetKind } from "@/features/spreadsheet/lib/sheetKind"
 import { saveAsXlsxBodyKey } from "@/features/spreadsheet/save/sheetSaveAs"
 import { csvRefusalKey, readOnlyNoteKey, refusalKey } from "@/features/spreadsheet/lib/sheetMessages.logic"
 import { SheetToolbar, type SheetRibbonActions } from "@/features/spreadsheet/toolbar/sheetToolbar"
+import { useRibbonRelay } from "@/features/spreadsheet/toolbar/ribbonRelay"
 import { borderShortcut, setFormatCellsOpen } from "@/features/spreadsheet/toolbar/formatCellsState"
 import { downloadSheetCsv } from "@/features/spreadsheet/save/sheetCsv"
 import { SheetFileMenu } from "@/features/spreadsheet/save/sheetFileMenu"
@@ -341,8 +342,12 @@ export function SheetBody({
 		void model.command(command)
 	}
 
+	// The chrome's handlers read the grid as they run, not from this render: they stay the same while it changes, and
+	// the ribbon, the tabs and the File menu are not rendered again for an entry's keystrokes or a selection move.
 	function format(patch: SheetFormatPatch): void {
-		run({ type: "format.apply", sheet: grid.sheet, ranges: grid.selection.ranges, patch })
+		const { sheet, selection } = model.getSnapshot()
+
+		run({ type: "format.apply", sheet, ranges: selection.ranges, patch })
 	}
 
 	// An open entry is committed first; the session saves after every edit already sent. A protected workbook's
@@ -382,14 +387,15 @@ export function SheetBody({
 	const downloadCsv =
 		downloadable && handle.info.encrypted === undefined && grid.failed === null
 			? () => {
-					const sheet = grid.sheets.find(entry => entry.id === grid.sheet)
+					const { sheets, sheet: shownId } = model.getSnapshot()
+					const sheet = sheets.find(entry => entry.id === shownId)
 
 					if (sheet === undefined) {
 						return
 					}
 
 					void commitForExport(model, sayInvalidEntry)
-						.then(done => (done ? downloadSheetCsv(handle, sheet, grid.sheets.length, alt) : null))
+						.then(done => (done ? downloadSheetCsv(handle, sheet, sheets.length, alt) : null))
 						.then(
 							result => {
 								if (result !== null && !result.ok) {
@@ -411,13 +417,18 @@ export function SheetBody({
 		encryptedFile,
 		offered: downloadable && grid.failed === null
 	})
-	const workbookOf = () => ({ kind, sheets: grid.sheets, date1904: model.date1904, showFormulas: grid.showFormulas })
+	const workbookOf = () => {
+		const { sheets, showFormulas } = model.getSnapshot()
+
+		return { kind, sheets, date1904: model.date1904, showFormulas }
+	}
 	const fileOf = () => pdfFile(alt, handle.info, browserLanguage())
 	const startPdf = pdf.start
 	const downloadPdf =
 		startPdf !== undefined
 			? () => {
-					const sheet = grid.sheets.find(entry => entry.id === grid.sheet)
+					const { sheets, sheet: shownId, selection: shownSelection } = model.getSnapshot()
+					const sheet = sheets.find(entry => entry.id === shownId)
 
 					if (sheet === undefined) {
 						return
@@ -434,7 +445,7 @@ export function SheetBody({
 							return null
 						}
 
-						const requests = printRequests(formOf(active.setup), active, [active], grid.selection.ranges) ?? []
+						const requests = printRequests(formOf(active.setup), active, [active], shownSelection.ranges) ?? []
 
 						return pdfRequest(requests, fileOf(), workbookOf(), regional)
 					})
@@ -500,6 +511,15 @@ export function SheetBody({
 		{ id: "touch", overlay: touch.overlay },
 		print.extension
 	]
+
+	// Frozen panes, from the first row and column the grid shows (a view scrolled down freezes from there).
+	function freeze(target: FreezeTarget): void {
+		freezeTo(grid, target, gridRef.current?.renderer.currentView() ?? null)
+	}
+
+	function freezeOrigin(): FreezeCell {
+		return viewOrigin(gridRef.current?.renderer.currentView() ?? null)
+	}
 
 	// Home ▸ Cells ▸ Format ▸ AutoFit: the selection's rows or columns as the grid measures them, as a header's double
 	// click fits them.
@@ -693,8 +713,8 @@ export function SheetBody({
 			case "freezePanes": {
 				const target = (grid.layout?.pane ?? null) === null ? "panes" : "none"
 
-				if (cellsWritable && !text && freezeEnabled(grid, target)) {
-					freezeTo(grid, target)
+				if (cellsWritable && !text && freezeEnabled(grid, target, freezeOrigin())) {
+					freeze(target)
 				}
 
 				return true
@@ -800,8 +820,11 @@ export function SheetBody({
 			}
 		},
 		autofit,
+		freeze,
+		freezeOrigin,
 		commands: ribbonCommands(extensions)
 	}
+	const ribbon = useRibbonRelay(ribbonActions)
 	const fileMenu = (
 		<SheetFileMenu
 			text={text}
@@ -867,11 +890,11 @@ export function SheetBody({
 					className="contents"
 				>
 					<SheetToolbar
-						grid={grid}
+						model={model}
 						disabled={!canEdit}
 						formats={!text}
 						onFormat={format}
-						actions={ribbonActions}
+						actions={ribbon}
 						viewOnly={!mayEdit}
 						file={fileMenu}
 						status={
@@ -886,7 +909,7 @@ export function SheetBody({
 				</div>
 			) : null}
 			<SheetFindBar
-				grid={grid}
+				model={model}
 				gridRef={gridRef}
 				canEdit={canEdit}
 			/>
@@ -1043,7 +1066,7 @@ export function SheetBody({
 			{moveReplace.dialog}
 			<SheetAxisDialog
 				kind={axisAsked}
-				grid={grid}
+				model={model}
 				run={run}
 				onClose={() => {
 					setAxisAsked(null)
@@ -1055,14 +1078,14 @@ export function SheetBody({
 					className="contents"
 				>
 					<SheetTabs
-						grid={grid}
+						model={model}
 						canEdit={canEdit}
 						run={run}
 					/>
 				</div>
 			)}
 			<SheetStatusBar
-				grid={grid}
+				model={model}
 				session={handle.session}
 				cellless={cellless}
 			/>

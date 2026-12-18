@@ -341,6 +341,43 @@ describe("applying redactions", () => {
 		expect(layer.loadPage(0).getObject().get("Contents").readStream().asString()).toContain("Shown layer")
 	})
 
+	it("sanitizes every attachment and media annotation of a page, adjacent ones included", () => {
+		const source = open(makePdf({ pages: 1 }))
+		const page = source.loadPage(0)
+
+		for (const [index, type] of (["FileAttachment", "FileAttachment", "FileAttachment", "Sound"] as const).entries()) {
+			const annotation = page.createAnnotation(type)
+
+			annotation.setRect([10 + index * 30, 10, 30 + index * 30, 30])
+
+			if (type === "FileAttachment") {
+				annotation.setFileSpec(
+					source.addEmbeddedFile(
+						`file${String(index)}.bin`,
+						"application/octet-stream",
+						new Uint8Array([index]),
+						new Date(0),
+						new Date(0)
+					)
+				)
+			}
+
+			annotation.update()
+		}
+
+		page.destroy()
+
+		const { bytes } = redact(save(source), {})
+
+		source.destroy()
+
+		const document = open(bytes)
+
+		expect(document.loadPage(0).getAnnotations()).toEqual([])
+		expect(verify(bytes, { regions: [], terms: [], sanitized: true, annotationsRemoved: true })).toEqual({ ok: true })
+		document.destroy()
+	})
+
 	it("keeps resources named like the keys sanitize drops, and still drops those keys where they are the format's", () => {
 		// Resources named /AA (a font, in an indirect map) and /AF (an image, in a direct one), on a page with a real
 		// /AA action and a catalog with a /Metadata stream.
@@ -735,6 +772,23 @@ describe("the verifier catches incomplete redactions", () => {
 		expect(verify(bytes, { regions: [], terms: [SECRET_TERM], sanitized: false, annotationsRemoved: true })).toEqual({
 			ok: false,
 			failure: { code: "term", term: SECRET, place: "metadata" }
+		})
+	})
+
+	it("does not match a term across a string's two readings", () => {
+		const document = new mupdf.PDFDocument()
+
+		document.insertPage(-1, document.addPage([0, 0, 612, 792], 0, document.addObject({}), ""))
+		document.getTrailer().put("Info", document.addObject({ Title: document.newString("John Smith") }))
+
+		const bytes = save(document)
+		const options = { regions: [], sanitized: false, annotationsRemoved: true }
+
+		document.destroy()
+		expect(verify(bytes, { ...options, terms: [{ text: "Smith John", matchCase: false, wholeWord: true }] })).toEqual({ ok: true })
+		expect(verify(bytes, { ...options, terms: [{ text: "John Smith", matchCase: false, wholeWord: true }] })).toEqual({
+			ok: false,
+			failure: { code: "term", term: "John Smith", place: "metadata" }
 		})
 	})
 

@@ -42,6 +42,9 @@ export interface LayoutEdits {
 	memoKey?(part: number, item: number): number
 	// The source block (a ref) an edited block holding item `item` of overlay part `part` stands for, or -1.
 	sourceBlock?(part: number, item: number): number
+	// Whether an edited block stands for a source block among items [start, end) of `part` (sourceBlock gives one
+	// there). Without it, any edit may.
+	sourcesWithin?(part: number, start: number, end: number): boolean
 	// The document-wide switch for even pages' headers and footers as edited (undefined: the settings').
 	readonly evenAndOddHeaders?: boolean | undefined
 	// Mirror margins as edited, document-wide (undefined: the settings').

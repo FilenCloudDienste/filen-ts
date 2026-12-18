@@ -4,10 +4,12 @@ import { presentationTextServices, renderSlideFor } from "../dom/presentation/en
 import { installPresentationRealm } from "../dom/presentation/services"
 import { HmtxMeasurer, nodeFontAssets } from "./layoutFixtures"
 import { editHarness } from "./presentationEditFixtures"
-import { tableDeck } from "./presentationObjectsFixtures"
+import { tableDeck, tableFrame } from "./presentationObjectsFixtures"
+import { body, buildPptx, para, sp } from "./pptxFixtures"
 
 // A table's cells laid out while their faces were still loading are never kept for the next render: once the faces
-// are loaded every cell draws in them, the first cell to ask for a face as much as the ones after it.
+// are loaded every cell draws in them, the first cell to ask for a face as much as the ones after it. A cell's
+// slide-number field shows its slide's place after a move, which leaves the cell's body and every revision as they were.
 
 let loads = 0
 
@@ -66,6 +68,37 @@ describe("table cells and faces", () => {
 		expect(families(first, "table")).toHaveLength(12)
 		expect(new Set(families(first, "table"))).toEqual(new Set([face]))
 		expect(families(second, "table")).toEqual(families(first, "table"))
+		h.close()
+	})
+})
+
+describe("table cells and slide numbers", () => {
+	it("a cell's slide-number field shows the slide's new place after a move", async () => {
+		const field =
+			'<a:p><a:fld id="{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}" type="slidenum"><a:rPr lang="en-GB"/><a:t>‹#›</a:t></a:fld></a:p>'
+		const bytes = buildPptx({
+			slides: [
+				{
+					shapes:
+						sp(2, "Title 1", 'type="title"', "", body(para("Numbered"))) +
+						tableFrame(3, [["NUMBER", "B1"]]).replace(para("NUMBER"), field)
+				},
+				{ shapes: sp(2, "Title 1", 'type="title"', "", body(para("Other"))) }
+			]
+		})
+		const h = await editHarness(bytes, undefined, { text: presentationTextServices })
+		const ref = h.session.deck.slides[0]
+
+		if (ref === undefined) throw new Error("no slide")
+
+		const texts = (render: SlideRender): string[] =>
+			render.layers.filter(layer => layer.role === "table").flatMap(layer => layer.text?.page.sourceTexts ?? [])
+
+		// Twice: the second render is served from the held cell layouts.
+		await renderSlideFor(h.context, ref)
+		expect(texts(await renderSlideFor(h.context, ref))).toContain("1")
+		expect(await h.command({ family: "slide", kind: "move", slides: [ref], to: 1 })).toMatchObject({ ok: true })
+		expect(texts(await renderSlideFor(h.context, ref))).toContain("2")
 		h.close()
 	})
 })

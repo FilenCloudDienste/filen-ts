@@ -66,6 +66,16 @@ describe("numbers as text", () => {
 		})
 	})
 
+	it("writes a number as exponential from 1E+15 and below 1E-9", () => {
+		expect(column(['=999999999999999&""', '=1E+15&""', '=0.000000001&""', '=1E-10&""', '=1234567890123450000&""'])).toEqual({
+			0: "999999999999999",
+			1: "1E+15",
+			2: "0.000000001",
+			3: "1E-10",
+			4: "1.23456789012345E+18"
+		})
+	})
+
 	it("gives text functions the General text of a number argument", () => {
 		expect(
 			column(

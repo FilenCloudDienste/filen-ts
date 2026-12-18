@@ -2,7 +2,7 @@ import { SHEET_MAX_COLS, SHEET_MAX_EDIT_CELLS, SHEET_MAX_ROWS, type SheetAxis, t
 import { defineSheetFeature, type SheetChangeSink, type SheetHandled } from "../../sheet/registry"
 import { sliceClock, type SliceClock, type Slicing } from "../../slicing"
 import type { CellWrite, SheetStore } from "../model/store"
-import { CellKind, type XlsxSourceCell } from "../model/types"
+import { CellKind, type XlsxDefinedName, type XlsxSourceCell } from "../model/types"
 import type { AxisShift } from "../refs/axis"
 import { planRefEdit } from "../refs/plan"
 import type { XlsxDocument } from "./document"
@@ -283,21 +283,22 @@ export async function shiftCells(
 	// A defined name the edit moved: the engine holds the names as it was built (named expressions, the text INDIRECT
 	// reads, a one-cell name spelled as its cell), and a cell move changes none of them. It is given the moved cells
 	// first, which settles the dynamic arrays' ranges and recalculates what reads the cells through other ranges, then
-	// built again from the workbook as it stands, with what reads the moved names recalculated and logged; on undo and
-	// redo it is built again once the cells are back. The session never stays without an engine: a structure edit
-	// after this one recalculates through it.
+	// the names as they now are, with what reads the moved names recalculated and logged; on undo and redo the same
+	// once the cells are back. Without a live engine (or one that cannot take the names in place) it is built again
+	// from the workbook as it stands: a structure edit after this one recalculates through it.
+	const namesAfter = workbook.definedNames.slice()
 	const names = changedNames(document, namesBefore)
-	const rebuild = (sink: SheetChangeSink): void => {
-		document.dropEngine()
-
-		if (document.hasFormulas && document.allReady) document.buildEngine(sink)
+	// On undo and redo: the log puts back what the edit changed, so nothing the engine gives is stored.
+	const syncNames = (before: readonly XlsxDefinedName[], sink: SheetChangeSink): void => {
+		if (names.size > 0 && document.engine !== null) document.syncEngine(before, new Map(), null, sink, [], false)
 	}
 
 	await settle(shift)
 	await turn(clockOf())
 	engineSync(post, changes)
 
-	if (names.size > 0) rebuildEngine(document, plan, names, post, changes)
+	if (names.size > 0 && !(document.engine !== null && document.syncEngine(namesBefore, new Map(), post, changes)))
+		await rebuildEngine(document, plan, names, post, changes)
 
 	// Sealed after a rebuild too, which returns unsealed when there is nothing to build.
 	post.seal((s, r, c) => document.state(s, r, c))
@@ -317,10 +318,8 @@ export async function shiftCells(
 			for (const { row, col, state } of shown) document.write(sheet, row, col, state, true)
 
 			await turn(clockOf())
-
-			if (names.size > 0) rebuild(sink)
-			else engineSync(null, sink)
-
+			engineSync(null, sink)
+			syncNames(namesAfter, sink)
 			report(sink)
 		},
 		redo: async sink => {
@@ -331,16 +330,9 @@ export async function shiftCells(
 			await settle(shift)
 			await turn(clockOf())
 
-			if (names.size > 0) {
-				// The results first: built before them, the store holds each dynamic array at one cell and the
-				// engine keeps #SPILL! for it.
-				post.restore(document.restoreCell, "after")
-				rebuild(sink)
-			} else {
-				engineSync(null, sink)
-				post.restore(document.restoreCell, "after")
-			}
-
+			engineSync(null, sink)
+			post.restore(document.restoreCell, "after")
+			syncNames(namesBefore, sink)
 			report(sink)
 		}
 	}

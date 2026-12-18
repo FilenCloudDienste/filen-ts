@@ -997,7 +997,7 @@ export function DocxEditor(props: DocxEditorProps) {
 				left={leftOf(index)}
 				width={width}
 				height={height}
-				pending={document.pages[index] === undefined}
+				pending={pendingPage(document.pages[index])}
 				overlay={props.overlays?.({ index, width: width / zoom, height: height / zoom, zoom })}
 			/>
 		)
@@ -1095,4 +1095,9 @@ function EditorPage({ index, surface, zoom, top, left, width, height, pending, o
 			</div>
 		</div>
 	)
+}
+
+// A page not laid out yet, or a stand-in for one the layout evicted: drawn once its data comes.
+function pendingPage(page: DocxDocument["pages"][number] | undefined): boolean {
+	return page === undefined || page.resident === false
 }

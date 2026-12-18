@@ -1,6 +1,7 @@
 import { D } from "../reader"
 import { plainParagraph, readTextBody, type TextDefaults } from "../text"
 import { ChartBuilder, PX_PER_PT, estimateHeight, estimateWidth, labelBody, type Rect } from "./builder"
+import { decodeXstring } from "../../xlsx/model/strings"
 import { formatNumber } from "./format"
 import type { Axis } from "./model"
 import { mutedText } from "./palette"
@@ -457,7 +458,7 @@ function drawAxisTitle(builder: ChartBuilder, state: AxisState, line: number, be
 		paragraphs = body.paragraphs.map((paragraph, k) => (written[k] === true ? paragraph : { ...paragraph, align: "ctr" as const }))
 		rotation = builder.textRotation(rich) ?? rotation
 	} else {
-		const text = reader.text(reader.child(reader.child(reader.child(ref, D.C, "strRef"), D.C, "strCache"), D.C, "pt"))
+		const text = decodeXstring(reader.text(reader.child(reader.child(reader.child(ref, D.C, "strRef"), D.C, "strCache"), D.C, "pt")))
 
 		paragraphs = [plainParagraph(text === "" ? builder.chartText.axisTitle : text.trim(), defaults)]
 	}

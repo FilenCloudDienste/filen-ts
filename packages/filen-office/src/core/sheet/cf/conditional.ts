@@ -42,6 +42,25 @@ export interface CfBarLook {
 
 type ColorOf = (color: XlsxColor | null) => number
 
+// What a colour scale, a data bar or an icon set takes from its rule and its range's statistics, the same for every cell
+// it covers: worked out once per rule in a pass (SheetConditionalFormats.pass), so a tile's cells allocate and resolve
+// nothing of it each. null: the rule applies to no cell (a threshold that is no number, a scale without enough points).
+type Resolved =
+	| { readonly kind: "colorScale"; readonly points: readonly number[]; readonly colors: readonly number[] }
+	| {
+			readonly kind: "dataBar"
+			readonly low: number
+			readonly high: number
+			readonly fill: number
+			readonly negativeFill: number
+			readonly border: number
+			readonly negativeBorder: number
+			readonly axisColor: number
+	  }
+	// Each icon's threshold by its index (NaN: none, the icon skipped; the first is never read).
+	| { readonly kind: "iconSet"; readonly count: number; readonly thresholds: readonly number[] }
+	| null
+
 // The formulas Excel writes for the rules that test text, blanks, errors and dates, for the rule's first cell
 // (written when the file has none).
 function impliedFormula(rule: CfRule, cell: string): string | null {
@@ -157,7 +176,8 @@ function reach(
 		case "name":
 			return false
 		case "call":
-			if (node.name === "INDIRECT" || node.name === "OFFSET") return false
+			// A spill range (ANCHORARRAY) reaches as far as its array spills now.
+			if (node.name === "INDIRECT" || node.name === "OFFSET" || node.name === "ANCHORARRAY") return false
 
 			return node.args.every(arg => reach(arg, anchorRow, anchorCol, ranges, out))
 		case "unary":
@@ -196,7 +216,8 @@ class PreparedRule {
 	readonly bounds: SheetRange
 	// Its ranges by position (shared by the rules of a block).
 	readonly index: RangeIndex
-	// The rule's formulas as written (or implied), and read once; an Unsupported one leaves the rule unapplied.
+	// The rule's formulas as written (or implied), and read once; an Unsupported one is calculated by the workbook's
+	// engine (FormulaHost.calculate), the rule unapplied where that cannot calculate it either.
 	readonly texts: readonly string[]
 	readonly formulas: readonly (ParsedFormula | Unsupported)[]
 	// Each formula cfvo's index into `formulas`.
@@ -207,6 +228,10 @@ class PreparedRule {
 	readonly rangesKey: string
 	// Formulas that read nothing relative, evaluated once.
 	constants: (Scalar | undefined)[] = []
+	// The scale, bar or icon thresholds and colours of the pass numbered `resolvedPass` (SheetConditionalFormats.resolved),
+	// or the Unsupported formula it could not be calculated for.
+	resolved: Resolved | Unsupported = null
+	resolvedPass = 0
 
 	constructor(rule: CfRule, block: CfBlock, order: number, index: RangeIndex, rangesKey: string) {
 		this.rule = rule
@@ -255,8 +280,9 @@ class PreparedRule {
 		// one area per reference, not one per range and reference.
 		const over = block.ranges.length <= ADDED_PARTS ? block.ranges : [this.bounds]
 
+		// What a formula read only by the engine reaches is not known here.
 		for (const formula of this.formulas)
-			if (!(formula instanceof Unsupported)) known = reach(formula.root, this.anchorRow, this.anchorCol, over, reads) && known
+			known = !(formula instanceof Unsupported) && reach(formula.root, this.anchorRow, this.anchorCol, over, reads) && known
 
 		if (!known) {
 			this.reads = null
@@ -302,6 +328,11 @@ export class SheetConditionalFormats {
 	// by the tile builder for the session it builds in.
 	later: ((statistics: RangeStatistics, ranges: readonly SheetRange[]) => void) | null = null
 	private readonly reading = new Set<RangeStatistics>()
+	// Whether a rule's formula only the workbook's engine calculates (readsEngine), once asked.
+	private engineRead: boolean | undefined
+	// The pass under way (0: none) and the passes numbered so far: what a rule resolved is kept for its pass alone.
+	private passId = 0
+	private passes = 0
 
 	// `previous`: the formats this sheet had before an edit rewrote them; their statistics stand in until these are
 	// read (a structure edit then shows the last known ranks, not none).
@@ -353,28 +384,47 @@ export class SheetConditionalFormats {
 	}
 
 	// The sheets the rules' formulas read (through names too); `all` when one reads a sheet only known at run time
-	// (INDIRECT, OFFSET).
-	sheetsRead(): { readonly all: boolean; readonly names: ReadonlySet<string> } {
+	// (INDIRECT, OFFSET), `spills` when one reads a spill range (ANCHORARRAY).
+	sheetsRead(): { readonly all: boolean; readonly spills: boolean; readonly engine: boolean; readonly names: ReadonlySet<string> } {
 		const names = new Set<string>()
 		let all = false
+		let spills = false
+		let engine = false
 
 		for (const rule of this.rules) {
 			for (const text of rule.texts) {
 				const read = formulaSheets(text, this.sheet, this.host)
 
 				all ||= read.all
+				spills ||= read.spills
+				engine ||= read.engine
 
 				for (const name of read.names) names.add(name)
 			}
 		}
 
-		return { all, names }
+		return { all, spills, engine, names }
 	}
 
 	// Runs a tile's evaluations as one pass (FormulaEvaluator.pass): a range its rules read for many cells is read once.
 	// Nothing is kept past it, so no edit, recalculation or sheet parsed later can leave a kept read stale.
 	pass<T>(work: () => T): T {
-		return this.evaluator.pass(work)
+		const outer = this.passId
+
+		this.passId = ++this.passes
+
+		try {
+			return this.evaluator.pass(work)
+		} finally {
+			this.passId = outer
+		}
+	}
+
+	// Whether a rule's formula is one only the workbook's engine calculates (sheetsRead().engine), read once.
+	readsEngine(): boolean {
+		this.engineRead ??= this.sheetsRead().engine
+
+		return this.engineRead
 	}
 
 	// The rules on a range (a tile), in the order they apply.
@@ -432,20 +482,29 @@ export class SheetConditionalFormats {
 		}
 	}
 
-	// The formula's value as a scalar for a cell, or Unsupported.
+	// The formula's value as a scalar for a cell (by the workbook's engine where it is not calculated here), or
+	// Unsupported.
 	private formulaValue(rule: PreparedRule, index: number, row: number, col: number): Scalar {
 		const formula = rule.formulas[index]
+		const text = rule.texts[index]
 
-		if (formula === undefined) return null
-		if (formula instanceof Unsupported) throw formula
+		if (formula === undefined || text === undefined) return null
+
+		const position = { sheet: this.sheet, anchorRow: rule.anchorRow, anchorCol: rule.anchorCol, row, col }
+
+		if (formula instanceof Unsupported) {
+			const value = this.host.calculate?.(text, position)
+
+			if (value === undefined) throw formula
+
+			return this.evaluator.scalar(value)
+		}
 
 		const constant = !formula.relative && !formula.volatile
 
 		if (constant && rule.constants[index] !== undefined) return rule.constants[index] ?? null
 
-		const value = this.evaluator.scalar(
-			this.evaluator.evaluate(formula, { sheet: this.sheet, anchorRow: rule.anchorRow, anchorCol: rule.anchorCol, row, col })
-		)
+		const value = this.evaluator.scalar(this.evaluator.calculate(text, position))
 
 		if (constant) rule.constants[index] = value
 
@@ -680,17 +739,13 @@ export class SheetConditionalFormats {
 				return this.dxf(look, undecided, r, r.type === "uniqueValues" ? count === 1 : count > 1)
 			}
 			case "colorScale": {
-				const scale = r.colorScale
+				if (typeof value !== "number") return false
 
-				if (scale === null || typeof value !== "number" || scale.cfvos.length < 2 || scale.colors.length < scale.cfvos.length)
-					return false
+				const scale = this.resolved(rule, colorOf)
 
-				const stats = this.stats(rule)
-				const points = scale.cfvos.map(cfvo => this.cfvoValue(rule, cfvo, stats, rule.cfvoFormula(cfvo)))
+				if (scale?.kind !== "colorScale") return false
 
-				if (points.some(point => Number.isNaN(point))) return false
-
-				const colors = scale.colors.map(color => colorOf(color))
+				const { points, colors } = scale
 				let rgb = colors[0] ?? 0
 
 				if (value >= (points[points.length - 1] ?? 0)) {
@@ -716,14 +771,12 @@ export class SheetConditionalFormats {
 
 				if (bar === null || typeof value !== "number") return false
 
-				const stats = this.stats(rule)
-				const low = this.cfvoValue(rule, bar.min, stats, rule.cfvoFormula(bar.min))
-				const high = this.cfvoValue(rule, bar.max, stats, rule.cfvoFormula(bar.max))
+				const resolved = this.resolved(rule, colorOf)
 
-				if (Number.isNaN(low) || Number.isNaN(high)) return false
+				if (resolved?.kind !== "dataBar") return false
 
 				if (look.bar === null && undecided?.bar !== true) {
-					look.bar = barLook(bar, value, Math.min(low, high), Math.max(low, high), colorOf, rightToLeft)
+					look.bar = barLook(bar, value, resolved, rightToLeft)
 
 					if (!bar.showValue) look.hideValue = true
 				}
@@ -735,18 +788,20 @@ export class SheetConditionalFormats {
 
 				if (set === null || typeof value !== "number") return false
 
-				const stats = this.stats(rule)
-				const count = Math.min(iconCount(set.set), set.cfvos.length)
+				const resolved = this.resolved(rule, colorOf)
+
+				if (resolved?.kind !== "iconSet") return false
+
+				const { count, thresholds } = resolved
 				let index = 0
 
 				for (let i = 1; i < count; i++) {
-					const cfvo = set.cfvos[i] as Cfvo
-					const threshold = this.cfvoValue(rule, cfvo, stats, rule.cfvoFormula(cfvo))
+					const threshold = thresholds[i] ?? Number.NaN
 
 					if (Number.isNaN(threshold)) continue
 					const order = compareNumbers(value, threshold)
 
-					if (order > 0 || (cfvo.gte && order === 0)) index = i
+					if (order > 0 || ((set.cfvos[i] as Cfvo).gte && order === 0)) index = i
 				}
 
 				if (set.reverse) index = count - 1 - index
@@ -768,6 +823,95 @@ export class SheetConditionalFormats {
 
 				return this.dxf(look, undecided, r, ruleTruth(this.formulaValue(rule, 0, row, col)))
 			}
+		}
+	}
+
+	// What a scale, bar or icon set rule resolves (Resolved): kept on the rule for the pass under way, worked out anew
+	// outside one. A formula threshold not calculated here throws Unsupported for every cell, as it would unkept.
+	private resolved(rule: PreparedRule, colorOf: ColorOf): Resolved {
+		let resolved = rule.resolved
+
+		if (this.passId === 0 || rule.resolvedPass !== this.passId) {
+			try {
+				resolved = this.resolve(rule, colorOf)
+			} catch (error) {
+				if (!(error instanceof Unsupported)) throw error
+
+				resolved = error
+			}
+
+			rule.resolved = resolved
+			rule.resolvedPass = this.passId
+		}
+
+		if (resolved instanceof Unsupported) throw resolved
+
+		return resolved
+	}
+
+	private resolve(rule: PreparedRule, colorOf: ColorOf): Resolved {
+		const r = rule.rule
+
+		switch (r.type) {
+			case "colorScale": {
+				const scale = r.colorScale
+
+				if (scale === null || scale.cfvos.length < 2 || scale.colors.length < scale.cfvos.length) return null
+
+				const stats = this.stats(rule)
+				const points: number[] = []
+
+				for (const cfvo of scale.cfvos) {
+					const point = this.cfvoValue(rule, cfvo, stats, rule.cfvoFormula(cfvo))
+
+					if (Number.isNaN(point)) return null
+
+					points.push(point)
+				}
+
+				return { kind: "colorScale", points, colors: scale.colors.map(color => colorOf(color)) }
+			}
+			case "dataBar": {
+				const bar = r.dataBar
+
+				if (bar === null) return null
+
+				const stats = this.stats(rule)
+				const low = this.cfvoValue(rule, bar.min, stats, rule.cfvoFormula(bar.min))
+				const high = this.cfvoValue(rule, bar.max, stats, rule.cfvoFormula(bar.max))
+
+				if (Number.isNaN(low) || Number.isNaN(high)) return null
+
+				return {
+					kind: "dataBar",
+					low: Math.min(low, high),
+					high: Math.max(low, high),
+					fill: colorOf(bar.color),
+					negativeFill: colorOf(bar.negativeFill),
+					border: bar.border === null ? -1 : colorOf(bar.border),
+					negativeBorder: bar.border === null ? -1 : colorOf(bar.negativeBorder),
+					axisColor: bar.axisColor === null ? -1 : colorOf(bar.axisColor)
+				}
+			}
+			case "iconSet": {
+				const set = r.iconSet
+
+				if (set === null) return null
+
+				const stats = this.stats(rule)
+				const count = Math.min(iconCount(set.set), set.cfvos.length)
+				const thresholds: number[] = [Number.NaN]
+
+				for (let i = 1; i < count; i++) {
+					const cfvo = set.cfvos[i] as Cfvo
+
+					thresholds.push(this.cfvoValue(rule, cfvo, stats, rule.cfvoFormula(cfvo)))
+				}
+
+				return { kind: "iconSet", count, thresholds }
+			}
+			default:
+				return null
 		}
 	}
 
@@ -911,11 +1055,10 @@ export class SheetConditionalFormats {
 function barLook(
 	bar: NonNullable<CfRule["dataBar"]>,
 	value: number,
-	low: number,
-	high: number,
-	colorOf: ColorOf,
+	resolved: Extract<Resolved, { readonly kind: "dataBar" }>,
 	rightToLeft: boolean
 ): CfBarLook {
+	const { low, high } = resolved
 	const clamped = Math.max(low, Math.min(high, value))
 	const negative = clamped < 0
 	let start = 0
@@ -963,9 +1106,9 @@ function barLook(
 		start,
 		end,
 		axis,
-		fill: colorOf(negative ? bar.negativeFill : bar.color),
-		border: bar.border === null ? -1 : colorOf(negative ? bar.negativeBorder : bar.border),
-		axisColor: Number.isNaN(axis) || bar.axisColor === null ? -1 : colorOf(bar.axisColor),
+		fill: negative ? resolved.negativeFill : resolved.fill,
+		border: negative ? resolved.negativeBorder : resolved.border,
+		axisColor: Number.isNaN(axis) ? -1 : resolved.axisColor,
 		flags: bar.gradient ? CfBarFlag.GRADIENT : 0
 	}
 }

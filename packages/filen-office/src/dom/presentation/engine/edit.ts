@@ -18,6 +18,7 @@ import { readSlidePart } from "../../../core/pptx/read/slide"
 import { G, P_MAIN, partReader } from "../../../core/pptx/read/xml"
 import { sourcePictureFill } from "../../../core/pptx/write/emit/picture"
 import { DeckTally } from "../../../core/presentation/budget"
+import { renumberedSlides } from "../../../core/presentation/slideNumbers"
 import {
 	applyAll,
 	applyOp,
@@ -89,6 +90,7 @@ import { bindSaveHistory, deckTurn, saveHistoryOf, type SaveHistory } from "../s
 import { pruneReleased } from "../prune"
 import { odpParts } from "./open/odp"
 import { pptxParts } from "./open/pptx"
+import { pinSlides } from "./residency"
 import { autofitOp, textSeedOf } from "./text"
 import { isRefused } from "../../../core/presentation/refusal"
 
@@ -215,6 +217,7 @@ function stateOf(session: EngineSession): EditState {
 		const slide = step.op.slide
 		const notes = notesTarget(session.deck, slide)
 		const box = notes === undefined ? undefined : notesBoxOf(session.deck, notes)
+		const list = session.deck.slides
 
 		if (isRefused(applyAll(session.deck, step.inverse.ops, contextFor(session, state)))) return
 
@@ -222,7 +225,7 @@ function stateOf(session: EngineSession): EditState {
 
 		if (notes !== undefined) setDormantNotes(session, { slide, op: step.op, notes, box, origin: originOf(state, revision) })
 
-		changed(session, state, step.touches)
+		changed(session, state, step.touches, list)
 	}
 	const saveHistory: SaveHistory = {
 		get revision() {
@@ -1103,6 +1106,9 @@ function slidesOf(touches: readonly Touch[]): Set<SlideRef> {
 async function prove(session: EngineSession, state: EditState, node: SlideNode, options: EditOptions): Promise<void> {
 	if (state.proved.has(node.ref) || node.kind !== "slide") return
 
+	// A slide the edits judged stays parsed (its tally reads this model).
+	pinSlides(session, [node.ref])
+
 	const parts = partsOf(session)
 	const document = parts.document(node.part)
 
@@ -1623,8 +1629,14 @@ function burstOf(op: DeckOp): string | undefined {
 	return undefined
 }
 
-function changed(session: EngineSession, state: EditState, touches: readonly Touch[]): void {
+// `list` is the deck's slide list before the step: an apply replaces `deck.slides` and never changes it in place, so
+// holding the array costs nothing and a step that left the list alone leaves the same array.
+function changed(session: EngineSession, state: EditState, touches: readonly Touch[], list: readonly SlideRef[]): void {
 	const deck = session.deck
+
+	// What the history's ops and fingerprints name stays parsed for the session.
+	pinSlides(session, slidesOf(touches))
+
 	// The slide list (its order, and each slide's hidden flag) and the sections, re-sent when an op changed them.
 	const listChanged = touches.some(
 		touch =>
@@ -1648,7 +1660,7 @@ function changed(session: EngineSession, state: EditState, touches: readonly Tou
 		dirtyBytes: state.history.dirtyBytes,
 		canUndo: state.history.canUndo,
 		canRedo: state.history.canRedo,
-		slides: [...slidesOf(touches)].filter(ref => deck.slides.includes(ref)),
+		slides: changedSlides(deck, touches, list),
 		...(listChanged || showChanged || designChanged
 			? {
 					info: {
@@ -1673,6 +1685,23 @@ function changed(session: EngineSession, state: EditState, touches: readonly Tou
 				}
 			: {})
 	})
+}
+
+// The listed slides a step changed: the ones it touched, and those a list change renumbered (a slide-number field
+// shows its place without the step touching it).
+function changedSlides(deck: Deck, touches: readonly Touch[], list: readonly SlideRef[]): SlideRef[] {
+	const touched = slidesOf(touches)
+
+	if (list === deck.slides) return [...touched].filter(ref => deck.slides.includes(ref))
+
+	// The renumbered refs come from the list itself; a touched ref is checked against it once.
+	const listed = new Set(deck.slides)
+	const out = new Set<SlideRef>()
+
+	for (const ref of touched) if (listed.has(ref)) out.add(ref)
+	for (const ref of renumberedSlides(deck, list)) out.add(ref)
+
+	return [...out]
 }
 
 // A slide delete turned jumps to the deleted slides into "next slide": the page is told (its inverse holds them).
@@ -1869,6 +1898,7 @@ async function applyStep(
 	// Notes started with nothing in them on a slide without notes: nothing the user sees yet (provisional).
 	const provisional =
 		op.family === "notes" && op.kind === "setNotes" && op.body.paragraphs.length === 0 && deck.nodes.get(op.slide)?.notes === undefined
+	const list = deck.slides
 	const result = applyOp(deck, op, contextFor(session, state))
 
 	if (result.kind === "refused") return refusedResult(result)
@@ -1914,7 +1944,7 @@ async function applyStep(
 		},
 		{ continues: continuesNotes(deck, state.history, result.op), provisional }
 	)
-	changed(session, state, touches)
+	changed(session, state, touches, list)
 	reportJumps(session, result.op, result.inverse)
 
 	return { ok: true, revision: state.history.revision, dirty: state.history.dirty }
@@ -1938,12 +1968,13 @@ async function step(
 			const provisional = history.provisionalTop()
 
 			if (provisional !== undefined) {
+				const list = session.deck.slides
 				const back = applyAll(session.deck, provisional.inverse.ops, contextFor(session, state))
 
 				if (isRefused(back)) return refusedResult(back)
 
 				history.retract()
-				changed(session, state, provisional.touches)
+				changed(session, state, provisional.touches, list)
 			}
 		}
 
@@ -1954,6 +1985,7 @@ async function step(
 		// A continued step redoes what the step it continues made first (its notes slide, then their text).
 		const ops = direction === "undo" ? entry.inverse.ops : entry.lead === undefined ? [entry.op] : [entry.lead, entry.op]
 		const base = session.package
+		const list = session.deck.slides
 		const attempt = async (): Promise<ReturnType<typeof applyAll>> => {
 			try {
 				for (const op of ops) await prepare(session, state, op, context.slicing, options)
@@ -1982,7 +2014,7 @@ async function step(
 			history.redone()
 		}
 
-		changed(session, state, entry.touches)
+		changed(session, state, entry.touches, list)
 
 		const seed = await seedFor(context, open, entry.touches)
 
@@ -2026,12 +2058,13 @@ async function retract(context: CallContext, asked: number, options: EditOptions
 		// A prepare may have yielded: the step must still be the one to take back.
 		if (history.retractable(revision) !== entry) return { ok: false, refusal: "stale" }
 
+		const list = session.deck.slides
 		const result = applyAll(session.deck, entry.inverse.ops, contextFor(session, state))
 
 		if (isRefused(result)) return refusedResult(result)
 
 		history.retract()
-		changed(session, state, entry.touches)
+		changed(session, state, entry.touches, list)
 
 		return { ok: true, revision: history.revision, dirty: history.dirty }
 	})
@@ -2141,12 +2174,13 @@ async function revert(
 				break
 			}
 
+			const list = session.deck.slides
 			const result = applyAll(session.deck, entry.inverse.ops, contextFor(session, state))
 
 			if (isRefused(result)) break
 
 			history.undone()
-			changed(session, state, entry.touches)
+			changed(session, state, entry.touches, list)
 
 			if (related(entry)) {
 				count++
@@ -2167,12 +2201,12 @@ async function revert(
 			// A step that keeps a refused part changed after all goes again (a step named by `edits` never is one).
 			if (named === undefined && touched()) {
 				const entry = history.peekUndo()
-
+				const list = session.deck.slides
 				const back = entry === undefined ? undefined : applyAll(session.deck, entry.inverse.ops, contextFor(session, state))
 
 				if (entry !== undefined && back !== undefined && !isRefused(back)) {
 					history.undone()
-					changed(session, state, entry.touches)
+					changed(session, state, entry.touches, list)
 				}
 
 				count++

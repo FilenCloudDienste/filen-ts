@@ -736,7 +736,15 @@ function spPrXml(context: EmitContext, shape: ShapeNode, tag: string, source: nu
 			: r !== undefined && sourceXfrm >= 0 && sameModel(shape.xfrm, readXfrm(r, sourceXfrm))
 	let failure: Refused | undefined
 
-	if (source >= 0 && props === undefined && (xfrmSame || (pristine === undefined && sourceXfrm < 0 && shape.xfrm === undefined)))
+	// A placeholder Reset Slide put back to its layout's formatting (model.ts formatReset) drops the source's groups.
+	const reset = shape.formatReset === true
+
+	if (
+		source >= 0 &&
+		props === undefined &&
+		!reset &&
+		(xfrmSame || (pristine === undefined && sourceXfrm < 0 && shape.xfrm === undefined))
+	)
 		return out.hole(source)
 
 	const value = (written: string | Refused): string => {
@@ -756,7 +764,7 @@ function spPrXml(context: EmitContext, shape: ShapeNode, tag: string, source: nu
 			write: node =>
 				props?.geometry !== undefined
 					? geometryXml(props.geometry)
-					: node >= 0
+					: node >= 0 && !reset
 						? "keep"
 						: source < 0 && shape.kind !== "grpSp" && shape.ph === undefined
 							? '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
@@ -764,18 +772,18 @@ function spPrXml(context: EmitContext, shape: ShapeNode, tag: string, source: nu
 		},
 		{
 			match: (local, g) => g === G.A && FILL_LOCALS.has(local),
-			write: node => (props?.fill !== undefined ? value(fillMarkup(context, props.fill)) : node >= 0 ? "keep" : "")
+			write: node => (props?.fill !== undefined ? value(fillMarkup(context, props.fill)) : node >= 0 && !reset ? "keep" : "")
 		},
 		{
 			match: (local, g) => g === G.A && local === "ln",
-			write: node => (props?.ln !== undefined ? value(lineMarkup(context, props.ln)) : node >= 0 ? "keep" : "")
+			write: node => (props?.ln !== undefined ? value(lineMarkup(context, props.ln)) : node >= 0 && !reset ? "keep" : "")
 		},
 		{
 			match: (local, g) => g === G.A && (local === "effectLst" || local === "effectDag"),
-			write: node => (props?.effects !== undefined ? effectListXml(props.effects) : node >= 0 ? "keep" : "")
+			write: node => (props?.effects !== undefined ? effectListXml(props.effects) : node >= 0 && !reset ? "keep" : "")
 		},
-		{ match: (local, g) => g === G.A && local === "scene3d", write: () => "keep" },
-		{ match: (local, g) => g === G.A && local === "sp3d", write: () => "keep" },
+		{ match: (local, g) => g === G.A && local === "scene3d", write: () => (reset ? "" : "keep") },
+		{ match: (local, g) => g === G.A && local === "sp3d", write: () => (reset ? "" : "keep") },
 		{ match: (local, g) => g === G.A && local === "extLst", write: () => "keep" }
 	]
 
@@ -889,7 +897,9 @@ export function shapeElement(context: EmitContext, shape: ShapeNode): EmitResult
 			slots.push(spPr, style, {
 				match: (local, g) => g === G.P && local === "txBody",
 				write: node =>
-					node >= 0 && pristine !== undefined && sameTextBody(context, shape, pristine) ? "keep" : textSlot(context, shape, take)
+					node >= 0 && shape.formatReset !== true && pristine !== undefined && sameTextBody(context, shape, pristine)
+						? "keep"
+						: textSlot(context, shape, take)
 			})
 			break
 		case "cxnSp":

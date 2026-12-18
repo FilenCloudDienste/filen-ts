@@ -303,7 +303,7 @@ export function pptxGeometry(document: XmlDocument, epoch: number): (shape: Shap
 	return shape => {
 		const src = shape.src
 
-		if (src?.format !== "pptx" || src.epoch !== epoch || !r.is(src.node, G.P, "sp")) return undefined
+		if (src?.format !== "pptx" || src.epoch !== epoch || shape.formatReset === true || !r.is(src.node, G.P, "sp")) return undefined
 
 		const spPr = r.child(src.node, G.P, "spPr")
 

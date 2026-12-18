@@ -165,9 +165,34 @@ export function serveDocxPdfWorker(
 ): void {
 	const running = new Map<number, { aborted: boolean; reason?: unknown }>()
 	const post = (message: DocxPdfFromWorker): void => scope.post(message, [])
+	// A snapshot's pictures, asked of the page as the painter reaches them (its reader stays there).
+	const reads = new Map<number, (bytes: Uint8Array | null) => void>()
+	let nextRead = 0
+	const withReader = (document: DocxPdfDocument, id: number): DocxPdfDocument =>
+		document.mediaPages === undefined || document.readMedia !== undefined
+			? document
+			: {
+					...document,
+					readMedia: part =>
+						new Promise(resolve => {
+							const request = nextRead++
+
+							reads.set(request, resolve)
+							post({ type: "media", id, request, part })
+						})
+				}
 
 	scope.listen(data => {
 		if (!isDocxPdfRequest(data)) return
+
+		if (data.type === "media") {
+			const resolve = reads.get(data.request)
+
+			reads.delete(data.request)
+			resolve?.(data.bytes)
+
+			return
+		}
 
 		if (data.type === "cancel") {
 			const signal = running.get(data.id)
@@ -192,7 +217,7 @@ export function serveDocxPdfWorker(
 				const exported =
 					input.kind === "bytes"
 						? await exportDocxPdf(input.bytes, services(input), assets, run)
-						: await paintDocxPdf(input.document, assets, run, services(input))
+						: await paintDocxPdf(withReader(input.document, id), assets, run, services(input))
 
 				post({ type: "done", id, blob: exported.blob, report: reportOf(exported.report) })
 			} catch (error) {

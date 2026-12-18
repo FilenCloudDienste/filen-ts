@@ -109,6 +109,13 @@ function types(session: DocxEditorSession): string[] {
 }
 
 describe("ODT editing backend", () => {
+	it("names the format the editor's settings are kept to (an RTF backend none)", async () => {
+		const { document } = await editing(ODT)
+
+		expect(rtfEditingBackend(document, Promise.resolve([]), "ODT").format).toBe("odt")
+		expect(rtfEditingBackend(document, Promise.resolve([])).format).toBeUndefined()
+	})
+
 	it("saves an untouched document as its own bytes", async () => {
 		const { save } = await editing(ODT)
 

@@ -1,17 +1,22 @@
 import { SliceClock, type Slicing } from "../../core/slicing"
-import { nfcWithMap } from "../../core/text/nfc"
+import { nfcWithMap, type NfcText } from "../../core/text/nfc"
 import { documentTagged } from "./structGate"
 import type { PdfDocument } from "./types"
 
 // Find over a document's text content, the same items pdf.js's text layer draws one span each for, so a match
-// maps straight onto the spans it covers. Text is extracted once per page on first search and kept for the
-// next query; the search yields to the host between slices.
+// maps straight onto the spans it covers. Text is extracted once per page on first search and kept (with its NFC
+// form) for the next query; the search yields to the host between slices and hands over the matches found so far
+// while it runs, so a long document shows its first matches before every page is read.
 
 // The most matches a find reports; one more is looked for, so the viewer can tell there are more.
 export const PDF_FIND_LIMIT = 10_000
 
 // Ints per match: page (1-based), first item, offset in it, last item, offset after the match in it.
 export const PDF_FIND_INTS = 5
+
+// The least time between two hand-overs of a running search's matches so far (ms): often enough to look live,
+// rarely enough that the host is not redrawn every slice.
+export const PDF_FIND_PARTIAL_MS = 250
 
 export interface PdfPageText {
 	// The items' text in order, with "\n" after an item that ends a line.
@@ -80,11 +85,19 @@ function itemAt(page: PdfPageText, at: number): number {
 	return lo
 }
 
-// Appends the matches in one page's text to `out`; true once `limit` matches are there.
-export function findInPage(page: PdfPageText, pageNumber: number, pattern: RegExp, out: number[], limit: number): boolean {
+// Appends the matches in one page's text to `out`; true once `limit` matches are there. `normalized` is the page's
+// text in NFC (nfcWithMap), passed by a caller that keeps it across queries.
+export function findInPage(
+	page: PdfPageText,
+	pageNumber: number,
+	pattern: RegExp,
+	out: number[],
+	limit: number,
+	normalized?: NfcText
+): boolean {
 	if (page.starts.length === 0) return out.length / PDF_FIND_INTS >= limit
 
-	const { text, starts, ends } = nfcWithMap(page.text)
+	const { text, starts, ends } = normalized ?? nfcWithMap(page.text)
 
 	pattern.lastIndex = 0
 
@@ -149,6 +162,8 @@ export class PdfFinder {
 	private readonly document: PdfDocument
 	private readonly slicing: Slicing | undefined
 	private readonly texts: (PdfPageText | undefined)[] = []
+	// Each searched page's text in NFC, made on its first search (a reader of the text alone never needs it).
+	private readonly normalized: (NfcText | undefined)[] = []
 
 	constructor(document: PdfDocument, slicing?: Slicing) {
 		this.document = document
@@ -179,12 +194,15 @@ export class PdfFinder {
 		return text
 	}
 
-	// Every match in the document, in page order. Null when `signal` aborted it (a newer query).
+	// Every match in the document, in page order. Null when `signal` aborted it (a newer query). `onPartial` is handed
+	// the matches found so far while the search runs (when it gives the host a turn and more were found, at most once
+	// every PDF_FIND_PARTIAL_MS): matches only ever add on after them, so an index into one stays valid in the next.
 	async search(
 		query: string,
 		caseSensitive: boolean,
 		signal: PdfFindSignal,
-		limit: number = PDF_FIND_LIMIT
+		limit: number = PDF_FIND_LIMIT,
+		onPartial?: (partial: PdfFindResult) => void
 	): Promise<PdfFindResult | null> {
 		const pattern = pdfFindPattern(query, caseSensitive)
 
@@ -193,6 +211,8 @@ export class PdfFinder {
 		const clock = this.slicing === undefined ? undefined : new SliceClock(this.slicing)
 		const out: number[] = []
 		const looking = limit + 1
+		let published = 0
+		let publishedAt = Number.NEGATIVE_INFINITY
 
 		for (let pageNumber = 1; pageNumber <= this.document.numPages; pageNumber++) {
 			const known = this.texts[pageNumber - 1]
@@ -200,10 +220,23 @@ export class PdfFinder {
 
 			if (signal.aborted) return null
 
-			const full = findInPage(text, pageNumber, pattern, out, looking)
+			let normalized = this.normalized[pageNumber - 1]
+
+			if (normalized === undefined && text.starts.length > 0) {
+				normalized = nfcWithMap(text.text)
+				this.normalized[pageNumber - 1] = normalized
+			}
+
+			const full = findInPage(text, pageNumber, pattern, out, looking, normalized)
 
 			if (full) break
 			if (clock?.due === true) {
+				if (onPartial !== undefined && out.length > published && clock.now() - publishedAt >= PDF_FIND_PARTIAL_MS) {
+					published = out.length
+					publishedAt = clock.now()
+					onPartial({ matches: Int32Array.from(out), capped: false })
+				}
+
 				await clock.pause()
 
 				if (signal.aborted) return null
@@ -218,5 +251,6 @@ export class PdfFinder {
 
 	dispose(): void {
 		this.texts.length = 0
+		this.normalized.length = 0
 	}
 }

@@ -392,8 +392,17 @@ export function countRange(session: DocxEditorSession, from: number, to: number,
 
 // ---- lines ----------------------------------------------------------------------------------------------
 
-// Lines a page shows of the body, and of notes and text boxes: kept per page laid out.
-const PAGE_LINES = new WeakMap<PageDisplayList, { readonly body: number; readonly notes: number }>()
+// Lines a page shows of the body, and of notes and text boxes: kept per layout of a page (PageDisplayList.content, which
+// an evicted page keeps).
+const PAGE_LINES = new WeakMap<object, PageLines>()
+
+interface PageLines {
+	readonly body: number
+	readonly notes: number
+}
+
+// Evicted pages laid out again at once to count their lines.
+const COUNT_BATCH = 16
 
 // The region line `line` of `page` is in, or -1 (no source, or a segment continuing the same row past a float).
 function lineRegion(page: PageDisplayList, line: number): number {
@@ -410,8 +419,9 @@ function isNoteRegion(region: number): boolean {
 	return region === Region.FOOTNOTE || region === Region.ENDNOTE || region === Region.TEXTBOX
 }
 
-function pageLines(page: PageDisplayList): { readonly body: number; readonly notes: number } {
-	let lines = PAGE_LINES.get(page)
+// The lines of a page showing what it shows (an evicted one has none to count).
+function pageLines(page: PageDisplayList): PageLines {
+	let lines = PAGE_LINES.get(page.content)
 
 	if (lines === undefined) {
 		let body = 0
@@ -425,10 +435,42 @@ function pageLines(page: PageDisplayList): { readonly body: number; readonly not
 		}
 
 		lines = { body, notes }
-		PAGE_LINES.set(page, lines)
+		PAGE_LINES.set(page.content, lines)
 	}
 
 	return lines
+}
+
+// Each of pages [first, last] with its lines, counted once per layout of the page: evicted pages not counted yet are
+// laid out again for it, a few at a time (one the layout has not laid out again yet is passed over).
+function eachPageLines(editor: PagedEditor, first: number, last: number, each: (lines: PageLines) => void): void {
+	for (let index = first; index <= last; index++) {
+		const info = editor.pageInfo(index)
+
+		if (info === undefined) continue
+
+		const kept = PAGE_LINES.get(info.content)
+
+		if (kept !== undefined || info.resident) {
+			each(kept ?? pageLines(info))
+
+			continue
+		}
+
+		let end = index
+
+		while (end < last && end - index < COUNT_BATCH - 1) {
+			const next = editor.pageInfo(end + 1)
+
+			if (next === undefined || next.resident || PAGE_LINES.has(next.content)) break
+
+			end++
+		}
+
+		for (const page of editor.peekPages(index, end)) if (page?.resident === true) each(pageLines(page))
+
+		index = end
+	}
 }
 
 // Word's line count: the lines laid out of the body (headers, footers and line numbers left out), and with the
@@ -436,15 +478,9 @@ function pageLines(page: PageDisplayList): { readonly body: number; readonly not
 export function docxLineCount(editor: PagedEditor, options: DocxWordCountOptions = {}): number {
 	let count = 0
 
-	for (let index = 0; index < editor.pageCount; index++) {
-		const page = editor.page(index)
-
-		if (page === undefined) continue
-
-		const lines = pageLines(page)
-
+	eachPageLines(editor, 0, editor.pageCount - 1, lines => {
 		count += lines.body + (options.notesAndTextBoxes === true ? lines.notes : 0)
-	}
+	})
 
 	return count
 }
@@ -464,7 +500,12 @@ export function docxRangeLayout(
 
 	let lines = 0
 
-	for (let index = start.page; index <= end.page; index++) {
+	// The pages between the ends are counted whole.
+	eachPageLines(editor, start.page + 1, end.page - 1, counted => {
+		lines += counted.body
+	})
+
+	for (const index of start.page === end.page ? [start.page] : [start.page, end.page]) {
 		const page = editor.page(index)
 
 		if (page === undefined) continue

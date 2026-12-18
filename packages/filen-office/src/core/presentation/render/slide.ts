@@ -102,26 +102,48 @@ interface Entry {
 	readonly slideSpace: boolean
 }
 
-// What a render keeps between calls for one host: themes, and the per-slide scratch documents by the revisions they
-// were built from.
-interface RenderCache {
-	readonly themes: ThemeCache
-	// Most recently rendered first out last: bounded, so rendering every slide of a long deck keeps a window only.
-	readonly scratch: Map<SlideNode, { readonly key: string; readonly built: Scratch }>
+// Layouts and masters whose art is kept (the levels under the slides of the scratch window).
+const ART_CACHE = 16
+
+interface Held<T> {
+	readonly key: string
+	readonly built: T
 }
 
+// What a render keeps between calls for one host: themes, the per-slide scratch documents and the layouts' and
+// masters' art, each by the revisions it was built from. Most recently rendered first out last: bounded, so rendering
+// every slide of a long deck keeps a window only.
+interface RenderCache {
+	readonly themes: ThemeCache
+	readonly scratch: Map<SlideNode, Held<SlideScratch>>
+	// A layout's or master's shapes that are no placeholder, as drawn on the nodes under it: built once for every slide
+	// on that level, and kept across edits to those slides.
+	readonly art: Map<SlideNode, Held<Scratch>>
+}
+
+// One scratch document: the resolved markup of one owner's elements, parsed once.
 interface Scratch {
 	readonly writer: ScratchWriter
 	readonly document: XmlDocument
+	readonly reader: DrawingReader
 	readonly entries: readonly Entry[]
 	// Per entry: its p:spTree in the scratch document, or -1 (frames).
 	readonly trees: readonly number[]
 	readonly texts: readonly TextTarget[]
 	// Group-nested frames, by the index their placeholder element carries.
 	readonly frames: readonly ShapeNode[]
-	readonly background: number
 	// Per entry: whether a custom geometry in it has more path commands than one shape may (refused, not drawn).
 	readonly overPath: readonly boolean[]
+	// The custom-geometry path commands of the entries within the per-shape budget.
+	readonly commands: number
+}
+
+// What a node draws, back to front: the art of each inherited level it shows (shared), then its own document, whose
+// first element is the background.
+interface SlideScratch {
+	readonly parts: readonly Scratch[]
+	readonly own: Scratch
+	readonly background: number
 }
 
 const caches = new WeakMap<RenderServices, RenderCache>()
@@ -130,11 +152,31 @@ function cacheOf(services: RenderServices): RenderCache {
 	let cache = caches.get(services)
 
 	if (cache === undefined) {
-		cache = { themes: new ThemeCache(services), scratch: new Map() }
+		cache = { themes: new ThemeCache(services), scratch: new Map(), art: new Map() }
 		caches.set(services, cache)
 	}
 
 	return cache
+}
+
+// The value held for `node` when it was built from `key`, else built now; kept as the most recent, the oldest past
+// `limit` dropped.
+function remembered<T>(map: Map<SlideNode, Held<T>>, node: SlideNode, key: string, limit: number, build: () => T): T {
+	let held = map.get(node)
+
+	map.delete(node)
+
+	if (held?.key !== key) held = { key, built: build() }
+
+	map.set(node, held)
+
+	for (const oldest of map.keys()) {
+		if (map.size <= limit) break
+
+		map.delete(oldest)
+	}
+
+	return held.built
 }
 
 const FRAME_MARK = "foFrame"
@@ -161,31 +203,30 @@ function roleOf(owner: SlideNode, shape: ShapeNode): LayerRole {
 	}
 }
 
-// The shapes that paint on `node`, back to front, with their owners.
-function paintingShapes(deck: Deck, node: SlideNode): { owner: SlideNode; shape: ShapeNode }[] {
-	const out: { owner: SlideNode; shape: ShapeNode }[] = []
-	const chain = chainOf(deck, node)
-	const inherited = chain.slice(1)
+// The inherited levels whose art paints on a node of `chain` (chain[0]), back to front.
+function shownLevels(chain: readonly SlideNode[]): SlideNode[] {
+	const out: SlideNode[] = []
 
 	// Each inherited level shows when every level below it allows master shapes (a slide's showMasterSp hides its
 	// layout's and its master's shapes; a layout's hides its master's).
-	for (let k = inherited.length - 1; k >= 0; k--) {
-		const level = inherited[k]
+	for (let k = chain.length - 1; k >= 1; k--) {
+		const level = chain[k]
 
 		if (level === undefined) continue
 
 		let shown = true
 
-		for (let below = 0; below <= k; below++) if (chain[below]?.showMasterShapes === false) shown = false
+		for (let below = 0; below < k; below++) if (chain[below]?.showMasterShapes === false) shown = false
 
-		if (!shown) continue
-
-		for (const shape of level.shapes) if (shape.ph === undefined && !shape.hidden) out.push({ owner: level, shape })
+		if (shown) out.push(level)
 	}
 
-	for (const shape of node.shapes) if (!shape.hidden) out.push({ owner: node, shape })
-
 	return out
+}
+
+// A level's shapes that paint on the nodes under it (never its placeholders).
+function artShapes(level: SlideNode): ShapeNode[] {
+	return level.shapes.filter(shape => shape.ph === undefined && !shape.hidden)
 }
 
 function slideXfrm(deck: Deck): Xfrm {
@@ -480,45 +521,49 @@ function backgroundMarkup(writer: ScratchWriter, services: RenderServices, deck:
 	writer.push(`</p:spPr>${style}</p:sp></p:spTree>`)
 }
 
-function buildScratch(deck: Deck, node: SlideNode, services: RenderServices): Scratch {
+// The scratch document of `owner`'s `shapes`. `own`: the shapes of the node rendered (their placeholder chains and
+// text boxes for the editor), after the node's background; else a level's art as drawn on the nodes under it, which
+// depends on that level and its chain only.
+function buildScratch(
+	deck: Deck,
+	owner: SlideNode,
+	shapes: readonly ShapeNode[],
+	own: boolean,
+	services: RenderServices
+): { readonly scratch: Scratch; readonly background: number } {
 	const writer = new ScratchWriter(services)
 	const entries: Entry[] = []
 	const texts: TextTarget[] = []
 	const frames: ShapeNode[] = []
-	const painting = paintingShapes(deck, node)
-
 	const budgets = budgetsOf(services)
 
-	if (painting.length > budgets.shapesPerSlide) throw new PresentationError("tooLarge", "shapes per slide")
+	if (own) backgroundMarkup(writer, services, deck, owner)
 
-	backgroundMarkup(writer, services, deck, node)
-
-	for (const painted of painting) {
-		const owner = painted.owner
-		const shape = olePicture(services, painted.shape) ?? painted.shape
-		const chain = owner === node ? placeholderChain(deck, owner, shape) : []
+	for (const painted of shapes) {
+		const shape = olePicture(services, painted) ?? painted
+		const chain = own ? placeholderChain(deck, owner, shape) : []
 		const levels = resolveLevels(services, owner, shape, chain)
 		const slideSpace = (shape.kind === "ink" || shape.kind === "opaque") && levels[0]?.source !== undefined
 		const xfrm = slideSpace ? slideXfrm(deck) : resolvedXfrm(levels)
-		const entry: Entry = { owner, shape, role: roleOf(owner, painted.shape), levels, chain, xfrm, slideSpace }
+		const entry: Entry = { owner, shape, role: roleOf(owner, painted), levels, chain, xfrm, slideSpace }
 
 		entries.push(entry)
 
 		if (shape.kind === "frame") continue
 
 		writer.push("<p:spTree>")
-		writeElement(writer, deck, services, owner, shape, levels, chain, xfrm, !slideSpace, texts, frames, 0, owner === node)
+		writeElement(writer, deck, services, owner, shape, levels, chain, xfrm, !slideSpace, texts, frames, 0, own)
 		writer.push("</p:spTree>")
 	}
 
 	const document = parseXml(new TextEncoder().encode(writer.finish()))
 	const root = document.documentElement()
-	const background = document.firstChildElement(root)
+	const background = own ? document.firstChildElement(root) : -1
 	const trees: number[] = []
 	const overPath: boolean[] = []
 	const reader = drawingReader(document)
-	let tree = document.nextSiblingElement(background)
-	let slideCommands = 0
+	let tree = own ? document.nextSiblingElement(background) : document.firstChildElement(root)
+	let commands = 0
 
 	for (const entry of entries) {
 		if (entry.shape.kind === "frame") {
@@ -532,16 +577,53 @@ function buildScratch(deck: Deck, node: SlideNode, services: RenderServices): Sc
 			trees.push(tree)
 			overPath.push(over)
 
-			if (!over) slideCommands += most.total
+			if (!over) commands += most.total
 
 			tree = next
 		}
 	}
 
-	// Counted from the markup, before any geometry is evaluated into the display list.
-	if (slideCommands > budgets.pathCommandsPerSlide) throw new PresentationError("tooLarge", "path commands on a slide")
+	return { scratch: { writer, document, reader, entries, trees, texts, frames, overPath, commands }, background }
+}
 
-	return { writer, document, entries, trees, texts, frames, background, overPath }
+// What `node` draws: its inherited levels' art from the cache (rebuilt only when that level or its chain changed),
+// then its own shapes. Refused past the per-slide shape and path-command budgets.
+function slideScratch(
+	deck: Deck,
+	node: SlideNode,
+	chain: readonly SlideNode[],
+	services: RenderServices,
+	cache: RenderCache
+): SlideScratch {
+	const budgets = budgetsOf(services)
+	const levels = shownLevels(chain)
+	const ownShapes = node.shapes.filter(shape => !shape.hidden)
+	let count = ownShapes.length
+
+	for (const level of levels) for (const shape of level.shapes) if (shape.ph === undefined && !shape.hidden) count++
+
+	if (count > budgets.shapesPerSlide) throw new PresentationError("tooLarge", "shapes per slide")
+
+	const parts = levels.map(level =>
+		remembered(
+			cache.art,
+			level,
+			revisionKey(deck, chainOf(deck, level)),
+			ART_CACHE,
+			() => buildScratch(deck, level, artShapes(level), false, services).scratch
+		)
+	)
+	const { scratch: own, background } = buildScratch(deck, node, ownShapes, true, services)
+	let commands = own.commands
+
+	for (const part of parts) commands += part.commands
+
+	// Counted from the markup, before any geometry is evaluated into the display list.
+	if (commands > budgets.pathCommandsPerSlide) throw new PresentationError("tooLarge", "path commands on a slide")
+
+	parts.push(own)
+
+	return { parts, own, background }
 }
 
 function budgetsOf(services: RenderServices): PresentationBudgets {
@@ -725,33 +807,13 @@ async function renderOnce(
 	// Every await (a slice pause, a picture's bytes, a diagram's relayout) can let an edit land. A parent change bumps
 	// the child's revision, so comparing the levels read here covers a chain that changed shape.
 	const stale = (): boolean => !final && stampChanged(deck, stamp)
-	let cached = cache.scratch.get(node)
-
-	cache.scratch.delete(node)
-
-	if (cached?.key !== key) cached = { key, built: buildScratch(deck, node, services) }
-
-	cache.scratch.set(node, cached)
-
-	for (const oldest of cache.scratch.keys()) {
-		if (cache.scratch.size <= SCRATCH_CACHE) break
-
-		cache.scratch.delete(oldest)
-	}
-
-	const scratch = cached.built
+	const scratch = remembered(cache.scratch, node, key, SCRATCH_CACHE, () => slideScratch(deck, node, chain, services, cache))
 	const theme = cache.themes.of(deck, node)
-	const scratchReader = drawingReader(scratch.document)
-	const images = (id: string): ReturnType<ScratchWriter["image"]> => scratch.writer.image(id)
+	const own = scratch.own
+	const images = (id: string): ReturnType<ScratchWriter["image"]> => own.writer.image(id)
 	const backgroundList = new DrawingList()
 
-	convertShapeTree(
-		{ list: backgroundList, theme, images, effects: false },
-		scratch.document,
-		scratch.background,
-		deck.size.cx,
-		deck.size.cy
-	)
+	convertShapeTree({ list: backgroundList, theme, images, effects: false }, own.document, scratch.background, deck.size.cx, deck.size.cy)
 
 	const background = (await finishPictures(backgroundList, services, report)).list
 
@@ -762,66 +824,67 @@ async function renderOnce(
 
 	tally.add(background.itemCount, background.commandCount)
 
-	for (let k = 0; k < scratch.entries.length; k++) {
-		const entry = scratch.entries[k]
+	for (const part of scratch.parts) {
+		for (let k = 0; k < part.entries.length; k++) {
+			const entry = part.entries[k]
 
-		if (entry === undefined) continue
+			if (entry === undefined) continue
 
-		const first = layers.length
+			const first = layers.length
 
-		if (scratch.overPath[k] === true) {
-			report.refuse("custGeom:tooLarge")
-			layers.push({
-				...layerBase(entry, entry.shape.id),
-				drawing: emptyDrawing(entry.xfrm.cx / EMU_PER_PX, entry.xfrm.cy / EMU_PER_PX),
-				matrix: entryMatrix(entry)
-			})
-		} else {
-			await renderEntry(
-				deck,
-				node,
-				entry,
-				scratch,
-				scratch.trees[k] ?? -1,
-				scratchReader,
-				theme,
-				services,
-				clock,
-				report,
-				layers,
-				// Prompts are a slide's own (never a layout's or master's on their own render).
-				node.kind === "slide" ? options.prompts : undefined
-			)
+			if (part.overPath[k] === true) {
+				report.refuse("custGeom:tooLarge")
+				layers.push({
+					...layerBase(entry, entry.shape.id),
+					drawing: emptyDrawing(entry.xfrm.cx / EMU_PER_PX, entry.xfrm.cy / EMU_PER_PX),
+					matrix: entryMatrix(entry)
+				})
+			} else {
+				await renderEntry(
+					deck,
+					node,
+					entry,
+					part,
+					part.trees[k] ?? -1,
+					theme,
+					services,
+					clock,
+					report,
+					layers,
+					// Prompts are a slide's own (never a layout's or master's on their own render).
+					node.kind === "slide" ? options.prompts : undefined
+				)
 
-			if (stale()) return undefined
-		}
-
-		// The slide's own shapes carry their box for the editor (every layer the entry made, overlays included).
-		if (entry.owner === node) {
-			const shape = entry.shape
-			const body = bodyKindOf(shape)
-			const line = lineOf(entry, scratchReader, scratch.document, scratch.trees[k] ?? -1, entry.xfrm)
-			const members = entryMembers(entry, services)
-			const box = {
-				id: shape.id,
-				xfrm: { ...entry.xfrm },
-				...(shape.alt === undefined ? {} : { alt: { ...shape.alt } }),
-				...(shape.locks === undefined ? {} : { locks: shape.locks }),
-				...(line === undefined ? {} : { line: true as const }),
-				...(line?.path === undefined ? {} : { path: line.path }),
-				...(body === undefined ? {} : { body }),
-				...(members === undefined ? {} : { members })
+				if (stale()) return undefined
 			}
 
-			for (let layer = first; layer < layers.length; layer++) layers[layer] = { ...(layers[layer] as SlideLayer), box }
-		}
+			// The slide's own shapes carry their box for the editor (every layer the entry made, overlays included).
+			if (entry.owner === node) {
+				const shape = entry.shape
+				const body = bodyKindOf(shape)
+				const line = lineOf(entry, part.reader, part.document, part.trees[k] ?? -1, entry.xfrm)
+				const members = entryMembers(entry, services)
+				const box = {
+					id: shape.id,
+					xfrm: { ...entry.xfrm },
+					...(shape.alt === undefined ? {} : { alt: { ...shape.alt } }),
+					...(shape.locks === undefined ? {} : { locks: shape.locks }),
+					...(line === undefined ? {} : { line: true as const }),
+					...(line?.path === undefined ? {} : { path: line.path }),
+					...(body === undefined ? {} : { body }),
+					...(members === undefined ? {} : { members })
+				}
 
-		for (let layer = first; layer < layers.length; layer++) tally.layer(layers[layer]?.drawing)
+				for (let layer = first; layer < layers.length; layer++) layers[layer] = { ...(layers[layer] as SlideLayer), box }
+			}
 
-		if (clock.due) {
-			await clock.pause()
+			for (let layer = first; layer < layers.length; layer++) tally.layer(layers[layer]?.drawing)
 
-			if (stale()) return undefined
+			if (clock.due) {
+				await clock.pause()
+
+				if (stale()) return undefined
+			}
 		}
 	}
 
@@ -1116,7 +1179,6 @@ async function renderEntry(
 	entry: Entry,
 	scratch: Scratch,
 	tree: number,
-	scratchReader: DrawingReader,
 	theme: DrawingTheme,
 	services: RenderServices,
 	slicing: Slicing,
@@ -1146,7 +1208,7 @@ async function renderEntry(
 			return
 		}
 
-		const context: ShapeContext = { list, theme, images, effects: true }
+		const context: ShapeContext = { list, theme, images, effects: true, outer: matrix }
 		// SmartArt text is laid out by the text adapter, as slide shapes' is.
 		const texts = frame?.kind === "smartart" ? new SmartArtTexts(deck, entry.owner, entry.shape, services) : undefined
 		const drew =
@@ -1202,8 +1264,9 @@ async function renderEntry(
 		theme,
 		images,
 		effects: true,
+		outer: matrix,
 		body: txBody => {
-			const mark = scratchReader.attr(txBody, TEXT_MARK)
+			const mark = scratch.reader.attr(txBody, TEXT_MARK)
 
 			return mark === undefined ? undefined : Number(mark)
 		},
@@ -1276,7 +1339,7 @@ async function renderEntry(
 		if (list.kind(item) !== ItemKind.TEXT) painted = true
 	}
 
-	const effects = element < 0 ? undefined : layerEffects(context, scratchReader, element, report, carried)
+	const effects = element < 0 ? undefined : layerEffects(context, scratch.reader, element, report, carried)
 	await layersOf({
 		deck,
 		slide,
@@ -1517,7 +1580,7 @@ async function renderOverlay(
 			frame,
 			overlayBase.shape,
 			entry.shape.src?.part,
-			{ list: own, theme, images, effects: true },
+			{ list: own, theme, images, effects: true, outer: placed },
 			services,
 			undefined,
 			cx,
@@ -1584,7 +1647,7 @@ async function renderTableLayer(
 	const part = table.src?.format === "pptx" ? table.src.part : entry.shape.src?.part
 	const stylesPart = tableStylesPart(services)
 	const stylesDocument = stylesPart === undefined ? undefined : services.xml(stylesPart)
-	const context = { list, theme, images: () => undefined, effects: false }
+	const context = { list, theme, images: () => undefined, effects: false, outer: matrix }
 	const request = (
 		cellText: TextBody,
 		width: number,

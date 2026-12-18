@@ -2,6 +2,7 @@
 // was redacted (the manifest), why a check failed, term matching, the find presets, and the geometry both sides agree
 // on. Coordinates are MuPDF page space (points, origin top left, y down), the space annotations and stext use.
 
+import { nfcWithMap } from "../text/nfc"
 import { invertMatrix, transformPoint, type PdfMatrix } from "./matrix"
 
 export type RedactRect = readonly [number, number, number, number]
@@ -306,11 +307,91 @@ export interface TextMatch {
 	readonly end: number
 }
 
-// Every match of a literal term (no patterns); overlapping matches are skipped. `folded` is foldCase(text), passed
-// when the caller searches one text for many terms.
-export function matchTerm(text: string, term: RedactionTerm, folded?: string): TextMatch[] {
-	const needle = term.matchCase ? term.text : foldCase(term.text)
-	const haystack = term.matchCase ? text : (folded ?? foldCase(text))
+// Terms match the way the viewer's find does (dom/pdf/find.ts): both sides in NFC, so a precomposed letter matches a
+// decomposed one, and any run of white space (non-breaking and line ends included) matches any run.
+
+// White space other than a lone U+0020: the text needs collapsing.
+const LOOSE_SPACE = /[^\S ]| {2}/u
+const SPACE_RUNS = /\s+/gu
+
+// The characters /\s/ matches (all in the BMP).
+function isSpace(code: number): boolean {
+	return (
+		(code >= 0x09 && code <= 0x0d) ||
+		code === 0x20 ||
+		code === 0xa0 ||
+		code === 0x1680 ||
+		(code >= 0x2000 && code <= 0x200a) ||
+		code === 0x2028 ||
+		code === 0x2029 ||
+		code === 0x202f ||
+		code === 0x205f ||
+		code === 0x3000 ||
+		code === 0xfeff
+	)
+}
+
+// The form terms and texts are compared in: NFC, case folded unless `matchCase`, each run of white space one space.
+export function searchForm(text: string, matchCase: boolean): string {
+	const nfc = text.normalize("NFC")
+	const folded = matchCase ? nfc : foldCase(nfc)
+
+	return LOOSE_SPACE.test(folded) ? folded.replace(SPACE_RUNS, " ") : folded
+}
+
+// searchForm(text) with each of its UTF-16 units' span in `text` (start, end): a match maps back to whole characters
+// and whole runs of white space. Null maps when the form keeps the text's indices.
+interface MappedForm {
+	readonly text: string
+	readonly starts: Int32Array | null
+	readonly ends: Int32Array | null
+}
+
+function mappedForm(text: string, matchCase: boolean): MappedForm {
+	const nfc = nfcWithMap(text)
+	const folded = matchCase ? nfc.text : foldCase(nfc.text)
+
+	if (!LOOSE_SPACE.test(folded)) return { text: folded, starts: nfc.starts, ends: nfc.ends }
+
+	const startOf = (at: number): number => nfc.starts?.[at] ?? at
+	const endOf = (at: number): number => nfc.ends?.[at] ?? at + 1
+	const starts = new Int32Array(folded.length)
+	const ends = new Int32Array(folded.length)
+	const chunks: string[] = []
+	let length = 0
+	let from = 0
+	let at = 0
+
+	while (at < folded.length) {
+		if (!isSpace(folded.charCodeAt(at))) {
+			starts[length] = startOf(at)
+			ends[length] = endOf(at)
+			length++
+			at++
+
+			continue
+		}
+
+		let end = at + 1
+
+		while (end < folded.length && isSpace(folded.charCodeAt(end))) end++
+
+		chunks.push(folded.slice(from, at), " ")
+		starts[length] = startOf(at)
+		ends[length] = endOf(end - 1)
+		length++
+		from = end
+		at = end
+	}
+
+	chunks.push(folded.slice(from))
+
+	return { text: chunks.join(""), starts: starts.subarray(0, length), ends: ends.subarray(0, length) }
+}
+
+// Matches of a needle in a text already in search form, in its indices; overlapping matches are skipped. The
+// whole-word test reads the form too: its white space is still white space and its letters still letters.
+function findForm(haystack: string, needle: string, wholeWord: boolean): TextMatch[] {
 	const matches: TextMatch[] = []
 
 	if (needle.length === 0) return matches
@@ -318,7 +399,7 @@ export function matchTerm(text: string, term: RedactionTerm, folded?: string): T
 	for (let at = haystack.indexOf(needle); at >= 0; at = haystack.indexOf(needle, at + 1)) {
 		const end = at + needle.length
 
-		if (term.wholeWord && (isWordChar(text[at - 1]) || isWordChar(text[end]))) continue
+		if (wholeWord && (isWordChar(haystack[at - 1]) || isWordChar(haystack[end]))) continue
 
 		matches.push({ start: at, end })
 		at = end - 1
@@ -327,15 +408,76 @@ export function matchTerm(text: string, term: RedactionTerm, folded?: string): T
 	return matches
 }
 
+// Search forms of terms, built once per term and per term list: the same terms are matched against every string of a
+// document.
+const TERM_FORMS = new WeakMap<RedactionTerm, string>()
+const TERM_LIST_FORMS = new WeakMap<readonly RedactionTerm[], readonly string[]>()
+
+function termForm(term: RedactionTerm): string {
+	let form = TERM_FORMS.get(term)
+
+	if (form === undefined) {
+		form = searchForm(term.text, term.matchCase)
+		TERM_FORMS.set(term, form)
+	}
+
+	return form
+}
+
+function termForms(terms: readonly RedactionTerm[]): readonly string[] {
+	let forms = TERM_LIST_FORMS.get(terms)
+
+	if (forms === undefined) {
+		forms = terms.map(termForm)
+		TERM_LIST_FORMS.set(terms, forms)
+	}
+
+	return forms
+}
+
+// Matches of terms in one text, each form of the text built once, on first need.
+export class TermMatcher {
+	private readonly text: string
+	private cased: MappedForm | undefined
+	private folded: MappedForm | undefined
+
+	public constructor(text: string) {
+		this.text = text
+	}
+
+	// Every match of a literal term (no patterns), in the text's indices; overlapping matches are skipped.
+	public match(term: RedactionTerm): TextMatch[] {
+		const form = term.matchCase ? (this.cased ??= mappedForm(this.text, true)) : (this.folded ??= mappedForm(this.text, false))
+		const matches = findForm(form.text, termForm(term), term.wholeWord)
+		const { starts, ends } = form
+
+		if (starts === null || ends === null) return matches
+
+		return matches.map(({ start, end }) => ({ start: starts[start] ?? start, end: ends[end - 1] ?? end }))
+	}
+}
+
+export function matchTerm(text: string, term: RedactionTerm): TextMatch[] {
+	return new TermMatcher(text).match(term)
+}
+
 // The first term with a match in the text, or null. The text is folded only when some term ignores case.
 export function matchedTerm(text: string, terms: readonly RedactionTerm[]): RedactionTerm | null {
 	if (text.length === 0) return null
 
+	const forms = termForms(terms)
+	let cased: string | undefined
 	let folded: string | undefined
 
-	for (const term of terms) {
-		if (!term.matchCase) folded ??= foldCase(text)
-		if (matchTerm(text, term, folded).length > 0) return term
+	for (let index = 0; index < terms.length; index++) {
+		const term = terms[index]
+		const form = forms[index]
+
+		if (term === undefined || form === undefined) continue
+
+		const haystack = term.matchCase ? (cased ??= searchForm(text, true)) : (folded ??= searchForm(text, false))
+
+		if (findForm(haystack, form, term.wholeWord).length > 0) return term
 	}
 
 	return null

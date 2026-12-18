@@ -1,6 +1,8 @@
 // Portions derived from SuperDoc 1.46.3 (shared/common/list-numbering), copyright Harbour and the SuperDoc
 // contributors, licensed under the GNU Affero General Public License v3.0. Modified for @filen/office.
 
+import { libreOfficeFormat } from "./libreoffice"
+
 // Number formats of ST_NumberFormat (ECMA-376 Part 1 §17.18.59). Formats without a dedicated rule fall
 // back to decimal, as Word does for formats a locale cannot display; so do the English word and ordinal formats
 // (ordinal, cardinalText, ordinalText) in a language other than English, which has no rule here.
@@ -100,6 +102,8 @@ function mappedDigits(value: number, table: readonly string[]): string {
 
 const IDEOGRAPH_DIGITS = chars("〇一二三四五六七八九")
 const KOREAN_DIGITS = chars("영일이삼사오육칠팔구")
+// Hanja digits write zero as 零, not 〇.
+const HANJA_DIGITS = chars("零一二三四五六七八九")
 
 // Positional counting with unit characters (十 百 千, and 万 above 9999).
 function counting(value: number, numerals: readonly string[], units: readonly string[], myriad: string, omitLeadingOne: boolean): string {
@@ -280,8 +284,14 @@ export function englishLanguage(language: string | undefined): boolean {
 	return language === undefined || /^en(?:-|$)/i.test(language)
 }
 
-// `language`: the w:lang the number is written in (English without one).
+// `language`: the w:lang the number is written in (English without one). A `customFormat` naming a LibreOffice
+// sequence (libreoffice.ts: an OpenDocument list's) draws that whatever `format` Word falls back to, except "none" and
+// "bullet", which draw no number whatever w:format says.
 export function formatNumber(value: number, format: string, customFormat?: string, language?: string): string {
+	const sequence = format === "none" || format === "bullet" ? undefined : libreOfficeFormat(customFormat)
+
+	if (sequence !== undefined) return sequence.label(value)
+
 	switch (format) {
 		case "decimal":
 		case "decimalHalfWidth":
@@ -333,8 +343,9 @@ export function formatNumber(value: number, format: string, customFormat?: strin
 		case "taiwaneseCountingThousand":
 			return counting(value, IDEOGRAPH_DIGITS, CJK_UNITS, "万", false)
 		case "koreanDigital":
-		case "koreanDigital2":
 			return mappedDigits(value, KOREAN_DIGITS)
+		case "koreanDigital2":
+			return mappedDigits(value, HANJA_DIGITS)
 		case "koreanCounting":
 			return counting(value, KOREAN_DIGITS, KOREAN_UNITS, "만", true)
 		case "ganada":

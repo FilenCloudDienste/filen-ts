@@ -2,8 +2,8 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { cleanup, fireEvent, render, screen } from "@testing-library/react"
-import type { SheetCommand } from "@filen/office/core/sheet"
-import type { SheetGridState } from "@filen/office/react/sheet"
+import type { SheetCommand, SheetRange } from "@filen/office/core/sheet"
+import type { SheetGridModel } from "@filen/office/react/sheet"
 import "@/lib/i18n"
 import { preview } from "@/locales/en/preview"
 import { SheetAxisDialog, type SheetAxisDialogKind } from "@/features/spreadsheet/components/sheetAxisDialog"
@@ -17,14 +17,21 @@ afterEach(() => {
 
 const RANGE = { startRow: 1, startCol: 2, endRow: 3, endCol: 4 }
 
+// A model whose selection never moves: the dialog reads it as it submits.
+function modelOf(ranges: readonly SheetRange[]): SheetGridModel {
+	const snapshot = { sheet: 7, selection: { active: { row: 1, col: 2 }, ranges } }
+
+	return { subscribe: () => () => undefined, getSnapshot: () => snapshot } as unknown as SheetGridModel
+}
+
 function open(kind: SheetAxisDialogKind, ranges = [RANGE]): ReturnType<typeof vi.fn<(command: SheetCommand) => void>> {
 	const run = vi.fn<(command: SheetCommand) => void>()
-	const grid = { sheet: 7, selection: { active: { row: 1, col: 2 }, ranges } } as unknown as SheetGridState
+	const model = modelOf(ranges)
 
 	render(
 		<SheetAxisDialog
 			kind={kind}
-			grid={grid}
+			model={model}
 			run={run}
 			onClose={() => undefined}
 		/>
@@ -128,11 +135,11 @@ describe("the Insert and Delete dialogs", () => {
 
 	it("keeps each dialog's own choice: one made in Insert never opens Delete", () => {
 		const run = vi.fn<(command: SheetCommand) => void>()
-		const grid = { sheet: 7, selection: { active: { row: 1, col: 2 }, ranges: [RANGE] } } as unknown as SheetGridState
+		const model = modelOf([RANGE])
 		const dialog = (kind: SheetAxisDialogKind | null) => (
 			<SheetAxisDialog
 				kind={kind}
-				grid={grid}
+				model={model}
 				run={run}
 				onClose={() => undefined}
 			/>

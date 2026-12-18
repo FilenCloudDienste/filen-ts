@@ -1,7 +1,7 @@
 import { type PartBytes } from "../../opc/index"
 import { parseXml, type XmlDocument } from "../../xml/index"
 import { OdtWriteRefusal } from "./emit"
-import { canonicalElement } from "./meaning"
+import { canonicalElement, DEFAULT_NOTES, DEFAULT_NUMBERING, noteNumberingOf, notesKey, sectionNotes, type NotesNumbering } from "./meaning"
 import { BODY_PART, OdtPlan, type Segment } from "./plan"
 
 // The edited WordprocessingML package as the docx writer wrote it, read against the translation it was made from.
@@ -82,6 +82,58 @@ export function relationshipsOf(bytes: Uint8Array | undefined): Map<string, { ta
 	return out
 }
 
+// An on/off property of settings (CT_OnOff: no w:val is on).
+function onOff(document: XmlDocument, node: number): boolean {
+	return !["0", "false", "off"].includes(document.attribute(node, "w:val") ?? "true")
+}
+
+export interface DocumentSettings {
+	readonly tracking: boolean
+	readonly mirror: boolean
+	readonly evenAndOdd: boolean
+	// Where notes go (ST_FtnPos, ST_EdnPos), the defaults where settings name none.
+	readonly positions: { readonly footnote: string; readonly endnote: string }
+	// How notes are numbered where a section numbers them no otherwise.
+	readonly notes: NotesNumbering
+	// w:documentProtection as it is, "" for none.
+	readonly protection: string
+	// Every other setting (revision ids and proofing state aside), canonical and sorted.
+	readonly rest: string
+}
+
+// What settings.xml says, in the parts the writer reads apart.
+export function settingsOf(document: XmlDocument): DocumentSettings {
+	const rest: string[] = []
+	let tracking = false
+	let mirror = false
+	let evenAndOdd = false
+	let protection = ""
+	const positions = { footnote: "pageBottom", endnote: "docEnd" }
+	const notes = { ...DEFAULT_NOTES }
+	const root = document.documentElement()
+
+	for (let child = document.firstChildElement(root); child >= 0; child = document.nextSiblingElement(child)) {
+		const local = document.localName(child)
+
+		if (local === "trackRevisions") tracking = onOff(document, child)
+		else if (local === "mirrorMargins") mirror = onOff(document, child)
+		else if (local === "evenAndOddHeaders") evenAndOdd = onOff(document, child)
+		else if (local === "documentProtection") protection = canonicalElement(document, child)
+		else if (local === "footnotePr" || local === "endnotePr") {
+			const kind = local === "footnotePr" ? "footnote" : "endnote"
+			let other = ""
+
+			notes[kind] = noteNumberingOf(document, child, DEFAULT_NUMBERING, item => {
+				if (document.localName(item) === "pos") positions[kind] = document.attribute(item, "w:val") ?? ""
+				else other += canonicalElement(document, item)
+			})
+			rest.push(`<${local}>${other}`)
+		} else if (local !== "rsids" && local !== "proofState") rest.push(canonicalElement(document, child))
+	}
+
+	return { tracking, mirror, evenAndOdd, positions, notes, protection, rest: rest.sort().join("") }
+}
+
 // Notes, comments and others by w:id, as the bytes of their elements.
 function byId(document: XmlDocument | undefined): Map<string, { node: number; bytes: Uint8Array }> {
 	const out = new Map<string, { node: number; bytes: Uint8Array }>()
@@ -145,6 +197,12 @@ export class EditedDocument {
 	expected: { blocks: string[]; sections: string[] } | undefined
 	// The edit switched tracking changes on (or off); undefined when it left it.
 	tracking: boolean | undefined
+	// The edit switched mirror margins (w:mirrorMargins) on or off; undefined when it left them.
+	mirror: boolean | undefined
+	// The edit switched different even and odd headers (w:evenAndOddHeaders) on or off; undefined when it left it.
+	evenAndOdd: boolean | undefined
+	// How the edit numbers notes (every section alike, Part 3 §16.29.3) where it changed that; undefined when it left it.
+	notes: NotesNumbering | undefined
 	private eIndexes: Map<number, number> | undefined
 	private tIndexes: Map<number, number> | undefined
 
@@ -197,6 +255,7 @@ export class EditedDocument {
 		this.tRels = relationshipsOf(plan.translation.parts.get(RELS_PART) as Uint8Array | undefined)
 		this.eRels = relationshipsOf(plan.edits.parts.get(RELS_PART) ?? (plan.translation.parts.get(RELS_PART) as Uint8Array | undefined))
 		this.checkParts()
+		this.checkNotes()
 
 		for (const kind of ["footnote", "endnote"] as const) {
 			const name = `word/${kind}s.xml`
@@ -341,31 +400,69 @@ export class EditedDocument {
 		}
 	}
 
+	// Settings: the track switch, mirror margins and the even/odd headers switch are written (as text:tracked-changes
+	// track-changes, style:page-usage and style:header-left / style:footer-left in styles.xml); a note position or
+	// editing restriction ODF has no form for, and any other change, is refused.
 	private checkSettings(): void {
 		const before = this.plan.translatedXml("word/settings.xml")
 		const after = this.plan.editedXml("word/settings.xml")
 
 		if (before === undefined || after === undefined) throw new OdtWriteRefusal("settings", "the edit removed the settings")
 
-		const read = (document: XmlDocument): { tracking: boolean; rest: string } => {
-			const rest: string[] = []
-			let tracking = false
-			const root = document.documentElement()
-
-			for (let child = document.firstChildElement(root); child >= 0; child = document.nextSiblingElement(child)) {
-				const local = document.localName(child)
-
-				if (local === "trackRevisions") tracking = !["0", "false", "off"].includes(document.attribute(child, "w:val") ?? "true")
-				else if (local !== "rsids" && local !== "proofState") rest.push(canonicalElement(document, child))
-			}
-
-			return { tracking, rest: rest.sort().join("") }
-		}
-		const was = read(before)
-		const now = read(after)
+		const was = settingsOf(before)
+		const now = settingsOf(after)
 
 		if (now.tracking !== was.tracking) this.tracking = now.tracking
+		if (now.mirror !== was.mirror) this.mirror = now.mirror
+		if (now.evenAndOdd !== was.evenAndOdd) this.evenAndOdd = now.evenAndOdd
+
+		for (const kind of ["footnote", "endnote"] as const) {
+			// Where LibreOffice puts notes (text:footnotes-position, Part 3 §19.851): footnotes at the page's foot or
+			// the document's end, endnotes at the document's end; the translation writes no other.
+			if (now.positions[kind] !== was.positions[kind])
+				throw new OdtWriteRefusal("settings", `${kind}s placed at ${now.positions[kind]} have no form in an OpenDocument text`)
+		}
+
+		if (now.protection !== was.protection)
+			throw new OdtWriteRefusal("settings", "an editing restriction has no form in an OpenDocument text")
 		if (was.rest !== now.rest) throw new OdtWriteRefusal("settings", "the edit changed the document settings")
+	}
+
+	// Note numbering: the edit's, every section's alike (ODF numbers notes document-wide), written as
+	// text:notes-configuration where it is not the translation's; sections numbering them apart are refused.
+	private checkNotes(): void {
+		const numbering = (document: XmlDocument, blocks: readonly number[], last: number, settings: XmlDocument | undefined) => {
+			const base = settings === undefined ? DEFAULT_NOTES : settingsOf(settings).notes
+			let read: { notes: NotesNumbering; key: string } | undefined
+			const section = (sectPr: number): void => {
+				const notes = sectionNotes(document, sectPr, base)
+				const key = notesKey(notes)
+
+				if (read === undefined) read = { notes, key }
+				else if (key !== read.key)
+					throw new OdtWriteRefusal("sections", "notes numbered apart by section have no form in an OpenDocument text")
+			}
+
+			for (const block of blocks) {
+				if (document.localName(block) !== "p") continue
+
+				for (let pPr = document.firstChildElement(block); pPr >= 0; pPr = document.nextSiblingElement(pPr)) {
+					if (document.localName(pPr) !== "pPr") continue
+
+					for (let child = document.firstChildElement(pPr); child >= 0; child = document.nextSiblingElement(child)) {
+						if (document.localName(child) === "sectPr") section(child)
+					}
+				}
+			}
+
+			if (last >= 0) section(last)
+
+			return read ?? { notes: base, key: notesKey(base) }
+		}
+		const now = numbering(this.eBody, this.eBlocks, this.eSection, this.plan.editedXml("word/settings.xml"))
+
+		if (now.key !== numbering(this.tBody, this.tBlocks, this.tSection, this.plan.translatedXml("word/settings.xml")).key)
+			this.notes = now.notes
 	}
 
 	// A block's key for matching: its bytes, or a key of its own where a note or comment it holds changed.

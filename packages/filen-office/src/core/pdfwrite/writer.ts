@@ -6,6 +6,7 @@ import { nativeZlibDeflate, type PdfDeflate } from "./deflate"
 import { PdfWriteError } from "./errors"
 import {
 	ByteSource,
+	DEFAULT_IMAGE_RESOLUTION,
 	DEFAULT_MAX_IMAGE_PIXELS,
 	platformImageDecoder,
 	pngColorKey,
@@ -20,7 +21,9 @@ import {
 	type PdfDecodedImage,
 	type PdfImageData,
 	type PdfImageDecoder,
-	type PdfImageFormat
+	type PdfImageFormat,
+	type PdfImageTarget,
+	reducedSize
 } from "./images"
 import { xmpMetadata } from "./metadata"
 import { mapStrings, pdfName, PdfRef, PdfString, utf8, writeValue, type PdfDict, type PdfValue } from "./objects"
@@ -80,6 +83,11 @@ export interface PdfWriterOptions {
 	readonly deflate?: PdfDeflate | null
 	readonly decoder?: PdfImageDecoder
 	readonly maxImagePixels?: number
+	// Pixels per inch kept for a picture whose drawn size is known (PdfImageSource.size): more are scaled down, a
+	// JPEG with over twice as many on each axis encoded again. 0 keeps every pixel. Default DEFAULT_IMAGE_RESOLUTION.
+	readonly imageResolution?: number
+	// The quality (0-1) of a JPEG encoded again at fewer pixels. Default 0.9.
+	readonly jpegQuality?: number
 	// The random source for encryption and file IDs (tests only).
 	readonly random?: RandomBytes
 }
@@ -115,7 +123,17 @@ export interface PdfImageSource {
 	// Changes the decoded pixels in place before they are written (a picture's recolouring). The image is then always
 	// decoded and shared by `key` alone (none: written each time); with no decoder for it, it is written unchanged.
 	readonly transform?: (rgba: Uint8Array) => void
+	// The largest size the upright picture is drawn at, in px (1/96 in) of the page after every transform (see
+	// PdfPage.placedSize): pixels beyond the writer's imageResolution for it are not kept. Without one, all are.
+	readonly size?: PlacedSize
 }
+
+export type PlacedSize = readonly [width: number, height: number]
+
+// A picture drawn up to this much larger than the size it was scaled down for reuses it.
+const REUSE_SLACK = 1.25
+// A passthrough JPEG is encoded again only when scaling keeps at most this share of its width and height.
+const REENCODE_BELOW = 0.5
 
 export type PdfDestinationTarget = { readonly page: number; readonly x?: number; readonly y?: number }
 
@@ -139,6 +157,16 @@ const IMAGE_HEADER_BYTES = 32
 
 // Mesh streams the writer holds to share them (a document's distinct scenes; more are written again each time).
 const MESH_SHARE_BYTES = 16 * 1024 * 1024
+
+// The source drawn at `size` (undefined: at any size, so every pixel is kept).
+function sized(source: PdfImageSource, size: PlacedSize | undefined): PdfImageSource {
+	if (size === source.size) return source
+	if (size !== undefined) return { ...source, size }
+
+	const { size: _dropped, ...rest } = source
+
+	return rest
+}
 
 // FNV-1a over a mesh stream's bytes, its bounds and its opacity.
 function meshHash(stream: PdfMeshStream, alpha: number): number {
@@ -187,6 +215,12 @@ export class PdfWriter implements PdfObjectSink {
 	private readonly deflate: PdfDeflate | undefined
 	private readonly decoder: PdfImageDecoder | undefined
 	private readonly maxImagePixels: number
+	private readonly imageResolution: number
+	private readonly jpegQuality: number
+	// Images written with fewer pixels than their source, and the drawn size each entry asked for (an entry without
+	// one is the full picture): a later use drawn larger writes the picture again.
+	private readonly reducedImages = new WeakSet<PdfImage>()
+	private readonly entrySizes = new WeakMap<Promise<PdfImage>, PlacedSize>()
 	private readonly clock: SliceClock | undefined
 	private readonly pagesRef: PdfRef
 	private readonly pageRefs: PdfRef[] = []
@@ -201,10 +235,7 @@ export class PdfWriter implements PdfObjectSink {
 	private readonly imagesByData = new WeakMap<object, Promise<PdfImage>>()
 	// Sources by content fingerprint (held weakly where the platform can), for identical bytes in different
 	// objects.
-	private readonly imagesByHash = new Map<
-		string,
-		{ readonly data: () => PdfImageData | undefined; readonly image: Promise<PdfImage> }[]
-	>()
+	private readonly imagesByHash = new Map<string, { readonly data: () => PdfImageData | undefined; image: Promise<PdfImage> }[]>()
 	private readonly states = new Map<string, { readonly name: string; readonly ref: PdfRef }>()
 	// Resources whose painting composites (an ExtGState with alpha, a soft mask or a blend mode, an image with an SMask,
 	// a pattern drawing one), by object number: a page using any gets a transparency group.
@@ -241,6 +272,8 @@ export class PdfWriter implements PdfObjectSink {
 		this.deflate = options.deflate === null ? undefined : (options.deflate ?? nativeZlibDeflate())
 		this.decoder = options.decoder ?? platformImageDecoder()
 		this.maxImagePixels = options.maxImagePixels ?? DEFAULT_MAX_IMAGE_PIXELS
+		this.imageResolution = Math.max(0, options.imageResolution ?? DEFAULT_IMAGE_RESOLUTION)
+		this.jpegQuality = Math.min(1, Math.max(0, options.jpegQuality ?? 0.9))
 		this.clock = options.slicing === undefined ? undefined : sliceClock(options.slicing)
 		this.pagesRef = this.allocate()
 		// A binary comment marks the file as binary (§7.5.2).
@@ -681,60 +714,139 @@ export class PdfWriter implements PdfObjectSink {
 
 		if (source.transform !== undefined) {
 			const held = key === undefined ? undefined : this.imagesByKey.get(key)
-
-			if (held !== undefined) return held
-
 			// A realm that cannot decode the picture draws it unchanged rather than not at all.
-			const made = this.writeImage(source, new ByteSource(source.data)).catch((error: unknown) => {
-				if (!(error instanceof PdfWriteError) || error.reason !== "imageUnsupported") throw error
+			const write = (size: PlacedSize | undefined): Promise<PdfImage> =>
+				this.writeImage(sized(source, size), new ByteSource(source.data)).catch((error: unknown) => {
+					if (!(error instanceof PdfWriteError) || error.reason !== "imageUnsupported") throw error
 
-				return this.image({ data: source.data, ...(source.format === undefined ? {} : { format: source.format }) })
-			})
+					return this.image(sized({ data: source.data, ...(source.format === undefined ? {} : { format: source.format }) }, size))
+				})
+			const made = held === undefined ? this.track(write(source.size), source.size) : this.fit(held, source.size, write)
 
 			if (key !== undefined) this.imagesByKey.set(key, made)
 
 			return made
 		}
 
-		let entry = key === undefined ? this.imagesByData.get(source.data) : this.imagesByKey.get(key)
+		const entry = key === undefined ? this.imagesByData.get(source.data) : this.imagesByKey.get(key)
+		const next =
+			entry === undefined
+				? this.dedupeImage(source)
+				: this.fit(entry, source.size, size => this.writeImage(sized(source, size), new ByteSource(source.data)))
 
-		if (entry === undefined) {
-			entry = this.dedupeImage(source)
-
-			if (key === undefined) this.imagesByData.set(source.data, entry)
-			else this.imagesByKey.set(key, entry)
+		if (next !== entry) {
+			if (key === undefined) this.imagesByData.set(source.data, next)
+			else this.imagesByKey.set(key, next)
 		}
+
+		return next
+	}
+
+	// The image embedded under `key` when it serves a picture drawn at `size` as it is; undefined when there is none or
+	// it was scaled down for a size much smaller, so image() must be given the source again. A caller can then let a
+	// picture's bytes go once it is written and read them again only where a rewrite needs them.
+	imageFor(key: string, size: PlacedSize | undefined): Promise<PdfImage> | undefined {
+		const entry = this.imagesByKey.get(key)
+
+		return entry !== undefined && this.serves(entry, size) ? entry : undefined
+	}
+
+	// Whether an entry serves a picture drawn at `size` without a rewrite: it holds every pixel of its source, or was
+	// scaled down for a size at most REUSE_SLACK smaller.
+	private serves(entry: Promise<PdfImage>, size: PlacedSize | undefined): boolean {
+		const held = this.entrySizes.get(entry)
+
+		return held === undefined || (size !== undefined && size[0] <= held[0] * REUSE_SLACK && size[1] <= held[1] * REUSE_SLACK)
+	}
+
+	// Remembers the drawn size an entry was written for, until it turns out to hold every pixel of its source.
+	private track(entry: Promise<PdfImage>, size: PlacedSize | undefined): Promise<PdfImage> {
+		if (size === undefined || this.imageResolution === 0) return entry
+
+		this.entrySizes.set(entry, size)
+		entry.then(
+			image => {
+				if (!this.reducedImages.has(image)) this.entrySizes.delete(entry)
+			},
+			() => this.entrySizes.delete(entry)
+		)
 
 		return entry
 	}
 
-	// The image of an earlier source with the same bytes, else a new one. Each source object is hashed once
-	// (the callers above remember its promise); a fingerprint match is confirmed byte for byte.
-	private async dedupeImage(source: PdfImageSource): Promise<PdfImage> {
-		const bytes = new ByteSource(source.data)
-		const hash = await sampledHash(bytes)
-		let candidates = this.imagesByHash.get(hash)
+	// An entry for a picture drawn at `size` (undefined: at any size): the held one, unless it was scaled down for a
+	// size much smaller, when the picture is written again for the larger of the two (every pixel without a size).
+	private fit(
+		entry: Promise<PdfImage>,
+		size: PlacedSize | undefined,
+		write: (size: PlacedSize | undefined) => Promise<PdfImage>
+	): Promise<PdfImage> {
+		const held = this.entrySizes.get(entry)
 
-		if (candidates === undefined) {
-			candidates = []
-			this.imagesByHash.set(hash, candidates)
-		}
+		if (held === undefined || this.serves(entry, size)) return entry
 
-		const earlier = [...candidates]
-		const image = (async (): Promise<PdfImage> => {
+		const wanted: PlacedSize | undefined = size === undefined ? undefined : [Math.max(size[0], held[0]), Math.max(size[1], held[1])]
+
+		return this.track(
+			entry.then(image => (this.reducedImages.has(image) ? write(wanted) : image)),
+			wanted
+		)
+	}
+
+	// The pixels a picture drawn at `size` needs at the writer's resolution; undefined: all of them.
+	private targetOf(size: PlacedSize | undefined): PdfImageTarget | undefined {
+		if (size === undefined || this.imageResolution === 0) return undefined
+
+		const [width, height] = size
+
+		if (!(width > 0 && height > 0 && Number.isFinite(width) && Number.isFinite(height))) return undefined
+
+		return { width: Math.ceil((width * this.imageResolution) / 96), height: Math.ceil((height * this.imageResolution) / 96) }
+	}
+
+	// The image of an earlier source with the same bytes, else a new one, as an entry tracked for the size its image
+	// was written for. Each source object is hashed once (the callers above remember its promise); a fingerprint
+	// match is confirmed byte for byte.
+	private dedupeImage(source: PdfImageSource): Promise<PdfImage> {
+		// `own` (this source's entry) is first read after an await, once it is assigned below.
+		const resolve = async (): Promise<PdfImage> => {
+			const bytes = new ByteSource(source.data)
+			const hash = await sampledHash(bytes)
+			let candidates = this.imagesByHash.get(hash)
+
+			if (candidates === undefined) {
+				candidates = []
+				this.imagesByHash.set(hash, candidates)
+			}
+
+			const earlier = [...candidates]
+
+			// Registered before any comparison awaits, so a concurrent call with the same bytes finds this one.
+			candidates.push({ data: weakly(source.data), image: own })
+
 			for (const candidate of earlier) {
 				const other = candidate.data()
 
-				if (other !== undefined && (await sameBytes(bytes, new ByteSource(other)))) return candidate.image
+				if (other !== undefined && (await sameBytes(bytes, new ByteSource(other)))) {
+					candidate.image = this.fit(candidate.image, source.size, size => this.writeImage(sized(source, size), bytes))
+
+					// The matched image may have been written for a larger size than this source's (or hold every
+					// pixel): this entry remembers that size rather than its own.
+					const held = this.entrySizes.get(candidate.image)
+
+					if (held === undefined) this.entrySizes.delete(own)
+					else this.entrySizes.set(own, held)
+
+					return candidate.image
+				}
 			}
 
 			return this.writeImage(source, bytes)
-		})()
+		}
 
-		// Registered before any comparison awaits, so a concurrent call with the same bytes finds this one.
-		candidates.push({ data: weakly(source.data), image })
+		const own = this.track(resolve(), source.size)
 
-		return image
+		return own
 	}
 
 	private async writeImage(source: PdfImageSource, bytes: ByteSource): Promise<PdfImage> {
@@ -753,8 +865,11 @@ export class PdfWriter implements PdfObjectSink {
 		}
 		let orientation = 1
 		const transform = source.transform
+		const target = this.targetOf(source.size)
 		// The size the header declares, checked before decoding; undefined: not known, left to the decoded size.
 		let declared: { readonly width: number; readonly height: number } | undefined
+		// A PNG eXIf orientation, which a platform decoder may apply (the passthrough does not).
+		let pngOrientation = 1
 
 		if (format === "jpeg") {
 			const jpeg = await readJpeg(bytes)
@@ -764,6 +879,29 @@ export class PdfWriter implements PdfObjectSink {
 			if (jpeg !== undefined) orientation = jpeg.orientation
 
 			if (jpeg?.passthrough === true && transform === undefined) {
+				const again = jpeg.components === 3 ? await this.reencodedJpeg(source, jpeg, target) : undefined
+
+				if (again !== undefined) {
+					await this.stream(
+						ref,
+						{
+							...common,
+							Width: again.width,
+							Height: again.height,
+							ColorSpace: pdfName("DeviceRGB"),
+							BitsPerComponent: 8,
+							Filter: pdfName("DCTDecode")
+						},
+						again.bytes
+					)
+
+					const image = { ref, name, width: again.width, height: again.height, orientation: 1 }
+
+					this.reducedImages.add(image)
+
+					return image
+				}
+
 				const space = jpeg.components === 1 ? "DeviceGray" : jpeg.components === 3 ? "DeviceRGB" : "DeviceCMYK"
 
 				await this.stream(
@@ -787,7 +925,19 @@ export class PdfWriter implements PdfObjectSink {
 
 			declared = png
 
+			if (png !== undefined) pngOrientation = png.orientation
+
 			if (png !== undefined && pngPassthrough(png) && transform === undefined) {
+				const smaller = await this.reducedPng(source, png, target)
+
+				if (smaller !== undefined) {
+					const image = await this.writeRgba(ref, name, common, smaller, 1, true)
+
+					this.reducedImages.add(image)
+
+					return image
+				}
+
 				const colors = png.colorType === 2 ? 3 : 1
 				const palette = png.palette
 				const colorSpace: PdfValue =
@@ -827,11 +977,82 @@ export class PdfWriter implements PdfObjectSink {
 			throw new PdfWriteError("imageTooLarge", `The image declares ${declared.width * declared.height} pixels`)
 		}
 
-		const decoded = await this.decoder.decode(source.data, format, this.maxImagePixels)
+		// Formats whose pixels are stored upright, and JPEGs and PNGs without a turn, decode straight to the reduced size.
+		const upright =
+			declared !== undefined &&
+			((format === "png" && pngOrientation === 1) || format === "gif" || format === "bmp" || (format === "jpeg" && orientation === 1))
+				? { width: declared.width, height: declared.height }
+				: undefined
+		const decoded = await this.decoder.decode(source.data, format, this.maxImagePixels, target, upright)
 
 		transform?.(decoded.rgba)
 
-		return this.writeRgba(ref, name, common, decoded, decoded.oriented === true ? 1 : orientation)
+		// The decoder's pixels are the writer's: the RGB is packed into them rather than copied.
+		const image = await this.writeRgba(ref, name, common, decoded, decoded.oriented === true ? 1 : orientation, true)
+
+		if (decoded.reduced === true) this.reducedImages.add(image)
+
+		return image
+	}
+
+	// A passthrough JPEG with far more pixels than its drawn size needs, scaled down and encoded again; undefined
+	// when it stays as it is (no target, little to gain, or the decoder cannot).
+	private async reencodedJpeg(
+		source: PdfImageSource,
+		jpeg: { readonly width: number; readonly height: number; readonly orientation: number },
+		target: PdfImageTarget | undefined
+	): Promise<{ readonly width: number; readonly height: number; readonly bytes: Uint8Array } | undefined> {
+		if (target === undefined || this.decoder?.reencodeJpeg === undefined) return undefined
+
+		const sideways = jpeg.orientation >= 5
+		const width = sideways ? jpeg.height : jpeg.width
+		const height = sideways ? jpeg.width : jpeg.height
+		const size = reducedSize(width, height, target)
+
+		if (size === undefined || size.width > width * REENCODE_BELOW || size.height > height * REENCODE_BELOW) return undefined
+		if (width * height > this.maxImagePixels) return undefined
+
+		try {
+			return await this.decoder.reencodeJpeg(
+				source.data,
+				target,
+				this.jpegQuality,
+				this.maxImagePixels,
+				jpeg.orientation === 1 ? { width, height } : undefined
+			)
+		} catch (error) {
+			// Passed through as it is instead.
+			if (error instanceof PdfWriteError) return undefined
+
+			throw error
+		}
+	}
+
+	// A passthrough PNG with far more pixels than its drawn size needs, decoded at that size; undefined when it stays
+	// as it is (no target, little to gain, or the decoder cannot). Lossless either way, so any real reduction counts.
+	// Only truecolor: the reduced pixels are written as 8-bit RGB, which for grey or palette data (1 to 16 bits a
+	// pixel, often bilevel line art) is more bytes than the source and smooths its hard edges. Only upright pixels,
+	// so the reduced picture looks like the passthrough, which shows no eXIf turn.
+	private async reducedPng(
+		source: PdfImageSource,
+		png: { readonly width: number; readonly height: number; readonly colorType: number; readonly orientation: number },
+		target: PdfImageTarget | undefined
+	): Promise<PdfDecodedImage | undefined> {
+		if (target === undefined || this.decoder === undefined || png.colorType !== 2 || png.orientation !== 1) return undefined
+		if (reducedSize(png.width, png.height, target) === undefined || png.width * png.height > this.maxImagePixels) return undefined
+
+		let decoded: PdfDecodedImage
+
+		try {
+			decoded = await this.decoder.decode(source.data, "png", this.maxImagePixels, target, { width: png.width, height: png.height })
+		} catch (error) {
+			// Passed through as it is instead.
+			if (error instanceof PdfWriteError) return undefined
+
+			throw error
+		}
+
+		return decoded.reduced === true ? decoded : undefined
 	}
 
 	// Straight RGBA pixels (a picture the caller decoded or drew itself, such as an SVG's raster) as an image, written
@@ -855,14 +1076,21 @@ export class PdfWriter implements PdfObjectSink {
 		return entry
 	}
 
-	private async writeRgba(ref: PdfRef, name: string, common: PdfDict, decoded: PdfDecodedImage, orientation: number): Promise<PdfImage> {
+	private async writeRgba(
+		ref: PdfRef,
+		name: string,
+		common: PdfDict,
+		decoded: PdfDecodedImage,
+		orientation: number,
+		owned: boolean = false
+	): Promise<PdfImage> {
 		const pixels = decoded.width * decoded.height
 
 		if (pixels > this.maxImagePixels) throw new PdfWriteError("imageTooLarge", `The image has ${pixels} pixels`)
 		if (!(decoded.width >= 1 && decoded.height >= 1) || decoded.rgba.length < pixels * 4)
 			throw new PdfWriteError("imageUnsupported", "The pixels do not fill the image")
 
-		const { rgb, alpha } = splitAlpha(decoded.rgba, pixels)
+		const { rgb, alpha } = splitAlpha(decoded.rgba, pixels, owned)
 		let mask: PdfRef | undefined
 
 		if (alpha !== null) {
@@ -899,11 +1127,11 @@ export class PdfWriter implements PdfObjectSink {
 
 	// Opens a structure element under the current one (no-op id in an untagged document).
 	open(type: string, options?: PdfStructOptions): number {
-		return this.struct.open(type, options)
+		return this.tagged ? this.struct.open(type, options) : this.struct.root
 	}
 
 	close(node: number): void {
-		this.struct.close(node)
+		if (this.tagged) this.struct.close(node)
 	}
 
 	// --- navigation

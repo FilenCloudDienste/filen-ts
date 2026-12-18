@@ -87,13 +87,13 @@ function titlePageOf(editor: PagedEditor, section: Section): boolean {
 
 // The type of header and footer page `page` shows, and its section (as layout laid it out).
 export function shownType(editor: PagedEditor, page: number): { readonly section: number; readonly type: DocxHeaderType } | undefined {
-	const list = editor.page(page)
+	const list = editor.pageInfo(page)
 	const sections = editor.edits.model.sections
 	const section = list === undefined ? undefined : sections[list.section]
 
 	if (list === undefined || section === undefined) return undefined
 
-	const first = page === 0 || editor.page(page - 1)?.section !== list.section
+	const first = page === 0 || editor.pageInfo(page - 1)?.section !== list.section
 
 	if (first && titlePageOf(editor, section)) return { section: list.section, type: "first" }
 	if (evenAndOddHeaders(editor.body.session.context, editor.body.session.state.doc) && list.number % 2 === 0)

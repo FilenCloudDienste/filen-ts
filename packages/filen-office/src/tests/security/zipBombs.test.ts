@@ -100,6 +100,20 @@ describe("declared counts and sizes", () => {
 		expect(await codeOf(() => open(far))).toBe("tooLarge")
 	})
 
+	it("refuses a small entry declared tiny whose compressed bytes only inflate to nothing", async () => {
+		// Empty stored blocks ahead of a one-byte block: a few MiB of them would keep the reader decoding for nothing.
+		const empty = new Uint8Array(400_000 * 5)
+
+		for (let at = 0; at < empty.length; at += 5) empty.set([0x00, 0x00, 0x00, 0xff, 0xff], at)
+
+		const compressed = new Uint8Array(empty.length + 3)
+
+		compressed.set(empty)
+		compressed.set([0xab, 0x00, 0x00], empty.length)
+
+		expect(await codeOf(() => open(buildZip([{ name: "word/document.xml", data: encoder.encode("x"), compressed }])))).toBe("corrupt")
+	})
+
 	it("refuses a total that only the sum of many entries exceeds", async () => {
 		const entries = Array.from({ length: 4 }, (_, k) => ({
 			name: `big${k}`,
@@ -112,9 +126,10 @@ describe("declared counts and sizes", () => {
 })
 
 describe("inflate cut-off", () => {
-	it("stops a 1 GiB stream declared as 1 MiB after one step past the declared size", async () => {
+	it("stops a 1 GiB stream declared as 8 MiB after one step past the declared size", async () => {
+		// ~6.5 MiB of compressed bytes (fixed codes): within what 8 MiB can need, so it opens and is cut off while inflating.
 		const compressed = deflateRawZeros(1024)
-		const bytes = buildZip([{ name: "bomb.xml", data: new Uint8Array(0), compressed, uncompressedSize: 1024 * 1024, crc: 0 }])
+		const bytes = buildZip([{ name: "bomb.xml", data: new Uint8Array(0), compressed, uncompressedSize: 8 * 1024 * 1024, crc: 0 }])
 		const archive = await open(bytes)
 		const entry = archive.get("bomb.xml")
 

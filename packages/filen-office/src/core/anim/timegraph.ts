@@ -1023,11 +1023,13 @@ export function compileSource(slide: SlideRef, source: TimegraphSource, budgets:
 
 type LoggedEvent = readonly [TimeEvent, number]
 
+// One layer's non-transform output of a sample. The instance keeps one per layer and clears it each frame; every field
+// is always present so the objects keep one shape.
 interface SampleState {
-	filter?: LayerState["filter"]
-	dom?: Record<string, number | string | boolean>
-	fontSize?: number
-	media?: LayerState["media"]
+	filter: LayerState["filter"] | undefined
+	dom: Record<string, number | string | boolean> | undefined
+	fontSize: number | undefined
+	media: LayerState["media"] | undefined
 }
 
 function eventKey(event: TimeEvent): string | undefined {
@@ -1082,8 +1084,22 @@ class Instance implements TimegraphInstance {
 	private readonly armed: number[] = []
 	private readonly vars = new Float64Array(5)
 	private readonly point = new Float64Array(2)
+	// sample()'s scratch, kept across frames: a show samples at display rate, so nothing here is allocated per frame.
+	// Per node: active or frozen at the sampled time.
+	private readonly alive: Uint8Array
+	// Per layer: some track targets it (fixed by the graph), so it is in sample()'s output.
+	private readonly used: Uint8Array
+	// Per layer: dx, dy, sx, sy, rotation, xshear, yshear, opacity.
+	private readonly transform: Float64Array
+	private readonly visible: Int8Array
+	// Per layer: the begin of the behaviour that last set its visibility / opacity (the latest begun wins).
+	private readonly visibleAt: Float64Array
+	private readonly opacityAt: Float64Array
+	private readonly states: SampleState[]
 
 	constructor(graph: Graph) {
+		const layers = graph.layerCount
+
 		this.graph = graph
 		this.begin = new Float64Array(graph.count).fill(Number.NaN)
 		this.end = new Float64Array(graph.count).fill(Number.NaN)
@@ -1092,6 +1108,19 @@ class Instance implements TimegraphInstance {
 		this.simple = new Float64Array(graph.count).fill(Number.NaN)
 		this.local = new Float64Array(graph.count)
 		this.dirtyFlag = new Uint8Array(graph.count)
+		this.alive = new Uint8Array(graph.count)
+		this.used = new Uint8Array(layers)
+		this.transform = new Float64Array(layers * 8)
+		this.visible = new Int8Array(layers)
+		this.visibleAt = new Float64Array(layers)
+		this.opacityAt = new Float64Array(layers)
+		this.states = []
+
+		for (const track of graph.tracks) this.used[track.layer] = 1
+
+		for (let layer = 0; layer < layers; layer++) {
+			this.states.push({ filter: undefined, dom: undefined, fontSize: undefined, media: undefined })
+		}
 	}
 
 	// One scheduling step of the current event's propagation.
@@ -1680,9 +1709,11 @@ class Instance implements TimegraphInstance {
 	sample(tMs: number): LayerState[] {
 		const g = this.graph
 		const t = tMs
-		const alive = new Uint8Array(g.count)
+		const alive = this.alive
 		// Per node, the time its children see: its parent's, folded into the current repetition of a repeating container.
 		const local = this.local
+
+		alive.fill(0)
 
 		// Active, or ended with fill and every ancestor active or frozen (document order puts parents first).
 		for (let n = 0; n < g.count; n++) {
@@ -1716,23 +1747,28 @@ class Instance implements TimegraphInstance {
 		}
 
 		const layers = g.layerCount
-		const used = new Uint8Array(layers)
+		const used = this.used
+		const transform = this.transform
+		const visible = this.visible
+		const visibleAt = this.visibleAt
+		const opacityAt = this.opacityAt
+		const states = this.states
 
-		for (const track of g.tracks) used[track.layer] = 1
-
-		// Per layer: dx, dy, sx, sy, rotation, xshear, yshear, opacity.
-		const transform = new Float64Array(layers * 8)
-		const visible = new Int8Array(layers)
-		const visibleAt = new Float64Array(layers).fill(Number.NEGATIVE_INFINITY)
-		const opacityAt = new Float64Array(layers).fill(Number.NEGATIVE_INFINITY)
-		const states: SampleState[] = []
+		transform.fill(0)
+		visibleAt.fill(Number.NEGATIVE_INFINITY)
+		opacityAt.fill(Number.NEGATIVE_INFINITY)
 
 		for (let layer = 0; layer < layers; layer++) {
+			const state = states[layer] as SampleState
+
 			transform[layer * 8 + 2] = 1
 			transform[layer * 8 + 3] = 1
 			transform[layer * 8 + 7] = 1
 			visible[layer] = g.initiallyHidden[layer] === 1 ? 0 : 1
-			states.push({})
+			state.filter = undefined
+			state.dom = undefined
+			state.fontSize = undefined
+			state.media = undefined
 		}
 
 		for (const compiled of g.behaviors) {
@@ -2084,10 +2120,22 @@ class Instance implements TimegraphInstance {
 		return [m00, m10, m01, m11, cx + dx - (m00 * cx + m01 * cy), cy + dy - (m10 * cx + m11 * cy)]
 	}
 
+	// The show reads a snapshot's step at every step boundary and its state only to go back, so the log is serialized
+	// on first read of `state`. The log is append-only until a replay swaps in a new array, so its first `length`
+	// entries are this snapshot's events whenever `state` is read.
 	snapshot(): TimegraphSnapshot {
-		const json = JSON.stringify(this.log)
+		const log = this.log
+		const length = log.length
+		let state: Uint8Array | undefined
 
-		return { step: this.step, state: encodeUtf8(json) }
+		return {
+			step: this.step,
+			get state(): Uint8Array {
+				state ??= encodeUtf8(JSON.stringify(length === log.length ? log : log.slice(0, length)))
+
+				return state
+			}
+		}
 	}
 
 	restore(snapshot: TimegraphSnapshot): void {

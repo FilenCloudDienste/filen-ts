@@ -264,7 +264,15 @@ export class EditSurface {
 		const page = this.pages[index]
 		const sources = this.sources
 
-		if (mounted === undefined || page === undefined || sources === undefined || mounted.painted?.page === page) return false
+		// A stand-in (an evicted page) paints nothing: the page keeps what it showed until its data comes again.
+		if (
+			mounted === undefined ||
+			page === undefined ||
+			page.resident === false ||
+			sources === undefined ||
+			mounted.painted?.page === page
+		)
+			return false
 
 		const context = { document: mounted.host.ownerDocument, tables: sources.tables }
 		let added: readonly PaintedObject[]

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { drawingTheme } from "../core/drawingml/color"
-import { DrawingList, ItemKind } from "../core/drawingml/displayList"
+import { DrawingList, ItemKind, multiply } from "../core/drawingml/displayList"
 import { readFillElement } from "../core/drawingml/fill"
 import { drawingReader } from "../core/drawingml/reader"
 import { bytesSource } from "../core/opc/index"
@@ -245,12 +245,12 @@ function pngHead(width: number, height: number, dpi: number): Uint8Array {
 }
 
 describe("picture tiles and recolouring", () => {
-	const tiled = (algn: string) =>
-		'<p:sp><p:nvSpPr><p:cNvPr id="9" name="Tiled"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1905000" cy="952500"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>' +
-		`<a:blipFill><a:blip r:embed="rId1"/><a:tile tx="95250" ty="0" sx="50000" sy="25000" flip="none" algn="${algn}"/></a:blipFill></p:spPr></p:sp>`
-	const render = async (algn: string) => {
+	const tiled = (algn: string, rot: number, blipFill: string) =>
+		`<p:sp><p:nvSpPr><p:cNvPr id="9" name="Tiled"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm${rot === 0 ? "" : ` rot="${String(rot)}"`}><a:off x="0" y="0"/><a:ext cx="1905000" cy="952500"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>` +
+		`<a:blipFill${blipFill}><a:blip r:embed="rId1"/><a:tile tx="95250" ty="0" sx="50000" sy="25000" flip="none" algn="${algn}"/></a:blipFill></p:spPr></p:sp>`
+	const placed = async (algn: string, rot = 0, blipFill = "") => {
 		const fixture = renderServices({
-			parts: { [THEME_PART]: THEME, [SLIDE_PART]: part(tiled(algn)) },
+			parts: { [THEME_PART]: THEME, [SLIDE_PART]: part(tiled(algn, rot, blipFill)) },
 			rels: { [SLIDE_PART]: { rId1: "/ppt/media/image1.png" } }
 		})
 		// 100 × 80 pixels at 192 dpi: 50 × 40 px on the slide.
@@ -264,16 +264,20 @@ describe("picture tiles and recolouring", () => {
 					name: "Tiled",
 					hidden: false,
 					kind: "sp",
-					xfrm: xfrm(0, 0, 1905000, 952500),
+					xfrm: xfrm(0, 0, 1905000, 952500, { rot }),
 					src: src(fixture, SLIDE_PART, elementById(fixture.documents.get(SLIDE_PART) as XmlDocument, 9))
 				}
 			]
 		)
-		const data = (await renderSlide(deck, SLIDE, services, SLICING)).layers[0]?.drawing
+		const layer = (await renderSlide(deck, SLIDE, services, SLICING)).layers[0]
+		const data = layer?.drawing
 		const fill = data?.paints[data.itemInts[4] ?? -1]
 
-		const tile = fill?.kind === "image" ? fill.tile : undefined
-		const round = (value: number | undefined) => Math.round((value ?? NaN) * 100) / 100
+		return { layer: layer?.matrix ?? [], tile: fill?.kind === "image" ? fill.tile : undefined }
+	}
+	const round = (value: number | undefined) => Math.round((value ?? NaN) * 100) / 100 + 0
+	const render = async (algn: string) => {
+		const { tile } = await placed(algn)
 
 		return { width: round(tile?.width), height: round(tile?.height), matrix: tile?.matrix?.map(round) }
 	}
@@ -283,6 +287,17 @@ describe("picture tiles and recolouring", () => {
 		expect(await render("tl")).toEqual({ width: 25, height: 10, matrix: [1, 0, 0, 1, 10, 0] })
 		expect(await render("br")).toEqual({ width: 25, height: 10, matrix: [1, 0, 0, 1, 185, 90] })
 		expect(await render("ctr")).toEqual({ width: 25, height: 10, matrix: [1, 0, 0, 1, 97.5, 45] })
+	})
+
+	it("tiles a turned shape's fill in its own space, or upright on the page with rotWithShape off", async () => {
+		const turned = await placed("tl", 5400000)
+		const upright = await placed("tl", 5400000, ' rotWithShape="0"')
+
+		expect(turned.tile?.matrix?.map(round)).toEqual([1, 0, 0, 1, 10, 0])
+		expect(round(upright.tile?.width)).toBe(25)
+		// The tile plane on the page: unturned, the tile at the box's top left (its page box is 200 × 100 about the
+		// shape's centre) offset by tx.
+		expect(multiply(upright.layer, upright.tile?.matrix ?? []).map(round)).toEqual([1, 0, 0, 1, 10, 0])
 	})
 
 	it("recolours a theme picture fill's duotone in the style reference's colour", () => {

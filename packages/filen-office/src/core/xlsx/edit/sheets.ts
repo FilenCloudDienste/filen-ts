@@ -2,18 +2,10 @@ import { partKey } from "../../opc/partNames"
 import { SHEET_MAX_COLS, type SheetColorInput, type SheetId, type SheetState } from "../../sheet/protocol"
 import { defineSheetFeature, type SheetChangeSink, type SheetHandled } from "../../sheet/registry"
 import { ChangeLog } from "../model/changes"
-import { FormulaTable } from "../model/formulas"
-import type { SheetStore } from "../model/store"
-import {
-	FormulaKind,
-	type XlsxColor,
-	type XlsxDefinedName,
-	type XlsxPartWrite,
-	type XlsxSheetEntry,
-	type XlsxWorkbookModel
-} from "../model/types"
+import { type XlsxColor, type XlsxDefinedName, type XlsxPartWrite, type XlsxSheetEntry, type XlsxWorkbookModel } from "../model/types"
 import { planRefEdit, type RefPlan } from "../refs/plan"
 import { liveRelationships } from "../refs/state"
+import type { RecalculatedCell } from "../../sheet/formula/formulaEngine"
 import type { XlsxDocument } from "./document"
 import { reportLogged, xlsxColor } from "./format"
 import { CellLog, cellState } from "./history"
@@ -115,80 +107,48 @@ export async function ownedParts(workbook: XlsxWorkbookModel, entry: XlsxSheetEn
 
 // The defined names an edit changed or dropped, upper case: `before` against the workbook's names now.
 export function changedNames(document: XlsxDocument, before: readonly XlsxDefinedName[]): Set<string> {
-	const key = (name: XlsxDefinedName): string => `${name.name.toUpperCase()}\n${String(name.sheet)}`
-	const after = new Map(document.workbook.definedNames.map(name => [key(name), name.formula]))
-	const changed = new Set<string>()
-
-	for (const name of before) if (after.get(key(name)) !== name.formula) changed.add(name.name.toUpperCase())
-
-	return changed
+	return document.changedNames(before)
 }
 
-// `names` (upper case) with every defined name whose formula names one of them, through any number of others (Total =
-// SUM(N) changes with N): what reads those is read by the same test of a formula's text. Over-inclusive as that test is
-// (text, not tokens), which costs a recalculation, never a missed one.
-function withReaders(document: XlsxDocument, names: ReadonlySet<string>): Set<string> {
-	const all = new Set(names)
-	const defined = document.workbook.definedNames.map(name => ({ name: name.name.toUpperCase(), text: name.formula.toUpperCase() }))
-
-	for (let added = true; added;) {
-		added = false
-
-		for (const { name, text } of defined) {
-			if (all.has(name)) continue
-
-			for (const known of all) {
-				if (!text.includes(known)) continue
-
-				all.add(name)
-				added = true
-
-				break
-			}
-		}
-	}
-
-	return all
-}
-
-// After the engine's sheets changed (a sheet deleted or added, formulas rewritten): it is built again, and the
-// formulas the plan rewrote, those naming a changed name (or a name defined through one) and those calling INDIRECT
-// (whose sheet names may name another sheet now) are recalculated (logged), with every formula reading any of them
-// whose stored result is no longer the engine's; with none of them the next edit builds it.
-export function rebuildEngine(
+// After the engine's sheets changed (a sheet deleted or added, formulas rewritten) with no live engine to change in
+// place, or one that could not be: it is built again, and the formulas the plan rewrote, those naming a changed name
+// (or a name defined through one) and those calling INDIRECT (whose sheet names may name another sheet now) are
+// recalculated (logged), with every formula reading any of them whose stored result is no longer the engine's; with
+// none of them the session builds it in the background.
+export async function rebuildEngine(
 	document: XlsxDocument,
 	plan: RefPlan,
 	changed: ReadonlySet<string>,
 	log: CellLog,
 	changes: SheetChangeSink
-): void {
+): Promise<void> {
 	const cells = document.indirectCells()
 
 	document.dropEngine()
 
 	if ((plan.formulaCells.size === 0 && changed.size === 0 && cells.size === 0) || !document.hasFormulas || !document.allReady) return
 
-	// What the session shows before the build: the build shows results of its own (volatile formulas calculated
-	// again, formulas the file stores none for), logged here as they were so an undo gives those back too.
-	const shownBefore = new Map([...document.shownResults].map(([sheet, shown]) => [sheet, new Map(shown)]))
+	// The build shows results of its own (volatile formulas calculated again, formulas the file stores none for):
+	// those it changed are logged as they were, so an undo gives them back too.
+	const traced = await document.buildEngineTraced(changes)
 
-	document.buildEngine(changes)
-
-	for (const [sheet, shown] of document.shownResults) {
+	for (const [sheet, before] of traced) {
 		const model = document.model(sheet)
-		const before = shownBefore.get(sheet)
+		const shown = document.shownResults.get(sheet)
 
 		if (model === null) continue
 
-		for (const [key, result] of shown) {
-			const was = before?.get(key)
+		for (const [key, was] of before) {
+			const result = shown?.get(key)
 
 			if (
-				was !== undefined &&
-				was.value === result.value &&
-				was.error === result.error &&
-				was.edited === result.edited &&
-				was.recalculated === result.recalculated
+				was === result ||
+				(was !== undefined &&
+					result !== undefined &&
+					was.value === result.value &&
+					was.error === result.error &&
+					was.edited === result.edited &&
+					was.recalculated === result.recalculated)
 			)
 				continue
 
@@ -201,57 +161,9 @@ export function rebuildEngine(
 
 	for (const [sheet] of plan.formulaCells) cells.set(sheet, [...(cells.get(sheet) ?? []), ...planCellsOf(plan, sheet)])
 
-	if (changed.size > 0) {
-		const named = [...withReaders(document, changed)]
-		const naming = (text: string): boolean => {
-			const upper = text.toUpperCase()
-
-			return named.some(name => upper.includes(name))
-		}
-
-		for (const entry of document.workbook.sheets) {
-			const store = entry.model?.store as SheetStore | undefined
-
-			if (store === undefined) continue
-
-			const list = cells.get(entry.id) ?? []
-			const formulas = store.formulas
-			// A shared formula's cells by its index, tested once on the master's text: a child stores none, and a
-			// defined name is not moved with the relative references.
-			const sharedNaming = new Map<number, boolean>()
-
-			for (const block of store.blocks) {
-				if (block.formulas === null) continue
-
-				for (let i = 0; i < block.rowCount; i++) {
-					for (let k = block.rowStarts[i] ?? 0; k < (block.rowStarts[i + 1] ?? 0); k++) {
-						const id = block.formulas[k] ?? -1
-
-						if (id < 0) continue
-
-						const kind = formulas.kind(id)
-						let hit: boolean
-
-						if (kind === FormulaKind.SHARED_CHILD || kind === FormulaKind.SHARED_MASTER) {
-							const shared = formulas.sharedIndex(id)
-							const known = sharedNaming.get(shared)
-
-							if (known === undefined) {
-								const master = formulas instanceof FormulaTable ? formulas.master(shared) : id
-
-								hit = naming(master < 0 ? "" : formulas.text(master))
-								sharedNaming.set(shared, hit)
-							} else hit = known
-						} else hit = naming(formulas.text(id))
-
-						if (hit) list.push({ row: block.firstRow + (block.rows[i] ?? 0), col: block.cols[k] ?? 0 })
-					}
-				}
-			}
-
-			if (list.length > 0) cells.set(entry.id, list)
-		}
-	}
+	if (changed.size > 0)
+		for (const [sheet, list] of document.cellsNaming(document.namesReading(changed)))
+			cells.set(sheet, [...(cells.get(sheet) ?? []), ...list])
 
 	// The engine built again holds the new values already: setting these cells reports them only, so what reads them
 	// (a changed name or formula, through any number of others) is compared with the store here.
@@ -260,6 +172,33 @@ export function rebuildEngine(
 	for (const [sheet, list] of cells) document.recalculate(sheet, list, log, changes)
 
 	log.seal((s, r, c) => document.state(s, r, c))
+}
+
+// The edit given to the live engine in place: `sheets` changes its sheets (what that recalculates, null when it could
+// not), then it takes the workbook's names as they now are (`before` them as the engine holds them), and the formulas
+// the plan rewrote, those naming a changed name and `cells` are given again, what all that recalculates stored
+// (logged; without a log, an undo or redo, nothing: its log puts back what the edit changed). False without a live
+// engine, or where any of it could not be done (the engine dropped then).
+async function inPlace(
+	document: XlsxDocument,
+	plan: RefPlan,
+	before: readonly XlsxDefinedName[],
+	log: CellLog | null,
+	sink: SheetChangeSink,
+	sheets: () => RecalculatedCell[] | null | Promise<RecalculatedCell[] | null>,
+	cells: ReadonlyMap<SheetId, readonly { row: number; col: number }[]> = new Map()
+): Promise<boolean> {
+	if (document.engine === null) return false
+
+	const moved = await sheets()
+
+	if (moved === null) return false
+
+	const all = new Map(cells)
+
+	for (const [sheet] of plan.formulaCells) all.set(sheet, [...(all.get(sheet) ?? []), ...planCellsOf(plan, sheet)])
+
+	return document.syncEngine(before, all, log, sink, moved, log !== null)
 }
 
 function reportPlan(plan: RefPlan, sink: SheetChangeSink, log: CellLog): void {
@@ -358,9 +297,18 @@ export async function deleteSheet(document: XlsxDocument, sheet: SheetId, change
 		document.structureChanged()
 	}
 
+	// The sheet taken out of the live engine (and put back) in place; a worksheet only: no other sheet is the engine's.
+	const removed = (): RecalculatedCell[] | Promise<RecalculatedCell[] | null> =>
+		document.engineIndex(sheet) < 0 ? [] : document.removeEngineSheet(sheet)
+
 	forward()
 	await document.loadTables()
-	rebuildEngine(document, plan, changedNames(document, namesBefore), log, changes)
+
+	const namesAfter = workbook.definedNames.slice()
+
+	if (await inPlace(document, plan, namesBefore, log, changes, removed)) log.seal((s, r, c) => document.state(s, r, c))
+	else await rebuildEngine(document, plan, document.changedNames(namesBefore), log, changes)
+
 	reportPlan(plan, changes, log)
 
 	return {
@@ -368,7 +316,6 @@ export async function deleteSheet(document: XlsxDocument, sheet: SheetId, change
 		undo: async sink => {
 			log.restore(document.restoreCell, "before")
 			unselect()
-			document.dropEngine()
 
 			if (results !== undefined) document.shownResults.set(sheet, results)
 
@@ -386,13 +333,27 @@ export async function deleteSheet(document: XlsxDocument, sheet: SheetId, change
 			plan.revert()
 			document.structureChanged()
 			await document.loadTables()
+
+			// The live engine (whichever: it may have been built since) takes the sheet back in place, its cells given
+			// again; the results the edit changed are back from the log.
+			const worksheet = entry.kind === "worksheet"
+
+			await inPlace(
+				document,
+				plan,
+				namesAfter,
+				null,
+				sink,
+				() => (worksheet ? document.insertEngineSheet(sheet) : []),
+				worksheet ? new Map([[sheet, document.sheetCells(sheet)]]) : new Map()
+			)
 			reportPlan(plan, sink, log)
 		},
 		redo: async sink => {
 			forward()
-			document.dropEngine()
 			await document.loadTables()
 			log.restore(document.restoreCell, "after")
+			await inPlace(document, plan, namesBefore, null, sink, removed)
 			reportPlan(plan, sink, log)
 		}
 	}
@@ -431,32 +392,34 @@ export async function moveSheet(document: XlsxDocument, sheet: SheetId, to: numb
 		else if (active !== undefined) setActive(document, sheets.indexOf(active))
 	}
 
+	// The sheet moved in the live engine in place, which keeps the workbook's order (3-D spans read the sheets between
+	// their ends); a worksheet only: no other sheet is the engine's.
+	const moved = (): RecalculatedCell[] | null => (document.engineIndex(sheet) < 0 ? [] : document.moveEngineSheet(sheet))
+
 	plan.apply()
 	order("after")
 
-	const names = changedNames(document, namesBefore)
+	const namesAfter = workbook.definedNames.slice()
+	const names = document.changedNames(namesBefore)
 
-	if (plan.formulaCells.size > 0 || names.size > 0) rebuildEngine(document, plan, names, log, changes)
+	if (await inPlace(document, plan, namesBefore, log, changes, moved)) log.seal((s, r, c) => document.state(s, r, c))
+	else if (plan.formulaCells.size > 0 || names.size > 0) await rebuildEngine(document, plan, names, log, changes)
 
 	reportPlan(plan, changes, log)
 
 	return {
 		bytes: planBytes(plan) + log.bytes,
-		undo: sink => {
+		undo: async sink => {
 			log.restore(document.restoreCell, "before")
 			order("before")
 			plan.revert()
-
-			if (plan.formulaCells.size > 0 || names.size > 0) document.dropEngine()
-
+			await inPlace(document, plan, namesAfter, null, sink, moved)
 			reportPlan(plan, sink, log)
 		},
-		redo: sink => {
+		redo: async sink => {
 			plan.apply()
 			order("after")
-
-			if (plan.formulaCells.size > 0 || names.size > 0) document.dropEngine()
-
+			await inPlace(document, plan, namesBefore, null, sink, moved)
 			log.restore(document.restoreCell, "after")
 			reportPlan(plan, sink, log)
 		}

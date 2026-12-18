@@ -6,8 +6,9 @@ import {
 	type Canvas2DLike,
 	type CanvasPaintContext
 } from "../../core/drawingml/canvas"
-import { EMU_PER_PX, multiply, type DrawingImage } from "../../core/drawingml/index"
-import type { RenderEffects, SlideRender, TextPage } from "../../core/presentation/output"
+import { EMU_PER_PX, multiply, type DrawingData, type DrawingImage } from "../../core/drawingml/index"
+import type { Box } from "../../core/presentation/pages"
+import type { RenderEffect, RenderEffects, SlideLayer, SlideRender, TextPage } from "../../core/presentation/output"
 import { PICTURE_BULLET_OBJECT, bulletImage } from "../../core/presentation/text/page"
 import { realmSurface, type RasterImage, type RealmCanvas } from "./services"
 
@@ -32,9 +33,17 @@ function color(rgba: number): string {
 // Effects of a layer the canvas does not draw exactly (counted per kind for the effects report).
 export type UndrawnEffect = "innerShadow" | "softEdge"
 
+// A layer-space offset (drawing px) on the slide: through the linear part of the layer's matrix.
+function slideOffset(matrix: Matrix, dx: number, dy: number): [number, number] {
+	const [a = 1, b = 0, c = 0, d = 1] = matrix
+
+	return [a * dx + c * dy, b * dx + d * dy]
+}
+
 // Draws what a layer's outer effects add under it: a shadow or glow as the canvas shadow of a copy drawn far off the
 // canvas (so only the shadow lands; the layer itself is drawn once, after), the reflection as a mirrored copy below at
-// the mean of its opacities. Inner shadows and soft edges are not drawn (counted for the effects report).
+// the mean of its opacities. Inner shadows and soft edges are not drawn (counted for the effects report). A shadow's
+// offset is in the layer's drawing space (`matrix` takes it to the slide), as the SVG compositor filters the drawing.
 function paintEffects(
 	ctx: Canvas2DLike<RasterImage>,
 	effects: RenderEffects,
@@ -42,7 +51,8 @@ function paintEffects(
 	paint: (extra: Matrix) => void,
 	undrawn: Map<UndrawnEffect, number>,
 	bottom: number,
-	away: number
+	away: number,
+	matrix: Matrix
 ): void {
 	const cast = (shadow: string, blur: number, dx: number, dy: number): void => {
 		ctx.save()
@@ -57,7 +67,7 @@ function paintEffects(
 	for (const effect of effects) {
 		switch (effect.kind) {
 			case "outerShadow":
-				cast(color(effect.color), effect.blur, effect.dx, effect.dy)
+				cast(color(effect.color), effect.blur, ...slideOffset(matrix, effect.dx, effect.dy))
 				break
 			case "glow":
 				// The SVG compositor's drop-shadow(0 0 radius): a Gaussian of deviation radius / 2.
@@ -102,37 +112,248 @@ export function paintSlideCanvas(
 	paintDrawingCanvas(ctx, render.background, base, images)
 
 	for (const layer of render.layers) {
-		// The effects are the drawing's, or its text's when the shape draws no fill or line (effectsOnText).
-		const paint = (extra: Matrix, text: boolean = true): void => {
-			paintDrawingCanvas(ctx, layer.drawing, multiply(base, multiply(extra, layer.matrix)), images)
-
-			if (text && layer.text !== undefined) {
-				const matrix = multiply(base, multiply(extra, layer.textMatrix ?? layer.matrix))
-
-				paintTextPageCanvas(ctx, layer.text, matrix)
-				paintPictureBullets(ctx, layer.text, matrix, images)
-			}
-		}
+		const paint = layerPainter(ctx, layer, base, images)
 		const effects = layer.effects ?? []
 
-		if (effects.length > 0) {
-			const [, , , d = 1, , f = 0] = layer.matrix
-
+		if (effects.length > 0)
 			paintEffects(
 				ctx,
 				effects,
 				scale,
 				extra => paint(extra, layer.effectsOnText === true),
 				undrawn,
-				f + d * layer.drawing.height,
-				away
+				layerBottom(layer),
+				away,
+				layer.matrix
 			)
-		}
 
 		paint([1, 0, 0, 1, 0, 0])
 	}
 
 	return undrawn
+}
+
+// Paints a layer under `base` (slide px → device px) and an `extra` slide-px matrix: its drawing (or `drawing` in its
+// place), and its text when `text`. The effects are the drawing's, or its text's when the shape draws no fill or line
+// (effectsOnText).
+function layerPainter(
+	ctx: Canvas2DLike<RasterImage>,
+	layer: SlideLayer,
+	base: Matrix,
+	images: CanvasPaintContext<RasterImage>
+): (extra: Matrix, text?: boolean, drawing?: DrawingData) => void {
+	return (extra, text = true, drawing = layer.drawing) => {
+		paintDrawingCanvas(ctx, drawing, multiply(base, multiply(extra, layer.matrix)), images)
+
+		if (text && layer.text !== undefined) {
+			const matrix = multiply(base, multiply(extra, layer.textMatrix ?? layer.matrix))
+
+			paintTextPageCanvas(ctx, layer.text, matrix)
+			paintPictureBullets(ctx, layer.text, matrix, images)
+		}
+	}
+}
+
+// The slide y of a layer's bottom edge: what its reflection mirrors about.
+function layerBottom(layer: SlideLayer): number {
+	const [, , , d = 1, , f = 0] = layer.matrix
+
+	return f + d * layer.drawing.height
+}
+
+// The effects drawn around a layer, under it, rather than on it.
+export function isOuterEffect(effect: RenderEffect): boolean {
+	return effect.kind === "outerShadow" || effect.kind === "glow" || effect.kind === "reflection"
+}
+
+// The slide box of `width` x `height` under `matrix`.
+function mappedBox(matrix: readonly number[], width: number, height: number): Box {
+	const [a = 1, b = 0, c = 0, d = 1, e = 0, f = 0] = matrix
+	const xs = [e, a * width + e, c * height + e, a * width + c * height + e]
+	const ys = [f, b * width + f, d * height + f, b * width + d * height + f]
+	const x = Math.min(...xs)
+	const y = Math.min(...ys)
+
+	return { x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y }
+}
+
+function union(into: Box | undefined, box: Box): Box {
+	if (into === undefined) return box
+
+	const x = Math.min(into.x, box.x)
+	const y = Math.min(into.y, box.y)
+
+	return {
+		x,
+		y,
+		width: Math.max(into.x + into.width, box.x + box.width) - x,
+		height: Math.max(into.y + into.height, box.y + box.height) - y
+	}
+}
+
+function grown(box: Box, by: number): Box {
+	return { x: box.x - by, y: box.y - by, width: box.width + 2 * by, height: box.height + 2 * by }
+}
+
+// How far a canvas blur of `radius` reaches: shadowBlur is a Gaussian of deviation radius / 2, three deviations out.
+const BLUR_REACH = 1.5
+// Strokes, caps and arrowheads past a drawing's box (slide px).
+const STROKE_SLACK = 4
+
+// What a layer covers (slide px): its drawing, and its text where its effects are drawn on it.
+function layerBox(layer: SlideLayer): Box {
+	const drawing = mappedBox(layer.matrix, layer.drawing.width, layer.drawing.height)
+	const text = layer.text
+
+	return grown(
+		text === undefined ? drawing : union(drawing, mappedBox(layer.textMatrix ?? layer.matrix, text.page.width, text.page.height)),
+		STROKE_SLACK
+	)
+}
+
+// Where a layer's outer effects land (slide px), within the slide: its own (glow, reflection, shadows past the first)
+// and the outer shadow its drawing carries; undefined when nothing of them can show.
+export function outerEffectsBox(layer: SlideLayer, slide: { readonly width: number; readonly height: number }): Box | undefined {
+	const own = layerBox(layer)
+	const bottom = layerBottom(layer)
+	const [a = 1, b = 0, c = 0, d = 1] = layer.matrix
+	const linear = Math.max(Math.hypot(a, b), Math.hypot(c, d))
+	let box: Box | undefined
+
+	for (const shadow of layer.drawing.shadows) {
+		const [dx, dy] = slideOffset(layer.matrix, shadow.dx, shadow.dy)
+
+		box = union(box, grown({ ...own, x: own.x + dx, y: own.y + dy }, Math.max(0, shadow.blur) * linear * BLUR_REACH))
+	}
+
+	for (const effect of layer.effects ?? []) {
+		switch (effect.kind) {
+			case "outerShadow": {
+				const [dx, dy] = slideOffset(layer.matrix, effect.dx, effect.dy)
+
+				box = union(box, grown({ ...own, x: own.x + dx, y: own.y + dy }, Math.max(0, effect.blur) * BLUR_REACH))
+				break
+			}
+			case "glow":
+				box = union(box, grown(own, Math.max(0, effect.radius) * BLUR_REACH))
+				break
+			case "reflection":
+				if ((effect.startAlpha + effect.endAlpha) / 2 > 0)
+					box = union(box, { ...own, y: 2 * bottom + effect.distance - (own.y + own.height) })
+				break
+			default:
+				break
+		}
+	}
+
+	if (box === undefined) return undefined
+
+	const x = Math.max(0, box.x)
+	const y = Math.max(0, box.y)
+	const width = Math.min(slide.width, box.x + box.width) - x
+	const height = Math.min(slide.height, box.y + box.height) - y
+
+	return Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0 ? { x, y, width, height } : undefined
+}
+
+// A layer's outer effects as straight RGBA over `box` (slide px).
+export interface LayerEffectsRaster {
+	readonly box: Box
+	readonly width: number
+	readonly height: number
+	readonly rgba: Uint8Array
+}
+
+// The longest side of a layer's effects raster (the PDF's: 16 MB of RGBA at most).
+export const EFFECTS_MAX_SIDE = 2048
+
+// A layer's outer effects (shadow, glow, reflection) drawn alone on a transparent canvas as the raster path draws them
+// under the layer, at most `pixelsPerPx` pixels per slide px and EFFECTS_MAX_SIDE a side: what a PDF, which has no
+// blur of its own, places under the layer's vectors. Undefined where nothing shows (outerEffectsBox: a caller tells
+// that apart first) or the realm cannot draw it.
+export async function rasterizeLayerEffects(
+	layer: SlideLayer,
+	slide: { readonly width: number; readonly height: number },
+	pixelsPerPx: number,
+	options: PictureSource
+): Promise<LayerEffectsRaster | undefined> {
+	const box = outerEffectsBox(layer, slide)
+
+	if (box === undefined) return undefined
+
+	const scale = Math.min(pixelsPerPx, EFFECTS_MAX_SIDE / Math.max(box.width, box.height))
+	const width = Math.max(1, Math.ceil(box.width * scale))
+	const height = Math.max(1, Math.ceil(box.height * scale))
+	const canvas = options.canvas.canvas(width, height)
+	const ctx = canvas?.getContext("2d") ?? null
+
+	if (ctx === null) return undefined
+
+	const effects = (layer.effects ?? []).filter(isOuterEffect)
+	const onText = layer.effectsOnText === true && layer.text !== undefined
+	const own = layerBox(layer)
+	// Copies drawn this far left land wholly left of the raster: only their shadows reach it.
+	const away = Math.max(box.width, own.x + own.width - box.x) + 1
+	const carried = carriedShadowsAway(layer, away)
+
+	if (carried === undefined) return undefined
+
+	const pictures = await decodePictures(
+		layerImages(layer),
+		onText && layer.text !== undefined ? canvasTextFonts(layer.text) : [],
+		options,
+		// The raster's own side: what lands on it is blurred or a copy at its size.
+		Math.min(4096, Math.max(width, height))
+	)
+
+	try {
+		const paint = layerPainter(ctx, layer, [scale, 0, 0, scale, -box.x * scale, -box.y * scale], pictures.images)
+
+		// In the raster path's order: the layer's effects first, cast by copies without the drawing's shadows (drawn
+		// next), then the drawing's own shadows over them, offset back by as much as its copy is moved away.
+		if (effects.length > 0) {
+			const plain = layer.drawing.shadows.length > 0 ? { ...layer.drawing, shadows: [] } : layer.drawing
+
+			paintEffects(ctx, effects, scale, extra => paint(extra, onText, plain), new Map(), layerBottom(layer), away, layer.matrix)
+		}
+
+		if (carried !== null) paint([1, 0, 0, 1, -away, 0], false, carried)
+
+		const data = ctx.getImageData(0, 0, width, height).data
+
+		return { box, width, height, rgba: new Uint8Array(data.buffer, data.byteOffset, data.byteLength) }
+	} catch {
+		// A raster the engine marked unreadable (an SVG picture taints it).
+		return undefined
+	} finally {
+		pictures.release()
+	}
+}
+
+// The farthest offset (drawing units) the canvas painter takes for a shadow (canvas.ts).
+const MAX_SHADOW_OFFSET = 4096
+
+// The layer's drawing with its shadows offset by `away` slide px to the right (in its own units), so a copy drawn
+// `away` to the left casts them where the layer would; null when it carries none, undefined when they cannot be offset
+// that far.
+function carriedShadowsAway(layer: SlideLayer, away: number): DrawingData | null | undefined {
+	const drawing = layer.drawing
+
+	if (drawing.shadows.length === 0) return null
+
+	const [a = 1, b = 0, c = 0, d = 1] = layer.matrix
+	const det = a * d - b * c
+
+	if (!(Math.abs(det) > 1e-9)) return undefined
+
+	// (away, 0) in slide px, in the drawing's units.
+	const ax = (d * away) / det
+	const ay = (-b * away) / det
+	const shadows = drawing.shadows.map(shadow => ({ ...shadow, dx: shadow.dx + ax, dy: shadow.dy + ay }))
+
+	if (shadows.some(shadow => Math.abs(shadow.dx) > MAX_SHADOW_OFFSET || Math.abs(shadow.dy) > MAX_SHADOW_OFFSET)) return undefined
+
+	return { ...drawing, shadows }
 }
 
 // A text page's picture bullets drawn over their places (the page's objects of PICTURE_BULLET_OBJECT).
@@ -161,10 +382,18 @@ function paintPictureBullets(
 
 // Every picture a slide shows, once each (a picture bullet's too).
 export function slideImages(render: SlideRender): DrawingImage[] {
+	return picturesOf([render.background, ...render.layers.map(layer => layer.drawing)], render.layers)
+}
+
+function layerImages(layer: SlideLayer): DrawingImage[] {
+	return picturesOf([layer.drawing], [layer])
+}
+
+function picturesOf(drawings: readonly DrawingData[], layers: readonly SlideLayer[]): DrawingImage[] {
 	const seen = new Set<string>()
 	const out: DrawingImage[] = []
 
-	for (const layer of render.layers) {
+	for (const layer of layers) {
 		for (const part of layer.text?.images ?? []) {
 			if (seen.has(part)) continue
 
@@ -173,7 +402,7 @@ export function slideImages(render: SlideRender): DrawingImage[] {
 		}
 	}
 
-	for (const drawing of [render.background, ...render.layers.map(layer => layer.drawing)]) {
+	for (const drawing of drawings) {
 		for (const image of canvasDrawingImages(drawing)) {
 			const key = image.partName ?? ""
 
@@ -256,7 +485,19 @@ export interface SlidePictures {
 	release(): void
 }
 
-export async function decodeSlidePictures(render: SlideRender, options: RasterizeOptions, maxSide: number): Promise<SlidePictures> {
+export function decodeSlidePictures(render: SlideRender, options: RasterizeOptions, maxSide: number): Promise<SlidePictures> {
+	return decodePictures(slideImages(render), slideFonts(render), options, maxSide)
+}
+
+// Where pictures are read and decoded from (RasterizeOptions' own).
+export type PictureSource = Pick<RasterizeOptions, "canvas" | "read" | "pictures">
+
+async function decodePictures(
+	images: readonly DrawingImage[],
+	fonts: readonly string[],
+	options: PictureSource,
+	maxSide: number
+): Promise<SlidePictures> {
 	const decoded = new Map<DrawingImage, RasterImage>()
 	const byPart = new Map<string, RasterImage | undefined>()
 	const pictures = options.pictures
@@ -273,7 +514,7 @@ export async function decodeSlidePictures(render: SlideRender, options: Rasteriz
 		held.length = 0
 	}
 
-	for (const image of slideImages(render)) {
+	for (const image of images) {
 		// An SVG picture without a raster fallback (asvg:svgBlip alone) is rasterised where SVG can be decoded.
 		const svg = image.format === "svg" && image.partName !== undefined
 
@@ -326,7 +567,7 @@ export async function decodeSlidePictures(render: SlideRender, options: Rasteriz
 
 	try {
 		await settleAll(jobs, DECODE_CONCURRENCY)
-		await options.canvas.fontsReady(slideFonts(render))
+		await options.canvas.fontsReady(fonts)
 	} catch (error) {
 		release()
 

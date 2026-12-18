@@ -1145,6 +1145,11 @@ function turnsIdle(session: EngineSession, deck: Deck): boolean {
 	return (queued.get(deck) ?? 0) === 0 && sessions.get(session)?.cycle === undefined
 }
 
+// The session's deck has no turn queued or running and no save in its cycle (parsed slides may be let go of).
+export function deckTurnsIdle(session: EngineSession): boolean {
+	return turnsIdle(session, session.deck)
+}
+
 function emitSavedState(session: EngineSession, history: SaveHistory): void {
 	session.emit({
 		type: "changed",

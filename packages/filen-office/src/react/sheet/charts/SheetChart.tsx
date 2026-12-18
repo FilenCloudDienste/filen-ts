@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react"
+import { installedRunFonts } from "../../../core/drawingml/paintShared"
 import type { ChartRender } from "../../../core/xlsx/charts/render"
 import type { DocxMedia } from "../../../dom/docx/protocol"
 import { DocxMediaCache } from "../../docx/media"
 import { drawingImages, imageMime, paintDrawing } from "../../docx/paint/drawing"
-import { textMeasurer } from "../../docx/paint/objects"
 
 // A chart drawn as SVG from its display list (the charts feature lays it out at its frame's size at 100 %; the SVG
 // scales with the frame, so zooming scales text and lines as Excel does). It asks again whenever `version` moves (an
@@ -92,10 +92,11 @@ export function SheetChart(props: SheetChartProps) {
 				return
 			}
 
-			const svg = paintDrawing(rendered.drawing, {
+			// A sheet has no font loading of its own: chart text draws in the fonts installed by the names it gives, as cells do.
+			const runFonts = installedRunFonts(rendered.drawing.texts)
+			const svg = paintDrawing(runFonts === undefined ? rendered.drawing : { ...rendered.drawing, runFonts }, {
 				document,
 				idPrefix: idPrefix(),
-				measureText: textMeasurer(document),
 				imageUrl: image => urls.get(image.svgPartName ?? image.partName ?? "")
 			})
 

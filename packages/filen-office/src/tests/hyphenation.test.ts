@@ -14,6 +14,7 @@ import {
 	hyphenationLanguage,
 	type HyphenationAssets
 } from "../core/text/index"
+import { knownHyphenationTags } from "../core/text/hyphenation/library"
 import { harness, layOut, texts, type Harness } from "./textFixtures"
 
 const ASSETS = new URL("../../assets/hyphenation/", import.meta.url)
@@ -130,6 +131,15 @@ describe("bundled patterns", () => {
 		expect(hyphenationLanguage("ru-RU")).toBe(0)
 		expect(hyphenationLanguage("x-none")).toBe(0)
 		expect(hyphenationLanguage(undefined)).toBe(0)
+	})
+
+	it("memoise a bounded number of tags: a document's many distinct w:lang values do not grow the cache", () => {
+		for (let k = 0; k < 10_000; k++) hyphenationLanguage(`en-x-${k}`)
+
+		expect(knownHyphenationTags()).toBeLessThanOrEqual(256)
+		// Tags resolve as before once the cache has been emptied.
+		expect(HYPHENATION_LANGUAGES[hyphenationLanguage("en-GB") - 1]?.file).toBe("hyph-en-gb.txt.gz")
+		expect(HYPHENATION_LANGUAGES[hyphenationLanguage("en-x-9999") - 1]?.file).toBe("hyph-en-us.txt.gz")
 	})
 
 	it("match the manifest: sizes, hashes and a permissive licence for every file", () => {

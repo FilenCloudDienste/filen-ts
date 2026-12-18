@@ -156,10 +156,20 @@ describe("entries in the browser's locale", () => {
 	}, 15_000)
 })
 
-describe("a result the app does not calculate", () => {
-	// A legacy array formula over several cells keeps the result saved in the file; one over a single cell is
-	// recalculated, as Excel gives its first value.
-	it("marks the cell as showing the result saved in the file", async () => {
+describe("the saved-result marker", () => {
+	// An entry builds the engine, which recalculates every formula it can.
+	async function enterInA2(text: string): Promise<void> {
+		await goTo("A2")
+		fireEvent.keyDown(await typeInBar(text), { key: "Enter" })
+		await waitFor(
+			() => {
+				expect(nameBox().value).toBe("A3")
+			},
+			{ timeout: 5000 }
+		)
+	}
+
+	it("recalculates legacy array formulas over a cell and over a block, unmarked", async () => {
 		await openViewer([
 			{
 				name: "Data",
@@ -171,13 +181,29 @@ describe("a result the app does not calculate", () => {
 				]
 			}
 		])
-		await goTo("A2")
+		await enterInA2("3")
+		// A3 = 21, not the saved 7.
+		await goTo("A2:A3")
+		await screen.findByText("Sum: 24", {}, { timeout: 5000 })
+		await goTo("A3")
 		expect(screen.queryByRole("img", { name: preview.previewSheetCachedResult })).toBeNull()
 		await goTo("B2")
 		expect(screen.queryByRole("img", { name: preview.previewSheetCachedResult })).toBeNull()
-		await goTo("A3")
+	}, 15_000)
+
+	// A function the engine lacks: its inputs are unknown, so the saved result is held.
+	it("marks a cell whose result the engine cannot calculate", async () => {
+		await openViewer([
+			{
+				name: "Data",
+				rows: [["Amount"], [1, { formula: "NOSUCHFUNCTION(A2)", formulaResult: 5 }]]
+			}
+		])
+		await enterInA2("3")
+		expect(screen.queryByRole("img", { name: preview.previewSheetCachedResult })).toBeNull()
+		await goTo("B2")
 		await screen.findByRole("img", { name: preview.previewSheetCachedResult })
-	})
+	}, 15_000)
 })
 
 async function openBook(sheet: Parameters<typeof writeXlsx>[0]["sheets"][number]): Promise<void> {

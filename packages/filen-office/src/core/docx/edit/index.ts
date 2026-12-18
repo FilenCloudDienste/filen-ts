@@ -60,6 +60,9 @@ export { MAX_LATEX, type MathCommand } from "./commands/math"
 export {
 	DOCX_NOTE_NUMBER_FORMATS,
 	MAX_NOTE_MARK,
+	noteNumberFormats,
+	notePositions,
+	noteRestarts,
 	type DocxNoteKind,
 	type DocxNoteNumberFormat,
 	type DocxNoteOptions,
@@ -126,6 +129,7 @@ export {
 	formattingRestricted,
 	offeredParagraphStyles,
 	protectionMode,
+	protectionAvailable,
 	protectionOf,
 	setDocumentProtection,
 	writeProtectionOf,

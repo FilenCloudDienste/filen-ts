@@ -15,6 +15,7 @@ export {
 	PdfFinder,
 	PDF_FIND_INTS,
 	PDF_FIND_LIMIT,
+	PDF_FIND_PARTIAL_MS,
 	type PdfFindResult,
 	type PdfFindSignal,
 	type PdfPageText
@@ -61,7 +62,6 @@ export {
 	pdfBox,
 	pdfCanvasDims,
 	pdfFitScale,
-	pdfPageAction,
 	pdfPageInView,
 	pdfPageRotation,
 	pdfPercentScale,
@@ -82,7 +82,6 @@ export {
 	PDF_ZOOM_WHEEL_SENSITIVITY,
 	type PdfBox,
 	type PdfCanvasDims,
-	type PdfPageAction,
 	type PdfViewerCommand,
 	type PdfViewerCommandType,
 	type PdfViewerState,

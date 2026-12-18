@@ -346,8 +346,9 @@ export function DocxPages({
 		const page = document.pages[index]
 		const left = pageLeft(layout, index, viewport.width, aside, gap)
 
+		// A stand-in (an evicted page) waits like a page not laid out yet.
 		pages.push(
-			page === undefined || cache === undefined || session === undefined ? (
+			page === undefined || page.resident === false || cache === undefined || session === undefined ? (
 				<div
 					key={index}
 					className="fo-docx-page"

@@ -1,4 +1,4 @@
-import { ITEM_FLOATS, ITEM_INTS, ItemFloat, ItemInt, type DrawingList, type ImageTile } from "../../drawingml/displayList"
+import { ITEM_FLOATS, ITEM_INTS, ItemFloat, ItemInt, multiply, type DrawingList, type ImageTile } from "../../drawingml/displayList"
 import { MAX_IMAGE_BYTES, sniffImage } from "../../docx/objects/images"
 import { MetafileCache } from "../../metafile/cache"
 import { MAX_METAFILE_BYTES, expandMetafiles, hasMetafileImages } from "../../metafile/index"
@@ -232,7 +232,14 @@ async function placeTiles(list: DrawingList, services: RenderServices, report: R
 			tw,
 			th
 		)
-		const explicit: ImageTile = { ...tile, width: tw, height: th, matrix: [1, 0, 0, 1, ox, oy] }
+		// Laid out in the implicit tile's plane (a rotWithShape="0" fill's, turned upright), else the item's own space.
+		const placed = [1, 0, 0, 1, ox, oy]
+		const explicit: ImageTile = {
+			...tile,
+			width: tw,
+			height: th,
+			matrix: Array.isArray(tile.matrix) ? multiply(tile.matrix, placed) : placed
+		}
 
 		list.itemInts[item * ITEM_INTS + ItemInt.FILL] = list.paint({ ...paint, tile: explicit })
 	}

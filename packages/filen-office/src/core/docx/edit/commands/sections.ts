@@ -1,4 +1,5 @@
 import { MAX_TWIPS, boolArg, choiceArg, field, intArg, optional, type DocxCommandInfo, type DocxCommandParser } from "./base"
+import { PAGE_MIN_TWIPS } from "../../styles/resolve"
 
 // Headers and footers, section breaks and page setup.
 
@@ -113,8 +114,6 @@ const ORIENTATIONS = new Set<string>(["portrait", "landscape"])
 const FORMATS = new Set<string>(DOCX_PAGE_NUMBER_FORMATS)
 const LINE_RESTARTS = new Set<string>(["newPage", "newSection", "continuous"])
 const SCOPES = new Set<string>(["section", "document"])
-// Word's page sizes: 0.1 to 22 inches.
-const MIN_PAGE = 144
 
 function object(value: object, key: string): object | null | undefined {
 	const out = field(value, key)
@@ -150,8 +149,8 @@ function pageSetup(value: object): DocxPageSetup | undefined {
 	if (size === null) return undefined
 
 	if (size !== undefined) {
-		const width = intArg(size, "width", MIN_PAGE, MAX_TWIPS)
-		const height = intArg(size, "height", MIN_PAGE, MAX_TWIPS)
+		const width = intArg(size, "width", PAGE_MIN_TWIPS, MAX_TWIPS)
+		const height = intArg(size, "height", PAGE_MIN_TWIPS, MAX_TWIPS)
 
 		if (width === undefined || height === undefined) return undefined
 

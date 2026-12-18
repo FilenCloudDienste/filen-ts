@@ -8,7 +8,14 @@ import type { PdfImageDecoder } from "../../../core/pdfwrite/images"
 import type { PdfImage, PdfPage } from "../../../core/pdfwrite/page"
 import { preparePassword } from "../../../core/pdfwrite/crypto"
 import { PdfWriteError } from "../../../core/pdfwrite/errors"
-import { PdfWriter, type PdfAbortSignal, type PdfDocumentProperties, type PdfOutput } from "../../../core/pdfwrite/writer"
+import {
+	PdfWriter,
+	type PdfAbortSignal,
+	type PdfDocumentProperties,
+	type PdfImageSource,
+	type PdfOutput,
+	type PlacedSize
+} from "../../../core/pdfwrite/writer"
 import { parseHeaderFooter, type HeaderFooterStyle, type HeaderFooterValues } from "../../../core/sheet/print/headerFooter"
 import { cellKey, cellKeyCol, cellKeyRow } from "../../../core/sheet/model/model"
 import { MAX_PRINT_PAGES, type PrintPage } from "../../../core/sheet/print/paginate"
@@ -48,11 +55,13 @@ import {
 	labelText,
 	layOutPrint,
 	MAX_PAGE_CELLS,
+	meetsPage,
 	overPlacement,
 	pageCount,
 	printedTile,
 	printPageAt,
 	PrintPageTooLarge,
+	sheetPages,
 	shownNoteLines,
 	type NotesPage,
 	type PrintJob,
@@ -80,7 +89,8 @@ import { noteBox } from "./printRanges"
 // display lists, notes, headings, headers and footers with their pictures. Tagged (PDF/UA-1): each page's cells are a
 // table (header cells where print titles or a table's header row say so, hyperlinks as Link elements around their
 // annotations), objects are figures with their alternative text, everything else an artifact; one outline item per
-// sheet. Encrypted (AES-256) with the workbook's own password when it had one.
+// sheet. Untagged past TAGGED_MAX_CELLS unless the request asks (the same pages and links, no structure). Encrypted
+// (AES-256) with the workbook's own password when it had one.
 //
 // Tiles come through print.tiles, which holds nothing for the page's grid; the pages' models never release anything.
 
@@ -98,6 +108,9 @@ export interface SheetPdfRequest {
 	readonly summaries: readonly SheetSummary[]
 	readonly date1904: boolean
 	readonly showFormulas: boolean
+	// Structure tags for accessibility (PDF/UA-1). Default: tagged unless the pages span more than TAGGED_MAX_CELLS
+	// cells, where the structure tree (an element per cell) would outweigh the content.
+	readonly tagged?: boolean
 }
 
 export interface SheetPdfEnvironment {
@@ -170,6 +183,32 @@ function familyOf(name: string | null | undefined, fallback: string): string {
 	return name !== null && name !== undefined && name !== "" ? name : fallback
 }
 
+// Cells the pages of a print may span (each page's rows and title rows by its columns and title columns) for it to be
+// tagged by default.
+export const TAGGED_MAX_CELLS = 500_000
+
+// Whether the pages of `job` span more than `limit` cells.
+function spansMoreCells(job: PrintJob, limit: number): boolean {
+	const length = (span: { readonly first: number; readonly last: number } | null): number =>
+		span === null ? 0 : Math.max(0, span.last - span.first + 1)
+	let cells = 0
+
+	for (const sheet of job.sheets) {
+		for (const page of sheet.pagination.pages) {
+			cells += (length(page.rows) + length(page.titleRows)) * (length(page.cols) + length(page.titleCols))
+
+			if (cells > limit) return true
+		}
+	}
+
+	return false
+}
+
+// An object's key for the export's caches: the same object at the same stamp.
+function objectKey(sheet: PrintJobSheet, object: SheetDrawingObject): string {
+	return `${String(sheet.sheet)}:${String(object.key)}:${object.stamp}`
+}
+
 // Cells one slice of a large page draws (printSlices.ts).
 const PDF_SLICE_CELLS = 32_768
 // Table rows written between two turns for the host.
@@ -197,7 +236,17 @@ class SheetPdfExport {
 	private readonly styles: SheetRenderStyle[] = [{}]
 	private grayStyles: SheetRenderStyle[] | null = null
 	private readonly drawn = new Map<string, Promise<PdfDrawingData | null>>()
-	private readonly images = new Map<string, Promise<PdfImage | undefined>>()
+	// A picture part's bytes, held from the first page that draws it until the last (mediaUntil): the writer shares its
+	// image by key and writes it again from them when it is later drawn much larger than the size it was reduced for.
+	private readonly media = new Map<string, Promise<Uint8Array | null>>()
+	// The index of the last page known to draw each part in `media`.
+	private readonly mediaUntil = new Map<string, number>()
+	// The index of the last page that draws each object (objectKey).
+	private readonly objectUntil = new Map<string, number>()
+	// The index of the current sheet's first page.
+	private sheetStart = 0
+	// Pictures already counted in missingImages (a part's name or key, or a carried bitmap's bytes).
+	private readonly failedImages = new Set<string | Uint8Array>()
 	private missingImages = 0
 	private missingObjects = 0
 	private writer: PdfWriter | null = null
@@ -297,7 +346,7 @@ class SheetPdfExport {
 				title: request.title,
 				...(request.properties !== undefined && { properties: request.properties }),
 				...(request.lang !== undefined && { lang: request.lang }),
-				tagged: true,
+				tagged: request.tagged ?? !spansMoreCells(job, TAGGED_MAX_CELLS),
 				deterministic: environment.deterministic === true,
 				...(environment.password !== undefined && { password: environment.password }),
 				...(environment.signal !== undefined && { signal: environment.signal }),
@@ -322,6 +371,7 @@ class SheetPdfExport {
 
 					section = writer.open("Sect", { title: found.sheet.name })
 					writer.outline(found.sheet.name, 1, { page: index })
+					this.sheetStart = index
 				}
 
 				try {
@@ -332,6 +382,7 @@ class SheetPdfExport {
 					throw error
 				}
 
+				this.release(index)
 				environment.progress?.(index + 1, total)
 			}
 
@@ -356,7 +407,20 @@ class SheetPdfExport {
 			base.dispose()
 			this.fonts.close()
 			this.drawn.clear()
-			this.images.clear()
+			this.media.clear()
+			this.mediaUntil.clear()
+			this.objectUntil.clear()
+			this.failedImages.clear()
+		}
+	}
+
+	// Lets go of the bytes of the pictures no page after page `index` draws.
+	private release(index: number): void {
+		for (const [part, until] of this.mediaUntil) {
+			if (until > index) continue
+
+			this.mediaUntil.delete(part)
+			this.media.delete(part)
 		}
 	}
 
@@ -383,19 +447,19 @@ class SheetPdfExport {
 		page.saveState()
 		page.rect(area.x / POINTS_PER_PX, area.y / POINTS_PER_PX, area.width / POINTS_PER_PX, area.height / POINTS_PER_PX).clip()
 
-		if (sheet.chart !== null) await this.chartPage(sheet, sheet.chart, page)
+		if (sheet.chart !== null) await this.chartPage(sheet, sheet.chart, page, index)
 		else if (found.page !== null) await this.cells(sheet, found.page, page, index)
 		else if (found.notes !== null) await this.notesList(sheet, found.notes, page)
 
 		page.restoreState()
 
-		await this.bands(sheet, found.number, total, found.first, page, gray)
+		await this.bands(sheet, found.number, total, found.first, page, gray, this.sheetStart + sheetPages(sheet) - 1)
 		this.shapes.clear()
 		await writer.endPage(page)
 	}
 
 	// A chartsheet's page: its chart, a figure, where the print places it.
-	private async chartPage(sheet: PrintJobSheet, chart: PrintChart, page: PdfPage): Promise<void> {
+	private async chartPage(sheet: PrintJobSheet, chart: PrintChart, page: PdfPage, index: number): Promise<void> {
 		const writer = this.writer as PdfWriter
 		const at = chartPlacement(sheet, chart)
 		const rendered = await this.session
@@ -414,7 +478,7 @@ class SheetPdfExport {
 		const node = writer.open("Figure", { alt: labelText(sheet.labels.chartSheet, "name", sheet.name), bbox: box })
 
 		page.beginContent(node)
-		await paintDrawingPdf(this.drawingContext(page, sheet.setup.blackAndWhite), data, [
+		await paintDrawingPdf(this.drawingContext(page, sheet.setup.blackAndWhite, index), data, [
 			box[2] / data.width,
 			0,
 			0,
@@ -495,7 +559,7 @@ class SheetPdfExport {
 		}
 
 		this.aborted()
-		await this.over(sheet, printPage, view, base, page)
+		await this.over(sheet, printPage, view, base, page, index)
 	}
 
 	// A large page's cells, slice by slice (printSlices.ts), in one table.
@@ -831,7 +895,14 @@ class SheetPdfExport {
 
 	// --- Objects and shown notes ---
 
-	private async over(sheet: PrintJobSheet, printPage: PrintPage, view: GridView, base: Matrix, page: PdfPage): Promise<void> {
+	private async over(
+		sheet: PrintJobSheet,
+		printPage: PrintPage,
+		view: GridView,
+		base: Matrix,
+		page: PdfPage,
+		index: number
+	): Promise<void> {
 		if (sheet.objects.length === 0 && sheet.shownNotes.length === 0) return
 
 		const { axes, place, meets, clip } = overPlacement(sheet, printPage, view)
@@ -847,7 +918,8 @@ class SheetPdfExport {
 
 			if (!meets(box)) continue
 
-			const data = await this.objectData(sheet, object, box)
+			const key = objectKey(sheet, object)
+			const data = await this.objectData(sheet, object, box, key)
 
 			if (data === null || !(data.width > 0 && data.height > 0)) continue
 
@@ -859,7 +931,14 @@ class SheetPdfExport {
 			})
 
 			page.beginContent(node)
-			await paintDrawingPdf(this.drawingContext(page, gray), data, [at.width / data.width, 0, 0, at.height / data.height, at.x, at.y])
+			await paintDrawingPdf(this.drawingContext(page, gray, this.lastPageOf(sheet, key, box, axes, index)), data, [
+				at.width / data.width,
+				0,
+				0,
+				at.height / data.height,
+				at.x,
+				at.y
+			])
 			page.endContent()
 			writer.close(node)
 		}
@@ -873,14 +952,37 @@ class SheetPdfExport {
 		page.restoreState()
 	}
 
-	private drawingContext(page: PdfPage, gray: boolean): Parameters<typeof paintDrawingPdf>[0] {
-		return { page, fonts: this.fonts, image: image => this.image(image), defaultFamily: "Calibri", gray }
+	// A drawing's context on a page, its pictures held until page `until` (an index).
+	private drawingContext(page: PdfPage, gray: boolean, until: number): Parameters<typeof paintDrawingPdf>[0] {
+		return { page, fonts: this.fonts, image: (image, size) => this.image(image, size, until), defaultFamily: "Calibri", gray }
+	}
+
+	// The index of the last page that draws an object (`key`, at `box` on the sheet's whole `axes`), first drawn on
+	// page `index`; found once per object.
+	private lastPageOf(sheet: PrintJobSheet, key: string, box: SheetBox, axes: Parameters<typeof meetsPage>[0], index: number): number {
+		let until = this.objectUntil.get(key)
+
+		if (until === undefined) {
+			const pages = sheet.pagination.pages
+
+			until = index
+
+			// Pages run down then over (or over then down): an object across a column break returns after a gap.
+			for (let local = index - this.sheetStart + 1; local < pages.length; local++) {
+				const later = pages[local]
+
+				if (later !== undefined && meetsPage(axes, later, box)) until = this.sheetStart + local
+			}
+
+			this.objectUntil.set(key, until)
+		}
+
+		return until
 	}
 
 	// An object's display list, once per export: a chart through chart.render at the object's size, a picture or shape
 	// through drawing.render.
-	private objectData(sheet: PrintJobSheet, object: SheetDrawingObject, box: SheetBox): Promise<PdfDrawingData | null> {
-		const key = `${String(sheet.sheet)}:${String(object.key)}:${object.stamp}`
+	private objectData(sheet: PrintJobSheet, object: SheetDrawingObject, box: SheetBox, key: string): Promise<PdfDrawingData | null> {
 		let made = this.drawn.get(key)
 
 		if (made === undefined) {
@@ -929,41 +1031,58 @@ class SheetPdfExport {
 		return null
 	}
 
-	// A drawing's picture embedded once per export: its own bytes (a metafile's bitmap), else its part (an SVG's raster
-	// fallback); undefined where it cannot be.
-	private image(image: DrawingImage): Promise<PdfImage | undefined> {
+	// A drawing's picture drawn at `size` (PdfImageSource.size) on pages up to `until` (an index), embedded once per
+	// export at the pixels its largest drawn size needs: its own bytes (a metafile's bitmap), else its part (an SVG's
+	// raster fallback); undefined where it cannot be.
+	private async image(image: DrawingImage, size: PlacedSize | undefined, until: number): Promise<PdfImage | undefined> {
 		const writer = this.writer as PdfWriter
 		const partName = image.partName
 
-		if (image.bytes !== undefined) {
-			return writer.image(pictureSource(image, image.bytes, undefined)).catch(() => {
-				this.missingImages++
+		if (image.bytes !== undefined) return await this.embed(writer, pictureSource(image, image.bytes, undefined, size), image.bytes)
+		if (partName === undefined || image.format === "svg") return undefined
 
-				return undefined
-			})
-		}
+		let bytes = this.media.get(partName)
 
-		if (partName === undefined || image.format === "svg") return Promise.resolve(undefined)
+		if (bytes === undefined) {
+			// A part whose query failed is counted once, not asked for again on a later page.
+			if (this.failedImages.has(partName)) return undefined
 
-		const key = pictureKey(image, partName)
-		let made = this.images.get(key)
+			bytes = this.session.query("drawing.media", { partName }).then(
+				media => media?.bytes ?? null,
+				() => {
+					this.failed(partName)
 
-		if (made === undefined) {
-			made = (async () => {
-				try {
-					const media = await this.session.query("drawing.media", { partName })
-
-					return media === null ? undefined : await writer.image(pictureSource(image, media.bytes, partName))
-				} catch {
-					this.missingImages++
-
-					return undefined
+					return null
 				}
-			})()
-			this.images.set(key, made)
+			)
+			this.media.set(partName, bytes)
 		}
 
-		return made
+		const held = this.mediaUntil.get(partName)
+
+		if (held === undefined || held < until) this.mediaUntil.set(partName, until)
+
+		const data = await bytes
+
+		return data === null ? undefined : await this.embed(writer, pictureSource(image, data, partName, size), pictureKey(image, partName))
+	}
+
+	// An image through the writer; one it refuses is counted once per picture (`identity`) and not drawn.
+	private async embed(writer: PdfWriter, source: PdfImageSource, identity: string | Uint8Array): Promise<PdfImage | undefined> {
+		try {
+			return await writer.image(source)
+		} catch {
+			this.failed(identity)
+
+			return undefined
+		}
+	}
+
+	private failed(identity: string | Uint8Array): void {
+		if (this.failedImages.has(identity)) return
+
+		this.failedImages.add(identity)
+		this.missingImages++
 	}
 
 	// Text drawn with its pen at (x, y) on the baseline, px. The width drawn.
@@ -1087,7 +1206,16 @@ class SheetPdfExport {
 
 	// --- Header and footer ---
 
-	private async bands(sheet: PrintJobSheet, number: number, pages: number, first: boolean, page: PdfPage, gray: boolean): Promise<void> {
+	// The header and footer; their pictures repeat on the sheet's pages up to `until` (an index).
+	private async bands(
+		sheet: PrintJobSheet,
+		number: number,
+		pages: number,
+		first: boolean,
+		page: PdfPage,
+		gray: boolean,
+		until: number
+	): Promise<void> {
 		const { setup, pagination } = sheet
 		const { headerFooter, margins } = setup
 		const { texts } = bandVariant(headerFooter, number, first)
@@ -1109,7 +1237,7 @@ class SheetPdfExport {
 			for (const section of laid) {
 				const placed = section.picture
 
-				if (placed !== null) await this.bandPicture(placed.picture, placed.left, placed.top, placed.scale, page, gray)
+				if (placed !== null) await this.bandPicture(placed.picture, placed.left, placed.top, placed.scale, page, gray, until)
 
 				for (const line of section.lines) {
 					const pieces: { text: string; style: HeaderFooterStyle; request: PdfFontFaceRequest; px: number; width: number }[] = []
@@ -1199,7 +1327,8 @@ class SheetPdfExport {
 		top: number,
 		scale: number,
 		page: PdfPage,
-		gray: boolean
+		gray: boolean,
+		until: number
 	): Promise<void> {
 		const x = left / POINTS_PER_PX
 		const y = top / POINTS_PER_PX
@@ -1212,25 +1341,29 @@ class SheetPdfExport {
 			const data = image.image.drawing
 
 			if (data.width > 0 && data.height > 0)
-				await paintDrawingPdf(this.drawingContext(page, gray), data, [width / data.width, 0, 0, height / data.height, x, y])
+				await paintDrawingPdf(this.drawingContext(page, gray, until), data, [width / data.width, 0, 0, height / data.height, x, y])
 
 			return
 		}
 
-		const picture = await this.image({
-			partName: image.image.partName,
-			format: "unknown",
-			handling: "native",
-			svgPartName: undefined,
-			crop: { left: 0, top: 0, right: 0, bottom: 0 },
-			alpha: 1,
-			grayscale: false,
-			biLevel: -1,
-			duotone: null,
-			brightness: 0,
-			contrast: 0,
-			colorChange: null
-		})
+		const picture = await this.image(
+			{
+				partName: image.image.partName,
+				format: "unknown",
+				handling: "native",
+				svgPartName: undefined,
+				crop: { left: 0, top: 0, right: 0, bottom: 0 },
+				alpha: 1,
+				grayscale: false,
+				biLevel: -1,
+				duotone: null,
+				brightness: 0,
+				contrast: 0,
+				colorChange: null
+			},
+			page.placedSize(width, height),
+			until
+		)
 
 		if (picture !== undefined) page.drawImage(picture, x, y, width, height)
 	}

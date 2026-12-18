@@ -41,7 +41,11 @@ export async function odtSource(bytes: Uint8Array): Promise<OdtSource> {
 
 // Opens as the editor does: laid out, Gate 1 the docx writer's proof and the ODT writer's. Takes the file, or a
 // source already opened (a refusal to open is then the caller's, and anything thrown here is a failure).
-export async function editOdt(input: Uint8Array | OdtSource, options: { readonly prove?: boolean } = {}): Promise<OdtEditing> {
+// `format` "docx": the editor offers what a WordprocessingML document's does (the writer's own refusals reached).
+export async function editOdt(
+	input: Uint8Array | OdtSource,
+	options: { readonly prove?: boolean; readonly format?: "docx" | "odt" } = {}
+): Promise<OdtEditing> {
 	const source = input instanceof Uint8Array ? await odtSource(input) : input
 	const docx = source.docx
 	const loaded = await loadDocx(docx)
@@ -49,7 +53,11 @@ export async function editOdt(input: Uint8Array | OdtSource, options: { readonly
 
 	if (!opened.ok) throw new Error(opened.message)
 
-	const context = await openDocxEditContext(opened.package, loaded.model, { store: loaded.store, resolver: loaded.resolver })
+	const context = await openDocxEditContext(opened.package, loaded.model, {
+		store: loaded.store,
+		resolver: loaded.resolver,
+		format: options.format ?? "odt"
+	})
 	const edits = new DocumentEdits(loaded.model)
 
 	edits.define({ context, styles: await partXml(opened.package, "styles"), numbering: await partXml(opened.package, "numbering") })

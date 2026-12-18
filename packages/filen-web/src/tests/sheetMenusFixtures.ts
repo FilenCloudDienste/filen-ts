@@ -75,6 +75,8 @@ export function ribbonActions(): SheetRibbonActions {
 		insertCells: vi.fn(),
 		deleteCells: vi.fn(),
 		autofit: vi.fn(),
+		freeze: vi.fn(),
+		freezeOrigin: () => ({ row: 0, col: 0 }),
 		commands: {}
 	}
 }

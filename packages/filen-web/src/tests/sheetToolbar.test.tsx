@@ -104,7 +104,7 @@ function Harness({
 
 	return (
 		<SheetToolbar
-			grid={grid}
+			model={model}
 			disabled={disabled}
 			viewOnly={viewOnly}
 			formats

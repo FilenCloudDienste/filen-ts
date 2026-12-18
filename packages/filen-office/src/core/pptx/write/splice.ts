@@ -2071,6 +2071,7 @@ function sameShapeExceptXfrmAndNv(shape: ShapeNode, pristine: ShapeNode | undefi
 	return (
 		pristine !== undefined &&
 		sameModel(shape.props, undefined) &&
+		shape.formatReset === undefined &&
 		sameModel(shape.text, pristine.text) &&
 		sameModel(shape.style, pristine.style)
 	)

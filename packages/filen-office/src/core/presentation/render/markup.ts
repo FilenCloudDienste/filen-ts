@@ -308,7 +308,7 @@ export function fillXml(fill: FillProps | "none", image: (fill: Extract<FillProp
 					? `<a:tile${attribute("tx", fill.tile.tx)}${attribute("ty", fill.tile.ty)}${attribute("sx", fill.tile.sx)}${attribute("sy", fill.tile.sy)}${attribute("flip", fill.tile.flip)}${attribute("algn", fill.tile.algn)}/>`
 					: `<a:stretch>${edges("fillRect", fill.stretch) || "<a:fillRect/>"}</a:stretch>`
 
-			return `<a:blipFill>${blip}${edges("srcRect", fill.crop)}${placement}</a:blipFill>`
+			return `<a:blipFill${attribute("rotWithShape", fill.rotWithShape)}>${blip}${edges("srcRect", fill.crop)}${placement}</a:blipFill>`
 		}
 		case "group":
 			return "<a:grpFill/>"
@@ -342,7 +342,7 @@ function effectXml(effect: Effect): string {
 	switch (effect.kind) {
 		case "outerShdw":
 		case "innerShdw":
-			return `<a:${effect.kind}${attribute("blurRad", effect.blurRad)}${attribute("dist", effect.dist)}${attribute("dir", effect.dir)}${attribute("sx", effect.sx)}${attribute("sy", effect.sy)}${attribute("algn", effect.algn)}${attribute("rotWithShape", effect.rotWithShape)}>${colorXml(effect.color)}</a:${effect.kind}>`
+			return `<a:${effect.kind}${attribute("blurRad", effect.blurRad)}${attribute("dist", effect.dist)}${attribute("dir", effect.dir)}${attribute("sx", effect.sx)}${attribute("sy", effect.sy)}${attribute("kx", effect.kx)}${attribute("ky", effect.ky)}${attribute("algn", effect.algn)}${attribute("rotWithShape", effect.rotWithShape)}>${colorXml(effect.color)}</a:${effect.kind}>`
 		case "prstShdw":
 			return `<a:prstShdw${attribute("prst", effect.preset)}${attribute("dist", effect.dist)}${attribute("dir", effect.dir)}>${colorXml(effect.color)}</a:prstShdw>`
 		case "glow":

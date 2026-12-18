@@ -11,11 +11,13 @@ import { chartDocument, chartRelationshipOwner } from "../../../core/presentatio
 import { diagramRelationshipOwner } from "../../../core/presentation/edit/apply/smartart"
 import { prepareSlideMedia } from "../media"
 import { cloneModel } from "../../../core/presentation/edit/changes"
+import { bodyShowsNumber } from "../../../core/presentation/slideNumbers"
 import {
 	bodyHasText,
 	PresentationError,
 	refused,
 	type Deck,
+	type Refused,
 	type ShapeRef,
 	type SlideNode,
 	type SlideRef,
@@ -45,6 +47,7 @@ import { odpParts } from "./open/odp"
 import { pptxParts } from "./open/pptx"
 import { smartArtRenderer } from "./smartart"
 import { declareEmbeddedFonts, embeddedFaceBytes, loadEmbeddedFaces } from "./fonts"
+import { holdSlide, onSlideReleased, useSlide } from "./residency"
 
 // Slide renders for the page's SVG canvas, the raster path and the jobs worker: each slide parsed with its layout,
 // master and notes (parse before touch), the XML parts its frames draw from (charts, diagrams) read ahead, then
@@ -101,7 +104,7 @@ interface ViewText {
 	// every capture its shape matches).
 	readonly captures: Set<TextCapture>
 	// shapeText answers by shape, at the slide revision they were read at.
-	readonly shapes: Map<string, { readonly revision: number; readonly request: TextLayoutRequest }>
+	readonly shapes: Map<string, HeldShapeText>
 }
 
 interface TextCapture {
@@ -115,6 +118,12 @@ interface ViewState {
 	// XML of parts outside the deck's own nodes (charts, diagram parts, chart styles), by part key.
 	readonly documents: Map<string, XmlDocument | null>
 	readonly relationships: Map<string, Relationships>
+	// The parts each prepared slide (or other node) read ahead or read the relationships of, and the nodes each such
+	// part was read for: a part no node holds any more is let go of with the last slide that held it.
+	readonly aheadOf: Map<SlideRef, Set<string>>
+	readonly aheadUsers: Map<string, Set<SlideRef>>
+	// Parts read for the presentation itself (its relationships, the table styles): never let go of with a slide.
+	readonly deckKeys: Set<string>
 	// Set again once the presentation's table styles are located (before the first render).
 	services: RenderServices
 	located: boolean
@@ -213,7 +222,17 @@ function stateOf(session: EngineSession): ViewState {
 		},
 		...(text === undefined ? {} : { layoutText: request => layoutRequest(parts, text, request) })
 	}
-	const state: ViewState = { parts, text, documents, relationships, services, located: false }
+	const state: ViewState = {
+		parts,
+		text,
+		documents,
+		relationships,
+		aheadOf: new Map(),
+		aheadUsers: new Map(),
+		deckKeys: new Set(),
+		services,
+		located: false
+	}
 
 	// Diagrams without a drawing cache are laid out by the SmartArt engine over the session's current reading and this
 	// text adapter (the host the engine keeps for the session reaches no reading a rebase replaced).
@@ -226,6 +245,7 @@ function stateOf(session: EngineSession): ViewState {
 		readings = new WeakMap()
 		states.set(session, readings)
 		releaseOnClose(session)
+		dropAheadOnRelease(session)
 	}
 
 	readings.set(parts, state)
@@ -250,6 +270,51 @@ function releaseOnClose(session: EngineSession): void {
 		texts.delete(session)
 		states.delete(session)
 	})
+}
+
+// A slide let go of takes what was read ahead for it (and its notes) from the session's current reading. Registered
+// apart from stateOf so that its closure holds the session only, never a reading a save's rebase replaced.
+function dropAheadOnRelease(session: EngineSession): void {
+	onSlideReleased(session, (ref, notes) => {
+		const current = viewParts(session.deck)
+		const reading = current === undefined ? undefined : states.get(session)?.get(current)
+
+		if (reading === undefined) return
+
+		dropAhead(reading, ref)
+
+		if (notes !== undefined) dropAhead(reading, notes)
+	})
+}
+
+// What `ref` was read ahead for, let go of where no other node holds it; its shapes' text answers too.
+function dropAhead(state: ViewState, ref: SlideRef): void {
+	const own = state.aheadOf.get(ref)
+
+	state.aheadOf.delete(ref)
+
+	for (const key of own ?? []) {
+		const users = state.aheadUsers.get(key)
+
+		users?.delete(ref)
+
+		if (users !== undefined && users.size > 0) continue
+
+		state.aheadUsers.delete(key)
+
+		if (state.deckKeys.has(key)) continue
+
+		state.documents.delete(key)
+		state.relationships.delete(key)
+	}
+
+	const shapes = state.text?.shapes
+
+	if (shapes === undefined || shapes.size === 0) return
+
+	const prefix = `${String(ref)}:`
+
+	for (const key of shapes.keys()) if (key.startsWith(prefix)) shapes.delete(key)
 }
 
 // Built apart from stateOf so that its closures hold the session and its measuring only, never a reading.
@@ -307,12 +372,15 @@ async function locateTableStyles(context: CallContext, state: ViewState): Promis
 	if (state.located) return
 
 	state.located = true
+	state.deckKeys.add(partKey(""))
 
 	const main = (await relationshipsOf(state, "")).all.find(
 		relationship => !relationship.external && OFFICE_DOCUMENT.test(relationship.type)
 	)
 
 	if (main?.partName === undefined) return
+
+	state.deckKeys.add(partKey(main.partName))
 
 	const styles = (await relationshipsOf(state, main.partName)).all.find(
 		relationship => !relationship.external && TABLE_STYLES.test(relationship.type)
@@ -329,6 +397,7 @@ async function locateTableStyles(context: CallContext, state: ViewState): Promis
 	// A table style part that does not read is no table style part.
 	if (document === null) return
 
+	state.deckKeys.add(partKey(styles.partName))
 	state.documents.set(partKey(styles.partName), document)
 	state.services = { ...state.services, tableStylesPart: `/${styles.partName}` }
 }
@@ -351,6 +420,13 @@ async function prepare(context: CallContext, state: ViewState, ref: SlideRef): P
 	if (node.notes !== undefined) levels.push(deck.nodes.get(node.notes) ?? (await parts.slide(node.notes, context.slicing)))
 
 	const seen = new Set<string>()
+	let own = state.aheadOf.get(ref)
+
+	if (own === undefined) {
+		own = new Set()
+		state.aheadOf.set(ref, own)
+	}
+
 	let frontier = levels.map(level => level.part)
 
 	for (let depth = 0; depth <= AHEAD_DEPTH && frontier.length > 0; depth++) {
@@ -362,6 +438,18 @@ async function prepare(context: CallContext, state: ViewState, ref: SlideRef): P
 			if (seen.has(key) || seen.size >= MAX_AHEAD_PARTS) continue
 
 			seen.add(key)
+			// Registered before any read: a part another slide shares (a layout's relationships, say) is never let go
+			// of by that slide's release while this one awaits.
+			own.add(key)
+
+			let users = state.aheadUsers.get(key)
+
+			if (users === undefined) {
+				users = new Set()
+				state.aheadUsers.set(key, users)
+			}
+
+			users.add(ref)
 
 			if (!parts.opc.has(key)) continue
 
@@ -390,6 +478,9 @@ async function prepare(context: CallContext, state: ViewState, ref: SlideRef): P
 
 		frontier = next
 	}
+
+	// The least recently used slides beyond the session's budget are let go of (never this one: the render holds it).
+	useSlide(context.session, ref)
 
 	if (context.signal.aborted) throw new PresentationError("aborted", "render")
 }
@@ -571,6 +662,8 @@ function cellLayoutKey(request: TextLayoutRequest): string {
 		layout?.revision,
 		master?.revision,
 		master?.theme?.revision,
+		// A slide-number field shows the slide's place, which a list change moves without touching the body.
+		bodyShowsNumber(request.body) ? slideNumberOf(request.deck, request.slide) : undefined,
 		style?.bold,
 		style?.italic,
 		style?.color,
@@ -586,11 +679,15 @@ function slideIndexOf(deck: EngineSession["deck"], node: TextLayoutRequest["slid
 	return deck.slides.findIndex(ref => deck.nodes.get(ref)?.notes === node.ref)
 }
 
+function slideNumberOf(deck: Deck, slide: SlideNode): number {
+	return deck.firstSlideNumber + Math.max(0, slideIndexOf(deck, slide))
+}
+
 // The options a body of `slide` (a slide or notes page) is laid out with, by the render and by the editor alike: the
 // editor's line breaks are the render's. Made per call (the slide number follows a reorder, the date the clock).
 function layoutOptionsOf(deck: Deck, slide: SlideNode, cell: boolean): LayoutOptions {
 	return {
-		fields: { slideNumber: deck.firstSlideNumber + Math.max(0, slideIndexOf(deck, slide)), now: new Date() },
+		fields: { slideNumber: slideNumberOf(deck, slide), now: new Date() },
 		hyperlinks: true,
 		// ODF shrink-to-fit names no scale: LibreOffice finds it as it lays the text out.
 		...(deck.format === "odp" ? { shrinkOnLayout: true } : {}),
@@ -691,6 +788,18 @@ export async function sessionFaces(session: EngineSession): Promise<DocxFontFace
 }
 
 export async function renderNodeFor(context: CallContext, ref: SlideRef, options?: RenderOptions): Promise<SlideRender> {
+	// Kept parsed, with what was read ahead for it, from its preparing to its answer: the calls beside it (find, the
+	// thumbnails) use other slides meanwhile.
+	const release = holdSlide(context.session, ref)
+
+	try {
+		return await renderHeld(context, ref, options)
+	} finally {
+		release()
+	}
+}
+
+async function renderHeld(context: CallContext, ref: SlideRef, options: RenderOptions | undefined): Promise<SlideRender> {
 	const state = stateOf(context.session)
 
 	await prepare(context, state, ref)
@@ -727,54 +836,95 @@ export async function renderNodeFor(context: CallContext, ref: SlideRef, options
 // box), read once per slide revision.
 export const presentationTextServices: TextServices = {
 	async shapeText(session, shape, slicing) {
-		const state = stateOf(session)
-		const text = state.text
+		// Its slide (or notes) kept parsed while it is read and rendered.
+		const release = holdSlide(session, shape.slide)
 
-		if (text === undefined) return refused("notImplemented", "text needs a measuring realm")
-
-		const key = `${String(shape.slide)}:${String(shape.id)}${shape.cell === undefined ? "" : `:${String(shape.cell.row)}:${String(shape.cell.col)}`}`
-		const node = session.deck.nodes.get(shape.slide) ?? (await state.parts.slide(shape.slide, slicing))
-		let held = text.shapes.get(key)
-
-		if (held === undefined || held.revision !== node.revision) {
-			const signal = { aborted: false, onAbort: () => undefined }
-			const capture: TextCapture = { shape, request: undefined }
-			let revision: number
-
-			text.captures.add(capture)
-
-			try {
-				const render = node.kind === "notes" ? renderNodeFor : renderSlideFor
-
-				// The revision the render was built from: an edit landing during it leaves the capture behind.
-				revision = (await render({ session, signal, lane: "priority", slicing }, shape.slide)).revision
-			} finally {
-				text.captures.delete(capture)
-			}
-
-			if (capture.request === undefined) return refused("notFound", "the shape has no text body")
-
-			held = { revision, request: capture.request }
-			text.shapes.set(key, held)
+		try {
+			return await shapeTextHeld(session, shape, slicing)
+		} finally {
+			release()
 		}
-
-		const request = held.request
-		const answer: ShapeTextContext = {
-			kind: "shapeText",
-			context: bodyContextOf(state.parts, request),
-			box: { width: request.width, height: request.height },
-			environment: text.environment,
-			prepare: async requests => {
-				await prepareFaces(session, text, requests)
-			},
-			options: layoutOptionsOf(session.deck, node, request.cell !== undefined),
-			// PowerPoint refits a body's autofit as it is edited; an ODF one shrinks on every layout (shrinkOnLayout).
-			refit: session.deck.format !== "odp" && request.cell === undefined && node.kind !== "notes",
-			revision: held.revision
-		}
-
-		return answer
 	}
+}
+
+// The most shapeText answers a session keeps: the body in the editor and a few it went through just before (each holds
+// its slide's node and the deck).
+export const SHAPE_TEXTS_KEPT = 16
+
+type HeldShapeText = { readonly revision: number; readonly request: TextLayoutRequest }
+
+// Keeps `held` for `key` (of the slide keys start with `prefix`): the slide's answers read at another revision go (they
+// hold a node no edit can use again), then the least recently asked ones past SHAPE_TEXTS_KEPT.
+export function holdShapeText(shapes: Map<string, HeldShapeText>, prefix: string, key: string, held: HeldShapeText): void {
+	for (const [other, entry] of shapes) if (entry.revision !== held.revision && other.startsWith(prefix)) shapes.delete(other)
+
+	shapes.delete(key)
+	shapes.set(key, held)
+
+	for (const other of shapes.keys()) {
+		if (shapes.size <= SHAPE_TEXTS_KEPT) break
+
+		shapes.delete(other)
+	}
+}
+
+// Marks the answer held for `key` as the most recently asked: it moves last, so the bound lets go of it last.
+export function askedShapeText(shapes: Map<string, HeldShapeText>, key: string, held: HeldShapeText): void {
+	shapes.delete(key)
+	shapes.set(key, held)
+}
+
+async function shapeTextHeld(session: EngineSession, shape: ShapeRef, slicing: Slicing): Promise<ShapeTextContext | Refused> {
+	const state = stateOf(session)
+	const text = state.text
+
+	if (text === undefined) return refused("notImplemented", "text needs a measuring realm")
+
+	const prefix = `${String(shape.slide)}:`
+	const key = `${prefix}${String(shape.id)}${shape.cell === undefined ? "" : `:${String(shape.cell.row)}:${String(shape.cell.col)}`}`
+	const node = session.deck.nodes.get(shape.slide) ?? (await state.parts.slide(shape.slide, slicing))
+	let held = text.shapes.get(key)
+
+	if (held === undefined || held.revision !== node.revision) {
+		const signal = { aborted: false, onAbort: () => undefined }
+		const capture: TextCapture = { shape, request: undefined }
+		let revision: number
+
+		text.captures.add(capture)
+
+		try {
+			const render = node.kind === "notes" ? renderNodeFor : renderSlideFor
+
+			// The revision the render was built from: an edit landing during it leaves the capture behind.
+			revision = (await render({ session, signal, lane: "priority", slicing }, shape.slide)).revision
+		} finally {
+			text.captures.delete(capture)
+		}
+
+		if (capture.request === undefined) return refused("notFound", "the shape has no text body")
+
+		held = { revision, request: capture.request }
+		holdShapeText(text.shapes, prefix, key, held)
+	} else {
+		askedShapeText(text.shapes, key, held)
+	}
+
+	const request = held.request
+	const answer: ShapeTextContext = {
+		kind: "shapeText",
+		context: bodyContextOf(state.parts, request),
+		box: { width: request.width, height: request.height },
+		environment: text.environment,
+		prepare: async requests => {
+			await prepareFaces(session, text, requests)
+		},
+		options: layoutOptionsOf(session.deck, node, request.cell !== undefined),
+		// PowerPoint refits a body's autofit as it is edited; an ODF one shrinks on every layout (shrinkOnLayout).
+		refit: session.deck.format !== "odp" && request.cell === undefined && node.kind !== "notes",
+		revision: held.revision
+	}
+
+	return answer
 }
 
 const IMAGE_TYPES = /^image\/(?:png|jpeg|gif|bmp|webp|svg\+xml|tiff|x-emf|x-wmf|emf|wmf)$/u

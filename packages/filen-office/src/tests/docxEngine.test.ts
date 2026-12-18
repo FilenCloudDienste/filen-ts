@@ -1,8 +1,9 @@
 import { readFileSync } from "node:fs"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { bytesSource, type ByteSource } from "@filen/office/core/opc"
 import {
 	DocxEngine,
+	DocxFinder,
 	FIND_INTS,
 	docxWorkerPool,
 	findMatches,
@@ -179,6 +180,43 @@ describe("DocxEngine", () => {
 		expect((await engine.locate("target"))?.page).toBe(1)
 		expect((await engine.media("word/media/image1.png"))?.bytes.length).toBe(IMAGE.length)
 		expect(Array.from(await engine.find("jump"))).toEqual([0, 0, 13, 17])
+	})
+
+	it("finds after it drops the model without searching the pages again, and forgets on close", async () => {
+		let before: Promise<Int32Array> | undefined
+		const engine: DocxEngine = new DocxEngine(bytesSource(LINKED), engineServices(), event => {
+			// Searched while the pages are still the layout's own, before the release.
+			if (event.type === "pages" && event.final) before = engine.find("jump")
+		})
+
+		await engine.run()
+
+		expect(Reflect.get(engine, "model")).toBeUndefined()
+		expect(before).toBeDefined()
+
+		const found = Array.from((await before) ?? [])
+
+		expect(found).toEqual([0, 0, 13, 17])
+
+		// What find keeps after the release shares the pages' lines and texts: the same matches, no page scanned again.
+		const scanned = vi.spyOn(RegExp.prototype, "exec")
+		const after = Array.from(await engine.find("jump"))
+		// The query itself is read for word edges (findPattern); any other text read is a page searched again.
+		const scans = scanned.mock.calls.map(call => call[0]).filter(text => text !== "jump")
+
+		scanned.mockRestore()
+
+		expect(after).toEqual(found)
+		expect(scans).toEqual([])
+
+		// Another query does scan, and finds the same as before.
+		expect(Array.from(await engine.find("Here"))).toEqual([1, 0, 0, 4])
+
+		engine.close()
+
+		expect(Reflect.get(engine, "findable")).toBeUndefined()
+		expect(Reflect.get(Reflect.get(engine, "finder") as object, "key")).toBeUndefined()
+		expect(Array.from(await engine.find("jump"))).toEqual([])
 	})
 
 	it("answers objects and bookmarks while it prepares the rest, building each object once", async () => {
@@ -511,6 +549,82 @@ describe("findMatches", () => {
 	it("stops one match past the limit, which tells that there are more", () => {
 		expect(findMatches([page("a a a a a")], "a", { limit: 3 }).length / FIND_INTS).toBe(4)
 		expect(findMatches([page("a a a")], "a", { limit: 3 }).length / FIND_INTS).toBe(3)
+	})
+
+	// Lines as the text layout writes them: [source, start, end] each.
+	const lined = (index: number, texts: readonly string[], lines: readonly (readonly [number, number, number])[]) => ({
+		index,
+		sourceCount: texts.length,
+		sourceTexts: texts,
+		lineCount: lines.length,
+		lineInts: Int32Array.from(lines.flatMap(([source, start, end]) => [0, 1, start, end, 0, source, 0]))
+	})
+
+	it("reports a match on the page whose line holds its start, with lines in any order", () => {
+		const text = "one alpha two alpha three alpha"
+		// The paragraph's first two lines on page 0 (given out of order), its last on page 1.
+		const first = lined(
+			0,
+			[text],
+			[
+				[0, 10, 20],
+				[0, 0, 10]
+			]
+		)
+		const second = lined(
+			1,
+			[text, "alpha"],
+			[
+				[0, 20, 31],
+				[1, 0, 5]
+			]
+		)
+
+		expect(Array.from(findMatches([first, second], "alpha"))).toEqual([0, 0, 4, 9, 0, 0, 14, 19, 1, 0, 26, 31, 1, 1, 0, 5])
+		// A match starting in no line (text between lines) is on no page.
+		expect(Array.from(findMatches([lined(0, ["xx alpha"], [[0, 0, 2]])], "alpha"))).toEqual([])
+	})
+
+	it("searches each page once per query as more pages arrive, and pages laid out again", () => {
+		let reads = 0
+		const counted = (index: number, text: string) => {
+			const texts = new Proxy([text], {
+				get(target, property, receiver) {
+					if (property === "0") reads++
+
+					return Reflect.get(target, property, receiver)
+				}
+			})
+
+			return { ...lined(index, [text], [[0, 0, text.length]]), sourceTexts: texts }
+		}
+		const finder = new DocxFinder()
+		const pages = [counted(0, "alpha"), counted(1, "beta alpha")]
+
+		expect(Array.from(finder.find(pages, "alpha"))).toEqual([0, 0, 0, 5, 1, 0, 5, 10])
+		expect(reads).toBe(2)
+
+		// A page more: only it is searched.
+		pages.push(counted(2, "alpha alpha"))
+		reads = 0
+		expect(finder.find(pages, "alpha").length / FIND_INTS).toBe(4)
+		expect(reads).toBe(1)
+
+		// A page moved to another index keeps its matches, at the new index.
+		const moved = pages.map((page, index) => ({ ...page, index: index + 1 }))
+
+		reads = 0
+		expect(Array.from(finder.find(moved, "alpha")).filter((_, k) => k % FIND_INTS === 0)).toEqual([1, 2, 3, 3])
+		expect(reads).toBe(0)
+
+		// A page laid out again (new lines) is searched again; so is every page for another query.
+		pages[1] = counted(1, "gamma")
+		reads = 0
+		expect(finder.find(pages, "alpha").length / FIND_INTS).toBe(3)
+		expect(reads).toBe(1)
+		reads = 0
+		expect(finder.find(pages, "Alpha", { caseSensitive: true }).length).toBe(0)
+		expect(reads).toBe(3)
 	})
 })
 

@@ -67,6 +67,8 @@ export interface FixtureOptions {
 	readonly drawingDefaults?: readonly (readonly [number, number])[]
 	// A title master of the main master (persist id 99, master id 0x80000001), with this name (CString instance 3).
 	readonly titleMasterName?: string
+	// The FontCollectionContainer's records (FontEntityAtoms, FontEmbedDataBlobs), in place of one Arial entry.
+	readonly fontCollection?: readonly Uint8Array[]
 }
 
 const TITLE_MASTER_PERSIST_ID = 99
@@ -278,6 +280,11 @@ export interface BuiltPpt {
 	readonly persist: ReadonlyMap<number, number>
 }
 
+// §2.9.3 FontEntityAtom: the face name (32 UTF-16 units), charset, flags, type and pitch family (variable, swiss).
+export function fontEntity(name: string, index: number, charset = 0): Uint8Array {
+	return record(0x0fb7, concat(utf16(name), new Uint8Array(64 - 2 * name.length), Uint8Array.of(charset, 0, 0, 0x22)), index)
+}
+
 export async function buildPpt(options: FixtureOptions): Promise<BuiltPpt> {
 	if (options.password !== undefined && options.edit !== undefined) throw new Error("an encrypted file has one user edit (§2.3.7)")
 
@@ -298,10 +305,7 @@ export async function buildPpt(options: FixtureOptions): Promise<BuiltPpt> {
 			0,
 			1
 		),
-		container(0x03f2, [
-			container(0x07d5, [record(0x0fb7, concat(utf16("Arial"), new Uint8Array(64 - 10), Uint8Array.of(0, 0, 0, 0x22)), 0)]),
-			masterStyle(4, 18)
-		]),
+		container(0x03f2, [container(0x07d5, options.fontCollection ?? [fontEntity("Arial", 0)]), masterStyle(4, 18)]),
 		container(0x040b, [
 			container(0xf000, [
 				record(0xf006, concat(u32(0x400), u32(2), u32(1), u32(1))),

@@ -14,7 +14,7 @@ import { CORPUS_DIR } from "./corpusDir"
 import { pptAsPptx } from "./pptConvertFixtures"
 import { parseXml } from "../core/xml/index"
 import { msoffcryptoPython } from "./encryption/oracles/msoffcrypto"
-import { buildPpt, concat, container, cString, record, u16, u32 } from "./pptFixtures"
+import { buildPpt, concat, container, cString, fontEntity, record, u16, u32 } from "./pptFixtures"
 import { budget } from "./timing"
 
 // Download as .pptx of a PowerPoint 97–2003 deck: the converted package written as a file, with the deck's transitions,
@@ -124,6 +124,49 @@ async function partText(file: Uint8Array, name: string): Promise<string> {
 }
 
 describe("ppt Download as .pptx", () => {
+	it("keeps the fonts saved with the deck as the .pptx's embedded fonts, counting a blob no font can carry", async () => {
+		// FontEmbedDataBlobs (recInstance: 0 regular, 1 bold): carried as they are, Embedded OpenType data.
+		const regular = Uint8Array.from({ length: 300 }, (_, k) => k % 251)
+		const bold = Uint8Array.from({ length: 200 }, (_, k) => (k * 7) % 251)
+		const source = (
+			await buildPpt({
+				slides: [{ shapes: [] }],
+				fontCollection: [
+					fontEntity("Arial", 0),
+					// GB2312 (134): written as CT_TextFont's signed byte, -122.
+					fontEntity("Lato", 1, 134),
+					record(0x0fb8, regular, 0),
+					record(0x0fb8, bold, 1),
+					// A second regular face of the same font: damaged, counted.
+					record(0x0fb8, regular, 0),
+					// A font saved with a face, then a second atom with the same index replacing it: the face counted.
+					fontEntity("Gone", 2),
+					record(0x0fb8, regular, 0),
+					fontEntity("Arial", 2)
+				]
+			})
+		).bytes
+		const converted = await pptToPptx(bytesSource(source))
+
+		if (converted.kind !== "converted") throw new Error(converted.reason)
+
+		expect(converted.losses).toEqual([{ kind: "damagedContent", count: 2 }])
+
+		const file = await saveAs(source)
+		const opened = await openPptx(bytesSource(file))
+
+		if (opened.kind !== "opened") throw new Error(opened.reason)
+
+		expect(opened.deck.embeddedFonts).toEqual([
+			{ typeface: "Lato", regular: "/ppt/fonts/font1.fntdata", bold: "/ppt/fonts/font2.fntdata", charset: -122, pitchFamily: 34 }
+		])
+		// Embedding stays on for the next save.
+		expect(await partText(file, "ppt/presentation.xml")).toContain('embedTrueTypeFonts="1"')
+		expect(await opened.parts.opc.read("ppt/fonts/font1.fntdata")).toEqual(regular)
+		expect(await opened.parts.opc.read("ppt/fonts/font2.fntdata")).toEqual(bold)
+		expect((await opened.parts.opc.contentTypes()).typeOf("ppt/fonts/font1.fntdata")).toBe("application/x-fontdata")
+	})
+
 	it("writes the deck with its transitions, animations, comments, media and embedded objects, nothing reported lost", async () => {
 		const source = (await deck()).bytes
 		const converted = await pptToPptx(bytesSource(source))
@@ -157,6 +200,82 @@ describe("ppt Download as .pptx", () => {
 		expect(second).toContain('progId="Excel.Sheet.8"><p:embed/><p:pic>')
 		expect(await opened.parts.opc.read("ppt/embeddings/oleObject1.bin")).toEqual(STORAGE)
 		expect(await opened.parts.opc.read("ppt/media/audio1.wav")).toEqual(Uint8Array.of(82, 73, 70, 70))
+	})
+
+	it("keeps the deck's slide-show setup from its SlideShowDocInfoAtom", async () => {
+		// penColor, restartTime, startSlide, endSlide, namedShow (32 UTF-16 units), flags, unused.
+		const showInfo = (
+			flags: number,
+			options: { pen?: readonly number[]; restart?: number; start?: number; end?: number; name?: string }
+		): Uint8Array => {
+			const name = new Uint8Array(64)
+
+			for (const [k, unit] of [...(options.name ?? "")].entries()) name.set(u16(unit.charCodeAt(0)), k * 2)
+
+			return record(
+				0x0401,
+				concat(
+					Uint8Array.from(options.pen ?? [0, 0, 0, 1]),
+					u32(options.restart ?? 0x7fffffff),
+					u16(options.start ?? 0),
+					u16(options.end ?? 0),
+					name,
+					u16(flags),
+					u16(0)
+				),
+				0,
+				1
+			)
+		}
+		const showOf = async (documentRecords: readonly Uint8Array[]): Promise<{ readonly file: Uint8Array; readonly show: unknown }> => {
+			const file = await saveAs((await buildPpt({ slides: [{ shapes: [] }, { shapes: [] }, { shapes: [] }], documentRecords })).bytes)
+			const opened = await openPptx(bytesSource(file))
+
+			if (opened.kind !== "opened") throw new Error(opened.reason)
+
+			return { file, show: opened.deck.show }
+		}
+		const namedShows = container(0x0410, [container(0x0411, [cString(0, "Short"), record(0x0412, concat(u32(256), u32(258)))])])
+
+		// Kiosk (loops whether or not the flag says so), slides 2 to 3 of 3, no animation, no narration, advanced by hand,
+		// restarting after 2 minutes, an sRGB pen.
+		expect(
+			(await showOf([showInfo(0x02 | 0x04 | 0x20 | 0x40, { pen: [0x12, 0x34, 0x56, 0xfe], restart: 120_000, start: 2, end: 9 })]))
+				.show
+		).toEqual({
+			kind: "kiosk",
+			loop: true,
+			showNarration: false,
+			showAnimation: false,
+			useTimings: false,
+			range: { kind: "range", start: 2, end: 3 },
+			penColor: { kind: "srgb", rgb: "123456" },
+			restartMs: 120_000
+		})
+
+		// Browsed by an individual, looping, the named show "Short" (custom show 0), on timings; the pen a scheme colour,
+		// resolved through the master's scheme.
+		const named = await showOf([namedShows, showInfo(0x01 | 0x08 | 0x10 | 0x80, { name: "Short" })])
+
+		expect(named.show).toMatchObject({
+			kind: "browse",
+			loop: true,
+			showAnimation: true,
+			useTimings: true,
+			range: { kind: "customShow", id: 0 },
+			penColor: { kind: "srgb" }
+		})
+		expect(await partText(named.file, "ppt/presentation.xml")).toContain('<p:custShow name="Short" id="0">')
+
+		// A named show the deck does not hold, or a range past its slides, plays every slide.
+		expect((await showOf([namedShows, showInfo(0x01 | 0x08, { name: "Long" })])).show).toMatchObject({ range: { kind: "all" } })
+		expect((await showOf([showInfo(0x01 | 0x04, { start: 5, end: 9 })])).show).toMatchObject({ range: { kind: "all" } })
+
+		// Without the atom the show keeps PowerPoint's defaults; the 4:3 on-screen size keeps its type.
+		const plain = await showOf([])
+
+		expect(plain.show).toEqual({ kind: "present", loop: false, showAnimation: true, useTimings: true, range: { kind: "all" } })
+		expect(await partText(plain.file, "ppt/presentation.xml")).toContain('<p:sldSz cx="9144000" cy="6858000" type="screen4x3"/>')
 	})
 
 	it("escapes names and text with the shared XML escaper and drops the file's stray controls", async () => {

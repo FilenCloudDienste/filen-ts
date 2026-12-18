@@ -214,7 +214,7 @@ describe("sheet registry", () => {
 			registry
 				.query("dataRegion")
 				?.run(
-					{ doc: { cells: new Map() }, settings: {}, slicing: undefined, signal: undefined, version: 0 },
+					{ doc: { cells: new Map() }, settings: {}, slicing: undefined, signal: undefined, version: 0, edited: 0 },
 					{ sheet: 0, row: 2, col: 3 }
 				)
 		).toEqual({

@@ -23,6 +23,7 @@ import type { DeckOp, ImportedSlide, NotesOp, OpOf, RawPart, SlideOp } from "../
 import { applyNotes } from "./notes"
 import { replacingDelete, type SourceReading } from "./shape"
 import { isRefused } from "../../refusal"
+import { parseXml, type XmlDocument } from "../../../xml/index"
 import { sameBytes } from "../../../docx/write/bytes"
 
 // The slide ops on the model, in place, with the integrity graph's model half (edit/integrity.ts): a delete takes
@@ -71,13 +72,63 @@ function clone<T>(value: T): T {
 	return cloneModel(value)
 }
 
-// A list op names at least one slide, each in the deck: a missing one is refused, never skipped.
-function listed(deck: Deck, refs: readonly SlideRef[]): Refused | undefined {
+// Up to this many slides an op looks each up in the deck by a scan; past it, one map over the deck (a many-slide op
+// stays linear in the deck's size, a one-slide op allocates no map of the deck).
+const FEW_SLIDES = 16
+
+// Each slide's index in the deck.
+function deckIndex(deck: Deck): Map<SlideRef, number> {
+	const out = new Map<SlideRef, number>()
+
+	for (const [index, ref] of deck.slides.entries()) out.set(ref, index)
+
+	return out
+}
+
+// A list op names at least one slide, each in the deck: a missing one is refused, never skipped. Returns the index in
+// the deck of each slide it names.
+function listed(deck: Deck, refs: readonly SlideRef[]): ReadonlyMap<SlideRef, number> | Refused {
 	if (refs.length === 0) return refused("malformed", "no slides")
 
-	for (const ref of refs) if (!deck.slides.includes(ref)) return refused("notFound", `slide ${String(ref)}`)
+	if (refs.length > FEW_SLIDES) {
+		const positions = deckIndex(deck)
 
-	return undefined
+		for (const ref of refs) if (!positions.has(ref)) return refused("notFound", `slide ${String(ref)}`)
+
+		return positions
+	}
+
+	const positions = new Map<SlideRef, number>()
+
+	for (const ref of refs) {
+		const index = deck.slides.indexOf(ref)
+
+		if (index < 0) return refused("notFound", `slide ${String(ref)}`)
+
+		positions.set(ref, index)
+	}
+
+	return positions
+}
+
+// The deck's order with restored slides put back, each at its index clamped to the end as splicing them in turn
+// (ascending, distinct indices) would: every one lands at min(at, slides before it), and none moves a slide placed
+// before it. One pass, where a splice per slide is quadratic in a many-slide undo.
+function withRestored(slides: readonly SlideRef[], entries: readonly RestoreEntry[]): SlideRef[] {
+	const out: SlideRef[] = []
+	let next = 0
+
+	for (const [k, entry] of entries.entries()) {
+		const index = Math.min(entry.at, slides.length + k)
+
+		while (out.length < index) out.push(slides[next++] as SlideRef)
+
+		out.push(entry.ref)
+	}
+
+	while (next < slides.length) out.push(slides[next++] as SlideRef)
+
+	return out
 }
 
 function presentation(what: Extract<Touch, { kind: "presentation" }>["what"]): Touch {
@@ -323,11 +374,12 @@ function rewriteJumps(deck: Deck, jumps: readonly JumpRewrite[], to: "from" | "t
 }
 
 function remove(deck: Deck, op: OpOf<"slide"> & { kind: "delete" }, context: SlideSourceReading): ApplyResult<typeof op> {
-	const missing = listed(deck, op.slides)
+	const positions = listed(deck, op.slides)
 
-	if (missing !== undefined) return missing
+	if (isRefused(positions)) return positions
 
-	const refs = [...new Set(op.slides)].sort((a, b) => deck.slides.indexOf(a) - deck.slides.indexOf(b))
+	const at = (ref: SlideRef): number => positions.get(ref) as number
+	const refs = [...new Set(op.slides)].sort((a, b) => at(a) - at(b))
 	if (refs.length >= deck.slides.length) return refused("unsupported", "a deck keeps one slide")
 
 	const plan = planDelete(deck, refs, context.facts, context.partOf)
@@ -358,7 +410,7 @@ function remove(deck: Deck, op: OpOf<"slide"> & { kind: "delete" }, context: Sli
 
 		for (const part of parts) bytes += part.bytes.length + (part.rels?.length ?? 0)
 
-		entries.push({ ref, at: deck.slides.indexOf(ref), parts, nodes: [clone(node), ...(notes === undefined ? [] : [clone(notes)])] })
+		entries.push({ ref, at: at(ref), parts, nodes: [clone(node), ...(notes === undefined ? [] : [clone(notes)])] })
 	}
 
 	entries[0] = {
@@ -463,10 +515,17 @@ function restore(deck: Deck, op: OpOf<"slide"> & { kind: "restore" }, context: S
 	const sorted = [...op.slides].sort((a, b) => a.at - b.at)
 	const read: { readonly entry: RestoreEntry; readonly nodes: readonly SlideNode[]; readonly live: boolean }[] = []
 
+	// A delete's indices: whole, from 0, one slide each.
+	for (const [k, entry] of sorted.entries())
+		if (!Number.isInteger(entry.at) || entry.at < 0 || (k > 0 && entry.at === sorted[k - 1]?.at))
+			return refused("malformed", `slide ${String(entry.ref)} restores at ${String(entry.at)}`)
+
+	const inDeck = sorted.length > FEW_SLIDES ? deckIndex(deck) : undefined
+	const listedNow = (ref: SlideRef): boolean => (inDeck === undefined ? deck.slides.includes(ref) : inDeck.has(ref))
 	const seen = new Set<SlideRef>()
 
 	for (const entry of sorted) {
-		if (deck.slides.includes(entry.ref) || seen.has(entry.ref)) return refused("malformed", `slide ${String(entry.ref)} is in the deck`)
+		if (listedNow(entry.ref) || seen.has(entry.ref)) return refused("malformed", `slide ${String(entry.ref)} is in the deck`)
 
 		seen.add(entry.ref)
 
@@ -527,13 +586,14 @@ function restore(deck: Deck, op: OpOf<"slide"> & { kind: "restore" }, context: S
 
 		for (const node of nodes) deck.nodes.set(node.ref, node)
 
-		deck.slides.splice(Math.max(0, Math.min(entry.at, deck.slides.length)), 0, entry.ref)
 		restored.push(entry.ref)
 
 		if (entry.customShows !== undefined) deck.customShows = clone(entry.customShows) as CustomShow[]
 
 		rewriteJumps(deck, entry.jumps ?? [], "from")
 	}
+
+	deck.slides = withRestored(deck.slides, sorted)
 
 	return { kind: "applied", inverse: { ops: [{ family: "slide", kind: "delete", slides: restored }], bytes: 0 }, op }
 }
@@ -659,27 +719,53 @@ function importSlides(deck: Deck, op: OpOf<"slide"> & { kind: "import" }, contex
 	return { kind: "applied", inverse: { ops: [...notesBack, ...back], bytes: 0 }, op: applied }
 }
 
-function move(deck: Deck, op: OpOf<"slide"> & { kind: "move" }): ApplyResult<typeof op> {
-	const missing = listed(deck, op.slides)
+// The deck's order with `moved` (in deck order) together at `to` of `staying` (clamped).
+function around(staying: readonly SlideRef[], moved: readonly SlideRef[], to: number): SlideRef[] {
+	const at = Math.max(0, Math.min(to, staying.length))
 
-	if (missing !== undefined) return missing
+	return [...staying.slice(0, at), ...moved, ...staying.slice(at)]
+}
+
+// The deck's order with each of `slides` (distinct) at its index in `at` (ascending whole indices in the deck), and
+// `staying` filling the rest in their order.
+function placed(slides: readonly SlideRef[], at: readonly number[], staying: readonly SlideRef[], length: number): SlideRef[] | Refused {
+	if (staying.length + slides.length !== length) return refused("malformed", "a move names a slide twice")
+	if (at.length !== slides.length) return refused("malformed", "a move names a slide without its index")
+
+	const out: SlideRef[] = []
+	let next = 0
+
+	for (const [k, index] of at.entries()) {
+		if (!Number.isInteger(index) || index < out.length || index >= length)
+			return refused("malformed", "a move's indices are out of order")
+
+		while (out.length < index) out.push(staying[next++] as SlideRef)
+
+		out.push(slides[k] as SlideRef)
+	}
+
+	while (next < staying.length) out.push(staying[next++] as SlideRef)
+
+	return out
+}
+
+function move(deck: Deck, op: OpOf<"slide"> & { kind: "move" }): ApplyResult<typeof op> {
+	const positions = listed(deck, op.slides)
+
+	if (isRefused(positions)) return positions
 
 	const moving = new Set(op.slides)
 
-	const before = [...deck.slides]
-	const staying = before.filter(ref => !moving.has(ref))
-	const moved = before.filter(ref => moving.has(ref))
-	const to = Math.max(0, Math.min(op.to, staying.length))
-	const order = [...staying.slice(0, to), ...moved, ...staying.slice(to)]
+	const staying = deck.slides.filter(ref => !moving.has(ref))
+	const moved = deck.slides.filter(ref => moving.has(ref))
+	const order = "at" in op ? placed(op.slides, op.at, staying, deck.slides.length) : around(staying, moved, op.to)
+
+	if (isRefused(order)) return order
+
 	const sections = sectionsAfterMove(deck.sections, order, moving)
-	// The moved slides to the end (the others keep their order), then each back to its index, lowest first: every
-	// earlier position holds its slide when a later one moves, and the ones still to place are behind it. Sections
-	// go back as they were (the inverse's own moves may change them).
-	const back: DeckOp[] = []
-
-	if (moved.length > 1) back.push({ family: "slide", kind: "move", slides: moved, to: staying.length })
-
-	for (const ref of moved) back.push({ family: "slide", kind: "move", slides: [ref], to: before.indexOf(ref) })
+	// Each moved slide back at its index (in deck order, so ascending): one pass, where a move per slide is quadratic
+	// in a many-slide undo. Sections go back as they were (the inverse's own move may change them).
+	const back: DeckOp[] = [{ family: "slide", kind: "move", slides: moved, at: moved.map(ref => positions.get(ref) as number) }]
 
 	if (sections !== undefined || deck.sections.length > 0)
 		back.push({ family: "slide", kind: "setSections", sections: clone(deck.sections) })
@@ -696,7 +782,7 @@ function hide(deck: Deck, op: OpOf<"slide"> & { kind: "hide" }): ApplyResult<typ
 
 	const missing = listed(deck, op.slides)
 
-	if (missing !== undefined) return missing
+	if (isRefused(missing)) return missing
 
 	for (const ref of op.slides) if (deck.nodes.get(ref)?.kind !== "slide") return refused("notFound", `slide ${String(ref)} is not parsed`)
 
@@ -798,24 +884,132 @@ function setLayout(deck: Deck, op: OpOf<"slide"> & { kind: "setLayout" }, contex
 	return { kind: "applied", inverse: { ops: back, bytes: 0 }, op }
 }
 
-function reset(deck: Deck, op: OpOf<"slide"> & { kind: "reset" }): ApplyResult<typeof op> {
+// The local names of a pptx spPr's formatting (geometry, fill, line, effects, 3-D): what Reset Slide puts back to the
+// layout's.
+const SOURCE_FORMATTING: ReadonlySet<string> = new Set([
+	"prstGeom",
+	"custGeom",
+	"noFill",
+	"solidFill",
+	"gradFill",
+	"blipFill",
+	"pattFill",
+	"grpFill",
+	"ln",
+	"effectLst",
+	"effectDag",
+	"scene3d",
+	"sp3d"
+])
+
+// What a:bodyPr holds that Reset Slide keeps: the fit (whether and how far the text shrinks), which follows the text.
+const KEPT_BODY: ReadonlySet<string> = new Set(["autofit", "fontScale", "lineSpacingReduction"])
+
+// The a:bodyPr children Reset Slide drops with the box attributes: WordArt warp and 3-D text (emit/text.ts bodyPrXml).
+const BODY_FORMATTING: ReadonlySet<string> = new Set(["prstTxWarp", "scene3d", "sp3d", "flatTx"])
+
+// Whether a pptx placeholder, read from its source markup `raw`, carries formatting of its own its props do not hold
+// (its spPr's groups, its a:bodyPr's attributes and warp or 3-D children), which Reset Slide drops for its layout's.
+function ownSourceFormatting(shape: ShapeNode, raw: Uint8Array): boolean | Refused {
+	if (Object.keys(shape.text?.bodyPr ?? {}).some(key => !KEPT_BODY.has(key))) return true
+
+	let document: XmlDocument
+
+	try {
+		document = parseXml(raw)
+	} catch {
+		return refused("malformed", `shape ${String(shape.id)} does not read back`)
+	}
+
+	const root = document.documentElement()
+
+	for (let child = document.firstChildElement(root); child >= 0; child = document.nextSiblingElement(child)) {
+		const local = document.localName(child)
+
+		if (local === "spPr") {
+			for (let group = document.firstChildElement(child); group >= 0; group = document.nextSiblingElement(group))
+				if (SOURCE_FORMATTING.has(document.localName(group))) return true
+		} else if (local === "txBody") {
+			for (let part = document.firstChildElement(child); part >= 0; part = document.nextSiblingElement(part)) {
+				if (document.localName(part) !== "bodyPr") continue
+				if (document.attributes(part).some(attribute => !attribute.name.startsWith("xmlns"))) return true
+
+				for (let kid = document.firstChildElement(part); kid >= 0; kid = document.nextSiblingElement(kid))
+					if (BODY_FORMATTING.has(document.localName(kid))) return true
+
+				break
+			}
+		}
+	}
+
+	return false
+}
+
+// Reset Slide (PowerPoint's): each placeholder back to its layout's position, size and formatting. A pptx placeholder's
+// own source formatting is dropped too (formatReset), undone by putting the shape back from its bytes; an ODP one's
+// formatting is its props (read from its styles).
+function reset(deck: Deck, op: OpOf<"slide"> & { kind: "reset" }, context: ApplyContext): ApplyResult<typeof op> {
 	const node = deck.nodes.get(op.slide)
 
 	if (node?.kind !== "slide") return refused("notFound", `slide ${String(op.slide)} is not parsed`)
 
 	const back: DeckOp[] = []
+	const dropped: ShapeNode[] = []
+
+	// Read first: a refusal leaves the slide as it was.
+	for (const [index, shape] of node.shapes.entries()) {
+		if (shape.ph === undefined || shape.lock !== undefined) continue
+
+		if (shape.src?.format !== "pptx" || shape.formatReset === true) continue
+
+		const raw = context.sourceBytes(shape.src)
+
+		if (isRefused(raw)) return raw
+
+		const own = ownSourceFormatting(shape, raw)
+
+		if (isRefused(own)) return own
+		if (!own) continue
+
+		back.push(replacingDelete(op.slide, [shape.id]), {
+			family: "shape",
+			kind: "insert",
+			slide: op.slide,
+			shape: clone(shape),
+			index,
+			raw: raw.slice()
+		})
+		dropped.push(shape)
+	}
+
+	const replaced = new Set(dropped)
 
 	for (const shape of node.shapes) {
 		if (shape.ph === undefined || shape.lock !== undefined) continue
 
+		const whole = replaced.has(shape)
+
 		if (shape.xfrm !== undefined) {
-			back.push({ family: "shape", kind: "setXfrm", target: { slide: op.slide, id: shape.id }, xfrm: { ...shape.xfrm } })
+			if (!whole) back.push({ family: "shape", kind: "setXfrm", target: { slide: op.slide, id: shape.id }, xfrm: { ...shape.xfrm } })
 			delete shape.xfrm
 		}
 
 		if (shape.props !== undefined) {
-			back.push({ family: "shape", kind: "setProps", target: { slide: op.slide, id: shape.id }, props: clone(shape.props) })
+			if (!whole)
+				back.push({ family: "shape", kind: "setProps", target: { slide: op.slide, id: shape.id }, props: clone(shape.props) })
 			delete shape.props
+		}
+
+		if (whole) {
+			shape.formatReset = true
+
+			if (shape.text !== undefined) {
+				const kept: Record<string, unknown> = {}
+
+				for (const [key, value] of Object.entries(shape.text.bodyPr)) if (KEPT_BODY.has(key)) kept[key] = value
+
+				shape.text = { ...shape.text, bodyPr: kept }
+			}
 		}
 	}
 
@@ -866,7 +1060,7 @@ function applyOne(deck: Deck, op: SlideOp, context: ApplyContext): ApplyResult<S
 		case "setLayout":
 			return setLayout(deck, op, context)
 		case "reset":
-			return reset(deck, op)
+			return reset(deck, op, context)
 		case "setSections":
 			return setSections(deck, op)
 	}

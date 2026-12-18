@@ -90,6 +90,35 @@ describe("terms and presets", () => {
 		expect(matchTerm("x", term("", false, false))).toEqual([])
 	})
 
+	it("matches across Unicode composition and white space runs, mapping back to whole characters", () => {
+		const term = (value: string, matchCase: boolean, wholeWord: boolean) => ({ text: value, matchCase, wholeWord })
+		const decomposed = "Dear Jose\u0301, from José"
+
+		// A precomposed term finds a decomposed name (its combining mark included) and the other way round.
+		expect(matchTerm(decomposed, term("josé", false, false))).toEqual([
+			{ start: 5, end: 10 },
+			{ start: 17, end: 21 }
+		])
+		expect(matchTerm(decomposed, term("Jose\u0301", true, true))).toEqual([
+			{ start: 5, end: 10 },
+			{ start: 17, end: 21 }
+		])
+		expect(matchTerm(decomposed, term("Jose", false, true))).toEqual([])
+
+		// Non-breaking, repeated and line-end white space match one space; a match spans the whole run.
+		const spaced = "John\u00a0Smith, John  Smith and John\nSmith"
+
+		expect(matchTerm(spaced, term("john smith", false, false)).map(match => spaced.slice(match.start, match.end))).toEqual([
+			"John\u00a0Smith",
+			"John  Smith",
+			"John\nSmith"
+		])
+		expect(matchTerm("a  b", term("a\u00a0 b", true, false))).toEqual([{ start: 0, end: 4 }])
+		expect(matchedTerm("Ref: John\u00a0\u00a0Smith", [term("John Smith", true, true)])?.text).toBe("John Smith")
+		expect(matchedTerm("Cafe\u0301 noir", [term("CAFÉ", false, true)])?.text).toBe("CAFÉ")
+		expect(matchedTerm("Johnny Smith", [term("John Smith", false, true)])).toBeNull()
+	})
+
 	it("finds emails and phone numbers, not dates or short numbers", () => {
 		const found = (value: string, preset: "emails" | "phoneNumbers") =>
 			matchPreset(value, preset).map(match => value.slice(match.start, match.end))

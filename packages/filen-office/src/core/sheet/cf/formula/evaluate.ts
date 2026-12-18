@@ -1,6 +1,7 @@
-import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetId } from "../../protocol"
+import { SHEET_MAX_CELL_TEXT, SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetId } from "../../protocol"
 import { sheetFunction } from "../../functions/catalogue"
-import { FUNCTIONS, refKey, type FunctionContext } from "./functions"
+import type { EntryCell } from "../engine"
+import { FUNCTIONS, power, refKey, type FunctionContext } from "./functions"
 import { parseFormula, type AreaRef, type FormulaNode, type ParsedFormula } from "./syntax"
 import {
 	FormulaError,
@@ -32,6 +33,9 @@ export interface FormulaHost {
 	forEach(ref: FormulaRef, visit: (row: number, col: number, value: Scalar) => void): void
 	// Rows and columns up to the last one holding something.
 	extent(sheet: SheetId): { readonly rows: number; readonly cols: number }
+	// The rows and columns the dynamic-array formula in the cell spills over now (from the cell); null when the cell
+	// holds none (A1#, stored as _xlfn.ANCHORARRAY(A1), reads them).
+	spill(sheet: SheetId, row: number, col: number): { readonly rows: number; readonly cols: number } | null
 	sheetByName(name: string): SheetId | null
 	// A defined name as written, local to `sheet` first (localSheetId), then workbook-wide; null when none.
 	definedName(name: string, sheet: SheetId): string | null
@@ -39,6 +43,10 @@ export interface FormulaHost {
 	today(): number
 	now(): number
 	readonly date1904: boolean
+	// The formula (as written for the position's anchor) calculated by the workbook's own engine, where this evaluator
+	// cannot calculate it; undefined where that engine cannot either (cf/engine.ts). `entry`: a cell read as holding a
+	// value it does not hold yet (data validation's entry under check).
+	calculate?(formula: string, position: FormulaPosition, entry?: EntryCell): FormulaValue | undefined
 }
 
 export interface FormulaPosition {
@@ -56,7 +64,7 @@ const MAX_ARRAY_CELLS = 1_000_000
 const MAX_KEPT_CELLS = 1_000_000
 // What kept holds for a use asked for once.
 const ASKED = Symbol("asked")
-const MAX_NAME_DEPTH = 8
+export const MAX_NAME_DEPTH = 8
 
 function wrap(value: number, size: number): number {
 	const moved = value % size
@@ -144,6 +152,22 @@ export class FormulaEvaluator implements FunctionContext {
 			return this.node(parsed.root)
 		} finally {
 			this.position = previous
+		}
+	}
+
+	// A formula as written evaluated here, or by the host's engine where this evaluator cannot calculate it (a function it
+	// lacks, syntax it does not read); throws Unsupported when neither can.
+	calculate(formula: string, position: FormulaPosition): FormulaValue {
+		try {
+			return this.evaluate(formula, position)
+		} catch (error) {
+			if (!(error instanceof Unsupported)) throw error
+
+			const value = this.host.calculate?.(formula, position)
+
+			if (value === undefined) throw error
+
+			return value
 		}
 	}
 
@@ -393,7 +417,11 @@ function operate(op: string, a: Scalar, b: Scalar): Scalar {
 			const x = toText(a)
 			const y = toText(b)
 
-			return x instanceof FormulaError ? x : y instanceof FormulaError ? y : x + y
+			if (x instanceof FormulaError) return x
+			if (y instanceof FormulaError) return y
+
+			// Excel's text cap: longer text is #VALUE!.
+			return x.length + y.length > SHEET_MAX_CELL_TEXT ? FormulaError.VALUE : x + y
 		}
 		case "=":
 			return compareValues(a, b) === 0
@@ -426,10 +454,7 @@ function operate(op: string, a: Scalar, b: Scalar): Scalar {
 		case "/":
 			return y === 0 ? FormulaError.DIV0 : finite(x / y)
 		case "^":
-			if (x === 0 && y === 0) return FormulaError.NUM
-			if (x === 0 && y < 0) return FormulaError.DIV0
-
-			return finite(x ** y)
+			return power(x, y)
 	}
 
 	return FormulaError.VALUE
@@ -448,14 +473,22 @@ export function ruleTruth(value: Scalar): boolean {
 }
 
 // The sheets a formula reads, names followed (a list's source named "Items" standing for Lists!$A$1:$A$9); `all` when
-// it reads a sheet only known when it runs (INDIRECT, OFFSET).
+// it reads a sheet only known when it runs (INDIRECT, OFFSET), `spills` when it reads a spill range (A1#, stored as
+// _xlfn.ANCHORARRAY(A1)): which arrays are dynamic is read from the workbook's metadata first. `engine` when this
+// evaluator cannot calculate it (a function it lacks, syntax it does not read, in the formula or a name it reads): the
+// workbook's engine calculates it (FormulaHost.calculate), built first.
 export function formulaSheets(
 	formula: string,
 	sheet: SheetId,
 	host: Pick<FormulaHost, "definedName">
-): { all: boolean; names: Set<string> } {
+): { all: boolean; spills: boolean; engine: boolean; names: Set<string> } {
 	const names = new Set<string>()
 	let all = false
+	let spills = false
+	let engine = false
+	// The shallowest depth each name was followed at: one followed again only nearer the formula (where the depth limit
+	// cuts less of it), so names layered on names are not walked by every path.
+	const followed = new Map<string, number>()
 	const walk = (node: FormulaNode, depth: number): void => {
 		switch (node.kind) {
 			case "area":
@@ -464,7 +497,11 @@ export function formulaSheets(
 			case "name": {
 				if (node.sheet !== null) names.add(node.sheet)
 
-				const text = depth < MAX_NAME_DEPTH ? host.definedName(node.name, sheet) : null
+				if (depth >= MAX_NAME_DEPTH || (followed.get(node.name) ?? MAX_NAME_DEPTH) <= depth) break
+
+				followed.set(node.name, depth)
+
+				const text = host.definedName(node.name, sheet)
 
 				if (text === null) break
 
@@ -472,11 +509,15 @@ export function formulaSheets(
 					walk(parseFormula(text).root, depth + 1)
 				} catch (error) {
 					if (!(error instanceof Unsupported)) throw error
+
+					engine = true
 				}
 				break
 			}
 			case "call":
 				if (node.name === "INDIRECT" || node.name === "OFFSET") all = true
+				else if (node.name === "ANCHORARRAY") spills = true
+				else if (!FUNCTIONS.has(node.name) && sheetFunction(node.name) !== undefined) engine = true
 
 				for (const arg of node.args) walk(arg, depth)
 				break
@@ -497,7 +538,9 @@ export function formulaSheets(
 		walk(parseFormula(formula).root, 0)
 	} catch (error) {
 		if (!(error instanceof Unsupported)) throw error
+
+		engine = true
 	}
 
-	return { all, names }
+	return { all, spills, engine, names }
 }

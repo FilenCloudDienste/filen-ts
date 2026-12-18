@@ -1,3 +1,4 @@
+import { HyperFormula } from "hyperformula"
 import { describe, expect, it } from "vitest"
 import { FormulaEngine, type EngineSheet } from "../core/sheet/formula/index"
 import { engineCellFormula, spannedReferences } from "../core/sheet/refs/formulaRefs"
@@ -207,6 +208,48 @@ describe("numbers at Excel's 15 digits", () => {
 	})
 })
 
+describe("powers of zero", () => {
+	const rows = (): EngineSheet["rows"] =>
+		sheet("S", [
+			[0, null, "=0^0"],
+			[null, null, "=POWER(0,0)"],
+			[null, null, "=A1^B1"],
+			[null, null, "=POWER(A1,B1)"],
+			[null, null, "=0^-1"],
+			[null, null, "=POWER(0,-1)"],
+			[null, null, "=0^2+POWER(0,3)+2^10+POWER(2,0.5)^2"],
+			[null, null, "=(-8)^(1/3)"],
+			[null, null, "=SUM({0,1}^{0,0})"]
+		]).rows
+
+	it("are #NUM! for 0^0 and #DIV/0! for a negative power, by POWER and ^ alike, as Excel gives them", () => {
+		withEngine([{ name: "S", rows: rows(), formulas: [] }], engine => {
+			expect(columnC(engine, 9)).toEqual(["#NUM!", "#NUM!", "#NUM!", "#NUM!", "#DIV/0!", "#DIV/0!", 1026, "#NUM!", "#NUM!"])
+		})
+	})
+
+	it("keep the engine's in a workbook from an .ods file, as LibreOffice gives 0^0 as 1", () => {
+		const engine = new FormulaEngine(
+			[{ name: "S", rows: rows(), formulas: [] }],
+			[],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			true
+		)
+
+		try {
+			expect(columnC(engine, 4)).toEqual([1, 1, 1, 1])
+			expect(columnC(engine, 7)[6]).toBe(1026)
+		} finally {
+			engine.destroy()
+		}
+	})
+})
+
 describe("Excel's newer error values", () => {
 	it("reads a cell holding #NULL!, #CALC! or #GETTING_DATA as that error", () => {
 		withEngine(
@@ -226,6 +269,142 @@ describe("Excel's newer error values", () => {
 				expect(engine.result(0, 2, 1)).toEqual({ value: "#GETTING_DATA", error: true })
 				expect(engine.result(0, 3, 1)).toEqual({ value: true })
 				expect(engine.result(0, 0, 0)).toEqual({ value: "#NULL!", error: true })
+			}
+		)
+	})
+
+	it("reads #NULL!, #CALC! and #GETTING_DATA written in formula text as those errors", () => {
+		withEngine(
+			[
+				sheet("S", [
+					["=ERROR.TYPE(#NULL!)", "=IFERROR(#CALC!,1)", "=ISERROR(#null!)"],
+					["=SUM(#NULL!)", "=ERROR.TYPE(#GETTING_DATA)", "=#GETTING_DATA"],
+					["=ERROR.TYPE(#CALC!)", "=IF(TRUE, #BUSY!)", "=ERROR.TYPE(#DIV/0!)"],
+					["=ERROR.TYPE( #FIELD!)+0*ERROR.TYPE(#NULL!)"]
+				])
+			],
+			engine => {
+				expect(engine.result(0, 0, 0)).toEqual({ value: 1 })
+				expect(engine.result(0, 0, 1)).toEqual({ value: 1 })
+				expect(engine.result(0, 0, 2)).toEqual({ value: true })
+				expect(engine.result(0, 1, 0)).toEqual({ value: "#NULL!", error: true })
+				expect(engine.result(0, 1, 1)).toEqual({ value: 8 })
+				expect(engine.result(0, 1, 2)).toEqual({ value: "#GETTING_DATA", error: true })
+				expect(engine.result(0, 2, 0)).toEqual({ value: 14 })
+				expect(engine.result(0, 2, 1)).toEqual({ value: "#BUSY!", error: true })
+				expect(engine.result(0, 2, 2)).toEqual({ value: 2 })
+				expect(engine.result(0, 3, 0)).toEqual({ value: 13 })
+			}
+		)
+	})
+
+	it("builds and pastes errors typed in lowercase beside a sheet's own name", () => {
+		const engine = new FormulaEngine(
+			[sheet("S", [["=X+ISERROR(#null!)", "=ISERROR(#div/0!)", "=IFERROR(#calc!,X)"]]), sheet("T", [[1]])],
+			[{ name: "X", expression: "1", scope: 0 }],
+			false
+		)
+
+		try {
+			expect(engine.result(0, 0, 0)).toEqual({ value: 2 })
+			expect(engine.result(0, 0, 1)).toEqual({ value: true })
+			expect(engine.result(0, 0, 2)).toEqual({ value: 1 })
+		} finally {
+			engine.destroy()
+		}
+
+		const hf = HyperFormula.buildFromArray([["=ISERROR(#null!)", "=ISERROR(#div/0!)", "=SUM( #calc!)"]], {
+			licenseKey: "gpl-v3"
+		})
+
+		try {
+			// Adding a sheet's own name, and copying and pasting, find each parsed formula again by its written text.
+			hf.addNamedExpression("Y", "=1", 0)
+			hf.copy({ start: { sheet: 0, row: 0, col: 0 }, end: { sheet: 0, row: 0, col: 2 } })
+			hf.paste({ sheet: 0, row: 1, col: 0 })
+
+			expect([0, 1, 2].map(col => hf.getCellFormula({ sheet: 0, row: 1, col }))).toEqual([
+				"=ISERROR(#NULL!)",
+				"=ISERROR(#DIV/0!)",
+				"=SUM( #CALC!)"
+			])
+			expect([0, 1].map(col => hf.getCellValue({ sheet: 0, row: 1, col }))).toEqual([true, true])
+		} finally {
+			hf.destroy()
+		}
+	})
+
+	it("writes those errors back in formula text as they read, each its own", () => {
+		// The engine's patches are installed with the first FormulaEngine.
+		withEngine([sheet("S", [[1]])], () => {})
+
+		const engine = HyperFormula.buildFromArray([["=ERROR.TYPE(#NULL!)", "=ERROR.TYPE(#CALC!)", "=SUM( #GETTING_DATA)"]], {
+			licenseKey: "gpl-v3"
+		})
+
+		try {
+			// Moved: the engine keys the moved formulas by their written text.
+			engine.addRows(0, [0, 1])
+			engine.moveCells({ start: { sheet: 0, row: 1, col: 0 }, end: { sheet: 0, row: 1, col: 2 } }, { sheet: 0, row: 2, col: 1 })
+
+			expect([1, 2, 3].map(col => engine.getCellFormula({ sheet: 0, row: 2, col }))).toEqual([
+				"=ERROR.TYPE(#NULL!)",
+				"=ERROR.TYPE(#CALC!)",
+				"=SUM( #GETTING_DATA)"
+			])
+			expect([1, 2].map(col => engine.getCellValue({ sheet: 0, row: 2, col }))).toEqual([1, 14])
+		} finally {
+			engine.destroy()
+		}
+	})
+})
+
+describe("complex-number functions", () => {
+	it("write each part at Excel's 15 significant digits", () => {
+		withEngine(
+			[
+				sheet("S", [
+					['=IMPOWER("2+3i",3)', '=IMSQRT("1+i")', '=IMREAL(IMPOWER("2+3i",3))'],
+					['=COMPLEX(1,1,"j")', '=IMSUM("0.1+0.2i","0.2+0.1i")', '=IMSUB("1+i","1")'],
+					['=IMEXP("100+i")', '=IMDIV("1","3")', '=IMPRODUCT("i","i")']
+				])
+			],
+			engine => {
+				expect(engine.result(0, 0, 0)).toEqual({ value: "-46+9.00000000000001i" })
+				expect(engine.result(0, 0, 1)).toEqual({ value: "1.09868411346781+0.455089860562227i" })
+				expect(engine.result(0, 0, 2)).toEqual({ value: -46 })
+				expect(engine.result(0, 1, 0)).toEqual({ value: "1+j" })
+				expect(engine.result(0, 1, 1)).toEqual({ value: "0.3+0.3i" })
+				expect(engine.result(0, 1, 2)).toEqual({ value: "i" })
+				expect(engine.result(0, 2, 0)).toEqual({ value: "1.45239589016693E+43+2.26197257860301E+43i" })
+				expect(engine.result(0, 2, 1)).toEqual({ value: "0.333333333333333" })
+				expect(engine.result(0, 2, 2)).toEqual({ value: "-1" })
+			}
+		)
+	})
+
+	it("read back their own text with Excel's capital exponent", () => {
+		withEngine(
+			[
+				sheet("S", [
+					['=IMEXP("100+i")', "=IMREAL(A1)", "=IMAGINARY(A1)"],
+					['=IMSUM("1E+2+3E-1i","1e+2")', "=COMPLEX(1E+25,0)", '=IMSUB("1E+25-2E+25i","i")'],
+					["=COMPLEX(1234567890123450000,1)", "=COMPLEX(1E+20,0)", "=COMPLEX(0.0000000001,-0.0000001)"],
+					["=IMREAL(A3)", "=IMAGINARY(C3)", "=COMPLEX(999999999999999,0.000000001)"]
+				])
+			],
+			engine => {
+				expect(engine.result(0, 0, 1)).toEqual({ value: 1.45239589016693e43 })
+				expect(engine.result(0, 0, 2)).toEqual({ value: 2.26197257860301e43 })
+				expect(engine.result(0, 1, 0)).toEqual({ value: "200+0.3i" })
+				expect(engine.result(0, 1, 1)).toEqual({ value: "1E+25" })
+				expect(engine.result(0, 1, 2)).toEqual({ value: "1E+25-2E+25i" })
+				expect(engine.result(0, 2, 0)).toEqual({ value: "1.23456789012345E+18+i" })
+				expect(engine.result(0, 2, 1)).toEqual({ value: "1E+20" })
+				expect(engine.result(0, 2, 2)).toEqual({ value: "1E-10-0.0000001i" })
+				expect(engine.result(0, 3, 0)).toEqual({ value: 1.23456789012345e18 })
+				expect(engine.result(0, 3, 1)).toEqual({ value: -1e-7 })
+				expect(engine.result(0, 3, 2)).toEqual({ value: "999999999999999+0.000000001i" })
 			}
 		)
 	})

@@ -1,7 +1,7 @@
 import { useEffect, useState, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
 import { SlidersHorizontalIcon } from "lucide-react"
-import type { SheetGridHandle, SheetGridState } from "@filen/office/react/sheet"
+import type { SheetGridHandle, SheetGridModel } from "@filen/office/react/sheet"
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
@@ -17,21 +17,22 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { DocxFindField } from "@/features/preview/components/docxToolbar"
 import { setSheetFindStep, useSheetFindOpen } from "@/features/spreadsheet/find/findState"
-import { useSheetFind, type SheetFindOptions } from "@/features/spreadsheet/find/useSheetFind"
+import { FIND_FIELDS, useSheetFind, type SheetFindOptions } from "@/features/spreadsheet/find/useSheetFind"
+import { useGridFields } from "@/features/spreadsheet/hooks/useGridFields"
 
 // The find bar (Mod+F; Mod+H with the replace field): the document editor's find field, with Excel's find options
 // beside it (match entire cell contents, within the sheet or the workbook, look in values or formulas). A row of its
 // own under the toolbar, at its end, while it is open.
 export function SheetFindBar({
-	grid,
+	model,
 	gridRef,
 	canEdit
 }: {
-	grid: SheetGridState
+	model: SheetGridModel
 	gridRef: RefObject<SheetGridHandle | null>
 	canEdit: boolean
 }) {
-	const open = useSheetFindOpen(grid.model)
+	const open = useSheetFindOpen(model)
 
 	if (open === null) {
 		return null
@@ -41,7 +42,7 @@ export function SheetFindBar({
 		<OpenFindBar
 			// A Mod+H while finding opens the replace field: the field starts again with it.
 			key={open.mode}
-			grid={grid}
+			model={model}
 			gridRef={gridRef}
 			canEdit={canEdit}
 			mode={open.mode}
@@ -51,19 +52,20 @@ export function SheetFindBar({
 }
 
 function OpenFindBar({
-	grid,
+	model,
 	gridRef,
 	canEdit,
 	mode,
 	focus
 }: {
-	grid: SheetGridState
+	model: SheetGridModel
 	gridRef: RefObject<SheetGridHandle | null>
 	canEdit: boolean
 	mode: "find" | "replace"
 	focus: number
 }) {
 	const { t } = useTranslation("preview")
+	const grid = useGridFields(model, FIND_FIELDS)
 	// Replacing looks in formulas, as Excel's Replace does.
 	const [options, setOptions] = useState<SheetFindOptions>({
 		wholeCell: false,
@@ -74,7 +76,7 @@ function OpenFindBar({
 
 	// Shift+F4 from the grid steps these matches.
 	useEffect(() =>
-		setSheetFindStep(grid.model, direction => {
+		setSheetFindStep(model, direction => {
 			if (find.count === 0) {
 				return false
 			}

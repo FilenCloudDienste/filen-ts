@@ -653,3 +653,310 @@ describe("arrowheads", () => {
 		expect(list.coords[first + 4]).toBeCloseTo(100 - 7.5, 3)
 	})
 })
+
+describe("rotWithShape and the shadow's shape", () => {
+	const RECT = '<a:prstGeom prst="rect"/><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill>'
+	const xfrm = (attributes: string): string => `<a:xfrm${attributes}><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/></a:xfrm>`
+	const shadowOf = (spPr: string) => {
+		const { list } = graphic(wsp(spPr), 100 * EMU, 50 * EMU, context(true))
+
+		return list.shadows[list.itemInt(items(list, ItemKind.PATH)[0] ?? 0, ItemInt.SHADOW)]
+	}
+	const apply = (m: readonly number[] | undefined, x: number, y: number): [number, number] => [
+		(m?.[0] ?? 1) * x + (m?.[2] ?? 0) * y + (m?.[4] ?? 0),
+		(m?.[1] ?? 0) * x + (m?.[3] ?? 1) * y + (m?.[5] ?? 0)
+	]
+	const shadowXml = (attributes: string): string =>
+		`<a:effectLst><a:outerShdw dist="95250" dir="0"${attributes}><a:srgbClr val="000000"/></a:outerShdw></a:effectLst>`
+
+	it("keeps a plain shadow a plain offset copy", () => {
+		const shadow = shadowOf(`${xfrm("")}${RECT}${shadowXml("")}`)
+
+		expect(shadow?.dx).toBeCloseTo(10, 6)
+		expect(shadow?.matrix).toBeUndefined()
+	})
+
+	it("scales a shadow about its alignment point", () => {
+		// Perspective below: flipped and flattened to 23% about the bottom edge.
+		const shadow = shadowOf(`${xfrm("")}${RECT}${shadowXml(' sy="-23000" algn="b" rotWithShape="0"')}`)
+		const [x, y] = apply(shadow?.matrix, 50, 0)
+		const [bx, by] = apply(shadow?.matrix, 20, 50)
+
+		expect(x).toBeCloseTo(50, 6)
+		expect(y).toBeCloseTo(50 + 0.23 * 50, 6)
+		expect(bx).toBeCloseTo(20, 6)
+		expect(by).toBeCloseTo(50, 6)
+	})
+
+	it("skews a shadow by kx about its alignment point", () => {
+		const shadow = shadowOf(`${xfrm("")}${RECT}${shadowXml(' kx="2700000" algn="bl"')}`)
+		const [x, y] = apply(shadow?.matrix, 0, 0)
+
+		// 45 degrees: the top edge, 50 px above the anchor, moves 50 px left.
+		expect(x).toBeCloseTo(-50, 6)
+		expect(y).toBeCloseTo(0, 6)
+	})
+
+	it("turns the offset with the shape unless rotWithShape is 0", () => {
+		const turned = shadowOf(`${xfrm(' rot="5400000"')}${RECT}${shadowXml("")}`)
+		const fixed = shadowOf(`${xfrm(' rot="5400000"')}${RECT}${shadowXml(' rotWithShape="0"')}`)
+
+		expect(turned?.dx).toBeCloseTo(0, 6)
+		expect(turned?.dy).toBeCloseTo(10, 6)
+		expect(fixed?.dx).toBeCloseTo(10, 6)
+		expect(fixed?.dy).toBeCloseTo(0, 6)
+	})
+
+	it("scales a turned shadow in the shape's frame with rotWithShape", () => {
+		// Turned 90 degrees: the shape's own bottom edge is on the drawing's left.
+		const { list } = graphic(
+			wsp(`${xfrm(' rot="5400000"')}${RECT}${shadowXml(' sy="50000" algn="b"')}`),
+			100 * EMU,
+			50 * EMU,
+			context(true)
+		)
+		const item = items(list, ItemKind.PATH)[0] ?? 0
+		const shadow = list.shadows[list.itemInt(item, ItemInt.SHADOW)]
+		const itemMatrix = [
+			list.itemFloat(item, ItemFloat.A),
+			list.itemFloat(item, ItemFloat.B),
+			list.itemFloat(item, ItemFloat.C),
+			list.itemFloat(item, ItemFloat.D),
+			list.itemFloat(item, ItemFloat.E),
+			list.itemFloat(item, ItemFloat.F)
+		]
+		const [lx, ly] = apply(shadow?.matrix, 50, 0)
+		const [x, y] = apply(itemMatrix, lx, ly)
+		const [topX, topY] = apply(itemMatrix, 50, 0)
+		const [bottomX, bottomY] = apply(itemMatrix, 50, 50)
+
+		// The shape's top-centre moves half way toward its bottom-centre, in drawing space.
+		expect(x).toBeCloseTo((topX + bottomX) / 2, 4)
+		expect(y).toBeCloseTo((topY + bottomY) / 2, 4)
+	})
+
+	it("keeps rotWithShape=0 gradients in the page's orientation", () => {
+		const gradient = (attributes: string, rotWithShape: string): Paint | undefined =>
+			paintOf(
+				graphic(
+					wsp(
+						`${xfrm(attributes)}<a:prstGeom prst="rect"/><a:gradFill${rotWithShape}><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:lin ang="0"/></a:gradFill>`
+					)
+				).list,
+				0
+			)
+
+		expect(gradient(' rot="5400000"', "")).toMatchObject({ kind: "linear", angle: 0 })
+		expect(gradient(' rot="5400000"', ' rotWithShape="1"')).toMatchObject({ kind: "linear", angle: 0 })
+		expect(gradient(' rot="5400000"', ' rotWithShape="0"')).toMatchObject({ kind: "linear", angle: -90 })
+		// Mirrored, the local space turns the other way.
+		expect(gradient(' rot="5400000" flipH="1"', ' rotWithShape="0"')).toMatchObject({ kind: "linear", angle: 90 })
+		expect(gradient("", ' rotWithShape="0"')).toMatchObject({ kind: "linear", angle: 0 })
+	})
+
+	it("reads rotWithShape on the page through the host's outer transform (a presentation layer's turn)", () => {
+		// A top-level slide shape: drawn unturned, its 90 degree turn carried by the layer matrix.
+		const outer = [0, 1, -1, 0, 75, -25]
+		const turned = (spPr: string): ReturnType<typeof convertGraphic> =>
+			graphic(wsp(`${xfrm("")}${spPr}`), 100 * EMU, 50 * EMU, { ...context(true), outer })
+		const shadowIn = (attributes: string) => {
+			const { list } = turned(`${RECT}${shadowXml(attributes)}`)
+
+			return list.shadows[list.itemInt(items(list, ItemKind.PATH)[0] ?? 0, ItemInt.SHADOW)]
+		}
+		// The shadow's offset as the page sees it (through the outer transform's linear part).
+		const onPage = (dx: number | undefined, dy: number | undefined): [number, number] => [
+			apply(outer, dx ?? 0, dy ?? 0)[0] - 75,
+			apply(outer, dx ?? 0, dy ?? 0)[1] + 25
+		]
+		const own = shadowIn("")
+		const fixed = shadowIn(' rotWithShape="0"')
+
+		// Turning with the shape: unchanged in the drawing, so the layer turns it to the page's down.
+		expect(own?.dx).toBeCloseTo(10, 6)
+		expect(own?.dy).toBeCloseTo(0, 6)
+		// rotWithShape="0": still to the page's right once the layer has turned it.
+		expect(onPage(fixed?.dx, fixed?.dy)[0]).toBeCloseTo(10, 6)
+		expect(onPage(fixed?.dx, fixed?.dy)[1]).toBeCloseTo(0, 6)
+
+		// Flattened toward the page's bottom edge of the turned shape's bounds, not the shape's own bottom edge.
+		const flat = shadowIn(' sy="50000" algn="b" rotWithShape="0"')
+		const page = (x: number, y: number): [number, number] => {
+			const [lx, ly] = apply(flat?.matrix, x, y)
+
+			return apply(outer, lx, ly)
+		}
+		// On the page the turned shape spans x 25..75, y -25..75; its local top edge (y 0) is the page's top-right
+		// corner (75, -25) to the bottom-right one (75, 75). Halved toward y 75, x unchanged.
+		const [topX, topY] = page(0, 0)
+		const [bottomX, bottomY] = page(100, 0)
+		const [leftX, leftY] = page(0, 50)
+
+		expect(apply(outer, 0, 0)).toEqual([75, -25])
+		expect(topX).toBeCloseTo(75, 4)
+		expect(topY).toBeCloseTo(25, 4)
+		expect(bottomX).toBeCloseTo(75, 4)
+		expect(bottomY).toBeCloseTo(75, 4)
+		expect(leftX).toBeCloseTo(25, 4)
+		expect(leftY).toBeCloseTo(25, 4)
+
+		// Gradients with rotWithShape="0" undo the layer's turn as well.
+		const gradient = paintOf(
+			turned(
+				'<a:prstGeom prst="rect"/><a:gradFill rotWithShape="0"><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:lin ang="0"/></a:gradFill>'
+			).list,
+			0
+		)
+
+		expect(gradient).toMatchObject({ kind: "linear", angle: -90 })
+	})
+
+	it("keeps rotWithShape=0 stretched pictures upright", () => {
+		const picture = (rotWithShape: string): Paint | undefined =>
+			paintOf(
+				graphic(
+					wsp(
+						`${xfrm(' rot="5400000"')}<a:prstGeom prst="rect"/><a:blipFill${rotWithShape}><a:blip r:embed="rId5"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>`
+					)
+				).list,
+				0
+			)
+
+		expect(picture("")).toMatchObject({ kind: "image", tile: undefined })
+
+		const upright = picture(' rotWithShape="0"')
+		const tile = upright?.kind === "image" ? upright.tile : undefined
+
+		expect(tile).toMatchObject({ width: 100, height: 50, clamp: true })
+
+		// Turned back 90 degrees about the box's centre (50, 25): the picture's centre stays there.
+		const [cx, cy] = apply(tile?.matrix, 50, 25)
+		const [ax, ay] = apply(tile?.matrix, 1, 0)
+		const [ox, oy] = apply(tile?.matrix, 0, 0)
+
+		expect(cx).toBeCloseTo(50, 6)
+		expect(cy).toBeCloseTo(25, 6)
+		expect(ax - ox).toBeCloseTo(0, 6)
+		expect(ay - oy).toBeCloseTo(-1, 6)
+	})
+
+	// A shape turned 90 degrees inside a group flipped horizontally: it shows flipped and turned -90 degrees.
+	const flippedGroup = (spPr: string, effects: boolean = false): DrawingList =>
+		graphic(
+			`<wpg:wgp><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm flipH="1"><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/><a:chOff x="0" y="0"/><a:chExt cx="952500" cy="476250"/></a:xfrm></wpg:grpSpPr>${wsp(spPr)}</wpg:wgp>`,
+			100 * EMU,
+			50 * EMU,
+			context(effects)
+		).list
+	const GRADIENT =
+		'<a:gradFill rotWithShape="0"><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:lin ang="0"/></a:gradFill>'
+
+	it("reads the turn of a shape a flipped group mirrors", () => {
+		const inGroup = paintOf(flippedGroup(`${xfrm(' rot="5400000"')}<a:prstGeom prst="rect"/>${GRADIENT}`), 0)
+		const own = paintOf(graphic(wsp(`${xfrm(' rot="16200000" flipH="1"')}<a:prstGeom prst="rect"/>${GRADIENT}`)).list, 0)
+
+		// The same as the shape flipped and turned 270 degrees on its own.
+		expect(own?.kind === "linear" ? own.angle : NaN).toBeCloseTo(-90, 6)
+		expect(inGroup?.kind === "linear" ? inGroup.angle : NaN).toBeCloseTo(-90, 6)
+
+		const list = flippedGroup(`${xfrm(' rot="5400000"')}${RECT}${shadowXml("")}`, true)
+		const shadow = list.shadows[list.itemInt(items(list, ItemKind.PATH)[0] ?? 0, ItemInt.SHADOW)]
+
+		// The offset turns with the shape as it shows: -90 degrees.
+		expect(shadow?.dx).toBeCloseTo(0, 6)
+		expect(shadow?.dy).toBeCloseTo(-10, 6)
+	})
+
+	it("keeps rotWithShape=0 path gradients upright", () => {
+		const path = (rotWithShape: string): Paint | undefined =>
+			paintOf(
+				graphic(
+					wsp(
+						`${xfrm(' rot="5400000"')}<a:prstGeom prst="rect"/><a:gradFill${rotWithShape}><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:path path="rect"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/></a:path></a:gradFill>`
+					)
+				).list,
+				0
+			)
+
+		expect(path("")).toMatchObject({ kind: "path", shape: "rect" })
+
+		const upright = path(' rotWithShape="0"')
+		const matrix = upright?.kind === "gradient" ? upright.matrix : undefined
+
+		expect(upright).toMatchObject({ kind: "gradient", type: "radial", spread: "pad" })
+		// Centred on the box, its x radius (half the 100 px width) turned back 90 degrees.
+		const [ox, oy] = apply(matrix, 0, 0)
+		const [ax, ay] = apply(matrix, 1, 0)
+
+		expect(ox).toBeCloseTo(50, 6)
+		expect(oy).toBeCloseTo(25, 6)
+		expect(ax - ox).toBeCloseTo(0, 6)
+		expect(ay - oy).toBeCloseTo(-50, 6)
+	})
+
+	it("keeps rotWithShape=0 tiled pictures upright", () => {
+		const tiled = (rotWithShape: string): Paint | undefined =>
+			paintOf(
+				graphic(
+					wsp(
+						`${xfrm(' rot="5400000"')}<a:prstGeom prst="rect"/><a:blipFill${rotWithShape}><a:blip r:embed="rId5"/><a:tile algn="tl"/></a:blipFill>`
+					)
+				).list,
+				0
+			)
+		const turned = tiled("")
+		const upright = tiled(' rotWithShape="0"')
+		const plane = upright?.kind === "image" ? upright.tile?.matrix : undefined
+
+		expect(turned?.kind === "image" ? turned.tile?.matrix : null).toBeUndefined()
+		expect(upright?.kind === "image" ? upright.tile?.width : null).toBeUndefined()
+
+		// The tiling plane turned back 90 degrees about the box's centre.
+		const [cx, cy] = apply(plane, 50, 25)
+		const [ax, ay] = apply(plane, 1, 0)
+		const [ox, oy] = apply(plane, 0, 0)
+
+		expect(cx).toBeCloseTo(50, 6)
+		expect(cy).toBeCloseTo(25, 6)
+		expect(ax - ox).toBeCloseTo(0, 6)
+		expect(ay - oy).toBeCloseTo(-1, 6)
+	})
+
+	it("keeps a rotWithShape=0 group fill upright in each turned child", () => {
+		const grouped = (rotWithShape: string, children: string): DrawingList =>
+			graphic(
+				`<wpg:wgp><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/><a:chOff x="0" y="0"/><a:chExt cx="952500" cy="476250"/></a:xfrm><a:gradFill${rotWithShape}><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:lin ang="0"/></a:gradFill></wpg:grpSpPr>${children}</wpg:wgp>`
+			).list
+		const child = (attributes: string): string => wsp(`${xfrm(attributes)}<a:prstGeom prst="rect"/><a:grpFill/>`)
+		const angles = (list: DrawingList): number[] =>
+			items(list, ItemKind.PATH).map(item => {
+				const paint = paintOf(list, item)
+
+				return paint?.kind === "linear" ? paint.angle : NaN
+			})
+
+		// Turning with each child: the group's one paint.
+		expect(angles(grouped("", `${child(' rot="5400000"')}${child("")}`))).toEqual([0, 0])
+
+		// rotWithShape="0": each child undoes its own turn; an unturned child keeps the group's paint.
+		const upright = grouped(' rotWithShape="0"', `${child(' rot="5400000"')}${child("")}${child(' rot="5400000" flipH="1"')}`)
+		const [turned = NaN, plain = NaN, mirrored = NaN] = angles(upright)
+		const [first = 0, second = 0] = items(upright, ItemKind.PATH)
+
+		expect(turned).toBeCloseTo(-90, 6)
+		expect(plain).toBeCloseTo(0, 6)
+		expect(mirrored).toBeCloseTo(90, 6)
+		expect(upright.itemInt(first, ItemInt.FILL)).not.toBe(upright.itemInt(second, ItemInt.FILL))
+	})
+
+	it("keeps a rotWithShape=0 picture with no area its own fill", () => {
+		const list = graphic(
+			wsp(
+				`${xfrm(' rot="5400000"')}<a:prstGeom prst="rect"/><a:blipFill rotWithShape="0"><a:blip r:embed="rId5"/><a:stretch><a:fillRect l="60000" r="60000"/></a:stretch></a:blipFill>`,
+				'<wps:style><a:lnRef idx="0"><a:srgbClr val="000000"/></a:lnRef><a:fillRef idx="1"><a:srgbClr val="00FF00"/></a:fillRef><a:effectRef idx="0"><a:srgbClr val="000000"/></a:effectRef><a:fontRef idx="minor"/></wps:style>'
+			)
+		).list
+
+		expect(paintOf(list, 0)).toMatchObject({ kind: "image", tile: undefined })
+	})
+})

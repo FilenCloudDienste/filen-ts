@@ -29,6 +29,7 @@ import {
 // adjustments, a:srcRect and a:stretch or a:tile; what the model does not hold of the source a:blip (its other
 // effects, its extension list: a:svgBlip, a:imgProps) stays. A picture an op made is written whole.
 
+const ROTATION: ReadonlySet<string> = new Set(["rotWithShape"])
 const ADJUST_LOCALS: ReadonlySet<string> = new Set(["lum", "grayscl", "biLevel", "duotone", "alphaModFix"])
 
 function edges(name: string, value: EdgeFractions | undefined): string {
@@ -61,7 +62,10 @@ export function blipFillXml(context: EmitContext, fill: PictureFill, source: num
 
 	if (typeof id !== "string") return id
 
-	const out = new Pieces().text(`<p:blipFill${unmodeledAttributes(context, source, new Set())}>`)
+	// A model without rotWithShape keeps the source's.
+	const out = new Pieces().text(
+		`<p:blipFill${unmodeledAttributes(context, source, fill.rotWithShape === undefined ? new Set() : ROTATION)}${attr("rotWithShape", fill.rotWithShape)}>`
+	)
 	const adjust = fill.adjust === undefined ? undefined : adjustXml(fill.adjust)
 
 	out.text(

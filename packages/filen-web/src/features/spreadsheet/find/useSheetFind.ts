@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from "react"
 import type { SheetId, SheetQueryRequest, SheetRange } from "@filen/office/core/sheet"
-import { selectionContains, singleCell, type SheetGridHandle, type SheetGridState } from "@filen/office/react/sheet"
+import { selectionContains, singleCell, type SheetGridHandle } from "@filen/office/react/sheet"
+import type { GridFields } from "@/features/spreadsheet/hooks/useGridFields"
 import type { DocxFindControls } from "@/features/preview/components/docxViewer.logic"
 import { closeSheetFind } from "@/features/spreadsheet/find/findState"
 import { SHEET_FIND_LIMIT, matchAt, matchNear, walkOrder, type SheetFindCell } from "@/features/spreadsheet/find/sheetFind.logic"
@@ -50,13 +51,18 @@ const NONE: Found = {
 	sheet: 0
 }
 
+// What finding reads of the grid (the selection at the time of a find, from the model).
+export const FIND_FIELDS = ["sheet", "sheets", "state"] as const
+
+type FindFields = (typeof FIND_FIELDS)[number]
+
 export function useSheetFind({
 	grid,
 	gridRef,
 	canEdit,
 	options
 }: {
-	grid: SheetGridState
+	grid: GridFields<FindFields>
 	gridRef: RefObject<SheetGridHandle | null>
 	canEdit: boolean
 	options: SheetFindOptions

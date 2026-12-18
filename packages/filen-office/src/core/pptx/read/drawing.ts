@@ -268,6 +268,7 @@ export function readBlipFill(context: ReadContext, node: number): FillProps {
 	const stretch = r.child(node, G.A, "stretch")
 	const tile = r.child(node, G.A, "tile")
 	const flip = r.attr(tile, "flip")
+	const rot = r.bool(node, "rotWithShape")
 
 	return {
 		kind: "picture",
@@ -285,7 +286,8 @@ export function readBlipFill(context: ReadContext, node: number): FillProps {
 						flip: flip === "x" || flip === "y" || flip === "xy" ? flip : "none",
 						algn: r.attr(tile, "algn") ?? "tl"
 					}
-				})
+				}),
+		...(rot === undefined ? {} : { rotWithShape: rot })
 	}
 }
 
@@ -381,6 +383,10 @@ export function readEffects(context: ReadContext, node: number): EffectList {
 				const sy = r.percent(child, "sy")
 				const algn = r.attr(child, "algn")
 				const rot = r.bool(child, "rotWithShape")
+				// Skew is an outer shadow's only (CT_OuterShadowEffect).
+				const outer = r.local(child) === "outerShdw"
+				const kx = outer ? r.int(child, "kx") : undefined
+				const ky = outer ? r.int(child, "ky") : undefined
 
 				effects.push({
 					kind: r.local(child) as "outerShdw" | "innerShdw",
@@ -390,6 +396,8 @@ export function readEffects(context: ReadContext, node: number): EffectList {
 					dir: r.int(child, "dir") ?? 0,
 					...(sx === undefined ? {} : { sx }),
 					...(sy === undefined ? {} : { sy }),
+					...(kx === undefined ? {} : { kx }),
+					...(ky === undefined ? {} : { ky }),
 					...(algn === undefined ? {} : { algn }),
 					...(rot === undefined ? {} : { rotWithShape: rot })
 				})

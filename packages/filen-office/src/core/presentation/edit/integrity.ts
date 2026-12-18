@@ -72,11 +72,8 @@ function slideParts(deck: Deck, partOf: (ref: SlideRef) => string | undefined): 
 // The part of a listed slide (parsed or not).
 export type PartOf = (ref: SlideRef) => string | undefined
 
-export function slideReferences(deck: Deck, ref: SlideRef, facts: ReferenceFacts, partOf: PartOf): SlideReferences | undefined {
-	const part = partOf(ref)
-
-	if (part === undefined) return undefined
-
+// What a slide's part `part` owns (depth first: a chart before its workbook and styles) and shares directly.
+function partClosure(part: string, facts: ReferenceFacts): { owned: string[]; shared: string[] } {
 	const owned: string[] = []
 	const shared: string[] = []
 	const seen = new Set<string>([part])
@@ -103,6 +100,15 @@ export function slideReferences(deck: Deck, ref: SlideRef, facts: ReferenceFacts
 		if (NOT_FOLLOWED.has(reference.kind) && reference.kind !== "slide" && !shared.includes(reference.part)) shared.push(reference.part)
 	}
 
+	return { owned, shared }
+}
+
+export function slideReferences(deck: Deck, ref: SlideRef, facts: ReferenceFacts, partOf: PartOf): SlideReferences | undefined {
+	const part = partOf(ref)
+
+	if (part === undefined) return undefined
+
+	const { owned, shared } = partClosure(part, facts)
 	const jumpsFrom: SlideRef[] = []
 	const byPart = slideParts(deck, partOf)
 
@@ -226,22 +232,41 @@ function withoutSlides<T extends { slides: SlideRef[] }>(list: readonly T[], gon
 	return list.map(item => ({ ...item, slides: item.slides.filter(ref => !gone.has(ref)) }))
 }
 
+// Linear in the deck and the deleted slides' reference graphs: one pass over the deck finds the slides left that jump
+// to any deleted one.
 export function planDelete(deck: Deck, refs: readonly SlideRef[], facts: ReferenceFacts, partOf: PartOf): DeletePlan {
-	const gone = new Set(refs.filter(ref => deck.slides.includes(ref)))
+	const listed = new Set(deck.slides)
+	const gone = new Set(refs.filter(ref => listed.has(ref)))
+	// Each deleted slide's part.
+	const goneParts = new Set<string>()
 	const removed = new Set<string>()
 	const parse = new Set<SlideRef>()
 	const candidates: string[] = []
 
 	for (const ref of gone) {
-		const references = slideReferences(deck, ref, facts, partOf)
+		const part = partOf(ref)
 
-		if (references === undefined) continue
+		if (part === undefined) continue
 
-		removed.add(references.part)
+		const { owned, shared } = partClosure(part, facts)
 
-		for (const part of references.owned) removed.add(part)
-		for (const part of references.shared) candidates.push(part)
-		for (const from of references.jumpsFrom) if (!gone.has(from)) parse.add(from)
+		goneParts.add(part)
+		removed.add(part)
+
+		for (const child of owned) removed.add(child)
+		for (const other of shared) candidates.push(other)
+	}
+
+	if (goneParts.size > 0) {
+		for (const ref of deck.slides) {
+			if (gone.has(ref)) continue
+
+			const part = partOf(ref)
+
+			if (part === undefined) continue
+			if ((facts.references(part) ?? []).some(reference => reference.kind === "slide" && goneParts.has(reference.part)))
+				parse.add(ref)
+		}
 	}
 
 	// An owned or shared part another remaining part still refers to stays.
@@ -255,7 +280,7 @@ export function planDelete(deck: Deck, refs: readonly SlideRef[], facts: Referen
 
 	const remove: string[] = []
 
-	for (const part of removed) if (!stillReferenced.has(part) || [...gone].some(ref => partOf(ref) === part)) remove.push(part)
+	for (const part of removed) if (!stillReferenced.has(part) || goneParts.has(part)) remove.push(part)
 	for (const part of new Set(candidates)) if (!stillReferenced.has(part) && !removed.has(part)) remove.push(part)
 
 	const jumps = jumpsTo(deck, gone)

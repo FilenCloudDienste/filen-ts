@@ -5,7 +5,6 @@ import {
 	pdfBox,
 	pdfCanvasDims,
 	pdfFitScale,
-	pdfPageAction,
 	pdfPageInView,
 	pdfPageRotation,
 	pdfPercentScale,
@@ -95,16 +94,6 @@ describe("page canvas geometry", () => {
 })
 
 describe("page render and eviction", () => {
-	it("renders a page near the view that has not painted at the current scale", () => {
-		expect(pdfPageAction(true, false)).toBe("render")
-		expect(pdfPageAction(true, true)).toBe("idle")
-	})
-
-	it("releases a page outside the evict margin, finished or not", () => {
-		expect(pdfPageAction(false, true)).toBe("evict")
-		expect(pdfPageAction(false, false)).toBe("evict")
-	})
-
 	it("evicts further out than it renders, so a page at the edge does not thrash", () => {
 		expect(PDF_PAGE_EVICT_MARGIN_PX).toBeGreaterThan(PDF_PAGE_RENDER_MARGIN_PX)
 	})

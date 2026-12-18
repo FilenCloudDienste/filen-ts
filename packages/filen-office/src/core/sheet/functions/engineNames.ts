@@ -31,3 +31,9 @@ export const RANGE_FUNCTION = "FILEN.RANGE"
 // FILEN.INDEXREF(reference, row_num, [column_num], [area_num]): INDEX giving the reference, a single cell's too, at an
 // end of a range.
 export const INDEX_REFERENCE_FUNCTION = "FILEN.INDEXREF"
+
+// FILEN.TABLE(mode, formulas, input, values, [input2, values2]): a data table (Excel's TABLE(), a what-if analysis)
+// calculated whole: each of its cells is a formula cell's result with an input cell taking a value of the table's row
+// or column of values. Mode 0: values down a column, a formula per column; 1: values across a row, a formula per row;
+// 2: one formula, `input` taking the row of values and `input2` the column.
+export const TABLE_FUNCTION = "FILEN.TABLE"

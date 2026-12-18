@@ -1,4 +1,4 @@
-export { NumberingCounters, type CounterSnapshot, type ListMarker } from "./counter"
+export { NumberingCounters, sameCounts, type CounterSnapshot, type ListMarker } from "./counter"
 export { englishCardinal, englishOrdinal, formatNumber } from "./formats"
 export {
 	MAX_LEVEL,

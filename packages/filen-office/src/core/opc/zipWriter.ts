@@ -9,6 +9,7 @@ import type { ByteChunks, PartBytes } from "./pieces"
 import {
 	CENTRAL_SIGNATURE,
 	EOCD_SIGNATURE,
+	FLAG_DESCRIPTOR,
 	FLAG_UTF8,
 	LOCAL_SIGNATURE,
 	METHOD_DEFLATE,
@@ -26,9 +27,12 @@ import {
 
 // One output entry: either an original entry copied as stored (local header, compressed data and data
 // descriptor byte for byte, nothing re-deflated), or new content. A replaced part passes the entry it
-// replaces as `template`, keeping its timestamps, attributes and extra fields.
+// replaces as `template`, keeping its timestamps, attributes and extra fields. A copy given another `name`
+// takes a fresh local header under it (the entry's method, CRC, sizes and timestamps, no descriptor or extra
+// fields) before its compressed data, still never inflated. A renamed copy is not checksummed while read and
+// is left out of WriteZipReport.copies, so nothing checks it for transfer damage.
 export type ZipPlanItem =
-	| { readonly kind: "copy"; readonly entry: ZipEntry }
+	| { readonly kind: "copy"; readonly entry: ZipEntry; readonly name?: string }
 	| {
 			readonly kind: "data"
 			readonly name: string
@@ -94,7 +98,8 @@ export interface WriteZipReport {
 	readonly crcs: ReadonlyMap<string, number>
 	// Entry name -> CRC-32 and length of each copied entry's raw bytes (local header to the end of its data,
 	// descriptor included) as the source checksummed them (ByteSource.readChecked; none without it): the copy
-	// can be checked against them without reading the original again.
+	// can be checked against them without reading the original again. Copies given another name are not in it
+	// (their local header is new, so no source span matches it) and go unverified.
 	readonly copies: ReadonlyMap<string, { readonly crc: number; readonly length: number }>
 }
 
@@ -262,6 +267,33 @@ function centralBytes(record: CentralRecord, forceZip64: boolean): Uint8Array {
 	out.set(record.comment, offset)
 
 	return out
+}
+
+// A copied entry's record under another name: its method, CRC, sizes, timestamps and attributes, sizes stated up
+// front (no data descriptor), and no extra fields (an Info-ZIP Unicode Path field would still name the old entry); a
+// new entry after the originals.
+function renamedRecord(entry: ZipEntry, name: string, localHeaderOffset: number): CentralRecord {
+	const nameBytes = encodeUtf8(name)
+
+	return {
+		versionMadeBy: entry.versionMadeBy,
+		versionNeeded: entry.versionNeeded,
+		flags: (entry.flags & ~FLAG_DESCRIPTOR & ~FLAG_UTF8) | (isAscii(nameBytes) ? 0 : FLAG_UTF8),
+		method: entry.method,
+		modTime: entry.modTime,
+		modDate: entry.modDate,
+		crc32: entry.crc32,
+		compressedSize: entry.compressedSize,
+		uncompressedSize: entry.uncompressedSize,
+		localHeaderOffset,
+		internalAttributes: entry.internalAttributes,
+		externalAttributes: entry.externalAttributes,
+		nameBytes,
+		extra: new Uint8Array(0),
+		comment: new Uint8Array(0),
+		zip64Fields: 0,
+		order: Number.MAX_SAFE_INTEGER
+	}
 }
 
 function localBytes(record: CentralRecord, forceZip64: boolean): Uint8Array {
@@ -688,7 +720,7 @@ export async function writeZip(
 	const streamed = !Array.isArray(plan.items)
 
 	for await (const item of plan.items) {
-		const name = item.kind === "copy" ? item.entry.name : item.name
+		const name = item.kind === "copy" ? (item.name ?? item.entry.name) : item.name
 
 		if (names.has(name)) throw new ZipError("duplicateName", `Duplicate entry ${name} in the plan`)
 
@@ -701,17 +733,24 @@ export async function writeZip(
 
 			const entry = item.entry
 			const layout = archive !== null ? await archive.layout(entry) : await readEntryLayout(source, entry)
-			const end = layout.dataOffset + entry.compressedSize + layout.descriptorLength
+			const renamed = name !== entry.name ? renamedRecord(entry, name, localHeaderOffset) : undefined
+			// A renamed copy: its new local header, then the compressed data alone (the header states the sizes).
+			const start = renamed === undefined ? entry.localHeaderOffset : layout.dataOffset
+			const end = layout.dataOffset + entry.compressedSize + (renamed === undefined ? layout.descriptorLength : 0)
+
+			if (renamed !== undefined) await out.write(localBytes(renamed, forceZip64))
 
 			// With a source that checksums where its bytes live, the CRC of what it sent: the copy is checked
-			// against it in the written file (what arrived damaged is caught there).
+			// against it in the written file (what arrived damaged is caught there). A renamed copy is not
+			// reported, so its bytes are not checksummed.
+			const checked = renamed === undefined && source.readChecked !== undefined
 			let raw = 0
 
-			for (let offset = entry.localHeaderOffset; offset < end; offset += copyChunkSize) {
+			for (let offset = start; offset < end; offset += copyChunkSize) {
 				const length = Math.min(copyChunkSize, end - offset)
 
 				// A short read would shift every later byte: the package must fail, never be written.
-				if (source.readChecked !== undefined) {
+				if (checked && source.readChecked !== undefined) {
 					const read = await source.readChecked(offset, length, raw)
 
 					if (read.bytes.length !== length) throw shortCopy(entry.name, read.bytes.length, length)
@@ -727,7 +766,13 @@ export async function writeZip(
 				}
 			}
 
-			if (source.readChecked !== undefined) copies.set(entry.name, { crc: raw, length: end - entry.localHeaderOffset })
+			if (renamed !== undefined) {
+				records.push(renamed)
+
+				continue
+			}
+
+			if (checked) copies.set(entry.name, { crc: raw, length: end - entry.localHeaderOffset })
 			records.push({ ...entry, localHeaderOffset, order: entry.index })
 
 			continue

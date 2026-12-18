@@ -77,14 +77,18 @@ export interface DocxPdfExportReport {
 	readonly refused: readonly (readonly [DocxPdfRefusal, number])[]
 }
 
+// media: a snapshot's picture the worker asked for (request: its "media" message's), null when there is none.
 export type DocxPdfToWorker =
 	| { readonly type: "export"; readonly id: number; readonly input: DocxPdfInput; readonly options: DocxPdfExportOptions }
 	| { readonly type: "cancel"; readonly id: number }
+	| { readonly type: "media"; readonly id: number; readonly request: number; readonly bytes: Uint8Array | null }
 
 export type DocxPdfFromWorker =
 	| { readonly type: "progress"; readonly id: number; readonly phase: "layout" | "pages"; readonly done: number; readonly total: number }
 	| { readonly type: "done"; readonly id: number; readonly blob: DocxPdfBlob; readonly report: DocxPdfExportReport }
 	| { readonly type: "error"; readonly id: number; readonly reason: DocxPdfErrorReason; readonly message: string }
+	// A snapshot's picture the painter reaches (DocxPdfDocument.readMedia, which stays on the page's side).
+	| { readonly type: "media"; readonly id: number; readonly request: number; readonly part: string }
 
 export function reportOf(report: DocxPdfReport): DocxPdfExportReport {
 	return { missing: [...report.missing], refused: [...report.refused] }
@@ -99,6 +103,8 @@ export function isDocxPdfRequest(data: unknown): data is DocxPdfToWorker {
 
 	if (message === undefined || typeof message["id"] !== "number") return false
 	if (message["type"] === "cancel") return true
+	if (message["type"] === "media")
+		return typeof message["request"] === "number" && (message["bytes"] === null || message["bytes"] instanceof Uint8Array)
 	if (message["type"] !== "export") return false
 
 	const input = record(message["input"])
@@ -124,6 +130,8 @@ function isFromWorker(data: unknown): data is DocxPdfFromWorker {
 			return isBlob(message["blob"]) && record(message["report"]) !== undefined
 		case "error":
 			return typeof message["reason"] === "string" && typeof message["message"] === "string"
+		case "media":
+			return typeof message["request"] === "number" && typeof message["part"] === "string"
 		default:
 			return false
 	}
@@ -146,6 +154,12 @@ export interface DocxPdfExportRequest {
 export interface DocxPdfResultData {
 	readonly blob: DocxPdfBlob
 	readonly report: DocxPdfExportReport
+}
+
+function withoutReader(document: DocxPdfDocument): DocxPdfDocument {
+	const { readMedia, ...plain } = document
+
+	return readMedia === undefined ? document : plain
 }
 
 // Runs one export in a fresh worker from `factory`; the worker ends with the export (done, failed or aborted).
@@ -172,6 +186,31 @@ export function exportDocxPdfInWorker(factory: () => DocxWorkerLike, request: Do
 			reject(new DocxPdfExportError("aborted", "The PDF export was aborted"))
 		}
 
+		// The snapshot's pictures are read here as the worker asks for them; the reader stays here.
+		const readMedia = request.input.kind === "snapshot" ? request.input.document.readMedia : undefined
+		const sendMedia = async (asked: number, part: string): Promise<void> => {
+			let bytes: Uint8Array | null
+
+			try {
+				// A copy of its own to transfer: what the reader gives may be a view of a buffer the document keeps.
+				bytes = (await readMedia?.(part))?.slice() ?? null
+			} catch (error) {
+				if (settled) return
+
+				finish()
+				reject(new DocxPdfExportError("failed", error instanceof Error ? error.message : String(error)))
+
+				return
+			}
+
+			if (settled) return
+
+			worker.post(
+				{ type: "media", id, request: asked, bytes } satisfies DocxPdfToWorker,
+				bytes === null || !(bytes.buffer instanceof ArrayBuffer) ? [] : [bytes.buffer]
+			)
+		}
+
 		signal?.addEventListener("abort", onAbort, { once: true })
 		worker.listen(
 			data => {
@@ -179,6 +218,8 @@ export function exportDocxPdfInWorker(factory: () => DocxWorkerLike, request: Do
 
 				if (data.type === "progress") {
 					request.onProgress?.({ phase: data.phase, done: data.done, total: data.total })
+				} else if (data.type === "media") {
+					void sendMedia(data.request, data.part)
 				} else if (data.type === "done") {
 					finish()
 					resolve({ blob: data.blob, report: data.report })
@@ -195,7 +236,10 @@ export function exportDocxPdfInWorker(factory: () => DocxWorkerLike, request: Do
 			}
 		)
 
-		const input = request.input
+		const input: DocxPdfInput =
+			request.input.kind === "snapshot" && readMedia !== undefined
+				? { kind: "snapshot", document: withoutReader(request.input.document) }
+				: request.input
 		const transfer =
 			input.kind === "snapshot"
 				? snapshotTransfer(input.document)

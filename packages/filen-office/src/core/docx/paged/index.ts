@@ -33,6 +33,7 @@ export {
 } from "../review/comments"
 export {
 	PagedEditor,
+	RESIDENT_MARGIN,
 	type DocxFormatPainter,
 	type EditedStory,
 	type PagedEditorEvent,

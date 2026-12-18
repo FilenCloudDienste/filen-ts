@@ -1,4 +1,3 @@
-import { spliceAll } from "../../arrays"
 import type { LineSpacingRule } from "../../fonts/index"
 import {
 	Exclusions,
@@ -14,14 +13,14 @@ import {
 import type { DocxModel, Section } from "../model/document"
 import { Item, RevisionView } from "../model/kinds"
 import type { StoryPart } from "../model/part"
-import { NumberingCounters, type CounterSnapshot, type ListMarker } from "../numbering/counter"
+import { NumberingCounters, sameCounts, type CounterSnapshot, type ListMarker } from "../numbering/counter"
 import { PropsStore } from "../props/store"
 import type { ResolvedSectionProps } from "../props/types"
 import type { Numbering } from "../numbering/numbering"
 import { headingLevel, type DocxStyles } from "../styles/styles"
 import { resolveSection, type PropertyResolver } from "../styles/resolve"
 import { chapterSeparator, pageNumberText, type PageValues, type StoryContext } from "./content"
-import { REF_SPAN, refItem, refPart, type LayoutEdits } from "./edits"
+import { REF_SPAN, ref, refItem, refPart, type LayoutEdits } from "./edits"
 import type { FieldCodes } from "./fields"
 import {
 	Area,
@@ -50,6 +49,8 @@ import {
 	SourceInt,
 	sectionBreakFlags
 } from "./output"
+import { entriesAhead } from "./entriesAhead"
+import { CountsRebase, SectionPageCounts, type PageCounts } from "./sectionCounts"
 import { DecorationTable, RunStyles, borderWidth, type DecorationValue, type FontSource, type RunStyleInfo } from "./styles"
 import { laidRows, sameNumbers, tableGrid, type TableSnapshot } from "./table"
 import { EPSILON, points, twips } from "./units"
@@ -434,9 +435,115 @@ export class DocumentLayout {
 		return run
 	}
 
-	// Bytes of all pages' display lists.
+	// Bytes of the pages' display lists held (an evicted page holds its sources alone).
 	get byteLength(): number {
 		return this.pages.reduce((sum, page) => sum + page.byteLength, 0)
+	}
+
+	// Lays pages [first, last] out again apart from the run, as they are laid out now (set by layoutDocument):
+	// undefined when they cannot be (the run has not laid them out).
+	private relayer: ((first: number, last: number) => ReadonlyMap<number, PageDisplayList> | undefined) | undefined = undefined
+
+	attachRelayer(relayer: (first: number, last: number) => ReadonlyMap<number, PageDisplayList> | undefined): void {
+		this.relayer = relayer
+	}
+
+	// Drops what page `index` shows, keeping a stand-in (PageDisplayList.evicted) that restore() or peek() lay out
+	// again; call between layout runs' steps. The stand-in, or undefined when nothing was dropped (no such page, or
+	// none to drop).
+	evict(index: number): PageDisplayList | undefined {
+		const page = this.pages[index]
+
+		if (page === undefined || !page.resident || this.relayer === undefined) return undefined
+
+		const stub = page.evicted()
+
+		this.pages[index] = stub
+
+		return stub
+	}
+
+	// Lays the evicted pages among [first, last] out again and keeps them; the pages restored. Pages a run under way
+	// has not reached stay evicted (it lays them out).
+	restore(first: number, last: number): number[] {
+		const laid = this.peekRange(first, last)
+		const restored: number[] = []
+
+		for (const [index, page] of laid) {
+			if (page.resident && this.pages[index]?.resident === false) {
+				this.pages[index] = page
+				restored.push(index)
+			}
+		}
+
+		return restored
+	}
+
+	// Page `index` with what it shows: an evicted page laid out again for the caller alone (it stays evicted).
+	peek(index: number): PageDisplayList | undefined {
+		const page = this.pages[index]
+
+		if (page === undefined || page.resident) return page
+
+		return this.peekRange(index, index).get(index) ?? page
+	}
+
+	// The evicted pages among [first, last] laid out again for the caller alone (one run from the first of them to the
+	// last), by index; those a run under way has not reached are left out.
+	peekRange(first: number, last: number): Map<number, PageDisplayList> {
+		const out = new Map<number, PageDisplayList>()
+		const to = Math.min(last, this.pages.length - 1)
+		let low = -1
+		let high = -1
+
+		for (let index = Math.max(0, first); index <= to; index++) {
+			if (this.pages[index]?.resident !== false) continue
+			if (low < 0) low = index
+
+			high = index
+		}
+
+		const laid = low < 0 ? undefined : this.relayer?.(low, high)
+
+		if (laid === undefined) return out
+
+		for (let index = low; index <= high; index++) {
+			const page = laid.get(index)
+			const stub = this.pages[index]
+
+			if (page !== undefined && stub?.resident === false) out.set(index, page.restoring(stub))
+		}
+
+		return out
+	}
+
+	// Every page from `from` on with what it shows, evicted ones laid out again a few at a time for the caller alone.
+	*shownPages(from = 0): Generator<PageDisplayList> {
+		for (let index = Math.max(0, from); index < this.pages.length;) {
+			const page = this.pages[index]
+
+			if (page === undefined || page.resident) {
+				if (page !== undefined) yield page
+
+				index++
+
+				continue
+			}
+
+			let last = index
+
+			while (last + 1 < this.pages.length && last - index < PEEK_BATCH - 1 && this.pages[last + 1]?.resident === false) last++
+
+			const laid = this.peekRange(index, last)
+
+			for (let at = index; at <= last; at++) {
+				const shown = laid.get(at) ?? this.pages[at]
+
+				if (shown !== undefined) yield shown
+			}
+
+			index = last + 1
+		}
 	}
 
 	private sentStyles = 0
@@ -467,6 +574,15 @@ export class DocumentLayout {
 }
 
 // The paginator's state where a page opens: layout can restart there.
+// A section's part of the open page (a continuous break starts another on it): from its first line in the
+// page's text, with its properties and columns.
+interface PageSectionRun {
+	readonly line: number
+	readonly section: number
+	readonly props: ResolvedSectionProps
+	readonly geometry: PageGeometry
+}
+
 interface PageSnapshot {
 	readonly sectionIndex: number
 	readonly flow: FlowSnapshot
@@ -478,12 +594,13 @@ interface PageSnapshot {
 	readonly lineSection: number
 	readonly endnotesDone: number
 	readonly globalLine: number
-	readonly sectionPageCounts: readonly number[]
+	readonly sectionPageCounts: PageCounts
 	readonly counters: CounterSnapshot | undefined
 	readonly notes: NoteNumberingSnapshot
 	readonly carried: readonly PlacedNote[]
-	// Endnotes referenced and not placed yet.
+	// Endnotes referenced and not placed yet, and the marks their references showed (their text shows them too).
 	readonly endnotes: readonly number[]
+	readonly endnoteMarks: readonly (string | undefined)[]
 	readonly renderedBreaks: number
 	// List markers counted before the page opened for paragraphs laid out from it on (built ahead).
 	readonly markers: readonly (readonly [number, ListMarker | null])[]
@@ -645,7 +762,7 @@ class Paginator {
 	private readonly area = new Area()
 	// By page index.
 	private records: (PageRecord | undefined)[] = []
-	private readonly sectionPageCounts: number[] = []
+	private readonly sectionPageCounts = new SectionPageCounts()
 	private readonly sectionEstimates: number[] = []
 	// Per page, the values page count fields in its body, notes or text boxes showed (undefined: none).
 	private readonly bodyTotals: (PageValues | undefined)[] = []
@@ -695,6 +812,8 @@ class Paginator {
 	private pageSection = 0
 	// The properties of the section the open page belongs to.
 	private pageProps: ResolvedSectionProps = resolveSection({})
+	// The sections on the open page in order, the one it opened in first: line numbering is per section.
+	private readonly pageSections: PageSectionRun[] = []
 	private anchor: PageAnchor = { section: 0, story: -1, block: -1, part: -1, index: -1, row: -1, offset: 0 }
 	// The section line numbers were last counted in.
 	private lineSection = -1
@@ -711,7 +830,8 @@ class Paginator {
 		this.engine.clock = clock
 	}
 
-	constructor(engine: Engine, layout: DocumentLayout, estimate: number | undefined, maxPages: number) {
+	// `live`: the paginator whose pages this one lays out again apart (see relayFrom); its estimates are taken.
+	constructor(engine: Engine, layout: DocumentLayout, estimate: number | undefined, maxPages: number, live?: Paginator) {
 		this.engine = engine
 		this.layout = layout
 		this.model = engine.model
@@ -730,11 +850,59 @@ class Paginator {
 				? undefined
 				: { part: body, story: story.index, counters: this.counters(), noteMark: "", breaksAsLines: false, recount: false }
 
+		if (live !== undefined) {
+			for (const count of live.sectionEstimates) this.sectionEstimates.push(count)
+
+			this.estimate = live.estimate
+
+			return
+		}
+
 		const counts = this.renderedBreakCounts()
 
 		for (const count of counts) this.sectionEstimates.push(count + 1)
 
 		this.estimate = estimate ?? Math.max(1, counts.reduce((sum, count) => sum + count, 0) + 1)
+	}
+
+	// Page count values pages open with by index, where they are not the estimates (see relayFrom).
+	private totalsAt: ((index: number) => PageValues | undefined) | undefined = undefined
+
+	// Lays pages [first, last] of `live` out again, this paginator (a fresh one, on an engine and layout of its own)
+	// restarting where `live` can restart for them and showing the page values `live` gave them; `live` is left
+	// as it is. The pages by index, or undefined when `live` has not laid them out.
+	relayFrom(live: Paginator, first: number, last: number): Map<number, PageDisplayList> | undefined {
+		if (first < 0 || last < first || last >= live.progress || live.inPlace !== undefined) return undefined
+
+		// Inside a table too: the snapshots there are the state the table's pages were laid out from.
+		const start = live.restartPage(first, true)
+		const snapshot = live.snapshots[start]
+		const pages = this.layout.pages
+
+		this.totalsAt = index => live.bodyTotals[index] ?? live.records[index]?.values
+
+		if (start > 0 && snapshot !== undefined) this.snapshots[start] = snapshot
+
+		this.restartAt(start)
+
+		while (!this.finished && pages.length <= last) this.step()
+
+		const out = new Map<number, PageDisplayList>()
+
+		for (let index = first; index <= last && index < pages.length; index++) {
+			const own = this.records[index]
+			const shown = live.records[index]
+
+			// Page count fields in the header or footer show the values `live` brought them up to since.
+			if (own !== undefined && shown !== undefined && !sameValues(own.values, shown.values, 0))
+				this.redoHeaderFooter(own, shown.values)
+
+			const page = pages[index]
+
+			if (page !== undefined) out.set(index, page)
+		}
+
+		return out
 	}
 
 	// Word's recorded page breaks in each section of the body as edited.
@@ -922,11 +1090,12 @@ class Paginator {
 
 		// What did not change since the page before is shared with its snapshot (most pages of a long table).
 		const previous = index > 0 ? this.snapshots[index - 1] : undefined
-		const counts = this.sectionPageCounts
 		const counters = this.bodyStory?.counters?.snapshot()
 		const endnotes = this.engine.endnotes
-		const markers = this.markersAhead(flow)
-		const assigned = this.engine.notes.assignedWhere((part, item) => this.ahead(flow, part, item, true))
+		const sameEndnotes = previous !== undefined && sameList(previous.endnotes, endnotes)
+		const marks = this.engine.notes.marks
+		const markers = this.entriesAhead(flow, this.engine.markers, 1)
+		const assigned = this.entriesAhead(flow, this.engine.notes.numbers, 2)
 		const notes = this.engine.notes.snapshot()
 
 		this.put(this.snapshots, this.inPlace?.snapshots, index, {
@@ -940,12 +1109,13 @@ class Paginator {
 			lineSection: this.lineSection,
 			endnotesDone: this.endnotesDone,
 			globalLine: this.globalLine,
-			sectionPageCounts:
-				previous !== undefined && sameList(previous.sectionPageCounts, counts) ? previous.sectionPageCounts : counts.slice(),
-			counters: previous !== undefined && sameCounters(previous.counters, counters) ? previous.counters : counters,
+			sectionPageCounts: this.sectionPageCounts.snapshot(),
+			// Shared with the previous page's as far as nothing was counted since.
+			counters,
 			notes: previous !== undefined && sameNotes(previous.notes, notes) ? previous.notes : notes,
 			carried: this.footnotes.carried ? this.footnotes.carriedNotes : NO_NOTES,
-			endnotes: previous !== undefined && sameList(previous.endnotes, endnotes) ? previous.endnotes : endnotes.slice(),
+			endnotes: sameEndnotes ? previous.endnotes : endnotes.slice(),
+			endnoteMarks: sameEndnotes ? previous.endnoteMarks : endnotes.map(story => marks.get(story)),
 			renderedBreaks: this.breakCount,
 			markers: markers.length === 0 ? NO_ENTRIES : markers,
 			assigned: assigned.length === 0 ? NO_ENTRIES : assigned,
@@ -1040,7 +1210,7 @@ class Paginator {
 		this.endnotesDone = snapshot.endnotesDone
 		this.globalLine = snapshot.globalLine
 		this.chapters = snapshot.chapters
-		spliceAll(this.sectionPageCounts, 0, this.sectionPageCounts.length, snapshot.sectionPageCounts)
+		this.sectionPageCounts.assign(snapshot.sectionPageCounts)
 
 		// Taken before the document had lists (planned ones came since): nothing counted yet.
 		if (snapshot.counters !== undefined) story.counters?.restore(snapshot.counters)
@@ -1053,6 +1223,13 @@ class Paginator {
 		for (const note of snapshot.carried) if (note.mark !== undefined) this.engine.notes.marks.set(note.story, note.mark)
 
 		this.engine.setEndnotes(snapshot.endnotes)
+
+		snapshot.endnotes.forEach((story, k) => {
+			const mark = snapshot.endnoteMarks[k]
+
+			if (mark !== undefined) this.engine.notes.marks.set(story, mark)
+		})
+
 		this.forgetMarkers()
 
 		for (const [key, marker] of snapshot.markers) this.engine.markers.set(key, marker)
@@ -1081,7 +1258,7 @@ class Paginator {
 		this.endnotesDone = -1
 		this.globalLine = 0
 		this.chapters = NO_CHAPTERS
-		this.sectionPageCounts.length = 0
+		this.sectionPageCounts.clear()
 		this.bodyStory?.counters?.reset()
 		this.engine.notes.restore(this.initialNotes)
 		this.engine.notes.forgetAssigned(this.isBodyPart, [])
@@ -1144,17 +1321,25 @@ class Paginator {
 		return false
 	}
 
-	// List markers counted for blocks the page that opens lays out again (built ahead before it opened).
-	private markersAhead(flow: BlockFlow): [number, ListMarker | null][] {
-		const out: [number, ListMarker | null][] = []
+	// Entries of `entries` (list markers, `per` 1, or note numbers, `per` 2) counted for body blocks the page that
+	// opens lays out again (built ahead before it opened).
+	private entriesAhead<T>(flow: BlockFlow, entries: ReadonlyMap<number, T>, per: number): [number, T][] {
+		if (entries.size === 0) return []
 
-		for (const [key, marker] of this.engine.markers) {
-			const part = Math.floor(key / REF_SPAN)
+		const edits = this.engine.edits
 
-			if (this.isBodyPart(part) && this.ahead(flow, part, key - part * REF_SPAN, true)) out.push([key, marker])
-		}
-
-		return out
+		return entriesAhead(flow, entries, per, {
+			ahead: (part, item) => this.ahead(flow, part, item, true),
+			bodyPart: part => this.isBodyPart(part),
+			// A block is keyed as its own while no edited block stands for it or for an item of it (see ahead()).
+			ownKeys:
+				edits === undefined || (edits.memoKey === undefined && edits.sourceBlock === undefined)
+					? undefined
+					: (part, block, end) =>
+							edits.sourcesWithin !== undefined &&
+							this.engine.memoKey(part, block) === ref(part, block) &&
+							!edits.sourcesWithin(part, block, end)
+		})
 	}
 
 	// List markers the body flow counted are counted again (layout restarts at a page).
@@ -1234,6 +1419,7 @@ class Paginator {
 			this.startSection(index)
 			this.balanceStart = undefined
 			this.geometry = pageGeometry(next, this.pageCompat(), this.frame.odd)
+			this.sectionOnPage(this.geometry)
 			this.pageParity ||= mirrored(next, this.pageCompat())
 			this.engine.gridPitch = this.geometry.gridPitch
 			this.sectionTop = this.contentBottom
@@ -1254,6 +1440,7 @@ class Paginator {
 			this.column + 1 < this.geometry.columnX.length
 		) {
 			this.startSection(index)
+			this.sectionOnPage(this.geometry)
 
 			return this.nextColumn(AreaStart.BREAK)
 		}
@@ -1586,12 +1773,14 @@ class Paginator {
 		this.footer.reset()
 		this.exclusions.clear()
 		this.engine.notes.startPage()
+		const totals = this.totalsAt?.(this.progress)
+
 		this.values = {
 			page: number,
 			pageFormat: section.pageNumbering.format,
 			chapter: this.chapterOf(section),
-			numPages: this.estimate,
-			sectionPages: this.sectionEstimates[this.sectionIndex] ?? 1
+			numPages: totals?.numPages ?? this.estimate,
+			sectionPages: totals?.sectionPages ?? this.sectionEstimates[this.sectionIndex] ?? 1
 		}
 		this.frame = {
 			width: geometry.width,
@@ -1604,9 +1793,8 @@ class Paginator {
 		}
 		this.pageSection = this.sectionIndex
 		this.pageProps = section
-
-		// Their font is asked for before the page's text: it is loaded before the page is done.
-		if (shownLineNumbers(section.lineNumbering) !== undefined) this.lineNumberStyle()
+		this.pageSections.length = 0
+		this.sectionOnPage(geometry)
 
 		this.anchor = this.anchorHere()
 
@@ -1738,7 +1926,7 @@ class Paginator {
 		page.stackObjects(this.zOrderOf)
 		this.put(layout.pages, inPlace?.pages, index, new PageDisplayList(page, info))
 		this.put(layout.anchors, inPlace?.anchors, index, this.anchor)
-		this.sectionPageCounts[this.pageSection] = (this.sectionPageCounts[this.pageSection] ?? 0) + 1
+		this.sectionPageCounts.add(this.pageSection)
 		layout.notify(index, index + 1, false)
 		this.trimMemos()
 
@@ -2010,29 +2198,70 @@ class Paginator {
 		return engine.styles.style(engine.resolver.run(engine.resolver.paragraph({}), LINE_NUMBER_RUN), "ascii")
 	}
 
+	// A section starts on the open page (or the page opens in it). Its line numbers' font is asked for before
+	// its text: it is loaded before the page is done.
+	private sectionOnPage(geometry: PageGeometry): void {
+		const props = this.section
+
+		this.pageSections.push({ line: this.page.text.lineCount, section: this.sectionIndex, props, geometry })
+
+		if (shownLineNumbers(props.lineNumbering) !== undefined) this.lineNumberStyle()
+	}
+
+	// Each section's lines numbered with its own w:lnNumType (ECMA-376 §17.6.8), restarting where the section
+	// starts, mid-page after a continuous break too.
 	private lineNumbers(page: PageOutput): void {
-		const numbering = shownLineNumbers(this.pageProps.lineNumbering)
-		const geometry = this.geometry
+		if (this.body === undefined) return
 
-		if (numbering === undefined || geometry === undefined || this.body === undefined) return
+		const runs = this.pageSections
+		const lines = page.text.lineCount
+		// Lines numbered on this page so far: where w:restart newPage (the default) counts from.
+		let onPage = 0
 
+		for (let run = 0; run < runs.length; run++) {
+			const current = runs[run]
+
+			if (current === undefined) continue
+
+			const numbering = shownLineNumbers(current.props.lineNumbering)
+
+			// Lines of a section without numbering are not counted: continuous numbering resumes after them.
+			if (numbering === undefined) continue
+
+			const restart = numbering.restart
+			const before =
+				restart === "continuous" || (restart === "newSection" && this.lineSection === current.section)
+					? this.bodyLines
+					: restart === "newSection"
+						? 0
+						: onPage
+
+			this.lineSection = current.section
+			this.bodyLines = this.numberLines(page, current, numbering, runs[run + 1]?.line ?? lines, before)
+			onPage += this.bodyLines - before
+		}
+	}
+
+	// Numbers the run's body lines (up to line `to` of the page's text) after the `before` counted earlier; the count.
+	private numberLines(
+		page: PageOutput,
+		run: PageSectionRun,
+		numbering: NonNullable<ResolvedSectionProps["lineNumbering"]>,
+		to: number,
+		before: number
+	): number {
+		const geometry = run.geometry
 		const countBy = Math.max(1, numbering.countBy ?? 1)
 		const distance = numbering.distance === undefined ? 18 : twips(numbering.distance)
 		const text = page.text
 		const engine = this.engine
 		const style = this.lineNumberStyle()
-		const rtl = this.pageProps.bidi
+		const rtl = run.props.bidi
 		// Word numbers from w:start + 1 (MS-OI29500 2.1.215: the value is how many numbers to skip).
 		const start = (numbering.start ?? 0) + 1
-		let n =
-			numbering.restart === "continuous" || (numbering.restart === "newSection" && this.lineSection === this.pageSection)
-				? this.bodyLines
-				: 0
+		let n = before
 
-		this.lineSection = this.pageSection
-		const lines = text.lineCount
-
-		for (let line = 0; line < lines; line++) {
+		for (let line = run.line; line < to; line++) {
 			const source = text.lineInts[line * LINE_INTS + LineInt.SOURCE] ?? 0
 
 			if (
@@ -2062,7 +2291,7 @@ class Paginator {
 			text.addFragment(x, width, 0, 0, 0, label.length, style, 0, 0)
 		}
 
-		this.bodyLines = n
+		return n
 	}
 
 	private renderedBreaks(page: PageOutput, index: number): void {
@@ -2114,7 +2343,7 @@ class Paginator {
 
 			const section = this.layout.pages[index]?.section ?? 0
 
-			if (values.numPages !== total || values.sectionPages !== (this.sectionPageCounts[section] ?? 1)) return index
+			if (values.numPages !== total || values.sectionPages !== (this.sectionPageCounts.at(section) ?? 1)) return index
 		}
 
 		return -1
@@ -2149,7 +2378,7 @@ class Paginator {
 
 		// Sections an edit added have counts too.
 		for (let section = 0; section < this.sectionPageCounts.length; section++) {
-			const count = this.sectionPageCounts[section]
+			const count = this.sectionPageCounts.at(section)
 
 			if (count !== undefined) this.sectionEstimates[section] = count
 		}
@@ -2160,7 +2389,7 @@ class Paginator {
 		if (this.estimate !== this.layout.pages.length) return false
 
 		for (let section = 0; section < this.sectionPageCounts.length; section++)
-			if ((this.sectionPageCounts[section] ?? 1) !== (this.sectionEstimates[section] ?? 1)) return false
+			if ((this.sectionPageCounts.at(section) ?? 1) !== (this.sectionEstimates[section] ?? 1)) return false
 
 		return true
 	}
@@ -2178,7 +2407,7 @@ class Paginator {
 		for (const entry of this.records) {
 			if (entry === undefined || !entry.totals) continue
 
-			const sectionPages = this.sectionPageCounts[entry.info.section] ?? 1
+			const sectionPages = this.sectionPageCounts.at(entry.info.section) ?? 1
 
 			if (entry.values.numPages === total && entry.values.sectionPages === sectionPages) continue
 
@@ -2192,7 +2421,10 @@ class Paginator {
 	// Lays page `entry.index` out again with its current page values (number and counts): its header and
 	// footer, the body kept. "numbers" when the body shows page values that changed too, "moved" when the
 	// header or footer changed height (the body's area moved): the page needs layout.
-	redoHeaderFooter(entry: PageRecord): RefreshResult {
+	// `totals`: the page counts to show (the layout's by default).
+	// An evicted page keeps no body to append to: its header and footer are laid out to see whether they moved the
+	// body, and the values are recorded for when it is laid out again.
+	redoHeaderFooter(entry: PageRecord, totals?: Pick<PageValues, "numPages" | "sectionPages">): RefreshResult {
 		const layout = this.layout
 		const list = layout.pages[entry.index]
 
@@ -2201,8 +2433,8 @@ class Paginator {
 		const values: PageValues = {
 			...entry.values,
 			page: list.number,
-			numPages: layout.pages.length,
-			sectionPages: this.sectionPageCounts[entry.info.section] ?? 1
+			numPages: totals?.numPages ?? layout.pages.length,
+			sectionPages: totals?.sectionPages ?? this.sectionPageCounts.at(entry.info.section) ?? 1
 		}
 		const body = this.bodyTotals[entry.index]
 
@@ -2235,6 +2467,15 @@ class Paginator {
 			this.headerFooterWraps.key() !== entry.wraps
 		)
 			return "moved"
+
+		// An evicted page takes a new token (what it shows when laid out again differs); it is announced as any other.
+		if (!list.resident) {
+			layout.pages[entry.index] = list.relaid()
+			layout.dirty.add(entry.index)
+			this.records[entry.index] = { ...entry, values, info, headerBottom, footerTop }
+
+			return "done"
+		}
 
 		page.append(list, 0, 0, -Infinity, Infinity, null, entry.body)
 		page.append(this.header, 0, 0)
@@ -2463,7 +2704,7 @@ class Paginator {
 				renderedBreaks: inPlace.breaks,
 				stale: within(layout.stale, page, progress),
 				redone: within(layout.dirty, page, progress),
-				sectionPageCounts: this.sectionPageCounts.slice(),
+				sectionPageCounts: this.sectionPageCounts.toArray(),
 				globalLine: this.globalLine,
 				dirty,
 				dirtyIndices: new Map(),
@@ -2711,13 +2952,16 @@ class Paginator {
 		const kept = <T>(tail: Tail<T>, k: number): T | undefined => (inPlace === undefined ? tail.at(old + k) : tail.live[index + k])
 		let countsMoved = false
 
-		for (let s = 0; s <= section && !countsMoved; s++) countsMoved = snapshot.sectionPageCounts[s] !== oldSnapshot.sectionPageCounts[s]
+		for (let s = 0; s <= section && !countsMoved; s++)
+			countsMoved = snapshot.sectionPageCounts.at(s) !== oldSnapshot.sectionPageCounts.at(s)
 
 		if (inPlace !== undefined && !stale && lineShift === 0 && blockShift === 0 && breakShift === 0 && !countsMoved) {
 			// Every kept entry is as it was, where it was: only the pages still to refresh or deliver are marked.
 			for (const page of resync.redone) if (page >= old) layout.dirty.add(page)
 			for (const page of resync.stale) if (page >= old) layout.stale.add(page)
 		} else {
+			const rebase = new CountsRebase(snapshot.sectionPageCounts, section)
+
 			for (let k = 0; k < count; k++) {
 				const page = kept(resync.pages, k)
 				const at = index + k
@@ -2746,7 +2990,18 @@ class Paginator {
 				this.snapshots[at] =
 					keptSnapshot === undefined
 						? undefined
-						: rebased(keptSnapshot, section, renumbered, numberShift, lineShift, blockShift, breakShift, snapshot, oldSnapshot)
+						: rebased(
+								keptSnapshot,
+								section,
+								renumbered,
+								numberShift,
+								lineShift,
+								blockShift,
+								breakShift,
+								snapshot,
+								oldSnapshot,
+								rebase
+							)
 				this.bodyTotals[at] = kept(resync.bodyTotals, k)
 				this.records[at] =
 					record === undefined ||
@@ -2790,10 +3045,10 @@ class Paginator {
 
 		// Section page counts: this section's grew by the pages laid out, the later ones are as they were.
 		for (let s = section; s < resync.sectionPageCounts.length; s++) {
-			const before = oldSnapshot.sectionPageCounts[s] ?? 0
-			const now = snapshot.sectionPageCounts[s] ?? 0
+			const before = oldSnapshot.sectionPageCounts.at(s) ?? 0
+			const now = snapshot.sectionPageCounts.at(s) ?? 0
 
-			this.sectionPageCounts[s] = (resync.sectionPageCounts[s] ?? 0) + (s === section ? now - before : 0)
+			this.sectionPageCounts.set(s, (resync.sectionPageCounts[s] ?? 0) + (s === section ? now - before : 0))
 		}
 
 		this.globalLine = resync.globalLine + lineShift
@@ -3058,23 +3313,6 @@ function sameMarker(a: ListMarker | null | undefined, b: ListMarker | null | und
 	return a.numId === b.numId && a.ilvl === b.ilvl && a.value === b.value && a.text === b.text && a.level === b.level
 }
 
-function sameCounters(a: CounterSnapshot | undefined, b: CounterSnapshot | undefined): boolean {
-	if (a === undefined || b === undefined) return a === b
-	if (a.sets.size !== b.sets.size || a.overridesApplied.size !== b.overridesApplied.size) return false
-
-	for (const [id, set] of a.sets) {
-		const other = b.sets.get(id)
-
-		if (other === undefined || set.values.length !== other.values.length) return false
-
-		for (let k = 0; k < set.values.length; k++) if (set.values[k] !== other.values[k] || set.active[k] !== other.active[k]) return false
-	}
-
-	for (const [id, applied] of a.overridesApplied) if (b.overridesApplied.get(id) !== applied) return false
-
-	return true
-}
-
 function sameNotes(a: NoteNumberingSnapshot, b: NoteNumberingSnapshot): boolean {
 	const same = (x: NoteNumberingSnapshot["footnotes"], y: NoteNumberingSnapshot["footnotes"]): boolean =>
 		x.format === y.format && x.start === y.start && x.restart === y.restart && x.position === y.position
@@ -3173,7 +3411,7 @@ function sameState(a: PageSnapshot, b: PageSnapshot): boolean {
 		a.lineSection === b.lineSection &&
 		a.endnotesDone === b.endnotesDone &&
 		sameFlow(a.flow, b.flow, pageShift) &&
-		sameCounters(a.counters, b.counters) &&
+		sameCounts(a.counters, b.counters) &&
 		sameNotes(a.notes, b.notes) &&
 		a.carried.length === b.carried.length &&
 		a.carried.every(
@@ -3202,22 +3440,16 @@ function rebased(
 	blockShift: number,
 	breakShift: number,
 	now: PageSnapshot,
-	then: PageSnapshot
+	then: PageSnapshot,
+	rebase: CountsRebase
 ): PageSnapshot {
 	const keptCounts = kept.sectionPageCounts
-	let counts: number[] | undefined
-
-	for (let s = 0; s < keptCounts.length && s <= section; s++) {
-		const count =
-			s < section
-				? (now.sectionPageCounts[s] ?? 0)
-				: (keptCounts[s] ?? 0) + (now.sectionPageCounts[s] ?? 0) - (then.sectionPageCounts[s] ?? 0)
-
-		if (count === keptCounts[s]) continue
-
-		counts ??= keptCounts.slice()
-		counts[s] = count
-	}
+	// Before the section the counts as laid out now (shared by every kept page), in it the kept page's own moved by
+	// the pages the section gained or lost, after it the kept page's.
+	const counts = rebase.counts(
+		keptCounts,
+		(keptCounts.at(section) ?? 0) + (now.sectionPageCounts.at(section) ?? 0) - (then.sectionPageCounts.at(section) ?? 0)
+	)
 
 	const same = kept.sectionIndex === section
 	const shifted = numberShift !== 0 && kept.sectionIndex < renumbered
@@ -3239,14 +3471,14 @@ function rebased(
 				)
 			: kept.carried
 
-	if (counts === undefined && !shifted && lineShift === 0 && breakShift === 0 && flow === kept.flow) return kept
+	if (counts === keptCounts && !shifted && lineShift === 0 && breakShift === 0 && flow === kept.flow) return kept
 
 	return {
 		...kept,
 		pageNumber: shifted ? kept.pageNumber + numberShift : kept.pageNumber,
 		globalLine: kept.globalLine + lineShift,
 		renderedBreaks: kept.renderedBreaks + breakShift,
-		sectionPageCounts: counts ?? keptCounts,
+		sectionPageCounts: counts,
 		carried,
 		flow
 	}
@@ -3293,6 +3525,8 @@ interface BalanceStart {
 
 // Layouts again for page count fields in the text, at most.
 const MAX_TOTALS_ROUNDS = 3
+// Evicted pages laid out again together when every page is read (shownPages).
+const PEEK_BATCH = 16
 // What laying out the pages in view may take past an edit's budget (a frame, with the budget).
 const THROUGH_MS = 12
 // How often a merge held off by a save looks again.
@@ -3818,8 +4052,21 @@ export function layoutDocument(
 
 		return engine
 	}
-	const paginatorOf = (): Paginator => new Paginator(engineOf(), layout, options.estimatedPages, options.maxPages ?? 100000)
+	const maxPages = options.maxPages ?? 100000
+	const paginatorOf = (): Paginator => new Paginator(engineOf(), layout, options.estimatedPages, maxPages)
 	let paginator = paginatorOf()
+
+	// Evicted pages are laid out again on a paginator and engine of their own (the run's state untouched), into a
+	// layout of their own sharing the tables pages index (styles, decorations, objects).
+	layout.attachRelayer((first, last) =>
+		last >= paginator.progress
+			? undefined
+			: new Paginator(engineOf(), new DocumentLayout(model, table, runStyles, objects), undefined, maxPages, paginator).relayFrom(
+					paginator,
+					first,
+					last
+				)
+	)
 	const slice = options.sliceMs ?? 8
 	const now = options.now ?? monotonicNow()
 	const pause = options.yield ?? defaultYield

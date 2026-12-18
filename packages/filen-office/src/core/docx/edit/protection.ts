@@ -126,11 +126,15 @@ export function protectionOf(context: DocxEditContext): DocxProtection {
 // turns tracking on; stopped, tracking stays as it is for the user to turn off, as in Word. The track switch is the
 // user's from then on (saved), and the save writes the protection (write/parts/settings.ts): a change of it is an
 // edit (DocxEditorSession dirty).
+// False when not done: the document is saved back as an OpenDocument text, which has no form for it
+// (protectionAvailable).
 export function setDocumentProtection(
 	context: DocxEditContext,
 	sessions: readonly DocxEditorSession[],
 	setting: DocxProtectionSetting | undefined
-): void {
+): boolean {
+	if (!protectionAvailable(context)) return false
+
 	const facts = context.model.package.facts.documentProtection
 	const fileEnforced = context.protectionUnlocked !== true && facts?.enforced === true
 
@@ -145,6 +149,14 @@ export function setDocumentProtection(
 	}
 
 	for (const session of sessions) session.invalidate()
+
+	return true
+}
+
+// Whether Restrict Editing may start or stop protection (setDocumentProtection): not in a document saved back as an
+// OpenDocument text (its writer has no form for w:documentProtection).
+export function protectionAvailable(context: DocxEditContext): boolean {
+	return context.format !== "odt"
 }
 
 // w:writeProtection (ECMA-376 Part 1 §17.15.1.93): Word's "password to modify" and "read-only recommended".

@@ -15,8 +15,8 @@ import {
 } from "../core/drawingml/displayList"
 import type { DocxSessionApi, DrawingData } from "../dom/docx/protocol"
 import { DocxMediaCache } from "../react/docx/media"
-import { drawingImages, imageMime, paintDrawing, type DrawingPaintContext } from "../react/docx/paint/drawing"
-import { paintObjects, textMeasurer } from "../react/docx/paint/objects"
+import { drawingImages, imageMime, paintDrawing, textMeasurer, type DrawingPaintContext } from "../react/docx/paint/drawing"
+import { paintObjects } from "../react/docx/paint/objects"
 
 const PREFIX = "d7"
 
@@ -149,7 +149,13 @@ function paragraph(runs: readonly TextRun[], overrides: Partial<TextParagraph> =
 	}
 }
 
-function addText(target: DrawingList, paragraphs: readonly TextParagraph[], anchor: "t" | "ctr" | "b" = "t", rotation: number = 0): void {
+function addText(
+	target: DrawingList,
+	paragraphs: readonly TextParagraph[],
+	anchor: "t" | "ctr" | "b" = "t",
+	rotation: number = 0,
+	wrap: boolean = false
+): void {
 	const text = target.text({
 		kind: "body",
 		body: {
@@ -157,7 +163,7 @@ function addText(target: DrawingList, paragraphs: readonly TextParagraph[], anch
 			anchor,
 			anchorCenter: false,
 			vertical: "horz",
-			wrap: false,
+			wrap,
 			rotation,
 			upright: false,
 			columns: 1,
@@ -446,6 +452,30 @@ describe("paintDrawing", () => {
 		expect(svg.querySelector(":scope > path")?.getAttribute("fill")).toBe(`url(#${pattern?.id})`)
 	})
 
+	it("draws an implicit tile stretched once in the plane its matrix places, clipped by the shape", () => {
+		const target = list()
+		const picture = target.image(image())
+		const paint = target.paint({
+			kind: "image",
+			image: picture,
+			stretch: { left: 0.1, top: 0, right: 0.1, bottom: 0 },
+			// Turned back 90 degrees about the 100 x 50 box's centre (50, 25).
+			tile: { tx: 0, ty: 0, sx: 1, sy: 1, flip: "none", align: "tl", matrix: [0, -1, 1, 0, 25, 75] }
+		})
+
+		addPath(target, () => rect(target, 0, 0, 100, 50), paint)
+
+		const svg = paintDrawing(data(target), context({ "/word/media/image1.png": "blob:x" }))
+		const drawn = svg.querySelector(":scope > g[clip-path] image")
+
+		// One picture clipped by the shape, not a pattern; placed by the plane's matrix after the fillRect's 10 px
+		// left inset.
+		expect(svg.querySelector("pattern")).toBeNull()
+		expect(svg.querySelector(":scope > g[clip-path] g")?.getAttribute("transform")).toBe("matrix(0 -1 1 0 25 65)")
+		expect(drawn?.getAttribute("width")).toBe("80")
+		expect(drawn?.getAttribute("height")).toBe("50")
+	})
+
 	it("adds one drop-shadow filter per distinct shadow", () => {
 		const target = list()
 		const fill = target.paint({ kind: "solid", color: rgba("000000") })
@@ -467,7 +497,54 @@ describe("paintDrawing", () => {
 		expect(svg.querySelectorAll(":scope > path").length).toBe(1)
 	})
 
-	it("lays out body text by line, anchored and styled", () => {
+	it("draws a scaled or skewed shadow as the item's silhouette through its own transform", () => {
+		const target = list()
+		const fill = target.paint({ kind: "solid", color: rgba("ff0000") })
+		const skewed = target.shadow({ color: rgba("000000", 0.4), blur: 4, dx: 3, dy: 5, sx: 1, sy: 0.5, matrix: [1, 0, 0.5, 0.5, 0, 25] })
+		const again = target.shadow({ color: rgba("000000", 0.4), blur: 4, dx: 1, dy: 1, sx: 1, sy: 1, matrix: [1, 0, 0, 1, 0, 0] })
+
+		addPath(target, () => rect(target, 0, 0, 10, 10), fill, -1, 0, skewed, [2, 0, 0, 2, 10, 20])
+		addPath(target, () => rect(target, 0, 0, 10, 10), fill, -1, 0, again)
+
+		const svg = paintDrawing(data(target), context())
+		const groups = svg.querySelectorAll(":scope > g")
+
+		expect(svg.querySelector("feDropShadow")).toBeNull()
+		// One silhouette filter per colour and blur.
+		expect(svg.querySelectorAll("filter").length).toBe(1)
+		expect(svg.querySelector("feGaussianBlur")?.getAttribute("stdDeviation")).toBe("2")
+		expect(svg.querySelector("feFlood")?.getAttribute("flood-opacity")).toBe("0.4")
+		expect(groups.length).toBe(2)
+
+		const first = groups[0]
+		const cast = first?.firstElementChild
+		const use = cast?.querySelector("use")
+		const item = first?.lastElementChild
+
+		expect(cast?.getAttribute("transform")).toBe("translate(3 5)")
+		expect(cast?.getAttribute("filter")).toMatch(/^url\(#d7-s\d+\)$/)
+		expect(item?.tagName).toBe("path")
+		expect(use?.getAttribute("href")).toBe(`#${item?.id ?? "missing"}`)
+		// item * shadow * item^-1, so the element's own matrix ends as item * shadow.
+		expect(use?.getAttribute("transform")).toBe("matrix(1 0 0.5 0.5 -10 60)")
+		// An identity shadow transform places the copy exactly over the item.
+		expect(groups[1]?.querySelector("use")?.hasAttribute("transform")).toBe(false)
+	})
+
+	it("falls back to a plain drop shadow when the item's matrix cannot be inverted", () => {
+		const target = list()
+		const fill = target.paint({ kind: "solid", color: rgba("000000") })
+		const skewed = target.shadow({ color: rgba("000000", 0.5), blur: 4, dx: 3, dy: 3, sx: 1, sy: 1, matrix: [1, 0, 0.5, 1, 0, 0] })
+
+		addPath(target, () => rect(target, 0, 0, 10, 10), fill, -1, 0, skewed, [0, 0, 0, 0, 0, 0])
+
+		const svg = paintDrawing(data(target), context())
+
+		expect(svg.querySelector("use")).toBeNull()
+		expect(svg.querySelectorAll("feDropShadow").length).toBe(1)
+	})
+
+	it("lays out body text by line, aligned and styled", () => {
 		const target = list()
 
 		addText(
@@ -484,15 +561,15 @@ describe("paintDrawing", () => {
 			-90
 		)
 
-		const svg = paintDrawing(data(target), context())
+		const svg = paintDrawing(data(target), { ...context(), measureText: text => text.length * 10 })
 		const group = svg.querySelector("g")
 		const texts = svg.querySelectorAll("text")
 
 		expect(group?.getAttribute("transform")).toBe("rotate(270 50 25)")
 		expect(texts.length).toBe(3)
 		expect(texts[0]?.textContent).toBe("Title")
-		expect(texts[0]?.getAttribute("text-anchor")).toBe("middle")
-		expect(texts[0]?.getAttribute("x")).toBe("50")
+		// Centred by its measured width (50px) in the 100px box.
+		expect(texts[0]?.getAttribute("x")).toBe("25")
 		expect(texts[0]?.getAttribute("font-size")).toBe("24")
 		expect(texts[0]?.getAttribute("font-weight")).toBe("bold")
 		expect(texts[0]?.getAttribute("font-family")).toBe("serif")
@@ -504,19 +581,31 @@ describe("paintDrawing", () => {
 		expect(Number(texts[1]?.getAttribute("y"))).toBeGreaterThan(Number(texts[0]?.getAttribute("y")))
 	})
 
-	it("splits runs of one line into tspans", () => {
+	it("splits runs of one line into tspans, each at its measured place", () => {
 		const target = list()
 
 		addText(target, [paragraph([run("x"), run("2", { baseline: 0.3 }), run("y")], { align: "r" })], "b")
 
-		const text = paintDrawing(data(target), context()).querySelector("text")
+		const text = paintDrawing(data(target), { ...context(), measureText: value => value.length * 10 }).querySelector("text")
 		const spans = text?.querySelectorAll("tspan")
 
-		expect(text?.getAttribute("text-anchor")).toBe("end")
-		expect(text?.getAttribute("x")).toBe("100")
+		expect(text?.getAttribute("text-anchor")).toBeNull()
 		expect(spans?.length).toBe(3)
-		expect(Number(spans?.[1]?.getAttribute("dy"))).toBeLessThan(0)
-		expect(Number(spans?.[2]?.getAttribute("dy"))).toBeGreaterThan(0)
+		expect([...(spans ?? [])].map(span => span.getAttribute("x"))).toEqual(["70", "80", "90"])
+		expect(Number(spans?.[1]?.getAttribute("y"))).toBeLessThan(Number(spans?.[0]?.getAttribute("y")))
+		expect(spans?.[2]?.getAttribute("y")).toBe(spans?.[0]?.getAttribute("y"))
+	})
+
+	it("wraps body text at the text rectangle's width", () => {
+		const target = list()
+
+		addText(target, [paragraph([run("aaa bbb ccc")])], "t", 0, true)
+
+		const texts = paintDrawing(data(target), { ...context(), measureText: value => value.length * 10 }).querySelectorAll("text")
+
+		expect([...texts].map(text => text.textContent)).toEqual(["aaa bbb", "ccc"])
+		expect(texts[1]?.getAttribute("x")).toBe("0")
+		expect(Number(texts[1]?.getAttribute("y"))).toBeGreaterThan(Number(texts[0]?.getAttribute("y")))
 	})
 
 	it("paints nothing for a story text box", () => {

@@ -49,6 +49,10 @@ function paragraphText(node: Node): NfcText {
 	return text
 }
 
+function searchKey(query: string, options: StoryFindOptions): string {
+	return `${query}\u0000${String(options.caseSensitive === true)}\u0000${String(options.wholeWord === true)}`
+}
+
 // Matches a find shows at most (a counter shows "10,000+" beyond).
 export const STORY_FIND_LIMIT = 10_000
 
@@ -57,7 +61,7 @@ export function findInStory(doc: Node, query: string, options: StoryFindOptions 
 	const pattern = findPattern(query, options)
 	const out: StoryMatch[] = []
 
-	if (pattern !== null) collect(doc, pattern, limit, out, (from, to) => ({ from, to }))
+	if (pattern !== null) collect(doc, pattern, searchKey(query, options), limit, out, (from, to) => ({ from, to }))
 
 	return out
 }
@@ -75,7 +79,8 @@ export interface DocumentMatch extends StoryMatch {
 
 // A search's matches, by what it searched (documents are immutable: an edited story is a new document): a
 // story's for its last search, and a list's for its last search, so a search again (each render while typing
-// pauses, each keystroke in one story) goes through only the documents that changed. `limit`: the bound the
+// pauses, each keystroke in one story) goes through only the documents that changed, and in those only the
+// top-level blocks that changed (blockMatches). `limit`: the bound the
 // matches were collected under (fewer than it: all there are).
 interface FoundIn<T> {
 	readonly key: string
@@ -105,7 +110,7 @@ export function findInStories(
 
 	if (pattern === null) return []
 
-	const key = `${query}\u0000${String(options.caseSensitive === true)}\u0000${String(options.wholeWord === true)}`
+	const key = searchKey(query, options)
 	const listed = foundInStories.get(stories)
 
 	if (listed !== undefined && listed.key === key && listed.limit === limit) return listed.matches
@@ -121,7 +126,7 @@ export function findInStories(
 		if (matches === undefined) {
 			const collected: DocumentMatch[] = []
 
-			collect(doc, pattern, limit, collected, (from, to) => ({ story, from, to }))
+			collect(doc, pattern, key, limit, collected, (from, to) => ({ story, from, to }))
 			foundInStory.set(doc, { key: storyKey, limit, matches: collected })
 			matches = collected
 		}
@@ -138,35 +143,88 @@ export function findInStories(
 	return out
 }
 
-function collect<T extends StoryMatch>(doc: Node, pattern: RegExp, limit: number, out: T[], make: (from: number, to: number) => T): void {
-	doc.descendants((node, pos) => {
-		if (out.length >= limit) return false
-		if (node.type === nodes.locked_block) return false
-		if (!node.isTextblock) return true
+// A top-level block's matches for its last search, as (from, to) pairs relative to the block's start (blocks are
+// immutable: an edited one is a new node), so a search of an edited document goes through only the blocks the
+// edit replaced. `limit`: the bound they were collected under (fewer pairs than it: all there are).
+interface BlockFound {
+	readonly key: string
+	readonly limit: number
+	readonly matches: Int32Array
+}
 
+const NO_MATCHES = new Int32Array(0)
+const foundInBlock = new WeakMap<Node, BlockFound>()
+
+function blockMatches(block: Node, pattern: RegExp, key: string, limit: number): Int32Array {
+	const found = foundInBlock.get(block)
+
+	if (found !== undefined && found.key === key && (found.limit >= limit || found.matches.length / 2 < found.limit)) return found.matches
+
+	const pairs: number[] = []
+	const scan = (node: Node, at: number): void => {
 		const { text, starts, ends } = paragraphText(node)
 
 		pattern.lastIndex = 0
 
-		for (let match = pattern.exec(text); match !== null && out.length < limit; match = pattern.exec(text)) {
-			const found = match.index
-			const foundEnd = found + match[0].length
+		for (let match = pattern.exec(text); match !== null && pairs.length / 2 < limit; match = pattern.exec(text)) {
+			const index = match.index
+			const indexEnd = index + match[0].length
 
-			if (foundEnd === found) {
+			if (indexEnd === index) {
 				pattern.lastIndex++
 
 				continue
 			}
 
 			// Back to the original text, widened to whole characters.
-			const start = starts === null ? found : (starts[found] ?? found)
-			const end = ends === null ? foundEnd : (ends[foundEnd - 1] ?? foundEnd)
+			const start = starts === null ? index : (starts[index] ?? index)
+			const end = ends === null ? indexEnd : (ends[indexEnd - 1] ?? indexEnd)
 
-			out.push(make(pos + 1 + start, pos + 1 + end))
+			pairs.push(at + 1 + start, at + 1 + end)
+		}
+	}
+
+	if (block.isTextblock) scan(block, 0)
+	else if (block.type !== nodes.locked_block) {
+		block.descendants((node, pos) => {
+			if (pairs.length / 2 >= limit) return false
+			if (node.type === nodes.locked_block) return false
+			if (!node.isTextblock) return true
+
+			scan(node, pos + 1)
+
+			return false
+		})
+	}
+
+	const matches = pairs.length === 0 ? NO_MATCHES : Int32Array.from(pairs)
+
+	foundInBlock.set(block, { key, limit, matches })
+
+	return matches
+}
+
+function collect<T extends StoryMatch>(
+	doc: Node,
+	pattern: RegExp,
+	key: string,
+	limit: number,
+	out: T[],
+	make: (from: number, to: number) => T
+): void {
+	const count = doc.childCount
+	let pos = 0
+
+	for (let index = 0; index < count && out.length < limit; index++) {
+		const block = doc.child(index)
+		const matches = blockMatches(block, pattern, key, limit - out.length)
+
+		for (let k = 0; k < matches.length && out.length < limit; k += 2) {
+			out.push(make(pos + (matches[k] ?? 0), pos + (matches[k + 1] ?? 0)))
 		}
 
-		return false
-	})
+		pos += block.nodeSize
+	}
 }
 
 // Whether a match still covers text equal to the query (the document may have changed since it was found).

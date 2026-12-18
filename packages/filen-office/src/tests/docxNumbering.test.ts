@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { NumberingCounters, englishCardinal, englishOrdinal, formatNumber, parseNumbering } from "../core/docx/numbering/index"
+import { NumberingCounters, sameCounts, englishCardinal, englishOrdinal, formatNumber, parseNumbering } from "../core/docx/numbering/index"
 import { englishLanguage } from "../core/docx/numbering/formats"
 import { numberText } from "../core/docx/layout/fields"
 import { pageNumberText } from "../core/docx/layout/content"
@@ -237,6 +237,62 @@ describe("counters", () => {
 
 		expect(counter.next(1, 0)?.text).toBe("1.")
 	})
+
+	it("shares what did not change between snapshots and continues from any of them", () => {
+		const counter = counters()
+
+		counter.next(1, 0)
+		counter.next(4, 0)
+
+		const first = counter.snapshot()
+
+		// Nothing counted since: the same snapshot.
+		expect(counter.snapshot()).toBe(first)
+
+		counter.next(1, 0)
+
+		const second = counter.snapshot()
+		const firstSets = first.sets()
+		const secondSets = second.sets()
+
+		// The list that did not count is the one the first snapshot holds, not a copy.
+		expect(secondSets.get(2)).toBe(firstSets.get(2))
+		expect(secondSets.get(0)).not.toBe(firstSets.get(0))
+
+		// Counting on never writes into what a snapshot holds.
+		for (let k = 0; k < 200; k++) {
+			counter.next(1, 0)
+			counter.snapshot()
+		}
+
+		counter.restore(first)
+		expect(counter.next(1, 0)?.text).toBe("2.")
+
+		counter.restore(second)
+		expect(counter.next(1, 0)?.text).toBe("3.")
+		expect(counter.snapshot().sets().get(2)).toBe(firstSets.get(2))
+	})
+
+	it("compares snapshots by what they count", () => {
+		const a = counters()
+		const b = counters()
+
+		a.next(1, 0)
+		a.snapshot()
+		a.next(3, 0)
+		b.next(3, 0)
+		b.next(1, 0)
+
+		const left = a.snapshot()
+
+		expect(sameCounts(left, b.snapshot())).toBe(true)
+
+		b.next(1, 0)
+
+		expect(sameCounts(left, b.snapshot())).toBe(false)
+		expect(sameCounts(left, undefined)).toBe(false)
+		expect(sameCounts(undefined, undefined)).toBe(true)
+	})
 })
 
 describe("number formats", () => {
@@ -275,6 +331,9 @@ describe("number formats", () => {
 		expect(formatNumber(7, "custom", "0001, 0002, 0003, ...")).toBe("0007")
 		expect(formatNumber(7, "custom", "a, b, c")).toBe("7")
 		expect(formatNumber(5, "none")).toBe("")
+		// w:format names a LibreOffice sequence, but "none" and "bullet" draw no number whatever it says.
+		expect(formatNumber(3, "none", "a, b, .., aa, ab, ...")).toBe("")
+		expect(formatNumber(3, "bullet", "a, b, .., aa, ab, ...")).toBe("")
 		expect(formatNumber(5, "somethingNew")).toBe("5")
 	})
 
@@ -508,6 +567,7 @@ describe("number formats", () => {
 		expect(formatNumber(1, "iroha")).toBe("ｲ")
 		expect(formatNumber(3, "ganada")).toBe("다")
 		expect(formatNumber(12, "koreanDigital")).toBe("일이")
+		expect(formatNumber(10, "koreanDigital2")).toBe("一零")
 		expect(formatNumber(12, "koreanCounting")).toBe("십이")
 		expect([1, 15, 16, 42].map(n => formatNumber(n, "hebrew1"))).toEqual(["א", "טו", "טז", "מב"])
 		expect(formatNumber(23, "hebrew2")).toBe("אא")

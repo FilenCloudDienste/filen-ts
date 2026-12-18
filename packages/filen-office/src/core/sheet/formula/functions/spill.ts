@@ -11,7 +11,7 @@ import { ANCHOR_FUNCTION, SPILL_FUNCTION } from "../../functions/engineNames"
 import { MAX_COLUMNS, MAX_ROWS } from "../../model/model"
 import { MAX_ARRAY_CELLS } from "../../refs/formulaRefs"
 import { cellRange, recordRead } from "./indirect"
-import { refError, SheetFunctionPlugin, type PluginAst, type PluginCall, type PluginScalar, type PluginState } from "./plugin"
+import { refError, SheetFunctionPlugin, UNMODELED, type PluginAst, type PluginCall, type PluginScalar, type PluginState } from "./plugin"
 
 // Dynamic arrays (support.microsoft.com "Dynamic array formulas and spilled array behavior"). A dynamic-array formula
 // reaches the engine as FILEN.SPILL(formula): evaluated as an array, its values are kept for the cells beside and below
@@ -52,6 +52,18 @@ export function withSpill<T>(next: SpillHost | null, work: () => T): T {
 	}
 }
 
+// Runs work whose dynamic arrays spill nowhere: a calculation of cells at values they do not hold (table.ts).
+export function unspilled<T>(work: () => T): T {
+	const current = host
+
+	return current === null ? work() : withSpill({ ...current, spilled: () => undefined }, work)
+}
+
+// What the dynamic-array formula at `anchor` spills over now, for the engine running now; undefined for none.
+export function spillSizeAt(anchor: SimpleCellAddress): SpillSize | undefined {
+	return host?.owned(anchor)?.size
+}
+
 export function spillError(): CellError {
 	return new CellError(ErrorType.SPILL)
 }
@@ -81,6 +93,10 @@ export class SpillFunctions extends SheetFunctionPlugin {
 
 		const anchor = state.formulaAddress
 		const value = this.evaluateAst(arg, state)
+
+		// A result the engine cannot tell Excel's for: the formula is held at the file's result (formulaEngine.ts), the
+		// cells it spills over keep theirs.
+		if (value instanceof CellError && value.type === ErrorType.ERROR && value.message === UNMODELED) return value
 		const rows: PluginScalar[][] =
 			value instanceof SimpleRangeValue
 				? value.data.map(row => row.map(cell => (cell === EmptyValue ? 0 : cell)))

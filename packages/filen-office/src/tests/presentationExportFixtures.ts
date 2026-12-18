@@ -104,6 +104,10 @@ export interface ExportOptions {
 	readonly canvas?: RealmCanvas
 	// After each page is written (memory samples).
 	readonly onPage?: (page: number) => void
+	// The realm's picture decoder; nodePngDecoder by default.
+	readonly decoder?: PdfImageDecoder
+	// Each picture part the export reads from the session.
+	readonly onImage?: (part: string) => void
 }
 
 function joined(chunks: readonly Uint8Array[], size: number): Uint8Array {
@@ -136,14 +140,27 @@ export async function deckPdf(
 	installJobsRealm({
 		assets: pdfAssets,
 		lang: "en-GB",
-		decoder: nodePngDecoder,
+		decoder: options.decoder ?? nodePngDecoder,
 		...(options.canvas === undefined ? {} : { canvas: options.canvas })
 	})
 
 	const reader = jobSession(context)
 	const securityKey = options.securityKey
-	const session: JobSession =
-		securityKey === undefined ? reader.session : { ...reader.session, pdfSecurity: () => Promise.resolve(securityKey) }
+	const onImage = options.onImage
+	const base = reader.session
+	const session: JobSession = {
+		...reader.session,
+		...(securityKey === undefined ? {} : { pdfSecurity: () => Promise.resolve(securityKey) }),
+		...(onImage === undefined || base.image === undefined
+			? {}
+			: {
+					image: (part: string) => {
+						onImage(part)
+
+						return base.image?.(part) ?? Promise.resolve(null)
+					}
+				})
+	}
 	const chunks: Uint8Array[] = []
 	let size = 0
 

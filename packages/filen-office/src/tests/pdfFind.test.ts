@@ -6,6 +6,8 @@ import {
 	pdfPageText,
 	PdfFinder,
 	PDF_FIND_INTS,
+	PDF_FIND_LIMIT,
+	PDF_FIND_PARTIAL_MS,
 	type PdfDocument,
 	type PdfPage
 } from "../dom/pdf/index"
@@ -173,6 +175,62 @@ describe("PdfFinder", () => {
 
 		await expect(searching).resolves.toBeNull()
 		expect(reads.mock.calls.length).toBeLessThan(3)
+	})
+
+	it("hands over the matches found so far while it runs, each a start of the next", async () => {
+		const { document } = documentOf(Array.from({ length: 6 }, () => [item("text text")]))
+		let now = 0
+		const finder = new PdfFinder(document, { sliceMs: 8, now: () => (now += PDF_FIND_PARTIAL_MS), pause: () => Promise.resolve() })
+		const partials: Int32Array[] = []
+		const result = await finder.search("text", false, { aborted: false }, PDF_FIND_LIMIT, partial => {
+			expect(partial.capped).toBe(false)
+			partials.push(partial.matches)
+		})
+		const all = Array.from(result?.matches ?? [])
+
+		expect(all.length).toBe(12 * PDF_FIND_INTS)
+		expect(partials.length).toBeGreaterThan(1)
+
+		for (const [index, partial] of partials.entries()) {
+			expect(partial.length).toBeGreaterThan(index === 0 ? 0 : (partials[index - 1]?.length ?? 0))
+			expect(Array.from(partial)).toEqual(all.slice(0, partial.length))
+		}
+	})
+
+	it("hands over nothing more often than every PDF_FIND_PARTIAL_MS", async () => {
+		const { document } = documentOf(Array.from({ length: 6 }, () => [item("text")]))
+		let now = 0
+		const onPartial = vi.fn()
+
+		await new PdfFinder(document, { sliceMs: 8, now: () => (now += 10), pause: () => Promise.resolve() }).search(
+			"text",
+			false,
+			{ aborted: false },
+			PDF_FIND_LIMIT,
+			onPartial
+		)
+
+		// The clock moves 10 ms a read, a few reads a page: the first hand-over only.
+		expect(onPartial).toHaveBeenCalledTimes(1)
+	})
+
+	it("normalizes each page's text once, not on every query", async () => {
+		const { document } = documentOf([[item("cafe\u0301 one")], [item("plain two")], [item("cafe\u0301 three")]])
+		const finder = new PdfFinder(document)
+
+		await finder.search("café", false, { aborted: false })
+
+		const normalize = vi.spyOn(String.prototype, "normalize")
+
+		try {
+			const again = await finder.search("café", false, { aborted: false })
+
+			// The query's own normalization only.
+			expect(normalize).toHaveBeenCalledTimes(1)
+			expect(Array.from(again?.matches ?? [])).toEqual([1, 0, 0, 0, 5, 3, 0, 0, 0, 5])
+		} finally {
+			normalize.mockRestore()
+		}
 	})
 
 	it("gives the host a turn once a slice is used up", async () => {

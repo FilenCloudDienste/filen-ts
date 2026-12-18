@@ -1,6 +1,6 @@
 import { readFileSync, readdirSync } from "node:fs"
 import { join } from "node:path"
-import { crc32 as nodeCrc32, deflateRawSync } from "node:zlib"
+import { crc32 as nodeCrc32, deflateRawSync, inflateRawSync } from "node:zlib"
 import { unzipSync } from "fflate"
 import { describe, expect, it } from "vitest"
 import {
@@ -220,13 +220,85 @@ describe("ZipArchive refusals", () => {
 	})
 
 	it("stops inflating as soon as an entry outgrows its declared size", async () => {
-		// 64 MiB of zeros declared as 1 KiB: refused without ever holding more than one inflate step.
-		const zeros = new Uint8Array(64 * 1024 * 1024)
+		// 1 MiB of zeros declared as 1 KiB (its ~1 KiB of compressed bytes is within what 1 KiB can need): refused without
+		// ever holding more than one inflate step.
+		const zeros = new Uint8Array(1024 * 1024)
 		const compressed = new Uint8Array(deflateRawSync(zeros, { level: 9 }))
 		const bytes = buildZip([{ name: "bomb", data: new Uint8Array(0), compressed, uncompressedSize: 1024, crc: 0 }])
 		const archive = await open(bytes)
 
 		expect(await codeOf(() => archive.read(entry(archive, "bomb")))).toBe("corrupt")
+	})
+
+	it("refuses a deflated entry with more compressed bytes than its declared size can need, before inflating it", async () => {
+		// Empty stored blocks (no output, any number of them) ahead of the data: valid deflate, but past the bound only
+		// the reader's time.
+		const emptyBlocks = (count: number): Uint8Array => {
+			const bytes = new Uint8Array(count * 5)
+
+			for (let at = 0; at < bytes.length; at += 5) bytes.set([0x00, 0x00, 0x00, 0xff, 0xff], at)
+
+			return bytes
+		}
+		const data = text("x")
+		const padded = (count: number): Uint8Array => concat(emptyBlocks(count), new Uint8Array(deflateRawSync(data)))
+
+		expect(await codeOf(() => open(buildZip([{ name: "padded", data, compressed: padded(1000) }])))).toBe("corrupt")
+
+		const archive = await open(buildZip([{ name: "padded", data, compressed: padded(100) }]))
+
+		expect(sameBytes(await archive.read(entry(archive, "padded")), data)).toBe(true)
+	})
+
+	it("opens a fixed-Huffman entry that is larger than its incompressible data", async () => {
+		// One fixed-Huffman block (RFC 1951 §3.2.6) of random literals, as encoders without a stored-block fallback write
+		// (.NET DeflateStream before 4.5): about 1/16 larger than the data, past what zlib would ever emit.
+		const data = new Uint8Array(100_000)
+		let seed = 0x2545f491
+
+		for (let at = 0; at < data.length; at++) {
+			seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0
+			data[at] = seed >>> 24
+		}
+
+		const out: number[] = []
+		let bits = 0
+		let count = 0
+		const put = (value: number, length: number): void => {
+			bits |= value << count
+			count += length
+
+			while (count >= 8) {
+				out.push(bits & 0xff)
+				bits >>>= 8
+				count -= 8
+			}
+		}
+		// Huffman codes go most significant bit first.
+		const code = (value: number, length: number): void => {
+			for (let bit = length - 1; bit >= 0; bit--) put((value >>> bit) & 1, 1)
+		}
+
+		put(1, 1)
+		put(1, 2)
+
+		for (const byte of data) {
+			if (byte < 144) code(0x30 + byte, 8)
+			else code(0x190 + byte - 144, 9)
+		}
+
+		code(0, 7)
+
+		if (count > 0) out.push(bits & 0xff)
+
+		const compressed = Uint8Array.from(out)
+
+		expect(compressed.length).toBeGreaterThan(data.length + 5 * Math.ceil(data.length / 16_383) + 1024)
+		expect(sameBytes(new Uint8Array(inflateRawSync(compressed)), data)).toBe(true)
+
+		const archive = await open(buildZip([{ name: "word/media/image1.jpeg", data, compressed }]))
+
+		expect(sameBytes(await archive.read(entry(archive, "word/media/image1.jpeg")), data)).toBe(true)
 	})
 
 	it("enforces the entry, size and ratio limits before inflating anything", async () => {
@@ -465,6 +537,90 @@ describe("writeZip", () => {
 		expect(sameBytes(out.subarray(0, reopened.dataEnd), bytes.subarray(0, archive.dataEnd))).toBe(true)
 	})
 
+	it("copies entries under new names without inflating them", async () => {
+		const data = repetitive(3000)
+		const bytes = buildZip(
+			[
+				{ name: "signed", data, descriptor: "signed" },
+				{ name: "signed64", data, descriptor: "signed64", zip64: true },
+				{ name: "stored", data, method: 0 }
+			],
+			{ zip64End: true }
+		)
+		const archive = await open(bytes)
+		const sink = memorySink()
+		const renamed = { signed: "Pictures/1.png", signed64: "Pictures/2.png", stored: "Pictures/ü.bmp" } as const
+
+		await writeZip(
+			{
+				items: archive.entries.map(original => ({
+					kind: "copy" as const,
+					entry: original,
+					name: renamed[original.name as keyof typeof renamed]
+				}))
+			},
+			archive,
+			sink
+		)
+
+		const out = sink.bytes()
+		const reopened = await open(out)
+
+		expect(reopened.entries.map(copy => copy.name)).toEqual(["Pictures/1.png", "Pictures/2.png", "Pictures/ü.bmp"])
+
+		for (const copy of reopened.entries) {
+			const original = entry(archive, Object.entries(renamed).find(([, name]) => name === copy.name)?.[0] ?? "")
+
+			expect(copy).toMatchObject({ method: original.method, crc32: original.crc32, compressedSize: original.compressedSize })
+			// Sizes in the local header now: no descriptor follows the data.
+			expect((await reopened.layout(copy)).descriptorLength).toBe(0)
+			expect(await reopened.read(copy)).toEqual(data)
+		}
+
+		// Nothing was deflated again: every copy is its original's compressed bytes.
+		expect(await reopened.raw(entry(reopened, "Pictures/1.png"))).toEqual(await archive.raw(entry(archive, "signed")))
+		expect(unzipSync(out)["Pictures/ü.bmp"]).toEqual(data)
+	})
+
+	it("reports and checksums only copies kept under their own name", async () => {
+		const data = repetitive(3000)
+		const bytes = buildZip([
+			{ name: "kept", data },
+			{ name: "moved", data }
+		])
+		const archive = await open(bytes)
+		const checkedReads: number[] = []
+		const source: ByteSource = {
+			size: bytes.length,
+			read: (offset, length) => Promise.resolve(bytes.subarray(offset, offset + length)),
+			readChecked: (offset, length, crc) => {
+				const read = bytes.subarray(offset, offset + length)
+
+				checkedReads.push(offset)
+
+				return Promise.resolve({ bytes: read, crc: crc32(read, crc) })
+			}
+		}
+		const sink = memorySink()
+		const report = await writeZip(
+			{
+				items: [
+					{ kind: "copy", entry: entry(archive, "kept") },
+					{ kind: "copy", entry: entry(archive, "moved"), name: "renamed" }
+				]
+			},
+			source,
+			sink
+		)
+		const kept = entry(archive, "kept")
+		const moved = entry(archive, "moved")
+
+		expect([...report.copies.keys()]).toEqual(["kept"])
+		expect(checkedReads).toEqual([kept.localHeaderOffset])
+		expect(checkedReads.some(offset => offset >= moved.localHeaderOffset)).toBe(false)
+		expect(unzipSync(sink.bytes())["renamed"]).toEqual(data)
+	})
+
 	it("hands the sink few, large chunks", async () => {
 		const archive = await open(fixture("08-large-300p.docx"))
 		const chunks: number[] = []
@@ -637,7 +793,8 @@ describe("inflating", () => {
 	it("stops an injected inflate as soon as an entry outgrows its declared size", async () => {
 		const zeros = new Uint8Array(64 * 1024 * 1024)
 		const compressed = new Uint8Array(deflateRawSync(zeros, { level: 9 }))
-		const bytes = buildZip([{ name: "bomb", data: new Uint8Array(0), compressed, uncompressedSize: 1024, crc: 0 }])
+		// Declared as large as its compressed bytes (~64 KiB), so it passes the compressed-size bound when opened.
+		const bytes = buildZip([{ name: "bomb", data: new Uint8Array(0), compressed, uncompressedSize: compressed.length, crc: 0 }])
 		let pulled = 0
 		const counting: InflateHook = input =>
 			nativeInflate(

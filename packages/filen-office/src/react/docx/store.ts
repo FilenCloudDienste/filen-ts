@@ -42,6 +42,8 @@ export type DocxStatus = "loading" | "streaming" | "ready" | "error"
 export interface DocxDocument {
 	readonly status: DocxStatus
 	readonly info: DocxOpenInfo | undefined
+	// An editor's pages away from its view come as stand-ins (resident false: place, number and size alone), replaced
+	// by the page again once the view nears it.
 	readonly pages: readonly DocxPageData[]
 	// Final count once ready, else the larger of the pages so far and the estimate.
 	readonly pageCount: number
@@ -215,10 +217,15 @@ export class DocxDocumentStore {
 				appendAll(this.decorations, event.decorations)
 				appendAll(this.links, event.links)
 
-				if (event.pages.length > 0) {
-					const pages = this.pages.slice()
+				// A final layout's page count is exact: pages past it (an edit removed them) are dropped, not kept
+				// in memory for the rest of the session. A non-final count may lag the layout, so it drops nothing.
+				// A new array whenever anything changed (a pointer copy): views memoize on the published one.
+				const keep = event.final ? event.pageCount : Number.POSITIVE_INFINITY
 
-					for (const page of event.pages) pages[page.index] = page
+				if (event.pages.length > 0 || this.pages.length > keep) {
+					const pages = this.pages.length > keep ? this.pages.slice(0, keep) : this.pages.slice()
+
+					for (const page of event.pages) if (page.index < keep) pages[page.index] = page
 
 					this.pages = pages
 				}

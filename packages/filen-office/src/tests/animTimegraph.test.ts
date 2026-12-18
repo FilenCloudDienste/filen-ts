@@ -201,6 +201,55 @@ describe("the timegraph", () => {
 		expect(t.snapshot().step).toBe(1)
 	})
 
+	it("restores a snapshot whose log grew after it was taken", () => {
+		const t = started(b =>
+			b.root([
+				b.mainSeq([
+					b.click([[0, [b.flyIn(4, "clickEffect")]]]),
+					b.click([[0, [b.spin(2, "clickEffect", 1000)]]]),
+					b.click([[0, [b.fadeOut(4, "clickEffect")]]])
+				])
+			])
+		)
+
+		t.fire({ kind: "next" }, 0)
+		const boundary = t.snapshot()
+		const atBoundary = t.sample(2000)
+
+		// Both events append to the log the snapshot was taken from; its state still holds only the events before it.
+		t.fire({ kind: "next" }, 2000)
+		t.fire({ kind: "next" }, 4000)
+		expect(t.snapshot().step).toBe(3)
+		t.restore(boundary)
+		expect(t.snapshot().step).toBe(1)
+		expect(t.sample(6000)).toEqual(atBoundary)
+		// Read twice, the state is the same bytes.
+		expect(boundary.state).toBe(boundary.state)
+	})
+
+	it("samples each frame afresh: nothing of an earlier frame carries into a later one", () => {
+		const build = (b: TimingBuilder): ReturnType<TimingBuilder["root"]> =>
+			b.root([
+				b.mainSeq([
+					b.click([[0, [b.flyIn(4, "clickEffect")]]]),
+					b.click([[0, [b.spin(2, "clickEffect", 1000), b.fadeOut(4, "withEffect")]]])
+				])
+			])
+		const played = (): TimegraphInstance => {
+			const t = started(build)
+
+			t.fire({ kind: "next" }, 0)
+			t.fire({ kind: "next" }, 2000)
+
+			return t
+		}
+		const t = played()
+		const times = [2500, 0, 3500, 1000, 2200, 0]
+		const frames = times.map(at => t.sample(at))
+
+		times.forEach((at, k) => expect(frames[k]).toEqual(played().sample(at)))
+	})
+
 	it("counts main-sequence steps and reports the slide done past the last one", () => {
 		const b = new TimingBuilder()
 		const first = b.click([[0, [b.flyIn(4, "clickEffect")]]])

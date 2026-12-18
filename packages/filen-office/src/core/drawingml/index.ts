@@ -48,6 +48,7 @@ export {
 	type TextAlign,
 	type TextAnchor,
 	type TextBodyProps,
+	type TextOutline,
 	type TextParagraph,
 	type TextRun,
 	type TextUnderline,

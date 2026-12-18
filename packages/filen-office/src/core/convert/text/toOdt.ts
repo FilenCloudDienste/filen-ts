@@ -2,7 +2,9 @@ import { openDocxPackage, type DocxPackage } from "../../docx/package"
 import { nativeDeflate, nativeDeflateChunks } from "../../docx/write/zip"
 import { OdfStyleResolver, readContentPrologue } from "../../odf/index"
 import { OdfStyleSheet } from "../../odf/styles"
-import { BytePieces, bytesSource, memorySink, writeZip, type Relationships } from "../../opc/index"
+import { boxAttributes } from "../../odp/write/emit/shape"
+import { BytePieces, bytesSource, deflatesWell, memorySink, writeZip, type Relationships, type ZipPlanItem } from "../../opc/index"
+import { entryPictureSize, type PictureSize } from "../../opc/pictureSize"
 import { StyleMapper } from "../../odt/styles"
 import {
 	AtomPool,
@@ -160,6 +162,8 @@ const COMPATIBILITY_OPTIONS: Readonly<Record<string, readonly [name: string, val
 // What LibreOffice 7.5's Word import sets for a layout before Word 2013's (compatibilityMode below 15, or none).
 const BEFORE_WORD_2013 = ["AddFrameOffsets", "MsWordCompMinLineHeightByFly", "TabOverMargin"]
 const WORD_URI = "http://schemas.microsoft.com/office/word"
+
+const EMU_PER_PT = 12_700
 
 function cm(emu: number): string {
 	return `${String(Math.round((emu / EMU_PER_CM) * 10_000) / 10_000)}cm`
@@ -320,6 +324,8 @@ class Converter {
 	private readonly names = new StyleNames(this.taken)
 	// Pictures by source part: their path in the ODF package.
 	private readonly media = new Map<string, string>()
+	// Cropped pictures' own sizes (points) by source part, from their headers; undefined for a size no header states.
+	private readonly pictureSizes = new Map<string, PictureSize | undefined>()
 	// Tracked changes' regions as written (text:tracked-changes), and those whose blocks are still being written.
 	private readonly changes: Uint8Array[] = []
 	private pendingChanges: { readonly open: string; readonly deleted: string; readonly close: string }[] = []
@@ -340,6 +346,26 @@ class Converter {
 
 	private async xml(part: string | undefined): Promise<XmlDocument | undefined> {
 		return part === undefined ? undefined : this.pkg.xml(part, this.job?.aborting)
+	}
+
+	// The own size of each picture lowering found cropped since the last call (fo:clip is in lengths of it), read
+	// before the frames showing them are written: only a sized type's header is inflated, streamed until it is in.
+	// The package reads the whole picture once, when it is copied.
+	private async sizeCropped(): Promise<void> {
+		if (this.pictureSizes.size === this.ids.cropped.size) return
+
+		const types = await this.pkg.opc.contentTypes()
+
+		for (const part of this.ids.cropped) {
+			if (this.pictureSizes.has(part)) continue
+
+			const entry = this.pkg.opc.entry(part)
+
+			this.pictureSizes.set(
+				part,
+				entry === undefined ? undefined : await entryPictureSize(this.pkg.opc.zip, entry, types.typeOf(part))
+			)
+		}
 	}
 
 	private async links(part: string): Promise<PartLinks> {
@@ -419,6 +445,7 @@ class Converter {
 			const lowered = lowering.notes(await pkg.xml(part, this.job?.aborting), await this.links(part), kind)
 
 			pkg.release(part)
+			await this.sizeCropped()
 			this.lowered.set(kind, parseXml(encodeUtf8(lowered)))
 			await turn(this.job)
 		}
@@ -527,6 +554,9 @@ class Converter {
 				to++
 
 			const lowered = lowering.lowerBlocks(body.blocks.slice(from, to), to >= body.blocks.length)
+
+			await this.sizeCropped()
+
 			const document = parseXml(encodeUtf8(lowered.xml))
 			const nodes = children(document, child(document, document.documentElement(), "body"))
 
@@ -777,6 +807,7 @@ class Converter {
 
 			document = parseXml(encodeUtf8(lowering.story(source, await this.links(part), root)))
 			this.pkg.release(part)
+			await this.sizeCropped()
 		}
 
 		this.stories.set(part, document)
@@ -964,6 +995,9 @@ class Converter {
 		masterOf: Map<number, string>
 	): AsyncGenerator<string> {
 		const parts = lowering.tableStream(table)
+
+		await this.sizeCropped()
+
 		const lowered = (inner: string): XmlDocument =>
 			parseXml(encodeUtf8(`<w:document ${LOWERED_NAMESPACES}><w:body>${inner}</w:body></w:document>`))
 		const columns = Math.min(MAX_TABLE_COLUMNS, Math.max(1, parts.width))
@@ -988,9 +1022,11 @@ class Converter {
 		for (let from = 0; from < parts.rows.length; from += STREAMED_ROWS) {
 			await turn(this.job)
 
-			const document = lowered(
-				`${parts.head}${lowering.tableRows(parts.rows.slice(from, from + STREAMED_ROWS), parts.width)}</w:tbl>`
-			)
+			const rows = lowering.tableRows(parts.rows.slice(from, from + STREAMED_ROWS), parts.width)
+
+			await this.sizeCropped()
+
+			const document = lowered(`${parts.head}${rows}</w:tbl>`)
 			const node = child(document, child(document, document.documentElement(), "body"), "tbl")
 
 			run.document = document
@@ -1077,6 +1113,9 @@ class Converter {
 
 		if (last) {
 			const tail = lowering.lowerBlocks([], true)
+
+			await this.sizeCropped()
+
 			const document = parseXml(encodeUtf8(tail.xml))
 
 			yield this.continuable(
@@ -1342,6 +1381,10 @@ class Converter {
 		const graphic = new Map<string, string>()
 		let anchor = ' text:anchor-type="as-char"'
 		let position = ""
+		let turned = ""
+		// An anchored frame's offsets from where Word positions it (EMU), when it gives them.
+		let offsetX: number | undefined
+		let offsetY: number | undefined
 
 		if (inline) {
 			graphic.set("style:vertical-pos", "top")
@@ -1357,8 +1400,11 @@ class Converter {
 			graphic.set("style:vertical-pos", vertical.pos)
 			graphic.set("style:vertical-rel", vertical.rel)
 
-			if (horizontal.offset !== undefined) position += ` svg:x="${cm(horizontal.offset)}"`
-			if (vertical.offset !== undefined) position += ` svg:y="${cm(vertical.offset)}"`
+			offsetX = horizontal.offset
+			offsetY = vertical.offset
+
+			if (offsetX !== undefined) position += ` svg:x="${cm(offsetX)}"`
+			if (offsetY !== undefined) position += ` svg:y="${cm(offsetY)}"`
 
 			this.wrap(document, holder, graphic)
 		}
@@ -1433,6 +1479,28 @@ class Converter {
 				this.media.set(part, path)
 			}
 
+			this.pictureLook(document, holder, blip, part, graphic)
+
+			// A turned picture: its unturned box turned about its centre (draw:transform), placed where Word places it.
+			const turn = Number(document.attribute(child(document, holder, "xfrm"), "rot") ?? "0")
+
+			if (Number.isFinite(turn) && turn % 21_600_000 !== 0) {
+				const transform = boxAttributes({
+					x: offsetX ?? 0,
+					y: offsetY ?? 0,
+					cx: width,
+					cy: height,
+					rot: turn,
+					flipH: false,
+					flipV: false
+				}).find(attribute => attribute.name === "draw:transform")?.value
+
+				if (typeof transform === "string") {
+					position = ""
+					turned = ` draw:transform="${escapeAttribute(transform)}"`
+				}
+			}
+
 			content = `<draw:image xlink:href="${escapeAttribute(path)}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>`
 		}
 
@@ -1444,7 +1512,82 @@ class Converter {
 		const name = stream.registry.name(box >= 0 ? "Frame" : "Image", true)
 		const titled = `${title === "" ? "" : `<svg:title>${escapeText(title)}</svg:title>`}${description === "" ? "" : `<svg:desc>${escapeText(description)}</svg:desc>`}`
 
-		return `<draw:frame draw:style-name="${escapeAttribute(style)}" draw:name="${escapeAttribute(name)}"${anchor}${position} svg:width="${cm(width)}" svg:height="${cm(height)}">${content}${titled}</draw:frame>`
+		return `<draw:frame draw:style-name="${escapeAttribute(style)}" draw:name="${escapeAttribute(name)}"${anchor}${position} svg:width="${cm(width)}" svg:height="${cm(height)}"${turned}>${content}${titled}</draw:frame>`
+	}
+
+	// A lowered picture's look as its frame's graphic properties: its adjustments (draw:image-opacity,
+	// draw:color-mode, draw:luminance, draw:contrast), its crop (fo:clip, top, right, bottom and left in lengths of the
+	// picture's own size, ODF 1.3 Part 3 §20.180) and its flips (style:mirror). A crop of a picture whose size no
+	// header states, or one past the picture's edges, is counted.
+	private pictureLook(document: XmlDocument, holder: number, blip: number, part: string, graphic: Map<string, string>): void {
+		const number = (node: number, name: string): number => {
+			const value = Number(document.attribute(node, name) ?? "0")
+
+			return Number.isFinite(value) ? value : 0
+		}
+		const percent = (thousandths: number): string => `${String(Number((thousandths / 1000).toFixed(3)))}%`
+		let lost = false
+
+		for (let effect = document.firstChildElement(blip); effect >= 0; effect = document.nextSiblingElement(effect)) {
+			switch (document.localName(effect)) {
+				case "alphaModFix": {
+					const amount = Math.min(100_000, Math.max(0, number(effect, "amt")))
+
+					if (amount < 100_000) graphic.set("draw:image-opacity", percent(amount))
+
+					break
+				}
+				case "grayscl":
+					if (graphic.get("draw:color-mode") !== "mono") graphic.set("draw:color-mode", "greyscale")
+					break
+				case "biLevel":
+					graphic.set("draw:color-mode", "mono")
+					break
+				case "lum": {
+					const bright = Math.min(100_000, Math.max(-100_000, number(effect, "bright")))
+					const contrast = Math.min(100_000, Math.max(-100_000, number(effect, "contrast")))
+
+					if (bright !== 0) graphic.set("draw:luminance", percent(bright))
+					if (contrast !== 0) graphic.set("draw:contrast", percent(contrast))
+
+					break
+				}
+				default:
+					break
+			}
+		}
+
+		const crop = child(document, holder, "srcRect")
+
+		if (crop >= 0) {
+			const [left, top, right, bottom] = ["l", "t", "r", "b"].map(side => number(crop, side) / 100_000) as [
+				number,
+				number,
+				number,
+				number
+			]
+			const size = this.pictureSizes.get(part)
+
+			if (size === undefined || !(size.width > 0) || !(size.height > 0)) lost = true
+			else {
+				// A negative side (the picture shrunk inside its frame) has no fo:clip form.
+				if (left < 0 || top < 0 || right < 0 || bottom < 0) lost = true
+
+				const length = (fraction: number, whole: number): string => cm(Math.max(0, fraction) * whole * EMU_PER_PT)
+
+				graphic.set(
+					"fo:clip",
+					`rect(${length(top, size.height)}, ${length(right, size.width)}, ${length(bottom, size.height)}, ${length(left, size.width)})`
+				)
+			}
+		}
+
+		const xfrm = child(document, holder, "xfrm")
+		const flipH = document.attribute(xfrm, "flipH") === "1"
+		const flipV = document.attribute(xfrm, "flipV") === "1"
+
+		if (flipH || flipV) graphic.set("style:mirror", flipH && flipV ? "horizontal vertical" : flipH ? "horizontal" : "vertical")
+		if (lost) this.lossy.add("drawing")
 	}
 
 	// wp:positionH / wp:positionV as ODF's horizontal and vertical position and relation
@@ -1708,7 +1851,10 @@ class Converter {
 			["settings.xml", encodeUtf8(settings)],
 			...(meta === undefined ? [] : ([["meta.xml", encodeUtf8(meta)]] as [string, Uint8Array][]))
 		]
-		const pictures: { name: string; bytes: Uint8Array; type: string }[] = []
+		const opc = this.pkg.opc
+		// Pictures go across as their compressed entries, renamed (never inflated, held or deflated again); one the
+		// archive does not hold as written is read and stored.
+		const pictures: { name: string; item: ZipPlanItem; type: string }[] = []
 
 		// The body and the master pages' stories are charged as written: content.xml's head, settings and metadata.
 		this.spend((content[0]?.length ?? 0) + streams.slice(1).reduce((sum, [, bytes]) => sum + bytes.length, 0))
@@ -1716,11 +1862,20 @@ class Converter {
 		for (const [part, path] of this.media) {
 			await turn(this.job)
 
-			const extension = path.slice(path.lastIndexOf(".") + 1)
-			const bytes = await this.pkg.opc.read(part)
+			const type = IMAGE_TYPES[path.slice(path.lastIndexOf(".") + 1)] ?? "application/octet-stream"
+			const entry = opc.archived(part)
+
+			if (entry !== undefined) {
+				this.spend(entry.compressedSize)
+				pictures.push({ name: path, item: { kind: "copy", entry, name: path }, type })
+
+				continue
+			}
+
+			const bytes = await opc.read(part)
 
 			this.spend(bytes.length)
-			pictures.push({ name: path, bytes, type: IMAGE_TYPES[extension] ?? "application/octet-stream" })
+			pictures.push({ name: path, item: { kind: "data", name: path, bytes, compress: deflatesWell(type) }, type })
 		}
 
 		const manifest =
@@ -1747,16 +1902,11 @@ class Converter {
 					{ kind: "data", name: "mimetype", bytes: encodeUtf8(MEDIA_TYPE), compress: false },
 					{ kind: "data", name: "content.xml", bytes: BytePieces.of(content), compress: true },
 					...streams.map(([name, bytes]) => ({ kind: "data" as const, name, bytes, compress: true })),
-					...pictures.map(picture => ({
-						kind: "data" as const,
-						name: picture.name,
-						bytes: picture.bytes,
-						compress: !/^image\/(?:png|jpeg|gif|webp)$/u.test(picture.type)
-					})),
+					...pictures.map(picture => picture.item),
 					{ kind: "data", name: "META-INF/manifest.xml", bytes: encodeUtf8(manifest), compress: true }
 				]
 			},
-			null,
+			pictures.some(picture => picture.item.kind === "copy") ? opc.zip : null,
 			sink,
 			{
 				level: 6,

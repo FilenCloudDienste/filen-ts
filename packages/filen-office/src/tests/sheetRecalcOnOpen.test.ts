@@ -1,11 +1,13 @@
 import { describe, expect, it, vi } from "vitest"
 import { bytesSource } from "../core/opc/index"
-import { CellFlag } from "../core/sheet/protocol"
+import { openXlsxSession } from "../core/sheet/commands"
+import { CellFlag, type SheetEvent } from "../core/sheet/protocol"
+import type { SheetChangeSink } from "../core/sheet/registry"
 import { RenderStyleTable } from "../core/sheet/session"
 import { XlsxDocument } from "../core/xlsx/edit/document"
 import { cellKeyOf } from "../core/xlsx/edit/history"
 import { openXlsx } from "../core/xlsx/read/index"
-import { cells, firstTile, openFixture, savedBytes, tileTexts } from "./sheetSessionFixtures"
+import { IMMEDIATE, cells, firstTile, openFixture, savedBytes, tileTexts } from "./sheetSessionFixtures"
 import { budget, cpuMs } from "./timing"
 import { buildFixture, parts } from "./xlsxWriteFixtures"
 
@@ -158,6 +160,284 @@ describe("results calculated again on open", () => {
 	})
 })
 
+describe("results calculated on open while viewing", () => {
+	const sink: SheetChangeSink = {
+		content: () => undefined,
+		look: () => undefined,
+		moved: () => undefined,
+		layout: () => undefined,
+		sheets: () => undefined,
+		select: () => undefined
+	}
+	const included = (spy: { mock: { calls: unknown[][] } }): readonly ReadonlySet<number>[] | undefined =>
+		spy.mock.calls[0]?.[1] as readonly ReadonlySet<number>[] | undefined
+	const workbook = async (sheets: { name: string; body: string }[], workbookTail = ""): Promise<XlsxDocument> => {
+		const result = await openXlsx(bytesSource(buildFixture({ sheets, workbookTail })))
+
+		if (!result.ok) throw new Error(result.reason)
+
+		await result.workbook.loadAll(0)
+
+		return new XlsxDocument(result.workbook, new RenderStyleTable(), { kind: "xlsx" })
+	}
+	// Values nothing reads: what the view's engine leaves out.
+	const filler = `<row r="5">${"ABCDEFGHIJKLMNOP"
+		.split("")
+		.map((col, index) => `<c r="${col}5"><v>${String(index)}</v></c>`)
+		.join("")}</row>`
+	// A1 volatile (RANDBETWEEN drawing 37), B1 reads it, C1 reads B1 and D1 (stale: E1*10 is 30), F1 stale and read by
+	// nothing recalculated, G1 without a stored result, H1 without one reading A1 and I1 (stale) reading H1.
+	const body =
+		'<sheetData><row r="1"><c r="A1"><f ca="1">RANDBETWEEN(1,100)</f><v>1</v></c><c r="B1"><f>A1*2</f><v>0</v></c>' +
+		'<c r="C1"><f>B1+D1</f><v>0</v></c><c r="D1"><f>E1*10</f><v>0</v></c><c r="E1"><v>3</v></c>' +
+		'<c r="F1"><f>E1+1</f><v>99</v></c><c r="G1"><f>E1*3</f></c><c r="H1"><f>A1+1</f></c>' +
+		`<c r="I1"><f>H1*2</f><v>0</v></c></row>${filler}</sheetData>`
+	const ROW9 = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(col => [0, col] as const)
+
+	it("shows what the whole workbook's engine would, building one of the cells involved alone and keeping none", async () => {
+		const random = vi.spyOn(Math, "random").mockReturnValue(0.365)
+
+		try {
+			const full = await opened(body)
+
+			full.buildEngine()
+
+			const expected = texts(full, ROW9)
+
+			full.dropEngine()
+			expect(expected).toEqual(["37", "74", "104", "0", "3", "99", "9", "38", "76"])
+
+			const document = await opened(body)
+			const build = vi.spyOn(document, "buildEngine")
+
+			expect(document.needsPreparing(false)).toBe(true)
+			await document.prepare(sink, false)
+
+			expect(texts(document, ROW9)).toEqual(expected)
+			expect(document.engine).toBeNull()
+			expect(document.needsPreparing(false)).toBe(false)
+			expect(document.needsPreparing(true)).toBe(true)
+
+			// A1, B1, C1, D1 (read by C1), E1 (read by D1 and G1), G1, H1, I1: not F1, nor the row nothing reads.
+			const cells = [...(included(build)?.[0] ?? [])].sort((a, b) => a - b)
+
+			expect(cells).toEqual([0, 1, 2, 3, 4, 6, 7, 8].map(col => cellKeyOf(0, col)))
+		} finally {
+			random.mockRestore()
+		}
+	})
+
+	it("follows what reads a recalculated result through other sheets and defined names", async () => {
+		const random = vi.spyOn(Math, "random").mockReturnValue(0.365)
+
+		try {
+			const sheets = [
+				{
+					name: "Data",
+					body: `<sheetData><row r="1"><c r="A1"><f ca="1">RANDBETWEEN(1,100)</f><v>1</v></c></row>${filler}</sheetData>`
+				},
+				{
+					name: "Report",
+					body:
+						'<sheetData><row r="1"><c r="A1"><f>Data!A1+1</f><v>0</v></c><c r="B1"><f>Drawn*2</f><v>0</v></c>' +
+						`<c r="C1"><f>A1+B1</f><v>0</v></c></row>${filler}</sheetData>`
+				}
+			]
+			const names = '<definedNames><definedName name="Drawn">Data!$A$1</definedName></definedNames>'
+			const document = await workbook(sheets, names)
+			const report = document.sheets()[1]?.id ?? 0
+
+			await document.prepare(sink, false)
+
+			expect(document.engine).toBeNull()
+			expect([0, 1, 2].map(col => document.cellView(report, 0, col).text)).toEqual(["38", "74", "112"])
+		} finally {
+			random.mockRestore()
+		}
+	})
+
+	it("builds the whole workbook's engine when what a formula reads is not known", async () => {
+		const offset = await opened(
+			`<sheetData><row r="1"><c r="A1"><f>OFFSET(C1,0,0)</f><v>0</v></c><c r="C1"><v>5</v></c></row>${filler}</sheetData>`
+		)
+
+		await offset.prepare(sink, false)
+		expect(offset.engine).not.toBeNull()
+		expect(texts(offset, [[0, 0]])).toEqual(["5"])
+		offset.dropEngine()
+
+		// A relative name reads cells by where it is read.
+		const relative = await workbook(
+			[
+				{
+					name: "Data",
+					body: `<sheetData><row r="1"><c r="A1"><f>NOW()+Next</f><v>0</v></c><c r="B1"><v>5</v></c></row>${filler}</sheetData>`
+				}
+			],
+			'<definedNames><definedName name="Next">Data!B1</definedName></definedNames>'
+		)
+
+		await relative.prepare(sink, false)
+		expect(relative.engine).not.toBeNull()
+		relative.dropEngine()
+	})
+
+	// Values nothing reads, ten a row from column K on, from `first` (1-based) on.
+	const values = (first: number, count: number): string =>
+		Array.from(
+			{ length: count },
+			(_, index) =>
+				`<row r="${String(first + index)}">${"KLMNOPQRST"
+					.split("")
+					.map(col => `<c r="${col}${String(first + index)}"><v>1</v></c>`)
+					.join("")}</row>`
+		).join("")
+
+	it("builds the whole workbook's engine when what it calculates is most of the workbook", async () => {
+		const random = vi.spyOn(Math, "random").mockReturnValue(0.365)
+
+		try {
+			const document = await opened(body.replace(filler, ""))
+
+			await document.prepare(sink, false)
+			expect(document.engine).not.toBeNull()
+			expect(texts(document, ROW9)).toEqual(["37", "74", "104", "0", "3", "99", "9", "38", "76"])
+			document.dropEngine()
+		} finally {
+			random.mockRestore()
+		}
+	})
+
+	it("builds the whole workbook's engine under calcPr fullCalcOnLoad", async () => {
+		const document = await opened(body, '<calcPr calcId="0" fullCalcOnLoad="1"/>')
+
+		await document.prepare(sink, false)
+		expect(document.engine).not.toBeNull()
+		document.dropEngine()
+	})
+
+	it("builds the whole workbook's engine when what reads a recalculated result is a chain too long to follow", async () => {
+		// A1 volatile, each cell below reading the one above: `length` passes.
+		const chain = (length: number): string =>
+			'<row r="1"><c r="A1"><f ca="1">RANDBETWEEN(1,100)</f><v>0</v></c></row>' +
+			Array.from(
+				{ length: length - 1 },
+				(_, index) => `<row r="${String(index + 2)}"><c r="A${String(index + 2)}"><f>A${String(index + 1)}+1</f><v>0</v></c></row>`
+			).join("")
+		const random = vi.spyOn(Math, "random").mockReturnValue(0.365)
+
+		try {
+			const short = await opened(`<sheetData>${chain(20)}${values(100, 20)}</sheetData>`)
+
+			await short.prepare(sink, false)
+			expect(short.engine).toBeNull()
+			expect(texts(short, [[19, 0]])).toEqual(["56"])
+
+			const long = await opened(`<sheetData>${chain(40)}${values(100, 20)}</sheetData>`)
+
+			await long.prepare(sink, false)
+			expect(long.engine).not.toBeNull()
+			expect(texts(long, [[39, 0]])).toEqual(["76"])
+			long.dropEngine()
+		} finally {
+			random.mockRestore()
+		}
+	})
+
+	it("builds the whole workbook's engine once following what reads a recalculated result costs too much", async () => {
+		// 200 volatile cells in B and D, 400 formulas reading C1:C200 between them (which nothing recalculated is in):
+		// one pass tries 200 cells for each, far past the budget, while what is calculated is little of the workbook.
+		const rows = (withReaders: boolean): string =>
+			Array.from({ length: 400 }, (_, index) => {
+				const row = String(index + 1)
+				const volatile =
+					index < 200 ? `<c r="B${row}"><f ca="1">RAND()</f><v>0</v></c><c r="D${row}"><f ca="1">RAND()</f><v>0</v></c>` : ""
+
+				return `<row r="${row}">${volatile}${withReaders ? `<c r="E${row}"><f>SUM(C1:C200)</f><v>0</v></c>` : ""}</row>`
+			}).join("")
+
+		const within = await opened(`<sheetData>${rows(false)}${values(500, 120)}</sheetData>`)
+
+		await within.prepare(sink, false)
+		expect(within.engine).toBeNull()
+
+		const over = await opened(`<sheetData>${rows(true)}${values(500, 120)}</sheetData>`)
+		const build = vi.spyOn(over, "buildEngine")
+		// Set lookups made before the whole engine is built.
+		const lookups = async (): Promise<number> => {
+			const has = vi.spyOn(Set.prototype, "has")
+
+			try {
+				await over.prepare(sink, false)
+
+				const built = build.mock.invocationCallOrder[0] ?? 0
+
+				return has.mock.invocationCallOrder.filter(order => order < built).length
+			} finally {
+				has.mockRestore()
+			}
+		}
+		const before = await lookups()
+
+		expect(over.engine).not.toBeNull()
+		// It gives up within the budget (2,000 cells, 16,000 tests), not after the pass's 80,000 lookups.
+		expect(before).toBeGreaterThan(0)
+		expect(before).toBeLessThan(30_000)
+		over.dropEngine()
+	})
+
+	it("builds the whole workbook's engine for editing", async () => {
+		const document = await opened(body)
+
+		await document.prepare(sink)
+		expect(document.engine).not.toBeNull()
+		document.dropEngine()
+	})
+
+	it("shows the results a session only viewing calculates on open, keeping no engine", async () => {
+		const random = vi.spyOn(Math, "random").mockReturnValue(0.365)
+
+		try {
+			const events: SheetEvent[] = []
+			const bytes = buildFixture({
+				sheets: [
+					{
+						name: "Data",
+						body:
+							'<sheetData><row r="1"><c r="A1"><f ca="1">RANDBETWEEN(1,100)</f><v>1</v></c><c r="B1"><f>A1*2</f><v>0</v></c></row>' +
+							`${filler}</sheetData>`
+					}
+				]
+			})
+			const result = await openXlsxSession(bytesSource(bytes), { kind: "xlsx", slicing: IMMEDIATE }, event => events.push(event))
+
+			if (result.kind !== "opened") throw new Error(`expected an open, got ${result.kind}`)
+
+			const { session } = result
+			const sheet = result.info.sheets[0]?.id ?? 0
+
+			try {
+				// Calculated once the session has been quiet a moment: asked for less often than that.
+				await vi.waitFor(
+					async () => {
+						const tile = tileTexts(await firstTile(session, sheet))
+
+						expect([tile.get("0,0"), tile.get("0,1")]).toEqual(["37", "74"])
+					},
+					{ timeout: 5_000, interval: 500 }
+				)
+				expect(session.document.engine).toBeNull()
+				expect(session.document.needsPreparing(false)).toBe(false)
+				expect(events.some(event => event.type === "engine")).toBe(false)
+			} finally {
+				session.close()
+			}
+		} finally {
+			random.mockRestore()
+		}
+	})
+})
+
 describe("legacy array formulas", () => {
 	it("calculates one of a single cell as an array, its first value, and what reads it", async () => {
 		const { session, info } = await openFixture({
@@ -190,7 +470,7 @@ describe("legacy array formulas", () => {
 		session.close()
 	})
 
-	it("is not flagged as cached when it is calculated; a block is", async () => {
+	it("is not flagged as cached when it is calculated, of one cell or over a block", async () => {
 		const document = await opened(
 			'<sheetData><row r="1"><c r="A1"><v>2</v></c><c r="B1"><f t="array" ref="B1">SUM(A1:A2*2)</f><v>4</v></c>' +
 				'<c r="C1"><f t="array" ref="C1:C2">A1:A2*2</f><v>4</v></c></row><row r="2"><c r="C2"><v>0</v></c></row></sheetData>'
@@ -199,7 +479,7 @@ describe("legacy array formulas", () => {
 
 		document.buildEngine()
 		expect(document.cellView(sheet, 0, 1).flags & CellFlag.CACHED).toBe(0)
-		expect(document.cellView(sheet, 0, 2).flags & CellFlag.CACHED).toBe(CellFlag.CACHED)
+		expect(document.cellView(sheet, 0, 2).flags & CellFlag.CACHED).toBe(0)
 		document.dropEngine()
 	})
 })

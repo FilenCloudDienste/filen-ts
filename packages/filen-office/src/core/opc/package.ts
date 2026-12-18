@@ -6,7 +6,7 @@ import type { ByteSource } from "./io"
 import { joinBytes } from "./pieces"
 import { isValidPartName, partKey, relationshipsPartName } from "./partNames"
 import { Relationships, parseRelationships } from "./relationships"
-import { ZipArchive, type ZipEntry, type ZipOpenOptions } from "./zipReader"
+import { METHOD_DEFLATE, METHOD_STORED, ZipArchive, type ZipEntry, type ZipOpenOptions } from "./zipReader"
 import { planZip, type PartChange, type ZipChanges, type ZipPlan } from "./zipWriter"
 
 const EMPTY = new Uint8Array(0)
@@ -106,6 +106,19 @@ export class OpcPackage {
 	// The zip entry of a part, matched as OPC compares names (case-insensitive, percent-decoded).
 	entry(partName: string): ZipEntry | undefined {
 		return this.parts.get(partKey(partName))
+	}
+
+	// The zip entry of a part whose bytes are in the package's archive as written there, stored or deflated (a raw copy
+	// can take them into another zip any reader opens): undefined for a missing part, one held in memory, another
+	// method, or a package without an archive.
+	archived(partName: string): ZipEntry | undefined {
+		if (this.archive === undefined) return undefined
+
+		const entry = this.entry(partName)
+
+		if (entry === undefined || this.memory?.has(entry.name) === true) return undefined
+
+		return entry.method === METHOD_STORED || entry.method === METHOD_DEFLATE ? entry : undefined
 	}
 
 	has(partName: string): boolean {

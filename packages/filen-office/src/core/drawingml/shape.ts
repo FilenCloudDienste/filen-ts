@@ -14,6 +14,7 @@ import {
 	type LineEnd,
 	type LineStyle,
 	type PaintContext,
+	type ShapePlacement,
 	type StyleRef
 } from "./fill"
 import { compileCustomGeometry } from "./geometry/custom"
@@ -80,6 +81,12 @@ interface Frame {
 	readonly width: number
 	readonly height: number
 	readonly groupFill: number
+	// The enclosing group's fill element when it keeps the page's orientation (rotWithShape="0"): a child filled with
+	// a:grpFill reads it again with its own placement.
+	readonly uprightGroupFill: { readonly reader: DrawingReader; readonly node: number } | undefined
+	// The enclosing groups' flips, composed: a child's own flips toggle them to give the flips it shows.
+	readonly flipH: boolean
+	readonly flipV: boolean
 }
 
 interface Xfrm {
@@ -567,13 +574,22 @@ class ShapeWalker {
 				offsetY: -xfrm.childY * scaleY,
 				width: box.w,
 				height: box.h,
-				groupFill: frame.groupFill
+				groupFill: frame.groupFill,
+				uprightGroupFill: frame.uprightGroupFill,
+				flipH: frame.flipH !== xfrm.flipH,
+				flipV: frame.flipV !== xfrm.flipV
 			}
 		}
 
-		const fill = readFillElement(this.context, reader, fillChild(reader, grpSpPr))
+		const fillNode = fillChild(reader, grpSpPr)
+		const fill = readFillElement(this.context, reader, fillNode)
 
-		if (fill !== undefined && fill !== GROUP_PAINT) child = { ...child, groupFill: fill }
+		if (fill !== undefined && fill !== GROUP_PAINT)
+			child = {
+				...child,
+				groupFill: fill,
+				uprightGroupFill: reader.bool(fillNode, "rotWithShape", true) ? undefined : { reader, node: fillNode }
+			}
 
 		// A nested group draws none of its effects (the host draws the outermost element's).
 		if (depth > 0) this.countChildEffects(reader, grpSpPr, undefined, false)
@@ -606,12 +622,25 @@ class ShapeWalker {
 		const fillRef = styleRef(context, reader, reader.child(style, D.A, "fillRef"), "fill")
 		const lnRef = styleRef(context, reader, reader.child(style, D.A, "lnRef"), "line")
 		const effectRef = styleRef(context, reader, reader.child(style, D.A, "effectRef"), "effect")
-		let fill = shapeFill(context, reader, spPr, fillRef)
+		const placement: ShapePlacement = {
+			matrix,
+			width: box.w / EMU_PER_PX,
+			height: box.h / EMU_PER_PX,
+			flipH: frame.flipH !== (xfrm?.flipH ?? false),
+			flipV: frame.flipV !== (xfrm?.flipV ?? false)
+		}
+		let fill = shapeFill(context, reader, spPr, fillRef, placement)
 
-		if (fill === GROUP_PAINT) fill = frame.groupFill
+		if (fill === GROUP_PAINT) {
+			const upright = frame.uprightGroupFill
+
+			fill =
+				(upright === undefined ? undefined : readFillElement(context, upright.reader, upright.node, undefined, placement)) ??
+				frame.groupFill
+		}
 
 		const line = shapeLine(context, reader, reader.child(spPr, D.A, "ln"), lnRef)
-		const shadow = shapeShadow(context, reader, spPr, effectRef)
+		const shadow = shapeShadow(context, reader, spPr, effectRef, placement)
 		const { program, adjust } = shapeGeometry(reader, spPr)
 
 		if (depth > 0) this.countChildEffects(reader, spPr, effectRef, shadow >= 0)
@@ -826,8 +855,15 @@ class ShapeWalker {
 		const { program, adjust } = shapeGeometry(reader, spPr)
 		const preset = reader.attr(reader.child(spPr, D.A, "prstGeom"), "prst")
 		const clipped = reader.child(spPr, D.A, "custGeom") >= 0 || (preset !== undefined && preset !== "rect")
-		const background = readFillElement(context, reader, fillChild(reader, spPr))
-		const shadow = shapeShadow(context, reader, spPr, undefined)
+		const placement: ShapePlacement = {
+			matrix,
+			width: w,
+			height: h,
+			flipH: frame.flipH !== (xfrm?.flipH ?? false),
+			flipV: frame.flipV !== (xfrm?.flipV ?? false)
+		}
+		const background = readFillElement(context, reader, fillChild(reader, spPr), undefined, placement)
+		const shadow = shapeShadow(context, reader, spPr, undefined, placement)
 
 		if (depth > 0) this.countChildEffects(reader, spPr, undefined, shadow >= 0 && image >= 0)
 
@@ -873,7 +909,19 @@ class ShapeWalker {
 }
 
 function rootFrame(width: number, height: number): Frame {
-	return { matrix: IDENTITY, scaleX: 1, scaleY: 1, offsetX: 0, offsetY: 0, width, height, groupFill: NO_PAINT }
+	return {
+		matrix: IDENTITY,
+		scaleX: 1,
+		scaleY: 1,
+		offsetX: 0,
+		offsetY: 0,
+		width,
+		height,
+		groupFill: NO_PAINT,
+		uprightGroupFill: undefined,
+		flipH: false,
+		flipV: false
+	}
 }
 
 // Converts the content of an a:graphicData holding a picture, shape, group, locked canvas or canvas, drawn

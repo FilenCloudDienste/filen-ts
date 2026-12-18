@@ -11,6 +11,7 @@ import {
 import { readContentPrologueSliced, readContentPrologue } from "../../odf/prologue"
 import { PRESENTATION_ZIP_LIMITS } from "../../opc/mediaPolicy"
 import { Relationships, ZipError, partKey, type ByteSource, type Slicing, type ZipEntry } from "../../opc/index"
+import { entryHead, entryPictureSize, type PictureSize } from "../../opc/pictureSize"
 import { DeckTally, DEFAULT_PRESENTATION_BUDGETS, type PresentationBudgets } from "../../presentation/budget"
 import { SlideRefs } from "../../presentation/ids"
 import { own } from "../../tables"
@@ -77,9 +78,6 @@ export type OdpOpen = { readonly kind: "opened"; readonly deck: Deck; readonly p
 
 const CHART_TYPE = "application/vnd.oasis.opendocument.chart"
 const MAX_OBJECT_BYTES = 16 * 1024 * 1024
-// The picture types whose header states a size (pictureSize).
-const SIZED_TYPES: ReadonlySet<string> = new Set(["image/png", "image/jpeg", "image/gif", "image/bmp"])
-const MAX_CLIP_BYTES = 64 * 1024 * 1024
 
 // Media types of package streams as the renderer and the image service read them.
 const IMAGE_EXTENSIONS: Readonly<Record<string, string>> = {
@@ -95,100 +93,6 @@ const IMAGE_EXTENSIONS: Readonly<Record<string, string>> = {
 	wmf: "image/x-wmf",
 	emf: "image/x-emf",
 	svm: "image/x-svm"
-}
-
-type PictureSize = { readonly width: number; readonly height: number }
-
-// A raster picture's size in points from its header: PNG (IHDR, pHYs), JPEG (SOFn, JFIF APP0), GIF and BMP.
-export function pictureSize(bytes: Uint8Array): PictureSize | undefined {
-	const size = pictureHeader(bytes, true)
-
-	return size === "more" ? undefined : size
-}
-
-// pictureSize of the first bytes of a picture: "more" while the header may lie past them (`complete` false).
-function pictureHeader(bytes: Uint8Array, complete: boolean): PictureSize | undefined | "more" {
-	const u16 = (at: number): number => ((bytes[at] ?? 0) << 8) | (bytes[at + 1] ?? 0)
-	const u32 = (at: number): number =>
-		(bytes[at] ?? 0) * 0x1000000 + ((bytes[at + 1] ?? 0) << 16) + ((bytes[at + 2] ?? 0) << 8) + (bytes[at + 3] ?? 0)
-	const le16 = (at: number): number => (bytes[at] ?? 0) | ((bytes[at + 1] ?? 0) << 8)
-	const le32 = (at: number): number => le16(at) + le16(at + 2) * 0x10000
-	const points = (pixels: number, perInch: number): number => (pixels * 72) / (perInch > 0 ? perInch : 96)
-
-	if (!complete && bytes.length < 4) return "more"
-
-	if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
-		const width = u32(16)
-		const height = u32(20)
-		let dpiX = 96
-		let dpiY = 96
-		let at = 8
-
-		for (; at + 12 <= bytes.length && at < 1_048_576;) {
-			const length = u32(at)
-			const type = String.fromCharCode(bytes[at + 4] ?? 0, bytes[at + 5] ?? 0, bytes[at + 6] ?? 0, bytes[at + 7] ?? 0)
-
-			if (type === "pHYs" && bytes[at + 16] === 1) {
-				if (!complete && at + 17 > bytes.length) return "more"
-
-				dpiX = u32(at + 8) * 0.0254
-				dpiY = u32(at + 12) * 0.0254
-			}
-
-			if (type === "IDAT" || type === "IEND") break
-
-			at += 12 + length
-		}
-
-		if (!complete && at + 12 > bytes.length && at < 1_048_576) return "more"
-
-		return { width: points(width, dpiX), height: points(height, dpiY) }
-	}
-
-	if (bytes[0] === 0xff && bytes[1] === 0xd8) {
-		let dpiX = 96
-		let dpiY = 96
-
-		for (let at = 2; at + 9 < bytes.length;) {
-			if (bytes[at] !== 0xff) return undefined
-
-			const marker = bytes[at + 1] ?? 0
-			const length = u16(at + 2)
-
-			if (marker === 0xe0 && bytes[at + 4] === 0x4a && bytes[at + 5] === 0x46 && (bytes[at + 11] === 1 || bytes[at + 11] === 2)) {
-				if (!complete && at + 16 > bytes.length) return "more"
-
-				const scale = bytes[at + 11] === 2 ? 2.54 : 1
-
-				dpiX = u16(at + 12) * scale
-				dpiY = u16(at + 14) * scale
-			}
-
-			if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc)
-				return { width: points(u16(at + 7), dpiX), height: points(u16(at + 5), dpiY) }
-
-			at += 2 + length
-		}
-
-		return complete ? undefined : "more"
-	}
-
-	if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) {
-		if (!complete && bytes.length < 10) return "more"
-
-		return { width: points(le16(6), 96), height: points(le16(8), 96) }
-	}
-
-	if (bytes[0] === 0x42 && bytes[1] === 0x4d) {
-		if (!complete && bytes.length < 46) return "more"
-
-		const perMeterX = le32(38)
-		const perMeterY = le32(42)
-
-		return { width: points(le32(18), perMeterX * 0.0254), height: points(Math.abs(le32(22) | 0), perMeterY * 0.0254) }
-	}
-
-	return undefined
 }
 
 function sniff(head: Uint8Array): string | undefined {
@@ -949,7 +853,7 @@ export class OdpParts {
 
 		if (entry === undefined) return
 
-		const type = await this.head(entry, bytes => (bytes.length >= 256 ? sniff(bytes) : "more"), sniff)
+		const type = await entryHead(this.odf.archive, entry, bytes => (bytes.length >= 256 ? sniff(bytes) : "more"), sniff)
 
 		if (type !== undefined) this.types.set(key, type)
 	}
@@ -963,63 +867,11 @@ export class OdpParts {
 
 		const entry = this.entries.get(key)
 		const type = this.contentTypes.typeOf(part)
-		const size =
-			entry === undefined || entry.uncompressedSize > MAX_CLIP_BYTES || (type !== undefined && !SIZED_TYPES.has(type))
-				? undefined
-				: await this.head(
-						entry,
-						bytes => pictureHeader(bytes, false),
-						bytes => pictureSize(bytes)
-					)
+		const size = entry === undefined ? undefined : await entryPictureSize(this.odf.archive, entry, type)
 
 		this.sizes.set(key, size)
 
 		return size
-	}
-
-	// What `read` makes of an entry's first bytes, streamed chunk by chunk until it has enough ("more" asks for the
-	// next); `end` reads what the whole entry gave when it ends first. Undefined when the entry cannot be read.
-	private async head<T>(
-		entry: ZipEntry,
-		read: (bytes: Uint8Array) => T | "more",
-		end: (bytes: Uint8Array) => T | undefined
-	): Promise<T | undefined> {
-		let held: Uint8Array | undefined
-		let length = 0
-
-		try {
-			for await (const chunk of this.odf.archive.stream(entry)) {
-				let bytes = chunk
-
-				// A stream's chunk is its own only until the next is asked for: a header across chunks is copied.
-				if (held !== undefined) {
-					if (length + chunk.length > held.length) {
-						const grown = new Uint8Array(Math.max(length + chunk.length, held.length * 2))
-
-						grown.set(held.subarray(0, length))
-						held = grown
-					}
-
-					held.set(chunk, length)
-					length += chunk.length
-					bytes = held.subarray(0, length)
-				}
-
-				const result = read(bytes)
-
-				if (result !== "more") return result
-				if (held === undefined) {
-					held = chunk.slice()
-					length = chunk.length
-				}
-			}
-		} catch (error) {
-			if (!(error instanceof ZipError)) throw error
-
-			return undefined
-		}
-
-		return end(held === undefined ? new Uint8Array(0) : held.subarray(0, length))
 	}
 
 	// A page's draw:name, or undefined.

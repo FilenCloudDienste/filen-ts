@@ -94,8 +94,15 @@ export function redactionRects(annotations: readonly unknown[]): (readonly [numb
 	return rects
 }
 
+// The page's pending redaction marks, whatever their flags: pdf.js gives the print intent only the annotations flagged
+// to print (/F with Print, not Hidden), and a mark another tool wrote without them still covers what must not print.
+// pdf.js keeps no QuadPoints of a Redact mark, so its /Rect (around every quad) is what is filled.
+export async function pendingRedactionRects(page: Pick<PdfPage, "getAnnotations">): Promise<(readonly [number, number, number, number])[]> {
+	return redactionRects(await page.getAnnotations({ intent: "any" }))
+}
+
 async function fillRedactions(page: PdfPage, viewport: PdfViewport, context: CanvasRenderingContext2D): Promise<void> {
-	const rects = redactionRects(await page.getAnnotations({ intent: "print" }))
+	const rects = await pendingRedactionRects(page)
 
 	if (rects.length === 0) return
 

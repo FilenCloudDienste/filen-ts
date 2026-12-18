@@ -194,6 +194,19 @@ describe("picture fills in PDF", () => {
 		expect(text.match(/\/Im\d+ Do/gu)?.length).toBe(1)
 	})
 
+	it("draws an implicit tile stretched in the plane its matrix places", async () => {
+		const implicit: ImageTile = { tx: 0, ty: 0, sx: 1, sy: 1, flip: "none", align: "tl" }
+		const plain = await painted(picture(), implicit)
+		// Turned back 90 degrees about the box's centre (50, 25).
+		const turned = await painted(picture(), { ...implicit, matrix: [0, -1, 1, 0, 25, 75] })
+
+		expect(plain).not.toMatch(/\/PatternType/u)
+		expect(plain).not.toMatch(/\n0 -1 1 0 25 75 cm\n/u)
+		expect(turned).not.toMatch(/\/PatternType/u)
+		expect(turned).toMatch(/\n0 -1 1 0 25 75 cm\n/u)
+		expect(turned.match(/\/Im\d+ Do/gu)?.length).toBe(1)
+	})
+
 	it.each([
 		["grayscale", picture({ grayscale: true })],
 		["bi-level", picture({ biLevel: 0.5 })],

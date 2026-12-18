@@ -11,6 +11,7 @@ import {
 import type { LineSpacingRule } from "../../fonts/index"
 import type { DocxSettings } from "../model/settings"
 import type { ResolvedBorder, ResolvedParagraphProps, ResolvedSectionProps } from "../props/types"
+import { PAGE_MIN_TWIPS } from "../styles/resolve"
 import { borderWidth } from "./styles"
 import { points, twips } from "./units"
 
@@ -330,6 +331,9 @@ export interface PageGeometry {
 	readonly gridPitch: number
 }
 
+// A w:col gap in px, at most the text width (a huge one would push later columns off the page).
+const columnSpace = (space: number | undefined, textWidth: number): number => Math.min(textWidth, Math.max(0, twips(space ?? 0)))
+
 // `odd`: the page number is odd (mirrored margins swap the inside and outside on even pages).
 export function pageGeometry(section: ResolvedSectionProps, compat: LayoutCompat, odd: boolean): PageGeometry {
 	const width = twips(section.pageWidth)
@@ -343,29 +347,54 @@ export function pageGeometry(section: ResolvedSectionProps, compat: LayoutCompat
 
 	if (compat.mirrorMargins && !odd) [left, right] = [right, left]
 
-	if (compat.gutterAtTop) top += gutter
+	// resolveSection fits the gutter to the width; at the top it leaves the page its least text height.
+	if (compat.gutterAtTop) top += Math.min(gutter, Math.max(0, height - top - bottomMargin - twips(PAGE_MIN_TWIPS)))
 	else if (section.rtlGutter) right += gutter
 	else if (compat.mirrorMargins && !odd) right += gutter
 	else left += gutter
 
 	const textWidth = Math.max(1, width - left - right)
 	const columns = section.columns
-	const count = Math.max(1, Math.min(columns.count, 45))
+	// No column narrower than the least text width (a file's 45 columns spaced 22" apart would be 1 px each).
+	const minColumn = twips(PAGE_MIN_TWIPS)
+	const count = Math.max(1, Math.min(columns.count, 45, Math.floor(textWidth / minColumn)))
 	const columnX: number[] = []
 	const columnWidths: number[] = []
 
-	if (count > 1 && !columns.equalWidth && columns.columns !== undefined && columns.columns.length > 0) {
+	const explicit = columns.equalWidth ? undefined : columns.columns
+	const explicitCount = explicit === undefined ? 0 : Math.min(count, explicit.length)
+
+	if (explicitCount > 1 && explicit !== undefined) {
+		// The file's widths (at least minColumn) and gaps, fitted into the text width: gaps shrink first, then
+		// the widths above minColumn (count leaves room for minColumn each).
+		let widthSum = 0
+		let spaceSum = 0
+
+		for (let c = 0; c < explicitCount; c++) {
+			const column = explicit[c]
+			const w = Math.min(textWidth, Math.max(minColumn, twips(column?.width ?? 0)))
+
+			columnWidths.push(w)
+			widthSum += w
+
+			if (c < explicitCount - 1) spaceSum += columnSpace(column?.space, textWidth)
+		}
+
+		const room = textWidth - widthSum
+		const spaceFactor = room >= spaceSum ? 1 : spaceSum > 0 ? Math.max(0, room / spaceSum) : 0
+		const minSum = explicitCount * minColumn
+		const widthFactor = room >= 0 || widthSum <= minSum ? 1 : Math.max(0, (textWidth - minSum) / (widthSum - minSum))
 		let x = 0
 
-		for (const column of columns.columns) {
-			const w = twips(column.width ?? 0)
+		for (let c = 0; c < explicitCount; c++) {
+			const w = minColumn + ((columnWidths[c] ?? minColumn) - minColumn) * widthFactor
 
+			columnWidths[c] = w
 			columnX.push(x)
-			columnWidths.push(Math.max(1, w))
-			x += w + twips(column.space ?? 0)
+			x += w + columnSpace(explicit[c]?.space, textWidth) * spaceFactor
 		}
 	} else {
-		const space = count > 1 ? twips(columns.space) : 0
+		const space = count > 1 ? Math.min(twips(columns.space), (textWidth - count * minColumn) / (count - 1)) : 0
 		const w = Math.max(1, (textWidth - space * (count - 1)) / count)
 
 		for (let c = 0; c < count; c++) {

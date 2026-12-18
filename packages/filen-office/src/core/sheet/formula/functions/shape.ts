@@ -1,7 +1,7 @@
 import { CellError, EmptyValue, FunctionArgumentType, SimpleRangeValue, type ImplementedFunctions } from "hyperformula"
 import { MAX_COLUMNS, MAX_ROWS } from "../../model/model"
 import { MAX_ARRAY_CELLS } from "../../refs/formulaRefs"
-import { BLANK_SORT_VALUE, SortType, sortOrder, textSortKey, type SortValue } from "../../sort/order"
+import { SortType, fillSortValue, sortOrder, sortValueScratch, textSortKey, type SortValue, type SortValueScratch } from "../../sort/order"
 import {
 	ARRAY_ARGUMENTS,
 	calcError,
@@ -51,14 +51,14 @@ export function sizeError(rows: number, cols: number): CellError | null {
 	return rows * cols > MAX_ARRAY_CELLS ? unmodeledError() : null
 }
 
-// A value as SORTBY orders it (Excel's sort order, sort/order.ts).
-export function sortValue(value: PluginScalar): SortValue {
-	if (value === EmptyValue) return BLANK_SORT_VALUE
-	if (value instanceof CellError) return { type: SortType.ERROR, number: 0, key: "" }
-	if (typeof value === "string") return { type: SortType.TEXT, number: 0, key: textSortKey(value, false) }
-	if (typeof value === "boolean") return { type: SortType.BOOLEAN, number: value ? 1 : 0, key: "" }
+// A value as SORTBY orders it (Excel's sort order, sort/order.ts), read into `into`.
+export function sortValue(value: PluginScalar, into: SortValueScratch): SortValue {
+	if (value === EmptyValue) return fillSortValue(into, SortType.BLANK, 0, "")
+	if (value instanceof CellError) return fillSortValue(into, SortType.ERROR, 0, "")
+	if (typeof value === "string") return fillSortValue(into, SortType.TEXT, 0, textSortKey(value, false))
+	if (typeof value === "boolean") return fillSortValue(into, SortType.BOOLEAN, value ? 1 : 0, "")
 
-	return { type: SortType.NUMBER, number: rawNumber(value) ?? 0, key: "" }
+	return fillSortValue(into, SortType.NUMBER, rawNumber(value) ?? 0, "")
 }
 
 // The span left after trimming blank lines from either end of `count` lines, `mode` 1 leading, 2 trailing, 3 both.
@@ -186,10 +186,11 @@ export class ShapeFunctions extends SheetFunctionPlugin {
 				if (keys.length * (byCol ? width : height) > MAX_ARRAY_CELLS) return unmodeledError()
 
 				const rows = array.data
+				const scratch = sortValueScratch()
 				const order = sortOrder(byCol ? width : height, keys, (key, item) => {
 					const line = at[key] ?? 0
 
-					return sortValue((byCol ? rows[line]?.[item] : rows[item]?.[line]) ?? EmptyValue)
+					return sortValue((byCol ? rows[line]?.[item] : rows[item]?.[line]) ?? EmptyValue, scratch)
 				})
 
 				return SimpleRangeValue.onlyValues(
@@ -233,8 +234,8 @@ export class ShapeFunctions extends SheetFunctionPlugin {
 			}
 
 			const count = byRows === false ? width : height
-			const values = columns.map(column => column.map(sortValue))
-			const order = sortOrder(count, keys, (key, item) => values[key]?.[item] ?? BLANK_SORT_VALUE)
+			const scratch = sortValueScratch()
+			const order = sortOrder(count, keys, (key, item) => sortValue(columns[key]?.[item] ?? EmptyValue, scratch))
 			const rows = array.data
 
 			return SimpleRangeValue.onlyValues(

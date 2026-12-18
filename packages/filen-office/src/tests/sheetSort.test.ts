@@ -128,6 +128,54 @@ describe("Excel's sort order", () => {
 	it("is stable over equal keys", () => {
 		expect(sorted([num(1), num(0), num(1), num(0)])).toEqual([1, 3, 0, 2])
 	})
+
+	it("spells a key's every part out whatever the text's length, none written over another", () => {
+		// No character ignored: each part as long as the text, the separators right after it.
+		const key = textSortKey("Éa", true)
+		const units = [...key].map(char => char.charCodeAt(0))
+
+		// Primary weights, separator, accents (É's, a's none), separator, cases (upper, lower), separator, none ignored.
+		expect(units.length).toBe(10)
+		expect([units[2], units[5], units[8], units[9]]).toEqual([1, 1, 1, 1])
+		expect(units[3]).toBeGreaterThan(1)
+		expect([units[4], units[6], units[7]]).toEqual([1, 2, 1])
+
+		// Past the shared scratch, and past one String.fromCharCode call.
+		const long = "Ab-é".repeat(9000)
+		const longKey = textSortKey(long, true)
+
+		expect(longKey.length).toBe(27_000 * 3 + 4)
+		expect(longKey.charCodeAt(longKey.length - 1)).toBe(1 + 9000)
+		expect(textSortKey("éa", true)).not.toBe(textSortKey("Éa", true))
+		expect(textSortKey("Éa", true)).toBe(key)
+	})
+
+	it("sorts by several keys from one object the reader refills, ranking equal texts alike", () => {
+		const rows: SortValue[][] = [
+			[text("b"), num(2)],
+			[text("a"), num(5)],
+			[text("B"), num(1)],
+			[blank, num(0)],
+			[text("a"), num(3)],
+			[num(7), text("x")],
+			[error, bool(true)]
+		]
+		const scratch = { type: SortType.BLANK as SortType, number: 0, key: "" }
+		const order = sortOrder(rows.length, [{ descending: false }, { descending: true }], (key, item) => {
+			const read = rows[item]?.[key] ?? blank
+
+			scratch.type = read.type
+			scratch.number = read.number
+			scratch.key = read.key
+
+			return scratch
+		})
+
+		// Number, then "a" twice by the second key descending, "b" and "B" equal on the first key, then the error and
+		// the blank.
+		expect([...order]).toEqual([5, 1, 4, 0, 2, 6, 3])
+		expect(order).toBeInstanceOf(Int32Array)
+	})
 })
 
 // --- Sessions ---

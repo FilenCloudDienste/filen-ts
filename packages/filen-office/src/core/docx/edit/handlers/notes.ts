@@ -1,6 +1,7 @@
 import { docxNotes } from "../../stories/notes"
 import { bindEditor } from "../../stories/headers"
 import { noteOptions } from "../../stories/sections"
+import { noteNumberFormats, notePositions, noteRestarts } from "../commands/notes"
 import type { DocumentCommandContext, DocumentHandlers, FeatureHandlers } from "../registry"
 
 // Footnotes and endnotes: insert, step between a note and its reference, delete, convert, numbering options
@@ -58,10 +59,19 @@ const document: DocumentHandlers = {
 	},
 	"note.options": {
 		enabled: writable,
+		// Only what the document's format holds (notePositions, noteNumberFormats, noteRestarts). An OpenDocument
+		// text numbers notes document-wide (text:notes-configuration): a section's numbering is the whole document's.
 		run: (context, command) => {
-			bindEditor(context.context, context.editor)
+			const edit = context.context
+			const { kind, position, format, restart } = command
 
-			return noteOptions(context.editor, command)
+			if (position !== undefined && !notePositions(edit, kind).includes(position)) return false
+			if (format !== undefined && !noteNumberFormats(edit).includes(format)) return false
+			if (restart !== undefined && !noteRestarts(edit, kind).includes(restart)) return false
+
+			bindEditor(edit, context.editor)
+
+			return noteOptions(context.editor, edit.format === "odt" ? { ...command, scope: "document" } : command)
 		}
 	}
 }

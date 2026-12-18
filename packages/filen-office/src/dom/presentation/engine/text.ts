@@ -22,6 +22,7 @@ import { transferableLayout } from "../../../core/presentation/text/transfer"
 import type { CallContext, EngineSession, TextCapability } from "../engine"
 import { writeTextMailbox } from "../textMailbox"
 import { renderNodeFor, renderSlideFor } from "./view"
+import { holdSlide } from "./residency"
 
 // The text capability. layoutText lays out a body the editor holds (not committed yet) in its shape's inheritance
 // chain and box, in this worker, the session's one measuring realm, so the editor's line breaks equal the
@@ -172,8 +173,20 @@ function childScale(shapes: readonly ShapeNode[], parent: number, horizontal: bo
 // The editor's start on one shape's body. The slide is rendered for the shape's text matrix (the render also reads
 // the shape's text context once per slide revision); the body is laid out here, in the session's measuring realm.
 export async function textSeedOf(context: CallContext, shape: ShapeRef): Promise<TextSeed> {
+	// A session that cannot lay text out refuses before anything is held.
+	const services = servicesOf(context.session)
+	// Its slide (or notes) kept parsed until the seed is read from it.
+	const release = holdSlide(context.session, shape.slide)
+
+	try {
+		return await textSeedHeld(context, shape, services)
+	} finally {
+		release()
+	}
+}
+
+async function textSeedHeld(context: CallContext, shape: ShapeRef, services: TextServices): Promise<TextSeed> {
 	const session = context.session
-	const services = servicesOf(session)
 	// A notes body (the notes pane's) on its notes page; any other on its slide.
 	const render = session.deck.slides.includes(shape.slide)
 		? await renderSlideFor(context, shape.slide)

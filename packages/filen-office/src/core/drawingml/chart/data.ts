@@ -1,4 +1,5 @@
 import { D, type DrawingReader } from "../reader"
+import { decodeXstring } from "../../xlsx/model/strings"
 import { formatNumber } from "./format"
 
 // Whether the chart part uses the 1904 date system (c:date1904 on its c:chartSpace).
@@ -71,7 +72,7 @@ function readNumbers(reader: DrawingReader, cache: number, budget: PointBudget):
 
 		if (!(index >= 0 && index < count)) return
 
-		const text = reader.text(reader.child(pt, D.C, "v")).trim()
+		const text = decodeXstring(reader.text(reader.child(pt, D.C, "v"))).trim()
 		const value = text === "" ? Number.NaN : Number(text)
 
 		numbers[index] = Number.isFinite(value) ? value : Number.NaN
@@ -88,7 +89,7 @@ function readStrings(reader: DrawingReader, cache: number, budget: PointBudget):
 	points.forEach((pt, position) => {
 		const index = pointIndex(reader, pt, position)
 
-		if (index >= 0 && index < count) strings[index] = reader.text(reader.child(pt, D.C, "v"))
+		if (index >= 0 && index < count) strings[index] = decodeXstring(reader.text(reader.child(pt, D.C, "v")))
 	})
 
 	return { count, numbers: null, strings, formatCode: "General" }
@@ -120,7 +121,7 @@ export function readCache(reader: DrawingReader, source: number, budget: PointBu
 	// c:tx may hold a literal c:v.
 	const literal = reader.child(source, D.C, "v")
 
-	return literal >= 0 ? { count: 1, numbers: null, strings: [reader.text(literal)], formatCode: "General" } : EMPTY
+	return literal >= 0 ? { count: 1, numbers: null, strings: [decodeXstring(reader.text(literal))], formatCode: "General" } : EMPTY
 }
 
 // Point labels of cached values (category names), formatted for numbers.

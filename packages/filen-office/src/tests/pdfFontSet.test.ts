@@ -447,7 +447,7 @@ describe("PDF font set", () => {
 		fonts.close()
 	})
 
-	it("embeds a permitted CFF face whole as FontFile3 /OpenType with glyph ids as codes", async () => {
+	it("embeds a permitted CFF face subset as FontFile3 /OpenType with glyph ids as codes", async () => {
 		const box = new Uint8Array(readFileSync(new URL("./fixtures/pdfFonts/box-cff.otf", import.meta.url)))
 		const fonts = new PdfFontSet({
 			assets,
@@ -467,10 +467,46 @@ describe("PDF font set", () => {
 
 		expect(font?.subtype).toBe("CIDFontType0")
 		expect(font?.program.dict["Subtype"]).toEqual(new PdfName("OpenType"))
-		expect(font?.program.data).toEqual(box)
+		expect(font?.baseFont).toMatch(/^[A-Z]{6}\+/)
+
+		// A subset program: the same glyph ids, only the tables a viewer reads.
+		const program = readSfnt(font?.program.data ?? new Uint8Array())
+
+		expect(program.cff).toBe(true)
+		expect(program.numGlyphs).toBe(readSfnt(box).numGlyphs)
+		expect(font?.program.data).not.toEqual(box)
 		expect(font?.cidToGid).toBeUndefined()
 		expect(Array.from(shaped.runs[0]?.glyphs ?? [])).toEqual([1, 1])
 		expect(font?.toUnicode.get(1)).toBe("A")
+
+		fonts.close()
+	})
+
+	it("embeds a CFF face that forbids subsetting whole, without a subset tag", async () => {
+		const box = new Uint8Array(readFileSync(new URL("./fixtures/pdfFonts/box-cff.otf", import.meta.url)))
+		const os2 = readSfnt(box).table("OS/2")
+
+		// OS/2 fsType: no subsetting (0x0100), installable otherwise.
+		new DataView(box.buffer).setUint16((os2?.offset ?? 0) + 8, 0x0100)
+
+		const fonts = new PdfFontSet({
+			assets,
+			resolve: () => ({
+				kind: "embedded",
+				key: "whole",
+				read: () => Promise.resolve(box),
+				fsType: 0x0100,
+				weight: 400,
+				italic: false,
+				substitute: "arimo"
+			})
+		})
+		const shaped = await shape(fonts, "A", { ...CALIBRI, family: "Box" })
+		const written = await write(fonts)
+		const font = written.get(shaped.runs[0]?.font ?? {})
+
+		expect(font?.program.data).toEqual(box)
+		expect(font?.baseFont).toBe(shaped.runs[0]?.font.postScriptName)
 
 		fonts.close()
 	})

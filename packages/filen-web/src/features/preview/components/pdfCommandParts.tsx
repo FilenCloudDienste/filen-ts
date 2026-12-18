@@ -37,13 +37,14 @@ import { MenuShortcut } from "@/components/ui/menuShortcut"
 // and Find; the page and the zoom as the status. The find field takes the groups' place while finding. Everything it
 // shows is the viewer's state, everything it does a viewer command.
 
-// The find field's view of the viewer: a query shows as searched (with its count) once its search finished.
+// The find field's view of the viewer: a query shows as searched (with its count) once its search finished, or once
+// a search under way found its first matches (counted as "more than" until it finishes).
 function findControls(state: PdfViewerState, dispatch: (command: PdfViewerCommand) => void): DocxFindControls {
 	return {
-		query: state.find.done ? state.find.query : "",
+		query: state.find.done || state.find.count > 0 ? state.find.query : "",
 		caseSensitive: state.find.caseSensitive,
 		count: state.find.count,
-		capped: state.find.capped,
+		capped: state.find.capped || !state.find.done,
 		active: state.find.active,
 		search: (query, caseSensitive) => {
 			dispatch({ type: "find.query", query, caseSensitive })

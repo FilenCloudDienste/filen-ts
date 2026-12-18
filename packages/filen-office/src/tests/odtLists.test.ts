@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { NumberingCounters, parseNumbering } from "../core/docx/numbering/index"
 import { PropsStore } from "../core/docx/props/index"
+import { levelStyle } from "../core/odt/write/writer"
 import { xml } from "./docxFixtures"
 import { documentXml, partText, translated } from "./odtFixtures"
 
@@ -283,5 +284,102 @@ describe("ODT lists", () => {
 			'<w:rPr><w:rFonts w:ascii="OpenSymbol" w:hAnsi="OpenSymbol" w:cs="OpenSymbol"/><w:b/><w:color w:val="C00000"/><w:sz w:val="18"/></w:rPr>'
 		)
 		expect(level(2)).not.toContain("<w:rPr>")
+	})
+
+	// style:num-format values as LibreOffice writes them (i18npool DefaultNumberingProvider identifiers) with the
+	// labels LibreOffice draws from the given start value on.
+	const SEQUENCES: readonly (readonly [string, string, number, readonly string[]])[] = [
+		["a", "", 26, ["z", "aa", "ab"]],
+		["a", ' style:num-letter-sync="true"', 26, ["z", "aa", "bb"]],
+		["A", "", 52, ["AZ", "BA"]],
+		["A", ' style:num-letter-sync="true"', 27, ["AA", "BB"]],
+		["а, б, .., аа, аб, ... (ru)", "", 29, ["я", "аа", "аб"]],
+		["А, Б, .., Аа, Бб, ... (ru)", "", 30, ["Аа", "Бб"]],
+		["А, Б, .., Аа, Аб, ... (uk)", "", 34, ["Аа", "Аб"]],
+		["α, β, ... (gr)", "", 5, ["ε", "στ", "ζ"]],
+		["Α, Β, ... (gr)", "", 15, ["ΙΕ"]],
+		["א, ב, ג, ...", "", 22, ["ת", "אא", "אב"]],
+		["א, י, ק, ...", "", 15, ["טו"]],
+		["ก, ข, ค, ...", "", 1, ["ก", "ข"]],
+		["١, ٢, ٣, ...", "", 12, ["١٢"]],
+		["१, २, ३, ...", "", 12, ["१२"]],
+		["ㄱ, ㄴ, ㄷ, ...", "", 14, ["ㅎ", "ㄱ"]],
+		["가, 나, 다, ...", "", 14, ["하", "가"]],
+		["ア, イ, ウ, ...", "", 1, ["ア", "イ"]],
+		["ｱ, ｲ, ｳ, ...", "", 1, ["ｱ", "ｲ"]],
+		["イ, ロ, ハ, ...", "", 1, ["イ", "ロ"]],
+		["ｲ, ﾛ, ﾊ, ...", "", 1, ["ｲ", "ﾛ"]],
+		["일, 이, 삼, ...", "", 10, ["십", "십일"]],
+		["일, 이, 삼, ... (ko-x-digital)", "", 10, ["일영", "일일"]],
+		["一, 二, 三, ... (ko)", "", 10, ["一零", "一一"]],
+		["1, 2, 3, ...", "", 10, ["１０", "１１"]],
+		["One", "", 3, ["Three"]],
+		["First", "", 3, ["Third"]],
+		["01, 02, 03, ...", "", 9, ["09", "10"]],
+		["001, 002, 003, ...", "", 9, ["009", "010"]],
+		["*, †, ‡, §, **, ††, ...", "", 4, ["§", "**"]]
+	]
+
+	it("numbers a level in LibreOffice's format: letters past z, other alphabets, words, zero padding", async () => {
+		for (const [format, sync, start, expected] of SEQUENCES) {
+			const style = `<text:list-style style:name="L5"><text:list-level-style-number text:level="1" style:num-format="${format}"${sync} text:start-value="${start}"/></text:list-style>`
+			const items = expected.map(() => "<text:list-item><text:p>x</text:p></text:list-item>").join("")
+			const translation = await translated({ styles: style, body: `<text:list text:style-name="L5">${items}</text:list>` })
+			const counters = new NumberingCounters(parseNumbering(xml(partText(translation, "word/numbering.xml")), new PropsStore()))
+			const labels = [...partText(translation, "word/document.xml").matchAll(/<w:numId w:val="(\d+)"\/>/g)].map(
+				match => counters.next(Number(match[1]), 0)?.text
+			)
+
+			expect(labels, format).toEqual(expected)
+			expect(translation.lossy.has("listLevel"), format).toBe(false)
+		}
+	})
+
+	it("keeps Word's nearest format for a LibreOffice sequence, and flags a format neither draws", async () => {
+		const numbering = async (format: string): Promise<string> =>
+			partText(
+				await translated({
+					styles: `<text:list-style style:name="L5"><text:list-level-style-number text:level="1" style:num-format="${format}"/></text:list-style>`,
+					body: '<text:list text:style-name="L5"><text:list-item><text:p>x</text:p></text:list-item></text:list>'
+				}),
+				"word/numbering.xml"
+			)
+
+		expect(await numbering("a")).toContain('<w:numFmt w:val="lowerLetter" w:format="a, b, .., aa, ab, ..."/>')
+		expect(await numbering("а, б, .., аа, бб, ... (ru)")).toContain(
+			'<w:numFmt w:val="russianLower" w:format="а, б, .., аа, бб, ... (ru)"/>'
+		)
+		expect(await numbering("001, 002, 003, ...")).toContain('<w:numFmt w:val="custom" w:format="001, 002, 003, ..."/>')
+
+		const unknown = await translated({
+			styles: '<text:list-style style:name="L5"><text:list-level-style-number text:level="1" style:num-format="㉠, ㉡, ㉢, ..."/></text:list-style>',
+			body: '<text:list text:style-name="L5"><text:list-item><text:p>x</text:p></text:list-item></text:list>'
+		})
+
+		expect(partText(unknown, "word/numbering.xml")).toContain('<w:numFmt w:val="decimal"/>')
+		expect(unknown.lossy.has("listLevel")).toBe(true)
+	})
+
+	it("writes each format back as the style:num-format it was read from", async () => {
+		for (const [format, sync] of SEQUENCES) {
+			const translation = await translated({
+				styles: `<text:list-style style:name="L5"><text:list-level-style-number text:level="1" style:num-format="${format}"${sync}/></text:list-style>`,
+				body: '<text:list text:style-name="L5"><text:list-item><text:p>x</text:p></text:list-item></text:list>'
+			})
+			const document = xml(partText(translation, "word/numbering.xml"))
+			let abstract = document.firstChildElement(document.documentElement())
+
+			while (abstract >= 0 && document.localName(abstract) !== "abstractNum") abstract = document.nextSiblingElement(abstract)
+
+			let level = document.firstChildElement(abstract)
+
+			while (level >= 0 && document.localName(level) !== "lvl") level = document.nextSiblingElement(level)
+
+			const markup = levelStyle(document, level, { face: family => family }, "text:list-level-style") ?? ""
+
+			expect(markup, format).toContain(` style:num-format="${format}"${sync}`)
+
+			if (sync === "") expect(markup, format).not.toContain("num-letter-sync")
+		}
 	})
 })

@@ -260,8 +260,14 @@ function manualHost(): { host: DocxHost; emit: (event: DocxEvent) => void; close
 	}
 }
 
-// `tables`: the batch carries the style and link tables (the first batch of a document does).
-function pagesEvent(pages: readonly DocxPageData[], final: boolean, tables = true): DocxEvent {
+// `tables`: the batch carries the style and link tables (the first batch of a document does). `pageCount`:
+// the layout's page count, by default up to the last page the batch carries (as the engine reports it).
+function pagesEvent(
+	pages: readonly DocxPageData[],
+	final: boolean,
+	tables = true,
+	pageCount = pages.reduce((count, page) => Math.max(count, page.index + 1), 0)
+): DocxEvent {
 	return {
 		type: "pages",
 		pages,
@@ -269,7 +275,7 @@ function pagesEvent(pages: readonly DocxPageData[], final: boolean, tables = tru
 		decorations: [],
 		links: tables ? TABLES.links : [],
 		final,
-		pageCount: pages.length
+		pageCount
 	}
 }
 
@@ -707,6 +713,40 @@ describe("DocxDocumentStore", () => {
 		// Everything in again: at once.
 		manual.emit(pagesEvent([page(3, ["d"])], true))
 		expect(shown()).toEqual([0, 1, 2, 3])
+		stop()
+	})
+
+	it("drops pages a final layout no longer has and never changes a published pages array", () => {
+		const manual = manualHost()
+		const store = new DocxDocumentStore({ host: manual.host, bytes: bytesSource(new Uint8Array(1)) })
+		const stop = store.subscribe(() => undefined)
+		const shown = (): (number | undefined)[] => store.getSnapshot().pages.map(page => page.index)
+
+		manual.emit(pagesEvent([page(0, ["a"]), page(1, ["b"]), page(2, ["c"]), page(3, ["d"])], true))
+		expect(shown()).toEqual([0, 1, 2, 3])
+
+		const before = store.getSnapshot().pages
+
+		// An edit re-lays out page 1 and the document shrinks to two pages.
+		const relaid = page(1, ["b2"])
+
+		manual.emit(pagesEvent([relaid], true, false, 2))
+
+		const after = store.getSnapshot()
+
+		expect(shown()).toEqual([0, 1])
+		expect(after.pageCount).toBe(2)
+		expect(after.pages[1]).toBe(relaid)
+		expect(after.pages).not.toBe(before)
+		expect(before.map(page => page.index)).toEqual([0, 1, 2, 3])
+
+		// A shrink with no page laid out again still drops the rest.
+		manual.emit(pagesEvent([], true, false, 1))
+		expect(shown()).toEqual([0])
+
+		// A non-final batch never drops pages: its count may lag the layout.
+		manual.emit(pagesEvent([page(1, ["b3"]), page(2, ["c3"])], false, false, 1))
+		expect(shown()).toEqual([0, 1, 2])
 		stop()
 	})
 })

@@ -46,6 +46,19 @@ describe("selection stats", () => {
 		})
 	})
 
+	it("counts an error whose stored text reads as a formula as an error", async () => {
+		const body = sheetBody([[5], [6]]).replace("</row></sheetData>", '<c r="B2" t="e"><v>=1+1</v></c></row></sheetData>')
+		const { session } = await openKeys({ sheets: [{ name: "One", body }] })
+
+		expect(await session.query("selectionStats", { sheet: 0, ranges: [range(0, 0, 1, 1)] })).toMatchObject({
+			count: 3,
+			numericCount: 2,
+			sum: "",
+			average: "",
+			error: true
+		})
+	})
+
 	it("leaves out hidden rows and columns", async () => {
 		const body = sheetBody([
 			[1, 10],

@@ -39,6 +39,8 @@ async function openMenu(chartsheet: boolean): Promise<void> {
 						paste: () => undefined,
 						insertCells: () => undefined,
 						deleteCells: () => undefined,
+						freeze: () => undefined,
+						freezeOrigin: () => ({ row: 0, col: 0 }),
 						formatCells: () => undefined
 					}}
 					items={[{ id: "charts", node: <ContextMenuItem>Edit chart…</ContextMenuItem> }]}

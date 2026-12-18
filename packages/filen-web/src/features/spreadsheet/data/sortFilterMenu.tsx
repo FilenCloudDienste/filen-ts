@@ -2,7 +2,7 @@ import type { ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { ArrowDownAZIcon, ArrowDownZAIcon, ChevronDownIcon, FilterIcon, FilterXIcon, ListFilterIcon, RefreshCwIcon } from "lucide-react"
-import type { SheetGridState } from "@filen/office/react/sheet"
+import type { GridFields } from "@/features/spreadsheet/hooks/useGridFields"
 import { Button } from "@/components/ui/button"
 import {
 	DropdownMenu,
@@ -21,7 +21,15 @@ import { isTextSheetKind } from "@/features/spreadsheet/lib/sheetHosts"
 // The toolbar's sort and filter menu, beside Find: sort the selection (or the data around the active cell) by the
 // active column, the custom sort dialog, and the autofilter: on or off, cleared, applied again (a text file sorts,
 // and holds no filter). Filter's keys are the ribbon's (sheetToolbar.tsx keys): the binding in effect, none when unbound.
-export function SortFilterMenu({ grid, disabled, filterKeys }: { grid: SheetGridState; disabled: boolean; filterKeys?: ReactNode }) {
+export function SortFilterMenu({
+	grid,
+	disabled,
+	filterKeys
+}: {
+	grid: GridFields<"layout" | "selection">
+	disabled: boolean
+	filterKeys?: ReactNode
+}) {
 	const { t } = useTranslation("preview")
 	const model = grid.model
 	const filtered = clearTarget(grid.layout, grid.selection.active.row, grid.selection.active.col) !== null

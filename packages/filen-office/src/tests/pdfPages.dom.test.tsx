@@ -358,8 +358,91 @@ describe("PdfPages", () => {
 
 		expect(pages[1]?.cleanup).toHaveBeenCalledTimes(1)
 		expect(canvas?.width).toBe(0)
-		expect(pageElement(2).querySelector(".text-layer")?.childElementCount).toBe(0)
+		// The page's view is gone; its sized slot stays, still watched.
+		expect(pageElement(2).childElementCount).toBe(0)
+		expect(pageElement(2).style.height).toBe("150px")
+		expect(observer("evict").elements.has(pageElement(2))).toBe(true)
 		expect(pageElement(2).dataset["rendered"]).toBe("false")
+	})
+
+	it("mounts a page view only near the view, so a zoom, a turn or a find re-renders none of the pages far from it", async () => {
+		// Page 7 is twice as tall as the rest.
+		const pages = Array.from({ length: 400 }, (_, index) => fakePage([`page ${String(index + 1)}`], [], index === 6 ? 200 : 100))
+		const { pdfjs, opened } = fakePdfJs(pages)
+
+		await mount(pdfjs, opened)
+		await show(1)
+		await show(7)
+		fire("evict", 7, false)
+		await settle()
+
+		// Only page 1 holds a view; every other page is an empty, sized slot.
+		expect(host.querySelectorAll("canvas")).toHaveLength(1)
+		expect(host.querySelectorAll(".text-layer")).toHaveLength(1)
+		expect(pageElement(400).childElementCount).toBe(0)
+
+		const viewports = (): number => pages.slice(1).reduce((sum, page) => sum + page.getViewport.mock.calls.length, 0)
+		const before = viewports()
+
+		act(() => {
+			latest.viewer?.dispatch({ type: "zoom.set", scale: 2 })
+		})
+		await settle()
+
+		// No page but the mounted one is asked for a viewport; the slots still follow the zoom, a page read keeping its
+		// own size while unmounted.
+		expect(viewports()).toBe(before)
+		expect(pageElement(400).style.width).toBe("200px")
+		expect(pageElement(400).style.height).toBe("200px")
+		expect(pageElement(7).style.height).toBe("400px")
+
+		act(() => {
+			latest.viewer?.dispatch({ type: "rotate.clockwise" })
+		})
+		await settle()
+
+		expect(viewports()).toBe(before)
+		expect(pageElement(7).style.width).toBe("400px")
+		expect(pageElement(7).style.height).toBe("200px")
+
+		act(() => {
+			latest.viewer?.dispatch({ type: "find.open" })
+			latest.viewer?.dispatch({ type: "find.query", query: "page 30" })
+		})
+		await settle()
+
+		expect(viewports()).toBe(before)
+		expect(host.querySelectorAll("canvas")).toHaveLength(1)
+	})
+
+	it("keeps a page's links and its revealed match across its view leaving and coming back", async () => {
+		const pages = [fakePage(["one"]), fakePage(["needle"], [{ subtype: "Link", rect: [0, 0, 10, 10], url: "https://example.com/" }])]
+		const { pdfjs, opened } = fakePdfJs(pages)
+
+		await mount(pdfjs, opened)
+		await show(1)
+
+		act(() => {
+			latest.viewer?.dispatch({ type: "find.open" })
+			latest.viewer?.dispatch({ type: "find.query", query: "needle" })
+		})
+		await settle()
+		await show(2)
+
+		expect(scrolled.at(-1)?.textContent).toBe("needle")
+		expect(pageElement(2).querySelectorAll("a")).toHaveLength(1)
+
+		const scrolls = scrolled.length
+
+		fire("evict", 2, false)
+		await settle()
+		await show(2)
+
+		// Painted again, without scrolling the view back to a match already revealed, nor fetching the links again.
+		expect(pageElement(2).querySelector(".highlight.selected")?.textContent).toBe("needle")
+		expect(scrolled).toHaveLength(scrolls)
+		expect(pages[1]?.getAnnotations).toHaveBeenCalledTimes(1)
+		expect(pageElement(2).querySelectorAll("a")).toHaveLength(1)
 	})
 
 	it("removes pdf.js's measuring canvases once the last text layer goes, not while another stays", async () => {
@@ -1108,6 +1191,66 @@ describe("PdfPages revisions", () => {
 		expect(pageElement(2).querySelector(".text-layer")?.textContent).toBe("edited")
 	})
 
+	it("reads the size of a page with no view again from a new document that turned, removed or moved it", async () => {
+		// Page 3 is twice as tall as the rest.
+		const pages = [fakePage(["one"]), fakePage(["two"]), fakePage(["three"], [], 200)]
+		const { pdfjs, document: pdf } = fakePdfJs(pages)
+		const root = createRoot(host)
+
+		roots.push(root)
+		act(() => {
+			root.render(
+				<Revision
+					pdfjs={pdfjs}
+					document={pdf}
+				/>
+			)
+		})
+		await settle()
+		await show(1)
+		await show(2)
+		await show(3)
+		fire("evict", 2, false)
+		fire("evict", 3, false)
+		await settle()
+
+		expect(pageElement(2).childElementCount).toBe(0)
+		expect(pageElement(2).style.height).toBe("150px")
+		expect(pageElement(3).style.height).toBe("300px")
+
+		// Page 2 turned by its own /Rotate while it has no view.
+		act(() => {
+			root.render(
+				<Revision
+					pdfjs={pdfjs}
+					document={revised(pdf, { 2: fakePage(["two"], [], 200, 90) })}
+				/>
+			)
+		})
+		await settle()
+
+		expect(pageElement(2).style.width).toBe("300px")
+		expect(pageElement(2).style.height).toBe("150px")
+		expect(pageElement(3).style.height).toBe("300px")
+
+		// Page 2 removed: the tall page moves up into its slot, and the slot it left goes.
+		const removed: PdfDomDocument = { ...pdf, numPages: 2, getPage: n => Promise.resolve(pages[n === 2 ? 2 : 0] as FakePage) }
+
+		act(() => {
+			root.render(
+				<Revision
+					pdfjs={pdfjs}
+					document={removed}
+				/>
+			)
+		})
+		await settle()
+
+		expect(pageElement(2).style.width).toBe("150px")
+		expect(pageElement(2).style.height).toBe("300px")
+		expect(host.querySelector('[data-page="3"]')).toBeNull()
+	})
+
 	it("renders an edited page at once, while a zoom still waits for its steps to pause", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
 
@@ -1538,6 +1681,11 @@ describe("usePdfDocument sources", () => {
 })
 
 describe("find", () => {
+	// Some tests here speed up the clock; it must not outlive a failed assertion.
+	afterEach(() => {
+		vi.restoreAllMocks()
+	})
+
 	it("paints the matches into the text layer and moves the current one", async () => {
 		const pages = [fakePage(["alpha ", "beta"]), fakePage(["beta gamma"])]
 		const { pdfjs, opened } = fakePdfJs(pages)
@@ -1576,6 +1724,195 @@ describe("find", () => {
 		await settle()
 		expect(host.querySelectorAll(".highlight")).toHaveLength(0)
 		expect(pageElement(1).querySelector(".text-layer")?.textContent).toBe("alpha beta")
+	})
+
+	it("shows the matches found so far while later pages are still read, keeping the current one", async () => {
+		const third = Promise.withResolvers<{ items: unknown[] }>()
+		const pages = [fakePage(["beta"]), fakePage(["beta"]), { ...fakePage(["beta"]), getTextContent: () => third.promise }]
+		const { pdfjs, opened } = fakePdfJs(pages)
+
+		await mount(pdfjs, opened)
+
+		// Every slice is used up at once, and the hand-overs are far enough apart.
+		let now = 0
+
+		vi.spyOn(performance, "now").mockImplementation(() => (now += 1000))
+
+		act(() => {
+			latest.viewer?.dispatch({ type: "find.query", query: "beta" })
+		})
+		await settle()
+
+		expect(latest.viewer?.state.find).toMatchObject({ query: "beta", done: false, count: 2, active: 0 })
+
+		act(() => {
+			latest.viewer?.dispatch({ type: "find.next" })
+		})
+		await settle()
+		third.resolve({ items: [{ str: "beta", hasEOL: false }] })
+		await settle()
+
+		expect(latest.viewer?.state.find).toMatchObject({ query: "beta", done: true, count: 3, active: 1 })
+	})
+
+	it("stops a step at the last match found while the search runs, and wraps once it is complete", async () => {
+		const third = Promise.withResolvers<{ items: unknown[] }>()
+		const pages = [fakePage(["beta"]), fakePage(["beta"]), { ...fakePage(["beta"]), getTextContent: () => third.promise }]
+		const { pdfjs, opened } = fakePdfJs(pages)
+
+		await mount(pdfjs, opened)
+
+		let now = 0
+
+		vi.spyOn(performance, "now").mockImplementation(() => (now += 1000))
+
+		const step = async (type: "find.next" | "find.previous"): Promise<void> => {
+			act(() => {
+				latest.viewer?.dispatch({ type })
+			})
+			await settle()
+		}
+
+		act(() => {
+			latest.viewer?.dispatch({ type: "find.query", query: "beta" })
+		})
+		await settle()
+		expect(latest.viewer?.state.find).toMatchObject({ done: false, count: 2, active: 0 })
+
+		await step("find.next")
+		await step("find.next")
+		expect(latest.viewer?.state.find).toMatchObject({ done: false, count: 2, active: 1 })
+		await step("find.previous")
+		await step("find.previous")
+		expect(latest.viewer?.state.find).toMatchObject({ done: false, count: 2, active: 0 })
+
+		third.resolve({ items: [{ str: "beta", hasEOL: false }] })
+		await settle()
+		expect(latest.viewer?.state.find).toMatchObject({ done: true, count: 3, active: 0 })
+
+		await step("find.previous")
+		expect(latest.viewer?.state.find).toMatchObject({ done: true, count: 3, active: 2 })
+		await step("find.next")
+		expect(latest.viewer?.state.find).toMatchObject({ done: true, count: 3, active: 0 })
+	})
+
+	it("steps Previous to the last match found when every one so far is before the page searched from", async () => {
+		const scroll = stubLayout(400, 300)
+		const fourth = Promise.withResolvers<{ items: unknown[] }>()
+		const pages = [
+			fakePage(["beta"], [], 200),
+			fakePage(["beta"], [], 200),
+			fakePage(["none"], [], 200),
+			{ ...fakePage(["beta"], [], 200), getTextContent: () => fourth.promise }
+		]
+		const { pdfjs, opened } = fakePdfJs(pages)
+
+		await mount(pdfjs, opened)
+
+		const scroller = host.firstElementChild as HTMLElement
+
+		scroll.top = 632
+		scroller.dispatchEvent(new Event("scroll"))
+		await settle()
+		expect(latest.viewer?.state.page).toBe(3)
+
+		let now = 0
+
+		vi.spyOn(performance, "now").mockImplementation(() => (now += 1000))
+
+		act(() => {
+			latest.viewer?.dispatch({ type: "find.query", query: "beta" })
+		})
+		await settle()
+		expect(latest.viewer?.state.find).toMatchObject({ done: false, count: 2, active: -1 })
+
+		act(() => {
+			latest.viewer?.dispatch({ type: "find.previous" })
+		})
+		await settle()
+		expect(latest.viewer?.state.find).toMatchObject({ done: false, count: 2, active: 1 })
+	})
+
+	it("keeps Next from jumping back while every match so far is before the page searched from", async () => {
+		const scroll = stubLayout(400, 300)
+		const fourth = Promise.withResolvers<{ items: unknown[] }>()
+		const pages = [
+			fakePage(["beta"], [], 200),
+			fakePage(["beta"], [], 200),
+			fakePage(["none"], [], 200),
+			{ ...fakePage(["beta"], [], 200), getTextContent: () => fourth.promise }
+		]
+		const { pdfjs, opened } = fakePdfJs(pages)
+
+		await mount(pdfjs, opened)
+
+		const scroller = host.firstElementChild as HTMLElement
+
+		scroll.top = 632
+		scroller.dispatchEvent(new Event("scroll"))
+		await settle()
+		expect(latest.viewer?.state.page).toBe(3)
+
+		let now = 0
+
+		vi.spyOn(performance, "now").mockImplementation(() => (now += 1000))
+
+		act(() => {
+			latest.viewer?.dispatch({ type: "find.query", query: "beta" })
+		})
+		await settle()
+		expect(latest.viewer?.state.find).toMatchObject({ done: false, count: 2, active: -1 })
+
+		act(() => {
+			latest.viewer?.dispatch({ type: "find.next" })
+		})
+		await settle()
+		expect(latest.viewer?.state.find).toMatchObject({ done: false, count: 2, active: -1 })
+
+		fourth.resolve({ items: [{ str: "beta", hasEOL: false }] })
+		await settle()
+		expect(latest.viewer?.state.find).toMatchObject({ done: true, count: 3, active: 2 })
+	})
+
+	it("searches a new document afresh, from its first match on", async () => {
+		const { pdfjs, document: before } = fakePdfJs([fakePage(["beta"]), fakePage(["beta"]), fakePage(["beta"])])
+		const { document: after } = fakePdfJs([fakePage(["beta"])])
+		const root = createRoot(host)
+
+		roots.push(root)
+		act(() => {
+			root.render(
+				<Revision
+					pdfjs={pdfjs}
+					document={before}
+				/>
+			)
+		})
+		await settle()
+
+		act(() => {
+			latest.viewer?.dispatch({ type: "find.query", query: "beta" })
+		})
+		await settle()
+		act(() => {
+			latest.viewer?.dispatch({ type: "find.next" })
+			latest.viewer?.dispatch({ type: "find.next" })
+		})
+		await settle()
+		expect(latest.viewer?.state.find).toMatchObject({ done: true, count: 3, active: 2 })
+
+		act(() => {
+			root.render(
+				<Revision
+					pdfjs={pdfjs}
+					document={after}
+				/>
+			)
+		})
+		await settle()
+
+		expect(latest.viewer?.state.find).toMatchObject({ open: true, query: "beta", done: true, count: 1, active: 0 })
+		expect(latest.viewer?.pages.find.active).toBe(0)
 	})
 
 	it("brings the page of a match into view when its text is not shown yet", async () => {

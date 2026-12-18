@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import {
 	nameBoxNames,
 	nameBoxSelection,
@@ -101,6 +101,43 @@ describe("name box", () => {
 	it("lists the names a sheet can go to, sorted, its own hiding the workbook's", () => {
 		expect(nameBoxNames(1, sheets, names)).toEqual(["Alias", "Print_Area", "Totals", "Whole"])
 		expect(nameBoxNames(2, sheets, names)).toEqual(["Alias", "Other", "Totals", "Whole"])
+	})
+
+	it("looks names up as a pass in order would: the first of a scope's names wins whatever its case", () => {
+		const twice: NameBoxDefinedNames = [
+			{ name: "Spot", sheet: null, formula: "Data!$A$1" },
+			{ name: "SPOT", sheet: null, formula: "Data!$B$2" },
+			{ name: "spot", sheet: 1, formula: "Data!$C$3" },
+			{ name: "Spot", sheet: 1, formula: "Data!$D$4" }
+		]
+		const at = (input: string, own: number) => {
+			const target = parseNameBox(input)
+
+			return target === null ? null : resolveNameBox(target, own, sheets, twice)
+		}
+
+		expect(at("spot", 2)).toEqual({ sheet: 1, range: { startRow: 0, startCol: 0, endRow: 0, endCol: 0 } })
+		expect(at("SPOT", 1)).toEqual({ sheet: 1, range: { startRow: 2, startCol: 2, endRow: 2, endCol: 2 } })
+		expect(nameBoxNames(1, sheets, twice)).toEqual(["Spot"])
+		expect(nameBoxNames(2, sheets, twice)).toEqual(["Spot"])
+	})
+
+	it("lists thousands of names in one pass over them, not one pass per name", () => {
+		const many: NameBoxDefinedNames = Array.from({ length: 2000 }, (_, k) => ({
+			name: `Name${String(k)}`,
+			sheet: k % 2 === 0 ? null : 1,
+			formula: k % 3 === 0 ? `Name${String(k + 1)}` : `Data!$A$${String(k + 1)}`
+		}))
+		const upper = vi.spyOn(String.prototype, "toUpperCase")
+
+		try {
+			expect(nameBoxNames(1, sheets, many)).toHaveLength(2000)
+			expect(nameBoxNames(2, sheets, many).length).toBeGreaterThan(0)
+			// A few per name (its key, the lookups it follows); a pass per name would be millions.
+			expect(upper.mock.calls.length).toBeLessThan(many.length * 12)
+		} finally {
+			upper.mockRestore()
+		}
 	})
 
 	it("selects a place grown to the merges it cuts, from its top-left cell", () => {

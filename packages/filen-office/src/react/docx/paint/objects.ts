@@ -23,42 +23,6 @@ function mediaKey(image: DrawingImage): { partName: string; type: string } | und
 	return partName === undefined || type.length === 0 ? undefined : { partName, type }
 }
 
-// One measuring context per document, made when first asked for (null: the document has none); a document gone takes
-// its context with it.
-const measureContexts = new WeakMap<Document, CanvasRenderingContext2D | null>()
-
-function measureContext(document: Document): CanvasRenderingContext2D | null {
-	let context = measureContexts.get(document)
-
-	if (context === undefined) {
-		try {
-			context = document.createElement("canvas").getContext("2d")
-		} catch {
-			context = null
-		}
-
-		measureContexts.set(document, context)
-	}
-
-	return context
-}
-
-// Advance widths through a canvas of the document (text a drawing wraps); NaN without one (the painter
-// then estimates). Every painter of a document (pages, sheet charts and objects) shares one context: the font is set
-// on each call.
-export function textMeasurer(document: Document): (text: string, font: string) => number {
-	let context: CanvasRenderingContext2D | null | undefined
-
-	return (text, font) => {
-		if (context === undefined) context = measureContext(document)
-		if (context === null) return Number.NaN
-
-		context.font = font
-
-		return context.measureText(text).width
-	}
-}
-
 // The names objects are given for assistive technology, in the host's language.
 export interface DocxObjectLabels {
 	// A legacy form check box (FORMCHECKBOX); its state is told by aria-checked.
@@ -307,7 +271,6 @@ async function paintDrawingObject(
 	const svg = paintDrawing(data.drawing, {
 		document: options.document,
 		idPrefix: `fod${++drawingCounter}-`,
-		measureText: textMeasurer(options.document),
 		shade(image, paint, localScale) {
 			holder.shader.register(object, data.drawing.width, image, paint, localScale)
 		},

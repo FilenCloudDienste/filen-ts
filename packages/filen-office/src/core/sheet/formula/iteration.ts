@@ -1,4 +1,6 @@
 import { CellError, ErrorType, HyperFormula, type SimpleCellAddress } from "hyperformula"
+import { forgetCriteria } from "./criteriaCache"
+import { forgetExactSearches } from "./exactSearch"
 import { rawValue } from "./functions/plugin"
 
 // Circles in the engine's dependency graph as Excel calculates them, in place of the engine's #CYCLE!. Iterating
@@ -163,6 +165,11 @@ function flush(): void {
 		vertex.setCellValue(value)
 	}
 
+	// The circle's values change here and in its rounds below unreported: no search reads an index of them, no
+	// criteria function a result kept.
+	forgetExactSearches(evaluator.dependencyGraph)
+	forgetCriteria(evaluator.dependencyGraph)
+
 	if (iteration !== null && (!seededAll || circle.recalculateSeeded)) {
 		const rounds = Math.min(iteration.count, Math.floor(MAX_EVALUATIONS / Math.max(1, formulas.length)))
 
@@ -174,6 +181,11 @@ function flush(): void {
 			for (const vertex of formulas) {
 				const previous = vertex.valueOrUndef()
 				const next = evaluator.recomputeFormulaVertexValue(vertex)
+
+				if (next !== previous) {
+					forgetExactSearches(evaluator.dependencyGraph)
+					forgetCriteria(evaluator.dependencyGraph)
+				}
 
 				if (still && !settled(previous, next, iteration.delta)) still = false
 			}

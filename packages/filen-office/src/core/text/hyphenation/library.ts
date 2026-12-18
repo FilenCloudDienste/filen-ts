@@ -12,6 +12,9 @@ export interface HyphenationAssets {
 	read(file: string): Promise<Uint8Array>
 }
 
+// Resolved tags, memoised for the per-run lookups. The keys are document text (w:lang, fo:language), so the map is
+// emptied once it passes KNOWN_LIMIT: a file carrying very many distinct tags cannot grow it for the realm's life.
+const KNOWN_LIMIT = 256
 const known = new Map<string, number>()
 
 // The pattern set for a BCP 47 tag (w:lang, fo:language with fo:country), as 1 + its index; 0 when none is
@@ -40,9 +43,16 @@ export function hyphenationLanguage(tag: string | undefined): number {
 		}
 	}
 
+	if (known.size >= KNOWN_LIMIT) known.clear()
+
 	known.set(tag, found)
 
 	return found
+}
+
+// How many tags are memoised (at most KNOWN_LIMIT).
+export function knownHyphenationTags(): number {
+	return known.size
 }
 
 const Load = { NONE: 0, LOADING: 1, READY: 2, FAILED: 3 } as const

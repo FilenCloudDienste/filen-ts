@@ -23,14 +23,75 @@ export interface PdfDecodedImage {
 	readonly rgba: Uint8Array
 	// The pixels are upright (the decoder applied the EXIF orientation), so the writer does not apply it again.
 	readonly oriented?: boolean
+	// Fewer pixels than the source has (scaled down to a target).
+	readonly reduced?: boolean
 }
 
-// Decodes what PDF cannot take as is. Refusals throw PdfWriteError ("imageUnsupported", "imageTooLarge").
+// The pixels an upright picture needs where it is drawn (its placed size at the writer's resolution).
+export interface PdfImageTarget {
+	readonly width: number
+	readonly height: number
+}
+
+// The pixel size a picture's header declares, passed to a decoder only when its pixels are stored upright (no
+// orientation to apply), so it can decode straight to a reduced size.
+export interface PdfImageSize {
+	readonly width: number
+	readonly height: number
+}
+
+// A picture re-encoded as baseline JPEG at fewer pixels, upright.
+export interface PdfReencodedJpeg {
+	readonly width: number
+	readonly height: number
+	readonly bytes: Uint8Array
+}
+
+// Decodes what PDF cannot take as is. Refusals throw PdfWriteError ("imageUnsupported", "imageTooLarge"). The pixels
+// returned belong to the writer, which changes them in place.
 export interface PdfImageDecoder {
-	decode(data: PdfImageData, format: PdfImageFormat, maxPixels: number): Promise<PdfDecodedImage>
+	// With a target, the decoder may scale the picture down to it (reducedSize), never below it, and says so.
+	decode(
+		data: PdfImageData,
+		format: PdfImageFormat,
+		maxPixels: number,
+		target?: PdfImageTarget,
+		upright?: PdfImageSize
+	): Promise<PdfDecodedImage>
+	// A JPEG scaled down to `target` (reducedSize) and encoded again at `quality` (0-1); undefined when it cannot.
+	reencodeJpeg?(
+		data: PdfImageData,
+		target: PdfImageTarget,
+		quality: number,
+		maxPixels: number,
+		upright?: PdfImageSize
+	): Promise<PdfReencodedJpeg | undefined>
 }
 
 export const DEFAULT_MAX_IMAGE_PIXELS = 50_000_000
+
+// Pixels per inch kept for a picture drawn at a known size (LibreOffice's "Reduce image resolution" default).
+export const DEFAULT_IMAGE_RESOLUTION = 300
+
+// A picture is scaled down only when that drops at least this share of its width and of its height: a smaller
+// step costs a resampling blur for little gain.
+const REDUCE_BELOW = 0.75
+
+// The size an upright picture of width × height is scaled down to for `target`, keeping its aspect ratio and at
+// least the target on both axes; undefined when it stays as it is.
+export function reducedSize(
+	width: number,
+	height: number,
+	target: PdfImageTarget
+): { readonly width: number; readonly height: number } | undefined {
+	if (!(width > 0 && height > 0 && target.width > 0 && target.height > 0)) return undefined
+
+	const scale = Math.max(target.width / width, target.height / height)
+
+	if (!(scale <= REDUCE_BELOW)) return undefined
+
+	return { width: Math.max(1, Math.ceil(width * scale)), height: Math.max(1, Math.ceil(height * scale)) }
+}
 
 // A source read in windows, so walking a PNG's chunks or a JPEG's segments reads headers, not pixel data.
 export class ByteSource {
@@ -247,16 +308,19 @@ export interface PngInfo {
 	readonly interlaced: boolean
 	readonly palette: Uint8Array | undefined
 	readonly transparency: Uint8Array | undefined
+	// The eXIf chunk's orientation 1-8 (1 without one), which some platform decoders apply.
+	readonly orientation: number
 	// The IDAT payloads in order (the zlib stream split across chunks).
 	readonly data: readonly (readonly [number, number])[]
 }
 
-// Walks the chunks (PNG §5.3): only headers are read, plus PLTE and tRNS.
+// Walks the chunks (PNG §5.3): only headers are read, plus PLTE, tRNS and eXIf.
 export async function readPng(source: ByteSource): Promise<PngInfo | undefined> {
 	let at = 8
 	let header: Uint8Array | undefined
 	let palette: Uint8Array | undefined
 	let transparency: Uint8Array | undefined
+	let orientation = 1
 	const data: [number, number][] = []
 
 	while (at + 8 <= source.size) {
@@ -272,7 +336,13 @@ export async function readPng(source: ByteSource): Promise<PngInfo | undefined> 
 		else if (type === 0x504c5445) palette = (await source.read(start, Math.min(length, 768))).slice()
 		else if (type === 0x74524e53) transparency = (await source.read(start, Math.min(length, 256))).slice()
 		else if (type === 0x49444154) data.push([start, end])
-		else if (type === 0x49454e44) break
+		else if (type === 0x65584966 && length >= 8) {
+			// A TIFF header straight away (PNG 3rd edition §11.3.4.1).
+			const exif = await source.read(start, Math.min(length, 4096))
+			const marker = u32(exif, 0)
+
+			if (marker === 0x49492a00 || marker === 0x4d4d002a) orientation = exifOrientation(exif, 0)
+		} else if (type === 0x49454e44) break
 
 		at = end + 4
 	}
@@ -292,6 +362,7 @@ export async function readPng(source: ByteSource): Promise<PngInfo | undefined> 
 		interlaced: header[12] === 1,
 		palette,
 		transparency,
+		orientation,
 		data
 	}
 }
@@ -352,7 +423,13 @@ export function pngPassthrough(png: PngInfo): boolean {
 interface DecoderGlobals {
 	readonly createImageBitmap: (
 		blob: unknown,
-		options: { readonly premultiplyAlpha: "none"; readonly colorSpaceConversion: "none" }
+		options: {
+			readonly premultiplyAlpha: "none"
+			readonly colorSpaceConversion: "none"
+			readonly resizeWidth?: number
+			readonly resizeHeight?: number
+			readonly resizeQuality?: "high"
+		}
 	) => Promise<{ readonly width: number; readonly height: number; close(): void }>
 	readonly OffscreenCanvas: new (
 		width: number,
@@ -361,9 +438,12 @@ interface DecoderGlobals {
 		width: number
 		height: number
 		getContext(type: "2d"): {
-			drawImage(image: unknown, x: number, y: number): void
+			imageSmoothingEnabled: boolean
+			imageSmoothingQuality: "low" | "medium" | "high"
+			drawImage(image: unknown, x: number, y: number, width: number, height: number): void
 			getImageData(x: number, y: number, width: number, height: number): { readonly data: Uint8ClampedArray }
 		} | null
+		convertToBlob?(options: { readonly type: string; readonly quality: number }): Promise<PdfBlobLike & { readonly type: string }>
 	}
 	readonly Blob: new (parts: readonly unknown[], options: { readonly type: string }) => PdfBlobLike
 }
@@ -428,41 +508,109 @@ export function platformImageDecoder(): PdfImageDecoder | undefined {
 
 	const frames = geckoPngDecoder(globalThis)
 
-	return {
-		async decode(data, format, maxPixels) {
-			const frame = format === "png" && frames !== undefined ? await decodedFrame(frames, data) : undefined
-			const blob = data instanceof Uint8Array ? new platform.Blob([data], { type: MIME[format] }) : data
-			let bitmap: { readonly width: number; readonly height: number; close(): void }
+	// The picture drawn on a canvas of its own size, or of its reduced size for `target` (so neither the canvas nor
+	// the pixels read back are ever full size then); `use` reads the canvas before it is released. With the
+	// `upright` size the header declares, the bitmap itself is decoded at the reduced size, so no full-size copy of
+	// the pixels exists at all.
+	const drawn = async <T>(
+		data: PdfImageData,
+		format: PdfImageFormat,
+		maxPixels: number,
+		target: PdfImageTarget | undefined,
+		upright: PdfImageSize | undefined,
+		use: (
+			canvas: InstanceType<DecoderGlobals["OffscreenCanvas"]>,
+			context: NonNullable<ReturnType<InstanceType<DecoderGlobals["OffscreenCanvas"]>["getContext"]>>,
+			width: number,
+			height: number,
+			reduced: boolean
+		) => Promise<T>
+	): Promise<T> => {
+		if (upright !== undefined && upright.width * upright.height > maxPixels)
+			throw new PdfWriteError("imageTooLarge", `The image declares ${upright.width * upright.height} pixels`)
 
-			try {
-				bitmap = frame ?? (await platform.createImageBitmap(blob, { premultiplyAlpha: "none", colorSpaceConversion: "none" }))
-			} catch {
-				throw new PdfWriteError("imageUnsupported", `The platform cannot decode this ${format} image`)
-			}
+		const frame = format === "png" && frames !== undefined ? await decodedFrame(frames, data) : undefined
+		const resize =
+			frame === undefined && target !== undefined && upright !== undefined
+				? reducedSize(upright.width, upright.height, target)
+				: undefined
+		let bitmap: { readonly width: number; readonly height: number; close(): void }
 
-			try {
-				const { width, height } = bitmap
+		try {
+			bitmap =
+				frame ??
+				(await platform.createImageBitmap(
+					data instanceof Uint8Array ? new platform.Blob([data], { type: MIME[format] }) : data,
+					resize === undefined
+						? { premultiplyAlpha: "none", colorSpaceConversion: "none" }
+						: {
+								premultiplyAlpha: "none",
+								colorSpaceConversion: "none",
+								resizeWidth: resize.width,
+								resizeHeight: resize.height,
+								resizeQuality: "high"
+							}
+				))
+		} catch {
+			throw new PdfWriteError("imageUnsupported", `The platform cannot decode this ${format} image`)
+		}
 
-				if (width * height > maxPixels) throw new PdfWriteError("imageTooLarge", `The image has ${width * height} pixels`)
+		let canvas: InstanceType<DecoderGlobals["OffscreenCanvas"]> | undefined
 
-				const canvas = new platform.OffscreenCanvas(width, height)
-				const context = canvas.getContext("2d")
+		try {
+			if (bitmap.width * bitmap.height > maxPixels)
+				throw new PdfWriteError("imageTooLarge", `The image has ${bitmap.width * bitmap.height} pixels`)
 
-				if (context === null) throw new PdfWriteError("imageUnsupported", "No 2D canvas")
+			// The bitmap is upright: createImageBitmap always applies EXIF orientation ("none" is gone from the
+			// standard and treated as "from-image"); ImageDecoder frames only serve PNG, which carries none here. A
+			// bitmap already decoded at the reduced size is drawn as it is (`upright` comes only for pixels stored
+			// upright, so the resize never applies across a turn); a platform that ignored the resize gets the
+			// reduction from the canvas draw instead.
+			const resized = resize !== undefined && bitmap.width === resize.width && bitmap.height === resize.height
+			const size = resized || target === undefined ? undefined : reducedSize(bitmap.width, bitmap.height, target)
+			const width = size?.width ?? bitmap.width
+			const height = size?.height ?? bitmap.height
 
-				context.drawImage(bitmap, 0, 0)
+			canvas = new platform.OffscreenCanvas(width, height)
 
-				const pixels = context.getImageData(0, 0, width, height).data
+			const context = canvas.getContext("2d")
 
+			if (context === null) throw new PdfWriteError("imageUnsupported", "No 2D canvas")
+
+			context.imageSmoothingEnabled = true
+			context.imageSmoothingQuality = "high"
+			context.drawImage(bitmap, 0, 0, width, height)
+			bitmap.close()
+
+			return await use(canvas, context, width, height, resized || size !== undefined)
+		} finally {
+			bitmap.close()
+
+			if (canvas !== undefined) {
 				canvas.width = 0
 				canvas.height = 0
-
-				// createImageBitmap always applies EXIF orientation ("none" is gone from the standard and treated as
-				// "from-image"); ImageDecoder frames only serve PNG, which carries none here.
-				return { width, height, rgba: new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.length), oriented: true }
-			} finally {
-				bitmap.close()
 			}
+		}
+	}
+
+	return {
+		decode(data, format, maxPixels, target, upright) {
+			return drawn(data, format, maxPixels, target, upright, async (_canvas, context, width, height, reduced) => {
+				const pixels = context.getImageData(0, 0, width, height).data
+
+				return { width, height, rgba: new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.length), oriented: true, reduced }
+			})
+		},
+		reencodeJpeg(data, target, quality, maxPixels, upright) {
+			return drawn(data, "jpeg", maxPixels, target, upright, async (canvas, _context, width, height, reduced) => {
+				if (!reduced || canvas.convertToBlob === undefined) return undefined
+
+				const blob = await canvas.convertToBlob({ type: "image/jpeg", quality })
+
+				if (blob.type !== "image/jpeg") return undefined
+
+				return { width, height, bytes: new Uint8Array(await blob.arrayBuffer()) }
+			})
 		}
 	}
 }
@@ -498,17 +646,25 @@ async function decodedFrame(
 	}
 }
 
-// Splits straight RGBA into RGB and alpha; alpha is null when every pixel is opaque.
-export function splitAlpha(rgba: Uint8Array, pixels: number): { readonly rgb: Uint8Array; readonly alpha: Uint8Array | null } {
-	const rgb = new Uint8Array(pixels * 3)
+// Splits straight RGBA into RGB and alpha; alpha is null when every pixel is opaque. `inPlace` packs the RGB into the
+// front of `rgba` itself (each pixel is read before its bytes are overwritten) rather than into a new array.
+export function splitAlpha(
+	rgba: Uint8Array,
+	pixels: number,
+	inPlace: boolean = false
+): { readonly rgb: Uint8Array; readonly alpha: Uint8Array | null } {
+	const rgb = inPlace ? rgba.subarray(0, pixels * 3) : new Uint8Array(pixels * 3)
 	let alpha: Uint8Array | null = null
 
 	for (let pixel = 0, from = 0, to = 0; pixel < pixels; pixel++, from += 4, to += 3) {
-		rgb[to] = rgba[from] ?? 0
-		rgb[to + 1] = rgba[from + 1] ?? 0
-		rgb[to + 2] = rgba[from + 2] ?? 0
-
+		const r = rgba[from] ?? 0
+		const g = rgba[from + 1] ?? 0
+		const b = rgba[from + 2] ?? 0
 		const a = rgba[from + 3] ?? 255
+
+		rgb[to] = r
+		rgb[to + 1] = g
+		rgb[to + 2] = b
 
 		if (a !== 255 && alpha === null) {
 			alpha = new Uint8Array(pixels).fill(255)

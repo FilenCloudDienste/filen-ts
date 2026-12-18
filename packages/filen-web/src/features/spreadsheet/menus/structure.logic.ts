@@ -67,22 +67,56 @@ export function unhideSpans(spans: readonly AxisSpan[], layout: SheetLayout | nu
 // The panes the freeze items set: frozen rows and columns.
 export type FreezeTarget = "panes" | "topRow" | "firstColumn" | "none"
 
-export function freezePane(target: FreezeTarget, active: { readonly row: number; readonly col: number }): { rows: number; cols: number } {
+export interface FreezeSpec {
+	readonly rows: number
+	readonly cols: number
+	readonly firstRow: number
+	readonly firstCol: number
+}
+
+// A cell on the sheet: the active cell, the view's first.
+export interface FreezeCell {
+	readonly row: number
+	readonly col: number
+}
+
+// What of an axis the grid shows (an AxisView's fields): the scrolled part's first index.
+interface ShownAxis {
+	readonly first: number
+}
+
+// The first row and column an unfrozen view shows (Freeze Panes is off while panes exist). The sheet's first when the
+// grid shows nothing yet.
+export function viewOrigin(view: { readonly rows: ShownAxis; readonly cols: ShownAxis } | null): FreezeCell {
+	if (view === null) return { row: 0, col: 0 }
+
+	return { row: view.rows.first, col: view.cols.first }
+}
+
+// Freeze Panes freezes from the view's first row and column to the active cell, as Excel and Calc do: a view scrolled
+// to row 300 frozen at row 305 keeps 5 rows in view, not 304. An axis whose active cell is at or before the view's
+// first freezes nothing.
+export function freezePane(target: FreezeTarget, active: FreezeCell, origin: FreezeCell = { row: 0, col: 0 }): FreezeSpec {
 	switch (target) {
-		case "panes":
-			return { rows: active.row, cols: active.col }
+		case "panes": {
+			const rows = Math.max(0, active.row - origin.row)
+			const cols = Math.max(0, active.col - origin.col)
+
+			return { rows, cols, firstRow: rows > 0 ? origin.row : 0, firstCol: cols > 0 ? origin.col : 0 }
+		}
 		case "topRow":
-			return { rows: 1, cols: 0 }
+			return { rows: 1, cols: 0, firstRow: 0, firstCol: 0 }
 		case "firstColumn":
-			return { rows: 0, cols: 1 }
+			return { rows: 0, cols: 1, firstRow: 0, firstCol: 0 }
 		case "none":
-			return { rows: 0, cols: 0 }
+			return { rows: 0, cols: 0, firstRow: 0, firstCol: 0 }
 	}
 }
 
-// Freezing at A1 freezes nothing: Excel then splits at the centre; here the item is off.
-export function canFreezePanes(active: { readonly row: number; readonly col: number }): boolean {
-	return active.row > 0 || active.col > 0
+// Freezing at the view's first cell (or above and left of it) freezes nothing: Excel then splits at the centre; here
+// the item is off.
+export function canFreezePanes(active: FreezeCell, origin: FreezeCell): boolean {
+	return active.row > origin.row || active.col > origin.col
 }
 
 export function samePane(a: SheetPane | null, b: SheetPane | null): boolean {

@@ -10,6 +10,7 @@ import {
 	findInStories,
 	isWriteCommand,
 	offeredParagraphStyles,
+	protectionAvailable,
 	protectionOf,
 	setDocumentProtection,
 	replaceAll,
@@ -1344,10 +1345,11 @@ export function DocxEditView({
 
 	// Review > Protect. Protection that allows edits starts and stops in place (the change is an edit, saved as one);
 	// one keeping the document view-only stops by opening it again unlocked (nothing was edited). Lock Tracking
-	// records edits under the author's name, asked first.
+	// records edits under the author's name, asked first. A document saved back as an OpenDocument text has no
+	// protection to start (protectionAvailable).
 	const editContext = editor?.body.session.context
 	const protectionControls: DocxProtectionControls | undefined =
-		editor === undefined || editContext === undefined || !writable || writeProtection !== undefined
+		editor === undefined || editContext === undefined || !writable || writeProtection !== undefined || !protectionAvailable(editContext)
 			? undefined
 			: {
 					mode: editContext.gate.includes("protected") ? "readOnly" : protectionOf(editContext).mode,
@@ -1363,7 +1365,13 @@ export function DocxEditView({
 						}
 
 						const apply = (): void => {
-							setDocumentProtection(editContext, editor.sessions, setting)
+							if (!setDocumentProtection(editContext, editor.sessions, setting)) {
+								toast.error(t("previewDocxProtectFailed"))
+								focusEditor()
+
+								return
+							}
+
 							setReady(previous =>
 								previous?.editor === editor ? { ...previous, styles: offeredParagraphStyles(editContext) } : previous
 							)

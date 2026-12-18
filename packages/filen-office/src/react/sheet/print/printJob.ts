@@ -14,6 +14,7 @@ import type { SheetHeaderImage, SheetPrintNote } from "../../../core/sheet/print
 import type { SheetDrawingObject } from "../../../core/xlsx/drawings/feature"
 import { mediaContentType } from "../../../core/xlsx/drawings/mediaTypes"
 import type { SheetDrawingData } from "../../../core/xlsx/drawings/render"
+import { installedRunFonts } from "../../../core/drawingml/paintShared"
 import { drawingImages, imageMime, inlineImageUrls, paintDrawing } from "../../docx/paint/drawing"
 import { anchorBox, type SheetBox } from "../drawings/geometry"
 import { SheetGridModel } from "../model"
@@ -172,7 +173,9 @@ async function drawingMarkup(job: PrintJob, drawing: SheetDrawingData, width: nu
 
 	painted += 1
 
-	const svg = paintDrawing(drawing, {
+	// A sheet has no font loading of its own: text draws in the fonts installed by the names it gives, as cells do.
+	const runFonts = installedRunFonts(drawing.texts)
+	const svg = paintDrawing(runFonts === undefined ? drawing : { ...drawing, runFonts }, {
 		document,
 		idPrefix: `fop${String(painted)}-`,
 		measureText: (text, font) => job.measure(font, text),

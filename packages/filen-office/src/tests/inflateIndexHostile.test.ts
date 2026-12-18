@@ -1,6 +1,7 @@
+import { inflateRawSync } from "node:zlib"
 import { describe, expect, it } from "vitest"
 import { crc32, ZipError } from "@filen/office/core/opc"
-import { deflateBound, InflateIndex, type InflateInput } from "../core/opc/inflateIndex"
+import { deflateBound, deflateCeiling, InflateIndex, inflateInto, type InflateInput } from "../core/opc/inflateIndex"
 import { budget, cpuMs } from "./timing"
 
 // Deflate streams built to cost time without output: an entry whose compressed bytes pass what its size can need is
@@ -81,6 +82,102 @@ function zeros(bits: Bits, count: number): void {
 
 const SIZE = 4 * 1024 * 1024
 
+// Canonical Huffman codes for `lengths` (RFC 1951 §3.2.2).
+function canonical(lengths: readonly number[]): number[] {
+	const counts = new Array<number>(16).fill(0)
+
+	for (const length of lengths) counts[length] = (counts[length] ?? 0) + 1
+
+	counts[0] = 0
+
+	const next = new Array<number>(16).fill(0)
+	let code = 0
+
+	for (let length = 1; length <= 15; length++) {
+		code = (code + (counts[length - 1] ?? 0)) << 1
+		next[length] = code
+	}
+
+	return lengths.map(length => {
+		if (length === 0) return 0
+
+		const assigned = next[length] ?? 0
+
+		next[length] = assigned + 1
+
+		return assigned
+	})
+}
+
+// Literal/length code lengths: end-of-block 1 bit, length 3 (257) 2 bits, literals 0..12 3..15 bits and 13 15 bits.
+const LITERAL_LENGTHS = Array.from({ length: 258 }, (_, symbol) =>
+	symbol === 256 ? 1 : symbol === 257 ? 2 : symbol <= 12 ? symbol + 3 : symbol === 13 ? 15 : 0
+)
+// Distance code lengths 1..14, 15, 15: codes 14 and 15 (distances 129-192 and 193-256) take 15 bits.
+const DISTANCE_LENGTHS = Array.from({ length: 16 }, (_, code) => Math.min(code + 1, 15))
+const LITERAL_CODES = canonical(LITERAL_LENGTHS)
+const DISTANCE_CODES = canonical(DISTANCE_LENGTHS)
+// Code length codes: 0..12 take 4 bits, 13..18 take 5 (a complete code, which zlib requires).
+const CODE_LENGTH_LENGTHS = Array.from({ length: 19 }, (_, symbol) => (symbol <= 12 ? 4 : 5))
+const CODE_LENGTH_CODES = canonical(CODE_LENGTH_LENGTHS)
+// The order code length code lengths are sent in (RFC 1951 §3.2.7).
+const CODE_LENGTH_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+function codeLength(bits: Bits, symbol: number): void {
+	bits.code(CODE_LENGTH_CODES[symbol] ?? 0, CODE_LENGTH_LENGTHS[symbol] ?? 0)
+}
+
+// A dynamic block header carrying LITERAL_LENGTHS and DISTANCE_LENGTHS, codes up to 15 bits (the most a decoding table
+// can need), so a single-level table costs 2 × 2^15 entries to build.
+function dynamicHeader(bits: Bits, final: boolean): void {
+	bits.put(final ? 1 : 0, 1)
+	bits.put(2, 2)
+	bits.put(LITERAL_LENGTHS.length - 257, 5)
+	bits.put(DISTANCE_LENGTHS.length - 1, 5)
+	bits.put(19 - 4, 4)
+
+	for (const symbol of CODE_LENGTH_ORDER) bits.put(CODE_LENGTH_LENGTHS[symbol] ?? 0, 3)
+
+	const all = [...LITERAL_LENGTHS, ...DISTANCE_LENGTHS]
+
+	for (let k = 0; k < all.length;) {
+		const length = all[k] ?? 0
+		let run = 1
+
+		while (length === 0 && all[k + run] === 0 && run < 138) run++
+
+		if (run >= 11) {
+			codeLength(bits, 18)
+			bits.put(run - 11, 7)
+		} else if (run >= 3) {
+			codeLength(bits, 17)
+			bits.put(run - 3, 3)
+		} else {
+			codeLength(bits, length)
+			run = 1
+		}
+
+		k += run
+	}
+}
+
+function literal(bits: Bits, symbol: number): void {
+	bits.code(LITERAL_CODES[symbol] ?? 0, LITERAL_LENGTHS[symbol] ?? 0)
+}
+
+// A copy of 3 bytes from `distance` back, through distance code `code`.
+function match(bits: Bits, code: number, distance: number): void {
+	const base = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193][code] ?? 0
+
+	literal(bits, 257)
+	bits.code(DISTANCE_CODES[code] ?? 0, DISTANCE_LENGTHS[code] ?? 0)
+	bits.put(distance - base, Math.max(0, (code >> 1) - 1))
+}
+
+function inputOf(compressed: Uint8Array): InflateInput {
+	return { size: compressed.length, read: (offset, length) => Promise.resolve(compressed.slice(offset, offset + length)) }
+}
+
 // Empty blocks up to the bound's slack, then SIZE zero bytes.
 function padded(): Uint8Array {
 	const bits = new Bits()
@@ -142,5 +239,77 @@ describe("hostile deflate streams", () => {
 
 		expect(Array.from(await index.read(0, 4))).toEqual([0, 0, 0, 0])
 		expect(reads.bytes).toBeLessThanOrEqual(3 * 1024 * 1024)
+	}, 60_000)
+
+	it("decodes 15-bit codes through the tables' second level", async () => {
+		const bits = new Bits()
+
+		dynamicHeader(bits, true)
+
+		for (let round = 0; round < 20; round++) for (let symbol = 0; symbol <= 13; symbol++) literal(bits, symbol)
+
+		match(bits, 15, 200)
+		match(bits, 14, 150)
+		match(bits, 13, 100)
+		match(bits, 0, 1)
+		literal(bits, 256)
+
+		const compressed = bits.done()
+		const expected = new Uint8Array(inflateRawSync(compressed))
+		const out = new Uint8Array(expected.length)
+
+		expect(expected.length).toBe(20 * 14 + 4 * 3)
+		expect(await inflateInto(inputOf(compressed), out, () => undefined)).toBe(expected.length)
+		expect(out).toEqual(expected)
+
+		// Checkpoints inside the block restore its two-level tables from its code lengths.
+		const index = await InflateIndex.build(inputOf(compressed), { size: expected.length, crc32: crc32(expected), every: 64 })
+
+		expect(index.checkpoints.length).toBeGreaterThan(3)
+
+		for (let offset = 0; offset < expected.length; offset += 37) {
+			const length = Math.min(50, expected.length - offset)
+
+			expect(await index.read(offset, length)).toEqual(expected.subarray(offset, offset + length))
+		}
+	})
+
+	it("builds a 15-bit block header in time linear in its symbols, not in 2^15", async () => {
+		// Empty dynamic blocks with 15-bit codes up to what deflateCeiling lets a 1 MiB entry carry, then its zeros.
+		const size = 1024 * 1024
+		const bits = new Bits()
+		let blocks = 0
+
+		while (bits.length < deflateCeiling(size) - 16 * 1024) {
+			dynamicHeader(bits, false)
+			literal(bits, 256)
+			blocks++
+		}
+
+		zeros(bits, size)
+
+		const compressed = bits.done()
+
+		expect(compressed.length).toBeLessThanOrEqual(deflateCeiling(size))
+
+		const out = new Uint8Array(size)
+		let spent = Infinity
+
+		// The least of a few runs: CPU time this thread spent.
+		for (let run = 0; run < 3; run++) {
+			const start = cpuMs()
+
+			expect(await inflateInto(inputOf(compressed), out, () => undefined)).toBe(size)
+
+			spent = Math.min(spent, cpuMs() - start)
+		}
+
+		const perMiB = spent / (compressed.length / 1_048_576)
+
+		process.stdout.write(
+			`empty 15-bit dynamic blocks: ${String(blocks)} in ${String(compressed.length)} B, ${spent.toFixed(0)} ms CPU (${perMiB.toFixed(0)} ms/MiB)\n`
+		)
+		// Single-level tables spent about 900 ms/MiB here; two-level ones about 50.
+		expect(perMiB).toBeLessThan(budget(150))
 	}, 60_000)
 })

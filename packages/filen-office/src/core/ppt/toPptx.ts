@@ -11,7 +11,8 @@ import {
 } from "../opc/index"
 import { storedByType } from "../opc/mediaPolicy"
 import type { LinkedPart } from "../opc/package"
-import { PresentationError, refused, type Refused } from "../presentation/model"
+import { PresentationError, refused, type Refused, type ShowSettings } from "../presentation/model"
+import { showPrMarkup } from "../pptx/write/emit/presentation"
 import { tooLarge } from "../presentation/refusal"
 import { escapeAttribute, escapeText } from "../xml/entities"
 import { encodeUtf8 } from "../xml/utf8"
@@ -19,6 +20,7 @@ import { paragraphSpans, pp10Records, timingOf, type PptAnimShape, type PptLegac
 import { CommentAuthors, commentsXml, slideComments, type PptComment } from "./comments"
 import { decryptPicture } from "./decrypt"
 import {
+	EMBEDDED_FONT_STYLES,
 	kids,
 	openPptFile,
 	persistRecord,
@@ -1456,20 +1458,28 @@ class PackageWriter {
 			)
 			.join("")
 
-		const size = `<p:sldSz cx="${String(clampSize(emu(document.slideSize.x)))}" cy="${String(clampSize(emu(document.slideSize.y)))}"/>`
+		const sizeType = slideSizeType(document.slideSizeType, document.slideSize)
+		const size = `<p:sldSz cx="${String(clampSize(emu(document.slideSize.x)))}" cy="${String(clampSize(emu(document.slideSize.y)))}"${sizeType === undefined ? "" : ` type="${sizeType}"`}/>`
 		const notesSize = `<p:notesSz cx="${String(clampSize(emu(document.notesSize.x || 4320)))}" cy="${String(clampSize(emu(document.notesSize.y || 5760)))}"/>`
 		const firstMaster = this.slides.mainMasters[0]
 		const defaultContext = this.textContext(firstMaster, this.schemeOf(firstMaster), true, undefined, undefined, presentationRels)
 		const defaultTextStyle = `<p:defaultTextStyle>${listStyleXml(TEXT_TYPE.other, defaultContext)}</p:defaultTextStyle>`
 		const firstSlide = document.firstSlideNumber > 1 ? ` firstSlideNum="${String(document.firstSlideNumber)}"` : ""
+		const embeddedFonts = this.embeddedFonts(presentationRels)
 
 		converter.add(
 			"ppt/presentation.xml",
-			`${DECLARATION}<p:presentation ${ROOT_NS}${firstSlide} saveSubsetFonts="1"><p:sldMasterIdLst>${masterIds.join("")}</p:sldMasterIdLst>${notesMasterXml}${handoutXml}<p:sldIdLst>${slideIds.join("")}</p:sldIdLst>${size}${notesSize}${shows === "" ? "" : `<p:custShowLst>${shows}</p:custShowLst>`}${defaultTextStyle}</p:presentation>`,
+			`${DECLARATION}<p:presentation ${ROOT_NS}${firstSlide} saveSubsetFonts="1"${embeddedFonts === "" ? "" : ' embedTrueTypeFonts="1"'}><p:sldMasterIdLst>${masterIds.join("")}</p:sldMasterIdLst>${notesMasterXml}${handoutXml}<p:sldIdLst>${slideIds.join("")}</p:sldIdLst>${size}${notesSize}${embeddedFonts}${shows === "" ? "" : `<p:custShowLst>${shows}</p:custShowLst>`}${defaultTextStyle}</p:presentation>`,
 			CT.presentation
 		)
 		converter.addRels("ppt/presentation.xml", presentationRels)
-		converter.add("ppt/presProps.xml", `${DECLARATION}<p:presentationPr ${ROOT_NS}/>`, CT.presProps)
+		const show = showSettings(document, this.slides.slides.length, this.schemeOf(firstMaster))
+
+		converter.add(
+			"ppt/presProps.xml",
+			`${DECLARATION}<p:presentationPr ${ROOT_NS}${show === undefined ? "/>" : `>${showPrMarkup(show)}</p:presentationPr>`}`,
+			CT.presProps
+		)
 
 		converter.sounds.finish(converter.parts, converter.defaults)
 		converter.ole.finish(converter.parts, converter.defaults)
@@ -1490,6 +1500,52 @@ class PackageWriter {
 		converter.parts.set("[Content_Types].xml", encodeUtf8(contentTypes))
 
 		return converter.parts
+	}
+
+	// p:embeddedFontLst: each font saved with the deck (its FontEmbedDataBlobs, Embedded OpenType data as a .pptx's
+	// font parts hold), a part per face; blobs no font could carry are counted as damaged content.
+	private embeddedFonts(presentationRels: Rels): string {
+		const converter = this.converter
+		const fonts: string[] = []
+		let count = 0
+
+		if (this.document.unreadFontEmbeds > 0) converter.report.note("damagedContent", undefined, this.document.unreadFontEmbeds)
+
+		for (const font of this.document.fonts) {
+			if (font?.embedded === undefined) continue
+
+			// A face with no typeface to name it in p:font: damaged.
+			if (font.name === "") {
+				converter.report.note("damagedContent", undefined, Object.keys(font.embedded).length)
+
+				continue
+			}
+
+			let faces = ""
+
+			for (const style of EMBEDDED_FONT_STYLES) {
+				const data = font.embedded[style]
+
+				if (data === undefined) continue
+
+				const name = `font${String(++count)}.fntdata`
+
+				converter.parts.set(`ppt/fonts/${name}`, data)
+				faces += `<p:${style} r:id="${presentationRels.add("font", `fonts/${name}`)}"/>`
+			}
+
+			if (faces === "") continue
+
+			fonts.push(
+				`<p:embeddedFont><p:font typeface="${escapeAttribute(font.name)}" pitchFamily="${String(signedByte(font.pitchFamily))}" charset="${String(signedByte(font.charset))}"/>${faces}</p:embeddedFont>`
+			)
+		}
+
+		if (fonts.length === 0) return ""
+
+		converter.defaults.set("fntdata", "application/x-fontdata")
+
+		return `<p:embeddedFontLst>${fonts.join("")}</p:embeddedFontLst>`
 	}
 
 	private shapesXml(shapes: readonly PptShape[], context: PartContext): string {
@@ -1878,6 +1934,55 @@ function childScale(group: PptShape): number {
 }
 
 const INT32_MAX = 2147483647
+
+// An unsigned FontEntityAtom byte as CT_TextFont's xsd:byte (-128..127): GB2312 (134) is written -122.
+function signedByte(value: number): number {
+	return value > 127 ? value - 256 : value
+}
+
+// SlideSizeEnum → ST_SlideSizeType (ECMA-376 Part 1). "On-screen show" is 4:3 only when the size says so (a
+// widescreen deck saved by a later PowerPoint keeps 0); custom, an unknown value or any other size writes no type (the
+// schema's default, custom).
+const SLIDE_SIZE_TYPES: readonly (string | undefined)[] = [undefined, "letter", "A4", "35mm", "overhead", "banner"]
+
+function slideSizeType(type: number, size: { readonly x: number; readonly y: number }): string | undefined {
+	if (type === 0) return size.x * 3 === size.y * 4 ? "screen4x3" : undefined
+
+	return SLIDE_SIZE_TYPES[type]
+}
+
+// The SlideShowDocInfoAtom as p:showPr's settings, undefined without the atom (an empty p:presentationPr: PowerPoint's
+// defaults). Kiosk wins over browse, as PowerPoint's Set Up Show offers one of the three; a named show the deck does
+// not hold, or a slide range outside its slides, plays them all. The custom show's id is its index in the
+// p:custShowLst the conversion writes.
+function showSettings(document: PptDocument, slideCount: number, scheme: readonly number[]): ShowSettings | undefined {
+	const info = document.show
+
+	if (info === undefined) return undefined
+
+	const kind = info.kiosk ? "kiosk" : info.browse ? "browse" : "present"
+	const custom = info.useNamedShow ? document.namedShows.findIndex(show => show.name === info.namedShow) : -1
+	const end = Math.min(info.endSlide, slideCount)
+	const range: ShowSettings["range"] =
+		custom >= 0
+			? { kind: "customShow", id: custom }
+			: info.useSlideRange && info.startSlide >= 1 && info.startSlide <= end
+				? { kind: "range", start: info.startSlide, end }
+				: { kind: "all" }
+	const pen = info.penColor === undefined ? undefined : "rgb" in info.penColor ? info.penColor.rgb : scheme[info.penColor.scheme]
+
+	return {
+		kind,
+		// A kiosk show always loops.
+		loop: info.loop || info.kiosk,
+		...(info.skipNarration ? { showNarration: false } : {}),
+		showAnimation: !info.skipBuilds,
+		useTimings: info.useTimings,
+		range,
+		...(pen === undefined ? {} : { penColor: { kind: "srgb", rgb: hex(pen) } }),
+		...(kind === "kiosk" && info.restartMs > 0 && info.restartMs <= 86_400_000 ? { restartMs: info.restartMs } : {})
+	}
+}
 
 function clampSize(value: number): number {
 	return Math.max(914400, Math.min(51206400, value))

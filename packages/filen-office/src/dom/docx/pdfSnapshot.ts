@@ -51,7 +51,8 @@ export interface DocxPdfLive {
 	readonly store: PropsStore
 	readonly view: RevisionView
 	objects(ids: readonly number[]): Promise<readonly DocxObjectData[]>
-	media(partName: string): Promise<DocxMedia | null>
+	// Called unbound: what reading needs is all it may hold (a snapshot's reader keeps it for the export).
+	readonly media: (partName: string) => Promise<DocxMedia | null>
 }
 
 export interface DocxPdfSnapshotOptions {
@@ -526,7 +527,8 @@ export async function docxPdfSnapshot(live: DocxPdfLive, options: DocxPdfSnapsho
 	// Where each paragraph starts ("part:item" of its first line), for bookmarks.
 	const starts = new Map<string, { page: number; y: number }>()
 
-	for (const page of layout.pages) {
+	// Evicted pages laid out again a few at a time, each copied below and let go.
+	for (const page of layout.shownPages()) {
 		checkAbort(signal)
 
 		const roles: DocxPdfRole[] = []
@@ -642,19 +644,25 @@ export async function docxPdfSnapshot(live: DocxPdfLive, options: DocxPdfSnapsho
 
 	checkAbort(signal)
 
-	const media = new Map<string, Uint8Array>()
+	// The pictures are read as the painter reaches their pages (writeDocxPdf), not all held at once.
+	const mediaPages = new Map<string, [number, number]>()
 
-	for (const object of objects.values()) {
-		for (const part of drawingImages(object)) {
-			if (media.has(part)) continue
+	for (let index = 0; index < pages.length; index++) {
+		const page = pages[index]
 
-			if (clock?.due === true) await clock.pause()
+		if (page === undefined) continue
 
-			const found = await live.media(part)
+		for (let o = 0; o < page.objectCount; o++) {
+			const object = objects.get(page.objectInts[o * OBJECT_INTS] ?? -1)
 
-			checkAbort(signal)
+			if (object === undefined) continue
 
-			if (found !== null) media.set(part, found.bytes)
+			for (const part of drawingImages(object)) {
+				const range = mediaPages.get(part)
+
+				if (range === undefined) mediaPages.set(part, [index, index])
+				else range[1] = index
+			}
 		}
 	}
 
@@ -685,7 +693,9 @@ export async function docxPdfSnapshot(live: DocxPdfLive, options: DocxPdfSnapsho
 		decorations: layout.decorations.slice(),
 		links,
 		objects,
-		media,
+		media: new Map(),
+		mediaPages,
+		readMedia: bytesReader(live.media),
 		destinations,
 		outline,
 		lang,
@@ -694,7 +704,14 @@ export async function docxPdfSnapshot(live: DocxPdfLive, options: DocxPdfSnapsho
 	}
 }
 
-// The buffers a snapshot built with `copy` can transfer (its pages' arrays, its media and faces are its own).
+// The snapshot's picture reader: it outlives the snapshot's build (the painter reads as it goes), so it closes over
+// the live source's reader alone, built here and not inside docxPdfSnapshot, whose closures share one context that
+// holds the live layout and model.
+function bytesReader(read: DocxPdfLive["media"]): (partName: string) => Promise<Uint8Array | null> {
+	return async partName => (await read(partName))?.bytes ?? null
+}
+
+// The buffers a snapshot built with `copy` can transfer (its pages' arrays are its own).
 export function snapshotTransfer(doc: DocxPdfDocument): ArrayBuffer[] {
 	const out = new Set<ArrayBuffer>()
 	const add = (array: ArrayBufferView): void => {

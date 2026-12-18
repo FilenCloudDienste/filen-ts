@@ -31,7 +31,7 @@ import {
 } from "../xml/index"
 import { paragraph } from "./flow"
 import { hyphenationSettings } from "./hyphenation"
-import { NUMBER_FORMATS } from "./lists"
+import { NOTE_RESTARTS, NUMBER_FORMATS } from "./numberFormats"
 import { IMAGE_KINDS, imageKind, SNIFF_LENGTH, type ImageKind } from "./frames"
 import { GeometryError } from "./geometry"
 import { readContentPrologueSliced } from "../odf/prologue"
@@ -52,8 +52,6 @@ export interface OdtTranslateOptions {
 	// Every stream read is checked for every well-formedness rule (a written file's proof), not only its structure.
 	readonly strict?: boolean
 }
-
-const NOTE_RESTARTS: Readonly<Record<string, string>> = { document: "continuous", chapter: "eachSect", page: "eachPage" }
 
 // Automatic styles, their resolutions and mappings kept while translating (a body uses most of its automatic styles
 // once, in order: past this many, the oldest are let go and read again if a later block asks).
@@ -503,6 +501,8 @@ function assemble(
 	const endnotePr = notesProperties(translator, "endnote")
 	const hyphenation = hyphenationSettings(translator.sheet)
 
+	if (translator.pages.mirrorMixed) translator.lossy("sectionProperties")
+
 	// What the common styles, defaults and note settings approximate, past the last block's bookkeeping.
 	translator.takeDocumentLossy()
 
@@ -514,7 +514,7 @@ function assemble(
 	parts.set(
 		"word/settings.xml",
 		encodeUtf8(
-			`${XML_DECLARATION}<w:settings ${PART_NAMESPACES}><w:defaultTabStop w:val="${Math.max(1, twips(tabStop))}"/>${hyphenation.settings}${translator.pages.evenAndOdd ? "<w:evenAndOddHeaders/>" : ""}${footnotePr}${endnotePr}<w:compat><w:doNotUseHTMLParagraphAutoSpacing/><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>${floatsOnPage ? `<w:compatSetting w:name="flow-with-text" w:uri="${ODF_STYLE_NS}" w:val="false"/>` : ""}<w:compatSetting w:name="${ODF_OBJECT_LINES}" w:uri="${ODF_STYLE_NS}" w:val="objects"/><w:compatSetting w:name="${ODF_PADDING}" w:uri="${ODF_STYLE_NS}" w:val="borders"/><w:compatSetting w:name="${ODF_LINE_GAP}" w:uri="${ODF_STYLE_NS}" w:val="${gap}"/>${hyphenation.compat}</w:compat></w:settings>`
+			`${XML_DECLARATION}<w:settings ${PART_NAMESPACES}>${translator.pages.mirror ? "<w:mirrorMargins/>" : ""}<w:defaultTabStop w:val="${Math.max(1, twips(tabStop))}"/>${hyphenation.settings}${translator.pages.evenAndOdd ? "<w:evenAndOddHeaders/>" : ""}${footnotePr}${endnotePr}<w:compat><w:doNotUseHTMLParagraphAutoSpacing/><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>${floatsOnPage ? `<w:compatSetting w:name="flow-with-text" w:uri="${ODF_STYLE_NS}" w:val="false"/>` : ""}<w:compatSetting w:name="${ODF_OBJECT_LINES}" w:uri="${ODF_STYLE_NS}" w:val="objects"/><w:compatSetting w:name="${ODF_PADDING}" w:uri="${ODF_STYLE_NS}" w:val="borders"/><w:compatSetting w:name="${ODF_LINE_GAP}" w:uri="${ODF_STYLE_NS}" w:val="${gap}"/>${hyphenation.compat}</w:compat></w:settings>`
 		)
 	)
 	override("word/settings.xml", "settings")

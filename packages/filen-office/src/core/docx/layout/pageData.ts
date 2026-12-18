@@ -49,6 +49,9 @@ export type DocxLinkTarget =
 export const LINK_INTS = 4
 
 export interface DocxPageData {
+	// False for a page held as a stand-in (its place, number and size, nothing drawn): the layout evicted what it shows
+	// and sends it again once the page is wanted; absent for a page with what it shows.
+	readonly resident?: false
 	readonly index: number
 	readonly number: number
 	readonly numberText: string

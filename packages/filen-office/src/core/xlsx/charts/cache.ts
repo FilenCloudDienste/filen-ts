@@ -1,4 +1,5 @@
 import { D, drawingReader, type DrawingReader } from "../../drawingml/reader"
+import { dimensionRank } from "../../drawingml/chart/chartex"
 import { MAX_POINTS } from "../../drawingml/chart/data"
 import { NodeKind, XmlEditor, decodeUtf8, escapeAttribute, escapeText, parseXml, type XmlDocument } from "../../xml/index"
 import { encodeXstring } from "../edit/document"
@@ -44,11 +45,15 @@ export interface ChartCells {
 }
 
 const REF_ELEMENTS: ReadonlySet<string> = new Set(["numRef", "strRef", "multiLvlStrRef"])
+// An Office 2016 chart's ([MS-ODRAWXML] §2.24.3): its data dimensions, and text read from a cell (a series name, a
+// title).
+const CHARTEX_REF_ELEMENTS: ReadonlySet<string> = new Set(["numDim", "strDim", "txData"])
 
-// The data references of a chart part: each numRef, strRef and multiLvlStrRef with its formula.
+// The data references of a chart part: each numRef, strRef and multiLvlStrRef with its formula; in a chartex part,
+// each cx:numDim, cx:strDim and cx:txData with its cx:f.
 export interface ChartReference {
 	readonly node: number
-	readonly kind: "numRef" | "strRef" | "multiLvlStrRef"
+	readonly kind: "numRef" | "strRef" | "multiLvlStrRef" | "numDim" | "strDim" | "txData"
 	readonly formula: string
 }
 
@@ -57,13 +62,14 @@ export function chartReferences(reader: DrawingReader): ChartReference[] {
 	const out: ChartReference[] = []
 
 	for (let node = 0; node < document.count; node++) {
-		if (document.kind(node) !== NodeKind.Element || reader.group(node) !== D.C) continue
+		if (document.kind(node) !== NodeKind.Element) continue
 
+		const group = reader.group(node)
 		const local = reader.local(node)
 
-		if (!REF_ELEMENTS.has(local)) continue
+		if (group === D.C ? !REF_ELEMENTS.has(local) : group !== D.Cx || !CHARTEX_REF_ELEMENTS.has(local)) continue
 
-		const formula = reader.child(node, D.C, "f")
+		const formula = reader.child(node, group, "f")
 
 		if (formula >= 0) out.push({ node, kind: local as ChartReference["kind"], formula: reader.text(formula).trim() })
 	}
@@ -222,7 +228,14 @@ function cacheMarkup(prefix: string, element: string, cache: Cache, extension: s
 // The levels of multi-level categories (§21.2.2.116): the range's columns when its rows are the points (the column
 // nearest the data first), else its rows (the lowest first); a level has a point for each cell that holds text. With
 // `visibleOnly`, hidden rows (or columns) drop their point and a hidden column (or row) its level, as Excel shows them.
-function levelsOf(areas: readonly ChartArea[], cells: ChartCells, count: number | undefined, visibleOnly: boolean): Levels | null {
+// `byRowsGiven`, when the reference states it, says whether the rows are the points; otherwise the shape tells.
+function levelsOf(
+	areas: readonly ChartArea[],
+	cells: ChartCells,
+	count: number | undefined,
+	visibleOnly: boolean,
+	byRowsGiven?: boolean
+): Levels | null {
 	const area = areas[0]
 
 	if (areas.length !== 1 || area === undefined) return null
@@ -234,7 +247,7 @@ function levelsOf(areas: readonly ChartArea[], cells: ChartCells, count: number 
 	const range = boundedRange(area.range, sheet.lastRow, sheet.lastCol)
 	const rows = range.endRow - range.startRow + 1
 	const cols = range.endCol - range.startCol + 1
-	const byRows = count === undefined ? rows >= cols : rows === count || cols !== count
+	const byRows = byRowsGiven ?? (count === undefined ? rows >= cols : rows === count || cols !== count)
 
 	if (rows * cols > MAX_POINTS) return null
 
@@ -355,12 +368,17 @@ export function refreshChartCaches(
 	if (isPivotChart(reader)) return { bytes, changed: false }
 
 	const editor = new XmlEditor(document)
+
+	if (reader.is(document.documentElement(), D.Cx, "chartSpace"))
+		return refreshChartex(reader, editor, cells) ? { bytes: editor.serialize(), changed: true } : { bytes, changed: false }
 	const chart = reader.child(document.documentElement(), D.C, "chart")
 	const plotVisOnly = reader.child(chart, D.C, "plotVisOnly")
 	const visibleOnly = options.shown === true && plotVisOnly >= 0 && reader.bool(plotVisOnly, "val", true)
 	let changed = false
 
 	for (const reference of chartReferences(reader)) {
+		if (reference.kind !== "numRef" && reference.kind !== "strRef" && reference.kind !== "multiLvlStrRef") continue
+
 		const areas = chartAreas(reference.formula, cells.names)
 
 		if (areas === null) continue
@@ -422,4 +440,195 @@ export function refreshChartCaches(
 	}
 
 	return changed ? { bytes: editor.serialize(), changed } : { bytes, changed }
+}
+
+// Office 2016 charts (cx:chartSpace, [MS-ODRAWXML] §2.24.3): each cx:numDim and cx:strDim of cx:chartData caches its
+// cells in cx:lvl elements and each cx:txData its text in cx:v, as Excel writes them: a number level with the first
+// number's format code and a point for each cell holding a number; text with one level per column (or row) of the
+// range, the one nearest the values first (as multi-level categories, levelsOf), a point for each cell holding text;
+// a level's name is kept. These charts plot every cell, hidden or not. Number categories that now hold text become
+// text ones, as in a classic chart. Caches already equal to the cells are left as they are.
+function refreshChartex(reader: DrawingReader, editor: XmlEditor, cells: ChartCells): boolean {
+	const document = reader.document
+	let changed = false
+
+	for (const reference of chartReferences(reader)) {
+		if (reference.kind !== "numDim" && reference.kind !== "strDim" && reference.kind !== "txData") continue
+
+		const areas = chartAreas(reference.formula, cells.names)
+
+		if (areas === null) continue
+
+		const node = reference.node
+		const prefix = document.prefix(node) === "" ? "" : `${document.prefix(node)}:`
+		const formula = reader.child(node, D.Cx, "f")
+
+		if (reference.kind === "txData") {
+			const values = cellsOf(areas, cells, false)
+
+			if (values === null) continue
+
+			const text = values
+				.filter(cell => cell.kind !== "empty" && cell.text !== "")
+				.map(cell => cell.text)
+				.join(" ")
+			const cached = reader.child(node, D.Cx, "v")
+
+			if (cached >= 0 && decodeXstring(reader.text(cached)) === text) continue
+
+			const markup = `<${prefix}v>${escapeText(encodeXstring(text))}</${prefix}v>`
+
+			if (cached >= 0) editor.replace(cached, markup)
+			else editor.insertAfter(formula, markup)
+
+			changed = true
+
+			continue
+		}
+
+		const existing = reader.children(node, D.Cx, "lvl")
+		const format = reader.child(node, D.Cx, "nf")
+		const after = format >= 0 ? format : formula
+		let markup: string
+
+		if (reference.kind === "numDim") {
+			// Several number levels are not a layout these caches are read again for.
+			if (existing.length > 1) continue
+
+			const values = cellsOf(areas, cells, false)
+
+			if (values === null) continue
+
+			if ((reader.attr(node, "type") ?? "val") === "cat" && values.some(cell => cell.kind === "text")) {
+				const cache = stringCache(values)
+				const extension = reader.child(node, D.Cx, "extLst")
+
+				editor.replace(
+					node,
+					`<${prefix}strDim type="cat">${decodeUtf8(document.raw(formula))}${format >= 0 ? decodeUtf8(document.raw(format)) : ""}` +
+						`${chartexLevel(prefix, cache.count, cache.points, existing[0] ?? -1, reader, undefined)}` +
+						`${extension >= 0 ? decodeUtf8(document.raw(extension)) : ""}</${prefix}strDim>`
+				)
+				changed = true
+
+				continue
+			}
+
+			const level = existing[0] ?? -1
+			const cache = numberCache(values, level < 0 ? undefined : reader.attr(level, "formatCode"))
+			const points = cache.points.map(point => ({ ...point, format: undefined }))
+			const read = level < 0 ? null : readChartexLevel(reader, level)
+
+			if (
+				read !== null &&
+				read.count === cache.count &&
+				(reader.attr(level, "formatCode") ?? "General") === cache.format &&
+				samePoints(read.points, points, true)
+			)
+				continue
+
+			markup = chartexLevel(prefix, cache.count, points, level, reader, cache.format)
+		} else {
+			// cx:f dir ([MS-ODRAWXML] ST_FormulaDirection): "row" when each row of the range is a point (the columns its
+			// levels), "col" when each column is; without it the range's shape against the values tells.
+			const direction = reader.attr(formula, "dir")
+			const byRows = direction === "row" ? true : direction === "col" ? false : undefined
+			const levels =
+				levelsOf(areas, cells, byRows === undefined ? chartexValueCount(reader, node, cells) : undefined, false, byRows) ??
+				singleLevel(areas, cells)
+
+			if (levels === null) continue
+
+			if (
+				existing.length === levels.levels.length &&
+				existing.every((level, index) => {
+					const read = readChartexLevel(reader, level)
+
+					return read.count === levels.count && samePoints(read.points, levels.levels[index] ?? [], false)
+				})
+			)
+				continue
+
+			markup = levels.levels
+				.map((points, index) => chartexLevel(prefix, levels.count, points, existing[index] ?? -1, reader, undefined))
+				.join("")
+		}
+
+		const first = existing[0]
+
+		if (first === undefined) editor.insertAfter(after, markup)
+		else {
+			editor.replace(first, markup)
+
+			for (const level of existing.slice(1)) editor.remove(level)
+		}
+
+		changed = true
+	}
+
+	return changed
+}
+
+// A cx:lvl: `format` for a number level (its formatCode); `previous`, the level it replaces (its name is kept).
+function chartexLevel(
+	prefix: string,
+	count: number,
+	points: readonly Point[],
+	previous: number,
+	reader: DrawingReader,
+	format: string | undefined
+): string {
+	const name = previous < 0 ? undefined : reader.attr(previous, "name")
+	let out = `<${prefix}lvl ptCount="${count}"${format === undefined ? "" : ` formatCode="${escapeAttribute(format)}"`}${name === undefined ? "" : ` name="${escapeAttribute(name)}"`}>`
+
+	for (const point of points) out += `<${prefix}pt idx="${point.idx}">${escapeText(encodeXstring(point.value))}</${prefix}pt>`
+
+	return `${out}</${prefix}lvl>`
+}
+
+function readChartexLevel(reader: DrawingReader, level: number): { count: number; points: Point[] } {
+	return {
+		count: reader.number(level, "ptCount", -1),
+		points: reader.children(level, D.Cx, "pt").map(pt => ({
+			idx: reader.number(pt, "idx", -1),
+			value: decodeXstring(reader.text(pt)),
+			format: undefined
+		}))
+	}
+}
+
+// Text of a reference levelsOf cannot lay out (a union): one level of its cells in order.
+function singleLevel(areas: readonly ChartArea[], cells: ChartCells): Levels | null {
+	const values = cellsOf(areas, cells, false)
+
+	if (values === null) return null
+
+	const cache = stringCache(values)
+
+	return { count: cache.count, levels: [cache.points] }
+}
+
+// How many values the categories of a cx:data stand beside: its "val" dimension's cells, else its "size" one's (a
+// treemap or sunburst), else the first other number dimension's.
+function chartexValueCount(reader: DrawingReader, dimension: number, cells: ChartCells): number | undefined {
+	const data = reader.document.parent(dimension)
+	let best = -1
+	let rank = 0
+
+	for (const candidate of reader.children(data, D.Cx, "numDim")) {
+		const type = reader.attr(candidate, "type") ?? "val"
+		const own = dimensionRank(type, type !== "cat")
+
+		if (own > rank && reader.child(candidate, D.Cx, "f") >= 0) {
+			best = candidate
+			rank = own
+		}
+	}
+
+	if (best < 0) return undefined
+
+	const areas = chartAreas(reader.text(reader.child(best, D.Cx, "f")).trim(), cells.names)
+	const values = areas === null ? null : cellsOf(areas, cells, false)
+
+	return values === null ? undefined : values.length
 }

@@ -1,7 +1,7 @@
-import { useId, useState } from "react"
+import { useId, useState, useSyncExternalStore } from "react"
 import { useTranslation } from "react-i18next"
 import type { SheetCommand, SheetRange } from "@filen/office/core/sheet"
-import { axisMove, type SheetGridState } from "@filen/office/react/sheet"
+import { axisMove, type SheetGridModel } from "@filen/office/react/sheet"
 import { FormDialog } from "@/components/dialogs/formDialog"
 import { Label } from "@/components/ui/label"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
@@ -50,12 +50,12 @@ function axisDialogCommand(
 // the cells beside them shifting along, or its whole rows or columns.
 export function SheetAxisDialog({
 	kind,
-	grid,
+	model,
 	run,
 	onClose
 }: {
 	kind: SheetAxisDialogKind | null
-	grid: SheetGridState
+	model: SheetGridModel
 	run: (command: SheetCommand) => void
 	onClose: () => void
 }) {
@@ -67,7 +67,9 @@ export function SheetAxisDialog({
 		delete: "cellsRows"
 	})
 	const choice = choices[kind ?? "insert"]
-	const range = grid.selection.ranges[grid.selection.ranges.length - 1]
+	// Whether there is a range to act on; the selection itself is read as the dialog submits, so its moves do not render
+	// the dialog again.
+	const hasRange = useSyncExternalStore(model.subscribe, () => model.getSnapshot().selection.ranges.length > 0)
 	const title = t(kind === "delete" ? "previewSheetDeleteDialogTitle" : "previewSheetInsertDialogTitle")
 
 	return (
@@ -78,7 +80,7 @@ export function SheetAxisDialog({
 			description={t(kind === "delete" ? "previewSheetDeleteDialogBody" : "previewSheetInsertDialogBody")}
 			submitLabel={title}
 			cancelLabel={t("common:cancel")}
-			canSubmit={range !== undefined}
+			canSubmit={hasRange}
 			onOpenChange={open => {
 				if (!open) {
 					onClose()
@@ -87,8 +89,11 @@ export function SheetAxisDialog({
 			onSubmit={event => {
 				event.preventDefault()
 
+				const { sheet, selection } = model.getSnapshot()
+				const range = selection.ranges[selection.ranges.length - 1]
+
 				if (kind !== null && range !== undefined) {
-					run(axisDialogCommand(kind, choice, grid.sheet, range, grid.selection.ranges))
+					run(axisDialogCommand(kind, choice, sheet, range, selection.ranges))
 				}
 
 				onClose()

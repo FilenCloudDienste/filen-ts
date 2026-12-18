@@ -195,7 +195,8 @@ export function sanitizeForRedaction(document: Mupdf.PDFDocument): number[] {
 		const page = document.loadPage(index)
 		let changed = removeHiddenContent(document, page, visible, done)
 
-		for (const annotation of page.getAnnotations()) {
+		// A copy: deleting an annotation splices MuPDF's cached list, which would skip the one after it.
+		for (const annotation of [...page.getAnnotations()]) {
 			if (DROPPED_ANNOTATIONS.has(annotation.getType())) {
 				page.deleteAnnotation(annotation)
 				changed = true

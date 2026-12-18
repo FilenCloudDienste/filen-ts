@@ -169,6 +169,7 @@ export function windowServices(scope: unknown, assets: FontAssets, hyphenation?:
 	return {
 		fontHost: fontFaceHost(fontScope),
 		replayFonts: false,
+		rendererRealm: true,
 		fontAssets: assets,
 		...(hyphenation === undefined ? {} : { hyphenation }),
 		measurer: canMeasureOffscreen(scope) ? offscreenMeasurer(scope) : elementMeasurer(scope),

@@ -123,6 +123,9 @@ export interface PagedSelection {
 }
 
 const DEFAULT_BUDGET_MS = 4
+// Pages either side of those in view that stay laid out; the others keep only what PageDisplayList.evicted keeps and
+// are laid out again when shown or read (as many again, outside the view, at most).
+export const RESIDENT_MARGIN = 8
 // While suspended, the stories' views take what they applied at the latest once this many stories' runs of
 // applies wait (each keeps two documents).
 const MAX_BEHIND = 200
@@ -161,7 +164,14 @@ export class PagedEditor {
 	// reached yet.
 	private readonly shown: PageDisplayList[] = []
 	private readonly changed = new Set<number>()
+	// Pages shown evicted or laid out again since the last pages event (what they show is as it was), and the pages
+	// laid out again outside the resident window, oldest first.
+	private readonly swapped = new Set<number>()
+	private readonly outside: number[] = []
+	// The window last kept resident (keepResident), undefined before the first time.
+	private applied: { readonly first: number; readonly last: number } | undefined = undefined
 	private flushQueued = false
+	private flushing = false
 	private finalSeen = false
 	private disposed = false
 	private readonly unsubscribe: (() => void)[] = []
@@ -253,7 +263,13 @@ export class PagedEditor {
 			session,
 			edits,
 			index,
-			geometry: new PagedGeometry(edits, index, { page: at => this.shown[at] }, this.tester, region ?? Region.TEXTBOX),
+			geometry: new PagedGeometry(
+				edits,
+				index,
+				{ page: at => this.page(at), info: at => this.shown[at] },
+				this.tester,
+				region ?? Region.TEXTBOX
+			),
 			region
 		}
 
@@ -368,7 +384,7 @@ export class PagedEditor {
 		for (const list of this.shown) {
 			if (list === undefined) continue
 
-			for (const box of regionsOf(list).boxes) {
+			for (const box of storiesOn(list)) {
 				if (seen.has(box.story)) continue
 
 				seen.add(box.story)
@@ -584,7 +600,7 @@ export class PagedEditor {
 
 	// The band of page `page` the body's lines take (top, bottom), or undefined without body lines.
 	bodyBand(page: number): { top: number; bottom: number } | undefined {
-		const list = this.shown[page]
+		const list = this.page(page)
 
 		return list === undefined ? undefined : regionsOf(list).band
 	}
@@ -594,7 +610,7 @@ export class PagedEditor {
 	// footer also takes the margin above or below the body's lines, as in Word. Stories that would open
 	// read-only for a reason of their own (a text box until its fallback is written) are passed over.
 	storyAt(page: number, x: number, y: number): number {
-		const list = this.shown[page]
+		const list = this.page(page)
 
 		if (list === undefined) return -1
 
@@ -704,8 +720,151 @@ export class PagedEditor {
 		)
 	}
 
+	// Page `index` with what it shows, laid out again when it was evicted (see RESIDENT_MARGIN); an evicted page a run
+	// under way has not laid out again yet stays so (it shows nothing until then).
 	page(index: number): PageDisplayList | undefined {
+		const page = this.shown[index]
+
+		if (page === undefined || page.resident) return page
+
+		this.restore(index, index)
+
 		return this.shown[index]
+	}
+
+	// Page `index` as shown, evicted or not: its number, section, size and sources, without laying it out.
+	pageInfo(index: number): PageDisplayList | undefined {
+		return this.shown[index]
+	}
+
+	// Pages [first, last] with what they show, for a reader that keeps none of them: evicted ones are laid out again
+	// for it alone (they stay evicted), a run of them at once.
+	peekPages(first: number, last: number): (PageDisplayList | undefined)[] {
+		const layout = this.layout
+		const from = Math.max(0, first)
+		const to = Math.min(last, this.shown.length - 1)
+		const out: (PageDisplayList | undefined)[] = []
+		let low = -1
+		let high = -1
+
+		for (let index = from; index <= to; index++) {
+			const page = this.shown[index]
+
+			out.push(page)
+
+			if (page?.resident !== false || layout.pages[index] !== page) continue
+			if (low < 0) low = index
+
+			high = index
+		}
+
+		if (low >= 0)
+			for (const [index, page] of layout.peekRange(low, high)) if (this.shown[index] === layout.pages[index]) out[index - from] = page
+
+		return out
+	}
+
+	// The pages kept laid out: those in view and RESIDENT_MARGIN either side.
+	private get window(): { readonly first: number; readonly last: number } {
+		return { first: this.visible.first - RESIDENT_MARGIN, last: this.visible.last + RESIDENT_MARGIN }
+	}
+
+	// Lays the evicted pages among [first, last] (those the layout shows) out again and shows them; those outside the
+	// window are evicted again, the oldest first, once more than RESIDENT_MARGIN of them are laid out.
+	private restore(first: number, last: number): void {
+		const layout = this.layout
+		const stubs = new Set<number>()
+		let low = -1
+		let high = -1
+
+		for (let index = Math.max(0, first); index <= last && index < this.shown.length; index++) {
+			const page = this.shown[index]
+
+			if (page?.resident !== false || layout.pages[index] !== page) continue
+
+			stubs.add(index)
+
+			if (low < 0) low = index
+
+			high = index
+		}
+
+		if (low < 0) return
+
+		const window = this.window
+
+		// A page the layout lays out again that is not shown as it is yet goes out with the layout's next pages.
+		for (const index of layout.restore(low, high)) {
+			const page = layout.pages[index]
+
+			if (!stubs.has(index) || page === undefined) continue
+
+			this.shown[index] = page
+			this.swapped.add(index)
+
+			if (index < window.first || index > window.last) this.outside.push(index)
+		}
+
+		while (this.outside.length > RESIDENT_MARGIN) {
+			const index = this.outside.shift() ?? -1
+			const now = this.window
+
+			if (index < now.first || index > now.last) this.evict(index)
+		}
+
+		this.queueFlush()
+	}
+
+	// Evicts page `index` when the layout shows it (pages a run under way has not reached again are left to it).
+	private evict(index: number): void {
+		const page = this.shown[index]
+
+		if (page === undefined || !page.resident || this.layout.pages[index] !== page) return
+
+		const stub = this.layout.evict(index)
+
+		if (stub === undefined) return
+
+		this.shown[index] = stub
+		this.swapped.add(index)
+	}
+
+	// Evicts the pages shown outside the window and lays those inside out again (not while suspended: another surface
+	// shows the document, and the layout is behind the edits). Only pages that can be resident outside it are looked
+	// at: those of the window kept before, `changed` (taken from the layout since) and, when the view moved, those read
+	// away from it; all of them the first time.
+	private keepResident(changed?: readonly number[]): void {
+		if (this.suspendedValue || this.disposed) return
+
+		const window = this.window
+		const applied = this.applied
+		const outside = (index: number): boolean => (index < window.first || index > window.last) && this.shown[index]?.resident === true
+
+		if (applied === undefined) {
+			for (let index = 0; index < this.shown.length; index++) if (outside(index)) this.evict(index)
+		} else {
+			if (changed !== undefined) for (const index of changed) if (outside(index)) this.evict(index)
+
+			for (let index = Math.max(0, applied.first); index <= applied.last && index < this.shown.length; index++)
+				if (outside(index)) this.evict(index)
+		}
+
+		// The view moved: pages read away from the old one go too.
+		if (changed === undefined) {
+			for (const index of this.outside) if (outside(index)) this.evict(index)
+
+			this.outside.length = 0
+		}
+
+		this.applied = window
+		this.restore(window.first, window.last)
+	}
+
+	private queueFlush(): void {
+		if (this.swapped.size === 0 || this.flushQueued || this.flushing) return
+
+		this.flushQueued = true
+		void Promise.resolve().then(() => this.flush())
 	}
 
 	get affinity(): Affinity {
@@ -1198,7 +1357,14 @@ export class PagedEditor {
 	setVisible(first: number, last: number): void {
 		this.visible = { first: Math.max(0, first), last: Math.max(first, last) }
 
-		if (!this.suspendedValue) this.refreshStale(first, last)
+		if (this.suspendedValue) return
+
+		const window = this.window
+		const applied = this.applied
+
+		if (applied?.first !== window.first || applied.last !== window.last) this.keepResident()
+
+		this.refreshStale(first, last)
 	}
 
 	// IME composition: the range being composed (or none), drawn underlined.
@@ -1445,6 +1611,16 @@ export class PagedEditor {
 
 		if (this.disposed) return
 
+		this.flushing = true
+
+		try {
+			this.take()
+		} finally {
+			this.flushing = false
+		}
+	}
+
+	private take(): void {
 		const layout = this.layout
 		const changed: number[] = []
 
@@ -1459,6 +1635,7 @@ export class PagedEditor {
 
 			this.shown[index] = page
 			this.indexPage(page)
+			this.swapped.delete(index)
 			changed.push(index)
 		}
 
@@ -1468,7 +1645,14 @@ export class PagedEditor {
 			for (const story of this.stories.values()) if (story.region !== undefined) story.index.truncate(layout.pages.length)
 		}
 
+		// Pages laid out away from the view are evicted once indexed (before they go out), those in view laid out again.
+		if (changed.length > 0) this.keepResident(changed)
+
 		if (layout.final) this.refreshStale(this.visible.first, this.visible.last, changed)
+
+		for (const index of this.swapped) if (index < this.shown.length && !changed.includes(index)) changed.push(index)
+
+		this.swapped.clear()
 
 		if (changed.length > 0 || layout.final) {
 			changed.sort((a, b) => a - b)
@@ -1520,6 +1704,7 @@ export class PagedEditor {
 	}
 
 	private indexPage(page: PageDisplayList): void {
+		// An evicted page keeps its sources: the index reads them alone.
 		// Stories not laid out on pages (comments) have nothing there.
 		for (const story of this.stories.values()) if (story.region !== undefined) story.index.index(page)
 	}
@@ -1797,6 +1982,23 @@ function regionsOf(list: PageDisplayList): PageRegions {
 	const out: PageRegions = { band: top === Infinity ? undefined : { top, bottom }, boxes }
 
 	REGIONS.set(list, out)
+
+	return out
+}
+
+// The stories other than the body a page shows (regionsOf's boxes, from its sources when it is evicted), in order.
+function storiesOn(list: PageDisplayList): readonly { readonly region: Region; readonly story: number }[] {
+	if (list.resident) return regionsOf(list).boxes
+
+	const out: { region: Region; story: number }[] = []
+
+	for (let source = 0; source < list.sourceCount; source++) {
+		const region = (list.sourceInts[source * SOURCE_INTS + SourceInt.REGION] ?? -1) as Region
+		const story = list.sourceInts[source * SOURCE_INTS + SourceInt.STORY] ?? -1
+
+		if (story >= 0 && REGION_ORDER.includes(region) && !out.some(entry => entry.region === region && entry.story === story))
+			out.push({ region, story })
+	}
 
 	return out
 }

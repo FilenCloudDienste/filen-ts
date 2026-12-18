@@ -218,7 +218,7 @@ function withoutConsent(command: SheetCommand): SheetCommand {
 
 // A sheet with no cells: a chartsheet (its chart is all it shows) or a dialog sheet (ECMA-376 §18.3.1.34: no
 // sheetData). Nothing on it is selected, entered or moved to by keys.
-export function celllessSheet(snapshot: SheetGridSnapshot, sheet: SheetId = snapshot.sheet): boolean {
+export function celllessSheet(snapshot: Pick<SheetGridSnapshot, "sheets" | "sheet">, sheet: SheetId = snapshot.sheet): boolean {
 	const kind = snapshot.sheets.find(entry => entry.id === sheet)?.kind
 
 	return kind === "chartsheet" || kind === "dialogsheet"
@@ -226,7 +226,7 @@ export function celllessSheet(snapshot: SheetGridSnapshot, sheet: SheetId = snap
 
 // Whether the sheet's cells, rows and columns can be changed: a worksheet's only (the session refuses the others; a
 // macro sheet's cells are shown, not edited). A sheet not listed yet counts as a worksheet.
-export function cellsEditable(snapshot: SheetGridSnapshot, sheet: SheetId = snapshot.sheet): boolean {
+export function cellsEditable(snapshot: Pick<SheetGridSnapshot, "sheets" | "sheet">, sheet: SheetId = snapshot.sheet): boolean {
 	const kind = snapshot.sheets.find(entry => entry.id === sheet)?.kind
 
 	return kind === undefined || kind === "worksheet"

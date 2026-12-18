@@ -708,6 +708,65 @@ describe("sections", () => {
 		expect((numbers[0]?.x ?? 0) + (numbers[0]?.width ?? 0)).toBeCloseTo(96 - 24, 1)
 	})
 
+	describe("per section, across continuous breaks", () => {
+		const props = (lnNumType: string, type = ""): string =>
+			`${type}<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>${lnNumType}`
+		// `count` lines ending a section with `lnNumType`, then a continuous section with `next`.
+		const twoSections = (count: number, lnNumType: string, nextCount: number, next: string): Promise<DocumentLayout> =>
+			layout({
+				body:
+					lines(count - 1) +
+					p(`line ${count}`, `<w:sectPr>${props(lnNumType)}</w:sectPr>`) +
+					Array.from({ length: nextCount }, (_, k) => p(`next ${k + 1}`)).join(""),
+				section: `<w:sectPr>${props(next, '<w:type w:val="continuous"/>')}</w:sectPr>`
+			})
+		const labels = (result: DocumentLayout, page: number): string[] =>
+			pageLines(result, page)
+				.filter(line => line.region === Region.LINE_NUMBER)
+				.map(line => line.text)
+
+		it("numbers a section that starts mid-page when the page's first section has none", async () => {
+			const result = await twoSections(3, "", 4, '<w:lnNumType w:countBy="1" w:restart="newSection"/>')
+			const numbers = pageLines(result, 0).filter(line => line.region === Region.LINE_NUMBER)
+			const next = body(result, 0).filter(line => line.text.startsWith("next"))
+
+			expect(numbers.map(line => line.text)).toEqual(["1", "2", "3", "4"])
+			expect(numbers.map(line => line.top)).toEqual(next.map(line => line.top))
+		})
+
+		it("leaves a section without numbering unnumbered after one with it on the same page", async () => {
+			const result = await twoSections(3, '<w:lnNumType w:countBy="1"/>', 4, "")
+
+			expect(labels(result, 0)).toEqual(["1", "2", "3"])
+		})
+
+		it("restarts at a mid-page section start and continues the section on the next page", async () => {
+			const newSection = '<w:lnNumType w:countBy="1" w:restart="newSection"/>'
+			const result = await twoSections(3, newSection, 80, newSection)
+			const first = labels(result, 0)
+			const second = labels(result, 1)
+
+			expect(first.slice(0, 4)).toEqual(["1", "2", "3", "1"])
+			expect(second[0]).toBe(String(first.length - 3 + 1))
+		})
+
+		it("counts on across sections with continuous numbering", async () => {
+			const continuous = '<w:lnNumType w:countBy="1" w:restart="continuous"/>'
+			const result = await twoSections(3, continuous, 80, continuous)
+			const first = labels(result, 0)
+
+			expect(first.slice(0, 5)).toEqual(["1", "2", "3", "4", "5"])
+			expect(labels(result, 1)[0]).toBe(String(first.length + 1))
+		})
+
+		it("counts the page's lines across sections with numbering restarting each page (the default)", async () => {
+			const result = await twoSections(3, '<w:lnNumType w:countBy="1"/>', 80, '<w:lnNumType w:countBy="1"/>')
+
+			expect(labels(result, 0).slice(0, 5)).toEqual(["1", "2", "3", "4", "5"])
+			expect(labels(result, 1)[0]).toBe("1")
+		})
+	})
+
 	it("numbers no lines for w:countBy 0, as Word, and every line without w:countBy", async () => {
 		const section = (lnNumType: string): string =>
 			`<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>${lnNumType}</w:sectPr>`

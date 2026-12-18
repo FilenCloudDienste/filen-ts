@@ -76,6 +76,7 @@ import {
 	type PictureSource
 } from "@/features/preview/lib/docxImages.logic"
 import { useRibbonDialog } from "@/features/presentation/components/ribbon/ribbonDialogs"
+import { droppedFileKind, insertMediaFile, type MediaKind } from "@/features/presentation/hooks/useMediaInsert"
 import type { PresentationGroups, PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
 import type { PreviewKey } from "@/lib/i18n"
 import { log } from "@/lib/log"
@@ -261,6 +262,8 @@ function takeForSession(
 // session's ribbon runs (takeForSession) end once it lets go of the session.
 export function usePresentationPictures(editor: PresentationRibbonEditor | undefined): {
 	readonly take: (sources: readonly PictureSource[], replace?: number) => Promise<void>
+	// Video and audio files (dropped on the slide) into the slide in view, one after another.
+	readonly takeMedia: (files: readonly DroppedMedia[]) => Promise<void>
 } {
 	const { t } = useTranslation("preview")
 	const running = useRef(new Set<AbortController>())
@@ -284,29 +287,49 @@ export function usePresentationPictures(editor: PresentationRibbonEditor | undef
 		}
 	}, [session])
 
+	const run = async (work: (editor: PresentationRibbonEditor, signal: AbortSignal) => Promise<void>): Promise<void> => {
+		if (editor === undefined) return
+
+		const controller = new AbortController()
+
+		running.current.add(controller)
+
+		try {
+			await work(editor, controller.signal)
+		} finally {
+			running.current.delete(controller)
+		}
+	}
+
 	return {
 		take: async (sources, replace) => {
-			if (editor === undefined) return
+			await run((live, signal) => takePictures(live, sources, replace, signal, t))
+		},
+		takeMedia: async files => {
+			await run(async (live, signal) => {
+				for (const { file, kind } of files) {
+					if (signal.aborted) return
 
-			const controller = new AbortController()
-
-			running.current.add(controller)
-
-			try {
-				await takePictures(editor, sources, replace, controller.signal, t)
-			} finally {
-				running.current.delete(controller)
-			}
+					await insertMediaFile(live, file, kind, signal, t)
+				}
+			})
 		}
 	}
 }
 
-// Pictures pasted or dropped on the editor (the shell puts these on the slide's container).
+export interface DroppedMedia {
+	readonly file: File
+	readonly kind: MediaKind
+}
+
+// Pictures pasted or dropped on the editor (the shell puts these on the slide's container). A dropped video or audio
+// file goes in as a medium, as Insert ▸ Media inserts it; any other file is refused with a toast.
 export function usePresentationPictureDrop(editor: PresentationRibbonEditor | undefined): {
 	readonly onPasteCapture: (event: React.ClipboardEvent) => void
 	readonly onDragOverCapture: (event: React.DragEvent) => void
 	readonly onDropCapture: (event: React.DragEvent) => void
 } {
+	const { t } = useTranslation("preview")
 	const pictures = usePresentationPictures(editor)
 	const editable = editor?.info.editable === true
 
@@ -326,7 +349,23 @@ export function usePresentationPictureDrop(editor: PresentationRibbonEditor | un
 			event.preventDefault()
 			event.stopPropagation()
 
-			if (editable) void pictures.take(files.map(fileSource))
+			if (!editable) return
+
+			const images: File[] = []
+			const media: DroppedMedia[] = []
+			let refused = false
+
+			for (const file of files) {
+				const kind = droppedFileKind(file)
+
+				if (kind === undefined) refused = true
+				else if (kind === "picture") images.push(file)
+				else media.push({ file, kind })
+			}
+
+			if (refused) toast.error(t("previewPptxDropUnsupported"))
+			if (images.length > 0) void pictures.take(images.map(fileSource))
+			if (media.length > 0) void pictures.takeMedia(media)
 		},
 		onPasteCapture: event => {
 			const files = [...event.clipboardData.files].filter(file => file.type.startsWith("image/"))

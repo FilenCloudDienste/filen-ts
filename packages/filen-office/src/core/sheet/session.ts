@@ -104,9 +104,15 @@ export interface SheetSessionDocument {
 		progress: (done: number, total: number) => void
 	): Promise<SheetWritability>
 	// What edits need is built once the user set out to edit (the formula engine), or results the file lacks are
-	// to be shown: whether there is anything to build, and the build, reporting what it shows anew.
-	needsPreparing(editing: boolean): boolean
-	prepare(changes: SheetChangeSink): void | Promise<void>
+	// to be shown: whether there is anything to build, and the build, reporting what it shows anew. `keep`: the engine
+	// stays built (for edits, or for a feature calculating with it); else only what viewing shows is calculated.
+	needsPreparing(keep: boolean): boolean
+	prepare(changes: SheetChangeSink, keep: boolean, slicing?: Slicing): void | Promise<void>
+	// Whether the engine's build, from the cells as they stand (nothing changed meanwhile), is paused between two of
+	// its slices: tiles may be read then.
+	readonly engineBuilding?: boolean
+	// The host's slicing, for the builds an edit needs.
+	useSlicing?(slicing: Slicing | undefined): void
 	// `untouched`: the document is as it was opened (no edit, or every edit undone).
 	save(options: {
 		readonly slicing?: Slicing
@@ -636,6 +642,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		this.history = new StepHistory(hooks.historyBytes ?? SESSION_HISTORY_BYTES)
 		this.writability = document.initialWritability()
 		this.registry = hooks.features(this)
+		document.useSlicing?.(options.slicing)
 	}
 
 	// The open: the active sheet ready, then the rest in idle slices ("sheetReady" each).
@@ -732,7 +739,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		if (!this.closed && this.document.needsPreparing(false)) {
 			await this.quiet()
 
-			if (!this.closed && this.engine === "none") void this.enqueue(() => this.prepare()).catch(() => undefined)
+			if (!this.closed && this.engine === "none") void this.buildBeside().catch(() => undefined)
 		}
 	}
 
@@ -765,7 +772,12 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		this.pending++
 		this.lastCall = Date.now()
 
-		const run = this.chain.then(() => {
+		const run = this.chain.then(async () => {
+			if (this.closed) throw new SheetSessionClosedError("The session is closed")
+
+			// A build beside the queue ends first: no call runs beside it (tiles aside).
+			while (this.building !== null) await this.building
+
 			if (this.closed) throw new SheetSessionClosedError("The session is closed")
 
 			return work()
@@ -787,7 +799,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 		this.featureLoads.add(sheet)
 
-		const context = this.readContext(this.loading)
+		const context = this.readContext(this.loading, false)
 
 		for (const [feature, ready] of this.registry.ready) {
 			;(async () => ready(context, sheet))().then(
@@ -851,23 +863,27 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		return Object.keys(extensions).length > 0 ? { ...layout, extensions } : layout
 	}
 
-	private readContext(signal: SheetAbortSignal | undefined): SheetReadContext<D> {
+	// `queued`: the context is used in a call the session's queue runs (a query, a command, a tile), whose engine build
+	// runs in it at once; else (a feature's ready hook or later work) the build waits its turn in the queue.
+	private readContext(signal: SheetAbortSignal | undefined, queued = true): SheetReadContext<D> {
 		return {
 			doc: this.document,
 			settings: this.document.settings,
 			slicing: this.slicing,
 			signal,
 			version: this.version,
-			later: this.later
+			edited: this.history.current,
+			later: this.later,
+			engine: queued ? this.keepEngine : this.queueEngine
 		}
 	}
 
 	// A feature's work after a call (SheetReadContext.later): what it lands patches the sheet's tiles, as a ready
 	// hook's result does. Work that fails leaves the tiles as they are.
-	private readonly later = (sheet: SheetId, work: () => Promise<SheetReadyResult>): void => {
+	private readonly later = (sheet: SheetId, work: (context: SheetReadContext<D>) => Promise<SheetReadyResult>): void => {
 		if (this.closed) return
 
-		work().then(
+		work(this.readContext(this.loading, false)).then(
 			result => {
 				if (!this.closed && (result.ranges.length > 0 || result.layout === true))
 					void this.enqueue(() => this.featureLanded(sheet, result)).catch(() => undefined)
@@ -1040,10 +1056,34 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		return this.proof
 	}
 
-	private async prepare(): Promise<void> {
-		if (!this.document.needsPreparing(this.writability.state === "writable")) return
+	// The engine's build left to run beside the queue (open's, an edit's rebuild), a slice at a time: tiles of ready
+	// sheets are answered while it runs, every other call waits for it.
+	private building: Promise<void> | null = null
 
+	private buildBeside(): Promise<void> {
+		return this.enqueue(() => {
+			if (this.building !== null || this.closed) return
+
+			const run: Promise<void> = this.prepare()
+				.catch(() => undefined)
+				.finally(() => {
+					if (this.building === run) this.building = null
+				})
+
+			this.building = run
+		})
+	}
+
+	// The engine for a feature calculating with it (SheetReadContext.engine), from a call in the queue or outside it; not
+	// built again once the editing build failed (as edits do not try again), which would report it building and failing.
+	private readonly keepEngine = (): Promise<void> => (this.engine === "failed" ? Promise.resolve() : this.prepare(true))
+	private readonly queueEngine = (): Promise<void> => (this.closed ? Promise.resolve() : this.enqueue(this.keepEngine))
+
+	// `keep`: a feature calculates with the engine, which stays built even while the workbook is only viewed.
+	private async prepare(keep = false): Promise<void> {
 		const editing = this.writability.state === "writable"
+
+		if (!this.document.needsPreparing(editing || keep)) return
 
 		if (editing) {
 			this.engine = "building"
@@ -1053,7 +1093,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		const collector = new ChangeCollector()
 
 		try {
-			await this.document.prepare(collector)
+			await this.document.prepare(collector, editing || keep, this.slicing)
 		} catch (error) {
 			if (editing) {
 				this.engine = "failed"
@@ -1085,20 +1125,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 	tiles(sheet: SheetId, coordinates: Uint32Array): Promise<{ readonly tiles: readonly SheetTile[]; readonly styles?: SheetStyleAppend }> {
 		this.loadFeatures(sheet)
 
-		return this.enqueue(async () => {
-			// A sheet an edit took away while the request was on its way has no tiles.
-			if (this.gone(sheet)) return { tiles: [] }
-
-			this.loadFeatures(sheet)
-
-			const tileRows: number[] = []
-
-			for (let i = 0; i + 1 < coordinates.length; i += 2) tileRows.push(coordinates[i] ?? 0)
-
-			// Tiles a preview holds answer at once; the sheet's parse sends them again (previewDone).
-			if (!this.document.isReady(sheet) && this.document.previewCovers?.(sheet, tileRows) !== true)
-				await this.document.ready(sheet, this.slicing)
-
+		const answer = (): { readonly tiles: readonly SheetTile[]; readonly styles?: SheetStyleAppend } => {
 			const tiles: SheetTile[] = []
 
 			for (let i = 0; i + 1 < coordinates.length; i += 2) {
@@ -1114,6 +1141,35 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 			const styles = this.styles.take()
 
 			return styles === undefined ? { tiles } : { tiles, styles }
+		}
+
+		// While the engine's build is paused between two of its slices (beside the queue, or in a call that has changed
+		// nothing yet), a ready sheet's tiles are read at once, in one go: they show the results stored, and what the
+		// build changes is sent when it ends.
+		if (this.document.engineBuilding === true && !this.closed && !this.gone(sheet) && this.document.isReady(sheet)) {
+			this.pending++
+			this.lastCall = Date.now()
+
+			return Promise.resolve()
+				.then(answer)
+				.finally(() => this.settled())
+		}
+
+		return this.enqueue(async () => {
+			// A sheet an edit took away while the request was on its way has no tiles.
+			if (this.gone(sheet)) return { tiles: [] }
+
+			this.loadFeatures(sheet)
+
+			const tileRows: number[] = []
+
+			for (let i = 0; i + 1 < coordinates.length; i += 2) tileRows.push(coordinates[i] ?? 0)
+
+			// Tiles a preview holds answer at once; the sheet's parse sends them again (previewDone).
+			if (!this.document.isReady(sheet) && this.document.previewCovers?.(sheet, tileRows) !== true)
+				await this.document.ready(sheet, this.slicing)
+
+			return answer()
 		})
 	}
 
@@ -1215,8 +1271,35 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 			this.history.record(handled)
 		}
 
+		this.rebuildLater()
+
 		return { ok: true, change: this.change(collector) }
 	}
+
+	// An edit that could not keep the engine live (it dropped it): the engine is built again after the edit's answer
+	// goes, in the queue's turn, never inside the next edit.
+	private rebuildLater(): void {
+		if (
+			this.rebuildQueued ||
+			this.closed ||
+			this.engine === "failed" ||
+			this.writability.state !== "writable" ||
+			!this.document.needsPreparing(true)
+		)
+			return
+
+		this.rebuildQueued = true
+		void later(this.slicing)
+			.then(() => {
+				this.rebuildQueued = false
+
+				return this.closed ? undefined : this.buildBeside()
+			})
+			.catch(() => undefined)
+	}
+
+	// A rebuild rebuildLater queued and not yet started.
+	private rebuildQueued = false
 
 	undo(): Promise<SheetCommandResult> {
 		return this.enqueue(async () => {
@@ -1228,6 +1311,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 			await entry.step.undo(collector)
 			this.history.undone()
+			this.rebuildLater()
 
 			return { ok: true, change: this.change(collector) }
 		})
@@ -1243,6 +1327,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 			await entry.step.redo(collector)
 			this.history.redone()
+			this.rebuildLater()
 
 			return { ok: true, change: this.change(collector) }
 		})
@@ -1295,7 +1380,9 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 			// Built while the first entry is typed: after this answer goes.
 			if (verdict.state === "writable" && this.engine === "none" && this.document.needsPreparing(true))
-				void later(this.slicing).then(() => this.enqueue(() => this.prepare()).catch(() => undefined))
+				void later(this.slicing).then(() => this.buildBeside().catch(() => undefined))
+			// An engine a feature built already (conditional formats calculating with it): its circles are told, as a build's.
+			else if (verdict.state === "writable" && this.engine === "none") this.circles()
 
 			return verdict
 		})
@@ -1310,6 +1397,8 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 	configure(settings: SheetSessionSettings): void {
 		this.document.settings = { ...this.document.settings, ...settings }
+		// New locale settings drop the engine (formulas read text dates and numbers in them).
+		this.rebuildLater()
 	}
 
 	save(options?: { readonly signal?: SheetAbortSignal }): Promise<SheetSaveResult> {

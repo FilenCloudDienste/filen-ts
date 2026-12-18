@@ -51,6 +51,24 @@ describe("inThreadEditingHost", () => {
 		expect(editing.saveInput()).toBeUndefined()
 	})
 
+	it("gives the edit context the format the editing options name", async () => {
+		const formats: (string | undefined)[] = []
+
+		for (const format of [undefined, "odt"] as const) {
+			const editing = inThreadEditingHost(() => services({ count: 0 }), {
+				proof: writerProof,
+				...(format === undefined ? {} : { format })
+			})
+			const session = editing.host(bytesSource(buildDocx({ body: p("Hello") })), () => undefined)
+
+			await editing.editor
+			formats.push(editing.saveInput()?.context.format)
+			session.close()
+		}
+
+		expect(formats).toEqual([undefined, "odt"])
+	})
+
 	it("saves every story's edits through the writer with the real proof", async () => {
 		const editing = inThreadEditingHost(() => services({ count: 0 }), { proof: writerProof })
 		const session = editing.host(bytesSource(buildDocx({ body: p("Hello world") + p("Second") })), () => undefined)

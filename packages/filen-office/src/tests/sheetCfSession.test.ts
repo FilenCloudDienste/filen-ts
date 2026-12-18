@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest"
-import { CellFlag, type SheetRenderStyle, type SheetStyleAppend, type SheetTile } from "../core/sheet/protocol"
+import { describe, expect, it, vi } from "vitest"
+import { CellFlag, type SheetEvent, type SheetRenderStyle, type SheetStyleAppend, type SheetTile } from "../core/sheet/protocol"
 import { ICON_SETS } from "../core/sheet/cf/layers"
 import { inThreadSheetHost } from "../dom/sheet/host"
+import { XlsxDocument } from "../core/xlsx/edit/document"
 import { IMMEDIATE, STYLES_WITH, cells, tileEntry } from "./sheetCfFixtures"
 import { buildFixture, type Fixture } from "./xlsxWriteFixtures"
 import { changeOf } from "./sheetSessionFixtures"
@@ -55,6 +56,56 @@ async function open(fixture: Fixture) {
 	}
 
 	return { session: result.session, sheet, tile, looks }
+}
+
+// Lets the session's work after a call land (a feature's ready hook, a build after an intent).
+async function settle(): Promise<void> {
+	for (let i = 0; i < 20; i++) await new Promise(resolve => setTimeout(resolve, 0))
+}
+
+// A session whose events are kept, its first sheet laid out.
+async function openWatched(fixture: Fixture) {
+	const events: SheetEvent[] = []
+	const result = await inThreadSheetHost().open(buildFixture(fixture), { kind: "xlsx", slicing: IMMEDIATE }, event => events.push(event))
+
+	if (result.kind !== "opened") throw new Error(result.kind)
+
+	const looks = new Looks()
+	const sheetId = result.info.sheets[0]?.id ?? 0
+
+	looks.add(result.info.styles)
+	await result.session.layout(sheetId)
+
+	const tile = async (): Promise<SheetTile> => {
+		const { tiles, styles } = await result.session.tiles(sheetId, Uint32Array.of(0, 0))
+
+		looks.add(styles)
+
+		return tiles[0] as SheetTile
+	}
+
+	return { session: result.session, events, looks, tile }
+}
+
+// The last patch of the first tile the change events sent.
+function lastPatch(events: readonly SheetEvent[]): SheetTile | undefined {
+	return events.flatMap(event => (event.type === "change" ? event.change.patches : [])).findLast(t => t.tileRow === 0 && t.tileCol === 0)
+}
+
+// A cell's fill in the last patch of the first tile, the changes' looks taken in.
+function patched(events: readonly SheetEvent[], looks: Looks, row: number, col: number): number | undefined {
+	for (const event of events) if (event.type === "change") looks.add(event.change.styles)
+
+	const patch = lastPatch(events)
+
+	return patch === undefined ? undefined : looks.of(patch, row, col).fill
+}
+
+// Waits (up to two seconds) for what the session does in its own time: the quiet before a view's build, a later build.
+async function waitFor(done: () => boolean): Promise<void> {
+	for (let i = 0; i < 200 && !done(); i++) await new Promise(resolve => setTimeout(resolve, 10))
+
+	expect(done()).toBe(true)
 }
 
 const RED = '<dxf><font><b/><color rgb="FF9C0006"/></font><fill><patternFill><bgColor rgb="FFFFC7CE"/></patternFill></fill></dxf>'
@@ -209,6 +260,26 @@ describe("conditional formats on tiles", () => {
 		session.close()
 	})
 
+	it("gives cells with the same look one style, and cells whose rules differ another", async () => {
+		const { tile, looks, session } = await open(
+			sheet(
+				column([0, 0, 0, 0, 100]),
+				'<conditionalFormatting sqref="A1:A5"><cfRule type="colorScale" priority="2"><colorScale><cfvo type="min"/><cfvo type="max"/>' +
+					'<color rgb="FFFFFFFF"/><color rgb="FFFF0000"/></colorScale></cfRule></conditionalFormatting>' +
+					'<conditionalFormatting sqref="A3:A4"><cfRule type="cellIs" dxfId="1" priority="1" operator="equal"><formula>0</formula></cfRule></conditionalFormatting>'
+			)
+		)
+		const first = await tile()
+		const style = (row: number) => tileEntry(first, row, 0)?.style
+
+		expect([0, 1, 2, 3, 4].map(row => looks.of(first, row, 0).fill)).toEqual([0xffffff, 0xffffff, 0xc6efce, 0xc6efce, 0xff0000])
+		expect(looks.of(first, 2, 0).color).toBe(0x006100)
+		expect(style(0)).toBe(style(1))
+		expect(style(2)).toBe(style(3))
+		expect(new Set([style(0), style(2), style(4)]).size).toBe(3)
+		session.close()
+	})
+
 	it("lays out data bars, a 2010 bar's negative values from its axis", async () => {
 		const { tile, session } = await open(
 			sheet(
@@ -316,6 +387,163 @@ describe("conditional formats on tiles", () => {
 
 		expect(looks.of(first, 0, 0).fill).toBe(0xffc7ce)
 		expect(looks.of(first, 1, 0).fill).toBeUndefined()
+		session.close()
+	})
+
+	// The rules' own evaluator lacks these functions (and reads no LET): the workbook's engine calculates them, built for
+	// them in a workbook with no formula, each formula moved to its cell (ROW() reading the cell's row).
+	it("applies rules calling functions only the workbook's engine calculates, cell by cell", async () => {
+		const { tile, looks, session } = await open(
+			sheet(
+				column([1, 2.5, 3, 4]),
+				'<conditionalFormatting sqref="A1:A4"><cfRule type="expression" dxfId="0" priority="1"><formula>AND(TRUNC($A1)=$A1,MOD(ROW(),2)=1)</formula></cfRule></conditionalFormatting>' +
+					'<conditionalFormatting sqref="B1:B4"><cfRule type="expression" dxfId="1" priority="2"><formula>_xlfn.LET(_xlpm.x,_xlfn.STDEV.S($A$1:$A$4),$A1&gt;_xlpm.x)</formula></cfRule></conditionalFormatting>'
+			)
+		)
+
+		await settle()
+
+		const first = await tile()
+
+		expect([0, 1, 2, 3].map(row => looks.of(first, row, 0).fill)).toEqual([0xffc7ce, undefined, 0xffc7ce, undefined])
+		expect([0, 1, 2, 3].map(row => looks.of(first, row, 1).color)).toEqual([undefined, 0x006100, 0x006100, 0x006100])
+		session.close()
+	})
+
+	// A workbook with results open calculates again (TODAY(), or one the file lacks) has its engine built by the session,
+	// which sends what it shows as a change and keeps it while the workbook is only viewed: the rules' tiles are patched.
+	it.each([
+		["a volatile formula", '<c r="C1"><f>TODAY()</f><v>1</v></c>'],
+		["a formula without its result", '<c r="C1"><f>A1*2</f></c>']
+	])("applies such rules in a workbook with %s, while it is only viewed", async (_label, formula) => {
+		const { session, events, looks, tile } = await openWatched(
+			sheet(
+				`<row r="1"><c r="A1"><v>1</v></c>${formula}</row><row r="2"><c r="A2"><v>2.5</v></c></row>`,
+				'<conditionalFormatting sqref="A1:A2"><cfRule type="expression" dxfId="0" priority="1"><formula>TRUNC($A1)=$A1</formula></cfRule></conditionalFormatting>'
+			)
+		)
+
+		await tile()
+		await waitFor(() => patched(events, looks, 0, 0) === 0xffc7ce)
+
+		const last = lastPatch(events)
+
+		expect(last).toBeDefined()
+		expect(looks.of(last as SheetTile, 1, 0).fill).toBeUndefined()
+		expect(events.some(event => event.type === "engine")).toBe(false)
+		session.close()
+	})
+
+	// Built by a rule, the engine is built again once dropped (the workbook declared view-only): a tile asked for then is
+	// patched with the rule applied.
+	it("builds the engine again for such rules once it was dropped", async () => {
+		const { session, events, looks, tile } = await openWatched(
+			sheet(
+				'<row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><v>2.5</v></c></row>',
+				'<conditionalFormatting sqref="A1:A2"><cfRule type="expression" dxfId="0" priority="1"><formula>TRUNC($A1)=$A1</formula></cfRule></conditionalFormatting>'
+			)
+		)
+
+		await settle()
+		expect(looks.of(await tile(), 0, 0).fill).toBe(0xffc7ce)
+
+		session.viewOnly()
+		events.length = 0
+
+		expect(looks.of(await tile(), 0, 0).fill).toBeUndefined()
+		await waitFor(() => patched(events, looks, 0, 0) === 0xffc7ce)
+		session.close()
+	})
+
+	// A build that fails is not tried again by every tile asking for the rule's engine (each a whole workbook's build),
+	// nor reported building and failing again while the workbook is edited; an edit tries it again.
+	it.each([
+		["", false],
+		['<c r="C1"><f>A1*2</f></c>', false],
+		["", true],
+		['<c r="C1"><f>A1*2</f></c>', true]
+	])("tries a failed engine build once, not on every tile (%s, editing %s)", async (formula, editing) => {
+		const calls: unknown[] = []
+		const failing = (): never => {
+			calls.push(null)
+
+			throw new Error("build failed")
+		}
+		// A build at once and one in slices (a session given slicing) alike.
+		const at = vi.spyOn(XlsxDocument.prototype, "buildEngine").mockImplementation(failing)
+		const sliced = vi.spyOn(XlsxDocument.prototype, "buildEngineSliced").mockImplementation(() => Promise.resolve().then(failing))
+		const builds = {
+			mock: { calls },
+			mockRestore: (): void => {
+				at.mockRestore()
+				sliced.mockRestore()
+			}
+		}
+
+		try {
+			const { session, events, tile } = await openWatched(
+				sheet(
+					`<row r="1"><c r="A1"><v>1</v></c>${formula}</row><row r="2"><c r="A2"><v>2.5</v></c></row>`,
+					'<conditionalFormatting sqref="A1:A2"><cfRule type="expression" dxfId="0" priority="1"><formula>TRUNC($A1)=$A1</formula></cfRule></conditionalFormatting>'
+				)
+			)
+
+			if (editing) await session.intent()
+
+			await tile()
+			await waitFor(() => builds.mock.calls.length > 0)
+			await settle()
+
+			const tried = builds.mock.calls.length
+			const reported = events.filter(event => event.type === "engine").length
+
+			for (let i = 0; i < 5; i++) {
+				await tile()
+				await settle()
+			}
+
+			expect(builds.mock.calls.length).toBe(tried)
+			expect(events.filter(event => event.type === "engine").length).toBe(reported)
+
+			if (formula === "" && !editing) {
+				// Edited cells are tried with again, once (a workbook without formulas: the edit itself builds none).
+				await session.intent()
+				changeOf(await session.command({ type: "cells.set", sheet: 0, cells: cells([[1, 0, "3"]]) }))
+				await tile()
+				await settle()
+
+				const again = builds.mock.calls.length
+
+				expect(again).toBeGreaterThan(tried)
+
+				await tile()
+				await settle()
+				expect(builds.mock.calls.length).toBe(again)
+			}
+
+			session.close()
+		} finally {
+			builds.mockRestore()
+		}
+	})
+
+	// The tiles the client holds are sent again only for what waits for the engine: a build no rule needs sends none.
+	it("sends no tile again when the engine is built and no rule waits for it", async () => {
+		const { session, events, tile } = await openWatched(
+			sheet(
+				'<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>A1*2</f><v>2</v></c></row>',
+				'<conditionalFormatting sqref="A1:A2"><cfRule type="expression" dxfId="0" priority="1"><formula>$A1=1</formula></cfRule></conditionalFormatting>'
+			)
+		)
+
+		await tile()
+		await settle()
+		events.length = 0
+		await session.intent()
+		await waitFor(() => events.some(event => event.type === "engine" && event.state === "ready"))
+		await settle()
+
+		expect(events.flatMap(event => (event.type === "change" ? event.change.patches : []))).toEqual([])
 		session.close()
 	})
 

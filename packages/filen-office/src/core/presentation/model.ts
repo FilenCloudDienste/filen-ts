@@ -244,6 +244,9 @@ export interface ShapeNode {
 	xfrm?: Xfrm
 	// Typed overrides written by edits; undefined = the source as read.
 	props?: ShapePropsEdit
+	// A pptx placeholder Reset Slide put back to its layout's formatting: its source spPr's geometry, fill, line, effects
+	// and 3-D no longer apply (the layout's do, and `props` over them), and the writer leaves them out.
+	formatReset?: true
 	style?: ShapeStyleRefs
 	text?: TextBody
 	frame?: FrameRef
@@ -370,6 +373,8 @@ export type FillProps =
 			readonly crop?: EdgeFractions
 			readonly stretch?: EdgeFractions
 			readonly tile?: { tx: number; ty: number; sx: number; sy: number; flip: "none" | "x" | "y" | "xy"; algn: string }
+			// false keeps the picture upright on the page when the shape turns (ECMA-376 §20.1.8.14).
+			readonly rotWithShape?: boolean
 	  }
 	| { readonly kind: "group" }
 
@@ -416,6 +421,9 @@ export type Effect =
 			readonly dir: number
 			readonly sx?: number
 			readonly sy?: number
+			// Skew angles (60,000ths of a degree); a:outerShdw only (§20.1.8.49).
+			readonly kx?: number
+			readonly ky?: number
 			readonly algn?: string
 			readonly rotWithShape?: boolean
 	  }

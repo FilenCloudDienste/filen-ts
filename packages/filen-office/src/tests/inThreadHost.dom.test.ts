@@ -141,6 +141,7 @@ describe("in-thread host without Worker, MessageChannel or OffscreenCanvas", () 
 
 		expect(engineServices.sliceMs).toBe(6)
 		expect(engineServices.replayFonts).toBe(false)
+		expect(engineServices.rendererRealm).toBe(true)
 
 		clock.start()
 

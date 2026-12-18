@@ -305,12 +305,6 @@ export function convertStyles(
 
 // --- Numbering ---
 
-// Word's letter numbering repeats the letter past z (aa, bb, cc: lowerLetter): ODF's is that with
-// style:num-letter-sync (ODF 1.3 schema: style-num-letter-sync-attlist).
-function letterSync(markup: string): string {
-	return markup.replace(/ style:num-format="([aA])"/u, ' style:num-format="$1" style:num-letter-sync="true"')
-}
-
 // A bullet in a symbol font (Symbol, Wingdings: Word writes its code in the private use area) as the Unicode
 // character the font draws there, without the font.
 function symbolBullet(markup: string): string {
@@ -419,7 +413,7 @@ export function convertLists(document: XmlDocument | undefined, fonts: FontFaces
 
 			if (format !== "bullet" && !/%\d/u.test(text)) {
 				if (texts.some(other => other.includes(`%${String(ilvl + 1)}`))) lossy.add("listFormat")
-				else written = written.replace(/ style:num-format="[^"]*"/u, ' style:num-format=""')
+				else written = written.replace(/ style:num-format="[^"]*"(?: style:num-letter-sync="true")?/u, ' style:num-format=""')
 			}
 
 			// A level numbered from 0 or less: ODF's level styles start at 1 at least (positiveInteger, Part 3 §19.874.4).
@@ -431,7 +425,7 @@ export function convertLists(document: XmlDocument | undefined, fonts: FontFaces
 
 				return ""
 			})
-			markup += symbolBullet(letterSync(written))
+			markup += symbolBullet(written)
 		}
 
 		return markup

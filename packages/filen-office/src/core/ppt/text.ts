@@ -140,7 +140,7 @@ export interface TextBlock {
 	readonly ext9?: readonly ParaProps[]
 }
 
-function color(data: Uint8Array, at: number): PptColor | undefined {
+export function colorIndex(data: Uint8Array, at: number): PptColor | undefined {
 	const index = data[at + 3] ?? 0xff
 
 	if (index === 0xfe) return { rgb: ((data[at] ?? 0) << 16) | ((data[at + 1] ?? 0) << 8) | (data[at + 2] ?? 0) }
@@ -196,7 +196,7 @@ export function readPF(data: Uint8Array, start: number, end: number): { readonly
 	if ((masks & 0x10) !== 0) pf.bulletFont = u16(data, field(2))
 	if ((masks & 0x40) !== 0) pf.bulletSize = i16(data, field(2))
 	if ((masks & 0x20) !== 0) {
-		const value = color(data, field(4))
+		const value = colorIndex(data, field(4))
 
 		if (value !== undefined) pf.bulletColor = value
 	}
@@ -268,7 +268,7 @@ export function readCF(data: Uint8Array, start: number, end: number): { readonly
 	if ((masks & 0x800000) !== 0) cf.symbolFont = u16(data, field(2))
 	if ((masks & 0x20000) !== 0) cf.size = i16(data, field(2))
 	if ((masks & 0x40000) !== 0) {
-		const value = color(data, field(4))
+		const value = colorIndex(data, field(4))
 
 		if (value !== undefined) cf.color = value
 	}

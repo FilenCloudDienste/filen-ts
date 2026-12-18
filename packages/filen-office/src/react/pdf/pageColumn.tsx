@@ -1,10 +1,20 @@
-import { useEffect, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode, type RefObject } from "react"
+import {
+	createContext,
+	use,
+	useEffect,
+	useLayoutEffect,
+	useRef,
+	useState,
+	type CSSProperties,
+	type MouseEvent,
+	type ReactNode,
+	type RefObject
+} from "react"
 import {
 	pageMatchRange,
 	pdfBox,
 	pdfCanvasDims,
 	pdfLinks,
-	pdfPageAction,
 	pdfPageRotation,
 	pdfRenderRatio,
 	pdfRenderTransform,
@@ -12,6 +22,7 @@ import {
 	PDF_PAGE_EVICT_MARGIN_PX,
 	PDF_PAGE_RENDER_MARGIN_PX,
 	PDF_ZOOM_RENDER_DELAY_MS,
+	PDF_FIND_INTS,
 	type PdfDestination,
 	type PdfPage as PdfPageProxy,
 	type PdfRect,
@@ -25,10 +36,13 @@ import type { PdfDomDocument, PdfJsDom, PdfTextLayer } from "./types"
 
 // The page column, unstyled, for either engine: a document is anything with pdf.js's page contract (PdfDomDocument:
 // viewports, rendering into a canvas, text content, annotations), pdf.js's own or the editor's MuPDF one
-// (react/pdfedit). Every page gets a sized wrapper at once (so the scroll height is right), and only pages near the
-// view hold a canvas, a text layer and links. A page renders once it nears the view and releases its canvas, text
-// layer and engine resources once it is far away again, so a long document never holds more than a screenful or so of
-// bitmaps. Three IntersectionObservers serve all pages. A page reads its page only once it nears the view (a long
+// (react/pdfedit). Every page gets a sized wrapper at once (so the scroll height is right): a slot with no hooks of
+// its own beyond its watch, sized imperatively, so a zoom or a turn re-renders none of them. Only pages within the
+// evict margin mount a page view (a canvas, a text layer and links, and the state behind them), which reads the
+// scale, the turn and find from context: a zoom step, a turn or a find result re-renders the few pages mounted, not
+// all N. A page renders once it nears the view and unmounts, releasing its canvas, text layer and engine resources,
+// once it is far away again, so a long document never holds more than a screenful or so of bitmaps or page views.
+// Three IntersectionObservers serve all pages. A page reads its page only once it nears the view (a long
 // document opens without a worker round trip per page); until then it is sized from page 1, as pdf.js's own viewer
 // does. Pages near the view but outside it wait until a page in it has painted, so the first paint has the file's
 // reads and pdf.js's worker to itself. A new document (the editor taking over from the viewer) keeps every page's size and painted bitmap until its
@@ -196,6 +210,189 @@ class PageWatcher {
 		this.waiting.clear()
 	}
 }
+
+type PageLink =
+	| { readonly kind: "external"; readonly rect: PdfRect; readonly url: string }
+	| { readonly kind: "internal"; readonly rect: PdfRect; readonly to: PdfDestination }
+
+// The page slots' sizes and what outlives a page view's unmount. Sizes are kept unscaled and unturned (the page's
+// own /Rotate applied), written straight to the slots: a zoom or a turn is one pass over N wrappers' styles and no
+// React render. A page not read yet takes page 1's size (or a default before that); a page read keeps its size
+// while it is unmounted, so the scroll height stays right, and is read again from each new document (an edit may
+// have turned, removed or moved it), mounted or not.
+class PageSlots {
+	private readonly elements = new Map<number, HTMLElement>()
+	private widths = new Float64Array(0)
+	private heights = new Float64Array(0)
+	// The page object each size was read from: a new document handing out the same object leaves the size alone.
+	private sources: (object | null)[] = []
+	// The document the sizes are read from.
+	private document: PdfDomDocument | null = null
+	private fallback: readonly [number, number] | null = null
+	private scale = 1
+	private turned = false
+	// Pages with a view mounted.
+	private readonly mounted = new Set<number>()
+	// The last find reveal handled, shared: a page view mounted again must not scroll to a match revealed before.
+	private revealed = 0
+	// Each page's links as fetched, kept across its view's unmounts (the round trip is paid already).
+	private readonly links = new WeakMap<
+		object,
+		{ readonly allowLink: ((url: string) => boolean) | undefined; readonly links: readonly PageLink[] }
+	>()
+
+	attach(page: number, element: HTMLElement): void {
+		this.elements.set(page, element)
+		this.apply(page, element)
+	}
+
+	detach(page: number, element: HTMLElement): void {
+		if (this.elements.get(page) === element) this.elements.delete(page)
+	}
+
+	// The column's layout: the page count, zoom, turn and page 1's size, applied to every slot.
+	layout(total: number, scale: number, turned: boolean, fallback: readonly [number, number] | null): void {
+		if (this.widths.length !== total) {
+			const widths = new Float64Array(total).fill(Number.NaN)
+			const heights = new Float64Array(total).fill(Number.NaN)
+			const kept = Math.min(total, this.widths.length)
+
+			widths.set(this.widths.subarray(0, kept))
+			heights.set(this.heights.subarray(0, kept))
+			this.widths = widths
+			this.heights = heights
+			this.sources.length = total
+		}
+
+		this.scale = scale
+		this.turned = turned
+		this.fallback = fallback
+
+		for (const [page, element] of this.elements) this.apply(page, element)
+	}
+
+	// A page read: its unscaled, unturned size (NaN: sized like a page not read).
+	read(page: number, width: number, height: number, source: object | null): void {
+		if (page < 1 || page > this.widths.length) return
+
+		this.widths[page - 1] = width
+		this.heights[page - 1] = height
+		this.sources[page - 1] = source
+
+		const element = this.elements.get(page)
+
+		if (element !== undefined) this.apply(page, element)
+	}
+
+	private apply(page: number, element: HTMLElement): void {
+		const width = this.widths[page - 1] ?? Number.NaN
+		const height = this.heights[page - 1] ?? Number.NaN
+		let size: readonly [number, number]
+
+		if (!Number.isNaN(width) && !Number.isNaN(height)) size = [width, height]
+		else if (this.fallback !== null) size = this.fallback
+		else {
+			// Before page 1 is read: a fixed size, at no zoom.
+			element.style.width = `${String(DEFAULT_PAGE_WIDTH)}px`
+			element.style.height = `${String(DEFAULT_PAGE_HEIGHT)}px`
+
+			return
+		}
+
+		const [across, down] = this.turned ? [size[1], size[0]] : size
+
+		element.style.width = `${String(across * this.scale)}px`
+		element.style.height = `${String(down * this.scale)}px`
+	}
+
+	// A new document: every page read before is read again from it (an engine hands out the pages it holds already
+	// without a round trip, and the same object for a page a change left alone). Until then each keeps the size it had,
+	// so the view does not jump; a page the new document cannot give is sized like a page not read.
+	reread(document: PdfDomDocument): void {
+		if (document === this.document) return
+
+		const previous = this.document
+
+		this.document = document
+
+		if (previous === null) return
+
+		for (let index = 0; index < this.widths.length; index++) {
+			if (Number.isNaN(this.widths[index])) continue
+
+			const page = index + 1
+
+			void document.getPage(page).then(
+				proxy => {
+					if (this.document !== document || this.sources[index] === proxy) return
+
+					const base = proxy.getViewport({ scale: 1, rotation: pdfPageRotation(proxy.rotate, 0) })
+
+					this.read(page, base.width, base.height, proxy)
+				},
+				() => {
+					if (this.document === document) this.read(page, Number.NaN, Number.NaN, null)
+				}
+			)
+		}
+	}
+
+	mount(page: number): () => void {
+		this.mounted.add(page)
+
+		return () => {
+			this.mounted.delete(page)
+		}
+	}
+
+	// The active match is on a page with no view: bring its slot into view, which mounts it.
+	revealUnmounted(page: number, reveal: number): void {
+		if (reveal === 0 || reveal === this.revealed || this.mounted.has(page)) return
+
+		this.elements.get(page)?.scrollIntoView({ block: "start" })
+	}
+
+	// Whether `reveal` still asks to be handled; `take` records it as handled.
+	pendingReveal(reveal: number): boolean {
+		return reveal !== 0 && reveal !== this.revealed
+	}
+
+	takeReveal(reveal: number): void {
+		this.revealed = reveal
+	}
+
+	cachedLinks(proxy: object, allowLink: ((url: string) => boolean) | undefined): readonly PageLink[] | undefined {
+		const cached = this.links.get(proxy)
+
+		return cached !== undefined && cached.allowLink === allowLink ? cached.links : undefined
+	}
+
+	cacheLinks(proxy: object, allowLink: ((url: string) => boolean) | undefined, links: readonly PageLink[]): void {
+		this.links.set(proxy, { allowLink, links })
+	}
+}
+
+// What a mounted page view reads: changes here re-render only the page views mounted, never the slots.
+interface PageColumnContext {
+	readonly pdfjs: PdfJsDom
+	readonly document: PdfDomDocument
+	readonly total: number
+	readonly scale: number
+	readonly rotation: number
+	readonly find: PdfPagesFind
+	readonly watcher: PageWatcher
+	readonly slots: PageSlots
+	readonly classNames: PdfPagesClassNames | undefined
+	readonly pageLabel: (page: number, total: number) => string
+	readonly placeholder: ReactNode
+	readonly allowLink: ((url: string) => boolean) | undefined
+	readonly maxCanvasBytes: number
+	readonly onNavigate: (to: PdfDestination) => void
+	readonly overlay: PdfPageOverlay | undefined
+	readonly sanitizeMathML: ((markup: string) => Node | null) | undefined
+}
+
+const PageColumn = createContext<PageColumnContext | null>(null)
 
 // pdf.js's text-selection aid (TextLayerBuilder and its global selection listener). The layer is spans with gaps
 // between them; with nothing under the pointer in a gap, Chromium snaps a drag selection to the layer's start or
@@ -392,28 +589,49 @@ export function PdfPageColumn({
 }: PdfPagesProps) {
 	const total = document.numPages
 	const [watcher] = useState(() => new PageWatcher())
-	const pages = Array.from({ length: total }, (_, index) => index + 1)
+	const [slots] = useState(() => new PageSlots())
 	// Page 1, which sizes every page not read yet (pdf.js caches the page, so its own view reads it again free). A new
 	// document's page 1 replaces the previous one's once read, so unread pages keep their size meanwhile.
-	// null for a page 1 that could not be read (the unread pages keep the default size).
-	const [first, setFirst] = useState<{ readonly document: PdfDomDocument; readonly page: PdfPageProxy<ReadableStream> | null } | null>(
-		null
-	)
-	const firstPage = first?.page ?? null
-	const fallback = firstPage?.getViewport({ scale, rotation: pdfPageRotation(firstPage.rotate, rotation) })
+	// Its size is read once, unscaled and unturned; null for a page 1 that could not be read (the unread pages keep the
+	// default size).
+	const [first, setFirst] = useState<{ readonly document: PdfDomDocument; readonly size: readonly [number, number] | null } | null>(null)
+	const firstSize = first?.size ?? null
+	const turned = rotation % 180 !== 0
 	// The pages are watched once they have their size: laid out at the default size, more of them would sit near the
 	// view for a moment, and each one that does reads its page (and starts rendering it) for good.
 	const sized = first !== null
+	const { matches, active, reveal } = find
+
+	// Before paint, and before a host's own layout effects (a zoom keeping its anchor in place) read the boxes.
+	useLayoutEffect(() => {
+		slots.layout(total, scale, turned, firstSize)
+	}, [slots, total, scale, turned, firstSize])
+
+	// After the layout above, which fits the sizes to the new page count.
+	useEffect(() => {
+		slots.reread(document)
+	}, [slots, document])
+
+	// Mounted pages bring their own match into view; this one is on a page with no view yet.
+	useEffect(() => {
+		if (matches === null || active < 0) return
+
+		slots.revealUnmounted(matches[active * PDF_FIND_INTS] ?? 0, reveal)
+	}, [slots, matches, active, reveal])
 
 	useEffect(() => {
 		let live = true
 
 		void document.getPage(1).then(
 			page => {
-				if (live) setFirst({ document, page })
+				if (!live) return
+
+				const base = page.getViewport({ scale: 1, rotation: pdfPageRotation(page.rotate, 0) })
+
+				setFirst({ document, size: [base.width, base.height] })
 			},
 			() => {
-				if (live) setFirst(previous => previous ?? { document, page: null })
+				if (live) setFirst(previous => previous ?? { document, size: null })
 			}
 		)
 
@@ -434,6 +652,42 @@ export function PdfPageColumn({
 		}
 	}, [watcher, scrollerRef, sized])
 
+	const context: PageColumnContext = {
+		pdfjs,
+		document,
+		total,
+		scale,
+		rotation,
+		find,
+		watcher,
+		slots,
+		classNames,
+		pageLabel,
+		placeholder,
+		allowLink,
+		maxCanvasBytes: maxCanvasBytes ?? PDF_MAX_PAGE_CANVAS_BYTES,
+		onNavigate,
+		overlay,
+		sanitizeMathML
+	}
+	// Depends on none of the scale, the turn or find: the compiled column keeps these elements across a zoom.
+	const pageSlots: ReactNode[] = []
+
+	for (let page = 1; page <= total; page++) {
+		pageSlots.push(
+			<PdfPageSlot
+				key={page}
+				page={page}
+				total={total}
+				watcher={watcher}
+				slots={slots}
+				registerPage={registerPage}
+				pageClassName={classes("fo-pdf-page", classNames?.page)}
+				pageLabel={pageLabel}
+			/>
+		)
+	}
+
 	return (
 		<div
 			ref={scrollerRef}
@@ -442,48 +696,88 @@ export function PdfPageColumn({
 			onClick={onClick}
 			onAuxClick={onAuxClick}
 		>
-			<div className={classNames?.column}>
-				{pages.map(page => {
-					const [from, to] = find.matches === null ? [0, 0] : pageMatchRange(find.matches, page)
-					const active = find.active >= from && find.active < to ? find.active : -1
-
-					return (
-						<PdfPageView
-							key={page}
-							pdfjs={pdfjs}
-							document={document}
-							page={page}
-							total={total}
-							scale={scale}
-							rotation={rotation}
-							watcher={watcher}
-							matches={from < to ? find.matches : null}
-							from={from}
-							to={to}
-							active={active}
-							reveal={active >= 0 ? find.reveal : 0}
-							classNames={classNames}
-							pageLabel={pageLabel}
-							placeholder={placeholder}
-							allowLink={allowLink}
-							maxCanvasBytes={maxCanvasBytes ?? PDF_MAX_PAGE_CANVAS_BYTES}
-							fallbackWidth={fallback?.width ?? DEFAULT_PAGE_WIDTH}
-							fallbackHeight={fallback?.height ?? DEFAULT_PAGE_HEIGHT}
-							registerPage={registerPage}
-							onNavigate={onNavigate}
-							overlay={overlay}
-							sanitizeMathML={sanitizeMathML}
-						/>
-					)
-				})}
-			</div>
+			<PageColumn value={context}>
+				<div className={classNames?.column}>{pageSlots}</div>
+			</PageColumn>
 		</div>
 	)
 }
 
-type PageLink =
-	| { readonly kind: "external"; readonly rect: PdfRect; readonly url: string }
-	| { readonly kind: "internal"; readonly rect: PdfRect; readonly to: PdfDestination }
+interface PdfPageSlotProps {
+	readonly page: number
+	readonly total: number
+	readonly watcher: PageWatcher
+	readonly slots: PageSlots
+	readonly registerPage: (page: number, element: HTMLElement | null) => void
+	readonly pageClassName: string
+	readonly pageLabel: (page: number, total: number) => string
+}
+
+// One page's wrapper, always there: sized by PageSlots, watched by the observers, and holding the page's view only
+// while it is within the evict margin.
+function PdfPageSlot({ page, total, watcher, slots, registerPage, pageClassName, pageLabel }: PdfPageSlotProps) {
+	const wrapperRef = useRef<HTMLDivElement | null>(null)
+	// Set the first time the page nears the view, never cleared: the gate that keeps a long document from
+	// rendering every page at open. Page 1 starts open, so the first paint waits for no observer.
+	const [near, setNear] = useState(page === 1)
+	// Within the evict margin: the page view is mounted.
+	const [inView, setInView] = useState(false)
+
+	// A layout effect: the slot has its size before the first paint.
+	useLayoutEffect(() => {
+		const element = wrapperRef.current
+
+		if (element === null) return
+
+		registerPage(page, element)
+		slots.attach(page, element)
+
+		const open = (): void => {
+			setNear(true)
+		}
+		let waiting: (() => void) | null = null
+		const unwatch = watcher.watch(
+			element,
+			entry => {
+				waiting?.()
+				waiting = entry.isIntersecting ? watcher.afterFirstPaint(open) : null
+			},
+			entry => {
+				setInView(entry.isIntersecting)
+			},
+			entry => {
+				if (entry.isIntersecting) open()
+			}
+		)
+
+		return () => {
+			waiting?.()
+			unwatch()
+			slots.detach(page, element)
+			registerPage(page, null)
+		}
+	}, [watcher, slots, page, registerPage])
+
+	return (
+		// Each page a labelled region ("Page 3 of 12"), its text layer what screen readers, selection and copy read.
+		<div
+			ref={wrapperRef}
+			role="region"
+			aria-label={pageLabel(page, total)}
+			className={pageClassName}
+			data-page={page}
+			data-rendered="false"
+		>
+			{inView ? (
+				<PdfPageView
+					page={page}
+					near={near}
+					wrapperRef={wrapperRef}
+				/>
+			) : null}
+		</div>
+	)
+}
 
 function viewportPoint(point: readonly unknown[]): readonly [number, number] {
 	const [x, y] = point
@@ -499,67 +793,50 @@ export function pdfTextLayerVars(scale: number, userUnit: number): CSSProperties
 }
 
 interface PdfPageViewProps {
-	readonly pdfjs: PdfJsDom
-	readonly document: PdfDomDocument
 	readonly page: number
-	readonly total: number
-	readonly scale: number
-	readonly rotation: number
-	readonly watcher: PageWatcher
-	readonly matches: Int32Array | null
-	readonly from: number
-	readonly to: number
-	readonly active: number
-	readonly reveal: number
-	readonly classNames: PdfPagesClassNames | undefined
-	readonly pageLabel: (page: number, total: number) => string
-	readonly placeholder: ReactNode
-	readonly allowLink: ((url: string) => boolean) | undefined
-	readonly maxCanvasBytes: number
-	// The size until this page has been read: page 1's at the current scale and turn.
-	readonly fallbackWidth: number
-	readonly fallbackHeight: number
-	readonly registerPage: (page: number, element: HTMLElement | null) => void
-	readonly onNavigate: (to: PdfDestination) => void
-	readonly overlay: PdfPageOverlay | undefined
-	readonly sanitizeMathML: ((markup: string) => Node | null) | undefined
+	// The render gate is open (see PdfPageSlot).
+	readonly near: boolean
+	// The slot this view is mounted in.
+	readonly wrapperRef: RefObject<HTMLDivElement | null>
 }
 
-function PdfPageView({
-	pdfjs,
-	document,
-	page: pageNumber,
-	total,
-	scale,
-	rotation,
-	watcher,
-	matches,
-	from,
-	to,
-	active,
-	reveal,
-	classNames,
-	pageLabel,
-	placeholder,
-	allowLink,
-	maxCanvasBytes,
-	fallbackWidth,
-	fallbackHeight,
-	registerPage,
-	onNavigate,
-	overlay,
-	sanitizeMathML
-}: PdfPageViewProps) {
-	const wrapperRef = useRef<HTMLDivElement | null>(null)
+function PdfPageView({ page: pageNumber, near: nearView, wrapperRef }: PdfPageViewProps) {
+	const column = use(PageColumn)
+
+	if (column === null) throw new Error("PdfPageView outside PdfPageColumn")
+
+	const {
+		pdfjs,
+		document,
+		total,
+		scale,
+		rotation,
+		find,
+		watcher,
+		slots,
+		classNames,
+		pageLabel,
+		placeholder,
+		allowLink,
+		maxCanvasBytes,
+		onNavigate,
+		overlay,
+		sanitizeMathML
+	} = column
+	const [from, to] = find.matches === null ? [0, 0] : pageMatchRange(find.matches, pageNumber)
+	const matches = from < to ? find.matches : null
+	const active = find.active >= from && find.active < to ? find.active : -1
+	const reveal = active >= 0 ? find.reveal : 0
 	const canvasRef = useRef<HTMLCanvasElement | null>(null)
 	const textRef = useRef<HTMLDivElement | null>(null)
 	const layerRef = useRef<PdfTextLayer | null>(null)
-	const proxyRef = useRef<PdfPageProxy<ReadableStream> | null>(null)
+	// The page last read, for its engine resources' release on unmount (the read's own cleanup runs on every new
+	// document too, while the page is still shown).
+	const readRef = useRef<PdfPageProxy<ReadableStream> | null>(null)
 	// The document the page was last read from, for the text layer's struct tree lookups: not a dependency of that
 	// effect, so an editor change that keeps this page's object keeps its text layer.
 	const ownerRef = useRef<PdfDomDocument | null>(null)
 	const linksFor = useRef<PdfPageProxy<ReadableStream> | null>(null)
-	const revealed = useRef(0)
 	// The page as last read, and the document it was read from: a new document's page replaces it once read, and
 	// sizes the page meanwhile.
 	const [loaded, setLoaded] = useState<{ readonly document: PdfDomDocument; readonly page: PdfPageProxy<ReadableStream> } | null>(null)
@@ -570,11 +847,6 @@ function PdfPageView({
 	const [structured, setStructured] = useState(false)
 	// Read from the document shown (a page of the previous one only sizes and shows its bitmap until replaced).
 	const fresh = loaded !== null && loaded.document === document
-	// Set the first time the page nears the view, never cleared: the gate that keeps a long document from
-	// rendering every page at open. Page 1 starts open, so the first paint waits for no observer.
-	const [nearView, setNearView] = useState(pageNumber === 1)
-	// Within the evict margin.
-	const [inView, setInView] = useState(false)
 	// The page, scale and turn the canvas was painted at, or null; a zoom, a turn or a new page makes it stale in the
 	// same render.
 	const [paintedAt, setPaintedAt] = useState<{
@@ -604,7 +876,7 @@ function PdfPageView({
 		void document.getPage(pageNumber).then(
 			resolved => {
 				if (live) {
-					proxyRef.current = resolved
+					readRef.current = resolved
 					ownerRef.current = document
 					setLoaded({ document, page: resolved })
 				}
@@ -616,76 +888,54 @@ function PdfPageView({
 
 		return () => {
 			live = false
-			proxyRef.current = null
 		}
 	}, [document, pageNumber, nearView])
 
-	useEffect(() => {
+	// The slot takes the page's own size once read (the previous document's page's until the new one's is).
+	useLayoutEffect(() => {
+		if (proxy === null) return
+
+		const base = proxy.getViewport({ scale: 1, rotation: pdfPageRotation(proxy.rotate, 0) })
+
+		slots.read(pageNumber, base.width, base.height, proxy)
+	}, [slots, pageNumber, proxy])
+
+	// On the slot, which outlives this view: set before paint, and cleared as the view goes.
+	useLayoutEffect(() => {
 		const element = wrapperRef.current
 
 		if (element === null) return
 
-		registerPage(pageNumber, element)
-
-		const near = (): void => {
-			setNearView(true)
-		}
-		let waiting: (() => void) | null = null
-		const unwatch = watcher.watch(
-			element,
-			entry => {
-				waiting?.()
-				waiting = entry.isIntersecting ? watcher.afterFirstPaint(near) : null
-			},
-			entry => {
-				setInView(entry.isIntersecting)
-
-				if (!entry.isIntersecting) {
-					// Released here, in the observer's callback, whether or not the render finished: a cancelled
-					// render had already sized the canvas.
-					const canvas = canvasRef.current
-
-					if (canvas !== null) {
-						canvas.width = 0
-						canvas.height = 0
-					}
-
-					// pdf.js defers this until a cancelled render settles; a re-entry fetches the operators again.
-					proxyRef.current?.cleanup()
-					setPaintedAt(null)
-				}
-			},
-			entry => {
-				if (entry.isIntersecting) near()
-			}
-		)
+		element.dataset["rendered"] = String(rendered)
 
 		return () => {
-			waiting?.()
-			unwatch()
-			registerPage(pageNumber, null)
+			element.dataset["rendered"] = "false"
 		}
-	}, [watcher, pageNumber, registerPage])
+	}, [wrapperRef, rendered])
 
-	// The bitmap is released when the page unmounts (the viewer closes), not left to the collector: WebKit counts a
-	// detached canvas against its canvas budget until it is reclaimed. Its own effect: the watcher's re-runs while
-	// the page stays, which would blank a canvas still recorded as painted. Captured here, as refs are detached by
-	// the time a cleanup runs.
+	useEffect(() => slots.mount(pageNumber), [slots, pageNumber])
+
+	// The bitmap and the engine's resources are released when the view unmounts (the page left the evict margin, or
+	// the viewer closed), not left to the collector: WebKit counts a detached canvas against its canvas budget until it
+	// is reclaimed. Captured here, as refs are detached by the time a cleanup runs. pdf.js defers the page's cleanup
+	// until a cancelled render settles; a re-entry fetches the operators again.
 	useEffect(() => {
 		const canvas = canvasRef.current
 
 		return () => {
-			if (canvas === null) return
+			if (canvas !== null) {
+				canvas.width = 0
+				canvas.height = 0
+			}
 
-			canvas.width = 0
-			canvas.height = 0
+			readRef.current?.cleanup()
 		}
 	}, [])
 
 	useEffect(() => {
 		const canvas = canvasRef.current
 
-		if (proxy === null || !fresh || !nearView || canvas === null || pdfPageAction(inView, rendered) !== "render") return
+		if (proxy === null || !fresh || !nearView || canvas === null || rendered) return
 
 		let cancelled = false
 		let task: PdfRenderTask | null = null
@@ -748,7 +998,7 @@ function PdfPageView({
 				offscreen.height = 0
 			}
 		}
-	}, [proxy, fresh, nearView, inView, rendered, painted, zoomed, scale, rotation, maxCanvasBytes, watcher])
+	}, [proxy, fresh, nearView, rendered, painted, zoomed, scale, rotation, maxCanvasBytes, watcher])
 
 	// Before the text layer's effect, which reads it.
 	useEffect(() => {
@@ -758,13 +1008,13 @@ function PdfPageView({
 	// Its own effect, not the canvas's: that one re-runs as soon as its render resolves (`rendered` changes), and a
 	// text layer torn down there would be gone right after every paint. Built once while the page stays near the
 	// view (a zoom or a turn re-lays out its spans below, without reading the text again); leaving the evict margin
-	// tears it down.
+	// unmounts the view, which tears it down.
 	useEffect(() => {
 		const container = textRef.current
 		const canvas = canvasRef.current
 		const owner = ownerRef.current
 
-		if (proxy === null || owner === null || !nearView || !inView || container === null || canvas === null) return
+		if (proxy === null || owner === null || !nearView || container === null || canvas === null) return
 
 		let layer: PdfTextLayer | null = null
 		let tree: StructTree | null = null
@@ -853,7 +1103,7 @@ function PdfPageView({
 					if (!liveTextLayers.has(pdfjs.TextLayer)) pdfjs.TextLayer.cleanup()
 				})
 		}
-	}, [pdfjs, proxy, pageNumber, nearView, inView, sanitizeMathML])
+	}, [pdfjs, proxy, pageNumber, nearView, sanitizeMathML])
 
 	// A zoom or a turn updates the layer once the steps pause, as the canvas does: it records the scale and applies the
 	// rotation; the spans follow --total-scale-factor throughout. The selection and the find highlights stay.
@@ -877,27 +1127,35 @@ function PdfPageView({
 
 		const painted = paintMatches(layer.textDivs, layer.textContentItemsStr, matches, from, to, active)
 
-		if (reveal !== 0 && reveal !== revealed.current && painted.selected !== null) {
-			revealed.current = reveal
+		if (slots.pendingReveal(reveal) && painted.selected !== null) {
+			slots.takeReveal(reveal)
 			painted.selected.scrollIntoView({ block: "center", inline: "nearest" })
 		}
 
 		return painted.restore
-	}, [textEpoch, matches, from, to, active, reveal])
+	}, [slots, textEpoch, matches, from, to, active, reveal])
 
 	// The active match is on a page whose text is not there yet: bring the page into view, which renders it.
 	useEffect(() => {
-		if (reveal === 0 || reveal === revealed.current || (layerRef.current !== null && textEpoch > 0)) return
+		if (!slots.pendingReveal(reveal) || (layerRef.current !== null && textEpoch > 0)) return
 
 		wrapperRef.current?.scrollIntoView({ block: "start" })
-	}, [reveal, textEpoch])
+	}, [slots, wrapperRef, reveal, textEpoch])
 
-	// Fetched once per page, when it first nears the view (one worker round trip per page read, not per page at
-	// open). Kept when the page leaves the view: the round trip is paid already.
+	// Fetched once per page read, when it first nears the view (one worker round trip per page read, not per page at
+	// open). Kept across the view's unmounts: the round trip is paid already.
 	useEffect(() => {
-		if (proxy === null || !inView || linksFor.current === proxy) return
+		if (proxy === null || linksFor.current === proxy) return
 
 		linksFor.current = proxy
+
+		const cached = slots.cachedLinks(proxy, allowLink)
+
+		if (cached !== undefined) {
+			setLinks(cached)
+
+			return
+		}
 
 		void proxy
 			.getAnnotations({ intent: "display" })
@@ -912,32 +1170,23 @@ function PdfPageView({
 					})
 				)
 
-				if (linksFor.current === proxy) setLinks(found.filter(link => link !== null))
+				const kept = found.filter(link => link !== null)
+
+				slots.cacheLinks(proxy, allowLink, kept)
+
+				if (linksFor.current === proxy) setLinks(kept)
 			})
 			.catch(() => {
 				// The page still shows, without its links.
 			})
-	}, [document, proxy, inView, allowLink])
+	}, [slots, document, proxy, allowLink])
 
 	// The text layer and links follow the canvas: pdf.js turns the layer by the viewport's rotation (pdf.css). Sized by
 	// the page as last read, the previous document's until the new one's is.
 	const viewport = proxy?.getViewport({ scale, rotation: pdfPageRotation(proxy.rotate, rotation) })
 
 	return (
-		// Each page a labelled region ("Page 3 of 12"), its text layer what screen readers, selection and copy read.
-		<div
-			ref={wrapperRef}
-			role="region"
-			aria-label={pageLabel(pageNumber, total)}
-			className={classes("fo-pdf-page", classNames?.page)}
-			data-page={pageNumber}
-			data-rendered={rendered}
-			style={
-				viewport === undefined
-					? { width: fallbackWidth, height: fallbackHeight }
-					: { width: viewport.width, height: viewport.height }
-			}
-		>
+		<>
 			{painted ? null : placeholder}
 			{/* The CSS box follows every zoom step at once, so a stale bitmap stretches to the new size. */}
 			<canvas
@@ -953,7 +1202,7 @@ function PdfPageView({
 			/>
 			{/* After the text layer, which covers the page: links before it could not be clicked. On the canvas's
 			gate: an anchor over an evicted page would be invisible yet focusable. */}
-			{viewport !== undefined && nearView && inView
+			{viewport !== undefined && nearView
 				? links.map(link => {
 						const [x1, y1] = viewportPoint(viewport.convertToViewportPoint(link.rect[0], link.rect[1]))
 						const [x2, y2] = viewportPoint(viewport.convertToViewportPoint(link.rect[2], link.rect[3]))
@@ -1001,7 +1250,7 @@ function PdfPageView({
 			{/* Last: over the text layer and links. Kept mounted while a new document's page is read (the editor hands
 			out a new document on every change): taking it down would drop the focus and the keys typed meanwhile in a
 			form field. The page's viewport is the last one read until then. */}
-			{overlay !== undefined && viewport !== undefined && nearView && inView ? overlay(pageNumber, viewport) : null}
-		</div>
+			{overlay !== undefined && viewport !== undefined && nearView ? overlay(pageNumber, viewport) : null}
+		</>
 	)
 }

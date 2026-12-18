@@ -266,10 +266,21 @@ describe("sheet session: results held from the file", () => {
 	})
 
 	it.each([
-		// Over a block: what it gives the block's other cells is not calculated (one of a single cell is).
-		["a legacy array formula", '<c r="C1"><f t="array" ref="C1:C2">SUM(A1:A2*B1:B2)</f><v>19</v></c>', '<c r="C2"><v>19</v></c>'],
-		["a dynamic array", '<c r="C1" cm="1"><f t="array" ref="C1:C2">_xlfn.SEQUENCE(2,1,A1,1)</f><v>1</v></c>', '<c r="C2"><v>2</v></c>']
-	] as const)("%s keeps its result and asks Excel to recalculate once a precedent changes", async (_label, cell, spill) => {
+		// Over a block, it fills the block (a single value repeated over it); without the metadata part, cm="1" names no
+		// dynamic array, so the second is a legacy one too.
+		[
+			"a legacy array formula",
+			'<c r="C1"><f t="array" ref="C1:C2">SUM(A1:A2*B1:B2)</f><v>19</v></c>',
+			'<c r="C2"><v>19</v></c>',
+			["21", "21"]
+		],
+		[
+			"an array formula naming no metadata",
+			'<c r="C1" cm="1"><f t="array" ref="C1:C2">_xlfn.SEQUENCE(2,1,A1,1)</f><v>1</v></c>',
+			'<c r="C2"><v>2</v></c>',
+			["3", "4"]
+		]
+	] as const)("%s over a block calculates again once a precedent changes", async (_label, cell, spill, shown) => {
 		const { session, info } = await openFixture({
 			sheets: [
 				{
@@ -281,7 +292,13 @@ describe("sheet session: results held from the file", () => {
 		const one = info.sheets[0]?.id ?? 0
 
 		changeOf(await session.command({ type: "cells.set", sheet: one, cells: cells([[0, 0, "3"]]) }))
-		expect(fullCalc((await saved(session)).workbook)).toBe(true)
+
+		const texts = tileTexts(await firstTile(session, one))
+		const { sheet, workbook } = await saved(session)
+
+		expect([texts.get("0,2"), texts.get("1,2")]).toEqual(shown)
+		expect(cellXml(sheet, "C2")).toContain(`<v>${shown[1]}</v>`)
+		expect(fullCalc(workbook)).toBe(false)
 		session.close()
 	})
 
@@ -367,7 +384,7 @@ describe("sheet session: results held from the file", () => {
 		inside.session.close()
 	})
 
-	it("keeps holding a stale legacy array block's result through undo, redo and later edits", async () => {
+	it("calculates a legacy array block again through undo, redo and later edits", async () => {
 		const { session, info } = await openFixture({
 			sheets: [
 				{
@@ -380,17 +397,21 @@ describe("sheet session: results held from the file", () => {
 		const shown = async (): Promise<(string | undefined)[]> => {
 			const texts = tileTexts(await firstTile(session, one))
 
-			return [texts.get("0,2"), texts.get("0,3")]
+			return [texts.get("0,2"), texts.get("1,2"), texts.get("0,3")]
 		}
 
 		changeOf(await session.command({ type: "cells.set", sheet: one, cells: cells([[0, 0, "3"]]) }))
-		expect(await shown()).toEqual(["19", "20"])
+		expect(await shown()).toEqual(["21", "21", "22"])
 
 		changeOf(await session.undo())
+		expect(await shown()).toEqual(["19", "19", "20"])
+
 		changeOf(await session.redo())
+		expect(await shown()).toEqual(["21", "21", "22"])
+
 		changeOf(await session.command({ type: "cells.set", sheet: one, cells: cells([[1, 1, "5"]]) }))
-		expect(await shown()).toEqual(["19", "20"])
-		expect(fullCalc((await saved(session)).workbook)).toBe(true)
+		expect(await shown()).toEqual(["48", "48", "49"])
+		expect(fullCalc((await saved(session)).workbook)).toBe(false)
 		session.close()
 	})
 })

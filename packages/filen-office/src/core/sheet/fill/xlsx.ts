@@ -7,7 +7,7 @@ import { dateSerial, MAX_SERIAL_1900, MAX_SERIAL_1904, serialDate, type DatePart
 import { isTimeFormat } from "../numfmt/edit"
 import type { NumFmt } from "../numfmt/parse"
 import { defineSheetFeature, type SheetChangeSink, type SheetHandled } from "../registry"
-import type { Slicing } from "../../slicing"
+import { sliceClock, type Slicing } from "../../slicing"
 import { formulaTranslator } from "../refs/formulaRefs"
 import { SHEET_MAX_CELL_TEXT, SHEET_MAX_COLS, type SheetId, type SheetRange } from "../protocol"
 import { filteredOutRows } from "../../xlsx/edit/filter"
@@ -226,7 +226,7 @@ async function writeFill(
 	// Built from the cells as they stand before this edit, so the edit is what it recalculates.
 	if (document.engine === null && document.allReady && (document.hasFormulas || formulas)) {
 		await document.loadTables()
-		document.buildEngine(changes)
+		await document.buildEngineSliced(changes, slicing === undefined ? document.hostClock() : sliceClock(slicing))
 	}
 
 	// Every source is read before any target is written: a target never feeds another.

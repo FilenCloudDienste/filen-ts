@@ -141,7 +141,10 @@ export type SlideOp =
 			readonly refs?: readonly SlideRef[]
 			readonly layouts?: readonly SlideRef[]
 	  }
+	// Slides moved together to `to` of the deck without them; or (a move's undo) each of `slides` put at its index in
+	// `at` (ascending, distinct, in the deck), the others filling the rest in their order.
 	| { readonly family: "slide"; readonly kind: "move"; readonly slides: readonly SlideRef[]; readonly to: number }
+	| { readonly family: "slide"; readonly kind: "move"; readonly slides: readonly SlideRef[]; readonly at: readonly number[] }
 	| { readonly family: "slide"; readonly kind: "hide"; readonly slides: readonly SlideRef[]; readonly hidden: boolean }
 	| { readonly family: "slide"; readonly kind: "setLayout"; readonly slide: SlideRef; readonly layout: SlideRef }
 	// Removes local xfrm and props of placeholders (PowerPoint's Reset).

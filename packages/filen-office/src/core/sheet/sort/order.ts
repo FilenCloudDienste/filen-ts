@@ -29,10 +29,30 @@ export interface SortValue {
 
 export const BLANK_SORT_VALUE: SortValue = { type: SortType.BLANK, number: 0, key: "" }
 
+// A SortValue a reader refills for each cell it hands to sortOrder, so reading a key allocates no object per cell.
+export interface SortValueScratch {
+	type: SortType
+	number: number
+	key: string
+}
+
+export function sortValueScratch(): SortValueScratch {
+	return { type: SortType.BLANK, number: 0, key: "" }
+}
+
+// `into` holding one cell's value.
+export function fillSortValue(into: SortValueScratch, type: SortType, number: number, key: string): SortValue {
+	into.type = type
+	into.number = number
+	into.key = key
+
+	return into
+}
+
 const SYMBOLS = ' !"#$%&()*,./:;?@[\\]^_`{|}~+<=>'
 // Weights: the separator 1, digits 2-11, the listed symbols next, other symbols, then letters. Every weight is a
 // single UTF-16 unit below the surrogates, so the keys compare as plain strings.
-const SEPARATOR = "\u0001"
+const SEPARATOR = 1
 const DIGIT_BASE = 2
 const SYMBOL_BASE = DIGIT_BASE + 10
 const OTHER_SYMBOL_BASE = SYMBOL_BASE + SYMBOLS.length
@@ -201,34 +221,47 @@ for (let code = 0xc0; code < 0x180; code++) {
 	LATIN_ACCENTS[code - 0xc0] = 1 + paired - 0xc0
 }
 
-interface Folded {
-	// The primary weight, 0 for a character the order ignores (apostrophe, hyphen).
-	readonly primary: number
-	// 0 unaccented, else an accent's rank.
-	readonly accent: number
-	readonly upper: boolean
-}
+// What fold() makes of a character, kept here so no object is built per character. `foldedPrimary`: the primary
+// weight, 0 for a character the order ignores (apostrophe, hyphen); `foldedAccent`: 0 unaccented, else an accent's rank.
+let foldedPrimary = 0
+let foldedAccent = 0
+let foldedUpper = false
 
 function isUpper(char: string): boolean {
 	return char !== char.toLowerCase() && char === char.toUpperCase()
 }
 
-function fold(code: number, char: string): Folded {
-	if (code < 128) {
-		if (code === 39 || code === 45) return { primary: 0, accent: 0, upper: false }
+// `char` the character as text (a surrogate pair is one), read only past ASCII.
+function fold(code: number, char: string): void {
+	foldedAccent = 0
+	foldedUpper = false
 
-		return { primary: ASCII[code] ?? 0, accent: 0, upper: code >= 65 && code <= 90 }
+	if (code < 128) {
+		foldedPrimary = code === 39 || code === 45 ? 0 : (ASCII[code] ?? 0)
+		foldedUpper = code >= 65 && code <= 90
+
+		return
 	}
 
 	if (code >= 0xc0 && code <= 0x17f) {
 		const base = LATIN_BASES.charCodeAt(code - 0xc0)
 
 		// × and ÷ are symbols.
-		if (base !== 42 && base !== 47) return { primary: ASCII[base] ?? 0, accent: LATIN_ACCENTS[code - 0xc0] ?? 0, upper: isUpper(char) }
+		if (base !== 42 && base !== 47) {
+			foldedPrimary = ASCII[base] ?? 0
+			foldedAccent = LATIN_ACCENTS[code - 0xc0] ?? 0
+			foldedUpper = isUpper(char)
+
+			return
+		}
 	}
 
 	// The right single quotation mark and the hyphens of General Punctuation read as the ASCII ones.
-	if (code === 0x2019 || code === 0x2010 || code === 0x2011) return { primary: 0, accent: 0, upper: false }
+	if (code === 0x2019 || code === 0x2010 || code === 0x2011) {
+		foldedPrimary = 0
+
+		return
+	}
 
 	// A character with no case is a letter when it is outside the punctuation and symbol blocks.
 	const cased = char.toLowerCase() !== char.toUpperCase()
@@ -242,61 +275,94 @@ function fold(code: number, char: string): Folded {
 			(code >= 0xfe30 && code <= 0xfe4f) ||
 			(code >= 0xff00 && code <= 0xff0f))
 
-	if (symbol) return { primary: OTHER_SYMBOL_BASE + 128 + ((code - 128) % (OTHER_SYMBOL_SPAN - 128)), accent: 0, upper: false }
+	if (symbol) {
+		foldedPrimary = OTHER_SYMBOL_BASE + 128 + ((code - 128) % (OTHER_SYMBOL_SPAN - 128))
+
+		return
+	}
 
 	const lower = cased ? (char.toLowerCase().codePointAt(0) ?? code) : code
 
-	return { primary: OTHER_LETTER_BASE + letterRank(lower), accent: 0, upper: cased && isUpper(char) }
+	foldedPrimary = OTHER_LETTER_BASE + letterRank(lower)
+	foldedUpper = cased && isUpper(char)
 }
+
+// textSortKey's scratch: the primary weights from 0, the accents and the cases each one past the text's length on,
+// packed together before the key is read out of it as one string. A longer text has a scratch of its own, so none
+// stays held.
+const keyUnits = new Uint16Array(1024)
+// String.fromCharCode's arguments per call.
+const KEY_CHUNK = 8192
 
 // A text's sort key: compared as plain strings, two keys order as Excel orders their texts (case-insensitive unless
 // `caseSensitive`). Primary weights, then accents, then (when case counts) case, then the ignored characters.
 export function textSortKey(text: string, caseSensitive: boolean): string {
-	let primary = ""
-	let accents = ""
-	let cases = ""
+	const length = text.length
+
+	// Each part's region one longer than the text, so a separator written after a part never reaches the next.
+	const stride = length + 1
+	const units = stride * 3 + 1 <= keyUnits.length ? keyUnits : new Uint16Array(stride * 3 + 1)
+	let count = 0
 	let ignored = 0
 	let accented = false
 
-	for (let i = 0; i < text.length; i++) {
+	for (let i = 0; i < length; i++) {
 		let code = text.charCodeAt(i)
-		let char = text[i] as string
+		let width = 1
 
 		// A surrogate pair is one character.
-		if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+		if (code >= 0xd800 && code <= 0xdbff && i + 1 < length) {
 			const low = text.charCodeAt(i + 1)
 
 			if (low >= 0xdc00 && low <= 0xdfff) {
 				code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00)
-				char = text.slice(i, i + 2)
-				i++
+				width = 2
 			}
 		}
 
-		const folded = fold(code, char)
+		fold(code, code < 128 ? "" : text.slice(i, i + width))
+		i += width - 1
 
-		if (folded.primary === 0) {
+		if (foldedPrimary === 0) {
 			ignored++
 
 			continue
 		}
 
-		primary += String.fromCharCode(folded.primary)
-		accents += String.fromCharCode(1 + folded.accent)
-		cases += folded.upper ? "\u0002" : "\u0001"
-		accented ||= folded.accent !== 0
+		units[count] = foldedPrimary
+		units[stride + count] = 1 + foldedAccent
+		units[stride * 2 + count] = foldedUpper ? 2 : 1
+		count++
+		accented ||= foldedAccent !== 0
 	}
 
 	// Each part ends in the separator, so a text that is a prefix of another sorts first.
-	return (
-		primary +
-		SEPARATOR +
-		(accented ? accents : "") +
-		SEPARATOR +
-		(caseSensitive ? cases : "") +
-		SEPARATOR +
-		String.fromCharCode(1 + Math.min(ignored, 0xd000))
-	)
+	let end = count
+
+	units[end++] = SEPARATOR
+
+	if (accented) {
+		units.copyWithin(end, stride, stride + count)
+		end += count
+	}
+
+	units[end++] = SEPARATOR
+
+	if (caseSensitive) {
+		units.copyWithin(end, stride * 2, stride * 2 + count)
+		end += count
+	}
+
+	units[end++] = SEPARATOR
+	units[end++] = 1 + Math.min(ignored, 0xd000)
+
+	if (end <= KEY_CHUNK) return String.fromCharCode(...units.subarray(0, end))
+
+	let key = ""
+
+	for (let at = 0; at < end; at += KEY_CHUNK) key += String.fromCharCode(...units.subarray(at, Math.min(end, at + KEY_CHUNK)))
+
+	return key
 }
 
 // -1, 0 or 1 for a before, equal to, or after b, ascending; blanks last in either direction.
@@ -313,37 +379,98 @@ export function compareSortValues(a: SortValue, b: SortValue, descending: boolea
 }
 
 // The order of `count` items by their keys (the first key first), stable: items equal on every key keep their order.
-// `value(key, item)` reads one key of one item.
+// `value(key, item)` reads one key of one item; what it returns is read at once, so it may hand back one object it
+// refills. Each key is held as a column of types and of numbers, text by its rank among the key's texts (one sort of
+// the texts), so the sort compares numbers only and keeps no object per item.
 export function sortOrder(
 	count: number,
 	keys: readonly { readonly descending: boolean }[],
 	value: (key: number, item: number) => SortValue
 ): Int32Array {
-	const values: SortValue[][] = keys.map((_, key) => {
-		const column: SortValue[] = new Array<SortValue>(count)
+	const types: Uint8Array[] = []
+	const numbers: Float64Array[] = []
+	const descending: boolean[] = []
 
-		for (let item = 0; item < count; item++) column[item] = value(key, item)
+	for (let key = 0; key < keys.length; key++) {
+		const type = new Uint8Array(count)
+		const number = new Float64Array(count)
+		// The key's texts and the items holding them, in item order.
+		const texts: string[] = []
+		const textItems: number[] = []
 
-		return column
-	})
-	const order: number[] = new Array<number>(count)
+		for (let item = 0; item < count; item++) {
+			const read = value(key, item)
+
+			type[item] = read.type
+
+			if (read.type === SortType.TEXT) {
+				texts.push(read.key)
+				textItems.push(item)
+			} else number[item] = read.number
+		}
+
+		if (texts.length > 0) {
+			const byKey = new Int32Array(texts.length)
+
+			for (let k = 0; k < byKey.length; k++) byKey[k] = k
+
+			byKey.sort((a, b) => {
+				const x = texts[a] as string
+				const y = texts[b] as string
+
+				return x < y ? -1 : x > y ? 1 : 0
+			})
+
+			// Equal texts share a rank.
+			let rank = 0
+
+			for (let k = 0; k < byKey.length; k++) {
+				const at = byKey[k] as number
+
+				if (k > 0 && texts[at] !== texts[byKey[k - 1] as number]) rank++
+
+				number[textItems[at] as number] = rank
+			}
+		}
+
+		types.push(type)
+		numbers.push(number)
+		descending.push((keys[key] as { descending: boolean }).descending)
+	}
+
+	const order = new Int32Array(count)
 
 	for (let item = 0; item < count; item++) order[item] = item
 
 	order.sort((a, b) => {
-		for (let key = 0; key < keys.length; key++) {
-			const column = values[key] as SortValue[]
-			const compared = compareSortValues(
-				column[a] as SortValue,
-				column[b] as SortValue,
-				(keys[key] as { descending: boolean }).descending
-			)
+		for (let key = 0; key < types.length; key++) {
+			const type = types[key] as Uint8Array
+			const typeA = type[a] as number
+			const typeB = type[b] as number
 
-			if (compared !== 0) return compared
+			// Blanks last in either direction.
+			if (typeA === SortType.BLANK || typeB === SortType.BLANK) {
+				if (typeA === typeB) continue
+
+				return typeA === SortType.BLANK ? 1 : -1
+			}
+
+			let compared = 0
+
+			if (typeA !== typeB) compared = typeA < typeB ? -1 : 1
+			else if (typeA !== SortType.ERROR) {
+				const number = numbers[key] as Float64Array
+				const x = number[a] as number
+				const y = number[b] as number
+
+				compared = x < y ? -1 : x > y ? 1 : 0
+			}
+
+			if (compared !== 0) return descending[key] === true ? -compared : compared
 		}
 
 		return a - b
 	})
 
-	return Int32Array.from(order)
+	return order
 }

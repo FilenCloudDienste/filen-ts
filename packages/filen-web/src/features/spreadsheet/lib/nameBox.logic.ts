@@ -171,6 +171,42 @@ function shownName(name: string): string {
 	return name.startsWith(BUILT_IN) ? name.slice(BUILT_IN.length) : name
 }
 
+// One answer's defined names by scope (a sheet's id, null for the workbook's) and upper-case shown name, the first of
+// each kept as a lookup in order would find it. Built once per answer, so following names is one map lookup each, not
+// a pass over every name.
+type NameIndex = ReadonlyMap<SheetId | null, ReadonlyMap<string, NameBoxDefinedNames[number]>>
+
+const nameIndexes = new WeakMap<NameBoxDefinedNames, NameIndex>()
+
+function nameIndex(names: NameBoxDefinedNames): NameIndex {
+	const held = nameIndexes.get(names)
+
+	if (held !== undefined) {
+		return held
+	}
+
+	const index = new Map<SheetId | null, Map<string, NameBoxDefinedNames[number]>>()
+
+	for (const entry of names) {
+		let scoped = index.get(entry.sheet)
+
+		if (scoped === undefined) {
+			scoped = new Map()
+			index.set(entry.sheet, scoped)
+		}
+
+		const key = shownName(entry.name).toUpperCase()
+
+		if (!scoped.has(key)) {
+			scoped.set(key, entry)
+		}
+	}
+
+	nameIndexes.set(names, index)
+
+	return index
+}
+
 function worksheetNamed(sheets: readonly SheetSummary[], name: string): SheetSummary | undefined {
 	const upper = name.toUpperCase()
 
@@ -181,7 +217,7 @@ function resolve(
 	target: NameBoxTarget,
 	own: SheetId,
 	sheets: readonly SheetSummary[],
-	names: NameBoxDefinedNames,
+	names: NameIndex,
 	depth: number
 ): NameBoxPlace | null {
 	let scope = own
@@ -205,11 +241,8 @@ function resolve(
 	}
 
 	const upper = target.name.toUpperCase()
-	const matches = (entry: NameBoxDefinedNames[number]) => shownName(entry.name).toUpperCase() === upper
 	// A sheet's own name before the workbook's; "Sheet2!Name" names only Sheet2's own.
-	const defined =
-		names.find(entry => entry.sheet === scope && matches(entry)) ??
-		(target.sheet === null ? names.find(entry => entry.sheet === null && matches(entry)) : undefined)
+	const defined = names.get(scope)?.get(upper) ?? (target.sheet === null ? names.get(null)?.get(upper) : undefined)
 
 	if (defined === undefined) {
 		return null
@@ -230,12 +263,13 @@ export function resolveNameBox(
 	sheets: readonly SheetSummary[],
 	names: NameBoxDefinedNames
 ): NameBoxPlace | null {
-	return resolve(target, own, sheets, names, 0)
+	return resolve(target, own, sheets, nameIndex(names), 0)
 }
 
 // The names the box's list offers on sheet `own`, sorted as Excel sorts them: the workbook's and the sheet's own (which
 // hides a workbook name it shares), those that name one area of a worksheet.
 export function nameBoxNames(own: SheetId, sheets: readonly SheetSummary[], names: NameBoxDefinedNames): string[] {
+	const index = nameIndex(names)
 	const listed = new Map<string, string>()
 
 	for (const entry of names) {
@@ -246,7 +280,7 @@ export function nameBoxNames(own: SheetId, sheets: readonly SheetSummary[], name
 		const name = shownName(entry.name)
 		const key = name.toUpperCase()
 
-		if (!listed.has(key) && resolve({ kind: "name", sheet: null, name }, own, sheets, names, 0) !== null) {
+		if (!listed.has(key) && resolve({ kind: "name", sheet: null, name }, own, sheets, index, 0) !== null) {
 			listed.set(key, name)
 		}
 	}

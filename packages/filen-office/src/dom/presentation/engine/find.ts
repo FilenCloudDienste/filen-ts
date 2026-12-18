@@ -1,7 +1,14 @@
 import { parseDataModel, SmartArtError } from "../../../core/smartart/data"
 import { partKey, sliceClock, type SliceClock } from "../../../core/opc/index"
 import { matcherOf, matchesIn, paragraphMatches, type Matcher } from "../../../core/presentation/edit/find"
-import { PresentationError, type Deck, type ShapeNode, type SlideNode, type TextBody } from "../../../core/presentation/model"
+import {
+	PresentationError,
+	type Deck,
+	type ShapeNode,
+	type SlideNode,
+	type SlideRef,
+	type TextBody
+} from "../../../core/presentation/model"
 import { shapeText } from "../../../core/presentation/edit/clip"
 import { notesText } from "../../../core/presentation/notes"
 import {
@@ -14,7 +21,8 @@ import {
 	type FindOptions,
 	type SlideTexts
 } from "../protocol"
-import type { CallContext, FindCapability } from "../engine"
+import type { CallContext, EngineSession, FindCapability } from "../engine"
+import { holdSlide, useSlide } from "./residency"
 import { viewParts, type ViewParts } from "./view"
 
 // Find across the deck, slide by slide in deck order. Per match, PRESENTATION_FIND_INTS ints: the slide's index in the
@@ -169,12 +177,19 @@ async function searchShapes(search: Search, shapes: readonly ShapeNode[], slide:
 	return true
 }
 
-async function slideNode(deck: Deck, parts: ViewParts | undefined, index: number, clock: SliceClock): Promise<SlideNode | undefined> {
-	const ref = deck.slides[index]
+// A slide as find reads it: parsed when reached, the least recently used beyond the session's budget let go of.
+// The caller holds `ref` (holdSlide) until it has read the slide's notes.
+async function slideNode(
+	session: EngineSession,
+	parts: ViewParts | undefined,
+	ref: SlideRef,
+	clock: SliceClock
+): Promise<SlideNode | undefined> {
+	const node = session.deck.nodes.get(ref) ?? (parts === undefined ? undefined : await parts.slide(ref, clock))
 
-	if (ref === undefined) return undefined
+	if (node !== undefined) useSlide(session, ref)
 
-	return deck.nodes.get(ref) ?? (parts === undefined ? undefined : await parts.slide(ref, clock))
+	return node
 }
 
 export async function findInDeck(context: CallContext, query: string, options: FindOptions = {}): Promise<Int32Array> {
@@ -199,29 +214,36 @@ export async function findInDeck(context: CallContext, query: string, options: F
 		if (context.signal.aborted) throw new PresentationError("aborted", "find")
 		if (search.clock.due) await search.clock.pause()
 
-		const node = await slideNode(deck, search.parts, index, search.clock)
+		const ref = deck.slides[index]
 
-		if (node === undefined) continue
-		if (!(await searchShapes(search, node.shapes, index))) break
+		if (ref === undefined) continue
 
-		if (search.scopes.has("notes") && node.notes !== undefined) {
-			const notes = deck.nodes.get(node.notes)
-			let stopped = false
+		// Kept parsed until its notes are read: the calls beside this one use other slides meanwhile.
+		const release = holdSlide(context.session, ref)
 
-			for (const shape of notes?.shapes ?? []) {
-				if (shape.ph?.type !== "body" || shape.text === undefined) continue
-
-				if (!searchBody(search, shape.text, index, shape.id, FIND_IN_NOTES | (shape.lock === undefined ? 0 : FIND_LOCKED))) {
-					stopped = true
-					break
-				}
-			}
-
-			if (stopped) break
+		try {
+			if (!(await searchSlide(search, deck, await slideNode(context.session, search.parts, ref, search.clock), index))) break
+		} finally {
+			release()
 		}
 	}
 
 	return results.finish()
+}
+
+// One slide's shapes, then its notes; false once the search stops.
+async function searchSlide(search: Search, deck: Deck, node: SlideNode | undefined, index: number): Promise<boolean> {
+	if (node === undefined) return true
+	if (!(await searchShapes(search, node.shapes, index))) return false
+	if (!search.scopes.has("notes") || node.notes === undefined) return true
+
+	for (const shape of deck.nodes.get(node.notes)?.shapes ?? []) {
+		if (shape.ph?.type !== "body" || shape.text === undefined) continue
+
+		if (!searchBody(search, shape.text, index, shape.id, FIND_IN_NOTES | (shape.lock === undefined ? 0 : FIND_LOCKED))) return false
+	}
+
+	return true
 }
 
 // SmartArt points' texts of `shapes` (groups entered), a line each, after the shapes' own (shapeText).
@@ -248,22 +270,37 @@ export async function textOfSlides(context: CallContext, from: number, to: numbe
 		if (context.signal.aborted) throw new PresentationError("aborted", "text")
 		if (walk.clock.due) await walk.clock.pause()
 
-		const node = await slideNode(deck, walk.parts, index, walk.clock)
+		const ref = deck.slides[index]
 
-		if (node === undefined) continue
+		if (ref === undefined) continue
 
-		const lines: string[] = []
+		// Kept parsed until its notes are read: the calls beside this one use other slides meanwhile.
+		const release = holdSlide(context.session, ref)
+		let lines: string[] | undefined
+		let fullNotes = ""
 
-		for (const shape of node.shapes) shapeText(shape, lines)
+		try {
+			const node = await slideNode(context.session, walk.parts, ref, walk.clock)
 
-		await diagramLines(walk, node.shapes, lines)
+			if (node !== undefined) {
+				lines = []
+
+				for (const shape of node.shapes) shapeText(shape, lines)
+
+				await diagramLines(walk, node.shapes, lines)
+				fullNotes = notesText(deck, node)
+			}
+		} finally {
+			release()
+		}
+
+		if (lines === undefined) continue
 
 		const fullText = lines.join("\n")
 		const text = cut(fullText, room)
 
 		room -= text.length
 
-		const fullNotes = notesText(deck, node)
 		const notes = cut(fullNotes, room)
 
 		room -= notes.length

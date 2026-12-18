@@ -2,7 +2,8 @@ import { useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import type { SheetCommand, SheetCommandOf, SheetRange } from "@filen/office/core/sheet"
-import type { SheetGridModel, SheetGridState } from "@filen/office/react/sheet"
+import type { SheetGridModel } from "@filen/office/react/sheet"
+import type { GridFields } from "@/features/spreadsheet/hooks/useGridFields"
 import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
 import { refusalKey } from "@/features/spreadsheet/lib/sheetMessages.logic"
 import type { MergeMode } from "@/features/spreadsheet/menus/structureCommands"
@@ -10,7 +11,7 @@ import type { MergeMode } from "@/features/spreadsheet/menus/structureCommands"
 // Merging and unmerging the selection. A merge that would drop values outside the upper-left cells asks first (as
 // Excel does) and runs again once agreed; the confirmation is `dialog`, rendered by the caller outside its menu.
 // `ask` puts that question for a merge refused elsewhere (F4 repeating one).
-export function useMergeCommands(grid: SheetGridState): {
+export function useMergeCommands(grid: GridFields<"sheet" | "selection">): {
 	merge: (mode: MergeMode) => void
 	unmerge: () => void
 	ask: (command: SheetCommandOf<"merge.cells">) => void

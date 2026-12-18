@@ -169,7 +169,8 @@ export function numericPicture(value: number, picture: string): string {
 		}
 
 		if (char === "-" || char === "+") {
-			if (!signDone && !negativeSection) out += value < 0 ? "-" : char === "+" && value > 0 ? "+" : " "
+			// A sign written in the negative section is the minus the section asks for, so it shows as written.
+			if (!signDone) out += value < 0 ? "-" : char === "+" && value > 0 ? "+" : " "
 
 			signDone = true
 
@@ -1247,13 +1248,17 @@ function levelSegments(numbering: Numbering, entry: ListEntry, level: number): N
 
 		const own = numbering.level(entry.numId, target)?.level
 		let format = own?.format ?? "decimal"
+		let customFormat = own?.customFormat
 
-		if (definition?.legal === true && format !== "none" && format !== "bullet") format = "decimal"
+		if (definition?.legal === true && format !== "none" && format !== "bullet") {
+			format = "decimal"
+			customFormat = undefined
+		}
 
 		out.push({
 			level: target,
 			lead: out.length === 0 ? lead : "",
-			number: formatNumber(entry.values[target] ?? 0, format, own?.customFormat, entry.language ?? definition?.run.lang?.latin),
+			number: formatNumber(entry.values[target] ?? 0, format, customFormat, entry.language ?? definition?.run.lang?.latin),
 			after: ""
 		})
 		at = from - 1
@@ -1352,7 +1357,7 @@ export function pagedFieldHost(editor: PagedEditor): FieldHost {
 			get count() {
 				return editor.pageCount
 			},
-			page: index => editor.page(index),
+			page: index => editor.pageInfo(index),
 			pageAt: (session, pos) => geometryOf(session)?.locate(pos, 1)?.page,
 			markerAt: (session, pos) => geometryOf(session)?.markerText(pos) ?? "",
 			sectionPages(section) {
@@ -1360,7 +1365,7 @@ export function pagedFieldHost(editor: PagedEditor): FieldHost {
 					const counts = new Map<number, number>()
 
 					for (let index = 0; index < editor.pageCount; index++) {
-						const page = editor.page(index)
+						const page = editor.pageInfo(index)
 
 						if (page !== undefined) counts.set(page.section, (counts.get(page.section) ?? 0) + 1)
 					}

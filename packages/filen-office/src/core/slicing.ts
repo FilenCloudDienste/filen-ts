@@ -51,6 +51,15 @@ export function sliceClock(slicing: Slicing): SliceClock {
 	return slicing instanceof SliceClock ? slicing : new SliceClock(slicing)
 }
 
+// Runs sliced steps to their end without yielding.
+export function drain<T>(steps: Generator<void, T>): T {
+	for (;;) {
+		const step = steps.next()
+
+		if (step.done === true) return step.value
+	}
+}
+
 // Runs `steps` to its end, giving the host a turn at a yield once `clock`'s slice is up (without a clock, never).
 export async function runSliced<T>(steps: Generator<void, T>, clock: SliceClock | undefined): Promise<T> {
 	for (;;) {

@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next"
 import { ChevronDownIcon, TableCellsMergeIcon } from "lucide-react"
-import type { SheetGridState } from "@filen/office/react/sheet"
+import type { GridFields } from "@/features/spreadsheet/hooks/useGridFields"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
@@ -8,7 +8,7 @@ import { MERGE_ITEMS, selectionHasMerge } from "@/features/spreadsheet/menus/str
 import { useMergeCommands } from "@/features/spreadsheet/menus/useMergeCommands"
 
 // The toolbar's merge menu: merge and center, merge across, merge, unmerge.
-export function MergeMenu({ grid, disabled }: { grid: SheetGridState; disabled: boolean }) {
+export function MergeMenu({ grid, disabled }: { grid: GridFields<"sheet" | "selection" | "layout">; disabled: boolean }) {
 	const { t } = useTranslation("preview")
 	const { merge, unmerge, dialog } = useMergeCommands(grid)
 

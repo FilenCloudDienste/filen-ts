@@ -1,7 +1,7 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate"
 import { HyperFormula } from "hyperformula"
 import { describe, expect, it, vi } from "vitest"
-import type { SheetChange, SheetSessionApi, SheetTile } from "../core/sheet/protocol"
+import type { SheetChange, SheetRenderStyle, SheetSessionApi, SheetStyleAppend, SheetTile } from "../core/sheet/protocol"
 import type { SheetSession } from "../core/sheet/session"
 import type { XlsxDocument } from "../core/xlsx/edit/document"
 import { takesOneValue } from "../core/sheet/functions/valueArguments"
@@ -12,7 +12,9 @@ import { inThreadSheetHost } from "../dom/sheet/host"
 import { compareRecords, modelRecord, readSaved } from "./fuzz/sheet/compare"
 import { buildXlsx } from "./oracles/sheet/synthetic"
 import { strictOf } from "./sheetDrawingsFixtures"
-import { openFixture, changeOf, IMMEDIATE } from "./sheetSessionFixtures"
+import { STYLES_WITH } from "./sheetCfFixtures"
+import { openFixture, changeOf, IMMEDIATE, refusalOf, tileEntry } from "./sheetSessionFixtures"
+import type { Fixture } from "./xlsxWriteFixtures"
 import { TYPES, relationship } from "./xlsxRefsFixtures"
 
 // Dynamic arrays in a workbook (support.microsoft.com "Dynamic array formulas and spilled array behavior"; [MS-XLSX]
@@ -31,9 +33,16 @@ const METADATA =
 	'<ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk>' +
 	'</futureMetadata><cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>'
 
-// A workbook with a sheet body, the metadata part when `metadata` is given, and defined names.
-function workbook(body: string, metadata?: string, names = ""): Uint8Array {
-	const files = unzipSync(buildXlsx({ sheets: [{ name: "S", body }], application: EXCEL, calcPr: 'calcId="191029"' }))
+// A workbook with a sheet body, the metadata part when `metadata` is given, defined names and a stylesheet.
+function workbook(body: string, metadata?: string, names = "", styles?: string): Uint8Array {
+	const files = unzipSync(
+		buildXlsx({
+			sheets: [{ name: "S", body }],
+			application: EXCEL,
+			calcPr: 'calcId="191029"',
+			...(styles === undefined ? {} : { styles })
+		})
+	)
 
 	if (names !== "")
 		files["xl/workbook.xml"] = strToU8(
@@ -70,6 +79,20 @@ async function open(bytes: Uint8Array): Promise<{ session: SheetSessionApi; shee
 	expect(await result.session.intent()).toEqual({ state: "writable" })
 
 	return { session: result.session, sheet }
+}
+
+// Opened as for viewing: the sheet laid out and its features ready, nothing typed (no engine built yet).
+async function view(bytes: Uint8Array): Promise<{ session: SheetSessionApi; sheet: number; styles: SheetStyleAppend }> {
+	const result = await inThreadSheetHost().open(bytes.slice(), { kind: "xlsx", slicing: IMMEDIATE }, () => undefined)
+
+	if (result.kind !== "opened") throw new Error(`expected an open, got ${result.kind}`)
+
+	const sheet = result.info.sheets[0]?.id ?? 0
+
+	await result.session.layout(sheet)
+	await new Promise(resolve => setTimeout(resolve, 0))
+
+	return { session: result.session, sheet, styles: result.info.styles }
 }
 
 async function set(session: SheetSessionApi, sheet: number, cell: string, input: string): Promise<SheetChange> {
@@ -831,5 +854,217 @@ describe("a column of formulas recalculated together", () => {
 		expect(xml.match(/t="b"><f>[^<]*<\/f><v>0<\/v>/g)?.length).toBe(count)
 		expect(xml).not.toMatch(/t="b"><f>[^<]*<\/f><v>1<\/v>/)
 		session.close()
+	})
+})
+
+describe("a validation list from a spill range", () => {
+	// B1 spills SEQUENCE(A1) over B1:B3; C1 offers B1# (stored as _xlfn.ANCHORARRAY($B$1), as Excel saves it).
+	const BODY =
+		'<sheetData><row r="1"><c r="A1"><v>3</v></c><c r="B1" cm="1"><f t="array" ref="B1:B3">_xlfn.SEQUENCE(A1)</f><v>1</v></c></row>' +
+		'<row r="2"><c r="B2"><v>2</v></c></row><row r="3"><c r="B3"><v>3</v></c></row></sheetData>' +
+		'<dataValidations count="1"><dataValidation type="list" showErrorMessage="1" sqref="C1"><formula1>_xlfn.ANCHORARRAY($B$1)</formula1></dataValidation></dataValidations>'
+
+	it("offers and accepts what the array spills now, following it as it grows", async () => {
+		const { session, sheet } = await view(workbook(BODY, METADATA))
+		const items = async (): Promise<string[] | undefined> =>
+			(await session.query("validation.list", { sheet, row: 0, col: 2 }))?.items.map(item => item.text)
+
+		// Before anything is typed too: which arrays are dynamic is read for it.
+		expect(await items()).toEqual(["1", "2", "3"])
+		expect(await session.query("validation.check", { sheet, row: 0, col: 2, input: "2" })).toBeNull()
+		expect(await session.query("validation.check", { sheet, row: 0, col: 2, input: "4" })).not.toBeNull()
+
+		await set(session, sheet, "A1", "4")
+		expect(await items()).toEqual(["1", "2", "3", "4"])
+		expect(await session.query("validation.check", { sheet, row: 0, col: 2, input: "4" })).toBeNull()
+		session.close()
+	})
+})
+
+describe("a conditional format over a spill range", () => {
+	const FILL = '<dxf><fill><patternFill><bgColor rgb="FFFFC7CE"/></patternFill></fill></dxf>'
+
+	async function viewed(body: string): Promise<{
+		session: SheetSessionApi
+		sheet: number
+		add: (append: SheetStyleAppend | undefined) => void
+		fills: (tile: SheetTile, rows: number) => (number | undefined)[]
+	}> {
+		const { session, sheet, styles } = await view(workbook(body, METADATA, "", STYLES_WITH([FILL])))
+		const looks: SheetRenderStyle[] = []
+		const add = (append: SheetStyleAppend | undefined): void => {
+			append?.styles.forEach((style, i) => {
+				looks[append.from + i] = style
+			})
+		}
+
+		add(styles)
+
+		return {
+			session,
+			sheet,
+			add,
+			fills: (tile, rows) => Array.from({ length: rows }, (_, row) => looks[tileEntry(tile, row, 3)?.style ?? 0]?.fill)
+		}
+	}
+
+	it("marks what the array spills over before anything is typed, and follows it as it grows", async () => {
+		// B1 spills SEQUENCE(A1) over B1:B3; D1:D5 are marked when B1# holds their value.
+		const { session, sheet, add, fills } = await viewed(
+			'<sheetData><row r="1"><c r="A1"><v>3</v></c><c r="B1" cm="1"><f t="array" ref="B1:B3">_xlfn.SEQUENCE(A1)</f><v>1</v></c><c r="D1"><v>1</v></c></row>' +
+				'<row r="2"><c r="B2"><v>2</v></c><c r="D2"><v>2</v></c></row><row r="3"><c r="B3"><v>3</v></c><c r="D3"><v>3</v></c></row>' +
+				'<row r="4"><c r="D4"><v>4</v></c></row><row r="5"><c r="D5"><v>5</v></c></row></sheetData>' +
+				'<conditionalFormatting sqref="D1:D5"><cfRule type="expression" dxfId="0" priority="1"><formula>COUNTIF(_xlfn.ANCHORARRAY($B$1),D1)&gt;0</formula></cfRule></conditionalFormatting>'
+		)
+		const first = await session.tiles(sheet, Uint32Array.of(0, 0))
+
+		add(first.styles)
+		expect(fills(first.tiles[0] as SheetTile, 5)).toEqual([0xffc7ce, 0xffc7ce, 0xffc7ce, undefined, undefined])
+
+		const change = await set(session, sheet, "A1", "4")
+		const patched = change.patches.find(patch => patch.tileRow === 0 && patch.tileCol === 0)
+
+		add(change.styles)
+		expect(fills(patched as SheetTile, 5)).toEqual([0xffc7ce, 0xffc7ce, 0xffc7ce, 0xffc7ce, undefined])
+		session.close()
+	})
+
+	it("patches a tile built before it could read which arrays are dynamic", async () => {
+		const changes: SheetChange[] = []
+		const result = await inThreadSheetHost().open(
+			workbook(
+				'<sheetData><row r="1"><c r="A1"><v>3</v></c><c r="B1" cm="1"><f t="array" ref="B1:B3">_xlfn.SEQUENCE(A1)</f><v>1</v></c><c r="D1"><v>1</v></c></row>' +
+					'<row r="2"><c r="B2"><v>2</v></c></row><row r="3"><c r="B3"><v>3</v></c></row></sheetData>' +
+					'<conditionalFormatting sqref="D1"><cfRule type="expression" dxfId="0" priority="1"><formula>COUNTIF(_xlfn.ANCHORARRAY($B$1),D1)&gt;0</formula></cfRule></conditionalFormatting>',
+				METADATA,
+				"",
+				STYLES_WITH([FILL])
+			),
+			{ kind: "xlsx", slicing: IMMEDIATE },
+			event => {
+				if (event.type === "change") changes.push(event.change)
+			}
+		)
+
+		if (result.kind !== "opened") throw new Error(`expected an open, got ${result.kind}`)
+
+		const sheet = result.info.sheets[0]?.id ?? 0
+		const looks: SheetRenderStyle[] = []
+		const add = (append: SheetStyleAppend | undefined): void => {
+			append?.styles.forEach((style, i) => {
+				looks[append.from + i] = style
+			})
+		}
+		const fill = (tile: SheetTile | undefined): number | undefined =>
+			tile === undefined ? undefined : looks[tileEntry(tile, 0, 3)?.style ?? 0]?.fill
+
+		add(result.info.styles)
+		add((await result.session.tiles(sheet, Uint32Array.of(0, 0))).styles)
+		await result.session.layout(sheet)
+		await new Promise(resolve => setTimeout(resolve, 0))
+
+		let last: SheetTile | undefined
+
+		for (const change of changes) {
+			add(change.styles)
+			last = change.patches.findLast(patch => patch.tileRow === 0 && patch.tileCol === 0) ?? last
+		}
+
+		expect(fill(last)).toBe(0xffc7ce)
+		result.session.close()
+	})
+
+	it("drops what it kept when the array's values change past its anchor", async () => {
+		// B1 spills SEQUENCE(3, 1, 1, F11) over B1:B3, its first value 1 whatever the step. D1:D3 are marked when B1# sums
+		// past 10: a rule with no relative reference, its value kept until a cell it reads changes.
+		const { session, sheet, add, fills } = await viewed(
+			'<sheetData><row r="1"><c r="B1" cm="1"><f t="array" ref="B1:B3">_xlfn.SEQUENCE(3,1,1,F11)</f><v>1</v></c><c r="D1"><v>1</v></c></row>' +
+				'<row r="2"><c r="B2"><v>2</v></c><c r="D2"><v>2</v></c></row><row r="3"><c r="B3"><v>3</v></c><c r="D3"><v>3</v></c></row>' +
+				'<row r="11"><c r="F11"><v>1</v></c></row></sheetData>' +
+				'<conditionalFormatting sqref="D1:D3"><cfRule type="expression" dxfId="0" priority="1"><formula>SUM(_xlfn.ANCHORARRAY($B$1))&gt;10</formula></cfRule></conditionalFormatting>'
+		)
+		const first = await session.tiles(sheet, Uint32Array.of(0, 0))
+
+		add(first.styles)
+		expect(fills(first.tiles[0] as SheetTile, 3)).toEqual([undefined, undefined, undefined])
+
+		// The first edit builds the engine; the second changes only B2:B3 (and F11), never the anchor.
+		add((await set(session, sheet, "H1", "0")).styles)
+
+		const change = await set(session, sheet, "F11", "5")
+		const patched = change.patches.find(patch => patch.tileRow === 0 && patch.tileCol === 0)
+
+		add(change.styles)
+		expect(await texts(session, sheet, ["B1", "B2", "B3"])).toEqual(["1", "6", "11"])
+		expect(fills(patched as SheetTile, 3)).toEqual([0xffc7ce, 0xffc7ce, 0xffc7ce])
+		session.close()
+	})
+})
+
+describe("a spill range read while viewing, before the other sheets are read", () => {
+	// Sheet One reads A1# in a rule; Two holds a table over A1:B3 (its header row A1:B1). Reading which arrays are dynamic
+	// for the rule must leave Two's table known to the edits that come after.
+	function withTable(rule: string): Fixture {
+		return {
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1" cm="1"><f t="array" ref="A1:A3">_xlfn.SEQUENCE(3)</f><v>1</v></c></row>' +
+						'<row r="2"><c r="A2"><v>2</v></c></row><row r="3"><c r="A3"><v>3</v></c></row></sheetData>' +
+						rule
+				},
+				{
+					name: "Two",
+					body:
+						'<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>K</t></is></c><c r="B1" t="inlineStr"><is><t>V</t></is></c></row>' +
+						'<row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>2</v></c></row><row r="3"><c r="A3"><v>3</v></c><c r="B3"><v>4</v></c></row></sheetData>' +
+						'<tableParts count="1"><tablePart r:id="rId1"/></tableParts>',
+					rels: relationship("rId1", "table", "../tables/table1.xml")
+				}
+			],
+			parts: {
+				"xl/tables/table1.xml": {
+					text:
+						'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="T" displayName="T" ref="A1:B3">' +
+						'<autoFilter ref="A1:B3"/><tableColumns count="2"><tableColumn id="1" name="K"/><tableColumn id="2" name="V"/></tableColumns></table>',
+					type: TYPES.table
+				}
+			}
+		}
+	}
+
+	async function headerEdit(rule: string, read: (session: SheetSessionApi, sheet: number) => Promise<unknown>): Promise<void> {
+		const { session, info } = await openFixture(withTable(rule))
+		const one = info.sheets[0]?.id ?? 0
+		const two = info.sheets[1]?.id ?? 1
+
+		await session.layout(one)
+		await read(session, one)
+		await new Promise(resolve => setTimeout(resolve, 0))
+		expect(await session.intent()).toEqual({ state: "writable" })
+
+		const header = await session.command({
+			type: "cells.set",
+			sheet: two,
+			cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(0), inputs: ["Renamed"] }
+		})
+
+		expect(refusalOf(header)).toBe("tableHeader")
+		session.close()
+	}
+
+	it("from a conditional format", async () => {
+		await headerEdit(
+			'<conditionalFormatting sqref="C1:C3"><cfRule type="expression" priority="1"><formula>COUNTIF(_xlfn.ANCHORARRAY($A$1),C1)&gt;0</formula></cfRule></conditionalFormatting>',
+			(session, sheet) => session.tiles(sheet, Uint32Array.of(0, 0))
+		)
+	})
+
+	it("from a validation list", async () => {
+		await headerEdit(
+			'<dataValidations count="1"><dataValidation type="list" showErrorMessage="1" sqref="C1"><formula1>_xlfn.ANCHORARRAY($A$1)</formula1></dataValidation></dataValidations>',
+			(session, sheet) => session.query("validation.list", { sheet, row: 0, col: 2 })
+		)
 	})
 })

@@ -1,7 +1,7 @@
 import { minOf } from "../../arrays"
 import type { SheetId } from "../protocol"
-import { FormulaEvaluator, ruleTruth, type FormulaHost } from "../cf/formula/evaluate"
-import { parseFormula } from "../cf/formula/syntax"
+import { FormulaEvaluator, ruleTruth, type FormulaHost, type FormulaPosition } from "../cf/formula/evaluate"
+import { storedFormula } from "../refs/formulaRefs"
 import {
 	FormulaError,
 	Unsupported,
@@ -83,6 +83,10 @@ class EntryHost implements FormulaHost {
 		return sheet === this.sheet ? { rows: Math.max(extent.rows, this.row + 1), cols: Math.max(extent.cols, this.col + 1) } : extent
 	}
 
+	spill(sheet: SheetId, row: number, col: number): { readonly rows: number; readonly cols: number } | null {
+		return this.base.spill(sheet, row, col)
+	}
+
 	sheetByName(name: string): SheetId | null {
 		return this.base.sheetByName(name)
 	}
@@ -97,6 +101,11 @@ class EntryHost implements FormulaHost {
 
 	now(): number {
 		return this.base.now()
+	}
+
+	// The engine reads the cell as it is: the entry is spelled into the formula in its place.
+	calculate(formula: string, position: FormulaPosition): FormulaValue | undefined {
+		return this.base.calculate?.(formula, position, { sheet: this.sheet, row: this.row, col: this.col, value: this.entry })
 	}
 }
 
@@ -181,7 +190,7 @@ export function listItems(
 	const items: DvListItem[] = []
 
 	try {
-		const value = evaluator.evaluate(rule.formula1, position(rule, cell))
+		const value = evaluator.calculate(rule.formula1, position(rule, cell))
 
 		sourceValues(evaluator, value, (item, row, col, sheet) => {
 			if (items.length >= MAX_LIST_ITEMS) return
@@ -243,7 +252,7 @@ export function meetsValidation(rule: DvRule, cell: DvCell, value: Scalar, base:
 	const operand = (formula: string | null): Scalar | undefined => {
 		if (formula === null) return undefined
 
-		return evaluator.scalar(evaluator.evaluate(parseFormula(formula), at))
+		return evaluator.scalar(evaluator.calculate(formula, at))
 	}
 
 	try {
@@ -281,7 +290,7 @@ export function meetsValidation(rule: DvRule, cell: DvCell, value: Scalar, base:
 				let found = false
 				let blankSource = true
 
-				sourceValues(evaluator, evaluator.evaluate(parseFormula(rule.formula1), at), item => {
+				sourceValues(evaluator, evaluator.calculate(rule.formula1, at), item => {
 					if (item !== null) blankSource = false
 					if (!found && matches(item)) found = true
 				})
@@ -326,23 +335,19 @@ export function meetsValidation(rule: DvRule, cell: DvCell, value: Scalar, base:
 	}
 }
 
-// The value an entry gives once typed (a formula's result, when it is calculated here).
+// The value an entry gives once typed (a formula's result, when it is calculated here or by the workbook's engine).
 export function entryResult(formula: string, cell: DvCell, host: FormulaHost): Scalar | undefined {
+	const evaluator = new FormulaEvaluator(host)
+	const at = { sheet: cell.sheet, anchorRow: cell.row, anchorCol: cell.col, row: cell.row, col: cell.col }
+
 	try {
-		const evaluator = new FormulaEvaluator(host)
-
-		return evaluator.scalar(
-			evaluator.evaluate(parseFormula(formula), {
-				sheet: cell.sheet,
-				anchorRow: cell.row,
-				anchorCol: cell.col,
-				row: cell.row,
-				col: cell.col
-			})
-		)
+		return evaluator.scalar(evaluator.evaluate(formula, at))
 	} catch (error) {
-		if (error instanceof Unsupported) return undefined
-
-		throw error
+		if (!(error instanceof Unsupported)) throw error
 	}
+
+	// As typed: the engine takes it as the file stores it.
+	const value = host.calculate?.(storedFormula(formula), at)
+
+	return value === undefined ? undefined : evaluator.scalar(value)
 }

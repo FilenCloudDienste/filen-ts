@@ -27,8 +27,10 @@ import {
 	type PdfDocumentProperties,
 	type PdfImage,
 	type PdfImageDecoder,
+	type PdfImageSource,
 	type PdfOutput,
 	type PdfPage,
+	type PlacedSize,
 	type RandomBytes
 } from "../../core/pdfwrite/index"
 import type { Action, SlideRef } from "../../core/presentation/model"
@@ -46,6 +48,7 @@ import type { Slicing } from "../../core/slicing"
 import { FRAGMENT_INTS, FRAGMENT_KIND_MASK, FragmentInt, FragmentKind } from "../../core/text/index"
 import type { DocxFontFace } from "../docx/protocol"
 import { MAX_SVG_SIDE } from "./svgPort"
+import { isOuterEffect, outerEffectsBox } from "./thumbs"
 
 // A deck as a tagged PDF (PDF 1.7, ISO 14289-1 PDF/UA-1): slides one per page, notes pages, or handouts, each page
 // written as it is painted. A slide is its background, then each layer: its drawing by paintDrawingPdf under the
@@ -57,7 +60,7 @@ import { MAX_SVG_SIDE } from "./svgPort"
 // as Table/TR/TH/TD, pictures (and other drawings with alt text) Figure with that text; layout and master art,
 // backgrounds, the drawings of text shapes and the slide number, date, footer and header placeholders are artifacts.
 // Links: http, https and mailto URLs, and jumps to slides of the export (a slide, first, last, next, previous); any
-// other action is written as nothing (§ link policy).
+// other action is written as nothing (the shared link policy).
 
 export interface PresentationPdfOptions {
 	readonly assets: PdfFontAssets
@@ -84,11 +87,25 @@ export interface PresentationPdfSources {
 	// An SVG picture's part drawn as straight RGBA, at most `maxSide` px on its longer side (the PDF has no SVG of its
 	// own); undefined where it cannot be drawn. Without it, an SVG without a raster fallback is left out.
 	svg?(part: string, maxSide: number): Promise<PdfDecodedImage | undefined>
+	// A layer's outer effects (shadow, glow, reflection) drawn alone as straight RGBA, at most `pixelsPerPx` pixels per
+	// slide px, over `box` (slide px, within the slide of `size`): the PDF has no blur of its own. Asked only where
+	// some of them reach the slide (outerEffectsBox); undefined where they cannot be drawn. Without it, they are left
+	// out (and counted).
+	effects?(
+		layer: SlideLayer,
+		size: { readonly width: number; readonly height: number },
+		pixelsPerPx: number
+	): Promise<PresentationPdfEffects | undefined>
+}
+
+export interface PresentationPdfEffects {
+	readonly box: Box
+	readonly image: PdfDecodedImage
 }
 
 // Drawn approximately or left out, by kind: the docx painter's, and pictures the PDF cannot carry (SVG without a
-// raster fallback, metafiles not converted). Text effects the PDF does not draw count as untranslated (content the
-// pages lack).
+// raster fallback, metafiles not converted). Text effects, and shape effects the PDF does not draw (inner shadows,
+// soft edges, blur; outer ones without a raster of them), count as untranslated (content the pages lack).
 export type PresentationPdfRefusal = DocxPdfRefusal | "picture"
 
 export interface PresentationPdfReport {
@@ -117,6 +134,8 @@ const ALLOWED_SCHEMES = /^(?:https?:|mailto:)/iu
 // pictures), its side rounded up to a step so near sizes share one raster, and at most the page rasteriser's side.
 const SVG_PIXELS_PER_PX = 2
 const SVG_SIDE_STEP = 128
+// A shape's outer effects are drawn at 2 pixels per px of the page they land on, as SVG pictures.
+const EFFECT_PIXELS_PER_PX = 2
 
 const PARAGRAPH: DocxPdfRole = { kind: "paragraph", level: 0, list: -1, cells: [] }
 const HEADING: DocxPdfRole = { kind: "heading", level: 1, list: -1, cells: [] }
@@ -202,7 +221,16 @@ export class PresentationPdf {
 	private readonly faceSources: PdfFaceSource[] = []
 	private readonly faceKeys = new Map<string, number>()
 	private readonly choices = new Map<string, FaceChoice>()
-	private readonly images = new Map<string, Promise<PdfImage | undefined>>()
+	// Picture parts' bytes being read (null: the package has none), held only until the writer has them: it embeds each
+	// picture once by its key, and they are read again only where a later slide draws it larger than its pixels were
+	// reduced for.
+	private readonly reading = new Map<string, Promise<Uint8Array | null>>()
+	// Picture parts the package lacks, counted once.
+	private readonly absent = new Set<string>()
+	// Picture keys the writer refused, counted once.
+	private readonly unwritten = new Set<string>()
+	// A layer's outer effects as drawn for this export, by what they are drawn from (effectsKey).
+	private readonly effectRasters = new Map<string, EffectsRaster>()
 	// SVG pictures by part: the largest raster made so far (its side in pixels) and its image.
 	private readonly svgs = new Map<string, { readonly side: number; readonly image: Promise<PdfImage | undefined> }>()
 	// The page px the drawing being painted puts each SVG part at, on its longer side.
@@ -374,8 +402,11 @@ export class PresentationPdf {
 
 		this.closed = true
 		this.fonts.close()
-		this.images.clear()
+		this.reading.clear()
+		this.absent.clear()
+		this.unwritten.clear()
 		this.svgs.clear()
+		this.effectRasters.clear()
 	}
 
 	private refuse(kind: PresentationPdfRefusal, count = 1): void {
@@ -425,6 +456,7 @@ export class PresentationPdf {
 			if (layer === undefined || layer.cell !== undefined) continue
 
 			if (layer.table !== undefined) {
+				await this.effects(page, layer, placement, render.background)
 				await this.table(page, layer, tables.get(`${String(layer.shape.slide)}:${String(layer.shape.id)}`) ?? [], placement)
 				continue
 			}
@@ -444,6 +476,8 @@ export class PresentationPdf {
 		const alt = layer.alt?.trim() ?? ""
 		const figure = kind !== "art" && (kind === "picture" || text === undefined) && alt.length > 0
 
+		await this.effects(page, layer, placement, slide.render.background)
+
 		if (figure) {
 			const node = this.writer.open("Figure", { alt, bbox: mapBox(matrix, 0, 0, layer.drawing.width, layer.drawing.height) })
 
@@ -461,6 +495,100 @@ export class PresentationPdf {
 			await this.text(page, text, multiply(placement, layer.textMatrix ?? layer.matrix), this.rolesOf(text, kind), slide.render.ref)
 
 		this.action(page, layer, matrix, slide.render.ref)
+	}
+
+	// A layer's shape effects under it: the outer ones (its drawing's shadow, glow, reflection, further shadows) as the
+	// source's raster of them, an artifact; what is not drawn is counted.
+	private async effects(
+		page: PdfPage,
+		layer: SlideLayer,
+		placement: Matrix,
+		size: { readonly width: number; readonly height: number }
+	): Promise<void> {
+		const effects = layer.effects ?? []
+		// The first outer shadow is the drawing's own (paintDrawingPdf draws no shadow).
+		const carried = layer.drawing.shadows.length > 0 ? 1 : 0
+
+		if (effects.length === 0 && carried === 0) return
+
+		const outer = effects.filter(isOuterEffect).length + carried
+		let left = effects.length + carried - outer
+
+		if (outer > 0 && !(await this.outerEffects(page, layer, placement, size))) left += outer
+		if (left > 0) this.refuse("untranslated", left)
+	}
+
+	// Whether the layer's outer effects are drawn (placed when anything of them shows): nothing to draw where none of
+	// them reaches the slide; else the source's raster of them, made once per export for the same art (a master's
+	// shadowed logo on every slide).
+	private async outerEffects(
+		page: PdfPage,
+		layer: SlideLayer,
+		placement: Matrix,
+		size: { readonly width: number; readonly height: number }
+	): Promise<boolean> {
+		if (outerEffectsBox(layer, size) === undefined) return true
+		// No source draws them (a realm without a canvas): nothing to key, the layer's drawing is never hashed.
+		if (this.sources.effects === undefined) return false
+
+		const pixelsPerPx = EFFECT_PIXELS_PER_PX * scaleOf(placement)
+		const key = effectsKey(layer, size, pixelsPerPx)
+		let made = this.effectRasters.get(key)
+
+		if (made === undefined) {
+			made = await this.effectsRaster(layer, size, pixelsPerPx)
+			this.effectRasters.set(key, made)
+		}
+
+		if (made === "undrawn") return false
+		if (made === "none") return true
+
+		if (made === "unwritten") {
+			this.refuse("image")
+
+			return true
+		}
+
+		page.beginArtifact({ type: "Layout" })
+		page.saveState()
+		page.concat(placement)
+		page.drawImage(made.image, made.box.x, made.box.y, made.box.width, made.box.height)
+		page.restoreState()
+		page.endArtifact()
+
+		return true
+	}
+
+	// The source's raster of a layer's outer effects, written to the PDF.
+	private async effectsRaster(
+		layer: SlideLayer,
+		size: { readonly width: number; readonly height: number },
+		pixelsPerPx: number
+	): Promise<EffectsRaster> {
+		const made = await this.sources.effects?.(layer, size, pixelsPerPx)
+
+		if (made === undefined) return "undrawn"
+
+		const { box, image } = made
+		const digest = visibleDigest(image.rgba)
+
+		// Nothing of them shows (a reflection at no opacity, a shadow wholly transparent).
+		if (digest === undefined) return "none"
+
+		try {
+			// The same pixels from other art are written once.
+			const written = await this.writer.pixels({
+				...image,
+				key: `effects:${String(image.width)}x${String(image.height)}:${digest}`,
+				interpolate: true
+			})
+
+			return { box, image: written }
+		} catch (error) {
+			if (!(error instanceof PdfWriteError)) throw error
+
+			return "unwritten"
+		}
 	}
 
 	// The structure role of each paragraph of a text page.
@@ -650,7 +778,7 @@ export class PresentationPdf {
 
 		this.measureSvgs(drawing, matrix)
 		await paintDrawingPdf(
-			{ page, fonts: this.fonts, image: image => this.image(image), defaultFamily: DRAWING_FAMILY },
+			{ page, fonts: this.fonts, image: (image, size) => this.image(image, size), defaultFamily: DRAWING_FAMILY },
 			drawing,
 			matrix
 		)
@@ -701,45 +829,62 @@ export class PresentationPdf {
 		}
 	}
 
-	// A picture, written once per export; one the PDF cannot carry is counted, not drawn. `side`: the page px an SVG
-	// lands at on its longer side, when the drawing did not say.
-	private image(image: DrawingImage, side?: number): Promise<PdfImage | undefined> {
+	// A picture drawn at `size` (PdfImageSource.size), written once per export at the pixels its largest drawn size
+	// needs; one the PDF cannot carry is counted, not drawn. `side`: the page px an SVG lands at on its longer side,
+	// when the drawing did not say.
+	private async image(image: DrawingImage, size: PlacedSize | undefined, side?: number): Promise<PdfImage | undefined> {
 		if (image.format === "svg" && image.partName !== undefined && this.sources.svg !== undefined)
-			return this.svgImage(image.partName, side ?? this.svgNeeds.get(image.partName) ?? 0)
+			return await this.svgImage(image.partName, side ?? this.svgNeeds.get(image.partName) ?? 0)
 
 		if (image.handling === "placeholder" || image.handling === "metafile" || image.format === "svg") {
 			if (image.partName !== undefined || image.bytes !== undefined) this.refuse("picture")
 
-			return Promise.resolve(undefined)
+			return undefined
 		}
 
 		const inline = image.bytes
 
 		if (image.partName === undefined) {
-			if (inline === undefined) return Promise.resolve(undefined)
+			if (inline === undefined) return undefined
 
-			return this.write(image, inline, image.bytesKey)
+			return await this.write(pictureSource(image, inline, image.bytesKey, size), image.bytesKey)
 		}
 
 		const part = image.partName
 		const key = pictureKey(image, part)
-		const held = this.images.get(key)
 
-		if (held !== undefined) return held
+		if (this.absent.has(part) || this.unwritten.has(key)) return undefined
 
-		const made = this.sources.image(part).then(found => {
-			if (found === null) {
-				this.refuse("picture")
+		const held = this.writer.imageFor(key, size)
 
-				return undefined
-			}
+		if (held !== undefined) return await this.settle(held, key)
 
-			return this.write(image, found.bytes, part)
-		})
+		let bytes = this.reading.get(part)
 
-		this.images.set(key, made)
+		if (bytes === undefined) {
+			bytes = this.sources.image(part).then(
+				found => {
+					this.reading.delete(part)
 
-		return made
+					if (found === null) {
+						this.absent.add(part)
+						this.refuse("picture")
+					}
+
+					return found?.bytes ?? null
+				},
+				(error: unknown) => {
+					this.reading.delete(part)
+
+					throw error
+				}
+			)
+			this.reading.set(part, bytes)
+		}
+
+		const data = await bytes
+
+		return data === null ? undefined : await this.write(pictureSource(image, data, part, size), key)
 	}
 
 	// An SVG picture rasterised for the page: once per part, again only where it lands larger than before.
@@ -776,11 +921,25 @@ export class PresentationPdf {
 		return image
 	}
 
-	private async write(image: DrawingImage, bytes: Uint8Array, key: string | undefined): Promise<PdfImage | undefined> {
+	// An image through the writer; one it refuses is counted once per picture (`identity`, when it has one) and not
+	// drawn.
+	private async write(source: PdfImageSource, identity: string | undefined): Promise<PdfImage | undefined> {
+		if (identity !== undefined && this.unwritten.has(identity)) return undefined
+
+		return await this.settle(this.writer.image(source), identity)
+	}
+
+	private async settle(made: Promise<PdfImage>, identity: string | undefined): Promise<PdfImage | undefined> {
 		try {
-			return await this.writer.image(pictureSource(image, bytes, key))
+			return await made
 		} catch (error) {
 			if (!(error instanceof PdfWriteError)) throw error
+
+			if (identity !== undefined) {
+				if (this.unwritten.has(identity)) return undefined
+
+				this.unwritten.add(identity)
+			}
 
 			this.refuse("image")
 
@@ -970,24 +1129,147 @@ export class PresentationPdf {
 
 			if (part === undefined) continue
 
-			const image = await this.image(
-				bulletImage(part),
-				Math.max(data.objectFloats[k * 4 + 2] ?? 0, data.objectFloats[k * 4 + 3] ?? 0) * scaleOf(matrix)
-			)
+			const width = data.objectFloats[k * 4 + 2] ?? 0
+			const height = data.objectFloats[k * 4 + 3] ?? 0
+			// The page already carries `matrix` here.
+			const image = await this.image(bulletImage(part), page.placedSize(width, height), Math.max(width, height) * scaleOf(matrix))
 
 			if (image === undefined) continue
 
 			page.beginArtifact({ type: "Layout" })
-			page.drawImage(
-				image,
-				data.objectFloats[k * 4] ?? 0,
-				data.objectFloats[k * 4 + 1] ?? 0,
-				data.objectFloats[k * 4 + 2] ?? 0,
-				data.objectFloats[k * 4 + 3] ?? 0
-			)
+			page.drawImage(image, data.objectFloats[k * 4] ?? 0, data.objectFloats[k * 4 + 1] ?? 0, width, height)
 			page.endArtifact()
 		}
 	}
+}
+
+// A layer's outer effects as an export drew them: placed over `box`, nothing to show, not drawn by the source, or drawn
+// and refused by the writer.
+type EffectsRaster = { readonly box: Box; readonly image: PdfImage } | "none" | "undrawn" | "unwritten"
+
+// What a layer's outer effects are drawn from (its drawing, effects, placing and, where they are cast by it, its
+// text), at `pixelsPerPx` within a slide of `size`, as a digest: the same art on many slides draws the same raster.
+function effectsKey(layer: SlideLayer, size: { readonly width: number; readonly height: number }, pixelsPerPx: number): string {
+	const text = layer.text
+	const onText = layer.effectsOnText === true
+	const digest = new Digest()
+
+	digest.value([
+		layer.drawing,
+		layer.effects ?? [],
+		layer.matrix,
+		layer.textMatrix ?? null,
+		onText,
+		text === undefined ? null : onText ? text : [text.page.width, text.page.height],
+		size.width,
+		size.height,
+		pixelsPerPx
+	])
+
+	return digest.finish()
+}
+
+// cyrb53 over a value's parts (tagged, so differently shaped values differ), 53 bits as hex: typed arrays by their
+// bytes, numbers by their 64 bits.
+class Digest {
+	private h1 = 0xdeadbeef
+	private h2 = 0x41c6ce57
+	private readonly number = new Float64Array(1)
+	private readonly numberWords = new Uint32Array(this.number.buffer)
+
+	unit(word: number): void {
+		this.h1 = Math.imul(this.h1 ^ word, 2654435761)
+		this.h2 = Math.imul(this.h2 ^ word, 1597334677)
+	}
+
+	value(value: unknown): void {
+		if (value === null || value === undefined) {
+			this.unit(value === null ? 1 : 2)
+		} else if (typeof value === "number") {
+			this.number[0] = value
+			this.unit(3)
+			this.unit(this.numberWords[0] ?? 0)
+			this.unit(this.numberWords[1] ?? 0)
+		} else if (typeof value === "string") {
+			this.unit(4)
+			this.unit(value.length)
+
+			for (let k = 0; k < value.length; k++) this.unit(value.charCodeAt(k))
+		} else if (typeof value === "boolean") {
+			this.unit(value ? 5 : 6)
+		} else if (ArrayBuffer.isView(value)) {
+			const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+			const words = bytes.byteOffset % 4 === 0 ? new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >>> 2) : undefined
+
+			this.unit(7)
+			this.unit(bytes.byteLength)
+
+			for (let k = 0, count = bytes.byteLength >>> 2; k < count; k++)
+				this.unit(
+					words?.[k] ??
+						(bytes[k * 4] ?? 0) |
+							((bytes[k * 4 + 1] ?? 0) << 8) |
+							((bytes[k * 4 + 2] ?? 0) << 16) |
+							((bytes[k * 4 + 3] ?? 0) << 24)
+				)
+
+			for (let k = bytes.byteLength & ~3; k < bytes.byteLength; k++) this.unit(bytes[k] ?? 0)
+		} else if (Array.isArray(value)) {
+			this.unit(8)
+			this.unit(value.length)
+
+			for (const item of value as readonly unknown[]) this.value(item)
+		} else if (value instanceof Map || value instanceof Set) {
+			this.unit(9)
+			this.unit(value.size)
+
+			for (const item of value instanceof Map ? value.entries() : value.values()) this.value(item)
+		} else if (typeof value === "object") {
+			const all = Object.entries(value)
+			// A bitmap a drawing carries (DrawingImage.bytes) is named by its bytesKey where one is given: hashed by that
+			// name, never byte by byte.
+			const entries = "bytesKey" in value && typeof value.bytesKey === "string" ? all.filter(([name]) => name !== "bytes") : all
+
+			this.unit(10)
+			this.unit(entries.length)
+
+			for (const entry of entries) this.value(entry)
+		} else {
+			this.unit(11)
+		}
+	}
+
+	finish(): string {
+		return finishDigest(this.h1, this.h2)
+	}
+}
+
+// A digest of RGBA pixels (cyrb53 over 32-bit words, 53 bits as hex), undefined when every pixel is transparent.
+function visibleDigest(rgba: Uint8Array): string | undefined {
+	const words = rgba.byteOffset % 4 === 0 ? new Uint32Array(rgba.buffer, rgba.byteOffset, rgba.byteLength >>> 2) : undefined
+	let h1 = 0xdeadbeef
+	let h2 = 0x41c6ce57
+	let visible = false
+
+	for (let k = 0, count = rgba.byteLength >>> 2; k < count; k++) {
+		const word =
+			words?.[k] ??
+			((rgba[k * 4] ?? 0) | ((rgba[k * 4 + 1] ?? 0) << 8) | ((rgba[k * 4 + 2] ?? 0) << 16) | ((rgba[k * 4 + 3] ?? 0) << 24)) >>> 0
+
+		if (!visible && (rgba[k * 4 + 3] ?? 0) !== 0) visible = true
+
+		h1 = Math.imul(h1 ^ word, 2654435761)
+		h2 = Math.imul(h2 ^ word, 1597334677)
+	}
+
+	return visible ? finishDigest(h1, h2) : undefined
+}
+
+function finishDigest(h1: number, h2: number): string {
+	const a = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
+	const b = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909)
+
+	return (4294967296 * (2097151 & b) + (a >>> 0)).toString(16)
 }
 
 function pdfStyle(

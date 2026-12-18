@@ -239,6 +239,19 @@ describe("content type and relationship edits", () => {
 		expect(source.endsWith('<Override PartName="/word/media/%E5%9B%BE.xml" ContentType="x"/></Types>')).toBe(true)
 	})
 
+	it("removes every Default for an extension, in any case, and leaves the rest byte for byte", () => {
+		const out = new TextDecoder().decode(
+			editContentTypes(
+				text(CONTENT_TYPES.replace("</Types>", '<Default Extension="png" ContentType="image/x-png"></Default></Types>')),
+				{
+					removeDefaultKeys: ["png"]
+				}
+			)
+		)
+
+		expect(out).toBe(CONTENT_TYPES.replace('<Default Extension="PNG" ContentType="image/png"/>', ""))
+	})
+
 	it("turns repeated new entries into one, updated in place", () => {
 		const out = new TextDecoder().decode(
 			editContentTypes(text(CONTENT_TYPES), {

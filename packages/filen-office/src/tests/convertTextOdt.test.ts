@@ -163,6 +163,39 @@ describe("convertText docx → odt", () => {
 		expect(converted.lossy.features).toEqual([{ kind: "contentControl", count: 1 }])
 	})
 
+	it("copies pictures as their compressed entries, never inflated and deflated again", async () => {
+		// A picture that deflates well, so the source holds it compressed.
+		const bitmap = new Uint8Array(64 * 1024).map((_, at) => at % 5)
+		const source = buildDocx(
+			spec(`<w:p>${PICTURE}</w:p><w:p>${PICTURE.replace("rIdImg", "rIdBmp")}</w:p>`, {
+				parts: [{ name: "word/media/image2.bmp", data: bitmap }],
+				relationships: [{ id: "rIdBmp", type: "image", target: "media/image2.bmp" }]
+			})
+		)
+		const converted = await convertText(source, "docx", "odt")
+
+		if (!converted.ok) throw new Error(converted.refusal.message)
+
+		const before = await ZipArchive.open(bytesSource(source))
+		const after = await ZipArchive.open(bytesSource(converted.bytes))
+		const raw = async (archive: ZipArchive, name: string): Promise<Uint8Array> => {
+			const found = archive.get(name)
+
+			if (found === undefined) throw new Error(`no ${name}`)
+
+			return archive.raw(found)
+		}
+		const bmp = after.get("Pictures/2.bmp")
+
+		expect(bmp?.compressedSize).toBeLessThan(bitmap.length)
+		expect(await raw(after, "Pictures/2.bmp")).toEqual(await raw(before, "word/media/image2.bmp"))
+		expect(await raw(after, "Pictures/1.png")).toEqual(await raw(before, "word/media/image1.png"))
+		expect(bmp === undefined ? undefined : await after.read(bmp)).toEqual(bitmap)
+		expect(decodeUtf8((await odtParts(converted.bytes)).get("META-INF/manifest.xml") ?? new Uint8Array())).toContain(
+			'manifest:full-path="Pictures/2.bmp" manifest:media-type="image/bmp"'
+		)
+	})
+
 	it("adds no empty paragraph for a page break at the start or end of a paragraph (as LibreOffice reads it)", async () => {
 		const body =
 			p("A") +
@@ -496,6 +529,77 @@ describe("convertText docx → odt: tracked changes, notes, protection and links
 		expect(parts.get("styles.xml")).not.toMatch(/text:start-value="0"/u)
 		expect(parts.get("content.xml")).toMatch(/<text:list-item text:start-value="0"><text:p[^>]*>Zero</u)
 		expect(features).toEqual([{ kind: "listFormat", count: 1 }])
+	})
+
+	it("writes Word's alphabet formats as the LibreOffice sequences closest to Word's labels", async () => {
+		const formats: readonly (readonly [string, string])[] = [
+			["arabicAlpha", "أ, ب, ت, ..."],
+			["arabicAbjad", "ا, ب, ج, ..."],
+			["thaiLetters", "ก, ข, ค, ..."],
+			["hebrew2", "א, ב, ג, ..."],
+			["russianLower", "а, б, .., аа, бб, ... (ru)"],
+			["russianUpper", "А, Б, .., Аа, Бб, ... (ru)"],
+			["hindiNumbers", "१, २, ३, ..."],
+			["chosung", "ㄱ, ㄴ, ㄷ, ..."],
+			["ganada", "가, 나, 다, ..."],
+			["aiueo", "ｱ, ｲ, ｳ, ..."],
+			["aiueoFullWidth", "ア, イ, ウ, ..."],
+			["iroha", "ｲ, ﾛ, ﾊ, ..."],
+			["irohaFullWidth", "イ, ロ, ハ, ..."],
+			["koreanCounting", "일, 이, 삼, ..."],
+			["koreanDigital", "일, 이, 삼, ... (ko-x-digital)"],
+			["koreanDigital2", "一, 二, 三, ... (ko)"],
+			["decimalFullWidth", "1, 2, 3, ..."],
+			["decimalFullWidth2", "1, 2, 3, ..."]
+		]
+
+		for (const [word, odf] of formats) {
+			const numbering = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="${word}"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>`
+			const { parts, features } = await converted({
+				body: p("Item", '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'),
+				parts: [{ name: "word/numbering.xml", contentType: `${WML}.numbering+xml`, data: numbering }],
+				relationships: [{ id: "rIdN", type: "numbering", target: "numbering.xml" }]
+			})
+
+			expect(parts.get("styles.xml"), word).toContain(`text:level="1" style:num-format="${odf}" style:num-suffix="."`)
+			expect(features, word).toEqual([])
+		}
+	})
+
+	it("writes Word's letters with style:num-letter-sync, LibreOffice's Latin sequences without", async () => {
+		const formats: readonly (readonly [string, string | undefined, string])[] = [
+			["lowerLetter", undefined, 'style:num-format="a" style:num-letter-sync="true"'],
+			["upperLetter", undefined, 'style:num-format="A" style:num-letter-sync="true"'],
+			["lowerLetter", "a, b, .., aa, ab, ...", 'style:num-format="a" style:num-suffix'],
+			["upperLetter", "A, B, .., AA, AB, ...", 'style:num-format="A" style:num-suffix']
+		]
+
+		for (const [word, sequence, expected] of formats) {
+			const numFmt = `<w:numFmt w:val="${word}"${sequence === undefined ? "" : ` w:format="${sequence}"`}/>`
+			const numbering = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/>${numFmt}<w:lvlText w:val="%1."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>`
+			const { parts } = await converted({
+				body: p("Item", '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'),
+				parts: [{ name: "word/numbering.xml", contentType: `${WML}.numbering+xml`, data: numbering }],
+				relationships: [{ id: "rIdN", type: "numbering", target: "numbering.xml" }]
+			})
+
+			expect(parts.get("styles.xml"), `${word} ${sequence ?? ""}`).toContain(`text:level="1" ${expected}`)
+		}
+	})
+
+	it("writes a letter level whose label shows no number with an empty style:num-format and no letter sync", async () => {
+		const numbering =
+			'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="lowerLetter"/><w:lvlText w:val="Note:"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>'
+		const { parts, features } = await converted({
+			body: p("Item", '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'),
+			parts: [{ name: "word/numbering.xml", contentType: `${WML}.numbering+xml`, data: numbering }],
+			relationships: [{ id: "rIdN", type: "numbering", target: "numbering.xml" }]
+		})
+		const styles = parts.get("styles.xml") ?? ""
+
+		expect(styles).toContain('text:level="1" style:num-format="" style:num-prefix="Note:"')
+		expect(styles).not.toContain("num-letter-sync")
+		expect(features).toEqual([])
 	})
 
 	it("writes link targets as URIs (RFC 3986), keeping a link that cannot be one as its text, counted", async () => {

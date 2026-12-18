@@ -1,5 +1,6 @@
 import { setFlagsFromString } from "node:v8"
 import { runInNewContext } from "node:vm"
+import { strToU8, unzipSync, zipSync } from "fflate"
 import { describe, expect, it, vi } from "vitest"
 import { convertText } from "../core/convert/text/index"
 import { standaloneParts } from "../core/convert/text/odtPackage"
@@ -594,8 +595,216 @@ describe("doc → docx of a renamed package", () => {
 		}
 	})
 
+	it("reads relationships and content types in any well-formed spelling: prefixed, single-quoted, with end tags and entities", async () => {
+		const R = "http://schemas.openxmlformats.org/package/2006/relationships"
+		const C = "http://schemas.openxmlformats.org/package/2006/content-types"
+		const source = zipSync({
+			"[Content_Types].xml": strToU8(
+				`<?xml version='1.0'?><ct:Types xmlns:ct='${C}'>` +
+					"<ct:Default Extension='rels' ContentType='application/vnd.openxmlformats-package.relationships+xml'></ct:Default>" +
+					"<ct:Default Extension='xml' ContentType='application/xml'/>" +
+					"<ct:Default Extension='bin' ContentType='application/vnd.ms-office.vbaProject'></ct:Default>" +
+					"<ct:Override PartName='/word/document.xml' ContentType='application/vnd.ms-word.document.macroEnabled.main+xml'></ct:Override>" +
+					"<ct:Override PartName='/word/vba&amp;Data.xml' ContentType='application/vnd.ms-word.vbaData+xml'></ct:Override>" +
+					"</ct:Types>"
+			),
+			"_rels/.rels": strToU8(
+				`<?xml version="1.0"?><Relationships xmlns="${R}"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+			),
+			"word/document.xml": strToU8(
+				`<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${p("Spelled")}</w:body></w:document>`
+			),
+			"word/_rels/document.xml.rels": strToU8(
+				`<?xml version="1.0"?><pr:Relationships xmlns:pr='${R}'><pr:Relationship Id='rIdVba' Type='http://schemas.microsoft.com/office/2006/relationships/vbaProject' Target='vbaProject.bin'></pr:Relationship></pr:Relationships>`
+			),
+			"word/vbaProject.bin": new Uint8Array([0xd0, 0xcf]),
+			"word/_rels/vbaProject.bin.rels": strToU8(
+				`<?xml version="1.0"?><Relationships xmlns="${R}"><Relationship Id="rId1" Type="http://schemas.microsoft.com/office/2006/relationships/wordVbaData" Target="vba&amp;Data.xml"></Relationship></Relationships>`
+			),
+			"word/vba&Data.xml": strToU8(
+				'<?xml version="1.0"?><wne:vbaSuppData xmlns:wne="http://schemas.microsoft.com/office/word/2006/wordml"/>'
+			)
+		})
+		const converted = await convertText(source, "doc", "docx")
+
+		if (!converted.ok) throw new Error(converted.refusal.message)
+
+		const archive = await ZipArchive.open(bytesSource(converted.bytes))
+		const part = async (name: string): Promise<string> => {
+			const entry = archive.get(name)
+
+			return entry === undefined ? "" : decodeUtf8(await archive.read(entry))
+		}
+		const types = await part("[Content_Types].xml")
+
+		expect(converted.lossy.features).toContainEqual({ kind: "macros", count: 1 })
+		expect(archive.entries.map(entry => entry.name).filter(name => /vba/iu.test(name))).toEqual([])
+		expect(types).toContain(
+			"<ct:Override PartName='/word/document.xml' ContentType='application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml'></ct:Override>"
+		)
+		expect(types).not.toMatch(/vba/iu)
+		expect(types).toContain("<ct:Default Extension='xml' ContentType='application/xml'/>")
+		assertWellFormed(parseXml(encodeUtf8(types)))
+		expect(await part("word/_rels/document.xml.rels")).not.toMatch(/vba/iu)
+		expect(await part("word/document.xml")).toContain("Spelled")
+	})
+
+	it("drops the Override of a macro part whose name holds an escaped percent", async () => {
+		const R = "http://schemas.openxmlformats.org/package/2006/relationships"
+		const C = "http://schemas.openxmlformats.org/package/2006/content-types"
+		const source = zipSync({
+			"[Content_Types].xml": strToU8(
+				`<?xml version="1.0"?><Types xmlns="${C}">` +
+					'<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+					'<Default Extension="xml" ContentType="application/xml"/>' +
+					'<Override PartName="/word/document.xml" ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"/>' +
+					'<Override PartName="/word/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/>' +
+					'<Override PartName="/word/vba%2541Data.xml" ContentType="application/vnd.ms-word.vbaData+xml"/>' +
+					"</Types>"
+			),
+			"_rels/.rels": strToU8(
+				`<?xml version="1.0"?><Relationships xmlns="${R}"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+			),
+			"word/document.xml": strToU8(
+				`<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${p("Percent")}</w:body></w:document>`
+			),
+			"word/_rels/document.xml.rels": strToU8(
+				`<?xml version="1.0"?><Relationships xmlns="${R}"><Relationship Id="rIdVba" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.bin"/></Relationships>`
+			),
+			"word/vbaProject.bin": new Uint8Array([0xd0, 0xcf]),
+			"word/_rels/vbaProject.bin.rels": strToU8(
+				`<?xml version="1.0"?><Relationships xmlns="${R}"><Relationship Id="rId1" Type="http://schemas.microsoft.com/office/2006/relationships/wordVbaData" Target="vba%2541Data.xml"/></Relationships>`
+			),
+			"word/vba%2541Data.xml": strToU8(
+				'<?xml version="1.0"?><wne:vbaSuppData xmlns:wne="http://schemas.microsoft.com/office/word/2006/wordml"/>'
+			)
+		})
+		const converted = await convertText(source, "doc", "docx")
+
+		if (!converted.ok) throw new Error(converted.refusal.message)
+
+		const archive = await ZipArchive.open(bytesSource(converted.bytes))
+		const typesEntry = archive.get("[Content_Types].xml")
+		const types = typesEntry === undefined ? "" : decodeUtf8(await archive.read(typesEntry))
+
+		expect(archive.entries.map(entry => entry.name).filter(name => /vba/iu.test(name))).toEqual([])
+		expect(types).not.toMatch(/vba/iu)
+		assertWellFormed(parseXml(encodeUtf8(types)))
+	})
+
+	it("drops the VBA Default whose extension holds an escaped percent", async () => {
+		const R = "http://schemas.openxmlformats.org/package/2006/relationships"
+		const C = "http://schemas.openxmlformats.org/package/2006/content-types"
+		const source = zipSync({
+			"[Content_Types].xml": strToU8(
+				`<?xml version="1.0"?><Types xmlns="${C}">` +
+					'<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+					'<Default Extension="xml" ContentType="application/xml"/>' +
+					'<Default Extension="b%2541n" ContentType="application/vnd.ms-office.vbaProject"/>' +
+					'<Override PartName="/word/document.xml" ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"/>' +
+					"</Types>"
+			),
+			"_rels/.rels": strToU8(
+				`<?xml version="1.0"?><Relationships xmlns="${R}"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+			),
+			"word/document.xml": strToU8(
+				`<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${p("Percent")}</w:body></w:document>`
+			),
+			"word/_rels/document.xml.rels": strToU8(
+				`<?xml version="1.0"?><Relationships xmlns="${R}"><Relationship Id="rIdVba" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.b%2541n"/></Relationships>`
+			),
+			"word/vbaProject.b%2541n": new Uint8Array([0xd0, 0xcf])
+		})
+		const converted = await convertText(source, "doc", "docx")
+
+		if (!converted.ok) throw new Error(converted.refusal.message)
+
+		const archive = await ZipArchive.open(bytesSource(converted.bytes))
+		const typesEntry = archive.get("[Content_Types].xml")
+		const types = typesEntry === undefined ? "" : decodeUtf8(await archive.read(typesEntry))
+
+		expect(archive.entries.map(entry => entry.name).filter(name => /vba/iu.test(name))).toEqual([])
+		expect(types).not.toMatch(/vba/iu)
+		expect(types).toContain('Extension="xml"')
+		assertWellFormed(parseXml(encodeUtf8(types)))
+	})
+
+	it("finds the main part from the package relationships, macro and .rels parts named in another case, and keeps a Default other parts rely on", async () => {
+		const R = "http://schemas.openxmlformats.org/package/2006/relationships"
+		const C = "http://schemas.openxmlformats.org/package/2006/content-types"
+		const OLE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject"
+		const docm = (withOle: boolean, relsName: string): Uint8Array =>
+			zipSync({
+				"[Content_Types].xml": strToU8(
+					`<?xml version="1.0"?><Types xmlns="${C}">` +
+						'<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+						'<Default Extension="xml" ContentType="application/xml"/>' +
+						'<Default Extension="bin" ContentType="application/vnd.ms-office.vbaProject"/>' +
+						'<Override PartName="/word/main.xml" ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"/>' +
+						"</Types>"
+				),
+				"_rels/.rels": strToU8(
+					`<?xml version="1.0"?><Relationships xmlns="${R}"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/main.xml"/></Relationships>`
+				),
+				"word/main.xml": strToU8(
+					`<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${p("Main")}</w:body></w:document>`
+				),
+				[relsName]: strToU8(
+					`<?xml version="1.0"?><Relationships xmlns="${R}"><Relationship Id="rIdVba" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.bin"/>` +
+						(withOle ? `<Relationship Id="rIdOle" Type="${OLE}" Target="embeddings/oleObject1.bin"/>` : "") +
+						"</Relationships>"
+				),
+				"word/VbaProject.bin": new Uint8Array([0xd0, 0xcf]),
+				...(withOle ? { "word/embeddings/oleObject1.bin": new Uint8Array([0xd0, 0xcf, 0x11]) } : {})
+			})
+
+		for (const [withOle, relsName] of [
+			[true, "word/_rels/main.xml.rels"],
+			[false, "word/_rels/main.xml.rels"],
+			[false, "word/_RELS/Main.xml.rels"]
+		] as const) {
+			const converted = await convertText(docm(withOle, relsName), "doc", "docx")
+
+			if (!converted.ok) throw new Error(converted.refusal.message)
+
+			const archive = await ZipArchive.open(bytesSource(converted.bytes))
+			const read = async (name: string): Promise<string> => {
+				const entry = archive.get(name)
+
+				return entry === undefined ? "" : decodeUtf8(await archive.read(entry))
+			}
+			const types = await read("[Content_Types].xml")
+			const names = archive.entries.map(entry => entry.name)
+
+			expect(converted.lossy.features).toContainEqual({ kind: "macros", count: 1 })
+			expect(names).not.toContain("word/VbaProject.bin")
+			expect(names.includes("word/embeddings/oleObject1.bin")).toBe(withOle)
+			expect(types).toContain(
+				'PartName="/word/main.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"'
+			)
+			expect(types.includes('Extension="bin"')).toBe(withOle)
+			expect(await read(relsName)).not.toMatch(/vba/iu)
+			assertWellFormed(parseXml(encodeUtf8(types)))
+		}
+	})
+
 	it("passes a .docx renamed .doc through as its bytes", async () => {
 		const source = buildDocx({ body: p("Plain") })
+		const converted = await convertText(source, "doc", "docx")
+
+		if (!converted.ok) throw new Error(converted.refusal.message)
+
+		expect(converted.bytes).toBe(source)
+	})
+
+	it("passes a .docx renamed .doc through as its bytes when a part it never touches has a malformed or empty .rels", async () => {
+		const parts = unzipSync(buildDocx({ body: p("Plain") }))
+		const source = zipSync({
+			...parts,
+			"customXml/item1.xml": strToU8("<root/>"),
+			"customXml/_rels/item1.xml.rels": new Uint8Array(0),
+			"word/_rels/glossary.xml.rels": strToU8("<Relationships><Relationship Id=")
+		})
 		const converted = await convertText(source, "doc", "docx")
 
 		if (!converted.ok) throw new Error(converted.refusal.message)

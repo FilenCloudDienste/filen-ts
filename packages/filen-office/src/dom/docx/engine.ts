@@ -37,6 +37,7 @@ import type { StoryPart } from "../../core/docx/model/index"
 import { viewable } from "../../core/docx/objects/images"
 import { pageObjects } from "../../core/docx/layout/turns"
 import type { DrawingList } from "../../core/drawingml/index"
+import { textFaces } from "../../core/drawingml/paintShared"
 import {
 	FontManager,
 	cssFont,
@@ -56,7 +57,7 @@ import { collectAnnotations } from "./annotate"
 import type { DocxPdfLive } from "./pdfSnapshot"
 import type { DocxAnnotations } from "./annotations"
 import { encryptedPackageVerdict } from "../encryption/sealedPackage"
-import { findMatches, type FindablePage } from "./find"
+import { DocxFinder, type FindablePage } from "./find"
 import { bookmarkIndex, linkMapParagraph, paragraphLinks, paragraphOf, sourceLinkMap, type LinkRange } from "./links"
 import {
 	LINK_INTS,
@@ -84,6 +85,9 @@ export interface DocxEngineServices {
 	// measures in its own realm; an in-thread engine shares the renderer's).
 	readonly fontHost: FontHost
 	readonly replayFonts: boolean
+	// The renderer runs in this realm (an in-thread engine): pages are handed over as the layout's own arrays, never
+	// copied or transferred. Unset, each page is a copy whose buffers are listed for transfer, which any host can take.
+	readonly rendererRealm?: boolean
 	readonly fontAssets: FontAssets
 	// Patterns for documents that hyphenate automatically, shared by every document of the realm; without them only
 	// soft hyphens break words.
@@ -185,13 +189,31 @@ async function optionalXml(pkg: DocxPackage, kind: string, slicing?: Slicing): P
 	}
 }
 
+// What find reads of a page: its paragraphs' text and its lines' ints (the array the page has, which an engine in the
+// renderer's realm shares with the renderer).
+function findableOf(page: PageDisplayList): FindablePage {
+	return {
+		index: page.index,
+		sourceCount: page.sourceCount,
+		sourceTexts: page.sourceTexts,
+		lineCount: page.text.lineCount,
+		lineInts: page.text.lineInts
+	}
+}
+
 function bufferOf(array: ArrayBufferView): ArrayBuffer | undefined {
 	const buffer = array.buffer
 
 	return buffer instanceof ArrayBuffer ? buffer : undefined
 }
 
-function drawingData(list: DrawingList, transfer: ArrayBuffer[], textFonts?: readonly string[]): DrawingData {
+// The families a drawing's text draws in, as the engine's fonts resolved them (DrawingData.textFonts, runFonts).
+interface DrawingFonts {
+	readonly textFonts: readonly string[]
+	readonly runFonts: ReadonlyMap<string, string>
+}
+
+function drawingData(list: DrawingList, transfer: ArrayBuffer[], fonts?: DrawingFonts): DrawingData {
 	const compact = list.compact()
 	const data: DrawingData = {
 		width: compact.width,
@@ -207,7 +229,7 @@ function drawingData(list: DrawingList, transfer: ArrayBuffer[], textFonts?: rea
 		texts: compact.texts,
 		shadows: compact.shadows,
 		...(compact.itemClips === null ? {} : { clips: compact.clips, itemClips: compact.itemClips }),
-		...(textFonts === undefined ? {} : { textFonts }),
+		...(fonts === undefined ? {} : { textFonts: fonts.textFonts, runFonts: fonts.runFonts }),
 		...(compact.background === undefined ? {} : { background: compact.background })
 	}
 
@@ -282,6 +304,11 @@ export class DocxEngine implements DocxSessionApi {
 	// The zip directory and content types: images are read from them after the model is gone.
 	private pkg: { readonly opc: OpcPackage; readonly contentTypes: ContentTypes } | undefined = undefined
 	private pages: readonly PageDisplayList[] = []
+	// A released viewer's pages, as find reads them: their lines' text ranges and their paragraphs' text, the rest
+	// of each display list (geometry, fragments, objects) dropped with the layout.
+	private findable: readonly FindablePage[] | undefined = undefined
+	// Keeps each page's matches for the open query: searching again as pages stream in scans only the new ones.
+	private readonly finder = new DocxFinder()
 	private mainPartBytes: number | undefined = undefined
 	// Objects the shipped pages show; prepared before the model is released.
 	private readonly objectIds = new Set<number>()
@@ -711,6 +738,8 @@ export class DocxEngine implements DocxSessionApi {
 	}
 
 	private pageData(page: PageDisplayList, transfer: ArrayBuffer[]): DocxPageData {
+		if (!page.resident) return evictedData(page)
+
 		const objects = this.inlineObjects(page)
 
 		const linkInts: number[] = []
@@ -722,7 +751,13 @@ export class DocxEngine implements DocxSessionApi {
 		}
 
 		const text = page.text
-		// Copies: the layout keeps its pages (anchors, page count re-layout); the copies are transferred.
+		// Copies, transferred, unless the renderer shares this realm: the layout keeps its pages (anchors, page count
+		// re-layout). An engine in the renderer's realm hands over the page's own arrays, one copy of every page in
+		// memory: the layout never writes a page's arrays once it is laid out (a page laid out again is a new one), the
+		// renderer only reads them, and nothing is transferred (that would empty the layout's).
+		const copy = this.services.rendererRealm !== true
+		const floats = (array: Float32Array): Float32Array => (copy ? array.slice() : array)
+		const ints = (array: Int32Array): Int32Array => (copy ? array.slice() : array)
 		const data: DocxPageData = {
 			index: page.index,
 			number: page.number,
@@ -733,35 +768,37 @@ export class DocxEngine implements DocxSessionApi {
 			lineCount: text.lineCount,
 			fragmentCount: text.fragmentCount,
 			decorationCount: text.decorationCount,
-			lineFloats: text.lineFloats.slice(),
-			lineInts: text.lineInts.slice(),
-			fragmentFloats: text.fragmentFloats.slice(),
-			fragmentInts: text.fragmentInts.slice(),
-			decorationFloats: text.decorationFloats.slice(),
-			decorationInts: text.decorationInts.slice(),
+			lineFloats: floats(text.lineFloats),
+			lineInts: ints(text.lineInts),
+			fragmentFloats: floats(text.fragmentFloats),
+			fragmentInts: ints(text.fragmentInts),
+			decorationFloats: floats(text.decorationFloats),
+			decorationInts: ints(text.decorationInts),
 			graphicCount: page.graphicCount,
-			graphicFloats: page.graphicFloats.slice(),
-			graphicInts: page.graphicInts.slice(),
+			graphicFloats: floats(page.graphicFloats),
+			graphicInts: ints(page.graphicInts),
 			objectCount: objects.count,
 			objectFloats: objects.floats,
 			objectInts: objects.ints,
 			objectKinds: objects.kinds,
 			sourceCount: page.sourceCount,
-			sourceInts: page.sourceInts.slice(),
+			sourceInts: ints(page.sourceInts),
 			sourceTexts: page.sourceTexts,
-			...(page.sourceOwners.some(owner => owner >= 0) ? { sourceOwners: page.sourceOwners.slice() } : {}),
-			...(page.marked ? { sourceMarks: page.sourceMarks.slice() } : {}),
+			...(page.sourceOwners.some(owner => owner >= 0) ? { sourceOwners: ints(page.sourceOwners) } : {}),
+			...(page.marked ? { sourceMarks: floats(page.sourceMarks) } : {}),
 			linkCount: linkInts.length / LINK_INTS,
 			linkInts: Int32Array.from(linkInts),
 			...(objects.turns === undefined
 				? {}
 				: {
 						turnCount: page.turnCount,
-						turnFloats: page.turnFloats.slice(),
-						turnInts: page.turnInts.slice(),
+						turnFloats: floats(page.turnFloats),
+						turnInts: ints(page.turnInts),
 						objectTurns: objects.turns
 					})
 		}
+
+		if (!copy) return data
 
 		for (const array of [
 			data.lineFloats,
@@ -793,16 +830,18 @@ export class DocxEngine implements DocxSessionApi {
 		return data
 	}
 
-	// The family list each positioned text of a drawing (metafile text) is drawn in, resolved like page
-	// text: an internal alias and a generic family, never the document's family name.
-	private async drawingFonts(list: DrawingList): Promise<string[] | undefined> {
+	// The fonts a drawing's text draws in, resolved like page text (an internal alias and a generic family, never the
+	// document's family name): the family list for each positioned text (metafile text), and runFonts by typeface for
+	// body runs and bullet characters.
+	private async drawingFonts(list: DrawingList): Promise<DrawingFonts | undefined> {
 		const fonts = this.fonts
-		const requests: FontRequest[] = []
-
-		for (const text of list.texts) {
-			if (text.kind === "glyphs" || text.kind === "block")
-				requests.push({ family: text.run.font, bold: text.run.bold, italic: text.run.italic, slot: "ascii" })
-		}
+		// Every typeface and style the text draws in: positioned and block text, body runs and bullet characters.
+		const requests: FontRequest[] = textFaces(list.texts).map(face => ({
+			family: face.font,
+			bold: face.bold,
+			italic: face.italic,
+			slot: "ascii"
+		}))
 
 		if (fonts === undefined || requests.length === 0) return undefined
 
@@ -816,13 +855,24 @@ export class DocxEngine implements DocxSessionApi {
 
 		this.flushFaces()
 
-		return list.texts.map(text => {
-			if (text.kind !== "glyphs" && text.kind !== "block") return ""
-
-			const resolved = fonts.resolve({ family: text.run.font, bold: text.run.bold, italic: text.run.italic, slot: "ascii" })
+		const familyOf = (request: FontRequest): string => {
+			const resolved = fonts.resolve(request)
 
 			return resolved.family === null ? resolved.generic : `"${resolved.family}", ${resolved.generic}`
-		})
+		}
+		// A typeface's family list, from the first style it is drawn in (a family's styles share one alias).
+		const runFonts = new Map<string, string>()
+
+		for (const request of requests) if (!runFonts.has(request.family)) runFonts.set(request.family, familyOf(request))
+
+		return {
+			textFonts: list.texts.map(text =>
+				text.kind === "glyphs" || text.kind === "block"
+					? familyOf({ family: text.run.font, bold: text.run.bold, italic: text.run.italic, slot: "ascii" })
+					: ""
+			),
+			runFonts
+		}
 	}
 
 	private drawingLayer(model: DocxModel): Promise<DocxDrawings> {
@@ -925,49 +975,24 @@ export class DocxEngine implements DocxSessionApi {
 
 		if (pkg === undefined || this.closed) return null
 
-		// A new picture of the document being edited, not in the package yet.
-		const pending = pkg.opc.entry(partName) !== undefined ? undefined : this.layoutModel?.pendingMedia?.media(partName)
-
-		if (pending !== undefined) {
-			if (!viewable(pending.bytes, MAX_MEDIA_PIXELS)) return null
-
-			return { bytes: pending.bytes.slice(), type: IMAGE_TYPES.has(pending.contentType) ? pending.contentType : "" }
-		}
-
-		const entry = pkg.opc.entry(partName)
-
-		if (entry === undefined || entry.uncompressedSize > MAX_MEDIA_BYTES) return null
-
-		try {
-			const bytes = await pkg.opc.read(partName)
-			const type = (pkg.contentTypes.typeOf(partName) ?? "").toLowerCase()
-
-			if (!viewable(bytes, MAX_MEDIA_PIXELS)) return null
-
-			return { bytes, type: IMAGE_TYPES.has(type) ? type : "" }
-		} catch (error) {
-			if (isDocumentError(error)) return null
-
-			throw error
-		}
+		return packageMedia(pkg, this.layoutModel?.pendingMedia, partName)
 	}
 
 	async find(query: string, options: DocxFindOptions = {}): Promise<Int32Array> {
 		if (this.closed) return new Int32Array(0)
 
-		return Promise.resolve(findMatches(this.findablePages(), query, options))
+		return Promise.resolve(this.finder.find(this.findablePages(), query, options))
 	}
 
 	private *findablePages(): Iterable<FindablePage> {
-		for (const page of this.pages) {
-			yield {
-				index: page.index,
-				sourceCount: page.sourceCount,
-				sourceTexts: page.sourceTexts,
-				lineCount: page.text.lineCount,
-				lineInts: page.text.lineInts
-			}
+		if (this.findable !== undefined) {
+			yield* this.findable
+
+			return
 		}
+
+		// An editor's evicted pages are laid out again for it, a few at a time.
+		for (const page of this.layout?.shownPages() ?? this.pages) yield findableOf(page)
 	}
 
 	// Kept answers are cloned by the message, never transferred.
@@ -977,26 +1002,34 @@ export class DocxEngine implements DocxSessionApi {
 		if (this.closed) return null
 
 		if (this.annotationCache === undefined && this.model !== undefined && this.layout?.final === true) {
-			this.annotationCache = collectAnnotations(this.model, this.layout.pages, this.view, this.layout.styles)
+			this.annotationCache = collectAnnotations(this.model, [...this.layout.shownPages()], this.view, this.layout.styles)
 		}
 
 		return this.annotationCache ?? null
 	}
 
-	// Where every laid-out paragraph starts: "part:paragraph" -> its first line.
+	// Where every laid-out paragraph starts: "part:paragraph" -> its first line. On an editor's evicted page only the
+	// page is known (y NaN): bookmarkLocation lays it out again when one of them is asked for.
 	private paragraphStarts(model: DocxModel): Map<string, DocxLocation> {
 		const out = new Map<string, DocxLocation>()
 
 		for (const page of this.pages) {
+			if (!page.resident) {
+				for (let source = 0; source < page.sourceCount; source++) {
+					const key = startKey(model, page, source)
+
+					if (key !== undefined && !out.has(key)) out.set(key, { page: page.index, y: Number.NaN })
+				}
+
+				continue
+			}
+
 			const text = page.text
 
 			for (let line = 0; line < text.lineCount; line++) {
-				const source = text.lineInts[line * LINE_INTS + LineInt.SOURCE] ?? -1
-				const at = source * SOURCE_INTS
-				const story = model.stories[page.sourceInts[at + SourceInt.STORY] ?? -1]
-				const key = `${story?.part ?? -1}:${page.sourceInts[at + SourceInt.ITEM] ?? -1}`
+				const key = startKey(model, page, text.lineInts[line * LINE_INTS + LineInt.SOURCE] ?? -1)
 
-				if (story !== undefined && !out.has(key)) out.set(key, { page: page.index, y: text.lineFloats[line * LINE_FLOATS] ?? 0 })
+				if (key !== undefined && !out.has(key)) out.set(key, { page: page.index, y: text.lineFloats[line * LINE_FLOATS] ?? 0 })
 			}
 		}
 
@@ -1011,7 +1044,29 @@ export class DocxEngine implements DocxSessionApi {
 
 		if (target === undefined || part === undefined) return null
 
-		return starts.get(`${target.part}:${paragraphOf(part, target.item)}`) ?? null
+		const key = `${target.part}:${paragraphOf(part, target.item)}`
+		const found = starts.get(key)
+
+		if (found === undefined || !Number.isNaN(found.y)) return found ?? null
+
+		// On an evicted page: its first line there.
+		const page = this.layout?.peek(found.page)
+		const text = page?.text
+		let y = 0
+
+		for (let line = 0; page !== undefined && text !== undefined && line < text.lineCount; line++) {
+			if (startKey(model, page, text.lineInts[line * LINE_INTS + LineInt.SOURCE] ?? -1) !== key) continue
+
+			y = text.lineFloats[line * LINE_FLOATS] ?? 0
+
+			break
+		}
+
+		const located = { page: found.page, y }
+
+		starts.set(key, located)
+
+		return located
 	}
 
 	async locate(anchor: string): Promise<DocxLocation | null> {
@@ -1038,7 +1093,7 @@ export class DocxEngine implements DocxSessionApi {
 	}
 
 	// After the last page: prepares every bookmark and object the pages can ask for, then drops the model,
-	// its XML and the worker's font faces. What remains is the pages (find), the zip directory (images) and
+	// its XML and the worker's font faces. What remains is what find reads of the pages, the zip directory (images) and
 	// those prepared answers. Bookmarks and annotations are ready before the first yield; objects asked for
 	// meanwhile are built on demand into the same cache, so none waits for the rest or is built twice.
 	private async release(): Promise<void> {
@@ -1093,6 +1148,8 @@ export class DocxEngine implements DocxSessionApi {
 			this.fonts = undefined
 		}
 
+		this.findable = this.pages.map(findableOf)
+		this.pages = []
 		this.layout = undefined
 		this.model = undefined
 		this.resolver = undefined
@@ -1109,10 +1166,11 @@ export class DocxEngine implements DocxSessionApi {
 	// retained engine, or a viewer's before its release). Undefined before the layout starts or once closed.
 	pdfSource(): DocxPdfLive | undefined {
 		const model = this.layoutModel ?? this.model
-		const { layout, fonts, resolver, store } = this
+		const { layout, fonts, resolver, store, pkg } = this
 
 		if (
 			this.closed ||
+			pkg === undefined ||
 			model === undefined ||
 			layout === undefined ||
 			fonts === undefined ||
@@ -1129,7 +1187,9 @@ export class DocxEngine implements DocxSessionApi {
 			store,
 			view: this.view,
 			objects: ids => this.objects(ids),
-			media: partName => this.media(partName)
+			// The export reads the pictures as it paints their pages, and may outlive the engine and this layout: the
+			// reader holds only the package and the editor's media store, never the engine or a model.
+			media: mediaReader(pkg, this.layoutModel?.pendingMedia)
 		}
 	}
 
@@ -1177,6 +1237,8 @@ export class DocxEngine implements DocxSessionApi {
 		this.layoutEdits = undefined
 		this.pkg = undefined
 		this.pages = []
+		this.findable = undefined
+		this.finder.clear()
 		this.drawings = undefined
 		this.bookmarks = undefined
 		this.objectCache = undefined
@@ -1186,5 +1248,94 @@ export class DocxEngine implements DocxSessionApi {
 		this.mathSizes.clear()
 		this.objectIds.clear()
 		this.pendingFaces.length = 0
+	}
+}
+
+const NO_FLOATS = new Float32Array(0)
+const NO_INTS = new Int32Array(0)
+const NO_KINDS = new Uint8Array(0)
+
+// The renderer's stand-in for an evicted page: where it goes and its size, nothing to draw (shared empty arrays, never
+// transferred).
+function evictedData(page: PageDisplayList): DocxPageData {
+	return {
+		resident: false,
+		index: page.index,
+		number: page.number,
+		numberText: page.numberText,
+		section: page.section,
+		width: page.width,
+		height: page.height,
+		lineCount: 0,
+		fragmentCount: 0,
+		decorationCount: 0,
+		lineFloats: NO_FLOATS,
+		lineInts: NO_INTS,
+		fragmentFloats: NO_FLOATS,
+		fragmentInts: NO_INTS,
+		decorationFloats: NO_FLOATS,
+		decorationInts: NO_INTS,
+		graphicCount: 0,
+		graphicFloats: NO_FLOATS,
+		graphicInts: NO_INTS,
+		objectCount: 0,
+		objectFloats: NO_FLOATS,
+		objectInts: NO_INTS,
+		objectKinds: NO_KINDS,
+		sourceCount: 0,
+		sourceInts: NO_INTS,
+		sourceTexts: [],
+		linkCount: 0,
+		linkInts: NO_INTS
+	}
+}
+
+// "part:paragraph" of a page's source `source` (the key paragraphStarts records), undefined for none.
+function startKey(model: DocxModel, page: PageDisplayList, source: number): string | undefined {
+	if (source < 0) return undefined
+
+	const at = source * SOURCE_INTS
+	const story = model.stories[page.sourceInts[at + SourceInt.STORY] ?? -1]
+
+	return story === undefined ? undefined : `${story.part}:${page.sourceInts[at + SourceInt.ITEM] ?? -1}`
+}
+
+interface MediaPackage {
+	readonly opc: OpcPackage
+	readonly contentTypes: ContentTypes
+}
+
+// packageMedia as a closure over only what it reads (built outside any scope holding an engine or a model, whose
+// closures would share their context with it).
+function mediaReader(pkg: MediaPackage, pending: DocxModel["pendingMedia"]): (partName: string) => Promise<DocxMedia | null> {
+	return partName => packageMedia(pkg, pending, partName)
+}
+
+// A picture of `pkg` (or a new one the editor's store `pendingMedia` holds, not in the package yet), checked as one the
+// pages may show.
+async function packageMedia(pkg: MediaPackage, pendingMedia: DocxModel["pendingMedia"], partName: string): Promise<DocxMedia | null> {
+	const pending = pkg.opc.entry(partName) !== undefined ? undefined : pendingMedia?.media(partName)
+
+	if (pending !== undefined) {
+		if (!viewable(pending.bytes, MAX_MEDIA_PIXELS)) return null
+
+		return { bytes: pending.bytes.slice(), type: IMAGE_TYPES.has(pending.contentType) ? pending.contentType : "" }
+	}
+
+	const entry = pkg.opc.entry(partName)
+
+	if (entry === undefined || entry.uncompressedSize > MAX_MEDIA_BYTES) return null
+
+	try {
+		const bytes = await pkg.opc.read(partName)
+		const type = (pkg.contentTypes.typeOf(partName) ?? "").toLowerCase()
+
+		if (!viewable(bytes, MAX_MEDIA_PIXELS)) return null
+
+		return { bytes, type: IMAGE_TYPES.has(type) ? type : "" }
+	} catch (error) {
+		if (isDocumentError(error)) return null
+
+		throw error
 	}
 }

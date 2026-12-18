@@ -5,6 +5,7 @@ import { ArrayFunctions } from "./arrays"
 import { BondFunctions } from "./bonds"
 import { ARRAY_RESULTS } from "../../refs/formulaRefs"
 import { installBlankTails } from "./blankTails"
+import { installComplexPrecision } from "./complex"
 import { ConvertFunctions } from "./convert"
 import { CriteriaFunctions } from "./criteria"
 import { DateFunctions } from "./date"
@@ -12,15 +13,16 @@ import { GroupFunctions } from "./groupby"
 import { IndirectFunctions } from "./indirect"
 import { LambdaFunctions } from "./lambda"
 import { LogicalFunctions } from "./logical"
-import { installWildcardMatch, LookupFunctions } from "./lookup"
+import { installTableLookups, installWildcardMatch, LookupFunctions } from "./lookup"
 import { MathFunctions } from "./math"
 import { MatrixFunctions } from "./matrix"
 import { MiscFunctions } from "./misc"
-import { ReferenceFunctions } from "./reference"
+import { installNamedReferenceArguments, installSheetPositions, ReferenceFunctions } from "./reference"
 import { SpillFunctions } from "./spill"
 import { RegexFunctions } from "./regex"
 import { ShapeFunctions } from "./shape"
 import { StatisticalFunctions } from "./statistical"
+import { TableFunctions } from "./table"
 import { Statistics2Functions } from "./statistics2"
 import { TextFunctions } from "./text"
 import { Text2Functions } from "./text2"
@@ -42,6 +44,7 @@ const PLUGINS: readonly FunctionPluginDefinition[] = [
 	GroupFunctions,
 	IndirectFunctions,
 	SpillFunctions,
+	TableFunctions,
 	LogicalFunctions,
 	BondFunctions,
 	Statistics2Functions,
@@ -74,8 +77,13 @@ export function registerSheetFunctions(): void {
 	}
 
 	installExcelArguments()
+	installComplexPrecision()
 	installWildcardMatch()
+	installTableLookups()
 	installBlankTails(ARRAY_RESULTS)
+	// Over the wraps above: a name argument reaches them as the reference it names.
+	installNamedReferenceArguments()
+	installSheetPositions()
 }
 
 // The functions the app adds to the engine (not those it replaces), upper case.

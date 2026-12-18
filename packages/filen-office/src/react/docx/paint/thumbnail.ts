@@ -21,6 +21,9 @@ const BAR_TOP = 0.35
 const BAR_HEIGHT = 0.4
 const TEXT_ALPHA = 0.55
 const BOX_ALPHA = 0.15
+// The tallest a thumbnail gets, in widths: a page far taller than wide (Word allows 0.1 by 22 inches) is drawn
+// smaller in it rather than given a canvas hundreds of widths tall.
+const MAX_ASPECT = 8
 
 // What is painted on: a canvas element (or an offscreen one), as far as the painter uses it.
 export interface ThumbnailContext {
@@ -39,8 +42,8 @@ export interface ThumbnailCanvas {
 
 // Paints `page` in `color` scaled to `width` CSS px wide on `canvas` (sized here, for `dpr` device pixels per px).
 export function paintThumbnail(canvas: ThumbnailCanvas, page: PageDisplayList, width: number, dpr: number, color: string): void {
-	const scale = width / page.width
-	const height = Math.round(page.height * scale)
+	const height = thumbnailHeight(page.width, page.height, width)
+	const scale = Math.min(width / page.width, (width * MAX_ASPECT) / page.height)
 	const pixelWidth = Math.max(1, Math.round(width * dpr))
 	const pixelHeight = Math.max(1, Math.round(height * dpr))
 
@@ -115,5 +118,5 @@ export function paintThumbnail(canvas: ThumbnailCanvas, page: PageDisplayList, w
 
 // The height of a thumbnail `width` px wide of a page `pageWidth` by `pageHeight`.
 export function thumbnailHeight(pageWidth: number, pageHeight: number, width: number): number {
-	return Math.round((pageHeight * width) / pageWidth)
+	return Math.round(Math.min((pageHeight * width) / pageWidth, width * MAX_ASPECT))
 }

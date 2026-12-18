@@ -1,6 +1,7 @@
 import { dateSerial, serialDate, type DateParts } from "../../numfmt/date"
-import { formatValue } from "../../numfmt/format"
-import { SHEET_MAX_COLS, SHEET_MAX_ROWS } from "../../protocol"
+import { formatValue, numFmt } from "../../numfmt/format"
+import { SectionKind, Tok } from "../../numfmt/parse"
+import { SHEET_MAX_CELL_TEXT, SHEET_MAX_COLS, SHEET_MAX_ROWS } from "../../protocol"
 import { wildcardMatcher, type WildcardMatcher } from "../../find/match"
 import { columnName } from "../../refs/cellRef"
 import type { FormulaHost, FormulaPosition } from "./evaluate"
@@ -27,6 +28,16 @@ import {
 	type FormulaValue,
 	type Scalar
 } from "./values"
+
+// x^y as Excel calculates it, for POWER and the ^ operator: 0^0 is #NUM!, 0 to a negative power #DIV/0!, a result past
+// a double (or none, a negative number to a fraction) #NUM!.
+export function power(x: number, y: number): number | FormulaError {
+	if (x === 0 && y <= 0) return y === 0 ? FormulaError.NUM : FormulaError.DIV0
+
+	const result = x ** y
+
+	return Number.isFinite(result) ? result : FormulaError.NUM
+}
 
 // The worksheet functions a rule's formula may call, as Excel's function reference (support.microsoft.com) defines
 // them: the logical, information, text, math, lookup and date functions conditional formats and validations use.
@@ -579,7 +590,12 @@ function textFn(apply: (text: string) => Scalar): Fn {
 	return unaryFn(value => {
 		const text = toText(value)
 
-		return text instanceof FormulaError ? text : apply(text)
+		if (text instanceof FormulaError) return text
+
+		const result = apply(text)
+
+		// Excel's text cap (UPPER of "ß" is longer than the text).
+		return typeof result === "string" && result.length > SHEET_MAX_CELL_TEXT ? FormulaError.VALUE : result
 	})
 }
 
@@ -936,6 +952,7 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 				const part = textArg(context, args, k)
 
 				if (part instanceof FormulaError) return part
+				if (text.length + part.length > SHEET_MAX_CELL_TEXT) return FormulaError.VALUE
 
 				text += part
 			}
@@ -953,6 +970,7 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 					const part = toText(value)
 
 					if (part instanceof FormulaError) return part
+					if (text.length + part.length > SHEET_MAX_CELL_TEXT) return FormulaError.VALUE
 
 					text += part
 				}
@@ -976,7 +994,23 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 			if (to instanceof FormulaError) return to
 			if (which instanceof FormulaError) return which
 			if (from === "") return text
-			if (which === 0) return text.split(from).join(to)
+			if (which === 0) {
+				// The result's length counted before it is built: past the cap #VALUE!, never a huge string.
+				if (to.length > from.length) {
+					const grows = to.length - from.length
+					let length = text.length
+
+					for (let at = text.indexOf(from); at >= 0; at = text.indexOf(from, at + from.length)) {
+						length += grows
+
+						if (length > SHEET_MAX_CELL_TEXT) return FormulaError.VALUE
+					}
+				}
+
+				const replaced = text.split(from).join(to)
+
+				return replaced.length > SHEET_MAX_CELL_TEXT ? FormulaError.VALUE : replaced
+			}
 			if (which < 1) return FormulaError.VALUE
 
 			let at = -1
@@ -986,6 +1020,8 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 
 				if (at < 0) return text
 			}
+
+			if (text.length - from.length + to.length > SHEET_MAX_CELL_TEXT) return FormulaError.VALUE
 
 			return text.slice(0, at) + to + text.slice(at + from.length)
 		}
@@ -1000,7 +1036,7 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 
 			if (text instanceof FormulaError) return text
 			if (count instanceof FormulaError) return count
-			if (count < 0 || text.length * Math.trunc(count) > 32_767) return FormulaError.VALUE
+			if (count < 0 || text.length * Math.trunc(count) > SHEET_MAX_CELL_TEXT) return FormulaError.VALUE
 
 			return text.repeat(Math.trunc(count))
 		}
@@ -1018,8 +1054,21 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 			if (code instanceof FormulaError) return code
 
 			const number = typeof value === "number" ? value : typeof value === "string" ? textNumber(value) : null
+			const shown = number ?? (value === null ? 0 : (toText(value) as string))
+			const format = numFmt(code)
 
-			return formatValue(number ?? (value === null ? 0 : (toText(value) as string)), code, { date1904: context.host.date1904 }).text
+			// Each "@" of the text section repeats the text: past the cap #VALUE! before the text is built.
+			if (typeof shown === "string" && (format.text?.kind === SectionKind.TEXT || format.text?.kind === SectionKind.LITERAL)) {
+				let length = 0
+
+				for (const token of format.text.tokens) {
+					if (token.kind === Tok.TEXT && (length += shown.length) > SHEET_MAX_CELL_TEXT) return FormulaError.VALUE
+				}
+			}
+
+			const text = formatValue(shown, format, { date1904: context.host.date1904 }).text
+
+			return text.length > SHEET_MAX_CELL_TEXT ? FormulaError.VALUE : text
 		}
 	],
 	["CHAR", numberFn(value => (value >= 1 && value <= 255 ? String.fromCharCode(Math.trunc(value)) : FormulaError.VALUE))],
@@ -1213,9 +1262,7 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 			if (x instanceof FormulaError) return x
 			if (y instanceof FormulaError) return y
 
-			const result = x ** y
-
-			return Number.isFinite(result) ? result : FormulaError.NUM
+			return power(x, y)
 		}
 	],
 	...(["ROUND", "ROUNDDOWN", "ROUNDUP"] as const).map((name): [string, Fn] => [
@@ -1509,6 +1556,34 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 		}
 	],
 	[
+		// A spill range reference (A1#, stored as _xlfn.ANCHORARRAY(A1)): the cells the dynamic array at the cell spills
+		// over now; #REF! where the cell holds none, the array's error where it gives one (#SPILL!), as the workbook's
+		// engine reads it (formula/functions/spill.ts).
+		"ANCHORARRAY",
+		(context, args) => {
+			arity(args, 1, 1)
+
+			const value = arg(context, args, 0)
+
+			if (value instanceof FormulaError) return value
+			if (!isRef(value) || value.startRow !== value.endRow || value.startCol !== value.endCol) return FormulaError.REF
+
+			const { sheet, startRow, startCol } = value
+			const size = context.host.spill(sheet, startRow, startCol)
+
+			if (size === null || size.rows < 1 || size.cols < 1) return FormulaError.REF
+
+			const anchor = context.host.value(sheet, startRow, startCol)
+
+			if (anchor instanceof FormulaError) return anchor
+
+			const endRow = Math.min(SHEET_MAX_ROWS - 1, startRow + size.rows - 1)
+			const endCol = Math.min(SHEET_MAX_COLS - 1, startCol + size.cols - 1)
+
+			return { kind: "ref", sheet, startRow, startCol, endRow, endCol }
+		}
+	],
+	[
 		"INDIRECT",
 		(context, args) => {
 			arity(args, 1, 2)
@@ -1564,8 +1639,17 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 			const address = `${colAbs ? "$" : ""}${columnName(c - 1)}${rowAbs ? "$" : ""}${String(r)}`
 
 			if (sheet === null) return address
+			if (/^[A-Za-z_][\w.]*$/u.test(sheet))
+				return sheet.length + 1 + address.length > SHEET_MAX_CELL_TEXT ? FormulaError.VALUE : `${sheet}!${address}`
 
-			return `${/^[A-Za-z_][\w.]*$/u.test(sheet) ? sheet : `'${sheet.replace(/'/gu, "''")}'`}!${address}`
+			// Quoted, each apostrophe doubled: the length is counted before the text is built.
+			let quotes = 0
+
+			for (let at = sheet.indexOf("'"); at !== -1; at = sheet.indexOf("'", at + 1)) quotes++
+
+			if (sheet.length + quotes + 3 + address.length > SHEET_MAX_CELL_TEXT) return FormulaError.VALUE
+
+			return `'${quotes === 0 ? sheet : sheet.replace(/'/gu, "''")}'!${address}`
 		}
 	],
 	// --- Dates and times ---

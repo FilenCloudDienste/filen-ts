@@ -26,7 +26,8 @@ import {
 	TabStops,
 	TextLayout,
 	kinsokuLists,
-	Kinsoku,
+	kinsokuOf,
+	type Kinsoku,
 	type ParagraphGeometry,
 	type TabStop,
 	type TextStyle
@@ -66,7 +67,7 @@ export interface LayoutOptions {
 	readonly shrinkOnLayout?: boolean
 }
 
-// Text runs one body may hold (plan §1.12): larger bodies are refused before any layout.
+// Text runs one body may hold: larger bodies are refused before any layout.
 export const MAX_BODY_RUNS = 100_000
 
 export interface BodyLayout {
@@ -139,7 +140,6 @@ const ESCAPEMENT_SIZE = 0.58
 // a:pPr@defTabSz default: one inch.
 const DEFAULT_TAB = 96
 const BLACK = rgba("000000")
-const AUTO_KINSOKU = new Map<string, Kinsoku | null>()
 
 // What one run looks like, resolved: the interned TextStyle plus the page table entries it draws with.
 interface RunLook {
@@ -531,18 +531,12 @@ export function fontRequests(body: ResolvedBody): FontRequest[] {
 	return [...out.values()]
 }
 
-function kinsokuFor(lang: string | undefined): Kinsoku | null {
-	const key = lang ?? ""
-	let kinsoku = AUTO_KINSOKU.get(key)
+// The compiled lists a run's language breaks with. Cached per shared list object (kinsokuOf), never per language tag:
+// the tag comes from the file, so a per-tag cache would grow with every distinct rPr@lang a document carries.
+export function kinsokuFor(lang: string | undefined): Kinsoku | null {
+	const lists = kinsokuLists(lang, false)
 
-	if (kinsoku === undefined) {
-		const lists = kinsokuLists(lang, false)
-
-		kinsoku = lists === null ? null : new Kinsoku(lists.noStart, lists.noEnd)
-		AUTO_KINSOKU.set(key, kinsoku)
-	}
-
-	return kinsoku
+	return lists === null ? null : kinsokuOf(lists)
 }
 
 // The first run's properties: the colour and font of the bullet, the first guess of the size spacing is taken from.

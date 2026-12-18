@@ -1,7 +1,6 @@
 import { useId, useState, type SubmitEvent } from "react"
 import { useTranslation } from "react-i18next"
 import {
-	DOCX_NOTE_NUMBER_FORMATS,
 	FIELD_CATALOGUE,
 	datePictures,
 	linkTargetRefusal,
@@ -16,11 +15,14 @@ import {
 	type DocxNoteRestart
 } from "@filen/office/core/docx/edit"
 import {
-	DOCX_NOTE_POSITIONS,
 	currentNoteOptions,
 	docxBookmarks,
 	docxOutline,
 	formatDatePicture,
+	noteNumberFormatsOf,
+	notePositionsOf,
+	noteRestartsOf,
+	noteSectionScopeOf,
 	type PagedEditor
 } from "@filen/office/core/docx/paged"
 import { cn } from "@filen/shared"
@@ -915,7 +917,13 @@ function NoteOptionsDialog({ editor, snapshot, enabled, run, close }: DialogProp
 	const { t } = useTranslation("preview")
 	// The kind of note being edited, else footnotes (as Word's dialog opens).
 	const [values, setValues] = useState(() => noteValues(editor, snapshot?.context.story.note?.kind ?? "footnote"))
-	const [scope, setScope] = useState("section")
+	// Only what the document's format holds: a document saved back as an OpenDocument text has fewer positions,
+	// formats and restarts, and numbers notes document-wide.
+	const sectionScope = noteSectionScopeOf(editor)
+	const positions = notePositionsOf(editor, values.kind)
+	const formats = noteNumberFormatsOf(editor)
+	const restarts = noteRestartsOf(editor, values.kind)
+	const [scope, setScope] = useState(sectionScope ? "section" : "document")
 	const set = (patch: Partial<NoteValues>): void => {
 		setValues(previous => ({ ...previous, ...patch }))
 	}
@@ -928,7 +936,12 @@ function NoteOptionsDialog({ editor, snapshot, enabled, run, close }: DialogProp
 		restart: values.restart,
 		...(values.format === "" ? {} : { format: values.format })
 	}
-	const valid = enabled("note.options") && parseDocxEditorCommand(command) !== undefined
+	const valid =
+		enabled("note.options") &&
+		positions.some(position => position === values.position) &&
+		(values.format === "" || formats.some(format => format === values.format)) &&
+		restarts.some(restart => restart === values.restart) &&
+		parseDocxEditorCommand(command) !== undefined
 
 	return (
 		<FormDialog
@@ -966,7 +979,7 @@ function NoteOptionsDialog({ editor, snapshot, enabled, run, close }: DialogProp
 			<DocxChoiceField
 				label={t("previewDocxNoteLocation")}
 				value={values.position}
-				items={DOCX_NOTE_POSITIONS[values.kind].map(position => ({ value: position, label: t(POSITION_LABELS[position]) }))}
+				items={positions.map(position => ({ value: position, label: t(POSITION_LABELS[position]) }))}
 				onChange={position => {
 					set({ position })
 				}}
@@ -974,7 +987,7 @@ function NoteOptionsDialog({ editor, snapshot, enabled, run, close }: DialogProp
 			<DocxChoiceField
 				label={t("previewDocxNoteFormat")}
 				value={values.format}
-				items={DOCX_NOTE_NUMBER_FORMATS.map(format => ({ value: format, label: FORMAT_SAMPLES[format] }))}
+				items={formats.map(format => ({ value: format, label: FORMAT_SAMPLES[format] }))}
 				onChange={format => {
 					set({ format })
 				}}
@@ -992,10 +1005,7 @@ function NoteOptionsDialog({ editor, snapshot, enabled, run, close }: DialogProp
 				<DocxChoiceField
 					label={t("previewDocxNoteRestart")}
 					value={values.restart}
-					items={(values.kind === "footnote"
-						? (["continuous", "eachSect", "eachPage"] as const)
-						: (["continuous", "eachSect"] as const)
-					).map(restart => ({ value: restart, label: t(RESTART_LABELS[restart]) }))}
+					items={restarts.map(restart => ({ value: restart, label: t(RESTART_LABELS[restart]) }))}
 					onChange={restart => {
 						set({ restart })
 					}}
@@ -1005,7 +1015,7 @@ function NoteOptionsDialog({ editor, snapshot, enabled, run, close }: DialogProp
 				label={t("previewDocxApplyTo")}
 				value={scope}
 				items={[
-					{ value: "section", label: t("previewDocxApplySection") },
+					...(sectionScope ? [{ value: "section", label: t("previewDocxApplySection") }] : []),
 					{ value: "document", label: t("previewDocxApplyDocument") }
 				]}
 				onChange={setScope}

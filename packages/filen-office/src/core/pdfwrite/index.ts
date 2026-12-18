@@ -3,13 +3,17 @@ export { hash2B, preparePassword, standardSecurity, type RandomBytes, type Secur
 export { nativeZlibDeflate, type PdfDeflate } from "./deflate"
 export { PdfWriteError, type PdfWriteErrorReason } from "./errors"
 export {
+	DEFAULT_IMAGE_RESOLUTION,
 	DEFAULT_MAX_IMAGE_PIXELS,
 	platformImageDecoder,
 	type PdfBlobLike,
 	type PdfDecodedImage,
 	type PdfImageData,
 	type PdfImageDecoder,
-	type PdfImageFormat
+	type PdfImageFormat,
+	type PdfImageSize,
+	type PdfImageTarget,
+	type PdfReencodedJpeg
 } from "./images"
 export { PdfName, PdfRaw, PdfRef, PdfString, pdfHex, pdfName, pdfRaw, textStringBytes, type PdfDict, type PdfValue } from "./objects"
 export {
@@ -30,6 +34,7 @@ export {
 	type PdfDestinationTarget,
 	type PdfDocumentProperties,
 	type PdfImageSource,
+	type PlacedSize,
 	type PdfObjectSink,
 	type PdfOutput,
 	type PdfStreamData,

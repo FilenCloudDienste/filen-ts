@@ -317,8 +317,10 @@ function inset(value: number | undefined): number | undefined {
 }
 
 // a:bodyPr (CT_TextBodyProperties, §21.1.2.1.1) from the model's attributes as written; the source's unmodeled
-// attributes and children (prstTxWarp, scene3d, sp3d, flatTx, extLst) stay in place.
-export function bodyPrXml(context: EmitContext, props: Partial<TextBodyProps>, source: number): readonly EmitPiece[] {
+// attributes and children (prstTxWarp, scene3d, sp3d, flatTx, extLst) stay in place, except on a placeholder Reset
+// Slide put back to its layout's formatting (`reset`, model.ts formatReset), which drops all but the fit and extLst.
+export function bodyPrXml(context: EmitContext, props: Partial<TextBodyProps>, source: number, reset = false): readonly EmitPiece[] {
+	const kept = reset ? () => "" : () => "keep"
 	const insets = props.insets
 	const out = new Pieces().text(
 		`<a:bodyPr${attr("rot", props.rotation === undefined ? undefined : props.rotation * 60000)}${attr("vert", props.vertical)}` +
@@ -326,7 +328,7 @@ export function bodyPrXml(context: EmitContext, props: Partial<TextBodyProps>, s
 			`${attr("lIns", inset(insets?.left))}${attr("tIns", inset(insets?.top))}${attr("rIns", inset(insets?.right))}${attr("bIns", inset(insets?.bottom))}` +
 			`${attr("numCol", props.columns)}${attr("spcCol", props.columnSpacing === undefined ? undefined : props.columnSpacing * EMU_PER_PX)}` +
 			`${attr("anchor", props.anchor)}${attr("anchorCtr", props.anchorCenter)}${attr("upright", props.upright)}` +
-			unmodeledAttributes(context, source, BODY_ATTRIBUTES) +
+			(reset ? "" : unmodeledAttributes(context, source, BODY_ATTRIBUTES)) +
 			">"
 	)
 	const autofit =
@@ -343,10 +345,10 @@ export function bodyPrXml(context: EmitContext, props: Partial<TextBodyProps>, s
 		context,
 		source,
 		[
-			{ match: (local, g) => g === G.A && local === "prstTxWarp", write: () => "keep" },
+			{ match: (local, g) => g === G.A && local === "prstTxWarp", write: kept },
 			{ match: (local, g) => g === G.A && AUTOFIT.has(local), write: () => autofit },
-			{ match: (local, g) => g === G.A && local === "scene3d", write: () => "keep" },
-			{ match: (local, g) => g === G.A && (local === "sp3d" || local === "flatTx"), write: () => "keep" },
+			{ match: (local, g) => g === G.A && local === "scene3d", write: kept },
+			{ match: (local, g) => g === G.A && (local === "sp3d" || local === "flatTx"), write: kept },
 			{ match: (local, g) => g === G.A && local === "extLst", write: () => "keep" }
 		],
 		out
@@ -672,8 +674,10 @@ export function textBodyXml(
 	const lstStyleNode = r === undefined || source < 0 ? -1 : r.child(source, G.A, "lstStyle")
 	let failure: Refused | undefined
 
-	if (bodyPrNode >= 0 && pristine !== undefined && same(bodyProps, pristine.bodyPr)) out.hole(bodyPrNode)
-	else out.append(bodyPrXml(context, bodyProps, bodyPrNode))
+	const reset = shape.formatReset === true
+
+	if (bodyPrNode >= 0 && !reset && pristine !== undefined && same(bodyProps, pristine.bodyPr)) out.hole(bodyPrNode)
+	else out.append(bodyPrXml(context, bodyProps, bodyPrNode, reset))
 
 	if (lstStyleNode >= 0 && pristine !== undefined && same(body.lstStyle, pristine.lstStyle)) {
 		out.hole(lstStyleNode)

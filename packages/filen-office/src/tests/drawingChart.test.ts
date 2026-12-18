@@ -355,6 +355,22 @@ describe("bar charts", () => {
 		expect(filledWith(list, rgba("A5A5A5")).length).toBeGreaterThan(0)
 	})
 
+	it("decodes the _xHHHH_ escapes of cached text", () => {
+		// "_x005F_x0041_" is the literal text "_x0041_"; "_x0042_" is "B".
+		const cached = (text: string) =>
+			`<c:tx><c:strRef><c:f>S!A1</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>${text}</c:v></c:pt></c:strCache></c:strRef></c:tx>`
+		const axes = AXES.replace(
+			'<c:axPos val="l"/>',
+			`<c:axPos val="l"/><c:title>${cached("_x005F_x0041_ axis")}<c:overlay val="0"/></c:title>`
+		)
+		const plotArea = `<c:barChart><c:barDir val="col"/><c:grouping val="clustered"/>${series(0, "_x005F_x0041_ series", [1, 2, 3], ["_x005F_x0041_", "_x0042_", "C"])}<c:axId val="1"/><c:axId val="2"/></c:barChart>${axes}`
+		const extra = `<c:title>${cached("_x005F_x0041_ title")}<c:overlay val="0"/></c:title><c:legend><c:legendPos val="b"/></c:legend>`
+		const all = texts(convert(plotArea, extra).list)
+
+		expect(all).toEqual(expect.arrayContaining(["_x0041_ title", "_x0041_ axis", "_x0041_ series", "_x0041_", "B", "C"]))
+		expect(all.some(text => text.includes("_x005F_"))).toBe(false)
+	})
+
 	it("adds data labels, legend and title", () => {
 		const plotArea = `<c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/>${series(0, "One", [1, 2, 3], CATS)}<c:dLbls><c:showVal val="1"/></c:dLbls><c:axId val="1"/><c:axId val="2"/></c:barChart>${AXES}`
 		const title =

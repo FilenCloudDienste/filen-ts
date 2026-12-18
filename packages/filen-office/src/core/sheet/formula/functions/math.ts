@@ -1,5 +1,6 @@
-import { FunctionArgumentType, type ImplementedFunctions } from "hyperformula"
-import { divError, numError, SheetFunctionPlugin, type PluginCall, type PluginState } from "./plugin"
+import { FunctionArgumentType, type CellError, type ImplementedFunctions } from "hyperformula"
+import { calcWorkbook } from "./indirect"
+import { divError, numError, rawNumber, SheetFunctionPlugin, type PluginCall, type PluginState } from "./plugin"
 
 // The rounding functions as Excel calculates them, where the engine's own differ: INT, MOD, ROUND, ROUNDUP,
 // ROUNDDOWN, TRUNC, ISEVEN, ISODD and the CEILING and FLOOR family. Each case is the function's page on
@@ -21,6 +22,8 @@ import { divError, numError, SheetFunctionPlugin, type PluginCall, type PluginSt
 //   FLOOR's is #DIV/0!.
 // - CEILING.MATH and FLOOR.MATH take any mode but 0 to reverse the direction for negative numbers:
 //   CEILING.MATH(-5.5,2,-1) is -6 (the engine reversed only for 1).
+// - POWER and the ^ operator: 0 to the power 0 is #NUM! and 0 to a negative power #DIV/0! ("POWER function"; the
+//   engine gave 1 and #NUM!). A workbook from an .ods file keeps the engine's, as LibreOffice gives 0^0 as 1.
 // MROUND, EVEN and ODD stay the engine's: MROUND rounds the binary quotient to the nearest whole number, so a
 // multiple is kept, and its page has MROUND(6.05,0.1) as 6 (6.05 is just below it), as LibreOffice gives it.
 
@@ -78,7 +81,25 @@ function toMultiple(x: number, significance: number, up: boolean): number {
 	return multiple === 0 ? 0 : multiple
 }
 
+// base^exponent as Excel calculates it (above). Past a double, the engine makes the result #NUM!.
+function excelPower(base: number, exponent: number): number | CellError {
+	if (base === 0 && exponent <= 0 && !calcWorkbook()) return exponent === 0 ? numError() : divError()
+
+	return Math.pow(base, exponent)
+}
+
+type ExtendedNumber = Parameters<SheetFunctionPlugin["arithmeticHelper"]["pow"]>[0]
+// The engine's ^ (Interpreter.powerOp reads its helper's pow at each call), given an error as a result too.
+type PowerHelper = { pow: (left: ExtendedNumber, right: ExtendedNumber) => number | CellError }
+
 export class MathFunctions extends SheetFunctionPlugin {
+	constructor(...args: ConstructorParameters<typeof SheetFunctionPlugin>) {
+		super(...args)
+
+		// The helper is the engine's own, one per engine: its ^ as POWER.
+		;(this.arithmeticHelper as unknown as PowerHelper).pow = (left, right) => excelPower(rawNumber(left) ?? 0, rawNumber(right) ?? 0)
+	}
+
 	static override implementedFunctions: ImplementedFunctions = {
 		INT: { method: "int", parameters: [NUMBER] },
 		MOD: { method: "mod", parameters: [NUMBER, NUMBER] },
@@ -96,7 +117,12 @@ export class MathFunctions extends SheetFunctionPlugin {
 		"CEILING.PRECISE": { method: "ceilingPrecise", parameters: [NUMBER, SIGNIFICANCE] },
 		// ISO.CEILING is CEILING.PRECISE (the same arguments).
 		"ISO.CEILING": { method: "ceilingPrecise", parameters: [NUMBER, SIGNIFICANCE] },
-		"FLOOR.PRECISE": { method: "floorPrecise", parameters: [NUMBER, SIGNIFICANCE] }
+		"FLOOR.PRECISE": { method: "floorPrecise", parameters: [NUMBER, SIGNIFICANCE] },
+		POWER: { method: "power", parameters: [NUMBER, NUMBER] }
+	}
+
+	power(ast: PluginCall, state: PluginState): unknown {
+		return this.runFunction(ast.args, state, this.metadata("POWER"), excelPower)
 	}
 
 	int(ast: PluginCall, state: PluginState): unknown {

@@ -11,11 +11,15 @@ import {
 	type PdfDecodedImage,
 	type PdfImageData,
 	type PdfImageDecoder,
+	type PdfImageFormat,
+	type PdfImageSize,
+	type PdfImageTarget,
 	type PdfObjectSink,
 	type PdfRef,
 	type PdfTextFont,
 	type PdfTextRun
 } from "../core/pdfwrite"
+import { reducedSize } from "../core/pdfwrite/images"
 
 // Test fixtures for the PDF writer: a whole-font TrueType stand-in for the font module (pdf.js's bundled
 // Liberation Sans, SIL OFL, embedded whole as CIDFontType2 with ToUnicode), tiny PNG/JPEG images and a PNG
@@ -184,6 +188,8 @@ export interface PngOptions {
 	readonly interlaced?: boolean
 	// Split the zlib stream over IDAT chunks this long.
 	readonly idatSize?: number
+	// An eXIf chunk with this orientation (big-endian TIFF, one IFD entry).
+	readonly orientation?: number
 }
 
 // A PNG with filter type 0 on every row (interlaced files are only flagged: tests use them for routing).
@@ -213,6 +219,42 @@ export function encodePng(options: PngOptions): Uint8Array {
 
 	if (options.palette !== undefined) parts.push(chunk("PLTE", Uint8Array.from(options.palette)))
 	if (options.transparency !== undefined) parts.push(chunk("tRNS", Uint8Array.from(options.transparency)))
+	if (options.orientation !== undefined) {
+		// MM, 42, IFD at 8; one entry: tag 0x0112, SHORT, count 1, the value; no next IFD.
+		parts.push(
+			chunk(
+				"eXIf",
+				Uint8Array.from([
+					0x4d,
+					0x4d,
+					0,
+					42,
+					0,
+					0,
+					0,
+					8,
+					0,
+					1,
+					0x01,
+					0x12,
+					0,
+					3,
+					0,
+					0,
+					0,
+					1,
+					0,
+					options.orientation,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0
+				])
+			)
+		)
+	}
 
 	for (let offset = 0; offset < zlib.length; offset += idatSize) parts.push(chunk("IDAT", zlib.subarray(offset, offset + idatSize)))
 
@@ -294,6 +336,50 @@ export const JPEG_32x24 = Uint8Array.from(
 		"base64"
 	)
 )
+
+// The test decoder, scaled down to the target by nearest neighbour as a platform would resample.
+export class ScalingDecoder implements PdfImageDecoder {
+	readonly targets: (PdfImageTarget | undefined)[] = []
+	readonly uprights: (PdfImageSize | undefined)[] = []
+	readonly reencoded: PdfImageTarget[] = []
+	private readonly inner = new TestDecoder()
+
+	async decode(
+		data: PdfImageData,
+		format: PdfImageFormat,
+		maxPixels: number,
+		target?: PdfImageTarget,
+		upright?: PdfImageSize
+	): Promise<PdfDecodedImage> {
+		this.targets.push(target)
+		this.uprights.push(upright)
+
+		const full = await this.inner.decode(data, format, maxPixels)
+		const size = target === undefined ? undefined : reducedSize(full.width, full.height, target)
+
+		if (size === undefined) return full
+
+		const rgba = new Uint8Array(size.width * size.height * 4)
+
+		for (let y = 0; y < size.height; y++) {
+			for (let x = 0; x < size.width; x++) {
+				const from = (Math.floor((y * full.height) / size.height) * full.width + Math.floor((x * full.width) / size.width)) * 4
+
+				rgba.set(full.rgba.subarray(from, from + 4), (y * size.width + x) * 4)
+			}
+		}
+
+		return { width: size.width, height: size.height, rgba, reduced: true }
+	}
+
+	async reencodeJpeg(_data: PdfImageData, target: PdfImageTarget): Promise<{ width: number; height: number; bytes: Uint8Array }> {
+		this.reencoded.push(target)
+
+		const size = reducedSize(32, 24, target) ?? { width: 32, height: 24 }
+
+		return { ...size, bytes: JPEG_32x24 }
+	}
+}
 
 export function naturalWidth(runs: readonly PdfTextRun[], size: number): number {
 	let width = 0

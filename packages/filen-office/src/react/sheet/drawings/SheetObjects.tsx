@@ -16,8 +16,8 @@ import type { DrawingRender } from "../../../core/xlsx/drawings/render"
 import type { DocxMedia } from "../../../dom/docx/protocol"
 import { rasterOpaque, rasterSize } from "../../../core/docx/objects/images"
 import { DocxMediaCache } from "../../docx/media"
+import { installedRunFonts } from "../../../core/drawingml/paintShared"
 import { drawingImages, imageMime, inlineImageUrls, paintDrawing } from "../../docx/paint/drawing"
-import { textMeasurer } from "../../docx/paint/objects"
 import type { SheetGridModel } from "../model"
 import type { SheetGridHandle } from "../SheetGrid"
 import { settled } from "../settled"
@@ -202,6 +202,10 @@ export function SheetObjects(props: SheetObjectsProps) {
 	const [svgOnly, setSvgOnly] = useState<ReadonlySet<string>>(() => new Set())
 	// A report of what a drawing is lands in a frame of its own (one for any number of reports).
 	const placeSoon = useRef<number | null>(null)
+	// The styles place() last wrote on each object's pane and element (by element: a remounted one starts hidden).
+	const written = useRef(new WeakMap<HTMLElement, PlacedStyles>())
+	// place() as the frames call it, for a placing that cannot wait for the next frame.
+	const placeNow = useRef<(() => void) | null>(null)
 
 	useEffect(() => {
 		latest.current = props
@@ -269,18 +273,23 @@ export function SheetObjects(props: SheetObjectsProps) {
 
 			stampsRef.current = stamps
 
+			const selectedKey = latest.current.selected
+
 			for (const object of list) {
 				const element = elements.current.get(object.key)
 				const pane = element?.parentElement
 
 				if (element === undefined || pane === null || pane === undefined) continue
 
+				const styles = placedStyles(written.current, element)
+
 				if (view === null || axes === null || layout === null) {
-					pane.style.visibility = "hidden"
+					hideObject(pane, styles)
 					continue
 				}
 
-				const box = draft.current?.key === object.key ? draft.current.box : anchorBox(object.anchor, axes)
+				const dragged = draft.current !== null && draft.current.key === object.key ? draft.current : null
+				const box = dragged === null ? anchorBox(object.anchor, axes) : dragged.box
 				const at = placeOnScreen(view, box)
 				// Laid out, then mirrored for a right-to-left sheet (the drawing itself is not).
 				const mirrored = layout.rightToLeft
@@ -289,15 +298,25 @@ export function SheetObjects(props: SheetObjectsProps) {
 				const width = Math.max(0, at.box.width)
 				const height = Math.max(0, at.box.height)
 
-				// The pane clips the object (its frame and handles too) below the headers and beside frozen panes.
-				pane.style.visibility = "visible"
-				pane.style.transform = `translate(${String(clipX)}px, ${String(at.clip.y)}px)`
-				pane.style.width = `${String(at.clip.width)}px`
-				pane.style.height = `${String(at.clip.height)}px`
-				element.style.transform = `translate(${String(x - clipX)}px, ${String(at.box.y - at.clip.y)}px)`
-				// A line has no height (or width): it still takes a pixel, so it draws and can be pressed.
-				element.style.width = `${String(Math.max(1, width))}px`
-				element.style.height = `${String(Math.max(1, height))}px`
+				// Off screen, an object's pane is hidden and left where it was: no style is written for it while it stays
+				// away, so a frame touches only the objects in view (the selected or dragged one is placed wherever it is: it
+				// keeps the keys and its menu's place).
+				if (nearView(view, at.box, 0) || dragged !== null || object.key === selectedKey) {
+					// The pane clips the object (its frame and handles too) below the headers and beside frozen panes.
+					placeObject(
+						pane,
+						element,
+						styles,
+						`translate(${String(clipX)}px, ${String(at.clip.y)}px)`,
+						`${String(at.clip.width)}px`,
+						`${String(at.clip.height)}px`,
+						`translate(${String(x - clipX)}px, ${String(at.box.y - at.clip.y)}px)`,
+						// A line has no height (or width): it still takes a pixel, so it draws and can be pressed.
+						`${String(Math.max(1, width))}px`,
+						`${String(Math.max(1, height))}px`
+					)
+				} else hideObject(pane, styles)
+
 				nextSizes.set(object.stamp, { width: Math.round(width), height: Math.round(height), scale: axes.scale })
 
 				boxes.set(object.key, { x, y: at.box.y, width, height })
@@ -422,8 +441,15 @@ export function SheetObjects(props: SheetObjectsProps) {
 		}
 
 		place()
+		placeNow.current = place
 
-		return gridHandle.onFrame(place)
+		const stop = gridHandle.onFrame(place)
+
+		return () => {
+			stop()
+
+			if (placeNow.current === place) placeNow.current = null
+		}
 	}, [grid, handle, sheet, drawings, ratio])
 
 	// A newly selected object takes the keys (once its element is there: an inserted one comes with the next listing),
@@ -441,6 +467,9 @@ export function SheetObjects(props: SheetObjectsProps) {
 		if (element === undefined) return
 
 		focusPending.current = null
+		// An object selected away from the view (Tab to the next) is placed before it takes the keys: a hidden pane
+		// takes no focus.
+		placeNow.current?.()
 
 		const active = element.ownerDocument.activeElement
 		const root = element.closest(".fo-sheet")
@@ -772,6 +801,86 @@ export function objectInView(
 	return first === undefined ? null : { object: first, onScreen: false }
 }
 
+// What place() last wrote on an object's pane and element: a style is written again only when it changes, so a frame
+// that moves nothing writes nothing (and the platform recalculates no style).
+interface PlacedStyles {
+	shown: boolean
+	paneTransform: string
+	paneWidth: string
+	paneHeight: string
+	transform: string
+	width: string
+	height: string
+}
+
+function placedStyles(written: WeakMap<HTMLElement, PlacedStyles>, element: HTMLElement): PlacedStyles {
+	const known = written.get(element)
+
+	if (known !== undefined) return known
+
+	// A pane is rendered hidden, with nothing placed.
+	const styles: PlacedStyles = { shown: false, paneTransform: "", paneWidth: "", paneHeight: "", transform: "", width: "", height: "" }
+
+	written.set(element, styles)
+
+	return styles
+}
+
+function hideObject(pane: HTMLElement, styles: PlacedStyles): void {
+	if (!styles.shown) return
+
+	pane.style.visibility = "hidden"
+	styles.shown = false
+}
+
+function placeObject(
+	pane: HTMLElement,
+	element: HTMLElement,
+	styles: PlacedStyles,
+	paneTransform: string,
+	paneWidth: string,
+	paneHeight: string,
+	transform: string,
+	width: string,
+	height: string
+): void {
+	if (styles.paneTransform !== paneTransform) {
+		pane.style.transform = paneTransform
+		styles.paneTransform = paneTransform
+	}
+
+	if (styles.paneWidth !== paneWidth) {
+		pane.style.width = paneWidth
+		styles.paneWidth = paneWidth
+	}
+
+	if (styles.paneHeight !== paneHeight) {
+		pane.style.height = paneHeight
+		styles.paneHeight = paneHeight
+	}
+
+	if (styles.transform !== transform) {
+		element.style.transform = transform
+		styles.transform = transform
+	}
+
+	if (styles.width !== width) {
+		element.style.width = width
+		styles.width = width
+	}
+
+	if (styles.height !== height) {
+		element.style.height = height
+		styles.height = height
+	}
+
+	// Shown once placed.
+	if (!styles.shown) {
+		pane.style.visibility = "visible"
+		styles.shown = true
+	}
+}
+
 function covering(outer: SheetBox, inner: SheetBox): boolean {
 	return (
 		outer.x <= inner.x &&
@@ -1076,10 +1185,11 @@ function ObjectDrawing(props: {
 
 				return url
 			})
-			const svg = paintDrawing(rendered.drawing, {
+			// A sheet has no font loading of its own: text draws in the fonts installed by the names it gives, as cells do.
+			const runFonts = installedRunFonts(rendered.drawing.texts)
+			const svg = paintDrawing(runFonts === undefined ? rendered.drawing : { ...rendered.drawing, runFonts }, {
 				document,
 				idPrefix: paintId(),
-				measureText: textMeasurer(document),
 				imageUrl: image => inline.get(image) ?? partUrls.get(image.svgPartName ?? image.partName ?? "")
 			})
 

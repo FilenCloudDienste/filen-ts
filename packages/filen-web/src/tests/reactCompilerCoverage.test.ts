@@ -889,6 +889,7 @@ describe("React Compiler coverage of the PDF viewer", () => {
 	it.each([
 		["../filen-office/src/react/pdf/pageColumn.tsx", "PdfPageColumn"],
 		["../filen-office/src/react/pdf/pageColumn.tsx", "PdfPageView"],
+		["../filen-office/src/react/pdf/pageColumn.tsx", "PdfPageSlot"],
 		["../filen-office/src/react/pdf/usePdfViewer.ts", "usePdfViewer"],
 		["../filen-office/src/react/pdf/usePdfDocument.ts", "usePdfDocument"],
 		["src/features/preview/components/pdfReaderShell.tsx", "PdfReaderShell"],
@@ -935,6 +936,19 @@ describe("React Compiler coverage of the PDF annotation overlays", () => {
 		expect(events.filter(event => event.kind !== "CompileSuccess")).toEqual([])
 		expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === fnName && (event.memoSlots ?? 0) > 0)).toBe(true)
 	})
+
+	it("keeps the page slots across a zoom, a turn and a find step: their memo block depends on none of them", () => {
+		const lines = compiledBodyLines(compileWithCode("../filen-office/src/react/pdf/pageColumn.tsx").code, "PdfPageColumn", [
+			"pageSlots = [];"
+		])
+		const guard = lines[lines.findIndex(line => line.includes("pageSlots = [];")) - 1] ?? ""
+
+		expect(guard).toMatch(/^ {2}if \(\$\[\d+\] !== /)
+
+		for (const changing of ["scale", "rotation", "find", "matches", "reveal"]) {
+			expect(guard.includes(changing), `the slots' guard reads ${changing}`).toBe(false)
+		}
+	})
 })
 
 // The spreadsheet grid draws its cells on canvases outside React, and the shell around it re-renders on every
@@ -965,6 +979,10 @@ describe("React Compiler coverage of the spreadsheet grid and its shell", () => 
 		["../filen-office/src/react/sheet/useSheetGrid.ts", "useSheetGrid"],
 		["src/features/spreadsheet/sheetViewer.tsx", "SheetViewer"],
 		["src/features/spreadsheet/components/sheetBody.tsx", "SheetBody"],
+		["src/features/spreadsheet/hooks/useGridFields.ts", "useGridFields"],
+		["src/features/spreadsheet/toolbar/ribbonRelay.ts", "useRibbonRelay"],
+		["src/features/spreadsheet/tabs/sheetTabs.tsx", "SheetTabs"],
+		["src/features/spreadsheet/components/sheetStatusBar.tsx", "SheetStatusBar"],
 		["src/features/spreadsheet/components/sheetFormulaBar.tsx", "SheetFormulaBar"],
 		["src/features/spreadsheet/components/sheetFormulaBar.tsx", "NameBox"],
 		["src/features/spreadsheet/formulaBar/formulaHelper.tsx", "FormulaHelper"],

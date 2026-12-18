@@ -23,7 +23,7 @@ import {
 import { columnName } from "../../sheet/refs/cellRef"
 import { FilterButton, type SheetFilterItem, type SheetFilterLayout, type SheetFilterValues } from "../../sheet/filter/types"
 import { serialDate, type DateParts } from "../../sheet/numfmt/index"
-import type { SheetId, SheetRange, SheetRefusal, SheetRgb } from "../../sheet/protocol"
+import { SHEET_MAX_ROWS, type SheetId, type SheetRange, type SheetRefusal, type SheetRgb } from "../../sheet/protocol"
 import {
 	defineSheetFeature,
 	type SheetChangeSink,
@@ -31,7 +31,7 @@ import {
 	type SheetHandled,
 	type SheetReadContext
 } from "../../sheet/registry"
-import { SortType, compareSortValues, textSortKey, type SortValue } from "../../sheet/sort/order"
+import { SortType, compareSortValues, fillSortValue, textSortKey, type SortValue, type SortValueScratch } from "../../sheet/sort/order"
 import { visibleRanges, type RowSpan } from "../../sheet/visibleRows"
 import { decodeUtf8, parseXml, XmlEditor } from "../../xml/index"
 import type { SheetStore } from "../model/store"
@@ -268,6 +268,47 @@ export function filterTargets(document: XlsxDocument, model: XlsxSheetModel, tab
 	return out
 }
 
+// Whether the row holds a value or a formula in the columns from `startCol` to `endCol`.
+function rowHasContent(store: SheetStore, row: number, startCol: number, endCol: number): boolean {
+	const block = store.blocks[store.blockOf(row)]
+	const index = block === undefined ? -1 : block.rowIndex(row)
+
+	if (block === undefined || index < 0) return false
+
+	const end = block.rowStarts[index + 1] ?? 0
+
+	for (let k = block.rowStarts[index] ?? 0; k < end; k++) {
+		const col = block.cols[k] ?? 0
+
+		if (col < startCol) continue
+		if (col > endCol) return false
+		if ((block.kinds[k] ?? 0) !== CellKind.EMPTY || (block.formulas?.[k] ?? -1) >= 0) return true
+	}
+
+	return false
+}
+
+// The sheet's own filter with its range grown over the rows typed directly below it, as Excel finds the list again when
+// a filter is applied: each next row that holds something in the range's columns joins, up to the first one that does
+// not or that a table holds. A table's filter keeps its range (the table grows itself).
+function grownTarget(model: XlsxSheetModel, target: FilterTarget, tables: readonly FilterTable[]): FilterTarget {
+	if (target.table !== null) return target
+
+	const store = model.store as SheetStore
+	const { startCol, endCol } = target.range
+	let endRow = target.range.endRow
+
+	while (endRow + 1 < SHEET_MAX_ROWS && rowHasContent(store, endRow + 1, startCol, endCol)) {
+		const row = { startRow: endRow + 1, endRow: endRow + 1, startCol, endCol }
+
+		if (tables.some(table => intersects(table.info.ref, row))) break
+
+		endRow++
+	}
+
+	return endRow === target.range.endRow ? target : { ...target, range: { ...target.range, endRow } }
+}
+
 // The filter whose range holds the cell.
 function targetAt(targets: readonly FilterTarget[], row: number, col: number): FilterTarget | undefined {
 	return targets.find(target => within(target.range, row, col))
@@ -277,31 +318,37 @@ function targetAt(targets: readonly FilterTarget[], row: number, col: number): F
 
 const BLANK_CELL: FilterCell = { type: SortType.BLANK, number: 0, text: "", date: false }
 
-// A cell's value as a filter and a sort read it: its kind (a formula's result when it has one), its number and
-// whether its format is a date's. `text` reads what it shows, only when asked.
-export function readCell(
-	document: XlsxDocument,
-	model: XlsxSheetModel,
-	row: number,
-	col: number,
-	slot: number,
-	withText: boolean
-): FilterCell {
+// A cell's value without its shown text: its kind (a formula's result when it has one), its number and, for text
+// and errors, the value's text. `pending` marks a formula without a shown result (read as blank).
+interface CellValue {
+	type: SortType
+	number: number
+	text: string
+	pending: boolean
+}
+
+const CELL_VALUE: CellValue = { type: SortType.BLANK, number: 0, text: "", pending: false }
+
+// Fills CELL_VALUE with the cell at `slot` (not negative).
+function readValue(document: XlsxDocument, model: XlsxSheetModel, row: number, col: number, slot: number): CellValue {
 	const store = model.store as SheetStore
-
-	if (slot < 0) return BLANK_CELL
-
+	const out = CELL_VALUE
 	let kind = store.kind(slot)
 	let value = store.value(slot)
-	let type: SortType
-	let number = 0
-	let text: string | null = null
+
+	out.number = 0
+	out.text = ""
+	out.pending = false
 
 	if (kind === CellKind.EMPTY && store.formula(slot) >= 0) {
 		const shown = document.shownResults.get(model.id)?.get(cellKeyOf(row, col))
 
-		if (shown === undefined || shown.value === null)
-			return withText ? { ...BLANK_CELL, text: document.cellView(model.id, row, col).text } : BLANK_CELL
+		if (shown === undefined || shown.value === null) {
+			out.type = SortType.BLANK
+			out.pending = true
+
+			return out
+		}
 
 		if (typeof shown.value === "number") {
 			kind = CellKind.NUMBER
@@ -310,40 +357,66 @@ export function readCell(
 			kind = CellKind.BOOLEAN
 			value = shown.value ? 1 : 0
 		} else {
-			type = shown.error ? SortType.ERROR : SortType.TEXT
-			text = shown.value
+			out.type = shown.error ? SortType.ERROR : SortType.TEXT
+			out.text = shown.value
 
-			return { type, number: 0, text: withText ? document.cellView(model.id, row, col).text : text, date: false }
+			return out
 		}
 	}
 
 	switch (kind) {
 		case CellKind.EMPTY:
-			return BLANK_CELL
+			out.type = SortType.BLANK
+			break
 		case CellKind.NUMBER:
-			type = SortType.NUMBER
-			number = value
+			out.type = SortType.NUMBER
+			out.number = value
 			break
 		case CellKind.DATE:
-			type = SortType.NUMBER
-			number = isoSerial(store.strings.text(value), document.date1904)
+			out.type = SortType.NUMBER
+			out.number = isoSerial(store.strings.text(value), document.date1904)
 			break
 		case CellKind.BOOLEAN:
-			type = SortType.BOOLEAN
-			number = value
+			out.type = SortType.BOOLEAN
+			out.number = value
 			break
 		case CellKind.ERROR:
-			type = SortType.ERROR
-			text = store.strings.text(value)
+			out.type = SortType.ERROR
+			out.text = store.strings.text(value)
 			break
 		default:
-			type = SortType.TEXT
-			text = document.stringOf(model, kind, value)
+			out.type = SortType.TEXT
+			out.text = document.stringOf(model, kind, value)
 	}
 
-	const date = type === SortType.NUMBER && document.numFmt(store.style(slot)).isDate
+	return out
+}
 
-	return { type, number, text: withText ? document.cellView(model.id, row, col).text : (text ?? ""), date }
+// A cell's value as a filter reads it: its kind (a formula's result when it has one), its number and whether its
+// format is a date's. `text` reads what it shows, only when asked.
+export function readCell(
+	document: XlsxDocument,
+	model: XlsxSheetModel,
+	row: number,
+	col: number,
+	slot: number,
+	withText: boolean
+): FilterCell {
+	if (slot < 0) return BLANK_CELL
+
+	const cell = readValue(document, model, row, col, slot)
+
+	if (cell.pending) return withText ? { ...BLANK_CELL, text: document.cellView(model.id, row, col).text } : BLANK_CELL
+	if (cell.type === SortType.BLANK) return BLANK_CELL
+
+	const date = cell.type === SortType.NUMBER && document.numFmt((model.store as SheetStore).style(slot)).isDate
+
+	return {
+		type: cell.type,
+		number: cell.number,
+		text: withText ? document.cellView(model.id, row, col).text : cell.text,
+		date
+	}
 }
 
 // A cell as a sort compares it: text by its sort key.
@@ -351,6 +424,21 @@ export function sortValueOf(cell: FilterCell, caseSensitive: boolean): SortValue
 	return cell.type === SortType.TEXT
 		? { type: SortType.TEXT, number: 0, key: textSortKey(cell.text, caseSensitive) }
 		: { type: cell.type, number: cell.number, key: "" }
+}
+
+// The cell at `slot` (not negative) as a sort compares it, refilled into `into`: no object per cell.
+export function fillCellSortValue(
+	document: XlsxDocument,
+	model: XlsxSheetModel,
+	row: number,
+	col: number,
+	slot: number,
+	caseSensitive: boolean,
+	into: SortValueScratch
+): SortValue {
+	const cell = readValue(document, model, row, col, slot)
+
+	return fillSortValue(into, cell.type, cell.number, cell.type === SortType.TEXT ? textSortKey(cell.text, caseSensitive) : "")
 }
 
 function calendarOf(date1904: boolean): (serial: number) => CalendarParts | null {
@@ -801,15 +889,19 @@ function applyParts(
 	if (parts.table !== null)
 		state.setPart(parts.table.part, parts.table.contentType, which === "before" ? parts.table.before : parts.table.after)
 
+	const namesBefore = parts.names === null ? null : document.workbook.definedNames.slice()
+
 	if (parts.names !== null) {
 		const names = which === "before" ? parts.names.before : parts.names.after
 
 		spliceAll(document.workbook.definedNames, 0, document.workbook.definedNames.length, names)
 		document.workbook.changes.workbookSection("definedNames")
-		document.dropEngine()
 	}
 
 	if (parts.table !== null) document.structureChanged()
+
+	// The live engine takes the names as they now are, and what reads them is recalculated.
+	if (namesBefore !== null && document.engine !== null) document.syncEngine(namesBefore, new Map(), null, sink)
 
 	filteringRanges.delete(document)
 	sink.layout(parts.sheet)
@@ -959,21 +1051,27 @@ function syncFilterMode(document: XlsxDocument, model: XlsxSheetModel): void {
 	document.workbook.changes.sheetSection(model.id, "sheetPr")
 }
 
-function editStep(document: XlsxDocument, model: XlsxSheetModel, parts: FilterEditParts, changes: SheetChangeSink): SheetEditStep {
+async function editStep(
+	document: XlsxDocument,
+	model: XlsxSheetModel,
+	parts: FilterEditParts,
+	changes: SheetChangeSink
+): Promise<SheetEditStep> {
 	const engine = document.engine !== null
 	const apply = partsApplier(document, model, parts)
 
 	apply("after", changes)
 
-	// SUBTOTAL and AGGREGATE leave the rows a filter hides out. A changed name dropped the engine (applyParts): it is
-	// built again, so the rows are what it recalculates.
+	// SUBTOTAL and AGGREGATE leave the rows a filter hides out. An engine a changed name could not be given to in place
+	// was dropped (applyParts): it is built again, so the rows are what it recalculates.
 	const rows = parts.rows !== null && parts.rows.rows.length > 0
 	const results = new CellLog()
 
 	if (rows) {
 		trackFilteredRows(document)
 
-		if (engine && document.engine === null && document.allReady && document.hasFormulas) document.buildEngine(changes)
+		if (engine && document.engine === null && document.allReady && document.hasFormulas)
+			await document.buildEngineSliced(changes, document.hostClock())
 
 		document.rowsChanged(results, changes)
 		results.seal((s, r, c) => document.state(s, r, c))
@@ -1236,9 +1334,11 @@ async function setColumn(
 	await document.engineBeforeRows(changes)
 
 	const { model, tables } = found
-	const target = targetAt(filterTargets(document, model, tables), row, col)
+	const at = targetAt(filterTargets(document, model, tables), row, col)
 
-	if (target === undefined) return { refused: { reason: "unsupported", detail: "noFilter" } }
+	if (at === undefined) return { refused: { reason: "unsupported", detail: "noFilter" } }
+
+	const target = grownTarget(model, at, tables)
 
 	const all = criteriaOf(
 		document,
@@ -1304,9 +1404,11 @@ async function reapplyFilter(
 	await document.engineBeforeRows(changes)
 
 	const { model, tables } = found
-	const target = targetAt(filterTargets(document, model, tables), row, col)
+	const at = targetAt(filterTargets(document, model, tables), row, col)
 
-	if (target === undefined) return { refused: { reason: "unsupported", detail: "noFilter" } }
+	if (at === undefined) return { refused: { reason: "unsupported", detail: "noFilter" } }
+
+	const target = grownTarget(model, at, tables)
 
 	const all = criteriaOf(document, target.filter, target.range)
 
@@ -1346,9 +1448,11 @@ async function filterValues(
 	if ("reason" in found) return null
 
 	const { model, tables } = found
-	const target = targetAt(filterTargets(document, model, tables), row, col)
+	const at = targetAt(filterTargets(document, model, tables), row, col)
 
-	if (target === undefined) return null
+	if (at === undefined) return null
+
+	const target = grownTarget(model, at, tables)
 
 	const store = model.store as SheetStore
 	const range = target.range

@@ -256,6 +256,7 @@ export function effectChanges(changes: StyleChanges, effects: EffectList | undef
 	if (list.length > 1 || effect?.kind !== "outerShdw") return refused("unsupported", "effects other than one outer shadow")
 	if ((effect.sx !== undefined && effect.sx !== 100_000) || (effect.sy !== undefined && effect.sy !== 100_000))
 		return refused("unsupported", "a scaled shadow")
+	if ((effect.kx ?? 0) !== 0 || (effect.ky ?? 0) !== 0) return refused("unsupported", "a skewed shadow")
 
 	const color = hexColor(effect.color)
 

@@ -1,5 +1,5 @@
 import type { Mark, Node } from "prosemirror-model"
-import { SOURCE_INTS, SourceInt, type PageDisplayList, type RevisionAuthors } from "../layout/index"
+import { SOURCE_INTS, SourceInt, type RevisionAuthors } from "../layout/index"
 import { modelAuthors } from "../layout/styles"
 import { equationChangeOf, storyHasTrackedEquations } from "../math/edit"
 import { MAX_COMMENT_CHARS, MAX_PREVIEW, MAX_RECTS, dateOf, preview } from "../model/comments"
@@ -146,8 +146,10 @@ interface StoryReview {
 	readonly ranges: readonly Range[]
 }
 
+// Kept by the page's content token (PageDisplayList.content), not the page: an evicted page keeps the token and the
+// page laid out again from it shows the same, while holding the page would keep what eviction drops.
 interface KeptBoxes {
-	readonly list: PageDisplayList
+	readonly content: object
 	readonly key: string
 	readonly boxes: readonly number[]
 }
@@ -156,14 +158,14 @@ interface KeptBoxes {
 // laid out as before: those of the last read that boxed any, and those of the read before (moved over when used;
 // the rest dropped).
 interface KeptChangeBoxes {
-	readonly list: PageDisplayList
+	readonly content: object
 	read: number
 	current: Map<string, readonly number[]>
 	previous: Map<string, readonly number[]>
 }
 
 interface StoryPage {
-	readonly list: PageDisplayList | undefined
+	readonly content: object | undefined
 	readonly doc: Node
 	readonly comments: ReadonlyMap<string, readonly number[]>
 	readonly changes: readonly { readonly key: string; readonly change: Change; readonly boxes: readonly number[] }[]
@@ -255,7 +257,7 @@ export class EditAnnotations {
 	private readonly authors: RevisionAuthors
 	// The source revisions' authors and dates by item, per story (read once).
 	private readonly sourceStamps = new Map<number, Map<number, Stamp>>()
-	private readonly pageStories = new WeakMap<PageDisplayList, readonly number[]>()
+	private readonly pageStories = new WeakMap<object, readonly number[]>()
 	private readonly sourceStories = new Map<number, boolean>()
 	private readonly commentBases = new WeakMap<StoreComment, Pick<EditAnnotationComment, "initials" | "date" | "paragraphs">>()
 	// What other stories show per page (see storyPage).
@@ -522,13 +524,14 @@ export class EditAnnotations {
 		return out
 	}
 
-	// The stories other than the body a page shows, from its sources (once per laid-out page).
+	// The stories other than the body a page shows, from its sources (once per layout of the page; an evicted page
+	// keeps its sources).
 	private storiesOn(page: number): readonly number[] {
-		const list = this.editor.page(page)
+		const list = this.editor.pageInfo(page)
 
 		if (list === undefined) return []
 
-		let stories = this.pageStories.get(list)
+		let stories = this.pageStories.get(list.content)
 
 		if (stories === undefined) {
 			const body = this.editor.body.session.story.story.index
@@ -541,7 +544,7 @@ export class EditAnnotations {
 			}
 
 			stories = [...found]
-			this.pageStories.set(list, stories)
+			this.pageStories.set(list.content, stories)
 		}
 
 		return stories
@@ -589,7 +592,7 @@ export class EditAnnotations {
 	// What story `story` (not the body or the story being edited) shows on page `page`: each comment's boxes by
 	// id and each change with its boxes; read again only when the page was laid out again or the story changed.
 	private storyPage(story: Located, index: ReviewIndex, page: number): StoryPage {
-		const list = this.editor.page(page)
+		const content = this.editor.pageInfo(page)?.content
 		const doc = story.session.state.doc
 		let kept = this.storyPages.get(story.geometry)
 
@@ -600,7 +603,7 @@ export class EditAnnotations {
 
 		const cached = kept.get(page)
 
-		if (cached !== undefined && cached.list === list && cached.doc === doc) return cached
+		if (cached !== undefined && cached.content === content && cached.doc === doc) return cached
 
 		const { ids, changes: changeList, ranges } = this.storyReview(story, index, doc)
 		const owned = Array.from({ length: ids.size + changeList.length }, (): number[] => [])
@@ -613,7 +616,7 @@ export class EditAnnotations {
 		for (const [id, at] of ids) if ((owned[at]?.length ?? 0) > 0) comments.set(id, owned[at] ?? [])
 
 		const result: StoryPage = {
-			list,
+			content,
 			doc,
 			comments,
 			changes: changeList.map(([key, change], k) => {
@@ -698,10 +701,10 @@ export class EditAnnotations {
 		}
 
 		for (const page of pages) {
-			const list = kept === undefined ? undefined : this.editor.page(page)
-			const start = list === undefined ? undefined : geometry.pageRange(page)?.from
+			const content = kept === undefined ? undefined : this.editor.pageInfo(page)?.content
+			const start = content === undefined ? undefined : geometry.pageRange(page)?.from
 
-			if (kept === undefined || list === undefined || start === undefined) {
+			if (kept === undefined || content === undefined || start === undefined) {
 				addBoxes(this.pageBoxes(geometry, ranges, page, small), out)
 
 				continue
@@ -709,8 +712,8 @@ export class EditAnnotations {
 
 			let slot = kept.get(page)
 
-			if (slot?.list !== list) {
-				slot = { list, read: this.reads, current: new Map(), previous: new Map() }
+			if (slot?.content !== content) {
+				slot = { content, read: this.reads, current: new Map(), previous: new Map() }
 				kept.set(page, slot)
 			} else if (slot.read !== this.reads) {
 				slot.previous = slot.current
@@ -749,17 +752,17 @@ export class EditAnnotations {
 		}
 
 		for (const page of pages) {
-			const list = this.editor.page(page)
+			const content = this.editor.pageInfo(page)?.content
 			const cached = kept.get(page)
 			let found: readonly number[]
 
-			if (list !== undefined && cached?.list === list && cached.key === key) {
+			if (content !== undefined && cached?.content === content && cached.key === key) {
 				found = cached.boxes
 			} else {
 				ranges ??= commentRanges(index, order)
 				found = ranges.length === 0 ? [] : this.pageBoxes(geometry, ranges, page, ranges.length <= FILTERED)
 
-				if (list !== undefined) kept.set(page, { list, key, boxes: found })
+				if (content !== undefined) kept.set(page, { content, key, boxes: found })
 			}
 
 			addBoxes(found, out)

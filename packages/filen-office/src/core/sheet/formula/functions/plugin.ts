@@ -116,13 +116,12 @@ function generalText(value: number): string {
 	if (value === 0 || !Number.isFinite(value)) return "0"
 
 	const rounded = Number(value.toPrecision(15))
-	const exponent = Math.floor(Math.log10(Math.abs(rounded)))
+	// The decimal exponent from the number's own text: Math.log10 rounds 999999999999999 up to 15.
+	const [mantissa = "0", power = "0"] = rounded.toExponential().split("e")
+	const exponent = Number(power)
 
 	if (exponent >= 15 || exponent < -9) {
-		const [mantissa = "0", power = "0"] = rounded.toExponential().split("e")
-		const shift = Number(power)
-
-		return `${mantissa}E${shift < 0 ? "-" : "+"}${String(Math.abs(shift)).padStart(2, "0")}`
+		return `${mantissa}E${exponent < 0 ? "-" : "+"}${String(Math.abs(exponent)).padStart(2, "0")}`
 	}
 
 	return String(rounded).includes("e")
@@ -464,16 +463,29 @@ export function installLiftTracking(): void {
 	}
 }
 
-// The cells of a whole column (row) past where the engine ends reading it (formula/wholeRanges.ts), every one of
-// them empty: Excel's columns have all 1,048,576 rows and its rows 16,384 columns.
-export function wholeTail(value: SimpleRangeValue): number {
+// A whole column's (row's) rows and columns as Excel counts them, wherever the engine ends reading it
+// (formula/wholeRanges.ts): its columns have all 1,048,576 rows and its rows 16,384 columns. Null for another value.
+export function wholeSize(value: SimpleRangeValue): { readonly rows: number; readonly cols: number } | null {
 	const range = value.range
 
-	if (range === undefined) return 0
-	if (range.end.row === Number.POSITIVE_INFINITY) return Math.max(0, MAX_ROWS - range.start.row - value.height()) * value.width()
-	if (range.end.col === Number.POSITIVE_INFINITY) return Math.max(0, MAX_COLUMNS - range.start.col - value.width()) * value.height()
+	if (range === undefined) return null
 
-	return 0
+	const columns = range.end.row === Number.POSITIVE_INFINITY
+	const rows = range.end.col === Number.POSITIVE_INFINITY
+
+	if (!columns && !rows) return null
+
+	return {
+		rows: columns ? MAX_ROWS - range.start.row : range.end.row - range.start.row + 1,
+		cols: rows ? MAX_COLUMNS - range.start.col : range.end.col - range.start.col + 1
+	}
+}
+
+// The cells of a whole column (row) past where the engine ends reading it, every one of them empty.
+export function wholeTail(value: SimpleRangeValue): number {
+	const size = wholeSize(value)
+
+	return size === null ? 0 : Math.max(0, size.rows * size.cols - value.height() * value.width())
 }
 
 export function valueError(): CellError {

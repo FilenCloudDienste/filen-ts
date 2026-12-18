@@ -3,7 +3,7 @@ import { EN_US_LOCALE, localizedNumber } from "../input/locale"
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetCommandOf, type SheetLocale } from "../protocol"
 import { defineSheetFeature, type SheetChangeSink, type SheetHandled } from "../registry"
 import { TEXT_SHEET, type TextSheetDocument } from "../text"
-import { BLANK_SORT_VALUE, SortType, sortOrder, textSortKey, type SortValue } from "./order"
+import { SortType, fillSortValue, sortOrder, sortValueScratch, textSortKey, type SortValue, type SortValueScratch } from "./order"
 
 // Sorting a text file (CSV, TSV): its fields ordered as Excel orders the values it reads them as (a field that reads
 // as a number is a number, TRUE and FALSE logical values, #N/A and the other error texts errors, the rest text), the
@@ -25,24 +25,24 @@ export const ERRORS: ReadonlySet<string> = new Set([
 ])
 
 // A field that shows as a number is the number the session's locale reads it as (as the clipboard reads it): "1,5" is
-// 1.5 in de-DE and text in en-US, "50%" 0.5.
-function valueOf(text: string, caseSensitive: boolean, locale: SheetLocale): SortValue {
-	if (text === "") return BLANK_SORT_VALUE
+// 1.5 in de-DE and text in en-US, "50%" 0.5. Read into `into`.
+function valueOf(text: string, caseSensitive: boolean, locale: SheetLocale, into: SortValueScratch): SortValue {
+	if (text === "") return fillSortValue(into, SortType.BLANK, 0, "")
 
 	const trimmed = text.trim()
 
 	if (csvCellView(text)?.numeric === true) {
 		const number = localizedNumber(trimmed, locale)
 
-		if (number !== null && Number.isFinite(number.value)) return { type: SortType.NUMBER, number: number.value, key: "" }
+		if (number !== null && Number.isFinite(number.value)) return fillSortValue(into, SortType.NUMBER, number.value, "")
 	}
 
 	const upper = trimmed.toUpperCase()
 
-	if (upper === "TRUE" || upper === "FALSE") return { type: SortType.BOOLEAN, number: upper === "TRUE" ? 1 : 0, key: "" }
-	if (ERRORS.has(upper)) return { type: SortType.ERROR, number: 0, key: "" }
+	if (upper === "TRUE" || upper === "FALSE") return fillSortValue(into, SortType.BOOLEAN, upper === "TRUE" ? 1 : 0, "")
+	if (ERRORS.has(upper)) return fillSortValue(into, SortType.ERROR, 0, "")
 
-	return { type: SortType.TEXT, number: 0, key: textSortKey(text, caseSensitive) }
+	return fillSortValue(into, SortType.TEXT, 0, textSortKey(text, caseSensitive))
 }
 
 // `target` with the fields from `start` to `end` taken from `source`: a row that ends inside them ends where the
@@ -90,11 +90,12 @@ export function sortText(document: TextSheetDocument, command: SheetCommandOf<"s
 
 	const count = last - first + 1
 	const locale = document.settings.locale ?? EN_US_LOCALE
+	const scratch = sortValueScratch()
 	const order = sortOrder(count, keys, (key, item) => {
 		const line = first + item
 		const index = keys[key]?.index ?? 0
 
-		return valueOf(rows ? (table[line]?.[index] ?? "") : (table[index]?.[line] ?? ""), caseSensitive, locale)
+		return valueOf(rows ? (table[line]?.[index] ?? "") : (table[index]?.[line] ?? ""), caseSensitive, locale, scratch)
 	})
 	let moved = false
 

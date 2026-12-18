@@ -5,7 +5,7 @@ import { inThreadSheetHost } from "../dom/sheet/host"
 import { buildXlsx } from "./oracles/sheet/synthetic"
 import { FormulaEngine, type EngineName, type RecalculatedCell } from "../core/sheet/formula/index"
 import { EngineStaleError } from "../core/sheet/formula/formulaEngine"
-import { engineCellFormula, storedFormula } from "../core/sheet/refs/formulaRefs"
+import { engineArrayFormula, engineCellFormula, storedFormula } from "../core/sheet/refs/formulaRefs"
 import { budget, cpuMs } from "./timing"
 import { IMMEDIATE } from "./sheetSessionFixtures"
 import { engineRows, shownResult, type Typed } from "./sheetEngineFixtures"
@@ -439,6 +439,25 @@ describe("INDIRECT", () => {
 				engine.destroy()
 			}
 		})
+	})
+
+	// A formula written to no cell (a rule's, a typed one's preview) is calculated at the sheet's A1: what its INDIRECT
+	// reads is not taken for what A1's own INDIRECT reads, which still follows its cell.
+	it("keeps what a cell's INDIRECT reads through formulas calculated in no cell", () => {
+		const engine = build([['=INDIRECT("B1")', 1, 5]])
+
+		try {
+			const formula = engineArrayFormula('INDIRECT("C1")') ?? ""
+
+			expect(engine.calculate(0, formula)).toEqual({ rows: 1, cols: 1, values: [5] })
+			expect(engine.preview(0, formula)).toMatchObject({ value: 5 })
+			engine.givesArray(0, formula)
+
+			set(engine, "B1", 2)
+			expect(value(engine, "A1")).toBe(2)
+		} finally {
+			engine.destroy()
+		}
 	})
 })
 

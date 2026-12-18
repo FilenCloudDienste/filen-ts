@@ -1,6 +1,6 @@
 import { CellError, EmptyValue, FunctionArgumentType, SimpleRangeValue, type ImplementedFunctions } from "hyperformula"
 import { MAX_ARRAY_CELLS } from "../../refs/formulaRefs"
-import { sortOrder, type SortValue } from "../../sort/order"
+import { sortOrder, sortValueScratch, type SortValue } from "../../sort/order"
 import { Lambda, LambdaFunctions } from "./lambda"
 import { sortValue } from "./shape"
 import {
@@ -359,6 +359,7 @@ export class GroupFunctions extends LambdaFunctions {
 		sorts: readonly Sort[],
 		measure: (rows: readonly number[], column: number) => PluginScalar
 	): void {
+		const scratch = sortValueScratch()
 		const visit = (node: Group, level: number): void => {
 			const children = [...node.children.values()]
 			const keys: { descending: boolean; read: (child: Group) => SortValue }[] = []
@@ -367,16 +368,16 @@ export class GroupFunctions extends LambdaFunctions {
 				if (sort.index >= levels) {
 					const column = sort.index - levels
 
-					keys.push({ descending: sort.descending, read: child => sortValue(measure(child.rows, column)) })
+					keys.push({ descending: sort.descending, read: child => sortValue(measure(child.rows, column), scratch) })
 				} else if (table || sort.index === level) {
 					const at = sort.index
 
-					keys.push({ descending: sort.descending, read: child => sortValue(child.keys[at] ?? EmptyValue) })
+					keys.push({ descending: sort.descending, read: child => sortValue(child.keys[at] ?? EmptyValue, scratch) })
 				}
 			}
 
 			for (let at = table ? 0 : level; at < (table ? levels : level + 1); at++)
-				keys.push({ descending: false, read: child => sortValue(child.keys[at] ?? EmptyValue) })
+				keys.push({ descending: false, read: child => sortValue(child.keys[at] ?? EmptyValue, scratch) })
 
 			const sorted = sortOrder(children.length, keys, (key, item) =>
 				(keys[key] as (typeof keys)[number]).read(children[item] as Group)

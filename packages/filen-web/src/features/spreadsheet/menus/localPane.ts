@@ -14,9 +14,12 @@ export const LOCAL_PANE_LIMIT = 200
 
 const INDEX_KEY = "spreadsheet.pane.index.v1"
 const paneKey = (id: string): string => `spreadsheet.pane.v1.${id}`
+// `firstRow` and `firstCol` are absent from panes kept before they could start past the sheet's first.
 const paneSchema = type({
 	rows: "number.integer >= 0",
 	cols: "number.integer >= 0",
+	"firstRow?": "number.integer >= 0",
+	"firstCol?": "number.integer >= 0",
 	topRow: "number.integer >= 0",
 	leftCol: "number.integer >= 0"
 })
@@ -28,8 +31,7 @@ export async function loadLocalPane(key: LayerKey): Promise<SheetPane | null> {
 
 	const stored = await kvGetJson(paneKey(key.id), paneSchema)
 
-	// A text file's frozen rows and columns start at its first.
-	return stored === null ? null : { ...stored, firstRow: 0, firstCol: 0 }
+	return stored === null ? null : { ...stored, firstRow: stored.firstRow ?? 0, firstCol: stored.firstCol ?? 0 }
 }
 
 export async function saveLocalPane(key: LayerKey, pane: SheetPane | null): Promise<void> {
@@ -53,7 +55,14 @@ export async function saveLocalPane(key: LayerKey, pane: SheetPane | null): Prom
 
 	const evicted = index.splice(0, Math.max(0, index.length - LOCAL_PANE_LIMIT))
 
-	await kvSetJson(paneKey(key.id), { rows: pane.rows, cols: pane.cols, topRow: pane.topRow, leftCol: pane.leftCol })
+	await kvSetJson(paneKey(key.id), {
+		rows: pane.rows,
+		cols: pane.cols,
+		firstRow: pane.firstRow,
+		firstCol: pane.firstCol,
+		topRow: pane.topRow,
+		leftCol: pane.leftCol
+	})
 	await Promise.all(evicted.map(id => kvDelete(paneKey(id))))
 	await kvSetJson(INDEX_KEY, index)
 }
@@ -91,7 +100,16 @@ export function useLocalPane(grid: SheetGridState, key: LayerKey, enabled: boole
 
 			await model
 				.command(
-					{ type: "view.freeze", sheet, rows: stored.rows, cols: stored.cols, topRow: stored.topRow, leftCol: stored.leftCol },
+					{
+						type: "view.freeze",
+						sheet,
+						rows: stored.rows,
+						cols: stored.cols,
+						firstRow: stored.firstRow,
+						firstCol: stored.firstCol,
+						topRow: stored.topRow,
+						leftCol: stored.leftCol
+					},
 					false
 				)
 				.catch(() => undefined)

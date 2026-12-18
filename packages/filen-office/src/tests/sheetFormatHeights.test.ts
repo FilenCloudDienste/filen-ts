@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest"
+import { axisEntryAt } from "../core/sheet/axisRuns"
 import type { SheetCommandResult, SheetSessionApi } from "../core/sheet/protocol"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { IMMEDIATE, buildFixture, savedBytes } from "./sheetSessionFixtures"
@@ -36,7 +37,7 @@ function ok(result: SheetCommandResult): void {
 
 async function height(session: SheetSessionApi, sheet: number, row: number): Promise<number> {
 	const layout = await session.layout(sheet)
-	const at = layout.rows.indices.indexOf(row)
+	const at = axisEntryAt(layout.rows, row)
 
 	return at < 0 ? layout.rows.defaultSize : (layout.rows.sizes[at] ?? -1)
 }
@@ -121,6 +122,61 @@ describe("rows fitted to the wrapped text the grid measured (axis.fit)", () => {
 		expect(await height(session, sheet, 2)).toBe(60)
 		ok(await session.command(fit(sheet, [2], [Number.NaN], 0, 9)))
 		expect(await height(session, sheet, 2)).toBe(20)
+		session.close()
+	})
+})
+
+describe("row layout as runs", () => {
+	it("sends adjacent alike stored rows as one entry, and keeps them one after a row is inserted", async () => {
+		const tall = Array.from(
+			{ length: 1000 },
+			(_, i) => `<row r="${i + 1}" ht="30" customHeight="1"><c r="A${i + 1}"><v>${i}</v></c></row>`
+		)
+		const body =
+			'<sheetFormatPr defaultRowHeight="15"/><sheetData>' +
+			tall.join("") +
+			'<row r="1001" ht="45" customHeight="1"/>' +
+			'<row r="1003" hidden="1"/><row r="1004" hidden="1"/>' +
+			'<row r="1006" ht="30" customHeight="1"/></sheetData>'
+		const result = await inThreadSheetHost().open(
+			buildFixture({ sheets: [{ name: "One", body }], styles: STYLES }),
+			{ kind: "xlsx", slicing: IMMEDIATE },
+			() => undefined
+		)
+
+		if (result.kind !== "opened") throw new Error(result.kind)
+
+		const { session } = result
+		const sheet = result.info.activeSheet
+		const entries = async (): Promise<[number, number, number][]> => {
+			const rows = (await session.layout(sheet)).rows
+
+			return [...rows.indices].map((first, k) => [first, rows.counts?.[k] ?? 1, rows.sizes[k] ?? -1])
+		}
+
+		expect(await entries()).toEqual([
+			[0, 1000, 40],
+			[1000, 1, 60],
+			[1002, 2, 20],
+			[1005, 1, 40]
+		])
+		expect(await height(session, sheet, 999)).toBe(40)
+
+		ok(await session.command({ type: "axis.insert", sheet, axis: "rows", at: 500, count: 1 }))
+		// The run splits around the inserted row (a new row, at the default height: no entry), and the rows after it
+		// move down as runs, not one entry each.
+		expect(await entries()).toEqual([
+			[0, 500, 40],
+			[501, 500, 40],
+			[1001, 1, 60],
+			[1003, 2, 20],
+			[1006, 1, 40]
+		])
+		expect(await height(session, sheet, 499)).toBe(40)
+		expect(await height(session, sheet, 500)).toBe(20)
+		expect(await height(session, sheet, 501)).toBe(40)
+		expect(await height(session, sheet, 1000)).toBe(40)
+		expect(await height(session, sheet, 1001)).toBe(60)
 		session.close()
 	})
 })

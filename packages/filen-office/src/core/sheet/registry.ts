@@ -55,10 +55,17 @@ export interface SheetReadContext<D> {
 	readonly signal: SheetAbortSignal | undefined
 	// The session's version (SheetDocState.version) when the call runs: what a query's answer reflects.
 	readonly version: number
+	// The state the cells are in (SheetSession's history): equal ids, equal cells; another after an edit, undo or redo.
+	readonly edited: number
 	// Work a feature does after a call, in turns of its own (statistics read again after a large edit, while its tiles
 	// show what it last knew): what it resolves with patches those tiles, as a ready hook's result does. Absent where
-	// the session runs nothing later; the feature then does the work at once.
-	readonly later?: (sheet: SheetId, work: () => Promise<SheetReadyResult>) => void
+	// the session runs nothing later; the feature then does the work at once. The work reads with the context it is
+	// given, not the call's.
+	readonly later?: (sheet: SheetId, work: (context: SheetReadContext<D>) => Promise<SheetReadyResult>) => void
+	// Builds the workbook's engine where it has none, for a feature that calculates with it (a rule's formula only it
+	// calculates), what the build shows going out as a change; resolves once that is done (built, or nothing to build).
+	// Absent where the session builds none.
+	readonly engine?: () => Promise<void>
 }
 
 export interface SheetCommandContext<D> extends SheetReadContext<D> {

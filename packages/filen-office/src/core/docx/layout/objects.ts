@@ -99,6 +99,21 @@ export class ObjectTable {
 	// Equations holding tracked changes, by item and revision view: each view shows them otherwise.
 	private readonly byView = new Map<number, number>()
 
+	// Objects of no item (note separators, check boxes) by what they look like (`key`): one id each, whichever engine
+	// lays them out (`make` adds the object when there is none yet).
+	private readonly byLook = new Map<number, number>()
+
+	idOfLook(key: number, make: () => number): number {
+		let id = this.byLook.get(key)
+
+		if (id === undefined) {
+			id = make()
+			this.byLook.set(key, id)
+		}
+
+		return id
+	}
+
 	idOf(part: number, item: number): number {
 		return this.byItem.get(ref(part, item)) ?? -1
 	}

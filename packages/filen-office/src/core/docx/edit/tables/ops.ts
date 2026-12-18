@@ -5,6 +5,7 @@ import { TextSelection, type EditorState, type Transaction } from "prosemirror-s
 import { Item, Revision, RevisionFlag, type Section, type StoryPart } from "../../model/index"
 import { Ns } from "../../model/namespaces"
 import type { PropsStore } from "../../props/index"
+import { resolveSection } from "../../styles/resolve"
 import { minuteDate, paragraphChange, type ParagraphChange } from "../../review/track"
 import type { DocxThemeColor } from "../commands/formatting"
 import { MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, type DocxCellVAlign, type DocxTableAlign } from "../commands/tables"
@@ -573,14 +574,15 @@ function availableWidth(state: EditorState, context: DocxEditContext, part: Stor
 	if (body === undefined || section === undefined || section.sectPr < 0) return DEFAULT_TEXT_WIDTH
 
 	const props = store.section(body.document, section.sectPr)
-	const page = props.pageSize?.width
-	const margins = props.pageMargins
 
-	if (page === undefined) return DEFAULT_TEXT_WIDTH
+	if (props.pageSize?.width === undefined) return DEFAULT_TEXT_WIDTH
 
-	const columns = Math.max(1, props.columns?.count ?? 1)
-	const text = page - (margins?.left ?? 1440) - (margins?.right ?? 1440) - (margins?.gutter ?? 0)
-	const space = props.columns?.space ?? 720
+	// As layout lays the page out: the file's size held to Word's limits.
+	const page = resolveSection(props)
+	const margins = page.margins
+	const columns = Math.max(1, page.columns.count)
+	const text = page.pageWidth - margins.left - margins.right - margins.gutter
+	const space = page.columns.space
 
 	return Math.max(1, Math.round((text - space * (columns - 1)) / columns))
 }

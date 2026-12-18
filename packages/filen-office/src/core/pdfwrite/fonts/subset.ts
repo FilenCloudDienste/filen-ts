@@ -17,6 +17,7 @@ const WE_HAVE_INSTRUCTIONS = 0x0100
 const MAX_COMPONENT_DEPTH = 16
 // A glyph id the subset does not have.
 export const NO_GLYPH = 0xffff
+const SFNT_TRUETYPE = 0x00010000
 
 export class SubsetError extends Error {}
 
@@ -278,7 +279,7 @@ export function subsetTrueType(font: SfntFont, used: Uint8Array): TrueTypeSubset
 		if (data !== undefined) tables.push({ tag, data })
 	}
 
-	return { program: assemble(tables), glyphs }
+	return { program: assembleSfnt(tables, SFNT_TRUETYPE), glyphs }
 }
 
 function pad4(value: number): number {
@@ -286,12 +287,12 @@ function pad4(value: number): number {
 }
 
 // A format 4 cmap with only the closing segment: glyphs are reached by CID, never by code point.
-const EMPTY_CMAP = Uint8Array.from([
+export const EMPTY_CMAP = Uint8Array.from([
 	0, 0, 0, 1, 0, 3, 0, 1, 0, 0, 0, 12, 0, 4, 0, 24, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 255, 255, 0, 0, 255, 255, 0, 1, 0, 0
 ])
 
 // post format 3 (no glyph names), keeping the italic angle and underline metrics.
-function post3(post: Uint8Array | undefined): Uint8Array {
+export function post3(post: Uint8Array | undefined): Uint8Array {
 	const out = new Uint8Array(32)
 
 	if (post !== undefined && post.length >= 32) out.set(post.subarray(0, 32))
@@ -319,7 +320,9 @@ function checksum(data: Uint8Array): number {
 	return sum
 }
 
-function assemble(tables: Table[]): Uint8Array {
+// An sfnt of `tables` (their order changed) with the given version tag (0x00010000 TrueType, "OTTO" CFF), checksums
+// and head checkSumAdjustment (expected 0 in the head given) filled in.
+export function assembleSfnt(tables: Table[], version: number): Uint8Array {
 	tables.sort((a, b) => (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0))
 
 	const count = tables.length
@@ -337,7 +340,7 @@ function assemble(tables: Table[]): Uint8Array {
 		log++
 	}
 
-	view.setUint32(0, 0x00010000)
+	view.setUint32(0, version)
 	view.setUint16(4, count)
 	view.setUint16(6, power * 16)
 	view.setUint16(8, log)

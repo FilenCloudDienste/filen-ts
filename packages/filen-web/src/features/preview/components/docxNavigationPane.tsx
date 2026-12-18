@@ -591,9 +591,9 @@ function pagesLayout(editor: PagedEditor): PagesLayout {
 	return { editor, count: editor.pageCount }
 }
 
-// A thumbnail's height: a page not laid out yet takes the last one's size.
+// A thumbnail's height: a page not laid out yet takes the last one's size (an evicted page keeps its own).
 function thumbnailSize(layout: PagesLayout, index: number): number {
-	const page = layout.editor.page(index) ?? layout.editor.page(layout.count - 1)
+	const page = layout.editor.pageInfo(index) ?? layout.editor.pageInfo(layout.count - 1)
 
 	return page === undefined ? THUMB_WIDTH : thumbnailHeight(page.width, page.height, THUMB_WIDTH)
 }
@@ -615,16 +615,20 @@ function PageThumbnail({
 }) {
 	const { t } = useTranslation("preview")
 	const canvasRef = useRef<HTMLCanvasElement | null>(null)
-	const page = layout.editor.page(index)
+	const editor = layout.editor
+	// What the page shows as one layout of it gave it: the same while the editor evicts the page and lays it out again.
+	const content = editor.pageInfo(index)?.content
 
-	// Painted again only when the page was laid out again (a new display list).
+	// Painted again only when the page was laid out again otherwise; an evicted page is laid out again to be painted, and
+	// let go.
 	useEffect(() => {
 		const canvas = canvasRef.current
+		const page = content === undefined ? undefined : editor.peekPages(index, index)[0]
 
-		if (canvas !== null && page !== undefined) {
+		if (canvas !== null && page?.resident === true) {
 			paintThumbnail(canvas, page, width, window.devicePixelRatio, getComputedStyle(canvas).color)
 		}
-	}, [page, width])
+	}, [editor, index, content, width])
 
 	return (
 		<button

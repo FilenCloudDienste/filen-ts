@@ -120,7 +120,13 @@ function scanValue(value: Mupdf.PDFObject, scan: Scan, place: RedactionPlace, de
 	if (scan.failed() || depth > 64 || value.isIndirect()) return
 
 	if (value.isString()) {
-		scanText(`${value.asString()}\n${pdfTextString(value.asByteString())}`, scan, place)
+		// Each reading on its own: joined, a term could match across the join (white space runs match as one space).
+		const text = value.asString()
+		const bytes = pdfTextString(value.asByteString())
+
+		scanText(text, scan, place)
+
+		if (bytes !== text && !scan.failed()) scanText(bytes, scan, place)
 
 		return
 	}

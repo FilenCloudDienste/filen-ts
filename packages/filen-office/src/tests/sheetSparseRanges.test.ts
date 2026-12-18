@@ -372,10 +372,6 @@ function sheetCells(rows: number, cols: number): [number, number, number][] {
 	return cells
 }
 
-function strategy(engine: FormulaEngine, sheet: number): "sparse" | "dense" {
-	return graphOf(engine).addressMapping.getStrategyForSheetOrThrow(sheet).mapping instanceof Map ? "sparse" : "dense"
-}
-
 describe("large blocks joined to their stored cells", () => {
 	it("give every function the result of the full join, over random sparse and dense data", () => {
 		for (const dense of [false, true]) {
@@ -385,7 +381,6 @@ describe("large blocks joined to their stored cells", () => {
 					const pair = new Pair(workbook)
 
 					try {
-						expect(strategy(pair.sparse, 0)).toBe(dense ? "dense" : "sparse")
 						expect(pair.blocks()).toBeGreaterThanOrEqual(3)
 						pair.same(formulaCells(formulas), `seed ${String(seed)} dense ${String(dense)} errors ${String(errors)}`)
 
@@ -792,25 +787,36 @@ describe("large blocks past the stored cells, under whole ranges, and on merged 
 		}
 	})
 
-	it("are joined in full under a whole column or row, read as far as the full join's empty cells reach", () => {
-		for (const whole of ["=INDEX(M:M,500)", "=COUNTBLANK(M:M)", "=SUM(5:6)", "#=L:L"]) {
+	it("stay joined to their stored cells under a whole column or row, read as the full join reads them", () => {
+		for (const whole of ["=INDEX(M:M,500)", "=COUNTBLANK(M:M)", "=SUM(5:6)", "#=L:L", "=SUM(M:M)+COUNTA(5:6)"]) {
 			const grid = data([[0, 4, "=SUM(L1:N400)"]])
 			const pair = new Pair({ sheets: [{ name: "S", grid }] })
-			const cells = [...sheetCells(12, 10), [0, 450, 6] as const]
+			const cells = [...sheetCells(12, 10), [0, 450, 6] as const, [0, 450, 12] as const]
 
 			try {
 				expect(pair.blocks()).toBe(1)
 				pair.step(engine => engine.set(0, [{ row: 0, col: 8, content: content(whole), spill: { rows: 1, cols: 1 } }]), cells, whole)
-				expect(pair.blocks(), whole).toBe(0)
+				expect(pair.blocks(), whole).toBe(1)
 				pair.step(engine => engine.set(0, [{ row: 5, col: 6, content: 9 }]), cells, `${whole}: G6 written`)
+				pair.step(engine => engine.set(0, [{ row: 4, col: 12, content: 4 }]), cells, `${whole}: M5 written in the block`)
+				pair.step(engine => engine.set(0, [{ row: 399, col: 12, content: 6 }]), cells, `${whole}: M400 written at its end`)
+				pair.step(engine => engine.set(0, [{ row: 4, col: 12, content: null }]), cells, `${whole}: M5 cleared`)
+				pair.step(engine => engine.insert(0, "rows", 3, 2), cells, `${whole}: rows inserted in the block`, shifted(0, "rows", 3, 2))
+				pair.step(
+					engine => engine.insert(0, "cols", 12, 1),
+					cells,
+					`${whole}: column inserted in the block`,
+					shifted(0, "cols", 12, 1)
+				)
 				pair.step(engine => engine.remove(0, "cols", 12, 1), cells, `${whole}: column M removed`)
 				pair.step(engine => engine.remove(0, "rows", 4, 1), cells, `${whole}: row 5 removed`, shifted(0, "rows", 4, -1))
+				pair.step(engine => engine.set(0, [{ row: 450, col: 12, content: 2 }]), cells, `${whole}: written past the block`)
 			} finally {
 				pair.destroy()
 			}
 		}
 
-		// The whole column first, or in the same formula: the block is never joined sparsely.
+		// The whole column first, or in the same formula: the block is joined to its stored cells all the same.
 		for (const [first, second] of [
 			["=SUM(M:M)", "=SUM(L1:N400)"],
 			["=SUM(L1:N400)+SUM(M:M)", "=COUNT(L1:N400)"]
@@ -819,7 +825,8 @@ describe("large blocks past the stored cells, under whole ranges, and on merged 
 
 			try {
 				pair.step(engine => engine.set(0, [{ row: 1, col: 4, content: content(second) }]), sheetCells(3, 6), second)
-				expect(pair.blocks()).toBe(0)
+				expect(pair.blocks()).toBe(1)
+				pair.step(engine => engine.set(0, [{ row: 30, col: 12, content: 5 }]), sheetCells(3, 6), "M31 written")
 				pair.step(engine => engine.remove(0, "cols", 12, 1), sheetCells(3, 6), "column M removed")
 			} finally {
 				pair.destroy()
@@ -827,7 +834,7 @@ describe("large blocks past the stored cells, under whole ranges, and on merged 
 		}
 
 		// A whole column read through INDIRECT is no range of the graph: the block stays sparse, the column ends where
-		// the block's empty cells made it end.
+		// the full join's does.
 		const pair = new Pair({ sheets: [{ name: "S", grid: data([[0, 4, "=SUM(L1:N400)"]]) }] })
 
 		try {
@@ -1040,10 +1047,72 @@ describe("large blocks, cost", () => {
 		}
 	})
 
+	it("builds blocks of the largest size a formula may read, under a whole column, in milliseconds", () => {
+		// Six blocks of MAX_RANGE_CELLS each, A:XFD over 128 rows, and a whole column over them: the full join made an
+		// empty cell of every address of each (about 1.2 GB a block, past what memory holds for a few).
+		const blocks = [0, 1, 2, 3, 4, 5].map(at => `=COUNTA(S!A${String(200 + at * 200)}:XFD${String(327 + at * 200)})`)
+		const heap = liveHeapNow()
+		const started = cpuMs()
+		const engine = engineOf({
+			sheets: [
+				{ name: "S", grid: rows([[1]]) },
+				{
+					name: "F",
+					grid: new Map<string, Typed>([...blocks, "=SUM(S!A:Z)", "=COUNT(S!450:450)"].map((typed, col) => [key(0, col), typed]))
+				}
+			]
+		})
+
+		try {
+			expect(cpuMs() - started).toBeLessThan(budget(400))
+			expect(liveHeapNow() - heap).toBeLessThan(32 * 1024 * 1024)
+			expect(sparseBlockCount(graphOf(engine))).toBe(6)
+
+			engine.set(0, [{ row: 249, col: 3, content: 5 }])
+			engine.set(0, [{ row: 449, col: 16_000, content: 2 }])
+			// The 20 rows of data sum to 1,140, with the 1 below them and the 5 written.
+			expect([0, 1, 6, 7].map(col => engine.result(1, 0, col).value)).toEqual([1, 1, 1146, 1])
+			expect(liveHeapNow() - heap).toBeLessThan(32 * 1024 * 1024)
+		} finally {
+			engine.destroy()
+		}
+	})
+
+	it("refuses a name over a block past what a formula may read, and builds beside a whole column without it", () => {
+		const names: EngineName[] = [
+			{ name: "Sheet", expression: "S!$A$1:$XFD$1048576" },
+			{ name: "Largest", expression: "S!$A$1:$XFD$128" }
+		]
+
+		expect([...FormulaEngine.refusedNames(["S"], names)]).toEqual([0])
+
+		// The engine exported the whole sheet's block address by address, out of memory.
+		const started = cpuMs()
+		const engine = engineOf({
+			sheets: [
+				{ name: "S", grid: rows([[1]]) },
+				{
+					name: "F",
+					grid: new Map<string, Typed>([
+						[key(0, 0), "=SUM(S!A:Z)"],
+						[key(0, 1), "=COUNTA(Largest)"]
+					])
+				}
+			],
+			names
+		})
+
+		try {
+			expect(cpuMs() - started).toBeLessThan(budget(400))
+			expect([0, 1].map(col => engine.result(1, 0, col).value)).toEqual([1141, 61])
+		} finally {
+			engine.destroy()
+		}
+	})
+
 	// The least CPU time of three rounds of 40 edits of stored cells of the block A`first + 1`:E`first + height` of a
-	// table of `table` rows of five columns, each edit recalculating a SUM of the block in column `formulaCol` (a
-	// blank column before it keeps the sheet in the engine's map storage, none in its dense one), with the sparse join
-	// past `cells`.
+	// table of `table` rows of five columns, each edit recalculating a SUM of the block in column `formulaCol`, with the
+	// sparse join past `cells`. The values are held apart (providedCells.ts): the engine's storage holds the formula alone.
 	function editCost(
 		table: number,
 		first: number,
@@ -1091,8 +1160,7 @@ describe("large blocks, cost", () => {
 
 	it.each([
 		["the whole table, in map storage", HEIGHT, 0, 6, false],
-		["the last rows of a table four times taller, in map storage", HEIGHT * 4, HEIGHT * 3, 6, false],
-		["the last rows of a table four times taller, in dense storage", HEIGHT * 4, HEIGHT * 3, 5, true]
+		["the last rows of a table four times taller, in map storage", HEIGHT * 4, HEIGHT * 3, 6, false]
 	] as const)(
 		"recalculates an aggregate over a fully stored block just over the threshold, %s, no slower than with the sparse join off",
 		(_case, table, first, formulaCol, dense) => {

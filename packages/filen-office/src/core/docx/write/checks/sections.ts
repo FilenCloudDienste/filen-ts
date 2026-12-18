@@ -7,6 +7,7 @@ import { ownedByCopy } from "../newStory"
 import { joinBytes, type Relationship } from "../../../opc/index"
 import type { CheckInput, CheckedPart, DocxCheck } from "./index"
 import { sameBytes } from "../bytes"
+import { PAGE_MAX_TWIPS as MAX_PAGE } from "../../styles/resolve"
 
 // The section properties a save wrote (new or spliced w:sectPr; the source's, copied or written again as they
 // were, are not looked at again): each header and footer reference resolves to a part of its content type that the package has, a
@@ -19,8 +20,6 @@ import { sameBytes } from "../bytes"
 
 const WML = "application/vnd.openxmlformats-officedocument.wordprocessingml"
 const CONTENT_TYPES: Readonly<Record<string, string>> = { headerReference: `${WML}.header+xml`, footerReference: `${WML}.footer+xml` }
-// ST_TwipsMeasure / ST_SignedTwipsMeasure as Word bounds a page (22 inches).
-const MAX_PAGE = 31680
 
 function fail(reason: "content" | "danglingReference" | "duplicateId", message: string): never {
 	throw new DocxVerifyError(reason, message)

@@ -21,6 +21,8 @@ export interface SyntheticWorkbook {
 	readonly styles?: string
 	// app.xml's Application and AppVersion; no app.xml when omitted.
 	readonly application?: { readonly name: string; readonly version: string }
+	// definedNames' children (between sheets and calcPr); none when omitted.
+	readonly definedNames?: string
 	// Attributes of calcPr; none when omitted.
 	readonly calcPr?: string
 	readonly calcChain?: boolean
@@ -67,7 +69,8 @@ export function buildXlsx(workbook: SyntheticWorkbook): Uint8Array {
 		"xl/workbook.xml":
 			`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<workbook xmlns="${SML}" xmlns:r="${R}"><sheets>` +
 			workbook.sheets.map((sheet, index) => `<sheet name="${sheet.name}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`).join("") +
-			`</sheets>${workbook.calcPr === undefined ? "" : `<calcPr ${workbook.calcPr}/>`}</workbook>`,
+			`</sheets>${workbook.definedNames === undefined ? "" : `<definedNames>${workbook.definedNames}</definedNames>`}` +
+			`${workbook.calcPr === undefined ? "" : `<calcPr ${workbook.calcPr}/>`}</workbook>`,
 		"xl/_rels/workbook.xml.rels":
 			`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="${PACKAGE_RELS}">` +
 			workbook.sheets

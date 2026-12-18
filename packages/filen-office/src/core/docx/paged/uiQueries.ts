@@ -3,6 +3,9 @@ import { datePicture } from "../fields/evaluate"
 import {
 	DOCX_NOTE_NUMBER_FORMATS,
 	DOCX_NOTE_POSITIONS,
+	noteNumberFormats,
+	notePositions,
+	noteRestarts,
 	type DocxNoteKind,
 	type DocxNoteNumberFormat,
 	type DocxNotePosition,
@@ -25,8 +28,32 @@ import type { PagedEditor } from "./editor"
 // (what page.setup and note.options would change, edits included), the bookmarks a link can go to, and a date
 // as a date field's picture shows it. Read on demand (a dialog opening), never per keystroke.
 
-// The positions the Footnote and Endnote dialog offers per kind: the ones note.options takes.
+// The positions the Footnote and Endnote dialog offers per kind: the ones note.options takes in a WordprocessingML
+// document (notePositionsOf: in the one an editor holds).
 export { DOCX_NOTE_POSITIONS }
+
+// The positions note.options takes for notes of `kind` in `editor`'s document (fewer in one saved back as an
+// OpenDocument text): what the Footnote and Endnote dialog offers.
+export function notePositionsOf(editor: PagedEditor, kind: DocxNoteKind): readonly DocxNotePosition[] {
+	return notePositions(editor.body.session.context, kind)
+}
+
+// The number formats note.options takes in `editor`'s document (fewer in one saved back as an OpenDocument text).
+export function noteNumberFormatsOf(editor: PagedEditor): readonly DocxNoteNumberFormat[] {
+	return noteNumberFormats(editor.body.session.context)
+}
+
+// How note.options may restart the numbering of notes of `kind` in `editor`'s document (in one saved back as an
+// OpenDocument text endnotes only continuously, footnotes at each section only where the file restarts them so).
+export function noteRestartsOf(editor: PagedEditor, kind: DocxNoteKind): readonly DocxNoteRestart[] {
+	return noteRestarts(editor.body.session.context, kind)
+}
+
+// Whether note.options applies to the caret's section alone in `editor`'s document: not in one saved back as an
+// OpenDocument text, which numbers notes document-wide (its "section" scope is the whole document's).
+export function noteSectionScopeOf(editor: PagedEditor): boolean {
+	return editor.body.session.context.format !== "odt"
+}
 
 // Every setting of Word's Page Setup dialog, in twips.
 export interface DocxCurrentPageSetup {
@@ -138,7 +165,7 @@ export function currentNoteOptions(editor: PagedEditor, kind: DocxNoteKind): Doc
 		restart: restart === "eachSect" || (restart === "eachPage" && !endnote) ? restart : "continuous",
 		// One of the kind's own (a footnote at the document's end is schema-valid but no choice of Word's dialog),
 		// else the kind's default.
-		position: (DOCX_NOTE_POSITIONS[kind] as readonly string[]).includes(position)
+		position: (notePositionsOf(editor, kind) as readonly string[]).includes(position)
 			? (position as DocxNotePosition)
 			: endnote
 				? "docEnd"

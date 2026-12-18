@@ -45,6 +45,9 @@ export interface DocxEditContext {
 	readonly protectionUnlocked?: boolean
 	// Protection set or stopped since (edit/protection.ts setDocumentProtection); undefined: as opened.
 	protectionChange?: DocxProtectionChange | undefined
+	// What the save writes the document back as when not WordprocessingML: an OpenDocument text has no form for
+	// some settings (edit/protection.ts protectionAvailable, commands/notes.ts notePositions).
+	readonly format?: "odt"
 }
 
 // The initials a comment records for an author (w:initials): the first letter of each part of the name, at
@@ -283,6 +286,8 @@ export interface EditContextParts {
 	readonly gate?: readonly DocxGateReason[]
 	// Text the editor writes into the document, in the host's language (DEFAULT_EDIT_STRINGS without).
 	readonly strings?: DocxEditStrings
+	// The file's format (DocxEditContext.format): "odt" for an OpenDocument text the save writes back as one.
+	readonly format?: "docx" | "odt"
 }
 
 // Reads styles, numbering and theme for `model` (or reuses what a caller already parsed for layout).
@@ -350,7 +355,8 @@ export async function openDocxEditContext(pkg: DocxPackage, model: DocxModel, re
 		},
 		strings: reuse.strings ?? DEFAULT_EDIT_STRINGS,
 		newStories: new Map(),
-		...(reuse.protectionUnlocked === true ? { protectionUnlocked: true } : {})
+		...(reuse.protectionUnlocked === true ? { protectionUnlocked: true } : {}),
+		...(reuse.format === "odt" ? { format: "odt" as const } : {})
 	}
 
 	// Under protection the track switch is the session's: limited to ranges (or comments, or controls), Word tracks

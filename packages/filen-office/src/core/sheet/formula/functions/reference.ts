@@ -2,6 +2,7 @@ import {
 	CellError,
 	EmptyValue,
 	FunctionArgumentType,
+	HyperFormula,
 	SimpleRangeValue,
 	type FunctionArgument,
 	type FunctionMetadata,
@@ -9,7 +10,7 @@ import {
 	type SimpleCellAddress
 } from "hyperformula"
 import { INDEX_REFERENCE_FUNCTION, INTERSECT_FUNCTION } from "../../functions/engineNames"
-import { cellRange, recordRead, shownFormulaAt } from "./indirect"
+import { cellRange, recordRead, recordSheetReader, sheetPosition, shownFormulaAt } from "./indirect"
 import { MAX_COLUMNS, MAX_ROWS } from "../../model/model"
 import { columnName } from "../../refs/cellRef"
 import { sheetNameNeedsQuotes } from "../../refs/formulaRefs"
@@ -19,6 +20,7 @@ import {
 	SheetFunctionPlugin,
 	unwrap,
 	valueError,
+	wholeSize,
 	type PluginAst,
 	type PluginCall,
 	type PluginRange,
@@ -28,14 +30,14 @@ import {
 	type RawEvaluation
 } from "./plugin"
 
-// A reference's rows and columns as Excel counts them: a whole column has the grid's every row, wherever the engine
-// ends reading it (formula/wholeRanges.ts).
-function heightOf(value: SimpleRangeValue, range: PluginRange | undefined): number {
-	return range !== undefined && range.end.row === Number.POSITIVE_INFINITY ? MAX_ROWS - range.start.row : value.height()
+// A reference's rows and columns as Excel counts them: a whole column has the grid's every row and its every column,
+// wherever the engine ends reading it (formula/wholeRanges.ts).
+function heightOf(value: SimpleRangeValue): number {
+	return wholeSize(value)?.rows ?? value.height()
 }
 
-function widthOf(value: SimpleRangeValue, range: PluginRange | undefined): number {
-	return range !== undefined && range.end.col === Number.POSITIVE_INFINITY ? MAX_COLUMNS - range.start.col : value.width()
+function widthOf(value: SimpleRangeValue): number {
+	return wholeSize(value)?.cols ?? value.width()
 }
 
 // INDEX's row_num, column_num and area_num, read after its array (INDEX_REFERENCE_FUNCTION reads that itself).
@@ -65,6 +67,13 @@ export class ReferenceFunctions extends SheetFunctionPlugin {
 				{ argumentType: FunctionArgumentType.BOOLEAN, defaultValue: true, emptyAsDefault: true },
 				{ argumentType: FunctionArgumentType.STRING, optionalArg: true }
 			]
+		},
+		// The reference is no dependency: only whether it is one is read (a function giving one is calculated).
+		ISREF: {
+			method: "isref",
+			parameters: [{ argumentType: FunctionArgumentType.ANY }],
+			doesNotNeedArgumentsToBeComputed: true,
+			vectorizationForbidden: true
 		},
 		HYPERLINK: {
 			method: "hyperlink",
@@ -112,6 +121,32 @@ export class ReferenceFunctions extends SheetFunctionPlugin {
 		return this.runFunctionWithReferenceArgument(ast.args, state, this.metadata("FORMULATEXT"), naError, at)
 	}
 
+	// ISREF(value) (support.microsoft.com "IS functions"): TRUE for a reference (a cell, a range, a defined name for
+	// one, or a function giving one: OFFSET, INDIRECT, INDEX), FALSE for anything else, an error among them
+	// (INDIRECT of a sheet that does not exist). The engine's own was TRUE for #REF! alone.
+	isref(ast: PluginCall, state: PluginState): unknown {
+		if (ast.args.length !== 1) return naError()
+
+		const [given] = ast.args
+
+		if (given === undefined) return naError()
+
+		const arg = unwrap(given) as PluginAst & { readonly procedureName?: string }
+
+		// (A reference to a sheet the workbook lacks never reaches the engine: formulaEngine.ts keeps the file's result.)
+		if (REFERENCES.has(arg.type)) return true
+		if (arg.type !== ("FUNCTION_CALL" as PluginAst["type"]) && arg.type !== ("NAMED_EXPRESSION" as PluginAst["type"])) return false
+
+		// INDEX gives a reference (INDEX(A1:B3,2,1) is B2's), which its value form reads out for one cell.
+		// Unwrapped otherwise: evaluateAst gives a one-cell reference's value, no longer the reference.
+		const value =
+			arg.procedureName === "INDEX"
+				? this.indexReference(arg as unknown as PluginCall, state)
+				: (this.interpreter as unknown as RawEvaluation).evaluateAstWithoutPostprocessing(arg, state)
+
+		return value instanceof SimpleRangeValue && value.range !== undefined
+	}
+
 	// A range where one value is wanted: its cell in the formula's row (a column of cells) or column (a row of cells),
 	// or in both (a block); #VALUE! when the formula's row or column misses it. The engine does this only on the
 	// formula's own sheet; Excel on any.
@@ -129,8 +164,8 @@ export class ReferenceFunctions extends SheetFunctionPlugin {
 		if (range === undefined) return value.data[0]?.[0] ?? valueError()
 
 		const { row, col } = state.formulaAddress
-		const height = heightOf(value, range)
-		const width = widthOf(value, range)
+		const height = heightOf(value)
+		const width = widthOf(value)
 		const rowOffset = height === 1 ? 0 : row - range.start.row
 		const colOffset = width === 1 ? 0 : col - range.start.col
 
@@ -214,8 +249,8 @@ export class ReferenceFunctions extends SheetFunctionPlugin {
 			if (area !== undefined && Math.trunc(area) !== 1) return area < 1 ? valueError() : refError()
 
 			const range = array.range
-			const height = heightOf(array, range)
-			const width = widthOf(array, range)
+			const height = heightOf(array)
+			const width = widthOf(array)
 			// One cell of the array, a reference's read alone (or, as a reference, that cell).
 			const at = (row: number, col: number): PluginValue | undefined =>
 				range === undefined
@@ -295,5 +330,148 @@ export class ReferenceFunctions extends SheetFunctionPlugin {
 
 			return label === undefined ? url : label === EmptyValue ? 0 : label
 		})
+	}
+}
+
+// The functions that read their argument as a reference, not as a value (the engine's doesNotNeedArgumentsToBeComputed:
+// what the reference holds is no dependency of theirs).
+const REFERENCE_READERS = ["ROW", "COLUMN", "ROWS", "COLUMNS", "ISFORMULA", "ISREF", "FORMULATEXT", "SHEET", "SHEETS"] as const
+
+// A name defined in terms of another, followed this far at most (a circle of names ends here).
+const MAX_NAME_DEPTH = 16
+
+// The parts of the engine's plugin instance a defined name is looked up with (protected on the class).
+interface NameHost {
+	readonly interpreter: {
+		readonly namedExpressions: {
+			nearestNamedExpression(name: string, sheet: number): { readonly address: SimpleCellAddress } | undefined
+		}
+	}
+	readonly dependencyGraph: {
+		readonly addressMapping: { getCell(address: SimpleCellAddress): object | undefined }
+		readonly lazilyTransformingAstService: unknown
+		readonly graph: {
+			hasNode(node: object): boolean
+			addEdge(from: object, to: object): void
+		}
+	}
+}
+
+type ReaderMethod = (this: NameHost, ast: PluginCall, state: PluginState) => unknown
+
+const REFERENCES: ReadonlySet<string> = new Set(["CELL_REFERENCE", "CELL_RANGE", "COLUMN_RANGE", "ROW_RANGE"])
+
+// The expression of the defined name `ast` is (in parentheses or not), as the engine holds it now (moved with the rows
+// and columns inserted and removed), names it is defined by followed, and the vertex of the name it is the expression
+// of; null for anything else. A name holds absolute references alone (the engine refuses others), which read the same
+// from any cell.
+function nameExpression(host: NameHost, ast: PluginAst, sheet: number): { expression: PluginAst; vertex: object } | null {
+	let node = unwrap(ast) as PluginAst & { readonly expressionName?: string }
+	let vertex: object | undefined
+
+	for (let depth = 0; depth < MAX_NAME_DEPTH && node.type === ("NAMED_EXPRESSION" as PluginAst["type"]); depth++) {
+		const found =
+			node.expressionName === undefined
+				? undefined
+				: host.interpreter.namedExpressions.nearestNamedExpression(node.expressionName, sheet)
+		const formula =
+			found === undefined
+				? undefined
+				: (host.dependencyGraph.addressMapping.getCell(found.address) as { getFormula?: unknown } | undefined)
+
+		if (formula === undefined || typeof formula.getFormula !== "function") return null
+
+		vertex = formula
+		node = unwrap(
+			(formula.getFormula as (service: unknown) => PluginAst).call(formula, host.dependencyGraph.lazilyTransformingAstService)
+		)
+	}
+
+	return vertex === undefined || node.type === ("NAMED_EXPRESSION" as PluginAst["type"]) ? null : { expression: node, vertex }
+}
+
+let readersInstalled = false
+
+// Makes the functions that read their argument as a reference read a defined name given to them as its expression
+// written in its place, as Excel does (ROWS(Data) is the rows of Data's reference, ROW(Data) its first row). The
+// engine read the name's value instead: one not calculated yet (nothing orders a name before what reads it so), and
+// none of them takes a value where a reference is wanted. A name whose expression is no plain reference
+// (OFFSET(…,COUNTA(A:A))) is calculated in place, and the formula joined to the name, so that it is calculated again
+// when what the expression reads changes, as the expression written in it would be (its calls' inputs are its
+// dependencies). Once, after the app's own functions are registered.
+export function installNamedReferenceArguments(): void {
+	if (readersInstalled) return
+
+	readersInstalled = true
+
+	for (const name of REFERENCE_READERS) {
+		const plugin = HyperFormula.getFunctionPlugin(name)
+		const method = plugin?.implementedFunctions[name]?.method
+
+		if (plugin === undefined || method === undefined) continue
+
+		const prototype = plugin.prototype as unknown as Record<string, ReaderMethod | undefined>
+		const run = prototype[method]
+
+		if (run === undefined) continue
+
+		prototype[method] = function (ast, state) {
+			let args: PluginAst[] | null = null
+
+			ast.args.forEach((arg, index) => {
+				const named =
+					arg.type === ("PARENTHESES" as PluginAst["type"]) || arg.type === ("NAMED_EXPRESSION" as PluginAst["type"])
+						? nameExpression(this, arg, state.formulaAddress.sheet)
+						: null
+
+				if (named === null) return
+
+				if (!REFERENCES.has(named.expression.type)) {
+					const graph = this.dependencyGraph.graph
+					const formula = this.dependencyGraph.addressMapping.getCell(state.formulaAddress)
+
+					if (formula !== undefined && graph.hasNode(named.vertex) && graph.hasNode(formula)) graph.addEdge(named.vertex, formula)
+				}
+
+				args ??= [...ast.args]
+				args[index] = named.expression
+			})
+
+			return run.call(this, args === null ? ast : { ...ast, args }, state)
+		}
+	}
+}
+
+let positionsInstalled = false
+
+// Makes SHEET answer a sheet's place among the workbook's sheets (support.microsoft.com "SHEET function"), not the engine's sheet
+// id it answered, which a sheet keeps when others are inserted, removed or moved; and records each formula calculating
+// SHEET or SHEETS, calculated again when the sheets change (formulaEngine.ts). Once, over the other wraps.
+export function installSheetPositions(): void {
+	if (positionsInstalled) return
+
+	positionsInstalled = true
+
+	for (const name of ["SHEET", "SHEETS"]) {
+		const plugin = HyperFormula.getFunctionPlugin(name)
+		const method = plugin?.implementedFunctions[name]?.method
+
+		if (plugin === undefined || method === undefined) continue
+
+		const prototype = plugin.prototype as unknown as Record<string, ((ast: PluginCall, state: PluginState) => unknown) | undefined>
+		const run = prototype[method]
+
+		if (run === undefined) continue
+
+		const positioned = name === "SHEET"
+
+		prototype[method] = function (ast, state) {
+			const result = run.call(this, ast, state)
+
+			recordSheetReader(state.formulaVertex)
+
+			// Every number SHEET answers is an engine sheet id + 1.
+			return positioned && typeof result === "number" ? sheetPosition(result - 1) : result
+		}
 	}
 }

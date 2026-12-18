@@ -60,6 +60,22 @@ export interface IndirectHost {
 	// Whether the workbook defines a name the engine was not given (one past what it reads): what reads it through
 	// INDIRECT keeps its result rather than taking the name for missing.
 	withheld(name: string): boolean
+	// The formula cells whose last calculation recorded reads, with those reads.
+	readers(): Iterable<IndirectReader>
+	// The grid index of the engine sheet `id` (the engine keeps a sheet's id when sheets are inserted, removed or
+	// moved); -1 for none.
+	position(id: number): number
+	// The formula vertex calculated SHEET or SHEETS, whose result changes when sheets are inserted, removed or moved.
+	sheetReader(vertex: SheetReader): void
+}
+
+// A formula vertex of the engine's, as a function's calculation is handed it.
+export type SheetReader = NonNullable<PluginState["formulaVertex"]>
+
+// A formula cell that read cells the engine did not link it to, and what it read.
+export interface IndirectReader {
+	readonly address: SimpleCellAddress
+	readonly reads: readonly IndirectRead[]
 }
 
 let host: IndirectHost | null = null
@@ -79,6 +95,47 @@ export function withIndirect<T>(next: IndirectHost | null, work: () => T): T {
 // Records what the formula at `formula` read where the engine did not link it, for the engine running now.
 export function recordRead(formula: SimpleCellAddress, read: IndirectRead): void {
 	host?.read(formula, read)
+}
+
+// Runs work whose reads are given to `into` instead of recorded as the reading cells': a calculation of cells at values
+// they do not hold (functions/table.ts).
+export function readsInto<T>(into: (formula: SimpleCellAddress, read: IndirectRead) => void, work: () => T): T {
+	const current = host
+
+	if (current === null) return work()
+
+	return withIndirect(
+		{
+			...current,
+			read: (formula, read) => {
+				if (read !== null) into(formula, read)
+			}
+		},
+		work
+	)
+}
+
+// The cells that read what the engine running now did not link them to; none outside one.
+export function indirectReaders(): Iterable<IndirectReader> {
+	return host === null ? [] : host.readers()
+}
+
+// Whether the workbook of the engine running now came from an .ods file (IndirectHost.calcA1); false outside one.
+export function calcWorkbook(): boolean {
+	return host !== null && host.calcA1()
+}
+
+// The 1-based grid position of the engine sheet `id`, for the engine running now; id + 1 outside one, where the engine's
+// ids are its sheets' order.
+export function sheetPosition(id: number): number {
+	const position = host === null ? -1 : host.position(id)
+
+	return (position < 0 ? id : position) + 1
+}
+
+// Records that the formula `vertex` (none for a formula calculated in no cell) read the sheets' order.
+export function recordSheetReader(vertex: SheetReader | undefined): void {
+	if (vertex !== undefined) host?.sheetReader(vertex)
 }
 
 // The formula at `at` as the user sees it, for the engine running now; null without one.

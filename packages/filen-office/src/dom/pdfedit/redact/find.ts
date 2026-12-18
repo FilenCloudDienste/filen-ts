@@ -1,16 +1,15 @@
 import type * as Mupdf from "mupdf"
 import {
-	foldCase,
 	isSearchableTerm,
 	matchPreset,
-	matchTerm,
 	quadBounds,
 	type RedactionFinding,
 	type RedactionMark,
 	type RedactionQuery,
 	type RedactQuad,
 	type RedactRect,
-	type TextMatch
+	type TextMatch,
+	TermMatcher
 } from "../../../core/pdfedit/redactVerify"
 import { markText } from "./marks"
 
@@ -139,13 +138,13 @@ export function findRedactions(document: Mupdf.PDFDocument, query: RedactionQuer
 	for (const pageIndex of indices) {
 		const page = document.loadPage(pageIndex)
 		const text = pageText(page)
-		const folded = foldCase(text.text)
+		const matcher = new TermMatcher(text.text)
 		const hits: { readonly match: TextMatch; readonly source: RedactionFinding["source"] }[] = []
 
 		page.destroy()
 
 		for (const { term, index } of terms) {
-			for (const match of matchTerm(text.text, term, folded)) hits.push({ match, source: { kind: "term", index } })
+			for (const match of matcher.match(term)) hits.push({ match, source: { kind: "term", index } })
 		}
 		for (const preset of query.presets) {
 			for (const match of matchPreset(text.text, preset)) hits.push({ match, source: { kind: "preset", preset } })

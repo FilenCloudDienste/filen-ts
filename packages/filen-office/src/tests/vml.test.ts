@@ -12,6 +12,7 @@ import {
 import type { ImageResolver } from "../core/drawingml/picture"
 import { convertVml, emitVmlPath, evaluateFormulas, parseLength, parseVmlColor, tokenizePath, type VmlConversion } from "../core/vml/index"
 import { MAX_PATH_COMMANDS } from "../core/vml/path"
+import { parseAngleValue, parseStyle, parseTransform } from "../core/vml/style"
 import { readVml, showNoteShape } from "../core/xlsx/comments/vml"
 import { decodeUtf8, encodeUtf8, parseXml, type XmlDocument } from "../core/xml/index"
 import { budget, cpuMs } from "./timing"
@@ -228,6 +229,28 @@ describe("VML shapes", () => {
 		expect(Array.from(fill.stops.colors)).toEqual([rgba("FFFFFF", 0.5), rgba("000000", 0.5)])
 	})
 
+	it("recolours pattern fills with the fill colour and color2, tiled as an 8x8 mask", () => {
+		const { list } = convert(
+			'<v:rect style="width:40px;height:40px" fillcolor="red"><v:fill r:id="rId7" type="pattern" color2="blue" opacity=".5"/></v:rect>'
+		)
+		const fill = fillOf(list, 0) as { kind: string; image: number; stretch: unknown; tile: { width: number; height: number } }
+
+		expect(fill).toMatchObject({ kind: "image", stretch: undefined, tile: { width: 8, height: 8, matrix: [1, 0, 0, 1, 0, 0] } })
+		// The mask's black pixels take the fill colour, its white ones color2.
+		expect(list.images[fill.image]).toMatchObject({
+			partName: "/word/media/image1.png",
+			alpha: 0.5,
+			duotone: [rgba("FF0000", 1), rgba("0000FF", 1)]
+		})
+
+		// color2 defaults to white; a tile keeps its picture's own colours.
+		const plain = convert('<v:rect style="width:40px;height:40px" fillcolor="red"><v:fill r:id="rId7" type="pattern"/></v:rect>').list
+		const tiled = convert('<v:rect style="width:40px;height:40px" fillcolor="red"><v:fill r:id="rId7" type="tile"/></v:rect>').list
+
+		expect(plain.images[0]?.duotone).toEqual([rgba("FF0000", 1), rgba("FFFFFF", 1)])
+		expect(tiled.images[0]?.duotone).toBeNull()
+	})
+
 	it("turns gradient angles counter-clockwise, as VML does", () => {
 		const angle = (value: string): number => {
 			const { list } = convert(
@@ -242,6 +265,32 @@ describe("VML shapes", () => {
 		expect(angle("90")).toBe(180)
 		expect(angle("-90")).toBe(0)
 		expect(angle("-135")).toBe(45)
+		expect(angle("5898240fd")).toBe(180)
+	})
+
+	it("reads v:arc angles in fixed-point degrees", () => {
+		const arc = (start: string, end: string): number[] => {
+			const { list } = convert(`<v:arc style="width:40px;height:40px" startangle="${start}" endangle="${end}" strokecolor="red"/>`)
+
+			return Array.from(list.coords.slice(0, list.coordCount))
+		}
+
+		expect(arc("2949120fd", "11796480fd")).toEqual(arc("45", "180"))
+		expect(arc("2949120fd", "11796480fd")).not.toEqual(arc("0", "0"))
+	})
+
+	it("rotates shapes by fixed-point degree angles", () => {
+		const child = (rotation: string): string =>
+			JSON.stringify(
+				convert(
+					`<v:group style="width:100px;height:100px" coordsize="100,100"><v:rect style="position:absolute;left:10;top:10;width:40;height:20;rotation:${rotation}" fillcolor="blue"/></v:group>`
+				).list,
+				(_key, value: unknown) => (ArrayBuffer.isView(value) ? Array.from(value as Float32Array) : value)
+			)
+
+		expect(convert('<v:rect style="width:20px;height:10px;rotation:5898240fd" fillcolor="blue"/>').placement.rotation).toBe(90)
+		expect(child("5898240fd")).toBe(child("90"))
+		expect(child("5898240fd")).not.toBe(child("0"))
 	})
 
 	it("draws stroke ends flat unless endcap says otherwise", () => {
@@ -532,6 +581,18 @@ describe("VML values", () => {
 		expect(parseLength("1e2px")).toEqual({ value: 100, unit: true })
 		expect(parseLength("5.pt")).toBeUndefined()
 		expect(parseVmlColor("fill darken(118) [64]", undefined, "FFFFFF")).toBe("767676")
+	})
+
+	it("parses angles in degrees and fixed-point degrees", () => {
+		expect(parseAngleValue("90", 0)).toBe(90)
+		expect(parseAngleValue("-45.5", 0)).toBe(-45.5)
+		expect(parseAngleValue("5898240fd", 0)).toBe(90)
+		expect(parseAngleValue("5898240f", 0)).toBe(90)
+		expect(parseAngleValue(" -2949120FD ", 0)).toBe(-45)
+		expect(parseAngleValue("fd", 7)).toBe(7)
+		expect(parseAngleValue("90deg", 7)).toBe(7)
+		expect(parseAngleValue(undefined, 7)).toBe(7)
+		expect(parseTransform(parseStyle("position:absolute;rotation:5898240fd;flip:x")).rotation).toBe(90)
 	})
 
 	it("tokenises paths with empty members and @ references", () => {
