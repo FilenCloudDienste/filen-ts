@@ -30,6 +30,8 @@ import { fetchFontAssets } from "@filen/office/dom/docx"
 import { OFFICE_FONT_URLS } from "virtual:office-fonts"
 import { onRibbonEscape } from "@/features/office/components/ribbon/ribbonFocus"
 import { paneAfter } from "@/features/spreadsheet/components/sheetPanes"
+import { CellStylesPane } from "@/features/spreadsheet/toolbar/cellStyles"
+import { setCellStylesPaneOpen, useCellStylesPaneOpen } from "@/features/spreadsheet/toolbar/cellStylesState"
 import { useEditorLayerKeys } from "@/lib/keymap/editorLayerKeys"
 import "@filen/office/css/sheet.css"
 import "@/features/spreadsheet/sheetTheme.css"
@@ -82,7 +84,7 @@ import { browserLanguage, sheetShortcutFormats } from "@/features/spreadsheet/fo
 import { useRegionalLanguage } from "@/features/office/lib/regionalFormat"
 import { PreviewErrorState } from "@/features/preview/components/previewErrorState"
 import { sheetBindings } from "@/features/spreadsheet/lib/keymap"
-import { freezeEnabled, freezeTo } from "@/features/spreadsheet/menus/structureCommands"
+import { freezeEnabled, freezeTo, splitWindow } from "@/features/spreadsheet/menus/structureCommands"
 import { requestChart } from "@/features/spreadsheet/charts/chartRequests"
 import { requestImage } from "@/features/spreadsheet/objects/insertRequests"
 import { objectsEditable } from "@/features/spreadsheet/objects/objects.logic"
@@ -93,10 +95,12 @@ import { usePreviewDownloadable } from "@/features/preview/lib/accessMode"
 import { useSheetAutosave } from "@/features/spreadsheet/save/useSheetAutosave"
 import { useSheetFill } from "@/features/spreadsheet/fill/useSheetFill"
 import { useSheetObjects } from "@/features/spreadsheet/objects/useSheetObjects"
+import { useSheetFormControls } from "@/features/spreadsheet/objects/useSheetFormControls"
 import { useSheetCharts } from "@/features/spreadsheet/charts/useSheetCharts"
 import { useSheetPivots } from "@/features/spreadsheet/pivot/useSheetPivots"
 import { useSheetNames } from "@/features/spreadsheet/names/useSheetNames"
 import { useSheetFormulaTools } from "@/features/spreadsheet/formulas/useSheetFormulaTools"
+import { useSheetSpelling } from "@/features/spreadsheet/spelling/useSheetSpelling"
 import { useSheetAnnotations } from "@/features/spreadsheet/comments/useSheetAnnotations"
 import { useSheetSortFilter } from "@/features/spreadsheet/data/filterExtension"
 import { useSheetDataTools } from "@/features/spreadsheet/data/dataToolsExtension"
@@ -110,6 +114,7 @@ import { useSheetPrint } from "@/features/spreadsheet/print/useSheetPrint"
 import { commitForExport, liveConversion } from "@/features/spreadsheet/save/sheetConvert"
 import { resolveTheme, useTheme } from "@/providers/themeProvider"
 import { log } from "@/lib/log"
+import { loadFormulaBarShown, useFormulaBarShown } from "@/features/spreadsheet/components/formulaBarShown"
 
 // The view's shortcuts that act on the whole workbook, taken from anywhere in its layer too.
 const LAYER_SHORTCUTS: ReadonlySet<SheetShortcut> = new Set<SheetShortcut>([
@@ -283,6 +288,9 @@ export function SheetBody({
 	// A chartsheet or dialog sheet has no cells; a macro sheet's are shown, not edited (the session refuses both).
 	const cellless = celllessSheet(grid)
 	const cellsWritable = canEdit && cellsEditable(grid)
+	const ods = kind === "ods" || kind === "ots"
+	// A text file holds no styles; an OpenDocument one keeps no named styles it is given.
+	const stylesPaneShown = useCellStylesPaneOpen(model) && !text && !ods
 
 	useEffect(
 		() =>
@@ -305,6 +313,19 @@ export function SheetBody({
 	useEffect(() => {
 		model.setReadOnly(!mayEdit)
 	}, [model, mayEdit])
+
+	const formulaBarShown = useFormulaBarShown(state => state.shown)
+	// Go To asked while the formula bar is off: its name box shows alone until focus leaves it.
+	const [goToShown, setGoToShown] = useState(false)
+
+	// The bar shown again holds the box itself.
+	if (goToShown && formulaBarShown) {
+		setGoToShown(false)
+	}
+
+	useEffect(() => {
+		void loadFormulaBarShown()
+	}, [])
 
 	useEffect(() => {
 		// Nothing here will save it: the session lets go of what only a save needs.
@@ -489,7 +510,6 @@ export function SheetBody({
 	const whatIf = useSheetWhatIf({ grid, kind, canEdit: cellsWritable, text })
 	const externalLinks = useSheetExternalLinks({ grid, kind, canEdit: cellsWritable, text })
 	const conditional = useSheetConditional({ grid, model, gridRef, session: handle.session, canEdit: cellsWritable, text, run })
-	const ods = kind === "ods" || kind === "ots"
 	const sparklines = useSheetSparklines({ grid, canEdit: cellsWritable, text, ods })
 	const formula = useSheetFormula({ grid, gridRef, handle, canEdit: cellsWritable, run })
 	const fill = useSheetFill({ grid, session: handle.session, canEdit: cellsWritable, run })
@@ -518,6 +538,7 @@ export function SheetBody({
 	const pivots = useSheetPivots({ grid, handle, canEdit: cellsWritable, text })
 	const names = useSheetNames({ grid, canEdit: cellsWritable, text })
 	const formulaTools = useSheetFormulaTools({ grid, gridRef, canEdit: cellsWritable, text })
+	const spelling = useSheetSpelling({ grid, gridRef, canEdit: cellsWritable })
 	// Pictures, shapes and chart frames: their overlay goes first, under the other features' cards and popovers.
 	const objects = useSheetObjects({
 		grid,
@@ -530,15 +551,19 @@ export function SheetBody({
 		onEditObject: charts.onEditObject,
 		bindings
 	})
+	// Form controls: over the objects, under the other features' cards and popovers.
+	const formControls = useSheetFormControls({ grid, gridRef, handle, canEdit, text, ods })
 	// Features' parts of the view (sheetExtension.ts), in this order: their grid layers, overlays, menu groups,
 	// dialogs and shortcuts (the first to take a pointer press or a shortcut has it). The touch menu is the last
 	// overlay.
 	const extensions: readonly SheetBodyExtension[] = [
 		objects,
+		formControls,
 		charts.extension,
 		pivots.extension,
 		names,
 		formulaTools,
+		spelling,
 		annotations,
 		sortFilter,
 		dataTools,
@@ -559,6 +584,13 @@ export function SheetBody({
 
 	function freezeOrigin(): FreezeCell {
 		return viewOrigin(gridRef.current?.renderer.currentView() ?? null)
+	}
+
+	// View ▸ Split: the window split at the active cell as the grid shows it, or the split removed.
+	function split(): void {
+		const renderer = gridRef.current?.renderer
+
+		splitWindow(grid, renderer?.currentView() ?? null, (renderer?.zoomPercent() ?? 100) / 100)
 	}
 
 	// Home ▸ Cells ▸ Format ▸ AutoFit: the selection's rows or columns as the grid measures them, as a header's double
@@ -666,12 +698,20 @@ export function SheetBody({
 
 				return target !== null
 			}
-			// F5 and Ctrl+G: Excel's Go To is the name box here, focused with its text selected (its onFocus). Taken on a
-			// chartsheet too, where the box is disabled, so the key never reloads the page.
-			case "goTo":
-				containerRef.current?.querySelector<HTMLInputElement>("[data-sheet-name-box]")?.focus()
+			// F5 and Ctrl+G: Excel's Go To is the name box here, focused with its text selected (its onFocus); with the
+			// formula bar off, the box shows alone in its strip. Taken on a chartsheet too, where the box is disabled, so
+			// the key never reloads the page.
+			case "goTo": {
+				const box = containerRef.current?.querySelector<HTMLInputElement>("[data-sheet-name-box]") ?? null
+
+				if (box !== null) {
+					box.focus()
+				} else if (!cellless) {
+					setGoToShown(true)
+				}
 
 				return true
+			}
 			// Shift+F10: the grid's menu, at the active cell.
 			case "contextMenu": {
 				const cells = containerRef.current?.querySelector(".fo-sheet-scroller")
@@ -872,6 +912,7 @@ export function SheetBody({
 		autofit,
 		freeze,
 		freezeOrigin,
+		split,
 		commands: ribbonCommands(extensions)
 	}
 	const ribbon = useRibbonRelay(ribbonActions)
@@ -977,6 +1018,13 @@ export function SheetBody({
 					formula={formula}
 					formulaHelper={!text}
 					text={text}
+					hidden={!formulaBarShown}
+					{...(goToShown &&
+						!formulaBarShown && {
+							goTo: () => {
+								setGoToShown(false)
+							}
+						})}
 				>
 					{grid.failed !== null ? (
 						<span
@@ -1108,13 +1156,21 @@ export function SheetBody({
 						</div>
 					</SheetGridMenu>
 				</div>
-				{charts.panel === null && pivots.panel === null ? null : (
+				{charts.panel === null && pivots.panel === null && !stylesPaneShown ? null : (
 					<div
 						data-sheet-pane="panel"
 						className="border-border max-sm:absolute max-sm:inset-x-0 max-sm:bottom-0 max-sm:z-20 max-sm:h-[55%] max-sm:border-t sm:w-80 sm:shrink-0 sm:border-l"
 					>
-						{/* The chart editor, opened on purpose, goes over the field list. */}
-						{charts.panel ?? pivots.panel}
+						{/* The chart editor, opened on purpose, goes over the field list, and both over the Styles pane. */}
+						{charts.panel ?? pivots.panel ?? (
+							<CellStylesPane
+								model={model}
+								canEdit={cellsWritable}
+								onClose={() => {
+									setCellStylesPaneOpen(model, false)
+								}}
+							/>
+						)}
 					</div>
 				)}
 			</div>

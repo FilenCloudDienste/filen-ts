@@ -200,8 +200,22 @@ function view(table: OdsTableView | undefined, settings: OdsSettings, active: bo
 	const frozenRows = table.verticalSplitMode === 2 ? Math.max(0, table.verticalSplitPosition - table.positionTop) : 0
 	const row = Math.max(0, table.cursorRow)
 	const col = Math.max(0, table.cursorCol)
+	// A split window (mode 1): the positions are pixels from the cells' top left, the right and bottom panes start at
+	// PositionRight and PositionBottom. Frozen panes on either axis win, as a view holds one kind.
+	const splitX = table.horizontalSplitMode === 1 ? Math.max(0, table.horizontalSplitPosition) : 0
+	const splitY = table.verticalSplitMode === 1 ? Math.max(0, table.verticalSplitPosition) : 0
+	const split =
+		frozenCols === 0 && frozenRows === 0 && (splitX > 0 || splitY > 0)
+			? {
+					x: splitX,
+					y: splitY,
+					topLeftRow: splitY > 0 ? Math.max(0, table.positionBottom) : Math.max(0, table.positionTop),
+					topLeftCol: splitX > 0 ? Math.max(0, table.positionRight) : Math.max(0, table.positionLeft)
+				}
+			: null
 
 	return {
+		...(split !== null && { split }),
 		frozen:
 			frozenCols > 0 || frozenRows > 0
 				? {

@@ -150,7 +150,8 @@ describe("OpenFormula to Excel's grammar", () => {
 	})
 
 	it("refuses what has no Excel equivalent, never guessing", () => {
-		expect(refused("of:=ORG.OPENOFFICE.WEEKS(1;2;0)")).toBe("function ORG.OPENOFFICE.WEEKS")
+		expect(refused("of:=1+ORG.OPENOFFICE.CURRENT()")).toBe("function ORG.OPENOFFICE.CURRENT")
+		expect(refused("of:=ORG.OPENOFFICE.UNKNOWN(1)")).toBe("function ORG.OPENOFFICE.UNKNOWN")
 		expect(refused("of:=FORMULA([.A1])")).toBe("function FORMULA")
 		// A 3-D span whose first end names no sheet: the formula's own has no name in the store's grammar.
 		expect(refused("of:=SUM([.A1:$Sheet2.B2])")).toBe("3D reference")

@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest"
 import { bytesSource } from "@filen/office/core/opc"
 import { DocError } from "@filen/office/core/doc"
 import { decodeUtf8, parseXml } from "@filen/office/core/xml"
-import { convertDocToDocx, type DocConversionResult } from "../core/doc/toDocx/index"
+import { convertDocToDocx, docxPackage, type DocConversionResult } from "../core/doc/toDocx/index"
+import { CfbFile } from "../core/cfb/index"
+import { openDocxPackage } from "../core/docx/package"
 import { legacyPasswordVerifier, readProtectionHash } from "../core/docx/protection/hash"
 import { hashLegacyProtectionKey, verifyProtectionPassword } from "../dom/protection"
 import { compatElements, settingsPart } from "../core/doc/toDocx/settings"
@@ -452,8 +454,83 @@ describe("Word binary to WordprocessingML", () => {
 		expect(empty.notConverted).toEqual([])
 	})
 
+	it("keeps the VBA project as a .docm's vbaProject.bin when asked", async () => {
+		const CLSID = "{12345678-9ABC-DEF0-1234-56789ABCDEF0}"
+		const source = await buildDoc({
+			pieces: [{ text: "x\r" }],
+			streams: [
+				{ path: ["Macros"], storage: true, clsid: CLSID },
+				{ path: ["Macros", "PROJECT"], bytes: Uint8Array.of(1, 2, 3) },
+				{ path: ["Macros", "PROJECTwm"], bytes: Uint8Array.of(4) },
+				{ path: ["Macros", "VBA", "dir"], bytes: new Uint8Array(16).fill(7) },
+				{ path: ["Macros", "VBA", "_VBA_PROJECT"], bytes: Uint8Array.of(0xcc, 0x61, 0xff, 0xff, 0) },
+				{ path: ["Macros", "VBA", "Empty"], storage: true }
+			]
+		})
+		const result = await convertDocToDocx(bytesSource(source), { keepMacros: true })
+		const project = result.parts.get("word/vbaProject.bin")
+
+		expect(result.macros).toBe(true)
+		expect(result.notConverted).toEqual([])
+		if (project === undefined) throw new Error("no vbaProject.bin")
+
+		// The Macros storage's entries at the root of a compound file of their own, CLSIDs kept.
+		const cfb = await CfbFile.open(bytesSource(project))
+
+		expect(cfb.root.clsid).toBe(CLSID)
+		expect([...(await cfb.read("PROJECT"))]).toEqual([1, 2, 3])
+		expect([...(await cfb.read("PROJECTwm"))]).toEqual([4])
+		expect([...(await cfb.read("VBA/dir"))]).toEqual(new Array<number>(16).fill(7))
+		expect([...(await cfb.read("VBA/_VBA_PROJECT"))]).toEqual([0xcc, 0x61, 0xff, 0xff, 0])
+		expect(cfb.entry("VBA/Empty")?.kind).toBe("storage")
+
+		expect(part(result, "[Content_Types].xml")).toContain(
+			'<Override PartName="/word/document.xml" ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"/>'
+		)
+		expect(part(result, "[Content_Types].xml")).toContain(
+			'<Override PartName="/word/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/>'
+		)
+		expect(part(result, "word/_rels/document.xml.rels")).toMatch(
+			/Type="http:\/\/schemas\.microsoft\.com\/office\/2006\/relationships\/vbaProject" Target="vbaProject\.bin"/u
+		)
+
+		// The docx reader opens it as a macro-enabled document holding a VBA project.
+		const opened = await openDocxPackage(bytesSource(await docxPackage(result.parts)))
+
+		if (!opened.ok) throw new Error(opened.reason)
+
+		expect(opened.package.facts).toMatchObject({ variant: "docm", macros: true })
+		expect(docxBodyText(await reopen(result))).toBe("x")
+
+		// Without the option (a .docx target) the project is left out and reported.
+		const plain = await convertDocToDocx(bytesSource(source))
+
+		expect(plain.macros).toBe(false)
+		expect(plain.parts.has("word/vbaProject.bin")).toBe(false)
+		expect(part(plain, "[Content_Types].xml")).not.toContain("macroEnabled")
+		expect(plain.notConverted).toEqual([{ kind: "macros", count: 1 }])
+	})
+
+	it("reports the macros as unsigned only when none of the project's signatures is kept", async () => {
+		const source = await buildDoc({
+			pieces: [{ text: "x\r" }],
+			streams: [
+				{ path: ["Macros", "PROJECT"], bytes: Uint8Array.of(1) },
+				{ path: ["Macros", "VBA", "dir"], bytes: new Uint8Array(16) },
+				{ path: ["Macros", "\u0005DigitalSignature"], bytes: Uint8Array.of(1, 2, 3) },
+				{ path: ["Macros", "\u0005DigitalSignatureEx"], bytes: Uint8Array.of(4, 5) }
+			]
+		})
+		const result = await convertDocToDocx(bytesSource(source), { keepMacros: true })
+
+		expect(result.parts.has("word/vbaProject.bin")).toBe(true)
+		expect(result.parts.has("word/_rels/vbaProject.bin.rels")).toBe(false)
+		expect([...result.parts.keys()].some(name => name.startsWith("word/vbaProjectSignature"))).toBe(false)
+		expect(result.notConverted).toEqual([{ kind: "macroSignature", count: 2 }])
+	})
+
 	it("refuses what it cannot read with the reader's typed error", async () => {
-		const legacy = await buildDoc({ pieces: [{ text: "old\r" }], nFib: 0x65, wIdent: 0xa5dc })
+		const legacy = await buildDoc({ pieces: [{ text: "old\r" }], nFib: 0x2d, wIdent: 0xa5dc })
 		const encrypted = await buildDoc({ pieces: [{ text: "x\r" }], flags: 0x0200 | 0x0100, tablePrefix: Uint8Array.of(1, 0, 1, 0) })
 
 		await expect(convertDocToDocx(bytesSource(legacy))).rejects.toMatchObject({ name: "DocError", code: "legacyVersion" })

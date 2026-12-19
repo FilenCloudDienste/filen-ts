@@ -40,6 +40,7 @@ export { deleteSheet, moveSheet, setSheetState, setTabColor, sheetOpsFeature } f
 export { MAX_HIDDEN_ROWS, hideAxis, hideFeature } from "./hide"
 export { outlineAxis, outlineFeature } from "./outline"
 export { freezeFeature, freezePanes } from "./freeze"
+export { showView, showViewFeature } from "./showView"
 export { mergeCells, mergeFeature, unmergeCells } from "./merge"
 export {
 	DEFAULT_SHEET_ALLOWS,

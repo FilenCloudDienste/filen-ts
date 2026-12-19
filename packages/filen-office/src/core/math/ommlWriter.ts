@@ -76,6 +76,8 @@ export type OmmlNode =
 export interface OmmlWriteOptions {
 	// m:oMathPara around the m:oMath (an equation on its own line).
 	readonly display: boolean
+	// WordprocessingML run properties (a w:rPr element) every m:r carries.
+	readonly runProperties?: string
 }
 
 // Objects nested in objects beyond this are not written (the LaTeX reader refuses deeper input).
@@ -88,6 +90,11 @@ export const OMML_NAMESPACE = "http://schemas.openxmlformats.org/officeDocument/
 class Writer {
 	out = ""
 	private depth = 0
+	private readonly runProperties: string
+
+	constructor(runProperties = "") {
+		this.runProperties = runProperties
+	}
 
 	empty(local: string, value?: string): void {
 		this.out += value === undefined ? `<m:${local}/>` : `<m:${local} m:val="${escapeAttribute(value)}"/>`
@@ -156,6 +163,7 @@ class Writer {
 
 		const spaced = /^\s|\s$/.test(node.text)
 
+		this.out += this.runProperties
 		this.out += `<m:t${spaced ? ' xml:space="preserve"' : ""}>${escapeText(node.text)}</m:t></m:r>`
 	}
 
@@ -311,7 +319,7 @@ class Writer {
 // display equation each top-level break starts the next m:oMath. Throws a RangeError for content nested
 // beyond MAX_OMML_NESTING.
 export function writeOmml(content: OmmlContent, options: OmmlWriteOptions): string {
-	const writer = new Writer()
+	const writer = new Writer(options.runProperties)
 	const lines: OmmlNode[][] = [[]]
 
 	for (const node of content) {

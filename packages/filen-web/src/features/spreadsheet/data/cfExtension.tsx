@@ -1,4 +1,4 @@
-import { useState, type RefObject } from "react"
+import { useEffect, useRef, useState, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import {
@@ -8,6 +8,7 @@ import {
 	type SheetCfRuleSpec,
 	type SheetCommand,
 	type SheetId,
+	type SheetInvalidResume,
 	type SheetRefusal,
 	type SheetSessionApi,
 	type SheetValidationAlert,
@@ -30,6 +31,7 @@ import { NEW_RULE } from "@/features/spreadsheet/data/dvDialog.logic"
 import { ValidationDialog } from "@/features/spreadsheet/data/dvDialog"
 import { ValidationOverlay } from "@/features/spreadsheet/data/dvOverlay"
 import { columnListKey, columnListShown, listCellKey, listShown } from "@/features/spreadsheet/data/dvOverlay.logic"
+import { circlesLayer } from "@/features/spreadsheet/data/dvCircles"
 import { CF_STYLES, editorStart, type CfMenuAction, type CfQuick } from "@/features/spreadsheet/data/cf.logic"
 import { CfManageDialog, CfQuickDialog, CfRuleDialog } from "@/features/spreadsheet/data/cfDialogs"
 import { themeSwatchRows, type SheetSwatch } from "@/features/spreadsheet/toolbar/toolbar.logic"
@@ -39,7 +41,8 @@ import { themeSwatchRows, type SheetSwatch } from "@/features/spreadsheet/toolba
 // validation's values open from beside the cell (or with Alt+Down; on another cell Alt+Down lists the column's
 // entries), its input message shows under it, and the grid's menu opens the Data validation dialog. The ribbon's
 // Conditional formatting menu adds rules to the selection (presets, quick dialogs, the rule editor), clears them and
-// opens the rules manager.
+// opens the rules manager. Circle invalid data marks the cells of the sheet on show whose values break their
+// validation, read again after each edit and on another sheet until the circles are cleared.
 
 // Where a typed entry goes once checked: the session's answer, then the user's for an alert.
 export async function checkEntry(
@@ -91,11 +94,76 @@ export function useSheetConditional({
 		readonly at: { readonly row: number; readonly col: number }
 	} | null>(null)
 	const [theme, setTheme] = useState<SheetSwatch[][] | null>(null)
-	const { sheet, selection } = grid
+	// How often Circle invalid data was asked since the circles were last cleared (0: off), and the cells circled
+	// with the sheet they were read on.
+	const [circling, setCircling] = useState(0)
+	const [circled, setCircled] = useState<{ readonly sheet: SheetId; readonly cells: Uint32Array } | null>(null)
+	// The next answer is the one Circle invalid data asked for: it says when nothing or not everything is circled.
+	const announce = useRef(false)
+	const { sheet, selection, edits } = grid
 	const checking = canEdit && !text
+	const circles = circling > 0 && circled?.sheet === sheet && circled.cells.length > 0 ? circled.cells : null
+
+	useEffect(() => {
+		if (circling === 0) return undefined
+
+		// Queries run one at a time: a scan no longer wanted stops, and one another call was queued behind (an entry's
+		// check, an edit, a tile request) stops for it and is asked again with where it stopped, landing after it and
+		// going on from there unless the sheet changed meanwhile.
+		const controller = new AbortController()
+		const signal = controller.signal
+		const ask = (resume: SheetInvalidResume | null): void => {
+			session.query("validation.invalid", resume === null ? { sheet } : { sheet, resume }, { signal }).then(
+				found => {
+					if (signal.aborted) return
+					if (found.resume !== null) {
+						ask(found.resume)
+
+						return
+					}
+
+					setCircled({ sheet, cells: found.cells })
+
+					if (!announce.current) return
+
+					announce.current = false
+
+					if (found.cells.length === 0) toast.info(t("previewSheetNoInvalidData"), { id: "sheetInvalidData" })
+					else if (found.more)
+						toast.info(t("previewSheetInvalidDataMore", { limit: found.cells.length / 2 }), { id: "sheetInvalidData" })
+				},
+				() => {
+					if (signal.aborted || !announce.current) return
+
+					announce.current = false
+					toast.error(t("previewSheetInvalidDataFailed"), { id: "sheetInvalidData" })
+				}
+			)
+		}
+
+		ask(null)
+
+		return () => {
+			controller.abort()
+		}
+	}, [circling, session, sheet, edits, t])
+
+	function circleInvalid(): void {
+		announce.current = true
+		// Asked again while on: read again though nothing was edited.
+		setCircling(count => count + 1)
+	}
+
+	function clearCircles(): void {
+		announce.current = false
+		setCircling(0)
+		setCircled(null)
+	}
+
 	const gridExtension: SheetGridExtension = {
 		id: "conditional",
 		decorators: [CF_BAR_DECORATOR, CF_ICON_DECORATOR],
+		...(circles !== null && { layers: [circlesLayer(circles)] }),
 		// Asked before a typed entry is written.
 		entry: entry => (checking ? checkEntry(session, entry, alerts.ask) : "commit")
 	}
@@ -234,8 +302,13 @@ export function useSheetConditional({
 				onOpenList={setOpenList}
 			/>
 		),
+		...(!text && {
+			ribbon: {
+				...(checking && { dataValidation: openDialog, conditionalFormat }),
+				validationCircles: { circle: circleInvalid, clear: circling > 0 ? clearCircles : undefined }
+			}
+		}),
 		...(checking && {
-			ribbon: { dataValidation: openDialog, conditionalFormat },
 			menuItems: (
 				<ContextMenuItem
 					data-sheet-menu="validation"

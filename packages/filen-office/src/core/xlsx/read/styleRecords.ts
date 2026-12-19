@@ -1,6 +1,7 @@
 import type { SheetBorderStyle, SheetHorizontalAlign, SheetPatternType, SheetUnderline, SheetVerticalAlign } from "../../sheet/protocol"
 import type { XmlDocument } from "../../xml/index"
 import {
+	XF_APPLY_PARTS,
 	XfApply,
 	type XlsxAlignment,
 	type XlsxBorder,
@@ -406,7 +407,13 @@ export function readXf(document: XmlDocument, node: number, styleRecord: boolean
 	const values = document.attributeValues(node, styleRecord ? XF_ATTRIBUTES : CELL_XF_ATTRIBUTES)
 	let flags = 0
 
-	for (let k = 0; k < APPLY_BITS.length; k++) if (parseBoolean(values[k]) === true) flags |= APPLY_BITS[k] as number
+	for (let k = 0; k < APPLY_BITS.length; k++) {
+		const bit = APPLY_BITS[k] as number
+		const value = parseBoolean(values[k])
+
+		// In a cellStyleXfs record an absent apply attribute is the part included (as Excel reads it).
+		if (value === true || (value === undefined && styleRecord && (bit & XF_APPLY_PARTS) !== 0)) flags |= bit
+	}
 
 	const xf: Mutable<XlsxXf> = {
 		numFmtId: Math.max(0, intValue(values[XF_IDS], 0)),

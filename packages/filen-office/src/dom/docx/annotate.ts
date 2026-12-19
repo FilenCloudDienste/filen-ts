@@ -10,6 +10,7 @@ import {
 	type StoryPart
 } from "../../core/docx/index"
 import { MAX_COMMENT_CHARS, MAX_RECTS, dateOf, preview } from "../../core/docx/model/comments"
+import { commentShown, revisionShown, type RevisionMarks } from "../../core/docx/layout/styles"
 import { Ns } from "../../core/docx/model/namespaces"
 import { FRAGMENT_FLOATS, FRAGMENT_INTS, HitTester, LINE_FLOATS, LINE_INTS, LineInt, type StyleTable } from "../../core/text/index"
 import type { DocxPdfComment } from "../../core/docx/pdf/types"
@@ -740,11 +741,13 @@ interface NotePlace {
 // Comments (`count`, in document order) as PDF notes: each where its commented text starts (`place`; a reply with
 // none laid out where the comment it replies to is), its reply linked to it (`parent`: index, -1 for none). Comments
 // with no place on the pages are left out.
+// `shown`: Show Markup's filter, by the author of each comment's thread (its first comment).
 function pdfComments(
 	count: number,
 	place: (index: number) => NotePlace | undefined,
 	parentOf: (index: number) => number,
-	fields: (index: number) => Pick<DocxPdfComment, "author" | "date" | "text">
+	fields: (index: number) => Pick<DocxPdfComment, "author" | "date" | "text">,
+	shown?: { readonly filter: RevisionMarks; readonly authorOf: (index: number) => string | undefined }
 ): DocxPdfComment[] {
 	// Per comment its index in the output (-1: left out), and per output entry its comment.
 	const indices = new Int32Array(count).fill(-1)
@@ -752,6 +755,17 @@ function pdfComments(
 	const out: DocxPdfComment[] = []
 
 	for (let index = 0; index < count; index++) {
+		if (shown !== undefined) {
+			let root = index
+
+			for (let up = parentOf(index), hops = 0; up >= 0 && hops < MAX_THREAD_DEPTH; hops++) {
+				root = up
+				up = parentOf(up)
+			}
+
+			if (!commentShown(shown.filter, shown.authorOf(root))) continue
+		}
+
 		let at = place(index)
 
 		for (let up = parentOf(index), hops = 0; at === undefined && up >= 0 && hops < MAX_THREAD_DEPTH; hops++) {
@@ -792,12 +806,14 @@ export interface DocxPdfMarkup {
 	readonly bars: ReadonlyMap<number, Float32Array>
 }
 
+// `filter`: Show Markup's (comments and changes left out by kind and author).
 export function collectPdfMarkup(
 	model: DocxModel,
 	pages: readonly PageDisplayList[],
 	view: RevisionView,
 	want: { readonly comments: boolean; readonly bars: boolean },
-	styles?: StyleTable
+	styles?: StyleTable,
+	filter?: RevisionMarks
 ): DocxPdfMarkup {
 	const comments = want.comments && model.comments.length > 0
 	const bars = want.bars && model.parts.some(part => part.revisions.count > 0)
@@ -807,13 +823,13 @@ export function collectPdfMarkup(
 	const annotator = new Annotator(model, pages, view, styles)
 
 	return {
-		comments: comments ? pdfCommentsAt(model, annotator) : [],
-		bars: bars ? changeBarsOf(revisionBoxes(model, annotator), annotator.rectPages, annotator.rectFloats) : new Map()
+		comments: comments ? pdfCommentsAt(model, annotator, filter) : [],
+		bars: bars ? changeBarsOf(revisionBoxes(model, annotator, filter), annotator.rectPages, annotator.rectFloats) : new Map()
 	}
 }
 
 // The comments as PDF notes, each where its commented text starts.
-function pdfCommentsAt(model: DocxModel, annotator: Annotator): DocxPdfComment[] {
+function pdfCommentsAt(model: DocxModel, annotator: Annotator, filter: RevisionMarks | undefined): DocxPdfComment[] {
 	const byId = new Map(model.comments.map((comment, index) => [comment.id, index]))
 	const parents = model.comments.map(comment => (comment.parentId === undefined ? -1 : (byId.get(comment.parentId) ?? -1)))
 	const places = model.comments.map(comment => {
@@ -835,7 +851,8 @@ function pdfCommentsAt(model: DocxModel, annotator: Annotator): DocxPdfComment[]
 				date: dateOf(comment?.dateUtc ?? comment?.date),
 				text: comment === undefined ? "" : commentPlainText(commentParagraphsOf(model, comment.story))
 			}
-		}
+		},
+		filter === undefined ? undefined : { filter, authorOf: index => model.comments[index]?.author }
 	)
 }
 
@@ -891,17 +908,27 @@ function forEachRevision(
 	})
 }
 
-// Every tracked change's boxes, as rect ranges into the annotator's rects.
-function revisionBoxes(model: DocxModel, annotator: Annotator): { firstRect: number; rectCount: number }[] {
+// Every tracked change's boxes (those `filter` shows), as rect ranges into the annotator's rects.
+function revisionBoxes(
+	model: DocxModel,
+	annotator: Annotator,
+	filter: RevisionMarks | undefined
+): { firstRect: number; rectCount: number }[] {
 	const out: { firstRect: number; rectCount: number }[] = []
 
-	forEachRevision(model, annotator, (_part, _row, _described, rects) => out.push({ firstRect: rects.first, rectCount: rects.count }))
+	forEachRevision(model, annotator, (part, row, described, rects) => {
+		if (filter === undefined || revisionShown(filter, described.kind === "formatting", model.string(part.revisions.author[row] ?? -1)))
+			out.push({ firstRect: rects.first, rectCount: rects.count })
+	})
 
 	return out
 }
 
-// Annotations as PDF notes (see pdfComments): a viewer's, or an editor's live ones.
-export function pdfCommentsOf(data: Pick<DocxAnnotations, "authors" | "comments" | "rectPages" | "rectFloats">): DocxPdfComment[] {
+// Annotations as PDF notes (see pdfComments): a viewer's, or an editor's live ones; `filter`: Show Markup's.
+export function pdfCommentsOf(
+	data: Pick<DocxAnnotations, "authors" | "comments" | "rectPages" | "rectFloats">,
+	filter?: RevisionMarks
+): DocxPdfComment[] {
 	return pdfComments(
 		data.comments.length,
 		index => {
@@ -918,7 +945,8 @@ export function pdfCommentsOf(data: Pick<DocxAnnotations, "authors" | "comments"
 				date: comment?.date ?? "",
 				text: comment === undefined ? "" : commentPlainText(comment.paragraphs)
 			}
-		}
+		},
+		filter === undefined ? undefined : { filter, authorOf: index => data.authors[data.comments[index]?.author ?? -1] }
 	)
 }
 

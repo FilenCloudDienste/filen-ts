@@ -122,5 +122,11 @@ export const previewSheetRibbon = {
 	/** Spreadsheet editor — accessible name of the zoom level at the ribbon's end, which goes back to 100% */
 	previewSheetRibbonZoomReset: "Zoom {{percent}}%, back to 100%",
 	/** Spreadsheet editor — View tab toggle: cells show their formulas instead of their results */
-	previewSheetRibbonShowFormulas: "Show formulas"
+	previewSheetRibbonShowFormulas: "Show formulas",
+	/** Spreadsheet editor — View tab toggle: the sheet's gridlines are drawn */
+	previewSheetRibbonShowGridlines: "Gridlines",
+	/** Spreadsheet editor — View tab toggle: the row numbers and column letters are shown */
+	previewSheetRibbonShowHeadings: "Headings",
+	/** Spreadsheet editor — View tab toggle: the formula bar above the grid is shown */
+	previewSheetRibbonShowFormulaBar: "Formula bar"
 }

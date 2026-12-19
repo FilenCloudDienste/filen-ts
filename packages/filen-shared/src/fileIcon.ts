@@ -61,6 +61,8 @@ const ICON_KEY_BY_EXTENSION: ReadonlyMap<string, FileIconKey> = new Map<string, 
 	["pot", "ppt"],
 	["odp", "ppt"],
 	["otp", "ppt"],
+	// Flat (single XML file) OpenDocument presentation.
+	["fodp", "ppt"],
 	["xls", "xls"],
 	["xlsx", "xls"],
 	["xlsm", "xls"],

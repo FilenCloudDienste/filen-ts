@@ -18,12 +18,15 @@ import {
 import { chartDate1904, type ErrorBarData } from "./data"
 import { dateAxisLayout, dateSlots } from "./dateAxis"
 import { drawChartex } from "./chartex"
+import { drawDataTable, readDataTable, type DataTable } from "./dataTable"
 import { decodeXstring } from "../../xlsx/model/strings"
 import { chartStyleOf } from "../../xlsx/charts/model"
 import { formatNumber } from "./format"
 import { CHART_TEXT_EN, ChartBuilder, PX_PER_PT, estimateHeight, estimateWidth, labelBody, type ChartText, type Rect } from "./builder"
 import { emitLabels, type PendingLabel } from "./labels"
 import { readPlotArea, type Plot } from "./model"
+import { drawOfPie } from "./ofPie"
+import { barDepth, depthInset } from "./view3d"
 import { backgroundColor, mutedText, seriesColor, textColor } from "./palette"
 import {
 	drawBars,
@@ -287,7 +290,7 @@ export function convertChart(
 	if (chart < 0) return { list: target, supported: false, plots: [], unsupported: ["chart"] }
 
 	const theme = context.theme
-	const area = readPlotArea(reader, reader.child(chart, D.C, "plotArea"))
+	const area = readPlotArea(reader, reader.child(chart, D.C, "plotArea"), chart)
 	// Plots without series still get the chart frame and title, as Office draws them.
 	const drawable = area.plots.filter(plot => plot.series.length > 0)
 
@@ -796,6 +799,45 @@ export function convertChart(
 		if (entries.length > 0) legend = { entries, layout: { box, side }, text, key, row }
 	}
 
+	// Data table: under the first horizontal category axis of a bar, line or area plot, for the plots on that axis.
+	const tableNode = reader.child(area.node, D.C, "dTable")
+	let table: DataTable | undefined
+	let tableAxis: AxisState | undefined
+
+	if (tableNode >= 0) {
+		const tabled = drawable.find(plot => {
+			const category = plotAxes.get(plot)?.category
+
+			return (
+				(plot.kind === "bar" || plot.kind === "line" || plot.kind === "area") &&
+				category?.horizontal === true &&
+				category.axis.kind !== "val"
+			)
+		})
+		const category = tabled === undefined ? undefined : plotAxes.get(tabled)?.category
+
+		if (tabled !== undefined && category !== undefined) {
+			const onAxis = drawable.filter(plot => plot.kind !== "surface" && plotAxes.get(plot)?.category === category)
+
+			const columnSlots = slots.get(tabled)
+			// A date axis's labels are its ticks; the table heads each point with its own date.
+			table = readDataTable(
+				builder,
+				tableNode,
+				onAxis,
+				styles,
+				columnSlots === undefined ? category.categories : (categories.get(tabled) ?? []),
+				slots,
+				columnSlots
+			)
+
+			if (table !== undefined) {
+				category.table = table.height
+				tableAxis = category
+			}
+		}
+	}
+
 	// Plot area: manual layout, else what is left after the axes' labels.
 	const plotAreaNode = area.node
 	const manualPlot = manualLayout(reader, plotAreaNode)
@@ -821,7 +863,7 @@ export function convertChart(
 
 			const extent = axisExtent(builder, axisStateValue)
 			const side = axisStateValue.horizontal
-				? axisStateValue.axis.side === "t"
+				? axisStateValue.axis.side === "t" && axisStateValue.table === 0
 					? "t"
 					: "b"
 				: axisStateValue.axis.side === "r"
@@ -831,6 +873,8 @@ export function convertChart(
 			reserve[side] = Math.max(reserve[side], extent)
 		}
 
+		if (table !== undefined) reserve.l = Math.max(reserve.l, table.labelWidth)
+
 		// Half a label of room at the ends of horizontal value axes, whose end labels centre on the edge.
 		inner = {
 			x: outer.x + reserve.l,
@@ -839,6 +883,12 @@ export function convertChart(
 			h: Math.max(1, outer.h - reserve.t - reserve.b)
 		}
 	}
+
+	// 3D bars: the plot keeps room behind their fronts for their depth.
+	const solid = drawable.find(plot => plot.kind === "bar" && plot.view3D !== undefined)
+	const depth = solid?.view3D === undefined ? undefined : barDepth(solid.view3D, solid, inner, plotAxes.get(solid)?.category?.count ?? 1)
+
+	if (depth !== undefined) inner = depthInset(inner, depth)
 
 	if (innerTarget)
 		for (const [id, axisStateValue] of states)
@@ -893,7 +943,8 @@ export function convertChart(
 			labels: pending,
 			blanks,
 			categories: categories.get(plot) ?? [],
-			slots: slots.get(plot)
+			slots: slots.get(plot),
+			depth: plot.view3D === undefined ? undefined : depth
 		}
 
 		switch (plot.kind) {
@@ -914,6 +965,9 @@ export function convertChart(
 				drawSurface(plotFrame, surfaceRows.get(plot), bands.get(plot) ?? [])
 				break
 			case "pie":
+				if (plot.element === "ofPieChart") drawOfPie(plotFrame)
+				else drawPie(plotFrame)
+				break
 			case "doughnut":
 				drawPie(plotFrame)
 				break
@@ -927,6 +981,8 @@ export function convertChart(
 	for (const axisStateValue of cartesian)
 		if (tickLabels(axisStateValue, builder.date1904).length > 0 || axisStateValue.axis.title >= 0)
 			drawAxisLabels(builder, axisStateValue, inner)
+
+	if (table !== undefined && tableAxis !== undefined) drawDataTable(builder, table, tableAxis, inner.x, inner.y + inner.h, inner.w)
 
 	emitLabels(builder, pending)
 

@@ -26,7 +26,7 @@ import { countElements } from "../read/scan"
 import { readSharedStrings } from "../read/sharedStrings"
 import { readStyles } from "../read/styles"
 import { readWorkbook, sourcedName } from "../read/workbook"
-import { SHEET_CONTENT_TYPES } from "../write/namespaces"
+import { SHEET_CONTENT_TYPES, SIGNATURE, SIGNATURE_ORIGIN } from "../write/namespaces"
 import { XlsxParts } from "./parts"
 
 // Why a file could not be opened as a workbook at all.
@@ -93,8 +93,6 @@ const SHEET_KINDS: ReadonlyMap<string, SheetKind> = new Map([
 	["xlIntlMacrosheet", "macrosheet"]
 ])
 
-const SIGNATURE_ORIGIN = "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin"
-const SIGNATURE = "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/signature"
 // The main streams of Excel binary files (5.0 and later; 95 and before).
 const LEGACY_STREAMS = ["Workbook", "Book"]
 

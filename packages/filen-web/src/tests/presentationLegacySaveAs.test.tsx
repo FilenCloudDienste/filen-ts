@@ -28,7 +28,7 @@ vi.mock("@/features/drive/lib/convertedCopy", () => ({
 	uploadConvertedCopy: (item: DriveItem, bytes: Uint8Array, extension: string) => {
 		uploads.push({ bytes, extension })
 
-		return Promise.resolve({ status: "saved", item, name: "deck.pptx" })
+		return Promise.resolve({ status: "saved", item, name: `deck.${extension}` })
 	}
 }))
 
@@ -73,7 +73,11 @@ const item = linkedFileItem("deck.ppt", {
 })
 
 // A session whose freshParts writes `bytes` to the port in two chunks, or refuses without writing.
-function session(bytes: Uint8Array | undefined, losses: ConversionReport["losses"] = []): PresentationSessionApi {
+function session(
+	bytes: Uint8Array | undefined,
+	losses: ConversionReport["losses"] = [],
+	extension?: ConversionReport["extension"]
+): PresentationSessionApi {
 	return {
 		async freshParts(target: "pptx" | "odp", port: PortLike): Promise<ConversionReport> {
 			// A refusal comes before the port is written to.
@@ -87,7 +91,7 @@ function session(bytes: Uint8Array | undefined, losses: ConversionReport["losses
 			await writer.close()
 			writer.commit()
 
-			return { target, bytes: bytes.length, losses }
+			return { target, ...(extension === undefined ? {} : { extension }), bytes: bytes.length, losses }
 		}
 	} as unknown as PresentationSessionApi
 }
@@ -146,6 +150,32 @@ describe("PowerPoint 97–2003 bar", () => {
 		})
 		expect(uploads).toEqual([{ bytes, extension: "pptx" }])
 		expect(toasts.success).toEqual([{ message: "Saved as deck.pptx" }])
+	})
+
+	it("offers and names the copy .pptm when the deck's copy keeps its macros", async () => {
+		const opened: DriveItem[] = []
+		const bytes = Uint8Array.of(0x50, 0x4b, 3, 4, 1)
+
+		render(
+			<LegacyPresentationBar
+				format="ppt"
+				copyExtension="pptm"
+				saveCopy={{ item, session: session(bytes, [], "pptm"), encrypted: false, onOpenFile: copy => opened.push(copy) }}
+			/>
+		)
+		expect(screen.queryByRole("button", { name: "Save as .pptx" })).toBeNull()
+		fireEvent.click(screen.getByRole("button", { name: "Save as .pptm" }))
+
+		const dialog = await screen.findByRole("alertdialog")
+
+		expect(within(dialog).getByText("Save as .pptm?")).toBeTruthy()
+		fireEvent.click(within(dialog).getByRole("button", { name: "Save as .pptm" }))
+
+		await waitFor(() => {
+			expect(opened).toHaveLength(1)
+		})
+		expect(uploads).toEqual([{ bytes, extension: "pptm" }])
+		expect(toasts.success).toEqual([{ message: "Saved as deck.pptm" }])
 	})
 
 	it("lists what the copy holds differently until the list is closed, and opens the copy from there", async () => {

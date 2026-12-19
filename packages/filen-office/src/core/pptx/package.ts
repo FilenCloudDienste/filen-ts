@@ -41,7 +41,15 @@ import { readTheme, type PresentationTheme } from "../presentation/theme"
 import { decodeUtf8, XmlError, type XmlDocument } from "../xml/index"
 import { type ReadContext } from "./read/drawing"
 import { readPresentation } from "./read/presentation"
-import { fitShowRange, readLegacyAuthors, readModernAuthors, readShowSettings, readViewGrid, DEFAULT_SHOW } from "./read/props"
+import {
+	fitShowRange,
+	readLegacyAuthors,
+	readModernAuthors,
+	readShowSettings,
+	readViewGrid,
+	readViewGuides,
+	DEFAULT_SHOW
+} from "./read/props"
 import { readCustomShows, readSections } from "./read/sections"
 import { chartexDraws, isChartEx } from "./read/chartex"
 import { legacyOlePreviews } from "./read/legacyOle"
@@ -1154,7 +1162,12 @@ export class PptxParts {
 			const view = await this.xml(part)
 			const viewReader = partReader(view)
 
-			deck.grid = readViewGrid(this.context(part, viewReader, relationships), view.documentElement())
+			const viewContext = this.context(part, viewReader, relationships)
+			const guides = readViewGuides(viewContext, view.documentElement())
+
+			deck.grid = readViewGrid(viewContext, view.documentElement())
+			deck.guides = guides.guides
+			deck.showGuides = guides.shown
 		}
 
 		for (const part of relatedParts(relationships, "commentAuthors")) {

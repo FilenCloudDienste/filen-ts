@@ -7,13 +7,23 @@ import {
 	ANCHOR_FUNCTION,
 	CALL_FUNCTION,
 	CRITERION_FUNCTION,
+	DAYS_IN_MONTH_FUNCTION,
+	DAYS_IN_YEAR_FUNCTION,
+	EASTER_SUNDAY_FUNCTION,
 	INDEX_REFERENCE_FUNCTION,
 	INTERSECT_FUNCTION,
+	IS_LEAP_YEAR_FUNCTION,
+	MONTHS_FUNCTION,
 	MULTIPLE_OPERATIONS_FUNCTION,
 	NULL_FUNCTION,
 	OFFSET_FUNCTION,
 	RANGE_FUNCTION,
-	SPILL_FUNCTION
+	ROT13_FUNCTION,
+	SPILL_FUNCTION,
+	STYLE_FUNCTION,
+	WEEKS_FUNCTION,
+	WEEKS_IN_YEAR_FUNCTION,
+	YEARS_FUNCTION
 } from "../functions/engineNames"
 
 // Cell references inside Excel formula text, found and rewritten without evaluating anything: filling a
@@ -1140,16 +1150,19 @@ function shiftArea(area: RefArea, edit: AxisEdit): RefArea | null {
 
 // Whether a deletion cuts into the area: an end of it lies in the deleted run, so inserting the run again
 // does not bring the area back as it was.
-function cut(area: RefArea, edit: AxisEdit): boolean {
+// `absoluteOnly`: only its absolute ends count (a defined name's range with a relative end, heldEnd).
+function cut(area: RefArea, edit: AxisEdit, absoluteOnly = false): boolean {
 	const rowsAxis = edit.axis === "rows"
 
 	if (edit.type === "insert" || (rowsAxis && area.kind === "cols") || (!rowsAxis && area.kind === "rows")) {
 		return false
 	}
 
-	const inRun = (index: number) => index >= edit.at && index < edit.at + edit.count
+	const inRun = (index: number, absolute: boolean) => (absolute || !absoluteOnly) && index >= edit.at && index < edit.at + edit.count
 
-	return rowsAxis ? inRun(area.startRow) || inRun(area.endRow) : inRun(area.startCol) || inRun(area.endCol)
+	return rowsAxis
+		? inRun(area.startRow, area.startRowAbs) || inRun(area.endRow, area.endRowAbs)
+		: inRun(area.startCol, area.startColAbs) || inRun(area.endCol, area.endColAbs)
 }
 
 // Whether a reference in a formula on the edited sheet (`own`) or another one points into sheet `target` alone. A 3-D
@@ -1165,8 +1178,15 @@ export function pointsInto(ref: FormulaRef, own: boolean, target: string): boole
 
 // A formula on `ownSheet` after rows or columns of `target` were inserted or deleted, and whether the
 // deletion cut into one of its references. References into other workbooks, and 3-D references spanning sheets
-// besides `target` (pointsInto), are left as written.
-export function shiftFormula(formula: string, ownSheet: string, target: string, edit: AxisEdit): { formula: string; cut: boolean } {
+// besides `target` (pointsInto), are left as written. `offsets`: the formula is a defined name's, whose relative
+// coordinates are offsets from the cell of each formula reading it: they stay as written (heldOffsets).
+export function shiftFormula(
+	formula: string,
+	ownSheet: string,
+	target: string,
+	edit: AxisEdit,
+	offsets = false
+): { formula: string; cut: boolean } {
 	const own = sameSheet(ownSheet, target)
 	let wasCut = false
 
@@ -1175,15 +1195,29 @@ export function shiftFormula(formula: string, ownSheet: string, target: string, 
 	}
 
 	const shifted = rewriteFormula(formula, ref => {
-		if (ref.area === null || !pointsInto(ref, own, target)) {
+		if (ref.area === null || !pointsInto(ref, own, target) || (offsets && relativeEnds(ref.area, edit.axis))) {
 			return undefined
+		}
+
+		if (offsets && heldEnd(ref.area, edit.axis)) {
+			wasCut ||= cut(ref.area, edit, true)
+
+			const area = shiftHeldEnd(ref.area, edit, edit.axis === "rows" ? MAX_ROWS : MAX_COLUMNS)
+
+			return area === ref.area ? undefined : { ...ref, area }
 		}
 
 		wasCut ||= cut(ref.area, edit)
 
-		const area = shiftArea(ref.area, edit)
+		const moved = shiftArea(ref.area, edit)
 
-		return area === ref.area ? undefined : area === null ? null : { ...ref, area }
+		if (moved === null) {
+			return null
+		}
+
+		const area = offsets ? heldOffsets(ref.area, moved) : moved
+
+		return area === ref.area ? undefined : { ...ref, area }
 	})
 
 	return { formula: shifted, cut: wasCut }
@@ -1247,21 +1281,34 @@ export function renameNameInFormula(formula: string, own: string | null, rename:
 
 	// A call of the name ("MyFn(2)") is one of it when no worksheet function has its name: a name holding a LAMBDA.
 	const called = sheetFunction(upper) === undefined
-	const matches = (qualifier: string | null): boolean => {
-		if (qualifier === EXTERNAL_QUALIFIER) return false
+
+	return replaceNameWords(formula, false, (word, qualifier, call) => {
+		if (word.toUpperCase() !== upper || (call && !called)) return undefined
 
 		const sheet = qualifier ?? own
 
-		if (rename.scope !== null) return sheet !== null && sameSheet(sheet, rename.scope)
+		if (rename.scope !== null) return sheet !== null && sameSheet(sheet, rename.scope) ? rename.to : undefined
 
-		return sheet === null || !rename.hidden(sheet)
-	}
+		return sheet === null || !rename.hidden(sheet) ? rename.to : undefined
+	})
+}
 
+// The formula with each word that may name a defined name replaced by what `replace` gives for it (undefined keeps
+// it), told the sheet qualifying it (Sheet!Name; null for none) and whether it is called. `qualified`: the replacement
+// stands for the qualifier too. Strings, quoted sheet names, structured references, errors, table names and names of
+// other workbooks are left as they are; the same string when nothing is replaced.
+function replaceNameWords(
+	formula: string,
+	qualified: boolean,
+	replace: (word: string, qualifier: string | null, called: boolean) => string | undefined
+): string {
 	let out = ""
 	let pending = 0
 	let index = 0
-	// The sheet named before the "!" just passed (EXTERNAL_QUALIFIER for another workbook's), null for none.
+	// The sheet named before the "!" just passed (EXTERNAL_QUALIFIER for another workbook's), null for none, and where
+	// its text starts.
 	let qualifier: string | null = null
+	let qualifierStart = -1
 	// A bracketed workbook index just passed: what follows up to "!" is another workbook's.
 	let external = false
 
@@ -1279,6 +1326,7 @@ export function renameNameInFormula(formula: string, own: string | null, rename:
 				const sheet = formula.slice(index + 1, end - 1).replaceAll("''", "'")
 
 				qualifier = sheet.startsWith("[") ? EXTERNAL_QUALIFIER : sheet
+				qualifierStart = index
 				external = false
 				index = end + 1
 
@@ -1311,20 +1359,22 @@ export function renameNameInFormula(formula: string, own: string | null, rename:
 
 			if (next === 33) {
 				qualifier = external ? EXTERNAL_QUALIFIER : formula.slice(index, end)
+				qualifierStart = index
 				external = false
 				index = end + 1
 
 				continue
 			}
 
-			if (
-				next !== BRACKET_OPEN &&
-				!external &&
-				formula.slice(index, end).toUpperCase() === upper &&
-				(next !== 40 || called) &&
-				matches(qualifier)
-			) {
-				out += `${formula.slice(pending, index)}${rename.to}`
+			const text =
+				next === BRACKET_OPEN || external || qualifier === EXTERNAL_QUALIFIER
+					? undefined
+					: replace(formula.slice(index, end), qualifier, next === 40)
+
+			if (text !== undefined) {
+				const from = qualified && qualifier !== null ? qualifierStart : index
+
+				out += `${formula.slice(pending, from)}${text}`
 				pending = end
 			}
 
@@ -1339,6 +1389,164 @@ export function renameNameInFormula(formula: string, own: string | null, rename:
 	}
 
 	return pending === 0 ? formula : `${out}${formula.slice(pending)}`
+}
+
+// Whether a reference's rows (its columns) are relative where it names them: Sheet1!A1 and Sheet1!$A1:$A9 in rows,
+// A:A in columns.
+export function relativeAxis(area: RefArea, axis: "rows" | "cols"): boolean {
+	return axis === "rows"
+		? area.kind !== "cols" && (!area.startRowAbs || (area.range && !area.endRowAbs))
+		: area.kind !== "rows" && (!area.startColAbs || (area.range && !area.endColAbs))
+}
+
+// Whether every end a reference names on `axis` is relative: Sheet1!A1 and Sheet1!A$1:B9 in columns, not
+// Sheet1!$A1:B1.
+export function relativeEnds(area: RefArea, axis: "rows" | "cols"): boolean {
+	return axis === "rows"
+		? area.kind !== "cols" && !area.startRowAbs && (!area.range || !area.endRowAbs)
+		: area.kind !== "rows" && !area.startColAbs && (!area.range || !area.endColAbs)
+}
+
+// Whether a range names one end absolute and the other relative on `axis`: Sheet1!$A1:C1 in columns. In a defined
+// name the relative end is an offset from each reading cell, so the area as written does not tell what an edit takes.
+export function heldEnd(area: RefArea, axis: "rows" | "cols"): boolean {
+	if (!area.range) return false
+
+	return axis === "rows"
+		? area.kind !== "cols" && area.startRowAbs !== area.endRowAbs
+		: area.kind !== "rows" && area.startColAbs !== area.endColAbs
+}
+
+// A heldEnd range after rows or columns were inserted or deleted (edit.axis): its absolute end moves alone, the
+// relative one stays as written. Deleted, the absolute end lands on what follows the run, so the range keeps what
+// is left of it (Sheet1!$A1:A1 with column A deleted: Sheet1!$A1:A1); pushed off the sheet, on its last row or
+// column. The same object when nothing moved.
+export function shiftHeldEnd(area: RefArea, edit: AxisEdit, limit: number): RefArea {
+	const move = (index: number, absolute: boolean): number => {
+		if (!absolute || index < edit.at) return index
+		if (edit.type === "insert") return Math.min(index + edit.count, limit - 1)
+
+		return index < edit.at + edit.count ? edit.at : index - edit.count
+	}
+
+	if (edit.axis === "rows") {
+		const startRow = move(area.startRow, area.startRowAbs)
+		const endRow = move(area.endRow, area.endRowAbs)
+
+		return startRow === area.startRow && endRow === area.endRow ? area : { ...area, startRow, endRow }
+	}
+
+	const startCol = move(area.startCol, area.startColAbs)
+	const endCol = move(area.endCol, area.endColAbs)
+
+	return startCol === area.startCol && endCol === area.endCol ? area : { ...area, startCol, endCol }
+}
+
+// A defined name's area as an edit moved it (`moved`), with its relative coordinates as written: they are offsets
+// from the cell of each formula reading the name, which moves with that formula (Sheet1!$A1:B1 with a column
+// inserted before A: Sheet1!$B1:B1). The same object when nothing changed.
+export function heldOffsets(area: RefArea, moved: RefArea): RefArea {
+	if (moved === area) return area
+
+	const next: RefArea = {
+		...moved,
+		startRow: area.startRowAbs ? moved.startRow : area.startRow,
+		endRow: area.endRowAbs ? moved.endRow : area.endRow,
+		startCol: area.startColAbs ? moved.startCol : area.startCol,
+		endCol: area.endColAbs ? moved.endCol : area.endCol
+	}
+
+	return next.startRow === area.startRow && next.endRow === area.endRow && next.startCol === area.startCol && next.endCol === area.endCol
+		? area
+		: next
+}
+
+// Whether one of a reference's axes it names is relative (Sheet1!A1, Sheet1!$A1:$A9, A:A).
+function relativeArea(area: RefArea): boolean {
+	return relativeAxis(area, "rows") || relativeAxis(area, "cols")
+}
+
+// Whether a defined name's formula holds a relative reference into this workbook: Excel and LibreOffice read such a
+// name against the cell of each formula using it (relativeNameAt).
+export function holdsRelativeReference(formula: string): boolean {
+	return formulaParts(formula).some(
+		part => typeof part !== "string" && !part.ref.external && part.ref.area !== null && relativeArea(part.ref.area)
+	)
+}
+
+// A defined name's formula with its relative references moved `rows` down and `cols` right, wrapping past the grid's
+// last row or column to its first (and back): SpreadsheetML stores a relative name as read from A1, so used in the
+// cell `rows`, `cols` it reads this.
+export function relativeNameAt(formula: string, rows: number, cols: number): string {
+	if (rows === 0 && cols === 0) return formula
+
+	const wrap = (at: number, by: number, limit: number): number => (((at + by) % limit) + limit) % limit
+
+	return render(formulaParts(formula), ref => {
+		const area = ref.area
+
+		if (ref.external || area === null || !relativeArea(area)) return undefined
+
+		const moveRows = area.kind !== "cols"
+		const moveCols = area.kind !== "rows"
+
+		return {
+			...ref,
+			area: {
+				...area,
+				startRow: moveRows && !area.startRowAbs ? wrap(area.startRow, rows, MAX_ROWS) : area.startRow,
+				endRow: moveRows && !area.endRowAbs ? wrap(area.endRow, rows, MAX_ROWS) : area.endRow,
+				startCol: moveCols && !area.startColAbs ? wrap(area.startCol, cols, MAX_COLUMNS) : area.startCol,
+				endCol: moveCols && !area.endColAbs ? wrap(area.endCol, cols, MAX_COLUMNS) : area.endCol
+			}
+		}
+	})
+}
+
+// Past this many names read through one another, a name is taken to read itself.
+const NAME_DEPTH = 32
+// The most text names spelled in place may add to one formula: a name read twice by each of a chain of names doubles
+// with each, which no formula is given.
+const NAME_TEXT_BUDGET = 1 << 18
+
+// A formula at the cell `row`, `col` of sheet `own` with each defined name read against its cell (one holding a
+// relative reference, or reading one) spelled as what it reads there (relativeNameAt): the engine takes no such name.
+// `definition` gives a name's formula (upper case) as the formula on sheet `sheet` (its own, or the one qualifying the
+// name) finds it, undefined for none or one read as a name; `scope` the sheet a name's formula is written on (null: a
+// workbook name's). Null when names read one another without end, or spell more text than NAME_TEXT_BUDGET.
+export function positionedNames(
+	formula: string,
+	own: string,
+	row: number,
+	col: number,
+	definition: (upper: string, sheet: string) => { readonly formula: string; readonly scope: string | null } | undefined,
+	depth = 0,
+	budget = { left: NAME_TEXT_BUDGET }
+): string | null {
+	if (depth > NAME_DEPTH) return null
+
+	let circular = false
+	const text = replaceNameWords(formula, true, (word, qualifier, called) => {
+		const found = called ? undefined : definition(word.toUpperCase(), qualifier ?? own)
+
+		if (found === undefined || circular) return undefined
+
+		const read = positionedNames(relativeNameAt(found.formula, row, col), found.scope ?? own, row, col, definition, depth + 1, budget)
+
+		if (read !== null) budget.left -= read.length
+
+		if (read === null || budget.left < 0) {
+			circular = true
+
+			return undefined
+		}
+
+		const single = singleReference(read.trim())
+
+		return single !== null && single.area !== null ? read.trim() : `(${read})`
+	})
+
+	return circular ? null : text
 }
 
 // What a file stores before a function's name (Excel reads the bare name of a newer function as unknown,
@@ -1624,8 +1832,8 @@ export function spanCallArguments(formula: string, spans: readonly { readonly st
 	return out
 }
 
-// For each span (in order, not overlapping) whether it stands within the arguments of one of an OpenDocument
-// spreadsheet's own calls (isOpenDocumentCall), at any depth.
+// For each span (in order, not overlapping) whether it stands within the arguments of an OpenDocument spreadsheet's
+// MULTIPLE.OPERATIONS, which reads its arguments as references, never values, at any depth.
 export function spansInOpenDocumentCalls(formula: string, spans: readonly { readonly start: number; readonly end: number }[]): boolean[] {
 	const out: boolean[] = []
 	// Open groups: whether each is such a call.
@@ -1644,7 +1852,7 @@ export function spansInOpenDocumentCalls(formula: string, spans: readonly { read
 				const end = readWord(formula, index)
 
 				if (formula.charCodeAt(end) === 40) {
-					const own = isOpenDocumentCall(bareFunctionName(formula.slice(index, end)))
+					const own = bareFunctionName(formula.slice(index, end)).toUpperCase() === "MULTIPLE.OPERATIONS"
 
 					stack.push(own)
 
@@ -1772,12 +1980,26 @@ const ENGINE_SPELLED: ReadonlyMap<string, string> = new Map([
 	["SINGLE", INTERSECT_FUNCTION]
 ])
 
-// Calls an OpenDocument spreadsheet's formulas hold that Excel has no function for, and the engine-only functions they
-// reach it as: what-if analysis's multiple operations (OpenFormula MULTIPLE.OPERATIONS). A SpreadsheetML workbook's
-// call of one is no function (engineLacks).
-const OPENDOCUMENT_SPELLED: ReadonlyMap<string, string> = new Map([["MULTIPLE.OPERATIONS", MULTIPLE_OPERATIONS_FUNCTION]])
+// Calls an OpenDocument spreadsheet's formulas hold that Excel has no function for, by the names LibreOffice writes them
+// under, and the engine-only functions they reach it as: what-if analysis's multiple operations (OpenFormula
+// MULTIPLE.OPERATIONS) and LibreOffice's own functions (ORG.OPENOFFICE.EASTERSUNDAY is an older spelling of
+// EASTERSUNDAY). A SpreadsheetML workbook's call of one is no function (engineLacks).
+const OPENDOCUMENT_SPELLED: ReadonlyMap<string, string> = new Map([
+	["MULTIPLE.OPERATIONS", MULTIPLE_OPERATIONS_FUNCTION],
+	["EASTERSUNDAY", EASTER_SUNDAY_FUNCTION],
+	["ORG.OPENOFFICE.EASTERSUNDAY", EASTER_SUNDAY_FUNCTION],
+	["ORG.OPENOFFICE.DAYSINMONTH", DAYS_IN_MONTH_FUNCTION],
+	["ORG.OPENOFFICE.DAYSINYEAR", DAYS_IN_YEAR_FUNCTION],
+	["ORG.OPENOFFICE.WEEKSINYEAR", WEEKS_IN_YEAR_FUNCTION],
+	["ORG.OPENOFFICE.ISLEAPYEAR", IS_LEAP_YEAR_FUNCTION],
+	["ORG.OPENOFFICE.WEEKS", WEEKS_FUNCTION],
+	["ORG.OPENOFFICE.MONTHS", MONTHS_FUNCTION],
+	["ORG.OPENOFFICE.YEARS", YEARS_FUNCTION],
+	["ORG.OPENOFFICE.ROT13", ROT13_FUNCTION],
+	["ORG.OPENOFFICE.STYLE", STYLE_FUNCTION]
+])
 
-// Whether a function is one of an OpenDocument spreadsheet's own (MULTIPLE.OPERATIONS), which only the engine
+// Whether a function is one of an OpenDocument spreadsheet's own (OPENDOCUMENT_SPELLED), which only the engine
 // calculates, and in such a workbook alone.
 export function isOpenDocumentCall(name: string): boolean {
 	return OPENDOCUMENT_SPELLED.has(name.toUpperCase())
@@ -1939,11 +2161,12 @@ export function prefixParameters(formula: string): string {
 	return text
 }
 
-// A typed formula as a file stores it: newer functions with the prefix Excel requires, and the names LET
-// and LAMBDA bind with theirs.
+// A typed formula as a file stores it: newer functions with the prefix Excel requires, the names LET and LAMBDA bind
+// with theirs, and trim references as Excel's _xlfn._TRO_ calls.
 export function storedFormula(formula: string): string {
+	const trims = formula.includes(".:") || formula.includes(":.") ? storedTrimReferences(formula) : formula
 	// Spill references first, so an operand of "@" takes its "#" (@A1# is _xlfn.SINGLE(_xlfn.ANCHORARRAY(A1))).
-	const spills = formula.includes("#") ? storedSpillReferences(formula) : formula
+	const spills = trims.includes("#") ? storedSpillReferences(trims) : trims
 	const operators = spills.includes("@") ? storedIntersections(spills) : spills
 
 	// After the LET and LAMBDA names are marked: a bound name in a helper's argument is no function's.
@@ -1966,8 +2189,9 @@ export function shownFormula(formula: string): string {
 	// One pass each: what neither can spell as "@" or "#" is left as a call (SINGLE(A1+B1), _xlfn.ANCHORARRAY(A1:B2)).
 	const operators = /_xlfn\.SINGLE\(/i.test(formula) ? shownIntersections(formula) : formula
 	const spills = /_xlfn\.ANCHORARRAY\(/i.test(operators) ? shownSpillReferences(operators) : operators
+	const trims = /_xlfn\._TRO_/i.test(spills) ? shownTrimReferences(spills) : spills
 
-	return mapWords(spills, (name, called) => {
+	return mapWords(trims, (name, called) => {
 		if (!called && name.length > ETA_PREFIX.length && name.slice(0, ETA_PREFIX.length).toLowerCase() === ETA_PREFIX)
 			return name.slice(ETA_PREFIX.length)
 
@@ -1983,17 +2207,50 @@ export function shownFormula(formula: string): string {
 }
 
 // Trim references (support.microsoft.com "TRIMRANGE function": A1.:.E10 trims both ends, A1:.E10 the trailing empty
-// rows and columns, A1.:E10 the leading). A file Excel wrote may hold them as _xlfn._TRO_ALL(A1:E10), _TRO_TRAILING and
-// _TRO_LEADING: kept as written, and read by the engine as TRIMRANGE with its codes (1 leading, 2 trailing, 3 both).
+// rows and columns, A1.:E10 the leading). A file Excel wrote holds them as _xlfn._TRO_ALL(A1:E10), _TRO_TRAILING and
+// _TRO_LEADING: typed ones are stored so (storedFormula), shown as operators again (shownFormula), and read by the
+// engine as TRIMRANGE with its codes (1 leading, 2 trailing, 3 both).
 const TRIM_KINDS = { ALL: 3, TRAILING: 2, LEADING: 1 } as const
 const TRIM_CALL = /_xlfn\._TRO_(ALL|TRAILING|LEADING)\(/gi
 const TRIM_FUNCTION = /^_TRO_(?:ALL|TRAILING|LEADING)$/
-// A reference's end beside a trim operator: a cell, a column or a row, with a sheet before the first.
+// A reference's end beside a trim operator: a cell, a column or a row, with a sheet before the first. One after a
+// 3-D span's ":" (Sheet1:Sheet2!A1:.A9) or before a spill's "#" is left as typed (unstoredTrimReference).
 const TRIM_END = String.raw`\$?[A-Za-z]{1,3}\$?\d+|\$?[A-Za-z]{1,3}|\$?\d+`
 const TRIM_OPERATOR = new RegExp(
-	String.raw`(^|[^A-Za-z0-9_.$!'\]])((?:'(?:[^']|'')+'!|[A-Za-z_][\w.]*!)?(?:${TRIM_END}))(\.?):(\.?)(${TRIM_END})(?![\w.(!])`,
+	String.raw`(^|[^A-Za-z0-9_.$!:'\]])((?:'(?:[^']|'')+'!|[A-Za-z_][\w.]*!)?(?:${TRIM_END}))(\.?):(\.?)(${TRIM_END})(?![\w.(!#])`,
 	"g"
 )
+
+// A stored trim call whose argument is a reference alone, shown as its operator: neither beside a range's ":", which
+// would join the reference to another, nor before "#".
+const TRIM_STORED = new RegExp(
+	String.raw`(^|[^\w.:$!'\]])_xlfn\._TRO_(ALL|TRAILING|LEADING)\(((?:'(?:[^']|'')+'!|[A-Za-z_][\w.]*!)?(?:${TRIM_END})):(${TRIM_END})\)(?!\s*[:#])`,
+	"gi"
+)
+
+// Typed trim references as a file stores them (_xlfn._TRO_ALL(A1:E10)).
+function storedTrimReferences(formula: string): string {
+	return outsideStrings(formula, text =>
+		text.replace(TRIM_OPERATOR, (whole: string, before: string, first: string, leading: string, trailing: string, second: string) => {
+			if (leading === "" && trailing === "") return whole
+
+			const kind = leading === "" ? "TRAILING" : trailing === "" ? "LEADING" : "ALL"
+
+			return `${before}_xlfn._TRO_${kind}(${first}:${second})`
+		})
+	)
+}
+
+// Stored trim calls of a reference alone as the operators typed (A1.:.E10).
+function shownTrimReferences(formula: string): string {
+	return outsideStrings(formula, text =>
+		text.replace(TRIM_STORED, (_whole: string, before: string, kind: string, first: string, second: string) => {
+			const upper = kind.toUpperCase()
+
+			return `${before}${first}${upper === "TRAILING" ? "" : "."}:${upper === "LEADING" ? "" : "."}${second}`
+		})
+	)
+}
 
 // Each run of `formula` outside its strings, rewritten by `map`.
 function outsideStrings(formula: string, map: (text: string) => string): string {
@@ -2014,21 +2271,54 @@ function outsideStrings(formula: string, map: (text: string) => string): string 
 	return text + map(formula.slice(from))
 }
 
-// Whether a typed formula holds a trim reference (A1:.A9, A1.:A9, A1.:.A9). Excel's stored form of one is not
-// documented ([MS-XLSX] 2.2.3 lists no such function, and support.microsoft.com "TRIMRANGE function" gives none), so a
-// typed one is refused rather than written under a name Excel may not read.
+// Whether a formula holds a trim operator (A1:.A9, A1.:A9, A1.:.A9, A1:.INDEX(B:B,3)): a "." beside a ":" outside
+// strings, quoted sheet names and structured references.
 export function holdsTrimReference(formula: string): boolean {
 	if (!formula.includes(".:") && !formula.includes(":.")) return false
 
-	let found = false
+	let index = 0
 
-	outsideStrings(formula, text => {
-		for (const match of text.matchAll(TRIM_OPERATOR)) if (match[3] !== "" || match[4] !== "") found = true
+	while (index < formula.length) {
+		const code = formula.charCodeAt(index)
 
-		return text
-	})
+		if (code === QUOTE || code === APOSTROPHE) index = skipQuoted(formula, index, code)
+		else if (code === BRACKET_OPEN) index = skipBracket(formula, index)
+		else {
+			// ":" with "." after it, or before it unless it joins two sheet names (Jan.:Mar!A1).
+			if (
+				code === 58 &&
+				(formula.charCodeAt(index + 1) === 46 || (formula.charCodeAt(index - 1) === 46 && !joinsSheets(formula, index)))
+			)
+				return true
 
-	return found
+			index++
+		}
+	}
+
+	return false
+}
+
+const NAME_CHAR = /[\p{L}\p{N}_.]/u
+const SHEET_AFTER = /[\p{L}_][\p{L}\p{N}_.]*(?=!)/uy
+
+// Whether the ":" at `colon` spans a 3-D reference's sheets, as the reference grammar reads it: an unquoted sheet name
+// before it and one followed by "!" after it.
+function joinsSheets(formula: string, colon: number): boolean {
+	let start = colon
+
+	while (start > 0 && NAME_CHAR.test(formula.charAt(start - 1))) start--
+
+	SHEET_AFTER.lastIndex = colon + 1
+
+	const last = SHEET_AFTER.exec(formula)
+
+	return last !== null && PLAIN_NAME.test(formula.slice(start, colon))
+}
+
+// Whether a typed formula holds a trim operator storedFormula leaves as typed, which no file grammar holds: one whose
+// operand is no plain reference (A1:.INDEX(B:B,3)), or beside another reference operator (Sheet1:Sheet2!A1:.A9, A1:.B2#).
+export function unstoredTrimReference(formula: string): boolean {
+	return holdsTrimReference(formula) && holdsTrimReference(storedTrimReferences(formula))
 }
 
 // Stored trim references as the engine reads them: TRIMRANGE.
@@ -3300,8 +3590,9 @@ function unions(parts: readonly Part[]): string {
 }
 
 // Where a formula may hold what the engine cannot parse: OFFSET, which it resolves as it parses and so only with
-// integer literals, or a range with a function at an end (A1:INDEX(A:A,3)), of which it reads OFFSET's alone.
-const DYNAMIC_REFERENCE = /(?:OFFSET|INDEX|INDIRECT)\(/i
+// integer literals, or a range with a function at an end (A1:INDEX(A:A,3), XLOOKUP(..):B9, A1:CHOOSE(..)), of which it
+// reads OFFSET's alone.
+const DYNAMIC_REFERENCE = /(?:OFFSET|INDEX|INDIRECT)\(|\)\s*:|:\s*[\p{L}_][\p{L}\p{N}_.]*\s*\(/iu
 
 // The first sheet of an unquoted 3-D reference at the end of the text so far (Jan: of Jan:Mar!A1).
 const SPAN_START = /(?:^|[^\p{L}\p{N}_.$'])([\p{L}_][\p{L}\p{N}_.]*):$/u

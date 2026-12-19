@@ -1,5 +1,6 @@
 import { isImeKeydown } from "@filen/shared/keymap"
 import {
+	Fragment,
 	useEffect,
 	useRef,
 	useState,
@@ -34,7 +35,7 @@ import {
 } from "./canvasPicture"
 import { isMacPlatform, shortcutOf, type SheetKeyBindings } from "../keys"
 import { FittedPictures, fittedSize, wantsFit } from "./fitted"
-import { anchorBox, anchorOf, draggedBox, nearView, placeOnScreen, type Handle, type SheetBox } from "./geometry"
+import { anchorBox, anchorOf, draggedBox, nearView, otherPanes, placeOnScreen, type Handle, type SheetBox } from "./geometry"
 
 // A sheet's drawing objects over the grid (SheetGrid's children): each drawn as SVG from its display list (pictures'
 // media read once and shared), or by `renderGraphic` (charts), placed on its anchor and re-placed imperatively on
@@ -140,10 +141,27 @@ export function SheetObjects(props: SheetObjectsProps) {
 	// The session's version: a group holding charts draws again when it moves (its charts follow the cells).
 	const version = useSyncExternalStore(grid.subscribe, () => grid.getSnapshot().state.version)
 	const elements = useRef(new Map<number, HTMLDivElement>())
+	// The copies of objects drawn in the other panes of a split window that show part of them, by key and copy.
+	const echoElements = useRef(new Map<number, Map<number, HTMLDivElement>>())
+	// How many copies each object has (none: not listed), by key.
+	const [echoes, setEchoes] = useState<ReadonlyMap<number, number>>(new Map())
+	const echoesRef = useRef<ReadonlyMap<number, number>>(echoes)
 	const drag = useRef<Drag | null>(null)
 	// The box a drag shows until the session's answer lands, by key.
 	const draft = useRef<{ key: number; box: SheetBox } | null>(null)
 	const [sizes, setSizes] = useState<ReadonlyMap<string, ObjectSize>>(new Map())
+	const setEcho = (key: number, echo: number, element: HTMLDivElement | null): void => {
+		const held = echoElements.current.get(key)
+
+		if (element !== null) {
+			if (held === undefined) echoElements.current.set(key, new Map([[echo, element]]))
+			else held.set(echo, element)
+		} else if (held !== undefined) {
+			held.delete(echo)
+
+			if (held.size === 0) echoElements.current.delete(key)
+		}
+	}
 	// The objects drawn (on screen or near it), by key.
 	const [near, setNear] = useState<ReadonlySet<number>>(new Set())
 	// What of each object near the view a canvas would hold (the canvas margin's part of its box, kept while that stays
@@ -243,7 +261,22 @@ export function SheetObjects(props: SheetObjectsProps) {
 			const nextSizes = new Map<string, ObjectSize>()
 			const nextNear = new Set<number>()
 			const nextRegions = new Map<string, PictureRegion>()
+			const nextEchoes = new Map<number, number>()
 			const boxes = new Map<number, SheetBox>()
+			// In a split window, the pane each object is placed in (the view when it has no split).
+			const areas = new Map<number, SheetBox>()
+			// An object's copies from `from` on are hidden (they go with the next render).
+			const hideEchoes = (key: number, from: number): void => {
+				const held = echoElements.current.get(key)
+
+				if (held === undefined) return
+
+				for (const [echo, element] of held) {
+					const pane = element.parentElement
+
+					if (echo >= from && pane !== null) hideObject(pane, placedStyles(written.current, element))
+				}
+			}
 			let marksChanged = false
 			const stamps = list.map(object => object.stamp)
 
@@ -287,6 +320,7 @@ export function SheetObjects(props: SheetObjectsProps) {
 
 				if (view === null || axes === null || layout === null) {
 					hideObject(pane, styles)
+					hideEchoes(object.key, 0)
 					continue
 				}
 
@@ -319,18 +353,62 @@ export function SheetObjects(props: SheetObjectsProps) {
 					)
 				} else hideObject(pane, styles)
 
+				// The other panes of a split window that show part of it draw it too, each clipped to its pane.
+				const others = otherPanes(view, box)
+				const copies = others.length === 0 ? undefined : echoElements.current.get(object.key)
+
+				if (others.length > 0) nextEchoes.set(object.key, others.length)
+
+				others.forEach((part, echo) => {
+					const copy = copies?.get(echo)
+					const copyPane = copy?.parentElement
+
+					if (copy === undefined || copyPane === null || copyPane === undefined) return
+
+					const partX = mirrored ? view.width - part.box.x - part.box.width : part.box.x
+					const partClipX = mirrored ? view.width - part.clip.x - part.clip.width : part.clip.x
+
+					placeObject(
+						copyPane,
+						copy,
+						placedStyles(written.current, copy),
+						`translate(${String(partClipX)}px, ${String(part.clip.y)}px)`,
+						`${String(part.clip.width)}px`,
+						`${String(part.clip.height)}px`,
+						`translate(${String(partX - partClipX)}px, ${String(part.box.y - part.clip.y)}px)`,
+						`${String(Math.max(1, width))}px`,
+						`${String(Math.max(1, height))}px`
+					)
+				})
+				hideEchoes(object.key, others.length)
+
 				nextSizes.set(object.stamp, { width: Math.round(width), height: Math.round(height), scale: axes.scale })
 
 				boxes.set(object.key, { x, y: at.box.y, width, height })
 
-				const needed = regionIn(x, at.box.y, width, height, view, CANVAS_MARGIN)
+				// A split pane clips its object: its canvas holds only what that pane can show (copies draw the rest).
+				const splitPane: SheetBox | null =
+					view.rows.split || view.cols.split
+						? {
+								x: view.cols.split ? clipX : 0,
+								y: view.rows.split ? at.clip.y : 0,
+								width: view.cols.split ? at.clip.width : view.width,
+								height: view.rows.split ? at.clip.height : view.height
+							}
+						: null
+
+				if (splitPane !== null) areas.set(object.key, splitPane)
+
+				const area = splitPane ?? view
+
+				const needed = regionIn(x, at.box.y, width, height, area, CANVAS_MARGIN)
 				const held = regionsRef.current.get(object.stamp)
 
 				if (needed !== null) {
-					const kept = regionIn(x, at.box.y, width, height, view, KEEP_MARGIN) ?? needed
+					const kept = regionIn(x, at.box.y, width, height, area, KEEP_MARGIN) ?? needed
 
 					nextRegions.set(object.stamp, held !== undefined && regionContains(held, needed) ? held : kept)
-				} else if (held !== undefined && regionIn(x, at.box.y, width, height, view, KEEP_MARGIN) !== null) {
+				} else if (held !== undefined && regionIn(x, at.box.y, width, height, area, KEEP_MARGIN) !== null) {
 					nextRegions.set(object.stamp, held)
 				} else if (svgOnlyRef.current.delete(object.stamp)) {
 					// Out of view: it may come back on a canvas.
@@ -382,7 +460,7 @@ export function SheetObjects(props: SheetObjectsProps) {
 						width: part.width,
 						height: part.height
 					})
-					const shown = regionIn(box.x, box.y, box.width, box.height, view, 0)
+					const shown = regionIn(box.x, box.y, box.width, box.height, areas.get(object.key) ?? view, 0)
 					const hidden = (part: PictureRegion): boolean => {
 						const placed = rect(part)
 
@@ -436,6 +514,21 @@ export function SheetObjects(props: SheetObjectsProps) {
 				setNear(nextNear)
 			}
 
+			// A dragged object's copies stay mounted (hidden when they show nothing) until the drag ends: one may hold the
+			// pointer capture, which goes with its element.
+			const dragging = drag.current?.object.key
+
+			if (dragging !== undefined) {
+				const held = echoesRef.current.get(dragging) ?? 0
+
+				if (held > (nextEchoes.get(dragging) ?? 0)) nextEchoes.set(dragging, held)
+			}
+
+			if (!sameCounts(echoesRef.current, nextEchoes)) {
+				echoesRef.current = nextEchoes
+				setEchoes(nextEchoes)
+			}
+
 			if (view !== null && axes !== null && layout !== null && !sameRegions(regionsRef.current, nextRegions)) {
 				regionsRef.current = nextRegions
 				setRegions(nextRegions)
@@ -453,6 +546,11 @@ export function SheetObjects(props: SheetObjectsProps) {
 			if (placeNow.current === place) placeNow.current = null
 		}
 	}, [grid, handle, sheet, drawings, ratio])
+
+	// Copies just rendered are placed at once: the grid draws no frame until something on it changes.
+	useEffect(() => {
+		if (echoes.size > 0) placeNow.current?.()
+	}, [echoes])
 
 	// A newly selected object takes the keys (once its element is there: an inserted one comes with the next listing),
 	// unless the keys are somewhere other than the sheet, such as a panel beside it; a new listing alone moves nothing.
@@ -639,128 +737,151 @@ export function SheetObjects(props: SheetObjectsProps) {
 		event.stopPropagation()
 	}
 
+	// An object's pane: `echo` null for the object itself, else the index of a copy drawn in another pane of a split
+	// window that shows part of it (pressed and dragged as the object is; its keys and name stay with the object).
+	const objectPane = (object: SheetDrawingObject, echo: number | null): ReactNode => {
+		const isSelected = selected === object.key
+		const size = sizes.get(object.stamp)
+		const drawn = echo !== null || near.has(object.key) || isSelected
+		// A slicer or timeline the host draws; else its fallback shape.
+		const control =
+			drawn && (object.kind === "slicer" || object.kind === "timeline")
+				? props.renderGraphic?.(object, size?.width ?? 0, size?.height ?? 0, size?.scale ?? 1)
+				: undefined
+
+		return (
+			<div
+				key={echo === null ? object.key : `${String(object.key)}:${String(echo)}`}
+				className="fo-sheet-object-pane"
+				// The selected object (its frame and handles) above the others, whatever its place in z-order.
+				style={{
+					position: "absolute",
+					left: 0,
+					top: 0,
+					overflow: "hidden",
+					visibility: "hidden",
+					pointerEvents: "none",
+					zIndex: isSelected ? 1 : undefined
+				}}
+			>
+				<div
+					ref={element => {
+						if (echo !== null) setEcho(object.key, echo, element)
+						else if (element === null) elements.current.delete(object.key)
+						else elements.current.set(object.key, element)
+					}}
+					className={echo === null ? "fo-sheet-object" : "fo-sheet-object-echo"}
+					data-object-key={object.key}
+					data-selected={isSelected && echo === null ? "" : undefined}
+					role={echo === null ? "img" : undefined}
+					aria-label={echo === null ? props.label(object) : undefined}
+					aria-hidden={echo === null ? undefined : true}
+					// The selected object is the grid's one stop among them: Shift+Tab from what follows comes back to it.
+					tabIndex={echo === null ? (isSelected ? 0 : -1) : undefined}
+					style={{
+						position: "absolute",
+						left: 0,
+						top: 0,
+						// On a touch screen an object takes the finger once selected (a tap selects it through the grid,
+						// objectAt): until then a pan over it scrolls the grid.
+						pointerEvents: isSelected || !coarse ? "auto" : "none",
+						touchAction: "none",
+						cursor: props.canEdit && !object.noMove ? "move" : "default",
+						outline: "none"
+					}}
+					onPointerDown={event => {
+						begin(event, object, null)
+					}}
+					onPointerMove={follow}
+					onPointerUp={event => {
+						end(event, true)
+					}}
+					onPointerCancel={event => {
+						end(event, false)
+					}}
+					onDoubleClick={event => {
+						event.stopPropagation()
+						props.onActivate?.(object)
+					}}
+					onKeyDown={
+						echo === null
+							? event => {
+									key(event, object)
+								}
+							: undefined
+					}
+					onWheel={event => {
+						// The grid scrolls under the object (its scroller is not an ancestor of the overlays).
+						if (event.ctrlKey) return
+
+						const line = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1
+
+						handle.current?.renderer.scrollBy(event.deltaX * line, event.deltaY * line)
+					}}
+				>
+					{!drawn ? null : object.kind === "chart" || object.kind === "chartex" ? (
+						(props.renderGraphic?.(object, size?.width ?? 0, size?.height ?? 0, size?.scale ?? 1) ?? <ObjectPlaceholder />)
+					) : control !== undefined ? (
+						control
+					) : (
+						<ObjectDrawing
+							sheet={sheet}
+							object={object}
+							source={props.source}
+							media={media}
+							fitted={fitted}
+							size={size}
+							version={version}
+							ratio={ratio}
+							region={
+								echo !== null
+									? null
+									: (regions.get(object.stamp) ??
+										(isSelected && size !== undefined ? { x: 0, y: 0, width: size.width, height: size.height } : null))
+							}
+							// A copy draws as SVG, where the platform rasters only the part its pane shows.
+							canvas={echo === null && !svgOnly.has(object.stamp)}
+							onKind={kind => {
+								if (echo !== null) return
+
+								if (kindRef.current.get(object.stamp) === kind) return
+
+								kindRef.current.set(object.stamp, kind)
+								// What it covers or what the budget holds may change: placed again in the next frame.
+								if (placeSoon.current === null)
+									placeSoon.current = requestAnimationFrame(() => {
+										placeSoon.current = null
+										repaint()
+									})
+							}}
+						/>
+					)}
+					{isSelected ? (
+						<SelectionFrame
+							resizable={props.canEdit && !object.noResize}
+							onHandle={(event, part) => {
+								begin(event, object, part)
+							}}
+							onMove={follow}
+							onEnd={end}
+						/>
+					) : null}
+				</div>
+			</div>
+		)
+	}
+
 	return (
 		<>
 			{objects.map(object => {
-				const isSelected = selected === object.key
-				const size = sizes.get(object.stamp)
-				const drawn = near.has(object.key) || isSelected
-				// A slicer or timeline the host draws; else its fallback shape.
-				const control =
-					drawn && (object.kind === "slicer" || object.kind === "timeline")
-						? props.renderGraphic?.(object, size?.width ?? 0, size?.height ?? 0, size?.scale ?? 1)
-						: undefined
+				const count = echoes.get(object.key) ?? 0
 
+				// Its copies beside it: the object's own pane stays the same element as they come and go.
 				return (
-					<div
-						key={object.key}
-						className="fo-sheet-object-pane"
-						// The selected object (its frame and handles) above the others, whatever its place in z-order.
-						style={{
-							position: "absolute",
-							left: 0,
-							top: 0,
-							overflow: "hidden",
-							visibility: "hidden",
-							pointerEvents: "none",
-							zIndex: isSelected ? 1 : undefined
-						}}
-					>
-						<div
-							ref={element => {
-								if (element === null) elements.current.delete(object.key)
-								else elements.current.set(object.key, element)
-							}}
-							className="fo-sheet-object"
-							data-object-key={object.key}
-							data-selected={isSelected ? "" : undefined}
-							role="img"
-							aria-label={props.label(object)}
-							// The selected object is the grid's one stop among them: Shift+Tab from what follows comes back to it.
-							tabIndex={isSelected ? 0 : -1}
-							style={{
-								position: "absolute",
-								left: 0,
-								top: 0,
-								// On a touch screen an object takes the finger once selected (a tap selects it through the grid,
-								// objectAt): until then a pan over it scrolls the grid.
-								pointerEvents: isSelected || !coarse ? "auto" : "none",
-								touchAction: "none",
-								cursor: props.canEdit && !object.noMove ? "move" : "default",
-								outline: "none"
-							}}
-							onPointerDown={event => {
-								begin(event, object, null)
-							}}
-							onPointerMove={follow}
-							onPointerUp={event => {
-								end(event, true)
-							}}
-							onPointerCancel={event => {
-								end(event, false)
-							}}
-							onDoubleClick={event => {
-								event.stopPropagation()
-								props.onActivate?.(object)
-							}}
-							onKeyDown={event => {
-								key(event, object)
-							}}
-							onWheel={event => {
-								// The grid scrolls under the object (its scroller is not an ancestor of the overlays).
-								if (event.ctrlKey) return
-
-								const line = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1
-
-								handle.current?.renderer.scrollBy(event.deltaX * line, event.deltaY * line)
-							}}
-						>
-							{!drawn ? null : object.kind === "chart" || object.kind === "chartex" ? (
-								(props.renderGraphic?.(object, size?.width ?? 0, size?.height ?? 0, size?.scale ?? 1) ?? (
-									<ObjectPlaceholder />
-								))
-							) : control !== undefined ? (
-								control
-							) : (
-								<ObjectDrawing
-									sheet={sheet}
-									object={object}
-									source={props.source}
-									media={media}
-									fitted={fitted}
-									size={size}
-									version={version}
-									ratio={ratio}
-									region={
-										regions.get(object.stamp) ??
-										(isSelected && size !== undefined ? { x: 0, y: 0, width: size.width, height: size.height } : null)
-									}
-									canvas={!svgOnly.has(object.stamp)}
-									onKind={kind => {
-										if (kindRef.current.get(object.stamp) === kind) return
-
-										kindRef.current.set(object.stamp, kind)
-										// What it covers or what the budget holds may change: placed again in the next frame.
-										if (placeSoon.current === null)
-											placeSoon.current = requestAnimationFrame(() => {
-												placeSoon.current = null
-												repaint()
-											})
-									}}
-								/>
-							)}
-							{isSelected ? (
-								<SelectionFrame
-									resizable={props.canEdit && !object.noResize}
-									onHandle={(event, part) => {
-										begin(event, object, part)
-									}}
-									onMove={follow}
-									onEnd={end}
-								/>
-							) : null}
-						</div>
-					</div>
+					<Fragment key={object.key}>
+						{objectPane(object, null)}
+						{count === 0 ? null : Array.from({ length: count }, (_, k) => objectPane(object, k))}
+					</Fragment>
 				)
 			})}
 		</>
@@ -770,7 +891,9 @@ export function SheetObjects(props: SheetObjectsProps) {
 // The topmost object drawn at a point of the page (its key), or null: how a tap selects an object on a touch screen,
 // where objects let the finger through to the grid until selected.
 export function objectAt(root: ParentNode, clientX: number, clientY: number): number | null {
-	const objects = Array.from(root.querySelectorAll<HTMLElement>(".fo-sheet-object[data-object-key]"))
+	const objects = Array.from(
+		root.querySelectorAll<HTMLElement>(".fo-sheet-object[data-object-key], .fo-sheet-object-echo[data-object-key]")
+	)
 
 	for (let k = objects.length - 1; k >= 0; k--) {
 		const element = objects[k]
@@ -926,6 +1049,14 @@ function sameRegions(a: ReadonlyMap<string, PictureRegion>, b: ReadonlyMap<strin
 	if (a.size !== b.size) return false
 
 	for (const [key, region] of b) if (!sameRegion(a.get(key), region)) return false
+
+	return true
+}
+
+function sameCounts(a: ReadonlyMap<number, number>, b: ReadonlyMap<number, number>): boolean {
+	if (a.size !== b.size) return false
+
+	for (const [key, count] of b) if (a.get(key) !== count) return false
 
 	return true
 }

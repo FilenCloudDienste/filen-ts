@@ -2,6 +2,7 @@ import type { ByteSource } from "../opc/io"
 import type { InflateHook } from "../opc/zipReader"
 import { sheetOpenFailure, XlsxReadError } from "../xlsx/read/index"
 import { workbookReadLimits } from "../xlsx/read/limits"
+import { cellStylesFeature } from "../xlsx/edit/cellStyles"
 import { XlsxDocument } from "../xlsx/edit/document"
 import { XLSX_FEATURES, type XlsxSessionOpen } from "../sheet/commands"
 import type { SheetEncryption, SheetEncryptionRefusal, SheetEvent, SheetSessionOptions } from "../sheet/protocol"
@@ -18,6 +19,10 @@ export type OdsSessionOpen =
 	| XlsxSessionOpen
 	| { readonly kind: "refused"; readonly reason: SheetEncryptionRefusal }
 	| { readonly kind: "password"; readonly wrong: boolean }
+
+// Named cell styles are neither read from nor written to an OpenDocument file (only its default style is), so the
+// commands that apply and define them are not offered: what they made would be lost on save.
+const ODS_FEATURES = XLSX_FEATURES.filter(feature => feature !== cellStylesFeature)
 
 export async function openOdsSession(
 	source: ByteSource,
@@ -67,12 +72,13 @@ export async function openOdsSession(
 		kind: options.kind,
 		...(options.settings !== undefined && { settings: options.settings }),
 		...(encryption !== undefined && { encryption }),
+		...(options.editSigned !== undefined && { editSigned: options.editSigned }),
 		writer: odsWriter(opened.workbook, inflate, unlocked === undefined ? undefined : { sealing: unlocked.sealing, source })
 	})
 	const session = new SheetSession(
 		document,
 		styles,
-		{ features: own => sheetRegistry([...XLSX_FEATURES, ...features, sessionFeature(own)]) },
+		{ features: own => sheetRegistry([...ODS_FEATURES, ...features, sessionFeature(own)]) },
 		options,
 		onEvent
 	)

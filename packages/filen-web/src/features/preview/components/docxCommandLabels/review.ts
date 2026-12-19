@@ -8,5 +8,6 @@ export const REVIEW_LABELS: DocxCommandLabels<"review"> = {
 	"review.rejectAll": "previewDocxRejectAll",
 	"review.next": "previewDocxNextChange",
 	"review.prev": "previewDocxPreviousChange",
-	"view.markup": "previewDocxMarkup"
+	"view.markup": "previewDocxMarkup",
+	"review.compare": "previewDocxCompare"
 }

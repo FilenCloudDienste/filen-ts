@@ -16,6 +16,7 @@ import { columnName } from "../../refs/cellRef"
 import { sheetNameNeedsQuotes } from "../../refs/formulaRefs"
 import {
 	naError,
+	referenceArea,
 	refError,
 	SheetFunctionPlugin,
 	unwrap,
@@ -110,20 +111,20 @@ export class ReferenceFunctions extends SheetFunctionPlugin {
 		const arg = given === undefined ? undefined : unwrap(given)
 
 		if (arg?.type === ("FUNCTION_CALL" as PluginAst["type"])) {
-			// Unwrapped: evaluateAst gives a one-cell reference's value, no longer the reference.
-			const value = (this.interpreter as unknown as RawEvaluation).evaluateAstWithoutPostprocessing(arg, state)
+			const area = this.referenceArea(arg, state)
 
-			if (value instanceof CellError) return value
+			if (area instanceof CellError) return area
 
-			return value instanceof SimpleRangeValue && value.range !== undefined ? at(value.range.start) : naError()
+			return area === null ? naError() : at({ sheet: area.sheet, row: area.startRow, col: area.startCol })
 		}
 
 		return this.runFunctionWithReferenceArgument(ast.args, state, this.metadata("FORMULATEXT"), naError, at)
 	}
 
 	// ISREF(value) (support.microsoft.com "IS functions"): TRUE for a reference (a cell, a range, a defined name for
-	// one, or a function giving one: OFFSET, INDIRECT, INDEX), FALSE for anything else, an error among them
-	// (INDIRECT of a sheet that does not exist). The engine's own was TRUE for #REF! alone.
+	// one, or a function giving one: OFFSET, INDIRECT, INDEX, or IF, IFS, CHOOSE, SWITCH and XLOOKUP choosing one), FALSE
+	// for anything else, an error among them (INDIRECT of a sheet that does not exist). The engine's own was TRUE for
+	// #REF! alone.
 	isref(ast: PluginCall, state: PluginState): unknown {
 		if (ast.args.length !== 1) return naError()
 
@@ -137,14 +138,9 @@ export class ReferenceFunctions extends SheetFunctionPlugin {
 		if (REFERENCES.has(arg.type)) return true
 		if (arg.type !== ("FUNCTION_CALL" as PluginAst["type"]) && arg.type !== ("NAMED_EXPRESSION" as PluginAst["type"])) return false
 
-		// INDEX gives a reference (INDEX(A1:B3,2,1) is B2's), which its value form reads out for one cell.
-		// Unwrapped otherwise: evaluateAst gives a one-cell reference's value, no longer the reference.
-		const value =
-			arg.procedureName === "INDEX"
-				? this.indexReference(arg as unknown as PluginCall, state)
-				: (this.interpreter as unknown as RawEvaluation).evaluateAstWithoutPostprocessing(arg, state)
+		const area = this.referenceArea(arg, state)
 
-		return value instanceof SimpleRangeValue && value.range !== undefined
+		return area !== null && !(area instanceof CellError)
 	}
 
 	// A range where one value is wanted: its cell in the formula's row (a column of cells) or column (a row of cells),
@@ -390,6 +386,32 @@ export function nameExpression(host: NameHost, ast: PluginAst, sheet: number): {
 	return vertex === undefined || node.type === ("NAMED_EXPRESSION" as PluginAst["type"]) ? null : { expression: node, vertex }
 }
 
+// The functions giving one of their arguments, a reference followed to its syntax: their value is read only as far as
+// the sheet's cells reach (formula/wholeRanges.ts), down to a single cell's value.
+const CHOOSING: ReadonlySet<string> = new Set(["IF", "IFS", "CHOOSE", "SWITCH", "XLOOKUP"])
+
+// ROWS or COLUMNS of a function's result: a reference's as Excel counts them (IF(TRUE,A:A) has the grid's every row, as
+// A:A written alone), an array's own, an error as it is, 1 for one value.
+function sizeOf(host: object, call: PluginAst, state: PluginState, counted: "rows" | "cols"): number | CellError {
+	const seen: { value?: PluginValue } = {}
+	let value: PluginValue | undefined
+
+	if (CHOOSING.has((call as unknown as PluginCall).procedureName)) {
+		const area = referenceArea(host, call, state, seen)
+
+		if (area instanceof CellError) return area
+		if (area !== null) return counted === "rows" ? area.endRow - area.startRow + 1 : area.endCol - area.startCol + 1
+
+		value = seen.value
+	}
+
+	value ??= (host as { evaluateAst(ast: PluginAst, state: PluginState): PluginValue }).evaluateAst(call, state)
+
+	if (value instanceof SimpleRangeValue) return counted === "rows" ? heightOf(value) : widthOf(value)
+
+	return value instanceof CellError ? value : 1
+}
+
 let readersInstalled = false
 
 // Makes the functions that read their argument as a reference read a defined name given to them as its expression
@@ -437,7 +459,13 @@ export function installNamedReferenceArguments(): void {
 				args[index] = named.expression
 			})
 
-			return run.call(this, args === null ? ast : { ...ast, args }, state)
+			const read = args === null ? ast : { ...ast, args }
+			const counted = name === "ROWS" ? "rows" : name === "COLUMNS" ? "cols" : undefined
+			const given = read.args.length === 1 ? unwrap(read.args[0] as PluginAst) : undefined
+
+			if (counted !== undefined && given?.type === ("FUNCTION_CALL" as PluginAst["type"])) return sizeOf(this, given, state, counted)
+
+			return run.call(this, read, state)
 		}
 	}
 }

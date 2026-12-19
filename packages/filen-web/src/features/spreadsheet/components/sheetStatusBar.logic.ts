@@ -12,22 +12,46 @@ export function circularStatus(circular: readonly SheetCell[], sheet: SheetId): 
 	return own === undefined ? "" : cellName(own.row, own.col)
 }
 
+// What Excel's "Customize Status Bar" offers of the summary, in the order the bar shows them.
+export const STATUS_ITEMS = ["average", "count", "numericCount", "min", "max", "sum"] as const
+
+export type StatusItem = (typeof STATUS_ITEMS)[number]
+
+// Excel's default: Average, Count and Sum.
+export const DEFAULT_STATUS_ITEMS: readonly StatusItem[] = ["average", "count", "sum"]
+
 // The status bar's summary (Excel's "View summary data on the status bar"): nothing for one cell or for fewer than
-// two that hold something; Count of those that do, and Average and Sum when they hold numbers and no error.
-export interface StatusSummary {
-	readonly count: number
-	readonly average: string | null
-	readonly sum: string | null
+// two that hold something; of the items shown, Count and Numerical Count always, and the ones of numbers (Average,
+// Minimum, Maximum, Sum) when the cells hold numbers and no error. In STATUS_ITEMS order.
+export interface StatusEntry {
+	readonly item: StatusItem
+	readonly value: string | number
 }
 
-export function statusSummary(stats: SheetSelectionStats | null): StatusSummary | null {
+export function statusSummary(
+	stats: SheetSelectionStats | null,
+	shown: readonly StatusItem[] = DEFAULT_STATUS_ITEMS
+): StatusEntry[] | null {
 	if (stats === null || stats.count < 2) {
 		return null
 	}
 
 	const numbers = stats.numericCount > 0 && !stats.error
+	const entries: StatusEntry[] = []
 
-	return { count: stats.count, average: numbers ? stats.average : null, sum: numbers ? stats.sum : null }
+	for (const item of STATUS_ITEMS) {
+		if (!shown.includes(item)) {
+			continue
+		}
+
+		if (item === "count" || item === "numericCount") {
+			entries.push({ item, value: stats[item] })
+		} else if (numbers) {
+			entries.push({ item, value: stats[item] })
+		}
+	}
+
+	return entries
 }
 
 // One cell selected (a merge's range included): the bar shows nothing, and nothing is asked.

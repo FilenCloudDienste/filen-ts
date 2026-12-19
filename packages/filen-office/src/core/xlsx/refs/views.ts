@@ -139,17 +139,28 @@ export function shiftView(view: XlsxSheetView, shift: AxisShift): XlsxSheetView 
 					: next
 	}
 
+	// A split window's bottom-right pane starts at a view index: it moves as one.
+	let split = view.split
+
+	if (split !== undefined) {
+		const topLeftRow = rows ? viewIndex(split.topLeftRow, shift) : split.topLeftRow
+		const topLeftCol = rows ? split.topLeftCol : viewIndex(split.topLeftCol, shift)
+
+		if (topLeftRow !== split.topLeftRow || topLeftCol !== split.topLeftCol) split = { ...split, topLeftRow, topLeftCol }
+	}
+
 	if (
 		activeRow === view.activeRow &&
 		activeCol === view.activeCol &&
 		selection === view.selection &&
 		frozen === view.frozen &&
+		split === view.split &&
 		topRow === view.topRow &&
 		leftCol === view.leftCol
 	)
 		return view
 
-	return { ...view, activeRow, activeCol, selection, frozen, topRow, leftCol }
+	return { ...view, activeRow, activeCol, selection, frozen, topRow, leftCol, ...(split !== undefined && { split }) }
 }
 
 // Runs of rows after rows inserted or deleted, as ranges move; the same runs for an edit of columns or within a band

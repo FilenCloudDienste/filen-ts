@@ -16,7 +16,7 @@ import { segments, type GridSegment } from "../layers"
 import type { SheetGridModel } from "../model"
 import type { SheetGridTheme } from "../theme"
 import { entryInput, entryRepeat, entryRuns, entryText } from "../tiles"
-import { CARRY_COLUMNS, screenOf, type GridView } from "../view"
+import { CARRY_COLUMNS, paneScreen, type GridView } from "../view"
 import { BorderPainter, strongerLine } from "./borders"
 import { rgb, type GridCanvas } from "./canvas"
 import type { PatternCache } from "./patterns"
@@ -288,8 +288,8 @@ function paintPane(
 
 	const lookup = new Lookup(scene, intersecting(layout, rows, cols), asked)
 
-	const rowY = rowList.map(row => screenOf(view.rows, row))
-	const colX = colList.map(col => screenOf(view.cols, col))
+	const rowY = rowList.map(row => paneScreen(view.rows, row, rows.lead))
+	const colX = colList.map(col => paneScreen(view.cols, col, cols.lead))
 
 	canvas.save()
 	canvas.beginPath()
@@ -353,7 +353,7 @@ function paintPane(
 		.filter(
 			merge => merge.startRow <= rows.last && merge.endRow >= rows.first && merge.startCol <= cols.last && merge.endCol >= cols.first
 		)
-		.map(merge => ({ merge, box: mergeBox(view, merge) }))
+		.map(merge => ({ merge, box: mergeBox(view, merge, rows, cols) }))
 
 	for (const { merge, box } of blocks) {
 		const style = model.style(lookup.styleIndex(merge.startRow, merge.startCol))
@@ -396,10 +396,10 @@ function paintPane(
 	restore(painters)
 }
 
-function mergeBox(view: GridView, merge: SheetRange): Box {
+function mergeBox(view: GridView, merge: SheetRange, rows: GridSegment, cols: GridSegment): Box {
 	return {
-		x: screenOf(view.cols, merge.startCol),
-		y: screenOf(view.rows, merge.startRow),
+		x: paneScreen(view.cols, merge.startCol, cols.lead),
+		y: paneScreen(view.rows, merge.startRow, rows.lead),
 		width: view.cols.axis.offset(merge.endCol + 1) - view.cols.axis.offset(merge.startCol),
 		height: view.rows.axis.offset(merge.endRow + 1) - view.rows.axis.offset(merge.startRow)
 	}
@@ -749,7 +749,7 @@ interface RunOn {
 // the answer never depends on what the tile cache happens to hold, and print draws the same.
 function runOn(scene: CellScene, lookup: Lookup, row: number, col: number, cols: GridSegment, knownX?: number): RunOn | null {
 	const colAxis = scene.view.cols.axis
-	const x = knownX ?? screenOf(scene.view.cols, col)
+	const x = knownX ?? paneScreen(scene.view.cols, col, cols.lead)
 	const width = colAxis.size(col)
 	const content = cellText(scene, lookup, row, col)
 

@@ -43,7 +43,15 @@ import { eachChild, findAttribute, qualify, rootTag, scanReference, scanTag, spe
 import { STYLESHEET, WORKBOOK } from "../write/order.generated"
 import { readBorder, readDxf, readFill, readFont, readXf, sameBorder, sameDxf, sameFill, sameFont, sameXf } from "../write/records"
 import type { XlsxDraft } from "../write/save"
-import { IMPLIED_BORDER, IMPLIED_FILLS, IMPLIED_FONT, IMPLIED_XF, type StylesExtent } from "../write/styles"
+import {
+	IMPLIED_BORDER,
+	IMPLIED_FILLS,
+	IMPLIED_FONT,
+	IMPLIED_XF,
+	cellStyleChanged,
+	cellStylesChanged,
+	type StylesExtent
+} from "../write/styles"
 import {
 	childElement,
 	readCols,
@@ -1366,7 +1374,46 @@ async function checkStylesPart(
 	for (const id of extent.numFmts) if (!formats.has(id)) fail("model", `${name}: number format ${id} was not written`)
 
 	// What the part holds (a new part gets a default cell style record the model may lack).
+	if (extent.cellStyleXfs > counts.cellStyleXfs)
+		await compare(
+			"cellStyleXfs",
+			styles.cellStyleXfs.slice(0, extent.cellStyleXfs),
+			counts.cellStyleXfs,
+			(document, node) => readXf(document, node, true),
+			sameXf
+		)
+
 	const cellStyleXfs = (await records("cellStyleXfs", false, 0)).count
+
+	// Named cell styles: every one written as the model holds it, each changed or added one on a record the part has
+	// (a source style naming a missing record is kept as the file had it).
+	if (cellStylesChanged(styles)) {
+		const found = await records("cellStyles", true, 0)
+
+		if (found.count !== styles.cellStyles.length)
+			fail("model", `${name}: ${found.count} cellStyles, the model has ${styles.cellStyles.length}`)
+
+		const { document, nodes } = parsedFrom(found.first, found.close)
+
+		nodes.forEach((node, k) => {
+			const style = styles.cellStyles[k]
+
+			if (
+				style === undefined ||
+				(document.attribute(node, "name") ?? "") !== style.name ||
+				Number(document.attribute(node, "xfId")) !== style.xfId ||
+				readBoolean(document.attribute(node, "customBuiltin"), false) !== (style.customBuiltin === true)
+			)
+				fail("model", `${name}: cell style ${k} reads back differently`)
+		})
+
+		const source = styles.sourceCellStyles
+
+		styles.cellStyles.forEach((style, k) => {
+			if (cellStyleChanged(style, source[k]) && (style.xfId < 0 || style.xfId >= cellStyleXfs))
+				fail("reference", `${name}: cell style ${style.name} refers to a record that does not exist`)
+		})
+	}
 
 	for (let k = counts.cellXfs; k < extent.cellXfs; k++) {
 		const xf = styles.cellXfs[k]

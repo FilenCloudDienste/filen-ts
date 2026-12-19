@@ -65,7 +65,7 @@ import { odfEncryptionReadable } from "../../core/odf/encryption"
 import type { OdtDocxOpenResult, OdtTranslateOptions } from "../../core/odt/index"
 import { collectAnnotations, collectPdfMarkup } from "./annotate"
 import type { DocxPdfLive } from "./pdfSnapshot"
-import type { DocxAnnotations, DocxMarkupInfo } from "./annotations"
+import { parseDocxMarkupFilter, type DocxAnnotations, type DocxMarkupFilter, type DocxMarkupInfo } from "./annotations"
 import { changeBarRgb } from "../../core/docx/pdf/review"
 import { encryptedPackageVerdict } from "../encryption/sealedPackage"
 import { DocxFinder, type FindablePage } from "./find"
@@ -300,6 +300,8 @@ export class DocxEngine implements DocxSessionApi {
 	private readonly services: DocxEngineServices
 	private readonly emit: DocxEmit
 	private readonly view: RevisionView
+	// Show Markup's filter (undefined: everything shown).
+	private readonly markupFilter: DocxMarkupFilter | undefined
 	private readonly signal = { aborted: false }
 	private model: DocxModel | undefined = undefined
 	private layout: DocumentLayout | undefined = undefined
@@ -365,6 +367,7 @@ export class DocxEngine implements DocxSessionApi {
 		this.emit = emit
 		this.view =
 			options.view === "original" ? RevisionView.Original : options.view === "markup" ? RevisionView.Markup : RevisionView.Final
+		this.markupFilter = parseDocxMarkupFilter(options.markupFilter)
 		this.retain = options.retain === true || editing !== undefined
 		this.objectCache = this.retain ? undefined : new Map()
 		this.format = options.format ?? "docx"
@@ -533,6 +536,7 @@ export class DocxEngine implements DocxSessionApi {
 			store,
 			sizer,
 			view: this.view,
+			...(this.markupFilter === undefined ? {} : { marks: this.markupFilter }),
 			signal: this.signal,
 			sliceMs: services.sliceMs ?? 12,
 			yield: services.yield,
@@ -961,7 +965,7 @@ export class DocxEngine implements DocxSessionApi {
 			const part = table.parts[id] ?? -1
 			const item = table.items[id] ?? -1
 			const node = model.parts[part]?.node(item) ?? -1
-			const tree = node < 0 ? undefined : (await this.drawingLayer(model)).math(part, node, index)
+			const tree = node < 0 ? undefined : (await this.drawingLayer(model)).math(part, node, index, table.equationMarks(id))
 
 			return tree === undefined
 				? { kind: "placeholder", id, reason: "math" }
@@ -1264,7 +1268,7 @@ export class DocxEngine implements DocxSessionApi {
 			// The export reads the pictures as it paints their pages, and may outlive the engine and this layout: the
 			// reader holds only the package and the editor's media store, never the engine or a model.
 			media: mediaReader(pkg, this.layoutModel?.pendingMedia),
-			...(markupReader(model, view, layout.styles, shown) ?? {})
+			...(markupReader(model, view, layout.styles, shown, this.markupFilter) ?? {})
 		}
 	}
 
@@ -1336,7 +1340,8 @@ function markupReader(
 	model: DocxModel,
 	view: RevisionView,
 	styles: StyleTable,
-	shown: DocxMarkupInfo | undefined
+	shown: DocxMarkupInfo | undefined,
+	filter: DocxMarkupFilter | undefined
 ): Pick<DocxPdfLive, "markup"> | undefined {
 	if (shown === undefined) return undefined
 
@@ -1348,7 +1353,7 @@ function markupReader(
 	if (!want.comments && !want.bars) return undefined
 
 	return {
-		markup: { kind: "pages", barColor: changeBarRgb(shown), read: pages => collectPdfMarkup(model, pages, view, want, styles) }
+		markup: { kind: "pages", barColor: changeBarRgb(shown), read: pages => collectPdfMarkup(model, pages, view, want, styles, filter) }
 	}
 }
 

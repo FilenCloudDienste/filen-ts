@@ -1,7 +1,10 @@
 import {
 	attachmentDisplayName,
+	measureUnitForLocale,
 	PDF_PRESET_STAMPS,
 	type PdfMarkupKind,
+	type PdfMeasureKind,
+	type PdfMeasureUnit,
 	type PdfPresetStamp,
 	type PdfRgb,
 	type PdfTextAlign,
@@ -10,13 +13,21 @@ import {
 import { stampSize, type RectSize, type ShapeKind } from "@filen/office/react/pdfedit/tools"
 import {
 	CircleIcon,
+	CloudIcon,
 	HighlighterIcon,
+	MessageSquareQuoteIcon,
 	MinusIcon,
 	MoveUpRightIcon,
+	PentagonIcon,
+	RulerDimensionLineIcon,
+	SplineIcon,
+	SquareDashedIcon,
 	SquareIcon,
 	StrikethroughIcon,
+	TypeIcon,
 	UnderlineIcon,
 	WavesIcon,
+	WaypointsIcon,
 	type LucideIcon
 } from "lucide-react"
 import type { PreviewKey } from "@/lib/i18n"
@@ -24,7 +35,7 @@ import type { PreviewKey } from "@/lib/i18n"
 // The annotation tools' choices: which overlay mode a tool draws with, what its variants (the ribbon's ▾ menus) are
 // and the defaults new annotations get.
 
-export type AnnotationMode = "select" | "hand" | "textBox" | "draw" | "markup" | "shape" | "stamp" | "note"
+export type AnnotationMode = "select" | "hand" | "textBox" | "draw" | "markup" | "shape" | "measure" | "stamp" | "note" | "attach"
 
 // A new text box: Helvetica 12 pt, black, left-aligned (the popover changes its colour and opacity afterwards).
 export const ANNOTATION_TEXT_STYLE: {
@@ -47,14 +58,60 @@ export const MARKUP_VARIANTS: readonly Variant<PdfMarkupKind>[] = [
 	{ id: "Squiggly", labelKey: "previewPdfAnnotToolSquiggly", icon: WavesIcon }
 ]
 
-export type ShapeVariant = "Square" | "Circle" | "Line" | "Arrow"
+export type ShapeVariant = "Square" | "Circle" | "Line" | "Arrow" | "Polygon" | "PolyLine" | "Cloud"
 
 export const SHAPE_VARIANTS: readonly Variant<ShapeVariant>[] = [
 	{ id: "Square", labelKey: "previewPdfAnnotToolRectangle", icon: SquareIcon },
 	{ id: "Circle", labelKey: "previewPdfAnnotToolEllipse", icon: CircleIcon },
 	{ id: "Line", labelKey: "previewPdfAnnotToolLine", icon: MinusIcon },
-	{ id: "Arrow", labelKey: "previewPdfAnnotToolArrow", icon: MoveUpRightIcon }
+	{ id: "Arrow", labelKey: "previewPdfAnnotToolArrow", icon: MoveUpRightIcon },
+	{ id: "Polygon", labelKey: "previewPdfAnnotToolPolygon", icon: PentagonIcon },
+	{ id: "PolyLine", labelKey: "previewPdfAnnotToolPolyline", icon: SplineIcon },
+	{ id: "Cloud", labelKey: "previewPdfAnnotToolCloud", icon: CloudIcon }
 ]
+
+// A shape drawn vertex by vertex: closed (a polygon or a cloud) or open (a polyline). Null for the dragged shapes.
+export interface PolyShape {
+	readonly kind: "Polygon" | "PolyLine"
+	readonly closed: boolean
+	readonly cloud: boolean
+}
+
+export function polyShapeOf(variant: string | null): PolyShape | null {
+	switch (variant) {
+		case "Polygon":
+			return { kind: "Polygon", closed: true, cloud: false }
+		case "Cloud":
+			return { kind: "Polygon", closed: true, cloud: true }
+		case "PolyLine":
+			return { kind: "PolyLine", closed: false, cloud: false }
+		default:
+			return null
+	}
+}
+
+// The text box tool's variants: a plain box, or a callout (a box with a leader line to the spot it points at).
+export type TextBoxVariant = "textBox" | "callout"
+
+export const TEXT_BOX_VARIANTS: readonly Variant<TextBoxVariant>[] = [
+	{ id: "textBox", labelKey: "previewPdfAnnotToolTextBox", icon: TypeIcon },
+	{ id: "callout", labelKey: "previewPdfAnnotToolCallout", icon: MessageSquareQuoteIcon }
+]
+
+export const MEASURE_VARIANTS: readonly Variant<PdfMeasureKind>[] = [
+	{ id: "distance", labelKey: "previewPdfAnnotToolDistance", icon: RulerDimensionLineIcon },
+	{ id: "perimeter", labelKey: "previewPdfAnnotToolPerimeter", icon: WaypointsIcon },
+	{ id: "area", labelKey: "previewPdfAnnotToolArea", icon: SquareDashedIcon }
+]
+
+export function measureKindOf(variant: string | null): PdfMeasureKind {
+	return MEASURE_VARIANTS.find(entry => entry.id === variant)?.id ?? "distance"
+}
+
+// The unit measurements take here: inches where the device's locale measures in them, else millimetres.
+export function deviceMeasureUnit(): PdfMeasureUnit {
+	return measureUnitForLocale(Intl.DateTimeFormat().resolvedOptions().locale)
+}
 
 // An image from this device or from Filen, or one of the standard stamps.
 export type StampVariant = "image" | "imageFilen" | PdfPresetStamp
@@ -80,13 +137,17 @@ export const PRESET_STAMP_SIZE: RectSize = stampSize(150, 45)
 export function placementToolKey(mode: AnnotationMode, variant: string | null): PreviewKey {
 	switch (mode) {
 		case "textBox":
-			return "previewPdfAnnotToolTextBox"
+			return variant === "callout" ? "previewPdfAnnotToolCallout" : "previewPdfAnnotToolTextBox"
 		case "stamp":
 			return stampVariantOf(variant) === "image" || stampVariantOf(variant) === "imageFilen"
 				? "previewPdfAnnotToolImage"
 				: "previewPdfAnnotToolStamp"
 		case "note":
 			return "previewPdfAnnotToolNote"
+		case "attach":
+			return "previewPdfAnnotToolAttachFile"
+		case "measure":
+			return MEASURE_VARIANTS.find(entry => entry.id === variant)?.labelKey ?? "previewPdfAnnotToolDistance"
 		default:
 			return SHAPE_VARIANTS.find(entry => entry.id === variant)?.labelKey ?? "previewPdfAnnotToolRectangle"
 	}
@@ -103,6 +164,8 @@ const ANNOTATION_KINDS: ReadonlyMap<string, PreviewKey> = new Map([
 	["Square", "previewPdfAnnotToolRectangle"],
 	["Circle", "previewPdfAnnotToolEllipse"],
 	["Line", "previewPdfAnnotToolLine"],
+	["Polygon", "previewPdfAnnotToolPolygon"],
+	["PolyLine", "previewPdfAnnotToolPolyline"],
 	["Stamp", "previewPdfAnnotToolStamp"],
 	["Text", "previewPdfAnnotToolNote"],
 	["FileAttachment", "previewPdfAnnotKindAttachment"],

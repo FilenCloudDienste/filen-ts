@@ -74,9 +74,9 @@ describe("an ODS verification refusal", () => {
 	})
 
 	it("keeps a kept formula's text off the message", async () => {
-		// B() is LibreOffice's binomial, which the engine's grammar does not take: the formula is kept as written.
+		// FORMULA() gives a formula's OpenFormula text, which the engine does not calculate: the formula is kept as written.
 		const kept = (words: string): string =>
-			`<table:table-cell table:formula="of:=IF(B(1;0.5;1)&gt;0;0.5;&quot;${words}&quot;)" office:value-type="float" office:value="0.5"><text:p>0.5</text:p></table:table-cell>`
+			`<table:table-cell table:formula="of:=IF(FORMULA(1)&gt;0;0.5;&quot;${words}&quot;)" office:value-type="float" office:value="0.5"><text:p>0.5</text:p></table:table-cell>`
 		const proof = await refusal(kept(SECRET), kept(OTHER))
 
 		expect(proof.message).toBe("References kept outside the cells read back otherwise")

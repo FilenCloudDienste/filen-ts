@@ -35,6 +35,7 @@ const CELL_COMMANDS: readonly ((sheet: number) => SheetCommand)[] = [
 	}),
 	sheet => ({ type: "filter.toggle", sheet, range: A1, active: { row: 0, col: 0 } }),
 	sheet => ({ type: "view.freeze", sheet, rows: 1, cols: 1 }),
+	sheet => ({ type: "view.show", sheet, gridLines: false }),
 	sheet => ({ type: "clipboard.paste", sheet, at: { row: 0, col: 0 }, text: "x" }),
 	sheet => ({ type: "fill.copy", sheet, ranges: [A1], direction: "down" }),
 	sheet => ({ type: "validation.set", sheet, ranges: [A1], rule: null }),

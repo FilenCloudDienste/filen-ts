@@ -76,7 +76,7 @@ export const previewPptxRibbon = {
 	previewPptxRibbonDelete: "Delete slide",
 	/** Presentation editor — ribbon toggle: hides the selected slides in the slide show (they stay in the file) */
 	previewPptxRibbonHide: "Hide slide",
-	/** Presentation editor — ribbon group on the View tab: the slide list and the notes pane */
+	/** Presentation editor — ribbon group on the View tab: the slide list, the notes pane, the ruler, gridlines and drawing guides */
 	previewPptxRibbonPanes: "Show",
 	/** Presentation editor — ribbon button at the end of the tab row: starts the slide show from the current slide */
 	previewPptxRibbonPresent: "Present",
@@ -179,5 +179,48 @@ export const previewPptxRibbon = {
 	/** Presentation editor — the rename dialog's confirm button */
 	previewPptxMasterRenameSubmit: "Rename",
 	/** Presentation editor — a notice when Delete Layout is refused: slides still use the layout, or it is the master's last */
-	previewPptxMasterDeleteRefused: "This layout can't be deleted: slides use it, or it is the master's only layout."
+	previewPptxMasterDeleteRefused: "This layout can't be deleted: slides use it, or it is the master's only layout.",
+	/** Presentation editor — View tab toggle: shows the rulers along the slide canvas's top and left edges */
+	previewPptxRibbonRuler: "Ruler",
+	/** Presentation editor — View tab toggle: shows the grid over the slide */
+	previewPptxRibbonGridlines: "Gridlines",
+	/** Presentation editor — View tab toggle: shows the drawing guides (lines shapes snap to) over the slide */
+	previewPptxRibbonGuides: "Guides",
+	/** Presentation editor — View tab menu: add drawing guides and open the Grid and Guides dialog */
+	previewPptxRibbonGridGuides: "Grid and Guides",
+	/** Presentation editor — Grid and Guides menu item: adds a vertical drawing guide through the slide's centre */
+	previewPptxGuideAddVertical: "Add vertical guide",
+	/** Presentation editor — Grid and Guides menu item: adds a horizontal drawing guide through the slide's centre */
+	previewPptxGuideAddHorizontal: "Add horizontal guide",
+	/** Presentation editor — Grid and Guides menu item: opens the Grid and Guides dialog */
+	previewPptxGridGuidesOpen: "Grid and guides settings…",
+	/** Presentation editor — accessible name of a vertical drawing guide on the slide (drag to move, off the slide to remove) */
+	previewPptxGuideVertical: "Vertical guide",
+	/** Presentation editor — accessible name of a horizontal drawing guide on the slide (drag to move, off the slide to remove) */
+	previewPptxGuideHorizontal: "Horizontal guide",
+	/** Presentation editor — Grid and Guides dialog title */
+	previewPptxGridGuidesTitle: "Grid and Guides",
+	/** Presentation editor — Grid and Guides dialog description, for a presentation whose grid can't be saved here */
+	previewPptxGridGuidesDescription: "Show the grid and the drawing guides on the slide.",
+	/** Presentation editor — Grid and Guides dialog description, for a presentation that saves its grid */
+	previewPptxGridGuidesDescriptionSaved:
+		"Set the grid objects snap to, saved with the presentation, and show the grid and the drawing guides on the slide.",
+	/** Presentation editor — Grid and Guides dialog confirm button */
+	previewPptxGridGuidesApply: "OK",
+	/** Presentation editor — Grid and Guides dialog switch: dragged and resized objects snap to the grid */
+	previewPptxGridSnap: "Snap objects to grid",
+	/** Presentation editor — Grid and Guides dialog field: the distance between grid lines, in inches */
+	previewPptxGridSpacingIn: "Spacing (inches)",
+	/** Presentation editor — Grid and Guides dialog field: the distance between grid lines, in centimeters */
+	previewPptxGridSpacingCm: "Spacing (centimeters)",
+	/** Presentation editor — Grid and Guides dialog error for a spacing that is no number or out of range, in inches */
+	previewPptxGridSpacingInvalidIn: "Enter a spacing from 0.01 to 2 inches.",
+	/** Presentation editor — Grid and Guides dialog error for a spacing that is no number or out of range, in centimeters */
+	previewPptxGridSpacingInvalidCm: "Enter a spacing from 0.03 to 5.08 centimeters.",
+	/** Presentation editor — Grid and Guides dialog note when the presentation's grid can't be changed (view only, or an OpenDocument presentation) */
+	previewPptxGridNotSaved: "This presentation's grid can't be changed here.",
+	/** Presentation editor — Grid and Guides dialog switch: shows the grid over the slide */
+	previewPptxGridShow: "Display grid on screen",
+	/** Presentation editor — Grid and Guides dialog switch: shows the drawing guides over the slide */
+	previewPptxGuidesShow: "Display drawing guides on screen"
 }

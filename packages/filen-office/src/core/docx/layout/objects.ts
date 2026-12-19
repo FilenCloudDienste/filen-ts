@@ -9,6 +9,7 @@ import type { StoryPart } from "../model/part"
 import type { PictureBullet } from "../numbering/numbering"
 import { ommlToMathTree, type MathElement, type OmmlRevisionView } from "../../math/index"
 import { ref } from "./edits"
+import { ALL_REVISION_MARKS, revisionMarked, sameRevisionMarks, type RevisionMarks } from "./styles"
 import { mathBox } from "./math"
 import { verticalTurn } from "./turns"
 import { emu, points } from "./units"
@@ -107,6 +108,10 @@ export class ObjectTable {
 
 	// Equations holding tracked changes, by item and revision view: each view shows them otherwise.
 	private readonly byView = new Map<number, number>()
+	// The marks such an equation in the Markup view shows (absent: every change marked).
+	private readonly markups = new Map<number, RevisionMarks>()
+	// Such an equation's Markup view objects by item, one per set of marks met (a set met again reuses its object).
+	private readonly byMarkup = new Map<number, number[]>()
 
 	// Objects of no item (note separators, check boxes) by what they look like (`key`): one id each, whichever engine
 	// lays them out (`make` adds the object when there is none yet).
@@ -159,6 +164,28 @@ export class ObjectTable {
 
 	setViewId(part: number, item: number, view: RevisionView, id: number): void {
 		this.byView.set(ref(part, item) * 4 + view, id)
+	}
+
+	// The equation at `item` as the Markup view shows it with `marks`, or -1.
+	markupIdOf(part: number, item: number, marks: RevisionMarks): number {
+		return this.byMarkup.get(ref(part, item))?.find(id => sameRevisionMarks(this.equationMarks(id), marks)) ?? -1
+	}
+
+	// The changes equation `id` marks (in the Markup view).
+	equationMarks(id: number): RevisionMarks {
+		return this.markups.get(id) ?? ALL_REVISION_MARKS
+	}
+
+	// Equation `id` is the Markup view of its item with `marks`.
+	setEquationMarks(id: number, marks: RevisionMarks): void {
+		if (sameRevisionMarks(marks, ALL_REVISION_MARKS)) this.markups.delete(id)
+		else this.markups.set(id, marks)
+
+		const key = ref(this.parts[id] ?? -1, this.items[id] ?? -1)
+		const ids = this.byMarkup.get(key)
+
+		if (ids === undefined) this.byMarkup.set(key, [id])
+		else if (!ids.includes(id)) ids.push(id)
 	}
 
 	add(
@@ -214,11 +241,14 @@ export class ObjectTable {
 
 				for (let view = 0; view < 4; view++) if (this.byView.get(key * 4 + view) === id) this.byView.delete(key * 4 + view)
 
+				this.byMarkup.delete(key)
+
 				this.floats[id] = undefined
 				this.textboxes[id] = undefined
 				this.insets[id] = undefined
 				this.warps[id] = undefined
 				this.provisional.delete(id)
+				this.markups.delete(id)
 			}
 
 			this.byPart.delete(part)
@@ -428,9 +458,11 @@ const VIEW_NAMES: Readonly<Record<RevisionView, OmmlRevisionView["view"]>> = {
 	[RevisionView.Original]: "original"
 }
 
-// How revision view `view` shows tracked changes inside equations.
-export function equationView(view: RevisionView): OmmlRevisionView {
-	return { view: VIEW_NAMES[view] }
+// How revision view `view` shows tracked changes inside equations; `marks`: those the Markup view marks.
+export function equationView(view: RevisionView, marks?: RevisionMarks): OmmlRevisionView {
+	return view !== RevisionView.Markup || marks === undefined || sameRevisionMarks(marks, ALL_REVISION_MARKS)
+		? { view: VIEW_NAMES[view] }
+		: { view: VIEW_NAMES[view], marked: name => revisionMarked(marks, name) }
 }
 
 const W_CHANGES: ReadonlySet<string> = new Set(["ins", "del", "moveFrom", "moveTo"])
@@ -587,7 +619,8 @@ export interface PlacedObject {
 
 // Registers (once) and sizes the drawing, VML or equation at `item`. `fontsMissing`: fonts are still loading,
 // so an equation measured now is measured again later. An equation holding tracked changes is an object per
-// revision view `view` (each shows it otherwise; the object's index is the view).
+// revision view `view` (each shows it otherwise; the object's index is the view), and in the Markup view one per
+// set of `marks` it shows (a set shown before: that set's object again).
 export function objectAt(
 	model: DocxModel,
 	table: ObjectTable,
@@ -597,11 +630,17 @@ export function objectAt(
 	fontSize: number,
 	measureText: (text: string) => number,
 	fontsMissing: boolean,
-	view: RevisionView = RevisionView.Final
+	view: RevisionView = RevisionView.Final,
+	marks: RevisionMarks = ALL_REVISION_MARKS
 ): PlacedObject | undefined {
 	const kind = part.kinds[item]
 	const tracked = (kind === Item.Math || kind === Item.MathParagraph) && equationTracked(part, item)
-	const existing = tracked ? table.viewIdOf(part.index, item, view) : table.idOf(part.index, item)
+	const markup = tracked && view === RevisionView.Markup
+	const existing = markup
+		? table.markupIdOf(part.index, item, marks)
+		: tracked
+			? table.viewIdOf(part.index, item, view)
+			: table.idOf(part.index, item)
 
 	if (existing >= 0 && (fontsMissing || !table.provisional.has(existing))) {
 		return {
@@ -704,7 +743,14 @@ export function objectAt(
 		const custom = sizer?.size({ kind: ObjectKind.MATH, part, item, drawing: undefined, vml: undefined, fontSize })
 		const estimated =
 			custom === undefined
-				? equationSize(part, item, kind === Item.MathParagraph, fontSize, measureText, tracked ? equationView(view) : undefined)
+				? equationSize(
+						part,
+						item,
+						kind === Item.MathParagraph,
+						fontSize,
+						measureText,
+						tracked ? equationView(view, marks) : undefined
+					)
 				: undefined
 		const width = custom?.width ?? estimated?.width ?? 0
 		const height = custom?.height ?? estimated?.height ?? 0
@@ -722,6 +768,7 @@ export function objectAt(
 		const id = table.add(ObjectKind.MATH, part.index, item, tracked ? view : -1, width, height, ascent, undefined, undefined, undefined)
 
 		if (tracked) table.setViewId(part.index, item, view, id)
+		if (markup) table.setEquationMarks(id, marks)
 		if (fontsMissing) table.provisional.add(id)
 
 		return { id, width, height, ascent, anchored: false }

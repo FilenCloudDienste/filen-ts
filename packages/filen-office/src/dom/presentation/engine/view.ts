@@ -594,7 +594,9 @@ function layoutRequest(parts: ViewParts, text: ViewText, request: TextLayoutRequ
 		resolved,
 		{ width: request.width, height: request.height },
 		text.environment,
-		layoutOptionsOf(request.deck, request.slide, request.cell !== undefined)
+		request.ellipsis === false
+			? { ...layoutOptionsOf(request.deck, request.slide, request.cell !== undefined, request.pageNumber), ellipsis: false }
+			: layoutOptionsOf(request.deck, request.slide, request.cell !== undefined, request.pageNumber)
 	)
 	const answer = { page: result.page, height: result.height }
 
@@ -664,7 +666,7 @@ function cellLayoutKey(request: TextLayoutRequest): string {
 		master?.revision,
 		master?.theme?.revision,
 		// A slide-number field shows the slide's place, which a list change moves without touching the body.
-		bodyShowsNumber(request.body) ? slideNumberOf(request.deck, request.slide) : undefined,
+		bodyShowsNumber(request.body) ? (request.pageNumber ?? slideNumberOf(request.deck, request.slide)) : undefined,
 		style?.bold,
 		style?.italic,
 		style?.color,
@@ -685,10 +687,11 @@ function slideNumberOf(deck: Deck, slide: SlideNode): number {
 }
 
 // The options a body of `slide` (a slide or notes page) is laid out with, by the render and by the editor alike: the
-// editor's line breaks are the render's. Made per call (the slide number follows a reorder, the date the clock).
-function layoutOptionsOf(deck: Deck, slide: SlideNode, cell: boolean): LayoutOptions {
+// editor's line breaks are the render's. Made per call (the slide number follows a reorder, the date the clock). A
+// handout page's `pageNumber` stands for the slide number.
+function layoutOptionsOf(deck: Deck, slide: SlideNode, cell: boolean, pageNumber?: number): LayoutOptions {
 	return {
-		fields: { slideNumber: slideNumberOf(deck, slide), now: new Date() },
+		fields: { slideNumber: pageNumber ?? slideNumberOf(deck, slide), now: new Date() },
 		hyperlinks: true,
 		// ODF shrink-to-fit names no scale: LibreOffice finds it as it lays the text out.
 		...(deck.format === "odp" ? { shrinkOnLayout: true } : {}),

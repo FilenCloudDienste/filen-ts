@@ -790,6 +790,7 @@ function DeckSurface({
 			/>
 			<LegacyPresentationBar
 				format={deck.info?.format}
+				copyExtension={deck.info?.pptxCopyExtension}
 				saveCopy={saveCopy}
 			/>
 			<DeckNotes deck={deck} />

@@ -415,6 +415,9 @@ export interface DeckSaver<S = PptxSource> {
 	}
 	readonly source?: (session: EngineSession) => S
 	readonly seal?: SealPackage
+	// Whether `seal` also wraps this deck's plain package (a flat XML document): its zip is then written in memory and
+	// what goes out is the seal's.
+	readonly wraps?: (deck: Deck) => boolean
 }
 
 // The session's base source moved to the saved file: re-open the package over it and rebind the model's refs.
@@ -677,10 +680,11 @@ export async function saveSession(
 	const saver = dependencies.savers[deck.format]
 
 	if (saver === undefined) return end("refused", refusedResult("notImplemented"))
-	if (deck.protection.encrypted !== undefined && saver.seal === undefined) return end("refused", refusedResult("notImplemented"))
-
 	// The format's saver over its own source type (a saver without `source` reads the pptx package).
 	const active = saver as DeckSaver<unknown>
+	const sealing = (): boolean => deck.protection.encrypted !== undefined || active.wraps?.(deck) === true
+
+	if (sealing() && saver.seal === undefined) return end("refused", refusedResult("notImplemented"))
 
 	const saves = savesOf(session)
 	// Saves the page starts back to back (a double Mod+S, an autosave meeting one) run one after another: each waits
@@ -743,7 +747,7 @@ export async function saveSession(
 		const taken = await deckTurn(deck, async () => {
 			protection = protections.get(deck)
 
-			if (deck.protection.encrypted !== undefined) {
+			if (sealing()) {
 				if (active.seal === undefined) throw new PresentationError("notImplemented", "seal an encrypted deck")
 
 				held = active.seal(deck)

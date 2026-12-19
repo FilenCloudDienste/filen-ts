@@ -365,9 +365,160 @@ describe("SheetGrid scrolling past the browsers' range", () => {
 
 		expect(wheel(scroller, { deltaY: -3, deltaMode: 1 })).toBe(true)
 		expect(lines - (handle.renderer.currentView()?.rows.scroll ?? 0)).toBe(3 * rowHeight)
+	})
+})
 
-		// A pinch stays the page's.
-		expect(wheel(scroller, { deltaY: -100, ctrlKey: true })).toBe(false)
+describe("SheetGrid zoomed by gesture", () => {
+	function wheel(scroller: HTMLElement, init: WheelEventInit): boolean {
+		let taken = false
+
+		act(() => {
+			const event = new WheelEvent("wheel", { bubbles: true, cancelable: true, ...init })
+
+			// The DOM in the tests drops a wheel's modifier keys and position from its init.
+			if (init.ctrlKey === true) Object.defineProperty(event, "ctrlKey", { value: true })
+
+			Object.defineProperty(event, "clientX", { value: init.clientX ?? 0 })
+			Object.defineProperty(event, "clientY", { value: init.clientY ?? 0 })
+			scroller.dispatchEvent(event)
+			taken = event.defaultPrevented
+		})
+
+		return taken
+	}
+
+	type Point = { readonly clientX: number; readonly clientY: number }
+
+	function touch(scroller: HTMLElement, type: "touchstart" | "touchmove" | "touchend", points: readonly Point[]): boolean {
+		let taken = false
+
+		act(() => {
+			const event = new Event(type, { bubbles: true, cancelable: true })
+
+			Object.defineProperty(event, "touches", { value: points })
+			scroller.dispatchEvent(event)
+			taken = event.defaultPrevented
+		})
+
+		return taken
+	}
+
+	function gesture(scroller: HTMLElement, type: string, scale: number, at: Point): boolean {
+		let taken = false
+
+		act(() => {
+			const event = new Event(type, { bubbles: true, cancelable: true })
+
+			Object.assign(event, { scale, ...at })
+			scroller.dispatchEvent(event)
+			taken = event.defaultPrevented
+		})
+
+		return taken
+	}
+
+	it("zooms the sheet, never the page, by a mouse wheel's steps with Ctrl and a trackpad pinch's small increments", async () => {
+		const { scroller, model } = await mount()
+
+		expect(wheel(scroller, { deltaY: -100, ctrlKey: true, clientX: 300, clientY: 200 })).toBe(true)
+		expect(model.getSnapshot().zoom).toBe(115)
+		// Lines, as Firefox sends a mouse wheel's steps.
+		expect(wheel(scroller, { deltaY: 3, deltaMode: 1, ctrlKey: true, clientX: 300, clientY: 200 })).toBe(true)
+		expect(model.getSnapshot().zoom).toBe(100)
+
+		// A pinch's increments below a whole percent add up.
+		for (let step = 0; step < 10; step++) wheel(scroller, { deltaY: -0.4, ctrlKey: true, clientX: 300, clientY: 200 })
+
+		expect(model.getSnapshot().zoom).toBe(104)
+
+		for (let step = 0; step < 40; step++) wheel(scroller, { deltaY: -100, ctrlKey: true })
+
+		expect(model.getSnapshot().zoom).toBe(400)
+
+		for (let step = 0; step < 40; step++) wheel(scroller, { deltaY: 100, ctrlKey: true })
+
+		expect(model.getSnapshot().zoom).toBe(10)
+	})
+
+	it("keeps the cell under the pointer where it is", async () => {
+		const { scroller, handle, model, paint } = await mount()
+
+		act(() => handle.goTo({ row: 300, col: 30 }))
+		paint()
+
+		const view = handle.renderer.currentView()
+
+		if (view === null) throw new Error("no view")
+
+		const row = view.rows.first + 4
+		const col = view.cols.first + 2
+		const at = cellCenter(handle, row, col)
+
+		wheel(scroller, { deltaY: -100, ctrlKey: true, ...at })
+		paint()
+		expect(model.getSnapshot().zoom).toBe(115)
+		expect(handle.renderer.hit(at.clientX, at.clientY, 0)).toMatchObject({ kind: "cell", row, col })
+
+		wheel(scroller, { deltaY: 100, ctrlKey: true, ...at })
+		wheel(scroller, { deltaY: 100, ctrlKey: true, ...at })
+		paint()
+		expect(model.getSnapshot().zoom).toBe(85)
+		expect(handle.renderer.hit(at.clientX, at.clientY, 0)).toMatchObject({ kind: "cell", row, col })
+	})
+
+	it("zooms by two fingers spreading, keeping the browser from panning only during the pinch, and neither finger taps", async () => {
+		const { scroller, model, handle } = await mount()
+		const first = cellCenter(handle, 3, 1)
+		const second = cellCenter(handle, 6, 4)
+		const before = model.getSnapshot().selection.active
+		const a = { clientX: 200, clientY: 150 }
+		const b = { clientX: 300, clientY: 150 }
+
+		touch(scroller, "touchstart", [first])
+		pointer(scroller, "pointerdown", { ...first, pointerId: 1, isPrimary: true })
+		touch(scroller, "touchstart", [a, b])
+		pointer(scroller, "pointerdown", { ...second, pointerId: 2, isPrimary: false })
+
+		expect(touch(scroller, "touchmove", [a, { clientX: 400, clientY: 150 }])).toBe(true)
+		expect(model.getSnapshot().zoom).toBe(200)
+		expect(
+			touch(scroller, "touchmove", [
+				{ clientX: 225, clientY: 150 },
+				{ clientX: 275, clientY: 150 }
+			])
+		).toBe(true)
+		expect(model.getSnapshot().zoom).toBe(50)
+
+		pointer(scroller, "pointerup", { ...second, pointerId: 2, isPrimary: false })
+		touch(scroller, "touchend", [a])
+		pointer(scroller, "pointerup", { ...first, pointerId: 1, isPrimary: true })
+		touch(scroller, "touchend", [])
+
+		expect(model.getSnapshot().selection.active).toEqual(before)
+		// One finger pans: its moves are the browser's again.
+		touch(scroller, "touchstart", [a])
+		expect(touch(scroller, "touchmove", [b])).toBe(false)
+		expect(model.getSnapshot().zoom).toBe(50)
+	})
+
+	it("zooms by Safari's gesture events, the page's zoom taken, and a Ctrl+wheel during one is that pinch's", async () => {
+		const { scroller, model } = await mount()
+		const at = { clientX: 300, clientY: 200 }
+
+		expect(gesture(scroller, "gesturestart", 1, at)).toBe(true)
+		expect(gesture(scroller, "gesturechange", 1.5, at)).toBe(true)
+		expect(model.getSnapshot().zoom).toBe(150)
+		expect(wheel(scroller, { deltaY: -5, ctrlKey: true, ...at })).toBe(true)
+		expect(model.getSnapshot().zoom).toBe(150)
+		expect(gesture(scroller, "gesturechange", 0.5, at)).toBe(true)
+		expect(model.getSnapshot().zoom).toBe(50)
+		expect(gesture(scroller, "gestureend", 0.5, at)).toBe(true)
+
+		// Two fingers on a touch screen send them too: the touch events zoom.
+		touch(scroller, "touchstart", [at, { clientX: 400, clientY: 200 }])
+		gesture(scroller, "gesturestart", 1, at)
+		gesture(scroller, "gesturechange", 3, at)
+		expect(model.getSnapshot().zoom).toBe(50)
 	})
 })
 

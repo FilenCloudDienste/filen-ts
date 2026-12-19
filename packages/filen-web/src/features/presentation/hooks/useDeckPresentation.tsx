@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
+import { toast } from "sonner"
 import {
 	presentationActions,
 	showKeyCommand,
@@ -21,7 +22,7 @@ import { MENU_ESCAPE_MS } from "@/lib/media/menuEscape"
 import { log } from "@/lib/log"
 import { SetUpShowHost } from "@/features/presentation/components/slideshow/setUpHost"
 import { CustomShowsHost } from "@/features/presentation/components/slideshow/customShowsHost"
-import { useRehearsal } from "@/features/presentation/components/slideshow/rehearsal"
+import { openNarration, useRehearsal } from "@/features/presentation/components/slideshow/rehearsal"
 import { useChosenShowOptions } from "@/features/presentation/components/slideshow/showSettings"
 import {
 	focusByRibbonRule,
@@ -107,6 +108,9 @@ export interface DeckPresentation {
 	// Rehearse Timings: from the show's first slide, each slide timed, the timings offered to be kept when it ends (an
 	// editable deck).
 	readonly startRehearsal: () => void
+	// Record Slide Show: a rehearsal that records narration slide by slide too, kept with the timings (a PresentationML
+	// deck that can be edited; undefined otherwise).
+	readonly startRecording: (() => void) | undefined
 	// The note about a refused action, over the canvas or the show.
 	readonly refusedNote: (over: "canvas" | "show") => ReactNode
 	// The full-page show while it runs, the presenter's view and prompts, and the link gate's dialog.
@@ -276,6 +280,7 @@ export function useDeckPresentation({
 
 	const presenter = usePresenter({
 		deck,
+		options: chosen ?? showOptionsOf(deck.info?.show),
 		editable,
 		fullscreen,
 		fullscreenActive,
@@ -289,7 +294,19 @@ export function useDeckPresentation({
 		finishRehearsal.current = rehearsal.finish
 	})
 
+	// Counts Record clicks and show starts: a microphone answer arriving after a later one (or after the deck closed)
+	// is stale, and its stream is released instead of recorded.
+	const recordTicket = useRef(0)
+
+	useEffect(
+		() => () => {
+			recordTicket.current++
+		},
+		[]
+	)
+
 	const startShowFrom = (from?: ShowFrom): void => {
+		recordTicket.current++
 		origin.current = showOrigin()
 		// A menu left open by the last show (it ended under it) says nothing about this one.
 		showMenu.current = { open: false, escapedAt: -Infinity }
@@ -304,10 +321,38 @@ export function useDeckPresentation({
 
 	// A rehearsal runs full screen whatever the show type, from the show's first slide.
 	const startRehearsal = (): void => {
+		recordTicket.current++
 		origin.current = showOrigin()
 		showMenu.current = { open: false, escapedAt: -Infinity }
 		browsing.current = false
 		rehearsal.begin()
+		setShowing({ from: undefined, browse: false })
+		void fullscreen()
+	}
+
+	// The microphone is asked for first (its prompt would end a full-screen show), then the rehearsal starts as
+	// startRehearsal does; full screen is refused when the answer took longer than the click's activation lasts, and the
+	// show then runs in the page.
+	const startRecording = async (): Promise<void> => {
+		const ticket = ++recordTicket.current
+		const opened = await openNarration()
+
+		if (ticket !== recordTicket.current) {
+			if (typeof opened !== "string") opened.discard()
+
+			return
+		}
+
+		if (opened === "unsupported" || opened === "denied") {
+			toast.error(t(opened === "unsupported" ? "previewPptxShowRecordUnsupported" : "previewPptxShowRecordDenied"))
+
+			return
+		}
+
+		origin.current = showOrigin()
+		showMenu.current = { open: false, escapedAt: -Infinity }
+		browsing.current = false
+		rehearsal.begin(opened)
 		setShowing({ from: undefined, browse: false })
 		void fullscreen()
 	}
@@ -319,6 +364,7 @@ export function useDeckPresentation({
 	}
 
 	const startPresenter = (from: ShowFrom): void => {
+		recordTicket.current++
 		// The popup spends the click's activation: the stage then offers Start slideshow, whose click goes full screen.
 		origin.current = showOrigin()
 		showMenu.current = { open: false, escapedAt: -Infinity }
@@ -445,6 +491,12 @@ export function useDeckPresentation({
 		startShowFrom,
 		startPresenter,
 		startRehearsal,
+		startRecording:
+			editable && deck.info?.format === "pptx"
+				? () => {
+						void startRecording()
+					}
+				: undefined,
 		refusedNote,
 		layer: (
 			<>

@@ -1,5 +1,5 @@
 import { classifyHref } from "../../core/presentation/actions"
-import type { Action, ShapeRef, SlideRef } from "../../core/presentation/model"
+import type { Action, ShapeRef, SlideRef, SlideZoom } from "../../core/presentation/model"
 import type { DocxLinkTarget } from "../../dom/docx/protocol"
 import type { PresentationNotice } from "../../dom/presentation/protocol"
 import { linkActivator, type DocxLinkPolicy } from "../docx/links"
@@ -11,7 +11,8 @@ import { linkActivator, type DocxLinkPolicy } from "../docx/links"
 
 export type PresentationJump =
 	| { readonly kind: "internal"; readonly jump: "next" | "previous" | "first" | "last" | "end" | "lastViewed" }
-	| { readonly kind: "slide"; readonly slide: SlideRef }
+	// `zoom`: the jump of a PowerPoint Zoom (the show plays its slides, then returns when it says so).
+	| { readonly kind: "slide"; readonly slide: SlideRef; readonly zoom?: SlideZoom }
 	| { readonly kind: "customShow"; readonly id: number; readonly returnAfter: boolean }
 
 export interface PresentationActionPolicy {
@@ -112,7 +113,7 @@ export function presentationActions(policy: PresentationActionPolicy): Presentat
 
 					return "navigated"
 				case "slide":
-					policy.navigate?.({ kind: "slide", slide: action.slide })
+					policy.navigate?.({ kind: "slide", slide: action.slide, ...(action.zoom === undefined ? {} : { zoom: action.zoom }) })
 
 					return "navigated"
 				case "customShow":

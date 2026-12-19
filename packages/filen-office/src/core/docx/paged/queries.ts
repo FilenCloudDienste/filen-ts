@@ -134,12 +134,12 @@ class Counter {
 	}
 }
 
-function hiddenTypes(view: RevisionView): readonly MarkType[] {
+export function hiddenTypes(view: RevisionView): readonly MarkType[] {
 	return view === RevisionView.Original ? [marks.insertion, marks.move_to] : [marks.deletion, marks.move_from]
 }
 
 // The text inline node `node` shows ("" for none; a line break is no character either).
-function inlineText(node: Node): string {
+export function inlineText(node: Node): string {
 	switch (node.type) {
 		case nodes.text:
 			return node.text ?? ""

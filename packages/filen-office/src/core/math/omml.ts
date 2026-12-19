@@ -32,6 +32,9 @@ export interface OmmlOptions {
 export interface OmmlRevisionView {
 	readonly view: "final" | "original" | "markup"
 	readonly author?: (name: string | undefined) => number
+	// In the markup view, whether a change by an author is marked (default all): one left unmarked shows its
+	// content plain, a deletion's included.
+	readonly marked?: (name: string | undefined) => boolean
 }
 
 // MathAttributes.revision: an insertion (1) or deletion (2) with its author's colour slot (1..8, 0 for none)
@@ -336,7 +339,7 @@ class Converter {
 		const view = this.options.revisions?.view ?? "final"
 
 		if (view === (deleted ? "final" : "original")) return
-		if (view !== "markup") {
+		if (view !== "markup" || !this.markedBy(node)) {
 			this.content(node, out, flags)
 
 			return
@@ -346,6 +349,12 @@ class Converter {
 
 		this.content(node, items, flags)
 		this.marked(items, revisionAttribute(deleted, this.author(node)), out)
+	}
+
+	markedBy(node: number): boolean {
+		const marked = this.options.revisions?.marked
+
+		return marked === undefined || marked(this.attribute(node, "author"))
 	}
 
 	author(node: number): number {
@@ -409,7 +418,7 @@ class Converter {
 				const view = this.options.revisions?.view ?? "final"
 
 				if (view === (control.deleted ? "final" : "original")) return
-				if (view === "markup") {
+				if (view === "markup" && this.markedBy(control.node)) {
 					const items: Item[] = []
 
 					this.object(node, local, items, flags)

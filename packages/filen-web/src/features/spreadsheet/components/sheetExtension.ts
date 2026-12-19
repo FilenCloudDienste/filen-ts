@@ -37,6 +37,8 @@ export interface SheetRibbonCommands {
 	readonly fillSeries?: () => void
 	readonly customLists?: () => void
 	readonly dataValidation?: () => void
+	// Data ▸ Data validation ▸ Circle invalid data, and Clear validation circles while they are drawn.
+	readonly validationCircles?: { readonly circle: () => void; readonly clear: (() => void) | undefined }
 	readonly removeDuplicates?: () => void
 	readonly textToColumns?: () => void
 	readonly flashFill?: () => void
@@ -68,6 +70,8 @@ export interface SheetRibbonCommands {
 		readonly errorChecking: (() => void) | undefined
 		readonly arrowsShown: boolean
 	}
+	// Review ▸ Proofing ▸ Spelling.
+	readonly spelling?: () => void
 	// View ▸ Page Break Preview: the pages' edges drawn on the grid (a workbook's).
 	readonly pageBreakPreview?: { readonly shown: boolean; readonly toggle: () => void }
 }

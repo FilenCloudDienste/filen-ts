@@ -79,8 +79,10 @@ export function jobSessionOver(port: JobsPortEnd): { readonly session: JobSessio
 		deckInfo: () => call("deckInfo", []),
 		exportSlides: refs => call("exportSlides", [refs]),
 		notesPage: slide => call("notesPage", [slide]),
+		handoutMaster: pageNumber => call("handoutMaster", [pageNumber]),
 		faces: () => call("faces", []),
-		pdfSecurity: protection => call("pdfSecurity", protection === undefined ? [] : [protection])
+		pdfSecurity: protection => call("pdfSecurity", protection === undefined ? [] : [protection]),
+		slideTiming: slide => call("slideTiming", [slide])
 	}
 
 	return {

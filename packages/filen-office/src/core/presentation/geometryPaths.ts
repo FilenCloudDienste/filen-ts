@@ -2,15 +2,25 @@ import type { DrawingList } from "../drawingml/displayList"
 import { appendArc, emitPaths, evaluateGuides, formulaAdjust, presetProgram } from "../drawingml/geometry/evaluate"
 import { PATH_FILL_NAMES } from "../drawingml/geometry/program"
 import { EMU_PER_PX } from "../drawingml/reader"
-import { PATH_ARC, PATH_CLOSE, PATH_CUBIC, PATH_LINE, PATH_MOVE, PATH_QUAD, type CustomPath, type Geometry } from "./model"
+import { PATH_ARC, PATH_CLOSE, PATH_CUBIC, PATH_LINE, PATH_MOVE, PATH_QUAD, type CustomPath, type Geometry, type Xfrm } from "./model"
 
 // A model outline (a preset with its adjust values, or a custom one) drawn for a w × h EMU box into a display list
 // (px of the box before its turn and flips), arcs as cubics.
 
-// One drawn path: its PathFill and whether it is stroked.
+// One drawn path: its PathFill, whether it is stroked, and its commands and coordinates in the list.
 export interface DrawnGeometryPath {
 	readonly fill: number
 	readonly stroke: boolean
+	readonly firstCommand: number
+	readonly firstCoord: number
+	readonly commandCount: number
+}
+
+// The cosine and sine of a box's turn (60000ths of a degree, clockwise on the slide).
+export function boxTurn(box: Xfrm): { readonly cos: number; readonly sin: number } {
+	const angle = (box.rot / 60000 / 180) * Math.PI
+
+	return { cos: Math.cos(angle), sin: Math.sin(angle) }
 }
 
 // A custom outline's paths drawn for a w × h EMU box into `list` (px).
@@ -114,9 +124,20 @@ export function customInto(list: DrawingList, paths: readonly CustomPath[], w: n
 // build does not know.
 export function geometryInto(list: DrawingList, geometry: Geometry, w: number, h: number): DrawnGeometryPath[] | undefined {
 	if (geometry.kind === "custom") {
-		customInto(list, geometry.paths, w, h)
+		return geometry.paths.map(path => {
+			const firstCommand = list.commandCount
+			const firstCoord = list.coordCount
 
-		return geometry.paths.map(path => ({ fill: Math.max(0, PATH_FILL_NAMES.indexOf(path.fill)), stroke: path.stroke }))
+			customInto(list, [path], w, h)
+
+			return {
+				fill: Math.max(0, PATH_FILL_NAMES.indexOf(path.fill)),
+				stroke: path.stroke,
+				firstCommand,
+				firstCoord,
+				commandCount: list.commandCount - firstCommand
+			}
+		})
 	}
 
 	const program = presetProgram(geometry.preset)
@@ -128,5 +149,5 @@ export function geometryInto(list: DrawingList, geometry: Geometry, w: number, h
 			? undefined
 			: formulaAdjust(new Map(geometry.guides.map(guide => [guide.name, guide.formula])), program)
 
-	return emitPaths(list, program, evaluateGuides(program, w, h, adjust), w, h).map(path => ({ fill: path.fill, stroke: path.stroke }))
+	return emitPaths(list, program, evaluateGuides(program, w, h, adjust), w, h)
 }

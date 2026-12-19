@@ -39,6 +39,10 @@ export interface TextLayoutRequest {
 	readonly cell?: { readonly row: number; readonly column: number; readonly style: TableTextStyle | undefined }
 	// The body is an empty placeholder's prompt (prompts.ts), not the shape's own.
 	readonly prompt?: true
+	// A handout page's number, which its slide-number fields show in place of the slide's place.
+	readonly pageNumber?: number
+	// false: a vertOverflow ellipsis body is laid out with every line (a WordArt warp fits them all to the shape).
+	readonly ellipsis?: false
 }
 
 // The text properties a table style gives a cell (a:tcTxStyle): bold, italic and the colour, as written.

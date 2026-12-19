@@ -23,7 +23,7 @@ import {
 import { croppedFrame, pictureFrameOp } from "../../../core/presentation/edit/commands/picture"
 import { adjustHandles, adjustOp, adjustedGeometry } from "../../../core/presentation/edit/commands/adjust"
 import type { DeckOp } from "../../../core/presentation/edit/ops"
-import type { ConnectionEnd, EdgeFractions, PresetGeometry, SlideRef, Xfrm } from "../../../core/presentation/model"
+import type { ConnectionEnd, EdgeFractions, PresetGeometry, SlideGuide, SlideRef, Xfrm } from "../../../core/presentation/model"
 import { boxPoint as ownPoint, draggedEnd, routeEnds, sitePoint } from "../../../core/presentation/connectors"
 import { SnapTargets, type Guide, type SnapGrid, type Spacing } from "./guides"
 import { boundsOf, unionBounds, type Bounds } from "./selection"
@@ -284,12 +284,13 @@ export interface ShapeDragOptions {
 	// The adjust handle pressed (kind "adjust"): its index in the outline's a:ahLst.
 	readonly adjust?: number
 	readonly start: Point
-	// The other shapes' bounds, the slide's size and the grid objects snap to (absent: none), for snapping (absent: no
-	// snapping).
+	// The other shapes' bounds, the slide's size, the grid objects snap to and the drawing guides shown (absent: none),
+	// for snapping (absent: no snapping).
 	readonly snap?: {
 		readonly others: readonly Bounds[]
 		readonly slide: { readonly cx: number; readonly cy: number }
 		readonly grid?: SnapGrid
+		readonly guides?: readonly SlideGuide[]
 	}
 	// The snap distance in EMU at the current zoom.
 	readonly threshold: number
@@ -318,7 +319,10 @@ export class ShapeDrag {
 	constructor(options: ShapeDragOptions) {
 		this.kind = options.kind
 		this.options = options
-		this.targets = options.snap === undefined ? undefined : new SnapTargets(options.snap.others, options.snap.slide, options.snap.grid)
+		this.targets =
+			options.snap === undefined
+				? undefined
+				: new SnapTargets(options.snap.others, options.snap.slide, options.snap.grid, options.snap.guides)
 		this.primary = options.shapes.find(shape => shape.id === options.id) ?? options.shapes[options.shapes.length - 1]
 		this.frame = { shapes: options.shapes, guides: [], spacing: [] }
 		this.cropped = options.crop

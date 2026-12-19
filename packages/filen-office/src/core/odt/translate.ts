@@ -18,8 +18,12 @@ import {
 } from "../odf/index"
 import { ODF_LINE_GAP, ODF_OBJECT_LINES, ODF_PADDING, ODF_STYLE_NS } from "../docx/layout/geometry"
 import { metaTitle } from "../odf/meta"
+import { FORMULA_MEDIA_TYPE } from "../convert/text/odtMath"
+import { baseFontSize, mathmlContent } from "../math/mathml"
+import { OMML_NAMESPACE, writeOmml } from "../math/ommlWriter"
 import {
 	Namespaces,
+	NodeKind,
 	XmlError,
 	assertWellFormed,
 	assertWellFormedSliced,
@@ -33,7 +37,17 @@ import {
 import { paragraph } from "./flow"
 import { hyphenationSettings } from "./hyphenation"
 import { NOTE_RESTARTS, NUMBER_FORMATS } from "./numberFormats"
-import { cropped, IMAGE_KINDS, imageKind, jpegHeaderEnd, pictureSize, SNIFF_LENGTH, type ImageKind, type PictureSize } from "./frames"
+import {
+	cropped,
+	IMAGE_KINDS,
+	imageKind,
+	jpegHeaderEnd,
+	packagePath,
+	pictureSize,
+	SNIFF_LENGTH,
+	type ImageKind,
+	type PictureSize
+} from "./frames"
 import { GeometryError } from "./geometry"
 import { readContentPrologueSliced } from "../odf/prologue"
 import { BodyFlow } from "./pages"
@@ -70,6 +84,104 @@ function mayBePicture(name: string): boolean {
 		name.startsWith("Basic/") ||
 		name.startsWith("Scripts/")
 	)
+}
+
+// A formula object's MathML read no further than this.
+const MAX_FORMULA_BYTES = 16 * 1024 * 1024
+// All formula objects' streams read no further than this together.
+const MAX_FORMULAS_BYTES = 64 * 1024 * 1024
+// Formula objects tried as equations (read or not); past this many, formulas show their replacement pictures.
+const MAX_FORMULAS = 10_000
+
+// The package's formula objects (ODF 1.3 Part 3 §16, a directory whose manifest media type is a formula) as the
+// equations they show (an inline m:oMath, its runs at the formula's size: its own, else its settings' base size), by
+// directory. Only those a frame anchored as a character names are read, as the streams naming them are; one that does
+// not read as MathML is left out (its frame keeps the replacement picture).
+class FormulaReader {
+	private readonly odf: OdfPackage
+	private readonly clock: SliceClock | undefined
+	// Formula object directories by path, without the trailing slash.
+	private readonly directories = new Set<string>()
+	private readonly tried = new Set<string>()
+	private bytes = 0
+
+	constructor(odf: OdfPackage, clock: SliceClock | undefined) {
+		this.odf = odf
+		this.clock = clock
+
+		for (const entry of odf.manifest?.entries ?? []) {
+			if (entry.mediaType === FORMULA_MEDIA_TYPE && entry.fullPath.endsWith("/") && entry.fullPath !== "/")
+				this.directories.add(entry.fullPath.slice(0, -1))
+		}
+	}
+
+	// The formulas named by the draw:object elements from node `first` up to those starting at `end`, into `into`.
+	async read(document: XmlDocument, namespaces: Namespaces, first: number, end: number, into: Map<string, string>): Promise<void> {
+		if (this.directories.size === 0) return
+
+		for (let node = Math.max(0, first); node < document.count && document.start(node) < end; node++) {
+			if (document.kinds[node] !== NodeKind.Element || document.localName(node) !== "object") continue
+			if (elementName(document, namespaces, node) !== "draw:object") continue
+
+			const frame = document.parent(node)
+
+			if (frame < 0 || elementName(document, namespaces, frame) !== "draw:frame") continue
+			if (canonicalAttributes(document, namespaces, frame).get("text:anchor-type") !== "as-char") continue
+
+			const href = canonicalAttributes(document, namespaces, node).get("xlink:href")
+			const path = href === undefined ? undefined : packagePath(href)
+			const directory = path === undefined ? undefined : path.endsWith("/") ? path.slice(0, -1) : path
+
+			if (directory === undefined || !this.directories.has(directory) || this.tried.has(directory)) continue
+			if (this.tried.size >= MAX_FORMULAS) return
+
+			this.tried.add(directory)
+
+			const omml = await this.formula(directory)
+
+			if (omml !== undefined) into.set(directory, omml)
+		}
+	}
+
+	private async part(path: string): Promise<XmlDocument | undefined> {
+		const entry = this.odf.archive.get(path)
+
+		if (entry === undefined || entry.uncompressedSize > MAX_FORMULA_BYTES || this.bytes + entry.uncompressedSize > MAX_FORMULAS_BYTES)
+			return undefined
+
+		this.bytes += entry.uncompressedSize
+
+		return this.odf.xml(path, this.clock)
+	}
+
+	private async formula(directory: string): Promise<string | undefined> {
+		try {
+			const content = await this.part(`${directory}/content.xml`)
+			const formula = content === undefined ? undefined : mathmlContent(content)
+
+			if (formula === undefined) return undefined
+
+			let size = formula.size
+
+			if (size === undefined) {
+				const settings = await this.part(`${directory}/settings.xml`)
+
+				size = settings === undefined ? undefined : baseFontSize(settings)
+			}
+
+			// w:sz in half-points.
+			const halves = size === undefined ? 0 : Math.max(2, Math.min(3276, Math.round(size / 50)))
+			const runProperties = halves === 0 ? "" : `<w:rPr><w:sz w:val="${String(halves)}"/><w:szCs w:val="${String(halves)}"/></w:rPr>`
+			const omml = writeOmml(formula.content, { display: false, runProperties })
+
+			return omml.replace(/^<m:oMath>/u, `<m:oMath xmlns:m="${OMML_NAMESPACE}">`)
+		} catch (error) {
+			// Objects nested deeper than an equation is written (RangeError), or a part that does not read.
+			if (!(error instanceof RangeError || error instanceof XmlError || error instanceof ZipError)) throw error
+
+			return undefined
+		}
+	}
 }
 
 // The first `length` bytes of a stream (fewer where it is shorter), inflating no further than they reach.
@@ -315,6 +427,12 @@ async function translate(odf: OdfPackage, options: OdtTranslateOptions): Promise
 		else if (kind === "jpeg" && bytes.length === SNIFF_LENGTH) unsized.push(entry.name)
 	}
 
+	const formulaReader = new FormulaReader(odf, clock)
+	// Those the header and footer frames name (styles.xml).
+	const formulas = new Map<string, string>()
+
+	if (styles !== undefined) await formulaReader.read(styles, new Namespaces(styles), 0, Infinity, formulas)
+
 	const content = odf.archive.get("content.xml")
 
 	if (content === undefined) throw new OdtScanError("The package has no content.xml")
@@ -343,8 +461,11 @@ async function translate(odf: OdfPackage, options: OdtTranslateOptions): Promise
 
 		for (const [name, kind] of kinds) created.frames.kinds.set(name, kind)
 		for (const [name, size] of sizes) created.frames.sizes.set(name, size)
+		for (const [path, omml] of formulas) created.frames.formulas.set(path, omml)
 
 		created.pages.body = body
+		// The page colour comes before w:body (CT_Document): the first page's, known once the first block is.
+		body.opening = () => `${created.pages.backgroundXml}<w:body>`
 		created.document = prologue.document
 		created.namespaces = prologue.namespaces
 
@@ -357,6 +478,17 @@ async function translate(odf: OdfPackage, options: OdtTranslateOptions): Promise
 			translator.document = batch.document
 			translator.namespaces = batch.namespaces
 			translator.scope = "content"
+
+			const last = batch.blocks.at(-1)
+
+			if (last !== undefined)
+				await formulaReader.read(
+					batch.document,
+					batch.namespaces,
+					batch.blocks[0]?.node ?? 0,
+					batch.document.end(last.node),
+					translator.frames.formulas
+				)
 
 			for (const block of batch.blocks) {
 				if (clock?.due === true) await clock.pause()
@@ -383,7 +515,7 @@ async function translate(odf: OdfPackage, options: OdtTranslateOptions): Promise
 		}
 	}
 
-	body.writer.add(`${XML_DECLARATION}<w:document ${PART_NAMESPACES}><w:body>`)
+	body.writer.add(`${XML_DECLARATION}<w:document ${PART_NAMESPACES}>`)
 
 	// The stream until office:body is located, then the body through the scanner.
 	let prefix = new Uint8Array(0)
@@ -614,6 +746,8 @@ function assemble(
 
 	if (translator.pages.mirrorMixed) translator.lossy("sectionProperties")
 
+	for (const reason of translator.pages.lossyReasons) translator.lossy(reason)
+
 	// What the common styles, defaults and note settings approximate, past the last block's bookkeeping.
 	translator.takeDocumentLossy()
 
@@ -625,7 +759,7 @@ function assemble(
 	parts.set(
 		"word/settings.xml",
 		encodeUtf8(
-			`${XML_DECLARATION}<w:settings ${PART_NAMESPACES}>${translator.pages.mirror ? "<w:mirrorMargins/>" : ""}<w:defaultTabStop w:val="${Math.max(1, twips(tabStop))}"/>${hyphenation.settings}${translator.pages.evenAndOdd ? "<w:evenAndOddHeaders/>" : ""}${footnotePr}${endnotePr}<w:compat><w:doNotUseHTMLParagraphAutoSpacing/><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>${floatsOnPage ? `<w:compatSetting w:name="flow-with-text" w:uri="${ODF_STYLE_NS}" w:val="false"/>` : ""}<w:compatSetting w:name="${ODF_OBJECT_LINES}" w:uri="${ODF_STYLE_NS}" w:val="objects"/><w:compatSetting w:name="${ODF_PADDING}" w:uri="${ODF_STYLE_NS}" w:val="borders"/><w:compatSetting w:name="${ODF_LINE_GAP}" w:uri="${ODF_STYLE_NS}" w:val="${gap}"/>${hyphenation.compat}</w:compat></w:settings>`
+			`${XML_DECLARATION}<w:settings ${PART_NAMESPACES}>${translator.pages.background === "" ? "" : "<w:displayBackgroundShape/>"}${translator.pages.mirror ? "<w:mirrorMargins/>" : ""}<w:defaultTabStop w:val="${Math.max(1, twips(tabStop))}"/>${hyphenation.settings}${translator.pages.evenAndOdd ? "<w:evenAndOddHeaders/>" : ""}${footnotePr}${endnotePr}<w:compat><w:doNotUseHTMLParagraphAutoSpacing/><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>${floatsOnPage ? `<w:compatSetting w:name="flow-with-text" w:uri="${ODF_STYLE_NS}" w:val="false"/>` : ""}<w:compatSetting w:name="${ODF_OBJECT_LINES}" w:uri="${ODF_STYLE_NS}" w:val="objects"/><w:compatSetting w:name="${ODF_PADDING}" w:uri="${ODF_STYLE_NS}" w:val="borders"/><w:compatSetting w:name="${ODF_LINE_GAP}" w:uri="${ODF_STYLE_NS}" w:val="${gap}"/>${hyphenation.compat}</w:compat></w:settings>`
 		)
 	)
 	override("word/settings.xml", "settings")
@@ -738,6 +872,8 @@ function assemble(
 	translator.annotations.forEach((annotation, id) => {
 		if (annotation.name !== undefined) annotationNames.set(String(id), annotation.name)
 	})
+
+	if (odf.facts.macros) translator.lossyCounts.set("macros", 1)
 
 	return {
 		parts,

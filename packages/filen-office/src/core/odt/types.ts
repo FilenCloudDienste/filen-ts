@@ -8,6 +8,15 @@ export type OdtLossyReason =
 	| "masterPageChain"
 	// Headers or footers of a fixed height (svg:height): WordprocessingML headers always grow.
 	| "fixedHeaderHeight"
+	// A page background a page colour cannot show: an image, gradient or hatch, or page styles of different colours
+	// (w:background is the whole document's).
+	| "pageBackground"
+	// A page style for left or right pages only: its section starts on such a page, its later pages are not kept to
+	// that side.
+	| "pageUsage"
+	// Line numbering w:lnNumType cannot hold: numbers right of the text or on inner or outer sides, a format other
+	// than decimal, empty lines or text boxes counted otherwise, a separator, or a paragraph restarting the count.
+	| "lineNumbering"
 	// style:line-spacing (leading added to each line), approximated as a multiple.
 	| "lineSpacingLeading"
 	// fo:text-transform lowercase or capitalize.
@@ -52,6 +61,8 @@ export type OdtLossyReason =
 	| "trackedChange"
 	// An element the translator does not know; its text content is kept.
 	| "unknownElement"
+	// Basic or script libraries (Basic/, Scripts/): a WordprocessingML package holds neither (its macros are VBA).
+	| "macros"
 
 export interface OdtOrigin {
 	// The ODF stream the block was read from, and its byte span [start, end) there.

@@ -361,12 +361,13 @@ describe("bar charts", () => {
 		expect(Math.abs((coords[2] ?? 0) - (coords[0] ?? 0))).toBeGreaterThan(Math.abs((coords[5] ?? 0) - (coords[1] ?? 0)))
 	})
 
-	it("treats 3D bars as flat bars and paints overridden points separately", () => {
+	it("paints the overridden points of 3D bars separately, each with its depth faces", () => {
 		const plotArea = `<c:bar3DChart><c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/>${series(0, "One", [1, 2, 3], CATS, '<c:spPr><a:solidFill><a:srgbClr val="112233"/></a:solidFill></c:spPr><c:dPt><c:idx val="1"/><c:spPr><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></c:spPr></c:dPt>')}<c:axId val="1"/><c:axId val="2"/><c:axId val="3"/></c:bar3DChart>${AXES}`
 		const { list } = convert(plotArea)
 
-		expect(filledWith(list, rgba("112233"))).toHaveLength(1)
-		expect(filledWith(list, rgba("FF0000"))).toHaveLength(1)
+		// Top faces, side faces and fronts.
+		expect(filledWith(list, rgba("112233"))).toHaveLength(3)
+		expect(filledWith(list, rgba("FF0000"))).toHaveLength(3)
 	})
 
 	it("varies colours per point for a single series", () => {
@@ -704,8 +705,12 @@ describe("stock charts and crowded category axes", () => {
 		expect(filledWith(list, close)).toHaveLength(0)
 	})
 
-	it("counts up-down bars as not drawn", () => {
-		expect(convert(stock('<c:upDownBars><c:gapWidth val="150"/></c:upDownBars>')).unsupported).toEqual(["upDownBars"])
+	it("draws up-down bars without reporting them as not drawn", () => {
+		const result = convert(stock('<c:upDownBars><c:gapWidth val="150"/></c:upDownBars>'))
+
+		expect(result.unsupported).toEqual([])
+		// High (first) above Close (last) in every category: one path of down bars, in the default dark fill.
+		expect(filledWith(result.list, rgba("595959"))).toHaveLength(1)
 	})
 
 	it("shows the automatic title only for a chart of one series, counting plots it does not draw", () => {

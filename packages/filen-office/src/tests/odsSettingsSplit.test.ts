@@ -4,8 +4,8 @@ import { writeSettings } from "../core/ods/write/settings"
 import { DEFAULT_VIEW } from "../core/xlsx/read/worksheet"
 import { ODS_NS } from "./odsFixtures"
 
-// A split window (split mode 1, positions in twips) reads as no frozen pane; a view saved unfrozen keeps the split
-// as the source has it, a freeze replaces it.
+// A split window (split mode 1, positions in pixels from the cells' top left): written from the view's split, kept
+// as the source has it while the view keeps it, replaced by a freeze and removed with the split.
 
 const item = (name: string, type: string, value: string): string =>
 	`<config:config-item config:name="${name}" config:type="${type}">${value}</config:config-item>`
@@ -13,8 +13,8 @@ const item = (name: string, type: string, value: string): string =>
 const SPLIT = [
 	item("HorizontalSplitMode", "short", "1"),
 	item("VerticalSplitMode", "short", "1"),
-	item("HorizontalSplitPosition", "int", "2880"),
-	item("VerticalSplitPosition", "int", "1440"),
+	item("HorizontalSplitPosition", "int", "192"),
+	item("VerticalSplitPosition", "int", "96"),
 	item("ActiveSplitRange", "short", "3"),
 	item("PositionRight", "int", "7"),
 	item("PositionBottom", "int", "12")
@@ -34,8 +34,10 @@ const SETTINGS = strToU8(
 )
 
 describe("ODS split window panes", () => {
+	const split = { x: 192, y: 96, topLeftRow: 12, topLeftCol: 7 }
+
 	it("keeps a source split when the cursor moves", () => {
-		const view = { ...DEFAULT_VIEW, activeRow: 4, activeCol: 3 }
+		const view = { ...DEFAULT_VIEW, split, activeRow: 4, activeCol: 3 }
 		const written = writeSettings(SETTINGS, "S", false, [{ name: "S", sourceName: "S", view, changed: true }])
 
 		expect(written).not.toBeNull()
@@ -58,6 +60,38 @@ describe("ODS split window panes", () => {
 		expect(text).toContain(item("VerticalSplitMode", "short", "2"))
 		expect(text).toContain(item("VerticalSplitPosition", "int", "1"))
 		expect(text).toContain(item("PositionBottom", "int", "1"))
+	})
+
+	it("moves a split the view moved, and removes one the view no longer has", () => {
+		const moved = { ...DEFAULT_VIEW, split: { x: 0, y: 150, topLeftRow: 30, topLeftCol: 0 } }
+		const text = strFromU8(
+			writeSettings(SETTINGS, "S", false, [{ name: "S", sourceName: "S", view: moved, changed: true }]) ?? new Uint8Array(0)
+		)
+
+		expect(text).toContain(item("HorizontalSplitMode", "short", "0"))
+		expect(text).toContain(item("VerticalSplitMode", "short", "1"))
+		expect(text).toContain(item("VerticalSplitPosition", "int", "150"))
+		expect(text).toContain(item("PositionBottom", "int", "30"))
+		expect(text).toContain(item("ActiveSplitRange", "short", "2"))
+
+		const none = strFromU8(
+			writeSettings(SETTINGS, "S", false, [{ name: "S", sourceName: "S", view: DEFAULT_VIEW, changed: true }]) ?? new Uint8Array(0)
+		)
+
+		expect(none).toContain(item("HorizontalSplitMode", "short", "0"))
+		expect(none).toContain(item("VerticalSplitMode", "short", "0"))
+	})
+
+	it("writes a split into a new sheet's entry", () => {
+		const text = strFromU8(
+			writeSettings(SETTINGS, "S", false, [
+				{ name: "New", sourceName: undefined, view: { ...DEFAULT_VIEW, split }, changed: true }
+			]) ?? new Uint8Array(0)
+		)
+
+		expect(text).toContain('<config:config-item-map-entry config:name="New">')
+		expect(text).toContain(item("HorizontalSplitPosition", "int", "192"))
+		expect(text).toContain(item("PositionRight", "int", "7"))
 	})
 })
 

@@ -143,6 +143,29 @@ const ARGUMENT_KEYS: readonly DocxKey[] = [
 		appleShortcut: "ctrl+shift+t",
 		run: command({ type: "insert.field", instruction: TIME_FIELD_CODE, caretLanguage: true })
 	},
+	// Move Up and Move Down: Alt+Shift+Up and Down, Word for Mac's Control+Shift+Up and Down.
+	{
+		id: "paragraph.moveUp",
+		shortcut: "alt+shift+arrowup",
+		appleShortcut: "ctrl+shift+arrowup",
+		run: command({ type: "paragraph.move", direction: -1 })
+	},
+	{
+		id: "paragraph.moveDown",
+		shortcut: "alt+shift+arrowdown",
+		appleShortcut: "ctrl+shift+arrowdown",
+		run: command({ type: "paragraph.move", direction: 1 })
+	},
+	// Nonbreaking space: Ctrl+Shift+Space (on a Mac, Option+Space types one, as in Word for Mac, and Cmd+Shift+Space
+	// clears formatting).
+	{
+		id: "insert.nonBreakingSpace",
+		shortcut: "mod+shift+space",
+		appleShortcut: "",
+		run: command({ type: "insert.symbol", text: "\u00a0" })
+	},
+	// Nonbreaking hyphen: Word's Ctrl+Shift+Minus is subscript here (Ctrl+= zooms), so unbound until a user binds it.
+	{ id: "insert.nonBreakingHyphen", shortcut: "", run: command({ type: "insert.symbol", text: "\u2011" }) },
 	// Without a key of Word's: a section break starting on the next page, Layout's commonest.
 	{ id: "insert.sectionBreak", shortcut: "", run: command({ type: "insert.sectionBreak", kind: "nextPage" }) }
 ]

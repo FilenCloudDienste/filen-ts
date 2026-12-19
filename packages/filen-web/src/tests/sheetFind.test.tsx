@@ -86,6 +86,19 @@ describe("walkOrder", () => {
 		expect(matchNear(cells, [0, 1], { sheet: 0, row: 0, col: 0 }, -1)).toBe(2)
 		expect(matchNear(new Uint32Array(0), [0], { sheet: 0, row: 0, col: 0 }, 1)).toBe(-1)
 	})
+
+	it("orders column by column when the find goes by columns", () => {
+		// Found by columns from One!A3 on: B1, then round to A2.
+		const found = Uint32Array.of(0, 0, 1, 0, 1, 0)
+
+		expect(walkOrder(found, [0], true).shift).toBe(1)
+		expect(walkOrder(found, [0]).shift).toBe(0)
+		// A2, B1: after A3 by columns comes B1; by rows, round to A2.
+		const cells = Uint32Array.of(0, 1, 0, 0, 0, 1)
+
+		expect(matchNear(cells, [0], { sheet: 0, row: 2, col: 0 }, 1, true)).toBe(1)
+		expect(matchNear(cells, [0], { sheet: 0, row: 2, col: 0 }, 1)).toBe(0)
+	})
 })
 
 // An entry typed into the active cell through the formula bar.
@@ -336,6 +349,120 @@ describe("the spreadsheet find bar", () => {
 
 		await screen.findByRole("menuitemradio", { name: preview.previewSheetFindLookInFormulas })
 		expect(screen.queryByRole("menuitemradio", { name: preview.previewSheetFindLookInValues })).toBeNull()
+	})
+
+	it("turns Replace off while looking in notes or comments, the replace field opened from the find field", async () => {
+		const grid = await openViewer()
+
+		fireEvent.keyDown(grid, { key: "f", code: "KeyF", ctrlKey: true })
+
+		const field = await screen.findByRole("searchbox", { name: preview.previewDocxFindPlaceholder })
+
+		async function lookIn(name: string): Promise<void> {
+			fireEvent.click(screen.getByRole("button", { name: preview.previewSheetFindOptions }))
+			fireEvent.click(await screen.findByRole("menuitemradio", { name }))
+			fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" })
+			await waitFor(() => {
+				expect(screen.queryByRole("menu")).toBeNull()
+			})
+		}
+
+		await lookIn(preview.previewSheetFindLookInNotes)
+		fireEvent.click(screen.getByRole("button", { name: preview.previewDocxShowReplace }))
+
+		const replacement = await screen.findByRole<HTMLInputElement>("textbox", { name: preview.previewDocxReplacePlaceholder })
+
+		expect(replacement.disabled).toBe(true)
+		expect(screen.getByRole<HTMLButtonElement>("button", { name: preview.previewDocxReplaceAll }).disabled).toBe(true)
+
+		await lookIn(preview.previewSheetFindLookInComments)
+		expect(replacement.disabled).toBe(true)
+
+		// Back to what was typed: Replace works again.
+		await lookIn(preview.previewSheetFindLookInFormulas)
+		await waitFor(() => {
+			expect(replacement.disabled).toBe(false)
+		})
+		fireEvent.change(field, { target: { value: "apple" } })
+		await waitFor(() => {
+			expect(screen.getByRole<HTMLButtonElement>("button", { name: preview.previewDocxReplaceAll }).disabled).toBe(false)
+		})
+	})
+
+	it("steps down each column when searching by columns, and offers notes and comments to look in", async () => {
+		const grid = await openViewer()
+
+		fireEvent.keyDown(grid, { key: "f", code: "KeyF", ctrlKey: true })
+
+		const field = await screen.findByRole("searchbox", { name: preview.previewDocxFindPlaceholder })
+
+		fireEvent.click(screen.getByRole("button", { name: preview.previewSheetFindOptions }))
+		expect(await screen.findByRole("menuitemradio", { name: preview.previewSheetFindLookInNotes })).toBeTruthy()
+		expect(screen.getByRole("menuitemradio", { name: preview.previewSheetFindLookInComments })).toBeTruthy()
+		fireEvent.click(screen.getByRole("menuitemradio", { name: preview.previewSheetFindByColumns }))
+		fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" })
+		await waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+		})
+
+		act(() => {
+			field.focus()
+		})
+		fireEvent.change(field, { target: { value: "apple" } })
+		await waitFor(() => {
+			expect(nameBox()).toBe("A2")
+		})
+
+		// Down column A first: A4 before B2.
+		fireEvent.keyDown(field, { key: "Enter" })
+		await waitFor(() => {
+			expect(nameBox()).toBe("A4")
+		})
+
+		fireEvent.keyDown(field, { key: "Enter" })
+		await waitFor(() => {
+			expect(nameBox()).toBe("B2")
+		})
+	})
+
+	it("finds every cell formatted as the active cell with an empty search", async () => {
+		const grid = await openViewer()
+
+		fireEvent.keyDown(grid, { key: "f", code: "KeyF", ctrlKey: true })
+		await screen.findByRole("searchbox", { name: preview.previewDocxFindPlaceholder })
+		fireEvent.click(screen.getByRole("button", { name: preview.previewSheetFindOptions }))
+		fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: preview.previewSheetFindFormat }))
+
+		expect(await screen.findByRole("menuitemcheckbox", { name: "Match format of A1" })).toBeTruthy()
+		fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" })
+		await waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+		})
+
+		// Every cell of the book shares the default format: each is a match, stepped through from the active cell.
+		const field = screen.getByRole("searchbox", { name: preview.previewDocxFindPlaceholder })
+
+		act(() => {
+			field.focus()
+		})
+		await waitFor(() => {
+			fireEvent.keyDown(field, { key: "Enter" })
+			expect(nameBox()).toBe("B1")
+		})
+
+		// Turning the format off with no text clears its matches: nothing is left to step through.
+		fireEvent.click(screen.getByRole("button", { name: preview.previewSheetFindOptions }))
+		fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Match format of A1" }))
+		expect(await screen.findByRole("menuitemcheckbox", { name: preview.previewSheetFindFormat })).toBeTruthy()
+		fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" })
+		await waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+		})
+		act(() => {
+			field.focus()
+		})
+		fireEvent.keyDown(field, { key: "Enter" })
+		expect(nameBox()).toBe("B1")
 	})
 
 	it("searches only a selection of several cells, moving the active cell inside it", async () => {

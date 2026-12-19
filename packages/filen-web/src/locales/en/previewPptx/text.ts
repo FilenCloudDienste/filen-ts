@@ -225,5 +225,37 @@ export const previewPptxText = {
 	/** Presentation editor Text box dialog field: top internal margin; {{unit}} is in or cm */
 	previewPptxTextMarginTop: "Top ({{unit}})",
 	/** Presentation editor Text box dialog field: bottom internal margin; {{unit}} is in or cm */
-	previewPptxTextMarginBottom: "Bottom ({{unit}})"
+	previewPptxTextMarginBottom: "Bottom ({{unit}})",
+	/** Presentation editor Shape Format tab: the ribbon group styling the text itself (fill, outline, effects) */
+	previewPptxWordArtStyles: "WordArt Styles",
+	/** Presentation editor WordArt Styles: the gallery of ready-made text styles */
+	previewPptxWordArtGallery: "WordArt",
+	/** Presentation editor WordArt gallery: remove the text fill, outline and effects the text was given */
+	previewPptxWordArtClear: "Clear WordArt",
+	/** Presentation editor WordArt Styles: the colour or gradient inside the letters */
+	previewPptxWordArtTextFill: "Text fill",
+	/** Presentation editor Text fill: transparent letters */
+	previewPptxWordArtNoFill: "No fill",
+	/** Presentation editor Text fill: heading of the gradient choices */
+	previewPptxWordArtGradients: "Gradients",
+	/** Presentation editor Text fill: a gradient choice; {{color}} is a theme colour name */
+	previewPptxWordArtGradientItem: "Gradient: {{color}}",
+	/** Presentation editor WordArt Styles: the line drawn around the letters */
+	previewPptxWordArtTextOutline: "Text outline",
+	/** Presentation editor Text outline: remove the outline */
+	previewPptxWordArtNoOutline: "No outline",
+	/** Presentation editor WordArt Styles: shadow, reflection and glow of the letters */
+	previewPptxWordArtTextEffects: "Text effects",
+	/** Presentation editor WordArt gallery item; {{fill}} is a theme colour name */
+	previewPptxWordArtFillShadow: "Fill: {{fill}}; Shadow",
+	/** Presentation editor WordArt gallery item; {{fill}} and {{outline}} are theme colour names */
+	previewPptxWordArtFillOutline: "Fill: {{fill}}; Outline: {{outline}}",
+	/** Presentation editor WordArt gallery item; {{fill}} and {{outline}} are theme colour names */
+	previewPptxWordArtFillOutlineShadow: "Fill: {{fill}}; Outline: {{outline}}; Shadow",
+	/** Presentation editor WordArt gallery item; {{fill}}, {{outline}} and {{glow}} are theme colour names */
+	previewPptxWordArtFillOutlineGlow: "Fill: {{fill}}; Outline: {{outline}}; Glow: {{glow}}",
+	/** Presentation editor WordArt gallery item; {{fill}} is a theme colour name */
+	previewPptxWordArtGradient: "Gradient fill: {{fill}}",
+	/** Presentation editor WordArt gallery item; {{fill}} is a theme colour name */
+	previewPptxWordArtFillReflection: "Fill: {{fill}}; Reflection"
 }

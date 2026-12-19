@@ -4,7 +4,7 @@ import { DrawingList, PATH_COMMAND_COORDS, PathCommand } from "../../../drawingm
 import { PATH_FILL_NAMES } from "../../../drawingml/geometry/program"
 import { EMU_PER_PX } from "../../../drawingml/reader"
 import { DEFAULT_PRESENTATION_BUDGETS } from "../../budget"
-import { geometryInto } from "../../geometryPaths"
+import { boxTurn, geometryInto } from "../../geometryPaths"
 import { PATH_CLOSE, PATH_CUBIC, PATH_LINE, PATH_MOVE, type CustomPath, type Geometry, type SlideRef, type Xfrm } from "../../model"
 import type { DeckOp } from "../ops"
 import { oneStep } from "./batch"
@@ -39,12 +39,6 @@ const CORNER = KIND_ORDER.indexOf("corner")
 // px: a closing point this near the start is the start.
 const SAME_PX = 1e-3
 const scratch = new DrawingList()
-
-function turn(box: Xfrm): { readonly cos: number; readonly sin: number } {
-	const angle = (box.rot / 60000 / 180) * Math.PI
-
-	return { cos: Math.cos(angle), sin: Math.sin(angle) }
-}
 
 // The shape's outline as one editable path; undefined for an outline of more than one subpath (or none), an unknown
 // preset, an empty box, or a path past the editor's segment budget.
@@ -154,7 +148,7 @@ export function shapeOutline(
 
 	if (xs.length < 2) return undefined
 
-	const { cos, sin } = turn(box)
+	const { cos, sin } = boxTurn(box)
 	const flipX = box.flipH ? -1 : 1
 	const flipY = box.flipV ? -1 : 1
 	const halfW = box.cx / 2
@@ -211,7 +205,7 @@ export function editPointsOp(
 	if (n < 2) return undefined
 
 	const segments = path.closed ? n : n - 1
-	const { cos, sin } = turn(box)
+	const { cos, sin } = boxTurn(box)
 	const flipX = box.flipH ? -1 : 1
 	const flipY = box.flipV ? -1 : 1
 	const old = centre(box)

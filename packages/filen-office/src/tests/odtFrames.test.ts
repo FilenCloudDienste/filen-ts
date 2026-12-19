@@ -243,3 +243,95 @@ describe("a frame or shape under draw:transform", () => {
 		expect(skewed.origins[0]?.lossy).toContain("shapeApproximated")
 	})
 })
+
+describe("a frame or shape's draw:fill", () => {
+	const RESOURCES =
+		'<draw:gradient draw:name="G" draw:style="linear" draw:start-color="#ff0000" draw:end-color="#0000ff" draw:angle="0" draw:border="0%"/>' +
+		'<draw:hatch draw:name="H" draw:style="single" draw:color="#000000" draw:distance="0.1cm" draw:rotation="450"/>' +
+		'<draw:fill-image draw:name="B" xlink:href="Pictures/tile.png" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>'
+	const style = (name: string, properties: string): string =>
+		`<style:style style:name="${name}" style:family="graphic"><style:graphic-properties ${properties}/></style:style>`
+	const shape = (name: string): string =>
+		`<draw:custom-shape draw:style-name="${name}" text:anchor-type="paragraph" svg:width="4cm" svg:height="2cm"><draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="rectangle"/></draw:custom-shape>`
+	const box = (name: string): string =>
+		`<draw:frame draw:style-name="${name}" text:anchor-type="paragraph" svg:width="4cm" svg:height="2cm"><draw:text-box><text:p>box</text:p></draw:text-box></draw:frame>`
+
+	it("draws a gradient on a shape and a text box as a:gradFill, not a flat colour", async () => {
+		const translation = await translated({
+			styles: RESOURCES,
+			automatic: style("g", 'draw:fill="gradient" draw:fill-gradient-name="G" draw:fill-color="#00ff00"'),
+			body: `<text:p>${shape("g")}${box("g")}</text:p>`
+		})
+		const xml = partText(translation, "word/document.xml")
+		const gradient =
+			'<a:gradFill rotWithShape="1"><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill>'
+
+		expect(xml.split(gradient)).toHaveLength(3)
+		expect(xml).not.toContain('val="00FF00"')
+		expect(translation.origins[0]?.lossy ?? []).not.toContain("shapeApproximated")
+	})
+
+	it("draws a hatch as the nearest pattern and flags it", async () => {
+		const translation = await translated({
+			styles: RESOURCES,
+			automatic: style("h", 'draw:fill="hatch" draw:fill-hatch-name="H" draw:fill-hatch-solid="true" draw:fill-color="#ffff00"'),
+			body: `<text:p>${shape("h")}</text:p>`
+		})
+
+		expect(partText(translation, "word/document.xml")).toContain(
+			'<a:pattFill prst="upDiag"><a:fgClr><a:srgbClr val="000000"/></a:fgClr><a:bgClr><a:srgbClr val="FFFF00"/></a:bgClr></a:pattFill>'
+		)
+		expect(translation.origins[0]?.lossy).toContain("shapeApproximated")
+	})
+
+	it("draws a bitmap as a tiled a:blipFill whose picture is carried", async () => {
+		const translation = await translated({
+			styles: RESOURCES,
+			automatic: style("b", 'draw:fill="bitmap" draw:fill-image-name="B" style:repeat="repeat"'),
+			body: `<text:p>${shape("b")}</text:p>`,
+			extra: [{ name: "Pictures/tile.png", data: png(4, 4) }]
+		})
+		const xml = partText(translation, "word/document.xml")
+		const id =
+			/<a:blipFill><a:blip r:embed="(rId\d+)"\/><a:tile tx="0" ty="0" sx="100000" sy="100000" flip="none" algn="tl"\/><\/a:blipFill>/u.exec(
+				xml
+			)?.[1]
+
+		expect(id).toBeDefined()
+		expect(partText(translation, "word/_rels/document.xml.rels")).toContain(`Id="${id ?? ""}"`)
+		expect(translation.parts.has("word/media/image1.png")).toBe(true)
+		expect(translation.origins[0]?.lossy ?? []).not.toContain("shapeApproximated")
+	})
+
+	it("falls back to the fill colour, flagged, when the resource is missing or its picture is not carried", async () => {
+		const translation = await translated({
+			styles: RESOURCES,
+			automatic:
+				style("m", 'draw:fill="gradient" draw:fill-gradient-name="Missing" draw:fill-color="#123456"') +
+				style("u", 'draw:fill="bitmap" draw:fill-image-name="B" draw:fill-color="#654321"'),
+			body: `<text:p>${shape("m")}${shape("u")}</text:p>`
+		})
+		const xml = partText(translation, "word/document.xml")
+
+		expect(xml).toContain('<a:solidFill><a:srgbClr val="123456"/></a:solidFill>')
+		expect(xml).toContain('<a:solidFill><a:srgbClr val="654321"/></a:solidFill>')
+		expect(xml).not.toContain("<a:blipFill>")
+		expect(translation.origins[0]?.lossy).toContain("shapeApproximated")
+	})
+
+	it("applies draw:opacity, and a malformed one leaves the fill opaque", async () => {
+		const xml = await documentXml({
+			automatic:
+				style("half", 'draw:fill="solid" draw:fill-color="#112233" draw:opacity="40%"') +
+				style("bad", 'draw:fill="solid" draw:fill-color="#445566" draw:opacity="abc"') +
+				style("gh", 'draw:fill="gradient" draw:fill-gradient-name="G" draw:opacity="50%"'),
+			styles: RESOURCES,
+			body: `<text:p>${shape("half")}${shape("bad")}${shape("gh")}</text:p>`
+		})
+
+		expect(xml).toContain('<a:srgbClr val="112233"><a:alpha val="40000"/></a:srgbClr>')
+		expect(xml).toContain('<a:srgbClr val="445566"/>')
+		expect(xml).toContain('<a:gs pos="0"><a:srgbClr val="FF0000"><a:alpha val="50000"/></a:srgbClr></a:gs>')
+		expect(xml).not.toContain("NaN")
+	})
+})

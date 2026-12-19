@@ -54,7 +54,15 @@ import {
 } from "./output"
 import { entriesAhead } from "./entriesAhead"
 import { CountsRebase, SectionPageCounts, type PageCounts } from "./sectionCounts"
-import { DecorationTable, RunStyles, borderWidth, type DecorationValue, type FontSource, type RunStyleInfo } from "./styles"
+import {
+	DecorationTable,
+	RunStyles,
+	borderWidth,
+	type DecorationValue,
+	type FontSource,
+	type RevisionMarks,
+	type RunStyleInfo
+} from "./styles"
 import { LaidTables } from "./laidTables"
 import { documentPageColor } from "./pageColor"
 import { laidRows, sameNumbers, tableGrid, type TableSnapshot } from "./table"
@@ -73,6 +81,8 @@ import { EPSILON, points, twips } from "./units"
 export interface LayoutOptions {
 	// Which tracked changes show (default Final, as Word's Simple Markup lays out).
 	readonly view?: RevisionView
+	// Which changes the Markup view marks (default all).
+	readonly marks?: RevisionMarks
 	// Lay out hidden text (w:vanish) as Word does with "Show hidden text" on.
 	readonly showHidden?: boolean
 	// The store property XML is parsed into (a new one by default).
@@ -246,6 +256,7 @@ export class DocumentLayout {
 	private driver: LayoutDriver | undefined = undefined
 	private viewSwitch: ((view: RevisionView) => void) | undefined = undefined
 	private codesSwitch: ((codes: FieldCodes | undefined, fresh: boolean) => void) | undefined = undefined
+	private marksSwitch: ((marks: RevisionMarks) => boolean) | undefined = undefined
 	private suspendedValue = false
 	private readonly resumeWaiters: (() => void)[] = []
 
@@ -255,7 +266,8 @@ export class DocumentLayout {
 		driver?: LayoutDriver,
 		viewSwitch?: (view: RevisionView) => void,
 		codesSwitch?: (codes: FieldCodes | undefined, fresh: boolean) => void,
-		hiddenSwitch?: { readonly shown: boolean; readonly set: (on: boolean, fresh: boolean) => void }
+		hiddenSwitch?: { readonly shown: boolean; readonly set: (on: boolean, fresh: boolean) => void },
+		marksSwitch?: (marks: RevisionMarks) => boolean
 	): void {
 		this.relayout = relayout
 
@@ -263,6 +275,7 @@ export class DocumentLayout {
 		if (driver !== undefined) this.driver = driver
 		if (viewSwitch !== undefined) this.viewSwitch = viewSwitch
 		if (codesSwitch !== undefined) this.codesSwitch = codesSwitch
+		if (marksSwitch !== undefined) this.marksSwitch = marksSwitch
 		if (hiddenSwitch !== undefined) {
 			this.hiddenSwitch = hiddenSwitch.set
 			this.showHiddenValue = hiddenSwitch.shown
@@ -305,6 +318,18 @@ export class DocumentLayout {
 		if (this.driver === undefined || this.viewSwitch === undefined) throw new Error("No layout to edit")
 
 		this.viewSwitch(view)
+		this.cancelled = false
+
+		return this.driver.begin(0, undefined)
+	}
+
+	// Editing: marks the tracked changes `marks` names in the Markup view. In that view the document is laid out again
+	// from the first page as setView does and that page returned; in another nothing shows marks, they hold for a
+	// later switch to it, and -1 is returned.
+	setRevisionMarks(marks: RevisionMarks): number {
+		if (this.driver === undefined || this.marksSwitch === undefined) throw new Error("No layout to edit")
+		if (!this.marksSwitch(marks)) return -1
+
 		this.cancelled = false
 
 		return this.driver.begin(0, undefined)
@@ -827,6 +852,22 @@ class Paginator {
 	// content of the column being filled.
 	private notesPerColumn = false
 	private columnBottom = 0
+	// The lowest content of the section's columns before the one being filled on the page (-Infinity in the first).
+	private earlierBottom = -Infinity
+	// How often the open page was laid out again for notes spanning its columns (relayAboveNotes).
+	private noteRounds = 0
+	// The room notes spanning the page's columns keep while columns before `floorColumn` are filled: the column
+	// referencing them laid them out over an earlier one (keepAboveNotes). It stays if the reference then moves to
+	// the next page: laid out without it, that column would take the reference back below them.
+	private noteFloor = 0
+	private floorColumn = 0
+	// Room added above each body block when the page is laid out again for justified vertical alignment.
+	private blockGap = 0
+	// Where each column of the open page's section began in its output, the lowest content of each column left,
+	// and how low the text of each may reach (above its notes), for justified vertical alignment.
+	private readonly columnMarks: OutputMark[] = []
+	private readonly columnBottoms: number[] = []
+	private readonly columnLimits: number[] = []
 	private sectionTop = 0
 	private bodyTop = 0
 	private bodyBottom = 0
@@ -1064,7 +1105,8 @@ class Paginator {
 			this.column === 0 &&
 			this.flowIndex === 0 &&
 			flow.region === Region.BODY &&
-			((this.geometry?.columnX.length ?? 1) > 1 || (this.pageSection === this.sectionIndex && aligned(this.section)))
+			((this.geometry?.columnX.length ?? 1) > 1 ||
+				(this.pageSection === this.sectionIndex && (aligned(this.section) || this.section.vAlign === "both")))
 		) {
 			const state = flow.snapshot()
 
@@ -1092,6 +1134,9 @@ class Paginator {
 
 		this.contentBottom = Math.max(this.contentBottom, flow.y)
 		this.columnBottom = Math.max(this.columnBottom, flow.y)
+
+		if (this.relayAboveNotes()) return Step.PROGRESS
+
 		this.lastStatus = status
 
 		switch (status) {
@@ -1478,6 +1523,8 @@ class Paginator {
 			this.engine.setGrid(this.geometry)
 			this.sectionTop = this.contentBottom
 			this.column = 0
+			this.noteFloor = 0
+			this.floorColumn = 0
 			this.setArea(0, this.sectionTop, this.sectionTop <= this.bodyTop + EPSILON)
 			this.area.start = AreaStart.BREAK
 
@@ -1617,6 +1664,19 @@ class Paginator {
 	// Lays the section's part of the page out from `start` into its columns from sectionTop to `bottom`; what
 	// the last column ended with (DONE: it all fitted).
 	private fillColumns(start: BalanceStart, flow: BlockFlow, bottom: number, columns: number): FlowStatus {
+		this.noteFloor = 0
+		this.floorColumn = 0
+
+		for (let round = 0; ; round++) {
+			const status = this.fillColumnsOnce(start, flow, bottom, columns, round < NOTE_ROUNDS + columns)
+
+			if (status !== undefined) return status
+		}
+	}
+
+	// fillColumns' one try; undefined when notes spanning the columns reached up into an earlier one (with
+	// `relay`): laid out again, that one keeps room for them.
+	private fillColumnsOnce(start: BalanceStart, flow: BlockFlow, bottom: number, columns: number, relay: boolean): FlowStatus | undefined {
 		this.page.rollback(start.mark)
 		this.footnotes.load(start.notes)
 		this.exclusions.count = start.exclusions
@@ -1634,6 +1694,8 @@ class Paginator {
 			this.contentBottom = Math.max(this.contentBottom, flow.y)
 			this.columnBottom = Math.max(this.columnBottom, flow.y)
 
+			if (relay && this.keepAboveNotes()) return undefined
+
 			if (status === FlowStatus.DONE) return status
 
 			if ((status !== FlowStatus.OVERFLOW && status !== FlowStatus.COLUMN_BREAK) || this.column + 1 >= columns) return status
@@ -1649,10 +1711,60 @@ class Paginator {
 		}
 	}
 
+	// Notes spanning a page of columns, referenced in a later column, reach up into an earlier one: the section's
+	// part of the page is laid out again from its start with that much room kept for them. False when it is not.
+	private relayAboveNotes(): boolean {
+		const start = this.balanceStart
+		const flow = this.flows[0]
+
+		if (
+			start === undefined ||
+			start === null ||
+			this.flowIndex !== 0 ||
+			flow !== start.body ||
+			this.noteRounds >= NOTE_ROUNDS + (this.geometry?.columnX.length ?? 1) ||
+			!this.keepAboveNotes()
+		)
+			return false
+
+		this.noteRounds++
+		this.page.rollback(start.mark)
+		this.footnotes.load(start.notes)
+		this.exclusions.count = start.exclusions
+		this.engine.truncateEndnotes(start.endnotes)
+		this.contentBottom = this.sectionTop
+		this.column = 0
+		this.setArea(0, this.sectionTop, start.empty)
+		this.area.start = start.start
+		flow.restore(start.flow, this.area)
+
+		return true
+	}
+
+	// Notes spanning the page's columns reach up into one before the column being filled: the columns before it
+	// are to keep the room they take (true).
+	private keepAboveNotes(): boolean {
+		const reserved = this.footnotes.reserved
+
+		if (this.notesPerColumn || this.column === 0 || this.earlierBottom <= this.bodyBottom - reserved + EPSILON) return false
+
+		this.noteFloor = Math.max(this.noteFloor, reserved)
+		this.floorColumn = Math.max(this.floorColumn, this.column)
+
+		return true
+	}
+
 	// Draws the notes of the column being left at its bottom; text that comes later on the page keeps clear
-	// of them.
+	// of them. Notes at the bottom stay there when vertical alignment moves the text; beneath it they move along.
 	private closeColumnNotes(): void {
-		const top = this.footnotes.close(this.page, this.bodyBottom, this.columnBottom)
+		const page = this.page
+		const mark = this.engine.notes.footnotes.position === "beneathText" ? null : page.mark()
+
+		this.columnLimits[this.column] = this.bodyBottom - this.footnotes.reserved
+
+		const top = this.footnotes.close(page, this.bodyBottom, this.columnBottom)
+
+		if (mark !== null) page.pin(mark)
 
 		if (top < this.bodyBottom - EPSILON)
 			this.exclusions.add(this.area.left, top, this.area.left + this.area.width, this.bodyBottom, Wrap.BOTH)
@@ -1704,7 +1816,15 @@ class Paginator {
 
 		if (geometry === undefined) return
 
+		if (column > 0) {
+			this.columnBottoms[column - 1] = this.columnBottom
+			this.page.mark((this.columnMarks[column] ??= new OutputMark()))
+		}
+
+		this.earlierBottom = column === 0 ? -Infinity : Math.max(this.earlierBottom, this.columnBottom)
 		this.columnBottom = top
+		this.footnotes.keepAtLeast(column < this.floorColumn ? this.noteFloor : 0)
+		area.blockGap = this.blockGap
 		area.page = this.page
 		area.region = Region.BODY
 		area.left = geometry.left + (geometry.columnX[column] ?? 0)
@@ -1819,6 +1939,9 @@ class Paginator {
 		this.pageNumber = number
 		this.parityAtOpen = this.engine.parityReads
 		this.pageKeep = this.flows[this.flowIndex]?.keepBack ?? 0
+		this.noteRounds = 0
+		this.noteFloor = 0
+		this.floorColumn = 0
 
 		const odd = number % 2 !== 0
 		const geometry = pageGeometry(section, this.pageCompat(), odd)
@@ -1911,10 +2034,17 @@ class Paginator {
 
 		if (this.bodyBottom - this.bodyTop < 24) this.bodyBottom = this.bodyTop + 24
 
-		this.notesPerColumn = body.columnX.length > 1
+		// Notes go under the column referencing them unless the footnote area spans the page in columns of its own
+		// (w15:footnoteColumns), as wide apart as the section's (Word's 0.5 in by default).
+		const noteColumns = section.footnoteColumns
+		const noteSpace = noteColumns > 1 ? Math.min(twips(section.columns.space), textWidth / noteColumns / 2) : 0
+		const noteWidth = noteColumns > 1 ? (textWidth - noteSpace * (noteColumns - 1)) / noteColumns : textWidth
+
+		this.notesPerColumn = body.columnX.length > 1 && noteColumns === 0
+		this.footnotes.setColumns(this.notesPerColumn ? 1 : noteColumns, noteWidth + noteSpace, section.bidi)
 		this.footnotes.startPage(
 			body.left + (this.notesPerColumn ? (body.columnX[0] ?? 0) : 0),
-			this.notesPerColumn ? (body.columnWidths[0] ?? textWidth) : textWidth,
+			this.notesPerColumn ? (body.columnWidths[0] ?? textWidth) : noteWidth,
 			this.values,
 			this.bodyFrame,
 			this.bodyTop,
@@ -1952,6 +2082,8 @@ class Paginator {
 
 		if (geometry === undefined) return
 
+		// The page's notes take what they need: the room kept for them above earlier columns is not theirs.
+		this.footnotes.keepAtLeast(0)
 		this.verticalAlign(page)
 		this.footnotes.close(page, this.bodyBottom, this.notesPerColumn ? this.columnBottom : this.contentBottom)
 
@@ -2648,20 +2780,143 @@ class Paginator {
 
 	// Section vertical alignment (w:vAlign) on pages of one section.
 	private verticalAlign(page: PageOutput): void {
-		if (!aligned(this.pageProps) || this.pageSection !== this.sectionIndex) return
+		if (this.pageSection !== this.sectionIndex) return
 
-		const dy = this.alignShift(this.contentBottom)
+		if (this.pageProps.vAlign === "both") {
+			this.justify(page)
+
+			return
+		}
+
+		if (!aligned(this.pageProps)) return
+
+		const dy = this.alignShift(0)
 
 		if (dy <= EPSILON) return
 
 		// Objects placed on the page or its margins stay (pinned when placed). When the text wraps around one of
 		// them or the header's or footer's, Word lays it out again in its new place.
-		if ((!page.fixedWraps && this.headerFooterWraps.count === 0) || !this.alignAgain(dy)) page.moveText(dy)
+		if ((!page.fixedWraps && this.headerFooterWraps.count === 0) || !this.alignAgain(dy)) {
+			page.moveText(dy)
+			// Notes beneath the text follow it.
+			this.contentBottom += dy
+			this.columnBottom += dy
+		}
 	}
 
-	// How far section vertical alignment moves text ending at `bottom` (laid out from sectionTop).
-	private alignShift(bottom: number): number {
-		const free = this.bodyBottom - this.footnotes.reserved - bottom
+	// Justified section vertical alignment (w:vAlign both): the room left below each column's text is shared out
+	// evenly between its body blocks (paragraphs and tables), the last ending at the bottom of the text area (above
+	// the notes). Text wrapping around objects is laid out again with that room above its blocks instead, going
+	// around them in its new place (one positioned with a paragraph moves with it, those on the page stay); when it
+	// cannot be, text around objects that stay is left at the top.
+	private justify(page: PageOutput): void {
+		const fixed = page.fixedWraps || this.headerFooterWraps.count > 0
+
+		if ((fixed || page.anchoredWraps) && (this.justifyAgain(page) || fixed)) return
+
+		const last = this.column
+		const end = page.mark()
+		const limit = this.bodyBottom - this.footnotes.reserved
+		const start = new OutputMark()
+
+		for (let column = 0; column <= last; column++) {
+			const from = column === 0 ? start : this.columnMarks[column]
+			const to = column === last ? end : this.columnMarks[column + 1]
+			const bottom = column === last ? this.columnBottom : (this.columnBottoms[column] ?? limit)
+			const columnLimit = column === last || !this.notesPerColumn ? limit : (this.columnLimits[column] ?? limit)
+			const free = columnLimit - bottom
+
+			if (from === undefined || to === undefined || free <= EPSILON || bottom <= this.sectionTop + EPSILON) continue
+
+			page.spreadText(from, to, free)
+
+			if (column === last) {
+				// Notes beneath the text follow it.
+				this.columnBottom = columnLimit
+				this.contentBottom = Math.max(this.contentBottom, columnLimit)
+			}
+		}
+	}
+
+	// Lays the page's text out again with room above each body block but each column's first: as much as still
+	// ends the page where it did (bisected, the last column then ending at the bottom of the text area). False when
+	// it cannot be laid out again.
+	private justifyAgain(page: PageOutput): boolean {
+		const start = this.balanceStart
+		const flow = this.flows[0]
+		const geometry = this.geometry
+		const end = flow?.snapshot()
+
+		if (
+			start === undefined ||
+			start === null ||
+			flow !== start.body ||
+			this.flows.length !== 1 ||
+			geometry === undefined ||
+			end === undefined
+		)
+			return false
+
+		const gaps = page.blockGaps(start.mark, page.mark())
+
+		if (gaps === 0) return true
+
+		const status = this.lastStatus
+		const columns = geometry.columnX.length
+		const yieldAt = this.engine.yieldAt
+		// The largest gap known to end the page where it did, and the smallest one known not to.
+		let good = 0
+		let bad = Infinity
+		let laid = 0
+		let gap = (this.bodyBottom - this.footnotes.reserved - this.columnBottom) / gaps
+
+		// Each try runs to its end (see balanceColumns).
+		this.engine.yieldAt = Infinity
+
+		try {
+			for (let round = 0; round < ALIGN_ROUNDS && Math.abs(gap - good) * gaps > ALIGN_TOLERANCE && gap > EPSILON; round++) {
+				laid = gap
+				this.blockGap = gap
+
+				if (this.fillColumns(start, flow, this.bodyBottom, columns) === status && sameEnd(flow.snapshot(), end)) {
+					good = gap
+					gap = Math.min(good + (this.bodyBottom - this.footnotes.reserved - this.columnBottom) / gaps, (good + bad) / 2)
+				} else {
+					// Its blocks so far apart no longer fit: closer, as far apart as they still do.
+					bad = gap
+					gap = (good + bad) / 2
+				}
+			}
+
+			if (laid !== good) {
+				this.blockGap = good
+				this.fillColumns(start, flow, this.bodyBottom, columns)
+			}
+		} finally {
+			this.blockGap = 0
+			this.area.blockGap = 0
+			this.engine.yieldAt = yieldAt
+		}
+
+		return true
+	}
+
+	// How far section vertical alignment moves the page's text, laid out from sectionTop and then `lift` lower. With
+	// notes in each column, every column's text moves by the same amount and must stay clear of its own notes (which
+	// stay at the bottom): the least room left in any column.
+	private alignShift(lift: number): number {
+		// The column being filled holds the notes counted in `reserved`; earlier columns keep their own limits.
+		let free = this.bodyBottom - this.footnotes.reserved - ((this.notesPerColumn ? this.columnBottom : this.contentBottom) - lift)
+
+		if (this.notesPerColumn) {
+			for (let column = 0; column < this.column; column++) {
+				const limit = this.columnLimits[column]
+				const bottom = this.columnBottoms[column]
+
+				if (limit !== undefined && bottom !== undefined && bottom > this.sectionTop + EPSILON)
+					free = Math.min(free, limit - (bottom - lift))
+			}
+		}
 
 		return this.pageProps.vAlign === "center" ? free / 2 : free
 	}
@@ -2703,7 +2958,7 @@ class Paginator {
 
 				if (this.fillColumns(start, flow, this.bodyBottom, columns) === status && sameEnd(flow.snapshot(), end)) {
 					good = dy
-					dy = Math.min(this.alignShift(this.contentBottom - dy), (good + bad) / 2)
+					dy = Math.min(this.alignShift(dy), (good + bad) / 2)
 				} else {
 					// Going around the obstacles it no longer fits: as low as it still does.
 					bad = dy
@@ -4079,13 +4334,16 @@ const LINE_NUMBER_RUN = { styleId: "LineNumber" }
 
 // Halvings of the column bottom when balancing columns (to under a pixel on any page).
 const BALANCE_STEPS = 12
+// How often a page of columns is laid out again to keep its earlier columns above notes spanning the page, beyond
+// once for each column (each may bring notes of its own).
+const NOTE_ROUNDS = 4
 
 // Layouts again for section vertical alignment around obstacles that stay (to under a pixel of a full page
 // when bisecting), and how close it gets.
 const ALIGN_ROUNDS = 12
 const ALIGN_TOLERANCE = 0.5
 
-// The section aligns its pages' text vertically (w:vAlign; "both" is laid out as top).
+// The section centres its pages' text or sets it at their bottom (w:vAlign; "both" spreads it, see justify).
 function aligned(section: ResolvedSectionProps): boolean {
 	return section.vAlign === "center" || section.vAlign === "bottom"
 }
@@ -4620,6 +4878,7 @@ export function layoutDocument(
 	const store = options.store ?? new PropsStore()
 	const tuning = { ...DEFAULT_TUNING, ...options.tuning }
 	let view = options.view ?? RevisionView.Final
+	let marks = options.marks
 	let codes: FieldCodes | undefined
 	let showHidden = options.showHidden ?? false
 	const date = new Date(options.date ?? Date.now())
@@ -4634,6 +4893,7 @@ export function layoutDocument(
 			sizer: options.sizer,
 			notes: new NoteNumbering(model),
 			view,
+			...(marks === undefined ? {} : { marks }),
 			showHidden,
 			hidden: layout.hidden,
 			compat: layoutCompat(model.settings),
@@ -4783,6 +5043,17 @@ export function layoutDocument(
 				paginator = paginatorOf()
 				driver.use(paginator)
 			}
+		},
+		next => {
+			marks = next
+
+			// Marks show in the Markup view alone: another view keeps them for a switch to it.
+			if (view !== RevisionView.Markup) return false
+
+			paginator = paginatorOf()
+			driver.use(paginator)
+
+			return true
 		}
 	)
 	layout.done = drive(true)

@@ -138,6 +138,85 @@ export const MAX_BORDER_SIZE = 48
 // ST_PointMeasure of a paragraph border's w:space: Word keeps 0 to 31 points.
 export const MAX_BORDER_SPACE = 31
 
+// The underline styles Word's Font dialog offers (ST_Underline), "none" for none.
+export const DOCX_UNDERLINE_STYLES = [
+	"none",
+	"single",
+	"words",
+	"double",
+	"thick",
+	"dotted",
+	"dottedHeavy",
+	"dash",
+	"dashedHeavy",
+	"dashLong",
+	"dashLongHeavy",
+	"dotDash",
+	"dashDotHeavy",
+	"dotDotDash",
+	"dashDotDotHeavy",
+	"wave",
+	"wavyHeavy",
+	"wavyDouble"
+] as const
+
+export type DocxUnderlineStyle = (typeof DOCX_UNDERLINE_STYLES)[number]
+
+// ST_TextScale: 1 to 600 percent.
+export const MAX_FONT_SCALE = 600
+// Raised or lowered by at most 1584 points (ST_SignedHpsMeasure as Word takes it), half-points.
+export const MAX_FONT_POSITION = 3168
+
+// What font.set sets (Word's Font dialog): each property given, the others as they are. Exclusive pairs (strike
+// and double strike, small caps and all caps, emboss and engrave, and either of those with outline or shadow) are
+// never both on; one turned on turns the other off.
+export interface DocxFontProperties {
+	readonly underline?: DocxUnderlineStyle
+	// The underline's colour (kept when only the style is given).
+	readonly underlineColor?: DocxTextColor
+	readonly strike?: boolean
+	readonly doubleStrike?: boolean
+	readonly vertAlign?: "baseline" | "superscript" | "subscript"
+	readonly smallCaps?: boolean
+	readonly caps?: boolean
+	readonly hidden?: boolean
+	readonly outline?: boolean
+	readonly shadow?: boolean
+	readonly emboss?: boolean
+	// Engraved (w:imprint).
+	readonly imprint?: boolean
+	// Percent.
+	readonly scale?: number
+	// Character spacing, twips.
+	readonly spacing?: number
+	// The size kerning starts at, half-points; 0 turns kerning off.
+	readonly kern?: number
+	// Baseline raised (positive) or lowered, half-points.
+	readonly position?: number
+}
+
+export const DOCX_FONT_FLAGS = ["strike", "doubleStrike", "smallCaps", "caps", "hidden", "outline", "shadow", "emboss", "imprint"] as const
+
+export type DocxFontFlag = (typeof DOCX_FONT_FLAGS)[number]
+
+// The flags each flag turned on turns off.
+export const DOCX_FONT_EXCLUSIVE: Readonly<Record<DocxFontFlag, readonly DocxFontFlag[]>> = {
+	strike: ["doubleStrike"],
+	doubleStrike: ["strike"],
+	smallCaps: ["caps"],
+	caps: ["smallCaps"],
+	hidden: [],
+	outline: ["emboss", "imprint"],
+	shadow: ["emboss", "imprint"],
+	emboss: ["imprint", "outline", "shadow"],
+	imprint: ["emboss", "outline", "shadow"]
+}
+
+// Change Case's choices (Word's Aa menu): Sentence case., lowercase, UPPERCASE, Capitalize Each Word, tOGGLE cASE.
+export const DOCX_CASE_MODES = ["sentence", "lower", "upper", "title", "toggle"] as const
+
+export type DocxCaseMode = (typeof DOCX_CASE_MODES)[number]
+
 // The sizes Word's font size list offers (half-points); font.grow and font.shrink step through them.
 export const DOCX_FONT_SIZES: readonly number[] = [16, 18, 20, 21, 22, 24, 28, 32, 36, 40, 44, 48, 52, 56, 72, 96, 144]
 
@@ -154,8 +233,12 @@ export type FormattingCommand =
 	// w:u w:val="double" on, or underline off when all of the content has it.
 	| { readonly type: "format.doubleUnderline" }
 	// Word's Change Case (Shift+F3): the text itself, of the selection or the caret's word, cycled from lower
-	// case to title case to upper case and back to lower case.
-	| { readonly type: "format.changeCase" }
+	// case to title case to upper case and back to lower case; with `mode`, changed to that case.
+	| { readonly type: "format.changeCase"; readonly mode?: DocxCaseMode }
+	// Word's Hidden (Ctrl+Shift+H): w:vanish on, or off when all of the content has it.
+	| { readonly type: "format.hidden" }
+	// Word's Font dialog: the properties given set at once (one undo step).
+	| ({ readonly type: "font.set" } & DocxFontProperties)
 	// Character formatting cleared (as format.clear) and the paragraphs reset to Normal: Word's Clear All
 	// Formatting.
 	| { readonly type: "format.clearAll" }
@@ -186,6 +269,9 @@ export type FormattingCommand =
 	// Word's Hanging Indent (1, Ctrl+T) and Unhang (-1, Ctrl+Shift+T): the lines after the first move to the next
 	// (previous) default tab stop, the first line stays where it is.
 	| { readonly type: "paragraph.hangingIndent"; readonly direction: 1 | -1 }
+	// Word's Move Up and Move Down (Alt+Shift+Up and Down): the selected paragraphs (and tables) change places with
+	// the block before (-1) or after (1) them, the selection with them.
+	| { readonly type: "paragraph.move"; readonly direction: 1 | -1 }
 	// Word's Tabs dialog: every stop (`clearAll`), then the stops at `clear` (twips) are taken away, then `set`
 	// adds stops or changes those at their positions; a stop the styles give is cleared with a w:val="clear" entry.
 	| {
@@ -256,6 +342,17 @@ export const FORMATTING_COMMANDS: readonly DocxCommandInfo<FormattingCommand["ty
 		...story
 	},
 	{ type: "format.changeCase", labelKey: "docx.format.changeCase", icon: "change-case", shortcut: "shift+F3", group: "format", ...story },
+	// Word for Mac's Cmd+Shift+H is the app's Replace there: unbound until a user binds it.
+	{
+		type: "format.hidden",
+		labelKey: "docx.format.hidden",
+		icon: "hidden-text",
+		shortcut: "mod+shift+h",
+		appleShortcut: "",
+		group: "format",
+		...story
+	},
+	{ type: "font.set", labelKey: "docx.font.set", icon: "font", group: "font", ...story },
 	{ type: "format.clearAll", labelKey: "docx.format.clearAll", icon: "clear-all-formatting", group: "format", ...story },
 	{ type: "font.family", labelKey: "docx.font.family", icon: "font-family", group: "font", input: "font", ...story },
 	{ type: "font.size", labelKey: "docx.font.size", icon: "font-size", group: "font", input: "size", ...story },
@@ -277,6 +374,7 @@ export const FORMATTING_COMMANDS: readonly DocxCommandInfo<FormattingCommand["ty
 	{ type: "paragraph.spacing", labelKey: "docx.paragraph.spacing", icon: "paragraph-spacing", group: "paragraph", ...story },
 	{ type: "paragraph.indent", labelKey: "docx.paragraph.indent", icon: "indent", group: "paragraph", ...story },
 	{ type: "paragraph.hangingIndent", labelKey: "docx.paragraph.hangingIndent", icon: "indent", group: "paragraph", ...story },
+	{ type: "paragraph.move", labelKey: "docx.paragraph.move", icon: "move-paragraph", group: "paragraph", ...story },
 	{ type: "paragraph.tabs", labelKey: "docx.paragraph.tabs", icon: "tab-stops", group: "paragraph", ...story },
 	{ type: "paragraph.flow", labelKey: "docx.paragraph.flow", icon: "paragraph-flow", group: "paragraph", ...story },
 	{ type: "paragraph.leftToRight", labelKey: "docx.paragraph.leftToRight", icon: "left-to-right", group: "paragraph", ...story },
@@ -420,6 +518,55 @@ export function shadingFillArgs(value: object): DocxShadingFill | undefined {
 }
 
 const BORDER_STYLES = new Set<string>(DOCX_BORDER_STYLES)
+const UNDERLINE_STYLES = new Set<string>(DOCX_UNDERLINE_STYLES)
+const VERT_ALIGNS = new Set<string>(["baseline", "superscript", "subscript"])
+const CASE_MODES = new Set<string>(DOCX_CASE_MODES)
+
+// font.set's properties: at least one, each valid, no exclusive pair both on.
+function fontProperties(value: object): DocxFontProperties | undefined {
+	const out: Record<string, unknown> = {}
+
+	for (const flag of DOCX_FONT_FLAGS) {
+		const parsed = optional(value, flag, boolArg)
+
+		if (!parsed.ok) return undefined
+		if (parsed.value !== undefined) out[flag] = parsed.value
+	}
+
+	for (const flag of DOCX_FONT_FLAGS)
+		if (out[flag] === true && DOCX_FONT_EXCLUSIVE[flag].some(other => out[other] === true)) return undefined
+
+	const numbers = [
+		["scale", 1, MAX_FONT_SCALE],
+		["spacing", -MAX_TWIPS, MAX_TWIPS],
+		["kern", 0, MAX_HALF_POINTS],
+		["position", -MAX_FONT_POSITION, MAX_FONT_POSITION]
+	] as const
+
+	for (const [key, min, max] of numbers) {
+		const parsed = optional(value, key, (holder, name) => intArg(holder, name, min, max))
+
+		if (!parsed.ok) return undefined
+		if (parsed.value !== undefined) out[key] = parsed.value
+	}
+
+	const underline = optional(value, "underline", (holder, key) => choiceArg<DocxUnderlineStyle>(holder, key, UNDERLINE_STYLES))
+	const vertAlign = optional(value, "vertAlign", (holder, key) => choiceArg(holder, key, VERT_ALIGNS))
+
+	if (!underline.ok || !vertAlign.ok) return undefined
+	if (underline.value !== undefined) out["underline"] = underline.value
+	if (vertAlign.value !== undefined) out["vertAlign"] = vertAlign.value
+
+	if (field(value, "underlineColor") !== undefined) {
+		const color = textColor({ color: field(value, "underlineColor") })
+
+		if (color === undefined) return undefined
+
+		out["underlineColor"] = color
+	}
+
+	return Object.keys(out).length === 0 ? undefined : (out as DocxFontProperties)
+}
 // The flags paragraph.flow sets.
 export const PARAGRAPH_FLOW_FLAGS = ["keepNext", "keepLines", "pageBreakBefore", "widowControl", "contextualSpacing"] as const
 
@@ -522,7 +669,8 @@ export const parseFormattingCommand: DocxCommandParser<FormattingCommand> = (typ
 				...(hanging.value === undefined ? {} : { hanging: hanging.value })
 			}
 		}
-		case "paragraph.hangingIndent": {
+		case "paragraph.hangingIndent":
+		case "paragraph.move": {
 			const direction = field(value, "direction")
 
 			return direction === 1 || direction === -1 ? { type, direction } : undefined
@@ -590,6 +738,18 @@ export const parseFormattingCommand: DocxCommandParser<FormattingCommand> = (typ
 			const fill = shadingFillArgs(value)
 
 			return fill === undefined ? undefined : { type, ...fill }
+		}
+		case "format.changeCase": {
+			const mode = optional(value, "mode", (holder, key) => choiceArg<DocxCaseMode>(holder, key, CASE_MODES))
+
+			if (!mode.ok) return undefined
+
+			return mode.value === undefined ? { type } : { type, mode: mode.value }
+		}
+		case "font.set": {
+			const properties = fontProperties(value)
+
+			return properties === undefined ? undefined : { type, ...properties }
 		}
 		default:
 			return { type } as FormattingCommand

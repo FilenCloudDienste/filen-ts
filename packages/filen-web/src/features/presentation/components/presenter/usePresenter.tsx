@@ -10,10 +10,10 @@ import {
 	changePointer,
 	createShowKeys,
 	createShowSwipe,
+	INK_LASER_COLOR,
 	INK_PEN_COLOR,
 	InkLayer,
 	ShowMirrorLink,
-	showOptionsOf,
 	startShowTimer,
 	type InkStore,
 	type PresentationDocument,
@@ -21,6 +21,7 @@ import {
 	type ShowEvent,
 	type ShowKeyBindings,
 	type ShowKeyEvent,
+	type ShowOptions,
 	type ShowTimer,
 	type SwipePointer
 } from "@filen/office/react/presentation"
@@ -79,6 +80,8 @@ export interface PresenterSession {
 
 export interface PresenterOptions {
 	readonly deck: PresentationDocument
+	// The show's options in effect (the deck's settings, or what Set Up Slide Show chose): the pen's and laser's colours.
+	readonly options: ShowOptions
 	// Whether ink may be kept (an editable deck).
 	readonly editable: boolean
 	// Puts the audience stage in full screen; resolves whether it did.
@@ -94,16 +97,19 @@ class PresenterLive {
 	position: PresenterPosition = PRESENTER_START
 	bindings: ShowKeyBindings
 	deck: PresentationDocument
+	options: ShowOptions
 	// The presenter's current slide: the stage copied live from whichever controller drives the show.
 	readonly mirror = new ShowMirrorLink()
 
-	constructor(deck: PresentationDocument, bindings: ShowKeyBindings) {
+	constructor(deck: PresentationDocument, options: ShowOptions, bindings: ShowKeyBindings) {
 		this.deck = deck
+		this.options = options
 		this.bindings = bindings
 	}
 
-	update(deck: PresentationDocument, bindings: ShowKeyBindings): void {
+	update(deck: PresentationDocument, options: ShowOptions, bindings: ShowKeyBindings): void {
 		this.deck = deck
+		this.options = options
 		this.bindings = bindings
 	}
 
@@ -147,7 +153,7 @@ class PresenterLive {
 	}
 }
 
-export function usePresenter({ deck, editable, fullscreen, fullscreenActive, returnFocus }: PresenterOptions): PresenterSession {
+export function usePresenter({ deck, options, editable, fullscreen, fullscreenActive, returnFocus }: PresenterOptions): PresenterSession {
 	const { t } = useTranslation("preview")
 	const [ink] = useState(createInkStore)
 	const [position, setPosition] = useState<PresenterPosition>(PRESENTER_START)
@@ -161,7 +167,7 @@ export function usePresenter({ deck, editable, fullscreen, fullscreenActive, ret
 	const bindings = usePresentationShowBindings()
 	// What the keys, swipes and show events read outside render: the player's controller, where the show is, the
 	// bindings and the deck in effect.
-	const [live] = useState(() => new PresenterLive(deck, bindings))
+	const [live] = useState(() => new PresenterLive(deck, options, bindings))
 	const [placement] = useState(() => createScreenPlacement(window))
 	const [portal] = useState(() =>
 		createPresenterPortal({
@@ -206,8 +212,8 @@ export function usePresenter({ deck, editable, fullscreen, fullscreenActive, ret
 	const size = deck.info?.size ?? DEFAULT_SLIDE_SIZE
 
 	useEffect(() => {
-		live.update(deck, bindings)
-	}, [live, bindings, deck])
+		live.update(deck, options, bindings)
+	}, [live, bindings, deck, options])
 
 	// The screens are read ahead of the click when the user has already let the page place windows.
 	useEffect(() => {
@@ -249,8 +255,9 @@ export function usePresenter({ deck, editable, fullscreen, fullscreenActive, ret
 			setPosition(PRESENTER_START)
 			setTimer(startShowTimer(performance.now()))
 			ink.setTool("none")
-			// The deck's pen colour (Set Up Slide Show), PowerPoint's red without one.
-			ink.setDefaultPen(showOptionsOf(live.deck.info?.show).penColor ?? INK_PEN_COLOR)
+			// The show's pen and laser colours (Set Up Slide Show), PowerPoint's red without them.
+			ink.setDefaultPen(live.options.penColor ?? INK_PEN_COLOR)
+			ink.setLaserColor(live.options.laserColor ?? INK_LASER_COLOR)
 			wakeLock.set(true)
 		}
 

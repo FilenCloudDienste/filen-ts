@@ -7,11 +7,11 @@ export const previewSheetViewer = {
 	previewSheetNameBoxInvalid: "Enter a cell like B4, a range like A1:C3, a sheet's cell like Sheet2!A1 or a defined name.",
 	/** Spreadsheet viewer — accessible label of the in-cell editor */
 	previewSheetCellEditor: "Edit cell",
-	/** Spreadsheet viewer — note beside the cell contents when a file carries a digital signature, which any edit would break */
-	previewSheetReadOnlySigned: "Read-only here: this file is digitally signed, and editing it would break the signature.",
+	/** Spreadsheet viewer — note beside the cell contents when a file carries a digital signature; the "Edit anyway" button beside it opens it for editing, and its first saved change removes the signatures (they would no longer be valid) */
+	previewSheetReadOnlySigned: "Read-only here: this file is digitally signed. Editing it removes the signatures.",
 	/** Spreadsheet viewer — note beside the cell contents when the file's author recommends opening it read-only; the "Edit anyway" button beside it opens it for editing */
 	previewSheetReadOnlyRecommended: "The author recommends opening this file read-only.",
-	/** Spreadsheet viewer — button beside the read-only recommendation: opens the file for editing */
+	/** Spreadsheet viewer — button beside the read-only recommendation or the digital signature note: opens the file for editing */
 	previewSheetEditAnyway: "Edit anyway",
 	/** Spreadsheet viewer — note beside the cell contents when the file needs its author's password to be modified */
 	previewSheetReadOnlyModifyPassword: "Read-only here: this file needs a password to be modified.",
@@ -38,5 +38,23 @@ export const previewSheetViewer = {
 	/** Spreadsheet status bar — how many of the selected cells hold something */
 	previewSheetStatusCount: "Count: {{value}}",
 	/** Spreadsheet status bar — the sum of the numbers in the selected cells, shown as the first number's cell shows it */
-	previewSheetStatusSum: "Sum: {{value}}"
+	previewSheetStatusSum: "Sum: {{value}}",
+	/** Spreadsheet status bar — how many of the selected cells hold a number */
+	previewSheetStatusNumericCount: "Numerical Count: {{value}}",
+	/** Spreadsheet status bar — the least number in the selected cells, shown as the first number's cell shows it */
+	previewSheetStatusMin: "Min: {{value}}",
+	/** Spreadsheet status bar — the greatest number in the selected cells, shown as the first number's cell shows it */
+	previewSheetStatusMax: "Max: {{value}}",
+	/** Status bar context menu — shows the Average of the selection on the status bar */
+	previewSheetStatusAverageItem: "Average",
+	/** Status bar context menu — shows the Count of the selection on the status bar */
+	previewSheetStatusCountItem: "Count",
+	/** Status bar context menu — shows how many selected cells hold a number on the status bar */
+	previewSheetStatusNumericCountItem: "Numerical Count",
+	/** Status bar context menu — shows the least number of the selection on the status bar */
+	previewSheetStatusMinItem: "Minimum",
+	/** Status bar context menu — shows the greatest number of the selection on the status bar */
+	previewSheetStatusMaxItem: "Maximum",
+	/** Status bar context menu — shows the Sum of the selection on the status bar */
+	previewSheetStatusSumItem: "Sum"
 }

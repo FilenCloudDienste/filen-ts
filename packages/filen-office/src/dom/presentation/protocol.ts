@@ -14,7 +14,8 @@ import type {
 import type { PresentationClip } from "../../core/presentation/edit/clip"
 import type { SlideReview } from "../../core/presentation/comments"
 import type { SlideOutline } from "../../core/presentation/outline"
-import type { NotesPageExport } from "../../core/presentation/pages"
+import type { AccessibilityReport } from "../../core/presentation/accessibility"
+import type { HandoutMasterExport, NotesPageExport } from "../../core/presentation/pages"
 import type { SmartArtInfo } from "../../core/smartart/edit"
 import type {
 	CustomShow,
@@ -28,6 +29,7 @@ import type {
 	ShapeRef,
 	ShowSettings,
 	SlideGrid,
+	SlideGuide,
 	SlideRef,
 	TextBody
 } from "../../core/presentation/model"
@@ -112,8 +114,14 @@ export interface OpenInfo {
 	readonly show?: ShowSettings
 	// The grid shapes snap to while dragged (the file's, else PowerPoint's default).
 	readonly grid?: SlideGrid
+	// The slide view's drawing guides and whether the file shows them.
+	readonly guides?: readonly SlideGuide[]
+	readonly showGuides?: boolean
 	// The deck's masters as the Design tab shows them (the file's own themes).
 	readonly design?: PresentationDesignInfo
+	// Set when a .pptx copy of the deck is saved under another extension: a PowerPoint 97–2003 deck whose copy keeps
+	// its VBA project (ConversionReport.extension).
+	readonly pptxCopyExtension?: "pptm"
 }
 
 // A layout as the editor offers it: its master, ST_SlideLayoutType ("title", "obj"…) and name, when the file has them.
@@ -339,6 +347,8 @@ export interface DriveFileRef {
 
 export interface ConversionReport {
 	readonly target: "pptx" | "odp"
+	// Set when the copy's file extension is not the target's: a PresentationML copy that keeps a VBA project.
+	readonly extension?: "pptm"
 	readonly bytes: number
 	// Losses by kind, with counts.
 	readonly losses: readonly { readonly kind: string; readonly count: number; readonly slides?: readonly number[] }[]
@@ -449,9 +459,15 @@ export interface PresentationSessionApi {
 	review(slide: SlideRef, options?: { readonly comments?: boolean }): Promise<SlideReview>
 	// The slide's own objects for the Selection Pane: hidden ones included, groups with their members, back to front.
 	outline(slide: SlideRef): Promise<SlideOutline>
+	// Check Accessibility over the whole deck (core/presentation/accessibility.ts): objects without alternative text,
+	// slides without or with the same title, hard-to-read text and titles not read first.
+	accessibility(): Promise<AccessibilityReport>
 	// The slide's notes page as a print or an export lays it out (core/presentation/pages.ts): its notes slide (or the
 	// notes master's art) rendered at the deck's notes size, and where the slide shows on it.
 	notesPage(slide: SlideRef): Promise<NotesPageExport>
+	// Handout page `pageNumber` (from 1)'s handout master as a print or an export draws it under the page's slides
+	// (core/presentation/pages.ts), rendered at the deck's notes size; null for a deck without one.
+	handoutMaster(pageNumber: number): Promise<HandoutMasterExport | null>
 	// The deck's embedded objects that hold a file to hand out (core/opc embeddedObjects), from the package as last
 	// opened or saved; empty for a deck without one (OpenDocument).
 	embeddedObjects(): Promise<readonly EmbeddedObject[]>
@@ -497,7 +513,9 @@ export const PRESENTATION_METHODS: readonly PresentationMethod[] = [
 	"freshParts",
 	"review",
 	"outline",
+	"accessibility",
 	"notesPage",
+	"handoutMaster",
 	"embeddedObjects",
 	"embeddedFile"
 ]
@@ -615,6 +633,9 @@ function resultTransferables(result: PresentationResult, into: Set<unknown>): vo
 		case "notesPage":
 			renderTransferables(result.value.page.render, into)
 			return
+		case "handoutMaster":
+			if (result.value !== null) renderTransferables(result.value.page.render, into)
+			return
 		case "textSeed":
 		case "layoutText":
 			presentationTransferables(result.value.page, into)
@@ -683,7 +704,8 @@ function renderTransferables(render: SlideRender, into: Set<unknown>): void {
 function addOpBytes(op: DeckOp, into: Set<unknown>): void {
 	if (op.family === "batch") for (const each of op.ops) addOpBytes(each, into)
 	else if (op.family === "picture" && (op.kind === "insert" || op.kind === "replace")) addView(op.image.bytes, into)
-	else if (op.family === "media" && op.kind === "insert" && op.media.poster !== undefined) addView(op.media.poster.bytes, into)
+	else if (op.family === "media" && (op.kind === "insert" || op.kind === "insertNarration") && op.media.poster !== undefined)
+		addView(op.media.poster.bytes, into)
 	else if (op.family === "media" && op.kind === "setPoster") addView(op.poster.bytes, into)
 	else if (op.family === "chart" && op.kind === "setWorkbook") addView(op.workbook, into)
 }

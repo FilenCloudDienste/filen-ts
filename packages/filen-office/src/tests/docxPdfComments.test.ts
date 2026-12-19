@@ -5,7 +5,7 @@ import { inThreadEditingHost } from "../dom/docx/editing"
 import { exportDocxPdf, paintDocxPdf } from "../dom/docx/pdf"
 import { docxPdfSnapshot, type DocxPdfExportOptions } from "../dom/docx/pdfClient"
 import { DocxEngine } from "../dom/docx/engine"
-import { markupInfo, type DocxMarkupMode } from "../dom/docx/annotations"
+import { DOCX_MARKUP_FILTER_ALL, markupInfo, type DocxMarkupFilter, type DocxMarkupMode } from "../dom/docx/annotations"
 import type { DocxPdfDocument } from "../core/docx/pdf/types"
 import { buildDocx } from "./docxSynthetic"
 import { openPdf, pageText, pdfAssets } from "./docxPdfFixtures"
@@ -117,6 +117,36 @@ describe("PDF export of a document's comments", () => {
 		expect(rect[0]).toBeGreaterThan(72)
 		expect(rect[3]).toBeGreaterThan(600)
 		expect(note?.["modificationDate"]).toBe("D:20240101000000Z")
+	})
+
+	it("keeps only what Show Markup shows: threads by their first comment's author, changes by kind and author", async () => {
+		const [first, second] = await annotationsOf(
+			await exported({ markup: "simple", markupFilter: { ...DOCX_MARKUP_FILTER_ALL, hiddenAuthors: new Set(["Bob", "Carol"]) } })
+		)
+
+		// Bob's reply stays with Alice's thread; Carol's thread goes.
+		expect(notes(first ?? []).map(note => note.author)).toEqual(["Alice", "Bob"])
+		expect(notes(second ?? [])).toEqual([])
+		expect(
+			notes(
+				(
+					await annotationsOf(await exported({ markup: "simple", markupFilter: { ...DOCX_MARKUP_FILTER_ALL, comments: false } }))
+				)[0] ?? []
+			)
+		).toEqual([])
+
+		const noCarol = { ...DOCX_MARKUP_FILTER_ALL, hiddenAuthors: new Set(["Carol"]) }
+		const colors = (document: DocxPdfDocument): Set<number> => new Set(document.styles.map(style => style.color >>> 8))
+		const marked = colors(await snapshotOf(COMMENTED, "all"))
+		const unmarked = colors(await snapshotOf(COMMENTED, "all", noCarol))
+		const barred = (text: string): number => text.split("/Artifact <</Type /Layout>> BDC").length
+		const unbarred = await exported({ markup: "simple", markupFilter: { ...DOCX_MARKUP_FILTER_ALL, insertionsDeletions: false } })
+
+		// Carol's deletion is laid out unmarked (her colour gone), its text kept; with insertions and deletions off no
+		// change has a bar.
+		expect([...marked].filter(color => !unmarked.has(color))).toHaveLength(1)
+		expect(await pageText(await openPdf(await exported({ markup: "all", markupFilter: noCarol })), 1)).toContain("Removed")
+		expect(barred(objectsText(unbarred))).toBe(barred(objectsText(await exported({ markup: "none" }))))
 	})
 
 	it("keeps the notes of the pages written only", async () => {
@@ -247,9 +277,13 @@ describe("PDF export of a document's comments", () => {
 	})
 })
 
-async function snapshotOf(bytes: Uint8Array, mode: DocxMarkupMode): Promise<DocxPdfDocument> {
+async function snapshotOf(bytes: Uint8Array, mode: DocxMarkupMode, markupFilter?: DocxMarkupFilter): Promise<DocxPdfDocument> {
 	const shown = markupInfo(mode)
-	const engine = new DocxEngine(bytesSource(bytes), services(), () => undefined, { view: shown.view, retain: true })
+	const engine = new DocxEngine(bytesSource(bytes), services(), () => undefined, {
+		view: shown.view,
+		retain: true,
+		...(markupFilter === undefined ? {} : { markupFilter })
+	})
 
 	try {
 		await engine.run()

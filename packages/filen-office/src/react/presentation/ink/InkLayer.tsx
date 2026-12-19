@@ -33,6 +33,18 @@ const CURSORS: Readonly<Record<InkTool, string | undefined>> = {
 	laser: "none"
 }
 
+// `hex` (six digits) at `alpha`, red when it is no colour.
+function laserRgba(hex: string, alpha: number): string {
+	const value = /^[0-9A-Fa-f]{6}$/u.test(hex) ? Number.parseInt(hex, 16) : 0xff_00_00
+
+	return `rgba(${String(value >> 16)},${String((value >> 8) & 255)},${String(value & 255)},${String(alpha)})`
+}
+
+// A glowing dot of the laser's colour with a white core.
+function laserGradient(hex: string): string {
+	return `radial-gradient(circle, #fff 0, ${laserRgba(hex, 1)} 35%, ${laserRgba(hex, 0.6)} 60%, ${laserRgba(hex, 0)} 72%)`
+}
+
 function canvasContext(canvas: HTMLCanvasElement | null): CanvasRenderingContext2D | null {
 	return canvas?.getContext("2d") ?? null
 }
@@ -325,8 +337,8 @@ export function InkLayer({ store, slide, size, interactive = true, label }: InkL
 					width: LASER_PX,
 					height: LASER_PX,
 					borderRadius: "50%",
-					background: "radial-gradient(circle, #fff 0, #ff2020 35%, rgba(255,0,0,0.6) 60%, rgba(255,0,0,0) 72%)",
-					boxShadow: "0 0 10px 3px rgba(255,0,0,0.55)",
+					background: laserGradient(state.laser),
+					boxShadow: `0 0 10px 3px ${laserRgba(state.laser, 0.55)}`,
 					visibility: "hidden",
 					pointerEvents: "none",
 					willChange: "transform"

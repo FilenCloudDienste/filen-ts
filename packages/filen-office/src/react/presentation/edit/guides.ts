@@ -1,11 +1,15 @@
 import { appendAll } from "../../../core/arrays"
+import { GUIDE_POS_EMU } from "../../../core/presentation/edit/apply/presentation"
+import type { SlideGuide } from "../../../core/presentation/model"
+import { EMU_PER_PX } from "../../../core/drawingml/reader"
 import type { Bounds } from "./selection"
 
 // Smart guides while dragging: the moving box snaps to the edges and centres of the other shapes and of the slide,
 // and to equal spacing among the shapes beside it in its row or column (the slide edges count as neighbours), when
 // it comes within SNAP_PX screen px. The targets are built once per drag (sorted lines, binary searched), so each
 // pointer move costs O(log n) for lines plus one pass over the shapes for spacing. With a grid (snap objects to grid,
-// PowerPoint's default), an axis no guide reaches lands its nearer edge on the grid: arithmetic, no line array.
+// PowerPoint's default), an axis no guide reaches lands its nearer edge on the grid: arithmetic, no line array. The
+// drawing guides shown are lines across the whole slide, as its edges and centre are.
 
 // How near (screen px) a box comes before it snaps.
 export const SNAP_PX = 6
@@ -49,8 +53,8 @@ interface Lines {
 
 const NO_SNAP: Snap = { dx: 0, dy: 0, guides: [], spacing: [] }
 
-function linesOf(items: readonly Bounds[], axis: Axis, size: number): Lines {
-	const count = items.length * 3 + 3
+function linesOf(items: readonly Bounds[], axis: Axis, size: number, fixed: readonly number[]): Lines {
+	const count = items.length * 3 + 3 + fixed.length
 	const values = new Float64Array(count)
 	const owners = new Int32Array(count)
 	let k = 0
@@ -63,6 +67,8 @@ function linesOf(items: readonly Bounds[], axis: Axis, size: number): Lines {
 	add(0, -1)
 	add(size / 2, -1)
 	add(size, -1)
+
+	for (const at of fixed) add(at, -1)
 
 	items.forEach((item, index) => {
 		const start = axis === "x" ? item.x : item.y
@@ -129,12 +135,27 @@ export class SnapTargets {
 	private readonly gridY: number
 
 	// `items`: the bounds of the shapes that do not move; `slide`: its size; `grid`: the grid objects snap to (absent:
-	// none). EMU.
-	constructor(items: readonly Bounds[], slide: { readonly cx: number; readonly cy: number }, grid?: SnapGrid) {
+	// none); `guides`: the drawing guides shown, lines across the whole slide. EMU.
+	constructor(
+		items: readonly Bounds[],
+		slide: { readonly cx: number; readonly cy: number },
+		grid?: SnapGrid,
+		guides: readonly SlideGuide[] = []
+	) {
 		this.items = items
 		this.slide = slide
-		this.x = linesOf(items, "x", slide.cx)
-		this.y = linesOf(items, "y", slide.cy)
+		this.x = linesOf(
+			items,
+			"x",
+			slide.cx,
+			guides.flatMap(guide => (guide.axis === "x" ? [guide.at] : []))
+		)
+		this.y = linesOf(
+			items,
+			"y",
+			slide.cy,
+			guides.flatMap(guide => (guide.axis === "y" ? [guide.at] : []))
+		)
 		this.gridX = grid !== undefined && grid.cx > 0 && Number.isFinite(grid.cx) ? grid.cx : 0
 		this.gridY = grid !== undefined && grid.cy > 0 && Number.isFinite(grid.cy) ? grid.cy : 0
 	}
@@ -379,4 +400,49 @@ export class SnapTargets {
 // The threshold in EMU for SNAP_PX at `scale` screen px per slide px.
 export function snapThreshold(scale: number, emuPerPx: number): number {
 	return scale > 0 ? (SNAP_PX / scale) * emuPerPx : 0
+}
+
+// The least distance (screen px) between grid lines drawn: a finer grid shows every nth line.
+const MIN_GRID_PX = 6
+
+// A guide's place rounded to what the file keeps (eighths of a point).
+export function guidePosition(at: number): number {
+	return Math.round(at / GUIDE_POS_EMU) * GUIDE_POS_EMU
+}
+
+// A new guide through the slide's centre, as PowerPoint adds one.
+export function centredGuide(size: { readonly cx: number; readonly cy: number }, axis: SlideGuide["axis"]): SlideGuide {
+	return { axis, at: guidePosition((axis === "x" ? size.cx : size.cy) / 2) }
+}
+
+// The guides after guide `index` was dragged to `at`: moved, copied (`copy`) or, off the slide, removed (a copy
+// dragged off is no change).
+export function draggedGuides(
+	guides: readonly SlideGuide[],
+	index: number,
+	at: number,
+	copy: boolean,
+	size: { readonly cx: number; readonly cy: number }
+): readonly SlideGuide[] {
+	const guide = guides[index]
+
+	if (guide === undefined) return guides
+
+	const extent = guide.axis === "x" ? size.cx : size.cy
+	const off = at < 0 || at > extent
+	const moved: SlideGuide = { axis: guide.axis, at: guidePosition(Math.min(extent, Math.max(0, at))) }
+
+	if (copy) return off ? guides : [...guides, moved]
+	if (off) return guides.filter((_, k) => k !== index)
+
+	return guides.map((each, k) => (k === index ? moved : each))
+}
+
+// The grid's drawn step (screen px) along one axis: the grid's, or a multiple of it no finer than MIN_GRID_PX.
+export function gridStepPx(spacing: number, scale: number): number {
+	const step = (spacing / EMU_PER_PX) * scale
+
+	if (!(step > 0) || !Number.isFinite(step)) return 0
+
+	return step >= MIN_GRID_PX ? step : step * Math.ceil(MIN_GRID_PX / step)
 }

@@ -14,6 +14,7 @@ import { workbookStructureLocks } from "@/features/spreadsheet/lib/modelStore"
 import { borderShortcut, setFormatCellsOpen } from "@/features/spreadsheet/toolbar/formatCellsState"
 import type { SheetRibbonActions } from "@/features/spreadsheet/toolbar/sheetToolbar"
 import { ribbonActions } from "@/tests/sheetMenusFixtures"
+import { setFormulaBarShown, useFormulaBarShown } from "@/features/spreadsheet/components/formulaBarShown"
 
 // The spreadsheet's ribbon over a real session on this thread: it shows the active cell's format, and what its
 // controls do reaches the session (formats, borders, indents, angles, decimals, rows and columns, clearing, filling,
@@ -473,7 +474,7 @@ describe("spreadsheet ribbon", () => {
 
 		await mounted({ dataValidation, note: { exists: true, shown: false, toggle, remove: vi.fn() } })
 		fireEvent.click(screen.getByRole("tab", { name: "Data" }))
-		fireEvent.click(screen.getByRole("button", { name: "Data validation…" }))
+		await pick("Data validation", /^Data validation…/)
 		expect(dataValidation).toHaveBeenCalledTimes(1)
 		fireEvent.click(screen.getByRole("tab", { name: "Review" }))
 		expect(screen.getByRole("button", { name: "Edit note" })).toBeTruthy()
@@ -572,11 +573,43 @@ describe("spreadsheet ribbon", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Zoom in" }))
 		expect(setZoom).toHaveBeenLastCalledWith(125)
 		expect(screen.getByRole("button", { name: "Zoom 125%, back to 100%" }).textContent).toBe("125%")
+		// A zoom gesture on the grid sets it on the model: the ribbon follows.
+		act(() => {
+			model.setZoom(137)
+		})
+		expect(screen.getByRole("button", { name: "Zoom 137%, back to 100%" }).textContent).toBe("137%")
+		fireEvent.click(screen.getByRole("button", { name: "Zoom in" }))
+		expect(setZoom).toHaveBeenLastCalledWith(150)
 		fireEvent.click(screen.getByRole("button", { name: "Show formulas" }))
 		await waitFor(() => {
 			expect(model.getSnapshot().showFormulas).toBe(true)
 		})
 		expect(screen.getByRole("button", { name: "Show formulas" }).getAttribute("aria-pressed")).toBe("true")
+	})
+
+	it("turns the sheet's gridlines and headings and the formula bar on and off from the View tab", async () => {
+		const { model } = await mounted()
+		const sheet = model.getSnapshot().sheet
+
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+		expect(screen.getByRole("button", { name: "Gridlines" }).getAttribute("aria-pressed")).toBe("true")
+		fireEvent.click(screen.getByRole("button", { name: "Gridlines" }))
+		await waitFor(() => {
+			expect(model.getSnapshot().layout?.gridLines).toBe(false)
+		})
+		expect(screen.getByRole("button", { name: "Gridlines" }).getAttribute("aria-pressed")).toBe("false")
+		fireEvent.click(screen.getByRole("button", { name: "Headings" }))
+		await waitFor(() => {
+			expect(model.getSnapshot().layout?.headings).toBe(false)
+		})
+		expect(model.getSnapshot().sheet).toBe(sheet)
+		expect(screen.getByRole("button", { name: "Formula bar" }).getAttribute("aria-pressed")).toBe("true")
+		fireEvent.click(screen.getByRole("button", { name: "Formula bar" }))
+		expect(useFormulaBarShown.getState().shown).toBe(false)
+		expect(screen.getByRole("button", { name: "Formula bar" }).getAttribute("aria-pressed")).toBe("false")
+		act(() => {
+			setFormulaBarShown(true)
+		})
 	})
 
 	it("shows the Chart tab while a chart is selected", async () => {

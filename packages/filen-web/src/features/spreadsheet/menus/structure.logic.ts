@@ -8,6 +8,7 @@ import {
 	type SheetPane,
 	type SheetRange
 } from "@filen/office/core/sheet"
+import { hitAxis, screenOf, type AxisView } from "@filen/office/react/sheet"
 
 export interface AxisSpan {
 	readonly start: number
@@ -130,4 +131,57 @@ export function samePane(a: SheetPane | null, b: SheetPane | null): boolean {
 		a.topRow === b.topRow &&
 		a.leftCol === b.leftCol
 	)
+}
+
+// A split window as View ▸ Split makes it: where the panes divide (pixels at 100 % from the cells' top left), the
+// top-left pane's first row and column and the bottom-right pane's.
+export interface SplitSpec {
+	readonly x: number
+	readonly y: number
+	readonly firstRow: number
+	readonly firstCol: number
+	readonly topRow: number
+	readonly leftCol: number
+}
+
+// One axis's split at `index`: the pixels from the cells' start to it, 0 where it is the first shown or off screen.
+function splitAxis(axis: AxisView, index: number): { readonly first: number; readonly at: number; readonly index: number } {
+	const first = axis.frozen > 0 ? axis.frozenFirst : axis.first
+	const shown = index > first && ((axis.frozen > 0 && index < axis.frozenEnd) || (index >= axis.first && index <= axis.last))
+
+	return { first, at: shown ? Math.max(0, screenOf(axis, index) - axis.header) : 0, index }
+}
+
+// An axis divided in the middle of its cells' area, at the start of the index there.
+function middleSplit(axis: AxisView): { readonly first: number; readonly at: number; readonly index: number } {
+	const first = axis.frozen > 0 ? axis.frozenFirst : axis.first
+	const hit = hitAxis(axis, axis.header + Math.max(0, axis.view - axis.header) / 2)
+	const index = hit === null || hit.part === "header" ? first : hit.index
+
+	return index > first ? splitAxis(axis, index) : { first, at: 0, index: first }
+}
+
+// Excel's View ▸ Split at the active cell: the panes divide above and left of it, the top-left pane starting at the
+// first row and column shown and the bottom-right at the active cell. An axis whose active cell is the first shown
+// (or off screen) is not split; when neither axis is, both divide in the middle. Null when the view is too small.
+// `scale`: the zoom drawn (1 at 100 %).
+export function splitAt(view: { readonly rows: AxisView; readonly cols: AxisView }, active: FreezeCell, scale: number): SplitSpec | null {
+	let rows = splitAxis(view.rows, active.row)
+	let cols = splitAxis(view.cols, active.col)
+
+	if (rows.at === 0 && cols.at === 0) {
+		rows = middleSplit(view.rows)
+		cols = middleSplit(view.cols)
+	}
+
+	if ((rows.at === 0 && cols.at === 0) || !(scale > 0)) return null
+
+	return {
+		x: cols.at / scale,
+		y: rows.at / scale,
+		firstRow: rows.first,
+		firstCol: cols.first,
+		topRow: rows.at > 0 ? rows.index : rows.first,
+		leftCol: cols.at > 0 ? cols.index : cols.first
+	}
 }

@@ -94,12 +94,14 @@ import { previewSheetFormats } from "@/locales/en/previewSheet/formats"
 import { previewSheetObjects } from "@/locales/en/previewSheet/objects"
 import { previewSheetSparklines } from "@/locales/en/previewSheet/sparklines"
 import { previewSheetSlicers } from "@/locales/en/previewSheet/slicers"
+import { previewSheetFormControls } from "@/locales/en/previewSheet/formControls"
 import { previewSheetCharts } from "@/locales/en/previewSheet/charts"
 import { previewSheetPivot } from "@/locales/en/previewSheet/pivot"
 import { previewSheetNames } from "@/locales/en/previewSheet/names"
 import { previewSheetRibbon } from "@/locales/en/previewSheet/ribbon"
 import { previewKeysShortcuts } from "@/locales/en/previewKeys/shortcuts"
 import { previewSheetShortcuts } from "@/locales/en/previewSheet/shortcuts"
+import { previewSheetSpelling } from "@/locales/en/previewSheet/spelling"
 // PDF viewer and editor: one area file per feature, each spread below.
 import { previewPdfView } from "@/locales/en/previewPdf/view"
 import { previewPdfPrint } from "@/locales/en/previewPdf/print"
@@ -118,6 +120,7 @@ import { previewPdfRedaction } from "@/locales/en/previewPdf/redaction"
 import { previewPdfShell } from "@/locales/en/previewPdf/shell"
 import { previewPdfNotices } from "@/locales/en/previewPdf/notices"
 import { previewPdfPages } from "@/locales/en/previewPdf/pages"
+import { previewPdfCompare } from "@/locales/en/previewPdf/compare"
 
 export const preview = {
 	// ── Header ───────────────────────────────────────────────────────────────
@@ -1354,11 +1357,13 @@ export const preview = {
 	...previewSheetObjects,
 	...previewSheetSparklines,
 	...previewSheetSlicers,
+	...previewSheetFormControls,
 	...previewSheetCharts,
 	...previewSheetPivot,
 	...previewSheetNames,
 	...previewSheetRibbon,
 	...previewSheetShortcuts,
+	...previewSheetSpelling,
 	...previewImageEditor,
 	...previewImageSave,
 	...previewImageView,
@@ -1384,6 +1389,7 @@ export const preview = {
 	...previewPdfShell,
 	...previewPdfNotices,
 	...previewPdfPages,
+	...previewPdfCompare,
 	...previewRichShell,
 	...previewRichFont,
 	...previewRichSqlite,

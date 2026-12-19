@@ -565,6 +565,7 @@ export function usePdfEdit(
 					: Promise.resolve(new Set<string>())
 			},
 			canSaveInPlace: host?.writable === true && draft === undefined,
+			versioned: item.type === "file" && access === "authed" && draft === undefined ? item : null,
 			save: target => (target.kind === "version" ? requestSave(null) : actions.saveCopyAs(target.suffix)),
 			unlocked: password => {
 				swap.setPassword(password)

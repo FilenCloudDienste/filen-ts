@@ -393,12 +393,16 @@ function markProperties(w: StoryWriting, node: Node, change: ParagraphChange | u
 
 		if (stamp !== undefined && wanted) {
 			// The source's own element moved here with the mark, with a new id: a copy of the paragraph (a paste)
-			// may hold the same element where it was.
+			// may hold the same element where it was. A mark moved with whole paragraphs is its side of the move.
 			const element = stamp.element ?? -1
+			const written = stamp.move === true ? (flag === RevisionFlag.Inserted ? "moveTo" : "moveFrom") : local
 
-			changes.set(local, element >= 0 ? withNewId(w, element) : revisionTag(w, local, stamp, true))
+			if (written !== local && had) changes.set(local, "")
+
+			changes.set(written, element >= 0 ? withNewId(w, element) : revisionTag(w, written, stamp, true))
 		} else if (had && !wanted) {
-			changes.set(local, "")
+			// Unless a moved mark took its place.
+			if ((changes.get(local) ?? "") === "") changes.set(local, "")
 		} else if (had && wanted && !owner) {
 			const element = childNamed(w, markRPr, local)
 

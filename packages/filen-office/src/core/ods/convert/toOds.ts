@@ -64,6 +64,11 @@ import { workbookDrawingTheme } from "../../xlsx/drawings/render"
 import { SheetView } from "../write/sheet"
 import type { NewTable, TitleSpan } from "../write/table"
 import { abortClock, aborted, showsDate, type SheetConversion, type SheetConvertOptions } from "./types"
+import { dataPilotTables, type SheetPivotPart } from "./pivots"
+import { SparklineWriter } from "./sparklines"
+import { readSparklineGroups, type SparklineGroup } from "../../sheet/sparkline/read"
+import { cacheRelation } from "../../xlsx/pivot/open"
+import { documentCells } from "../../xlsx/charts/cells"
 
 // A SpreadsheetML workbook as an OpenDocument spreadsheet: the workbook read into its model, made into what the
 // OpenDocument writer holds (shared formulas each written out, formulas OpenFormula cannot say left as their cached
@@ -217,7 +222,9 @@ async function prepareSections(
 	conditions: Map<number, string[]>,
 	pages: Map<number, Record<keyof SheetPageMarkup, string>>,
 	sheetTables: Map<number, SheetTablePart[]>,
-	drawings: Map<number, string>
+	drawings: Map<number, string>,
+	pivots: SheetPivotPart[],
+	sparklines: Map<number, SparklineGroup[]>
 ): Promise<void> {
 	const { entry, model } = prep
 	const part = await workbook.parts.read(entry.part)
@@ -290,8 +297,13 @@ async function prepareSections(
 		// Each table a database range (sheetTables).
 		if (section.name === "tableParts") continue
 
+		// Sparkline groups as calcext:sparkline-groups (sparklines.ts).
 		if (section.name === "extLst") {
-			for (const kind of extensionKinds(markup)) report.note(kind, entry.name)
+			const groups = readSparklineGroups(markup)
+
+			if (groups.length > 0) sparklines.set(entry.id, [...(sparklines.get(entry.id) ?? []), ...groups])
+
+			for (const kind of extensionKinds(markup)) if (kind !== "sparkline" || groups.length === 0) report.note(kind, entry.name)
 
 			continue
 		}
@@ -357,6 +369,31 @@ async function prepareSections(
 
 		// The drawing, its objects as frames (drawings.ts).
 		if (kind === "drawing" && workbook.parts.get(target) !== undefined) drawings.set(entry.id, target)
+
+		// A pivot table as a DataPilot table (pivots.ts).
+		if (kind === "pivotTable") {
+			if (workbook.parts.get(target) === undefined) {
+				report.note("pivotTable", entry.name)
+
+				continue
+			}
+
+			const cachePath = await cacheRelation(workbook, target)
+			// Tables sharing a cache share its bytes.
+			const shared = cachePath === null ? undefined : pivots.find(pivot => pivot.cachePath === cachePath)
+
+			pivots.push({
+				sheet: entry.name,
+				table: await workbook.parts.read(target),
+				cachePath,
+				cache:
+					shared !== undefined
+						? shared.cache
+						: cachePath === null || workbook.parts.get(cachePath) === undefined
+							? null
+							: await workbook.parts.read(cachePath)
+			})
+		}
 	}
 }
 
@@ -1427,7 +1464,6 @@ function prepareTables(prep: SheetPrep, parts: readonly SheetTablePart[], report
 // --- Workbook parts ---
 
 async function reportParts(workbook: XlsxWorkbook, report: SheetLossyReport): Promise<void> {
-	let pivots = 0
 	let threads = 0
 	let externals = 0
 	let metadata = false
@@ -1436,7 +1472,6 @@ async function reportParts(workbook: XlsxWorkbook, report: SheetLossyReport): Pr
 		const type = part.contentType.toLowerCase()
 
 		if (type.includes("vbaproject")) report.note("macros", undefined)
-		else if (type.endsWith("pivottable+xml")) pivots++
 		else if (type.endsWith("externallink+xml") || type.endsWith("connections+xml") || type.endsWith("querytable+xml")) externals++
 		else if (type.endsWith("threadedcomments+xml"))
 			threads += count(decodeUtf8(await workbook.parts.read(part.name)), /<(?:\w+:)?threadedComment\b/g)
@@ -1449,7 +1484,6 @@ async function reportParts(workbook: XlsxWorkbook, report: SheetLossyReport): Pr
 		else if (/^\/?customxml\//i.test(part.name)) metadata = true
 	}
 
-	report.note("pivotTable", undefined, pivots)
 	report.note("threadedComment", undefined, threads)
 	report.note("externalLink", undefined, externals)
 
@@ -1540,6 +1574,7 @@ function emptyPackage(
 	common: string,
 	pages: PageStyles,
 	databaseRanges: readonly string[],
+	pilots: string,
 	files: PackageFiles
 ): Promise<Uint8Array> {
 	const family = styles.renderStyle(0).font ?? "Calibri"
@@ -1554,7 +1589,7 @@ function emptyPackage(
 		)
 
 	return packageOf(
-		`${faces}<office:automatic-styles/><office:body><office:spreadsheet>${calculation(workbook)}<table:table table:name="Sheet1"><table:table-column/><table:table-row><table:table-cell/></table:table-row></table:table>${databaseRanges.length === 0 ? "" : `<table:database-ranges>${databaseRanges.join("")}</table:database-ranges>`}</office:spreadsheet></office:body>`,
+		`${faces}<office:automatic-styles/><office:body><office:spreadsheet>${calculation(workbook)}<table:table table:name="Sheet1"><table:table-column/><table:table-row><table:table-cell/></table:table-row></table:table>${databaseRanges.length === 0 ? "" : `<table:database-ranges>${databaseRanges.join("")}</table:database-ranges>`}${pilots}</office:spreadsheet></office:body>`,
 		`${faces}<office:styles><style:default-style style:family="table-cell">${defaults}</style:default-style>${common}</office:styles>` +
 			`<office:automatic-styles>${pages.automatic}</office:automatic-styles><office:master-styles>${pages.master}</office:master-styles>`,
 		files
@@ -1692,9 +1727,11 @@ export async function xlsxToOds(source: Uint8Array, options: SheetConvertOptions
 	const pageMarkup = new Map<number, SheetPageMarkup>()
 	const sheetTables = new Map<number, SheetTablePart[]>()
 	const databaseRanges: string[] = []
+	const pivots: SheetPivotPart[] = []
+	const sparklines = new Map<number, SparklineGroup[]>()
 
 	for (const prep of sheets)
-		await prepareSections(workbook, prep, report, comments, tables, conditions, pageMarkup, sheetTables, drawings)
+		await prepareSections(workbook, prep, report, comments, tables, conditions, pageMarkup, sheetTables, drawings, pivots, sparklines)
 
 	for (const prep of sheets) {
 		await prepareCells(workbook, prep, report, clock, dateCells, color => probe.styles.color(color), richStrings, dropped, tables)
@@ -1741,6 +1778,19 @@ export async function xlsxToOds(source: Uint8Array, options: SheetConvertOptions
 		hideUnused(prep.model)
 	}
 
+	// Pivot tables once every sheet's tables are known (a source may name one on a later sheet).
+	const cells = pivots.length === 0 ? null : documentCells(probe)
+	const pilots = dataPilotTables(
+		pivots,
+		tables,
+		{
+			name: sheet =>
+				workbook.sheets.find(entry => entry.kind === "worksheet" && entry.name.toUpperCase() === sheet.toUpperCase())?.name,
+			lastRow: sheet => cells?.sheet(sheet)?.lastRow ?? -1
+		},
+		workbook.date1904,
+		report
+	)
 	const used = usedStyles(workbook)
 
 	if (clock?.due === true) await clock.pause()
@@ -1777,6 +1827,7 @@ export async function xlsxToOds(source: Uint8Array, options: SheetConvertOptions
 	const files = new PackageFiles()
 	const shapeStyles = new ShapeStyles()
 	const theme = drawings.size === 0 ? null : await workbookDrawingTheme(workbook)
+	const sparklineWriter = new SparklineWriter(color => probe.styles.color(color), report)
 
 	for (const prep of sheets) {
 		const { entry, model } = prep
@@ -1841,7 +1892,7 @@ export async function xlsxToOds(source: Uint8Array, options: SheetConvertOptions
 			colBreaks: page.colBreaks,
 			titleRows,
 			titleCols,
-			end: written.markup
+			end: written.markup + sparklineWriter.sheet(sparklines.get(entry.id) ?? [], entry.name)
 		})
 	}
 
@@ -1853,6 +1904,7 @@ export async function xlsxToOds(source: Uint8Array, options: SheetConvertOptions
 		conditionStyles.markup + shapeStyles.styles,
 		pageStyles,
 		databaseRanges,
+		pilots,
 		files
 	)
 

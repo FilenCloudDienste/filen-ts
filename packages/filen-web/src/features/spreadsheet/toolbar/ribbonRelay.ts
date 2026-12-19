@@ -2,7 +2,8 @@ import { useLayoutEffect, useState } from "react"
 import type { SheetRibbonCommands } from "@/features/spreadsheet/components/sheetExtension"
 import type { SheetRibbonActions } from "@/features/spreadsheet/toolbar/sheetToolbar"
 
-// What the ribbon shows of its commands: which are offered, the note's state, the selected object's kind and tools.
+// What the ribbon shows of its commands: which are offered, the note's state, the selected object's kind and tools,
+// the formula tools offered and whether arrows are drawn, What-If's and Page Break Preview's state.
 export function ribbonShape(commands: SheetRibbonCommands): string {
 	const {
 		newComment,
@@ -20,7 +21,13 @@ export function ribbonShape(commands: SheetRibbonCommands): string {
 		editLinks,
 		conditionalFormat,
 		object,
-		editChart
+		editChart,
+		validationCircles,
+		whatIf,
+		pageLayout,
+		formulaTools,
+		pageBreakPreview,
+		spelling
 	} = commands
 	const flag = (present: boolean): string => (present ? "1" : "0")
 
@@ -40,7 +47,20 @@ export function ribbonShape(commands: SheetRibbonCommands): string {
 		flag(editLinks !== undefined),
 		flag(conditionalFormat !== undefined),
 		object === undefined ? "-" : flag(object.chart) + flag(object.altText !== undefined) + flag(object.remove !== undefined),
-		flag(editChart !== undefined)
+		flag(editChart !== undefined),
+		validationCircles === undefined ? "-" : flag(validationCircles.clear !== undefined),
+		whatIf === undefined ? "-" : flag(whatIf.scenarios) + flag(whatIf.dataTable),
+		flag(pageLayout !== undefined),
+		formulaTools === undefined
+			? "-"
+			: flag(formulaTools.insertFunction !== undefined) +
+				flag(formulaTools.tracePrecedents !== undefined) +
+				flag(formulaTools.traceDependents !== undefined) +
+				flag(formulaTools.removeArrows !== undefined) +
+				flag(formulaTools.errorChecking !== undefined) +
+				flag(formulaTools.arrowsShown),
+		pageBreakPreview === undefined ? "-" : flag(pageBreakPreview.shown),
+		flag(spelling !== undefined)
 	].join("")
 }
 
@@ -191,6 +211,75 @@ class RibbonRelay {
 			}
 		}
 
+		if (shown.validationCircles !== undefined) {
+			commands.validationCircles = {
+				circle: () => {
+					this.commands().validationCircles?.circle()
+				},
+				clear:
+					shown.validationCircles.clear === undefined
+						? undefined
+						: () => {
+								this.commands().validationCircles?.clear?.()
+							}
+			}
+		}
+
+		if (shown.whatIf !== undefined) {
+			commands.whatIf = {
+				scenarios: shown.whatIf.scenarios,
+				dataTable: shown.whatIf.dataTable,
+				run: action => {
+					this.commands().whatIf?.run(action)
+				}
+			}
+		}
+
+		if (shown.pageLayout !== undefined) {
+			commands.pageLayout = {
+				apply: patch => {
+					this.commands().pageLayout?.apply(patch)
+				},
+				pageSetup: tab => {
+					this.commands().pageLayout?.pageSetup(tab)
+				}
+			}
+		}
+
+		if (shown.formulaTools !== undefined) {
+			const tools = shown.formulaTools
+			const relay = (tool: "insertFunction" | "tracePrecedents" | "traceDependents" | "removeArrows" | "errorChecking") =>
+				tools[tool] === undefined
+					? undefined
+					: () => {
+							this.commands().formulaTools?.[tool]?.()
+						}
+
+			commands.formulaTools = {
+				insertFunction: relay("insertFunction"),
+				tracePrecedents: relay("tracePrecedents"),
+				traceDependents: relay("traceDependents"),
+				removeArrows: relay("removeArrows"),
+				errorChecking: relay("errorChecking"),
+				arrowsShown: tools.arrowsShown
+			}
+		}
+
+		if (shown.spelling !== undefined) {
+			commands.spelling = () => {
+				this.commands().spelling?.()
+			}
+		}
+
+		if (shown.pageBreakPreview !== undefined) {
+			commands.pageBreakPreview = {
+				shown: shown.pageBreakPreview.shown,
+				toggle: () => {
+					this.commands().pageBreakPreview?.toggle()
+				}
+			}
+		}
+
 		return {
 			copy: cut => {
 				this.latest?.copy(cut)
@@ -217,6 +306,9 @@ class RibbonRelay {
 				this.latest?.freeze(target)
 			},
 			freezeOrigin: () => this.latest?.freezeOrigin() ?? { row: 0, col: 0 },
+			split: () => {
+				this.latest?.split()
+			},
 			commands
 		}
 	}

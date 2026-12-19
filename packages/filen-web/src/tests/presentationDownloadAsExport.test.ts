@@ -26,6 +26,7 @@ const mocks = vi.hoisted(() => ({
 		refuse: undefined as PresentationRefusal | undefined,
 		convertRefuse: undefined as PresentationRefusal | undefined,
 		losses: [] as ConversionReport["losses"],
+		extension: undefined as ConversionReport["extension"],
 		converted: [] as string[]
 	}
 }))
@@ -97,7 +98,12 @@ vi.mock("@/features/presentation/lib/presentationEngine", async () => {
 						writer.commit()
 						pool.converted.push(target)
 
-						return { target, bytes: bytes.length, losses: pool.losses }
+						return {
+							target,
+							bytes: bytes.length,
+							losses: pool.losses,
+							...(pool.extension === undefined ? {} : { extension: pool.extension })
+						}
 					},
 					close() {
 						pool.closed++
@@ -113,6 +119,7 @@ vi.mock("@/features/presentation/lib/presentationEngine", async () => {
 const { narrowItem } = await import("@/features/drive/lib/item")
 const { startDownloadAs } = await import("@/features/drive/lib/downloadAs")
 const { currentPasswordAsk } = await import("@/features/drive/lib/downloadAsPassword")
+const { zipEntryNamer } = await import("@/features/drive/lib/downloadAsZip")
 await import("@/lib/i18n")
 
 const CONTEXT = { accessMode: "authed", cacheScope: "authed" } as const
@@ -154,6 +161,7 @@ beforeEach(() => {
 		refuse: undefined,
 		convertRefuse: undefined,
 		losses: [],
+		extension: undefined,
 		converted: []
 	})
 	Object.assign(mocks.pdf, { requests: [], refuse: undefined, report: undefined })
@@ -205,6 +213,21 @@ describe("Download as of a presentation", () => {
 			"Kept differently in the copy: 2 SmartArt diagrams, kept as groups of shapes; 1 chart, left out",
 			{ description: "talk.pptx" }
 		)
+	})
+
+	it("saves a .pptx copy that keeps a VBA project as a macro-enabled .pptm", async () => {
+		mocks.pool.extension = "pptm"
+		await startDownloadAs([file("talk.ppt")], "pptx", CONTEXT)
+
+		expect(await downloaded()).toEqual(["talk.pptm", "application/vnd.ms-powerpoint.presentation.macroenabled.12", "pptx of talk.ppt"])
+	})
+
+	it("names an archive entry with its copy's own extension where it has one", async () => {
+		const name = zipEntryNamer("pptx")
+
+		expect(await name("talk.ppt", "pptm")).toBe("talk.pptm")
+		expect(await name("talk.ppt")).toBe("talk.pptx")
+		expect(await name("talk.ppt", "pptm")).toBe("talk (2).pptm")
 	})
 
 	it("makes a deck's slides a PDF in a jobs worker over a session of its own, and closes it", async () => {

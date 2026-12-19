@@ -62,6 +62,8 @@ type Mutable<T> = { -readonly [K in keyof T]: T[K] }
 const TWIPS = 20
 const HALF_POINTS = 2
 const EIGHTHS = 8
+// The most columns a section (or its footnote area) lays out, as Word.
+const MAX_FOOTNOTE_COLUMNS = 45
 
 const THEME_COLORS = new Set<string>([
 	"dark1",
@@ -774,6 +776,9 @@ export function writtenTabAlignment(alignment: string): string {
 }
 // Tab positions as Word takes them: within 22 inches either way.
 export const MAX_TAB_POSITION = 31680
+
+// ST_TextScale's largest percentage.
+export const MAX_TEXT_SCALE = 600
 
 // Stops of an unknown kind are left out, an unknown leader is none, and positions are whole twips within Word's
 // range, so a stop reads the same when an edit writes it again.
@@ -1557,6 +1562,15 @@ export function parseSectionProps(r: PropsReader, node: number): SectionProps {
 			}
 			case "sectPrChange":
 				out.change = parseChange(r, c, "sectPr", parseSectionProps, EMPTY_SECTION)
+				break
+			case "":
+				// w15:footnoteColumns (Word 2019): CT_DecimalNumber, 0 to 4 in Word's interface.
+				if (r.model.is(c, Ns.W15, "footnoteColumns")) {
+					const value = r.integer(c, "val")
+
+					if (value !== undefined && value >= 0) out.footnoteColumns = Math.min(value, MAX_FOOTNOTE_COLUMNS)
+				}
+
 				break
 		}
 	}

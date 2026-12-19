@@ -3,12 +3,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { renderHook } from "@testing-library/react"
 import type { ByteSink } from "@filen/office/core/opc"
+import { slideRef } from "@filen/office/core/presentation"
 import type { ZipDelivery } from "@/features/drive/lib/downloadAsZip"
 
 // The page side of a deck's exports: what the export toast tells the user when an export ends early (nothing for a
 // cancel, the password message for a protected deck the job cannot make, the generic one otherwise, the loading toast
 // gone either way), the Blob sink keeping every byte in order across its part flushes, and the images-to-zip flow
-// (a cancelled save picker is no error, a failed job ends its delivery and says so, a saved one closes the toast).
+// (a cancelled save picker is no error, a failed job ends its delivery and says so, a saved one closes the toast); the
+// video and RTF exports (what they ask the jobs worker for, what they download, a browser without an encoder).
 
 const mocks = vi.hoisted(() => ({
 	toast: Object.assign(vi.fn(), { loading: vi.fn(), dismiss: vi.fn(), error: vi.fn(), warning: vi.fn(), success: vi.fn() }),
@@ -31,6 +33,8 @@ vi.mock("@/features/presentation/lib/presentationJobs", async importOriginal => 
 
 const { exportToast } = await import("@/features/presentation/hooks/usePresentationPdfExport")
 const { usePresentationImageExport } = await import("@/features/presentation/hooks/usePresentationImageExport")
+const { usePresentationVideoExport } = await import("@/features/presentation/hooks/usePresentationVideoExport")
+const { usePresentationRtfExport } = await import("@/features/presentation/hooks/usePresentationRtfExport")
 const { blobSink, PresentationJobRefused } = await import("@/features/presentation/lib/presentationJobs")
 const { i18n } = await import("@/lib/i18n")
 
@@ -197,5 +201,113 @@ describe("exporting every slide as images", () => {
 		expect(zip.fail).not.toHaveBeenCalled()
 		expect(mocks.toast.dismiss).toHaveBeenCalledWith(loadingId())
 		expect(mocks.toast.error).not.toHaveBeenCalled()
+	})
+})
+
+describe("exporting as video and as a document", () => {
+	function target(session: unknown = {}): { session: never; fileName: string; encrypted: boolean } {
+		return { session: session as never, fileName: "Deck.pptx", encrypted: false }
+	}
+
+	it("asks for the video and downloads it under the deck's name", async () => {
+		mocks.downloadBlob.mockReset()
+		mocks.runPresentationJob.mockImplementation(async (_kind, _request, _session, sink) => {
+			await sink.write(Uint8Array.of(1, 2, 3))
+			await sink.close()
+
+			return { kind: "done", bytes: 3, contentType: "video/mp4" }
+		})
+
+		const start = renderHook(() => usePresentationVideoExport(target())).result.current
+
+		start?.({ format: "mp4", heightPx: 720, slideSeconds: 5 })
+		await settle()
+
+		expect(mocks.runPresentationJob).toHaveBeenCalledWith(
+			"video",
+			{ format: "mp4", heightPx: 720, defaultSlideMs: 5000 },
+			expect.anything(),
+			expect.anything(),
+			expect.anything()
+		)
+
+		const [name, blob] = mocks.downloadBlob.mock.calls[0] as [string, Blob]
+
+		expect(name).toBe("Deck.mp4")
+		expect(blob.size).toBe(3)
+		expect(mocks.toast.error).not.toHaveBeenCalled()
+	})
+
+	it("says the browser cannot make a video it has no encoder for", async () => {
+		mocks.runPresentationJob.mockRejectedValue(new PresentationJobRefused({ kind: "refused", reason: "unsupported" }))
+
+		renderHook(() => usePresentationVideoExport(target())).result.current?.({ format: "mp4", heightPx: 720, slideSeconds: 5 })
+		await settle()
+
+		expect(mocks.toast.error).toHaveBeenCalledExactlyOnceWith(i18n.t("preview:previewPptxExportUnsupported"))
+	})
+
+	it("says the slideshow is too long for a video", async () => {
+		mocks.runPresentationJob.mockRejectedValue(new PresentationJobRefused({ kind: "refused", reason: "tooLarge" }))
+
+		renderHook(() => usePresentationVideoExport(target())).result.current?.({ format: "gif", heightPx: 480, slideSeconds: 5 })
+		await settle()
+
+		expect(mocks.toast.error).toHaveBeenCalledExactlyOnceWith(i18n.t("preview:previewPptxExportVideoTooLong"))
+	})
+
+	it("writes the outline from the Outline view's text, without a jobs worker", async () => {
+		mocks.downloadBlob.mockReset()
+
+		const body = (text: string) => ({ paragraphs: [{ pPr: {}, runs: [{ kind: "r", text, rPr: {} }] }] })
+		const session = {
+			outlineText: () => Promise.resolve([{ index: 0, ref: 1, revision: 1, title: { id: 2, body: body("Agenda"), locked: false } }])
+		}
+
+		renderHook(() => usePresentationRtfExport(target(session))).result.current?.({ kind: "outline", leaveOut: new Set() })
+		await settle()
+
+		const [name, blob] = mocks.downloadBlob.mock.calls[0] as [string, Blob]
+
+		expect(name).toBe("Deck.rtf")
+		expect(await blob.text()).toContain("Agenda")
+		expect(mocks.runPresentationJob).not.toHaveBeenCalled()
+	})
+
+	it("leaves the slides it is told to skip out of the outline", async () => {
+		mocks.downloadBlob.mockReset()
+
+		const body = (text: string) => ({ paragraphs: [{ pPr: {}, runs: [{ kind: "r", text, rPr: {} }] }] })
+		const slide = (index: number, ref: number, text: string) => ({
+			index,
+			ref,
+			revision: 1,
+			title: { id: 10 + index, body: body(text), locked: false }
+		})
+		const session = { outlineText: () => Promise.resolve([slide(0, 1, "Shown"), slide(1, 2, "Hidden"), slide(2, 3, "Last")]) }
+
+		renderHook(() => usePresentationRtfExport(target(session))).result.current?.({ kind: "outline", leaveOut: new Set([slideRef(2)]) })
+		await settle()
+
+		const text = await (mocks.downloadBlob.mock.calls[0] as [string, Blob])[1].text()
+
+		expect(text).toContain("Shown")
+		expect(text).toContain("Last")
+		expect(text).not.toContain("Hidden")
+	})
+
+	it("asks the jobs worker for handouts", async () => {
+		mocks.runPresentationJob.mockResolvedValue({ kind: "done", bytes: 0, contentType: "application/rtf" })
+
+		renderHook(() => usePresentationRtfExport(target())).result.current?.({ kind: "handouts", includeHidden: true })
+		await settle()
+
+		expect(mocks.runPresentationJob).toHaveBeenCalledWith(
+			"handouts",
+			{ includeHidden: true },
+			expect.anything(),
+			expect.anything(),
+			expect.anything()
+		)
 	})
 })

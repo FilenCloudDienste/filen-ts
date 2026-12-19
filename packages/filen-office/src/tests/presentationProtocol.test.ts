@@ -224,6 +224,7 @@ function echoHandlers(): { readonly [M in PresentationMethod]: MethodHandler<M> 
 			}),
 		outline: (_context, slide) =>
 			Promise.resolve({ slide, revision: 4, shapes: [{ id: 2, name: "Title 1", hidden: false, role: "placeholder" }] }),
+		accessibility: () => Promise.resolve({ issues: [{ kind: "missingTitle", slide: slideRef(10), index: 0 }], capped: false }),
 		notesPage: (_context, slide) =>
 			Promise.resolve({
 				page: { render: fixtureSlideRender(deck, deck.slides.indexOf(slide)), kinds: ["art"] },
@@ -232,6 +233,8 @@ function echoHandlers(): { readonly [M in PresentationMethod]: MethodHandler<M> 
 				slideBox: { x: 120, y: 72, width: 480, height: 270 },
 				slideAfter: 1
 			}),
+		handoutMaster: (_context, pageNumber) =>
+			Promise.resolve({ page: { render: fixtureSlideRender(deck, pageNumber - 1), kinds: ["number"] }, width: 720, height: 960 }),
 		embeddedObjects: () => Promise.resolve([{ part: "ppt/embeddings/oleObject1.bin", name: "Budget.xlsx", executable: false }]),
 		embeddedFile: (_context, part) =>
 			Promise.resolve(
@@ -266,6 +269,9 @@ describe("the presentation protocol", () => {
 				show: fixtureDeck().show,
 				// The deck sets no grid: PowerPoint's default, 1/12 inch with snapping on.
 				grid: { cx: 76_200, cy: 76_200, snap: true },
+				// No drawing guides, hidden.
+				guides: [],
+				showGuides: false,
 				protection: { writeProtected: false, encrypted: false },
 				gate: [],
 				editable: true,
@@ -468,6 +474,10 @@ describe("the presentation protocol", () => {
 			revision: 4,
 			shapes: [{ id: 2, name: "Title 1", hidden: false, role: "placeholder" }]
 		})
+		expect(await session.call("accessibility").answer).toEqual({
+			issues: [{ kind: "missingTitle", slide: slideRef(10), index: 0 }],
+			capped: false
+		})
 
 		const notes = await session.call("notesPage", slideRef(10)).answer
 
@@ -477,6 +487,11 @@ describe("the presentation protocol", () => {
 			height: 960,
 			slideBox: { x: 120, y: 72, width: 480, height: 270 },
 			slideAfter: 1
+		})
+		expect(await session.call("handoutMaster", 1).answer).toEqual({
+			page: { render: fixtureSlideRender(deck, 0), kinds: ["number"] },
+			width: 720,
+			height: 960
 		})
 
 		const called = new Set(channel.toWorker.flatMap(message => (message.t === "call" ? [message.method] : [])))
@@ -564,7 +579,9 @@ describe("the presentation protocol", () => {
 			freshParts: () => session.call("freshParts", "pptx", ports()).answer,
 			review: () => session.call("review", slideRef(10)).answer,
 			outline: () => session.call("outline", slideRef(10)).answer,
+			accessibility: () => session.call("accessibility").answer,
 			notesPage: () => session.call("notesPage", slideRef(10)).answer,
+			handoutMaster: () => session.call("handoutMaster", 1).answer,
 			embeddedObjects: () => session.call("embeddedObjects").answer,
 			embeddedFile: () => session.call("embeddedFile", "ppt/embeddings/oleObject1.bin").answer
 		}
@@ -597,6 +614,7 @@ describe("the presentation protocol", () => {
 			"clipParts",
 			"clipSlides",
 			"outline",
+			"accessibility",
 			"embeddedObjects",
 			"embeddedFile"
 		])

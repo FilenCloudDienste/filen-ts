@@ -1,7 +1,9 @@
 import { type Bytes, utf16 } from "./bytes"
 import { type DocChar, type DocPara, type DocRow, applyChar, applyPara, applyTable, defaultChar, defaultPara, defaultRow } from "./props"
+import { decode8, translateGrpprl } from "./word6"
 
-// [MS-DOC] §2.9.271 STSH: LPStshi (§2.9.136) then rglpstd (LPStd §2.9.138 → STD §2.9.258).
+// [MS-DOC] §2.9.271 STSH: LPStshi (§2.9.136) then rglpstd (LPStd §2.9.138 → STD §2.9.258). Word 6/95 STSHs have a
+// shorter STSHI (one default font), an 8-byte STD base, 8-bit names and Word 6 sprms.
 
 export const ISTD_NIL = 0x0fff
 // stk (§2.9.260 StdfBase).
@@ -55,13 +57,13 @@ function lpUpx(table: Bytes, at: number, end: number): readonly [Uint8Array | un
 	return [table.data.subarray(at + 2, at + 2 + cb), at + 2 + cb + (cb & 1)]
 }
 
-function readStd(table: Bytes, istd: number, at: number, end: number, cbStdBase: number): DocStyle | undefined {
-	if (at + 10 > end) return undefined
+function readStd(table: Bytes, istd: number, at: number, end: number, cbStdBase: number, word6: number | undefined): DocStyle | undefined {
+	if (at + (word6 === undefined ? 10 : 8) > end) return undefined
 
 	const w0 = table.u16(at)
 	const w1 = table.u16(at + 2)
 	const w2 = table.u16(at + 4)
-	const grfstd = table.u16(at + 8)
+	const grfstd = cbStdBase >= 10 ? table.u16(at + 8) : 0
 	const post2000 = cbStdBase >= 18 && at + 18 <= end
 	const w5 = post2000 ? table.u16(at + 10) : 0
 	const w8 = post2000 ? table.u16(at + 16) : 0
@@ -70,8 +72,18 @@ function readStd(table: Bytes, istd: number, at: number, end: number, cbStdBase:
 	let cursor = at + cbStdBase
 	let name = ""
 
-	// xstzName: Xst (cch, chars) + chTerm.
-	if (cursor + 2 <= end) {
+	// Word 6: cch, 8-bit chars and a terminator.
+	if (word6 !== undefined) {
+		const cch = cursor < end ? table.u8(cursor) : 0
+
+		if (cursor + 1 + cch <= end) {
+			name = decode8(table.data, cursor + 1, cursor + 1 + cch, word6)
+			cursor += 1 + cch + 1
+		} else {
+			cursor = end
+		}
+	} else if (cursor + 2 <= end) {
+		// xstzName: Xst (cch, chars) + chTerm.
 		const cch = table.u16(cursor)
 
 		if (cursor + 2 + 2 * cch <= end) {
@@ -99,14 +111,16 @@ function readStd(table: Bytes, istd: number, at: number, end: number, cbStdBase:
 
 	// StkParaGRLPUPX: papx (istd + grpprl), chpx; StkCharGRLPUPX: chpx; StkTableGRLPUPX: tapx, papx, chpx;
 	// StkListGRLPUPX: papx.
+	const grpprl = (bytes: Uint8Array | undefined): Uint8Array | undefined =>
+		bytes === undefined || word6 === undefined ? bytes : translateGrpprl(bytes, 0, bytes.length)
 	const papxGrpprl = (bytes: Uint8Array | undefined): Uint8Array | undefined =>
-		bytes !== undefined && bytes.length >= 2 ? bytes.subarray(2) : undefined
+		bytes !== undefined && bytes.length >= 2 ? grpprl(bytes.subarray(2)) : undefined
 
 	if (stk === STK_PARAGRAPH) {
 		papx = papxGrpprl(upx[0])
-		chpx = upx[1]
+		chpx = grpprl(upx[1])
 	} else if (stk === STK_CHARACTER) {
-		chpx = upx[0]
+		chpx = grpprl(upx[0])
 	} else if (stk === STK_TABLE) {
 		tapx = upx[0]
 		papx = papxGrpprl(upx[1])
@@ -136,7 +150,8 @@ function readStd(table: Bytes, istd: number, at: number, end: number, cbStdBase:
 	}
 }
 
-export function readStyles(table: Bytes, fc: number, lcb: number): DocStyleSheet {
+// `word6`: the code page of a Word 6/95 file's names.
+export function readStyles(table: Bytes, fc: number, lcb: number, word6?: number): DocStyleSheet {
 	const empty: DocStyleSheet = { styles: [], fonts: { ascii: 0, eastAsia: 0, other: 0, bi: 0 } }
 
 	if (lcb < 2 || !table.has(fc, lcb)) return empty
@@ -145,14 +160,15 @@ export function readStyles(table: Bytes, fc: number, lcb: number): DocStyleSheet
 	const cbStshi = table.u16(fc)
 	const stshi = fc + 2
 
-	if (cbStshi < 18 || stshi + cbStshi > end) return empty
+	if (cbStshi < (word6 === undefined ? 18 : 14) || stshi + cbStshi > end) return empty
 
 	const cstd = Math.min(MAX_STYLES, table.u16(stshi))
 	const cbStdBase = table.u16(stshi + 2)
+	const ascii = table.u16(stshi + 12)
 	const fonts = {
-		ascii: table.u16(stshi + 12),
-		eastAsia: table.u16(stshi + 14),
-		other: table.u16(stshi + 16),
+		ascii,
+		eastAsia: cbStshi >= 18 ? table.u16(stshi + 14) : ascii,
+		other: cbStshi >= 18 ? table.u16(stshi + 16) : ascii,
 		bi: cbStshi >= 20 ? table.u16(stshi + 18) : 0
 	}
 	const styles: (DocStyle | undefined)[] = []
@@ -162,7 +178,7 @@ export function readStyles(table: Bytes, fc: number, lcb: number): DocStyleSheet
 		const cbStd = table.u16(at)
 		const stdEnd = Math.min(end, at + 2 + cbStd)
 
-		styles.push(cbStd === 0 ? undefined : readStd(table, istd, at + 2, stdEnd, cbStdBase))
+		styles.push(cbStd === 0 ? undefined : readStd(table, istd, at + 2, stdEnd, cbStdBase, word6))
 		at = at + 2 + cbStd + (cbStd & 1)
 	}
 

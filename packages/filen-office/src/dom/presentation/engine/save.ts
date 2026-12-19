@@ -30,7 +30,7 @@ import {
 	type SavedPackage
 } from "../save"
 import { sessionEdits } from "./edit"
-import { bindOdpParts, odpParts } from "./open/odp"
+import { bindOdpParts, isFlatOdpDeck, odpParts } from "./open/odp"
 import { pptxDecrypted, pptxParts } from "./open/pptx"
 import { holdChosen, holdOdpSeal, pptxSealer, setDeckPassword } from "./password"
 
@@ -426,7 +426,7 @@ export const SAVE_DEPENDENCIES: SaveDependencies = {
 			source: pptxSaveSource,
 			seal: holdPptxSeal
 		},
-		odp: { writer: odpSpliceWriter, source: odpSaveSource, seal: holdOdpSeal }
+		odp: { writer: odpSpliceWriter, source: odpSaveSource, seal: holdOdpSeal, wraps: isFlatOdpDeck }
 	},
 	rebasers: { pptx: rebasePptx, odp: rebaseOdp }
 }

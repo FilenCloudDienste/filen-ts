@@ -11,6 +11,7 @@ import {
 	ChartColumnIcon,
 	ClipboardPasteIcon,
 	CodeIcon,
+	Columns2Icon,
 	CopyXIcon,
 	CombineIcon,
 	CopyIcon,
@@ -51,12 +52,16 @@ import {
 	SquareMinusIcon,
 	SquarePenIcon,
 	SquarePlusIcon,
+	SpellCheckIcon,
 	StickyNoteIcon,
 	StrikethroughIcon,
 	Table2Icon,
 	TagPlusIcon,
 	TagsIcon,
 	ZapIcon,
+	Grid3x3Icon,
+	HashIcon,
+	PanelTopIcon,
 	ListPlusIcon,
 	TableColumnsSplitIcon,
 	TableIcon,
@@ -64,6 +69,7 @@ import {
 	TypeIcon,
 	TextCursorInputIcon,
 	SmileIcon,
+	SquareCheckIcon,
 	ChartSplineIcon,
 	UnderlineIcon,
 	Undo2Icon,
@@ -137,6 +143,7 @@ import { clearFilters, openCustomSort, quickSort, reapplyFilters, toggleFilter }
 import { clearTarget } from "@/features/spreadsheet/data/sortFilter.logic"
 import { SortFilterMenu } from "@/features/spreadsheet/data/sortFilterMenu"
 import { ConditionalFormattingMenu } from "@/features/spreadsheet/data/cfMenu"
+import { CellStylesMenu } from "@/features/spreadsheet/toolbar/cellStyles"
 import { FormatCellsDialog } from "@/features/spreadsheet/dialogs/formatCells"
 import { lookOf } from "@/features/spreadsheet/dialogs/formatCells.logic"
 import { useGridFields, type GridFields } from "@/features/spreadsheet/hooks/useGridFields"
@@ -148,6 +155,8 @@ import { requestImage } from "@/features/spreadsheet/objects/insertRequests"
 import { requestIcons, requestShape } from "@/features/spreadsheet/objects/shapeRequests"
 import { requestSlicerInsert } from "@/features/spreadsheet/slicers/slicerRequests"
 import { SheetShapesMenu } from "@/features/spreadsheet/objects/sheetShapesMenu"
+import { requestFormControl } from "@/features/spreadsheet/objects/formControlRequests"
+import { FORM_CONTROL_KEYS, INSERTABLE_FORM_CONTROLS } from "@/features/spreadsheet/objects/formControls.logic"
 import { requestSparklines } from "@/features/spreadsheet/sparklines/sparklineRequests"
 import { SPARKLINE_KINDS } from "@/features/spreadsheet/sparklines/sparklines.logic"
 import { WORDART_ENTRIES, objectsEditable } from "@/features/spreadsheet/objects/objects.logic"
@@ -181,6 +190,7 @@ import { sheetActionId, type SheetActionShortcut } from "@/features/spreadsheet/
 import { singleOrCountKey, type PreviewKey } from "@/lib/i18n"
 import { useBindings } from "@/lib/keymap/registry"
 import { useLatestRef } from "@/lib/useLatestRef"
+import { setFormulaBarShown, useFormulaBarShown } from "@/features/spreadsheet/components/formulaBarShown"
 
 // The alignment shortcuts' alignments.
 const ALIGN_KEYS = { alignLeft: "left", alignCenter: "center", alignRight: "right" } as const
@@ -325,6 +335,8 @@ export interface SheetRibbonActions {
 	freeze: (target: FreezeTarget) => void
 	// The first row and column the grid shows, which Freeze Panes freezes from.
 	freezeOrigin: () => FreezeCell
+	// The window split at the active cell, or the split removed (View ▸ Split).
+	split: () => void
 	commands: SheetRibbonCommands
 }
 
@@ -344,7 +356,8 @@ export interface SheetToolbarProps {
 	file?: ReactNode
 	// Badges at the tab row's end (the password one).
 	status?: ReactNode
-	// An OpenDocument workbook: it calculates automatically or not, with no mode holding back data tables alone.
+	// An OpenDocument workbook: it calculates automatically or not, with no mode holding back data tables alone, and
+	// keeps no named cell styles.
 	ods?: boolean
 }
 
@@ -504,7 +517,7 @@ function tabsOf(
 }
 
 // What the ribbon reads of the grid: an entry's keystrokes and the active cell's text change none of it.
-const TOOLBAR_FIELDS = ["sheet", "sheets", "selection", "state", "layout", "showFormulas"] as const
+const TOOLBAR_FIELDS = ["sheet", "sheets", "selection", "state", "layout", "showFormulas", "zoom"] as const
 
 // The Format Painter's button, on the painter's own state: the ribbon is not rendered again when it changes.
 function SheetPainterButton({ painter, disabled }: { painter: SheetFormatPainter; disabled: boolean }) {
@@ -539,8 +552,6 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 	const choices = useFormatChoices(model, formats)
 	const [line, setLine] = useState<BorderLine>({ style: "thin", color: null, rgb: undefined })
 	const [selected, setSelected] = useState("home")
-	// The app's zoom over the sheet's own (null: the sheet's), as the grid draws it.
-	const [zoom, setZoom] = useState<number | null>(null)
 	const dialogOpen = useFormatCellsOpen(model)
 	const setDialogOpen = (open: boolean): void => {
 		setFormatCellsOpen(model, open)
@@ -557,6 +568,7 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 	const active = cell?.format
 	// A chartsheet, dialog sheet or macro sheet takes no cell command (the session refuses them): only undo and redo.
 	const noCells = disabled || !cellsEditable(grid)
+	const formulaBarShown = useFormulaBarShown(state => state.shown)
 	const off = noCells || active === undefined
 	const automatic = t("previewOfficeColorAutomatic")
 	const noFill = t("previewSpreadsheetColorNone")
@@ -564,7 +576,8 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 	const tabs = tabsOf(key => t(key), formats, commands.object, viewOnly === true, commands.pageLayout !== undefined)
 	const tab = tabs.some(entry => entry.id === selected) ? selected : "home"
 	const range = grid.selection.ranges[grid.selection.ranges.length - 1]
-	const percent = zoom ?? (grid.layout === null ? 100 : Math.round(model.scale(grid.layout) * 100))
+	// The zoom drawn: the app's (the ribbon's, a key's or a gesture's) over the sheet's own.
+	const percent = grid.layout === null ? (grid.zoom ?? 100) : Math.round(model.scale(grid.layout) * 100)
 	// A command's keys as the user has them bound; none when it has no keys.
 	const keys = (shortcut: SheetActionShortcut): ReactNode => {
 		const id = sheetActionId(shortcut)
@@ -638,7 +651,6 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 
 	function zoomTo(next: number | null): void {
 		model.setZoom(next)
-		setZoom(next)
 	}
 
 	function oneRange(done: boolean): void {
@@ -1142,11 +1154,17 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 					id: "styles",
 					label: t("previewSheetRibbonStyles"),
 					icon: HighlighterIcon,
-					width: 190 + BUTTON,
+					width: 190 + BUTTON + (ods === true ? 0 : 120),
 					priority: 1,
 					content: (
 						<>
 							<ConditionalFormattingMenu run={commands.conditionalFormat} />
+							{ods === true ? null : (
+								<CellStylesMenu
+									model={model}
+									disabled={noCells}
+								/>
+							)}
 							<RibbonButton
 								label={t("previewSheetFormatAsTable")}
 								shortcut={keys("formatAsTable")}
@@ -1574,6 +1592,28 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 								}}
 							/>
 						</>
+					)
+				},
+				{
+					id: "formControls",
+					label: t("previewSheetFormControlsGroup"),
+					icon: SquareCheckIcon,
+					width: 90,
+					priority: 2,
+					single: true,
+					content: (
+						<CommandMenu
+							label={t("previewSheetFormControlsMenu")}
+							icon={<SquareCheckIcon />}
+							text={t("previewSheetFormControlsMenu")}
+							disabled={noCells || !objectsEditable(grid.layout)}
+							entries={INSERTABLE_FORM_CONTROLS.map(kind => ({
+								label: t(FORM_CONTROL_KEYS[kind]),
+								run: () => {
+									requestFormControl(model, kind)
+								}
+							}))}
+						/>
 					)
 				},
 				{
@@ -2065,7 +2105,7 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 				id: "dataTools",
 				label: t("previewSheetRibbonDataTools"),
 				icon: ListChecksIcon,
-				width: (formats ? 140 + BUTTON : 0) + 3 * BUTTON,
+				width: (formats ? 140 + MENU : 0) + 3 * BUTTON,
 				priority: 3,
 				content: (
 					<>
@@ -2099,13 +2139,29 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 							/>
 						) : null}
 						{formats ? (
-							<RibbonButton
-								label={t("previewSheetDataValidation")}
-								shortcut={keys("dataValidation")}
+							<CommandMenu
+								label={t("previewSheetDataValidationTitle")}
 								icon={<ListChecksIcon />}
-								text={t("previewSheetDataValidation")}
-								disabled={commands.dataValidation === undefined}
-								onClick={commands.dataValidation ?? (() => undefined)}
+								text={t("previewSheetDataValidationTitle")}
+								disabled={commands.dataValidation === undefined && commands.validationCircles === undefined}
+								entries={[
+									{
+										label: t("previewSheetDataValidation"),
+										shortcut: keys("dataValidation"),
+										disabled: commands.dataValidation === undefined,
+										run: commands.dataValidation ?? (() => undefined)
+									},
+									{
+										label: t("previewSheetCircleInvalidData"),
+										disabled: commands.validationCircles === undefined,
+										run: commands.validationCircles?.circle ?? (() => undefined)
+									},
+									{
+										label: t("previewSheetClearValidationCircles"),
+										disabled: commands.validationCircles?.clear === undefined,
+										run: commands.validationCircles?.clear ?? (() => undefined)
+									}
+								]}
 							/>
 						) : null}
 					</>
@@ -2177,6 +2233,24 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 			const note = commands.note
 
 			groups.push(
+				{
+					id: "proofing",
+					label: t("previewSheetRibbonProofing"),
+					icon: SpellCheckIcon,
+					width: 100,
+					priority: 4,
+					single: true,
+					content: (
+						<RibbonButton
+							label={t("previewSheetSpelling")}
+							shortcut={keys("spelling")}
+							icon={<SpellCheckIcon />}
+							text={t("previewSheetSpelling")}
+							disabled={commands.spelling === undefined}
+							onClick={commands.spelling ?? (() => undefined)}
+						/>
+					)
+				},
 				{
 					id: "comments",
 					label: t("previewOfficeRibbonComments"),
@@ -2267,16 +2341,24 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 					id: "window",
 					label: t("previewSheetRibbonWindow"),
 					icon: SnowflakeIcon,
-					width: MENU,
+					width: MENU + BUTTON,
 					priority: 4,
-					single: true,
 					content: (
-						<FreezeMenu
-							grid={grid}
-							disabled={noCells}
-							onFreeze={actions.freeze}
-							origin={actions.freezeOrigin}
-						/>
+						<>
+							<FreezeMenu
+								grid={grid}
+								disabled={noCells}
+								onFreeze={actions.freeze}
+								origin={actions.freezeOrigin}
+							/>
+							<RibbonButton
+								label={t("previewSheetSplit")}
+								icon={<Columns2Icon />}
+								pressed={(grid.layout?.split ?? null) !== null}
+								disabled={noCells}
+								onClick={actions.split}
+							/>
+						</>
 					)
 				})
 			}
@@ -2305,25 +2387,63 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 
 			groups.push(zoomGroup)
 
-			if (formats) {
+			{
+				// Gridlines and headings are the sheet's (a workbook's view, a text file's session); the formula bar the app's.
+				const gridLines = grid.layout?.gridLines ?? true
+				const headings = grid.layout?.headings ?? true
+				const showDisabled = formats && noCells
+				const show = (patch: { readonly gridLines?: boolean; readonly headings?: boolean }): void => {
+					void model.intent()
+					void model.command({ type: "view.show", sheet: grid.sheet, ...patch })
+				}
+
 				groups.push({
 					id: "show",
 					label: t("previewOfficeRibbonShow"),
-					icon: CodeIcon,
-					width: 130,
+					icon: Grid3x3Icon,
+					width: (formats ? 130 : 0) + 3 * BUTTON,
 					priority: 2,
-					single: true,
 					content: (
-						<RibbonButton
-							label={t("previewSheetRibbonShowFormulas")}
-							icon={<CodeIcon />}
-							text={t("previewSheetRibbonShowFormulas")}
-							pressed={grid.showFormulas}
-							shortcut={keys("showFormulas")}
-							onClick={() => {
-								model.setShowFormulas(!grid.showFormulas)
-							}}
-						/>
+						<>
+							{formats ? (
+								<RibbonButton
+									label={t("previewSheetRibbonShowFormulas")}
+									icon={<CodeIcon />}
+									text={t("previewSheetRibbonShowFormulas")}
+									pressed={grid.showFormulas}
+									shortcut={keys("showFormulas")}
+									onClick={() => {
+										model.setShowFormulas(!grid.showFormulas)
+									}}
+								/>
+							) : null}
+							<RibbonButton
+								label={t("previewSheetRibbonShowGridlines")}
+								icon={<Grid3x3Icon />}
+								pressed={gridLines}
+								disabled={showDisabled}
+								onClick={() => {
+									show({ gridLines: !gridLines })
+								}}
+							/>
+							<RibbonButton
+								label={t("previewSheetRibbonShowHeadings")}
+								icon={<HashIcon />}
+								pressed={headings}
+								disabled={showDisabled}
+								onClick={() => {
+									show({ headings: !headings })
+								}}
+							/>
+							<RibbonButton
+								label={t("previewSheetRibbonShowFormulaBar")}
+								icon={<PanelTopIcon />}
+								pressed={formulaBarShown}
+								onClick={() => {
+									setFormulaBarShown(!formulaBarShown)
+								}}
+							/>
+						</>
 					)
 				})
 			}

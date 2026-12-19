@@ -1,10 +1,12 @@
-import { CellFlag, type SheetCell, type SheetId, type SheetLocale } from "../protocol"
+import { CellFlag, type SheetCell, type SheetId, type SheetLocale, type SheetRange } from "../protocol"
 import { localizedInput, localizeFormula } from "../input/locale"
 import { defineSheetFeature, type SheetReadContext } from "../registry"
 import { typedSerial, type XlsxDocument } from "../../xlsx/edit/document"
 import { entryYear, readEntry } from "../../xlsx/edit/cells"
 import { setValidation } from "../../xlsx/edit/dv"
-import { DocumentFormulaHost, loadEngine, loadSpills } from "../cf/host"
+import { DocumentFormulaHost, loadEngine, loadSpills, slotValue } from "../cf/host"
+import type { SheetStore } from "../../xlsx/model/store"
+import { sliceClock } from "../../slicing"
 import { SectionCache } from "../cf/sections"
 import { formulaSheets } from "../cf/formula/evaluate"
 import { FormulaError, textNumber, type Scalar } from "../cf/formula/values"
@@ -39,6 +41,31 @@ export interface SheetValidationAlert {
 	readonly message: string | null
 }
 
+// Where a scan another call stopped goes on (ask again with it): the session version and sheet it was read at, the
+// rule and range it was in, the first cell there not judged yet, and the cells found before it. A version since
+// changed starts the scan over.
+export interface SheetInvalidResume {
+	readonly sheet: SheetId
+	readonly version: number
+	readonly rule: number
+	readonly range: number
+	readonly row: number
+	readonly col: number
+	readonly cells: Uint32Array
+}
+
+// The cells whose value breaks their validation, as (row, col) pairs; `more`: the scan stopped at
+// SHEET_INVALID_LIMIT; `resume`: it stopped for another call queued behind it, `cells` being what it had read by
+// then (ask again with it).
+export interface SheetInvalidCells {
+	readonly cells: Uint32Array
+	readonly more: boolean
+	readonly resume: SheetInvalidResume | null
+}
+
+// The cells one scan marks at most (Calc's Mark Invalid Data stops at as many).
+export const SHEET_INVALID_LIMIT = 1_000
+
 // The cells that offer a list or show an input message: `ranges` as quads (startRow, startCol, endRow, endCol), each
 // with the index of its entry in `rules`.
 export interface SheetValidationLayout {
@@ -60,6 +87,13 @@ declare module "../protocol" {
 		"validation.check": { request: SheetCell & { readonly input: string }; result: SheetValidationAlert | null }
 		// The validation of a cell, for the dialog that edits it; null when it has none.
 		"validation.rule": { request: SheetCell; result: SheetValidationRule | null }
+		// The cells of the sheet whose value breaks their validation (Excel's Circle Invalid Data, Calc's Mark Invalid
+		// Data), whatever its error alert: a value a rule cannot judge here is not marked; a blank cell is, where the
+		// rule does not ignore blanks.
+		"validation.invalid": {
+			request: { readonly sheet: SheetId; readonly resume?: SheetInvalidResume }
+			result: SheetInvalidCells
+		}
 	}
 
 	interface SheetCommandMap {
@@ -224,6 +258,156 @@ function entryValue(
 	}
 }
 
+// Rows of a range whose stored cells an invalid-data walk reads at once.
+const INVALID_BAND_ROWS = 64
+
+// Whether a range of a rule before `index` holds `inner` whole.
+function heldBefore(rules: readonly DvRule[], index: number, inner: SheetRange): boolean {
+	for (let i = 0; i < index; i++)
+		for (const outer of rules[i]?.ranges ?? [])
+			if (
+				outer.startRow <= inner.startRow &&
+				outer.endRow >= inner.endRow &&
+				outer.startCol <= inner.startCol &&
+				outer.endCol >= inner.endCol
+			)
+				return true
+
+	return false
+}
+
+// Every rule's ranges walked for the values that break it, a cell judged by the rule validationAt gives it: stored
+// cells only where blanks are ignored, every cell (blanks marked) where they are not, so a walk takes at most the
+// range's stored cells and SHEET_INVALID_LIMIT blanks. Formula results are judged as they stand; one pending is not.
+// Cells are walked in row-major order within a range, so a stopped walk goes on from the first cell it had not judged.
+async function invalidCells(
+	context: SheetReadContext<XlsxDocument>,
+	sheet: SheetId,
+	from: SheetInvalidResume | undefined
+): Promise<SheetInvalidCells> {
+	const document = context.doc
+
+	if (!document.sheets().some(summary => summary.id === sheet && summary.kind === "worksheet"))
+		return { cells: new Uint32Array(0), more: false, resume: null }
+
+	const model = await document.ready(sheet, context.slicing, context.signal)
+	const rules = validations(context, sheet)
+	const store = model.store as SheetStore
+	const host = stateOf(document).host
+	const yielding = context.yielding
+	const slicing = context.slicing ?? yielding?.slicing
+	// A walk read at another version or sheet starts over.
+	const resumed = from !== undefined && from.sheet === sheet && from.version === context.version ? from : undefined
+	const found: number[] = resumed === undefined ? [] : Array.from(resumed.cells)
+	let more = false
+	// The first cell not judged when another call stopped the walk.
+	const stop: { at: { rule: number; range: number; row: number; col: number } | null } = { at: null }
+
+	for (const rule of rules)
+		if (rule.type !== "none")
+			for (const formula of [rule.formula1, rule.formula2]) if (formula !== null) await readNamedSheets(context, sheet, formula)
+
+	// Started once the sheets are read: a resumed walk judges a whole slice before it can stop again.
+	const clock = slicing === undefined ? undefined : sliceClock(slicing)
+	// A turn given once the slice is up (`clock.due`, looked at first: no promise per cell); whether to stop, looked
+	// at after it (nothing else runs between two): aborted, or another call waits behind this one, which then runs
+	// first, the walk to go on from (row, col) of the rule's range.
+	const pause = async (rule: number, range: number, row: number, col: number): Promise<boolean> => {
+		await clock?.pause()
+
+		if (context.signal?.aborted === true) return true
+		if (yielding?.waiting() !== true) return false
+
+		stop.at = { rule, range, row, col }
+
+		return true
+	}
+	// One band's stored cells: row, column, slot.
+	const slots: number[] = []
+	// False once the limit is reached.
+	const judge = (rule: DvRule, row: number, col: number, slot: number): boolean => {
+		if (validationAt(rules, row, col) !== rule) return true
+
+		let invalid: boolean
+
+		if (slot < 0) invalid = !rule.allowBlank
+		else {
+			const value = slotValue(document, model, row, col, slot)
+
+			if (value === null) invalid = store.formula(slot) < 0 && !rule.allowBlank
+			else invalid = meetsValidation(rule, { sheet, row, col }, value, host) === false
+		}
+
+		if (!invalid) return true
+		if (found.length >= SHEET_INVALID_LIMIT * 2) {
+			more = true
+
+			return false
+		}
+
+		found.push(row, col)
+
+		return true
+	}
+
+	scan: for (let index = resumed?.rule ?? 0; index < rules.length; index++) {
+		const rule = rules[index]
+
+		if (rule === undefined || rule.type === "none") continue
+
+		for (let at = resumed !== undefined && index === resumed.rule ? resumed.range : 0; at < rule.ranges.length; at++) {
+			const range = rule.ranges[at]
+
+			// A range an earlier rule's range holds whole: none of its cells is this rule's.
+			if (range === undefined || heldBefore(rules, index, range)) continue
+
+			// The first cell to judge: where a resumed walk stopped, else the range's first.
+			const first = resumed !== undefined && index === resumed.rule && at === resumed.range
+			const firstRow = first ? resumed.row : range.startRow
+			const firstCol = first ? resumed.col : range.startCol
+
+			if (rule.allowBlank) {
+				// Stored cells read a band of rows at a time: what is held stays one band, and a walk the limit ends
+				// reads no further.
+				const last = Math.min(range.endRow, store.rowExtent - 1)
+
+				for (let top = firstRow; top <= last; top += INVALID_BAND_ROWS) {
+					slots.length = 0
+					store.forEachCell(
+						{ ...range, startRow: top, endRow: Math.min(last, top + INVALID_BAND_ROWS - 1) },
+						(row, col, slot) => {
+							slots.push(row, col, slot)
+						}
+					)
+
+					for (let i = 0; i < slots.length; i += 3) {
+						const row = slots[i] ?? 0
+						const col = slots[i + 1] ?? 0
+
+						if (row === firstRow && col < firstCol) continue
+						if (!judge(rule, row, col, slots[i + 2] ?? -1)) break scan
+						if (clock?.due === true && (await pause(index, at, row, col + 1))) break scan
+					}
+
+					if (clock?.due === true && (await pause(index, at, top + INVALID_BAND_ROWS, range.startCol))) break scan
+				}
+
+				continue
+			}
+
+			for (let row = firstRow; row <= range.endRow; row++)
+				for (let col = row === firstRow ? firstCol : range.startCol; col <= range.endCol; col++) {
+					if (!judge(rule, row, col, store.locate(row, col))) break scan
+					if (clock?.due === true && (await pause(index, at, row, col + 1))) break scan
+				}
+		}
+	}
+
+	const cells = Uint32Array.from(found)
+
+	return { cells, more, resume: stop.at === null ? null : { sheet, version: context.version, ...stop.at, cells } }
+}
+
 export const dataValidationFeature = defineSheetFeature<XlsxDocument>({
 	id: "dataValidation",
 	commands: {
@@ -300,6 +484,7 @@ export const dataValidationFeature = defineSheetFeature<XlsxDocument>({
 					: null
 			}
 		},
+		"validation.invalid": { run: (context, request) => invalidCells(context, request.sheet, request.resume) },
 		"validation.rule": {
 			run: (context, cell) => {
 				const rule = validationAt(validations(context, cell.sheet), cell.row, cell.col)

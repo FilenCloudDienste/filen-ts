@@ -4,16 +4,22 @@ import type { PdfAnnotationInfo, PdfPoint, PdfPresetStamp, PdfRect } from "@file
 import type { PdfCommandResult } from "@filen/office/core/pdfedit"
 import { isMupdfDocument, type PdfEditSessionModel } from "@filen/office/react/pdfedit"
 import {
+	calloutLeader,
 	canMove,
 	canResize,
 	INK_IDLE,
 	inkPointer,
 	markupPointer,
 	markupTool,
+	PdfAnchorHandle,
 	PdfPlacementIndicator,
 	PdfSelectionFrame,
 	PdfTextBoxEditor,
 	PdfToolDraftOverlay,
+	polyDraftPoints,
+	polyKey,
+	polyPointer,
+	polyTool,
 	quadsFromLines,
 	RECT_TOOL_IDLE,
 	rectStyle,
@@ -28,6 +34,7 @@ import {
 	stampSize,
 	TEXT_BOX_IDLE,
 	TOOL_CLICK_SLOP,
+	textBoxAnchor,
 	textBoxDraft,
 	textBoxDropped,
 	textBoxEdit,
@@ -39,6 +46,8 @@ import {
 	type MarkupState,
 	type PdfTextLine,
 	type PdfToolDraft,
+	type PolyCommit,
+	type PolyState,
 	type RectSize,
 	type RectToolState,
 	type SelectCommit,
@@ -58,8 +67,11 @@ import { downloadAttachmentTold } from "@/features/pdf/annotations/attachments"
 import {
 	annotationLabel,
 	ANNOTATION_TEXT_STYLE,
+	deviceMeasureUnit,
 	markupKindOf,
+	measureKindOf,
 	placementToolKey,
+	polyShapeOf,
 	PRESET_STAMP_SIZE,
 	readingOrder,
 	shapeKindOf,
@@ -258,6 +270,8 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 	const [ink, setInk] = useState<InkState>(INK_IDLE)
 	const [markup, setMarkup] = useState<MarkupState>(() => markupTool(markupKindOf(variant)))
 	const [shape, setShape] = useState<ShapeState>(() => shapeTool(shapeKindOf(variant)))
+	// The distance measurement's line.
+	const [measureLine, setMeasureLine] = useState<ShapeState>(() => shapeTool("Line"))
 	const [rect, setRect] = useState<RectToolState>(RECT_TOOL_IDLE)
 
 	// The annotations shown: the editor's (read through the store), else the viewer's.
@@ -268,10 +282,26 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 	const handing = mode === "hand" || (shared.hand && mode !== "select")
 	const kind = markupKindOf(variant)
 	const shapeKind = shapeKindOf(variant)
+	const polyShape = mode === "shape" ? polyShapeOf(variant) : null
+	const measureKind = measureKindOf(variant)
+	const callout = mode === "textBox" && variant === "callout"
+	// The vertex tool in use (a polygon, cloud or polyline shape, a perimeter or an area), and whether it closes.
+	const vertexClosed =
+		polyShape !== null ? polyShape.closed : mode === "measure" && measureKind !== "distance" ? measureKind === "area" : null
+	const vertexFor = `${mode}:${variant ?? ""}`
+	const [poly, setPoly] = useState<{ readonly tool: string; readonly state: PolyState }>(() => ({
+		tool: vertexFor,
+		state: polyTool(vertexClosed === true)
+	}))
 
 	// A variant chosen anew starts its tool afresh.
 	if (markup.kind !== kind) setMarkup(markupTool(kind))
 	if (shape.kind !== shapeKind) setShape(shapeTool(shapeKind))
+	if (poly.tool !== vertexFor) setPoly({ tool: vertexFor, state: polyTool(vertexClosed === true) })
+
+	const stepPoly = (next: PolyState): void => {
+		if (next !== poly.state) setPoly({ tool: poly.tool, state: next })
+	}
 
 	const tolerance = HIT_SLOP_PX / Math.max(0.01, space.scale)
 	const stamp = stampVariantOf(variant)
@@ -319,13 +349,18 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 	const editAnnotation = (commit: Exclude<SelectCommit, { readonly kind: "select" }>): void => {
 		if (!context.editable) return
 
-		context.edit(session =>
-			commit.kind === "move"
-				? session.dispatch("annotations.move", { ...commit.ref, dx: commit.dx, dy: commit.dy })
-				: commit.kind === "resize"
-					? session.dispatch("annotations.resize", { ...commit.ref, rect: commit.rect })
-					: session.dispatch("annotations.delete", commit.ref)
-		)
+		context.edit(session => {
+			switch (commit.kind) {
+				case "move":
+					return session.dispatch("annotations.move", { ...commit.ref, dx: commit.dx, dy: commit.dy })
+				case "resize":
+					return session.dispatch("annotations.resize", { ...commit.ref, rect: commit.rect })
+				case "anchor":
+					return session.dispatch("annotations.anchor", { ...commit.ref, anchor: commit.anchor })
+				case "delete":
+					return session.dispatch("annotations.delete", commit.ref)
+			}
+		})
 	}
 
 	const commitTextBox = (commit: TextBoxCommit): void => {
@@ -341,11 +376,28 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 			return
 		}
 
+		const anchor = commit.anchor
+
 		made(
 			context,
 			store,
 			(session, author) =>
-				session.dispatch("annotations.textBox", { ...ANNOTATION_TEXT_STYLE, page, author, rect: commit.rect, text: commit.text }),
+				anchor === undefined
+					? session.dispatch("annotations.textBox", {
+							...ANNOTATION_TEXT_STYLE,
+							page,
+							author,
+							rect: commit.rect,
+							text: commit.text
+						})
+					: session.dispatch("annotations.callout", {
+							...ANNOTATION_TEXT_STYLE,
+							page,
+							author,
+							rect: commit.rect,
+							text: commit.text,
+							anchor
+						}),
 			finishTool
 		)
 	}
@@ -382,6 +434,41 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 							...(variant === "Arrow" ? { end: "OpenArrow" as const } : {})
 						})
 					: session.dispatch("annotations.shape", { page: commit.page, author, kind: commit.kind, rect: commit.rect }),
+			finishTool
+		)
+	}
+
+	// A path drawn vertex by vertex: a polygon, cloud or polyline shape, or a perimeter or area measurement.
+	const commitPoly = (commit: PolyCommit): void => {
+		if (mode === "measure") {
+			commitMeasure(commit.page, commit.points)
+
+			return
+		}
+
+		if (polyShape === null) return
+
+		made(
+			context,
+			store,
+			(session, author) =>
+				session.dispatch("annotations.poly", {
+					page: commit.page,
+					author,
+					kind: polyShape.kind,
+					vertices: commit.points,
+					...(polyShape.cloud ? { cloud: true } : {})
+				}),
+			finishTool
+		)
+	}
+
+	const commitMeasure = (target: number, points: readonly PdfPoint[]): void => {
+		made(
+			context,
+			store,
+			(session, author) =>
+				session.dispatch("annotations.measure", { page: target, author, kind: measureKind, points, unit: deviceMeasureUnit() }),
 			finishTool
 		)
 	}
@@ -432,6 +519,13 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 		context.finish()
 	}
 
+	// The file is asked for by the host (its file chooser opens in the commit of this click).
+	const placeAttachment = (at: PdfPoint): void => {
+		if (!context.editable) return
+
+		store.wantAttachment({ page, at })
+	}
+
 	// --- Pointer ---
 
 	const onPointer = (type: PointerType, event: ReactPointerEvent<HTMLDivElement>): void => {
@@ -477,7 +571,7 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 				return
 			}
 			case "textBox":
-				stepTextBox(textBoxPointer(textBox, input, { annotations, tolerance }))
+				stepTextBox(textBoxPointer(textBox, input, { annotations, tolerance }, callout))
 
 				return
 			case "draw": {
@@ -537,10 +631,39 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 				return
 			}
 			case "shape": {
+				if (polyShape !== null) {
+					const step = polyPointer(poly.state, input, tolerance)
+
+					stepPoly(step.state)
+
+					if (step.commit !== undefined) commitPoly(step.commit)
+
+					return
+				}
+
 				const step = shapePointer(shape, input)
 				setShape(step.state)
 
 				if (step.commit !== undefined) commitShape(step.commit)
+
+				return
+			}
+			case "measure": {
+				if (measureKind === "distance") {
+					const step = shapePointer(measureLine, input, false)
+
+					setMeasureLine(step.state)
+
+					if (step.commit?.kind === "Line") commitMeasure(step.commit.page, [step.commit.from, step.commit.to])
+
+					return
+				}
+
+				const step = polyPointer(poly.state, input, tolerance)
+
+				stepPoly(step.state)
+
+				if (step.commit !== undefined) commitPoly(step.commit)
 
 				return
 			}
@@ -557,17 +680,33 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 				if (type === "up") placeNote(input.point)
 
 				return
+			case "attach":
+				if (type === "up") placeAttachment(input.point)
+
+				return
 		}
 	}
 
 	// --- Keyboard placement (Enter on the focused page or the page in view, arrows, Alt+arrows, Enter, Escape) ---
+
+	const polyStepKey = (key: ToolKey, target: { readonly page: number; readonly box: PdfRect }): boolean => {
+		const step = polyKey(poly.state, key, target)
+
+		if (step.state === poly.state && step.commit === undefined) return false
+
+		stepPoly(step.state)
+
+		if (step.commit !== undefined) commitPoly(step.commit)
+
+		return true
+	}
 
 	const onKey = useEffectEvent((key: ToolKey): boolean => {
 		const target = { page, box: space.box }
 
 		switch (mode) {
 			case "textBox": {
-				const step = textBoxKey(textBox, key, target)
+				const step = textBoxKey(textBox, key, target, undefined, callout)
 
 				if (step.state === textBox) return false
 
@@ -576,6 +715,8 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 				return true
 			}
 			case "shape": {
+				if (polyShape !== null) return polyStepKey(key, target)
+
 				const step = shapeKey(shape, key, target)
 
 				if (step.state === shape) return false
@@ -583,6 +724,19 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 				setShape(step.state)
 
 				if (step.commit !== undefined) commitShape(step.commit)
+
+				return true
+			}
+			case "measure": {
+				if (measureKind !== "distance") return polyStepKey(key, target)
+
+				const step = shapeKey(measureLine, key, target)
+
+				if (step.state === measureLine) return false
+
+				setMeasureLine(step.state)
+
+				if (step.commit?.kind === "Line") commitMeasure(step.commit.page, [step.commit.from, step.commit.to])
 
 				return true
 			}
@@ -601,6 +755,13 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 				if (key.key !== "Enter") return false
 
 				placeNote([(space.box[0] + space.box[2]) / 2, (space.box[1] + space.box[3]) / 2])
+
+				return true
+			}
+			case "attach": {
+				if (key.key !== "Enter") return false
+
+				placeAttachment([(space.box[0] + space.box[2]) / 2, (space.box[1] + space.box[3]) / 2])
 
 				return true
 			}
@@ -677,22 +838,58 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 				? { kind: "quads", quads: markup.drag.quads }
 				: mode === "shape" && shape.line?.page === page
 					? { kind: "line", from: shape.line.from, to: shape.line.to }
-					: null
+					: mode === "measure" && measureLine.line?.page === page
+						? { kind: "line", from: measureLine.line.from, to: measureLine.line.to }
+						: vertexClosed !== null && poly.state.path?.page === page
+							? { kind: "poly", points: polyDraftPoints(poly.state.path), closed: vertexClosed }
+							: null
+	// A callout's leader while it is placed or typed into, or while the select tool drags its anchor.
+	const anchorDrag = mode === "select" && select.drag?.kind === "anchor" ? select.drag.anchor : undefined
+	const leader =
+		mode === "textBox"
+			? textBoxAnchor(textBox)
+			: anchorDrag !== undefined && selected !== null
+				? { page: selected.page, rect: selected.rect, anchor: anchorDrag }
+				: null
+	const leaderDraft: PdfToolDraft | null = leader?.page === page ? { kind: "line", ...calloutLeader(leader.rect, leader.anchor) } : null
 	const placed =
-		mode === "shape" ? rectToolDraft(shape) : mode === "stamp" ? rectToolDraft(rect) : mode === "textBox" ? textBoxDraft(textBox) : null
+		mode === "shape"
+			? polyShape === null
+				? rectToolDraft(shape)
+				: null
+			: mode === "measure"
+				? measureKind === "distance"
+					? rectToolDraft(measureLine)
+					: null
+				: mode === "stamp"
+					? rectToolDraft(rect)
+					: mode === "textBox"
+						? textBoxDraft(textBox)
+						: null
 	const placedDraft: PdfToolDraft | null =
 		placed?.page !== page
 			? null
 			: mode === "shape" && shape.kind === "Circle"
 				? { kind: "ellipse", rect: placed.rect }
 				: { kind: "rect", rect: placed.rect }
-	const placement = mode === "shape" ? shape.placement : mode === "stamp" ? rect.placement : mode === "textBox" ? textBox.placement : null
+	const placement =
+		vertexClosed !== null
+			? poly.state.placement
+			: mode === "shape"
+				? shape.placement
+				: mode === "measure"
+					? measureLine.placement
+					: mode === "stamp"
+						? rect.placement
+						: mode === "textBox"
+							? textBox.placement
+							: null
 	const editing = textBox.editing?.page === page ? textBox.editing : null
 	const frameRect = selected === null ? null : select.drag?.moved === true ? select.drag.rect : selected.rect
 	const capturing = mode !== "select"
 	const popoverBox = selected === null || select.drag !== null || mode !== "select" ? null : viewBox(space, selected.rect)
 	const toolName = t(placementToolKey(mode, variant))
-	const placing = mode === "textBox" || mode === "shape" || mode === "stamp" || mode === "note"
+	const placing = mode === "textBox" || mode === "shape" || mode === "measure" || mode === "stamp" || mode === "note" || mode === "attach"
 
 	// The placement's position, said in the editor's live region on every step.
 	useAnnouncement(
@@ -792,6 +989,12 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 						box={space.box}
 					/>
 				)}
+				{leaderDraft === null ? null : (
+					<PdfToolDraftOverlay
+						draft={leaderDraft}
+						box={space.box}
+					/>
+				)}
 				{placedDraft === null || placement !== null ? null : (
 					<PdfToolDraftOverlay
 						draft={placedDraft}
@@ -811,6 +1014,12 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 						handles={mode === "select" && canResize(selected) && context.editable}
 					/>
 				)}
+				{mode === "select" && selected?.page === page && selected.anchor !== undefined && canMove(selected) && context.editable ? (
+					<PdfAnchorHandle
+						point={anchorDrag ?? selected.anchor}
+						box={space.box}
+					/>
+				) : null}
 				{editing === null ? null : (
 					<span
 						className="contents"

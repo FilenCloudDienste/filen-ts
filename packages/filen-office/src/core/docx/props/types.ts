@@ -585,6 +585,8 @@ export interface SectionProps {
 	readonly columns?: ColumnsProps
 	readonly formProtection?: boolean
 	readonly vAlign?: "top" | "center" | "both" | "bottom"
+	// w15:footnoteColumns: the columns of the footnote area; 0 follows the section's columns.
+	readonly footnoteColumns?: number
 	readonly noEndnote?: boolean
 	readonly titlePage?: boolean
 	readonly textDirection?: string
@@ -899,4 +901,6 @@ export interface ResolvedSectionProps {
 	readonly footers: readonly HeaderFooterRef[]
 	readonly footnotes: NotePositionProps | undefined
 	readonly endnotes: NotePositionProps | undefined
+	// The columns of the footnote area (w15:footnoteColumns); 0 follows the section's columns.
+	readonly footnoteColumns: number
 }

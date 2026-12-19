@@ -48,6 +48,12 @@ export interface FormulaMath {
 	readonly size?: number
 }
 
+export interface FormulaContent {
+	readonly content: OmmlContent
+	// Its size in hundredths of a point, where the formula states one.
+	readonly size?: number
+}
+
 class Limit extends Error {}
 
 class Reader {
@@ -434,8 +440,9 @@ function statedSize(reader: Reader, document: XmlDocument, root: number): number
 	return undefined
 }
 
-// The formula `document` (its root a MathML math element) as an equation; undefined when it is none or too large.
-export function mathmlFormula(document: XmlDocument): FormulaMath | undefined {
+// A formula `document`'s content (its root a MathML math element) and the size it states; undefined when it is none
+// or too large.
+export function mathmlContent(document: XmlDocument): FormulaContent | undefined {
 	const root = document.documentElement()
 
 	const reader = new Reader(document)
@@ -454,11 +461,22 @@ export function mathmlFormula(document: XmlDocument): FormulaMath | undefined {
 
 	if (content.length === 0) return undefined
 
+	const size = statedSize(reader, document, root)
+
+	return size === undefined ? { content } : { content, size }
+}
+
+// The formula `document` (its root a MathML math element) as an equation; undefined when it is none or too large.
+export function mathmlFormula(document: XmlDocument): FormulaMath | undefined {
+	const read = mathmlContent(document)
+
+	if (read === undefined) return undefined
+
 	let omml: string
 
 	try {
 		// A formula object stands on its own: a display equation, whatever its math element's display.
-		omml = writeOmml(content, { display: true })
+		omml = writeOmml(read.content, { display: true })
 	} catch (error) {
 		// Objects nested deeper than an equation is written.
 		if (error instanceof RangeError) return undefined
@@ -466,9 +484,7 @@ export function mathmlFormula(document: XmlDocument): FormulaMath | undefined {
 		throw error
 	}
 
-	const size = statedSize(reader, document, root)
-
-	return size === undefined ? { omml } : { omml, size }
+	return read.size === undefined ? { omml } : { omml, size: read.size }
 }
 
 // LibreOffice Math's base size (settings.xml config item BaseFontHeight, in points) in hundredths of a point.

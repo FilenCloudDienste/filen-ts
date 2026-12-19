@@ -299,6 +299,13 @@ function invert(m: readonly number[]): number[] | undefined {
 	return [d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det]
 }
 
+// A layer's text clip (SlideLayer.textClip, TextPage px) as a CSS clip-path of the page it paints.
+export function textClipPath([x0, y0, x1, y1]: readonly [number, number, number, number]): string {
+	const [left, top, right, bottom] = [x0, y0, x1, y1].map(value => `${String(finite(value))}px`)
+
+	return `polygon(${left} ${top},${right} ${top},${right} ${bottom},${left} ${bottom})`
+}
+
 function positioned(document: Document, className: string, matrix: readonly number[]): HTMLElement {
 	const element = document.createElement("div")
 
@@ -856,6 +863,8 @@ function paint(render: Parameters<SlidePainter>[0], context: Parameters<SlidePai
 		const textInto = (holder: HTMLElement, text: TextPage): void => {
 			// The TextPage is both the page's tables and the DrawingML paint tables its styles index.
 			const page = paintPage(text.page, { document, tables: text, paints: text })
+
+			if (layer.textClip !== undefined) page.root.style.clipPath = textClipPath(layer.textClip)
 
 			// paintPage marks its own stacking layers with data-fo-layer (nothing reads them); a slide layer's mark must be
 			// the nearest one to its links, so they go.

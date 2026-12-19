@@ -4,7 +4,7 @@ import type { DocxPdfDocument } from "../../core/docx/pdf/types"
 import type { DocxPdfReport } from "../../core/docx/pdf/write"
 import type { PageRange } from "../../core/pdfedit/pageRanges"
 import type { PdfProtection } from "../../core/pdfwrite/crypto"
-import type { DocxMarkupMode } from "./annotations"
+import type { DocxMarkupFilter, DocxMarkupMode } from "./annotations"
 import type { DocxWorkerLike } from "./host"
 import { snapshotTransfer } from "./pdfSnapshot"
 
@@ -85,6 +85,8 @@ export interface DocxPdfExportOptions {
 	// A document given as bytes: laid out as this review mode shows it, its comments written as notes where the mode
 	// shows comments. Absent: the Final view, no comments. (A snapshot is painted as it was taken.)
 	readonly markup?: DocxMarkupMode
+	// A document given as bytes, with `markup`: what Show Markup shows of it (DocxOpenOptions.markupFilter).
+	readonly markupFilter?: DocxMarkupFilter
 }
 
 // What is exported: the file's bytes, laid out in the worker as every page shows them in the Final view (a buffer the

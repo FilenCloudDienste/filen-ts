@@ -423,6 +423,12 @@ export const RESOLVED_COLLISIONS: readonly (readonly [string, string])[] = [
 	["docx.zoomIn", "presentation.zoomIn"],
 	["docx.zoomIn", "presentation.text.subscript"],
 	["docx.zoomOut", "presentation.zoomOut"],
+	["docx.moveParagraphUp", "presentation.text.moveParagraphUp"],
+	["docx.moveParagraphDown", "presentation.text.moveParagraphDown"],
+	// The sheet is another body of the same overlay; the chat page's unread navigation ignores editable content.
+	["docx.insertNonBreakingSpace", "sheet.selectAll"],
+	["docx.moveParagraphUp", "chats.previousUnread"],
+	["docx.moveParagraphDown", "chats.nextUnread"],
 	// The spreadsheet grid matches its keys on its own keydown, in the sheet alone (its cells, its cell editor, and its
 	// layer for the workbook's own: find, print, go to). The sheet is a body of the preview overlay, which shows one file
 	// at a time, so the PDF viewer's, the image editor's, the presentation editor's and the running show's keys never

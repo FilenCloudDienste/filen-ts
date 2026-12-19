@@ -153,6 +153,161 @@ describe("A range ending in a function", () => {
 	})
 })
 
+// IF, IFS, SWITCH, CHOOSE, XLOOKUP and INDEX give references ("Using references in formulas"): joined with ":", or
+// passed to OFFSET, SUMIF, ROWS and ISREF as references. A1:A3 hold 1 2 3, B1:B3 10 20 30.
+describe("A function giving a reference", () => {
+	const formulas = [
+		"=SUM(A1:CHOOSE(2,A2,A3))",
+		"=SUM(XLOOKUP(2,A1:A3,B1:B3):B3)",
+		"=SUM(B1:XLOOKUP(2,A1:A3,B1:B3))",
+		"=SUM(IF(TRUE,A1,A2):A3)",
+		'=SUMIF(XLOOKUP(2,A1:A3,A1:A3):A3,">0")',
+		"=SUM(OFFSET(XLOOKUP(2,A1:A3,B1:B3),0,0,2))",
+		"=SUM(XLOOKUP(2,A1:A3,B1:B3):XLOOKUP(3,A1:A3,B1:B3))",
+		"=SUM(A1:SWITCH(2,1,A1,2,A3))",
+		"=SUM(IFS(FALSE,A1,TRUE,A2):A3)",
+		"=SUM(A1:XLOOKUP(9,A1:A3,A1:A3,A2))",
+		"=SUM(A1:IF(TRUE,INDEX(A1:A3,2)))",
+		'=SUMIF(IF(TRUE,A1:A3,B1:B3),">1")',
+		'=SUMIF(CHOOSE(2,A1:A2,A2:A3),">0")',
+		"=ROWS(IF(TRUE,A1:A3))",
+		"=SUM(CHOOSE(2,A1:A2,A2:A3))",
+		"=SUM(XLOOKUP(20,B1:B3,A1:B3):B1)"
+	]
+	const expected = [6, 50, 30, 6, 5, 50, 50, 6, 5, 3, 3, 5, 5, 3, 5, 33]
+
+	function workbook(): FormulaEngine {
+		return build([
+			[1, 10, null, formulas[0] ?? null],
+			[2, 20, null, formulas[1] ?? null],
+			[3, 30, null, formulas[2] ?? null],
+			...formulas.slice(3).map(formula => [null, null, null, formula])
+		])
+	}
+
+	const column = (engine: FormulaEngine) => formulas.map((_, index) => value(engine, `D${index + 1}`))
+
+	it("joins, offsets and conditionally sums the references they give", () => {
+		const engine = workbook()
+
+		try {
+			expect(column(engine)).toEqual(expected)
+		} finally {
+			engine.destroy()
+		}
+	})
+
+	it("calculates again when the lookup moves the end or a cell it reaches changes", () => {
+		const engine = workbook()
+
+		try {
+			// XLOOKUP(2,..) now finds A3, so its end is B3 (SUM(B3:B3)) and OFFSET reaches B3:B4.
+			set(engine, "A2", 5)
+			set(engine, "A3", 2)
+			expect([value(engine, "D2"), value(engine, "D3"), value(engine, "D6")]).toEqual([30, 60, 30])
+			set(engine, "B3", 31)
+			expect([value(engine, "D2"), value(engine, "D3"), value(engine, "D6")]).toEqual([31, 61, 31])
+		} finally {
+			engine.destroy()
+		}
+	})
+
+	it("gives the errors Excel does where no reference is chosen", () => {
+		const engine = build([
+			[1, 10, null, "=SUM(A1:XLOOKUP(9,A1:A3,A1:A3))"],
+			[2, 20, null, "=SUM(A1:CHOOSE(4,A2,A3))"],
+			[3, 30, null, "=SUM(A1:IF(FALSE,A2))"],
+			[null, null, null, "=SUM(A1:SWITCH(9,1,A2))"],
+			[null, null, null, "=SUM(A1:XLOOKUP(2,A1:A3,B1:B2))"]
+		])
+
+		try {
+			expect(["D1", "D2", "D3", "D4", "D5"].map(at => value(engine, at))).toEqual([
+				"!#N/A",
+				"!#VALUE!",
+				"!#VALUE!",
+				"!#N/A",
+				"!#VALUE!"
+			])
+		} finally {
+			engine.destroy()
+		}
+	})
+
+	it("is a reference to ISREF", () => {
+		const engine = build([
+			[1, null, null, "=ISREF(XLOOKUP(2,A1:A3,A1:A3))", "=ISREF(CHOOSE(1,A1,A2))", "=ISREF(IF(TRUE,1,A1))"],
+			[2, null, null, "=ISREF(SWITCH(1,1,A3))", "=ISREF(IFS(TRUE,A1:A2))", '=ISREF(XLOOKUP(9,A1:A3,A1:A3,"none"))'],
+			[3]
+		])
+
+		try {
+			expect([value(engine, "D1"), value(engine, "E1"), value(engine, "F1")]).toEqual([true, true, false])
+			expect([value(engine, "D2"), value(engine, "E2"), value(engine, "F2")]).toEqual([true, true, false])
+		} finally {
+			engine.destroy()
+		}
+	})
+
+	it("gives the cell in the formula's row where an ordinary formula is the function alone", () => {
+		const formulas = [
+			"=IF(TRUE,A1:A3)",
+			"=CHOOSE(1,A1:A3,B1:B3)",
+			"=SWITCH(1,1,A1:A3)",
+			"=IF($A$1>0,B:B,A:A)",
+			"=CHOOSE($A$1,B:B,A:A)",
+			"=IF($A$1>0,B1:B3,A1:A3)",
+			"=(CHOOSE(2,A1:A3,B1:B3))",
+			"=IF(TRUE,B1:B3)*2",
+			"=IFERROR(CHOOSE(2,A:A,B:B),0)",
+			"=IF(FALSE,A1,IF(TRUE,B1:B3))",
+			"=IF(TRUE,B1:B3,UNIQUE(A1:A3))",
+			"=CHOOSE(1,B1:B3,SORT(A1:A3))",
+			"=IF(TRUE,B1:B3,SEQUENCE(3))",
+			"=LET(x,1,IF(TRUE,B1:B3))",
+			"=LET(x,IF(TRUE,B1:B3),x)",
+			"=LAMBDA(v,v)(IF(TRUE,B1:B3))",
+			"=SUM(LET(x,1,IF(TRUE,B1:B3)))",
+			"=INDEX(IF(TRUE,B1:B3),1,1)",
+			"=INDEX((IF(TRUE,B1:B3)),1,1)"
+		]
+		const expected = [2, 2, 2, 20, 20, 20, 20, 40, 20, 20, 20, 20, 20, 20, 20, 20, 60, 10, 10]
+
+		// Each in D2, the row of A2 and B2.
+		const results = formulas.map(formula => {
+			const engine = build([
+				[1, 10],
+				[2, 20, null, formula],
+				[3, 30]
+			])
+
+			try {
+				return value(engine, "D2")
+			} finally {
+				engine.destroy()
+			}
+		})
+
+		expect(results).toEqual(expected)
+	})
+
+	it("counts a whole column a function gives as the grid's every row", () => {
+		const engine = build([
+			[1, 10, null, "=ROWS(IF(TRUE,A:A))", "=COLUMNS(CHOOSE(1,5:5))", "=ROWS(IF(TRUE,A1:A3))"],
+			[2, 20, null, "=SUM(IF(TRUE,A:A))", '=ROWS(IF(TRUE,"x"))', "=ROWS(IF(TRUE,1/0))"],
+			[3, 30, null, "=ROWS(IF(TRUE,Z:Z))", "=ROWS(IF(TRUE,SEQUENCE(4)))", "=COLUMNS(XLOOKUP(2,A1:A3,A1:B3))"]
+		])
+
+		try {
+			expect([value(engine, "D1"), value(engine, "E1"), value(engine, "F1")]).toEqual([1048576, 16384, 3])
+			expect([value(engine, "D2"), value(engine, "E2"), value(engine, "F2")]).toEqual([6, 1, "!#DIV/0!"])
+			expect([value(engine, "D3"), value(engine, "E3"), value(engine, "F3")]).toEqual([1048576, 4, 2])
+		} finally {
+			engine.destroy()
+		}
+	})
+})
+
 describe("INDIRECT with Calc A1 text", () => {
 	it("follows Sheet.A1 and $Sheet.$A$1 in a workbook from an .ods file", () => {
 		const engine = build(

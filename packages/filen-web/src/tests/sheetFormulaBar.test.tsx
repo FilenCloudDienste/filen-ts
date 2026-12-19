@@ -5,6 +5,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { writeXlsx } from "hucre/xlsx"
 import { toast } from "sonner"
 import { registerAllActions } from "@/lib/keymap/actions"
+import { setFormulaBarShown } from "@/features/spreadsheet/components/formulaBarShown"
 import { preview } from "@/locales/en/preview"
 import { bar, file, goTo, openViewer as openSheetViewer, sheetBytes, stubSheetCanvas, typeInBar } from "@/tests/support/sheetViewerHarness"
 
@@ -486,4 +487,53 @@ describe("keys in the formula bar are the in-cell editor's", () => {
 			expect(bar().value).toBe("7")
 		})
 	}, 15_000)
+
+	it("hides the bar while the Formula bar setting is off, and shows it again", async () => {
+		await openViewer()
+		expect(bar()).toBeTruthy()
+		act(() => {
+			setFormulaBarShown(false)
+		})
+
+		try {
+			expect(screen.queryByRole("textbox", { name: preview.previewSpreadsheetCellContents })).toBeNull()
+			expect(screen.queryByRole("textbox", { name: preview.previewSheetNameBox })).toBeNull()
+		} finally {
+			act(() => {
+				setFormulaBarShown(true)
+			})
+		}
+
+		expect(bar()).toBeTruthy()
+	})
+	it("shows the name box alone for Go To (F5) while the bar is off, and goes there", async () => {
+		const grid = await openViewer()
+
+		act(() => {
+			setFormulaBarShown(false)
+		})
+
+		try {
+			fireEvent.keyDown(grid, { key: "F5", code: "F5" })
+
+			const box = await screen.findByRole<HTMLInputElement>("textbox", { name: preview.previewSheetNameBox })
+
+			await waitFor(() => {
+				expect(document.activeElement).toBe(box)
+			})
+			fireEvent.change(box, { target: { value: "A3" } })
+			fireEvent.keyDown(box, { key: "Enter" })
+			// Focus back on the grid: the box goes, the bar stays off.
+			await waitFor(() => {
+				expect(screen.queryByRole("textbox", { name: preview.previewSheetNameBox })).toBeNull()
+			})
+			expect(screen.queryByRole("textbox", { name: preview.previewSpreadsheetCellContents })).toBeNull()
+		} finally {
+			act(() => {
+				setFormulaBarShown(true)
+			})
+		}
+
+		expect(bar().value).toBe("2")
+	})
 })

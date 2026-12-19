@@ -1,0 +1,1273 @@
+import {
+	Fragment,
+	useEffect,
+	useRef,
+	useState,
+	type CSSProperties,
+	type KeyboardEvent,
+	type PointerEvent,
+	type ReactNode,
+	type RefObject
+} from "react"
+import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetId } from "../../../core/sheet/protocol"
+import type { DrawingAnchor } from "../../../core/xlsx/drawings/anchor"
+import type { SheetFormControl, SheetFormControls, SheetFormControlValue } from "../../../core/xlsx/controls/feature"
+import type { SheetGridModel } from "../model"
+import type { SheetGridHandle } from "../SheetGrid"
+import {
+	anchorBox,
+	anchorOf,
+	draggedBox,
+	nearView,
+	otherPanes,
+	placeOnScreen,
+	type Handle,
+	type ScreenPlacement,
+	type SheetBox
+} from "./geometry"
+
+// A sheet's form controls over the grid (SheetGrid's children), drawn as Excel draws its classic controls and placed
+// on their anchors on every frame the grid draws (a style written only when it changes, nothing for a control off
+// screen). Operated as in Excel: a check box toggles, an option button is chosen, a drop-down opens its list, a list
+// box selects, a spin button and a scroll bar step (a scroll bar's track pages, its thumb drags). A button runs
+// nothing. A secondary press (or Ctrl/Cmd with a press) selects a control instead, for its menu: the selected control
+// is framed, moved by dragging, resized by its handles, and deleted with Delete; Escape gives the keys back to the grid.
+
+export interface SheetFormControlsProps {
+	readonly grid: SheetGridModel
+	readonly handle: RefObject<SheetGridHandle | null>
+	readonly sheet: SheetId
+	readonly controls: SheetFormControls | undefined
+	// Each control's state and a list's items (formControl.values), by key.
+	readonly values: ReadonlyMap<number, SheetFormControlValue>
+	// Controls are operated (a view-only file shows them only).
+	readonly usable: boolean
+	// Controls are selected, moved, resized and deleted.
+	readonly editable: boolean
+	readonly selected: number | null
+	readonly onChange: (control: SheetFormControl, value: number) => void
+	readonly onSelect: (control: SheetFormControl | null) => void
+	// Resolves false when the move was refused: what the drag showed goes back.
+	readonly onMove: (control: SheetFormControl, anchor: DrawingAnchor) => Promise<boolean>
+	readonly onDelete: (control: SheetFormControl) => void
+	// A double-click on the selected control, or Enter on it (Format Control).
+	readonly onActivate?: (control: SheetFormControl) => void
+	// The accessible name of a control without text of its own.
+	readonly label: (control: SheetFormControl) => string
+}
+
+// Points to pixels; Excel's controls draw their text in 8 pt.
+const PT = 96 / 72
+const FONT_PT = 8
+const DRAG_SLOP = 3
+const HANDLES: readonly Handle[] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"]
+
+const FACE = "#f0f0f0"
+const EDGE = "#a0a0a0"
+const DARK = "#696969"
+const INK = "#000000"
+const SELECTED = "#0078d7"
+
+interface Placed {
+	shown: boolean
+	pane: string
+	paneSize: string
+	element: string
+	size: string
+}
+
+interface Drag {
+	readonly pointerId: number
+	readonly control: SheetFormControl
+	readonly handle: Handle | null
+	readonly startX: number
+	readonly startY: number
+	readonly start: SheetBox
+	moved: boolean
+}
+
+function keep(event: PointerEvent): void {
+	event.stopPropagation()
+}
+
+export function SheetFormControls(props: SheetFormControlsProps) {
+	const { grid, handle, sheet, controls, selected } = props
+	const elements = useRef(new Map<number, HTMLDivElement>())
+	// The copies of controls drawn in the other panes of a split window that show part of them, by key and copy.
+	const echoElements = useRef(new Map<number, Map<number, HTMLDivElement>>())
+	// How many copies each control has (none: not listed), by key.
+	const [echoes, setEchoes] = useState<ReadonlyMap<number, number>>(new Map())
+	const echoesRef = useRef<ReadonlyMap<number, number>>(echoes)
+	// place() as the frames call it, for a placing that cannot wait for the next frame.
+	const placeNow = useRef<(() => void) | null>(null)
+	const written = useRef(new WeakMap<HTMLElement, Placed>())
+	const draft = useRef<{ key: number; box: SheetBox } | null>(null)
+	const drag = useRef<Drag | null>(null)
+	const latest = useRef(props)
+	const [scale, setScale] = useState(1)
+	const list = controls?.controls ?? []
+
+	useEffect(() => {
+		latest.current = props
+	})
+
+	const setEcho = (key: number, echo: number, element: HTMLDivElement | null): void => {
+		const held = echoElements.current.get(key)
+
+		if (element !== null) {
+			if (held === undefined) echoElements.current.set(key, new Map([[echo, element]]))
+			else held.set(echo, element)
+		} else if (held !== undefined) {
+			held.delete(echo)
+
+			if (held.size === 0) echoElements.current.delete(key)
+		}
+	}
+
+	// A new listing (the answer to a move) replaces what a drag showed.
+	useEffect(() => {
+		draft.current = null
+	}, [controls])
+
+	useEffect(() => {
+		const gridHandle = handle.current
+
+		if (gridHandle === null) return undefined
+
+		const place = (): void => {
+			const view = gridHandle.renderer.currentView()
+			const axes = grid.axes(sheet)
+			const layout = grid.layout(sheet)
+			const current = latest.current
+			const nextEchoes = new Map<number, number>()
+			const styles = written.current
+			const placedOf = (element: HTMLElement): Placed => {
+				let placed = styles.get(element)
+
+				if (placed === undefined) {
+					placed = { shown: false, pane: "", paneSize: "", element: "", size: "" }
+					styles.set(element, placed)
+				}
+
+				return placed
+			}
+			// A control's copies from `from` on are hidden (they go with the next render).
+			const hideEchoes = (key: number, from: number): void => {
+				const held = echoElements.current.get(key)
+
+				if (held === undefined) return
+
+				for (const [echo, element] of held) {
+					const pane = element.parentElement
+
+					if (echo >= from && pane !== null) hidePane(pane, placedOf(element))
+				}
+			}
+
+			for (const control of current.controls?.controls ?? []) {
+				const element = elements.current.get(control.key)
+				const pane = element?.parentElement
+
+				if (element === undefined || pane === null || pane === undefined) continue
+
+				const placed = placedOf(element)
+				const dragged = draft.current?.key === control.key ? draft.current : null
+
+				if (view === null || axes === null || layout === null) {
+					hidePane(pane, placed)
+					hideEchoes(control.key, 0)
+					continue
+				}
+
+				const box = dragged === null ? anchorBox(control.anchor, axes) : dragged.box
+				const at = placeOnScreen(view, box)
+				const x = layout.rightToLeft ? view.width - at.box.x - at.box.width : at.box.x
+				const clipX = layout.rightToLeft ? view.width - at.clip.x - at.clip.width : at.clip.x
+
+				const others = otherPanes(view, box)
+				const held = others.length === 0 ? undefined : echoElements.current.get(control.key)
+
+				if (others.length > 0) nextEchoes.set(control.key, others.length)
+
+				// The other panes of a split window that show part of it draw it too, each clipped to its pane.
+				others.forEach((part, echo) => {
+					const copy = held?.get(echo)
+					const copyPane = copy?.parentElement
+
+					if (copy === undefined || copyPane === null || copyPane === undefined) return
+
+					const partX = layout.rightToLeft ? view.width - part.box.x - part.box.width : part.box.x
+					const partClipX = layout.rightToLeft ? view.width - part.clip.x - part.clip.width : part.clip.x
+
+					placePane(copyPane, copy, placedOf(copy), part, partX, partClipX)
+				})
+				hideEchoes(control.key, others.length)
+
+				// Off screen, a control's pane is hidden and left where it was (the selected one is placed wherever it is).
+				if (!nearView(view, at.box, 0) && dragged === null && control.key !== current.selected) {
+					hidePane(pane, placed)
+					continue
+				}
+
+				placePane(pane, element, placed, at, x, clipX)
+			}
+
+			// A dragged control's copies stay mounted (hidden when they show nothing) until the drag ends: one may hold the
+			// pointer capture, which goes with its element.
+			const dragging = drag.current?.control.key
+
+			if (dragging !== undefined) {
+				const held = echoesRef.current.get(dragging) ?? 0
+
+				if (held > (nextEchoes.get(dragging) ?? 0)) nextEchoes.set(dragging, held)
+			}
+
+			if (!sameCounts(echoesRef.current, nextEchoes)) {
+				echoesRef.current = nextEchoes
+				setEchoes(nextEchoes)
+			}
+
+			if (axes !== null) setScale(previous => (previous === axes.scale ? previous : axes.scale))
+		}
+
+		place()
+		placeNow.current = place
+
+		const stop = gridHandle.onFrame(place)
+
+		return () => {
+			stop()
+
+			if (placeNow.current === place) placeNow.current = null
+		}
+	}, [grid, handle, sheet, controls])
+
+	// Copies just rendered are placed at once: the grid draws no frame until something on it changes.
+	useEffect(() => {
+		if (echoes.size > 0) placeNow.current?.()
+	}, [echoes])
+
+	// A newly selected control takes the keys.
+	useEffect(() => {
+		if (selected === null) return
+
+		const element = elements.current.get(selected)
+		const root = element?.closest(".fo-sheet")
+		const active = element?.ownerDocument.activeElement
+
+		if (element !== undefined && (active === null || active === element.ownerDocument.body || root?.contains(active ?? null) === true))
+			element.focus({ preventScroll: true })
+	}, [selected])
+
+	const repaint = (): void => {
+		handle.current?.renderer.schedule()
+	}
+
+	const begin = (event: PointerEvent<HTMLElement>, control: SheetFormControl, part: Handle | null): void => {
+		event.stopPropagation()
+
+		const axes = grid.axes(sheet)
+
+		if (!props.editable || axes === null || event.button !== 0) return
+
+		event.preventDefault()
+		event.currentTarget.setPointerCapture(event.pointerId)
+		drag.current = {
+			pointerId: event.pointerId,
+			control,
+			handle: part,
+			startX: event.clientX,
+			startY: event.clientY,
+			start: anchorBox(control.anchor, axes),
+			moved: false
+		}
+	}
+
+	const follow = (event: PointerEvent<HTMLElement>): void => {
+		const current = drag.current
+
+		if (current === null || current.pointerId !== event.pointerId) return
+
+		const mirrored = grid.layout(sheet)?.rightToLeft === true
+		const dx = (event.clientX - current.startX) * (mirrored ? -1 : 1)
+		const dy = event.clientY - current.startY
+
+		if (!current.moved && Math.abs(dx) < DRAG_SLOP && Math.abs(dy) < DRAG_SLOP) return
+
+		current.moved = true
+		draft.current = { key: current.control.key, box: draggedBox(current.start, current.handle, dx, dy, event.shiftKey) }
+		repaint()
+	}
+
+	const end = (event: PointerEvent<HTMLElement>, commit: boolean): void => {
+		const current = drag.current
+
+		if (current === null || current.pointerId !== event.pointerId) return
+
+		drag.current = null
+
+		const shown = draft.current
+		const axes = grid.axes(sheet)
+
+		if (!commit || !current.moved || shown === null || shown.key !== current.control.key || axes === null) {
+			draft.current = null
+			repaint()
+
+			return
+		}
+
+		const anchor = anchorOf(current.control.anchor, shown.box, axes, { rows: SHEET_MAX_ROWS, cols: SHEET_MAX_COLS })
+
+		void props.onMove(current.control, anchor).then(moved => {
+			if (!moved && draft.current === shown) {
+				draft.current = null
+				repaint()
+			}
+		})
+	}
+
+	// A press that selects rather than operates: a secondary one (its menu follows), or one with Ctrl/Cmd.
+	const selects = (event: PointerEvent<HTMLElement>): boolean =>
+		props.editable && ((event.button !== 0 && event.pointerType === "mouse") || event.ctrlKey || event.metaKey)
+
+	const keyDown = (event: KeyboardEvent<HTMLElement>, control: SheetFormControl): void => {
+		if (selected !== control.key) return
+
+		if (event.key === "Delete" || event.key === "Backspace") {
+			props.onDelete(control)
+		} else if (event.key === "Escape") {
+			props.onSelect(null)
+			handle.current?.focus()
+		} else if (event.key === "Enter" || event.key === "F2") {
+			props.onActivate?.(control)
+		} else return
+
+		event.preventDefault()
+		event.stopPropagation()
+	}
+
+	const axes = grid.axes(sheet)
+	// Group boxes and labels lie under the controls they frame or name.
+	const ordered = [...list.filter(control => passive(control)), ...list.filter(control => !passive(control))]
+
+	// A control's pane: `echo` null for the control itself, else the index of a copy drawn in another pane of a split
+	// window that shows part of it (operated and pressed as the control is; its keys and name stay with the control).
+	const controlPane = (control: SheetFormControl, echo: number | null): ReactNode => {
+		const isSelected = selected === control.key
+		const value = props.values.get(control.key)
+		const box = axes === null ? null : anchorBox(control.anchor, axes)
+
+		return (
+			<div
+				key={echo === null ? control.key : `${String(control.key)}:${String(echo)}`}
+				className="fo-sheet-control-pane"
+				style={{
+					position: "absolute",
+					left: 0,
+					top: 0,
+					overflow: "hidden",
+					visibility: "hidden",
+					pointerEvents: "none",
+					zIndex: isSelected ? 1 : undefined
+				}}
+			>
+				<div
+					ref={element => {
+						if (echo !== null) setEcho(control.key, echo, element)
+						else if (element === null) elements.current.delete(control.key)
+						else elements.current.set(control.key, element)
+					}}
+					className={echo === null ? "fo-sheet-control" : "fo-sheet-control-echo"}
+					data-control-key={echo === null ? control.key : undefined}
+					data-selected={isSelected && echo === null ? "" : undefined}
+					aria-hidden={echo === null ? undefined : true}
+					tabIndex={echo === null ? (isSelected ? 0 : -1) : undefined}
+					style={{
+						position: "absolute",
+						left: 0,
+						top: 0,
+						// A group box or label takes presses only on its frame and text; the cells under it get the rest.
+						pointerEvents: passive(control) && !isSelected ? "none" : "auto",
+						outline: "none",
+						fontFamily: "'Segoe UI', Tahoma, Arial, sans-serif",
+						fontSize: FONT_PT * PT * scale,
+						lineHeight: 1.2,
+						color: INK,
+						userSelect: "none",
+						cursor: isSelected ? "move" : "default"
+					}}
+					onPointerDownCapture={event => {
+						if (isSelected) {
+							begin(event, control, null)
+
+							return
+						}
+
+						if (!selects(event)) return
+
+						props.onSelect(control)
+
+						// A secondary press goes on to the grid's menu; a modified primary one stops here.
+						if (event.button === 0) {
+							event.preventDefault()
+							event.stopPropagation()
+						}
+					}}
+					onPointerMove={follow}
+					onPointerUp={event => {
+						end(event, true)
+					}}
+					onPointerCancel={event => {
+						end(event, false)
+					}}
+					onDoubleClick={event => {
+						if (!isSelected) return
+
+						event.stopPropagation()
+						props.onActivate?.(control)
+					}}
+					onKeyDown={
+						echo === null
+							? event => {
+									keyDown(event, control)
+								}
+							: undefined
+					}
+					onWheel={event => {
+						if (event.ctrlKey) return
+
+						const line = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1
+
+						handle.current?.renderer.scrollBy(event.deltaX * line, event.deltaY * line)
+					}}
+				>
+					<ControlView
+						control={control}
+						value={value?.value ?? 0}
+						items={value?.items ?? []}
+						scale={scale}
+						usable={props.usable && !isSelected}
+						tabbable={echo === null}
+						label={control.text === "" ? props.label(control) : control.text}
+						wide={box !== null && box.width > box.height}
+						onChange={next => {
+							props.onChange(control, next)
+						}}
+					/>
+					{isSelected ? (
+						<Frame
+							resizable={props.editable}
+							onHandle={(event, part) => {
+								begin(event, control, part)
+							}}
+							onMove={follow}
+							onEnd={end}
+						/>
+					) : null}
+				</div>
+			</div>
+		)
+	}
+
+	return (
+		<>
+			{ordered.map(control => {
+				const count = echoes.get(control.key) ?? 0
+
+				// Its copies beside it: the object's own pane stays the same element as they come and go.
+				return (
+					<Fragment key={control.key}>
+						{controlPane(control, null)}
+						{count === 0 ? null : Array.from({ length: count }, (_, k) => controlPane(control, k))}
+					</Fragment>
+				)
+			})}
+		</>
+	)
+}
+
+function hidePane(pane: HTMLElement, placed: Placed): void {
+	if (!placed.shown) return
+
+	pane.style.visibility = "hidden"
+	placed.shown = false
+}
+
+// A control's pane at its clip and the control at its box in it (laid out at `x`, the clip at `clipX`: mirrored for a
+// right-to-left sheet); a style is written only when it changes.
+function placePane(pane: HTMLElement, element: HTMLElement, placed: Placed, at: ScreenPlacement, x: number, clipX: number): void {
+	const paneTransform = `translate(${String(clipX)}px, ${String(at.clip.y)}px)`
+	const paneSize = `${String(at.clip.width)}x${String(at.clip.height)}`
+	const transform = `translate(${String(x - clipX)}px, ${String(at.box.y - at.clip.y)}px)`
+	const size = `${String(Math.max(1, at.box.width))}x${String(Math.max(1, at.box.height))}`
+
+	if (placed.pane !== paneTransform) {
+		pane.style.transform = paneTransform
+		placed.pane = paneTransform
+	}
+
+	if (placed.paneSize !== paneSize) {
+		pane.style.width = `${String(at.clip.width)}px`
+		pane.style.height = `${String(at.clip.height)}px`
+		placed.paneSize = paneSize
+	}
+
+	if (placed.element !== transform) {
+		element.style.transform = transform
+		placed.element = transform
+	}
+
+	if (placed.size !== size) {
+		element.style.width = `${String(Math.max(1, at.box.width))}px`
+		element.style.height = `${String(Math.max(1, at.box.height))}px`
+		placed.size = size
+	}
+
+	if (!placed.shown) {
+		pane.style.visibility = "visible"
+		placed.shown = true
+	}
+}
+
+function sameCounts(a: ReadonlyMap<number, number>, b: ReadonlyMap<number, number>): boolean {
+	if (a.size !== b.size) return false
+
+	for (const [key, count] of b) if (a.get(key) !== count) return false
+
+	return true
+}
+
+function passive(control: SheetFormControl): boolean {
+	return control.kind === "groupBox" || control.kind === "label"
+}
+
+// The width of a group box's frame that takes presses, px at 100 %.
+const FRAME_HIT = 4
+
+function Frame(props: {
+	resizable: boolean
+	onHandle: (event: PointerEvent<HTMLElement>, part: Handle) => void
+	onMove: (event: PointerEvent<HTMLElement>) => void
+	onEnd: (event: PointerEvent<HTMLElement>, commit: boolean) => void
+}) {
+	const at: Readonly<Record<Handle, { left: string; top: string; cursor: string }>> = {
+		nw: { left: "0%", top: "0%", cursor: "nwse-resize" },
+		n: { left: "50%", top: "0%", cursor: "ns-resize" },
+		ne: { left: "100%", top: "0%", cursor: "nesw-resize" },
+		e: { left: "100%", top: "50%", cursor: "ew-resize" },
+		se: { left: "100%", top: "100%", cursor: "nwse-resize" },
+		s: { left: "50%", top: "100%", cursor: "ns-resize" },
+		sw: { left: "0%", top: "100%", cursor: "nesw-resize" },
+		w: { left: "0%", top: "50%", cursor: "ew-resize" }
+	}
+
+	return (
+		<div style={{ position: "absolute", inset: 0, outline: `1px dashed ${SELECTED}`, pointerEvents: "none" }}>
+			{props.resizable
+				? HANDLES.map(part => (
+						<div
+							key={part}
+							style={{
+								position: "absolute",
+								left: at[part].left,
+								top: at[part].top,
+								width: 7,
+								height: 7,
+								transform: "translate(-50%, -50%)",
+								background: "#ffffff",
+								border: `1px solid ${SELECTED}`,
+								cursor: at[part].cursor,
+								pointerEvents: "auto",
+								touchAction: "none"
+							}}
+							onPointerDown={event => {
+								props.onHandle(event, part)
+							}}
+							onPointerMove={props.onMove}
+							onPointerUp={event => {
+								props.onEnd(event, true)
+							}}
+							onPointerCancel={event => {
+								props.onEnd(event, false)
+							}}
+						/>
+					))
+				: null}
+		</div>
+	)
+}
+
+interface ViewProps {
+	readonly control: SheetFormControl
+	readonly value: number
+	readonly items: readonly string[]
+	readonly scale: number
+	readonly usable: boolean
+	// It takes Tab (false: a copy in another pane of a split window).
+	readonly tabbable: boolean
+	readonly label: string
+	// Its box is wider than tall (a spin button then steps across).
+	readonly wide: boolean
+	readonly onChange: (value: number) => void
+}
+
+// One control drawn at its box (100 % of the element), operated when usable.
+function ControlView(props: ViewProps): ReactNode {
+	switch (props.control.kind) {
+		case "checkBox":
+		case "optionButton":
+			return <Toggle {...props} />
+		case "dropDown":
+			return <DropDown {...props} />
+		case "listBox":
+			return <ListBox {...props} />
+		case "spinner":
+			return <Spinner {...props} />
+		case "scrollBar":
+			return <ScrollBar {...props} />
+		case "button":
+			return (
+				<div
+					role="button"
+					aria-label={props.label}
+					aria-disabled
+					style={{
+						position: "absolute",
+						inset: 0,
+						display: "flex",
+						alignItems: "center",
+						justifyContent: "center",
+						background: FACE,
+						border: `1px solid ${DARK}`,
+						boxShadow: `inset -1px -1px ${EDGE}, inset 1px 1px #ffffff`,
+						overflow: "hidden",
+						whiteSpace: "pre",
+						textAlign: "center"
+					}}
+				>
+					{props.control.text}
+				</div>
+			)
+		case "groupBox":
+			return (
+				<div
+					role="group"
+					aria-label={props.label}
+					style={{ position: "absolute", inset: 0, pointerEvents: "none" }}
+				>
+					<div
+						style={{
+							position: "absolute",
+							inset: 0,
+							top: `${String(0.6 * FONT_PT * PT * props.scale)}px`,
+							border: `1px solid ${EDGE}`,
+							boxShadow: props.control.flat ? undefined : "1px 1px #ffffff, inset 1px 1px #ffffff"
+						}}
+					>
+						{(
+							[
+								{ left: 0, right: 0, top: 0, height: FRAME_HIT * props.scale },
+								{ left: 0, right: 0, bottom: 0, height: FRAME_HIT * props.scale },
+								{ top: 0, bottom: 0, left: 0, width: FRAME_HIT * props.scale },
+								{ top: 0, bottom: 0, right: 0, width: FRAME_HIT * props.scale }
+							] as const
+						).map((edge, index) => (
+							<div
+								key={index}
+								style={{ position: "absolute", ...edge, pointerEvents: "auto" }}
+							/>
+						))}
+					</div>
+					<span
+						style={{
+							position: "absolute",
+							left: 6 * props.scale,
+							top: 0,
+							padding: `0 ${String(2 * props.scale)}px`,
+							background: "#ffffff",
+							whiteSpace: "pre",
+							pointerEvents: "auto"
+						}}
+					>
+						{props.control.text}
+					</span>
+				</div>
+			)
+		case "label":
+			return (
+				<div
+					style={{
+						position: "absolute",
+						inset: 0,
+						overflow: "hidden",
+						whiteSpace: "pre-wrap",
+						// A label with no visible text takes presses on its whole box, or nothing could reach it.
+						pointerEvents: props.control.text.trim() === "" ? "auto" : "none"
+					}}
+				>
+					<span style={{ pointerEvents: "auto" }}>{props.control.text}</span>
+				</div>
+			)
+		case "editBox":
+			return <div style={{ position: "absolute", inset: 0, background: "#ffffff", border: `1px solid ${DARK}` }} />
+	}
+}
+
+function Toggle({ control, value, scale, usable, tabbable, label, onChange }: ViewProps) {
+	const radio = control.kind === "optionButton"
+	const size = 13 * scale
+	const next = radio ? 1 : value === 1 ? 0 : 1
+	const toggle = (): void => {
+		if (usable && !(radio && value === 1)) onChange(next)
+	}
+
+	return (
+		<div
+			role={radio ? "radio" : "checkbox"}
+			aria-checked={value === 2 ? "mixed" : value === 1}
+			aria-label={label}
+			aria-disabled={!usable}
+			tabIndex={usable && tabbable ? 0 : -1}
+			onPointerDown={keep}
+			onClick={toggle}
+			onKeyDown={event => {
+				if (event.key !== " " && event.key !== "Enter") return
+
+				event.preventDefault()
+				event.stopPropagation()
+				toggle()
+			}}
+			style={{
+				position: "absolute",
+				inset: 0,
+				display: "flex",
+				alignItems: "center",
+				gap: 4 * scale,
+				paddingLeft: 2 * scale,
+				overflow: "hidden",
+				cursor: usable ? "pointer" : "default",
+				outline: "none"
+			}}
+		>
+			<span
+				style={{
+					flex: "none",
+					width: size,
+					height: size,
+					boxSizing: "border-box",
+					border: `1px solid ${control.flat ? INK : DARK}`,
+					borderRadius: radio ? "50%" : 0,
+					background: value === 2 ? "#dcdcdc" : "#ffffff",
+					display: "inline-flex",
+					alignItems: "center",
+					justifyContent: "center",
+					boxShadow: control.flat ? undefined : `inset 1px 1px ${EDGE}`
+				}}
+			>
+				{value === 1 ? (
+					radio ? (
+						<span style={{ width: size * 0.4, height: size * 0.4, borderRadius: "50%", background: INK }} />
+					) : (
+						<svg
+							viewBox="0 0 10 10"
+							width={size * 0.75}
+							height={size * 0.75}
+							aria-hidden
+						>
+							<path
+								d="M1.5 5.2 L4 7.6 L8.6 2.4"
+								fill="none"
+								stroke={INK}
+								strokeWidth="1.6"
+							/>
+						</svg>
+					)
+				) : null}
+			</span>
+			<span style={{ whiteSpace: "pre", overflow: "hidden", textOverflow: "clip" }}>{control.text}</span>
+		</div>
+	)
+}
+
+function arrow(direction: "up" | "down" | "left" | "right", size: number): ReactNode {
+	const points = {
+		up: "1,7 5,3 9,7",
+		down: "1,3 5,7 9,3",
+		left: "7,1 3,5 7,9",
+		right: "3,1 7,5 3,9"
+	}[direction]
+
+	return (
+		<svg
+			viewBox="0 0 10 10"
+			width={size}
+			height={size}
+			aria-hidden
+		>
+			<polygon
+				points={points}
+				fill={INK}
+			/>
+		</svg>
+	)
+}
+
+const pressable = {
+	display: "flex",
+	alignItems: "center",
+	justifyContent: "center",
+	background: FACE,
+	border: `1px solid ${EDGE}`,
+	boxSizing: "border-box" as const,
+	padding: 0,
+	margin: 0,
+	color: INK
+}
+
+function DropDown({ control, value, items, scale, usable, tabbable, label, onChange }: ViewProps) {
+	const [open, setOpen] = useState(false)
+	const [above, setAbove] = useState(false)
+	const box = useRef<HTMLDivElement | null>(null)
+	const button = Math.max(12, 16 * scale)
+	const row = FONT_PT * PT * scale * 1.35
+	const shown = Math.max(1, Math.min(control.lines, items.length))
+
+	useEffect(() => {
+		if (!open) return undefined
+
+		const close = (event: globalThis.PointerEvent): void => {
+			if (box.current !== null && event.target instanceof Node && box.current.contains(event.target)) return
+
+			setOpen(false)
+		}
+
+		document.addEventListener("pointerdown", close, true)
+
+		return () => {
+			document.removeEventListener("pointerdown", close, true)
+		}
+	}, [open])
+
+	const toggle = (): void => {
+		if (!usable) return
+
+		const pane = box.current?.closest(".fo-sheet-control-pane")
+		const rect = box.current?.getBoundingClientRect()
+		const clip = pane?.getBoundingClientRect()
+
+		setAbove(rect !== undefined && clip !== undefined && rect.bottom + shown * row > clip.bottom && rect.top - shown * row >= clip.top)
+		setOpen(previous => !previous)
+	}
+
+	const choose = (index: number): void => {
+		setOpen(false)
+
+		if (index !== value) onChange(index)
+	}
+
+	return (
+		<div
+			ref={box}
+			role="combobox"
+			aria-label={label}
+			aria-expanded={open}
+			aria-disabled={!usable}
+			tabIndex={usable && tabbable ? 0 : -1}
+			onPointerDown={keep}
+			onKeyDown={event => {
+				if (!usable) return
+
+				if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+					const next = Math.max(1, Math.min(items.length, value + (event.key === "ArrowDown" ? 1 : -1)))
+
+					if (next !== value && items.length > 0) onChange(next)
+				} else if (event.key === "Enter" || event.key === " " || (event.altKey && event.key === "ArrowDown")) {
+					toggle()
+				} else if (event.key === "Escape" && open) {
+					setOpen(false)
+				} else return
+
+				event.preventDefault()
+				event.stopPropagation()
+			}}
+			style={{ position: "absolute", inset: 0, outline: "none" }}
+		>
+			<div
+				onClick={toggle}
+				style={{
+					position: "absolute",
+					inset: 0,
+					display: "flex",
+					background: "#ffffff",
+					border: `1px solid ${control.flat ? INK : DARK}`,
+					boxSizing: "border-box",
+					cursor: usable ? "pointer" : "default"
+				}}
+			>
+				<span
+					style={{
+						flex: 1,
+						minWidth: 0,
+						padding: `0 ${String(2 * scale)}px`,
+						alignSelf: "center",
+						whiteSpace: "pre",
+						overflow: "hidden"
+					}}
+				>
+					{value >= 1 ? (items[value - 1] ?? "") : ""}
+				</span>
+				<span style={{ ...pressable, width: button, flex: "none" }}>{arrow("down", button * 0.6)}</span>
+			</div>
+			{open ? (
+				<ItemList
+					items={items}
+					value={value}
+					row={row}
+					scale={scale}
+					operable
+					onChoose={choose}
+					style={{
+						position: "absolute",
+						left: 0,
+						right: 0,
+						...(above ? { bottom: "100%" } : { top: "100%" }),
+						height: shown * row + 2,
+						border: `1px solid ${INK}`,
+						zIndex: 2
+					}}
+				/>
+			) : null}
+		</div>
+	)
+}
+
+function ListBox({ control, value, items, scale, usable, tabbable, label, onChange }: ViewProps) {
+	const row = FONT_PT * PT * scale * 1.35
+	const operable = usable && !control.multi
+
+	return (
+		<ItemList
+			items={items}
+			value={value}
+			row={row}
+			scale={scale}
+			operable={operable}
+			label={label}
+			focusable={tabbable}
+			onChoose={index => {
+				if (value !== index) onChange(index)
+			}}
+			style={{ position: "absolute", inset: 0, border: `1px solid ${control.flat ? INK : DARK}` }}
+		/>
+	)
+}
+
+// Scrolls `element` the least that shows the row at `top`, `row` high.
+function revealRow(element: HTMLElement, top: number, row: number): void {
+	if (top < element.scrollTop) element.scrollTop = top
+	else if (top + row > element.scrollTop + element.clientHeight) element.scrollTop = top + row - element.clientHeight
+}
+
+// A list's items in a scroll box: only the rows in view (and one either side) are drawn, and the chosen one is kept
+// in view. Arrow keys choose the next or previous item when it takes focus.
+function ItemList(props: {
+	readonly items: readonly string[]
+	readonly value: number
+	readonly row: number
+	readonly scale: number
+	readonly operable: boolean
+	readonly label?: string
+	readonly focusable?: boolean
+	readonly onChoose: (index: number) => void
+	readonly style: CSSProperties
+}) {
+	const { items, value, row, scale, operable } = props
+	const [element, setElement] = useState<HTMLDivElement | null>(null)
+	const [view, setView] = useState({ top: 0, height: 0 })
+
+	useEffect(() => {
+		if (element === null) return undefined
+
+		const measure = (): void => {
+			const top = element.scrollTop
+			const height = element.clientHeight
+
+			setView(previous => (previous.top === top && previous.height === height ? previous : { top, height }))
+		}
+
+		measure()
+
+		const observer = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : null
+
+		observer?.observe(element)
+		element.addEventListener("scroll", measure, { passive: true })
+
+		return () => {
+			observer?.disconnect()
+			element.removeEventListener("scroll", measure)
+		}
+	}, [element])
+
+	// The chosen item scrolled into view when it changes (or the list opens).
+	useEffect(() => {
+		if (element === null || value < 1 || row <= 0) return
+
+		revealRow(element, (value - 1) * row, row)
+	}, [element, value, row])
+
+	const first = row > 0 ? Math.max(0, Math.floor(view.top / row) - 1) : 0
+	const last = row > 0 ? Math.min(items.length, Math.ceil((view.top + view.height) / row) + 1) : 0
+	const rows: ReactNode[] = Array.from({ length: Math.max(0, last - first) }, (_, offset) => {
+		const index = first + offset
+		const item = items[index] ?? ""
+		const chosen = value === index + 1
+
+		return (
+			<div
+				key={index}
+				role="option"
+				aria-selected={chosen}
+				aria-posinset={index + 1}
+				aria-setsize={items.length}
+				onClick={() => {
+					if (operable) props.onChoose(index + 1)
+				}}
+				style={{
+					position: "absolute",
+					left: 0,
+					right: 0,
+					top: index * row,
+					height: row,
+					lineHeight: `${String(row)}px`,
+					padding: `0 ${String(2 * scale)}px`,
+					whiteSpace: "pre",
+					overflow: "hidden",
+					background: chosen ? SELECTED : undefined,
+					color: chosen ? "#ffffff" : INK,
+					cursor: operable ? "pointer" : "default"
+				}}
+			>
+				{item === "" ? " " : item}
+			</div>
+		)
+	})
+
+	return (
+		<div
+			ref={setElement}
+			role="listbox"
+			aria-label={props.label}
+			aria-disabled={!operable}
+			tabIndex={props.focusable === true && operable ? 0 : -1}
+			onPointerDown={keep}
+			onKeyDown={event => {
+				if (props.focusable !== true || !operable || (event.key !== "ArrowDown" && event.key !== "ArrowUp")) return
+
+				event.preventDefault()
+				event.stopPropagation()
+
+				const next = Math.max(1, Math.min(items.length, value + (event.key === "ArrowDown" ? 1 : -1)))
+
+				if (items.length > 0) props.onChoose(next)
+			}}
+			style={{
+				overflowY: "auto",
+				overflowX: "hidden",
+				background: "#ffffff",
+				boxSizing: "border-box",
+				outline: "none",
+				...props.style
+			}}
+		>
+			<div style={{ position: "relative", height: items.length * row }}>{rows}</div>
+		</div>
+	)
+}
+
+function bounds(control: SheetFormControl): { low: number; high: number } {
+	return { low: Math.min(control.min, control.max), high: Math.max(control.min, control.max) }
+}
+
+function Spinner({ control, value, scale, usable, tabbable, label, wide, onChange }: ViewProps) {
+	const { low, high } = bounds(control)
+	const step = (by: number): void => {
+		const next = Math.max(low, Math.min(high, value + by))
+
+		if (usable && next !== value) onChange(next)
+	}
+
+	return (
+		<div
+			role="spinbutton"
+			aria-label={label}
+			aria-valuenow={value}
+			aria-valuemin={low}
+			aria-valuemax={high}
+			aria-disabled={!usable}
+			tabIndex={usable && tabbable ? 0 : -1}
+			onPointerDown={keep}
+			onKeyDown={event => {
+				const by =
+					event.key === "ArrowUp" || event.key === "ArrowRight"
+						? control.step
+						: event.key === "ArrowDown" || event.key === "ArrowLeft"
+							? -control.step
+							: 0
+
+				if (by === 0) return
+
+				event.preventDefault()
+				event.stopPropagation()
+				step(by)
+			}}
+			style={{ position: "absolute", inset: 0, display: "flex", flexDirection: wide ? "row" : "column", outline: "none" }}
+		>
+			{(wide ? (["left", "right"] as const) : (["up", "down"] as const)).map(direction => (
+				<div
+					key={direction}
+					onClick={() => {
+						step(direction === "up" || direction === "right" ? control.step : -control.step)
+					}}
+					style={{ ...pressable, flex: 1, cursor: usable ? "pointer" : "default" }}
+				>
+					{arrow(direction, 8 * scale)}
+				</div>
+			))}
+		</div>
+	)
+}
+
+function ScrollBar({ control, value, scale, usable, tabbable, label, onChange }: ViewProps) {
+	const track = useRef<HTMLDivElement | null>(null)
+	const [dragged, setDragged] = useState<number | null>(null)
+	const { low, high } = bounds(control)
+	const wide = control.horizontal
+	const shown = dragged ?? value
+	const range = high - low
+	const fraction = range <= 0 ? 0 : (Math.max(low, Math.min(high, shown)) - low) / range
+	const thumb = 16 * scale
+	const clamp = (next: number): number => Math.max(low, Math.min(high, Math.round(next)))
+	const set = (next: number): void => {
+		const clamped = clamp(next)
+
+		if (usable && clamped !== value) onChange(clamped)
+	}
+	// The arrows' size along the bar.
+	const extent = wide ? "width" : "height"
+	const at = (event: PointerEvent<HTMLElement>): number => {
+		const rect = track.current?.getBoundingClientRect()
+
+		if (rect === undefined) return value
+
+		const length = (wide ? rect.width : rect.height) - thumb
+		const offset = (wide ? event.clientX - rect.left : event.clientY - rect.top) - thumb / 2
+
+		return length <= 0 ? low : low + (Math.max(0, Math.min(length, offset)) / length) * range
+	}
+
+	return (
+		<div
+			role="scrollbar"
+			aria-label={label}
+			aria-orientation={wide ? "horizontal" : "vertical"}
+			aria-valuenow={value}
+			aria-valuemin={low}
+			aria-valuemax={high}
+			aria-disabled={!usable}
+			tabIndex={usable && tabbable ? 0 : -1}
+			onPointerDown={keep}
+			onKeyDown={event => {
+				const by =
+					event.key === "ArrowDown" || event.key === "ArrowRight"
+						? control.step
+						: event.key === "ArrowUp" || event.key === "ArrowLeft"
+							? -control.step
+							: event.key === "PageDown"
+								? control.page
+								: event.key === "PageUp"
+									? -control.page
+									: 0
+
+				if (by === 0) return
+
+				event.preventDefault()
+				event.stopPropagation()
+				set(value + by)
+			}}
+			style={{
+				position: "absolute",
+				inset: 0,
+				display: "flex",
+				flexDirection: wide ? "row" : "column",
+				background: "#e8e8e8",
+				outline: "none"
+			}}
+		>
+			<div
+				onClick={() => {
+					set(value - control.step)
+				}}
+				style={{ ...pressable, flex: "none", [extent]: thumb, cursor: usable ? "pointer" : "default" }}
+			>
+				{arrow(wide ? "left" : "up", 8 * scale)}
+			</div>
+			<div
+				ref={track}
+				onPointerDown={event => {
+					if (!usable || event.button !== 0) return
+
+					// A press on the track pages toward it.
+					const toward = at(event)
+
+					set(value + (toward > value ? control.page : -control.page))
+				}}
+				style={{ position: "relative", flex: 1, cursor: usable ? "pointer" : "default" }}
+			>
+				<div
+					onPointerDown={event => {
+						if (!usable || event.button !== 0) return
+
+						event.stopPropagation()
+						event.currentTarget.setPointerCapture(event.pointerId)
+						setDragged(clamp(at(event)))
+					}}
+					onPointerMove={event => {
+						if (dragged !== null) setDragged(clamp(at(event)))
+					}}
+					onPointerUp={event => {
+						if (dragged === null) return
+
+						const next = clamp(at(event))
+
+						setDragged(null)
+						set(next)
+					}}
+					onPointerCancel={() => {
+						setDragged(null)
+					}}
+					style={{
+						...pressable,
+						position: "absolute",
+						...(wide
+							? { top: 0, bottom: 0, width: thumb, left: `calc(${String(fraction * 100)}% - ${String(fraction * thumb)}px)` }
+							: {
+									left: 0,
+									right: 0,
+									height: thumb,
+									top: `calc(${String(fraction * 100)}% - ${String(fraction * thumb)}px)`
+								}),
+						touchAction: "none"
+					}}
+				/>
+			</div>
+			<div
+				onClick={() => {
+					set(value + control.step)
+				}}
+				style={{ ...pressable, flex: "none", [extent]: thumb, cursor: usable ? "pointer" : "default" }}
+			>
+				{arrow(wide ? "right" : "down", 8 * scale)}
+			</div>
+		</div>
+	)
+}

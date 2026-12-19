@@ -19,6 +19,8 @@ export const previewSheetStructure = {
 	previewSheetUnhideColumns: "Unhide columns",
 	/** Spreadsheet toolbar — the freeze panes menu's button */
 	previewSheetFreeze: "Freeze",
+	/** Spreadsheet ribbon (View tab) — splits the window at the active cell into panes that scroll on their own; again removes the split */
+	previewSheetSplit: "Split",
 	/** Freeze menu — keeps the rows above and the columns left of the active cell in view while scrolling */
 	previewSheetFreezePanes: "Freeze panes",
 	/** Freeze menu — keeps the first row in view while scrolling */

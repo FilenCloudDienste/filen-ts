@@ -5,6 +5,7 @@ import { act, cleanup, render } from "@testing-library/react"
 import { useImperativeHandle, useState, type Ref } from "react"
 import { slideRef } from "@filen/office/core/presentation"
 import {
+	DEFAULT_SHOW_OPTIONS,
 	IDLE_PRESENTATION,
 	type PresentationDocument,
 	type PresentationStore,
@@ -84,7 +85,13 @@ interface Handles {
 function Host({ onRender }: { onRender: (handles: Handles) => void }) {
 	const [, setTick] = useState(0)
 	const [showing, setShowing] = useState(true)
-	const presenter = usePresenter({ deck, editable: true, fullscreen: () => Promise.resolve(true), fullscreenActive: true })
+	const presenter = usePresenter({
+		deck,
+		options: DEFAULT_SHOW_OPTIONS,
+		editable: true,
+		fullscreen: () => Promise.resolve(true),
+		fullscreenActive: true
+	})
 
 	onRender({
 		rerender: () => {

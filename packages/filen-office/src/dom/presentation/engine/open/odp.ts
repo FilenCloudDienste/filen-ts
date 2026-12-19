@@ -1,18 +1,23 @@
 import { unlockOdfPackage, type OdfSealing } from "../../../../core/odf/crypto"
 import { odfPasswordState } from "../../../../core/odf/encryption"
+import { isFlatOdf, unflattenOdp } from "../../../../core/odp/flat"
 import { openOdp, type OdpParts } from "../../../../core/odp/read/document"
-import { bytesSource, PRESENTATION_ZIP_LIMITS } from "../../../../core/opc/index"
+import { bytesSource, MEDIA_LIMITS, PRESENTATION_ZIP_LIMITS } from "../../../../core/opc/index"
 import { DEFAULT_PRESENTATION_BUDGETS } from "../../../../core/presentation/budget"
-import { refused, type Deck } from "../../../../core/presentation/model"
+import { PresentationError, refused, type Deck } from "../../../../core/presentation/model"
 import type { OpenCapability, OpenOutcome, OpenRequest } from "../../engine"
 
 // Opens an OpenDocument presentation (.odp, .otp) into a session, from bytes or a range source. Pages are parsed on
 // demand through the deck's parts (odpParts), which the view capability reads like a PresentationML deck's. A
 // password-encrypted package (ODF 1.3 Part 2 §4.8–§4.12) asks for its password and is decrypted here, in the worker
 // that keeps the key: the plain package it holds opens like any other, its saves sealed again under the password.
-// An encryption no password opens (OpenPGP keys, the zip's own, a cipher not read) is refused.
+// An encryption no password opens (OpenPGP keys, the zip's own, a cipher not read) is refused. A flat XML document
+// (.fodp) opens as the package it describes, held in memory (core/odp/flat.ts), and its saves are written flat again.
 
 const parts = new WeakMap<Deck, OdpParts>()
+const flats = new WeakSet<Deck>()
+// A flat document is read whole: its pictures are inline, so it is held to the non-media total a package is.
+const FLAT_MAX_BYTES = MEDIA_LIMITS.nonMediaTotal
 const sealings = new WeakMap<Deck, OdfSealing>()
 const passwords = new WeakMap<Deck, string>()
 
@@ -29,6 +34,11 @@ export function bindOdpParts(deck: Deck, odp: OdpParts): void {
 // The sealing a password-encrypted deck opened with, which its saves are sealed with, or undefined.
 export function odpSealing(deck: Deck): OdfSealing | undefined {
 	return sealings.get(deck)
+}
+
+// Whether a deck was opened from a flat XML document, which its saves write again.
+export function isFlatOdpDeck(deck: Deck): boolean {
+	return flats.has(deck)
 }
 
 // The open password of a password-encrypted deck (its PresentationML copy and PDF export are protected with it).
@@ -101,8 +111,34 @@ async function openEncrypted(request: OpenRequest): Promise<OpenOutcome> {
 	return opened(request, plain.deck, plain.parts, { sealing: unlocked.sealing, password: request.password })
 }
 
+async function openFlat(request: OpenRequest): Promise<OpenOutcome> {
+	const size = request.source.size
+
+	if (size > FLAT_MAX_BYTES) return refused("tooLarge", "A flat document over the size read whole")
+
+	let zip: Uint8Array
+
+	try {
+		zip = await unflattenOdp(await request.source.read(0, size))
+	} catch (error) {
+		if (error instanceof PresentationError) return refused(error.reason, error.message)
+
+		throw error
+	}
+
+	const odp = await openOdp(bytesSource(zip))
+
+	if (odp.kind === "refused") return odp
+
+	flats.add(odp.deck)
+
+	return opened(request, odp.deck, odp.parts)
+}
+
 export const openOdpCapability: OpenCapability = {
 	async open(request) {
+		if (request.source.size > 0 && isFlatOdf(await request.source.read(0, Math.min(request.source.size, 64)))) return openFlat(request)
+
 		const odp = await openOdp(request.source)
 
 		if (odp.kind === "refused") return odp.reason === "encrypted" ? openEncrypted(request) : odp

@@ -261,7 +261,7 @@ export function sheetWorkerHost(worker: SheetWorkerLike): SheetHost {
 
 			const s = next++
 			const open: Open = { onEvent, calls: new Map(), opened: null, unlocks: new Map(), closed: false }
-			const { signal, slicing: _slicing, ...rest } = options
+			const { signal, slicing: _slicing, turns: _turns, ...rest } = options
 			const sent: SheetWorkerOpenOptions = rest
 
 			opens.set(s, open)

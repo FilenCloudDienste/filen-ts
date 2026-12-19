@@ -1,0 +1,306 @@
+// @vitest-environment happy-dom
+
+import { describe, expect, it, vi } from "vitest"
+import { act, renderHook } from "@testing-library/react"
+import type { SheetAbortSignal, SheetInvalidCells, SheetInvalidResume, SheetSessionApi } from "@filen/office/core/sheet"
+import type { GridCanvas, GridRect, SheetGridModel, SheetGridState } from "@filen/office/react/sheet"
+import "@/lib/i18n"
+import { preview } from "@/locales/en/preview"
+import { useSheetConditional } from "@/features/spreadsheet/data/cfExtension"
+import { CIRCLE_COLOR, circlesLayer } from "@/features/spreadsheet/data/dvCircles"
+import type { SheetRibbonCommands } from "@/features/spreadsheet/components/sheetExtension"
+import type { SheetRibbonActions } from "@/features/spreadsheet/toolbar/sheetToolbar"
+import { ribbonShape, useRibbonRelay } from "@/features/spreadsheet/toolbar/ribbonRelay"
+
+const toast = vi.hoisted(() => ({ info: vi.fn(), error: vi.fn() }))
+
+vi.mock("sonner", () => ({ toast }))
+
+// Circle invalid data: the circles drawn around the cells the session marks (those off screen or hidden skipped), and
+// the ribbon's commands reaching the toolbar through the relay.
+
+function recorder(): { canvas: GridCanvas; moves: { x: number; y: number }[]; strokes: number } {
+	const moves: { x: number; y: number }[] = []
+	const state = { strokes: 0 }
+	const canvas = {
+		fillStyle: "",
+		strokeStyle: "",
+		lineWidth: 1,
+		font: "",
+		textAlign: "left",
+		textBaseline: "top",
+		beginPath: () => undefined,
+		clip: () => undefined,
+		clearRect: () => undefined,
+		createPattern: () => null,
+		fillRect: () => undefined,
+		fillText: () => undefined,
+		lineTo: () => undefined,
+		measureText: () => ({ width: 0 }),
+		moveTo: (x: number, y: number) => {
+			moves.push({ x, y })
+		},
+		rect: () => undefined,
+		restore: () => undefined,
+		rotate: () => undefined,
+		save: () => undefined,
+		setLineDash: () => undefined,
+		setTransform: () => undefined,
+		stroke: () => {
+			state.strokes++
+		},
+		translate: () => undefined
+	} satisfies GridCanvas
+
+	return {
+		canvas,
+		moves,
+		get strokes() {
+			return state.strokes
+		}
+	}
+}
+
+describe("validation circles", () => {
+	it("circles each marked cell on screen and skips hidden and off-screen ones", () => {
+		const boxes = new Map<string, GridRect | null>([
+			["0,0", { x: 0, y: 0, width: 100, height: 20 }],
+			["1,0", null],
+			["5000,0", { x: 0, y: 100_000, width: 100, height: 20 }],
+			["2,3", { x: 300, y: 40, width: 60, height: 20 }]
+		])
+		const layer = circlesLayer(Uint32Array.from([0, 0, 1, 0, 5000, 0, 2, 3]))
+		const record = recorder()
+		const scene = {
+			scale: 1,
+			view: { width: 800, height: 600 },
+			cellBox: (row: number, col: number) => boxes.get(`${String(row)},${String(col)}`) ?? null
+		}
+
+		layer.paint(record.canvas, scene as unknown as Parameters<typeof layer.paint>[1])
+
+		expect(layer.stage).toBe("chrome")
+		expect(record.canvas.strokeStyle).toBe(CIRCLE_COLOR)
+		// One ellipse per cell shown, each started at its right edge past the cell's.
+		expect(record.moves).toEqual([
+			{ x: 103, y: 10 },
+			{ x: 363, y: 50 }
+		])
+		expect(record.strokes).toBe(1)
+	})
+
+	it("passes Circle invalid data, What-If and the formula tools through the ribbon relay", () => {
+		let circled = 0
+		let traced = 0
+		let cleared = 0
+		const commands: SheetRibbonCommands = {
+			validationCircles: {
+				circle: () => {
+					circled++
+				},
+				clear: () => {
+					cleared++
+				}
+			},
+			whatIf: { run: () => undefined, scenarios: true, dataTable: false },
+			formulaTools: {
+				insertFunction: undefined,
+				tracePrecedents: () => {
+					traced++
+				},
+				traceDependents: undefined,
+				removeArrows: undefined,
+				errorChecking: undefined,
+				arrowsShown: false
+			},
+			pageBreakPreview: { shown: false, toggle: () => undefined }
+		}
+		const actions = { commands } as unknown as SheetRibbonActions
+		const { result } = renderHook(() => useRibbonRelay(actions))
+		const relayed = result.current.commands
+
+		relayed.validationCircles?.circle()
+		relayed.validationCircles?.clear?.()
+		relayed.formulaTools?.tracePrecedents?.()
+
+		expect([circled, cleared, traced]).toEqual([1, 1, 1])
+		expect(relayed.formulaTools?.insertFunction).toBeUndefined()
+		expect(relayed.whatIf?.scenarios).toBe(true)
+		expect(relayed.pageBreakPreview?.shown).toBe(false)
+		// A change the ribbon shows gives it new actions.
+		expect(ribbonShape(commands)).not.toBe(
+			ribbonShape({ ...commands, validationCircles: { circle: () => undefined, clear: undefined } })
+		)
+		expect(ribbonShape(commands)).not.toBe(ribbonShape({ ...commands, pageBreakPreview: { shown: true, toggle: () => undefined } }))
+	})
+})
+
+// One validation.invalid query the session was asked, answered by the test.
+interface Asked {
+	readonly sheet: number
+	readonly resume: SheetInvalidResume | undefined
+	readonly signal: SheetAbortSignal | undefined
+	resolve(found: SheetInvalidCells): void
+	reject(): void
+}
+
+function circling() {
+	const asked: Asked[] = []
+	const session = {
+		query: (name: string, request: { sheet: number; resume?: SheetInvalidResume }, options?: { signal?: SheetAbortSignal }) => {
+			if (name !== "validation.invalid") return Promise.resolve(null)
+
+			return new Promise((resolve, reject) => {
+				asked.push({
+					sheet: request.sheet,
+					resume: request.resume,
+					signal: options?.signal,
+					resolve,
+					reject: () => {
+						reject(new Error("failed"))
+					}
+				})
+			})
+		}
+	} as unknown as SheetSessionApi
+	const model = { kind: "xlsx" } as unknown as SheetGridModel
+	const hook = renderHook(
+		({ sheet, edits }: { sheet: number; edits: number }) =>
+			useSheetConditional({
+				grid: {
+					sheet,
+					edits,
+					selection: { active: { row: 0, col: 0 }, ranges: [] },
+					editing: null
+				} as unknown as SheetGridState,
+				model,
+				gridRef: { current: null },
+				session,
+				canEdit: true,
+				text: false,
+				run: () => undefined
+			}),
+		{ initialProps: { sheet: 1, edits: 0 } }
+	)
+
+	return { asked, hook }
+}
+
+async function answer(query: Asked | undefined, cells: number[], more = false, resume: SheetInvalidResume | null = null): Promise<void> {
+	await act(async () => {
+		query?.resolve({ cells: Uint32Array.from(cells), more, resume })
+		await Promise.resolve()
+	})
+}
+
+describe("Circle invalid data in the sheet", () => {
+	it("reads again after an edit and on another sheet, dropping a stale read, until cleared", async () => {
+		toast.info.mockClear()
+
+		const { asked, hook } = circling()
+
+		expect(asked).toHaveLength(0)
+		expect(hook.result.current.grid?.layers).toBeUndefined()
+
+		act(() => {
+			hook.result.current.ribbon?.validationCircles?.circle()
+		})
+		expect(asked.map(query => query.sheet)).toEqual([1])
+		await answer(asked[0], [0, 0, 2, 3])
+		expect(hook.result.current.grid?.layers).toHaveLength(1)
+		expect(toast.info).not.toHaveBeenCalled()
+
+		// An edit reads again; another edit before the answer aborts the read it no longer wants.
+		hook.rerender({ sheet: 1, edits: 1 })
+		hook.rerender({ sheet: 1, edits: 2 })
+		expect(asked).toHaveLength(3)
+		expect(asked[1]?.signal?.aborted).toBe(true)
+		expect(asked[2]?.signal?.aborted).toBe(false)
+		await answer(asked[1], [5, 5])
+		await answer(asked[2], [])
+		// Nothing left to circle, and only an asked read says so.
+		expect(hook.result.current.grid?.layers).toBeUndefined()
+		expect(toast.info).not.toHaveBeenCalled()
+
+		hook.rerender({ sheet: 2, edits: 2 })
+		expect(asked[3]?.sheet).toBe(2)
+
+		// Clearing aborts the read under way and drops the circles.
+		act(() => {
+			hook.result.current.ribbon?.validationCircles?.clear?.()
+		})
+		expect(asked[3]?.signal?.aborted).toBe(true)
+		await answer(asked[3], [1, 1])
+		expect(hook.result.current.grid?.layers).toBeUndefined()
+		expect(hook.result.current.ribbon?.validationCircles?.clear).toBeUndefined()
+		expect(asked).toHaveLength(4)
+		hook.unmount()
+	})
+
+	it("says when nothing or not everything is circled, or the check failed", async () => {
+		toast.info.mockClear()
+		toast.error.mockClear()
+
+		const { asked, hook } = circling()
+		const circle = (): void => {
+			act(() => {
+				hook.result.current.ribbon?.validationCircles?.circle()
+			})
+		}
+
+		circle()
+		await answer(asked[0], [])
+		expect(toast.info).toHaveBeenLastCalledWith(preview.previewSheetNoInvalidData, { id: "sheetInvalidData" })
+
+		circle()
+		await answer(asked[1], [0, 0, 0, 1], true)
+		expect(toast.info).toHaveBeenLastCalledWith(preview.previewSheetInvalidDataMore.replace("{{limit}}", "2"), {
+			id: "sheetInvalidData"
+		})
+
+		circle()
+		await act(async () => {
+			asked[2]?.reject()
+			await Promise.resolve()
+		})
+		expect(toast.error).toHaveBeenCalledWith(preview.previewSheetInvalidDataFailed, { id: "sheetInvalidData" })
+
+		// Unmounted, the read under way is aborted.
+		circle()
+		hook.unmount()
+		expect(asked[3]?.signal?.aborted).toBe(true)
+	})
+
+	it("asks again when a read stopped for a call queued behind it, keeping the circles shown until then", async () => {
+		toast.info.mockClear()
+
+		const { asked, hook } = circling()
+
+		act(() => {
+			hook.result.current.ribbon?.validationCircles?.circle()
+		})
+		await answer(asked[0], [0, 0])
+		expect(hook.result.current.grid?.layers).toHaveLength(1)
+
+		// An entry's check was queued behind the read: it stops with what it had and is asked again from where it
+		// stopped, with no edit.
+		act(() => {
+			hook.result.current.ribbon?.validationCircles?.circle()
+		})
+		expect(asked[1]?.resume).toBeUndefined()
+
+		const resume: SheetInvalidResume = { sheet: 1, version: 4, rule: 0, range: 2, row: 7, col: 3, cells: new Uint32Array(0) }
+
+		await answer(asked[1], [], false, resume)
+		expect(asked).toHaveLength(3)
+		expect(asked[2]?.resume).toBe(resume)
+		expect(asked[2]?.signal?.aborted).toBe(false)
+		expect(hook.result.current.grid?.layers).toHaveLength(1)
+		expect(toast.info).not.toHaveBeenCalled()
+
+		await answer(asked[2], [])
+		expect(hook.result.current.grid?.layers).toBeUndefined()
+		expect(toast.info).toHaveBeenLastCalledWith(preview.previewSheetNoInvalidData, { id: "sheetInvalidData" })
+		hook.unmount()
+	})
+})

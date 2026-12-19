@@ -294,13 +294,13 @@ describe("paintDrawing", () => {
 		const linear = target.paint({ kind: "linear", stops, angle: 90, scaled: false })
 		const radial = target.paint({ kind: "path", shape: "circle", stops, focus: { left: 0.5, top: 0.5, right: 0.5, bottom: 0.5 } })
 		const pattern = target.paint({ kind: "pattern", pattern: "dnDiag", foreground: rgba("000000"), background: rgba("FFFFFF") })
-		const unknown = target.paint({ kind: "pattern", pattern: "plaid", foreground: rgba("000000"), background: rgba("FFFFFF") })
+		const plaid = target.paint({ kind: "pattern", pattern: "plaid", foreground: rgba("000000"), background: rgba("FFFFFF") })
 
 		addPath(target, () => rect(target, 0, 0, 10, 10), linear)
 		addPath(target, () => rect(target, 0, 0, 10, 10), linear)
 		addPath(target, () => rect(target, 0, 0, 10, 10), radial)
 		addPath(target, () => rect(target, 0, 0, 10, 10), pattern)
-		addPath(target, () => rect(target, 0, 0, 10, 10), unknown)
+		addPath(target, () => rect(target, 0, 0, 10, 10), plaid)
 
 		const svg = paintDrawing(data(target), context())
 		const defs = svg.querySelector("defs")
@@ -331,8 +331,13 @@ describe("paintDrawing", () => {
 		expect(tile?.getAttribute("width")).toBe("8")
 		expect(tile?.querySelector("path")?.getAttribute("d")).toMatch(/^M\d/)
 		expect(paths[3]?.getAttribute("fill")).toBe(`url(#${tile?.id})`)
-		// An unknown preset blends foreground and background.
-		expect(paths[4]?.getAttribute("fill")).toBe("#808080")
+		// A bitmap hatch preset draws its 8x8 tile: plaid alternates single pixels, then fills the left half of the lower rows.
+		const plaidTile = defs?.querySelectorAll("pattern")[1]
+		const plaidPath = plaidTile?.querySelector("path")?.getAttribute("d") ?? ""
+
+		expect(paths[4]?.getAttribute("fill")).toBe(`url(#${plaidTile?.id})`)
+		expect(plaidPath.startsWith("M0 0h1v1h-1zM2 0h1v1h-1z")).toBe(true)
+		expect(plaidPath.endsWith("M0 7h4v1h-4z")).toBe(true)
 
 		for (const element of elements(svg)) {
 			if (element.id !== "") expect(element.id.startsWith(`${PREFIX}-`)).toBe(true)

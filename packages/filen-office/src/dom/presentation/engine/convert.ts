@@ -144,6 +144,12 @@ function relayoutOf(session: EngineSession): PptxServicesOptions["relayout"] {
 	}
 }
 
+// A PowerPoint 97–2003 deck's PresentationML copy is the package it converted to, which keeps the deck's VBA project
+// and is then macro-enabled (.pptm).
+export function pptxCopyKeepsMacros(deck: Deck): boolean {
+	return deck.format === "ppt" && deck.opaque.some(ref => ref.kind === "vbaProject")
+}
+
 export const convertCapability: ConvertCapability = {
 	async freshParts(context, target: PresentationTarget, port: PortLike): Promise<ConversionReport> {
 		const { session } = context
@@ -179,7 +185,12 @@ export const convertCapability: ConvertCapability = {
 
 			writer.commit()
 
-			return { target, bytes: converted.bytes, losses: converted.losses }
+			return {
+				target,
+				...(target === "pptx" && pptxCopyKeepsMacros(deck) ? { extension: "pptm" } : {}),
+				bytes: converted.bytes,
+				losses: converted.losses
+			}
 		} catch (error) {
 			writer.abort(error instanceof SavePortAbortedError ? "cancelled" : "failed")
 

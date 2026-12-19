@@ -35,6 +35,7 @@ import {
 	TypeIcon,
 	UnderlineIcon,
 	Undo2Icon,
+	Volume2Icon,
 	WholeWordIcon,
 	ZoomInIcon,
 	type LucideIcon
@@ -101,6 +102,7 @@ import { ZOOM_CONTROLS_WIDTH } from "@/features/preview/components/commandBar.lo
 import { goToPageIndex, type DocxPageStore } from "@/features/preview/components/docxGoTo.logic"
 import { DocxWordCountIndicator } from "@/features/preview/components/docxWordCount"
 import type { DocxWordCountStore } from "@/features/preview/components/docxWordCount.logic"
+import type { ReadAloudStore } from "@/features/preview/components/docxReadAloud.logic"
 import { OfficeRibbon, type RibbonGroup, type RibbonTab } from "@/features/office/components/ribbon/officeRibbon"
 import { RibbonButton, RibbonMenuTrigger } from "@/features/office/components/ribbon/ribbonControls"
 import { Badge } from "@/components/ui/badge"
@@ -122,6 +124,7 @@ import { ariaKeyShortcuts } from "@/lib/keymap/keyText"
 import { MenuShortcut } from "@/components/ui/menuShortcut"
 import { DOCX_KEY_ACTIONS, lineSpacingAction } from "@/features/preview/lib/docxKeymap"
 import type { PreviewKey } from "@/lib/i18n"
+import type { ReviewView } from "@/features/preview/components/docxReview.logic"
 
 // The Word document editor's ribbon (officeRibbon.tsx), as Word for the web's simplified ribbon: File, Home
 // (undo, clipboard, font, paragraph, styles, editing), Insert, Layout, References, Review, View, and the contextual
@@ -214,6 +217,8 @@ export interface DocxEditToolbarProps {
 	onFindClosed: () => void
 	markup: DocxMarkupMode | null
 	onMarkupChange: (mode: DocxMarkupMode) => void
+	// The editor's review state, whose filter the markup menu sets (undefined before the editor opened).
+	review?: ReviewView | undefined
 	// Restrict Editing, Stop Protection and Lock Tracking (undefined: not offered).
 	protection?: DocxProtectionControls | undefined
 	zoom: number
@@ -255,6 +260,8 @@ export interface DocxEditToolbarProps {
 	ruler?: { shown: boolean; onChange: (shown: boolean) => void } | undefined
 	// The status bar's word count and the Word Count dialog it opens (Review ▸ Word count too).
 	words?: { store: DocxWordCountStore; onOpen: () => void } | undefined
+	// Review ▸ Read Aloud: whether it is reading, and the toggle (absent where the browser has no speech engine).
+	readAloud?: { store: ReadAloudStore; onToggle: () => void } | undefined
 	// The input request channel the tabs take part in (docxEditor.logic.ts DocxInputRequest).
 	inputRequest: DocxInputRequest | null
 	requestInput: DocxRequestInput
@@ -308,6 +315,23 @@ function CommandButton({
 		>
 			<Icon />
 		</TooltipIconButton>
+	)
+}
+
+// Review > Speech's Read Aloud: pressed while reading (only it re-renders when reading starts or stops).
+function ReadAloudButton({ store, disabled, onToggle }: { store: ReadAloudStore; disabled: boolean; onToggle: () => void }) {
+	const { t } = useTranslation("preview")
+	const reading = useSyncExternalStore(store.subscribe, store.get)
+
+	return (
+		<RibbonButton
+			label={t("previewDocxReadAloud")}
+			icon={<Volume2Icon />}
+			text={t("previewDocxReadAloud")}
+			pressed={reading}
+			disabled={disabled}
+			onClick={onToggle}
+		/>
 	)
 }
 
@@ -1127,7 +1151,27 @@ export function DocxEditToolbar(props: DocxEditToolbarProps) {
 				})
 			}
 
-			groups.push(...docxReviewGroups(slotProps(REVIEW_SLOT), props.markup, props.onMarkupChange, t, props.protection))
+			const readAloud = props.readAloud
+
+			if (readAloud !== undefined) {
+				groups.push({
+					id: "speech",
+					label: t("previewDocxRibbonSpeech"),
+					icon: Volume2Icon,
+					width: 104,
+					priority: 1,
+					single: true,
+					content: (
+						<ReadAloudButton
+							store={readAloud.store}
+							disabled={props.snapshot === undefined}
+							onToggle={readAloud.onToggle}
+						/>
+					)
+				})
+			}
+
+			groups.push(...docxReviewGroups(slotProps(REVIEW_SLOT), props.markup, props.onMarkupChange, t, props.protection, props.review))
 			break
 		}
 		case "view": {

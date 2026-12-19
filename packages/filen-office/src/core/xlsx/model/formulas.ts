@@ -44,6 +44,10 @@ export class FormulaTable implements XlsxFormulaTable {
 		return this.refs.get(id) ?? null
 	}
 
+	cellMetadata(id: number): number {
+		return this.metadata.get(id) ?? -1
+	}
+
 	// holdsBracket of a formula's text, judged once per text.
 	holdsBracket(id: number): boolean {
 		if (id < 0 || id >= this.count) return false
@@ -76,7 +80,7 @@ export class FormulaTable implements XlsxFormulaTable {
 			sharedIndex: this.sharedIndex(id),
 			ref: this.ref(id),
 			flags: this.flags[id] ?? 0,
-			cellMetadata: this.metadata.get(id) ?? -1,
+			cellMetadata: this.cellMetadata(id),
 			...(inputs?.r1 !== undefined && { r1: inputs.r1 }),
 			...(inputs?.r2 !== undefined && { r2: inputs.r2 }),
 			...(offset !== undefined && { masterOffset: offset })

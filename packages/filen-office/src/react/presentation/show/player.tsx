@@ -11,7 +11,7 @@ import {
 } from "react"
 import type { DocxLinkTarget } from "../../../core/docx/layout/pageData"
 import { EMU_PER_PX } from "../../../core/drawingml/index"
-import type { Action, CustomShow, ShowSettings, SlideRef } from "../../../core/presentation/model"
+import type { Action, CustomShow, Section, ShowSettings, SlideRef } from "../../../core/presentation/model"
 import type { PresentationSessionApi, SlideLayer, SlideRender } from "../../../dom/presentation/protocol"
 import type { PresentationActionActivator, PresentationActionPolicy } from "../links"
 import { isContextMenuKey, pressesControl, type ShowKeyBindings } from "../presenter/keys"
@@ -31,6 +31,8 @@ import { WheelSteps } from "./wheel"
 export interface SlideShowProps {
 	readonly slides: readonly ShowSlide[]
 	readonly customShows: readonly CustomShow[]
+	// The deck's sections (OpenInfo.sections), which section and summary Zooms play.
+	readonly sections?: readonly Section[]
 	readonly renders: ReadonlyMap<SlideRef, SlideRender>
 	// EMU.
 	readonly size: { readonly cx: number; readonly cy: number }
@@ -94,6 +96,7 @@ function playerProps(props: SlideShowProps): PlayerProps {
 	return {
 		slides: props.slides,
 		customShows: props.customShows,
+		...(props.sections === undefined ? {} : { sections: props.sections }),
 		renders: props.renders,
 		size: props.size,
 		painter: props.painter,

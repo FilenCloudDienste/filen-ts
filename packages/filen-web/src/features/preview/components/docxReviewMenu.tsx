@@ -1,15 +1,41 @@
-import type { ReactNode } from "react"
+import { useSyncExternalStore, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { CircleCheckIcon, CircleXIcon, EyeIcon, FileDiffIcon, MessageSquarePlusIcon } from "lucide-react"
 import { isWriteCommand, type DocxEditorCommandType } from "@filen/office/core/docx/edit"
-import { DOCX_MARKUP_MODES, type DocxMarkupMode } from "@filen/office/dom/docx"
+import {
+	DOCX_MARKUP_FILTER_ALL,
+	DOCX_MARKUP_MODES,
+	markupFilterAll,
+	type DocxMarkupFilter,
+	type DocxMarkupMode
+} from "@filen/office/dom/docx"
 import type { DocxToolbarSlotProps } from "@/features/preview/components/docxEditor.logic"
 import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
 import { DocxCommandMenu } from "@/features/preview/components/docxRibbonControls"
 import type { DocxMenuEntry } from "@/features/preview/components/docxRibbon.logic"
 import { MARKUP_LABELS } from "@/features/preview/components/docxViewer.logic"
 import { RibbonButton, RibbonMenuTrigger } from "@/features/office/components/ribbon/ribbonControls"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuRadioGroup, DropdownMenuRadioItem } from "@/components/ui/dropdown-menu"
+import {
+	DropdownMenu,
+	DropdownMenuCheckboxItem,
+	DropdownMenuContent,
+	DropdownMenuGroup,
+	DropdownMenuLabel,
+	DropdownMenuRadioGroup,
+	DropdownMenuRadioItem,
+	DropdownMenuSeparator,
+	DropdownMenuSub,
+	DropdownMenuSubContent,
+	DropdownMenuSubTrigger
+} from "@/components/ui/dropdown-menu"
+import {
+	markupReviewers,
+	toggledMarkupKind,
+	toggledReviewer,
+	type MarkupKind,
+	type ReviewView
+} from "@/features/preview/components/docxReview.logic"
+import type { PreviewKey } from "@/lib/i18n"
 
 // The Word ribbon's Review tab controls (docxRibbonGroups.tsx places them): comments (a new one, stepping through
 // them), tracking (the track changes switch, the markup shown) and changes (stepping through them, accepting or
@@ -51,7 +77,101 @@ export function StepButton({
 	)
 }
 
-export function MarkupMenu({ markup, onMarkupChange }: { markup: DocxMarkupMode; onMarkupChange: (mode: DocxMarkupMode) => void }) {
+const noSubscribe = (): (() => void) => () => undefined
+const allShown = (): DocxMarkupFilter => DOCX_MARKUP_FILTER_ALL
+
+const MARKUP_KINDS: readonly { readonly kind: MarkupKind; readonly label: PreviewKey }[] = [
+	{ kind: "comments", label: "previewDocxShowComments" },
+	{ kind: "insertionsDeletions", label: "previewDocxShowInsertionsDeletions" },
+	{ kind: "formatting", label: "previewDocxShowFormatting" }
+]
+
+// Word's Show Markup: the kinds of markup shown, and whose (Specific People: `reviewers`, "" for none named).
+export function ShowMarkupItems({
+	filter,
+	reviewers,
+	onFilterChange
+}: {
+	filter: DocxMarkupFilter
+	reviewers: readonly string[]
+	onFilterChange: (filter: DocxMarkupFilter) => void
+}) {
+	const { t } = useTranslation("preview")
+
+	return (
+		<>
+			<DropdownMenuSeparator />
+			<DropdownMenuGroup>
+				<DropdownMenuLabel>{t("previewDocxShowMarkup")}</DropdownMenuLabel>
+				{MARKUP_KINDS.map(({ kind, label }) => (
+					<DropdownMenuCheckboxItem
+						key={kind}
+						checked={filter[kind]}
+						onCheckedChange={() => {
+							onFilterChange(toggledMarkupKind(filter, kind))
+						}}
+					>
+						{t(label)}
+					</DropdownMenuCheckboxItem>
+				))}
+				{reviewers.length === 0 ? null : (
+					<DropdownMenuSub>
+						<DropdownMenuSubTrigger>{t("previewDocxShowPeople")}</DropdownMenuSubTrigger>
+						<DropdownMenuSubContent className="w-auto min-w-48">
+							<DropdownMenuCheckboxItem
+								checked={filter.hiddenAuthors.size === 0}
+								onCheckedChange={() => {
+									onFilterChange(toggledReviewer(filter, reviewers))
+								}}
+							>
+								{t("previewDocxShowAllReviewers")}
+							</DropdownMenuCheckboxItem>
+							<DropdownMenuSeparator />
+							{reviewers.map(name => (
+								<DropdownMenuCheckboxItem
+									key={name}
+									checked={!filter.hiddenAuthors.has(name)}
+									onCheckedChange={() => {
+										onFilterChange(toggledReviewer(filter, reviewers, name))
+									}}
+								>
+									<bdi>{name === "" ? t("previewDocxUnknownAuthor") : name}</bdi>
+								</DropdownMenuCheckboxItem>
+							))}
+						</DropdownMenuSubContent>
+					</DropdownMenuSub>
+				)}
+			</DropdownMenuGroup>
+		</>
+	)
+}
+
+// Show Markup of an editor's review state.
+function ReviewMarkupItems({ review }: { review: ReviewView }) {
+	const filter = useSyncExternalStore(review.subscribe, review.filter)
+	const authors = useSyncExternalStore(review.subscribe, review.authors)
+	const unnamed = useSyncExternalStore(review.subscribe, review.unnamed)
+
+	return (
+		<ShowMarkupItems
+			filter={filter}
+			reviewers={markupReviewers(authors, unnamed)}
+			onFilterChange={next => {
+				review.setFilter(next)
+			}}
+		/>
+	)
+}
+
+export function MarkupMenu({
+	markup,
+	onMarkupChange,
+	review
+}: {
+	markup: DocxMarkupMode
+	onMarkupChange: (mode: DocxMarkupMode) => void
+	review?: ReviewView | undefined
+}) {
 	const { t } = useTranslation("preview")
 	const focus = useCommandMenuFocus()
 
@@ -82,14 +202,18 @@ export function MarkupMenu({ markup, onMarkupChange }: { markup: DocxMarkupMode;
 						</DropdownMenuRadioItem>
 					))}
 				</DropdownMenuRadioGroup>
+				{review === undefined ? null : <ReviewMarkupItems review={review} />}
 			</DropdownMenuContent>
 		</DropdownMenu>
 	)
 }
 
-// Accept ▾ or Reject ▾: the change at the caret (then moving to the next, or staying), or every change.
-export function DecideMenu({ accept, ...props }: DocxToolbarSlotProps & { accept: boolean }) {
+// Accept ▾ or Reject ▾: the change at the caret (then moving to the next, or staying), or every change (those Show
+// Markup shows, while it hides any: Word's Accept All Changes Shown).
+export function DecideMenu({ accept, review, ...props }: DocxToolbarSlotProps & { accept: boolean; review?: ReviewView | undefined }) {
 	const { t } = useTranslation("preview")
+	const filter = useSyncExternalStore(review?.subscribe ?? noSubscribe, review?.filter ?? allShown)
+	const filtered = !markupFilterAll(filter)
 	const one = accept ? ("review.accept" as const) : ("review.reject" as const)
 	const all = accept ? ("review.acceptAll" as const) : ("review.rejectAll" as const)
 	const entries: DocxMenuEntry[] = []
@@ -111,7 +235,11 @@ export function DecideMenu({ accept, ...props }: DocxToolbarSlotProps & { accept
 	}
 
 	if (allLabel !== undefined) {
-		entries.push({ label: t(allLabel), disabled: reviewOff(props, all), command: { type: all } })
+		entries.push({
+			label: filtered ? t(accept ? "previewDocxAcceptAllShown" : "previewDocxRejectAllShown") : t(allLabel),
+			disabled: reviewOff(props, all),
+			command: { type: all }
+		})
 	}
 
 	return entries.length === 0 ? null : (

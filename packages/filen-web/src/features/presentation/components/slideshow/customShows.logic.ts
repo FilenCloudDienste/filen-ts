@@ -10,6 +10,8 @@ export interface DraftShow {
 	readonly id: number | undefined
 	readonly name: string
 	readonly slides: readonly SlideRef[]
+	// The show as the deck had it when the dialog opened; absent for a new show.
+	readonly original?: CustomShow
 }
 
 export interface CustomShowsDraft {
@@ -22,7 +24,7 @@ export interface CustomShowsDraft {
 
 export function draftOf(shows: readonly CustomShow[]): CustomShowsDraft {
 	return {
-		shows: shows.map((show, index) => ({ key: index, id: show.id, name: show.name, slides: show.slides })),
+		shows: shows.map((show, index) => ({ key: index, id: show.id, name: show.name, slides: show.slides, original: show })),
 		selected: shows.length === 0 ? undefined : 0,
 		taken: shows.map(show => show.id),
 		nextKey: shows.length
@@ -106,30 +108,75 @@ export function moveSlides(
 	return { slides, positions: moved }
 }
 
+function nameEdited(show: DraftShow): boolean {
+	return show.original === undefined || show.name !== show.original.name
+}
+
+function slidesEdited(show: DraftShow): boolean {
+	const before = show.original?.slides
+
+	return before === undefined || before.length !== show.slides.length || before.some((ref, index) => show.slides[index] !== ref)
+}
+
+// The name kept: a show's own name from the file as it is until edited, an edited or new one trimmed.
+function keptName(show: DraftShow): string {
+	return nameEdited(show) ? show.name.trim() : show.name
+}
+
 export type DraftProblem = "name" | "duplicate" | "empty"
 
-// Why the draft cannot be kept: a show without a name, two by one name (case aside), or a show without slides.
-export function draftProblem(draft: CustomShowsDraft): { readonly key: number; readonly problem: DraftProblem } | undefined {
-	const names = new Set<string>()
+export interface DraftProblemAt {
+	readonly key: number
+	readonly name: string
+	readonly problem: DraftProblem
+}
+
+// Why the draft cannot be kept, the selected show's problem first: a show without a name, a name edited into another
+// show's (case aside), or slides edited down to none. What a show from the file holds untouched (no slides, a name
+// another differs from only by case) is the file's own and stays as it is.
+export function draftProblem(draft: CustomShowsDraft): DraftProblemAt | undefined {
+	const counts = new Map<string, number>()
 
 	for (const show of draft.shows) {
 		const name = show.name.trim().toLowerCase()
 
-		if (name === "") return { key: show.key, problem: "name" }
-		if (names.has(name)) return { key: show.key, problem: "duplicate" }
-		if (show.slides.length === 0) return { key: show.key, problem: "empty" }
+		counts.set(name, (counts.get(name) ?? 0) + 1)
+	}
 
-		names.add(name)
+	const problemOf = (show: DraftShow): DraftProblemAt | undefined => {
+		const name = keptName(show)
+		const folded = name.trim().toLowerCase()
+		const problem: DraftProblem | undefined =
+			folded === ""
+				? "name"
+				: nameEdited(show) && (counts.get(folded) ?? 0) > 1
+					? "duplicate"
+					: show.slides.length === 0 && slidesEdited(show)
+						? "empty"
+						: undefined
+
+		return problem === undefined ? undefined : { key: show.key, name, problem }
+	}
+	const selected = selectedShow(draft)
+	const first = selected === undefined ? undefined : problemOf(selected)
+
+	if (first !== undefined) return first
+
+	for (const show of draft.shows) {
+		const problem = show === selected ? undefined : problemOf(show)
+
+		if (problem !== undefined) return problem
 	}
 
 	return undefined
 }
 
-// The shows to keep: names trimmed, a new show given an id after every one the deck had and the draft holds.
+// The shows to keep: edited and new names trimmed, a new show given an id after every one the deck had and the draft
+// holds.
 export function draftShows(draft: CustomShowsDraft): CustomShow[] {
 	let next = Math.max(-1, ...draft.taken, ...draft.shows.map(show => show.id ?? -1)) + 1
 
-	return draft.shows.map(show => ({ name: show.name.trim(), id: show.id ?? next++, slides: [...show.slides] }))
+	return draft.shows.map(show => ({ name: keptName(show), id: show.id ?? next++, slides: [...show.slides] }))
 }
 
 // Whether keeping the draft changes the deck's shows.

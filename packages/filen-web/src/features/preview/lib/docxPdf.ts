@@ -3,7 +3,7 @@ import type { PageRange } from "@filen/office/core/pdfedit/pageRanges"
 import type { PdfProtection } from "@filen/office/core/pdfwrite"
 import { bytesSource } from "@filen/office/core/opc"
 import type { Slicing } from "@filen/office/core/opc"
-import { macrotaskYield, type DocxMarkupMode, type DocxUnlockedDocument } from "@filen/office/dom/docx"
+import { macrotaskYield, type DocxMarkupFilter, type DocxMarkupMode, type DocxUnlockedDocument } from "@filen/office/dom/docx"
 import {
 	DocxPdfExportError,
 	docxPdfSnapshot,
@@ -126,6 +126,8 @@ export interface DocxPdfMake {
 	// The document as this review mode shows it, its comments as PDF comments where the mode shows them; undefined:
 	// the Final view, without comments.
 	readonly markup?: DocxMarkupMode | undefined
+	// With `markup`, of a file laid out again: what Show Markup shows of it (undefined: everything).
+	readonly markupFilter?: DocxMarkupFilter | undefined
 }
 
 // Makes the PDF in a worker of its own (ended with the export); rejects with a DocxPdfExportError. An unlocked
@@ -148,6 +150,7 @@ export async function makeDocxPdf(source: DocxPdfSource, fileName: string, make:
 				...(make.protection === undefined ? {} : { protection: make.protection }),
 				...(make.pages === undefined ? {} : { pages: make.pages }),
 				...(make.markup === undefined ? {} : { markup: make.markup }),
+				...(make.markup === undefined || make.markupFilter === undefined ? {} : { markupFilter: make.markupFilter }),
 				...(pdfaExport(make.password !== undefined || make.protection !== undefined) ? { pdfa: true } : {}),
 				...(PDF_DETERMINISTIC ? { deterministic: true } : {})
 			},
@@ -183,14 +186,15 @@ let exports = 0
 
 // Makes the PDF and downloads it as "<name>.pdf". `password` encrypts it (a protected document's own), `protection`
 // (chosen for the export) instead of it; `pages` (1-based) are the pages written, undefined for all; `markup`: the
-// document as that review mode shows it (DocxPdfMake.markup).
+// document as that review mode shows it (DocxPdfMake.markup), `markupFilter` what Show Markup shows of it.
 export async function downloadDocxPdf(
 	source: DocxPdfSource,
 	fileName: string,
 	password?: string,
 	protection?: PdfProtection,
 	pages?: readonly PageRange[],
-	markup?: DocxMarkupMode
+	markup?: DocxMarkupMode,
+	markupFilter?: DocxMarkupFilter
 ): Promise<void> {
 	const id = `docx-pdf-${String(++exports)}`
 	const controller = new AbortController()
@@ -224,7 +228,8 @@ export async function downloadDocxPdf(
 			password,
 			protection,
 			pages,
-			markup
+			markup,
+			markupFilter
 		})
 
 		downloadBlob(pdfDownloadName(fileName), result.blob as Blob)

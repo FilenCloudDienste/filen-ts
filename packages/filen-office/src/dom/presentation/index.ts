@@ -97,6 +97,7 @@ export {
 	runPresentationJob,
 	type ConvertJobRequest,
 	type FromPresentationJobsWorker,
+	type HandoutsJobRequest,
 	type JobContext,
 	type JobDefinition,
 	type JobKind,
@@ -106,7 +107,8 @@ export {
 	type JobSession,
 	type PdfJobRequest,
 	type RasterJobRequest,
-	type ToPresentationJobsWorker
+	type ToPresentationJobsWorker,
+	type VideoJobRequest
 } from "./jobs/registry"
 export {
 	closeBitmapsOf,
@@ -145,5 +147,5 @@ export {
 	type PresentationJobsWorkerOptions,
 	type PresentationJobsWorkerScope
 } from "./jobsWorker"
-export { DEFAULT_EXPORT_WIDTH, MAX_EXPORT_WIDTH, MIN_EXPORT_WIDTH, type JobsRealm } from "./raster"
+export { DEFAULT_EXPORT_WIDTH, MAX_EXPORT_WIDTH, MIN_EXPORT_WIDTH, type JobsRealm, type VideoHost, type VideoWriter } from "./raster"
 export type { ConversionLoss, ConversionLossKind } from "../../core/convert/presentation/report"

@@ -1,4 +1,4 @@
-import { slideRef, type Deck, type Refused, type ShapeNode, type SlideNode, type SlideRef, type SourceRef } from "../model"
+import { slideRef, slideViewAids, type Deck, type Refused, type ShapeNode, type SlideNode, type SlideRef, type SourceRef } from "../model"
 import type { DeckChanges, Dirt, PartChanges, Touch } from "./apply"
 import { UNKNOWN_FINGERPRINT, touchKey, type DeckHistory, type Fingerprint, type FingerprintOf, type TouchKey } from "./history"
 import { commentsValue } from "../comments"
@@ -299,6 +299,8 @@ function presentationValue(deck: Deck, what: string): unknown {
 			return deck.layouts.map(ref => [ref, deck.nodes.get(ref)?.parent])
 		case "themes":
 			return customThemesValue(deck)
+		case "viewAids":
+			return slideViewAids(deck)
 		default:
 			return undefined
 	}

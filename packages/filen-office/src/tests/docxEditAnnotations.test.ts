@@ -13,6 +13,7 @@ import { NAMESPACES, buildDocx, p } from "./docxSynthetic"
 import { STYLES_PART } from "./docxEditFixtures"
 import { layOut } from "./layoutFixtures"
 import { pagedEditor, settleAll } from "./pagedFixtures"
+import { FRAGMENT_INTS, FragmentInt } from "@filen/office/core/text"
 import { budget, cpuMs, percentile } from "./timing"
 
 interface Opened {
@@ -230,6 +231,39 @@ describe("live annotations (EditAnnotations)", () => {
 	})
 })
 
+describe("revision marks in the editor (Show Markup)", () => {
+	// Tracked looks of the styles the first page's text is drawn with.
+	const pageLooks = (editor: PagedEditor): number[] => {
+		const info = editor.layout.styleInfo
+		const looks = new Set<number>()
+		const text = editor.page(0)?.text
+
+		for (let k = 0; k < (text?.fragmentCount ?? 0); k++)
+			looks.add(info[text?.fragmentInts[k * FRAGMENT_INTS + FragmentInt.STYLE] ?? -1]?.revision ?? 0)
+
+		return [...looks].filter(look => look !== 0).sort()
+	}
+
+	it("lays the pages out again without a hidden reviewer's marks, and with them once shown", async () => {
+		const { editor } = await open(ANNOTATED)
+
+		editor.setView(RevisionView.Markup)
+		await settleAll(editor)
+
+		const marked = pageLooks(editor)
+
+		expect(marked).toHaveLength(2)
+		expect(editor.setRevisionMarks({ insertionsDeletions: true, hiddenAuthors: new Set(["Cy"]) })).toBe(true)
+		await settleAll(editor)
+		expect(pageLooks(editor)).toEqual([marked.find(look => (look & 7) === 1)])
+		// The same marks again change nothing.
+		expect(editor.setRevisionMarks({ insertionsDeletions: true, hiddenAuthors: new Set(["Cy"]) })).toBe(false)
+		expect(editor.setRevisionMarks({ insertionsDeletions: true, hiddenAuthors: new Set() })).toBe(true)
+		await settleAll(editor)
+		expect(pageLooks(editor)).toEqual(marked)
+	})
+})
+
 const MARGINS = '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>'
 const NOTE_SEPARATORS =
 	'<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>' +
@@ -398,6 +432,21 @@ describe("what a formatting change changed, value by value", () => {
 		])
 		expect(await formatOf(run('<w:color w:val="ff0000"/><w:b/>', '<w:color w:val="FF0000"/>'))).toEqual([
 			{ kind: "toggle", property: "bold", on: true }
+		])
+		expect(
+			await formatOf(
+				run('<w:outline/><w:emboss/><w:w w:val="150"/><w:kern w:val="28"/><w:position w:val="-6"/>', '<w:w w:val="100"/>')
+			)
+		).toEqual([
+			{ kind: "toggle", property: "outline", on: true },
+			{ kind: "toggle", property: "emboss", on: true },
+			{ kind: "scale", percent: 150 },
+			{ kind: "kerning", points: 14 },
+			{ kind: "raise", points: -3 }
+		])
+		// Scaled or kerned out of range: compared as they show.
+		expect(await formatOf(run('<w:w w:val="0"/><w:kern w:val="-2"/><w:position w:val="4"/>', ""))).toEqual([
+			{ kind: "raise", points: 2 }
 		])
 		// Single line spacing set and then not: the same spacing.
 		expect(await formatOf(paragraph('<w:jc w:val="center"/>', '<w:spacing w:line="240" w:lineRule="auto"/>'))).toEqual([

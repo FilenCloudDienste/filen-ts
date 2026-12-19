@@ -12,7 +12,14 @@ import {
 	type PagedEditor
 } from "@filen/office/core/docx/paged"
 import { LINE_FLOATS } from "@filen/office/core/text"
-import { RECT_FLOATS } from "@filen/office/dom/docx"
+import {
+	DOCX_MARKUP_FILTER_ALL,
+	RECT_FLOATS,
+	markupFilterAll,
+	markupShowsComment,
+	markupShowsRevision,
+	type DocxMarkupFilter
+} from "@filen/office/dom/docx"
 import { indexAnnotations, placeBalloons, type BalloonLayout, type DocxAnnotationIndex, type DocxPageFrame } from "@filen/office/react/docx"
 import type { AnyNamespaceKey, PreviewKey } from "@/lib/i18n"
 import { formatShortDate } from "@/lib/formatDate"
@@ -166,7 +173,13 @@ function barX(editor: PagedEditor, index: number): number {
 	return Number.isFinite(left) ? Math.max(2, left - 12) : 2
 }
 
-function buildPage(editor: PagedEditor, data: EditAnnotationData, index: DocxAnnotationIndex, frame: DocxPageFrame): ReviewPage {
+function buildPage(
+	editor: PagedEditor,
+	data: EditAnnotationData,
+	index: DocxAnnotationIndex,
+	frame: DocxPageFrame,
+	filter: DocxMarkupFilter | undefined
+): ReviewPage {
 	const entry = index.pages.get(frame.index)
 	const threads: ReviewAnchor[] = []
 	const changes: ReviewChangeAnchor[] = []
@@ -185,6 +198,8 @@ function buildPage(editor: PagedEditor, data: EditAnnotationData, index: DocxAnn
 	}
 
 	for (const revision of data.revisions) {
+		if (filter !== undefined && !markupShowsRevision(filter, revision.kind, data.authors[revision.author])) continue
+
 		for (let rect = revision.firstRect; rect < revision.firstRect + revision.rectCount; rect++) {
 			if (data.rectPages[rect] === frame.index) {
 				revisions.push(revision)
@@ -232,6 +247,8 @@ export class ReviewView {
 	private threadsValue: ReadonlyMap<string, DocxCommentThread> = NO_THREADS
 	private threadsVersion = -1
 	private authorsValue: readonly string[] = NO_AUTHORS
+	private unnamedValue = false
+	private filterValue: DocxMarkupFilter = DOCX_MARKUP_FILTER_ALL
 	private asideValue = false
 	private activeValue: string | null = null
 	private frameId = 0
@@ -277,6 +294,34 @@ export class ReviewView {
 
 	// Reviewers by colour index (the same list while no one new joined).
 	readonly authors = (): readonly string[] => this.authorsValue
+
+	// Whether a comment or change names no author.
+	readonly unnamed = (): boolean => this.unnamedValue
+
+	// What the markup shows (Word's Review > Show Markup).
+	readonly filter = (): DocxMarkupFilter => this.filterValue
+
+	// Shows only what `filter` leaves of the comments and changes: the balloons, bars and highlights here, and the
+	// marks of insertions and deletions the editor lays out.
+	setFilter(filter: DocxMarkupFilter): void {
+		if (filter === this.filterValue) return
+
+		this.filterValue = filter
+		this.editor.setRevisionMarks(filter)
+		this.pages.clear()
+		this.notify()
+		this.schedule()
+	}
+
+	// The thread (its first comment's id) comment `id` is in, when the markup shows it.
+	shownThread(id: string): string | undefined {
+		const thread = this.comments.threadOf(id)
+		const filter = this.filterValue
+
+		return thread === undefined || markupFilterAll(filter) || markupShowsComment(filter, this.comments.comment(thread)?.author)
+			? thread
+			: undefined
+	}
 
 	// Balloons have room beside the pages (else threads open in a popover).
 	readonly aside = (): boolean => this.asideValue
@@ -374,10 +419,12 @@ export class ReviewView {
 
 		if (frames.some((frame, k) => this.pages.get(frame.index)?.key !== keys[k])) {
 			const data = this.annotations.read(frames.map(frame => frame.index))
-			const index = indexAnnotations(data)
+			const filter = markupFilterAll(this.filterValue) ? undefined : this.filterValue
+			const index = indexAnnotations(data, filter)
 
-			if (data.authors.length !== this.authorsValue.length) {
+			if (data.authors.length !== this.authorsValue.length || data.unnamed !== this.unnamedValue) {
 				this.authorsValue = [...data.authors]
+				this.unnamedValue = data.unnamed
 				changed = true
 			}
 
@@ -387,7 +434,7 @@ export class ReviewView {
 
 				if (cached?.key === key) return
 
-				const built = buildPage(this.editor, data, index, frame)
+				const built = buildPage(this.editor, data, index, frame, filter)
 				const keep = cached !== undefined && samePage(cached.page, built)
 
 				this.pages.set(frame.index, {
@@ -443,6 +490,35 @@ export class ReviewView {
 	}
 }
 
+// The kinds of markup Show Markup switches.
+export type MarkupKind = "comments" | "insertionsDeletions" | "formatting"
+
+export function toggledMarkupKind(filter: DocxMarkupFilter, kind: MarkupKind): DocxMarkupFilter {
+	return { ...filter, [kind]: !filter[kind] }
+}
+
+// The reviewers Specific People lists: names trimmed, each once, in colour order, then ("" for none) comments and
+// changes without one when there are any.
+export function markupReviewers(authors: readonly string[], unnamed: boolean): string[] {
+	const names = new Set(authors.map(name => name.trim()))
+
+	if (unnamed) names.add("")
+
+	return [...names]
+}
+
+// Specific People: one reviewer shown or hidden, or (`name` undefined: All Reviewers) everyone shown, else everyone
+// hidden once all show.
+export function toggledReviewer(filter: DocxMarkupFilter, reviewers: readonly string[], name?: string): DocxMarkupFilter {
+	if (name === undefined) return { ...filter, hiddenAuthors: new Set(filter.hiddenAuthors.size === 0 ? reviewers : []) }
+
+	const hidden = new Set(filter.hiddenAuthors)
+
+	if (!hidden.delete(name)) hidden.add(name)
+
+	return { ...filter, hiddenAuthors: hidden }
+}
+
 const VIEWS = new WeakMap<PagedEditor, ReviewView>()
 const SUBSCRIBERS = new WeakMap<PagedEditor, (listener: () => void) => () => void>()
 
@@ -476,13 +552,15 @@ export function reviewDate(date: string | undefined): string {
 	return date === undefined || date.length === 0 ? "" : formatShortDate(date)
 }
 
-// The thread whose text holds position `pos` of story `story`, innermost first: its first comment's id.
-export function threadAt(comments: DocxComments, story: number, pos: number): string | undefined {
+// The thread whose text holds position `pos` of story `story`, innermost first: its first comment's id. `filter`:
+// only threads it shows.
+export function threadAt(comments: DocxComments, story: number, pos: number, filter?: DocxMarkupFilter): string | undefined {
 	let found: string | undefined
 	let width = Infinity
+	const shown = filter === undefined || markupFilterAll(filter) ? undefined : filter
 
 	for (const thread of comments.threads()) {
-		if (thread.comment.story !== story) continue
+		if (thread.comment.story !== story || (shown !== undefined && !markupShowsComment(shown, thread.comment.author))) continue
 
 		const anchor = comments.anchor(thread.id)
 
@@ -656,6 +734,10 @@ const TOGGLE_KEYS: Readonly<Record<EditFormatToggle, readonly [ReviewKey, Review
 	italic: ["previewDocxFormatItalic", "previewDocxFormatNotItalic"],
 	strike: ["previewDocxFormatStrike", "previewDocxFormatNotStrike"],
 	doubleStrike: ["previewDocxFormatDoubleStrike", "previewDocxFormatNotDoubleStrike"],
+	outline: ["previewDocxFormatOutline", "previewDocxFormatNotOutline"],
+	shadow: ["previewDocxFormatShadow", "previewDocxFormatNotShadow"],
+	emboss: ["previewDocxFormatEmboss", "previewDocxFormatNotEmboss"],
+	imprint: ["previewDocxFormatEngrave", "previewDocxFormatNotEngrave"],
 	smallCaps: ["previewDocxFormatSmallCaps", "previewDocxFormatNotSmallCaps"],
 	caps: ["previewDocxFormatCaps", "previewDocxFormatNotCaps"],
 	hidden: ["previewDocxFormatHidden", "previewDocxFormatNotHidden"]
@@ -708,7 +790,17 @@ const INDENT_KEYS: Readonly<Record<string, ReviewKey>> = {
 	hanging: "previewDocxFormatIndentHanging"
 }
 
-const FONT_KINDS: ReadonlySet<EditFormatItem["kind"]> = new Set(["font", "size", "toggle", "underline", "position", "characterSpacing"])
+const FONT_KINDS: ReadonlySet<EditFormatItem["kind"]> = new Set([
+	"font",
+	"size",
+	"toggle",
+	"underline",
+	"position",
+	"characterSpacing",
+	"scale",
+	"kerning",
+	"raise"
+])
 
 // A colour as Word names it: a theme colour (lighter or darker), a standard colour, Auto, else its RGB.
 export function reviewColorName(color: EditFormatColor, t: ReviewTranslate): string {
@@ -782,6 +874,14 @@ function itemWords(
 			return item.points === 0
 				? t("previewDocxFormatNormalSpacing")
 				: t(item.points > 0 ? "previewDocxFormatExpanded" : "previewDocxFormatCondensed", { points: number(Math.abs(item.points)) })
+		case "scale":
+			return t("previewDocxFormatScale", { percent: number(item.percent) })
+		case "kerning":
+			return item.points === 0 ? t("previewDocxFormatNoKerning") : t("previewDocxFormatKerning", { points: number(item.points) })
+		case "raise":
+			return item.points === 0
+				? t("previewDocxFormatNotRaised")
+				: t(item.points > 0 ? "previewDocxFormatRaised" : "previewDocxFormatLowered", { points: number(Math.abs(item.points)) })
 		case "color":
 			return t("previewDocxFormatFontColor", { color: reviewColorName(item.color, t) })
 		case "underlineColor":

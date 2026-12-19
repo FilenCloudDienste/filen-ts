@@ -481,6 +481,53 @@ describe("an .xlsb read into an .xlsx", () => {
 		expect(parts(xlsx)["xl/worksheets/sheet1.xml"]).toContain('<c r="A1"><v>3</v></c>')
 	})
 
+	it("keeps a split window: a BrtPane without fFrozen, its position in twips", async () => {
+		const paned = async (pane: readonly number[]): Promise<string> => {
+			const view = [
+				...u16(0x5c),
+				...u32(0),
+				...u32(0),
+				...u32(0),
+				64,
+				0,
+				...u16(0),
+				...u16(100),
+				...u16(0),
+				...u16(0),
+				...u16(0),
+				...u32(0)
+			]
+			const sheet = [
+				...rec(129),
+				...rec(133),
+				...rec(137, view),
+				...rec(151, pane),
+				...rec(138),
+				...rec(134),
+				...rec(145),
+				...rec(146),
+				...rec(130)
+			]
+			const { xlsx } = await xlsbToXlsx(
+				xlsbPackage({ workbook: [...rec(131), ...bundle("S", "rId1"), ...rec(132)], sheets: [{ bytes: sheet }] })
+			)
+
+			return parts(xlsx)["xl/worksheets/sheet1.xml"] ?? ""
+		}
+
+		// 1500 twips across and 2250.5 down, the bottom-right pane from C31.
+		expect(await paned([...f64(1500), ...f64(2250.5), ...u32(30), ...u32(2), ...u32(0), 0x00])).toContain(
+			'<pane xSplit="1500" ySplit="2250.5" topLeftCell="C31" activePane="bottomRight" state="split"/>'
+		)
+		// Columns only: no ySplit, the top-right pane active.
+		expect(await paned([...f64(960), ...f64(0), ...u32(0), ...u32(4), ...u32(1), 0x00])).toContain(
+			'<pane xSplit="960" topLeftCell="E1" activePane="topRight" state="split"/>'
+		)
+		// No position, or one that is not a number: no pane.
+		expect(await paned([...f64(0), ...f64(0), ...u32(0), ...u32(0), ...u32(3), 0x00])).not.toContain("<pane")
+		expect(await paned([...f64(Number.NaN), ...f64(300), ...u32(0), ...u32(0), ...u32(3), 0x00])).not.toContain("<pane")
+	})
+
 	it("keeps what a protected sheet still allows, and the defaults past a short protection record", async () => {
 		const protectedSheet = async (flags: readonly number[]): Promise<string> => {
 			const sheet = [...rec(129), ...rec(145), ...rec(146), ...rec(535, [...u16(0), ...u32(1), ...flags]), ...rec(130)]

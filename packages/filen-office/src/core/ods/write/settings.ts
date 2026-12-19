@@ -3,8 +3,9 @@ import type { XlsxSheetView } from "../../xlsx/model/types"
 import { escapeAttribute, Namespaces, parseXml, XmlEditor, type XmlDocument } from "../../xml/index"
 
 // settings.xml written again where the view an edit changed is held (ODF 1.3 Part 3 §3.10, LibreOffice's
-// "ooo:view-settings"): the active sheet, and per sheet its frozen panes, scroll position, active cell, zoom and grid,
-// as settings.ts reads them; and whether it calculates automatically ("ooo:configuration-settings" AutoCalculate).
+// "ooo:view-settings"): the active sheet, and per sheet its frozen or split panes, scroll position, active cell, zoom and grid,
+// as settings.ts reads them; whether row and column headers show (the view's HasColumnRowHeaders, one for every
+// sheet); and whether it calculates automatically ("ooo:configuration-settings" AutoCalculate).
 // Every other byte stays as it was.
 
 export interface SheetViewState {
@@ -21,9 +22,9 @@ interface Item {
 	readonly value: string
 }
 
-// The items a sheet's view comes to (settings.ts view() read backwards); with split, the source's split pane items
-// stay as they are.
-function viewItems(view: XlsxSheetView, split = false): Item[] {
+// The items a sheet's view comes to (settings.ts view() read backwards): frozen panes (split mode 2), else a split
+// window (mode 1, positions in pixels), else none.
+function viewItems(view: XlsxSheetView): Item[] {
 	const items: Item[] = [
 		{ name: "CursorPositionX", type: "int", value: String(view.activeCol) },
 		{ name: "CursorPositionY", type: "int", value: String(view.activeRow) },
@@ -33,9 +34,26 @@ function viewItems(view: XlsxSheetView, split = false): Item[] {
 		{ name: "ShowGrid", type: "boolean", value: view.gridLines ? "true" : "false" }
 	]
 
-	if (split) return items
-
 	const frozen = view.frozen
+	const split = frozen === null ? view.split : undefined
+
+	if (split !== undefined) {
+		const x = Math.max(0, Math.round(split.x))
+		const y = Math.max(0, Math.round(split.y))
+
+		items.push(
+			{ name: "HorizontalSplitMode", type: "short", value: x > 0 ? "1" : "0" },
+			{ name: "VerticalSplitMode", type: "short", value: y > 0 ? "1" : "0" },
+			{ name: "HorizontalSplitPosition", type: "int", value: String(x) },
+			{ name: "VerticalSplitPosition", type: "int", value: String(y) },
+			{ name: "ActiveSplitRange", type: "short", value: y > 0 ? (x > 0 ? "3" : "2") : x > 0 ? "1" : "2" },
+			{ name: "PositionRight", type: "int", value: String(x > 0 ? split.topLeftCol : 0) },
+			{ name: "PositionBottom", type: "int", value: String(y > 0 ? split.topLeftRow : 0) }
+		)
+
+		return items
+	}
+
 	const cols = frozen?.cols ?? 0
 	const rows = frozen?.rows ?? 0
 
@@ -86,7 +104,8 @@ export function emptySettings(version: string | undefined): string {
 	return `<?xml version="1.0" encoding="UTF-8"?><office:document-settings xmlns:office="${OdfNs.office}" xmlns:config="${OdfNs.config}" xmlns:ooo="${OdfNs.ooo}"${version === undefined ? "" : ` office:version="${escapeAttribute(version)}"`}><office:settings>${viewSetMarkup("config:")}</office:settings></office:document-settings>`
 }
 
-// settings.xml with the views given, and AutoCalculate where `autoCalculate` is given; null when nothing in it
+// settings.xml with the views given, AutoCalculate where `autoCalculate` is given and HasColumnRowHeaders where
+// `headings` is; null when nothing in it
 // changes. A settings.xml without a view (no office:settings, no ooo:view-settings, no Views or no entry in it) gets
 // the levels it lacks, as emptySettings has them, and is kept only when the views given then change something.
 export function writeSettings(
@@ -95,6 +114,7 @@ export function writeSettings(
 	activeChanged: boolean,
 	sheets: readonly SheetViewState[],
 	autoCalculate?: boolean,
+	headings?: boolean,
 	grown = false
 ): Uint8Array | null {
 	const document = parseXml(bytes)
@@ -150,7 +170,7 @@ export function writeSettings(
 		if (declared.get(prefix.slice(0, -1)) !== OdfNs.config) editor.setAttribute(root, `xmlns:${prefix.slice(0, -1)}`, OdfNs.config)
 		if (!declared.has("ooo")) editor.setAttribute(root, "xmlns:ooo", OdfNs.ooo)
 
-		return writeSettings(editor.serialize(), activeSheet, activeChanged, sheets, autoCalculate, true)
+		return writeSettings(editor.serialize(), activeSheet, activeChanged, sheets, autoCalculate, headings, true)
 	}
 
 	const setItems = (entry: number, items: readonly Item[]): void => {
@@ -176,21 +196,8 @@ export function writeSettings(
 		if (added.length > 0) editor.append(entry, added.join(""))
 	}
 
-	// A split (mode 1 on either axis, LibreOffice's SC_SPLIT_NORMAL; Excel's pane state "split") reads as no frozen
-	// pane: an unfrozen view keeps it as the source has it, a freeze replaces it as in Excel.
-	const splitIn = (entry: number): boolean => {
-		for (const child of elements(document, entry)) {
-			if (!config(child, "config-item")) continue
-
-			const name = nameOf(child)
-
-			if ((name === "HorizontalSplitMode" || name === "VerticalSplitMode") && document.textContent(child).trim() === "1") return true
-		}
-
-		return false
-	}
-
 	if (activeChanged) setItems(view, [{ name: "ActiveTable", type: "string", value: activeSheet }])
+	if (headings !== undefined) setItems(view, [{ name: "HasColumnRowHeaders", type: "boolean", value: headings ? "true" : "false" }])
 
 	if (autoCalculate !== undefined && settings !== undefined) {
 		const item: Item = { name: "AutoCalculate", type: "boolean", value: autoCalculate ? "true" : "false" }
@@ -223,7 +230,7 @@ export function writeSettings(
 		if (entry !== undefined && sheet.name !== sheet.sourceName) editor.setAttribute(entry, `${prefix}name`, sheet.name)
 		if (!sheet.changed) continue
 
-		if (entry !== undefined) setItems(entry, viewItems(sheet.view, sheet.view.frozen === null && splitIn(entry)))
+		if (entry !== undefined) setItems(entry, viewItems(sheet.view))
 		else
 			fresh.push(
 				`<${prefix}config-item-map-entry ${prefix}name="${escapeAttribute(sheet.name)}">${viewItems(sheet.view)
@@ -245,14 +252,21 @@ export function writeSettings(
 export function sameView(a: XlsxSheetView, b: XlsxSheetView): boolean {
 	const frozen = (view: XlsxSheetView): string =>
 		view.frozen === null ? "" : `${view.frozen.rows},${view.frozen.cols},${view.frozen.topLeftRow},${view.frozen.topLeftCol}`
+	// Frozen panes win over a split window, as viewItems writes them.
+	const split = (view: XlsxSheetView): string =>
+		view.split === undefined || view.frozen !== null
+			? ""
+			: `${view.split.x},${view.split.y},${view.split.topLeftRow},${view.split.topLeftCol}`
 
 	return (
 		frozen(a) === frozen(b) &&
+		split(a) === split(b) &&
 		a.topRow === b.topRow &&
 		a.leftCol === b.leftCol &&
 		a.activeRow === b.activeRow &&
 		a.activeCol === b.activeCol &&
 		a.zoom === b.zoom &&
-		a.gridLines === b.gridLines
+		a.gridLines === b.gridLines &&
+		a.headings === b.headings
 	)
 }

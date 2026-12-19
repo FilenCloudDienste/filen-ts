@@ -74,9 +74,13 @@ export function parseSecurityChoice(value: unknown): PdfSecurityChoice | null {
 }
 
 function parseQuery(value: unknown): RedactionQuery | null {
-	return isRecord(value) && isRedactionTerms(value["terms"]) && isRedactionPresets(value["presets"])
-		? { terms: value["terms"], presets: value["presets"] }
-		: null
+	if (!isRecord(value) || !isRedactionTerms(value["terms"]) || !isRedactionPresets(value["presets"])) return null
+
+	const patterns = value["patterns"]
+
+	if (patterns === undefined) return { terms: value["terms"], presets: value["presets"] }
+
+	return isRedactionTerms(patterns) ? { terms: value["terms"], presets: value["presets"], patterns } : null
 }
 
 // The text lines of a page with their characters' edges (left to right), from its structured text.

@@ -23,6 +23,10 @@ export type DocNotConvertedKind =
 	| "damagedContent"
 	// A VBA project (macros), which a .docx cannot hold.
 	| "macros"
+	// The VBA project's signatures, none of which could be carried over: the copy's macros are unsigned.
+	| "macroSignature"
+	// A VBA project signature that could not be carried over while another one was: the copy's macros stay signed.
+	| "macroSignaturePartial"
 	// A template's AutoText document, which the package does not carry.
 	| "autoText"
 

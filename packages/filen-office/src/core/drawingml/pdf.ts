@@ -29,10 +29,9 @@ import {
 import {
 	averageColor,
 	blockTop,
-	bodyFrame,
-	bodyWarp,
 	boundsThrough,
 	clamp,
+	ELLIPSIS,
 	finite,
 	index,
 	insetOf,
@@ -44,7 +43,6 @@ import {
 	mixRgba,
 	modify,
 	patternCoverage,
-	placeLines,
 	presetDashes,
 	PX_PER_PT,
 	recolorPixels,
@@ -53,7 +51,8 @@ import {
 	runPx,
 	runShown,
 	stopCount,
-	type RunBudget
+	type RunBudget,
+	warpedBody
 } from "./paintShared"
 import { averageShade } from "./shade"
 import { layoutBlock } from "./textBlock"
@@ -1032,7 +1031,12 @@ class DrawingPainter {
 			for (let r = 0; r < count; r++) {
 				const run = runs[r]
 
-				if (run !== undefined && run !== null) await this.prepare(runShown(run), run)
+				if (run !== undefined && run !== null) {
+					await this.prepare(runShown(run), run)
+
+					// A body cut short by vertOverflow ellipsis may end any of its runs with one.
+					if (body.verticalOverflow === "ellipsis") await this.prepare(ELLIPSIS, run)
+				}
 			}
 
 			budget -= count
@@ -1048,13 +1052,12 @@ class DrawingPainter {
 			)
 		}
 		const box = this.box(f)
-		const frame = bodyFrame(body, text.paragraphs, box, this.runs, measure)
+		const warped = warpedBody(body, text.paragraphs, text.warp, box, this.runs, measure)
 
-		if (frame === null) return
+		if (warped === null) return
 
+		const { frame, lines, warp } = warped
 		const { rotation, cx, cy, scale } = frame
-		const lines = placeLines(frame, measure)
-		const warp = bodyWarp(text.warp, lines, box, body.vertical)
 		const page = this.page
 
 		page.saveState()
@@ -1068,6 +1071,11 @@ class DrawingPainter {
 		}
 
 		if (warp !== undefined) page.concat(warp)
+		else if (frame.clip !== undefined) {
+			const [left, top, right, bottom] = frame.clip
+
+			page.rect(left, top, right - left, bottom - top).clip()
+		}
 
 		for (const { line, baseline, pieces } of lines) {
 			for (const piece of pieces) {

@@ -22,6 +22,7 @@ import type {
 	Section,
 	SlideNode,
 	SlideRef,
+	SlideViewAids,
 	ShowSettings,
 	SourceRef,
 	TableCellProps,
@@ -664,6 +665,16 @@ export type MediaOp =
 	  }
 	| { readonly family: "media"; readonly kind: "setPoster"; readonly target: ShapeRef; readonly poster: InsertedImage }
 	| { readonly family: "media"; readonly kind: "setPlayback"; readonly target: ShapeRef; readonly playback: MediaPlayback }
+	// Recorded narration (Record Slide Show), PresentationML only: the audio `media` (its durationMs required) inserted
+	// as `shape` on `slide`, hidden while stopped, marked as narration (p:audio isNarration, ECMA-376 §19.5.1) and
+	// played from its start as the main sequence's first effect, once the slide is in.
+	| {
+			readonly family: "media"
+			readonly kind: "insertNarration"
+			readonly slide: SlideRef
+			readonly shape: ShapeNode
+			readonly media: InsertedMedia
+	  }
 
 export type NotesOp = {
 	readonly family: "notes"
@@ -1019,6 +1030,8 @@ export type MediaTimingOp =
 export type PresentationOp =
 	| { readonly family: "presentation"; readonly kind: "setShow"; readonly show: ShowSettings }
 	| { readonly family: "presentation"; readonly kind: "setCustomShows"; readonly shows: readonly CustomShow[] }
+	// The slide view's grid, drawing guides and their visibility (p:viewPr in viewProps.xml).
+	| { readonly family: "presentation"; readonly kind: "setViewAids"; readonly aids: SlideViewAids }
 
 // Several ops as one step, applied in order and all or nothing: a refusal undoes the ones before it, in reverse,
 // and refuses the batch. Its inverse is its ops' inverses, the last op's first.

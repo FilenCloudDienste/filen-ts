@@ -23,6 +23,10 @@ import type { SlideRender } from "./output"
 //   4: two columns of two rows; 6: two columns of three rows; 9: three columns of three rows.
 // Cells are parted by 0.25 in; each slide is fitted into its cell with its proportions kept, centred, and framed by a
 // 1 px line. A page holds `perPage` slides (the last page the rest): ceil(N / perPage) pages.
+//
+// Under the slides, each handout page draws the deck's handout master (§19.3.1.24 handoutMaster), as PowerPoint and
+// Impress print it: its background and art, and its header, footer, date and page-number placeholders as its hf
+// (§19.3.1.25) shows them (each shown when hf is absent), the page-number fields showing the page's number (from 1).
 
 export const HANDOUT_LAYOUTS = [1, 2, 3, 4, 6, 9] as const
 
@@ -84,6 +88,13 @@ export interface NotesPageExport {
 	readonly height: number
 	readonly slideBox?: Box
 	readonly slideAfter: number
+}
+
+// A handout page's handout master as rendered, in handout-page px (the deck's notes size), with the page's size.
+export interface HandoutMasterExport {
+	readonly page: SlideExport
+	readonly width: number
+	readonly height: number
 }
 
 // The deck as an export reads it.

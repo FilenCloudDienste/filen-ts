@@ -2,8 +2,8 @@ import { bytesSource, type ByteSource, type OpcPackage, type Slicing, type ZipAr
 import type { SmartArtDefRef } from "../../core/presentation/edit/ops"
 import type { SmartArtInfo } from "../../core/smartart/edit"
 import {
-	DEFAULT_SLIDE_GRID,
 	PresentationError,
+	slideViewAids,
 	type Deck,
 	type DeckVariant,
 	type Format,
@@ -31,10 +31,11 @@ import { designInfo, designLayouts } from "../../core/presentation/edit/apply/de
 import { chartCapability } from "./engine/chart"
 import { reviewCapability } from "./engine/review"
 import { outlineCapability } from "./engine/outline"
+import { accessibilityCapability } from "./engine/accessibility"
 import { geometryCapability } from "./engine/geometry"
 import { pictureCapability } from "./engine/picture"
 import { clipCapability } from "./engine/clip"
-import { convertCapability } from "./engine/convert"
+import { convertCapability, pptxCopyKeepsMacros } from "./engine/convert"
 import { embeddedCapability } from "./engine/embedded"
 import { editCapability } from "./engine/edit"
 import { findCapability } from "./engine/find"
@@ -115,7 +116,9 @@ export const PRESENTATION_LANES: { readonly [M in PresentationMethod]: Lane } = 
 	freshParts: "background",
 	review: "priority",
 	outline: "priority",
+	accessibility: "background",
 	notesPage: "background",
+	handoutMaster: "background",
 	embeddedObjects: "background",
 	embeddedFile: "background"
 }
@@ -188,10 +191,11 @@ export type SaveCapability = Capability<"save" | "commitSaved" | "setPassword">
 export type MediaCapability = Capability<"media" | "registerMedia">
 export type ShowCapability = Capability<"timegraph" | "layers">
 export type FindCapability = Capability<"find" | "text" | "outlineText">
-export type JobsCapability = Capability<"jobsPort" | "notesPage">
+export type JobsCapability = Capability<"jobsPort" | "notesPage" | "handoutMaster">
 export type ConvertCapability = Capability<"freshParts">
 export type ReviewCapability = Capability<"review">
 export type OutlineCapability = Capability<"outline">
+export type AccessibilityCapability = Capability<"accessibility">
 export type PictureCapability = Capability<"pictureFormat">
 export type GeometryCapability = Capability<"shapeGeometry">
 export type ClipCapability = Capability<"clip" | "clipParts" | "clipSlides">
@@ -253,6 +257,7 @@ export const CAPABILITIES = {
 	geometry: geometryCapability satisfies GeometryCapability,
 	review: reviewCapability satisfies ReviewCapability,
 	outline: outlineCapability satisfies OutlineCapability,
+	accessibility: accessibilityCapability satisfies AccessibilityCapability,
 	clip: clipCapability satisfies ClipCapability,
 	embedded: embeddedCapability
 } as const
@@ -284,6 +289,7 @@ export const METHOD_HANDLERS: Handlers = {
 	...CAPABILITIES.review,
 	...CAPABILITIES.clip,
 	...CAPABILITIES.outline,
+	...CAPABILITIES.accessibility,
 	...CAPABILITIES.embedded,
 	smartArtPreview: (context, ...args) => context.session.services.smartart.smartArtPreview(context, ...args),
 	smartArtInfo: (context, ...args) => context.session.services.smartart.smartArtInfo(context, ...args),
@@ -322,8 +328,9 @@ export function openInfo(deck: Deck, opened: OpenedPackage, viewOnly = opened.vi
 		packageBytes: opened.bytes,
 		source: opened.sourceKind,
 		show: deck.show,
-		grid: deck.grid ?? DEFAULT_SLIDE_GRID,
-		design: designInfo(deck, part => pptxParts(deck)?.theme(part))
+		...slideViewAids(deck),
+		design: designInfo(deck, part => pptxParts(deck)?.theme(part)),
+		...(pptxCopyKeepsMacros(deck) ? { pptxCopyExtension: "pptm" as const } : {})
 	}
 }
 

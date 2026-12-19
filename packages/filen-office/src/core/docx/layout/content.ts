@@ -24,7 +24,7 @@ import {
 } from "./fields"
 import { TAB_LEADERS } from "./geometry"
 import { objectAt, ObjectKind, type ObjectSizer, type ObjectTable } from "./objects"
-import { TrackedLook, revisionLook, shadingDark, type CharGrid, type RunStyles } from "./styles"
+import { TrackedLook, revisionLook, revisionMarked, shadingDark, type CharGrid, type RevisionMarks, type RunStyles } from "./styles"
 import { uprightAscent } from "./turns"
 import { halfPoints, points, twips } from "./units"
 
@@ -264,6 +264,8 @@ export interface ContentServices {
 	readonly memoKey: (part: number, item: number) => number
 	// The index of a tracked change's author (-1 for none), numbered as reviewers are.
 	readonly authors: (name: string | undefined) => number
+	// Which changes the Markup view marks (default all).
+	readonly marks?: RevisionMarks
 	// The time DATE and TIME fields show (LayoutOptions.date), read once per layout.
 	readonly now: Date
 }
@@ -937,7 +939,8 @@ export class ContentBuilder {
 		return -1
 	}
 
-	// The tracked change a run sits in, with its author (see revisionLook).
+	// The tracked change a run sits in, with its author (see revisionLook): the innermost one marked (a change
+	// left unmarked shows the one around it, as an insertion around a hidden reviewer's deletion).
 	private revisionOf(part: StoryPart, item: number, paragraph: number): TrackedLook {
 		for (let at = part.parent(item); at > paragraph; at = part.parent(at)) {
 			const look =
@@ -955,6 +958,9 @@ export class ContentBuilder {
 
 			const node = part.revisions.node[part.aux[at] ?? -1] ?? -1
 			const author = node < 0 ? undefined : part.reader.attr(node, Ns.W, "author")
+			const marks = this.services.marks
+
+			if (marks !== undefined && !revisionMarked(marks, author)) continue
 
 			return revisionLook(look, this.services.authors(author))
 		}
@@ -1381,7 +1387,8 @@ export class ContentBuilder {
 			size,
 			text => this.width(style, text, 0, text.length),
 			services.styles.hasMissing,
-			services.view
+			services.view,
+			services.marks
 		)
 
 		if (placed === undefined) return

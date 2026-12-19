@@ -41,7 +41,8 @@ const LITERALS: Readonly<Record<string, ConversionLossKind>> = {
 	"table style": "tableStyle",
 	"group fill": "fill",
 	"table frame without a box": "shape",
-	"connector glued to a shape not written": "shape"
+	"connector glued to a shape not written": "shape",
+	"text overflow clip at the sides": "text"
 }
 
 const TEMPLATES: Readonly<Record<string, readonly (readonly [string, ConversionLossKind])[]>> = {
@@ -65,7 +66,11 @@ const TEMPLATES: Readonly<Record<string, readonly (readonly [string, ConversionL
 		["outline star5", "geometry"],
 		["outline custom", "geometry"]
 	],
-	"vertical ${body.vertical}": [["vertical wordArtVert", "text"]]
+	"vertical ${body.vertical}": [["vertical wordArtVert", "text"]],
+	"text overflow ${body.verticalOverflow}": [
+		["text overflow clip", "text"],
+		["text overflow ellipsis", "text"]
+	]
 }
 
 const VARIABLES: Readonly<Record<string, readonly (readonly [string, ConversionLossKind])[]>> = {

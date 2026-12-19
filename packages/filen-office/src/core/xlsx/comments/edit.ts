@@ -12,6 +12,13 @@ import { AnnotationWrites, COMMENTS_TYPE, commentsRelationship, freePartName, pa
 import { annotationStore, type AnnotationStore } from "./store"
 import { addNoteShapes, idBlocks, newVml, removeNoteShapes, showNoteShape, type VmlPart } from "./vml"
 
+declare module "../../sheet/protocol" {
+	interface SheetRefusalReasons {
+		// The edit records its author, and the session has none (SheetSessionSettings.author).
+		authorNeeded: true
+	}
+}
+
 // Notes edited: the comments part and the note shapes of the legacy drawing changed together, and both created
 // (with their relationships and the sheet's legacyDrawing) when the sheet has none. Excel's limit on a note's text
 // is a cell's (32,767 characters).
@@ -34,7 +41,7 @@ export function notesRefusal(document: XlsxDocument, sheet: SheetId): SheetRefus
 }
 
 // The id block for a new legacy drawing or a full one: past every block a legacy drawing of the workbook uses.
-async function spareBlock(store: AnnotationStore, workbook: XlsxWorkbookModel): Promise<number> {
+export async function spareBlock(store: AnnotationStore, workbook: XlsxWorkbookModel): Promise<number> {
 	const names = new Set<string>()
 
 	for (const part of workbook.parts.parts())

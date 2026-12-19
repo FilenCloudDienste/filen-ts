@@ -6,7 +6,7 @@ import {
 	type RedactionMark,
 	type RedactionPlace,
 	type RedactionPreset,
-	type RedactionTerm,
+	type RedactionQuery,
 	type RedactRect
 } from "@filen/office/core/pdfedit/redactVerify"
 import { editedCopyName } from "@/features/drive/lib/copyName"
@@ -103,7 +103,7 @@ export function markLabel(mark: RedactionMark): Phrase {
 		: phrase("previewPdfRedactMarkText", { text: text.length > 60 ? `${text.slice(0, 59)}…` : text })
 }
 
-// The terms with a typed one added: trimmed, ignored when empty or already there (compared as typed).
+// The terms (or patterns) with a typed one added: trimmed, ignored when empty or already there (compared as typed).
 export function addTerm(terms: readonly string[], typed: string): readonly string[] {
 	const term = typed.trim()
 
@@ -112,25 +112,27 @@ export function addTerm(terms: readonly string[], typed: string): readonly strin
 
 export interface FindRedactForm {
 	readonly terms: readonly string[]
+	// Custom patterns (compilePattern: "#" digit, "@" letter, "?" letter or digit).
+	readonly patterns: readonly string[]
 	readonly matchCase: boolean
 	readonly wholeWord: boolean
 	readonly presets: readonly RedactionPreset[]
 }
 
-export const DEFAULT_FIND_FORM: FindRedactForm = { terms: [], matchCase: false, wholeWord: false, presets: [] }
+export const DEFAULT_FIND_FORM: FindRedactForm = { terms: [], patterns: [], matchCase: false, wholeWord: false, presets: [] }
 
-export function findQuery(form: FindRedactForm): {
-	readonly terms: readonly RedactionTerm[]
-	readonly presets: readonly RedactionPreset[]
-} {
+export function findQuery(form: FindRedactForm): RedactionQuery {
+	const options = { matchCase: form.matchCase, wholeWord: form.wholeWord }
+
 	return {
-		terms: form.terms.map(text => ({ text, matchCase: form.matchCase, wholeWord: form.wholeWord })),
-		presets: form.presets
+		terms: form.terms.map(text => ({ text, ...options })),
+		presets: form.presets,
+		patterns: form.patterns.map(text => ({ text, ...options }))
 	}
 }
 
 export function canSearch(form: FindRedactForm): boolean {
-	return form.terms.length > 0 || form.presets.length > 0
+	return form.terms.length > 0 || form.patterns.length > 0 || form.presets.length > 0
 }
 
 export function togglePreset(presets: readonly RedactionPreset[], preset: RedactionPreset, on: boolean): readonly RedactionPreset[] {

@@ -429,3 +429,71 @@ describe("ppt Download as .pptx", () => {
 		}
 	)
 })
+
+describe("ppt Download as .pptx of a deck with macros", () => {
+	// DocInfoListContainer > VBAInfoContainer > VBAInfoAtom (§2.4.10–§2.4.11): persistIdRef, fHasMacros, version 2.
+	const vbaInfo = (persistIdRef: number): Uint8Array =>
+		container(0x07d0, [container(0x03ff, [record(0x0400, concat(u32(persistIdRef), u32(1), u32(2)), 0, 2)])])
+	const MACRO_MAIN = "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml"
+
+	async function converted(storage: Uint8Array | undefined): Promise<{ readonly source: Uint8Array; readonly losses: unknown }> {
+		const source = (
+			await buildPpt({
+				slides: [{ shapes: [] }],
+				documentRecords: [vbaInfo(storage === undefined ? 77 : 101)],
+				...(storage === undefined ? {} : { objects: new Map([[101, storage]]) })
+			})
+		).bytes
+		const result = await pptToPptx(bytesSource(source))
+
+		if (result.kind !== "converted") throw new Error(result.reason)
+
+		return { source, losses: result.losses }
+	}
+
+	it.each([
+		["stored", record(0x1011, STORAGE, 0)],
+		["compressed", record(0x1011, concat(u32(STORAGE.length), new Uint8Array(deflateSync(STORAGE))), 1)]
+	])("keeps a %s VBA project inert as a macro-enabled package's vbaProject.bin", async (_, storage) => {
+		const { source, losses } = await converted(storage)
+
+		expect(losses).toEqual([])
+
+		const file = await saveAs(source)
+		const opened = await openPptx(bytesSource(file))
+
+		if (opened.kind !== "opened") throw new Error(opened.reason)
+
+		expect(opened.deck.variant).toBe("pptm")
+		expect(opened.deck.opaque).toContainEqual({ part: "/ppt/vbaProject.bin", kind: "vbaProject" })
+		expect(await opened.parts.opc.read("ppt/vbaProject.bin")).toEqual(STORAGE)
+
+		const types = await opened.parts.opc.contentTypes()
+
+		expect(types.typeOf("ppt/presentation.xml")).toBe(MACRO_MAIN)
+		expect(types.typeOf("ppt/vbaProject.bin")).toBe("application/vnd.ms-office.vbaProject")
+		expect(await partText(file, "ppt/_rels/presentation.xml.rels")).toContain(
+			'Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.bin"'
+		)
+	})
+
+	it.each([
+		["missing", undefined],
+		["damaged", record(0x1011, concat(u32(STORAGE.length), new Uint8Array(deflateSync(STORAGE)).subarray(0, 8)), 1)]
+	])("reports the macros and writes a plain package when the project's storage is %s", async (_, storage) => {
+		const { source, losses } = await converted(storage)
+
+		expect(losses).toEqual([{ kind: "macros", count: 1 }])
+
+		const file = await saveAs(source)
+		const opened = await openPptx(bytesSource(file))
+
+		if (opened.kind !== "opened") throw new Error(opened.reason)
+
+		expect(opened.deck.variant).toBe("pptx")
+		expect(opened.parts.opc.has("ppt/vbaProject.bin")).toBe(false)
+		expect((await opened.parts.opc.contentTypes()).typeOf("ppt/presentation.xml")).toBe(
+			"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
+		)
+	})
+})

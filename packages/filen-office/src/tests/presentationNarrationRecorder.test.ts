@@ -1,0 +1,133 @@
+import { describe, expect, it } from "vitest"
+import type { SlideRef } from "../core/presentation/model"
+import {
+	NarrationRecorder,
+	narrationExtension,
+	narrationShape,
+	narrationType,
+	type TakeRecorder
+} from "../react/presentation/show/narration"
+
+// Record Slide Show's capture: one recorder per slide, its time counted while it records, paused with the rehearsal,
+// a repeated or revisited slide keeping its last take, the microphone let go of when recording ends.
+
+class FakeRecorder implements TakeRecorder {
+	state: "inactive" | "recording" | "paused" = "inactive"
+	private readonly data: ((event: { readonly data: Blob }) => void)[] = []
+	private readonly stops: (() => void)[] = []
+	readonly bytes: number
+
+	constructor(bytes: number) {
+		this.bytes = bytes
+	}
+
+	start(): void {
+		this.state = "recording"
+	}
+
+	pause(): void {
+		this.state = "paused"
+	}
+
+	resume(): void {
+		this.state = "recording"
+	}
+
+	stop(): void {
+		this.state = "inactive"
+
+		const data = new Blob([new Uint8Array(this.bytes)], { type: "audio/mp4" })
+
+		// As MediaRecorder: the last data, then stop, after the call.
+		queueMicrotask(() => {
+			for (const listener of this.data) listener({ data })
+			for (const listener of this.stops) listener()
+		})
+	}
+
+	addEventListener(type: "dataavailable" | "stop" | "error", listener: never): void {
+		if (type === "dataavailable") this.data.push(listener)
+		else if (type === "stop") this.stops.push(listener)
+	}
+}
+
+function harness() {
+	const made: FakeRecorder[] = []
+	const stopped: boolean[] = []
+	const stream = { getTracks: () => [{ stop: () => stopped.push(true) }] }
+	const recorder = new NarrationRecorder(stream, "audio/mp4;codecs=mp4a.40.2", () => {
+		const next = new FakeRecorder(100 + made.length)
+
+		made.push(next)
+
+		return next
+	})
+
+	return { made, stopped, recorder }
+}
+
+const A = 1 as SlideRef
+const B = 2 as SlideRef
+
+describe("narration recorder", () => {
+	it("records each slide as its own take, its length the time it recorded, the pauses left out", async () => {
+		const { made, stopped, recorder } = harness()
+
+		recorder.slide(A, 0)
+		recorder.pause(1000)
+		expect(made[0]?.state).toBe("paused")
+		recorder.resume(5000)
+		expect(made[0]?.state).toBe("recording")
+		recorder.slide(B, 7000)
+		recorder.leave(8000)
+
+		const takes = await recorder.stop(9000)
+
+		expect(made).toHaveLength(2)
+		expect(takes.get(A)?.durationMs).toBe(3000)
+		expect(takes.get(B)?.durationMs).toBe(1000)
+		expect(takes.get(A)?.blob.type).toBe("audio/mp4")
+		expect(takes.get(A)?.blob.size).toBe(100)
+		expect(stopped).toEqual([true])
+	})
+
+	it("keeps a slide's last take: a repeat drops the one before, a revisit replaces it, a slide passed through keeps none", async () => {
+		const { recorder } = harness()
+
+		recorder.slide(A, 0)
+		recorder.repeat(2000)
+		recorder.slide(B, 3000)
+		recorder.slide(A, 3100)
+		recorder.slide(B, 5100)
+
+		const takes = await recorder.stop(5200)
+
+		// A: the take from 3100 (the second visit, made as the fourth recorder); B passed through twice too briefly.
+		expect(takes.get(A)).toMatchObject({ durationMs: 2000, blob: { size: 103 } })
+		expect(takes.has(B)).toBe(false)
+	})
+
+	it("keeps nothing once discarded", async () => {
+		const { stopped, recorder } = harness()
+
+		recorder.slide(A, 0)
+		recorder.discard()
+
+		expect((await recorder.stop(5000)).size).toBe(0)
+		expect(stopped.length).toBeGreaterThan(0)
+	})
+
+	it("records m4a where the browser can, else WebM, and boxes the icon in the slide's corner", () => {
+		expect(narrationType(() => true)).toBe("audio/mp4;codecs=mp4a.40.2")
+		expect(narrationType(type => type.startsWith("audio/webm"))).toBe("audio/webm;codecs=opus")
+		expect(narrationType(() => false)).toBeUndefined()
+		expect(narrationExtension("audio/webm;codecs=opus")).toBe("webm")
+		expect(narrationExtension("audio/mp4")).toBe("m4a")
+		expect(narrationShape({ cx: 12_192_000, cy: 6_858_000 }, "Narration").xfrm).toMatchObject({
+			x: 12_192_000 - 457_200,
+			y: 6_858_000 - 457_200,
+			cx: 457_200,
+			cy: 457_200
+		})
+	})
+})

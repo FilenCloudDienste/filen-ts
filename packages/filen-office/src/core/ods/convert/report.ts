@@ -20,10 +20,13 @@ export type SheetLossyKind =
 	| "note"
 	// Excel's threaded comments: their first comment stays as the cell's note.
 	| "threadedComment"
-	// Pivot tables and DataPilot tables: their cells stay as values.
+	// Pivot tables and DataPilot tables: their cells stay as values. A pivot table whose source is a range of the
+	// workbook becomes a DataPilot table, counted here only when it loses what it shows (an item filter or a
+	// calculation the target does not hold).
 	| "pivotTable"
 	// Excel tables (ListObjects): their cells stay, the table does not.
 	| "table"
+	// Sparklines LibreOffice's calcext:sparkline-groups cannot hold: a range that does not read, a date axis's dates.
 	| "sparkline"
 	// Page setup, print options, headers and footers, page breaks.
 	| "pageSetup"

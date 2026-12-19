@@ -1,5 +1,12 @@
-import { MAX_RESTART_MS } from "../../presentation/edit/apply/presentation"
-import { DEFAULT_SLIDE_GRID, type Author, type CustomShow, type ShowSettings, type SlideGrid } from "../../presentation/model"
+import { GUIDE_POS_EMU, MAX_RESTART_MS, MAX_SLIDE_GUIDES } from "../../presentation/edit/apply/presentation"
+import {
+	DEFAULT_SLIDE_GRID,
+	type Author,
+	type CustomShow,
+	type ShowSettings,
+	type SlideGrid,
+	type SlideGuide
+} from "../../presentation/model"
 import { tooLarge } from "../../presentation/refusal"
 import { colorIn, type ReadContext } from "./drawing"
 import { G } from "./xml"
@@ -16,6 +23,15 @@ export const DEFAULT_SHOW: ShowSettings = {
 }
 
 const DEFAULT_RESTART_MS = 300_000
+// p:showPr's extension holding p14:laserClr (MS-PPTX §2.3.38).
+export const LASER_COLOR_EXT = "{EC167BDD-8182-4AB7-AECC-EB403E3ABB37}"
+
+// The p:ext of p:showPr's extLst holding the laser colour, or -1.
+export function laserExt(r: ReadContext["reader"], showPr: number): number {
+	for (const ext of r.children(r.child(showPr, G.P, "extLst"), G.P, "ext")) if (r.attr(ext, "uri") === LASER_COLOR_EXT) return ext
+
+	return -1
+}
 
 export function readShowSettings(context: ReadContext, presentationPr: number): ShowSettings {
 	const r = context.reader
@@ -27,6 +43,7 @@ export function readShowSettings(context: ReadContext, presentationPr: number): 
 	const range = r.child(showPr, G.P, "sldRg")
 	const custom = r.child(showPr, G.P, "custShow")
 	const pen = colorIn(r, r.child(showPr, G.P, "penClr"))
+	const laser = colorIn(r, r.child(laserExt(r, showPr), G.P14, "laserClr"))
 	const restart = r.int(kiosk, "restart")
 	// Kept absent when unwritten: only an explicit showNarration="0" mutes narration.
 	const narration = r.bool(showPr, "showNarration")
@@ -44,6 +61,7 @@ export function readShowSettings(context: ReadContext, presentationPr: number): 
 					? { kind: "customShow", id: r.int(custom, "id") ?? 0 }
 					: { kind: "all" },
 		...(pen === undefined ? {} : { penColor: pen }),
+		...(laser === undefined ? {} : { laserColor: laser }),
 		// The kiosk restart (ST_Ms, an unsignedInt; default 300,000 ms). One outside it reads as the default, so the inverse
 		// Set Up Slide Show or a slide edit stores never holds a restart the setShow check refuses.
 		...(kiosk >= 0
@@ -85,6 +103,26 @@ export function readViewGrid(context: ReadContext, viewPr: number): SlideGrid {
 		cy: size(r.int(spacing, "cy"), DEFAULT_SLIDE_GRID.cy),
 		snap: r.bool(common, "snapToGrid") ?? DEFAULT_SLIDE_GRID.snap
 	}
+}
+
+// The slide view's drawing guides (p:slideViewPr/p:cSldViewPr/p:guideLst, §19.2.2.4; orient "vert" by default) and
+// p:cSldViewPr@showGuides (default off).
+export function readViewGuides(context: ReadContext, viewPr: number): { readonly guides: SlideGuide[]; readonly shown: boolean } {
+	const r = context.reader
+	const slideView = r.child(viewPr, G.P, "slideViewPr")
+	const common = slideView < 0 ? -1 : r.child(slideView, G.P, "cSldViewPr")
+	const list = common < 0 ? -1 : r.child(common, G.P, "guideLst")
+	const guides: SlideGuide[] = []
+
+	for (const guide of list < 0 ? [] : r.children(list, G.P, "guide")) {
+		if (guides.length >= MAX_SLIDE_GUIDES) break
+
+		const pos = r.int(guide, "pos") ?? 0
+
+		guides.push({ axis: r.attr(guide, "orient") === "horz" ? "y" : "x", at: pos * GUIDE_POS_EMU })
+	}
+
+	return { guides, shown: (common < 0 ? undefined : r.bool(common, "showGuides")) ?? false }
 }
 
 export function readLegacyAuthors(context: ReadContext, list: number): Author[] {

@@ -477,7 +477,7 @@ describe("xlsx reader: workbook", () => {
 		expect(styles.cellStyleXfs[0]?.xfId).toBe(-1)
 		expect(styles.cellStyles).toEqual([{ name: "Normal", xfId: 0, builtinId: 0 }])
 		expect(styles.dxfs[0]).toEqual({ font: { bold: true }, fill: { kind: "pattern", pattern: "none", bg: { argb: 0xffffff00 } } })
-		expect(styles.sourceCounts).toEqual({ numFmts: 1, fonts: 2, fills: 3, borders: 2, cellXfs: 3, dxfs: 1 })
+		expect(styles.sourceCounts).toEqual({ numFmts: 1, fonts: 2, fills: 3, borders: 2, cellStyleXfs: 1, cellXfs: 3, dxfs: 1 })
 		expect(styles.numFmtId("0.000")).toBe(164)
 		expect(styles.numFmtId("0.00%")).toBe(10)
 		expect(styles.numFmtId("#,##0.000")).toBe(165)

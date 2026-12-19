@@ -1,15 +1,18 @@
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useSyncExternalStore } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import { DownloadIcon } from "lucide-react"
+import { DownloadIcon, FilePlusIcon, Trash2Icon } from "lucide-react"
+import type { PdfAttachmentInfo } from "@filen/office/core/pdfedit/annotations"
 import { formatBytes } from "@filen/shared"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { DriveFilePickerDialog } from "@/features/drive/components/driveFilePickerDialog"
 import { useCommentAuthor } from "@/features/office/components/commentAuthor"
 import { applied, placeDrivePicture, placePicture, postComment } from "@/features/pdf/annotations/annotationActions"
 import { annotationStoreOf, editingSession } from "@/features/pdf/annotations/annotationStore"
-import { downloadAttachmentTold } from "@/features/pdf/annotations/attachments"
+import { attachToDocument, downloadAttachmentTold, placeAttachment, removeAttachment } from "@/features/pdf/annotations/attachments"
+import { pickFile } from "@/features/pdf/pages/pagesSurface.logic"
 import { PdfCommentsPanel } from "@/features/pdf/comments/pdfCommentsPanel"
 import type { PdfToolPanelProps } from "@/features/pdf/tools/registry"
 import { isStampPicture, STAMP_FILE_ACCEPT } from "@/features/pdf/annotations/stampImage"
@@ -17,8 +20,8 @@ import { log } from "@/lib/log"
 
 // What the annotation tools keep beside the pages, mounted once while the editor may be used (the selection tool's
 // panel): the store's binding to the editor session, the author's name (asked the first time an annotation or comment
-// is made), the Comments panel, the stamp picture's pickers, the attachments dialog, and dropping the selection on a
-// press elsewhere.
+// is made), the Comments panel, the stamp picture's pickers, the file attachment's file chooser, the attachments dialog
+// (download, add, remove), and dropping the selection on a press elsewhere.
 
 // Presses there keep the selection.
 const KEEPS_SELECTION = "[data-annotation], [data-pdf-annotation-popover], [data-comments-pane], [role='menu'], [role='dialog']"
@@ -37,6 +40,7 @@ export function PdfAnnotationsHost({ context, phone }: PdfToolPanelProps) {
 	const author = useCommentAuthor()
 	const ask = useEffectEvent(() => author.ask())
 	const fileInput = useRef<HTMLInputElement | null>(null)
+	const attachInput = useRef<HTMLInputElement | null>(null)
 
 	useEffect(() => {
 		store.bind(session)
@@ -81,6 +85,13 @@ export function PdfAnnotationsHost({ context, phone }: PdfToolPanelProps) {
 		if (wanted?.source === "device") fileInput.current?.click()
 	}, [wanted])
 
+	const attachWanted = state.attachWanted
+
+	// A place clicked for a file attachment: the file chooser opens in the commit of that click.
+	useLayoutEffect(() => {
+		if (attachWanted !== null) attachInput.current?.click()
+	}, [attachWanted])
+
 	const pictureFailed = (error: unknown): void => {
 		log.warn("pdf", "stamp picture not read", { error })
 		store.wantImage(null)
@@ -91,6 +102,11 @@ export function PdfAnnotationsHost({ context, phone }: PdfToolPanelProps) {
 	const composing = state.composing
 	const attachmentWords = { failed: t("previewPdfAnnotAttachmentFailed"), missing: t("previewPdfAnnotAttachmentMissing") }
 	const attachments = state.attachmentsOpen ? state.attachments : null
+	// Attachments change only where the file may be edited and the document allows it (the engine refuses otherwise).
+	const tools = context.snapshot?.state.tools ?? null
+	const canAttach = context.editable && (tools?.content ?? null) === null
+	const canRemove = (source: PdfAttachmentInfo["source"]): boolean =>
+		context.editable && (tools?.[source.kind === "document" ? "content" : "annotate"] ?? null) === null
 
 	return (
 		<>
@@ -153,6 +169,25 @@ export function PdfAnnotationsHost({ context, phone }: PdfToolPanelProps) {
 						.catch(pictureFailed)
 				}}
 			/>
+			<input
+				ref={attachInput}
+				type="file"
+				hidden
+				onChange={event => {
+					const file = event.currentTarget.files?.[0]
+					const target = store.getState().attachWanted
+
+					event.currentTarget.value = ""
+
+					if (file === undefined || target === null) {
+						store.wantAttachment(null)
+
+						return
+					}
+
+					void placeAttachment(context, store, target, file)
+				}}
+			/>
 			{wanted?.source === "filen" ? (
 				<DriveFilePickerDialog
 					title={t("previewPdfAnnotImageFromFilen")}
@@ -213,10 +248,35 @@ export function PdfAnnotationsHost({ context, phone }: PdfToolPanelProps) {
 									>
 										<DownloadIcon />
 									</TooltipIconButton>
+									{canRemove(entry.source) ? (
+										<TooltipIconButton
+											label={t("previewPdfAnnotAttachmentRemove", { name: entry.name })}
+											onClick={() => {
+												removeAttachment(context, entry.source)
+											}}
+										>
+											<Trash2Icon />
+										</TooltipIconButton>
+									) : null}
 								</li>
 							))}
 						</ul>
 					)}
+					{canAttach ? (
+						<DialogFooter>
+							<Button
+								variant="outline"
+								onClick={() => {
+									pickFile("", file => {
+										void attachToDocument(context, file)
+									})
+								}}
+							>
+								<FilePlusIcon />
+								{t("previewPdfAnnotAttachmentAdd")}
+							</Button>
+						</DialogFooter>
+					) : null}
 				</DialogContent>
 			</Dialog>
 		</>

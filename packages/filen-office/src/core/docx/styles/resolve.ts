@@ -1289,6 +1289,7 @@ export function resolveSection(direct: SectionProps): ResolvedSectionProps {
 		headers: direct.headers ?? [],
 		footers: direct.footers ?? [],
 		footnotes: direct.footnotes,
-		endnotes: direct.endnotes
+		endnotes: direct.endnotes,
+		footnoteColumns: direct.footnoteColumns ?? 0
 	}
 }

@@ -1,10 +1,12 @@
 import { D, type DrawingReader } from "../reader"
 import { pointBudget, readSeries, type PointBudget, type SeriesData } from "./data"
+import { readView3D, type View3D } from "./view3d"
 
 // The plot area of a chart part (§21.2.2.145): its plots (c:barChart, c:lineChart...) and axes.
 
 export type PlotKind = "bar" | "line" | "area" | "pie" | "doughnut" | "scatter" | "bubble" | "radar" | "surface"
 
+// 3D bars and pies are projected by their c:view3D (view3d.ts); 3D lines and areas are drawn flat.
 const PLOT_KINDS: Readonly<Record<string, PlotKind>> = {
 	barChart: "bar",
 	bar3DChart: "bar",
@@ -14,7 +16,7 @@ const PLOT_KINDS: Readonly<Record<string, PlotKind>> = {
 	area3DChart: "area",
 	pieChart: "pie",
 	pie3DChart: "pie",
-	// Bar-of-pie and pie-of-pie draw as a plain pie (the secondary plot is not drawn).
+	// Bar-of-pie and pie-of-pie: a pie with some points split off into a second pie or a bar beside it (ofPie.ts).
 	ofPieChart: "pie",
 	doughnutChart: "doughnut",
 	scatterChart: "scatter",
@@ -25,7 +27,7 @@ const PLOT_KINDS: Readonly<Record<string, PlotKind>> = {
 	surfaceChart: "surface",
 	surface3DChart: "surface",
 	// High-low-close (§21.2.2.198): its series as lines over the categories, drawn only as their own spPr and markers
-	// say (no default line or marker), with the high-low lines between them. Up-down bars are not drawn.
+	// say (no default line or marker), with the high-low lines and up-down bars between them.
 	stockChart: "line"
 }
 
@@ -57,6 +59,8 @@ export interface Plot {
 	readonly hiLowLines: number
 	// c:dropLines (§21.2.2.53, line and area charts): a line per category from its data points to the category axis; -1.
 	readonly dropLines: number
+	// c:upDownBars (§21.2.2.218, line and stock charts): a bar per category from the first series' value to the last's; -1.
+	readonly upDownBars: number
 	// Bubble charts: c:bubbleScale (percent of the default size), c:sizeRepresents (area or width), c:showNegBubbles.
 	readonly bubbleScale: number
 	readonly sizeByWidth: boolean
@@ -64,6 +68,10 @@ export interface Plot {
 	// Surface charts: c:wireframe (band edges drawn as lines, not filled) and the c:bandFmt shape properties by band.
 	readonly wireframe: boolean
 	readonly bandFormats: ReadonlyMap<number, number>
+	// 3D bars and pies: the chart's c:view3D; undefined for a flat plot.
+	readonly view3D: View3D | undefined
+	// 3D bars: c:gapDepth, the space between rows of bars, percent of a bar's depth.
+	readonly gapDepth: number
 }
 
 export type AxisKind = "cat" | "val" | "date" | "ser"
@@ -197,7 +205,14 @@ function bandFormats(reader: DrawingReader, node: number): ReadonlyMap<number, n
 	return out
 }
 
-function readPlot(reader: DrawingReader, node: number, kind: PlotKind, budget: PointBudget, seriesCount: { count: number }): Plot {
+function readPlot(
+	reader: DrawingReader,
+	node: number,
+	kind: PlotKind,
+	budget: PointBudget,
+	seriesCount: { count: number },
+	chart: number
+): Plot {
 	const element = reader.local(node)
 	const groupingText = value(reader, node, "grouping")
 	const grouping: Grouping =
@@ -249,11 +264,14 @@ function readPlot(reader: DrawingReader, node: number, kind: PlotKind, budget: P
 		dataLabels: reader.child(node, D.C, "dLbls"),
 		hiLowLines: kind === "line" ? reader.child(node, D.C, "hiLowLines") : -1,
 		dropLines: kind === "line" || kind === "area" ? reader.child(node, D.C, "dropLines") : -1,
+		upDownBars: kind === "line" ? reader.child(node, D.C, "upDownBars") : -1,
 		bubbleScale: Math.max(0, Math.min(300, numberValue(reader, node, "bubbleScale") ?? 100)),
 		sizeByWidth: value(reader, node, "sizeRepresents") === "w",
 		negativeBubbles: flag(reader, node, "showNegBubbles", false),
 		wireframe: kind === "surface" && flag(reader, node, "wireframe", false),
-		bandFormats: kind === "surface" ? bandFormats(reader, node) : NO_BANDS
+		bandFormats: kind === "surface" ? bandFormats(reader, node) : NO_BANDS,
+		view3D: chart < 0 ? undefined : readView3D(reader, chart, element),
+		gapDepth: numberValue(reader, node, "gapDepth") ?? 150
 	}
 }
 
@@ -309,13 +327,6 @@ function readAxis(reader: DrawingReader, node: number, kind: AxisKind): Axis {
 	}
 }
 
-// Trendlines are drawn; their equation and R² labels (c:dispEq, c:dispRSqr, c:trendlineLbl) are not.
-function trendlineLabelled(reader: DrawingReader, series: SeriesData): boolean {
-	return series.trendlines.some(
-		node => reader.child(node, D.C, "trendlineLbl") >= 0 || flag(reader, node, "dispEq", false) || flag(reader, node, "dispRSqr", false)
-	)
-}
-
 export interface PlotArea {
 	readonly node: number
 	readonly plots: Plot[]
@@ -327,7 +338,8 @@ export interface PlotArea {
 	readonly seriesTotal: number
 }
 
-export function readPlotArea(reader: DrawingReader, plotArea: number): PlotArea {
+// `chart` is the c:chart holding the plot area, whose c:view3D 3D plots are seen by (-1: drawn flat).
+export function readPlotArea(reader: DrawingReader, plotArea: number, chart: number = -1): PlotArea {
 	const plots: Plot[] = []
 	const axes = new Map<number, Axis>()
 	const found: string[] = []
@@ -345,12 +357,11 @@ export function readPlotArea(reader: DrawingReader, plotArea: number): PlotArea 
 
 		if (kind !== undefined) {
 			found.push(local)
-			plots.push(readPlot(reader, child, kind, budget, seriesCount))
+			plots.push(readPlot(reader, child, kind, budget, seriesCount, chart))
 
-			if (reader.child(child, D.C, "upDownBars") >= 0) unsupported.push("upDownBars")
-			if (local === "surface3DChart") unsupported.push(local)
-			if (!unsupported.includes("trendlineLbl") && plots[plots.length - 1]?.series.some(series => trendlineLabelled(reader, series)))
-				unsupported.push("trendlineLbl")
+			if (local === "surface3DChart" || local === "line3DChart" || local === "area3DChart") unsupported.push(local)
+			// Cylinders, cones and pyramids are drawn as boxes.
+			if (local === "bar3DChart" && (value(reader, child, "shape") ?? "box") !== "box") unsupported.push("bar3DChart:shape")
 		} else if (axisKind !== undefined) {
 			const axis = readAxis(reader, child, axisKind)
 

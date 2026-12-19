@@ -64,9 +64,14 @@ function render(ref: number, layers: number, width = 960, height = 540): SlideRe
 	return { ref, index: ref, background: { width, height }, layers: Array.from({ length: layers }, () => ({})) } as unknown as SlideRender
 }
 
-function session(): PresentationSessionApi {
+// `master`: the deck has a handout master (rendered per page as 900 + its page number).
+function session(master = false): PresentationSessionApi {
 	return {
 		render: (refs: readonly SlideRef[]) => Promise.resolve(refs.map(ref => render(ref, 1))),
+		handoutMaster: (pageNumber: number) =>
+			Promise.resolve(
+				master ? { page: { render: render(900 + pageNumber, 2, 720, 960), kinds: [] }, width: 720, height: 960 } : null
+			),
 		notesPage: (ref: SlideRef) =>
 			Promise.resolve({
 				page: { render: render(100 + ref, 3), kinds: [] },
@@ -163,6 +168,27 @@ describe("printDeck", () => {
 		expect(mocks.pages[0]?.page.querySelectorAll("[data-render]")).toHaveLength(4)
 		expect(mocks.pages[1]?.page.querySelectorAll("[data-render]")).toHaveLength(1)
 		expect(mocks.pages[0]?.page.innerHTML).toContain("border: 1px solid")
+	})
+
+	it("draws each handout sheet over the handout master rendered for its page number", async () => {
+		await printDeck({
+			session: session(true),
+			slides: [1, 2, 3, 4, 5] as SlideRef[],
+			size: SIZE,
+			notesSize: NOTES,
+			layout: { kind: "handouts", perPage: 4 },
+			signal: new AbortController().signal
+		})
+
+		// The master first (under the slides), at the sheet's size.
+		expect(mocks.pages[0]?.page.firstElementChild?.getAttribute("data-render")).toBe("901")
+		expect(mocks.pages[1]?.page.firstElementChild?.getAttribute("data-render")).toBe("902")
+		expect(mocks.pages[0]?.page.querySelectorAll("[data-render]")).toHaveLength(5)
+		expect(mocks.painted.find(entry => (entry.render as SlideRender).ref === (901 as SlideRef))?.page).toEqual({
+			width: 720,
+			height: 960
+		})
+		expect(mocks.released.count).toBe(7)
 	})
 
 	it("rules lines beside each slide of the 3-per-page handout", async () => {

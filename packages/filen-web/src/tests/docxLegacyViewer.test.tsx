@@ -110,6 +110,7 @@ function convertedDocument() {
 			{ kind: "embeddedObject", count: 1 }
 		],
 		decrypted: false,
+		macros: false,
 		take: () => Promise.resolve(new Uint8Array([0x50, 0x4b, 3, 4])),
 		release
 	}
@@ -234,6 +235,75 @@ describe("a Word 97–2003 document in the docx viewer", () => {
 		expect((onOpenFile.mock.calls[0]?.[0] as DriveItem).data.uuid).toBe("copy")
 	})
 
+	it("saves a document whose conversion kept its macros as a macro-enabled .docm copy", async () => {
+		const { document } = convertedDocument()
+		const onOpenFile = vi.fn()
+
+		legacyOpen.mockResolvedValue({ kind: "converted", document: { ...document, macros: true } })
+		render(viewer({ canSaveCopy: true, onOpenFile }))
+
+		fireEvent.click(await screen.findByRole("button", { name: "Word 97–2003 document" }))
+		expect(await screen.findByText(/Save it as \.docm to get a copy you can edit that keeps its macros/u)).toBeTruthy()
+		expect(screen.queryByText("Its macros (a VBA project), which a .docx can't hold")).toBeNull()
+
+		fireEvent.click(
+			within(screen.getByRole("dialog", { name: "Word 97–2003 document" })).getByRole("button", { name: "Save as .docm" })
+		)
+		await screen.findByRole("alertdialog", { name: "Save as .docm?" })
+		expect(screen.getByText(/It keeps the document's macros\./u)).toBeTruthy()
+		expect(screen.queryByText(/The copy has no macros\./u)).toBeNull()
+
+		const confirm = screen.getAllByRole("button", { name: "Save as .docm" }).at(-1)
+
+		if (confirm === undefined) throw new Error("no confirm button")
+
+		fireEvent.click(confirm)
+
+		await waitFor(() => {
+			expect(onOpenFile).toHaveBeenCalledTimes(1)
+		})
+		expect(uploads).toEqual([{ bytes: new Uint8Array([0x50, 0x4b, 3, 4]), extension: "docm" }])
+	})
+
+	it("says when the .docm copy keeps the macros without their signature", async () => {
+		const { document } = convertedDocument()
+
+		legacyOpen.mockResolvedValue({
+			kind: "converted",
+			document: { ...document, macros: true, notConverted: [{ kind: "macroSignature", count: 1 }] }
+		})
+		render(viewer({ canSaveCopy: true }))
+
+		fireEvent.click(await screen.findByRole("button", { name: "Word 97–2003 document" }))
+		expect(await screen.findByText("The digital signature of its macros, which could not be kept")).toBeTruthy()
+
+		fireEvent.click(
+			within(screen.getByRole("dialog", { name: "Word 97–2003 document" })).getByRole("button", { name: "Save as .docm" })
+		)
+		await screen.findByRole("alertdialog", { name: "Save as .docm?" })
+		expect(screen.getByText(/Its macros are kept without their digital signature/u)).toBeTruthy()
+	})
+
+	it("says the .docm copy's macros stay signed when only some of their signatures could not be kept", async () => {
+		const { document } = convertedDocument()
+
+		legacyOpen.mockResolvedValue({
+			kind: "converted",
+			document: { ...document, macros: true, notConverted: [{ kind: "macroSignaturePartial", count: 1 }] }
+		})
+		render(viewer({ canSaveCopy: true }))
+
+		fireEvent.click(await screen.findByRole("button", { name: "Word 97–2003 document" }))
+		expect(await screen.findByText("1 of the digital signatures of its macros, which could not be kept")).toBeTruthy()
+
+		fireEvent.click(
+			within(screen.getByRole("dialog", { name: "Word 97–2003 document" })).getByRole("button", { name: "Save as .docm" })
+		)
+		await screen.findByRole("alertdialog", { name: "Save as .docm?" })
+		expect(screen.getByText(/Its macros stay signed, but not with all of their digital signatures/u)).toBeTruthy()
+		expect(screen.queryByText(/kept without their digital signature/u)).toBeNull()
+	})
+
 	it("says when the copy will not keep the document's editing password", async () => {
 		const { document } = convertedDocument()
 
@@ -253,7 +323,7 @@ describe("a Word 97–2003 document in the docx viewer", () => {
 	})
 
 	it.each([
-		[{ reason: "legacyVersion", nFib: 0x65 }, "This document uses an older Word format that can't be opened here."],
+		[{ reason: "legacyVersion", nFib: 0x2d }, "This document uses an older Word format that can't be opened here."],
 		[{ reason: "encrypted", encryption: "unknown" }, "This document uses an encryption method Filen can't open."],
 		[{ reason: "notWordBinary" }, "This file isn't a Word document."],
 		[{ reason: "corrupt" }, "This document couldn't be rendered."]

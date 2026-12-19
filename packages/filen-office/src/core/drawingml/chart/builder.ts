@@ -32,6 +32,8 @@ export interface ChartText {
 	readonly axisTitle: string
 	// The label of a built-in display unit (c:dispUnitsLbl with no text of its own); English where not given.
 	readonly displayUnits?: Readonly<Partial<Record<BuiltInUnit, string>>>
+	// The category of a bar-of-pie or pie-of-pie's joined slice; English where not given.
+	readonly other?: string
 }
 
 export const CHART_TEXT_EN: ChartText = {
@@ -186,8 +188,8 @@ export class ChartBuilder {
 	}
 
 	// Appends a circular arc from angle a0 to a1 (radians, clockwise, y down), assuming the current point
-	// is on the circle at a0.
-	arc(cx: number, cy: number, r: number, a0: number, a1: number): void {
+	// is on the circle at a0; with `ry`, the arc of the ellipse of radii r and ry (the circle's squashed vertically).
+	arc(cx: number, cy: number, r: number, a0: number, a1: number, ry: number = r): void {
 		const sweep = a1 - a0
 		const segments = Math.max(1, Math.ceil(Math.abs(sweep) / (Math.PI / 2) - 1e-9))
 		const step = sweep / segments
@@ -203,11 +205,11 @@ export class ChartBuilder {
 
 			this.list.cubicTo(
 				cx + r * (cosA - k * sinA),
-				cy + r * (sinA + k * cosA),
+				cy + ry * (sinA + k * cosA),
 				cx + r * (cosB + k * sinB),
-				cy + r * (sinB - k * cosB),
+				cy + ry * (sinB - k * cosB),
 				cx + r * cosB,
-				cy + r * sinB
+				cy + ry * sinB
 			)
 			a = b
 		}

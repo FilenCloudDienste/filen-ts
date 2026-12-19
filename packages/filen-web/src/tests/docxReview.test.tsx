@@ -2,6 +2,7 @@
 
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
+import { strToU8, zipSync } from "fflate"
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { TextSelection } from "prosemirror-state"
@@ -136,10 +137,45 @@ afterEach(() => {
 	vi.clearAllMocks()
 })
 
-async function openEditor(writable = true): Promise<PagedEditor> {
+// A document whose body is `body` (WordprocessingML), in the least package that opens.
+function docxOf(body: string): Uint8Array<ArrayBuffer> {
+	const rels = (inner: string): Uint8Array =>
+		strToU8(
+			'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+				`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${inner}</Relationships>`
+		)
+
+	const zipped = zipSync({
+		"[Content_Types].xml": strToU8(
+			'<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+				'<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+				'<Default Extension="xml" ContentType="application/xml"/>' +
+				'<Override PartName="/word/document.xml" ' +
+				'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'
+		),
+		"_rels/.rels": rels(
+			'<Relationship Id="rId1" Target="word/document.xml" ' +
+				'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"/>'
+		),
+		"word/_rels/document.xml.rels": rels(""),
+		"word/document.xml": strToU8(
+			'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+				'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
+				`<w:body>${body}</w:body></w:document>`
+		)
+	})
+
+	return new Uint8Array(zipped)
+}
+
+function paragraph(text: string): string {
+	return `<w:p><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p>`
+}
+
+async function openEditor(writable = true, bytes = BYTES): Promise<PagedEditor> {
 	render(
 		<DocxEditView
-			bytes={BYTES}
+			bytes={bytes}
 			alt="review.docx"
 			writable={writable}
 			renamed={false}
@@ -575,6 +611,21 @@ describe("the Review tab", () => {
 		})
 	})
 
+	it("filters the markup by kind, and then resolves only the changes shown", async () => {
+		const editor = await openEditor()
+
+		await openReview()
+		fireEvent.click(screen.getByRole("button", { name: "Markup" }))
+		fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Formatting" }))
+		await waitFor(() => {
+			expect(editor.revisionMarks.formatting).toBe(false)
+		})
+		fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" })
+
+		fireEvent.click(within(screen.getByRole("toolbar", { name: "Commands" })).getByRole("button", { name: "Accept" }))
+		expect(await screen.findByRole("menuitem", { name: "Accept all changes shown" })).toBeDefined()
+	})
+
 	it("accepts the change at the caret from its card", async () => {
 		const editor = await openEditor()
 
@@ -588,5 +639,42 @@ describe("the Review tab", () => {
 		await waitFor(() => {
 			expect(editor.snapshot().review.revisionCount).toBe(before - 1)
 		})
+	})
+})
+
+describe("Compare", () => {
+	// A content control keeps its last paragraph: comparing with the same text less that paragraph records nothing.
+	const KEPT = docxOf(paragraph("A") + "<w:sdt><w:sdtContent><w:p/></w:sdtContent></w:sdt>" + paragraph("Z"))
+
+	async function compareWith(text: string): Promise<void> {
+		await openReview()
+		fireEvent.click(await screen.findByRole("button", { name: "Compare" }))
+
+		fireEvent.change(await screen.findByLabelText("Revised document"), { target: { files: [new File([text], "revised.txt")] } })
+	}
+
+	it("records the differences as tracked changes and closes", async () => {
+		const editor = await openEditor(true, KEPT)
+		const before = editor.body.session.state.doc
+
+		await compareWith("A\nNew\nZ")
+		await waitFor(() => {
+			expect(screen.queryByRole("dialog", { name: "Compare documents" })).toBeNull()
+		})
+		expect(editor.body.session.state.doc).not.toBe(before)
+		expect(editor.snapshot().review.revisionCount).toBeGreaterThan(0)
+	})
+
+	it("stays open and says so when no difference can be recorded, asking for no name", async () => {
+		hooks.settings = { authorName: null, autosave: false, loaded: true }
+
+		const editor = await openEditor(true, KEPT)
+		const before = editor.body.session.state.doc
+
+		await compareWith("A\nZ")
+		expect(await screen.findByText("This file can't be compared with the document.")).toBeTruthy()
+		expect(screen.getByRole("dialog", { name: "Compare documents" })).toBeTruthy()
+		expect(screen.queryByRole("textbox", { name: "Name" })).toBeNull()
+		expect(editor.body.session.state.doc).toBe(before)
 	})
 })

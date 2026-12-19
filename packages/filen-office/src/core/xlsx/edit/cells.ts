@@ -1,4 +1,5 @@
 import {
+	CellFlag,
 	SHEET_MAX_CELL_TEXT,
 	SHEET_MAX_COLS,
 	SHEET_MAX_EDIT_CELLS,
@@ -6,15 +7,25 @@ import {
 	SHEET_MAX_ROWS,
 	type SheetId,
 	type SheetLocale,
-	type SheetRange
+	type SheetRange,
+	type SheetRefusal
 } from "../../sheet/protocol"
 import type { SheetChangeSink, SheetEditStep, SheetHandled } from "../../sheet/registry"
 import { parseCellInput } from "../../sheet/input/cellInput"
-import { holdsBracket, holdsTrimReference, regexPatterns, storedFormula, wellFormedFormula } from "../../sheet/refs/formulaRefs"
+import {
+	holdsBracket,
+	holdsTrimReference,
+	MAX_ARRAY_CELLS,
+	regexPatterns,
+	storedFormula,
+	unstoredTrimReference,
+	wellFormedFormula
+} from "../../sheet/refs/formulaRefs"
 import { Regex } from "../../sheet/formula/regex/index"
 import { CALLS_PIVOT } from "../../sheet/formula/functions/pivotData"
 import type { SheetStore } from "../model/store"
-import { CellKind, FormulaKind, type XlsxSheetModel } from "../model/types"
+import { CellKind, FormulaKind, type XlsxRichRun, type XlsxSheetModel } from "../model/types"
+import { decodeXstring } from "../model/strings"
 import { liveRelationships } from "../refs/state"
 import { dateSerial, type DateBase } from "../../sheet/numfmt/date"
 import { showsPercent } from "../../sheet/numfmt/format"
@@ -24,6 +35,7 @@ import { ENGINE_SLICE, StyleLimitError, cellStep, clearFormats, reportLogged, ty
 import { sliceClock, type SliceClock, type Slicing } from "../../slicing"
 import { ABSENT, CellLog, type CellState } from "./history"
 import { typedSpills } from "./spill"
+import { legacyArrayAt } from "./legacyArrays"
 
 // Cell entries (cells.set) and clearing (cells.clear): what is typed, read as Excel reads it in that cell, written
 // into the store with its formula and its implied format, then recalculated. Undo writes the cells back as they were.
@@ -234,6 +246,107 @@ export function sharedString(document: XlsxDocument, text: string): number {
 	return index
 }
 
+// A rich text's runs with [from, to) of its text (decoded) replaced: the run the change starts in takes `replacement`
+// (at the text's end, the last run), runs left empty go. Null when the runs do not cover the text.
+function splicedRuns(runs: readonly XlsxRichRun[], length: number, from: number, to: number, replacement: string): XlsxRichRun[] | null {
+	const spliced: XlsxRichRun[] = []
+	let start = 0
+
+	for (let i = 0; i < runs.length; i++) {
+		const run = runs[i] as XlsxRichRun
+		const text = decodeXstring(run.text)
+		const end = start + text.length
+		const takes = (from >= start && from < end) || (from === length && i === runs.length - 1)
+		const kept =
+			text.slice(0, Math.max(0, Math.min(end, from) - start)) +
+			(takes ? replacement : "") +
+			text.slice(Math.min(text.length, Math.max(0, to - start)))
+
+		if (kept !== "") spliced.push({ text: encodeXstring(kept), font: run.font })
+
+		start = end
+	}
+
+	return start === length ? spliced : null
+}
+
+// Puts `replacement` in place of [from, to) of a text constant's text (as typed: a quote prefix counts) as one step:
+// the cell stays text whatever the new text would read as typed, with its format and, for rich text, its runs, as
+// Excel's spelling Change edits the string. Null when the cell holds no text constant there or nothing changes.
+export async function spliceText(
+	document: XlsxDocument,
+	sheet: SheetId,
+	row: number,
+	col: number,
+	from: number,
+	to: number,
+	replacement: string,
+	changes: SheetChangeSink,
+	slicing?: Slicing
+): Promise<SheetHandled> {
+	const model = await document.ready(sheet)
+	const existing = document.state(sheet, row, col)
+
+	if (
+		!existing.present ||
+		existing.formula >= 0 ||
+		(existing.kind !== CellKind.SHARED_STRING && existing.kind !== CellKind.INLINE_STRING)
+	)
+		return null
+
+	const view = document.cellView(sheet, row, col)
+
+	// A spill or an array formula's result is no constant.
+	if ((view.flags & (CellFlag.SPILL | CellFlag.SPILL_ANCHOR | CellFlag.FORMULA_HIDDEN)) !== 0) return null
+
+	const text = document.stringOf(model, existing.kind, existing.value)
+	const typed = view.input ?? text
+	const shift = typed.length - text.length
+
+	if (shift < 0 || !typed.endsWith(text) || from < shift || to < from || to > typed.length) return null
+
+	const next = text.slice(0, from - shift) + replacement + text.slice(to - shift)
+
+	if (next === text) return null
+	if (document.locked(sheet, row, col)) return { refused: { reason: "protectedSheet" } }
+	if (next.length > SHEET_MAX_CELL_TEXT) return { refused: { reason: "tooLarge", detail: "text" } }
+	if (splitsArray(model, [row], [col])) return { refused: { reason: "arrayFormula" } }
+	if (await changesTableHeader(document, sheet, model, [row], [col], () => next)) return { refused: { reason: "tableHeader" } }
+
+	const clock = slicing === undefined ? undefined : sliceClock(slicing)
+
+	// Built from the cells as they stand before this edit, so the edit is what it recalculates.
+	if (document.engine === null && document.allReady && document.hasFormulas) {
+		await document.loadTables()
+		await document.buildEngineSliced(changes, clock ?? document.hostClock())
+	}
+
+	let state: CellState
+
+	if (next === "") {
+		state =
+			existing.style !== 0
+				? { present: true, kind: CellKind.EMPTY, value: 0, style: existing.style, formula: -1, shown: undefined }
+				: ABSENT
+	} else {
+		const strings = document.workbook.sharedStrings
+		const runs =
+			existing.kind === CellKind.SHARED_STRING
+				? splicedRuns(strings.runs(existing.value) ?? [], text.length, from - shift, to - shift, replacement)
+				: null
+		let value: number
+
+		if (runs !== null && runs.length > 0) {
+			value = strings.append(encodeXstring(next), runs)
+			document.workbook.changes.sharedStringsAppended()
+		} else value = sharedString(document, next)
+
+		state = { present: true, kind: CellKind.SHARED_STRING, value, style: existing.style, formula: -1, shown: undefined }
+	}
+
+	return writeLogged(document, sheet, [row], [col], [state], new CellLog(), changes, slicing)
+}
+
 // The cell an entry becomes.
 function entryState(
 	document: XlsxDocument,
@@ -335,6 +448,20 @@ export interface CellInputs {
 	readonly typed?: boolean
 }
 
+// Why a typed formula cannot be written, or null when it can.
+function formulaRefusal(document: XlsxDocument, text: string): SheetRefusal | null {
+	if (!wellFormedFormula(text)) return { reason: "formula" }
+	// A pattern written in the formula that the app's regular expressions do not run (a backreference, a pattern
+	// past what they hold): refused, rather than kept without a result.
+	if (regexPatterns(text).some(pattern => !Regex.runs(pattern))) return { reason: "formula", detail: "regex" }
+	// OpenFormula has no trim reference, nor a call an .ods reads back as Excel's stored form of one; SpreadsheetML
+	// holds one only as the call storedFormula makes of it.
+	if (document.workbook.format === "ods" ? holdsTrimReference(text) : unstoredTrimReference(text))
+		return { reason: "formula", detail: "trimReference" }
+
+	return null
+}
+
 // Writes typed entries (cells.set, a paste). `prepare` runs once the edit is known to go ahead, before the cells
 // are written (a cut paste clears its source there), logging into the same step.
 export async function setCells(
@@ -388,12 +515,9 @@ export async function setCells(
 				? { type: "number", value: read.value / 100 }
 				: read
 
-		if (entry.type === "formula" && !wellFormedFormula(entry.text)) return { refused: { reason: "formula" } }
-		// A pattern written in the formula that the app's regular expressions do not run (a backreference, a pattern
-		// past what they hold): refused, rather than kept without a result.
-		if (entry.type === "formula" && regexPatterns(entry.text).some(pattern => !Regex.runs(pattern)))
-			return { refused: { reason: "formula", detail: "regex" } }
-		if (entry.type === "formula" && holdsTrimReference(entry.text)) return { refused: { reason: "formula", detail: "trimReference" } }
+		const refusal = entry.type === "formula" ? formulaRefusal(document, entry.text) : null
+
+		if (refusal !== null) return { refused: refusal }
 
 		const tooLarge = entryTooLarge(entry)
 
@@ -466,6 +590,132 @@ export async function setCells(
 			await step.redo(sink)
 		}
 	}
+}
+
+// Ctrl+Shift+Enter: `input`, a formula as typed, entered as one legacy array formula over `range` (Excel's and Calc's
+// array entry), stored in its first cell with the range as its ref; the array it gives fills the range. A single cell
+// of an existing multi-cell array formula enters over that array's range, as editing any cell of it does in Excel.
+// Refused over part of another array formula or data table, a merged cell, or a table (Excel: "Multi-cell array
+// formulas aren't allowed in tables").
+export async function setArrayFormula(
+	document: XlsxDocument,
+	sheet: SheetId,
+	range: SheetRange,
+	input: string,
+	changes: SheetChangeSink,
+	slicing?: Slicing
+): Promise<SheetHandled> {
+	const model = await document.ready(sheet)
+	const single = range.startRow === range.endRow && range.startCol === range.endCol
+	const target = (single ? legacyArrayAt(model, range.startRow, range.startCol)?.ref : undefined) ?? range
+	const rowCount = target.endRow - target.startRow + 1
+	const colCount = target.endCol - target.startCol + 1
+	const count = rowCount * colCount
+
+	if (
+		rowCount <= 0 ||
+		colCount <= 0 ||
+		count > SHEET_MAX_EDIT_CELLS ||
+		count > MAX_ARRAY_CELLS ||
+		target.endRow >= SHEET_MAX_ROWS ||
+		target.endCol >= SHEET_MAX_COLS
+	)
+		return { refused: { reason: "tooLarge" } }
+
+	// Read as a formula whatever the first cell's format: the entry is an array formula's.
+	const entry = readEntry(input, false, document.dateBase, document.settings.locale, entryYear(document))
+
+	if (entry.type !== "formula") return { refused: { reason: "formula" } }
+	if (entry.text.length > SHEET_MAX_FORMULA_TEXT) return { refused: { reason: "tooLarge", detail: "formula" } }
+
+	const refusal = formulaRefusal(document, entry.text)
+
+	if (refusal !== null) return { refused: refusal }
+
+	const rows = new Uint32Array(count)
+	const cols = new Uint32Array(count)
+	const clock = slicing === undefined ? undefined : sliceClock(slicing)
+
+	for (let i = 0; i < count; i++) {
+		const row = target.startRow + Math.floor(i / colCount)
+		const col = target.startCol + (i % colCount)
+
+		rows[i] = row
+		cols[i] = col
+
+		if (document.locked(sheet, row, col)) return { refused: { reason: "protectedSheet" } }
+		if ((i & SLICE_MASK) === SLICE_MASK) await due(clock)
+	}
+
+	for (let m = 0; m + 3 < model.merges.length; m += 4)
+		if (
+			(model.merges[m] ?? 0) <= target.endRow &&
+			(model.merges[m + 2] ?? 0) >= target.startRow &&
+			(model.merges[m + 1] ?? 0) <= target.endCol &&
+			(model.merges[m + 3] ?? 0) >= target.startCol
+		)
+			return { refused: { reason: "merged" } }
+
+	if (splitsArray(model, rows, cols)) return { refused: { reason: "arrayFormula" } }
+
+	if (
+		count > 1 &&
+		liveRelationships(document.workbook, model.part, model.relationships.all).some(relationship =>
+			relationship.type.endsWith("/table")
+		) &&
+		(await document.sheetTables(model.id)).some(
+			table =>
+				table.range.startRow <= target.endRow &&
+				table.range.endRow >= target.startRow &&
+				table.range.startCol <= target.endCol &&
+				table.range.endCol >= target.startCol
+		)
+	)
+		return { refused: { reason: "arrayFormula", detail: "table" } }
+
+	// A single cell in a table: not in its header, whose text names the column.
+	if (await changesTableHeader(document, sheet, model, rows, cols, () => null)) return { refused: { reason: "tableHeader" } }
+
+	if (CALLS_PIVOT.test(entry.text)) await document.loadPivotTables()
+
+	// Built from the cells as they stand before this edit, so the edit is what it recalculates.
+	if (document.engine === null && document.allReady) {
+		await document.loadTables()
+		await document.buildEngineSliced(changes, clock ?? document.hostClock())
+	}
+
+	if (document.engine !== null && holdsBracket(entry.text)) await document.loadTables()
+
+	const states: CellState[] = []
+
+	try {
+		const formula = model.store.formulas.add({
+			kind: FormulaKind.ARRAY,
+			text: encodeXstring(storedFormula(entry.text)),
+			sharedIndex: -1,
+			ref: { startRow: target.startRow, startCol: target.startCol, endRow: target.endRow, endCol: target.endCol },
+			flags: 0,
+			cellMetadata: -1
+		})
+
+		for (let i = 0; i < count; i++) {
+			const row = rows[i] ?? 0
+			const col = cols[i] ?? 0
+			const existing = document.state(sheet, row, col)
+			const style = typedXf(document, existing.present ? existing.style : document.startingStyle(model, row, col), false, undefined)
+
+			// The first cell holds the formula; the others hold the results it fills them with.
+			states.push({ present: true, kind: CellKind.EMPTY, value: 0, style, formula: i === 0 ? formula : -1, shown: undefined })
+
+			if ((i & SLICE_MASK) === SLICE_MASK) await due(clock)
+		}
+	} catch (error) {
+		if (error instanceof StyleLimitError) return { refused: { reason: "styleLimit" } }
+
+		throw error
+	}
+
+	return writeLogged(document, sheet, rows, cols, states, new CellLog(), changes, slicing)
 }
 
 // Cells between two looks at the slice clock in a sliced edit (a power of two, less one).

@@ -1,13 +1,24 @@
-import type { Mark, Node } from "prosemirror-model"
+import type { Node } from "prosemirror-model"
 import { SOURCE_INTS, SourceInt, type RevisionAuthors } from "../layout/index"
 import { modelAuthors } from "../layout/styles"
 import { equationChangeOf, storyHasTrackedEquations } from "../math/edit"
 import { MAX_COMMENT_CHARS, MAX_PREVIEW, MAX_RECTS, dateOf, preview } from "../model/comments"
-import { RevisionFlag } from "../model/index"
 import { reviewIndexWanted, storyReviewIndex } from "../review/accept"
 import { docxComments, type DocxComment as StoreComment, type DocxComments } from "../review/comments"
 import { paragraphChangeFormat, textFormatChanges, type EditFormatItem } from "../review/formatChanges"
 import { ReviewKind, type ReviewEntry, type ReviewIndex } from "../review/index"
+import {
+	TEXT_KINDS,
+	blockAt,
+	blockKind,
+	blockStamp,
+	finalSectionEntry,
+	finalSectionStamp,
+	lastTextEnd,
+	markStamp,
+	sourceStamp,
+	type Stamp
+} from "../review/stamps"
 import { docxSchema } from "../edit/schema"
 import type { DocxEditorSession } from "../edit/session"
 import type { PagedEditor } from "./editor"
@@ -75,6 +86,8 @@ export interface EditAnnotationRevision {
 // Boxes of annotated text: four floats per box (x, y, width, height on its page), the page in rectPages.
 export interface EditAnnotationData {
 	readonly authors: readonly string[]
+	// A comment or change without an author was met (its author -1).
+	readonly unnamed: boolean
 	// Every comment anchored in the document as edited: threads in document order, each its first comment and
 	// then its replies.
 	readonly comments: readonly EditAnnotationComment[]
@@ -92,26 +105,11 @@ const BOX = 5
 const FILTERED = 8
 const FULL = { from: 0, to: Number.MAX_SAFE_INTEGER }
 
-const marks = docxSchema.marks
-const TEXT_KINDS: Readonly<Partial<Record<number, { readonly kind: EditAnnotationRevisionKind; readonly mark: unknown }>>> = {
-	[ReviewKind.INSERTION]: { kind: "insertion", mark: marks.insertion },
-	[ReviewKind.DELETION]: { kind: "deletion", mark: marks.deletion },
-	[ReviewKind.MOVE_FROM]: { kind: "moveFrom", mark: marks.move_from },
-	[ReviewKind.MOVE_TO]: { kind: "moveTo", mark: marks.move_to },
-	[ReviewKind.FORMAT]: { kind: "formatting", mark: marks.format_change }
-}
-const STAMPED_MARKS = [marks.paragraph_change, marks.row_props, marks.cell_props]
-
 interface Range {
 	readonly from: number
 	readonly to: number
 	// Index of the list the boxes go to.
 	readonly owner: number
-}
-
-interface Stamp {
-	readonly author: string | undefined
-	readonly date: string | undefined
 }
 
 // The stories whose boxes can be found, with their geometry.
@@ -170,7 +168,6 @@ interface StoryPage {
 	readonly comments: ReadonlyMap<string, readonly number[]>
 	readonly changes: readonly { readonly key: string; readonly change: Change; readonly boxes: readonly number[] }[]
 }
-const NO_STAMP: Stamp = { author: undefined, date: undefined }
 
 // A comment's plain text (paragraphs on line feeds, line breaks U+2028) as paragraphs of one run each.
 function plainParagraphs(text: string): EditAnnotationRun[][] {
@@ -187,65 +184,6 @@ function plainParagraphs(text: string): EditAnnotationRun[][] {
 	return out
 }
 
-function stampOf(value: unknown): Stamp | undefined {
-	if (typeof value !== "object" || value === null) return undefined
-
-	const author: unknown = (value as { readonly author?: unknown }).author
-	const date: unknown = (value as { readonly date?: unknown }).date
-
-	return typeof author === "string" ? { author, date: typeof date === "string" ? date : undefined } : undefined
-}
-
-function markStamp(mark: Mark | undefined): Stamp {
-	return (mark === undefined ? undefined : stampOf(mark.attrs)) ?? NO_STAMP
-}
-
-// The block a block entry stands for: entries sit before the block's closing token.
-function blockAt(doc: Node, pos: number): { node: Node; start: number; end: number } | undefined {
-	if (pos < 0 || pos > doc.content.size) return undefined
-
-	const $pos = doc.resolve(pos)
-
-	return $pos.depth === 0 ? undefined : { node: $pos.parent, start: $pos.start(), end: $pos.end() }
-}
-
-// Who recorded a block's change and when: a stamp the editor recorded on it, else the source's revision.
-function blockStamp(node: Node, kind: ReviewKind, source: (src: number) => Stamp): Stamp {
-	const keys = kind === ReviewKind.PROPERTIES ? ["props", "change", "gridChange"] : ["inserted", "deleted", "ins", "del"]
-	const values: unknown[] = STAMPED_MARKS.map(type => type.isInSet(node.marks)?.attrs["value"])
-
-	if (node.type === docxSchema.nodes.table) values.push(node.attrs["props"])
-
-	for (const value of values) {
-		if (typeof value !== "object" || value === null) continue
-
-		for (const key of keys) {
-			const stamp = stampOf((value as Readonly<Record<string, unknown>>)[key])
-
-			if (stamp !== undefined) return stamp
-		}
-	}
-
-	const src: unknown = node.attrs["src"]
-
-	return typeof src === "number" && src >= 0 ? source(src) : NO_STAMP
-}
-
-function blockKind(node: Node, kind: ReviewKind): { kind: EditAnnotationRevisionKind; target: EditAnnotationRevisionTarget } {
-	const target = node.isTextblock ? "paragraph" : "table"
-
-	if (kind === ReviewKind.PROPERTIES) return { kind: "formatting", target }
-
-	const revision: unknown = node.attrs["revision"]
-	const flags = typeof revision === "number" ? revision : 0
-
-	if ((flags & RevisionFlag.Deleted) !== 0) return { kind: "deletion", target }
-	if ((flags & RevisionFlag.MovedFrom) !== 0) return { kind: "moveFrom", target }
-	if ((flags & RevisionFlag.MovedTo) !== 0) return { kind: "moveTo", target }
-
-	return { kind: "insertion", target }
-}
-
 export class EditAnnotations {
 	readonly editor: PagedEditor
 	private readonly store: DocxComments
@@ -255,8 +193,6 @@ export class EditAnnotations {
 	private readonly boxes = new MarkBoxes()
 	// Reviewers numbered as the layout numbers them (one colour per author in the text and the margin).
 	private readonly authors: RevisionAuthors
-	// The source revisions' authors and dates by item, per story (read once).
-	private readonly sourceStamps = new Map<number, Map<number, Stamp>>()
 	private readonly pageStories = new WeakMap<object, readonly number[]>()
 	private readonly sourceStories = new Map<number, boolean>()
 	private readonly commentBases = new WeakMap<StoreComment, Pick<EditAnnotationComment, "initials" | "date" | "paragraphs">>()
@@ -395,6 +331,7 @@ export class EditAnnotations {
 
 		return {
 			authors: authors.names,
+			unnamed: authors.unnamed,
 			comments,
 			revisions,
 			rectPages: Int32Array.from(rectPages),
@@ -445,6 +382,8 @@ export class EditAnnotations {
 		return {
 			authors: this.authors.names,
 			comments: this.commentsOf(flat, order, starts, rectPages, rectFloats),
+			// After the comments: one without an author is met there.
+			unnamed: this.authors.unnamed,
 			revisions: [],
 			rectPages: Int32Array.from(rectPages),
 			rectFloats: Float32Array.from(rectFloats)
@@ -909,9 +848,16 @@ export class EditAnnotations {
 		if (shown === undefined) return
 
 		const doc = story.session.state.doc
-		// A block's change sits at its end: the paragraph the page ends in counts whole.
+		// A block's change sits at its end: the paragraph the page ends in counts whole, and the page holding the
+		// story's last paragraph the final section's change (at the story's end).
 		const $to = doc.resolve(Math.min(doc.content.size, shown.to))
-		const to = $to.depth > 0 && $to.parent.isTextblock ? $to.end() + 1 : shown.to
+		const last = lastTextEnd(doc)
+		const to =
+			last !== undefined && shown.to >= last
+				? doc.content.size + 1
+				: $to.depth > 0 && $to.parent.isTextblock
+					? $to.end() + 1
+					: shown.to
 
 		for (const entry of index.between(shown.from, to)) {
 			if (entry.kind <= ReviewKind.COMMENT_REFERENCE) continue
@@ -967,7 +913,20 @@ export class EditAnnotations {
 
 		const block = blockAt(doc, entry.from)
 
-		if (block === undefined) return undefined
+		if (block === undefined)
+			return finalSectionEntry(doc, entry)
+				? {
+						story,
+						id: entry.id,
+						kind: "formatting",
+						target: "section",
+						stamp: finalSectionStamp(story.session),
+						text: "",
+						format: NO_FORMAT,
+						ranges: [],
+						points: []
+					}
+				: undefined
 
 		const described = blockKind(block.node, entry.kind)
 
@@ -976,7 +935,7 @@ export class EditAnnotations {
 			id: entry.id,
 			kind: described.kind,
 			target: described.target,
-			stamp: blockStamp(block.node, entry.kind, src => this.sourceStamp(story.session, src)),
+			stamp: blockStamp(block.node, entry.kind, src => sourceStamp(story.session, src), entry.id),
 			text: "",
 			format:
 				described.kind === "formatting" && block.node.isTextblock
@@ -1005,30 +964,6 @@ export class EditAnnotations {
 
 		return cached.format
 	}
-
-	// The author and date of a source revision of item `src` in a story's part.
-	private sourceStamp(session: DocxEditorSession, src: number): Stamp {
-		const key = session.story.story.index
-		let stamps = this.sourceStamps.get(key)
-
-		if (stamps === undefined) {
-			stamps = new Map()
-
-			const table = session.story.part.revisions
-			const model = this.editor.edits.model
-
-			for (let row = 0; row < table.count; row++) {
-				const item = table.item[row] ?? -1
-
-				if (item >= 0 && !stamps.has(item))
-					stamps.set(item, { author: model.string(table.author[row] ?? -1), date: model.string(table.date[row] ?? -1) })
-			}
-
-			this.sourceStamps.set(key, stamps)
-		}
-
-		return stamps.get(src) ?? NO_STAMP
-	}
 }
 
 // The style of the paragraph holding `pos`.
@@ -1055,7 +990,13 @@ function place(change: Change, doc: Node, entry: ReviewEntry): void {
 
 	const block = blockAt(doc, entry.from)
 
-	if (block === undefined) return
+	if (block === undefined) {
+		const end = finalSectionEntry(doc, entry) ? lastTextEnd(doc) : undefined
+
+		if (end !== undefined) change.points.push(end)
+
+		return
+	}
 
 	if (block.end > block.start) change.ranges.push({ from: block.start, to: block.end, owner: 0 })
 	else change.points.push(block.start)

@@ -48,7 +48,8 @@ function rehearsalOptions(options: ShowOptions): ShowOptions {
 		...(options.withoutAnimation === undefined ? {} : { withoutAnimation: options.withoutAnimation }),
 		...(options.withoutNarration === undefined ? {} : { withoutNarration: options.withoutNarration }),
 		...(options.reducedMotion === undefined ? {} : { reducedMotion: options.reducedMotion }),
-		...(options.penColor === undefined ? {} : { penColor: options.penColor })
+		...(options.penColor === undefined ? {} : { penColor: options.penColor }),
+		...(options.laserColor === undefined ? {} : { laserColor: options.laserColor })
 	}
 }
 
@@ -165,6 +166,7 @@ export function DeckSlideShow({
 			<SlideShow
 				slides={deck.slides}
 				customShows={deck.info?.customShows ?? []}
+				sections={deck.info?.sections ?? []}
 				renders={deck.renders}
 				size={deck.info?.size ?? DEFAULT_SLIDE_SIZE}
 				painter={paintSlide}

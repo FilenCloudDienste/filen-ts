@@ -125,7 +125,7 @@ async function sendAsOne(editor: TextRibbonEditor, ops: readonly DeckOp[]): Prom
 	if (op !== undefined) await editor.command(op)
 }
 
-function useTextTarget(editor: TextRibbonEditor, editable: boolean): TextTarget {
+export function useTextTarget(editor: TextRibbonEditor, editable: boolean): TextTarget {
 	const controller = useTextEditing(editor.text)
 	const state = useShapeSelection(editor.selection)
 	const slide = state.slide

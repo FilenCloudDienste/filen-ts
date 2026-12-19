@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react"
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react"
 import { flushSync } from "react-dom"
 import { useTranslation } from "react-i18next"
 import { HistoryIcon } from "lucide-react"
@@ -76,9 +76,28 @@ function offeredNames(names: NameBoxDefinedNames, sheet: SheetId, sheets: readon
 // The name box: the active cell's name, the workbook's names in its list, and where to go when one is typed (a cell,
 // a range, whole rows or columns, on this sheet or another, or a defined name). A sheet without cells (a chartsheet)
 // has neither: the box is empty and disabled. A text file holds no names: its box neither lists nor defines one.
-function NameBox({ grid, gridRef, text }: { grid: SheetGridState; gridRef: RefObject<SheetGridHandle | null>; text: boolean }) {
+function NameBox({
+	grid,
+	gridRef,
+	text,
+	onLeave
+}: {
+	grid: SheetGridState
+	gridRef: RefObject<SheetGridHandle | null>
+	text: boolean
+	// Shown for Go To alone (the bar off): focused as it shows, and gone once focus leaves it.
+	onLeave?: () => void
+}) {
 	const { t } = useTranslation("preview")
 	const listId = useId()
+	const inputRef = useRef<HTMLInputElement>(null)
+	const focusOnShow = onLeave !== undefined
+
+	useEffect(() => {
+		if (focusOnShow) {
+			inputRef.current?.focus()
+		}
+	}, [focusOnShow])
 	const { selection, model } = grid
 	const cellless = celllessSheet(grid)
 	const shown = cellless ? "" : nameBoxShown(selection)
@@ -192,6 +211,7 @@ function NameBox({ grid, gridRef, text }: { grid: SheetGridState; gridRef: RefOb
 	return (
 		<>
 			<input
+				ref={inputRef}
 				aria-label={t("previewSheetNameBox")}
 				data-sheet-name-box=""
 				value={typed ?? shown}
@@ -228,6 +248,7 @@ function NameBox({ grid, gridRef, text }: { grid: SheetGridState; gridRef: RefOb
 					// Focus asks again; an answer still on its way is dropped.
 					setOffered(null)
 					asked.current = null
+					onLeave?.()
 				}}
 				onKeyDown={event => {
 					if (isImeKeydown(event.nativeEvent)) {
@@ -289,6 +310,8 @@ export function SheetFormulaBar({
 	formula,
 	formulaHelper,
 	text,
+	hidden,
+	goTo,
 	children
 }: {
 	grid: SheetGridState
@@ -300,6 +323,11 @@ export function SheetFormulaBar({
 	formulaHelper?: boolean
 	// A text file (CSV, TSV): it holds no defined names.
 	text: boolean
+	// The bar is turned off (View > Formula Bar): only what the viewer has to say shows, in a strip that takes no room
+	// when there is nothing.
+	hidden?: boolean
+	// Go To while the bar is off: the name box shows in the strip, focused, until focus leaves it (then this is called).
+	goTo?: () => void
 	children: ReactNode
 }) {
 	const { t } = useTranslation("preview")
@@ -324,6 +352,24 @@ export function SheetFormulaBar({
 			// Only Alt+Enter breaks the line.
 			event.preventDefault()
 		}
+	}
+
+	if (hidden === true) {
+		return (
+			<div className="flex h-9 shrink-0 items-center justify-end gap-2 border-b border-border px-2 text-sm empty:hidden">
+				{goTo === undefined ? null : (
+					<div className="mr-auto flex">
+						<NameBox
+							grid={grid}
+							gridRef={gridRef}
+							text={text}
+							onLeave={goTo}
+						/>
+					</div>
+				)}
+				{children}
+			</div>
+		)
 	}
 
 	return (

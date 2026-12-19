@@ -1,10 +1,31 @@
 import type { SliceClock } from "../../slicing"
 import { decodeCharacterData, decodeUtf8, encodeUtf8 } from "../../xml/index"
-import type { XlsxBorder, XlsxFill, XlsxFont, XlsxStyleTable, XlsxXf } from "../model/types"
+import {
+	XF_APPLY_PARTS,
+	type XlsxBorder,
+	type XlsxCellStyle,
+	type XlsxFill,
+	type XlsxFont,
+	type XlsxStyleTable,
+	type XlsxXf
+} from "../model/types"
 import { Scanner } from "../read/scan"
-import { ByteBuilder, attr, eachChild, findAttribute, qualify, rootTag, scanTag, spliceTag, type ScannedTag } from "./markup"
+import { ByteBuilder, eachChild, findAttribute, qualify, rootTag, scanTag, spliceTag, type ScannedTag } from "./markup"
 import { STYLESHEET } from "./order.generated"
-import { borderMarkup, dxfMarkup, fillMarkup, fontMarkup, numFmtMarkup, sameBorder, sameFill, sameFont, sameXf, xfMarkup } from "./records"
+import {
+	borderMarkup,
+	cellStyleMarkup,
+	dxfMarkup,
+	fillMarkup,
+	fontMarkup,
+	numFmtMarkup,
+	sameBorder,
+	sameFill,
+	sameFont,
+	sameXf,
+	styleXfMarkup,
+	xfMarkup
+} from "./records"
 
 // styles.xml with the records edits appended: each container gets its new records at its end and its count
 // updated; nothing already there moves, so every index in the workbook keeps its meaning. The part can be large
@@ -25,9 +46,22 @@ export interface StylesExtent {
 	readonly fonts: number
 	readonly fills: number
 	readonly borders: number
+	readonly cellStyleXfs: number
 	readonly cellXfs: number
 	readonly dxfs: number
 	readonly numFmts: ReadonlySet<number>
+}
+
+// Whether a named cell style differs from the source's at its position: another record, or customBuiltin flipped.
+export function cellStyleChanged(style: XlsxCellStyle, source: XlsxCellStyle | undefined): boolean {
+	return source === undefined || style.xfId !== source.xfId || (style.customBuiltin === true) !== (source.customBuiltin === true)
+}
+
+// Whether the named cell styles differ from the source's (one added, or one changed).
+export function cellStylesChanged(styles: XlsxStyleTable): boolean {
+	const source = styles.sourceCellStyles
+
+	return styles.cellStyles.length !== source.length || styles.cellStyles.some((style, k) => cellStyleChanged(style, source[k]))
 }
 
 // `usedXfs`: one past the highest cell format a written cell, row or column refers to.
@@ -38,11 +72,17 @@ export function stylesExtent(styles: XlsxStyleTable, usedXfs: number): StylesExt
 	let fills = counts.fills
 	let borders = counts.borders
 	const numFmts = new Set<number>()
+	// The cell style records written: the source's, and the appended ones up to the last a named style or a written
+	// cell format refers to.
+	let cellStyleXfs = counts.cellStyleXfs
 
-	for (let k = counts.cellXfs; k < cellXfs; k++) {
-		const xf = styles.cellXfs[k]
+	for (const style of styles.cellStyles) cellStyleXfs = Math.max(cellStyleXfs, style.xfId + 1)
+	for (let k = counts.cellXfs; k < cellXfs; k++) cellStyleXfs = Math.max(cellStyleXfs, (styles.cellXfs[k]?.xfId ?? -1) + 1)
 
-		if (xf === undefined) continue
+	cellStyleXfs = Math.min(styles.cellStyleXfs.length, cellStyleXfs)
+
+	const uses = (xf: XlsxXf | undefined): void => {
+		if (xf === undefined) return
 
 		fonts = Math.max(fonts, xf.fontId + 1)
 		fills = Math.max(fills, xf.fillId + 1)
@@ -50,6 +90,9 @@ export function stylesExtent(styles: XlsxStyleTable, usedXfs: number): StylesExt
 
 		if (styles.numFmts.has(xf.numFmtId)) numFmts.add(xf.numFmtId)
 	}
+
+	for (let k = counts.cellXfs; k < cellXfs; k++) uses(styles.cellXfs[k])
+	for (let k = counts.cellStyleXfs; k < cellStyleXfs; k++) uses(styles.cellStyleXfs[k])
 
 	// A part written for a workbook that had none starts with the records it implied (seedImpliedStyles).
 	if (cellXfs > counts.cellXfs) {
@@ -62,6 +105,7 @@ export function stylesExtent(styles: XlsxStyleTable, usedXfs: number): StylesExt
 		fonts: Math.min(styles.fonts.length, fonts),
 		fills: Math.min(styles.fills.length, fills),
 		borders: Math.min(styles.borders.length, borders),
+		cellStyleXfs,
 		cellXfs,
 		dxfs: styles.dxfs.length,
 		numFmts
@@ -73,6 +117,8 @@ export function stylesGrow(styles: XlsxStyleTable, extent: StylesExtent): boolea
 	const counts = styles.sourceCounts
 
 	return (
+		cellStylesChanged(styles) ||
+		extent.cellStyleXfs > counts.cellStyleXfs ||
 		extent.cellXfs > counts.cellXfs ||
 		extent.fonts > counts.fonts ||
 		extent.fills > counts.fills ||
@@ -106,6 +152,11 @@ function containers(styles: XlsxStyleTable, extent: StylesExtent, prefix: string
 			appended: appended(styles.borders, counts.borders, extent.borders, border => borderMarkup(border, prefix))
 		},
 		{
+			name: "cellStyleXfs",
+			total: extent.cellStyleXfs,
+			appended: appended(styles.cellStyleXfs, counts.cellStyleXfs, extent.cellStyleXfs, xf => styleXfMarkup(xf, prefix))
+		},
+		{
 			name: "cellXfs",
 			total: extent.cellXfs,
 			appended: appended(styles.cellXfs, counts.cellXfs, extent.cellXfs, xf => xfMarkup(xf, prefix))
@@ -125,25 +176,21 @@ function newStyles(styles: XlsxStyleTable, extent: StylesExtent, main: string): 
 	for (const name of STYLESHEET) {
 		const container = all.find(candidate => candidate.name === name)
 
-		if (container !== undefined) {
-			write(name, container.appended)
-		} else if (name === "cellStyleXfs") {
+		if (name === "cellStyleXfs") {
 			write(
 				name,
-				(styles.cellStyleXfs.length > 0
-					? styles.cellStyleXfs
-					: [{ numFmtId: 0, fontId: 0, fillId: 0, borderId: 0, xfId: -1, flags: 0 }]
-				).map(xf => xfMarkup({ ...xf, xfId: -1 }, ""))
+				(styles.cellStyleXfs.length > 0 ? styles.cellStyleXfs.slice(0, Math.max(1, extent.cellStyleXfs)) : [IMPLIED_STYLE_XF]).map(
+					xf => styleXfMarkup(xf, "")
+				)
 			)
+		} else if (container !== undefined) {
+			write(name, container.appended)
 		} else if (name === "cellStyles") {
 			const cellStyles = styles.cellStyles.length > 0 ? styles.cellStyles : [{ name: "Normal", xfId: 0, builtinId: 0 }]
 
 			write(
 				name,
-				cellStyles.map(
-					style =>
-						`<cellStyle${attr("name", style.name)}${attr("xfId", style.xfId)}${style.builtinId === undefined ? "" : attr("builtinId", style.builtinId)}/>`
-				)
+				cellStyles.map(style => cellStyleMarkup(style, ""))
 			)
 		}
 	}
@@ -201,10 +248,18 @@ export async function writeStyles(
 		})
 	}
 
-	// [from, to, replacement], ascending by `from` (stable: new containers at one place stay in schema order).
+	// [from, to, replacement], ascending by `from` (stable: new containers at one place stay in schema order, so
+	// they are pushed in it, cellStyles among them).
 	const edits: [number, number, Uint8Array | string][] = []
+	const cellStylesAt = STYLESHEET.indexOf("cellStyles")
+	let cellStylesPending = cellStylesChanged(styles)
 
 	for (const container of containers(styles, extent, prefix, numFmts)) {
+		if (cellStylesPending && STYLESHEET.indexOf(container.name) > cellStylesAt) {
+			cellStylesPending = false
+			await cellStylesEdits(styles, source, scanner, children, prefix, rootClose, clock, edits)
+		}
+
 		if (container.appended.length === 0) continue
 
 		const appended = container.appended.join("")
@@ -235,6 +290,8 @@ export async function writeStyles(
 		edits.push([before?.start ?? rootClose, before?.start ?? rootClose, `<${name} count="${container.total}">${appended}</${name}>`])
 	}
 
+	if (cellStylesPending) await cellStylesEdits(styles, source, scanner, children, prefix, rootClose, clock, edits)
+
 	if (edits.length === 0) return source
 
 	if (root.selfClosing) {
@@ -261,6 +318,97 @@ export async function writeStyles(
 	return out.take()
 }
 
+// The named cell styles as they changed: a source style pointing at another record gets that xfId, added ones go
+// at the container's end. The container is written whole where the source has none, or where its records are not
+// plain cellStyle children of one container (records wrapped in mc:AlternateContent, a second container), whose
+// positions an edit in place could not keep.
+async function cellStylesEdits(
+	styles: XlsxStyleTable,
+	source: Uint8Array,
+	scanner: Scanner,
+	children: readonly Child[],
+	prefix: string,
+	rootClose: number,
+	clock: SliceClock | undefined,
+	edits: [number, number, Uint8Array | string][]
+): Promise<void> {
+	const sections = children.filter(candidate => candidate.name === "cellStyles")
+	const child = sections[0]
+	const tag = child === undefined ? undefined : scanTag(source, child.start)
+	const total = styles.cellStyles.length
+	const sourceStyles = styles.sourceCellStyles
+	// The in-place edits of the source's records, in order; `plain` while every child is a cellStyle.
+	const records: [number, number, Uint8Array | string][] = []
+	const walk = { plain: true, count: 0 }
+
+	if (child !== undefined && tag !== undefined && !tag.selfClosing && sections.length === 1) {
+		await eachChild(scanner, child.start, tag.end, clock, start => {
+			const record = scanTag(source, start)
+
+			if (!walk.plain) return
+			if (record === undefined || localName(source, record) !== "cellStyle") {
+				walk.plain = false
+
+				return
+			}
+
+			const now = styles.cellStyles[walk.count]
+			const was = sourceStyles[walk.count]
+
+			if (now !== undefined && cellStyleChanged(now, was)) {
+				const updates = new Map([["xfId", String(now.xfId)]])
+
+				if ((now.customBuiltin === true) !== (was?.customBuiltin === true))
+					updates.set("customBuiltin", now.customBuiltin === true ? "1" : "0")
+
+				records.push([record.start, record.end, spliceTag(source, record, updates)])
+			}
+
+			walk.count++
+		})
+	}
+
+	if (
+		child === undefined ||
+		tag === undefined ||
+		tag.selfClosing ||
+		sections.length > 1 ||
+		!walk.plain ||
+		walk.count !== sourceStyles.length
+	) {
+		const name = qualify(prefix, "cellStyles")
+		const markup = `<${name} count="${total}">${styles.cellStyles.map(style => cellStyleMarkup(style, prefix)).join("")}</${name}>`
+
+		if (child !== undefined) {
+			edits.push([child.start, child.end, markup])
+
+			for (const extra of sections.slice(1)) edits.push([extra.start, extra.end, ""])
+
+			return
+		}
+
+		const position = STYLESHEET.indexOf("cellStyles")
+		const before = children.find(candidate => STYLESHEET.indexOf(candidate.name) > position)
+
+		edits.push([before?.start ?? rootClose, before?.start ?? rootClose, markup])
+
+		return
+	}
+
+	edits.push([tag.start, tag.end, spliceTag(source, tag, new Map([["count", String(total)]]), true)], ...records)
+
+	const close = source.lastIndexOf(60, child.end - 1)
+
+	edits.push([
+		close,
+		close,
+		styles.cellStyles
+			.slice(sourceStyles.length)
+			.map(style => cellStyleMarkup(style, prefix))
+			.join("")
+	])
+}
+
 // Whether cell format 0 is what an unformatted cell shows: the source's, or the defaults seedImpliedStyles put
 // first in a workbook that had none (then a cell with format 0 needs no styles part written).
 export function formatZeroImplied(styles: XlsxStyleTable): boolean {
@@ -285,6 +433,8 @@ export const IMPLIED_FILLS: readonly XlsxFill[] = [
 ]
 export const IMPLIED_BORDER: XlsxBorder = {}
 export const IMPLIED_XF: XlsxXf = { numFmtId: 0, fontId: 0, fillId: 0, borderId: 0, xfId: 0, flags: 0 }
+// Normal's record (cellStyleXfs) where the stylesheet has none: every part included.
+export const IMPLIED_STYLE_XF: XlsxXf = { numFmtId: 0, fontId: 0, fillId: 0, borderId: 0, xfId: -1, flags: XF_APPLY_PARTS }
 
 // A workbook without styles.xml has an empty table, where an edit's first record would take index 0, the
 // format of every unformatted cell. Seeded at open, the defaults are appended records: a save writes them

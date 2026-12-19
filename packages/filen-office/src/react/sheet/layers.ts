@@ -6,7 +6,7 @@ import type { GridCanvas } from "./paint/canvas"
 import type { GridPoint } from "./selection"
 import type { SheetGridTheme } from "./theme"
 import type { GridTile } from "./tiles"
-import { screenOf, type AxisView, type GridView } from "./view"
+import { paneScreen, screenOf, type AxisView, type GridView } from "./view"
 
 // How features add to the grid without editing it: paint layers (a canvas pass of their own), cell decorators (a
 // mark on every cell whose tile entry carries a flag), and a pointer hook on cells. An app hands them to SheetGrid as
@@ -22,12 +22,14 @@ export interface GridRect {
 	readonly height: number
 }
 
-// One axis's part on screen: the frozen indices, or the scrolled ones; `first` to `last` drawn from `start` to `end`.
+// One axis's part on screen: the frozen indices (`lead`), or the scrolled ones; `first` to `last` drawn from `start`
+// to `end`.
 export interface GridSegment {
 	readonly first: number
 	readonly last: number
 	readonly start: number
 	readonly end: number
+	readonly lead: boolean
 }
 
 // One pane: a pair of segments, and the rectangle it is clipped to.
@@ -49,7 +51,8 @@ export interface GridPaintScene {
 	readonly rightToLeft: boolean
 	readonly panes: readonly GridPane[]
 	// A cell's box, or its merge's when it is in one; null when it is hidden (a zero-size row or column). Unclipped.
-	cellBox(row: number, col: number): GridRect | null
+	// With `pane`, where that pane draws it (a split window's panes may both show a cell).
+	cellBox(row: number, col: number, pane?: Pick<GridPane, "rows" | "cols">): GridRect | null
 	// A range's rectangles, one per pane it shows in, clipped to the pane.
 	rangeRects(range: SheetRange): readonly GridRect[]
 }
@@ -172,8 +175,15 @@ export function segments(view: AxisView): GridSegment[] {
 	const parts: GridSegment[] = []
 
 	if (view.frozen > 0)
-		parts.push({ first: view.frozenFirst, last: view.frozenEnd - 1, start: view.header, end: view.header + view.frozenSize })
-	if (view.last >= view.first) parts.push({ first: view.first, last: view.last, start: view.header + view.frozenSize, end: view.view })
+		parts.push({
+			first: view.frozenFirst,
+			last: view.frozenEnd - 1,
+			start: view.header,
+			end: view.header + view.frozenSize,
+			lead: true
+		})
+	if (view.last >= view.first)
+		parts.push({ first: view.first, last: view.last, start: view.header + view.frozenSize, end: view.view, lead: false })
 
 	return parts
 }
@@ -194,7 +204,7 @@ function spanIn(view: AxisView, first: number, last: number, segment: GridSegmen
 
 	if (from > to) return null
 
-	return [screenOf(view, from), screenOf(view, to) + view.axis.size(to)]
+	return [paneScreen(view, from, segment.lead), paneScreen(view, to, segment.lead) + view.axis.size(to)]
 }
 
 // A range's on-screen rectangles, one per pane it shows in, clipped to the pane.
@@ -232,7 +242,7 @@ export function paintScene(base: Omit<GridPaintScene, "panes" | "cellBox" | "ran
 	return {
 		...base,
 		panes: gridPanes(view),
-		cellBox: (row, col) => {
+		cellBox: (row, col, pane) => {
 			const merge = merges.length === 0 ? undefined : merges.find(found => within(found, row, col))
 			const startRow = merge?.startRow ?? row
 			const startCol = merge?.startCol ?? col
@@ -243,7 +253,12 @@ export function paintScene(base: Omit<GridPaintScene, "panes" | "cellBox" | "ran
 
 			if (width <= 0 || height <= 0) return null
 
-			return { x: screenOf(view.cols, startCol), y: screenOf(view.rows, startRow), width, height }
+			return {
+				x: pane === undefined ? screenOf(view.cols, startCol) : paneScreen(view.cols, startCol, pane.cols.lead),
+				y: pane === undefined ? screenOf(view.rows, startRow) : paneScreen(view.rows, startRow, pane.rows.lead),
+				width,
+				height
+			}
 		},
 		rangeRects: range => rangeRects(view, range)
 	}
@@ -304,7 +319,7 @@ export function decoratePane(
 
 				if (merge !== undefined && (merge.startRow !== row || merge.startCol !== col)) continue
 
-				const box = scene.cellBox(row, col)
+				const box = scene.cellBox(row, col, { rows, cols })
 
 				if (box === null) continue
 
@@ -339,7 +354,7 @@ export function decoratePane(
 		if (found === null) continue
 
 		const flags = found.tile.flags[found.entry] ?? 0
-		const box = scene.cellBox(merge.startRow, merge.startCol)
+		const box = scene.cellBox(merge.startRow, merge.startCol, { rows, cols })
 
 		if ((flags & mask) === 0 || box === null) continue
 

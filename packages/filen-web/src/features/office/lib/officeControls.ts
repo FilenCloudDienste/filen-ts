@@ -1,4 +1,5 @@
 import type { DocxTextColor } from "@filen/office/core/docx/edit"
+import type { TFunction } from "i18next"
 import type { PreviewKey } from "@/lib/i18n"
 
 // What the office editors' controls share (the DOCX editor and the spreadsheet toolbar), in a module that reaches no
@@ -42,3 +43,17 @@ export const STANDARD_SWATCHES: readonly DocxSwatch[] = (
 
 // Word's and PowerPoint's Shape Outline > Weight, in points.
 export const OUTLINE_WEIGHTS: readonly number[] = [0.25, 0.5, 0.75, 1, 1.5, 2.25, 3, 4.5, 6]
+
+// A swatch's accessible name: its colour, and how much lighter or darker a theme variation is.
+export function swatchName(t: TFunction<"preview">, label: DocxSwatchLabel): string {
+	const name = t(label.name)
+
+	if (label.tone === undefined) {
+		return name
+	}
+
+	return t(label.tone.lighter ? "previewOfficeColorLighter" : "previewOfficeColorDarker", {
+		color: name,
+		percent: label.tone.percent
+	})
+}

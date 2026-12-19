@@ -1,17 +1,22 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
-import type { EditAnnotationRevision, PagedEditor } from "@filen/office/core/docx/paged"
+import type { DocxComments, EditAnnotationRevision, PagedEditor } from "@filen/office/core/docx/paged"
 import {
 	ReviewView,
 	asideRoom,
 	changeLabel,
 	changeTitle,
 	formatDescription,
+	markupReviewers,
 	pageBalloons,
 	placeColumn,
 	reviewColorName,
+	threadAt,
+	toggledMarkupKind,
+	toggledReviewer,
 	type ReviewPage,
 	type ReviewTranslate
 } from "@/features/preview/components/docxReview.logic"
+import { DOCX_MARKUP_FILTER_ALL, type DocxMarkupFilter } from "@filen/office/dom/docx"
 import { languageName } from "@/lib/i18n/languageNames"
 import { preview } from "@/locales/en/preview"
 import { fakeInstance } from "@/tests/support/fakeInstance"
@@ -32,7 +37,14 @@ vi.mock("@filen/office/core/docx/paged", async () => {
 			}
 
 			read(): unknown {
-				return { authors: [], comments: [], revisions: [], rectPages: new Int32Array(0), rectFloats: new Float32Array(0) }
+				return {
+					authors: [],
+					unnamed: false,
+					comments: [],
+					revisions: [],
+					rectPages: new Int32Array(0),
+					rectFloats: new Float32Array(0)
+				}
 			}
 		},
 		docxComments: () => ({ version: 0, threads: () => [] })
@@ -232,6 +244,34 @@ describe("formatting changes in Word's words", () => {
 		).toBe("Font: (Asian) MS Mincho, (Complex) 20 pt, Hidden, Underline color: Red")
 	})
 
+	it("words effects, scale, kerning and raised or lowered text in the font group", () => {
+		expect(
+			formatDescription(
+				[
+					{ kind: "toggle", property: "imprint", on: true },
+					{ kind: "toggle", property: "shadow", on: false },
+					{ kind: "scale", percent: 150 },
+					{ kind: "kerning", points: 14 },
+					{ kind: "raise", points: -3 }
+				],
+				t,
+				"cm",
+				"en-GB"
+			)
+		).toBe("Font: Engrave, Not Shadow, Character scale: 150%, Kern at 14 pt, Lowered by 3 pt")
+		expect(
+			formatDescription(
+				[
+					{ kind: "kerning", points: 0 },
+					{ kind: "raise", points: 0 }
+				],
+				t,
+				"cm",
+				"en-GB"
+			)
+		).toBe("Font: Not Kern, Not Raised by / Lowered by")
+	})
+
 	it("names theme fonts by their slot, as Word does", () => {
 		expect(
 			formatDescription(
@@ -309,5 +349,70 @@ describe("review view", () => {
 		flush()
 		expect(observers).toHaveLength(2)
 		expect(observers[1]?.observe).toHaveBeenCalledWith(scroller)
+	})
+})
+
+describe("Show Markup filter", () => {
+	it("switches one kind of markup", () => {
+		const off = toggledMarkupKind(DOCX_MARKUP_FILTER_ALL, "insertionsDeletions")
+
+		expect(off).toEqual({ ...DOCX_MARKUP_FILTER_ALL, insertionsDeletions: false })
+		expect(toggledMarkupKind(off, "insertionsDeletions")).toEqual(DOCX_MARKUP_FILTER_ALL)
+	})
+
+	it("lists each reviewer once by trimmed name, then comments and changes without an author", () => {
+		expect(markupReviewers(["Ada", " Ada ", "Grace"], false)).toEqual(["Ada", "Grace"])
+		expect(markupReviewers(["Ada", "Grace"], true)).toEqual(["Ada", "Grace", ""])
+		expect(markupReviewers([], true)).toEqual([""])
+	})
+
+	it("finds only threads the filter shows at a position", () => {
+		const threads = [
+			{ id: "1", comment: { story: 0, author: "Ada" }, replies: [], done: false },
+			{ id: "2", comment: { story: 0, author: "Grace" }, replies: [], done: false }
+		]
+		const anchors: Readonly<Record<string, { story: number; from: number; to: number; reference: number }>> = {
+			"1": { story: 0, from: 0, to: 20, reference: 20 },
+			"2": { story: 0, from: 5, to: 10, reference: 10 }
+		}
+		const comments = fakeInstance<DocxComments>({ threads: () => threads as never, anchor: (id: string) => anchors[id] })
+		const noGrace: DocxMarkupFilter = { ...DOCX_MARKUP_FILTER_ALL, hiddenAuthors: new Set(["Grace"]) }
+
+		expect(threadAt(comments, 0, 7)).toBe("2")
+		expect(threadAt(comments, 0, 7, noGrace)).toBe("1")
+		expect(threadAt(comments, 0, 7, { ...DOCX_MARKUP_FILTER_ALL, comments: false })).toBeUndefined()
+	})
+
+	it("hides and shows one reviewer, and All Reviewers shows everyone or hides everyone", () => {
+		const reviewers = ["Ada", "Grace"]
+		const noGrace = toggledReviewer(DOCX_MARKUP_FILTER_ALL, reviewers, "Grace")
+
+		expect([...noGrace.hiddenAuthors]).toEqual(["Grace"])
+		expect(toggledReviewer(noGrace, reviewers, "Grace").hiddenAuthors.size).toBe(0)
+		expect(toggledReviewer(noGrace, reviewers).hiddenAuthors.size).toBe(0)
+		expect([...toggledReviewer(DOCX_MARKUP_FILTER_ALL, reviewers).hiddenAuthors]).toEqual(reviewers)
+	})
+
+	afterEach(() => {
+		vi.unstubAllGlobals()
+	})
+
+	it("hands the editor the filter's marks and tells listeners once per change", () => {
+		vi.stubGlobal("requestAnimationFrame", () => 1)
+		vi.stubGlobal("cancelAnimationFrame", vi.fn())
+
+		const setRevisionMarks = vi.fn(() => true)
+		const view = new ReviewView(fakeInstance<PagedEditor>({ setRevisionMarks }))
+		const listener = vi.fn()
+		const filter: DocxMarkupFilter = { ...DOCX_MARKUP_FILTER_ALL, hiddenAuthors: new Set(["Ada"]) }
+
+		view.subscribe(listener)
+		view.setFilter(filter)
+		view.setFilter(filter)
+
+		expect(view.filter()).toBe(filter)
+		expect(setRevisionMarks).toHaveBeenCalledTimes(1)
+		expect(setRevisionMarks).toHaveBeenCalledWith(filter)
+		expect(listener).toHaveBeenCalledTimes(1)
 	})
 })

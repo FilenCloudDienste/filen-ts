@@ -93,6 +93,7 @@ export const DOCX_COMMAND_CATALOGUE = {
 		"format.allCaps",
 		"format.doubleUnderline",
 		"format.changeCase",
+		"format.hidden",
 		"format.clearAll",
 		"font.family",
 		"font.size",
@@ -101,12 +102,14 @@ export const DOCX_COMMAND_CATALOGUE = {
 		"font.growPoint",
 		"font.shrinkPoint",
 		"font.spacing",
+		"font.set",
 		"color.text",
 		"color.highlight",
 		"paragraph.lineSpacing",
 		"paragraph.spacing",
 		"paragraph.indent",
 		"paragraph.hangingIndent",
+		"paragraph.move",
 		"paragraph.tabs",
 		"paragraph.flow",
 		"paragraph.leftToRight",
@@ -144,7 +147,8 @@ export const DOCX_COMMAND_CATALOGUE = {
 		"review.rejectAll",
 		"review.next",
 		"review.prev",
-		"view.markup"
+		"view.markup",
+		"review.compare"
 	],
 	tables: [
 		"table.insert",

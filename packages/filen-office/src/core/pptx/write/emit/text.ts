@@ -283,7 +283,9 @@ const BODY_ATTRIBUTES: ReadonlySet<string> = new Set([
 	"rot",
 	"upright",
 	"numCol",
-	"spcCol"
+	"spcCol",
+	"vertOverflow",
+	"horzOverflow"
 ])
 const AUTOFIT: ReadonlySet<string> = new Set(["noAutofit", "normAutofit", "spAutoFit"])
 
@@ -303,6 +305,7 @@ export function bodyPrXml(context: EmitContext, props: Partial<TextBodyProps>, s
 			`${attr("lIns", inset(insets?.left))}${attr("tIns", inset(insets?.top))}${attr("rIns", inset(insets?.right))}${attr("bIns", inset(insets?.bottom))}` +
 			`${attr("numCol", props.columns)}${attr("spcCol", props.columnSpacing === undefined ? undefined : props.columnSpacing * EMU_PER_PX)}` +
 			`${attr("anchor", props.anchor)}${attr("anchorCtr", props.anchorCenter)}${attr("upright", props.upright)}` +
+			`${attr("vertOverflow", props.verticalOverflow)}${attr("horzOverflow", props.horizontalOverflow)}` +
 			(reset ? "" : unmodeledAttributes(context, source, BODY_ATTRIBUTES)) +
 			">"
 	)

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { applyOp, opTouches } from "../core/presentation/edit/apply"
+import { sameDigest } from "../core/presentation/edit/changes"
 import type { DeckOp } from "../core/presentation/edit/ops"
 import { slideRef, type CustomShow, type ShowSettings, type SlideRef } from "../core/presentation/model"
 import { body, buildPptx, para, sp } from "./pptxFixtures"
@@ -252,6 +253,40 @@ describe("custom shows saved", () => {
 
 		expect(odpText((await entriesOf(removed.bytes)).get("content.xml"))).not.toContain("<presentation:show ")
 		expect((await openOdpDeck(removed.bytes)).deck.customShows).toEqual([])
+	})
+
+	it("renames the ODP show the slide show plays and points its settings at the new name", async () => {
+		const playing = {
+			...ODP_DECK,
+			body: ODP_DECK.body.replace('presentation:start-page="Middle"', 'presentation:show="Short"')
+		}
+		const opened = await openOdpDeck(odpBytes(playing))
+		const show = opened.deck.customShows[0]
+
+		if (show === undefined) throw new Error("one show")
+
+		expect(opened.deck.show.range).toEqual({ kind: "customShow", id: show.id })
+
+		const settings = structuredClone(opened.deck.show)
+
+		expect(odpApplier(opened)(setShows([{ ...show, name: "Renamed" }]))).toBeUndefined()
+		// The range names the show by id: the show settings read the same, so only the custom shows are dirty.
+		expect(sameDigest(opened.deck.show, settings)).toBe(true)
+
+		const saved = await saveDeck(opened, odpChanges("customShows"))
+
+		expect(saved.outcome).toMatchObject({ kind: "written" })
+
+		const content = odpText((await entriesOf(saved.bytes)).get("content.xml"))
+
+		expect(content).toContain('presentation:show="Renamed"')
+		expect(content).not.toContain('"Short"')
+
+		const read = await openOdpDeck(saved.bytes)
+		const renamed = read.deck.customShows[0]
+
+		expect(renamed?.name).toBe("Renamed")
+		expect(read.deck.show.range).toEqual({ kind: "customShow", id: renamed?.id })
 	})
 
 	it("reads one ODP show for two of the same name, as the name finds only the first", async () => {

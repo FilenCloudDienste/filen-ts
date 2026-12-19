@@ -5,7 +5,7 @@ import { bytesSource } from "@filen/office/core/opc"
 import { decodeUtf8, parseXml } from "@filen/office/core/xml"
 import { translateOdt } from "../core/odt/index"
 import { blipEffects } from "../core/odt/write/drawings"
-import { OdtWriteRefusal } from "../core/odt/write/writer"
+import { OdtWriteRefusal, writeOdt } from "../core/odt/write/writer"
 import { exifJpeg, odtBytes, type OdtParts } from "./odtFixtures"
 import { editOdt, odtEditsOf, odtSource, saveOdt, zipPartText, type OdtEditing } from "./odtWriteFixtures"
 import { PNG, paragraphs } from "./rtfWriteFixtures"
@@ -155,7 +155,7 @@ describe("ODT writer: new and changed drawings", () => {
 			'draw:fill="solid" draw:fill-color="#4472c4" draw:stroke="solid" svg:stroke-color="#2f528f" svg:stroke-width="1pt" style:wrap="run-through" style:run-through="foreground"'
 		)
 		expect(document).toContain('<a:prstGeom prst="rect">')
-		expect(document).toContain('<a:solidFill><a:srgbClr val="4472C4"></a:srgbClr></a:solidFill><a:ln w="12700">')
+		expect(document).toContain('<a:solidFill><a:srgbClr val="4472C4"/></a:solidFill><a:ln w="12700">')
 	})
 
 	it("writes a preset ODF names no type for under LibreOffice's ooxml name, turned, and reads the preset back", async () => {
@@ -389,6 +389,60 @@ describe("ODT writer: new and changed drawings", () => {
 		})
 
 		await expect(saveOdt(opened)).rejects.toThrow(OdtWriteRefusal)
+	})
+
+	// A gradient or hatch reads as a:gradFill or a:pattFill, which ODF's graphic style holds only through a drawing
+	// resource: a moved or resized one is refused rather than saved as a flat colour.
+	it.each([
+		[
+			"gradient",
+			'<draw:gradient draw:name="G" draw:style="linear" draw:start-color="#ff0000" draw:end-color="#0000ff" draw:angle="0" draw:border="0%"/>',
+			'draw:fill="gradient" draw:fill-gradient-name="G"',
+			"gradFill"
+		],
+		[
+			"hatch",
+			'<draw:hatch draw:name="H" draw:style="single" draw:color="#000000" draw:distance="0.1cm" draw:rotation="450"/>',
+			'draw:fill="hatch" draw:fill-hatch-name="H"',
+			"pattFill"
+		]
+	])("refuses to save a moved shape of a %s fill", async (_, resource, fill, element) => {
+		const opened = await editing({
+			styles: resource,
+			automatic: `<style:style style:name="gr1" style:family="graphic"><style:graphic-properties ${fill} draw:stroke="none" style:wrap="none"/></style:style>`,
+			body: '<text:p>One <draw:custom-shape draw:style-name="gr1" draw:name="Shape1" text:anchor-type="paragraph" svg:x="1cm" svg:y="0cm" svg:width="2cm" svg:height="1cm"><draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="rectangle"/></draw:custom-shape> two</text:p><text:p>Three</text:p>'
+		})
+
+		selectDrawing(opened)
+		await run(opened, { type: "drawing.position", x: 254_000, y: 127_000 })
+
+		const edited = decodeUtf8((await odtEditsOf(opened)).parts.get("word/document.xml") as Uint8Array)
+
+		expect(edited).toContain(`<a:${element}`)
+		await expect(saveOdt(opened)).rejects.toThrow(OdtWriteRefusal)
+	})
+
+	it("saves a text edit in a gradient text box, the frame as the source has it", async () => {
+		const opened = await editOdt(
+			odtBytes({
+				styles: '<draw:gradient draw:name="G" draw:style="linear" draw:start-color="#ff0000" draw:end-color="#0000ff" draw:angle="0" draw:border="0%"/>',
+				automatic:
+					'<style:style style:name="fr1" style:family="graphic"><style:graphic-properties draw:fill="gradient" draw:fill-gradient-name="G"/></style:style>',
+				body: '<text:p>One <draw:frame draw:style-name="fr1" draw:name="Box1" text:anchor-type="paragraph" svg:width="4cm" svg:height="2cm"><draw:text-box><text:p>box</text:p></draw:text-box></draw:frame> two</text:p><text:p>Three</text:p>'
+			})
+		)
+		const translated = decodeUtf8(opened.source.translation.parts.get("word/document.xml") as Uint8Array)
+		const edited = translated.replace(/(<w:t(?: xml:space="preserve")?>)box<\/w:t>/u, "$1text box</w:t>")
+
+		expect(translated).toContain("<a:gradFill")
+		expect(edited).not.toBe(translated)
+
+		const content = await zipPartText(
+			(await writeOdt(opened.source, { parts: new Map([["word/document.xml", new TextEncoder().encode(edited)]]) })).bytes
+		)
+
+		expect(content).toContain("text box")
+		expect(content).toContain('draw:style-name="fr1"')
 	})
 
 	it("reads past the first bytes only the JPEG an edit crops, once per source", async () => {

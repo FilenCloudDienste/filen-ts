@@ -224,7 +224,7 @@ export async function saveConvertedCopy(
 	}
 
 	const { report } = written
-	const outcome = await uploadConvertedCopy(copy.item, joinFreshPackage(written), target).catch((e: unknown) => {
+	const outcome = await uploadConvertedCopy(copy.item, joinFreshPackage(written), report.extension ?? target).catch((e: unknown) => {
 		log.error("presentation", `uploading the .${target} copy failed`, e)
 
 		return { status: "error", dto: null } as const

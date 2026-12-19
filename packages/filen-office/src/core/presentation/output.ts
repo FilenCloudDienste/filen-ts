@@ -213,6 +213,9 @@ export interface SlideLayer {
 	// TextPage px → slide px: the text box (geometry text rectangle minus insets, turned for vert/vert270); absent =
 	// `matrix`. A slide's top-level shape that can hold text has it even with no text to paint (the editor enters it).
 	readonly textMatrix?: readonly number[]
+	// a:bodyPr vertOverflow (clip, ellipsis) and horzOverflow (clip): the text (and prompt) is clipped to this rectangle,
+	// x0 y0 x1 y1 in TextPage px under `textMatrix` (an axis left to overflow reaches far past the box). Absent: none.
+	readonly textClip?: readonly [number, number, number, number]
 	// Shape effects drawn around the drawing (glow, soft edge, reflection…).
 	readonly effects?: RenderEffects
 	// The shape draws no fill, line or picture: its effects are drawn on its text instead (PowerPoint).

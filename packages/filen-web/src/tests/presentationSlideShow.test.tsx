@@ -169,7 +169,7 @@ describe("presentation Slide Show tab", () => {
 })
 
 describe("Set Up Slide Show saved in the presentation", () => {
-	it("saves the settings in an editable deck as one op, keeping what the dialog does not show", async () => {
+	it("saves the settings in an editable deck as one op, keeping the file's narration, animation and pen settings", async () => {
 		const ops: DeckOp[] = []
 		const pen = { kind: "srgb", hex: "00B050", mods: [] } as unknown as NonNullable<ShowSettings["penColor"]>
 		const show = mount([{ id: 4, name: "Short version", slides: [LAST, FIRST] }], true, {
@@ -222,6 +222,85 @@ describe("Set Up Slide Show saved in the presentation", () => {
 		expect(show.chosen()).toBeUndefined()
 	})
 
+	it("sets narration, animation and the pen and laser colours, saved as the file names them", async () => {
+		const ops: DeckOp[] = []
+
+		mount([], true, {
+			command: op => {
+				ops.push(op)
+
+				return Promise.resolve({ ok: true, revision: 2, dirty: true })
+			},
+			show: {
+				kind: "present",
+				loop: false,
+				showAnimation: true,
+				useTimings: true,
+				range: { kind: "all" },
+				penColor: { kind: "preset", name: "red" }
+			}
+		})
+		fireEvent.click(within(commands()).getByRole("button", { name: "Set up slide show" }))
+
+		const dialog = await screen.findByRole("dialog", { name: "Set up slide show" })
+		const pen = within(within(dialog).getByRole("group", { name: "Pen color" }))
+		const laser = within(within(dialog).getByRole("group", { name: "Laser pointer color" }))
+
+		// The file's pen and PowerPoint's laser red are the ones chosen as the dialog opens.
+		expect(pen.getByRole("button", { name: "Red" }).getAttribute("aria-pressed")).toBe("true")
+		expect(laser.getByRole("button", { name: "Red" }).getAttribute("aria-pressed")).toBe("true")
+		expect(laser.getAllByRole("button").map(button => button.getAttribute("aria-label"))).toEqual(["Red", "Green", "Blue"])
+		fireEvent.click(within(dialog).getByRole("switch", { name: "Show without narration" }))
+		fireEvent.click(within(dialog).getByRole("switch", { name: "Show without animation" }))
+		fireEvent.click(laser.getByRole("button", { name: "Green" }))
+		await act(async () => {
+			fireEvent.click(within(dialog).getByRole("button", { name: "Apply" }))
+			await Promise.resolve()
+		})
+
+		expect(ops).toEqual([
+			{
+				family: "presentation",
+				kind: "setShow",
+				show: {
+					kind: "present",
+					loop: false,
+					showNarration: false,
+					showAnimation: false,
+					useTimings: true,
+					range: { kind: "all" },
+					// Unchanged: still the file's preset colour.
+					penColor: { kind: "preset", name: "red" },
+					laserColor: { kind: "srgb", rgb: "00B050" }
+				}
+			}
+		])
+	})
+
+	it("keeps offering the file's own pen colour after another is picked", async () => {
+		mount([], true, {
+			command: () => Promise.resolve({ ok: true, revision: 2, dirty: true }),
+			show: {
+				kind: "present",
+				loop: false,
+				showAnimation: true,
+				useTimings: true,
+				range: { kind: "all" },
+				penColor: { kind: "srgb", rgb: "7030A0" }
+			}
+		})
+		fireEvent.click(within(commands()).getByRole("button", { name: "Set up slide show" }))
+
+		const dialog = await screen.findByRole("dialog", { name: "Set up slide show" })
+		const pen = within(within(dialog).getByRole("group", { name: "Pen color" }))
+
+		expect(pen.getByRole("button", { name: "Color #7030A0" }).getAttribute("aria-pressed")).toBe("true")
+		fireEvent.click(pen.getByRole("button", { name: "Blue" }))
+		expect(pen.getByRole("button", { name: "Color #7030A0" }).getAttribute("aria-pressed")).toBe("false")
+		fireEvent.click(pen.getByRole("button", { name: "Color #7030A0" }))
+		expect(pen.getByRole("button", { name: "Color #7030A0" }).getAttribute("aria-pressed")).toBe("true")
+	})
+
 	it("offers in an OpenDocument presentation only what it can save: no kiosk, a range to the last slide", async () => {
 		const ops: DeckOp[] = []
 
@@ -239,6 +318,14 @@ describe("Set Up Slide Show saved in the presentation", () => {
 
 		expect(within(dialog).getByRole("radio", { name: "Browsed at a kiosk" }).getAttribute("aria-disabled")).toBe("true")
 		expect(within(dialog).getByText(/OpenDocument presentations can't be saved as kiosk shows/u)).toBeTruthy()
+		// No show without narration, pen or laser colour in ODF; animations can be turned off.
+		expect(within(dialog).getByRole("switch", { name: "Show without narration" }).hasAttribute("data-disabled")).toBe(true)
+		expect(within(dialog).getByRole("switch", { name: "Show without animation" }).hasAttribute("data-disabled")).toBe(false)
+		expect(
+			within(within(dialog).getByRole("group", { name: "Pen color" }))
+				.getByRole("button", { name: "Blue" })
+				.hasAttribute("disabled")
+		).toBe(true)
 		fireEvent.click(within(dialog).getByRole("radio", { name: "From slide to slide" }))
 
 		const to = within(dialog).getByRole("textbox", { name: "To" })
@@ -304,18 +391,77 @@ describe("Set Up Slide Show form", () => {
 		expect(setUpOptions(setUpForm({ ...DEFAULT_SHOW_OPTIONS, customShow: 7 }, 4))).toEqual({ ...DEFAULT_SHOW_OPTIONS, customShow: 7 })
 	})
 
-	it("keeps the file's show without animation or narration and pen colour, which the form does not show", () => {
-		const options = { ...DEFAULT_SHOW_OPTIONS, withoutAnimation: true, withoutNarration: true, penColor: "0070C0" }
+	it("shows the show without animation or narration and the pen and laser colours, and gives them back", () => {
+		const options = {
+			...DEFAULT_SHOW_OPTIONS,
+			withoutAnimation: true,
+			withoutNarration: true,
+			penColor: "0070C0",
+			laserColor: "00B050"
+		}
 
+		expect(setUpForm(options, 4)).toMatchObject({
+			withoutAnimation: true,
+			withoutNarration: true,
+			penColor: "0070C0",
+			laserColor: "00B050"
+		})
 		expect(setUpOptions({ ...setUpForm(options, 4), loop: true }, options)).toEqual({ ...options, loop: true })
+		expect(setUpOptions({ ...setUpForm(options, 4), withoutAnimation: false, withoutNarration: false }, options)).toEqual({
+			...DEFAULT_SHOW_OPTIONS,
+			penColor: "0070C0",
+			laserColor: "00B050"
+		})
 	})
 
-	it("keeps the file's narration setting as it was, adding none to a file that leaves it out", () => {
+	it("adds a pen or laser colour the options did not have only once it is changed", () => {
+		expect(setUpOptions(setUpForm(DEFAULT_SHOW_OPTIONS, 4), DEFAULT_SHOW_OPTIONS)).toEqual(DEFAULT_SHOW_OPTIONS)
+		expect(setUpOptions({ ...setUpForm(DEFAULT_SHOW_OPTIONS, 4), penColor: "000000" }, DEFAULT_SHOW_OPTIONS)).toEqual({
+			...DEFAULT_SHOW_OPTIONS,
+			penColor: "000000"
+		})
+		// A file's own red stays written.
+		expect(
+			setUpOptions(setUpForm({ ...DEFAULT_SHOW_OPTIONS, laserColor: "FF0000" }, 4), { ...DEFAULT_SHOW_OPTIONS, laserColor: "FF0000" })
+		).toEqual({
+			...DEFAULT_SHOW_OPTIONS,
+			laserColor: "FF0000"
+		})
+	})
+
+	it("saves narration as the options say, adding none to a file that leaves it out", () => {
 		const base: ShowSettings = { kind: "present", loop: false, showAnimation: true, useTimings: true, range: { kind: "all" } }
 
 		expect(showSettingsOf(DEFAULT_SHOW_OPTIONS, base)).not.toHaveProperty("showNarration")
 		expect(showSettingsOf(DEFAULT_SHOW_OPTIONS, undefined)).not.toHaveProperty("showNarration")
-		expect(showSettingsOf(DEFAULT_SHOW_OPTIONS, { ...base, showNarration: false }).showNarration).toBe(false)
+		expect(showSettingsOf(DEFAULT_SHOW_OPTIONS, { ...base, showNarration: false }).showNarration).toBe(true)
+		expect(showSettingsOf({ ...DEFAULT_SHOW_OPTIONS, withoutNarration: true }, base).showNarration).toBe(false)
+		expect(showSettingsOf({ ...DEFAULT_SHOW_OPTIONS, withoutAnimation: true }, base).showAnimation).toBe(false)
+		expect(showSettingsOf(DEFAULT_SHOW_OPTIONS, { ...base, showAnimation: false }).showAnimation).toBe(true)
+	})
+
+	it("saves the pen and laser colours, keeping the file's own colour model while the colour is the same", () => {
+		const base: ShowSettings = {
+			kind: "present",
+			loop: false,
+			showAnimation: true,
+			useTimings: true,
+			range: { kind: "all" },
+			penColor: { kind: "preset", name: "red" },
+			laserColor: { kind: "srgb", rgb: "0070C0" }
+		}
+		const kept = showSettingsOf({ ...DEFAULT_SHOW_OPTIONS, penColor: "FF0000", laserColor: "0070C0" }, base)
+
+		expect(kept.penColor).toBe(base.penColor)
+		expect(kept.laserColor).toBe(base.laserColor)
+		expect(showSettingsOf({ ...DEFAULT_SHOW_OPTIONS, penColor: "000000" }, base)).toMatchObject({
+			penColor: { kind: "srgb", rgb: "000000" }
+		})
+		expect(showSettingsOf({ ...DEFAULT_SHOW_OPTIONS, penColor: "FF0000" }, base)).not.toHaveProperty("laserColor")
+		// A theme colour has no RGB outside a slide: kept while no other is chosen.
+		const themed: ShowSettings = { ...base, penColor: { kind: "scheme", slot: "accent1" } }
+
+		expect(showSettingsOf(DEFAULT_SHOW_OPTIONS, themed).penColor).toBe(themed.penColor)
 	})
 
 	it("offers a file's range that ends past the last slide up to the last slide", () => {

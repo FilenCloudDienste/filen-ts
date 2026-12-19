@@ -155,6 +155,97 @@ describe("Ctrl+Shift+Enter in an entry", () => {
 		expect(model.getSnapshot().selection.active).toEqual({ row: 1, col: 1 })
 		expect(await text(model, 1, 1)).toBe("7")
 	})
+
+	it("enters a formula as one array formula over the selected range, the selection kept", async () => {
+		const { model, scroller } = await mount()
+
+		selectRange(model, 0, 4, 3, 4)
+		key(scroller, { key: "=", code: "Equal" })
+		act(() => model.setEditText("=A1:A3*2"))
+		key(editor() as HTMLTextAreaElement, { key: "Enter", code: "Enter", shiftKey: true, ctrlKey: true })
+		await settleGrid()
+
+		expect(editor()).toBeNull()
+		expect(model.getSnapshot().selection.ranges).toEqual([{ startRow: 0, startCol: 4, endRow: 3, endCol: 4 }])
+		// The selection past the array's end shows #N/A, as a legacy array fills it (a dynamic array would not reach it).
+		expect([await text(model, 0, 4), await text(model, 1, 4), await text(model, 2, 4), await text(model, 3, 4)]).toEqual([
+			"2",
+			"8",
+			"14",
+			"#N/A"
+		])
+		expect((await model.session.query("cell", { sheet: 0, row: 0, col: 4 })).input).toBe("=A1:A3*2")
+	})
+
+	it("edits the array from another of its cells, its formula shown there, and enters it over the whole array", async () => {
+		const { model, scroller } = await mount()
+
+		selectRange(model, 0, 4, 2, 4)
+		key(scroller, { key: "=", code: "Equal" })
+		act(() => model.setEditText("=A1:A3*2"))
+		key(editor() as HTMLTextAreaElement, { key: "Enter", code: "Enter", shiftKey: true, ctrlKey: true })
+		await settleGrid()
+
+		selectRange(model, 1, 4, 1, 4)
+		await settleGrid()
+		key(scroller, { key: "F2", code: "F2" })
+
+		expect(editor()?.value).toBe("=A1:A3*2")
+
+		act(() => model.setEditText("=A1:A3*3"))
+		key(editor() as HTMLTextAreaElement, { key: "Enter", code: "Enter", shiftKey: true, ctrlKey: true })
+		await settleGrid()
+
+		expect([await text(model, 0, 4), await text(model, 1, 4), await text(model, 2, 4)]).toEqual(["3", "12", "21"])
+	})
+
+	it("reopens a malformed formula marked, as Enter does", async () => {
+		const { model, scroller, refusals } = await mount()
+
+		selectRange(model, 0, 4, 2, 4)
+		key(scroller, { key: "=", code: "Equal" })
+		act(() => model.setEditText("=SUM("))
+		key(editor() as HTMLTextAreaElement, { key: "Enter", code: "Enter", shiftKey: true, ctrlKey: true })
+		await settleGrid()
+
+		expect(editor()?.value).toBe("=SUM(")
+		expect(model.getSnapshot().editing?.invalid).toBe(true)
+		expect(refusals).toEqual([])
+		expect(await text(model, 0, 4)).toBeUndefined()
+		// The range stays selected: the corrected entry fills it, not only the active cell.
+		expect(model.getSnapshot().selection.ranges).toEqual([{ startRow: 0, startCol: 4, endRow: 2, endCol: 4 }])
+
+		act(() => model.setEditText("=A1:A3*2"))
+		key(editor() as HTMLTextAreaElement, { key: "Enter", code: "Enter", shiftKey: true, ctrlKey: true })
+		await settleGrid()
+
+		expect(editor()).toBeNull()
+		expect([await text(model, 0, 4), await text(model, 1, 4), await text(model, 2, 4)]).toEqual(["2", "8", "14"])
+	})
+
+	it("refuses a selection of several ranges, the entry kept open", async () => {
+		const { model, scroller, refusals } = await mount()
+
+		act(() =>
+			model.select({
+				active: { row: 0, col: 4 },
+				anchor: { row: 0, col: 4 },
+				focus: { row: 0, col: 6 },
+				ranges: [
+					{ startRow: 0, startCol: 4, endRow: 1, endCol: 4 },
+					{ startRow: 0, startCol: 6, endRow: 1, endCol: 6 }
+				]
+			})
+		)
+		key(scroller, { key: "=", code: "Equal" })
+		act(() => model.setEditText("=A1:A2"))
+		key(editor() as HTMLTextAreaElement, { key: "Enter", code: "Enter", shiftKey: true, ctrlKey: true })
+		await settleGrid()
+
+		expect(refusals.map(refusal => refusal.reason)).toEqual(["multipleSelection"])
+		expect(editor()?.value).toBe("=A1:A2")
+		expect(await text(model, 0, 4)).toBeUndefined()
+	})
 })
 
 describe("a locked cell on a protected sheet", () => {

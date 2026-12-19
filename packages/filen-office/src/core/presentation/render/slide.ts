@@ -23,6 +23,7 @@ import { D, EMU_PER_PX, drawingReader, type DrawingReader } from "../../drawingm
 import { emitPaths, evaluateGuides, presetProgram } from "../../drawingml/geometry/evaluate"
 import { convertShapeTree, shapeGeometry, shows3D, type ShapeContext } from "../../drawingml/shape"
 import { fitTextWarp, listedStyles, readTextWarp } from "../../drawingml/warp"
+import { UNCLIPPED } from "../../drawingml/paintShared"
 import { NodeKind, parseXml, sliceClock, type SliceClock, type XmlDocument } from "../../xml/index"
 import { runSliced, type Slicing } from "../../slicing"
 import { DEFAULT_PRESENTATION_BUDGETS, type PresentationBudgets } from "../budget"
@@ -62,6 +63,7 @@ import { drawShape3D, readShape3D, readText3D, shiftedItem } from "./threeD"
 import { drawFrame, olePicture } from "./frame"
 import { SmartArtTexts } from "./smartartText"
 import { ScratchWriter, colorXml, effectsXml, fillXml } from "./markup"
+import { InkRoom, inkFallback, writeInk } from "./ink"
 import {
 	EFFECTS,
 	TEXT_MARK,
@@ -160,6 +162,8 @@ interface Scratch {
 	readonly overPath: readonly boolean[]
 	// The custom-geometry path commands of the entries within the per-shape budget.
 	readonly commands: number
+	// The ink points drawn from strokes.
+	readonly inkPoints: number
 }
 
 // What a node draws, back to front: the art of each inherited level it shows (shared), then its own document, whose
@@ -268,7 +272,8 @@ function writeChildren(
 	texts: TextTarget[],
 	frames: ShapeNode[],
 	depth: number,
-	editable: boolean
+	editable: boolean,
+	ink: InkRoom
 ): void {
 	if (depth > 128) return
 
@@ -281,7 +286,7 @@ function writeChildren(
 
 		if (xfrm === undefined) continue
 
-		writeElement(writer, deck, services, owner, child, levels, [], xfrm, false, texts, frames, depth + 1, editable)
+		writeElement(writer, deck, services, owner, child, levels, [], xfrm, false, texts, frames, depth + 1, editable, ink)
 	}
 }
 
@@ -474,7 +479,8 @@ function writeElement(
 	texts: TextTarget[],
 	frames: ShapeNode[],
 	depth: number,
-	editable: boolean
+	editable: boolean,
+	ink: InkRoom
 ): void {
 	const source = levels[0]?.source
 	// A shape whose source is a whole mc:AlternateContent: the branch drawn is its look, text included.
@@ -521,7 +527,7 @@ function writeElement(
 			}
 
 			writer.push("</p:grpSpPr>")
-			writeChildren(writer, deck, services, owner, shape.children ?? [], texts, frames, depth, editable)
+			writeChildren(writer, deck, services, owner, shape.children ?? [], texts, frames, depth, editable, ink)
 			writer.push("</p:grpSp>")
 
 			return
@@ -545,9 +551,22 @@ function writeElement(
 			return
 		case "ink":
 		case "opaque": {
-			// Drawn from its source's drawable branch (an ink Fallback picture), as written.
-			if (source !== undefined && reader(source).local(source.element) !== "contentPart")
-				writer.copy(source.reader, source.part, source.element)
+			if (source === undefined) return
+
+			const strokes = ink.drawing(services, shape, source.reader)
+
+			if (strokes !== undefined) {
+				writeInk(writer, strokes, xfrm, local)
+
+				return
+			}
+
+			// Drawn from its source's drawable branch as written; a content part whose ink does not read, from the
+			// picture of its mc:Fallback.
+			const drawn =
+				reader(source).local(source.element) === "contentPart" ? inkFallback(source.reader, source.element) : source.element
+
+			if (drawn >= 0) writer.copy(source.reader, source.part, drawn)
 
 			return
 		}
@@ -609,19 +628,24 @@ function backgroundMarkup(writer: ScratchWriter, services: RenderServices, deck:
 
 // The scratch document of `owner`'s `shapes`. `own`: the shapes of the node rendered (their placeholder chains and
 // text boxes for the editor), after the node's background; else a level's art as drawn on the nodes under it, which
-// depends on that level and its chain only.
+// depends on that level and its chain only. `inkPoints` and `commands`: the ink points and path commands the slide
+// has left for it; ink past either is drawn from its fallback picture.
 function buildScratch(
 	deck: Deck,
 	owner: SlideNode,
 	shapes: readonly ShapeNode[],
 	own: boolean,
-	services: RenderServices
+	services: RenderServices,
+	inkPoints: number,
+	commandRoom: number,
+	inkCommands?: number
 ): { readonly scratch: Scratch; readonly background: number } {
 	const writer = new ScratchWriter(services)
 	const entries: Entry[] = []
 	const texts: TextTarget[] = []
 	const frames: ShapeNode[] = []
 	const budgets = budgetsOf(services)
+	const ink = new InkRoom(inkPoints, inkCommands ?? commandRoom)
 
 	if (own) backgroundMarkup(writer, services, deck, owner)
 
@@ -629,7 +653,12 @@ function buildScratch(
 		const shape = olePicture(services, painted) ?? painted
 		const chain = own ? placeholderChain(deck, owner, shape) : []
 		const levels = resolveLevels(services, owner, shape, chain)
-		const slideSpace = (shape.kind === "ink" || shape.kind === "opaque") && levels[0]?.source !== undefined
+		// Opaque markup and an ink fallback picture carry their own slide placement; ink drawn from its strokes is placed
+		// by its box.
+		const slideSpace =
+			(shape.kind === "ink" || shape.kind === "opaque") &&
+			levels[0]?.source !== undefined &&
+			(shape.kind !== "ink" || ink.drawing(services, shape, levels[0].source.reader) === undefined)
 		const xfrm = slideSpace ? slideXfrm(deck) : resolvedXfrm(levels)
 		const entry: Entry = { owner, shape, role: roleOf(owner, painted, own), own, levels, chain, xfrm, slideSpace }
 
@@ -638,7 +667,7 @@ function buildScratch(
 		if (shape.kind === "frame") continue
 
 		writer.push("<p:spTree>")
-		writeElement(writer, deck, services, owner, shape, levels, chain, xfrm, !slideSpace, texts, frames, 0, own)
+		writeElement(writer, deck, services, owner, shape, levels, chain, xfrm, !slideSpace, texts, frames, 0, own, ink)
 		writer.push("</p:spTree>")
 	}
 
@@ -669,7 +698,24 @@ function buildScratch(
 		}
 	}
 
-	return { scratch: { writer, document, reader, entries, trees, texts, frames, overPath, commands }, background }
+	// Over the room with ink drawn from strokes: built once more with the excess taken from the ink, which then draws
+	// its fallback pictures.
+	if (commands > commandRoom && ink.commands > 0 && inkCommands === undefined)
+		return buildScratch(
+			deck,
+			owner,
+			shapes,
+			own,
+			services,
+			inkPoints,
+			commandRoom,
+			Math.max(0, ink.commands - (commands - commandRoom))
+		)
+
+	return {
+		scratch: { writer, document, reader, entries, trees, texts, frames, overPath, commands, inkPoints: ink.points },
+		background
+	}
 }
 
 // What `node` draws: its inherited levels' art from the cache (rebuilt only when that level or its chain changed),
@@ -690,19 +736,44 @@ function slideScratch(
 
 	if (count > budgets.shapesPerSlide) throw new PresentationError("tooLarge", "shapes per slide")
 
-	const parts = levels.map(level =>
-		remembered(
+	let inkPoints = 0
+	let commands = 0
+	// Each level's room is what the levels behind it leave: those are fixed by the level and its chain, so its cached
+	// art holds for every node under it.
+	const parts = levels.map(level => {
+		const part = remembered(
 			cache.art,
 			level,
 			revisionKey(deck, chainOf(deck, level)),
 			ART_CACHE,
-			() => buildScratch(deck, level, artShapes(level), false, services).scratch
+			() =>
+				buildScratch(
+					deck,
+					level,
+					artShapes(level),
+					false,
+					services,
+					budgets.inkPointsPerSlide - inkPoints,
+					budgets.pathCommandsPerSlide - commands
+				).scratch
 		)
-	)
-	const { scratch: own, background } = buildScratch(deck, node, ownShapes, true, services)
-	let commands = own.commands
 
-	for (const part of parts) commands += part.commands
+		inkPoints += part.inkPoints
+		commands += part.commands
+
+		return part
+	})
+	const { scratch: own, background } = buildScratch(
+		deck,
+		node,
+		ownShapes,
+		true,
+		services,
+		budgets.inkPointsPerSlide - inkPoints,
+		budgets.pathCommandsPerSlide - commands
+	)
+
+	commands += own.commands
 
 	// Counted from the markup, before any geometry is evaluated into the display list.
 	if (commands > budgets.pathCommandsPerSlide) throw new PresentationError("tooLarge", "path commands on a slide")
@@ -821,9 +892,30 @@ export function textBox(
 	return { matrix: multiply(item, [1, 0, 0, 1, ix, iy]), width: iw, height: ih }
 }
 
+// a:bodyPr vertOverflow and horzOverflow (ECMA-376 §21.1.2.1.1): text past the text box (TextPage px) clipped at its
+// edges on the axes they clip (an ellipsis cuts the lines too, as the text layout does).
+function overflowClip(
+	body: TextBodyProps,
+	box: { readonly width: number; readonly height: number }
+): readonly [number, number, number, number] | undefined {
+	const vertical = body.verticalOverflow === "clip" || body.verticalOverflow === "ellipsis"
+	const horizontal = body.horizontalOverflow === "clip"
+
+	if (!vertical && !horizontal) return undefined
+
+	return [
+		horizontal ? 0 : -UNCLIPPED,
+		vertical ? 0 : -UNCLIPPED,
+		horizontal ? box.width : box.width + UNCLIPPED,
+		vertical ? box.height : box.height + UNCLIPPED
+	]
+}
+
 export interface RenderOptions {
 	// The editor's view: a slide's empty placeholders carry their prompt (SlideLayer.prompt) in these strings.
 	readonly prompts?: PlaceholderPrompts
+	// A handout page drawn from the handout master: its slide-number fields show this page number.
+	readonly pageNumber?: number
 }
 
 // Renders one slide (or a layout or master on its own). The deck's nodes for the slide, its layout, master and notes
@@ -917,7 +1009,8 @@ async function renderOnce(
 					report,
 					layers,
 					// Prompts are a slide's own, and a layout's or master's on their own render (the Slide Master view).
-					node.kind === "slide" || node.kind === "layout" || node.kind === "master" ? options.prompts : undefined
+					node.kind === "slide" || node.kind === "layout" || node.kind === "master" ? options.prompts : undefined,
+					options.pageNumber
 				)
 
 				if (stale()) return undefined
@@ -1256,9 +1349,13 @@ function layoutText(
 	services: RenderServices,
 	theme: DrawingTheme,
 	target: TextTarget,
-	box: { readonly width: number; readonly height: number }
+	box: { readonly width: number; readonly height: number },
+	pageNumber: number | undefined,
+	whole = false
 ): TextPage | undefined {
-	return services.layoutText?.(textRequest(deck, slide, theme, target, box))?.page
+	const request = textRequest(deck, slide, theme, target, box, pageNumber)
+
+	return services.layoutText?.(whole ? { ...request, ellipsis: false } : request)?.page
 }
 
 // An empty slide placeholder's prompt laid out as its own body would be (its chain, box and bodyPr).
@@ -1269,7 +1366,8 @@ function promptPage(
 	theme: DrawingTheme,
 	target: TextTarget,
 	box: { readonly width: number; readonly height: number },
-	prompts: PlaceholderPrompts | undefined
+	prompts: PlaceholderPrompts | undefined,
+	pageNumber: number | undefined
 ): TextPage | undefined {
 	if (prompts === undefined || target.owner !== slide || services.layoutText === undefined) return undefined
 
@@ -1277,7 +1375,7 @@ function promptPage(
 
 	if (body === undefined) return undefined
 
-	return services.layoutText({ ...textRequest(deck, slide, theme, { ...target, body }, box), prompt: true })?.page
+	return services.layoutText({ ...textRequest(deck, slide, theme, { ...target, body }, box, pageNumber), prompt: true })?.page
 }
 
 function textRequest(
@@ -1285,7 +1383,8 @@ function textRequest(
 	slide: SlideNode,
 	theme: DrawingTheme,
 	target: TextTarget,
-	box: { readonly width: number; readonly height: number }
+	box: { readonly width: number; readonly height: number },
+	pageNumber: number | undefined
 ): TextLayoutRequest {
 	return {
 		deck,
@@ -1297,7 +1396,8 @@ function textRequest(
 		bodyPr: target.bodyPr,
 		width: box.width,
 		height: box.height,
-		theme
+		theme,
+		...(pageNumber === undefined ? {} : { pageNumber })
 	}
 }
 
@@ -1351,7 +1451,9 @@ async function renderEntry(
 	slicing: Slicing,
 	report: RenderReport,
 	layers: SlideLayer[],
-	prompts: PlaceholderPrompts | undefined
+	prompts: PlaceholderPrompts | undefined,
+	// A handout page's number, for the master's slide-number fields.
+	pageNumber: number | undefined
 ): Promise<void> {
 	const xfrm = entry.xfrm
 	const w = xfrm.cx / EMU_PER_PX
@@ -1370,7 +1472,21 @@ async function renderEntry(
 		list.height = h
 
 		if (frame?.kind === "table") {
-			await renderTableLayer(deck, slide, entry, frame.table, list, theme, services, matrix, base, slicing, report, layers)
+			await renderTableLayer(
+				deck,
+				slide,
+				entry,
+				frame.table,
+				list,
+				theme,
+				services,
+				matrix,
+				base,
+				slicing,
+				report,
+				layers,
+				pageNumber
+			)
 
 			return
 		}
@@ -1417,6 +1533,7 @@ async function renderEntry(
 			effects: undefined,
 			theme,
 			services,
+			pageNumber,
 			report,
 			layers
 		})
@@ -1547,10 +1664,11 @@ async function renderEntry(
 		effectsOnText: !painted,
 		theme,
 		services,
+		pageNumber,
 		report,
 		layers,
 		prompts,
-		overlay: overlay => renderOverlay(deck, slide, entry, overlay, placed, theme, services, images, slicing, report, layers)
+		overlay: overlay => renderOverlay(deck, slide, entry, overlay, placed, theme, services, images, slicing, report, layers, pageNumber)
 	})
 }
 
@@ -1598,13 +1716,14 @@ async function layersOf(input: {
 	readonly effectsOnText?: boolean
 	readonly theme: DrawingTheme
 	readonly services: RenderServices
+	readonly pageNumber: number | undefined
 	readonly report: RenderReport
 	readonly layers: SlideLayer[]
 	// The slide's empty placeholders get their prompt laid out (the editor's view).
 	readonly prompts?: PlaceholderPrompts | undefined
 	readonly overlay?: (overlay: Overlay) => Promise<OverlayDrawing | undefined>
 }): Promise<void> {
-	const { deck, slide, entry, list, matrix, base, effects, theme, services, report, layers } = input
+	const { deck, slide, entry, list, matrix, base, effects, theme, services, pageNumber, report, layers } = input
 	const drawing = drawingDataOf(list)
 	const cuts: { readonly at: number; readonly text?: number; readonly overlay?: Overlay; readonly index?: number }[] = []
 
@@ -1729,18 +1848,29 @@ async function layersOf(input: {
 				list.itemFloat(item, ItemFloat.HEIGHT),
 				target.bodyPr
 			)
-			const page = target.empty === true ? undefined : layoutText(deck, slide, services, theme, target, box)
-			const warp = page === undefined ? undefined : warpOf(services, target, box, page, report)
+			// A warp fits every line to the shape: a warped body is laid out whole (vertOverflow ellipsis cuts nothing),
+			// and cut after all when its warp does not fit.
+			const declared = target.empty === true ? undefined : declaredWarp(services, target)
+			const whole = declared !== undefined && turnOf(target.bodyPr.vertical) === 0 && target.bodyPr.verticalOverflow === "ellipsis"
+			let page = target.empty === true ? undefined : layoutText(deck, slide, services, theme, target, box, pageNumber, whole)
+			const warp = page === undefined || declared === undefined ? undefined : warpOf(target, declared, box, page, report)
+
+			if (whole && warp === undefined) page = layoutText(deck, slide, services, theme, target, box, pageNumber)
 
 			// The text adapter still hears of an empty body (the editor's text context is read from it); nothing paints.
-			if (target.empty === true) services.layoutText?.(textRequest(deck, slide, theme, target, box))
+			if (target.empty === true) services.layoutText?.(textRequest(deck, slide, theme, target, box, pageNumber))
 
-			const prompt = target.empty === true ? promptPage(deck, slide, services, theme, target, box, input.prompts) : undefined
+			const prompt =
+				target.empty === true ? promptPage(deck, slide, services, theme, target, box, input.prompts, pageNumber) : undefined
+
+			// A warped body is fitted to its shape: its overflow is never clipped.
+			const textClip = warp === undefined ? overflowClip(target.bodyPr, box) : undefined
 
 			push({
 				...segment(Math.max(start, cut.at), target.shape.id),
 				...(page === undefined ? {} : { text: page }),
 				...(prompt === undefined ? {} : { prompt }),
+				...(textClip === undefined ? {} : { textClip }),
 				matrix,
 				textMatrix:
 					warp === undefined
@@ -1787,19 +1917,20 @@ async function layersOf(input: {
 	}
 }
 
-// The affine fit of the body's WordArt warp (drawingml/warp.ts): a hosted body's own, else the one its shape or
-// nearest placeholder writes; in text page px, undefined for none. Sideways text keeps its turn and is not warped.
+// The body's WordArt warp (drawingml/warp.ts): a hosted body's own, else the one its shape or nearest placeholder
+// writes; undefined for none.
+function declaredWarp(services: RenderServices, target: TextTarget): TextWarp | undefined {
+	return target.warp ?? shapeWarp(services, target)
+}
+
+// The affine fit of a body's warp in text page px. Sideways text keeps its turn and is not warped.
 function warpOf(
-	services: RenderServices,
 	target: TextTarget,
+	warp: TextWarp,
 	box: { readonly width: number; readonly height: number },
 	page: TextPage,
 	report: RenderReport
 ): readonly number[] | undefined {
-	const warp = target.warp ?? shapeWarp(services, target)
-
-	if (warp === undefined) return undefined
-
 	if (turnOf(target.bodyPr.vertical) !== 0) {
 		report.approximate("prstTxWarp:vertical")
 
@@ -1845,7 +1976,8 @@ async function renderOverlay(
 	images: (id: string) => ReturnType<ScratchWriter["image"]>,
 	slicing: Slicing,
 	report: RenderReport,
-	layers: SlideLayer[]
+	layers: SlideLayer[],
+	pageNumber: number | undefined
 ): Promise<OverlayDrawing | undefined> {
 	const frame = overlay.shape.frame
 	// Drawn at the frame's own size, scaled into the box the group's child space gives it.
@@ -1873,7 +2005,8 @@ async function renderOverlay(
 			overlayBase,
 			slicing,
 			report,
-			layers
+			layers,
+			pageNumber
 		)
 
 		return { list: own, matrix: within }
@@ -1917,6 +2050,7 @@ async function renderOverlay(
 			effects: undefined,
 			theme,
 			services,
+			pageNumber,
 			report,
 			layers
 		})
@@ -2140,7 +2274,8 @@ async function renderTableLayer(
 	base: ReturnType<typeof layerBase>,
 	slicing: Slicing,
 	report: RenderReport,
-	layers: SlideLayer[]
+	layers: SlideLayer[],
+	pageNumber: number | undefined
 ): Promise<void> {
 	const clock = sliceClock(slicing)
 	const part = table.src?.format === "pptx" ? table.src.part : entry.shape.src?.part
@@ -2165,7 +2300,8 @@ async function renderTableLayer(
 			width,
 			height,
 			theme,
-			cell
+			cell,
+			...(pageNumber === undefined ? {} : { pageNumber })
 		})
 	const heights = new Map<string, number>()
 	// A table is cut into steps (one per cell), so a large or hostile one never holds the thread past a slice.

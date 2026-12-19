@@ -19,6 +19,7 @@ import {
 	type LayoutEvent,
 	type LayoutOptions
 } from "@filen/office/core/docx"
+import { borderLines } from "../core/docx/layout/borderLines"
 import { Area } from "../core/docx/layout/flow"
 import { CORPUS_DIR } from "./corpusDir"
 import { NUMBERING_PART, STYLES_PART } from "./docxEditFixtures"
@@ -430,6 +431,28 @@ describe("sections", () => {
 		expect(body(result, 1)[0]?.top).toBe(96)
 		expect(graphics(result, 0, PageGraphic.BORDER).length).toBe(1)
 		expect(graphics(result, 1, PageGraphic.BORDER).length).toBe(0)
+	})
+
+	it("draws an art page border as wide as its size in points, outlined along both edges", async () => {
+		const side = (name: string): string => `<w:${name} w:val="apples" w:sz="20" w:space="24"/>`
+		const result = await layout({
+			body: p("certificate"),
+			section: SECTION.replace(
+				"</w:sectPr>",
+				`<w:pgBorders w:offsetFrom="page">${side("top")}${side("left")}${side("bottom")}${side("right")}</w:pgBorders></w:sectPr>`
+			)
+		})
+		const borders = graphics(result, 0, PageGraphic.BORDER)
+		const top = borders.find(border => border.width > border.height)
+
+		expect(borders.length).toBe(4)
+		// w:sz 20 is 20 pt for an art border (eighths of a point for a line).
+		expect(top?.height).toBeCloseTo((20 * 4) / 3, 2)
+		expect(top?.y).toBeCloseTo(32, 2)
+		expect(borderLines("apples")).toEqual([0.1, 0.8, 0.1])
+		expect(borderLines("certificateBanner")).toEqual([0.1, 0.8, 0.1])
+		expect(borderLines("single")).toBeUndefined()
+		expect(borderLines("threeDEmboss")).toBeUndefined()
 	})
 
 	it("lays out landscape pages, columns with a separator and gutters", async () => {
@@ -1312,6 +1335,216 @@ describe("notes", () => {
 		expect(notes.map(line => line.text)).toEqual(["\ufffc", "1 first note"])
 		expect(notes.every(line => line.x >= 408)).toBe(true)
 		expect(Math.max(...second.map(line => line.bottom))).toBeLessThanOrEqual((notes[0]?.top ?? 0) + 0.01)
+	})
+
+	it("keeps every column of a centred or bottom-aligned page clear of its own notes", async () => {
+		const tall = `<w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> tall</w:t></w:r></w:p>${lines(12)}</w:footnote>`
+		const columnBreak = '<w:p><w:r><w:br w:type="column"/></w:r></w:p>'
+
+		for (const vAlign of ["center", "bottom"])
+			for (const text of [lines(59), lines(20) + columnBreak + lines(5)]) {
+				const result = await layout({
+					body: `<w:p><w:r><w:t>ref</w:t></w:r>${reference(1)}</w:p>` + text,
+					footnotes: footnotes.slice(0, footnotes.indexOf('<w:footnote w:id="1">')) + tall,
+					settings: '<w:footnotePr><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr>',
+					section: `<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/><w:cols w:num="2" w:space="720"/><w:vAlign w:val="${vAlign}"/></w:sectPr>`
+				})
+				const all = body(result, 0)
+				const first = all.filter(line => line.x < 300)
+				const notes = pageLines(result, 0).filter(line => line.region === Region.FOOTNOTE && line.x < 300)
+
+				expect(notes.map(line => line.text)).toEqual(["￼", "1 tall", ...Array.from({ length: 12 }, (_, k) => `line ${k + 1}`)])
+				expect(notes[notes.length - 1]?.bottom).toBeCloseTo(960, 1)
+				expect(Math.max(...first.map(line => line.bottom))).toBeLessThanOrEqual((notes[0]?.top ?? 0) + 0.01)
+				expect(Math.max(...all.map(line => line.bottom))).toBeLessThanOrEqual(960 + 0.01)
+				// With room left in both columns, the text still moves down.
+				if (text.includes(columnBreak)) expect(first[0]?.top).toBeGreaterThan(96 + 10)
+			}
+	})
+
+	it("moves the text of a centred or bottom-aligned page by the room left in its fullest column, not by another column's notes", async () => {
+		// The first column holds no notes; the second refers to a tall one and keeps more room.
+		const tall = `<w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> tall</w:t></w:r></w:p>${lines(20)}</w:footnote>`
+		const columnBreak = '<w:p><w:r><w:br w:type="column"/></w:r></w:p>'
+		const shifts: number[] = []
+
+		for (const vAlign of ["bottom", "center"]) {
+			const result = await layout({
+				body: lines(30) + columnBreak + `<w:p><w:r><w:t>ref</w:t></w:r>${reference(1)}</w:p>` + lines(3),
+				footnotes: footnotes.slice(0, footnotes.indexOf('<w:footnote w:id="1">')) + tall,
+				settings: '<w:footnotePr><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr>',
+				section: `<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/><w:cols w:num="2" w:space="720"/><w:vAlign w:val="${vAlign}"/></w:sectPr>`
+			})
+			const all = body(result, 0)
+			const first = all.filter(line => line.x < 300)
+			const second = all.filter(line => line.x > 300)
+			const notes = pageLines(result, 0).filter(line => line.region === Region.FOOTNOTE && line.x > 300)
+
+			expect(notes.filter(line => line.text !== "￼").length).toBe(21)
+			expect(pageLines(result, 0).some(line => line.region === Region.FOOTNOTE && line.x < 300)).toBe(false)
+			expect(Math.max(...second.map(line => line.bottom))).toBeLessThanOrEqual((notes[0]?.top ?? 0) + 0.01)
+			expect(Math.max(...first.map(line => line.bottom))).toBeLessThanOrEqual(960 + 0.01)
+			shifts.push((first[0]?.top ?? 0) - 96)
+
+			// Bottom: the first column, the fuller for the room it has, ends at the bottom of the text area.
+			if (vAlign === "bottom") expect(Math.max(...first.map(line => line.bottom))).toBeGreaterThan(960 - 16)
+		}
+
+		expect(shifts[1]).toBeCloseTo((shifts[0] ?? 0) / 2, 0)
+	})
+
+	const columnsSectPr = (extra: string, type = ""): string =>
+		`<w:sectPr>${type}<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/><w:cols w:num="2" w:space="720"/>${extra}</w:sectPr>`
+	const spanning = '<w15:footnoteColumns w:val="1"/>'
+	const noteSettings = '<w:footnotePr><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr>'
+	const note = (id: number, content: string): string =>
+		`<w:footnote w:id="${id}"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> ${content}</w:t></w:r></w:p></w:footnote>`
+	const separators = footnotes.slice(0, footnotes.indexOf('<w:footnote w:id="1">'))
+	const footnoteLines = (result: DocumentLayout, page: number): LineInfo[] =>
+		pageLines(result, page).filter(line => line.region === Region.FOOTNOTE && line.text !== "\ufffc")
+
+	it("places notes across the page under columns when the footnote area has one column (w15:footnoteColumns)", async () => {
+		const spec = {
+			body: lines(60) + `<w:p><w:r><w:t>ref</w:t></w:r>${reference(1)}</w:p>` + lines(10),
+			footnotes: separators + note(1, words(30)),
+			settings: noteSettings
+		}
+		const result = await layout({ ...spec, section: columnsSectPr(spanning) })
+		const notes = footnoteLines(result, 0)
+		const all = body(result, 0)
+		const top = pageLines(result, 0).find(line => line.region === Region.FOOTNOTE)?.top ?? 0
+
+		// As wide as the text area, from its left edge.
+		expect(notes.length).toBeGreaterThan(0)
+		expect(Math.min(...notes.map(line => line.x))).toBeCloseTo(96, 0)
+		expect(Math.max(...notes.map(line => line.x + line.width))).toBeGreaterThan(408 + 50)
+		// Both columns end above the notes.
+		expect(Math.max(...all.map(line => line.bottom))).toBeLessThanOrEqual(top + 0.01)
+		expect(all.filter(line => line.x < 300).length).toBeLessThan(56)
+		expect(all.some(line => line.text === "ref1")).toBe(true)
+
+		// 0 follows the section's columns.
+		const matched = await layout({ ...spec, section: columnsSectPr('<w15:footnoteColumns w:val="0"/>') })
+
+		expect(footnoteLines(matched, 0).every(line => line.x >= 408 && line.x + line.width <= 720 + 0.01)).toBe(true)
+	})
+
+	it("keeps balanced columns above notes across the page that a later column refers to", async () => {
+		// A tall note referenced from the second column: the first, laid out before the note is known, keeps
+		// clear of it in every try at levelling the columns before the continuous section break.
+		const tall = `<w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> tall</w:t></w:r></w:p>${lines(9)}</w:footnote>`
+		const text = lines(70) + `<w:p><w:r><w:t>ref</w:t></w:r>${reference(1)}</w:p>` + lines(15)
+		const result = await layout({
+			body: text + `<w:p><w:pPr>${columnsSectPr(spanning)}</w:pPr></w:p>` + p("after"),
+			footnotes: separators + tall,
+			settings: noteSettings,
+			section: SECTION.replace("<w:sectPr>", '<w:sectPr><w:type w:val="continuous"/>')
+		})
+		const all = body(result, 0)
+		const top = pageLines(result, 0).find(line => line.region === Region.FOOTNOTE)?.top ?? 0
+		const first = all.filter(line => line.x < 300 && line.text.startsWith("line"))
+		const second = all.filter(line => line.x > 300)
+
+		expect(result.pages.length).toBe(1)
+		expect(footnoteLines(result, 0).map(line => line.text)).toEqual(["1 tall", ...Array.from({ length: 9 }, (_, k) => `line ${k + 1}`)])
+		expect(second.some(line => line.text === "ref1")).toBe(true)
+		expect(Math.max(...all.map(line => line.bottom))).toBeLessThanOrEqual(top + 0.01)
+		expect(all.find(line => line.text === "after")?.top).toBeGreaterThanOrEqual(Math.max(...first.map(line => line.bottom)) - 0.01)
+	})
+
+	it("fills the column that refers to a note across the page to the bottom when the note then moves to the next page", async () => {
+		// One line too tall to split: kept clear of in the first column, its reference then lands too low for it.
+		const big =
+			'<w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:rPr><w:sz w:val="200"/></w:rPr><w:t xml:space="preserve"> big</w:t></w:r></w:p></w:footnote>'
+		const result = await layout({
+			body: lines(96) + `<w:p><w:r><w:t>ref</w:t></w:r>${reference(1)}</w:p>` + lines(30),
+			footnotes: separators + big,
+			settings: noteSettings,
+			section: columnsSectPr(spanning)
+		})
+		const all = body(result, 0)
+		const first = all.filter(line => line.x < 300)
+		const second = all.filter(line => line.x > 300)
+
+		expect(footnoteLines(result, 0).length).toBe(0)
+		expect(body(result, 1).some(line => line.text === "ref1")).toBe(true)
+		expect(first.length).toBeLessThan(56)
+		// The second column runs on to the reference: only the line that would not fit below it is missing.
+		expect(first.length + second.length).toBe(96)
+		expect(second.length).toBeGreaterThan(first.length)
+	})
+
+	it("lays a page of columns out again for notes across it as often as each column brings notes of its own", async () => {
+		// Six columns, every line referring to a note of its own: each column reaches into the ones before.
+		const count = 300
+		const many = Array.from({ length: count }, (_, k) => note(k + 1, `note ${k + 1}`)).join("")
+		const refs = Array.from({ length: count }, (_, k) => `<w:p><w:r><w:t>ref</w:t></w:r>${reference(k + 1)}</w:p>`).join("")
+		const started = cpuMs()
+		const result = await layout({
+			body: refs,
+			footnotes: separators + many,
+			settings: noteSettings,
+			section: columnsSectPr(spanning).replace('w:num="2"', 'w:num="6"')
+		})
+
+		expect(cpuMs() - started).toBeLessThan(budget(10000))
+		expect(result.pages.length).toBeGreaterThan(1)
+
+		const shown = result.pages.flatMap((_, page) => footnoteLines(result, page).map(line => line.text))
+
+		expect(new Set(shown).size).toBe(count)
+
+		for (let page = 0; page < result.pages.length; page++) {
+			const top = pageLines(result, page).find(line => line.region === Region.FOOTNOTE)?.top ?? 960
+
+			// Every note on its reference's page, every column above the notes.
+			expect(footnoteLines(result, page).map(line => line.text.split(" ")[0])).toEqual(
+				body(result, page).map(line => line.text.slice(3))
+			)
+			expect(Math.max(...body(result, page).map(line => line.bottom))).toBeLessThanOrEqual(top + 0.01)
+		}
+	})
+
+	it("sets notes in the footnote area's own columns under single-column text (w15:footnoteColumns 2)", async () => {
+		const many = Array.from({ length: 6 }, (_, k) => note(k + 1, `note ${k + 1}`)).join("")
+		const refs = Array.from({ length: 6 }, (_, k) => reference(k + 1)).join("")
+		const result = await layout({
+			body: `<w:p><w:r><w:t>text</w:t></w:r>${refs}</w:p>`,
+			footnotes: separators + many,
+			settings: noteSettings,
+			section: SECTION.replace("</w:sectPr>", '<w15:footnoteColumns w:val="2"/></w:sectPr>')
+		})
+		const notes = footnoteLines(result, 0)
+		const left = notes.filter(line => line.x < 400)
+		const right = notes.filter(line => line.x >= 400)
+
+		// Balanced: three notes in each column, filled in turn, the columns' tops level and their last lines at the bottom.
+		expect(left.map(line => line.text)).toEqual(["1 note 1", "2 note 2", "3 note 3"])
+		expect(right.map(line => line.text)).toEqual(["4 note 4", "5 note 5", "6 note 6"])
+		expect(left[0]?.x).toBeCloseTo(96, 0)
+		// Two columns 0.5 in apart in the 624 px text area.
+		expect(right[0]?.x).toBeCloseTo(96 + (624 - 48) / 2 + 48, 0)
+		expect(right[0]?.top).toBeCloseTo(left[0]?.top ?? 0, 1)
+		expect(left[2]?.bottom).toBeCloseTo(960, 1)
+		expect(right[2]?.bottom).toBeCloseTo(960, 1)
+	})
+
+	it("continues notes set in the footnote area's columns on the next page when they fill both", async () => {
+		const long = `<w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> long</w:t></w:r></w:p>${lines(120)}</w:footnote>`
+		const result = await layout({
+			body: `<w:p><w:r><w:t>text</w:t></w:r>${reference(1)}</w:p>` + lines(5),
+			footnotes: separators + long,
+			settings: noteSettings,
+			section: SECTION.replace("</w:sectPr>", '<w15:footnoteColumns w:val="2"/></w:sectPr>')
+		})
+		const first = footnoteLines(result, 0)
+		const shown = result.pages.flatMap((_, page) => footnoteLines(result, page).map(line => line.text))
+
+		expect(result.pages.length).toBe(2)
+		expect(first.some(line => line.x < 400) && first.some(line => line.x >= 400)).toBe(true)
+		expect(Math.max(...first.map(line => line.bottom))).toBeLessThanOrEqual(960 + 0.01)
+		expect(shown).toEqual(["1 long", ...Array.from({ length: 120 }, (_, k) => `line ${k + 1}`)])
+		expect(footnoteLines(result, 1).length).toBeGreaterThan(0)
 	})
 
 	it("continues a note that does not fit on the next page", async () => {

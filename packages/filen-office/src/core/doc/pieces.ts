@@ -14,6 +14,8 @@ export interface Pieces {
 	readonly prms: Uint16Array
 	// Clx.RgPrc: each Prc's grpprl as [start, end) in the Table stream.
 	readonly prcs: readonly (readonly [number, number])[]
+	// Each piece's Prm as a Word 97 grpprl, when the file's sprms needed translating (Word 6/95).
+	readonly grpprls?: readonly (Uint8Array | undefined)[]
 	readonly count: number
 }
 
@@ -250,6 +252,8 @@ export const PRM0_SPRMS: Readonly<Record<number, number>> = {
 
 // A piece's own property modifiers as one grpprl (a Prm0 becomes a single synthetic Prl).
 export function piecePrm(table: Bytes, pieces: Pieces, piece: number): Uint8Array | undefined {
+	if (pieces.grpprls !== undefined) return pieces.grpprls[piece]
+
 	const prm = pieces.prms[piece] ?? 0
 
 	if ((prm & 1) === 1) {

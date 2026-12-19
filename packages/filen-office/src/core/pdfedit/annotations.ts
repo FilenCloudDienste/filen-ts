@@ -28,6 +28,111 @@ export type PdfReviewState = "None" | "Accepted" | "Rejected" | "Cancelled" | "C
 // The standard faces a FreeText default appearance can name without embedding a font.
 export type PdfTextFont = "Helv" | "TiRo" | "Cour"
 
+// A measurement annotation's kind (ISO 32000-2 §12.9: a Line, PolyLine or Polygon carrying a /Measure dictionary,
+// intent LineDimension, PolyLineDimension or PolygonDimension) and the unit it reports in.
+export type PdfMeasureKind = "distance" | "perimeter" | "area"
+export type PdfMeasureUnit = "pt" | "in" | "mm" | "cm"
+
+export const PDF_MEASURE_KINDS: readonly PdfMeasureKind[] = ["distance", "perimeter", "area"]
+export const PDF_MEASURE_UNITS: readonly PdfMeasureUnit[] = ["pt", "in", "mm", "cm"]
+
+// Units per point (1 pt = 1/72 in): measurements are of the page at its real size.
+const UNITS_PER_POINT: Readonly<Record<PdfMeasureUnit, number>> = { pt: 1, in: 1 / 72, mm: 25.4 / 72, cm: 2.54 / 72 }
+
+export function unitsPerPoint(unit: PdfMeasureUnit): number {
+	return UNITS_PER_POINT[unit]
+}
+
+// The most points one ink stroke, polygon, polyline or measurement takes.
+export const PDF_MAX_VERTICES = 10_000
+
+// The fewest points each measurement takes: two ends, a path of two, a closed area of three.
+export function measureMinPoints(kind: PdfMeasureKind): number {
+	return kind === "area" ? 3 : 2
+}
+
+// The length of the path through `points` (closed back to the first point when `closed`).
+export function pathLength(points: readonly PdfPoint[], closed: boolean): number {
+	let total = 0
+
+	for (let index = 1; index < points.length; index++) {
+		const a = points[index - 1]
+		const b = points[index]
+
+		if (a !== undefined && b !== undefined) total += Math.hypot(b[0] - a[0], b[1] - a[1])
+	}
+
+	const first = points[0]
+	const last = points[points.length - 1]
+
+	if (closed && points.length > 2 && first !== undefined && last !== undefined)
+		total += Math.hypot(first[0] - last[0], first[1] - last[1])
+
+	return total
+}
+
+// The area a polygon through `points` encloses (shoelace formula; a self-crossing outline nets its lobes).
+export function polygonArea(points: readonly PdfPoint[]): number {
+	let twice = 0
+
+	for (let index = 0; index < points.length; index++) {
+		const a = points[index]
+		const b = points[(index + 1) % points.length]
+
+		if (a !== undefined && b !== undefined) twice += a[0] * b[1] - b[0] * a[1]
+	}
+
+	return Math.abs(twice) / 2
+}
+
+// A measurement of page-space `points`, `factor` units per point (square units for an area).
+export function measureAmount(kind: PdfMeasureKind, points: readonly PdfPoint[], factor: number): number {
+	switch (kind) {
+		case "distance":
+			return pathLength(points.slice(0, 2), false) * factor
+		case "perimeter":
+			return pathLength(points, false) * factor
+		case "area":
+			return polygonArea(points) * factor * factor
+	}
+}
+
+export function measureValue(kind: PdfMeasureKind, points: readonly PdfPoint[], unit: PdfMeasureUnit): number {
+	return measureAmount(kind, points, unitsPerPoint(unit))
+}
+
+// The unit label a measurement's text and its number formats carry ("sq mm" for an area, as other PDF editors
+// write it).
+export function measureUnitLabel(kind: PdfMeasureKind, unit: PdfMeasureUnit): string {
+	return kind === "area" ? `sq ${unit}` : unit
+}
+
+// A measured value as an annotation's text: two decimals, then its unit ("12.35 mm", "3.40 sq cm").
+export function formatMeasure(value: number, unitLabel: string): string {
+	return unitLabel === "" ? value.toFixed(2) : `${value.toFixed(2)} ${unitLabel}`
+}
+
+export function measureLabel(kind: PdfMeasureKind, points: readonly PdfPoint[], unit: PdfMeasureUnit): string {
+	return formatMeasure(measureValue(kind, points, unit), measureUnitLabel(kind, unit))
+}
+
+// Regions that measure in inches; everywhere else uses millimetres.
+const INCH_REGIONS = new Set(["US", "LR", "MM"])
+
+// The unit a measurement takes for a BCP 47 locale ("en-US" → inches, "de-DE" → millimetres); a locale without a
+// region takes its likely one, an unreadable one millimetres.
+export function measureUnitForLocale(locale: string): PdfMeasureUnit {
+	let region: string | undefined
+
+	try {
+		region = new Intl.Locale(locale).maximize().region
+	} catch {
+		region = undefined
+	}
+
+	return region !== undefined && INCH_REGIONS.has(region) ? "in" : "mm"
+}
+
 // An annotation within the open document: its page and its object number (stable for the session; undo and redo
 // restore the same numbers, and a save never renumbers: savePlan.ts PDF_FULL_SAVE_OPTIONS).
 export interface PdfAnnotationRef {
@@ -57,6 +162,8 @@ export interface PdfAnnotationInfo extends PdfAnnotationRef {
 	readonly geometry: "rect" | "points" | null
 	// Locked (/F bit 8) or read-only (/F bit 7): shown, never changed.
 	readonly locked: boolean
+	// A callout's anchor: the spot its leader points at (/CL). Absent on every other annotation.
+	readonly anchor?: PdfPoint
 }
 
 // One comment of a thread: the annotation's own note or a reply.
@@ -163,6 +270,31 @@ export function mapPoint(point: PdfPoint, from: PdfRect, to: PdfRect): PdfPoint 
 	const y = height === 0 ? point[1] - from[1] + to[1] : to[1] + ((point[1] - from[1]) * (to[3] - to[1])) / height
 
 	return [x, y]
+}
+
+// Where a callout's leader meets its box: the middle of the side facing `anchor`.
+export function calloutEnd(rect: PdfRect, anchor: PdfPoint): PdfPoint {
+	const [x0, y0, x1, y1] = rect
+	const middle: PdfPoint = [(x0 + x1) / 2, (y0 + y1) / 2]
+	const sides: readonly PdfPoint[] = [
+		[x0, middle[1]],
+		[x1, middle[1]],
+		[middle[0], y0],
+		[middle[0], y1]
+	]
+	let best = middle
+	let nearest = Infinity
+
+	for (const side of sides) {
+		const gap = Math.hypot(side[0] - anchor[0], side[1] - anchor[1])
+
+		if (gap < nearest) {
+			nearest = gap
+			best = side
+		}
+	}
+
+	return best
 }
 
 // The bounding box of quads (a markup's rect).

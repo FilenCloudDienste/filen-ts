@@ -1,8 +1,13 @@
 import {
+	PDF_MAX_VERTICES,
+	PDF_MEASURE_KINDS,
+	PDF_MEASURE_UNITS,
 	PDF_PRESET_STAMPS,
 	PDF_REVIEW_STATES,
 	type PdfLineEnding,
 	type PdfMarkupKind,
+	type PdfMeasureKind,
+	type PdfMeasureUnit,
 	type PdfPoint,
 	type PdfPresetStamp,
 	type PdfQuad,
@@ -13,10 +18,15 @@ import {
 	type PdfTextFont
 } from "../../../core/pdfedit/annotations"
 import {
+	addCallout,
+	addDocumentAttachment,
+	addFileAttachment,
 	addImageStamp,
 	addInk,
 	addInkStroke,
 	addLine,
+	addMeasure,
+	addPolyShape,
 	addPresetStamp,
 	addReply,
 	addShape,
@@ -26,15 +36,19 @@ import {
 	deleteAnnotation,
 	flattenAnnotations,
 	moveAnnotation,
+	importXfdf,
 	PdfAnnotationError,
+	removeDocumentAttachment,
 	resizeAnnotation,
 	setAnnotationStyle,
 	setAnnotationText,
+	setCalloutAnchor,
 	setReviewState,
 	withPageScope,
 	type PdfAnnotationStyle,
 	type PdfCreated
 } from "../annotations/index"
+import { parseXfdf, XFDF_MAX_BYTES, XfdfError, type XfdfAnnotation } from "../../../core/pdfedit/xfdf"
 import { PdfEngineRefusal } from "../context"
 import { insertedImageBytes } from "../pages/organise"
 import {
@@ -65,6 +79,17 @@ export const MAX_AUTHOR = 256
 export const PDF_STAMP_MAX_BYTES = 16 * 1024 * 1024
 // The most quads one markup takes (a drag over a few pages' worth of lines).
 const MAX_QUADS = 4096
+// The largest file one attachment takes (the edit budget refuses less where memory is short).
+export const PDF_ATTACHMENT_MAX_BYTES = 256 * 1024 * 1024
+// The longest attachment name and media type taken (the engine shortens the name further).
+const MAX_FILE_NAME = 4096
+const MAX_MIME = 255
+// An embedded tree key, as listed by the attachments read.
+const MAX_KEY = 65_536
+
+// What an XFDF import is refused with: the file is not XFDF, or it has no comments.
+export const XFDF_INVALID = "annotations.xfdfInvalid"
+export const XFDF_EMPTY = "annotations.xfdfEmpty"
 
 const MARKUPS: readonly PdfMarkupKind[] = ["Highlight", "Underline", "StrikeOut", "Squiggly"]
 const ENDINGS: readonly PdfLineEnding[] = [
@@ -79,6 +104,8 @@ const ENDINGS: readonly PdfLineEnding[] = [
 	"RClosedArrow",
 	"Slash"
 ]
+// Text boxes and callouts name one of the faces MuPDF's appearance synthesis resolves without embedding a font: any
+// other name in /DA is drawn as Helvetica, so it would show a face the box does not say it has.
 const FONTS: readonly PdfTextFont[] = ["Helv", "TiRo", "Cour"]
 const ALIGNS: readonly PdfTextAlign[] = ["left", "center", "right"]
 
@@ -126,13 +153,52 @@ export interface PdfAnnotationCommands {
 	"annotations.note": Authored & { readonly at: PdfPoint; readonly text: string; readonly color?: PdfRgb }
 	"annotations.move": Target & { readonly dx: number; readonly dy: number }
 	"annotations.resize": Target & { readonly rect: PdfRect }
+	// Points a callout's leader at `anchor`.
+	"annotations.anchor": Target & { readonly anchor: PdfPoint }
 	"annotations.style": Target & { readonly style: PdfAnnotationStyle }
 	"annotations.text": Target & { readonly text: string }
 	"annotations.delete": Target
 	"annotations.reply": Target & { readonly text: string; readonly author: string }
 	"annotations.state": Target & { readonly state: PdfReviewState; readonly author: string }
+	// A text box with a leader line pointing at `anchor`.
+	"annotations.callout": Authored & {
+		readonly rect: PdfRect
+		readonly text: string
+		readonly font: PdfTextFont
+		readonly size: number
+		readonly color: PdfRgb
+		readonly align: PdfTextAlign
+		readonly anchor: PdfPoint
+	}
+	// A polygon (optionally filled, or drawn as a cloud) or a polyline (with line endings).
+	"annotations.poly": Authored &
+		Stroke & {
+			readonly kind: "Polygon" | "PolyLine"
+			readonly vertices: readonly PdfPoint[]
+			readonly fill?: PdfRgb
+			readonly cloud?: boolean
+			readonly start?: PdfLineEnding
+			readonly end?: PdfLineEnding
+		}
+	// A distance, perimeter or area measured at the page's real size.
+	"annotations.measure": Authored &
+		Stroke & { readonly kind: PdfMeasureKind; readonly points: readonly PdfPoint[]; readonly unit: PdfMeasureUnit }
 	// Every annotation drawn into its page (the save option "Flatten annotations").
 	"annotations.flatten": Record<string, never>
+	// The comments of an XFDF file (its bytes, UTF-8 or UTF-16) added to the document (core/pdfedit/xfdf.ts).
+	"annotations.importXfdf": { readonly xfdf: Uint8Array }
+	// A file embedded as a document attachment, and one removed by its key.
+	"annotations.attach": AttachedFile
+	"annotations.detach": { readonly key: string }
+	// A file attachment annotation whose icon's top-left is `at`.
+	"annotations.fileAttachment": Authored & AttachedFile & { readonly at: PdfPoint }
+}
+
+interface AttachedFile {
+	readonly name: string
+	readonly mime: string
+	readonly bytes: Uint8Array
+	readonly modified?: number
 }
 
 // --- Argument checks ---
@@ -155,6 +221,27 @@ function points(value: unknown): PdfPoint[] | null {
 	}
 
 	return out
+}
+
+// Points of a polygon, polyline or measurement: at most PDF_MAX_VERTICES.
+function vertices(value: unknown): PdfPoint[] | null {
+	return Array.isArray(value) && value.length <= PDF_MAX_VERTICES ? points(value) : null
+}
+
+// A text box's style and text, shared by the text box and the callout.
+function textStyle(
+	args: Readonly<Record<string, unknown>>
+): { rect: PdfRect; text: string; font: PdfTextFont; size: number; color: PdfRgb; align: PdfTextAlign } | null {
+	const box = parseRect(args["rect"])
+	const font = oneOf(args["font"], FONTS)
+	const align = oneOf(args["align"], ALIGNS)
+	const color = parseRgb(args["color"])
+	const size = args["size"]
+	const text = args["text"]
+
+	return box === null || font === null || align === null || color === null || !isFiniteNumber(size) || !isText(text, MAX_TEXT)
+		? null
+		: { rect: box, text, font, size, color, align }
 }
 
 function oneOf<T extends string>(value: unknown, allowed: readonly T[]): T | null {
@@ -238,6 +325,36 @@ function parseStyle(value: unknown): PdfAnnotationStyle | null {
 	}
 }
 
+// An XFDF file's annotations; refused ("badRequest") with XFDF_INVALID when it is not XFDF, XFDF_EMPTY when it has
+// no comments.
+function xfdfEntries(xfdf: Uint8Array): XfdfAnnotation[] {
+	let entries: XfdfAnnotation[]
+
+	try {
+		entries = parseXfdf(xfdf)
+	} catch (error) {
+		if (error instanceof XfdfError) throw new PdfEngineRefusal("badRequest", XFDF_INVALID)
+
+		throw error
+	}
+
+	if (entries.length === 0) throw new PdfEngineRefusal("badRequest", XFDF_EMPTY)
+
+	return entries
+}
+
+function attachedFile(args: unknown): AttachedFile | null {
+	if (!isRecord(args)) return null
+
+	const { name, mime, bytes, modified } = args
+
+	if (!isText(name, MAX_FILE_NAME) || !isText(mime, MAX_MIME)) return null
+	if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > PDF_ATTACHMENT_MAX_BYTES) return null
+	if (modified !== undefined && !isFiniteNumber(modified)) return null
+
+	return { name, mime, bytes, ...(modified === undefined ? {} : { modified }) }
+}
+
 // --- Running ---
 
 // Runs an annotation function with its pages closed afterwards, its errors as the editor's refusals.
@@ -278,20 +395,9 @@ export const ANNOTATION_COMMANDS: PdfCommandTable<PdfAnnotationCommands> = {
 
 			if (base === null || !isRecord(args)) return null
 
-			const box = parseRect(args["rect"])
-			const font = oneOf(args["font"], FONTS)
-			const align = oneOf(args["align"], ALIGNS)
-			const color = parseRgb(args["color"])
-			const size = args["size"]
+			const style = textStyle(args)
 
-			return box === null ||
-				font === null ||
-				align === null ||
-				color === null ||
-				!isFiniteNumber(size) ||
-				!isText(args["text"], MAX_TEXT)
-				? null
-				: { ...base, rect: box, text: args["text"], font, size, color, align }
+			return style === null ? null : { ...base, ...style }
 		},
 		run: (context, args) => guarded(context, () => made(addTextBox(context.document, { ...args, now: context.now() })))
 	},
@@ -498,6 +604,17 @@ export const ANNOTATION_COMMANDS: PdfCommandTable<PdfAnnotationCommands> = {
 		},
 		run: (context, args) => guarded(context, () => resizeAnnotation(context.document, args, args.rect, context.now()))
 	},
+	"annotations.anchor": {
+		tool: "annotate",
+		target: "id",
+		parse: args => {
+			const ref = target(args)
+			const anchor = isRecord(args) ? point(args["anchor"]) : null
+
+			return ref === null || anchor === null ? null : { ...ref, anchor }
+		},
+		run: (context, args) => guarded(context, () => setCalloutAnchor(context.document, args, args.anchor, context.now()))
+	},
 	"annotations.style": {
 		tool: "annotate",
 		target: "id",
@@ -552,10 +669,134 @@ export const ANNOTATION_COMMANDS: PdfCommandTable<PdfAnnotationCommands> = {
 		run: (context, args) =>
 			guarded(context, () => setReviewState(context.document, args, { state: args.state, author: args.author, now: context.now() }))
 	},
+	"annotations.callout": {
+		tool: "annotate",
+		parse: args => {
+			const base = authored(args)
+
+			if (base === null || !isRecord(args)) return null
+
+			const style = textStyle(args)
+			const anchor = point(args["anchor"])
+
+			return style === null || anchor === null ? null : { ...base, ...style, anchor }
+		},
+		run: (context, args) => guarded(context, () => made(addCallout(context.document, { ...args, now: context.now() })))
+	},
+	"annotations.poly": {
+		tool: "annotate",
+		parse: args => {
+			const base = authored(args)
+
+			if (base === null || !isRecord(args)) return null
+
+			const kind = oneOf(args["kind"], ["Polygon", "PolyLine"] as const)
+			const corners = vertices(args["vertices"])
+			const style = stroke(args)
+			const fill = optional(args["fill"], parseRgb)
+			const cloud = optional(args["cloud"], entry => (typeof entry === "boolean" ? entry : null))
+			const start = optional(args["start"], entry => oneOf(entry, ENDINGS))
+			const end = optional(args["end"], entry => oneOf(entry, ENDINGS))
+
+			if (kind === null || corners === null || style === null || ![fill, cloud, start, end].every(entry => entry.ok)) return null
+			// Fill and cloud are a polygon's; line endings a polyline's.
+			if (
+				kind === "Polygon"
+					? start.value !== undefined || end.value !== undefined
+					: fill.value !== undefined || cloud.value !== undefined
+			)
+				return null
+
+			return {
+				...base,
+				...style,
+				kind,
+				vertices: corners,
+				...(fill.value === undefined ? {} : { fill: fill.value }),
+				...(cloud.value === undefined ? {} : { cloud: cloud.value }),
+				...(start.value === undefined ? {} : { start: start.value }),
+				...(end.value === undefined ? {} : { end: end.value })
+			}
+		},
+		run: (context, args) => guarded(context, () => made(addPolyShape(context.document, { ...args, now: context.now() })))
+	},
+	"annotations.measure": {
+		tool: "annotate",
+		parse: args => {
+			const base = authored(args)
+
+			if (base === null || !isRecord(args)) return null
+
+			const kind = oneOf(args["kind"], PDF_MEASURE_KINDS)
+			const unit = oneOf(args["unit"], PDF_MEASURE_UNITS)
+			const along = vertices(args["points"])
+			const style = stroke(args)
+
+			return kind === null || unit === null || along === null || style === null
+				? null
+				: { ...base, ...style, kind, unit, points: along }
+		},
+		run: (context, args) => guarded(context, () => made(addMeasure(context.document, { ...args, now: context.now() })))
+	},
 	"annotations.flatten": {
 		// Drawn into the page content, the annotations stop being annotations.
 		tool: "content",
 		parse: args => (isRecord(args) && Object.keys(args).length === 0 ? {} : null),
 		run: context => guarded(context, () => flattenAnnotations(context.document))
+	},
+	"annotations.importXfdf": {
+		tool: "annotate",
+		// The annotations it adds take about the room their XML does.
+		bytes: args => args.xfdf.byteLength,
+		parse: args => {
+			const xfdf = isRecord(args) ? args["xfdf"] : null
+
+			return xfdf instanceof Uint8Array && xfdf.byteLength <= XFDF_MAX_BYTES ? { xfdf } : null
+		},
+		run: (context, args) => {
+			const entries = xfdfEntries(args.xfdf)
+
+			return guarded(context, () => importXfdf(context.document, entries, context.now()))
+		}
+	},
+	"annotations.attach": {
+		// The document's attachments are not annotations: a change signatures and the author's restrictions treat as an
+		// edit of the document.
+		tool: "content",
+		bytes: args => args.bytes.byteLength,
+		parse: attachedFile,
+		run: (context, args) =>
+			guarded(context, () => {
+				addDocumentAttachment(context.document, args, context.now())
+
+				return []
+			})
+	},
+	"annotations.detach": {
+		tool: "content",
+		removesContent: true,
+		parse: args => (isRecord(args) && isText(args["key"], MAX_KEY) ? { key: args["key"] } : null),
+		run: (context, args) =>
+			guarded(context, () => {
+				removeDocumentAttachment(context.document, args.key)
+
+				return []
+			})
+	},
+	"annotations.fileAttachment": {
+		tool: "annotate",
+		bytes: args => args.bytes.byteLength,
+		parse: args => {
+			const base = authored(args)
+			const file = attachedFile(args)
+			const at = isRecord(args) ? point(args["at"]) : null
+
+			return base === null || file === null || at === null ? null : { ...base, ...file, at }
+		},
+		run: (context, args) => {
+			requirePage(context, args.page)
+
+			return guarded(context, () => made(addFileAttachment(context.document, { ...args, now: context.now() })))
+		}
 	}
 }

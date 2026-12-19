@@ -6,6 +6,7 @@ import { PdfWriteError } from "../../../core/pdfwrite/errors"
 import { findShape } from "../../../core/presentation/edit/changes"
 import {
 	PresentationError,
+	type PlaceholderType,
 	type PresentationRefusal,
 	type ShapeNode,
 	type SlideNode,
@@ -16,6 +17,7 @@ import {
 	defaultNotesSlideBox,
 	type Box,
 	type ExportLayerKind,
+	type HandoutMasterExport,
 	type JobDeckInfo,
 	type NotesPageExport,
 	type SlideExport
@@ -29,6 +31,11 @@ import { odpParts } from "./open/odp"
 import { deckPassword } from "./password"
 import { readImage, renderNodeFor, renderSlideFor, sessionFaces, viewParts } from "./view"
 import { holdSlide } from "./residency"
+import { slideShowTiming, type SlideShowTiming } from "../../../core/presentation/showVideo"
+import { playableTransition } from "../../../core/anim/presets/transitions/catalog"
+import { fileFallback } from "../../../core/pptx/read/transition"
+import { pptxParts } from "./open/pptx"
+import { stageDraws } from "./show"
 
 // jobsPort(port): the presentation worker's side of a jobs worker (one per export or conversion). The jobs worker
 // reads the open session through the port, unsaved edits included and never a serialized deck: renders, the deck's
@@ -45,8 +52,10 @@ export type JobPortMethod =
 	| "deckInfo"
 	| "exportSlides"
 	| "notesPage"
+	| "handoutMaster"
 	| "faces"
 	| "pdfSecurity"
+	| "slideTiming"
 
 export type ToJobsPort =
 	| { readonly t: "call"; readonly id: number; readonly method: JobPortMethod; readonly args: readonly unknown[] }
@@ -228,6 +237,70 @@ async function notesPageHeld(context: CallContext, ref: SlideRef): Promise<Notes
 	}
 }
 
+// Handout page `pageNumber`'s handout master (null for a deck without one): its background and art, and the header,
+// footer, date and page-number placeholders its hf shows (all of them without an hf), its page-number fields showing
+// `pageNumber`; its other placeholders left out.
+async function handoutMaster(context: CallContext, pageNumber: number): Promise<HandoutMasterExport | null> {
+	const deck = context.session.deck
+	const ref = deck.handoutMaster
+	const parts = viewParts(deck)
+
+	if (ref === undefined || parts === undefined) return null
+
+	// Kept parsed until its layers' kinds are read from it.
+	const release = holdSlide(context.session, ref)
+
+	try {
+		const node = deck.nodes.get(ref) ?? (await parts.slide(ref, context.slicing))
+		const number = Number.isFinite(pageNumber) ? Math.max(1, Math.floor(pageNumber)) : 1
+		const rendered = await renderNodeFor(context, ref, { pageNumber: number })
+		const hf = node.hf
+		const shown = (type: PlaceholderType): boolean =>
+			type === "hdr" || type === "ftr" || type === "dt" || type === "sldNum" ? (hf?.[type] ?? true) : false
+		const render: SlideRender = {
+			...rendered,
+			layers: rendered.layers.filter(layer => {
+				const type = layer.shape.slide === ref ? findShape(node.shapes, layer.shape.id)?.shape.ph?.type : undefined
+
+				return type === undefined || shown(type)
+			})
+		}
+
+		// The master's own shapes are the page's art; its placeholders pagination artifacts.
+		const kinds = layerKinds(node, render).map((kind): ExportLayerKind =>
+			kind === "header" || kind === "footer" || kind === "date" || kind === "number" ? kind : "art"
+		)
+
+		return {
+			page: { render, kinds },
+			width: Math.max(1, deck.notesSize.cx / EMU_PER_PX),
+			height: Math.max(1, deck.notesSize.cy / EMU_PER_PX)
+		}
+	} finally {
+		release()
+	}
+}
+
+// What a slide plays in an exported show: its transition (p:random drawn here) and its own advance time.
+async function slideTiming(context: CallContext, ref: SlideRef): Promise<SlideShowTiming> {
+	const deck = context.session.deck
+	const parts = viewParts(deck)
+
+	if (!deck.slides.includes(ref) || parts === undefined) throw new PresentationError("notFound", "slide")
+
+	const node = deck.nodes.get(ref) ?? (await parts.slide(ref, context.slicing))
+	const authored = node.transition
+
+	if (authored === undefined) return {}
+
+	// The transition the slideshow plays: its own kind when the stage draws it, else the file's mc:Fallback, else ours.
+	const pptx = pptxParts(deck)
+	const document = pptx === undefined ? undefined : parts.document(node.part)
+	const fallback = document === undefined || pptx === undefined ? undefined : fileFallback(authored, document, pptx.epoch)
+
+	return slideShowTiming(authored, Math.random(), playableTransition(authored, stageDraws, fallback))
+}
+
 // Faces as sent: their bytes copied (the session's font assets keep their own).
 async function facesOf(session: EngineSession): Promise<DocxFontFace[]> {
 	return (await sessionFaces(session)).map(face => (face.kind === "bytes" ? { ...face, bytes: face.bytes.slice() } : face))
@@ -331,6 +404,8 @@ async function answer(context: CallContext, method: JobPortMethod, args: readonl
 		}
 		case "notesPage":
 			return notesPage(context, args[0] as SlideRef)
+		case "handoutMaster":
+			return handoutMaster(context, Number(args[0]))
 		case "media":
 			return mediaCapability.media(context, String(args[0]), args[1] as PortLike)
 		case "freshParts":
@@ -347,6 +422,8 @@ async function answer(context: CallContext, method: JobPortMethod, args: readonl
 			return facesOf(session)
 		case "pdfSecurity":
 			return pdfSecurity(session, protectionArg(args[0]))
+		case "slideTiming":
+			return slideTiming(context, args[0] as SlideRef)
 	}
 }
 
@@ -440,5 +517,11 @@ export const jobsCapability: JobsCapability = {
 		if (viewParts(context.session.deck) === undefined) return Promise.reject(new PresentationError("notImplemented", "notes pages"))
 
 		return notesPage(context, slide)
+	},
+	// The page's print draws handout pages over the handout master as the jobs worker's PDF does.
+	handoutMaster: (context, pageNumber) => {
+		if (viewParts(context.session.deck) === undefined) return Promise.reject(new PresentationError("notImplemented", "handout pages"))
+
+		return handoutMaster(context, pageNumber)
 	}
 }

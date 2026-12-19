@@ -61,9 +61,9 @@ describe("chords of one action", { timeout: CATALOG_TIMEOUT_MS }, () => {
 		expect(comboFor("drive.rename")).toBe("f2,f8")
 
 		beginRecording("list", "drive.rename", 0)
-		await commitRecordedChord("list", "f7", WEB)
+		await commitRecordedChord("list", "shift+f8", WEB)
 
-		expect(comboFor("drive.rename")).toBe("f7,f8")
+		expect(comboFor("drive.rename")).toBe("shift+f8,f8")
 	})
 
 	it("removing the last combination turns the action off rather than restoring its default", async () => {

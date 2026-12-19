@@ -14,8 +14,13 @@ import { SHEET_FIND_LIMIT, matchAt, matchNear, walkOrder, type SheetFindCell } f
 
 export interface SheetFindOptions {
 	readonly wholeCell: boolean
-	readonly lookIn: "values" | "formulas"
+	readonly lookIn: SheetQueryRequest<"find">["lookIn"]
 	readonly within: "sheet" | "workbook"
+	// Excel's "Search: By Columns".
+	readonly byColumns: boolean
+	// Excel's "Choose Format From Cell": the format taken from a cell when chosen (its key, from the find.format query),
+	// and the cell it was taken from; an empty search then finds every cell of it.
+	readonly format: { readonly cell: SheetFindCell; readonly key: string } | null
 }
 
 interface Found {
@@ -74,7 +79,10 @@ export function useSheetFind({
 	// What the last refresh was for (the version and what to search), so one change finds again once.
 	const refreshed = useRef("")
 	const scope: SheetQueryRequest<"find">["scope"] = options.within === "workbook" ? "workbook" : { sheet: grid.sheet }
-	const key = `${options.within}:${options.lookIn}:${String(options.wholeCell)}:${options.within === "sheet" ? String(grid.sheet) : ""}`
+	const format = options.format?.key
+	const key = `${options.within}:${options.lookIn}:${String(options.wholeCell)}:${String(options.byColumns)}:${
+		options.within === "sheet" ? String(grid.sheet) : ""
+	}:${format ?? ""}`
 	const order = grid.sheets.map(sheet => sheet.id)
 
 	const go = (cell: SheetFindCell): void => {
@@ -117,7 +125,8 @@ export function useSheetFind({
 	): void => {
 		const ticket = ++asked.current
 
-		if (query === "") {
+		// A format alone is a search: every cell of that format.
+		if (query === "" && format === undefined) {
 			setFound(NONE)
 
 			return
@@ -137,6 +146,8 @@ export function useSheetFind({
 				matchCase: caseSensitive,
 				wholeCell: options.wholeCell,
 				lookIn: options.lookIn,
+				byColumns: options.byColumns,
+				...(format !== undefined && { format }),
 				from: cell,
 				start,
 				limit: SHEET_FIND_LIMIT
@@ -151,7 +162,7 @@ export function useSheetFind({
 					// The first match the walk found, or (before `cell`) the last.
 					const at = start === "before" ? total - 1 : 0
 					// Every match listed: in walk order from the start, as the count numbers them.
-					const whole = result.more ? null : walkOrder(result.cells, order)
+					const whole = result.more ? null : walkOrder(result.cells, order, options.byColumns)
 					const cells = whole?.cells ?? result.cells
 					const active = total === 0 ? -1 : whole === null ? at : (at - whole.shift + total) % total
 
@@ -177,8 +188,9 @@ export function useSheetFind({
 			)
 	}
 
-	// Found again when the file changed under the matches, or what to search did.
-	const stale = found.query !== "" && (found.version < grid.state.version || found.key !== key)
+	// Found again when the file changed under the matches, or what to search did (a format cleared with no text
+	// clears its matches).
+	const stale = (found !== NONE || format !== undefined) && (found.version < grid.state.version || found.key !== key)
 	const refresh = `${String(grid.state.version)}:${key}`
 
 	useEffect(() => {
@@ -224,7 +236,7 @@ export function useSheetFind({
 			const here = { sheet: snapshot.sheet, row: snapshot.selection.active.row, col: snapshot.selection.active.col }
 			const current = matchAt(found.cells, found.active)
 			const on = current !== null && current.sheet === here.sheet && current.row === here.row && current.col === here.col
-			const next = on ? found.active + direction : found.more ? -1 : matchNear(found.cells, order, here, direction)
+			const next = on ? found.active + direction : found.more ? -1 : matchNear(found.cells, order, here, direction, options.byColumns)
 
 			if (found.more && (next < 0 || next >= count)) {
 				run(found.query, found.caseSensitive, found.within, true, { cell: here, start: direction > 0 ? "after" : "before" })
@@ -248,7 +260,8 @@ export function useSheetFind({
 			gridRef.current?.focus()
 		},
 		replace: {
-			disabled: !canEdit,
+			// Replace rewrites typed cell contents: matches found in notes or comments are not what it would change.
+			disabled: !canEdit || options.lookIn === "notes" || options.lookIn === "comments",
 			one: replacement => {
 				const cell = matchAt(found.cells, found.active)
 
@@ -266,7 +279,8 @@ export function useSheetFind({
 						matchCase: found.caseSensitive,
 						wholeCell: options.wholeCell,
 						cells: Uint32Array.of(cell.sheet, cell.row, cell.col),
-						...(found.within !== undefined && { within: found.within })
+						...(found.within !== undefined && { within: found.within }),
+						...(format !== undefined && { format })
 					})
 					.then(() => {
 						run(found.query, found.caseSensitive, found.within, true, { cell, start: "after" })
@@ -282,7 +296,8 @@ export function useSheetFind({
 						replacement,
 						matchCase: found.caseSensitive,
 						wholeCell: options.wholeCell,
-						...(found.within !== undefined && { within: found.within })
+						...(found.within !== undefined && { within: found.within }),
+						...(format !== undefined && { format })
 					})
 					.then(() => {
 						run(found.query, found.caseSensitive, found.within, false)

@@ -4,7 +4,7 @@ import { memorySink, type ByteSource } from "../../opc/io"
 import { encodeUtf8 } from "../../xml/index"
 import type { DocCipherScheme } from "../decrypt"
 import type { DocHeaderSet, DocPlaceholder, DocStory, DocTextBox } from "../model"
-import { type DocFile, type DocReadOptions, readDocFile } from "../read"
+import { type DocFile, type DocReadOptions, type DocVbaSignatureFormat, readDocFile } from "../read"
 import { type Conversion, type NoteRef, PartRelationships, type RangeMarkup, StoryWriter } from "./convert"
 import { readFormFields } from "./formFields"
 import { MediaStore, objectPreview } from "./media"
@@ -28,6 +28,12 @@ export interface DocConversionOptions extends DocReadOptions {
 	// the hash and the result carries the key (`protectionKey`) for the caller to hash when it needs the package
 	// with its password (withProtectionHash): the hash spins 100,000 SHA-1s.
 	readonly protectionKey?: ((verifier: number) => Promise<ProtectionKeyHash>) | "later"
+	// Keep the VBA project as word/vbaProject.bin, typing the package as a macro-enabled document (.docm,
+	// [MS-OFFMACRO2]); without it (a .docx) the project is left out and reported "macros", as it is when it cannot be
+	// carried (an encrypted file's, or one that cannot be read). The project's signature streams become the signature
+	// parts related from it; one that is not a DigSigBlob is left out and reported, "macroSignature" when none is kept
+	// (the copy's macros are unsigned), "macroSignaturePartial" when another one is.
+	readonly keepMacros?: boolean
 }
 
 export type { ProtectionKeyHash } from "./settings"
@@ -43,10 +49,50 @@ export interface DocConversionResult {
 	// With protectionKey "later": the key of the editing restrictions' password, which word/settings.xml does not
 	// carry yet; undefined when there is none.
 	readonly protectionKey: number | undefined
+	// The package holds the VBA project (keepMacros): it is a .docm.
+	readonly macros: boolean
 }
 
 const CT_MAIN = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+const CT_MAIN_MACRO = "application/vnd.ms-word.document.macroEnabled.main+xml"
+const CT_VBA_PROJECT = "application/vnd.ms-office.vbaProject"
+const REL_VBA_PROJECT = "http://schemas.microsoft.com/office/2006/relationships/vbaProject"
 const CT_WML = "application/vnd.openxmlformats-officedocument.wordprocessingml"
+// VBA project signature parts and their relationships from the project part ([MS-OFFMACRO2] §2.2.2-§2.2.4).
+const VBA_SIGNATURES: Readonly<Record<DocVbaSignatureFormat, { name: string; contentType: string; relationship: string }>> = {
+	legacy: {
+		name: "vbaProjectSignature.bin",
+		contentType: "application/vnd.ms-office.vbaProjectSignature",
+		relationship: "http://schemas.microsoft.com/office/2006/relationships/vbaProjectSignature"
+	},
+	agile: {
+		name: "vbaProjectSignatureAgile.bin",
+		contentType: "application/vnd.ms-office.vbaProjectSignatureAgile",
+		relationship: "http://schemas.microsoft.com/office/2014/relationships/vbaProjectSignatureAgile"
+	},
+	v3: {
+		name: "vbaProjectSignatureV3.bin",
+		contentType: "application/vnd.ms-office.vbaProjectSignatureV3",
+		relationship: "http://schemas.microsoft.com/office/2020/07/relationships/vbaProjectSignatureV3"
+	}
+}
+// DigSigBlob header (cb, serializedPointer) and the fixed DigSigInfoSerialized fields after it ([MS-OSHARED] §2.3.2).
+const DIG_SIG_BLOB_HEADER = 8
+const DIG_SIG_INFO_FIXED = 36
+
+// A signature stream's DigSigBlob as a signature part's content: the DigSigInfoSerialized alone, its offsets left
+// counting from the blob's start as the part's do; undefined when the stream is not a DigSigBlob.
+function signatureInfo(blob: Uint8Array): Uint8Array | undefined {
+	if (blob.length < DIG_SIG_BLOB_HEADER + DIG_SIG_INFO_FIXED) return undefined
+
+	const view = new DataView(blob.buffer, blob.byteOffset, blob.byteLength)
+	const cb = view.getUint32(0, true)
+
+	if (view.getUint32(4, true) !== DIG_SIG_BLOB_HEADER || cb < DIG_SIG_INFO_FIXED || DIG_SIG_BLOB_HEADER + cb > blob.length)
+		return undefined
+
+	return blob.subarray(DIG_SIG_BLOB_HEADER, DIG_SIG_BLOB_HEADER + cb)
+}
 
 function encode(markup: string): Uint8Array {
 	return encodeUtf8(DECLARATION + markup)
@@ -78,7 +124,7 @@ export async function convertDocToDocx(source: ByteSource, options: DocConversio
 
 export async function convertDocFile(
 	file: DocFile,
-	options: Pick<DocConversionOptions, "protectionKey"> = {}
+	options: Pick<DocConversionOptions, "protectionKey" | "keepMacros"> = {}
 ): Promise<DocConversionResult> {
 	const model = file.model
 	const report = new ConversionReport()
@@ -386,7 +432,37 @@ export async function convertDocFile(
 		encode(`<w:document ${STORY_NAMESPACES}><w:body>${body}${unanchored}${finalSectPr}</w:body></w:document>`)
 	)
 
-	if (file.macros) report.note("macros")
+	const vbaProject = file.macros && options.keepMacros === true ? await file.vbaProject() : undefined
+
+	if (vbaProject !== undefined) {
+		parts.set("word/vbaProject.bin", vbaProject.bytes)
+		types.set("/word/vbaProject.bin", CT_VBA_PROJECT)
+		types.set("/word/document.xml", CT_MAIN_MACRO)
+		documentRels.add(REL_VBA_PROJECT, "vbaProject.bin")
+
+		// The Macros storage's signature streams as the signature parts related from vbaProject.bin: Office reads an
+		// OOXML project's signatures only there, never from streams inside it.
+		const projectRels = new PartRelationships()
+		let dropped = 0
+
+		for (const [format, blob] of vbaProject.signatures) {
+			const info = signatureInfo(blob)
+			const signature = VBA_SIGNATURES[format]
+
+			if (info === undefined) {
+				dropped++
+
+				continue
+			}
+
+			parts.set(`word/${signature.name}`, info)
+			types.set(`/word/${signature.name}`, signature.contentType)
+			projectRels.add(signature.relationship, signature.name)
+		}
+
+		if (projectRels.entries.length > 0) parts.set(relsPart("word/vbaProject.bin"), encode(relationshipsXml(projectRels)))
+		if (dropped > 0) report.note(projectRels.entries.length > 0 ? "macroSignaturePartial" : "macroSignature", dropped)
+	} else if (file.macros) report.note("macros")
 
 	// pnNext is meaningful in templates only (§2.5.2: it is 0 unless fDot is set).
 	if (model.fib.fDot && model.fib.pnNext !== 0) report.note("autoText")
@@ -459,7 +535,7 @@ export async function convertDocFile(
 
 	for (const [name, bytes] of parts) if (!ordered.has(name)) ordered.set(name, bytes)
 
-	return { parts: ordered, notConverted: report.list(), encryption: file.encryption, protectionKey }
+	return { parts: ordered, notConverted: report.list(), encryption: file.encryption, protectionKey, macros: vbaProject !== undefined }
 }
 
 const MAX_FIELD_DEPTH = 64

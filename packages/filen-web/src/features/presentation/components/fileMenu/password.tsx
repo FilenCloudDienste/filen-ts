@@ -8,6 +8,8 @@ import { DropdownMenuItem } from "@/components/ui/dropdown-menu"
 import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { SecretInput } from "@/components/ui/secretInput"
 import type { PresentationFileMenuEntryProps } from "@/features/presentation/components/fileMenu/save"
+import { itemTypeExtension } from "@/features/drive/lib/preview.logic"
+import { isEncryptablePresentationExtension } from "@/features/presentation/lib/fileKind"
 import { usePresentationEditor } from "@/features/presentation/hooks/usePresentationSession"
 import { log } from "@/lib/log"
 
@@ -20,6 +22,7 @@ export function PresentationPasswordEntry({ context }: PresentationFileMenuEntry
 	const scope = usePresentationEditor()
 
 	if (scope === undefined || !context.editable || context.protect === undefined || !scope.editor.editable) return null
+	if (context.item !== undefined && !isEncryptablePresentationExtension(itemTypeExtension(context.item))) return null
 
 	const protect = context.protect
 	const encrypted = scope.editor.document.info?.protection.encrypted === true

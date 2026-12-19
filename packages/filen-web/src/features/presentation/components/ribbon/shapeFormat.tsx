@@ -30,6 +30,7 @@ import {
 	type FormatSection
 } from "@/features/presentation/components/ribbon/formatShapeDialog"
 import { useRibbonDialog } from "@/features/presentation/components/ribbon/ribbonDialogs"
+import { MergeShapesControl } from "@/features/presentation/components/ribbon/mergeShapes"
 import { editsPoints, shapePoints } from "@/features/presentation/components/ribbon/shapePoints"
 import {
 	ARROWHEADS,
@@ -49,6 +50,7 @@ import {
 	lineEnd,
 	lineOp,
 	offersEffect,
+	pickedSwatch,
 	propsOp,
 	shapeStyle,
 	softEdgeEffect,
@@ -58,6 +60,7 @@ import {
 } from "@/features/presentation/components/ribbon/shapeFormat.logic"
 import { sizeGroup } from "@/features/presentation/components/ribbon/sizeControls"
 import type { PresentationGroups, PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
+import { wordArtGroups } from "@/features/presentation/components/ribbon/wordArt"
 import type { PreviewKey } from "@/lib/i18n"
 
 // The Shape Format tab: Shape Styles (theme-coloured fill, line and effect sets), the fill and the outline (theme and
@@ -69,13 +72,6 @@ import type { PreviewKey } from "@/lib/i18n"
 
 const BUTTON = 30
 const MENU = 44
-
-// The swatch a colour grid's pick names, with the colour it writes.
-function pickedSwatch(rows: readonly (readonly PresentationSwatch[])[], key: string): PresentationSwatch | undefined {
-	for (const row of rows) for (const swatch of row) if (swatch.key === key) return swatch
-
-	return STANDARD_PRESENTATION_SWATCHES.find(swatch => swatch.key === key)
-}
 
 function solid(swatch: PresentationSwatch): FillProps {
 	return { kind: "solid", color: swatch.model }
@@ -629,9 +625,14 @@ export const shapeFormatGroups: PresentationGroups = context => {
 			id: "editShape",
 			label: context.t("previewPptxShapeEditShape", { ns: "preview" }),
 			icon: ShapesIcon,
-			width: MENU,
+			width: 2 * MENU,
 			priority: 4,
-			content: <EditShapeControl editor={editor} />
+			content: (
+				<>
+					<EditShapeControl editor={editor} />
+					<MergeShapesControl editor={editor} />
+				</>
+			)
 		},
 		{
 			id: "shapeStyles",
@@ -641,6 +642,7 @@ export const shapeFormatGroups: PresentationGroups = context => {
 			priority: 4,
 			content: <StyleGroup editor={editor} />
 		},
+		...wordArtGroups(context),
 		sizeGroup(context, editor, "shapeSize", formats)
 	]
 }

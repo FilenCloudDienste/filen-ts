@@ -3,11 +3,12 @@ import type { AnimTarget, TimeNode, TimeNodeType } from "../../model"
 import { EMPHASIS_PRESETS } from "./emphasis"
 import { ENTRANCE_PRESETS } from "./entrance"
 import { EXIT_PRESETS } from "./exit"
+import { PAIRED_ENTRANCES, PAIRED_EXITS } from "./paired"
 import { PATH_PRESETS } from "./paths"
 import { extentOf, withStart, type EffectStart } from "./sequence"
 import type { EffectClass, EffectPreset } from "./types"
 
-// Our effect presets (entrance 30, emphasis 20, exit 30, motion paths 24), keyed by presetClass and presetID, and
+// Our effect presets (entrance 46, emphasis 24, exit 46, motion paths 64), keyed by presetClass and presetID, and
 // how an effect is made from one: the effect par (§19.5.29 cTn with presetID, presetClass, presetSubtype, grpId and
 // nodeType) around the preset's behaviours.
 
@@ -28,7 +29,14 @@ export {
 	type SlideSequences
 } from "./sequence"
 
-export const EFFECT_PRESETS: readonly EffectPreset[] = [...ENTRANCE_PRESETS, ...EMPHASIS_PRESETS, ...EXIT_PRESETS, ...PATH_PRESETS]
+export const EFFECT_PRESETS: readonly EffectPreset[] = [
+	...ENTRANCE_PRESETS,
+	...PAIRED_ENTRANCES,
+	...EMPHASIS_PRESETS,
+	...EXIT_PRESETS,
+	...PAIRED_EXITS,
+	...PATH_PRESETS
+]
 
 const BY_KEY = new Map(EFFECT_PRESETS.map(preset => [`${preset.presetClass}:${String(preset.id)}`, preset]))
 
@@ -97,6 +105,36 @@ export function presetEffect(make: EffectMake): TimeNode {
 			stCondLst: [{ delay: Math.max(0, Math.round(make.delayMs ?? 0)) }],
 			endCondLst: [],
 			children
+		}
+	}
+}
+
+// The media Play effect (presetClass mediacall, presetID 1) of the medium on shape `shape`: a call of its playFrom
+// from the start (ECMA-376 §19.5.17 cmd) held for the medium's `durationMs`; ids 0 as in every made effect.
+export function mediaPlayEffect(shape: number, durationMs: number, start: EffectStart): TimeNode {
+	return {
+		kind: "par",
+		ctn: {
+			id: 0,
+			presetID: 1,
+			presetClass: "mediacall",
+			presetSubtype: 0,
+			fill: "hold",
+			nodeType: NODE_TYPES[start],
+			stCondLst: [{ delay: 0 }],
+			endCondLst: [],
+			children: [
+				{
+					kind: "behavior",
+					behavior: {
+						type: "cmd",
+						common: { target: { kind: "shape", shape }, attrNames: [] },
+						cmdType: "call",
+						cmd: "playFrom(0.0)"
+					},
+					ctn: { id: 0, dur: Math.max(1, Math.round(durationMs)), fill: "hold", stCondLst: [], endCondLst: [], children: [] }
+				}
+			]
 		}
 	}
 }

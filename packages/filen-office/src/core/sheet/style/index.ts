@@ -10,3 +10,4 @@ export {
 	type SheetBorderPreset
 } from "./borders"
 export { themeTints, type SheetFormatChoices } from "./theme"
+export { cellStyleNameProblem, SHEET_CELL_STYLE_NAME_MAX, type SheetCellStyleEntry, type SheetCellStyleGroup } from "./cellStyles"

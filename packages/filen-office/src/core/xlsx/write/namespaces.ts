@@ -33,3 +33,10 @@ export const SHEET_CONTENT_TYPES: ReadonlySet<string> = new Set([
 export function relationshipType(strict: boolean, name: string): string {
 	return `${namespacesOf(strict).relationships}/${name}`
 }
+
+// Package digital signatures (ECMA-376 Part 2 §13.2.4): the package's relationship to the origin, the origin's to each
+// signature part, a signature part's to its certificate.
+const SIGNATURE_TYPES = "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature"
+export const SIGNATURE_ORIGIN = `${SIGNATURE_TYPES}/origin`
+export const SIGNATURE = `${SIGNATURE_TYPES}/signature`
+export const SIGNATURE_CERTIFICATE = `${SIGNATURE_TYPES}/certificate`

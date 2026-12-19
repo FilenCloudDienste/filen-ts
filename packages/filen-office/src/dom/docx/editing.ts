@@ -16,6 +16,7 @@ import {
 import type { DocumentLayout } from "../../core/docx/layout/document"
 import { DocumentEdits, PagedEditor, type PagedEditorOptions } from "../../core/docx/paged/index"
 import { EditAnnotations } from "../../core/docx/paged/annotations"
+import { allRevisionMarks, revisionShown } from "../../core/docx/layout/styles"
 import { mediaInUse, releaseUnusedMedia, settleMedia } from "../../core/docx/objects/edit"
 import { compositionMarked, flushComposition } from "../../core/docx/review/track"
 import type { DocxPrepareOptions, DocxPreparedSave, DocxSaveInput, DocxSaveTimings } from "../../core/docx/write/save"
@@ -788,9 +789,12 @@ export function inThreadEditingHost(
 }
 
 // What review mode `shown` marks of an editor's document, where its pages (all of them) have it now: its comments
-// as PDF notes (placed where they start; no range is boxed) and the bars beside changed lines (no comment boxed).
+// as PDF notes (placed where they start; no range is boxed) and the bars beside changed lines (no comment boxed),
+// those Show Markup shows (the editor's revision marks).
 function editorPdfMarkup(editor: PagedEditor, shown: DocxMarkupInfo): DocxPdfMarkup {
 	const live = new EditAnnotations(editor)
+	const marks = editor.revisionMarks
+	const filter = allRevisionMarks(marks) ? undefined : marks
 
 	try {
 		const changes = shown.changeBars
@@ -799,10 +803,19 @@ function editorPdfMarkup(editor: PagedEditor, shown: DocxMarkupInfo): DocxPdfMar
 					{ comments: false }
 				)
 			: undefined
+		const revisions =
+			changes === undefined || filter === undefined
+				? changes?.revisions
+				: changes.revisions.filter(revision =>
+						revisionShown(filter, revision.kind === "formatting", changes.authors[revision.author])
+					)
 
 		return {
-			comments: shown.comments ? pdfCommentsOf(live.readStarts()) : [],
-			bars: changes === undefined ? new Map() : changeBarsOf(changes.revisions, changes.rectPages, changes.rectFloats)
+			comments: shown.comments ? pdfCommentsOf(live.readStarts(), filter) : [],
+			bars:
+				changes === undefined || revisions === undefined
+					? new Map()
+					: changeBarsOf(revisions, changes.rectPages, changes.rectFloats)
 		}
 	} finally {
 		live.dispose()

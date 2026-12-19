@@ -1,6 +1,6 @@
 import type { DrawingAnchor, DrawingMarker } from "../../../core/xlsx/drawings/anchor"
 import type { GridAxis } from "../axis"
-import type { AxisView, GridView } from "../view"
+import { inLead, type AxisView, type GridView } from "../view"
 
 // Drawing objects on the grid: an anchor's box in the sheet's own pixels at the zoom (from A1's top left, through the
 // axes the grid draws with), where that box is on screen, and the anchor a moved or resized box gets back. Offsets
@@ -116,9 +116,10 @@ export function screenAt(view: AxisView, at: number, frozen: boolean): number {
 		: view.header + view.frozenSize + at - view.bodyStart - view.scroll
 }
 
-// Whether a box starting at `index` lies in the frozen part of the axis.
+// Whether a box starting at `index` is drawn in the frozen part of the axis (on a split axis, in the leading pane
+// when the trailing one does not show it).
 export function inFrozen(view: AxisView, index: number): boolean {
-	return view.frozen > 0 && index < view.frozenEnd
+	return view.frozen > 0 && inLead(view, index)
 }
 
 export interface ScreenPlacement {
@@ -128,17 +129,78 @@ export interface ScreenPlacement {
 	readonly clip: SheetBox
 }
 
-// An object's box on screen, and the pane it is drawn in (by the cell its top-left corner is in).
-export function placeOnScreen(view: GridView, box: SheetBox): ScreenPlacement {
-	const rowsFrozen = inFrozen(view.rows, view.rows.axis.indexAt(box.y)) && box.y < view.rows.axis.offset(view.rows.frozenEnd)
-	const colsFrozen = inFrozen(view.cols, view.cols.axis.indexAt(box.x)) && box.x < view.cols.axis.offset(view.cols.frozenEnd)
-	const top = rowsFrozen ? view.rows.header : view.rows.header + view.rows.frozenSize
-	const left = colsFrozen ? view.cols.header : view.cols.header + view.cols.frozenSize
+// The parts of an axis an object is drawn in, by whether each is the leading (frozen) one: where the cell its leading
+// edge is in places it first, then, on a split axis, the other pane when that shows part of it too (Excel draws an
+// object in every pane that shows it). Where neither pane shows it, the one it is placed in.
+const LEAD: readonly boolean[] = [true]
+const TRAIL: readonly boolean[] = [false]
+const LEAD_TRAIL: readonly boolean[] = [true, false]
+const TRAIL_LEAD: readonly boolean[] = [false, true]
+
+function axisParts(view: AxisView, start: number, size: number): readonly boolean[] {
+	const placed = inFrozen(view, view.axis.indexAt(start)) && start < view.axis.offset(view.frozenEnd)
+
+	if (!view.split) return placed ? LEAD : TRAIL
+
+	// A line has no size: it still takes a pixel.
+	const end = start + Math.max(1, size)
+	const leadFrom = view.axis.offset(view.frozenFirst)
+	const lead = start < leadFrom + view.frozenSize && end > leadFrom
+	const trailFrom = view.bodyStart + view.scroll
+	const trail = view.bodyView > 0 && start < trailFrom + view.bodyView && end > trailFrom
+
+	if (lead && trail) return placed ? LEAD_TRAIL : TRAIL_LEAD
+	if (lead) return LEAD
+	if (trail) return TRAIL
+
+	return placed ? LEAD : TRAIL
+}
+
+function placeIn(view: GridView, box: SheetBox, rowsLead: boolean, colsLead: boolean): ScreenPlacement {
+	const top = rowsLead ? view.rows.header : view.rows.header + view.rows.frozenSize
+	const left = colsLead ? view.cols.header : view.cols.header + view.cols.frozenSize
+	// A split's leading pane scrolls on its own: what it draws stays in it. Frozen parts go on into the scrolled one.
+	const bottom = rowsLead && view.rows.split ? top + view.rows.frozenSize : view.height
+	const right = colsLead && view.cols.split ? left + view.cols.frozenSize : view.width
 
 	return {
-		box: { x: screenAt(view.cols, box.x, colsFrozen), y: screenAt(view.rows, box.y, rowsFrozen), width: box.width, height: box.height },
-		clip: { x: left, y: top, width: Math.max(0, view.width - left), height: Math.max(0, view.height - top) }
+		box: { x: screenAt(view.cols, box.x, colsLead), y: screenAt(view.rows, box.y, rowsLead), width: box.width, height: box.height },
+		clip: { x: left, y: top, width: Math.max(0, right - left), height: Math.max(0, bottom - top) }
 	}
+}
+
+// An object's box on screen, and the pane it is drawn in (by the cell its top-left corner is in; on a split axis, a
+// pane that shows part of it).
+export function placeOnScreen(view: GridView, box: SheetBox): ScreenPlacement {
+	const rows = axisParts(view.rows, box.y, box.height)
+	const cols = axisParts(view.cols, box.x, box.width)
+
+	return placeIn(view, box, rows[0] ?? false, cols[0] ?? false)
+}
+
+const NO_PLACEMENTS: readonly ScreenPlacement[] = []
+
+// The other panes of a split window that show part of the object placeOnScreen places, each with the box where that
+// pane draws it, clipped to it (none without a split, or where one pane alone shows it).
+export function otherPanes(view: GridView, box: SheetBox): readonly ScreenPlacement[] {
+	if (!view.rows.split && !view.cols.split) return NO_PLACEMENTS
+
+	const rows = axisParts(view.rows, box.y, box.height)
+	const cols = axisParts(view.cols, box.x, box.width)
+
+	if (rows.length === 1 && cols.length === 1) return NO_PLACEMENTS
+
+	const out: ScreenPlacement[] = []
+
+	for (const rowsLead of rows) {
+		for (const colsLead of cols) {
+			if (rowsLead === rows[0] && colsLead === cols[0]) continue
+
+			out.push(placeIn(view, box, rowsLead, colsLead))
+		}
+	}
+
+	return out
 }
 
 // Whether a box placed on screen (placeOnScreen's) meets the view widened by `margin` times its size on each side.

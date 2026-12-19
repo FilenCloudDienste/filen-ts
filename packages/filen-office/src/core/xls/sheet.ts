@@ -165,6 +165,9 @@ export interface XlsView {
 	topRow: number
 	leftCol: number
 	frozen: { readonly rows: number; readonly cols: number; readonly topRow: number; readonly leftCol: number } | null
+	// A split window (no frozen panes): where it divides, in twips from the cells' top left, and the bottom-right
+	// pane's first cell.
+	split: { readonly x: number; readonly y: number; readonly topRow: number; readonly leftCol: number } | null
 	zoom: number | undefined
 }
 
@@ -289,6 +292,7 @@ export function newSheet(bound: XlsBoundSheet): XlsSheet {
 			topRow: 0,
 			leftCol: 0,
 			frozen: null,
+			split: null,
 			zoom: undefined
 		},
 		header: "",
@@ -765,6 +769,8 @@ export function readSheet(stream: Uint8Array, bound: XlsBoundSheet, state: XlsRe
 			case 0x0041:
 				if (sheet.view.frozen !== null)
 					sheet.view.frozen = { cols: u16(data, 0), rows: u16(data, 2), topRow: u16(data, 4), leftCol: u16(data, 6) }
+				else if (u16(data, 0) > 0 || u16(data, 2) > 0)
+					sheet.view.split = { x: u16(data, 0), y: u16(data, 2), topRow: u16(data, 4), leftCol: u16(data, 6) }
 				break
 			// SCL
 			case 0x00a0: {

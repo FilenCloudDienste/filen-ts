@@ -67,6 +67,8 @@ export {
 	type SlideShape
 } from "./edit/selection"
 export { ShapeEditLayer, HANDLES_LIMIT, type ShapeEditLabels, type ShapeEditLayerProps } from "./edit/overlay"
+export { SlideViewAids, type SlideViewAidsLabels, type SlideViewAidsProps } from "./edit/viewAids"
+export { centredGuide, draggedGuides, gridStepPx, guidePosition } from "./edit/guides"
 export * from "./edit/motionPath/index"
 export { OBJECT_COMMANDS, type ObjectCommand, type ObjectKeyBindings } from "./edit/keyboard"
 export {
@@ -103,6 +105,16 @@ export { changePointer, type PointerChange } from "./show/pointer"
 export { type ShowMediaEvents, type ShowMediaHandle, type ShowMediaMount } from "./show/stage"
 export { DEFAULT_SHOW_OPTIONS, showOptionsOf, type ShowOptions } from "./show/timeline"
 export { RehearsalClock, rehearsalTime, rehearsedTimingsOp } from "./show/rehearsal"
+export {
+	NarrationRecorder,
+	narrationExtension,
+	narrationShape,
+	narrationType,
+	type MakeRecorder,
+	type NarrationTake,
+	type TakeRecorder,
+	type TakeStream
+} from "./show/narration"
 export {
 	showMediaMount,
 	type MediaCommand,

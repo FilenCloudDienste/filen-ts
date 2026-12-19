@@ -107,3 +107,13 @@ export {
 	pageImageScale,
 	type PdfPageImageFormat
 } from "./pageImage"
+export {
+	comparePdfText,
+	PDF_COMPARE_MAX_CHANGES,
+	PDF_COMPARE_MAX_WORDS,
+	PDF_COMPARE_SNIPPET_CHARS,
+	type PdfCompareChange,
+	type PdfCompareKind,
+	type PdfCompareResult
+} from "./compare"
+export { parsePdfDate, parseXfdf, pdfDateString, writeXfdf, XFDF_MAX_BYTES, XfdfError, type XfdfAnnotation, type XfdfSubtype } from "./xfdf"

@@ -11,6 +11,10 @@ export const previewPptxLegacy = {
 	previewPptxSaveAsPptx: "Save as .pptx",
 	/** Presentation viewer — the Save as .pptx confirm dialog's title */
 	previewPptxSaveAsPptxTitle: "Save as .pptx?",
+	/** Presentation viewer — as previewPptxSaveAsPptx, for a deck whose copy is a macro-enabled .pptm (it keeps the deck's VBA project) */
+	previewPptxSaveAsPptm: "Save as .pptm",
+	/** Presentation viewer — as previewPptxSaveAsPptxTitle, for a deck whose copy is a macro-enabled .pptm */
+	previewPptxSaveAsPptmTitle: "Save as .pptm?",
 	/** Presentation viewer — the Save as .pptx confirm dialog's body */
 	previewPptxSaveAsPptxBody: "A copy in the current PowerPoint format is saved next to this file and opened. This file stays as it is.",
 	/** Presentation viewer — the Save as .pptx confirm dialog, added for a deck opened with its password */

@@ -18,12 +18,14 @@ import { log } from "@/lib/log"
 // on as it was (its marks back, nothing unsaved but them), the redacted file beside it.
 
 // The Find & redact searches of one editor session: the verifier is told the terms whose every finding stayed marked.
-// Each distinct query once (by its terms with their options, and its presets), in the order first searched: Apply
-// searches the whole document again per query.
+// Each distinct query once (by its terms and patterns with their options, and its presets), in the order first
+// searched: Apply searches the whole document again per query.
 const searches = new WeakMap<PdfEditSessionModel, Map<string, RedactionQuery>>()
 
 function queryKey(query: RedactionQuery): string {
-	return JSON.stringify([query.terms.map(term => [term.text, term.matchCase, term.wholeWord]), query.presets])
+	const options = (term: RedactionTerm): readonly (string | boolean)[] => [term.text, term.matchCase, term.wholeWord]
+
+	return JSON.stringify([query.terms.map(options), query.presets, (query.patterns ?? []).map(options)])
 }
 
 export function rememberSearch(session: PdfEditSessionModel, query: RedactionQuery): void {

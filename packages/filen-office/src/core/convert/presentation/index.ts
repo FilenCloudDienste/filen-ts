@@ -81,7 +81,7 @@ const FRESH_KINDS: readonly (readonly [RegExp, ConversionLossKind])[] = [
 	// Kept in a nearer form: a shape no level places, a placeholder its class cannot hold, a second notes body.
 	[/^(shape without a box|placeholder written as a shape|notes body placeholder written as a shape)$/u, "geometry"],
 	[/^numbering /u, "numbering"],
-	[/^(vertical |line-breaking|spacing|bullet size|bullet of |run kept|picture bullet)/u, "text"],
+	[/^(vertical |text overflow |line-breaking|spacing|bullet size|bullet of |run kept|picture bullet)/u, "text"],
 	[/^table style/u, "tableStyle"],
 	[/^chart$/u, "chartDetail"],
 	[/^chart frame/u, "chart"],
@@ -223,12 +223,13 @@ async function parseAll(input: ConversionSource, deck: Deck, slicing: Slicing | 
 }
 
 // What a PresentationML deck holds that OpenDocument has no form for: its sections, its embedded fonts, its macros (a
-// PowerPoint 97–2003 deck's own losses name its macros already).
+// PowerPoint 97–2003 deck's VBA project is in the package it was converted to; its own losses name only one that
+// could not be read).
 function notePresentationML(report: ConversionReport, deck: Deck, format: Format): void {
 	report.note("section", deck.sections.length)
 	report.note("embeddedFont", deck.embeddedFonts.length)
 
-	if (format === "pptx" && deck.opaque.some(ref => ref.kind === "vbaProject")) report.note("macros")
+	if ((format === "pptx" || format === "ppt") && deck.opaque.some(ref => ref.kind === "vbaProject")) report.note("macros")
 }
 
 // What an OpenDocument package holds that PresentationML has no form for: its script libraries (Basic, other script

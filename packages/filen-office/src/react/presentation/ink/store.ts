@@ -29,6 +29,8 @@ export type InkChange =
 export interface InkState {
 	readonly tool: InkTool
 	readonly color: string
+	// The laser pointer's colour, six hex digits.
+	readonly laser: string
 	// Some slide has ink.
 	readonly inked: boolean
 }
@@ -43,6 +45,8 @@ export interface InkStore {
 	setColor(color: string): void
 	// The pen's colour at the show's start and after a reset (the deck's pen colour).
 	setDefaultPen(color: string): void
+	// The laser pointer's colour (the deck's laser colour).
+	setLaserColor(color: string): void
 	strokes(slide: SlideRef): readonly InkStrokeBuffer[]
 	// A pen or highlighter stroke (by the tool) starting at a point; ignored under any other tool.
 	begin(slide: SlideRef, x: number, y: number): void
@@ -61,6 +65,7 @@ export interface InkStore {
 // PowerPoint's defaults: a red pen of 2.25 pt, a yellow highlighter of 9 pt.
 export const INK_PEN_COLOR = "FF0000"
 export const INK_HIGHLIGHTER_COLOR = "FFFF00"
+export const INK_LASER_COLOR = "FF0000"
 export const INK_PEN_WIDTH = 28_575
 export const INK_HIGHLIGHTER_WIDTH = 114_300
 export const INK_COLORS: readonly string[] = ["FF0000", "0070C0", "00B050", "FFFF00", "000000", "FFFFFF"]
@@ -98,7 +103,7 @@ export function createInkStore(): InkStore {
 	const slides = new Map<SlideRef, InkStrokeBuffer[]>()
 	const listeners = new Set<() => void>()
 	const changeListeners = new Set<(change: InkChange) => void>()
-	let state: InkState = { tool: "none", color: INK_PEN_COLOR, inked: false }
+	let state: InkState = { tool: "none", color: INK_PEN_COLOR, laser: INK_LASER_COLOR, inked: false }
 	let current: { slide: SlideRef; stroke: InkStrokeBuffer } | undefined
 	// The pen's colour, kept while the highlighter (which starts yellow) is picked.
 	let penColor = INK_PEN_COLOR
@@ -107,7 +112,8 @@ export function createInkStore(): InkStore {
 	const set = (next: Partial<InkState>): void => {
 		const merged = { ...state, ...next }
 
-		if (merged.tool === state.tool && merged.color === state.color && merged.inked === state.inked) return
+		if (merged.tool === state.tool && merged.color === state.color && merged.laser === state.laser && merged.inked === state.inked)
+			return
 
 		state = merged
 
@@ -168,6 +174,9 @@ export function createInkStore(): InkStore {
 			penColor = color
 
 			if (state.tool !== "highlighter") set({ color })
+		},
+		setLaserColor: laser => {
+			set({ laser })
 		},
 		strokes: slide => slides.get(slide) ?? [],
 		begin: (slide, x, y) => {

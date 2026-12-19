@@ -58,7 +58,7 @@ import { ObjectKind, type FloatSpec, type ObjectSizer, type ObjectTable } from "
 import { PageGraphic, Layer, OBJECT_FLOATS, OBJECT_INTS, OutputMark, PageOutput, Region, SourceFlag } from "./output"
 import { REF_SPAN, refItem, refPart, type LayoutEdits } from "./edits"
 import { documentPageColor } from "./pageColor"
-import { borderWidth, charGridOf, darkFill, modelAuthors, type DecorationTable, type RunStyles } from "./styles"
+import { borderWidth, charGridOf, darkFill, modelAuthors, type DecorationTable, type RevisionMarks, type RunStyles } from "./styles"
 import type { LaidTables } from "./laidTables"
 import { TableLayout, type TableSnapshot } from "./table"
 import {
@@ -191,6 +191,8 @@ export class Area {
 	// How far a text box's own mirroring moved what is laid out in it across the frame: content at y, `height` tall,
 	// is drawn at `textBand(frame) + shift - y - height` before it is turned when `mirrored`, at `y + shift` otherwise.
 	shift = 0
+	// Room added above each body block but the area's first (justified section vertical alignment laid out again).
+	blockGap = 0
 	// Changes whenever the area is reused for another column or page.
 	token = 0
 
@@ -214,6 +216,7 @@ export class Area {
 		this.physical = from.physical
 		this.mirrored = from.mirrored
 		this.shift = from.shift
+		this.blockGap = from.blockGap
 		this.token = from.token
 
 		return this
@@ -236,6 +239,8 @@ export interface EngineInit {
 	readonly sizer: ObjectSizer | undefined
 	readonly notes: NoteNumbering
 	readonly view: RevisionView
+	// See ContentServices.marks.
+	readonly marks?: RevisionMarks
 	readonly showHidden: boolean
 	// See ContentServices.hidden.
 	readonly hidden?: { seen: boolean }
@@ -342,6 +347,7 @@ export class Engine {
 			notes: init.notes,
 			stretchObjects: init.tuning.multipleStretches === "all",
 			view: init.view,
+			...(init.marks === undefined ? {} : { marks: init.marks }),
 			showHidden: init.showHidden,
 			...(init.hidden === undefined ? {} : { hidden: init.hidden }),
 			markers: this.markers,
@@ -1456,6 +1462,7 @@ export class BlockFlow {
 
 				if (kind === Item.Table && part !== undefined) {
 					this.closeBox(area)
+					this.startBlock(area)
 					this.furthest = Math.max(this.furthest, this.index)
 
 					const table = new TableLayout(this, part, block, area)
@@ -2610,7 +2617,10 @@ export class BlockFlow {
 			area.page.addObject(id, layer, -1, x, y, width, height)
 
 			if (wraps) {
-				if (area.region === Region.BODY && !followsAnchor(spec)) area.page.fixedWraps = true
+				if (area.region === Region.BODY) {
+					if (followsAnchor(spec)) area.page.anchoredWraps = true
+					else area.page.fixedWraps = true
+				}
 
 				const top = y - spec.distTop
 				const bottom = y + height + spec.distBottom
@@ -2815,7 +2825,10 @@ export class BlockFlow {
 		// Placed on the page or its margins (see placeFloats).
 		if (vAnchor !== "text" && ((wrap === "none" && area.region === Region.BODY) || area.region === Region.FOOTER)) page.pin(mark)
 
-		if (vAnchor !== "text" && exclusions !== null && wrap !== "none" && area.region === Region.BODY) page.fixedWraps = true
+		if (exclusions !== null && wrap !== "none" && area.region === Region.BODY) {
+			if (vAnchor === "text") page.anchoredWraps = true
+			else page.fixedWraps = true
+		}
 
 		if (exclusions !== null && wrap !== "none") {
 			const hSpace = twips(frame.hSpace ?? 0)
@@ -2924,6 +2937,7 @@ export class BlockFlow {
 		const before = this.y
 
 		this.closeBox(area)
+		this.startBlock(area)
 		// The closed box's bottom border pushes this paragraph down.
 		top += this.y - before
 
@@ -2955,6 +2969,9 @@ export class BlockFlow {
 		const right = area.left + area.width - paragraphRight(props) - borderInset(props.bidi ? borders?.start : borders?.end)
 
 		if (box.open && box.shading === shading && box.left === left && box.right === right && joinable(box.borders, borders)) {
+			// An empty box (no borders, no shading) draws nothing: its paragraphs stay blocks of their own.
+			if (box.borders === undefined && borders === undefined && shading === 0) top += this.startBlock(area)
+
 			box.joins.push(box.bottom)
 			box.borders = borders
 
@@ -2964,6 +2981,7 @@ export class BlockFlow {
 		const before = this.y
 
 		this.closeBox(area)
+		this.startBlock(area)
 		top += this.y - before
 
 		box.open = true
@@ -2978,6 +2996,20 @@ export class BlockFlow {
 		const topBorder = borders?.top
 
 		return topBorder === undefined ? top : top + borderWidth(topBorder) + points(topBorder.space)
+	}
+
+	// A block of the body starts (see PageOutput.spreadText); below the area's first, it moves down by the area's
+	// block gap. Returns how far.
+	private startBlock(area: Area): number {
+		if (!area.breaks) return 0
+
+		area.page.blockStart()
+
+		if (area.blockGap <= 0 || (this.areaPlaced === 0 && area.empty)) return 0
+
+		this.y += area.blockGap
+
+		return area.blockGap
 	}
 
 	// Draws the open border box.

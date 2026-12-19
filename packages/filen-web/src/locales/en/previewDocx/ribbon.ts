@@ -37,6 +37,8 @@ export const previewDocxRibbon = {
 	previewDocxRibbonFields: "Fields",
 	/** Docx editor — ribbon group on the Review tab: track changes and the markup shown */
 	previewDocxRibbonTracking: "Tracking",
+	/** Docx editor — ribbon group on the Review tab: comparing the document with another version */
+	previewDocxRibbonCompare: "Compare",
 	/** Docx editor — ribbon group on the Review tab: stepping through, accepting and rejecting tracked changes */
 	previewDocxRibbonChanges: "Changes",
 	/** Docx editor — Review tab dropdown: accept the change at the cursor, or all changes */

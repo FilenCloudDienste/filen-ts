@@ -156,6 +156,20 @@ describe("metafile pictures", () => {
 		expect(read.length).toBe(before)
 	})
 
+	it("keeps the conversions across numbered handout pages", async () => {
+		const { services, deck, read } = setup(true)
+
+		await renderSlide(deck, SLIDE, services, SLICING, new RenderReport(), { pageNumber: 1 })
+
+		const before = read.length
+
+		expect(before).toBeGreaterThan(0)
+
+		await renderSlide(deck, SLIDE, services, SLICING, new RenderReport(), { pageNumber: 2 })
+
+		expect(read.length).toBe(before)
+	})
+
 	it("sends each render its own copy of a metafile's embedded bitmaps", async () => {
 		const { info, bits } = dib24(2, 2, 0x00ff00)
 		const blit = new ByteWriter()

@@ -525,6 +525,8 @@ export function bodyPrXml(body: TextBodyProps): string {
 		`${attribute("rIns", body.insets.right * EMU_PER_PX)}${attribute("bIns", body.insets.bottom * EMU_PER_PX)}` +
 		`${attribute("anchor", body.anchor)}${attribute("anchorCtr", body.anchorCenter)}${attribute("vert", body.vertical)}` +
 		`${attribute("wrap", body.wrap ? "square" : "none")}${attribute("rot", body.rotation * 60000)}${attribute("upright", body.upright)}` +
-		`${attribute("numCol", body.columns)}${attribute("spcCol", body.columnSpacing * EMU_PER_PX)}>${autofit}</a:bodyPr>`
+		`${attribute("numCol", body.columns)}${attribute("spcCol", body.columnSpacing * EMU_PER_PX)}` +
+		`${attribute("vertOverflow", body.verticalOverflow === "overflow" ? undefined : body.verticalOverflow)}` +
+		`${attribute("horzOverflow", body.horizontalOverflow === "overflow" ? undefined : body.horizontalOverflow)}>${autofit}</a:bodyPr>`
 	)
 }

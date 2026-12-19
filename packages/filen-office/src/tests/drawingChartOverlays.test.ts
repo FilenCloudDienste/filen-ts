@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { convertChart } from "../core/drawingml/chart/index"
-import { fitPolynomial } from "../core/drawingml/chart/plots"
+import { fitPolynomial } from "../core/drawingml/chart/trend"
 import { drawingTheme } from "../core/drawingml/color"
 import { DrawingList, ItemInt, ItemKind, rgba } from "../core/drawingml/displayList"
 import type { PaintContext } from "../core/drawingml/fill"
@@ -148,10 +148,10 @@ describe("chart trendlines", () => {
 		expect(parts.flat()).toHaveLength(6)
 	})
 
-	it("reports trendline equation and R² labels as not drawn", () => {
+	it("draws trendline equation labels without reporting them as not drawn", () => {
 		const labelled = '<c:trendline><c:trendlineType val="linear"/><c:dispRSqr val="0"/><c:dispEq val="1"/></c:trendline>'
 
-		expect(convert(column(categorySeries([1, 2, 3], labelled))).unsupported).toEqual(["trendlineLbl"])
+		expect(convert(column(categorySeries([1, 2, 3], labelled))).unsupported).toEqual([])
 	})
 
 	it("fits polynomials exactly, far from the origin and through a fixed intercept", () => {

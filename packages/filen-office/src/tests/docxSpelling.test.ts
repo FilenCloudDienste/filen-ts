@@ -237,6 +237,26 @@ describe("DocxSpelling", () => {
 		expect(spelling.marks()).toEqual([])
 	})
 
+	it("drops marks from text made hidden while editing and restores them when shown", async () => {
+		const { session, spelling, clock } = await open({ body: para(run("wrold hello")) })
+		const from = find(session, "wrold")
+
+		expect(marked(session, spelling.marks())).toEqual(["spelling:wrold"])
+
+		// The caret moves off the word, so marks are not held back for the word being typed.
+		session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, from, from + 5)))
+		session.execute({ type: "format.hidden" })
+		caret(session, session.state.doc.content.size - 1)
+		await clock.advance(1000)
+		expect(spelling.marks()).toEqual([])
+
+		session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, from, from + 5)))
+		session.execute({ type: "format.hidden" })
+		caret(session, session.state.doc.content.size - 1)
+		await clock.advance(1000)
+		expect(marked(session, spelling.marks())).toEqual(["spelling:wrold"])
+	})
+
 	it("finds addresses in linear time", () => {
 		const spans = (text: string) => {
 			const out: string[] = []

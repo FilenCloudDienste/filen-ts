@@ -1,5 +1,14 @@
 import { useTranslation } from "react-i18next"
-import { ListVideoIcon, MonitorPlayIcon, PlayIcon, PresentationIcon, Settings2Icon, StepForwardIcon, TimerIcon } from "lucide-react"
+import {
+	ListVideoIcon,
+	MicIcon,
+	MonitorPlayIcon,
+	PlayIcon,
+	PresentationIcon,
+	Settings2Icon,
+	StepForwardIcon,
+	TimerIcon
+} from "lucide-react"
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -15,7 +24,8 @@ import { usePresentationEditor } from "@/features/presentation/hooks/usePresenta
 
 // The presentation ribbon's Slide Show tab: start the show from the beginning, from the slide in view, as one of the
 // deck's custom shows or with the presenter view; Set Up Slide Show. Offered in a deck that can only be viewed too; in an
-// editable one the custom shows are edited from the custom show menu, and Rehearse Timings keeps each slide's time.
+// editable one the custom shows are edited from the custom show menu, Rehearse Timings keeps each slide's time, and
+// Record (a PresentationML deck) keeps each slide's narration with it.
 
 // Widths with their gaps, as the browsers lay the labelled buttons out (ribbonFit's estimates).
 const FROM_BEGINNING = 124
@@ -24,6 +34,7 @@ const CUSTOM = 166
 const PRESENTER = 132
 const SET_UP = 150
 const REHEARSE = 150
+const RECORD = 96
 
 function StartButtons() {
 	const { t } = useTranslation("preview")
@@ -120,6 +131,7 @@ function SetUpButtons() {
 	const { view, editor } = scope
 	const { store } = editor
 	const rehearse = view.startRehearsal
+	const record = view.startRecording
 
 	return (
 		<>
@@ -140,6 +152,15 @@ function SetUpButtons() {
 					onClick={rehearse}
 				/>
 			)}
+			{record === undefined || !editor.editable ? null : (
+				<RibbonButton
+					label={t("previewPptxShowRecord")}
+					text={t("previewPptxShowRecord")}
+					icon={<MicIcon />}
+					disabled={editor.document.slides.length === 0}
+					onClick={record}
+				/>
+			)}
 		</>
 	)
 }
@@ -157,7 +178,7 @@ export const slideShowGroups: PresentationGroups = context => [
 		id: "setUp",
 		label: context.t("previewPptxShowSetUpGroup", { ns: "preview" }),
 		icon: Settings2Icon,
-		width: SET_UP + (context.editable ? REHEARSE : 0),
+		width: SET_UP + (context.editable ? REHEARSE + (context.editor?.info.format === "pptx" ? RECORD : 0) : 0),
 		priority: 4,
 		single: !context.editable,
 		content: <SetUpButtons />

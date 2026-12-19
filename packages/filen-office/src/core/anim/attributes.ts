@@ -9,13 +9,36 @@
 //   dom:        the shape painted by its SVG/DOM layer for the effect's span (fill, stroke, text colour and style)
 //   image:      CSS filters on the bitmap where exact, otherwise sampled re-renders
 
-import type { Behavior } from "./model"
+import type { Behavior, TimeNode, TimingTree } from "./model"
 
 export type MediaBehavior = Extract<Behavior, { type: "audio" | "video" }>
 
 // A media node (p:audio/p:video, anim:audio), the behaviours without a p:cBhvr.
 export function isMediaBehavior(behavior: Behavior): behavior is MediaBehavior {
 	return behavior.type === "audio" || behavior.type === "video"
+}
+
+const NO_SHAPES: ReadonlySet<number> = new Set()
+
+// The shapes a slide's timing plays as recorded narration (p:audio isNarration, ECMA-376 §19.5.1).
+export function narrationShapes(timing: TimingTree | undefined): ReadonlySet<number> {
+	if (timing === undefined) return NO_SHAPES
+
+	const shapes = new Set<number>()
+	const stack: TimeNode[] = [timing.root]
+
+	for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
+		if (node.kind === "behavior") {
+			const behavior = node.behavior
+
+			if (behavior.type === "audio" && behavior.isNarration === true && behavior.target.kind === "shape")
+				shapes.add(behavior.target.shape)
+		}
+
+		stack.push(...node.ctn.children, ...(node.ctn.subTnLst ?? []))
+	}
+
+	return shapes.size === 0 ? NO_SHAPES : shapes
 }
 
 export type AttributeRoute = "transform" | "opacity" | "visibility" | "filter" | "fontSize" | "dom" | "image"

@@ -1,4 +1,5 @@
-import { CfbError, CfbFile, isCompoundFile } from "../cfb/index"
+import { CfbError, CfbFile, cfbBytes, type CfbEntry, type CfbWriteEntry, isCompoundFile } from "../cfb/index"
+import { upperName } from "../cfb/reader"
 import { isEncryptedContainer } from "../encryption/container"
 import { bytesSource, type ByteSource } from "../opc/io"
 import { Bytes, le16, le32, utf16 } from "./bytes"
@@ -44,7 +45,19 @@ import {
 } from "./props"
 import { forEachPrl, sprmName } from "./sprms"
 import { STK_TABLE, StyleResolver, readStyles } from "./styles"
-import { readPlc, readSttb, readXst } from "./tables"
+import { readPlc, readSttb, readXst, type SttbEntry } from "./tables"
+import {
+	ATRD6_SIZE,
+	atrd6Initials,
+	decodeText6,
+	readFonts6,
+	readOwners6,
+	readPieces6,
+	readSttb6,
+	sectionHeaderBits,
+	translateGrpprl
+} from "./word6"
+import { word6Numbering } from "./word6Lists"
 
 // [MS-DOC] reader: compound file → Fib → piece table → FKPs, styles and the Table-stream structures → DocModel.
 
@@ -80,6 +93,8 @@ interface Context {
 	readonly text: string
 	readonly issues: DocIssue[]
 	readonly untyped: Map<string, number>
+	// Word 6/95: each section's sprmSGprfIhdt (which header stories it has in Plcfhdd), set by readSections.
+	readonly headerBits: number[]
 }
 
 function noteUntyped(context: Context): (sprm: number) => void {
@@ -130,7 +145,8 @@ export async function readDoc(source: ByteSource, options: DocReadOptions = {}):
 // A read document with the streams beyond the text that pictures and embedded objects come from.
 export interface DocFile {
 	readonly model: DocModel
-	// The Data stream (§2.1.3: PICF pictures, huge PAPX, form field data); undefined when the file has none.
+	// The Data stream (§2.1.3: PICF pictures, huge PAPX, form field data); undefined when the file has none. Word 6/95
+	// files keep these in the WordDocument stream, given here.
 	readonly data: Uint8Array | undefined
 	// The WordDocument stream (the BLIP store's delay stream, §2.9.172 OfficeArtContent) and the Table stream.
 	readonly word: Uint8Array
@@ -141,7 +157,31 @@ export interface DocFile {
 	readonly encryption: DocCipherScheme | undefined
 	// The file holds a VBA project: its Macros storage holds a VBA storage ([MS-DOC] Macros storage, [MS-OVBA]).
 	readonly macros: boolean
+	// The VBA project as a compound file of its own, the Macros storage's entries at its root (what a macro-enabled
+	// package holds as vbaProject.bin, [MS-OVBA] §2.2), with the project's signature streams apart; undefined when
+	// there is none, the file is encrypted (its Macros storage is not decrypted here), or the storage cannot be read or
+	// is larger than the stream limit.
+	vbaProject(): Promise<DocVbaProject | undefined>
 }
+
+export type DocVbaSignatureFormat = "legacy" | "agile" | "v3"
+
+export interface DocVbaProject {
+	// The compound file, without the signature streams: a package relates its signatures as parts of their own.
+	readonly bytes: Uint8Array
+	// The Macros storage's signature streams by format ([MS-OSHARED] §2.3.2 DigSigBlob), one per format.
+	readonly signatures: ReadonlyMap<DocVbaSignatureFormat, Uint8Array>
+}
+
+// Signature streams of the Macros storage ([MS-OSHARED] §2.3.2, [MS-OFFCRYPTO] §2.5.3), by upper-cased name:
+// "\x05DigitalSignatureEx" holds the agile signature ("\x05DigitalSignatureAgile" is read as agile too) and
+// "\x05DigitalSignatureExt" the V3 one.
+const VBA_SIGNATURE_STREAMS: ReadonlyMap<string, DocVbaSignatureFormat> = new Map([
+	["\u0005DIGITALSIGNATURE", "legacy"],
+	["\u0005DIGITALSIGNATUREEX", "agile"],
+	["\u0005DIGITALSIGNATUREAGILE", "agile"],
+	["\u0005DIGITALSIGNATUREEXT", "v3"]
+])
 
 const MAX_OBJECT_STREAMS = 64
 
@@ -169,9 +209,10 @@ export async function readDocFile(source: ByteSource, options: DocReadOptions = 
 	if (wordBytes === undefined) throw new DocError("notWordBinary", "no WordDocument stream")
 
 	let fib = readFib(new Bytes(wordBytes, "WordDocument"))
-	const tableName = fib.fWhichTblStm ? "1Table" : "0Table"
-	let tableBytes = await readCfb(() => readStream(cfb, tableName, max))
-	let data: Uint8Array | undefined
+	const tableName = fib.word6 !== undefined ? "WordDocument" : fib.fWhichTblStm ? "1Table" : "0Table"
+	let tableBytes = fib.word6 !== undefined ? wordBytes : await readCfb(() => readStream(cfb, tableName, max))
+	// Word 6/95 pictures (PICF) are in the WordDocument stream.
+	let data: Uint8Array | undefined = fib.word6 !== undefined ? wordBytes : undefined
 	let encryption: DocCipherScheme | undefined
 
 	if (fib.fEncrypted) {
@@ -212,13 +253,28 @@ export async function readDocFile(source: ByteSource, options: DocReadOptions = 
 
 	data ??= await readCfb(() => readStream(cfb, "Data", max))
 
+	const macros = cfb.entry(["Macros", "VBA"])?.kind === "storage"
+
 	return {
 		model,
 		data,
 		word: wordBytes,
 		table: tableBytes,
 		encryption,
-		macros: cfb.entry(["Macros", "VBA"])?.kind === "storage",
+		macros,
+		async vbaProject(): Promise<DocVbaProject | undefined> {
+			const storage = cfb.entry(["Macros"])
+
+			if (!macros || encryption !== undefined || storage === undefined) return undefined
+
+			try {
+				return await storageAsFile(cfb, storage, max)
+			} catch (error) {
+				if (error instanceof CfbError) return undefined
+
+				throw error
+			}
+		},
 		async objectStreams(objectId: number): Promise<ReadonlyMap<string, Uint8Array> | undefined> {
 			const storage = cfb.entry(["ObjectPool", `_${String(objectId >>> 0)}`])
 
@@ -281,6 +337,9 @@ async function readHugePapx(data: ByteSource | undefined, word: Bytes, table: By
 	const offsets = new Set<number>()
 	let papx: FkpRuns
 
+	// sprmPHugePapx came with Word 97.
+	if (fib.word6 !== undefined) return out
+
 	try {
 		papx = readPapxRuns(word, table, ...fib.fcLcb("plcfBtePapx"))
 	} catch {
@@ -293,8 +352,8 @@ async function readHugePapx(data: ByteSource | undefined, word: Bytes, table: By
 
 		if (length < 2) continue
 
-		forEachPrl(word.data, at + 2, at + length, (sprm, operand) => {
-			if (sprm === SPRM_P_HUGE_PAPX) offsets.add(le32(word.data, operand))
+		forEachPrl(papx.data, at + 2, at + length, (sprm, operand) => {
+			if (sprm === SPRM_P_HUGE_PAPX) offsets.add(le32(papx.data, operand))
 		})
 	}
 
@@ -314,6 +373,38 @@ async function readHugePapx(data: ByteSource | undefined, word: Bytes, table: By
 
 const SPRM_P_HUGE_PAPX = 0x6646
 
+// The Macros `storage` and everything under it as a compound file whose root holds its children (CLSIDs kept), its
+// own signature streams returned apart (the first of each format); undefined past `max` bytes of streams in all.
+async function storageAsFile(cfb: CfbFile, storage: CfbEntry, max: number): Promise<DocVbaProject | undefined> {
+	const entries: CfbWriteEntry[] = []
+	const signatures = new Map<DocVbaSignatureFormat, Uint8Array>()
+	const depth = storage.path.length
+	const pending = [...storage.children]
+	let total = 0
+
+	for (let entry = pending.pop(); entry !== undefined; entry = pending.pop()) {
+		const path = entry.path.slice(depth)
+
+		if (entry.kind === "storage") {
+			entries.push({ path, storage: true, ...(entry.clsid === undefined ? {} : { clsid: entry.clsid }) })
+			pending.push(...entry.children)
+
+			continue
+		}
+
+		total += entry.size
+
+		if (total > max) return undefined
+
+		const signature = path.length === 1 ? VBA_SIGNATURE_STREAMS.get(upperName(entry.name)) : undefined
+
+		if (signature === undefined) entries.push({ path, bytes: await cfb.read(entry) })
+		else if (!signatures.has(signature)) signatures.set(signature, await cfb.read(entry))
+	}
+
+	return { bytes: await cfbBytes(entries, storage.clsid === undefined ? {} : { rootClsid: storage.clsid }), signatures }
+}
+
 async function readCfb<T>(read: () => Promise<T>): Promise<T> {
 	try {
 		return await read()
@@ -325,7 +416,7 @@ async function readCfb<T>(read: () => Promise<T>): Promise<T> {
 }
 
 function storiesOf(fib: DocFib, total: number): DocStory[] {
-	const lengths = [fib.ccp.text, fib.ccp.ftn, fib.ccp.hdd, 0, fib.ccp.atn, fib.ccp.edn, fib.ccp.txbx, fib.ccp.hdrTxbx]
+	const lengths = [fib.ccp.text, fib.ccp.ftn, fib.ccp.hdd, fib.ccp.mcr, fib.ccp.atn, fib.ccp.edn, fib.ccp.txbx, fib.ccp.hdrTxbx]
 	const out: DocStory[] = []
 	let at = 0
 
@@ -349,27 +440,39 @@ function storyOf(stories: readonly DocStory[], cp: number): DocStoryKind {
 
 export function buildModel(fib: DocFib, word: Bytes, table: Bytes, huge: ReadonlyMap<number, Uint8Array> = new Map()): DocModel {
 	const [fcClx, lcbClx] = fib.fcLcb("clx")
-	const pieces = readPieces(table, fcClx, lcbClx, word.length)
+	const word6 = fib.word6
+	const pieces = word6 === undefined ? readPieces(table, fcClx, lcbClx, word.length) : readPieces6(table, fcClx, lcbClx, word, word6)
 	const { text, damagedPieces } = pieceText(word, pieces)
-	const context: Context = { fib, word, table, huge, pieces, text, issues: [], untyped: new Map() }
+	const context: Context = { fib, word, table, huge, pieces, text, issues: [], untyped: new Map(), headerBits: [] }
 
 	if (damagedPieces > 0)
 		context.issues.push({ code: "damagedText", message: `${damagedPieces} pieces point outside the WordDocument stream` })
 
 	const stories = storiesOf(fib, text.length)
 	const styles = optional(context, "STSH", { styles: [], fonts: { ascii: 0, eastAsia: 0, other: 0, bi: 0 } }, () =>
-		readStyles(table, ...fcLcb(context, "stshf"))
+		readStyles(table, ...fcLcb(context, "stshf"), word6?.codepage)
 	)
 	const resolver = new StyleResolver(styles)
-	const fonts = optional(context, "SttbfFfn", [], () => readFonts(table, ...fcLcb(context, "sttbfFfn")))
+	const fonts = optional(context, "SttbfFfn", [], () =>
+		word6 === undefined
+			? readFonts(table, ...fcLcb(context, "sttbfFfn"))
+			: readFonts6(table, ...fcLcb(context, "sttbfFfn"), word6.codepage)
+	)
 	const lists = optional(context, "PlfLst/PlfLfo", { lists: [], instances: [] } satisfies DocLists, () =>
 		readLists(table, fcLcb(context, "plfLst"), fcLcb(context, "plfLfo"))
 	)
-	const chpx = optional(context, "PlcBteChpx", emptyRuns(), () => readChpxRuns(word, table, ...fcLcb(context, "plcfBteChpx")))
-	const papx = optional(context, "PlcBtePapx", emptyRuns(), () => readPapxRuns(word, table, ...fcLcb(context, "plcfBtePapx")))
+	const chpx = optional(context, "PlcBteChpx", emptyRuns(word.data), () =>
+		readChpxRuns(word, table, ...fcLcb(context, "plcfBteChpx"), word6 && { pnFirst: word6.pnChpFirst, cpnBte: word6.cpnBteChp })
+	)
+	const papx = optional(context, "PlcBtePapx", emptyRuns(word.data), () =>
+		readPapxRuns(word, table, ...fcLcb(context, "plcfBtePapx"), word6 && { pnFirst: word6.pnPapFirst, cpnBte: word6.cpnBtePap })
+	)
 	const sections = optional(context, "PlcfSed", [], () => readSections(context, stories))
 	const sectionEnds = new Set(sections.map(section => section.end - 1))
-	const paragraphs = readParagraphs(context, papx, resolver, lists, sectionEnds, stories)
+	const read = readParagraphs(context, papx, resolver, lists, sectionEnds, stories)
+	// Word 6/95 autonumbering becomes lists.
+	const numbered = word6 === undefined ? undefined : word6Numbering(read, stories, sections, fonts, word6.codepage)
+	const paragraphs = numbered?.paragraphs ?? read
 	const runs = readRuns(context, chpx, resolver, paragraphs)
 	const blocks = new Map<DocStoryKind, readonly DocBlock[]>()
 
@@ -385,14 +488,15 @@ export function buildModel(fib: DocFib, word: Bytes, table: Bytes, huge: Readonl
 
 	return {
 		fib,
-		text,
+		// Word 6/95 text reads in each run's font's code page.
+		text: word6 === undefined ? text : decodeText6(word, pieces, runs, fonts, word6.codepage, text),
 		stories,
 		paragraphs,
 		runs,
 		blocks,
 		styles,
 		fonts,
-		lists,
+		lists: numbered?.lists ?? lists,
 		sections: sections.map((section, k) => ({ ...section, headers: headerSets[k] ?? NO_HEADERS })),
 		noteSeparators: hdd.separators,
 		footnotes: optional(context, "footnotes", [], () => readNotes(context, "plcffndRef", "plcffndTxt", stories[1], sections, false)),
@@ -400,9 +504,7 @@ export function buildModel(fib: DocFib, word: Bytes, table: Bytes, huge: Readonl
 		comments: optional(context, "comments", [], () => readComments(context, stories[4])),
 		fields: readFields(context, stories),
 		bookmarks: optional(context, "bookmarks", [], () => readBookmarks(context)),
-		revisionAuthors: optional(context, "SttbfRMark", [], () =>
-			readSttb(table, ...fcLcb(context, "sttbfRMark")).map(entry => entry.text)
-		),
+		revisionAuthors: optional(context, "SttbfRMark", [], () => readNames(context, "sttbfRMark").map(entry => entry.text)),
 		textBoxes: optional(context, "text boxes", [], () => readTextBoxes(context, stories)),
 		placeholders: readPlaceholders(context, runs, stories),
 		dop: optional(context, "Dop", new Uint8Array(0), () => table.slice(...fcLcb(context, "dop"), "Dop")),
@@ -412,8 +514,17 @@ export function buildModel(fib: DocFib, word: Bytes, table: Bytes, huge: Readonl
 	}
 }
 
-function emptyRuns(): FkpRuns {
-	return { fcStart: new Uint32Array(0), fcEnd: new Uint32Array(0), at: new Uint32Array(0), length: new Uint16Array(0), count: 0 }
+function emptyRuns(data: Uint8Array): FkpRuns {
+	return { data, fcStart: new Uint32Array(0), fcEnd: new Uint32Array(0), at: new Uint32Array(0), length: new Uint16Array(0), count: 0 }
+}
+
+// An STTB of names: 8-bit strings without an extended header in Word 6/95.
+function readNames(context: Context, name: FcName): SttbEntry[] {
+	const word6 = context.fib.word6
+
+	return word6 === undefined
+		? readSttb(context.table, ...fcLcb(context, name))
+		: readSttb6(context.table, ...fcLcb(context, name), word6.codepage)
 }
 
 // Walks pieces and the characters of `text` in CP order, tracking the current piece.
@@ -446,7 +557,7 @@ function readParagraphs(
 	sectionEnds: ReadonlySet<number>,
 	stories: readonly DocStory[]
 ): DocParagraph[] {
-	const { text, pieces, word, table } = context
+	const { text, pieces, table } = context
 	const cursor = new PieceCursor(pieces)
 	const out: DocParagraph[] = []
 	const numberers = new Map<DocStoryKind, ListNumberer>()
@@ -463,8 +574,8 @@ function readParagraphs(
 			const at = papx.at[run] ?? 0
 
 			if (length >= 2) {
-				istd = le16(word.data, at)
-				direct = word.data.subarray(at + 2, at + length)
+				istd = le16(papx.data, at)
+				direct = papx.data.subarray(at + 2, at + length)
 			}
 		}
 
@@ -566,7 +677,7 @@ function readParagraphs(
 
 			if (code === 0x0c && !(boundary || sectionEnds.has(cp))) continue
 
-			if (code === 0x07 && !boundary && !inTable(word, papx, run)) continue
+			if (code === 0x07 && !boundary && !inTable(papx, run)) continue
 		}
 
 		finish(cp + 1, code, run, piece)
@@ -577,16 +688,17 @@ function readParagraphs(
 	return out
 }
 
-function inTable(word: Bytes, papx: FkpRuns, run: number): boolean {
+function inTable(papx: FkpRuns, run: number): boolean {
 	if (run < 0) return false
 
 	const length = papx.length[run] ?? 0
 	const at = papx.at[run] ?? 0
+	const data = papx.data
 	let found = false
 
 	if (length >= 2) {
-		forEachPrl(word.data, at + 2, at + length, (sprm, operand) => {
-			if ((sprm === 0x2416 && (word.data[operand] ?? 0) !== 0) || (sprm === 0x6649 && le32(word.data, operand) !== 0)) found = true
+		forEachPrl(data, at + 2, at + length, (sprm, operand) => {
+			if ((sprm === 0x2416 && (data[operand] ?? 0) !== 0) || (sprm === 0x6649 && le32(data, operand) !== 0)) found = true
 		})
 	}
 
@@ -620,7 +732,7 @@ function charStyleOf(grpprl: Uint8Array | undefined, current: number | undefined
 }
 
 function readRuns(context: Context, chpx: FkpRuns, resolver: StyleResolver, paragraphs: readonly DocParagraph[]): DocRun[] {
-	const { pieces, word, table, text } = context
+	const { pieces, table, text } = context
 	const out: DocRun[] = []
 	const cache = new Map<string, DocChar>()
 	const untyped = noteUntyped(context)
@@ -635,7 +747,7 @@ function readRuns(context: Context, chpx: FkpRuns, resolver: StyleResolver, para
 			const stop = Math.min(end, owner?.end ?? end)
 			const paraIstd = owner?.props.istd ?? 0
 			const length = run >= 0 ? (chpx.length[run] ?? 0) : 0
-			const direct = length > 0 ? word.data.subarray(chpx.at[run] ?? 0, (chpx.at[run] ?? 0) + length) : undefined
+			const direct = length > 0 ? chpx.data.subarray(chpx.at[run] ?? 0, (chpx.at[run] ?? 0) + length) : undefined
 			const pieceDirect = piecePrm(table, pieces, piece)
 			const key = `${paraIstd}:${run >= 0 && length > 0 ? (chpx.at[run] ?? 0) : -1}:${pieces.prms[piece] ?? 0}`
 			let props = cache.get(key)
@@ -802,17 +914,27 @@ function readSections(context: Context, stories: readonly DocStory[]): Omit<DocS
 		const fcSepx = table.u32(plc.dataAt + 12 * k + 2)
 		const props = defaultSection()
 		let direct: Uint8Array | undefined
+		let headerBits = 0
 
 		if (fcSepx !== 0xffffffff && word.has(fcSepx, 2)) {
 			const cb = word.i16(fcSepx)
 
 			if (cb > 0 && word.has(fcSepx + 2, cb)) {
-				direct = word.data.subarray(fcSepx + 2, fcSepx + 2 + cb)
+				if (context.fib.word6 === undefined) {
+					direct = word.data.subarray(fcSepx + 2, fcSepx + 2 + cb)
+				} else {
+					direct = translateGrpprl(word.data, fcSepx + 2, fcSepx + 2 + cb)
+					headerBits = sectionHeaderBits(word.data, fcSepx + 2, fcSepx + 2 + cb)
+				}
+
 				applySection(props, direct, 0, direct.length, untyped)
 			}
 		}
 
-		if (end > start || out.length === 0) out.push({ start, end, props, direct })
+		if (end > start || out.length === 0) {
+			out.push({ start, end, props, direct })
+			context.headerBits.push(headerBits)
+		}
 	}
 
 	return out
@@ -851,6 +973,9 @@ function readHeaders(context: Context, story: DocStory): { separators: DocNoteSe
 
 		return end > start && end <= story.end ? { kind: "headers", start, end } : undefined
 	}
+
+	if (context.fib.word6 !== undefined) return headers6(context, at)
+
 	const sets: DocHeaderSet[] = []
 
 	for (let base = 6; base < count; base += 6) {
@@ -872,6 +997,34 @@ function readHeaders(context: Context, story: DocStory): { separators: DocNoteSe
 			endnoteSeparator: at(3),
 			endnoteContinuationSeparator: at(4),
 			endnoteContinuationNotice: at(5)
+		},
+		sets
+	}
+}
+
+// Word 6/95 Plcfhdd holds only the stories present: the separators whose bits Dop.grpfIhdt sets, then per section
+// those its sprmSGprfIhdt sets, each group in the order of the bits (low bit first).
+function headers6(context: Context, at: (k: number) => DocStory | undefined): { separators: DocNoteSeparators; sets: DocHeaderSet[] } {
+	const [fcDop, lcbDop] = fcLcb(context, "dop")
+	const dopBits = lcbDop >= 2 && context.table.has(fcDop, 2) ? context.table.u8(fcDop + 1) : 0
+	let next = 0
+	const take = (bits: number): (DocStory | undefined)[] =>
+		Array.from({ length: 6 }, (_, bit) => ((bits & (1 << bit)) !== 0 ? at(next++) : undefined))
+	const [ftnSep, ftnContSep, ftnContNotice, ednSep, ednContSep, ednContNotice] = take(dopBits)
+	const sets = context.headerBits.map(bits => {
+		const [evenHeader, oddHeader, evenFooter, oddFooter, firstHeader, firstFooter] = take(bits)
+
+		return { evenHeader, oddHeader, evenFooter, oddFooter, firstHeader, firstFooter }
+	})
+
+	return {
+		separators: {
+			footnoteSeparator: ftnSep,
+			footnoteContinuationSeparator: ftnContSep,
+			footnoteContinuationNotice: ftnContNotice,
+			endnoteSeparator: ednSep,
+			endnoteContinuationSeparator: ednContSep,
+			endnoteContinuationNotice: ednContNotice
 		},
 		sets
 	}
@@ -966,6 +1119,8 @@ function readNotes(
 }
 
 function readComments(context: Context, story: DocStory | undefined): DocComment[] {
+	if (context.fib.word6 !== undefined) return readComments6(context, story, context.fib.word6.codepage)
+
 	const { table } = context
 	const refs = readPlc(table, ...fcLcb(context, "plcfandRef"), 30)
 	const texts = readPlc(table, ...fcLcb(context, "plcfandTxt"), 0)
@@ -1023,6 +1178,35 @@ function readComments(context: Context, story: DocStory | undefined): DocComment
 			date: k < dated ? dttm(table.u32(fcExtra + 18 * k)) : undefined,
 			rangeStart: range?.[0],
 			rangeEnd: range?.[1]
+		})
+	}
+
+	return out
+}
+
+// Word 6/95: 20-byte ATRDs with 8-bit initials, authors as 8-bit strings; no comment ranges or dates.
+function readComments6(context: Context, story: DocStory | undefined, codepage: number): DocComment[] {
+	const { table } = context
+	const refs = readPlc(table, ...fcLcb(context, "plcfandRef"), ATRD6_SIZE)
+	const texts = readPlc(table, ...fcLcb(context, "plcfandTxt"), 0)
+
+	if (refs === undefined || texts === undefined || story === undefined) return []
+
+	const owners = readOwners6(table, ...fcLcb(context, "grpXstAtnOwners"), codepage)
+	const out: DocComment[] = []
+
+	for (let k = 0; k < refs.count && k + 1 < texts.cps.length; k++) {
+		const at = refs.dataAt + ATRD6_SIZE * k
+		const start = story.start + (texts.cps[k] ?? 0)
+
+		out.push({
+			reference: refs.cps[k] ?? 0,
+			text: { kind: "comments", start, end: Math.max(start, Math.min(story.end, story.start + (texts.cps[k + 1] ?? 0))) },
+			author: owners[table.i16(at + 10)] ?? "",
+			initials: atrd6Initials(table, at, codepage),
+			date: undefined,
+			rangeStart: undefined,
+			rangeEnd: undefined
 		})
 	}
 
@@ -1104,7 +1288,7 @@ function readFields(context: Context, stories: readonly DocStory[]): DocField[] 
 
 function readBookmarks(context: Context): DocBookmark[] {
 	const { table } = context
-	const names = readSttb(table, ...fcLcb(context, "sttbfBkmk"))
+	const names = readNames(context, "sttbfBkmk")
 	const starts = readPlc(table, ...fcLcb(context, "plcfBkf"), 4)
 	const ends = readPlc(table, ...fcLcb(context, "plcfBkl"), 0)
 

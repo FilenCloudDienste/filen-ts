@@ -142,6 +142,10 @@ export interface InlinePicture {
 const MM_SHAPE = 0x64
 const MM_SHAPEFILE = 0x66
 const PICF_HEADER = 0x44
+const PICF6_HEADER = 0x3a
+// The METAFILEPICT mapping modes ([MS-WMF] 2.1.1.16 MapMode).
+const MM_TEXT = 1
+const MM_ANISOTROPIC = 8
 
 // PICF (§2.9.192) at `offset` in the Data stream: header, then for MM_SHAPE / MM_SHAPEFILE an OfficeArt inline
 // shape and its BLIPs, else (older files) the metafile itself.
@@ -152,16 +156,22 @@ export function inlinePicture(file: DocFile, offset: number, art?: ArtContent): 
 
 	const lcb = le32(data, offset)
 	const cbHeader = le16(data, offset + 4)
+	// Word 6/95 PICFs have 2-byte Brcs and no cProps: the same fields up to the crop, a shorter header, and the
+	// metafile right after it.
+	const word6 = file.model.fib.word6 !== undefined
+	const header = word6 ? PICF6_HEADER : PICF_HEADER
 
-	if (cbHeader !== PICF_HEADER || lcb < PICF_HEADER || offset + lcb > data.length) return undefined
+	if (cbHeader !== header || lcb < header || offset + lcb > data.length) return undefined
 
 	const mm = le16(data, offset + 6)
+
+	if (word6 && (mm < MM_TEXT || mm > MM_ANISOTROPIC)) return undefined
 	const goalX = les16(data, offset + 28)
 	const goalY = les16(data, offset + 30)
 	const scaleX = le16(data, offset + 32)
 	const scaleY = le16(data, offset + 34)
 	const end = offset + lcb
-	let at = offset + PICF_HEADER
+	let at = offset + header
 	let blip: PendingBlip | undefined
 	let source = `data:${String(offset)}`
 	let shape: ArtShape | undefined

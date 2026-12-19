@@ -2,6 +2,7 @@ import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetId } from "../../sheet/protoc
 import { defineSheetFeature, type SheetHandled } from "../../sheet/registry"
 import type { XlsxSheetView } from "../model/types"
 import type { XlsxDocument } from "./document"
+import { requestedSplit, type SplitRequest } from "../../sheet/split"
 import { setSheetView } from "./structure-view"
 
 // Frozen panes (ECMA-376 Part 1 §18.3.1.66 pane, state "frozen"): the rows above and the columns left of the
@@ -62,6 +63,7 @@ export function freezePanes(
 	const viewLeft = cols > 0 ? firstCol : before.leftCol
 
 	if (
+		(frozen === null || before.split === undefined) &&
 		viewTop === before.topRow &&
 		viewLeft === before.leftCol &&
 		(frozen === null
@@ -74,7 +76,81 @@ export function freezePanes(
 	)
 		return null
 
-	const view: XlsxSheetView = { ...before, frozen, topRow: viewTop, leftCol: viewLeft }
+	// Frozen panes replace a split window, as in Excel and Calc.
+	const next: XlsxSheetView = { ...before, frozen, topRow: viewTop, leftCol: viewLeft }
+	const view = frozen === null ? next : withoutSplit(next)
+	const apply = (): (() => void) => setSheetView(document.workbook, model, view)
+	let restore = apply()
+
+	changes.layout(sheet)
+
+	return {
+		bytes: 256,
+		undo: sink => {
+			restore()
+			sink.layout(sheet)
+		},
+		redo: sink => {
+			restore = apply()
+			sink.layout(sheet)
+		}
+	}
+}
+
+function withoutSplit(view: XlsxSheetView): XlsxSheetView {
+	if (view.split === undefined) return view
+
+	const { split: _split, ...rest } = view
+
+	return rest
+}
+
+// A split window (§18.3.1.66 pane, state "split"): panes that scroll on their own, divided `x` and `y` pixels (at
+// 100 %) from the cells' top left. The top-left pane starts at the view's first cell, the bottom-right at the pane's
+// topLeftCell. A split replaces frozen panes, as in Excel and Calc.
+
+// "view.split" is declared with the text sessions' own handler (core/sheet/text.ts).
+
+export function splitPanes(
+	document: XlsxDocument,
+	sheet: SheetId,
+	request: SplitRequest,
+	changes: { layout(sheet: SheetId): void }
+): SheetHandled {
+	const model = document.model(sheet)
+
+	if (model === null || document.entry(sheet)?.kind !== "worksheet") return { refused: { reason: "unsupported", detail: "sheet" } }
+
+	const before = model.view
+	const split = requestedSplit(request, before.topRow, before.leftCol)
+
+	if (split === "refused") return { refused: { reason: "tooLarge" } }
+
+	let view: XlsxSheetView
+
+	if (split === null) {
+		if (before.split === undefined) return null
+
+		view = withoutSplit(before)
+	} else {
+		const next = { x: split.x, y: split.y, topLeftRow: split.topRow, topLeftCol: split.leftCol }
+		const current = before.split
+
+		if (
+			before.frozen === null &&
+			before.topRow === split.firstRow &&
+			before.leftCol === split.firstCol &&
+			current !== undefined &&
+			current.x === next.x &&
+			current.y === next.y &&
+			current.topLeftRow === next.topLeftRow &&
+			current.topLeftCol === next.topLeftCol
+		)
+			return null
+
+		view = { ...before, frozen: null, split: next, topRow: split.firstRow, leftCol: split.firstCol }
+	}
+
 	const apply = (): (() => void) => setSheetView(document.workbook, model, view)
 	let restore = apply()
 
@@ -99,6 +175,10 @@ export const freezeFeature = defineSheetFeature<XlsxDocument>({
 		"view.freeze": {
 			info: { write: true },
 			run: (context, command) => freezePanes(context.doc, command.sheet, command, context.changes)
+		},
+		"view.split": {
+			info: { write: true },
+			run: (context, command) => splitPanes(context.doc, command.sheet, command, context.changes)
 		}
 	}
 })

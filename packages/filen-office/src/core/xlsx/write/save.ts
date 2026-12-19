@@ -26,7 +26,7 @@ import { verifyXlsxParts } from "../verify/verify"
 import { XlsxWriteError, type XlsxSaveFailure, type XlsxSaveRefusal } from "./failure"
 import { utf8Part, type Pieces } from "./markup"
 import { editRelationships, freeRelationshipId, relationshipIds } from "./parts"
-import { SHEET_CONTENT_TYPES, namespacesOf, relationshipType } from "./namespaces"
+import { SHEET_CONTENT_TYPES, SIGNATURE, SIGNATURE_CERTIFICATE, SIGNATURE_ORIGIN, namespacesOf, relationshipType } from "./namespaces"
 import { SHARED_STRINGS_CONTENT_TYPE, writeSharedStrings, type WrittenSharedStrings } from "./sharedStrings"
 import { writeSheet, type WrittenSheet } from "./sheet"
 import { STYLES_CONTENT_TYPE, formatZeroImplied, stylesExtent, stylesGrow, writeStyles, type StylesExtent } from "./styles"
@@ -293,6 +293,16 @@ export async function writeXlsx(input: XlsxSaveInput, slicing?: Slicing): Promis
 		put(plan, opc, workbook.workbookPart, writtenWorkbook.bytes, undefined, source)
 	}
 
+	// Package signatures cover the parts as read: a save that changes any no longer verifies, so they go (as Excel
+	// drops them on an edit). A save that changes nothing (every edit undone) keeps them.
+	const changing =
+		plan.replace.length > 0 ||
+		plan.add.length > 0 ||
+		plan.remove.size > 0 ||
+		[...relationshipChanges.values()].some(edit => edit.added.length > 0 || edit.removed.size > 0)
+
+	if (changing) await dropSignatures(opc, plan.remove, () => relationshipEdit("").removed)
+
 	// The relationships of removed parts go with them, a part added since open and removed again too (a copied sheet
 	// deleted, whose relationships the change log alone holds).
 	for (const name of plan.remove) {
@@ -358,6 +368,44 @@ export async function writeXlsx(input: XlsxSaveInput, slicing?: Slicing): Promis
 		add: plan.add,
 		remove: [...plan.remove].filter(name => !written.has(partKey(name))),
 		calcChain
+	}
+}
+
+// Removes the package's signature origin (its relationship from the package), the signature parts it names and their
+// certificates. Their own relationship parts go with them (writeXlsx); their content type overrides too.
+async function dropSignatures(opc: OpcPackage, remove: Set<string>, packageRemoved: () => Set<string>): Promise<void> {
+	const targets = async (part: string, type: string): Promise<string[]> => {
+		let relationships
+
+		try {
+			relationships = await opc.relationships(part)
+		} catch (error) {
+			if (error instanceof OpcError || error instanceof XmlError || error instanceof ZipError) return []
+
+			throw error
+		}
+
+		return relationships
+			.byType(type)
+			.flatMap(relationship =>
+				relationship.external || relationship.partName === undefined || !opc.has(relationship.partName)
+					? []
+					: [relationship.partName]
+			)
+	}
+
+	for (const origin of (await opc.relationships("")).byType(SIGNATURE_ORIGIN)) {
+		packageRemoved().add(origin.id)
+
+		if (origin.external || origin.partName === undefined || !opc.has(origin.partName)) continue
+
+		remove.add(origin.partName)
+
+		for (const signature of await targets(origin.partName, SIGNATURE)) {
+			remove.add(signature)
+
+			for (const certificate of await targets(signature, SIGNATURE_CERTIFICATE)) remove.add(certificate)
+		}
 	}
 }
 

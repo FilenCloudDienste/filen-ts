@@ -2,7 +2,7 @@ import { BytePieces, memorySink, writeZip, type ZipPlanItem } from "../opc/index
 import { encodeUtf8, escapeAttribute, escapeText } from "../xml/index"
 import { encodeXstring } from "../xlsx/edit/document"
 import { newVml } from "../xlsx/comments/vml"
-import { cellRef } from "../xlsx/write/text"
+import { cellRef, formatNumber } from "../xlsx/write/text"
 import type { BiffRichString } from "./biff"
 import { biffError } from "./formula"
 import { CellKind, rangeText, XLS_PROTECTION_LOCKS, type XlsProtection, type XlsProtectionLock, type XlsSheet } from "./sheet"
@@ -253,6 +253,13 @@ function viewMarkup(sheet: XlsSheet): string {
 		pane =
 			`<pane${frozen.cols > 0 ? ` xSplit="${String(frozen.cols)}"` : ""}${frozen.rows > 0 ? ` ySplit="${String(frozen.rows)}"` : ""} ` +
 			`topLeftCell="${cellRef(Math.max(frozen.topRow, frozen.rows), Math.max(frozen.leftCol, frozen.cols))}" activePane="${active}" state="frozen"/>`
+	} else if (view.split !== null) {
+		const { x, y } = view.split
+		const active = y > 0 && x > 0 ? "bottomRight" : y > 0 ? "bottomLeft" : "topRight"
+
+		pane =
+			`<pane${x > 0 ? ` xSplit="${formatNumber(x)}"` : ""}${y > 0 ? ` ySplit="${formatNumber(y)}"` : ""} ` +
+			`topLeftCell="${cellRef(view.split.topRow, view.split.leftCol)}" activePane="${active}" state="split"/>`
 	}
 
 	return `<sheetViews><sheetView workbookViewId="0"${attributes}${pane === "" ? "/>" : `>${pane}</sheetView>`}</sheetViews>`

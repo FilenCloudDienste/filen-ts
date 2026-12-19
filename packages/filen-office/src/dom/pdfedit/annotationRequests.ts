@@ -1,4 +1,5 @@
 import type { PdfAttachmentInfo } from "../../core/pdfedit/annotations"
+import { writeXfdf, type XfdfAnnotation } from "../../core/pdfedit/xfdf"
 import {
 	listAnnotationAttachments,
 	listAnnotations,
@@ -7,16 +8,17 @@ import {
 	PdfAnnotationError,
 	readAttachment,
 	readCommentThreads,
+	readXfdfPage,
 	withPageScope
 } from "./annotations/index"
 import { PdfEngineRefusal, type PdfEngineContext } from "./context"
 import type { PdfRequestHandler } from "./requests"
 
 // The annotation tools' reads (any role; nothing changes the document): a page's annotations for the select tool and
-// the popover, a page's links for the link tool, the comment threads for the Comments panel, and the attachments,
-// handed out only as bytes to download.
+// the popover, a page's links for the link tool, the comment threads for the Comments panel, the attachments,
+// handed out only as bytes to download, and the comments as an XFDF file.
 
-type AnnotationOp = "annotations" | "links" | "comments" | "attachments" | "attachment"
+type AnnotationOp = "annotations" | "links" | "comments" | "attachments" | "attachment" | "exportXfdf"
 
 type Handlers = { readonly [K in AnnotationOp]: PdfRequestHandler<K> }
 
@@ -79,5 +81,17 @@ export const ANNOTATION_REQUESTS: Handlers = {
 		}
 
 		return bytes === null ? { value: null } : { value: bytes, transfer: [bytes.buffer] }
+	},
+	exportXfdf: (context, { href }) => {
+		const { document } = context.open()
+		const entries: XfdfAnnotation[] = []
+
+		if (href !== null && typeof href !== "string") throw new PdfEngineRefusal("badRequest", "href")
+
+		// Page by page, each closed before the next.
+		for (let page = 0; page < document.countPages(); page++)
+			entries.push(...withPageScope(document, () => readXfdfPage(document, page)))
+
+		return { value: writeXfdf(entries, href) }
 	}
 }

@@ -19,6 +19,7 @@ import { installTableLookups, installWildcardMatch, LookupFunctions } from "./lo
 import { MathFunctions } from "./math"
 import { MatrixFunctions } from "./matrix"
 import { MiscFunctions } from "./misc"
+import { OpenDocumentFunctions } from "./openDocument"
 import { PivotDataFunctions } from "./pivotData"
 import { installNamedReferenceArguments, installSheetPositions, ReferenceFunctions } from "./reference"
 import { SpillFunctions } from "./spill"
@@ -60,7 +61,8 @@ const PLUGINS: readonly FunctionPluginDefinition[] = [
 	PivotDataFunctions,
 	ExternalFunctions,
 	RegexFunctions,
-	MathFunctions
+	MathFunctions,
+	OpenDocumentFunctions
 ]
 
 let registered = false

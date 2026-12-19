@@ -2,15 +2,21 @@ import { useId, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { useVirtualList } from "@/lib/virtualList"
 import { XIcon } from "lucide-react"
-import type { RedactionFinding, RedactionPreset, RedactionQuery } from "@filen/office/core/pdfedit/redactVerify"
+import {
+	REDACTION_PRESETS,
+	type RedactionFinding,
+	type RedactionPreset,
+	type RedactionQuery
+} from "@filen/office/core/pdfedit/redactVerify"
 import { Button } from "@/components/ui/button"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { addTerm, canSearch, DEFAULT_FIND_FORM, findQuery, togglePreset, type FindRedactForm } from "@/features/pdf/redact/redaction.logic"
 
-// Find & redact: literal words or phrases (never patterns) with case and whole-word options, and ready-made searches
-// for email addresses and phone numbers. The results arrive from the engine as a review list, all selected; the
+// Find & redact: literal words or phrases and custom patterns ("#" digit, "@" letter, "?" letter or digit), with case
+// and whole-word options, and ready-made searches for email addresses, phone numbers, card numbers, IBANs, US Social
+// Security numbers and dates. The results arrive from the engine as a review list, all selected; the
 // selected ones are marked for redaction (nothing is removed until the marks are applied). A search may find hundreds
 // of thousands (a one-letter term, a preset over a long document): the list is a window over fixed-height rows, and
 // the selection is kept as the few unselected ids.
@@ -26,13 +32,24 @@ export interface FindRedactPanelProps {
 	onClose: () => void
 }
 
-const PRESETS: readonly {
-	readonly preset: RedactionPreset
-	readonly label: "previewPdfFindRedactEmails" | "previewPdfFindRedactPhones"
-}[] = [
-	{ preset: "emails", label: "previewPdfFindRedactEmails" },
-	{ preset: "phoneNumbers", label: "previewPdfFindRedactPhones" }
-]
+const PRESET_LABELS: Readonly<
+	Record<
+		RedactionPreset,
+		| "previewPdfFindRedactEmails"
+		| "previewPdfFindRedactPhones"
+		| "previewPdfFindRedactCards"
+		| "previewPdfFindRedactIbans"
+		| "previewPdfFindRedactSsns"
+		| "previewPdfFindRedactDates"
+	>
+> = {
+	emails: "previewPdfFindRedactEmails",
+	phoneNumbers: "previewPdfFindRedactPhones",
+	creditCards: "previewPdfFindRedactCards",
+	ibans: "previewPdfFindRedactIbans",
+	ssns: "previewPdfFindRedactSsns",
+	dates: "previewPdfFindRedactDates"
+}
 
 // A result row: its text and its page, one line each (py-1, a 20px and a 16px line).
 const ROW_HEIGHT = 44
@@ -43,6 +60,7 @@ export function FindRedactPanel({ findings, searching, failed, onSearch, onMark,
 	const id = useId()
 	const [form, setForm] = useState<FindRedactForm>(DEFAULT_FIND_FORM)
 	const [typed, setTyped] = useState("")
+	const [typedPattern, setTypedPattern] = useState("")
 	// Ids of unselected findings: a new search starts with every result selected.
 	const [unselected, setUnselected] = useState<ReadonlySet<string>>(new Set())
 	const [shown, setShown] = useState<readonly RedactionFinding[] | null>(null)
@@ -55,20 +73,14 @@ export function FindRedactPanel({ findings, searching, failed, onSearch, onMark,
 	const results = findings ?? []
 	// Every unselected id is one of the results (the set starts empty with each search).
 	const chosenCount = results.length - unselected.size
-	const withTyped = addTerm(form.terms, typed)
-	const ready = canSearch({ ...form, terms: withTyped }) && !searching
-
-	const add = (): void => {
-		setForm({ ...form, terms: addTerm(form.terms, typed) })
-		setTyped("")
-	}
+	const withTyped: FindRedactForm = { ...form, terms: addTerm(form.terms, typed), patterns: addTerm(form.patterns, typedPattern) }
+	const ready = canSearch(withTyped) && !searching
 
 	const search = (): void => {
-		const next = { ...form, terms: withTyped }
-
-		setForm(next)
+		setForm(withTyped)
 		setTyped("")
-		onSearch(findQuery(next), next)
+		setTypedPattern("")
+		onSearch(findQuery(withTyped), withTyped)
 	}
 
 	const toggle = (finding: RedactionFinding, on: boolean): void => {
@@ -99,58 +111,45 @@ export function FindRedactPanel({ findings, searching, failed, onSearch, onMark,
 					<XIcon aria-hidden />
 				</TooltipIconButton>
 			</header>
-			<form
-				className="flex flex-col gap-2"
-				onSubmit={event => {
-					event.preventDefault()
-
-					if (typed.trim().length > 0) add()
-					else if (ready) search()
+			<ItemsField
+				id={`${id}-term`}
+				label={t("previewPdfFindRedactTermLabel")}
+				placeholder={t("previewPdfFindRedactTermPlaceholder")}
+				typed={typed}
+				items={form.terms}
+				removeLabel={term => t("previewPdfFindRedactRemoveTerm", { term })}
+				onTyped={setTyped}
+				onAdd={() => {
+					setForm({ ...form, terms: addTerm(form.terms, typed) })
+					setTyped("")
 				}}
-			>
-				<Label htmlFor={`${id}-term`}>{t("previewPdfFindRedactTermLabel")}</Label>
-				<div className="flex gap-2">
-					<Input
-						id={`${id}-term`}
-						value={typed}
-						placeholder={t("previewPdfFindRedactTermPlaceholder")}
-						autoComplete="off"
-						spellCheck={false}
-						className="leading-5"
-						onChange={event => {
-							setTyped(event.target.value)
-						}}
-					/>
-					<Button
-						type="submit"
-						variant="outline"
-						disabled={typed.trim().length === 0}
-					>
-						{t("previewPdfFindRedactAddTerm")}
-					</Button>
-				</div>
-				{form.terms.length > 0 ? (
-					<ul className="flex flex-wrap gap-1">
-						{form.terms.map(term => (
-							<li
-								key={term}
-								className="flex items-center gap-1 rounded-2xl bg-secondary py-0.5 pr-0.5 pl-2.5 text-xs"
-							>
-								<span className="max-w-48 truncate">{term}</span>
-								<TooltipIconButton
-									size="icon-xs"
-									label={t("previewPdfFindRedactRemoveTerm", { term })}
-									onClick={() => {
-										setForm({ ...form, terms: form.terms.filter(item => item !== term) })
-									}}
-								>
-									<XIcon aria-hidden />
-								</TooltipIconButton>
-							</li>
-						))}
-					</ul>
-				) : null}
-			</form>
+				onRemove={term => {
+					setForm({ ...form, terms: form.terms.filter(item => item !== term) })
+				}}
+				onSubmitEmpty={() => {
+					if (ready) search()
+				}}
+			/>
+			<ItemsField
+				id={`${id}-pattern`}
+				label={t("previewPdfFindRedactPatternLabel")}
+				placeholder={t("previewPdfFindRedactPatternPlaceholder")}
+				hint={t("previewPdfFindRedactPatternHint")}
+				typed={typedPattern}
+				items={form.patterns}
+				removeLabel={pattern => t("previewPdfFindRedactRemovePattern", { pattern })}
+				onTyped={setTypedPattern}
+				onAdd={() => {
+					setForm({ ...form, patterns: addTerm(form.patterns, typedPattern) })
+					setTypedPattern("")
+				}}
+				onRemove={pattern => {
+					setForm({ ...form, patterns: form.patterns.filter(item => item !== pattern) })
+				}}
+				onSubmitEmpty={() => {
+					if (ready) search()
+				}}
+			/>
 			<div className="flex flex-col gap-1.5">
 				<Option
 					id={`${id}-case`}
@@ -171,12 +170,12 @@ export function FindRedactPanel({ findings, searching, failed, onSearch, onMark,
 			</div>
 			<fieldset className="flex flex-col gap-1.5">
 				<legend className="mb-1 text-sm font-medium">{t("previewPdfFindRedactPresets")}</legend>
-				{PRESETS.map(({ preset, label }) => (
+				{REDACTION_PRESETS.map(preset => (
 					<Option
 						key={preset}
 						id={`${id}-${preset}`}
 						checked={form.presets.includes(preset)}
-						label={t(label)}
+						label={t(PRESET_LABELS[preset])}
 						onChange={on => {
 							setForm({ ...form, presets: togglePreset(form.presets, preset, on) })
 						}}
@@ -229,6 +228,100 @@ export function FindRedactPanel({ findings, searching, failed, onSearch, onMark,
 				</div>
 			)}
 		</section>
+	)
+}
+
+// An input adding words (or patterns) to a list shown as removable chips. Enter adds the typed text, or runs
+// `onSubmitEmpty` when nothing is typed.
+function ItemsField({
+	id,
+	label,
+	placeholder,
+	hint,
+	typed,
+	items,
+	removeLabel,
+	onTyped,
+	onAdd,
+	onRemove,
+	onSubmitEmpty
+}: {
+	id: string
+	label: string
+	placeholder: string
+	hint?: string
+	typed: string
+	items: readonly string[]
+	removeLabel: (item: string) => string
+	onTyped: (value: string) => void
+	onAdd: () => void
+	onRemove: (item: string) => void
+	onSubmitEmpty: () => void
+}) {
+	const { t } = useTranslation("preview")
+
+	return (
+		<form
+			className="flex flex-col gap-2"
+			onSubmit={event => {
+				event.preventDefault()
+
+				if (typed.trim().length > 0) onAdd()
+				else onSubmitEmpty()
+			}}
+		>
+			<Label htmlFor={id}>{label}</Label>
+			<div className="flex gap-2">
+				<Input
+					id={id}
+					value={typed}
+					placeholder={placeholder}
+					autoComplete="off"
+					spellCheck={false}
+					aria-describedby={hint === undefined ? undefined : `${id}-hint`}
+					className="leading-5"
+					onChange={event => {
+						onTyped(event.target.value)
+					}}
+				/>
+				<Button
+					type="submit"
+					variant="outline"
+					disabled={typed.trim().length === 0}
+				>
+					{t("previewPdfFindRedactAddTerm")}
+				</Button>
+			</div>
+			{hint === undefined ? null : (
+				<p
+					id={`${id}-hint`}
+					className="text-xs text-muted-foreground"
+				>
+					{hint}
+				</p>
+			)}
+			{items.length > 0 ? (
+				<ul className="flex flex-wrap gap-1">
+					{items.map(item => (
+						<li
+							key={item}
+							className="flex items-center gap-1 rounded-2xl bg-secondary py-0.5 pr-0.5 pl-2.5 text-xs"
+						>
+							<span className="max-w-48 truncate">{item}</span>
+							<TooltipIconButton
+								size="icon-xs"
+								label={removeLabel(item)}
+								onClick={() => {
+									onRemove(item)
+								}}
+							>
+								<XIcon aria-hidden />
+							</TooltipIconButton>
+						</li>
+					))}
+				</ul>
+			) : null}
+		</form>
 	)
 }
 

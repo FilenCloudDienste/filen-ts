@@ -119,7 +119,9 @@ type Message =
 	| { readonly text: string }
 
 type Exported =
-	| { readonly kind: "file"; readonly blob: Blob; readonly warnings: readonly Message[] }
+	// `extension` is set when the copy's own differs from the target's (a .pptx copy that keeps a VBA project is a
+	// .pptm: PowerPoint opens a package only under the extension its main content type names).
+	| { readonly kind: "file"; readonly blob: Blob; readonly warnings: readonly Message[]; readonly extension?: string }
 	| { readonly kind: "failed"; readonly error: Message }
 	// The user let the password prompt go: nothing to report.
 	| { readonly kind: "skipped" }
@@ -746,6 +748,7 @@ const CONVERTED_TYPES: Readonly<Record<Exclude<DownloadAsTarget, "pdf">, string>
 	pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 	odp: "application/vnd.oasis.opendocument.presentation"
 }
+const MACRO_PRESENTATION_TYPE = "application/vnd.ms-powerpoint.presentation.macroEnabled.12"
 
 function convertFailed(key: DriveKey): Exported {
 	return { kind: "failed", error: { key: `drive:${key}`, values: {} } }
@@ -1223,11 +1226,15 @@ async function presentationConverted(converting: Promise<FreshPackage>, target: 
 	}
 
 	const lines = conversionLossLines(fresh.report, (key, count) => i18n.t(`preview:${key}`, { count }))
+	const { extension } = fresh.report
 
 	return {
 		kind: "file",
-		blob: new Blob([...fresh.chunks] as Uint8Array<ArrayBuffer>[], { type: CONVERTED_TYPES[target] }),
-		warnings: lines.length === 0 ? [] : [{ text: i18n.t("preview:previewPptxConvertDifferently", { list: lines.join("; ") }) }]
+		blob: new Blob([...fresh.chunks] as Uint8Array<ArrayBuffer>[], {
+			type: extension === "pptm" ? MACRO_PRESENTATION_TYPE : CONVERTED_TYPES[target]
+		}),
+		warnings: lines.length === 0 ? [] : [{ text: i18n.t("preview:previewPptxConvertDifferently", { list: lines.join("; ") }) }],
+		...(extension === undefined ? {} : { extension })
 	}
 }
 
@@ -1407,7 +1414,7 @@ async function* exportFiles(
 	target: DownloadAsTarget,
 	context: DownloadAsContext,
 	run: Exports
-): AsyncGenerator<{ name: string; blob: Blob }> {
+): AsyncGenerator<{ name: string; blob: Blob; extension: string | undefined }> {
 	for (const [index, item] of items.entries()) {
 		if (run.signal.aborted) {
 			return
@@ -1445,7 +1452,7 @@ async function* exportFiles(
 		switch (exported.kind) {
 			case "file":
 				run.outcomes.push({ name, failed: null, warnings: exported.warnings })
-				yield { name, blob: exported.blob }
+				yield { name, blob: exported.blob, extension: exported.extension }
 				break
 			case "failed":
 				run.outcomes.push({ name, failed: exported.error, warnings: [] })
@@ -1493,7 +1500,7 @@ export async function startDownloadAs(items: readonly DriveItem[], target: Downl
 
 	if (delivery === null) {
 		for await (const file of exportFiles(items, target, context, run)) {
-			downloadBlob(`${fileStem(file.name)}.${extension}`, file.blob)
+			downloadBlob(`${fileStem(file.name)}.${file.extension ?? extension}`, file.blob)
 		}
 
 		toast.dismiss(run.id)
@@ -1537,10 +1544,10 @@ export async function startDownloadAs(items: readonly DriveItem[], target: Downl
 			await zip.fail(new Error("nothing to save"))
 		} else {
 			async function* files(): AsyncGenerator<ZipFile> {
-				let next: IteratorResult<{ name: string; blob: Blob }> = first
+				let next: IteratorResult<{ name: string; blob: Blob; extension: string | undefined }> = first
 
 				while (next.done !== true) {
-					yield { name: await name(next.value.name), blob: next.value.blob, modified: new Date() }
+					yield { name: await name(next.value.name, next.value.extension), blob: next.value.blob, modified: new Date() }
 					// Nothing is read while the archive's download starts (ZipDelivery.ready).
 					await zip.ready()
 					next = await pdfs.next()

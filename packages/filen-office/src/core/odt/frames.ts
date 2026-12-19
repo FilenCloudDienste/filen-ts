@@ -7,10 +7,13 @@ import { color } from "./props"
 import { decompose, transformMatrix } from "../odf/transform"
 import { MAX_IMAGE_BYTES, sniffImage } from "../docx/objects/images"
 import { emu, esc } from "./wml"
+import { fillOf as odfFill } from "../odp/read/fills"
+import { fillXml } from "../presentation/render/markup"
 
 // Frames and shapes (Part 3 §10) as DrawingML in w:drawing: images as pictures, text boxes and shapes as
 // WordprocessingML shapes (wps:wsp) with their text in w:txbxContent, custom geometry evaluated to custGeom.
-// Charts, formulas and other embedded objects show their replacement image, or a placeholder box.
+// A formula object anchored as a character is its equation (Office Math); charts, other formulas and other
+// embedded objects show their replacement image, or a placeholder box.
 
 // With optimal wrapping (style:wrap="dynamic"), LibreOffice flows text beside a frame only into a gap at least
 // this wide (2 cm; measured over UNO: 1.99 cm stays empty, 2.01 cm takes text). Parallel wrapping fills any gap.
@@ -181,6 +184,8 @@ export class Frames {
 	readonly kinds = new Map<string, ImageKind>()
 	// Raster pictures' own sizes (pictureSize), by stream.
 	readonly sizes = new Map<string, PictureSize>()
+	// Formula objects' equations (an m:oMath), by object directory, read before the blocks naming them (see translate.ts).
+	readonly formulas = new Map<string, string>()
 	readonly media: MediaReference[] = []
 	private readonly mediaParts = new Map<string, string>()
 	// While an as-char group is translated: its members' placements and graphics, for one group drawing.
@@ -500,6 +505,7 @@ export class Frames {
 		let textBox = -1
 		let image: string | undefined
 		let object: string | undefined
+		let formula: string | undefined
 		let unsupported = false
 
 		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
@@ -519,8 +525,23 @@ export class Frames {
 				object === undefined
 			) {
 				object = href === undefined ? name : objectKind(translator, href, name)
+
+				const path = name === "draw:object" && href !== undefined ? packagePath(href) : undefined
+
+				if (path !== undefined) formula = this.formulas.get(path.endsWith("/") ? path.slice(0, -1) : path)
 			}
 		}
+
+		// An equation in the line, as LibreOffice sets a formula anchored as a character; in a group, a text box or
+		// anchored elsewhere a formula keeps its frame.
+		if (
+			formula !== undefined &&
+			textBox < 0 &&
+			context === "paragraph" &&
+			this.members === undefined &&
+			attributes.get("text:anchor-type") === "as-char"
+		)
+			return formula
 
 		if (object !== undefined) {
 			// An object whose replacement picture is drawn keeps its look; only an undrawn one is lost.
@@ -552,7 +573,11 @@ export class Frames {
 	// The word/-relative media part a package picture is linked as, one per source; undefined when it is not a
 	// picture the translation carries (unknown, or not in the package).
 	mediaPart(href: string): string | undefined {
-		const source = packagePath(href)
+		return this.knownPart(packagePath(href))
+	}
+
+	// The media part of a decoded package path, when it is a picture the translation carries.
+	private knownPart(source: string | undefined): string | undefined {
 		const kind = source === undefined ? undefined : this.kinds.get(source)
 
 		return source === undefined || kind === undefined || kind === "unknown" ? undefined : this.partOf(source)
@@ -623,7 +648,7 @@ export class Frames {
 				? '<a:solidFill><a:srgbClr val="F2F2F2"/></a:solidFill>'
 				: look === "text"
 					? "<a:noFill/>"
-					: this.fill(properties, frame)
+					: this.fill(placement.graphic, frame)
 		const line =
 			look === "placeholder"
 				? '<a:ln w="6350"><a:solidFill><a:srgbClr val="A6A6A6"/></a:solidFill></a:ln>'
@@ -668,24 +693,70 @@ export class Frames {
 		return vertical === "middle" ? "ctr" : vertical === "bottom" ? "b" : "t"
 	}
 
-	// A frame's fill: its background colour (fo:background-color, or draw:fill with draw:fill-color).
-	private fill(properties: ReadonlyMap<string, string>, frame: boolean): string {
+	// A frame's fill: its background colour (fo:background-color), or draw:fill: a colour, or a gradient, hatch or
+	// bitmap (Part 3 §16.40–§16.42) as a:gradFill, a:pattFill or a:blipFill.
+	private fill(graphic: OdfProperties, frame: boolean): string {
+		const properties = graphic.attributes
 		const fillKind = properties.get("draw:fill")
 		const background = color(properties.get("fo:background-color"))
 		const fillColor = color(properties.get("draw:fill-color"))
-		const opacity = properties.get("draw:opacity")
-		const alpha = opacity === undefined ? "" : `<a:alpha val="${Math.round(Number(opacity.replace("%", "")) * 1000)}"/>`
+		// draw:opacity (§20.164) as a:alpha (1/1,000 %); a malformed value is opaque.
+		const opacity = parsePercent(properties.get("draw:opacity"))
+		const alpha =
+			opacity === undefined || !Number.isFinite(opacity) || opacity >= 100
+				? ""
+				: `<a:alpha val="${Math.round(Math.max(0, opacity) * 1000)}"/>`
+		const solid = `<a:solidFill><a:srgbClr val="${fillColor ?? background ?? "729FCF"}"${alpha === "" ? "/>" : `>${alpha}</a:srgbClr>`}</a:solidFill>`
 
 		if (fillKind === "none") return "<a:noFill/>"
-		if (fillKind === "solid" || (fillKind === undefined && !frame))
-			return `<a:solidFill><a:srgbClr val="${fillColor ?? background ?? "729FCF"}">${alpha}</a:srgbClr></a:solidFill>`
+		if (fillKind === "solid" || (fillKind === undefined && !frame)) return solid
 		if (fillKind === "gradient" || fillKind === "hatch" || fillKind === "bitmap") {
+			const drawn = this.resourceFill(graphic)
+
+			if (drawn !== undefined) return drawn
+
 			this.translator.lossy("shapeApproximated")
 
-			return `<a:solidFill><a:srgbClr val="${fillColor ?? background ?? "729FCF"}"/></a:solidFill>`
+			return solid
 		}
 
 		return background === undefined ? "<a:noFill/>" : `<a:solidFill><a:srgbClr val="${background}"/></a:solidFill>`
+	}
+
+	// A gradient, hatch or bitmap fill from the drawing resource it names; undefined when the resource is missing or
+	// its picture is not one the translation carries. Forms DrawingML draws only nearly (hatches, ellipsoid and square
+	// gradients, transparency gradients, an untiled bitmap) are flagged.
+	private resourceFill(graphic: OdfProperties): string | undefined {
+		const properties = graphic.attributes
+		const fill = odfFill(graphic, this.translator.sheet.drawResources, part => this.sizes.get(part.slice(1)))
+
+		if (fill === undefined || fill === "none") return undefined
+
+		let picture: string | undefined
+
+		if (fill.kind === "picture") {
+			const part = this.knownPart(fill.part?.slice(1))
+
+			if (part === undefined) return undefined
+
+			picture = this.translator.relationship("image", part, false)
+		}
+
+		const kind = properties.get("draw:fill")
+		const gradients = this.translator.sheet.drawResources.get("draw:gradient")
+		const style =
+			kind === "gradient" ? gradients?.get(properties.get("draw:fill-gradient-name") ?? "")?.attributes.get("draw:style") : undefined
+
+		if (
+			kind === "hatch" ||
+			(kind === "bitmap" && (properties.get("style:repeat") ?? "repeat") === "no-repeat") ||
+			style === "ellipsoid" ||
+			style === "square" ||
+			(properties.get("draw:opacity-name") ?? "") !== ""
+		)
+			this.translator.lossy("shapeApproximated")
+
+		return fillXml(fill, () => picture)
 	}
 
 	// A drawing shape's outline (draw:stroke, svg:stroke-*).

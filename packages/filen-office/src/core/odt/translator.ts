@@ -1085,6 +1085,9 @@ export class Translator implements PropsSink {
 		)
 		let head = props.head
 
+		// text:line-number: the count restarts at the paragraph, which no paragraph property holds.
+		if (this.pages.lineNumbers !== "" && Number(style.resolvedParagraph.get("text:line-number") ?? "0") > 0) this.lossy("lineNumbering")
+
 		if (pageBreak)
 			head = `${head.replace(/<w:pageBreakBefore[^>]*\/>/, "")}`.replace(/(<w:widowControl[^>]*\/>)?$/, "<w:pageBreakBefore/>$1")
 

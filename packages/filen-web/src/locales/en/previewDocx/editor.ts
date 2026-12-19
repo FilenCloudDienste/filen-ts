@@ -477,6 +477,10 @@ export const previewDocxEditor = {
 	previewDocxWordCountClose: "Close",
 	/** Docx editor — Review tab ribbon group: spelling and word count (Word's "Proofing") */
 	previewDocxRibbonProofing: "Proofing",
+	/** Docx editor — Review tab ribbon group holding Read Aloud (Word's "Speech") */
+	previewDocxRibbonSpeech: "Speech",
+	/** Docx editor — Review tab toggle: reads the selection, or from the cursor on, out loud with the device's voice (Word's "Read Aloud") */
+	previewDocxReadAloud: "Read Aloud",
 
 	// ── Keyboard shortcuts list (Settings → Keyboard, Word group) ───────────
 	/** Shortcuts list, Word — key that gives the paragraphs Word's Normal style */

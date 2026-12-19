@@ -133,6 +133,7 @@ const TABLE: readonly (readonly [Press | null, Press | null, SheetShortcut])[] =
 	[{ key: "k", ctrl: true }, { key: "k", meta: true }, "hyperlink"],
 	[{ key: "F2", shift: true }, { key: "F2", shift: true }, "note"],
 	[{ key: "m", ctrl: true, alt: true }, { key: "m", meta: true, alt: true }, "newComment"],
+	[{ key: "F7" }, { key: "F7" }, "spelling"],
 	[{ key: "F1", alt: true }, { key: "F1", alt: true }, "insertChart"],
 	[{ key: "F11", shift: true }, { key: "F11", shift: true }, "newSheet"],
 	[{ key: "5", ctrl: true, alt: true }, { key: "∞", code: "Digit5", ctrl: true, alt: true }, "selectObject"],

@@ -17,6 +17,9 @@ const SIGNED = new Map([
 	["_XLFN.CEILING.MATH", "CEILING"],
 	["_XLFN.FLOOR.MATH", "FLOOR"]
 ])
+// Excel functions LibreOffice reads and writes under their bare name (Part 4 §6.18.6 B as BINOM.DIST.RANGE), not in
+// the COM.MICROSOFT namespace functions.generated.ts gives: LibreOffice reads that spelling as no function.
+const BARE_NAMES: ReadonlySet<string> = new Set(["BINOM.DIST.RANGE"])
 
 function isSpace(c: string): boolean {
 	return c === " " || c === "\n" || c === "\r" || c === "\t"
@@ -381,7 +384,7 @@ class Writer {
 		let name: string
 
 		if (this.options.native && SIGNED.has(upper)) name = SIGNED.get(upper) ?? bare
-		else name = OPENFORMULA_NAMES.get(bare) ?? bare
+		else name = BARE_NAMES.has(bare) ? bare : (OPENFORMULA_NAMES.get(bare) ?? bare)
 
 		const written: string[] = []
 

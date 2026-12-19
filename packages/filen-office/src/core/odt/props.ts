@@ -596,6 +596,11 @@ export function paragraphProperties(
 	}
 
 	let tail = ""
+	// text:number-lines: whether line numbering counts the paragraph's lines.
+	const numberLines = own.get("text:number-lines")
+
+	if (numberLines !== undefined) tail += onOff("suppressLineNumbers", numberLines === "false")
+
 	if (
 		SIDES.some(side => own.has(`fo:border-${side}`) || own.has(`fo:padding-${side}`)) ||
 		own.has("style:shadow") ||

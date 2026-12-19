@@ -13,7 +13,7 @@ export type PptLossKind =
 	| "transition"
 	// A comment (PP10 Comment10).
 	| "comment"
-	// A VBA project, which a .pptx cannot hold.
+	// A VBA project whose storage could not be read or is damaged, so the copy does not keep it.
 	| "macros"
 	// A digital signature (the _signatures or _xmlsignatures storage), which a new file cannot keep.
 	| "signature"

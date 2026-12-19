@@ -52,6 +52,9 @@ export interface NormalSlide {
 
 type PartOf = (ref: SlideRef) => string | undefined
 
+// The keys of a slide jump (Action { kind: "slide" }).
+const SLIDE_ACTION_KEYS: ReadonlySet<string> = new Set(["kind", "slide", "zoom", "color"])
+
 // A deep copy without source refs and with slide references as their parts (an Action { kind: "slide" }).
 function clean(value: unknown, partOf: PartOf): unknown {
 	if (value === null || typeof value !== "object") return value
@@ -61,10 +64,13 @@ function clean(value: unknown, partOf: PartOf): unknown {
 
 	const record = value as Record<string, unknown>
 
-	if (record["kind"] === "slide" && typeof record["slide"] === "number" && Object.keys(record).length === 2) {
+	if (record["kind"] === "slide" && typeof record["slide"] === "number" && Object.keys(record).every(key => SLIDE_ACTION_KEYS.has(key))) {
 		const part = partOf(record["slide"] as SlideRef)
+		const { kind: _kind, slide: _slide, ...rest } = record
 
-		return part === undefined ? { kind: "internal", jump: "next" } : { kind: "slide", part: partKey(part) }
+		return part === undefined
+			? { kind: "internal", jump: "next", ...(rest["color"] === undefined ? {} : { color: rest["color"] }) }
+			: { ...(clean(rest, partOf) as Record<string, unknown>), kind: "slide", part: partKey(part) }
 	}
 
 	const out: Record<string, unknown> = {}

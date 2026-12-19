@@ -114,16 +114,38 @@ const EXTENSIONS: ReadonlyMap<string, string> = new Map([
 	["image/x-emf", ".emf"],
 	["image/x-wmf", ".wmf"],
 	["image/webp", ".webp"],
+	// Media: every type an inserted medium is served as (a concrete declared type, else its sniffed container's), so
+	// readers that pick a player by extension find one.
 	["video/mp4", ".mp4"],
 	["video/quicktime", ".mov"],
 	["video/webm", ".webm"],
+	["video/x-matroska", ".mkv"],
+	["video/ogg", ".ogv"],
+	["video/mpeg", ".mpg"],
+	["video/mp2t", ".ts"],
+	["video/3gpp", ".3gp"],
 	["video/x-ms-wmv", ".wmv"],
+	["video/x-ms-asf", ".asf"],
 	["video/x-msvideo", ".avi"],
 	["audio/mpeg", ".mp3"],
+	["audio/mp3", ".mp3"],
 	["audio/mp4", ".m4a"],
+	["audio/x-m4a", ".m4a"],
+	["audio/aac", ".aac"],
 	["audio/x-wav", ".wav"],
 	["audio/wav", ".wav"],
-	["audio/ogg", ".ogg"]
+	["audio/ogg", ".ogg"],
+	["audio/webm", ".webm"],
+	["audio/x-matroska", ".mka"],
+	["audio/x-ms-wma", ".wma"],
+	["audio/aiff", ".aiff"],
+	["audio/x-aiff", ".aiff"],
+	["audio/flac", ".flac"],
+	["audio/x-flac", ".flac"],
+	["audio/midi", ".mid"],
+	["audio/amr", ".amr"],
+	["audio/basic", ".au"],
+	["audio/x-caf", ".caf"]
 ])
 
 // A part name's extension (with its dot) for a content type, or undefined for one without a known extension.

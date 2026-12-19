@@ -125,6 +125,9 @@ export interface Deck {
 	show: ShowSettings
 	// The slide view's grid as the file has it (pptx viewProps); absent: DEFAULT_SLIDE_GRID.
 	grid?: SlideGrid
+	// The slide view's drawing guides and whether they are shown (pptx viewProps); absent: none, hidden.
+	guides?: readonly SlideGuide[]
+	showGuides?: boolean
 	defaultTextStyle: ListStyle
 	embeddedFonts: EmbeddedFontRef[]
 	protection: { modifyVerifier?: ModifyVerifier; encrypted?: EncryptionInfoSummary }
@@ -678,7 +681,7 @@ export interface TableCellProps {
 export interface MediaRef {
 	kind: "audio" | "video"
 	part?: string
-	// A linked target, never fetched (§1.11.2).
+	// A linked target, never fetched.
 	external?: string
 	contentType: string
 	size?: number
@@ -687,13 +690,22 @@ export interface MediaRef {
 	timing?: MediaTiming
 }
 
+// A PowerPoint Zoom (slide, section or summary zoom, MS-PPTX pslz/psez/psuz) the shape's slide jump came from: read
+// from the mc:Choice whose Fallback the shape is. `section`: the p14:section id it shows (its slides, as the deck lists
+// them when clicked); absent, the jump's slide alone. `returnAfter`: the show comes back to the zoom's slide after them
+// (zmPr@returnToParent); else it goes on from there.
+export interface SlideZoom {
+	readonly section?: string
+	readonly returnAfter: boolean
+}
+
 // `color: "tx"`: a run hyperlink drawn in the run's own text colour, not the theme's hlink (ahyp:hlinkClr val="tx",
 // [MS-ODRAWXML] 2.35.3.1); absent: the theme's hlink.
 export type Action = ActionTarget & { readonly color?: "tx" }
 
 type ActionTarget =
 	| { readonly kind: "internal"; readonly jump: "next" | "previous" | "first" | "last" | "end" | "lastViewed" }
-	| { readonly kind: "slide"; readonly slide: SlideRef }
+	| { readonly kind: "slide"; readonly slide: SlideRef; readonly zoom?: SlideZoom }
 	| { readonly kind: "customShow"; readonly id: number; readonly returnAfter: boolean }
 	// ppaction://media: play the shape's own media (never a linked one).
 	| { readonly kind: "media" }
@@ -722,6 +734,8 @@ export interface ShowSettings {
 		| { readonly kind: "range"; readonly start: number; readonly end: number }
 		| { readonly kind: "customShow"; readonly id: number }
 	penColor?: ColorModel
+	// The laser pointer's colour (MS-PPTX p14:laserClr in p:showPr's extLst).
+	laserColor?: ColorModel
 	// Kiosk restart after inactivity (ms).
 	restartMs?: number
 }
@@ -736,6 +750,26 @@ export interface SlideGrid {
 
 // PowerPoint's grid when the file sets none: 1/12 in, objects snapping to it.
 export const DEFAULT_SLIDE_GRID: SlideGrid = { cx: 76_200, cy: 76_200, snap: true }
+
+// A drawing guide (ECMA-376 Part 1 §19.2.2.4 p:guide): a vertical line at x = `at` (axis "x") or a horizontal one at
+// y = `at`, EMU from the slide's top-left corner.
+export interface SlideGuide {
+	readonly axis: "x" | "y"
+	readonly at: number
+}
+
+// The slide view's drawing aids a deck keeps (p:viewPr): the grid, the drawing guides and whether they are shown.
+export interface SlideViewAids {
+	readonly grid: SlideGrid
+	readonly guides: readonly SlideGuide[]
+	readonly showGuides: boolean
+}
+
+const NO_GUIDES: readonly SlideGuide[] = []
+
+export function slideViewAids(deck: Pick<Deck, "grid" | "guides" | "showGuides">): SlideViewAids {
+	return { grid: deck.grid ?? DEFAULT_SLIDE_GRID, guides: deck.guides ?? NO_GUIDES, showGuides: deck.showGuides ?? false }
+}
 
 export interface EmbeddedFontRef {
 	readonly typeface: string

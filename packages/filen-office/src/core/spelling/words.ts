@@ -1,4 +1,4 @@
-import { WORD_KANA, WORD_LOWER, WORD_NUMBER, WORD_UPPER } from "../text/index"
+import { WORD_KANA, WORD_LOWER, WORD_NUMBER, WORD_UPPER } from "../text/wordBreak"
 import type { SpellingChecker, SpellingKind } from "./checker"
 
 // Spelling word rules: which words are looked up, how a lookup is answered, repeated words, and the timers and

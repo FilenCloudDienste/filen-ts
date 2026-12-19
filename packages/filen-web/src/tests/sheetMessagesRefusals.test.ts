@@ -19,6 +19,9 @@ describe("sheet refusal toasts", () => {
 
 	it("asks for a copy made here when Paste Special needs one the clipboard no longer holds", () => {
 		expect(refusalKey({ reason: "unsupported", detail: "pasteSpecialCopy" }, "xlsx")).toBe("previewSheetPasteSpecialNeedsCopy")
+		expect(refusalKey({ reason: "unsupported", detail: "cellStyleName" }, "xlsx")).toBe("previewSheetCellStyleNameRefused")
+		expect(refusalKey({ reason: "unsupported", detail: "cellStyleNormal" }, "xlsx")).toBe("previewSheetCellStyleNormalFixed")
+		expect(refusalKey({ reason: "unsupported", detail: "cellStyle" }, "xlsx")).toBe("previewSheetCellStyleUnknown")
 		expect(refusalKey({ reason: "unsupported" }, "xlsx")).toBe("previewSheetUnsupported")
 		expect(preview).toHaveProperty("previewSheetPasteSpecialNeedsCopy")
 	})

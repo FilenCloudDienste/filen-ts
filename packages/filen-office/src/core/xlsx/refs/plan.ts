@@ -1060,7 +1060,7 @@ function planNames(
 		if (edit.kind === "axis" && own === null && hasUnqualifiedArea(name.formula))
 			refuse("structureLocked", `definedNames: ${name.name}`)
 
-		const formula = formulas.shift(name.formula, own)
+		const formula = formulas.shiftName(name.formula, own)
 
 		if (edit.kind === "renameName" && name.sheet === edit.scope && name.name.toUpperCase() === edit.from.toUpperCase()) {
 			changed = true

@@ -4,6 +4,7 @@ import {
 	createInkStore,
 	INK_HIGHLIGHTER_COLOR,
 	INK_HIGHLIGHTER_WIDTH,
+	INK_LASER_COLOR,
 	INK_PEN_COLOR,
 	INK_PEN_WIDTH,
 	type InkChange
@@ -61,6 +62,8 @@ describe("ink store", () => {
 
 		ink.setDefaultPen("0070C0")
 		expect(ink.getSnapshot().color).toBe("0070C0")
+		expect(ink.getSnapshot().laser).toBe(INK_LASER_COLOR)
+		ink.setLaserColor("00B050")
 		ink.setTool("pen")
 		ink.begin(one, 1, 2)
 		ink.end()
@@ -70,7 +73,8 @@ describe("ink store", () => {
 		ink.setTool("pen")
 		ink.setColor("00B050")
 		ink.reset()
-		expect(ink.getSnapshot()).toEqual({ tool: "none", color: "0070C0", inked: false })
+		// The laser keeps the show's colour.
+		expect(ink.getSnapshot()).toEqual({ tool: "none", color: "0070C0", laser: "00B050", inked: false })
 		ink.setTool("highlighter")
 		ink.setTool("pen")
 		expect(ink.getSnapshot().color).toBe("0070C0")
@@ -124,7 +128,7 @@ describe("ink store", () => {
 		expect(ops[0]?.strokes[0]?.points.buffer).not.toBe(ink.strokes(one)[0]?.points.buffer)
 		ink.reset()
 		expect(ink.ops("Ink")).toEqual([])
-		expect(ink.getSnapshot()).toEqual({ tool: "none", color: INK_PEN_COLOR, inked: false })
+		expect(ink.getSnapshot()).toEqual({ tool: "none", color: INK_PEN_COLOR, laser: INK_LASER_COLOR, inked: false })
 	})
 
 	it("appends a pointer event's points in well under 2 ms", () => {

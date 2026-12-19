@@ -62,7 +62,7 @@ import type { CallContext, EngineSession, ShowCapability } from "../engine"
 import type { BitmapLike, LayerPlan, ShowLayer } from "../protocol"
 import { packAtlas } from "../../../core/anim/morph"
 import { MAX_CANVAS_SIDE, presentationRealm, type RasterCanvas } from "../services"
-import { decodeSlidePictures, paintSlideCanvas } from "../thumbs"
+import { clipText, decodeSlidePictures, paintSlideCanvas } from "../thumbs"
 import { sessionPictures } from "./thumbs"
 import { readPart, renderSlideFor, viewParts } from "./view"
 
@@ -1187,7 +1187,8 @@ function paintLayer(
 				ctx,
 				text,
 				multiply([scale, 0, 0, scale, -origin.x * scale, -origin.y * scale], piece.layer.textMatrix ?? piece.layer.matrix),
-				piece.clips
+				piece.clips,
+				piece.layer.textClip
 			)
 
 			continue
@@ -1208,13 +1209,22 @@ function paintLayer(
 		for (const [top, bottom] of piece.bands) ctx.rect(-BAND_REACH, top, 2 * BAND_REACH, bottom - top)
 
 		ctx.clip()
+
+		if (piece.layer.textClip !== undefined) clipText(ctx, piece.layer.textClip, m)
+
 		paintTextPageCanvas(ctx, text, m)
 		ctx.restore()
 	}
 }
 
 // A run: each of its lines painted alone (a page of that one line, its decorations only), clipped to the run's extent.
-function paintRun(ctx: Parameters<typeof paintSlideCanvas>[0], text: TextPage, m: readonly number[], clips: readonly RunClip[]): void {
+function paintRun(
+	ctx: Parameters<typeof paintSlideCanvas>[0],
+	text: TextPage,
+	m: readonly number[],
+	clips: readonly RunClip[],
+	textClip: SlideLayer["textClip"]
+): void {
 	const data = text.page
 
 	for (const [line, x0, x1] of clips) {
@@ -1240,6 +1250,9 @@ function paintRun(ctx: Parameters<typeof paintSlideCanvas>[0], text: TextPage, m
 		// Glyphs reach past their line box (accents, descenders): a line's height above and below.
 		ctx.rect(x0, top - height, x1 - x0, 3 * height)
 		ctx.clip()
+
+		if (textClip !== undefined) clipText(ctx, textClip, m)
+
 		paintTextPageCanvas(ctx, page, m)
 		ctx.restore()
 	}

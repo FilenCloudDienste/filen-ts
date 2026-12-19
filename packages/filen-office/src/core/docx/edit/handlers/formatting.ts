@@ -1,5 +1,6 @@
-import type { Mark, MarkType, Node } from "prosemirror-model"
-import type { EditorState, Transaction } from "prosemirror-state"
+import type { Mark, MarkType, Node, NodeRange } from "prosemirror-model"
+import { closeHistory } from "prosemirror-history"
+import { TextSelection, type EditorState, type Transaction } from "prosemirror-state"
 import {
 	tabKind,
 	writtenTabAlignment,
@@ -14,6 +15,8 @@ import {
 } from "../../props/index"
 import { DEFAULT_FONT, type ParagraphFormat } from "../../styles/index"
 import {
+	DOCX_FONT_EXCLUSIVE,
+	DOCX_FONT_FLAGS,
 	DOCX_FONT_SIZES,
 	DOCX_THEME_BODY_FONT,
 	DOCX_THEME_HEADINGS_FONT,
@@ -21,8 +24,10 @@ import {
 	MAX_TAB_STOPS,
 	DOCX_PARAGRAPH_BORDER_SIDES,
 	PARAGRAPH_FLOW_FLAGS,
+	type DocxFontFlag,
 	type DocxHighlightColor,
 	type DocxTextColor,
+	type DocxUnderlineStyle,
 	type FormattingCommand
 } from "../commands/formatting"
 import { MAX_TWIPS } from "../commands/base"
@@ -45,9 +50,17 @@ import {
 	type ParagraphAt,
 	type RunValues
 } from "../formats"
-import type { DocumentCommandContext, DocumentCommandHandler, FeatureHandlers, StoryCommandContext, StoryCommandHandler } from "../registry"
+import type {
+	DocumentCommandContext,
+	DocumentCommandHandler,
+	FeatureHandlers,
+	StoryCommandContext,
+	StoryCommandHandler,
+	StoryCommandResult
+} from "../registry"
 import { FORMATTING_MARKS, NO_SOURCE, docxSchema, type ColorAttrs, type IndentAttrs } from "../schema"
-import { PARAGRAPH_ATTRS } from "../../review/track"
+import { holdsMove, ownMovedCopy, resolveChanges, storyReviewIndex } from "../../review/accept"
+import { BLOCK_MOVE_META, PARAGRAPH_ATTRS, blockMoveRecordable, revisionStamp } from "../../review/track"
 import type { DocxEditorSession } from "../session"
 
 // Fonts, sizes, colours, character spacing, paragraph spacing and indents, Clear All Formatting and the format
@@ -165,13 +178,31 @@ function runCommand(context: StoryCommandContext, plan: (ats: readonly RunAt[]) 
 
 // ---- character formatting ------------------------------------------------------------------------------
 
-type BooleanValue = "strike" | "doubleStrike" | "caps" | "smallCaps"
+type BooleanValue = "strike" | "doubleStrike" | "caps" | "smallCaps" | "vanish" | "outline" | "shadow" | "emboss" | "imprint"
 
 const BOOLEAN_TYPES: Readonly<Record<BooleanValue, MarkType>> = {
 	strike: marks.strike,
 	doubleStrike: marks.double_strike,
 	caps: marks.caps,
-	smallCaps: marks.small_caps
+	smallCaps: marks.small_caps,
+	vanish: marks.vanish,
+	outline: marks.outline,
+	shadow: marks.shadow,
+	emboss: marks.emboss,
+	imprint: marks.imprint
+}
+
+// The run value each font.set flag sets.
+const FLAG_VALUES: Readonly<Record<DocxFontFlag, BooleanValue>> = {
+	strike: "strike",
+	doubleStrike: "doubleStrike",
+	smallCaps: "smallCaps",
+	caps: "caps",
+	hidden: "vanish",
+	outline: "outline",
+	shadow: "shadow",
+	emboss: "emboss",
+	imprint: "imprint"
 }
 
 // A direct boolean property set to `value`, or none where the styles give it.
@@ -184,9 +215,144 @@ function booleanChange(name: BooleanValue, value: boolean): MarkChange {
 
 // Turns `name` on, or off when all of the content has it; `exclusive` goes off with it (Word allows one of
 // strikethrough and double strikethrough, of all caps and small caps).
-function toggleValue(name: BooleanValue, exclusive: BooleanValue): (ats: readonly RunAt[]) => readonly MarkChange[] {
+function toggleValue(name: BooleanValue, exclusive?: BooleanValue): (ats: readonly RunAt[]) => readonly MarkChange[] {
 	return ats =>
-		ats.every(at => at.values[name]) ? [booleanChange(name, false)] : [booleanChange(name, true), booleanChange(exclusive, false)]
+		ats.every(at => at.values[name])
+			? [booleanChange(name, false)]
+			: exclusive === undefined
+				? [booleanChange(name, true)]
+				: [booleanChange(name, true), booleanChange(exclusive, false)]
+}
+
+type NumberValue = "scale" | "spacing" | "kern" | "position"
+
+const NUMBER_TYPES: Readonly<Record<NumberValue, MarkType>> = {
+	scale: marks.scale,
+	spacing: marks.spacing,
+	kern: marks.kern,
+	position: marks.position
+}
+
+// A direct numeric property set to `value`, or none where the styles give it.
+function numberChange(name: NumberValue, value: number): MarkChange {
+	const type = NUMBER_TYPES[name]
+	const mark = type.create({ value })
+
+	return { type, next: at => (at.style[name] === value ? undefined : mark) }
+}
+
+// The colour attributes of a text colour as Word writes them: a theme colour with the colour it computes to.
+function textColorAttrs(context: DocxEditContext, color: DocxTextColor): ColorAttrs {
+	switch (color.kind) {
+		case "auto":
+			return { value: "auto", themeColor: null, themeTint: null, themeShade: null }
+		case "rgb":
+			return { value: color.value, themeColor: null, themeTint: null, themeShade: null }
+		case "theme":
+			return {
+				value:
+					context.resolver.color({
+						themeColor: color.theme,
+						...(color.tint !== undefined ? { themeTint: color.tint } : {}),
+						...(color.shade !== undefined ? { themeShade: color.shade } : {})
+					}) ?? "auto",
+				themeColor: color.theme,
+				themeTint: color.tint ?? null,
+				themeShade: color.shade ?? null
+			}
+	}
+}
+
+const NO_COLOR: ColorAttrs = { value: null, themeColor: null, themeTint: null, themeShade: null }
+const AUTO_COLOR: ColorAttrs = { ...NO_COLOR, value: "auto" }
+
+// An underline style and colour: `style` (undefined: the content's own) with `color` (undefined: the own mark's;
+// automatic: none written, or "auto" over a style's colour). No underline drops the colour.
+function underlineChange(context: DocxEditContext, style: DocxUnderlineStyle | undefined, color: DocxTextColor | undefined): MarkChange {
+	const given = color === undefined ? undefined : color.kind === "auto" ? NO_COLOR : textColorAttrs(context, color)
+	// One mark for each distinct result (a few in any selection).
+	const made = new Map<string, Mark>()
+
+	return {
+		type: marks.underline,
+		next: at => {
+			const own = marks.underline.isInSet(at.marks)
+			const value = style ?? underlineOf(at)
+			const attrs: ColorAttrs =
+				value === "none"
+					? NO_COLOR
+					: given === NO_COLOR && at.styleRun.underline?.color !== undefined
+						? // Automatic over a style's coloured underline is written, or the style's colour would show.
+							AUTO_COLOR
+						: (given ??
+							(own === undefined
+								? NO_COLOR
+								: {
+										value: own.attrs["value"] as string | null,
+										themeColor: own.attrs["themeColor"] as string | null,
+										themeTint: own.attrs["themeTint"] as number | null,
+										themeShade: own.attrs["themeShade"] as number | null
+									}))
+			const colored = attrs.value !== null || attrs.themeColor !== null
+
+			if (!at.cell && (at.styleRun.underline?.style ?? "none") === value && !colored) return undefined
+
+			const key = `${value}|${String(attrs.value)}|${String(attrs.themeColor)}|${String(attrs.themeTint)}|${String(attrs.themeShade)}`
+			let mark = made.get(key)
+
+			if (mark === undefined) {
+				mark = marks.underline.create({ style: value, ...attrs })
+				made.set(key, mark)
+			}
+
+			return own?.eq(mark) === true ? own : mark
+		}
+	}
+}
+
+// Word's Font dialog: the changes of every property given, an exclusive flag turned on turning its partners off
+// (where the command does not set them itself).
+function fontSet(context: DocxEditContext, command: Cmd<"font.set">): readonly MarkChange[] {
+	const changes = new Map<MarkType, MarkChange>()
+
+	for (const flag of DOCX_FONT_FLAGS) {
+		const value = command[flag]
+
+		if (value === undefined) continue
+
+		const change = booleanChange(FLAG_VALUES[flag], value)
+
+		changes.set(change.type, change)
+
+		if (!value) continue
+
+		for (const other of DOCX_FONT_EXCLUSIVE[flag]) {
+			if (command[other] !== undefined) continue
+
+			const off = booleanChange(FLAG_VALUES[other], false)
+
+			changes.set(off.type, off)
+		}
+	}
+
+	for (const name of ["scale", "spacing", "kern", "position"] as const) {
+		const value = command[name]
+
+		if (value !== undefined) changes.set(NUMBER_TYPES[name], numberChange(name, value))
+	}
+
+	const vertAlign = command.vertAlign
+
+	if (vertAlign !== undefined) {
+		const mark = marks.vert_align.create({ value: vertAlign })
+
+		changes.set(marks.vert_align, { type: marks.vert_align, next: at => (at.style.vertAlign === vertAlign ? undefined : mark) })
+	}
+
+	if (command.underline !== undefined || command.underlineColor !== undefined)
+		changes.set(marks.underline, underlineChange(context, command.underline, command.underlineColor))
+
+	return [...changes.values()]
 }
 
 function vertAlign(target: "superscript" | "subscript"): (ats: readonly RunAt[]) => readonly MarkChange[] {
@@ -411,35 +577,7 @@ export function steppedSize(size: number, up: boolean): number {
 }
 
 function colorChange(context: DocxEditContext, color: DocxTextColor): MarkChange {
-	let attrs: ColorAttrs
-
-	switch (color.kind) {
-		case "auto":
-			attrs = { value: "auto", themeColor: null, themeTint: null, themeShade: null }
-
-			break
-		case "rgb":
-			attrs = { value: color.value, themeColor: null, themeTint: null, themeShade: null }
-
-			break
-		case "theme":
-			// Word writes the colour it computed next to the theme reference.
-			attrs = {
-				value:
-					context.resolver.color({
-						themeColor: color.theme,
-						...(color.tint !== undefined ? { themeTint: color.tint } : {}),
-						...(color.shade !== undefined ? { themeShade: color.shade } : {})
-					}) ?? "auto",
-				themeColor: color.theme,
-				themeTint: color.tint ?? null,
-				themeShade: color.shade ?? null
-			}
-
-			break
-	}
-
-	const mark = marks.color.create(attrs)
+	const mark = marks.color.create(textColorAttrs(context, color))
 
 	return { type: marks.color, next: at => (!at.cell && sameColor(styleColor(context, at), color) ? undefined : mark) }
 }
@@ -474,12 +612,6 @@ function highlightChange(name: DocxHighlightColor): MarkChange {
 	const mark = marks.highlight.create({ value: name })
 
 	return { type: marks.highlight, next: at => (at.style.highlight === name ? undefined : mark) }
-}
-
-function spacingChange(twips: number): MarkChange {
-	const mark = marks.spacing.create({ value: twips })
-
-	return { type: marks.spacing, next: at => (at.style.spacing === twips ? undefined : mark) }
 }
 
 type LanguageSlot = "latin" | "eastAsia" | "bidi"
@@ -687,6 +819,229 @@ function indent(context: StoryCommandContext, command: Cmd<"paragraph.indent">):
 			return out
 		},
 		fields
+	)
+}
+
+// The blocks of their container the selection is in, and the block paragraph.move swaps them with: undefined where
+// there is none (the first or last block), or where it would move a section break, an undeletable locked block, or
+// leave a container that ended with a paragraph ending with something else (a cell ends with one).
+function moveTarget(state: EditorState, direction: 1 | -1): { readonly range: NodeRange; readonly neighbour: Node } | undefined {
+	const { $from, $to } = state.selection
+	const range = $from.blockRange($to)
+
+	if (range === null || !MOVE_CONTAINERS.has(range.parent.type)) return undefined
+
+	const parent = range.parent
+	const index = direction < 0 ? range.startIndex - 1 : range.endIndex
+
+	if (index < 0 || index >= parent.childCount) return undefined
+
+	const neighbour = parent.child(index)
+
+	if (neighbour.type === nodes.locked_block && neighbour.attrs["deletable"] === false) return undefined
+
+	// The last block after the move: the range's when moving down past the last, the neighbour's when moving up from the end.
+	const last = parent.lastChild
+	const lastAfter =
+		direction > 0 && index === parent.childCount - 1
+			? parent.child(range.endIndex - 1)
+			: direction < 0 && range.endIndex === parent.childCount
+				? neighbour
+				: last
+
+	if (last?.type === nodes.paragraph && lastAfter?.type !== nodes.paragraph) return undefined
+	if (holdsSectionBreak(neighbour)) return undefined
+
+	for (let k = range.startIndex; k < range.endIndex; k++) if (holdsSectionBreak(parent.child(k))) return undefined
+
+	return { range, neighbour }
+}
+
+const MOVE_CONTAINERS: ReadonlySet<unknown> = new Set([nodes.doc, nodes.table_cell, nodes.sdt])
+
+// A paragraph whose mark holds a section break (from the file, or one a command made), or a control holding one.
+function holdsSectionBreak(node: Node): boolean {
+	if (node.type === nodes.paragraph)
+		return (node.attrs["sectPr"] as number) !== NO_SOURCE || marks.section_change.isInSet(node.marks) !== undefined
+	if (node.type !== nodes.sdt) return false
+
+	let found = false
+
+	node.forEach(child => {
+		if (!found && holdsSectionBreak(child)) found = true
+	})
+
+	return found
+}
+
+// Word's Move Up and Move Down: the neighbouring block moves to the other side of the selected blocks, which keep
+// their content (and source) and the selection.
+function moveParagraphs(context: StoryCommandContext, command: Cmd<"paragraph.move">): StoryCommandResult {
+	const target = moveTarget(context.state, command.direction)
+
+	if (target === undefined) return null
+
+	const { range, neighbour } = target
+
+	if (context.context.review.tracking) return trackedMove(context, range, neighbour, command.direction)
+
+	const tr = context.state.tr
+
+	if (command.direction < 0) {
+		tr.delete(range.start - neighbour.nodeSize, range.start)
+		tr.insert(tr.mapping.map(range.end), neighbour)
+	} else {
+		tr.delete(range.end, range.end + neighbour.nodeSize)
+		tr.insert(range.start, neighbour)
+	}
+
+	return tr.scrollIntoView()
+}
+
+// While tracking, the selected blocks themselves move, as Word records it (a move of them, not of their
+// neighbour): a copy goes to the other side of the neighbour and they are deleted. The selection follows the copy.
+function trackedMove(context: StoryCommandContext, range: NodeRange, neighbour: Node, direction: 1 | -1): StoryCommandResult {
+	const { session, state } = context
+	const depth = range.depth
+	// A selection end as its block (from the first moved) and offset in it.
+	const locate = (pos: number): BlockOffset => {
+		const $pos = state.doc.resolve(pos)
+		const index = Math.min(Math.max($pos.index(depth), range.startIndex), range.endIndex - 1)
+
+		return { index: index - range.startIndex, offset: pos - $pos.posAtIndex(index, depth) }
+	}
+	const anchor = locate(state.selection.anchor)
+	const head = locate(state.selection.head)
+	const containerStart = range.$from.start(depth)
+	const author = revisionStamp(context.context.identity)?.author
+	const copy = author === undefined ? undefined : ownMovedCopy(session, state.doc, range.start, range.end, author)
+
+	if (copy !== undefined) return moveCopyAgain(session, range, neighbour, direction, copy, { anchor, head })
+
+	// A move would be recorded deleted inside the new one: only the author's own copy moves, and only whole.
+	if (holdsMove(state.doc, range.start, range.end)) return null
+
+	const at = direction < 0 ? range.start - neighbour.nodeSize : range.end + neighbour.nodeSize
+
+	return dispatchMove(session, containerStart, [range.start, range.end], at, { anchor, head }, undefined)
+}
+
+interface BlockOffset {
+	readonly index: number
+	readonly offset: number
+}
+
+interface BlockSelection {
+	readonly anchor: BlockOffset
+	readonly head: BlockOffset
+}
+
+// The author's own move copy moved again: the move is taken back (rejected) and the source moved to the copy's new
+// place instead, in the same undo step; moved back to the source, no move stays.
+function moveCopyAgain(
+	session: DocxEditorSession,
+	range: NodeRange,
+	neighbour: Node,
+	direction: 1 | -1,
+	copy: { readonly id: string; readonly source: readonly [number, number] },
+	selection: BlockSelection
+): StoryCommandResult {
+	const before = session.state.doc
+	const reject = resolveChanges(session, storyReviewIndex(session), { id: copy.id }, false).tr
+
+	if (reject === null || !session.dispatch(closeHistory(reject))) return null
+
+	// The rejection is applied as it was built (nothing appended to it): its mapping holds.
+	if (session.state.doc !== reject.doc) {
+		session.execute({ type: "history.undo" })
+
+		return null
+	}
+
+	const map = reject.mapping
+	const source: [number, number] = [map.map(copy.source[0], 1), map.map(copy.source[1], -1)]
+	const at = direction < 0 ? map.map(range.start - neighbour.nodeSize, 1) : map.map(range.end + neighbour.nodeSize, -1)
+	const containerStart = map.map(before.resolve(copy.source[0]).start(), -1)
+	// The copy's first block started with its range start: the source's has none.
+	const marker = range.parent.child(range.startIndex).firstChild
+	const shift = marker?.type === nodes.marker && marker.attrs["kind"] === "moveToRangeStart" ? 1 : 0
+	const unshift = ({ index, offset }: BlockOffset): BlockOffset => ({
+		index,
+		offset: index === 0 && offset >= 1 ? offset - shift : offset
+	})
+	const offsets = { anchor: unshift(selection.anchor), head: unshift(selection.head) }
+
+	if (at >= source[0] && at <= source[1]) {
+		selectBlocks(session, containerStart, session.state.doc.resolve(source[0]).index(), range.endIndex - range.startIndex, offsets)
+
+		return true
+	}
+
+	const moved = dispatchMove(session, containerStart, source, at, offsets, session.state.tr)
+
+	if (moved === null) session.execute({ type: "history.undo" })
+
+	return moved
+}
+
+// Records the move of the blocks [from, to) of the container starting at `containerStart` to `at`, its undo step the
+// one `joined` began (if given), and selects in the copy what `selection` selected in them.
+function dispatchMove(
+	session: DocxEditorSession,
+	containerStart: number,
+	[from, to]: readonly [number, number],
+	at: number,
+	selection: BlockSelection,
+	joined: Transaction | undefined
+): StoryCommandResult {
+	const state = session.state
+	const $container = state.doc.resolve(containerStart)
+	const depth = $container.depth
+	const count = state.doc.resolve(to).index(depth) - state.doc.resolve(from).index(depth)
+	const atIndex = state.doc.resolve(at).index(depth)
+	const childCount = $container.parent.childCount
+
+	if (!blockMoveRecordable(state.doc, from, to, at)) return null
+
+	const tr = state.tr.insert(at, state.doc.slice(from, to).content)
+
+	tr.delete(tr.mapping.map(from), tr.mapping.map(to))
+	tr.setMeta(BLOCK_MOVE_META, true).scrollIntoView()
+
+	if (joined !== undefined) tr.setMeta("appendedTransaction", joined)
+	if (!session.dispatch(tr)) return null
+
+	// What is before the copy moving up, after it moving down, is as it was (the originals may stay, deleted).
+	const container = session.state.doc.resolve(containerStart).parent
+	const first = at < from ? atIndex : container.childCount - (childCount - atIndex) - count
+
+	selectBlocks(session, containerStart, first, count, selection)
+
+	return true
+}
+
+// Selects in the `count` blocks from `first` of the container starting at `containerStart` what `selection` names.
+function selectBlocks(session: DocxEditorSession, containerStart: number, first: number, count: number, selection: BlockSelection): void {
+	const doc = session.state.doc
+	const $container = doc.resolve(containerStart)
+	const container = $container.parent
+
+	if (first < 0 || first + count > container.childCount) return
+
+	const place = ({ index, offset }: BlockOffset): number => {
+		const block = container.child(first + index)
+		const start = $container.posAtIndex(first + index)
+		// The move's range start went in at the start of the first block.
+		const marker = block.firstChild
+		const shift = index === 0 && offset >= 1 && marker?.type === nodes.marker && marker.attrs["kind"] === "moveToRangeStart" ? 1 : 0
+
+		return Math.min(start + offset + shift, start + block.nodeSize - 1)
+	}
+
+	session.dispatch(
+		session.state.tr
+			.setSelection(TextSelection.between(doc.resolve(place(selection.anchor)), doc.resolve(place(selection.head))))
+			.setMeta("addToHistory", false)
 	)
 }
 
@@ -1222,7 +1577,7 @@ function runHandler<T extends FormattingCommand["type"]>(
 }
 
 function storyHandler<T extends FormattingCommand["type"]>(
-	run: (context: StoryCommandContext, command: Cmd<T>) => Transaction | null,
+	run: (context: StoryCommandContext, command: Cmd<T>) => StoryCommandResult,
 	enabled: (context: StoryCommandContext) => boolean = writable
 ): StoryCommandHandler<T> {
 	return { enabled, run: (context, command) => run(context, command as Cmd<T>) }
@@ -1243,7 +1598,8 @@ export const FORMATTING_HANDLERS: FeatureHandlers = {
 		"format.smallCaps": runHandler(() => toggleValue("smallCaps", "caps")),
 		"format.allCaps": runHandler(() => toggleValue("caps", "smallCaps")),
 		"format.doubleUnderline": runHandler(() => doubleUnderline),
-		"format.changeCase": storyHandler(changeCase),
+		"format.changeCase": storyHandler<"format.changeCase">((context, command) => changeCase(context, command.mode)),
+		"format.hidden": runHandler(() => toggleValue("vanish")),
 		"format.clearAll": storyHandler(clearAll),
 		"font.family": runHandler<"font.family">((context, command) => [fontChange(context.context, command.family)]),
 		"font.size": runHandler<"font.size">((_context, command) => [{ type: marks.size, next: at => sizeMark(at, command.halfPoints) }]),
@@ -1251,11 +1607,13 @@ export const FORMATTING_HANDLERS: FeatureHandlers = {
 		"font.shrink": runHandler(() => [step(false)]),
 		"font.growPoint": runHandler(() => [pointStep(true)]),
 		"font.shrinkPoint": runHandler(() => [pointStep(false)]),
-		"font.spacing": runHandler<"font.spacing">((_context, command) => [spacingChange(command.twips)]),
+		"font.spacing": runHandler<"font.spacing">((_context, command) => [numberChange("spacing", command.twips)]),
+		"font.set": runHandler<"font.set">((context, command) => fontSet(context.context, command)),
 		"color.text": runHandler<"color.text">((context, command) => [colorChange(context.context, command.color)]),
 		"color.highlight": runHandler<"color.highlight">((_context, command) => [highlightChange(command.name)]),
 		"paragraph.indent": storyHandler(indent),
 		"paragraph.hangingIndent": storyHandler(hangingIndent),
+		"paragraph.move": storyHandler(moveParagraphs),
 		"paragraph.tabs": storyHandler<"paragraph.tabs">(tabs, writable),
 		"paragraph.spacing": storyHandler<"paragraph.spacing">(spacing, writable),
 		"paragraph.lineSpacing": storyHandler<"paragraph.lineSpacing">(spacing, writable),

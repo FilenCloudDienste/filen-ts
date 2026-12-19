@@ -75,7 +75,7 @@ interface Probe {
 }
 
 // A speaker glyph, our own drawing: what an audio clip shows on the slide.
-function audioIcon(): Promise<InsertedImage> {
+export function audioIcon(): Promise<InsertedImage> {
 	const canvas = document.createElement("canvas")
 	const size = AUDIO_ICON_PX
 

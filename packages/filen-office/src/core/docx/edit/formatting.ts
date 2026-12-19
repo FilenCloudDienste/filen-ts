@@ -3,6 +3,7 @@ import { decodeUtf8, type XmlDocument } from "../../xml/index"
 import { partReader } from "../model/reader"
 import {
 	EMPTY_RUN,
+	MAX_TEXT_SCALE,
 	type ColorProps,
 	type FontsProps,
 	type LanguageProps,
@@ -99,8 +100,13 @@ export function formattingMarks(props: RunProps): Mark[] {
 	if (props.underline !== undefined) push(m.underline.create({ style: props.underline.style, ...colorAttrs(props.underline) }))
 	if (props.strike !== undefined) push(m.strike.create({ value: props.strike }))
 	if (props.doubleStrike !== undefined) push(m.double_strike.create({ value: props.doubleStrike }))
+	if (props.outline !== undefined) push(m.outline.create({ value: props.outline }))
+	if (props.shadow !== undefined) push(m.shadow.create({ value: props.shadow }))
+	if (props.emboss !== undefined) push(m.emboss.create({ value: props.emboss }))
+	if (props.imprint !== undefined) push(m.imprint.create({ value: props.imprint }))
 	if (props.caps !== undefined) push(m.caps.create({ value: props.caps }))
 	if (props.smallCaps !== undefined) push(m.small_caps.create({ value: props.smallCaps }))
+	if (props.vanish !== undefined) push(m.vanish.create({ value: props.vanish }))
 	if (props.vertAlign !== undefined) push(m.vert_align.create({ value: props.vertAlign }))
 	if (props.color !== undefined) push(m.color.create(colorAttrs(props.color)))
 	if (props.highlight !== undefined) push(m.highlight.create({ value: props.highlight }))
@@ -134,7 +140,12 @@ export function formattingMarks(props: RunProps): Mark[] {
 	}
 
 	if (props.size !== undefined || props.sizeCs !== undefined) push(m.size.create({ value: props.size ?? null, cs: props.sizeCs ?? null }))
+	// Out of ST_TextScale's 1..600 and ST_HpsMeasure's 0.. as written values, rendered as they lay out (no
+	// scaling below 1, 600% at most, no kerning below 0): a run written fresh stays valid.
+	if (props.scale !== undefined) push(m.scale.create({ value: props.scale < 1 ? 100 : Math.min(props.scale, MAX_TEXT_SCALE) }))
 	if (props.spacing !== undefined) push(m.spacing.create({ value: props.spacing }))
+	if (props.kern !== undefined) push(m.kern.create({ value: Math.max(props.kern, 0) }))
+	if (props.position !== undefined) push(m.position.create({ value: props.position }))
 
 	if (props.lang !== undefined) {
 		push(m.lang.create({ latin: props.lang.latin ?? null, eastAsia: props.lang.eastAsia ?? null, bidi: props.lang.bidi ?? null }))
@@ -179,8 +190,13 @@ export const MARK_PROPS: ReadonlySet<string> = new Set([
 	"underline",
 	"strike",
 	"doubleStrike",
+	"outline",
+	"shadow",
+	"emboss",
+	"imprint",
 	"caps",
 	"smallCaps",
+	"vanish",
 	"vertAlign",
 	"color",
 	"highlight",
@@ -188,14 +204,16 @@ export const MARK_PROPS: ReadonlySet<string> = new Set([
 	"fonts",
 	"size",
 	"sizeCs",
+	"scale",
 	"spacing",
+	"kern",
+	"position",
 	"lang",
 	"noProof",
 	"webHidden"
 ])
 
-// What of a run base's direct formatting no property mark carries (text effects, borders, hidden text, a raised
-// baseline...), which its w:rPr bytes keep as they are; with the plain mark only its w:rtl and w:cs, as
+// What of a run base's direct formatting no property mark carries (w14 text effects, borders, emphasis marks...), which its w:rPr bytes keep as they are; with the plain mark only its w:rtl and w:cs, as
 // writeRunProperties writes it. Its tracked change is not its look. Undefined when there is none.
 export function baseOnlyProps(base: RunBase, plain: boolean): RunProps | undefined {
 	const out: Record<string, unknown> = {}
@@ -213,7 +231,7 @@ export function baseOnlyProps(base: RunBase, plain: boolean): RunProps | undefin
 }
 
 // The direct run properties the formatting marks of a node stand for (formattingMarks backwards). Properties
-// without a mark (kerning, position, effects) are not among them.
+// without a mark (borders, w14 text effects) are not among them.
 export function runPropsOf(marksOf: readonly Mark[]): RunProps {
 	const m = docxSchema.marks
 	const out: Record<string, unknown> = {}
@@ -247,12 +265,32 @@ export function runPropsOf(marksOf: readonly Mark[]): RunProps {
 				out["doubleStrike"] = a["value"]
 
 				break
+			case m.outline:
+				out["outline"] = a["value"]
+
+				break
+			case m.shadow:
+				out["shadow"] = a["value"]
+
+				break
+			case m.emboss:
+				out["emboss"] = a["value"]
+
+				break
+			case m.imprint:
+				out["imprint"] = a["value"]
+
+				break
 			case m.caps:
 				out["caps"] = a["value"]
 
 				break
 			case m.small_caps:
 				out["smallCaps"] = a["value"]
+
+				break
+			case m.vanish:
+				out["vanish"] = a["value"]
 
 				break
 			case m.vert_align:
@@ -284,8 +322,20 @@ export function runPropsOf(marksOf: readonly Mark[]): RunProps {
 				if (a["cs"] !== null) out["sizeCs"] = a["cs"]
 
 				break
+			case m.scale:
+				out["scale"] = a["value"]
+
+				break
 			case m.spacing:
 				out["spacing"] = a["value"]
+
+				break
+			case m.kern:
+				out["kern"] = a["value"]
+
+				break
+			case m.position:
+				out["position"] = a["value"]
 
 				break
 			case m.lang:

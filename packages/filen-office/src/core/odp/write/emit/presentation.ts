@@ -115,6 +115,11 @@ export function odfShow(
 		delete out.penColor
 	}
 
+	if (out.laserColor !== undefined) {
+		omitted.push("laser pointer colour")
+		delete out.laserColor
+	}
+
 	if (out.restartMs !== undefined && !out.loop) {
 		omitted.push("pause")
 		delete out.restartMs

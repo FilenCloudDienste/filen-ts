@@ -165,11 +165,17 @@ export function refusalKey(refusal: SheetRefusal, kind: SheetFileKind): PreviewK
 					return "previewSheetAdvancedFilterOverlap"
 				case "flashColumn":
 					return "previewSheetFlashFillNoData"
+				case "cellStyleName":
+					return "previewSheetCellStyleNameRefused"
+				case "cellStyleNormal":
+					return "previewSheetCellStyleNormalFixed"
+				case "cellStyle":
+					return "previewSheetCellStyleUnknown"
 				default:
 					return "previewSheetUnsupported"
 			}
 		case "multipleSelection":
-			return refusal.detail === "mixed" ? "previewSheetMultipleSelections" : "previewSheetOverlappingSelections"
+			return refusal.detail === "overlapping" ? "previewSheetOverlappingSelections" : "previewSheetMultipleSelections"
 		case "mergeLosesValues":
 			return "previewSheetMergeLosesValues"
 		case "notesUnavailable":

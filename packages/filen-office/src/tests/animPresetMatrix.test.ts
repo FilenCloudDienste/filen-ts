@@ -8,7 +8,7 @@ import { EFFECT_PRESETS, type EffectPreset } from "../core/anim/presets/effects/
 import { addEffectsOp, slideEffects, type EffectRow, type EffectStart } from "../core/presentation/edit/commands/timing"
 import type { DeckOp } from "../core/presentation/edit/ops"
 import type { SlideNode } from "../core/presentation/model"
-import { EMIT, stepEnds } from "./animAuthoringFixtures"
+import { EMIT, stateOf, stepEnds } from "./animAuthoringFixtures"
 import { convertWith, offices } from "./interop/soffice"
 import { odpApplier, openOdpDeck, saveDeck, slideAt } from "./odpWriteFixtures"
 import { odpBytes } from "./odpFixtures"
@@ -230,8 +230,30 @@ describe("every effect preset authored and saved", () => {
 		if (OUT === undefined) rmSync(scratch, { recursive: true, force: true })
 	})
 
-	it("covers all 104 presets", () => {
-		expect(new Set(CASES.map(c => `${c.preset.presetClass}:${String(c.preset.id)}`)).size).toBe(104)
+	it("covers all 180 presets", () => {
+		expect(new Set(CASES.map(c => `${c.preset.presetClass}:${String(c.preset.id)}`)).size).toBe(180)
+	})
+
+	it("leaves every entrance's shape at rest and every exit's hidden", () => {
+		for (const [index, c] of CASES.entries()) {
+			if (c.byParagraph || (c.preset.presetClass !== "entr" && c.preset.presetClass !== "exit")) continue
+
+			const samples = pptx.ends[index]?.samples ?? []
+			const state = stateOf(samples[samples.length - 1], c.shape - 2)
+
+			if (c.preset.presetClass === "exit") {
+				expect(state?.visible, label(c)).toBe(false)
+
+				continue
+			}
+
+			expect(state?.visible ?? true, label(c)).toBe(true)
+			expect(state?.opacity ?? 1, label(c)).toBeCloseTo(1, 2)
+			expect(state?.filter, label(c)).toBeUndefined()
+
+			for (const [at, value] of (state?.matrix ?? [1, 0, 0, 1, 0, 0]).entries())
+				expect(value, `${label(c)} matrix ${String(at)}`).toBeCloseTo(at === 0 || at === 3 ? 1 : 0, 1)
+		}
 	})
 
 	it("reads every pptx slide back with the effects written and the same step ends", { timeout: 120_000 }, async () => {

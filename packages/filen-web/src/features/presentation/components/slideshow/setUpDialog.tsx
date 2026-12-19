@@ -1,7 +1,7 @@
 import { useId, useState } from "react"
 import { useTranslation } from "react-i18next"
 import type { CustomShow } from "@filen/office/core/presentation"
-import type { ShowOptions } from "@filen/office/react/presentation"
+import { INK_COLORS, INK_LASER_COLOR, INK_PEN_COLOR, type ShowOptions } from "@filen/office/react/presentation"
 import { FormDialog } from "@/components/dialogs/formDialog"
 import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
@@ -9,13 +9,21 @@ import { Label } from "@/components/ui/label"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
-import { setUpForm, setUpOptions, setUpRangeValid, type SetUpForm } from "@/features/presentation/components/slideshow/setUpDialog.logic"
+import { INK_COLOR_LABELS } from "@/features/presentation/components/presenter/inkTools"
+import {
+	LASER_COLORS,
+	setUpForm,
+	setUpOptions,
+	setUpRangeValid,
+	type SetUpForm
+} from "@/features/presentation/components/slideshow/setUpDialog.logic"
 
 // PowerPoint's Set Up Slide Show: who runs the show (a speaker, an individual in a window, or a kiosk that loops and
-// ignores clicks), whether it loops, which slides (all, a range, a custom show) and whether slides advance by their
-// timings. Each opening starts
-// from what the shows use now. `saved`: the settings are saved with the presentation (else kept until it closes);
-// `odf`: saved in an OpenDocument presentation, which has no kiosk mode and runs a range to the last slide.
+// ignores clicks), whether it loops, plays narration and animations, the pen's and laser pointer's colours, which slides
+// (all, a range, a custom show) and whether slides advance by their timings. Each opening starts from what the shows
+// use now. `saved`: the settings are saved with the presentation (else kept until it closes); `odf`: saved in an
+// OpenDocument presentation, which has no kiosk mode, no show without narration, no pen or laser colour, and runs a
+// range to the last slide.
 export function SetUpShowDialog({
 	open,
 	saved,
@@ -38,8 +46,11 @@ export function SetUpShowDialog({
 	const { t } = useTranslation(["preview", "common"])
 	const id = useId()
 	const [edited, setEdited] = useState<SetUpForm | null>(null)
-	const opened = edited ?? setUpForm(options, slideCount)
-	const form = odf ? { ...opened, kiosk: false, to: String(slideCount) } : opened
+	const initial = setUpForm(options, slideCount)
+	const opened = edited ?? initial
+	const form = odf
+		? { ...opened, kiosk: false, to: String(slideCount), withoutNarration: false, penColor: INK_PEN_COLOR, laserColor: INK_LASER_COLOR }
+		: opened
 	const change = (patch: Partial<SetUpForm>): void => {
 		setEdited({ ...form, ...patch })
 	}
@@ -84,6 +95,57 @@ export function SetUpShowDialog({
 			{description === undefined ? null : <FieldDescription>{description}</FieldDescription>}
 		</Field>
 	)
+	const toggle = (name: "withoutNarration" | "withoutAnimation", label: string, disabled = false) => (
+		<Field orientation="horizontal">
+			<Switch
+				id={`${id}-${name}`}
+				checked={form[name]}
+				disabled={disabled}
+				onCheckedChange={checked => {
+					change(name === "withoutNarration" ? { withoutNarration: checked } : { withoutAnimation: checked })
+				}}
+			/>
+			<Label htmlFor={`${id}-${name}`}>{label}</Label>
+		</Field>
+	)
+	// A colour as swatches (the file's own added when it is none of them), as the show's ink toolbar offers them.
+	const swatches = (name: "penColor" | "laserColor", label: string, colors: readonly string[]) => {
+		const value = form[name]
+		const own = odf ? value : initial[name]
+		const offered = colors.includes(own) ? colors : [...colors, own]
+
+		return (
+			<Field>
+				<FieldLabel id={`${id}-${name}`}>{label}</FieldLabel>
+				<div
+					role="group"
+					aria-labelledby={`${id}-${name}`}
+					className="flex flex-wrap items-center gap-1.5"
+				>
+					{offered.map(color => {
+						const key = INK_COLOR_LABELS[color]
+						const text = key === undefined ? t("previewPptxShowColorHex", { hex: color }) : t(key)
+
+						return (
+							<button
+								key={color}
+								type="button"
+								aria-label={text}
+								title={text}
+								aria-pressed={value === color}
+								disabled={odf}
+								className="size-6 rounded-full border border-black/30 outline-none focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50 aria-pressed:ring-2 aria-pressed:ring-primary aria-pressed:ring-offset-1"
+								style={{ backgroundColor: `#${color}` }}
+								onClick={() => {
+									change(name === "penColor" ? { penColor: color } : { laserColor: color })
+								}}
+							/>
+						)
+					})}
+				</div>
+			</Field>
+		)
+	}
 
 	return (
 		<FormDialog
@@ -132,6 +194,11 @@ export function SetUpShowDialog({
 					/>
 					<Label htmlFor={`${id}-loop`}>{t("previewPptxShowLoop")}</Label>
 				</Field>
+				{toggle("withoutNarration", t("previewPptxShowWithoutNarration"), odf)}
+				{toggle("withoutAnimation", t("previewPptxShowWithoutAnimation"))}
+				{swatches("penColor", t("previewPptxShowPenColor"), INK_COLORS)}
+				{swatches("laserColor", t("previewPptxShowLaserColor"), LASER_COLORS)}
+				{odf ? <FieldDescription>{t("previewPptxShowOdfNarration")}</FieldDescription> : null}
 				{radio(
 					"slides",
 					t("previewPptxShowSlides"),

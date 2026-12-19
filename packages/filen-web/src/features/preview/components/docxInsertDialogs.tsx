@@ -27,6 +27,7 @@ import {
 } from "@filen/office/core/docx/paged"
 import { cn } from "@filen/shared"
 import type { DocxInputRequest } from "@/features/preview/components/docxEditor.logic"
+import { DocxCompareDialog } from "@/features/preview/components/docxCompareDialog"
 import {
 	caretLanguage,
 	NAMED_SYMBOLS,
@@ -130,6 +131,15 @@ export function DocxInsertDialogs({ request, editor, snapshot, readOnly, execute
 			return <DocxRecipientsDialog {...props} />
 		case "merge.preview":
 			return <DocxMergePreviewDialog {...props} />
+		case "review.compare":
+			return (
+				<DocxCompareDialog
+					editor={editor}
+					enabled={props.enabled("review.compare")}
+					run={props.run}
+					close={props.close}
+				/>
+			)
 		case "insert.field":
 			// The Table tab's Formula… asks for a field of its own (docxTableDialogs.tsx).
 			return request.detail === "formula" ? null : <FieldDialog {...props} />

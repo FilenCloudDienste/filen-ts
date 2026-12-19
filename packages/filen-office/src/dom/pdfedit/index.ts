@@ -5,6 +5,7 @@ export {
 	FORM_COMMANDS,
 	FORM_DESIGN_COMMANDS,
 	outcomePages,
+	PDF_ATTACHMENT_MAX_BYTES,
 	PDF_STAMP_MAX_BYTES,
 	type PdfAnnotationCommands,
 	type PdfCommandOutcome,
@@ -35,7 +36,9 @@ export {
 	type PdfSignFieldArgs,
 	type PdfTextEditCommands,
 	FORM_VALUE_INVALID,
-	TEXT_EDIT_UNSAFE
+	TEXT_EDIT_UNSAFE,
+	XFDF_EMPTY,
+	XFDF_INVALID
 } from "./commands/index"
 export type { PdfExtractArgs, PdfExtractBegun } from "./pages/extractRequest"
 export type { PdfPageImage, PdfPageImageArgs } from "./pageImageRequest"

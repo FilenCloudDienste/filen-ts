@@ -259,6 +259,7 @@ describe("view-only and refusal messages", () => {
 		// Excel's two refusals of a selection of several ranges.
 		expect(refusalKey({ reason: "multipleSelection", detail: "overlapping" }, "xlsx")).toBe("previewSheetOverlappingSelections")
 		expect(refusalKey({ reason: "multipleSelection", detail: "mixed" }, "xlsx")).toBe("previewSheetMultipleSelections")
+		expect(refusalKey({ reason: "multipleSelection" }, "xlsx")).toBe("previewSheetMultipleSelections")
 		expect(preview).toHaveProperty("previewSheetOverlappingSelections")
 		expect(preview).toHaveProperty("previewSheetMultipleSelections")
 		// A new table's and a text file's split's own refusals.

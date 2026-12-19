@@ -73,6 +73,7 @@ describe("Set Up Slide Show op", () => {
 			{ ...DEFAULTS, kind: "kiosk" },
 			{ ...DEFAULTS, showNarration: false },
 			{ ...DEFAULTS, penColor: { kind: "srgb", rgb: "FF0000" } },
+			{ ...DEFAULTS, laserColor: { kind: "srgb", rgb: "00B050" } },
 			{ ...DEFAULTS, range: { kind: "range", start: 1, end: 2 } },
 			{ ...DEFAULTS, restartMs: 5000 }
 		] satisfies ShowSettings[]) {
@@ -134,6 +135,55 @@ describe("Set Up Slide Show in a pptx save", () => {
 
 		expect(none.show).toEqual({ ...DEFAULTS, showNarration: true })
 		expect(text((await partsOf(none.bytes)).get("ppt/presProps.xml"))).toContain(`<p:sldAll/>${EXT_LST}`)
+	})
+
+	it("reads, writes, adds and drops the laser pointer colour, keeping the other extensions byte for byte", async () => {
+		const laserExt = (color: string) =>
+			`<p:ext uri="{EC167BDD-8182-4AB7-AECC-EB403E3ABB37}"><p14:laserClr xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main"><a:srgbClr val="${color}"/></p14:laserClr></p:ext>`
+		const source = `<p:showPr showNarration="1"><p:present/><p:sldAll/>${PEN}<p:extLst>${laserExt("FF0000")}<p:ext uri="{2FDB2607-1784-4EEB-B798-7EB5836EED8A}"><p14:showMediaCtrls val="1"/></p:ext></p:extLst></p:showPr>`
+		const opened = (await openDeck(pptxBytes(source))).deck.show
+		const red = { kind: "srgb", rgb: "FF0000" } as const
+
+		expect(opened.laserColor).toEqual(red)
+
+		const green: ShowSettings = { ...opened, laserColor: { kind: "srgb", rgb: "00B050" } }
+		const changed = await savedPptxShow(pptxBytes(source), green)
+		const changedProps = text((await partsOf(changed.bytes)).get("ppt/presProps.xml"))
+
+		expect(changed.show).toEqual(green)
+		expect(changedProps).toContain(
+			'<a:srgbClr val="00B050"/></p14:laserClr></p:ext><p:ext uri="{2FDB2607-1784-4EEB-B798-7EB5836EED8A}">'
+		)
+
+		const noLaser: ShowSettings = { ...opened }
+
+		delete noLaser.laserColor
+
+		const dropped = await savedPptxShow(pptxBytes(source), noLaser)
+		const droppedProps = text((await partsOf(dropped.bytes)).get("ppt/presProps.xml"))
+
+		expect(dropped.show).not.toHaveProperty("laserColor")
+		expect(droppedProps).not.toContain("laserClr")
+		expect(droppedProps).toContain(`${PEN}${EXT_LST}</p:showPr>`)
+
+		// Into an extension list without one, a showPr without an extension list, and a new showPr.
+		const blue: ShowSettings = {
+			...DEFAULTS,
+			showNarration: true,
+			penColor: { kind: "preset", name: "red" },
+			laserColor: { kind: "srgb", rgb: "0070C0" }
+		}
+
+		expect((await savedPptxShow(pptxBytes(SOURCE_SHOW_PR), blue)).show).toEqual(blue)
+		const laserOnly: ShowSettings = { ...DEFAULTS, showNarration: true, laserColor: { kind: "srgb", rgb: "0070C0" } }
+
+		expect((await savedPptxShow(pptxBytes('<p:showPr showNarration="1"><p:present/><p:sldAll/></p:showPr>'), laserOnly)).show).toEqual(
+			laserOnly
+		)
+		expect((await savedPptxShow(pptxBytes(undefined), { ...DEFAULTS, laserColor: { kind: "srgb", rgb: "0070C0" } })).show).toEqual({
+			...DEFAULTS,
+			laserColor: { kind: "srgb", rgb: "0070C0" }
+		})
 	})
 
 	it("adds presProps.xml with its relationship and content type to a package that has none", async () => {
@@ -275,14 +325,14 @@ describe("Set Up Slide Show in an ODP save", () => {
 	it("writes the nearest settings into a fresh ODP and reports what ODF cannot hold", async () => {
 		const fresh = await freshFromPptx(
 			pptxBytes(
-				'<p:showPr loop="1" showNarration="0"><p:kiosk restart="60000"/><p:sldRg st="2" end="3"/><p:penClr><a:prstClr val="red"/></p:penClr></p:showPr>'
+				'<p:showPr loop="1" showNarration="0"><p:kiosk restart="60000"/><p:sldRg st="2" end="3"/><p:penClr><a:prstClr val="red"/></p:penClr><p:extLst><p:ext uri="{EC167BDD-8182-4AB7-AECC-EB403E3ABB37}"><p14:laserClr><a:srgbClr val="00B050"/></p14:laserClr></p:ext></p:extLst></p:showPr>'
 			)
 		)
 
 		if ("kind" in fresh) throw new Error(`refused: ${fresh.reason}`)
 
 		expect(fresh.report.approximated).toMatchObject({ "kiosk mode": 1, "slide range end": 1 })
-		expect(fresh.report.omitted).toMatchObject({ narration: 1, "pen colour": 1, "kiosk restart": 1 })
+		expect(fresh.report.omitted).toMatchObject({ narration: 1, "pen colour": 1, "laser pointer colour": 1, "kiosk restart": 1 })
 		expect((await openOdpDeck(fresh.bytes)).deck.show).toEqual({ ...DEFAULTS, loop: true, range: { kind: "range", start: 2, end: 4 } })
 	})
 

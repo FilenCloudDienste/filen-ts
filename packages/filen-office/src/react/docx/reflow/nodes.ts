@@ -568,6 +568,9 @@ export function reflowMarkViews(host: ReflowNodeHost, session: ReflowSource): Re
 
 			if (typeof author === "string") dom.title = author
 
+			// Whose change it is, as Show Markup names reviewers (trimmed, "" for none).
+			dom.dataset["foAuthor"] = typeof author === "string" ? author.trim() : ""
+
 			return { dom }
 		}
 

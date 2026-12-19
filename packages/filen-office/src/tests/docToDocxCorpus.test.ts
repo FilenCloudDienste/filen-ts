@@ -32,10 +32,6 @@ const REFUSED: Readonly<Record<string, DocErrorCode>> = {
 	"dot/frictionless__package.dot": "notWordBinary",
 	"dot/tika__testGRAPHVIZdc.dot": "notWordBinary",
 	"doc/govuk__Audit_20Committee_20minutes_208_20June_202012.doc": "notWordBinary",
-	"doc/lo__tdf150197_anlv2ListFormat.doc": "legacyVersion",
-	"doc/lo__tdf59896.doc": "legacyVersion",
-	"doc/poi__57843.doc": "legacyVersion",
-	"doc/poi__Bug60942b.doc": "legacyVersion",
 	"doc/poi__PasswordProtected.doc": "encrypted",
 	"doc/poi__password_password_cryptoapi.doc": "encrypted",
 	"doc/poi__password_tika_binaryrc4.doc": "encrypted"

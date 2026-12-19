@@ -448,6 +448,22 @@ export const previewPptxObjects = {
 	previewPptxShapeEditPoints: "Edit points",
 	/** Presentation editor — toast: Edit Points was chosen on a shape whose outline is not one path it can edit */
 	previewPptxShapeEditPointsUnavailable: "The points of this shape's outline can't be edited.",
+	/** Presentation editor — Shape Format menu: combine the outlines of the selected shapes into new ones */
+	previewPptxShapeMerge: "Merge shapes",
+	/** Presentation editor — Merge Shapes menu: one shape covering everything the selected shapes cover */
+	previewPptxShapeMergeUnion: "Union",
+	/** Presentation editor — Merge Shapes menu: one shape covering the selected shapes, their overlaps cut out */
+	previewPptxShapeMergeCombine: "Combine",
+	/** Presentation editor — Merge Shapes menu: the selected shapes cut into a shape for every piece their outlines bound */
+	previewPptxShapeMergeFragment: "Fragment",
+	/** Presentation editor — Merge Shapes menu: one shape covering only where all the selected shapes overlap */
+	previewPptxShapeMergeIntersect: "Intersect",
+	/** Presentation editor — Merge Shapes menu: the first selected shape with the others cut out of it */
+	previewPptxShapeMergeSubtract: "Subtract",
+	/** Presentation editor — toast: a merge left nothing (the shapes do not overlap where it needs them to) */
+	previewPptxShapeMergeEmpty: "Merging these shapes leaves nothing.",
+	/** Presentation editor — toast: a shape's outline could not be read or is too detailed to merge */
+	previewPptxShapeMergeUnavailable: "These shapes can't be merged.",
 	/** Presentation editor, slide — accessible name of the slide while a shape's points are edited */
 	previewPptxShapeEditingPoints:
 		"Editing shape points. Drag a point or click the outline to add one; Tab moves between points, arrow keys move the point, Delete removes it, Escape ends.",

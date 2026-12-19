@@ -348,6 +348,18 @@ export function readXlsbSheet(bytes: Uint8Array, bound: XlsBoundSheet, state: Xl
 						topRow: Math.min(records.u32(16), LAST_ROW),
 						leftCol: Math.min(records.u32(20), LAST_COL)
 					}
+				} else if (views === 1) {
+					// Not frozen: the split's position in twips.
+					const x = Math.max(0, f64(data, at))
+					const y = Math.max(0, f64(data, at + 8))
+
+					if (Number.isFinite(x) && Number.isFinite(y) && (x > 0 || y > 0))
+						sheet.view.split = {
+							x,
+							y,
+							topRow: Math.min(records.u32(16), LAST_ROW),
+							leftCol: Math.min(records.u32(20), LAST_COL)
+						}
 				}
 				break
 			case R.mergeCell: {

@@ -4,6 +4,7 @@ import { findMatcher, foldText } from "../core/sheet/find/match"
 import { CellFlag, type SheetQueryResult, type SheetSessionApi } from "../core/sheet/protocol"
 import { buildFixture, firstTile, tileEntry } from "./sheetSessionFixtures"
 import { openKeys, sheetBody } from "./sheetKeysFixtures"
+import { openAnnotated } from "./sheetNotesFixtures"
 import { budget } from "./timing"
 
 function triples(result: SheetQueryResult<"find">): number[][] {
@@ -337,6 +338,217 @@ describe("the find query", () => {
 		expect(triples(await find(session, { text: "apple" }))).toEqual([[0, 0, 0]])
 	})
 
+	it("goes column by column when asked, from the cell below `from`, and round to it", async () => {
+		const { session } = await openKeys(BOOK)
+
+		// One!B3 "pineapple" comes before One!C1 "applepie" down the columns.
+		expect(triples(await find(session, { text: "apple", from: { sheet: 0, row: 0, col: 0 }, byColumns: true }))).toEqual([
+			[0, 2, 1],
+			[0, 0, 2],
+			[1, 0, 0],
+			[2, 0, 0],
+			[0, 0, 0]
+		])
+		expect(
+			triples(
+				await find(session, {
+					text: "apple",
+					scope: { sheet: 0 },
+					from: { sheet: 0, row: 2, col: 1 },
+					byColumns: true,
+					start: "before"
+				})
+			)
+		).toEqual([
+			[0, 2, 1],
+			[0, 0, 2],
+			[0, 0, 0]
+		])
+		// Within a selection, its cells column by column too.
+		expect(
+			triples(
+				await find(session, {
+					text: "p",
+					scope: { sheet: 0 },
+					within: [{ startRow: 0, startCol: 0, endRow: 2, endCol: 2 }],
+					byColumns: true
+				})
+			)
+		).toEqual([
+			[0, 0, 0],
+			[0, 1, 0],
+			[0, 2, 1],
+			[0, 0, 2]
+		])
+	})
+
+	it("goes column by column from `from` itself, and holds only the matches a limit takes", async () => {
+		const { session } = await openKeys(BOOK)
+
+		// At One!C1: it first, then round through the other sheets and back to One!A1 and One!B3.
+		expect(triples(await find(session, { text: "apple", from: { sheet: 0, row: 0, col: 2 }, byColumns: true, start: "at" }))).toEqual([
+			[0, 0, 2],
+			[1, 0, 0],
+			[2, 0, 0],
+			[0, 0, 0],
+			[0, 2, 1]
+		])
+
+		// After One!A1 with a limit of one: B3 (down column B) before C1, and more.
+		const first = await find(session, { text: "apple", from: { sheet: 0, row: 0, col: 0 }, byColumns: true, limit: 1 })
+
+		expect(triples(first)).toEqual([[0, 2, 1]])
+		expect(first.more).toBe(true)
+	})
+
+	it("lists the matches before `from` column by column across the workbook's sheets, the last `limit` of them", async () => {
+		const { session } = await openKeys(BOOK)
+		const from = { sheet: 2, row: 0, col: 0 }
+
+		// Before Three!A1: One's matches down its columns, then Two's.
+		expect(triples(await find(session, { text: "apple", from, byColumns: true, start: "before" }))).toEqual([
+			[2, 0, 0],
+			[0, 0, 0],
+			[0, 2, 1],
+			[0, 0, 2],
+			[1, 0, 0]
+		])
+
+		const last = await find(session, { text: "apple", from, byColumns: true, start: "before", limit: 2 })
+
+		expect(triples(last)).toEqual([
+			[0, 0, 2],
+			[1, 0, 0]
+		])
+		expect(last.more).toBe(true)
+	})
+
+	it("looks in notes and in threaded comments, any comment of a thread", async () => {
+		const { session, sheets } = await openAnnotated(BOOK)
+		const sheet = sheets[0] ?? 0
+
+		expect(await session.command({ type: "note.set", sheet, row: 2, col: 0, text: "check the apple count" })).toMatchObject({
+			ok: true
+		})
+		expect(await session.command({ type: "thread.add", sheet, row: 1, col: 2, text: "first" })).toMatchObject({ ok: true })
+		expect(await session.command({ type: "thread.add", sheet, row: 1, col: 2, text: "an apple reply" })).toMatchObject({ ok: true })
+
+		expect(triples(await find(session, { text: "apple", lookIn: "notes" }))).toEqual([[sheet, 2, 0]])
+		expect(triples(await find(session, { text: "apple", lookIn: "comments" }))).toEqual([[sheet, 1, 2]])
+		expect(triples(await find(session, { text: "first", lookIn: "comments", wholeCell: true }))).toEqual([[sheet, 1, 2]])
+		// A thread's placeholder note is the thread's, not a note.
+		expect(triples(await find(session, { text: "first", lookIn: "notes" }))).toEqual([])
+		session.close()
+	})
+
+	it("matches the format of a given cell, every cell of it with nothing to find", async () => {
+		const { session } = await openKeys(BOOK)
+
+		expect(
+			await session.command({
+				type: "format.apply",
+				sheet: 0,
+				ranges: [
+					{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 },
+					{ startRow: 2, startCol: 1, endRow: 2, endCol: 1 },
+					{ startRow: 2, startCol: 0, endRow: 2, endCol: 0 }
+				],
+				patch: { bold: true }
+			})
+		).toMatchObject({ ok: true })
+
+		const format = (await session.query("find.format", { sheet: 0, row: 0, col: 0 })) ?? ""
+
+		expect(format).not.toBe("")
+		expect(triples(await find(session, { text: "apple", format }))).toEqual([
+			[0, 0, 0],
+			[0, 2, 1]
+		])
+		// No text: every cell so formatted, the empty one kept for its format too.
+		expect(triples(await find(session, { text: "", format, scope: { sheet: 0 } }))).toEqual([
+			[0, 0, 0],
+			[0, 2, 0],
+			[0, 2, 1]
+		])
+		// Replace All leaves cells formatted otherwise alone.
+		expect(
+			await session.command({
+				type: "find.replace",
+				scope: { sheet: 0 },
+				text: "apple",
+				replacement: "plum",
+				matchCase: false,
+				wholeCell: false,
+				format
+			})
+		).toMatchObject({ ok: true })
+		expect(triples(await find(session, { text: "plum", lookIn: "formulas" }))).toEqual([
+			[0, 0, 0],
+			[0, 2, 1]
+		])
+		expect(triples(await find(session, { text: "apple", lookIn: "formulas", scope: { sheet: 0 } }))).toEqual([])
+	})
+
+	it("keeps the format taken from a cell when that cell changes, and takes none from a missing sheet", async () => {
+		const { session } = await openKeys(BOOK)
+
+		expect(
+			await session.command({
+				type: "format.apply",
+				sheet: 0,
+				ranges: [
+					{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 },
+					{ startRow: 2, startCol: 1, endRow: 2, endCol: 1 }
+				],
+				patch: { bold: true }
+			})
+		).toMatchObject({ ok: true })
+
+		const format = (await session.query("find.format", { sheet: 0, row: 0, col: 0 })) ?? ""
+
+		// A1 restyled after the format was taken: the bold cells are still what it matches.
+		expect(
+			await session.command({
+				type: "format.apply",
+				sheet: 0,
+				ranges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 }],
+				patch: { bold: false }
+			})
+		).toMatchObject({ ok: true })
+		expect(triples(await find(session, { text: "apple", format }))).toEqual([[0, 2, 1]])
+		expect(await session.query("find.format", { sheet: 99, row: 0, col: 0 })).toBeNull()
+	})
+
+	it("matches notes by their text and their cell's format together", async () => {
+		const { session, sheets } = await openAnnotated(BOOK)
+		const sheet = sheets[0] ?? 0
+
+		expect(await session.command({ type: "note.set", sheet, row: 0, col: 0, text: "apple note" })).toMatchObject({ ok: true })
+		expect(await session.command({ type: "note.set", sheet, row: 1, col: 0, text: "apple too" })).toMatchObject({ ok: true })
+		expect(await session.command({ type: "note.set", sheet, row: 2, col: 0, text: "pear" })).toMatchObject({ ok: true })
+		expect(
+			await session.command({
+				type: "format.apply",
+				sheet,
+				ranges: [
+					{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 },
+					{ startRow: 2, startCol: 0, endRow: 2, endCol: 0 }
+				],
+				patch: { bold: true }
+			})
+		).toMatchObject({ ok: true })
+
+		const format = (await session.query("find.format", { sheet, row: 0, col: 0 })) ?? ""
+
+		expect(triples(await find(session, { text: "apple", lookIn: "notes", format }))).toEqual([[sheet, 0, 0]])
+		// No text: every note of a cell so formatted.
+		expect(triples(await find(session, { text: "", lookIn: "notes", format, scope: { sheet } }))).toEqual([
+			[sheet, 0, 0],
+			[sheet, 2, 0]
+		])
+		session.close()
+	})
+
 	it("searches a text file's cells as typed", async () => {
 		const { session } = await openKeys("name,qty\napple,3\nPineapple,=1+2\n")
 
@@ -495,6 +707,72 @@ describe("find.replace", () => {
 
 		expect(result.ok).toBe(true)
 		expect(result.ok ? result.change.state.canUndo : null).toBe(false)
+	})
+
+	it("types the replacement over every cell of a format when there is no text to find", async () => {
+		const { session } = await openKeys(BOOK)
+
+		expect(
+			await session.command({
+				type: "format.apply",
+				sheet: 0,
+				ranges: [
+					{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 },
+					{ startRow: 2, startCol: 0, endRow: 2, endCol: 1 }
+				],
+				patch: { bold: true }
+			})
+		).toMatchObject({ ok: true })
+
+		const format = (await session.query("find.format", { sheet: 0, row: 0, col: 0 })) ?? ""
+
+		// Replace on one match: that cell alone.
+		expect(
+			await session.command({
+				type: "find.replace",
+				scope: { sheet: 0 },
+				text: "",
+				replacement: "fig",
+				matchCase: false,
+				wholeCell: false,
+				cells: Uint32Array.of(0, 2, 1),
+				format
+			})
+		).toMatchObject({ ok: true })
+		expect(tileEntry(await firstTile(session, 0), 2, 1)?.text).toBe("fig")
+		expect(tileEntry(await firstTile(session, 0), 0, 0)?.text).toBe("apple")
+
+		// Replace All: every cell of the format, the one kept only for its format too; others left alone.
+		expect(
+			await session.command({
+				type: "find.replace",
+				scope: { sheet: 0 },
+				text: "",
+				replacement: "kiwi",
+				matchCase: false,
+				wholeCell: false,
+				format
+			})
+		).toMatchObject({ ok: true })
+
+		const tile = await firstTile(session, 0)
+
+		expect(tileEntry(tile, 0, 0)?.text).toBe("kiwi")
+		expect(tileEntry(tile, 2, 0)?.text).toBe("kiwi")
+		expect(tileEntry(tile, 2, 1)?.text).toBe("kiwi")
+		expect(tileEntry(tile, 1, 0)?.text).toBe("Pear")
+		// No text and no format: nothing to replace.
+		expect(
+			await session.command({
+				type: "find.replace",
+				scope: "workbook",
+				text: "",
+				replacement: "x",
+				matchCase: false,
+				wholeCell: false
+			})
+		).toMatchObject({ ok: true })
+		expect(tileEntry(await firstTile(session, 0), 1, 0)?.text).toBe("Pear")
 	})
 
 	it("replaces in a text file and undoes", async () => {

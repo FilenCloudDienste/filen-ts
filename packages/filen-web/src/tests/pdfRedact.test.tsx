@@ -100,9 +100,10 @@ describe("redaction rules", () => {
 		expect(addTerm(["a"], "  b ")).toEqual(["a", "b"])
 		expect(addTerm(["a"], "a")).toEqual(["a"])
 		expect(addTerm(["a"], "   ")).toEqual(["a"])
-		expect(findQuery({ terms: ["x"], matchCase: true, wholeWord: false, presets: ["emails"] })).toEqual({
+		expect(findQuery({ terms: ["x"], patterns: ["@@-####"], matchCase: true, wholeWord: false, presets: ["emails"] })).toEqual({
 			terms: [{ text: "x", matchCase: true, wholeWord: false }],
-			presets: ["emails"]
+			presets: ["emails"],
+			patterns: [{ text: "@@-####", matchCase: true, wholeWord: false }]
 		})
 	})
 
@@ -134,7 +135,7 @@ describe("redaction controls", () => {
 		fireEvent.click(screen.getByRole("button", { name: "previewPdfFindRedactSearch" }))
 
 		expect(onSearch).toHaveBeenCalledWith(
-			{ terms: [{ text: "Ada Lovelace", matchCase: true, wholeWord: false }], presets: ["phoneNumbers"] },
+			{ terms: [{ text: "Ada Lovelace", matchCase: true, wholeWord: false }], presets: ["phoneNumbers"], patterns: [] },
 			expect.objectContaining({ terms: ["Ada Lovelace"] })
 		)
 
@@ -161,6 +162,51 @@ describe("redaction controls", () => {
 		)
 		expect(screen.getByRole("button", { name: 'previewPdfFindRedactMark {"count":2}' })).toBeTruthy()
 		viewport.restore()
+	})
+
+	it("searches custom patterns and every ready-made search", () => {
+		const onSearch = vi.fn()
+
+		render(
+			<FindRedactPanel
+				findings={null}
+				searching={false}
+				failed={false}
+				onSearch={onSearch}
+				onMark={vi.fn()}
+				onClose={vi.fn()}
+			/>
+		)
+
+		const pattern = screen.getByLabelText("previewPdfFindRedactPatternLabel")
+
+		expect(pattern.getAttribute("aria-describedby")).toBeTruthy()
+		expect(screen.getByText("previewPdfFindRedactPatternHint")).toBeTruthy()
+		fireEvent.change(pattern, { target: { value: "@@-####" } })
+		fireEvent.submit(pattern)
+		expect(screen.getByRole("button", { name: 'previewPdfFindRedactRemovePattern {"pattern":"@@-####"}' })).toBeTruthy()
+		fireEvent.change(pattern, { target: { value: " ###-## " } })
+
+		for (const label of [
+			"previewPdfFindRedactCards",
+			"previewPdfFindRedactIbans",
+			"previewPdfFindRedactSsns",
+			"previewPdfFindRedactDates"
+		])
+			fireEvent.click(screen.getByLabelText(label))
+
+		fireEvent.click(screen.getByRole("button", { name: "previewPdfFindRedactSearch" }))
+		expect(onSearch).toHaveBeenCalledWith(
+			{
+				terms: [],
+				presets: ["creditCards", "ibans", "ssns", "dates"],
+				patterns: [
+					{ text: "@@-####", matchCase: false, wholeWord: false },
+					{ text: "###-##", matchCase: false, wholeWord: false }
+				]
+			},
+			expect.objectContaining({ patterns: ["@@-####", "###-##"] })
+		)
 	})
 
 	it("says a failed search failed, never that nothing matched", () => {

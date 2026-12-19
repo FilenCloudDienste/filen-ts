@@ -28,6 +28,12 @@ export interface PdfStampPlacement {
 	readonly source: "device" | "filen"
 }
 
+// Where a file attachment's icon goes (its top-left), waiting for the file.
+export interface PdfAttachPlacement {
+	readonly page: number
+	readonly at: PdfPoint
+}
+
 export interface PdfAnnotationState {
 	readonly selected: PdfAnnotationInfo | null
 	readonly commentsOpen: boolean
@@ -36,6 +42,8 @@ export interface PdfAnnotationState {
 	readonly image: PdfStampImage | null
 	// A place clicked for a picture not chosen yet: the host asks for one.
 	readonly imageWanted: PdfStampPlacement | null
+	// A place clicked for a file attachment: the host asks for the file.
+	readonly attachWanted: PdfAttachPlacement | null
 	readonly attachmentsOpen: boolean
 	// Every page's comment threads in page order, null until read; and the document's attachments, null until read
 	// (asked for while the attachments are open). Held here, not handed out by a method: a view compiled by the React
@@ -56,6 +64,7 @@ const INITIAL: PdfAnnotationState = {
 	hand: false,
 	image: null,
 	imageWanted: null,
+	attachWanted: null,
 	attachmentsOpen: false,
 	threads: null,
 	threadsStatus: "idle",
@@ -416,6 +425,10 @@ export class PdfAnnotationStore {
 
 	wantImage(placement: PdfStampPlacement | null): void {
 		this.set({ imageWanted: placement })
+	}
+
+	wantAttachment(placement: PdfAttachPlacement | null): void {
+		this.set({ attachWanted: placement })
 	}
 
 	setHand(hand: boolean): void {

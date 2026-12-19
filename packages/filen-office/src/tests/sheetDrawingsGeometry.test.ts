@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest"
 import { createGridAxis } from "../react/sheet/axis"
-import { anchorBox, anchorOf, draggedBox, placeOnScreen } from "../react/sheet/drawings/geometry"
+import { anchorBox, anchorOf, draggedBox, otherPanes, placeOnScreen } from "../react/sheet/drawings/geometry"
 import { gridView } from "../react/sheet/view"
 import type { DrawingAnchor } from "../core/xlsx/drawings/anchor"
 import type { SheetAxisLayout, SheetLayout } from "../core/sheet/protocol"
 
 // Drawing objects on the grid: an anchor's box through the axes the grid draws with (zoom, custom and hidden sizes,
-// past the extent), the anchor a dragged box gets back, and where a box shows with frozen panes.
+// past the extent), the anchor a dragged box gets back, and where a box shows with frozen panes and in a split window.
 
 function axisLayout(defaultSize: number, entries: readonly (readonly [number, number, number?])[] = []): SheetAxisLayout {
 	return {
@@ -106,5 +106,39 @@ describe("drawing geometry", () => {
 		expect(scrolled.clip.y).toBe(60)
 		expect(frozen.box.y).toBe(25)
 		expect(frozen.clip.y).toBe(20)
+	})
+
+	it("draws a box crossing a split in each pane that shows part of it, clipped to that pane", () => {
+		const flat = { cols: createGridAxis(axisLayout(64), 50, 1), rows: createGridAxis(axisLayout(20), 100, 1), scale: 1 }
+		const layout = {
+			headings: true,
+			rows: axisLayout(20),
+			cols: axisLayout(64),
+			pane: null,
+			split: { x: 0, y: 120, firstRow: 0, firstCol: 0, topRow: 6, leftCol: 0 }
+		} as unknown as SheetLayout
+		// Rows 2 to 20, across the split under row 6; the lower pane scrolled to row 10.
+		const chart = { x: 64, y: 40, width: 100, height: 360 }
+		const view = gridView(flat, layout, { top: 200, left: 0 }, 800, 600)
+		const placed = placeOnScreen(view, chart)
+		const others = otherPanes(view, chart)
+
+		// The upper pane: 20 px of column header, 120 px tall.
+		expect(placed.box.y).toBe(20 + 40)
+		expect(placed.clip).toMatchObject({ y: 20, height: 120 })
+		expect(others).toHaveLength(1)
+		expect(others[0]?.box.y).toBe(20 + 120 + 40 - 200)
+		expect(others[0]?.clip).toMatchObject({ y: 140, height: 600 - 140 })
+		expect(others[0]?.box.x).toBe(placed.box.x)
+
+		// One pane alone shows it: drawn there only, even when it starts above the upper pane's first row.
+		expect(otherPanes(view, { x: 64, y: 400, width: 100, height: 40 })).toHaveLength(0)
+
+		const away = gridView(flat, layout, { top: 200, left: 0, leadRow: 30 }, 800, 600)
+		const lower = placeOnScreen(away, chart)
+
+		expect(lower.clip.y).toBe(140)
+		expect(lower.box.y).toBe(20 + 120 + 40 - 200)
+		expect(otherPanes(away, chart)).toHaveLength(0)
 	})
 })

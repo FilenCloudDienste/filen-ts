@@ -241,5 +241,109 @@ export const previewDocxFormat = {
 	/** Docx editor — Language dialog field placeholder: the selection holds several languages or none */
 	previewDocxLanguageMixed: "Choose a language",
 	/** Docx editor — Language dialog switch: spelling skips the selected text (w:noProof) */
-	previewDocxLanguageNoProof: "Do not check spelling"
+	previewDocxLanguageNoProof: "Do not check spelling",
+	/** Docx editor — formatting command: hides the selected text (hidden text, shown only with formatting marks) */
+	previewDocxHidden: "Hidden",
+	/** Docx editor — Font dialog title and the label of its command */
+	previewDocxFontDialog: "Font",
+	/** Docx editor — formatting menu item opening the Font dialog */
+	previewDocxFontDialogAction: "Font…",
+	/** Docx editor — Font dialog description */
+	previewDocxFontDialogBody: "Underline, effects and character spacing of the selected text.",
+	/** Docx editor — Font dialog choice shown where the selected text holds several values */
+	previewDocxFontMixed: "Mixed",
+	/** Docx editor — Font dialog field */
+	previewDocxUnderlineStyle: "Underline style",
+	/** Docx editor — Font dialog field */
+	previewDocxUnderlineColor: "Underline color",
+	/** Docx editor — underline style: no underline */
+	previewDocxUnderlineNone: "None",
+	/** Docx editor — underline style */
+	previewDocxUnderlineSingle: "Single",
+	/** Docx editor — underline style: underlines words, not the spaces between them */
+	previewDocxUnderlineWords: "Words only",
+	/** Docx editor — underline style */
+	previewDocxUnderlineDouble: "Double",
+	/** Docx editor — underline style */
+	previewDocxUnderlineThick: "Thick",
+	/** Docx editor — underline style */
+	previewDocxUnderlineDotted: "Dotted",
+	/** Docx editor — underline style */
+	previewDocxUnderlineDottedHeavy: "Dotted heavy",
+	/** Docx editor — underline style */
+	previewDocxUnderlineDash: "Dashed",
+	/** Docx editor — underline style */
+	previewDocxUnderlineDashedHeavy: "Dashed heavy",
+	/** Docx editor — underline style */
+	previewDocxUnderlineDashLong: "Long dashes",
+	/** Docx editor — underline style */
+	previewDocxUnderlineDashLongHeavy: "Long dashes heavy",
+	/** Docx editor — underline style */
+	previewDocxUnderlineDotDash: "Dot dash",
+	/** Docx editor — underline style */
+	previewDocxUnderlineDashDotHeavy: "Dot dash heavy",
+	/** Docx editor — underline style */
+	previewDocxUnderlineDotDotDash: "Dot dot dash",
+	/** Docx editor — underline style */
+	previewDocxUnderlineDashDotDotHeavy: "Dot dot dash heavy",
+	/** Docx editor — underline style */
+	previewDocxUnderlineWave: "Wave",
+	/** Docx editor — underline style */
+	previewDocxUnderlineWavyHeavy: "Wave heavy",
+	/** Docx editor — underline style */
+	previewDocxUnderlineWavyDouble: "Double wave",
+	/** Docx editor — Font dialog section heading */
+	previewDocxFontEffects: "Effects",
+	/** Docx editor — Font dialog effect: outlined letters */
+	previewDocxFontOutline: "Outline",
+	/** Docx editor — Font dialog effect: letters with a shadow */
+	previewDocxFontShadow: "Shadow",
+	/** Docx editor — Font dialog effect: letters raised off the page */
+	previewDocxFontEmboss: "Emboss",
+	/** Docx editor — Font dialog effect: letters pressed into the page */
+	previewDocxFontEngrave: "Engrave",
+	/** Docx editor — Font dialog section heading: scale, spacing, position, kerning */
+	previewDocxFontAdvanced: "Advanced",
+	/** Docx editor — Font dialog field: horizontal scale of the characters, percent */
+	previewDocxFontScale: "Scale (%)",
+	/** Docx editor — Font dialog character spacing choice */
+	previewDocxFontSpacingNormal: "Normal",
+	/** Docx editor — Font dialog character spacing choice */
+	previewDocxFontSpacingExpanded: "Expanded",
+	/** Docx editor — Font dialog character spacing choice */
+	previewDocxFontSpacingCondensed: "Condensed",
+	/** Docx editor — Font dialog field: amount in points of the spacing or position beside it */
+	previewDocxFontBy: "By (pt)",
+	/** Docx editor — Font dialog field: baseline position of the text */
+	previewDocxFontPosition: "Position",
+	/** Docx editor — Font dialog position choice */
+	previewDocxFontPositionNormal: "Normal",
+	/** Docx editor — Font dialog position choice: text above the baseline */
+	previewDocxFontPositionRaised: "Raised",
+	/** Docx editor — Font dialog position choice: text below the baseline */
+	previewDocxFontPositionLowered: "Lowered",
+	/** Docx editor — Font dialog switch */
+	previewDocxFontKerning: "Kerning for fonts",
+	/** Docx editor — Font dialog field: smallest font size kerned, points */
+	previewDocxFontKernFrom: "Points and above",
+	/** Docx editor — Change case menu item: capitalizes each sentence's first letter */
+	previewDocxCaseSentence: "Sentence case.",
+	/** Docx editor — Change case menu item */
+	previewDocxCaseLower: "lowercase",
+	/** Docx editor — Change case menu item */
+	previewDocxCaseUpper: "UPPERCASE",
+	/** Docx editor — Change case menu item */
+	previewDocxCaseTitle: "Capitalize Each Word",
+	/** Docx editor — Change case menu item: swaps the case of every letter */
+	previewDocxCaseToggle: "tOGGLE cASE",
+	/** Docx editor — formatting command: moves the selected paragraphs up or down */
+	previewDocxMoveParagraph: "Move paragraph",
+	/** Docx editor — keyboard shortcut: moves the selected paragraphs above the one before */
+	previewDocxKeyMoveParagraphUp: "Move paragraph up",
+	/** Docx editor — keyboard shortcut: moves the selected paragraphs below the one after */
+	previewDocxKeyMoveParagraphDown: "Move paragraph down",
+	/** Docx editor — keyboard shortcut */
+	previewDocxKeyNonBreakingSpace: "Insert nonbreaking space",
+	/** Docx editor — keyboard shortcut */
+	previewDocxKeyNonBreakingHyphen: "Insert nonbreaking hyphen"
 } as const

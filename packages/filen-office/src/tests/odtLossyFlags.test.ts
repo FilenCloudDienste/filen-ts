@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { bytesSource } from "@filen/office/core/opc"
 import { translateOdt } from "../core/odt/index"
+import { convertText } from "../core/convert/text/index"
 import { exifJpeg, odtBytes, translated } from "./odtFixtures"
 
 // What an ODT translation approximates is flagged on the blocks that show it, and only there; a document nested
@@ -180,5 +181,30 @@ describe("ODT lossy flags", () => {
 
 		expect(starts.length).toBeGreaterThanOrEqual(4)
 		expect(starts).toEqual([...starts].sort((a, b) => a - b))
+	})
+})
+
+describe("ODT macros", () => {
+	it("counts a Basic library the WordprocessingML package cannot hold, and a .docx conversion reports it", async () => {
+		const basic = {
+			body: "<text:p>a</text:p>",
+			extra: [
+				{
+					name: "Basic/Standard/Module1.xml",
+					data: new TextEncoder().encode(
+						'<?xml version="1.0" encoding="UTF-8"?><script:module xmlns:script="http://openoffice.org/2000/script" script:name="Module1" script:language="StarBasic">Sub Main\nEnd Sub</script:module>'
+					)
+				}
+			]
+		}
+
+		expect((await translated(basic)).lossy.get("macros")).toBe(1)
+		expect((await translated({ body: "<text:p>a</text:p>" })).lossy.has("macros")).toBe(false)
+
+		const converted = await convertText(odtBytes(basic), "odt", "docx")
+
+		if (!converted.ok) throw new Error(converted.refusal.message)
+
+		expect(converted.lossy.features).toContainEqual({ kind: "macros", count: 1 })
 	})
 })

@@ -1,11 +1,14 @@
 import type { Bytes } from "./bytes"
 import { DocError } from "./errors"
+import { documentCodepage } from "./word6"
 
 // [MS-DOC] §2.5.1 Fib: FibBase, FibRgW97, FibRgLw97, FibRgFcLcbBlob, FibRgCswNew.
 
 export const WORD_IDENT = 0xa5ec
 // The first nFib with the Word 97 Fib layout; earlier (Word 6 = 0x65, Word 95 = 0x68) lay the Fib out differently.
 export const NFIB_WORD97 = 0x00c1
+// Word 6.0; Word 2 and earlier lay out even FibBase differently.
+export const NFIB_WORD6 = 0x0065
 
 // Indexes of the fc/lcb pairs in FibRgFcLcb97 (§2.5.6), in file order.
 export const FC = {
@@ -102,6 +105,8 @@ export interface DocCcp {
 	readonly text: number
 	readonly ftn: number
 	readonly hdd: number
+	// ccpMcr: zero from Word 97 on.
+	readonly mcr: number
 	readonly atn: number
 	readonly edn: number
 	readonly txbx: number
@@ -134,6 +139,8 @@ export interface DocFib {
 	readonly ccp: DocCcp
 	// The fc and lcb of one FibRgFcLcb pair; [0, 0] past the pairs the file has.
 	fcLcb(name: FcName): readonly [fc: number, lcb: number]
+	// Set for a Word 6/95 file (its structures are in the WordDocument stream, its text 8-bit).
+	readonly word6: DocWord6 | undefined
 }
 
 const FIB_BASE = 32
@@ -144,7 +151,7 @@ export function readFib(word: Bytes): DocFib {
 	const ident = word.u16(0)
 	const baseNFib = word.u16(2)
 
-	// Word 6 and earlier write wIdent 0xA5DC.
+	// Word 6 and earlier may write wIdent 0xA5DC.
 	if (ident !== WORD_IDENT && !(ident === 0xa5dc && baseNFib < NFIB_WORD97)) {
 		throw new DocError("badSignature", `FibBase.wIdent is 0x${ident.toString(16)}`)
 	}
@@ -155,9 +162,8 @@ export function readFib(word: Bytes): DocFib {
 	const lKey = word.u32(14)
 	const fEncrypted = (flags & 0x0100) !== 0
 
-	// Word 6/95 files carry their nFib in FibBase too, and their Fib differs from here on.
-	if (baseNFib < NFIB_WORD97) {
-		throw new DocError("legacyVersion", `nFib 0x${baseNFib.toString(16)} predates the Word 97 file format`, { nFib: baseNFib })
+	if (baseNFib < NFIB_WORD6) {
+		throw new DocError("legacyVersion", `nFib 0x${baseNFib.toString(16)} predates the Word 6 file format`, { nFib: baseNFib })
 	}
 
 	const base = {
@@ -177,10 +183,13 @@ export function readFib(word: Bytes): DocFib {
 		lKey
 	}
 
+	// Word 6/95 files carry their nFib in FibBase too, and their Fib differs from here on.
+	if (baseNFib < NFIB_WORD97) return readFib6(word, base, baseNFib)
+
 	// Past FibBase an encrypted file is ciphertext (the first 68 bytes stay clear for RC4; see [MS-DOC] §2.2.6.2),
 	// so the caller refuses before reading further.
 	if (fEncrypted) {
-		return { ...base, nFib: baseNFib, lidFE: 0, cbMac: 0, ccp: EMPTY_CCP, fcLcb: () => [0, 0] }
+		return { ...base, nFib: baseNFib, lidFE: 0, cbMac: 0, ccp: EMPTY_CCP, fcLcb: () => [0, 0], word6: undefined }
 	}
 
 	let at = FIB_BASE
@@ -204,6 +213,7 @@ export function readFib(word: Bytes): DocFib {
 		text: Math.max(0, lw(3)),
 		ftn: Math.max(0, lw(4)),
 		hdd: Math.max(0, lw(5)),
+		mcr: 0,
 		atn: Math.max(0, lw(7)),
 		edn: Math.max(0, lw(8)),
 		txbx: Math.max(0, lw(9)),
@@ -235,6 +245,7 @@ export function readFib(word: Bytes): DocFib {
 		lidFE,
 		cbMac,
 		ccp,
+		word6: undefined,
 		fcLcb(name: FcName): readonly [number, number] {
 			const index = FC[name]
 
@@ -245,4 +256,79 @@ export function readFib(word: Bytes): DocFib {
 	}
 }
 
-const EMPTY_CCP: DocCcp = { text: 0, ftn: 0, hdd: 0, atn: 0, edn: 0, txbx: 0, hdrTxbx: 0 }
+const EMPTY_CCP: DocCcp = { text: 0, ftn: 0, hdd: 0, mcr: 0, atn: 0, edn: 0, txbx: 0, hdrTxbx: 0 }
+
+// What the Word 6/95 Fib adds to DocFib.
+export interface DocWord6 {
+	// The main text of a file never fast-saved lies at [fcMin, fcMac) of the WordDocument stream, with no Clx.
+	readonly fcMin: number
+	readonly fcMac: number
+	// The first FKP page and the page count of each bin table: a PlcfBte with fewer entries than its count was
+	// left incomplete, and the pages run on from the first.
+	readonly pnChpFirst: number
+	readonly pnPapFirst: number
+	readonly cpnBteChp: number
+	readonly cpnBtePap: number
+	// The document's code page: of chse (256 = Macintosh), else of the language.
+	readonly codepage: number
+}
+
+// FibRgFcLcb pairs 0..37 start at 0x58; after them come five 16-bit fields, then the pairs that Word 97 numbers from
+// 38 on, in Word 97's order. Pairs Word 6 leaves unused (Word 97 reuses those slots) and pairs past the Fib read as
+// absent.
+const PAIRS_AT = 0x58
+const LATER_PAIRS_AT = 0x192
+const FIRST_LATER_PAIR = 38
+const PAIR_LIMIT = FC.plcffldHdrTxbx + 1
+const UNUSED_PAIRS: ReadonlySet<number> = new Set([FC.plcSpaMom, FC.plcSpaHdr, FC.dggInfo, FC.plcfSpl])
+const FIB_SIZE = LATER_PAIRS_AT + 8 * (PAIR_LIMIT - FIRST_LATER_PAIR)
+
+// The Word 6/95 Fib (FibBase is shared with Word 97 up to lKey).
+function readFib6(word: Bytes, base: Omit<DocFib, "nFib" | "lidFE" | "cbMac" | "ccp" | "fcLcb" | "word6">, nFib: number): DocFib {
+	if (base.fEncrypted) throw new DocError("encrypted", "the Word 6/95 document is encrypted", { encryption: "unknown" })
+
+	word.check(0, FIB_SIZE, "Word 6/95 Fib")
+
+	const chse = word.u16(0x14)
+	const lw = (at: number): number => Math.max(0, word.i32(at))
+	const ccp: DocCcp = {
+		text: lw(0x34),
+		ftn: lw(0x38),
+		hdd: lw(0x3c),
+		mcr: lw(0x40),
+		atn: lw(0x44),
+		edn: lw(0x48),
+		txbx: lw(0x4c),
+		hdrTxbx: lw(0x50)
+	}
+
+	return {
+		...base,
+		// Neither the 1Table bit nor the Far East flag exists before Word 97.
+		fWhichTblStm: false,
+		fFarEast: false,
+		fObfuscated: false,
+		nFib,
+		lidFE: 0,
+		cbMac: word.u32(0x20),
+		ccp,
+		word6: {
+			fcMin: word.u32(0x18),
+			fcMac: word.u32(0x1c),
+			pnChpFirst: word.u16(0x18a),
+			pnPapFirst: word.u16(0x18c),
+			cpnBteChp: word.u16(0x18e),
+			cpnBtePap: word.u16(0x190),
+			codepage: documentCodepage(base.lid, chse)
+		},
+		fcLcb(name: FcName): readonly [number, number] {
+			const index = FC[name]
+
+			if (index >= PAIR_LIMIT || UNUSED_PAIRS.has(index)) return [0, 0]
+
+			const at = index < FIRST_LATER_PAIR ? PAIRS_AT + 8 * index : LATER_PAIRS_AT + 8 * (index - FIRST_LATER_PAIR)
+
+			return [word.u32(at), word.u32(at + 4)]
+		}
+	}
+}

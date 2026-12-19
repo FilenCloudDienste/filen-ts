@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import { contentStrings, parseContent, sectionEnd, spliceContent, writeOperation } from "../core/pdfedit/contentStream"
 import {
+	compilePattern,
 	coveredWords,
 	decodeXmlText,
 	foldCase,
@@ -8,6 +9,7 @@ import {
 	forEachCoveredPixel,
 	glyphCore,
 	matchedTerm,
+	matchPattern,
 	matchPreset,
 	matchTerm,
 	pdfTextString,
@@ -16,7 +18,8 @@ import {
 	streamReadings,
 	utf8Text,
 	verifiedTerms,
-	type RedactionFinding
+	type RedactionFinding,
+	type RedactionPreset
 } from "../core/pdfedit/redactVerify"
 import { budget } from "./timing"
 
@@ -130,6 +133,95 @@ describe("terms and presets", () => {
 		])
 	})
 
+	it("finds card numbers, IBANs, SSNs and dates only when their check digits or ranges hold", () => {
+		const found = (value: string, preset: RedactionPreset) =>
+			matchPreset(value, preset).map(match => value.slice(match.start, match.end))
+
+		expect(
+			found(
+				"Visa 4111 1111 1111 1111, Amex 3782-822463-10005, plain 5555555555554444; bad 4111 1111 1111 1112, mixed 4111-1111 1111 1111, 4111 1111 1111 1111 12 items",
+				"creditCards"
+			)
+		).toEqual(["4111 1111 1111 1111", "3782-822463-10005", "5555555555554444", "4111 1111 1111 1111"])
+		expect(found("Amex 3782-8224-6310-005", "creditCards")).toEqual(["3782-8224-6310-005"])
+		expect(
+			found(
+				"Pay to DE89 3704 0044 0532 0130 00 or GB82WEST12345698765432 now; not DE89 3704 0044 0532 0130 01, iban gb82 west 1234 5698 7654 32",
+				"ibans"
+			)
+		).toEqual(["DE89 3704 0044 0532 0130 00", "GB82WEST12345698765432", "gb82 west 1234 5698 7654 32"])
+		expect(found("Pay DE89 3704 0044 0532 0130 00 ABCD today", "ibans")).toEqual(["DE89 3704 0044 0532 0130 00"])
+		expect(found("AT61 1904 3002 3457 3201 from your account", "ibans")).toEqual(["AT61 1904 3002 3457 3201"])
+		expect(found("Card 4111 1111 1111 1111 2 15", "creditCards")).toEqual(["4111 1111 1111 1111"])
+		expect(found("Qty 2 4111 1111 1111 1111", "creditCards")).toEqual(["4111 1111 1111 1111"])
+		expect(found("12345678 4111 1111 1111 1111", "creditCards")).toEqual(["4111 1111 1111 1111"])
+		expect(found(Array.from({ length: 31 }, (_, index) => index + 1).join(" "), "creditCards")).toEqual([])
+		expect(found("15 16 17 18 19 20 21 22", "creditCards")).toEqual([])
+		expect(
+			found(
+				"SSN 123-45-6789 or 123 45 6789; not 000-12-3456, 666-12-3456, 912-34-5678, 123-00-4567, 123-45-0000, 123-45 6789, 123456789, 1-123-45-6789",
+				"ssns"
+			)
+		).toEqual(["123-45-6789", "123 45 6789"])
+		expect(
+			found(
+				"On 2026-11-14, 14/11/2026, 11.14.26, 14 November 2026, Nov. 3rd, 2026 and March 9 2026; not 2026-13-40, 45/45/2026, v1.2.3, 1.2.3.4, 40 March 2026",
+				"dates"
+			)
+		).toEqual(["2026-11-14", "14/11/2026", "11.14.26", "14 November 2026", "Nov. 3rd, 2026", "March 9 2026"])
+	})
+
+	it("matches custom patterns: # digit, @ letter, ? letter or digit, white space runs, escapes", () => {
+		const found = (value: string, text: string, matchCase = false, wholeWord = false) => {
+			const compiled = compilePattern({ text, matchCase, wholeWord })
+
+			return compiled === null ? null : matchPattern(value, compiled).map(match => value.slice(match.start, match.end))
+		}
+
+		expect(found("Case AB-1234, ab-9876 and AB-12345", "@@-####")).toEqual(["AB-1234", "ab-9876", "AB-1234"])
+		expect(found("Case AB-1234, ab-9876 and AB-12345", "@@-####", true, true)).toEqual(["AB-1234", "ab-9876"])
+		expect(found("Case AB-1234, ab-9876", "AB-####", true)).toEqual(["AB-1234"])
+		expect(found("ID x9Z and a#1", "??? ")).toEqual(["x9Z", "and"])
+		expect(found("Ref a#1 or a71", "a\\##")).toEqual(["a#1"])
+		expect(found("Total (1.5) or 125", "(#.#)")).toEqual(["(1.5)"])
+		expect(found("Acct 12\u00a0  34 and 12 x 34", "## ##")).toEqual(["12\u00a0  34"])
+		expect(found("anything", "   ")).toBeNull()
+		expect(found("anything", "")).toBeNull()
+		// Arabic-Indic digits are digits too.
+		expect(found("رقم ١٢٣", "###")).toEqual(["١٢٣"])
+	})
+
+	it("matches custom patterns on letters stored as base letter plus combining mark", () => {
+		const found = (value: string, text: string, wholeWord = false) => {
+			const compiled = compilePattern({ text, matchCase: false, wholeWord })
+
+			return compiled === null ? null : matchPattern(value, compiled).map(match => value.slice(match.start, match.end))
+		}
+		const decomposed = "Herr Mu\u0308ller, Nr. 12"
+
+		expect(found(decomposed, "@@@@@@")).toEqual(["Mu\u0308ller"])
+		expect(found(decomposed, "@@@@@@", true)).toEqual(["Mu\u0308ller"])
+		expect(found(decomposed, "@@@", true)).toEqual([])
+		expect(found(decomposed, "@@@@ @u\u0308@@@@")).toEqual(["Herr Mu\u0308ller"])
+		expect(found(decomposed, "M\u00fc@@@@", true)).toEqual(["Mu\u0308ller"])
+		// A mark NFC cannot compose stays with its letter.
+		expect(found("Name: Bq\u0301x Doe", "@@@", true)).toEqual(["Bq\u0301x", "Doe"])
+		expect(found("Name: Bq\u0301x Doe", "@@", true)).toEqual([])
+		expect(found("x\u0301 ab", "@\u0301")).toEqual(["x\u0301"])
+	})
+
+	it("matches a pattern in linear time however it is written", () => {
+		const compiled = compilePattern({ text: "? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? !", matchCase: false, wholeWord: true })
+		const value = "a ".repeat(50_000)
+
+		if (compiled === null) throw new Error("pattern did not compile")
+
+		const start = performance.now()
+
+		expect(matchPattern(value, compiled)).toEqual([])
+		expect(performance.now() - start).toBeLessThan(budget(2000))
+	})
+
 	it("verifies a term only while all its findings stay marked; preset hits count literally", () => {
 		const finding = (id: string, source: RedactionFinding["source"], value = "x"): RedactionFinding => ({
 			id,
@@ -147,12 +239,15 @@ describe("terms and presets", () => {
 			finding("0:1", { kind: "term", index: 1 }),
 			finding("0:2", { kind: "term", index: 1 }),
 			finding("0:3", { kind: "preset", preset: "emails" }, "a@b.io"),
-			finding("0:4", { kind: "preset", preset: "emails" }, "a@b.io")
+			finding("0:4", { kind: "preset", preset: "emails" }, "a@b.io"),
+			finding("0:5", { kind: "pattern", index: 0 }, "AB-1234"),
+			finding("0:6", { kind: "pattern", index: 0 }, "AB-9876")
 		]
 
-		expect(verifiedTerms(terms, findings, new Set(["0:0", "0:1", "0:3"]))).toEqual([
+		expect(verifiedTerms(terms, findings, new Set(["0:0", "0:1", "0:3", "0:5"]))).toEqual([
 			terms[0],
-			{ text: "a@b.io", matchCase: true, wholeWord: false }
+			{ text: "a@b.io", matchCase: true, wholeWord: false },
+			{ text: "AB-1234", matchCase: true, wholeWord: false }
 		])
 	})
 })

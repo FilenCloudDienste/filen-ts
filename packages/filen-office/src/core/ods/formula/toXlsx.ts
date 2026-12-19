@@ -1,6 +1,12 @@
 import { functionPrefix } from "../../sheet/functions/catalogue"
 import { SHEET_MAX_COLS, SHEET_MAX_FORMULA_TEXT, SHEET_MAX_ROWS } from "../../sheet/protocol"
-import { calledFunctions, prefixParameters, sheetNameNeedsQuotes, wellFormedFormula } from "../../sheet/refs/formulaRefs"
+import {
+	calledFunctions,
+	isOpenDocumentCall,
+	prefixParameters,
+	sheetNameNeedsQuotes,
+	wellFormedFormula
+} from "../../sheet/refs/formulaRefs"
 import { columnIndex, columnName } from "../../sheet/refs/cellRef"
 
 // OpenFormula (ODF 1.3 Part 4) as the store's formula grammar (SpreadsheetML file syntax without "="): references
@@ -22,6 +28,10 @@ const RENAMED: ReadonlyMap<string, string> = new Map([
 	["LEGACY.TDIST", "TDIST"],
 	["LEGACY.TINV", "TINV"],
 	["CHISQINV", "CHISQ.INV"],
+	// Part 4 §6.18.11: the left tail with a Cumulative flag defaulting to TRUE, which Excel's CHISQ.DIST requires.
+	["CHISQDIST", "CHISQ.DIST"],
+	// Part 4 §6.18.6 B(Trials; Probability; T1 [; T2]), which LibreOffice writes as BINOM.DIST.RANGE.
+	["B", "BINOM.DIST.RANGE"],
 	["ERRORTYPE", "ERROR.TYPE"],
 	// Part 4's FDIST and FINV are the left tail with a Cumulative flag (§6.18.22, §6.18.24), Excel's F.DIST and F.INV;
 	// LEGACY.FDIST and LEGACY.FINV are Excel's FDIST and FINV. SKEWP is SKEW.P (§6.18.68).
@@ -35,27 +45,34 @@ const RENAMED: ReadonlyMap<string, string> = new Map([
 	["FLOOR", "FLOOR.MATH"]
 ])
 
-// Part 4 functions with no Excel counterpart of the same meaning. MULTIPLE.OPERATIONS has none either but is kept
-// under its own name, which the engine calculates in an OpenDocument spreadsheet alone (engineLacks); a conversion to
-// SpreadsheetML writes its results and refuses it elsewhere (callsOpenDocumentOnly).
+// Part 4 functions with no Excel counterpart of the same meaning. MULTIPLE.OPERATIONS and LibreOffice's own functions
+// the engine calculates (isOpenDocumentCall) have none either but are kept under their own names, calculated in an
+// OpenDocument spreadsheet alone (engineLacks); a conversion to SpreadsheetML writes their results and refuses them
+// elsewhere (callsOpenDocumentOnly).
 const NO_EQUIVALENT: ReadonlySet<string> = new Set([
 	// Its text is the formula in OpenFormula's syntax; Excel's FORMULATEXT gives its own.
 	"FORMULA",
-	"CHISQDIST",
-	"B",
 	"DDE",
-	"STYLE",
+	// The value the formula has come to where it is called: an order of evaluation no other grammar has.
 	"CURRENT",
-	"EASTERSUNDAY",
+	"ORG.OPENOFFICE.CURRENT",
+	// LibreOffice's add-in functions without their ORG.OPENOFFICE namespace: LibreOffice reads these spellings as no
+	// function, and SpreadsheetML has none of them.
 	"DAYSINMONTH",
 	"DAYSINYEAR",
 	"WEEKSINYEAR",
+	"ISLEAPYEAR",
 	"WEEKS",
 	"MONTHS",
 	"YEARS",
-	"ISLEAPYEAR",
 	"ROT13",
-	"ORG.OPENOFFICE.EASTERSUNDAY"
+	"STYLE"
+])
+
+// The arguments after which a call whose Cumulative argument Part 4 defaults to TRUE and Excel requires takes it.
+const CUMULATIVE_AFTER: ReadonlyMap<string, number> = new Map([
+	["FDIST", 3],
+	["CHISQDIST", 2]
 ])
 
 // Error literals both grammars share (§5.12; ECMA-376 Part 1 §18.17.2.4), matched where the scan stands.
@@ -248,18 +265,20 @@ function reference(body: string, shift?: ReferenceShift, spanning = false): Tran
 	return { text: `${prefix}${first.column}${first.row}:${second.column}${second.row}` }
 }
 
-const MULTIPLE_OPERATIONS = /MULTIPLE\.OPERATIONS\s*\(/i
+// A cheap test before the formula is read: every name isOpenDocumentCall takes holds one of these.
+const OPENDOCUMENT_ONLY = /MULTIPLE\.OPERATIONS|EASTERSUNDAY|ORG\.OPENOFFICE\./i
 
-// Whether a translated formula calls MULTIPLE.OPERATIONS, which no SpreadsheetML function stands for: the text is
-// for an OpenDocument spreadsheet alone.
+// Whether a translated formula calls one of an OpenDocument spreadsheet's own functions (isOpenDocumentCall), which no
+// SpreadsheetML function stands for: the text is for an OpenDocument spreadsheet alone.
 export function callsOpenDocumentOnly(text: string): boolean {
-	return MULTIPLE_OPERATIONS.test(text) && calledFunctions(text).some(name => name.toUpperCase() === "MULTIPLE.OPERATIONS")
+	return OPENDOCUMENT_ONLY.test(text) && calledFunctions(text).some(isOpenDocumentCall)
 }
 
 // A function's Excel name as a file stores it, null when it has none.
 export function excelFunction(name: string): string | null {
 	const upper = name.toUpperCase()
 
+	if (isOpenDocumentCall(upper)) return upper
 	if (/^(ORG\.OPENOFFICE\.|ORG\.LIBREOFFICE\.|COM\.SUN\.|ORG\.GNUMERIC\.)/.test(upper) || NO_EQUIVALENT.has(upper)) return null
 
 	const bare = upper.startsWith("COM.MICROSOFT.") ? upper.slice("COM.MICROSOFT.".length) : (RENAMED.get(upper) ?? upper)
@@ -279,8 +298,9 @@ interface SignedCall {
 interface Frame {
 	// Whether it is a function's argument list (else a group, or the formula itself).
 	readonly call: boolean
-	// FDIST's call: Part 4's Cumulative defaults to TRUE (§6.18.22), Excel's F.DIST has no default. Its arguments so far.
-	readonly cumulative: boolean
+	// FDIST's and CHISQDIST's call: Part 4's Cumulative defaults to TRUE (§6.18.22, §6.18.11), Excel's F.DIST and
+	// CHISQ.DIST have no default. The arguments after which it is written in, 0 for any other call.
+	readonly cumulative: number
 	args: number
 	readonly signed: SignedCall | null
 	// Where its content starts in the output, and where the reference expression under way starts: a union's
@@ -351,16 +371,16 @@ export function translateExpression(source: string, shift?: ReferenceShift): Tra
 		return true
 	}
 	let braces = 0
-	const frames: Frame[] = [{ call: false, cumulative: false, args: 1, signed: null, start: 0, chainStart: 0, union: false }]
+	const frames: Frame[] = [{ call: false, cumulative: 0, args: 1, signed: null, start: 0, chainStart: 0, union: false }]
 	// The output so far, in characters: a guard repeats arguments, so its length is checked as it grows.
 	let length = 0
 	// Whether the output ends with what a union may join (a reference, a name, or a parenthesis closed), and whether
 	// a union's "~" waits for its right operand.
 	let referenceEnd = false
 	let unionOpen = false
-	// The CEILING or FLOOR whose "(" comes next, and whether the call whose "(" comes next is FDIST.
+	// The CEILING or FLOOR whose "(" comes next, and the cumulative arguments of the call whose "(" comes next.
 	let signedNext: { name: string; at: number } | null = null
-	let cumulativeNext = false
+	let cumulativeNext = 0
 	// Excel's union is "," and needs parentheses of its own around its operands, unless a group's are exactly those.
 	const endChain = (frame: Frame, closing: boolean): void => {
 		if (!frame.union) return
@@ -447,10 +467,10 @@ export function translateExpression(source: string, shift?: ReferenceShift): Tra
 			const call = namesFunction(last)
 			const signed = call && signedNext !== null ? { ...signedNext, outputs: [out.length + 1], sources: [i + 1] } : null
 
-			const cumulative = call && cumulativeNext
+			const cumulative = call ? cumulativeNext : 0
 
 			signedNext = null
-			cumulativeNext = false
+			cumulativeNext = 0
 
 			if (!operand(c, false)) return { refused: "union" }
 
@@ -470,7 +490,7 @@ export function translateExpression(source: string, shift?: ReferenceShift): Tra
 			if (signed !== null && "refused" in signed) return signed
 
 			if (signed === null) {
-				if (frame.cumulative && frame.args === 3) push(",TRUE")
+				if (frame.cumulative > 0 && frame.args === frame.cumulative) push(",TRUE")
 
 				push(c)
 			} else {
@@ -537,7 +557,7 @@ export function translateExpression(source: string, shift?: ReferenceShift): Tra
 				if (name === null) return { refused: `function ${word}` }
 				if (braces === 0 && (upper === "CEILING" || upper === "FLOOR")) signedNext = { name, at: out.length }
 
-				cumulativeNext = upper === "FDIST"
+				cumulativeNext = CUMULATIVE_AFTER.get(upper) ?? 0
 				// A call may give a reference (INDEX, OFFSET): the ")" it ends with is one a union takes.
 				if (!operand(name, true)) return { refused: "union" }
 

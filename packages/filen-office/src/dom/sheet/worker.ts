@@ -1,4 +1,6 @@
 import { bytesSource, type ByteSource } from "../../core/opc/io"
+import { SLICE_MS, type Slicing } from "../../core/slicing"
+import { macrotaskYield } from "../platform"
 import type {
 	SheetAbortSignal,
 	SheetEvent,
@@ -57,6 +59,8 @@ function messageOf(error: unknown): string {
 
 export function serveSheetWorker(scope: SheetWorkerScope, opener: SheetOpener, jobs: Readonly<Record<string, SheetWorkerJob>> = {}): void {
 	const opens = new Map<number, Open>()
+	// Requests reach the worker only between macrotask turns: work that gives way to a queued call yields at them.
+	const turns: Slicing = { sliceMs: SLICE_MS, now: () => Date.now(), pause: macrotaskYield() }
 	const post = (message: FromSheetWorker, transfer: readonly ArrayBuffer[] = []): void => {
 		scope.post(message, transfer)
 	}
@@ -149,7 +153,7 @@ export function serveSheetWorker(scope: SheetWorkerScope, opener: SheetOpener, j
 				}
 
 				opens.set(s, entry)
-				void opener(bytesSource(message.bytes), { ...message.options, signal: entry.opening }, event(s), session => {
+				void opener(bytesSource(message.bytes), { ...message.options, turns, signal: entry.opening }, event(s), session => {
 					if (entry.closed) session.close()
 					else entry.session = session
 				}).then(

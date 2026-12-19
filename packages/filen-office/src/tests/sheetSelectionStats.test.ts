@@ -3,7 +3,8 @@ import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetRange } from "../core/sheet/p
 import { openKeys, sheetBody } from "./sheetKeysFixtures"
 import { budget, cpuMs } from "./timing"
 
-// The status bar's Count, Sum and Average of a selection (Excel's "View summary data on the status bar").
+// The status bar's Count, Numerical Count, Sum, Average, Minimum and Maximum of a selection (Excel's "View summary
+// data on the status bar").
 
 const range = (startRow: number, startCol: number, endRow: number, endCol: number): SheetRange => ({ startRow, startCol, endRow, endCol })
 const WHOLE = range(0, 0, SHEET_MAX_ROWS - 1, SHEET_MAX_COLS - 1)
@@ -17,7 +18,17 @@ describe("selection stats", () => {
 		const { session } = await openKeys({ sheets: [{ name: "One", body: sheetBody(rows) }] })
 		const stats = await session.query("selectionStats", { sheet: 0, ranges: [range(0, 0, 1, 2)] })
 
-		expect(stats).toMatchObject({ count: 5, numericCount: 3, sum: "6", average: "2", error: false })
+		expect(stats).toMatchObject({ count: 5, numericCount: 3, sum: "6", average: "2", min: "1", max: "3", error: false })
+	})
+
+	it("gives the least and greatest number, negatives included", async () => {
+		const { session } = await openKeys({ sheets: [{ name: "One", body: sheetBody([[-4, "x", 7.5, 0]]) }] })
+
+		expect(await session.query("selectionStats", { sheet: 0, ranges: [range(0, 0, 0, 3)] })).toMatchObject({
+			numericCount: 3,
+			min: "-4",
+			max: "7.5"
+		})
 	})
 
 	it("walks only the cells a whole-sheet selection holds", async () => {
@@ -42,6 +53,8 @@ describe("selection stats", () => {
 			numericCount: 2,
 			sum: "",
 			average: "",
+			min: "",
+			max: "",
 			error: true
 		})
 	})
@@ -84,6 +97,8 @@ describe("selection stats", () => {
 			numericCount: 2,
 			sum: "3.5",
 			average: "1.75",
+			min: "1",
+			max: "2.5",
 			error: false
 		})
 		expect(await session.query("selectionStats", { sheet: 0, ranges: [WHOLE] })).toMatchObject({ count: 5, error: true, sum: "" })

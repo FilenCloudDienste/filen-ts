@@ -113,6 +113,7 @@ const DESCRIPTIONS: Readonly<Record<SheetActionShortcut, ActionDef["descriptionK
 	toggleNote: "preview:previewSheetShortcutToggleNote",
 	deleteNote: "preview:previewSheetShortcutDeleteNote",
 	newComment: "preview:previewSheetShortcutNewComment",
+	spelling: "preview:previewSheetShortcutSpelling",
 	insertChart: "preview:previewSheetShortcutInsertChart",
 	insertPicture: "preview:previewSheetShortcutInsertPicture",
 	altText: "preview:previewSheetShortcutAltText",

@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 
 import { describe, expect, it, vi } from "vitest"
-import { renderHook, waitFor } from "@testing-library/react"
-import type { SheetOpened, SheetOpenResult } from "@filen/office/core/sheet"
+import { act, renderHook, waitFor } from "@testing-library/react"
+import type { SheetOpened, SheetOpenOptions, SheetOpenResult, SheetWritability } from "@filen/office/core/sheet"
 import type { DriveItem } from "@/features/drive/lib/item"
 
 // A spreadsheet that fails to open shows one text, so the diagnostic log is what tells the reasons apart.
@@ -13,7 +13,10 @@ const mocks = vi.hoisted(() => {
 	// One buffer across renders, as the preview cache holds it.
 	const digit: { current: () => Promise<SheetOpened> } = { current: () => Promise.reject(new Error("unset")) }
 
-	return { bytes: new Uint8Array([1, 2, 3]), result, digit, warn: vi.fn() }
+	// Each open's options, in order.
+	const options: SheetOpenOptions[] = []
+
+	return { bytes: new Uint8Array([1, 2, 3]), result, digit, options, warn: vi.fn() }
 })
 
 vi.mock("@/lib/log", () => ({ log: { warn: mocks.warn, info: vi.fn(), error: vi.fn(), debug: vi.fn() } }))
@@ -23,7 +26,9 @@ vi.mock("@/features/preview/hooks/usePreviewBytes", () => ({
 }))
 
 vi.mock("@/features/spreadsheet/lib/sheetHosts", () => ({
-	openSheet: () => {
+	openSheet: (_bytes: Uint8Array, options: SheetOpenOptions) => {
+		mocks.options.push(options)
+
 		const result = mocks.result.current
 
 		return result instanceof Error ? Promise.reject(result) : Promise.resolve(result)
@@ -119,7 +124,39 @@ describe("useSheetSession open failures", () => {
 	})
 })
 
+describe("useSheetSession on a digitally signed workbook", () => {
+	it("offers Edit anyway, which opens it again with its signatures set aside", async () => {
+		mocks.options.length = 0
+		mocks.result.current = opened(vi.fn(), { state: "viewOnly", reason: "signed" })
+		mocks.digit.current = () => Promise.resolve(mocks.result.current as SheetOpened)
+
+		const { result } = renderHook(() => useSheetSession(item, "signed"))
+
+		await waitFor(() => {
+			expect(result.current.status).toBe("ready")
+		})
+
+		const first = result.current
+
+		if (first.status !== "ready" || first.editAnyway === undefined) throw new Error("no Edit anyway")
+
+		expect(mocks.options.at(-1)?.editSigned).toBe(false)
+		mocks.result.current = opened(vi.fn(), { state: "unproven" })
+		act(first.editAnyway)
+
+		await waitFor(() => {
+			expect(result.current.status === "ready" && result.current.id !== first.id).toBe(true)
+		})
+		expect(mocks.options.at(-1)).toMatchObject({ editSigned: true, writeUnlocked: false })
+		expect(result.current.status === "ready" ? result.current.editAnyway : null).toBeUndefined()
+	})
+})
+
 // An opened workbook with just what the hook reads; `close` stands for the session's.
-function opened(close: () => void): SheetOpenResult {
-	return { kind: "opened", info: { kind: "xlsx" }, session: { close, configure: () => undefined } } as unknown as SheetOpenResult
+function opened(close: () => void, writability: SheetWritability = { state: "unproven" }): SheetOpenResult {
+	return {
+		kind: "opened",
+		info: { kind: "xlsx", writability, fileSharing: null },
+		session: { close, configure: () => undefined }
+	} as unknown as SheetOpenResult
 }

@@ -50,7 +50,7 @@ const cell = (value: string): string =>
 		? `<table:table-cell office:value-type="float" office:value="${value}"><text:p>${value}</text:p></table:table-cell>`
 		: `<table:table-cell office:value-type="string"><text:p>${value}</text:p></table:table-cell>`
 
-// B() is LibreOffice's binomial, which the engine's grammar does not take: only its cached result is shown.
+// FORMULA() gives a formula's OpenFormula text, which the engine does not calculate: only its cached result is shown.
 const kept = (formula: string): string =>
 	`<table:table-cell table:formula="${formula}" office:value-type="float" office:value="0.15625"><text:p>0.15625</text:p></table:table-cell>`
 
@@ -74,13 +74,13 @@ afterAll(() => {
 })
 
 describe("ODS formulas the model does not carry", () => {
-	const parts = { body: sheet(`<table:table-row>${kept("of:=B([.C5];0.5;1)")}<table:table-cell/>${cell("9")}</table:table-row>${DATA}`) }
+	const parts = { body: sheet(`<table:table-row>${kept("of:=FORMULA([.C5])")}<table:table-cell/>${cell("9")}</table:table-row>${DATA}`) }
 
 	for (const [label, command, formula] of [
-		["a column inserted before", { type: "axis.insert", axis: "cols", at: 0, count: 1 }, "of:=B([.D5];0.5;1)"],
-		["rows inserted above", { type: "axis.insert", axis: "rows", at: 1, count: 2 }, "of:=B([.C7];0.5;1)"],
-		["a row deleted above", { type: "axis.delete", axis: "rows", at: 1, count: 1 }, "of:=B([.C4];0.5;1)"],
-		["a column deleted before", { type: "axis.delete", axis: "cols", at: 1, count: 1 }, "of:=B([.B5];0.5;1)"]
+		["a column inserted before", { type: "axis.insert", axis: "cols", at: 0, count: 1 }, "of:=FORMULA([.D5])"],
+		["rows inserted above", { type: "axis.insert", axis: "rows", at: 1, count: 2 }, "of:=FORMULA([.C7])"],
+		["a row deleted above", { type: "axis.delete", axis: "rows", at: 1, count: 1 }, "of:=FORMULA([.C4])"],
+		["a column deleted before", { type: "axis.delete", axis: "cols", at: 1, count: 1 }, "of:=FORMULA([.B5])"]
 	] as const)
 		it(`moves the cell it reads with ${label}`, async () => {
 			const { session, sheets } = await open(parts)
@@ -101,31 +101,31 @@ describe("ODS formulas the model does not carry", () => {
 
 	it("shrinks a range it reads that loses some of its rows, as LibreOffice does", async () => {
 		const { session, sheets } = await open({
-			body: sheet(`<table:table-row>${kept("of:=B([.C2:.C6];0.5;1)")}</table:table-row>${DATA}`)
+			body: sheet(`<table:table-row>${kept("of:=FORMULA([.C2:.C6])")}</table:table-row>${DATA}`)
 		})
 
 		await ok(session, { type: "axis.delete", sheet: sheets[0] ?? 0, axis: "rows", at: 1, count: 2 })
 
-		expect(formulas(await saved(session))).toEqual(["of:=B([.C2:.C4];0.5;1)"])
+		expect(formulas(await saved(session))).toEqual(["of:=FORMULA([.C2:.C4])"])
 		session.close()
 	})
 
 	it("moves references to another sheet and follows its rename", async () => {
 		const { session, sheets } = await open({
-			body: sheet(DATA) + sheet(`<table:table-row>${kept("of:=B([$S.C5];0.5;1)+B([$S.$C$1:.$C$2];0.5;1)")}</table:table-row>`, "T")
+			body: sheet(DATA) + sheet(`<table:table-row>${kept("of:=FORMULA([$S.C5])+FORMULA([$S.$C$1:.$C$2])")}</table:table-row>`, "T")
 		})
 		const s = sheets[0] ?? 0
 
 		await ok(session, { type: "axis.insert", sheet: s, axis: "rows", at: 0, count: 1 })
 		await ok(session, { type: "sheet.rename", sheet: s, name: "Data sheet" })
 
-		expect(formulas(await saved(session))).toEqual(["of:=B([$'Data sheet'.C6];0.5;1)+B([$'Data sheet'.$C$2:.$C$3];0.5;1)"])
+		expect(formulas(await saved(session))).toEqual(["of:=FORMULA([$'Data sheet'.C6])+FORMULA([$'Data sheet'.$C$2:.$C$3])"])
 		session.close()
 	})
 
 	it("refuses deleting a sheet one of them reads", async () => {
 		const { session, sheets } = await open({
-			body: sheet(DATA) + sheet(`<table:table-row>${kept("of:=B([$S.C5];0.5;1)")}</table:table-row>`, "T")
+			body: sheet(DATA) + sheet(`<table:table-row>${kept("of:=FORMULA([$S.C5])")}</table:table-row>`, "T")
 		})
 		const result = await run(session, { type: "sheet.delete", sheet: sheets[0] ?? 0 })
 
@@ -135,7 +135,7 @@ describe("ODS formulas the model does not carry", () => {
 
 	it("refuses a sort or a cut moving one, which would land as its result alone", async () => {
 		const { session, sheets } = await open({
-			body: sheet(`<table:table-row>${kept("of:=B([.C5];0.5;1)")}<table:table-cell/>${cell("1")}</table:table-row>${DATA}`)
+			body: sheet(`<table:table-row>${kept("of:=FORMULA([.C5])")}<table:table-cell/>${cell("1")}</table:table-row>${DATA}`)
 		})
 		const result = await run(session, {
 			type: "sort.apply",
@@ -180,22 +180,22 @@ describe("ODS formulas the model does not carry", () => {
 })
 
 describe("ODS cells holding a formula the model does not carry, edited otherwise", () => {
-	const parts = { body: sheet(`<table:table-row>${kept("of:=B([.C5];0.5;1)")}<table:table-cell/>${cell("9")}</table:table-row>${DATA}`) }
+	const parts = { body: sheet(`<table:table-row>${kept("of:=FORMULA([.C5])")}<table:table-cell/>${cell("9")}</table:table-row>${DATA}`) }
 	const A1 = { startRow: 0, startCol: 0, endRow: 0, endCol: 0 }
 
 	for (const [label, commands, formula] of [
-		["made bold", [{ type: "format.apply", ranges: [A1], patch: { bold: true } }], "of:=B([.C5];0.5;1)"],
-		["given a number format", [{ type: "format.apply", ranges: [A1], patch: { numFmt: "0.00" } }], "of:=B([.C5];0.5;1)"],
-		["given a note", [{ type: "note.set", row: 0, col: 0, text: "hi" }], "of:=B([.C5];0.5;1)"],
-		["given a link", [{ type: "link.set", ranges: [A1], target: { url: "https://example.com" } }], "of:=B([.C5];0.5;1)"],
-		["merged with the cell beside it", [{ type: "merge.cells", ranges: [{ ...A1, endCol: 1 }] }], "of:=B([.C5];0.5;1)"],
+		["made bold", [{ type: "format.apply", ranges: [A1], patch: { bold: true } }], "of:=FORMULA([.C5])"],
+		["given a number format", [{ type: "format.apply", ranges: [A1], patch: { numFmt: "0.00" } }], "of:=FORMULA([.C5])"],
+		["given a note", [{ type: "note.set", row: 0, col: 0, text: "hi" }], "of:=FORMULA([.C5])"],
+		["given a link", [{ type: "link.set", ranges: [A1], target: { url: "https://example.com" } }], "of:=FORMULA([.C5])"],
+		["merged with the cell beside it", [{ type: "merge.cells", ranges: [{ ...A1, endCol: 1 }] }], "of:=FORMULA([.C5])"],
 		[
 			"made bold, then a column inserted before",
 			[
 				{ type: "format.apply", ranges: [A1], patch: { bold: true } },
 				{ type: "axis.insert", axis: "cols", at: 0, count: 1 }
 			],
-			"of:=B([.D5];0.5;1)"
+			"of:=FORMULA([.D5])"
 		]
 	] as const)
 		it(`keeps the formula of a cell ${label}`, async () => {
@@ -235,7 +235,7 @@ describe("ODS cells holding a formula the model does not carry, edited otherwise
 		})
 
 		expect(result.ok).toBe(true)
-		expect(formulas(await saved(session))).toEqual(["of:=B([.C5];0.5;1)"])
+		expect(formulas(await saved(session))).toEqual(["of:=FORMULA([.C5])"])
 		session.close()
 	})
 
@@ -341,14 +341,14 @@ describe("ODS ranges outside the cells", () => {
 	it("moves a named expression the engine does not take, refusing one relative to where it is used", async () => {
 		const names = (expression: string): string =>
 			`<table:named-expressions><table:named-expression table:name="Odd" table:expression="${expression}" table:base-cell-address="$S.$A$1"/></table:named-expressions>`
-		const absolute = await open(ranges(names("of:=B([$S.$C$5];0.5;1)")))
+		const absolute = await open(ranges(names("of:=FORMULA([$S.$C$5])")))
 
 		await ok(absolute.session, { type: "axis.insert", sheet: absolute.sheets[0] ?? 0, axis: "rows", at: 0, count: 1 })
 
-		expect(await saved(absolute.session)).toContain('table:expression="of:=B([$S.$C$6];0.5;1)"')
+		expect(await saved(absolute.session)).toContain('table:expression="of:=FORMULA([$S.$C$6])"')
 		absolute.session.close()
 
-		const relative = await open(ranges(names("of:=B([.C5];0.5;1)")))
+		const relative = await open(ranges(names("of:=FORMULA([.C5])")))
 		const result = await run(relative.session, { type: "axis.insert", sheet: relative.sheets[0] ?? 0, axis: "rows", at: 0, count: 1 })
 
 		expect(result.ok ? "ok" : result.refusal).toEqual({ reason: "unsupported", detail: "keptReferences" })
@@ -509,23 +509,23 @@ describe("The proof of what the model does not carry", () => {
 	const tables = [{ id: 0, name: "S" }]
 
 	it("refuses a formula lost from a cell still holding its result", () => {
-		const before = { tables, unheld: unheld([{ ...item("of:=B([.C5];0.5;1)"), cached: '[1,0.15625,""]' }]) }
+		const before = { tables, unheld: unheld([{ ...item("of:=FORMULA([.C5])"), cached: '[1,0.15625,""]' }]) }
 		const holding = (): string => '[1,0.15625,""]'
 
-		expect(unheldDifference(moved, before, { tables, unheld: unheld([item("of:=B([.D5];0.5;1)", 1)]) }, holding)).toBeNull()
+		expect(unheldDifference(moved, before, { tables, unheld: unheld([item("of:=FORMULA([.D5])", 1)]) }, holding)).toBeNull()
 		expect(unheldDifference(moved, before, { tables, unheld: unheld([]) }, holding)).toBe(
-			"S B1: its formula of:=B([.C5];0.5;1) is not read back"
+			"S B1: its formula of:=FORMULA([.C5]) is not read back"
 		)
 		// Overwritten: the formula goes with its result.
 		expect(unheldDifference(moved, before, { tables, unheld: unheld([]) }, () => '[1,5,""]')).toBeNull()
 	})
 
 	it("refuses a formula read back with the address it had before the column insert", () => {
-		const before = { tables, unheld: unheld([item("of:=B([.C5];0.5;1)")]) }
+		const before = { tables, unheld: unheld([item("of:=FORMULA([.C5])")]) }
 
-		expect(unheldDifference(moved, before, { tables, unheld: unheld([item("of:=B([.D5];0.5;1)", 1)]) })).toBeNull()
-		expect(unheldDifference(moved, before, { tables, unheld: unheld([item("of:=B([.C5];0.5;1)", 1)]) })).toBe(
-			"S B1: formula reads of:=B([.C5];0.5;1)"
+		expect(unheldDifference(moved, before, { tables, unheld: unheld([item("of:=FORMULA([.D5])", 1)]) })).toBeNull()
+		expect(unheldDifference(moved, before, { tables, unheld: unheld([item("of:=FORMULA([.C5])", 1)]) })).toBe(
+			"S B1: formula reads of:=FORMULA([.C5])"
 		)
 	})
 })

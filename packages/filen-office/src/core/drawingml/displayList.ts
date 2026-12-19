@@ -380,6 +380,19 @@ export type TextVertical = (typeof TEXT_VERTICALS)[number]
 
 export const isTextVertical = vocabulary(TEXT_VERTICALS)
 
+// ST_TextVertOverflowType and ST_TextHorzOverflowType.
+export const TEXT_VERTICAL_OVERFLOWS = ["overflow", "ellipsis", "clip"] as const
+
+export type TextVerticalOverflow = (typeof TEXT_VERTICAL_OVERFLOWS)[number]
+
+export const isTextVerticalOverflow = vocabulary(TEXT_VERTICAL_OVERFLOWS)
+
+export const TEXT_HORIZONTAL_OVERFLOWS = ["overflow", "clip"] as const
+
+export type TextHorizontalOverflow = (typeof TEXT_HORIZONTAL_OVERFLOWS)[number]
+
+export const isTextHorizontalOverflow = vocabulary(TEXT_HORIZONTAL_OVERFLOWS)
+
 // a:bodyPr, as input for text layout.
 export interface TextBodyProps {
 	readonly insets: Inset
@@ -396,6 +409,10 @@ export interface TextBodyProps {
 	// a:normAutofit fontScale and lnSpcReduction (fractions).
 	readonly fontScale: number
 	readonly lineSpacingReduction: number
+	// a:bodyPr vertOverflow and horzOverflow: text past the text rectangle spills (absent), is clipped at its edges, or
+	// (vertically) ends in an ellipsis on the last line that fits.
+	readonly verticalOverflow?: TextVerticalOverflow
+	readonly horizontalOverflow?: TextHorizontalOverflow
 }
 
 // ST_TextAlignType.

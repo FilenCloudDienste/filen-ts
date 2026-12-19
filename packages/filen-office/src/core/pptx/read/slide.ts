@@ -33,6 +33,7 @@ import { readMedia, type MediaFacts } from "./media"
 import { readTiming } from "./timing"
 import { readTransition } from "./transition"
 import { G, partReader, type PartReader } from "./xml"
+import { applyZooms, zoomObjects } from "./zoom"
 
 // A slide, layout, master, notes slide, notes master or handout master part (ECMA-376 Part 1 §19.3) into a
 // SlideNode: its own levels only (inheritance is resolved in core/presentation/inherit.ts). Geometry, fills, lines and
@@ -320,7 +321,11 @@ class ShapeReader {
 				const branch = this.branch(child)
 
 				if (branch >= 0) {
-					for (const shape of this.tree(branch, depth, !this.equationChoice(branch))) out.push(shape)
+					const shapes = this.tree(branch, depth, !this.equationChoice(branch))
+
+					if (r.is(branch, G.MC, "Fallback")) applyZooms(shapes, zoomObjects(r, child))
+
+					for (const shape of shapes) out.push(shape)
 				} else {
 					this.counted()
 					out.push({

@@ -5,6 +5,7 @@ import {
 	type PdfAnnotationInfo,
 	type PdfComment,
 	type PdfCommentThread,
+	type PdfPoint,
 	type PdfReviewState
 } from "../../../core/pdfedit/annotations"
 import { annotationId, colorOf, dateOf, isLocked, loadPage, NOT_COMMENTABLE, POINT_TYPES, RECT_TYPES, rectOf, textOf } from "./shared"
@@ -35,11 +36,23 @@ function opacityOf(object: PDFObject): number {
 	return value.isNumber() ? Math.min(1, Math.max(0, value.asNumber())) : 1
 }
 
+// A callout's anchor (the first point of its /CL), in page space; null for any other annotation.
+function anchorOf(annotation: PDFAnnotation, freeText: boolean): PdfPoint | null {
+	const line = freeText ? annotation.getObject().get("CL") : null
+
+	if (line === null || !line.isArray() || (line.length !== 4 && line.length !== 6)) return null
+
+	const point = annotation.getCalloutPoint()
+
+	return point !== undefined && Number.isFinite(point[0]) && Number.isFinite(point[1]) ? [point[0], point[1]] : null
+}
+
 function infoOf(annotation: PDFAnnotation, page: number): PdfAnnotationInfo {
 	const type = annotation.getType()
 	const object = annotation.getObject()
 	const markup = annotation.hasAuthor()
 	const freeText = type === "FreeText"
+	const anchor = anchorOf(annotation, freeText)
 
 	return {
 		page,
@@ -57,7 +70,8 @@ function infoOf(annotation: PDFAnnotation, page: number): PdfAnnotationInfo {
 		text: plainTextOf(annotation),
 		replyTo: referenced(object, "IRT"),
 		geometry: RECT_TYPES.has(type) ? "rect" : POINT_TYPES.has(type) ? "points" : null,
-		locked: isLocked(annotation)
+		locked: isLocked(annotation),
+		...(anchor === null ? {} : { anchor })
 	}
 }
 

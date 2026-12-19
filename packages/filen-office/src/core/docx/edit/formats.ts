@@ -129,8 +129,25 @@ export interface RunValues {
 	readonly doubleStrike: boolean
 	readonly caps: boolean
 	readonly smallCaps: boolean
+	// w:vanish: hidden text.
+	readonly vanish: boolean
+	readonly outline: boolean
+	readonly shadow: boolean
+	readonly emboss: boolean
+	readonly imprint: boolean
+	// The w:u style ("none" for none) and its colour, keyed as `color` is.
+	readonly underline: string
+	readonly underlineColor: string
+	// The underline colour shown: "auto" or "RRGGBB".
+	readonly underlineColorRgb: string
 	// Character spacing, twips.
 	readonly spacing: number
+	// Horizontal scale, percent.
+	readonly scale: number
+	// The size kerning starts at, half-points (0: off).
+	readonly kern: number
+	// Baseline raised (positive) or lowered, half-points.
+	readonly position: number
 	// Complex script content (w:rtl or w:cs): size and font are the w:szCs and w:cs ones.
 	readonly complex: boolean
 	// The language of the content's script (w:lang's w:bidi for complex script, else w:val); "" for none.
@@ -146,6 +163,8 @@ interface Formatting {
 	// The source w:rPr marks complex script content (w:rtl, w:cs).
 	readonly complexBase: boolean
 	readonly color: string | undefined
+	// The colour key of a direct underline's own colour.
+	readonly underlineColor: string | undefined
 	readonly values: Map<ParagraphFormat, RunValues>
 	readonly styleValues: Map<ParagraphFormat, RunValues>
 	// FormatResolver.toggles per paragraph format.
@@ -843,6 +862,7 @@ export class FormatResolver {
 
 			if (formatting === undefined) {
 				const color = marks.color.isInSet(own)
+				const underline = marks.underline.isInSet(own)?.attrs as ColorAttrs | undefined
 				const props = runPropsOf(own)
 
 				formatting = {
@@ -850,6 +870,11 @@ export class FormatResolver {
 					style: this.characterStyle(props.styleId ?? null),
 					complexBase,
 					color: color === undefined ? undefined : colorKey(color.attrs as ColorAttrs),
+					underlineColor:
+						underline !== undefined &&
+						(underline.value !== null || (underline.themeColor !== null && underline.themeColor !== "none"))
+							? colorKey(underline)
+							: undefined,
 					values: new Map(),
 					styleValues: new Map(),
 					toggles: new Map(),
@@ -906,7 +931,7 @@ export class FormatResolver {
 		if (values === undefined) {
 			const resolved = this.context.resolver.run(paragraph, formatting.props)
 
-			values = this.intern(resolved, formatting.color, formatting.complexBase || resolved.rtl || resolved.cs)
+			values = this.intern(resolved, formatting, formatting.complexBase || resolved.rtl || resolved.cs)
 			formatting.values.set(paragraph, values)
 		}
 
@@ -928,7 +953,12 @@ export class FormatResolver {
 		return values
 	}
 
-	private intern(resolved: ResolvedRunProps, directColor: string | undefined, complex: boolean): RunValues {
+	// `direct`: the direct colour keys (none for what the styles alone give).
+	private intern(
+		resolved: ResolvedRunProps,
+		direct: Pick<Formatting, "color" | "underlineColor"> | undefined,
+		complex: boolean
+	): RunValues {
 		let byKey = this.interned.get(resolved)
 
 		if (byKey === undefined) {
@@ -936,7 +966,9 @@ export class FormatResolver {
 			this.interned.set(resolved, byKey)
 		}
 
-		const key = `${directColor ?? ""}|${complex ? 1 : 0}`
+		const directColor = direct?.color
+		const underlineRgb = resolved.underline?.color ?? "auto"
+		const key = `${directColor ?? ""}|${direct?.underlineColor ?? ""}|${complex ? 1 : 0}`
 		let values = byKey.get(key)
 
 		if (values === undefined) {
@@ -953,7 +985,18 @@ export class FormatResolver {
 				doubleStrike: resolved.doubleStrike,
 				caps: resolved.caps,
 				smallCaps: resolved.smallCaps,
+				vanish: resolved.vanish,
+				outline: resolved.outline,
+				shadow: resolved.shadow,
+				emboss: resolved.emboss,
+				imprint: resolved.imprint,
+				underline: resolved.underline?.style ?? "none",
+				underlineColor: direct?.underlineColor ?? underlineRgb,
+				underlineColorRgb: underlineRgb,
 				spacing: resolved.spacing,
+				scale: resolved.scale,
+				kern: resolved.kern,
+				position: resolved.position,
 				complex,
 				language: (complex ? resolved.lang.bidi : resolved.lang.latin) ?? "",
 				noProof: resolved.noProof

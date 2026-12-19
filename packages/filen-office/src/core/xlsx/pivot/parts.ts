@@ -116,10 +116,18 @@ export interface PivotDefinition {
 	readonly rewriteRefusal: string | null
 	// Why its cells cannot be calculated here (what the app does not calculate), null when they can.
 	readonly refreshRefusal: string | null
+	// Every reason its cells cannot be calculated here (refreshRefusal is the first).
+	readonly refreshRefusals: ReadonlySet<string>
+	// Where the values' captions sit when there are several (§18.10.1.80 field x="-2"): the axis and the number of that
+	// axis's fields before them. Null when neither axis lists them.
+	readonly valuesField: { readonly axis: "row" | "column"; readonly at: number } | null
 	// The cache asks to be refreshed when the file opens (§18.10.1.3 refreshOnLoad): its records are the source's.
 	readonly refreshOnLoad: boolean
 	// Date range filters (a timeline's), by field.
 	readonly dateFilters: ReadonlyMap<number, PivotDateFilter>
+	// The text of the text items by key (itemKey) of each field hiding items or with a report filter item chosen; read
+	// only when asked for (memberTexts), empty otherwise.
+	readonly memberTexts: ReadonlyMap<number, ReadonlyMap<string, string>>
 }
 
 // A filter letting through a field's dates from `start` to `end` (serials, whole days, both included): §18.10.1.33
@@ -307,6 +315,12 @@ export function isoSerial(text: string, date1904: boolean): number {
 	return !date1904 && serial < 61 ? serial - 1 : serial
 }
 
+function cacheFieldNodes(document: XmlDocument): number[] {
+	const fields = childByLocal(document, document.documentElement(), "cacheFields")
+
+	return fields < 0 ? [] : childElements(document, fields).filter(entry => document.localName(entry) === "cacheField")
+}
+
 // A cache field's shared items as cells, and whether they are dates (d items).
 export function cacheFieldCells(
 	cache: Uint8Array,
@@ -314,8 +328,7 @@ export function cacheFieldCells(
 	date1904: boolean
 ): { readonly cells: PivotCell[]; readonly dates: boolean } {
 	const document = parseXml(cache)
-	const fields = childByLocal(document, document.documentElement(), "cacheFields")
-	const node = (fields < 0 ? [] : childElements(document, fields).filter(entry => document.localName(entry) === "cacheField"))[field]
+	const node = cacheFieldNodes(document)[field]
 	const shared = node === undefined ? -1 : childByLocal(document, node, "sharedItems")
 	const items = shared < 0 ? [] : childElements(document, shared)
 
@@ -422,18 +435,26 @@ function rawOf(document: XmlDocument, node: number): string | null {
 const FUNCTIONS: ReadonlySet<string> = new Set(PIVOT_FUNCTIONS)
 
 // The table `table` (pivotTableDefinition) with its cache `cache` (pivotCacheDefinition, null when unread).
-export function readPivotDefinition(table: Uint8Array, cache: Uint8Array | null, date1904: boolean): PivotDefinition {
+// `memberTexts` also reads the text of the items its fields hide or choose (PivotDefinition.memberTexts).
+export function readPivotDefinition(
+	table: Uint8Array,
+	cache: Uint8Array | null,
+	date1904: boolean,
+	options: { readonly memberTexts?: boolean } = {}
+): PivotDefinition {
 	const document = parseXml(table)
 	const root = document.documentElement()
 	const cacheDocument = cache === null ? null : parseXml(cache)
 	const cacheRoot = cacheDocument?.documentElement() ?? -1
 	let rewriteRefusal: string | null = null
 	let refreshRefusal: string | null = null
+	const refreshRefusals = new Set<string>()
 	const rewrite = (why: string): void => {
 		rewriteRefusal ??= why
 	}
 	const refresh = (why: string): void => {
 		refreshRefusal ??= why
+		refreshRefusals.add(why)
 		rewrite(why)
 	}
 
@@ -493,6 +514,7 @@ export function readPivotDefinition(table: Uint8Array, cache: Uint8Array | null,
 	let source: PivotSourceRef | null = null
 	const fieldNames: string[] = []
 	const keys: string[][] = []
+	const cacheFields: number[] = []
 
 	if (cacheDocument === null || cacheRoot < 0) refresh("cache")
 	else {
@@ -519,6 +541,7 @@ export function readPivotDefinition(table: Uint8Array, cache: Uint8Array | null,
 
 			fieldNames.push(attr(cacheDocument, field, "name") ?? "")
 			keys.push(sharedKeys(cacheDocument, field, date1904))
+			cacheFields.push(field)
 
 			if (attr(cacheDocument, field, "formula") !== undefined || !bool(attr(cacheDocument, field, "databaseField"), true))
 				refresh("calculated field")
@@ -713,6 +736,29 @@ export function readPivotDefinition(table: Uint8Array, cache: Uint8Array | null,
 	else if (dateFilters.size > 0) rewrite("date filters")
 
 	const field = (index: number): boolean => index >= 0 && index < fieldNames.length
+	const valuesIn = (list: readonly number[]): number => list.slice(0, list.indexOf(-2)).filter(field).length
+	const valuesField = rowFields.includes(-2)
+		? { axis: "row" as const, at: valuesIn(rowFields) }
+		: colFields.includes(-2)
+			? { axis: "column" as const, at: valuesIn(colFields) }
+			: null
+
+	const memberTexts = new Map<number, Map<string, string>>()
+
+	if (options.memberTexts === true && cacheDocument !== null)
+		for (const index of new Set([...hidden.keys(), ...pageItems.keys()])) {
+			const node = cacheFields[index]
+			const shared = node === undefined ? -1 : childByLocal(cacheDocument, node, "sharedItems")
+			const byKey = new Map<string, string>()
+
+			for (const item of shared < 0 ? [] : childElements(cacheDocument, shared)) {
+				const text = cacheDocument.localName(item) === "s" ? (attr(cacheDocument, item, "v") ?? "") : ""
+
+				if (text !== "") byKey.set(itemKey({ kind: "text", number: Number.NaN, text, format: "General" }), text)
+			}
+
+			memberTexts.set(index, byKey)
+		}
 
 	return {
 		name: attr(document, root, "name") ?? "",
@@ -741,8 +787,11 @@ export function readPivotDefinition(table: Uint8Array, cache: Uint8Array | null,
 		attributes: { other, form },
 		rewriteRefusal,
 		refreshRefusal,
+		refreshRefusals,
+		valuesField,
 		refreshOnLoad: cacheDocument !== null && cacheRoot >= 0 && bool(attr(cacheDocument, cacheRoot, "refreshOnLoad"), false),
-		dateFilters: dateFilters ?? new Map()
+		dateFilters: dateFilters ?? new Map(),
+		memberTexts
 	}
 }
 

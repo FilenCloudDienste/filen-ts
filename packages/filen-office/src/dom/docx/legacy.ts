@@ -14,7 +14,8 @@ export type { DocNotConverted, DocNotConvertedKind } from "../../core/doc/toDocx
 
 // Word 97–2003 binary documents (.doc, .dot) where the document engine runs (web: the docx worker): converted to a
 // WordprocessingML package once, held there, and opened from it read-only. The binary source is not kept: once the
-// conversion is done only the package is. Save as .docx takes a copy of the package.
+// conversion is done only the package is. Save as takes a copy of the package: a .docx, or a .docm when it keeps the
+// file's VBA project.
 //
 // A file with a password to open (XOR, RC4 or CryptoAPI RC4, [MS-DOC] §2.2.6) is refused as "encrypted" until it is
 // opened again with a password: "wrongPassword" when it does not match. The password goes with that one request and
@@ -41,7 +42,9 @@ export interface DocxConvertedDocument {
 	readonly notConverted: readonly DocNotConverted[]
 	// The file had a password to open: the package and its copies are not encrypted.
 	readonly decrypted: boolean
-	// A copy of the package, for Save as .docx.
+	// The package keeps the file's VBA project: a macro-enabled document, saved as .docm.
+	readonly macros: boolean
+	// A copy of the package, for Save as.
 	take(options?: DocxProtectionOptions): Promise<Uint8Array>
 	// Drops the package where it is held; call once every session on it closed.
 	release(): void
@@ -58,7 +61,13 @@ export interface DocxLegacy {
 }
 
 export type DocxConvertAnswer =
-	| { readonly ok: true; readonly size: number; readonly notConverted: readonly DocNotConverted[]; readonly decrypted: boolean }
+	| {
+			readonly ok: true
+			readonly size: number
+			readonly notConverted: readonly DocNotConverted[]
+			readonly decrypted: boolean
+			readonly macros: boolean
+	  }
 	| { readonly ok: false; readonly refusal: DocxLegacyRefusal }
 
 export interface DocxLegacyServer {
@@ -125,11 +134,13 @@ export function docxLegacyServer(): DocxLegacyServer {
 			let notConverted: readonly DocNotConverted[]
 			let decrypted: boolean
 			let protectionKey: number | undefined
+			let macros: boolean
 
 			try {
 				// A password on the editing restrictions goes over as the hash of its key (WebCrypto, where this runs),
 				// spun when Save as takes a copy: the viewer never needs it.
 				const result = await convertDocToDocx(source, {
+					keepMacros: true,
 					...(canHash() ? { protectionKey: "later" as const } : {}),
 					...(password === undefined ? {} : { decryption: decryptionOf(password) })
 				})
@@ -139,6 +150,7 @@ export function docxLegacyServer(): DocxLegacyServer {
 				notConverted = result.notConverted
 				decrypted = result.encryption !== undefined
 				protectionKey = result.protectionKey
+				macros = result.macros
 			} catch (error) {
 				held.delete(id)
 
@@ -152,7 +164,7 @@ export function docxLegacyServer(): DocxLegacyServer {
 
 			held.set(id, { bytes, protectionKey })
 
-			return { ok: true, size: bytes.length, notConverted, decrypted }
+			return { ok: true, size: bytes.length, notConverted, decrypted, macros }
 		},
 		package(id) {
 			return held.get(id)?.bytes

@@ -22,6 +22,8 @@ export type OdsIssueKind =
 	// A rule the conditional formats, validations or filters cannot show (detail: which).
 	| "conditionalFormat"
 	| "validation"
+	// LibreOffice's sparklines (calcext:sparkline-groups), not drawn (count: how many).
+	| "sparkline"
 	| "filter"
 	// A second link in one cell: the first is the cell's.
 	| "link"

@@ -5,6 +5,7 @@ import { runPropsOf } from "../edit/formatting"
 import { PARAGRAPH_FLAGS, docxSchema, type ParagraphFlag } from "../edit/schema"
 import type { StoryPart } from "../model/index"
 import {
+	MAX_TEXT_SCALE,
 	writtenTabAlignment,
 	type BorderProps,
 	type ColorProps,
@@ -33,7 +34,18 @@ export type EditFormatColor =
 	| { readonly kind: "rgb"; readonly rgb: string }
 	| { readonly kind: "theme"; readonly theme: string; readonly tint?: number; readonly shade?: number }
 
-export type EditFormatToggle = "bold" | "italic" | "strike" | "doubleStrike" | "smallCaps" | "caps" | "hidden"
+export type EditFormatToggle =
+	| "bold"
+	| "italic"
+	| "strike"
+	| "doubleStrike"
+	| "outline"
+	| "shadow"
+	| "emboss"
+	| "imprint"
+	| "smallCaps"
+	| "caps"
+	| "hidden"
 
 // Which characters a font or size is for: Word's "(Default)" (Latin), "(Asian)" and "(Complex)" slots.
 export type EditFormatScript = "default" | "asian" | "complex"
@@ -55,6 +67,12 @@ export type EditFormatItem =
 	| { readonly kind: "position"; readonly value: "superscript" | "subscript" | "baseline" }
 	// Character spacing, points (negative condenses; 0 normal).
 	| { readonly kind: "characterSpacing"; readonly points: number }
+	// Character scale (w:w), percent.
+	| { readonly kind: "scale"; readonly percent: number }
+	// Kerning from this size on, points (0: none).
+	| { readonly kind: "kerning"; readonly points: number }
+	// The baseline raised (positive) or lowered (negative) by points (w:position; 0: neither).
+	| { readonly kind: "raise"; readonly points: number }
 	| { readonly kind: "color"; readonly color: EditFormatColor }
 	| { readonly kind: "underlineColor"; readonly color: EditFormatColor }
 	| { readonly kind: "highlight"; readonly on: boolean }
@@ -87,13 +105,28 @@ export interface EditFormatTab {
 	readonly alignment: "left" | "center" | "right" | "decimal" | "bar" | "list" | "clear"
 }
 
-type ToggleKey = "bold" | "italic" | "strike" | "doubleStrike" | "smallCaps" | "caps" | "vanish"
+type ToggleKey =
+	| "bold"
+	| "italic"
+	| "strike"
+	| "doubleStrike"
+	| "outline"
+	| "shadow"
+	| "emboss"
+	| "imprint"
+	| "smallCaps"
+	| "caps"
+	| "vanish"
 
 const TOGGLES: readonly (readonly [EditFormatToggle, ToggleKey])[] = [
 	["bold", "bold"],
 	["italic", "italic"],
 	["strike", "strike"],
 	["doubleStrike", "doubleStrike"],
+	["outline", "outline"],
+	["shadow", "shadow"],
+	["emboss", "emboss"],
+	["imprint", "imprint"],
 	["smallCaps", "smallCaps"],
 	["caps", "caps"],
 	["hidden", "vanish"]
@@ -358,6 +391,21 @@ export function runFormatChanges(
 	const spacing = of(after, "spacing") ?? 0
 
 	if ((of(before, "spacing") ?? 0) !== spacing) out.push({ kind: "characterSpacing", points: spacing / 20 })
+
+	// As they lay out: no scale below 1 (100%), no kerning below 0.
+	const scaled = (props: RunProps): number => {
+		const value = of(props, "scale") ?? 100
+
+		return value < 1 ? 100 : Math.min(value, MAX_TEXT_SCALE)
+	}
+	const kerned = (props: RunProps): number => Math.max(of(props, "kern") ?? 0, 0)
+	const scale = scaled(after)
+	const kern = kerned(after)
+	const raise = of(after, "position") ?? 0
+
+	if (scaled(before) !== scale) out.push({ kind: "scale", percent: scale })
+	if (kerned(before) !== kern) out.push({ kind: "kerning", points: kern / 2 })
+	if ((of(before, "position") ?? 0) !== raise) out.push({ kind: "raise", points: raise / 2 })
 	if (colorKey(of(before, "color")) !== colorKey(of(after, "color"))) out.push({ kind: "color", color: colorOf(of(after, "color")) })
 	if (style !== null && colorKey(wasUnderline) !== colorKey(underline)) out.push({ kind: "underlineColor", color: colorOf(underline) })
 

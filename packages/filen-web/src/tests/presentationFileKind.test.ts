@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import {
 	isEditablePresentationExtension,
+	isEncryptablePresentationExtension,
 	PRESENTATION_EXTENSIONS,
 	presentationFileKind,
 	presentationSaveFormat,
@@ -27,7 +28,7 @@ function odfHead(mime: string): Uint8Array {
 describe("presentation file kinds", () => {
 	it("lists every deck, template, show, macro-enabled, OpenDocument and 97–2003 extension", () => {
 		expect([...PRESENTATION_EXTENSIONS].sort()).toEqual(
-			["odp", "otp", "pot", "potm", "potx", "pps", "ppsm", "ppsx", "ppt", "pptm", "pptx"].sort()
+			["fodp", "odp", "otp", "pot", "potm", "potx", "pps", "ppsm", "ppsx", "ppt", "pptm", "pptx"].sort()
 		)
 	})
 
@@ -40,6 +41,8 @@ describe("presentation file kinds", () => {
 		["ppsm", "pptx", "ppsm"],
 		["odp", "odp", "odp"],
 		["otp", "odp", "otp"],
+		// A flat XML document is read and saved as the package it describes.
+		["fodp", "odp", "odp"],
 		["ppt", "ppt", "ppt"],
 		["pps", "ppt", "pps"],
 		["pot", "ppt", "pot"]
@@ -54,7 +57,7 @@ describe("presentation file kinds", () => {
 	})
 
 	it("edits OOXML and OpenDocument decks, and only views the 97–2003 ones", () => {
-		for (const extension of ["pptx", "pptm", "potx", "potm", "ppsx", "ppsm", "odp", "otp"]) {
+		for (const extension of ["pptx", "pptm", "potx", "potm", "ppsx", "ppsm", "odp", "otp", "fodp"]) {
 			expect(isEditablePresentationExtension(extension)).toBe(true)
 		}
 
@@ -63,10 +66,17 @@ describe("presentation file kinds", () => {
 		}
 	})
 
+	it("saves under a password every deck saved in place but a flat XML one", () => {
+		for (const extension of ["pptx", "pptm", "odp", "otp"]) expect(isEncryptablePresentationExtension(extension)).toBe(true)
+		for (const extension of ["fodp", "ppt", "txt"]) expect(isEncryptablePresentationExtension(extension)).toBe(false)
+	})
+
 	it("tells a rename apart by the file its name promises: each OOXML and ODF extension, one 97–2003 format", () => {
 		expect(presentationSaveFormat("pptx")).toBe("pptx")
 		expect(presentationSaveFormat("ppsm")).toBe("ppsm")
 		expect(presentationSaveFormat("otp")).toBe("otp")
+		// A rename between a flat document and a package changes the file written.
+		expect(presentationSaveFormat("fodp")).toBe("fodp")
 		expect(presentationSaveFormat("pps")).toBe("ppt")
 		expect(presentationSaveFormat("pot")).toBe("ppt")
 		expect(presentationSaveFormat("md")).toBeNull()

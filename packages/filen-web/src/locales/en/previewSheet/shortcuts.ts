@@ -199,6 +199,8 @@ export const previewSheetShortcuts = {
 	previewSheetShortcutDeleteNote: "Delete note",
 	/** Keyboard shortcut (spreadsheet) — starts a new comment thread on the active cell */
 	previewSheetShortcutNewComment: "New comment",
+	/** Keyboard shortcut (spreadsheet) — checks the spelling of the sheet's text, from the active cell on */
+	previewSheetShortcutSpelling: "Spelling",
 	/** Keyboard shortcut (spreadsheet) — inserts a chart of the selected data */
 	previewSheetShortcutInsertChart: "Insert chart",
 	/** Keyboard shortcut (spreadsheet) — inserts a picture from this device */

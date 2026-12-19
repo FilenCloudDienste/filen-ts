@@ -56,10 +56,15 @@ import { PresentationCommentsPane } from "@/features/presentation/components/com
 import { resetSlideReview } from "@/features/presentation/components/commentsPane.logic"
 import { SelectionPane } from "@/features/presentation/components/selectionPane"
 import { createSelectionPane, type SelectionPaneStore } from "@/features/presentation/lib/selectionPane"
+import { createAccessibilityPane } from "@/features/presentation/lib/accessibilityPane"
+import { AccessibilityPane } from "@/features/presentation/components/accessibilityPane"
 import { PresentationFileMenu } from "@/features/presentation/components/presentationFileMenu"
 import { usePresentationFind } from "@/features/presentation/components/presentationFind"
 import { PresentationMediaFrames } from "@/features/presentation/components/mediaFrame"
-import { PresentationShapeLayer } from "@/features/presentation/components/ribbon/arrange"
+import { RULER_PX, SlideRulers } from "@/features/presentation/components/slideRulers"
+import { useShownViewAids } from "@/features/presentation/components/viewAids"
+import { GridGuidesHost, GuidedShapeLayer, PresentationViewAidsLayer } from "@/features/presentation/components/viewAidsHost"
+import { lengthUnit } from "@/features/preview/components/docxEditor.logic"
 import { ribbonSlide } from "@/features/presentation/lib/ribbonSlide"
 import { usePresentationPictureDrop, usePresentationPictures } from "@/features/presentation/components/ribbon/insertObjects"
 import { usePresentationClipboard } from "@/features/presentation/hooks/usePresentationClipboard"
@@ -515,6 +520,8 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 	const [text] = useState(createTextEditing)
 	// The Selection Pane's state, this editor's own (closed when the deck opens).
 	const [selectionPane] = useState(createSelectionPane)
+	// The Accessibility pane's state, this editor's own (closed when the deck opens).
+	const [accessibilityPane] = useState(createAccessibilityPane)
 	// Where a double-click entered the body (slide px): the first caret goes there; "all": Enter, its text selected.
 	const [textAt, setTextAt] = useState<{ readonly x: number; readonly y: number } | "all" | undefined>(undefined)
 	// The find field in place of the command row (Mod+F; with its replace field, the editors' replace key).
@@ -627,6 +634,7 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 		setNotesDraft(ref)
 	}
 	const size = info?.size ?? DEFAULT_SLIDE_SIZE
+	const viewAids = useShownViewAids(store, info)
 
 	useEffect(() => {
 		store.setWindow(index)
@@ -778,6 +786,8 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 	}
 
 	const show = useDeckPresentation({ store, deck, index, go, focusSlide: canvasRef, editable: editor.editable })
+	// View > Ruler, over the slide in view (not the Slide Sorter's or the Outline view's thumbnails).
+	const rulers = viewAids.ruler && !show.showing && (count > 0 || inMaster) && !sorter && !(outline && phone)
 	const findControls = usePresentationFind({
 		session: deck.session,
 		info,
@@ -871,6 +881,7 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 			startShowFrom: show.startShowFrom,
 			startPresenter: show.startPresenter,
 			startRehearsal: show.startRehearsal,
+			startRecording: show.startRecording,
 			save: () => {
 				onSave()
 			},
@@ -905,7 +916,7 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 		},
 		t
 	})
-	const scoped: PresentationEditorScope = { ...scope, clipboard, selectionPane }
+	const scoped: PresentationEditorScope = { ...scope, clipboard, selectionPane, accessibilityPane }
 	const ribbonRender = shapeState.slide === ref && shapeState.ids.length > 0 ? render : undefined
 	const kinds = ribbonRender === undefined ? NO_KINDS : selectionKinds(selectedShapes(ribbonRender, shapeState))
 	const fileMenu = (
@@ -1043,6 +1054,7 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 				{inMaster ? <MasterViewBar /> : null}
 				<LegacyPresentationBar
 					format={info?.format}
+					copyExtension={info?.pptxCopyExtension}
 					saveCopy={saveCopy}
 				/>
 				<DeckNotes
@@ -1140,7 +1152,17 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 								tabIndex={0}
 								{...(slideEditor === undefined ? {} : pictureDrop)}
 								className="relative min-h-0 flex-1 bg-muted/40 p-3 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/30"
+								// The rulers take the canvas's top and left edges.
+								style={rulers ? { paddingTop: RULER_PX + 12, paddingLeft: RULER_PX + 12 } : undefined}
 							>
+								{rulers ? (
+									<SlideRulers
+										canvasRef={canvasRef}
+										size={size}
+										scale={scale}
+										unit={lengthUnit(navigator.language)}
+									/>
+								) : null}
 								{count === 0 && !inMaster ? (
 									<p className="flex size-full items-center justify-center p-4 text-center text-sm text-muted-foreground">
 										{t("previewPptxEmptyDeck")}
@@ -1164,13 +1186,23 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 										onScale={setScale}
 										overlay={
 											slideEditor === undefined ? (
-												<PresentationMediaFrames
-													render={render}
-													session={session}
-													scale={scale}
-													notices={deck.notices}
-													actions={show.actions}
-												/>
+												<>
+													<PresentationMediaFrames
+														render={render}
+														session={session}
+														scale={scale}
+														notices={deck.notices}
+														actions={show.actions}
+													/>
+													{info === undefined ? null : (
+														<PresentationViewAidsLayer
+															editor={editor}
+															info={info}
+															shown={viewAids}
+															scale={scale}
+														/>
+													)}
+												</>
 											) : (
 												<>
 													{/* The media under the selection layer; their play controls in the layer above it (below). */}
@@ -1182,8 +1214,11 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 														actions={show.actions}
 														controlsHost={mediaControls}
 													/>
-													<PresentationShapeLayer
-														editor={slideEditor}
+													<GuidedShapeLayer
+														editor={editor}
+														slideEditor={slideEditor}
+														info={info}
+														shown={viewAids}
 														scale={scale}
 														onEnterText={(shape, at, options) => {
 															setTextAt(at ?? (options?.selectAll === true ? "all" : undefined))
@@ -1303,8 +1338,20 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 							onLeave={focusCanvas}
 						/>
 					)}
+					{show.showing || inMaster || sorter ? null : (
+						<AccessibilityPane
+							editor={slideEditor}
+							store={accessibilityPane}
+							deck={store}
+							revision={deck.revision}
+							phone={phone}
+							onShow={go}
+							onLeave={focusCanvas}
+						/>
+					)}
 				</div>
 				{show.layer}
+				<GridGuidesHost editor={editor} />
 				<InputDialog
 					open={renaming && masterView.level !== undefined}
 					pending={false}

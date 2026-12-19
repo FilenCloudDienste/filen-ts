@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import type { PageRange } from "@filen/office/core/pdfedit/pageRanges"
 import type { PdfProtection } from "@filen/office/core/pdfwrite"
-import type { DocxMarkupMode } from "@filen/office/dom/docx"
+import type { DocxMarkupFilter, DocxMarkupMode } from "@filen/office/dom/docx"
 import { exportPdfProtection } from "@/features/office/lib/pdfExportProtection"
 import { pdfPasswordAllowed } from "@/features/office/lib/pdfPassword"
 import { DocxPasswordPrompt } from "@/features/preview/components/docxPasswordPrompt"
@@ -24,6 +24,9 @@ export interface DocxPdfExportTarget {
 	// The document has tracked changes or comments: the review mode it is shown in now, which Download as PDF offers to
 	// export as shown (the document showing markup) beside the final document.
 	readonly markup?: (() => DocxMarkupMode) | undefined
+	// What Show Markup shows of a file the export lays out again (undefined: everything; an editor's layout is
+	// exported as it shows it).
+	readonly markupFilter?: (() => DocxMarkupFilter | undefined) | undefined
 }
 
 // Download as ▸ PDF for a Word document: the menu's action, which asks which pages first, and the password prompt a
@@ -43,6 +46,7 @@ export function useDocxPdfExport(target: DocxPdfExportTarget | null): {
 		readonly protection: PdfProtection | undefined
 		readonly pages: readonly PageRange[] | undefined
 		readonly markup: DocxMarkupMode | undefined
+		readonly markupFilter: DocxMarkupFilter | undefined
 	} | null>(null)
 	// The pages are being chosen.
 	const [choosing, setChoosing] = useState(false)
@@ -54,14 +58,15 @@ export function useDocxPdfExport(target: DocxPdfExportTarget | null): {
 
 		// The mode as it is when the export starts.
 		const markup = showMarkup ? target.markup?.() : undefined
+		const markupFilter = markup === undefined ? undefined : target.markupFilter?.()
 
 		void exportPdfProtection().then(protection => {
 			if (protection === null) return
 
 			if (encrypted === undefined) {
-				void downloadDocxPdf(target.source(), target.fileName, undefined, protection, pages, markup)
+				void downloadDocxPdf(target.source(), target.fileName, undefined, protection, pages, markup, markupFilter)
 			} else {
-				setAsking({ protection, pages, markup })
+				setAsking({ protection, pages, markup, markupFilter })
 			}
 		})
 	}
@@ -122,7 +127,15 @@ export function useDocxPdfExport(target: DocxPdfExportTarget | null): {
 						}
 
 						setAsking(null)
-						void downloadDocxPdf(source, target.fileName, password, asking?.protection, asking?.pages, asking?.markup)
+						void downloadDocxPdf(
+							source,
+							target.fileName,
+							password,
+							asking?.protection,
+							asking?.pages,
+							asking?.markup,
+							asking?.markupFilter
+						)
 
 						return "accepted"
 					}
@@ -147,7 +160,15 @@ export function useDocxPdfExport(target: DocxPdfExportTarget | null): {
 
 					if (source.kind === "editor") {
 						unlocked.document.release()
-						void downloadDocxPdf(source, target.fileName, password, asking?.protection, asking?.pages, asking?.markup)
+						void downloadDocxPdf(
+							source,
+							target.fileName,
+							password,
+							asking?.protection,
+							asking?.pages,
+							asking?.markup,
+							asking?.markupFilter
+						)
 					} else {
 						void downloadDocxPdf(
 							{ kind: "unlocked", document: unlocked.document },
@@ -155,7 +176,8 @@ export function useDocxPdfExport(target: DocxPdfExportTarget | null): {
 							password,
 							asking?.protection,
 							asking?.pages,
-							asking?.markup
+							asking?.markup,
+							asking?.markupFilter
 						)
 					}
 

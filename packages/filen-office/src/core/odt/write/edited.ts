@@ -61,6 +61,17 @@ export function bodyOf(document: XmlDocument): number {
 	return -1
 }
 
+// w:background of the main document, canonical; "" for none.
+function backgroundOf(document: XmlDocument): string {
+	const root = document.documentElement()
+
+	for (let child = document.firstChildElement(root); child >= 0; child = document.nextSiblingElement(child)) {
+		if (document.localName(child) === "background") return canonicalElement(document, child)
+	}
+
+	return ""
+}
+
 function blocksOf(document: XmlDocument, container: number): { blocks: number[]; section: number } {
 	const blocks: number[] = []
 	let section = -1
@@ -330,6 +341,9 @@ export class EditedDocument {
 
 		this.tBody = tBody
 		this.eBody = eBody
+
+		// The page colour is every page style's fill: the writer writes no change of it.
+		if (backgroundOf(tBody) !== backgroundOf(eBody)) throw new OdtWriteRefusal("sections", "the edit changed the page colour")
 
 		const t = blocksOf(tBody, bodyOf(tBody))
 		const e = blocksOf(eBody, bodyOf(eBody))

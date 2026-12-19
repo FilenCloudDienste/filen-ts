@@ -52,7 +52,14 @@ export function pdfCommand(name: string): PdfCommand<unknown> | undefined {
 	return Object.hasOwn(PDF_COMMANDS, name) ? (PDF_COMMANDS[name as PdfCommandName] as PdfCommand<unknown>) : undefined
 }
 
-export { ANNOTATION_COMMANDS, PDF_STAMP_MAX_BYTES, type PdfAnnotationCommands } from "./annotations"
+export {
+	ANNOTATION_COMMANDS,
+	PDF_ATTACHMENT_MAX_BYTES,
+	PDF_STAMP_MAX_BYTES,
+	type PdfAnnotationCommands,
+	XFDF_EMPTY,
+	XFDF_INVALID
+} from "./annotations"
 export { CROP_COMMANDS, type PdfCropCommands } from "./crop"
 export { FILL_SIGN_COMMANDS, type PdfFillPlacement, type PdfFillSignCommands } from "./fillSign"
 export { FORM_DESIGN_COMMANDS, parseFieldProperties, type PdfFieldRect, type PdfFormDesignCommands } from "./formDesign"

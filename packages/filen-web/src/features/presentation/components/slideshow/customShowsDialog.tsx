@@ -307,7 +307,7 @@ export function CustomShowsDialog({
 						</div>
 					</>
 				)}
-				{problem === undefined ? null : <FieldError>{t(PROBLEMS[problem.problem])}</FieldError>}
+				{problem === undefined ? null : <FieldError>{t(PROBLEMS[problem.problem], { name: problem.name })}</FieldError>}
 			</div>
 		</FormDialog>
 	)

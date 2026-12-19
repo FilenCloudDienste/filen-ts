@@ -23,8 +23,8 @@ import {
 // Comments panel shows them), review states are hidden, as major viewers write them. Editing or deleting a comment
 // is setAnnotationText / deleteAnnotation on its ref. Each function is one command and returns the pages it touched.
 
-const REPLY_FLAGS = FLAG_NO_ZOOM | FLAG_NO_ROTATE | FLAG_NO_VIEW
-const STATE_FLAGS = FLAG_HIDDEN | FLAG_NO_VIEW | FLAG_NO_ZOOM | FLAG_NO_ROTATE
+export const REPLY_FLAGS = FLAG_NO_ZOOM | FLAG_NO_ROTATE | FLAG_NO_VIEW
+export const STATE_FLAGS = FLAG_HIDDEN | FLAG_NO_VIEW | FLAG_NO_ZOOM | FLAG_NO_ROTATE
 // A reply's (never drawn) icon box at its root's corner.
 const REPLY_SIDE = 16
 
@@ -39,7 +39,7 @@ function commentable(document: PDFDocument, root: PdfAnnotationRef): { page: PDF
 }
 
 // The popup MuPDF gives every new Text annotation: a reply or state shows in the panel, never in a popup.
-function dropPopup(page: PDFPage, annotation: PDFAnnotation): void {
+export function dropPopup(page: PDFPage, annotation: PDFAnnotation): void {
 	const popup = annotation.getObject().get("Popup")
 
 	if (!popup.isIndirect()) return

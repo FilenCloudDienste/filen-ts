@@ -7,8 +7,10 @@ export {
 	PATH_MOVE,
 	PATH_QUAD,
 	PresentationError,
+	DEFAULT_SLIDE_GRID,
 	refused,
 	slideRef,
+	slideViewAids,
 	type Action,
 	type Author,
 	type Background,
@@ -61,9 +63,12 @@ export {
 	type ShapeRef,
 	type ShapeStyleRefs,
 	type ShowSettings,
+	type SlideGrid,
+	type SlideGuide,
 	type SlideKind,
 	type SlideNode,
 	type SlideRef,
+	type SlideViewAids,
 	type SourceRef,
 	type Spacing,
 	type StyleMatrixRef,
@@ -215,6 +220,15 @@ export {
 } from "./edit/commands/selectionPane"
 export { slideOutline, type OutlineShape, type SlideOutline } from "./outline"
 export {
+	ACCESSIBILITY_ERRORS,
+	contrastRatio,
+	MAX_ACCESSIBILITY_ISSUES,
+	type AccessibilityIssue,
+	type AccessibilityIssueKind,
+	type AccessibilityObject,
+	type AccessibilityReport
+} from "./accessibility"
+export {
 	OUTLINE_BREAK,
 	OUTLINE_MAX_LEVEL,
 	outlineBodyShape,
@@ -308,6 +322,15 @@ export {
 export { galleryIcon, type GalleryIcon, type GalleryIconPath } from "./edit/commands/galleryIcons"
 export { editPointsOp, shapeOutline, type ShapeOutline } from "./edit/commands/points"
 export {
+	MAX_MERGE_SHAPES,
+	MERGE_KINDS,
+	mergedOutlines,
+	mergeShapesOp,
+	type MergedPiece,
+	type MergeKind,
+	type MergeSource
+} from "./edit/commands/merge"
+export {
 	CELL_MARGIN_PRESETS,
 	TABLE_STYLE_GALLERY,
 	canMerge,
@@ -351,6 +374,8 @@ export {
 	insertField,
 	mapParaProps,
 	mapRunProps,
+	patchRunEffects,
+	patchRunLine,
 	plainTextBody,
 	selectionParaProps,
 	selectionParagraphs,
@@ -360,6 +385,7 @@ export {
 	setHyperlink,
 	setParaProps,
 	setRunProps,
+	setRunWordArt,
 	stepFontSize,
 	steppedSize,
 	toggleBaseline,
@@ -505,4 +531,14 @@ export {
 	type PresentationDesignInfo,
 	type SlideSizeName
 } from "./edit/commands/design"
-export { HANDOUT_LAYOUTS, fitBox, handoutPage, type HandoutPage, type HandoutsPerPage, type NotesPageExport } from "./pages"
+export {
+	HANDOUT_LAYOUTS,
+	fitBox,
+	handoutPage,
+	type HandoutMasterExport,
+	type HandoutPage,
+	type HandoutsPerPage,
+	type NotesPageExport
+} from "./pages"
+export { outlineRtf, type OutlineSlide } from "./rtfExport"
+export { DEFAULT_SLIDE_MS } from "./showVideo"

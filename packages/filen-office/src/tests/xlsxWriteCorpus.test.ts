@@ -4,13 +4,15 @@ import { describe, expect, it } from "vitest"
 import { OpcPackage, bytesSource, relationshipsPartName } from "../core/opc/index"
 import { openXlsx, type XlsxWorkbook } from "../core/xlsx/read/index"
 import { CellKind, type XlsxSheetModel } from "../core/xlsx/model/types"
+import { SIGNATURE_ORIGIN } from "../core/xlsx/write/namespaces"
 import { saveXlsx } from "../core/xlsx/write/save"
 import { CORPUS_DIR } from "./corpusDir"
 import { changedEntries, equalBytes } from "./xlsxWriteFixtures"
 
 // The splice writer over every openable OOXML spreadsheet in the corpus: an unedited save is the source byte for
 // byte; a one-cell edit changes that cell's row alone (every other byte of the sheet part, and every other entry's
-// compressed bytes, as in the source); an appended row with a new shared string changes the sheet's tail and the
+// compressed bytes, as in the source), and either drops a signed package's signature parts with the package relationship and
+// content types naming them; an appended row with a new shared string changes the sheet's tail and the
 // shared strings' root tag and end alone. Each edited save reopens with the session's cells.
 
 const KINDS = ["xlsx", "xlsm", "xltx", "xltm"]
@@ -40,6 +42,32 @@ function differing(before: Uint8Array, after: Uint8Array): { from: number; to: n
 		tail++
 
 	return { from: head, to: before.length - tail }
+}
+
+// The entries of a package's signatures: the origin, every part it reaches and their relationship parts.
+async function signatureEntries(opc: OpcPackage): Promise<string[]> {
+	const entries = new Set<string>()
+	const visit = async (part: string): Promise<void> => {
+		if (entries.has(entryKey(part)) || !opc.has(part)) return
+
+		entries.add(entryKey(part))
+
+		const rels = relationshipsPartName(part)
+
+		if (!opc.has(rels)) return
+
+		entries.add(entryKey(rels))
+
+		for (const relationship of (await opc.relationships(part)).all) {
+			if (!relationship.external && relationship.partName !== undefined) await visit(relationship.partName)
+		}
+	}
+
+	for (const origin of (await opc.relationships("")).byType(SIGNATURE_ORIGIN)) {
+		if (!origin.external && origin.partName !== undefined) await visit(origin.partName)
+	}
+
+	return [...entries].sort()
 }
 
 async function open(bytes: Uint8Array): Promise<XlsxWorkbook | undefined> {
@@ -179,7 +207,19 @@ describe.skipIf(FILES.length === 0)("xlsx splice writer over the corpus", () => 
 			const output = result.bytes as Uint8Array
 			const entries = await changedEntries(bytes, output)
 
-			expect(entries, file).toEqual({ changed: [entry.part], added: [], removed: [] })
+			const signatures = await signatureEntries(workbook.opc)
+
+			if (signatures.length === 0) expect(entries, file).toEqual({ changed: [entry.part], added: [], removed: [] })
+			else {
+				expect(
+					{ changed: entries.changed.map(entryKey).sort(), added: entries.added, removed: entries.removed.map(entryKey).sort() },
+					file
+				).toEqual({
+					changed: [entryKey(entry.part), "[content_types].xml", "_rels/.rels"].sort(),
+					added: [],
+					removed: signatures
+				})
+			}
 
 			const before = await (await OpcPackage.open(bytesSource(bytes))).read(entry.part)
 			const after = await (await OpcPackage.open(bytesSource(output))).read(entry.part)
@@ -236,7 +276,13 @@ describe.skipIf(FILES.length === 0)("xlsx splice writer over the corpus", () => 
 			const strings = await sharedStringsPart(second)
 			const written = strings ?? (again === undefined ? undefined : await sharedStringsPart(again))
 			const allowed = new Set(
-				[entry.part, written, relationshipsPartName(second.workbookPart), "[Content_Types].xml"]
+				[
+					entry.part,
+					written,
+					relationshipsPartName(second.workbookPart),
+					"[Content_Types].xml",
+					...(signatures.length === 0 ? [] : ["_rels/.rels"])
+				]
 					.filter(part => part !== undefined)
 					.map(entryKey)
 			)
@@ -245,7 +291,7 @@ describe.skipIf(FILES.length === 0)("xlsx splice writer over the corpus", () => 
 				appendedEntries.changed.filter(name => !allowed.has(entryKey(name))),
 				`${file}: entries changed beyond an appended row`
 			).toEqual([])
-			expect(appendedEntries.removed, `${file}: entries removed`).toEqual([])
+			expect(appendedEntries.removed.map(entryKey).sort(), `${file}: entries removed`).toEqual(signatures)
 			expect(appendedEntries.added.map(entryKey), `${file}: entries added`).toEqual(
 				strings === undefined && written !== undefined ? [entryKey(written)] : []
 			)

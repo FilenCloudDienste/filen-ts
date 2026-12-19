@@ -44,7 +44,7 @@ export { isOuterEffect }
 
 // What a layer's effects are drawn from: a slide layer, or another host's drawing placed as one (a sheet's object, its
 // effects around the whole drawing).
-export type EffectsLayer = Pick<SlideLayer, "drawing" | "matrix" | "text" | "textMatrix" | "effects" | "effectsOnText">
+export type EffectsLayer = Pick<SlideLayer, "drawing" | "matrix" | "text" | "textMatrix" | "textClip" | "effects" | "effectsOnText">
 
 // A shape's outer effects are drawn into a PDF at 2 pixels per px of the page they land on, as its SVG pictures.
 export const EFFECTS_PIXELS_PER_PX = 2
@@ -197,11 +197,31 @@ function layerPainter(
 		if (text && layer.text !== undefined) {
 			const matrix = multiply(base, multiply(extra, layer.textMatrix ?? layer.matrix))
 
+			if (layer.textClip !== undefined) {
+				ctx.save()
+				clipText(ctx, layer.textClip, matrix)
+			}
+
 			paintTextPageCanvas(ctx, layer.text, matrix)
 			paintPictureBullets(ctx, layer.text, matrix, images)
 			paintEquations(ctx, layer.text, matrix)
+
+			if (layer.textClip !== undefined) ctx.restore()
 		}
 	}
+}
+
+// Intersects the clip with a layer's text clip (SlideLayer.textClip, TextPage px under `matrix`); the caller saves and
+// restores the state around it.
+export function clipText(
+	ctx: Canvas2DLike<RasterImage>,
+	[x0, y0, x1, y1]: readonly [number, number, number, number],
+	matrix: Matrix
+): void {
+	ctx.setTransform(matrix[0] ?? 1, matrix[1] ?? 0, matrix[2] ?? 0, matrix[3] ?? 1, matrix[4] ?? 0, matrix[5] ?? 0)
+	ctx.beginPath()
+	ctx.rect(x0, y0, x1 - x0, y1 - y0)
+	ctx.clip()
 }
 
 // The slide y of a layer's bottom edge: what its reflection mirrors about.

@@ -74,6 +74,8 @@ export interface ShowOptions {
 	readonly reducedMotion?: boolean
 	// The pen's colour (penClr), RGB hex; the ink's default without it.
 	readonly penColor?: string
+	// The laser pointer's colour (p14:laserClr), RGB hex; the laser's default red without it.
+	readonly laserColor?: string
 	// Browsed by an individual (p:browse; ODF presentation:full-screen="false"): the page runs it in a window with a
 	// status bar instead of full screen.
 	readonly browse?: boolean
@@ -86,8 +88,10 @@ export function showOptionsOf(settings: ShowSettings | undefined): ShowOptions {
 	if (settings === undefined) return DEFAULT_SHOW_OPTIONS
 
 	const kiosk = settings.kind === "kiosk"
-	// A theme slot has no RGB outside a slide: the pen keeps its default.
+	// A theme slot has no RGB outside a slide: the pen and the laser keep their defaults.
 	const pen = settings.penColor === undefined ? undefined : resolveColor(settings.penColor, { theme: undefined, clrMap: DEFAULT_CLR_MAP })
+	const laser =
+		settings.laserColor === undefined ? undefined : resolveColor(settings.laserColor, { theme: undefined, clrMap: DEFAULT_CLR_MAP })
 
 	return {
 		loop: settings.loop || kiosk,
@@ -99,6 +103,7 @@ export function showOptionsOf(settings: ShowSettings | undefined): ShowOptions {
 		...(settings.showAnimation ? {} : { withoutAnimation: true }),
 		...(settings.showNarration === false ? { withoutNarration: true } : {}),
 		...(pen === undefined ? {} : { penColor: pen.hex }),
+		...(laser === undefined ? {} : { laserColor: laser.hex }),
 		...(settings.kind === "browse" ? { browse: true } : {})
 	}
 }
@@ -107,6 +112,8 @@ interface CustomRun {
 	readonly show: CustomShow
 	// Where an action entered it from, to return to after its last slide; undefined: the show ends with it.
 	readonly returnTo: ShowPosition | undefined
+	// The run it was entered from (another custom show or zoom), taken up again on that return.
+	readonly outer: CustomRun | undefined
 }
 
 export class ShowNavigator {
@@ -126,7 +133,7 @@ export class ShowNavigator {
 
 		const show = customShows.find(candidate => candidate.id === options.customShow)
 
-		this.custom = show === undefined ? undefined : { show, returnTo: undefined }
+		this.custom = show === undefined ? undefined : { show, returnTo: undefined, outer: undefined }
 		this.sequence = this.run()
 		this.position = { step: 0, index: this.sequence[0] ?? 0 }
 	}
@@ -184,7 +191,7 @@ export class ShowNavigator {
 	// Moves to `position` (as following() or at() gave it); leaving a custom show past its end returns from it.
 	go(position: ShowPosition): void {
 		if (this.custom?.returnTo !== undefined && position === this.custom.returnTo) {
-			this.custom = undefined
+			this.custom = this.custom.outer
 			this.sequence = this.run()
 		}
 
@@ -199,11 +206,29 @@ export class ShowNavigator {
 
 		if (show === undefined || showSequence(this.slides, show).length === 0) return false
 
-		this.custom = { show, returnTo: returnAfter ? this.position : undefined }
-		this.sequence = this.run()
-		this.go(this.first())
+		this.enter(show, returnAfter)
 
 		return true
+	}
+
+	// Enters a zoom's slides (deck order, as a section lists them) at the first, returning to the current position
+	// after the last; false when none is in the deck.
+	enterZoom(slides: readonly SlideRef[]): boolean {
+		const show: CustomShow = { name: "", id: -1, slides: [...slides] }
+
+		if (showSequence(this.slides, show).length === 0) return false
+
+		this.enter(show, true)
+
+		return true
+	}
+
+	private enter(show: CustomShow, returnAfter: boolean): void {
+		const outer = this.custom
+
+		this.custom = returnAfter ? { show, returnTo: this.position, outer } : { show, returnTo: undefined, outer: undefined }
+		this.sequence = this.run()
+		this.go(this.first())
 	}
 
 	// The deck index the run shows after the current slide (the presenter's and the prefetch's "next"), or undefined

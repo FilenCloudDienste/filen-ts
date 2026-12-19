@@ -86,11 +86,20 @@ export {
 	DOCX_TAB_LEADERS,
 	DOCX_BORDER_STYLES,
 	DOCX_PARAGRAPH_BORDER_SIDES,
+	DOCX_UNDERLINE_STYLES,
+	DOCX_CASE_MODES,
+	DOCX_FONT_EXCLUSIVE,
 	MAX_BORDER_SIZE,
 	MAX_BORDER_SPACE,
+	MAX_FONT_POSITION,
+	MAX_FONT_SCALE,
 	MAX_TAB_STOPS,
 	MIN_BORDER_SIZE,
 	type DocxBorderStyle,
+	type DocxCaseMode,
+	type DocxFontFlag,
+	type DocxFontProperties,
+	type DocxUnderlineStyle,
 	type DocxHighlightColor,
 	type DocxParagraphBorder,
 	type DocxParagraphBorderSide,
@@ -141,7 +150,8 @@ export {
 	type DocxNoteRestart,
 	type NoteCommand
 } from "./commands/notes"
-export { DOCX_MARKUP_VIEWS, type DocxMarkupView, type ReviewCommand } from "./commands/review"
+export { DOCX_MARKUP_VIEWS, MAX_COMPARE_PARAGRAPHS, MAX_COMPARE_TEXT, type DocxMarkupView, type ReviewCommand } from "./commands/review"
+export { compareOutcome, compareParagraphs, compareTextParagraphs, type CompareOutcome } from "../review/compare"
 export {
 	DOCX_PAGE_ALIGNMENTS,
 	DOCX_PAGE_BORDER_SIDES,

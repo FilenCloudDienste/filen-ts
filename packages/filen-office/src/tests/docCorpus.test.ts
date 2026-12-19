@@ -28,11 +28,6 @@ const REFUSED: Readonly<Record<string, DocErrorCode>> = {
 	"dot/frictionless__package.dot": "notWordBinary",
 	"dot/tika__testGRAPHVIZdc.dot": "notWordBinary",
 	"doc/govuk__Audit_20Committee_20minutes_208_20June_202012.doc": "notWordBinary",
-	// Word 6/95 (nFib 0x65, 0x68).
-	"doc/lo__tdf150197_anlv2ListFormat.doc": "legacyVersion",
-	"doc/lo__tdf59896.doc": "legacyVersion",
-	"doc/poi__57843.doc": "legacyVersion",
-	"doc/poi__Bug60942b.doc": "legacyVersion",
 	// Password protected (decryption is a separate step).
 	"doc/poi__PasswordProtected.doc": "encrypted",
 	"doc/poi__password_password_cryptoapi.doc": "encrypted",
@@ -66,11 +61,7 @@ const ACCEPTED: Readonly<Record<string, string>> = {
 	// Refused here, read by LibreOffice.
 	"dot/frictionless__package.dot": "not a Word binary file (LibreOffice imports it as plain text)",
 	"dot/tika__testGRAPHVIZdc.dot": "not a Word binary file (LibreOffice imports it as plain text)",
-	"doc/govuk__Audit_20Committee_20minutes_208_20June_202012.doc": "a DOCX package (LibreOffice detects the format by content)",
-	"doc/lo__tdf150197_anlv2ListFormat.doc": "Word 6/95 file, refused",
-	"doc/lo__tdf59896.doc": "Word 6/95 file, refused",
-	"doc/poi__57843.doc": "Word 6/95 file, refused",
-	"doc/poi__Bug60942b.doc": "Word 6/95 file, refused"
+	"doc/govuk__Audit_20Committee_20minutes_208_20June_202012.doc": "a DOCX package (LibreOffice detects the format by content)"
 }
 
 function load(path: string): Uint8Array {
@@ -100,7 +91,7 @@ const normalize = (text: string): string =>
 describe.skipIf(!fetched)("Word binary corpus", () => {
 	const files = corpusFiles()
 
-	it("reads every Word 97 and later file and refuses the others with their typed reason", { timeout: 120_000 }, async () => {
+	it("reads every Word 6 and later file and refuses the others with their typed reason", { timeout: 120_000 }, async () => {
 		const outcomes: Record<string, string> = {}
 
 		for (const path of files) {

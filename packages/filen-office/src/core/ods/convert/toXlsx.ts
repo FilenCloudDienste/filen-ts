@@ -81,6 +81,7 @@ const ISSUE_KINDS: Readonly<Record<OdsIssue["kind"], SheetLossyKind | null>> = {
 	cellRangeSource: "externalLink",
 	conditionalFormat: "conditionalFormat",
 	validation: "dataValidation",
+	sparkline: "sparkline",
 	filter: "filter",
 	link: "other",
 	name: "definedName",
@@ -624,8 +625,8 @@ function fixedArrays(model: XlsxSheetModel): void {
 	}
 }
 
-// OpenFormula's MULTIPLE.OPERATIONS has no SpreadsheetML function: the cells calling it keep their results, each
-// reported.
+// OpenFormula's MULTIPLE.OPERATIONS and LibreOffice's own functions (callsOpenDocumentOnly) have no SpreadsheetML
+// function: the cells calling them keep their results, each reported.
 function operationsAsValues(model: XlsxSheetModel, sheet: string, report: SheetLossyReport): void {
 	const store = model.store as SheetStore
 	const formulas = store.formulas

@@ -9,7 +9,16 @@ export {
 	type PdfTextGeometry,
 	type PdfTextLine
 } from "./markup"
-export { PdfPlacementIndicator, PdfSelectionFrame, PdfTextBoxEditor, PdfToolDraftOverlay, rectStyle, type PdfToolDraft } from "./overlays"
+export { polyDraftPoints, polyKey, polyPointer, polyTool, type PolyCommit, type PolyPath, type PolyState } from "./poly"
+export {
+	PdfAnchorHandle,
+	PdfPlacementIndicator,
+	PdfSelectionFrame,
+	PdfTextBoxEditor,
+	PdfToolDraftOverlay,
+	rectStyle,
+	type PdfToolDraft
+} from "./overlays"
 export { dragRect, placementKey, rectDragPointer, startPlacement, type Placement, type RectDrag, type RectSize } from "./placement"
 export {
 	LINE_LENGTH,
@@ -52,15 +61,18 @@ export {
 	type SelectState
 } from "./select"
 export {
+	calloutLeader,
 	TEXT_BOX_IDLE,
 	TEXT_BOX_SIZE,
 	textBoxDraft,
+	textBoxAnchor,
 	textBoxDropped,
 	textBoxEdit,
 	textBoxFinish,
 	textBoxInput,
 	textBoxKey,
 	textBoxPointer,
+	type CalloutDrag,
 	type TextBoxCommit,
 	type TextBoxEditing,
 	type TextBoxMove,

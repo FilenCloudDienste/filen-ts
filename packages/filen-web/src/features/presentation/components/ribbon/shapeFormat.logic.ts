@@ -13,7 +13,7 @@ import {
 	type ShapePropsEdit,
 	type SlideRef
 } from "@filen/office/core/presentation"
-import type { PresentationSwatch } from "@/features/presentation/components/design/design.logic"
+import { STANDARD_PRESENTATION_SWATCHES, type PresentationSwatch } from "@/features/presentation/components/design/design.logic"
 import type { PreviewKey } from "@/lib/i18n"
 
 // What the Shape Format tab writes, without the editor: theme colour tints, transparency, the outline's dashes and
@@ -79,6 +79,13 @@ export function withMods(swatch: PresentationSwatch, mods: readonly ColorMod[], 
 	if (odp || swatch.model.kind !== "scheme") return { kind: "srgb", rgb }
 
 	return { ...swatch.model, mods: [...(swatch.model.mods ?? []), ...mods] }
+}
+
+// The swatch a colour grid's pick names, with the colour it writes.
+export function pickedSwatch(rows: readonly (readonly PresentationSwatch[])[], key: string): PresentationSwatch | undefined {
+	for (const row of rows) for (const swatch of row) if (swatch.key === key) return swatch
+
+	return STANDARD_PRESENTATION_SWATCHES.find(swatch => swatch.key === key)
 }
 
 // The picker's theme rows: the colours, then each tone of them a row.

@@ -9,6 +9,7 @@ export function fakeToolHost(overrides: Partial<PdfToolHost> = {}): PdfToolHost 
 		fileName: "file.pdf",
 		takenNames: () => Promise.resolve(new Set()),
 		canSaveInPlace: true,
+		versioned: null,
 		save: () => Promise.resolve({ status: "cancelled" }),
 		unlocked: vi.fn(),
 		close: vi.fn(),

@@ -155,7 +155,7 @@ describe("protocol messages", () => {
 			}
 		>()
 		expectTypeOf<Extract<SheetCommand, { type: "axis.insert" }>["axis"]>().toEqualTypeOf<"rows" | "cols">()
-		expectTypeOf<SheetQueryRequest<"find">["lookIn"]>().toEqualTypeOf<"values" | "formulas">()
+		expectTypeOf<SheetQueryRequest<"find">["lookIn"]>().toEqualTypeOf<"values" | "formulas" | "notes" | "comments">()
 		expectTypeOf<SheetQueryResult<"dataRegion">>().toHaveProperty("endCol")
 		expectTypeOf<Extract<SheetCommandResult, { ok: false }>["refusal"]["reason"]>().toExtend<string>()
 	})

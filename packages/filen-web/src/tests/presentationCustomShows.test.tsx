@@ -73,9 +73,37 @@ describe("custom shows draft", () => {
 		])
 
 		expect(draftProblem(draft)).toBeUndefined()
-		expect(draftProblem(updateShow(draft, 1, { name: " a " }))).toEqual({ key: 1, problem: "duplicate" })
-		expect(draftProblem(updateShow(draft, 1, { name: "  " }))).toEqual({ key: 1, problem: "name" })
-		expect(draftProblem(updateShow(draft, 0, { slides: [] }))).toEqual({ key: 0, problem: "empty" })
+		expect(draftProblem(updateShow(draft, 1, { name: " a " }))).toEqual({ key: 1, name: "a", problem: "duplicate" })
+		expect(draftProblem(updateShow(draft, 1, { name: "  " }))).toEqual({ key: 1, name: "", problem: "name" })
+		expect(draftProblem(updateShow(draft, 0, { slides: [] }))).toEqual({ key: 0, name: "A", problem: "empty" })
+		// Another show's problem is named while the selected one has none; the selected one's comes first.
+		expect(draftProblem({ ...updateShow(draft, 1, { slides: [] }), selected: 0 })).toEqual({ key: 1, name: "B", problem: "empty" })
+		expect(draftProblem({ ...updateShow(updateShow(draft, 0, { slides: [] }), 1, { slides: [] }), selected: 1 })).toMatchObject({
+			key: 1
+		})
+	})
+
+	it("keeps what a show from the file holds untouched: no slides, a name differing only by case, spaces", () => {
+		const shows = [
+			{ id: 0, name: " Intro ", slides: [ONE] },
+			{ id: 1, name: "Empty", slides: [] },
+			{ id: 2, name: "intro", slides: [TWO] }
+		]
+		const draft = draftOf(shows)
+
+		expect(draftProblem(draft)).toBeUndefined()
+		expect(draftChanged(draft, shows)).toBe(false)
+		expect(draftShows(draft)).toEqual(shows)
+
+		// Another show renamed: the untouched ones neither block the save nor change.
+		const renamed = updateShow(draft, 2, { name: " Outro " })
+
+		expect(draftProblem(renamed)).toBeUndefined()
+		expect(draftShows(renamed).map(show => show.name)).toEqual([" Intro ", "Empty", "Outro"])
+
+		// Edited into a clash, or down to no slides, a show blocks the save.
+		expect(draftProblem(updateShow(draft, 2, { name: "INTRO" }))).toEqual({ key: 2, name: "INTRO", problem: "duplicate" })
+		expect(draftProblem(updateShow(draft, 0, { slides: [] }))).toEqual({ key: 0, name: " Intro ", problem: "empty" })
 	})
 
 	it("moves selected slides as a block that stops at either end", () => {
@@ -149,7 +177,7 @@ describe("custom shows and rehearsal from the Slide Show tab", () => {
 
 		fireEvent.click(within(dialog).getByRole("button", { name: "New" }))
 		expect(within(dialog).getByLabelText<HTMLInputElement>("Show name").value).toBe("Custom show 1")
-		expect(within(dialog).getByText("Add at least one slide to each custom show.")).toBeTruthy()
+		expect(within(dialog).getByText("Add at least one slide to “Custom show 1”.")).toBeTruthy()
 
 		const deckList = within(dialog).getByLabelText("Slides in presentation")
 
@@ -179,6 +207,19 @@ describe("custom shows and rehearsal from the Slide Show tab", () => {
 				}
 			])
 		})
+	})
+
+	it("keeps nothing when the dialog is saved unedited", async () => {
+		const { commands } = mount(true)
+
+		fireEvent.click(within(toolbar()).getByRole("button", { name: "Custom slide show" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Edit custom shows…" }))
+		fireEvent.click(within(await screen.findByRole("dialog", { name: "Custom shows" })).getByRole("button", { name: "Save" }))
+
+		await waitFor(() => {
+			expect(screen.queryByRole("dialog", { name: "Custom shows" })).toBeNull()
+		})
+		expect(commands).toEqual([])
 	})
 
 	it("offers Rehearse timings and custom show editing only in an editable deck", async () => {

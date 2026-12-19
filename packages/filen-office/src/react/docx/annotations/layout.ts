@@ -1,4 +1,11 @@
-import { RECT_FLOATS, changeBarsOf, type DocxAnnotations } from "../../../dom/docx/annotations"
+import {
+	RECT_FLOATS,
+	changeBarsOf,
+	markupShowsComment,
+	markupShowsRevision,
+	type DocxAnnotations,
+	type DocxMarkupFilter
+} from "../../../dom/docx/annotations"
 
 // Where comments and tracked changes go beside and on the pages, as numbers an app draws with its own UI:
 // comment threads and formatting changes anchored per page, the lines change bars mark, and the boxes of
@@ -106,7 +113,8 @@ function threadRoots(comments: DocxAnnotations["comments"]): Int32Array {
 	return roots
 }
 
-export function indexAnnotations(annotations: DocxAnnotations): DocxAnnotationIndex {
+// `filter`: what the markup leaves out is not indexed (a thread by its first comment's author, its replies with it).
+export function indexAnnotations(annotations: DocxAnnotations, filter?: DocxMarkupFilter): DocxAnnotationIndex {
 	const builds = new Map<number, PageBuild>()
 	const build = (page: number): PageBuild => {
 		let entry = builds.get(page)
@@ -122,9 +130,16 @@ export function indexAnnotations(annotations: DocxAnnotations): DocxAnnotationIn
 	const replies = new Map<number, number[]>()
 	const unanchored: number[] = []
 	const roots = threadRoots(annotations.comments)
+	const authors = annotations.authors
+	const shown =
+		filter === undefined
+			? undefined
+			: Uint8Array.from(annotations.comments, comment => (markupShowsComment(filter, authors[comment.author]) ? 1 : 0))
 
 	annotations.comments.forEach((comment, index) => {
 		const root = roots[index] ?? index
+
+		if (shown !== undefined && shown[root] !== 1) return
 
 		for (let rect = comment.firstRect; rect < comment.firstRect + comment.rectCount; rect++) {
 			build(annotations.rectPages[rect] ?? -1).ranges.push(root, rect)
@@ -151,10 +166,21 @@ export function indexAnnotations(annotations: DocxAnnotations): DocxAnnotationIn
 	})
 
 	annotations.comments.forEach((_, index) => {
-		if (roots[index] === index) threads[index] = { comment: index, replies: replies.get(index) ?? [] }
+		if (roots[index] === index && (shown === undefined || shown[index] === 1)) {
+			threads[index] = { comment: index, replies: replies.get(index) ?? [] }
+		}
 	})
 
+	// The changes a filter shows.
+	const kept: DocxAnnotations["revisions"][number][] = []
+
 	annotations.revisions.forEach((revision, index) => {
+		if (filter !== undefined) {
+			if (!markupShowsRevision(filter, revision.kind, authors[revision.author])) return
+
+			kept.push(revision)
+		}
+
 		if (revision.rectCount === 0) return
 
 		if (revision.kind === "formatting" && revision.target !== "section") {
@@ -164,7 +190,7 @@ export function indexAnnotations(annotations: DocxAnnotations): DocxAnnotationIn
 		}
 	})
 
-	const bars = changeBarsOf(annotations.revisions, annotations.rectPages, annotations.rectFloats)
+	const bars = changeBarsOf(filter === undefined ? annotations.revisions : kept, annotations.rectPages, annotations.rectFloats)
 
 	for (const page of bars.keys()) build(page)
 

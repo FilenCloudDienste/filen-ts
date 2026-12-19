@@ -42,6 +42,7 @@ import {
 	type Box,
 	type ExportLayerKind,
 	type HandoutPage,
+	type HandoutMasterExport,
 	type NotesPageExport,
 	type SlideExport
 } from "../../core/presentation/pages"
@@ -370,9 +371,32 @@ export class PresentationPdf {
 		await this.endPage(page)
 	}
 
-	// A handout page: its slides in their boxes, framed, and the ruled lines of the 3-per-page layout.
-	async handoutPage(geometry: HandoutPage, slides: readonly SlideExport[]): Promise<void> {
+	// A handout page: its handout master (absent: none) under its slides in their boxes, framed, and the ruled lines
+	// of the 3-per-page layout.
+	async handoutPage(geometry: HandoutPage, slides: readonly SlideExport[], master?: HandoutMasterExport): Promise<void> {
 		const page = this.writer.beginPage(geometry.width, geometry.height)
+
+		if (master !== undefined) {
+			const render = master.page.render
+			const background = render.background
+
+			page.beginArtifact({ type: "Background" })
+			await this.drawing(page, background, [
+				background.width > 0 ? geometry.width / background.width : 1,
+				0,
+				0,
+				background.height > 0 ? geometry.height / background.height : 1,
+				0,
+				0
+			])
+			page.endArtifact()
+
+			for (let k = 0; k < render.layers.length; k++) {
+				const layer = render.layers[k]
+
+				if (layer !== undefined) await this.layer(page, layer, master.page.kinds[k] ?? "art", [1, 0, 0, 1, 0, 0], master.page)
+			}
+		}
 
 		for (let k = 0; k < slides.length; k++) {
 			const slide = slides[k]
@@ -513,7 +537,14 @@ export class PresentationPdf {
 		}
 
 		if (text !== undefined && text.page.lineCount > 0)
-			await this.text(page, text, multiply(placement, layer.textMatrix ?? layer.matrix), this.rolesOf(text, kind), slide.render.ref)
+			await this.text(
+				page,
+				text,
+				multiply(placement, layer.textMatrix ?? layer.matrix),
+				this.rolesOf(text, kind),
+				slide.render.ref,
+				layer.textClip
+			)
 
 		this.action(page, layer, matrix, slide.render.ref)
 	}
@@ -756,7 +787,8 @@ export class PresentationPdf {
 						layer.text,
 						multiply(placement, layer.textMatrix ?? layer.matrix),
 						this.rolesOf(layer.text, "body"),
-						undefined
+						undefined,
+						layer.textClip
 					)
 			}
 
@@ -1173,14 +1205,16 @@ export class PresentationPdf {
 		text: TextPage,
 		matrix: Matrix,
 		roles: readonly DocxPdfRole[],
-		from: SlideRef | undefined
+		from: SlideRef | undefined,
+		// SlideLayer.textClip: TextPage px under `matrix`.
+		clip?: SlideLayer["textClip"]
 	): Promise<void> {
 		const prepared = this.prepare(text, roles, from)
 		const data = prepared.doc.pages[0]
 
 		if (data === undefined) return
 
-		const mapped = linkMapped(page, matrix)
+		const mapped = linkMapped(page, matrix, clip)
 		const context: PagePaintContext = {
 			writer: this.writer,
 			fonts: this.fonts,
@@ -1197,6 +1231,12 @@ export class PresentationPdf {
 
 		page.saveState()
 		page.concat(matrix)
+
+		if (clip !== undefined) {
+			const [x0, y0, x1, y1] = clip
+
+			page.rect(x0, y0, x1 - x0, y1 - y0).clip()
+		}
 
 		const painter = new DocxPagePainter(context, mapped, data)
 
@@ -1276,6 +1316,7 @@ function effectsKey(layer: SlideLayer, size: { readonly width: number; readonly 
 		layer.effects ?? [],
 		layer.matrix,
 		layer.textMatrix ?? null,
+		layer.textClip ?? null,
 		onText,
 		text === undefined ? null : onText ? text : [text.page.width, text.page.height],
 		size.width,
@@ -1387,14 +1428,26 @@ function pdfStyle(
 
 // The page as the docx painter sees it inside a q … cm … Q: its link annotations (written in default user space,
 // which the content's matrix does not move) placed where the matrix puts their boxes.
-function linkMapped(page: PdfPage, matrix: Matrix): PdfPage {
+function linkMapped(page: PdfPage, matrix: Matrix, clip: SlideLayer["textClip"]): PdfPage {
 	return new Proxy(page, {
 		get(target, property) {
 			if (property === "link") {
 				return (
 					box: readonly [number, number, number, number],
 					...rest: Parameters<PdfPage["link"]> extends [unknown, ...infer R] ? R : never
-				) => target.link(mapBox(matrix, box[0], box[1], box[2], box[3]), ...rest)
+				): boolean => {
+					// x y width height. A link of text the clip hides is no target; one it cuts is cut with it.
+					const [x, y, width, height] = box
+
+					if (clip === undefined) return target.link(mapBox(matrix, x, y, width, height), ...rest)
+
+					const x0 = Math.max(x, clip[0])
+					const y0 = Math.max(y, clip[1])
+					const x1 = Math.min(x + width, clip[2])
+					const y1 = Math.min(y + height, clip[3])
+
+					return x1 > x0 && y1 > y0 && target.link(mapBox(matrix, x0, y0, x1 - x0, y1 - y0), ...rest)
+				}
 			}
 
 			const value: unknown = Reflect.get(target, property, target)

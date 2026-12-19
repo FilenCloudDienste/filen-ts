@@ -29,7 +29,8 @@ export type SheetSessionState =
 	// `id` names this session (a reopen is another). `unnamed`: the name does not say it is a spreadsheet, so its kind
 	// was read from its bytes and it opens read-only. `renamed`: since renamed to another format's extension, which a
 	// save would mislabel. `bytes`: the file as opened (the preview cache's buffer: read it, never transfer it).
-	// `editAnyway`: the author recommends opening it read-only; this reopens it for editing.
+	// `editAnyway`: the author recommends opening it read-only, or it is digitally signed; this reopens it for editing
+	// (a signed file's first save that changes it drops the signatures).
 	| {
 			status: "ready"
 			id: number
@@ -84,9 +85,12 @@ export function useSheetSession(item: DriveItem, documentKey: string): SheetSess
 	const format = nameFormat(opening)
 	// The author's read-only recommendation, set aside by the user ("Edit anyway"): the file opens again for editing.
 	const [writeUnlocked, setWriteUnlocked] = useState<{ source: Uint8Array; key: string } | null>(null)
-	const [opened, setOpened] = useState<{ bytes: Uint8Array; writeUnlocked: boolean; state: Opened } | null>(null)
+	// The file's digital signatures, set aside by the user ("Edit anyway"): the file opens again for editing.
+	const [signedEdit, setSignedEdit] = useState<{ source: Uint8Array; key: string } | null>(null)
+	const [opened, setOpened] = useState<{ bytes: Uint8Array; writeUnlocked: boolean; editSigned: boolean; state: Opened } | null>(null)
 	const source = bytes.status === "success" ? bytes.bytes : null
 	const unlockedWrite = writeUnlocked?.source === source && writeUnlocked.key === documentKey
+	const editSigned = signedEdit?.source === source && signedEdit.key === documentKey
 	// The live name (a rename keeps the session), which CELL("filename") gives.
 	const fileName = driveItemName(item)
 	const openingName = useEffectEvent(() => fileName)
@@ -104,7 +108,7 @@ export function useSheetSession(item: DriveItem, documentKey: string): SheetSess
 		const leaving = new AbortController()
 
 		function show(state: Opened): void {
-			setOpened({ bytes: file, writeUnlocked: unlockedWrite, state })
+			setOpened({ bytes: file, writeUnlocked: unlockedWrite, editSigned, state })
 		}
 
 		// Shown once the workbook's digit width is measured and handed in (sheetDigitWidth.ts): the grid never lays
@@ -183,7 +187,7 @@ export function useSheetSession(item: DriveItem, documentKey: string): SheetSess
 
 		openSheet(
 			copy,
-			{ kind, writeUnlocked: unlockedWrite, signal: leaving.signal, settings: { fileName: openingName() } },
+			{ kind, writeUnlocked: unlockedWrite, editSigned, signal: leaving.signal, settings: { fileName: openingName() } },
 			events.emit
 		).then(
 			result => {
@@ -239,7 +243,7 @@ export function useSheetSession(item: DriveItem, documentKey: string): SheetSess
 			leaving.abort()
 			close?.()
 		}
-	}, [source, extension, typeSaysTsv, format, unlockedWrite])
+	}, [source, extension, typeSaysTsv, format, unlockedWrite, editSigned])
 
 	const readySession = opened?.state.status === "ready" ? opened.state.handle.session : null
 
@@ -252,7 +256,7 @@ export function useSheetSession(item: DriveItem, documentKey: string): SheetSess
 	}
 
 	// A state from an earlier buffer, or from before an "Edit anyway", is not this one's.
-	if (opened?.bytes !== source || opened.writeUnlocked !== unlockedWrite) {
+	if (opened?.bytes !== source || opened.writeUnlocked !== unlockedWrite || opened.editSigned !== editSigned) {
 		return { status: "pending" }
 	}
 
@@ -262,10 +266,14 @@ export function useSheetSession(item: DriveItem, documentKey: string): SheetSess
 
 	const { id, handle, kind, unnamed, format: openedAs } = opened.state
 	const sharing = handle.info.fileSharing
+	const recommended = !unlockedWrite && sharing?.readOnlyRecommended === true && !sharing.modifyPassword
+	const signed = !editSigned && handle.info.writability.state === "viewOnly" && handle.info.writability.reason === "signed"
+	// One choice sets both aside: a signed file the author recommends read-only opens for editing at once.
 	const editAnyway =
-		!unlockedWrite && sharing?.readOnlyRecommended === true && !sharing.modifyPassword
+		recommended || signed
 			? () => {
-					setWriteUnlocked({ source, key: documentKey })
+					if (signed) setSignedEdit({ source, key: documentKey })
+					if (recommended) setWriteUnlocked({ source, key: documentKey })
 				}
 			: undefined
 	// The file's password to modify was given (checked by menus/modifyPassword.tsx): reopened for editing.

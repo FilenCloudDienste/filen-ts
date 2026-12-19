@@ -90,6 +90,21 @@ describe("presentation layoutText", () => {
 		expect(prepared.length).toBeGreaterThan(0)
 	})
 
+	it("lays a vertOverflow ellipsis body out with every line, the page painted matching the caret's layout", async () => {
+		const target = { slide: slideRef(10), id: 2 }
+		const paragraphs = ["One", "Two", "Three", "Four"]
+		const result = await layoutShapeText(
+			session({ shapeText: () => Promise.resolve({ ...context, box: { width: 200, height: 1 } }) }),
+			target,
+			{ ...fixtureBody(paragraphs), bodyPr: { verticalOverflow: "ellipsis" } },
+			slicing
+		)
+
+		expect(result.page.page.sourceTexts).toEqual(paragraphs)
+		expect(result.page.page.lineCount).toBe(4)
+		expect(result.layout.lineCount).toBe(result.page.page.lineCount)
+	})
+
 	it("refuses without text services, and with the services' own reason", async () => {
 		const target = { slide: slideRef(10), id: 2 }
 

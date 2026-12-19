@@ -23,6 +23,22 @@ export const previewPdfAnnotations = {
 	previewPdfAnnotToolLine: "Line",
 	/** Annotation tool: a straight line with an arrowhead on a PDF page */
 	previewPdfAnnotToolArrow: "Arrow",
+	/** Annotation tool: a closed shape of straight edges, drawn a click per corner on a PDF page */
+	previewPdfAnnotToolPolygon: "Polygon",
+	/** Annotation tool: an open path of straight segments, drawn a click per point on a PDF page */
+	previewPdfAnnotToolPolyline: "Polyline",
+	/** Annotation tool: a closed shape with a scalloped, cloud-like border, drawn a click per corner on a PDF page */
+	previewPdfAnnotToolCloud: "Cloud",
+	/** Annotation tool: a text box with a line pointing at a spot on a PDF page */
+	previewPdfAnnotToolCallout: "Callout",
+	/** Annotation tool with a menu of measurements (distance, perimeter, area) of a PDF page at its real size */
+	previewPdfAnnotToolMeasure: "Measure",
+	/** Measure tool: the length between two points on a PDF page */
+	previewPdfAnnotToolDistance: "Distance",
+	/** Measure tool: the length of a path of straight segments on a PDF page */
+	previewPdfAnnotToolPerimeter: "Perimeter",
+	/** Measure tool: the area enclosed by a shape drawn on a PDF page */
+	previewPdfAnnotToolArea: "Enclosed area",
 	/** Annotation tool: place a picture (from the device or from Filen) on a PDF page */
 	previewPdfAnnotToolImage: "Image",
 	/** Annotation tool: place a standard stamp ("Approved", "Draft", …) on a PDF page */
@@ -106,7 +122,7 @@ export const previewPdfAnnotations = {
 	previewPdfAnnotStampForPublicRelease: "For public release",
 	/** Annotation tool: drag the pages to move around them */
 	previewPdfAnnotToolHand: "Hand",
-	/** Annotation tool with a menu of shapes (rectangle, ellipse, line, arrow) to draw on a PDF page */
+	/** Annotation tool with a menu of shapes (rectangle, ellipse, line, arrow, polygon, polyline, cloud) to draw on a PDF page */
 	previewPdfAnnotToolShapes: "Shapes",
 	/** Ribbon: the button opening a tool's menu of variants. {{tool}}: the tool's name, e.g. "Highlight" */
 	previewPdfToolVariants: "{{tool}} options",
@@ -146,6 +162,32 @@ export const previewPdfAnnotations = {
 	previewPdfAnnotAttachmentMissing: "This attachment is empty or no longer in the file.",
 	/** Annotation toolbar: downloads the file a file attachment annotation carries */
 	previewPdfAnnotAttachmentDownloadAny: "Download attachment",
+	/** Attachments dialog: button that attaches a file from this device to the PDF */
+	previewPdfAnnotAttachmentAdd: "Add file…",
+	/** Attachments dialog: button removing one attached file from the PDF. {{name}} is the file's name */
+	previewPdfAnnotAttachmentRemove: "Remove {{name}}",
+	/** Annotation tool: places a file attachment (a pin icon carrying a file) on a PDF page, then asks for the file */
+	previewPdfAnnotToolAttachFile: "Attach file",
+	/** Toast when a file chosen to attach to a PDF is too large */
+	previewPdfAnnotAttachTooLarge: "This file is too large to attach.",
+	/** Toast when a file chosen to attach to a PDF is empty */
+	previewPdfAnnotAttachEmpty: "An empty file can't be attached.",
+	/** Toast when a file chosen to attach to a PDF couldn't be read */
+	previewPdfAnnotAttachFailed: "This file couldn't be attached.",
+	/** Ribbon button: adds the comments of an XFDF file (comments exported by another PDF editor) to the PDF */
+	previewPdfCommentsImport: "Import comments",
+	/** Ribbon button: saves the PDF's comments as an XFDF file other PDF editors can import */
+	previewPdfCommentsExport: "Export comments",
+	/** Toast after the comments of an XFDF file were added to the PDF */
+	previewPdfCommentsImported: "Comments imported.",
+	/** Toast when every comment of an XFDF file is already in the PDF */
+	previewPdfCommentsImportNothingNew: "These comments are already in this PDF.",
+	/** Toast when an XFDF file holds no comments that can be imported */
+	previewPdfCommentsImportEmpty: "This file has no comments to import.",
+	/** Toast when the chosen file is not an XFDF comments file or is too large */
+	previewPdfCommentsImportInvalid: "This isn't a comments file (XFDF) that can be imported.",
+	/** Toast when the PDF's comments couldn't be exported */
+	previewPdfCommentsExportFailed: "The comments couldn't be exported.",
 	/** Ribbon button (Tools tab) for drawing links on PDF pages and changing where existing links go */
 	previewPdfLinkTool: "Link",
 	/** Accessible name of a PDF page while the Link tool is active. {{page}} is the page number */

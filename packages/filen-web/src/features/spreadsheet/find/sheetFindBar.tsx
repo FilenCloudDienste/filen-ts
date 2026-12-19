@@ -1,6 +1,7 @@
 import { useEffect, useState, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
 import { SlidersHorizontalIcon } from "lucide-react"
+import { cellName, type SheetQueryRequest } from "@filen/office/core/sheet"
 import type { SheetGridHandle, SheetGridModel } from "@filen/office/react/sheet"
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
@@ -21,8 +22,11 @@ import { FIND_FIELDS, useSheetFind, type SheetFindOptions } from "@/features/spr
 import { useGridFields } from "@/features/spreadsheet/hooks/useGridFields"
 
 // The find bar (Mod+F; Mod+H with the replace field): the document editor's find field, with Excel's find options
-// beside it (match entire cell contents, within the sheet or the workbook, look in values or formulas). A row of its
-// own under the toolbar, at its end, while it is open.
+// beside it (match entire cell contents, the format of a chosen cell, within the sheet or the workbook, search by rows
+// or by columns, look in values, formulas, notes or comments). A row of its own under the toolbar, at its end, while
+// it is open.
+
+const LOOK_IN: readonly SheetQueryRequest<"find">["lookIn"][] = ["values", "formulas", "notes", "comments"]
 export function SheetFindBar({
 	model,
 	gridRef,
@@ -70,7 +74,9 @@ function OpenFindBar({
 	const [options, setOptions] = useState<SheetFindOptions>({
 		wholeCell: false,
 		lookIn: mode === "replace" ? "formulas" : "values",
-		within: "sheet"
+		within: "sheet",
+		byColumns: false,
+		format: null
 	})
 	const find = useSheetFind({ grid, gridRef, canEdit, options })
 
@@ -128,6 +134,33 @@ function OpenFindBar({
 					>
 						{t("previewSheetFindWholeCell")}
 					</DropdownMenuCheckboxItem>
+					{/* Excel's "Choose Format From Cell": the active cell's format, taken once when checked. */}
+					<DropdownMenuCheckboxItem
+						checked={options.format !== null}
+						onCheckedChange={checked => {
+							if (!checked) {
+								setOptions(current => ({ ...current, format: null }))
+
+								return
+							}
+
+							const { sheet, selection } = model.getSnapshot()
+							const cell = { sheet, row: selection.active.row, col: selection.active.col }
+
+							void model.session.query("find.format", cell).then(
+								key => {
+									if (key !== null) {
+										setOptions(current => ({ ...current, format: { cell, key } }))
+									}
+								},
+								() => undefined
+							)
+						}}
+					>
+						{options.format === null
+							? t("previewSheetFindFormat")
+							: t("previewSheetFindFormatOf", { cell: cellName(options.format.cell.row, options.format.cell.col) })}
+					</DropdownMenuCheckboxItem>
 					<DropdownMenuSeparator />
 					<DropdownMenuGroup>
 						<DropdownMenuLabel>{t("previewSheetFindWithin")}</DropdownMenuLabel>
@@ -143,11 +176,24 @@ function OpenFindBar({
 					</DropdownMenuGroup>
 					<DropdownMenuSeparator />
 					<DropdownMenuGroup>
+						<DropdownMenuLabel>{t("previewSheetFindSearch")}</DropdownMenuLabel>
+						<DropdownMenuRadioGroup
+							value={options.byColumns ? "columns" : "rows"}
+							onValueChange={(value: string) => {
+								setOptions({ ...options, byColumns: value === "columns" })
+							}}
+						>
+							<DropdownMenuRadioItem value="rows">{t("previewSheetFindByRows")}</DropdownMenuRadioItem>
+							<DropdownMenuRadioItem value="columns">{t("previewSheetFindByColumns")}</DropdownMenuRadioItem>
+						</DropdownMenuRadioGroup>
+					</DropdownMenuGroup>
+					<DropdownMenuSeparator />
+					<DropdownMenuGroup>
 						<DropdownMenuLabel>{t("previewSheetFindLookIn")}</DropdownMenuLabel>
 						<DropdownMenuRadioGroup
 							value={options.lookIn}
 							onValueChange={(value: string) => {
-								setOptions({ ...options, lookIn: value === "formulas" ? "formulas" : "values" })
+								setOptions({ ...options, lookIn: LOOK_IN.find(entry => entry === value) ?? "values" })
 							}}
 						>
 							{/* Replace looks in what was typed: Excel's Replace offers Formulas alone. */}
@@ -155,6 +201,12 @@ function OpenFindBar({
 								<DropdownMenuRadioItem value="values">{t("previewSheetFindLookInValues")}</DropdownMenuRadioItem>
 							)}
 							<DropdownMenuRadioItem value="formulas">{t("previewSheetFindLookInFormulas")}</DropdownMenuRadioItem>
+							{mode === "replace" ? null : (
+								<>
+									<DropdownMenuRadioItem value="notes">{t("previewSheetFindLookInNotes")}</DropdownMenuRadioItem>
+									<DropdownMenuRadioItem value="comments">{t("previewSheetFindLookInComments")}</DropdownMenuRadioItem>
+								</>
+							)}
 						</DropdownMenuRadioGroup>
 					</DropdownMenuGroup>
 				</DropdownMenuContent>

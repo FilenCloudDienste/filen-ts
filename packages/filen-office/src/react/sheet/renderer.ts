@@ -1,4 +1,4 @@
-import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetId, type SheetLayout, type SheetRange } from "../../core/sheet/protocol"
+import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetId, type SheetLayout, type SheetRange, type SheetSplit } from "../../core/sheet/protocol"
 import {
 	decoratePane,
 	decoratorInset,
@@ -7,6 +7,7 @@ import {
 	paintScene,
 	rangeRects,
 	sameParts,
+	segments,
 	type GridExtensionParts,
 	type GridRect
 } from "./layers"
@@ -24,13 +25,18 @@ import { domExtent, toDom, toVirtual } from "./scroll"
 import type { GridPoint } from "./selection"
 import { readTheme } from "./readTheme"
 import { DEFAULT_THEME, type SheetGridTheme } from "./theme"
+import { clampZoom, fingers, gestureOf, pinchZoom, wheelZoom } from "./zoom"
 import {
 	bodyTotal,
 	gridView,
 	hitAxis,
+	inLead,
+	leadReveal,
 	outlineHit,
+	paneScreen,
 	revealOffset,
 	screenOf,
+	scrolledFrom,
 	edgeAt,
 	spanTiles,
 	tileSpans,
@@ -75,9 +81,25 @@ export type GridHit =
 interface Scroll {
 	top: number
 	left: number
+	// A split window's leading panes' first row and column (undefined: the split's own), which scroll on their own.
+	leadRow: number | undefined
+	leadCol: number | undefined
 	// The browser's offsets the virtual ones were last set from, to tell our own scrolling from the user's.
 	domTop: number
 	domLeft: number
+}
+
+function sameSplit(a: SheetSplit | undefined, b: SheetSplit | undefined): boolean {
+	if (a === undefined || b === undefined) return a === b
+
+	return (
+		a.x === b.x &&
+		a.y === b.y &&
+		a.firstRow === b.firstRow &&
+		a.firstCol === b.firstCol &&
+		a.topRow === b.topRow &&
+		a.leftCol === b.leftCol
+	)
 }
 
 // Rows (columns) left before the extent's end that make it grow.
@@ -121,6 +143,9 @@ interface DrawnCells {
 	readonly axes: GridAxes
 	readonly top: number
 	readonly left: number
+	// The leading panes' first row and column (a split window's scroll on their own).
+	readonly leadRow: number
+	readonly leadCol: number
 	readonly width: number
 	readonly height: number
 	readonly pixelRatio: number
@@ -143,14 +168,26 @@ export class GridRenderer {
 	private width = 0
 	private height = 0
 	private pixelRatio = 1
-	private readonly scroll: Scroll = { top: 0, left: 0, domTop: 0, domLeft: 0 }
+	private readonly scroll: Scroll = { top: 0, left: 0, leadRow: undefined, leadCol: undefined, domTop: 0, domLeft: 0 }
+	// A wheel's pixels over a split's leading pane not yet a whole row or column.
+	private readonly leadRest = { x: 0, y: 0 }
+	// The split window the scroll was last set for (the layout's, never with frozen panes).
+	private splitShown: SheetSplit | undefined = undefined
 	// Fingers on the scroller, and whether the scrolling since the last pause is theirs (a pan, then its momentum):
 	// such a scroll moves the sheet by the pixels it moves, not by the scaled mapping.
 	private touches = 0
+	// Fingers as the touch events alone count them (a pointerdown counts none).
+	private touchPoints = 0
 	private panning = false
 	// A mouse or pen button held on the scroller (its scrollbar's thumb, a selection dragged past the edge): the
 	// extent does not shrink under it.
 	private pressed = false
+	// A two-finger pinch: the zoom it started from, the fingers' distance then, and its touchmove listener's removal.
+	private pinch: { readonly start: number; readonly distance: number; readonly release: () => void } | null = null
+	// A trackpad pinch sent as gesture events (Safari): the zoom it started from.
+	private gestureStart: number | null = null
+	// The unrounded zoom Ctrl+wheel steps have reached, while the zoom shown is still the one they left.
+	private wheelZoom: { readonly exact: number; readonly shown: number } | null = null
 	// Whether a finger may be what edits (any coarse pointer): the editor's font stays at 16 px or more there.
 	private coarse: MediaQueryList | null = null
 	// The user asks for less motion: the copy's border holds still.
@@ -161,7 +198,10 @@ export class GridRenderer {
 	private idle: ReturnType<typeof setTimeout> | undefined = undefined
 	private sheet: SheetId | null = null
 	// Each sheet's scroll position when the user left it.
-	private readonly scrolls = new Map<SheetId, { top: number; left: number }>()
+	private readonly scrolls = new Map<
+		SheetId,
+		{ top: number; left: number; leadRow: number | undefined; leadCol: number | undefined; split: SheetSplit | undefined }
+	>()
 	private view: GridView | null = null
 	private extentWidth = -1
 	private extentHeight = -1
@@ -233,10 +273,12 @@ export class GridRenderer {
 		// synthetic gestures), only its pointerdown.
 		const onTouchStart = (event: TouchEvent): void => {
 			this.touches = event.touches.length
+			this.touchPoints = event.touches.length
 			this.panning = true
 		}
 		const onTouchEnd = (event: TouchEvent): void => {
 			this.touches = event.touches.length
+			this.touchPoints = event.touches.length
 
 			if (this.touches === 0) this.waitIdle()
 		}
@@ -261,9 +303,66 @@ export class GridRenderer {
 		})
 
 		// Past the browsers' scroll range a wheel step would move the sheet by the scaled distance: it moves it by its
-		// own instead (scroll.ts). Not passive, so it can take the step; a pinch (Ctrl+wheel) stays the page's.
+		// own instead (scroll.ts). Not passive, so it can take the step. Ctrl+wheel (a trackpad's pinch too) zooms the
+		// sheet, never the page; one arriving during a gesture-event pinch is that pinch's.
 		const onWheel = (event: WheelEvent): void => {
-			if (!event.ctrlKey && this.wheel(event)) event.preventDefault()
+			if (event.ctrlKey) {
+				event.preventDefault()
+
+				if (this.gestureStart === null) this.zoomWheel(event)
+			} else if (this.leadWheel(event) || this.wheel(event)) {
+				event.preventDefault()
+			}
+		}
+		// Two fingers zoom the sheet about their midpoint (touch-action keeps the page from zooming). The touchmove
+		// listener that keeps the browser from panning meanwhile is there only during the pinch.
+		const onPinchMove = (event: TouchEvent): void => {
+			const pinch = this.pinch
+			const at = fingers(event.touches)
+
+			if (pinch === null || at === null) return
+
+			if (event.cancelable) event.preventDefault()
+
+			if (pinch.distance > 0) this.zoomAt(pinchZoom(pinch.start, at.distance / pinch.distance), at.x, at.y)
+		}
+		const onPinchStart = (event: TouchEvent): void => {
+			const at = fingers(event.touches)
+
+			if (at === null) {
+				this.endPinch()
+
+				return
+			}
+
+			if (this.pinch !== null) return
+
+			elements.scroller.addEventListener("touchmove", onPinchMove, { passive: false })
+			this.pinch = {
+				start: this.zoomPercent(),
+				distance: at.distance,
+				release: () => elements.scroller.removeEventListener("touchmove", onPinchMove)
+			}
+		}
+		const onPinchEnd = (event: TouchEvent): void => {
+			if (event.touches.length !== 2) this.endPinch()
+		}
+		// Safari's trackpad pinch: gesture events, the page's zoom unless taken. A touch screen's pinch sends them too,
+		// with two fingers down: that one is the touch events'.
+		const onGesture = (event: Event): void => {
+			const gesture = gestureOf(event)
+
+			event.preventDefault()
+
+			if (gesture === null || this.touchPoints >= 2) return
+
+			if (event.type === "gesturestart") {
+				this.gestureStart = this.zoomPercent()
+			} else if (event.type === "gestureend") {
+				this.gestureStart = null
+			} else if (this.gestureStart !== null) {
+				this.zoomAt(pinchZoom(this.gestureStart, gesture.scale), gesture.x, gesture.y)
+			}
 		}
 
 		elements.scroller.addEventListener("scroll", onScroll, { passive: true })
@@ -272,6 +371,12 @@ export class GridRenderer {
 		elements.scroller.addEventListener("touchmove", onTouchStart, { passive: true })
 		elements.scroller.addEventListener("touchend", onTouchEnd, { passive: true })
 		elements.scroller.addEventListener("touchcancel", onTouchEnd, { passive: true })
+		elements.scroller.addEventListener("touchstart", onPinchStart, { passive: true })
+		elements.scroller.addEventListener("touchend", onPinchEnd, { passive: true })
+		elements.scroller.addEventListener("touchcancel", onPinchEnd, { passive: true })
+		elements.scroller.addEventListener("gesturestart", onGesture, { passive: false })
+		elements.scroller.addEventListener("gesturechange", onGesture, { passive: false })
+		elements.scroller.addEventListener("gestureend", onGesture, { passive: false })
 		elements.scroller.addEventListener("pointerdown", onPress, { passive: true })
 		view?.addEventListener("pointerup", onRelease, { passive: true, capture: true })
 		view?.addEventListener("pointercancel", onRelease, { passive: true, capture: true })
@@ -283,6 +388,17 @@ export class GridRenderer {
 			() => elements.scroller.removeEventListener("touchmove", onTouchStart),
 			() => elements.scroller.removeEventListener("touchend", onTouchEnd),
 			() => elements.scroller.removeEventListener("touchcancel", onTouchEnd),
+			() => elements.scroller.removeEventListener("touchstart", onPinchStart),
+			() => elements.scroller.removeEventListener("touchend", onPinchEnd),
+			() => elements.scroller.removeEventListener("touchcancel", onPinchEnd),
+			() => elements.scroller.removeEventListener("gesturestart", onGesture),
+			() => elements.scroller.removeEventListener("gesturechange", onGesture),
+			() => elements.scroller.removeEventListener("gestureend", onGesture),
+			() => this.endPinch(),
+			() => {
+				this.gestureStart = null
+				this.wheelZoom = null
+			},
 			() => elements.scroller.removeEventListener("pointerdown", onPress),
 			() => view?.removeEventListener("pointerup", onRelease, { capture: true }),
 			() => view?.removeEventListener("pointercancel", onRelease, { capture: true }),
@@ -461,20 +577,162 @@ export class GridRenderer {
 
 		if (layout === null || axes === null) return
 
-		if (this.sheet !== null) this.scrolls.set(this.sheet, { top: this.scroll.top, left: this.scroll.left })
+		if (this.sheet !== null)
+			this.scrolls.set(this.sheet, {
+				top: this.scroll.top,
+				left: this.scroll.left,
+				leadRow: this.scroll.leadRow,
+				leadCol: this.scroll.leadCol,
+				split: this.splitShown
+			})
 
 		this.sheet = sheet
+		this.leadRest.x = 0
+		this.leadRest.y = 0
 
 		const kept = this.scrolls.get(sheet)
 		const pane = layout.pane
+		const split = pane === null ? (layout.split ?? undefined) : undefined
+
+		this.splitShown = split
+
+		// A split window opens with each pane at its own first cell, unless the user left it as it still is.
+		if (split !== undefined && !sameSplit(kept?.split, split)) {
+			this.startSplit(split, axes)
+
+			return
+		}
+
 		// The scrolled part starts past the frozen block.
 		const bodyRow = pane === null ? 0 : pane.rows > 0 ? pane.firstRow + pane.rows : 0
 		const bodyCol = pane === null ? 0 : pane.cols > 0 ? pane.firstCol + pane.cols : 0
 
+		this.scroll.leadRow = split === undefined ? undefined : kept?.leadRow
+		this.scroll.leadCol = split === undefined ? undefined : kept?.leadCol
 		this.scroll.top = kept?.top ?? (pane === null ? 0 : Math.max(0, axes.rows.offset(pane.topRow) - axes.rows.offset(bodyRow)))
 		this.scroll.left = kept?.left ?? (pane === null ? 0 : Math.max(0, axes.cols.offset(pane.leftCol) - axes.cols.offset(bodyCol)))
 		this.view = this.computeView()
 		this.writeScroll()
+	}
+
+	// Each pane of a split window at the split's own first cell: the trailing panes scroll over the whole sheet.
+	private startSplit(split: SheetSplit, axes: GridAxes): void {
+		this.leadRest.x = 0
+		this.leadRest.y = 0
+		this.scroll.leadRow = split.firstRow
+		this.scroll.leadCol = split.firstCol
+		this.scroll.top = axes.rows.offset(split.topRow)
+		this.scroll.left = axes.cols.offset(split.leftCol)
+		this.view = this.computeView()
+		this.writeScroll()
+	}
+
+	// The current sheet's split window made, moved or removed: a new split starts its panes at its own first cells;
+	// without one the sheet scrolls on from where the trailing pane was.
+	private splitChanged(layout: SheetLayout, axes: GridAxes): void {
+		const split = layout.pane === null ? (layout.split ?? undefined) : undefined
+
+		if (sameSplit(split, this.splitShown)) return
+
+		this.splitShown = split
+		this.leadRest.x = 0
+		this.leadRest.y = 0
+
+		if (split !== undefined) {
+			this.startSplit(split, axes)
+
+			return
+		}
+
+		const before = this.view
+		const top = before === null ? this.scroll.top : before.rows.bodyStart + before.rows.scroll
+		const left = before === null ? this.scroll.left : before.cols.bodyStart + before.cols.scroll
+
+		this.scroll.leadRow = undefined
+		this.scroll.leadCol = undefined
+		this.scroll.top = 0
+		this.scroll.left = 0
+
+		const after = gridView(axes, layout, this.scroll, this.width, this.height, structureEditable(this.model.getSnapshot()))
+
+		this.scroll.top = Math.max(0, top - after.rows.bodyStart)
+		this.scroll.left = Math.max(0, left - after.cols.bodyStart)
+		this.view = this.computeView()
+		this.writeScroll()
+	}
+
+	// Moves a split's leading pane to start at `row` and `col` (undefined: where it is), the trailing pane staying
+	// where it is.
+	private moveLead(row: number | undefined, col: number | undefined): boolean {
+		const before = this.view
+
+		if (before === null || (row === undefined && col === undefined)) return false
+
+		const nextRow =
+			row === undefined || !before.rows.split ? before.rows.frozenFirst : Math.max(0, Math.min(row, before.rows.axis.count - 1))
+		const nextCol =
+			col === undefined || !before.cols.split ? before.cols.frozenFirst : Math.max(0, Math.min(col, before.cols.axis.count - 1))
+
+		if (nextRow === before.rows.frozenFirst && nextCol === before.cols.frozenFirst) return false
+
+		this.scroll.leadRow = nextRow
+		this.scroll.leadCol = nextCol
+		this.view = this.computeView()
+
+		return true
+	}
+
+	// A wheel over a split's leading pane scrolls that pane alone, a row or column at a time as the pixels add up.
+	// False when the pointer is not over one.
+	leadWheel(event: Pick<WheelEvent, "deltaX" | "deltaY" | "deltaMode" | "shiftKey" | "clientX" | "clientY">): boolean {
+		const view = this.view
+		const local = this.local(event.clientX, event.clientY)
+
+		if (view === null || local === null || (!view.rows.split && !view.cols.split)) return false
+
+		const x = this.layoutX(local.x)
+		const inRows = view.rows.split && local.y >= view.rows.header && local.y < view.rows.header + view.rows.frozenSize
+		const inCols = view.cols.split && x >= view.cols.header && x < view.cols.header + view.cols.frozenSize
+
+		if (!inRows && !inCols) return false
+
+		const unit = (axis: GridView["rows"]): number =>
+			event.deltaMode === 1 ? axis.axis.defaultSize : event.deltaMode === 2 ? Math.max(1, axis.frozenSize) : 1
+		const sideways = event.shiftKey && event.deltaX === 0
+		const dy = sideways ? 0 : event.deltaY * unit(view.rows)
+		const dx = (sideways ? event.deltaY : event.deltaX) * unit(view.cols) * (this.mirrored() ? -1 : 1)
+		// The pane under the pointer takes its axis's step; the other axis scrolls as the sheet does.
+		const step = (axis: GridView["rows"], delta: number, rest: "x" | "y"): number | undefined => {
+			const total = this.leadRest[rest] + delta
+			const start = axis.axis.offset(axis.frozenFirst)
+			const target = Math.max(0, start + total)
+			const next = total === 0 ? axis.frozenFirst : Math.min(axis.axis.count - 1, axis.axis.indexAt(target))
+
+			this.leadRest[rest] = next === axis.frozenFirst ? total : target - axis.axis.offset(next)
+			if (next <= 0 && total < 0) this.leadRest[rest] = 0
+
+			return next === axis.frozenFirst ? undefined : next
+		}
+		const row = inRows && dy !== 0 ? step(view.rows, dy, "y") : undefined
+		const col = inCols && dx !== 0 ? step(view.cols, dx, "x") : undefined
+		const moved = this.moveLead(row, col)
+
+		// What the pane does not take scrolls the sheet.
+		const restX = inCols ? 0 : dx
+		const restY = inRows ? 0 : dy
+
+		if (restX !== 0 || restY !== 0) {
+			this.scrollBy(restX, restY)
+
+			return true
+		}
+
+		if (moved) {
+			this.writeScroll()
+			this.schedule()
+		}
+
+		return true
 	}
 
 	private computeView(): GridView | null {
@@ -549,6 +807,8 @@ export class GridRenderer {
 
 		const layout = this.model.layout(snapshot.sheet)
 		const axes = this.model.axes(snapshot.sheet)
+
+		if (layout !== null && axes !== null) this.splitChanged(layout, axes)
 		const theme = this.currentTheme()
 		const pixelRatio = Math.max(1, Math.min(4, globalThis.devicePixelRatio || 1))
 
@@ -602,6 +862,8 @@ export class GridRenderer {
 			drawn.axes === axes &&
 			drawn.top === view.rows.scroll &&
 			drawn.left === view.cols.scroll &&
+			drawn.leadRow === view.rows.frozenFirst &&
+			drawn.leadCol === view.cols.frozenFirst &&
 			drawn.width === view.width &&
 			drawn.height === view.height &&
 			drawn.pixelRatio === pixelRatio &&
@@ -633,6 +895,8 @@ export class GridRenderer {
 				axes,
 				top: view.rows.scroll,
 				left: view.cols.scroll,
+				leadRow: view.rows.frozenFirst,
+				leadCol: view.cols.frozenFirst,
 				width: view.width,
 				height: view.height,
 				pixelRatio,
@@ -868,7 +1132,7 @@ export class GridRenderer {
 
 		const edge = (axis: GridView["rows"], index: number): number | null => {
 			const at = screenOf(axis, index) + axis.axis.size(index)
-			const start = index < axis.frozenEnd ? axis.header : axis.header + axis.frozenSize
+			const start = inLead(axis, index) ? axis.header : axis.header + axis.frozenSize
 
 			return at <= start || at > axis.view ? null : at
 		}
@@ -889,7 +1153,7 @@ export class GridRenderer {
 
 		const edge = (axis: GridView["rows"], index: number): number | null => {
 			const at = screenOf(axis, index)
-			const start = index < axis.frozenEnd ? axis.header : axis.header + axis.frozenSize
+			const start = inLead(axis, index) ? axis.header : axis.header + axis.frozenSize
 
 			return at < start || at >= axis.view ? null : at
 		}
@@ -912,19 +1176,14 @@ export class GridRenderer {
 			let from = Number.POSITIVE_INFINITY
 			let to = Number.NEGATIVE_INFINITY
 			// The frozen part, then the scrolled part, each clipped to where it shows.
-			const parts: [number, number, number, number][] = [
-				[axis.frozenFirst, axis.frozenEnd - 1, axis.header, axis.header + axis.frozenSize],
-				[axis.first, axis.last, axis.header + axis.frozenSize, axis.view]
-			]
-
-			for (const [first, last, low, high] of parts) {
-				const a = Math.max(start, first)
-				const b = Math.min(end, last)
+			for (const part of segments(axis)) {
+				const a = Math.max(start, part.first)
+				const b = Math.min(end, part.last)
 
 				if (a > b) continue
 
-				from = Math.min(from, Math.max(low, screenOf(axis, a)))
-				to = Math.max(to, Math.min(high, screenOf(axis, b) + axis.axis.size(b)))
+				from = Math.min(from, Math.max(part.start, paneScreen(axis, a, part.lead)))
+				to = Math.max(to, Math.min(part.end, paneScreen(axis, b, part.lead) + axis.axis.size(b)))
 			}
 
 			return to > from ? { from, to } : null
@@ -970,8 +1229,13 @@ export class GridRenderer {
 		const endCol = merge?.endCol ?? point.col
 		const x = screenOf(view.cols, startCol)
 		const y = screenOf(view.rows, startRow)
-		const width = screenOf(view.cols, endCol) + view.cols.axis.size(endCol) - x
-		const height = screenOf(view.rows, endRow) + view.rows.axis.size(endRow) - y
+		// A merge laid across a split's panes is drawn whole in the pane its first cell is in.
+		const width = view.cols.split
+			? view.cols.axis.offset(endCol + 1) - view.cols.axis.offset(startCol)
+			: screenOf(view.cols, endCol) + view.cols.axis.size(endCol) - x
+		const height = view.rows.split
+			? view.rows.axis.offset(endRow + 1) - view.rows.axis.offset(startRow)
+			: screenOf(view.rows, endRow) + view.rows.axis.size(endRow) - y
 
 		if (
 			width <= 0 ||
@@ -1049,13 +1313,18 @@ export class GridRenderer {
 
 	// --- Scrolling ---
 
-	// Scrolls the least that brings a cell fully into view (frozen rows and columns are always in view).
+	// Scrolls the least that brings a cell fully into view (frozen rows and columns are always in view; a split's
+	// leading pane scrolls on its own to a cell before it).
 	reveal(point: GridPoint): void {
 		const sheet = this.model.getSnapshot().sheet
 
 		this.model.grow(sheet, point.row, point.col)
 		this.view = this.computeView()
 
+		// A split's leading pane brings in a cell before it or one the split cuts.
+		const lead = this.view
+		const movedLead =
+			lead !== null && this.moveLead(leadReveal(lead.rows, point.row) ?? undefined, leadReveal(lead.cols, point.col) ?? undefined)
 		const view = this.view
 
 		if (view === null) return
@@ -1063,7 +1332,14 @@ export class GridRenderer {
 		const top = revealOffset(view.rows, point.row)
 		const left = revealOffset(view.cols, point.col)
 
-		if (top === view.rows.scroll && left === view.cols.scroll) return
+		if (top === view.rows.scroll && left === view.cols.scroll) {
+			if (movedLead) {
+				this.writeScroll()
+				this.schedule()
+			}
+
+			return
+		}
 
 		this.scroll.top = top
 		this.scroll.left = left
@@ -1083,7 +1359,7 @@ export class GridRenderer {
 		if (view === null) return
 
 		const moved = (axis: GridView["rows"], start: number, end: number): number =>
-			axis.scroll + axis.axis.offset(Math.max(end, axis.frozenEnd)) - axis.axis.offset(Math.max(start, axis.frozenEnd))
+			axis.scroll + axis.axis.offset(Math.max(end, scrolledFrom(axis))) - axis.axis.offset(Math.max(start, scrolledFrom(axis)))
 
 		this.scroll.top = moved(view.rows, from.row, to.row)
 		this.scroll.left = moved(view.cols, from.col, to.col)
@@ -1129,6 +1405,75 @@ export class GridRenderer {
 		this.scrollBy(dx, dy)
 
 		return true
+	}
+
+	// Fingers on the scroller, as its touch events count them.
+	fingersDown(): number {
+		return this.touchPoints
+	}
+
+	// --- Zoom ---
+
+	// The zoom drawn, in whole percent (the app's, else the sheet's own).
+	zoomPercent(): number {
+		const layout = this.model.layout(this.model.getSnapshot().sheet)
+
+		return layout === null ? 100 : Math.round(this.model.scale(layout) * 100)
+	}
+
+	// Zooms to `percent` (whole, within the range) keeping the sheet's point under (clientX, clientY) where it is; a
+	// point over the headers or frozen panes keeps the scrolled part's first row or column. Returns the zoom set.
+	zoomAt(percent: number, clientX: number, clientY: number): number {
+		const next = Math.round(clampZoom(percent))
+		const sheet = this.model.getSnapshot().sheet
+		const before = this.view
+		const from = this.model.axes(sheet)?.scale
+		const local = this.local(clientX, clientY)
+
+		if (next === this.zoomPercent()) return next
+
+		if (before === null || from === undefined || local === null) {
+			this.model.setZoom(next)
+
+			return next
+		}
+
+		const along = this.layoutX(local.x)
+		const x = Math.max(0, along - before.cols.header - before.cols.frozenSize)
+		const y = Math.max(0, local.y - before.rows.header - before.rows.frozenSize)
+		// The point in the scrolled part at 100 %.
+		const sheetX = (before.cols.scroll + x) / from
+		const sheetY = (before.rows.scroll + y) / from
+
+		this.model.setZoom(next)
+
+		const to = this.model.axes(sheet)?.scale ?? from
+		const after = this.computeView()
+
+		if (after === null) return next
+
+		this.scroll.left = Math.max(0, sheetX * to - Math.max(0, along - after.cols.header - after.cols.frozenSize))
+		this.scroll.top = Math.max(0, sheetY * to - Math.max(0, local.y - after.rows.header - after.rows.frozenSize))
+		this.view = this.computeView()
+		this.writeScroll()
+		this.schedule()
+
+		return next
+	}
+
+	// A Ctrl+wheel event's zoom, about the pointer. A trackpad pinch's increments are smaller than a whole percent:
+	// they add up from the unrounded zoom while the one shown is still theirs.
+	private zoomWheel(event: WheelEvent): void {
+		const current = this.zoomPercent()
+		const kept = this.wheelZoom
+		const exact = wheelZoom(kept !== null && kept.shown === current ? kept.exact : current, event)
+
+		this.wheelZoom = { exact, shown: this.zoomAt(exact, event.clientX, event.clientY) }
+	}
+
+	private endPinch(): void {
+		this.pinch?.release()
+		this.pinch = null
 	}
 
 	// Scrolls by pixels (dragging a selection past the edge, a wheel step on a scaled axis).

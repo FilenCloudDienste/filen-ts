@@ -16,11 +16,13 @@ import type { SheetChangeSink, SheetEditStep, SheetHandled, SheetReadContext } f
 import { findMatcher, type FindMatcher } from "./match"
 
 // Find and Replace over a session's cells, whatever holds them (an xlsx document, a text file): the find query and
-// the find.replace command. Cells are visited row by row from the cell after `from`, through the scope's other
-// sheets in tab order, and round to `from` itself, as Excel's "Find Next" with "Search: By Rows" goes. A workbook
-// search covers the visible worksheets. Values are matched as the cells show them, formulas as they are typed;
+// the find.replace command. Cells are visited row by row (or, with "Search: By Columns", column by column) from the
+// cell after `from`, through the scope's other sheets in tab order, and round to `from` itself, as Excel's "Find Next"
+// goes. A workbook search covers the visible worksheets. Values are matched as the cells show them, formulas as they
+// are typed, notes and threaded comments by their text; a format to match leaves out cells formatted otherwise;
 // Replace works on what is typed (Excel's Replace looks in formulas only) and writes each changed cell as if it was
-// typed again, as Excel does. Replace All is one step of the history.
+// typed again, as Excel does; with no text, a format's cells are typed over whole. Replace All is one step of the
+// history.
 
 declare module "../protocol" {
 	interface SheetCommandMap {
@@ -35,23 +37,45 @@ declare module "../protocol" {
 			readonly cells?: Uint32Array
 			// Only these ranges of the scope's sheet (a selection of more than one cell), as the find query's `within`.
 			readonly within?: readonly SheetRange[]
+			// Only cells of this format (a key from the find.format query), as the find query's `format`. With it, an
+			// empty `text` replaces what each of its cells holds, a format-only cell's nothing too.
+			readonly format?: string
 		}
+	}
+	interface SheetQueryMap {
+		// Excel's "Choose Format From Cell": the cell's format as a key the find query and find.replace match by,
+		// taken once (inserting cells or restyling that one later leaves it as it was); null when the cell is not
+		// in a sheet that holds cells. Keys hold for the session.
+		"find.format": { request: SheetCell; result: string | null }
 	}
 }
 
 // Cells scanned between two looks at the slice clock and the abort signal.
 const SCAN_ROWS = 2048
 
+// A sheet's notes or threaded comments as a search reads them: their cells in row order (row * SHEET_MAX_COLS + col)
+// and each cell's texts (a thread's comments, a note's one text).
+export interface FindAnnotations {
+	readonly cells: Float64Array
+	readonly texts: readonly (readonly string[])[]
+}
+
 // One sheet's cells as a search reads them.
 export interface FindSheet {
-	// Visits the cells of `range` holding a value or a formula, row by row; stops when `visit` answers true, and
-	// answers whether it did.
-	scan(range: SheetRange, visit: (row: number, col: number) => boolean): boolean
+	// Visits the cells of `range` holding a value or a formula (with `formatted`, also those kept only for their
+	// format), row by row; stops when `visit` answers true, and answers whether it did.
+	scan(range: SheetRange, visit: (row: number, col: number) => boolean, formatted?: boolean): boolean
 	// What the cell shows.
 	shown(row: number, col: number): string
 	// What editing the cell starts from; null when that is hidden (a protected sheet's hidden formula): such a cell
 	// is matched by its value, and never replaced.
 	typed(row: number, col: number): string | null
+	// The cell's format as a key: cells that look alike (font, fill, borders, alignment, number format) have equal keys.
+	format(row: number, col: number): string
+	// The sheet's notes or threaded comments; null for none (or when they do not read).
+	annotations(kind: "notes" | "comments"): Promise<FindAnnotations | null>
+	// The cell's text constant as typed (a quote prefix kept); null for a formula, a number, a hidden or an empty cell.
+	text(row: number, col: number): string | null
 }
 
 // A document's sheets as a search reads them.
@@ -64,6 +88,13 @@ export interface FindDocument {
 	write(
 		sheet: SheetId,
 		cells: { readonly rows: Uint32Array; readonly cols: Uint16Array; readonly inputs: readonly string[] },
+		changes: SheetChangeSink
+	): Promise<SheetHandled> | SheetHandled
+	// Puts `replacement` in place of [from, to) of a cell's text constant as typed (FindSheet.text) as one step: the
+	// cell stays text, its format and its text's runs kept. Null when nothing changes.
+	splice(
+		sheet: SheetId,
+		cell: { readonly row: number; readonly col: number; readonly from: number; readonly to: number; readonly replacement: string },
 		changes: SheetChangeSink
 	): Promise<SheetHandled> | SheetHandled
 }
@@ -79,8 +110,19 @@ function checked(signal: SheetAbortSignal | undefined): void {
 }
 
 // The ranges a search walks in a sheet, in order, from `from` on: `from` itself first when `at`.
-function after(from: { readonly row: number; readonly col: number }, at: boolean): SheetRange[] {
+function after(from: { readonly row: number; readonly col: number }, at: boolean, byColumns: boolean): SheetRange[] {
 	const ranges: SheetRange[] = []
+
+	if (byColumns) {
+		const startRow = at ? from.row : from.row + 1
+
+		if (startRow < SHEET_MAX_ROWS) ranges.push({ startRow, startCol: from.col, endRow: SHEET_MAX_ROWS - 1, endCol: from.col })
+		if (from.col + 1 < SHEET_MAX_COLS)
+			ranges.push({ startRow: 0, startCol: from.col + 1, endRow: SHEET_MAX_ROWS - 1, endCol: SHEET_MAX_COLS - 1 })
+
+		return ranges
+	}
+
 	const startCol = at ? from.col : from.col + 1
 
 	if (startCol < SHEET_MAX_COLS) ranges.push({ startRow: from.row, startCol, endRow: from.row, endCol: SHEET_MAX_COLS - 1 })
@@ -91,8 +133,18 @@ function after(from: { readonly row: number; readonly col: number }, at: boolean
 }
 
 // The ranges before `from` in a sheet, in order, and `from` itself last when `at`.
-function before(from: { readonly row: number; readonly col: number }, at: boolean): SheetRange[] {
+function before(from: { readonly row: number; readonly col: number }, at: boolean, byColumns: boolean): SheetRange[] {
 	const ranges: SheetRange[] = []
+
+	if (byColumns) {
+		const endRow = at ? from.row : from.row - 1
+
+		if (from.col > 0) ranges.push({ startRow: 0, startCol: 0, endRow: SHEET_MAX_ROWS - 1, endCol: from.col - 1 })
+		if (endRow >= 0) ranges.push({ startRow: 0, startCol: from.col, endRow, endCol: from.col })
+
+		return ranges
+	}
+
 	const endCol = at ? from.col : from.col - 1
 
 	if (from.row > 0) ranges.push({ startRow: 0, startCol: 0, endRow: from.row - 1, endCol: SHEET_MAX_COLS - 1 })
@@ -109,11 +161,12 @@ interface Walk {
 }
 
 // The sheets and ranges a search walks, in order: once round from `from`, which comes first ("at", "before") or last.
-function walks(
+export function walks(
 	document: FindDocument,
 	scope: SheetQueryRequest<"find">["scope"],
 	from: SheetCell | undefined,
-	start: "after" | "at" | "before"
+	start: "after" | "at" | "before",
+	byColumns = false
 ): Walk[] {
 	const sheets = scope === "workbook" ? [...document.searched()] : [scope.sheet]
 
@@ -123,9 +176,9 @@ function walks(
 	const order = sheets.slice(at + 1).concat(sheets.slice(0, at))
 
 	return [
-		{ sheet: from.sheet, ranges: after(from, start !== "after") },
+		{ sheet: from.sheet, ranges: after(from, start !== "after", byColumns) },
 		...order.map(sheet => ({ sheet, ranges: [WHOLE] })),
-		{ sheet: from.sheet, ranges: before(from, start === "after") }
+		{ sheet: from.sheet, ranges: before(from, start === "after", byColumns) }
 	]
 }
 
@@ -134,6 +187,142 @@ export interface FindVisit {
 	readonly row: number
 	readonly col: number
 	readonly cells: FindSheet
+	// A note's or a thread's texts, when the walk reads annotations.
+	readonly texts: readonly string[] | null
+}
+
+// What a walk visits, and in which order: the cells holding something (with `formatted`, those kept for their format
+// too), or the cells with notes or threaded comments; by rows or by columns.
+export interface WalkOptions {
+	readonly within: readonly SheetRange[] | null
+	readonly source: "cells" | "notes" | "comments"
+	readonly formatted: boolean
+	readonly byColumns: boolean
+	// By columns, the most passing cells of one range a walk can take before it stops (its first ones), or with
+	// `last`, the ones it keeps (its last ones): only those are held and ordered.
+	readonly keep: number
+	readonly last: boolean
+}
+
+export const CELLS: WalkOptions = { within: null, source: "cells", formatted: false, byColumns: false, keep: 0, last: false }
+
+// The `count` lowest keys added (with `last`, the highest), with their texts: a heap whose top is the one to drop
+// first, so holding and ordering them costs nothing past `count`.
+class KeptKeys {
+	private readonly count: number
+	private readonly sign: number
+	// Keys as the heap orders them (negated with `last`): the greatest on top.
+	private readonly heap: number[] = []
+	private readonly texts: (readonly string[] | null)[] = []
+
+	constructor(count: number, last: boolean) {
+		this.count = count
+		this.sign = last ? -1 : 1
+	}
+
+	get size(): number {
+		return this.heap.length
+	}
+
+	add(key: number, texts: readonly string[] | null): void {
+		const { heap } = this
+		const value = key * this.sign
+
+		if (heap.length < this.count) {
+			let at = heap.length
+
+			heap.push(value)
+			this.texts.push(texts)
+
+			while (at > 0) {
+				const parent = (at - 1) >>> 1
+
+				if ((heap[parent] ?? 0) >= value) break
+
+				this.move(parent, at)
+				at = parent
+			}
+
+			heap[at] = value
+			this.texts[at] = texts
+
+			return
+		}
+
+		if (heap.length === 0 || value >= (heap[0] ?? 0)) return
+
+		let at = 0
+
+		for (;;) {
+			const left = at * 2 + 1
+
+			if (left >= heap.length) break
+
+			const right = left + 1
+			const child = right < heap.length && (heap[right] ?? 0) > (heap[left] ?? 0) ? right : left
+
+			if ((heap[child] ?? 0) <= value) break
+
+			this.move(child, at)
+			at = child
+		}
+
+		heap[at] = value
+		this.texts[at] = texts
+	}
+
+	private move(from: number, to: number): void {
+		this.heap[to] = this.heap[from] ?? 0
+		this.texts[to] = this.texts[from] ?? null
+	}
+
+	// The keys held, lowest first, with their texts; empties the heap.
+	drain(): { readonly keys: Float64Array; readonly texts: Map<number, readonly string[]> } {
+		const keys = Float64Array.from(this.heap, value => value * this.sign).sort()
+		const texts = new Map<number, readonly string[]>()
+
+		for (let i = 0; i < this.heap.length; i++) {
+			const held = this.texts[i]
+
+			if (held !== null && held !== undefined) texts.set((this.heap[i] ?? 0) * this.sign, held)
+		}
+
+		this.heap.length = 0
+		this.texts.length = 0
+
+		return { keys, texts }
+	}
+}
+
+// Visits the annotated cells of `range`, row by row, as FindSheet.scan visits cells.
+function scanAnnotations(
+	annotations: FindAnnotations,
+	range: SheetRange,
+	visit: (row: number, col: number, texts: readonly string[]) => boolean
+): boolean {
+	const { cells, texts } = annotations
+	const first = range.startRow * SHEET_MAX_COLS
+	let low = 0
+	let high = cells.length
+
+	while (low < high) {
+		const middle = (low + high) >>> 1
+
+		if ((cells[middle] ?? 0) < first) low = middle + 1
+		else high = middle
+	}
+
+	for (let i = low; i < cells.length; i++) {
+		const key = cells[i] ?? 0
+		const row = Math.floor(key / SHEET_MAX_COLS)
+		const col = key - row * SHEET_MAX_COLS
+
+		if (row > range.endRow) break
+		if (col < range.startCol || col > range.endCol) continue
+		if (visit(row, col, texts[i] ?? [])) return true
+	}
+
+	return false
 }
 
 function inside(ranges: readonly SheetRange[], row: number, col: number): boolean {
@@ -144,19 +333,25 @@ function inside(ranges: readonly SheetRange[], row: number, col: number): boolea
 }
 
 // Where a search is held to: the selection's ranges of a sheet search, none (the whole scope) otherwise.
-function heldTo(scope: SheetQueryRequest<"find">["scope"], within: readonly SheetRange[] | undefined): readonly SheetRange[] | null {
+export function heldTo(scope: SheetQueryRequest<"find">["scope"], within: readonly SheetRange[] | undefined): readonly SheetRange[] | null {
 	return scope === "workbook" || within === undefined || within.length === 0 ? null : within
 }
 
-// Visits every cell holding something in the walks, in order, until `visit` answers true; only cells of `within`,
-// when given. Long walks give the in-thread host a turn between row runs, and stop when aborted.
-async function walk(
+// Visits every cell of the walks the options name, in order, that `test` passes, until `take` answers true; only
+// cells of `within`, when given. By columns, each range's passing cells are gathered from its row-ordered scan (only
+// the ones `keep` names) and ordered column by column. Long walks give the in-thread host a turn between row runs,
+// and stop when aborted.
+export async function walk(
 	document: FindDocument,
 	planned: readonly Walk[],
 	context: SheetReadContext<unknown>,
-	visit: (cell: FindVisit) => boolean,
-	within: readonly SheetRange[] | null = null
+	test: (cell: FindVisit) => boolean,
+	take: (cell: FindVisit) => boolean,
+	options: WalkOptions = CELLS
 ): Promise<void> {
+	const { within, source, formatted, byColumns } = options
+	// The passing cells of one range, by columns, keyed col * SHEET_MAX_ROWS + row.
+	const gathered = byColumns ? new KeptKeys(options.keep, options.last) : null
 	const clock: SliceClock | undefined = context.slicing === undefined ? undefined : sliceClock(context.slicing)
 	// The rows and columns the ranges span: nothing outside them is read.
 	const bounds: SheetRange | null =
@@ -176,6 +371,24 @@ async function walk(
 
 		if (cells === null) continue
 
+		const annotations = source === "cells" ? null : await cells.annotations(source)
+
+		if (source !== "cells" && annotations === null) continue
+
+		const visit = (row: number, col: number, texts: readonly string[] | null): boolean => {
+			if (within !== null && !inside(within, row, col)) return false
+
+			const cell: FindVisit = { sheet, row, col, cells, texts }
+
+			if (!test(cell)) return false
+
+			if (gathered === null) return take(cell)
+
+			gathered.add(col * SHEET_MAX_ROWS + row, texts)
+
+			return false
+		}
+
 		for (const walked of ranges) {
 			const range =
 				bounds === null
@@ -187,31 +400,62 @@ async function walk(
 							endCol: Math.min(walked.endCol, bounds.endCol)
 						}
 
-			if (range.startCol > range.endCol) continue
+			if (range.startCol > range.endCol || range.startRow > range.endRow) continue
 
-			for (let startRow = range.startRow; startRow <= range.endRow; startRow += SCAN_ROWS) {
-				const part = { ...range, startRow, endRow: Math.min(range.endRow, startRow + SCAN_ROWS - 1) }
+			if (annotations !== null) {
+				if (scanAnnotations(annotations, range, visit)) return
+			} else {
+				for (let startRow = range.startRow; startRow <= range.endRow; startRow += SCAN_ROWS) {
+					const part = { ...range, startRow, endRow: Math.min(range.endRow, startRow + SCAN_ROWS - 1) }
 
-				// A single row's range (the rest of `from`'s row) keeps its columns; whole rows span them all.
-				if (
-					cells.scan(part, (row, col) =>
-						within !== null && !inside(within, row, col) ? false : visit({ sheet, row, col, cells })
-					)
-				)
-					return
+					// A single row's range (the rest of `from`'s row) keeps its columns; whole rows span them all.
+					if (cells.scan(part, (row, col) => visit(row, col, null), formatted)) return
 
-				if (clock?.due === true) await clock.pause()
+					if (clock?.due === true) await clock.pause()
 
-				checked(context.signal)
+					checked(context.signal)
+				}
+			}
+
+			if (gathered !== null && gathered.size > 0) {
+				const { keys, texts } = gathered.drain()
+
+				for (const key of keys) {
+					const col = Math.floor(key / SHEET_MAX_ROWS)
+					const row = key - col * SHEET_MAX_ROWS
+
+					if (take({ sheet, row, col, cells, texts: texts.get(key) ?? null })) return
+				}
 			}
 		}
 	}
 }
 
-function text(cell: FindVisit, lookIn: "values" | "formulas"): string {
-	return lookIn === "values"
-		? cell.cells.shown(cell.row, cell.col)
-		: (cell.cells.typed(cell.row, cell.col) ?? cell.cells.shown(cell.row, cell.col))
+// Whether a cell matches: its text (or one of its annotation's texts) holds the pattern, and its format is the one
+// asked. No pattern: the format alone.
+function cellTest(
+	matcher: FindMatcher | null,
+	lookIn: SheetQueryRequest<"find">["lookIn"],
+	format: string | null
+): (cell: FindVisit) => boolean {
+	return cell => {
+		if (format !== null && cell.cells.format(cell.row, cell.col) !== format) return false
+		if (matcher === null) return true
+		if (cell.texts !== null) return cell.texts.some(text => matcher.test(text))
+
+		return matcher.test(
+			lookIn === "formulas"
+				? (cell.cells.typed(cell.row, cell.col) ?? cell.cells.shown(cell.row, cell.col))
+				: cell.cells.shown(cell.row, cell.col)
+		)
+	}
+}
+
+// The find.format query.
+export async function findFormat(document: FindDocument, cell: SheetCell, context: SheetReadContext<unknown>): Promise<string | null> {
+	if (cell.row >= SHEET_MAX_ROWS || cell.col >= SHEET_MAX_COLS) return null
+
+	return (await document.sheet(cell.sheet, context))?.format(cell.row, cell.col) ?? null
 }
 
 // The find query.
@@ -223,12 +467,24 @@ export async function findCells(
 	const version = context.version
 	const matcher = findMatcher(request.text, request)
 	const limit = Math.max(0, Math.floor(request.limit))
+	const format = request.format ?? null
 
-	if (matcher === null || limit === 0) return { cells: new Uint32Array(0), more: false, version }
+	if ((matcher === null && format === null) || limit === 0) return { cells: new Uint32Array(0), more: false, version }
 
 	const start = request.start ?? "after"
-	const planned = walks(document, request.scope, request.from, start)
-	const within = heldTo(request.scope, request.within)
+	const byColumns = request.byColumns === true
+	const planned = walks(document, request.scope, request.from, start, byColumns)
+	const options: WalkOptions = {
+		within: heldTo(request.scope, request.within),
+		source: request.lookIn === "notes" || request.lookIn === "comments" ? request.lookIn : "cells",
+		// A format alone finds the cells kept only for their format too, as Excel's does.
+		formatted: matcher === null,
+		byColumns,
+		// "before" keeps the last `limit`; otherwise one past them tells there are more.
+		keep: start === "before" ? limit : limit + 1,
+		last: start === "before"
+	}
+	const test = cellTest(matcher, request.lookIn, format)
 
 	if (start === "before") {
 		// The whole walk, keeping the last `limit` matches in a ring.
@@ -239,9 +495,8 @@ export async function findCells(
 			document,
 			planned,
 			context,
+			test,
 			cell => {
-				if (!matcher.test(text(cell, request.lookIn))) return false
-
 				const at = (count % limit) * 3
 
 				ring[at] = cell.sheet
@@ -251,7 +506,7 @@ export async function findCells(
 
 				return false
 			},
-			within
+			options
 		)
 
 		if (count <= limit) return { cells: ring.slice(0, count * 3), more: false, version }
@@ -272,9 +527,8 @@ export async function findCells(
 		document,
 		planned,
 		context,
+		test,
 		cell => {
-			if (!matcher.test(text(cell, request.lookIn))) return false
-
 			if (found.length === limit * 3) {
 				more = true
 
@@ -285,7 +539,7 @@ export async function findCells(
 
 			return false
 		},
-		within
+		options
 	)
 
 	return { cells: Uint32Array.from(found), more, version }
@@ -297,12 +551,13 @@ interface Replaced {
 	readonly inputs: string[]
 }
 
-function replaced(matcher: FindMatcher, cells: FindSheet, row: number, col: number, replacement: string): string | null {
+// What the cell is typed over with; null to leave it. No matcher (a format alone): the replacement whole.
+function replaced(matcher: FindMatcher | null, cells: FindSheet, row: number, col: number, replacement: string): string | null {
 	const typed = cells.typed(row, col)
 
 	if (typed === null) return null
 
-	const next = matcher.replace(typed, replacement)
+	const next = matcher === null ? replacement : matcher.replace(typed, replacement)
 
 	return next === null || next === typed ? null : next
 }
@@ -327,9 +582,9 @@ export async function replaceCells(
 	context: SheetReadContext<unknown> & { readonly changes: SheetChangeSink }
 ): Promise<SheetHandled> {
 	const matcher = findMatcher(command.text, command)
+	const format = command.format ?? null
 
-	if (matcher === null) return null
-
+	if (matcher === null && format === null) return null
 	const bySheet = new Map<SheetId, Replaced>()
 	let count = 0
 	let tooMany = false
@@ -366,13 +621,20 @@ export async function replaceCells(
 
 			let holds = false
 
-			cells.scan({ startRow: row, startCol: col, endRow: row, endCol: col }, () => {
-				holds = true
+			cells.scan(
+				{ startRow: row, startCol: col, endRow: row, endCol: col },
+				() => {
+					holds = true
 
-				return true
-			})
+					return true
+				},
+				matcher === null
+			)
 
-			const next = holds ? replaced(matcher, cells, row, col, command.replacement) : null
+			const next =
+				holds && (format === null || cells.format(row, col) === format)
+					? replaced(matcher, cells, row, col, command.replacement)
+					: null
 
 			if (next !== null) take(sheet, row, col, next)
 		}
@@ -381,6 +643,7 @@ export async function replaceCells(
 			document,
 			walks(document, command.scope, undefined, "after"),
 			context,
+			cell => format === null || cell.cells.format(cell.row, cell.col) === format,
 			cell => {
 				const next = replaced(matcher, cell.cells, cell.row, cell.col, command.replacement)
 
@@ -396,7 +659,7 @@ export async function replaceCells(
 
 				return false
 			},
-			held
+			{ ...CELLS, within: held, formatted: matcher === null }
 		)
 	}
 

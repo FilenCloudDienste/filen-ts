@@ -1,5 +1,6 @@
 import type { Bytes } from "./bytes"
 import { corrupt } from "./errors"
+import { bte6Pages, translateGrpprl } from "./word6"
 
 // [MS-DOC] §2.8.5 PlcBteChpx / §2.8.6 PlcBtePapx → §2.9.33 ChpxFkp / §2.9.174 PapxFkp (512-byte pages in the
 // WordDocument stream), flattened into one sorted list of fc ranges per kind.
@@ -7,8 +8,10 @@ import { corrupt } from "./errors"
 const PAGE = 512
 
 // fc ranges [fcStart, fcEnd) in WordDocument bytes, each with the location of its grpprl (Chpx) or GrpPrlAndIstd
-// (PapxInFkp) in the WordDocument stream; length 0 means no properties (Chpx offset 0).
+// (PapxInFkp) in `data`; length 0 means no properties (Chpx offset 0).
 export interface FkpRuns {
+	// The WordDocument stream, or for Word 6/95 the FKPs' grpprls translated to Word 97 sprms.
+	readonly data: Uint8Array
 	readonly fcStart: Uint32Array
 	readonly fcEnd: Uint32Array
 	readonly at: Uint32Array
@@ -20,19 +23,28 @@ interface Bte {
 	readonly pns: number[]
 }
 
-function readBte(table: Bytes, fc: number, lcb: number, word: Bytes): Bte {
-	if (lcb === 0) return { pns: [] }
+// Word 6/95 FKPs: 16-bit page numbers in the PlcfBte (cpnBte pages in all), 7-byte BxPaps, and PapxInFkp sizes of
+// 2 * cw bytes; their grpprls are translated.
+export interface Fkp6 {
+	readonly pnFirst: number
+	readonly cpnBte: number
+}
 
-	if (lcb < 4 || (lcb - 4) % 8 !== 0 || !table.has(fc, lcb)) throw corrupt("PlcBte size is invalid")
+function readBte(table: Bytes, fc: number, lcb: number, word: Bytes, word6: Fkp6 | undefined): Bte {
+	if (lcb === 0 && word6 === undefined) return { pns: [] }
 
-	const count = (lcb - 4) / 8
+	const pages = Math.floor(word.length / PAGE)
+	const stored = word6 === undefined ? undefined : bte6Pages(table, fc, lcb, word6.pnFirst, word6.cpnBte)
+
+	if (stored === undefined && (lcb < 4 || (lcb - 4) % 8 !== 0 || !table.has(fc, lcb))) throw corrupt("PlcBte size is invalid")
+
+	const count = stored?.length ?? (lcb - 4) / 8
 	const pnAt = fc + 4 * (count + 1)
 	const seen = new Set<number>()
 	const pns: number[] = []
-	const pages = Math.floor(word.length / PAGE)
 
 	for (let k = 0; k < count; k++) {
-		const pn = table.u32(pnAt + 4 * k) & 0x3fffff
+		const pn = stored === undefined ? table.u32(pnAt + 4 * k) & 0x3fffff : (stored[k] ?? 0)
 
 		// A page used twice adds nothing; a page past the stream is skipped (its text keeps default properties).
 		if (pn >= pages || seen.has(pn)) continue
@@ -49,14 +61,45 @@ class RunBuilder {
 	fcEnd: number[] = []
 	at: number[] = []
 	length: number[] = []
+	private readonly word: Uint8Array
+	// Word 6/95: translated grpprls, each once (runs share them), with a 2-byte prefix (the istd) kept as is.
+	private readonly translated: Map<number, readonly [number, number]> | undefined
+	private readonly arena: number[] = []
 
-	push(start: number, end: number, at: number, length: number): void {
+	constructor(word: Uint8Array, word6: boolean) {
+		this.word = word
+		this.translated = word6 ? new Map() : undefined
+	}
+
+	push(start: number, end: number, at: number, length: number, prefix = 0): void {
 		if (end <= start) return
+
+		let where = at
+		let size = length
+
+		if (this.translated !== undefined && length > 0) {
+			const known = this.translated.get(at)
+
+			if (known === undefined) {
+				const grpprl = translateGrpprl(this.word, at + prefix, at + length)
+
+				where = this.arena.length
+				size = prefix + grpprl.length
+
+				for (let k = 0; k < prefix; k++) this.arena.push(this.word[at + k] ?? 0)
+				for (const byte of grpprl) this.arena.push(byte)
+
+				this.translated.set(at, [where, size])
+			} else {
+				where = known[0]
+				size = known[1]
+			}
+		}
 
 		this.fcStart.push(start)
 		this.fcEnd.push(end)
-		this.at.push(at)
-		this.length.push(length)
+		this.at.push(where)
+		this.length.push(size)
 	}
 
 	build(): FkpRuns {
@@ -90,14 +133,14 @@ class RunBuilder {
 			kept++
 		}
 
-		return { fcStart, fcEnd, at, length, count: kept }
+		return { data: this.translated === undefined ? this.word : Uint8Array.from(this.arena), fcStart, fcEnd, at, length, count: kept }
 	}
 }
 
-export function readChpxRuns(word: Bytes, table: Bytes, fc: number, lcb: number): FkpRuns {
-	const builder = new RunBuilder()
+export function readChpxRuns(word: Bytes, table: Bytes, fc: number, lcb: number, word6?: Fkp6): FkpRuns {
+	const builder = new RunBuilder(word.data, word6 !== undefined)
 
-	for (const pn of readBte(table, fc, lcb, word).pns) {
+	for (const pn of readBte(table, fc, lcb, word, word6).pns) {
 		const page = pn * PAGE
 		const crun = word.u8(page + PAGE - 1)
 
@@ -123,37 +166,38 @@ export function readChpxRuns(word: Bytes, table: Bytes, fc: number, lcb: number)
 	return builder.build()
 }
 
-export function readPapxRuns(word: Bytes, table: Bytes, fc: number, lcb: number): FkpRuns {
-	const builder = new RunBuilder()
+export function readPapxRuns(word: Bytes, table: Bytes, fc: number, lcb: number, word6?: Fkp6): FkpRuns {
+	const builder = new RunBuilder(word.data, word6 !== undefined)
+	const bx = word6 === undefined ? 13 : 7
 
-	for (const pn of readBte(table, fc, lcb, word).pns) {
+	for (const pn of readBte(table, fc, lcb, word, word6).pns) {
 		const page = pn * PAGE
 		const cpara = word.u8(page + PAGE - 1)
 
 		// cpara is 1..0x1D; each BxPap is 13 bytes (§2.9.174).
-		if (cpara === 0 || 4 * (cpara + 1) + 13 * cpara > PAGE - 1) continue
+		if (cpara === 0 || 4 * (cpara + 1) + bx * cpara > PAGE - 1) continue
 
 		for (let k = 0; k < cpara; k++) {
 			const start = word.u32(page + 4 * k)
 			const end = word.u32(page + 4 * (k + 1))
-			const offset = word.u8(page + 4 * (cpara + 1) + 13 * k) * 2
+			const offset = word.u8(page + 4 * (cpara + 1) + bx * k) * 2
 
 			if (offset === 0) {
 				builder.push(start, end, 0, 0)
 				continue
 			}
 
-			// PapxInFkp (§2.9.175): cb, or 0 then cb'; the GrpPrlAndIstd is 2*cb-1 or 2*cb' bytes.
+			// PapxInFkp (§2.9.175): cb, or 0 then cb'; the GrpPrlAndIstd is 2*cb-1 or 2*cb' bytes (Word 6: 2*cb).
 			const cb = word.u8(page + offset)
 			let at = page + offset + 1
-			let size = 2 * cb - 1
+			let size = word6 === undefined ? 2 * cb - 1 : 2 * cb
 
-			if (cb === 0) {
+			if (cb === 0 && word6 === undefined) {
 				size = 2 * word.u8(at)
 				at++
 			}
 
-			builder.push(start, end, at, size >= 2 && at + size <= page + PAGE - 1 ? size : 0)
+			builder.push(start, end, at, size >= 2 && at + size <= page + PAGE - 1 ? size : 0, 2)
 		}
 	}
 

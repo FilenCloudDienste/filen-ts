@@ -1,9 +1,13 @@
+export { addDocumentAttachment, addFileAttachment, attachmentName, removeDocumentAttachment, type PdfAttachedFile } from "./attach"
 export { addReply, setReviewState } from "./comments"
 export {
+	addCallout,
 	addImageStamp,
 	addInk,
 	addInkStroke,
 	addLine,
+	addMeasure,
+	addPolyShape,
 	addPresetStamp,
 	addShape,
 	addStickyNote,
@@ -20,6 +24,7 @@ export {
 	resizeAnnotation,
 	setAnnotationStyle,
 	setAnnotationText,
+	setCalloutAnchor,
 	setHiddenForEditing,
 	type PdfAnnotationStyle
 } from "./edit"
@@ -36,3 +41,4 @@ export {
 } from "./links"
 export { listAnnotations, plainTextOf, readAnnotation, readCommentThreads } from "./read"
 export { PdfAnnotationError, withPageScope } from "./shared"
+export { importXfdf, readXfdfPage } from "./xfdf"

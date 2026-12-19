@@ -23,8 +23,10 @@ import {
 	type TextStyle
 } from "../../text/index"
 import type { DocxModel } from "../model/index"
+import { MAX_TEXT_SCALE } from "../props/index"
 import type { ResolvedBorder, ResolvedRunProps, ResolvedShading } from "../props/types"
 import { shadingColor } from "../theme/color"
+import { artBorder } from "./borderLines"
 import { eighthPoints, halfPoints, points, twips } from "./units"
 
 // What layout needs from a font manager (FontManager satisfies it): faces are loaded by prepare() and
@@ -54,20 +56,73 @@ export function revisionLook(look: TrackedLook, author: number): TrackedLook {
 	return (look | (slot << 3)) as TrackedLook
 }
 
+// Which tracked changes the Markup view marks (Word's Review > Show Markup); the others lay out as plain text,
+// a deletion's text included, as Word draws hidden markup. Comments and formatting changes (default shown) never
+// change the layout: the margin, change navigation and resolving all changes follow them.
+export interface RevisionMarks {
+	// Insertions, deletions and moves.
+	readonly insertionsDeletions: boolean
+	// Reviewers (names trimmed; "" for none) whose comments and changes are not shown.
+	readonly hiddenAuthors: ReadonlySet<string>
+	readonly comments?: boolean
+	readonly formatting?: boolean
+}
+
+export const ALL_REVISION_MARKS: RevisionMarks = { insertionsDeletions: true, hiddenAuthors: new Set() }
+
+export function sameRevisionMarks(a: RevisionMarks, b: RevisionMarks): boolean {
+	if (a.insertionsDeletions !== b.insertionsDeletions || a.hiddenAuthors.size !== b.hiddenAuthors.size) return false
+
+	for (const name of a.hiddenAuthors) if (!b.hiddenAuthors.has(name)) return false
+
+	return true
+}
+
+// Whether every comment and change shows.
+export function allRevisionMarks(marks: RevisionMarks): boolean {
+	return marks.insertionsDeletions && marks.comments !== false && marks.formatting !== false && marks.hiddenAuthors.size === 0
+}
+
+export function revisionAuthorShown(marks: RevisionMarks, author: string | undefined): boolean {
+	return marks.hiddenAuthors.size === 0 || !marks.hiddenAuthors.has(author?.trim() ?? "")
+}
+
+// Whether a change by `author` is marked.
+export function revisionMarked(marks: RevisionMarks, author: string | undefined): boolean {
+	return marks.insertionsDeletions && revisionAuthorShown(marks, author)
+}
+
+// Whether a change (a formatting one, or an insertion, deletion or move) by `author` shows.
+export function revisionShown(marks: RevisionMarks, formatting: boolean, author: string | undefined): boolean {
+	return (formatting ? marks.formatting !== false : marks.insertionsDeletions) && revisionAuthorShown(marks, author)
+}
+
+// Whether a comment thread whose first comment is by `author` shows.
+export function commentShown(marks: RevisionMarks, author: string | undefined): boolean {
+	return marks.comments !== false && revisionAuthorShown(marks, author)
+}
+
 // Reviewers numbered as Word numbers them: people.xml first, then comment authors, then the authors of tracked
-// changes in document order (by part); names met later (edits) are numbered after them.
+// changes in document order (by part); names met later (edits) are numbered after them. `unnamed`: a comment or
+// change without an author was met (index -1, no name of the list).
 export interface RevisionAuthors {
 	readonly names: readonly string[]
+	readonly unnamed: boolean
 	index(name: string | undefined): number
 }
 
 export function revisionAuthors(model: DocxModel): RevisionAuthors {
 	const names: string[] = []
 	const indices = new Map<string, number>()
+	let unnamed = false
 	const index = (name: string | undefined): number => {
 		const trimmed = name?.trim() ?? ""
 
-		if (trimmed.length === 0) return -1
+		if (trimmed.length === 0) {
+			unnamed = true
+
+			return -1
+		}
 
 		let at = indices.get(trimmed)
 
@@ -80,7 +135,8 @@ export function revisionAuthors(model: DocxModel): RevisionAuthors {
 		return at
 	}
 
-	for (const person of model.people) index(person.author)
+	// people.xml lists reviewers, never a change: a blank one stands for no comment or change.
+	for (const person of model.people) if ((person.author?.trim() ?? "") !== "") index(person.author)
 	for (const comment of model.comments) index(comment.author)
 
 	// Parts an editing layout dropped are gone from the list.
@@ -95,10 +151,18 @@ export function revisionAuthors(model: DocxModel): RevisionAuthors {
 	// Equations are one item each: the authors of the changes inside them are in no revision table.
 	for (const part of model.parts) if (part !== undefined) for (const author of equationAuthors(part)) index(author)
 
-	return { names, index }
+	return {
+		names,
+		get unnamed() {
+			return unnamed
+		},
+		index
+	}
 }
 
 const sharedAuthors = new WeakMap<DocxModel, RevisionAuthors>()
+// The widest art border, in points (ST_Border art, w:sz).
+const MAX_ART_SIZE = 31
 
 // Reviewers of a model numbered once for every surface drawing their colours (the pages' text and equations,
 // the balloons, Mobile view): authors met later (an author new in the session) are appended to this one list,
@@ -209,6 +273,8 @@ function fontKey(request: FontRequest): string {
 export function borderWidth(border: ResolvedBorder): number {
 	// Padding kept as a border that draws nothing (StyleSettings.paddingBorders).
 	if (border.style === "none") return 0
+
+	if (artBorder(border.style)) return points(Math.min(Math.max(border.size, 1), MAX_ART_SIZE))
 
 	const size = eighthPoints(border.size > 0 ? border.size : 2)
 
@@ -682,7 +748,7 @@ export class RunStyles {
 			size,
 			kerning: run.kern > 0 && halfPointSize >= run.kern,
 			letterSpacing: twips(run.spacing),
-			scaleX: run.scale > 0 ? run.scale / 100 : 1,
+			scaleX: run.scale > 0 ? Math.min(run.scale, MAX_TEXT_SCALE) / 100 : 1,
 			caps: run.caps ? Caps.CAPS : run.smallCaps ? Caps.SMALL_CAPS : Caps.NONE,
 			baselineShift: shift,
 			underline,

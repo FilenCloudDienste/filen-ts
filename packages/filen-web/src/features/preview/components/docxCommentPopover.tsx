@@ -62,8 +62,9 @@ export function DocxCommentPopover(props: DocxCommentPopoverProps) {
 
 	// Taken while rendering, told done after.
 	if (press !== null && taking && taken !== press) {
-		const id = press.hit.part ?? threadAt(view.comments, press.hit.story, press.hit.pos)
-		const thread = id === undefined ? undefined : view.comments.threadOf(id)
+		// Threads the markup hides open none.
+		const id = press.hit.part ?? threadAt(view.comments, press.hit.story, press.hit.pos, view.filter())
+		const thread = id === undefined ? undefined : view.shownThread(id)
 
 		setTaken(press)
 

@@ -9,9 +9,9 @@ import {
 } from "../odf/index"
 import { blockXml, MarkupFlow, paragraph, type Block, type Flow } from "./flow"
 import { NUMBER_FORMATS } from "./numberFormats"
-import { border, layoutRtl } from "./props"
+import { border, color, layoutRtl } from "./props"
 import type { Translator } from "./translator"
-import type { OdtOrigin } from "./types"
+import type { OdtLossyReason, OdtOrigin } from "./types"
 import { encodeUtf8 } from "../xml/index"
 import { PART_NAMESPACES, PartWriter, twips, XML_DECLARATION } from "./wml"
 
@@ -42,6 +42,14 @@ function masterLayout(sheet: OdfStyleSheet, master: OdfMasterPage | undefined): 
 		: (sheet.pageLayouts.get(master.pageLayout) ?? sheet.defaultPageLayout)
 }
 
+// How a section starting on master page `name` starts: on an odd (even) page for a page style of right (left)
+// pages only (style:page-usage), else on the next page.
+export function masterStartType(sheet: OdfStyleSheet, name: string): "nextPage" | "oddPage" | "evenPage" {
+	const usage = masterLayout(sheet, sheet.masterPages.get(name))?.usage
+
+	return usage === "right" ? "oddPage" : usage === "left" ? "evenPage" : "nextPage"
+}
+
 // The master page the first page's next-style-name leads to, when it is another.
 function followerOf(sheet: OdfStyleSheet, master: OdfMasterPage | undefined): OdfMasterPage | undefined {
 	const next = master?.next
@@ -67,6 +75,8 @@ export class BodyFlow implements Flow {
 	readonly body = true
 	readonly writer = new PartWriter()
 	count = 0
+	// Markup before the first block, made once that block is translated (it may depend on the block's page style).
+	opening: (() => string) | undefined
 	private held: Block | undefined
 
 	get last(): Block | undefined {
@@ -74,7 +84,7 @@ export class BodyFlow implements Flow {
 	}
 
 	add(block: Block): void {
-		if (this.held !== undefined) this.writer.add(blockXml(this.held))
+		if (this.held !== undefined) this.write(blockXml(this.held))
 
 		this.held = block
 		this.count++
@@ -100,15 +110,79 @@ export class BodyFlow implements Flow {
 	}
 
 	finish(sectPr: string): void {
-		if (this.held !== undefined) this.writer.add(blockXml(this.held))
+		if (this.held !== undefined) this.write(blockXml(this.held))
 
 		this.held = undefined
-		this.writer.add(sectPr)
+		this.write(sectPr)
+	}
+
+	private write(markup: string): void {
+		const opening = this.opening
+
+		if (opening !== undefined) {
+			this.opening = undefined
+			this.writer.add(opening())
+		}
+
+		this.writer.add(markup)
 	}
 }
 
 function length(properties: OdfProperties | undefined, name: string, fallback: number): number {
 	return parseLength(properties?.attributes.get(name)) ?? fallback
+}
+
+// A page style's fill: `color` six hex digits ("" for none); `approximated` when more than a colour shows (an image,
+// gradient or hatch), which a page colour (w:background, ECMA-376 Part 1 §17.2.1) cannot.
+interface PageFill {
+	readonly color: string
+	readonly approximated: boolean
+}
+
+const NO_FILL: PageFill = { color: "", approximated: false }
+
+// draw:fill and draw:fill-color (ODF 1.3 Part 3 §20.137, §20.146); undefined where no draw:fill is set.
+function drawFill(attributes: ReadonlyMap<string, string> | undefined): PageFill | undefined {
+	const fill = attributes?.get("draw:fill")
+
+	if (fill === undefined) return undefined
+	if (fill === "none") return NO_FILL
+	if (fill === "solid") return { color: color(attributes?.get("draw:fill-color")) ?? "", approximated: false }
+
+	return { color: "", approximated: true }
+}
+
+// LibreOffice's line numbering where text:linenumbering-configuration leaves it out: every 5th line, 0.5 cm from the
+// text (SwLineNumberInfo).
+const LINE_NUMBER_INCREMENT = 5
+const LINE_NUMBER_OFFSET = (0.5 / 2.54) * 72
+
+// text:linenumbering-configuration as each section's w:lnNumType (ECMA-376 Part 1 §17.6.8): every
+// text:increment-th line numbered at text:offset from the text, counting through the document or from each page
+// (text:restart-on-page). "" when lines are not numbered. `lossy`: what w:lnNumType cannot hold: numbers right of the
+// text or on inner or outer sides, a number format other than decimal, empty lines or text boxes counted otherwise, a
+// separator between numbers.
+function lineNumbering(sheet: OdfStyleSheet): { readonly xml: string; readonly lossy: boolean } {
+	const configuration = sheet.lineNumbering
+
+	if (configuration === undefined || configuration.get("text:number-lines") === "false") return { xml: "", lossy: false }
+
+	const increment = Number(configuration.get("text:increment") ?? LINE_NUMBER_INCREMENT)
+	const countBy = Number.isInteger(increment) && increment > 0 ? Math.min(100, increment) : LINE_NUMBER_INCREMENT
+	const offset = parseLength(configuration.get("text:offset")) ?? LINE_NUMBER_OFFSET
+	const restart = configuration.get("text:restart-on-page") === "true" ? "newPage" : "continuous"
+	const position = configuration.get("text:number-position") ?? "left"
+	const format = configuration.get("style:num-format") ?? "1"
+
+	return {
+		xml: `<w:lnNumType w:countBy="${countBy}" w:distance="${Math.min(31680, twips(Math.max(0, offset)))}" w:restart="${restart}"/>`,
+		lossy:
+			position !== "left" ||
+			(format !== "1" && format !== "") ||
+			configuration.get("text:count-empty-lines") === "false" ||
+			configuration.get("text:count-in-text-boxes") === "true" ||
+			sheet.lineNumberSeparator
+	}
 }
 
 function geometryKey(layout: OdfPageLayout | undefined): string {
@@ -135,6 +209,13 @@ export class Pages {
 	// some page styles do, which WordprocessingML (all pages or none) cannot hold.
 	readonly mirror: boolean
 	readonly mirrorMixed: boolean
+	// The page style the first page is on: the first block's, else the default one.
+	private firstStart: string | undefined
+	// Lines numbered (text:linenumbering-configuration): each section's w:lnNumType, "" for none.
+	readonly lineNumbers: string
+	// What the pages approximate, the whole document's (a page style's properties, not a block's).
+	readonly lossyReasons = new Set<OdtLossyReason>()
+	private readonly fills = new Map<string, PageFill>()
 	private nextPart = 1
 
 	constructor(translator: Translator) {
@@ -155,6 +236,51 @@ export class Pages {
 
 		this.mirror = usages.has("mirrored")
 		this.mirrorMixed = this.mirror && usages.size > 1
+
+		const numbering = lineNumbering(sheet)
+
+		this.lineNumbers = numbering.xml
+
+		if (numbering.lossy) this.lossyReasons.add("lineNumbering")
+	}
+
+	// The document's page colour (w:background), that of the page style the first page is on; "" for none.
+	// WordprocessingML has one for the whole document.
+	get background(): string {
+		return this.fill(this.translator.sheet.masterPages.get(this.firstStart ?? this.firstMaster)).color
+	}
+
+	// w:background of the main document (before w:body), "" for none.
+	get backgroundXml(): string {
+		return this.background === "" ? "" : `<w:background w:color="${this.background}"/>`
+	}
+
+	// A page style's fill: its drawing-page style's (the master page's draw:style-name, Part 3 §16.9), else its page
+	// layout's draw:fill, else fo:background-color under any style:background-image (§17.3).
+	private fill(master: OdfMasterPage | undefined): PageFill {
+		const key = master?.name ?? ""
+		const known = this.fills.get(key)
+
+		if (known !== undefined) return known
+
+		const drawStyle = master?.drawStyle
+		const page =
+			drawStyle === undefined
+				? undefined
+				: this.translator.resolver.resolve("drawing-page", drawStyle, "styles").properties("drawing-page").attributes
+		const properties = this.layout(master)?.properties
+		const image = properties?.children.find(child => child.name === "style:background-image")
+		const fill = drawFill(page) ??
+			drawFill(properties?.attributes) ?? {
+				color: color(properties?.attributes.get("fo:background-color")) ?? "",
+				approximated:
+					image !== undefined &&
+					(image.attributes.has("xlink:href") || image.children.some(child => child.name === "office:binary-data"))
+			}
+
+		this.fills.set(key, fill)
+
+		return fill
 	}
 
 	// The master page the next block is on when nothing but it is set (no columns open); undefined otherwise.
@@ -166,6 +292,7 @@ export class Pages {
 
 	// Continues on master page `master` (a run of blocks translated on its own, from where the document had it).
 	resume(master: string): void {
+		this.firstStart ??= master
 		this.state = { master, columns: undefined, type: "nextPage", pageStart: undefined }
 	}
 
@@ -180,7 +307,10 @@ export class Pages {
 
 	// The document's first section starts with the default page style unless a block names one.
 	begin(): void {
-		this.state ??= { master: this.firstMaster, columns: undefined, type: "nextPage", pageStart: undefined }
+		if (this.state !== undefined) return
+
+		this.firstStart ??= this.firstMaster
+		this.state = { master: this.firstMaster, columns: undefined, type: "nextPage", pageStart: undefined }
 	}
 
 	// A block names master page `master`: true when that made a section break (which starts the new page);
@@ -190,6 +320,7 @@ export class Pages {
 		const restart = start !== undefined && Number.isInteger(start) && start >= 0 ? start : undefined
 
 		if (this.state === undefined) {
+			this.firstStart ??= master
 			this.state = { master, columns: undefined, type: "nextPage", pageStart: restart }
 
 			return true
@@ -277,6 +408,20 @@ export class Pages {
 		this.sections.push({ master: main?.name ?? state.master, layout: layout?.name, start: state.master })
 		const properties = layout?.properties
 
+		// One page colour holds for the whole document.
+		for (const shown of follower === undefined ? [main] : [master, main]) {
+			const fill = this.fill(shown)
+
+			if (fill.approximated || fill.color !== this.background) this.lossyReasons.add("pageBackground")
+		}
+
+		// A page style for right (left) pages only starts on one (style:page-usage); LibreOffice puts a
+		// blank page before each of its later pages too, which a section's start (w:type) does not.
+		const type = state.type !== "nextPage" ? state.type : masterStartType(sheet, state.master)
+		const mainUsage = layout?.usage
+
+		if (state.type === "nextPage" && (mainUsage === "left" || mainUsage === "right")) this.lossyReasons.add("pageUsage")
+
 		if (follower !== undefined) {
 			if (geometryKey(this.layout(master)) !== geometryKey(layout)) this.translator.lossy("masterPageChain")
 			if (this.follower(follower) !== undefined) this.translator.lossy("masterPageChain")
@@ -336,7 +481,7 @@ export class Pages {
 				? `<w:pgNumType${format === undefined || format === "decimal" ? "" : ` w:fmt="${format}"`}${state.pageStart === undefined ? "" : ` w:start="${state.pageStart}"`}/>`
 				: ""
 
-		return `<w:sectPr>${references}<w:type w:val="${state.type}"/><w:pgSz w:w="${twips(pageWidth)}" w:h="${twips(pageHeight)}"${orientation}/><w:pgMar w:top="${twips(top + headerExtent)}" w:right="${twips(right)}" w:bottom="${twips(bottom + footerExtent)}" w:left="${twips(left)}" w:header="${twips(headerAt)}" w:footer="${twips(footerAt)}" w:gutter="0"/>${borders === "" || !/w:val="(?!nil)/.test(borders) ? "" : `<w:pgBorders w:offsetFrom="text">${borders}</w:pgBorders>`}${numbering}${this.columnsXml(columns)}${titlePage ? "<w:titlePg/>" : ""}${layoutRtl(layout) ? "<w:bidi/>" : ""}</w:sectPr>`
+		return `<w:sectPr>${references}<w:type w:val="${type}"/><w:pgSz w:w="${twips(pageWidth)}" w:h="${twips(pageHeight)}"${orientation}/><w:pgMar w:top="${twips(top + headerExtent)}" w:right="${twips(right)}" w:bottom="${twips(bottom + footerExtent)}" w:left="${twips(left)}" w:header="${twips(headerAt)}" w:footer="${twips(footerAt)}" w:gutter="0"/>${borders === "" || !/w:val="(?!nil)/.test(borders) ? "" : `<w:pgBorders w:offsetFrom="text">${borders}</w:pgBorders>`}${this.lineNumbers}${numbering}${this.columnsXml(columns)}${titlePage ? "<w:titlePg/>" : ""}${layoutRtl(layout) ? "<w:bidi/>" : ""}</w:sectPr>`
 	}
 
 	private columnsXml(columns: OdfElement | undefined): string {

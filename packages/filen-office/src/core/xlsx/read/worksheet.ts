@@ -14,6 +14,7 @@ import {
 	type XlsxSheetFormat,
 	type XlsxSheetModel,
 	type XlsxSheetProtection,
+	type XlsxSheetSplit,
 	type XlsxSheetView
 } from "../model/types"
 import { XlsxReadError } from "./errors"
@@ -563,6 +564,9 @@ function readCol(document: XmlDocument, node: number): XlsxColRange | null {
 	}
 }
 
+// A pixel at 96 dpi is 15 twips.
+export const TWIPS_PER_PIXEL = 15
+
 const VIEW_KINDS: ReadonlySet<string> = new Set(["normal", "pageLayout", "pageBreakPreview"])
 
 export function readView(document: XmlDocument, node: number): XlsxSheetView {
@@ -572,6 +576,7 @@ export function readView(document: XmlDocument, node: number): XlsxSheetView {
 	const topRow = first?.startRow ?? 0
 	const leftCol = first?.startCol ?? 0
 	let frozen: XlsxSheetView["frozen"] = null
+	let split: XlsxSheetSplit | null = null
 
 	if (pane >= 0 && (state === "frozen" || state === "frozenSplit")) {
 		// ySplit and xSplit count the rows and columns the top-left pane shows (MS-OI29500 §2.1.640 d), from the
@@ -581,6 +586,15 @@ export function readView(document: XmlDocument, node: number): XlsxSheetView {
 		const topLeft = parseRange(document.attribute(pane, "topLeftCell") ?? "")
 
 		frozen = { rows, cols, topLeftRow: topLeft?.startRow ?? topRow + rows, topLeftCol: topLeft?.startCol ?? leftCol + cols }
+	} else if (pane >= 0 && (state ?? "split") === "split") {
+		// A split window: xSplit and ySplit place the split in twips from the cells' top left (as LibreOffice reads
+		// them), kept in pixels at 100 %.
+		const x = Math.max(0, numberAttribute(document, pane, "xSplit") ?? 0) / TWIPS_PER_PIXEL
+		const y = Math.max(0, numberAttribute(document, pane, "ySplit") ?? 0) / TWIPS_PER_PIXEL
+		const topLeft = parseRange(document.attribute(pane, "topLeftCell") ?? "")
+
+		if (Number.isFinite(x) && Number.isFinite(y) && (x > 0 || y > 0))
+			split = { x, y, topLeftRow: topLeft?.startRow ?? topRow, topLeftCol: topLeft?.startCol ?? leftCol }
 	}
 
 	const activePane = pane < 0 ? undefined : (document.attribute(pane, "activePane") ?? "topLeft")
@@ -625,7 +639,8 @@ export function readView(document: XmlDocument, node: number): XlsxSheetView {
 		headings: booleanAttribute(document, node, "showRowColHeaders", true),
 		rightToLeft: booleanAttribute(document, node, "rightToLeft", false),
 		tabSelected: booleanAttribute(document, node, "tabSelected", false),
-		view: VIEW_KINDS.has(viewKind) ? (viewKind as XlsxSheetView["view"]) : "normal"
+		view: VIEW_KINDS.has(viewKind) ? (viewKind as XlsxSheetView["view"]) : "normal",
+		...(split !== null && { split })
 	}
 }
 

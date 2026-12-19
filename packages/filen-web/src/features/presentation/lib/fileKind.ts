@@ -9,8 +9,8 @@ export interface PresentationFileKind {
 
 // The one list of presentation extensions: the preview category, the editable gate and the worker's format all read
 // it. A Map, so a name like "constructor" is not found on a prototype.
-const KINDS: ReadonlyMap<string, PresentationFileKind> = new Map(
-	(
+const KINDS: ReadonlyMap<string, PresentationFileKind> = new Map<string, PresentationFileKind>([
+	...(
 		[
 			["pptx", "pptx"],
 			["pptm", "pptx"],
@@ -25,8 +25,10 @@ const KINDS: ReadonlyMap<string, PresentationFileKind> = new Map(
 			["pps", "ppt"],
 			["pot", "ppt"]
 		] as const
-	).map(([extension, format]) => [extension, { format, variant: extension }])
-)
+	).map(([extension, format]) => [extension, { format, variant: extension }] as const),
+	// A flat XML OpenDocument presentation: read as the package it describes, its saves written flat again.
+	["fodp", { format: "odp", variant: "odp" }]
+])
 
 export const PRESENTATION_EXTENSIONS: readonly string[] = [...KINDS.keys()]
 
@@ -39,6 +41,12 @@ export function isEditablePresentationExtension(extension: string): boolean {
 	const kind = presentationFileKind(extension)
 
 	return kind !== null && kind.format !== "ppt"
+}
+
+// Whether a deck of this kind can be saved under a password: a flat XML document holds no encrypted streams (ODF 1.3
+// Part 2 §4.8 encrypts the streams of a package); a 97–2003 deck is not saved in place.
+export function isEncryptablePresentationExtension(extension: string): boolean {
+	return isEditablePresentationExtension(extension) && extension !== "fodp"
 }
 
 // The format a name promises, for telling whether a rename changed it: an OOXML or ODF extension names its own

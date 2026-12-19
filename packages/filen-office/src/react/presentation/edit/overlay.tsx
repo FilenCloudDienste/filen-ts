@@ -28,6 +28,7 @@ import {
 	type PresetGeometry,
 	type ShapeRef,
 	type SlideGrid,
+	type SlideGuide,
 	type SlideRef,
 	type Xfrm
 } from "../../../core/presentation/model"
@@ -80,6 +81,7 @@ import {
 	type SlideShape
 } from "./selection"
 import { formatShapesOp, type TextEditing } from "./text/editing"
+import { guideCursor, pressGuide } from "./viewAids"
 import { defaultTextBindings, formatKey, textKeyCommand, type TextKeyBindings } from "./text/keys"
 
 // The editor's layer over the slide (SlideView's overlay slot, the frame's size, screen px): the selection's frames
@@ -103,6 +105,8 @@ export interface ShapeEditLayerProps {
 	readonly size: { readonly cx: number; readonly cy: number }
 	// The grid drags snap to when its `snap` is set (OpenInfo's grid); absent: none.
 	readonly grid?: SlideGrid
+	// The drawing guides shown, which drags snap to as they do to the slide's edges; absent: none.
+	readonly guides?: readonly SlideGuide[]
 	// Screen px per slide px (SlideView's onScale).
 	readonly scale: number
 	readonly selection: ShapeSelection
@@ -484,6 +488,7 @@ export function ShapeEditLayer({
 	render,
 	size,
 	grid,
+	guides,
 	scale,
 	selection,
 	editable,
@@ -752,9 +757,13 @@ export function ShapeEditLayer({
 		alt: isApple() ? event.metaKey : event.altKey
 	})
 
-	// What a drag snaps to besides the guides: the grid, when objects snap to it.
-	const snapOf = (others: readonly Bounds[]): NonNullable<ShapeDragOptions["snap"]> =>
-		grid?.snap === true ? { others, slide: size, grid } : { others, slide: size }
+	// What a drag snaps to besides the smart guides: the drawing guides shown, and the grid when objects snap to it.
+	const snapOf = (others: readonly Bounds[]): NonNullable<ShapeDragOptions["snap"]> => ({
+		others,
+		slide: size,
+		...(grid?.snap === true ? { grid } : {}),
+		...(guides === undefined || guides.length === 0 ? {} : { guides })
+	})
 
 	// The boxes a drag of `moving` snaps to: every other shape on the slide; for members of a group, their siblings
 	// and the shapes outside the group (whose own box follows its members).
@@ -912,6 +921,13 @@ export function ShapeEditLayer({
 		const before = state.ids
 
 		if (shape === undefined) {
+			// A drawing guide under the press, where no shape is, takes it (its drag captures the pointer).
+			if (pressGuide(root?.parentElement, event)) {
+				endPointer()
+
+				return
+			}
+
 			if (!additive) selection.clear()
 
 			pendingRef.current = { start: point, screen, kind: "marquee", additive, before }
@@ -996,7 +1012,9 @@ export function ShapeEditLayer({
 								? handleCursor(box, hit.handle)
 								: over !== undefined && editable
 									? "move"
-									: ""
+									: hit === undefined && over === undefined
+										? guideCursor(root.parentElement, event)
+										: ""
 
 			return
 		}

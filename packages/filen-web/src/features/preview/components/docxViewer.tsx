@@ -4,11 +4,14 @@ import { toast } from "sonner"
 import { isCompoundFile } from "@filen/office/core/cfb"
 import { bytesSource, type ByteSource } from "@filen/office/core/opc"
 import {
+	DOCX_MARKUP_FILTER_ALL,
+	markupFilterAll,
 	markupInfo,
 	type DocxEncryptionRefusal,
 	type DocxHost,
 	type DocxLegacyRefusal,
 	type DocxLockedDocument,
+	type DocxMarkupFilter,
 	type DocxMarkupMode,
 	type DocxProtectedOpen
 } from "@filen/office/dom/docx"
@@ -34,7 +37,9 @@ import { usePreviewAccessMode, useProvidedPreviewOrigin } from "@/features/previ
 import { DOCX_FONT_URLS, docxHost, docxLegacy, docxProtection, prewarmDocxWorker } from "@/features/preview/lib/docxEngine"
 import {
 	BALLOON_COLUMN_WIDTH,
+	annotationsUnnamed,
 	balloonsFit,
+	filterRelays,
 	hasBalloons,
 	docxConversionKey,
 	docxErrorKey,
@@ -53,6 +58,7 @@ import {
 	type HeldDocument
 } from "@/features/preview/components/docxViewer.logic"
 import { DocxAnnotationLayer, type DocxBalloonKey } from "@/features/preview/components/docxAnnotations"
+import { markupReviewers } from "@/features/preview/components/docxReview.logic"
 import { DocxPreviewFallback } from "@/features/preview/components/docxPreviewFallback"
 import { DocxPasswordGate, type PasswordVerdict } from "@/features/preview/components/docxPasswordPrompt"
 import { DocxEditView, DocxProtectedEditView, type DocxSaveSource } from "@/features/preview/components/docxEditor"
@@ -123,12 +129,21 @@ function fileContent(bytes: Uint8Array): DocxContent {
 	return { host: docxHost, bytes: bytesSource(bytes), file: bytes }
 }
 
-// Tracked changes are laid out as the markup mode shows them (a new layout per view).
-function sourceFor(content: DocxContent, mode: DocxMarkupMode, format: "docx" | "odt"): DocxSource {
+// Tracked changes are laid out as the markup mode shows them (a new layout per view), in the Markup view marked as
+// Show Markup's `filter` has them.
+function sourceFor(content: DocxContent, mode: DocxMarkupMode, format: "docx" | "odt", filter: DocxMarkupFilter): DocxSource {
+	const view = markupInfo(mode).view
+
 	return {
 		host: content.host,
 		bytes: content.bytes,
-		options: { fontUrls: DOCX_FONT_URLS, view: markupInfo(mode).view, format, chartText: officeChartText() }
+		options: {
+			fontUrls: DOCX_FONT_URLS,
+			view,
+			format,
+			chartText: officeChartText(),
+			...(view === "markup" && !markupFilterAll(filter) ? { markupFilter: filter } : {})
+		}
 	}
 }
 
@@ -699,11 +714,14 @@ const disposals = new WeakMap<DocxLockedDocument, ReturnType<typeof setTimeout>>
 interface Opened {
 	content: DocxContent
 	mode: DocxMarkupMode
+	// Show Markup's (kept while a markup mode opens the document again).
+	filter: DocxMarkupFilter
 	source: DocxSource
 }
 
-// A Word 97–2003 document shown from its conversion, with Save as .docx: a copy of the converted package uploaded
-// beside the file (the existing copy-name rule), then shown in this preview's place.
+// A Word 97–2003 document shown from its conversion, with Save as .docx (Save as .docm when the conversion kept its VBA
+// project): a copy of the converted package uploaded beside the file (the existing copy-name rule), then shown in this
+// preview's place.
 function DocxLegacyView({
 	item,
 	conversion,
@@ -720,6 +738,8 @@ function DocxLegacyView({
 	const { t } = useTranslation(["preview", "common"])
 	const [asked, setAsked] = useState(false)
 	const [saving, setSaving] = useState(false)
+	const macros = conversion.document.macros
+	const failedKey = macros ? "previewDocxSaveAsDocmFailed" : "previewDocxSaveAsDocxFailed"
 	const save = async (): Promise<void> => {
 		const bytes = await conversion.document.take().catch((e: unknown) => {
 			log.error("docx", "taking the converted package failed", e)
@@ -728,19 +748,19 @@ function DocxLegacyView({
 		})
 
 		if (bytes === null) {
-			toast.error(t("previewDocxSaveAsDocxFailed"))
+			toast.error(t(failedKey))
 
 			return
 		}
 
-		const outcome = await uploadConvertedCopy(item, bytes, "docx").catch((e: unknown) => {
-			log.error("docx", "uploading the .docx copy failed", e)
+		const outcome = await uploadConvertedCopy(item, bytes, macros ? "docm" : "docx").catch((e: unknown) => {
+			log.error("docx", "uploading the converted copy failed", e)
 
 			return { status: "error", dto: null } as const
 		})
 
 		if (outcome.status === "error") {
-			toast.error(outcome.dto === null ? t("previewDocxSaveAsDocxFailed") : errorLabel(outcome.dto))
+			toast.error(outcome.dto === null ? t(failedKey) : errorLabel(outcome.dto))
 
 			return
 		}
@@ -753,6 +773,7 @@ function DocxLegacyView({
 		<>
 			{children({
 				notConverted: conversion.document.notConverted,
+				macros,
 				onSaveAs: canSaveCopy
 					? () => {
 							setAsked(true)
@@ -763,9 +784,9 @@ function DocxLegacyView({
 				<ConfirmDialog
 					open={asked}
 					pending={saving}
-					title={t("previewDocxSaveAsDocxTitle")}
+					title={t(macros ? "previewDocxSaveAsDocmTitle" : "previewDocxSaveAsDocxTitle")}
 					body={[
-						t("previewDocxSaveAsDocxBody"),
+						t(macros ? "previewDocxSaveAsDocmBody" : "previewDocxSaveAsDocxBody"),
 						...(conversion.document.decrypted ? [t("previewDocxSaveAsDocxUnencrypted")] : []),
 						...(conversion.document.notConverted.some(item => item.kind === "passwordProtection")
 							? [t("previewDocxSaveAsDocxNoPassword")]
@@ -773,11 +794,17 @@ function DocxLegacyView({
 						...(conversion.document.notConverted.some(item => item.kind === "macros")
 							? [t("previewDocxSaveAsDocxNoMacros")]
 							: []),
+						...(conversion.document.notConverted.some(item => item.kind === "macroSignature")
+							? [t("previewDocxSaveAsDocmUnsigned")]
+							: []),
+						...(conversion.document.notConverted.some(item => item.kind === "macroSignaturePartial")
+							? [t("previewDocxSaveAsDocmPartlySigned")]
+							: []),
 						...(conversion.document.notConverted.some(item => item.kind === "autoText")
 							? [t("previewDocxSaveAsDocxNoAutoText")]
 							: [])
 					].join(" ")}
-					confirmLabel={t("previewDocxSaveAsDocx")}
+					confirmLabel={t(macros ? "previewDocxSaveAsDocm" : "previewDocxSaveAsDocx")}
 					cancelLabel={t("common:cancel")}
 					onOpenChange={setAsked}
 					onConfirm={() => {
@@ -875,12 +902,18 @@ function DocxDocumentView({
 	const [opened, setOpened] = useState<Opened>(() => ({
 		content,
 		mode: openedWith,
-		source: sourceFor(content, openedWith, format)
+		filter: DOCX_MARKUP_FILTER_ALL,
+		source: sourceFor(content, openedWith, format, DOCX_MARKUP_FILTER_ALL)
 	}))
 	let current = opened
 
 	if (opened.content !== content) {
-		current = { content, mode: openedWith, source: sourceFor(content, openedWith, format) }
+		current = {
+			content,
+			mode: openedWith,
+			filter: DOCX_MARKUP_FILTER_ALL,
+			source: sourceFor(content, openedWith, format, DOCX_MARKUP_FILTER_ALL)
+		}
 		setOpened(current)
 	}
 
@@ -894,9 +927,14 @@ function DocxDocumentView({
 	}
 
 	const mode = current.mode
-	// Download as ▸ PDF: the file in the Final view, or with markup as the mode shown lays it out.
+	const filter = current.filter
+	// Download as ▸ PDF: the file in the Final view, or with markup as the mode and Show Markup lay it out.
 	const pdfExport = useDocxPdfExport(
-		pdf === undefined ? null : reviewed?.content === content && reviewed.reviewed ? { ...pdf, markup: () => mode } : pdf
+		pdf === undefined
+			? null
+			: reviewed?.content === content && reviewed.reviewed
+				? { ...pdf, markup: () => mode, markupFilter: () => (markupFilterAll(filter) ? undefined : filter) }
+				: pdf
 	)
 	const failure = docxFailure(document, content.bytes.size)
 	// A decrypted package is not on the page: docx-preview has nothing to read.
@@ -931,7 +969,12 @@ function DocxDocumentView({
 			<PreviewErrorState
 				message={t(docxErrorKey(document.error?.reason))}
 				onRetry={() => {
-					setOpened({ content, mode: current.mode, source: sourceFor(content, current.mode, format) })
+					setOpened({
+						content,
+						mode: current.mode,
+						filter: current.filter,
+						source: sourceFor(content, current.mode, format, current.filter)
+					})
 				}}
 			/>
 		)
@@ -951,7 +994,16 @@ function DocxDocumentView({
 				setOpened(
 					markupInfo(mode).view === markupInfo(current.mode).view
 						? { ...current, mode }
-						: { content, mode, source: sourceFor(content, mode, format) }
+						: { content, mode, filter: current.filter, source: sourceFor(content, mode, format, current.filter) }
+				)
+			}}
+			filter={current.filter}
+			onFilterChange={next => {
+				// Marks the Markup view lays out differently: the document opened again.
+				setOpened(
+					filterRelays(markupInfo(current.mode), current.filter, next)
+						? { content, mode: current.mode, filter: next, source: sourceFor(content, current.mode, format, next) }
+						: { ...current, filter: next }
 				)
 			}}
 			encrypted={encrypted}
@@ -985,6 +1037,8 @@ function DocxPageList({
 	alt,
 	mode,
 	onModeChange,
+	filter,
+	onFilterChange,
 	encrypted,
 	legacy,
 	context,
@@ -995,6 +1049,8 @@ function DocxPageList({
 	alt: string
 	mode: DocxMarkupMode
 	onModeChange: (mode: DocxMarkupMode) => void
+	filter: DocxMarkupFilter
+	onFilterChange: (filter: DocxMarkupFilter) => void
 	encrypted: PasswordIntegrity | undefined
 	legacy: DocxLegacyInfo | undefined
 	context: DocxOpenContext
@@ -1016,13 +1072,14 @@ function DocxPageList({
 	const reviewed = facts !== null && facts.comments + facts.revisions > 0
 	const markup = markupInfo(mode)
 	const annotations = useDocxAnnotations(document, reviewed)
-	const index = annotations === undefined ? undefined : indexAnnotations(annotations)
+	const shownFilter = markupFilterAll(filter) ? undefined : filter
+	const index = annotations === undefined ? undefined : indexAnnotations(annotations, shownFilter)
 	// The column is kept from the start by what the document counts, so the pages do not shrink once the
 	// annotations arrive; then only where something will stand in it.
 	const column =
 		annotations === undefined
 			? (markup.comments && (facts?.comments ?? 0) > 0) || (markup.formatting && (facts?.formatting ?? 0) > 0)
-			: hasBalloons(annotations, markup)
+			: hasBalloons(annotations, markup, shownFilter)
 	const aside = column && balloonsFit(width) ? BALLOON_COLUMN_WIDTH : 0
 	const viewer = useDocxViewer(document, { gap: PAGE_GAP, aside })
 	const { state, dispatch } = viewer
@@ -1212,6 +1269,23 @@ function DocxPageList({
 				state={state}
 				dispatch={dispatch}
 				markup={reviewed ? mode : null}
+				markupFilter={
+					reviewed && annotations !== undefined
+						? {
+								filter,
+								reviewers: markupReviewers(annotations.authors, annotationsUnnamed(annotations)),
+								onChange: next => {
+									setActive(null)
+
+									if (filterRelays(markup, filter, next)) {
+										restoreRef.current = { from: session, page: state.page }
+									}
+
+									onFilterChange(next)
+								}
+							}
+						: undefined
+				}
 				onMarkupChange={next => {
 					setActive(null)
 

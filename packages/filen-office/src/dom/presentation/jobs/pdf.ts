@@ -181,7 +181,9 @@ export const pdfJob: JobDefinition<"pdf"> = {
 				const renders = await exported(session, refs)
 
 				if (geometry !== undefined) {
-					await pdf.handoutPage(geometry, renders)
+					const master = (await session.handoutMaster?.(page + 1)) ?? undefined
+
+					await pdf.handoutPage(geometry, renders, master)
 				} else if (request.layout === "notes" && session.notesPage !== undefined) {
 					const slide = renders[0]
 

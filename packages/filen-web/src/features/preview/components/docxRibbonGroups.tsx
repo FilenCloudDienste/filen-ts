@@ -15,6 +15,7 @@ import {
 	ChevronRightIcon,
 	EyeIcon,
 	FileDiffIcon,
+	GitCompareArrowsIcon,
 	ImageIcon,
 	ImagesIcon,
 	Link2Icon,
@@ -61,6 +62,7 @@ import {
 import { slotCommand } from "@/features/preview/components/docxRibbon.logic"
 import { DocxCommandButton } from "@/features/preview/components/docxRibbonControls"
 import { DecideMenu, MarkupMenu, NewCommentButton, StepButton, TrackChangesButton } from "@/features/preview/components/docxReviewMenu"
+import type { ReviewView } from "@/features/preview/components/docxReview.logic"
 import { DocxProtectButtons, type DocxProtectionControls } from "@/features/preview/components/docxRestrictEditing"
 import {
 	TableAlignment,
@@ -363,7 +365,8 @@ export function docxReviewGroups(
 	markup: DocxMarkupMode | null,
 	onMarkupChange: (mode: DocxMarkupMode) => void,
 	t: TFunction<"preview">,
-	protection?: DocxProtectionControls
+	protection?: DocxProtectionControls,
+	review?: ReviewView
 ): RibbonGroup[] {
 	const groups: RibbonGroup[] = []
 	const track = has(props.commands, "review.track")
@@ -407,6 +410,7 @@ export function docxReviewGroups(
 						<MarkupMenu
 							markup={markup}
 							onMarkupChange={onMarkupChange}
+							review={review}
 						/>
 					)}
 				</>
@@ -436,13 +440,27 @@ export function docxReviewGroups(
 					<DecideMenu
 						{...props}
 						accept
+						review={review}
 					/>
 					<DecideMenu
 						{...props}
 						accept={false}
+						review={review}
 					/>
 				</>
 			)
+		})
+	}
+
+	if (has(props.commands, "review.compare")) {
+		groups.push({
+			id: "compare",
+			label: t("previewDocxRibbonCompare"),
+			icon: GitCompareArrowsIcon,
+			width: 110,
+			priority: 1,
+			single: true,
+			content: commandButton(props, "review.compare", <GitCompareArrowsIcon />, true, true)
 		})
 	}
 

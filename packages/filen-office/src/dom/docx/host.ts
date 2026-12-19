@@ -1146,6 +1146,7 @@ function openConverted(
 						bytes: heldSource(answer.size),
 						notConverted: answer.notConverted,
 						decrypted: answer.decrypted,
+						macros: answer.macros,
 						take(takeOptions = {}) {
 							if (isClosed()) return Promise.reject(new Error("closed"))
 							if (takeOptions.signal?.aborted === true) return Promise.reject(new Error("Aborted"))

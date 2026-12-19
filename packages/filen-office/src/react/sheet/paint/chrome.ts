@@ -4,7 +4,7 @@ import { shownIndices } from "../axis"
 import type { GridSelection } from "../selection"
 import type { SheetGridTheme } from "../theme"
 import { rangeRects, segments, type GridRect } from "../layers"
-import { screenOf, type GridView } from "../view"
+import { SPLIT_BAR, paneScreen, type GridView } from "../view"
 import { OUTLINE_BUTTON, groupCollapsed, groupsIn, levelCenter } from "../outline"
 import { summaryOf } from "../../../core/sheet/outlineGroups"
 import type { GridCanvas } from "./canvas"
@@ -113,7 +113,7 @@ function headers(canvas: GridCanvas, scene: ChromeScene, axis: "rows" | "cols"):
 
 		for (const index of shownIndices(own.axis, part.first, part.last)) {
 			const size = own.axis.size(index)
-			const start = screenOf(own, index)
+			const start = paneScreen(own, index, part.lead)
 			const cover = selection === null ? "none" : coverOf(selection.ranges, axis, index)
 
 			if (cover !== "none") {
@@ -228,8 +228,14 @@ export function paintChrome(canvas: GridCanvas, scene: ChromeScene): void {
 	// Frozen panes' dividers.
 	canvas.fillStyle = theme.frozenLine
 
-	if (view.rows.frozen > 0) canvas.fillRect(0, view.rows.header + view.rows.frozenSize - 1, view.width, 1)
-	if (view.cols.frozen > 0) canvas.fillRect(view.cols.header + view.cols.frozenSize - 1, 0, 1, view.height)
+	if (view.rows.frozen > 0 && !view.rows.split) canvas.fillRect(0, view.rows.header + view.rows.frozenSize - 1, view.width, 1)
+	if (view.cols.frozen > 0 && !view.cols.split) canvas.fillRect(view.cols.header + view.cols.frozenSize - 1, 0, 1, view.height)
+
+	// A split window's bars, wider than a frozen pane's line, over the edge of the leading pane.
+	if (view.rows.split && view.rows.frozenSize > 0)
+		canvas.fillRect(0, view.rows.header + view.rows.frozenSize - SPLIT_BAR, view.width, SPLIT_BAR)
+	if (view.cols.split && view.cols.frozenSize > 0)
+		canvas.fillRect(view.cols.header + view.cols.frozenSize - SPLIT_BAR, 0, SPLIT_BAR, view.height)
 
 	canvas.font = theme.headerFont
 	canvas.textAlign = "center"
@@ -332,8 +338,8 @@ function outlineBar(canvas: GridCanvas, scene: ChromeScene, axis: "rows" | "cols
 			if (!collapsed) {
 				const first = Math.max(group.start, part.first)
 				const last = Math.min(group.end, part.last)
-				const start = screenOf(own, first)
-				const end = screenOf(own, last) + own.axis.size(last)
+				const start = paneScreen(own, first, part.lead)
+				const end = paneScreen(own, last, part.lead) + own.axis.size(last)
 
 				canvas.fillStyle = theme.headerText
 				rect(across, start + 1, 1, Math.max(0, end - start - 2))
@@ -343,7 +349,7 @@ function outlineBar(canvas: GridCanvas, scene: ChromeScene, axis: "rows" | "cols
 			}
 
 			if (buttons && summary >= part.first && summary <= part.last && summary < own.axis.count && own.axis.size(summary) > 0)
-				button(across, screenOf(own, summary) + own.axis.size(summary) / 2, null, collapsed)
+				button(across, paneScreen(own, summary, part.lead) + own.axis.size(summary) / 2, null, collapsed)
 		}
 
 		canvas.restore()

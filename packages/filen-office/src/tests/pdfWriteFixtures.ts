@@ -191,6 +191,8 @@ export interface PngOptions {
 	readonly idatSize?: number
 	// An eXIf chunk with this orientation (big-endian TIFF, one IFD entry).
 	readonly orientation?: number
+	// More chunks, written before the image data.
+	readonly chunks?: readonly { readonly type: string; readonly data: Uint8Array }[]
 }
 
 // A PNG with filter type 0 on every row (interlaced files are only flagged: tests use them for routing).
@@ -256,6 +258,8 @@ export function encodePng(options: PngOptions): Uint8Array {
 			)
 		)
 	}
+
+	for (const extra of options.chunks ?? []) parts.push(chunk(extra.type, extra.data))
 
 	for (let offset = 0; offset < zlib.length; offset += idatSize) parts.push(chunk("IDAT", zlib.subarray(offset, offset + idatSize)))
 

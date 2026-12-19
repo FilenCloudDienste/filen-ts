@@ -329,7 +329,7 @@ describe("DocxViewer, password-protected documents", () => {
 
 	it("converts a compound file the probe finds not encrypted as a Word 97–2003 document", async () => {
 		protectOpen.mockResolvedValue({ kind: "plain" })
-		legacyOpen.mockResolvedValue({ kind: "refused", refusal: { reason: "legacyVersion", nFib: 0x65 } })
+		legacyOpen.mockResolvedValue({ kind: "refused", refusal: { reason: "legacyVersion", nFib: 0x2d } })
 		render(viewer())
 
 		expect(await screen.findByText("This document uses an older Word format that can't be opened here.")).toBeTruthy()

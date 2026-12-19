@@ -6,7 +6,7 @@ export type DocErrorCode =
 	| "encryptedPackage"
 	// FibBase.wIdent is not 0xA5EC.
 	| "badSignature"
-	// Word 6/95 or earlier: the Fib layout of [MS-DOC] starts at nFib 0x00C1.
+	// Word 2 or earlier (nFib below 0x0065): a FibBase of another layout.
 	| "legacyVersion"
 	// FibBase.fEncrypted ([MS-DOC] §2.5.1) and no password given, or a scheme this reader does not decrypt
 	// (`encryption` says which).

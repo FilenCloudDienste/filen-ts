@@ -21,6 +21,7 @@ export const INSERT_DIALOG_INPUTS: ReadonlySet<DocxEditorCommandType> = new Set(
 	"merge.insertField",
 	"merge.recipients",
 	"merge.preview",
+	"review.compare",
 	"insert.field",
 	"bookmark.add",
 	"bookmark.rename",

@@ -87,6 +87,38 @@ describe("Word binary documents in the docx worker", () => {
 		}
 	})
 
+	it("keeps a VBA project in the held package, which Save as copies as a .docm", { timeout: 30_000 }, async () => {
+		const harness = workerHarness()
+
+		try {
+			const file = await buildDoc({
+				pieces: [{ text: "macros\r" }],
+				streams: [
+					{ path: ["Macros", "PROJECT"], bytes: Uint8Array.of(1) },
+					{ path: ["Macros", "VBA", "dir"], bytes: new Uint8Array(16) }
+				]
+			})
+			const document = converted(await harness.pool.legacy.open(bytesSource(file)))
+
+			expect(document.macros).toBe(true)
+			expect(document.notConverted).toEqual([])
+
+			const opened = await openDocxPackage(bytesSource(await document.take()))
+
+			if (!opened.ok) throw new Error("the copy does not open")
+
+			expect(opened.package.facts).toMatchObject({ variant: "docm", macros: true })
+			document.release()
+
+			const plain = converted(await harness.pool.legacy.open(bytesSource(await buildDoc({ pieces: [{ text: "x\r" }] }))))
+
+			expect(plain.macros).toBe(false)
+			plain.release()
+		} finally {
+			harness.dispose()
+		}
+	})
+
 	it("hashes an editing-restriction password only when Save as takes a copy", { timeout: 30_000 }, async () => {
 		const harness = workerHarness()
 		const dop = new Uint8Array(88)
@@ -135,12 +167,12 @@ describe("Word binary documents in the docx worker", () => {
 		const harness = workerHarness()
 
 		try {
-			const legacy = await buildDoc({ pieces: [{ text: "old\r" }], nFib: 0x65, wIdent: 0xa5dc })
+			const legacy = await buildDoc({ pieces: [{ text: "old\r" }], nFib: 0x2d, wIdent: 0xa5dc })
 			const encrypted = (await encryptedDoc({ pieces: [{ text: "x\r" }] }, { scheme: "cryptoApiRc4", password: "pw" })).bytes
 
 			expect(await harness.pool.legacy.open(bytesSource(legacy))).toEqual({
 				kind: "refused",
-				refusal: { reason: "legacyVersion", nFib: 0x65 }
+				refusal: { reason: "legacyVersion", nFib: 0x2d }
 			})
 			expect(await harness.pool.legacy.open(bytesSource(encrypted))).toEqual({
 				kind: "refused",

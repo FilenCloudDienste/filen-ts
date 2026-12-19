@@ -151,8 +151,13 @@ describe("docx writer: run properties", () => {
 			italic: false,
 			strike: true,
 			doubleStrike: false,
+			outline: true,
+			shadow: false,
+			emboss: true,
+			imprint: false,
 			caps: true,
 			smallCaps: false,
+			vanish: true,
 			vertAlign: "superscript" as const,
 			color: { val: "1F3864", themeColor: "accent1" as const, themeShade: 128 },
 			highlight: "yellow",
@@ -160,6 +165,9 @@ describe("docx writer: run properties", () => {
 			size: 28,
 			sizeCs: 30,
 			spacing: -10,
+			scale: 90,
+			kern: 24,
+			position: -6,
 			lang: { latin: "de-DE", bidi: "ar-SA" },
 			underline: { style: "double", val: "FF0000" },
 			noProof: true,
@@ -186,7 +194,7 @@ describe("docx writer: run properties", () => {
 		}
 
 		expect(locals).toEqual([...locals].sort((a, b) => RUN_PROPERTIES.indexOf(a) - RUN_PROPERTIES.indexOf(b)))
-		expect(PROPERTY_MARKS.length).toBe(18)
+		expect(PROPERTY_MARKS.length).toBe(26)
 		expect(elementsOf(names, docxSchema.marks.bold, undefined)).toEqual(
 			new Map([
 				["b", ""],

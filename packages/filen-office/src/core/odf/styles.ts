@@ -258,6 +258,8 @@ export class OdfStyleSheet {
 	// text:notes-configuration by text:note-class ("footnote", "endnote").
 	readonly notesConfiguration = new Map<string, ReadonlyMap<string, string>>()
 	lineNumbering: ReadonlyMap<string, string> | undefined = undefined
+	// The line numbering's text:linenumbering-separator has text: shown between the numbers.
+	lineNumberSeparator = false
 	// Element name -> draw:name -> element.
 	readonly drawResources = new Map<string, Map<string, OdfElement>>()
 	readonly issues: OdfStyleIssue[] = []
@@ -525,6 +527,15 @@ export class OdfStyleSheet {
 				}
 				case "text:linenumbering-configuration":
 					this.lineNumbering = canonicalAttributes(document, namespaces, node)
+
+					for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
+						if (
+							elementName(document, namespaces, child) === "text:linenumbering-separator" &&
+							document.textContent(child) !== ""
+						)
+							this.lineNumberSeparator = true
+					}
+
 					break
 				default: {
 					if (!name.startsWith("draw:") && !name.startsWith("svg:")) break

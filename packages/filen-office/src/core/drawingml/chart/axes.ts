@@ -35,6 +35,9 @@ export interface AxisState {
 	// The cross position (px on the other direction) where the axis line runs.
 	line: number
 	used: boolean
+	// A category axis with a data table (c:dTable) under the plot: the table's height (px), shown in place of the
+	// tick labels; 0 when none.
+	table: number
 }
 
 export function axisState(axis: Axis, text: TextDefaults, rotation: number, autoRotate: boolean = false): AxisState {
@@ -55,7 +58,8 @@ export function axisState(axis: Axis, text: TextDefaults, rotation: number, auto
 		from: 0,
 		to: 0,
 		line: 0,
-		used: false
+		used: false,
+		table: 0
 	}
 }
 
@@ -366,11 +370,13 @@ function labelLines(state: AxisState, label: string): string[] {
 export function axisExtent(builder: ChartBuilder, state: AxisState): number {
 	const axis = state.axis
 
-	if (!state.used || axis.deleted) return 0
+	if (!state.used) return 0
+	if (axis.deleted) return state.table
 
 	let extent = 0
 
-	if (axis.labelPosition !== "none") {
+	if (state.table > 0) extent = state.table
+	else if (axis.labelPosition !== "none") {
 		const labels = tickLabels(state, builder.date1904)
 		let widest = 0
 		let lines = 1
@@ -510,10 +516,15 @@ export function drawAxisLabels(builder: ChartBuilder, state: AxisState, inner: R
 	if (axis.labelPosition === "low") line = state.horizontal ? inner.y + inner.h : inner.x
 	if (axis.labelPosition === "high") line = state.horizontal ? inner.y : inner.x + inner.w
 
-	const before = axis.labelPosition === "high" ? axis.side === "b" || axis.side === "r" : axis.side === "t" || axis.side === "l"
+	let before = axis.labelPosition === "high" ? axis.side === "b" || axis.side === "r" : axis.side === "t" || axis.side === "l"
 	let extent = 0
 
-	if (axis.labelPosition !== "none") {
+	// A data table stands under the plot in place of the labels; the title goes below it.
+	if (state.table > 0) {
+		line = inner.y + inner.h
+		before = false
+		extent = state.table - gap - 4
+	} else if (axis.labelPosition !== "none") {
 		const labels = tickLabels(state, builder.date1904)
 		const positions =
 			state.scale === undefined

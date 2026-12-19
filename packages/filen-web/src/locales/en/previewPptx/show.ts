@@ -19,6 +19,8 @@ export const previewPptxShow = {
 	previewPptxShowSetUp: "Set up slide show",
 	/** Presentation editor, Slide Show tab — runs the show while timing each slide, to keep the times as the slides' timings */
 	previewPptxShowRehearse: "Rehearse timings",
+	/** Presentation editor, Slide Show tab — runs the show while recording the speaker's voice and timing each slide, to keep both on the slides */
+	previewPptxShowRecord: "Record",
 	/** Presentation editor, Slide Show tab, custom show menu — opens the dialog that creates, edits and removes custom shows */
 	previewPptxShowCustomShowsEdit: "Edit custom shows…",
 
@@ -54,10 +56,10 @@ export const previewPptxShow = {
 	previewPptxShowCustomShowsDown: "Move down",
 	/** Custom Shows dialog — error: a custom show has no name */
 	previewPptxShowCustomShowsNameRequired: "Enter a name for each custom show.",
-	/** Custom Shows dialog — error: two custom shows have the same name */
-	previewPptxShowCustomShowsNameDuplicate: "Give each custom show a different name.",
-	/** Custom Shows dialog — error: a custom show has no slides */
-	previewPptxShowCustomShowsEmpty: "Add at least one slide to each custom show.",
+	/** Custom Shows dialog — error: two custom shows have the same name; {{name}} is that name */
+	previewPptxShowCustomShowsNameDuplicate: "More than one custom show is named “{{name}}”. Give each a different name.",
+	/** Custom Shows dialog — error: a custom show has no slides; {{name}} is the show's name */
+	previewPptxShowCustomShowsEmpty: "Add at least one slide to “{{name}}”.",
 	/** Custom Shows dialog — confirm button */
 	previewPptxShowCustomShowsSave: "Save",
 	/** Toast — the custom shows could not be saved in the presentation */
@@ -89,6 +91,37 @@ export const previewPptxShow = {
 	/** Toast — the rehearsed timings could not be kept in the presentation */
 	previewPptxShowRehearseKeepFailed: "The slide timings couldn't be kept.",
 
+	/** Record Slide Show — accessible name of the bar over the show that records narration and times each slide */
+	previewPptxShowRecordBar: "Recording",
+	/** Record Slide Show bar — shown while the microphone is recorded */
+	previewPptxShowRecording: "Recording",
+	/** Record Slide Show bar — shown while the recording is paused */
+	previewPptxShowRecordPaused: "Paused",
+	/** Record Slide Show bar — button: stops recording and timing for a moment */
+	previewPptxShowRecordPause: "Pause recording",
+	/** Record Slide Show bar — button: records and times again after a pause */
+	previewPptxShowRecordResume: "Resume recording",
+	/** Record Slide Show bar — button: records and times the current slide again from the start */
+	previewPptxShowRecordRepeat: "Record this slide again",
+	/** Record Slide Show, after the show — title of the question whether to keep the narration and timings */
+	previewPptxShowRecordKeepTitle: "Keep the recording?",
+	/** Record Slide Show, after the show — {{time}} is how long the show took (m:ss or h:mm:ss); {{count}} slides have narration */
+	previewPptxShowRecordKeepDescription_one:
+		"The slide show took {{time}}. The narration recorded on {{count}} slide plays with it, replacing any narration it had, and kept timings move to the next slide after each slide's time.",
+	/** Record Slide Show, after the show — {{time}} is how long the show took (m:ss or h:mm:ss); {{count}} slides have narration */
+	previewPptxShowRecordKeepDescription_other:
+		"The slide show took {{time}}. The narration recorded on {{count}} slides plays with them, replacing any narration they had, and kept timings move to the next slide after each slide's time.",
+	/** Record Slide Show, after the show — keeps the narration and timings */
+	previewPptxShowRecordKeep: "Keep recording",
+	/** Record Slide Show — name and description of the audio clip a slide's recorded narration is kept as */
+	previewPptxShowRecordNarrationName: "Recorded narration",
+	/** Toast — the recorded narration and timings could not be kept in the presentation */
+	previewPptxShowRecordKeepFailed: "The recording couldn't be kept.",
+	/** Toast — Record was chosen in a browser that cannot record audio here */
+	previewPptxShowRecordUnsupported: "This browser can't record audio here.",
+	/** Toast — Record was chosen but the microphone was not allowed or is not available */
+	previewPptxShowRecordDenied: "The microphone isn't available. Allow microphone access to record narration.",
+
 	/** Set Up Slide Show dialog — title */
 	previewPptxShowSetUpTitle: "Set up slide show",
 	/** Set Up Slide Show dialog — what the settings apply to */
@@ -109,6 +142,18 @@ export const previewPptxShow = {
 	previewPptxShowTypeKiosk: "Browsed at a kiosk",
 	/** Set Up Slide Show dialog — switch: start over after the last slide until Esc is pressed */
 	previewPptxShowLoop: "Loop continuously until Esc",
+	/** Set Up Slide Show dialog — switch: recorded narration does not play during the show */
+	previewPptxShowWithoutNarration: "Show without narration",
+	/** Set Up Slide Show dialog — switch: animations are skipped; every slide shows its final state */
+	previewPptxShowWithoutAnimation: "Show without animation",
+	/** Set Up Slide Show dialog — under the narration switch in an OpenDocument presentation */
+	previewPptxShowOdfNarration: "OpenDocument presentations always play narration and keep no pen or laser pointer color.",
+	/** Set Up Slide Show dialog — group label: the colour the pen draws with when the show starts */
+	previewPptxShowPenColor: "Pen color",
+	/** Set Up Slide Show dialog — group label: the colour of the laser pointer during the show */
+	previewPptxShowLaserColor: "Laser pointer color",
+	/** Set Up Slide Show dialog — name of a colour swatch that has no name; {{hex}} is its hex code */
+	previewPptxShowColorHex: "Color #{{hex}}",
 	/** Set Up Slide Show dialog — group label: which slides the show runs through */
 	previewPptxShowSlides: "Show slides",
 	/** Set Up Slide Show dialog — show slides: every slide that is not hidden */

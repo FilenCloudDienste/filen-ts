@@ -78,6 +78,7 @@ export function ribbonActions(): SheetRibbonActions {
 		autofit: vi.fn(),
 		freeze: vi.fn(),
 		freezeOrigin: () => ({ row: 0, col: 0 }),
+		split: vi.fn(),
 		commands: {}
 	}
 }

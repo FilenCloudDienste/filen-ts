@@ -27,7 +27,8 @@ export interface PresentationBudgets {
 	readonly gridColumns: number
 	// Per image, from its header before it is decoded (core/opc/mediaPolicy.ts imageWithinBudget).
 	readonly decodedPixels: number
-	// Checked where ink strokes are read or inserted; ink is drawn from its fallback picture, no points are read yet.
+	// Per slide: checked where ink strokes are inserted, and over the ink a slide draws from its InkML parts
+	// (render/ink.ts; ink past it draws its fallback picture).
 	readonly inkPointsPerSlide: number
 	readonly sections: number
 	readonly customShows: number

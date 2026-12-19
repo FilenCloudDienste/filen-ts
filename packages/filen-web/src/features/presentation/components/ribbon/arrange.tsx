@@ -57,7 +57,7 @@ import {
 	type ShapeEditLabels,
 	type SlideShape
 } from "@filen/office/react/presentation"
-import type { ShapeRef } from "@filen/office/core/presentation"
+import type { ShapeRef, SlideGuide } from "@filen/office/core/presentation"
 import { FormDialog } from "@/components/dialogs/formDialog"
 import {
 	DropdownMenu,
@@ -136,11 +136,14 @@ export function shapeEditLabels(t: TFunction<"preview">): ShapeEditLabels {
 export function PresentationShapeLayer({
 	editor,
 	scale,
+	guides,
 	onEnterText
 }: {
 	editor: PresentationRibbonEditor
 	// Screen px per slide px (SlideView's onScale).
 	scale: number
+	// The drawing guides shown, which drags snap to.
+	guides?: readonly SlideGuide[]
 	onEnterText?: (shape: ShapeRef, at?: { readonly x: number; readonly y: number }, options?: { readonly selectAll?: boolean }) => void
 }) {
 	const { t } = useTranslation("preview")
@@ -152,6 +155,7 @@ export function PresentationShapeLayer({
 			render={editor.render}
 			size={editor.info.size}
 			{...(editor.info.grid === undefined ? {} : { grid: editor.info.grid })}
+			{...(guides === undefined || guides.length === 0 ? {} : { guides })}
 			scale={scale}
 			selection={editor.selection}
 			editable={editor.info.editable}

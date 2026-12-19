@@ -8,8 +8,8 @@ import "@/features/presentation/print/presentationPrint.css"
 // Print: the chosen slides painted by the slide compositor (vector drawings and real text, as on screen) into the
 // shared print root (lib/print/printRoot.ts), then the browser's print dialog. Full-page slides go one per sheet of the
 // slide's size; notes pages one per slide on a sheet of the deck's notes size, the slide where its notes page places it;
-// handouts 1, 2, 3, 4, 6 or 9 slides per sheet of the notes size, framed, as the PDF export lays them out
-// (core/presentation/pages.ts). Slides are rendered a few at a time and painted one per frame, so no main-thread task
+// handouts 1, 2, 3, 4, 6 or 9 slides per sheet of the notes size, framed, over the deck's handout master, as the PDF
+// export lays them out (core/presentation/pages.ts). Slides are rendered a few at a time and painted one per frame, so no main-thread task
 // runs long; the root goes away once the dialog closes.
 
 // Renders asked for at once.
@@ -171,10 +171,22 @@ export async function printDeck(options: PrintDeckOptions): Promise<void> {
 			const geometry = handoutPage(layout.perPage, options.size, options.notesSize)
 
 			for (let at = 0; at < slides.length; at += layout.perPage) {
-				const renders = await session.render(slides.slice(at, at + layout.perPage))
+				const [renders, master] = await Promise.all([
+					session.render(slides.slice(at, at + layout.perPage)),
+					session.handoutMaster(at / layout.perPage + 1)
+				])
 				const page = sheet(root, geometry.width, geometry.height, grayscale)
 
 				page.style.background = "#fff"
+
+				if (master !== null) {
+					signal.throwIfAborted()
+
+					const art = paintSlide(master.page.render, { ...context, page: { width: geometry.width, height: geometry.height } })
+
+					painted.push(art)
+					page.append(art.root)
+				}
 
 				for (let k = 0; k < renders.length; k++) {
 					signal.throwIfAborted()

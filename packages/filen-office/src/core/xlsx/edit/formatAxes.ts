@@ -191,7 +191,8 @@ function restyledCols(model: XlsxSheetModel, classes: readonly ColClass[], first
 	return [...out, ...inside].sort((a, b) => a.first - b.first)
 }
 
-function styledRows(store: SheetStore): Map<number, number> {
+// The rows with a format of their own (customFormat), by row: their cellXfs index.
+export function styledRows(store: SheetStore): Map<number, number> {
 	const rows = new Map<number, number>()
 
 	for (const block of store.blocks) {

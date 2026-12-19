@@ -23,6 +23,7 @@ import {
 	DOCX_MARKUP_MODES,
 	isDocxCommandEnabled,
 	type DocNotConverted,
+	type DocxMarkupFilter,
 	type DocxMarkupMode,
 	type DocxViewerCommand,
 	type DocxViewerState
@@ -42,6 +43,7 @@ import {
 	type DocxViewOnlyReason
 } from "@/features/preview/components/docxViewer.logic"
 import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
+import { ShowMarkupItems } from "@/features/preview/components/docxReviewMenu"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -90,6 +92,8 @@ export interface DocxToolbarProps {
 	// Null for a document without comments or tracked changes.
 	markup: DocxMarkupMode | null
 	onMarkupChange: (mode: DocxMarkupMode) => void
+	// Show Markup (the markup menu's filter), once the document's comments and changes are read.
+	markupFilter?: DocxToolbarMarkupFilter | undefined
 	viewOnly: readonly DocxViewOnlyReason[]
 	// Opened with its password, and whether its integrity was verified.
 	encrypted?: PasswordIntegrity | undefined
@@ -104,6 +108,13 @@ export interface DocxToolbarProps {
 	fileMenu?: ReactNode
 	// The page number field, which Go To focuses.
 	pageInputRef?: Ref<HTMLInputElement>
+}
+
+export interface DocxToolbarMarkupFilter {
+	readonly filter: DocxMarkupFilter
+	// Specific People ("" for comments and changes without an author).
+	readonly reviewers: readonly string[]
+	readonly onChange: (filter: DocxMarkupFilter) => void
 }
 
 export function ViewOnlyBadge({ reasons }: { reasons: readonly DocxViewOnlyReason[] }) {
@@ -136,12 +147,14 @@ export function ViewOnlyBadge({ reasons }: { reasons: readonly DocxViewOnlyReaso
 
 export interface DocxLegacyInfo {
 	readonly notConverted: readonly DocNotConverted[]
+	// The conversion kept the document's VBA project: it is saved as a macro-enabled .docm.
+	readonly macros: boolean
 	readonly onSaveAs: (() => void) | undefined
 }
 
 // A Word 97–2003 document: read-only, converted to be shown; the popover lists what is shown differently, and offers
-// Save as .docx, also where the toolbar has no room for its button.
-export function LegacyBadge({ notConverted, onSaveAs }: DocxLegacyInfo) {
+// Save as .docx (.docm with its macros), also where the toolbar has no room for its button.
+export function LegacyBadge({ notConverted, macros, onSaveAs }: DocxLegacyInfo) {
 	const { t } = useTranslation("preview")
 	const [open, setOpen] = useState(false)
 	const titleId = useId()
@@ -171,7 +184,13 @@ export function LegacyBadge({ notConverted, onSaveAs }: DocxLegacyInfo) {
 					{t("previewDocxLegacyTitle")}
 				</p>
 				<p className="text-muted-foreground">
-					{t(onSaveAs === undefined ? "previewDocxLegacyBodyReadOnly" : "previewDocxLegacyBody")}
+					{t(
+						onSaveAs === undefined
+							? "previewDocxLegacyBodyReadOnly"
+							: macros
+								? "previewDocxLegacyBodyMacros"
+								: "previewDocxLegacyBody"
+					)}
 				</p>
 				{notConverted.length === 0 ? null : (
 					<>
@@ -193,7 +212,7 @@ export function LegacyBadge({ notConverted, onSaveAs }: DocxLegacyInfo) {
 							onSaveAs()
 						}}
 					>
-						{t("previewDocxSaveAsDocx")}
+						{t(macros ? "previewDocxSaveAsDocm" : "previewDocxSaveAsDocx")}
 					</Button>
 				)}
 			</PopoverContent>
@@ -250,12 +269,14 @@ export function PasswordBadge({ integrity, saving }: { integrity: PasswordIntegr
 export function MarkupMenu({
 	mode,
 	onChange,
-	disabled
+	disabled,
+	filter
 }: {
 	mode: DocxMarkupMode
 	onChange: (mode: DocxMarkupMode) => void
 	// Modes that cannot be switched to now (another layout while edits are unsaved).
 	disabled?: (mode: DocxMarkupMode) => boolean
+	filter?: DocxToolbarMarkupFilter | undefined
 }) {
 	const { t } = useTranslation("preview")
 	const focus = useCommandMenuFocus()
@@ -306,6 +327,13 @@ export function MarkupMenu({
 						</DropdownMenuRadioItem>
 					))}
 				</DropdownMenuRadioGroup>
+				{filter === undefined ? null : (
+					<ShowMarkupItems
+						filter={filter.filter}
+						reviewers={filter.reviewers}
+						onFilterChange={filter.onChange}
+					/>
+				)}
 			</DropdownMenuContent>
 		</DropdownMenu>
 	)
@@ -871,6 +899,7 @@ export function DocxToolbar({
 	dispatch,
 	markup,
 	onMarkupChange,
+	markupFilter,
 	viewOnly,
 	encrypted,
 	legacy,
@@ -959,6 +988,7 @@ export function DocxToolbar({
 				<MarkupMenu
 					mode={markup}
 					onChange={onMarkupChange}
+					filter={markupFilter}
 				/>
 			)
 		})
@@ -1022,6 +1052,7 @@ export function DocxToolbar({
 					{legacy === undefined ? null : (
 						<LegacyBadge
 							notConverted={legacy.notConverted}
+							macros={legacy.macros}
 							onSaveAs={legacy.onSaveAs}
 						/>
 					)}
@@ -1034,7 +1065,7 @@ export function DocxToolbar({
 							className="shrink-0 max-sm:hidden"
 							onClick={legacy.onSaveAs}
 						>
-							{t("previewDocxSaveAsDocx")}
+							{t(legacy.macros ? "previewDocxSaveAsDocm" : "previewDocxSaveAsDocx")}
 						</Button>
 					)}
 					<span className="ml-2 flex items-center gap-3 text-xs whitespace-nowrap text-muted-foreground tabular-nums max-sm:hidden">

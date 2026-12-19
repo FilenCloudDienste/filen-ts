@@ -1,11 +1,12 @@
 import { useEffect, useState, type MouseEvent, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { ArrowRightIcon, PauseIcon, PlayIcon, RotateCcwIcon } from "lucide-react"
-import { rehearsalTime, type RehearsalClock, type ShowController } from "@filen/office/react/presentation"
+import { rehearsalTime, type NarrationRecorder, type RehearsalClock, type ShowController } from "@filen/office/react/presentation"
 import { Button } from "@/components/ui/button"
 
 // The Rehearse Timings bar over the show: next, pause or resume the timing, the slide's time, time the slide again,
-// the whole rehearsal's time.
+// the whole rehearsal's time. Recording (`recorder`), the narration pauses, resumes and starts again with the timing,
+// and the bar says it records.
 
 // How often the times are drawn.
 const TICK_MS = 250
@@ -31,7 +32,15 @@ function BarButton({ label, onClick, children }: { label: string; onClick: () =>
 	)
 }
 
-export function RehearsalBar({ clock, controller }: { clock: RehearsalClock; controller: () => ShowController | undefined }) {
+export function RehearsalBar({
+	clock,
+	recorder,
+	controller
+}: {
+	clock: RehearsalClock
+	recorder?: NarrationRecorder
+	controller: () => ShowController | undefined
+}) {
 	const { t } = useTranslation("preview")
 	const [now, setNow] = useState(() => performance.now())
 	const [paused, setPaused] = useState(clock.paused)
@@ -55,8 +64,13 @@ export function RehearsalBar({ clock, controller }: { clock: RehearsalClock; con
 	const togglePause = (): void => {
 		const at = performance.now()
 
-		if (clock.paused) clock.resume(at)
-		else clock.pause(at)
+		if (clock.paused) {
+			clock.resume(at)
+			recorder?.resume(at)
+		} else {
+			clock.pause(at)
+			recorder?.pause(at)
+		}
 
 		setPaused(clock.paused)
 		setNow(at)
@@ -66,15 +80,28 @@ export function RehearsalBar({ clock, controller }: { clock: RehearsalClock; con
 		const at = performance.now()
 
 		clock.repeat(at)
+		recorder?.repeat(at)
 		setNow(at)
 	}
 
 	return (
 		<div
 			role="toolbar"
-			aria-label={t("previewPptxShowRehearseBar")}
+			aria-label={t(recorder === undefined ? "previewPptxShowRehearseBar" : "previewPptxShowRecordBar")}
 			className="fixed top-3 left-3 z-[2147483647] flex items-center gap-1 rounded-md bg-popover px-1.5 py-1 text-sm text-popover-foreground shadow-md"
 		>
+			{recorder === undefined ? null : (
+				<span
+					role="status"
+					className="flex items-center gap-1.5 border-r border-border pr-2 pl-1"
+				>
+					<span
+						aria-hidden
+						className={paused ? "size-2 rounded-full bg-muted-foreground" : "size-2 rounded-full bg-destructive"}
+					/>
+					{t(paused ? "previewPptxShowRecordPaused" : "previewPptxShowRecording")}
+				</span>
+			)}
 			<BarButton
 				label={t("previewPptxShowRehearseNext")}
 				onClick={next}
@@ -82,7 +109,15 @@ export function RehearsalBar({ clock, controller }: { clock: RehearsalClock; con
 				<ArrowRightIcon />
 			</BarButton>
 			<BarButton
-				label={t(paused ? "previewPptxShowRehearseResume" : "previewPptxShowRehearsePause")}
+				label={t(
+					recorder === undefined
+						? paused
+							? "previewPptxShowRehearseResume"
+							: "previewPptxShowRehearsePause"
+						: paused
+							? "previewPptxShowRecordResume"
+							: "previewPptxShowRecordPause"
+				)}
 				onClick={togglePause}
 			>
 				{paused ? <PlayIcon /> : <PauseIcon />}
@@ -95,7 +130,7 @@ export function RehearsalBar({ clock, controller }: { clock: RehearsalClock; con
 				{rehearsalTime(clock.slideMs(now))}
 			</span>
 			<BarButton
-				label={t("previewPptxShowRehearseRepeat")}
+				label={t(recorder === undefined ? "previewPptxShowRehearseRepeat" : "previewPptxShowRecordRepeat")}
 				onClick={repeat}
 			>
 				<RotateCcwIcon />

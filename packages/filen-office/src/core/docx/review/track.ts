@@ -46,12 +46,14 @@ const marks = docxSchema.marks
 // Who recorded a change and when: the date is truncated to the minute, so a burst of typing is one change.
 // `id` names the change (one per change, kept through edits: what accept and reject by id act on); `element`
 // is the source's own revision element (a node of the story part) a paragraph mark's revision moved with
-// its content, written as it is.
+// its content, written as it is; `move`: a paragraph mark moved with whole paragraphs (its side of the move,
+// written w:moveTo or w:moveFrom).
 export interface RevisionStamp {
 	readonly author: string
 	readonly date: string
 	readonly id?: number
 	readonly element?: number
+	readonly move?: true
 }
 
 export type { ParagraphAttrs }
@@ -416,11 +418,16 @@ function compositionMarking(session: DocxEditorSession): Transaction | undefined
 
 // As Word's Track moves (on unless the document's w:doNotTrackMoves): text dragged elsewhere, or cut and then
 // pasted as the next edit, is recorded as a move (w:moveFrom / w:moveTo inside move ranges of one name)
-// instead of a deletion and an insertion. Only text within a paragraph, with no change recorded on it yet,
-// moves; anything else stays a deletion and an insertion, as before.
+// instead of a deletion and an insertion. Only text within a paragraph, or whole paragraphs a command moves
+// (Move Up and Down), with no change recorded on it yet, moves; anything else stays a deletion and an
+// insertion, as before.
 
-// A drop, or a paste after a tracked cut: the cut's range (in the transaction's first document) and its mark.
-type MoveSource = "drop" | { readonly from: number; readonly to: number; readonly mark: Mark }
+// A transaction moving whole paragraphs: one insertion of a copy of the blocks, one deletion of them.
+export const BLOCK_MOVE_META = "docxBlockMove"
+
+// A drop, whole blocks moved, or a paste after a tracked cut: the cut's range (in the transaction's first
+// document) and its mark.
+type MoveSource = "drop" | "blocks" | { readonly from: number; readonly to: number; readonly mark: Mark }
 
 // The last tracked cut, kept while nothing else changes the document: its range in `doc` (undefined until the
 // transaction marking it applied, `tr`).
@@ -475,6 +482,7 @@ function moveSource(tr: Transaction, session: DocxEditorSession): { move?: MoveS
 	const event: unknown = tr.getMeta("uiEvent")
 
 	if (event === "drop") return { move: "drop" }
+	if (tr.getMeta(BLOCK_MOVE_META) === true) return { move: "blocks" }
 
 	if (event === "cut") {
 		watchCuts(session)
@@ -513,11 +521,86 @@ function movable(doc: Node, from: number, to: number, allowed: Mark | undefined)
 	return ok
 }
 
+// [from, to) is whole paragraphs of one container, none with a revision on its mark, each with movable text.
+function movableBlocks(doc: Node, from: number, to: number): boolean {
+	const $from = doc.resolve(from)
+	const $to = doc.resolve(to)
+
+	if ($from.depth !== $to.depth || !$from.sameParent($to) || $from.parent.inlineContent) return false
+
+	const parent = $from.parent
+
+	for (let index = $from.index(), pos = from; index < $to.index(); index++) {
+		const node = parent.child(index)
+
+		if (node.type !== nodes.paragraph || ((node.attrs["revision"] as number) & MARK_FLAGS) !== 0) return false
+		if (!movable(doc, pos + 1, pos + node.nodeSize - 1, undefined)) return false
+
+		pos += node.nodeSize
+	}
+
+	return $to.index() > $from.index()
+}
+
 interface RecordedMove {
 	readonly source: readonly [number, number]
 	readonly target: readonly [number, number]
 	// The cut's deletion the source had.
 	readonly cut: Mark | undefined
+	// Whole paragraphs: the range markers go inside the first and last of them.
+	readonly blocks: boolean
+	// Whole paragraphs ending their container on one side: that side records the mark of the paragraph before
+	// them (at `before`) in place of the container's final mark, which cannot be removed, and its range starts there.
+	readonly edge?: { readonly side: "source" | "target"; readonly before: number }
+}
+
+// Whether moving the whole blocks [from, to) of one container to `at` in it, while tracking, gives a document
+// whose changes resolve to it: a side ending the container is recorded only as a move (a deletion or an insertion
+// there would leave the container's final mark), which needs the paragraph before that side to have a plain mark.
+export function blockMoveRecordable(doc: Node, from: number, to: number, at: number): boolean {
+	const ends = (pos: number): boolean => {
+		const $pos = doc.resolve(pos)
+
+		return $pos.index() === $pos.parent.childCount
+	}
+	const plainBefore = (pos: number): boolean => {
+		const before = doc.resolve(pos).nodeBefore
+
+		return before?.type === nodes.paragraph && ((before.attrs["revision"] as number) & MARK_FLAGS) === 0
+	}
+
+	if (ends(at)) return plainBefore(at) && edgeMovable(doc, from, to)
+	if (ends(to)) return plainBefore(from) && edgeMovable(doc, from, to)
+
+	return true
+}
+
+// Whole blocks [from, to) a move records as one at a container's end: movable, with text, and no equation (whose
+// deletion is recorded inside it, not as the move's).
+function edgeMovable(doc: Node, from: number, to: number): boolean {
+	if (!movableBlocks(doc, from, to) || doc.textBetween(from, to, "\n", "￼") === "") return false
+
+	let equation = false
+
+	doc.nodesBetween(from, to, node => {
+		if (node.type === nodes.math) equation = true
+
+		return !equation && !node.isInline
+	})
+
+	return !equation
+}
+
+// The side of a move of whole paragraphs that ends its container: the position of the paragraph before it, whose
+// plain mark records the side's change; null when there is none such (the move cannot be recorded).
+function containerEnd(doc: Node, range: readonly [number, number]): number | null | undefined {
+	const $end = doc.resolve(range[1])
+
+	if ($end.index() !== $end.parent.childCount) return undefined
+
+	const before = doc.resolve(range[0]).nodeBefore
+
+	return before?.type === nodes.paragraph && ((before.attrs["revision"] as number) & MARK_FLAGS) === 0 ? range[0] - before.nodeSize : null
 }
 
 // The move `plan` records in `doc` (ranges mapped there): its one insertion of what it took from the source,
@@ -531,25 +614,72 @@ function recordedMove(
 	const move = plan.move
 
 	if (move === undefined || plan.composing || inserted.length !== 2) return undefined
-	if (plan.marks.length + plan.equations.length + plan.rows.length + plan.formats.length + plan.props.length > 0) return undefined
 
-	const drop = move === "drop"
+	const blocks = move === "blocks"
+
+	// Moved paragraphs take their marks with them: those are the source's deleted paragraph marks.
+	if ((blocks ? 0 : plan.marks.length) + plan.equations.length + plan.rows.length + plan.formats.length + plan.props.length > 0)
+		return undefined
+
 	const deleted = plan.deleted[0]
 
-	if (drop && (plan.deleted.length !== 1 || deleted === undefined)) return undefined
+	if (move === "drop" && (plan.deleted.length !== 1 || deleted === undefined)) return undefined
 
-	const source = drop ? mapped(deleted as Range) : mapped({ from: move.from, to: move.to, at: 0 })
+	const source = blocks
+		? blockSource(plan, doc, mapped)
+		: move === "drop"
+			? mapped(deleted as Range)
+			: mapped({ from: move.from, to: move.to, at: 0 })
 	const target: [number, number] = [inserted[0] ?? 0, inserted[1] ?? 0]
 
 	if (source === undefined || (source[0] < target[1] && target[0] < source[1])) return undefined
 
-	const cut = drop ? undefined : move.mark
+	const cut = typeof move === "string" ? undefined : move.mark
 
-	if (!movable(doc, source[0], source[1], cut) || !movable(doc, target[0], target[1], undefined)) return undefined
+	if (blocks) {
+		if (!movableBlocks(doc, source[0], source[1]) || !movableBlocks(doc, target[0], target[1])) return undefined
+	} else if (!movable(doc, source[0], source[1], cut) || !movable(doc, target[0], target[1], undefined)) return undefined
 
 	const text = doc.textBetween(source[0], source[1], "\n", "￼")
 
-	return text !== "" && text === doc.textBetween(target[0], target[1], "\n", "￼") ? { source, target, cut } : undefined
+	if (text === "" || text !== doc.textBetween(target[0], target[1], "\n", "￼")) return undefined
+	if (!blocks) return { source, target, cut, blocks }
+
+	const atTarget = containerEnd(doc, target)
+	const atSource = atTarget === undefined ? containerEnd(doc, source) : undefined
+
+	if (atTarget === null || atSource === null) return undefined
+
+	const edge =
+		atTarget !== undefined
+			? { side: "target" as const, before: atTarget }
+			: atSource !== undefined
+				? { side: "source" as const, before: atSource }
+				: undefined
+
+	return edge === undefined ? { source, target, cut, blocks } : { source, target, cut, blocks, edge }
+}
+
+// The paragraphs whose text `plan` deleted, as one range of whole blocks of `doc`.
+function blockSource(plan: TrackPlan, doc: Node, mapped: (range: Range) => [number, number] | undefined): [number, number] | undefined {
+	let from = Infinity
+	let to = -Infinity
+
+	for (const range of plan.deleted) {
+		const at = mapped(range)
+
+		if (at === undefined) return undefined
+
+		from = Math.min(from, at[0])
+		to = Math.max(to, at[1])
+	}
+
+	if (to < from) return undefined
+
+	const $from = doc.resolve(from)
+	const $to = doc.resolve(to)
+
+	return $from.parent.inlineContent && $to.parent.inlineContent ? [$from.before(), $to.after()] : undefined
 }
 
 // The move's range markers, in document order: each range's start and end share a w:id, its two starts a name.
@@ -566,13 +696,17 @@ function moveMarkers(move: RecordedMove, stamp: RevisionStamp, context: DocxEdit
 			author: start ? stamp.author : null,
 			date: start ? stamp.date : null
 		})
+	// Whole paragraphs: inside the first, at its start, and the last, at its end.
+	const inset = move.blocks ? 1 : 0
+	// A side recording the mark before it starts at the end of that paragraph.
+	const start = (side: "source" | "target", at: number): number => (move.edge?.side === side ? at - 1 : at + inset)
 	const from = [
-		{ pos: move.source[0], node: marker("moveFromRangeStart", fromId, true) },
-		{ pos: move.source[1], node: marker("moveFromRangeEnd", fromId, false) }
+		{ pos: start("source", move.source[0]), node: marker("moveFromRangeStart", fromId, true) },
+		{ pos: move.source[1] - inset, node: marker("moveFromRangeEnd", fromId, false) }
 	]
 	const to = [
-		{ pos: move.target[0], node: marker("moveToRangeStart", toId, true) },
-		{ pos: move.target[1], node: marker("moveToRangeEnd", toId, false) }
+		{ pos: start("target", move.target[0]), node: marker("moveToRangeStart", toId, true) },
+		{ pos: move.target[1] - inset, node: marker("moveToRangeEnd", toId, false) }
 	]
 
 	return move.source[0] < move.target[0] ? [...from, ...to] : [...to, ...from]
@@ -1219,7 +1353,8 @@ function rewriteStep(
 			deletion.kept &&
 			deletion.marked.length === 0 &&
 			deletion.real.length === 0 &&
-			deletion.paragraphs.length === 0
+			deletion.paragraphs.length === 0 &&
+			deletion.rows.length === 0
 		) {
 			const beyond = beyondDeleted(out.doc, from, to, backward)
 
@@ -1777,6 +1912,41 @@ function update(marking: Marking, pos: number, entry: ParagraphUpdate): void {
 	else list.push(entry)
 }
 
+// The final paragraph (at `pos`) of moved paragraphs ending their container, whose mark stays plain while the
+// mark of the paragraph `before` them is recorded: a rejection joins that paragraph into it, an acceptance of a
+// moved source joins it too, and a join keeps the final paragraph's properties. Its properties are what the
+// moved document shows (the copy's own, or the paragraph's before the source), and a property change gives back
+// what the original showed (the paragraph's before the copy, or the source's own), as part of the move's side
+// (`stamp`'s id).
+function recordFinalMark(
+	tr: Transaction,
+	marking: Marking,
+	pos: number,
+	last: Node,
+	before: Node,
+	source: boolean,
+	stamp: RevisionStamp
+): void {
+	const kept = paragraphAttrs(source ? before : last)
+	const original = source ? last : before
+	const restored = paragraphChange(original)?.props?.before ?? paragraphAttrs(original)
+
+	if (source) for (const name of PARAGRAPH_ATTRS) if (last.attrs[name] !== kept[name]) tr.setNodeAttribute(pos, name, kept[name])
+
+	const same = PARAGRAPH_ATTRS.every(
+		name => kept[name] === restored[name] || JSON.stringify(kept[name]) === JSON.stringify(restored[name])
+	)
+	const props = same
+		? undefined
+		: { before: restored, author: stamp.author, date: stamp.date, ...(stamp.id === undefined ? {} : { id: stamp.id }) }
+
+	update(marking, pos, {
+		or: 0,
+		andNot: 0,
+		change: ({ props: _props, ...rest }) => (props === undefined ? rest : { ...rest, props })
+	})
+}
+
 function withoutStamps(change: ParagraphChange | undefined): ParagraphChange {
 	if (change === undefined) return {}
 
@@ -2213,17 +2383,50 @@ function applyPlan(
 	}
 
 	const move = recordedMove(plan, doc, inserted, mapped)
+	// What one transaction deletes is one change (text and paragraph marks, across blocks), continuing the
+	// author's deletion it touches.
+	let deletion: Mark | undefined
 
 	if (move !== undefined) {
 		// The move's two sides, each a change of its own; the source's cut deletion (if any) becomes the move.
 		const own = { src: NO_SOURCE, author: stamp.author, date: stamp.date }
+		const moveTo = marks.move_to.create({ ...own, id: newChange(context) })
+		const moveFrom = marks.move_from.create({ ...own, id: newChange(context) })
 
 		if (move.cut !== undefined) tr.removeMark(move.source[0], move.source[1], move.cut)
 
 		marking.marks.push(
-			{ from: move.target[0], to: move.target[1], kind: "insert", mark: marks.move_to.create({ ...own, id: newChange(context) }) },
-			{ from: move.source[0], to: move.source[1], kind: "delete", mark: marks.move_from.create({ ...own, id: newChange(context) }) }
+			{ from: move.target[0], to: move.target[1], kind: "insert", mark: moveTo },
+			{ from: move.source[0], to: move.source[1], kind: "delete", mark: moveFrom }
 		)
+
+		if (move.blocks) {
+			// The paragraph marks go with their side's change: inserted at the target, deleted at the source.
+			const to: RevisionStamp = { author: stamp.author, date: stamp.date, id: moveTo.attrs["id"] as number, move: true }
+			const edge = move.edge?.side === "target" ? move.edge.before : undefined
+
+			if (edge !== undefined) {
+				const last = doc.resolve(move.target[1]).nodeBefore
+				const before = doc.nodeAt(edge)
+
+				if (last !== null && before !== null) recordFinalMark(tr, marking, move.target[1] - last.nodeSize, last, before, false, to)
+			}
+
+			doc.nodesBetween(move.target[0], move.target[1], (node, pos) => {
+				if (node.type !== nodes.paragraph) return true
+				// The final mark's insertion is recorded on the mark before the paragraphs.
+				const at = edge !== undefined && pos + node.nodeSize === move.target[1] ? edge : pos
+
+				update(marking, at, {
+					or: RevisionFlag.Inserted,
+					andNot: RevisionFlag.Deleted,
+					change: change => ({ ...withoutStamps(change), inserted: to })
+				})
+
+				return false
+			})
+			deletion = moveFrom
+		}
 	} else if (plan.composing) {
 		if (inserted.length > 0) addPending(plan.session, stamp, inserted, doc, batch)
 	} else if (inserted.length > 0) {
@@ -2239,11 +2442,7 @@ function applyPlan(
 		for (const [from, to] of pairs.sort((a, b) => a[0] - b[0])) addInsertion(doc, marking, from, to, stamp, context, mark, walk)
 	}
 
-	// What one transaction deletes is one change (text and paragraph marks, across blocks), continuing the
-	// author's deletion it touches.
-	let deletion: Mark | undefined
-
-	// A drop's one deletion is the move's source.
+	// A drop's (or moved paragraphs') one deletion is the move's source.
 	for (const range of move !== undefined && move.cut === undefined ? [] : plan.deleted) {
 		const at = mapped(range)
 
@@ -2276,9 +2475,29 @@ function applyPlan(
 
 		deletion ??= continued(doc, close, next, marks.deletion, stamp) ?? newRevisionMark(marks.deletion, context, stamp)
 
-		const own: RevisionStamp = { author: stamp.author, date: stamp.date, id: deletion.attrs["id"] as number }
+		const id = deletion.attrs["id"] as number
+		const own: RevisionStamp =
+			deletion.type === marks.move_from
+				? { author: stamp.author, date: stamp.date, id, move: true }
+				: { author: stamp.author, date: stamp.date, id }
 
 		update(marking, where, { or: RevisionFlag.Deleted, andNot: 0, change: change => ({ ...change, deleted: own }) })
+	}
+
+	// Moved paragraphs ending their container: the final mark stays, the mark before them is deleted instead.
+	if (move?.edge?.side === "source" && deletion !== undefined) {
+		const edge = move.edge.before
+		const last = doc.resolve(move.source[1]).nodeBefore
+		const before = doc.nodeAt(edge)
+
+		if (last !== null && before !== null) {
+			const pos = move.source[1] - last.nodeSize
+			const own: RevisionStamp = { author: stamp.author, date: stamp.date, id: deletion.attrs["id"] as number, move: true }
+
+			update(marking, edge, { or: RevisionFlag.Deleted, andNot: 0, change: change => ({ ...change, deleted: own }) })
+			update(marking, pos, { or: 0, andNot: RevisionFlag.Deleted, change: ({ deleted: _deleted, ...rest }) => rest })
+			recordFinalMark(tr, marking, pos, last, before, true, own)
+		}
 	}
 
 	// Equations deleted whole: their deletion recorded inside them, as part of the deletion of the text next to them.
@@ -2400,7 +2619,7 @@ interface MarkState {
 	readonly deleted: RevisionStamp | undefined
 }
 
-const MARK_FLAGS = RevisionFlag.Inserted | RevisionFlag.Deleted | RevisionFlag.MovedFrom | RevisionFlag.MovedTo
+export const MARK_FLAGS = RevisionFlag.Inserted | RevisionFlag.Deleted | RevisionFlag.MovedFrom | RevisionFlag.MovedTo
 
 function sourceStamp(session: DocxEditorSession, src: number, kind: number): RevisionStamp | undefined {
 	if (src === NO_SOURCE) return undefined
@@ -2476,7 +2695,7 @@ function markState(node: Node, session: DocxEditorSession | undefined): MarkStat
 function sameStamp(a: RevisionStamp | undefined, b: RevisionStamp | undefined): boolean {
 	return a === undefined
 		? b === undefined
-		: b !== undefined && a.author === b.author && a.date === b.date && a.id === b.id && a.element === b.element
+		: b !== undefined && a.author === b.author && a.date === b.date && a.id === b.id && a.element === b.element && a.move === b.move
 }
 
 // Whether the paragraph's mark is in `state` as its own: flags and stamps on the node (a revision read from

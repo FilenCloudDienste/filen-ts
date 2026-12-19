@@ -1,10 +1,13 @@
 import type { SheetStore } from "../../xlsx/model/store"
-import { CellFlag, type SheetId, type SheetRange } from "../protocol"
-import { setCells } from "../../xlsx/edit/cells"
+import { CellFlag, SHEET_MAX_COLS, type SheetId, type SheetRange } from "../protocol"
+import { setCells, spliceText } from "../../xlsx/edit/cells"
 import type { XlsxDocument } from "../../xlsx/edit/document"
 import { CellKind, SLOT_BLOCK, type XlsxSheetModel } from "../../xlsx/model/types"
 import { defineSheetFeature, type SheetReadContext } from "../registry"
-import { findCells, replaceCells, type FindDocument, type FindSheet } from "./find"
+import { annotationStore } from "../../xlsx/comments/store"
+import { visibleNotes } from "../../xlsx/comments/feature"
+import { findCells, findFormat, replaceCells, type FindAnnotations, type FindDocument, type FindSheet } from "./find"
+import { changeSpelling, spellingCells } from "./spelling"
 
 // Find and Replace over an xlsx session's cells.
 
@@ -21,6 +24,8 @@ class XlsxFindSheet implements FindSheet {
 	private readRow = -1
 	private readCol = -1
 	private view: { readonly text: string; readonly input: string | null; readonly flags: number } = { text: "", input: null, flags: 0 }
+	// Format keys by cell format.
+	private readonly formats = new Map<number, string>()
 
 	constructor(document: XlsxDocument, sheet: SheetId, model: XlsxSheetModel) {
 		this.document = document
@@ -29,7 +34,7 @@ class XlsxFindSheet implements FindSheet {
 		this.store = model.store as SheetStore
 	}
 
-	scan(range: SheetRange, visit: (row: number, col: number) => boolean): boolean {
+	scan(range: SheetRange, visit: (row: number, col: number) => boolean, formatted = false): boolean {
 		const blocks = this.store.blocks
 
 		for (let b = Math.max(0, this.store.blockOf(range.startRow)); b < blocks.length; b++) {
@@ -53,7 +58,7 @@ class XlsxFindSheet implements FindSheet {
 					if (col < range.startCol) continue
 					if (col > range.endCol) break
 					// A cell kept only for its format holds nothing to find.
-					if (block.kinds[k] === CellKind.EMPTY && (formulas?.[k] ?? -1) < 0) continue
+					if (!formatted && block.kinds[k] === CellKind.EMPTY && (formulas?.[k] ?? -1) < 0) continue
 
 					this.row = row
 					this.col = col
@@ -91,6 +96,68 @@ class XlsxFindSheet implements FindSheet {
 
 		return view.input ?? view.text
 	}
+
+	text(row: number, col: number): string | null {
+		const slot = row === this.row && col === this.col ? this.slot : this.store.locate(row, col)
+
+		if (slot < 0 || this.store.formula(slot) >= 0) return null
+
+		const kind = this.store.kind(slot)
+
+		if (kind !== CellKind.SHARED_STRING && kind !== CellKind.INLINE_STRING) return null
+
+		const view = this.read(row, col)
+
+		if ((view.flags & CellFlag.FORMULA_HIDDEN) !== 0) return null
+
+		return view.input ?? view.text
+	}
+
+	format(row: number, col: number): string {
+		const slot = row === this.row && col === this.col ? this.slot : this.store.locate(row, col)
+		const xf = slot >= 0 ? this.store.style(slot) : this.document.startingStyle(this.model, row, col)
+		let key = this.formats.get(xf)
+
+		if (key === undefined) {
+			key = `${String(this.document.render(xf, -1))}:${this.document.styles.numFmtCode(xf)}`
+			this.formats.set(xf, key)
+		}
+
+		return key
+	}
+
+	async annotations(kind: "notes" | "comments"): Promise<FindAnnotations | null> {
+		const store = annotationStore(this.document.workbook)
+
+		try {
+			await store.load(this.document, this.sheet)
+		} catch {
+			return null
+		}
+
+		const entries: { readonly key: number; readonly texts: readonly string[] }[] = []
+
+		if (kind === "notes") {
+			const notes = visibleNotes(store, this.sheet)
+
+			for (const note of notes?.part.notes.values() ?? [])
+				if (notes?.shows(note) === true) entries.push({ key: note.row * SHEET_MAX_COLS + note.col, texts: [note.text] })
+		} else {
+			const threads = store.failure(this.sheet, "threads") === null ? store.threadedOf(this.sheet) : null
+
+			for (const thread of threads?.threads.values() ?? [])
+				entries.push({
+					key: thread.row * SHEET_MAX_COLS + thread.col,
+					texts: [thread.root.text, ...thread.replies.map(reply => reply.text)]
+				})
+		}
+
+		if (entries.length === 0) return null
+
+		entries.sort((a, b) => a.key - b.key)
+
+		return { cells: Float64Array.from(entries, entry => entry.key), texts: entries.map(entry => entry.texts) }
+	}
 }
 
 function findDocument(document: XlsxDocument): FindDocument {
@@ -109,7 +176,8 @@ function findDocument(document: XlsxDocument): FindDocument {
 
 			return new XlsxFindSheet(document, sheet, model)
 		},
-		write: (sheet, cells, changes) => setCells(document, sheet, cells, changes)
+		write: (sheet, cells, changes) => setCells(document, sheet, cells, changes),
+		splice: (sheet, cell, changes) => spliceText(document, sheet, cell.row, cell.col, cell.from, cell.to, cell.replacement, changes)
 	}
 }
 
@@ -119,9 +187,15 @@ export const xlsxFindFeature = defineSheetFeature<XlsxDocument>({
 		"find.replace": {
 			info: { write: true },
 			run: (context, command) => replaceCells(findDocument(context.doc), command, context)
+		},
+		"spelling.change": {
+			info: { write: true },
+			run: (context, command) => changeSpelling(findDocument(context.doc), command, context)
 		}
 	},
 	queries: {
-		find: { run: (context, request) => findCells(findDocument(context.doc), request, context) }
+		find: { run: (context, request) => findCells(findDocument(context.doc), request, context) },
+		"find.format": { run: (context, request) => findFormat(findDocument(context.doc), request, context) },
+		"spelling.cells": { run: (context, request) => spellingCells(findDocument(context.doc), request, context) }
 	}
 })

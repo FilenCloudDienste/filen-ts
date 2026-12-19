@@ -3,7 +3,7 @@ import { xlsbToXlsx } from "../xls/xlsb"
 import { openXlsx, sheetOpenFailure, XlsxReadError } from "../xlsx/read/index"
 import { workbookReadLimits } from "../xlsx/read/limits"
 import { XlsxDocument } from "../xlsx/edit/document"
-import { clearCells, setCells } from "../xlsx/edit/cells"
+import { clearCells, setArrayFormula, setCells } from "../xlsx/edit/cells"
 import { copyCells, pasteCells, sheetCellsText } from "../xlsx/edit/clipboard"
 import { pasteSpecial } from "../xlsx/edit/pasteSpecial"
 import { applyFormat } from "../xlsx/edit/format"
@@ -12,6 +12,7 @@ import { linksFeature } from "../xlsx/hyperlinks/feature"
 import { threadsFeature } from "../xlsx/threaded/feature"
 import { filterFeature, visibleSelection } from "../xlsx/edit/filter"
 import { formattingFeature } from "../xlsx/edit/formatFeature"
+import { cellStylesFeature } from "../xlsx/edit/cellStyles"
 import { fitSample, resizeAxis } from "../xlsx/edit/resize"
 import { sortFeature } from "../xlsx/edit/sort"
 import { dataToolsFeature } from "../xlsx/edit/dataTools"
@@ -44,6 +45,7 @@ import { pivotFeature } from "../xlsx/pivot/feature"
 import { slicersFeature } from "../xlsx/slicers/feature"
 import { slicerInsertFeature } from "../xlsx/slicers/insert"
 import { drawingsFeature } from "../xlsx/drawings/feature"
+import { formControlsFeature } from "../xlsx/controls/feature"
 import { saveAsFormatFeature } from "../ods/convert/feature"
 import { parseCellInput } from "./input/cellInput"
 import { defineSheetFeature, sheetRegistry, type SheetFeature } from "./registry"
@@ -59,6 +61,11 @@ export const cellsFeature = defineSheetFeature<XlsxDocument>({
 			info: { write: true },
 			run: (context, command) =>
 				setCells(context.doc, command.sheet, { ...command.cells, typed: true }, context.changes, undefined, context.slicing)
+		},
+		"cells.array": {
+			info: { write: true },
+			run: (context, command) =>
+				setArrayFormula(context.doc, command.sheet, command.range, command.entry, context.changes, context.slicing)
 		},
 		"cells.clear": {
 			info: { write: true },
@@ -192,6 +199,7 @@ export const XLSX_FEATURES: readonly SheetFeature<XlsxDocument>[] = [
 	cellsFeature,
 	formatFeature,
 	formattingFeature,
+	cellStylesFeature,
 	axisFeature,
 	sheetsFeature,
 	clipboardFeature,
@@ -208,6 +216,7 @@ export const XLSX_FEATURES: readonly SheetFeature<XlsxDocument>[] = [
 	externalLinksFeature,
 	calculationFeature,
 	drawingsFeature,
+	formControlsFeature,
 	chartsFeature,
 	xlsxFillFeature,
 	xlsxClipboardHtmlFeature,
@@ -294,6 +303,7 @@ export async function openXlsxSession(
 		kind: options.kind,
 		...(options.settings !== undefined && { settings: options.settings }),
 		...(options.writeUnlocked !== undefined && { writeUnlocked: options.writeUnlocked }),
+		...(options.editSigned !== undefined && { editSigned: options.editSigned }),
 		...(options.encryption !== undefined && { encryption: options.encryption }),
 		...(options.legacyLosses !== undefined && { legacyLosses: options.legacyLosses })
 	})

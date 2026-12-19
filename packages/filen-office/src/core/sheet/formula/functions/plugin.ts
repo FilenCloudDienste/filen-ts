@@ -17,8 +17,10 @@ import {
 	type SimpleCellAddress
 } from "hyperformula"
 import { wildcardMatcher } from "../../find/match"
+import { CALL_FUNCTION, INDEX_REFERENCE_FUNCTION } from "../../functions/engineNames"
 import { MAX_COLUMNS, MAX_ROWS } from "../../model/model"
-import { MAX_ARRAY_CELLS, MAX_RANGE_CELLS } from "../../refs/formulaRefs"
+import type { IndirectRead } from "./indirect"
+import { ARRAY_RESULTS, MAX_ARRAY_CELLS, MAX_RANGE_CELLS } from "../../refs/formulaRefs"
 
 // The engine's plugin types, read from the plugin class (HyperFormula does not export them by name).
 type RunFunction = FunctionPlugin["runFunction"]
@@ -358,7 +360,190 @@ export abstract class SheetFunctionPlugin extends FunctionPlugin {
 	protected formulaAt(address: SimpleCellAddress): string | undefined {
 		return this.serialization.getCellFormula(address)
 	}
+
+	// The area an argument refers to (referenceArea).
+	protected referenceArea(ast: PluginAst, state: PluginState): IndirectRead | CellError | null {
+		return referenceArea(this, ast, state)
+	}
 }
+
+// The engine's plugin members following a reference reads (protected on the class), on any plugin's instance.
+interface ReferencePlugin {
+	evaluateAst(ast: PluginAst, state: PluginState): PluginValue
+	readonly interpreter: unknown
+	readonly arithmeticHelper: Helper
+}
+
+// The area an argument refers to: a cell's read from its syntax (its value is not what is wanted), a function that
+// gives a reference (support.microsoft.com "Using references in formulas": IF, IFS, SWITCH, CHOOSE, XLOOKUP and INDEX
+// give one of their reference arguments, or a part of one) followed to it, anything else evaluated; an error it
+// gives as it is, null for no reference. A whole column (row) ends at the grid's last row (column). The value calculated
+// where it is no reference is left in `seen`. Any plugin's instance reads it (its members are the engine's own).
+export function referenceArea(
+	plugin: object,
+	ast: PluginAst,
+	state: PluginState,
+	seen?: { value?: PluginValue },
+	depth = 0
+): IndirectRead | CellError | null {
+	const host = plugin as ReferencePlugin
+	const node = unwrap(ast) as PluginAst & {
+		readonly reference?: { toSimpleCellAddress(base: SimpleCellAddress): SimpleCellAddress }
+		readonly procedureName?: string
+	}
+
+	if (node.type === ("CELL_REFERENCE" as PluginAst["type"]) && node.reference !== undefined) {
+		const at = node.reference.toSimpleCellAddress(state.formulaAddress)
+
+		return at.row < 0 || at.col < 0
+			? refError()
+			: { sheet: at.sheet, startRow: at.row, startCol: at.col, endRow: at.row, endCol: at.col }
+	}
+
+	let evaluated = node
+
+	if (node.type === ("FUNCTION_CALL" as PluginAst["type"]) && depth < MAX_REFERENCE_DEPTH) {
+		const call = node as unknown as PluginCall
+
+		if (call.procedureName === "XLOOKUP") return lookupArea(host, call, state, depth)
+
+		// INDEX's value form reads out a single cell's value: its reference form gives the cell.
+		if (call.procedureName === "INDEX") evaluated = { ...node, procedureName: INDEX_REFERENCE_FUNCTION }
+		else {
+			const chosen = chosenArgument(host, call, state)
+
+			if (chosen instanceof CellError || chosen === null) return chosen
+			if (chosen !== undefined) return referenceArea(host, chosen, state, seen, depth + 1)
+		}
+	}
+
+	// Unwrapped: evaluateAst gives a one-cell reference's value, no longer the reference.
+	const value = (host.interpreter as RawEvaluation).evaluateAstWithoutPostprocessing(evaluated, state)
+
+	if (value instanceof CellError) return value
+
+	if (!(value instanceof SimpleRangeValue) || value.range === undefined) {
+		if (seen !== undefined) seen.value = value
+
+		return null
+	}
+
+	const range = value.range
+
+	return {
+		sheet: range.sheet,
+		startRow: range.start.row,
+		startCol: range.start.col,
+		endRow: range.end.row === Number.POSITIVE_INFINITY ? MAX_ROWS - 1 : range.end.row,
+		endCol: range.end.col === Number.POSITIVE_INFINITY ? MAX_COLUMNS - 1 : range.end.col
+	}
+}
+
+// The argument IF, IFS, SWITCH or CHOOSE gives as its result, its other arguments calculated as it reads them; null
+// where that is no argument (IF's omitted value_if_false, an array test or selector), an error a test or selector
+// gives, undefined for any other function.
+function chosenArgument(host: ReferencePlugin, call: PluginCall, state: PluginState): PluginAst | CellError | null | undefined {
+	const args = call.args
+
+	if (call.procedureName === "IFS") {
+		for (let index = 0; index + 1 < args.length; index += 2) {
+			const test = host.evaluateAst(args[index] as PluginAst, state)
+
+			if (test instanceof SimpleRangeValue) return null
+
+			const met = truthOf(test)
+
+			if (met instanceof CellError) return met
+			if (met === undefined) return valueError()
+			if (met) return args[index + 1] ?? null
+		}
+
+		return naError()
+	}
+
+	const read: PluginValue[] = []
+	const values = new Proxy(read, {
+		get: (target, key, receiver) => {
+			if (key === "length") return args.length
+			if (typeof key !== "string" || !/^\d+$/.test(key)) return Reflect.get(target, key, receiver)
+
+			const position = Number(key)
+			const arg = args[position]
+
+			if (arg === undefined) return undefined
+
+			target[position] ??= host.evaluateAst(arg, state)
+
+			return target[position]
+		}
+	})
+	const passed = passedArgument(call.procedureName, values, host.arithmeticHelper)
+
+	return typeof passed === "number" ? (args[passed] ?? null) : passed
+}
+
+// XLOOKUP(lookup_value, lookup_array, return_array, [if_not_found], [match_mode], [search_mode]): the row (or column)
+// of return_array where XMATCH finds the value in lookup_array, as a reference; if_not_found followed where it finds
+// none. Null where return_array is no reference or the value is an array.
+function lookupArea(host: ReferencePlugin, call: PluginCall, state: PluginState, depth: number): IndirectRead | CellError | null {
+	const [key, lookup, result, notFound, matchMode, searchMode] = call.args
+
+	if (key === undefined || lookup === undefined || result === undefined || call.args.length > 6) return valueError()
+
+	const area = referenceArea(host, result, state, undefined, depth + 1)
+
+	if (area === null || area instanceof CellError) return area
+
+	const searched = referenceArea(host, lookup, state, undefined, depth + 1)
+	let height: number
+	let width: number
+
+	if (searched instanceof CellError) return searched
+
+	if (searched === null) {
+		const value = host.evaluateAst(lookup, state)
+
+		if (value instanceof CellError) return value
+		if (!(value instanceof SimpleRangeValue)) return valueError()
+
+		height = value.height()
+		width = value.width()
+	} else {
+		height = searched.endRow - searched.startRow + 1
+		width = searched.endCol - searched.startCol + 1
+	}
+
+	const across = height === 1 && width > 1
+
+	if (across ? area.endCol - area.startCol + 1 !== width : area.endRow - area.startRow + 1 !== height) return valueError()
+
+	const empty = { type: "EMPTY" } as PluginAst
+	const found = (host.interpreter as RawEvaluation).evaluateAstWithoutPostprocessing(
+		{
+			...(call as unknown as PluginAst),
+			procedureName: "XMATCH",
+			args: [key, lookup, matchMode ?? empty, searchMode ?? empty]
+		} as PluginAst,
+		state
+	)
+
+	if (found instanceof CellError) {
+		const missing = found.type === ErrorType.NA && notFound !== undefined && notFound.type !== ("EMPTY" as PluginAst["type"])
+
+		return missing ? referenceArea(host, notFound, state, undefined, depth + 1) : found
+	}
+
+	if (typeof found !== "number") return null
+
+	const at = found - 1
+
+	return across
+		? { ...area, startCol: area.startCol + at, endCol: area.startCol + at }
+		: { ...area, startRow: area.startRow + at, endRow: area.startRow + at }
+}
+
+// How deeply reference-giving functions are followed inside one another.
+const MAX_REFERENCE_DEPTH = 64
 
 // Thrown to unwind a calculation part-way, to be calculated again (functions/lambda.ts): never a cell's error.
 export class EvaluationSuspended extends Error {}
@@ -400,14 +585,24 @@ type Comparable = Parameters<Helper["eq"]>[0]
 // engine calculates every argument first, so an unmodeled error made in another one is not the result's.
 type Picker = (values: readonly PluginValue[], helper: Helper) => readonly number[] | null
 
-const PICKERS: Readonly<Record<string, { readonly method: string; readonly pick: Picker }>> = {
+// Of the positions a selecting function read, the argument it gives as its result, given the number of arguments;
+// undefined where it gives none (an error, no match).
+type ResultOf = (used: readonly number[], count: number) => number | undefined
+
+// The second position read: IF's value_if_true or value_if_false, CHOOSE's value.
+const secondRead: ResultOf = used => (used.length === 2 ? used[1] : undefined)
+
+// The selecting functions: what they read, and for those giving an argument whole (a reference it is passed on as a
+// reference, support.microsoft.com "IF function", "CHOOSE function", "SWITCH function"), which.
+const PICKERS: Readonly<Record<string, { readonly method: string; readonly pick: Picker; readonly result?: ResultOf }>> = {
 	IF: {
 		method: "conditionalIf",
 		pick: values => {
 			const taken = truthOf(values[0] as PluginScalar)
 
 			return taken === true ? [0, 1] : taken === false ? [0, 2] : [0]
-		}
+		},
+		result: secondRead
 	},
 	IFERROR: { method: "iferror", pick: values => (values[0] instanceof CellError ? [0, 1] : [0]) },
 	IFNA: { method: "ifna", pick: values => (values[0] instanceof CellError && values[0].type === ErrorType.NA ? [0, 1] : [0]) },
@@ -425,7 +620,8 @@ const PICKERS: Readonly<Record<string, { readonly method: string; readonly pick:
 			const chosen = Math.trunc(index)
 
 			return chosen >= 1 && chosen < values.length ? [0, chosen] : [0]
-		}
+		},
+		result: secondRead
 	},
 	SWITCH: {
 		method: "switch",
@@ -448,8 +644,157 @@ const PICKERS: Readonly<Record<string, { readonly method: string; readonly pick:
 			}
 
 			return index < values.length ? [...used, index] : used
+		},
+		// A matched value follows its case (an even position); the default is the last argument after the pairs. With
+		// neither, the last position read is a case (odd, before the last).
+		result: (used, count) => {
+			const last = used.at(-1)
+
+			return last !== undefined && last > 0 && (last % 2 === 0 || last === count - 1) ? last : undefined
 		}
 	}
+}
+
+// The argument (by position) a call of IF, CHOOSE or SWITCH gives whole as its result, from the values its other
+// arguments read have (`values`, read on demand): undefined for any other function, null where a value it read is an
+// array (the call is lifted position by position), an error where it gives no argument.
+function passedArgument(name: string, values: readonly PluginValue[], helper: Helper): number | CellError | null | undefined {
+	const selector = PICKERS[name]
+
+	if (selector?.result === undefined) return undefined
+
+	const used = selector.pick(values, helper)
+
+	if (used === null) return null
+
+	const at = selector.result(used, values.length)
+
+	if (used.some(position => position !== at && values[position] instanceof SimpleRangeValue)) return null
+	if (at !== undefined) return at
+
+	const first = values[0]
+
+	return first instanceof CellError ? first : name === "SWITCH" ? naError() : valueError()
+}
+
+// The calls of IF, IFS, CHOOSE and SWITCH in each formula's syntax (the engine shares one between the cells holding
+// it), each true where its result is a value, not passed on as a reference: the cell's value (in parentheses or not,
+// through another one's result, the first argument of the INDEX((formula),1,1) an ordinary formula with an array
+// function is read through, or LET's calculation), or bound to a name or a parameter (LET's values, a LAMBDA's body,
+// a LAMBDA call's values), which keeps a value.
+const VALUE_CALLS = new WeakMap<PluginAst, ReadonlyMap<PluginAst, boolean>>()
+
+const SELECTING = new Set(["IF", "IFS", "CHOOSE", "SWITCH"])
+
+// Whether `ast` is the INDEX((formula),1,1) an ordinary formula with an array function is read through.
+function arrayResultWrapper(ast: PluginAst): boolean {
+	const node = ast as unknown as Partial<PluginCall> & { readonly type: string }
+
+	if (node.type !== "FUNCTION_CALL" || node.procedureName !== "INDEX" || node.args?.length !== 3) return false
+
+	const [inner, row, col] = node.args as [PluginAst, PluginAst, PluginAst]
+	const one = (arg: PluginAst) => arg.type === ("NUMBER" as PluginAst["type"]) && (arg as { readonly value?: unknown }).value === 1
+
+	return inner.type === ("PARENTHESES" as PluginAst["type"]) && one(row) && one(col) && callsArrayResult(inner)
+}
+
+// Whether `ast` calls a function giving an array (ARRAY_RESULTS).
+function callsArrayResult(ast: PluginAst): boolean {
+	const stack: PluginAst[] = [ast]
+
+	for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
+		const call = node as unknown as Partial<PluginCall>
+
+		if (node.type === ("FUNCTION_CALL" as PluginAst["type"]) && ARRAY_RESULTS.has(call.procedureName ?? "")) return true
+
+		stack.push(...childrenOf(node))
+	}
+
+	return false
+}
+
+// A syntax node's operands.
+function childrenOf(ast: PluginAst): PluginAst[] {
+	const node = ast as unknown as {
+		readonly type: string
+		readonly args?: readonly (PluginAst | readonly PluginAst[])[]
+		readonly expression?: PluginAst
+		readonly left?: PluginAst
+		readonly right?: PluginAst
+		readonly value?: unknown
+	}
+	const children: PluginAst[] = []
+
+	if (node.type === "ARRAY") {
+		for (const row of (node.args ?? []) as readonly (readonly PluginAst[])[]) children.push(...row)
+	} else if (node.args !== undefined) children.push(...(node.args as readonly PluginAst[]))
+
+	for (const child of [node.expression, node.left, node.right, node.value]) {
+		if (typeof child === "object" && child !== null && "type" in child) children.push(child as PluginAst)
+	}
+
+	return children
+}
+
+// Whether a call's argument (by position, of `count`) is read as a value (VALUE_CALLS), `value` whether the call is.
+function readAsValue(name: string, index: number, count: number, value: boolean): boolean {
+	if (SELECTING.has(name)) return value
+	if (name === "LET") return index === count - 1 ? value : index % 2 === 1
+	if (name === "LAMBDA") return index === count - 1
+	if (name === CALL_FUNCTION) return index > 0 || value
+
+	return false
+}
+
+// VALUE_CALLS of a formula's syntax, `root` its whole formula.
+function valueCalls(root: PluginAst): ReadonlyMap<PluginAst, boolean> {
+	const cached = VALUE_CALLS.get(root)
+
+	if (cached !== undefined) return cached
+
+	const calls = new Map<PluginAst, boolean>()
+	const stack: [PluginAst, boolean][] = [[root, true]]
+
+	if (arrayResultWrapper(root)) stack[0] = [(root as unknown as PluginCall).args[0] as PluginAst, true]
+
+	for (let entry = stack.pop(); entry !== undefined; entry = stack.pop()) {
+		const [node, value] = entry
+
+		if (node.type === ("PARENTHESES" as PluginAst["type"])) {
+			stack.push([(node as unknown as { readonly expression: PluginAst }).expression, value])
+
+			continue
+		}
+
+		if (node.type !== ("FUNCTION_CALL" as PluginAst["type"])) {
+			for (const child of childrenOf(node)) stack.push([child, false])
+
+			continue
+		}
+
+		const { args, procedureName } = node as unknown as PluginCall
+
+		if (SELECTING.has(procedureName)) calls.set(node, value)
+
+		args.forEach((arg, index) => stack.push([arg, readAsValue(procedureName, index, args.length, value)]))
+	}
+
+	VALUE_CALLS.set(root, calls)
+
+	return calls
+}
+
+// Whether the reference a call of IF, CHOOSE or SWITCH gives is read as a value (VALUE_CALLS) in an ordinary (one-cell)
+// formula: Excel then reads it as an ordinary formula does a range alone (implicit intersection, the engine's own IF,
+// CHOOSE and SWITCH). A call outside the formula's own syntax (a named LAMBDA's body) gives a value too. Anywhere else
+// the reference goes to what reads it: a function taking a range reads it whole, one taking a value (and an operator)
+// intersects it.
+function wholeFormula(ast: PluginCall, state: PluginState): boolean {
+	const vertex = state.formulaVertex as { readonly formula?: PluginAst; readonly array?: unknown } | undefined
+
+	if (vertex?.formula === undefined || vertex.array !== undefined) return false
+
+	return valueCalls(vertex.formula).get(ast as unknown as PluginAst) ?? true
 }
 
 // The engine's plugin members a selecting function's call reads (protected on the class).
@@ -460,7 +805,9 @@ interface SelectingPlugin {
 
 // A selecting function's call with each argument calculated once, here, so an unmodeled error made by an argument its
 // result is not read from is set aside; the engine's own method then reads the values calculated.
-function selecting(run: PluginMethod, pick: Picker): PluginMethod {
+// A reference IF, CHOOSE or SWITCH gives (IF(TRUE,A1:A3) is A1:A3, SUMIF(CHOOSE(2,A1:A2,B1:B2),">0") reads B1:B2) is given
+// as the reference.
+function selecting(run: PluginMethod, name: string, pick: Picker): PluginMethod {
 	return function (this: unknown, ...args: unknown[]) {
 		const plugin = this as SelectingPlugin
 		const [ast, state] = args as [PluginCall, PluginState]
@@ -484,8 +831,14 @@ function selecting(run: PluginMethod, pick: Picker): PluginMethod {
 			return position === -1 ? evaluate.call(plugin, node, at) : (values[position] as PluginValue)
 		}
 
+		const passed =
+			values.some(value => value instanceof SimpleRangeValue) && !wholeFormula(ast, state)
+				? passedArgument(name, values, plugin.arithmeticHelper)
+				: undefined
+		const whole = typeof passed === "number" ? values[passed] : undefined
+
 		try {
-			return run.apply(this, args)
+			return whole instanceof SimpleRangeValue && whole.range !== undefined ? whole : run.apply(this, args)
 		} finally {
 			if (own === undefined) Reflect.deleteProperty(plugin, "evaluateAst")
 			else plugin.evaluateAst = own
@@ -532,7 +885,7 @@ export function guardFunctionPlugins(): void {
 
 				const run =
 					value && picker !== undefined && picker.method === name
-						? selecting(method as PluginMethod, picker.pick)
+						? selecting(method as PluginMethod, functionName, picker.pick)
 						: (method as PluginMethod)
 				const wrapped: PluginMethod = function (this: unknown, ...args: unknown[]) {
 					const made = unmodeledMade

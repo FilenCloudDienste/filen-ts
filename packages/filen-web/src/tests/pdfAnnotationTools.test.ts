@@ -184,7 +184,7 @@ describe("a stopped editor", () => {
 		const policy = { editable: true, online: true, tools: null, poisoned: true }
 		const offered = PDF_TOOLS.filter(tool => tool.enabledWhen(policy).enabled).map(tool => tool.id)
 
-		expect(offered.sort()).toEqual(["annotations.hand", "annotations.select"])
+		expect(offered.sort()).toEqual(["annotations.hand", "annotations.select", "compare.versions"])
 
 		for (const tool of PDF_TOOLS) {
 			const verdict = tool.enabledWhen(policy)

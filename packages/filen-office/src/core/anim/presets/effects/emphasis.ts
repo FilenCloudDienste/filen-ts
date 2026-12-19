@@ -149,6 +149,94 @@ export const EMPHASIS_PRESETS: readonly EffectPreset[] = [
 	},
 	{
 		presetClass: "emph",
+		id: 22,
+		name: "ComplementaryColor2",
+		group: "moderate",
+		subtypes: [],
+		durationMs: 2000,
+		build: ({ target, durationMs }) => [colorBy(target, "fill.color", { h: 7200000, s: 0, l: 0 }, durationMs, { dir: "cw" })]
+	},
+	{
+		presetClass: "emph",
+		id: 23,
+		name: "ContrastingColor",
+		group: "moderate",
+		subtypes: [],
+		durationMs: 2000,
+		build: ({ target, durationMs }) => [colorBy(target, "fill.color", { h: 10800000, s: 50000, l: 0 }, durationMs, { dir: "ccw" })]
+	},
+	{
+		presetClass: "emph",
+		id: 14,
+		name: "Blast",
+		group: "exciting",
+		subtypes: [],
+		durationMs: 500,
+		build: ({ target, durationMs }) => [
+			anim(
+				target,
+				"ppt_w",
+				[
+					[0, "0"],
+					[100000, "1"]
+				],
+				durationMs,
+				{ fmla: "#ppt_w*(1+sin(pi*$)*0.3)" }
+			),
+			anim(
+				target,
+				"ppt_h",
+				[
+					[0, "0"],
+					[100000, "1"]
+				],
+				durationMs,
+				{ fmla: "#ppt_h*(1+sin(pi*$)*0.3)" }
+			),
+			anim(
+				target,
+				"style.opacity",
+				[
+					[0, "1"],
+					[50000, "0.4"],
+					[100000, "1"]
+				],
+				durationMs
+			)
+		]
+	},
+	{
+		presetClass: "emph",
+		id: 36,
+		name: "Shimmer",
+		group: "moderate",
+		subtypes: [],
+		durationMs: 1000,
+		build: ({ target, durationMs }) => [
+			anim(
+				target,
+				"ppt_w",
+				[
+					[0, "0"],
+					[100000, "1"]
+				],
+				durationMs,
+				{ fmla: "#ppt_w*(1-sin(pi*$)*0.15)" }
+			),
+			anim(
+				target,
+				"style.opacity",
+				[
+					[0, "1"],
+					[50000, "0.5"],
+					[100000, "1"]
+				],
+				durationMs
+			)
+		]
+	},
+	{
+		presetClass: "emph",
 		id: 24,
 		name: "Darken",
 		group: "moderate",

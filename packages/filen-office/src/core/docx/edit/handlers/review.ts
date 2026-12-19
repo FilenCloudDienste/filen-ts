@@ -1,6 +1,8 @@
 import { Selection, TextSelection } from "prosemirror-state"
 import { storyHasTrackedEquations } from "../../math/edit"
 import type { PagedEditor } from "../../paged/editor"
+import { reviewEntryFilter } from "../../review/stamps"
+import { allRevisionMarks, revisionShown } from "../../layout/styles"
 import { RevisionView } from "../../model/index"
 import {
 	movedChange,
@@ -11,7 +13,8 @@ import {
 	wantReviewIndex,
 	type ReviewScope
 } from "../../review/accept"
-import { ReviewKind } from "../../review/index"
+import { compareTransaction, documentReadsAs } from "../../review/compare"
+import { ReviewKind, type ReviewEntry } from "../../review/index"
 import { trackTransaction } from "../../review/track"
 import type { DocxMarkupView } from "../commands/review"
 import type { DocumentCommandContext, DocumentCommandHandler, DocxTransactionTransformer, FeatureHandlers } from "../registry"
@@ -114,13 +117,57 @@ function sessionsWithChanges(editor: PagedEditor): DocxEditorSession[] {
 	return out
 }
 
-function resolve(sessions: readonly DocxEditorSession[], scope: ReviewScope, accept: boolean): boolean {
+// The changes Show Markup shows (the editor's revision marks): undefined when it shows them all.
+type ChangeShown = (session: DocxEditorSession, entry: ReviewEntry) => boolean
+
+function shownChanges(editor: PagedEditor): ChangeShown | undefined {
+	const marks = editor.revisionMarks
+
+	if (allRevisionMarks(marks)) return undefined
+
+	return (session, entry) => {
+		const { formatting, author } = reviewEntryFilter(session, entry)
+
+		return revisionShown(marks, formatting, author)
+	}
+}
+
+// The ids of a story's changes that `shown` shows: none of which a piece is hidden (pieces of one id, a paragraph
+// mark's change and its properties' change, are resolved together).
+function shownIds(session: DocxEditorSession, shown: ChangeShown): Set<string> {
+	const ids = new Set<string>()
+	const hidden = new Set<string>()
+
+	for (const entry of storyReviewIndex(session).entries()) {
+		if (entry.kind <= ReviewKind.COMMENT_REFERENCE || hidden.has(entry.id)) continue
+
+		if (shown(session, entry)) ids.add(entry.id)
+		else hidden.add(entry.id)
+	}
+
+	for (const id of hidden) ids.delete(id)
+
+	return ids
+}
+
+// `shown`: only the changes it shows (Word's Accept All Changes Shown).
+function resolve(sessions: readonly DocxEditorSession[], scope: ReviewScope, accept: boolean, shown?: ChangeShown): boolean {
 	let done = false
 
 	for (const session of sessions) {
 		if (!reviewIndexWanted(session)) continue
 
-		const outcome = resolveChanges(session, storyReviewIndex(session), scope, accept)
+		let wanted = scope
+
+		if (shown !== undefined) {
+			const ids = shownIds(session, shown)
+
+			if (ids.size === 0) continue
+
+			wanted = { ids }
+		}
+
+		const outcome = resolveChanges(session, storyReviewIndex(session), wanted, accept)
 
 		if (outcome.tr !== null && session.dispatch(outcome.tr)) done = true
 	}
@@ -145,7 +192,7 @@ const resolveOne = <T extends "review.accept" | "review.reject">(accept: boolean
 
 const resolveAll = <T extends "review.acceptAll" | "review.rejectAll">(accept: boolean): DocumentCommandHandler<T> => ({
 	enabled: context => hasChanges(context.editor),
-	run: context => resolve(sessionsWithChanges(context.editor), { all: true }, accept)
+	run: context => resolve(sessionsWithChanges(context.editor), { all: true }, accept, shownChanges(context.editor))
 })
 
 interface Change {
@@ -180,13 +227,14 @@ function navigableSessions(editor: PagedEditor): DocxEditorSession[] {
 	return out.sort((a, b) => rankOf(editor, a) - rankOf(editor, b))
 }
 
-// Session `session`'s changes, whole (from the first piece to the last), in the order of their first pieces
-// (one inside another's span, as a paragraph's property change inside a deletion across paragraphs, after it).
-function storyChanges(editor: PagedEditor, session: DocxEditorSession, out: Change[]): void {
+// Session `session`'s changes (those `shown` shows), whole (from the first piece to the last), in the order of their
+// first pieces (one inside another's span, as a paragraph's property change inside a deletion across paragraphs,
+// after it).
+function storyChanges(editor: PagedEditor, session: DocxEditorSession, out: Change[], shown: ChangeShown | undefined): void {
 	const spans = new Map<string, { from: number; to: number }>()
 
 	for (const entry of storyReviewIndex(session).entries()) {
-		if (entry.kind <= ReviewKind.COMMENT_REFERENCE) continue
+		if (entry.kind <= ReviewKind.COMMENT_REFERENCE || (shown !== undefined && !shown(session, entry))) continue
 
 		const span = spans.get(entry.id)
 
@@ -240,19 +288,21 @@ function selectChange(editor: PagedEditor, change: Change): boolean {
 	return session.dispatch(tr)
 }
 
-// Selects the next (previous) change of the document, across stories (the body, then the other stories on the
-// pages by index); past the last (first) one, the first (last) again. The change at the selection is skipped.
+// Selects the next (previous) change of the document Show Markup shows, across stories (the body, then the other
+// stories on the pages by index); past the last (first) one, the first (last) again. The change at the selection
+// is skipped.
 function step(context: DocumentCommandContext, forward: boolean): boolean {
 	const editor = context.editor
 	const active = context.session
 	const changes: Change[] = []
+	const shown = shownChanges(editor)
 	let activeIndexed = false
 
 	for (const session of navigableSessions(editor)) {
 		if (!reviewIndexWanted(session)) continue
 		if (session === active) activeIndexed = true
 
-		storyChanges(editor, session, changes)
+		storyChanges(editor, session, changes, shown)
 	}
 
 	if (changes.length === 0) return false
@@ -310,6 +360,35 @@ export const REVIEW_HANDLERS: FeatureHandlers = {
 		"review.rejectAll": resolveAll(false),
 		"review.next": move(true),
 		"review.prev": move(false),
+		// Recorded with tracking on whatever the switch says (Word's Compare shows every difference as a change),
+		// the switch as it was after.
+		"review.compare": {
+			enabled: context => !context.editor.body.session.readOnly,
+			run(context, command) {
+				const session = context.editor.body.session
+
+				if (session.readOnly || (context.context.identity.author ?? "") === "") return false
+
+				const tr = compareTransaction(session, command.paragraphs)
+
+				// Nothing to change: done when the texts are the same, refused when every difference is in what compare
+				// keeps.
+				if (tr === null) return documentReadsAs(session, command.paragraphs)
+
+				const review = context.context.review
+				const tracking = review.tracking
+
+				review.tracking = true
+
+				try {
+					return session.dispatch(tr)
+				} finally {
+					review.tracking = tracking
+
+					if (!tracking) refresh(context.editor)
+				}
+			}
+		},
 		"view.markup": {
 			enabled: () => true,
 			run(context, command) {

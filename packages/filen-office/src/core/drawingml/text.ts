@@ -3,8 +3,10 @@ import { readColorIn, type DrawingTheme } from "./color"
 import {
 	isTextAlign,
 	isTextAnchor,
+	isTextHorizontalOverflow,
 	isTextUnderline,
 	isTextVertical,
+	isTextVerticalOverflow,
 	rgba,
 	type Inset,
 	type Rgba,
@@ -37,6 +39,8 @@ export function readBodyProps(reader: DrawingReader, bodyPr: number, defaults: P
 	const insets = defaults.insets ?? DEFAULT_INSETS
 	const anchor = reader.attr(bodyPr, "anchor")
 	const vertical = reader.attr(bodyPr, "vert")
+	const verticalOverflow = reader.attr(bodyPr, "vertOverflow")
+	const horizontalOverflow = reader.attr(bodyPr, "horzOverflow")
 	const normal = reader.child(bodyPr, D.A, "normAutofit")
 	const autofit =
 		reader.child(bodyPr, D.A, "spAutoFit") >= 0
@@ -64,7 +68,9 @@ export function readBodyProps(reader: DrawingReader, bodyPr: number, defaults: P
 		columnSpacing: reader.emu(bodyPr, "spcCol", 0) / EMU_PER_PX,
 		autofit,
 		fontScale: normal < 0 ? 1 : reader.fraction(normal, "fontScale", 1),
-		lineSpacingReduction: normal < 0 ? 0 : reader.fraction(normal, "lnSpcReduction", 0)
+		lineSpacingReduction: normal < 0 ? 0 : reader.fraction(normal, "lnSpcReduction", 0),
+		verticalOverflow: isTextVerticalOverflow(verticalOverflow) ? verticalOverflow : (defaults.verticalOverflow ?? "overflow"),
+		horizontalOverflow: isTextHorizontalOverflow(horizontalOverflow) ? horizontalOverflow : (defaults.horizontalOverflow ?? "overflow")
 	}
 }
 
@@ -382,7 +388,7 @@ export function plainParagraph(text: string, props: TextDefaults, align: TextAli
 	}
 }
 
-function plainRun(text: string, props: TextDefaults, lineBreak: boolean): TextRun {
+export function plainRun(text: string, props: TextDefaults, lineBreak: boolean): TextRun {
 	return {
 		text,
 		size: props.size,

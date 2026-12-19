@@ -1772,7 +1772,7 @@ export function sectionChangeId(state: BodySection, context: DocxEditContext, pa
 }
 
 // Accepts (or rejects) the tracked property changes of the body's sections whose break lies in [from, to)
-// (the whole body when undefined) or whose change is `id`, in `tr` (positions of its document, which the steps
+// (the whole body when undefined) or whose change is `id` (one of `ids`), in `tr` (positions of its document, which the steps
 // added here do not move). Accepted, a change's properties stay and its record goes; rejected, the properties
 // it recorded come back (references stay, as Word records none). The number resolved.
 export function resolveSectionChanges(
@@ -1780,7 +1780,7 @@ export function resolveSectionChanges(
 	context: DocxEditContext,
 	part: StoryPart,
 	accept: boolean,
-	scope: { readonly from: number; readonly to: number } | { readonly id: string } | undefined
+	scope: { readonly from: number; readonly to: number } | { readonly id: string } | { readonly ids: ReadonlySet<string> } | undefined
 ): number {
 	const doc = tr.doc
 	let resolved = 0
@@ -1790,6 +1790,7 @@ export function resolveSectionChanges(
 
 		if (id === undefined || !editableSection(state)) continue
 		if (scope !== undefined && "id" in scope && scope.id !== id) continue
+		if (scope !== undefined && "ids" in scope && !scope.ids.has(id)) continue
 		if (scope !== undefined && "from" in scope) {
 			const end = state.pos < 0 ? doc.content.size : state.pos + (state.node?.nodeSize ?? 1) - 1
 

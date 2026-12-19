@@ -128,6 +128,7 @@ import { DocxListDefineDialog } from "@/features/preview/components/docxListDefi
 import { DocxTabsDialog } from "@/features/preview/components/docxTabsDialog"
 import { DocxRulers } from "@/features/preview/components/docxRuler"
 import { DocxLanguageDialog } from "@/features/preview/components/docxLanguageDialog"
+import { DocxFontDialog } from "@/features/preview/components/docxFontDialog"
 import { DocxHeaderChip } from "@/features/preview/components/docxHeaderChip"
 import { DocxLayoutBusy } from "@/features/preview/components/docxLayoutBusy"
 import { DocxPageSetupDialog } from "@/features/preview/components/docxPageSetupDialog"
@@ -137,6 +138,7 @@ import { DocxTableConvertDialog, DocxTableFormulaDialog, DocxTableSortDialog } f
 import { DocxTablePropertiesDialog, DocxTableSplitDialog, type DocxTableBorderTools } from "@/features/preview/components/docxTableMenu"
 import { useDocxImageInsert } from "@/features/preview/components/docxImageInsert"
 import { useReflowMode } from "@/features/preview/components/docxReflow.logic"
+import { reviewView } from "@/features/preview/components/docxReview.logic"
 import { setDocxFormattingMarks, useDocxFormattingMarks } from "@/features/preview/lib/docxFormattingMarks"
 import { DocxWriteProtectionBar } from "@/features/preview/components/docxWriteProtection"
 import type { DocxProtectionControls } from "@/features/preview/components/docxRestrictEditing"
@@ -153,6 +155,7 @@ import {
 } from "@/features/preview/components/docxNavigation.logic"
 import { DocxWordCountDialog } from "@/features/preview/components/docxWordCount"
 import { createDocxWordCountStore, editorCountSource, type DocxWordCountStore } from "@/features/preview/components/docxWordCount.logic"
+import { browserSpeechEngine, createDocxReadAloud, readAloudParagraphs } from "@/features/preview/components/docxReadAloud.logic"
 import { DocxReflowSurface } from "@/features/preview/components/docxReflowSurface"
 import { DocxDrawingPress, DocxObjectHandles } from "@/features/preview/components/docxObjectHandles"
 import { DocxReviewLayer, DocxReviewPageOverlay } from "@/features/preview/components/docxReviewLayer"
@@ -690,6 +693,14 @@ export function DocxEditView({
 	const [stylesOpen, setStylesOpen] = useState(false)
 	const styleEntries = useDocxStyleList(editor)
 	const [words, setWords] = useState<{ editor: PagedEditor; store: DocxWordCountStore } | null>(null)
+	// Review > Read Aloud by the browser's speech engine (undefined where it has none); stopped when the editor closes.
+	const [readAloud] = useState(() => {
+		const engine = browserSpeechEngine()
+
+		return engine === undefined ? undefined : createDocxReadAloud(engine)
+	})
+
+	useEffect(() => () => readAloud?.stop(), [readAloud])
 	// Word's Mini toolbar, shown after a selection made with the mouse or with a context menu opened by it (nothing is
 	// mounted otherwise); `key` makes each showing a new one. The row it is placed in, its element, the context menu's.
 	const [mini, setMini] = useState<(DocxMiniToolbarRequest & { key: number }) | null>(null)
@@ -743,6 +754,12 @@ export function DocxEditView({
 	const wordStore = words !== null && words.editor === editor ? words.store : undefined
 	const openWordCount = (): void => {
 		setWordCountOpen(true)
+	}
+	const toggleReadAloud = (): void => {
+		if (readAloud === undefined || editor === undefined) return
+
+		if (readAloud.get()) readAloud.stop()
+		else readAloud.start(readAloudParagraphs(editor))
 	}
 	const setNavigationOpen = (open: boolean): void => {
 		setNavigation(previous => (open ? openedNavigation(previous, false) : { ...previous, open: false }))
@@ -2105,6 +2122,7 @@ export function DocxEditView({
 				onFindClosed={focusEditor}
 				markup={reviewing ? shownMode : null}
 				onMarkupChange={changeMarkup}
+				review={editor === undefined ? undefined : reviewView(editor)}
 				protection={protectionControls}
 				zoom={zoom}
 				zoomFit={zoomMode === "fit"}
@@ -2143,6 +2161,7 @@ export function DocxEditView({
 							}
 				}
 				words={wordStore === undefined ? undefined : { store: wordStore, onOpen: openWordCount }}
+				readAloud={readAloud === undefined ? undefined : { store: readAloud, onToggle: toggleReadAloud }}
 				{...inputChannel}
 			/>
 			{writeProtection === undefined ? null : (
@@ -2745,6 +2764,13 @@ export function DocxEditView({
 			/>
 			<DocxLanguageDialog
 				values={toolbarSnapshot?.values}
+				execute={execute}
+				{...inputChannel}
+			/>
+			<DocxFontDialog
+				values={toolbarSnapshot?.values}
+				strike={toolbarSnapshot?.formats.strike}
+				theme={current?.theme ?? []}
 				execute={execute}
 				{...inputChannel}
 			/>

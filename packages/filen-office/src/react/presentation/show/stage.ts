@@ -6,6 +6,7 @@ import type { PresentationSessionApi, ShowLayer } from "../../../dom/presentatio
 import { EMPTY_DRAWING, layerCss, type LayerCss, type LayerNode } from "./layers"
 import type { PaintedSlide, SlidePainter } from "../SlideView"
 import { linkBoxes, matrixCss } from "./links"
+import { textClipPath } from "../paint/slide"
 
 // One slide on the stage as DOM: a box at slide px (the stage scales it) holding the worker's layer bitmaps, each on a
 // canvas at its bounds, nested in layer elements at the slide's origin (transform-origin 0 0) that carry the sampled
@@ -435,6 +436,9 @@ export function buildStageSlide(
 
 					frame.className = "fo-show-links"
 					frame.style.cssText = `${LAYER_STYLE};transform:${matrixCss(layer.textMatrix ?? layer.matrix)}`
+
+					// A link of text the layer's text clip hides takes no click.
+					if (layer.textClip !== undefined) frame.style.clipPath = textClipPath(layer.textClip)
 
 					for (const box of links) {
 						const target = text.links[box.link]

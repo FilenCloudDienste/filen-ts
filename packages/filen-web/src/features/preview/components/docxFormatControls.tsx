@@ -15,6 +15,7 @@ import {
 } from "lucide-react"
 import {
 	DOCX_FONT_SIZES,
+	type DocxCaseMode,
 	type DocxEditorCommand,
 	type DocxEditorCommandType,
 	type DocxFontChoice,
@@ -558,6 +559,15 @@ export function SizePicker({
 	)
 }
 
+// Change Case's choices, in the order of Word's Aa menu.
+const CASE_MODES: readonly { mode: DocxCaseMode; label: PreviewKey }[] = [
+	{ mode: "sentence", label: "previewDocxCaseSentence" },
+	{ mode: "lower", label: "previewDocxCaseLower" },
+	{ mode: "upper", label: "previewDocxCaseUpper" },
+	{ mode: "title", label: "previewDocxCaseTitle" },
+	{ mode: "toggle", label: "previewDocxCaseToggle" }
+]
+
 export function DocxFormatControls(props: DocxFormatControlsProps) {
 	const { t } = useTranslation("preview")
 	const { snapshot, readOnly, commands } = props
@@ -575,7 +585,8 @@ export function DocxFormatControls(props: DocxFormatControlsProps) {
 	const toggles: readonly { type: DocxEditorCommandType; on: boolean }[] = [
 		{ type: "format.doubleStrike", on: values?.doubleStrike === "on" },
 		{ type: "format.smallCaps", on: values?.smallCaps === "on" },
-		{ type: "format.allCaps", on: values?.allCaps === "on" }
+		{ type: "format.allCaps", on: values?.allCaps === "on" },
+		{ type: "format.hidden", on: values?.hidden === "on" }
 	]
 	const scripts: readonly { type: DocxEditorCommandType; on: boolean; icon: ReactNode }[] = [
 		{ type: "format.subscript", on: values?.vertAlign === "subscript", icon: <SubscriptIcon /> },
@@ -596,7 +607,11 @@ export function DocxFormatControls(props: DocxFormatControlsProps) {
 		execute(command)
 	}
 	const hasMenu =
-		toggles.some(toggle => has(toggle.type) !== undefined) || has("font.spacing") !== undefined || has("format.clearAll") !== undefined
+		toggles.some(toggle => has(toggle.type) !== undefined) ||
+		has("font.spacing") !== undefined ||
+		has("format.changeCase") !== undefined ||
+		has("font.set") !== undefined ||
+		has("format.clearAll") !== undefined
 
 	if (props.part === "style") {
 		return (
@@ -770,6 +785,35 @@ export function DocxFormatControls(props: DocxFormatControlsProps) {
 									</DropdownMenuRadioGroup>
 								</DropdownMenuSubContent>
 							</DropdownMenuSub>
+						)}
+						{has("format.changeCase") === undefined ? null : (
+							<DropdownMenuSub>
+								<DropdownMenuSubTrigger disabled={off("format.changeCase")}>
+									{t("previewDocxChangeCase")}
+								</DropdownMenuSubTrigger>
+								<DropdownMenuSubContent>
+									{CASE_MODES.map(mode => (
+										<DropdownMenuItem
+											key={mode.mode}
+											onClick={() => {
+												execute({ type: "format.changeCase", mode: mode.mode })
+											}}
+										>
+											{t(mode.label)}
+										</DropdownMenuItem>
+									))}
+								</DropdownMenuSubContent>
+							</DropdownMenuSub>
+						)}
+						{has("font.set") === undefined ? null : (
+							<DropdownMenuItem
+								disabled={off("font.set")}
+								onClick={() => {
+									props.requestInput("font.set")
+								}}
+							>
+								{t("previewDocxFontDialogAction")}
+							</DropdownMenuItem>
 						)}
 						{has("format.clearAll") === undefined ? null : (
 							<>

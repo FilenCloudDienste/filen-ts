@@ -13,7 +13,7 @@ export const previewPdfRedaction = {
 	/** Redact mode button opening the Find & redact panel */
 	previewPdfRedactFind: "Find & redact",
 
-	/** Label of the input adding a word or phrase to search for (matched literally, never as a pattern) */
+	/** Label of the input adding a word or phrase to search for (matched literally; patterns have their own input) */
 	previewPdfFindRedactTermLabel: "Words or phrases",
 	/** Placeholder of that input */
 	previewPdfFindRedactTermPlaceholder: "Add a word or phrase",
@@ -21,6 +21,15 @@ export const previewPdfRedaction = {
 	previewPdfFindRedactAddTerm: "Add",
 	/** Accessible label of the button removing a word or phrase from the search. {{term}} is the word or phrase */
 	previewPdfFindRedactRemoveTerm: "Remove “{{term}}”",
+	/** Label of the input adding a custom pattern to search for, such as the shape of an account number */
+	previewPdfFindRedactPatternLabel: "Patterns",
+	/** Placeholder of that input; keep the example pattern as it is */
+	previewPdfFindRedactPatternPlaceholder: "Add a pattern, such as ###-####",
+	/** How a pattern is written, shown under its input; keep the symbols #, @, ?, \ and the example \@ as they are */
+	previewPdfFindRedactPatternHint:
+		"# matches any digit, @ any letter, ? any letter or digit, and a space any run of spaces. Put \\ before a symbol to match it as typed, such as \\@.",
+	/** Accessible label of the button removing a pattern from the search. {{pattern}} is the pattern */
+	previewPdfFindRedactRemovePattern: "Remove pattern “{{pattern}}”",
 	/** Find & redact option: upper and lower case must match */
 	previewPdfFindRedactMatchCase: "Match case",
 	/** Find & redact option: only whole words match, not parts of longer words */
@@ -31,6 +40,14 @@ export const previewPdfRedaction = {
 	previewPdfFindRedactEmails: "Email addresses",
 	/** Ready-made search: phone numbers */
 	previewPdfFindRedactPhones: "Phone numbers",
+	/** Ready-made search: payment card numbers (only numbers whose check digit is valid) */
+	previewPdfFindRedactCards: "Credit card numbers",
+	/** Ready-made search: international bank account numbers (only ones whose check digits are valid) */
+	previewPdfFindRedactIbans: "IBANs",
+	/** Ready-made search: United States Social Security numbers written as 123-45-6789 */
+	previewPdfFindRedactSsns: "US Social Security numbers",
+	/** Ready-made search: dates written in digits (2026-11-14, 14/11/2026) or with an English month name */
+	previewPdfFindRedactDates: "Dates",
 	/** Button running the search */
 	previewPdfFindRedactSearch: "Search",
 	/** Shown while the document is searched */

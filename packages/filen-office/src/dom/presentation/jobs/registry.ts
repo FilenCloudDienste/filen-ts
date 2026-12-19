@@ -3,18 +3,21 @@ import type { Refused, SlideRef } from "../../../core/presentation/model"
 import type { CallSignal } from "../engine"
 import type { ConversionReport, PortLike, PresentationSessionApi } from "../protocol"
 import type { PdfProtection, PdfSecurityKey } from "../../../core/pdfwrite/crypto"
-import type { JobDeckInfo, NotesPageExport, SlideExport } from "../../../core/presentation/pages"
+import type { HandoutMasterExport, JobDeckInfo, NotesPageExport, SlideExport } from "../../../core/presentation/pages"
 import type { DocxFontFace } from "../../docx/protocol"
 import type { DocxPdfExportReport } from "../../docx/pdfClient"
 import { convertJob } from "./convert"
 import { pdfJob } from "./pdf"
 import { rasterJob } from "./raster"
+import { handoutsJob } from "./handouts"
+import { videoJob } from "./video"
+import type { SlideShowTiming } from "../../../core/presentation/showVideo"
 
 // The jobs a presentation jobs worker runs (one per export, terminated afterwards), each in its own file with one
 // owner. A job reads the open session, unsaved edits included, through a port to the presentation worker
 // (jobsPort), slide by slide, and streams its output; it never receives the deck's password.
 
-export type JobKind = "pdf" | "raster" | "convert"
+export type JobKind = "pdf" | "raster" | "convert" | "video" | "handouts"
 
 export interface PdfJobRequest {
 	readonly layout: "slides" | "notes" | "handouts"
@@ -48,20 +51,39 @@ export interface ConvertJobRequest {
 	readonly target: "pptx" | "odp"
 }
 
+// The slides played as a video (MP4) or an animated GIF, each entering with its transition and staying for its own
+// advance time, else `defaultSlideMs`; hidden slides left out.
+export interface VideoJobRequest {
+	readonly format: "mp4" | "gif"
+	// The frame height (px); the width follows the deck's proportions.
+	readonly heightPx: number
+	readonly defaultSlideMs: number
+}
+
+// Handouts as a word processor document (RTF): a row per slide, its picture with its speaker notes beside it.
+export interface HandoutsJobRequest {
+	readonly includeHidden: boolean
+}
+
 export interface JobRequests {
 	readonly pdf: PdfJobRequest
 	readonly raster: RasterJobRequest
 	readonly convert: ConvertJobRequest
+	readonly video: VideoJobRequest
+	readonly handouts: HandoutsJobRequest
 }
 
 export interface JobSessionExports {
 	deckInfo?(): Promise<JobDeckInfo>
 	exportSlides?(refs: readonly SlideRef[]): Promise<readonly SlideExport[]>
 	notesPage?(slide: SlideRef): Promise<NotesPageExport>
+	handoutMaster?(pageNumber: number): Promise<HandoutMasterExport | null>
 	image?(part: string): ReturnType<PresentationSessionApi["image"]>
 	faces?(): Promise<readonly DocxFontFace[]>
 	// The key of `protection`, else of the deck's own password (undefined without one).
 	pdfSecurity?(protection?: PdfProtection): Promise<PdfSecurityKey | undefined>
+	// What a slide plays in an exported show.
+	slideTiming?(slide: SlideRef): Promise<SlideShowTiming>
 }
 
 // The session as a job reads it.
@@ -89,7 +111,13 @@ export interface JobDefinition<K extends JobKind> {
 	run(request: JobRequests[K], context: JobContext): Promise<JobOutcome>
 }
 
-export const PRESENTATION_JOBS: { readonly [K in JobKind]: JobDefinition<K> } = { pdf: pdfJob, raster: rasterJob, convert: convertJob }
+export const PRESENTATION_JOBS: { readonly [K in JobKind]: JobDefinition<K> } = {
+	pdf: pdfJob,
+	raster: rasterJob,
+	convert: convertJob,
+	video: videoJob,
+	handouts: handoutsJob
+}
 
 export function runPresentationJob<K extends JobKind>(kind: K, request: JobRequests[K], context: JobContext): Promise<JobOutcome> {
 	const job: JobDefinition<K> = PRESENTATION_JOBS[kind]

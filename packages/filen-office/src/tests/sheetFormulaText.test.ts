@@ -112,6 +112,24 @@ describe("FORMULATEXT", () => {
 		session.close()
 	})
 
+	it("follows IF, CHOOSE and XLOOKUP to the reference they give", async () => {
+		const { session, sheet } = await open(
+			"<sheetData>" +
+				'<row r="1"><c r="A1"><v>1</v></c>' +
+				formula("B1", "A1+1", "<v>2</v>") +
+				formula("C1", "_xlfn.FORMULATEXT(IF(TRUE,B1,A1))") +
+				formula("D1", "_xlfn.FORMULATEXT(CHOOSE(2,A1,B2))") +
+				formula("E1", "_xlfn.FORMULATEXT(_xlfn.XLOOKUP(2,A1:A2,B1:B2))") +
+				"</row>" +
+				'<row r="2"><c r="A2"><v>2</v></c>' +
+				formula("B2", "A2*3", "<v>6</v>") +
+				"</row></sheetData>"
+		)
+
+		expect(await texts(session, sheet, ["C1", "D1", "E1"])).toEqual(["=A1+1", "=A2*3", "=A2*3"])
+		session.close()
+	})
+
 	it("calculates again when the formula it reads changes, its value the same", async () => {
 		const { session, sheet } = await open(
 			"<sheetData>" +

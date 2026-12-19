@@ -75,8 +75,26 @@ export interface DocxValuesSnapshot {
 	readonly doubleStrike: DocxFormatValue | null
 	readonly smallCaps: DocxFormatValue | null
 	readonly allCaps: DocxFormatValue | null
+	// Hidden text (w:vanish).
+	readonly hidden: DocxFormatValue | null
+	readonly outline: DocxFormatValue | null
+	readonly shadow: DocxFormatValue | null
+	readonly emboss: DocxFormatValue | null
+	// Engraved (w:imprint).
+	readonly imprint: DocxFormatValue | null
+	// The underline style (ST_Underline, "none" for none) and its colour, keyed as `color` is.
+	readonly underline: string | "mixed" | null
+	readonly underlineColor: string | "mixed" | null
+	// The underline colour shown, "auto" or "RRGGBB".
+	readonly underlineColorRgb: string | "mixed" | null
 	// Character spacing, twips.
 	readonly charSpacing: number | "mixed" | null
+	// Horizontal scale, percent.
+	readonly scale: number | "mixed" | null
+	// The size kerning starts at, half-points (0: off).
+	readonly kerning: number | "mixed" | null
+	// Baseline raised (positive) or lowered, half-points.
+	readonly position: number | "mixed" | null
 	readonly lineSpacing: DocxLineSpacingValue | "mixed" | null
 	readonly spacing: DocxParagraphSpacingValue | "mixed" | null
 	readonly indent: DocxIndentValue | "mixed" | null
@@ -104,7 +122,18 @@ export const NO_VALUES: DocxValuesSnapshot = Object.freeze({
 	doubleStrike: null,
 	smallCaps: null,
 	allCaps: null,
+	hidden: null,
+	outline: null,
+	shadow: null,
+	emboss: null,
+	imprint: null,
+	underline: null,
+	underlineColor: null,
+	underlineColorRgb: null,
 	charSpacing: null,
+	scale: null,
+	kerning: null,
+	position: null,
 	lineSpacing: null,
 	spacing: null,
 	indent: null,
@@ -504,7 +533,18 @@ function computeValues(state: ProviderState, editor: EditorState): DocxValuesSna
 		doubleStrike: hasRuns ? share(runs, chars, values => values.doubleStrike) : null,
 		smallCaps: hasRuns ? share(runs, chars, values => values.smallCaps) : null,
 		allCaps: hasRuns ? share(runs, chars, values => values.caps) : null,
+		hidden: hasRuns ? share(runs, chars, values => values.vanish) : null,
+		outline: hasRuns ? share(runs, chars, values => values.outline) : null,
+		shadow: hasRuns ? share(runs, chars, values => values.shadow) : null,
+		emboss: hasRuns ? share(runs, chars, values => values.emboss) : null,
+		imprint: hasRuns ? share(runs, chars, values => values.imprint) : null,
+		underline: single(runs, values => values.underline),
+		underlineColor: single(runs, values => values.underlineColor),
+		underlineColorRgb: single(runs, values => values.underlineColorRgb),
 		charSpacing: single(runs, values => values.spacing),
+		scale: single(runs, values => values.scale),
+		kerning: single(runs, values => values.kern),
+		position: single(runs, values => values.position),
 		lineSpacing: single(paras, values => values.lineSpacing),
 		spacing: single(paras, values => values.spacing),
 		indent: single(paras, values => values.indent),

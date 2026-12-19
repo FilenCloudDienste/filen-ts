@@ -70,6 +70,10 @@ export interface SheetReadContext<D> {
 	// calculates), what the build shows going out as a change; resolves once that is done (built, or nothing to build).
 	// Absent where the session builds none.
 	readonly engine?: () => Promise<void>
+	// For long work that may end early, its caller asking again: the slices it yields at (the host's, or a worker
+	// host's macrotask turns, between which requests arrive) and whether another call now waits behind it in the
+	// session's queue. Absent outside the queue or where the host gives no turns.
+	readonly yielding?: { readonly slicing: Slicing; readonly waiting: () => boolean }
 }
 
 export interface SheetCommandContext<D> extends SheetReadContext<D> {

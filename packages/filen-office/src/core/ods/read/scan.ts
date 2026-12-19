@@ -68,6 +68,7 @@ const ELEMENT_NAMES = [
 	["text", "note"],
 	["text", "ruby-text"],
 	["calcext", "conditional-formats"],
+	["calcext", "sparkline-groups"],
 	["loext", "table-protection"],
 	["table", "table-protection"],
 	["draw", "frame"],

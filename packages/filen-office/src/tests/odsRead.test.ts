@@ -227,7 +227,7 @@ describe("the ODS reader", () => {
 							'table:formula="of:=COM.MICROSOFT.IFS([.A1]=1;&quot;x&quot;)" office:value-type="string" office:string-value="x"',
 							"x"
 						) +
-						CELL('table:formula="of:=ORG.OPENOFFICE.STYLE(&quot;a&quot;)" office:value-type="float" office:value="0"', "0") +
+						CELL('table:formula="of:=1+ORG.OPENOFFICE.CURRENT()" office:value-type="float" office:value="2"', "2") +
 						CELL(
 							'table:formula="of:=TRANSPOSE({1;2|3;4})" table:number-matrix-columns-spanned="2" table:number-matrix-rows-spanned="2" office:value-type="float" office:value="1"',
 							"1"
@@ -241,8 +241,8 @@ describe("the ODS reader", () => {
 		expect(cell(sheet, 0, 1)).toEqual({ kind: CellKind.NUMBER, value: 12, formula: "SUM(A1,'Two 2'!A1:B2)*2" })
 		expect(cell(sheet, 0, 2)?.formula).toBe('_xlfn.IFS(A1=1,"x")')
 		// No Excel equivalent: the cached result stays, the reason is named.
-		expect(cell(sheet, 0, 3)).toEqual({ kind: CellKind.NUMBER, value: 0, formula: "" })
-		expect(result.issues).toContainEqual({ kind: "formula", sheet: "One", detail: "function ORG.OPENOFFICE.STYLE", count: 1 })
+		expect(cell(sheet, 0, 3)).toEqual({ kind: CellKind.NUMBER, value: 2, formula: "" })
+		expect(result.issues).toContainEqual({ kind: "formula", sheet: "One", detail: "function ORG.OPENOFFICE.CURRENT", count: 1 })
 
 		const matrix = store.formula(store.locate(0, 4))
 
@@ -529,6 +529,29 @@ describe("the ODS reader", () => {
 		expect(result.workbook.activeTab).toBe(1)
 		expect(view.frozen).toEqual({ rows: 3, cols: 1, topLeftRow: 3, topLeftCol: 1 })
 		expect([view.activeRow, view.activeCol, view.zoom, view.gridLines]).toEqual([5, 2, 150, false])
+	})
+
+	it("takes a split window (mode 1, positions in pixels) from settings.xml", async () => {
+		const item = (name: string, type: string, value: string): string =>
+			`<config:config-item config:name="${name}" config:type="${type}">${value}</config:config-item>`
+		const settings =
+			'<config:config-item-set config:name="ooo:view-settings"><config:config-item-map-indexed config:name="Views"><config:config-item-map-entry>' +
+			'<config:config-item-map-named config:name="Tables"><config:config-item-map-entry config:name="S">' +
+			item("HorizontalSplitMode", "short", "1") +
+			item("VerticalSplitMode", "short", "1") +
+			item("HorizontalSplitPosition", "int", "200") +
+			item("VerticalSplitPosition", "int", "100") +
+			item("PositionLeft", "int", "0") +
+			item("PositionRight", "int", "5") +
+			item("PositionTop", "int", "2") +
+			item("PositionBottom", "int", "19") +
+			"</config:config-item-map-entry></config:config-item-map-named></config:config-item-map-entry></config:config-item-map-indexed></config:config-item-set>"
+		const result = await openOdsFixture({ settings, body: table("S", "<table:table-row><table:table-cell/></table:table-row>") })
+		const view = model(result).view
+
+		expect(view.frozen).toBeNull()
+		expect(view.split).toEqual({ x: 200, y: 100, topLeftRow: 19, topLeftCol: 5 })
+		expect([view.topRow, view.leftCol]).toEqual([2, 0])
 	})
 })
 

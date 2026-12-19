@@ -166,7 +166,7 @@ describe("ppt embedded objects", () => {
 		const parts = new Map<string, Uint8Array | { size: number; read(): Promise<Uint8Array> }>()
 		const defaults = new Map<string, string>()
 
-		ole.finish(parts, defaults)
+		ole.finish(parts, defaults, new Map())
 
 		for (const name of ["ppt/embeddings/oleObject1.bin", "ppt/embeddings/oleObject2.bin"]) {
 			const part = parts.get(name)
@@ -194,7 +194,7 @@ describe("ppt embedded objects", () => {
 
 		const parts = new Map<string, Uint8Array | { size: number; read(): Promise<Uint8Array> }>()
 
-		ole.finish(parts, new Map())
+		ole.finish(parts, new Map(), new Map())
 		expect(targets).toEqual(["oleObject ../embeddings/oleObject1.bin", "oleObject ../embeddings/oleObject1.bin"])
 		expect([...parts.keys()]).toEqual(["ppt/embeddings/oleObject1.bin"])
 	})
@@ -218,7 +218,7 @@ describe("ppt embedded objects", () => {
 
 		const parts = new Map<string, Uint8Array | { size: number; read(): Promise<Uint8Array> }>()
 
-		ole.finish(parts, new Map())
+		ole.finish(parts, new Map(), new Map())
 
 		const part = parts.get("ppt/embeddings/oleObject1.bin")
 		const bytes = part === undefined || part instanceof Uint8Array ? undefined : await part.read()
@@ -226,6 +226,33 @@ describe("ppt embedded objects", () => {
 		expect(bytes?.length).toBe(storage.length)
 		expect(bytes?.subarray(-100).every(byte => byte === 0)).toBe(true)
 		expect(report.losses()).toEqual([{ kind: "oleObject", count: 2, slides: [2, 5] }])
+	})
+
+	it("keeps a VBA project's storage as ppt/vbaProject.bin, and none whose compressed storage is damaged", async () => {
+		const parts = new Map<string, Uint8Array | { size: number; read(): Promise<Uint8Array> }>()
+		const overrides = new Map<string, string>()
+		const report = new PptReport()
+		const kept = new PptOle(fileOf(stream, offsets), documentOf(list), report)
+
+		expect(kept.keepVbaProject(11)).toBe(true)
+		kept.finish(parts, new Map(), overrides)
+
+		const part = parts.get("ppt/vbaProject.bin")
+
+		expect(part === undefined || part instanceof Uint8Array ? undefined : await part.read()).toEqual(storage)
+		expect(overrides.get("/ppt/vbaProject.bin")).toBe("application/vnd.ms-office.vbaProject")
+		expect(report.losses()).toEqual([])
+
+		const damagedProject = new PptOle(fileOf(stream, offsets), documentOf(list), new PptReport())
+		const written = new Map<string, Uint8Array | { size: number; read(): Promise<Uint8Array> }>()
+		const damagedOverrides = new Map<string, string>()
+
+		expect(damagedProject.keepVbaProject(99)).toBe(false)
+		expect(damagedProject.keepVbaProject(12)).toBe(false)
+		damagedProject.finish(written, new Map(), damagedOverrides)
+
+		expect(written.has("ppt/vbaProject.bin")).toBe(false)
+		expect(damagedOverrides.size).toBe(0)
 	})
 
 	it("places the frame as the shape is placed, with its placeholder", () => {

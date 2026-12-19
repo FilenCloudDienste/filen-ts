@@ -42,7 +42,17 @@ export type Touch =
 	| { readonly kind: "slide"; readonly slide: SlideRef; readonly dirt: Dirt }
 	| {
 			readonly kind: "presentation"
-			readonly what: "slideList" | "sections" | "customShows" | "size" | "defaults" | "show" | "authors" | "layoutList" | "themes"
+			readonly what:
+				| "slideList"
+				| "sections"
+				| "customShows"
+				| "size"
+				| "defaults"
+				| "show"
+				| "authors"
+				| "layoutList"
+				| "themes"
+				| "viewAids"
 	  }
 	| { readonly kind: "part"; readonly part: string; readonly change: "added" | "removed" | "changed" }
 

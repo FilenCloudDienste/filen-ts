@@ -14,7 +14,8 @@ export interface OdsTableView {
 	// Split modes: 0 none, 1 split, 2 frozen (LibreOffice's ScSplitMode).
 	readonly horizontalSplitMode: number
 	readonly verticalSplitMode: number
-	// For a frozen split, the first column and row past the frozen ones.
+	// For a frozen split, the first column and row past the frozen ones; for a split window, where it divides, in
+	// pixels from the cells' top left.
 	readonly horizontalSplitPosition: number
 	readonly verticalSplitPosition: number
 	readonly positionLeft: number

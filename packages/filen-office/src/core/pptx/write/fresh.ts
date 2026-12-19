@@ -17,14 +17,23 @@ import { DEFAULT_PRESENTATION_BUDGETS } from "../../presentation/budget"
 import { customTheme } from "../../presentation/edit/themeScheme"
 import { DEFAULT_THEME_COLORS, THEME_SCHEME_SLOTS } from "../../presentation/edit/ops"
 import { MIN_MASTER_LAYOUT_ID, MIN_SLIDE_ID } from "../../presentation/ids"
-import { PresentationError, refused, slideRef, type Deck, type Refused, type SlideNode, type SlideRef } from "../../presentation/model"
+import {
+	PresentationError,
+	refused,
+	slideRef,
+	slideViewAids,
+	type Deck,
+	type Refused,
+	type SlideNode,
+	type SlideRef
+} from "../../presentation/model"
 import { NodeKind, XmlEditor, decodeUtf8, encodeUtf8, escapeAttribute, escapeText, parseXml, type XmlDocument } from "../../xml/index"
 import { SECTIONS_EXT } from "../read/sections"
 import { G, groupOf, partReader, type PartReader } from "../read/xml"
 import { IMAGE_RELATIONSHIP, PREFIXES, URIS, attr, type EmitContext, type SourceCopier } from "./emit/shape"
 import { emitFamilyOf, emitPptx } from "./emit"
 import { slideRoot } from "./emit/slide"
-import { freshViewPr, spliceShowPr } from "./emit/presentation"
+import { freshViewPr, spliceShowPr, spliceViewPr } from "./emit/presentation"
 import { listStyleXml } from "./emit/text"
 import { XLSX_CONTENT_TYPE } from "../../xlsx/charts/rows"
 import { PART_CONTENT_TYPES, PackageWriter, RELATIONSHIPS, XML_DECLARATION, modelName, zipName } from "./parts"
@@ -1215,6 +1224,12 @@ class Fresh {
 			(await this.sourceViewPr()) ?? encodeUtf8(`${XML_DECLARATION}<p:viewPr${ROOT_NAMESPACES}/>`)
 		)
 		presentationRels.add(`${RELATIONSHIPS}viewProps`, "ppt/viewProps.xml", false)
+		// The grid and guides as the deck has them, not the source.
+		writer.patchAfter("ppt/viewProps.xml", (document, editor) => {
+			const failed = spliceViewPr(document, editor, slideViewAids(this.deck))
+
+			if (failed !== undefined) throw new PresentationError(failed.reason, failed.detail)
+		})
 
 		const presentation = await this.presentationXml(masterIds, notesMasterId, handoutId, slideIds, presentationRels)
 		const sourceMain = await this.mainOfSource()

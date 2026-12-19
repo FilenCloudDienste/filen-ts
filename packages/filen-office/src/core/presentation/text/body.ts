@@ -40,6 +40,7 @@ import { resolveTextEffects, resolveTextFill, resolveTextLine } from "./color"
 import { fieldText, type FieldContext } from "./fields"
 import { mathBox } from "../../docx/layout/math"
 import { isDisplayOmml, ommlMathTree } from "../math"
+import { ellipsized, linesShown } from "./ellipsis"
 import { assemblePage, MATH_OBJECT, PICTURE_BULLET_OBJECT, type PageObjects } from "./page"
 import type { ResolvedBody, ResolvedParagraph, TextFonts } from "./resolve"
 import { lineSpacing, paragraphSpace, PT_PX } from "./spacing"
@@ -67,6 +68,9 @@ export interface LayoutOptions {
 	// An autofit "normal" body's scale is found as it is laid out: the largest its text fits the box at (ODF
 	// style:shrink-to-fit names none, LibreOffice finds it so), not the fontScale it carries.
 	readonly shrinkOnLayout?: boolean
+	// false: a vertOverflow ellipsis body lays every line out uncut (the editor's caret moves through every line; a
+	// WordArt warp fits every line to the shape).
+	readonly ellipsis?: false
 }
 
 // Text runs one body may hold: larger bodies are refused before any layout.
@@ -1025,17 +1029,36 @@ function layoutAt(
 
 	const height = bottom
 	const overflow = height > frameHeight + 0.5 || column >= columns
+	// vertOverflow ellipsis: the lines that fit are shown and anchored, the last ending in an ellipsis (stacked text
+	// runs its lines across the box: it is clipped instead).
+	const shown =
+		bodyPr.verticalOverflow === "ellipsis" && !stacked && options.ellipsis !== false ? linesShown(out, frameHeight) : out.lineCount
+	const shownHeight = shown < out.lineCount ? out.lineTop(shown - 1) + out.lineHeight(shown - 1) : height
 
 	if (!wrap && !stacked) alignUnwrapped(out, resolved, frameWidth)
 
-	anchor(out, bodyPr.anchor, bodyPr.anchorCenter, frameWidth, frameHeight, columns > 1 ? frameHeight : height)
+	const dx = anchor(out, bodyPr.anchor, bodyPr.anchorCenter, frameWidth, frameHeight, columns > 1 ? frameHeight : shownHeight, shown)
 
 	if (vertical === "mongolianVert") mirrorLines(out, frameHeight)
 
 	const laid = sideways ? splitUpright(out, texts, session) : out
+	const drawn =
+		shown < laid.lineCount
+			? ellipsized(laid, shown, texts, session.styles, line => {
+					const pPr = resolved.paragraphs[laid.lineInts[line * LINE_INTS + LineInt.SOURCE] ?? 0]?.pPr
+					const end = wrap ? Math.max(0, (pPr?.marR ?? 0) / EMU_PX) : 0
+					const x = laid.lineFloats[line * LINE_FLOATS + LineFloat.X] ?? 0
+					const at = columns > 1 ? Math.max(0, Math.min(columns - 1, Math.floor((x - dx) / (columnWidth + gap)))) : 0
+					const left = dx + at * (columnWidth + gap)
+
+					return pPr?.rtl === true ? { left: left + end, right: left + columnWidth } : { left, right: left + columnWidth - end }
+				})
+			: undefined
 	const assembled = stacked
 		? stackUpright(out, texts, session, frameWidth, frameHeight, vertical === "wordArtVert", layout => equationObjects(layout, session))
-		: assemblePage(laid, texts, session, frameWidth, frameHeight, pageObjects(laid, session))
+		: drawn === undefined
+			? assemblePage(laid, texts, session, frameWidth, frameHeight, pageObjects(laid, session))
+			: assemblePage(drawn.layout, drawn.texts, session, frameWidth, frameHeight, pageObjects(drawn.layout, session))
 	const page = prefixes.some(length => length > 0) ? { ...assembled, markers: prefixes.slice() } : assembled
 
 	runStarts[resolved.paragraphs.length] = runEnds.length
@@ -1319,17 +1342,27 @@ function shiftLine(out: TextLayout, line: number, dx: number): void {
 
 // a:bodyPr@anchor (t, ctr, b; just and dist as t, as PowerPoint draws horizontal text) and anchorCtr (the text
 // block centred horizontally as a whole).
-function anchor(out: TextLayout, kind: string, center: boolean, frameWidth: number, frameHeight: number, height: number): void {
+// Anchors the lines in the box, the first `shown` of them centred across it with anchorCtr; returns how far that moved
+// them along the line.
+function anchor(
+	out: TextLayout,
+	kind: string,
+	center: boolean,
+	frameWidth: number,
+	frameHeight: number,
+	height: number,
+	shown: number = out.lineCount
+): number {
 	const dy = kind === "ctr" ? (frameHeight - height) / 2 : kind === "b" ? frameHeight - height : 0
 
 	if (dy !== 0 && out.lineCount > 0) out.offset(0, dy)
 
-	if (!center || out.lineCount === 0) return
+	if (!center || shown === 0) return 0
 
 	let left = Infinity
 	let right = -Infinity
 
-	for (let line = 0; line < out.lineCount; line++) {
+	for (let line = 0; line < shown; line++) {
 		const x = out.lineFloats[line * LINE_FLOATS + LineFloat.X] ?? 0
 
 		left = Math.min(left, x)
@@ -1339,4 +1372,6 @@ function anchor(out: TextLayout, kind: string, center: boolean, frameWidth: numb
 	const dx = (frameWidth - (right - left)) / 2 - left
 
 	if (dx !== 0) for (let line = 0; line < out.lineCount; line++) shiftLine(out, line, dx)
+
+	return dx
 }

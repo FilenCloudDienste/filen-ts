@@ -5,6 +5,7 @@ import type {
 	DocxEncryptionRefusal,
 	DocxLegacyRefusal,
 	DocxErrorReason,
+	DocxMarkupFilter,
 	DocxMarkupInfo,
 	DocxMarkupMode,
 	DocxOpenInfo,
@@ -14,6 +15,7 @@ import type {
 	DocxViewerState
 } from "@filen/office/dom/docx"
 import type { BalloonLayout, DocxDocument } from "@filen/office/react/docx"
+import { markupFilterAll, markupShowsComment, markupShowsRevision, sameMarkupLayout } from "@filen/office/dom/docx"
 import { isCompoundFile } from "@filen/office/core/cfb"
 import type { DocxFindSyntax } from "@filen/office/core/docx/edit"
 import type { DriveItem } from "@/features/drive/lib/item"
@@ -111,8 +113,8 @@ export function legacyNeedsPassword(refusal: DocxLegacyRefusal): boolean {
 	return refusal.reason === "encrypted" && refusal.encryption !== undefined && refusal.encryption !== "unknown"
 }
 
-// Why a Word 97–2003 document is not shown: Word 6/95 files are refused, and encrypted ones the worker cannot decrypt;
-// anything else is not a Word document or could not be read.
+// Why a Word binary document is not shown: Word 2 and earlier files are refused, and encrypted ones the worker cannot
+// decrypt; anything else is not a Word document or could not be read.
 export function legacyRefusalKey(refusal: DocxLegacyRefusal): DocxErrorKey {
 	switch (refusal.reason) {
 		case "legacyVersion":
@@ -145,6 +147,8 @@ export type NotConvertedKey =
 	| "previewDocxLegacyDamaged"
 	| "previewDocxLegacyPassword"
 	| "previewDocxLegacyMacros"
+	| "previewDocxLegacyMacroSignature"
+	| "previewDocxLegacyMacroSignaturePartial"
 	| "previewDocxLegacyAutoText"
 
 export function notConvertedKey(kind: DocNotConvertedKind): NotConvertedKey {
@@ -169,6 +173,10 @@ export function notConvertedKey(kind: DocNotConvertedKind): NotConvertedKey {
 			return "previewDocxLegacyPassword"
 		case "macros":
 			return "previewDocxLegacyMacros"
+		case "macroSignature":
+			return "previewDocxLegacyMacroSignature"
+		case "macroSignaturePartial":
+			return "previewDocxLegacyMacroSignaturePartial"
 		case "autoText":
 			return "previewDocxLegacyAutoText"
 	}
@@ -350,12 +358,36 @@ export function balloonsFit(viewportWidth: number): boolean {
 	return viewportWidth >= BALLOONS_MIN_VIEWPORT
 }
 
-// Whether a markup mode puts anything in the margin: comments, or (all markup) formatting changes.
-export function hasBalloons(annotations: DocxAnnotations, markup: DocxMarkupInfo): boolean {
+// Whether a markup mode puts anything in the margin: comments, or (all markup) formatting changes; `filter`: those
+// Show Markup shows (a thread by its first comment's author).
+export function hasBalloons(annotations: DocxAnnotations, markup: DocxMarkupInfo, filter?: DocxMarkupFilter): boolean {
+	const shown = filter === undefined || markupFilterAll(filter) ? undefined : filter
+	const authors = annotations.authors
+
 	return (
-		(markup.comments && annotations.comments.length > 0) ||
-		(markup.formatting && annotations.revisions.some(revision => revision.kind === "formatting" && revision.target !== "section"))
+		(markup.comments &&
+			(shown === undefined
+				? annotations.comments.length > 0
+				: annotations.comments.some(comment => comment.parent < 0 && markupShowsComment(shown, authors[comment.author])))) ||
+		(markup.formatting &&
+			annotations.revisions.some(
+				revision =>
+					revision.kind === "formatting" &&
+					revision.target !== "section" &&
+					(shown === undefined || markupShowsRevision(shown, revision.kind, authors[revision.author]))
+			))
 	)
+}
+
+// Whether a comment or change of a viewer's annotations names no author.
+export function annotationsUnnamed(annotations: DocxAnnotations): boolean {
+	return annotations.comments.some(comment => comment.author < 0) || annotations.revisions.some(revision => revision.author < 0)
+}
+
+// Whether Show Markup's filter changing from `before` to `after` lays a viewer's document out again (the Markup view
+// marks changes by it).
+export function filterRelays(mode: DocxMarkupInfo, before: DocxMarkupFilter, after: DocxMarkupFilter): boolean {
+	return mode.view === "markup" && !sameMarkupLayout(before, after)
 }
 
 // The markup menu's label of each mode.

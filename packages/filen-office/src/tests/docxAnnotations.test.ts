@@ -3,6 +3,7 @@ import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import { bytesSource } from "@filen/office/core/opc"
 import {
+	DOCX_MARKUP_FILTER_ALL,
 	DocxEngine,
 	RECT_FLOATS,
 	markupInfo,
@@ -10,6 +11,7 @@ import {
 	revisionColor,
 	type DocxAnnotations,
 	type DocxOpenOptions,
+	type DocxRevisionKind,
 	type DocxPageData
 } from "@filen/office/dom/docx"
 // The pure layout helpers by their own module: the React index needs the DOM typings.
@@ -275,6 +277,77 @@ describe("comment threads", () => {
 		const index = indexAnnotations(threaded([0, 9, 1]))
 
 		expect(index.threads).toEqual([{ comment: 0, replies: [] }, { comment: 1, replies: [2] }, undefined])
+	})
+})
+
+describe("markup filter", () => {
+	// Ada's thread with Grace's reply, Grace's own thread; an insertion of each and Ada's formatting change, one box each.
+	const reviewed = (): DocxAnnotations => {
+		const comment = (id: number, author: number, parent: number) => ({
+			id: String(id),
+			author,
+			initials: "",
+			date: "",
+			paragraphs: [],
+			parent,
+			done: false,
+			firstRect: id,
+			rectCount: 1
+		})
+		const revision = (kind: DocxRevisionKind, author: number, rect: number) => ({
+			kind,
+			target: "text" as const,
+			author,
+			date: "",
+			text: "",
+			properties: [],
+			firstRect: rect,
+			rectCount: 1
+		})
+
+		return {
+			authors: ["Ada", "Grace "],
+			comments: [comment(0, 0, -1), comment(1, 1, 0), comment(2, 1, -1)],
+			revisions: [revision("insertion", 0, 3), revision("deletion", 1, 4), revision("formatting", 0, 5)],
+			rectPages: new Int32Array(6),
+			rectFloats: Float32Array.from({ length: 24 }, (_, k) => (k % 4 === 1 ? Math.floor(k / 4) * 40 : k % 4 === 3 ? 10 : 0))
+		}
+	}
+
+	it("indexes everything without a filter or with one showing all", () => {
+		for (const index of [indexAnnotations(reviewed()), indexAnnotations(reviewed(), DOCX_MARKUP_FILTER_ALL)]) {
+			const page = index.pages.get(0)
+
+			expect(page?.threads.map(anchor => anchor.index)).toEqual([0, 2])
+			expect(page?.formatting.map(anchor => anchor.index)).toEqual([2])
+			expect(Array.from(page?.bars ?? [])).toEqual([120, 10, 160, 10, 200, 10])
+		}
+	})
+
+	it("leaves out a hidden reviewer's threads and changes, replies going with their thread", () => {
+		const index = indexAnnotations(reviewed(), { ...DOCX_MARKUP_FILTER_ALL, hiddenAuthors: new Set(["Grace"]) })
+		const page = index.pages.get(0)
+
+		expect(page?.threads.map(anchor => anchor.index)).toEqual([0])
+		expect(index.threads).toEqual([{ comment: 0, replies: [1] }, undefined, undefined])
+		// Ada's thread boxes (her comment and Grace's reply), not Grace's own thread.
+		expect(Array.from(page?.ranges ?? [])).toEqual([0, 0, 0, 1])
+		// Ada's insertion and formatting change.
+		expect(Array.from(page?.bars ?? [])).toEqual([120, 10, 200, 10])
+	})
+
+	it("leaves out the kinds switched off", () => {
+		const page = indexAnnotations(reviewed(), { ...DOCX_MARKUP_FILTER_ALL, comments: false, insertionsDeletions: false }).pages.get(0)
+
+		expect(page?.threads).toEqual([])
+		expect(page?.ranges.length).toBe(0)
+		expect(page?.formatting.map(anchor => anchor.index)).toEqual([2])
+		expect(Array.from(page?.bars ?? [])).toEqual([200, 10])
+
+		const noFormatting = indexAnnotations(reviewed(), { ...DOCX_MARKUP_FILTER_ALL, formatting: false }).pages.get(0)
+
+		expect(noFormatting?.formatting).toEqual([])
+		expect(Array.from(noFormatting?.bars ?? [])).toEqual([120, 10, 160, 10])
 	})
 })
 

@@ -16,6 +16,7 @@ import { planRefEdit, type RefPlan } from "../refs/plan"
 import { relationshipType } from "../write/index"
 import type { XlsxDocument } from "./document"
 import { StyleLimitError, appendXf, reportLogged } from "./format"
+import { documentHeadings } from "./structure-view"
 import type { FormulaEngine, RecalculatedCell } from "../../sheet/formula/index"
 import { CellLog, rowState, type CellState } from "./history"
 
@@ -227,6 +228,7 @@ export async function moveAxis(
 	await document.loadTables()
 	await turnBeforeEngine(clock)
 	await document.applySliced(await engineForward(clock), post, changes, clock)
+	document.positionalCellsMoved(post, changes)
 	await sealSliced(document, post, clock)
 	report(changes)
 
@@ -283,6 +285,8 @@ export async function moveAxis(
 					for (const [formulaSheet, cells] of document.cellsNaming(document.namesReading(cutCellNames)))
 						engineSet(document, formulaSheet, cells)
 				}
+
+				document.positionalCellsMoved(null, sink)
 			}
 
 			report(sink)
@@ -297,6 +301,7 @@ export async function moveAxis(
 			await turnBeforeEngine(clock)
 			await engineForward(clock)
 			await document.restoreLogSliced(post, "after", clock)
+			document.positionalCellsMoved(null, sink)
 			report(sink)
 		}
 	}
@@ -563,6 +568,11 @@ export async function addSheet(
 		prefix: "",
 		utf16: false
 	})
+	// An OpenDocument spreadsheet's headers are the document's: the new sheet shows them as the others do.
+	const headings = documentHeadings(document)
+
+	if (headings !== undefined) model.view = { ...model.view, headings }
+
 	const entry: XlsxSheetEntry = {
 		id,
 		name,

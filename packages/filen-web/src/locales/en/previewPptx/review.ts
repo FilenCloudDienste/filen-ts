@@ -57,6 +57,57 @@ export const previewPptxReview = {
 	previewPptxCommentUnknownAuthor: "Unknown author",
 	/** Comments pane — note under a thread whose format has no resolved state (older PowerPoint and ODF comments) */
 	previewPptxCommentNoResolve: "Comments of this kind cannot be marked resolved.",
+	/** Presentation editor, Review tab — group of the accessibility commands */
+	previewPptxReviewAccessibility: "Accessibility",
+	/** Presentation editor, Review tab — shows the Accessibility pane listing what makes the presentation hard to use with assistive technology */
+	previewPptxAccessibilityCheck: "Check accessibility",
+	/** Accessibility pane — its heading */
+	previewPptxAccessibilityTitle: "Accessibility",
+	/** Accessibility pane — closes the pane */
+	previewPptxAccessibilityClose: "Close Accessibility pane",
+	/** Accessibility pane — shown while the presentation is checked */
+	previewPptxAccessibilityLoading: "Checking the presentation…",
+	/** Accessibility pane — shown when the check failed */
+	previewPptxAccessibilityFailed: "The presentation could not be checked.",
+	/** Accessibility pane — shown when the check found nothing */
+	previewPptxAccessibilityNone:
+		"No accessibility issues found. People with disabilities should not have difficulty reading this presentation.",
+	/** Accessibility pane — under the list when it holds only the first issues found */
+	previewPptxAccessibilityCapped: "Only the first {{count}} issues are listed.",
+	/** Accessibility pane — heading of the issues that keep content from being understood */
+	previewPptxAccessibilityErrors: "Errors",
+	/** Accessibility pane — heading of the issues that make content harder to understand */
+	previewPptxAccessibilityWarnings: "Warnings",
+	/** Accessibility pane — one kind of issue with how many there are */
+	previewPptxAccessibilityKind: "{{kind}} ({{count}})",
+	/** Accessibility pane — issue kind: pictures, shapes, charts and other objects without alternative text */
+	previewPptxAccessibilityMissingAltText: "Missing alternative text",
+	/** Accessibility pane — how to fix objects without alternative text */
+	previewPptxAccessibilityMissingAltTextFix:
+		"Describe the object in its alt text so screen readers can read it, or mark it as decorative.",
+	/** Accessibility pane — issue kind: slides without a title */
+	previewPptxAccessibilityMissingTitle: "Missing slide title",
+	/** Accessibility pane — how to fix slides without a title */
+	previewPptxAccessibilityMissingTitleFix: "Give every slide a unique title so people can find their way through the presentation.",
+	/** Accessibility pane — issue kind: text whose colour is too close to what is behind it */
+	previewPptxAccessibilityLowContrast: "Hard-to-read text contrast",
+	/** Accessibility pane — how to fix hard-to-read text */
+	previewPptxAccessibilityLowContrastFix: "Use a text color that stands out more from the background behind it.",
+	/** Accessibility pane — issue kind: slides that have the same title as another slide */
+	previewPptxAccessibilityDuplicateTitle: "Duplicate slide title",
+	/** Accessibility pane — how to fix duplicate slide titles */
+	previewPptxAccessibilityDuplicateTitleFix: "Give each slide its own title so people can tell the slides apart.",
+	/** Accessibility pane — issue kind: other objects are read before the slide's title */
+	previewPptxAccessibilityReadingOrder: "Check reading order",
+	/** Accessibility pane — how to fix the reading order */
+	previewPptxAccessibilityReadingOrderFix:
+		"Make the title the first object read: in the Selection Pane, objects are read from the bottom up.",
+	/** Accessibility pane — one issue about a whole slide; {{number}} is the slide number */
+	previewPptxAccessibilitySlide: "Slide {{number}}",
+	/** Accessibility pane — one issue about an object; {{name}} is its name, {{number}} the slide number */
+	previewPptxAccessibilityObject: "{{name}} (slide {{number}})",
+	/** Accessibility pane — one contrast issue; {{name}} is the object's name, {{number}} the slide number, {{ratio}} the contrast ratio like 2.3 */
+	previewPptxAccessibilityContrast: "{{name}} (slide {{number}}, contrast {{ratio}}:1)",
 	/** Notes pane — shown in an editable deck on a slide without notes; clicking it starts them */
 	previewPptxNotesAdd: "Click to add notes",
 	/** Notes pane — accessible name of the speaker notes being edited */

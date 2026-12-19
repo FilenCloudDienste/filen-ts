@@ -54,6 +54,7 @@ async function laidOut(
 	const shown = markup === undefined ? undefined : markupInfo(markup)
 	const options: DocxOpenOptions = {
 		view: shown?.view ?? "final",
+		...(shown === undefined || run.options.markupFilter === undefined ? {} : { markupFilter: run.options.markupFilter }),
 		retain: true,
 		...(run.options.format === undefined ? {} : { format: run.options.format }),
 		...(run.options.chartText === undefined ? {} : { chartText: run.options.chartText })

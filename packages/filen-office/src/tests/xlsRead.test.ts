@@ -453,6 +453,40 @@ describe("an .xls read into an .xlsx", () => {
 		expect(sheet).toContain('<autoFilter ref="A1:B4"/>')
 	})
 
+	it("keeps a split window: a PANE without WINDOW2's frozen flag, its position in twips", async () => {
+		const window2 = (flags: number): Uint8Array =>
+			record(0x023e, [...u16(flags), ...u16(0), ...u16(0), ...u16(64), ...u16(0), ...u16(0), ...u16(0), ...u32(0)])
+		const sheetOf = async (records: Uint8Array[]): Promise<string> =>
+			parts((await xlsToXlsx(await xlsFile(xlsWorkbookStream([{ name: "S", records }])))).xlsx)["xl/worksheets/sheet1.xml"] ?? ""
+		// Split 1500 twips across and 3000 down, the bottom-right pane from C31.
+		const both = await sheetOf([
+			xlsNumber(0, 0, 1),
+			window2(0x02b6),
+			record(0x0041, [...u16(1500), ...u16(3000), ...u16(30), ...u16(2), 0, 0])
+		])
+
+		expect(both).toContain('<pane xSplit="1500" ySplit="3000" topLeftCell="C31" activePane="bottomRight" state="split"/>')
+		expect(both).not.toContain('state="frozen"')
+
+		// Rows only: no xSplit, the bottom-left pane active.
+		const rows = await sheetOf([
+			xlsNumber(0, 0, 1),
+			window2(0x02b6),
+			record(0x0041, [...u16(0), ...u16(450), ...u16(9), ...u16(0), 2, 0])
+		])
+
+		expect(rows).toContain('<pane ySplit="450" topLeftCell="A10" activePane="bottomLeft" state="split"/>')
+
+		// No position: no pane at all.
+		const none = await sheetOf([
+			xlsNumber(0, 0, 1),
+			window2(0x02b6),
+			record(0x0041, [...u16(0), ...u16(0), ...u16(0), ...u16(0), 3, 0])
+		])
+
+		expect(none).not.toContain("<pane")
+	})
+
 	it("keeps a note with its author, a hyperlink and rich text", async () => {
 		const xlsx = parts((await xlsToXlsx(await richWorkbook())).xlsx)
 

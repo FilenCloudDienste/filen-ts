@@ -264,12 +264,12 @@ export async function zipDelivery(
 
 // The entries' names, one at a time: each file's own stem, numbered as a converted copy is when another entry
 // already took it (names compared without case, as the drive and the systems the archive is opened on compare them);
-// path separators are no part of a name in an archive.
-export function zipEntryNamer(extension: string): (original: string) => Promise<string> {
+// path separators are no part of a name in an archive. An entry whose copy has an extension of its own (`own`) takes it.
+export function zipEntryNamer(extension: string): (original: string, own?: string) => Promise<string> {
 	const taken = new Set<string>()
 
-	return async original => {
-		const name = await convertedCopyName(original.replace(/[/\\]/gu, "_"), extension, candidate =>
+	return async (original, own) => {
+		const name = await convertedCopyName(original.replace(/[/\\]/gu, "_"), own ?? extension, candidate =>
 			Promise.resolve(taken.has(candidate.toLowerCase()))
 		)
 

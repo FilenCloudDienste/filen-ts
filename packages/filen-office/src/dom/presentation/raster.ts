@@ -27,6 +27,29 @@ export interface JobsRealm {
 	readonly slicing?: Slicing
 	readonly deflate?: PdfDeflate | null
 	readonly decoder?: PdfImageDecoder
+	// The realm's video encoder, where it has one (a video export refuses without).
+	readonly video?: VideoHost
+}
+
+// Encodes frames drawn on one canvas into a video written to a sink.
+export interface VideoWriter {
+	// The canvas as it is now, shown from `timestampS` for `durationS` seconds; `key` asks for a key frame.
+	add(timestampS: number, durationS: number, key: boolean): Promise<void>
+	// Ends the video (its last bytes written to the sink, the sink closed).
+	finish(): Promise<void>
+	cancel(): Promise<void>
+}
+
+export interface VideoHost {
+	// A writer of `canvas`'s frames (width × height, even sizes) into `sink`; undefined when the realm cannot encode
+	// a video of that size.
+	open(options: {
+		readonly canvas: RasterCanvas
+		readonly width: number
+		readonly height: number
+		readonly frameRate: number
+		readonly sink: ByteSink
+	}): Promise<{ readonly writer: VideoWriter; readonly contentType: string; readonly extension: string } | undefined>
 }
 
 let jobsRealm: JobsRealm | undefined
@@ -93,27 +116,42 @@ export function exportSize(size: { readonly cx: number; readonly cy: number }, w
 	return { width, height }
 }
 
+// A slide painted over the whole of `target` (width × height px, on white), its pictures decoded for it and let go.
+export async function paintSlideOnto(
+	render: SlideRender,
+	target: { readonly canvas: RasterCanvas; readonly width: number; readonly height: number },
+	options: Pick<SlideImageOptions, "canvas" | "size" | "read">
+): Promise<boolean> {
+	const ctx = target.canvas.getContext("2d")
+
+	if (ctx === null) return false
+
+	const pictures = await decodeSlidePictures(
+		render,
+		{ canvas: options.canvas, size: options.size, widthPx: target.width, read: options.read },
+		Math.min(4096, target.width * 2)
+	)
+
+	try {
+		ctx.setTransform(1, 0, 0, 1, 0, 0)
+		ctx.globalAlpha = 1
+		ctx.fillStyle = "#ffffff"
+		ctx.fillRect(0, 0, target.width, target.height)
+		paintSlideCanvas(ctx, render, target.width / Math.max(1, options.size.cx / EMU_PER_PX), pictures.images)
+	} finally {
+		pictures.release()
+	}
+
+	return true
+}
+
 // A slide as an encoded image; undefined where the realm has no canvas of that size or cannot encode.
 export async function slideImage(render: SlideRender, options: SlideImageOptions): Promise<Uint8Array | undefined> {
 	const { width, height } = exportSize(options.size, options.widthPx)
 	const canvas = options.canvas.canvas(width, height)
-	const ctx = canvas?.getContext("2d") ?? null
 
-	if (canvas === undefined || ctx === null || !canEncode(canvas)) return undefined
-
-	const pictures = await decodeSlidePictures(
-		render,
-		{ canvas: options.canvas, size: options.size, widthPx: width, read: options.read },
-		Math.min(4096, width * 2)
-	)
-
-	try {
-		ctx.fillStyle = "#ffffff"
-		ctx.fillRect(0, 0, width, height)
-		paintSlideCanvas(ctx, render, width / Math.max(1, options.size.cx / EMU_PER_PX), pictures.images)
-	} finally {
-		pictures.release()
-	}
+	if (canvas === undefined || !canEncode(canvas)) return undefined
+	if (!(await paintSlideOnto(render, { canvas, width, height }, options))) return undefined
 
 	const type = options.format === "jpeg" ? "image/jpeg" : "image/png"
 	const blob = await canvas.convertToBlob(

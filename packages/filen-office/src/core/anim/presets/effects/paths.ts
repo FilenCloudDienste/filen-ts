@@ -118,6 +118,168 @@ function figureEight(aspect: number): string {
 	)
 }
 
+type Point = readonly [number, number]
+
+// A path through `points` (unit coordinates, scaled to the preset size, the first at the start), closed or open.
+function through(points: readonly Point[], closed: boolean) {
+	return (aspect: number): string => {
+		const [x0, y0] = points[0] ?? [0, 0]
+		const at = ([x, y]: Point): string => pt((x - x0) * SIZE, (y - y0) * SIZE * aspect)
+
+		return `M 0 0 ${points
+			.slice(1)
+			.map(p => `L ${at(p)}`)
+			.join(" ")}${closed ? " Z" : ""} E`
+	}
+}
+
+// A parametric curve sampled at `steps` chords over t in [0, 1] (unit coordinates).
+function traced(curve: (t: number) => Point, closed: boolean, steps = 48) {
+	return through(
+		Array.from({ length: closed ? steps : steps + 1 }, (_, i) => curve(i / steps)),
+		closed
+	)
+}
+
+// A closed curve r(θ) around the centre, from the top, clockwise.
+function polar(radius: (theta: number) => number, steps = 64) {
+	return traced(
+		t => {
+			const theta = -Math.PI / 2 + t * 2 * Math.PI
+			const r = radius(theta)
+
+			return [r * Math.cos(theta), r * Math.sin(theta)]
+		},
+		true,
+		steps
+	)
+}
+
+// Cubic Béziers through unit coordinates: each segment its two controls and its end.
+function curves(segments: readonly (readonly [Point, Point, Point])[], closed: boolean) {
+	return (aspect: number): string => {
+		const at = ([x, y]: Point): string => pt(x * SIZE, y * SIZE * aspect)
+
+		return `M 0 0 ${segments.map(([a, b, c]) => `C ${at(a)} ${at(b)} ${at(c)}`).join(" ")}${closed ? " Z" : ""} E`
+	}
+}
+
+// A square whose sides bow out (positive) or in (negative) by `bow`, from its top-left corner.
+function bowedSquare(bow: number) {
+	return curves(
+		[
+			[
+				[0.33, -bow],
+				[0.67, -bow],
+				[1, 0]
+			],
+			[
+				[1 + bow, 0.33],
+				[1 + bow, 0.67],
+				[1, 1]
+			],
+			[
+				[0.67, 1 + bow],
+				[0.33, 1 + bow],
+				[0, 1]
+			],
+			[
+				[-bow, 0.67],
+				[-bow, 0.33],
+				[0, 0]
+			]
+		],
+		true
+	)
+}
+
+function teardrop(aspect: number): string {
+	return curves(
+		[
+			[
+				[0.15, 0.3],
+				[0.45, 0.5],
+				[0.4, 0.8]
+			],
+			[
+				[0.35, 1.1],
+				[-0.35, 1.1],
+				[-0.4, 0.8]
+			],
+			[
+				[-0.45, 0.5],
+				[-0.15, 0.3],
+				[0, 0]
+			]
+		],
+		true
+	)(aspect)
+}
+
+function crescent(aspect: number): string {
+	return curves(
+		[
+			[
+				[0.7, 0],
+				[0.7, 1],
+				[0, 1]
+			],
+			[
+				[0.3, 0.8],
+				[0.3, 0.2],
+				[0, 0]
+			]
+		],
+		true
+	)(aspect)
+}
+
+const PLUS: readonly Point[] = [
+	[-0.15, -0.5],
+	[0.15, -0.5],
+	[0.15, -0.15],
+	[0.5, -0.15],
+	[0.5, 0.15],
+	[0.15, 0.15],
+	[0.15, 0.5],
+	[-0.15, 0.5],
+	[-0.15, 0.15],
+	[-0.5, 0.15],
+	[-0.5, -0.15],
+	[-0.15, -0.15]
+]
+
+// Teeth around a circle, each rising to the rim and dropping back on the same radius.
+function buzzSaw(teeth: number): Point[] {
+	const out: Point[] = []
+
+	for (let i = 0; i < teeth; i++) {
+		const a = -Math.PI / 2 + (i * 2 * Math.PI) / teeth
+		const b = -Math.PI / 2 + ((i + 1) * 2 * Math.PI) / teeth
+
+		out.push([0.35 * Math.cos(a), 0.35 * Math.sin(a)], [0.5 * Math.cos(b), 0.5 * Math.sin(b)])
+	}
+
+	return out
+}
+
+function spiral(side: 1 | -1) {
+	return traced(t => {
+		const theta = t * 4 * Math.PI
+		const r = 0.5 * (1 - t * 0.85)
+
+		return [side * r * Math.sin(theta), -r * Math.cos(theta)]
+	}, false)
+}
+
+function bounce(side: 1 | -1) {
+	return traced(t => [side * t * 1.4, 0.4 * t - 0.4 * Math.abs(Math.sin(3 * Math.PI * t)) * (1 - t * 0.6)], false)
+}
+
+function curvy(side: 1 | -1) {
+	return traced(t => [side * t, -0.3 * Math.sin(2 * Math.PI * t) + 0.2 * Math.sin(4 * Math.PI * t)], false)
+}
+
 interface PathSpec {
 	readonly id: number
 	readonly name: string
@@ -160,7 +322,201 @@ const PATHS: readonly PathSpec[] = [
 	{ id: 9, name: "Heart", group: "shapes", path: heart },
 	{ id: 13, name: "Triangle", group: "shapes", path: polygon(ring(3)) },
 	{ id: 24, name: "LoopDeLoop", group: "loops", path: loop },
-	{ id: 22, name: "VerticalFigureEight", group: "loops", path: figureEight }
+	{ id: 22, name: "VerticalFigureEight", group: "loops", path: figureEight },
+	{
+		id: 2,
+		name: "RightTriangle",
+		group: "shapes",
+		path: through(
+			[
+				[-0.5, -0.5],
+				[0.5, 0.5],
+				[-0.5, 0.5]
+			],
+			true
+		)
+	},
+	{ id: 6, name: "CrescentMoon", group: "shapes", path: crescent },
+	{
+		id: 8,
+		name: "Trapezoid",
+		group: "shapes",
+		path: through(
+			[
+				[-0.25, -0.5],
+				[0.25, -0.5],
+				[0.5, 0.5],
+				[-0.5, 0.5]
+			],
+			true
+		)
+	},
+	{ id: 10, name: "Octagon", group: "shapes", path: polygon(ring(8)) },
+	{ id: 11, name: "SixPointStar", group: "shapes", path: polygon(ring(6, 0.29)) },
+	{
+		id: 14,
+		name: "Parallelogram",
+		group: "shapes",
+		path: through(
+			[
+				[-0.25, -0.5],
+				[0.5, -0.5],
+				[0.25, 0.5],
+				[-0.5, 0.5]
+			],
+			true
+		)
+	},
+	{ id: 15, name: "Pentagon", group: "shapes", path: polygon(ring(5)) },
+	{ id: 16, name: "FourPointStar", group: "shapes", path: polygon(ring(4, 0.18)) },
+	{ id: 17, name: "EightPointStar", group: "shapes", path: polygon(ring(8, 0.35)) },
+	{ id: 18, name: "Teardrop", group: "shapes", path: teardrop },
+	{ id: 19, name: "PointyStar", group: "loops", path: polygon(ring(8, 0.12)) },
+	{ id: 20, name: "CurvedSquare", group: "loops", path: bowedSquare(0.2) },
+	{ id: 21, name: "CurvedX", group: "loops", path: polar(theta => 0.5 * Math.abs(Math.sin(2 * theta))) },
+	{ id: 23, name: "CurvyStar", group: "loops", path: polar(theta => 0.4 + 0.1 * Math.cos(5 * theta)) },
+	{ id: 25, name: "BuzzSaw", group: "loops", path: through(buzzSaw(8), true) },
+	{
+		id: 26,
+		name: "HorizontalFigureEight",
+		group: "loops",
+		path: traced(t => [0.6 * Math.sin(2 * Math.PI * t), 0.25 * Math.sin(4 * Math.PI * t)], true)
+	},
+	{ id: 27, name: "Peanut", group: "loops", path: polar(theta => 0.35 + 0.15 * Math.cos(2 * theta)) },
+	{ id: 28, name: "FigureEightFour", group: "loops", path: polar(theta => 0.5 * Math.abs(Math.cos(2 * theta))) },
+	{ id: 29, name: "Neutron", group: "loops", path: polar(theta => 0.5 * Math.abs(Math.cos(3 * theta)), 96) },
+	{
+		id: 30,
+		name: "Swoosh",
+		group: "loops",
+		path: traced(t => [t * 1.2 - 0.3 * Math.sin(2 * Math.PI * t), -0.3 * (1 - Math.cos(2 * Math.PI * t))], false)
+	},
+	{ id: 31, name: "Bean", group: "loops", path: polar(theta => 0.4 + 0.1 * Math.sin(2 * theta)) },
+	{ id: 32, name: "Plus", group: "loops", path: through(PLUS, true) },
+	{
+		id: 33,
+		name: "InvertedTriangle",
+		group: "loops",
+		path: through(
+			[
+				[0, 0.5],
+				[-0.43, -0.25],
+				[0.43, -0.25]
+			],
+			true
+		)
+	},
+	{ id: 34, name: "InvertedSquare", group: "loops", path: bowedSquare(-0.2) },
+	{
+		id: 38,
+		name: "Zigzag",
+		group: "lines",
+		path: through(
+			Array.from({ length: 9 }, (_, i): Point => [i / 8, i % 2 === 0 ? 0 : -0.2]),
+			false
+		)
+	},
+	{
+		id: 39,
+		name: "SCurve2",
+		group: "lines",
+		path: curves(
+			[
+				[
+					[0.6, 0],
+					[0.6, 0.5],
+					[0, 0.5]
+				],
+				[
+					[-0.6, 0.5],
+					[-0.6, 1],
+					[0, 1]
+				]
+			],
+			false
+		)
+	},
+	{ id: 40, name: "SineWave", group: "lines", path: traced(t => [t, -0.15 * Math.sin(4 * Math.PI * t)], false) },
+	{ id: 41, name: "BounceLeft", group: "lines", path: bounce(-1) },
+	{
+		id: 45,
+		name: "Heartbeat",
+		group: "lines",
+		path: through(
+			[
+				[0, 0],
+				[0.3, 0],
+				[0.38, -0.3],
+				[0.46, 0.25],
+				[0.54, -0.1],
+				[0.6, 0],
+				[1, 0]
+			],
+			false
+		)
+	},
+	{ id: 46, name: "SpiralRight", group: "lines", path: spiral(1) },
+	{ id: 47, name: "Wave", group: "lines", path: traced(t => [t, 0.2 * Math.sin(2 * Math.PI * t)], false) },
+	{ id: 48, name: "CurvyLeft", group: "lines", path: curvy(-1) },
+	{
+		id: 52,
+		name: "Funnel",
+		group: "lines",
+		path: traced(t => [0.5 * (1 - t) * Math.sin(6 * Math.PI * t), 0.8 * t], false, 96)
+	},
+	{
+		id: 53,
+		name: "Spring",
+		group: "lines",
+		path: traced(t => [0.15 * Math.sin(8 * Math.PI * t), 0.8 * t + 0.1 * (1 - Math.cos(8 * Math.PI * t))], false, 96)
+	},
+	{ id: 54, name: "BounceRight", group: "lines", path: bounce(1) },
+	{ id: 55, name: "SpiralLeft", group: "lines", path: spiral(-1) },
+	{
+		id: 59,
+		name: "SCurve1",
+		group: "lines",
+		path: curves(
+			[
+				[
+					[0, -0.6],
+					[0.5, -0.6],
+					[0.5, 0]
+				],
+				[
+					[0.5, 0.6],
+					[1, 0.6],
+					[1, 0]
+				]
+			],
+			false
+		)
+	},
+	{
+		id: 60,
+		name: "DecayingWave",
+		group: "lines",
+		path: traced(t => [t, -0.3 * Math.sin(6 * Math.PI * t) * (1 - t)], false, 72)
+	},
+	{ id: 61, name: "CurvyRight", group: "lines", path: curvy(1) },
+	{
+		id: 62,
+		name: "StairsDown",
+		group: "lines",
+		path: through(
+			[
+				[0, 0],
+				[0.25, 0],
+				[0.25, 0.25],
+				[0.5, 0.25],
+				[0.5, 0.5],
+				[0.75, 0.5],
+				[0.75, 0.75],
+				[1, 0.75]
+			],
+			false
+		)
+	}
 ]
 
 export const PATH_PRESETS: readonly EffectPreset[] = PATHS.map((spec): EffectPreset => ({

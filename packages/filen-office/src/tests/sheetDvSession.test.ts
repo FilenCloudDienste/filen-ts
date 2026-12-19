@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import type { SheetCommandResult } from "../core/sheet/protocol"
-import type { SheetValidationRule } from "../core/sheet/dv/xlsx"
+import type { Slicing } from "../core/slicing"
+import { SHEET_INVALID_LIMIT, type SheetInvalidCells, type SheetInvalidResume, type SheetValidationRule } from "../core/sheet/dv/xlsx"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { IMMEDIATE } from "./sheetCfFixtures"
 import { cells, savedBytes } from "./sheetSessionFixtures"
@@ -9,10 +10,10 @@ import { buildFixture, parts, type Fixture } from "./xlsxWriteFixtures"
 // Data validation in a session: which cells offer a list or show a message, a list's items, an entry checked as
 // Excel checks what is typed, and validations set and cleared through the reference catalogue's sections.
 
-async function open(fixture: Fixture) {
+async function open(fixture: Fixture, slicing: Slicing = IMMEDIATE) {
 	const host = inThreadSheetHost()
 	const bytes = buildFixture(fixture)
-	const result = await host.open(bytes.slice(), { kind: "xlsx", slicing: IMMEDIATE }, () => undefined)
+	const result = await host.open(bytes.slice(), { kind: "xlsx", slicing }, () => undefined)
 
 	if (result.kind !== "opened") throw new Error(result.kind)
 
@@ -24,6 +25,43 @@ async function open(fixture: Fixture) {
 
 function ok(result: SheetCommandResult): void {
 	if (!result.ok) throw new Error(`refused: ${result.refusal.reason} ${result.refusal.detail ?? ""}`)
+}
+
+// Slices of a thousand clock reads, each turn a macrotask: requests queued meanwhile are taken.
+function TURNS(): Slicing {
+	let tick = 0
+
+	return {
+		sliceMs: 1_000,
+		now: () => ++tick,
+		pause: () =>
+			new Promise(resolve => {
+				setTimeout(resolve, 0)
+			})
+	}
+}
+
+async function settle(): Promise<void> {
+	for (let i = 0; i < 5; i++)
+		await new Promise(resolve => {
+			setTimeout(resolve, 0)
+		})
+}
+
+// A walk that never reaches the limit: every cell of the second rule belongs to the first, whose ranges are split so
+// none holds the second's whole.
+const NEVER_LIMITED: Fixture = {
+	sheets: [
+		{
+			name: "One",
+			body:
+				"<sheetData/>" +
+				'<dataValidations count="2">' +
+				'<dataValidation type="whole" allowBlank="1" sqref="A1:XFD524288 A524289:XFD1048576"><formula1>1</formula1><formula2>2</formula2></dataValidation>' +
+				'<dataValidation type="whole" sqref="A1:XFD1048576"><formula1>1</formula1><formula2>2</formula2></dataValidation>' +
+				"</dataValidations>"
+		}
+	]
 }
 
 const X14 =
@@ -358,6 +396,265 @@ describe("data validation in a session", () => {
 		})
 
 		expect(await session.query("validation.check", { sheet, row: 0, col: 0, input: "99" })).toBeNull()
+		session.close()
+	})
+
+	it("marks the cells whose stored value breaks their validation, whatever its alert", async () => {
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1"><v>3</v></c><c r="B1" t="inlineStr"><is><t>yes</t></is></c><c r="C1" t="inlineStr"><is><t>North</t></is></c></row>' +
+						'<row r="2"><c r="A2"><v>11</v></c><c r="B2" t="inlineStr"><is><t>Perhaps</t></is></c><c r="C2" t="inlineStr"><is><t>East</t></is></c></row>' +
+						'<row r="3"><c r="A3" t="inlineStr"><is><t>abc</t></is></c></row>' +
+						'<row r="5"><c r="A5"><f>6*2</f><v>12</v></c></row></sheetData>' +
+						'<dataValidations count="4">' +
+						'<dataValidation type="whole" allowBlank="1" showErrorMessage="1" sqref="A1:A10"><formula1>1</formula1><formula2>10</formula2></dataValidation>' +
+						'<dataValidation type="list" sqref="B1:B3"><formula1>"Yes,No"</formula1></dataValidation>' +
+						'<dataValidation type="list" allowBlank="1" sqref="C1:C4"><formula1>Two!$A$1:$A$2</formula1></dataValidation>' +
+						// Held whole by the first rule's range: its cells are that rule's.
+						'<dataValidation type="textLength" allowBlank="1" sqref="A1:A2"><formula1>0</formula1><formula2>99</formula2></dataValidation>' +
+						"</dataValidations>"
+				},
+				{
+					name: "Two",
+					body: '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>North</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>South</t></is></c></row></sheetData>'
+				}
+			]
+		})
+		const marked = async (): Promise<string[]> => {
+			const result = await session.query("validation.invalid", { sheet })
+
+			expect(result.more).toBe(false)
+
+			return Array.from(
+				{ length: result.cells.length / 2 },
+				(_, i) => `${String(result.cells[2 * i])},${String(result.cells[2 * i + 1])}`
+			)
+		}
+
+		// A2 out of bounds, A3 text, A5 a formula's result; B2 off the list, B3 blank where blanks are not ignored; C2
+		// off a list read from a sheet not read yet.
+		expect(await marked()).toEqual(["1,0", "2,0", "4,0", "1,1", "2,1", "1,2"])
+
+		// A corrected value is no longer marked.
+		ok(await session.command({ type: "cells.set", sheet, cells: cells([[1, 0, "5"]]) }))
+		expect(await marked()).toEqual(["2,0", "4,0", "1,1", "2,1", "1,2"])
+		session.close()
+	})
+
+	it("stops marking at the limit and says more break their validation", async () => {
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body: '<sheetData/><dataValidations count="1"><dataValidation type="whole" sqref="A1:XFD1048576"><formula1>1</formula1><formula2>2</formula2></dataValidation></dataValidations>'
+				}
+			]
+		})
+		const result = await session.query("validation.invalid", { sheet })
+
+		expect(result.cells.length).toBe(2 * SHEET_INVALID_LIMIT)
+		expect(result.more).toBe(true)
+		expect(Array.from(result.cells.subarray(0, 4))).toEqual([0, 0, 0, 1])
+		session.close()
+	})
+
+	it("judges a cell an earlier rule's range holds by that rule only", async () => {
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="2"><c r="A2"><v>5</v></c></row><row r="3"><c r="A3"><v>99</v></c></row></sheetData>' +
+						'<dataValidations count="2">' +
+						'<dataValidation type="whole" allowBlank="1" sqref="A1:A10"><formula1>1</formula1><formula2>10</formula2></dataValidation>' +
+						'<dataValidation type="whole" sqref="A2:A3"><formula1>50</formula1><formula2>60</formula2></dataValidation>' +
+						"</dataValidations>"
+				}
+			]
+		})
+		const result = await session.query("validation.invalid", { sheet })
+
+		// A2 meets the first rule though not the second; A3 breaks the first and is marked once.
+		expect(Array.from(result.cells)).toEqual([2, 0])
+		expect(result.more).toBe(false)
+		session.close()
+	})
+
+	it("marks blanks where blanks are not ignored only in cells no earlier rule holds", async () => {
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="2"><c r="A2"><v>99</v></c></row></sheetData>' +
+						'<dataValidations count="2">' +
+						'<dataValidation type="whole" allowBlank="1" sqref="A1:A2 A3:A4"><formula1>1</formula1><formula2>10</formula2></dataValidation>' +
+						'<dataValidation type="whole" sqref="A1:A6"><formula1>1</formula1><formula2>10</formula2></dataValidation>' +
+						"</dataValidations>"
+				}
+			]
+		})
+		const result = await session.query("validation.invalid", { sheet })
+
+		expect(Array.from(result.cells)).toEqual([1, 0, 4, 0, 5, 0])
+		session.close()
+	})
+
+	it("marks stored cells across many rows of a whole-column rule in order", async () => {
+		const rows = Array.from({ length: 200 }, (_, i) => `<row r="${String(i + 1)}"><c r="A${String(i + 1)}"><v>9</v></c></row>`)
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						`<sheetData>${rows.join("")}<row r="300"><c r="A300"><v>1</v></c></row></sheetData>` +
+						'<dataValidations count="1"><dataValidation type="whole" allowBlank="1" sqref="A1:A1048576"><formula1>1</formula1><formula2>2</formula2></dataValidation></dataValidations>'
+				}
+			]
+		})
+		const result = await session.query("validation.invalid", { sheet })
+
+		expect(result.cells).toEqual(Uint32Array.from(Array.from({ length: 200 }, (_, i) => [i, 0]).flat()))
+		expect(result.more).toBe(false)
+		session.close()
+	})
+
+	it("stops a walk whose cells all belong to earlier rules once aborted", async () => {
+		const { session, sheet } = await open(NEVER_LIMITED, TURNS())
+
+		// What the open queued (its preview's end) has run: nothing waits behind the walk.
+		await settle()
+
+		// Aborted after a few turns: the walk never reaches the limit, so only the abort ends it.
+		let reads = 0
+		const signal = {
+			get aborted(): boolean {
+				reads++
+
+				return reads > 5
+			}
+		}
+		const result = await session.query("validation.invalid", { sheet }, { signal })
+
+		expect(result.cells.length).toBe(0)
+		expect(result.resume).toBeNull()
+		expect(reads).toBeLessThan(20)
+		session.close()
+	})
+
+	it("stops a walk for an entry's check and its edit queued behind it, which then run at once", async () => {
+		const { session, sheet } = await open(NEVER_LIMITED, TURNS())
+
+		await settle()
+
+		const scan = session.query("validation.invalid", { sheet })
+
+		// The walk is under way, giving turns.
+		await settle()
+
+		const check = session.query("validation.check", { sheet, row: 0, col: 0, input: "5" })
+		const edit = session.command({ type: "cells.set", sheet, cells: cells([[0, 0, "1"]]) })
+		const bounded = <T>(work: Promise<T>): Promise<T> =>
+			Promise.race([work, new Promise<never>((_, reject) => setTimeout(() => reject(new Error("waited behind the walk")), 2_000))])
+
+		// The rule shows no error message: the entry may be written.
+		expect(await bounded(check)).toBeNull()
+		ok(await bounded(edit))
+
+		const found = await scan
+
+		expect(found.resume).not.toBeNull()
+		expect(found.more).toBe(false)
+		session.close()
+	})
+
+	it("goes on from where a stopped walk stopped, and starts over once the sheet changed", async () => {
+		// A walked cell by cell (blanks marked), every tenth row's value out of bounds; B's stored cells walked in bands,
+		// every seventh row's out of bounds.
+		const rows = Array.from({ length: 3_000 }, (_, i) => {
+			const r = String(i + 1)
+
+			return `<row r="${r}"><c r="A${r}"><v>${i % 10 === 0 ? "9" : "1"}</v></c>${i % 7 === 0 ? `<c r="B${r}"><v>9</v></c>` : ""}</row>`
+		})
+		const { session, sheet } = await open(
+			{
+				sheets: [
+					{
+						name: "One",
+						body:
+							`<sheetData>${rows.join("")}</sheetData>` +
+							'<dataValidations count="2">' +
+							'<dataValidation type="whole" sqref="A1:A3000"><formula1>1</formula1><formula2>2</formula2></dataValidation>' +
+							'<dataValidation type="whole" allowBlank="1" sqref="B1:B1048576"><formula1>1</formula1><formula2>2</formula2></dataValidation>' +
+							"</dataValidations>"
+					}
+				]
+			},
+			TURNS()
+		)
+
+		await settle()
+
+		const whole = await session.query("validation.invalid", { sheet })
+
+		expect(whole.resume).toBeNull()
+		expect(whole.cells.length).toBe(2 * (300 + 429))
+
+		// Each walk stopped by a layout request queued behind it, then asked again from where it stopped.
+		const walk = async (resume: SheetInvalidResume | null): Promise<SheetInvalidCells> => {
+			const scan = session.query("validation.invalid", resume === null ? { sheet } : { sheet, resume })
+
+			await new Promise(resolve => {
+				setTimeout(resolve, 0)
+			})
+			await session.layout(sheet)
+
+			return scan
+		}
+		// Whether `a` is past `b` in walk order (rule, range, row, column).
+		const past = (a: SheetInvalidResume, b: SheetInvalidResume): boolean => {
+			const keys = [a.rule - b.rule, a.range - b.range, a.row - b.row, a.col - b.col]
+
+			return (keys.find(key => key !== 0) ?? 0) > 0
+		}
+		const stops: SheetInvalidResume[] = []
+		let found = await walk(null)
+
+		while (found.resume !== null && stops.length < 100) {
+			stops.push(found.resume)
+			found = await walk(found.resume)
+		}
+
+		expect(stops.length).toBeGreaterThan(1)
+		expect(found.cells).toEqual(whole.cells)
+
+		for (let i = 0; i < stops.length; i++) {
+			const stop = stops[i]
+
+			if (stop === undefined) continue
+
+			// What a stopped walk found is what the whole walk found first, and each goes on past the one before.
+			expect(stop.cells).toEqual(whole.cells.subarray(0, stop.cells.length))
+
+			const before = stops[i - 1]
+
+			if (before !== undefined) expect(past(stop, before)).toBe(true)
+		}
+
+		// A cursor read before an edit starts the walk over: A1 now holds a valid value.
+		const stale = stops[0]
+
+		if (stale === undefined) throw new Error("no stop")
+
+		ok(await session.command({ type: "cells.set", sheet, cells: cells([[0, 0, "1"]]) }))
+
+		const fresh = await session.query("validation.invalid", { sheet })
+
+		expect(Array.from(fresh.cells.subarray(0, 2))).toEqual([10, 0])
+		expect(await session.query("validation.invalid", { sheet, resume: stale })).toEqual(fresh)
 		session.close()
 	})
 

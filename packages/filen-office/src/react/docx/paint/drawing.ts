@@ -19,14 +19,13 @@ import {
 	type Shadow,
 	type TextRun
 } from "../../../core/drawingml/index"
+import { patternMask } from "../../../core/drawingml/canvas"
 import { compoundBands, compoundMask, type MaskStroke } from "../../../core/drawingml/compoundLine"
 import { multiply, pathGradientCircle, type Stroke } from "../../../core/drawingml/displayList"
 import { lumTransfer } from "../../../core/drawingml/lum"
 import {
 	averageColor,
 	blockTop,
-	bodyFrame,
-	bodyWarp,
 	clamp,
 	finite,
 	fontFamilyOf,
@@ -39,13 +38,13 @@ import {
 	mixRgba,
 	mod,
 	modify,
-	placeLines,
 	presetDashes,
 	PX_PER_PT,
 	rgbaOf,
 	runPx,
 	stopCount,
-	type RunBudget
+	type RunBudget,
+	warpedBody
 } from "../../../core/drawingml/paintShared"
 import { layoutBlock } from "../../../core/drawingml/textBlock"
 import type { DrawingData } from "../../../dom/docx/protocol"
@@ -172,76 +171,6 @@ function layered(stroke: Stroke, d: string): boolean {
 	return compoundBands(stroke.compound).length > 1 || (stroke.inset === true && closedPath(d))
 }
 
-const BAYER = [
-	0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26, 12, 44, 4, 36, 14, 46, 6, 38, 60, 28, 52, 20, 62, 30, 54, 22, 3, 35, 11,
-	43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25, 15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21
-]
-
-function percent(value: number): (x: number, y: number) => boolean {
-	const threshold = Math.round((value / 100) * 64)
-
-	return (x, y) => (BAYER[y * 8 + x] ?? 64) < threshold
-}
-
-const SMALL_CONFETTI = [0x80, 0x10, 0x02, 0x40, 0x04, 0x20, 0x01, 0x08]
-const LARGE_CONFETTI = [0xc1, 0x0c, 0x30, 0xc3, 0x18, 0x60, 0x86, 0x03]
-
-function confetti(rows: readonly number[], x: number, y: number): boolean {
-	return (((rows[y] ?? 0) >> (7 - x)) & 1) === 1
-}
-
-// 8x8 foreground masks of the preset patterns; the rest blend foreground and background.
-const PATTERNS = new Map<string, (x: number, y: number) => boolean>([
-	["pct5", percent(5)],
-	["pct10", percent(10)],
-	["pct20", percent(20)],
-	["pct25", percent(25)],
-	["pct30", percent(30)],
-	["pct40", percent(40)],
-	["pct50", percent(50)],
-	["pct60", percent(60)],
-	["pct70", percent(70)],
-	["pct75", percent(75)],
-	["pct80", percent(80)],
-	["pct90", percent(90)],
-	["ltHorz", (_x, y) => y === 0],
-	["horz", (_x, y) => y % 4 === 0],
-	["narHorz", (_x, y) => y % 2 === 0],
-	["dkHorz", (_x, y) => y % 4 < 2],
-	["ltVert", x => x === 0],
-	["vert", x => x % 4 === 0],
-	["narVert", x => x % 2 === 0],
-	["dkVert", x => x % 4 < 2],
-	["dashHorz", (x, y) => (y === 0 && x < 4) || (y === 4 && x >= 4)],
-	["dashVert", (x, y) => (x === 0 && y < 4) || (x === 4 && y >= 4)],
-	["ltDnDiag", (x, y) => mod(x - y, 8) === 0],
-	["dnDiag", (x, y) => mod(x - y, 4) === 0],
-	["dkDnDiag", (x, y) => mod(x - y, 4) < 2],
-	["wdDnDiag", (x, y) => mod(x - y, 8) < 3],
-	["dashDnDiag", (x, y) => mod(x - y, 4) === 0 && y % 4 < 2],
-	["ltUpDiag", (x, y) => mod(x + y, 8) === 7],
-	["upDiag", (x, y) => mod(x + y, 4) === 3],
-	["dkUpDiag", (x, y) => mod(x + y, 4) >= 2],
-	["wdUpDiag", (x, y) => mod(x + y, 8) >= 5],
-	["dashUpDiag", (x, y) => mod(x + y, 4) === 3 && y % 4 < 2],
-	["cross", (x, y) => x === 0 || y === 0],
-	["lgGrid", (x, y) => x === 0 || y === 0],
-	["smGrid", (x, y) => x % 4 === 0 || y % 4 === 0],
-	["dotGrid", (x, y) => (y === 0 && x % 2 === 0) || (x === 0 && y % 2 === 0)],
-	["diagCross", (x, y) => mod(x - y, 4) === 0 || mod(x + y, 4) === 3],
-	["smCheck", (x, y) => ((x >> 1) + (y >> 1)) % 2 === 0],
-	["lgCheck", (x, y) => ((x >> 2) + (y >> 2)) % 2 === 0],
-	["horzBrick", (x, y) => y % 4 === 0 || (y < 4 ? x === 0 : x === 4)],
-	["diagBrick", (x, y) => mod(x + y, 8) === 7 || (y > 3 && mod(x - y, 8) === 4)],
-	["solidDmnd", (x, y) => Math.abs(x - 3.5) + Math.abs(y - 3.5) <= 3],
-	["openDmnd", (x, y) => Math.abs(x - 3.5) + Math.abs(y - 3.5) === 3],
-	["dotDmnd", (x, y) => (x + y) % 2 === 0 && Math.abs(x - 3.5) + Math.abs(y - 3.5) === 3],
-	["zigZag", (x, y) => y % 4 === Math.abs((x % 4) - 2) || y % 4 === Math.abs((x % 4) - 2) + 1],
-	["trellis", (x, y) => (y % 2 === 0 ? x % 4 !== 3 : x % 4 === 1)],
-	["smConfetti", (x, y) => confetti(SMALL_CONFETTI, x, y)],
-	["lgConfetti", (x, y) => confetti(LARGE_CONFETTI, x, y)]
-])
-
 // The foreground of a preset as path data in an 8x8 tile, built once per preset.
 const patternPaths = new Map<string, string>()
 
@@ -250,7 +179,7 @@ function patternPath(preset: string): string | undefined {
 
 	if (cached !== undefined) return cached
 
-	const mask = PATTERNS.get(preset)
+	const mask = patternMask(preset)
 
 	if (mask === undefined) return undefined
 
@@ -260,14 +189,14 @@ function patternPath(preset: string): string | undefined {
 		let x = 0
 
 		while (x < 8) {
-			if (!mask(x, y)) {
+			if (mask[y * 8 + x] !== 1) {
 				x++
 				continue
 			}
 
 			const start = x
 
-			while (x < 8 && mask(x, y)) x++
+			while (x < 8 && mask[y * 8 + x] === 1) x++
 
 			d += `M${start} ${y}h${x - start}v1h${start - x}z`
 		}
@@ -1959,13 +1888,12 @@ class Painter {
 			return (Number.isFinite(measured) && measured >= 0 ? measured : value.length * px * 0.55) + letter
 		}
 		const box = this.box(f)
-		const frame = bodyFrame(body, text.paragraphs, box, this.runs, measure)
+		const warped = warpedBody(body, text.paragraphs, text.warp, box, this.runs, measure)
 
-		if (frame === null) return undefined
+		if (warped === null) return undefined
 
+		const { frame, lines, warp } = warped
 		const { rotation, cx, cy, scale } = frame
-		const lines = placeLines(frame, measure)
-		const warp = bodyWarp(text.warp, lines, box, body.vertical)
 		const group = this.el("g")
 		let transform = this.transform(f)
 
@@ -1974,8 +1902,14 @@ class Painter {
 		if (warp !== undefined) transform += `${transform === "" ? "" : " "}matrix(${warp.map(fmt).join(" ")})`
 		if (transform !== "") group.setAttribute("transform", transform)
 
+		// A warped body is fitted to its shape; vertOverflow and horzOverflow clip the unwarped text rectangle.
+		const clip = warp === undefined ? frame.clip : undefined
+		let holder: SVGGElement | undefined
+
 		for (const { baseline, pieces } of lines) {
 			if (pieces.length === 0) continue
+
+			holder ??= clip === undefined ? group : this.clippedText(group, clip)
 
 			// Each piece at its measured place, so the browser's own layout cannot move the wrap.
 			const element = this.el("text")
@@ -1996,10 +1930,31 @@ class Painter {
 				if (span !== element) element.appendChild(span)
 			}
 
-			group.appendChild(element)
+			holder.appendChild(element)
 		}
 
-		return group.firstChild === null ? undefined : group
+		return holder === undefined ? undefined : group
+	}
+
+	// An inner group of `group` clipped to [left, top, right, bottom] in its local space (a body's text clip).
+	private clippedText(group: SVGGElement, [left, top, right, bottom]: readonly [number, number, number, number]): SVGGElement {
+		const id = this.id("t")
+		const clipPath = this.el("clipPath")
+		const rect = this.el("rect")
+		const inner = this.el("g")
+
+		rect.setAttribute("x", fmt(left))
+		rect.setAttribute("y", fmt(top))
+		rect.setAttribute("width", fmt(Math.max(0, right - left)))
+		rect.setAttribute("height", fmt(Math.max(0, bottom - top)))
+		clipPath.setAttribute("id", id)
+		clipPath.setAttribute("clipPathUnits", "userSpaceOnUse")
+		clipPath.appendChild(rect)
+		this.defs().appendChild(clipPath)
+		inner.setAttribute("clip-path", `url(#${id})`)
+		group.appendChild(inner)
+
+		return inner
 	}
 
 	private runStyle(element: SVGElement, run: TextRun, scale: number, family: string = fontFamilyOf(this.data.runFonts, run.font)): void {

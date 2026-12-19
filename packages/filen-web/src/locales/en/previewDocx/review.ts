@@ -6,6 +6,18 @@ export const previewDocxReview = {
 	previewDocxAcceptAndNext: "Accept and move to next",
 	/** Docx editor — Review menu item rejecting the tracked change at the cursor, then selecting the next one (Word's "Reject and Move to Next") */
 	previewDocxRejectAndNext: "Reject and move to next",
+	/** Docx editor — markup menu section heading: which kinds of markup and whose show (Word's "Show Markup") */
+	previewDocxShowMarkup: "Show markup",
+	/** Docx editor — markup menu checkbox: comment balloons and highlights shown */
+	previewDocxShowComments: "Comments",
+	/** Docx editor — markup menu checkbox: inserted and deleted text marked (and their change bars) */
+	previewDocxShowInsertionsDeletions: "Insertions and deletions",
+	/** Docx editor — markup menu checkbox: formatting change balloons shown */
+	previewDocxShowFormatting: "Formatting",
+	/** Docx editor — markup menu submenu listing the reviewers whose comments and changes show (Word's "Specific People") */
+	previewDocxShowPeople: "Specific people",
+	/** Docx editor — first checkbox of the people submenu: every reviewer's comments and changes shown */
+	previewDocxShowAllReviewers: "All reviewers",
 	/** Docx editor — Review menu item accepting the tracked change at the cursor */
 	previewDocxAcceptChange: "Accept change",
 	/** Docx editor — Review menu item rejecting the tracked change at the cursor */
@@ -14,6 +26,27 @@ export const previewDocxReview = {
 	previewDocxAcceptAll: "Accept all changes",
 	/** Docx editor — Review menu item rejecting every tracked change in the document */
 	previewDocxRejectAll: "Reject all changes",
+	/** Docx editor — Review menu item accepting every tracked change the markup filter shows, while it hides some reviewers or kinds (Word's "Accept All Changes Shown") */
+	previewDocxAcceptAllShown: "Accept all changes shown",
+	/** Docx editor — Review menu item rejecting every tracked change the markup filter shows, while it hides some reviewers or kinds (Word's "Reject All Changes Shown") */
+	previewDocxRejectAllShown: "Reject all changes shown",
+	/** Docx editor — Review tab button comparing the document with another version of it (Word's "Compare") */
+	previewDocxCompare: "Compare",
+	/** Docx editor — compare documents dialog title */
+	previewDocxCompareTitle: "Compare documents",
+	/** Docx editor — compare documents dialog description */
+	previewDocxCompareDescription:
+		"Choose the revised version of this document. Every difference in its text shows here as a tracked change in your name, which you can accept or reject. Pictures and other objects stay as they are, a table keeps its cells unless whole rows are gone, and a content control keeps a paragraph, so tables and content controls may not match the revised version exactly.",
+	/** Docx editor — compare documents dialog: the file picker for the revised version */
+	previewDocxCompareFile: "Revised document",
+	/** Docx editor — compare documents dialog: the chosen file is being read and compared */
+	previewDocxCompareReading: "Comparing…",
+	/** Docx editor — compare documents dialog: the chosen file could not be read or compared */
+	previewDocxCompareInvalid: "This file can't be compared with the document.",
+	/** Docx editor — compare documents dialog: the revised version has the same text */
+	previewDocxCompareSame: "The documents have the same text.",
+	/** Docx editor — compare documents dialog: closes it */
+	previewDocxCompareClose: "Close",
 	/** Docx editor — Review menu item moving the cursor to the next tracked change */
 	previewDocxNextChange: "Next change",
 	/** Docx editor — Review menu item moving the cursor to the previous tracked change */
@@ -120,6 +153,22 @@ export const previewDocxReview = {
 	previewDocxFormatDoubleStrike: "Double strikethrough",
 	/** Docx editor — formatting change: double strikethrough removed */
 	previewDocxFormatNotDoubleStrike: "Not Double strikethrough",
+	/** Docx editor — formatting change: outlined text */
+	previewDocxFormatOutline: "Outline",
+	/** Docx editor — formatting change: outline removed */
+	previewDocxFormatNotOutline: "Not Outline",
+	/** Docx editor — formatting change: shadowed text */
+	previewDocxFormatShadow: "Shadow",
+	/** Docx editor — formatting change: shadow removed */
+	previewDocxFormatNotShadow: "Not Shadow",
+	/** Docx editor — formatting change: embossed text */
+	previewDocxFormatEmboss: "Emboss",
+	/** Docx editor — formatting change: emboss removed */
+	previewDocxFormatNotEmboss: "Not Emboss",
+	/** Docx editor — formatting change: engraved (imprinted) text */
+	previewDocxFormatEngrave: "Engrave",
+	/** Docx editor — formatting change: engrave removed */
+	previewDocxFormatNotEngrave: "Not Engrave",
 	/** Docx editor — formatting change: small capitals */
 	previewDocxFormatSmallCaps: "Small caps",
 	/** Docx editor — formatting change: small capitals removed */
@@ -152,6 +201,18 @@ export const previewDocxReview = {
 	previewDocxFormatCondensed: "Condensed by {{points}} pt",
 	/** Docx editor — formatting change: character spacing back to normal (Word's wording) */
 	previewDocxFormatNormalSpacing: "Not Expanded by / Condensed by",
+	/** Docx editor — formatting change: the character scale ({{percent}} a number, e.g. 150) */
+	previewDocxFormatScale: "Character scale: {{percent}}%",
+	/** Docx editor — formatting change: kerning from a font size on */
+	previewDocxFormatKerning: "Kern at {{points}} pt",
+	/** Docx editor — formatting change: kerning turned off */
+	previewDocxFormatNoKerning: "Not Kern",
+	/** Docx editor — formatting change: text raised above the baseline */
+	previewDocxFormatRaised: "Raised by {{points}} pt",
+	/** Docx editor — formatting change: text lowered below the baseline */
+	previewDocxFormatLowered: "Lowered by {{points}} pt",
+	/** Docx editor — formatting change: text back on the baseline (Word's wording) */
+	previewDocxFormatNotRaised: "Not Raised by / Lowered by",
 	/** Docx editor — formatting change: the text colour ({{color}} a colour's name) */
 	previewDocxFormatFontColor: "Font color: {{color}}",
 	/** Docx editor — formatting change: the automatic colour or spacing */

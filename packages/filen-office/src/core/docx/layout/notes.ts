@@ -6,6 +6,7 @@ import type { NotePositionProps } from "../props/types"
 import { NOTE_SEPARATOR_WIDTH, type NoteNumbers, type PageValues, type StoryContext } from "./content"
 import { ref, refPart } from "./edits"
 import { numberText } from "./fields"
+import type { TextLayout } from "../../text/index"
 import type { Engine, FootnoteSink, PageFrame, Sideways } from "./flow"
 import { PageGraphic, Layer, PageOutput, Region, SourceFlag } from "./output"
 import { EPSILON, points } from "./units"
@@ -261,7 +262,15 @@ export interface PlacedNote {
 
 // The footnote area of the page being laid out.
 export class FootnoteArea implements FootnoteSink {
-	reserved = 0
+	// The height the page's notes take (the separator's with them).
+	private sum = 0
+	// The least height kept for notes in the column being laid out (keepAtLeast).
+	private floor = 0
+	// The area's columns (w15:footnoteColumns), each `width` wide and `step` from the one before; right to left
+	// when `rtl`.
+	private columns = 1
+	private step = 0
+	private rtl = false
 	// The index of the last note, started on this page but too long to end here, or -1.
 	private splitAt = -1
 	private readonly engine: Engine
@@ -339,6 +348,14 @@ export class FootnoteArea implements FootnoteSink {
 		this.cache.clear()
 	}
 
+	// The footnote area of the next pages is set in `count` columns, each `step` from the one before (right to
+	// left when `rtl`): startPage's width is one column's.
+	setColumns(count: number, step: number, rtl: boolean): void {
+		this.columns = Math.max(1, count)
+		this.step = step
+		this.rtl = rtl
+	}
+
 	// A new page: the area spans [left, left + width); notes continued from the last page come first.
 	// `sideways`: the page is a section's sideways frame.
 	startPage(
@@ -366,6 +383,7 @@ export class FootnoteArea implements FootnoteSink {
 		this.frame = frame
 		this.sideways = sideways
 		this.referencedStories.length = 0
+		this.floor = 0
 
 		if (this.separatorStory < 0 && this.continuationStory < 0) this.findSeparators()
 
@@ -386,13 +404,54 @@ export class FootnoteArea implements FootnoteSink {
 
 		this.left = left
 		this.notes.length = 0
-		this.reserved = 0
+		this.sum = 0
 
 		for (const note of this.carry) this.notes.push(note)
 
 		this.carry = []
 		this.splitAt = -1
-		this.reserved = this.notes.length === 0 ? 0 : this.continuationHeight + this.notes.reduce((sum, note) => sum + note.height, 0)
+		this.sum = this.stack(this.continuationHeight)
+	}
+
+	// The room the notes take at the bottom of the text area: what they need, or more where keepAtLeast said.
+	get reserved(): number {
+		return Math.max(this.sum, this.floor)
+	}
+
+	// Notes spanning a page of columns keep at least `height` while the column being laid out is filled (one
+	// before the column referencing them stays above them); 0 for what they need.
+	keepAtLeast(height: number): void {
+		this.floor = height
+	}
+
+	// The height of the notes on the page with the separator above them, 0 without any.
+	private stack(separator = this.separator()): number {
+		const notes = this.notes
+
+		if (notes.length === 0) return 0
+
+		if (this.columns === 1) return separator + notes.reduce((sum, note) => sum + note.height, 0)
+
+		const cuts = this.cuts(null, 0)
+
+		return separator + balance(cuts, this.columns)
+	}
+
+	// Where the notes (then `extra`'s first `extraEnd` px) may break between the area's columns, as offsets into
+	// their content set one after another: each line's top, and each note's end; the last is where it all ends.
+	private cuts(extra: PageOutput | null, extraEnd: number): number[] {
+		const cuts: number[] = []
+		let offset = 0
+
+		for (const note of this.notes) {
+			const text = this.laid(note.story, note.from > 0 ? note : undefined).output.text
+
+			offset = cutsOf(cuts, text, note.from, note.from + note.height, offset)
+		}
+
+		if (extra !== null) cutsOf(cuts, extra.text, 0, extraEnd, offset)
+
+		return cuts
 	}
 
 	get split(): boolean {
@@ -406,7 +465,7 @@ export class FootnoteArea implements FootnoteSink {
 			carry: this.carry.slice(),
 			left: this.left,
 			width: this.width,
-			reserved: this.reserved,
+			reserved: this.sum,
 			splitAt: this.splitAt,
 			referenced: this.referencedStories.length
 		}
@@ -418,7 +477,7 @@ export class FootnoteArea implements FootnoteSink {
 		spliceAll(this.notes, 0, this.notes.length, state.notes)
 		this.carry = state.carry.slice()
 		this.left = state.left
-		this.reserved = state.reserved
+		this.sum = state.reserved
 		this.splitAt = state.splitAt
 		this.referencedStories.length = Math.min(this.referencedStories.length, state.referenced)
 	}
@@ -439,7 +498,7 @@ export class FootnoteArea implements FootnoteSink {
 
 		if (this.splitAt >= notes) this.splitAt = -1
 
-		this.reserved = this.notes.length === 0 ? 0 : this.separator() + this.notes.reduce((sum, note) => sum + note.height, 0)
+		this.sum = this.stack()
 	}
 
 	private separator(): number {
@@ -454,7 +513,10 @@ export class FootnoteArea implements FootnoteSink {
 		if (this.splitAt >= 0) return force
 
 		const laid = this.laid(story)
-		const before = this.notes.length === 0 ? this.separatorHeight : this.reserved
+
+		if (this.columns > 1) return this.addInColumns(story, laid, lineBottom, limit, force)
+
+		const before = this.notes.length === 0 ? this.separatorHeight : this.sum
 		const needed = before + laid.height
 
 		if (!force && lineBottom + needed > limit + EPSILON) {
@@ -466,13 +528,43 @@ export class FootnoteArea implements FootnoteSink {
 
 			this.splitAt = this.notes.length
 			this.notes.push({ story, from: 0, height: laid.height })
-			this.reserved = limit - lineBottom
+			this.sum = limit - lineBottom
 
 			return true
 		}
 
 		this.notes.push({ story, from: 0, height: laid.height })
-		this.reserved = needed
+		this.sum = needed
+
+		return true
+	}
+
+	// add() for an area of columns: the notes balanced across them.
+	private addInColumns(story: number, laid: LaidNote, lineBottom: number, limit: number, force: boolean): boolean {
+		const separator = this.notes.length === 0 ? this.separatorHeight : this.separator()
+		const room = limit - lineBottom - separator
+		const needed = balance(this.cuts(laid.output, laid.height), this.columns)
+
+		if (force || needed <= room + EPSILON) {
+			this.notes.push({ story, from: 0, height: laid.height })
+			this.sum = separator + needed
+
+			return true
+		}
+
+		// A note too long for the room left starts here when its first line fits in the columns' last.
+		const text = laid.output.text
+
+		if (
+			text.lineCount === 0 ||
+			room <= 0 ||
+			fill(this.cuts(laid.output, text.lineTop(0) + text.lineHeight(0)), room).columns > this.columns
+		)
+			return false
+
+		this.splitAt = this.notes.length
+		this.notes.push({ story, from: 0, height: laid.height })
+		this.sum = limit - lineBottom
 
 		return true
 	}
@@ -547,64 +639,94 @@ export class FootnoteArea implements FootnoteSink {
 		let y =
 			this.engine.notes.footnotes.position === "beneathText"
 				? Math.min(contentBottom, bottom)
-				: Math.max(bottom - this.reserved, Math.min(contentBottom, bottom))
+				: Math.max(bottom - this.sum, Math.min(contentBottom, bottom))
 		const top = y
 		const continued = (this.notes[0]?.from ?? 0) > 0
 		const separator = continued ? this.continuationStory : this.separatorStory
+		const separatorHeight = continued ? this.continuationHeight : this.separatorHeight
+		let x = this.columnLeft(0)
 
-		if (separator >= 0) page.append(this.laid(separator).output, this.left, y)
+		if (separator >= 0) page.append(this.laid(separator).output, x, y)
 		else
 			page.addGraphic(
 				PageGraphic.NOTE_SEPARATOR,
 				0,
 				Layer.TEXT,
-				this.left,
+				x,
 				y + points(6),
 				continued ? this.width : Math.min(this.width, NOTE_SEPARATOR_WIDTH),
 				1
 			)
 
-		y += continued ? this.continuationHeight : this.separatorHeight
+		y += separatorHeight
+
+		// In columns the notes fill each in turn to their balanced height.
+		const columnTop = y
+		const columnBottom = this.columns > 1 ? Math.min(bottom, columnTop + Math.max(0, this.sum - separatorHeight)) : bottom
+		let column = 0
 
 		for (const note of this.notes) {
 			const laid = this.laid(note.story, note.from > 0 ? note : undefined)
-			const room = bottom - y
-			const rest = laid.height - note.from
+			let from = note.from
 
-			if (rest <= room + EPSILON) {
-				page.append(laid.output, this.left, y - note.from, note.from, Infinity)
-				y += rest
-				this.cache.delete(note.story)
+			for (;;) {
+				const room = columnBottom - y
+				const rest = laid.height - from
 
-				continue
+				if (rest <= room + EPSILON) {
+					page.append(laid.output, x, y - from, from, Infinity)
+					y += rest
+					this.cache.delete(note.story)
+
+					break
+				}
+
+				// Split at a line boundary: lines starting above the area's bottom stay.
+				const fits = this.lineCut(laid.output, from, from + room)
+				const cut =
+					fits <= from && note === this.notes[0] && column === 0
+						? this.tallLineEnd(laid.output, from, laid.height, continued)
+						: fits
+
+				if (cut > from) page.append(laid.output, x, y - from, from, cut)
+
+				y = columnBottom
+
+				if (cut >= laid.height - EPSILON) {
+					this.cache.delete(note.story)
+
+					break
+				}
+
+				from = cut
+
+				if (column + 1 < this.columns) {
+					column++
+					x = this.columnLeft(column)
+					y = columnTop
+
+					continue
+				}
+
+				this.carry.push({
+					story: note.story,
+					from,
+					height: laid.height - from,
+					values: laid.values,
+					frame: laid.frame,
+					mark: laid.mark
+				})
+
+				break
 			}
-
-			// Split at a line boundary: lines starting above the area's bottom stay.
-			const fits = this.lineCut(laid.output, note.from, note.from + room)
-			const cut =
-				fits <= note.from && note === this.notes[0] ? this.tallLineEnd(laid.output, note.from, laid.height, continued) : fits
-
-			if (cut > note.from) page.append(laid.output, this.left, y - note.from, note.from, cut)
-
-			y = bottom
-
-			if (cut >= laid.height - EPSILON) {
-				this.cache.delete(note.story)
-
-				continue
-			}
-
-			this.carry.push({
-				story: note.story,
-				from: cut,
-				height: laid.height - cut,
-				values: laid.values,
-				frame: laid.frame,
-				mark: laid.mark
-			})
 		}
 
 		return top
+	}
+
+	// The left edge of the area's column `column`.
+	private columnLeft(column: number): number {
+		return this.left + (this.rtl ? this.columns - 1 - column : column) * this.step
 	}
 
 	// A note's line from `from` on too tall for any page (with the separator above it, taller than the body
@@ -645,5 +767,65 @@ export class FootnoteArea implements FootnoteSink {
 		}
 
 		return Math.max(from, cut)
+	}
+}
+
+// Appends where a note's content [from, end) set at `offset` may break between columns (its lines' tops, then
+// its end); returns its end.
+function cutsOf(cuts: number[], text: TextLayout, from: number, end: number, offset: number): number {
+	for (let line = 0; line < text.lineCount; line++) {
+		const top = text.lineTop(line)
+
+		if (top > from + EPSILON && top < end - EPSILON) cuts.push(offset + top - from)
+	}
+
+	const total = offset + end - from
+
+	cuts.push(total)
+
+	return total
+}
+
+// How columns `height` tall take content breaking at `cuts` (ascending, the last its end), each filled in turn
+// up to the last break that fits (a piece taller than `height` alone): how many, the tallest, and the least
+// taller height that takes more into one of them (Infinity: none).
+const filled = { columns: 0, tallest: 0, grow: Infinity }
+
+function fill(cuts: readonly number[], height: number): typeof filled {
+	const total = cuts[cuts.length - 1] ?? 0
+	let start = 0
+	let next = 0
+
+	filled.columns = 0
+	filled.tallest = 0
+	filled.grow = Infinity
+
+	while (start < total - EPSILON && next < cuts.length) {
+		let end = start
+
+		while (next < cuts.length && (cuts[next] ?? 0) - start <= height + EPSILON) end = cuts[next++] ?? end
+
+		if (next < cuts.length) filled.grow = Math.min(filled.grow, (cuts[next] ?? 0) - start)
+
+		if (end <= start) end = cuts[next++] ?? total
+
+		filled.columns++
+		filled.tallest = Math.max(filled.tallest, end - start)
+		start = end
+	}
+
+	return filled
+}
+
+// The least height of `columns` columns that takes content breaking at `cuts` (newspaper columns balanced).
+function balance(cuts: readonly number[], columns: number): number {
+	let height = (cuts[cuts.length - 1] ?? 0) / columns
+
+	for (;;) {
+		const result = fill(cuts, height)
+
+		if (result.columns <= columns || result.grow === Infinity) return result.tallest
+
+		height = result.grow
 	}
 }

@@ -1499,7 +1499,9 @@ export async function odpSplice(input: OdpSaveInput): Promise<OdpSplice | Refuse
 		throw error
 	}
 
-	const show = changes.presentation.has("show") ? settingsAttributes(deck, deck.show, names) : undefined
+	// ODF names a custom-show range's show by name, the model by id: a renamed show rewrites the range's attribute.
+	const showNamed = changes.presentation.has("customShows") && deck.show.range.kind === "customShow"
+	const show = changes.presentation.has("show") || showNamed ? settingsAttributes(deck, deck.show, names) : undefined
 
 	if (show !== undefined && isRefused(show)) return show
 

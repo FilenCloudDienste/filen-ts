@@ -325,9 +325,10 @@ export const ENTRANCE_PRESETS: readonly EffectPreset[] = [
 			anim(
 				target,
 				subtype === 5 ? "ppt_h" : "ppt_w",
+				// $ runs 0 → 1: the formula ends at sin(2.5π) = 1, the shape's own size.
 				[
 					[0, "0"],
-					[100000, subtype === 5 ? "#ppt_h" : "#ppt_w"]
+					[100000, "1"]
 				],
 				durationMs,
 				{

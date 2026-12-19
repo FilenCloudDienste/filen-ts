@@ -1,0 +1,71 @@
+import { describe, expect, it } from "vitest"
+import type { SheetCellStyleEntry } from "@filen/office/core/sheet"
+import {
+	filterStyles,
+	groupedStyles,
+	newStyleName,
+	redefinable,
+	styleNameProblem,
+	styleSwatchCss
+} from "@/features/spreadsheet/toolbar/cellStyles.logic"
+
+// The Cell Styles gallery's sections, a swatch's look, and the names a new style may take.
+
+const entry = (name: string, group: SheetCellStyleEntry["group"], builtinId?: number): SheetCellStyleEntry => ({
+	name,
+	group,
+	look: {},
+	numFmt: "General",
+	defined: true,
+	...(builtinId !== undefined && { builtinId })
+})
+
+const STYLES = [
+	entry("Normal", "goodBadNeutral", 0),
+	entry("Good", "goodBadNeutral", 26),
+	entry("Comma", "number", 3),
+	entry("Mine", "custom")
+]
+
+describe("cell styles", () => {
+	it("groups styles in Excel's section order, empty sections left out", () => {
+		expect(groupedStyles(STYLES).map(section => [section.group, section.styles.map(style => style.name)])).toEqual([
+			["custom", ["Mine"]],
+			["goodBadNeutral", ["Normal", "Good"]],
+			["number", ["Comma"]]
+		])
+	})
+
+	it("filters by name, ignoring case", () => {
+		expect(filterStyles(STYLES, " go ").map(style => style.name)).toEqual(["Good"])
+		expect(filterStyles(STYLES, "")).toBe(STYLES)
+	})
+
+	it("shows a style's font, fill and borders, its size bounded", () => {
+		expect(
+			styleSwatchCss({ bold: true, size: 18, color: 0x006100, fill: 0xc6efce, bottom: { style: "thick", color: 0x4472c4 } })
+		).toEqual({
+			fontWeight: 700,
+			fontStyle: "normal",
+			fontSize: "16px",
+			textDecorationLine: "none",
+			color: "#006100",
+			backgroundColor: "#c6efce",
+			borderBottom: "3px solid #4472c4"
+		})
+		expect(styleSwatchCss({ top: { style: "double", color: 0 } }).borderTop).toBe("3px double #000000")
+	})
+
+	it("refuses an empty, too long or taken name, and suggests the first free one", () => {
+		expect(styleNameProblem("  ", STYLES)).toBe("empty")
+		expect(styleNameProblem("x".repeat(256), STYLES)).toBe("tooLong")
+		expect(styleNameProblem(" mine ", STYLES)).toBe("taken")
+		expect(styleNameProblem("Bad\u0001name", STYLES)).toBe("unwritable")
+		expect(styleNameProblem("Style 1", STYLES)).toBeNull()
+		expect(newStyleName([...STYLES, entry("Style 1", "custom")], number => `Style ${String(number)}`)).toBe("Style 2")
+	})
+
+	it("never offers Normal for redefinition", () => {
+		expect(STYLES.filter(redefinable).map(style => style.name)).toEqual(["Good", "Comma", "Mine"])
+	})
+})

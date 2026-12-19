@@ -221,6 +221,7 @@ export function wmlText(document: XmlDocument, paragraph: number): string {
 					break
 				case "fldSimple":
 				case "commentRangeStart":
+				case "oMath":
 					out += OBJECT
 					break
 				default:

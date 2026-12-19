@@ -38,6 +38,7 @@ import { checkEntry, type SheetEntryHook } from "./layers"
 import { RowFitter, type TextMeasure } from "./rowFit"
 import { axisMove, cellSelection, fromSelectionState, mergeRanges, singleCell, type GridPoint, type GridSelection } from "./selection"
 import { TileCache, entryInput, entryOf, entryText, regionHoldsTile, type GridEntry } from "./tiles"
+import { clampZoom } from "./zoom"
 
 // What a grid knows of an open session, outside React: the sheet list, layouts, render styles and the tiles in
 // view (an LRU cache the frame's needs bound), kept current by command answers and session events in the order
@@ -111,6 +112,8 @@ export interface SheetGridSnapshot {
 	// Counts the edits, undos and redos made (recalculated results arriving are none): what is drawn over the cells
 	// for the workbook as it stood (tracer arrows) is stale once it moves.
 	readonly edits: number
+	// The app's zoom in percent over the sheet's own (null: the sheet's), set by the app or a zoom gesture.
+	readonly zoom: number | null
 }
 
 export interface SheetGridSheetError {
@@ -330,7 +333,6 @@ export class SheetGridModel {
 	private sizeLayer: SheetGridSizes | null = null
 	// Row and column shifts of the steps the session can undo and redo, for the size layer to follow back.
 	private readonly shifts: { undo: (SheetShiftStep | null)[]; redo: (SheetShiftStep | null)[] } = { undo: [], redo: [] }
-	private zoom: number | null = null
 	private intention: Promise<SheetWritability> | null = null
 	private disposed = false
 	// The cell query of the open entry whose start was not known (identity: a later entry asks again).
@@ -379,7 +381,8 @@ export class SheetGridModel {
 			readOnly: false,
 			showFormulas: false,
 			group: [],
-			edits: 0
+			edits: 0,
+			zoom: null
 		}
 	}
 
@@ -486,9 +489,12 @@ export class SheetGridModel {
 
 	// The app's zoom in percent over the sheet's own (null: the sheet's).
 	setZoom(percent: number | null): void {
-		this.zoom = percent === null ? null : Math.min(400, Math.max(10, percent))
+		const zoom = percent === null ? null : clampZoom(percent)
+
+		if (zoom === this.snapshot.zoom) return
+
 		this.axesMemo = null
-		this.repaint()
+		this.update({ zoom })
 	}
 
 	// Groups `sheets` with the one shown (which joins them), as Excel's Shift- and Ctrl-click on the tabs do; fewer
@@ -506,7 +512,7 @@ export class SheetGridModel {
 	}
 
 	scale(layout: SheetLayout): number {
-		return (this.zoom ?? (layout.zoom > 0 ? layout.zoom : 100)) / 100
+		return (this.snapshot.zoom ?? (layout.zoom > 0 ? layout.zoom : 100)) / 100
 	}
 
 	// Rows and columns shown: the used area, the active cell and how far the user went, plus blank ones past them.
@@ -1192,13 +1198,14 @@ export class SheetGridModel {
 
 	// Commits the entry and moves the selection to `next` (null: stays; `tabFrom`: by Tab from that cell). The cell
 	// shows what was typed until the session answers. Resolves false when the session refused it, or an extension stopped it (layers.ts entry
-	// hooks); a malformed formula reopens the entry, marked.
-	async commitEditing(next: GridSelection | null, tabFrom?: GridPoint): Promise<boolean> {
+	// hooks); a malformed formula reopens the entry, marked. `array`: entered as one array formula over that range
+	// (Ctrl+Shift+Enter), written even unchanged, as an ordinary formula becomes an array one.
+	async commitEditing(next: GridSelection | null, tabFrom?: GridPoint, array?: SheetRange): Promise<boolean> {
 		const editing = this.snapshot.editing
 
 		if (editing === null) return true
 
-		const changed = editingChanged(editing)
+		const changed = array !== undefined || editingChanged(editing)
 
 		this.entryQuery = null
 		const key = pendingKey(editing.sheet, editing.row, editing.col)
@@ -1234,11 +1241,14 @@ export class SheetGridModel {
 		if (checked.text !== editing.text && owns()) this.pending.set(key, checked.text)
 
 		let result: SheetCommandResult
-		const command: SheetCommand = {
-			type: "cells.set",
-			sheet: editing.sheet,
-			cells: { rows: Uint32Array.of(editing.row), cols: Uint16Array.of(editing.col), inputs: [checked.text] }
-		}
+		const command: SheetCommand =
+			array === undefined
+				? {
+						type: "cells.set",
+						sheet: editing.sheet,
+						cells: { rows: Uint32Array.of(editing.row), cols: Uint16Array.of(editing.col), inputs: [checked.text] }
+					}
+				: { type: "cells.array", sheet: editing.sheet, range: array, entry: checked.text }
 
 		try {
 			result = await this.command(command, false)
@@ -1260,8 +1270,19 @@ export class SheetGridModel {
 				!this.snapshot.readOnly
 			) {
 				const layout = this.snapshot.layout
+				const active = { row: editing.row, col: editing.col }
 
-				this.select(cellSelection({ row: editing.row, col: editing.col }, layout === null ? [] : this.merges(layout)))
+				// An array entry keeps its range selected, so entering it again fills the same block.
+				this.select(
+					array === undefined
+						? cellSelection(active, layout === null ? [] : this.merges(layout))
+						: {
+								active,
+								anchor: { row: array.startRow, col: array.startCol },
+								focus: { row: array.endRow, col: array.endCol },
+								ranges: [array]
+							}
+				)
 				this.update({ editing: { ...editing, mode: "edit", invalid: true } })
 			} else {
 				this.onRefusal?.(result.refusal, command)
@@ -1274,7 +1295,7 @@ export class SheetGridModel {
 
 		this.repaint()
 
-		if (checked.text !== "") {
+		if (checked.text !== "" && array === undefined) {
 			// One after another: each reads the tables as the one before left them (its answer carries the layout).
 			const expansion = this.expansion.then(() => this.expandTable(editing.sheet, editing.row, editing.col))
 

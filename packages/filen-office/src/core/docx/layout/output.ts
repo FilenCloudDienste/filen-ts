@@ -193,6 +193,8 @@ export interface OutputView {
 export const SOURCE_MAP_INTS = 4
 
 const PIN_INTS = 10
+// A body block's start (blockStart): lines, graphics, objects, clips and turns.
+const BLOCK_INTS = 5
 
 // A position in an output to roll back to or move content after.
 export class OutputMark {
@@ -213,6 +215,15 @@ export class OutputMark {
 
 		return this
 	}
+}
+
+function clamp(value: number, low: number, high: number): number {
+	return Math.max(low, Math.min(value, high))
+}
+
+// The count of the list (in blockStart's order) `mark` holds.
+function blockEnd(mark: OutputMark, k: number): number {
+	return k === 0 ? mark.lines : k === 1 ? mark.graphics : k === 2 ? mark.objects : k === 3 ? mark.clips : mark.turns
 }
 
 function growF32(a: Float32Array, size: number): Float32Array<ArrayBuffer> {
@@ -382,10 +393,17 @@ export class PageOutput {
 	// The text wraps around something positioned on the page or its margins: section vertical alignment lays
 	// the text out again rather than moving it (kept through rollbacks: at worst laid out again for nothing).
 	fixedWraps = false
+	// The text wraps around something positioned with a paragraph or line: justified section vertical alignment
+	// lays the text out again rather than moving its blocks apart (kept through rollbacks, as fixedWraps).
+	anchoredWraps = false
+	// Where each body block laid out on the page starts (BLOCK_INTS each), for justified vertical alignment.
+	private blockStarts: number[] = []
 
 	reset(): void {
 		this.pins.length = 0
+		this.blockStarts.length = 0
 		this.fixedWraps = false
+		this.anchoredWraps = false
 		this.text.reset()
 		this.graphicCount = 0
 		this.objectCount = 0
@@ -739,6 +757,7 @@ export class PageOutput {
 
 	rollback(mark: OutputMark): void {
 		this.unpin(mark)
+		this.unstart(mark)
 		this.text.truncate(mark.lines)
 		this.graphicCount = Math.min(this.graphicCount, mark.graphics)
 		this.objectCount = Math.min(this.objectCount, mark.objects)
@@ -999,27 +1018,129 @@ export class PageOutput {
 			pins.length -= PIN_INTS
 	}
 
+	// A body block starts here (justified section vertical alignment spreads the page's blocks apart).
+	blockStart(): void {
+		this.blockStarts.push(this.text.lineCount, this.graphicCount, this.objectCount, this.clipCount, this.turnCount)
+	}
+
+	// Drops the block starts recorded after `mark` (any list grew since it).
+	private unstart(mark: OutputMark): void {
+		const starts = this.blockStarts
+
+		while (
+			starts.length > 0 &&
+			((starts[starts.length - BLOCK_INTS] ?? 0) > mark.lines ||
+				(starts[starts.length - BLOCK_INTS + 1] ?? 0) > mark.graphics ||
+				(starts[starts.length - BLOCK_INTS + 2] ?? 0) > mark.objects ||
+				(starts[starts.length - BLOCK_INTS + 3] ?? 0) > mark.clips ||
+				(starts[starts.length - BLOCK_INTS + 4] ?? 0) > mark.turns)
+		)
+			starts.length -= BLOCK_INTS
+	}
+
 	// Moves everything but the pinned ranges by dy (section vertical alignment).
 	moveText(dy: number): void {
+		this.moveUnpinned(new OutputMark(), this.mark(), dy)
+	}
+
+	// How many body blocks start between `from` and `to` below the first content there (see opensBlock).
+	blockGaps(from: OutputMark, to: OutputMark): number {
+		const starts = this.blockStarts
+		const previous = new OutputMark().copy(from)
+		let gaps = 0
+
+		for (let s = 0; s < starts.length; s += BLOCK_INTS) {
+			if (!this.opensBlock(s, previous, to)) continue
+
+			gaps++
+			this.startMark(s, previous)
+		}
+
+		return gaps
+	}
+
+	// Shares `free` out evenly between the gaps of the body blocks laid out between `from` and `to` (a column of
+	// the page): each block moves down by its share more than the one above it, the first stays (justified
+	// section vertical alignment). Pinned ranges keep their place. Blocks that hold nothing (started, then taken
+	// back) are not counted.
+	spreadText(from: OutputMark, to: OutputMark, free: number): void {
+		const gaps = this.blockGaps(from, to)
+
+		if (gaps === 0) return
+
+		const starts = this.blockStarts
+		const gap = free / gaps
+		const start = new OutputMark().copy(from)
+		const next = new OutputMark()
+		let k = 0
+
+		for (let s = 0; s < starts.length; s += BLOCK_INTS) {
+			if (!this.opensBlock(s, start, to)) continue
+
+			this.startMark(s, next)
+
+			if (k > 0) this.moveUnpinned(start, next, k * gap)
+
+			start.copy(next)
+			k++
+		}
+
+		this.moveUnpinned(start, to, k * gap)
+	}
+
+	// The block start at `s` is one between `previous` (the block start before it, or where the range starts) and
+	// `end`: something lies before it since `previous` and after it before `end`.
+	private opensBlock(s: number, previous: OutputMark, end: OutputMark): boolean {
+		const starts = this.blockStarts
+		let before = false
+		let after = false
+		let inside = true
+
+		for (let k = 0; k < BLOCK_INTS; k++) {
+			const value = starts[s + k] ?? 0
+			const low = blockEnd(previous, k)
+
+			if (value < low) inside = false
+			if (value > low) before = true
+			if (value < blockEnd(end, k)) after = true
+		}
+
+		return inside && before && after
+	}
+
+	private startMark(s: number, into: OutputMark): OutputMark {
+		const starts = this.blockStarts
+
+		into.lines = starts[s] ?? 0
+		into.graphics = starts[s + 1] ?? 0
+		into.objects = starts[s + 2] ?? 0
+		into.clips = starts[s + 3] ?? 0
+		into.turns = starts[s + 4] ?? 0
+
+		return into
+	}
+
+	// Moves what was added between `start` and `end` by dy, but for the pinned ranges.
+	private moveUnpinned(start: OutputMark, end: OutputMark, dy: number): void {
 		const pins = this.pins
-		const from = new OutputMark()
+		const from = new OutputMark().copy(start)
 		const to = new OutputMark()
 
 		for (let at = 0; at < pins.length; at += PIN_INTS) {
-			to.lines = pins[at] ?? 0
-			to.graphics = pins[at + 2] ?? 0
-			to.objects = pins[at + 4] ?? 0
-			to.clips = pins[at + 6] ?? 0
-			to.turns = pins[at + 8] ?? 0
+			to.lines = clamp(pins[at] ?? 0, start.lines, end.lines)
+			to.graphics = clamp(pins[at + 2] ?? 0, start.graphics, end.graphics)
+			to.objects = clamp(pins[at + 4] ?? 0, start.objects, end.objects)
+			to.clips = clamp(pins[at + 6] ?? 0, start.clips, end.clips)
+			to.turns = clamp(pins[at + 8] ?? 0, start.turns, end.turns)
 			this.move(from, to, 0, dy)
-			from.lines = pins[at + 1] ?? 0
-			from.graphics = pins[at + 3] ?? 0
-			from.objects = pins[at + 5] ?? 0
-			from.clips = pins[at + 7] ?? 0
-			from.turns = pins[at + 9] ?? 0
+			from.lines = clamp(pins[at + 1] ?? 0, start.lines, end.lines)
+			from.graphics = clamp(pins[at + 3] ?? 0, start.graphics, end.graphics)
+			from.objects = clamp(pins[at + 5] ?? 0, start.objects, end.objects)
+			from.clips = clamp(pins[at + 7] ?? 0, start.clips, end.clips)
+			from.turns = clamp(pins[at + 9] ?? 0, start.turns, end.turns)
 		}
 
-		this.move(from, null, 0, dy)
+		this.move(from, end, 0, dy)
 	}
 
 	// Bottom of the content added since `from` (lines, graphics and objects), or -Infinity.

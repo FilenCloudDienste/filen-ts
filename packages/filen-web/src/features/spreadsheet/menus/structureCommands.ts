@@ -1,6 +1,13 @@
 import type { GridView, SheetGridSnapshot } from "@filen/office/react/sheet"
 import type { GridFields } from "@/features/spreadsheet/hooks/useGridFields"
-import { canFreezePanes, freezePane, viewOrigin, type FreezeCell, type FreezeTarget } from "@/features/spreadsheet/menus/structure.logic"
+import {
+	canFreezePanes,
+	freezePane,
+	splitAt,
+	viewOrigin,
+	type FreezeCell,
+	type FreezeTarget
+} from "@/features/spreadsheet/menus/structure.logic"
 
 // What the structure menus run: the merge and freeze items (the toolbar's menus and the grid's share them).
 
@@ -66,4 +73,24 @@ export function freezeEnabled(grid: Pick<SheetGridSnapshot, "layout" | "selectio
 	// Freeze Panes is off while panes exist, as Excel swaps it for Unfreeze Panes: freezing again from a scrolled frozen
 	// view would freeze every row above the active cell.
 	return target !== "panes" || (!frozen && canFreezePanes(grid.selection.active, origin))
+}
+
+// View ▸ Split: the window split at the active cell as `view` (the grid's view, as drawn at `scale`) shows it, or the
+// split removed when there is one. A workbook writes it into the sheet's view (an edit, undone as one).
+export function splitWindow(grid: GridFields<"layout" | "selection" | "sheet">, view: GridView | null, scale: number): void {
+	if ((grid.layout?.split ?? null) !== null) {
+		void grid.model.intent()
+		void grid.model.command({ type: "view.split", sheet: grid.sheet, x: 0, y: 0 })
+
+		return
+	}
+
+	const split = view === null ? null : splitAt(view, grid.selection.active, scale)
+
+	if (split === null) {
+		return
+	}
+
+	void grid.model.intent()
+	void grid.model.command({ type: "view.split", sheet: grid.sheet, ...split })
 }

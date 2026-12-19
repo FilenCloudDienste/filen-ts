@@ -128,20 +128,23 @@ export interface PictureRegion {
 // Regions are snapped out to this many CSS px, so a scroll changes them (and decodes again) only now and then.
 const REGION_STEP = 128
 
-// What of a box at (`x`, `y`) on screen, `width` x `height`, lies within the view widened by `margin` times its size,
-// snapped out to steps and kept inside the box; null when none of it does.
+// What of a box at (`x`, `y`) on screen, `width` x `height`, lies within `area` (the view from the screen's top left,
+// or a pane of it at its `x`, `y`) widened by `margin` times its size, snapped out to steps and kept inside the box;
+// null when none of it does.
 export function regionIn(
 	x: number,
 	y: number,
 	width: number,
 	height: number,
-	view: { readonly width: number; readonly height: number },
+	area: { readonly x?: number; readonly y?: number; readonly width: number; readonly height: number },
 	margin: number
 ): PictureRegion | null {
-	const left = Math.max(x, -view.width * margin)
-	const top = Math.max(y, -view.height * margin)
-	const right = Math.min(x + width, view.width * (1 + margin))
-	const bottom = Math.min(y + height, view.height * (1 + margin))
+	const areaX = area.x ?? 0
+	const areaY = area.y ?? 0
+	const left = Math.max(x, areaX - area.width * margin)
+	const top = Math.max(y, areaY - area.height * margin)
+	const right = Math.min(x + width, areaX + area.width * (1 + margin))
+	const bottom = Math.min(y + height, areaY + area.height * (1 + margin))
 
 	if (right <= left || bottom <= top) return null
 

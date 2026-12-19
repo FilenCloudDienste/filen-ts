@@ -286,7 +286,9 @@ const BODY_KEYS = [
 	"upright",
 	"columns",
 	"columnSpacing",
-	"autofit"
+	"autofit",
+	"verticalOverflow",
+	"horizontalOverflow"
 ] as const satisfies readonly (keyof TextBodyProps)[]
 
 // bodyPr attribute by attribute over levels nearest first (an edit's props.bodyPr before the level's text bodyPr).

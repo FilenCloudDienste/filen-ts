@@ -6,18 +6,21 @@ import { replaceInFewSteps } from "./find"
 import { wordAround } from "./formats"
 import type { StoryCommandContext } from "./registry"
 import { docxSchema } from "./schema"
+import type { DocxCaseMode } from "./commands/formatting"
 
 // Word's Change Case (Shift+F3): the text of the selection, or of the word the caret is inside of, changed
 // in place. All lower case becomes title case (each word capitalised), all upper case lower case, anything
-// else upper case; a step that would change nothing gives way to the next. Each run keeps its formatting and
-// is mapped with its own language (w:lang), so length-changing mappings ("ß" to "SS") and surrogate pairs
-// hold. Deleted revisions and what is not run text (fields, objects) are left as they are.
+// else upper case; a step that would change nothing gives way to the next. The Aa menu's choices change it to
+// one case: those three, sentence case (each sentence's first letter capitalised, the rest lower case) and
+// toggle case (every letter's case swapped). Each run keeps its formatting and is mapped with its own language
+// (w:lang), so length-changing mappings ("ß" to "SS") and surrogate pairs hold. Deleted revisions and what is
+// not run text (fields, objects) are left as they are.
 
-export type CaseMode = "title" | "upper" | "lower"
+export type CaseMode = DocxCaseMode
 
 const nodes = docxSchema.nodes
 const marks = docxSchema.marks
-const NEXT: Readonly<Record<CaseMode, CaseMode>> = { lower: "title", title: "upper", upper: "lower" }
+const NEXT: Readonly<Record<"title" | "upper" | "lower", "title" | "upper" | "lower">> = { lower: "title", title: "upper", upper: "lower" }
 const UPPER = /\p{Lu}/u
 const LOWER = /\p{Ll}/u
 const LETTER = /[\p{L}\p{N}]/u
@@ -54,7 +57,7 @@ function localeOf(node: Node): string | undefined {
 }
 
 // The case Change Case gives `text` first: undefined when it has no cased letters.
-export function firstCaseMode(text: string): CaseMode | undefined {
+export function firstCaseMode(text: string): "title" | "upper" | "lower" | undefined {
 	const upper = UPPER.test(text)
 	const lower = LOWER.test(text)
 
@@ -83,11 +86,52 @@ function wordStarts(text: string): Uint8Array {
 	return starts
 }
 
+const SENTENCE_END = /[.!?\u2026\u3002\uff01\uff1f]/u
+const CLOSING = /[\p{Pe}\p{Pf}"']/u
+
+// Where sentences start in `text` (1 at a sentence's first letter): the first letter of the text, of a paragraph
+// and the first after a ".", "!" or "?" and white space (closing quotes and brackets between).
+function sentenceStarts(text: string): Uint8Array {
+	const starts = new Uint8Array(text.length)
+	// 2: at a sentence's start, 1: after its end mark, 0: inside it.
+	let state = 2
+
+	for (let k = 0; k < text.length; k++) {
+		const char = String.fromCodePoint(text.codePointAt(k) ?? 0)
+
+		if (char.length === 2) k++
+
+		if (state === 2 && LETTER.test(char)) {
+			starts[k - char.length + 1] = 1
+			state = 0
+		} else if (char === "\n") state = 2
+		else if (SENTENCE_END.test(char)) state = state === 2 ? 2 : 1
+		else if (state === 1 && /\s/u.test(char)) state = 2
+		else if (state === 1 && !CLOSING.test(char)) state = 0
+	}
+
+	return starts
+}
+
+// Every letter's case swapped, a code point at a time.
+function toggled(text: string, locale: string | undefined): string {
+	let out = ""
+
+	for (const char of text) {
+		const upper = char.toLocaleUpperCase(locale)
+
+		out += upper === char ? char.toLocaleLowerCase(locale) : upper
+	}
+
+	return out
+}
+
 function mapped(piece: TextPiece, mode: CaseMode, starts: Uint8Array | undefined): string {
 	const locale = localeOf(piece.node)
 	const text = piece.text
 
 	if (mode === "upper") return text.toLocaleUpperCase(locale)
+	if (mode === "toggle") return toggled(text, locale)
 	if (mode === "lower" || starts === undefined) return text.toLocaleLowerCase(locale)
 
 	let out = ""
@@ -172,7 +216,7 @@ function diffOf(piece: TextPiece, after: string): { readonly from: number; reado
 	return { from: piece.from + head, to: piece.to - tail, text: middle === "" ? undefined : docxSchema.text(middle, piece.node.marks) }
 }
 
-export function changeCase(context: StoryCommandContext): Transaction | null {
+export function changeCase(context: StoryCommandContext, to?: CaseMode): Transaction | null {
 	const state = context.state
 	const selection = state.selection
 	const word = selection.empty ? wordAround(state) : undefined
@@ -181,21 +225,28 @@ export function changeCase(context: StoryCommandContext): Transaction | null {
 
 	const ranges = word === undefined ? selection.ranges.map(range => ({ from: range.$from.pos, to: range.$to.pos })) : [word]
 	const { pieces, text } = textPieces(state.doc, ranges)
-	let mode = firstCaseMode(text)
-
-	if (mode === undefined) return null
-
-	let starts: Uint8Array | undefined
 	let results: string[] = []
 
-	for (let tries = 0; tries < 3; tries++, mode = NEXT[mode]) {
-		if (mode === "title") starts ??= wordStarts(text)
+	if (to !== undefined) {
+		const starts = to === "title" ? wordStarts(text) : to === "sentence" ? sentenceStarts(text) : undefined
 
-		const current = mode
+		results = pieces.map(piece => mapped(piece, to, starts))
+	} else {
+		let mode = firstCaseMode(text)
 
-		results = pieces.map(piece => mapped(piece, current, starts))
+		if (mode === undefined) return null
 
-		if (results.some((result, k) => result !== pieces[k]?.text)) break
+		let starts: Uint8Array | undefined
+
+		for (let tries = 0; tries < 3; tries++, mode = NEXT[mode]) {
+			if (mode === "title") starts ??= wordStarts(text)
+
+			const current = mode
+
+			results = pieces.map(piece => mapped(piece, current, starts))
+
+			if (results.some((result, k) => result !== pieces[k]?.text)) break
+		}
 	}
 
 	const caret = selection.empty ? selection.from : undefined

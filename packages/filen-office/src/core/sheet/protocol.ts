@@ -401,6 +401,18 @@ export interface SheetPane {
 	readonly leftCol: number
 }
 
+// A split window: two (or four) panes that scroll on their own, never with frozen panes.
+export interface SheetSplit {
+	// Where the panes divide, in pixels at 100 % from the cells' top left; 0: that axis is not split.
+	readonly x: number
+	readonly y: number
+	// The top-left pane's first row and column, and the bottom-right pane's (on an axis not split, the same).
+	readonly firstRow: number
+	readonly firstCol: number
+	readonly topRow: number
+	readonly leftCol: number
+}
+
 export interface SheetSelectionState {
 	readonly activeRow: number
 	readonly activeCol: number
@@ -441,6 +453,8 @@ export interface SheetLayout {
 	// Merged ranges as quads: startRow, startCol, endRow, endCol.
 	readonly merges: Uint32Array
 	readonly pane: SheetPane | null
+	// Null (or absent): the window is not split. A session's layouts always give it, so a patch clears a split.
+	readonly split?: SheetSplit | null
 	readonly selection?: SheetSelectionState
 	// Percent.
 	readonly zoom: number
@@ -478,7 +492,7 @@ export interface SheetLayoutPatch {
 //   lossy          saving would lose part of the file (the gate's proof failed)
 //   tooLarge       too large to prove that saving loses nothing
 //   unsafe         a text file that would not save back as it was (encoding, line ends, quoting)
-//   signed         digitally signed: an edit would break the signature
+//   signed         digitally signed and the user did not choose to edit (which drops the signatures)
 //   readOnlyRecommended  the author asked for read-only (fileSharing) and the user did not choose to edit
 //   modifyPassword the file's password to modify was not given
 //   incomplete     a text file longer than a sheet: only its first SHEET_MAX_ROWS records were read
@@ -587,6 +601,10 @@ export interface SheetCommandMap {
 	// Entries as typed into cells: "" empties a cell's content, "=..." is a formula, "'..." is text.
 	"cells.set": { readonly sheet: SheetId; readonly cells: SheetCellInputs }
 	"cells.clear": { readonly sheet: SheetId; readonly ranges: readonly SheetRange[]; readonly what: "contents" | "formats" | "all" }
+	// Ctrl+Shift+Enter: `entry`, a formula as typed, entered as one legacy array formula over `range` (a single cell of
+	// an existing multi-cell array formula enters over that array's range). Refused "formula" for an entry that is no
+	// formula.
+	"cells.array": { readonly sheet: SheetId; readonly range: SheetRange; readonly entry: string }
 	"format.apply": { readonly sheet: SheetId; readonly ranges: readonly SheetRange[]; readonly patch: SheetFormatPatch }
 	"axis.insert": SheetAxisMove
 	"axis.delete": SheetAxisMove
@@ -712,6 +730,7 @@ export type SheetCommand = { [T in SheetCommandType]: SheetCommandOf<T> }[SheetC
 // Excel applies them to every sheet of a group.
 export const SHEET_GROUP_COMMANDS: ReadonlySet<SheetCommandType> = new Set<SheetCommandType>([
 	"cells.set",
+	"cells.array",
 	"cells.clear",
 	"format.apply",
 	"format.borders",
@@ -729,7 +748,8 @@ export interface SheetQueryMap {
 		request: { readonly sheet: SheetId; readonly range: SheetRange; readonly cut: boolean }
 		result: { readonly clip: number; readonly text: string } | { readonly refused: "tooLarge" }
 	}
-	// Matches in order from `from` (exclusive), row by row, wrapping round; at most `limit` and a `more` flag.
+	// Matches in order from `from` (exclusive), row by row (or column by column), wrapping round; at most `limit` and a
+	// `more` flag.
 	find: {
 		request: {
 			readonly scope: { readonly sheet: SheetId } | "workbook"
@@ -739,7 +759,15 @@ export interface SheetQueryMap {
 			readonly text: string
 			readonly matchCase: boolean
 			readonly wholeCell: boolean
-			readonly lookIn: "values" | "formulas"
+			// What a cell is matched by: what it shows, what was typed, its note, or its threaded comments (any one of
+			// a thread's comments).
+			readonly lookIn: "values" | "formulas" | "notes" | "comments"
+			// Excel's "Search: By Columns": down each column, the columns left to right. By rows when absent.
+			readonly byColumns?: boolean
+			// Excel's "Choose Format From Cell": only cells of this format (font, fill, borders, alignment, number
+			// format), as the find.format query keys it. With it, an empty `text` matches every cell of that format, a
+			// format-only cell too.
+			readonly format?: string
 			readonly from?: SheetCell
 			// Where the walk starts: after `from` (the default), round to `from` itself; or at `from`, round to the cell
 			// before it; or "before": the matches before `from` (the walk at it), the last `limit` of them.
@@ -1125,8 +1153,14 @@ export interface SheetOpenOptions {
 	readonly settings?: SheetSessionSettings
 	// The file's password to modify was given: fileSharing does not make it view-only.
 	readonly writeUnlocked?: boolean
+	// The user chose to edit a digitally signed file: it is not view-only for its signatures, and the first save that
+	// changes anything drops them (they would no longer verify).
+	readonly editSigned?: boolean
 	// The in-thread host's slices (a worker host slices on its own).
 	readonly slicing?: Slicing
+	// A worker host's macrotask turns, where `slicing` is absent: work that ends once another call is queued (its
+	// caller asks again) yields at them, as requests reach a worker only between turns.
+	readonly turns?: Slicing
 	readonly signal?: SheetAbortSignal
 }
 

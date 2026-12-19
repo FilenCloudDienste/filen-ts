@@ -268,6 +268,16 @@ describe("an ODS session", () => {
 		expect([...(layout.protection?.allows ?? [])]).toEqual(["selectUnlockedCells"])
 		session.close()
 	})
+
+	it("does not offer named cell styles, which the file would not keep", async () => {
+		const { session } = await open({ body: table("One", NUMBERS([1])) })
+		const range = { startRow: 0, startCol: 0, endRow: 0, endCol: 0 }
+
+		expect(await session.intent()).toEqual({ state: "writable" })
+		expect((await session.command({ type: "cellStyle.apply", sheet: 0, ranges: [range], name: "Good" })).ok).toBe(false)
+		expect((await session.command({ type: "cellStyle.define", sheet: 0, row: 0, col: 0, name: "Mine" })).ok).toBe(false)
+		session.close()
+	})
 })
 
 describe("an ODS save under way", () => {

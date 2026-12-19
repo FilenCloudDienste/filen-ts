@@ -2,6 +2,7 @@ import type { Mark, MarkType } from "prosemirror-model"
 import { docxSchema, type ColorAttrs } from "../edit/schema"
 import type { RunBase } from "../edit/formatting"
 import { partReader } from "../model/reader"
+import { MAX_TEXT_SCALE } from "../props/index"
 import { decodeUtf8 } from "../../xml/index"
 import { Ns } from "../model/namespaces"
 import { Names, Out, freshContainer, spliceChildren, startTagWith } from "./markup"
@@ -18,15 +19,23 @@ const ELEMENTS: ReadonlyMap<MarkType, readonly string[]> = new Map<MarkType, rea
 	[marks.underline, ["u"]],
 	[marks.strike, ["strike"]],
 	[marks.double_strike, ["dstrike"]],
+	[marks.outline, ["outline"]],
+	[marks.shadow, ["shadow"]],
+	[marks.emboss, ["emboss"]],
+	[marks.imprint, ["imprint"]],
 	[marks.caps, ["caps"]],
 	[marks.small_caps, ["smallCaps"]],
+	[marks.vanish, ["vanish"]],
 	[marks.vert_align, ["vertAlign"]],
 	[marks.color, ["color"]],
 	[marks.highlight, ["highlight"]],
 	[marks.shading, ["shd"]],
 	[marks.font, ["rFonts"]],
 	[marks.size, ["sz", "szCs"]],
+	[marks.scale, ["w"]],
 	[marks.spacing, ["spacing"]],
+	[marks.kern, ["kern"]],
+	[marks.position, ["position"]],
 	[marks.lang, ["lang"]],
 	[marks.no_proof, ["noProof"]],
 	[marks.web_hidden, ["webHidden"]]
@@ -103,8 +112,13 @@ export function elementsOf(names: Names, type: MarkType, mark: Mark | undefined)
 		}
 		case marks.strike:
 		case marks.double_strike:
+		case marks.outline:
+		case marks.shadow:
+		case marks.emboss:
+		case marks.imprint:
 		case marks.caps:
 		case marks.small_caps:
+		case marks.vanish:
 		case marks.no_proof:
 		case marks.web_hidden: {
 			const local = locals[0] ?? ""
@@ -161,10 +175,16 @@ export function elementsOf(names: Names, type: MarkType, mark: Mark | undefined)
 			out.set("szCs", a["cs"] === null ? "" : names.val("szCs", String(a["cs"])))
 
 			break
+		case marks.scale:
 		case marks.spacing:
-			out.set("spacing", names.val("spacing", String(a["value"])))
+		case marks.kern:
+		case marks.position: {
+			const local = locals[0] ?? ""
+
+			out.set(local, names.val(local, String(a["value"])))
 
 			break
+		}
 		case marks.lang:
 			out.set(
 				"lang",
@@ -228,6 +248,19 @@ function checkMark(mark: Mark): void {
 			break
 		case marks.spacing:
 			integer("w:spacing", a["value"])
+
+			break
+		// ST_TextScale, ST_HpsMeasure, ST_SignedHpsMeasure.
+		case marks.scale:
+			integer("w:w", a["value"], 1, MAX_TEXT_SCALE)
+
+			break
+		case marks.kern:
+			integer("w:kern", a["value"], 0)
+
+			break
+		case marks.position:
+			integer("w:position", a["value"])
 
 			break
 	}

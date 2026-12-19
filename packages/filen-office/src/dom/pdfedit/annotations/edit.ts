@@ -1,11 +1,15 @@
-import type { PDFAnnotation, PDFDocument, PDFPage } from "mupdf"
+import type { PDFAnnotation, PDFDocument, PDFObject, PDFPage } from "mupdf"
 import {
+	calloutEnd,
 	clamp01,
+	formatMeasure,
 	mapPoint,
+	measureAmount,
 	normalizeRect,
 	translateRect,
 	type PdfAnnotationRef,
 	type PdfLineEnding,
+	type PdfMeasureKind,
 	type PdfPoint,
 	type PdfRect,
 	type PdfRgb,
@@ -28,6 +32,7 @@ import {
 	requireAnnotation,
 	requireUnlocked,
 	stampModified,
+	textOf,
 	userDelta
 } from "./shared"
 
@@ -135,6 +140,89 @@ export function moveAnnotation(document: PDFDocument, ref: PdfAnnotationRef, dx:
 	return [ref.page]
 }
 
+// Points a callout's leader at `anchor`: its line runs from there to the middle of the box's side facing it, as
+// addCallout draws it. Anything but a callout is refused.
+export function setCalloutAnchor(document: PDFDocument, ref: PdfAnnotationRef, anchor: PdfPoint, now: Date): readonly number[] {
+	const { annotation } = editable(document, ref)
+	const line = annotation.getType() === "FreeText" ? annotation.getObject().get("CL") : null
+
+	if (line === null || !line.isArray() || (line.length !== 4 && line.length !== 6))
+		throw new PdfAnnotationError("unsupported", "only a callout has an anchor")
+
+	const at: [number, number] = [finite(anchor[0], "anchor"), finite(anchor[1], "anchor")]
+	const [endX, endY] = calloutEnd(rectOf(annotation.getRect()), at)
+
+	annotation.setCalloutLine([at, [endX, endY]])
+	stampModified(annotation, now)
+	annotation.update()
+
+	return [ref.page]
+}
+
+const MEASURE_KINDS: ReadonlyMap<string, PdfMeasureKind> = new Map([
+	["LineDimension", "distance"],
+	["PolyLineDimension", "perimeter"],
+	["PolygonDimension", "area"]
+])
+
+// The keys of a number format formatMeasure reproduces (ISO 32000-2 §12.9.2, table 268): a unit, a factor, decimal
+// display at the default precision of two places.
+const PLAIN_FORMAT_KEYS: ReadonlySet<string> = new Set(["Type", "U", "C", "F", "D"])
+const DEFAULT_PRECISION = 100
+
+// The conversion factor and unit label of a /Measure array holding one plain decimal number format (as addMeasure
+// writes). Null for anything formatMeasure would show differently: chained formats (feet then inches), fractions,
+// another precision, separators, prefixes or suffixes, or an unreadable entry.
+function numberFormat(formats: PDFObject): { readonly factor: number; readonly unit: string } | null {
+	const only = formats.isArray() && formats.length === 1 ? formats.get(0) : null
+
+	if (only === null || !only.isDictionary()) return null
+
+	let plain = true
+
+	only.forEach((_, key) => {
+		if (typeof key !== "string" || !PLAIN_FORMAT_KEYS.has(key)) plain = false
+	})
+
+	const factor = only.get("C")
+	const unit = textOf(only.get("U"))
+	const display = only.get("F")
+	const precision = only.get("D")
+
+	if (
+		!plain ||
+		!factor.isNumber() ||
+		!Number.isFinite(factor.asNumber()) ||
+		unit === null ||
+		!(display.isNull() || (display.isName() && display.asName() === "D")) ||
+		!(precision.isNull() || (precision.isNumber() && precision.asNumber() === DEFAULT_PRECISION))
+	)
+		return null
+
+	return { factor: factor.asNumber(), unit }
+}
+
+// A measurement's text measured again after its points changed (a resize), from its own rectilinear /Measure: the
+// x-axis factor converts points, the distance or area format's factor and unit finish it. A measure with its own
+// y-axis scale (/Y), or formats formatMeasure can't reproduce, keeps its text rather than lose its precision.
+function remeasure(annotation: PDFAnnotation, all: readonly (readonly PdfPoint[])[]): void {
+	const object = annotation.getObject()
+	const intent = object.get("IT")
+	const kind = intent.isName() ? MEASURE_KINDS.get(intent.asName()) : undefined
+	const measure = object.get("Measure")
+
+	if (kind === undefined || !measure.isDictionary() || textOf(measure.get("Subtype")) !== "RL" || !measure.get("Y").isNull()) return
+
+	const axis = numberFormat(measure.get("X"))
+	const shown = numberFormat(measure.get(kind === "area" ? "A" : "D"))
+
+	if (axis === null || shown === null) return
+
+	const value = measureAmount(kind, all[0] ?? [], axis.factor) * shown.factor
+
+	annotation.setContents(formatMeasure(value, shown.unit))
+}
+
 // Gives an annotation the bounds `rect` (as listAnnotations reports them): a rect type takes it as its rect; a points
 // type has its points scaled into it, keeping the margin its stroke adds around them. Sticky notes keep their icon
 // size and only move.
@@ -162,10 +250,10 @@ export function resizeAnnotation(document: PDFDocument, ref: PdfAnnotationRef, r
 			target[3] - (outer[3] - inner[3])
 		])
 
-		setPoints(
-			annotation,
-			all.map(stroke => stroke.map(point => mapPoint(point, inner, to)))
-		)
+		const next = all.map(stroke => stroke.map(point => mapPoint(point, inner, to)))
+
+		setPoints(annotation, next)
+		remeasure(annotation, next)
 	} else {
 		throw new PdfAnnotationError("unsupported", `${type} annotations can't be resized`)
 	}

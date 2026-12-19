@@ -9,6 +9,7 @@ import { isAttachedCap } from "../dropCap"
 import { LIST_FORMATS } from "../lists"
 import { NOTE_RESTARTS, NUMBER_FORMATS } from "../numberFormats"
 import { MAX_COLUMNS } from "../tables"
+import { masterStartType } from "../pages"
 import { dateCode, decodeAnchor, FIELDS_AS_TEXT, referenceCode } from "../translator"
 import type { OdtTranslation } from "../types"
 import { jpegSize } from "../translate"
@@ -600,7 +601,7 @@ class OdtWrite {
 
 			// No page layout, or the unnamed default one (style:default-page-layout) of a document without master pages.
 			if (layout === undefined || (layout === "" && this.plan.sheet.masterPages.size === 0)) {
-				this.firstPageLayout(edited, before.length)
+				this.firstPageLayout(section, edited, before.length)
 
 				return
 			}
@@ -774,7 +775,7 @@ class OdtWrite {
 
 	// A document without master pages shows a default page (Part 3 §16.9): set up, it gains a page layout and the
 	// master page that names it, the first, which every page without one of its own takes (§16.5).
-	private firstPageLayout(edited: number, sections: number): void {
+	private firstPageLayout(section: number, edited: number, sections: number): void {
 		const styles = this.plan.stylesDocument
 		const namespaces = new Namespaces(styles)
 		const root = styles.documentElement()
@@ -810,22 +811,40 @@ class OdtWrite {
 			eDoc.attribute(cols, "w:equalWidth")
 		)
 
+		const tDoc = this.doc.tBody
+		const numbering = childNamed(tDoc, section, "lnNumType")
+
+		// Line numbering is the document's (text:linenumbering-configuration): kept as it was, never removed.
+		if (numbering >= 0 && childNamed(eDoc, edited, "lnNumType") < 0)
+			throw new OdtWriteRefusal("sections", "the section property lnNumType")
+
+		// The side the pages start on is the default page layout's (style:page-usage), kept on the layout set up anew.
+		const side = this.plan.sheet.defaultPageLayout?.usage
+		const start = masterStartType(this.plan.sheet, "")
+		// A missing w:type is nextPage; the layout written keeps the start type it had, so no other is taken.
+		const type = eDoc.attribute(childNamed(eDoc, edited, "type"), "w:val") ?? "nextPage"
+
+		if (type !== start) throw new OdtWriteRefusal("sections", `a ${type} section start`)
+
 		for (let child = eDoc.firstChildElement(edited); child >= 0; child = eDoc.nextSiblingElement(child)) {
 			const local = eDoc.localName(child)
 
-			if (local !== "pgSz" && local !== "pgMar" && local !== "cols" && local !== "type" && !NOTE_PROPERTIES.has(local))
+			if (local === "lnNumType" && numbering >= 0 && canonicalElement(tDoc, numbering) === canonicalElement(eDoc, child)) continue
+			if (local === "type") continue
+			if (local !== "pgSz" && local !== "pgMar" && local !== "cols" && !NOTE_PROPERTIES.has(local))
 				throw new OdtWriteRefusal("sections", `the section property ${local}`)
 		}
 
 		const properties = `<style:page-layout-properties fo:page-width="${twipsPoints(value("pgSz", "w"))}" fo:page-height="${twipsPoints(value("pgSz", "h"))}" style:print-orientation="${eDoc.attribute(childNamed(eDoc, edited, "pgSz"), "w:orient") === "landscape" ? "landscape" : "portrait"}" fo:margin-top="${twipsPoints(value("pgMar", "top"))}" fo:margin-bottom="${twipsPoints(value("pgMar", "bottom"))}" fo:margin-left="${twipsPoints(value("pgMar", "left"))}" fo:margin-right="${twipsPoints(value("pgMar", "right"))}"${columns === "" ? "/>" : `>${columns}</style:page-layout-properties>`}`
 		const registry = this.styles.registry
-		// Mirrored as the edit set the document, else as the source's default page layout was (Pages: no master page).
-		const mirrored = this.doc.mirror ?? this.plan.sheet.defaultPageLayout?.usage === "mirrored"
+		// Right or left pages only as the source's default page layout was; else mirrored as the edit set the document,
+		// else as that layout was (Pages: no master page).
+		const usage = side === "right" || side === "left" ? side : (this.doc.mirror ?? side === "mirrored") ? "mirrored" : undefined
 		const layout = registry.element(
-			`page-layout\u0000${mirrored ? "mirrored\u0000" : ""}${properties}`,
+			`page-layout\u0000${usage === undefined ? "" : `${usage}\u0000`}${properties}`,
 			"pm",
 			name =>
-				`<style:page-layout${this.styles.declarations} style:name="${esc(name)}"${mirrored ? ' style:page-usage="mirrored"' : ""}>${properties}</style:page-layout>`
+				`<style:page-layout${this.styles.declarations} style:name="${esc(name)}"${usage === undefined ? "" : ` style:page-usage="${usage}"`}>${properties}</style:page-layout>`
 		)
 		const master = registry.name("Standard")
 		const page = `<style:master-page${this.styles.declarations} style:name="${esc(master)}" style:page-layout-name="${esc(layout)}"/>`
@@ -1343,16 +1362,19 @@ class OdtWrite {
 				throw new OdtWriteRefusal("sections", "a section break before something other than a paragraph or a table")
 			}
 
-			const type = doc.eBody.attribute(childNamed(doc.eBody, node, "type"), "w:val") ?? "nextPage"
-
-			if (type !== "nextPage") throw new OdtWriteRefusal("sections", `a ${type} section break (a page style starts on a new page)`)
-
 			// The section the break splits is the next one both have: its master page, copied under a new name.
 			const following = after.slice(e + 1).findIndex((_node, k) => matched.has(e + 1 + k))
 			const source = following < 0 ? -1 : match.indexOf(e + 1 + following)
 			const section = sections[source]
 
 			if (section === undefined) throw new OdtWriteRefusal("sections", "a section break in a section the writer cannot place")
+
+			const type = doc.eBody.attribute(childNamed(doc.eBody, node, "type"), "w:val") ?? "nextPage"
+
+			// A page style starts on a new page: the next one, or the side a page style for one side only starts on
+			// (style:page-usage), which the part before the break keeps from the section it splits.
+			if (type !== "nextPage" && type !== masterStartType(this.plan.sheet, section.start ?? section.master))
+				throw new OdtWriteRefusal("sections", `a ${type} section break (a page style starts on a new page)`)
 			// Header and footer references the next section leaves out are the new one's (ECMA-376 Part 1 §17.10.5).
 			const setup = (sectPr: number, references: boolean): string => {
 				let out = ""
@@ -1704,11 +1726,16 @@ class OdtWrite {
 			)
 				continue
 			if (local === "pgNumType" && splitSection) continue
-			// Starting on a new page is what a section does without w:type.
+			const wasType = was.get("type")?.get("val") ?? "nextPage"
+			const nowType = now.get("type")?.get("val") ?? "nextPage"
+
+			// Starting on a new page is what a section does without w:type. The part of a split section after the
+			// break starts on a copy of its page style: on the side a page style for one side only starts on
+			// (style:page-usage), the source's oddPage or evenPage.
 			if (
 				local === "type" &&
-				(was.get(local)?.get("val") ?? "nextPage") === "nextPage" &&
-				(now.get(local)?.get("val") ?? "nextPage") === "nextPage"
+				(wasType === "nextPage" || (splitSection && (wasType === "oddPage" || wasType === "evenPage"))) &&
+				nowType === "nextPage"
 			)
 				continue
 			if (JSON.stringify([...(was.get(local) ?? [])]) !== JSON.stringify([...(now.get(local) ?? [])])) {
@@ -3098,7 +3125,7 @@ class OdtWrite {
 			for (let child = tDoc.firstChildElement(at); child >= 0; child = tDoc.nextSiblingElement(child)) {
 				const local = tDoc.localName(child)
 
-				if (local === "drawing") {
+				if (isDrawing(local)) {
 					drawings.push(drawingKey(tDoc, child, this.doc.tRels, this.plan.translation))
 					drawingNodes.push(child)
 				} else if (local === "fldSimple" && fieldAtom(tDoc, child)) fields.push(fieldKey(tDoc, child))
@@ -3216,7 +3243,7 @@ class OdtWrite {
 					for (let child = doc.tBody.firstChildElement(node); child >= 0; child = doc.tBody.nextSiblingElement(child)) {
 						const local = doc.tBody.localName(child)
 
-						if (local === "drawing") {
+						if (isDrawing(local)) {
 							drawings.push(drawingKey(doc.tBody, child, doc.tRels, plan.translation))
 							drawingNodes.push(child)
 						} else if (local === "footnoteReference" || local === "endnoteReference") {
@@ -4621,7 +4648,7 @@ class OdtWrite {
 		const fields: string[] = []
 		const walk = (at: number): void => {
 			for (let child = document.firstChildElement(at); child >= 0; child = document.nextSiblingElement(child)) {
-				if (document.localName(child) === "drawing") nested.push(child)
+				if (isDrawing(document.localName(child))) nested.push(child)
 				else if (document.localName(child) === "fldSimple" && fieldAtom(document, child)) fields.push(fieldKey(document, child))
 				else walk(child)
 			}
@@ -4798,7 +4825,7 @@ class OdtWrite {
 		for (let k = unit.origin.first; k < unit.origin.first + unit.origin.count; k++) {
 			const walk = (node: number): void => {
 				for (let child = doc.tBody.firstChildElement(node); child >= 0; child = doc.tBody.nextSiblingElement(child)) {
-					if (doc.tBody.localName(child) === "drawing") drawings.push(child)
+					if (isDrawing(doc.tBody.localName(child))) drawings.push(child)
 					else walk(child)
 				}
 			}
@@ -5731,6 +5758,11 @@ function inList(tree: UnitTree, node: number): boolean {
 	}
 
 	return false
+}
+
+// What a source frame translates to: a drawing, or an equation (a formula object anchored as a character).
+function isDrawing(local: string): boolean {
+	return local === "drawing" || local === "oMath"
 }
 
 // A drawing's key: its markup without the ids that only number drawings, pictures by the package entry they show.

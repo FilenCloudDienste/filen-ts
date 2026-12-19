@@ -2,7 +2,7 @@ import { Fragment, Slice, type Node, type ResolvedPos } from "prosemirror-model"
 import { AllSelection, TextSelection, type EditorState, type Transaction } from "prosemirror-state"
 import { ReplaceStep, canJoin } from "prosemirror-transform"
 import { withCaretRunProperties, type MathRun } from "../../math"
-import type { Action, Bullet, Paragraph, ParaProps, RunProps, TextBody } from "../../model"
+import type { Action, Bullet, Effect, FillProps, LineProps, Paragraph, ParaProps, RunProps, TextBody } from "../../model"
 import type { LevelCarry } from "../../output"
 import { NO_ORIGIN, RUN_MARK, presentationTextSchema, runPropsOf } from "../../text/schema"
 import { sameDigest } from "../changes"
@@ -105,15 +105,10 @@ export function caretRunProps(state: EditorState): RunProps {
 	return runPropsOf(marks, $from.parent.attrs["endRPr"] as RunProps | null)
 }
 
-// Every run in [from, to) mapped through `map` (given its local and shown props); atoms' rPr too. Paragraph marks of
+// Every run in [from, to) mapped through `map` (given its local and shown props, and what any local props would show
+// there); atoms' rPr too. Paragraph marks of
 // paragraphs whose end lies inside the range (or that are empty and touched) follow.
-function mapRuns(
-	tr: Transaction,
-	from: number,
-	to: number,
-	defaults: TextDefaults,
-	map: (local: RunProps, shown: RunProps) => RunProps
-): void {
+function mapRuns(tr: Transaction, from: number, to: number, defaults: TextDefaults, map: RunMap): void {
 	const doc = tr.doc
 	const edits: { readonly from: number; readonly to: number; readonly rPr: RunProps }[] = []
 	const atoms: { readonly pos: number; readonly node: Node; readonly rPr: RunProps }[] = []
@@ -126,7 +121,11 @@ function mapRuns(
 			if ((end <= to && end >= from) || node.content.size === 0) {
 				const endRPr = (node.attrs["endRPr"] as RunProps | null) ?? {}
 
-				marks.push({ pos, node, endRPr: map(endRPr, effectiveRunProps(endRPr, node, defaults)) })
+				marks.push({
+					pos,
+					node,
+					endRPr: map(endRPr, effectiveRunProps(endRPr, node, defaults), props => effectiveRunProps(props, node, defaults))
+				})
 			}
 
 			return true
@@ -140,12 +139,16 @@ function mapRuns(
 			edits.push({
 				from: Math.max(from, pos),
 				to: Math.min(to, pos + node.nodeSize),
-				rPr: map(local, effectiveRunProps(local, parent, defaults))
+				rPr: map(local, effectiveRunProps(local, parent, defaults), props => effectiveRunProps(props, parent, defaults))
 			})
 		} else if (node.type.name === "br" || node.type.name === "field") {
 			const local = node.attrs["rPr"] as RunProps
 
-			atoms.push({ pos, node, rPr: map(local, effectiveRunProps(local, parent, defaults)) })
+			atoms.push({
+				pos,
+				node,
+				rPr: map(local, effectiveRunProps(local, parent, defaults), props => effectiveRunProps(props, parent, defaults))
+			})
 		}
 
 		return false
@@ -157,7 +160,9 @@ function mapRuns(
 }
 
 // Maps the run properties of the selection (the word around a caret; else what is typed next).
-export function mapRunProps(defaults: TextDefaults, map: (local: RunProps, shown: RunProps) => RunProps): TextCommand {
+type RunMap = (local: RunProps, shown: RunProps, showing: (local: RunProps) => RunProps) => RunProps
+
+export function mapRunProps(defaults: TextDefaults, map: RunMap): TextCommand {
 	return (state, dispatch) => {
 		const selection = state.selection
 		let { from, to } = selection
@@ -169,7 +174,9 @@ export function mapRunProps(defaults: TextDefaults, map: (local: RunProps, shown
 				if (dispatch !== undefined) {
 					const $from = selection.$from
 					const local = caretRunProps(state)
-					const next = map(local, effectiveRunProps(local, $from.parent, defaults))
+					const next = map(local, effectiveRunProps(local, $from.parent, defaults), props =>
+						effectiveRunProps(props, $from.parent, defaults)
+					)
 					const tr = state.tr.setStoredMarks([RUN_MARK.create({ rPr: next })])
 
 					// An empty paragraph's mark is what it shows (and what PowerPoint saves for it).
@@ -199,6 +206,64 @@ export function mapRunProps(defaults: TextDefaults, map: (local: RunProps, shown
 
 export function setRunProps(patch: RunPatch, defaults: TextDefaults = NO_DEFAULTS): TextCommand {
 	return mapRunProps(defaults, local => patched(local, patch))
+}
+
+const TEXT_BLACK: FillProps = { kind: "solid", color: { kind: "scheme", slot: "tx1" } }
+
+// The text outline (a:ln on a:rPr): `line`'s fields over each run's shown outline, the rest of it kept; "none" takes
+// it off. An outline without a fill (none shown before) takes the run's text fill, else Text 1, so a weight or dash
+// picked alone draws.
+export function patchRunLine(line: LineProps | "none", defaults: TextDefaults = NO_DEFAULTS): TextCommand {
+	return mapRunProps(defaults, (local, shown) => {
+		if (line === "none") return { ...local, ln: "none" }
+
+		const base: LineProps = shown.ln === undefined || shown.ln === "none" ? {} : shown.ln
+		// A preset dash and a custom one are one choice (CT_LineProperties): either given replaces both.
+		const { dash: _dash, custDash: _custDash, ...undashed } = base
+		const merged: LineProps = { ...(line.dash !== undefined || line.custDash !== undefined ? undashed : base), ...line }
+		const fill =
+			merged.fill !== undefined && merged.fill !== "none"
+				? merged.fill
+				: shown.fill !== undefined && shown.fill !== "none"
+					? shown.fill
+					: TEXT_BLACK
+
+		return { ...local, ln: { ...merged, fill } }
+	})
+}
+
+// The text effects (a:effectLst on a:rPr): each run's shown effects of `kinds` replaced by `effects` (none: taken
+// off), the others kept. Effects a reader does not model are not carried into the written list.
+export function patchRunEffects(
+	kinds: readonly Effect["kind"][],
+	effects: readonly Effect[],
+	defaults: TextDefaults = NO_DEFAULTS
+): TextCommand {
+	return mapRunProps(defaults, (local, shown) => ({
+		...local,
+		effects: { effects: [...(shown.effects?.effects ?? []).filter(effect => !kinds.includes(effect.kind)), ...effects] }
+	}))
+}
+
+// A WordArt style (or Clear WordArt: `style` undefined): the text fill, outline and effects set together. Clearing
+// gives the run back its inherited fill, and writes no outline and no effects only where the inherited style would
+// still show some.
+export function setRunWordArt(
+	style: { readonly fill: FillProps; readonly ln: LineProps | "none"; readonly effects: readonly Effect[] } | undefined,
+	defaults: TextDefaults = NO_DEFAULTS
+): TextCommand {
+	return mapRunProps(defaults, (local, _shown, showing) => {
+		if (style !== undefined) return { ...local, fill: style.fill, ln: style.ln, effects: { effects: style.effects } }
+
+		const { fill: _fill, ln: _ln, effects: _effects, ...rest } = local
+		const inherited = showing(rest)
+
+		return {
+			...rest,
+			...(inherited.ln === undefined || inherited.ln === "none" ? {} : { ln: "none" as const }),
+			...((inherited.effects?.effects.length ?? 0) === 0 ? {} : { effects: { effects: [] } })
+		}
+	})
 }
 
 // The shown run properties over the selection (or at the caret): each property's value where every run agrees,
@@ -319,7 +384,7 @@ export function clearFormatting(defaults: TextDefaults = NO_DEFAULTS): TextComma
 	}))
 }
 
-// A link on the selected text: a URL (http, https or mailto, §1.11.1; stored as the save proof's classifier reads it,
+// A link on the selected text: a URL (http, https or mailto; stored as the save proof's classifier reads it,
 // presentationHref) or a slide; undefined removes it.
 export function setHyperlink(link: Action | undefined, defaults: TextDefaults = NO_DEFAULTS): TextCommand {
 	const action = link === undefined ? undefined : linkable(link)

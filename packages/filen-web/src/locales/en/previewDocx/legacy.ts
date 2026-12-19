@@ -45,6 +45,12 @@ export const previewDocxLegacy = {
 	previewDocxLegacyDamaged: "Some damaged content could not be read",
 	/** Docx viewer — not-converted list item: the document's macros (a VBA project), which a .docx cannot contain */
 	previewDocxLegacyMacros: "Its macros (a VBA project), which a .docx can't hold",
+	/** Docx viewer — not-converted list item: the digital signature of the document's macros, which could not be carried over (the copy's macros are unsigned) */
+	previewDocxLegacyMacroSignature: "The digital signature of its macros, which could not be kept",
+	/** Docx viewer — not-converted list item: some of the several digital signatures of the document's macros could not be carried over while another was (the copy's macros stay signed) */
+	previewDocxLegacyMacroSignaturePartial_one: "{{count}} of the digital signatures of its macros, which could not be kept",
+	/** Docx viewer — as previewDocxLegacyMacroSignaturePartial_one, for several */
+	previewDocxLegacyMacroSignaturePartial_other: "{{count}} of the digital signatures of its macros, which could not be kept",
 	/** Docx viewer — not-converted list item: a Word 97–2003 template's AutoText entries (reusable text), not carried over */
 	previewDocxLegacyAutoText: "Its AutoText entries, which a .docx copy doesn't keep",
 	/** Docx viewer — toolbar button and confirm button: save a Word 97–2003 document as a .docx copy next to it */
@@ -62,5 +68,23 @@ export const previewDocxLegacy = {
 	/** Docx viewer — toast after Save as .docx; {{name}} is the new file's name */
 	previewDocxSavedAsDocx: "Saved as {{name}}",
 	/** Docx viewer — toast when Save as .docx failed */
-	previewDocxSaveAsDocxFailed: "This document could not be saved as .docx"
+	previewDocxSaveAsDocxFailed: "This document could not be saved as .docx",
+	/** Docx viewer — the Word 97–2003 badge's popover for a document with macros (a VBA project): how to edit it, keeping the macros in a macro-enabled .docm copy */
+	previewDocxLegacyBodyMacros:
+		"Converted so it can be shown here, read-only. Save it as .docm to get a copy you can edit that keeps its macros.",
+	/** Docx viewer — toolbar button and confirm button: save a Word 97–2003 document with macros as a macro-enabled .docm copy next to it */
+	previewDocxSaveAsDocm: "Save as .docm",
+	/** Docx viewer — the Save as .docm confirm dialog's title */
+	previewDocxSaveAsDocmTitle: "Save as .docm?",
+	/** Docx viewer — the Save as .docm confirm dialog's body: the copy is a macro-enabled Word document holding the original's macros */
+	previewDocxSaveAsDocmBody:
+		"A macro-enabled copy in the current Word format is saved next to this file and opened. It keeps the document's macros. This file stays as it is.",
+	/** Docx viewer — the Save as .docm confirm dialog, added when the signature of the document's macros could not be carried over */
+	previewDocxSaveAsDocmUnsigned:
+		"Its macros are kept without their digital signature, so settings that allow only signed macros block them.",
+	/** Docx viewer — the Save as .docm confirm dialog, added when one of several signatures of the document's macros could not be carried over while another was */
+	previewDocxSaveAsDocmPartlySigned:
+		"Its macros stay signed, but not with all of their digital signatures, so some Word versions may treat them as unsigned.",
+	/** Docx viewer — toast when Save as .docm failed */
+	previewDocxSaveAsDocmFailed: "This document could not be saved as .docm"
 } as const

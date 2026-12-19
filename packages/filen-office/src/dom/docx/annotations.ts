@@ -5,6 +5,7 @@ import type {
 	EditAnnotationRevisionTarget,
 	EditAnnotationRun
 } from "../../core/docx/paged/annotations"
+import { sameRevisionMarks } from "../../core/docx/layout/styles"
 
 // A document's comments and tracked changes as plain data, with where they sit on the laid-out pages: what
 // an app needs to draw margin balloons, change bars and highlighted ranges in its own UI. The geometry is
@@ -142,6 +143,76 @@ export function markupInfo(mode: DocxMarkupMode): DocxMarkupInfo {
 // Untrusted input (a bridge message) to a mode, or undefined.
 export function parseDocxMarkupMode(value: unknown): DocxMarkupMode | undefined {
 	return DOCX_MARKUP_MODES.find(info => info.mode === value)?.mode
+}
+
+// What the markup shows of comments and tracked changes (Word's Review > Show Markup): comments, insertions and
+// deletions (moves with them), formatting changes, and the reviewers (names, trimmed) whose comments and changes
+// are left out. Within the mode's own markup: a mode showing no comments shows none whatever the filter says.
+export interface DocxMarkupFilter {
+	readonly comments: boolean
+	readonly insertionsDeletions: boolean
+	readonly formatting: boolean
+	readonly hiddenAuthors: ReadonlySet<string>
+}
+
+export const DOCX_MARKUP_FILTER_ALL: DocxMarkupFilter = {
+	comments: true,
+	insertionsDeletions: true,
+	formatting: true,
+	hiddenAuthors: new Set()
+}
+
+// Whether the filter leaves everything shown.
+export function markupFilterAll(filter: DocxMarkupFilter): boolean {
+	return filter.comments && filter.insertionsDeletions && filter.formatting && filter.hiddenAuthors.size === 0
+}
+
+// Whether two filters mark the same changes in the Markup view (comments and formatting changes lay nothing out).
+export function sameMarkupLayout(a: DocxMarkupFilter, b: DocxMarkupFilter): boolean {
+	return sameRevisionMarks(a, b)
+}
+
+// Reviewers a filter may name: more are dropped.
+const MAX_FILTER_AUTHORS = 4096
+
+// Untrusted input (a bridge or worker message) to a filter, or undefined (everything shown): flags that are not
+// booleans show, names that are not strings are dropped.
+export function parseDocxMarkupFilter(value: unknown): DocxMarkupFilter | undefined {
+	if (typeof value !== "object" || value === null) return undefined
+
+	const read = value as Readonly<Record<string, unknown>>
+	const names: unknown = read["hiddenAuthors"]
+	const hiddenAuthors = new Set<string>()
+
+	if (names instanceof Set || Array.isArray(names)) {
+		for (const name of names as Iterable<unknown>) {
+			if (hiddenAuthors.size >= MAX_FILTER_AUTHORS) break
+			if (typeof name === "string") hiddenAuthors.add(name.trim())
+		}
+	}
+
+	const filter: DocxMarkupFilter = {
+		comments: read["comments"] !== false,
+		insertionsDeletions: read["insertionsDeletions"] !== false,
+		formatting: read["formatting"] !== false,
+		hiddenAuthors
+	}
+
+	return markupFilterAll(filter) ? undefined : filter
+}
+
+function authorShown(filter: DocxMarkupFilter, name: string | undefined): boolean {
+	return filter.hiddenAuthors.size === 0 || !filter.hiddenAuthors.has(name?.trim() ?? "")
+}
+
+// Whether a comment thread whose first comment is by `author` shows.
+export function markupShowsComment(filter: DocxMarkupFilter, author: string | undefined): boolean {
+	return filter.comments && authorShown(filter, author)
+}
+
+// Whether a tracked change of `kind` by `author` shows.
+export function markupShowsRevision(filter: DocxMarkupFilter, kind: DocxRevisionKind, author: string | undefined): boolean {
+	return (kind === "formatting" ? filter.formatting : filter.insertionsDeletions) && authorShown(filter, author)
 }
 
 // Authors' colours cycle through this many --fo-revision-<n> variables (1-based).

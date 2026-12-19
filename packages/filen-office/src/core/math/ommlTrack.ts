@@ -556,9 +556,18 @@ export function resolveTree(root: XElement, select: (mark: XElement) => boolean,
 	return resolved === null ? null : normalizedTree(resolved)
 }
 
-// The revisions of the change named `id` (all of them without one); undefined when the equation has no such change.
-export function changeSelector(root: XElement, id: string | undefined): ((mark: XElement) => boolean) | undefined {
+// The revisions of the change named `id` (those named in a set; all of them without one); undefined when the equation
+// has no such change.
+export function changeSelector(root: XElement, id: string | ReadonlySet<string> | undefined): ((mark: XElement) => boolean) | undefined {
 	if (id === undefined) return () => true
+
+	if (typeof id !== "string") {
+		const marks = new Set<XElement>()
+
+		for (const group of changeGroups(root)) if (id.has(group.change.id)) for (const mark of group.marks) marks.add(mark)
+
+		return marks.size === 0 ? undefined : mark => marks.has(mark)
+	}
 
 	const group = changeGroups(root).find(candidate => candidate.change.id === id)
 

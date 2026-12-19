@@ -43,6 +43,21 @@ export const TABLE_FUNCTION = "FILEN.TABLE"
 // case of a data table.
 export const MULTIPLE_OPERATIONS_FUNCTION = "FILEN.MULTIPLEOPERATIONS"
 
+// LibreOffice functions with no SpreadsheetML counterpart, as an OpenDocument spreadsheet's engine calculates them
+// (formula/functions/openDocument.ts): EASTERSUNDAY(year); ORG.OPENOFFICE.DAYSINMONTH(date), DAYSINYEAR(date),
+// WEEKSINYEAR(date), ISLEAPYEAR(date); ORG.OPENOFFICE.WEEKS(start, end, mode), MONTHS, YEARS; ORG.OPENOFFICE.ROT13(text);
+// ORG.OPENOFFICE.STYLE(style, [time], [style2]).
+export const EASTER_SUNDAY_FUNCTION = "FILEN.EASTERSUNDAY"
+export const DAYS_IN_MONTH_FUNCTION = "FILEN.DAYSINMONTH"
+export const DAYS_IN_YEAR_FUNCTION = "FILEN.DAYSINYEAR"
+export const WEEKS_IN_YEAR_FUNCTION = "FILEN.WEEKSINYEAR"
+export const IS_LEAP_YEAR_FUNCTION = "FILEN.ISLEAPYEAR"
+export const WEEKS_FUNCTION = "FILEN.WEEKS"
+export const MONTHS_FUNCTION = "FILEN.MONTHS"
+export const YEARS_FUNCTION = "FILEN.YEARS"
+export const ROT13_FUNCTION = "FILEN.ROT13"
+export const STYLE_FUNCTION = "FILEN.STYLE"
+
 // FILEN.EXTERNAL(id): the cells of another workbook a reference names, as the values the file keeps of them
 // (formula/externalValues.ts).
 export const EXTERNAL_FUNCTION = "FILEN.EXTERNAL"

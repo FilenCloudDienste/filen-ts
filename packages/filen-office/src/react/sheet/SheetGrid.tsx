@@ -77,6 +77,7 @@ import {
 	cellSelection,
 	extendSelection,
 	outlineCommand,
+	spanOf,
 	wholeAxis,
 	type GridPoint,
 	type GridSelection
@@ -1295,6 +1296,9 @@ export function SheetGrid({
 		endPress()
 		cancelMenuTimer()
 
+		// A finger landing beside one already down makes a pinch (the renderer zooms): neither is a tap or a long press.
+		if (!event.isPrimary && renderer.fingersDown() > 0) return
+
 		// A chartsheet has no cells: a finger only pans (an extension still hears its tap).
 		if (grid.cellless()) {
 			pressRef.current = {
@@ -2288,8 +2292,8 @@ export function SheetGrid({
 
 	// --- Editor ---
 
-	function commitTo(next: GridSelection | null, tabFrom?: GridPoint): void {
-		void grid.commitEditing(next, tabFrom)
+	function commitTo(next: GridSelection | null, tabFrom?: GridPoint, array?: SheetRange): void {
+		void grid.commitEditing(next, tabFrom, array)
 		focusGrid()
 
 		if (next !== null) renderer.reveal(next.active)
@@ -2384,10 +2388,13 @@ export function SheetGrid({
 			return
 		}
 
-		// Ctrl+Shift+Enter (Cmd+Shift+Return): Excel's array entry, which keeps the active cell where it is.
+		// Ctrl+Shift+Enter (Cmd+Shift+Return): Excel's array entry, which keeps the selection where it is. A formula is
+		// entered as one array formula over the range holding the active cell; anything else commits as Enter would.
 		if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.altKey && event.shiftKey) {
 			event.preventDefault()
-			commitTo(null)
+
+			if (entry.text.startsWith("=")) arraySelection(currentSelection)
+			else commitTo(null)
 
 			return
 		}
@@ -2467,6 +2474,27 @@ export function SheetGrid({
 			if (checked.verdict === "commit")
 				edit(() => grid.command({ type: "fill.entry", sheet, ranges: current.ranges, entry: checked.text, from: current.active }))
 		})
+	}
+
+	// Ctrl+Shift+Enter: the formula entered as one array formula over the selected range (one cell of an existing array
+	// formula enters over that array; the session decides), committed as Enter commits an entry: a malformed formula
+	// reopens it. Several ranges are refused, as Excel refuses them, the entry kept open.
+	function arraySelection(current: GridSelection): void {
+		const { sheet, editing: entry } = grid.getSnapshot()
+		const range = current.ranges.length === 1 ? current.ranges[0] : undefined
+
+		if (entry === null) return
+
+		if (range === undefined) {
+			grid.refuse(
+				{ reason: "multipleSelection" },
+				{ type: "cells.array", sheet, range: spanOf(current.active, current.active), entry: entry.text }
+			)
+
+			return
+		}
+
+		commitTo(null, undefined, range)
 	}
 
 	function handleEditorBlur(event: FocusEvent<HTMLTextAreaElement>): void {

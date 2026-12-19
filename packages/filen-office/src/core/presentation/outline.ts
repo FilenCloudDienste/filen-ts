@@ -30,7 +30,8 @@ export interface SlideOutline {
 // Groups nest at most this deep in the outline (deeper members are left out, as the renderer bounds its walks).
 const MAX_DEPTH = 128
 
-function roleOf(shape: ShapeNode): OutlineShape["role"] {
+// What an object is, as the Selection Pane and the accessibility check name it.
+export function outlineRole(shape: ShapeNode): OutlineShape["role"] {
 	if (shape.ph !== undefined && shape.kind !== "frame") return "placeholder"
 
 	switch (shape.kind) {
@@ -63,7 +64,7 @@ function outlineOf(shapes: readonly ShapeNode[], depth: number): OutlineShape[] 
 			id: shape.id,
 			name: shape.name,
 			hidden: shape.hidden,
-			role: roleOf(shape),
+			role: outlineRole(shape),
 			...(shape.media === undefined ? {} : { media: shape.media.kind }),
 			...(shape.lock === undefined ? {} : { lock: shape.lock }),
 			...(shape.locks === undefined ? {} : { locks: shape.locks }),

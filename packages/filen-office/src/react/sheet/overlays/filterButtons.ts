@@ -152,7 +152,7 @@ export const FILTER_BUTTONS_LAYER: SheetGridLayer = {
 
 					if ((bits & FilterButton.SHOWN) === 0) continue
 
-					const box = scene.cellBox(startRow, col)
+					const box = scene.cellBox(startRow, col, pane)
 
 					// A merged header shows one button, its first column's.
 					if (box === null || (previous !== null && previous.x === box.x && previous.width === box.width)) continue

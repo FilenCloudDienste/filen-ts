@@ -490,8 +490,9 @@ export function paragraphAttributes(
 					]
 				]
 			}
-		case "snapToGrid":
 		case "suppressLineNumbers":
+			return { attributes: [["text:number-lines", on(value) ? "false" : "true"]] }
+		case "snapToGrid":
 		case "adjustRightInd":
 		case "autoSpaceDE":
 		case "autoSpaceDN":
@@ -521,6 +522,8 @@ export function paragraphSources(local: string): readonly string[] {
 			return ["fo:break-before"]
 		case "widowControl":
 			return ["fo:widows", "fo:orphans"]
+		case "suppressLineNumbers":
+			return ["text:number-lines"]
 		case "pBdr":
 			return SIDES.flatMap(side => [`fo:border-${side}`, `fo:padding-${side}`, `style:border-line-width-${side}`])
 		case "shd":

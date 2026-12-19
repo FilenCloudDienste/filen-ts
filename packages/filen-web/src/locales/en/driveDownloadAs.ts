@@ -47,8 +47,8 @@ export const driveDownloadAs = {
 	driveDownloadAsConvertProtected: "Password-protected files can't be converted to OpenDocument, because the copy would not be protected",
 	/** Download as error — the file is too large for the browser to convert */
 	driveDownloadAsConvertTooLarge: "This file is too large to convert here",
-	/** Download as error — a Word 6.0/95 or older document, which cannot be converted */
-	driveDownloadAsConvertLegacyVersion: "Documents from Word 95 and earlier can't be converted",
+	/** Download as error — a Word 2.0 or older document, which cannot be converted */
+	driveDownloadAsConvertLegacyVersion: "Documents from Word 2.0 and earlier can't be converted",
 	/** Download as warning — the converted copy lacks something the file has (pictures, charts, macros, formatting the other format cannot hold…) */
 	driveDownloadAsConvertLossy: "Some of this file's content or formatting is not in the converted copy",
 	/** Download as warning — an Excel 97–2003 workbook (.xls) converted: only its cell values are in the copy, as the viewer's Save as .xlsx also says */

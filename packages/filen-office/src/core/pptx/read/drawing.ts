@@ -1,4 +1,5 @@
 import { EMU_PER_PX, type TextBodyProps, type TextUnderline } from "../../drawingml/index"
+import { isTextHorizontalOverflow, isTextVerticalOverflow } from "../../drawingml/displayList"
 import type { Relationships } from "../../opc/index"
 import type { DeckTally } from "../../presentation/budget"
 import {
@@ -529,6 +530,8 @@ export function readBodyPr(r: PartReader, node: number): Partial<TextBodyProps> 
 	const upright = r.bool(node, "upright")
 	const columns = r.int(node, "numCol")
 	const spacing = r.emu(node, "spcCol")
+	const verticalOverflow = r.attr(node, "vertOverflow")
+	const horizontalOverflow = r.attr(node, "horzOverflow")
 
 	if (anchor !== undefined && ANCHORS.has(anchor)) out.anchor = anchor as TextBodyProps["anchor"]
 	if (vertical !== undefined && VERTICALS.has(vertical)) out.vertical = vertical as TextBodyProps["vertical"]
@@ -538,6 +541,8 @@ export function readBodyPr(r: PartReader, node: number): Partial<TextBodyProps> 
 	if (upright !== undefined) out.upright = upright
 	if (columns !== undefined) out.columns = Math.max(1, Math.min(16, columns))
 	if (spacing !== undefined) out.columnSpacing = spacing / EMU_PER_PX
+	if (isTextVerticalOverflow(verticalOverflow)) out.verticalOverflow = verticalOverflow
+	if (isTextHorizontalOverflow(horizontalOverflow)) out.horizontalOverflow = horizontalOverflow
 
 	const normal = r.child(node, G.A, "normAutofit")
 

@@ -455,6 +455,21 @@ export class TermMatcher {
 
 		return matches.map(({ start, end }) => ({ start: starts[start] ?? start, end: ends[end - 1] ?? end }))
 	}
+
+	// Every match of a compiled custom pattern (compilePattern), run on the NFC form with white space runs collapsed
+	// (the pattern carries its own case flag), in the text's indices.
+	public matchPattern(compiled: RegExp): TextMatch[] {
+		const form = (this.cased ??= mappedForm(this.text, true))
+		const matches: TextMatch[] = []
+
+		pushMatches(form.text, compiled, matches)
+
+		const { starts, ends } = form
+
+		if (starts === null || ends === null) return matches
+
+		return matches.map(({ start, end }) => ({ start: starts[start] ?? start, end: ends[end - 1] ?? end }))
+	}
 }
 
 export function matchTerm(text: string, term: RedactionTerm): TextMatch[] {
@@ -531,42 +546,279 @@ export function isSearchableTerm(text: string): boolean {
 	return text.trim().length > 0
 }
 
-export type RedactionPreset = "emails" | "phoneNumbers"
+export type RedactionPreset = "emails" | "phoneNumbers" | "creditCards" | "ibans" | "ssns" | "dates"
 
-export const REDACTION_PRESETS: readonly RedactionPreset[] = ["emails", "phoneNumbers"]
+export const REDACTION_PRESETS: readonly RedactionPreset[] = ["emails", "phoneNumbers", "creditCards", "ibans", "ssns", "dates"]
 
 const EMAIL = /[\p{L}\p{N}._%+-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*\.\p{L}{2,}/gu
 const PHONE = /(?<![\p{L}\p{N}+])\+?\(?\d[\d ().\-/–]{4,24}\d(?![\p{L}\p{N}])/gu
+// Payment card numbers: 13 to 19 digits, optionally grouped by single spaces or hyphens.
+const CARD = /(?<![\p{L}\p{N}])\d(?:[ -]?\d){12,18}(?![\p{L}\p{N}])/gu
+// IBANs (ISO 13616): country code, two check digits, then up to 30 letters or digits, optionally in groups of four.
+const IBAN = /(?<![\p{L}\p{N}])[A-Za-z]{2}\d{2}(?:[A-Za-z0-9]{11,30}|(?: [A-Za-z0-9]{4}){2,7}(?: [A-Za-z0-9]{1,4})?)(?![\p{L}\p{N}])/gu
+// US Social Security numbers, written with hyphens or spaces (a bare nine-digit run is any number).
+const SSN = /(?<![\p{L}\p{N}-])(\d{3})([- ])(\d{2})\2(\d{4})(?![\p{L}\p{N}]|-\d)/gu
+const NUMERIC_DATE =
+	/(?<![\p{L}\p{N}.\-/])(?:\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}[-./]\d{1,2}[-./](?:\d{4}|\d{2}))(?![\p{L}\p{N}]|[-./]\d)/gu
+const MONTH =
+	"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\\.?"
+// "14 November 2026", "14th Nov. 2026", "November 14, 2026", "Nov 14th 2026".
+const WORD_DATE = new RegExp(
+	`(?<![\\p{L}\\p{N}])(?:\\d{1,2}(?:st|nd|rd|th)?\\s${MONTH},?\\s\\d{4}|${MONTH}\\s\\d{1,2}(?:st|nd|rd|th)?,?\\s\\d{4})(?![\\p{L}\\p{N}])`,
+	"giu"
+)
 const DATE = /^(?:\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}[-./]\d{1,2}[-./]\d{2,4})$/
 // Amounts written with thousands separators ("1.234.567").
 const GROUPED = /^\d{1,3}(?:[.,]\d{3})+$/
 
-// Matches of a preset in a text.
-export function matchPreset(text: string, preset: RedactionPreset): TextMatch[] {
-	const matches: TextMatch[] = []
-	const pattern = preset === "emails" ? EMAIL : PHONE
+// The Luhn check digit test (ISO/IEC 7812-1).
+function luhnValid(digits: string): boolean {
+	let sum = 0
 
+	for (let index = digits.length - 1, double = false; index >= 0; index--, double = !double) {
+		let digit = digits.charCodeAt(index) - 48
+
+		if (double) {
+			digit *= 2
+
+			if (digit > 9) digit -= 9
+		}
+
+		sum += digit
+	}
+
+	return sum % 10 === 0
+}
+
+// The ISO 7064 MOD 97-10 check of an IBAN (ISO 13616): the first four characters moved to the end, letters as 10–35.
+function ibanValid(compact: string): boolean {
+	const upper = compact.toUpperCase()
+	const rearranged = upper.slice(4) + upper.slice(0, 4)
+	let remainder = 0
+
+	for (let index = 0; index < rearranged.length; index++) {
+		const code = rearranged.charCodeAt(index)
+		const value = code >= 65 ? code - 55 : code - 48
+
+		remainder = (value > 9 ? remainder * 100 + value : remainder * 10 + value) % 97
+	}
+
+	return remainder === 1
+}
+
+// An SSN the Social Security Administration can issue: area not 000, 666 or 900–999, group not 00, serial not 0000.
+function ssnValid(area: string, group: string, serial: string): boolean {
+	const areaNumber = Number(area)
+
+	return areaNumber !== 0 && areaNumber !== 666 && areaNumber < 900 && group !== "00" && serial !== "0000"
+}
+
+// A numeric date whose parts are a month (1–12) and a day (1–31): year first, or day and month in either order.
+function numericDateValid(value: string): boolean {
+	const [first = 0, second = 0, third = 0] = value.split(/[-./]/).map(Number)
+	const inRange = (month: number, day: number): boolean => month >= 1 && month <= 12 && day >= 1 && day <= 31
+
+	return /^\d{4}/.test(value) ? inRange(second, third) : inRange(first, second) || inRange(second, first)
+}
+
+// Pushes each match of `pattern` that `keep` accepts: it returns how many of the match's leading units to keep (0 drops
+// it); all of it when there is no `keep`. Scanning resumes where a kept prefix ends, or, for a dropped match, `resume`
+// units into it when that is given and positive.
+function pushMatches(
+	text: string,
+	pattern: RegExp,
+	matches: TextMatch[],
+	keep?: (found: RegExpExecArray) => number,
+	resume?: (value: string) => number
+): void {
 	pattern.lastIndex = 0
 
 	for (let found = pattern.exec(text); found !== null; found = pattern.exec(text)) {
-		const value = found[0]
+		if (found[0].length === 0) {
+			pattern.lastIndex++
 
-		if (preset === "phoneNumbers") {
-			const digits = value.replace(/\D/g, "").length
-
-			if (digits < 7 || digits > 15 || DATE.test(value) || GROUPED.test(value)) continue
+			continue
 		}
 
-		matches.push({ start: found.index, end: found.index + value.length })
+		const length = keep === undefined ? found[0].length : keep(found)
+
+		if (length > 0) {
+			matches.push({ start: found.index, end: found.index + length })
+
+			if (length < found[0].length) pattern.lastIndex = found.index + length
+		} else if (resume !== undefined) {
+			const offset = resume(found[0])
+
+			if (offset > 0) pattern.lastIndex = found.index + offset
+		}
+	}
+}
+
+const GROUP_SEPARATOR = /[ -]/
+
+// The length of the longest valid prefix of a grouped number that ends at a group boundary, else 0: the number may run
+// on into unrelated short numbers or words ("4111 1111 1111 1111 2 15", "AT61 1904 3002 3457 3201 from your").
+function validGroupedLength(value: string, valid: (candidate: string) => boolean): number {
+	if (valid(value)) return value.length
+
+	for (let cut = value.length - 1; cut > 0; cut--) {
+		if (GROUP_SEPARATOR.test(value[cut] ?? "") && valid(value.slice(0, cut))) return cut
+	}
+
+	return 0
+}
+
+// Where to rescan a dropped grouped number: just past its first group, so a valid number after a leading unrelated
+// one is still found ("Qty 2 4111 1111 1111 1111").
+function nextGroup(value: string): number {
+	return value.search(GROUP_SEPARATOR) + 1
+}
+
+// A card number ungrouped, or in the groups card layouts use (4-4-4-4, 4-6-5, 4-6-4, 4-4-4-3, 4-3-3-3, ...): a first
+// group of four, then groups of three to six digits, all split by one kind of separator.
+function cardValid(value: string): boolean {
+	const digits = value.replace(/\D/g, "")
+
+	if (digits.length < 13 || !luhnValid(digits)) return false
+
+	const separators = value.match(/[ -]/g)
+
+	if (separators === null) return true
+
+	if (new Set(separators).size !== 1) return false
+
+	const groups = value.split(/[ -]/)
+
+	return groups[0]?.length === 4 && groups.every(group => group.length >= 3 && group.length <= 6)
+}
+
+function ibanTextValid(value: string): boolean {
+	const compact = value.replace(/ /g, "")
+
+	return compact.length >= 15 && compact.length <= 34 && ibanValid(compact)
+}
+
+// Matches of a preset in a text, in text order. The number presets keep only values whose check digits or ranges
+// hold, so a reference or amount of the same shape is left out.
+export function matchPreset(text: string, preset: RedactionPreset): TextMatch[] {
+	const matches: TextMatch[] = []
+
+	switch (preset) {
+		case "emails":
+			pushMatches(text, EMAIL, matches)
+			break
+		case "phoneNumbers":
+			pushMatches(text, PHONE, matches, ([value]) => {
+				const digits = value.replace(/\D/g, "").length
+
+				return digits >= 7 && digits <= 15 && !DATE.test(value) && !GROUPED.test(value) ? value.length : 0
+			})
+			break
+		case "creditCards":
+			pushMatches(text, CARD, matches, ([value]) => validGroupedLength(value, cardValid), nextGroup)
+			break
+		case "ibans":
+			pushMatches(text, IBAN, matches, ([value]) => validGroupedLength(value, ibanTextValid), nextGroup)
+			break
+		case "ssns":
+			pushMatches(text, SSN, matches, found => (ssnValid(found[1] ?? "", found[3] ?? "", found[4] ?? "") ? found[0].length : 0))
+			break
+		case "dates":
+			pushMatches(text, NUMERIC_DATE, matches, ([value]) => (numericDateValid(value) ? value.length : 0))
+			pushMatches(text, WORD_DATE, matches, ([value]) => {
+				const day = /(?:^|\s)(\d{1,2})(?:st|nd|rd|th)?(?=[\s,])/iu.exec(value)?.[1]
+
+				return day !== undefined && Number(day) >= 1 && Number(day) <= 31 ? value.length : 0
+			})
+			matches.sort((left, right) => left.start - right.start)
+			break
 	}
 
 	return matches
+}
+
+// A custom pattern, compiled to a regular expression: "#" is any digit, "@" any letter, "?" any letter or digit, a
+// run of white space any run of white space, "\\" makes the next character literal, and every other character
+// matches itself. The pattern is taken in NFC and matched against the NFC form of the text (matchPattern), and a
+// letter piece also takes the combining marks that follow it, for marks NFC leaves apart. Every piece matches one
+// character (plus its marks) except the white space run, which is always followed by a piece that cannot match white
+// space, and a letter's marks are taken only when the next piece cannot match a mark, so matching never backtracks
+// more than linearly however the pattern is written. Null when nothing in it matches a character.
+export function compilePattern(pattern: RedactionTerm): RegExp | null {
+	const text = pattern.text.normalize("NFC")
+	const pieces: string[] = []
+	// Per piece: a letter piece (marks may follow), or a literal that matches a combining mark.
+	const letters: boolean[] = []
+	const marks: boolean[] = []
+	const spaced: boolean[] = []
+	let space = false
+
+	for (let index = 0; index < text.length; index++) {
+		let char = text[index] ?? ""
+		let literal = false
+
+		if (char === "\\" && index + 1 < text.length) {
+			index++
+			char = text[index] ?? ""
+			literal = true
+		}
+
+		if (/\s/u.test(char)) {
+			space = pieces.length > 0
+
+			continue
+		}
+
+		spaced.push(space)
+		space = false
+
+		if (!literal && char === "#") {
+			pieces.push("\\p{Nd}")
+			letters.push(false)
+			marks.push(false)
+		} else if (!literal && char === "@") {
+			pieces.push("\\p{L}")
+			letters.push(true)
+			marks.push(false)
+		} else if (!literal && char === "?") {
+			pieces.push("[\\p{L}\\p{N}]")
+			letters.push(true)
+			marks.push(false)
+		} else {
+			pieces.push(char.replace(/[\\^$.*+?()[\]{}|/]/gu, "\\$&"))
+			letters.push(false)
+			marks.push(/\p{M}/u.test(char))
+		}
+	}
+
+	if (pieces.length === 0) return null
+
+	let source = ""
+
+	for (let index = 0; index < pieces.length; index++) {
+		if (spaced[index] === true) source += "\\s+"
+
+		source += pieces[index] ?? ""
+
+		if (letters[index] === true && marks[index + 1] !== true) source += "\\p{M}*"
+	}
+
+	if (pattern.wholeWord) source = `(?<![\\p{L}\\p{N}\\p{M}])${source}(?![\\p{L}\\p{N}\\p{M}])`
+
+	return new RegExp(source, pattern.matchCase ? "gu" : "giu")
+}
+
+// Matches of a compiled custom pattern in a text, in the text's indices and text order.
+export function matchPattern(text: string, compiled: RegExp): TextMatch[] {
+	return new TermMatcher(text).matchPattern(compiled)
 }
 
 // What Find and redact searches for.
 export interface RedactionQuery {
 	readonly terms: readonly RedactionTerm[]
 	readonly presets: readonly RedactionPreset[]
+	// Custom patterns (compilePattern), with the same case and whole-word options as terms.
+	readonly patterns?: readonly RedactionTerm[]
 }
 
 // One hit of a find, as the review list shows it.
@@ -577,12 +829,15 @@ export interface RedactionFinding {
 	// The matched text.
 	readonly text: string
 	readonly quads: readonly RedactQuad[]
-	// The term (index into the query's terms) or preset that found it.
-	readonly source: { readonly kind: "term"; readonly index: number } | { readonly kind: "preset"; readonly preset: RedactionPreset }
+	// The term or pattern (index into the query's terms or patterns) or preset that found it.
+	readonly source:
+		| { readonly kind: "term"; readonly index: number }
+		| { readonly kind: "pattern"; readonly index: number }
+		| { readonly kind: "preset"; readonly preset: RedactionPreset }
 }
 
 // The terms the verifier must find nowhere: a query term counts when every one of its findings stays marked (a hit
-// the user chose to keep would otherwise fail the check); each marked preset hit counts as its literal text.
+// the user chose to keep would otherwise fail the check); each marked preset or pattern hit counts as its literal text.
 export function verifiedTerms(
 	terms: readonly RedactionTerm[],
 	findings: readonly RedactionFinding[],
@@ -601,7 +856,7 @@ export function verifiedTerms(
 	})
 
 	for (const finding of findings) {
-		if (finding.source.kind !== "preset" || !marked.has(finding.id) || literals.has(finding.text)) continue
+		if (finding.source.kind === "term" || !marked.has(finding.id) || literals.has(finding.text)) continue
 
 		literals.add(finding.text)
 		out.push({ text: finding.text, matchCase: true, wholeWord: false })

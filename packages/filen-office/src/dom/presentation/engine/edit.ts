@@ -85,6 +85,7 @@ import {
 	PresentationError,
 	refused,
 	slideRef,
+	slideViewAids,
 	type Deck,
 	type Refused,
 	type ShapeNode,
@@ -1870,6 +1871,7 @@ function changed(session: EngineSession, state: EditState, touches: readonly Tou
 				!deck.masters.includes(touch.slide))
 	)
 	const showChanged = touches.some(touch => touch.kind === "presentation" && touch.what === "show")
+	const viewAidsChanged = touches.some(touch => touch.kind === "presentation" && touch.what === "viewAids")
 	// The custom shows: edited, or a slide they hold deleted or put back.
 	const customShowsChanged = touches.some(touch => touch.kind === "presentation" && touch.what === "customShows")
 	// A design op: the slide size, or masters and layouts added or dropped (node touches on nodes no slide list holds).
@@ -1890,7 +1892,7 @@ function changed(session: EngineSession, state: EditState, touches: readonly Tou
 		canUndo: state.history.canUndo,
 		canRedo: state.history.canRedo,
 		slides: changedSlides(deck, touches, list),
-		...(listChanged || showChanged || customShowsChanged || designChanged
+		...(listChanged || showChanged || customShowsChanged || designChanged || viewAidsChanged
 			? {
 					info: {
 						...(listChanged
@@ -1903,6 +1905,7 @@ function changed(session: EngineSession, state: EditState, touches: readonly Tou
 								}
 							: {}),
 						...(showChanged ? { show: deck.show } : {}),
+						...(viewAidsChanged ? slideViewAids(deck) : {}),
 						...(customShowsChanged ? { customShows: deck.customShows } : {}),
 						...(designChanged
 							? {

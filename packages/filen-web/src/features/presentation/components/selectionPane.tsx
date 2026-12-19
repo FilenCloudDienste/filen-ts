@@ -33,7 +33,7 @@ import { RibbonButton } from "@/features/office/components/ribbon/ribbonControls
 import { usePresentationEditor } from "@/features/presentation/hooks/usePresentationSession"
 import { useSelectionPane, type SelectionPaneStore } from "@/features/presentation/lib/selectionPane"
 import type { PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
-import type { PreviewKey } from "@/lib/i18n"
+import { outlineName } from "@/features/presentation/components/objectNames"
 
 // The Selection Pane (Alt+F10; Home ▸ Arrange ▸ Selection Pane), docked right of the slide as PowerPoint's: every
 // object of the slide, the front-most at the top, groups as rows whose members are indented under them. A row's click
@@ -42,31 +42,6 @@ import type { PreviewKey } from "@/lib/i18n"
 // and a row dragged above or below another of its level restacks it there. The keys are PowerPoint's (Microsoft's
 // "Keyboard shortcuts in PowerPoint", Selection pane). The list is the worker's outline of the slide, asked for per
 // render of the slide only while the pane is open.
-
-const ROLE_KEYS: Readonly<Record<OutlineShape["role"], PreviewKey>> = {
-	placeholder: "previewPptxObjectPlaceholder",
-	shape: "previewPptxObjectShape",
-	picture: "previewPptxObjectPicture",
-	table: "previewPptxObjectTable",
-	chart: "previewPptxObjectChart",
-	smartart: "previewPptxObjectSmartArt",
-	media: "previewPptxObjectMedia",
-	ole: "previewPptxObjectEmbedded",
-	ink: "previewPptxObjectInk",
-	group: "previewPptxObjectGroup"
-}
-
-// The name a row shows: the file's, else what the object is with its id (PowerPoint names every object).
-function outlineName(t: TFunction<"preview">, shape: OutlineShape): string {
-	if (shape.name.trim() !== "") return shape.name
-
-	const kind =
-		shape.media === undefined
-			? t(ROLE_KEYS[shape.role])
-			: t(shape.media === "audio" ? "previewPptxObjectAudio" : "previewPptxObjectVideo")
-
-	return t("previewPptxSelectionUnnamed", { kind, id: shape.id })
-}
 
 // A restack waiting for the outline that shows it: the objects moved, their level and the slide's objects before it.
 interface Moved {

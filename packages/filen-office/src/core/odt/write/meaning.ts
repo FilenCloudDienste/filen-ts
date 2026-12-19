@@ -601,8 +601,10 @@ function sectionText(document: XmlDocument, node: number, parts: MeaningParts, i
 		else if (local !== "sectPrChange") {
 			const form = canonicalElement(document, child)
 
-			// A section starts on a new page unless it says otherwise (ECMA-376 Part 1 §17.6.22).
-			if (form === '<type val="nextPage">') continue
+			// A section starts on a new page unless it says otherwise (ECMA-376 Part 1 §17.6.22). On an odd or even
+			// one only as its page style is for one side only (style:page-usage): the page style's, which the writer
+			// keeps and refuses to change, not the section's.
+			if (form === '<type val="nextPage">' || form === '<type val="oddPage">' || form === '<type val="evenPage">') continue
 
 			// Header and footer distances place a header or footer: without one they show nothing.
 			// Columns of unequal widths: ODF states them only as shares of the width there is (Part 3 §19.514

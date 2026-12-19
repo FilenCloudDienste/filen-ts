@@ -1,11 +1,13 @@
 import type { XmlDocument } from "../../xml/index"
 import type { SheetBorderStyle, SheetHorizontalAlign, SheetPatternType, SheetUnderline, SheetVerticalAlign } from "../../sheet/protocol"
 import {
+	XF_APPLY_PARTS,
 	XfApply,
 	type XlsxAlignment,
 	type XlsxBorder,
 	type XlsxBorderEdge,
 	type XlsxCellProtection,
+	type XlsxCellStyle,
 	type XlsxColor,
 	type XlsxDxf,
 	type XlsxFill,
@@ -475,11 +477,38 @@ export function xfMarkup(xf: XlsxXf, prefix: string): string {
 	return children === "" ? `${head}/>` : `${head}>${children}</${qualify(prefix, "xf")}>`
 }
 
-// `cellStyle`: a cellStyleXfs record (no xfId).
+// A cell style's record (cellStyleXfs): the parts it includes (its apply bits) left unmarked and those it leaves
+// out written off, as Excel writes them (an absent apply attribute there reads as the part included).
+export function styleXfMarkup(xf: XlsxXf, prefix: string): string {
+	const markup = xfMarkup({ ...xf, xfId: -1, flags: xf.flags & ~XF_APPLY_PARTS }, prefix)
+	const off = APPLY.filter(([, bit]) => (xf.flags & bit) === 0)
+		.map(([name]) => attr(name, 0))
+		.join("")
+
+	if (off === "") return markup
+
+	const head = markup.search(/\/?>/)
+
+	return markup.slice(0, head) + off + markup.slice(head)
+}
+
+// A named cell style (§18.8.7 cellStyle).
+export function cellStyleMarkup(style: XlsxCellStyle, prefix: string): string {
+	let markup = `<${qualify(prefix, "cellStyle")}${attr("name", style.name)}${attr("xfId", style.xfId)}`
+
+	if (style.builtinId !== undefined) markup += attr("builtinId", style.builtinId)
+	if (style.outlineLevel !== undefined) markup += attr("iLevel", style.outlineLevel)
+	if (style.hidden === true) markup += attr("hidden", 1)
+	if (style.customBuiltin === true) markup += attr("customBuiltin", 1)
+
+	return `${markup}/>`
+}
+
+// `cellStyle`: a cellStyleXfs record (no xfId; an absent apply attribute is the part included).
 export function readXf(document: XmlDocument, node: number, cellStyle: boolean): XlsxXf {
 	let flags = 0
 
-	for (const [name, bit] of APPLY) if (readBoolean(document.attribute(node, name), false)) flags |= bit
+	for (const [name, bit] of APPLY) if (readBoolean(document.attribute(node, name), cellStyle)) flags |= bit
 
 	if (readBoolean(document.attribute(node, "quotePrefix"), false)) flags |= XfApply.QUOTE_PREFIX
 	if (readBoolean(document.attribute(node, "pivotButton"), false)) flags |= XfApply.PIVOT_BUTTON

@@ -11,9 +11,11 @@ import { withoutControls } from "./text"
 // Embedded OLE objects ([MS-PPT] §2.10.27 ExOleEmbedContainer, §2.10.34–§2.10.36 ExOleObjStg) as PresentationML
 // OLE objects (ECMA-376 Part 1 §19.3.2.4 p:oleObj in a graphic frame): the object's storage becomes an embedded
 // package part, ppt/embeddings/oleObjectN.bin (a compound file, as the ExOleObjStg holds it), and the shape's
-// preview picture the p:pic PowerPoint shows in its place. A compressed storage is never inflated when the deck opens:
-// it is trusted to hold the size it states, and inflated only when the package is written, piece by piece as the zip
-// takes it. A storage that turns out damaged then keeps that size (what inflated, then zeros) and is counted.
+// preview picture the p:pic PowerPoint shows in its place. An object's compressed storage is never inflated when the
+// deck opens: it is trusted to hold the size it states, and inflated only when the package is written, piece by piece
+// as the zip takes it. A storage that turns out damaged then keeps that size (what inflated, then zeros) and is
+// counted. The VBA project's storage is the exception: it decides the package's main content type, so it is inflated
+// once in bounded steps (never held whole) when the deck opens, and a damaged one is left out rather than padded.
 // Linked objects and ActiveX controls stay their preview pictures (a link the reader would have to follow, a control
 // it would have to run).
 
@@ -22,6 +24,8 @@ const MAX_STORAGE = 512 * 1024 * 1024
 // Deflate's longest match (258 bytes) costs at least two bits: a stream inflates to at most 1032 times its size.
 const MAX_RATIO = 1032
 const OLE_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.oleObject"
+const VBA_PROJECT_PART = "ppt/vbaProject.bin"
+const VBA_PROJECT_CONTENT_TYPE = "application/vnd.ms-office.vbaProject"
 const GRAPHIC_OLE = "http://schemas.openxmlformats.org/presentationml/2006/ole"
 
 // Compressed bytes per inflate step: a step yields at most MAX_RATIO times as much (4 MiB).
@@ -48,6 +52,36 @@ class CompressedStorage implements LinkedPart, ByteChunks {
 	}
 
 	async *chunks(): AsyncIterable<Uint8Array> {
+		const pieces = this.inflated()
+		let given = 0
+		let next = pieces.next()
+
+		while (next.done !== true) {
+			given += next.value.length
+			yield next.value
+			next = pieces.next()
+		}
+
+		for (; given < this.size; given += PAD) yield new Uint8Array(Math.min(PAD, this.size - given))
+
+		if (!next.value) {
+			this.damaged?.()
+			this.damaged = undefined
+		}
+	}
+
+	// Whether the stream inflates whole to the stated size, its pieces dropped as they come.
+	intact(): boolean {
+		const pieces = this.inflated()
+		let next = pieces.next()
+
+		while (next.done !== true) next = pieces.next()
+
+		return next.value
+	}
+
+	// The inflated pieces, cut at the stated size; returns whether the stream was whole and exactly that size.
+	private *inflated(): Generator<Uint8Array, boolean> {
 		const size = this.size
 		const body = this.body
 		let given = 0
@@ -80,14 +114,7 @@ class CompressedStorage implements LinkedPart, ByteChunks {
 			for (const chunk of ready) yield chunk
 		}
 
-		if (given < size) broken = true
-
-		for (; given < size; given += PAD) yield new Uint8Array(Math.min(PAD, size - given))
-
-		if (broken) {
-			this.damaged?.()
-			this.damaged = undefined
-		}
+		return !broken && given === size
 	}
 
 	async read(): Promise<Uint8Array> {
@@ -121,6 +148,8 @@ export class PptOle {
 	private readonly slidesOf = new Map<string, Set<number>>()
 	// What the compressed storages embedded so far state they hold.
 	private stated = 0
+	// The VBA project's storage, kept as ppt/vbaProject.bin.
+	private project: LinkedPart | undefined
 
 	private readonly file: PptFile
 	// The DocumentContainer's children.
@@ -175,14 +204,15 @@ export class PptOle {
 		return this.embeds.get(exObjId)
 	}
 
-	// The storage of `embed` as a lazily read part; undefined when the file has no readable storage for it.
-	private storage(embed: PptOleEmbed, name: string): LinkedPart | undefined {
-		if (!this.file.directory.offsets.has(embed.persistIdRef)) return undefined
+	// The storage at `persistIdRef` as a lazily read part; undefined when the file has no readable storage there.
+	// `damaged` runs once if a compressed storage turns out damaged as it is read.
+	private storage(persistIdRef: number, damaged: () => void): LinkedPart | undefined {
+		if (!this.file.directory.offsets.has(persistIdRef)) return undefined
 
 		let record: PptRecord
 
 		try {
-			record = persistRecord(this.file, embed.persistIdRef, RT.externalOleObjectStorage)
+			record = persistRecord(this.file, persistIdRef, RT.externalOleObjectStorage)
 		} catch (error) {
 			if (error instanceof PresentationError) return undefined
 
@@ -206,9 +236,25 @@ export class PptOle {
 
 		this.stated += size
 
-		return new CompressedStorage(body, size, () => {
-			for (const slide of this.slidesOf.get(name) ?? []) this.report.note("oleObject", slide)
+		return new CompressedStorage(body, size, damaged)
+	}
+
+	// §2.10.40 VbaProjectStg: the deck's VBA project, a compound file laid out as a macro-enabled package's
+	// vbaProject.bin holds it, kept as its bytes and never run. False when the file has no readable storage for it or
+	// a compressed one is damaged: the package's relationship and content type are written before its parts, and a
+	// project padded with zeros is not one PowerPoint opens, so it is inflated once here (the pieces dropped) to decide.
+	keepVbaProject(persistIdRef: number): boolean {
+		if (this.project !== undefined) return true
+
+		const project = this.storage(persistIdRef, () => {
+			this.report.note("macros")
 		})
+
+		if (project instanceof CompressedStorage && !project.intact()) return false
+
+		this.project = project
+
+		return project !== undefined
 	}
 
 	// The graphic frame of an embedded object on `slide`, its preview picture `picture` (a p:pic, which keeps the
@@ -228,7 +274,9 @@ export class PptOle {
 
 		if (name === undefined) {
 			const candidate = `ppt/embeddings/oleObject${String(this.parts.size + 1)}.bin`
-			const part = this.storage(embed, candidate)
+			const part = this.storage(embed.persistIdRef, () => {
+				for (const slide of this.slidesOf.get(candidate) ?? []) this.report.note("oleObject", slide)
+			})
 
 			name = part === undefined ? null : candidate
 			this.partOf.set(exObjId, name)
@@ -259,10 +307,14 @@ export class PptOle {
 		)
 	}
 
-	// The embedded storages written, by name, and their content type.
-	finish(parts: Map<string, Uint8Array | LinkedPart>, defaults: Map<string, string>): void {
+	// The embedded storages and the VBA project written, by name, and their content types.
+	finish(parts: Map<string, Uint8Array | LinkedPart>, defaults: Map<string, string>, overrides: Map<string, string>): void {
 		for (const [name, part] of this.parts) parts.set(name, part)
 
 		if (this.parts.size > 0) defaults.set("bin", OLE_CONTENT_TYPE)
+		if (this.project !== undefined) {
+			parts.set(VBA_PROJECT_PART, this.project)
+			overrides.set(`/${VBA_PROJECT_PART}`, VBA_PROJECT_CONTENT_TYPE)
+		}
 	}
 }

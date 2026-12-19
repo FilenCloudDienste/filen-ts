@@ -9,15 +9,17 @@ import { sheetCopyFeature } from "./sheetCopy"
 import { moveCellsFeature } from "./moveCells"
 import { shiftCellsFeature } from "./shiftCells"
 import { sheetOpsFeature } from "./sheets"
+import { showViewFeature } from "./showView"
 
 // The structure features of an xlsx session: sheets deleted, moved, hidden and coloured; rows and columns hidden and grouped;
-// frozen panes; merges; protection; sheets duplicated; cells inserted, deleted and dragged.
+// frozen panes; gridlines and headings shown; merges; protection; sheets duplicated; cells inserted, deleted and dragged.
 export const STRUCTURE_FEATURES: readonly SheetFeature<XlsxDocument>[] = [
 	sheetOpsFeature,
 	sheetCopyFeature,
 	hideFeature,
 	outlineFeature,
 	freezeFeature,
+	showViewFeature,
 	mergeFeature,
 	protectionFeature,
 	shiftCellsFeature,

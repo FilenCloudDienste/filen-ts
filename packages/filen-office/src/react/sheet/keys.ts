@@ -101,6 +101,7 @@ const APP_ACTIONS = [
 	"toggleNote",
 	"deleteNote",
 	"newComment",
+	"spelling",
 	"insertChart",
 	"insertPicture",
 	"altText",
@@ -289,6 +290,8 @@ export const SHEET_SHORTCUTS: readonly ShortcutEntry[] = [
 	entry("deleteNote", ""),
 	// Excel's New Threaded Comment.
 	entry("newComment", "mod+alt+m"),
+	// "F7: Opens the Spelling dialog box to check spelling in the active worksheet or selected range", on a Mac too.
+	entry("spelling", "f7"),
 	// Excel's chart of the selection on the sheet.
 	entry("insertChart", "alt+f1"),
 	entry("insertPicture", ""),

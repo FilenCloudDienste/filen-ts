@@ -155,6 +155,7 @@ function changedRange(mapping: Mapping): { from: number; to: number } | undefine
 const SPELLING_MARKS: ReadonlySet<MarkType> = new Set([
 	docxSchema.marks.lang,
 	docxSchema.marks.no_proof,
+	docxSchema.marks.vanish,
 	docxSchema.marks.char_style,
 	docxSchema.marks.run,
 	docxSchema.marks.plain,
@@ -163,7 +164,7 @@ const SPELLING_MARKS: ReadonlySet<MarkType> = new Set([
 ])
 
 // The range of `tr`'s document that its steps moving no position changed for spelling (a language, w:noProof,
-// character or paragraph style set), or undefined. Other formatting changes nothing checked.
+// w:vanish, character or paragraph style set), or undefined. Other formatting changes nothing checked.
 function restyledRange(tr: Transaction): { from: number; to: number } | undefined {
 	let from = Number.POSITIVE_INFINITY
 	let to = Number.NEGATIVE_INFINITY

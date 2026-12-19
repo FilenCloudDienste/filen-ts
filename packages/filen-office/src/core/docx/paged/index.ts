@@ -26,6 +26,7 @@ export {
 	type DocxWordCount,
 	type DocxWordCountOptions
 } from "./queries"
+export { docxSpokenParagraphs, type DocxSpokenParagraph } from "./speech"
 export {
 	docxDefaultStyleId,
 	docxStyleDescendants,

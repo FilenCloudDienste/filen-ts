@@ -1,4 +1,5 @@
-import { COMMENT_UNITS, docxComments } from "../../review/comments"
+import { commentShown } from "../../layout/styles"
+import { COMMENT_UNITS, docxComments, type DocxCommentThread } from "../../review/comments"
 import type { DocumentCommandContext, DocumentHandlers, FeatureHandlers } from "../registry"
 
 // Comments: add, reply, edit, resolve, reopen, delete and step through them (document commands: they touch the
@@ -9,6 +10,22 @@ const store = (context: DocumentCommandContext) => docxComments(context.editor)
 const writable = (context: DocumentCommandContext): boolean => !context.editor.body.session.readOnly
 const anyComment = (context: DocumentCommandContext): boolean => store(context).any()
 const onComment = (context: DocumentCommandContext): boolean => writable(context) && anyComment(context)
+// Steps through the threads Show Markup shows only: a hidden one has no balloon or highlight to land on.
+const shown = (context: DocumentCommandContext): ((thread: DocxCommentThread) => boolean) => {
+	const marks = context.editor.revisionMarks
+
+	return thread => commentShown(marks, thread.comment.author)
+}
+const step = (context: DocumentCommandContext, forward: boolean): boolean => store(context).step(forward, shown(context))
+// Whether a shown thread exists: the threads are read only while reviewers are hidden.
+const anyShown = (context: DocumentCommandContext): boolean => {
+	const marks = context.editor.revisionMarks
+
+	if (marks.comments === false || !anyComment(context)) return false
+	if (marks.hiddenAuthors.size === 0) return true
+
+	return store(context).threads().some(shown(context))
+}
 
 const document: DocumentHandlers = {
 	"comment.add": {
@@ -36,12 +53,12 @@ const document: DocumentHandlers = {
 		run: (context, command) => store(context).remove(command.id)
 	},
 	"comment.next": {
-		enabled: anyComment,
-		run: context => store(context).step(true)
+		enabled: anyShown,
+		run: context => step(context, true)
 	},
 	"comment.prev": {
-		enabled: anyComment,
-		run: context => store(context).step(false)
+		enabled: anyShown,
+		run: context => step(context, false)
 	}
 }
 

@@ -1,22 +1,36 @@
 import type { ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import {
+	Grid3x3Icon,
 	LayoutGridIcon,
 	LayoutTemplateIcon,
 	ListTreeIcon,
 	MaximizeIcon,
 	PanelLeftIcon,
 	RectangleHorizontalIcon,
+	RulerIcon,
+	SeparatorVerticalIcon,
 	ZoomInIcon,
 	ZoomOutIcon
 } from "lucide-react"
 import { canZoomIn, canZoomOut } from "@filen/office/dom/docx"
-import { RibbonButton } from "@/features/office/components/ribbon/ribbonControls"
+import { centredGuide } from "@filen/office/react/presentation"
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuGroup,
+	DropdownMenuItem,
+	DropdownMenuSeparator
+} from "@/components/ui/dropdown-menu"
+import { RibbonButton, RibbonMenuTrigger } from "@/features/office/components/ribbon/ribbonControls"
+import { setGridDialogOpen, setViewAidsShown, useViewAidsShown } from "@/features/presentation/components/viewAids"
+import { viewAidsOf, viewAidsOp } from "@/features/presentation/components/viewAids.logic"
 import type { PresentationGroups } from "@/features/presentation/components/ribbon/tabs"
 import { PaneToggles } from "@/features/presentation/components/slideControls"
 import { SlideMasterViewButton } from "@/features/presentation/components/ribbon/slideMaster"
 import {
 	usePresentationEditor,
+	type PresentationEditor,
 	type PresentationViewMode,
 	type PresentationZoomView
 } from "@/features/presentation/hooks/usePresentationSession"
@@ -25,9 +39,10 @@ import { ZOOM_CONTROLS_WIDTH, type ZoomFit } from "@/features/preview/components
 import { DOCX_ZOOM_PRESETS } from "@/features/preview/components/docxViewer.logic"
 import { Kbd } from "@/lib/keymap/kbd"
 
-// The presentation ribbon's View groups: the presentation views (Normal, Outline View, Slide Sorter), the slide list
-// and the notes pane shown or hidden, and the zoom (Zoom and Fit to Window, as PowerPoint's: the slide's, the Slide
-// Sorter's thumbnails there). Offered in a deck that can only be viewed too.
+// The presentation ribbon's View groups: the presentation views (Normal, Outline View, Slide Sorter), the slide list,
+// the notes pane, the rulers, gridlines and drawing guides shown or hidden (with Grid and Guides), and the zoom (Zoom
+// and Fit to Window, as PowerPoint's: the slide's, the Slide Sorter's thumbnails there). Offered in a deck that can
+// only be viewed too.
 
 const BUTTON = 30
 // The zoom menu's fit: the whole slide in the window, on the editor's key.
@@ -58,13 +73,22 @@ export const viewGroups: PresentationGroups = context => [
 				}
 			]
 		: []),
+	// Show: the panes, and the rulers, gridlines and drawing guides with Grid and Guides (not at phone widths, where
+	// the slide takes the screen).
 	{
 		id: "panes",
 		label: context.t("previewPptxRibbonPanes", { ns: "preview" }),
 		icon: PanelLeftIcon,
-		width: 2 * BUTTON,
+		width: (context.phone ? 2 : 6) * BUTTON,
 		priority: 3,
-		content: <PaneToggles />
+		content: context.phone ? (
+			<PaneToggles />
+		) : (
+			<>
+				<PaneToggles />
+				<ShowButtons />
+			</>
+		)
 	},
 	{
 		id: "zoom",
@@ -106,6 +130,96 @@ export function PresentationViewButtons() {
 					}}
 				/>
 			))}
+		</>
+	)
+}
+
+// Ruler, Gridlines and Guides shown or hidden; Grid and Guides ▾: a guide added through the slide's centre (a
+// PowerPoint deck that can be edited, which saves its guides) and the Grid and Guides dialog.
+function ShowButtons() {
+	const scope = usePresentationEditor()
+
+	return scope === undefined ? null : <ShowButtonsOf editor={scope.editor} />
+}
+
+function ShowButtonsOf({ editor }: { editor: PresentationEditor }) {
+	const { t } = useTranslation("preview")
+	const store = editor.store
+	const shown = useViewAidsShown(store)
+	const info = editor.document.info
+	const guidesShown = shown.guides ?? info?.showGuides ?? false
+	const savesGuides = editor.editable && info?.format === "pptx"
+	const addGuide = (axis: "x" | "y"): void => {
+		if (info === undefined) return
+
+		const aids = viewAidsOf(info)
+
+		setViewAidsShown(store, { guides: true })
+		void editor.run(viewAidsOp({ ...aids, guides: [...aids.guides, centredGuide(info.size, axis)] }))
+	}
+
+	return (
+		<>
+			<RibbonButton
+				label={t("previewPptxRibbonRuler")}
+				icon={<RulerIcon />}
+				pressed={shown.ruler}
+				onClick={() => {
+					setViewAidsShown(store, { ruler: !shown.ruler })
+				}}
+			/>
+			<RibbonButton
+				label={t("previewPptxRibbonGridlines")}
+				icon={<Grid3x3Icon />}
+				pressed={shown.gridlines}
+				onClick={() => {
+					setViewAidsShown(store, { gridlines: !shown.gridlines })
+				}}
+			/>
+			<RibbonButton
+				label={t("previewPptxRibbonGuides")}
+				icon={<SeparatorVerticalIcon />}
+				pressed={guidesShown}
+				onClick={() => {
+					setViewAidsShown(store, { guides: !guidesShown })
+				}}
+			/>
+			<DropdownMenu>
+				<RibbonMenuTrigger
+					label={t("previewPptxRibbonGridGuides")}
+					icon={<LayoutGridIcon />}
+				/>
+				<DropdownMenuContent data-preview-surface>
+					{savesGuides ? (
+						<>
+							<DropdownMenuGroup>
+								<DropdownMenuItem
+									onClick={() => {
+										addGuide("x")
+									}}
+								>
+									{t("previewPptxGuideAddVertical")}
+								</DropdownMenuItem>
+								<DropdownMenuItem
+									onClick={() => {
+										addGuide("y")
+									}}
+								>
+									{t("previewPptxGuideAddHorizontal")}
+								</DropdownMenuItem>
+							</DropdownMenuGroup>
+							<DropdownMenuSeparator />
+						</>
+					) : null}
+					<DropdownMenuItem
+						onClick={() => {
+							setGridDialogOpen(store, true)
+						}}
+					>
+						{t("previewPptxGridGuidesOpen")}
+					</DropdownMenuItem>
+				</DropdownMenuContent>
+			</DropdownMenu>
 		</>
 	)
 }

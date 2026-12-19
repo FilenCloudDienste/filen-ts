@@ -1,11 +1,13 @@
 import { useTranslation } from "react-i18next"
-import { MessageSquarePlusIcon, MessagesSquareIcon } from "lucide-react"
+import { AccessibilityIcon, MessageSquarePlusIcon, MessagesSquareIcon } from "lucide-react"
 import { RibbonButton } from "@/features/office/components/ribbon/ribbonControls"
+import { AccessibilityPaneButton } from "@/features/presentation/components/accessibilityPane"
 import { slideReview, useSlideReviewState } from "@/features/presentation/components/commentsPane.logic"
 import type { PresentationGroups } from "@/features/presentation/components/ribbon/tabs"
 
-// The presentation ribbon's Review groups: New Comment (the Comments pane opens on its field) and the Comments pane
-// shown or hidden. Show Comments is offered in a deck that can only be viewed too; its comments read there.
+// The presentation ribbon's Review groups: Check Accessibility (the Accessibility pane shown or hidden), New Comment
+// (the Comments pane opens on its field) and the Comments pane shown or hidden. Both panes are offered in a deck that
+// can only be viewed too.
 
 const BUTTON = 30
 
@@ -48,6 +50,14 @@ export const reviewGroups: PresentationGroups = context => {
 	const editable = context.editable
 
 	return [
+		{
+			id: "accessibility",
+			label: context.t("previewPptxReviewAccessibility", { ns: "preview" }),
+			icon: AccessibilityIcon,
+			width: 4 * BUTTON,
+			priority: 4,
+			content: <AccessibilityPaneButton disabled={editor.info.slides.length === 0} />
+		},
 		{
 			id: "comments",
 			label: context.t("previewPptxReviewComments", { ns: "preview" }),

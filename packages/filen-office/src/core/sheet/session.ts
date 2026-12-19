@@ -653,6 +653,9 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 	// Calls queued or running, and when the last one came or ended (quiet()).
 	private pending = 0
 	private lastCall = 0
+	// Calls in the queue, the one running included.
+	private queued = 0
+	private readonly yielding: SheetReadContext<D>["yielding"]
 
 	constructor(
 		document: D,
@@ -665,6 +668,9 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		this.styles = styles
 		this.onEvent = onEvent
 		this.slicing = options.slicing
+		const turns = options.slicing ?? options.turns
+
+		this.yielding = turns === undefined ? undefined : { slicing: turns, waiting: () => this.queued > 1 }
 		this.history = new StepHistory(hooks.historyBytes ?? SESSION_HISTORY_BYTES)
 		this.writability = document.initialWritability()
 		this.registry = hooks.features(this)
@@ -796,6 +802,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 	private enqueue<T>(work: () => Promise<T> | T): Promise<T> {
 		this.pending++
+		this.queued++
 		this.lastCall = Date.now()
 
 		const run = this.chain.then(async () => {
@@ -809,10 +816,12 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 			return work()
 		})
 
-		this.chain = run.then(
-			() => this.settled(),
-			() => this.settled()
-		)
+		const settled = (): void => {
+			this.queued--
+			this.settled()
+		}
+
+		this.chain = run.then(settled, settled)
 
 		return run
 	}
@@ -913,7 +922,8 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 			version: this.version,
 			edited: this.history.current,
 			later: this.later,
-			engine: queued ? this.keepEngine : this.queueEngine
+			engine: queued ? this.keepEngine : this.queueEngine,
+			...(queued && this.yielding !== undefined && { yielding: this.yielding })
 		}
 	}
 

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import type { TimeNode } from "../core/anim/model"
+import { parseMotionPath } from "../core/anim/motion"
 import { presetFromOdf, presetToOdf } from "../core/anim/odf"
 import { EFFECT_PRESETS, effectPreset, presetEffect, presetsOf } from "../core/anim/presets/effects/index"
 import {
@@ -14,6 +15,7 @@ import {
 	type EffectRow
 } from "../core/presentation/edit/commands/timing"
 import type { DeckOp } from "../core/presentation/edit/ops"
+import { DEFAULT_PRESENTATION_BUDGETS } from "../core/presentation/budget"
 import type { SlideNode } from "../core/presentation/model"
 import { authoringHarness, canonicalIds, stateOf, stepEnds } from "./animAuthoringFixtures"
 import { openDeck, partsOf, saveEdits, slideNode, text } from "./pptxWriteFixtures"
@@ -80,11 +82,44 @@ function shapesOf(effect: TimeNode): number[] {
 }
 
 describe("effect presets", () => {
-	it("offers 30 entrances, 20 emphases, 30 exits and 24 motion paths, each once", () => {
+	it("offers 46 entrances, 24 emphases, 46 exits and 64 motion paths, each once", () => {
 		expect([presetsOf("entr").length, presetsOf("emph").length, presetsOf("exit").length, presetsOf("path").length]).toEqual([
-			30, 20, 30, 24
+			46, 24, 46, 64
 		])
-		expect(new Set(EFFECT_PRESETS.map(p => `${p.presetClass}:${String(p.id)}`)).size).toBe(104)
+		expect(new Set(EFFECT_PRESETS.map(p => `${p.presetClass}:${String(p.id)}`)).size).toBe(180)
+	})
+
+	it("pairs every entrance with the exit of its number", () => {
+		expect(
+			presetsOf("exit")
+				.map(p => p.id)
+				.sort((a, b) => a - b)
+		).toEqual(
+			presetsOf("entr")
+				.map(p => p.id)
+				.sort((a, b) => a - b)
+		)
+	})
+
+	it("draws every motion path within the budget, closed shapes back where they began", () => {
+		for (const p of presetsOf("path")) {
+			const [effect] = presetEffect({ preset: p, target: { kind: "shape", shape: 4 }, start: "click", aspect: ASPECT }).ctn.children
+			const behavior = effect?.kind === "behavior" ? effect.behavior : undefined
+			const path = behavior?.type === "animMotion" ? (behavior.path ?? "") : ""
+			const parsed = parseMotionPath(path, ASPECT, DEFAULT_PRESENTATION_BUDGETS.timing.motionSegments)
+			const last = parsed.points.length - 2
+
+			expect(path, p.name).toMatch(/^M 0 0 .+ E$/u)
+			expect(parsed.total, p.name).toBeGreaterThan(0)
+
+			if (path.endsWith("Z E")) {
+				expect(parsed.points[last], p.name).toBeCloseTo(0, 6)
+				expect(parsed.points[last + 1], p.name).toBeCloseTo(0, 6)
+			}
+
+			// Within half a slide of where it began, so a shape is never sent off the slide.
+			for (const value of parsed.points) expect(Math.abs(value), p.name).toBeLessThanOrEqual(0.5)
+		}
 	})
 
 	it("names every preset and subtype with LibreOffice's preset names, which read back as the same numbers", () => {

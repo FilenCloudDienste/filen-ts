@@ -9,15 +9,15 @@ import { type DriveKey } from "@/lib/i18n"
 
 // The engine a file is exported from: the document viewer's (Word, Word 97–2003, OpenDocument text, RTF), the
 // spreadsheet viewer's (Excel, Excel 97–2003, OpenDocument spreadsheet, CSV and TSV) or the presentation viewer's
-// (PowerPoint, PowerPoint 97–2003, OpenDocument presentation).
+// (PowerPoint, PowerPoint 97–2003, OpenDocument presentation, flat OpenDocument presentation).
 export type DownloadAsSource = "document" | "spreadsheet" | "presentation"
 
 export type DownloadAsTarget = "pdf" | "docx" | "odt" | "xlsx" | "ods" | "pptx" | "odp"
 
 // The format a file is in, by its extension, as far as a conversion cares: the Word family, OpenDocument text, RTF,
 // Word 97–2003; the Excel family, OpenDocument spreadsheet, Excel 97–2003, delimited text; the PowerPoint family,
-// OpenDocument presentation, PowerPoint 97–2003.
-export type DownloadAsFormat = "docx" | "odt" | "rtf" | "doc" | "xlsx" | "ods" | "xls" | "text" | "pptx" | "odp" | "ppt"
+// OpenDocument presentation, flat OpenDocument presentation, PowerPoint 97–2003.
+export type DownloadAsFormat = "docx" | "odt" | "rtf" | "doc" | "xlsx" | "ods" | "xls" | "text" | "pptx" | "odp" | "fodp" | "ppt"
 
 // Every extension the document, spreadsheet and presentation viewers open by name (their tables, which a test keeps
 // these rows in step with); a miss is offered the PDF only.
@@ -51,6 +51,7 @@ export const DOWNLOAD_AS_FORMATS: Readonly<Record<string, DownloadAsFormat>> = {
 	ppsm: "pptx",
 	odp: "odp",
 	otp: "odp",
+	fodp: "fodp",
 	ppt: "ppt",
 	pps: "ppt",
 	pot: "ppt"
@@ -67,7 +68,7 @@ export interface DownloadAsTargetDef {
 
 const DOCUMENTS = ["docx", "odt", "rtf", "doc"] as const
 const SPREADSHEETS = ["xlsx", "ods", "xls", "text"] as const
-const PRESENTATIONS = ["pptx", "odp", "ppt"] as const
+const PRESENTATIONS = ["pptx", "odp", "fodp", "ppt"] as const
 
 export const DOWNLOAD_AS_TARGETS: Readonly<Record<DownloadAsTarget, DownloadAsTargetDef>> = {
 	// Every document, spreadsheet and presentation the viewers open, by name or by content.
@@ -81,8 +82,8 @@ export const DOWNLOAD_AS_TARGETS: Readonly<Record<DownloadAsTarget, DownloadAsTa
 	odt: { labelKey: "driveDownloadAsOdt", icon: FileTextIcon, extension: "odt", from: new Set(["docx", "rtf", "doc"]) },
 	xlsx: { labelKey: "driveDownloadAsXlsx", icon: FileSpreadsheetIcon, extension: "xlsx", from: new Set(["ods", "xls", "text"]) },
 	ods: { labelKey: "driveDownloadAsOds", icon: FileSpreadsheetIcon, extension: "ods", from: new Set(["xlsx", "xls", "text"]) },
-	pptx: { labelKey: "driveDownloadAsPptx", icon: PresentationIcon, extension: "pptx", from: new Set(["odp", "ppt"]) },
-	odp: { labelKey: "driveDownloadAsOdp", icon: PresentationIcon, extension: "odp", from: new Set(["pptx", "ppt"]) }
+	pptx: { labelKey: "driveDownloadAsPptx", icon: PresentationIcon, extension: "pptx", from: new Set(["odp", "fodp", "ppt"]) },
+	odp: { labelKey: "driveDownloadAsOdp", icon: PresentationIcon, extension: "odp", from: new Set(["pptx", "fodp", "ppt"]) }
 }
 
 // The submenu's entries in groups, a rule between groups (the PDF, then the editable formats a file converts to).

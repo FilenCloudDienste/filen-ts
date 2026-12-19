@@ -79,7 +79,7 @@ function filterPlan(document: XlsxDocument, source: OdsSource): { replaced: Map<
 }
 const SETTINGS = "settings.xml"
 
-// settings.xml where a sheet's view, the active sheet or the calculation mode changed (renamed sheets keep theirs), null
+// settings.xml where a sheet's view, the active sheet, the headers shown or the calculation mode changed (renamed sheets keep theirs), null
 // when it stays.
 async function settingsChange(document: XlsxDocument, source: OdsSource): Promise<{ bytes: Uint8Array; fresh: boolean } | null> {
 	const entry = source.odf.archive.get(SETTINGS)
@@ -116,30 +116,36 @@ async function settingsChange(document: XlsxDocument, source: OdsSource): Promis
 	// LibreOffice's AutoCalculate, where the calculation mode changed.
 	const autoCalculate = document.workbook.calc.mode !== "manual"
 	const calculation = autoCalculate === source.settings.autoCalculate ? undefined : autoCalculate
+	// LibreOffice's row and column headers, one setting for every sheet (view.show keeps the sheets' alike): the active
+	// sheet's, where it changed.
+	const shownHeadings = active?.model?.view.headings ?? source.settings.headings
+	const headings = shownHeadings === source.settings.headings ? undefined : shownHeadings
 
-	if (!activeChanged && !renamed && calculation === undefined && sheets.every(sheet => !sheet.changed)) return null
+	if (!activeChanged && !renamed && calculation === undefined && headings === undefined && sheets.every(sheet => !sheet.changed))
+		return null
 
 	// A package without settings.xml gets one (and its manifest entry) once a view is to be kept.
 	const bytes =
 		entry === undefined ? encodeUtf8(emptySettings(source.version ?? source.odf.facts.version)) : await source.odf.archive.read(entry)
-	const written = writeSettings(bytes, active?.name ?? "", activeChanged || entry === undefined, sheets, calculation)
+	const written = writeSettings(bytes, active?.name ?? "", activeChanged || entry === undefined, sheets, calculation, headings)
 
 	return written === null ? null : { bytes: written, fresh: entry === undefined }
 }
 
 // META-INF/manifest.xml as the save writes it (ODF 1.3 Part 2 §4.3): the files added listed (settings.xml, pictures,
-// chart objects), the dropped preview's entry gone. Null when it stays as it is; undefined when it cannot list them.
+// chart objects), the entries of dropped files (the preview, signatures) gone. Null when it stays as it is; undefined
+// when it cannot list them.
 async function manifestChange(
 	source: OdsSource,
 	listing: readonly { readonly path: string; readonly mediaType: string }[],
-	thumbnail: boolean
+	dropped: readonly string[]
 ): Promise<PartChange | null | undefined> {
 	const entry = source.odf.archive.get(MANIFEST)
 
 	if (entry === undefined) return listing.length > 0 ? undefined : null
 
 	const read = await source.odf.archive.read(entry)
-	const without = thumbnail ? withoutManifestEntries(read, [THUMBNAIL]) : read
+	const without = withoutManifestEntries(read, dropped)
 	const bytes = listing.length > 0 ? withManifestEntries(without, listing) : without
 
 	if (bytes === undefined) return undefined
@@ -162,6 +168,8 @@ const STYLES = "styles.xml"
 const MANIFEST = "META-INF/manifest.xml"
 // ODF 1.3 Part 2 §3.8: the preview shows the document as it opens; a save that rewrites it cannot redraw it, so drops it.
 const THUMBNAIL = "Thumbnails/thumbnail.png"
+// ODF 1.3 Part 2 §5: the package's XML signatures cover its files as read; a save that changes any drops them.
+const SIGNATURES = "META-INF/documentsignatures.xml"
 
 // The source content.xml's entry as it streams out of the archive.
 function contentStream(source: OdsSource): AsyncIterable<Uint8Array> {
@@ -404,15 +412,14 @@ export async function saveOds(document: XlsxDocument, options: OdsSaveOptions = 
 				if (settings !== null) (fresh ? added : others).push({ name: SETTINGS, bytes: settings.bytes })
 
 				// Apart from `others`: the rows' proof (spanGate) does not read the package's manifest or preview.
-				const thumbnail = source.odf.archive.get(THUMBNAIL) !== undefined ? [THUMBNAIL] : []
+				const dropped = [THUMBNAIL, SIGNATURES].filter(name => source.odf.archive.get(name) !== undefined)
 				const listing = [...(fresh ? [{ path: SETTINGS, mediaType: "text/xml" }] : []), ...drawings.manifest]
-				const manifest =
-					listing.length > 0 || thumbnail.length > 0 ? await manifestChange(source, listing, thumbnail.length > 0) : null
+				const manifest = listing.length > 0 || dropped.length > 0 ? await manifestChange(source, listing, dropped) : null
 
 				if (manifest === undefined) return { ok: false, reason: "unsupported", message: "The manifest cannot list the files added" }
 
 				const listed = manifest === null ? [] : [manifest]
-				let bytes = await zip(source, [{ name: CONTENT, bytes: content }, ...others, ...listed], clock, added, thumbnail)
+				let bytes = await zip(source, [{ name: CONTENT, bytes: content }, ...others, ...listed], clock, added, dropped)
 				const changed: string[] = [CONTENT, ...others.map(change => change.name), ...listed.map(change => change.name)]
 
 				// Written as it was (every edit undone): the source's entry as stored, and its preview kept when nothing else
@@ -420,7 +427,7 @@ export async function saveOds(document: XlsxDocument, options: OdsSaveOptions = 
 				if (!writer.changed && content.length === source.content.uncompressedSize) {
 					const kept = others.length === 0 && added.length === 0
 
-					bytes = kept ? await zip(source, [], clock) : await zip(source, [...others, ...listed], clock, added, thumbnail)
+					bytes = kept ? await zip(source, [], clock) : await zip(source, [...others, ...listed], clock, added, dropped)
 					changed.splice(0, changed.length, ...(kept ? [] : changed.slice(1)))
 				}
 

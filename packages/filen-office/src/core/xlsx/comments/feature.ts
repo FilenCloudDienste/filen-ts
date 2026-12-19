@@ -29,10 +29,6 @@ declare module "../../sheet/protocol" {
 		// The cells whose notes are shown all the time, as row, col pairs.
 		readonly shownNotes?: Uint32Array
 	}
-	interface SheetRefusalReasons {
-		// The edit records its author, and the session has none (SheetSessionSettings.author).
-		authorNeeded: true
-	}
 }
 
 export interface SheetNote {

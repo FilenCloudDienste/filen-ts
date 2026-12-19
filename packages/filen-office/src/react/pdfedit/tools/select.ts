@@ -1,6 +1,13 @@
-import { translateRect, type PdfAnnotationInfo, type PdfAnnotationRef, type PdfRect } from "../../../core/pdfedit/annotations"
+import {
+	translateRect,
+	type PdfAnnotationInfo,
+	type PdfAnnotationRef,
+	type PdfPoint,
+	type PdfRect
+} from "../../../core/pdfedit/annotations"
 import {
 	arrowDelta,
+	clampPoint,
 	clampRect,
 	distance,
 	isArrow,
@@ -14,16 +21,19 @@ import {
 // The select tool: a press picks the topmost annotation under it (or a handle of the selected one), a drag moves or
 // resizes it and commits once when the pointer lifts (one journal operation per drag); arrows nudge it (Shift ×10),
 // Alt+arrows resize it, Delete removes it, Escape deselects. Annotations whose geometry the engine can't change (text
-// markups, locked ones) are selected for the popover and the comments, never moved. Hit tests run on the annotation
-// rects the host already holds (listAnnotations), never on the engine.
+// markups, locked ones) are selected for the popover and the comments, never moved. A selected callout's anchor is a
+// handle too: dragging it points the leader elsewhere. Hit tests run on the annotation rects the host already holds
+// (listAnnotations), never on the engine.
 
 export type SelectHandle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w"
 
 export const SELECT_HANDLES: readonly SelectHandle[] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"]
 
 export interface SelectDrag {
-	readonly kind: "move" | "resize"
+	readonly kind: "move" | "resize" | "anchor"
 	readonly handle?: SelectHandle
+	// A callout's anchor as dragged ("anchor" drags).
+	readonly anchor?: PdfPoint
 	readonly start: readonly [number, number]
 	// The selected annotation's rect when the press started, and its rect as dragged.
 	readonly from: PdfRect
@@ -40,6 +50,7 @@ export type SelectCommit =
 	| { readonly kind: "select"; readonly ref: PdfAnnotationRef | null }
 	| { readonly kind: "move"; readonly ref: PdfAnnotationRef; readonly dx: number; readonly dy: number }
 	| { readonly kind: "resize"; readonly ref: PdfAnnotationRef; readonly rect: PdfRect }
+	| { readonly kind: "anchor"; readonly ref: PdfAnnotationRef; readonly anchor: PdfPoint }
 	| { readonly kind: "delete"; readonly ref: PdfAnnotationRef }
 
 export const SELECT_IDLE: SelectState = { selected: null, drag: null }
@@ -143,6 +154,7 @@ export function moveDrag(info: PdfAnnotationInfo, point: readonly [number, numbe
 }
 
 const same = (a: PdfRect, b: PdfRect): boolean => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3]
+const samePoint = (a: PdfPoint, b: PdfPoint): boolean => a[0] === b[0] && a[1] === b[1]
 
 function refOf(info: PdfAnnotationInfo): PdfAnnotationRef {
 	return { page: info.page, id: info.id }
@@ -153,6 +165,24 @@ export function selectPointer(state: SelectState, event: ToolPointer, context: S
 
 	switch (event.type) {
 		case "down": {
+			if (
+				selected?.anchor !== undefined &&
+				selected.page === event.page &&
+				canMove(selected) &&
+				distance(selected.anchor, event.point) <= context.tolerance
+			) {
+				const drag: SelectDrag = {
+					kind: "anchor",
+					anchor: selected.anchor,
+					start: event.point,
+					from: selected.rect,
+					rect: selected.rect,
+					moved: false
+				}
+
+				return { state: { selected, drag } }
+			}
+
 			if (selected !== null && selected.page === event.page && canResize(selected)) {
 				const handle = hitHandle(selected.rect, event.point, context.tolerance)
 
@@ -185,6 +215,7 @@ export function selectPointer(state: SelectState, event: ToolPointer, context: S
 			const moved = drag.moved || distance(drag.start, event.point) > TOOL_CLICK_SLOP
 
 			if (!moved) return { state }
+			if (drag.kind === "anchor") return { state: { selected, drag: { ...drag, anchor: clampPoint(event.point, event.box), moved } } }
 
 			const rect =
 				drag.kind === "move"
@@ -197,6 +228,18 @@ export function selectPointer(state: SelectState, event: ToolPointer, context: S
 			const drag = state.drag
 
 			if (drag === null || selected === null) return { state }
+
+			if (drag.kind === "anchor") {
+				const anchor = drag.anchor
+
+				if (!drag.moved || anchor === undefined || selected.anchor === undefined || samePoint(anchor, selected.anchor))
+					return { state: { selected, drag: null } }
+
+				return {
+					state: { selected: { ...selected, anchor }, drag: null },
+					commit: { kind: "anchor", ref: refOf(selected), anchor }
+				}
+			}
 
 			const next: SelectState = { selected: drag.moved ? { ...selected, rect: drag.rect } : selected, drag: null }
 
@@ -216,7 +259,12 @@ export function selectPointer(state: SelectState, event: ToolPointer, context: S
 }
 
 // `box` is the selected annotation's page box: a nudge or resize stays inside it.
-export function selectKey(state: SelectState, key: ToolKey, box: PdfRect): ToolStep<SelectState, SelectCommit> {
+// A callout's anchor moves only by dragging: no key commits "anchor".
+export function selectKey(
+	state: SelectState,
+	key: ToolKey,
+	box: PdfRect
+): ToolStep<SelectState, Exclude<SelectCommit, { readonly kind: "anchor" }>> {
 	const selected = state.selected
 
 	if (selected === null || state.drag !== null) return { state }

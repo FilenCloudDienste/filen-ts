@@ -29,6 +29,7 @@ import { docStyleChanges } from "../edit/styleChanges"
 import type { DocxStyles } from "../styles/styles"
 import { hostStories } from "../forms/sessions"
 import type { FieldCodes } from "../layout/fields"
+import { ALL_REVISION_MARKS, sameRevisionMarks, type RevisionMarks } from "../layout/styles"
 import {
 	Region,
 	SOURCE_INTS,
@@ -204,6 +205,7 @@ export class PagedEditor {
 	// only on resume, from the first page they changed.
 	private suspendedValue = false
 	private pendingPage: number | undefined = undefined
+	private revisionMarksValue: RevisionMarks = ALL_REVISION_MARKS
 	// Fields shown as their codes (Word's Alt+F9), and the fields switched the other way one by one (Shift+F9,
 	// by their nodes): a view, never saved.
 	private fieldCodesAll = false
@@ -1190,6 +1192,54 @@ export class PagedEditor {
 
 	get formattingMarks(): boolean {
 		return this.formattingMarksValue
+	}
+
+	// Marks only the tracked changes `marks` names in the Markup view (Word's Review > Show Markup), laid out again
+	// from the first page as setView does when the document shows that view; the comments and formatting changes it
+	// names are what moving between changes and resolving all of them take. A view, never saved. False when it
+	// already is so.
+	setRevisionMarks(marks: RevisionMarks): boolean {
+		const before = this.revisionMarksValue
+
+		if (
+			sameRevisionMarks(marks, before) &&
+			(marks.comments !== false) === (before.comments !== false) &&
+			(marks.formatting !== false) === (before.formatting !== false)
+		)
+			return false
+
+		// Nothing laid out shows comments or formatting changes.
+		if (sameRevisionMarks(marks, before)) {
+			this.revisionMarksValue = marks
+			this.changedState()
+
+			return true
+		}
+
+		this.keepUp()
+		this.revisionMarksValue = marks
+
+		const restart = this.layout.setRevisionMarks(marks)
+
+		if (restart >= 0) {
+			for (const story of this.stories.values()) if (story.region !== undefined) story.index.truncate(0)
+
+			this.changed.clear()
+
+			if (this.suspendedValue) this.pendingPage = 0
+			else this.advanceFrom(restart)
+
+			this.heads.delete(this.active)
+			this.keepVisible(this.active, this.session.state)
+		}
+
+		this.changedState()
+
+		return true
+	}
+
+	get revisionMarks(): RevisionMarks {
+		return this.revisionMarksValue
 	}
 
 	// Switches fields (nodes of the story being edited: field atoms, or the begin character of a field spanning

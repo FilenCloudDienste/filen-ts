@@ -110,6 +110,7 @@ function convertedDocument() {
 			{ kind: "embeddedObject", count: 1 }
 		],
 		decrypted: true,
+		macros: false,
 		take: () => Promise.resolve(new Uint8Array([0x50, 0x4b, 3, 4])),
 		release
 	}

@@ -7,6 +7,7 @@ import type { PdfDomDocument } from "@filen/office/react/pdf"
 import type { PdfEditSessionModel, PdfEditSnapshot } from "@filen/office/react/pdfedit"
 import type { ToolKeyName } from "@filen/office/react/pdfedit/tools"
 import type { DriveItem } from "@/features/drive/lib/item"
+import type { FileItem } from "@/features/drive/lib/actions"
 import type { PdfEditSwap } from "@/features/pdf/session/swap"
 import type { PdfPagesController } from "@/features/pdf/pages/pagesController"
 import type { ActionDef } from "@/lib/keymap/registry"
@@ -101,6 +102,9 @@ export interface PdfToolHost {
 	takenNames(): Promise<ReadonlySet<string>>
 	// A save in place is possible (the file may be written here).
 	readonly canSaveInPlace: boolean
+	// The file whose earlier versions Compare offers: one in the user's own drive; null elsewhere (shared, a public
+	// link, a draft of extracted pages).
+	readonly versioned: FileItem | null
 	save(target: PdfToolSaveTarget): Promise<PdfToolSaveOutcome>
 	// The owner password unlocked the document: the editor reopens the file with it from now on.
 	unlocked(password: string): void

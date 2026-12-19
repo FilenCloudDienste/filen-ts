@@ -658,6 +658,103 @@ describe("ReflowView", () => {
 		expect(editor.body.session.state.doc.childCount).toBe(4)
 	})
 
+	it("leaves the changes Show Markup hides unmarked: a reviewer's, those without an author, or all", async () => {
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body:
+					'<w:p><w:ins w:id="1" w:author="Ann"><w:r><w:t>ann</w:t></w:r></w:ins><w:ins w:id="2" w:author=" Bo &quot;B&quot; "><w:r><w:t>bo</w:t></w:r></w:ins>' +
+					'<w:del w:id="3"><w:r><w:delText>anon</w:delText></w:r></w:del></w:p>'
+			})
+		)
+
+		open(editor)
+		act(() => {
+			editor.setView(RevisionView.Markup)
+		})
+
+		expect(scroller.querySelector("style")).toBeNull()
+		expect(
+			[...scroller.querySelectorAll<HTMLElement>(".fo-docx-reflow-ins, .fo-docx-reflow-del")].map(
+				element => element.dataset["foAuthor"]
+			)
+		).toEqual(["Ann", 'Bo "B"', ""])
+
+		act(() => {
+			editor.setRevisionMarks({ insertionsDeletions: true, hiddenAuthors: new Set(['Bo "B"', ""]) })
+		})
+
+		const scope = `[data-fo-reflow-view="${scroller.dataset["foReflowView"] ?? ""}"]`
+		const sheet = scroller.querySelector("style")?.textContent ?? ""
+
+		expect(sheet).toContain(`${scope} :is(.fo-docx-reflow-ins, .fo-docx-reflow-del)[data-fo-author="Bo \\22 B\\22 "]`)
+		expect(sheet).toContain('[data-fo-author=""]')
+		expect(sheet).not.toContain("Ann")
+
+		act(() => {
+			editor.setRevisionMarks({ insertionsDeletions: false, hiddenAuthors: new Set() })
+		})
+
+		expect(scroller.querySelector("style")?.textContent).toContain(`${scope} :is(.fo-docx-reflow-ins, .fo-docx-reflow-del) {`)
+
+		act(() => {
+			editor.setRevisionMarks({ insertionsDeletions: true, hiddenAuthors: new Set() })
+		})
+
+		expect(scroller.querySelector("style")).toBeNull()
+	})
+
+	it("unhighlights the comments Show Markup hides, and a press on their text opens no thread", async () => {
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body: '<w:p><w:commentRangeStart w:id="7"/><w:r><w:t>Commented</w:t></w:r><w:commentRangeEnd w:id="7"/><w:r><w:commentReference w:id="7"/></w:r></w:p>',
+				comments: '<w:comment w:id="7" w:author="Ann"><w:p><w:r><w:t>Look</w:t></w:r></w:p></w:comment>'
+			})
+		)
+		const presses: DocxObjectPress[] = []
+
+		open(editor, {
+			interactions: {
+				commentMarker: press => {
+					presses.push(press)
+
+					return true
+				}
+			}
+		})
+
+		const press = (): void => {
+			const highlight = [...scroller.querySelectorAll<HTMLElement>('.fo-docx-reflow-comment[data-fo-comment="7"]')][0]
+
+			highlight?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, clientX: 1, clientY: 1 }))
+			highlight?.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, clientX: 1, clientY: 1 }))
+		}
+
+		act(() => {
+			editor.setRevisionMarks({ insertionsDeletions: true, hiddenAuthors: new Set(["Ann"]) })
+		})
+
+		const sheet = scroller.querySelector("style")?.textContent ?? ""
+
+		expect(sheet).toContain('.fo-docx-reflow-comment[data-fo-comment="7"]')
+		expect(sheet).toContain('.fo-docx-reflow-comment-ref[data-fo-comment="7"]')
+		press()
+		expect(presses).toHaveLength(0)
+
+		act(() => {
+			editor.setRevisionMarks({ insertionsDeletions: true, hiddenAuthors: new Set(), comments: false })
+		})
+
+		expect(scroller.querySelector("style")?.textContent).toContain(".fo-docx-reflow-comment {")
+
+		act(() => {
+			editor.setRevisionMarks({ insertionsDeletions: true, hiddenAuthors: new Set() })
+		})
+
+		expect(scroller.querySelector("style")).toBeNull()
+		press()
+		expect(presses).toHaveLength(1)
+	})
+
 	it("shows tracked changes per revision view and comments as highlights that open their thread", async () => {
 		const { editor } = await pagedEditor(
 			buildDocx({

@@ -3,6 +3,16 @@
 export const previewSheetConditional = {
 	/** Spreadsheet grid menu — opens the Data validation dialog for the selected cells */
 	previewSheetDataValidation: "Data validation…",
+	/** Data tab, Data validation menu — draws a red circle around every cell whose value breaks its validation */
+	previewSheetCircleInvalidData: "Circle invalid data",
+	/** Data tab, Data validation menu — removes the circles around invalid cells */
+	previewSheetClearValidationCircles: "Clear validation circles",
+	/** Toast after Circle invalid data — no cell on the sheet breaks its validation */
+	previewSheetNoInvalidData: "No cell on this sheet breaks its data validation.",
+	/** Toast after Circle invalid data — more cells are invalid than are circled; {{limit}} is how many are circled */
+	previewSheetInvalidDataMore: "Only the first {{limit}} invalid cells are circled.",
+	/** Toast when the invalid cells cannot be read */
+	previewSheetInvalidDataFailed: "Could not check the sheet's data validation.",
 	/** Data validation dialog — title */
 	previewSheetDataValidationTitle: "Data validation",
 	/** Data validation dialog — what it does */

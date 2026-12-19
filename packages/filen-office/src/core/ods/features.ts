@@ -4,6 +4,7 @@ import { parseColor } from "../odf/units"
 import { parseRelationships, type Relationship } from "../opc/relationships"
 import { CF_EXT, DATA_BAR_EXT, X14_NS, XM_NS } from "../sheet/cf/rules"
 import { columnIndex } from "../sheet/refs/cellRef"
+import { holdsRelativeReference, relativeNameAt } from "../sheet/refs/formulaRefs"
 import { escapeAttribute, escapeText } from "../xml/index"
 import type { XlsxDefinedName, XlsxDxf, XlsxSection } from "../xlsx/model/types"
 import {
@@ -1286,12 +1287,11 @@ export function* featurePartsSteps(
 				continue
 			}
 
-			// Relative references are relative to table:base-cell-address, which a defined name does not carry.
-			if (/(^|[^$A-Za-z])[A-Z]{1,3}\d/.test(formula.replace(/"[^"]*"/g, "")) && named.attributes.has("table:base-cell-address")) {
-				const base = named.attributes.get("table:base-cell-address") ?? ""
+			// Relative references are relative to table:base-cell-address; SpreadsheetML reads a name's as from A1.
+			const base = cellAddress(named.attributes.get("table:base-cell-address") ?? "")
 
-				if (!/\.\$?A\$?1$/.test(base)) issues.add("name", table, `${name}: relative to ${base}`)
-			}
+			if (base !== null && (base.row !== 0 || base.col !== 0) && holdsRelativeReference(formula))
+				formula = relativeNameAt(formula, -base.row, -base.col)
 
 			definedNames.push({ name, sheet, formula, hidden: named.attributes.get("table:hidden") === "true", source: null })
 		}

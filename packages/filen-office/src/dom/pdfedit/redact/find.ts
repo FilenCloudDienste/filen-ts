@@ -1,5 +1,6 @@
 import type * as Mupdf from "mupdf"
 import {
+	compilePattern,
 	isSearchableTerm,
 	matchPreset,
 	quadBounds,
@@ -13,7 +14,7 @@ import {
 } from "../../../core/pdfedit/redactVerify"
 import { markText } from "./marks"
 
-// Find and redact: literal terms (case and whole-word options; no patterns) and presets searched in each page's
+// Find and redact: literal terms and custom patterns (case and whole-word options) and presets searched in each page's
 // structured text, as the review list; marking the kept findings creates text marks.
 
 export type { RedactionQuery }
@@ -133,6 +134,11 @@ export function withMarkedText(page: Mupdf.PDFPage, marks: readonly RedactionMar
 export function findRedactions(document: Mupdf.PDFDocument, query: RedactionQuery, pages?: readonly number[]): RedactionFinding[] {
 	const findings: RedactionFinding[] = []
 	const terms = query.terms.map((term, index) => ({ term, index })).filter(({ term }) => isSearchableTerm(term.text))
+	const patterns = (query.patterns ?? []).flatMap((pattern, index) => {
+		const compiled = compilePattern(pattern)
+
+		return compiled === null ? [] : [{ compiled, index }]
+	})
 	const indices = pages ?? Array.from({ length: document.countPages() }, (_, index) => index)
 
 	for (const pageIndex of indices) {
@@ -145,6 +151,9 @@ export function findRedactions(document: Mupdf.PDFDocument, query: RedactionQuer
 
 		for (const { term, index } of terms) {
 			for (const match of matcher.match(term)) hits.push({ match, source: { kind: "term", index } })
+		}
+		for (const { compiled, index } of patterns) {
+			for (const match of matcher.matchPattern(compiled)) hits.push({ match, source: { kind: "pattern", index } })
 		}
 		for (const preset of query.presets) {
 			for (const match of matchPreset(text.text, preset)) hits.push({ match, source: { kind: "preset", preset } })

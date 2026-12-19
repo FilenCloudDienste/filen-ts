@@ -3,7 +3,7 @@ import type { DocxFindPatternOptions } from "../../core/docx/findPattern"
 import type { DecorationValue } from "../../core/docx/layout/index"
 import type { FontFaceDescriptor } from "../../core/fonts/index"
 import type { MathElement } from "../../core/math/index"
-import type { DocxAnnotations } from "./annotations"
+import type { DocxAnnotations, DocxMarkupFilter } from "./annotations"
 import type { DocxPageData, DocxTextStyle, DocxLinkTarget } from "../../core/docx/layout/pageData"
 import type { DrawingData } from "../../core/drawingml/data"
 import type { Paint, Stroke } from "../../core/drawingml/displayList"
@@ -150,6 +150,9 @@ export interface DocxOpenOptions {
 	// Lay out tracked changes accepted (Final, what Simple Markup shows), rejected (the original text) or
 	// inline with insertions and deletions marked (All Markup).
 	readonly view?: "final" | "original" | "markup"
+	// What Show Markup shows (default everything): the Markup view marks only those changes, and a PDF's markup
+	// leaves the rest out.
+	readonly markupFilter?: DocxMarkupFilter
 	// Where the host serves each bundled font (path under assets/fonts -> same-origin URL).
 	readonly fontUrls?: Readonly<Record<string, string>>
 	// Keep the model after layout (editing needs it). A viewer lets the engine drop it once every page and

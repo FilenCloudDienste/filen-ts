@@ -97,6 +97,7 @@ const NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 const NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 const NS_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+const VBA_PROJECT_RELATIONSHIP = "http://schemas.microsoft.com/office/2006/relationships/vbaProject"
 const DECLARATION = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
 // MSOSPT msosptTextBox (MS-ODRAW §2.4.24).
 const TEXT_BOX = 202
@@ -111,6 +112,7 @@ function shapeText(shape: PptShape, outline: readonly TextBlock[]): TextBlock | 
 const ROOT_NS = `xmlns:a="${NS_A}" xmlns:r="${NS_R}" xmlns:p="${NS_P}"`
 const CT = {
 	presentation: "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
+	macroPresentation: "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml",
 	slideshow: "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml",
 	template: "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml",
 	slide: "application/vnd.openxmlformats-officedocument.presentationml.slide+xml",
@@ -139,7 +141,7 @@ class Rels {
 		const id = `rId${String(this.list.length + 1)}`
 
 		this.list.push(
-			`<Relationship Id="${id}" Type="${REL}/${type}" Target="${escapeAttribute(target)}"${external ? ' TargetMode="External"' : ""}/>`
+			`<Relationship Id="${id}" Type="${type.includes(":") ? type : `${REL}/${type}`}" Target="${escapeAttribute(target)}"${external ? ' TargetMode="External"' : ""}/>`
 		)
 		this.byKey.set(key, id)
 
@@ -336,7 +338,7 @@ class Converter {
 	private readonly media = new Map<number, string | null>()
 	private readonly mediaParts = new Map<string, Picture>()
 	private mediaCount = 0
-	// Characters written across the deck (a body of the slide list may be referenced by many shapes), §1.12.
+	// Characters written across the deck (a body of the slide list may be referenced by many shapes).
 	private characters = 0
 	// Table cells (grid slots, each an a:tc) written across the deck.
 	private cells = 0
@@ -1077,7 +1079,6 @@ async function converted(file: PptFile): Promise<PptConversion> {
 
 	converter.finishMedia()
 
-	if (document.macros) converter.report.note("macros")
 	// A signed file (a _signatures or _xmlsignatures storage): the copy cannot keep the signature.
 	if (file.cfb.entry(["_signatures"]) !== undefined || file.cfb.entry(["_xmlsignatures"]) !== undefined)
 		converter.report.note("signature")
@@ -1466,11 +1467,17 @@ class PackageWriter {
 		const defaultTextStyle = `<p:defaultTextStyle>${listStyleXml(TEXT_TYPE.other, defaultContext)}</p:defaultTextStyle>`
 		const firstSlide = document.firstSlideNumber > 1 ? ` firstSlideNum="${String(document.firstSlideNumber)}"` : ""
 		const embeddedFonts = this.embeddedFonts(presentationRels)
+		// A deck with a VBA project is a macro-enabled package (.pptm), the project kept inert as PowerPoint's Save as
+		// .pptm keeps it; one whose storage cannot be read is a plain package that reports it.
+		const macros = document.vbaProject !== undefined && converter.ole.keepVbaProject(document.vbaProject)
+
+		if (macros) presentationRels.add(VBA_PROJECT_RELATIONSHIP, "vbaProject.bin")
+		else if (document.vbaProject !== undefined) converter.report.note("macros")
 
 		converter.add(
 			"ppt/presentation.xml",
 			`${DECLARATION}<p:presentation ${ROOT_NS}${firstSlide} saveSubsetFonts="1"${embeddedFonts === "" ? "" : ' embedTrueTypeFonts="1"'}><p:sldMasterIdLst>${masterIds.join("")}</p:sldMasterIdLst>${notesMasterXml}${handoutXml}<p:sldIdLst>${slideIds.join("")}</p:sldIdLst>${size}${notesSize}${embeddedFonts}${shows === "" ? "" : `<p:custShowLst>${shows}</p:custShowLst>`}${defaultTextStyle}</p:presentation>`,
-			CT.presentation
+			macros ? CT.macroPresentation : CT.presentation
 		)
 		converter.addRels("ppt/presentation.xml", presentationRels)
 		const show = showSettings(document, this.slides.slides.length, this.schemeOf(firstMaster))
@@ -1482,7 +1489,7 @@ class PackageWriter {
 		)
 
 		converter.sounds.finish(converter.parts, converter.defaults)
-		converter.ole.finish(converter.parts, converter.defaults)
+		converter.ole.finish(converter.parts, converter.defaults, converter.overrides)
 
 		const packageRels = new Rels()
 

@@ -18,7 +18,14 @@ export const SELECT_TOOL: PdfTool = {
 	toolClass: "annotate",
 	actions: [pdfToolAction("annotations.select", "v", "preview:previewPdfKeyToolSelect")],
 	enabledWhen: () => ({ enabled: true }),
-	commands: ["annotations.move", "annotations.resize", "annotations.style", "annotations.text", "annotations.delete"],
+	commands: [
+		"annotations.move",
+		"annotations.resize",
+		"annotations.anchor",
+		"annotations.style",
+		"annotations.text",
+		"annotations.delete"
+	],
 	idle: true,
 	run: context => {
 		context.finish()

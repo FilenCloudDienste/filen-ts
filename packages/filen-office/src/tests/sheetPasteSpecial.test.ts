@@ -519,9 +519,9 @@ describe("sheet session: paste special", () => {
 	})
 })
 
-// B() is LibreOffice's binomial, outside the engine's grammar: the model holds only its cached result.
+// FORMULA() gives a formula's OpenFormula text, which the engine does not calculate: the model holds only its cached result.
 const KEPT_FORMULA =
-	'<table:table-cell table:formula="of:=B([.C3];0.5;1)" office:value-type="float" office:value="0.15625"><text:p>0.15625</text:p></table:table-cell>'
+	'<table:table-cell table:formula="of:=FORMULA([.C3])" office:value-type="float" office:value="0.15625"><text:p>0.15625</text:p></table:table-cell>'
 const odsCell = (value: number): string =>
 	`<table:table-cell office:value-type="float" office:value="${String(value)}"><text:p>${String(value)}</text:p></table:table-cell>`
 

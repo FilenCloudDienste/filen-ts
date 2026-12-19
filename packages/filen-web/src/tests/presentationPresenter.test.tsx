@@ -7,11 +7,13 @@ import { slideRef, type DeckOp, type NotesParagraph, type SlideRender } from "@f
 import type { CommandResult, PresentationSessionApi } from "@filen/office/dom/presentation"
 import {
 	DEFAULT_SHOW_BINDINGS,
+	DEFAULT_SHOW_OPTIONS,
 	IDLE_PRESENTATION,
 	unavailableShowController,
 	type PresentationDocument,
 	type ShowController,
-	type ShowEvent
+	type ShowEvent,
+	type ShowOptions
 } from "@filen/office/react/presentation"
 import { PRESENTER_START, presenterNext, presenterReduce } from "@/features/presentation/components/presenter/presenter.logic"
 import { usePresenter, type PresenterSession } from "@/features/presentation/components/presenter/usePresenter"
@@ -159,15 +161,17 @@ function deckOf(session?: PresentationSessionApi): PresentationDocument {
 
 function Host({
 	deck,
+	options = DEFAULT_SHOW_OPTIONS,
 	onSession,
 	children
 }: {
 	deck: PresentationDocument
+	options?: ShowOptions
 	onSession: (session: PresenterSession) => void
 	children?: ReactNode
 }) {
 	const [fullscreenActive] = useState(false)
-	const presenter = usePresenter({ deck, editable: true, fullscreen: () => Promise.resolve(false), fullscreenActive })
+	const presenter = usePresenter({ deck, options, editable: true, fullscreen: () => Promise.resolve(false), fullscreenActive })
 
 	onSession(presenter)
 
@@ -188,6 +192,29 @@ function Host({
 }
 
 describe("presenter view", () => {
+	it("starts the ink with the show's pen and laser colours", () => {
+		vi.spyOn(window, "open").mockReturnValue(null)
+
+		const { controller } = testController()
+		let session: PresenterSession | undefined
+
+		render(
+			<Host
+				deck={deckOf()}
+				options={{ ...DEFAULT_SHOW_OPTIONS, penColor: "0070C0", laserColor: "00B050" }}
+				onSession={value => {
+					session = value
+				}}
+			/>
+		)
+		act(() => {
+			session?.openPresenter()
+			session?.attach(controller)
+		})
+
+		expect(session?.ink.getSnapshot()).toMatchObject({ color: "0070C0", laser: "00B050" })
+	})
+
 	it("falls back to this window when the popup is blocked, and its keys drive the show", () => {
 		vi.spyOn(window, "open").mockReturnValue(null)
 

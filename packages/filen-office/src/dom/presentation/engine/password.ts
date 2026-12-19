@@ -1,5 +1,6 @@
 import { passwordOdfSealing, type OdfSealing } from "../../../core/odf/crypto"
 import { isSealedOdfPackage } from "../../../core/odf/encryption"
+import { flattenOdp } from "../../../core/odp/flat"
 import { nativeDeflate } from "../../../core/docx/write/zip"
 import { PresentationError, type Deck } from "../../../core/presentation/model"
 import { packageSealer, type PackageSealer } from "../../encryption/seal"
@@ -8,7 +9,7 @@ import type { CallContext, EngineSession } from "../engine"
 import type { SetPasswordResult } from "../protocol"
 import { deckTurn, markPasswordChanged, saveHistoryOf, type HeldSeal } from "../save"
 import { sessionEdits } from "./edit"
-import { odpPassword, odpSealing } from "./open/odp"
+import { isFlatOdpDeck, odpPassword, odpSealing } from "./open/odp"
 import { pptPassword } from "./open/ppt"
 import { pptxPassword } from "./open/pptx"
 
@@ -121,8 +122,11 @@ async function sealOdp(zip: Uint8Array, deck: Deck, own: Chosen | undefined): Pr
 	return sealed
 }
 
-// An OpenDocument deck's sealing as its password stands now, for one save.
+// An OpenDocument deck's sealing as its password stands now, for one save; a flat XML deck, which holds no
+// encryption, is written as one document instead.
 export function holdOdpSeal(deck: Deck): HeldSeal {
+	if (isFlatOdpDeck(deck)) return { seal: zip => flattenOdp(zip), end: () => undefined }
+
 	const held = holdChosen(deck)
 
 	return { seal: zip => sealOdp(zip, deck, held.chosen), end: held.end }
@@ -135,7 +139,7 @@ export async function setDeckPassword(context: CallContext, password: string | n
 	const deck = session.deck
 
 	if (deck.gate.length > 0) return { ok: false, refusal: "viewOnly" }
-	if (deck.format === "ppt") return { ok: false, refusal: "unsupported" }
+	if (deck.format === "ppt" || isFlatOdpDeck(deck)) return { ok: false, refusal: "unsupported" }
 	if (password === "") return { ok: false, refusal: "protectionInvalid" }
 
 	// The history a save reads (made here when no command made it yet).

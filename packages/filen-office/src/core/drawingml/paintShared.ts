@@ -739,7 +739,15 @@ export interface BodyFrame {
 	readonly cy: number
 	// The autofit font scale.
 	readonly scale: number
+	// The text rectangle's left, top, right and bottom (in the frame's unrotated space) its drawing is clipped to, on the
+	// sides a:bodyPr vertOverflow or horzOverflow keeps the text in.
+	readonly clip?: readonly [number, number, number, number]
 }
+
+// How far past the box an unclipped side of a clip rectangle reaches.
+export const UNCLIPPED = 100_000
+
+export const ELLIPSIS = "\u2026"
 
 // Null when the body has no line to draw. With `measure`, lines wrap at the text rectangle's width (or a column's,
 // a:bodyPr numCol) unless the body does not wrap, and flow from column to column.
@@ -748,7 +756,9 @@ export function bodyFrame(
 	paragraphs: readonly TextParagraph[],
 	box: readonly [number, number, number, number],
 	budget: RunBudget,
-	measure?: BodyMeasure
+	measure?: BodyMeasure,
+	// Every line laid out, vertOverflow ellipsis cutting none (a warp fits them all to the shape).
+	whole = false
 ): BodyFrame | null {
 	const [x, y, width, height] = box
 	const turn = verticalRotation(body.vertical)
@@ -789,13 +799,20 @@ export function bodyFrame(
 
 	if (lines.length === 0) return null
 
-	// Lines fill a column to the bottom of the text rectangle, then go on in the next; the last takes the rest.
+	// Lines fill a column to the bottom of the text rectangle, then go on in the next; the last takes the rest, or with
+	// vertOverflow ellipsis ends at the last line that fits (the first line always shows).
 	const room = bottom - top
+	const ellipsis = body.verticalOverflow === "ellipsis" && measure !== undefined && !whole
 	let total = 0
 	let column = 0
 	let used = 0
+	let cut = lines.length
 
-	for (const line of lines) {
+	for (let k = 0; k < lines.length; k++) {
+		const line = lines[k]
+
+		if (line === undefined) break
+
 		const step = line.before + line.height + line.after
 
 		if (columns > 1 && column < columns - 1 && used > 0 && used + step > room) {
@@ -803,10 +820,27 @@ export function bodyFrame(
 			used = 0
 		}
 
+		if (ellipsis && k > 0 && used + line.before + line.height > room + 0.01) {
+			cut = k
+			break
+		}
+
 		line.column = column
 		used += step
 		total = Math.max(total, used)
 	}
+
+	if (cut < lines.length) {
+		lines.length = cut
+
+		const last = lines[cut - 1]
+
+		if (last !== undefined && measure !== undefined) lines[cut - 1] = withEllipsis(last, columnWidth, measure, scale)
+	}
+
+	const vertical = body.verticalOverflow === "clip" || body.verticalOverflow === "ellipsis"
+	const horizontal = body.horizontalOverflow === "clip"
+	const textRight = left + (columns > 1 ? columnWidth * columns + spacing * (columns - 1) : columnWidth)
 
 	return {
 		lines,
@@ -817,8 +851,101 @@ export function bodyFrame(
 		rotation,
 		cx,
 		cy,
-		scale
+		scale,
+		...(vertical || horizontal
+			? {
+					clip: [
+						horizontal ? left : left - UNCLIPPED,
+						vertical ? top : top - UNCLIPPED,
+						horizontal ? textRight : textRight + UNCLIPPED,
+						vertical ? bottom : bottom + UNCLIPPED
+					] as const
+				}
+			: {})
 	}
+}
+
+// The last line shown of a body cut short: its trailing characters dropped until an ellipsis fits in the column, the
+// ellipsis set in its last run.
+function withEllipsis(line: BodyLine, columnWidth: number, measure: BodyMeasure, scale: number): BodyLine {
+	const paragraph = line.paragraph
+	const room =
+		columnWidth - clamp(paragraph.marginLeft, -10_000, 10_000, 0) - (line.first ? clamp(paragraph.indent, -10_000, 10_000, 0) : 0)
+	const spans = [...line.spans]
+	let at = spans.length - 1
+
+	while (at >= 0 && spans[at]?.bullet === true) at--
+
+	const target = spans[at] ?? spans[spans.length - 1]
+
+	if (target === undefined) return line
+
+	let width = 0
+
+	for (const span of spans) width += finite(span.width, 0)
+
+	// Spans come off the end until one keeps a prefix that fits with the ellipsis appended; the longest such prefix is
+	// binary-searched over its cluster boundaries (each probe measured with the ellipsis, so kerning counts), and
+	// trailing spaces go too.
+	while (at >= 0) {
+		const span = spans[at]
+
+		if (span === undefined || span.bullet) break
+
+		const px = runPx(span.run, scale)
+		const before = width - finite(span.width, 0)
+		const boundaries = [0]
+
+		for (let k = 0; k < span.text.length;) {
+			k = nextCluster(span.text, k, span.text.length)
+			boundaries.push(k)
+		}
+
+		let lo = 0
+		let hi = boundaries.length - 1
+		let fitWidth = 0
+
+		while (lo < hi) {
+			const mid = (lo + hi + 1) >> 1
+			const probe = finite(measure(span.text.slice(0, boundaries[mid] ?? 0) + ELLIPSIS, span.run, px), 0)
+
+			if (before + probe <= room) {
+				lo = mid
+				fitWidth = probe
+			} else hi = mid - 1
+		}
+
+		const kept = span.text.slice(0, boundaries[lo] ?? 0)
+		const text = kept.replace(/\s+$/u, "")
+
+		if (text !== "") {
+			spans[at] = {
+				...span,
+				text: text + ELLIPSIS,
+				width: text === kept ? fitWidth : finite(measure(text + ELLIPSIS, span.run, px), 0)
+			}
+			spans.length = at + 1
+
+			let total = 0
+
+			for (const piece of spans) total += finite(piece.width, 0)
+
+			return { ...line, spans, width: total, justify: false }
+		}
+
+		spans.length = at
+		width = before
+		at--
+	}
+
+	spans.push({
+		run: target.run,
+		text: ELLIPSIS,
+		width: finite(measure(ELLIPSIS, target.run, runPx(target.run, scale)), 0),
+		bullet: false
+	})
+
+	return { ...line, spans, width: width + finite(spans[spans.length - 1]?.width, 0), justify: false }
 }
 
 // A body line's baseline from its top: centred in its height as a 1.2 em line, 0.95 em below that line's top.
@@ -857,6 +984,39 @@ export function placeLines(frame: BodyFrame, measure: BodyMeasure): PlacedLine[]
 	}
 
 	return placed
+}
+
+export interface WarpedBody {
+	readonly frame: BodyFrame
+	readonly lines: readonly PlacedLine[]
+	// The warp's map (bodyWarp); undefined when the body is drawn unwarped.
+	readonly warp: Matrix | undefined
+}
+
+// A body's frame, its placed lines and its warp's map. A warp fits every line to the shape, so a warped body is laid
+// out whole (vertOverflow ellipsis cuts nothing); one whose warp does not apply is cut after all.
+export function warpedBody(
+	body: TextBodyProps,
+	paragraphs: readonly TextParagraph[],
+	textWarp: TextWarp | undefined,
+	box: readonly [number, number, number, number],
+	budget: RunBudget,
+	measure: BodyMeasure
+): WarpedBody | null {
+	const whole =
+		typeof textWarp === "object" && textWarp !== null && verticalRotation(body.vertical) === 0 && body.verticalOverflow === "ellipsis"
+	const frame = bodyFrame(body, paragraphs, box, budget, measure, whole)
+
+	if (frame === null) return null
+
+	const lines = placeLines(frame, measure)
+	const warp = bodyWarp(textWarp, lines, box, body.vertical)
+
+	if (warp !== undefined || !whole) return { frame, lines, warp }
+
+	const cut = bodyFrame(body, paragraphs, box, budget, measure)
+
+	return cut === null ? null : { frame: cut, lines: placeLines(cut, measure), warp: undefined }
 }
 
 // The map (box px → box px) drawing a body's placed lines through its WordArt warp (warp.ts), fitted to the lines'

@@ -45,7 +45,7 @@ export interface PptOpenOptions {
 	// The open password of an encrypted file, with the SHA-1 the key derivation needs (the realm's WebCrypto).
 	readonly decryption?: PptDecryption
 	readonly budgets?: PptBudgets
-	// The presentation budgets the converted deck is held to (slides, shapes per slide, characters), §1.12.
+	// The presentation budgets the converted deck is held to (slides, shapes per slide, characters).
 	readonly deckBudgets?: PresentationBudgets
 }
 
@@ -270,7 +270,8 @@ export interface PptDocument {
 	readonly slideHF: HeadersFooters | undefined
 	readonly notesHF: HeadersFooters | undefined
 	readonly blips: readonly BlipStoreEntry[]
-	readonly macros: boolean
+	// The persist id of the VBA project's storage (§2.10.40 VbaProjectStg); undefined when the deck has no macros.
+	readonly vbaProject: number | undefined
 }
 
 function cString(file: PptFile, record: PptRecord): string {
@@ -636,15 +637,19 @@ export function readDocument(file: PptFile): PptDocument {
 	const headersFooters = records.filter(record => record.type === RT.headersFooters)
 	const docInfo = find(records, RT.list)
 	// §2.4.10–§2.4.11: a VBAInfoContainer whose VBAInfoAtom names a project (persistIdRef) and sets fHasMacros.
-	const macros =
-		docInfo !== undefined &&
-		kids(file, docInfo).some(record => {
-			if (record.type !== RT.vbaInfo) return false
+	let vbaProject: number | undefined
 
-			const atom = kids(file, record).find(child => child.type === RT.vbaInfoAtom)
+	for (const record of docInfo === undefined ? [] : kids(file, docInfo)) {
+		if (record.type !== RT.vbaInfo) continue
 
-			return atom !== undefined && atom.end - atom.start >= 8 && u32(data, atom.start) !== 0 && (u32(data, atom.start + 4) & 1) === 1
-		})
+		const atom = kids(file, record).find(child => child.type === RT.vbaInfoAtom)
+
+		if (atom !== undefined && atom.end - atom.start >= 8 && u32(data, atom.start) !== 0 && (u32(data, atom.start + 4) & 1) === 1) {
+			vbaProject = u32(data, atom.start)
+
+			break
+		}
+	}
 
 	const outline9 = readOutline9(file, docInfo)
 	const fonts = readFonts(
@@ -681,6 +686,6 @@ export function readDocument(file: PptFile): PptDocument {
 			headersFooters.find(record => record.instance === 4)
 		),
 		...readDrawingGroup(file, find(records, RT.drawingGroup)),
-		macros
+		vbaProject
 	}
 }

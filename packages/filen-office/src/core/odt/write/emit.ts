@@ -1725,6 +1725,23 @@ export class OdfEmitter {
 						state.skip = -1
 					} else this.run(document, at, styling, state)
 					break
+				case "oMath": {
+					// An equation: the formula object the source shows it by, unchanged; ODF holds a new or changed one
+					// only as an object of its own (Part 3 §16).
+					const atom = this.context.atoms.take(this.context.drawingKey(document, at))
+
+					if (atom === undefined) this.refuse("drawing", "a new or changed equation")
+
+					// In the span the source frame sits in, where the edit left its place: its text properties place it
+					// (Part 3 §6.1.7), and the translation's m:oMath carries none of them.
+					const place = state.offset++
+					const mapped = state.mapping?.aligned[place] === 1 ? state.mapping.styles[place] : undefined
+
+					this.toSpan(typeof mapped === "string" ? mapped : "", state)
+					state.out += atom.bytes
+					state.trimLeading = false
+					break
+				}
 				case "hyperlink": {
 					this.closeSpan(state)
 

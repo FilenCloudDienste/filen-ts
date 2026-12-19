@@ -214,6 +214,7 @@ function paintsAlike(a: SlideLayer, b: SlideLayer): boolean {
 		sameValue(a.drawing, b.drawing) &&
 		sameValue(a.text, b.text) &&
 		sameValue(a.prompt, b.prompt) &&
+		sameValue(a.textClip, b.textClip) &&
 		sameValue(a.effects, b.effects) &&
 		a.effectsOnly === b.effectsOnly &&
 		a.alt === b.alt &&

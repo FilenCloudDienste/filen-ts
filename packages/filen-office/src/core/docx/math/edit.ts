@@ -135,10 +135,24 @@ export function mathNodeLatex(node: Node, part: StoryPart): DocxEquationLatex {
 }
 
 const viewTrees = new WeakMap<Node, Map<string, MathElement | null>>()
+// Trees in a markup view marking only some changes: the last view asked for, per node.
+const markedTrees = new WeakMap<Node, { readonly view: OmmlRevisionView; readonly tree: MathElement | null }>()
 
 // The MathML tree of math node `node` (new or from the source), as the pages paint it in revision view `view`
 // (its tracked changes shown as there; without, as the final document has them); null when it has none.
 export function equationTree(node: Node, part: StoryPart, view?: OmmlRevisionView): MathElement | null {
+	if (view?.marked !== undefined) {
+		const marked = markedTrees.get(node)
+
+		if (marked?.view === view) return marked.tree
+
+		const tree = builtTree(node, part, view)
+
+		markedTrees.set(node, { view, tree })
+
+		return tree
+	}
+
 	const key = view === undefined ? "" : view.view
 	let known = viewTrees.get(node)
 
@@ -151,6 +165,14 @@ export function equationTree(node: Node, part: StoryPart, view?: OmmlRevisionVie
 
 	if (cached !== undefined) return cached
 
+	const tree = builtTree(node, part, view)
+
+	known.set(key, tree)
+
+	return tree
+}
+
+function builtTree(node: Node, part: StoryPart, view: OmmlRevisionView | undefined): MathElement | null {
 	const source = sourceOf(node, part)
 	let tree: MathElement | null
 
@@ -165,8 +187,6 @@ export function equationTree(node: Node, part: StoryPart, view?: OmmlRevisionVie
 	} catch {
 		tree = null
 	}
-
-	known.set(key, tree)
 
 	return tree
 }
@@ -336,12 +356,13 @@ function sourceEquationXml(part: StoryPart, src: number): string | null {
 	return xml
 }
 
-// The equation with the change `id` (every change without one) accepted or rejected: its new XML, SOURCE when it
-// is the file's own again, null when nothing of it is left (the node goes), undefined when it holds no such change.
+// The equation with the change `id` (those of a set; every change without one) accepted or rejected: its new XML,
+// SOURCE when it is the file's own again, null when nothing of it is left (the node goes), undefined when it holds
+// no such change.
 export function resolvedEquation(
 	node: Node,
 	part: StoryPart | undefined,
-	id: string | undefined,
+	id: string | ReadonlySet<string> | undefined,
 	accept: boolean
 ): string | null | undefined {
 	if (equationChanges(node, part).length === 0) return undefined

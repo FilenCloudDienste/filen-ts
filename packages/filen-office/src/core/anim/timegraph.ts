@@ -1095,6 +1095,11 @@ class Instance implements TimegraphInstance {
 	// Per layer: the begin of the behaviour that last set its visibility / opacity (the latest begun wins).
 	private readonly visibleAt: Float64Array
 	private readonly opacityAt: Float64Array
+	// Per layer and transform channel (dx, dy, sx, sy, rotation, xshear, yshear): the value a non-additive anim holds and
+	// its begin. SMIL replaces such an animation by the one begun later rather than composing them; motion paths,
+	// animRot / animScale and additive anims compose on top.
+	private readonly held: Float64Array
+	private readonly heldAt: Float64Array
 	private readonly states: SampleState[]
 
 	constructor(graph: Graph) {
@@ -1114,6 +1119,8 @@ class Instance implements TimegraphInstance {
 		this.visible = new Int8Array(layers)
 		this.visibleAt = new Float64Array(layers)
 		this.opacityAt = new Float64Array(layers)
+		this.held = new Float64Array(layers * 7)
+		this.heldAt = new Float64Array(layers * 7)
 		this.states = []
 
 		for (const track of graph.tracks) this.used[track.layer] = 1
@@ -1752,11 +1759,14 @@ class Instance implements TimegraphInstance {
 		const visible = this.visible
 		const visibleAt = this.visibleAt
 		const opacityAt = this.opacityAt
+		const held = this.held
+		const heldAt = this.heldAt
 		const states = this.states
 
 		transform.fill(0)
 		visibleAt.fill(Number.NEGATIVE_INFINITY)
 		opacityAt.fill(Number.NEGATIVE_INFINITY)
+		heldAt.fill(Number.NEGATIVE_INFINITY)
 
 		for (let layer = 0; layer < layers; layer++) {
 			const state = states[layer] as SampleState
@@ -1893,6 +1903,17 @@ class Instance implements TimegraphInstance {
 			}
 		}
 
+		for (let i = 0; i < heldAt.length; i++) {
+			if (heldAt[i] === Number.NEGATIVE_INFINITY) continue
+
+			const channel = i % 7
+			const o = ((i - channel) / 7) * 8 + channel
+			const value = held[i] ?? 0
+
+			// Scale channels multiply, the others add.
+			transform[o] = channel === 2 || channel === 3 ? (transform[o] ?? 1) * value : (transform[o] ?? 0) + value
+		}
+
 		const out: LayerState[] = []
 
 		for (let layer = 0; layer < layers; layer++) {
@@ -2014,38 +2035,65 @@ class Instance implements TimegraphInstance {
 
 				if (!Number.isFinite(number)) break
 
+				let channel: number
+				let amount: number
+
 				switch (entry.channel) {
 					case "x":
-						transform[o] = (transform[o] ?? 0) + number * g.slidePx.w - (g.base[layer * 4] ?? 0)
+						channel = 0
+						amount = number * g.slidePx.w - (g.base[layer * 4] ?? 0)
 						break
 					case "y":
-						transform[o + 1] = (transform[o + 1] ?? 0) + number * g.slidePx.h - (g.base[layer * 4 + 1] ?? 0)
+						channel = 1
+						amount = number * g.slidePx.h - (g.base[layer * 4 + 1] ?? 0)
 						break
 					case "w": {
 						const base = g.base[layer * 4 + 2] ?? 0
 
-						if (base > 0) transform[o + 2] = (transform[o + 2] ?? 1) * ((number * g.slidePx.w) / base)
+						if (base <= 0) return
 
+						channel = 2
+						amount = (number * g.slidePx.w) / base
 						break
 					}
 					case "h": {
 						const base = g.base[layer * 4 + 3] ?? 0
 
-						if (base > 0) transform[o + 3] = (transform[o + 3] ?? 1) * ((number * g.slidePx.h) / base)
+						if (base <= 0) return
 
+						channel = 3
+						amount = (number * g.slidePx.h) / base
 						break
 					}
 					case "rotation":
-						transform[o + 4] = (transform[o + 4] ?? 0) + number
+						channel = 4
+						amount = number
 						break
 					case "xshear":
-						transform[o + 5] = (transform[o + 5] ?? 0) + number
+						channel = 5
+						amount = number
 						break
 					case "yshear":
-						transform[o + 6] = (transform[o + 6] ?? 0) + number
+						channel = 6
+						amount = number
 						break
 					default:
-						break
+						return
+				}
+
+				const behavior = compiled.behavior
+				const additive = "common" in behavior ? behavior.common.additive : undefined
+
+				if (additive === "sum" || additive === "mult") {
+					transform[o + channel] =
+						channel === 2 || channel === 3 ? (transform[o + channel] ?? 1) * amount : (transform[o + channel] ?? 0) + amount
+				} else {
+					const i = layer * 7 + channel
+
+					if (begin >= (this.heldAt[i] ?? 0)) {
+						this.held[i] = amount
+						this.heldAt[i] = begin
+					}
 				}
 
 				break

@@ -29,18 +29,50 @@ export const previewPptxExport = {
 	previewPptxExportWidth: "Image width",
 	/** Export as images submenu: one image width choice, in pixels */
 	previewPptxExportWidthOption: "{{width}} px",
+	/** Presentation File menu submenu: exports the slides played as a video or an animated GIF, each slide with its transition */
+	previewPptxExportVideo: "Export as video",
+	/** Export as video submenu item: an MP4 video file */
+	previewPptxExportVideoMp4: "MP4 video",
+	/** Export as video submenu item: an animated GIF image */
+	previewPptxExportVideoGif: "Animated GIF",
+	/** Export as video submenu: label of the frame height choices */
+	previewPptxExportVideoQuality: "Resolution",
+	/** Export as video submenu: one frame height choice; height is in pixels (480, 720, 1080) */
+	previewPptxExportVideoQualityOption: "{{height}}p",
+	/** Export as video submenu: label of how long each slide is shown when it has no timing of its own */
+	previewPptxExportVideoSeconds: "Seconds per slide (without its own timing)",
+	/** Export as video submenu: one choice of seconds each slide is shown */
+	previewPptxExportVideoSecondsOption_one: "{{count}} second",
+	/** Export as video submenu: one choice of seconds each slide is shown */
+	previewPptxExportVideoSecondsOption_other: "{{count}} seconds",
+	/** Export as video submenu note: what the video leaves out */
+	previewPptxExportVideoNote: "Hidden slides, animations and sounds are not included.",
+	/** Presentation File menu submenu: exports the presentation as a Rich Text Format document for a word processor */
+	previewPptxExportRtf: "Export as document (RTF)",
+	/** Export as document submenu item: each slide's title and body text as an outline */
+	previewPptxExportRtfOutline: "Outline",
+	/** Export as document submenu item: each slide's picture with its speaker notes beside it */
+	previewPptxExportRtfHandouts: "Slides with notes",
 	/** Presentation File menu item: prints the slides with the browser's print dialog */
 	previewPptxExportPrint: "Print…",
 	/** Export toast while the export starts */
 	previewPptxExportPreparing: "Preparing export…",
 	/** Export as PDF toast: progress by page */
 	previewPptxExportPdfProgress: "Making PDF… page {{done}} of {{total}}",
+	/** Export as video toast: progress by slide */
+	previewPptxExportVideoProgress: "Making video… slide {{done}} of {{total}}",
+	/** Export as document toast: progress by slide */
+	previewPptxExportRtfProgress: "Making document… slide {{done}} of {{total}}",
 	/** Export as images toast: progress by slide */
 	previewPptxExportImagesProgress: "Making images… slide {{done}} of {{total}}",
 	/** Export and print toasts: action cancelling the work */
 	previewPptxExportCancel: "Cancel",
 	/** Error toast: the export failed */
 	previewPptxExportFailed: "The export couldn't be made.",
+	/** Error toast: this browser cannot make the export (it has no video encoder for it) */
+	previewPptxExportUnsupported: "This browser can't make this export.",
+	/** Error toast: the slides' timings add up to a video longer than an export makes (two hours) */
+	previewPptxExportVideoTooLong: "The video couldn't be made: the slideshow runs longer than two hours.",
 	/** Error toast: the presentation's password cannot be used to protect a PDF */
 	previewPptxExportPasswordUnsupported: "The PDF couldn't be made: this presentation's password can't protect a PDF.",
 	/** Error toast: printing failed */

@@ -1,9 +1,17 @@
-import type { PDFAnnotation, PDFDocument } from "mupdf"
+import type { PDFAnnotation, PDFDocument, PDFObject } from "mupdf"
 import type { MupdfModule } from "../protocol"
 import {
+	calloutEnd,
 	clamp01,
+	measureLabel,
+	measureMinPoints,
+	measureUnitLabel,
+	PDF_MAX_VERTICES,
+	unitsPerPoint,
 	type PdfAnnotationRef,
 	type PdfLineEnding,
+	type PdfMeasureKind,
+	type PdfMeasureUnit,
 	type PdfMarkupKind,
 	type PdfPoint,
 	type PdfPresetStamp,
@@ -48,13 +56,12 @@ const DEFAULT_HIGHLIGHT: PdfRgb = [1, 0.85, 0]
 const DEFAULT_INK: PdfRgb = [0, 0, 0]
 const DEFAULT_NOTE: PdfRgb = [1, 0.85, 0]
 const DEFAULT_SHAPE: PdfRgb = [0.9, 0, 0]
+const DEFAULT_MEASURE: PdfRgb = [0, 0.35, 0.8]
 // A sticky note's icon is drawn this size whatever its rect.
 const NOTE_SIDE = 20
 // A text box's text size bounds (points).
 const MIN_FONT_SIZE = 4
 const MAX_FONT_SIZE = 144
-// Ink beyond this is not handwriting.
-const MAX_STROKE_POINTS = 10_000
 const MAX_STROKES = 1000
 
 function created(annotation: PDFAnnotation, page: number): PdfCreated {
@@ -64,7 +71,7 @@ function created(annotation: PDFAnnotation, page: number): PdfCreated {
 }
 
 function checkPoints(points: readonly PdfPoint[]): [number, number][] {
-	if (points.length === 0 || points.length > MAX_STROKE_POINTS) throw new PdfAnnotationError("invalid", "stroke size")
+	if (points.length === 0 || points.length > PDF_MAX_VERTICES) throw new PdfAnnotationError("invalid", "stroke size")
 
 	return points.map(([x, y]) => [finite(x, "point"), finite(y, "point")])
 }
@@ -189,6 +196,178 @@ export function addTextMarkup(
 	if (input.opacity !== undefined) annotation.setOpacity(clamp01(input.opacity))
 	if (input.text !== undefined && input.text !== "") annotation.setContents(input.text)
 
+	stampCreated(annotation, input.author, input.now)
+
+	return created(annotation, input.page)
+}
+
+// A callout's frame width (points).
+const CALLOUT_BORDER = 1
+
+// A callout: a text box (as addTextBox, framed) with a leader line from `anchor`, the spot it points at, to the middle
+// of the box's side nearest that spot (FreeText intent FreeTextCallout with /CL, ISO 32000-2 §12.5.6.6). Moving or
+// resizing the box later keeps the anchor and re-ends the leader on the box.
+export function addCallout(
+	document: PDFDocument,
+	input: PdfAuthored & PdfTextBoxStyle & { readonly rect: PdfRect; readonly text: string; readonly anchor: PdfPoint }
+): PdfCreated {
+	const rect = checkRect(input.rect)
+	const [anchor] = checkPoints([input.anchor])
+
+	if (anchor === undefined) throw new PdfAnnotationError("invalid", "anchor")
+
+	const annotation = loadPage(document, input.page).createAnnotation("FreeText")
+	// MuPDF grows a framed box by half its border once: the box is set that much smaller to end up at `rect`.
+	const inset = Math.min(CALLOUT_BORDER / 2, (rect[2] - rect[0]) / 4, (rect[3] - rect[1]) / 4)
+
+	annotation.setRect([rect[0] + inset, rect[1] + inset, rect[2] - inset, rect[3] - inset])
+	annotation.setContents(input.text)
+	annotation.setDefaultAppearance(input.font, fontSize(input.size), mutableRgb(input.color))
+	annotation.setQuadding(TEXT_ALIGN[input.align])
+	annotation.setIntent("FreeTextCallout")
+	const [endX, endY] = calloutEnd(rect, anchor)
+
+	annotation.setCalloutLine([anchor, [endX, endY]])
+	annotation.setCalloutStyle("OpenArrow")
+	annotation.setBorderWidth(CALLOUT_BORDER)
+	stampCreated(annotation, input.author, input.now)
+
+	return created(annotation, input.page)
+}
+
+function verticesOf(points: readonly PdfPoint[], least: number): [number, number][] {
+	if (points.length < least || points.length > PDF_MAX_VERTICES) throw new PdfAnnotationError("invalid", "vertex count")
+
+	return checkPoints(points)
+}
+
+// A polygon (closed, filled with `fill` when given; drawn with a cloudy border when `cloud`, intent PolygonCloud) or
+// a polyline (open, with line endings) through `vertices`.
+export function addPolyShape(
+	document: PDFDocument,
+	input: PdfAuthored &
+		PdfStrokeStyle & {
+			readonly kind: "Polygon" | "PolyLine"
+			readonly vertices: readonly PdfPoint[]
+			readonly fill?: PdfRgb | null
+			readonly cloud?: boolean
+			readonly start?: PdfLineEnding
+			readonly end?: PdfLineEnding
+		}
+): PdfCreated {
+	const polygon = input.kind === "Polygon"
+	const vertices = verticesOf(input.vertices, polygon ? 3 : 2)
+
+	if (!polygon && (input.cloud === true || (input.fill !== undefined && input.fill !== null)))
+		throw new PdfAnnotationError("invalid", "a polyline has no fill or cloud")
+
+	const annotation = loadPage(document, input.page).createAnnotation(input.kind)
+
+	annotation.setVertices(vertices)
+	applyStroke(annotation, input, DEFAULT_SHAPE)
+
+	if (polygon) {
+		if (input.fill !== undefined && input.fill !== null) annotation.setInteriorColor(mutableRgb(input.fill))
+
+		if (input.cloud === true) {
+			annotation.setIntent("PolygonCloud")
+			annotation.setBorderEffect("Cloudy")
+			annotation.setBorderEffectIntensity(1)
+		}
+	} else {
+		annotation.setLineEndingStyles(input.start ?? "None", input.end ?? "None")
+	}
+
+	stampCreated(annotation, input.author, input.now)
+
+	return created(annotation, input.page)
+}
+
+const MEASURE_INTENT: Readonly<Record<PdfMeasureKind, string>> = {
+	distance: "LineDimension",
+	perimeter: "PolyLineDimension",
+	area: "PolygonDimension"
+}
+
+// The /Measure dictionary of a measurement at the page's real size (ISO 32000-2 §12.9.2, a rectilinear measure): the
+// x-axis number format converts points to `unit`, the distance and area formats name the unit they show.
+function measureDictionary(document: PDFDocument, unit: PdfMeasureUnit): PDFObject {
+	const format = (label: string, factor: number): PDFObject => {
+		const entry = document.newDictionary()
+
+		entry.put("Type", document.newName("NumberFormat"))
+		entry.put("U", document.newString(label))
+		entry.put("C", factor)
+		entry.put("D", 100)
+
+		return entry
+	}
+	const one = (label: string): PDFObject => {
+		const array = document.newArray()
+
+		array.push(format(label, 1))
+
+		return array
+	}
+	const axis = document.newArray()
+
+	axis.push(format(unit, unitsPerPoint(unit)))
+
+	const measure = document.newDictionary()
+
+	measure.put("Type", document.newName("Measure"))
+	measure.put("Subtype", document.newName("RL"))
+	measure.put("R", document.newString(`1 ${unit} = 1 ${unit}`))
+	measure.put("X", axis)
+	measure.put("D", one(unit))
+	measure.put("A", one(measureUnitLabel("area", unit)))
+
+	return measure
+}
+
+// A measurement: a distance (a dimension line with the length as its caption), a perimeter (a polyline) or an area (a
+// polygon) through page-space `points`, measured at the page's real size in `unit`. The measured value is its text.
+export function addMeasure(
+	document: PDFDocument,
+	input: PdfAuthored &
+		PdfStrokeStyle & { readonly kind: PdfMeasureKind; readonly points: readonly PdfPoint[]; readonly unit: PdfMeasureUnit }
+): PdfCreated {
+	const points = verticesOf(input.points, measureMinPoints(input.kind))
+
+	if (input.kind === "distance") {
+		const [a, b] = points
+
+		if (points.length !== 2 || a === undefined || b === undefined) throw new PdfAnnotationError("invalid", "a distance has two ends")
+
+		if (a[0] === b[0] && a[1] === b[1]) throw new PdfAnnotationError("invalid", "a distance has two distinct ends")
+	}
+
+	const label = measureLabel(input.kind, points, input.unit)
+	const page = loadPage(document, input.page)
+	let annotation: PDFAnnotation
+
+	if (input.kind === "distance") {
+		const [a, b] = points
+
+		if (a === undefined || b === undefined) throw new PdfAnnotationError("invalid", "line")
+
+		annotation = page.createAnnotation("Line")
+		annotation.setLine(a, b)
+		annotation.setLineEndingStyles("OpenArrow", "OpenArrow")
+		annotation.setLineCaption(true)
+	} else {
+		annotation = page.createAnnotation(input.kind === "area" ? "Polygon" : "PolyLine")
+		annotation.setVertices(points)
+	}
+
+	applyStroke(annotation, input, DEFAULT_MEASURE)
+	annotation.setContents(label)
+
+	const object = annotation.getObject()
+
+	// Written as names: the binding's intent list has no PolyLineDimension.
+	object.put("IT", document.newName(MEASURE_INTENT[input.kind]))
+	object.put("Measure", measureDictionary(document, input.unit))
 	stampCreated(annotation, input.author, input.now)
 
 	return created(annotation, input.page)

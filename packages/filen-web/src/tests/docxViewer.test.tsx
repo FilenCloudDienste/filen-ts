@@ -571,6 +571,40 @@ describe("DocxViewer", () => {
 		view.unmount()
 	})
 
+	it("filters the markup by reviewer: the comment hidden, and the Markup view laid out again with its marks", async () => {
+		host.session = { ...emptySession(), annotations: () => Promise.resolve(ANNOTATIONS) }
+
+		const view = render(
+			<DocxViewer
+				item={item}
+				alt="doc.docx"
+			/>
+		)
+
+		await emit(opened({ comments: 1, revisions: 0 }))
+		await emit(pages())
+		expect(await screen.findByRole("button", { name: "Comment by Alice" })).toBeTruthy()
+
+		fireEvent.click(screen.getByRole("button", { name: "Markup: Simple markup" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Specific people" }))
+		fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Alice" }))
+
+		await waitFor(() => {
+			expect(screen.queryByRole("button", { name: "Comment by Alice" })).toBeNull()
+		})
+
+		// Simple Markup lays out no marks: the document stays open.
+		expect(host.options.at(-1)?.markupFilter).toBeUndefined()
+
+		fireEvent.click(screen.getByRole("menuitemradio", { name: "All markup" }))
+
+		await waitFor(() => {
+			expect(host.options.at(-1)?.view).toBe("markup")
+		})
+		expect([...(host.options.at(-1)?.markupFilter?.hiddenAuthors ?? [])]).toEqual(["Alice"])
+		view.unmount()
+	})
+
 	describe("links", () => {
 		// "Hello" as one external link.
 		function linked(href: string): DocxEvent {

@@ -1,10 +1,12 @@
 import { insertedPartId, insertedPartName } from "../../inserted"
+import { narrationShapes } from "../../../anim/attributes"
 import type { TimeNode, TimingTree } from "../../../anim/model"
+import { mediaPlayEffect } from "../../../anim/presets/effects/index"
 import type { ByteChunks } from "../../../opc/index"
 import { refused, type Deck, type MediaRef, type Refused, type ShapeNode, type SlideNode } from "../../model"
-import type { ApplyContext, ApplyFamily, ApplyResult, Touch } from "../apply"
+import type { ApplyContext, ApplyFamily, ApplyResult, Inverse, Touch } from "../apply"
 import { cloneModel, findShape } from "../changes"
-import type { InsertedImage, MediaOp, MediaPlayback, OpOf } from "../ops"
+import type { DeckOp, InsertedImage, MediaOp, MediaPlayback, OpOf } from "../ops"
 import { insertedImage, pictureFillOf, registerInsertedImage } from "./picture"
 import { applyShape, restoringProps } from "./shape"
 import { applyTiming } from "./timing"
@@ -250,9 +252,10 @@ export function mediaPlayback(timing: TimingTree | undefined, id: number): Media
 	}
 }
 
-// The slide's tree with the shape's media node set to `playback`, made (as PowerPoint writes one for every medium)
-// when the tree has none: a child of the root par, hold-filled, started by an event.
-function withPlayback(timing: TimingTree | undefined, found: Found, playback: MediaPlayback): TimingTree {
+// The slide's tree with the shape's media node set to `playback` (and, for audio, marked as recorded narration when
+// `narration`), made (as PowerPoint writes one for every medium) when the tree has none: a child of the root par,
+// hold-filled, started by an event.
+function withPlayback(timing: TimingTree | undefined, found: Found, playback: MediaPlayback, narration?: boolean): TimingTree {
 	const tree: TimingTree =
 		timing === undefined
 			? {
@@ -280,7 +283,8 @@ function withPlayback(timing: TimingTree | undefined, found: Found, playback: Me
 		...(playback.volume === undefined ? {} : { vol: playback.volume }),
 		...(playback.mute === undefined ? {} : { mute: playback.mute }),
 		...(playback.hideWhenStopped === undefined ? {} : { showWhenStopped: !playback.hideWhenStopped }),
-		...(playback.fullScreen === undefined || prior.type !== "video" ? {} : { fullScrn: playback.fullScreen })
+		...(playback.fullScreen === undefined || prior.type !== "video" ? {} : { fullScrn: playback.fullScreen }),
+		...(narration === undefined || prior.type !== "audio" ? {} : { isNarration: narration })
 	}
 	const ctn = { ...node.ctn }
 
@@ -322,6 +326,112 @@ function setPlayback(deck: Deck, op: OpOf<"media"> & { kind: "setPlayback" }, co
 	return result.kind === "refused" ? result : { kind: "applied", inverse: result.inverse, op }
 }
 
+// Puts back what the steps of a refused composite op applied, the last step's first: shape and timing ops, all those
+// steps hold back.
+function rollBack(deck: Deck, inverses: readonly Inverse[], context: ApplyContext): void {
+	const undo = (op: DeckOp): void => {
+		if (op.family === "batch") for (const each of op.ops) undo(each)
+		else if (op.family === "shape") applyShape.apply(deck, op, context)
+		else if (op.family === "timing") applyTiming.apply(deck, op, context)
+	}
+
+	for (let index = inverses.length - 1; index >= 0; index--) for (const op of (inverses[index] as Inverse).ops) undo(op)
+}
+
+function insertNarration(deck: Deck, op: OpOf<"media"> & { kind: "insertNarration" }, context: ApplyContext): ApplyResult<typeof op> {
+	// ODF has no narration flag for a medium.
+	if (deck.format !== "pptx") return refused("unsupported", "recorded narration outside PresentationML")
+	if (op.media.kind !== "audio") return refused("malformed", "narration that is not audio")
+
+	const durationMs = op.media.durationMs
+
+	if (durationMs === undefined || !Number.isFinite(durationMs) || durationMs <= 0)
+		return refused("malformed", "narration without its length")
+
+	const node = deck.nodes.get(op.slide)
+
+	if (node === undefined) return refused("notFound", `slide ${String(op.slide)} is not parsed`)
+
+	// A slide has one narration: what it had is replaced, as a new recording of the slide replaces it in PowerPoint.
+	const prior = [...narrationShapes(node.timing)].filter(id => findShape(node.shapes, id) !== undefined)
+	const steps: Inverse[] = []
+
+	if (prior.length > 0) {
+		const removed = applyShape.apply(deck, { family: "shape", kind: "delete", slide: op.slide, shapes: prior }, context)
+
+		if (removed.kind === "refused") return removed
+
+		steps.push(removed.inverse)
+	}
+
+	const inserted = insert(deck, { family: "media", kind: "insert", slide: op.slide, shape: op.shape, media: op.media }, context)
+
+	if (inserted.kind === "refused") {
+		rollBack(deck, steps, context)
+
+		return inserted
+	}
+
+	steps.push(inserted.inverse)
+
+	const shape = inserted.op.shape
+	const found = mediaShape(deck, { slide: op.slide, id: shape.id })
+
+	if (isRefused(found)) {
+		rollBack(deck, steps, context)
+
+		return found
+	}
+
+	const played = applyTiming.apply(
+		deck,
+		{
+			family: "timing",
+			kind: "setTiming",
+			slide: op.slide,
+			timing: withPlayback(found.node.timing, found, { hideWhenStopped: true }, true)
+		},
+		context
+	)
+
+	if (played.kind === "refused") {
+		rollBack(deck, steps, context)
+
+		return played
+	}
+
+	steps.push(played.inverse)
+
+	// First in the main sequence, after the slide's entrance: the effects that wait for a click follow it. It spans the
+	// narration, so the slide's timed advance waits for it, and an After Previous effect that began the slide now
+	// follows it (PowerPoint chains one on an automatically played medium the same way).
+	const started = applyTiming.apply(
+		deck,
+		{ family: "timing", kind: "addEffect", slide: op.slide, effect: mediaPlayEffect(shape.id, durationMs, "after"), at: 0 },
+		context
+	)
+
+	if (started.kind === "refused") {
+		rollBack(deck, steps, context)
+
+		return started
+	}
+
+	steps.push(started.inverse)
+
+	const ops: DeckOp[] = []
+	let bytes = 0
+
+	for (let index = steps.length - 1; index >= 0; index--) {
+		const step = steps[index] as Inverse
+
+		ops.push(...step.ops)
+		bytes += step.bytes
+	}
+
+	return { kind: "applied", inverse: { ops, bytes }, op: { ...op, shape } }
+}
+
 export const applyMedia: ApplyFamily<MediaOp> = {
 	apply: (deck, op, context) => {
 		switch (op.kind) {
@@ -331,6 +441,8 @@ export const applyMedia: ApplyFamily<MediaOp> = {
 				return setPoster(deck, op)
 			case "setPlayback":
 				return setPlayback(deck, op, context)
+			case "insertNarration":
+				return insertNarration(deck, op, context)
 		}
 	},
 	touches: (op): readonly Touch[] => {
@@ -342,6 +454,11 @@ export const applyMedia: ApplyFamily<MediaOp> = {
 			case "setPlayback":
 				// An inserted ODP medium is written again with its page, whose timing this is.
 				return [{ kind: "slide", slide: op.target.slide, dirt: { kind: "slidePart", part: "timing" } }]
+			case "insertNarration":
+				return [
+					{ kind: "shape", slide: op.slide, shape: op.shape.id, dirt: { kind: "node" } },
+					{ kind: "slide", slide: op.slide, dirt: { kind: "slidePart", part: "timing" } }
+				]
 		}
 	}
 }

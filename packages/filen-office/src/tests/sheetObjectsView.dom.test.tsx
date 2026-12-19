@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { rasterOpaque } from "../core/docx/objects/images"
 import { DocxMediaCache } from "../react/docx/media"
 import { SheetObjects, type SheetObjectSource } from "../react/sheet/drawings/SheetObjects"
+import { regionIn } from "../react/sheet/drawings/canvasPicture"
 import { SheetGridModel } from "../react/sheet/model"
 import type { SheetGridHandle } from "../react/sheet/SheetGrid"
 import { createGridAxis } from "../react/sheet/axis"
@@ -16,6 +17,7 @@ import { SheetSessionClosedError } from "../dom/sheet/client"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import type { DrawingAnchor } from "../core/xlsx/drawings/anchor"
 import type { SheetDrawingObject } from "../core/xlsx/drawings/feature"
+import type { SheetSplit } from "../core/sheet/protocol"
 import { IMMEDIATE, buildFixture, cells } from "./sheetSessionFixtures"
 
 // Objects over the grid: pictures drawn with their bitmaps (a metafile's own too), a picture's media kept lent until
@@ -38,6 +40,8 @@ const flush = async (): Promise<void> => {
 
 interface ShownOptions {
 	readonly onMove?: (object: SheetDrawingObject, anchor: DrawingAnchor) => Promise<boolean>
+	// A split window the view shows (the file's own layout otherwise).
+	readonly split?: SheetSplit
 }
 
 async function shown(
@@ -102,7 +106,7 @@ async function shown(
 					: gridView(
 							// Scrolled as far as the objects go: the view's rows run to the grid's end.
 							{ ...axes, rows: createGridAxis(layout.rows, 1_048_576, 1) },
-							layout,
+							options.split === undefined ? layout : { ...layout, pane: null, split: options.split },
 							{ top: scroll.top, left: 0 },
 							scroll.width,
 							scroll.height
@@ -423,6 +427,83 @@ describe("pictures over the grid as they scroll", () => {
 
 		expect(pane("Picture 1").style.visibility).toBe("visible")
 		expect(element("Picture 1").style.transform).toBe(before)
+	}, 60_000)
+
+	it("draws an object across a split window's divide in both panes, each part clipped to its pane", async () => {
+		// The upper pane shows rows 1 to 3; the lower one scrolls from row 4. Picture 1 spans rows 2 to 5.
+		const { model, scroll, container } = await shown(DRAWINGS_BYTES, {
+			split: { x: 0, y: 60, firstRow: 0, firstCol: 0, topRow: 3, leftCol: 0 }
+		})
+		const object = (name: string): HTMLElement => {
+			const found = container.querySelector<HTMLElement>(`[aria-label="${name}"]`)
+
+			if (found === null) throw new Error(`no ${name}`)
+
+			return found
+		}
+		const echoOf = (name: string): HTMLElement | null =>
+			container.querySelector<HTMLElement>(`.fo-sheet-object-echo[data-object-key="${object(name).dataset["objectKey"] ?? ""}"]`)
+
+		scroll.top = 60
+		act(() => model.repaint())
+		await flush()
+
+		const echo = echoOf("Picture 1")
+		const pane = echo?.parentElement
+
+		expect(object("Picture 1").parentElement?.style.height).toBe("60px")
+		expect(pane?.style.visibility).toBe("visible")
+		expect(pane?.style.transform).toMatch(/, 80px\)$/)
+		expect(echo?.style.transform).toMatch(/, -40px\)$/)
+		expect(echo?.getAttribute("aria-hidden")).toBe("true")
+		expect(echo?.querySelector("svg")).not.toBeNull()
+		// TextBox 2 ends where the panes divide: the upper pane alone shows it.
+		expect(echoOf("TextBox 2")).toBeNull()
+
+		// The lower pane scrolled past it: the copy goes.
+		scroll.top = 400
+		act(() => model.repaint())
+		await flush()
+
+		expect(echoOf("Picture 1")).toBeNull()
+		expect(object("Picture 1").parentElement?.style.visibility).toBe("visible")
+	}, 60_000)
+
+	it("keeps a copy pressed in a split window until the drag ends, hidden once the object leaves its pane", async () => {
+		vi.spyOn(Element.prototype, "setPointerCapture").mockImplementation(() => undefined)
+
+		const { model, scroll, container } = await shown(DRAWINGS_BYTES, {
+			split: { x: 0, y: 60, firstRow: 0, firstCol: 0, topRow: 3, leftCol: 0 },
+			onMove: () => new Promise<boolean>(() => undefined)
+		})
+		const echoOf = (): HTMLElement | null => {
+			const key = container.querySelector<HTMLElement>('[aria-label="Picture 1"]')?.dataset["objectKey"] ?? ""
+
+			return container.querySelector<HTMLElement>(`.fo-sheet-object-echo[data-object-key="${key}"]`)
+		}
+
+		scroll.top = 60
+		act(() => model.repaint())
+		await flush()
+
+		const echo = echoOf()
+
+		if (echo === null) throw new Error("no copy")
+
+		// Dragged by its copy far down the lower pane: the upper one no longer shows it, so no copy is wanted.
+		pointer(echo, "pointerdown", 10, 100)
+		pointer(echo, "pointermove", 10, 500)
+		await flush()
+
+		expect(echoOf()).toBe(echo)
+		expect(echo.parentElement?.style.visibility).toBe("hidden")
+
+		// Dropped (the move still pending, so it stays where it was dragged): the next frame places it without the copy.
+		pointer(echo, "pointerup", 10, 500)
+		act(() => model.repaint())
+		await flush()
+
+		expect(echoOf()).toBeNull()
 	}, 60_000)
 
 	it("places an object selected far out of view before it takes the keys", async () => {
@@ -1074,5 +1155,26 @@ describe("dragging and keys on an object", () => {
 		await flush()
 
 		expect([undo.mock.calls.length, redo.mock.calls.length]).toEqual([1, 1])
+	})
+})
+
+describe("a picture's canvas region", () => {
+	it("holds only what its pane can show, the margin measured from the pane", () => {
+		// A 400 x 1000 box from (0, 50); the view is 800 x 600, its upper pane 100 px high from 20.
+		expect(regionIn(0, 50, 400, 1000, { width: 800, height: 600 }, 0)).toEqual({ x: 0, y: 0, width: 400, height: 640 })
+		expect(regionIn(0, 50, 400, 1000, { x: 0, y: 20, width: 800, height: 100 }, 0)).toEqual({
+			x: 0,
+			y: 0,
+			width: 400,
+			height: 128
+		})
+		expect(regionIn(0, 50, 400, 1000, { x: 0, y: 20, width: 800, height: 100 }, 0.5)).toEqual({
+			x: 0,
+			y: 0,
+			width: 400,
+			height: 128
+		})
+		// A pane wholly past the box shows none of it.
+		expect(regionIn(0, 50, 400, 100, { x: 0, y: 400, width: 800, height: 100 }, 0)).toBeNull()
 	})
 })

@@ -100,12 +100,17 @@ export class RehearsalClock {
 	}
 }
 
-// The op keeping rehearsed timings: the slides' advance times and the deck's show settings (`show`, when known) set to
-// advance by them; undefined when no slide was timed.
-export function rehearsedTimingsOp(timings: ReadonlyMap<SlideRef, number>, show: ShowSettings | undefined): DeckOp | undefined {
+// The op keeping rehearsed timings: `first` (a recording's narration), the slides' advance times and the deck's show
+// settings (`show`, when known) set to advance by them, as one step; undefined when no slide was timed.
+export function rehearsedTimingsOp(
+	timings: ReadonlyMap<SlideRef, number>,
+	show: ShowSettings | undefined,
+	first: readonly DeckOp[] = []
+): DeckOp | undefined {
 	if (timings.size === 0) return undefined
 
 	const ops: DeckOp[] = [
+		...first,
 		{ family: "transition", kind: "setAdvance", timings: [...timings].map(([slide, afterMs]) => ({ slide, afterMs })) }
 	]
 

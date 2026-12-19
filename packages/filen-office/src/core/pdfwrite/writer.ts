@@ -16,8 +16,11 @@ import {
 	ByteSource,
 	DEFAULT_IMAGE_RESOLUTION,
 	DEFAULT_MAX_IMAGE_PIXELS,
+	jpegIccProfile,
 	platformImageDecoder,
+	pngCalibration,
 	pngColorKey,
+	pngIccProfile,
 	pngPassthrough,
 	readJpeg,
 	readPng,
@@ -26,7 +29,9 @@ import {
 	sniffFormat,
 	splitAlpha,
 	type PdfBlobLike,
+	type PdfCalibration,
 	type PdfDecodedImage,
+	type PdfIccProfile,
 	type PdfImageData,
 	type PdfImageDecoder,
 	type PdfImageFormat,
@@ -215,6 +220,29 @@ function sameNumbers(a: readonly number[], b: readonly number[]): boolean {
 	return a.length === b.length && a.every((value, k) => value === b[k])
 }
 
+// Two FNV-1a hashes and the length over every byte.
+function contentHash(bytes: Uint8Array): string {
+	let h1 = 0x811c9dc5
+	let h2 = 0x050c5d1f
+
+	for (const byte of bytes) {
+		h1 = Math.imul(h1 ^ byte, 0x01000193) >>> 0
+		h2 = Math.imul(h2 ^ byte, 0x01000193) >>> 0
+		h2 = Math.imul(h2 ^ (h1 & 255), 0x01000193) >>> 0
+	}
+
+	return `${bytes.length}:${h1.toString(36)}:${h2.toString(36)}`
+}
+
+// A PNG calibration as /CalGray or /CalRGB (ISO 32000-1 §8.6.5.2-3).
+function calibratedSpace(calibration: PdfCalibration, components: 1 | 3): PdfValue {
+	const { gamma, white, matrix } = calibration
+
+	return components === 1
+		? [pdfName("CalGray"), { WhitePoint: [...white], Gamma: gamma }]
+		: [pdfName("CalRGB"), { WhitePoint: [...white], Gamma: [gamma, gamma, gamma], Matrix: [...matrix] }]
+}
+
 export class PdfWriter implements PdfObjectSink {
 	readonly deterministic: boolean
 	readonly tagged: boolean
@@ -257,6 +285,8 @@ export class PdfWriter implements PdfObjectSink {
 	// Sources by content fingerprint (held weakly where the platform can), for identical bytes in different
 	// objects.
 	private readonly imagesByHash = new Map<string, { readonly data: () => PdfImageData | undefined; image: Promise<PdfImage> }[]>()
+	// Embedded ICC profile streams by content hash, shared by every image that carries the same profile.
+	private readonly iccProfiles = new Map<string, PdfRef>()
 	private readonly states = new Map<string, { readonly name: string; readonly ref: PdfRef }>()
 	// Resources whose painting composites (an ExtGState with alpha, a soft mask or a blend mode, an image with an SMask,
 	// a pattern drawing one), by object number: a page using any gets a transparency group.
@@ -927,6 +957,12 @@ export class PdfWriter implements PdfObjectSink {
 		let declared: { readonly width: number; readonly height: number } | undefined
 		// A PNG eXIf orientation, which a platform decoder may apply (the passthrough does not).
 		let pngOrientation = 1
+		// The colour space of the RGB a decoder returns for this picture, when not DeviceRGB: a profile, written only
+		// once a stream uses it, or a calibration.
+		let decodedIcc: PdfIccProfile | undefined
+		let decodedCalibration: PdfValue | undefined
+		const decodedSpace = async (): Promise<PdfValue | undefined> =>
+			decodedIcc !== undefined ? await this.iccSpace(decodedIcc) : decodedCalibration
 
 		if (format === "jpeg") {
 			const jpeg = await readJpeg(bytes)
@@ -935,8 +971,19 @@ export class PdfWriter implements PdfObjectSink {
 
 			if (jpeg !== undefined) orientation = jpeg.orientation
 
-			// PDF/A with an RGB output intent has no DeviceCMYK: a CMYK JPEG is decoded to RGB.
-			if (jpeg?.passthrough === true && transform === undefined && !(this.pdfa !== undefined && jpeg.components === 4)) {
+			const profile = jpeg === undefined ? undefined : await jpegIccProfile(bytes, jpeg)
+			// The profile describes the stored samples, so it holds for the decoded RGB only of RGB data (the platform
+			// turns grey and CMYK into RGB without it).
+			const icc = profile !== undefined && profile.components === jpeg?.components ? profile : undefined
+
+			if (icc?.components === 3) decodedIcc = icc
+
+			// PDF/A with an RGB output intent has no DeviceCMYK: a CMYK JPEG without its own profile is decoded to RGB.
+			if (
+				jpeg?.passthrough === true &&
+				transform === undefined &&
+				!(this.pdfa !== undefined && jpeg.components === 4 && icc === undefined)
+			) {
 				const again = jpeg.components === 3 ? await this.reencodedJpeg(source, jpeg, target) : undefined
 
 				if (again !== undefined) {
@@ -946,7 +993,7 @@ export class PdfWriter implements PdfObjectSink {
 							...common,
 							Width: again.width,
 							Height: again.height,
-							ColorSpace: pdfName("DeviceRGB"),
+							ColorSpace: (await decodedSpace()) ?? pdfName("DeviceRGB"),
 							BitsPerComponent: 8,
 							Filter: pdfName("DCTDecode")
 						},
@@ -968,7 +1015,7 @@ export class PdfWriter implements PdfObjectSink {
 						...common,
 						Width: jpeg.width,
 						Height: jpeg.height,
-						ColorSpace: pdfName(space),
+						ColorSpace: icc === undefined ? pdfName(space) : await this.iccSpace(icc),
 						BitsPerComponent: 8,
 						Filter: pdfName("DCTDecode"),
 						Decode: jpeg.components === 4 && jpeg.adobe ? [1, 0, 1, 0, 1, 0, 1, 0] : undefined
@@ -985,11 +1032,24 @@ export class PdfWriter implements PdfObjectSink {
 
 			if (png !== undefined) pngOrientation = png.orientation
 
+			const profile = png === undefined ? undefined : await pngIccProfile(bytes, png)
+			const calibration = png === undefined ? undefined : pngCalibration(png)
+			// The profile must match the samples: grey for grey PNGs, RGB for the rest (PNG §11.3.2.4).
+			const gray = png?.colorType === 0 || png?.colorType === 4
+			const icc = profile !== undefined && profile.components === (gray ? 1 : 3) ? profile : undefined
+
+			// Decoded pixels are RGB: a grey profile cannot describe them, a grey calibration can (R = G = B).
+			if (icc !== undefined) {
+				if (!gray) decodedIcc = icc
+			} else if (calibration !== undefined) {
+				decodedCalibration = calibratedSpace(calibration, 3)
+			}
+
 			if (png !== undefined && pngPassthrough(png) && transform === undefined) {
 				const smaller = await this.reducedPng(source, png, target)
 
 				if (smaller !== undefined) {
-					const image = await this.writeRgba(ref, name, common, smaller, 1, true)
+					const image = await this.writeRgba(ref, name, common, smaller, 1, true, decodedSpace)
 
 					this.reducedImages.add(image)
 
@@ -998,15 +1058,23 @@ export class PdfWriter implements PdfObjectSink {
 
 				const colors = png.colorType === 2 ? 3 : 1
 				const palette = png.palette
+				const base: PdfValue =
+					icc !== undefined
+						? gray
+							? await this.iccSpace(icc)
+							: ((await decodedSpace()) ?? pdfName("DeviceRGB"))
+						: calibration !== undefined
+							? calibratedSpace(calibration, gray ? 1 : 3)
+							: pdfName(gray ? "DeviceGray" : "DeviceRGB")
 				const colorSpace: PdfValue =
 					png.colorType === 3 && palette !== undefined
 						? [
 								pdfName("Indexed"),
-								pdfName("DeviceRGB"),
+								base,
 								Math.floor(palette.length / 3) - 1,
 								new PdfString(palette.subarray(0, Math.floor(palette.length / 3) * 3))
 							]
-						: pdfName(png.colorType === 2 ? "DeviceRGB" : "DeviceGray")
+						: base
 
 				await this.stream(
 					ref,
@@ -1046,7 +1114,7 @@ export class PdfWriter implements PdfObjectSink {
 		transform?.(decoded.rgba)
 
 		// The decoder's pixels are the writer's: the RGB is packed into them rather than copied.
-		const image = await this.writeRgba(ref, name, common, decoded, decoded.oriented === true ? 1 : orientation, true)
+		const image = await this.writeRgba(ref, name, common, decoded, decoded.oriented === true ? 1 : orientation, true, decodedSpace)
 
 		if (decoded.reduced === true) this.reducedImages.add(image)
 
@@ -1145,7 +1213,9 @@ export class PdfWriter implements PdfObjectSink {
 		common: PdfDict,
 		decoded: PdfDecodedImage,
 		orientation: number,
-		owned: boolean = false
+		owned: boolean = false,
+		// Resolved once the pixels pass their checks, so a rejected image writes no profile stream.
+		colorSpace?: () => Promise<PdfValue | undefined>
 	): Promise<PdfImage> {
 		const pixels = decoded.width * decoded.height
 
@@ -1153,6 +1223,7 @@ export class PdfWriter implements PdfObjectSink {
 		if (!(decoded.width >= 1 && decoded.height >= 1) || decoded.rgba.length < pixels * 4)
 			throw new PdfWriteError("imageUnsupported", "The pixels do not fill the image")
 
+		const space = (await colorSpace?.()) ?? pdfName("DeviceRGB")
 		const { rgb, alpha } = splitAlpha(decoded.rgba, pixels, owned)
 		let mask: PdfRef | undefined
 
@@ -1169,12 +1240,27 @@ export class PdfWriter implements PdfObjectSink {
 
 		await this.stream(
 			ref,
-			{ ...common, Width: decoded.width, Height: decoded.height, ColorSpace: pdfName("DeviceRGB"), BitsPerComponent: 8, SMask: mask },
+			{ ...common, Width: decoded.width, Height: decoded.height, ColorSpace: space, BitsPerComponent: 8, SMask: mask },
 			rgb,
 			{ compress: true }
 		)
 
 		return { ref, name, width: decoded.width, height: decoded.height, orientation }
+	}
+
+	// An embedded profile as [/ICCBased stream] (ISO 32000-1 §8.6.5.5), one stream per distinct profile. No
+	// /Alternate: its default by /N is the device space a reader without colour management falls back to.
+	private async iccSpace(profile: PdfIccProfile): Promise<PdfValue> {
+		const key = `${profile.components}:${contentHash(profile.bytes)}`
+		let ref = this.iccProfiles.get(key)
+
+		if (ref === undefined) {
+			ref = this.allocate()
+			this.iccProfiles.set(key, ref)
+			await this.stream(ref, { N: profile.components }, profile.bytes, { compress: true })
+		}
+
+		return [pdfName("ICCBased"), ref]
 	}
 
 	// --- tagging

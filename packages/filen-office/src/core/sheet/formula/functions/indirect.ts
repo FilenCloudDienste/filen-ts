@@ -19,14 +19,12 @@ import {
 	refError,
 	SheetFunctionPlugin,
 	unmodeledError,
-	unwrap,
 	valueError,
 	type PluginAst,
 	type PluginCall,
 	type PluginRange,
 	type PluginState,
-	type PluginValue,
-	type RawEvaluation
+	type PluginValue
 } from "./plugin"
 
 // INDIRECT(ref_text, [a1]) (support.microsoft.com "INDIRECT function"): the reference a text names, in A1 or R1C1
@@ -410,37 +408,6 @@ export class IndirectFunctions extends SheetFunctionPlugin {
 		}
 	}
 
-	// The area a reference argument names: a cell's read from its syntax (its value is not what is wanted), any other
-	// evaluated; an error it gives as it is, null for no reference. A whole column (row) ends at the grid's last row
-	// (column).
-	private areaOf(ast: PluginAst, state: PluginState): IndirectRead | CellError | null {
-		const node = unwrap(ast) as PluginAst & { reference?: { toSimpleCellAddress(base: SimpleCellAddress): SimpleCellAddress } }
-
-		if (node.type === ("CELL_REFERENCE" as PluginAst["type"]) && node.reference !== undefined) {
-			const at = node.reference.toSimpleCellAddress(state.formulaAddress)
-
-			return at.row < 0 || at.col < 0
-				? refError()
-				: { sheet: at.sheet, startRow: at.row, startCol: at.col, endRow: at.row, endCol: at.col }
-		}
-
-		// Unwrapped: evaluateAst gives a one-cell reference's value, no longer the reference.
-		const value = (this.interpreter as unknown as RawEvaluation).evaluateAstWithoutPostprocessing(node, state)
-
-		if (value instanceof CellError) return value
-		if (!(value instanceof SimpleRangeValue) || value.range === undefined) return null
-
-		const range = value.range
-
-		return {
-			sheet: range.sheet,
-			startRow: range.start.row,
-			startCol: range.start.col,
-			endRow: range.end.row === Number.POSITIVE_INFINITY ? MAX_ROWS - 1 : range.end.row,
-			endCol: range.end.col === Number.POSITIVE_INFINITY ? MAX_COLUMNS - 1 : range.end.col
-		}
-	}
-
 	// The cells of `area` as a reference: #REF! off the grid, a circle where the formula's own cell is among them. What
 	// it reads is recorded, the engine not linking the formula to it.
 	private reach(area: IndirectRead, state: PluginState): PluginValue {
@@ -489,7 +456,7 @@ export class IndirectFunctions extends SheetFunctionPlugin {
 
 		host?.read(state.formulaAddress, null)
 
-		const area = this.areaOf(base, state)
+		const area = this.referenceArea(base, state)
 
 		if (area instanceof CellError) return area
 		if (area === null) return valueError()
@@ -518,11 +485,11 @@ export class IndirectFunctions extends SheetFunctionPlugin {
 
 		host?.read(state.formulaAddress, null)
 
-		const a = this.areaOf(first, state)
+		const a = this.referenceArea(first, state)
 
 		if (a instanceof CellError) return a
 
-		const b = this.areaOf(last, state)
+		const b = this.referenceArea(last, state)
 
 		if (b instanceof CellError) return b
 		if (a === null || b === null || a.sheet !== b.sheet) return valueError()

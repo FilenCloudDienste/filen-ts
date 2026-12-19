@@ -14,7 +14,7 @@ export type SheetWorkerMethod = "tiles" | "layout" | "command" | "undo" | "redo"
 
 export type SheetWorkerNotice = "release" | "viewOnly" | "configure" | "close"
 
-export type SheetWorkerOpenOptions = Omit<SheetOpenOptions, "signal" | "slicing">
+export type SheetWorkerOpenOptions = Omit<SheetOpenOptions, "signal" | "slicing" | "turns">
 
 export type ToSheetWorker =
 	| { readonly t: "open"; readonly s: number; readonly bytes: Uint8Array; readonly options: SheetWorkerOpenOptions }

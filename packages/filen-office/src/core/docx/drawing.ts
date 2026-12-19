@@ -18,7 +18,7 @@ import type { PictureBullet } from "./numbering/index"
 import { PENDING_MEDIA, pendingMediaTarget } from "./pendingMedia"
 import { RevisionView } from "./model/kinds"
 import { equationView } from "./layout/objects"
-import { modelAuthors } from "./layout/styles"
+import { modelAuthors, type RevisionMarks } from "./layout/styles"
 import { DEFAULT_COLOR_SCHEME_MAPPING, OFFICE_THEME, parseTheme, type Theme } from "./theme/index"
 
 // Bridges the docx model to the shared drawing layer: w:drawing (pictures, shapes, groups, canvases,
@@ -490,8 +490,8 @@ export class DocxDrawings {
 	// The MathML tree of an m:oMath or m:oMathPara node of a story part; undefined when there is none or
 	// conversion fails (never throws).
 	// `view`: the revision view an equation holding tracked changes is shown in (layout's object index), -1 for one
-	// without.
-	math(part: number, node: number, view = -1): MathElement | undefined {
+	// without; `marks`: the changes the Markup view marks (ObjectTable.equationMarks).
+	math(part: number, node: number, view = -1, marks?: RevisionMarks): MathElement | undefined {
 		const storyPart = this.model.parts[part]
 
 		if (storyPart === undefined) return undefined
@@ -499,7 +499,7 @@ export class DocxDrawings {
 		try {
 			const revisions =
 				view === RevisionView.Markup || view === RevisionView.Final || view === RevisionView.Original
-					? { revisions: { ...equationView(view), author: (this.authors ??= modelAuthors(this.model).index) } }
+					? { revisions: { ...equationView(view, marks), author: (this.authors ??= modelAuthors(this.model).index) } }
 					: {}
 
 			return ommlToMathTree(storyPart.document, node, { ...this.mathOptions, namespaces: storyPart.reader.namespaces, ...revisions })

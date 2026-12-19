@@ -3,12 +3,13 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { standardSecurityKey } from "../core/pdfwrite/crypto"
 import { fitBox, handoutPage, pageCount, type HandoutsPerPage } from "../core/presentation/pages"
 import { JPEG_32x24, inflatedStreams } from "./pdfWriteFixtures"
-import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
+import { COLOR_MAP, NS, body, buildPptx, para, sp, tree, xfrm } from "./pptxFixtures"
 import { deckPdf, installTestRealm, jobSession, openDeck } from "./presentationExportFixtures"
 import { installPresentationRealm, type RealmCanvas } from "../dom/presentation/services"
 import { openPdf, pageText, pdfAssets, structRoles } from "./docxPdfFixtures"
 import { pdfJob } from "../dom/presentation/jobs/pdf"
 import { installJobsRealm } from "../dom/presentation/raster"
+import { METHOD_HANDLERS, PRESENTATION_LANES } from "../dom/presentation/engine"
 
 // Slides as a tagged PDF: text drawn and extractable, the structure (H1 title, list items, Figure with alt text,
 // artifacts for layout art and footers), only http/https/mailto and slide links, picture bullets drawn, handouts in
@@ -35,6 +36,51 @@ const LINKED =
 	'<a:p><a:r><a:rPr lang="en-GB"><a:hlinkClick r:id="rId10"/></a:rPr><a:t>Read the report</a:t></a:r></a:p>' +
 	'<a:p><a:r><a:rPr lang="en-GB"><a:hlinkClick r:id="rId11"/></a:rPr><a:t>Run me</a:t></a:r></a:p>' +
 	'<a:p><a:r><a:rPr lang="en-GB"><a:hlinkClick r:id="rId12" action="ppaction://hlinksldjump"/></a:rPr><a:t>See appendix</a:t></a:r></a:p>'
+
+// Four slides and a handout master with a header and date hf turns off, a footer, a page number, a body placeholder (no
+// handout page prints one) and a plain shape.
+function handoutDeck(): Uint8Array {
+	const slides = Array.from({ length: 4 }, (_, index) => ({ shapes: TITLE.replace("Quarterly results", `Slide ${String(index + 1)}`) }))
+	const pageNumber =
+		'<a:p><a:r><a:rPr lang="en-GB"/><a:t>Sheet </a:t></a:r><a:fld id="{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}" type="slidenum"><a:rPr lang="en-GB"/><a:t>‹#›</a:t></a:fld></a:p>'
+	const master =
+		`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:handoutMaster ${NS}>` +
+		tree(
+			sp(2, "Header Placeholder 1", 'type="hdr" sz="quarter"', xfrm(0, 0, 2971800, 458788), body(para("Hidden header"))) +
+				sp(
+					3,
+					"Footer Placeholder 2",
+					'type="ftr" sz="quarter" idx="2"',
+					xfrm(0, 8685213, 2971800, 458787),
+					body(para("Handout footer"))
+				) +
+				sp(
+					4,
+					"Slide Number Placeholder 3",
+					'type="sldNum" sz="quarter" idx="3"',
+					xfrm(3884613, 8685213, 2971800, 458787),
+					body(pageNumber)
+				) +
+				sp(5, "Body Placeholder 4", 'type="body" idx="4"', xfrm(0, 4000000, 2971800, 458787), body(para("Master prompt"))) +
+				sp(6, "Company mark", undefined, xfrm(3884613, 0, 2971800, 458788), body(para("Company mark")))
+		) +
+		`<p:clrMap ${COLOR_MAP}/><p:hf hdr="0" dt="0"/></p:handoutMaster>`
+
+	return buildPptx({
+		slides,
+		presentationRels: [["rId4", "handoutMaster", "handoutMasters/handoutMaster1.xml"]],
+		presentation: '<p:handoutMasterIdLst><p:handoutMasterId r:id="rId4"/></p:handoutMasterIdLst>',
+		parts: {
+			"ppt/handoutMasters/handoutMaster1.xml": {
+				data: master,
+				type: "application/vnd.openxmlformats-officedocument.presentationml.handoutMaster+xml"
+			},
+			"ppt/handoutMasters/_rels/handoutMaster1.xml.rels": {
+				data: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/></Relationships>'
+			}
+		}
+	})
+}
 
 function deck(): Uint8Array {
 	return buildPptx({
@@ -209,6 +255,49 @@ describe("presentation PDF export", () => {
 			expect((await pageText(pdf, 1)).replace(/\s+/gu, " ")).toContain("Slide 2")
 		}
 	})
+
+	it(
+		"draws each handout page over the handout master: its art, the placeholders hf shows, the page's number",
+		{ timeout: 60_000 },
+		async () => {
+			const context = await openDeck(handoutDeck())
+
+			expect(context.session.deck.handoutMaster).toBeDefined()
+
+			const pdf = await openPdf((await deckPdf(context, { layout: "handouts", perPage: 2 })).bytes)
+			const first = (await pageText(pdf, 1)).replace(/\s+/gu, " ")
+			const second = (await pageText(pdf, 2)).replace(/\s+/gu, " ")
+
+			expect(pdf.numPages).toBe(2)
+			expect(first).toContain("Slide 1")
+			expect(first).toContain("Handout footer")
+			expect(first).toContain("Company mark")
+			expect(first).toContain("Sheet 1")
+			expect(second).toContain("Sheet 2")
+			// Turned off by hf, or not a placeholder a handout page prints.
+			expect(first).not.toContain("Hidden header")
+			expect(first).not.toContain("Master prompt")
+		}
+	)
+
+	it(
+		"answers a handout page's master in the background lane: footer and number as pagination, null without one",
+		{ timeout: 60_000 },
+		async () => {
+			const context = await openDeck(handoutDeck())
+			const master = await METHOD_HANDLERS.handoutMaster(context, 3)
+
+			expect(PRESENTATION_LANES.handoutMaster).toBe("background")
+			expect(master?.width).toBeCloseTo(720)
+			expect(master?.height).toBeCloseTo(960)
+			expect(master?.page.kinds).toEqual(["footer", "number", "art"])
+			expect(master?.page.render.layers).toHaveLength(3)
+
+			const plain = await openDeck(buildPptx({ slides: [{ shapes: TITLE }] }))
+
+			expect(await METHOD_HANDLERS.handoutMaster(plain, 1)).toBeNull()
+		}
+	)
 
 	it("encrypts the PDF (AES-256) with a key made from the source's password", { timeout: 60_000 }, async () => {
 		const context = await openDeck(deck())

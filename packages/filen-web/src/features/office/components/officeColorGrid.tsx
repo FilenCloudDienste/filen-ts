@@ -1,25 +1,10 @@
 import { useTranslation } from "react-i18next"
 import { cn } from "@filen/shared"
 import { Button } from "@/components/ui/button"
-import { keepFocus, type DocxSwatch, type DocxSwatchLabel } from "@/features/office/lib/officeControls"
-import { i18n } from "@/lib/i18n"
+import { keepFocus, swatchName, type DocxSwatch } from "@/features/office/lib/officeControls"
 
 // The office editors' colour picker (the DOCX editor's font colour, highlighter and table shading; the spreadsheet
 // toolbar's text and fill colours), in a module that reaches no editor code.
-
-// A swatch's accessible name: its colour, and how much lighter or darker a theme variation is.
-function swatchName(label: DocxSwatchLabel): string {
-	const name = i18n.t(`preview:${label.name}`)
-
-	if (label.tone === undefined) {
-		return name
-	}
-
-	return i18n.t(label.tone.lighter ? "preview:previewOfficeColorLighter" : "preview:previewOfficeColorDarker", {
-		color: name,
-		percent: label.tone.percent
-	})
-}
 
 export function SwatchButton({ rgb, label, chosen, onPick }: { rgb: string; label: string; chosen: boolean; onPick: () => void }) {
 	return (
@@ -84,7 +69,7 @@ export function DocxColorGrid({
 								<SwatchButton
 									key={swatch.key}
 									rgb={swatch.rgb}
-									label={swatchName(swatch.label)}
+									label={swatchName(t, swatch.label)}
 									chosen={chosen === swatch.key}
 									onPick={() => {
 										onPick(swatch)
@@ -106,7 +91,7 @@ export function DocxColorGrid({
 						<SwatchButton
 							key={swatch.key}
 							rgb={swatch.rgb}
-							label={swatchName(swatch.label)}
+							label={swatchName(t, swatch.label)}
 							chosen={chosen === swatch.key}
 							onPick={() => {
 								onPick(swatch)

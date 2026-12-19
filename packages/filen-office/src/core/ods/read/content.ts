@@ -501,6 +501,9 @@ export class ContentReader implements ScanHandler {
 			case E["calcext:conditional-formats"]:
 				this.table?.conditionalFormats.push(capturedElement(markup, prefixes))
 				break
+			case E["calcext:sparkline-groups"]:
+				this.issues.add("sparkline", this.table?.name, undefined, Math.max(1, countSparklines(markup)))
+				break
 			case E["office:annotation"]:
 				if (this.cell.note === undefined) this.cell.note = markup
 				break
@@ -735,6 +738,7 @@ export class ContentReader implements ScanHandler {
 				this.openRow(selfClosing)
 				break
 			case E["calcext:conditional-formats"]:
+			case E["calcext:sparkline-groups"]:
 			case E["table:named-expressions"]:
 			case E["table:shapes"]:
 			case E["office:forms"]:
@@ -1199,6 +1203,11 @@ function countShapes(markup: Uint8Array): number {
 	}
 
 	return count
+}
+
+// The sparklines of a captured calcext:sparkline-groups (each a *:sparkline element, whatever its prefix).
+function countSparklines(markup: Uint8Array): number {
+	return decodeUtf8(markup).match(/<[\w.-]+:sparkline[\s/>]/g)?.length ?? 0
 }
 
 function hasChildElements(markup: Uint8Array): boolean {

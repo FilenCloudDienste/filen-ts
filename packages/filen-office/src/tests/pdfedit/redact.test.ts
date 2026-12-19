@@ -170,6 +170,13 @@ describe("redaction marks", () => {
 			"bob@example.com",
 			"+1 (555) 010-7788"
 		])
+		expect(
+			findRedactions(document, {
+				terms: [],
+				presets: [],
+				patterns: [{ text: "(###) ###-####", matchCase: false, wholeWord: false }]
+			}).map(finding => [finding.text, finding.source])
+		).toEqual([["(555) 010-7788", { kind: "pattern", index: 0 }]])
 	})
 
 	it("fills pending marks when printing without changing the document", () => {

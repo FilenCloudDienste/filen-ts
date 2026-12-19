@@ -530,6 +530,10 @@ export interface DocPara {
 	hugePapx: number | undefined
 	// sprmPTableProps / sprmPTIstdInfo seen (table formatting in a paragraph's style).
 	tableStyleHint: boolean
+	// sprmPNLvlAnm and sprmPAnld80: Word 6/95 autonumbering (1–9 outline level, 10 numbered, 11 bulleted, 12 paused)
+	// and its ANLD80 (§2.9.7); lists (ilfo) replace them from Word 97 on.
+	nLvlAnm: number
+	anld: Uint8Array | undefined
 }
 
 export function defaultPara(): DocPara {
@@ -578,7 +582,9 @@ export function defaultPara(): DocPara {
 		numberInserted: false,
 		formatChange: undefined,
 		hugePapx: undefined,
-		tableStyleHint: false
+		tableStyleHint: false,
+		nLvlAnm: 0,
+		anld: undefined
 	}
 }
 
@@ -667,6 +673,12 @@ export function applyPara(target: DocPara, data: Uint8Array, start: number, end:
 				break
 			case 0x260a:
 				target.ilvl = Math.min(8, b)
+				break
+			case 0x240a:
+				target.nLvlAnm = b
+				break
+			case 0xc63e:
+				target.anld = length >= 85 ? data.subarray(at + 1, at + 85) : undefined
 				break
 			case 0x460b:
 				target.ilfo = s
@@ -1288,7 +1300,12 @@ export interface DocSectionProps {
 	endnotesHere: boolean
 	formsProtected: boolean
 	formatChange: DocRevision | undefined
+	// sprmSOlstAnm80: the OLST (§2.9.165) of Word 6/95 outline autonumbering.
+	olst: Uint8Array | undefined
 }
+
+// rganlv (9 ANLV80s of 16 bytes), four flag bytes, rgxch (32 characters).
+export const OLST_SIZE = 212
 
 export function defaultSection(): DocSectionProps {
 	return {
@@ -1333,7 +1350,8 @@ export function defaultSection(): DocSectionProps {
 		endnoteFormat: undefined,
 		endnotesHere: false,
 		formsProtected: false,
-		formatChange: undefined
+		formatChange: undefined,
+		olst: undefined
 	}
 }
 
@@ -1368,6 +1386,9 @@ export function applySection(
 		switch (sprm) {
 			case 0x3009:
 				target.breakType = b
+				break
+			case 0xd202:
+				target.olst = length >= 1 + OLST_SIZE ? data.subarray(at + 1, at + 1 + OLST_SIZE) : undefined
 				break
 			case 0x300a:
 				target.titlePage = b !== 0

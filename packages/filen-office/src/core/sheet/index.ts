@@ -179,9 +179,11 @@ export {
 export {
 	applyTint,
 	borderPresetEdges,
+	cellStyleNameProblem,
 	DEFAULT_PALETTE,
 	resolveColor,
 	SHEET_BORDER_PRESETS,
+	SHEET_CELL_STYLE_NAME_MAX,
 	SheetStyles,
 	themeTints,
 	workbookPalette,
@@ -189,6 +191,8 @@ export {
 	type SheetBorderLineInput,
 	type SheetBorderPatch,
 	type SheetBorderPreset,
+	type SheetCellStyleEntry,
+	type SheetCellStyleGroup,
 	type SheetFormatChoices,
 	type SheetStyleSource,
 	type SheetStylesOptions
@@ -222,6 +226,15 @@ export type { SheetSparklineGroup } from "./sparkline/xlsx"
 export type { SparklineGroupPatch } from "../xlsx/edit/sparklines"
 export type { SheetSlicer, SheetSlicerItem, SheetSlicerLook, SheetTimeline } from "../xlsx/slicers/feature"
 export { MAX_SLICER_INSERT, type SheetSlicerSource } from "../xlsx/slicers/insert"
+export { FORM_CONTROL_MAX_LINES, FORM_CONTROL_MAX_VALUE } from "../xlsx/controls/limits"
+export type {
+	SheetFormControl,
+	SheetFormControlFormat,
+	SheetFormControlKind,
+	SheetFormControls,
+	SheetFormControlValue,
+	SheetFormControlValues
+} from "../xlsx/controls/feature"
 export type { DateRange as SheetDateRange, TimelineLevel as SheetTimelineLevel } from "../xlsx/slicers/parts"
 export {
 	MAX_TIMELINE_PERIODS,
@@ -266,7 +279,7 @@ export {
 export type { CfType } from "./cf/rules"
 // The workbook-only CF and DV features register through commands.ts: their modules reach the workbook model, which a
 // text document never loads.
-export type { SheetValidationAlert, SheetValidationLayout, SheetValidationRule } from "./dv/xlsx"
+export type { SheetInvalidCells, SheetInvalidResume, SheetValidationAlert, SheetValidationLayout, SheetValidationRule } from "./dv/xlsx"
 export type { DvErrorStyle, DvOperator, DvType } from "./dv/rules"
 export type { DvListItem } from "./dv/validate"
 // What the workbook edits refuse and write, for the hosts that limit and write the same: a validation's text lengths,
@@ -330,3 +343,17 @@ export {
 	territoryCurrency,
 	textNumber
 } from "./input/locale"
+export {
+	SHEET_SPELLING_BATCH,
+	SheetSpellingCheck,
+	SheetSpellingIgnores,
+	cellSpellingIssues,
+	repeatedDeletionStart,
+	type CellSpellingIssue,
+	type CellSpellingRules,
+	type SheetSpellingChange,
+	type SheetSpellingIssue,
+	type SheetSpellingOptions,
+	type SheetSpellingSource,
+	type SpellingCellBatch
+} from "./find/spelling"

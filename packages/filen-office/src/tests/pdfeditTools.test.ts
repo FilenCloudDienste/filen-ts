@@ -171,6 +171,25 @@ describe("rect tools", () => {
 
 		expect(clicked.commit).toEqual({ kind: "Line", page: 2, from: [100, 100], to: [220, 100] })
 
+		const measureClick = shapePointer(
+			shapePointer(shapeTool("Line"), pointer("down", [100, 100]), false).state,
+			pointer("up", [100, 100]),
+			false
+		)
+
+		expect(measureClick.commit).toBeUndefined()
+		expect(measureClick.state.line).toBeNull()
+
+		let measured = shapePointer(shapeTool("Line"), pointer("down", [100, 100]), false).state
+
+		measured = shapePointer(measured, pointer("move", [160, 100]), false).state
+		expect(shapePointer(measured, pointer("up", [160, 100]), false).commit).toEqual({
+			kind: "Line",
+			page: 2,
+			from: [100, 100],
+			to: [160, 100]
+		})
+
 		const keyed = shapeKey(shapeKey(shapeTool("Line"), { key: "Enter" }, PAGE).state, { key: "Enter" }, PAGE)
 
 		expect(keyed.commit).toEqual({ kind: "Line", page: 2, from: [240, 360], to: [360, 440] })
@@ -521,5 +540,36 @@ describe("select", () => {
 		expect(selectRefresh(state, 2, [{ ...square, rect: [0, 0, 5, 5] }]).selected?.rect).toEqual([0, 0, 5, 5])
 		expect(selectRefresh(state, 2, [])).toBe(SELECT_IDLE)
 		expect(selectRefresh(state, 1, [])).toBe(state)
+	})
+})
+
+describe("select: a callout's anchor", () => {
+	const callout = info(4, [100, 100, 300, 140], { type: "FreeText", anchor: [50, 200] })
+	const context = { annotations: [callout], tolerance: 4 }
+
+	it("drags the anchor of a selected callout and commits it once, leaving the box", () => {
+		const selected: SelectState = { selected: callout, drag: null }
+		let step = selectPointer(selected, pointer("down", [52, 201]), context)
+
+		expect(step.state.drag?.kind).toBe("anchor")
+
+		step = selectPointer(step.state, pointer("move", [-30, 260]), context)
+		// Kept on the page.
+		expect(step.state.drag?.anchor).toEqual([0, 260])
+		expect(step.state.drag?.rect).toEqual(callout.rect)
+
+		step = selectPointer(step.state, pointer("up", [-30, 260]), context)
+		expect(step.commit).toEqual({ kind: "anchor", ref: { page: 2, id: 4 }, anchor: [0, 260] })
+		expect(step.state).toEqual({ selected: { ...callout, anchor: [0, 260] }, drag: null })
+	})
+
+	it("commits nothing for a click on the anchor, and never drags a locked callout's anchor", () => {
+		const down = selectPointer({ selected: callout, drag: null }, pointer("down", [50, 200]), context)
+
+		expect(selectPointer(down.state, pointer("up", [50, 200]), context).commit).toBeUndefined()
+
+		const locked = { ...callout, locked: true }
+
+		expect(selectPointer({ selected: locked, drag: null }, pointer("down", [50, 200]), context).state.drag).toBeNull()
 	})
 })

@@ -62,9 +62,12 @@ export class StyleTable implements XlsxStyleTable {
 	readonly fonts: XlsxFont[]
 	readonly fills: XlsxFill[]
 	readonly borders: XlsxBorder[]
-	readonly cellStyleXfs: readonly XlsxXf[]
+	readonly cellStyleXfs: XlsxXf[]
 	readonly cellXfs: XlsxXf[]
-	readonly cellStyles: readonly XlsxCellStyle[]
+	// The named cell styles: the source's in their order (a redefined one points at another cellStyleXfs record),
+	// then those added.
+	cellStyles: readonly XlsxCellStyle[]
+	readonly sourceCellStyles: readonly XlsxCellStyle[]
 	readonly dxfs: XlsxDxf[]
 	readonly tableStyles: readonly XlsxTableStyle[]
 	readonly indexedColors: readonly number[] | null
@@ -73,6 +76,7 @@ export class StyleTable implements XlsxStyleTable {
 		readonly fonts: number
 		readonly fills: number
 		readonly borders: number
+		readonly cellStyleXfs: number
 		readonly cellXfs: number
 		readonly dxfs: number
 	}
@@ -91,6 +95,7 @@ export class StyleTable implements XlsxStyleTable {
 		this.cellStyleXfs = source.cellStyleXfs
 		this.cellXfs = source.cellXfs
 		this.cellStyles = source.cellStyles
+		this.sourceCellStyles = [...source.cellStyles]
 		this.dxfs = source.dxfs
 		this.tableStyles = source.tableStyles ?? []
 		this.indexedColors = source.indexedColors
@@ -99,6 +104,7 @@ export class StyleTable implements XlsxStyleTable {
 			fonts: source.fonts.length,
 			fills: source.fills.length,
 			borders: source.borders.length,
+			cellStyleXfs: source.cellStyleXfs.length,
 			cellXfs: source.cellXfs.length,
 			dxfs: source.dxfs.length
 		}
@@ -166,6 +172,16 @@ export class StyleTable implements XlsxStyleTable {
 		if (!this.appended.has(key)) this.appended.set(key, index)
 
 		return index
+	}
+
+	// A cell style's record (cellStyleXfs), appended as given: a style redefined points at a new one.
+	appendStyleXf(xf: XlsxXf): number {
+		if (this.cellStyleXfs.length + this.cellXfs.length >= MAX_CELL_XFS)
+			throw new XlsxReadError("styleLimit", "The workbook has as many cell formats as Excel allows")
+
+		this.cellStyleXfs.push({ ...xf, xfId: -1 })
+
+		return this.cellStyleXfs.length - 1
 	}
 
 	appendDxf(dxf: XlsxDxf): number {

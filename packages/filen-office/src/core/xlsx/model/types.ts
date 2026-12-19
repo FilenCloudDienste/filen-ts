@@ -234,6 +234,8 @@ export interface XlsxFormulaTable {
 	kind(id: number): FormulaKind
 	text(id: number): string
 	sharedIndex(id: number): number
+	ref(id: number): SheetRange | null
+	cellMetadata(id: number): number
 	formula(id: number): XlsxFormula
 	// A shared child's text as its own cell would hold it: the master's moved to the child.
 	expanded(id: number, row: number, col: number): string
@@ -379,10 +381,21 @@ export interface XlsxStyleRuns {
 }
 
 // The first <sheetView> (the others are kept as written).
+export interface XlsxSheetSplit {
+	readonly x: number
+	readonly y: number
+	readonly topLeftRow: number
+	readonly topLeftCol: number
+}
+
 export interface XlsxSheetView {
 	// Frozen rows and columns (ySplit, xSplit), counted from the view's first row and column; the scrolling pane's
 	// first cell (the pane's topLeftCell).
 	readonly frozen: { readonly rows: number; readonly cols: number; readonly topLeftRow: number; readonly topLeftCol: number } | null
+	// A split window (§18.3.1.66 pane, state "split"; absent: none), never with frozen panes: where the panes divide,
+	// in pixels at 100 % from the cells' top left (0: that axis is not split), and the bottom-right pane's first cell.
+	// The top-left pane starts at the view's first row and column.
+	readonly split?: XlsxSheetSplit
 	// The first row and column the view shows (its topLeftCell, ECMA-376 Part 1 §18.3.1.87; [MS-XLSB] BrtBeginWsView
 	// rwTop and colLeft): with frozen rows (columns), the first frozen one, which need not be the sheet's first.
 	readonly topRow: number
@@ -678,7 +691,7 @@ export interface XlsxCellProtection {
 	readonly hideAll?: boolean
 }
 
-export { XfApply } from "../../sheet/style/xfApply"
+export { XF_APPLY_PARTS, XfApply } from "../../sheet/style/xfApply"
 
 export interface XlsxXf {
 	readonly numFmtId: number
@@ -728,6 +741,8 @@ export interface XlsxStyleTable {
 	readonly cellStyleXfs: readonly XlsxXf[]
 	readonly cellXfs: readonly XlsxXf[]
 	readonly cellStyles: readonly XlsxCellStyle[]
+	// The named cell styles as read; the writer writes what changed of them.
+	readonly sourceCellStyles: readonly XlsxCellStyle[]
 	readonly dxfs: readonly XlsxDxf[]
 	// The table styles it defines (tableStyles), as read.
 	readonly tableStyles?: readonly XlsxTableStyle[]
@@ -739,6 +754,7 @@ export interface XlsxStyleTable {
 		readonly fonts: number
 		readonly fills: number
 		readonly borders: number
+		readonly cellStyleXfs: number
 		readonly cellXfs: number
 		readonly dxfs: number
 	}

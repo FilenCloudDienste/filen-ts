@@ -5,7 +5,7 @@ import type { SheetChange, SheetRenderStyle, SheetSessionApi, SheetStyleAppend, 
 import type { SheetSession } from "../core/sheet/session"
 import type { XlsxDocument } from "../core/xlsx/edit/document"
 import { takesOneValue } from "../core/sheet/functions/valueArguments"
-import { legacyIntersections, shownFormula } from "../core/sheet/refs/formulaRefs"
+import { holdsTrimReference, legacyIntersections, shownFormula, storedFormula, unstoredTrimReference } from "../core/sheet/refs/formulaRefs"
 import { dynamicCellMetadata } from "../core/xlsx/edit/spill"
 import { SheetStore } from "../core/xlsx/model/store"
 import { inThreadSheetHost } from "../dom/sheet/host"
@@ -13,6 +13,7 @@ import { compareRecords, modelRecord, readSaved } from "./fuzz/sheet/compare"
 import { buildXlsx } from "./oracles/sheet/synthetic"
 import { strictOf } from "./sheetDrawingsFixtures"
 import { STYLES_WITH } from "./sheetCfFixtures"
+import { odsBytes, table } from "./odsFixtures"
 import { openFixture, changeOf, IMMEDIATE, refusalOf, tileEntry } from "./sheetSessionFixtures"
 import type { Fixture } from "./xlsxWriteFixtures"
 import { TYPES, relationship } from "./xlsxRefsFixtures"
@@ -765,28 +766,108 @@ describe("a formula written before dynamic arrays", () => {
 
 describe("trim references", () => {
 	// support.microsoft.com "TRIMRANGE function": A1:.A9 trims the trailing empty cells, A1.:A9 the leading, A1.:.A9
-	// both. Excel's stored form of one is not documented ([MS-XLSX] 2.2.3 lists none): a typed one is refused, and one
-	// a file holds (_xlfn._TRO_TRAILING and its kin) is kept as written and calculated as TRIMRANGE.
-	it("typed, are refused with their reason rather than written under a name Excel may not read", async () => {
-		const { session, sheet } = await open(workbook('<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>'))
-		const reason = async (input: string): Promise<string> => {
-			const result = await session.command({
-				type: "cells.set",
-				sheet,
-				cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(2), inputs: [input] }
-			})
+	// both. A file holds them as _xlfn._TRO_TRAILING(A1:A9) and its kin, calculated as TRIMRANGE; typed ones are
+	// stored the same way and shown as typed.
+	it("are stored as Excel's calls and shown again as the operators typed", () => {
+		expect(storedFormula("SUM(A:.A)")).toBe("SUM(_xlfn._TRO_TRAILING(A:A))")
+		expect(storedFormula("ROWS(A1.:A100)")).toBe("ROWS(_xlfn._TRO_LEADING(A1:A100))")
+		expect(storedFormula("COUNTA('My S'!$A$1.:.$B9)")).toBe("COUNTA(_xlfn._TRO_ALL('My S'!$A$1:$B9))")
+		expect(storedFormula("Sheet2!1:.3+1")).toBe("_xlfn._TRO_TRAILING(Sheet2!1:3)+1")
+		// A string, a decimal and a plain range are no trim reference.
+		expect(storedFormula('A1:B2+1.5&"x:.y"')).toBe('A1:B2+1.5&"x:.y"')
 
-			return result.ok ? "ok" : `${result.refusal.reason} ${result.refusal.detail ?? ""}`
-		}
+		for (const typed of ["SUM(A:.A)", "ROWS(A1.:A100)", "COUNTA('My S'!$A$1.:.$B9)", "Sheet2!1:.3+1"])
+			expect(shownFormula(storedFormula(typed))).toBe(typed)
 
-		expect(await reason("=SUM(A:.A)")).toBe("formula trimReference")
-		expect(await reason("=Sheet2!A1.:B9")).toBe("formula trimReference")
-		expect(await reason("=COUNTA('My S'!$A$1.:.$B9)")).toBe("formula trimReference")
-		expect(await reason('=A1:B2+1.5&"x:.y"')).toBe("ok")
+		// A call whose argument is no reference alone, or beside a range's ":", stays a call.
+		expect(shownFormula("SUM(_xlfn._TRO_ALL(OFFSET(A1,0,0,9)))")).toBe("SUM(_xlfn._TRO_ALL(OFFSET(A1,0,0,9)))")
+		expect(shownFormula("SUM(_xlfn._TRO_ALL(A1:A9):B9)")).toBe("SUM(_xlfn._TRO_ALL(A1:A9):B9)")
+		expect(shownFormula('"_xlfn._TRO_ALL(A1:A9)"')).toBe('"_xlfn._TRO_ALL(A1:A9)"')
+	})
+
+	it("typed, calculate as TRIMRANGE, and are saved as Excel's calls", async () => {
+		const body =
+			'<sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><v>2</v></c></row>' +
+			'<row r="3"><c r="A3"><v>4</v></c></row></sheetData>'
+		const { session, sheet } = await open(workbook(body))
+
+		await set(session, sheet, "C1", "=SUM(A:.A)")
+		await set(session, sheet, "C2", "=ROWS(A1:.A100)")
+		await set(session, sheet, "C3", "=ROWS(A1.:.A100)")
+		expect(await texts(session, sheet, ["C1", "C2", "C3"])).toEqual(["7", "3", "3"])
+		expect(await inputs(session, sheet, ["C1", "C2"])).toEqual(["=SUM(A:.A)", "=ROWS(A1:.A100)"])
+
+		await set(session, sheet, "A4", "8")
+		expect(await texts(session, sheet, ["C1", "C2"])).toEqual(["15", "4"])
+
+		const xml = (await saved(session)).sheet
+
+		expect(xml).toContain("<f>SUM(_xlfn._TRO_TRAILING(A:A))</f>")
+		expect(xml).toContain("<f>ROWS(_xlfn._TRO_TRAILING(A1:A100))</f>")
+		expect(xml).toContain("<f>ROWS(_xlfn._TRO_ALL(A1:A100))</f>")
 		session.close()
 	})
 
-	it("in a file, are kept as written and calculate as TRIMRANGE", async () => {
+	it("typed where no stored call stands for them, are refused rather than stored with another meaning", async () => {
+		// After a 3-D span's ":", before a spill's "#", or on what is no plain reference.
+		expect(storedFormula("Sheet1:Sheet2!A1:.A9")).toBe("Sheet1:Sheet2!A1:.A9")
+		expect(storedFormula("A1:.B2#")).toBe("A1:.B2#")
+
+		const { session, sheet } = await open(workbook('<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>'))
+
+		for (const typed of [
+			"=SUM(Sheet1:Sheet2!A1:.A9)",
+			"=SUM(A1:.B2#)",
+			"=SUM(A1:.INDEX(A:A,3))",
+			"=SUM(A1:.Sheet2!B2)",
+			"=A1.:'S'!B2"
+		]) {
+			const refusal = await session.command({
+				type: "cells.set",
+				sheet,
+				cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(2), inputs: [typed] }
+			})
+
+			expect(refusalOf(refusal)).toBe("formula")
+			expect(refusal.ok ? undefined : refusal.refusal.detail).toBe("trimReference")
+		}
+
+		// A ":." inside a string or a quoted sheet name is none: the cell is set.
+		await set(session, sheet, "C1", "=LEN(\"a:.b\")+LEN('x.:y'!A1)")
+
+		// Nor is a 3-D span whose first sheet name ends in ".".
+		for (const typed of ["=SUM(Jan.:Mar!A1)", "=SUM(v1.:v2!A1:B2)"]) {
+			expect(holdsTrimReference(typed)).toBe(false)
+			expect(unstoredTrimReference(typed)).toBe(false)
+		}
+
+		expect(holdsTrimReference("=SUM(Jan.:Mar!A1.:.B2)")).toBe(true)
+		await set(session, sheet, "C2", "=SUM(Jan.:Mar!A1)")
+		session.close()
+	})
+
+	it("typed in an OpenDocument spreadsheet, are refused with their reason: OpenFormula has none", async () => {
+		const result = await inThreadSheetHost().open(
+			odsBytes({ body: table("S", "<table:table-row/>") }),
+			{ kind: "ods", slicing: IMMEDIATE },
+			() => undefined
+		)
+
+		if (result.kind !== "opened") throw new Error(result.kind)
+
+		const sheet = result.info.sheets[0]?.id ?? 0
+		const refusal = await result.session.command({
+			type: "cells.set",
+			sheet,
+			cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(2), inputs: ["=SUM(A:.A)"] }
+		})
+
+		expect(refusalOf(refusal)).toBe("formula")
+		expect(refusal.ok ? undefined : refusal.refusal.detail).toBe("trimReference")
+		result.session.close()
+	})
+
+	it("in a file, calculate as TRIMRANGE, are shown as operators and kept as written", async () => {
 		const body =
 			'<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="C1"><f>SUM(_xlfn._TRO_TRAILING(A:A))</f><v>3</v></c></row>' +
 			'<row r="2"><c r="A2"><v>2</v></c></row></sheetData>'
@@ -794,10 +875,10 @@ describe("trim references", () => {
 
 		await set(session, sheet, "A1", "5")
 		expect(await texts(session, sheet, ["C1"])).toEqual(["7"])
-		expect(await inputs(session, sheet, ["C1"])).toEqual(["=SUM(_xlfn._TRO_TRAILING(A:A))"])
+		expect(await inputs(session, sheet, ["C1"])).toEqual(["=SUM(A:.A)"])
 
 		// Typed again as shown, it stays as written.
-		await set(session, sheet, "C1", "=SUM(_xlfn._TRO_TRAILING(A:A))")
+		await set(session, sheet, "C1", "=SUM(A:.A)")
 		expect((await saved(session)).sheet).toContain('<c r="C1"><f>SUM(_xlfn._TRO_TRAILING(A:A))</f><v>7</v></c>')
 		session.close()
 	})

@@ -13,6 +13,8 @@ export type PdfToolDraft =
 	| { readonly kind: "line"; readonly from: PdfPoint; readonly to: PdfPoint }
 	| { readonly kind: "ink"; readonly stroke: InkStroke; readonly color?: PdfRgb; readonly width?: number }
 	| { readonly kind: "quads"; readonly quads: readonly PdfQuad[] }
+	// A polygon or polyline being drawn vertex by vertex (closed: drawn back to its first vertex).
+	| { readonly kind: "poly"; readonly points: readonly PdfPoint[]; readonly closed: boolean }
 
 function percent(value: number, size: number): string {
 	return `${String(size === 0 ? 0 : (value / size) * 100)}%`
@@ -33,6 +35,14 @@ export function rectStyle(rect: PdfRect, box: PdfRect): CSSProperties {
 
 function rgbCss(rgb: PdfRgb): string {
 	return `rgb(${rgb.map(component => String(Math.round(component * 255))).join(" ")})`
+}
+
+function pathPoints(points: readonly PdfPoint[]): string {
+	let out = ""
+
+	for (const [x, y] of points) out += `${out === "" ? "" : " "}${String(x)},${String(y)}`
+
+	return out
 }
 
 function quadPoints(quad: PdfQuad): string {
@@ -123,6 +133,18 @@ export function PdfToolDraftOverlay({ draft, box }: { draft: PdfToolDraft; box: 
 					x2={draft.to[0]}
 					y2={draft.to[1]}
 				/>
+			) : draft.kind === "poly" ? (
+				draft.closed ? (
+					<polygon
+						className="fo-pdf-tool-draft"
+						points={pathPoints(draft.points)}
+					/>
+				) : (
+					<polyline
+						className="fo-pdf-tool-draft"
+						points={pathPoints(draft.points)}
+					/>
+				)
 			) : draft.kind === "ink" ? (
 				<InkDraft
 					stroke={draft.stroke}
@@ -163,6 +185,28 @@ export function PdfSelectionFrame({ rect, box, handles }: { rect: PdfRect; box: 
 					))
 				: null}
 		</div>
+	)
+}
+
+// A selected callout's anchor handle: the spot its leader points at, dragged to point it elsewhere. It takes the
+// press itself (the page layer under it passes presses through), which bubbles to the host's pointer handlers.
+export function PdfAnchorHandle({ point, box }: { point: PdfPoint; box: PdfRect }) {
+	const width = box[2] - box[0]
+	const height = box[3] - box[1]
+
+	return (
+		<span
+			className="fo-pdf-tool-handle"
+			data-handle="anchor"
+			style={{
+				left: percent(point[0] - box[0], width),
+				top: percent(point[1] - box[1], height),
+				pointerEvents: "auto",
+				cursor: "move",
+				borderRadius: "50%"
+			}}
+			aria-hidden="true"
+		/>
 	)
 }
 

@@ -267,10 +267,10 @@ describe("Word binary refusals", () => {
 		expect((await refusal(await cfbBytes([{ path: ["Workbook"], bytes: new Uint8Array(16) }]))).code).toBe("notWordBinary")
 	})
 
-	it("refuses Word 6 and Word 95 files with their nFib", async () => {
-		const error = await refusal(await buildDoc({ pieces: [{ text: "old\r" }], nFib: 0x65, wIdent: 0xa5dc }))
+	it("refuses Word 2 and earlier files with their nFib", async () => {
+		const error = await refusal(await buildDoc({ pieces: [{ text: "old\r" }], nFib: 0x2d, wIdent: 0xa5dc }))
 
-		expect([error.code, error.nFib]).toEqual(["legacyVersion", 0x65])
+		expect([error.code, error.nFib]).toEqual(["legacyVersion", 0x2d])
 	})
 
 	it("names the encryption scheme of an encrypted file", async () => {

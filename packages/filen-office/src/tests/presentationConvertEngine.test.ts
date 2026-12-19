@@ -4,11 +4,11 @@ import { PresentationError } from "../core/presentation/model"
 import { servePresentation } from "../dom/presentation/engine"
 import { convertJob } from "../dom/presentation/jobs/convert"
 import type { JobContext } from "../dom/presentation/jobs/registry"
-import type { PortLike, PresentationEvent } from "../dom/presentation/protocol"
+import type { OpenInfo, PortLike, PresentationEvent } from "../dom/presentation/protocol"
 import { savePortReader, savePortWriter, type SavePortEnd } from "@filen/shared/savePort"
 import { CallRefused, loopback, LoopbackSession } from "./fixtures/presentation/loopback"
 import { odpDeck } from "./odpWriteFixtures"
-import { buildPpt, FIXTURE_PNG, type FixtureOptions } from "./pptFixtures"
+import { buildPpt, concat, container, FIXTURE_PNG, record, u32, type FixtureOptions } from "./pptFixtures"
 import { budget } from "./timing"
 
 // Conversions through the presentation worker's protocol (freshParts over the loopback, the package read from the
@@ -23,7 +23,7 @@ async function opened(
 	bytes: Uint8Array,
 	options: { readonly format: "odp" | "ppt"; readonly fileName: string; readonly viewOnly?: boolean },
 	password?: string
-): Promise<{ readonly session: LoopbackSession; readonly stop: () => void }> {
+): Promise<{ readonly session: LoopbackSession; readonly stop: () => void; readonly info: OpenInfo | undefined }> {
 	const channel = loopback()
 	const stop = servePresentation(channel.worker)
 	const session = new LoopbackSession(channel.page, 1)
@@ -37,9 +37,11 @@ async function opened(
 		channel.page.post({ t: "unlock", s: 1, password })
 	}
 
-	expect(await event).toMatchObject({ type: "opened" })
+	const done = await event
 
-	return { session, stop }
+	expect(done).toMatchObject({ type: "opened" })
+
+	return { session, stop, info: done.type === "opened" ? done.info : undefined }
 }
 
 async function drain(port: SavePortEnd): Promise<Uint8Array> {
@@ -79,6 +81,45 @@ describe("conversions through the presentation worker", () => {
 		expect(report.bytes).toBe(bytes.length)
 		expect([...bytes.subarray(0, 2)]).toEqual([0x50, 0x4b])
 		stop()
+	})
+
+	it("names a ppt deck's .pptx copy .pptm when it keeps the deck's VBA project", { timeout: budget(20_000) }, async () => {
+		// DocInfoListContainer > VBAInfoContainer > VBAInfoAtom (persistIdRef 101, fHasMacros), and the project's storage.
+		const macros: FixtureOptions = {
+			...PPT,
+			documentRecords: [container(0x07d0, [container(0x03ff, [record(0x0400, concat(u32(101), u32(1), u32(2)), 0, 2)])])],
+			objects: new Map([[101, record(0x1011, Uint8Array.of(0xd0, 0xcf, 0x11, 0xe0, 1, 2, 3, 4), 0)]])
+		}
+		const reports: unknown[] = []
+		const extensions: unknown[] = []
+		const macrosLost: boolean[] = []
+
+		for (const options of [PPT, macros]) {
+			const { session, stop, info } = await opened((await buildPpt(options)).bytes, {
+				format: "ppt",
+				fileName: "Deck.ppt",
+				viewOnly: true
+			})
+
+			extensions.push(info?.pptxCopyExtension)
+
+			for (const target of ["pptx", "odp"] as const) {
+				const port = channel()
+				const read = drain(port.ours)
+				const report = await session.call("freshParts", target, port.theirs).answer
+
+				await read
+				reports.push(report.extension)
+				macrosLost.push(report.losses.some(loss => loss.kind === "macros"))
+			}
+
+			stop()
+		}
+
+		expect(reports).toEqual([undefined, undefined, "pptm", undefined])
+		expect(extensions).toEqual([undefined, "pptm"])
+		// pptx and odp copies of each deck: the .pptm keeps the project, the .odp has no form for it.
+		expect(macrosLost).toEqual([false, false, false, true])
 	})
 
 	// About 1.8 s alone (0.6 s CPU on the test thread: the ppt read and its conversion), well over the default 5 s under

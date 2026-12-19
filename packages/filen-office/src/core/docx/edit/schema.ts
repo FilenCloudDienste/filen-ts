@@ -182,7 +182,8 @@ const BLOCK_MARKS = "para_id paragraph_change section_change paragraph_copy"
 // What text and inline atoms may carry: every mark but the node marks of blocks.
 const INLINE_MARKS =
 	"link insertion deletion move_from move_to content_control wrapper run plain char_style bold italic underline strike " +
-	"double_strike caps small_caps vert_align color highlight shading font size spacing lang no_proof web_hidden format_change"
+	"double_strike outline shadow emboss imprint caps small_caps vanish vert_align color highlight shading font size scale " +
+	"spacing kern position lang no_proof web_hidden format_change"
 
 const src = { default: NO_SOURCE }
 const before = { default: NO_MARKERS }
@@ -479,8 +480,15 @@ const marks = {
 	underline: { attrs: { style: { default: "single" }, ...colorAttrs } },
 	strike: { attrs: value },
 	double_strike: { attrs: value },
+	// Word's legacy effects (w:outline, w:shadow, w:emboss, w:imprint).
+	outline: { attrs: value },
+	shadow: { attrs: value },
+	emboss: { attrs: value },
+	imprint: { attrs: value },
 	caps: { attrs: value },
 	small_caps: { attrs: value },
+	// w:vanish: hidden text.
+	vanish: { attrs: value },
 	vert_align: { attrs: value },
 	color: { attrs: colorAttrs },
 	highlight: { attrs: value },
@@ -500,8 +508,14 @@ const marks = {
 	},
 	// Half-points.
 	size: { attrs: { value: nil, cs: nil } },
+	// w:w: horizontal scale, percent.
+	scale: { attrs: value },
 	// Character spacing, twips.
 	spacing: { attrs: value },
+	// w:kern: the font size kerning starts at, half-points (0: off).
+	kern: { attrs: value },
+	// w:position: baseline raised (positive) or lowered, half-points.
+	position: { attrs: value },
 	lang: { attrs: { latin: nil, eastAsia: nil, bidi: nil } },
 	// w:noProof (no spelling or grammar checks) and w:webHidden (hidden in Web layout: a table of contents' tabs
 	// and page numbers under \z), true/false as written.
@@ -629,21 +643,29 @@ export const FORMATTING_MARKS: readonly DocxMarkName[] = [
 	"underline",
 	"strike",
 	"double_strike",
+	"outline",
+	"shadow",
+	"emboss",
+	"imprint",
 	"caps",
 	"small_caps",
+	"vanish",
 	"vert_align",
 	"color",
 	"highlight",
 	"shading",
 	"font",
 	"size",
+	"scale",
 	"spacing",
+	"kern",
+	"position",
 	"lang",
 	"no_proof",
 	"web_hidden"
 ]
 
-// A run's own formatting: the formatting marks and its source run properties (scale, kerning, position).
+// A run's own formatting: the formatting marks and its source run properties.
 export const RUN_FORMATTING: ReadonlySet<MarkType> = new Set([
 	...FORMATTING_MARKS.map(name => docxSchema.marks[name]),
 	docxSchema.marks.run

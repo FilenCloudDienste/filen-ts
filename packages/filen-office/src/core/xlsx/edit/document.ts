@@ -52,6 +52,7 @@ import {
 	type SheetId,
 	type SheetLayout,
 	type SheetPane,
+	type SheetSplit,
 	type SheetProtectedAction,
 	type SheetProtectionState,
 	type SheetQueryRequest,
@@ -82,8 +83,10 @@ import {
 	formulaInputs,
 	holdsArrayConstant,
 	holdsBracket,
+	holdsRelativeReference,
 	legacyIntersections,
 	MAX_ARRAY_CELLS,
+	positionedNames,
 	type RefArea,
 	sameSheet,
 	shownFormula,
@@ -134,6 +137,7 @@ import { tableName, tablePart } from "../refs/tables"
 import { resolveStructured, tableColumnNames, type SheetTable } from "../../ods/convert/structured"
 import { ENGINE_SLICE } from "./format"
 import { ABSENT, cellKeyOf, cellState, type CellLog, type CellState, type ShownResult } from "./history"
+import { legacyArrayAt, legacyArraysIn, type LegacyArray } from "./legacyArrays"
 import { dynamicArrayCm, ODS_DYNAMIC_ARRAYS, readDynamicArrays, type DynamicArrays, type MadeMetadata } from "./spill"
 import { ExternalAreas, externalValuesFormula, type ExternalBookValues } from "../../sheet/formula/externalValues"
 import { readExternalLinks } from "../read/externalLinks"
@@ -160,6 +164,8 @@ export interface XlsxDocumentOptions {
 	readonly kind: SheetFileKind
 	readonly settings?: SheetSessionSettings
 	readonly writeUnlocked?: boolean
+	// SheetOpenOptions.editSigned.
+	readonly editSigned?: boolean
 	readonly encryption?: SheetEncryption
 	// What converting a legacy workbook to SpreadsheetML left out (SheetSessionOptions.legacyLosses).
 	readonly legacyLosses?: readonly SheetLossyFeature[]
@@ -542,6 +548,7 @@ export class XlsxDocument {
 	readonly styles: SheetStyles
 	readonly encryption: SheetEncryption | undefined
 	readonly writeUnlocked: boolean
+	readonly editSigned: boolean
 	readonly writer: XlsxFormatWriter | undefined
 	// What converting a legacy workbook to SpreadsheetML left out; undefined when its converter does not say.
 	readonly legacyLosses: readonly SheetLossyFeature[] | undefined
@@ -581,6 +588,7 @@ export class XlsxDocument {
 		this.dateBase = (workbook.strict || workbook.format === "ods") && !workbook.date1904 ? ISO_1900 : workbook.date1904
 		this.encryption = options.encryption
 		this.writeUnlocked = options.writeUnlocked === true
+		this.editSigned = options.editSigned === true
 		this.writer = options.writer
 		this.legacyLosses = options.legacyLosses
 		this.ownSettings = this.entrySettings(options.settings ?? {})
@@ -1023,8 +1031,8 @@ export class XlsxDocument {
 
 	// --- Writability ---
 
-	// What is known at open: legacy formats, signatures and the author's sharing settings make it view-only; anything
-	// else waits for the proof.
+	// What is known at open: legacy formats, signatures (unless the user chose to edit, which drops them) and the
+	// author's sharing settings make it view-only; anything else waits for the proof.
 	initialWritability(): SheetWritability {
 		// An OpenDocument spreadsheet saves through its own writer, without which it is shown only.
 		if (isLegacyKind(this.kind) || (this.workbook.format === "ods" && this.writer === undefined))
@@ -1032,7 +1040,7 @@ export class XlsxDocument {
 		const refusal = this.writer?.viewOnly ?? null
 
 		if (refusal !== null) return { state: "viewOnly", reason: refusal }
-		if (this.workbook.signatures > 0) return { state: "viewOnly", reason: "signed" }
+		if (this.workbook.signatures > 0 && !this.editSigned) return { state: "viewOnly", reason: "signed" }
 
 		const sharing = this.fileSharing()
 
@@ -1405,6 +1413,12 @@ export class XlsxDocument {
 		}
 	}
 
+	// What a cell of a legacy array other than its first edits from: the array's formula, as Excel's formula bar shows
+	// it in every cell of the array.
+	private arrayInput(model: XlsxSheetModel, array: LegacyArray): string {
+		return localizedInput(`=${this.shownFormulaText(model, array.id, array.ref.startRow, array.ref.startCol)}`, this.ownSettings.locale)
+	}
+
 	// A cell's text, what editing it starts from (null: its text), its render style and its flags.
 	// What a cell the caller found in the store shows, and what editing it starts from (null when that is its text,
 	// and for a protected sheet's hidden formula, flagged FORMULA_HIDDEN): no lookup, no render style. A search's read.
@@ -1477,6 +1491,14 @@ export class XlsxDocument {
 		const store = model.store as SheetStore
 		const firstRow = tileRow * TILE_ROWS
 		const firstCol = tileCol * TILE_COLS
+		const arrays = legacyArraysIn(model, {
+			startRow: firstRow,
+			startCol: firstCol,
+			endRow: firstRow + TILE_ROWS - 1,
+			endCol: firstCol + TILE_COLS - 1
+		})
+		// Each array's input, built once per tile: every non-first cell of the array shows the same one.
+		const arrayInputs: (string | undefined)[] = []
 
 		store.forEachCell(
 			{ startRow: firstRow, startCol: firstCol, endRow: firstRow + TILE_ROWS - 1, endCol: firstCol + TILE_COLS - 1 },
@@ -1492,12 +1514,28 @@ export class XlsxDocument {
 				let flags = shown.flags
 				let input = shown.input
 
+				if (formula < 0 && arrays.length > 0) {
+					const index = arrays.findIndex(
+						candidate =>
+							row >= candidate.ref.startRow &&
+							row <= candidate.ref.endRow &&
+							col >= candidate.ref.startCol &&
+							col <= candidate.ref.endCol
+					)
+					const array = arrays[index]
+
+					if (array !== undefined) {
+						flags |= CellFlag.FORMULA
+						input = arrayInputs[index] ??= this.arrayInput(model, array)
+					}
+				}
+
 				let hidden = false
 
 				if (protectedSheet) {
 					if (this.styles.locked(xf)) flags |= CellFlag.LOCKED
 
-					if (formula >= 0 && this.styles.formulaHidden(xf)) {
+					if ((flags & CellFlag.FORMULA) !== 0 && this.styles.formulaHidden(xf)) {
 						flags |= CellFlag.FORMULA_HIDDEN
 						input = null
 					}
@@ -1721,6 +1759,7 @@ export class XlsxDocument {
 			cols: axisLayout(defaultCol, colIndices, colSizes, colStyles, colFlags),
 			merges: merges.slice(),
 			pane: frozen === null ? null : layoutPane(view, frozen),
+			split: frozen === null && view.split !== undefined ? layoutSplit(view, view.split) : null,
 			selection: { activeRow: view.activeRow, activeCol: view.activeCol, ranges: view.selection },
 			zoom: view.zoom,
 			gridLines: view.gridLines,
@@ -2037,7 +2076,10 @@ export class XlsxDocument {
 		const engine = this.engine
 		const index = this.engineIndex(sheet)
 		const model = this.model(sheet)
-		const plain = engine === null || index < 0 || model === null ? null : this.withoutBrackets(model, formula, row, col)
+		const plain =
+			engine === null || index < 0 || model === null
+				? null
+				: this.positioned(model, this.withoutBrackets(model, formula, row, col), row, col)
 		const text = plain === null ? null : engineArrayFormula(plain, this.nameAliases, this.lambdaNames)
 
 		return text !== null && engine !== null && engine.givesArray(index, text)
@@ -2116,7 +2158,7 @@ export class XlsxDocument {
 		if (this.closed || this.engine !== engine) return { refused: "unavailable" }
 
 		// Written to no cell: a structured reference to this row ([@Amount]) names nothing.
-		const plain = this.withoutBrackets(model, formula, -1, -1)
+		const plain = this.positioned(model, this.withoutBrackets(model, formula, -1, -1), -1, -1)
 
 		return plain === null ? { refused: "formula" } : previewFormula(engine, index, plain, this.nameAliases, this.lambdaNames)
 	}
@@ -2814,7 +2856,7 @@ export class XlsxDocument {
 			if (ref !== null && ref.startRow === row && ref.startCol === col && (dynamic || this.legacyBlock(array))) {
 				const spill = { rows: ref.endRow - ref.startRow + 1, cols: ref.endCol - ref.startCol + 1 }
 				const text = this.formulaText(model, formula, row, col)
-				const plain = this.withoutBrackets(model, text, row, col)
+				const plain = this.positioned(model, this.withoutBrackets(model, text, row, col), row, col)
 				// A block larger than the engine makes an array of keeps the file's results.
 				const content =
 					plain === null || (!dynamic && spill.rows * spill.cols > MAX_ARRAY_CELLS)
@@ -2860,7 +2902,7 @@ export class XlsxDocument {
 		const array = formulaKind === FormulaKind.ARRAY
 		// Structured references are given as the cells they name; one that names nothing, or a reference into another
 		// workbook, is known not to parse there: not given to it, which spares a failed parse.
-		const plain = this.withoutBrackets(model, text, row, col)
+		const plain = this.positioned(model, this.withoutBrackets(model, text, row, col), row, col)
 		const engineText =
 			plain === null
 				? null
@@ -2902,6 +2944,83 @@ export class XlsxDocument {
 	private builtAliases: ReadonlyMap<string, string> = new Map()
 	// The names the engine was built with spelled as their one cell, upper case: only these are spelled anew.
 	private builtCells: ReadonlySet<string> = new Set()
+	// Defined names read against the cell of each formula using them (positionalNames), by positionalKey.
+	private positional: ReadonlyMap<string, XlsxDefinedName> = new Map()
+	// The defined names the engine is not given, upper case: unknownNames and the positional names. INDIRECT naming
+	// one keeps the file's result. Changed in place, the engine holding it.
+	private readonly withheldNames = new Set<string>()
+
+	private setPositional(positional: ReadonlyMap<string, XlsxDefinedName>): void {
+		this.positional = positional
+		this.withheldNames.clear()
+
+		for (const name of this.unknownNames) this.withheldNames.add(name)
+		for (const entry of positional.values()) this.withheldNames.add(entry.name.toUpperCase())
+	}
+
+	// The defined names among `named` a formula reads against its own cell, by positionalKey: those holding a relative
+	// reference, those reading one of them, and any other of their names (one name's definitions are all spelled in
+	// place, or all given to the engine). The engine takes no relative reference in a name. A name holding a LAMBDA is
+	// called, never spelled.
+	private static positionalNames(named: readonly XlsxDefinedName[], lambdas: ReadonlySet<string>): Map<string, XlsxDefinedName> {
+		const positional = new Map<string, XlsxDefinedName>()
+		const reading = new Set<string>()
+
+		for (const entry of named) {
+			const upper = entry.name.toUpperCase()
+
+			if (!lambdas.has(upper) && holdsRelativeReference(entry.formula)) reading.add(upper)
+		}
+
+		if (reading.size === 0) return positional
+
+		const reads = named.map(entry => formulaInputs(entry.formula).names)
+
+		for (let added = true; added;) {
+			added = false
+
+			named.forEach((entry, index) => {
+				const upper = entry.name.toUpperCase()
+
+				if (!reading.has(upper) && !lambdas.has(upper) && reads[index]?.some(name => reading.has(name)) === true) {
+					reading.add(upper)
+					added = true
+				}
+			})
+		}
+
+		for (const entry of named) {
+			const upper = entry.name.toUpperCase()
+
+			if (reading.has(upper)) positional.set(positionalKey(entry.sheet, upper), entry)
+		}
+
+		return positional
+	}
+
+	// A formula at `row`, `col` of `model` with the positional names it reads spelled as what they read there
+	// (positionedNames); null when they read one another without end, or when it is written to no cell (`row` -1) and
+	// reads one.
+	private positioned(model: XlsxSheetModel, text: string | null, row: number, col: number): string | null {
+		if (text === null || this.positional.size === 0) return text
+
+		const own = this.entry(model.id)
+
+		if (own === undefined) return text
+
+		const read = positionedNames(text, own.name, Math.max(row, 0), Math.max(col, 0), (upper, sheet) => {
+			const id = sameSheet(sheet, own.name) ? own.id : this.workbook.sheets.find(entry => sameSheet(entry.name, sheet))?.id
+			const found =
+				(id === undefined ? undefined : this.positional.get(positionalKey(id, upper))) ??
+				this.positional.get(positionalKey(null, upper))
+
+			if (found === undefined) return undefined
+
+			return { formula: deadReferences(found.formula), scope: found.sheet === null ? null : (this.entry(found.sheet)?.name ?? null) }
+		})
+
+		return row < 0 && read !== text ? null : read
+	}
 
 	// `aliases` with every name defined once among `named` as one absolute cell spelled as that cell: the engine would
 	// read the name as a value (an empty cell as 0, which ISBLANK takes for a number). Ranges stay names (one range for
@@ -2931,10 +3050,10 @@ export class XlsxDocument {
 		if (this.engine === null) return
 
 		const held = new Set(this.engineSheets)
-		const spelled = XlsxDocument.spelledNames(
-			this.workbook.definedNames.filter(entry => entry.sheet === null || held.has(entry.sheet)),
-			this.builtAliases
-		)
+		const named = this.workbook.definedNames.filter(entry => entry.sheet === null || held.has(entry.sheet))
+		const spelled = XlsxDocument.spelledNames(named, this.builtAliases)
+
+		this.setPositional(XlsxDocument.positionalNames(named, this.lambdaNames))
 
 		for (const name of [...spelled.keys()]) {
 			if (this.builtCells.has(name)) continue
@@ -2948,6 +3067,17 @@ export class XlsxDocument {
 		this.nameAliases = spelled
 	}
 
+	// After rows or columns were inserted or deleted under a live engine (and undone): each formula reading a positional
+	// name is given again, the name spelled where the formula now is. The engine moved what it was given as fixed
+	// references, where the name reads from the formula's cell. What that recalculates is stored (logged).
+	positionalCellsMoved(log: CellLog | null, changes: SheetChangeSink): void {
+		if (this.engine === null || this.positional.size === 0) return
+
+		const names = new Set([...this.positional.values()].map(entry => entry.name.toUpperCase()))
+
+		for (const [sheet, cells] of this.cellsNaming(names)) this.recalculate(sheet, cells, log, changes)
+	}
+
 	// The defined names as the engine takes them: under an alias when it cannot take the name, left out when it
 	// cannot take what the name refers to (syntax it has no reading for, a function it lacks, a name it lacks in
 	// turn), those recorded in unknownNames.
@@ -2959,6 +3089,7 @@ export class XlsxDocument {
 		this.nameAliases = next.spelled
 		this.builtAliases = next.aliases
 		this.builtCells = next.cells
+		this.setPositional(next.positional)
 
 		return next.names.map(entry => entry.name)
 	}
@@ -2973,6 +3104,7 @@ export class XlsxDocument {
 		readonly aliases: ReadonlyMap<string, string>
 		readonly spelled: ReadonlyMap<string, string>
 		readonly cells: ReadonlySet<string>
+		readonly positional: ReadonlyMap<string, XlsxDefinedName>
 	} {
 		const named: { named: XlsxDefinedName; scope: number | undefined }[] = []
 
@@ -3007,13 +3139,21 @@ export class XlsxDocument {
 			named.filter(({ named: entry }) => LAMBDA_NAME.test(entry.formula)).map(({ named: entry }) => entry.name.toUpperCase())
 		)
 
-		const candidates = named.map(({ named: entry, scope }) => {
+		const positional = XlsxDocument.positionalNames(
+			named.map(entry => entry.named),
+			lambdas
+		)
+		const spelledInPlace = new Set([...positional.values()].map(entry => entry.name.toUpperCase()))
+
+		const candidates = named.flatMap(({ named: entry, scope }) => {
+			if (spelledInPlace.has(entry.name.toUpperCase())) return []
+
 			const name = {
 				name: aliases.get(entry.name.toUpperCase()) ?? entry.name,
 				expression: engineFormula(deadReferences(entry.formula), spelled, lambdas)
 			}
 
-			return { named: entry, name: scope === undefined ? name : { ...name, scope } }
+			return [{ named: entry, name: scope === undefined ? name : { ...name, scope } }]
 		})
 		const refused = FormulaEngine.refusedNames(
 			entries.map(entry => entry.name),
@@ -3034,7 +3174,7 @@ export class XlsxDocument {
 		for (let added = true; added;) {
 			added = false
 
-			for (const { named: entry } of candidates) {
+			for (const { named: entry } of named) {
 				const upper = entry.name.toUpperCase()
 
 				if (!unknown.has(upper) && engineLacks(entry.formula, name => unknown.has(name), lambdas, this.workbook.format === "ods")) {
@@ -3054,7 +3194,8 @@ export class XlsxDocument {
 			lambdas,
 			aliases,
 			spelled,
-			cells: new Set([...spelled].filter(([name, spelling]) => spelling !== aliases.get(name)).map(([name]) => name))
+			cells: new Set([...spelled].filter(([name, spelling]) => spelling !== aliases.get(name)).map(([name]) => name)),
+			positional
 		}
 	}
 
@@ -3616,7 +3757,7 @@ export class XlsxDocument {
 			this.workbook.calc.iterate
 				? { count: this.workbook.calc.iterateCount, delta: this.workbook.calc.iterateDelta, recalculateOnLoad: fullCalc }
 				: null,
-			this.unknownNames,
+			this.withheldNames,
 			true,
 			this.workbook.format === "ods"
 				? undefined
@@ -4120,6 +4261,7 @@ export class XlsxDocument {
 
 			this.nameAliases = spelled
 			this.builtCells = spelledCells
+			this.setPositional(next.positional)
 		}
 
 		const all = new Map<SheetId, { row: number; col: number }[]>()
@@ -5350,12 +5492,26 @@ export class XlsxDocument {
 
 	cellDetail(cell: SheetCell): Omit<SheetCellDetail, "details"> {
 		const view = this.cellView(cell.sheet, cell.row, cell.col)
+		const model = this.model(cell.sheet)
+		const array =
+			model === null || (view.flags & (CellFlag.FORMULA | CellFlag.FORMULA_HIDDEN)) !== 0
+				? null
+				: legacyArrayAt(model, cell.row, cell.col)
+		let input = view.input ?? view.text
+		let flags = view.flags
+
+		if (model !== null && array !== null) {
+			flags |= CellFlag.FORMULA
+
+			if (model.protection !== null && this.styles.formulaHidden(view.xf)) flags |= CellFlag.FORMULA_HIDDEN
+			else input = this.arrayInput(model, array)
+		}
 
 		return {
-			input: view.input ?? view.text,
+			input,
 			numFmt: this.styles.numFmtCode(view.xf),
 			style: view.style,
-			flags: view.flags,
+			flags,
 			locked: this.styles.locked(view.xf),
 			formulaHidden: this.styles.formulaHidden(view.xf),
 			fill: this.styles.fill(view.xf)
@@ -5535,6 +5691,11 @@ const DEAD_REFERENCE =
 	/(?:'(?:[^']|'')*'|[A-Z_\u00C0-\uFFFF][\w.\u00C0-\uFFFF]*)!#REF!(?![\w.(!$:])|"(?:[^"]|"")*"|'(?:[^']|'')*'|#REF!(?:\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?|\$?[A-Z]{1,3}:\$?[A-Z]{1,3}|\$?\d+:\$?\d+)(?![\w.(!$:])/gi
 const DEAD_ERROR = /#REF!/i
 
+// A defined name's key among XlsxDocument's positional names: its sheet (none for a workbook name) and upper-case name.
+function positionalKey(sheet: SheetId | null, upper: string): string {
+	return `${sheet === null ? "" : String(sheet)}\u0000${upper}`
+}
+
 // A defined name's formula with each reference to cells that are gone spelled as the bare #REF! the engine reads: what
 // reads the name is calculated (#REF!, or what IFERROR makes of it), not held at a result the edit made stale.
 function deadReferences(formula: string): string {
@@ -5617,6 +5778,21 @@ export function encodeXstring(text: string): string {
 	}
 
 	return from === 0 ? text : out + text.slice(from)
+}
+
+// A split window as the grid shows it: the top-left pane from the view's first cell, the bottom-right from the pane's.
+function layoutSplit(view: XlsxSheetView, split: NonNullable<XlsxSheetView["split"]>): SheetSplit {
+	const firstRow = Math.min(view.topRow, SHEET_MAX_ROWS - 1)
+	const firstCol = Math.min(view.leftCol, SHEET_MAX_COLS - 1)
+
+	return {
+		x: split.x,
+		y: split.y,
+		firstRow,
+		firstCol,
+		topRow: split.y > 0 ? Math.min(split.topLeftRow, SHEET_MAX_ROWS - 1) : firstRow,
+		leftCol: split.x > 0 ? Math.min(split.topLeftCol, SHEET_MAX_COLS - 1) : firstCol
+	}
 }
 
 // A frozen view as the grid shows it (ECMA-376 Part 1 §18.3.1.66, §18.3.1.87): the frozen block starts at the view's

@@ -43,8 +43,6 @@ import {
 import {
 	averageColor,
 	blockTop,
-	bodyFrame,
-	bodyWarp,
 	boundsThrough,
 	clamp,
 	finite,
@@ -59,7 +57,6 @@ import {
 	mod,
 	modify,
 	patternCoverage,
-	placeLines,
 	presetDashes,
 	PX_PER_PT,
 	recolorPixels,
@@ -68,7 +65,8 @@ import {
 	runPx,
 	stopCount,
 	type Matrix,
-	type RunBudget
+	type RunBudget,
+	warpedBody
 } from "./paintShared"
 import { averageShade, shadeRaster } from "./shade"
 import { layoutBlock } from "./textBlock"
@@ -273,9 +271,17 @@ function percent(value: number): (x: number, y: number) => boolean {
 const SMALL_CONFETTI = [0x80, 0x10, 0x02, 0x40, 0x04, 0x20, 0x01, 0x08]
 const LARGE_CONFETTI = [0xc1, 0x0c, 0x30, 0xc3, 0x18, 0x60, 0x86, 0x03]
 
-function confetti(rows: readonly number[], x: number, y: number): boolean {
+function bitmap(rows: readonly number[], x: number, y: number): boolean {
 	return (((rows[y] ?? 0) >> (7 - x)) & 1) === 1
 }
+
+// The 8x8 GDI+ hatch bitmaps the DrawingML presets of the same names reproduce: rows top first, bit 7 the left column.
+const WAVE = [0x00, 0x18, 0x25, 0xc0, 0x00, 0x18, 0x25, 0xc0]
+const WEAVE = [0x88, 0x54, 0x22, 0x45, 0x88, 0x14, 0x22, 0x51]
+const PLAID = [0xaa, 0x55, 0xaa, 0x55, 0xf0, 0xf0, 0xf0, 0xf0]
+const DIVOT = [0x00, 0x10, 0x08, 0x10, 0x00, 0x80, 0x01, 0x80]
+const SHINGLE = [0x03, 0x84, 0x48, 0x30, 0x0c, 0x02, 0x01, 0x01]
+const SPHERE = [0x77, 0x89, 0x8f, 0x8f, 0x77, 0x98, 0xf8, 0xf8]
 
 const PATTERN_RULES = new Map<string, (x: number, y: number) => boolean>([
 	["pct5", percent(5)],
@@ -324,14 +330,20 @@ const PATTERN_RULES = new Map<string, (x: number, y: number) => boolean>([
 	["dotDmnd", (x, y) => (x + y) % 2 === 0 && Math.abs(x - 3.5) + Math.abs(y - 3.5) === 3],
 	["zigZag", (x, y) => y % 4 === Math.abs((x % 4) - 2) || y % 4 === Math.abs((x % 4) - 2) + 1],
 	["trellis", (x, y) => (y % 2 === 0 ? x % 4 !== 3 : x % 4 === 1)],
-	["smConfetti", (x, y) => confetti(SMALL_CONFETTI, x, y)],
-	["lgConfetti", (x, y) => confetti(LARGE_CONFETTI, x, y)]
+	["smConfetti", (x, y) => bitmap(SMALL_CONFETTI, x, y)],
+	["lgConfetti", (x, y) => bitmap(LARGE_CONFETTI, x, y)],
+	["wave", (x, y) => bitmap(WAVE, x, y)],
+	["weave", (x, y) => bitmap(WEAVE, x, y)],
+	["plaid", (x, y) => bitmap(PLAID, x, y)],
+	["divot", (x, y) => bitmap(DIVOT, x, y)],
+	["shingle", (x, y) => bitmap(SHINGLE, x, y)],
+	["sphere", (x, y) => bitmap(SPHERE, x, y)]
 ])
 
 const patternMasks = new Map<string, Uint8Array>()
 
-// The 8x8 foreground mask of a preset pattern (1 = foreground, row-major), undefined for presets drawn as the blend of
-// their colours (sphere, weave, plaid…).
+// The 8x8 foreground mask of a preset pattern (1 = foreground, row-major), undefined for a name outside
+// ST_PresetPatternVal (drawn as the blend of its colours).
 export function patternMask(preset: string): Uint8Array | undefined {
 	const cached = patternMasks.get(preset)
 
@@ -1900,13 +1912,12 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 			return ctx.measureText(value).width
 		}
 		const box = this.box(f)
-		const frame = bodyFrame(body, text.paragraphs, box, this.runs, measure)
+		const warped = warpedBody(body, text.paragraphs, text.warp, box, this.runs, measure)
 
-		if (frame === null) return
+		if (warped === null) return
 
+		const { frame, lines, warp } = warped
 		const { rotation, cx, cy, scale } = frame
-		const lines = placeLines(frame, measure)
-		const warp = bodyWarp(text.warp, lines, box, body.vertical)
 		let placed = this.local
 
 		if (rotation !== 0) {
@@ -1919,6 +1930,15 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 
 		if (warp !== undefined) placed = multiply(placed, warp)
 		if (placed !== this.local) this.place(placed)
+
+		// A warped body is fitted to its shape; vertOverflow and horzOverflow clip the unwarped text rectangle.
+		if (frame.clip !== undefined && warp === undefined) {
+			const [left, top, right, bottom] = frame.clip
+
+			ctx.beginPath()
+			ctx.rect(left, top, right - left, bottom - top)
+			ctx.clip()
+		}
 
 		ctx.textAlign = "left"
 

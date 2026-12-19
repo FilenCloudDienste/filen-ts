@@ -94,6 +94,7 @@ const BUILT_METHODS: ReadonlySet<PresentationMethod> = new Set([
 	"clipParts",
 	"clipSlides",
 	"outline",
+	"accessibility",
 	"embeddedObjects",
 	"embeddedFile"
 ])
@@ -264,8 +265,8 @@ describe("presentation dispatch seams", () => {
 		}
 	})
 
-	it("registers the pdf, raster and convert jobs; the exports refuse as notImplemented without a jobs realm", async () => {
-		expect(Object.keys(PRESENTATION_JOBS).sort()).toEqual(["convert", "pdf", "raster"])
+	it("registers the pdf, raster, convert, video and handouts jobs; the exports refuse as notImplemented without a jobs realm", async () => {
+		expect(Object.keys(PRESENTATION_JOBS).sort()).toEqual(["convert", "handouts", "pdf", "raster", "video"])
 
 		const job: JobContext = {
 			session: {
@@ -287,6 +288,16 @@ describe("presentation dispatch seams", () => {
 			kind: "refused",
 			reason: "notImplemented",
 			detail: "raster job: no canvas"
+		})
+		expect(await runPresentationJob("video", { format: "gif", heightPx: 720, defaultSlideMs: 5000 }, job)).toEqual({
+			kind: "refused",
+			reason: "notImplemented",
+			detail: "video job: no canvas"
+		})
+		expect(await runPresentationJob("handouts", { includeHidden: false }, job)).toEqual({
+			kind: "refused",
+			reason: "notImplemented",
+			detail: "handouts job: no canvas"
 		})
 	})
 

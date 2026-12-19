@@ -8,6 +8,7 @@ import { creationId, nextSlideId } from "../../presentation/ids"
 import {
 	PresentationError,
 	refused,
+	slideViewAids,
 	type Deck,
 	type Paragraph,
 	type Refused,
@@ -46,7 +47,7 @@ import {
 import { slideRoot } from "./emit/slide"
 import { placeTransition } from "./emit/transition"
 import { builtinTableStyleIds, builtinTableStylesPart } from "./emit/table"
-import { showPrMarkup, spliceShowPr } from "./emit/presentation"
+import { showPrMarkup, spliceShowPr, spliceViewPr, viewPrPart } from "./emit/presentation"
 import { spliceDesign } from "./emit/design"
 import { spliceNotes } from "./emit/notes"
 import { spliceComments } from "./emit/comment"
@@ -317,8 +318,9 @@ function setXfrmAttributes(editor: XmlEditor, r: PartReader, element: number, xf
 	return true
 }
 
-// The branches' copies of a shape inside an mc:AlternateContent (same cNvPr id, same element), so a move updates
-// every branch.
+// The branches' copies of a shape inside an mc:AlternateContent (same cNvPr id, same element; or, directly under a
+// branch, any element: a Zoom's or chartex's graphic frame whose Fallback is a picture, group or shape), so a move
+// updates every branch.
 function branchCopies(r: PartReader, unit: number, element: number): number[] {
 	const document = r.document
 	const local = r.local(element)
@@ -329,14 +331,61 @@ function branchCopies(r: PartReader, unit: number, element: number): number[] {
 
 		return undefined
 	}
+	const branchChild = (node: number): boolean => {
+		const parent = document.parent(node)
+
+		return r.is(parent, G.MC, "Choice") || r.is(parent, G.MC, "Fallback")
+	}
 	const id = idOf(element)
+	const top = branchChild(element)
 	const out: number[] = []
 
 	for (let node = unit + 1; node < document.count && document.start(node) < document.end(unit); node++) {
-		if (r.group(node) === r.group(element) && r.local(node) === local && idOf(node) === id) out.push(node)
+		if (r.group(node) !== r.group(element) || (r.local(node) !== local && !(top && branchChild(node)))) continue
+		if (idOf(node) === id) out.push(node)
 	}
 
 	return out
+}
+
+// The picture boxes of a Zoom's graphic frame (p166:zmPr/p166:spPr/a:xfrm, MS-PPTX CT_ZoomObjectProperties) carried
+// from the frame's old box to its new one. They are in the frame's own space (from its origin), so a move keeps them
+// and a resize scales them; a box's position alone cannot tell the two spaces apart.
+function zoomPictureXfrms(r: PartReader, frame: number, from: Xfrm, to: Xfrm, out: Overlay): void {
+	if (!r.is(frame, G.P, "graphicFrame")) return
+
+	const document = r.document
+	const sx = from.cx > 0 ? to.cx / from.cx : 1
+	const sy = from.cy > 0 ? to.cy / from.cy : 1
+
+	for (let at = frame + 1; at < document.count && document.start(at) < document.end(frame); at++) {
+		if (!r.is(at, G.A, "xfrm")) continue
+
+		const spPr = document.parent(at)
+
+		if (r.local(spPr) !== "spPr" || r.local(document.parent(spPr)) !== "zmPr") continue
+
+		const off = r.child(at, G.A, "off")
+		const ext = r.child(at, G.A, "ext")
+		const x = r.emu(off, "x")
+		const y = r.emu(off, "y")
+		const cx = r.emu(ext, "cx")
+		const cy = r.emu(ext, "cy")
+
+		if (x === undefined || y === undefined || cx === undefined || cy === undefined) continue
+
+		const box: Xfrm = {
+			x: Math.round(x * sx),
+			y: Math.round(y * sy),
+			cx: Math.round(cx * sx),
+			cy: Math.round(cy * sy),
+			rot: r.int(at, "rot") ?? 0,
+			flipH: r.bool(at, "flipH") ?? false,
+			flipV: r.bool(at, "flipV") ?? false
+		}
+
+		out.set(at, xfrmXml("a:xfrm", box, false))
+	}
 }
 
 // Builds the reader's view of a part again from its source (a fresh tally, nothing counted against the deck).
@@ -1688,8 +1737,14 @@ class Splice {
 			for (const copy of branchCopies(r, unit, shape.src.node)) {
 				const node = xfrmNode(r, copy)
 
-				if (moved && shape.xfrm !== undefined && node >= 0)
-					out.set(node, xfrmXml(xfrmTag(r, copy), shape.xfrm, shape.kind === "grpSp"))
+				const group = r.local(copy) === "grpSp"
+
+				// A group's copy needs the group's child space, which only a group's own xfrm holds.
+				if (moved && shape.xfrm !== undefined && node >= 0 && (!group || shape.kind === "grpSp")) {
+					out.set(node, xfrmXml(xfrmTag(r, copy), shape.xfrm, group))
+
+					if (before.xfrm !== undefined) zoomPictureXfrms(r, copy, before.xfrm, shape.xfrm, out)
+				}
 				if (values === undefined) continue
 
 				for (let at = copy + 1; at < document.count && document.start(at) < document.end(copy); at++) {
@@ -1957,7 +2012,43 @@ class Splice {
 		if (touched.has("sections") || listChanged || removed) this.sections(document, editor, ids)
 		if (touched.has("customShows") || removed) this.customShows(document, editor, rIds, q, rel)
 
-		return touched.has("show") ? this.showProperties() : undefined
+		if (touched.has("show")) {
+			const shown = await this.showProperties()
+
+			if (shown !== undefined) return shown
+		}
+
+		return touched.has("viewAids") ? this.viewProperties() : undefined
+	}
+
+	// viewProps.xml's grid and guides as the deck's; the part, its relationship and its content type made when the
+	// package has none and the aids are not what a package without one means.
+	private async viewProperties(): Promise<Refused | undefined> {
+		const writer = this.writer
+		const main = this.mainPart
+		const relationships = await writer.loadRelationships(main)
+		const aids = slideViewAids(this.deck)
+		const existing = relationships
+			.all()
+			.find(
+				relationship =>
+					!relationship.external && relationshipKind(relationship.type) === "viewProps" && writer.exists(relationship.target)
+			)
+
+		if (existing !== undefined) return spliceViewPr(await writer.loadDocument(existing.target), writer.editor(existing.target), aids)
+
+		const markup = viewPrPart(aids, XML_DECLARATION)
+
+		if (markup === undefined) return undefined
+
+		const name = writer.claim("ppt/viewProps.xml")
+			? "ppt/viewProps.xml"
+			: writer.allocate(undefined, PART_CONTENT_TYPES.viewProps, "ppt/viewProps.xml")
+
+		writer.add(name, PART_CONTENT_TYPES.viewProps, encodeUtf8(markup))
+		writer.relate(main, name, `${RELATIONSHIPS}viewProps`)
+
+		return undefined
 	}
 
 	// A deck without a tableStyles part (§19.3.3.1) gets one holding every built-in style in `ids`, related from

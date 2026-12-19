@@ -9,13 +9,20 @@ import type {
 	TimingTree,
 	Transition
 } from "../../../core/anim/model"
-import { attributeEntry } from "../../../core/anim/attributes"
+import { attributeEntry, narrationShapes } from "../../../core/anim/attributes"
 import { compileSource, holdsAdvance, instantiate } from "../../../core/anim/timegraph"
 import { randomTransitionKind } from "../../../core/anim/transitions"
 import type { DocxLinkTarget } from "../../../core/docx/layout/pageData"
 import { EMU_PER_PX } from "../../../core/drawingml/index"
 import { DEFAULT_PRESENTATION_BUDGETS } from "../../../core/presentation/budget"
-import { PresentationError, type Action, type CustomShow, type SlideRef } from "../../../core/presentation/model"
+import {
+	PresentationError,
+	type Action,
+	type CustomShow,
+	type Section,
+	type SlideRef,
+	type SlideZoom
+} from "../../../core/presentation/model"
 import type { PresentationNotice, PresentationSessionApi, ShowLayer, SlideLayer, SlideRender } from "../../../dom/presentation/protocol"
 import {
 	presentationActions,
@@ -53,6 +60,8 @@ import { webglTransitions } from "./webgl/index"
 export interface PlayerProps {
 	readonly slides: readonly ShowSlide[]
 	readonly customShows: readonly CustomShow[]
+	// The deck's sections, which a section or summary Zoom plays; absent: those play their jump's slide alone.
+	readonly sections?: readonly Section[]
 	readonly renders: ReadonlyMap<SlideRef, SlideRender>
 	// EMU.
 	readonly size: { readonly cx: number; readonly cy: number }
@@ -137,6 +146,20 @@ export interface ShowTransitionRenderer {
 }
 
 const TRANSITION_RENDERERS: readonly ShowTransitionRenderer[] = [transitions3d, webglTransitions]
+
+// A section by its p14:section id, compared as a GUID (braces and case aside).
+function sectionById(sections: readonly Section[], id: string): Section | undefined {
+	const key = guidKey(id)
+
+	return sections.find(section => guidKey(section.id) === key)
+}
+
+function guidKey(id: string): string {
+	return id
+		.trim()
+		.replace(/^\{|\}$/gu, "")
+		.toUpperCase()
+}
 
 function rendererOf(transition: Transition | undefined): ShowTransitionRenderer | undefined {
 	if (transition === undefined) return undefined
@@ -350,27 +373,6 @@ function mediaSpans(timing: TimingTree | undefined): ReadonlyMap<number, number>
 }
 
 const NO_SHAPES: ReadonlySet<number> = new Set()
-
-// The shapes a slide's timing plays as recorded narration (p:audio isNarration, ECMA-376 §19.5.1).
-function narrationShapes(timing: TimingTree | undefined): ReadonlySet<number> {
-	if (timing === undefined) return NO_SHAPES
-
-	const shapes = new Set<number>()
-	const stack: TimeNode[] = [timing.root]
-
-	for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
-		if (node.kind === "behavior") {
-			const behavior = node.behavior
-
-			if (behavior.type === "audio" && behavior.isNarration === true && behavior.target.kind === "shape")
-				shapes.add(behavior.target.shape)
-		}
-
-		stack.push(...node.ctn.children, ...(node.ctn.subTnLst ?? []))
-	}
-
-	return shapes.size === 0 ? NO_SHAPES : shapes
-}
 
 type Listeners = {
 	[T in ShowEventType]?: Set<(event: Extract<ShowEvent, { type: T }>) => void>
@@ -843,6 +845,8 @@ export class ShowPlayer implements ShowController {
 
 				return
 			case "slide": {
+				if (target.zoom !== undefined && this.zoom(target.slide, target.zoom)) return
+
 				const index = this.props.slides.findIndex(slide => slide.ref === target.slide)
 
 				if (index >= 0) this.goto(index)
@@ -852,6 +856,31 @@ export class ShowPlayer implements ShowController {
 			case "customShow":
 				if (this.nav.enterCustom(target.id, target.returnAfter)) void this.show(this.nav.position, { transition: true })
 		}
+	}
+
+	// A Zoom's jump: its section's slides (hidden ones skipped) or its slide, then back to the zoom's slide when it
+	// returns; one that does not return goes on from the first of them. False when none is in the deck.
+	private zoom(slide: SlideRef, zoom: SlideZoom): boolean {
+		const section = zoom.section === undefined ? undefined : sectionById(this.props.sections ?? [], zoom.section)
+		const hidden = new Set(this.props.slides.flatMap(each => (each.hidden ? [each.ref] : [])))
+		const slides = section === undefined ? [slide] : section.slides.filter(ref => !hidden.has(ref))
+
+		if (zoom.returnAfter) {
+			if (!this.nav.enterZoom(slides)) return false
+
+			void this.show(this.nav.position, { transition: true })
+
+			return true
+		}
+
+		const first = slides[0]
+		const index = first === undefined ? -1 : this.props.slides.findIndex(each => each.ref === first)
+
+		if (index < 0) return false
+
+		this.goto(index)
+
+		return true
 	}
 
 	private setScreen(screen: ShowScreen): void {

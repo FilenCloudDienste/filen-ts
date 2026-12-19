@@ -722,12 +722,14 @@ export function DocxReviewLayer({
 	const [taken, setTaken] = useState<DocxObjectPress | null>(null)
 
 	if (press !== null && aside && taken !== press) {
-		const id = press.hit.part ?? threadAt(view.comments, press.hit.story, press.hit.pos)
+		const id = press.hit.part ?? threadAt(view.comments, press.hit.story, press.hit.pos, view.filter())
+		// Threads the markup hides activate none.
+		const thread = id === undefined ? undefined : view.comments.threadOf(id) === undefined ? id : view.shownThread(id)
 
 		setTaken(press)
 
-		if (id !== undefined) {
-			setPicked({ key: `c:${view.comments.threadOf(id) ?? id}`, caret: caretThread })
+		if (thread !== undefined) {
+			setPicked({ key: `c:${thread}`, caret: caretThread })
 		}
 	}
 

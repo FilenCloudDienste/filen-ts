@@ -98,7 +98,16 @@ function SavedCopyDialog({ session }: { session: PresentationSessionApi | undefi
 	)
 }
 
-export function LegacyPresentationBar({ format, saveCopy }: { format: Format | undefined; saveCopy?: LegacySaveCopy | undefined }) {
+// `copyExtension`: the extension the Save as .pptx copy is saved under when it is not .pptx (OpenInfo.pptxCopyExtension).
+export function LegacyPresentationBar({
+	format,
+	copyExtension,
+	saveCopy
+}: {
+	format: Format | undefined
+	copyExtension?: "pptm" | undefined
+	saveCopy?: LegacySaveCopy | undefined
+}) {
 	const { t } = useTranslation(["preview", "common"])
 	const [asked, setAsked] = useState<PresentationTarget | null>(null)
 	const [saving, setSaving] = useState(false)
@@ -113,6 +122,7 @@ export function LegacyPresentationBar({ format, saveCopy }: { format: Format | u
 		setAsked(target)
 	}
 	const pptx = shown === "pptx"
+	const pptm = copyExtension === "pptm"
 
 	return (
 		<div
@@ -141,7 +151,7 @@ export function LegacyPresentationBar({ format, saveCopy }: { format: Format | u
 								ask("pptx")
 							}}
 						>
-							{t("previewPptxSaveAsPptx")}
+							{t(pptm ? "previewPptxSaveAsPptm" : "previewPptxSaveAsPptx")}
 						</Button>
 						{/* An OpenDocument copy could not keep the deck's password. */}
 						{saveCopy.encrypted ? null : (
@@ -160,7 +170,9 @@ export function LegacyPresentationBar({ format, saveCopy }: { format: Format | u
 					<ConfirmDialog
 						open={asked !== null}
 						pending={saving}
-						title={t(pptx ? "previewPptxSaveAsPptxTitle" : "previewPptxConvertSaveAsOdpTitle")}
+						title={t(
+							pptx ? (pptm ? "previewPptxSaveAsPptmTitle" : "previewPptxSaveAsPptxTitle") : "previewPptxConvertSaveAsOdpTitle"
+						)}
 						body={
 							pptx
 								? [
@@ -169,7 +181,7 @@ export function LegacyPresentationBar({ format, saveCopy }: { format: Format | u
 									].join(" ")
 								: t("previewPptxConvertSaveAsOdpBody")
 						}
-						confirmLabel={t(pptx ? "previewPptxSaveAsPptx" : "previewPptxConvertSaveAsOdp")}
+						confirmLabel={t(pptx ? (pptm ? "previewPptxSaveAsPptm" : "previewPptxSaveAsPptx") : "previewPptxConvertSaveAsOdp")}
 						cancelLabel={t("common:cancel")}
 						onOpenChange={open => {
 							if (!open) setAsked(null)

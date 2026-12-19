@@ -55,7 +55,16 @@ import {
 import { bodySections, keepShown, resolveSectionChanges, sectionStates } from "../stories/sections"
 import { fieldUpdateOf, resolvedFieldUpdate } from "../fields/evaluate"
 import { SOURCE, equationChanges, equationFault, partHasTrackedEquations, resolvedEquation } from "../math/edit"
-import { paragraphChange, propertyMarks, setParagraphChange, withParagraphChange, type ParagraphAttrs, type ParagraphChange } from "./track"
+import {
+	MARK_FLAGS,
+	markable,
+	paragraphChange,
+	propertyMarks,
+	setParagraphChange,
+	withParagraphChange,
+	type ParagraphAttrs,
+	type ParagraphChange
+} from "./track"
 
 // Accepting and rejecting tracked changes, as one internal transaction of the story (one undo step): an
 // accepted insertion or rejected deletion keeps its content and loses the mark, an accepted deletion or
@@ -74,7 +83,19 @@ const marks = docxSchema.marks
 
 // What to resolve: every change of the story, those overlapping a range (an empty range: the change at that
 // position), or those with an id (as the review index has it).
-export type ReviewScope = { readonly all: true } | { readonly from: number; readonly to: number } | { readonly id: string }
+// `ids`: the changes with those ids (Accept All Changes Shown: what the markup shows), in one transaction.
+export type ReviewScope =
+	| { readonly all: true }
+	| { readonly from: number; readonly to: number }
+	| { readonly id: string }
+	| { readonly ids: ReadonlySet<string> }
+
+// Which changes a walk resolves: every one (undefined), the one with an id, or those with the ids of a set.
+type ChangeIds = string | ReadonlySet<string> | undefined
+
+function chosen(ids: ChangeIds, id: string): boolean {
+	return ids === undefined || (typeof ids === "string" ? ids === id : ids.has(id))
+}
 
 export interface ReviewOutcome {
 	readonly tr: Transaction | null
@@ -122,7 +143,7 @@ interface Plan {
 // The ranges a scope covers and the test a change must pass.
 interface Target {
 	readonly ranges: readonly [number, number][]
-	readonly id: string | undefined
+	readonly id: ChangeIds
 }
 
 function targetOf(state: EditorState, index: ReviewIndex, scope: ReviewScope): Target | undefined {
@@ -141,6 +162,28 @@ function targetOf(state: EditorState, index: ReviewIndex, scope: ReviewScope): T
 	}
 
 	if ("id" in scope) return byId(scope.id)
+
+	if ("ids" in scope) {
+		const ranges: [number, number][] = []
+
+		for (const id of scope.ids) for (const [from, to] of index.changeRanges(id)) ranges.push([Math.min(from, size), Math.min(to, size)])
+
+		if (ranges.length === 0) return undefined
+
+		ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1])
+
+		// Overlapping ranges (changes inside others) as one.
+		const merged: [number, number][] = []
+
+		for (const range of ranges) {
+			const last = merged[merged.length - 1]
+
+			if (last !== undefined && range[0] < last[1]) last[1] = Math.max(last[1], range[1])
+			else merged.push([range[0], range[1]])
+		}
+
+		return { ranges: bridged(state.doc, merged), id: scope.ids }
+	}
 	if (scope.to > scope.from) return { ranges: [[scope.from, scope.to]], id: undefined }
 
 	// The change at a position: the whole change (every piece with its id, in any paragraph).
@@ -254,8 +297,19 @@ export function resolveChanges(session: DocxEditorSession, index: ReviewIndex, s
 
 	for (const [from, to] of target.ranges) collect(session, state.doc, from, to, target.id, false, accept, plan, seen)
 
+	// The paragraph marks a move of whole paragraphs recorded with its two sides' ids (outside the range markers,
+	// which sit inside the paragraphs) go with it.
+	const size = state.doc.content.size
+
+	for (const id of editorMoveIds(state.doc, moves)) {
+		if (target.id !== undefined && chosen(target.id, id)) continue
+
+		for (const [from, to] of index.changeRanges(id))
+			collect(session, state.doc, Math.min(from, size), Math.min(to, size), id, false, accept, plan, seen)
+	}
+
 	// The other side of each move the scope touches goes with it, and the range markers of both.
-	for (const [from, to] of moves) collect(session, state.doc, from, to, undefined, true, accept, plan, seen)
+	for (const [from, to] of moves) collect(session, state.doc, from, throughMark(state.doc, to), undefined, true, accept, plan, seen)
 
 	// The story's final section properties (w:sectPrChange): the body's are section edits (below).
 	if ("all" in scope && !body && sourcePropertyChanges(session.story.part).others.has(state.doc.attrs["sectPr"] as number))
@@ -274,7 +328,7 @@ export function resolveChanges(session: DocxEditorSession, index: ReviewIndex, s
 	if (body) {
 		const sections = tr ?? state.tr
 		const range =
-			"all" in scope || "id" in scope || target.id !== undefined
+			"all" in scope || "id" in scope || "ids" in scope || target.id !== undefined
 				? undefined
 				: { from: sections.mapping.map(scope.from, -1), to: sections.mapping.map(scope.to, 1) }
 
@@ -283,7 +337,15 @@ export function resolveChanges(session: DocxEditorSession, index: ReviewIndex, s
 			session.context,
 			session.story.part,
 			accept,
-			"all" in scope ? undefined : "id" in scope ? { id: scope.id } : target.id !== undefined ? { id: target.id } : range
+			"all" in scope
+				? undefined
+				: "id" in scope
+					? { id: scope.id }
+					: "ids" in scope
+						? { ids: scope.ids }
+						: typeof target.id === "string"
+							? { id: target.id }
+							: range
 		)
 
 		const removed = new Set<number>()
@@ -318,10 +380,10 @@ function sectionEndsOf(doc: Node, part: StoryPart): Map<number, number> {
 }
 
 // Whether a mark is one the scope resolves: any, the one with `id`, or (`moves`) a move's.
-function matches(mark: Mark, id: string | undefined, moves = false): boolean {
+function matches(mark: Mark, id: ChangeIds, moves = false): boolean {
 	if (moves) return mark.type === marks.move_from || mark.type === marks.move_to
 
-	return id === undefined || revisionMarkId(mark) === id
+	return id === undefined || chosen(id, revisionMarkId(mark))
 }
 
 function collect(
@@ -329,7 +391,7 @@ function collect(
 	doc: Node,
 	from: number,
 	to: number,
-	id: string | undefined,
+	id: ChangeIds,
 	moves: boolean,
 	accept: boolean,
 	plan: Plan,
@@ -395,7 +457,7 @@ function collect(
 		// section breaks are section edits, resolved after the walk).
 		else if (
 			!moves &&
-			(id === undefined || id === `#${String(node.attrs["src"])}`) &&
+			chosen(id, `#${String(node.attrs["src"])}`) &&
 			others.has(node.attrs["src"] as number) &&
 			!(session.story.story.kind === "body" && node.type === nodes.paragraph && (node.attrs["sectPr"] as number) !== NO_SOURCE)
 		)
@@ -406,9 +468,8 @@ function collect(
 				if (moves) {
 					// Rows and cells are no part of a move.
 				} else if (node.type === nodes.table_row) {
-					if (id === undefined || id === tableChangeId(node))
-						collectRow(node, stack[stack.length - 2]?.pos ?? -1, index, accept, plan)
-				} else if (id === undefined || id === tableChangeId(node)) {
+					if (chosen(id, tableChangeId(node))) collectRow(node, stack[stack.length - 2]?.pos ?? -1, index, accept, plan)
+				} else if (chosen(id, tableChangeId(node))) {
 					const row = stack[stack.length - 2]
 
 					collectCell(node, stack[stack.length - 3]?.pos ?? -1, row?.index ?? -1, index, accept, plan)
@@ -424,8 +485,8 @@ function collect(
 
 			const next = parent !== null && after < parent.childCount ? parent.child(after) : null
 
-			if (!moves || ((node.attrs["revision"] as number) & (RevisionFlag.MovedFrom | RevisionFlag.MovedTo)) !== 0)
-				collectParagraph(session, node, pos, next, moves ? undefined : id, accept, plan)
+			if (!moves || moved(node) || (parent !== null && finalOfMove(parent, index)))
+				collectParagraph(session, node, pos, next, parent?.type === nodes.doc, moves ? undefined : id, accept, plan)
 		}
 
 		return true
@@ -434,12 +495,31 @@ function collect(
 	flush()
 }
 
+function moved(node: Node): boolean {
+	return ((node.attrs["revision"] as number) & (RevisionFlag.MovedFrom | RevisionFlag.MovedTo)) !== 0
+}
+
+// A container's final paragraph, its mark plain after a moved one: its mark cannot move, so a move ending the
+// container records the mark before it, and the final paragraph's property change is part of the move.
+function finalOfMove(parent: Node, index: number): boolean {
+	const node = parent.child(index)
+	const previous = index > 0 ? parent.child(index - 1) : undefined
+
+	return (
+		index === parent.childCount - 1 &&
+		node.type === nodes.paragraph &&
+		((node.attrs["revision"] as number) & MARK_FLAGS) === 0 &&
+		previous?.type === nodes.paragraph &&
+		moved(previous)
+	)
+}
+
 function collectInline(
 	context: DocxEditContext,
 	part: StoryPart,
 	node: Node,
 	pos: number,
-	id: string | undefined,
+	id: ChangeIds,
 	moves: boolean,
 	accept: boolean,
 	plan: Plan
@@ -477,7 +557,7 @@ function collectInline(
 		if (resolved !== undefined && resolved !== null && resolved !== SOURCE && equationFault(resolved, part) !== undefined) {
 			plan.skipped.add(`math:${String(pos)}`)
 		} else {
-			for (const change of equationChanges(node, part)) if (id === undefined || change.id === id) plan.resolved.add(change.id)
+			for (const change of equationChanges(node, part)) if (chosen(id, change.id)) plan.resolved.add(change.id)
 
 			if (resolved === null) remove = true
 			else if (resolved !== undefined) plan.attrs.push({ pos, name: "omml", value: resolved === SOURCE ? null : resolved })
@@ -486,7 +566,7 @@ function collectInline(
 
 	const update = node.type === nodes.field && !moves ? fieldUpdateOf(node) : null
 
-	if (update !== null && (id === undefined || id === update.id)) {
+	if (update !== null && chosen(id, update.id)) {
 		plan.resolved.add(update.id)
 
 		for (const [name, value] of Object.entries(resolvedFieldUpdate(node, accept))) plan.attrs.push({ pos, name, value })
@@ -572,7 +652,8 @@ function collectParagraph(
 	node: Node,
 	pos: number,
 	next: Node | null,
-	id: string | undefined,
+	inBody: boolean,
+	id: ChangeIds,
 	accept: boolean,
 	plan: Plan
 ): void {
@@ -582,7 +663,7 @@ function collectParagraph(
 	const recorded = paragraphChange(node)
 	// By id, only the changes with that id: a recorded one by its own, the source's by its paragraph.
 	const named = (stamp: { readonly id?: number } | undefined): boolean =>
-		id === undefined || (stamp?.id !== undefined ? String(stamp.id) === id : src !== NO_SOURCE && id === own)
+		id === undefined || (stamp?.id !== undefined ? chosen(id, String(stamp.id)) : src !== NO_SOURCE && chosen(id, own))
 	const insert = (revision & RevisionFlag.Inserted) !== 0 && named(recorded?.inserted)
 	const remove = (revision & RevisionFlag.Deleted) !== 0 && named(recorded?.deleted)
 	const move = (revision & (RevisionFlag.MovedFrom | RevisionFlag.MovedTo)) !== 0 && named(undefined)
@@ -654,13 +735,15 @@ function collectParagraph(
 		} else plan.attrs.push({ pos, name: "sectPr", value: NO_SOURCE })
 	} else if (join) {
 		// A mark holding a section break (in a table cell) stays as it was; one with no paragraph after it goes
-		// with its paragraph when that is left empty (see joinWithNext).
+		// with its paragraph when that is left empty (see joinWithNext), but only last in the body (a table cell
+		// ends in a paragraph).
 		const blocked =
 			(node.attrs["sectPr"] as number) !== NO_SOURCE ||
-			next === null ||
-			(next.type === nodes.paragraph
-				? (next.attrs["sectPr"] as number) !== NO_SOURCE
-				: !("before" in next.attrs) || !emptied(node, id, accept))
+			(next === null
+				? !inBody || (node.attrs["before"] as MarkerList).length > 0 || !emptied(node, id, accept)
+				: next.type === nodes.paragraph
+					? (next.attrs["sectPr"] as number) !== NO_SOURCE
+					: !("before" in next.attrs) || !emptied(node, id, accept))
 
 		if (blocked) {
 			plan.skipped.add(key)
@@ -675,7 +758,7 @@ function collectParagraph(
 		} else {
 			plan.joins.push(pos)
 
-			if (next.type === nodes.paragraph) appendAll(plan.joined, next.attrs["before"] as MarkerList)
+			if (next?.type === nodes.paragraph) appendAll(plan.joined, next.attrs["before"] as MarkerList)
 		}
 	}
 
@@ -765,7 +848,7 @@ function betweenNodes(dropped: ReadonlySet<string>, list: MarkerList): Node[] {
 
 // Whether resolving takes `node`, a table, out whole: every row an insertion it rejects (or a deletion it
 // accepts) of the scope.
-function goesWhole(node: Node, id: string | undefined, accept: boolean): boolean {
+function goesWhole(node: Node, id: ChangeIds, accept: boolean): boolean {
 	if (node.type !== nodes.table || node.childCount === 0) return false
 
 	const flag = accept ? RevisionFlag.Deleted : RevisionFlag.Inserted
@@ -773,7 +856,7 @@ function goesWhole(node: Node, id: string | undefined, accept: boolean): boolean
 	for (let k = 0; k < node.childCount; k++) {
 		const row = node.child(k)
 
-		if (((row.attrs["revision"] as number) & flag) === 0 || (id !== undefined && id !== tableChangeId(row))) return false
+		if (((row.attrs["revision"] as number) & flag) === 0 || !chosen(id, tableChangeId(row))) return false
 	}
 
 	return true
@@ -802,7 +885,7 @@ function collectTableChange(
 	pos: number,
 	index: number,
 	stack: readonly { pos: number; index: number }[],
-	id: string | undefined,
+	id: ChangeIds,
 	plan: Plan
 ): void {
 	const isTable = node.type === nodes.table
@@ -814,7 +897,7 @@ function collectTableChange(
 	const src = node.attrs["src"] as number
 	const own = `#${String(src)}`
 	const add = (what: TableChangeItem["what"], changeId: string): void => {
-		if (table < 0 || (id !== undefined && id !== changeId)) return
+		if (table < 0 || !chosen(id, changeId)) return
 
 		const key = `t:${String(table)}:${String(row)}:${String(cell)}:${what}`
 
@@ -902,7 +985,7 @@ function collectCell(node: Node, table: number, row: number, index: number, acce
 
 // Whether resolving leaves the paragraph without content: every child goes (an accepted deletion, a rejected
 // insertion), none outlives deletion.
-function emptied(node: Node, id: string | undefined, accept: boolean): boolean {
+function emptied(node: Node, id: ChangeIds, accept: boolean): boolean {
 	let empty = true
 
 	node.forEach(child => {
@@ -1200,6 +1283,157 @@ function movePairs(session: DocxEditorSession, doc: Node, ranges: readonly (read
 	}
 
 	return out
+}
+
+// A move range's end, taken past the paragraph mark when only range markers follow it in its paragraph: the
+// paragraph's moved mark (w:moveFrom, w:moveTo) is part of the move.
+function throughMark(doc: Node, to: number): number {
+	const $to = doc.resolve(to)
+	const parent = $to.parent
+
+	if (!parent.inlineContent || $to.depth === 0) return to
+
+	for (let index = $to.index(); index < parent.childCount; index++) if (parent.child(index).type !== nodes.marker) return to
+
+	return $to.after()
+}
+
+// The ids of the move marks the editor recorded (no source) inside `ranges`.
+function editorMoveIds(doc: Node, ranges: readonly (readonly [number, number])[]): Set<string> {
+	const ids = new Set<string>()
+
+	for (const [from, to] of ranges)
+		doc.nodesBetween(from, to, node => {
+			if (!node.isInline) return true
+
+			for (const mark of node.marks)
+				if ((mark.type === marks.move_from || mark.type === marks.move_to) && mark.attrs["src"] === NO_SOURCE)
+					ids.add(revisionMarkId(mark))
+
+			return false
+		})
+
+	return ids
+}
+
+const REVISION_MARKS: ReadonlySet<MarkType> = new Set([...INSERTED, ...DELETED, marks.format_change])
+
+// The one mark of `type` by `author` all the text of `count` paragraphs of `container` from `first` has, with no
+// other change recorded on it; undefined when there is none.
+function movedText(container: Node, first: number, count: number, type: MarkType, author: string): Mark | undefined {
+	let found: Mark | undefined
+	let ok = true
+
+	for (let k = first; k < first + count && ok; k++) {
+		const block = container.child(k)
+
+		if (block.type !== nodes.paragraph) return undefined
+
+		block.forEach(child => {
+			if (!ok) return
+
+			for (const mark of child.marks) {
+				if (!REVISION_MARKS.has(mark.type)) continue
+				if (mark.type !== type || mark.attrs["author"] !== author) ok = false
+				else if (found === undefined) found = mark
+				else if (revisionMarkId(mark) !== revisionMarkId(found)) ok = false
+			}
+
+			if (markable(child) && type.isInSet(child.marks) === undefined) ok = false
+		})
+	}
+
+	return ok ? found : undefined
+}
+
+// When the whole blocks [from, to) of one container are all of the copy a move of `author`'s made, nothing else
+// recorded on their text, and its source is as many blocks of one container with the same text: the move's id
+// (as the review index has it) and its source's blocks. Moving that copy again changes the move.
+export function ownMovedCopy(
+	session: DocxEditorSession,
+	doc: Node,
+	from: number,
+	to: number,
+	author: string
+): { readonly id: string; readonly source: readonly [number, number] } | undefined {
+	const $from = doc.resolve(from)
+	const $to = doc.resolve(to)
+
+	if ($from.depth !== $to.depth || !$from.sameParent($to) || $from.parent.inlineContent) return undefined
+
+	const first = $from.index()
+	const count = $to.index() - first
+	const copy = count > 0 ? movedText($from.parent, first, count, marks.move_to, author) : undefined
+
+	if (copy === undefined) return undefined
+
+	const id = revisionMarkId(copy)
+	let outside = false
+
+	doc.descendants((node, pos) => {
+		if (outside || (pos >= from && pos + node.nodeSize <= to)) return false
+		if (!node.isInline) return true
+
+		for (const mark of node.marks) if (mark.type === marks.move_to && revisionMarkId(mark) === id) outside = true
+
+		return false
+	})
+
+	if (outside) return undefined
+
+	const ranges = moveRanges(session, doc)
+	const targets = ranges.filter(range => range.kind === "to" && range.from < to && range.to > from)
+	const name = targets.length === 1 ? targets[0]?.name : undefined
+	const sources = name === undefined ? [] : ranges.filter(range => range.kind === "from" && range.name === name)
+	const range = sources.length === 1 ? sources[0] : undefined
+
+	if (range === undefined) return undefined
+
+	// The source's last block holds its range's end (inside it, or in the list of the block after it).
+	const $end = doc.resolve(range.to - 1)
+	const inside = $end.parent.inlineContent
+	const depth = inside ? $end.depth - 1 : $end.depth
+	const owner = $end.node(depth)
+	const last = inside ? $end.index(depth) : $end.index(depth) - 1
+	const start = last - count + 1
+
+	if (start < 0 || last >= owner.childCount || movedText(owner, start, count, marks.move_from, author) === undefined) return undefined
+
+	const source = [$end.posAtIndex(start, depth), $end.posAtIndex(last + 1, depth)] as const
+
+	if (source[0] < to && from < source[1]) return undefined
+	// Range markers aside, the same text.
+	const leaf = (node: Node): string => (node.type === nodes.marker ? "" : "￼")
+
+	if (doc.textBetween(source[0], source[1], "\n", leaf) !== doc.textBetween(from, to, "\n", leaf)) return undefined
+
+	return { id, source }
+}
+
+// Whether [from, to) holds part of a move: moved text, or a paragraph mark moved (or standing for a container's
+// final mark) with whole paragraphs.
+export function holdsMove(doc: Node, from: number, to: number): boolean {
+	let found = false
+
+	doc.nodesBetween(from, to, node => {
+		if (found) return false
+
+		if (node.isInline) {
+			found = marks.move_to.isInSet(node.marks) !== undefined || marks.move_from.isInSet(node.marks) !== undefined
+
+			return false
+		}
+
+		if (node.type === nodes.paragraph) {
+			const change = paragraphChange(node)
+
+			found = moved(node) || change?.inserted?.move === true || change?.deleted?.move === true
+		}
+
+		return !found
+	})
+
+	return found
 }
 
 // Move range markers inside [from, to): a resolved move keeps none.
@@ -1987,7 +2221,8 @@ const NO_DROPPED: ReadonlySet<string> = new Set()
 
 // Joins the paragraph at `pos` with the next one, which keeps its properties (the joined paragraph ends with
 // the next one's mark); markers before the first stay before the joined one. Without a paragraph after it,
-// a paragraph left empty goes (its markers to the block after it); otherwise it stays: false.
+// a paragraph left empty goes (its markers to the block after it; last in the body, only without markers);
+// otherwise it stays: false.
 export function joinWithNext(tr: Transaction, pos: number, dropped: ReadonlySet<string> = NO_DROPPED): boolean {
 	const node = tr.doc.nodeAt(pos)
 
@@ -2000,7 +2235,17 @@ export function joinWithNext(tr: Transaction, pos: number, dropped: ReadonlySet<
 		const $pos = tr.doc.resolve(pos)
 		const before = node.attrs["before"] as MarkerList
 
-		if (node.content.size > 0 || $pos.parent.childCount < 2 || next === null || !("before" in next.attrs)) return false
+		if (node.content.size > 0 || $pos.parent.childCount < 2) return false
+
+		if (next === null) {
+			if (before.length > 0 || $pos.depth > 0) return false
+
+			tr.delete(pos, end)
+
+			return true
+		}
+
+		if (!("before" in next.attrs)) return false
 
 		tr.delete(pos, end)
 

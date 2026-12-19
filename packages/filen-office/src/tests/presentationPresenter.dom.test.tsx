@@ -135,6 +135,27 @@ describe("ink layers", () => {
 		rect.mockRestore()
 	})
 
+	it("draws the laser pointer in the show's laser colour", () => {
+		const ink = createInkStore()
+
+		act(() =>
+			root.render(
+				<InkLayer
+					store={ink}
+					slide={slideRef(2)}
+					size={{ cx: 9_144_000, cy: 5_143_500 }}
+				/>
+			)
+		)
+
+		const dot = (): string =>
+			[...host.querySelectorAll<HTMLElement>("div")].map(div => div.style.boxShadow).find(shadow => shadow !== "") ?? ""
+
+		expect(dot()).toContain("rgba(255,0,0,0.55)")
+		act(() => ink.setLaserColor("00B050"))
+		expect(dot()).toContain("rgba(0,176,80,0.55)")
+	})
+
 	it("stops the click that ends a stroke so the stage does not advance, and stays out of the way without a tool", () => {
 		const ink = createInkStore()
 		const clicks = vi.fn()

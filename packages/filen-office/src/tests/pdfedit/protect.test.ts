@@ -242,6 +242,11 @@ describe("redaction in the engine", () => {
 				failure: "badRequest"
 			})
 			await expect(
+				client.call("redactFind", {
+					query: { terms: [], presets: [], patterns: [{ text: " ", matchCase: false, wholeWord: false }] }
+				})
+			).rejects.toMatchObject({ failure: "badRequest" })
+			await expect(
 				client.call("verifyRedaction", { manifest: { regions: [], terms: [], sanitized: false, annotationsRemoved: true } })
 			).rejects.toMatchObject({ failure: "badRequest" })
 			expect((await client.call("state", {})).canUndo).toBe(false)

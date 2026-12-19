@@ -11,6 +11,15 @@ export { embeddedFile, embeddedFileName, embeddedObjects, type EmbeddedFile, typ
 export { OpcError, ZipError, type OpcErrorCode, type ZipErrorCode } from "./errors"
 export { bytesSource, chunksSource, memorySink, type ByteSink, type ByteSource, type MemorySink } from "./io"
 export { BytePieces, isByteChunks, joinBytes, type ByteChunks, type PartBytes } from "./pieces"
+export {
+	cleanPackage,
+	inspectPackage,
+	isRemovableCategory,
+	type InspectionCategory,
+	type InspectionItem,
+	type PackageInspection,
+	type RemovableCategory
+} from "./inspect"
 export { OpcPackage } from "./package"
 export { isValidPartName, partKey, partNameUri, relationshipsPartName, relativeTarget, resolvePartName } from "./partNames"
 export {

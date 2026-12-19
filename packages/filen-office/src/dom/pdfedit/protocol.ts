@@ -285,6 +285,8 @@ export interface PdfEngineOps {
 	attachments: { readonly args: Record<string, never>; readonly value: readonly PdfAttachmentInfo[] }
 	// One attachment's bytes (transferred), null when it is gone or empty.
 	attachment: { readonly args: { readonly source: PdfAttachmentInfo["source"] }; readonly value: Uint8Array | null }
+	// The document's comments as an XFDF file (core/pdfedit/xfdf.ts) naming `href` (the PDF's file name) when given.
+	exportXfdf: { readonly args: { readonly href: string | null }; readonly value: string }
 	// --- The verify role, on a written file (opened, and unlocked with the document's password) ---
 	checkSaved: { readonly args: PdfSaveExpectation; readonly value: PdfSaveCheck }
 	// The written file checked against what the steps redacted (redact/verify.ts). Served by a worker that registers

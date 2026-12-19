@@ -3,7 +3,7 @@ import { AxisFlag, SHEET_MAX_ROWS, type SheetAxisLayout, type SheetLayout } from
 import { axisPositions } from "../core/xlsx/drawings/geometry"
 import { axisEntry, createGridAxis, shownIndex } from "../react/sheet/axis"
 import { MAX_SCROLL_PX, SCROLL_MARGIN_PX, domExtent, toDom, toVirtual } from "../react/sheet/scroll"
-import { bodyTotal, edgeAt, gridView, hitAxis, revealOffset, screenOf } from "../react/sheet/view"
+import { bodyTotal, edgeAt, gridView, hitAxis, leadReveal, paneScreen, revealOffset, screenOf } from "../react/sheet/view"
 
 // The grid's geometry: axes over sparse size exceptions, scaled scrolling past the browsers' element-size caps, and
 // the panes of one scroll position.
@@ -433,5 +433,98 @@ describe("grid view", () => {
 		expect(edgeAt(view.cols, header + 63, 4)).toBe(0)
 		expect(edgeAt(view.cols, header + 66, 4)).toBe(0)
 		expect(edgeAt(view.cols, header + 100, 4)).toBeNull()
+	})
+
+	it("shows a split window's leading pane from its own first row, cut where the panes divide", () => {
+		// Split 50 px below the cells' top: rows 10-12 in the top pane (row 12 cut), the bottom pane from row 40.
+		const sheet = { ...layout(rows, cols, null), split: { x: 0, y: 50, firstRow: 10, firstCol: 0, topRow: 40, leftCol: 0 } }
+		const axes = { rows: createGridAxis(rows, 200, 1), cols: createGridAxis(cols, 40, 1), scale: 1 }
+		const view = gridView(axes, sheet, { top: 800, left: 0 }, 600, 400)
+
+		expect(view.rows.split).toBe(true)
+		expect(view.cols.split).toBe(false)
+		expect([view.rows.frozenFirst, view.rows.frozenEnd, view.rows.frozenSize]).toEqual([10, 13, 50])
+		expect(view.rows.bodyStart).toBe(0)
+		expect(view.rows.first).toBe(40)
+		expect(screenOf(view.rows, 10)).toBe(20)
+		expect(screenOf(view.rows, 40)).toBe(70)
+		expect(hitAxis(view.rows, 65)).toEqual({ part: "frozen", index: 12 })
+		expect(hitAxis(view.rows, 71)).toEqual({ part: "body", index: 40 })
+		expect(bodyTotal(view.rows)).toBe(view.rows.axis.total)
+
+		// The leading pane scrolls on its own; at twice the zoom the split is twice as far down.
+		const moved = gridView(axes, sheet, { top: 0, left: 0, leadRow: 2 }, 600, 400)
+
+		expect([moved.rows.frozenFirst, moved.rows.frozenEnd]).toEqual([2, 5])
+
+		const zoomed = gridView({ ...axes, rows: createGridAxis(rows, 200, 2), scale: 2 }, sheet, { top: 0, left: 0 }, 600, 400)
+
+		expect(zoomed.rows.frozenSize).toBe(100)
+		// Frozen panes win over a split.
+		const frozen = gridView(
+			axes,
+			{ ...sheet, pane: { rows: 1, cols: 0, firstRow: 0, firstCol: 0, topRow: 1, leftCol: 0 } },
+			{ top: 0, left: 0 },
+			600,
+			400
+		)
+
+		expect(frozen.rows.split).toBe(false)
+		expect(frozen.rows.frozenSize).toBe(20)
+	})
+
+	it("lets a split's panes show the same rows, each from its own scroll", () => {
+		const sheet = { ...layout(rows, cols, null), split: { x: 0, y: 50, firstRow: 10, firstCol: 0, topRow: 40, leftCol: 0 } }
+		const axes = { rows: createGridAxis(rows, 200, 1), cols: createGridAxis(cols, 40, 1), scale: 1 }
+		// The bottom pane from row 12, the one the split cuts: the rest of it shows there.
+		const cut = gridView(axes, sheet, { top: 240, left: 0 }, 600, 400)
+
+		expect([cut.rows.frozenEnd, cut.rows.first]).toEqual([13, 12])
+		expect(paneScreen(cut.rows, 12, true)).toBe(60)
+		expect(paneScreen(cut.rows, 12, false)).toBe(70)
+		// A row both panes show is placed in the bottom one.
+		expect(screenOf(cut.rows, 12)).toBe(70)
+		expect(screenOf(cut.rows, 11)).toBe(40)
+
+		// The top pane far down, the bottom pane at the sheet's top: rows before the top pane's stay reachable below.
+		const above = gridView(axes, sheet, { top: 0, left: 0, leadRow: 150 }, 600, 400)
+
+		expect([above.rows.frozenFirst, above.rows.first]).toEqual([150, 0])
+		expect(screenOf(above.rows, 0)).toBe(70)
+		expect(revealOffset(above.rows, 20)).toBe(20 * 20 + 20 - above.rows.bodyView)
+		// The top pane shows row 151 whole: nothing scrolls.
+		expect(revealOffset(above.rows, 151)).toBe(0)
+	})
+
+	it("does not show a split narrower than its bar", () => {
+		const sheet = { ...layout(rows, cols, null), split: { x: 1 / 15, y: 1 / 15, firstRow: 0, firstCol: 0, topRow: 0, leftCol: 0 } }
+		const axes = { rows: createGridAxis(rows, 200, 1), cols: createGridAxis(cols, 40, 1), scale: 1 }
+		const view = gridView(axes, sheet, { top: 0, left: 0 }, 600, 400)
+
+		expect([view.rows.split, view.cols.split]).toEqual([false, false])
+		expect([view.rows.frozenSize, view.cols.frozenSize, view.rows.first, view.cols.first]).toEqual([0, 0, 0, 0])
+	})
+
+	it("moves a split's leading pane to a row before it or one the split cuts", () => {
+		const sheet = { ...layout(rows, cols, null), split: { x: 0, y: 50, firstRow: 10, firstCol: 0, topRow: 40, leftCol: 0 } }
+		const axes = { rows: createGridAxis(rows, 200, 1), cols: createGridAxis(cols, 40, 1), scale: 1 }
+		const view = gridView(axes, sheet, { top: 800, left: 0 }, 600, 400)
+
+		expect(leadReveal(view.rows, 4)).toBe(4)
+		expect(leadReveal(view.rows, 11)).toBeNull()
+		// Row 12 ends 10 px past the split: the pane starts a row later.
+		expect(leadReveal(view.rows, 12)).toBe(11)
+		expect(leadReveal(view.rows, 30)).toBeNull()
+		expect(leadReveal(view.cols, 0)).toBeNull()
+
+		// A row the bottom pane shows whole, or one between the panes below the top one's, is the bottom pane's.
+		const top = gridView(axes, sheet, { top: 0, left: 0 }, 600, 400)
+
+		expect(leadReveal(top.rows, 4)).toBeNull()
+		expect(leadReveal(top.rows, 12)).toBeNull()
+
+		const below = gridView(axes, sheet, { top: 0, left: 0, leadRow: 30 }, 600, 400)
+
+		expect(leadReveal(below.rows, 20)).toBeNull()
 	})
 })

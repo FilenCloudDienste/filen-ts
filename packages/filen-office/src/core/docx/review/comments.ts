@@ -1105,9 +1105,9 @@ export class DocxComments {
 	}
 
 	// Selects the anchor of the next (or previous) thread after the selection, across stories, wrapping
-	// around; false without comments.
-	step(forward: boolean): boolean {
-		const threads = this.threads()
+	// around; false without comments. `shown`: the threads stepped through (those Show Markup shows).
+	step(forward: boolean, shown?: (thread: DocxCommentThread) => boolean): boolean {
+		const threads = shown === undefined ? this.threads() : this.threads().filter(shown)
 		const session = this.active()
 
 		if (threads.length === 0 || session === undefined) return false

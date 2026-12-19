@@ -1,11 +1,22 @@
 import { DEFAULT_PRESENTATION_BUDGETS } from "../../budget"
-import { refused, type ColorModel, type CustomShow, type Deck, type Refused, type ShowSettings } from "../../model"
+import {
+	refused,
+	slideViewAids,
+	type ColorModel,
+	type CustomShow,
+	type Deck,
+	type Refused,
+	type ShowSettings,
+	type SlideViewAids
+} from "../../model"
 import type { ApplyFamily, ApplyResult, Touch } from "../apply"
 import { cloneModel } from "../changes"
 import type { DeckOp, PresentationOp } from "../ops"
 
 // Set Up Slide Show: deck.show replaced whole; its inverse sets the settings it replaced. The custom shows: replaced
 // whole too, a show range naming one that is gone set to every slide (the inverse puts both back, the shows first).
+// The slide view's grid and guides: replaced whole, a PowerPoint deck's only (ODF keeps them in settings.xml, which
+// the ODP writer does not write).
 
 const SHOW_TOUCHES: readonly Touch[] = [{ kind: "presentation", what: "show" }]
 const CUSTOM_SHOW_TOUCHES: readonly Touch[] = [
@@ -17,6 +28,17 @@ const MAX_CUSTOM_SHOW_ID = 4_294_967_295
 // p:kiosk@restart is an xsd:unsignedInt (ECMA-376 Part 1 §19.2.1.18).
 export const MAX_RESTART_MS = 4_294_967_295
 const KINDS: ReadonlySet<string> = new Set(["present", "browse", "kiosk"])
+const VIEW_AIDS_TOUCHES: readonly Touch[] = [{ kind: "presentation", what: "viewAids" }]
+// p:guide@pos as PowerPoint and LibreOffice write and read it: in eighths of a point, not the EMU its
+// ST_Coordinate32 type names (a centred guide on a 7.5 in tall slide is pos="2160").
+export const GUIDE_POS_EMU = 1587.5
+// The most drawing guides a deck keeps.
+export const MAX_SLIDE_GUIDES = 256
+// p:gridSpacing's sizes are ST_PositiveCoordinate; no grid step is wider than the largest slide (ECMA-376 Part 1
+// §19.7.16 ST_SlideSizeCoordinate).
+export const MAX_GRID_SPACING = 51_206_400
+// p:guide@pos is an xsd:int.
+const MAX_GUIDE_POS = 2_147_483_647
 
 function isCount(value: unknown): value is number {
 	return typeof value === "number" && Number.isInteger(value) && value >= 1
@@ -52,6 +74,7 @@ export function checkShow(deck: Deck, show: ShowSettings): Refused | undefined {
 	}
 
 	if (show.penColor !== undefined && !isColor(show.penColor)) return refused("malformed", "pen colour")
+	if (show.laserColor !== undefined && !isColor(show.laserColor)) return refused("malformed", "laser pointer colour")
 
 	const restart = show.restartMs
 
@@ -65,12 +88,13 @@ export function checkShow(deck: Deck, show: ShowSettings): Refused | undefined {
 			: undefined
 }
 
-// ODF presentation:settings (§9.6) has no kiosk mode, show without narration, pen colour or range end: a range runs from its start
-// page to the last page, and a pause is the one between loops.
+// ODF presentation:settings (§9.6) has no kiosk mode, show without narration, pen or laser colour or range end: a
+// range runs from its start page to the last page, and a pause is the one between loops.
 export function checkOdpShow(deck: Deck, show: ShowSettings): Refused | undefined {
 	if (show.kind === "kiosk") return refused("unsupported", "kiosk mode in ODF")
 	if (show.showNarration === false) return refused("unsupported", "a show without narration in ODF")
 	if (show.penColor !== undefined) return refused("unsupported", "a pen colour in ODF")
+	if (show.laserColor !== undefined) return refused("unsupported", "a laser pointer colour in ODF")
 	if (show.range.kind === "range" && show.range.end !== deck.slides.length)
 		return refused("unsupported", "a slide range ending before the last slide in ODF")
 	if (show.restartMs !== undefined && !show.loop) return refused("unsupported", "a pause without looping in ODF")
@@ -105,8 +129,50 @@ export function checkCustomShows(deck: Deck, shows: readonly CustomShow[]): Refu
 	return undefined
 }
 
+// The view aids, or why the deck cannot hold them.
+export function checkViewAids(deck: Deck, aids: SlideViewAids): Refused | undefined {
+	if (deck.format !== "pptx") return refused("unsupported", `grid and guides in ${deck.format}`)
+
+	const { grid, guides } = aids
+
+	if (typeof grid !== "object" || grid === null || typeof grid.snap !== "boolean" || typeof aids.showGuides !== "boolean")
+		return refused("malformed", "view aids")
+
+	for (const step of [grid.cx, grid.cy])
+		if (!Number.isInteger(step) || step < 1 || step > MAX_GRID_SPACING) return refused("malformed", `grid spacing ${String(step)}`)
+
+	if (!Array.isArray(guides)) return refused("malformed", "guides")
+	if (guides.length > MAX_SLIDE_GUIDES) return refused("tooLarge", "guides")
+
+	for (const guide of guides) {
+		if (guide.axis !== "x" && guide.axis !== "y") return refused("malformed", "guide axis")
+		if (!Number.isFinite(guide.at) || Math.abs(guide.at / GUIDE_POS_EMU) > MAX_GUIDE_POS)
+			return refused("malformed", `guide at ${String(guide.at)}`)
+	}
+
+	return undefined
+}
+
 export const applyPresentation: ApplyFamily<PresentationOp> = {
 	apply(deck, op) {
+		if (op.kind === "setViewAids") {
+			const failure = checkViewAids(deck, op.aids)
+
+			if (failure !== undefined) return failure
+
+			const prior = slideViewAids(deck)
+
+			deck.grid = { cx: op.aids.grid.cx, cy: op.aids.grid.cy, snap: op.aids.grid.snap }
+			deck.guides = op.aids.guides.map(guide => ({ axis: guide.axis, at: guide.at }))
+			deck.showGuides = op.aids.showGuides
+
+			return {
+				kind: "applied",
+				inverse: { ops: [{ family: "presentation", kind: "setViewAids", aids: prior }], bytes: 0 },
+				op
+			}
+		}
+
 		if (op.kind === "setCustomShows") {
 			const failure = checkCustomShows(deck, op.shows)
 
@@ -141,7 +207,7 @@ export const applyPresentation: ApplyFamily<PresentationOp> = {
 
 		return { kind: "applied", inverse: { ops: [{ family: "presentation", kind: "setShow", show: prior }], bytes: 0 }, op }
 	},
-	touches: op => (op.kind === "setCustomShows" ? CUSTOM_SHOW_TOUCHES : SHOW_TOUCHES)
+	touches: op => (op.kind === "setCustomShows" ? CUSTOM_SHOW_TOUCHES : op.kind === "setViewAids" ? VIEW_AIDS_TOUCHES : SHOW_TOUCHES)
 }
 
 // A slide op that changes the slide list keeps the show's slide range inside the deck: a range never ends past the

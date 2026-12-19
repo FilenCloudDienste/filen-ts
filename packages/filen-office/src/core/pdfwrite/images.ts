@@ -1,3 +1,4 @@
+import { Unzlib } from "fflate"
 import { PdfWriteError } from "./errors"
 
 // Image XObjects (ISO 32000-1 §8.9.5). JPEG goes in as is (/DCTDecode, §7.4.8); PNG without alpha and not
@@ -211,6 +212,8 @@ export interface JpegInfo {
 	readonly orientation: number
 	// DCTDecode takes it (8-bit baseline, extended or progressive Huffman).
 	readonly passthrough: boolean
+	// The APP2 ICC_PROFILE segments' data (ICC.1 Annex B.4): [start, end, sequence number, count].
+	readonly icc: readonly (readonly [number, number, number, number])[]
 }
 
 // Walks the segments up to the frame header (ITU T.81 §B.1.1.3).
@@ -218,6 +221,7 @@ export async function readJpeg(source: ByteSource): Promise<JpegInfo | undefined
 	let at = 2
 	let adobe = false
 	let orientation = 1
+	const icc: [number, number, number, number][] = []
 
 	while (at + 4 <= source.size) {
 		const head = await source.read(at, 4)
@@ -257,6 +261,7 @@ export async function readJpeg(source: ByteSource): Promise<JpegInfo | undefined
 				components,
 				adobe,
 				orientation,
+				icc,
 				passthrough: precision === 8 && height > 0 && (marker === 0xc0 || marker === 0xc1 || marker === 0xc2)
 			}
 		}
@@ -269,6 +274,12 @@ export async function readJpeg(source: ByteSource): Promise<JpegInfo | undefined
 			const segment = await source.read(at + 4, Math.min(length - 2, 4096))
 
 			if (u32(segment, 0) === 0x45786966 && u16(segment, 4) === 0) orientation = exifOrientation(segment, 6)
+		} else if (marker === 0xe2 && length > 16) {
+			const segment = await source.read(at + 4, 14)
+
+			if (ICC_SEGMENT.every((byte, index) => segment[index] === byte)) {
+				icc.push([at + 18, at + 2 + length, segment[12] ?? 0, segment[13] ?? 0])
+			}
 		}
 
 		at += 2 + length
@@ -276,6 +287,9 @@ export async function readJpeg(source: ByteSource): Promise<JpegInfo | undefined
 
 	return undefined
 }
+
+// "ICC_PROFILE\0", the identifier of a JPEG APP2 segment carrying a slice of an ICC profile.
+const ICC_SEGMENT = [0x49, 0x43, 0x43, 0x5f, 0x50, 0x52, 0x4f, 0x46, 0x49, 0x4c, 0x45, 0]
 
 // The orientation tag (0x0112) of a TIFF header at `at`, or 1.
 function exifOrientation(b: Uint8Array, at: number): number {
@@ -312,15 +326,27 @@ export interface PngInfo {
 	readonly orientation: number
 	// The IDAT payloads in order (the zlib stream split across chunks).
 	readonly data: readonly (readonly [number, number])[]
+	// The iCCP chunk's zlib-compressed profile.
+	readonly iccp: readonly [number, number] | undefined
+	// An sRGB chunk: the samples are sRGB, which gAMA and cHRM then only approximate.
+	readonly srgb: boolean
+	// gAMA: the encoding gamma × 100000.
+	readonly gamma: number | undefined
+	// cHRM: white point, red, green and blue x, y (each × 100000).
+	readonly chromaticities: readonly number[] | undefined
 }
 
-// Walks the chunks (PNG §5.3): only headers are read, plus PLTE, tRNS and eXIf.
+// Walks the chunks (PNG §5.3): only headers are read, plus PLTE, tRNS, eXIf and the colour chunks (§11.3.2).
 export async function readPng(source: ByteSource): Promise<PngInfo | undefined> {
 	let at = 8
 	let header: Uint8Array | undefined
 	let palette: Uint8Array | undefined
 	let transparency: Uint8Array | undefined
 	let orientation = 1
+	let iccp: [number, number] | undefined
+	let srgb = false
+	let gamma: number | undefined
+	let chromaticities: number[] | undefined
 	const data: [number, number][] = []
 
 	while (at + 8 <= source.size) {
@@ -342,6 +368,18 @@ export async function readPng(source: ByteSource): Promise<PngInfo | undefined> 
 			const marker = u32(exif, 0)
 
 			if (marker === 0x49492a00 || marker === 0x4d4d002a) orientation = exifOrientation(exif, 0)
+		} else if (type === 0x69434350 && length > 3) {
+			// Profile name (1-79 bytes), a null, compression method 0, the zlib stream.
+			const head = await source.read(start, Math.min(length, 81))
+			const nul = head.indexOf(0)
+
+			if (nul >= 1 && head[nul + 1] === 0 && nul + 2 < length) iccp = [start + nul + 2, end]
+		} else if (type === 0x73524742) srgb = true
+		else if (type === 0x67414d41 && length === 4) gamma = u32(await source.read(start, 4), 0)
+		else if (type === 0x6348524d && length === 32) {
+			const values = await source.read(start, 32)
+
+			chromaticities = Array.from({ length: 8 }, (_, index) => u32(values, index * 4))
 		} else if (type === 0x49454e44) break
 
 		at = end + 4
@@ -363,7 +401,185 @@ export async function readPng(source: ByteSource): Promise<PngInfo | undefined> 
 		palette,
 		transparency,
 		orientation,
-		data
+		data,
+		iccp,
+		srgb,
+		gamma,
+		chromaticities
+	}
+}
+
+// Profiles larger than this are ignored (the image keeps its device colour space).
+const MAX_ICC_PROFILE = 8 * 1024 * 1024
+
+// An embedded ICC profile PDF can use as an /ICCBased colour space (ISO 32000-1 §8.6.5.5): an input, display,
+// output or colour space profile of version 2 to 4 whose data colour space is grey, RGB or CMYK.
+export interface PdfIccProfile {
+	readonly bytes: Uint8Array
+	readonly components: 1 | 3 | 4
+}
+
+// A checked profile, cut to the size its header declares; undefined when PDF cannot use it.
+export function iccProfile(bytes: Uint8Array): PdfIccProfile | undefined {
+	const size = u32(bytes, 0)
+
+	if (bytes.length < 132 || size < 132 || size > bytes.length || u32(bytes, 36) !== 0x61637370) return undefined
+
+	const version = bytes[8] ?? 0
+	const profileClass = u32(bytes, 12)
+
+	if (version < 2 || version > 4) return undefined
+	// scnr, mntr, prtr, spac.
+	if (profileClass !== 0x73636e72 && profileClass !== 0x6d6e7472 && profileClass !== 0x70727472 && profileClass !== 0x73706163) {
+		return undefined
+	}
+
+	const space = u32(bytes, 16)
+	const components = space === 0x47524159 ? 1 : space === 0x52474220 ? 3 : space === 0x434d594b ? 4 : undefined
+
+	return components === undefined ? undefined : { bytes: bytes.subarray(0, size), components }
+}
+
+// The profile a JPEG's APP2 segments carry, joined in sequence order; undefined without a complete one.
+export async function jpegIccProfile(source: ByteSource, jpeg: JpegInfo): Promise<PdfIccProfile | undefined> {
+	const count = jpeg.icc[0]?.[3] ?? 0
+
+	if (count === 0 || jpeg.icc.length !== count) return undefined
+
+	const ordered: (readonly [number, number, number, number])[] = []
+	let size = 0
+
+	for (const segment of jpeg.icc) {
+		const [start, end, sequence, total] = segment
+
+		if (total !== count || sequence < 1 || sequence > count || ordered[sequence - 1] !== undefined) return undefined
+
+		ordered[sequence - 1] = segment
+		size += end - start
+	}
+
+	if (size > MAX_ICC_PROFILE) return undefined
+
+	const bytes = new Uint8Array(size)
+	let at = 0
+
+	for (const [start, end] of ordered) {
+		bytes.set(await source.read(start, end - start), at)
+		at += end - start
+	}
+
+	return iccProfile(bytes)
+}
+
+// The profile a PNG's iCCP chunk carries, inflated; undefined when it is missing, damaged or too large.
+export async function pngIccProfile(source: ByteSource, png: PngInfo): Promise<PdfIccProfile | undefined> {
+	if (png.iccp === undefined) return undefined
+
+	const [start, end] = png.iccp
+	const parts: Uint8Array[] = []
+	let size = 0
+	let done = false
+	const inflate = new Unzlib((chunk, final) => {
+		size += chunk.length
+
+		if (size > MAX_ICC_PROFILE) throw new RangeError("ICC profile too large")
+
+		parts.push(chunk)
+		done = final
+	})
+
+	try {
+		for (let offset = start; offset < end; offset += 65536) {
+			const next = Math.min(end, offset + 65536)
+			const block = await source.read(offset, next - offset)
+
+			// Each push inflates all it is given before the size check runs; deflate expands at most about 1032:1, so
+			// 4 KiB of input keeps one burst near 4 MiB.
+			for (let at = 0; at < block.length; at += 4096) {
+				const until = Math.min(block.length, at + 4096)
+
+				inflate.push(block.subarray(at, until), next === end && until === block.length)
+			}
+		}
+	} catch {
+		return undefined
+	}
+
+	if (!done) return undefined
+
+	const bytes = new Uint8Array(size)
+	let at = 0
+
+	for (const part of parts) {
+		bytes.set(part, at)
+		at += part.length
+	}
+
+	return iccProfile(bytes)
+}
+
+// A PNG's gAMA and cHRM as a CIE-based colour space (ISO 32000-1 §8.6.5.2-3): the decoding gamma, the white point
+// (XYZ, Y = 1) and the RGB to XYZ matrix [XA YA ZA XB YB ZB XC YC ZC].
+export interface PdfCalibration {
+	readonly gamma: number
+	readonly white: readonly [number, number, number]
+	readonly matrix: readonly number[]
+}
+
+// sRGB's (ITU-R BT.709) white point and primaries as cHRM lists them.
+const SRGB_CHROMATICITIES = [31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000]
+
+// The calibration a PNG's gAMA and cHRM describe; undefined when it has an iCCP or sRGB chunk (which take
+// precedence, PNG §11.3.2), none of either, or values that only approximate sRGB, which the device space already is.
+export function pngCalibration(png: PngInfo): PdfCalibration | undefined {
+	if (png.iccp !== undefined || png.srgb || (png.gamma === undefined && png.chromaticities === undefined)) return undefined
+
+	// Without gAMA the transfer is taken as sRGB's (2.2), as browsers do.
+	const gamma = png.gamma !== undefined && png.gamma > 0 ? 100000 / png.gamma : 2.2
+	const chromaticities = png.chromaticities ?? SRGB_CHROMATICITIES
+	const nearSrgb = chromaticities.every((value, index) => Math.abs(value - (SRGB_CHROMATICITIES[index] ?? 0)) <= 150)
+
+	if (!(gamma >= 0.2 && gamma <= 5)) return undefined
+	if (nearSrgb && Math.abs(gamma - 2.2) <= 0.025) return undefined
+
+	return calibration(gamma, chromaticities) ?? (nearSrgb ? undefined : calibration(gamma, SRGB_CHROMATICITIES))
+}
+
+// The white point and matrix of chromaticities (x, y × 100000: white, red, green, blue); undefined when they do not
+// span a colour space.
+function calibration(gamma: number, chromaticities: readonly number[]): PdfCalibration | undefined {
+	const xyz = (index: number): [number, number, number] | undefined => {
+		const x = (chromaticities[index * 2] ?? 0) / 100000
+		const y = (chromaticities[index * 2 + 1] ?? 0) / 100000
+
+		return y > 0 && x >= 0 && x + y <= 1 ? [x / y, 1, (1 - x - y) / y] : undefined
+	}
+	const white = xyz(0)
+	const r = xyz(1)
+	const g = xyz(2)
+	const b = xyz(3)
+
+	if (white === undefined || r === undefined || g === undefined || b === undefined) return undefined
+
+	// The primaries scaled so that full red, green and blue add up to the white point.
+	const det = r[0] * (g[1] * b[2] - g[2] * b[1]) - g[0] * (r[1] * b[2] - r[2] * b[1]) + b[0] * (r[1] * g[2] - r[2] * g[1])
+
+	if (Math.abs(det) < 1e-6) return undefined
+
+	const solve = (column: number): number => {
+		const m = [r, g, b].map((primary, index) => (index === column ? white : primary))
+		const [a, c, d] = m as [[number, number, number], [number, number, number], [number, number, number]]
+
+		return (a[0] * (c[1] * d[2] - c[2] * d[1]) - c[0] * (a[1] * d[2] - a[2] * d[1]) + d[0] * (a[1] * c[2] - a[2] * c[1])) / det
+	}
+	const scales = [solve(0), solve(1), solve(2)]
+
+	if (!scales.every(scale => scale > 0)) return undefined
+
+	return {
+		gamma,
+		white,
+		matrix: [r, g, b].flatMap((primary, index) => primary.map(value => value * (scales[index] ?? 0)))
 	}
 }
 

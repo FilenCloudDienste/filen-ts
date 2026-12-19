@@ -60,6 +60,51 @@ function scriptSlot(cp: number): number {
 	return SLOT_LATIN
 }
 
+// A run's language and visibility facts by its styles, base and formatting marks.
+export interface RunStyleFacts {
+	readonly noProof: boolean
+	// w:vanish or w:specVanish.
+	readonly hidden: boolean
+	// w:rtl or w:cs: the complex-script language slot applies.
+	readonly complex: boolean
+	readonly latin: string | undefined
+	readonly eastAsia: string | undefined
+	readonly bidi: string | undefined
+}
+
+export function runStyleFacts(
+	context: DocxEditContext,
+	formats: FormatResolver,
+	paragraph: ParagraphFormat,
+	marksOf: readonly Mark[]
+): RunStyleFacts {
+	const style = formats.styleRun(paragraph, marksOf)
+	const base = marks.run.isInSet(marksOf)?.attrs["base"] as number | undefined
+	const props = base === undefined ? undefined : context.bases.get(base)?.props
+	const lang = marks.lang.isInSet(marksOf)?.attrs as { latin: string | null; eastAsia: string | null; bidi: string | null } | undefined
+	// w:noProof is a formatting mark (a command may have changed it).
+	const noProof = marks.no_proof.isInSet(marksOf)?.attrs["value"] as boolean | null | undefined
+	// Hidden as the formatting marks (Hidden toggled while editing, a field's formatting) and the source w:rPr no
+	// mark carries say; cleared direct formatting keeps only the base's script flags.
+	const shown = formats.resolvedRun(paragraph, marksOf)
+
+	return {
+		noProof: noProof ?? style.noProof,
+		hidden: shown.vanish || shown.specVanish,
+		complex: style.rtl || style.cs || props?.rtl === true || props?.cs === true,
+		latin: lang?.latin ?? style.lang.latin,
+		eastAsia: lang?.eastAsia ?? style.lang.eastAsia,
+		bidi: lang?.bidi ?? style.lang.bidi
+	}
+}
+
+// The w:lang slot that applies to text starting with code point `cp` in a run with `facts`.
+export function runLanguage(facts: Pick<RunStyleFacts, "complex" | "latin" | "eastAsia" | "bidi">, cp: number): string | undefined {
+	const slot = facts.complex ? SLOT_COMPLEX : scriptSlot(cp)
+
+	return slot === SLOT_COMPLEX ? facts.bidi : slot === SLOT_EAST_ASIA ? facts.eastAsia : facts.latin
+}
+
 const FACTS_LIMIT = 512
 
 export class ParagraphScanner {
@@ -90,25 +135,9 @@ export class ParagraphScanner {
 		if (marks.deletion.isInSet(marksOf) !== undefined || marks.move_from.isInSet(marksOf) !== undefined) {
 			facts = SKIPPED
 		} else {
-			const style = this.formats.styleRun(paragraph, marksOf)
-			const base = marks.run.isInSet(marksOf)?.attrs["base"] as number | undefined
-			const props = base === undefined ? undefined : this.context.bases.get(base)?.props
-			// Cleared direct formatting keeps only the base's script flags (as formatting does).
-			const direct = marks.plain.isInSet(marksOf) === undefined ? props : undefined
-			const lang = marks.lang.isInSet(marksOf)?.attrs as
-				| { latin: string | null; eastAsia: string | null; bidi: string | null }
-				| undefined
+			const style = runStyleFacts(this.context, this.formats, paragraph, marksOf)
 
-			// w:noProof is a formatting mark (a command may have changed it); hidden text is the base's.
-			const noProof = marks.no_proof.isInSet(marksOf)?.attrs["value"] as boolean | null | undefined
-
-			facts = {
-				skip: (noProof ?? style.noProof) || (direct?.vanish ?? style.vanish) || (direct?.specVanish ?? style.specVanish),
-				complex: style.rtl || style.cs || props?.rtl === true || props?.cs === true,
-				latin: lang?.latin ?? style.lang.latin,
-				eastAsia: lang?.eastAsia ?? style.lang.eastAsia,
-				bidi: lang?.bidi ?? style.lang.bidi
-			}
+			facts = { ...style, skip: style.noProof || style.hidden }
 		}
 
 		if (this.facts.size >= FACTS_LIMIT) this.facts.clear()
@@ -184,10 +213,7 @@ export class ParagraphScanner {
 
 			if (word.includes(ZERO_WIDTH) || word.includes(SOFT_HYPHEN)) word = word.replace(INVISIBLE, "")
 
-			const cp = word.codePointAt(0) ?? 0
-			const slot = facts.complex ? SLOT_COMPLEX : scriptSlot(cp)
-			const language =
-				(slot === SLOT_COMPLEX ? facts.bidi : slot === SLOT_EAST_ASIA ? facts.eastAsia : facts.latin) ?? options.defaultLanguage
+			const language = runLanguage(facts, word.codePointAt(0) ?? 0) ?? options.defaultLanguage
 
 			if (options.flagRepeated) {
 				const repeated = words.repeats(word, start, end)

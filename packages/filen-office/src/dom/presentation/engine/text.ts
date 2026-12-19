@@ -74,10 +74,11 @@ export async function layoutShapeText(
 	await found.prepare(fontRequests(resolved))
 
 	// The body being edited shows the fit its text will commit with (autofit.ts refits the committed body the same way).
+	const options = editLayoutOptions(found.options)
 	const result =
 		found.refit && resolved.bodyPr.autofit === "normal"
-			? refitNormAutofit(resolved, found.box, found.environment, found.options).layout
-			: layoutBody(resolved, found.box, found.environment, found.options)
+			? refitNormAutofit(resolved, found.box, found.environment, options).layout
+			: layoutBody(resolved, found.box, found.environment, options)
 
 	return { page: result.page, layout: transferableLayout(result), revision: found.revision }
 }
@@ -142,6 +143,11 @@ export async function autofitOp(session: EngineSession, op: DeckOp, slicing: Sli
 	return next === undefined
 		? op
 		: { family: "batch", kind: "batch", ops: [op, { family: "shape", kind: "setXfrm", target: op.target, xfrm: next }] }
+}
+
+// The options an edited body is laid out with: every line, so the painted page holds what the caret moves through.
+function editLayoutOptions(options: LayoutOptions): LayoutOptions {
+	return { ...options, ellipsis: false }
 }
 
 // fontScale and lnSpcReduction as the file writes them (1/100,000).
@@ -226,7 +232,7 @@ async function textSeedHeld(context: CallContext, shape: ShapeRef, services: Tex
 
 	await found.prepare(fontRequests(resolved))
 
-	const result = layoutBody(resolved, found.box, found.environment, found.options)
+	const result = layoutBody(resolved, found.box, found.environment, editLayoutOptions(found.options))
 	// A layout's or master's placeholder: its level formatting as its text's own (edit/levelStyle.ts).
 	const seeded = cellModel === undefined && node !== undefined && passesOn(session.deck, node, model) ? levelSeed(body) : { body }
 

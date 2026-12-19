@@ -2,12 +2,37 @@
 
 import { webcrypto } from "node:crypto"
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import { act, render, screen, waitFor } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import type { SheetRange, SheetSelectionStats } from "@filen/office/core/sheet"
 import type { SheetGridModel } from "@filen/office/react/sheet"
 import { openGrid, workbook, sessionOf } from "@/tests/sheetMenusFixtures"
 import { GridHarness } from "@/tests/sheetMenusHarness"
-import { circularStatus, LatestQuery, singleCell, statusSummary } from "@/features/spreadsheet/components/sheetStatusBar.logic"
+import {
+	circularStatus,
+	DEFAULT_STATUS_ITEMS,
+	LatestQuery,
+	singleCell,
+	statusSummary
+} from "@/features/spreadsheet/components/sheetStatusBar.logic"
+import { keptStatusItems, useStatusItems } from "@/features/spreadsheet/components/statusBarItems"
+
+// The stored status bar items: the read waits until a test answers it.
+const kv = vi.hoisted(() => {
+	let answer: (value: unknown) => void = () => undefined
+	const read = new Promise<unknown>(resolve => {
+		answer = resolve
+	})
+
+	return {
+		answer: (value: unknown) => {
+			answer(value)
+		},
+		kvGetJson: vi.fn(() => read),
+		kvSetJson: vi.fn(() => Promise.resolve())
+	}
+})
+
+vi.mock("@/lib/storage/adapter", () => ({ kvGetJson: kv.kvGetJson, kvSetJson: kv.kvSetJson }))
 
 vi.mock("react-i18next", () => ({
 	useTranslation: () => ({
@@ -20,7 +45,7 @@ const { SheetStatusBar } = await import("@/features/spreadsheet/components/sheet
 // Excel's status bar: Average, Count and Sum of a selection of more than one cell.
 
 function stats(partial: Partial<SheetSelectionStats>): SheetSelectionStats {
-	return { count: 0, numericCount: 0, sum: "", average: "", error: false, version: 0, ...partial }
+	return { count: 0, numericCount: 0, sum: "", average: "", min: "", max: "", error: false, version: 0, ...partial }
 }
 
 function select(model: SheetGridModel, range: SheetRange): void {
@@ -38,9 +63,31 @@ describe("the status bar's summary", () => {
 	})
 
 	it("shows Count alone without numbers or with an error, and Average and Sum with numbers", () => {
-		expect(statusSummary(stats({ count: 2 }))).toEqual({ count: 2, average: null, sum: null })
-		expect(statusSummary(stats({ count: 3, numericCount: 2, error: true }))).toEqual({ count: 3, average: null, sum: null })
-		expect(statusSummary(stats({ count: 3, numericCount: 2, sum: "6", average: "3" }))).toEqual({ count: 3, average: "3", sum: "6" })
+		expect(statusSummary(stats({ count: 2 }))).toEqual([{ item: "count", value: 2 }])
+		expect(statusSummary(stats({ count: 3, numericCount: 2, error: true }))).toEqual([{ item: "count", value: 3 }])
+		expect(statusSummary(stats({ count: 3, numericCount: 2, sum: "6", average: "3" }))).toEqual([
+			{ item: "average", value: "3" },
+			{ item: "count", value: 3 },
+			{ item: "sum", value: "6" }
+		])
+	})
+
+	it("shows the items chosen, in Excel's order: Numerical Count always, Minimum and Maximum with numbers", () => {
+		const all = ["sum", "max", "min", "numericCount", "count", "average"] as const
+
+		expect(statusSummary(stats({ count: 3, numericCount: 2, sum: "6", average: "3", min: "1", max: "5" }), all)).toEqual([
+			{ item: "average", value: "3" },
+			{ item: "count", value: 3 },
+			{ item: "numericCount", value: 2 },
+			{ item: "min", value: "1" },
+			{ item: "max", value: "5" },
+			{ item: "sum", value: "6" }
+		])
+		expect(statusSummary(stats({ count: 2 }), ["numericCount", "min", "max"])).toEqual([{ item: "numericCount", value: 0 }])
+	})
+
+	it("keeps only known items of a stored choice, in Excel's order", () => {
+		expect(keptStatusItems(["max", "bogus", "average"])).toEqual(["average", "max"])
 	})
 
 	it("asks nothing for one cell", () => {
@@ -249,5 +296,58 @@ describe("the status bar's Calculate", () => {
 		await waitFor(() => {
 			expect(screen.queryByText(/previewSheetCalculateStatus/)).toBeNull()
 		})
+	})
+})
+
+describe("the status bar's Customize Status Bar menu", () => {
+	beforeEach(() => {
+		vi.stubGlobal("crypto", webcrypto)
+		useStatusItems.setState({ items: DEFAULT_STATUS_ITEMS, changed: false })
+	})
+
+	it("shows and hides items from its right-click menu, stores the choice, and keeps it over a late stored read", async () => {
+		const model = await openGrid(await workbook([{ name: "One", rows: [[1], [2], [5]] }]), "xlsx")
+
+		const { container } = render(
+			<GridHarness model={model}>
+				{() => (
+					<SheetStatusBar
+						model={model}
+						session={sessionOf(model)}
+						cellless={false}
+					/>
+				)}
+			</GridHarness>
+		)
+
+		select(model, { startRow: 0, startCol: 0, endRow: 2, endCol: 0 })
+		await waitFor(() => {
+			expect(screen.getByText("previewSheetStatusSum=8")).toBeTruthy()
+		})
+
+		const bar = container.firstElementChild ?? container
+
+		fireEvent.contextMenu(bar)
+		fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "previewSheetStatusMaxItem=undefined" }))
+		await waitFor(() => {
+			expect(screen.getByText("previewSheetStatusMax=5")).toBeTruthy()
+		})
+		expect(kv.kvSetJson).toHaveBeenLastCalledWith("spreadsheet.statusBarItems.v1", ["average", "count", "max", "sum"])
+
+		// The stored choice read only now does not undo the one just made.
+		await act(async () => {
+			kv.answer(["min"])
+			await Promise.resolve()
+		})
+		expect(useStatusItems.getState().items).toEqual(["average", "count", "max", "sum"])
+		expect(screen.queryByText("previewSheetStatusMin=1")).toBeNull()
+
+		fireEvent.contextMenu(bar)
+		fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "previewSheetStatusSumItem=undefined" }))
+		await waitFor(() => {
+			expect(screen.queryByText("previewSheetStatusSum=8")).toBeNull()
+		})
+		expect(screen.getByText("previewSheetStatusMax=5")).toBeTruthy()
+		expect(kv.kvSetJson).toHaveBeenLastCalledWith("spreadsheet.statusBarItems.v1", ["average", "count", "max"])
 	})
 })

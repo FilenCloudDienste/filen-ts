@@ -436,6 +436,11 @@ class Flattener {
 
 		if (vertical !== body.vertical) count(this.report.approximated, `vertical ${body.vertical}`)
 
+		// ODF names no text overflow clip or ellipsis: the text runs past its box.
+		if (body.verticalOverflow === "clip" || body.verticalOverflow === "ellipsis")
+			count(this.report.omitted, `text overflow ${body.verticalOverflow}`)
+		if (body.horizontalOverflow === "clip") count(this.report.omitted, "text overflow clip at the sides")
+
 		// A shape no level places (a placeholder its layout lacks) stands at the slide's corner with no size, as
 		// LibreOffice and PowerPoint place it: kept with its text, never dropped.
 		const xfrm =

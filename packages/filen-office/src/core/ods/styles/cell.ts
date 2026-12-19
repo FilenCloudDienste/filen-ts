@@ -2,7 +2,7 @@ import type { OdfStyleResolver, ResolvedOdfStyle } from "../../odf/resolve"
 import type { OdfProperties, OdfStyleSheet } from "../../odf/styles"
 import { parseAngle, parseColor, parseLength, pointsToPixels } from "../../odf/units"
 import type { SheetBorderStyle, SheetHorizontalAlign, SheetVerticalAlign } from "../../sheet/protocol"
-import { XfApply } from "../../sheet/style/xfApply"
+import { XF_APPLY_PARTS, XfApply } from "../../sheet/style/xfApply"
 import { StyleTable } from "../../xlsx/model/styles"
 import type { XlsxAlignment, XlsxBorder, XlsxBorderEdge, XlsxCellProtection, XlsxFill, XlsxFont, XlsxXf } from "../../xlsx/model/types"
 import { dataStyleCode } from "./dataStyle"
@@ -185,7 +185,7 @@ export class OdsCellStyles {
 				{ kind: "pattern", pattern: "gray125" }
 			],
 			borders: [{}],
-			cellStyleXfs: [{ numFmtId: 0, fontId: 0, fillId: 0, borderId: 0, xfId: -1, flags: 0 }],
+			cellStyleXfs: [{ numFmtId: 0, fontId: 0, fillId: 0, borderId: 0, xfId: -1, flags: XF_APPLY_PARTS }],
 			cellXfs: [],
 			cellStyles: [{ name: "Normal", xfId: 0, builtinId: 0 }],
 			dxfs: [],

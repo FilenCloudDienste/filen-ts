@@ -188,6 +188,10 @@ export const previewPptxAnimations = {
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetAscend: "Ascend",
 	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetBean: "Bean",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetBlast: "Blast",
+	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetBlinds: "Blinds",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetBlink: "Blink",
@@ -196,9 +200,19 @@ export const previewPptxAnimations = {
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetBoldReveal: "Bold Reveal",
 	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetBoomerang: "Boomerang",
+	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetBounce: "Bounce",
 	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetBounceLeft: "Bounce Left",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetBounceRight: "Bounce Right",
+	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetBox: "Box",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetBuzzSaw: "Buzz Saw",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetCenterRevolve: "Center Revolve",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetCheckerboard: "Checkerboard",
 	/** Presentation editor — name of an animation effect */
@@ -210,15 +224,39 @@ export const previewPptxAnimations = {
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetComplementaryColor: "Complementary Color",
 	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetComplementaryColor2: "Complementary Color 2",
+	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetCompress: "Compress",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetContract: "Contract",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetContrastingColor: "Contrasting Color",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetCrawlIn: "Crawl In",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetCrawlOut: "Crawl Out",
 	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetCredits: "Credits",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetCrescentMoon: "Crescent Moon",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetCurveDown: "Curve Down",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetCurveUp: "Curve Up",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetCurvedSquare: "Curved Square",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetCurvedX: "Curved X",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetCurvyLeft: "Curvy Left",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetCurvyRight: "Curvy Right",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetCurvyStar: "Curvy Star",
+	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetDarken: "Darken",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetDecayingWave: "Decaying Wave",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetDesaturate: "Desaturate",
 	/** Presentation editor — name of an animation effect */
@@ -238,11 +276,21 @@ export const previewPptxAnimations = {
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetDown: "Down",
 	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetEaseIn: "Ease In",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetEaseOut: "Ease Out",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetEightPointStar: "8 Point Star",
+	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetExpand: "Expand",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetFade: "Fade",
 	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetFadedSwivel: "Faded Swivel",
+	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetFadedZoom: "Faded Zoom",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetFigureEightFour: "Figure 8 Four",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetFillColor: "Fill Color",
 	/** Presentation editor — name of an animation effect */
@@ -250,23 +298,43 @@ export const previewPptxAnimations = {
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetFlicker: "Flicker",
 	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetFlip: "Flip",
+	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetFloat: "Float",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetFlyIn: "Fly In",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetFlyOut: "Fly Out",
 	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetFold: "Fold",
+	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetFontColor: "Font Color",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetFontStyle: "Bold and Italic",
 	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetFourPointStar: "4 Point Star",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetFunnel: "Funnel",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetGlide: "Glide",
+	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetGrowShrink: "Grow/Shrink",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetGrowTurn: "Grow & Turn",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetGrowWithColor: "Grow With Color",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetHeart: "Heart",
 	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetHeartbeat: "Heartbeat",
+	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetHexagon: "Hexagon",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetHorizontalFigureEight: "Horizontal Figure 8",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetInvertedSquare: "Inverted Square",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetInvertedTriangle: "Inverted Triangle",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetLeft: "Left",
 	/** Presentation editor — name of an animation effect */
@@ -276,13 +344,29 @@ export const previewPptxAnimations = {
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetLoopDeLoop: "Loop de Loop",
 	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetMagnify: "Magnify",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetNeutron: "Neutron",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetOctagon: "Octagon",
+	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetOval: "Oval",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetParallelogram: "Parallelogram",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetPeanut: "Peanut",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetPeekIn: "Peek In",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetPeekOut: "Peek Out",
 	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetPentagon: "Pentagon",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetPinwheel: "Pinwheel",
+	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetPlus: "Plus",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetPointyStar: "Pointy Star",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetPulse: "Pulse",
 	/** Presentation editor — name of an animation effect */
@@ -290,19 +374,45 @@ export const previewPptxAnimations = {
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetRight: "Right",
 	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetRightTriangle: "Right Triangle",
+	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetRiseUp: "Rise Up",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetSCurve1: "S Curve 1",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetSCurve2: "S Curve 2",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetShimmer: "Shimmer",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetShrinkTurn: "Shrink & Turn",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetSineWave: "Sine Wave",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetSinkDown: "Sink Down",
 	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetSixPointStar: "6 Point Star",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetSling: "Sling",
+	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetSpin: "Spin",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetSpinner: "Spinner",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetSpiralIn: "Spiral In",
 	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetSpiralLeft: "Spiral Left",
+	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetSpiralOut: "Spiral Out",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetSpiralRight: "Spiral Right",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetSplit: "Split",
 	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetSpring: "Spring",
+	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetSquare: "Square",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetStairsDown: "Stairs Down",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetStretch: "Stretch",
 	/** Presentation editor — name of an animation effect */
@@ -312,9 +422,15 @@ export const previewPptxAnimations = {
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetSwivel: "Swivel",
 	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetSwoosh: "Swoosh",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetTeardrop: "Teardrop",
+	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetTeeter: "Teeter",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetTransparency: "Transparency",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetTrapezoid: "Trapezoid",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetTriangle: "Triangle",
 	/** Presentation editor — name of an animation effect */
@@ -328,15 +444,23 @@ export const previewPptxAnimations = {
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetUnderline: "Underline",
 	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetUnfold: "Unfold",
+	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetUp: "Up",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetVerticalFigureEight: "Vertical Figure 8",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetWave: "Wave",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetWedge: "Wedge",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetWheel: "Wheel",
 	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetWhip: "Whip",
+	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetWipe: "Wipe",
+	/** Presentation editor — name of an animation effect */
+	previewPptxAnimPresetZigzag: "Zigzag",
 	/** Presentation editor — name of an animation effect */
 	previewPptxAnimPresetZoom: "Zoom"
 }

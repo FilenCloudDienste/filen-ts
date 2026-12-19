@@ -143,14 +143,18 @@ describe("DOCX → ODT Office Math", () => {
 		expect(math).not.toContain('display="block"')
 		expect(lossy.find(feature => feature.kind === "math")).toBeUndefined()
 
-		// A replacement drawing readers that do not format formulas show (Filen's ODT reader among them).
+		// A replacement drawing readers that do not format formulas show.
 		const svg = replacement(files, "Object 1")
 
 		expect(svg).toContain("<polyline")
 		expect(svg).toMatch(/<text [^>]*font-style="italic"[^>]*>x<\/text>/u)
 		expect(manifest).toContain('manifest:full-path="ObjectReplacements/Object 1" manifest:media-type="image/svg+xml"')
 		expect(translation.origins[0]?.lossy ?? []).not.toContain("embeddedObject")
-		expect([...translation.parts.keys()].some(name => /^word\/media\/image\d+\.svg$/u.test(name))).toBe(true)
+		// Read back, the formula object is the equation again, not its replacement picture.
+		const document = decodeUtf8(translation.parts.get("word/document.xml") as Uint8Array)
+
+		expect(document).toMatch(/<m:oMath [^>]*>.*<m:f>.*<m:rad>/u)
+		expect([...translation.parts.keys()].some(name => /^word\/media\/image\d+\.svg$/u.test(name))).toBe(false)
 	})
 
 	it("writes a display equation as block math, one object for a repeated equation, a border box as menclose", async () => {

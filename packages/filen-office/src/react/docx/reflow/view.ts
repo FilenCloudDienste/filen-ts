@@ -7,7 +7,7 @@ import type { Story } from "../../../core/docx/model/story"
 import { inlineControlAround, legacyFieldOf, type ControlInfo } from "../../../core/docx/forms/controls"
 import { RevisionView } from "../../../core/docx/model/kinds"
 import { equationView } from "../../../core/docx/layout/objects"
-import { modelAuthors } from "../../../core/docx/layout/styles"
+import { ALL_REVISION_MARKS, commentShown, modelAuthors, sameRevisionMarks, type RevisionMarks } from "../../../core/docx/layout/styles"
 import type { OmmlRevisionView } from "../../../core/math/index"
 import { docxKeyBindings, docxKeyFor, type DocxKeyBindings, type HitResult, type PagedEditor } from "../../../core/docx/paged/index"
 import type { ObjectHit, ObjectHitKind } from "../../../core/docx/paged/objects"
@@ -90,6 +90,21 @@ const DEFAULT_HEIGHT = 800
 const DEFAULT_WIDTH = 400
 const TAP_SLOP = 10
 const TAP_MS = 500
+
+let reflowViews = 0
+
+// A string in a stylesheet: quotes, backslashes and control characters escaped.
+function cssString(value: string): string {
+	let out = ""
+
+	for (const char of value) {
+		const code = char.codePointAt(0) ?? 0
+
+		out += char === '"' || char === "\\" || code < 0x20 || code === 0x7f ? `\\${code.toString(16)} ` : char
+	}
+
+	return `"${out}"`
+}
 
 const REVISION_VIEWS: Readonly<Record<number, string>> = {
 	[RevisionView.Markup]: "markup",
@@ -749,7 +764,13 @@ export class ReflowView implements ReflowNodeHost {
 	// pages rest).
 	readonly starts: LiveStarts
 	private warmed = false
-	private equations: { readonly view: RevisionView; readonly value: OmmlRevisionView } | undefined
+	private equations: { readonly view: RevisionView; readonly marks: RevisionMarks; readonly value: OmmlRevisionView } | undefined
+	// The changes Show Markup leaves unmarked, as the stylesheet below has them.
+	private marksShown: RevisionMarks = ALL_REVISION_MARKS
+	private marksSheet: HTMLStyleElement | undefined
+	// Comments Show Markup hides (undefined: every one): a press on their text is no comment's.
+	private hiddenComments: ReadonlySet<string> | undefined = new Set()
+	private readonly id = ++reflowViews
 	private destroyed = false
 
 	constructor(editor: PagedEditor, scroller: HTMLElement, options: ReflowViewOptions) {
@@ -799,6 +820,12 @@ export class ReflowView implements ReflowNodeHost {
 		this.rendered(this.main)
 		this.showRevisions()
 		this.showMarks()
+		// A thread added or gone while reviewers' comments are hidden: its text's highlight follows.
+		this.cleanups.push(
+			docxComments(editor).subscribe(() => {
+				if (this.marksShown.comments !== false && this.marksShown.hiddenAuthors.size > 0) this.showUnmarked()
+			})
+		)
 		scroller.scrollTop = top + this.origin()
 
 		const listen = <K extends keyof HTMLElementEventMap>(
@@ -1651,7 +1678,7 @@ export class ReflowView implements ReflowNodeHost {
 		while (element !== null && element !== this.scroller) {
 			const comment = element instanceof HTMLElement ? element.dataset["foComment"] : undefined
 
-			if (comment !== undefined) {
+			if (comment !== undefined && this.hiddenComments?.has(comment) === false) {
 				const anchor = docxComments(this.editor).anchor(comment)
 				const story = this.storyAt(element)
 
@@ -1807,24 +1834,100 @@ export class ReflowView implements ReflowNodeHost {
 		return true
 	}
 
-	// The revision view (tracked changes shown inline, or the text as it will be or was); true when it changed.
+	// The revision view (tracked changes shown inline, or the text as it will be or was), and the changes the Markup
+	// view leaves unmarked (Show Markup); true when either changed.
 	private showRevisions(): boolean {
 		const shown = REVISION_VIEWS[this.editor.view] ?? "final"
+		const marks = this.editor.revisionMarks
+		let changed = false
 
-		if (this.scroller.dataset["foRevisions"] === shown) return false
+		if (this.scroller.dataset["foRevisions"] !== shown) {
+			this.scroller.dataset["foRevisions"] = shown
+			changed = true
+		}
 
-		this.scroller.dataset["foRevisions"] = shown
+		if (marks !== this.marksShown) {
+			// Equations and tables are drawn anew only for other marks of changes.
+			if (!sameRevisionMarks(marks, this.marksShown)) changed = true
 
-		return true
+			this.marksShown = marks
+			this.showUnmarked()
+		}
+
+		return changed
 	}
 
-	// How equations show their tracked changes now: per revision view, each author in the colour the pages and the
-	// balloons give them (one numbering of the document's reviewers for every surface, session-new ones appended).
+	// What Show Markup hides, as the pages show it: inserted and deleted text unmarked (all of it, or its hidden
+	// reviewers'), plain as the pages lay it out, and commented text unhighlighted (every comment, or the threads of
+	// its hidden reviewers), a press on it no comment's. One stylesheet of this view's own: marks carry their author
+	// (data-fo-author), commented text its comment (data-fo-comment).
+	private showUnmarked(): void {
+		const marks = this.marksShown
+		const any = `.fo-docx-reflow[data-fo-reflow-view="${String(this.id)}"]`
+		const markup = `.fo-docx-reflow[data-fo-revisions="markup"][data-fo-reflow-view="${String(this.id)}"]`
+		const authors = marks.insertionsDeletions ? [...marks.hiddenAuthors].map(name => `[data-fo-author=${cssString(name)}]`) : [""]
+		const hidden = new Set<string>()
+
+		if (marks.comments !== false && marks.hiddenAuthors.size > 0) {
+			for (const thread of docxComments(this.editor).threads()) {
+				if (commentShown(marks, thread.comment.author)) continue
+
+				hidden.add(thread.id)
+
+				for (const reply of thread.replies) hidden.add(reply.id)
+			}
+		}
+
+		this.hiddenComments = marks.comments === false ? undefined : hidden
+
+		const comments = marks.comments === false ? [""] : [...hidden].map(id => `[data-fo-comment=${cssString(id)}]`)
+		const rules: string[] = []
+
+		if (authors.length > 0) {
+			rules.push(
+				`${authors.map(author => `${markup} :is(.fo-docx-reflow-ins, .fo-docx-reflow-del)${author}`).join(",\n")} {\n\tcolor: inherit;\n\ttext-decoration: none;\n}\n`
+			)
+		}
+
+		if (comments.length > 0) {
+			rules.push(
+				`${comments.map(comment => `${any} .fo-docx-reflow-comment${comment}`).join(",\n")} {\n\tbackground: none;\n\tcursor: auto;\n}\n`,
+				`${comments.map(comment => `${any} .fo-docx-reflow-comment-ref${comment}`).join(",\n")} {\n\tdisplay: none;\n}\n`
+			)
+		}
+
+		const rule = rules.join("")
+
+		if (rule === "") {
+			this.marksSheet?.remove()
+			this.marksSheet = undefined
+
+			return
+		}
+
+		this.scroller.dataset["foReflowView"] = String(this.id)
+
+		if (this.marksSheet === undefined) {
+			this.marksSheet = this.scroller.ownerDocument.createElement("style")
+			this.scroller.prepend(this.marksSheet)
+		}
+
+		this.marksSheet.textContent = rule
+	}
+
+	// How equations show their tracked changes now: per revision view and the changes it marks, each author in the
+	// colour the pages and the balloons give them (one numbering of the document's reviewers for every surface,
+	// session-new ones appended).
 	get equationView(): OmmlRevisionView {
 		const view = this.editor.view
+		const marks = this.editor.revisionMarks
 
-		if (this.equations?.view !== view) {
-			this.equations = { view, value: { ...equationView(view), author: modelAuthors(this.editor.edits.model).index } }
+		if (this.equations?.view !== view || this.equations.marks !== marks) {
+			this.equations = {
+				view,
+				marks,
+				value: { ...equationView(view, marks), author: modelAuthors(this.editor.edits.model).index }
+			}
 		}
 
 		return this.equations.value
@@ -1867,6 +1970,7 @@ export class ReflowView implements ReflowNodeHost {
 
 		this.main.destroy()
 		this.content.remove()
+		this.marksSheet?.remove()
 		releaseGapText()
 	}
 }

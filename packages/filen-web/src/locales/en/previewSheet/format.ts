@@ -275,5 +275,55 @@ export const previewSheetFormat = {
 	previewSheetFormatFormulaHidden: "Hide formulas",
 	/** Format Cells dialog — note on the Protection tab */
 	previewSheetFormatProtectionNote:
-		"Locking cells or hiding formulas takes effect only once the sheet is protected (Review ▸ Protect sheet). Unlock the cells people should still fill in before protecting it."
+		"Locking cells or hiding formulas takes effect only once the sheet is protected (Review ▸ Protect sheet). Unlock the cells people should still fill in before protecting it.",
+	/** Spreadsheet ribbon (Home tab, Styles) — the Cell Styles gallery (button label and tooltip; also the Styles pane's heading) */
+	previewSheetCellStyles: "Cell styles",
+	/** Cell Styles gallery — section of the workbook's own styles */
+	previewSheetCellStylesGroupCustom: "Custom",
+	/** Cell Styles gallery — section of the Normal, Good, Bad and Neutral styles */
+	previewSheetCellStylesGroupGoodBadNeutral: "Good, bad and neutral",
+	/** Cell Styles gallery — section of styles such as Input, Output, Calculation and Note */
+	previewSheetCellStylesGroupDataModel: "Data and model",
+	/** Cell Styles gallery — section of the Title, Heading and Total styles */
+	previewSheetCellStylesGroupTitles: "Titles and headings",
+	/** Cell Styles gallery — section of the accent colour styles of the workbook's theme */
+	previewSheetCellStylesGroupThemed: "Themed cell styles",
+	/** Cell Styles gallery — section of the Comma, Currency and Percent styles */
+	previewSheetCellStylesGroupNumber: "Number format",
+	/** Cell Styles gallery — item that opens the New cell style dialog */
+	previewSheetCellStylesNew: "New cell style…",
+	/** Cell Styles gallery — item that shows or hides the Styles pane beside the grid */
+	previewSheetCellStylesShowPane: "Styles pane",
+	/** Styles pane — close button (accessible label and tooltip) */
+	previewSheetCellStylesPaneClose: "Close styles pane",
+	/** Styles pane — filter field placeholder and accessible label */
+	previewSheetCellStylesFilter: "Filter styles",
+	/** Styles pane — shown when no style matches the filter */
+	previewSheetCellStylesNone: "No styles match",
+	/** Styles pane — a style's menu button (accessible label), e.g. "Good actions" */
+	previewSheetCellStyleActions: "{{name}} actions",
+	/** Styles pane — menu item: the style takes the active cell's format, and the cells of the style follow */
+	previewSheetCellStyleUpdate: "Update to match selection",
+	/** New cell style dialog — title */
+	previewSheetCellStyleNewTitle: "New cell style",
+	/** New cell style dialog — description */
+	previewSheetCellStyleNewBody: "The new style takes the format of the active cell.",
+	/** New cell style dialog — name field label */
+	previewSheetCellStyleName: "Style name",
+	/** New cell style dialog — the name suggested for a new style, e.g. "Style 1" */
+	previewSheetCellStyleNameDefault: "Style {{number}}",
+	/** New cell style dialog — error: another style has the name */
+	previewSheetCellStyleNameTaken: "A style with this name already exists",
+	/** New cell style dialog — error: the name is longer than a workbook takes */
+	previewSheetCellStyleNameTooLong: "The name is too long",
+	/** New cell style dialog — error: the name holds a character a workbook cannot store (a control character) */
+	previewSheetCellStyleNameInvalid: "The name contains a character that can't be saved",
+	/** Toast — a cell style could not be made because its name is empty, too long or holds a character that can't be saved */
+	previewSheetCellStyleNameRefused: "That style name can't be used.",
+	/** Toast — the Normal style can't be redefined: every cell without a format shows it */
+	previewSheetCellStyleNormalFixed: "The Normal style can't be changed.",
+	/** Toast — the cell style asked for does not exist in this workbook */
+	previewSheetCellStyleUnknown: "That cell style isn't available.",
+	/** New cell style dialog — submit button */
+	previewSheetCellStyleCreate: "Create"
 }

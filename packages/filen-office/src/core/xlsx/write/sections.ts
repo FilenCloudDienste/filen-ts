@@ -10,7 +10,7 @@ import {
 	type XlsxSheetProtection,
 	type XlsxSheetView
 } from "../model/types"
-import { readView as readSheetView } from "../read/worksheet"
+import { readView as readSheetView, TWIPS_PER_PIXEL } from "../read/worksheet"
 import { attr, qualify, spliceAttributes } from "./markup"
 import { cellRef, formatNumber, parseRangeRef, rangeRef, readBoolean } from "./text"
 
@@ -570,12 +570,37 @@ function viewFields(view: XlsxSheetView): AttributeField[] {
 
 type Frozen = XlsxSheetView["frozen"]
 
-function activePane(frozen: NonNullable<Frozen>): string {
+// The first view's pane as written: frozen rows and columns, or a split window's position in twips (`rows` and
+// `cols` are ySplit and xSplit, 0 where that axis is not split).
+interface PaneSpec {
+	readonly state: "frozen" | "split"
+	readonly rows: number
+	readonly cols: number
+	readonly topLeftRow: number
+	readonly topLeftCol: number
+}
+
+function paneSpec(view: XlsxSheetView): PaneSpec | null {
+	const frozen = view.frozen
+
+	if (frozen !== null) return frozen.rows > 0 || frozen.cols > 0 ? { state: "frozen", ...frozen } : null
+
+	const split = view.split
+
+	if (split === undefined) return null
+
+	const rows = Math.round(split.y * TWIPS_PER_PIXEL)
+	const cols = Math.round(split.x * TWIPS_PER_PIXEL)
+
+	return rows > 0 || cols > 0 ? { state: "split", rows, cols, topLeftRow: split.topLeftRow, topLeftCol: split.topLeftCol } : null
+}
+
+function activePane(frozen: Pick<PaneSpec, "rows" | "cols">): string {
 	return frozen.rows > 0 && frozen.cols > 0 ? "bottomRight" : frozen.rows > 0 ? "bottomLeft" : "topRight"
 }
 
-// The panes a frozen split has: an active pane must be one of them.
-function paneExists(name: string, frozen: NonNullable<Frozen>): boolean {
+// The panes a split has: an active pane must be one of them.
+function paneExists(name: string, frozen: Pick<PaneSpec, "rows" | "cols">): boolean {
 	if (name === "topLeft") return true
 	if (name === "bottomRight") return frozen.rows > 0 && frozen.cols > 0
 	if (name === "bottomLeft") return frozen.rows > 0
@@ -606,13 +631,29 @@ function sameFrozen(a: Frozen, b: Frozen): boolean {
 	return a.rows === b.rows && a.cols === b.cols && a.topLeftRow === b.topLeftRow && a.topLeftCol === b.topLeftCol
 }
 
+function sameSplit(a: XlsxSheetView["split"], b: XlsxSheetView["split"]): boolean {
+	if (a === undefined || b === undefined) return a === b
+
+	return a.x === b.x && a.y === b.y && a.topLeftRow === b.topLeftRow && a.topLeftCol === b.topLeftCol
+}
+
+// A view's split window as written: frozen panes win over one.
+function shownSplit(view: XlsxSheetView): XlsxSheetView["split"] {
+	return view.frozen === null ? view.split : undefined
+}
+
+// Whether two views have the same pane (frozen or split).
+function samePane(a: XlsxSheetView, b: XlsxSheetView): boolean {
+	return sameFrozen(a.frozen, b.frozen) && sameSplit(shownSplit(a), shownSplit(b))
+}
+
 function sameSelection(a: XlsxSheetView, b: XlsxSheetView): boolean {
 	return a.activeRow === b.activeRow && a.activeCol === b.activeCol && sameRanges(a.selection, b.selection)
 }
 
 function sameViews(a: XlsxSheetView, b: XlsxSheetView): boolean {
 	return (
-		sameFrozen(a.frozen, b.frozen) &&
+		samePane(a, b) &&
 		a.topRow === b.topRow &&
 		a.leftCol === b.leftCol &&
 		sameSelection(a, b) &&
@@ -646,31 +687,32 @@ function selectionMarkup(view: XlsxSheetView, prefix: string, pane: string | und
 	return `<${qualify(prefix, "selection")}${pane === undefined ? "" : attr("pane", pane)}${attr("activeCell", cellRef(view.activeRow, view.activeCol))}${attr("sqref", sqref)}/>`
 }
 
-function frozenPaneMarkup(frozen: NonNullable<Frozen>, prefix: string, pane: string): string {
+function paneMarkup(spec: PaneSpec, prefix: string, pane: string): string {
 	return (
-		`<${qualify(prefix, "pane")}${frozen.cols > 0 ? attr("xSplit", frozen.cols) : ""}${frozen.rows > 0 ? attr("ySplit", frozen.rows) : ""}` +
-		`${attr("topLeftCell", cellRef(frozen.topLeftRow, frozen.topLeftCol))}${attr("activePane", pane)}${attr("state", "frozen")}/>`
+		`<${qualify(prefix, "pane")}${spec.cols > 0 ? attr("xSplit", spec.cols) : ""}${spec.rows > 0 ? attr("ySplit", spec.rows) : ""}` +
+		`${attr("topLeftCell", cellRef(spec.topLeftRow, spec.topLeftCol))}${attr("activePane", pane)}${attr("state", spec.state)}/>`
 	)
 }
 
 function panesMarkup(view: XlsxSheetView, prefix: string): string {
-	const frozen = view.frozen
+	const spec = paneSpec(view)
 
-	if (frozen === null || (frozen.rows === 0 && frozen.cols === 0)) return selectionMarkup(view, prefix, undefined)
+	if (spec === null) return selectionMarkup(view, prefix, undefined)
 
-	const pane = activePane(frozen)
+	const pane = activePane(spec)
 
-	return frozenPaneMarkup(frozen, prefix, pane) + selectionMarkup(view, prefix, pane)
+	return paneMarkup(spec, prefix, pane) + selectionMarkup(view, prefix, pane)
 }
 
-// The first sheetView's pane and active selection brought to the model, as a splice: a split pane the model does
-// not hold, other panes' selections and the attributes of both are kept as written.
+// The first sheetView's pane and active selection brought to the model, as a splice: a pane that reads as none,
+// other panes' selections and the attributes of both are kept as written.
 function splicePanes(document: XmlDocument, node: number, editor: XmlEditor, view: XlsxSheetView, prefix: string): void {
 	const read = readSheetView(document, node)
 	const pane = childElement(document, node, "pane")
 	const state = pane < 0 ? undefined : document.attribute(pane, "state")
-	const sourceFrozen = state === "frozen" || state === "frozenSplit"
-	const frozen = view.frozen !== null && (view.frozen.rows > 0 || view.frozen.cols > 0) ? view.frozen : null
+	const sourceState = state === "frozen" || state === "frozenSplit" ? "frozen" : (state ?? "split") === "split" ? "split" : undefined
+	const sourceRead = read.frozen !== null || read.split !== undefined
+	const frozen = paneSpec(view)
 	const selections: number[] = []
 
 	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child))
@@ -681,19 +723,19 @@ function splicePanes(document: XmlDocument, node: number, editor: XmlEditor, vie
 	let insertedPane = ""
 	let paneGone = false
 
-	if (!sameFrozen(read.frozen, view.frozen)) {
+	if (!samePane(read, view)) {
 		if (frozen === null) {
-			// Unfrozen: a frozen pane goes (a split one, which reads as no frozen pane, stays).
-			if (sourceFrozen) {
+			// No pane: one that read as frozen or split goes (one that reads as neither stays).
+			if (sourceRead) {
 				editor.remove(pane)
 				paneGone = true
 				active = undefined
 			}
 		} else if (pane < 0) {
 			active = activePane(frozen)
-			insertedPane = frozenPaneMarkup(frozen, prefix, active)
+			insertedPane = paneMarkup(frozen, prefix, active)
 		} else {
-			const keep = active !== undefined && sourceFrozen && paneExists(active, frozen) ? active : activePane(frozen)
+			const keep = active !== undefined && sourceRead && paneExists(active, frozen) ? active : activePane(frozen)
 			const set = (name: string, value: string | null): void => {
 				if (document.attribute(pane, name) === (value ?? undefined)) return
 				if (value === null) editor.removeAttribute(pane, name)
@@ -704,7 +746,8 @@ function splicePanes(document: XmlDocument, node: number, editor: XmlEditor, vie
 			set("ySplit", frozen.rows > 0 ? String(frozen.rows) : null)
 			set("topLeftCell", cellRef(frozen.topLeftRow, frozen.topLeftCol))
 			set("activePane", keep)
-			if (!sourceFrozen) set("state", "frozen")
+			// An absent state reads as a split (§18.3.1.66 default).
+			if (sourceState !== frozen.state) set("state", frozen.state)
 			active = keep
 		}
 	}
@@ -712,7 +755,7 @@ function splicePanes(document: XmlDocument, node: number, editor: XmlEditor, vie
 	// The selection the reader takes after the splice: the active pane's, else the first left. A pane the split
 	// no longer has takes its selection with it (as Excel writes only the panes that exist).
 	const before = readSelection(document, node)
-	const resplit = frozen !== null && !sameFrozen(read.frozen, view.frozen)
+	const resplit = frozen !== null && !samePane(read, view)
 	let target = -1
 	const kept = selections.filter(selection => {
 		const name = document.attribute(selection, "pane") ?? "topLeft"
@@ -804,7 +847,7 @@ export function writeSheetViews(view: XlsxSheetView, section: Uint8Array | null,
 
 	const read = readSheetView(document, node)
 
-	if (!sameFrozen(read.frozen, view.frozen) || !sameSelection(read, view)) splicePanes(document, node, editor, view, prefix)
+	if (!samePane(read, view) || !sameSelection(read, view)) splicePanes(document, node, editor, view, prefix)
 
 	return editor.changed ? editor.serialize() : (section ?? new Uint8Array(0))
 }

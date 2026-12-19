@@ -29,9 +29,11 @@ import {
 	type SheetSaveResult,
 	type SheetSessionOptions,
 	type SheetSessionSettings,
+	type SheetSplit,
 	type SheetSummary,
 	type SheetWritability
 } from "./protocol"
+import { requestedSplit, type SplitRequest } from "./split"
 import { textClipboardHtmlFeature } from "./clipboard/text"
 import { textFillFeature } from "./fill/text"
 import { textAutoCompleteFeature } from "./autoComplete/text"
@@ -85,14 +87,25 @@ declare module "./protocol" {
 			readonly topRow?: number
 			readonly leftCol?: number
 		}
+		// Gridlines and row and column headings shown or hidden (an absent one stays). A workbook writes them into the
+		// sheet's view (an OpenDocument spreadsheet's headings into every sheet's, as it holds them once); a text file,
+		// which cannot hold them, keeps them in the session.
+		"view.show": { readonly sheet: SheetId; readonly gridLines?: boolean; readonly headings?: boolean }
+		// The window split into panes that scroll on their own (SplitRequest; 0 and 0 remove it), replacing frozen
+		// panes. A workbook writes it into the sheet's view; a text file keeps it in the session.
+		"view.split": { readonly sheet: SheetId } & SplitRequest
 	}
 }
 
 export class TextSheetDocument implements SheetSessionDocument {
 	readonly kind: SheetFileKind
 	readonly date1904 = false
-	// Frozen panes, the session's alone.
+	// Frozen panes or a split window, the session's alone.
 	pane: SheetPane | null = null
+	split: SheetSplit | undefined = undefined
+	// Gridlines and headings shown, the session's alone.
+	gridLines = true
+	headings = true
 	readonly encrypted = undefined
 	settings: SheetSessionSettings
 	readonly format: CsvFormat
@@ -220,9 +233,10 @@ export class TextSheetDocument implements SheetSessionDocument {
 			cols: empty(DEFAULT_COL_WIDTH),
 			merges: new Uint32Array(0),
 			pane: this.pane,
+			split: this.split ?? null,
 			zoom: 100,
-			gridLines: true,
-			headings: true,
+			gridLines: this.gridLines,
+			headings: this.headings,
 			rightToLeft: false,
 			protection: null
 		}
@@ -802,6 +816,41 @@ export const textFeature = defineSheetFeature<TextSheetDocument>({
 					return { refused: { reason: "tooLarge" } }
 
 				context.doc.pane = rows === 0 && cols === 0 ? null : { rows, cols, firstRow, firstCol, topRow, leftCol }
+				// Frozen panes replace a split window.
+				if (context.doc.pane !== null) context.doc.split = undefined
+				context.changes.layout(TEXT_SHEET)
+
+				return null
+			}
+		},
+		// Changes no file either.
+		"view.split": {
+			info: { write: false },
+			run: (context, command) => {
+				const doc = context.doc
+				const split = requestedSplit(command, doc.split?.firstRow ?? 0, doc.split?.firstCol ?? 0)
+
+				if (split === "refused") return { refused: { reason: "tooLarge" } }
+
+				doc.split = split ?? undefined
+				if (split !== null) doc.pane = null
+				context.changes.layout(TEXT_SHEET)
+
+				return null
+			}
+		},
+		// Changes no file either.
+		"view.show": {
+			info: { write: false },
+			run: (context, command) => {
+				const doc = context.doc
+				const gridLines = command.gridLines ?? doc.gridLines
+				const headings = command.headings ?? doc.headings
+
+				if (gridLines === doc.gridLines && headings === doc.headings) return null
+
+				doc.gridLines = gridLines
+				doc.headings = headings
 				context.changes.layout(TEXT_SHEET)
 
 				return null

@@ -57,6 +57,15 @@ export function ShapesOverlay(props: PdfToolOverlayProps) {
 	)
 }
 
+export function MeasureOverlay(props: PdfToolOverlayProps) {
+	return (
+		<PdfAnnotationLayer
+			{...props}
+			mode="measure"
+		/>
+	)
+}
+
 export function StampOverlay(props: PdfToolOverlayProps) {
 	return (
 		<PdfAnnotationLayer
@@ -71,6 +80,15 @@ export function NoteOverlay(props: PdfToolOverlayProps) {
 		<PdfAnnotationLayer
 			{...props}
 			mode="note"
+		/>
+	)
+}
+
+export function AttachOverlay(props: PdfToolOverlayProps) {
+	return (
+		<PdfAnnotationLayer
+			{...props}
+			mode="attach"
 		/>
 	)
 }

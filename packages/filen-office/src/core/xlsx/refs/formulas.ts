@@ -1,12 +1,18 @@
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS } from "../../sheet/protocol"
 import {
 	formulaTranslator,
+	holdsRelativeReference,
 	pointsInto,
+	heldEnd,
+	heldOffsets,
+	relativeAxis,
+	relativeEnds,
 	renameNameInFormula,
 	renameSheetInFormula,
 	rewriteFormula,
 	sameSheet,
 	shiftFormula,
+	shiftHeldEnd,
 	shiftSpan
 } from "../../sheet/refs/formulaRefs"
 import type { AxisShift } from "./axis"
@@ -26,6 +32,9 @@ import { rewriteStructured, type TableEdit } from "./structured"
 // - a sheet moved: a 3-D span whose ends swapped order is written in sheet order.
 // - a defined name renamed: references to it name it anew, where they resolve to it (a local name hides a workbook
 //   name of the same name on its sheet).
+// - a defined name's relative references (shiftName) read from each formula's cell: rows or columns inserted,
+//   deleted or shifted leave their relative coordinates as written (the cell they read moves with the formula)
+//   while absolute ones move; cells moved leave any reference with a relative coordinate as written.
 // Structured references (Table1[Col]) name tables and columns, not cells: they become #REF! only when their
 // table or a column they name is deleted.
 
@@ -214,7 +223,19 @@ export class FormulaShift {
 	// The formula after the edit; the same string when nothing changed. `table`: the table whose formula this is
 	// (unqualified structured references name it).
 	shift(text: string, own: string | null, table: string | null = null): string {
-		let out = this.mayChange(text, own) ? this.shiftReferences(text, own) : text
+		return this.shifted(text, own, table, false)
+	}
+
+	// A defined name's formula after the edit: its relative coordinates read from the cell of each formula using the
+	// name, and stay as written.
+	shiftName(text: string, own: string | null): string {
+		const op = this.op
+
+		return this.shifted(text, own, null, (op.kind === "axis" || op.kind === "moveCells") && holdsRelativeReference(text))
+	}
+
+	private shifted(text: string, own: string | null, table: string | null, offsets: boolean): string {
+		let out = this.mayChange(text, own) ? this.shiftReferences(text, own, offsets) : text
 
 		if (this.tables.size > 0 && out.includes("[")) {
 			const rewritten = rewriteStructured(out, table, this.tables)
@@ -233,17 +254,18 @@ export class FormulaShift {
 		return this.shift(rows === 0 && cols === 0 ? text : formulaTranslator(text)(rows, cols), own)
 	}
 
-	private shiftReferences(text: string, own: string | null): string {
+	// `offsets`: a defined name's formula holding relative references (shiftName).
+	private shiftReferences(text: string, own: string | null, offsets: boolean): string {
 		const op = this.op
 
 		switch (op.kind) {
 			case "axis":
-				if (op.shift.band !== undefined) return bandShift(text, own, op.target, op.shift)
+				if (op.shift.band !== undefined) return bandShift(text, own, op.target, op.shift, offsets)
 
 				// A formula on the edited sheet without sheet names: the quick scan, else the parser.
 				return (
-					(own !== null && sameSheet(own, op.target) ? quickShift(text, op.shift) : null) ??
-					shiftFormula(text, own ?? NO_SHEET, op.target, op.shift).formula
+					(own !== null && !offsets && sameSheet(own, op.target) ? quickShift(text, op.shift) : null) ??
+					shiftFormula(text, own ?? NO_SHEET, op.target, op.shift, offsets).formula
 				)
 			case "renameSheet":
 				return renameSheetInFormula(text, op.target, op.name)
@@ -287,7 +309,12 @@ export class FormulaShift {
 				return out.includes(DELETED_PREFIX) ? out.replaceAll(DELETED_PREFIX, "#REF!") : out
 			}
 			case "moveCells":
-				return rewriteFormula(text, ref => moveReference(ref, own, op.move))
+				// Whether a cut takes a name's area cannot be told from offsets: such a reference stays as written.
+				return rewriteFormula(text, ref =>
+					offsets && ref.area !== null && (relativeAxis(ref.area, "rows") || relativeAxis(ref.area, "cols"))
+						? undefined
+						: moveReference(ref, own, op.move)
+				)
 			case "moveSheet":
 				return rewriteFormula(text, ref => {
 					if (ref.external || ref.sheet === null || ref.lastSheet === null) return undefined
@@ -301,8 +328,8 @@ export class FormulaShift {
 	}
 }
 
-// A formula on `own` after cells of `target` were shifted in a band (shift.band set).
-function bandShift(text: string, own: string | null, target: string, shift: AxisShift): string {
+// A formula on `own` after cells of `target` were shifted in a band (shift.band set). `offsets`: as shiftFormula's.
+function bandShift(text: string, own: string | null, target: string, shift: AxisShift, offsets: boolean): string {
 	const onTarget = own !== null && sameSheet(own, target)
 	const band = shift.band
 
@@ -313,12 +340,19 @@ function bandShift(text: string, own: string | null, target: string, shift: Axis
 	return rewriteFormula(text, ref => {
 		const area = ref.area
 
-		if (area === null || area.kind !== "cell" || !pointsInto(ref, onTarget, target)) return undefined
+		if (area === null || area.kind !== "cell" || !pointsInto(ref, onTarget, target) || (offsets && relativeEnds(area, shift.axis)))
+			return undefined
 
 		const crossLow = rows ? Math.min(area.startCol, area.endCol) : Math.min(area.startRow, area.endRow)
 		const crossHigh = rows ? Math.max(area.startCol, area.endCol) : Math.max(area.startRow, area.endRow)
 
 		if (crossLow < band.start || crossHigh > band.end) return undefined
+
+		if (offsets && heldEnd(area, shift.axis)) {
+			const held = shiftHeldEnd(area, shift, rows ? SHEET_MAX_ROWS : SHEET_MAX_COLS)
+
+			return held === area ? undefined : { ...ref, area: held }
+		}
 
 		const start = rows ? area.startRow : area.startCol
 		const end = rows ? area.endRow : area.endCol
@@ -330,10 +364,10 @@ function bandShift(text: string, own: string | null, target: string, shift: Axis
 
 		if (nextStart === start && nextEnd === end) return undefined
 
-		return {
-			...ref,
-			area: rows ? { ...area, startRow: nextStart, endRow: nextEnd } : { ...area, startCol: nextStart, endCol: nextEnd }
-		}
+		const next = rows ? { ...area, startRow: nextStart, endRow: nextEnd } : { ...area, startCol: nextStart, endCol: nextEnd }
+		const held = offsets ? heldOffsets(area, next) : next
+
+		return held === area ? undefined : { ...ref, area: held }
 	})
 }
 

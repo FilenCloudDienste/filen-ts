@@ -35,6 +35,7 @@ import { presentationSaveEdits, type PresentationSaveSource } from "@/features/d
 import { autosaveTier, type AutosaveTier } from "@/features/presentation/lib/autosavePolicy"
 import type { PresentationZoomChange } from "@/features/presentation/lib/zoom"
 import type { SelectionPaneStore } from "@/features/presentation/lib/selectionPane"
+import type { AccessibilityPaneStore } from "@/features/presentation/lib/accessibilityPane"
 import { usePresentationAutosave } from "@/features/presentation/hooks/usePresentationAutosave"
 import type { PresentationClipboardCommands } from "@/features/presentation/hooks/usePresentationClipboard"
 import { sdkApi } from "@/lib/sdk/client"
@@ -129,6 +130,8 @@ export interface PresentationEditorView {
 	readonly startPresenter?: (from: ShowFrom) => void
 	// Rehearse Timings (the Slide Show tab).
 	readonly startRehearsal?: () => void
+	// Record Slide Show (the Slide Show tab), where the deck can keep narration.
+	readonly startRecording?: (() => void) | undefined
 	// Saves now (the overlay's save, as Mod+S).
 	readonly save: () => void
 	// Opens the section dialog for a new section at the current slide, or to rename its section.
@@ -184,6 +187,8 @@ export interface PresentationEditorScope {
 	readonly clipboard?: PresentationClipboardCommands
 	// The Selection Pane's state for this editor (lib/selectionPane.ts): Home ▸ Arrange and the Arrange tab open it.
 	readonly selectionPane?: SelectionPaneStore
+	// The Accessibility pane's state for this editor (lib/accessibilityPane.ts): Review ▸ Check Accessibility opens it.
+	readonly accessibilityPane?: AccessibilityPaneStore
 }
 
 export const PresentationEditorContext = createContext<PresentationEditorScope | null>(null)

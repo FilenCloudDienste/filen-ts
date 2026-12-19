@@ -96,7 +96,8 @@ function shapeCommit(kind: ShapeKind, placed: RectPlaced): ShapeCommit {
 		: { kind, page: placed.page, rect: placed.rect }
 }
 
-export function shapePointer(state: ShapeState, event: ToolPointer): ToolStep<ShapeState, ShapeCommit> {
+// `clickPlaces` false: a line commits only when dragged (a click without a drag places nothing).
+export function shapePointer(state: ShapeState, event: ToolPointer, clickPlaces = true): ToolStep<ShapeState, ShapeCommit> {
 	if (state.kind !== "Line") {
 		const step = rectToolPointer(state, event, SHAPE_SIZE)
 
@@ -121,6 +122,8 @@ export function shapePointer(state: ShapeState, event: ToolPointer): ToolStep<Sh
 		}
 		case "up": {
 			if (line === null) return { state }
+
+			if (!line.dragged && !clickPlaces) return { state: { ...state, line: null } }
 
 			const to = line.dragged ? line.to : clampPoint([line.from[0] + LINE_LENGTH, line.from[1]], event.box)
 
