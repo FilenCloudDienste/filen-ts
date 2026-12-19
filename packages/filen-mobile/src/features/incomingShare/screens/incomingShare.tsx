@@ -27,7 +27,7 @@ import Text from "@/components/ui/text"
 import Ionicons from "@expo/vector-icons/Ionicons"
 import logger from "@/lib/logger"
 import { uploadNameOrOwn } from "@/lib/uploadNames"
-import { isIncomingShareLoading, incomingShareAction } from "@/features/incomingShare/utils"
+import { isIncomingShareLoading, incomingShareAction, isStagedShareFile } from "@/features/incomingShare/utils"
 
 type UploadableSharePayload = ResolvedSharePayload & {
 	contentUri: string
@@ -35,7 +35,7 @@ type UploadableSharePayload = ResolvedSharePayload & {
 }
 
 function Payload({ payload }: { payload: UploadableSharePayload }) {
-	const previewType = payload.contentUri.startsWith("file://") ? getPreviewType(payload.originalName) : null
+	const previewType = getPreviewType(payload.originalName)
 
 	return (
 		<ListRow
@@ -123,7 +123,7 @@ function IncomingShare() {
 	const isOnline = useIsOnline()
 
 	const payloads = resolvedSharedPayloads.filter(
-		(payload): payload is UploadableSharePayload => Boolean(payload.contentUri) && Boolean(payload.originalName)
+		(payload): payload is UploadableSharePayload => isStagedShareFile(payload.contentUri) && Boolean(payload.originalName)
 	)
 
 	// One decision drives both the confirm button and the offline notice — see incomingShareAction.
@@ -159,7 +159,8 @@ function IncomingShare() {
 	const clear = useCallback(async (paylodsToClear: ResolvedSharePayload[]) => {
 		await run(() => {
 			for (const payload of paylodsToClear) {
-				if (!payload.contentUri) {
+				// A web link's address is not a file, and a throw here would leave the rest staged.
+				if (!isStagedShareFile(payload.contentUri)) {
 					continue
 				}
 

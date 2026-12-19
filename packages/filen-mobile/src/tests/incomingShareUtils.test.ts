@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { isIncomingShareLoading, incomingShareAction } from "@/features/incomingShare/utils"
+import { isIncomingShareLoading, incomingShareAction, isStagedShareFile } from "@/features/incomingShare/utils"
 
 const base = {
 	isResolving: false,
@@ -69,5 +69,28 @@ describe("incomingShareAction", () => {
 		// connectivity for a share that simply carried nothing uploadable.
 		expect(incomingShareAction({ hasPayloads: false, isOnline: false })).toBe("none")
 		expect(incomingShareAction({ hasPayloads: false, isOnline: true })).toBe("none")
+	})
+})
+
+describe("isStagedShareFile", () => {
+	it("accepts files staged by either platform", () => {
+		// iOS share extension (URL.absoluteString) and Android (java.io.File.toURI()).
+		expect(isStagedShareFile("file:///private/var/mobile/Containers/Shared/AppGroup/x/Library/Caches/expo-sharing/u/doc.pdf")).toBe(
+			true
+		)
+		expect(isStagedShareFile("file:/data/user/0/io.filen.app/cache/expo-sharing/u/doc.pdf")).toBe(true)
+		expect(isStagedShareFile("FILE:///tmp/doc.pdf")).toBe(true)
+	})
+
+	it("rejects a shared web link resolved to its address (regression: Safari PDF listed twice, save failed)", () => {
+		expect(isStagedShareFile("https://example.com/files/doc.pdf?download=1")).toBe(false)
+		expect(isStagedShareFile("http://example.com/doc.pdf")).toBe(false)
+	})
+
+	it("rejects missing and other schemes", () => {
+		expect(isStagedShareFile(undefined)).toBe(false)
+		expect(isStagedShareFile(null)).toBe(false)
+		expect(isStagedShareFile("")).toBe(false)
+		expect(isStagedShareFile("content://media/external/file/1")).toBe(false)
 	})
 })

@@ -31,6 +31,18 @@ export function isIncomingShareLoading({
 }
 
 /**
+ * Whether a resolved share payload is a file staged on the device, the only kind that can be uploaded.
+ *
+ * A shared web link resolves to its http(s) address as `contentUri`, with the server's suggested name
+ * and Content-Length. Safari shares a downloaded PDF as both the file and its address, so listing the
+ * address showed a second entry of the same size that no File handle can open. iOS stages files as
+ * `file://` URLs, Android as `File.toURI()` (`file:/…`), hence the scheme check without the slashes.
+ */
+export function isStagedShareFile(contentUri: string | null | undefined): contentUri is string {
+	return typeof contentUri === "string" && contentUri.slice(0, 5).toLowerCase() === "file:"
+}
+
+/**
  * What the screen offers for the resolved payloads.
  *
  * The confirm button and the offline notice are two halves of ONE decision: the notice exists
