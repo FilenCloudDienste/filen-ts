@@ -1,0 +1,396 @@
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
+import { describe, expect, it, vi } from "vitest"
+import { bytesSource } from "@filen/office/core/opc"
+import { buildDocxModel, openDocxPackage } from "@filen/office/core/docx"
+import { DocxEditorSession, docxSchema, openDocxEditContext } from "@filen/office/core/docx/edit"
+import type { ResolvedRunProps, ResolvedShading } from "@filen/office/core/docx"
+import type { PagedEditor } from "@filen/office/core/docx/paged"
+import type { DocxObjectPress } from "@filen/office/react/docx/editor"
+import { MacroBridgeRefusal } from "@/features/office/macros/bridge"
+import { macroTriggerHidden } from "@/features/office/macros/runController"
+import {
+	DocxMacroHost,
+	DocxMacroSource,
+	docxMacroButtonPress,
+	macroButtonReference,
+	type DocxMacroHostHooks
+} from "@/features/preview/lib/docxMacroHost"
+
+// The Word editor's side of macro runs: one transaction per run on the main story, committed as one undo step;
+// autosave held and the chrome inert through the controller's hooks; [Keep changes] through the user's save; and the
+// MACROBUTTON double click as the only trigger, refused on hidden or invisible fields.
+
+vi.mock("@/lib/log", () => ({ log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }))
+
+const PLAIN = new Uint8Array(readFileSync(join(process.cwd(), "../filen-office/src/tests/fixtures/01-plain.docx")))
+const signal = new AbortController().signal
+
+async function openSession(): Promise<DocxEditorSession> {
+	const opened = await openDocxPackage(bytesSource(PLAIN))
+
+	if (!opened.ok) {
+		throw new Error(opened.reason)
+	}
+
+	return new DocxEditorSession(await openDocxEditContext(opened.package, await buildDocxModel(opened.package)))
+}
+
+function textOf(session: DocxEditorSession): string {
+	const doc = session.state.doc
+
+	return doc.textBetween(0, doc.content.size, "\n", "")
+}
+
+// The parts of a paged editor the host reads.
+function fakeEditor(session: DocxEditorSession): PagedEditor {
+	return {
+		body: { session },
+		sessions: [session],
+		activeStory: session.story.story.index,
+		state: session.state
+	} as unknown as PagedEditor
+}
+
+function hooks(overrides: Partial<DocxMacroHostHooks> = {}): DocxMacroHostHooks & { paused: boolean[]; inert: boolean[] } {
+	const paused: boolean[] = []
+	const inert: boolean[] = []
+
+	return {
+		paused,
+		inert,
+		fileName: () => "report.docm",
+		setAutosavePaused: value => {
+			paused.push(value)
+		},
+		setChromeInert: value => {
+			inert.push(value)
+		},
+		save: () => Promise.resolve(true),
+		...overrides
+	}
+}
+
+async function settle<T>(value: T | Promise<T>): Promise<T> {
+	return await value
+}
+
+describe("the Word macro host", () => {
+	it("applies a run's writes as one undo step and takes it back on [Undo run]", async () => {
+		const session = await openSession()
+		const host = new DocxMacroHost()
+		const before = textOf(session)
+
+		host.connect(hooks())
+		host.attach(fakeEditor(session))
+
+		const { adapter } = host
+
+		if (adapter.kind !== "docx") throw new Error("not the docx adapter")
+
+		expect(adapter.init(undefined)).toEqual({ host: "docx", workbookName: "report.docm" })
+
+		adapter.beginGroup(() => undefined)
+
+		const replaced = await settle(adapter.docx.replace({ from: 0, to: 0, text: "Macro " }, signal))
+
+		expect(replaced).not.toBeInstanceOf(MacroBridgeRefusal)
+		// Nothing reaches the session before the run ends.
+		expect(textOf(session)).toBe(before)
+
+		const read = await settle(adapter.docx.read({ from: 0, to: 6 }, signal))
+
+		expect(read).toMatchObject({ text: "Macro " })
+		expect(await adapter.endGroup("commit")).toBe("changed")
+		expect(textOf(session)).toBe(`Macro ${before}`)
+
+		await adapter.undoRun()
+		expect(textOf(session)).toBe(before)
+		// Only once.
+		await expect(adapter.undoRun()).rejects.toThrow()
+	})
+
+	it("drops a rolled-back run and reports a run with no change as unchanged", async () => {
+		const session = await openSession()
+		const host = new DocxMacroHost()
+		const before = textOf(session)
+
+		host.attach(fakeEditor(session))
+
+		const { adapter } = host
+
+		if (adapter.kind !== "docx") throw new Error("not the docx adapter")
+
+		adapter.beginGroup(() => undefined)
+		await settle(adapter.docx.replace({ from: 0, to: 0, text: "x" }, signal))
+		expect(await adapter.endGroup("rollback")).toBe("unchanged")
+		expect(textOf(session)).toBe(before)
+
+		adapter.beginGroup(() => undefined)
+		expect(await adapter.endGroup("commit")).toBe("unchanged")
+	})
+
+	it("refuses calls outside a run and a range past the story", async () => {
+		const session = await openSession()
+		const host = new DocxMacroHost()
+
+		host.attach(fakeEditor(session))
+
+		const { adapter } = host
+
+		if (adapter.kind !== "docx") throw new Error("not the docx adapter")
+
+		expect(await settle(adapter.docx.read({ from: 0, to: 1 }, signal))).toBeInstanceOf(MacroBridgeRefusal)
+
+		adapter.beginGroup(() => undefined)
+		expect(await settle(adapter.docx.read({ from: 0, to: 10_000_000 }, signal))).toBeInstanceOf(MacroBridgeRefusal)
+		expect(await adapter.endGroup("commit")).toBe("unchanged")
+	})
+
+	it("applies nothing when the editor was reopened during the run", async () => {
+		const session = await openSession()
+		const other = await openSession()
+		const host = new DocxMacroHost()
+		const before = textOf(session)
+
+		host.attach(fakeEditor(session))
+
+		const { adapter } = host
+
+		if (adapter.kind !== "docx") throw new Error("not the docx adapter")
+
+		adapter.beginGroup(() => undefined)
+		await settle(adapter.docx.replace({ from: 0, to: 0, text: "x" }, signal))
+		host.attach(fakeEditor(other))
+		expect(await settle(adapter.docx.replace({ from: 0, to: 0, text: "y" }, signal))).toBeInstanceOf(MacroBridgeRefusal)
+		expect(await adapter.endGroup("commit")).toBe("unchanged")
+		expect(textOf(session)).toBe(before)
+		expect(textOf(other)).toBe(before)
+	})
+
+	it("passes autosave, chrome and [Keep changes] to the editor's hooks", async () => {
+		const host = new DocxMacroHost()
+		const connected = hooks({ save: () => Promise.resolve(false) })
+
+		host.connect(connected)
+
+		const { adapter } = host
+
+		adapter.pauseAutosave()
+		adapter.setChromeInert(true)
+		adapter.setChromeInert(false)
+		adapter.resumeAutosave()
+		expect(connected.paused).toEqual([true, false])
+		expect(connected.inert).toEqual([true, false])
+		// Nothing unsaved: already stored.
+		await expect(adapter.save()).resolves.toBeUndefined()
+	})
+
+	it("holds [Keep changes] until the document is stored", async () => {
+		const session = await openSession()
+		const host = new DocxMacroHost()
+		const saves: ((stored: boolean) => void)[] = []
+
+		host.connect(
+			hooks({
+				save: () => new Promise<boolean>(resolve => saves.push(resolve))
+			})
+		)
+		host.attach(fakeEditor(session))
+
+		const { adapter } = host
+
+		if (adapter.kind !== "docx") throw new Error("not the docx adapter")
+
+		adapter.beginGroup(() => undefined)
+		await settle(adapter.docx.replace({ from: 0, to: 0, text: "Macro " }, signal))
+		expect(await adapter.endGroup("commit")).toBe("changed")
+
+		// A save that could not start, failed or was refused keeps the prompt.
+		const failed = adapter.save()
+
+		expect(saves).toHaveLength(1)
+		saves.shift()?.(false)
+		await expect(failed).rejects.toThrow()
+
+		// Held until the save it asked for stored the file.
+		let held = true
+		const kept = adapter.save().then(() => {
+			held = false
+		})
+
+		await Promise.resolve()
+		expect(held).toBe(true)
+		session.markSaved()
+		saves.shift()?.(true)
+		await kept
+		expect(held).toBe(false)
+
+		// Saved already, the prompt answered again: nothing is saved.
+		await expect(adapter.save()).resolves.toBeUndefined()
+		expect(saves).toHaveLength(0)
+	})
+})
+
+describe("MACROBUTTON triggers", () => {
+	const PAGE = { width: 816, height: 1056 }
+
+	// The field's effective run properties (what the session resolves from its styles and direct formatting).
+	interface Drawn {
+		readonly run?: Partial<ResolvedRunProps>
+		readonly paragraphShading?: ResolvedShading
+		readonly page?: string
+	}
+
+	function fieldEditor(instruction: string, result = "", drawn: Drawn = {}) {
+		const field = docxSchema.nodes.field.create({ instruction, result })
+		const doc = docxSchema.nodes.doc.create(null, docxSchema.nodes.paragraph.create(null, [field]))
+		const run = { vanish: false, specVanish: false, color: undefined, highlight: undefined, shading: undefined, ...drawn.run }
+		const formats = { paragraph: () => ({ props: { shading: drawn.paragraphShading } }), resolvedRun: () => run }
+
+		return {
+			activeStory: 0,
+			state: { doc },
+			session: { formats },
+			layout: { pageColor: () => drawn.page ?? "" }
+		} as unknown as PagedEditor
+	}
+
+	function press(clicks: number, box = { x: 100, y: 100, width: 80, height: 16 }, part?: string): DocxObjectPress {
+		return {
+			hit: { kind: "field", story: 0, pos: 1, box, ...(part === undefined ? {} : { part }) },
+			page: 0,
+			x: 0,
+			y: 0,
+			clientX: 0,
+			clientY: 0,
+			pointerType: "mouse",
+			pointerId: 1,
+			clicks,
+			shiftKey: false
+		}
+	}
+
+	it("start only on a double click of a MACROBUTTON field", () => {
+		const editor = fieldEditor(' MACROBUTTON Module1.Hello "Click me" ')
+
+		expect(docxMacroButtonPress(editor, press(1), PAGE)).toBeUndefined()
+		expect(docxMacroButtonPress(fieldEditor(" PAGE "), press(2), PAGE)).toBeUndefined()
+		expect(docxMacroButtonPress(editor, press(2, undefined, "toc"), PAGE)).toBeUndefined()
+
+		const button = docxMacroButtonPress(editor, press(2), PAGE)
+
+		expect(button?.name).toBe("Module1.Hello")
+		expect(button !== undefined && macroTriggerHidden(button.shape)).toBe(false)
+	})
+
+	it("refuse a field that is hidden, shows nothing, has no size or lies off the page", () => {
+		const button = ' MACROBUTTON Hello "Click me" '
+		const cases = [
+			// Hidden however it is (direct formatting or a style), and special-hidden.
+			docxMacroButtonPress(fieldEditor(button, "", { run: { vanish: true } }), press(2), PAGE),
+			docxMacroButtonPress(fieldEditor(button, "", { run: { specVanish: true } }), press(2), PAGE),
+			// Drawn in the colour behind it: the page, the paragraph's shading, its highlight; or a transparent fill.
+			docxMacroButtonPress(fieldEditor(button, "", { run: { color: "FFFFFF" } }), press(2), PAGE),
+			docxMacroButtonPress(fieldEditor(button, "", { run: { color: "112233" }, page: "112233" }), press(2), PAGE),
+			docxMacroButtonPress(
+				fieldEditor(button, "", {
+					run: { color: "000000" },
+					paragraphShading: { pattern: "clear", color: undefined, fill: "000000" }
+				}),
+				press(2),
+				PAGE
+			),
+			docxMacroButtonPress(fieldEditor(button, "", { run: { color: "FFFF00", highlight: "FFFF00" } }), press(2), PAGE),
+			docxMacroButtonPress(fieldEditor(button, "", { run: { textEffects: { fill: { kind: "none" } } } }), press(2), PAGE),
+			docxMacroButtonPress(
+				fieldEditor(button, "", { run: { textEffects: { fill: { kind: "solid", color: 0x00000010 } } } }),
+				press(2),
+				PAGE
+			),
+			docxMacroButtonPress(fieldEditor(' MACROBUTTON Hello "   " '), press(2), PAGE),
+			docxMacroButtonPress(fieldEditor(' MACROBUTTON Hello "Click" '), press(2, { x: 10, y: 10, width: 0, height: 16 }), PAGE),
+			docxMacroButtonPress(fieldEditor(' MACROBUTTON Hello "Click" '), press(2, { x: 5000, y: 10, width: 40, height: 16 }), PAGE),
+			docxMacroButtonPress(fieldEditor(' MACROBUTTON Hello "Click" '), press(2), undefined)
+		]
+
+		for (const button of cases) {
+			expect(button).toBeDefined()
+			expect(button !== undefined && macroTriggerHidden(button.shape)).toBe(true)
+		}
+	})
+
+	it("allow a field drawn to stand out", () => {
+		const button = ' MACROBUTTON Hello "Click me" '
+		const cases = [
+			fieldEditor(button, "", { run: { color: "000000" } }),
+			fieldEditor(button, "", { run: { color: "FFFFFF" }, page: "000000" }),
+			fieldEditor(button, "", { run: { color: "FFFFFF", highlight: "0000FF" } }),
+			fieldEditor(button, "", { run: { textEffects: { fill: { kind: "solid", color: 0xff0000ff } } } })
+		]
+
+		for (const editor of cases) {
+			const pressed = docxMacroButtonPress(editor, press(2), PAGE)
+
+			expect(pressed !== undefined && macroTriggerHidden(pressed.shape)).toBe(false)
+		}
+	})
+
+	it("resolve the macro name to this project's procedure", () => {
+		expect(macroButtonReference("Hello", "Project")).toEqual({ procedure: "Hello" })
+		expect(macroButtonReference("Module1.Hello", "Project")).toEqual({ module: "Module1", procedure: "Hello" })
+		expect(macroButtonReference("project.Module1.Hello", "Project")).toEqual({ module: "Module1", procedure: "Hello" })
+		// A global template's macro is not in this file.
+		expect(macroButtonReference("Normal.NewMacros.Hello", "Project")).toBeUndefined()
+		expect(macroButtonReference("Project.Module1.Hello", undefined)).toBeUndefined()
+		expect(macroButtonReference("a..b", "Project")).toBeUndefined()
+		expect(macroButtonReference("a.b.c.d", "Project")).toBeUndefined()
+	})
+})
+
+describe("the Word document's macro source", () => {
+	it("reads nothing until the reader's fact, and nothing for a file without a project", async () => {
+		const none = new DocxMacroSource(PLAIN)
+		const pending = none.read()
+
+		none.facts(false)
+		expect(await pending).toBeNull()
+
+		const docm = new DocxMacroSource(PLAIN)
+		const read = docm.read()
+
+		docm.facts(true)
+		expect((await read)?.input.byteLength).toBe(PLAIN.byteLength)
+
+		// After a save, the stored file is what is read.
+		const saved = new Uint8Array([1, 2, 3])
+
+		docm.saved(saved)
+		expect((await docm.read())?.input).toEqual(saved)
+		// A file without a project keeps no saved copy.
+		none.saved(saved)
+		expect(await none.read()).toBeNull()
+		// The first fact counts.
+		docm.facts(false)
+		expect(await docm.read()).not.toBeNull()
+	})
+
+	it("takes a held package only once a project is known, and reads nothing when it cannot", async () => {
+		const take = vi.fn(() => Promise.resolve(PLAIN))
+		const held = new DocxMacroSource(take)
+
+		held.facts(false)
+		expect(await held.read()).toBeNull()
+		expect(take).not.toHaveBeenCalled()
+
+		const project = new DocxMacroSource(take)
+
+		project.facts(true)
+		expect((await project.read())?.input.byteLength).toBe(PLAIN.byteLength)
+
+		const dropped = new DocxMacroSource(() => Promise.reject(new Error("dropped")))
+
+		dropped.facts(true)
+		expect(await dropped.read()).toBeNull()
+	})
+})

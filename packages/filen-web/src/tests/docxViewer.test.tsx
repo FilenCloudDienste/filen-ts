@@ -157,6 +157,7 @@ function opened(info: { gate?: ("protected" | "signed")[]; comments?: number; re
 		type: "opened",
 		info: {
 			variant: "docx",
+			project: false,
 			gate: info.gate ?? [],
 			estimatedPages: 1,
 			pageWidth: 816,

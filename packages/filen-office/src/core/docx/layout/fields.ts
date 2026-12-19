@@ -3,7 +3,7 @@ import { Item } from "../model/kinds"
 import { canonicalStyleName } from "../styles/styles"
 import { Ns } from "../model/namespaces"
 import type { StoryPart } from "../model/part"
-import { macroButtonText } from "../model/macroButton"
+import { macroButtonHidden, macroButtonName, macroButtonText, macroButtonTextShown } from "../model/macroButton"
 import { englishCardinal, englishLanguage, englishOrdinal, formatNumber } from "../numbering/formats"
 import type { ResolvedLanguage } from "../props/types"
 
@@ -134,7 +134,7 @@ export function fieldInfo(instruction: string, part?: StoryPart, item = -1): Fie
 	return { kind, format }
 }
 
-export { macroButtonText }
+export { macroButtonHidden, macroButtonName, macroButtonText, macroButtonTextShown }
 
 // The key a STYLEREF's style is looked up by: 1-9 stand for Heading 1-9, names match in any case and spacing.
 export function styleRefKey(style: string): string {

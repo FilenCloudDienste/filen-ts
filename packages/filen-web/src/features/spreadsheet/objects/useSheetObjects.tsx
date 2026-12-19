@@ -11,7 +11,14 @@ import type {
 	SheetKeyBindings,
 	SheetShortcut
 } from "@filen/office/react/sheet"
-import { SheetObjects, objectAt, objectInView, type SheetDrawingObject, type SheetObjectSource } from "@filen/office/react/sheet/drawings"
+import {
+	SheetObjects,
+	objectAt,
+	objectInView,
+	type DrawingMacroArea,
+	type SheetDrawingObject,
+	type SheetObjectSource
+} from "@filen/office/react/sheet/drawings"
 import { InputDialog } from "@/components/dialogs/inputDialog"
 import { ContextMenuItem, ContextMenuSub, ContextMenuSubContent, ContextMenuSubTrigger } from "@/components/ui/context-menu"
 import { DriveFilePickerDialog } from "@/features/drive/components/driveFilePickerDialog"
@@ -58,6 +65,16 @@ export interface SheetObjectsOptions {
 	onEditObject?: ((object: SheetDrawingObject) => void) | undefined
 	// The grid's keys as the user has them bound: undo and redo act on them with an object selected too.
 	bindings?: SheetKeyBindings | undefined
+	// While the workbook's macros may run: a click on an object carrying a macro.
+	onMacroClick?:
+		| ((
+				object: SheetDrawingObject,
+				element: HTMLElement,
+				macro: string,
+				area: DrawingMacroArea | undefined,
+				drawn: { readonly width: number; readonly height: number } | undefined
+		  ) => void)
+		| undefined
 }
 
 interface TakeDeps {
@@ -136,7 +153,8 @@ export function useSheetObjects({
 	ods,
 	renderChart,
 	onEditObject,
-	bindings
+	bindings,
+	onMacroClick
 }: SheetObjectsOptions): SheetBodyExtension {
 	const { t } = useTranslation(["preview", "common"])
 	const model = grid.model
@@ -491,6 +509,7 @@ export function useSheetObjects({
 						return renderChart?.(object, width, height, scale)
 					}}
 					{...(bindings === undefined ? {} : { bindings })}
+					{...(onMacroClick === undefined ? {} : { onMacroClick })}
 					label={object => objectLabel(object, key => t(key))}
 				/>
 			),

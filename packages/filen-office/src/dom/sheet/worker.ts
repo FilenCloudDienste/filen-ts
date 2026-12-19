@@ -107,6 +107,8 @@ export function serveSheetWorker(scope: SheetWorkerScope, opener: SheetOpener, j
 					return await session.undo()
 				case "redo":
 					return await session.redo()
+				case "group":
+					return await session.group(args[0] as Parameters<SheetSessionApi["group"]>[0])
 				case "query":
 					return await session.query(args[0] as Parameters<SheetSessionApi["query"]>[0], args[1] as never, { signal })
 				case "intent":

@@ -26,7 +26,7 @@ function control(kind: SheetFormControl["kind"], patch: Partial<SheetFormControl
 		lines: 8,
 		multi: false,
 		flat: false,
-		macro: false,
+		macro: null,
 		group: -1,
 		...patch
 	}

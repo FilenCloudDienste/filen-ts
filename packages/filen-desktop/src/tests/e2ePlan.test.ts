@@ -240,11 +240,11 @@ describe("e2ePlan depth", () => {
 			"linux-x64-deb@0",
 			"linux-x64-deb@20"
 		])
-		// Chains D and O are the only chains being brought up.
+		// Chains D, O and M are the only chains being brought up.
 		expect(
 			Object.values(DEEP_TRIAL)
 				.flat()
-				.every(chain => chain === "dragout" || chain === "openinapp")
+				.every(chain => chain === "dragout" || chain === "openinapp" || chain === "macroframe")
 		).toBe(true)
 
 		// The real tables: a custom deep run naming Windows arm64 runs both chains on its own runner.
@@ -705,6 +705,91 @@ describe("e2ePlan chain O (open in default app)", () => {
 	})
 })
 
+describe("e2ePlan chain M (macro sandbox)", () => {
+	const TRIAL_ENTRIES = ["win-x64-nsis", "mac-arm64-dmg", "linux-x64-deb"]
+	const nightly = { ...dispatch, platforms: "", profile: "", eventName: "schedule", scenarios: "", spike: "" }
+	const macroIds = (input: PlanInput, readiness = { ready: DEEP_READY, trial: DEEP_TRIAL }) =>
+		plan(input, readiness)
+			.tests.filter(entry => entry.macroframe)
+			.map(entry => `${entry.platform}-${entry.arch}-${entry.format}`)
+
+	it("is in trial on one main format per OS: a custom deep run naming them, never at night or at release", () => {
+		expect(Object.keys(DEEP_READY).filter(id => DEEP_READY[id]?.includes("macroframe") === true)).toEqual([])
+		expect(Object.keys(DEEP_TRIAL).filter(id => DEEP_TRIAL[id]?.includes("macroframe") === true)).toEqual(TRIAL_ENTRIES)
+
+		const named = plan({ ...dispatch, signed: true, scenarios: "macroframe", depth: "deep", formats: TRIAL_ENTRIES.join(",") })
+
+		expect(named.tests.map(entry => `${entry.platform}-${entry.arch}-${entry.format}`)).toEqual(TRIAL_ENTRIES)
+		expect(
+			named.tests.every(entry => entry.macroframe && entry.deep && !entry.dragout && !entry.openinapp && entry.stagger === 0)
+		).toBe(true)
+		// Seeded with the run's session: the session job, and no form sign-in.
+		expect(named.session).toBe(true)
+		expect(named.logins).toBe(SESSION_SLOTS)
+		expect(named.tests.every(entry => entry.timeout === jobMinutes(entry))).toBe(true)
+		expect(named.notices).toEqual([])
+
+		// Not yet in nightly or release runs, nor in a custom run that does not name the entry with depth deep.
+		expect(macroIds(nightly)).toEqual([])
+		expect(macroIds({ ...dispatch, profile: "release", signed: true })).toEqual([])
+		expect(() => plan({ ...dispatch, signed: true, scenarios: "macroframe", formats: "win-x64-nsis" })).toThrow(/nothing to test/)
+		expect(() => plan({ ...dispatch, scenarios: "macroframe", depth: "install" })).toThrow(/nothing to test/)
+
+		const waiting = plan({ ...dispatch, scenarios: "previous,macroframe", formats: "win-x64-nsis" })
+
+		expect(waiting.tests.some(entry => entry.macroframe)).toBe(false)
+		expect(waiting.notices).toContain(
+			"Chain M is in trial on win-x64-nsis: it runs there only with depth deep and the entry named in formats."
+		)
+	})
+
+	it("runs at night and at release once promoted, within six hours, in a further job beside the other side chains", () => {
+		const promoted = {
+			ready: Object.fromEntries(
+				[...new Set([...Object.keys(DEEP_READY), ...Object.keys(DEEP_TRIAL)])].map(id => [
+					id,
+					[...(DEEP_READY[id] ?? []), ...(DEEP_TRIAL[id] ?? [])]
+				])
+			),
+			trial: {}
+		}
+
+		for (const input of [
+			...[0, 1, 2, 3, 4, 5, 6].map(day => ({ ...nightly, day })),
+			{ ...dispatch, profile: "release", signed: true }
+		]) {
+			const result = plan(input, promoted)
+
+			expect(macroIds(input, promoted).sort()).toEqual([...TRIAL_ENTRIES].sort())
+			expect(result.tests.every(entry => entry.timeout <= JOB_MAX_MINUTES && entry.timeout === jobMinutes(entry))).toBe(true)
+			expect(
+				result.tests.filter(entry => entry.macroframe).every(entry => entry.lane.includes("macroframe") && !entry.deepPrevious)
+			).toBe(true)
+		}
+	})
+
+	it("counts its step in the job's minutes", () => {
+		const parts = {
+			previous: false,
+			legacy: false,
+			deepPrevious: false,
+			deepLegacy: false,
+			older: false,
+			deepOlder: false,
+			keyring: false,
+			dragout: false,
+			openinapp: false,
+			macroframe: true,
+			updateKill: false,
+			updateFlow: false,
+			spike: "" as const
+		}
+
+		expect(STEP_MINUTES.macroframe).toBe(30)
+		expect(jobMinutes(parts)).toBe(Math.max(90, SETUP_MINUTES + STEP_MINUTES.macroframe))
+	})
+})
+
 describe("e2ePlan update-flow", () => {
 	const release: PlanInput = { ...dispatch, profile: "release", eventName: "workflow_call", signed: true }
 	const nightly: PlanInput = { ...dispatch, platforms: "", profile: "", eventName: "schedule", scenarios: "", spike: "" }
@@ -794,6 +879,7 @@ describe("e2ePlan job timeouts", () => {
 		expect(stepTimeout("Keyring chain K, no sign-in")).toBe(STEP_MINUTES.keyring)
 		expect(stepTimeout("Drag-out chain D, seeded")).toBe(STEP_MINUTES.dragout)
 		expect(stepTimeout("Open-in-app chain O, seeded")).toBe(STEP_MINUTES.openinapp)
+		expect(stepTimeout("Macro sandbox chain M, seeded")).toBe(STEP_MINUTES.macroframe)
 		expect(stepTimeout("Spike ${{ matrix.spike }}")).toBe(STEP_MINUTES.spike)
 		expect(text).toContain("timeout-minutes: ${{ matrix.timeout }}")
 		expect(text).toContain("${{ matrix.lane && format(' {0}', matrix.lane) || '' }}")
@@ -815,6 +901,7 @@ describe("e2ePlan job timeouts", () => {
 						(entry.keyring ? STEP_MINUTES.keyring : 0) +
 						(entry.dragout ? STEP_MINUTES.dragout : 0) +
 						(entry.openinapp ? STEP_MINUTES.openinapp : 0) +
+						(entry.macroframe ? STEP_MINUTES.macroframe : 0) +
 						(entry.updateKill ? STEP_MINUTES.updateKill : 0) +
 						(entry.updateFlow ? STEP_MINUTES.updateFlow : 0)
 				)
@@ -827,6 +914,7 @@ describe("e2ePlan job timeouts", () => {
 				"keyring",
 				"dragout",
 				"openinapp",
+				"macroframe",
 				"updateKill",
 				"updateFlow",
 				"quota"
@@ -915,6 +1003,7 @@ describe("e2ePlan deep lanes and update faults", () => {
 					keyring: false,
 					dragout: false,
 					openinapp: false,
+					macroframe: false,
 					updateKill: false,
 					updateFlow: false
 				})

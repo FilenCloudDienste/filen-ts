@@ -176,5 +176,35 @@ export const settingsOffice = {
 	/** Settings > Office — switch: a presentation opens with the speaker notes under the slide */
 	settingsOfficeNotesPane: "Show speaker notes",
 	/** Settings > Office — speaker notes switch description */
-	settingsOfficeNotesPaneDescription: "When a presentation opens."
+	settingsOfficeNotesPaneDescription: "When a presentation opens.",
+
+	// ── Macros (this device, this account) ───────────────────────────────────
+	/** Settings > Office — group title: the macros (VBA, Basic) of documents */
+	settingsOfficeMacrosTitle: "Macros",
+	/** Settings > Office — macros group description: what is listed is kept only on this device, for this account */
+	settingsOfficeMacrosDescription: "On this device, for this account",
+	/** Settings > Office — row label: the files whose macros the user enabled and chose to remember */
+	settingsOfficeMacroFiles: "Files with macros enabled",
+	/** Settings > Office — files with macros enabled row description */
+	settingsOfficeMacroFilesDescription:
+		"Files whose macros you enabled and chose to remember. Clear all also turns macros off in every open document.",
+	/** Settings > Office — files with macros enabled row value when there are none */
+	settingsOfficeMacroFilesNone: "None",
+	/** Settings > Office — files with macros enabled row value: how many files are remembered */
+	settingsOfficeMacroFilesCount_one: "{{count}} file",
+	/** Settings > Office — files with macros enabled row value: how many files are remembered */
+	settingsOfficeMacroFilesCount_other: "{{count}} files",
+	/** Settings > Office — button forgetting every file with macros enabled */
+	settingsOfficeMacroFilesClear: "Clear all",
+	/** Settings > Office — accessible name of that button; starts with its visible words (settingsOfficeMacroFilesClear) */
+	settingsOfficeMacroFilesClearLabel: "Clear all files with macros enabled",
+	/** Settings > Office — title of the question before every file with macros enabled is forgotten */
+	settingsOfficeMacroFilesClearTitle: "Turn macros off for every file?",
+	/** Settings > Office — body of that question */
+	settingsOfficeMacroFilesClearBody:
+		"Macros are turned off in every open document, and each file asks again before its macros can be enabled.",
+	/** Settings > Office — confirm button of that question */
+	settingsOfficeMacroFilesClearConfirm: "Clear all",
+	/** Settings > Office — toast when the files with macros enabled could not be cleared */
+	settingsOfficeMacroFilesClearFailed: "Couldn't clear the files with macros enabled"
 } as const

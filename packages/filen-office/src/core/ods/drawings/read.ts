@@ -1,3 +1,4 @@
+import { basicTriggerTarget } from "../../macros/basic/odf"
 import type { OdfStyleResolver } from "../../odf/resolve"
 import { childNamed, type OdfElement } from "../../odf/tree"
 import { decompose, transformMatrix } from "../../odf/transform"
@@ -14,6 +15,11 @@ import { spaceCount } from "../read/captured"
 // them as it does a workbook's: a picture names the package's file (read when drawn), a shape its preset outline,
 // its fill and outline from its graphic style and its paragraphs' text. What has no such form (groups, paths,
 // polygons, controls, a picture outside the package) is named instead.
+//
+// A click binding to a LibreOffice Basic procedure of this document (a dom:click script:event-listener) is carried as
+// the object's macro attribute, its target as written, so the view can offer it as a trigger; a form push button
+// bound to one (form:performaction) is drawn as a button face carrying it the same way. Whether a binding runs is
+// decided by the view against the document's inspected macros, never here.
 
 // The box an object takes, EMU: its offset (on the page, or into its cell), its size, and its turn and mirrors.
 export interface OdsDrawingBox {
@@ -250,6 +256,34 @@ function textBody(element: OdfElement, resolver: OdfStyleResolver | undefined, t
 	return `<xdr:txBody><a:bodyPr wrap="square" rtlCol="0" anchor="${anchor}"/><a:lstStyle/>${body}</xdr:txBody>`
 }
 
+// The target of a binding of `element` to a Basic procedure of this document for `event` (its office:event-listeners'
+// script:event-listener, by event name with its prefix resolved: the tree is read with canonical event names), as
+// written; "" for none.
+export function basicBinding(element: OdfElement, event: "dom:click" | "form:performaction"): string {
+	const listeners = childNamed(element, "office:event-listeners")
+
+	for (const listener of listeners?.children ?? []) {
+		if (listener.name !== "script:event-listener" || listener.attributes.get("script:event-name") !== event) continue
+
+		const target = listener.attributes.get("xlink:href") ?? listener.attributes.get("script:macro-name") ?? ""
+
+		return basicTriggerTarget(target) === undefined ? "" : target
+	}
+
+	return ""
+}
+
+function macroAttribute(element: OdfElement): string {
+	return escapeAttribute(basicBinding(element, "dom:click"))
+}
+
+// A picture's macro attribute, left out without a binding.
+function pictureMacro(element: OdfElement): string {
+	const macro = macroAttribute(element)
+
+	return macro === "" ? "" : ` macro="${macro}"`
+}
+
 function shapeMarkup(
 	element: OdfElement,
 	id: number,
@@ -257,10 +291,11 @@ function shapeMarkup(
 	geometry: string,
 	spPr: string,
 	txBody: string,
-	textBox: boolean
+	textBox: boolean,
+	macro: string = macroAttribute(element)
 ): string {
 	return (
-		`<xdr:sp macro="" textlink=""><xdr:nvSpPr>${properties(element, id, textBox ? "Text Box" : "Shape")}<xdr:cNvSpPr${textBox ? ' txBox="1"' : ""}/></xdr:nvSpPr>` +
+		`<xdr:sp macro="${macro}" textlink=""><xdr:nvSpPr>${properties(element, id, textBox ? "Text Box" : "Shape")}<xdr:cNvSpPr${textBox ? ' txBox="1"' : ""}/></xdr:nvSpPr>` +
 		`<xdr:spPr>${xfrm(box)}${geometry}${spPr}</xdr:spPr>${txBody}</xdr:sp>`
 	)
 }
@@ -305,7 +340,7 @@ function frame(element: OdfElement, resolver: OdfStyleResolver | undefined, has:
 			box,
 			...picture,
 			markup: (id, relationship) =>
-				`<xdr:pic><xdr:nvPicPr>${properties(element, id, "Image")}<xdr:cNvPicPr/></xdr:nvPicPr>` +
+				`<xdr:pic${pictureMacro(element)}><xdr:nvPicPr>${properties(element, id, "Image")}<xdr:cNvPicPr/></xdr:nvPicPr>` +
 				`<xdr:blipFill><a:blip r:embed="${escapeAttribute(relationship)}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>` +
 				`<xdr:spPr>${xfrm(box)}${preset("rect")}${graphic("draw:stroke") === undefined || graphic("draw:stroke") === "none" ? "" : lineOf(graphic, undefined)}</xdr:spPr></xdr:pic>`,
 			cropped
@@ -409,18 +444,97 @@ function line(element: OdfElement, resolver: OdfStyleResolver | undefined): OdsD
 		kind: "shape",
 		box,
 		markup: id =>
-			`<xdr:cxnSp macro=""><xdr:nvCxnSpPr>${properties(element, id, "Line")}<xdr:cNvCxnSpPr/></xdr:nvCxnSpPr>` +
+			`<xdr:cxnSp macro="${macroAttribute(element)}"><xdr:nvCxnSpPr>${properties(element, id, "Line")}<xdr:cNvCxnSpPr/></xdr:nvCxnSpPr>` +
 			`<xdr:spPr>${xfrm(box)}${preset("line")}${lineOf(graphic, SHAPE_LINE)}</xdr:spPr></xdr:cxnSp>`
 	}
 }
 
-// One object of a sheet as a DrawingML object; `has` tells whether the package holds a path.
+// A push button of a sheet's form (form:button) bound to a Basic procedure of this document by its action.
+export interface OdsFormButton {
+	readonly label: string
+	// The form:performaction binding's target, as written.
+	readonly macro: string
+}
+
+// A push button's face as LibreOffice draws one by default: a light grey face, a grey edge and its label in black.
+const BUTTON_FACE = "e6e6e6"
+const BUTTON_EDGE = "808080"
+const BUTTON_TEXT = "000000"
+
+// The push buttons of a sheet's office:forms bound to a Basic procedure of this document (form:performaction), by the
+// id a draw:control names them by (xml:id, and form:id that older files write). Nested forms are walked; the tree is
+// bounded in depth (readElement), so the walk is too.
+export function formButtons(forms: OdfElement): Map<string, OdsFormButton> {
+	const out = new Map<string, OdsFormButton>()
+	const walk = (element: OdfElement): void => {
+		for (const child of element.children) {
+			if (child.name === "form:form") {
+				walk(child)
+
+				continue
+			}
+
+			if (child.name !== "form:button") continue
+
+			const macro = basicBinding(child, "form:performaction")
+
+			if (macro === "") continue
+
+			const button = { label: child.attributes.get("form:label") ?? "", macro }
+
+			for (const id of [child.attributes.get("xml:id"), child.attributes.get("form:id")]) {
+				if (id !== undefined && id !== "" && !out.has(id)) out.set(id, button)
+			}
+		}
+	}
+
+	walk(forms)
+
+	return out
+}
+
+// A draw:control showing one of `buttons` as a button face carrying its binding; any other control is named.
+function control(element: OdfElement, buttons: ReadonlyMap<string, OdsFormButton> | undefined): OdsDrawingTranslation {
+	const id = element.attributes.get("draw:control")
+	const button = id === undefined ? undefined : buttons?.get(id)
+
+	if (button === undefined) return { kind: "none", why: "control" }
+
+	const box = boxOf(element)
+
+	if (box === null) return { kind: "none", why: "control without a size" }
+
+	const label =
+		button.label === "" ? "" : `<a:r><a:rPr lang="en-US">${solid(BUTTON_TEXT)}</a:rPr><a:t>${escapeText(button.label)}</a:t></a:r>`
+
+	return {
+		kind: "shape",
+		box,
+		markup: objectId =>
+			shapeMarkup(
+				element,
+				objectId,
+				box,
+				preset("rect"),
+				`${solid(BUTTON_FACE)}<a:ln w="${String(HAIRLINE)}">${solid(BUTTON_EDGE)}</a:ln>`,
+				`<xdr:txBody><a:bodyPr wrap="square" rtlCol="0" anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="ctr"/>${label}</a:p></xdr:txBody>`,
+				false,
+				escapeAttribute(button.macro)
+			)
+	}
+}
+
+// One object of a sheet as a DrawingML object; `has` tells whether the package holds a path, `buttons` the sheet's
+// form buttons a draw:control may show.
 export function translateDrawing(
 	element: OdfElement,
 	resolver: OdfStyleResolver | undefined,
-	has: (path: string) => boolean
+	has: (path: string) => boolean,
+	buttons?: ReadonlyMap<string, OdsFormButton>
 ): OdsDrawingTranslation {
 	switch (element.name) {
+		case "draw:control":
+			return control(element, buttons)
 		case "draw:frame":
 			return frame(element, resolver, has)
 		case "draw:custom-shape":

@@ -60,6 +60,8 @@ export interface PreviewBodyProps {
 	imagePageRef: RefObject<ImagePageSlot | null>
 	// A save the user asked for in the viewer (a deck's File ▸ Save); true when one started.
 	onSave: () => boolean
+	// A save the user asks for, resolved with whether it stored the file once it ended (one in flight goes first).
+	requestSave: () => Promise<boolean>
 	// Idle autosave asks the overlay to save; true when a save started.
 	onAutosave: () => boolean
 	// Shows another file in this slot's place (the .xlsx an .xls was just saved as).
@@ -110,6 +112,7 @@ function PreviewBodyContent({
 	imageRef,
 	imagePageRef,
 	onSave,
+	requestSave,
 	onAutosave,
 	onOpenFile,
 	canSaveCopy
@@ -190,6 +193,9 @@ function PreviewBodyContent({
 					onOpenFile={onOpenFile}
 					canSaveCopy={canSaveCopy}
 					onAutosave={onAutosave}
+					onSave={onSave}
+					saving={locked}
+					macroFileUuid={item.data.uuid}
 				/>
 			)
 		case "docx":
@@ -208,6 +214,7 @@ function PreviewBodyContent({
 									renamed: renamedReadOnly,
 									onDirtyChange,
 									saveRef: docxRef,
+									requestSave,
 									onAutosave
 								}
 							})}
@@ -232,6 +239,7 @@ function PreviewBodyContent({
 									onDirtyChange,
 									saveRef: presentationRef,
 									onSave,
+									requestSave,
 									onAutosave
 								}
 							})}

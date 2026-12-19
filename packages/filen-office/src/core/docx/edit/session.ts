@@ -1241,8 +1241,11 @@ export class DocxEditorSession {
 	}
 
 	// Why the session refused `tr` (as `transformed`), for refusal listeners: undefined for an undo, the session's
-	// own transactions, one changing no content and any while read-only.
+	// own transactions, a macro run's (its caller reports the outcome), one changing no content and any while
+	// read-only.
 	private refusalOf(tr: Transaction, transformed: Transaction): DocxRefusalReason | undefined {
+		if (tr.getMeta("uiEvent") === "macro") return undefined
+
 		// Only the transformer marks a transaction refused for its author (never an undo or the session's own).
 		if (refusedForAuthor(transformed)) {
 			return refusedUnsupported(transformed) ? "unsupported" : (this.author ?? "") === "" ? "authorNeeded" : undefined

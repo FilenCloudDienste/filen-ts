@@ -599,7 +599,7 @@ function textSegments(text: string, set: readonly Mark[], segments: Node[][]): v
 }
 
 // The formatting a replacement takes: the match's first character's (its paragraph mark's: what is before it).
-function marksAt(doc: Node, from: number): readonly Mark[] {
+export function marksAt(doc: Node, from: number): readonly Mark[] {
 	const $from = doc.resolve(from)
 
 	return $from.parent.isTextblock && from < $from.end() ? doc.resolve(from + 1).marks() : $from.marks()
@@ -671,7 +671,7 @@ function stepsOf(segments: readonly (readonly Node[])[]): number {
 // Replaces a match with `segments` (see replacementSegments()): its content, a paragraph split for each break.
 // The last paragraph keeps the properties (attrs and node marks) of the one the match ends in, as Word keeps
 // the following paragraph's mark.
-function applySegments(tr: Transaction, match: StoryMatch, segments: readonly (readonly Node[])[]): void {
+export function applySegments(tr: Transaction, match: StoryMatch, segments: readonly (readonly Node[])[]): void {
 	const first = segments[0] ?? []
 	const end = segments.length > 1 ? endParagraph(tr.doc, match) : null
 

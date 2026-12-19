@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest"
 import { cfbBytes } from "@filen/office/core/cfb"
 import { bytesSource } from "@filen/office/core/opc"
 import { buildDocxModel, gateReasons, openDocxPackage, relationshipKind, type DocxFacts } from "@filen/office/core/docx"
+import { NO_MACRO_FACTS } from "../core/macros/types"
 import { buildDocx, openSynthetic, p } from "./docxSynthetic"
 import { ZIP_ENTRY_TIME } from "./zipTime"
 
@@ -22,6 +23,8 @@ function facts(overrides: Partial<DocxFacts>): DocxFacts {
 		variant: "docx",
 		strict: false,
 		macros: false,
+		project: false,
+		macroFacts: NO_MACRO_FACTS,
 		template: false,
 		signatures: 0,
 		documentProtection: undefined,

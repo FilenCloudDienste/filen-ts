@@ -1,0 +1,465 @@
+{
+	"description": "Error handling: On Error GoTo/Resume Next/GoTo 0/GoTo -1, Resume forms, the Err object, Err.Raise, error propagation and the standard error numbers. Expected values are authored from documented VBA behaviour, not yet recorded in Office; record.ts records them.",
+	"verifyFirst": [
+		{
+			"snippet": "Err.Raise keeps the current description when none is given",
+			"why": "Keeping an uncleared Description for a standard number is observed behaviour, not documented."
+		},
+		{
+			"snippet": "On Error Resume Next past a failing For header",
+			"why": "Resuming at the statement after the failing one puts a failed For header's next statement in the body; Exit For leaves before any limit or step is read."
+		}
+	],
+	"programs": [
+		{
+			"id": "On Error Resume Next skips the failing statement",
+			"source": ["On Error Resume Next", "Dim x", "x = 1 / 0", "Debug.Print \"next\"; Err.Number; IsEmpty(x)"],
+			"output": ["next 11 True"]
+		},
+		{
+			"id": "On Error Resume Next past a failing For header",
+			"source": [
+				"Dim i As Long",
+				"On Error Resume Next",
+				"For i = 1 To \"x\"",
+				"Debug.Print \"body\"",
+				"Exit For",
+				"Next",
+				"Debug.Print \"after\""
+			],
+			"output": ["body", "after"]
+		},
+		{
+			"id": "On Error GoTo a handler",
+			"source": [
+				"On Error GoTo Handler",
+				"Debug.Print 1 / 0",
+				"Debug.Print \"skipped\"",
+				"Exit Sub",
+				"Handler:",
+				"Debug.Print \"caught\"; Err.Number"
+			],
+			"output": ["caught 11 "]
+		},
+		{
+			"id": "Err.Description of common errors",
+			"source": [
+				"On Error Resume Next",
+				"Dim x",
+				"x = 1 / 0: Debug.Print Err.Description: Err.Clear",
+				"x = CInt(\"a\"): Debug.Print Err.Description: Err.Clear",
+				"x = Array(1)(5): Debug.Print Err.Description: Err.Clear",
+				"x = CInt(99999): Debug.Print Err.Description: Err.Clear",
+				"x = CStr(Null): Debug.Print Err.Description: Err.Clear",
+				"x = Left(\"a\", -1): Debug.Print Err.Description: Err.Clear"
+			],
+			"output": [
+				"Division by zero",
+				"Type mismatch",
+				"Subscript out of range",
+				"Overflow",
+				"Invalid use of Null",
+				"Invalid procedure call or argument"
+			]
+		},
+		{
+			"id": "Err.Clear resets the number and description",
+			"source": ["On Error Resume Next", "Err.Raise 5", "Err.Clear", "Debug.Print Err.Number; \"[\" & Err.Description & \"]\""],
+			"output": [" 0 []"]
+		},
+		{
+			"id": "Err.Raise with a custom number and description",
+			"source": [
+				"On Error Resume Next",
+				"Err.Raise vbObjectError + 513, \"MySource\", \"My error\"",
+				"Debug.Print Err.Number - vbObjectError; Err.Source; \" \"; Err.Description"
+			],
+			"output": [" 513 MySource My error"]
+		},
+		{
+			"id": "Err.Raise with a standard number fills the description",
+			"source": ["On Error Resume Next", "Err.Raise 9", "Debug.Print Err.Number; Err.Description"],
+			"output": [" 9 Subscript out of range"]
+		},
+		{
+			"id": "Err.Raise of an unknown number",
+			"source": ["On Error Resume Next", "Err.Raise 1234", "Debug.Print Err.Number; Err.Description"],
+			"output": [" 1234 Application-defined or object-defined error"]
+		},
+		{
+			"id": "Err.Raise with named arguments",
+			"source": ["On Error Resume Next", "Err.Raise Number:=1001, Description:=\"named\"", "Debug.Print Err.Number; Err.Description"],
+			"output": [" 1001 named"]
+		},
+		{
+			"id": "Err.Raise 0 is invalid",
+			"source": ["On Error Resume Next", "Err.Raise 0", "Debug.Print Err.Number"],
+			"output": [" 5 "]
+		},
+		{
+			"id": "Err.Number can be set directly",
+			"source": ["Err.Number = 42", "Debug.Print Err.Number", "Err.Clear", "Debug.Print Err.Number"],
+			"output": [" 42 ", " 0 "]
+		},
+		{
+			"id": "Err.Source defaults to the project name",
+			"source": ["On Error Resume Next", "Err.Raise 5", "Debug.Print Len(Err.Source) > 0"],
+			"output": ["True"]
+		},
+		{
+			"id": "an unhandled error ends the run",
+			"source": ["Debug.Print \"a\"", "Err.Raise 7000", "Debug.Print \"b\""],
+			"output": ["a"],
+			"error": 7000
+		},
+		{
+			"id": "On Error GoTo 0 turns handling off",
+			"source": [
+				"On Error Resume Next",
+				"Dim x",
+				"x = 1 / 0",
+				"On Error GoTo 0",
+				"Debug.Print Err.Number",
+				"x = 1 / 0",
+				"Debug.Print \"not reached\""
+			],
+			"output": [" 0 "],
+			"error": 11
+		},
+		{
+			"id": "On Error GoTo 0 clears Err",
+			"source": ["On Error Resume Next", "Err.Raise 5", "On Error GoTo 0", "Debug.Print Err.Number"],
+			"output": [" 0 "]
+		},
+		{
+			"id": "On Error Resume Next clears Err",
+			"source": ["On Error Resume Next", "Err.Raise 5", "On Error Resume Next", "Debug.Print Err.Number"],
+			"output": [" 0 "]
+		},
+		{
+			"id": "Resume Next continues after the failing statement",
+			"source": [
+				"On Error GoTo Handler",
+				"Debug.Print \"a\"",
+				"Err.Raise 5",
+				"Debug.Print \"b\"",
+				"Exit Sub",
+				"Handler:",
+				"Debug.Print \"handler\"; Err.Number",
+				"Resume Next"
+			],
+			"output": ["a", "handler 5 ", "b"]
+		},
+		{
+			"id": "Resume retries the failing statement",
+			"source": [
+				"Dim d As Integer, tries As Integer",
+				"On Error GoTo Fix1",
+				"Debug.Print 10 / d",
+				"Debug.Print tries",
+				"Exit Sub",
+				"Fix1:",
+				"tries = tries + 1",
+				"d = 5",
+				"Resume"
+			],
+			"output": [" 2 ", " 1 "]
+		},
+		{
+			"id": "Resume to a label",
+			"source": [
+				"On Error GoTo Handler",
+				"Err.Raise 5",
+				"Debug.Print \"skipped\"",
+				"Continue1:",
+				"Debug.Print \"continued\"; Err.Number",
+				"Exit Sub",
+				"Handler:",
+				"Resume Continue1"
+			],
+			"output": ["continued 0 "]
+		},
+		{
+			"id": "Resume clears Err",
+			"source": ["On Error GoTo Handler", "Err.Raise 5", "Debug.Print Err.Number", "Exit Sub", "Handler:", "Resume Next"],
+			"output": [" 0 "]
+		},
+		{
+			"id": "an error inside the handler is not caught by it",
+			"source": ["On Error GoTo Handler", "Err.Raise 5", "Exit Sub", "Handler:", "Debug.Print \"in handler\"", "Err.Raise 6"],
+			"output": ["in handler"],
+			"error": 6
+		},
+		{
+			"id": "On Error GoTo -1 allows a second handler",
+			"source": [
+				"On Error GoTo First",
+				"Err.Raise 5",
+				"Exit Sub",
+				"First:",
+				"Debug.Print \"first\"; Err.Number",
+				"On Error GoTo -1",
+				"On Error GoTo Second",
+				"Err.Raise 6",
+				"Exit Sub",
+				"Second:",
+				"Debug.Print \"second\"; Err.Number"
+			],
+			"output": ["first 5 ", "second 6 "]
+		},
+		{
+			"id": "On Error GoTo -1 clears Err",
+			"source": ["On Error Resume Next", "Err.Raise 5", "On Error GoTo -1", "Debug.Print Err.Number"],
+			"output": [" 0 "]
+		},
+		{
+			"id": "errors propagate to the caller's handler",
+			"module": [
+				"Sub Inner()",
+				"Debug.Print \"inner\"",
+				"Err.Raise 1001",
+				"Debug.Print \"inner after\"",
+				"End Sub",
+				"Sub Main()",
+				"On Error GoTo Handler",
+				"Inner",
+				"Debug.Print \"main after\"",
+				"Exit Sub",
+				"Handler:",
+				"Debug.Print \"main caught\"; Err.Number",
+				"End Sub"
+			],
+			"output": ["inner", "main caught 1001 "]
+		},
+		{
+			"id": "Resume Next in the caller continues after the call",
+			"module": [
+				"Sub Inner()",
+				"Err.Raise 1001",
+				"Debug.Print \"inner after\"",
+				"End Sub",
+				"Sub Main()",
+				"On Error GoTo Handler",
+				"Inner",
+				"Debug.Print \"main after\"",
+				"Exit Sub",
+				"Handler:",
+				"Resume Next",
+				"End Sub"
+			],
+			"output": ["main after"]
+		},
+		{
+			"id": "Resume Next in a callee's own handler",
+			"module": [
+				"Sub Inner()",
+				"On Error Resume Next",
+				"Err.Raise 1001",
+				"Debug.Print \"inner after\"; Err.Number",
+				"End Sub",
+				"Sub Main()",
+				"On Error GoTo Handler",
+				"Inner",
+				"Debug.Print \"main after\"",
+				"Exit Sub",
+				"Handler:",
+				"Debug.Print \"handler\"",
+				"End Sub"
+			],
+			"output": ["inner after 1001 ", "main after"]
+		},
+		{
+			"id": "On Error Resume Next inside a loop",
+			"source": [
+				"Dim i As Integer, ok As Integer, bad As Integer, v",
+				"On Error Resume Next",
+				"For Each v In Array(1, 0, 2, 0, 4)",
+				"Err.Clear",
+				"Dim r As Double",
+				"r = 10 / v",
+				"If Err.Number = 0 Then ok = ok + 1 Else bad = bad + 1",
+				"Next",
+				"Debug.Print ok; bad"
+			],
+			"output": [" 3  2 "]
+		},
+		{
+			"id": "On Error Resume Next in an If condition runs the Then branch",
+			"source": ["On Error Resume Next", "If 1 / 0 > 0 Then", "Debug.Print \"then\"", "Else", "Debug.Print \"else\"", "End If"],
+			"output": ["then"]
+		},
+		{
+			"id": "error in a function argument under Resume Next skips the call",
+			"module": [
+				"Sub Show(v)",
+				"Debug.Print \"show\"",
+				"End Sub",
+				"Sub Main()",
+				"On Error Resume Next",
+				"Show 1 / 0",
+				"Debug.Print \"after\"; Err.Number",
+				"End Sub"
+			],
+			"output": ["after 11 "]
+		},
+		{
+			"id": "Error function gives a message",
+			"source": ["Debug.Print Error(11); \"|\"; Error(13); \"|\"; Error(9)"],
+			"output": ["Division by zero|Type mismatch|Subscript out of range"]
+		},
+		{
+			"id": "Error statement raises",
+			"source": ["On Error Resume Next", "Error 13", "Debug.Print Err.Number; Err.Description"],
+			"output": [" 13 Type mismatch"]
+		},
+		{
+			"id": "Err.Number after a successful statement under Resume Next",
+			"source": ["On Error Resume Next", "Dim x", "x = 1 / 0", "x = 1", "Debug.Print Err.Number"],
+			"output": [" 11 "]
+		},
+		{
+			"id": "Erl is 0 without line numbers",
+			"source": ["On Error Resume Next", "Err.Raise 5", "Debug.Print Erl"],
+			"output": [" 0 "]
+		},
+		{
+			"id": "Erl gives the last line number",
+			"source": ["On Error GoTo H", "10 Debug.Print \"a\"", "20 Err.Raise 5", "30 Exit Sub", "H:", "Debug.Print Erl"],
+			"output": ["a", " 20 "]
+		},
+		{
+			"id": "division by zero",
+			"source": ["Dim x", "x = 5 \\ 0"],
+			"output": [],
+			"error": 11
+		},
+		{
+			"id": "type mismatch",
+			"source": ["Dim x As Long", "x = \"twelve\""],
+			"output": [],
+			"error": 13
+		},
+		{
+			"id": "overflow",
+			"source": ["Dim x As Integer", "x = 40000"],
+			"output": [],
+			"error": 6
+		},
+		{
+			"id": "subscript out of range on a Variant array",
+			"source": ["Dim v", "v = Array(1)", "Debug.Print v(3)"],
+			"output": [],
+			"error": 9
+		},
+		{
+			"id": "object variable not set",
+			"source": ["Dim o As Object", "Debug.Print o.Name"],
+			"output": [],
+			"error": 91
+		},
+		{
+			"id": "object required",
+			"source": ["Dim x", "x = 5", "Debug.Print x.Name"],
+			"output": [],
+			"error": 424
+		},
+		{
+			"id": "object doesn't support this property or method",
+			"source": ["Dim c As New Collection", "c.Frobnicate"],
+			"output": [],
+			"error": 438
+		},
+		{
+			"id": "invalid use of Null",
+			"source": ["Dim s As String", "s = Left$(Null, 1) & Null"],
+			"output": [],
+			"error": 94
+		},
+		{
+			"id": "invalid procedure call",
+			"source": ["Debug.Print Sqr(-4)"],
+			"output": [],
+			"error": 5
+		},
+		{
+			"id": "calling an undefined procedure does not compile",
+			"module": ["Option Explicit", "Sub Main()", "NoSuchSub 1", "End Sub"],
+			"output": ["!compile"]
+		},
+		{
+			"id": "Resume without an error",
+			"source": ["Resume Next"],
+			"output": [],
+			"error": 20
+		},
+		{
+			"id": "handler label reached by falling through",
+			"source": ["On Error GoTo Handler", "Debug.Print \"body\"", "Handler:", "Debug.Print \"handler\"; Err.Number"],
+			"output": ["body", "handler 0 "]
+		},
+		{
+			"id": "error number from Err.Raise in a class surfaces to the caller",
+			"module": [
+				"Sub Main()",
+				"Dim t As New Thrower",
+				"On Error Resume Next",
+				"t.Fail",
+				"Debug.Print Err.Number; Err.Description",
+				"End Sub"
+			],
+			"modules": [
+				{
+					"name": "Thrower",
+					"kind": "class",
+					"source": ["Public Sub Fail()", "Err.Raise vbObjectError + 1, \"Thrower\", \"failed\"", "End Sub"]
+				}
+			],
+			"output": ["-2147221503 failed"]
+		},
+		{
+			"id": "CVErr values are not errors",
+			"source": ["Dim v", "v = CVErr(2007)", "Debug.Print IsError(v); TypeName(v)"],
+			"output": ["TrueError"]
+		},
+		{
+			"id": "arithmetic on an Error value is a type mismatch",
+			"source": ["Dim v", "v = CVErr(2007)", "v = v + 1"],
+			"output": [],
+			"error": 13
+		},
+		{
+			"id": "deep recursion runs out of stack space",
+			"module": [
+				"Function Deep(n As Long) As Long",
+				"Deep = Deep(n + 1)",
+				"End Function",
+				"Sub Main()",
+				"On Error Resume Next",
+				"Debug.Print Deep(1)",
+				"Debug.Print Err.Number",
+				"End Sub"
+			],
+			"output": [" 28 "]
+		},
+		{
+			"id": "Err.Raise keeps the current description when none is given",
+			"source": ["On Error Resume Next", "Err.Description = \"custom\"", "Err.Raise 5", "Debug.Print Err.Description"],
+			"output": ["custom"]
+		},
+		{
+			"id": "On Error inside a loop body",
+			"source": [
+				"Dim i As Integer, s As String",
+				"For i = 1 To 3",
+				"On Error GoTo Skip",
+				"If i = 2 Then Err.Raise 5",
+				"s = s & i",
+				"Skip:",
+				"On Error GoTo -1",
+				"Next",
+				"Debug.Print s"
+			],
+			"output": ["13"]
+		}
+	]
+}

@@ -1,0 +1,40 @@
+{
+	"description": "Operations Office performs and the sandbox deliberately refuses: processes, environment, files, registry and COM. Office's results are environment-independent forms. Expected values are authored, not recorded: these snippets act on the machine, so record.ts leaves them to be checked by hand.",
+	"expressions": [
+		["Len(Environ(\"OS\")) > 0", "Boolean|True"],
+		["Len(Environ$(\"USERPROFILE\")) > 0", "Boolean|True"],
+		["FreeFile", "Integer|1"],
+		["Len(CurDir) > 0", "Boolean|True"],
+		["Dir(\"Z:\\no\\such\\file.txt\") = \"\"", "Boolean|True"],
+		["GetSetting(\"FilenConformance\", \"Section\", \"Key\", \"default\")", "String|default"],
+		["IsObject(CreateObject(\"WScript.Shell\"))", "Boolean|True"],
+		["IsObject(CreateObject(\"MSXML2.XMLHTTP\"))", "Boolean|True"],
+		["IsObject(CreateObject(\"Scripting.FileSystemObject\"))", "Boolean|True"],
+		["IsObject(CreateObject(\"Shell.Application\"))", "Boolean|True"],
+		["IsObject(CreateObject(\"ADODB.Stream\"))", "Boolean|True"]
+	],
+	"programs": [
+		{
+			"id": "Open For Output writes a file",
+			"source": [
+				"Dim f As Integer",
+				"f = FreeFile",
+				"Open Environ(\"TEMP\") & \"\\filen-conformance.txt\" For Output As #f",
+				"Print #f, \"x\"",
+				"Close #f",
+				"Kill Environ(\"TEMP\") & \"\\filen-conformance.txt\"",
+				"Debug.Print \"written\""
+			],
+			"output": ["written"]
+		},
+		{
+			"id": "SaveSetting then DeleteSetting",
+			"source": [
+				"SaveSetting \"FilenConformance\", \"Section\", \"Key\", \"v\"",
+				"Debug.Print GetSetting(\"FilenConformance\", \"Section\", \"Key\")",
+				"DeleteSetting \"FilenConformance\""
+			],
+			"output": ["v"]
+		}
+	]
+}

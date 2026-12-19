@@ -25,6 +25,8 @@ import {
 	type SheetRefusal,
 	type SheetRenderStyle,
 	type SheetEditApi,
+	type SheetGroupAction,
+	type SheetGroupResult,
 	type SheetReadSource,
 	type SheetStyleAppend,
 	type SheetSummary,
@@ -169,10 +171,10 @@ export interface SheetGridSizes {
 	follow(sheet: SheetId, shift: SheetGridShift): void
 }
 
-// The shifts of one step, in the order the session made them (an undo follows them back last first).
+// The shifts of one step, each with its sheet, in the order the session made them (an undo follows them back last
+// first).
 interface SheetShiftStep {
-	readonly sheet: SheetId
-	readonly shifts: readonly Omit<SheetGridShift, "revert">[]
+	readonly shifts: readonly (Omit<SheetGridShift, "revert"> & { readonly sheet: SheetId })[]
 }
 
 // The size layer's shifts of an axis.insert or axis.delete: its spans the last first, as the session moves them.
@@ -180,7 +182,14 @@ function shiftStep(command: SheetCommandOf<"axis.insert"> | SheetCommandOf<"axis
 	const type = command.type === "axis.insert" ? "insert" : "delete"
 	const spans = "spans" in command ? [...command.spans].sort((a, b) => b.at - a.at) : [command]
 
-	return { sheet: command.sheet, shifts: spans.map(span => ({ type, axis: command.axis, at: span.at, count: span.count })) }
+	return { shifts: spans.map(span => ({ sheet: command.sheet, type, axis: command.axis, at: span.at, count: span.count })) }
+}
+
+// The shifts of a history group's steps as one step: null when none shifted.
+function merged(steps: readonly (SheetShiftStep | null)[]): SheetShiftStep | null {
+	const shifts = steps.flatMap(step => step?.shifts ?? [])
+
+	return shifts.length === 0 ? null : { shifts }
 }
 
 // The kinds a file of plain text is saved as: no formats, sizes or anything else but the cells' text.
@@ -333,6 +342,8 @@ export class SheetGridModel {
 	private sizeLayer: SheetGridSizes | null = null
 	// Row and column shifts of the steps the session can undo and redo, for the size layer to follow back.
 	private readonly shifts: { undo: (SheetShiftStep | null)[]; redo: (SheetShiftStep | null)[] } = { undo: [], redo: [] }
+	// The open history group: where its steps start in shifts.undo, and the redo shifts its first step set aside.
+	private historyGroup: { readonly from: number; readonly redo: (SheetShiftStep | null)[] } | null = null
 	private intention: Promise<SheetWritability> | null = null
 	private disposed = false
 	// The cell query of the open entry whose start was not known (identity: a later entry asks again).
@@ -1399,8 +1410,47 @@ export class SheetGridModel {
 	// --- Commands ---
 
 	// A grid without an edit API refuses every change as read-only.
-	private refused(): Promise<SheetCommandResult> {
+	private refused(): Promise<Extract<SheetCommandResult, { ok: false }>> {
 		return Promise.resolve({ ok: false, refusal: { reason: "readOnly" }, state: this.snapshot.state })
+	}
+
+	// Opens, commits or rolls back the session's history group (SheetEditApi.group), and applies its change. The steps
+	// made through the grid meanwhile become the group's one step; a rollback brings back what could be redone before.
+	async group(action: SheetGroupAction): Promise<SheetGroupResult> {
+		const moves = this.moves
+		const result: SheetGroupResult = await (this.edit?.group(action) ?? this.refused())
+
+		this.settle(result, null, moves)
+
+		if (!result.ok) return result
+
+		if (action === "begin") {
+			this.historyGroup = { from: this.shifts.undo.length, redo: this.shifts.redo }
+
+			return result
+		}
+
+		const group = this.historyGroup
+		const made = this.shifts.undo.splice(group?.from ?? this.shifts.undo.length)
+
+		this.historyGroup = null
+
+		if (action === "commit") {
+			// Edits sent to the session directly leave no grid command to clear what could be redone.
+			if (result.steps > 0) {
+				this.shifts.undo.push(merged(made))
+				this.shifts.redo = []
+				this.cancelClip()
+			}
+		} else {
+			this.cancelClip()
+
+			for (let k = made.length - 1; k >= 0; k--) this.follow(made[k] ?? null, true)
+
+			if (group !== null) this.shifts.redo = group.redo
+		}
+
+		return result
 	}
 
 	// Runs a command and applies its change. `report`: a refusal goes to onRefusal.
@@ -1498,7 +1548,7 @@ export class SheetGridModel {
 
 		const shifts = revert ? [...step.shifts].reverse() : step.shifts
 
-		for (const shift of shifts) layer.follow(step.sheet, { ...shift, revert })
+		for (const { sheet, ...shift } of shifts) layer.follow(sheet, { ...shift, revert })
 	}
 
 	// `moves`: the selection moves counted when the command was sent.

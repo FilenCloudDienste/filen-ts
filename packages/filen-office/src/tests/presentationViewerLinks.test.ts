@@ -108,6 +108,25 @@ describe("presentation link policy", () => {
 		}
 	})
 
+	it("hands an OpenDocument click naming a Basic procedure to the macro handler, and never a hover", () => {
+		const macro = vi.fn()
+		const p = policy({ macro })
+		const action: Action = {
+			kind: "refused",
+			what: "script",
+			raw: "vnd.sun.star.script:Standard.Module1.Main?language=Basic&location=document"
+		}
+
+		expect(p.activator.action(action, CLICK)).toBe("macro")
+		expect(macro).toHaveBeenCalledWith({
+			trigger: { kind: "trigger", library: "Standard", module: "Module1", procedure: "Main" },
+			shape: SHAPE,
+			layer: undefined
+		})
+		expect(p.activator.action(action, { ...CLICK, via: "hover" })).toBe("inert")
+		expect(macro).toHaveBeenCalledTimes(1)
+	})
+
 	it("hands a media action to the media handler, and keeps it inert without one", () => {
 		const media = vi.fn()
 		const p = policy({ media })

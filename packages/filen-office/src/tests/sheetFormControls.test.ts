@@ -170,7 +170,7 @@ describe("form controls: reading", () => {
 		expect(read[1]?.properties.range).toBe("$A$1:$A$3")
 		expect(read[2]?.properties).toMatchObject({ min: 0, max: 10, step: 2 })
 		expect(read[3]?.properties.first).toBe(true)
-		expect(read[6]?.properties.macro).toBe(true)
+		expect(read[6]?.properties.macro).toBe("[0]!Run")
 		expect(read[7]?.properties.checked).toBe(1)
 		expect(vmlAnchor("1, 0, 1, 0, 2, 64, 2, 0")).toEqual({
 			mode: "twoCell",
@@ -208,7 +208,7 @@ describe("form controls: reading", () => {
 
 		expect(byText(controls, "One").group).toBe(box.key)
 		expect(byText(controls, "Two").group).toBe(box.key)
-		expect(byText(controls, "Run").macro).toBe(true)
+		expect(byText(controls, "Run").macro).toBe("[0]!Run")
 		expect((await listed(session, sheets[1] ?? 0)).length).toBe(0)
 		session.close()
 	})

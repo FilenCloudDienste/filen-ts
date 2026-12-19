@@ -262,10 +262,10 @@ describe("presentation store", () => {
 	it("ends the session on any other error and keeps notices typed and unique", () => {
 		const { fake, store } = openStore()
 
-		fake.emit({ type: "notice", notice: { kind: "macros" } })
-		fake.emit({ type: "notice", notice: { kind: "macros" } })
-		expect(store.getSnapshot().notices).toEqual([{ kind: "macros" }])
-		store.dismissNotice({ kind: "macros" })
+		fake.emit({ type: "notice", notice: { kind: "linkedFile", target: "C:\\data.xlsx" } })
+		fake.emit({ type: "notice", notice: { kind: "linkedFile", target: "C:\\data.xlsx" } })
+		expect(store.getSnapshot().notices).toEqual([{ kind: "linkedFile", target: "C:\\data.xlsx" }])
+		store.dismissNotice({ kind: "linkedFile", target: "C:\\data.xlsx" })
 		expect(store.getSnapshot().notices).toEqual([])
 
 		fake.emit({ type: "error", reason: "malformed", message: "bad zip" })

@@ -6,7 +6,7 @@ import { deleteObjects, drawingsRefusal, moveObject, objectStamp, setAltText } f
 import { insertImage, mediaBytes, type ImagePlacement } from "./media"
 import { insertShape, setShapeText, shapeText, type ShapePlacement, type SheetShapePreset } from "./shapes"
 import { ungroupObject } from "./ungroup"
-import type { DrawingObjectKind, DrawingPartRecord } from "./read"
+import type { DrawingMacroArea, DrawingObjectKind, DrawingPartRecord } from "./read"
 import { D, drawingReader } from "../../drawingml/reader"
 import { NodeKind, type XmlDocument } from "../../xml/index"
 import { chartBook } from "../charts/book"
@@ -82,6 +82,11 @@ export interface SheetDrawingObject {
 	readonly chartPart?: string
 	// A slicer's or timeline's name.
 	readonly control?: string
+	// The macro a click on it runs, as written; absent for none.
+	readonly macro?: string
+	// A group's members, where each sits within the object's box in drawing order with the macro it runs ("" for none),
+	// when one runs a macro; absent for none.
+	readonly macroAreas?: readonly DrawingMacroArea[]
 }
 
 export interface SheetDrawings {
@@ -123,7 +128,9 @@ export function drawingObjects(store: DrawingStore, sheet: SheetId): SheetDrawin
 			noResize: object.noResize,
 			anchor: object.anchor,
 			...(chartPart === undefined ? {} : { chartPart }),
-			...(object.control === null ? {} : { control: object.control })
+			...(object.control === null ? {} : { control: object.control }),
+			...(object.macro === "" ? {} : { macro: object.macro }),
+			...(object.macroAreas.length === 0 ? {} : { macroAreas: object.macroAreas })
 		})
 	}
 

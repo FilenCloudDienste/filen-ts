@@ -1,4 +1,6 @@
 import { CfbFile } from "../cfb/index"
+import { NO_MACRO_FACTS, type MacroFacts } from "../macros/types"
+import { isXlmAutoName, readXlmBiff } from "../macros/xlm"
 import { SheetLossyReport, type SheetLossyFeature } from "../ods/convert/report"
 import { bytesSource } from "../opc/index"
 import { XlsxReadError } from "../xlsx/read/errors"
@@ -13,6 +15,8 @@ export interface XlsConversion {
 	readonly xlsx: Uint8Array
 	// What the copy leaves out, by kind.
 	readonly lossy: readonly SheetLossyFeature[]
+	// What macros the source workbook holds, for the macro notice: the copy keeps none of them.
+	readonly macroFacts: MacroFacts
 }
 
 export interface XlsToXlsxOptions {
@@ -42,7 +46,12 @@ export async function xlsToXlsx(file: Uint8Array, options: XlsToXlsxOptions = {}
 	const maxCells = options.maxTotalCells ?? Number.POSITIVE_INFINITY
 	const losses = new SheetLossyReport(globals.sheets.map(sheet => sheet.name))
 
-	if (cfb.entry("_VBA_PROJECT_CUR") !== undefined) losses.note("macros", undefined)
+	const macroFacts = workbookMacroFacts(
+		cfb.entry("_VBA_PROJECT_CUR") !== undefined,
+		globals.sheets.some(sheet => sheet.kind === "macro") || globals.names.some(name => isXlmAutoName(name.name))
+	)
+
+	if (macroFacts.vba) losses.note("macros", undefined)
 
 	losses.note("externalLink", undefined, globals.supBooks.filter(book => book.kind === "external").length)
 	losses.note("definedName", undefined, globals.names.filter(name => name.formula === undefined).length)
@@ -64,5 +73,19 @@ export async function xlsToXlsx(file: Uint8Array, options: XlsToXlsxOptions = {}
 		bound.kind === "worksheet" || bound.kind === "macro" ? readSheet(stream, bound, state) : newSheet(bound)
 	)
 
-	return { xlsx: await writeXlsxPackage({ globals, sheets, extraStrings: state.extraStrings }), lossy: losses.list() }
+	return { xlsx: await writeXlsxPackage({ globals, sheets, extraStrings: state.extraStrings }), lossy: losses.list(), macroFacts }
+}
+
+export function workbookMacroFacts(vba: boolean, xlm: boolean): MacroFacts {
+	return vba || xlm ? { ...NO_MACRO_FACTS, vba, xlm } : NO_MACRO_FACTS
+}
+
+// The macro facts of a .xls of any BIFF version, read apart from its cells (an Excel 5.0/95 workbook, which another
+// reader converts): a _VBA_PROJECT_CUR storage, Excel 4.0 macro sheets and auto-run names. A workbook whose globals
+// cannot be listed (damaged, encrypted) counts as holding Excel 4.0 macros, so the notice still shows.
+export async function legacyWorkbookMacroFacts(file: Uint8Array): Promise<MacroFacts> {
+	const cfb = await CfbFile.open(bytesSource(file))
+	const xlm = await readXlmBiff(cfb)
+
+	return workbookMacroFacts(cfb.entry("_VBA_PROJECT_CUR") !== undefined, xlm.kind !== "none")
 }

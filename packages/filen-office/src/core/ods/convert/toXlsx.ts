@@ -1,4 +1,5 @@
 import { spliceAll } from "../../arrays"
+import { NO_MACRO_FACTS } from "../../macros/types"
 import { BytePieces, OpcPackage, bytesSource, memorySink, parseRelationships, writeZip, type ByteChunks } from "../../opc/index"
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS } from "../../sheet/protocol"
 import { encodeUtf8, escapeAttribute, escapeText, decodeUtf8 } from "../../xml/index"
@@ -738,6 +739,36 @@ function relationshipsXml(entries: readonly { id: string; type: string; target: 
 	)
 }
 
+const DRAWING_PART = /^xl\/drawings\/drawing\d+\.xml$/
+// A macro attribute that names something on an object's own opening tag (every one a sheet's object carries is a Basic
+// binding). Attribute values hold no quote (escaped), so each attribute before it is matched whole; text and other
+// elements never are.
+const NAMED_MACRO = /(<xdr:(?:sp|cxnSp|pic)(?:\s+[\w:.-]+="[^"]*")*?)\s+macro="[^"]+"/g
+const MACRO_MARK = encodeUtf8(' macro="')
+const QUOTE = 0x22
+
+// A drawing part without the Basic bindings its objects carry; other parts, and a drawing without any, as they are.
+function withoutMacros(name: string, bytes: Uint8Array): Uint8Array {
+	if (!DRAWING_PART.test(name) || !namesMacro(bytes)) return bytes
+
+	return encodeUtf8(decodeUtf8(bytes).replace(NAMED_MACRO, '$1 macro=""'))
+}
+
+// Whether a macro attribute in `bytes` has a value.
+function namesMacro(bytes: Uint8Array): boolean {
+	const first = MACRO_MARK[0] ?? 0
+
+	for (let at = bytes.indexOf(first); at >= 0; at = bytes.indexOf(first, at + 1)) {
+		let k = 1
+
+		while (k < MACRO_MARK.length && bytes[at + k] === MACRO_MARK[k]) k++
+
+		if (k === MACRO_MARK.length && bytes[at + k] !== QUOTE) return true
+	}
+
+	return false
+}
+
 // The notes' legacy drawing (the shapes Excel shows notes in): one per sheet with notes, with its relationship.
 function noteDrawings(parts: Map<string, Uint8Array>, overrides: string[], workbook: XlsxWorkbook, sections: Map<number, string>): void {
 	workbook.sheets.forEach((entry, index) => {
@@ -953,16 +984,17 @@ export async function odsToXlsx(source: Uint8Array, options: SheetConvertOptions
 	]
 	let synthetic = ""
 
-	// Each part as the renames left it (a chart's ranges follow its sheet), else as it was read.
+	// Each part as the renames left it (a chart's ranges follow its sheet), else as it was read. A drawing's objects
+	// lose the Basic bindings they carry for the view (their macro attributes): the workbook has no project to run them.
 	for (const [name, bytes] of odsFacts.parts) {
 		const write = ods.changes.parts.get(name)
 
 		if (name === "[Content_Types].xml") synthetic = decodeUtf8(bytes)
-		else if (write === undefined) parts.set(name, bytes)
+		else if (write === undefined) parts.set(name, withoutMacros(name, bytes))
 		else if (write !== null) {
 			const written = await write.write(ods)
 
-			parts.set(name, written instanceof Uint8Array ? written : await joinedBytes(written))
+			parts.set(name, withoutMacros(name, written instanceof Uint8Array ? written : await joinedBytes(written)))
 		}
 	}
 
@@ -1036,6 +1068,7 @@ export async function odsToXlsx(source: Uint8Array, options: SheetConvertOptions
 		changes: finalChanges,
 		limits: ods.limits,
 		macros: false,
+		macroFacts: NO_MACRO_FACTS,
 		signatures: 0
 	})
 

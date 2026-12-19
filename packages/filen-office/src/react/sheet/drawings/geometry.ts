@@ -1,4 +1,6 @@
 import type { DrawingAnchor, DrawingMarker } from "../../../core/xlsx/drawings/anchor"
+import type { SheetDrawingObject } from "../../../core/xlsx/drawings/feature"
+import type { DrawingMacroArea } from "../../../core/xlsx/drawings/read"
 import type { GridAxis } from "../axis"
 import { inLead, type AxisView, type GridView } from "../view"
 
@@ -242,4 +244,26 @@ export function draggedBox(start: SheetBox, handle: Handle | null, dx: number, d
 	if (north) y = start.y + start.height - height
 
 	return { x, y, width, height }
+}
+
+// The topmost member of a group whose box holds (`x`, `y`), fractions of the object's box as drawn, when it carries a
+// macro; undefined for none (a member without one drawn over one with one takes the press).
+export function macroAreaAt(object: Pick<SheetDrawingObject, "macroAreas">, x: number, y: number): DrawingMacroArea | undefined {
+	const areas = object.macroAreas ?? []
+
+	for (let k = areas.length - 1; k >= 0; k--) {
+		const area = areas[k]
+
+		if (area !== undefined && x >= area.x && x <= area.x + area.width && y >= area.y && y <= area.y + area.height) {
+			return area.macro === "" ? undefined : area
+		}
+	}
+
+	return undefined
+}
+
+// The macro a press at (`x`, `y`), fractions of the object's box as drawn, runs: the object's own, else the topmost
+// member of a group whose box holds the point; undefined for none.
+export function macroAt(object: Pick<SheetDrawingObject, "macro" | "macroAreas">, x: number, y: number): string | undefined {
+	return object.macro ?? macroAreaAt(object, x, y)?.macro
 }

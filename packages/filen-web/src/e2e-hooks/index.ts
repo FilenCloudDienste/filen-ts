@@ -4,7 +4,7 @@ import { sdkApi } from "@/lib/sdk/client"
 import { accountQueryGet } from "@/queries/account"
 import { stringifyEnvelope } from "@filen/shared/session"
 import { kvGetJson, kvHas, kvSetJson, storage } from "@/lib/storage/adapter"
-import { kvKeysHolding } from "@/e2e-hooks/kvScan"
+import { kvKeysHolding, kvRowDigests } from "@/e2e-hooks/kvScan"
 import { comboFor, setUserCombo } from "@/lib/keymap/registry"
 import { runPreviewDisposers } from "@/lib/workers/previewDisposers"
 import { whenBootReady } from "@/lib/sdk/boot"
@@ -86,6 +86,9 @@ interface E2eHooks {
 	// The keys of every kv row whose key or stored value holds `needle` (also in its JSON-escaped form): the password
 	// canary's scan of the OPFS kv, the store the app persists to.
 	kvFindValue: (needle: string) => Promise<string[]>
+	// Every kv row as "key hash:length" in key order: equal snapshots mean no row was added, removed or changed between
+	// them. The macro sandbox specs hold it unchanged across hostile runs.
+	kvDigests: () => Promise<string[]>
 	setUserCombo: (actionId: string, combo: string) => Promise<void>
 	comboFor: (actionId: string) => string
 	// Runs every preview disposer in this tab (what a sign-out or an account switch does before anything else): open
@@ -291,6 +294,11 @@ export function installE2eHooks(): void {
 			const { api } = await storage()
 
 			return kvKeysHolding((prefix, after, limit) => api.kvEntriesPage(prefix, after, limit), needle)
+		},
+		kvDigests: async () => {
+			const { api } = await storage()
+
+			return kvRowDigests((prefix, after, limit) => api.kvEntriesPage(prefix, after, limit))
 		},
 		setUserCombo: (actionId, combo) => setUserCombo(actionId, combo),
 		comboFor: actionId => comboFor(actionId),

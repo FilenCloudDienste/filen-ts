@@ -18,6 +18,7 @@ import {
 	MERMAID_FRAME_ASSET_PATTERN,
 	MERMAID_FRAME_HEADERS
 } from "./vite/mermaid-frame-plugin.ts"
+import { macroFrameAsset, MACRO_FRAME_ASSET_GLOB, MACRO_FRAME_HEADER_LINES } from "./vite/macro-frame-plugin.ts"
 import { SINGLETONS } from "./vite/singletons.ts"
 import { assistantModelDev } from "./vite/assistant-model.ts"
 import { MUPDF_WASM_ALIAS } from "./vite/mupdf-wasm.ts"
@@ -93,7 +94,8 @@ function deployHeaders(headers: Record<string, string>): Plugin {
 						rule(
 							MERMAID_FRAME_ASSET_GLOB,
 							Object.entries(MERMAID_FRAME_HEADERS).flatMap(([name, value]) => [`! ${name}`, `${name}: ${value}`])
-						)
+						),
+						rule(MACRO_FRAME_ASSET_GLOB, MACRO_FRAME_HEADER_LINES)
 					].join("\n") + "\n"
 			})
 		}
@@ -285,6 +287,7 @@ export default defineConfig(({ mode }) => ({
 		threeAssets(),
 		ocrAssets(),
 		mermaidFrameAsset(),
+		macroFrameAsset(),
 		assistantModelDev()
 	],
 	// Workspace packages are compiled from source, so their bare imports resolve from their own directory,

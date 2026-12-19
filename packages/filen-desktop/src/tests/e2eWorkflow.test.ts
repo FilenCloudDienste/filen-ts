@@ -332,7 +332,7 @@ describe("desktop e2e workflow chain K", () => {
 		expect(step("Prepare the keyring chain")).toContain("dbus-bin")
 		// A keyring-only entry is deep (the harness) without a session to download.
 		expect(text).toContain(
-			"- name: Download the sealed session\n        if: matrix.deepPrevious || matrix.deepLegacy || matrix.deepOlder || matrix.dragout || matrix.openinapp\n"
+			"- name: Download the sealed session\n        if: matrix.deepPrevious || matrix.deepLegacy || matrix.deepOlder || matrix.dragout || matrix.openinapp || matrix.macroframe\n"
 		)
 		expect(text).not.toContain("if: matrix.deep\n")
 	})
@@ -367,6 +367,22 @@ describe("desktop e2e workflow chain K", () => {
 		expect(chain).toContain("E2E_CHAIN_BUDGET_MINUTES: 38")
 		expect(chain).toContain("E2E_STEP_DEADLINE_MINUTES: 43")
 		expect(text.match(/description: Comma-separated subset of [a-z,-]*\bopeninapp\b/g)).toHaveLength(2)
+	})
+
+	it("runs chain M seeded in the deep desktop session, with the session but never a form sign-in", () => {
+		const chain = step("Macro sandbox chain M, seeded")
+
+		expect(chain).toContain("if: ${{ !cancelled() && matrix.macroframe }}")
+		expect(chain).toContain("E2E_SIGN_IN: seeded")
+		expect(chain).not.toContain("E2E_STAGGER_SECONDS")
+		expect(chain).toContain(
+			"run: bash scripts/ci/deepSession.sh --scenario macroframe --depth deep ${{ env.TEST_ARGS }} --artifacts e2e-artifacts"
+		)
+		// The budget and its watchdog's bounds (one and two minutes) end before the deadline, which ends before the timeout.
+		expect(chain).toContain("timeout-minutes: 30")
+		expect(chain).toContain("E2E_CHAIN_BUDGET_MINUTES: 24")
+		expect(chain).toContain("E2E_STEP_DEADLINE_MINUTES: 28")
+		expect(text.match(/description: Comma-separated subset of [a-z,-]*\bmacroframe\b/g)).toHaveLength(2)
 	})
 
 	it("offers the keyring-mac spike and the keyring scenario by hand", () => {

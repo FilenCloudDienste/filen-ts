@@ -1,7 +1,9 @@
 import { readDrawingColor } from "../../docx/theme/index"
+import { basicTriggerTarget } from "../../macros/basic/odf"
+import { OdfNs, XML_EVENTS_NS } from "../../odf/namespaces"
 import { odfPresetAttributes, type PresetGuide } from "../../odf/presetShapes"
 import type { XmlDocument } from "../../xml/index"
-import type { PictureSize } from "../frames"
+import { CONTROL_BINDING, GROUP_BINDING, type PictureSize } from "../frames"
 import { esc, escText } from "../wml"
 import { OdtWriteRefusal } from "./emit"
 
@@ -22,6 +24,10 @@ const MIN_LINE = 3175
 // a:bodyPr insets without their attributes (§21.1.2.1.1).
 const INSET_X = 91_440
 const INSET_Y = 45_720
+const SCRIPT_SCHEME = "vnd.sun.star.script:"
+const SCRIPT_NS = OdfNs.script
+const XLINK_NS = OdfNs.xlink
+const OOO_NS = OdfNs.ooo
 const COLOR_ELEMENTS: ReadonlySet<string> = new Set(["srgbClr", "sysClr", "schemeClr", "scrgbClr", "hslClr", "prstClr"])
 
 export interface OdfDrawingHost {
@@ -200,6 +206,10 @@ interface Holder {
 	readonly cy: number
 	readonly descr: string
 	readonly title: string
+	// The drawing stands for a form control (its binding marked as the control's).
+	readonly control: boolean
+	// A click binding to a Basic procedure of the document the translation carried (docPr's a:hlinkClick action).
+	readonly macro: string | undefined
 }
 
 function holderOf(document: XmlDocument, drawing: number): Holder | undefined {
@@ -217,8 +227,46 @@ function holderOf(document: XmlDocument, drawing: number): Holder | undefined {
 		cx: numberOf(document, extent, "cx", 0),
 		cy: numberOf(document, extent, "cy", 0),
 		descr: docPr < 0 ? "" : (document.attribute(docPr, "descr") ?? ""),
-		title: docPr < 0 ? "" : (document.attribute(docPr, "title") ?? "")
+		title: docPr < 0 ? "" : (document.attribute(docPr, "title") ?? ""),
+		control: controlOf(document, docPr),
+		macro: macroOf(document, docPr)
 	}
+}
+
+// The Basic binding docPr's a:hlinkClick carries as its action; undefined for none, anything else, and one an
+// enclosing group gave the drawing (GROUP_BINDING: the group's, which the drawing written alone does not have).
+function macroOf(document: XmlDocument, docPr: number): string | undefined {
+	const link = childElement(document, docPr, "hlinkClick")
+	const action = link < 0 ? undefined : document.attribute(link, "action")
+
+	if (bindingMarker(document, docPr) === GROUP_BINDING) return undefined
+
+	return action === undefined || basicTriggerTarget(action) === undefined ? undefined : action
+}
+
+// The marker docPr's a:hlinkClick carries (its a:ext uri), or undefined.
+function bindingMarker(document: XmlDocument, docPr: number): string | undefined {
+	const ext = descendantElement(document, childElement(document, docPr, "hlinkClick"), "ext")
+
+	return ext < 0 ? undefined : document.attribute(ext, "uri")
+}
+
+// Whether docPr's a:hlinkClick is a form control's binding (CONTROL_BINDING).
+function controlOf(document: XmlDocument, docPr: number): boolean {
+	return bindingMarker(document, docPr) === CONTROL_BINDING
+}
+
+// A click binding as the office:event-listeners LibreOffice writes on a shape (ODF 1.3 Part 3 §10.3.18), its
+// namespaces declared on it: a script URL as xlink:href, the older Lib.Module.Proc form as script:macro-name.
+function listenersOf(macro: string | undefined): string {
+	if (macro === undefined) return ""
+
+	const url = macro.trim().slice(0, SCRIPT_SCHEME.length).toLowerCase() === SCRIPT_SCHEME
+	const target = url
+		? `script:language="ooo:script" xlink:href="${esc(macro)}" xlink:type="simple"`
+		: `script:language="StarBasic" script:macro-name="${esc(macro)}"`
+
+	return `<office:event-listeners xmlns:office="${OdfNs.office}" xmlns:script="${SCRIPT_NS}" xmlns:xlink="${XLINK_NS}" xmlns:dom="${XML_EVENTS_NS}" xmlns:ooo="${OOO_NS}"><script:event-listener script:event-name="dom:click" ${target}/></office:event-listeners>`
 }
 
 interface Axis {
@@ -578,9 +626,14 @@ export function odfDrawing(document: XmlDocument, drawing: number, host: OdfDraw
 	if (holder.title !== "" && holder.title !== holder.descr) refuse("a picture's title beside its description")
 	if (!(holder.cx >= 0 && holder.cy >= 0)) refuse("a drawing of no size")
 
+	if (holder.control) refuse("a form control, which has no form as a drawing")
+
 	const data = descendantElement(document, holder.node, "graphicData")
 	const uri = data < 0 ? undefined : document.attribute(data, "uri")
-	const desc = holder.descr === "" ? "" : `<svg:desc>${escText(holder.descr)}</svg:desc>`
+	const listeners = listenersOf(holder.macro)
+	const description = holder.descr === "" ? "" : `<svg:desc>${escText(holder.descr)}</svg:desc>`
+	// A frame takes its event listeners before svg:desc, a shape after it (ODF 1.3 Part 3, draw:frame and draw:custom-shape).
+	const desc: Described = { frame: listeners + description, shape: description + listeners }
 
 	if (uri === PICTURE_URI) return picture(document, holder, data, desc, host)
 	if (uri === SHAPE_URI) return shape(document, holder, data, desc, host)
@@ -588,7 +641,13 @@ export function odfDrawing(document: XmlDocument, drawing: number, host: OdfDraw
 	return refuse("a new or changed chart, group or diagram")
 }
 
-function picture(document: XmlDocument, holder: Holder, data: number, desc: string, host: OdfDrawingHost): string {
+// A drawing's description and event listeners, in the order a frame and a shape take them.
+interface Described {
+	readonly frame: string
+	readonly shape: string
+}
+
+function picture(document: XmlDocument, holder: Holder, data: number, desc: Described, host: OdfDrawingHost): string {
 	const pic = descendantElement(document, data, "pic")
 	const blip = descendantElement(document, pic, "blip")
 	const spPr = childElement(document, pic, "spPr")
@@ -625,10 +684,10 @@ function picture(document: XmlDocument, holder: Holder, data: number, desc: stri
 	const frame = frameOf(document, holder, holder.cx, holder.cy, turn.rot)
 	const style = host.graphicStyle(attributes([...properties, ...frame.properties]))
 
-	return `<draw:frame${host.declarations} draw:style-name="${esc(style)}" draw:name="${esc(host.name("Image"))}"${frame.place} svg:width="${points(holder.cx)}" svg:height="${points(holder.cy)}"${frame.turn} draw:z-index="${String(frame.z)}"><draw:image xlink:href="${esc(href)}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>${desc}</draw:frame>`
+	return `<draw:frame${host.declarations} draw:style-name="${esc(style)}" draw:name="${esc(host.name("Image"))}"${frame.place} svg:width="${points(holder.cx)}" svg:height="${points(holder.cy)}"${frame.turn} draw:z-index="${String(frame.z)}"><draw:image xlink:href="${esc(href)}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>${desc.frame}</draw:frame>`
 }
 
-function shape(document: XmlDocument, holder: Holder, data: number, desc: string, host: OdfDrawingHost): string {
+function shape(document: XmlDocument, holder: Holder, data: number, desc: Described, host: OdfDrawingHost): string {
 	const wsp = descendantElement(document, data, "wsp")
 	const spPr = childElement(document, wsp, "spPr")
 	const style = childElement(document, wsp, "style")
@@ -669,7 +728,7 @@ function shape(document: XmlDocument, holder: Holder, data: number, desc: string
 		const height = body.autoFit ? "" : ` svg:height="${points(holder.cy)}"`
 		const minHeight = body.autoFit ? ` fo:min-height="${points(holder.cy)}"` : ""
 
-		return `<draw:frame${host.declarations} draw:style-name="${esc(name)}" draw:name="${esc(host.name("Frame"))}"${frame.place} svg:width="${points(holder.cx)}"${height}${frame.turn} draw:z-index="${String(frame.z)}"><draw:text-box${minHeight}>${host.text(blocks)}</draw:text-box>${desc}</draw:frame>`
+		return `<draw:frame${host.declarations} draw:style-name="${esc(name)}" draw:name="${esc(host.name("Frame"))}"${frame.place} svg:width="${points(holder.cx)}"${height}${frame.turn} draw:z-index="${String(frame.z)}"><draw:text-box${minHeight}>${host.text(blocks)}</draw:text-box>${desc.frame}</draw:frame>`
 	}
 
 	if (blocks.some(block => document.localName(block) !== "p")) refuse("a table in a shape's text")
@@ -695,5 +754,5 @@ function shape(document: XmlDocument, holder: Holder, data: number, desc: string
 	const name = host.graphicStyle(attributes(properties))
 	const enhanced = `<draw:enhanced-geometry${outlineAttributes.map(([key, value]) => ` ${key}="${esc(value)}"`).join("")}/>`
 
-	return `<draw:custom-shape${host.declarations} draw:style-name="${esc(name)}" draw:name="${esc(host.name("Shape"))}"${frame.place} svg:width="${points(holder.cx)}" svg:height="${points(holder.cy)}"${frame.turn} draw:z-index="${String(frame.z)}">${desc}${blocks.length === 0 ? "" : host.text(blocks)}${enhanced}</draw:custom-shape>`
+	return `<draw:custom-shape${host.declarations} draw:style-name="${esc(name)}" draw:name="${esc(host.name("Shape"))}"${frame.place} svg:width="${points(holder.cx)}" svg:height="${points(holder.cy)}"${frame.turn} draw:z-index="${String(frame.z)}">${desc.shape}${blocks.length === 0 ? "" : host.text(blocks)}${enhanced}</draw:custom-shape>`
 }

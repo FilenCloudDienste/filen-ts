@@ -9,6 +9,7 @@ import { legacyPasswordVerifier, readProtectionHash } from "../core/docx/protect
 import { hashLegacyProtectionKey, verifyProtectionPassword } from "../dom/protection"
 import { compatElements, settingsPart } from "../core/doc/toDocx/settings"
 import { readDoc } from "../core/doc/read"
+import { signatureBytes } from "../core/macros/ovba/signature"
 import { buildDoc, lists, plc, prl, stsh, type DocSpec } from "./docFixtures"
 import { docxBodyText, reopen } from "./docToDocxFixtures"
 
@@ -509,6 +510,79 @@ describe("Word binary to WordprocessingML", () => {
 		expect(plain.parts.has("word/vbaProject.bin")).toBe(false)
 		expect(part(plain, "[Content_Types].xml")).not.toContain("macroEnabled")
 		expect(plain.notConverted).toEqual([{ kind: "macros", count: 1 }])
+	})
+
+	it("carries the VBA project's signature streams as the signature parts related from vbaProject.bin", async () => {
+		// A DigSigBlob ([MS-OSHARED] §2.3.2): cb, serializedPointer 8, then a DigSigInfoSerialized whose
+		// signatureOffset counts from the blob's start.
+		const signature = Uint8Array.of(0x30, 0x03, 0x02, 0x01, 0x07)
+		const blob = new Uint8Array(8 + 36 + signature.length)
+		const view = new DataView(blob.buffer)
+
+		view.setUint32(0, 36 + signature.length, true)
+		view.setUint32(4, 8, true)
+		view.setUint32(8, signature.length, true)
+		view.setUint32(12, 8 + 36, true)
+		blob.set(signature, 8 + 36)
+
+		const source = await buildDoc({
+			pieces: [{ text: "x\r" }],
+			streams: [
+				{ path: ["Macros", "PROJECT"], bytes: Uint8Array.of(1) },
+				{ path: ["Macros", "VBA", "dir"], bytes: new Uint8Array(16) },
+				{ path: ["Macros", "\u0005DigitalSignature"], bytes: blob },
+				{ path: ["Macros", "\u0005DigitalSignatureEx"], bytes: blob },
+				// Not a DigSigBlob: left out and reported as partial, since the others are kept.
+				{ path: ["Macros", "\u0005DigitalSignatureExt"], bytes: Uint8Array.of(1, 2, 3) }
+			]
+		})
+		const result = await convertDocToDocx(bytesSource(source), { keepMacros: true })
+		const project = result.parts.get("word/vbaProject.bin")
+
+		if (project === undefined) throw new Error("no vbaProject.bin")
+
+		// No signature stream stays inside the project, where an OOXML reader never looks for one.
+		const cfb = await CfbFile.open(bytesSource(project))
+
+		expect(cfb.root.children.map(entry => entry.name).sort()).toEqual(["PROJECT", "VBA"])
+
+		for (const name of ["word/vbaProjectSignature.bin", "word/vbaProjectSignatureAgile.bin"]) {
+			const bytes = result.parts.get(name)
+
+			if (bytes === undefined) throw new Error(`no ${name}`)
+
+			// The DigSigInfoSerialized alone, still yielding the PKCS#7 bytes.
+			expect([...bytes]).toEqual([...blob.subarray(8)])
+			expect([...(signatureBytes(bytes) ?? [])]).toEqual([...signature])
+		}
+
+		expect(result.parts.has("word/vbaProjectSignatureV3.bin")).toBe(false)
+		expect(result.notConverted).toEqual([{ kind: "macroSignaturePartial", count: 1 }])
+
+		const types = part(result, "[Content_Types].xml")
+
+		expect(types).toContain(
+			'<Override PartName="/word/vbaProjectSignature.bin" ContentType="application/vnd.ms-office.vbaProjectSignature"/>'
+		)
+		expect(types).toContain(
+			'<Override PartName="/word/vbaProjectSignatureAgile.bin" ContentType="application/vnd.ms-office.vbaProjectSignatureAgile"/>'
+		)
+
+		const rels = part(result, "word/_rels/vbaProject.bin.rels")
+
+		expect(rels).toContain(
+			'Type="http://schemas.microsoft.com/office/2006/relationships/vbaProjectSignature" Target="vbaProjectSignature.bin"'
+		)
+		expect(rels).toContain(
+			'Type="http://schemas.microsoft.com/office/2014/relationships/vbaProjectSignatureAgile" Target="vbaProjectSignatureAgile.bin"'
+		)
+
+		// The docx reader still opens it as a macro-enabled document.
+		const opened = await openDocxPackage(bytesSource(await docxPackage(result.parts)))
+
+		if (!opened.ok) throw new Error(opened.reason)
+
+		expect(opened.package.facts).toMatchObject({ variant: "docm", macros: true })
 	})
 
 	it("reports the macros as unsigned only when none of the project's signatures is kept", async () => {

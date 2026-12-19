@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { macroButtonText, shownFieldText } from "../core/docx/layout/fields"
+import { macroButtonName, macroButtonText, shownFieldText } from "../core/docx/layout/fields"
 import { docxWordCount, type DocxWordCount } from "../core/docx/paged/queries"
 import { Item, RevisionView } from "../core/docx/model/kinds"
 import type { StoryPart } from "../core/docx/model/part"
@@ -20,6 +20,16 @@ describe("MACROBUTTON fields", () => {
 		expect(shownFieldText("*", " MACROBUTTON a b ")).toBe("*")
 		expect(shownFieldText("", " MACROBUTTON a b ")).toBe("b")
 		expect(shownFieldText("", " PAGE ")).toBe("")
+	})
+
+	it("name the macro they run", () => {
+		expect(macroButtonName(' MACROBUTTON  synchronize "Sync contents" ')).toBe("synchronize")
+		expect(macroButtonName(" MACROBUTTON Project.Module1.Hello Click ")).toBe("Project.Module1.Hello")
+		expect(macroButtonName('macrobutton "My \\"macro\\"" "say hi"')).toBe('My "macro"')
+		expect(macroButtonName(" MACROBUTTON ")).toBeUndefined()
+		expect(macroButtonName(' MACROBUTTON "" text')).toBeUndefined()
+		expect(macroButtonName(" MACROBUTTONS x y")).toBeUndefined()
+		expect(macroButtonName(" PAGE ")).toBeUndefined()
 	})
 
 	it("count and read as text what they show", async () => {

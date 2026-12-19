@@ -1,4 +1,6 @@
 import { appendAll } from "../../arrays"
+import type { MacroFacts } from "../../macros/types"
+import type { ByteSource } from "../../opc/io"
 import type { SheetLossyFeature } from "../../ods/convert/report"
 import type { RawCellContent } from "hyperformula"
 import { isSealedOfficeFile } from "../../encryption/index"
@@ -169,6 +171,8 @@ export interface XlsxDocumentOptions {
 	readonly encryption?: SheetEncryption
 	// What converting a legacy workbook to SpreadsheetML left out (SheetSessionOptions.legacyLosses).
 	readonly legacyLosses?: readonly SheetLossyFeature[]
+	// The package a converted workbook's macros are read from (SheetSessionOptions.macroPackage).
+	readonly macroPackage?: ByteSource
 	// The writer of the format a workbook not read from SpreadsheetML was (an OpenDocument spreadsheet).
 	readonly writer?: XlsxFormatWriter
 }
@@ -552,6 +556,8 @@ export class XlsxDocument {
 	readonly writer: XlsxFormatWriter | undefined
 	// What converting a legacy workbook to SpreadsheetML left out; undefined when its converter does not say.
 	readonly legacyLosses: readonly SheetLossyFeature[] | undefined
+	// The package the macros are read from when it is not the workbook's own (a converted workbook's original).
+	readonly macroPackage: ByteSource | undefined
 	private ownSettings: SheetSessionSettings
 	// Formula results the session shows that the file keeps none for, by sheet and cell (cellKeyOf).
 	readonly shownResults = new Map<SheetId, Map<number, ShownResult>>()
@@ -591,6 +597,7 @@ export class XlsxDocument {
 		this.editSigned = options.editSigned === true
 		this.writer = options.writer
 		this.legacyLosses = options.legacyLosses
+		this.macroPackage = options.macroPackage
 		this.ownSettings = this.entrySettings(options.settings ?? {})
 		this.shownLocale = options.settings?.locale?.numFmt
 		this.interner = interner
@@ -977,6 +984,14 @@ export class XlsxDocument {
 
 	properties(): SheetDocumentProperties | undefined {
 		return this.workbook.properties
+	}
+
+	macroFacts(): MacroFacts {
+		return this.workbook.macroFacts
+	}
+
+	codeName(): string | undefined {
+		return this.workbook.codeName
 	}
 
 	fileSharing(): SheetFileSharing | null {

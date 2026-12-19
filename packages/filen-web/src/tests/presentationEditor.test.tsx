@@ -319,6 +319,7 @@ function editing(change: Partial<PresentationEditing> = {}): PresentationEditing
 		onDirtyChange: vi.fn(),
 		saveRef: createRef<PresentationSaveSource | null>(),
 		onSave: vi.fn(() => true),
+		requestSave: vi.fn(() => Promise.resolve(true)),
 		onAutosave: vi.fn(() => true),
 		...change
 	}

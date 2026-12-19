@@ -4,7 +4,6 @@ import {
 	compilePattern,
 	coveredWords,
 	decodeXmlText,
-	foldCase,
 	hiddenTerms,
 	forEachCoveredPixel,
 	glyphCore,
@@ -21,6 +20,7 @@ import {
 	type RedactionFinding,
 	type RedactionPreset
 } from "../core/pdfedit/redactVerify"
+import { foldCase } from "../core/text/caseFold"
 import { budget } from "./timing"
 
 const bytes = (text: string): Uint8Array => Uint8Array.from(text, char => char.charCodeAt(0))

@@ -27,6 +27,7 @@ import { readSettings } from "./settings"
 import { setOdsSource } from "./source"
 import { cellPrint, withCached } from "./unheld"
 import { OdfNs } from "../odf/namespaces"
+import { hasMacros } from "../macros/types"
 import { readOdsCharts } from "./charts/read"
 import { DEFAULT_VIEW } from "../xlsx/read/worksheet"
 
@@ -52,6 +53,9 @@ export type OdsOpenResult =
 			readonly workbook: XlsxWorkbook
 			readonly issues: readonly OdsIssue[]
 			readonly encryption?: OdsEncryption
+			// A password-encrypted package holding macros: the plain package it was decrypted into, which its macros are
+			// read from.
+			readonly macroPackage?: ByteSource
 	  }
 	| { readonly ok: false; readonly reason: OdsOpenFailure; readonly message: string }
 
@@ -226,7 +230,13 @@ async function open(source: ByteSource, options: OdsOpenOptions, encryption?: Od
 	const charts = await readOdsCharts({
 		odf,
 		prefixes,
-		tables: content.tables.map((table, index) => ({ index, name: table.name, shapes: table.shapes, frames: table.frames })),
+		tables: content.tables.map((table, index) => ({
+			index,
+			name: table.name,
+			shapes: table.shapes,
+			frames: table.frames,
+			forms: table.forms
+		})),
 		issues,
 		clock,
 		signal: options.signal,
@@ -284,6 +294,7 @@ async function open(source: ByteSource, options: OdsOpenOptions, encryption?: Od
 		changes: new ChangeLog(name => parts.loadedRelationships(name)),
 		limits,
 		macros: odf.facts.macros,
+		macroFacts: odf.facts.macroFacts,
 		signatures: odf.facts.signed ? 1 : 0,
 		...(title === undefined ? {} : { title })
 	})
@@ -361,7 +372,13 @@ async function open(source: ByteSource, options: OdsOpenOptions, encryption?: Od
 		)
 	})
 
-	return { ok: true, workbook, issues: read, ...(encryption !== undefined && { encryption }) }
+	return {
+		ok: true,
+		workbook,
+		issues: read,
+		...(encryption !== undefined && { encryption }),
+		...(encryption !== undefined && hasMacros(odf.facts.macroFacts) && { macroPackage: source })
+	}
 }
 
 async function isUtf16(odf: OdfPackage, entry: NonNullable<ReturnType<OdfPackage["archive"]["get"]>>): Promise<boolean> {

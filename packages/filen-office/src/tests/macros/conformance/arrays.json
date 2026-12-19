@@ -1,0 +1,388 @@
+{
+	"description": "Arrays and flow functions: Array, LBound, UBound, IIf, Choose, Switch, Dim/ReDim/Erase, Option Base, multi-dimensional arrays and array assignment. Expected values are authored from documented VBA behaviour, not yet recorded in Office; record.ts records them.",
+	"expressions": [
+		["UBound(Array(1, 2, 3))", "Long|2"],
+		["LBound(Array(1, 2, 3))", "Long|0"],
+		["UBound(Array())", "Long|-1"],
+		["LBound(Array())", "Long|0"],
+		["Array(1, 2, 3)(1)", "Integer|2"],
+		["Array(\"a\", 1.5, True)(0)", "String|a"],
+		["Array(\"a\", 1.5, True)(1)", "Double|1.5"],
+		["Array(\"a\", 1.5, True)(2)", "Boolean|True"],
+		["Array(1, 2)(2)", "#9"],
+		["Array(1, 2)(-1)", "#9"],
+		["Array(Array(1, 2), Array(3, 4))(1)(0)", "Integer|3"],
+		["UBound(Array(Array(1, 2), Array(3, 4))(0))", "Long|1"],
+		["UBound(1)", "#13"],
+		["LBound(\"abc\")", "#13"],
+		["UBound(Array(1), 2)", "#9"],
+		["UBound(Array(1), 0)", "#9"],
+		["IIf(True, \"yes\", \"no\")", "String|yes"],
+		["IIf(False, \"yes\", \"no\")", "String|no"],
+		["IIf(1 > 2, 1, 2)", "Integer|2"],
+		["IIf(Null, \"yes\", \"no\")", "String|no"],
+		["IIf(0, \"yes\", \"no\")", "String|no"],
+		["IIf(5, \"yes\", \"no\")", "String|yes"],
+		["IIf(\"True\", 1, 2)", "Integer|1"],
+		["IIf(True, 1, 1 / 0)", "#11"],
+		["IIf(\"x\", 1, 2)", "#13"],
+		["Choose(2, \"a\", \"b\", \"c\")", "String|b"],
+		["Choose(1, \"a\", \"b\")", "String|a"],
+		["Choose(3, \"a\", \"b\")", "Null|Null"],
+		["Choose(0, \"a\", \"b\")", "Null|Null"],
+		["Choose(-1, \"a\")", "Null|Null"],
+		["Switch(False, \"a\", True, \"b\")", "String|b"],
+		["Switch(True, \"a\", True, \"b\")", "String|a"],
+		["Switch(False, \"a\", False, \"b\")", "Null|Null"],
+		["Switch(1 > 2, \"x\", 2 > 1, \"y\")", "String|y"],
+		["Switch(False, 1, True)", "#5"],
+		["IsArray(Split(\"a b\"))", "Boolean|True"],
+		["TypeName(Array(1)(0))", "String|Integer"],
+		["VarType(Array())", "Integer|8204"]
+	],
+	"programs": [
+		{
+			"id": "fixed array bounds and default values",
+			"source": [
+				"Dim a(5) As Integer, b(1 To 3) As String, c(-2 To 2) As Variant",
+				"Debug.Print LBound(a); UBound(a); LBound(b); UBound(b); LBound(c); UBound(c)",
+				"Debug.Print a(0); \"[\" & b(1) & \"]\"; IsEmpty(c(0))"
+			],
+			"output": [" 0  5  1  3 -2  2 ", " 0 []True"]
+		},
+		{
+			"id": "Option Base 1",
+			"module": [
+				"Option Base 1",
+				"Sub Main()",
+				"Dim a(3) As Integer",
+				"Debug.Print LBound(a); UBound(a)",
+				"Debug.Print LBound(Array(1, 2)); UBound(Array(1, 2))",
+				"End Sub"
+			],
+			"output": [" 1  3 ", " 1  2 "]
+		},
+		{
+			"id": "subscript out of range on a fixed array",
+			"source": ["Dim a(1 To 3) As Integer", "a(4) = 1"],
+			"output": [],
+			"error": 9
+		},
+		{
+			"id": "subscript out of range below the lower bound",
+			"source": ["Dim a(1 To 3) As Integer", "Debug.Print a(0)"],
+			"output": [],
+			"error": 9
+		},
+		{
+			"id": "ReDim sizes a dynamic array",
+			"source": [
+				"Dim a() As Long",
+				"ReDim a(1 To 4)",
+				"a(4) = 7",
+				"Debug.Print LBound(a); UBound(a); a(4)",
+				"ReDim a(2)",
+				"Debug.Print LBound(a); UBound(a); a(2)"
+			],
+			"output": [" 1  4  7 ", " 0  2  0 "]
+		},
+		{
+			"id": "ReDim Preserve keeps values",
+			"source": [
+				"Dim a() As Integer, i As Integer",
+				"ReDim a(2)",
+				"For i = 0 To 2: a(i) = i * 10: Next",
+				"ReDim Preserve a(4)",
+				"a(4) = 40",
+				"For i = 0 To 4: Debug.Print a(i);: Next",
+				"Debug.Print"
+			],
+			"output": [" 0  10  20  0  40 "]
+		},
+		{
+			"id": "ReDim Preserve shrinks",
+			"source": ["Dim a() As Integer", "ReDim a(4)", "a(1) = 5", "ReDim Preserve a(1)", "Debug.Print UBound(a); a(1)"],
+			"output": [" 1  5 "]
+		},
+		{
+			"id": "ReDim Preserve can change only the last dimension",
+			"source": [
+				"Dim a() As Integer",
+				"ReDim a(2, 2)",
+				"a(1, 2) = 9",
+				"ReDim Preserve a(2, 4)",
+				"Debug.Print UBound(a, 2); a(1, 2)",
+				"On Error Resume Next",
+				"ReDim Preserve a(3, 4)",
+				"Debug.Print Err.Number"
+			],
+			"output": [" 4  9 ", " 9 "]
+		},
+		{
+			"id": "ReDim of a fixed array does not compile",
+			"source": ["Dim a(3) As Integer", "ReDim a(5)"],
+			"output": ["!compile"]
+		},
+		{
+			"id": "UBound of an unallocated dynamic array",
+			"source": ["Dim a() As Integer", "On Error Resume Next", "Debug.Print UBound(a)", "Debug.Print Err.Number"],
+			"output": [" 9 "]
+		},
+		{
+			"id": "Erase resets fixed arrays and frees dynamic ones",
+			"source": [
+				"Dim f(2) As Integer, d() As Integer",
+				"f(1) = 5",
+				"ReDim d(3)",
+				"Erase f, d",
+				"Debug.Print f(1); UBound(f)",
+				"On Error Resume Next",
+				"Debug.Print UBound(d)",
+				"Debug.Print Err.Number"
+			],
+			"output": [" 0  2 ", " 9 "]
+		},
+		{
+			"id": "two-dimensional arrays",
+			"source": [
+				"Dim m(1 To 2, 1 To 3) As Integer, r As Integer, c As Integer",
+				"For r = 1 To 2",
+				"For c = 1 To 3",
+				"m(r, c) = r * 10 + c",
+				"Next",
+				"Next",
+				"Debug.Print m(2, 3); UBound(m, 1); UBound(m, 2); LBound(m, 2)"
+			],
+			"output": [" 23  2  3  1 "]
+		},
+		{
+			"id": "For Each over a two-dimensional array goes column by column",
+			"source": [
+				"Dim m(1, 1) As Integer, v",
+				"m(0, 0) = 1: m(1, 0) = 2: m(0, 1) = 3: m(1, 1) = 4",
+				"For Each v In m",
+				"Debug.Print v;",
+				"Next",
+				"Debug.Print"
+			],
+			"output": [" 1  2  3  4 "]
+		},
+		{
+			"id": "wrong number of subscripts",
+			"source": ["Dim v", "v = Array(1, 2)", "On Error Resume Next", "Debug.Print v(0, 0)", "Debug.Print Err.Number"],
+			"output": [" 9 "]
+		},
+		{
+			"id": "arrays assign by copy",
+			"source": ["Dim a() As Integer, b() As Integer", "ReDim a(1)", "a(0) = 1", "b = a", "b(0) = 2", "Debug.Print a(0); b(0)"],
+			"output": [" 1  2 "]
+		},
+		{
+			"id": "Variant arrays copy on assignment",
+			"source": ["Dim a, b", "a = Array(1, 2)", "b = a", "b(0) = 9", "Debug.Print a(0); b(0)"],
+			"output": [" 1  9 "]
+		},
+		{
+			"id": "array returned from a function",
+			"module": [
+				"Function Squares(n As Integer) As Long()",
+				"Dim r() As Long, i As Integer",
+				"ReDim r(1 To n)",
+				"For i = 1 To n: r(i) = i * i: Next",
+				"Squares = r",
+				"End Function",
+				"Sub Main()",
+				"Dim s() As Long",
+				"s = Squares(4)",
+				"Debug.Print UBound(s); s(4)",
+				"End Sub"
+			],
+			"output": [" 4  16 "]
+		},
+		{
+			"id": "dynamic array passed ByRef is changed by the callee",
+			"module": [
+				"Sub Fill(a() As Integer)",
+				"a(0) = 42",
+				"End Sub",
+				"Sub Main()",
+				"Dim x() As Integer",
+				"ReDim x(1)",
+				"Fill x",
+				"Debug.Print x(0)",
+				"End Sub"
+			],
+			"output": [" 42 "]
+		},
+		{
+			"id": "array passed ByRef is changed by the callee",
+			"module": [
+				"Sub Fill(a() As Integer)",
+				"a(0) = 42",
+				"End Sub",
+				"Sub Main()",
+				"Dim x(1) As Integer",
+				"Fill x",
+				"Debug.Print x(0)",
+				"End Sub"
+			],
+			"output": [" 42 "]
+		},
+		{
+			"id": "ParamArray collects the arguments",
+			"module": [
+				"Function Total(ParamArray items() As Variant) As Double",
+				"Dim v",
+				"For Each v In items",
+				"Total = Total + v",
+				"Next",
+				"End Function",
+				"Function Count(ParamArray items() As Variant) As Long",
+				"Count = UBound(items) - LBound(items) + 1",
+				"End Function",
+				"Sub Main()",
+				"Debug.Print Total(1, 2, 3.5); Total(); Count(); Count(\"a\", \"b\")",
+				"End Sub"
+			],
+			"output": [" 6.5  0  0  2 "]
+		},
+		{
+			"id": "array in a Variant element",
+			"source": ["Dim v", "v = Array(Array(1, 2), Array(3, 4))", "Debug.Print v(1)(1); UBound(v(0))"],
+			"output": [" 4  1 "]
+		},
+		{
+			"id": "IsArray and TypeName of typed arrays",
+			"source": [
+				"Dim a(2) As Integer, s() As String, d(1) As Double",
+				"Debug.Print TypeName(a); \" \"; TypeName(s); \" \"; TypeName(d); \" \"; IsArray(s)"
+			],
+			"output": ["Integer() String() Double() True"]
+		},
+		{
+			"id": "Bubble sort",
+			"source": [
+				"Dim a, i As Integer, j As Integer, t",
+				"a = Array(5, 3, 8, 1, 9, 2)",
+				"For i = 0 To UBound(a) - 1",
+				"For j = 0 To UBound(a) - 1 - i",
+				"If a(j) > a(j + 1) Then t = a(j): a(j) = a(j + 1): a(j + 1) = t",
+				"Next",
+				"Next",
+				"Debug.Print Join(a, \",\")"
+			],
+			"output": ["1,2,3,5,8,9"]
+		},
+		{
+			"id": "user-defined Type copies by value",
+			"module": [
+				"Type Point",
+				"X As Long",
+				"Y As Long",
+				"End Type",
+				"Sub Main()",
+				"Dim p As Point, q As Point",
+				"p.X = 1: p.Y = 2",
+				"q = p",
+				"q.X = 10",
+				"Debug.Print p.X; q.X; q.Y",
+				"End Sub"
+			],
+			"output": [" 1  10  2 "]
+		},
+		{
+			"id": "array of a user-defined Type",
+			"module": [
+				"Private Type Item",
+				"Name As String",
+				"Qty As Integer",
+				"End Type",
+				"Sub Main()",
+				"Dim items(1 To 2) As Item",
+				"items(1).Name = \"a\": items(1).Qty = 3",
+				"items(2).Name = \"b\": items(2).Qty = 4",
+				"Debug.Print items(1).Name & items(2).Name; items(1).Qty + items(2).Qty",
+				"End Sub"
+			],
+			"output": ["ab 7 "]
+		},
+		{
+			"id": "Type with an array member",
+			"module": [
+				"Type Bag",
+				"Values(1 To 3) As Integer",
+				"Label As String",
+				"End Type",
+				"Sub Main()",
+				"Dim b As Bag",
+				"b.Values(2) = 5",
+				"b.Label = \"x\"",
+				"Debug.Print b.Values(2); UBound(b.Values); b.Label",
+				"End Sub"
+			],
+			"output": [" 5  3 x"]
+		},
+		{
+			"id": "Erase on a Variant array element type",
+			"source": ["Dim a(1) As Variant", "a(0) = \"x\"", "Erase a", "Debug.Print IsEmpty(a(0))"],
+			"output": ["True"]
+		},
+		{
+			"id": "string arrays default to empty strings",
+			"source": ["Dim s(2) As String", "Debug.Print Len(s(1)); s(1) = \"\""],
+			"output": [" 0 True"]
+		},
+		{
+			"id": "Dim with a negative range",
+			"source": ["Dim a(-5 To -3) As Integer", "a(-4) = 1", "Debug.Print UBound(a) - LBound(a) + 1; a(-4)"],
+			"output": [" 3  1 "]
+		},
+		{
+			"id": "ReDim with variables",
+			"source": ["Dim a() As String, n As Long", "n = 3", "ReDim a(1 To n)", "a(n) = \"last\"", "Debug.Print a(3)"],
+			"output": ["last"]
+		},
+		{
+			"id": "ReDim with an upper bound below the lower",
+			"source": ["Dim a() As Integer", "On Error Resume Next", "ReDim a(3 To 1)", "Debug.Print Err.Number"],
+			"output": [" 9 "]
+		},
+		{
+			"id": "Split into a typed array then index past the end",
+			"source": ["Dim p() As String", "p = Split(\"a,b\", \",\")", "Debug.Print p(2)"],
+			"output": [],
+			"error": 9
+		},
+		{
+			"id": "Join and Split over a dynamic array",
+			"source": [
+				"Dim a() As String, i As Integer",
+				"ReDim a(2)",
+				"For i = 0 To 2: a(i) = Chr(65 + i): Next",
+				"Debug.Print Join(a, \"\")"
+			],
+			"output": ["ABC"]
+		},
+		{
+			"id": "For Each over Array() runs no iteration",
+			"source": ["Dim v, n As Integer", "For Each v In Array()", "n = n + 1", "Next", "Debug.Print n"],
+			"output": [" 0 "]
+		},
+		{
+			"id": "For Each element is a copy",
+			"source": ["Dim a, v", "a = Array(1, 2, 3)", "For Each v In a", "v = v * 10", "Next", "Debug.Print Join(a, \",\")"],
+			"output": ["1,2,3"]
+		},
+		{
+			"id": "LBound and UBound by dimension",
+			"source": [
+				"Dim a(1 To 2, 0 To 5, -1 To 1) As Byte",
+				"Debug.Print LBound(a, 3); UBound(a, 3); UBound(a, 2)",
+				"On Error Resume Next",
+				"Debug.Print UBound(a, 4)",
+				"Debug.Print Err.Number"
+			],
+			"output": ["-1  1  5 ", " 9 "]
+		}
+	]
+}

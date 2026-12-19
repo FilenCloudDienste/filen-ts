@@ -1,5 +1,6 @@
 import {
 	CellFlag,
+	SHEET_ERROR_CODES,
 	SHEET_MAX_CELL_TEXT,
 	SHEET_MAX_COLS,
 	SHEET_MAX_EDIT_CELLS,
@@ -8,10 +9,13 @@ import {
 	type SheetId,
 	type SheetLocale,
 	type SheetRange,
-	type SheetRefusal
+	type SheetRefusal,
+	type SheetTypedCells,
+	SheetValueKind
 } from "../../sheet/protocol"
 import type { SheetChangeSink, SheetEditStep, SheetHandled } from "../../sheet/registry"
 import { parseCellInput } from "../../sheet/input/cellInput"
+import { EN_US_LOCALE } from "../../sheet/input/locale"
 import {
 	holdsBracket,
 	holdsTrimReference,
@@ -29,6 +33,7 @@ import { decodeXstring } from "../model/strings"
 import { liveRelationships } from "../refs/state"
 import { dateSerial, type DateBase } from "../../sheet/numfmt/date"
 import { showsPercent } from "../../sheet/numfmt/format"
+import type { NumFmt } from "../../sheet/numfmt/parse"
 import { encodeXstring, type XlsxDocument } from "./document"
 import type { RecalculatedCell } from "../../sheet/formula/index"
 import { ENGINE_SLICE, StyleLimitError, cellStep, clearFormats, reportLogged, typedXf } from "./format"
@@ -44,7 +49,8 @@ import { legacyArrayAt } from "./legacyArrays"
 type Entry =
 	| { readonly type: "empty" }
 	| { readonly type: "formula"; readonly text: string }
-	| { readonly type: "text"; readonly text: string }
+	// `quoted`: kept as text with a quote prefix though no apostrophe was typed (a value written as text).
+	| { readonly type: "text"; readonly text: string; readonly quoted?: boolean }
 	| { readonly type: "number"; readonly value: number; readonly format?: string }
 	| { readonly type: "boolean"; readonly value: boolean }
 	| { readonly type: "error"; readonly text: string }
@@ -53,6 +59,11 @@ type Entry =
 // pasted, each is that error, as in Excel, not text.
 const ERRORS: ReadonlyMap<string, string> = new Map(
 	["#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A"].map(error => [error, error])
+)
+
+// Those errors by their codes (SHEET_ERROR_CODES), for a value written as one.
+const ERROR_TEXTS: ReadonlyMap<number, string> = new Map(
+	[...SHEET_ERROR_CODES].filter(([text]) => ERRORS.has(text)).map(([text, code]) => [code, text])
 )
 
 // The clock's year where the session runs, for a date typed without one (3/15, 1-Jan).
@@ -133,26 +144,24 @@ function arrayRanges(model: XlsxSheetModel): SheetRange[] {
 	return ranges
 }
 
-// Whether the cells take part of an array formula's range without the rest of it.
-export function splitsArray(model: XlsxSheetModel, rows: ArrayLike<number>, cols: ArrayLike<number>): boolean {
-	const ranges = arrayRanges(model)
+function inRange(range: SheetRange, row: number, col: number): boolean {
+	return row >= range.startRow && row <= range.endRow && col >= range.startCol && col <= range.endCol
+}
 
-	if (ranges.length === 0) return false
+// Whether the cells (those `skip` leaves out excepted) take part of `range` without the rest of it.
+function splits(range: SheetRange, rows: ArrayLike<number>, cols: ArrayLike<number>, skip?: Uint8Array): boolean {
+	let inside = 0
 
-	for (const range of ranges) {
-		let inside = 0
-
-		for (let i = 0; i < rows.length; i++) {
-			const row = rows[i] ?? 0
-			const col = cols[i] ?? 0
-
-			if (row >= range.startRow && row <= range.endRow && col >= range.startCol && col <= range.endCol) inside++
-		}
-
-		if (inside > 0 && inside < (range.endRow - range.startRow + 1) * (range.endCol - range.startCol + 1)) return true
+	for (let i = 0; i < rows.length; i++) {
+		if (skip?.[i] !== 1 && inRange(range, rows[i] ?? 0, cols[i] ?? 0)) inside++
 	}
 
-	return false
+	return inside > 0 && inside < (range.endRow - range.startRow + 1) * (range.endCol - range.startCol + 1)
+}
+
+// Whether the cells take part of an array formula's range without the rest of it.
+export function splitsArray(model: XlsxSheetModel, rows: ArrayLike<number>, cols: ArrayLike<number>): boolean {
+	return arrayRanges(model).some(range => splits(range, rows, cols))
 }
 
 // The header rows of the sheet's tables: a header cell names its table column (§18.5.1.2), so editing its text
@@ -167,14 +176,16 @@ export async function tableHeaders(document: XlsxDocument, model: XlsxSheetModel
 }
 
 // Whether writing these cells changes a table header's text (tableHeaders): `text` gives the i-th cell's new text (null
-// for a value that is no text), asked only of a header cell. A sheet without tables is not read.
+// for a value that is no text), asked only of a header cell. A sheet without tables is not read. With `changed`, every
+// such cell is passed to it, not only the first.
 export async function changesTableHeader(
 	document: XlsxDocument,
 	sheet: SheetId,
 	model: XlsxSheetModel,
 	rows: ArrayLike<number>,
 	cols: ArrayLike<number>,
-	text: (i: number) => string | null
+	text: (i: number) => string | null,
+	changed?: (i: number) => void
 ): Promise<boolean> {
 	if (
 		!liveRelationships(document.workbook, model.part, model.relationships.all).some(relationship =>
@@ -184,19 +195,21 @@ export async function changesTableHeader(
 		return false
 
 	const headers = await tableHeaders(document, model)
+	let any = false
 
 	for (let i = 0; i < rows.length; i++) {
 		const row = rows[i] ?? 0
 		const col = cols[i] ?? 0
 
-		if (
-			headers.some(range => row >= range.startRow && row <= range.endRow && col >= range.startCol && col <= range.endCol) &&
-			document.cellView(sheet, row, col).text !== text(i)
-		)
-			return true
+		if (headers.some(range => inRange(range, row, col)) && document.cellView(sheet, row, col).text !== text(i)) {
+			if (changed === undefined) return true
+
+			changed(i)
+			any = true
+		}
 	}
 
-	return false
+	return any
 }
 
 // A shared formula's children (§18.3.1.40) are written as the master's text moved to them: before its master is
@@ -364,7 +377,7 @@ function entryState(
 	}
 
 	const start = existing.present ? existing.style : document.startingStyle(model, row, col)
-	const quoted = input.startsWith("'") && entry.type !== "formula"
+	const quoted = (input.startsWith("'") && entry.type !== "formula") || (entry.type === "text" && entry.quoted === true)
 	const style = typedXf(document, start, quoted, entry.type === "number" ? entry.format : undefined)
 
 	switch (entry.type) {
@@ -462,6 +475,19 @@ function formulaRefusal(document: XlsxDocument, text: string): SheetRefusal | nu
 	return null
 }
 
+// How a write reads its cells: the i-th cell's entry in a cell of `format`, or why it cannot be written; the text a
+// table header would take from it (null: no text); and its input, whose leading apostrophe keeps a constant text.
+interface EntryReader {
+	readonly count: number
+	readonly rows: ArrayLike<number>
+	readonly cols: ArrayLike<number>
+	entry(i: number, format: NumFmt): Entry | SheetRefusal
+	headerText(i: number): string | null
+	input(i: number): string
+	readonly styles?: ArrayLike<number>
+	readonly origins?: ArrayLike<number>
+}
+
 // Writes typed entries (cells.set, a paste). `prepare` runs once the edit is known to go ahead, before the cells
 // are written (a cut paste clears its source there), logging into the same step.
 export async function setCells(
@@ -472,8 +498,264 @@ export async function setCells(
 	prepare?: (log: CellLog) => void,
 	slicing?: Slicing
 ): Promise<SheetHandled> {
+	const year = entryYear(document)
+	const input = (i: number): string => cells.inputs[i] ?? ""
+
+	return writeEntries(
+		document,
+		sheet,
+		{
+			count: cells.inputs.length,
+			rows: cells.rows,
+			cols: cells.cols,
+			entry: (i, format) => {
+				const read = readEntry(
+					input(i),
+					format.isText,
+					document.dateBase,
+					cells.canonical?.[i] === 1 ? undefined : document.settings.locale,
+					year
+				)
+
+				// Automatic percent entry ("Format numbers as percentages"): a plain number of 1 or more typed into a cell its
+				// format shows as a percentage is that many percent; one below 1 is kept, the format showing it times 100.
+				return cells.typed === true &&
+					read.type === "number" &&
+					read.format === undefined &&
+					Math.abs(read.value) >= 1 &&
+					showsPercent(format, read.value)
+					? { type: "number", value: read.value / 100 }
+					: read
+			},
+			headerText: input,
+			input,
+			...(cells.styles !== undefined && { styles: cells.styles }),
+			...(cells.origins !== undefined && { origins: cells.origins })
+		},
+		changes,
+		prepare,
+		slicing
+	)
+}
+
+// Formats a date written as a value takes in a General cell, as Excel gives them: a day, a time of day, or both.
+const VALUE_DATE_FORMAT = "m/d/yyyy"
+const VALUE_TIME_FORMAT = "h:mm:ss AM/PM"
+const VALUE_DATE_TIME_FORMAT = "m/d/yyyy h:mm"
+
+const VALUES_REFUSAL: SheetRefusal = { reason: "unsupported", detail: "values" }
+
+// Writes values as they are (cells.values): not in the session's locale, no automatic percent; an ENTRY read as typed
+// in en-US (month-first dates, a formula in the file's own syntax). Text that would read as something else as an entry keeps a quote prefix, so it stays text when edited.
+export async function setTypedCells(
+	document: XlsxDocument,
+	sheet: SheetId,
+	cells: SheetTypedCells,
+	changes: SheetChangeSink,
+	slicing?: Slicing
+): Promise<SheetHandled> {
+	const reader = typedReader(document, cells)
+
+	return "reason" in reader ? { refused: reader } : writeEntries(document, sheet, reader, changes, undefined, slicing)
+}
+
+// How a typed write (cells.values) reads its cells, or why its columns cannot be read.
+function typedReader(document: XlsxDocument, cells: SheetTypedCells): EntryReader | SheetRefusal {
+	const { rows, cols, kinds, numbers, strings } = cells
+	const count = kinds.length
+
+	if (count > SHEET_MAX_EDIT_CELLS) return { reason: "tooLarge" }
+	if (rows.length !== count || cols.length !== count || numbers.length !== count) return VALUES_REFUSAL
+
+	const year = entryYear(document)
+	// The i-th cell's text, for STRING and ENTRY; undefined when its index names none.
+	const text = (i: number): string | undefined => {
+		const index = numbers[i] ?? -1
+
+		return Number.isInteger(index) && index >= 0 && index < strings.length ? strings[index] : undefined
+	}
+
+	return {
+		count,
+		rows,
+		cols,
+		entry: (i, format) => {
+			const value = numbers[i] ?? 0
+
+			switch (kinds[i]) {
+				case SheetValueKind.EMPTY:
+					return { type: "empty" }
+				case SheetValueKind.NUMBER:
+					// -0 is 0 in a cell.
+					return { type: "number", value: value + 0 }
+				case SheetValueKind.BOOLEAN:
+					return { type: "boolean", value: value !== 0 }
+				case SheetValueKind.DATE: {
+					const format = Number.isInteger(value)
+						? VALUE_DATE_FORMAT
+						: value >= 0 && value < 1
+							? VALUE_TIME_FORMAT
+							: VALUE_DATE_TIME_FORMAT
+
+					return { type: "number", value: value + 0, format }
+				}
+				case SheetValueKind.ERROR: {
+					const error = ERROR_TEXTS.get(value)
+
+					return error === undefined ? VALUES_REFUSAL : { type: "error", text: error }
+				}
+				case SheetValueKind.STRING: {
+					const written = text(i)
+
+					if (written === undefined) return VALUES_REFUSAL
+					if (written === "") return { type: "empty" }
+
+					// Edited, it is read in the session's locale; as an entry, in en-US. A leading apostrophe is
+					// dropped from any edit input, a Text-format one included.
+					const quoted =
+						written.startsWith("'") ||
+						(!format.isText &&
+							(readEntry(written, false, document.dateBase, document.settings.locale, year).type !== "text" ||
+								readEntry(written, false, document.dateBase, EN_US_LOCALE, year).type !== "text"))
+
+					return { type: "text", text: written, quoted }
+				}
+				case SheetValueKind.ENTRY: {
+					const written = text(i)
+
+					return written === undefined ? VALUES_REFUSAL : readEntry(written, format.isText, document.dateBase, EN_US_LOCALE, year)
+				}
+				default:
+					return VALUES_REFUSAL
+			}
+		},
+		headerText: i => {
+			const value = numbers[i] ?? 0
+
+			switch (kinds[i]) {
+				case SheetValueKind.EMPTY:
+					return ""
+				case SheetValueKind.NUMBER:
+					return String(value + 0)
+				case SheetValueKind.BOOLEAN:
+					return value !== 0 ? "TRUE" : "FALSE"
+				case SheetValueKind.ERROR:
+					return ERROR_TEXTS.get(value) ?? null
+				case SheetValueKind.STRING:
+				case SheetValueKind.ENTRY:
+					return text(i) ?? null
+				default:
+					return null
+			}
+		},
+		input: i => (kinds[i] === SheetValueKind.ENTRY ? (text(i) ?? "") : "")
+	}
+}
+
+// The i-th cell's entry, read by the format the cell takes (a supplied one, as a paste of own cells has, replaces the
+// one it lands on), or why no cell takes it.
+function checkedEntry(document: XlsxDocument, model: XlsxSheetModel, cells: EntryReader, i: number): Entry | SheetRefusal {
+	const store = model.store as SheetStore
+	const row = cells.rows[i] ?? 0
+	const col = cells.cols[i] ?? 0
+	const slot = store.locate(row, col)
+	const style = cells.styles?.[i] ?? -1
+	const xf = style >= 0 ? style : slot < 0 ? document.startingStyle(model, row, col) : store.style(slot)
+	const entry = cells.entry(i, document.numFmt(xf))
+
+	if ("reason" in entry) return entry
+
+	const refusal = entry.type === "formula" ? formulaRefusal(document, entry.text) : null
+
+	if (refusal !== null) return refusal
+
+	const tooLarge = entryTooLarge(entry)
+
+	return tooLarge === null ? entry : { reason: "tooLarge", detail: tooLarge }
+}
+
+// The cells of a typed write (cells.values) that writeEntries would refuse, each for its own reason, so the others
+// can be written without them: `refused` holds their indices in order, `refusal` the first one's reason (null when
+// none is). A cell left out may leave an array formula's range written only in part, so that range's cells are left
+// out too. A write whose columns cannot be read, or to a sheet without cells, refuses every cell.
+export async function typedCellRefusals(
+	document: XlsxDocument,
+	sheet: SheetId,
+	cells: SheetTypedCells,
+	slicing?: Slicing
+): Promise<{ readonly refused: Uint32Array; readonly refusal: SheetRefusal | null }> {
+	const count = cells.kinds.length
+	const reader = typedReader(document, cells)
+	const kind = document.sheets().find(summary => summary.id === sheet)?.kind
+
+	if ("reason" in reader) return { refused: Uint32Array.from({ length: count }, (_, i) => i), refusal: reader }
+	if (kind !== "worksheet" && kind !== "macrosheet")
+		return { refused: Uint32Array.from({ length: count }, (_, i) => i), refusal: VALUES_REFUSAL }
+
 	const model = await document.ready(sheet)
-	const count = cells.inputs.length
+	const clock = slicing === undefined ? undefined : sliceClock(slicing)
+	const { rows, cols } = reader
+	const skip = new Uint8Array(count)
+	const first: { at: number; refusal: SheetRefusal | null } = { at: count, refusal: null }
+	let skipped = 0
+
+	const refuse = (i: number, refusal: SheetRefusal): void => {
+		if (skip[i] === 1) return
+
+		skip[i] = 1
+		skipped++
+
+		if (i < first.at) {
+			first.at = i
+			first.refusal = refusal
+		}
+	}
+
+	for (let i = 0; i < count; i++) {
+		const row = rows[i] ?? 0
+		const col = cols[i] ?? 0
+
+		if (row >= SHEET_MAX_ROWS || col >= SHEET_MAX_COLS) refuse(i, { reason: "tooLarge" })
+		else if (document.locked(sheet, row, col)) refuse(i, { reason: "protectedSheet" })
+		else {
+			const entry = checkedEntry(document, model, reader, i)
+
+			if ("reason" in entry) refuse(i, entry)
+		}
+
+		if ((i & SLICE_MASK) === SLICE_MASK) await due(clock)
+	}
+
+	await changesTableHeader(document, sheet, model, rows, cols, reader.headerText, i => refuse(i, { reason: "tableHeader" }))
+
+	for (const range of arrayRanges(model)) {
+		if (!splits(range, rows, cols, skip)) continue
+
+		for (let i = 0; i < count; i++) {
+			if (inRange(range, rows[i] ?? 0, cols[i] ?? 0)) refuse(i, { reason: "arrayFormula" })
+		}
+	}
+
+	const refused = new Uint32Array(skipped)
+	let at = 0
+
+	for (let i = 0; i < count; i++) {
+		if (skip[i] === 1) refused[at++] = i
+	}
+
+	return { refused, refusal: first.refusal }
+}
+
+async function writeEntries(
+	document: XlsxDocument,
+	sheet: SheetId,
+	cells: EntryReader,
+	changes: SheetChangeSink,
+	prepare?: (log: CellLog) => void,
+	slicing?: Slicing
+): Promise<SheetHandled> {
+	const model = await document.ready(sheet)
+	const count = cells.count
 	const clock = slicing === undefined ? undefined : sliceClock(slicing)
 
 	if (count > SHEET_MAX_EDIT_CELLS || cells.rows.length !== count || cells.cols.length !== count)
@@ -485,43 +767,12 @@ export async function setCells(
 		if ((i & SLICE_MASK) === SLICE_MASK) await due(clock)
 	}
 
-	const store = model.store as SheetStore
 	const entries: Entry[] = []
-	const year = entryYear(document)
 
 	for (let i = 0; i < count; i++) {
-		const row = cells.rows[i] ?? 0
-		const col = cells.cols[i] ?? 0
-		const slot = store.locate(row, col)
-		// Read by the format the cell takes: a supplied one (a paste of own cells) replaces the one it lands on.
-		const style = cells.styles?.[i] ?? -1
-		const xf = style >= 0 ? style : slot < 0 ? document.startingStyle(model, row, col) : store.style(slot)
-		const format = document.numFmt(xf)
-		const read = readEntry(
-			cells.inputs[i] ?? "",
-			format.isText,
-			document.dateBase,
-			cells.canonical?.[i] === 1 ? undefined : document.settings.locale,
-			year
-		)
-		// Automatic percent entry ("Format numbers as percentages"): a plain number of 1 or more typed into a cell its
-		// format shows as a percentage is that many percent; one below 1 is kept, the format showing it times 100.
-		const entry: Entry =
-			cells.typed === true &&
-			read.type === "number" &&
-			read.format === undefined &&
-			Math.abs(read.value) >= 1 &&
-			showsPercent(format, read.value)
-				? { type: "number", value: read.value / 100 }
-				: read
+		const entry = checkedEntry(document, model, cells, i)
 
-		const refusal = entry.type === "formula" ? formulaRefusal(document, entry.text) : null
-
-		if (refusal !== null) return { refused: refusal }
-
-		const tooLarge = entryTooLarge(entry)
-
-		if (tooLarge !== null) return { refused: { reason: "tooLarge", detail: tooLarge } }
+		if ("reason" in entry) return { refused: entry }
 
 		entries.push(entry)
 
@@ -530,7 +781,7 @@ export async function setCells(
 
 	if (splitsArray(model, cells.rows, cells.cols)) return { refused: { reason: "arrayFormula" } }
 
-	if (await changesTableHeader(document, sheet, model, cells.rows, cells.cols, i => cells.inputs[i] ?? ""))
+	if (await changesTableHeader(document, sheet, model, cells.rows, cells.cols, cells.headerText))
 		return { refused: { reason: "tableHeader" } }
 
 	// The pivot tables a formula calling GETPIVOTDATA reads, known before the engine calculates it.
@@ -553,7 +804,7 @@ export async function setCells(
 			const row = cells.rows[i] ?? 0
 			const col = cells.cols[i] ?? 0
 
-			const state = entryState(document, model, row, col, cells.inputs[i] ?? "", entries[i] as Entry, document.state(sheet, row, col))
+			const state = entryState(document, model, row, col, cells.input(i), entries[i] as Entry, document.state(sheet, row, col))
 			const style = cells.styles?.[i] ?? -1
 			const origin = cells.origins?.[i] ?? -1
 			const styled = style < 0 ? state : { ...state, present: true, style }

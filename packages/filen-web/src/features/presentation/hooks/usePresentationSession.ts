@@ -58,6 +58,8 @@ export interface PresentationEditing {
 	readonly saveRef: RefObject<PresentationSaveSource | null>
 	// Asks the overlay to save (File ▸ Save, an idle autosave); true when a save started.
 	readonly onSave: () => boolean
+	// A save the user asked for, resolved true once it stored the file; false when none could start or it failed.
+	readonly requestSave: () => Promise<boolean>
 	readonly onAutosave: () => boolean
 }
 
@@ -77,7 +79,8 @@ export interface PresentationEditor {
 	readonly currentLayout: SlideRef | undefined
 	readonly canUndo: boolean
 	readonly canRedo: boolean
-	readonly autosave: { readonly tier: AutosaveTier; readonly active: boolean }
+	// pause and resume: a macro run and its prompt hold autosave (usePresentationAutosave).
+	readonly autosave: { readonly tier: AutosaveTier; readonly active: boolean; readonly pause: () => void; readonly resume: () => void }
 	// A save is in flight.
 	readonly saving: boolean
 	go: (index: number) => void
@@ -616,7 +619,7 @@ export function usePresentationSession({
 		currentLayout: currentRef === undefined ? undefined : deck.renders.get(currentRef)?.layout,
 		canUndo: editable && deck.canUndo,
 		canRedo: editable && deck.canRedo,
-		autosave: { tier, active: autosave.active },
+		autosave: { tier, active: autosave.active, pause: autosave.pause, resume: autosave.resume },
 		saving,
 		go,
 		extend,

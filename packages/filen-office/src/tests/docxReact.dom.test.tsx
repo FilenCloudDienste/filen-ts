@@ -332,7 +332,7 @@ describe("useDocxDocument and DocxPages", () => {
 
 		manual.emit({
 			type: "opened",
-			info: { variant: "docx", gate: [], estimatedPages: 40, pageWidth: 816, pageHeight: 1056, mainPartBytes: 1000 }
+			info: { variant: "docx", project: false, gate: [], estimatedPages: 40, pageWidth: 816, pageHeight: 1056, mainPartBytes: 1000 }
 		})
 		const pages = Array.from({ length: 30 }, (_, index) => page(index, [`Page text ${index}`], [0, 0, 4, 0]))
 
@@ -380,7 +380,7 @@ describe("useDocxDocument and DocxPages", () => {
 		act(() => root.render(<Aside />))
 		manual.emit({
 			type: "opened",
-			info: { variant: "docx", gate: [], estimatedPages: 1, pageWidth: 816, pageHeight: 1056, mainPartBytes: 1000 }
+			info: { variant: "docx", project: false, gate: [], estimatedPages: 1, pageWidth: 816, pageHeight: 1056, mainPartBytes: 1000 }
 		})
 		manual.emit(pagesEvent([page(0, ["Text"], [0, 0, 4, 0])], true, false))
 		await flush()
@@ -414,7 +414,7 @@ describe("useDocxDocument and DocxPages", () => {
 		act(() => root.render(<Coloured />))
 		manual.emit({
 			type: "opened",
-			info: { variant: "docx", gate: [], estimatedPages: 1, pageWidth: 816, pageHeight: 1056, mainPartBytes: 1000 }
+			info: { variant: "docx", project: false, gate: [], estimatedPages: 1, pageWidth: 816, pageHeight: 1056, mainPartBytes: 1000 }
 		})
 		manual.emit({ ...pagesEvent([page(0, ["Text"])], true, false), pageColor: "FFF2CC" } as DocxEvent)
 		await flush()
@@ -451,7 +451,7 @@ describe("useDocxDocument and DocxPages", () => {
 		act(() => root.render(<Labelled />))
 		manual.emit({
 			type: "opened",
-			info: { variant: "docx", gate: [], estimatedPages: 1, pageWidth: 816, pageHeight: 1056, mainPartBytes: 1000 }
+			info: { variant: "docx", project: false, gate: [], estimatedPages: 1, pageWidth: 816, pageHeight: 1056, mainPartBytes: 1000 }
 		})
 		manual.emit(
 			pagesEvent(
@@ -499,7 +499,15 @@ describe("useDocxDocument and DocxPages", () => {
 			act(() => root.render(<View />))
 			manual.emit({
 				type: "opened",
-				info: { variant: "docx", gate: [], estimatedPages: 1, pageWidth: 816, pageHeight: 1056, mainPartBytes: 1000 }
+				info: {
+					variant: "docx",
+					project: false,
+					gate: [],
+					estimatedPages: 1,
+					pageWidth: 816,
+					pageHeight: 1056,
+					mainPartBytes: 1000
+				}
 			})
 			manual.emit(pagesEvent([page(0, ["Text"], [0, 0, 4, 0])], true, false))
 			await flush()

@@ -1,4 +1,23 @@
+import type { ResolvedRunProps, ResolvedShading } from "../props/types"
+import { hexToRgb, shadingColor } from "../theme/color"
+
 const MACROBUTTON = /^\s*MACROBUTTON(?:\s+|$)/i
+// The macro name: the first argument, quoted or not.
+const MACRO_NAME = /^(?:"((?:[^"\\]|\\.)*)"|(\S+))/
+
+// The macro a MACROBUTTON field names (its first argument, unquoted), as written: "Proc", "Module.Proc" or
+// "Project.Module.Proc". Undefined for other fields and for one that names none.
+export function macroButtonName(instruction: string): string | undefined {
+	const head = MACROBUTTON.exec(instruction)
+
+	if (head === null) return undefined
+
+	const name = MACRO_NAME.exec(instruction.slice(head[0].length))
+	const quoted = name?.[1]
+	const value = quoted === undefined ? name?.[2] : quoted.replace(/\\(.)/g, "$1")
+
+	return value === undefined || value.trim() === "" ? undefined : value.trim()
+}
 
 // What a MACROBUTTON field shows where it has no result of its own: its DisplayText (ECMA-376 Part 1
 // §17.16.5.36, the field's value is its second argument): everything after the macro name, one quoted
@@ -63,3 +82,68 @@ function withoutSwitches(text: string): string {
 }
 
 const SPACE = /\s/
+
+// Text closer than this to the colour behind it is taken as not shown (WCAG 2 contrast ratio).
+const MIN_CONTRAST = 1.5
+const HEX = /^[0-9a-f]{6}$/i
+
+// Whether a MACROBUTTON field's text is hidden by its effective (inherited) run properties: w:vanish or w:specVanish,
+// whether hidden text is shown or not.
+export function macroButtonHidden(run: ResolvedRunProps): boolean {
+	return run.vanish || run.specVanish
+}
+
+// Whether a MACROBUTTON field's text, drawn with its effective run properties, can be seen: some colour of it is at
+// least `minAlpha` opaque (a w14 text fill of none shows nothing) and stands out from what lies behind it: the run's
+// highlight, its shading, the paragraph's shading (`paragraphShading`), then the page colour (`page`: six hex digits,
+// "" for none, white). An automatic colour is drawn to stand out. A colour that is not six hex digits fails.
+export function macroButtonTextShown(
+	run: ResolvedRunProps,
+	paragraphShading: ResolvedShading | undefined,
+	page: string,
+	minAlpha: number
+): boolean {
+	const back = behind(run, paragraphShading, page)
+	const fill = run.textEffects?.fill
+	const shown = (rgb: string | undefined, alpha: number): boolean =>
+		alpha >= minAlpha && (rgb === undefined || (back !== undefined && HEX.test(rgb) && contrast(rgb, back) >= MIN_CONTRAST))
+
+	if (fill === undefined) return shown(run.color, 1)
+
+	switch (fill.kind) {
+		case "none":
+			return false
+		case "solid":
+			return shown(rgbaHex(fill.color), (fill.color & 255) / 255)
+		case "gradient":
+			return fill.stops.some(([, color]) => shown(rgbaHex(color), (color & 255) / 255))
+	}
+}
+
+// The flat colour behind a run; undefined when one of them is not six hex digits.
+function behind(run: ResolvedRunProps, paragraphShading: ResolvedShading | undefined, page: string): string | undefined {
+	const own = run.shading === undefined ? undefined : shadingColor(run.shading.pattern, run.shading.color, run.shading.fill)
+	const paragraph =
+		paragraphShading === undefined ? undefined : shadingColor(paragraphShading.pattern, paragraphShading.color, paragraphShading.fill)
+	const color = run.highlight ?? own ?? paragraph ?? (page === "" ? "FFFFFF" : page)
+
+	return HEX.test(color) ? color : undefined
+}
+
+function rgbaHex(color: number): string {
+	return ((color >>> 8) & 0xffffff).toString(16).padStart(6, "0")
+}
+
+function luminance(hex: string): number {
+	const { r, g, b } = hexToRgb(hex)
+	const linear = (channel: number): number => (channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4)
+
+	return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+}
+
+function contrast(a: string, b: string): number {
+	const x = luminance(a)
+	const y = luminance(b)
+
+	return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05)
+}

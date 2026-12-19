@@ -3,6 +3,7 @@ import { isRtf, type RtfPreservedKind, type RtfReadResult } from "../../core/rtf
 import { RtfWriteRefusal } from "../../core/rtf/write/out"
 import { RtfAborted, openRtfSource, proveRtf, writeRtf, type RtfTurns } from "../../core/rtf/write/writer"
 import type { DocxGateReason } from "../../core/docx/package"
+import { hasMacros } from "../../core/macros/types"
 import { odtGate } from "../../core/odt/open"
 import { openOdtSource } from "../../core/odt/write/source"
 import { OdtWriteRefusal, proveOdt, writeOdt } from "../../core/odt/write/writer"
@@ -44,6 +45,9 @@ interface SourceDocument {
 	readonly untranslated: number
 	// What makes the document view-only that the package does not say (a signed ODT: odtGate).
 	readonly gate: readonly DocxGateReason[]
+	// The plain package an ODT's macros are read from (a password-encrypted one decrypted), when it holds Basic or
+	// script libraries; undefined for any other document.
+	readonly macroPackage?: Uint8Array
 	prove(turns: RtfTurns): Promise<readonly RtfLockedBlock[]>
 	// The file as edited; `bytes` is the source itself for an untouched one.
 	write(edits: DocxRtfEdits, turns: RtfTurns): Promise<DocxRtfSaved>
@@ -137,6 +141,7 @@ async function openOdt(bytes: Uint8Array, turns: RtfTurns, password: string | un
 		untranslated: 0,
 		// Opened view-only and saved only as a new file: an edit saved in place would leave its signatures invalid.
 		gate: odtGate(source.translation.facts),
+		...(hasMacros(source.translation.facts.macroFacts) ? { macroPackage: source.bytes } : {}),
 		bytes,
 		...(integrity === undefined ? {} : { integrity }),
 		...(sealing === undefined
@@ -234,6 +239,8 @@ export type DocxRtfOpened =
 			readonly untranslated: number
 			readonly gate: readonly DocxGateReason[]
 			readonly integrity?: "verified" | "unchecked"
+			// The document holds Basic or script libraries (an ODT): macroPackage reads them.
+			readonly macros?: true
 	  }
 	| { readonly ok: false; readonly notRtf: boolean; readonly lock?: DocxRtfLock }
 
@@ -249,6 +256,8 @@ export interface DocxRtfServer {
 	// What makes an open document view-only that its translation does not say, for an engine session opened on it.
 	gate(id: number): readonly DocxGateReason[] | undefined
 	take(id: number): Uint8Array
+	// A copy of the plain package an open document's macros are read from; throws for one without macros.
+	macroPackage(id: number): Uint8Array
 	// Whether `password` opens a document a password opened ("failed" for one that was not); `call` names the
 	// request for abort(), `signal` ends it too (in-thread callers).
 	checkPassword(id: number, call: number, password: string, signal?: { readonly aborted: boolean }): Promise<DocxPasswordCheck>
@@ -349,7 +358,8 @@ export function docxRtfServer(slicing?: Slicing): DocxRtfServer {
 				size: source.docx.length,
 				untranslated: source.untranslated,
 				gate: source.gate,
-				...(source.integrity === undefined ? {} : { integrity: source.integrity })
+				...(source.integrity === undefined ? {} : { integrity: source.integrity }),
+				...(source.macroPackage === undefined ? {} : { macros: true as const })
 			}
 		},
 		package(id) {
@@ -365,6 +375,17 @@ export function docxRtfServer(slicing?: Slicing): DocxRtfServer {
 
 			// The reader's package is already deflated; the copy crosses to the page, the held one stays.
 			return sourceOf(document).docx.slice()
+		},
+		macroPackage(id) {
+			const document = held.get(id)
+
+			if (document === undefined) throw new Error("The document is not open")
+
+			const plain = sourceOf(document).macroPackage
+
+			if (plain === undefined) throw new Error("The document holds no macros")
+
+			return plain.slice()
 		},
 		async checkPassword(id, call, password, signal) {
 			const document = held.get(id)
@@ -483,6 +504,8 @@ export function inThreadDocxRtf(services: (options: DocxOpenOptions) => DocxEngi
 										: server.checkPassword(0, 0, password, checkOptions.signal)
 							}),
 					take: () => Promise.resolve(server.take(0)),
+					macros: opened.macros === true,
+					macroPackage: () => Promise.resolve(server.macroPackage(0)),
 					prove: () => server.prove(0),
 					async write(edits) {
 						const written = await server.write(0, edits)

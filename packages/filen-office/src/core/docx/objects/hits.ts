@@ -60,7 +60,7 @@ function drawingsIn(paragraph: Node): { node: Node; offset: number }[] {
 }
 
 // Where item `item` of `part` (a laid-out drawing) stands in a story's editing document, or undefined.
-function positionIn(story: StoryEdits, part: StoryPart, item: number): number | undefined {
+export function positionIn(story: StoryEdits, part: StoryPart, item: number): number | undefined {
 	const paragraph = paragraphOf(part, item)
 
 	if (paragraph < 0) return undefined
@@ -83,7 +83,7 @@ function positionIn(story: StoryEdits, part: StoryPart, item: number): number | 
 	return index < 0 || match === undefined || laid.length !== edited.length ? undefined : found.pos + 1 + match.offset
 }
 
-function onText(page: PageDisplayList, x: number, y: number): boolean {
+export function onText(page: PageDisplayList, x: number, y: number): boolean {
 	const text = page.text
 
 	for (let line = 0; line < text.lineCount; line++) {
@@ -103,7 +103,7 @@ function onText(page: PageDisplayList, x: number, y: number): boolean {
 	return false
 }
 
-interface Placed {
+export interface Placed {
 	readonly id: number
 	readonly layer: number
 	readonly box: PageBox
@@ -111,7 +111,7 @@ interface Placed {
 
 // The objects on a page: those placed apart (floating), then those on its lines (inline: object fragments, the
 // object's ascent above the baseline; upright on a section's sideways page), in drawing order.
-function placedObjects(page: PageDisplayList, objects: ObjectTable): Placed[] {
+export function placedObjects(page: PageDisplayList, objects: ObjectTable): Placed[] {
 	const { count, floats, ints } = pageObjects(page, objects)
 	const out: Placed[] = []
 

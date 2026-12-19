@@ -1,13 +1,14 @@
-import { classifyHref } from "../../core/presentation/actions"
+import { classifyHref, macroActionTrigger, type MacroActionTrigger } from "../../core/presentation/actions"
 import type { Action, ShapeRef, SlideRef, SlideZoom } from "../../core/presentation/model"
 import type { DocxLinkTarget } from "../../dom/docx/protocol"
-import type { PresentationNotice } from "../../dom/presentation/protocol"
+import type { PresentationNotice, SlideLayer } from "../../dom/presentation/protocol"
 import { linkActivator, type DocxLinkPolicy } from "../docx/links"
 
 // What a click on a shape's action or a text link does. Judged when it happens, never when the slide is painted:
 // http, https and mailto open (after the host is shown, unless the URL is the drive's own) on a click in the viewer
 // or the show and on Mod+click in the editor; jumps navigate; everything the reader refused stays inert and is
-// reported as a typed notice; hover actions never do anything.
+// reported as a typed notice; hover actions never do anything. A macro action stays refused unless the host enables
+// macros for the deck, and then only a click hands it to the host.
 
 export type PresentationJump =
 	| { readonly kind: "internal"; readonly jump: "next" | "previous" | "first" | "last" | "end" | "lastViewed" }
@@ -28,6 +29,18 @@ export interface PresentationActionPolicy {
 	readonly anchor?: (anchor: string) => void
 	// Plays the shape's own media (ppaction://media); absent: the action is inert.
 	readonly media?: (request: PresentationMediaRequest) => void
+	// A click action that names a macro (ppaction://macro), where macros are enabled for the deck; absent: the action
+	// stays refused. Only a click reaches it: a hover never does.
+	readonly macro?: (request: PresentationMacroRequest) => void
+}
+
+export interface PresentationMacroRequest {
+	readonly trigger: MacroActionTrigger
+	readonly shape: ShapeRef
+	// The layer clicked, as drawn: what the host judges a hidden or transparent trigger by.
+	readonly layer: SlideLayer | undefined
+	// The opacity the layer shows at in the slide show (its animated state); absent where nothing animates it.
+	readonly opacity?: number
 }
 
 export interface PresentationMediaRequest {
@@ -41,9 +54,13 @@ export interface ActionTrigger {
 	// Mod (Ctrl, or Cmd on Apple platforms) held: the editor follows actions only then.
 	readonly modifier: boolean
 	readonly shape: ShapeRef
+	// The layer clicked, as drawn.
+	readonly layer?: SlideLayer
+	// The opacity the layer shows at (the slide show's animated state); absent: as drawn.
+	readonly opacity?: number
 }
 
-export type ActionOutcome = "opened" | "confirming" | "navigated" | "media" | "refused" | "inert" | "ignored"
+export type ActionOutcome = "opened" | "confirming" | "navigated" | "media" | "macro" | "refused" | "inert" | "ignored"
 
 export interface PresentationActionActivator {
 	action(action: Action, trigger: ActionTrigger): ActionOutcome
@@ -126,10 +143,27 @@ export function presentationActions(policy: PresentationActionPolicy): Presentat
 					policy.media({ kind: "media", shape: trigger.shape })
 
 					return "media"
-				case "refused":
+				case "refused": {
+					const macro =
+						(action.what === "macro" || action.what === "script") && policy.macro !== undefined
+							? macroActionTrigger(action, trigger.via)
+							: undefined
+
+					if (macro !== undefined && policy.macro !== undefined) {
+						policy.macro({
+							trigger: macro,
+							shape: trigger.shape,
+							layer: trigger.layer,
+							...(trigger.opacity === undefined ? {} : { opacity: trigger.opacity })
+						})
+
+						return "macro"
+					}
+
 					policy.refused?.({ kind: "refusedAction", shape: trigger.shape, what: action.what })
 
 					return "refused"
+				}
 			}
 		},
 		link(link, trigger) {

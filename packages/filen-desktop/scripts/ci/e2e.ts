@@ -23,12 +23,15 @@ import { targetFor, type Arch, type Format, type Platform } from "./targets.ts"
 //              manager with real OS input (scripts/ci/e2e/chains/dragOut.ts)
 //   openinapp  chain O: N installed alone, seeded with the run's session, a drive file opened in its default app and
 //              its saves followed back to Filen (scripts/ci/e2e/chains/openInApp.ts; Windows and macOS)
+//   macroframe chain M: N installed alone, seeded with the run's session, a workbook's macro run so the page's host
+//              creates its sandbox frame, then probes in that frame and its worker: no Node or IPC, nothing opened
+//              outside the app, self-navigation blocked or the frame removed (scripts/ci/e2e/chains/macroFrame.ts)
 //
 // At --depth deep, both also sign in and drive the apps around the update (scripts/ci/e2e/chains/previous.ts and
 // legacy.ts).
 //
-//   node scripts/ci/e2e.ts --scenario <previous|legacy|older|update-kill|update-flow|keyring|dragout|openinapp|spike-s1|
-//       spike-s7|spike-keyring-mac>
+//   node scripts/ci/e2e.ts --scenario <previous|legacy|older|update-kill|update-flow|keyring|dragout|openinapp|
+//       macroframe|spike-s1|spike-s7|spike-keyring-mac>
 //       --platform <win|mac|linux> --arch <x64|arm64> --format <nsis|dmg|deb|rpm|AppImage> --next <dir>
 //       --next-version <v> [--prev <dir> --prev-version <v>] [--signed] [--depth <install|deep>] [--artifacts <dir>]
 //
@@ -92,6 +95,7 @@ const scenario = oneOf("scenario", values.scenario, [
 	"keyring",
 	"dragout",
 	"openinapp",
+	"macroframe",
 	"spike-s1",
 	"spike-s7",
 	"spike-keyring-mac"
@@ -207,6 +211,14 @@ async function main(): Promise<void> {
 			const { runOpenInApp } = await import("./e2e/chains/openInApp.ts")
 
 			await runOpenInApp({ target, arch, nextDir, nextVersion, signed, work, artifacts: path.resolve(values.artifacts) })
+
+			return
+		}
+
+		case "macroframe": {
+			const { runMacroFrame } = await import("./e2e/chains/macroFrame.ts")
+
+			await runMacroFrame({ target, arch, nextDir, nextVersion, signed, work, artifacts: path.resolve(values.artifacts) })
 
 			return
 		}

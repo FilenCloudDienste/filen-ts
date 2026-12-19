@@ -451,7 +451,7 @@ export {
 	type TextLayoutRequest,
 	type TextLayoutResult
 } from "./render/index"
-export { classifyAction, classifyHref, type ActionContext, type ActionInput } from "./actions"
+export { classifyAction, classifyHref, macroActionTrigger, type ActionContext, type ActionInput, type MacroActionTrigger } from "./actions"
 export { resolveBackground, themeFillStyle, type ResolvedBackground } from "./background"
 export { DEFAULT_PRESENTATION_BUDGETS, DeckTally, type PresentationBudgets } from "./budget"
 export { addGate, gateReasons, type GateFacts } from "./gate"

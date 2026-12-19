@@ -1,4 +1,5 @@
 import { CfbError, CfbFile, isCompoundFile } from "../cfb/index"
+import { NO_MACRO_FACTS, VBA_MACRO_FACTS, type MacroFacts } from "../macros/types"
 import type { DocBlockKey } from "../doc/decrypt"
 import { records as artRecords, RT_BLIP_FIRST, RT_BLIP_LAST, RT_BSTORE_CONTAINER, RT_DGG_CONTAINER, RT_FBSE } from "../doc/toDocx/officeArt"
 import type { ByteSource } from "../opc/index"
@@ -272,6 +273,9 @@ export interface PptDocument {
 	readonly blips: readonly BlipStoreEntry[]
 	// The persist id of the VBA project's storage (§2.10.40 VbaProjectStg); undefined when the deck has no macros.
 	readonly vbaProject: number | undefined
+	// What macros the deck holds, for the macro notice: any VBAInfoAtom naming a project or setting fHasMacros, so a
+	// project the converter cannot keep still shows.
+	readonly macroFacts: MacroFacts
 }
 
 function cString(file: PptFile, record: PptRecord): string {
@@ -638,14 +642,22 @@ export function readDocument(file: PptFile): PptDocument {
 	const docInfo = find(records, RT.list)
 	// §2.4.10–§2.4.11: a VBAInfoContainer whose VBAInfoAtom names a project (persistIdRef) and sets fHasMacros.
 	let vbaProject: number | undefined
+	let vba = false
 
 	for (const record of docInfo === undefined ? [] : kids(file, docInfo)) {
 		if (record.type !== RT.vbaInfo) continue
 
 		const atom = kids(file, record).find(child => child.type === RT.vbaInfoAtom)
 
-		if (atom !== undefined && atom.end - atom.start >= 8 && u32(data, atom.start) !== 0 && (u32(data, atom.start + 4) & 1) === 1) {
-			vbaProject = u32(data, atom.start)
+		if (atom === undefined || atom.end - atom.start < 8) continue
+
+		const persistIdRef = u32(data, atom.start)
+		const hasMacros = (u32(data, atom.start + 4) & 1) === 1
+
+		if (persistIdRef !== 0 || hasMacros) vba = true
+
+		if (persistIdRef !== 0 && hasMacros) {
+			vbaProject = persistIdRef
 
 			break
 		}
@@ -686,6 +698,7 @@ export function readDocument(file: PptFile): PptDocument {
 			headersFooters.find(record => record.instance === 4)
 		),
 		...readDrawingGroup(file, find(records, RT.drawingGroup)),
-		vbaProject
+		vbaProject,
+		macroFacts: vba ? VBA_MACRO_FACTS : NO_MACRO_FACTS
 	}
 }

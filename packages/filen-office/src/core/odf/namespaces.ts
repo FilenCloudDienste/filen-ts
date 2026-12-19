@@ -51,6 +51,9 @@ export function odfPrefixOf(uri: string): string | undefined {
 	return PREFIX_BY_URI.get(uri)
 }
 
+// The namespace of DOM event names (script:event-name "dom:click", ODF 1.3 Part 3 §19.509): a value, never an element's.
+export const XML_EVENTS_NS = "http://www.w3.org/2001/xml-events"
+
 // The namespaces of the StarOffice/OpenOffice.org 1.x XML formats (.sxw, .sxc), which are not ODF.
 export const LEGACY_OFFICE_NAMESPACE = "http://openoffice.org/2000/office"
 

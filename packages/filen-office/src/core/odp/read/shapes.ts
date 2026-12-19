@@ -39,6 +39,7 @@ import {
 import { NodeKind } from "../../xml/index"
 import { equationText } from "../../presentation/math"
 import { presetOfOdfType } from "../../odf/presetShapes"
+import { canonicalEventName } from "../../odf/tree"
 import { decompose, transformMatrix, type Matrix } from "../../odf/transform"
 import { readScene } from "../../metafile/dr3d"
 import { own } from "../../tables"
@@ -499,15 +500,18 @@ function eventAction(context: OdpContext, fragment: Fragment, node: number): Act
 		for (let listener = document.firstChildElement(listeners); listener >= 0; listener = document.nextSiblingElement(listener)) {
 			const name = fragment.name(listener)
 			const attributes = fragment.attributes(listener)
-			const event = attributes.get("script:event-name") ?? ""
+			const event = canonicalEventName(fragment.namespaces, listener, attributes.get("script:event-name") ?? "")
 
 			if (!/click$/u.test(event)) continue
 
 			if (name === "script:event-listener") {
+				// Only a click names the script it runs (macroActionTrigger reads it); a double click or another event
+				// ending in "click" stays a refused script that names nothing.
 				return {
 					kind: "refused",
 					what: "script",
-					raw: attributes.get("script:macro-name") ?? attributes.get("xlink:href") ?? "script"
+					raw:
+						event === "dom:click" ? (attributes.get("xlink:href") ?? attributes.get("script:macro-name") ?? "script") : "script"
 				}
 			}
 

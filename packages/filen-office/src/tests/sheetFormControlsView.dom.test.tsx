@@ -4,7 +4,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, describe, expect, it } from "vitest"
 import type { SheetFormControl, SheetFormControlValue } from "../core/xlsx/controls/feature"
-import { SheetFormControls } from "../react/sheet/drawings/SheetFormControls"
+import { SheetFormControls, type SheetFormControlsProps } from "../react/sheet/drawings/SheetFormControls"
 import type { SheetAxisLayout, SheetLayout } from "../core/sheet/protocol"
 import { createGridAxis } from "../react/sheet/axis"
 import type { SheetGridModel } from "../react/sheet/model"
@@ -49,7 +49,7 @@ function control(key: number, kind: SheetFormControl["kind"], text = ""): SheetF
 		lines: 8,
 		multi: false,
 		flat: false,
-		macro: false,
+		macro: null,
 		group: -1
 	}
 }
@@ -57,7 +57,11 @@ function control(key: number, kind: SheetFormControl["kind"], text = ""): SheetF
 // No grid axes: nothing is placed, only drawn.
 const GRID: Pick<SheetGridModel, "axes" | "layout"> = { axes: () => null, layout: () => null }
 
-function render(controls: readonly SheetFormControl[], values: ReadonlyMap<number, SheetFormControlValue> = new Map()): HTMLElement {
+function render(
+	controls: readonly SheetFormControl[],
+	values: ReadonlyMap<number, SheetFormControlValue> = new Map(),
+	more: Partial<SheetFormControlsProps> = {}
+): HTMLElement {
 	const container = document.createElement("div")
 
 	document.body.append(container)
@@ -78,6 +82,7 @@ function render(controls: readonly SheetFormControl[], values: ReadonlyMap<numbe
 				onMove={() => Promise.resolve(true)}
 				onDelete={() => undefined}
 				label={entry => entry.kind}
+				{...more}
 			/>
 		)
 	})
@@ -94,6 +99,38 @@ function wrapper(container: HTMLElement, key: number): HTMLElement {
 }
 
 describe("form controls view", () => {
+	it("runs a button's macro on a click, Enter or Space only while macros may run, and never a button without one", () => {
+		const pressed: string[] = []
+		const withMacro = { ...control(0, "button", "Run"), macro: "[0]!Fill" }
+		const without = control(1, "button", "Nothing")
+		const container = render([withMacro, without], new Map(), {
+			onMacroPress: (entry, element) => {
+				pressed.push(`${String(entry.key)}:${element.getAttribute("role") ?? ""}`)
+			}
+		})
+		const button = wrapper(container, 0).querySelector<HTMLElement>('[role="button"]')
+		const plain = wrapper(container, 1).querySelector<HTMLElement>('[role="button"]')
+
+		expect(button?.getAttribute("aria-disabled")).toBe("false")
+		expect(plain?.getAttribute("aria-disabled")).toBe("true")
+		act(() => {
+			button?.click()
+			plain?.click()
+			button?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+			button?.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }))
+			button?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", repeat: true, bubbles: true }))
+		})
+		expect(pressed).toEqual(["0:button", "0:button", "0:button"])
+		act(() => root?.unmount())
+		root = null
+		document.body.replaceChildren()
+
+		// Macros not enabled: the button runs nothing, as before.
+		const off = render([withMacro])
+
+		expect(wrapper(off, 0).querySelector('[role="button"]')?.getAttribute("aria-disabled")).toBe("true")
+	})
+
 	it("lets presses inside a group box or label through to what lies under it, and draws them under the other controls", () => {
 		const container = render([control(0, "optionButton", "One"), control(1, "groupBox", "Pick"), control(2, "label", "Name")])
 

@@ -31,7 +31,8 @@ import type {
 	SlideGrid,
 	SlideGuide,
 	SlideRef,
-	TextBody
+	TextBody,
+	Xfrm
 } from "../../core/presentation/model"
 import type { SlideRender, TextPage, TextSeed, TransferableTextLayout } from "../../core/presentation/output"
 import type { PlaceholderPrompts } from "../../core/presentation/render/prompts"
@@ -122,6 +123,9 @@ export interface OpenInfo {
 	// Set when a .pptx copy of the deck is saved under another extension: a PowerPoint 97–2003 deck whose copy keeps
 	// its VBA project (ConversionReport.extension).
 	readonly pptxCopyExtension?: "pptm"
+	// The deck carries a macro project (a VBA project, or OpenDocument Basic or script libraries), kept and never run
+	// here.
+	readonly macros?: true
 }
 
 // A layout as the editor offers it: its master, ST_SlideLayoutType ("title", "obj"…) and name, when the file has them.
@@ -142,7 +146,6 @@ export type PresentationNotice =
 	  }
 	| { readonly kind: "linkedFile"; readonly shape?: ShapeRef; readonly target: string }
 	| { readonly kind: "refusedAction"; readonly shape: ShapeRef; readonly what: string }
-	| { readonly kind: "macros" }
 	| {
 			readonly kind: "media"
 			readonly part: string
@@ -186,10 +189,17 @@ export type PresentationEvent =
 
 // seed: the body open in the text editor view, laid out again, when the step touched it (the view reseeds from it).
 export type CommandResult =
-	| { readonly ok: true; readonly revision: number; readonly dirty: boolean; readonly seed?: TextSeed }
+	| {
+			readonly ok: true
+			readonly revision: number
+			readonly dirty: boolean
+			readonly seed?: TextSeed
+			// A grouped command that changed the deck: whether its step joined the group's step on top or started one.
+			readonly group?: "started" | "joined"
+	  }
 	// detail: what the apply family named as refused (the blocking shape, say), English, for logs and reports only, never
-	// shown raw to a user.
-	| { readonly ok: false; readonly refusal: PresentationRefusal; readonly detail?: string }
+	// shown raw to a user. revision: a grouped command's, the history's revision as the refusal left it.
+	| { readonly ok: false; readonly refusal: PresentationRefusal; readonly detail?: string; readonly revision?: number }
 
 // encrypted: whether the deck's next save is sealed under a password.
 export type SetPasswordResult =
@@ -260,6 +270,30 @@ export interface OutlineSlideText {
 	readonly unchanged?: true
 	readonly title?: OutlinePlaceholder
 	readonly body?: OutlinePlaceholder
+}
+
+// A slide's own top-level shape as a macro reads it: the box in EMU (a placeholder's inherited one; absent when no
+// level places it), and its text as PowerPoint's TextRange.Text gives it ("\r" between paragraphs, "\v" a line
+// break): "" for a plain shape without text, undefined when it has no text frame.
+export interface MacroDeckShapeInfo {
+	readonly id: number
+	readonly name: string
+	readonly kind: string
+	readonly xfrm?: Xfrm
+	readonly hidden: boolean
+	readonly text: string | undefined
+}
+
+// A slide as a macro reads it, in the deck's order. `unchanged`: the slide is still at the revision the caller knew,
+// and its name and shapes are left out.
+export interface MacroDeckSlideInfo {
+	readonly ref: SlideRef
+	readonly revision: number
+	readonly unchanged?: true
+	readonly name?: string
+	readonly shapes?: readonly MacroDeckShapeInfo[]
+	// Every shape id the slide holds, groups' members included: a new shape's id is past all of them.
+	readonly ids?: readonly number[]
 }
 
 // A diagram as the shapes it is drawn with: one group's markup (its namespaces declared on it) and the relationships
@@ -378,7 +412,17 @@ export interface PresentationSessionApi {
 		mailbox?: TextMailboxTicket
 	): Promise<{ readonly page: TextPage; readonly layout: TransferableTextLayout; readonly revision: number }>
 	// `open`: the body open in the text editor view, reseeded in the answer when the command or step touches it.
-	command(op: DeckOp, open?: ShapeRef): Promise<CommandResult>
+	// `group`: consecutive commands of one group join one undo step, their ops redone as one batch. A command never joins
+	// across the saved state or a save in flight, nor over any other step now on top (an edit in between, or an undo or
+	// redo that leaves another step on top): it starts a new step of the group, answered `group: "started"` (a joining one
+	// `"joined"`). The group is one undo step only while exactly its first command that changed the deck answered
+	// "started". One that would take the group's step past the history's byte budget is taken back and refused "tooLarge"
+	// (or, when taking it back fails, kept as a step of its own and refused "failed"). A grouped refusal carries the
+	// history's revision: the group's step is on top, for one undo to take the group back, only when the group is one step
+	// and that revision equals the one its last command answering `group` answered. A refusal before any command changed
+	// the deck, or with any other revision, leaves no group step on top to undo (one undo would take back an earlier,
+	// unrelated step).
+	command(op: DeckOp, open?: ShapeRef, group?: string): Promise<CommandResult>
 	// What a Cut or Copy takes (nothing changes; a cut's delete is a command of its own).
 	clip(request: ClipRequest): Promise<ClipResult>
 	// The bytes of parts a clip of this deck names (core/presentation/edit/clip.ts clipPartNames), for a paste into another.
@@ -473,6 +517,14 @@ export interface PresentationSessionApi {
 	embeddedObjects(): Promise<readonly EmbeddedObject[]>
 	// The file one of those parts holds, its bytes its own (transferred); null when the part holds none.
 	embeddedFile(part: string): Promise<EmbeddedFile | null>
+	// The slides and their own top-level shapes as a macro run reads them (MacroDeckSlideInfo); `known` as outlineText's.
+	macroDeck(known?: ReadonlyMap<SlideRef, number>): Promise<readonly MacroDeckSlideInfo[]>
+	// A shape's text body as the model holds it, for a macro's text edit to build the new body from; null when it has no
+	// text frame.
+	macroText(shape: ShapeRef): Promise<TextBody | null>
+	// A password-encrypted OpenDocument deck's decrypted package (its bytes its own, transferred), for its macros to be
+	// read from; null for any other deck, whose stored file holds them readable.
+	macroPackage(): Promise<{ readonly bytes: Uint8Array } | null>
 	// Drops the session's password and caches.
 	close(): void
 }
@@ -517,7 +569,10 @@ export const PRESENTATION_METHODS: readonly PresentationMethod[] = [
 	"notesPage",
 	"handoutMaster",
 	"embeddedObjects",
-	"embeddedFile"
+	"embeddedFile",
+	"macroDeck",
+	"macroText",
+	"macroPackage"
 ]
 
 export type PresentationArgs<M extends PresentationMethod> = Parameters<PresentationSessionApi[M]>
@@ -671,6 +726,7 @@ function resultTransferables(result: PresentationResult, into: Set<unknown>): vo
 			if (result.value !== null) addView(result.value.bytes, into)
 			return
 		case "embeddedFile":
+		case "macroPackage":
 			if (result.value !== null) addView(result.value.bytes, into)
 			return
 		case "layers":

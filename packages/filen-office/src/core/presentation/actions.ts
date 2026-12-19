@@ -1,3 +1,5 @@
+import { basicTriggerTarget } from "../macros/basic/odf"
+import { isMacroIdentifier } from "../macros/lang/lexer"
 import type { Action, SlideRef } from "./model"
 
 // Classification of PresentationML hyperlink actions (a:hlinkClick / a:hlinkHover on shapes and runs, ECMA-376
@@ -134,6 +136,44 @@ export function classifyAction(input: ActionInput, context: ActionContext): Acti
 		default:
 			return { kind: "refused", what: "scheme", raw: verb }
 	}
+}
+
+// What a macro action (ppaction://macro?name=Proc or name=Module.Proc) may start. The action itself stays refused
+// and inert in the model; this is read only where macros are enabled for the deck. A click action is a trigger for
+// the named procedure; a hover action (a:hlinkHover on a shape, a:hlinkMouseOver on a run) never runs anything; a
+// name that is not a procedure of this file's project (empty, qualified by another file or project, not an
+// identifier) is "notInFile". Undefined when the action is not a macro action.
+//
+// An OpenDocument click binding (a refused "script" action, raw its target) is the same for a LibreOffice Basic
+// procedure of this document (basicTriggerTarget), with its library: it names the procedure as Lib.Module.Proc.
+export type MacroActionTrigger =
+	| { readonly kind: "trigger"; readonly library?: string; readonly module?: string; readonly procedure: string }
+	| { readonly kind: "refused"; readonly reason: "hover" | "notInFile" }
+
+export function macroActionTrigger(action: Action | undefined, event: "click" | "hover"): MacroActionTrigger | undefined {
+	if (action?.kind !== "refused" || (action.what !== "macro" && action.what !== "script")) return undefined
+	if (event === "hover") return { kind: "refused", reason: "hover" }
+
+	if (action.what === "script") {
+		const target = basicTriggerTarget(action.raw)
+
+		return target === undefined ? { kind: "refused", reason: "notInFile" } : { kind: "trigger", ...target }
+	}
+
+	const raw = action.raw.trim()
+
+	if (!raw.toLowerCase().startsWith("ppaction://macro")) return { kind: "refused", reason: "notInFile" }
+
+	const parts = (query(raw).get("name") ?? "").split(".")
+	const procedure = parts.at(-1) ?? ""
+	const module = parts.length === 2 ? parts[0] : undefined
+
+	// The names the macro lexer reads as identifiers, so a procedure the project has is never refused here.
+	if (parts.length > 2 || !isMacroIdentifier(procedure) || (module !== undefined && !isMacroIdentifier(module))) {
+		return { kind: "refused", reason: "notInFile" }
+	}
+
+	return module === undefined ? { kind: "trigger", procedure } : { kind: "trigger", module, procedure }
 }
 
 // What classifyHyperlink reads of a PresentationML part: an element's r:id and attributes, and the part's

@@ -1,3 +1,4 @@
+import type { MacroFacts } from "../../macros/types"
 import { OpcError, ZipError } from "../../opc/errors"
 import type { ContentTypes } from "../../opc/contentTypes"
 import type { OpcPackage } from "../../opc/package"
@@ -62,6 +63,9 @@ export interface XlsxWorkbookInit {
 	readonly changes: ChangeLog
 	readonly limits: XlsxLimits
 	readonly macros: boolean
+	readonly macroFacts: MacroFacts
+	// workbookPr codeName: the name of the workbook's document module.
+	readonly codeName?: string
 	readonly signatures: number
 	// The workbook's own title (docProps/core.xml, or an OpenDocument spreadsheet's meta.xml).
 	readonly title?: string
@@ -92,6 +96,10 @@ export class XlsxWorkbook implements XlsxWorkbookModel {
 	readonly limits: XlsxLimits
 	// A VBA project is in the package (copied byte for byte, never run).
 	readonly macros: boolean
+	// What macros the file holds, for the macro notice: none of them is ever run on open.
+	readonly macroFacts: MacroFacts
+	// workbookPr codeName: the name of the workbook's document module; undefined for none.
+	readonly codeName: string | undefined
 	// Signatures in the package's digital signature origin: an edit breaks them.
 	readonly signatures: number
 	// The workbook's own title (docProps/core.xml, or an OpenDocument spreadsheet's meta.xml dc:title).
@@ -128,6 +136,8 @@ export class XlsxWorkbook implements XlsxWorkbookModel {
 		this.changes = init.changes
 		this.limits = init.limits
 		this.macros = init.macros
+		this.macroFacts = init.macroFacts
+		this.codeName = init.codeName
 		this.signatures = init.signatures
 		this.title = init.title
 		this.properties = init.properties

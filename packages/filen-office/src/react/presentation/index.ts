@@ -36,6 +36,7 @@ export {
 	type PresentationActionActivator,
 	type PresentationActionPolicy,
 	type PresentationJump,
+	type PresentationMacroRequest,
 	type PresentationMediaRequest
 } from "./links"
 export { RAIL_ITEM_CHROME, SlideRail, type SlideRailProps } from "./rail/SlideRail"

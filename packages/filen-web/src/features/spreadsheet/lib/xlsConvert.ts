@@ -1,5 +1,11 @@
 import { readXls, writeXlsx } from "hucre/xlsx"
-import { XlsReadError, XlsxReadError, xlsToXlsx as biff8ToXlsx, type XlsConversion } from "@filen/office/core/xlsx"
+import {
+	XlsReadError,
+	XlsxReadError,
+	legacyWorkbookMacroFacts,
+	xlsToXlsx as biff8ToXlsx,
+	type XlsConversion
+} from "@filen/office/core/xlsx"
 
 // hucre's .xls reader raises its cell limit as a plain ParseError; only the message tells it from damage.
 const CELL_LIMIT = /^Sheet spans \d+ cells, over the \d+ limit\./
@@ -30,5 +36,5 @@ export async function xlsToXlsx(bytes: Uint8Array, maxTotalCells?: number): Prom
 		}))
 	})
 
-	return { xlsx, lossy: [{ kind: "valuesOnly", count: 1, sheets: [] }] }
+	return { xlsx, lossy: [{ kind: "valuesOnly", count: 1, sheets: [] }], macroFacts: await legacyWorkbookMacroFacts(bytes) }
 }

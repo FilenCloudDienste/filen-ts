@@ -241,7 +241,18 @@ function echoHandlers(): { readonly [M in PresentationMethod]: MethodHandler<M> 
 				part === "ppt/embeddings/oleObject1.bin"
 					? { name: "Budget.xlsx", bytes: new Uint8Array([0x50, 0x4b]), executable: false }
 					: null
-			)
+			),
+		macroDeck: () =>
+			Promise.resolve([
+				{
+					ref: slideRef(10),
+					revision: 2,
+					name: "",
+					shapes: [{ id: 2, name: "Title 1", kind: "placeholder", hidden: false, text: "Hello\rWorld" }]
+				}
+			]),
+		macroText: () => Promise.resolve(null),
+		macroPackage: () => Promise.resolve(null)
 	}
 }
 
@@ -494,6 +505,17 @@ describe("the presentation protocol", () => {
 			height: 960
 		})
 
+		expect(await session.call("macroDeck", new Map([[slideRef(10), 1]])).answer).toEqual([
+			{
+				ref: slideRef(10),
+				revision: 2,
+				name: "",
+				shapes: [{ id: 2, name: "Title 1", kind: "placeholder", hidden: false, text: "Hello\rWorld" }]
+			}
+		])
+		expect(await session.call("macroText", shape).answer).toBeNull()
+		expect(await session.call("macroPackage").answer).toBeNull()
+
 		const called = new Set(channel.toWorker.flatMap(message => (message.t === "call" ? [message.method] : [])))
 
 		expect([...called].sort()).toEqual([...PRESENTATION_METHODS].sort())
@@ -583,7 +605,10 @@ describe("the presentation protocol", () => {
 			notesPage: () => session.call("notesPage", slideRef(10)).answer,
 			handoutMaster: () => session.call("handoutMaster", 1).answer,
 			embeddedObjects: () => session.call("embeddedObjects").answer,
-			embeddedFile: () => session.call("embeddedFile", "ppt/embeddings/oleObject1.bin").answer
+			embeddedFile: () => session.call("embeddedFile", "ppt/embeddings/oleObject1.bin").answer,
+			macroDeck: () => session.call("macroDeck").answer,
+			macroText: () => session.call("macroText", shape).answer,
+			macroPackage: () => session.call("macroPackage").answer
 		}
 
 		// Built by their slices: edits (command, undo, redo), saving (save, commitSaved, setPassword), find, the SmartArt text pane's
@@ -616,7 +641,10 @@ describe("the presentation protocol", () => {
 			"outline",
 			"accessibility",
 			"embeddedObjects",
-			"embeddedFile"
+			"embeddedFile",
+			"macroDeck",
+			"macroText",
+			"macroPackage"
 		])
 
 		for (const method of PRESENTATION_METHODS.filter(method => !built.has(method))) {

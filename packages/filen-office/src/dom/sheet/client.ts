@@ -176,6 +176,7 @@ export function sheetWorkerHost(worker: SheetWorkerLike): SheetHost {
 			command: command => call("command", [command]),
 			undo: () => call("undo", []),
 			redo: () => call("redo", []),
+			group: action => call("group", [action]),
 			query: (name, request, options) => call("query", [name, request], options?.signal),
 			intent: () => call("intent", []),
 			viewOnly: () => notice("viewOnly"),

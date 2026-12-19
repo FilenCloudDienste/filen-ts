@@ -57,6 +57,11 @@ export interface DocxRtfDocument {
 	readonly checkPassword?: (password: string, options?: { readonly signal?: DocxAbortSignal }) => Promise<DocxPasswordCheck>
 	// A copy of the package, for the editor.
 	take(): Promise<Uint8Array>
+	// The document holds LibreOffice Basic or script libraries (an ODT).
+	readonly macros: boolean
+	// A copy of the plain package its macros are read from (a password-encrypted ODT's decrypted package); rejects for a
+	// document without macros.
+	macroPackage(): Promise<Uint8Array>
 	// Gate 1 (once, when the document is to be edited): the top-level blocks the RTF writer cannot write.
 	prove(): Promise<readonly RtfLockedBlock[]>
 	// The RTF of the document as edited; rejects with a DocxRtfRefusal for an edit it cannot write.

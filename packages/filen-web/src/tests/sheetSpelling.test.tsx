@@ -175,17 +175,24 @@ describe("the sheet's spelling check", () => {
 
 		fireEvent.change(field, { target: { value: "ten" } })
 		fireEvent.click(screen.getByRole("button", { name: label("previewSheetSpellingChangeAll") }))
-		await waitFor(() => {
-			expect(screen.getByText("Zorp").tagName).toBe("MARK")
-		})
+		// Change all rewrites the cells and re-runs the check; under a full-suite load this overruns the 1 s default.
+		await waitFor(
+			() => {
+				expect(screen.getByText("Zorp").tagName).toBe("MARK")
+			},
+			{ timeout: 5000 }
+		)
 		fireEvent.click(screen.getByRole("button", { name: label("previewSheetSpellingAdd") }))
-		await waitFor(() => {
-			expect(toasts).toHaveLength(1)
-		})
+		await waitFor(
+			() => {
+				expect(toasts).toHaveLength(1)
+			},
+			{ timeout: 5000 }
+		)
 		expect(added).toEqual(["Zorp"])
 		expect(await cellText(model, 0, 0)).toBe("ten")
 		expect(await cellText(model, 2, 0)).toBe("ten")
-	})
+	}, 20_000)
 
 	it("deletes a repeated word", async () => {
 		const model = await openGrid(await workbook([{ name: "One", rows: [["the cat sat sat"]] }]), "xlsx")

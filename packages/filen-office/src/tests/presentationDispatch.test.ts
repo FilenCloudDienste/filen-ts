@@ -96,7 +96,10 @@ const BUILT_METHODS: ReadonlySet<PresentationMethod> = new Set([
 	"outline",
 	"accessibility",
 	"embeddedObjects",
-	"embeddedFile"
+	"embeddedFile",
+	"macroDeck",
+	"macroText",
+	"macroPackage"
 ])
 
 const parts: PartsApi = {

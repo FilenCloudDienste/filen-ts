@@ -856,7 +856,7 @@ export function PreviewOverlay({
 		}
 
 		if (spreadsheetRef.current !== null) {
-			return await spreadsheetRef.current()
+			return await spreadsheetRef.current({ auto })
 		}
 
 		if (docxRef.current !== null) {
@@ -933,7 +933,7 @@ export function PreviewOverlay({
 	const videoSaveSettledRef = useLatestRef(videoSaveSettled)
 
 	// The overlay's saves: the text, sheet, Word document, deck and PDF editors' (performSave), and the image editor's.
-	const { performSave, performSaveRef, saveImage } = usePreviewSave({
+	const { performSave, performSaveRef, requestSaveRef, saveImage } = usePreviewSave({
 		cacheScope,
 		driveItem,
 		rawDriveItem,
@@ -1727,6 +1727,7 @@ export function PreviewOverlay({
 																		imageRef={imageRef}
 																		imagePageRef={imagePageRef}
 																		onSave={() => performSaveRef.current()}
+																		requestSave={() => requestSaveRef.current()}
 																		onAutosave={() => performSaveRef.current(true)}
 																		canSaveCopy={canSaveCopyBeside(driveItem, variant)}
 																		onOpenFile={opened => {

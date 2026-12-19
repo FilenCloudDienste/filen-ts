@@ -195,3 +195,36 @@ describe("presentation autosave tiers", () => {
 		expect(onAutosave).toHaveBeenCalledTimes(2)
 	})
 })
+
+describe("presentation autosave paused for a macro run", () => {
+	it("cancels the autosave due when paused and saves nothing until resumed", () => {
+		const { hook, onAutosave, edit, advance } = mount(20 * MiB)
+
+		edit()
+		advance(29 * SECOND)
+		act(() => {
+			hook.result.current.pause()
+		})
+		advance(10 * MINUTE)
+		edit()
+		advance(10 * MINUTE)
+		expect(onAutosave).not.toHaveBeenCalled()
+
+		act(() => {
+			hook.result.current.resume()
+		})
+		advance(30 * SECOND)
+		expect(onAutosave).toHaveBeenCalledTimes(1)
+	})
+
+	it("drops an autosave whose timer fires between the pause and the next render", () => {
+		const { hook, onAutosave, edit, advance } = mount(20 * MiB)
+
+		edit()
+		advance(29 * SECOND)
+		// The timer fires in the same task as the pause, before React re-renders.
+		hook.result.current.pause()
+		vi.advanceTimersByTime(SECOND)
+		expect(onAutosave).not.toHaveBeenCalled()
+	})
+})

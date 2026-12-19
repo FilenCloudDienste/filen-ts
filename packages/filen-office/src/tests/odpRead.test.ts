@@ -140,14 +140,31 @@ describe("ODP reader", () => {
 							'<presentation:event-listener script:event-name="dom:click" presentation:action="show" xlink:href="https://example.com/"/>'
 						) +
 						listener('<presentation:event-listener script:event-name="dom:click" presentation:action="next-page"/>') +
-						'<draw:frame svg:width="1cm" svg:height="1cm"><draw:text-box><text:p><text:a xlink:href="javascript:alert(1)">x</text:a></text:p></draw:text-box></draw:frame>',
+						'<draw:frame svg:width="1cm" svg:height="1cm"><draw:text-box><text:p><text:a xlink:href="javascript:alert(1)">x</text:a></text:p></draw:text-box></draw:frame>' +
+						listener(
+							'<script:event-listener script:language="ooo:script" script:event-name="dom:dblclick" xlink:href="vnd.sun.star.script:Standard.Module1.Main?language=Basic&amp;location=document"/>'
+						),
 					'draw:name="first" draw:master-page-name="M"'
 				).replace('draw:name="page" ', "") + '<draw:page draw:name="second" draw:master-page-name="M"/>'
 		})
 		const shapes = (await slideOf(opened, 0)).shapes
 
-		expect(shapes.map(shape => shape.actions?.click?.kind)).toEqual(["refused", "refused", "slide", "url", "internal", undefined])
-		expect(shapes[0]?.actions?.click).toMatchObject({ what: "script" })
+		expect(shapes.map(shape => shape.actions?.click?.kind)).toEqual([
+			"refused",
+			"refused",
+			"slide",
+			"url",
+			"internal",
+			undefined,
+			"refused"
+		])
+		// A click keeps the script it names, for a trigger where macros are enabled; a double click names none.
+		expect(shapes[0]?.actions?.click).toEqual({
+			kind: "refused",
+			what: "script",
+			raw: "vnd.sun.star.script:Standard.Module1.Main?language=Basic&location=document"
+		})
+		expect(shapes[6]?.actions?.click).toEqual({ kind: "refused", what: "script", raw: "script" })
 		expect(shapes[1]?.actions?.click).toMatchObject({ what: "execute" })
 		expect(shapes[2]?.actions?.click).toEqual({ kind: "slide", slide: opened.deck.slides[1] })
 		const run = shapes[5]?.text?.paragraphs[0]?.runs[0]

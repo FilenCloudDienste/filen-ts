@@ -30,6 +30,10 @@ export interface RtfOpened {
 	// A copy of the package the viewer shows (Download as ▸ PDF), and what the file shows that it leaves out.
 	readonly take: () => Promise<Uint8Array>
 	readonly untranslated: number
+	// The document holds LibreOffice Basic or script libraries (an ODT), and a copy of the plain package they are read
+	// from (a password-encrypted file's decrypted one).
+	readonly macros: boolean
+	readonly macroPackage: () => Promise<Uint8Array>
 	// Set when the document is opened for editing: the editor's copy of the package, its proof and writer.
 	readonly editing: { readonly docx: Uint8Array; readonly backend: DocxEditingBackend } | undefined
 	// Opened with its password: whether the whole package was authenticated as one.
@@ -77,9 +81,21 @@ async function prepared(
 
 	const take = () => document.take()
 	const untranslated = document.untranslated
+	const macros = document.macros
+	const macroPackage = () => document.macroPackage()
 
 	if (!edit) {
-		return { host: document.host, bytes: document.bytes, take, untranslated, editing: undefined, integrity, checkPassword }
+		return {
+			host: document.host,
+			bytes: document.bytes,
+			take,
+			untranslated,
+			macros,
+			macroPackage,
+			editing: undefined,
+			integrity,
+			checkPassword
+		}
 	}
 
 	const taking = document.take()
@@ -102,6 +118,8 @@ async function prepared(
 		bytes: document.bytes,
 		take,
 		untranslated,
+		macros,
+		macroPackage,
 		editing: { docx, backend: rtfEditingBackend(document, locked, format === "odt" ? "ODT" : "RTF") },
 		integrity,
 		checkPassword

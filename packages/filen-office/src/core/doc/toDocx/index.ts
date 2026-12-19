@@ -1,4 +1,5 @@
 import { BytePieces } from "../../opc/pieces"
+import type { MacroFacts } from "../../macros/types"
 import { writeZip, type WriteZipOptions } from "../../opc/zipWriter"
 import { memorySink, type ByteSource } from "../../opc/io"
 import { encodeUtf8 } from "../../xml/index"
@@ -51,6 +52,8 @@ export interface DocConversionResult {
 	readonly protectionKey: number | undefined
 	// The package holds the VBA project (keepMacros): it is a .docm.
 	readonly macros: boolean
+	// What macros the source holds, kept or not (readDocFile's macroFacts).
+	readonly macroFacts: MacroFacts
 }
 
 const CT_MAIN = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
@@ -535,7 +538,14 @@ export async function convertDocFile(
 
 	for (const [name, bytes] of parts) if (!ordered.has(name)) ordered.set(name, bytes)
 
-	return { parts: ordered, notConverted: report.list(), encryption: file.encryption, protectionKey, macros: vbaProject !== undefined }
+	return {
+		parts: ordered,
+		notConverted: report.list(),
+		encryption: file.encryption,
+		protectionKey,
+		macros: vbaProject !== undefined,
+		macroFacts: file.macroFacts
+	}
 }
 
 const MAX_FIELD_DEPTH = 64

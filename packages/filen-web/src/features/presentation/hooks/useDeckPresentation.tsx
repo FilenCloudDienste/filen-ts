@@ -9,6 +9,7 @@ import {
 	type PresentationActionPolicy,
 	type PresentationDocument,
 	type PresentationJump,
+	type PresentationMacroRequest,
 	type PresentationStore,
 	type ShowFrom
 } from "@filen/office/react/presentation"
@@ -123,14 +124,17 @@ export interface DeckPresentation {
 
 // The deck's links, jumps and slide show around the slide at `index`; `go` shows another slide (a negative index
 // goes nowhere), `focusSlide` puts focus back on the slide when the show ends; `editable`: ink drawn in the show may
-// be kept.
+// be kept. `macro`: a click action that names a macro, where the host runs macros (in the editor and its show); false:
+// the host did not take it (macros are not enabled), and it is a refused action; `macroLayer`: what a macro run shows over the show while one runs (its overlay and prompt).
 export function useDeckPresentation({
 	store,
 	deck,
 	index,
 	go,
 	focusSlide,
-	editable = false
+	editable = false,
+	macro,
+	macroLayer
 }: {
 	store: PresentationStore
 	deck: PresentationDocument
@@ -138,6 +142,8 @@ export function useDeckPresentation({
 	go: (index: number) => void
 	focusSlide: RefObject<HTMLElement | null>
 	editable?: boolean
+	macro?: (request: PresentationMacroRequest) => Promise<boolean>
+	macroLayer?: ReactNode
 }): DeckPresentation {
 	const { t } = useTranslation("preview")
 	const linkGate = useTrustedLinkGate()
@@ -228,7 +234,16 @@ export function useDeckPresentation({
 		},
 		refused: () => {
 			setRefusedAt(at => at + 1)
-		}
+		},
+		...(macro === undefined
+			? {}
+			: {
+					macro: (request: PresentationMacroRequest) => {
+						void macro(request).then(taken => {
+							if (!taken) setRefusedAt(at => at + 1)
+						})
+					}
+				})
 	}
 	const actions = presentationActions({ ...policy, navigate: jump })
 
@@ -504,6 +519,7 @@ export function useDeckPresentation({
 					<div
 						ref={coverUnderShow}
 						data-preview-surface
+						data-macro-run-host
 						className="fixed inset-0 z-50 bg-black"
 						onClickCapture={presenter.stageProps.onClickCapture}
 					>
@@ -549,6 +565,7 @@ export function useDeckPresentation({
 						/>
 						{refusedNote("show")}
 						{rehearsal.bar}
+						{macroLayer}
 					</div>
 				)}
 				{presenter.layer}

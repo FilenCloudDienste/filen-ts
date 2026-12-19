@@ -18,13 +18,14 @@ import {
 	type ZipEntry,
 	type ZipPlanItem
 } from "../../opc/index"
+import { isVbaProjectRelationship, macroFreePlan } from "../../opc/macroFree"
 import { isRtf, readRtf, type RtfReadResult } from "../../rtf/reader"
 import { translateOdt } from "../../odt/translate"
 import type { OdtTranslation } from "../../odt/types"
 import { RtfAborted, jobOf, turn, type RtfJob, type RtfTurns } from "../../rtf/turns"
 import { standaloneParts } from "./odtPackage"
 import { LossyCounts, TextConversionError, type TextLossyKind, type TextRefusalReason } from "./report"
-import { relsName, STORY } from "./shared"
+import { STORY } from "./shared"
 
 // OpenDocument text, RTF and Word 97–2003 documents as .docx: each written from the translation the viewer opens
 // (the ODT translator's, the RTF reader's, the Word binary converter's), which is a complete WordprocessingML
@@ -305,8 +306,6 @@ const OTHER_MAINS = new Set([
 	"application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
 	"application/vnd.ms-word.template.macroenabledtemplate.main+xml"
 ])
-const VBA_PROJECT = "http://schemas.microsoft.com/office/2006/relationships/vbaProject"
-const VBA_PART = /vbaProject/iu
 const CONTENT_TYPES = partKey(CONTENT_TYPES_PART)
 const ROOT_RELS = "_rels/.rels"
 // Transitional and Strict (ECMA-376 Part 1 §11.3.10, ISO/IEC 29500-1 Strict).
@@ -391,8 +390,7 @@ async function asDocx(source: Uint8Array, word: WordPackage, options: ToDocxOpti
 		}
 	}
 
-	const vba = (related.get(main)?.all ?? []).filter(item => item.type === VBA_PROJECT)
-	const macros = vba.length
+	const macros = (related.get(main)?.all ?? []).filter(isVbaProjectRelationship).length
 	const retyped = OTHER_MAINS.has((types.typeOf(main) ?? "").toLowerCase())
 
 	// A .docx as it is: no other part's relationships are read, so a quirky one it never touches does not refuse it.
@@ -403,56 +401,15 @@ async function asDocx(source: Uint8Array, word: WordPackage, options: ToDocxOpti
 		for (const { entry, owner, key } of relsEntries)
 			if (!related.has(key)) related.set(key, parseRelationships(await archive.read(entry), owner))
 
-	const targets = (relationships: Relationships | undefined): string[] =>
-		(relationships?.all ?? []).flatMap(item => (item.partName === undefined ? [] : [partKey(item.partName)]))
-	// The VBA projects and what they relate, transitively: what the macros are.
-	const reached = new Set<string>()
+	const plan = macroFreePlan({ main, related, partKeys: byKey.keys(), types, overridden: new Set(retyped ? [main] : []) })
 
-	for (const item of vba) {
-		if (item.partName === undefined) continue
+	if (!plan.ok) throw new TextConversionError("corrupt", `A VBA project relates ${plan.part}.`)
 
-		const stack = [partKey(item.partName)]
-
-		for (let name = stack.pop(); name !== undefined; name = stack.pop()) {
-			if (reached.has(name)) continue
-			if (name === main || name === CONTENT_TYPES || name.endsWith(".rels"))
-				throw new TextConversionError("corrupt", `A VBA project relates ${name}.`)
-
-			reached.add(name)
-			for (const target of targets(related.get(name))) stack.push(target)
-		}
-	}
-
-	// Left out: what only the macros relate; a part anything else relates stays.
-	const kept = new Set<string>()
-
-	for (const [owner, relationships] of related)
-		if (!reached.has(owner))
-			for (const item of relationships.all)
-				if (item.partName !== undefined && !(owner === main && item.type === VBA_PROJECT)) kept.add(partKey(item.partName))
-
-	const removed = new Set<string>()
-
-	for (const name of reached)
-		if (!kept.has(name)) {
-			removed.add(name)
-			removed.add(relsName(name))
-		}
+	const { removed } = plan
 
 	if (macros > 0 && documentRels !== undefined) {
 		lossy.add("macros", macros)
-		replaced.set(documentRels.entry.name, addRelationships(documentRels.bytes, [], new Set(vba.map(item => item.id))).bytes)
-	}
-
-	// A Default typing VBA projects goes only when no part left relies on it (one without an Override).
-	const relied = new Set<string>()
-
-	for (const key of byKey.keys()) {
-		if (removed.has(key) || types.overrides.has(key) || (retyped && key === main)) continue
-
-		const dot = key.lastIndexOf(".")
-
-		if (dot > key.lastIndexOf("/")) relied.add(key.slice(dot + 1))
+		replaced.set(documentRels.entry.name, addRelationships(documentRels.bytes, [], new Set(plan.projects.map(item => item.id))).bytes)
 	}
 
 	const typesName = byKey.get(CONTENT_TYPES)?.name ?? CONTENT_TYPES_PART
@@ -462,10 +419,8 @@ async function asDocx(source: Uint8Array, word: WordPackage, options: ToDocxOpti
 		typesName,
 		editContentTypes(typesBytes, {
 			overrides: retyped ? [{ partName: mainName, contentType: DOCUMENT_MAIN }] : [],
-			removeOverrideKeys: [...types.overrides.keys()].filter(key => removed.has(key)),
-			removeDefaultKeys: [...types.defaults].flatMap(([extension, type]) =>
-				VBA_PART.test(type) && !relied.has(extension) ? [extension] : []
-			)
+			removeOverrideKeys: plan.removeOverrideKeys,
+			removeDefaultKeys: plan.removeDefaultKeys
 		})
 	)
 	await turn(job)

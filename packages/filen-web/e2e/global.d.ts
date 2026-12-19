@@ -18,6 +18,7 @@ interface E2eHooks {
 	kvGet: (key: string) => Promise<string | null>
 	kvHas: (key: string) => Promise<boolean>
 	kvFindValue: (needle: string) => Promise<string[]>
+	kvDigests: () => Promise<string[]>
 	setUserCombo: (actionId: string, combo: string) => Promise<void>
 	comboFor: (actionId: string) => string
 	clearPreviews: () => void

@@ -1,0 +1,811 @@
+{
+	"description": "The UNO subset: LibreOffice Basic programs over ThisComponent, each with the Debug.Print lines and the unhandled error LibreOffice gives, recorded headless by record.ts (LibreOffice 25.8, en-US). host: calc starts from Sheet1 (A1 1, A2 \"two\", B1 2.5) and an empty Sheet2, writer from the paragraphs \"Hello world\" and \"Second paragraph\". Lines compare with surrounding spaces trimmed. deviations lists where Filen knowingly gives another result.",
+	"programs": [
+		{
+			"id": "sheets.getByName",
+			"host": "calc",
+			"source": [
+				"Debug.Print ThisComponent.Sheets.getByName(\"Sheet1\").getCellByPosition(1, 0).getValue()"
+			],
+			"output": [
+				"2.5"
+			]
+		},
+		{
+			"id": "sheets.getByName.case",
+			"host": "calc",
+			"source": [
+				"s = ThisComponent.Sheets.getByName(\"sheet1\")",
+				"Debug.Print s.getCellRangeByName(\"A2\").getString()"
+			],
+			"output": [
+				"two"
+			]
+		},
+		{
+			"id": "sheets.getByName.missing",
+			"host": "calc",
+			"source": [
+				"x = ThisComponent.Sheets.getByName(\"Nope\")",
+				"Debug.Print \"not reached\""
+			],
+			"output": [],
+			"error": 1
+		},
+		{
+			"id": "sheets.getByName.number",
+			"host": "calc",
+			"source": [
+				"x = ThisComponent.Sheets.getByName(1)"
+			],
+			"output": [],
+			"error": 1
+		},
+		{
+			"id": "sheets.getByIndex",
+			"host": "calc",
+			"source": [
+				"Debug.Print ThisComponent.getSheets().getByIndex(0).getCellByPosition(0, 0).Value"
+			],
+			"output": [
+				"1"
+			]
+		},
+		{
+			"id": "sheets.getByIndex.text",
+			"host": "calc",
+			"source": [
+				"Debug.Print ThisComponent.Sheets.getByIndex(\"1\").getCellByPosition(0, 0).getString() = \"\""
+			],
+			"output": [
+				"True"
+			]
+		},
+		{
+			"id": "sheets.getByIndex.rounding",
+			"host": "calc",
+			"source": [
+				"Debug.Print ThisComponent.Sheets.getByIndex(0.4).getCellByPosition(0, 0).getValue()",
+				"x = ThisComponent.Sheets.getByIndex(1.6)"
+			],
+			"output": [
+				"1"
+			],
+			"error": 1
+		},
+		{
+			"id": "sheets.getByIndex.outside",
+			"host": "calc",
+			"source": [
+				"x = ThisComponent.Sheets.getByIndex(2)"
+			],
+			"output": [],
+			"error": 1
+		},
+		{
+			"id": "sheets.getByIndex.negative",
+			"host": "calc",
+			"source": [
+				"x = ThisComponent.Sheets.getByIndex(-1)"
+			],
+			"output": [],
+			"error": 1
+		},
+		{
+			"id": "sheets.held",
+			"host": "calc",
+			"source": [
+				"oSheets = ThisComponent.Sheets",
+				"oFirst = oSheets.getByIndex(0)",
+				"oSecond = oSheets.getByName(\"Sheet2\")",
+				"oSecond.getCellByPosition(0, 0).setValue(4)",
+				"Debug.Print oFirst.getCellByPosition(0, 0).getValue() + oSecond.getCellByPosition(0, 0).getValue()"
+			],
+			"output": [
+				"5"
+			]
+		},
+		{
+			"id": "cell.position.rounding",
+			"host": "calc",
+			"source": [
+				"s = ThisComponent.Sheets.getByIndex(0)",
+				"c = s.getCellByPosition(0.5, 0.5)",
+				"c.setValue(7)",
+				"Debug.Print s.getCellRangeByName(\"B2\").getValue()",
+				"c = s.getCellByPosition(1.4, -0.4)",
+				"Debug.Print c.getValue()"
+			],
+			"output": [
+				"7",
+				"2.5"
+			]
+		},
+		{
+			"id": "cell.position.column.outside",
+			"host": "calc",
+			"source": [
+				"x = ThisComponent.Sheets.getByIndex(0).getCellByPosition(16384, 0)"
+			],
+			"output": [],
+			"error": 1
+		},
+		{
+			"id": "cell.position.row.outside",
+			"host": "calc",
+			"source": [
+				"x = ThisComponent.Sheets.getByIndex(0).getCellByPosition(0, 1048576)"
+			],
+			"output": [],
+			"error": 1
+		},
+		{
+			"id": "cell.position.negative",
+			"host": "calc",
+			"source": [
+				"x = ThisComponent.Sheets.getByIndex(0).getCellByPosition(-1, 0)"
+			],
+			"output": [],
+			"error": 1
+		},
+		{
+			"id": "cell.position.last",
+			"host": "calc",
+			"source": [
+				"s = ThisComponent.Sheets.getByIndex(0)",
+				"c = s.getCellByPosition(16383, 1048575)",
+				"c.setString(\"end\")",
+				"Debug.Print s.getCellRangeByName(\"XFD1048576\").getString()"
+			],
+			"output": [
+				"end"
+			]
+		},
+		{
+			"id": "range.name.forms",
+			"host": "calc",
+			"source": [
+				"s = ThisComponent.Sheets.getByIndex(0)",
+				"Debug.Print s.getCellRangeByName(\"$A$1\").getValue()",
+				"Debug.Print s.getCellRangeByName(\"a1\").getValue()",
+				"Debug.Print s.getCellRangeByName(\"Sheet1.B1\").getValue()",
+				"Debug.Print s.getCellRangeByName(\"'Sheet1'.B1\").getValue()",
+				"Debug.Print s.getCellRangeByName(\"$Sheet1.$B$1\").getValue()",
+				"Debug.Print s.getCellRangeByName(\"sheet1.B1\").getValue()"
+			],
+			"output": [
+				"1",
+				"1",
+				"2.5",
+				"2.5",
+				"2.5",
+				"2.5"
+			]
+		},
+		{
+			"id": "range.name.other.sheet",
+			"host": "calc",
+			"source": [
+				"x = ThisComponent.Sheets.getByIndex(0).getCellRangeByName(\"Sheet2.A1\")"
+			],
+			"output": [],
+			"error": 1
+		},
+		{
+			"id": "range.name.invalid",
+			"host": "calc",
+			"source": [
+				"x = ThisComponent.Sheets.getByIndex(0).getCellRangeByName(\"zz\")"
+			],
+			"output": [],
+			"error": 1
+		},
+		{
+			"id": "range.name.empty",
+			"host": "calc",
+			"source": [
+				"x = ThisComponent.Sheets.getByIndex(0).getCellRangeByName(\"\")"
+			],
+			"output": [],
+			"error": 1
+		},
+		{
+			"id": "range.name.reversed",
+			"host": "calc",
+			"source": [
+				"Debug.Print ThisComponent.Sheets.getByIndex(0).getCellRangeByName(\"B2:A1\").getCellByPosition(0, 0).getValue()"
+			],
+			"output": [
+				"1"
+			]
+		},
+		{
+			"id": "range.name.column",
+			"host": "calc",
+			"source": [
+				"Debug.Print ThisComponent.Sheets.getByIndex(0).getCellRangeByName(\"A:A\").getCellByPosition(0, 1).getString()"
+			],
+			"output": [
+				"two"
+			]
+		},
+		{
+			"id": "range.relative",
+			"host": "calc",
+			"source": [
+				"r = ThisComponent.Sheets.getByIndex(0).getCellRangeByName(\"A1:B2\")",
+				"Debug.Print r.getCellByPosition(0, 1).getString()",
+				"Debug.Print r.getCellByPosition(1, 0).getValue()",
+				"Debug.Print r.getCellRangeByName(\"B1\").getValue()",
+				"x = r.getCellByPosition(2, 0)"
+			],
+			"output": [
+				"two",
+				"2.5",
+				"2.5"
+			],
+			"error": 1
+		},
+		{
+			"id": "range.name.outside",
+			"host": "calc",
+			"source": [
+				"r = ThisComponent.Sheets.getByIndex(0).getCellRangeByName(\"A1:B2\")",
+				"x = r.getCellRangeByName(\"A1:C1\")"
+			],
+			"output": [],
+			"error": 1
+		},
+		{
+			"id": "range.inner",
+			"host": "calc",
+			"source": [
+				"r = ThisComponent.Sheets.getByIndex(0).getCellRangeByName(\"A1:B2\").getCellRangeByName(\"B1:B2\")",
+				"Debug.Print \"[\" & r.getCellByPosition(0, 1).getString() & \"]\"",
+				"Debug.Print r.getCellByPosition(0, 0).getValue()"
+			],
+			"output": [
+				"[]",
+				"2.5"
+			]
+		},
+		{
+			"id": "cell.of.cell",
+			"host": "calc",
+			"source": [
+				"c = ThisComponent.Sheets.getByIndex(0).getCellByPosition(0, 0)",
+				"Debug.Print c.getCellByPosition(0, 0).getValue()",
+				"Debug.Print c.getCellRangeByName(\"A1\").getValue()",
+				"x = c.getCellByPosition(0, 1)"
+			],
+			"output": [
+				"1",
+				"1"
+			],
+			"error": 1
+		},
+		{
+			"id": "cell.read.types",
+			"host": "calc",
+			"source": [
+				"s = ThisComponent.Sheets.getByIndex(0)",
+				"Debug.Print TypeName(s.getCellByPosition(0, 1).getValue())",
+				"Debug.Print s.getCellByPosition(0, 1).getValue()",
+				"Debug.Print TypeName(s.getCellByPosition(0, 0).getString())",
+				"Debug.Print s.getCellByPosition(0, 0).getString()",
+				"Debug.Print s.getCellByPosition(5, 5).getValue()",
+				"Debug.Print s.getCellByPosition(5, 5).getString() = \"\"",
+				"Debug.Print s.getCellByPosition(5, 5).getFormula() = \"\""
+			],
+			"output": [
+				"Double",
+				"0",
+				"String",
+				"1",
+				"0",
+				"True",
+				"True"
+			]
+		},
+		{
+			"id": "cell.setValue",
+			"host": "calc",
+			"source": [
+				"c = ThisComponent.Sheets.getByIndex(0).getCellByPosition(2, 0)",
+				"c.setValue(1.5)",
+				"Debug.Print c.getString()",
+				"Debug.Print c.getFormula()",
+				"c.setValue(True)",
+				"Debug.Print c.getValue()",
+				"c.setValue(\"7\")",
+				"Debug.Print c.getValue() + 1"
+			],
+			"output": [
+				"1.5",
+				"1.5",
+				"-1",
+				"8"
+			]
+		},
+		{
+			"id": "cell.setString",
+			"host": "calc",
+			"source": [
+				"c = ThisComponent.Sheets.getByIndex(0).getCellByPosition(2, 0)",
+				"c.setString(\"12\")",
+				"Debug.Print c.getValue()",
+				"Debug.Print c.getString()",
+				"Debug.Print c.getFormula()",
+				"c.setString(\"'x\")",
+				"Debug.Print c.getFormula()",
+				"c.setString(\"abc\")",
+				"Debug.Print c.getFormula()",
+				"c.setString(1.5)",
+				"Debug.Print c.getFormula()",
+				"c.setString(\"\")",
+				"Debug.Print \"[\" & c.getFormula() & \"]\""
+			],
+			"output": [
+				"0",
+				"12",
+				"'12",
+				"''x",
+				"abc",
+				"'1.5",
+				"[]"
+			]
+		},
+		{
+			"id": "cell.setString.numberLike",
+			"host": "calc",
+			"source": [
+				"c = ThisComponent.Sheets.getByIndex(0).getCellByPosition(2, 0)",
+				"For Each t In Array(\"12\", \"1.5\", \"-3\", \"1e3\", \"50%\", \"TRUE\", \"1,000\", \"abc\", \"=1\", \"12a\")",
+				"c.setString(t)",
+				"Debug.Print c.getFormula()",
+				"Next"
+			],
+			"output": [
+				"'12",
+				"'1.5",
+				"'-3",
+				"'1e3",
+				"'50%",
+				"'TRUE",
+				"'1,000",
+				"abc",
+				"=1",
+				"12a"
+			]
+		},
+		{
+			"id": "cell.setFormula.constants",
+			"host": "calc",
+			"source": [
+				"c = ThisComponent.Sheets.getByIndex(0).getCellByPosition(2, 0)",
+				"For Each t In Array(\"12\", \"-3\", \"abc\", \"TRUE\", \"false\", \"#N/A\")",
+				"c.setFormula(t)",
+				"Debug.Print t & \": \" & c.getValue() & \" \" & c.getString() & \" \" & c.getFormula()",
+				"Next",
+				"c.setFormula(\"'12\")",
+				"Debug.Print c.getValue() & \" \" & c.getString() & \" \" & c.getFormula()",
+				"c.setFormula(\"\")",
+				"Debug.Print \"[\" & c.getFormula() & \"]\""
+			],
+			"output": [
+				"12: 12 12 12",
+				"-3: -3 -3 -3",
+				"abc: 0 abc abc",
+				"TRUE: 1 1 1",
+				"false: 0 0 0",
+				"#N/A: 0 #N/A #N/A",
+				"0 12 '12",
+				"[]"
+			]
+		},
+		{
+			"id": "cell.setFormula.syntax",
+			"host": "calc",
+			"source": [
+				"c = ThisComponent.Sheets.getByIndex(0).getCellByPosition(2, 0)",
+				"For Each t In Array(\"=SUM(A1;B1)\", \"=A1+B1*2\", \"=Sheet2.A1\", \"=Sheet2.A1:B2\", \"=IF(A1>0;\"\"x;y\"\";2)\", \"={1;2|3;4}\", \"=NORM.DIST(1;0;1;1)\", \"=sum(B1:B3)\")",
+				"c.setFormula(t)",
+				"Debug.Print c.getFormula()",
+				"Next"
+			],
+			"output": [
+				"=SUM(A1;B1)",
+				"=A1+B1*2",
+				"=Sheet2.A1",
+				"=Sheet2.A1:B2",
+				"=IF(A1>0;\"x;y\";2)",
+				"={1;2|3;4}",
+				"=NORM.DIST(1;0;1;1)",
+				"=SUM(B1:B3)"
+			]
+		},
+		{
+			"id": "cell.properties",
+			"host": "calc",
+			"source": [
+				"c = ThisComponent.Sheets.getByIndex(0).getCellByPosition(2, 0)",
+				"c.Value = 3",
+				"Debug.Print c.Value * 2",
+				"c.String = \"s\"",
+				"Debug.Print c.String",
+				"c.Formula = \"=A1*2\"",
+				"Debug.Print c.Formula"
+			],
+			"output": [
+				"6",
+				"s",
+				"=A1*2"
+			]
+		},
+		{
+			"id": "method.extra.arguments",
+			"host": "calc",
+			"source": [
+				"Debug.Print ThisComponent.Sheets.getByIndex(0).getCellByPosition(0, 0).getValue(5)"
+			],
+			"output": [
+				"1"
+			]
+		},
+		{
+			"id": "method.missing.argument",
+			"host": "calc",
+			"source": [
+				"c = ThisComponent.Sheets.getByIndex(0).getCellByPosition(0, 0)",
+				"c.setValue()"
+			],
+			"output": [],
+			"error": 1
+		},
+		{
+			"id": "typename",
+			"host": "calc",
+			"source": [
+				"Debug.Print TypeName(ThisComponent)",
+				"Debug.Print TypeName(ThisComponent.Sheets)",
+				"Debug.Print TypeName(ThisComponent.Sheets.getByIndex(0))",
+				"Debug.Print TypeName(ThisComponent.Sheets.getByIndex(0).getCellByPosition(0, 0))",
+				"Debug.Print IsObject(ThisComponent.Sheets.getByIndex(0).getCellRangeByName(\"A1:B2\"))"
+			],
+			"output": [
+				"Object",
+				"Object",
+				"Object",
+				"Object",
+				"True"
+			]
+		},
+		{
+			"id": "colours",
+			"host": "calc",
+			"source": [
+				"Debug.Print RGB(1, 2, 3)",
+				"Debug.Print RGB(300, 0, 0)",
+				"Debug.Print RGB(-1, 0, 0)",
+				"Debug.Print QBColor(1)",
+				"Debug.Print QBColor(4)",
+				"Debug.Print QBColor(9)"
+			],
+			"output": [
+				"66051",
+				"2883584",
+				"16711680",
+				"8388608",
+				"128",
+				"16711680"
+			]
+		},
+		{
+			"id": "text.getString",
+			"host": "writer",
+			"source": [
+				"Debug.Print Replace(ThisComponent.Text.getString(), Chr(10), \"|\")",
+				"Debug.Print Len(ThisComponent.getText().String)"
+			],
+			"output": [
+				"Hello world|Second paragraph",
+				"28"
+			]
+		},
+		{
+			"id": "text.setString.paragraphs",
+			"host": "writer",
+			"source": [
+				"t = ThisComponent.getText()",
+				"t.setString(\"One\" & Chr(13) & \"Two\")",
+				"Debug.Print Replace(t.getString(), Chr(10), \"|\")",
+				"t.String = t.String & Chr(13) & \"Three\"",
+				"Debug.Print Replace(t.String, Chr(10), \"|\")"
+			],
+			"output": [
+				"One|Two",
+				"One|Two|Three"
+			]
+		},
+		{
+			"id": "text.setString.breaks",
+			"host": "writer",
+			"source": [
+				"t = ThisComponent.Text",
+				"t.setString(\"a\" & Chr(10) & \"b\")",
+				"Debug.Print Len(t.getString()) & \" \" & Replace(t.getString(), Chr(10), \"|\")",
+				"t.setString(\"a\" & Chr(13) & Chr(10) & \"b\")",
+				"Debug.Print Len(t.getString()) & \" \" & Replace(t.getString(), Chr(10), \"|\")",
+				"t.setString(\"x\" & Chr(10))",
+				"Debug.Print Len(t.getString())",
+				"t.setString(\"a\" & Chr(9) & \"b\")",
+				"Debug.Print Len(t.getString())"
+			],
+			"output": [
+				"3 a|b",
+				"4 a||b",
+				"2",
+				"3"
+			]
+		},
+		{
+			"id": "text.setString.empty",
+			"host": "writer",
+			"source": [
+				"ThisComponent.Text.setString(\"\")",
+				"Debug.Print \"[\" & ThisComponent.Text.getString() & \"]\"",
+				"ThisComponent.Text.String = \"x\"",
+				"Debug.Print \"[\" & ThisComponent.getText().String & \"]\""
+			],
+			"output": [
+				"[]",
+				"[x]"
+			]
+		},
+		{
+			"id": "text.extra.arguments",
+			"host": "writer",
+			"source": [
+				"Debug.Print Len(ThisComponent.Text.getString(1))"
+			],
+			"output": [
+				"28"
+			]
+		},
+		{
+			"id": "text.missing.argument",
+			"host": "writer",
+			"source": [
+				"ThisComponent.Text.setString()"
+			],
+			"output": [],
+			"error": 1
+		},
+		{
+			"id": "text.typename",
+			"host": "writer",
+			"source": [
+				"Debug.Print TypeName(ThisComponent.Text)"
+			],
+			"output": [
+				"Object"
+			]
+		},
+		{
+			"id": "member.outside.subset",
+			"host": "calc",
+			"source": [
+				"x = ThisComponent.Sheets.getByIndex(0).getCellByPosition(0, 0).Nope"
+			],
+			"output": [],
+			"error": 423
+		},
+		{
+			"id": "range.value.many.cells",
+			"host": "calc",
+			"source": [
+				"x = ThisComponent.Sheets.getByIndex(0).getCellRangeByName(\"A1:B2\").getValue()"
+			],
+			"output": [],
+			"error": 423
+		},
+		{
+			"id": "calc.text",
+			"host": "calc",
+			"source": [
+				"x = ThisComponent.Text"
+			],
+			"output": [],
+			"error": 423
+		},
+		{
+			"id": "writer.sheets",
+			"host": "writer",
+			"source": [
+				"x = ThisComponent.Sheets"
+			],
+			"output": [],
+			"error": 423
+		},
+		{
+			"id": "cell.setValue.text",
+			"host": "calc",
+			"source": [
+				"c = ThisComponent.Sheets.getByIndex(0).getCellByPosition(2, 0)",
+				"c.setValue(\"abc\")",
+				"Debug.Print c.getValue()"
+			],
+			"output": [
+				"0"
+			]
+		},
+		{
+			"id": "formula.sheet.absolute",
+			"host": "calc",
+			"source": [
+				"c = ThisComponent.Sheets.getByIndex(0).getCellByPosition(2, 0)",
+				"c.setFormula(\"=$Sheet2.A$1\")",
+				"Debug.Print c.getFormula()"
+			],
+			"output": [
+				"=$Sheet2.A$1"
+			]
+		},
+		{
+			"id": "formula.sheet.range",
+			"host": "calc",
+			"source": [
+				"c = ThisComponent.Sheets.getByIndex(0).getCellByPosition(2, 0)",
+				"c.setFormula(\"=SUM(Sheet2.A1:Sheet2.B2)\")",
+				"Debug.Print c.getFormula()"
+			],
+			"output": [
+				"=SUM(Sheet2.A1:Sheet2.B2)"
+			]
+		},
+		{
+			"id": "formula.union",
+			"host": "calc",
+			"source": [
+				"c = ThisComponent.Sheets.getByIndex(0).getCellByPosition(2, 0)",
+				"c.setFormula(\"=SUM(A1~B1)\")",
+				"Debug.Print c.getFormula()"
+			],
+			"output": [
+				"=SUM(A1~B1)"
+			]
+		},
+		{
+			"id": "formula.errorLiteral",
+			"host": "calc",
+			"source": [
+				"c = ThisComponent.Sheets.getByIndex(0).getCellByPosition(2, 0)",
+				"For Each t In Array(\"=#REF!+1\", \"=SUM(#REF!;A1)\", \"=1/0+#DIV/0!\", \"=#NULL!\", \"=#NUM!*2\", \"=IF(A1>0;#NAME?;#N/A)\")",
+				"c.setFormula(t)",
+				"Debug.Print c.getFormula()",
+				"c.setFormula(c.getFormula())",
+				"Debug.Print c.getFormula()",
+				"Next"
+			],
+			"output": [
+				"=#REF!+1",
+				"=#REF!+1",
+				"=SUM(#REF!;A1)",
+				"=SUM(#REF!;A1)",
+				"=1/0+#DIV/0!",
+				"=1/0+#DIV/0!",
+				"=#NULL!",
+				"=#NULL!",
+				"=#NUM!*2",
+				"=#NUM!*2",
+				"=IF(A1>0;#NAME?;#N/A)",
+				"=IF(A1>0;#NAME?;#N/A)"
+			]
+		},
+		{
+			"id": "text.control.character",
+			"host": "writer",
+			"source": [
+				"ThisComponent.Text.setString(\"a\" & Chr(1) & \"b\")",
+				"Debug.Print Len(ThisComponent.Text.getString())"
+			],
+			"output": [
+				"0"
+			]
+		}
+	],
+	"deviations": [
+		{
+			"id": "cell.setString.numberLike",
+			"filen": {
+				"output": [
+					"'12",
+					"'1.5",
+					"'-3",
+					"'1e3",
+					"'50%",
+					"'TRUE",
+					"'1,000",
+					"abc",
+					"=1",
+					"'12a"
+				]
+			},
+			"reason": "The page reads the entry 12a as a time (12:00 AM), so getFormula shows the text after an apostrophe to keep it text when written back; LibreOffice reads 12a as text."
+		},
+		{
+			"id": "member.outside.subset",
+			"filen": {
+				"output": [],
+				"error": 438
+			},
+			"reason": "Filen raises 438 for a member outside the subset; LibreOffice raises 423 (property or method not found)."
+		},
+		{
+			"id": "range.value.many.cells",
+			"filen": {
+				"output": [],
+				"error": 438
+			},
+			"reason": "Filen raises 438 for a member outside the subset; LibreOffice raises 423 (property or method not found)."
+		},
+		{
+			"id": "calc.text",
+			"filen": {
+				"output": [],
+				"error": 438
+			},
+			"reason": "Filen raises 438 for a member outside the subset; LibreOffice raises 423 (property or method not found)."
+		},
+		{
+			"id": "writer.sheets",
+			"filen": {
+				"output": [],
+				"error": 438
+			},
+			"reason": "Filen raises 438 for a member outside the subset; LibreOffice raises 423 (property or method not found)."
+		},
+		{
+			"id": "cell.setValue.text",
+			"filen": {
+				"output": [],
+				"error": 13
+			},
+			"reason": "setValue Let-coerces its argument as VBA does, so text that is no number is a type mismatch; LibreOffice writes 0."
+		},
+		{
+			"id": "formula.sheet.absolute",
+			"filen": {
+				"output": [
+					"=Sheet2.A$1"
+				]
+			},
+			"reason": "The file syntax has no absolute sheet reference, so the $ before a sheet name is dropped."
+		},
+		{
+			"id": "formula.sheet.range",
+			"filen": {
+				"output": [
+					"=SUM(Sheet2.A1:B2)"
+				]
+			},
+			"reason": "Both ends of a range on one sheet are written as one reference that names the sheet once."
+		},
+		{
+			"id": "formula.union",
+			"filen": {
+				"output": [],
+				"error": 438
+			},
+			"reason": "The union operator ~ is not supported in a formula a macro writes."
+		},
+		{
+			"id": "text.control.character",
+			"filen": {
+				"output": [],
+				"error": 438
+			},
+			"reason": "A control character other than CR, LF and tab in setString is not supported; LibreOffice silently leaves the document empty."
+		}
+	]
+}

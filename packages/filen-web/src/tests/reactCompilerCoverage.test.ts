@@ -298,6 +298,7 @@ describe("React Compiler coverage", () => {
 			["src/features/settings/components/office/dictionaryDialog.tsx", "DictionaryDialog"],
 			["src/features/settings/components/office/regionalRows.tsx", "OfficeRegionalRows"],
 			["src/features/settings/components/office/deviceRows.tsx", "OfficeWordRows"],
+			["src/features/settings/components/office/macroRows.tsx", "OfficeMacroRows"],
 			["src/features/settings/components/office/deviceRows.tsx", "OfficeLayoutRows"]
 		] as const) {
 			const events = compile(file)

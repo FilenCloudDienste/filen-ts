@@ -45,6 +45,8 @@ export interface WorkbookFacts {
 	readonly fileSharing: XlsxFileSharing | null
 	readonly activeTab: number
 	readonly date1904: boolean
+	// workbookPr codeName (§18.2.28): the name of the workbook's document module.
+	readonly codeName?: string
 }
 
 const CALC_MODES: ReadonlySet<string> = new Set(["auto", "manual", "autoNoTable"])
@@ -184,6 +186,7 @@ export function readWorkbook(document: XmlDocument, part: string, limits: XlsxLi
 	const bookViews = childByLocal(document, root, "bookViews")
 	const view = childByLocal(document, bookViews, "workbookView")
 	const workbookPr = childByLocal(document, root, "workbookPr")
+	const codeName = workbookPr < 0 ? "" : (document.attribute(workbookPr, "codeName") ?? "")
 
 	return {
 		strict: rootUri === STRICT_SPREADSHEETML_NAMESPACE,
@@ -194,6 +197,7 @@ export function readWorkbook(document: XmlDocument, part: string, limits: XlsxLi
 		protection,
 		fileSharing,
 		activeTab: view < 0 ? 0 : Math.max(0, intAttribute(document, view, "activeTab", 0)),
-		date1904: workbookPr >= 0 && booleanAttribute(document, workbookPr, "date1904", false)
+		date1904: workbookPr >= 0 && booleanAttribute(document, workbookPr, "date1904", false),
+		...(codeName === "" ? {} : { codeName })
 	}
 }

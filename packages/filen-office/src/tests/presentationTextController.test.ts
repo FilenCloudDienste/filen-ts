@@ -65,6 +65,7 @@ function slowSession() {
 	const layouts: { body: TextBody; answer: ReturnType<typeof deferred<ReturnType<typeof laid> & { revision: number }>> }[] = []
 	const undos: ReturnType<typeof deferred<CommandResult>>[] = []
 	const opens: (ShapeRef | undefined)[] = []
+	const groups: (string | undefined)[] = []
 	const api = {
 		layoutText: (_shape: ShapeRef, body: TextBody) => {
 			const answer = deferred<ReturnType<typeof laid> & { revision: number }>()
@@ -73,9 +74,10 @@ function slowSession() {
 
 			return answer.promise
 		},
-		command: (op: DeckOp, open?: ShapeRef): Promise<CommandResult> => {
+		command: (op: DeckOp, open?: ShapeRef, group?: string): Promise<CommandResult> => {
 			ops.push(op)
 			opens.push(open)
+			groups.push(group)
 
 			return Promise.resolve({
 				ok: true,
@@ -95,7 +97,7 @@ function slowSession() {
 		textSeed: () => Promise.resolve(seedOf(plain("x")))
 	} as unknown as PresentationSessionApi
 
-	return { api, ops, layouts, undos, opens }
+	return { api, ops, layouts, undos, opens, groups }
 }
 
 function textOf(op: DeckOp | undefined): string | undefined {
@@ -207,6 +209,27 @@ describe("presentation text controller with steps in flight", () => {
 		controller.dispatch(controller.state.tr.insertText("!", controller.state.doc.content.size - 1), true)
 		await controller.flush()
 		expect(textOf(s.ops.at(-1))).toBe("Replaced!")
+	})
+
+	it("a grouped command on the open body joins its group, names the body, and reseeds the view", async () => {
+		const s = slowSession()
+		const controller = new TextEditController(s.api, seedOf(plain("Title")), new MeasureCache(new FakeMeasurer()), () => undefined)
+
+		await controller.command(
+			{
+				family: "text",
+				kind: "replace",
+				query: "Title",
+				replacement: "Replaced",
+				caseSensitive: false,
+				targets: [{ target: SHAPE }]
+			},
+			"macro:run"
+		)
+
+		expect(s.groups.at(-1)).toBe("macro:run")
+		expect(s.opens.at(-1)).toEqual(SHAPE)
+		expect(controller.state.doc.textContent).toBe("Replaced")
 	})
 })
 

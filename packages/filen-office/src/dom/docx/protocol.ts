@@ -38,6 +38,9 @@ export type DocxErrorReason =
 
 export interface DocxOpenInfo {
 	readonly variant: DocxVariant
+	// The file relates a VBA project part, or (an ODT) holds Basic or script libraries: a macro inspection has something
+	// to read.
+	readonly project: boolean
 	// Why the document would open view-only (gate 0); informational for the viewer.
 	readonly gate: readonly DocxGateReason[]
 	// Pages expected before layout knows: Word's recorded page breaks + 1.

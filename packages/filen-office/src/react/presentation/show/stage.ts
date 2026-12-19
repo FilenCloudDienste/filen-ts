@@ -53,7 +53,8 @@ export interface ShowSoundHandle {
 
 // What the click targets do (the player wires them).
 export interface StageTargets {
-	readonly action: (action: Action, layer: SlideLayer, event: MouseEvent) => void
+	// `opacity`: the hotspot's layer as shown, its animated opacity and its ancestors' multiplied in.
+	readonly action: (action: Action, layer: SlideLayer, event: MouseEvent, opacity: number) => void
 	readonly trigger: (shape: number) => void
 	readonly link: (link: DocxLinkTarget, layer: SlideLayer, event: MouseEvent) => void
 	readonly media?: ShowMediaMount
@@ -116,6 +117,25 @@ export function yieldFocus(node: Element): void {
 	if (active === null || !node.contains(active)) return
 
 	node.parentElement?.closest<HTMLElement>("[tabindex]")?.focus({ preventScroll: true })
+}
+
+// The opacity `node` shows at on the stage: its own and every ancestor's up to `stage`, multiplied, as the sampled
+// states set them (setCss: an animation's fade or transparency only lowers a layer's opacity, the hotspot in it still
+// takes clicks); a hidden one, or a value that is not a number, shows nothing.
+function shownOpacity(node: HTMLElement, stage: HTMLElement): number {
+	let opacity = 1
+
+	for (let at: HTMLElement | null = node; at !== null; at = at.parentElement) {
+		if (at.style.visibility === "hidden") return 0
+
+		const own = at.style.opacity === "" ? 1 : Number(at.style.opacity)
+
+		opacity *= Number.isFinite(own) ? Math.min(1, Math.max(0, own)) : 0
+
+		if (at === stage) break
+	}
+
+	return opacity
 }
 
 function hotspot(document: Document): HTMLButtonElement {
@@ -411,7 +431,7 @@ export function buildStageSlide(
 						button.setAttribute("aria-label", targets.labels.action(action, layer))
 						button.addEventListener("click", event => {
 							event.stopPropagation()
-							targets.action(action, layer, event)
+							targets.action(action, layer, event, shownOpacity(button, element))
 						})
 					} else {
 						const id = triggers.has(layer.shape.id) ? layer.shape.id : shape

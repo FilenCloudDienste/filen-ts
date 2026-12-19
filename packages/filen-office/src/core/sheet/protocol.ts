@@ -1,4 +1,5 @@
 import type { ChartText } from "../drawingml/chart/builder"
+import type { MacroFacts } from "../macros/types"
 import type { SheetLossyFeature } from "../ods/convert/report"
 import type { ByteSource } from "../opc/io"
 import type { Slicing } from "../slicing"
@@ -556,6 +557,10 @@ export interface SheetWorkbookInfo {
 	// The file was password-protected: opened decrypted, and every save is sealed. verified: the Agile HMAC
 	// matched; unchecked: the file carries none.
 	readonly encrypted?: "verified" | "unchecked"
+	// What macros the file holds (a converted workbook: what its original holds); absent: none. None runs on open.
+	readonly macros?: MacroFacts
+	// The workbook's codeName (workbookPr, ECMA-376 Part 1 §18.2.28), the name of its document module; only with macros.
+	readonly codeName?: string
 }
 
 export interface SheetDocState {
@@ -600,6 +605,10 @@ export interface SheetSortKey {
 export interface SheetCommandMap {
 	// Entries as typed into cells: "" empties a cell's content, "=..." is a formula, "'..." is text.
 	"cells.set": { readonly sheet: SheetId; readonly cells: SheetCellInputs }
+	// Values written as they are, never read in the session's locale (a program's writes): an ENTRY is read as typed in
+	// en-US (month-first dates, a formula in the file's own syntax); a date takes a date format in a General cell. Refused as cells.set is, and "unsupported"
+	// (detail "values") for columns that do not agree or an error code no cell holds as a constant.
+	"cells.values": { readonly sheet: SheetId; readonly cells: SheetTypedCells }
 	"cells.clear": { readonly sheet: SheetId; readonly ranges: readonly SheetRange[]; readonly what: "contents" | "formats" | "all" }
 	// Ctrl+Shift+Enter: `entry`, a formula as typed, entered as one legacy array formula over `range` (a single cell of
 	// an existing multi-cell array formula enters over that array's range). Refused "formula" for an entry that is no
@@ -684,6 +693,93 @@ export interface SheetCellInputs {
 	readonly rows: Uint32Array
 	readonly cols: Uint16Array
 	readonly inputs: readonly string[]
+}
+
+// A cell value's kind, one byte per cell, in a typed write ("cells.values") and a block read ("cells.block"). `numbers`
+// holds per cell: a number's value, a date's serial, 1 or 0 for a boolean, an error's code (SHEET_ERROR_CODES), and
+// for text or an entry the index of its text in `strings`.
+export const SheetValueKind = Object.freeze({
+	// Read: no content. Write: the content cleared (the format stays).
+	EMPTY: 0,
+	NUMBER: 1,
+	// Text kept as text, never read as an entry.
+	STRING: 2,
+	BOOLEAN: 3,
+	ERROR: 4,
+	// A number shown through a date or time format.
+	DATE: 5,
+	// Write only: text read as an entry typed in en-US, a formula when it starts with "=".
+	ENTRY: 6
+})
+
+export type SheetValueKindCode = (typeof SheetValueKind)[keyof typeof SheetValueKind]
+
+// Columnar typed values: cell i is at rows[i], cols[i]; every column as long as `kinds`.
+export interface SheetTypedCells {
+	readonly rows: Uint32Array
+	readonly cols: Uint16Array
+	readonly kinds: Uint8Array
+	readonly numbers: Float64Array
+	readonly strings: readonly string[]
+}
+
+// The error values a cell shows, by the codes VBA's CVErr gives them (XlCVError). Only the first seven are constants a
+// cell can hold; the rest are results.
+export const SHEET_ERROR_CODES: ReadonlyMap<string, number> = new Map([
+	["#NULL!", 2000],
+	["#DIV/0!", 2007],
+	["#VALUE!", 2015],
+	["#REF!", 2023],
+	["#NAME?", 2029],
+	["#NUM!", 2036],
+	["#N/A", 2042],
+	["#GETTING_DATA", 2043],
+	["#SPILL!", 2045],
+	["#CONNECT!", 2046],
+	["#BLOCKED!", 2047],
+	["#UNKNOWN!", 2048],
+	["#FIELD!", 2049],
+	["#CALC!", 2050]
+])
+
+// Cells one block read ("cells.block") gives.
+export const SHEET_MAX_BLOCK_CELLS = 64_000
+
+export type SheetBlockWhat = "values" | "formulas" | "text" | "formats"
+
+// A block's cells row by row: cell i is row startRow + floor(i / cols), column startCol + i % cols. For "values",
+// every kind but ENTRY; for "formulas" (the file's own syntax, "=" first; a constant as its entry text, a date's ISO) and
+// "text" (as shown), STRING or EMPTY.
+export interface SheetValueBlock {
+	readonly rows: number
+	readonly cols: number
+	readonly kinds: Uint8Array
+	readonly numbers: Float64Array
+	readonly strings: readonly string[]
+}
+
+// A cell's format as a block read gives it. Colours are RGB.
+export interface SheetBlockStyle {
+	readonly numFmt: string
+	readonly bold: boolean
+	readonly italic: boolean
+	readonly underline: SheetUnderline | null
+	readonly size: number
+	readonly font: string
+	readonly color: SheetRgb
+	// null: no fill.
+	readonly fill: SheetRgb | null
+	readonly align: SheetHorizontalAlign | null
+	readonly valign: SheetVerticalAlign | null
+	readonly wrap: boolean
+}
+
+// For "formats": each cell's format as an index into `styles`.
+export interface SheetFormatBlock {
+	readonly rows: number
+	readonly cols: number
+	readonly styleIndex: Uint32Array
+	readonly styles: readonly SheetBlockStyle[]
 }
 
 // A theme colour (§20.1.6.2 index) with an optional tint (-1..1), or a fixed colour.
@@ -842,6 +938,36 @@ export interface SheetQueryMap {
 			  }
 			| { readonly refused: "formula" | "busy" | "unavailable" }
 	}
+	// A range's values, formulas, shown texts or formats at once (a program's reads), at most SHEET_MAX_BLOCK_CELLS
+	// cells. A protected sheet's hidden formula reads as its value's entry, a cell hidden whole as empty. Refused:
+	// "tooLarge" past the cap or the grid, "sheet" for a sheet that is gone or holds no cells.
+	"cells.block": {
+		request: { readonly sheet: SheetId; readonly range: SheetRange; readonly what: SheetBlockWhat }
+		result: SheetValueBlock | SheetFormatBlock | { readonly refused: "tooLarge" | "sheet" }
+	}
+	// The cells of a typed write ("cells.values") it would refuse, each for its own reason (a locked cell, a value or
+	// formula no cell takes, a table header's text, part of an array formula's range), so the rest can be written
+	// alone: `refused` holds their indices in order, `refusal` the first one's reason (null when none is). Columns that
+	// do not agree, or a sheet without cells, refuse every cell.
+	"cells.refusals": {
+		request: { readonly sheet: SheetId; readonly cells: SheetTypedCells }
+		result: { readonly refused: Uint32Array; readonly refusal: SheetRefusal | null }
+	}
+	// The package the workbook's macros are read from, as the session opened it (a password-protected workbook's
+	// decrypted package), for the page's inspection worker, as a copy the caller owns; null when the package holds no
+	// macros.
+	macroProject: { request: Record<string, never>; result: { readonly bytes: Uint8Array } | null }
+	// Every sheet's codeName (sheetPr, ECMA-376 Part 1 §18.3.1.82), the name of its document module, each sheet parsed
+	// first; sheets without one are left out.
+	codeNames: {
+		request: Record<string, never>
+		result: readonly { readonly sheet: SheetId; readonly codeName: string }[]
+	}
+	// Every sheet's used extent (its layout's rowCount and colCount), each sheet parsed first, without its layout.
+	extents: {
+		request: Record<string, never>
+		result: readonly { readonly sheet: SheetId; readonly rows: number; readonly cols: number }[]
+	}
 }
 
 export interface SheetCellDetail {
@@ -947,6 +1073,17 @@ export interface SheetChange {
 
 export type SheetCommandResult =
 	| { readonly ok: true; readonly change: SheetChange }
+	| { readonly ok: false; readonly refusal: SheetRefusal; readonly state: SheetDocState }
+
+// A history group (SheetEditApi.group): from "begin", every edit joins one undo step, made at "commit" or undone at
+// "rollback"; undo and redo are refused ("unsupported", detail "group") while it is open, and so is an edit that would
+// take it past the history budget ("tooLarge", detail "history"). "begin" while one is open, and the others while
+// none is, are refused ("unsupported", detail "group").
+export type SheetGroupAction = "begin" | "commit" | "rollback"
+
+export type SheetGroupResult =
+	// `steps`: the edits the group held (made one step at "commit", undone at "rollback").
+	| { readonly ok: true; readonly change: SheetChange; readonly steps: number }
 	| { readonly ok: false; readonly refusal: SheetRefusal; readonly state: SheetDocState }
 
 // --- Save ---
@@ -1075,6 +1212,8 @@ export interface SheetEditApi {
 	command(command: SheetCommand): Promise<SheetCommandResult>
 	undo(): Promise<SheetCommandResult>
 	redo(): Promise<SheetCommandResult>
+	// Opens, commits or rolls back the history group (SheetGroupAction).
+	group(action: SheetGroupAction): Promise<SheetGroupResult>
 	// The user set out to edit: the gate proves the file (once), then the formula engine is built while the
 	// first entry is typed. Answers the verdict.
 	intent(): Promise<SheetWritability>
@@ -1207,6 +1346,11 @@ export interface SheetSessionOptions extends SheetOpenOptions {
 	readonly encryption?: SheetEncryption
 	// An Excel 97–2003 workbook opened from the .xlsx it was converted to: what that conversion left out.
 	readonly legacyLosses?: readonly SheetLossyFeature[]
+	// A workbook opened from a conversion (which keeps no macros): what macros the original holds.
+	readonly legacyMacroFacts?: MacroFacts
+	// A password-protected workbook opened from a conversion: the decrypted original its macros are read from
+	// (held only when it holds macros).
+	readonly macroPackage?: ByteSource
 	// The most cells the file opens with, set by the host from the platform's memory (workbookCellBudget); the
 	// readers' defaults without it.
 	readonly maxCells?: number

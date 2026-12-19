@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest"
 import { bytesSource } from "@filen/office/core/opc"
 import { buildDocxModel, gateReasons, openDocxPackage, type DocxPackage, type Story } from "@filen/office/core/docx"
 import { viewOnlyProtection } from "../core/docx/package"
+import { NO_MACRO_FACTS } from "../core/macros/types"
 import { DocxEditorSession, docxSchema, openDocxEditContext, replaceAll, type DocxEditContext } from "@filen/office/core/docx/edit"
 import { saveDocx } from "@filen/office/core/docx/write"
 import { FORMS_AFTER, FORMS_BEFORE } from "../core/docx/edit/handlers/forms"
@@ -97,6 +98,8 @@ describe("document protection: gate 0", () => {
 			variant: "docx" as const,
 			strict: false,
 			macros: false,
+			project: false,
+			macroFacts: NO_MACRO_FACTS,
 			template: false,
 			signatures: 0,
 			documentProtection: { edit, enforced, formatting: false, hashed: true },

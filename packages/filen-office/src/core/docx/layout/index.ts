@@ -1,4 +1,13 @@
-export { FieldKind, fieldInfo, numberText, type FieldInfo } from "./fields"
+export {
+	FieldKind,
+	fieldInfo,
+	macroButtonHidden,
+	macroButtonName,
+	macroButtonTextShown,
+	numberText,
+	shownFieldText,
+	type FieldInfo
+} from "./fields"
 export { REF_SPAN, ref, refItem, refPart, type BodyBlocks, type LayoutEdits } from "./edits"
 export { AreaStart, DEFAULT_TUNING, type LayoutTuning } from "./flow"
 export {

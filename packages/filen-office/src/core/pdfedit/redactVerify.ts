@@ -2,6 +2,7 @@
 // was redacted (the manifest), why a check failed, term matching, the find presets, and the geometry both sides agree
 // on. Coordinates are MuPDF page space (points, origin top left, y down), the space annotations and stext use.
 
+import { foldCase, isWordChar } from "../text/caseFold"
 import { nfcWithMap } from "../text/nfc"
 import { invertMatrix, transformPoint, type PdfMatrix } from "./matrix"
 
@@ -278,29 +279,6 @@ export function segmentCrossesRect(x0: number, y0: number, x1: number, y1: numbe
 }
 
 // ——— Terms ———
-
-// Case folding one code point at a time (a code point whose lower case is longer, U+0130, stays as it is), so indices
-// into the folded text are indices into the original. Whole-string lower casing gives the same result unless the text
-// holds U+0130 or U+03A3 (whose lower case depends on the letters around it).
-export function foldCase(text: string): string {
-	if (!text.includes("\u0130") && !text.includes("\u03a3")) return text.toLowerCase()
-
-	const chunks: string[] = []
-
-	for (const char of text) {
-		const lower = char.toLowerCase()
-
-		chunks.push(lower.length === char.length ? lower : char)
-	}
-
-	return chunks.join("")
-}
-
-const WORD = /[\p{L}\p{N}_]/u
-
-function isWordChar(char: string | undefined): boolean {
-	return char !== undefined && WORD.test(char)
-}
 
 export interface TextMatch {
 	readonly start: number

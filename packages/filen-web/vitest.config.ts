@@ -9,10 +9,12 @@ import { pdfjsAssets } from "./vite/pdfjs-assets-plugin.ts"
 import { threeAssets } from "./vite/three-assets-plugin.ts"
 import { ocrAssets } from "./vite/ocr-assets-plugin.ts"
 import { mermaidFrameAsset } from "./vite/mermaid-frame-plugin.ts"
+import { macroFrameAsset } from "./vite/macro-frame-plugin.ts"
 import { MUPDF_WASM_ALIAS } from "./vite/mupdf-wasm.ts"
 export default defineConfig({
 	// virtual:office-fonts (the viewer's font URLs), virtual:office-hyphenation, virtual:spellcheck-assets,
-	// virtual:pdfjs-assets, virtual:three-assets, virtual:ocr-assets and virtual:mermaid-frame resolve in tests as in the app.
+	// virtual:pdfjs-assets, virtual:three-assets, virtual:ocr-assets, virtual:mermaid-frame and virtual:macro-frame resolve in
+	// tests as in the app.
 	plugins: [
 		// Components a test must run the way the app builds them, through the React Compiler (vite.config.ts): the
 		// spreadsheet view's tests count what its memoization saves.
@@ -28,7 +30,8 @@ export default defineConfig({
 		pdfjsAssets(),
 		threeAssets(),
 		ocrAssets(),
-		mermaidFrameAsset()
+		mermaidFrameAsset(),
+		macroFrameAsset()
 	],
 	// The same single copies the app build resolves (vite.config.ts): tests render @filen/office's components.
 	resolve: { alias: [{ find: "@", replacement: new URL("./src", import.meta.url).pathname }, MUPDF_WASM_ALIAS], dedupe: SINGLETONS },

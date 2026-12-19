@@ -453,6 +453,8 @@ export interface XlsxSheetModel {
 	// left of it. Read only: the section keeps them as written.
 	summaryAbove?: boolean
 	summaryLeft?: boolean
+	// sheetPr codeName (§18.3.1.82): the name of the sheet's document module. Read only: the section keeps it as written.
+	codeName?: string
 	// Rows grouped, ungrouped, collapsed or expanded since open: an OpenDocument save writes the row groups from the
 	// rows' outline levels instead of copying the source's.
 	rowGroupsEdited?: boolean

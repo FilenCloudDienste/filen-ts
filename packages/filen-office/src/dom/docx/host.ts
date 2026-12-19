@@ -80,7 +80,8 @@ type ToWorker =
 	| { readonly t: "rtfWrite"; readonly s: number; readonly id: number; readonly edits: DocxRtfEdits }
 	| { readonly t: "rtfConvert"; readonly s: number; readonly id: number; readonly edits: DocxRtfEdits }
 	| { readonly t: "unlock"; readonly s: number; readonly id: number; readonly password: string }
-	| { readonly t: "take"; readonly s: number; readonly id: number }
+	// `macros`: the plain package an ODT's macros are read from, instead of the editor's copy.
+	| { readonly t: "take"; readonly s: number; readonly id: number; readonly macros?: true }
 	| { readonly t: "key"; readonly s: number; readonly id: number }
 	| { readonly t: "drop"; readonly s: number }
 	| { readonly t: "abort"; readonly s: number; readonly id: number }
@@ -399,11 +400,13 @@ export function serveDocxWorker(scope: DocxWorkerScope, services: (options: Docx
 
 				try {
 					taken =
-						rtf.package(id) !== undefined
-							? Promise.resolve(rtf.take(id))
-							: legacy.package(id) === undefined
-								? Promise.resolve(protection.take(id))
-								: legacy.take(id)
+						message.macros === true
+							? Promise.resolve(rtf.macroPackage(id))
+							: rtf.package(id) !== undefined
+								? Promise.resolve(rtf.take(id))
+								: legacy.package(id) === undefined
+									? Promise.resolve(protection.take(id))
+									: legacy.take(id)
 				} catch (error) {
 					taken = Promise.reject(error instanceof Error ? error : new Error(String(error)))
 				}
@@ -1314,6 +1317,15 @@ function openRtf(
 
 							if (reply.t !== "taken" || reply.bytes === undefined)
 								throw new Error(reply.t === "taken" ? (reply.error ?? "") : "The document could not be taken")
+
+							return reply.bytes
+						},
+						macros: answer.macros === true,
+						async macroPackage() {
+							const reply = await call(callId => ({ t: "take", s: id, id: callId, macros: true }))
+
+							if (reply.t !== "taken" || reply.bytes === undefined)
+								throw new Error(reply.t === "taken" ? (reply.error ?? "") : "The document's macros could not be read")
 
 							return reply.bytes
 						},

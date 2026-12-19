@@ -168,6 +168,15 @@ import { officeViewSettings, setOfficeViewSettings, useOfficeViewSettings } from
 import { officeChartText } from "@/features/office/lib/chartText"
 import { createListenerSet } from "@/lib/listenerSet"
 import { E2E_AUTOSAVE_OFF } from "@/features/office/lib/officeAutosave"
+import { useMacroDocument } from "@/features/office/macros/useMacroDocument"
+import {
+	DocxMacroHost,
+	DocxMacroSource,
+	docxMacroButtonPress,
+	docxMacroDrawingPress,
+	macroButtonReference,
+	type DocxMacroProject
+} from "@/features/preview/lib/docxMacroHost"
 import { LoadingState } from "@/components/loadingState"
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu"
 import { MenuShortcut } from "@/components/ui/menuShortcut"
@@ -361,8 +370,11 @@ interface SaveSourceOptions {
 	// Opened with its password: what is handed to the upload must be sealed, as a compound file (an Office document)
 	// or as an OpenDocument package whose streams are all encrypted.
 	sealed: SealedUpload | undefined
-	// The file was stored: what it holds is saved.
-	onSaved: () => void
+	// The file was stored (these bytes): what it holds is saved.
+	onSaved: (bytes: Uint8Array) => void
+	// Autosave is held for a macro run's prompt: an autosave (the editor's idle one, or the overlay's save again) is
+	// refused quietly, a save the user asks for goes through.
+	autosavePaused: () => boolean
 	// The writer refused (an autosave, or an explicit save nothing resolved): autosave holds until a save.
 	onRefused: () => void
 	// Edited blocks went back to how they were last saved so the rest could be stored (told once stored).
@@ -397,9 +409,23 @@ function documentText(editor: PagedEditor): string {
 // the writer refuses on an explicit save are written as last saved and taken back once the file is stored (the
 // user is told then); a refusal nothing resolves keeps the document open and unsaved, with its text to copy. An
 // autosave never searches: a refusal holds autosave, quietly.
-function docxSaveSource({ host, editor, sealed, onSaved, onRefused, onLocked, onSearch, onNotices }: SaveSourceOptions): DocxSaveSource {
+function docxSaveSource({
+	host,
+	editor,
+	sealed,
+	onSaved,
+	autosavePaused,
+	onRefused,
+	onLocked,
+	onSearch,
+	onNotices
+}: SaveSourceOptions): DocxSaveSource {
 	return async (options = {}) => {
 		const auto = options.auto === true
+
+		if (auto && autosavePaused()) {
+			throw new SaveRefusedError("previewDocxSaveRefused", { silent: true })
+		}
 
 		// Set from writeDocx's callback.
 		const search = { started: false }
@@ -425,7 +451,7 @@ function docxSaveSource({ host, editor, sealed, onSaved, onRefused, onLocked, on
 				...written,
 				commit: () => {
 					written.commit()
-					onSaved()
+					onSaved(written.bytes)
 
 					if (written.locked !== undefined) {
 						onLocked(written.locked)
@@ -495,6 +521,14 @@ export interface DocxEditViewProps {
 	backend?: DocxEditingBackend | undefined
 	// New document from template or Save as template in the File menu (docxViewer.tsx), held while edits are unsaved.
 	template?: DocxTemplateControl | undefined
+	// The file's uuid now (a save gives it a new one): a consent to its macros is remembered under it.
+	fileUuid?: string | null | undefined
+	// A save the user asks for through the overlay's save path (a macro run's [Keep changes]), after any in flight:
+	// resolved with whether it stored the file.
+	requestSave?: (() => Promise<boolean>) | undefined
+	// Where the document's macros are when they are not in `bytes` (an ODT's Basic project); Word's VBA in `bytes`
+	// otherwise.
+	macroProject?: DocxMacroProject | undefined
 }
 
 export type DocxProtectedEditViewProps = Omit<DocxEditViewProps, "bytes" | "encryption" | "encryptionIntegrity"> & {
@@ -597,7 +631,10 @@ export function DocxEditView({
 	encryptedFile,
 	checkPassword,
 	backend,
-	template
+	template,
+	fileUuid,
+	requestSave,
+	macroProject
 }: DocxEditViewProps) {
 	const { t } = useTranslation("preview")
 	// The device's choice of markup and view (Settings, Office) as the document opens; the menus change them after.
@@ -795,6 +832,45 @@ export function DocxEditView({
 	const [borderPainter, setBorderPainter] = useState(false)
 	const online = useIsOnline()
 	const onAutosaveRef = useLatestRef(onAutosave)
+	// Macros (VBA in a .docm or .dotm): the banner, View code, consent, the Run list and MACROBUTTON triggers. From a
+	// run's start until its prompt is answered, autosave is held (macroPaused; the ref is read where a timer or a save
+	// fires, before the state reaches the effects).
+	const [macroPaused, setMacroPaused] = useState(false)
+	const macroPausedRef = useRef(false)
+	const requestSaveRef = useLatestRef(requestSave)
+	const altRef = useLatestRef(alt)
+	const [macroSource] = useState(() => new DocxMacroSource(macroProject === undefined ? bytes : macroProject.bytes))
+	const [macroHost] = useState(() => new DocxMacroHost())
+	const macroPresent = macroProject?.present
+	const macros = useMacroDocument({
+		projectHost: macroProject?.host ?? "word",
+		fileName: alt,
+		fileUuid: fileUuid ?? null,
+		read: macroSource.read,
+		adapter: macroHost.adapter
+	})
+
+	useEffect(() => {
+		macroHost.connect({
+			fileName: () => altRef.current,
+			setAutosavePaused: paused => {
+				macroPausedRef.current = paused
+				setMacroPaused(paused)
+			},
+			setChromeInert: inert => {
+				rootRef.current?.querySelector("[data-office-ribbon]")?.toggleAttribute("inert", inert)
+			},
+			save: () => requestSaveRef.current?.() ?? Promise.resolve(false)
+		})
+	}, [macroHost, altRef, requestSaveRef])
+
+	useEffect(() => {
+		macroHost.attach(editor)
+
+		if (editor !== undefined) {
+			macroSource.facts(macroPresent ?? editor.edits.model.package.facts.project)
+		}
+	}, [macroHost, macroSource, editor, macroPresent])
 	// The user gave the password to modify, or chose to edit a document recommended read-only, this session.
 	const [writeUnlocked, setWriteUnlocked] = useState(false)
 	// The user stopped the protection that kept the document view-only, this session.
@@ -1066,14 +1142,22 @@ export function DocxEditView({
 			return
 		}
 
+		// An encrypted ODT has no sealer here: its backend seals in the worker.
+		const sealed = encryption !== undefined ? "office" : encryptionIntegrity !== undefined ? "odf" : undefined
+
 		saveRef.current = docxSaveSource({
 			host: opened.editing,
 			editor,
-			// An encrypted ODT has no sealer here: its backend seals in the worker.
-			sealed: encryption !== undefined ? "office" : encryptionIntegrity !== undefined ? "odf" : undefined,
-			onSaved: () => {
+			sealed,
+			onSaved: saved => {
 				setAutosaveHeld(false)
+
+				// A sealed file's macros stay read from the plain package opened: the editor never changes its project.
+				if (sealed === undefined) {
+					macroSource.saved(saved)
+				}
 			},
+			autosavePaused: () => macroPausedRef.current,
 			onRefused: () => {
 				setAutosaveHeld(true)
 			},
@@ -1113,7 +1197,7 @@ export function DocxEditView({
 		return () => {
 			saveRef.current = null
 		}
-	}, [editor, writable, opened, saveRef, t, encryption, encryptionIntegrity])
+	}, [editor, writable, opened, saveRef, t, encryption, encryptionIntegrity, macroSource])
 
 	// Idle autosave: a pause this long after the last edit saves once (selection moves are not edits), once
 	// the user's setting is known (never on the default before the file was read). A document a save started
@@ -1129,6 +1213,7 @@ export function DocxEditView({
 			!settings.autosave ||
 			E2E_AUTOSAVE_OFF ||
 			autosaveHeld ||
+			macroPaused ||
 			!dirty ||
 			readOnly ||
 			!online ||
@@ -1139,6 +1224,11 @@ export function DocxEditView({
 		}
 
 		const timer = setTimeout(() => {
+			// A macro run started since this render: its pause holds before the effect's cleanup could clear this.
+			if (macroPausedRef.current) {
+				return
+			}
+
 			if (onAutosaveRef.current()) {
 				autosavedRef.current = doc
 			} else {
@@ -1154,6 +1244,7 @@ export function DocxEditView({
 		settings.autosave,
 		settings.autosaveDelayMs,
 		autosaveHeld,
+		macroPaused,
 		dirty,
 		readOnly,
 		online,
@@ -1797,6 +1888,53 @@ export function DocxEditView({
 	// Presses on objects go to their feature while it can change the document (the toolbar's snapshot: it
 	// changes only with what that depends on).
 	const objectPresses = objectInteractions(setPress, feature => featureEditable(toolbarSnapshot, readOnly, feature))
+	// A double click on a MACROBUTTON field runs its macro once macros are enabled for this file (Word's trigger); with
+	// them off it is an ordinary press. Never on a single click, hover or focus. In an OpenDocument text, a click on a
+	// shape or push button bound to a Basic procedure does (LibreOffice's trigger); only those drawings are found
+	// (macroDrawing), and their double click's second press is taken too, so it never edits the label.
+	const fieldPress = objectPresses?.field
+	const macroPresses: DocxEditorInteractions | undefined =
+		editor === undefined || !macros.enabled
+			? objectPresses
+			: {
+					...objectPresses,
+					...(macroProject?.host === "basic"
+						? {
+								macroDrawing: target => {
+									if (target.clicks !== 1) {
+										return true
+									}
+
+									const drawing = docxMacroDrawingPress(editor, target, document.pages[target.page])
+
+									if (drawing === undefined) {
+										macros.notInFile()
+									} else {
+										void macros.trigger(drawing.reference, drawing.shape, drawing.name)
+									}
+
+									return true
+								}
+							}
+						: {}),
+					field: target => {
+						const button = docxMacroButtonPress(editor, target, document.pages[target.page])
+
+						if (button === undefined) {
+							return fieldPress?.(target) ?? false
+						}
+
+						const reference = macroButtonReference(button.name, macros.projectName)
+
+						if (reference === undefined) {
+							macros.notInFile()
+						} else {
+							void macros.trigger(reference, button.shape)
+						}
+
+						return true
+					}
+				}
 	// The Border Painter is on while the caret is in a table the pages show and the document can be changed; a press
 	// outside every table (the caret then leaves them) turns it off.
 	const painterShown = editor !== undefined && !reflow && !readOnly && toolbarSnapshot?.context.table != null
@@ -1822,7 +1960,7 @@ export function DocxEditView({
 					return true
 				}
 			}
-		: objectPresses
+		: macroPresses
 	const tableBorders: DocxTableBorderTools = {
 		pen: tablePen,
 		onPen: setTablePen,
@@ -2172,11 +2310,14 @@ export function DocxEditView({
 				/>
 			)}
 			{autosaveHeld && settings.autosave ? <DocxAutosaveHeldNotice /> : null}
+			{macros.banner}
+			{macros.dialogs}
 			{/* The Navigation pane docks left of the pages, which fit the width left to them. */}
 			<div
 				ref={setPaneRow}
 				className="relative flex min-h-0 flex-1"
 			>
+				{macros.layer({ prompt: "absolute right-4 bottom-4 z-40 max-w-sm" })}
 				{editor === undefined || !navigation.open ? null : (
 					<DocxNavigationPane
 						editor={editor}

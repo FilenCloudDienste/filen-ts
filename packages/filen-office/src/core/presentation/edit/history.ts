@@ -1,10 +1,10 @@
 import type { Dirt, Inverse, Touch } from "./apply"
-import type { DeckOp } from "./ops"
+import type { BatchOp, DeckOp } from "./ops"
 
 // The deck's undo history: one timeline of applied steps (`entries[0..cursor)`) and redoable ones
 // (`entries[cursor..)`), each with its op as applied, its inverse, and what it touched with a fingerprint of every
 // touched thing before and after it. Bounded by bytes and by steps (the oldest step goes first); a typing burst
-// coalesces into one step.
+// coalesces into one step, and so do the steps of one group (one batch of their ops, undone together).
 //
 // Dirtiness is recomputed, never accumulated: the saved state is an anchor in the timeline, and a touched key is
 // dirty when its fingerprint now differs from its fingerprint at the anchor, derived from the steps between the two
@@ -47,6 +47,9 @@ export interface HistoryStep {
 	bytes: number
 	// A typing burst's identity (family, target, burst id): later transactions of the same burst coalesce.
 	readonly burst: string | undefined
+	// A group's identity: later steps of the same group join this one as a batch of every op in order, its inverse the
+	// joined inverses last first. Unlike a burst, the ops need not name the same things.
+	readonly group?: string
 	// An op the step applies before `op` on a redo: what a step it continues made (the notes slide its text is in).
 	readonly lead?: DeckOp
 	// The history's own: the step as the dirty total counts it.
@@ -90,6 +93,78 @@ function touchesWithin(touches: readonly Touch[], within: readonly Touch[]): boo
 }
 
 let nextId = 1
+
+// A group's inverse as it grows: each joined step's inverse appended, read as the last one first. The flat list is
+// built once per read after a join, not per join.
+class GroupInverse implements Inverse {
+	bytes: number
+	private chunks: (readonly DeckOp[])[]
+	private flat: readonly DeckOp[] | undefined
+
+	constructor(first: Inverse) {
+		this.chunks = [first.ops]
+		this.flat = first.ops
+		this.bytes = first.bytes
+	}
+
+	get ops(): readonly DeckOp[] {
+		if (this.flat !== undefined) return this.flat
+
+		const ops: DeckOp[] = []
+
+		for (let index = this.chunks.length - 1; index >= 0; index--) for (const op of this.chunks[index] as readonly DeckOp[]) ops.push(op)
+
+		this.chunks = [ops]
+		this.flat = ops
+
+		return ops
+	}
+
+	add(inverse: Inverse): void {
+		this.bytes += inverse.bytes
+
+		if (inverse.ops.length === 0) return
+
+		this.chunks.push(inverse.ops)
+		this.flat = undefined
+	}
+}
+
+// The containers a joined step owns, extended in place by the next join of its group.
+interface GroupParts {
+	readonly op: BatchOp
+	readonly ops: DeckOp[]
+	readonly inverse: GroupInverse
+	readonly touches: Touch[]
+	readonly named: Set<TouchKey>
+	readonly before: Map<TouchKey, Fingerprint>
+	readonly after: Map<TouchKey, Fingerprint>
+}
+
+function appendOps(ops: DeckOp[], op: DeckOp | undefined): void {
+	if (op === undefined) return
+
+	if (op.family === "batch") for (const each of op.ops) ops.push(each)
+	else ops.push(op)
+}
+
+// The containers of a step first joined: copies, as its caller may still hold its own.
+function ownParts(top: HistoryStep): GroupParts {
+	const ops: DeckOp[] = []
+
+	appendOps(ops, top.lead)
+	appendOps(ops, top.op)
+
+	return {
+		op: { family: "batch", kind: "batch", ops },
+		ops,
+		inverse: new GroupInverse(top.inverse),
+		touches: [...top.touches],
+		named: new Set(top.touches.map(touchKey)),
+		before: new Map(top.before),
+		after: new Map(top.after)
+	}
+}
 
 // An anchor as it was before the last push changed it: its scalars, and the keys the push added to its baseline and
 // lost keys (a push only adds to them), so taking the push back costs what it changed, not the baseline's size.
@@ -157,6 +232,8 @@ export class DeckHistory {
 	// The push in progress and the last push, while nothing but saves came after it.
 	private recording: PushRecord | undefined
 	private lastPush: PushRecord | undefined
+	// The joined step on top and the containers it owns, while it is the last thing done.
+	private joined: { readonly step: HistoryStep; readonly parts: GroupParts } | undefined = undefined
 	// Steps let go of for good by the change in progress, handed to onRelease once it is done.
 	private releasing: HistoryStep[] = []
 	// Told the steps a change let go of for good (trimmed, a redo branch discarded, cleared), once the change is done:
@@ -249,6 +326,9 @@ export class DeckHistory {
 		}
 
 		const continued = options.continues === true ? this.lastPush?.step : undefined
+		const joined = this.joined
+
+		this.joined = undefined
 
 		this.letGo(this.lastPush)
 		this.lastPush = undefined
@@ -259,6 +339,7 @@ export class DeckHistory {
 			continued !== undefined &&
 			continued === this.entries[this.cursor - 1] &&
 			continued.lead === undefined &&
+			continued.group === step.group &&
 			this.saved.pos !== this.cursor &&
 			!this.pendingAt(this.cursor)
 		) {
@@ -269,11 +350,21 @@ export class DeckHistory {
 
 		const top = this.entries[this.cursor - 1]
 
+		if (top !== undefined && this.joinsGroup(top, step)) {
+			// A joined step is not retracted: the group's earlier state is gone.
+			this.recording = undefined
+			this.joined = joined
+
+			return this.released(this.join(top, step), record)
+		}
+
 		// The coalesced step keeps the top's inverse: a step changing what that inverse does not restore (an autofit
-		// shape's box first resized mid-burst) starts a step of its own.
+		// shape's box first resized mid-burst) starts a step of its own. A grouped step is never a burst's: its op is a
+		// batch the burst's last op would replace.
 		if (
 			step.burst !== undefined &&
 			top?.burst === step.burst &&
+			top.group === step.group &&
 			this.saved.pos !== this.cursor &&
 			!this.pendingAt(this.cursor) &&
 			touchesWithin(step.touches, top.touches)
@@ -353,6 +444,7 @@ export class DeckHistory {
 	// started on it meanwhile keeps the step's after-state in its baseline (that state is the file's, so the deck is
 	// dirty against it).
 	retract(): void {
+		this.joined = undefined
 		const record = this.lastPush
 		const step = record?.step
 
@@ -432,6 +524,7 @@ export class DeckHistory {
 	}
 
 	undone(): void {
+		this.joined = undefined
 		this.letGo(this.lastPush)
 		this.lastPush = undefined
 		this.flushReleased()
@@ -450,6 +543,7 @@ export class DeckHistory {
 	}
 
 	redone(): void {
+		this.joined = undefined
 		this.letGo(this.lastPush)
 		this.lastPush = undefined
 		this.flushReleased()
@@ -469,6 +563,7 @@ export class DeckHistory {
 
 	// A redone step's inverse, made again as it applied (its bytes read from the base source as it is now).
 	replaceInverse(step: HistoryStep, inverse: Inverse): void {
+		this.joined = undefined
 		this.letGo(this.lastPush)
 		this.lastPush = undefined
 
@@ -479,6 +574,12 @@ export class DeckHistory {
 		step.bytes = bytes
 		this.trim()
 		this.flushReleased()
+	}
+
+	// Keys read from the model again: it changed back outside any step (an op taken back before its step was pushed)
+	// while they were read.
+	reread(keys: Iterable<TouchKey>): void {
+		this.refreshKeys(keys)
 	}
 
 	// A save of the current state starts: the point to commit when it lands.
@@ -521,6 +622,7 @@ export class DeckHistory {
 
 	// Everything forgotten (a deck reopened from scratch): the current state is saved.
 	clear(): void {
+		this.joined = undefined
 		this.letGo(this.lastPush)
 		this.lastPush = undefined
 		this.releasing.push(...this.entries)
@@ -586,6 +688,135 @@ export class DeckHistory {
 		return false
 	}
 
+	// Whether `step` joins `top` as the same group: never across the saved state or a save in flight on top, so a saved
+	// state stays a position of the timeline. An anchor on the redo branch counts as on top: the push discards that
+	// branch first, moving the anchor to the cursor, so the answer holds before the push as after the discard.
+	private joinsGroup(top: HistoryStep, step: Pick<HistoryStep, "group">): boolean {
+		if (step.group === undefined || top.group !== step.group || this.saved.pos >= this.cursor) return false
+
+		for (const anchor of this.pending.values()) if (anchor.pos >= this.cursor) return false
+
+		return true
+	}
+
+	// Whether a step of `group` holding `bytes` keeps its group's step within the byte budget, joined to the step on top
+	// when it would be. A group over budget would be trimmed away whole, leaving nothing to undo it with: the caller
+	// takes the step back instead.
+	groupFits(step: Pick<HistoryStep, "group" | "bytes">): boolean {
+		if (step.group === undefined) return true
+
+		const top = this.entries[this.cursor - 1]
+		const joined = top !== undefined && this.joinsGroup(top, step) ? top.bytes + step.bytes : step.bytes
+
+		return joined <= this.limits.maxBytes
+	}
+
+	// Whether a step of `group` pushed now joins the step on top (as push decides) rather than starting a step of its own.
+	joinsTop(step: Pick<HistoryStep, "group">): boolean {
+		const top = this.entries[this.cursor - 1]
+
+		return top !== undefined && this.joinsGroup(top, step)
+	}
+
+	// `step` joined to the group's step on top: one batch of the top's ops (its lead first) then the step's, undone by
+	// the step's inverse then the top's. Bytes add up (the fingerprints of keys both name count twice, an overestimate).
+	// The joined step owns its containers and is never retracted, so a later join extends them in place and counts only
+	// the keys the new step adds: a group of n steps costs what its steps hold, not O(n²).
+	private join(top: HistoryStep, step: Omit<HistoryStep, "id">): HistoryStep {
+		const held = this.joined
+		const owned = held !== undefined && held.step === top && top.inverse === held.parts.inverse ? held.parts : undefined
+		const counted = top.counted
+		// A step first joined is counted anew once merged (O(its keys), once per group); a joined one only for its new keys.
+		const incremental = owned !== undefined && counted?.live === true && this.saved.pos <= this.cursor
+
+		if (!incremental) this.leave(top)
+
+		const parts = owned ?? ownParts(top)
+		const start = parts.ops.length
+
+		appendOps(parts.ops, step.lead)
+		appendOps(parts.ops, step.op)
+		parts.inverse.add(step.inverse)
+
+		for (const touch of step.touches) {
+			const key = touchKey(touch)
+
+			if (parts.named.has(key)) continue
+
+			parts.named.add(key)
+			parts.touches.push(touch)
+		}
+
+		const added: TouchKey[] = []
+
+		for (const [key, value] of step.before) {
+			if (parts.before.has(key)) continue
+
+			parts.before.set(key, value)
+			added.push(key)
+		}
+
+		for (const [key, value] of step.after) parts.after.set(key, value)
+
+		const merged: HistoryStep = {
+			id: nextId++,
+			op: parts.op,
+			inverse: parts.inverse,
+			touches: parts.touches,
+			before: parts.before,
+			after: parts.after,
+			bytes: top.bytes + step.bytes,
+			burst: undefined,
+			counted: incremental ? counted : undefined,
+			...(top.group === undefined ? {} : { group: top.group })
+		}
+
+		this.entries[this.cursor - 1] = merged
+		this.bytes += step.bytes
+		this.revision++
+
+		if (incremental) {
+			let grown = step.inverse.bytes
+
+			for (let index = start; index < parts.ops.length; index++) grown += 8 + opBytesOf(parts.ops[index] as DeckOp)
+
+			this.grow(counted, grown, added, parts.before)
+		} else {
+			this.enter(merged)
+		}
+
+		// Only the step's keys can have changed (the model is the step's after-state now): no other key is read again.
+		this.refreshKeys(step.before.keys(), step.after)
+		this.trim(step.after)
+		this.joined = this.entries[this.cursor - 1] === merged ? { step: merged, parts } : undefined
+
+		return merged
+	}
+
+	// A counted step in the saved anchor's range (behind it) that grew by `bytes` and the keys `added`, counted for
+	// those alone.
+	private grow(counted: StepCount, bytes: number, added: readonly TouchKey[], before: ReadonlyMap<TouchKey, Fingerprint>): void {
+		counted.bytes += bytes
+
+		if (counted.dirty > 0) this.dirtyTotal += bytes
+
+		for (const key of added) {
+			const count = this.inRange.get(key) ?? 0
+
+			this.inRange.set(key, count + 1)
+
+			if (count === 0) {
+				const value = before.get(key)
+
+				if (value !== undefined) this.savedValue.set(key, value)
+			}
+
+			this.indexed(key).add(counted)
+
+			if (this.dirtyKeys.has(key) && counted.dirty++ === 0) this.dirtyTotal += counted.bytes
+		}
+	}
+
 	// `lead`: the top step's op, run first on a redo (a continued step); else the top's own lead is kept.
 	private coalesce(top: HistoryStep, step: Omit<HistoryStep, "id">, lead?: DeckOp): HistoryStep {
 		const touches = [...top.touches]
@@ -617,7 +848,8 @@ export class DeckHistory {
 			// A continued step takes the burst of the text it continues with, so that burst's later typing joins it.
 			burst: lead === undefined ? top.burst : step.burst,
 			counted: undefined,
-			...(kept === undefined ? {} : { lead: kept })
+			...(kept === undefined ? {} : { lead: kept }),
+			...(top.group === undefined ? {} : { group: top.group })
 		}
 
 		this.leave(top)

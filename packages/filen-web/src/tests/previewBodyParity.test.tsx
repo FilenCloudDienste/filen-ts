@@ -103,6 +103,7 @@ describe("PreviewBody and ReadOnlyPreviewBody", () => {
 					imageRef: { current: null },
 					imagePageRef: { current: null },
 					onSave: () => false,
+					requestSave: () => Promise.resolve(false),
 					onAutosave: () => false,
 					onOpenFile: vi.fn(),
 					canSaveCopy: false

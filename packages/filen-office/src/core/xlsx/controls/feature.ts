@@ -110,8 +110,8 @@ export interface SheetFormControl {
 	// A list box selecting more than one item: no cell is linked, it is not operated here.
 	readonly multi: boolean
 	readonly flat: boolean
-	// A button or shape that runs a macro when pressed.
-	readonly macro: boolean
+	// The macro a button or shape runs when pressed, as written; null for none.
+	readonly macro: string | null
 	// Option buttons with the same group are one group (the group box holding them, or the sheet's: -1).
 	readonly group: number
 }

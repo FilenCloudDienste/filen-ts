@@ -302,7 +302,9 @@ describe("presentation worker pool", () => {
 		for (const message of late) deliver(message)
 
 		expect(closed).toBe(4)
-		expect(closeBitmapsOf({ t: "event", s, event: { type: "notice", notice: { kind: "macros" } } })).toBe(0)
+		const notice = { kind: "linkedFile", target: "C:\\data.xlsx" } as const
+
+		expect(closeBitmapsOf({ t: "event", s, event: { type: "notice", notice } })).toBe(0)
 		pool.dispose()
 	})
 })

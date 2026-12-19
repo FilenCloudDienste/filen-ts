@@ -2032,8 +2032,9 @@ function fingerprintBytes(map: ReadonlyMap<TouchKey, Fingerprint>): number {
 	return bytes
 }
 
-// `open`: the body open in the text editor view, answered as a seed when the step touched it.
-async function command(context: CallContext, asked: DeckOp, options: EditOptions, open?: ShapeRef): Promise<CommandResult> {
+// `open`: the body open in the text editor view, answered as a seed when the step touched it. `group`: the history
+// group the step joins (DeckHistory).
+async function command(context: CallContext, asked: DeckOp, options: EditOptions, open?: ShapeRef, group?: string): Promise<CommandResult> {
 	const session = context.session
 	const state = stateOf(session)
 	return serial(session, async () => {
@@ -2052,13 +2053,20 @@ async function command(context: CallContext, asked: DeckOp, options: EditOptions
 		const base = session.package
 		// A body PowerPoint autofits takes the fit of its new text in the same step.
 		const fitted = await autofitOp(session, op, context.slicing)
-		const first = await applyStep(session, state, fitted, context.slicing, options)
+		const first = await applyStep(session, state, fitted, context.slicing, options, group)
 		// A save's commit moved the session onto the file it made while the op was read against the old one (its reads
 		// wait for the commit, then miss parts the save rewrote; what it read is the old package's): refused, nothing
-		// changed, so the op once more against the file as it is now.
-		const result = !first.ok && session.package !== base ? await applyStep(session, state, fitted, context.slicing, options) : first
+		// changed, so the op once more against the file as it is now. Never once a refused op left a step (the history
+		// moved): it is applied already.
+		const result =
+			!first.ok && session.package !== base && state.history.revision === revision
+				? await applyStep(session, state, fitted, context.slicing, options, group)
+				: first
 
-		if (!result.ok || open === undefined || state.history.revision === revision) return result
+		// A grouped command's refusal names the history's revision as it left it (CommandResult).
+		if (!result.ok) return group === undefined ? result : { ...result, revision: state.history.revision }
+
+		if (open === undefined || state.history.revision === revision) return result
 
 		const seed = await seedFor(context, open, state.history.peekUndo()?.touches ?? [])
 
@@ -2134,13 +2142,14 @@ function continuesNotes(deck: Deck, history: DeckHistory, op: DeckOp): boolean {
 	return deck.nodes.get(top.op.slide)?.notes === op.target.slide
 }
 
-// One op prepared, applied and pushed as a step (inside the deck's turn).
+// One op prepared, applied and pushed as a step (inside the deck's turn), joining `group` when given.
 async function applyStep(
 	session: EngineSession,
 	state: EditState,
 	op: DeckOp,
 	slicing: CallContext["slicing"] | undefined,
-	options: EditOptions
+	options: EditOptions,
+	group?: string
 ): Promise<CommandResult> {
 	try {
 		await prepare(session, state, op, slicing, options)
@@ -2191,23 +2200,75 @@ async function applyStep(
 	for (const key of full.keys()) after.set(key, state.fingerprint(key))
 
 	const inverse = inverseWithBytes(result.inverse)
+	const bytes = inverse.bytes + opBytesOf(result.op) + fingerprintBytes(full) + fingerprintBytes(after) + touches.length * TOUCH_BYTES
 
-	state.history.push(
-		{
-			op: result.op,
-			inverse,
-			touches,
-			before: full,
-			after,
-			bytes: inverse.bytes + opBytesOf(result.op) + fingerprintBytes(full) + fingerprintBytes(after) + touches.length * TOUCH_BYTES,
-			burst: burstOf(result.op)
-		},
-		{ continues: continuesNotes(deck, state.history, result.op), provisional }
-	)
+	const alone = { op: result.op, inverse, touches, before: full, after, bytes, burst: burstOf(result.op) }
+	const step = group === undefined ? alone : { ...alone, group }
+
+	// A group's step past the history budget would be trimmed away whole, so nothing could undo the group: the op is
+	// taken back (its inverse prepared first, as an undo's) and refused "tooLarge", the history and the deck as they
+	// were. Should taking it back fail, the op stays as a step of its own outside the group (the budget may trim the
+	// group's step under it), refused "failed": the history matches the deck either way.
+	if (!state.history.groupFits(step)) {
+		const base = session.package
+
+		if (await takenBack(session, state, result.inverse.ops, slicing, options)) {
+			// A save's commit while the inverse was prepared read the op's keys with the op applied, and told the page
+			// a dirty state read so: both follow the deck as it is again (no slide changed).
+			if (session.package !== base) {
+				state.history.reread(full.keys())
+				session.emit({
+					type: "changed",
+					revision: state.history.revision,
+					dirty: state.history.dirty,
+					dirtyBytes: state.history.dirtyBytes,
+					slides: []
+				})
+			}
+
+			state.history.onRelease?.([{ ...step, id: 0 }])
+
+			return { ok: false, refusal: "tooLarge" }
+		}
+
+		state.history.push(alone, { provisional })
+		changed(session, state, touches, list)
+		reportJumps(session, result.op, result.inverse)
+
+		return { ok: false, refusal: "failed" }
+	}
+
+	const joins = group !== undefined && state.history.joinsTop({ group })
+
+	state.history.push(step, { continues: continuesNotes(deck, state.history, result.op), provisional })
 	changed(session, state, touches, list)
 	reportJumps(session, result.op, result.inverse)
 
-	return { ok: true, revision: state.history.revision, dirty: state.history.dirty }
+	return {
+		ok: true,
+		revision: state.history.revision,
+		dirty: state.history.dirty,
+		...(group === undefined ? {} : { group: joins ? "joined" : "started" })
+	}
+}
+
+// An applied op's inverse prepared and applied before its step is pushed: whether the deck is as it was before it.
+async function takenBack(
+	session: EngineSession,
+	state: EditState,
+	inverse: readonly DeckOp[],
+	slicing: CallContext["slicing"] | undefined,
+	options: EditOptions
+): Promise<boolean> {
+	try {
+		for (const op of inverse) await prepare(session, state, op, slicing, options)
+	} catch (error) {
+		if (error instanceof PresentationError) return false
+
+		throw error
+	}
+
+	return !isRefused(applyAll(session.deck, inverse, contextFor(session, state)))
 }
 
 async function step(
@@ -2497,7 +2558,7 @@ export function withClipReading<T>(
 
 export function createEditCapability(options: EditOptions = {}): EditCapability {
 	return {
-		command: (context, op, open) => command(context, op, options, open),
+		command: (context, op, open, group) => command(context, op, options, open, group),
 		undo: (context, open) => step(context, "undo", open, options),
 		redo: (context, open) => step(context, "redo", open, options),
 		retract: (context, revision) => retract(context, revision, options)

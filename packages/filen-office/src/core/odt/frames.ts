@@ -6,9 +6,12 @@ import { presetOfOdfType } from "../odf/presetShapes"
 import { color } from "./props"
 import { decompose, transformMatrix } from "../odf/transform"
 import { MAX_IMAGE_BYTES, sniffImage } from "../docx/objects/images"
-import { emu, esc } from "./wml"
+import { emu, esc, escText } from "./wml"
+import { basicTriggerTarget } from "../macros/basic/odf"
+import { canonicalEventName } from "../odf/tree"
 import { fillOf as odfFill } from "../odp/read/fills"
 import { fillXml } from "../presentation/render/markup"
+import { NodeKind, type XmlDocument } from "../xml/index"
 
 // Frames and shapes (Part 3 §10) as DrawingML in w:drawing: images as pictures, text boxes and shapes as
 // WordprocessingML shapes (wps:wsp) with their text in w:txbxContent, custom geometry evaluated to custGeom.
@@ -18,6 +21,14 @@ import { fillXml } from "../presentation/render/markup"
 // With optimal wrapping (style:wrap="dynamic"), LibreOffice flows text beside a frame only into a gap at least
 // this wide (2 cm; measured over UNO: 1.99 cm stays empty, 2.01 cm takes text). Parallel wrapping fills any gap.
 export const MIN_WRAP_WIDTH = (2 / 2.54) * 72
+
+const DRAWINGML_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+const RELATIONSHIPS_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+// The a:ext a form control's binding carries (the ODF form namespace): its drawing stands for a draw:control.
+export const CONTROL_BINDING = "urn:oasis:names:tc:opendocument:xmlns:form:1.0"
+// The a:ext a binding an enclosing draw:g gave a member carries (the ODF drawing namespace): the group's, not the
+// member's own.
+export const GROUP_BINDING = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
 
 export interface MediaReference {
 	// Path inside the ODF package, and the part it is linked as.
@@ -41,6 +52,31 @@ interface Placement {
 	readonly flipV: boolean
 	// How far the drawn outline reaches past the extent (half a stroke), for wrapping.
 	readonly reach?: number
+	// A click binding to a Basic procedure of this document (a shape's dom:click, a push button's form:performaction),
+	// its target as written: carried as the drawing's a:hlinkClick action for the view to offer as a trigger, never run
+	// here.
+	readonly macro?: string
+	// Drawn for a form control (draw:control): its binding marked as the control's, for the writer to refuse a change
+	// (no drawing writes a control back).
+	readonly control?: boolean
+	// The binding is an enclosing group's (GROUP_BINDING), the member having none of its own.
+	readonly grouped?: boolean
+}
+
+// A click binding as the a:hlinkClick a drawing's wp:docPr or a group member's cNvPr holds.
+function bindingLink(placement: Placement): string {
+	if (placement.macro === undefined) return ""
+
+	const marker = placement.control === true ? CONTROL_BINDING : placement.grouped === true ? GROUP_BINDING : undefined
+
+	return `<a:hlinkClick xmlns:a="${DRAWINGML_NS}" xmlns:r="${RELATIONSHIPS_NS}" r:id="" action="${esc(placement.macro)}">${marker === undefined ? "" : `<a:extLst><a:ext uri="${marker}"/></a:extLst>`}</a:hlinkClick>`
+}
+
+// A form push button (form:button) a draw:control draws: its label, and its action's binding to a Basic procedure of
+// this document ("" for none).
+interface FormButton {
+	readonly label: string
+	readonly macro: string
 }
 
 // The pictures a translation carries: each one's media part extension and content type.
@@ -188,8 +224,12 @@ export class Frames {
 	readonly formulas = new Map<string, string>()
 	readonly media: MediaReference[] = []
 	private readonly mediaParts = new Map<string, string>()
+	// While a group is translated as its members (not as-char): the binding of the nearest enclosing one that has one.
+	private groupBinding: string | undefined
 	// While an as-char group is translated: its members' placements and graphics, for one group drawing.
 	private members: { readonly placement: Placement; readonly graphic: string }[] | undefined
+	// The push buttons of the document being translated, by id (formButton).
+	private buttons: { readonly document: XmlDocument; readonly buttons: ReadonlyMap<string, FormButton> } | undefined
 
 	constructor(translator: Translator) {
 		this.translator = translator
@@ -204,6 +244,8 @@ export class Frames {
 			switch (name) {
 				case "draw:frame":
 					return this.frame(node, context)
+				case "draw:control":
+					return this.control(node, context)
 				case "draw:g":
 				case "draw:a": {
 					if (name === "draw:g" && this.members === undefined) {
@@ -213,6 +255,14 @@ export class Frames {
 					}
 
 					let out = ""
+					const outer = this.groupBinding
+
+					// A member's click without a binding of its own is its group's.
+					if (name === "draw:g") {
+						const own = this.binding(node, "dom:click")
+
+						if (own !== "") this.groupBinding = own
+					}
 
 					translator.enter()
 
@@ -225,6 +275,7 @@ export class Frames {
 					}
 
 					translator.leave()
+					this.groupBinding = outer
 
 					return out
 				}
@@ -298,6 +349,12 @@ export class Frames {
 				description = description === "" ? translator.document.textContent(child) : description
 		}
 
+		const control = translator.name(node) === "draw:control"
+		// A control's binding is its form's (a push button's action), never a click on its frame.
+		const own = control ? "" : this.binding(node, "dom:click")
+		const grouped = !control && own === "" && this.groupBinding !== undefined
+		const macro = grouped ? (this.groupBinding ?? "") : own
+
 		return {
 			anchorType,
 			x,
@@ -310,8 +367,93 @@ export class Frames {
 			description,
 			zIndex: Number(attributes.get("draw:z-index") ?? "0") || 0,
 			rotation,
-			flipV
+			flipV,
+			...(macro === "" ? {} : { macro }),
+			...(control ? { control } : {}),
+			...(grouped ? { grouped } : {})
 		}
+	}
+
+	// The target of `node`'s binding for `event` (an office:event-listeners script:event-listener, its event name's
+	// prefix resolved) when it names a Basic procedure of this document; "" for none.
+	private binding(node: number, event: "dom:click" | "form:performaction"): string {
+		const translator = this.translator
+		const document = translator.document
+
+		for (let list = document.firstChildElement(node); list >= 0; list = document.nextSiblingElement(list)) {
+			if (translator.name(list) !== "office:event-listeners") continue
+
+			for (let listener = document.firstChildElement(list); listener >= 0; listener = document.nextSiblingElement(listener)) {
+				if (translator.name(listener) !== "script:event-listener") continue
+
+				const attributes = translator.attributes(listener)
+
+				if (canonicalEventName(translator.namespaces, listener, attributes.get("script:event-name") ?? "") !== event) continue
+
+				const target = attributes.get("xlink:href") ?? attributes.get("script:macro-name") ?? ""
+
+				return basicTriggerTarget(target) === undefined ? "" : target
+			}
+		}
+
+		return ""
+	}
+
+	// The push button a draw:control draws (by its draw:control id: the button's xml:id or form:id), read from the
+	// document's forms once a control asks.
+	private formButton(id: string): FormButton | undefined {
+		const translator = this.translator
+		const document = translator.document
+
+		if (this.buttons === undefined || this.buttons.document !== document) {
+			const buttons = new Map<string, FormButton>()
+
+			for (let node = 1; node < document.count; node++) {
+				if (document.kinds[node] !== NodeKind.Element || document.localName(node) !== "button") continue
+				if (translator.name(node) !== "form:button") continue
+
+				const attributes = translator.attributes(node)
+				const button = { label: attributes.get("form:label") ?? "", macro: this.binding(node, "form:performaction") }
+
+				for (const key of [attributes.get("xml:id"), attributes.get("form:id")])
+					if (key !== undefined && !buttons.has(key)) buttons.set(key, button)
+			}
+
+			this.buttons = { document, buttons }
+		}
+
+		return id === "" ? undefined : this.buttons.buttons.get(id)
+	}
+
+	// Whether a draw:control is drawn: a push button bound to a Basic procedure of this document.
+	drawsControl(node: number): boolean {
+		return (this.formButton(this.translator.attributes(node).get("draw:control") ?? "")?.macro ?? "") !== ""
+	}
+
+	// A push button bound to a Basic procedure (drawsControl) as a button face showing its label, carrying the binding.
+	private control(node: number, context: "paragraph" | "page"): string {
+		const translator = this.translator
+		const attributes = translator.attributes(node)
+		const button = this.formButton(attributes.get("draw:control") ?? "")
+
+		if (button === undefined || button.macro === "") return ""
+
+		translator.lossy("shapeApproximated")
+
+		const placement = { ...this.placement(node, attributes, context), macro: button.macro, control: true }
+
+		return this.drawing(
+			placement,
+			this.shapeGraphic(
+				placement,
+				'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>',
+				-1,
+				false,
+				"placeholder",
+				undefined,
+				button.label
+			)
+		)
 	}
 
 	// An as-char group (Part 3 §10.3.15 draw:g) as one character: an inline WordprocessingML group (wpg:wgp) of its
@@ -346,7 +488,9 @@ export class Frames {
 		const y = emu(top)
 		const cx = Math.max(0, emu(right - left))
 		const cy = Math.max(0, emu(bottom - top))
-		const children = members.map(member => groupMember(member.graphic, emu(member.placement.x), emu(member.placement.y))).join("")
+		const children = members
+			.map(member => groupMember(member.graphic, emu(member.placement.x), emu(member.placement.y), bindingLink(member.placement)))
+			.join("")
 		const attributes = translator.attributes(node)
 		const placement = {
 			...this.placement(node, attributes, "paragraph"),
@@ -374,7 +518,9 @@ export class Frames {
 		const id = translator.id()
 		const cx = emu(placement.width)
 		const cy = emu(placement.height)
-		const docPr = `<wp:docPr id="${id}" name="${esc(placement.name || `Frame ${id}`)}"${placement.description === "" ? "" : ` descr="${esc(placement.description)}"`}/>`
+		const docPrAttributes = `id="${id}" name="${esc(placement.name || `Frame ${id}`)}"${placement.description === "" ? "" : ` descr="${esc(placement.description)}"`}`
+		const link = bindingLink(placement)
+		const docPr = link === "" ? `<wp:docPr ${docPrAttributes}/>` : `<wp:docPr ${docPrAttributes}>${link}</wp:docPr>`
 		const properties = placement.graphic.attributes
 		const margin = (side: string): number =>
 			Math.max(0, emu((parseLength(properties.get(`fo:margin-${side}`)) ?? 0) + (placement.reach ?? 0)))
@@ -636,7 +782,8 @@ export class Frames {
 		textNode: number,
 		frame: boolean,
 		look: "placeholder" | "text" | "own" = "own",
-		flips?: { readonly h: boolean; readonly v: boolean }
+		flips?: { readonly h: boolean; readonly v: boolean },
+		label?: string
 	): string {
 		const translator = this.translator
 		const properties = placement.graphic.attributes
@@ -658,8 +805,13 @@ export class Frames {
 						? this.frameLine(placement.graphic)
 						: this.line(placement.graphic)
 		const padding = (side: string): number => emu(parseLength(properties.get(`fo:padding-${side}`)) ?? 0)
-		let text = ""
-		const body = `<wps:bodyPr rot="0" vert="horz" wrap="square" lIns="${padding("left")}" tIns="${padding("top")}" rIns="${padding("right")}" bIns="${padding("bottom")}" anchor="${this.textAnchor(properties)}" anchorCtr="0">${placement.autoHeight && frame ? "<a:spAutoFit/>" : "<a:noAutofit/>"}</wps:bodyPr>`
+		// A button's label, centred.
+		let text =
+			label === undefined
+				? ""
+				: `<wps:txbx><w:txbxContent><w:p><w:pPr><w:jc w:val="center"/></w:pPr>${label === "" ? "" : `<w:r><w:t xml:space="preserve">${escText(label)}</w:t></w:r>`}</w:p></w:txbxContent></wps:txbx>`
+		const anchor = label === undefined ? this.textAnchor(properties) : "ctr"
+		const body = `<wps:bodyPr rot="0" vert="horz" wrap="square" lIns="${padding("left")}" tIns="${padding("top")}" rIns="${padding("right")}" bIns="${padding("bottom")}" anchor="${anchor}" anchorCtr="0">${placement.autoHeight && frame ? "<a:spAutoFit/>" : "<a:noAutofit/>"}</wps:bodyPr>`
 
 		if (textNode >= 0) {
 			const inner = Math.max(
@@ -1119,11 +1271,18 @@ function drawnBounds(
 
 const WPG = "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"
 
-// A member's graphic (a:graphic around one pic:pic or wps:wsp at offset 0) as a child of a group at (x, y) EMU.
-function groupMember(graphic: string, x: number, y: number): string {
-	const inner = graphic.replace(/^<a:graphic><a:graphicData uri="[^"]*">/u, "").replace(/<\/a:graphicData><\/a:graphic>$/u, "")
+// A member's own cNvPr (wps:cNvPr, pic:cNvPr) as its graphic writes it: self-closing, its attribute values quoted.
+const MEMBER_NAME = /<(?:wps|pic):cNvPr(?: [a-z]+="[^"]*")*\/>/u
 
-	return inner.replace('<a:off x="0" y="0"/>', `<a:off x="${x}" y="${y}"/>`)
+// A member's graphic (a:graphic around one pic:pic or wps:wsp at offset 0) as a child of a group at (x, y) EMU, its
+// cNvPr (the first: its own) holding `link` (bindingLink).
+function groupMember(graphic: string, x: number, y: number, link: string): string {
+	const inner = graphic.replace(/^<a:graphic><a:graphicData uri="[^"]*">/u, "").replace(/<\/a:graphicData><\/a:graphic>$/u, "")
+	const placed = inner.replace('<a:off x="0" y="0"/>', `<a:off x="${x}" y="${y}"/>`)
+
+	return link === ""
+		? placed
+		: placed.replace(MEMBER_NAME, (tag: string) => `${tag.slice(0, -2)}>${link}</${tag.slice(1, tag.indexOf(" "))}>`)
 }
 
 function viewBoxOf(value: string | undefined, placement: Placement): { left: number; top: number; width: number; height: number } {

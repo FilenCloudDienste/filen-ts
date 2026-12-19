@@ -51,6 +51,7 @@ import {
 	usePreviewDownloadOfflineBlocked
 } from "@/features/preview/lib/accessMode"
 import { DeckNotes } from "@/features/presentation/components/deckChrome"
+import { useDeckMacroViewer } from "@/features/presentation/hooks/useDeckMacros"
 import { actionLabel, DEFAULT_SLIDE_SIZE, isTextField, onPageKey } from "@/features/presentation/components/deckChrome.logic"
 import { presentationEditorKey } from "@/features/presentation/lib/keymap/editor"
 import type { PresentationZoomChange } from "@/features/presentation/lib/zoom"
@@ -572,6 +573,9 @@ function DeckSurface({
 	// Download as converts the session: offered where the file may be downloaded, a public link's page too (which
 	// downloads the file itself through its own button, not the host's Download).
 	const downloadsAs = usePreviewDownloadable() && item !== undefined && deck.session !== undefined
+	// The deck's macros: the banner and View code (a read-only view never runs them).
+	const anon = usePreviewAccessMode() === "anon"
+	const macros = useDeckMacroViewer({ deck, item, fileName: alt, anon })
 	const [current, setCurrent] = useState(0)
 	const [railOpen, setRailOpen] = useState(true)
 	// Hidden on first use at phone widths. The ribbon's notes button and the pane's chevron change this one flag.
@@ -793,7 +797,12 @@ function DeckSurface({
 				copyExtension={deck.info?.pptxCopyExtension}
 				saveCopy={saveCopy}
 			/>
-			<DeckNotes deck={deck} />
+			{macros.banner}
+			<DeckNotes
+				deck={deck}
+				macroBanner={macros.present}
+			/>
+			{macros.dialogs}
 			<div className={phone ? "flex min-h-0 flex-1 flex-col-reverse" : "flex min-h-0 flex-1"}>
 				{railOpen && count > 0 ? (
 					<PresentationSlideRail

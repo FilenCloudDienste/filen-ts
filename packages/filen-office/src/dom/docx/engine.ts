@@ -62,6 +62,7 @@ import {
 } from "../../core/text/index"
 import { XmlError, type XmlDocument } from "../../core/xml/index"
 import { odfEncryptionReadable } from "../../core/odf/encryption"
+import { hasMacros } from "../../core/macros/types"
 import type { OdtDocxOpenResult, OdtTranslateOptions } from "../../core/odt/index"
 import { collectAnnotations, collectPdfMarkup } from "./annotate"
 import type { DocxPdfLive } from "./pdfSnapshot"
@@ -158,7 +159,7 @@ async function openOdt(
 	slicing: Slicing,
 	services: DocxEngineServices
 ): Promise<
-	| { readonly ok: true; readonly package: DocxPackage; readonly gate: readonly DocxGateReason[] }
+	| { readonly ok: true; readonly package: DocxPackage; readonly gate: readonly DocxGateReason[]; readonly macros: boolean }
 	| {
 			readonly ok: false
 			readonly reason: DocxOpenFailure | "malformed" | "failed"
@@ -170,7 +171,7 @@ async function openOdt(
 
 	const opened = await services.openOdt(source, { slicing })
 
-	if (opened.ok) return { ok: true, package: opened.package, gate: opened.gate }
+	if (opened.ok) return { ok: true, package: opened.package, gate: opened.gate, macros: hasMacros(opened.translation.facts.macroFacts) }
 
 	switch (opened.reason) {
 		case "encrypted":
@@ -505,6 +506,8 @@ export class DocxEngine implements DocxSessionApi {
 				type: "opened",
 				info: {
 					variant: pkg.facts.variant,
+					// An ODT's project is its Basic or script libraries, which its translation leaves out.
+					project: odt?.ok === true ? odt.macros : pkg.facts.project,
 					gate: withGate(gateReasons(pkg.facts, model, styles, numbering), this.gate),
 					estimatedPages: breaks + 1,
 					pageWidth: pageWidth > 0 && Number.isFinite(pageWidth) ? pageWidth : 816,

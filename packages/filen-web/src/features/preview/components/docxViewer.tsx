@@ -87,6 +87,8 @@ import { officeViewSettings } from "@/features/office/lib/officeViewSettings"
 import { officeChartText } from "@/features/office/lib/chartText"
 import { useElementSize } from "@/lib/useElementSize"
 import { useLatestRef } from "@/lib/useLatestRef"
+import { useMacroDocument } from "@/features/office/macros/useMacroDocument"
+import { DocxMacroSource, type DocxMacroBytes, type DocxMacroProject } from "@/features/preview/lib/docxMacroHost"
 
 export interface DocxViewerProps {
 	item: DriveItem
@@ -109,6 +111,8 @@ export interface DocxEditingProps {
 	onDirtyChange: (dirty: boolean) => void
 	saveRef: RefObject<DocxSaveSource | null>
 	onAutosave: () => boolean
+	// A save the user asks for (a macro run's [Keep changes]), resolved with whether it stored the file.
+	requestSave?: () => Promise<boolean>
 }
 
 // Space around and between pages (px); fit-to-width leaves it on both sides.
@@ -219,6 +223,7 @@ function DocxViewerBody({ item, alt, variant, editing, canSaveCopy, onOpenFile }
 													encrypted={undefined}
 													legacy={legacy}
 													context={context}
+													macroBytes={ready.bytes}
 												/>
 											)}
 										</DocxLegacyView>
@@ -245,6 +250,13 @@ function DocxViewerBody({ item, alt, variant, editing, canSaveCopy, onOpenFile }
 										pdf={pdf}
 										// A password-protected Word file is a compound file: no package to retype.
 										template={key === null ? template : undefined}
+										// Its decrypted package is held off the page: a copy is taken only to read a project it holds. An
+										// ODT's project is in the file itself, which its translation leaves out.
+										{...(key !== null && content.file === null
+											? { macroBytes: () => key.document.take().then(taken => taken.bytes) }
+											: shown === "odt"
+												? { macroBytes: ready.bytes }
+												: {})}
 									/>
 								)
 
@@ -262,6 +274,8 @@ function DocxViewerBody({ item, alt, variant, editing, canSaveCopy, onOpenFile }
 									onDirtyChange: editing.onDirtyChange,
 									saveRef: editing.saveRef,
 									onAutosave: editing.onAutosave,
+									requestSave: editing.requestSave,
+									fileUuid: item.data.uuid,
 									viewer: () => viewer
 								}
 
@@ -292,6 +306,13 @@ function DocxViewerBody({ item, alt, variant, editing, canSaveCopy, onOpenFile }
 						{...(format === "odt" ? { unopened: standard } : {})}
 					>
 						{rtf => {
+							// An ODT's Basic project is in the file itself (a password-encrypted one's plain package is held where it
+							// was opened, and copied out only to be read); an RTF document has none.
+							const macroProject: DocxMacroProject = {
+								host: "basic",
+								present: rtf.macros,
+								bytes: rtf.integrity === undefined ? ready.bytes : rtf.macroPackage
+							}
 							// Download as ▸ PDF: the package the viewer shows, laid out again in the PDF worker; a
 							// password-encrypted file's password is asked and checked first, then protects the PDF.
 							const pdf: DocxPdfExportTarget = {
@@ -310,6 +331,7 @@ function DocxViewerBody({ item, alt, variant, editing, canSaveCopy, onOpenFile }
 									context={{ anon, archive, linked: isLinkedEmbedItem(item), origin }}
 									pdf={pdf}
 									template={format === "odt" ? template : undefined}
+									macroProject={macroProject}
 								/>
 							)
 
@@ -318,6 +340,9 @@ function DocxViewerBody({ item, alt, variant, editing, canSaveCopy, onOpenFile }
 							) : (
 								<DocxEditView
 									bytes={rtf.editing.docx}
+									macroProject={macroProject}
+									// A consent to an ODT's macros is remembered under the file's uuid.
+									fileUuid={item.data.uuid}
 									backend={rtf.editing.backend}
 									encryptionIntegrity={rtf.integrity}
 									// A PDF asks for and checks the password and is protected with it; no unprotected copy.
@@ -879,7 +904,9 @@ function DocxDocumentView({
 	legacy,
 	context,
 	pdf,
-	template
+	template,
+	macroBytes,
+	macroProject
 }: {
 	content: DocxContent
 	alt: string
@@ -893,6 +920,11 @@ function DocxDocumentView({
 	pdf?: DocxPdfExportTarget
 	// New document from template or Save as template (absent: not offered).
 	template?: DocxTemplateControl | undefined
+	// The file its macros are read from, when not the content's own (a Word 97–2003 document shown from its conversion,
+	// a password-protected file's decrypted package).
+	macroBytes?: DocxMacroBytes
+	// Where its macros are when the content is a translation that leaves them out (an ODT held where it was opened).
+	macroProject?: DocxMacroProject
 }) {
 	const { t } = useTranslation("preview")
 	// A retry, or a markup mode laid out differently, opens the same content again under a fresh source (a new
@@ -1009,6 +1041,14 @@ function DocxDocumentView({
 			encrypted={encrypted}
 			legacy={legacy}
 			context={context}
+			macroProject={
+				macroProject ?? {
+					host: format === "odt" ? "basic" : "word",
+					present: false,
+					bytes: macroBytes ?? content.file
+				}
+			}
+			macroFromInfo={macroProject === undefined}
 			fileMenu={
 				pdfExport.onDownloadPdf === undefined && template === undefined ? undefined : (
 					<DocxFileMenu
@@ -1042,6 +1082,8 @@ function DocxPageList({
 	encrypted,
 	legacy,
 	context,
+	macroProject,
+	macroFromInfo,
 	fileMenu,
 	prompt
 }: {
@@ -1054,6 +1096,10 @@ function DocxPageList({
 	encrypted: PasswordIntegrity | undefined
 	legacy: DocxLegacyInfo | undefined
 	context: DocxOpenContext
+	// Where its macros are read from (bytes null when there is none to read) and the model they load with.
+	macroProject: DocxMacroProject
+	// Whether the document's reader says if it has a project (else `macroProject.present` does).
+	macroFromInfo: boolean
 	// The File menu (Download as) and the password prompt a protected document's PDF asks first.
 	fileMenu: ReactNode
 	prompt: ReactNode
@@ -1068,6 +1114,24 @@ function DocxPageList({
 	if (info !== undefined && facts === null) {
 		setFacts({ gate: info.gate, comments: info.comments ?? 0, revisions: info.revisions ?? 0, formatting: info.formatting ?? 0 })
 	}
+
+	// Macros are shown here (the banner and View code), never run: a view has no editing session to run them on. The
+	// file is read for them only once the reader found a project (a Word 97–2003 document's conversion that kept one).
+	const [macroSource] = useState(() => new DocxMacroSource(macroProject.bytes))
+	const macroFact = macroFromInfo ? legacy?.macros === true || info?.project === true : macroProject.present
+	const macros = useMacroDocument({
+		projectHost: macroProject.host,
+		fileName: alt,
+		fileUuid: null,
+		read: macroSource.read,
+		adapter: undefined
+	})
+
+	useEffect(() => {
+		if (!macroFromInfo || info !== undefined || legacy !== undefined) {
+			macroSource.facts(macroFact)
+		}
+	}, [info, legacy, macroFact, macroSource, macroFromInfo])
 
 	const reviewed = facts !== null && facts.comments + facts.revisions > 0
 	const markup = markupInfo(mode)
@@ -1305,6 +1369,8 @@ function DocxPageList({
 				}}
 				pageInputRef={pageInputRef}
 			/>
+			{macros.banner}
+			{macros.dialogs}
 			<div
 				ref={setWrapper}
 				className="relative min-h-0 flex-1"

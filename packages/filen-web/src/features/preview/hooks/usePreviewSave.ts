@@ -1,4 +1,4 @@
-import { useEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from "react"
+import { useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { onlineManager } from "@tanstack/react-query"
@@ -93,6 +93,13 @@ export function usePreviewSave({
 	// A save asked for while one was in flight (a second Mod+S, an autosave meeting one), and whether only autosaves
 	// asked: run once that one settles and the file is still dirty, so no request is dropped with the deck left dirty.
 	const saveAgainRef = useRef<boolean | null>(null)
+	// Who asked for a save while one was in flight (requestSave), told how the save it waits for ended.
+	const againWaitersRef = useRef<((stored: boolean) => void)[]>([])
+	// The save in flight, resolved with whether it went through: set as it starts and cleared as it ends, so a save
+	// asked for between a save's start or end and the render that shows it is not started beside it.
+	const inFlightRef = useRef<Promise<boolean> | null>(null)
+	// Counts the saves that ended, so the render after each one runs the save asked for meanwhile (saveAgain).
+	const [settles, setSettles] = useState(0)
 	// When the save in flight started (performance.now()), for its phase logs: durations and outcomes only, never a
 	// name, path or key.
 	const startedAtRef = useRef<number | null>(null)
@@ -108,11 +115,54 @@ export function usePreviewSave({
 		phase("started", { kind })
 	}
 
+	// Whether the save in flight has yet to report its end to the remote-change watcher: each start is matched by
+	// exactly one settle, also for a save that threw.
+	const remoteOpenRef = useRef(false)
+
+	function startRemote(): void {
+		remoteOpenRef.current = true
+		remote.saveStarted()
+	}
+
+	function settleRemote(savedItem: DriveItem | null): void {
+		if (!remoteOpenRef.current) {
+			return
+		}
+
+		remoteOpenRef.current = false
+		remote.saveSettled(savedItem)
+	}
+
+	// The save that just started, in flight until it ends.
+	function track(save: Promise<boolean>): void {
+		const outcome = save.catch((e: unknown) => {
+			log.error("preview", "a save failed", e)
+			setSaving(false)
+			settleRemote(null)
+
+			return false
+		})
+
+		inFlightRef.current = outcome
+
+		void outcome.then(() => {
+			if (inFlightRef.current === outcome) {
+				inFlightRef.current = null
+			}
+
+			setSettles(count => count + 1)
+		})
+	}
+
+	function busy(): boolean {
+		return saving || inFlightRef.current !== null
+	}
+
 	// A save that failed says why; one whose parent can never resolve (isUnresolvableParentError) leaves the slot
 	// (frozen uuid) read-only, as retrying can never succeed.
 	function saveFailed(dto: ErrorDTO, frozenUuid: string): void {
 		setSaving(false)
-		remote.saveSettled(null)
+		settleRemote(null)
 		toast.error(errorLabel(dto))
 
 		if (isUnresolvableParentError(dto)) {
@@ -165,7 +215,7 @@ export function usePreviewSave({
 		}
 
 		// One in flight: this one runs once it settles, if the file is still dirty then (saveAgain below).
-		if (saving) {
+		if (busy()) {
 			saveAgainRef.current = (saveAgainRef.current ?? true) && auto
 
 			return false
@@ -173,13 +223,27 @@ export function usePreviewSave({
 
 		setSaving(true)
 		started(auto ? "auto" : "document")
-		remote.saveStarted()
-		void saveNow(targetItem, targetRawItem, auto)
+		startRemote()
+		track(saveNow(targetItem, targetRawItem, auto))
 
 		return true
 	}
 
-	async function saveNow(targetItem: DriveItem, targetRawItem: DriveItem, auto: boolean): Promise<void> {
+	// A save the user asked for, resolved with how it ended: true once it stored the file, false when none could start
+	// or it failed. Asked for while a save is in flight, it runs once that one ended (saveAgain), and resolves true
+	// when nothing is left unsaved then.
+	function requestSave(): Promise<boolean> {
+		if (busy()) {
+			saveAgainRef.current = false
+
+			return new Promise(resolve => againWaitersRef.current.push(resolve))
+		}
+
+		return performSave() ? (inFlightRef.current ?? Promise.resolve(false)) : Promise.resolve(false)
+	}
+
+	// True when the save went through.
+	async function saveNow(targetItem: DriveItem, targetRawItem: DriveItem, auto: boolean): Promise<boolean> {
 		// An editor that refused to write its file (its own check failed) says why.
 		const edits = await readSaveEdits(auto, true).catch((e: unknown) => {
 			if (e instanceof SaveRefusedError) {
@@ -193,7 +257,7 @@ export function usePreviewSave({
 
 		if (edits === null || edits instanceof SaveRefusedError) {
 			setSaving(false)
-			remote.saveSettled(null)
+			settleRemote(null)
 
 			if (edits === null) {
 				toast.error(t("previewSaveFailed"))
@@ -205,13 +269,11 @@ export function usePreviewSave({
 				})
 			}
 
-			return
+			return false
 		}
 
 		if ("kind" in edits) {
-			await savePresentation(edits, targetItem, targetRawItem)
-
-			return
+			return await savePresentation(edits, targetItem, targetRawItem)
 		}
 
 		const content = edits.bytes
@@ -236,7 +298,7 @@ export function usePreviewSave({
 		if (outcome.status === "error") {
 			saveFailed(outcome.dto, targetRawItem.data.uuid)
 
-			return
+			return false
 		}
 
 		void loadPreviewBytes(cacheScope, outcome.item.data.uuid, saved.byteLength, () => Promise.resolve(saved))
@@ -267,7 +329,9 @@ export function usePreviewSave({
 		}
 
 		// Last, so a version saved elsewhere after this one is judged against it.
-		remote.saveSettled(outcome.item)
+		settleRemote(outcome.item)
+
+		return true
 	}
 
 	// The image editor's saves, with performSave's guards: a new version of the file (in place) or a copy beside it.
@@ -282,7 +346,7 @@ export function usePreviewSave({
 			targetItem === undefined ||
 			targetRawItem === undefined ||
 			!dirty ||
-			saving ||
+			busy() ||
 			(target.kind === "inPlace" && !editable) ||
 			saveBlocked ||
 			refuseOffline()
@@ -292,13 +356,13 @@ export function usePreviewSave({
 
 		setSaving(true)
 		started(target.kind === "inPlace" ? "image" : "imageCopy")
-		remote.saveStarted()
+		startRemote()
 
-		if (target.kind === "inPlace") {
-			void saveImageInPlace(state, targetItem, targetRawItem, target)
-		} else {
-			void saveImageCopy(targetItem, targetRawItem, target)
-		}
+		track(
+			target.kind === "inPlace"
+				? saveImageInPlace(state, targetItem, targetRawItem, target)
+				: saveImageCopy(targetItem, targetRawItem, target)
+		)
 
 		return true
 	}
@@ -310,7 +374,7 @@ export function usePreviewSave({
 		targetItem: DriveItem,
 		targetRawItem: DriveItem,
 		target: Extract<SaveTarget, { kind: "inPlace" }>
-	): Promise<void> {
+	): Promise<boolean> {
 		const written = await writeImageInPlace(targetItem, target, imageSaveRef.current).catch((e: unknown) => {
 			log.error("preview", "saving the edited image failed", e)
 
@@ -319,10 +383,10 @@ export function usePreviewSave({
 
 		if (written === null) {
 			setSaving(false)
-			remote.saveSettled(null)
+			settleRemote(null)
 			toast.error(t("previewSaveFailed"))
 
-			return
+			return false
 		}
 
 		const outcome = written.outcome
@@ -330,7 +394,7 @@ export function usePreviewSave({
 		if (outcome.status === "error") {
 			saveFailed(outcome.dto, targetRawItem.data.uuid)
 
-			return
+			return false
 		}
 
 		// A slot shown from its held bytes reopens on the saved version from memory; a streamed one streams it.
@@ -343,7 +407,9 @@ export function usePreviewSave({
 		followClipboardItem(outcome.item, targetItem.data.uuid)
 		splicePhotoSave(targetItem.data.uuid, outcome.item, "replace")
 		exitImageEdit()
-		remote.saveSettled(outcome.item)
+		settleRemote(outcome.item)
+
+		return true
 	}
 
 	// A copy beside the file: never shown in the slot nor followed by the clipboard (the file itself is unchanged);
@@ -352,7 +418,7 @@ export function usePreviewSave({
 		targetItem: DriveItem,
 		targetRawItem: DriveItem,
 		target: Extract<SaveTarget, { kind: "copy" }>
-	): Promise<void> {
+	): Promise<boolean> {
 		const written = await writeImageCopy(targetItem, target, imageSaveRef.current, editedCopySuffix).catch((e: unknown) => {
 			log.error("preview", "saving the edited image as a copy failed", e)
 
@@ -362,17 +428,17 @@ export function usePreviewSave({
 		setSaving(false)
 
 		if (written === null) {
-			remote.saveSettled(null)
+			settleRemote(null)
 			toast.error(t("previewSaveFailed"))
 
-			return
+			return false
 		}
 
 		if (written.outcome.status === "error") {
-			remote.saveSettled(null)
+			settleRemote(null)
 			toast.error(errorLabel(written.outcome.dto))
 
-			return
+			return false
 		}
 
 		const copy = written.outcome.item
@@ -383,7 +449,7 @@ export function usePreviewSave({
 		splicePhotoSave(targetItem.data.uuid, copy, "beside")
 		// Left before the newer versions held through the save are judged: nothing unsaved is asked about.
 		exitImageEdit()
-		remote.saveSettled(null)
+		settleRemote(null)
 		toast.success(t("previewImageSaveSavedAsCopy", { name: written.name }), {
 			action: {
 				label: t("previewImageSaveOpenCopyAction"),
@@ -395,12 +461,14 @@ export function usePreviewSave({
 				}
 			}
 		})
+
+		return true
 	}
 
 	// A deck's save: the session streams the package to the upload over a port while it reads the old file; once the
 	// upload made the new file, the session moves onto it (commit), so a drive without versioning deleting the old one
 	// never leaves it reading a file that is gone. The editor stays mounted (bodyKey) with its history.
-	async function savePresentation(edits: PresentationSaveEdits, targetItem: DriveItem, targetRawItem: DriveItem): Promise<void> {
+	async function savePresentation(edits: PresentationSaveEdits, targetItem: DriveItem, targetRawItem: DriveItem): Promise<boolean> {
 		// No upload at all unless the session is going to write (an untouched or fully undone deck, a refusal).
 		const writes = await Promise.race([
 			edits.announced,
@@ -420,13 +488,13 @@ export function usePreviewSave({
 			})
 
 			setSaving(false)
-			remote.saveSettled(null)
+			settleRemote(null)
 
 			if (result.kind === "refused") {
 				toast.error(t(presentationSaveRefusalKey(result.reason)))
 			}
 
-			return
+			return result.kind !== "refused"
 		}
 
 		const upload = runPreviewSave(
@@ -461,10 +529,10 @@ export function usePreviewSave({
 			const storage = await settledStorageRefusal(upload)
 
 			setSaving(false)
-			remote.saveSettled(null)
+			settleRemote(null)
 			toast.error(storage === null ? t(presentationSaveRefusalKey(result.reason)) : errorLabel(storage))
 
-			return
+			return false
 		}
 
 		const outcome = await upload
@@ -474,16 +542,16 @@ export function usePreviewSave({
 		// Nothing to save (every edit undone): the upload was ended without a file.
 		if (result.kind === "unchanged") {
 			setSaving(false)
-			remote.saveSettled(null)
+			settleRemote(null)
 
-			return
+			return true
 		}
 
 		if (outcome.status === "error") {
 			void edits.abandon?.()
 			saveFailed(outcome.dto, targetRawItem.data.uuid)
 
-			return
+			return false
 		}
 
 		// A written save is always committed: the session holds its reads of the old file until then.
@@ -493,12 +561,15 @@ export function usePreviewSave({
 		setSaving(false)
 		commitSaved(targetRawItem.data.uuid, outcome.item, true)
 		followClipboardItem(outcome.item, targetItem.data.uuid)
-		remote.saveSettled(outcome.item)
+		settleRemote(outcome.item)
+
+		return true
 	}
 
 	// Idle autosave (the Word document editor's, the spreadsheet editor's) runs the same save, with its guards, as it
 	// stands now.
 	const performSaveRef = useLatestRef(performSave)
+	const requestSaveRef = useLatestRef(requestSave)
 	// A saved copy's Open, as things stand when it is clicked: not over edits or a save.
 	const openSavedCopyRef = useLatestRef((frozenUuid: string, copy: DriveItem) => {
 		if (!anyEditing && !dirty && !saving) {
@@ -518,19 +589,35 @@ export function usePreviewSave({
 		log.info("preview", "save settled", { ms: Math.round(performance.now() - startedAt) })
 	}, [saving])
 
+	// The save asked for while one was in flight, once that one ended and the render after it showed so (`settles`).
 	useEffect(() => {
 		const auto = saveAgainRef.current
+		const pending = inFlightRef.current
 
-		if (saving || auto === null) {
+		if (saving || pending !== null || auto === null) {
 			return
 		}
 
 		saveAgainRef.current = null
 
-		if (dirty) {
-			performSaveRef.current(auto)
-		}
-	}, [saving, dirty, performSaveRef])
+		const waiting = againWaitersRef.current.splice(0)
+		const outcome = dirty && performSaveRef.current(auto) ? (inFlightRef.current ?? Promise.resolve(false)) : Promise.resolve(!dirty)
 
-	return { performSave, performSaveRef, saveImage }
+		for (const resolve of waiting) {
+			void outcome.then(resolve)
+		}
+	}, [saving, dirty, settles, performSaveRef])
+
+	// Closed: nothing waits on a save this overlay no longer runs.
+	useEffect(() => {
+		const waiters = againWaitersRef.current
+
+		return () => {
+			for (const resolve of waiters.splice(0)) {
+				resolve(false)
+			}
+		}
+	}, [])
+
+	return { performSave, performSaveRef, requestSaveRef, saveImage }
 }

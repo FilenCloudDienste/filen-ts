@@ -73,6 +73,7 @@ export async function openOdsSession(
 		...(options.settings !== undefined && { settings: options.settings }),
 		...(encryption !== undefined && { encryption }),
 		...(options.editSigned !== undefined && { editSigned: options.editSigned }),
+		...(opened.macroPackage !== undefined && { macroPackage: opened.macroPackage }),
 		writer: odsWriter(opened.workbook, inflate, unlocked === undefined ? undefined : { sealing: unlocked.sealing, source })
 	})
 	const session = new SheetSession(

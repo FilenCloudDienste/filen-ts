@@ -75,6 +75,45 @@ const hermesSyntax = [
 	}
 ]
 
+// The macro interpreter, its object models, bridge and sandbox driver run attacker code: nothing there may compile a
+// string, reflect, build a RegExp from data, load a module by name, or reach an object's prototype machinery through
+// a member, so no VBA name can become a path to JS internals. The lockdown (lang/globals.ts) and the Hermes-guarded
+// global lookups of the sandbox entry (sandbox/worker.ts) and the inspection's digest (locate.ts) are exempt; they
+// reflect on the realm, never on macro data.
+const prototypeMembers = "__proto__|constructor|__defineGetter__|__defineSetter__|__lookupGetter__|__lookupSetter__"
+const dataKeyStatics = "assign|fromEntries|defineProperty|defineProperties|setPrototypeOf"
+const macroSyntax = [
+	{ selector: "CallExpression[callee.name='eval']", message: "No eval in the macro engine." },
+	{
+		selector: ":matches(NewExpression, CallExpression)[callee.name=/^(Function|RegExp|Proxy)$/]",
+		message: "No Function, RegExp or Proxy built at run time in the macro engine."
+	},
+	{ selector: "Identifier[name=/^(Reflect|Proxy)$/]", message: "No reflection in the macro engine." },
+	{ selector: "ImportExpression", message: "No dynamic import in the macro engine." },
+	{
+		selector: `MemberExpression[property.name=/^(${prototypeMembers})$/]`,
+		message: "No prototype machinery in the macro engine: keep names in Maps."
+	},
+	// A string-literal key naming one of these is never an array index.
+	{
+		selector: `MemberExpression[computed=true][property.value=/^(${prototypeMembers}|prototype)$/]`,
+		message: "No prototype machinery in the macro engine: keep names in Maps."
+	},
+	{
+		selector: `MemberExpression[object.name=/^(Object|Reflect)$/][property.name=/^(${dataKeyStatics})$/]`,
+		message: "No objects built from data keys in the macro engine: keep names in Maps."
+	},
+	{
+		selector: `MemberExpression[object.name=/^(Object|Reflect)$/][computed=true][property.value=/^(${dataKeyStatics})$/]`,
+		message: "No objects built from data keys in the macro engine: keep names in Maps."
+	},
+	{
+		selector: "MemberExpression[computed=true][property.type='TemplateLiteral']",
+		message: "No computed member keys built from text in the macro engine."
+	},
+	{ selector: "Property[key.name='__proto__'], Property[key.value='__proto__']", message: "No __proto__ keys in the macro engine." }
+]
+
 // Nothing in the package may depend on a host app.
 const appImportPatterns = [
 	{
@@ -178,6 +217,18 @@ export default defineConfig({
 			rules: {
 				"eslint-js/no-restricted-imports": ["error", { patterns: [...coreImportPatterns, ...appImportPatterns] }],
 				"no-restricted-globals": ["error", ...hermesGlobals],
+				"eslint-js/no-restricted-syntax": ["error", ...hermesSyntax]
+			}
+		},
+		{
+			files: ["src/core/macros/**"],
+			rules: {
+				"eslint-js/no-restricted-syntax": ["error", ...hermesSyntax, ...macroSyntax]
+			}
+		},
+		{
+			files: ["src/core/macros/lang/globals.ts", "src/core/macros/sandbox/worker.ts", "src/core/macros/locate.ts"],
+			rules: {
 				"eslint-js/no-restricted-syntax": ["error", ...hermesSyntax]
 			}
 		}

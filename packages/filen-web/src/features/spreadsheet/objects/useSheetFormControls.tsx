@@ -32,6 +32,8 @@ export interface SheetFormControlsOptions {
 	text: boolean
 	// An OpenDocument spreadsheet: controls are not added to it.
 	ods: boolean
+	// While the workbook's macros may run: a button carrying a macro was activated.
+	onMacroPress?: ((control: SheetFormControl, element: HTMLElement) => void) | undefined
 }
 
 interface Shown {
@@ -40,7 +42,15 @@ interface Shown {
 	readonly values: SheetFormControlValues | null
 }
 
-export function useSheetFormControls({ grid, gridRef, handle, canEdit, text, ods }: SheetFormControlsOptions): SheetBodyExtension {
+export function useSheetFormControls({
+	grid,
+	gridRef,
+	handle,
+	canEdit,
+	text,
+	ods,
+	onMacroPress
+}: SheetFormControlsOptions): SheetBodyExtension {
 	const { t } = useTranslation(["preview", "common"])
 	const model = grid.model
 	const session = handle.session
@@ -166,6 +176,7 @@ export function useSheetFormControls({ grid, gridRef, handle, canEdit, text, ods
 					usable={canEdit && !text}
 					editable={editable}
 					selected={selected}
+					{...(onMacroPress === undefined ? {} : { onMacroPress })}
 					onChange={(control, value) => {
 						void run({ type: "formControl.set", sheet, key: control.key, stamp: control.stamp, value })
 					}}

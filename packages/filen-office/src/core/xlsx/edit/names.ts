@@ -19,7 +19,8 @@ import { cellBounds, planBytes, planCellsOf } from "./structure-basic"
 
 declare module "../../sheet/protocol" {
 	interface SheetQueryMap {
-		"names.list": { request: Record<string, never>; result: readonly SheetDefinedName[] }
+		// `hidden`: hidden names too, each marked (a program's reads; the app's lists leave them out, as Excel's do).
+		"names.list": { request: { readonly hidden?: boolean }; result: readonly SheetDefinedName[] }
 	}
 
 	interface SheetCommandMap {
@@ -57,6 +58,8 @@ export interface SheetDefinedName {
 	readonly sheet: SheetId | null
 	// What it refers to, as written (no leading "=").
 	readonly formula: string
+	// Hidden (listed only when asked for).
+	readonly hidden?: true
 }
 
 export interface SheetNameKey {
@@ -574,11 +577,13 @@ export const namesFeature = defineSheetFeature<XlsxDocument>({
 	},
 	queries: {
 		"names.list": {
-			run: context => {
+			run: (context, request) => {
 				const names: SheetDefinedName[] = []
 
 				for (const entry of context.doc.workbook.definedNames) {
 					if (!entry.hidden) names.push({ name: entry.name, sheet: entry.sheet, formula: entry.formula })
+					else if (request.hidden === true)
+						names.push({ name: entry.name, sheet: entry.sheet, formula: entry.formula, hidden: true })
 				}
 
 				return names

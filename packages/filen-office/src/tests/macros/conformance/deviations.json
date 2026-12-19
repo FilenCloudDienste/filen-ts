@@ -1,0 +1,429 @@
+{
+	"description": "Snippets where Filen knowingly gives another result than Office, with Filen's result and why. Security refusals and scope cuts are deliberate; a Gap is behaviour still to match. Fixing a gap makes its entry stale and the suite fails until the entry is removed.",
+	"deviations": [
+		{
+			"area": "arrays",
+			"snippet": "array passed ByRef is changed by the callee",
+			"filen": {
+				"output": [" 0 "]
+			},
+			"reason": "Gap: a fixed-size array passed to an array parameter is copied, so the callee's writes do not reach the caller (dynamic arrays are passed by reference)."
+		},
+		{
+			"area": "conversion",
+			"snippet": "CCur(922337203685477#)",
+			"filen": "#6",
+			"reason": "Currency range: Currency is a Double rounded to 1/10000 (products are not rounded) and kept within about ±9.007e11 (2^53/10000), so values above about 900 billion overflow where Office's 64-bit Currency does not."
+		},
+		{
+			"area": "conversion",
+			"snippet": "CDate(\"January 15, 2020\")",
+			"filen": "#13",
+			"reason": "Gap: date text with month names is not parsed; numeric date and time text is."
+		},
+		{
+			"area": "conversion",
+			"snippet": "CDate(\"15 Jan 2020\")",
+			"filen": "#13",
+			"reason": "Gap: date text with month names is not parsed; numeric date and time text is."
+		},
+		{
+			"area": "conversion",
+			"snippet": "VarType(CDec(1))",
+			"filen": "Integer|5",
+			"reason": "Decimal is approximated as Double: CDec returns a Double."
+		},
+		{
+			"area": "conversion",
+			"snippet": "TypeName(CDec(1))",
+			"filen": "String|Double",
+			"reason": "Decimal is approximated as Double: CDec returns a Double."
+		},
+		{
+			"area": "conversion",
+			"snippet": "CDec(1) + 1",
+			"filen": "Double|2",
+			"reason": "Decimal is approximated as Double: Decimal arithmetic gives Doubles."
+		},
+		{
+			"area": "conversion",
+			"snippet": "CDec(\"0.1\") + CDec(\"0.2\") = CDec(\"0.3\")",
+			"filen": "Boolean|False",
+			"reason": "Decimal is approximated as Double: binary rounding where Office's Decimal is exact."
+		},
+		{
+			"area": "conversion",
+			"snippet": "CDec(\"79228162514264337593543950335\")",
+			"filen": "Double|7.92281625142643E+28",
+			"reason": "Decimal is approximated as Double: 28-digit Decimals lose precision."
+		},
+		{
+			"area": "conversion",
+			"snippet": "CLngLng(\"9007199254740993\")",
+			"filen": "#6",
+			"reason": "LongLong is a JS number within ±2^53: larger values overflow (error 6)."
+		},
+		{
+			"area": "conversion",
+			"snippet": "CLngLng(2 ^ 62)",
+			"filen": "#6",
+			"reason": "LongLong is a JS number within ±2^53: larger values overflow (error 6)."
+		},
+		{
+			"area": "dates",
+			"snippet": "CDate(\"13/1/2020\")",
+			"filen": "#13",
+			"reason": "Gap: Office swaps day and month when the month is out of range; the parser refuses the text."
+		},
+		{
+			"area": "errors",
+			"snippet": "Error function gives a message",
+			"filen": {
+				"output": ["!compile"]
+			},
+			"reason": "Gap: the Error function is not implemented (Err.Description gives the same text)."
+		},
+		{
+			"area": "errors",
+			"snippet": "Error statement raises",
+			"filen": {
+				"output": ["!compile"]
+			},
+			"reason": "Gap: the Error statement is not implemented (Err.Raise does the same)."
+		},
+		{
+			"area": "errors",
+			"snippet": "Erl is 0 without line numbers",
+			"filen": {
+				"output": [""]
+			},
+			"reason": "Gap: Erl is not implemented; it reads as an undeclared Empty variable."
+		},
+		{
+			"area": "errors",
+			"snippet": "Erl gives the last line number",
+			"filen": {
+				"output": ["a", ""]
+			},
+			"reason": "Gap: Erl is not implemented; it reads as an undeclared Empty variable."
+		},
+		{
+			"area": "errors",
+			"snippet": "Err.Raise keeps the current description when none is given",
+			"filen": {
+				"output": ["Invalid procedure call or argument"]
+			},
+			"reason": "Gap: Err.Raise without a description always uses the error number's text instead of keeping an uncleared Err.Description."
+		},
+		{
+			"area": "errors",
+			"snippet": "On Error Resume Next past a failing For header",
+			"filen": {
+				"output": ["after"]
+			},
+			"reason": "Loop safety: a For or For Each whose header fails is skipped, never run with a limit, step or collection that was not set."
+		},
+		{
+			"area": "format",
+			"snippet": "Format(1, \"0.##\")",
+			"filen": "String|1",
+			"reason": "Format: a code with only optional decimal digits drops the trailing decimal point Office keeps."
+		},
+		{
+			"area": "format",
+			"snippet": "Len(Format(1, String(1100, \"0\")))",
+			"filen": "#5",
+			"reason": "Format codes are capped at 1024 characters (error 5 beyond), a documented limit on attacker-sized format text."
+		},
+		{
+			"area": "math",
+			"snippet": "CCur(0.1) * 3",
+			"filen": "Currency|0.30000000000000004",
+			"reason": "Gap: Currency multiplication keeps the Double product instead of rounding it to Currency's four decimal places."
+		},
+		{
+			"area": "math",
+			"snippet": "CCur(1.0001) * CCur(1.0001)",
+			"filen": "Currency|1.00020001",
+			"reason": "Gap: Currency multiplication keeps the Double product instead of rounding it to Currency's four decimal places."
+		},
+		{
+			"area": "objects",
+			"snippet": "TypeOf New Collection Is Object",
+			"filen": "!compile",
+			"reason": "Gap: TypeOf … Is Object does not compile; TypeOf against a class name does."
+		},
+		{
+			"area": "objects",
+			"snippet": "CreateObject of FileSystemObject",
+			"filen": {
+				"output": ["FalseTrue"]
+			},
+			"reason": "Security refusal: CreateObject of anything but Scripting.Dictionary and VBScript.RegExp raises error 429."
+		},
+		{
+			"area": "objects",
+			"snippet": "Set to a non-object needs an object",
+			"filen": {
+				"output": [],
+				"error": 424
+			},
+			"reason": "Gap: Set with a value that is not an object compiles and raises 424 (Object required) at run time; Office refuses it at compile time."
+		},
+		{
+			"area": "operators",
+			"snippet": "0 / 0",
+			"filen": "#11",
+			"reason": "Gap: 0 / 0 raises division by zero (11) where Office raises overflow (6)."
+		},
+		{
+			"area": "operators",
+			"snippet": "False And Null",
+			"filen": "Null|Null",
+			"reason": "Gap: And with Null gives Null even when the other operand is False (Office: False)."
+		},
+		{
+			"area": "operators",
+			"snippet": "True Or Null",
+			"filen": "Null|Null",
+			"reason": "Gap: Or with Null gives Null even when the other operand is True (Office: True)."
+		},
+		{
+			"area": "operators",
+			"snippet": "\"ab\" Like \"a[]b\"",
+			"filen": "Boolean|False",
+			"reason": "Gap: Like treats [] as a set that must match one character; Office treats it as a zero-length string, so \"a[]b\" matches \"ab\"."
+		},
+		{
+			"area": "operators",
+			"snippet": "typed number against non-numeric text",
+			"filen": {
+				"output": ["True"]
+			},
+			"reason": "Comparison: values do not carry their declared type, so a number against non-numeric text is less instead of error 13."
+		},
+		{
+			"area": "operators",
+			"snippet": "numeric Variant below any String Variant",
+			"filen": {
+				"output": ["False"]
+			},
+			"reason": "Comparison: a number against numeric text always compares as numbers; Office calls a numeric Variant less than any String Variant."
+		},
+		{
+			"area": "refusals",
+			"snippet": "Len(Environ(\"OS\")) > 0",
+			"filen": "#70",
+			"reason": "Security refusal: Environ raises error 70: it reads user data."
+		},
+		{
+			"area": "refusals",
+			"snippet": "Len(Environ$(\"USERPROFILE\")) > 0",
+			"filen": "#70",
+			"reason": "Security refusal: Environ raises error 70: it reads user data."
+		},
+		{
+			"area": "refusals",
+			"snippet": "FreeFile",
+			"filen": "#70",
+			"reason": "Security refusal: file and OS access raise error 70."
+		},
+		{
+			"area": "refusals",
+			"snippet": "Len(CurDir) > 0",
+			"filen": "#70",
+			"reason": "Security refusal: file and OS access raise error 70."
+		},
+		{
+			"area": "refusals",
+			"snippet": "Dir(\"Z:\\no\\such\\file.txt\") = \"\"",
+			"filen": "#70",
+			"reason": "Security refusal: file and OS access raise error 70."
+		},
+		{
+			"area": "refusals",
+			"snippet": "GetSetting(\"FilenConformance\", \"Section\", \"Key\", \"default\")",
+			"filen": "#70",
+			"reason": "Security refusal: registry access raises error 70."
+		},
+		{
+			"area": "refusals",
+			"snippet": "IsObject(CreateObject(\"WScript.Shell\"))",
+			"filen": "#429",
+			"reason": "Security refusal: CreateObject outside the allow-list raises error 429."
+		},
+		{
+			"area": "refusals",
+			"snippet": "IsObject(CreateObject(\"MSXML2.XMLHTTP\"))",
+			"filen": "#429",
+			"reason": "Security refusal: CreateObject outside the allow-list raises error 429."
+		},
+		{
+			"area": "refusals",
+			"snippet": "IsObject(CreateObject(\"Scripting.FileSystemObject\"))",
+			"filen": "#429",
+			"reason": "Security refusal: CreateObject outside the allow-list raises error 429."
+		},
+		{
+			"area": "refusals",
+			"snippet": "IsObject(CreateObject(\"Shell.Application\"))",
+			"filen": "#429",
+			"reason": "Security refusal: CreateObject outside the allow-list raises error 429."
+		},
+		{
+			"area": "refusals",
+			"snippet": "IsObject(CreateObject(\"ADODB.Stream\"))",
+			"filen": "#429",
+			"reason": "Security refusal: CreateObject outside the allow-list raises error 429."
+		},
+		{
+			"area": "refusals",
+			"snippet": "Open For Output writes a file",
+			"filen": {
+				"output": [],
+				"error": 70
+			},
+			"reason": "Security refusal: file and OS access raise error 70."
+		},
+		{
+			"area": "refusals",
+			"snippet": "SaveSetting then DeleteSetting",
+			"filen": {
+				"output": [],
+				"error": 70
+			},
+			"reason": "Security refusal: registry access raises error 70."
+		},
+		{
+			"area": "regexp",
+			"snippet": "test /(a)\\1/ on \"aa\"",
+			"filen": {
+				"output": [],
+				"error": 5017
+			},
+			"reason": "RegExp subset: backreferences need backtracking and are refused with error 5017."
+		},
+		{
+			"area": "regexp",
+			"snippet": "exec /(\\w)\\1/g on \"aabbcd\"",
+			"filen": {
+				"output": [],
+				"error": 5017
+			},
+			"reason": "RegExp subset: backreferences need backtracking and are refused with error 5017."
+		},
+		{
+			"area": "regexp",
+			"snippet": "exec /\\d+(?=px)/g on \"10px 20em 30px\"",
+			"filen": {
+				"output": [],
+				"error": 5017
+			},
+			"reason": "RegExp subset: lookahead needs backtracking and is refused with error 5017."
+		},
+		{
+			"area": "regexp",
+			"snippet": "test /q(?!u)/ on \"quit qat\"",
+			"filen": {
+				"output": [],
+				"error": 5017
+			},
+			"reason": "RegExp subset: negative lookahead needs backtracking and is refused with error 5017."
+		},
+		{
+			"area": "statements",
+			"snippet": "Debug.Print Spc and Tab",
+			"filen": {
+				"output": ["!compile"]
+			},
+			"reason": "Gap: Spc and Tab in Debug.Print are not supported."
+		},
+		{
+			"area": "statements",
+			"snippet": "ByRef with a mismatched type does not compile",
+			"filen": {
+				"output": []
+			},
+			"reason": "Gap: a ByRef argument of another declared type is passed as a temporary instead of failing to compile."
+		},
+		{
+			"area": "statements",
+			"snippet": "Enum member defined from other members",
+			"filen": {
+				"output": ["!compile"]
+			},
+			"reason": "Gap: an Enum member defined from earlier members of the same Enum is reported as a circular constant."
+		},
+		{
+			"area": "statements",
+			"snippet": "object assignment without Set",
+			"filen": {
+				"output": [],
+				"error": 449
+			},
+			"reason": "Gap: Let-assigning an object to a Nothing object variable raises 449 instead of 91."
+		},
+		{
+			"area": "statements",
+			"snippet": "Call by a module-qualified VBA name",
+			"filen": {
+				"output": [],
+				"error": 424
+			},
+			"reason": "Gap: library-module qualification (VBA.Strings.Left) is not resolved; VBA.Left is."
+		},
+		{
+			"area": "statements",
+			"snippet": "Declare of a Win32 function",
+			"filen": {
+				"output": ["!compile"]
+			},
+			"reason": "Security refusal: Declare (Win32 API) is a static refusal; the module does not compile."
+		},
+		{
+			"area": "statements",
+			"snippet": "GoSub and Return",
+			"filen": {
+				"output": [],
+				"error": 438
+			},
+			"reason": "Scope cut: GoSub/Return raise error 438 \"Not supported in Filen\"."
+		},
+		{
+			"area": "strings",
+			"snippet": "Left$(Null, 1)",
+			"filen": "Null|Null",
+			"reason": "Gap: the $ forms pass Null through like the Variant forms instead of raising error 94."
+		},
+		{
+			"area": "strings",
+			"snippet": "Val(\"&H1F\")",
+			"filen": "Integer|31",
+			"reason": "Gap: Val of &H/&O text returns the literal's Integer or Long instead of a Double (the value is the same)."
+		},
+		{
+			"area": "strings",
+			"snippet": "Val(\"&HFFFF\")",
+			"filen": "Integer|-1",
+			"reason": "Gap: Val of &H/&O text returns the literal's Integer or Long instead of a Double (the value is the same)."
+		},
+		{
+			"area": "strings",
+			"snippet": "Val(\"&O17\")",
+			"filen": "Integer|15",
+			"reason": "Gap: Val of &H/&O text returns the literal's Integer or Long instead of a Double (the value is the same)."
+		},
+		{
+			"area": "strings",
+			"snippet": "\"[\" & Str(0.5) & \"]\"",
+			"filen": "String|[ 0.5]",
+			"reason": "Gap: Str keeps the leading zero of a fraction (Office's Str drops it: \" .5\")."
+		},
+		{
+			"area": "strings",
+			"snippet": "\"[\" & Str(-0.5) & \"]\"",
+			"filen": "String|[-0.5]",
+			"reason": "Gap: Str keeps the leading zero of a fraction (Office's Str drops it: \"-.5\")."
+		}
+	]
+}

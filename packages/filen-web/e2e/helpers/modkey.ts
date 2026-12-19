@@ -1,4 +1,4 @@
-import type { Page } from "@playwright/test"
+import type { Locator, Page } from "@playwright/test"
 
 // Meta on macOS (where this suite runs today), Control elsewhere — a plain host-platform proxy. Only
 // safe for interactions that don't go through either in-page "mod" resolution below (e.g. a raw
@@ -41,4 +41,21 @@ export async function resolveEditorModKey(page: Page): Promise<"Meta" | "Control
 	const looksLikeMacToCodeMirror = await page.evaluate(() => navigator.platform.includes("Mac"))
 
 	return looksLikeMacToCodeMirror ? "Meta" : "Control"
+}
+
+// A Mod+click on `target` as the page binds it (resolveModKey), with the real pointer. One host and profile pair has no
+// such click: Chromium on macOS under a profile whose user agent is not a Mac's, where the page binds Control and
+// Chromium turns a Control+click into the secondary click (a context menu, no click). There alone the click is
+// dispatched to the target.
+export async function modClick(target: Locator): Promise<void> {
+	const page = target.page()
+	const mod = await resolveModKey(page)
+
+	if (mod === "Control" && process.platform === "darwin" && page.context().browser()?.browserType().name() === "chromium") {
+		await target.dispatchEvent("click", { ctrlKey: true })
+
+		return
+	}
+
+	await target.click({ modifiers: [mod], force: true })
 }

@@ -1,0 +1,868 @@
+{
+	"description": "Collection, Scripting.Dictionary, class modules (properties, methods, Me, Initialize/Terminate, default members), CallByName, CreateObject and TypeOf. Expected values are authored from documented VBA behaviour, not yet recorded in Office; record.ts records them.",
+	"verifyFirst": [
+		{
+			"snippet": "Dictionary Remove of a missing key",
+			"why": "The error number (32811) is observed behaviour of Scripting.Dictionary, not documented."
+		},
+		{
+			"snippet": "Set to a non-object needs an object",
+			"why": "Expected as a compile error (Object required) since Set needs an object expression; if Office compiles it, the run raises 424 instead."
+		}
+	],
+	"expressions": [
+		["TypeName(New Collection)", "String|Collection"],
+		["(New Collection).Count", "Long|0"],
+		["TypeName(CreateObject(\"Scripting.Dictionary\"))", "String|Dictionary"],
+		["CreateObject(\"Scripting.Dictionary\").Count", "Long|0"],
+		["TypeOf New Collection Is Collection", "Boolean|True"],
+		["TypeOf New Collection Is Object", "Boolean|True"],
+		["IsObject(CreateObject(\"Scripting.Dictionary\"))", "Boolean|True"],
+		["CreateObject(\"Scripting.Dictionary\").CompareMode", "Long|0"]
+	],
+	"programs": [
+		{
+			"id": "Collection Add, Count and Item",
+			"source": [
+				"Dim c As New Collection",
+				"c.Add \"a\"",
+				"c.Add \"b\"",
+				"c.Add \"c\"",
+				"Debug.Print c.Count; c(1); c.Item(2); c(3)"
+			],
+			"output": [" 3 abc"]
+		},
+		{
+			"id": "Collection keys are case-insensitive",
+			"source": ["Dim c As New Collection", "c.Add 10, \"Key\"", "Debug.Print c(\"key\"); c(\"KEY\"); c.Item(\"Key\")"],
+			"output": [" 10  10  10 "]
+		},
+		{
+			"id": "Collection Add Before and After",
+			"source": [
+				"Dim c As New Collection, v",
+				"c.Add \"b\"",
+				"c.Add \"a\", Before:=1",
+				"c.Add \"d\"",
+				"c.Add \"c\", After:=2",
+				"For Each v In c: Debug.Print v;: Next",
+				"Debug.Print"
+			],
+			"output": ["abcd"]
+		},
+		{
+			"id": "Collection Add with a key before a keyed item",
+			"source": ["Dim c As New Collection", "c.Add \"x\", \"kx\"", "c.Add \"y\", \"ky\", \"kx\"", "Debug.Print c(1); c(2)"],
+			"output": ["yx"]
+		},
+		{
+			"id": "Collection Remove by index and key",
+			"source": [
+				"Dim c As New Collection",
+				"c.Add \"a\", \"ka\"",
+				"c.Add \"b\", \"kb\"",
+				"c.Add \"c\", \"kc\"",
+				"c.Remove 1",
+				"c.Remove \"kc\"",
+				"Debug.Print c.Count; c(1)"
+			],
+			"output": [" 1 b"]
+		},
+		{
+			"id": "Collection duplicate key",
+			"source": [
+				"Dim c As New Collection",
+				"c.Add 1, \"k\"",
+				"On Error Resume Next",
+				"c.Add 2, \"K\"",
+				"Debug.Print Err.Number; c.Count"
+			],
+			"output": [" 457  1 "]
+		},
+		{
+			"id": "Collection missing key and index",
+			"source": [
+				"Dim c As New Collection, x",
+				"c.Add 1, \"k\"",
+				"On Error Resume Next",
+				"x = c(\"nope\")",
+				"Debug.Print Err.Number",
+				"Err.Clear",
+				"x = c(2)",
+				"Debug.Print Err.Number",
+				"Err.Clear",
+				"x = c(0)",
+				"Debug.Print Err.Number"
+			],
+			"output": [" 5 ", " 9 ", " 9 "]
+		},
+		{
+			"id": "Collection Remove of a missing item",
+			"source": [
+				"Dim c As New Collection",
+				"On Error Resume Next",
+				"c.Remove 1",
+				"Debug.Print Err.Number",
+				"Err.Clear",
+				"c.Remove \"k\"",
+				"Debug.Print Err.Number"
+			],
+			"output": [" 9 ", " 5 "]
+		},
+		{
+			"id": "Collection items are read-only",
+			"source": ["Dim c As New Collection", "c.Add 1", "On Error Resume Next", "c(1) = 2", "Debug.Print Err.Number <> 0; c(1)"],
+			"output": ["True 1 "]
+		},
+		{
+			"id": "Collection numeric text key",
+			"source": ["Dim c As New Collection", "c.Add \"first\"", "c.Add \"second\", \"1\"", "Debug.Print c(1); c(\"1\")"],
+			"output": ["firstsecond"]
+		},
+		{
+			"id": "Collection holds objects",
+			"source": [
+				"Dim outer As New Collection, inner As New Collection",
+				"inner.Add 5",
+				"outer.Add inner",
+				"Debug.Print outer(1).Count; outer(1)(1); TypeName(outer(1))"
+			],
+			"output": [" 1  5 Collection"]
+		},
+		{
+			"id": "Collection stores array copies",
+			"source": ["Dim c As New Collection, a", "a = Array(1, 2)", "c.Add a", "a(0) = 9", "Debug.Print c(1)(0)"],
+			"output": [" 1 "]
+		},
+		{
+			"id": "For Each over a Collection",
+			"source": [
+				"Dim c As New Collection, v, s As String",
+				"c.Add \"x\": c.Add \"y\": c.Add \"z\"",
+				"For Each v In c",
+				"s = s & v",
+				"Next",
+				"Debug.Print s"
+			],
+			"output": ["xyz"]
+		},
+		{
+			"id": "Collection of mixed types",
+			"source": [
+				"Dim c As New Collection",
+				"c.Add 1: c.Add \"two\": c.Add 3.5: c.Add True: c.Add Null",
+				"Debug.Print TypeName(c(1)); TypeName(c(2)); TypeName(c(3)); TypeName(c(4)); TypeName(c(5))"
+			],
+			"output": ["IntegerStringDoubleBooleanNull"]
+		},
+		{
+			"id": "Collection Count after removing everything",
+			"source": [
+				"Dim c As New Collection, i As Integer",
+				"For i = 1 To 5: c.Add i: Next",
+				"Do While c.Count > 0",
+				"c.Remove 1",
+				"Loop",
+				"Debug.Print c.Count"
+			],
+			"output": [" 0 "]
+		},
+		{
+			"id": "Dictionary Add, Item, Exists and Count",
+			"source": [
+				"Dim d As Object",
+				"Set d = CreateObject(\"Scripting.Dictionary\")",
+				"d.Add \"a\", 1",
+				"d.Add \"b\", 2",
+				"Debug.Print d.Count; d(\"a\"); d.Item(\"b\"); d.Exists(\"a\"); d.Exists(\"z\")"
+			],
+			"output": [" 2  1  2 TrueFalse"]
+		},
+		{
+			"id": "Dictionary keys are case-sensitive by default",
+			"source": [
+				"Dim d As Object",
+				"Set d = CreateObject(\"Scripting.Dictionary\")",
+				"d(\"Key\") = 1",
+				"d(\"key\") = 2",
+				"Debug.Print d.Count; d(\"Key\"); d(\"key\")"
+			],
+			"output": [" 2  1  2 "]
+		},
+		{
+			"id": "Dictionary TextCompare",
+			"source": [
+				"Dim d As Object",
+				"Set d = CreateObject(\"Scripting.Dictionary\")",
+				"d.CompareMode = vbTextCompare",
+				"d(\"Key\") = 1",
+				"d(\"KEY\") = 2",
+				"Debug.Print d.Count; d(\"key\")"
+			],
+			"output": [" 1  2 "]
+		},
+		{
+			"id": "Dictionary duplicate Add",
+			"source": [
+				"Dim d As Object",
+				"Set d = CreateObject(\"Scripting.Dictionary\")",
+				"d.Add \"a\", 1",
+				"On Error Resume Next",
+				"d.Add \"a\", 2",
+				"Debug.Print Err.Number; d(\"a\")"
+			],
+			"output": [" 457  1 "]
+		},
+		{
+			"id": "Dictionary Item of a missing key adds it",
+			"source": [
+				"Dim d As Object, x",
+				"Set d = CreateObject(\"Scripting.Dictionary\")",
+				"x = d(\"missing\")",
+				"Debug.Print d.Count; IsEmpty(x); d.Exists(\"missing\")"
+			],
+			"output": [" 1 TrueTrue"]
+		},
+		{
+			"id": "Dictionary Keys and Items keep insertion order",
+			"source": [
+				"Dim d As Object",
+				"Set d = CreateObject(\"Scripting.Dictionary\")",
+				"d(\"z\") = 1: d(\"a\") = 2: d(\"m\") = 3",
+				"Debug.Print Join(d.Keys, \",\"); \" \"; Join(d.Items, \",\")",
+				"Debug.Print UBound(d.Keys); d.Keys()(1); d.Items()(2)"
+			],
+			"output": ["z,a,m 1,2,3", " 2 a 3 "]
+		},
+		{
+			"id": "For Each over a Dictionary gives keys",
+			"source": [
+				"Dim d As Object, k, s As String",
+				"Set d = CreateObject(\"Scripting.Dictionary\")",
+				"d.Add \"x\", 10: d.Add \"y\", 20",
+				"For Each k In d",
+				"s = s & k & \"=\" & d(k) & \";\"",
+				"Next",
+				"Debug.Print s"
+			],
+			"output": ["x=10;y=20;"]
+		},
+		{
+			"id": "Dictionary Remove and RemoveAll",
+			"source": [
+				"Dim d As Object",
+				"Set d = CreateObject(\"Scripting.Dictionary\")",
+				"d.Add 1, \"a\": d.Add 2, \"b\": d.Add 3, \"c\"",
+				"d.Remove 2",
+				"Debug.Print d.Count; Join(d.Items, \"\")",
+				"d.RemoveAll",
+				"Debug.Print d.Count"
+			],
+			"output": [" 2 ac", " 0 "]
+		},
+		{
+			"id": "Dictionary Remove of a missing key",
+			"source": [
+				"Dim d As Object",
+				"Set d = CreateObject(\"Scripting.Dictionary\")",
+				"On Error Resume Next",
+				"d.Remove \"x\"",
+				"Debug.Print Err.Number"
+			],
+			"output": [" 32811 "]
+		},
+		{
+			"id": "Dictionary Key renames a key",
+			"source": [
+				"Dim d As Object",
+				"Set d = CreateObject(\"Scripting.Dictionary\")",
+				"d.Add \"old\", 1",
+				"d.Key(\"old\") = \"new\"",
+				"Debug.Print d.Exists(\"old\"); d.Exists(\"new\"); d(\"new\")"
+			],
+			"output": ["FalseTrue 1 "]
+		},
+		{
+			"id": "Dictionary numeric and string keys differ",
+			"source": [
+				"Dim d As Object",
+				"Set d = CreateObject(\"Scripting.Dictionary\")",
+				"d(1) = \"number\"",
+				"d(\"1\") = \"text\"",
+				"Debug.Print d.Count; d(1); d(\"1\")"
+			],
+			"output": [" 2 numbertext"]
+		},
+		{
+			"id": "Dictionary counts words",
+			"source": [
+				"Dim d As Object, w",
+				"Set d = CreateObject(\"Scripting.Dictionary\")",
+				"For Each w In Split(\"a b a c b a\")",
+				"d(w) = d(w) + 1",
+				"Next",
+				"Debug.Print d(\"a\"); d(\"b\"); d(\"c\"); d.Count"
+			],
+			"output": [" 3  2  1  3 "]
+		},
+		{
+			"id": "Dictionary holds objects",
+			"source": [
+				"Dim d As Object, c As New Collection",
+				"Set d = CreateObject(\"Scripting.Dictionary\")",
+				"c.Add 1",
+				"d.Add \"c\", c",
+				"Debug.Print d(\"c\").Count; TypeName(d(\"c\"))"
+			],
+			"output": [" 1 Collection"]
+		},
+		{
+			"id": "Dictionary CompareMode cannot change once filled",
+			"source": [
+				"Dim d As Object",
+				"Set d = CreateObject(\"Scripting.Dictionary\")",
+				"d.Add \"a\", 1",
+				"On Error Resume Next",
+				"d.CompareMode = vbTextCompare",
+				"Debug.Print Err.Number"
+			],
+			"output": [" 5 "]
+		},
+		{
+			"id": "New Scripting.Dictionary",
+			"source": ["Dim d As New Scripting.Dictionary", "d.Add \"k\", \"v\"", "Debug.Print d(\"k\"); TypeName(d)"],
+			"output": ["vDictionary"]
+		},
+		{
+			"id": "class with properties and methods",
+			"module": [
+				"Sub Main()",
+				"Dim a As New Account",
+				"a.Owner = \"Ann\"",
+				"a.Deposit 100",
+				"a.Deposit 50",
+				"Debug.Print a.Owner; a.Balance",
+				"End Sub"
+			],
+			"modules": [
+				{
+					"name": "Account",
+					"kind": "class",
+					"source": [
+						"Public Owner As String",
+						"Private mBalance As Currency",
+						"Public Sub Deposit(amount As Currency)",
+						"mBalance = mBalance + amount",
+						"End Sub",
+						"Public Property Get Balance() As Currency",
+						"Balance = mBalance",
+						"End Property"
+					]
+				}
+			],
+			"output": ["Ann 150 "]
+		},
+		{
+			"id": "Property Let validates",
+			"module": [
+				"Sub Main()",
+				"Dim t As New Temp",
+				"t.Celsius = 100",
+				"Debug.Print t.Fahrenheit",
+				"On Error Resume Next",
+				"t.Celsius = -300",
+				"Debug.Print Err.Number; t.Celsius",
+				"End Sub"
+			],
+			"modules": [
+				{
+					"name": "Temp",
+					"kind": "class",
+					"source": [
+						"Private c As Double",
+						"Public Property Let Celsius(v As Double)",
+						"If v < -273.15 Then Err.Raise 5",
+						"c = v",
+						"End Property",
+						"Public Property Get Celsius() As Double",
+						"Celsius = c",
+						"End Property",
+						"Public Property Get Fahrenheit() As Double",
+						"Fahrenheit = c * 9 / 5 + 32",
+						"End Property"
+					]
+				}
+			],
+			"output": [" 212 ", " 5  100 "]
+		},
+		{
+			"id": "Property Set of an object",
+			"module": [
+				"Sub Main()",
+				"Dim h As New Holder, c As New Collection",
+				"c.Add 1",
+				"Set h.Items = c",
+				"Debug.Print h.Items.Count; h.Items Is c",
+				"End Sub"
+			],
+			"modules": [
+				{
+					"name": "Holder",
+					"kind": "class",
+					"source": [
+						"Private mItems As Collection",
+						"Public Property Set Items(v As Collection)",
+						"Set mItems = v",
+						"End Property",
+						"Public Property Get Items() As Collection",
+						"Set Items = mItems",
+						"End Property"
+					]
+				}
+			],
+			"output": [" 1 True"]
+		},
+		{
+			"id": "Class_Initialize runs on creation",
+			"module": ["Sub Main()", "Dim a As Widget", "Debug.Print \"declared\"", "Set a = New Widget", "Debug.Print a.Id", "End Sub"],
+			"modules": [
+				{
+					"name": "Widget",
+					"kind": "class",
+					"source": ["Public Id As Integer", "Private Sub Class_Initialize()", "Debug.Print \"init\"", "Id = 7", "End Sub"]
+				}
+			],
+			"output": ["declared", "init", " 7 "]
+		},
+		{
+			"id": "As New creates on first use",
+			"module": ["Sub Main()", "Dim a As New Widget", "Debug.Print \"declared\"", "Debug.Print a.Id", "End Sub"],
+			"modules": [
+				{
+					"name": "Widget",
+					"kind": "class",
+					"source": ["Public Id As Integer", "Private Sub Class_Initialize()", "Debug.Print \"init\"", "Id = 7", "End Sub"]
+				}
+			],
+			"output": ["declared", "init", " 7 "]
+		},
+		{
+			"id": "Class_Terminate runs when the last reference goes",
+			"module": [
+				"Sub Main()",
+				"Dim a As Widget, b As Widget",
+				"Set a = New Widget",
+				"Set b = a",
+				"Set a = Nothing",
+				"Debug.Print \"still held\"",
+				"Set b = Nothing",
+				"Debug.Print \"released\"",
+				"End Sub"
+			],
+			"modules": [
+				{ "name": "Widget", "kind": "class", "source": ["Private Sub Class_Terminate()", "Debug.Print \"terminate\"", "End Sub"] }
+			],
+			"output": ["still held", "terminate", "released"]
+		},
+		{
+			"id": "Class_Terminate runs when a local goes out of scope",
+			"module": ["Sub Use()", "Dim w As New Widget", "w.Touch", "End Sub", "Sub Main()", "Use", "Debug.Print \"after\"", "End Sub"],
+			"modules": [
+				{
+					"name": "Widget",
+					"kind": "class",
+					"source": [
+						"Public Sub Touch()",
+						"Debug.Print \"touch\"",
+						"End Sub",
+						"Private Sub Class_Terminate()",
+						"Debug.Print \"terminate\"",
+						"End Sub"
+					]
+				}
+			],
+			"output": ["touch", "terminate", "after"]
+		},
+		{
+			"id": "Me refers to the instance",
+			"module": ["Sub Main()", "Dim n As New Node", "n.Value = 3", "Debug.Print n.Twice(); n.Self Is n", "End Sub"],
+			"modules": [
+				{
+					"name": "Node",
+					"kind": "class",
+					"source": [
+						"Public Value As Integer",
+						"Public Function Twice() As Integer",
+						"Twice = Me.Value * 2",
+						"End Function",
+						"Public Function Self() As Node",
+						"Set Self = Me",
+						"End Function"
+					]
+				}
+			],
+			"output": [" 6 True"]
+		},
+		{
+			"id": "objects are references",
+			"module": ["Sub Main()", "Dim a As New Node, b As Node", "Set b = a", "b.Value = 9", "Debug.Print a.Value", "End Sub"],
+			"modules": [{ "name": "Node", "kind": "class", "source": ["Public Value As Integer"] }],
+			"output": [" 9 "]
+		},
+		{
+			"id": "objects passed ByVal still share the instance",
+			"module": [
+				"Sub Change(ByVal n As Node)",
+				"n.Value = 5",
+				"Set n = New Node",
+				"n.Value = 6",
+				"End Sub",
+				"Sub Main()",
+				"Dim a As New Node",
+				"Change a",
+				"Debug.Print a.Value",
+				"End Sub"
+			],
+			"modules": [{ "name": "Node", "kind": "class", "source": ["Public Value As Integer"] }],
+			"output": [" 5 "]
+		},
+		{
+			"id": "objects passed ByRef can be replaced",
+			"module": [
+				"Sub Replace1(n As Node)",
+				"Set n = New Node",
+				"n.Value = 6",
+				"End Sub",
+				"Sub Main()",
+				"Dim a As New Node",
+				"a.Value = 1",
+				"Replace1 a",
+				"Debug.Print a.Value",
+				"End Sub"
+			],
+			"modules": [{ "name": "Node", "kind": "class", "source": ["Public Value As Integer"] }],
+			"output": [" 6 "]
+		},
+		{
+			"id": "linked list of class instances",
+			"module": [
+				"Sub Main()",
+				"Dim head As Node, n As Node, i As Integer, s As String",
+				"For i = 3 To 1 Step -1",
+				"Set n = New Node",
+				"n.Value = i",
+				"Set n.NextNode = head",
+				"Set head = n",
+				"Next",
+				"Set n = head",
+				"Do Until n Is Nothing",
+				"s = s & n.Value",
+				"Set n = n.NextNode",
+				"Loop",
+				"Debug.Print s",
+				"End Sub"
+			],
+			"modules": [{ "name": "Node", "kind": "class", "source": ["Public Value As Integer", "Public NextNode As Node"] }],
+			"output": ["123"]
+		},
+		{
+			"id": "TypeName and TypeOf of a class instance",
+			"module": [
+				"Sub Main()",
+				"Dim n As New Node, o As Object",
+				"Set o = n",
+				"Debug.Print TypeName(n); TypeName(o); TypeOf o Is Node; TypeOf o Is Collection",
+				"End Sub"
+			],
+			"modules": [{ "name": "Node", "kind": "class", "source": ["Public Value As Integer"] }],
+			"output": ["NodeNodeTrueFalse"]
+		},
+		{
+			"id": "late-bound call to an Object variable",
+			"module": ["Sub Main()", "Dim o As Object", "Set o = New Greeter", "Debug.Print o.Hello(\"you\")", "End Sub"],
+			"modules": [
+				{
+					"name": "Greeter",
+					"kind": "class",
+					"source": ["Public Function Hello(who As String) As String", "Hello = \"hello \" & who", "End Function"]
+				}
+			],
+			"output": ["hello you"]
+		},
+		{
+			"id": "late-bound call to a missing member",
+			"module": [
+				"Sub Main()",
+				"Dim o As Object",
+				"Set o = New Greeter",
+				"On Error Resume Next",
+				"o.Missing",
+				"Debug.Print Err.Number",
+				"End Sub"
+			],
+			"modules": [
+				{
+					"name": "Greeter",
+					"kind": "class",
+					"source": ["Public Function Hello(who As String) As String", "Hello = \"hello \" & who", "End Function"]
+				}
+			],
+			"output": [" 438 "]
+		},
+		{
+			"id": "private members are not reachable",
+			"module": [
+				"Sub Main()",
+				"Dim o As Object",
+				"Set o = New Secret",
+				"On Error Resume Next",
+				"Debug.Print o.Hidden",
+				"Debug.Print Err.Number",
+				"End Sub"
+			],
+			"modules": [
+				{ "name": "Secret", "kind": "class", "source": ["Private Function Hidden() As Integer", "Hidden = 1", "End Function"] }
+			],
+			"output": [" 438 "]
+		},
+		{
+			"id": "class module state is per instance",
+			"module": [
+				"Sub Main()",
+				"Dim a As New Counter, b As New Counter",
+				"a.Bump: a.Bump: b.Bump",
+				"Debug.Print a.Count; b.Count",
+				"End Sub"
+			],
+			"modules": [
+				{
+					"name": "Counter",
+					"kind": "class",
+					"source": [
+						"Private n As Long",
+						"Public Sub Bump()",
+						"n = n + 1",
+						"End Sub",
+						"Public Property Get Count() As Long",
+						"Count = n",
+						"End Property"
+					]
+				}
+			],
+			"output": [" 2  1 "]
+		},
+		{
+			"id": "default member through the VB_UserMemId attribute",
+			"module": ["Sub Main()", "Dim c As New Box", "c.Value = 4", "Debug.Print c + 1", "End Sub"],
+			"modules": [
+				{
+					"name": "Box",
+					"kind": "class",
+					"source": [
+						"Private v As Long",
+						"Public Property Get Value() As Long",
+						"Attribute Value.VB_UserMemId = 0",
+						"Value = v",
+						"End Property",
+						"Public Property Let Value(n As Long)",
+						"v = n",
+						"End Property"
+					]
+				}
+			],
+			"output": [" 5 "]
+		},
+		{
+			"id": "class collection wrapper",
+			"module": ["Sub Main()", "Dim s As New Stack", "s.Push 1: s.Push 2: s.Push 3", "Debug.Print s.Pop; s.Pop; s.Size", "End Sub"],
+			"modules": [
+				{
+					"name": "Stack",
+					"kind": "class",
+					"source": [
+						"Private items As New Collection",
+						"Public Sub Push(v)",
+						"items.Add v",
+						"End Sub",
+						"Public Function Pop()",
+						"Pop = items(items.Count)",
+						"items.Remove items.Count",
+						"End Function",
+						"Public Property Get Size() As Long",
+						"Size = items.Count",
+						"End Property"
+					]
+				}
+			],
+			"output": [" 3  2  1 "]
+		},
+		{
+			"id": "CallByName methods and properties",
+			"module": [
+				"Sub Main()",
+				"Dim c As New Collection, n As New Node",
+				"CallByName c, \"Add\", VbMethod, \"x\"",
+				"Debug.Print CallByName(c, \"Count\", VbGet)",
+				"CallByName n, \"Value\", VbLet, 12",
+				"Debug.Print CallByName(n, \"Value\", VbGet); n.Value",
+				"End Sub"
+			],
+			"modules": [{ "name": "Node", "kind": "class", "source": ["Public Value As Integer"] }],
+			"output": [" 1 ", " 12  12 "]
+		},
+		{
+			"id": "CallByName of a missing member",
+			"source": ["Dim c As New Collection", "On Error Resume Next", "CallByName c, \"Nope\", VbMethod", "Debug.Print Err.Number"],
+			"output": [" 438 "]
+		},
+		{
+			"id": "CreateObject of FileSystemObject",
+			"source": [
+				"Dim o As Object",
+				"On Error Resume Next",
+				"Set o = CreateObject(\"Scripting.FileSystemObject\")",
+				"Debug.Print Err.Number = 0; o Is Nothing"
+			],
+			"output": ["TrueFalse"]
+		},
+		{
+			"id": "CreateObject of an unknown class",
+			"source": ["Dim o As Object", "On Error Resume Next", "Set o = CreateObject(\"No.Such.Class\")", "Debug.Print Err.Number"],
+			"output": [" 429 "]
+		},
+		{
+			"id": "member names that are JavaScript object keys",
+			"source": [
+				"Dim d As Object, k",
+				"Set d = CreateObject(\"Scripting.Dictionary\")",
+				"For Each k In Array(\"constructor\", \"__proto__\", \"prototype\", \"toString\", \"valueOf\", \"hasOwnProperty\")",
+				"d(k) = Len(k)",
+				"Next",
+				"Debug.Print d.Count; d(\"__proto__\"); d(\"constructor\"); d.Exists(\"toString\"); d.Exists(\"__defineGetter__\")"
+			],
+			"output": [" 6  9  11 TrueFalse"]
+		},
+		{
+			"id": "Collection keys that are JavaScript object keys",
+			"source": [
+				"Dim c As New Collection",
+				"c.Add 1, \"__proto__\"",
+				"c.Add 2, \"constructor\"",
+				"Debug.Print c(\"__PROTO__\"); c(\"Constructor\"); c.Count"
+			],
+			"output": [" 1  2  2 "]
+		},
+		{
+			"id": "variables named like JavaScript keys",
+			"source": [
+				"Dim constructor As Integer, prototype As String, valueOf",
+				"constructor = 1",
+				"prototype = \"p\"",
+				"valueOf = 2.5",
+				"Debug.Print constructor; prototype; valueOf"
+			],
+			"output": [" 1 p 2.5 "]
+		},
+		{
+			"id": "With on an object",
+			"source": ["Dim c As New Collection", "With c", ".Add \"a\"", ".Add \"b\"", "Debug.Print .Count; .Item(2)", "End With"],
+			"output": [" 2 b"]
+		},
+		{
+			"id": "With New",
+			"source": ["With New Collection", ".Add 1", "Debug.Print .Count", "End With"],
+			"output": [" 1 "]
+		},
+		{
+			"id": "Nothing comparisons",
+			"source": ["Dim a As Object, c As New Collection", "Debug.Print a Is Nothing; c Is Nothing; Nothing Is Nothing"],
+			"output": ["TrueFalseTrue"]
+		},
+		{
+			"id": "Set to a non-object needs an object",
+			"source": ["Dim o As Object", "Set o = 5"],
+			"output": ["!compile"]
+		},
+		{
+			"id": "Variant holding an object",
+			"source": ["Dim v", "Set v = New Collection", "v.Add 1", "Debug.Print IsObject(v); TypeName(v); v.Count"],
+			"output": ["TrueCollection 1 "]
+		},
+		{
+			"id": "Class_Initialize and Terminate order for two instances",
+			"module": [
+				"Sub Main()",
+				"Dim a As Tracker, b As Tracker",
+				"Set a = New Tracker: a.Name = \"a\"",
+				"Set b = New Tracker: b.Name = \"b\"",
+				"Set b = Nothing",
+				"Set a = Nothing",
+				"Debug.Print \"done\"",
+				"End Sub"
+			],
+			"modules": [
+				{
+					"name": "Tracker",
+					"kind": "class",
+					"source": [
+						"Public Name As String",
+						"Private Sub Class_Initialize()",
+						"Debug.Print \"init\"",
+						"End Sub",
+						"Private Sub Class_Terminate()",
+						"Debug.Print \"term \" & Name",
+						"End Sub"
+					]
+				}
+			],
+			"output": ["init", "init", "term b", "term a", "done"]
+		},
+		{
+			"id": "class method with Optional and ParamArray",
+			"module": ["Sub Main()", "Dim m As New MathX", "Debug.Print m.Add(1); m.Add(1, 2); m.Sum(1, 2, 3)", "End Sub"],
+			"modules": [
+				{
+					"name": "MathX",
+					"kind": "class",
+					"source": [
+						"Public Function Add(a As Long, Optional b As Long = 10) As Long",
+						"Add = a + b",
+						"End Function",
+						"Public Function Sum(ParamArray xs()) As Long",
+						"Dim x",
+						"For Each x In xs: Sum = Sum + x: Next",
+						"End Function"
+					]
+				}
+			],
+			"output": [" 11  3  6 "]
+		},
+		{
+			"id": "Friend members are callable inside the project",
+			"module": ["Sub Main()", "Dim f As New Pal", "Debug.Print f.Hi()", "End Sub"],
+			"modules": [{ "name": "Pal", "kind": "class", "source": ["Friend Function Hi() As String", "Hi = \"hi\"", "End Function"] }],
+			"output": ["hi"]
+		},
+		{
+			"id": "Collection inside a class keeps instances alive",
+			"module": [
+				"Sub Main()",
+				"Dim bag As New Collection",
+				"bag.Add New Tracker",
+				"bag(1).Name = \"x\"",
+				"Debug.Print \"stored\"",
+				"bag.Remove 1",
+				"Debug.Print \"removed\"",
+				"End Sub"
+			],
+			"modules": [
+				{
+					"name": "Tracker",
+					"kind": "class",
+					"source": ["Public Name As String", "Private Sub Class_Terminate()", "Debug.Print \"term \" & Name", "End Sub"]
+				}
+			],
+			"output": ["stored", "term x", "removed"]
+		}
+	]
+}

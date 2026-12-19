@@ -8,6 +8,7 @@ import {
 	type ZipOpenOptions,
 	type ZipPlan
 } from "../opc/index"
+import { NO_MACRO_FACTS, type MacroFacts } from "../macros/types"
 import { FLAG_ENCRYPTED, METHOD_STORED } from "../opc/zipReader"
 import { decodeUtf8, encodeUtf8, parseXml, parseXmlSliced, XmlError, type XmlDocument } from "../xml/index"
 import { OdfError, type OdfOpenFailure } from "./errors"
@@ -90,6 +91,8 @@ export interface OdfFacts {
 	readonly signed: boolean
 	// Basic or script libraries in the package, kept and never run.
 	readonly macros: boolean
+	// Which: Basic/ libraries, Scripts/ (Python, JavaScript, BeanShell).
+	readonly macroFacts: MacroFacts
 	readonly issues: readonly OdfPackageIssue[]
 }
 
@@ -264,7 +267,9 @@ export class OdfPackage {
 		}
 
 		const signed = archive.get("META-INF/documentsignatures.xml") !== undefined
-		const macros = archive.entries.some(entry => entry.name.startsWith("Basic/") || entry.name.startsWith("Scripts/"))
+		const basic = archive.entries.some(entry => entry.name.startsWith("Basic/"))
+		const scripts = archive.entries.some(entry => entry.name.startsWith("Scripts/"))
+		const macros = basic || scripts
 
 		return new OdfPackage(archive, manifest, {
 			kind: type.kind,
@@ -274,6 +279,7 @@ export class OdfPackage {
 			mimetype,
 			signed,
 			macros,
+			macroFacts: { ...NO_MACRO_FACTS, basic, scripts },
 			issues
 		})
 	}

@@ -1,4 +1,5 @@
 import { CfbError, CfbFile, cfbBytes, type CfbEntry, type CfbWriteEntry, isCompoundFile } from "../cfb/index"
+import { NO_MACRO_FACTS, VBA_MACRO_FACTS, type MacroFacts } from "../macros/types"
 import { upperName } from "../cfb/reader"
 import { isEncryptedContainer } from "../encryption/container"
 import { bytesSource, type ByteSource } from "../opc/io"
@@ -157,6 +158,8 @@ export interface DocFile {
 	readonly encryption: DocCipherScheme | undefined
 	// The file holds a VBA project: its Macros storage holds a VBA storage ([MS-DOC] Macros storage, [MS-OVBA]).
 	readonly macros: boolean
+	// What macros the file holds, for the macro notice: any Macros storage counts, read or not.
+	readonly macroFacts: MacroFacts
 	// The VBA project as a compound file of its own, the Macros storage's entries at its root (what a macro-enabled
 	// package holds as vbaProject.bin, [MS-OVBA] §2.2), with the project's signature streams apart; undefined when
 	// there is none, the file is encrypted (its Macros storage is not decrypted here), or the storage cannot be read or
@@ -262,6 +265,7 @@ export async function readDocFile(source: ByteSource, options: DocReadOptions = 
 		table: tableBytes,
 		encryption,
 		macros,
+		macroFacts: macros || cfb.entry(["Macros"]) !== undefined ? VBA_MACRO_FACTS : NO_MACRO_FACTS,
 		async vbaProject(): Promise<DocVbaProject | undefined> {
 			const storage = cfb.entry(["Macros"])
 

@@ -9,8 +9,8 @@ import { OLDER_SCENARIO, olderFor, runsOlder } from "./olderPlan.ts"
 //   PLATFORMS   comma-separated subset of windows,mac,linux (default all)
 //   PROFILE     release | nightly | custom; empty means nightly for a scheduled run, custom otherwise
 //   SIGNED      true | false: sign every build (release and custom); nightly signs macOS only, never notarized
-//   SCENARIOS   comma-separated subset of previous,legacy,older,update-kill,update-flow,keyring,dragout,openinapp
-//               (default previous,legacy);
+//   SCENARIOS   comma-separated subset of previous,legacy,older,update-kill,update-flow,keyring,dragout,openinapp,
+//               macroframe (default previous,legacy);
 //               LEGACY=false drops legacy and older. older (3.0.47 -> N, scripts/ci/olderPlan.ts) runs at release and
 //               one night a week with legacy, by hand only when named. update-kill (N-1's installer killed mid-install,
 //               install depth) runs in every release run and when named; never at night, and not for rpm.
@@ -22,7 +22,8 @@ import { OLDER_SCENARIO, olderFor, runsOlder } from "./olderPlan.ts"
 //               where DEEP_READY lists it in every nightly and release run that is not at install depth, by hand when
 //               named; where only DEEP_TRIAL lists it, in a custom deep run that names it and the entry in FORMATS.
 //               openinapp (chain O, files opened in their default app, seeded) is planned the same way, on Windows and
-//               macOS only: Linux runners have no default app for xdg-open to open a file with
+//               macOS only: Linux runners have no default app for xdg-open to open a file with. macroframe (chain M,
+//               the macro sandbox frame in the shell, seeded) is planned the same way, on every OS
 //   FORMATS     custom only: entries such as win-x64-nsis,linux-x64-deb (default all)
 //   DEPTH       auto | install | deep: auto takes the profile's deep entries, deep those of a release (and any
 //               DEEP_TRIAL entry FORMATS names)
@@ -90,6 +91,8 @@ export interface TestEntry extends Entry {
 	dragout: boolean
 	// Chain O on this entry (scripts/ci/e2e/chains/openInApp.ts): seeded with the run's session, never a form sign-in.
 	openinapp: boolean
+	// Chain M on this entry (scripts/ci/e2e/chains/macroFrame.ts): seeded with the run's session, never a form sign-in.
+	macroframe: boolean
 	stagger: number
 	spike: Spike | ""
 	// Scenario update-kill (scripts/ci/e2e/updateKill.ts).
@@ -101,7 +104,7 @@ export interface TestEntry extends Entry {
 	// N-1 -> N runs the update fault launch first (scripts/ci/e2e/updateFaults.ts); E2E_UPDATE_FAULTS=0 skips it.
 	updateFaults: boolean
 	// "" for the entry's job; else a further job (splitJob), named by what it runs ("legacy", "update-kill", "older",
-	// "keyring", "dragout", "openinapp", "update-flow" or a combination such as "legacy-update-kill-dragout").
+	// "keyring", "dragout", "openinapp", "macroframe", "update-flow" or a combination such as "legacy-update-kill-dragout").
 	lane: string
 	// The job's timeout-minutes (jobMinutes).
 	timeout: number
@@ -217,9 +220,9 @@ const deepEntries: Record<Profile, readonly string[]> = {
 	custom: ["win-x64-nsis", "mac-arm64-dmg", "linux-x64-deb"]
 }
 // Which deep chains are built so far, per entry; the rest of a deep request runs at install depth, with a notice.
-// dragout and openinapp are chains D and O, which need no update and run beside the update scenarios (or alone) on the
+// dragout, openinapp and macroframe are chains D, O and M, which need no update and run beside the update scenarios (or alone) on the
 // entries listed.
-export type DeepChain = "previous" | "legacy" | "dragout" | "openinapp"
+export type DeepChain = "previous" | "legacy" | "dragout" | "openinapp" | "macroframe"
 export type DeepScenarios = Readonly<Record<string, readonly DeepChain[]>>
 
 export interface DeepReadiness {
@@ -239,11 +242,15 @@ export const DEEP_READY: DeepScenarios = {
 	"linux-arm64-AppImage": ["previous", "legacy"]
 }
 // Deep chains being brought up: deep only when a custom run names the entry in FORMATS with DEPTH deep, so nightly and
-// release runs stay on what is proven. Chains D and O move to DEEP_READY once they have passed on an entry. Chain O is
-// never on Linux: the runners have no default app for xdg-open to open its file with.
-export const DEEP_TRIAL: DeepScenarios = {}
+// release runs stay on what is proven. Chains D, O and M move to DEEP_READY once they have passed on an entry. Chain O
+// is never on Linux: the runners have no default app for xdg-open to open its file with.
+export const DEEP_TRIAL: DeepScenarios = {
+	"win-x64-nsis": ["macroframe"],
+	"mac-arm64-dmg": ["macroframe"],
+	"linux-x64-deb": ["macroframe"]
+}
 // The chains that need no update, seeded with the run's session, by their letter in notices.
-const SIDE_CHAINS = { dragout: "D", openinapp: "O" } as const
+const SIDE_CHAINS = { dragout: "D", openinapp: "O", macroframe: "M" } as const
 type SideChain = keyof typeof SIDE_CHAINS
 // Seconds between the UI sign-ins of parallel deep jobs.
 const STAGGER_SECONDS = 20
@@ -277,6 +284,7 @@ export const STEP_MINUTES = {
 	keyring: 45,
 	dragout: 45,
 	openinapp: 45,
+	macroframe: 30,
 	spike: 20,
 	install: 35
 } as const
@@ -297,6 +305,7 @@ export type JobParts = Pick<
 	| "keyring"
 	| "dragout"
 	| "openinapp"
+	| "macroframe"
 	| "updateKill"
 	| "updateFlow"
 	| "spike"
@@ -311,6 +320,7 @@ export function jobMinutes(parts: JobParts): number {
 		parts.keyring ? STEP_MINUTES.keyring : 0,
 		parts.dragout ? STEP_MINUTES.dragout : 0,
 		parts.openinapp ? STEP_MINUTES.openinapp : 0,
+		parts.macroframe ? STEP_MINUTES.macroframe : 0,
 		parts.updateKill ? STEP_MINUTES.updateKill : 0,
 		parts.updateFlow ? STEP_MINUTES.updateFlow : 0,
 		parts.spike !== "" && !parts.deepPrevious ? STEP_MINUTES.spike : 0
@@ -321,12 +331,20 @@ export function jobMinutes(parts: JobParts): number {
 
 // An entry's jobs, each on a runner of its own (they share nothing but the build). Where chain P runs deep it has the
 // first job to itself, so the longest chain is not lengthened by the others; chain L, update-kill and the rest take a
-// second, and where that overruns JOB_MAX_MINUTES, the 3.0.47 chain, chains K, D and O and update-flow a third.
+// second, and where that overruns JOB_MAX_MINUTES, the 3.0.47 chain, chains K, D, O and M and update-flow a third.
 // Elsewhere one job, or where it overruns JOB_MAX_MINUTES, those in a second.
 export function splitJob(parts: JobParts): JobParts[] {
-	const noSide = { older: false, deepOlder: false, keyring: false, dragout: false, openinapp: false, updateFlow: false }
+	const noSide = {
+		older: false,
+		deepOlder: false,
+		keyring: false,
+		dragout: false,
+		openinapp: false,
+		macroframe: false,
+		updateFlow: false
+	}
 	const noUpdate = { previous: false, legacy: false, deepPrevious: false, deepLegacy: false, updateKill: false }
-	const side = parts.older || parts.keyring || parts.dragout || parts.openinapp || parts.updateFlow
+	const side = parts.older || parts.keyring || parts.dragout || parts.openinapp || parts.macroframe || parts.updateFlow
 
 	if (parts.deepPrevious && (parts.legacy || parts.updateKill || side)) {
 		const chainP = { ...parts, ...noSide, legacy: false, deepLegacy: false, updateKill: false }
@@ -355,6 +373,7 @@ function laneOf(parts: JobParts): string {
 		parts.keyring ? "keyring" : "",
 		parts.dragout ? "dragout" : "",
 		parts.openinapp ? "openinapp" : "",
+		parts.macroframe ? "macroframe" : "",
 		parts.updateFlow ? "update-flow" : ""
 	]
 		.filter(part => part !== "")
@@ -433,11 +452,12 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 				item !== "update-flow" &&
 				item !== "keyring" &&
 				item !== "dragout" &&
-				item !== "openinapp"
+				item !== "openinapp" &&
+				item !== "macroframe"
 		)
 	) {
 		invalid(
-			`SCENARIOS must list some of previous, legacy, older, update-kill, update-flow, keyring, dragout, openinapp (got "${input.scenarios}")`
+			`SCENARIOS must list some of previous, legacy, older, update-kill, update-flow, keyring, dragout, openinapp, macroframe (got "${input.scenarios}")`
 		)
 	}
 
@@ -503,7 +523,7 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 	const keyring = spike === "" && depth !== "install" && (profile === "custom" ? scenarios.includes("keyring") : true)
 	const keyringOn = (entry: Entry) => keyring && idOf(entry) === KEYRING_ENTRY
 	const trial = profile === "custom" && depth === "deep"
-	// Chains D and O: asked for at night and at release (where DEEP_READY lists them), by hand when named; never at
+	// Chains D, O and M: asked for at night and at release (where DEEP_READY lists them), by hand when named; never at
 	// install depth.
 	const asked = (chain: SideChain) => spike === "" && depth !== "install" && (profile === "custom" ? scenarios.includes(chain) : true)
 	const sideOn = (chain: SideChain, entry: Entry) => {
@@ -515,7 +535,7 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 				(trial && formats.includes(id) && readiness.trial[id]?.includes(chain) === true))
 		)
 	}
-	const side = asked("dragout") || asked("openinapp")
+	const side = asked("dragout") || asked("openinapp") || asked("macroframe")
 
 	if (
 		chosen.length === 0 ||
@@ -529,7 +549,7 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 		chosen.splice(0, chosen.length, ...chosen.filter(entry => killed(entry) || flowOn(entry)))
 	}
 
-	// Chain D or O named by hand on an entry it is only being brought up on.
+	// Chain D, O or M named by hand on an entry it is only being brought up on.
 	for (const chain of Object.keys(SIDE_CHAINS) as SideChain[]) {
 		if (profile === "custom" && asked(chain)) {
 			const waiting = chosen
@@ -597,12 +617,13 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 			flowOn(item.entry) ||
 			keyringOn(item.entry) ||
 			sideOn("dragout", item.entry) ||
-			sideOn("openinapp", item.entry)
+			sideOn("openinapp", item.entry) ||
+			sideOn("macroframe", item.entry)
 	)
 
 	if (running.length === 0) {
 		invalid(
-			`nothing to test: keyring runs on ${KEYRING_ENTRY} only; dragout runs where DEEP_READY lists it, or with depth deep on the DEEP_TRIAL entries named in formats, and openinapp likewise (never on Linux)`
+			`nothing to test: keyring runs on ${KEYRING_ENTRY} only; dragout runs where DEEP_READY lists it, or with depth deep on the DEEP_TRIAL entries named in formats, openinapp (never on Linux) and macroframe likewise`
 		)
 	}
 
@@ -636,6 +657,7 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 			keyring: keyringOn(entry),
 			dragout: sideOn("dragout", entry),
 			openinapp: sideOn("openinapp", entry),
+			macroframe: sideOn("macroframe", entry),
 			updateKill: killed(entry),
 			updateFlow: flowOn(entry),
 			spike
@@ -660,7 +682,7 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 			...entry,
 			signed: sign[entry.os],
 			...job,
-			deep: job.deepPrevious || job.deepLegacy || job.deepOlder || job.keyring || job.dragout || job.openinapp,
+			deep: job.deepPrevious || job.deepLegacy || job.deepOlder || job.keyring || job.dragout || job.openinapp || job.macroframe,
 			signInPrevious,
 			signInLegacy,
 			signInOlder,
@@ -687,8 +709,10 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 		.filter(os => tests.some(entry => entry.os === os))
 		.map((os): BuildEntry => ({ os, runner: builders[os], sign: sign[os] }))
 
-	// Chain K signs nothing in and reaches no cloud; chains D and O are seeded with the session and reach the cloud.
-	const session = tests.some(entry => entry.deepPrevious || entry.deepLegacy || entry.deepOlder || entry.dragout || entry.openinapp)
+	// Chain K signs nothing in and reaches no cloud; chains D, O and M are seeded with the session and reach the cloud.
+	const session = tests.some(
+		entry => entry.deepPrevious || entry.deepLegacy || entry.deepOlder || entry.dragout || entry.openinapp || entry.macroframe
+	)
 	// Spike s7 signs in through the 4.x form on its own.
 	let logins =
 		(session ? SESSION_SLOTS : 0) +

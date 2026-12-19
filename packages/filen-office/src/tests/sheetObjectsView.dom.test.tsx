@@ -19,6 +19,7 @@ import type { DrawingAnchor } from "../core/xlsx/drawings/anchor"
 import type { SheetDrawingObject } from "../core/xlsx/drawings/feature"
 import type { SheetSplit } from "../core/sheet/protocol"
 import { IMMEDIATE, buildFixture, cells } from "./sheetSessionFixtures"
+import { macroXlsm } from "./macros/fixtures/xlsm"
 
 // Objects over the grid: pictures drawn with their bitmaps (a metafile's own too), a picture's media kept lent until
 // the drawing replacing it shows, and a group holding a chart drawn again only when its chart's data changed.
@@ -42,6 +43,14 @@ interface ShownOptions {
 	readonly onMove?: (object: SheetDrawingObject, anchor: DrawingAnchor) => Promise<boolean>
 	// A split window the view shows (the file's own layout otherwise).
 	readonly split?: SheetSplit
+	readonly onSelect?: (object: SheetDrawingObject | null) => void
+	readonly onMacroClick?: (
+		object: SheetDrawingObject,
+		element: HTMLElement,
+		macro: string,
+		area: unknown,
+		drawn: { readonly width: number; readonly height: number } | undefined
+	) => void
 }
 
 async function shown(
@@ -154,8 +163,9 @@ async function shown(
 				source={source}
 				selected={selected}
 				canEdit
-				onSelect={() => undefined}
+				onSelect={options.onSelect ?? (() => undefined)}
 				onMove={options.onMove ?? (() => Promise.resolve(true))}
+				{...(options.onMacroClick === undefined ? {} : { onMacroClick: options.onMacroClick })}
 				mac={false}
 				onDelete={() => undefined}
 				label={object => object.name}
@@ -169,10 +179,10 @@ async function shown(
 	return { model, container, scroll, select }
 }
 
-function pointer(element: HTMLElement, type: string, x: number, y: number): void {
+function pointer(element: HTMLElement, type: string, x: number, y: number, init: PointerEventInit = {}): void {
 	act(() => {
 		element.dispatchEvent(
-			new PointerEvent(type, { bubbles: true, pointerId: 1, pointerType: "mouse", button: 0, clientX: x, clientY: y })
+			new PointerEvent(type, { bubbles: true, pointerId: 1, pointerType: "mouse", button: 0, clientX: x, clientY: y, ...init })
 		)
 	})
 }
@@ -263,6 +273,144 @@ describe("objects over the grid", () => {
 		expect(svgOf(container, "Group 8")).not.toBe(first)
 		expect(svgOf(container, "Group 8")).not.toBeNull()
 	})
+})
+
+describe("objects carrying a macro", () => {
+	it("run their macro on a click in place while macros may run, and are selected otherwise", async () => {
+		vi.spyOn(Element.prototype, "setPointerCapture").mockImplementation(() => undefined)
+
+		const bytes = await macroXlsm({
+			modules: [{ name: "Module1", kind: "standard", source: 'Attribute VB_Name = "Module1"\r\nSub Fill()\r\nEnd Sub\r\n' }],
+			shapes: [
+				{ name: "Fill button", macro: "[0]!Fill", from: [1, 1], to: [3, 3], fill: "4472C4", text: "Fill" },
+				{ name: "Plain", macro: "", from: [5, 1], to: [7, 3], fill: "FF0000" }
+			]
+		})
+		const clicked: string[] = []
+		const selected: (string | null)[] = []
+		const { container } = await shown(bytes, {
+			onSelect: object => selected.push(object?.name ?? null),
+			onMacroClick: (object, element, macro) => clicked.push(`${object.name}:${element.getAttribute("aria-label") ?? ""}:${macro}`)
+		})
+		const button = container.querySelector<HTMLElement>('[aria-label="Fill button"]')
+		const plain = container.querySelector<HTMLElement>('[aria-label="Plain"]')
+
+		if (button === null || plain === null) throw new Error("no objects")
+
+		pointer(button, "pointerdown", 10, 10)
+		pointer(button, "pointerup", 11, 11)
+		expect(clicked).toEqual(["Fill button:Fill button:[0]!Fill"])
+		expect(selected).toEqual([])
+
+		// Moved past a click: nothing runs. Ctrl selects, as in Excel. An object without a macro is selected.
+		pointer(button, "pointerdown", 10, 10)
+		pointer(button, "pointerup", 40, 10)
+		pointer(button, "pointerdown", 10, 10, { ctrlKey: true })
+		pointer(button, "pointerup", 10, 10, { ctrlKey: true })
+		pointer(plain, "pointerdown", 10, 10)
+		pointer(plain, "pointerup", 10, 10)
+		expect(clicked).toEqual(["Fill button:Fill button:[0]!Fill"])
+		expect(selected).toEqual(["Fill button", "Plain"])
+	}, 60_000)
+
+	it("report their laid-out size, none for a zero-size one that still takes a pixel to be pressed", async () => {
+		vi.spyOn(Element.prototype, "setPointerCapture").mockImplementation(() => undefined)
+
+		const bytes = await macroXlsm({
+			modules: [{ name: "Module1", kind: "standard", source: 'Attribute VB_Name = "Module1"\r\nSub Fill()\r\nEnd Sub\r\n' }],
+			shapes: [
+				{ name: "Fill button", macro: "[0]!Fill", from: [1, 1], to: [3, 3], fill: "4472C4", text: "Fill" },
+				{ name: "Flat", macro: "[0]!Fill", from: [5, 1], to: [5, 1], fill: "4472C4" }
+			]
+		})
+		const drawn: string[] = []
+		const { container } = await shown(bytes, {
+			onMacroClick: (object, _element, _macro, _area, size) =>
+				drawn.push(`${object.name}:${size === undefined ? "none" : size.width > 0 && size.height > 0 ? "sized" : "zero"}`)
+		})
+		const button = container.querySelector<HTMLElement>('[aria-label="Fill button"]')
+		const flat = container.querySelector<HTMLElement>('[aria-label="Flat"]')
+
+		if (button === null || flat === null) throw new Error("no objects")
+
+		expect(flat.style.width).toBe("1px")
+		pointer(button, "pointerdown", 10, 10)
+		pointer(button, "pointerup", 10, 10)
+		pointer(flat, "pointerdown", 10, 10)
+		pointer(flat, "pointerup", 10, 10)
+		expect(drawn).toEqual(["Fill button:sized", "Flat:zero"])
+	}, 60_000)
+
+	it("are moved, not run, once selected, as a form button is", async () => {
+		vi.spyOn(Element.prototype, "setPointerCapture").mockImplementation(() => undefined)
+
+		const bytes = await macroXlsm({
+			modules: [{ name: "Module1", kind: "standard", source: 'Attribute VB_Name = "Module1"\r\nSub Fill()\r\nEnd Sub\r\n' }],
+			shapes: [{ name: "Fill button", macro: "[0]!Fill", from: [1, 1], to: [3, 3], fill: "4472C4", text: "Fill" }]
+		})
+		const clicked: string[] = []
+		const selected: (string | null)[] = []
+		const { container, select } = await shown(bytes, {
+			onSelect: object => selected.push(object?.name ?? null),
+			onMacroClick: object => clicked.push(object.name)
+		})
+		const button = container.querySelector<HTMLElement>('[aria-label="Fill button"]')
+		const key = Number(button?.getAttribute("data-object-key"))
+
+		if (button === null) throw new Error("no object")
+
+		act(() => {
+			select(key)
+		})
+		pointer(button, "pointerdown", 10, 10)
+		pointer(button, "pointerup", 10, 10)
+		expect(clicked).toEqual([])
+		expect(selected).toEqual(["Fill button"])
+	}, 60_000)
+
+	it("leave no object selected when another object's macro is pressed", async () => {
+		const bytes = await macroXlsm({
+			modules: [{ name: "Module1", kind: "standard", source: 'Attribute VB_Name = "Module1"\r\nSub Fill()\r\nEnd Sub\r\n' }],
+			shapes: [
+				{ name: "Fill button", macro: "[0]!Fill", from: [1, 1], to: [3, 3], fill: "4472C4", text: "Fill" },
+				{ name: "Other", macro: "[0]!Fill", from: [5, 1], to: [7, 3], fill: "FF0000" }
+			]
+		})
+		const clicked: string[] = []
+		const selected: (string | null)[] = []
+		const { container, select } = await shown(bytes, {
+			onSelect: object => selected.push(object?.name ?? null),
+			onMacroClick: object => clicked.push(object.name)
+		})
+		const button = container.querySelector<HTMLElement>('[aria-label="Fill button"]')
+		const other = container.querySelector<HTMLElement>('[aria-label="Other"]')
+
+		if (button === null || other === null) throw new Error("no objects")
+
+		act(() => {
+			select(Number(button.getAttribute("data-object-key")))
+		})
+		pointer(other, "pointerdown", 10, 10)
+		pointer(other, "pointerup", 10, 10)
+		expect(selected).toEqual([null])
+		expect(clicked).toEqual(["Other"])
+	}, 60_000)
+
+	it("are selected by a click while macros may not run", async () => {
+		const bytes = await macroXlsm({
+			modules: [{ name: "Module1", kind: "standard", source: 'Attribute VB_Name = "Module1"\r\nSub Fill()\r\nEnd Sub\r\n' }],
+			shapes: [{ name: "Fill button", macro: "[0]!Fill", from: [1, 1], to: [3, 3], fill: "4472C4" }]
+		})
+		const selected: (string | null)[] = []
+		const { container } = await shown(bytes, { onSelect: object => selected.push(object?.name ?? null) })
+		const button = container.querySelector<HTMLElement>('[aria-label="Fill button"]')
+
+		if (button === null) throw new Error("no object")
+
+		pointer(button, "pointerdown", 10, 10)
+		pointer(button, "pointerup", 10, 10)
+		expect(selected).toEqual(["Fill button"])
+	}, 60_000)
 })
 
 describe("pictures over the grid as they scroll", () => {

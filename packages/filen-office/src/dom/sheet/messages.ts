@@ -10,7 +10,18 @@ import type {
 // The messages between a page and a sheet worker. `s` names the open (one file, then its session); `id` names a
 // call on it. Answers and events for one open come in the order the worker made them.
 
-export type SheetWorkerMethod = "tiles" | "layout" | "command" | "undo" | "redo" | "query" | "intent" | "save" | "export" | "markSaved"
+export type SheetWorkerMethod =
+	| "tiles"
+	| "layout"
+	| "command"
+	| "undo"
+	| "redo"
+	| "group"
+	| "query"
+	| "intent"
+	| "save"
+	| "export"
+	| "markSaved"
 
 export type SheetWorkerNotice = "release" | "viewOnly" | "configure" | "close"
 

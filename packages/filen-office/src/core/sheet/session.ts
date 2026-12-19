@@ -1,3 +1,4 @@
+import { hasMacros, type MacroFacts } from "../macros/types"
 import type { Slicing } from "../slicing"
 import { DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT } from "./model/model"
 import {
@@ -23,6 +24,8 @@ import {
 	type SheetEvent,
 	type SheetFileKind,
 	type SheetFileSharing,
+	type SheetGroupAction,
+	type SheetGroupResult,
 	type SheetId,
 	type SheetKind,
 	type SheetLayout,
@@ -99,6 +102,10 @@ export interface SheetSessionDocument {
 	title(): string | undefined
 	// Its author, subject and keywords; none: undefined.
 	properties?(): SheetDocumentProperties | undefined
+	// What macros the file holds; none for a text file.
+	macroFacts?(): MacroFacts
+	// The workbook's codeName (its document module's name); none for a text file.
+	codeName?(): string | undefined
 	initialWritability(): SheetWritability
 	prove(
 		slicing: Slicing | undefined,
@@ -522,11 +529,21 @@ interface HistoryEntry {
 export const SESSION_HISTORY_STEPS = 100
 export const SESSION_HISTORY_BYTES = 64 * 1024 * 1024
 
+// A history group: the edits made since it opened, kept as one step when it commits.
+interface OpenGroup {
+	readonly steps: SheetEditStep[]
+	bytes: number
+	// The state it opened on, and the redo entries its first edit set aside (null before one): a rollback brings both back.
+	readonly before: number
+	redos: HistoryEntry[] | null
+}
+
 class StepHistory {
 	private readonly undos: HistoryEntry[] = []
 	private redos: HistoryEntry[] = []
 	private weight = 0
 	private readonly budget: number
+	private group: OpenGroup | null = null
 	// State ids: equal ids, equal content; never reused, so a save point whose step fell out stays unreachable.
 	current = 0
 	saved = 0
@@ -536,20 +553,84 @@ class StepHistory {
 		this.budget = budget
 	}
 
+	// While a group is open nothing is undone or redone.
 	get canUndo(): boolean {
-		return this.undos.length > 0
+		return this.group === null && this.undos.length > 0
 	}
 
 	get canRedo(): boolean {
-		return this.redos.length > 0
+		return this.group === null && this.redos.length > 0
+	}
+
+	get grouping(): boolean {
+		return this.group !== null
 	}
 
 	record(step: SheetEditStep): void {
 		const after = this.next++
+		const group = this.group
 
-		this.push({ step, before: this.current, after, bytes: Math.max(64, step.bytes) })
+		if (group !== null) {
+			group.steps.push(step)
+			group.bytes += stepBytes(step)
+
+			if (group.redos === null) {
+				group.redos = this.redos
+				this.redos = []
+			}
+
+			this.current = after
+
+			return
+		}
+
+		this.push({ step, before: this.current, after, bytes: stepBytes(step) })
 		this.redos = []
 		this.current = after
+	}
+
+	// Whether recording `step` would take the open group past the budget.
+	overflows(step: SheetEditStep): boolean {
+		return this.group !== null && this.group.bytes + stepBytes(step) > this.budget
+	}
+
+	begin(): void {
+		this.group = { steps: [], bytes: 0, before: this.current, redos: null }
+	}
+
+	// Closes the open group (null when none is): commit keeps its edits as one step; else the caller undoes them, last
+	// first, and calls rolledBack.
+	end(commit: boolean): OpenGroup | null {
+		const group = this.group
+
+		this.group = null
+
+		if (group === null || !commit || group.steps.length === 0) return group
+
+		const steps = [...group.steps]
+
+		this.push({
+			step: {
+				bytes: group.bytes,
+				undo: async sink => {
+					for (let k = steps.length - 1; k >= 0; k--) await steps[k]?.undo(sink)
+				},
+				redo: async sink => {
+					for (const step of steps) await step.redo(sink)
+				}
+			},
+			before: group.before,
+			after: this.current,
+			bytes: group.bytes
+		})
+
+		return group
+	}
+
+	rolledBack(group: OpenGroup): void {
+		this.current = group.before
+
+		if (group.redos !== null) this.redos = group.redos
 	}
 
 	peekUndo(): HistoryEntry | undefined {
@@ -591,7 +672,16 @@ class StepHistory {
 	}
 }
 
+function stepBytes(step: SheetEditStep): number {
+	return Math.max(64, step.bytes)
+}
+
 // --- Session ---
+
+// A history group opened twice, or closed while none is open; undo or redo while one is open.
+const GROUP_MISUSE: SheetRefusal = { reason: "unsupported", detail: "group" }
+// An edit that would take the open group past the history budget.
+const GROUP_OVERFLOW: SheetRefusal = { reason: "tooLarge", detail: "history" }
 
 // How long the session must be idle before results the file lacks are calculated.
 const QUIET_MS = 300
@@ -656,6 +746,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 	// Calls in the queue, the one running included.
 	private queued = 0
 	private readonly yielding: SheetReadContext<D>["yielding"]
+	private readonly legacyMacroFacts: MacroFacts | undefined
 
 	constructor(
 		document: D,
@@ -672,6 +763,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 		this.yielding = turns === undefined ? undefined : { slicing: turns, waiting: () => this.queued > 1 }
 		this.history = new StepHistory(hooks.historyBytes ?? SESSION_HISTORY_BYTES)
+		this.legacyMacroFacts = options.legacyMacroFacts
 		this.writability = document.initialWritability()
 		this.registry = hooks.features(this)
 		document.useSlicing?.(options.slicing)
@@ -705,6 +797,8 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 		const title = document.title()
 		const properties = document.properties?.()
+		const macros = this.legacyMacroFacts ?? document.macroFacts?.()
+		const codeName = document.codeName?.()
 		const info: SheetWorkbookInfo = {
 			kind: document.kind,
 			sheets: document.sheets(),
@@ -718,7 +812,8 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 			fileSharing: document.fileSharing(),
 			...(title !== undefined && { title }),
 			...(properties !== undefined && { properties }),
-			...(document.encrypted !== undefined && { encrypted: document.encrypted })
+			...(document.encrypted !== undefined && { encrypted: document.encrypted }),
+			...(macros !== undefined && hasMacros(macros) && { macros, ...(codeName !== undefined && { codeName }) })
 		}
 
 		void this.loadRest(active, previewed)
@@ -1257,7 +1352,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		return this.enqueue(() => this.run(command))
 	}
 
-	private refused(refusal: SheetRefusal): SheetCommandResult {
+	private refused(refusal: SheetRefusal): Extract<SheetCommandResult, { ok: false }> {
 		return { ok: false, refusal, state: this.state() }
 	}
 
@@ -1330,6 +1425,13 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 				this.document.editUndone?.()
 
 				return this.refused(unwritable)
+			}
+
+			if (this.history.overflows(handled)) {
+				await handled.undo(new ChangeCollector())
+				this.document.editUndone?.()
+
+				return this.refused(GROUP_OVERFLOW)
 			}
 
 			this.history.record(handled)
@@ -1406,16 +1508,26 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 			collector.absorb(own)
 		}
 
-		if (steps.length > 0)
-			this.history.record({
-				bytes: steps.reduce((bytes, step) => bytes + step.bytes, 0),
+		if (steps.length > 0) {
+			const step: SheetEditStep = {
+				bytes: steps.reduce((bytes, own) => bytes + own.bytes, 0),
 				undo: async sink => {
-					for (const step of [...steps].reverse()) await step.undo(sink)
+					for (const own of [...steps].reverse()) await own.undo(sink)
 				},
 				redo: async sink => {
-					for (const step of steps) await step.redo(sink)
+					for (const own of steps) await own.redo(sink)
 				}
-			})
+			}
+
+			if (this.history.overflows(step)) {
+				await putBack()
+				this.document.editUndone?.()
+
+				return this.refused(GROUP_OVERFLOW)
+			}
+
+			this.history.record(step)
+		}
 
 		await this.document.settle?.(collector)
 		this.rebuildLater()
@@ -1450,6 +1562,8 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 	undo(): Promise<SheetCommandResult> {
 		return this.enqueue(async () => {
+			if (this.history.grouping) return this.refused(GROUP_MISUSE)
+
 			const entry = this.history.peekUndo()
 
 			if (entry === undefined) return { ok: true, change: this.change(new ChangeCollector()) }
@@ -1467,6 +1581,8 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 	redo(): Promise<SheetCommandResult> {
 		return this.enqueue(async () => {
+			if (this.history.grouping) return this.refused(GROUP_MISUSE)
+
 			const entry = this.history.peekRedo()
 
 			if (entry === undefined) return { ok: true, change: this.change(new ChangeCollector()) }
@@ -1480,6 +1596,48 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 			return { ok: true, change: this.change(collector) }
 		})
+	}
+
+	group(action: SheetGroupAction): Promise<SheetGroupResult> {
+		return this.enqueue(async (): Promise<SheetGroupResult> => {
+			const history = this.history
+
+			if (action === "begin") {
+				if (history.grouping) return this.refused(GROUP_MISUSE)
+
+				history.begin()
+
+				return { ok: true, change: this.stateChange(), steps: 0 }
+			}
+
+			if (action !== "commit" && action !== "rollback") return this.refused(GROUP_MISUSE)
+
+			const group = history.end(action === "commit")
+
+			if (group === null) return this.refused(GROUP_MISUSE)
+			if (action === "commit") return { ok: true, change: this.stateChange(), steps: group.steps.length }
+
+			// A rollback changes what the client holds back to where the group opened.
+			const collector = new ChangeCollector()
+
+			for (let k = group.steps.length - 1; k >= 0; k--) await group.steps[k]?.undo(collector)
+
+			history.rolledBack(group)
+			await this.document.settle?.(collector)
+			this.rebuildLater()
+			collector.state()
+
+			return { ok: true, change: this.change(collector), steps: group.steps.length }
+		})
+	}
+
+	// A change of the document's state alone (dirty, canUndo, canRedo).
+	private stateChange(): SheetChange {
+		const collector = new ChangeCollector()
+
+		collector.state()
+
+		return this.change(collector)
 	}
 
 	query<Q extends SheetQueryName>(
@@ -1680,6 +1838,26 @@ export function sessionFeature<D extends SheetSessionDocument>(session: SheetSes
 						await context.doc.ready(request.sheet, context.slicing, context.signal)
 
 					return session.printTiles(request.sheet, request.coordinates, request.known)
+				}
+			},
+			extents: {
+				run: async context => {
+					const extents: { sheet: SheetId; rows: number; cols: number }[] = []
+
+					for (const summary of context.doc.sheets()) {
+						try {
+							if (!context.doc.isReady(summary.id)) await context.doc.ready(summary.id, context.slicing, context.signal)
+
+							const layout = context.doc.layout(summary.id)
+
+							extents.push({ sheet: summary.id, rows: layout.rowCount, cols: layout.colCount })
+						} catch (error) {
+							// A sheet that does not read holds no cells; an aborted read answers nothing.
+							if (context.signal?.aborted === true) throw error
+						}
+					}
+
+					return extents
 				}
 			},
 			// A cell of a sheet still being parsed (a preview shows its first rows only) is read once it is.

@@ -1,0 +1,179 @@
+import type { Locator, Page } from "@playwright/test"
+import { macroXlsm } from "@filen/office/testing/macroXlsm"
+import { test, expect } from "./fixtures"
+import { LAZY_VIEWER_TIMEOUT_MS, LIVE_WRITE_TIMEOUT_MS, uploadFiles, withScratchDirectory } from "./helpers/listing"
+import { trackCspViolations } from "./helpers/csp"
+import { expectCell, openFromListing } from "./helpers/sheet"
+import { preview } from "@/locales/en/preview"
+
+// Macros in a workbook (.xlsm): the banner says the workbook has them and runs nothing; View code lists the project;
+// enabling runs nothing either, whatever the project's auto-run procedures (Workbook_Open, Auto_Open). A click on a
+// shape carrying a macro is an ordinary click until macros are enabled; then a transparent shape's macro is refused,
+// and a shown shape's first click asks once, runs its macro in the sandbox with the ribbon inert (Alt opens no KeyTips),
+// keeps autosave paused until the post-run prompt is answered, and [Undo run] takes the whole run back as one step; the
+// Run list runs a macro too, and [Keep changes] saves. Write lane: the workbook is uploaded into the test's own scratch
+// directory.
+test.describe.configure({ mode: "default" })
+
+const XLSM_MIME = "application/vnd.ms-excel.sheet.macroEnabled.12"
+const MARKER = "Macro workbook fixture"
+const FILLED = "Filled by the macro"
+const AUTO_RAN = "AUTO RAN"
+// The workbook's idle autosave pause, and a margin: a run's changes must outlast it unsaved.
+const AUTOSAVE_WAIT_MS = 35_000
+
+const AUTO = `    Range("C1").Value = "${AUTO_RAN}"`
+const THIS_WORKBOOK = ['Attribute VB_Name = "ThisWorkbook"', "Private Sub Workbook_Open()", AUTO, "End Sub", ""].join("\r\n")
+const MODULE = [
+	'Attribute VB_Name = "Module1"',
+	"Sub Auto_Open()",
+	AUTO,
+	"End Sub",
+	"Sub Fill()",
+	'    MsgBox "Filling the sheet"',
+	`    Range("A2").Value = "${FILLED}"`,
+	"End Sub",
+	""
+].join("\r\n")
+
+function banner(dialog: Locator): Locator {
+	return dialog.getByRole("region", { name: "Macros", exact: true })
+}
+
+function shape(dialog: Locator, name: string): Locator {
+	return dialog.locator(`.fo-sheet-object[aria-label="${name}"]`)
+}
+
+async function openWorkbook(page: Page, listbox: Locator, name: string): Promise<Locator> {
+	const bytes = await macroXlsm({
+		modules: [
+			{ name: "ThisWorkbook", kind: "document", source: THIS_WORKBOOK },
+			{ name: "Module1", kind: "standard", source: MODULE }
+		],
+		cells: { A1: MARKER },
+		shapes: [
+			{ name: "Fill button", macro: "[0]!Fill", from: [4, 1], to: [7, 4], fill: "4472C4", text: "Click to fill" },
+			{ name: "Ghost", macro: "[0]!Fill", from: [4, 7], to: [7, 10], fill: null }
+		]
+	})
+
+	await uploadFiles(page, [{ name, mimeType: XLSM_MIME, buffer: Buffer.from(bytes) }], listbox)
+
+	const dialog = await openFromListing(page, listbox, name)
+
+	await expectCell(dialog, "A1", MARKER, LAZY_VIEWER_TIMEOUT_MS)
+	await expect(banner(dialog)).toBeVisible({ timeout: LAZY_VIEWER_TIMEOUT_MS })
+
+	return dialog
+}
+
+async function enableMacros(page: Page, dialog: Locator): Promise<void> {
+	await banner(dialog).getByRole("button", { name: "Enable…" }).click()
+
+	const consent = page.getByRole("dialog").filter({ hasText: "Macros run in a sandbox" })
+
+	await expect(consent).toContainText("doesn't try anything the sandbox blocks")
+	await consent.getByRole("button", { name: "Enable", exact: true }).click()
+	await expect(consent).toHaveCount(0)
+	await expect(banner(dialog).getByRole("button", { name: "Run macro…" })).toBeVisible()
+}
+
+// Closing the workbook asks about unsaved changes; the question is cancelled, the workbook stays open.
+async function expectUnsaved(page: Page): Promise<void> {
+	const ask = page.getByRole("alertdialog", { name: preview.previewUnsavedChangesTitle })
+
+	await expect(async () => {
+		await page.keyboard.press("Escape")
+		await expect(ask).toBeVisible({ timeout: 1000 })
+	}).toPass({ timeout: 10_000 })
+	await ask.getByRole("button", { name: "Cancel" }).click()
+	await expect(ask).toHaveCount(0)
+}
+
+test("a workbook's macro runs only when asked, as one undo step, with autosave held until the prompt is answered", async ({ page }) => {
+	test.slow()
+
+	const cspViolations = trackCspViolations(page)
+
+	await withScratchDirectory(page, "macro-sheet", async ({ listbox, runId }) => {
+		const dialog = await openWorkbook(page, listbox, `e2e-macro-sheet-${runId}.xlsm`)
+
+		// Disabled on open: nothing ran, and a click on the shape only selects it.
+		await expect(banner(dialog)).toContainText("VBA, unsigned")
+		await expect(banner(dialog)).toContainText("Disabled")
+		await expectCell(dialog, "C1", "")
+		await shape(dialog, "Fill button").click()
+		await expect(shape(dialog, "Fill button")).toHaveAttribute("data-selected", "")
+		await expect(page.getByRole("alertdialog")).toHaveCount(0)
+
+		// View code lists the project; enabling runs nothing.
+		await banner(dialog).getByRole("button", { name: "View code" }).click()
+
+		const code = page.getByRole("dialog").filter({ hasText: "Module1" })
+
+		await expect(code).toBeVisible()
+		await page.keyboard.press("Escape")
+		await expect(code).toHaveCount(0)
+		await enableMacros(page, dialog)
+		await expectCell(dialog, "C1", "")
+
+		// A transparent shape's macro is refused, with no question asked.
+		await shape(dialog, "Ghost").click()
+		await expect(page.getByText("This button is hidden, so its macro will not run")).toBeVisible()
+		await expect(page.getByRole("alertdialog")).toHaveCount(0)
+
+		// The first click on a shown shape asks first.
+		await shape(dialog, "Fill button").click()
+
+		const confirm = page.getByRole("alertdialog")
+
+		await expect(confirm).toContainText("Run Module1.Fill?")
+		await confirm.getByRole("button", { name: "Run", exact: true }).click()
+
+		// The run holds the ribbon inert while its MsgBox waits: Alt opens no KeyTips.
+		const message = page.locator("[data-slot='macro-dialog']")
+
+		await expect(message).toContainText("Filling the sheet")
+		await expect(page.getByRole("region", { name: "Macro running" })).toBeVisible()
+		await expect(dialog.locator("[data-sheet-pane='toolbar'][inert]")).toBeAttached()
+		await page.keyboard.press("Alt")
+		await expect(page.locator("[data-ribbon-keytips]")).toHaveCount(0)
+		await message.getByRole("button", { name: "OK", exact: true }).click()
+
+		// The prompt: the change is made, and not saved while unanswered.
+		const prompt = page.getByRole("region", { name: "Macro finished" })
+
+		await expect(prompt).toBeVisible()
+		await expect(dialog.locator("[data-sheet-pane='toolbar'][inert]")).toHaveCount(0)
+		await expectCell(dialog, "A2", FILLED)
+		await page.waitForTimeout(AUTOSAVE_WAIT_MS)
+		await expectUnsaved(page)
+
+		// [Undo run]: the whole run back in one step.
+		await prompt.getByRole("button", { name: "Undo run" }).click()
+		await expect(prompt).toHaveCount(0)
+		await expectCell(dialog, "A2", "")
+
+		// The Run list runs it too, without the trigger's confirm; [Keep changes] saves.
+		await banner(dialog).getByRole("button", { name: "Run macro…" }).click()
+
+		const list = page.getByRole("dialog").filter({ hasText: "Run macro" })
+
+		await list.getByRole("option", { name: /^Fill/ }).click()
+		await list.getByRole("button", { name: "Run", exact: true }).click()
+		await message.getByRole("button", { name: "OK", exact: true }).click()
+		await expect(prompt).toBeVisible()
+		await prompt.getByRole("button", { name: "Keep changes" }).click()
+		await expect(prompt).toHaveCount(0, { timeout: LIVE_WRITE_TIMEOUT_MS })
+		await expectCell(dialog, "A2", FILLED)
+
+		// Saved: closing asks nothing; no auto-run procedure ran at any point.
+		await expectCell(dialog, "C1", "")
+		await expect(async () => {
+			await page.keyboard.press("Escape")
+			await expect(page.getByRole("alertdialog", { name: preview.previewUnsavedChangesTitle })).toHaveCount(0)
+			await expect(dialog.getByRole("grid")).toHaveCount(0)
+		}).toPass({ timeout: LIVE_WRITE_TIMEOUT_MS })
+	})
+	expect(cspViolations).toEqual([])
+})

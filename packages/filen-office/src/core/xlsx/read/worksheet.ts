@@ -38,6 +38,7 @@ export class XlsxSheet implements XlsxSheetModel {
 	tabColor: XlsxColor | null
 	summaryAbove?: boolean
 	summaryLeft?: boolean
+	codeName?: string
 	// The root element: where its start tag begins and ends, and where its end tag ends.
 	readonly rootStart: number
 	readonly rootOpenEnd: number
@@ -394,6 +395,9 @@ async function interpretSections(sheet: XlsxSheet, clock: SliceClock | undefined
 			case "sheetPr": {
 				const document = await sectionDocument(sheet, section, clock)
 				const tabColor = childByLocal(document, document.documentElement(), "tabColor")
+				const codeName = document.attribute(document.documentElement(), "codeName") ?? ""
+
+				if (codeName !== "") sheet.codeName = codeName
 
 				if (tabColor >= 0) sheet.tabColor = readColor(document, tabColor)
 

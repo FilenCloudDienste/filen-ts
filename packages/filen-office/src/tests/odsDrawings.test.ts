@@ -6,7 +6,8 @@ import { openOds } from "../core/ods/open"
 import { openOdsSession } from "../core/ods/session"
 import type { SheetSessionApi } from "../core/sheet/protocol"
 import type { SheetDrawings } from "../core/xlsx/drawings/feature"
-import { odsBytes, table } from "./odsFixtures"
+import { parseXml } from "../core/xml"
+import { ODS_NS, odsBytes, table } from "./odsFixtures"
 import { IMMEDIATE } from "./sheetSessionFixtures"
 import { settle } from "./sheetNotesFixtures"
 import { PNG } from "./sheetDrawingsFixtures"
@@ -869,5 +870,136 @@ describe("ODS pictures and shapes converted", () => {
 			["picture cropping", 1],
 			["objects past the limit", 2]
 		])
+	})
+})
+
+describe("ODS LibreOffice Basic bindings", () => {
+	const NS = `${ODS_NS} xmlns:script="urn:oasis:names:tc:opendocument:xmlns:script:1.0" xmlns:form="urn:oasis:names:tc:opendocument:xmlns:form:1.0" xmlns:dom="http://www.w3.org/2001/xml-events"`
+	const RUN = "vnd.sun.star.script:Standard.Module1.Main?language=Basic&amp;location=document"
+	const RUN_TEXT = "vnd.sun.star.script:Standard.Module1.Main?language=Basic&location=document"
+	const listener = (event: string, target = RUN): string =>
+		`<office:event-listeners><script:event-listener script:language="ooo:script" script:event-name="${event}" xlink:href="${target}" xlink:type="simple"/></office:event-listeners>`
+	const shape = (name: string, listeners: string): string =>
+		`<draw:custom-shape draw:z-index="0" draw:name="${name}" draw:style-name="gr1" svg:width="3cm" svg:height="2cm" svg:x="4cm" svg:y="1cm">` +
+		`${listeners}<text:p>${name}</text:p><draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="rectangle"/></draw:custom-shape>`
+	const control = (id: string, name: string): string =>
+		`<draw:control draw:z-index="1" draw:name="${name}" draw:control="${id}" svg:width="3cm" svg:height="1cm" svg:x="1cm" svg:y="4cm"/>`
+	const FORMS =
+		'<office:forms><form:form form:name="Standard">' +
+		`<form:button form:name="Push" xml:id="control1" form:id="control1" form:label="Run it">${listener("form:performaction")}</form:button>` +
+		`<form:button form:name="Focus" xml:id="control2" form:id="control2" form:label="Focus">${listener("form:on-focus")}</form:button>` +
+		'<form:button form:name="Plain" xml:id="control3" form:id="control3" form:label="Plain"/>' +
+		"</form:form></office:forms>"
+
+	function bound(shapes: string, forms = ""): Uint8Array {
+		return odsBytes({
+			namespaces: NS,
+			automatic: AUTOMATIC,
+			body: table("Data", ROWS, `${forms}<table:shapes>${shapes}</table:shapes>${COLUMNS}`)
+		})
+	}
+
+	it("carries a shape's click binding to a Basic procedure of the document as its macro, and nothing else", async () => {
+		const { session, sheet } = await open(
+			bound(
+				shape("Click", listener("dom:click")) +
+					shape("Hover", listener("dom:mouseover")) +
+					shape("User library", listener("dom:click", RUN.replace("location=document", "location=application"))) +
+					shape("Python", listener("dom:click", RUN.replace("language=Basic", "language=Python")))
+			)
+		)
+		const objects = (await drawingsOf(session, sheet))?.objects ?? []
+
+		expect(objects.map(object => [object.name, object.macro])).toEqual([
+			["Click", RUN_TEXT],
+			["Hover", undefined],
+			["User library", undefined],
+			["Python", undefined]
+		])
+		session.close()
+	})
+
+	it("draws a push button bound by its action as a button face carrying it; other controls stay named", async () => {
+		const opened = await openOds(
+			bytesSource(
+				bound(control("control1", "Run button") + control("control2", "Focus button") + control("control3", "Plain button"), FORMS)
+			)
+		)
+
+		if (!opened.ok) throw new Error(opened.message)
+
+		expect(opened.issues.filter(issue => issue.kind === "drawing").map(issue => [issue.detail, issue.count])).toEqual([["control", 2]])
+
+		const { session, sheet } = await open(bound(control("control1", "Run button"), FORMS))
+		const [button] = (await drawingsOf(session, sheet))?.objects ?? []
+
+		expect(button).toMatchObject({ kind: "shape", name: "Run button", macro: RUN_TEXT, hidden: false })
+
+		if (button === undefined) throw new Error("no button")
+
+		expect(await session.query("drawing.shapeText", { sheet, key: button.key, stamp: button.stamp })).toBe("Run it")
+		session.close()
+	})
+
+	it("moves a drawn button as its control, and refuses copying its sheet, whose form a copy would not have", async () => {
+		const { session, sheet } = await open(bound(control("control1", "Run button"), FORMS))
+		const [button] = (await drawingsOf(session, sheet))?.objects ?? []
+
+		if (button === undefined) throw new Error("no button")
+
+		expect(await session.command({ type: "sheet.duplicate", sheet })).toMatchObject({
+			ok: false,
+			refusal: { reason: "unsupported", detail: "undrawnObjects" }
+		})
+		expect(
+			(
+				await session.command({
+					type: "drawing.move",
+					sheet,
+					key: button.key,
+					stamp: button.stamp,
+					anchor: { mode: "absolute", x: 12_700 * 72, y: 12_700 * 36, cx: 12_700 * 100, cy: 12_700 * 50 }
+				})
+			).ok
+		).toBe(true)
+
+		const content = entry(await saved(session), "content.xml")
+
+		expect(content).toMatch(
+			/<draw:control [^>]*draw:control="control1"[^>]*svg:width="100pt" svg:height="50pt" svg:x="72pt" svg:y="36pt"/
+		)
+		expect(content).toContain('form:label="Run it"')
+		session.close()
+	})
+
+	it("leaves the bindings out of a SpreadsheetML conversion, which has no project to run them", async () => {
+		const result = await odsToXlsx(bound(shape("Click", listener("dom:click")) + control("control1", "Run button"), FORMS))
+
+		if (!result.ok) throw new Error(result.message)
+
+		const drawing = strFromU8(unzipSync(result.bytes)["xl/drawings/drawing1.xml"] ?? new Uint8Array(0))
+
+		expect(drawing).toContain('name="Click"')
+		expect(drawing).toContain('name="Run button"')
+		expect(drawing).not.toContain("vnd.sun.star.script")
+		expect(drawing).not.toMatch(/ macro="[^"]/)
+	})
+
+	it("keeps a shape's text that reads like a macro attribute as written in a SpreadsheetML conversion", async () => {
+		const text = 'set macro="x'
+		const quoted =
+			'<draw:custom-shape draw:z-index="0" draw:name="Quoted" draw:style-name="gr1" svg:width="3cm" svg:height="2cm" svg:x="4cm" svg:y="1cm">' +
+			`${listener("dom:click")}<text:p>${text}</text:p><draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="rectangle"/></draw:custom-shape>`
+		const result = await odsToXlsx(bound(quoted + shape("After", listener("dom:click"))))
+
+		if (!result.ok) throw new Error(result.message)
+
+		const drawing = strFromU8(unzipSync(result.bytes)["xl/drawings/drawing1.xml"] ?? new Uint8Array(0))
+
+		expect(drawing).toContain(`<a:t>${text}</a:t>`)
+		expect(drawing).toContain('name="After"')
+		expect(drawing).not.toContain("vnd.sun.star.script")
+		expect(drawing.match(/<xdr:sp macro="" textlink="">/g)).toHaveLength(2)
+		expect(() => parseXml(new TextEncoder().encode(drawing))).not.toThrow()
 	})
 })

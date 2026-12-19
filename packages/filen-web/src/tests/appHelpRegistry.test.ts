@@ -76,6 +76,7 @@ const HELP_EXCLUDED: ReadonlySet<string> = new Set([
 	"settingsOfficePdfDescription",
 	"settingsOfficeWordDescription",
 	"settingsOfficeLayoutDescription",
+	"settingsOfficeMacrosDescription",
 	"settingsRailDescription",
 	"settingsDriveMemoryDescription",
 	"settingsAdvancedArchiveDescription",

@@ -497,6 +497,80 @@ jobs:
         working-directory: packages/filen-office
         run: pnpm exec vitest run --reporter=verbose src/tests/presentationSessionFuzz.test.ts
 
+  # Nightly and on demand: the long macro fuzz, with seeds of this run. The inspection parsers (containers, the dir
+  # stream, stream sizes, signature DER; the cached corpus's macro files among the seeds), the VBA parser, the whole
+  # sandbox side (mutated projects run through the worker's driver, with hostile page messages) and the page side of
+  # the bridge (mutated calls against every document kind), each far past what pnpm test runs. A finding names its
+  # seed; the summary lists every seed for a local replay.
+  fuzz-office-macros:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: test-office-corpus
+    concurrency:
+      group: filen-office-fuzz-macros-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      FILEN_OFFICE_CORPUS: ${{ github.workspace }}/packages/filen-office/.corpus
+      FILEN_OFFICE_FUZZ_SEED: ${{ inputs.fuzz-seed || github.run_number }}
+      # Mutants and wall time per campaign: ten to fifty times what pnpm test runs. The wall times, scaled by
+      # FILEN_PERF_BUDGET_SCALE, keep the six inspection and two execution campaigns inside the job's timeout.
+      FILEN_OFFICE_MACRO_FUZZ: '60000'
+      FILEN_OFFICE_MACRO_FUZZ_MS: '120000'
+      FILEN_OFFICE_MACRO_PARSE_FUZZ: '200000'
+      FILEN_OFFICE_MACRO_RUN_FUZZ: '40000'
+      FILEN_OFFICE_MACRO_RUN_FUZZ_MS: '150000'
+      FILEN_WEB_MACRO_BRIDGE_FUZZ: '500000'
+      # Slower runners, as in test-office-corpus.
+      FILEN_PERF_BUDGET_SCALE: '3'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Set up pnpm
+        uses: ./.github/actions/setup-pnpm
+      - name: Set up Node
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          cache: pnpm
+      # @filen/web depends on @filen/office, so this installs both.
+      - name: Install dependencies
+        working-directory: packages/filen-web
+        run: pnpm install --frozen-lockfile --filter @filen/web...
+      - name: Restore the corpus
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: packages/filen-office/.corpus
+          key: office-corpus-${{ hashFiles('packages/filen-office/corpus/manifest.json') }}
+          restore-keys: office-corpus-
+      - name: Fetch the corpus
+        working-directory: packages/filen-office
+        run: pnpm run corpus:fetch
+      # Ranges apart from the format fuzzers' (1000000 to 5000000 + seed).
+      - name: Pick the seeds
+        run: |
+          {
+            echo "FILEN_OFFICE_MACRO_FUZZ_SEED=$(( 6000000 + FILEN_OFFICE_FUZZ_SEED ))"
+            echo "FILEN_OFFICE_MACRO_PARSE_FUZZ_SEED=$(( 7000000 + FILEN_OFFICE_FUZZ_SEED ))"
+            echo "FILEN_OFFICE_MACRO_RUN_FUZZ_SEED=$(( 8000000 + FILEN_OFFICE_FUZZ_SEED ))"
+            echo "FILEN_WEB_MACRO_BRIDGE_FUZZ_SEED=$(( 9000000 + FILEN_OFFICE_FUZZ_SEED ))"
+          } | tee -a "$GITHUB_ENV" "$GITHUB_STEP_SUMMARY"
+      - name: Inspection fuzz
+        working-directory: packages/filen-office
+        run: pnpm exec vitest run --reporter=verbose src/tests/macros/macrosFuzz.test.ts
+      - name: VBA parser fuzz
+        if: ${{ !cancelled() }}
+        working-directory: packages/filen-office
+        run: pnpm exec vitest run --reporter=verbose src/tests/macros/parserFuzz.test.ts
+      - name: Sandbox execution fuzz
+        if: ${{ !cancelled() }}
+        working-directory: packages/filen-office
+        run: pnpm exec vitest run --reporter=verbose src/tests/macros/executionFuzz.test.ts
+      - name: Bridge fuzz
+        if: ${{ !cancelled() }}
+        working-directory: packages/filen-web
+        run: pnpm exec vitest run --reporter=verbose src/tests/macroBridgeFuzz.test.ts
+
   # Nightly and on demand, for the spreadsheet engine over the cached corpus: the full recalculation against the
   # results Excel stored (sheetOracleCached.test.ts, its 0.995 gate), the long sheet fuzz run, one new sequence
   # per workbook and run, in one mode a night (src/tests/fuzz/sheet), the xlsx save budget at 1M cells, the

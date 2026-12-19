@@ -81,6 +81,8 @@ export interface OdpOpenOptions {
 export type OdpOpen = { readonly kind: "opened"; readonly deck: Deck; readonly parts: OdpParts } | Refused
 
 const CHART_TYPE = "application/vnd.oasis.opendocument.chart"
+// The deck's opaque entry for the package's Basic and script libraries, kept as they are.
+export const ODP_MACROS_PART = "/Basic"
 const MAX_OBJECT_BYTES = 16 * 1024 * 1024
 
 // Media types of package streams as the renderer and the image service read them.
@@ -1162,7 +1164,7 @@ export class OdpParts {
 			protection: {},
 			gate: signed ? ["signed"] : [],
 			authors: [],
-			opaque: macros ? [{ part: "/Basic", kind: "other" }] : [],
+			opaque: macros ? [{ part: ODP_MACROS_PART, kind: "other" }] : [],
 			revision: 0
 		}
 

@@ -810,6 +810,11 @@ export class Translator implements PropsSink {
 				// Frames anchored to the page sit in the body: the next paragraph carries them.
 				this.pendingAnchors.push(this.frames.translate(node, "page"))
 				break
+			case "draw:control":
+				// A push button bound to a Basic procedure is drawn; another control is not.
+				if (this.frames.drawsControl(node)) this.pendingAnchors.push(this.frames.translate(node, "page"))
+				else this.lossy("unknownElement")
+				break
 			case "text:change": {
 				// A deletion between blocks (Part 3 §5.5.8.4): each deleted paragraph shown deleted, its mark too
 				// (ECMA-376 Part 1 §17.13.5.15), so rejecting it brings the paragraphs back.
@@ -1474,6 +1479,18 @@ export class Translator implements PropsSink {
 					runs.addRaw(this.frames.translate(child, "paragraph"))
 
 					// A frame anchored as a character is one: a space after it shows (Part 3 §6.1.2).
+					if (this.attributes(child).get("text:anchor-type") === "as-char") state.trimLeading = false
+
+					break
+				case "draw:control":
+					// A push button bound to a Basic procedure is drawn; another control is not.
+					if (!this.frames.drawsControl(child)) {
+						this.lossy("unknownElement")
+						break
+					}
+
+					runs.addRaw(this.frames.translate(child, "paragraph"))
+
 					if (this.attributes(child).get("text:anchor-type") === "as-char") state.trimLeading = false
 
 					break

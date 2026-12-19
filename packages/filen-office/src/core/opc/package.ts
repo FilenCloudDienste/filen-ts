@@ -91,6 +91,11 @@ export class OpcPackage {
 		return new OpcPackage(undefined, entries, parts)
 	}
 
+	// The package was opened from an archive (false for one held in memory, whose zip throws).
+	get hasArchive(): boolean {
+		return this.archive !== undefined
+	}
+
 	// The archive the package was opened from (copies and save plans read it).
 	get zip(): ZipArchive {
 		if (this.archive === undefined) throw new OpcError("missingPart", "A package held in memory has no archive")

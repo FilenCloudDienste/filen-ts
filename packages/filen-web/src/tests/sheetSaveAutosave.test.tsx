@@ -73,6 +73,32 @@ describe("the spreadsheet's idle autosave", () => {
 		expect(onAutosave).toHaveBeenCalledTimes(1)
 	})
 
+	it("cancels a pending timer while a macro runs or waits for its answer, and saves a pause after it resumed", () => {
+		const { onAutosave, view } = setup({})
+
+		act(() => {
+			vi.advanceTimersByTime(AUTOSAVE_IDLE_MS - 1)
+		})
+		view.rerender({ version: 1, dirty: true, editing: false, canSave: true, paused: true, onAutosave })
+		act(() => {
+			vi.advanceTimersByTime(AUTOSAVE_IDLE_MS * 3)
+		})
+		expect(onAutosave).not.toHaveBeenCalled()
+
+		// The run's changes: still nothing while paused.
+		view.rerender({ version: 2, dirty: true, editing: false, canSave: true, paused: true, onAutosave })
+		act(() => {
+			vi.advanceTimersByTime(AUTOSAVE_IDLE_MS * 3)
+		})
+		expect(onAutosave).not.toHaveBeenCalled()
+
+		view.rerender({ version: 2, dirty: true, editing: false, canSave: true, paused: false, onAutosave })
+		act(() => {
+			vi.advanceTimersByTime(AUTOSAVE_IDLE_MS)
+		})
+		expect(onAutosave).toHaveBeenCalledTimes(1)
+	})
+
 	it("waits for the pause after the latest edit", () => {
 		const { onAutosave, view } = setup({})
 

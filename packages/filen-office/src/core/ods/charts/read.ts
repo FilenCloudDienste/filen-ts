@@ -14,7 +14,7 @@ import type { SliceClock } from "../../slicing"
 import { parseCaptured, spaceCount } from "../read/captured"
 import type { OdsCellFrame } from "../read/content"
 import { OdsReadError } from "../read/errors"
-import { altOf, translateDrawing, type OdsDrawingBox } from "../drawings/read"
+import { altOf, formButtons, translateDrawing, type OdsDrawingBox, type OdsFormButton } from "../drawings/read"
 
 // ODF charts (chart:chart objects, ODF 1.3 Part 3 §11) as the sheet's DrawingML charts (ECMA-376 Part 1 §21.2), so
 // the chart features show and edit them as they do a workbook's: each chart object a frame embeds becomes a chart
@@ -29,6 +29,8 @@ export interface OdsChartTable {
 	// table:shapes as written, and frames anchored to cells.
 	readonly shapes: Uint8Array | undefined
 	readonly frames: readonly OdsCellFrame[]
+	// office:forms as written, for the controls its frames show.
+	readonly forms?: Uint8Array | undefined
 }
 
 export interface OdsChartInput {
@@ -824,7 +826,7 @@ export function framesOf(table: OdsChartTable, prefixes: ReadonlyMap<string, str
 
 	if (table.shapes !== undefined) {
 		const captured = parseCaptured(table.shapes, prefixes)
-		const shapes = readElement(captured.document, captured.namespaces, captured.node)
+		const shapes = readElement(captured.document, captured.namespaces, captured.node, 0, true)
 
 		shapes.children.forEach((element, k) => {
 			out.push({ frame: element, place: { kind: "page", frame: k } })
@@ -840,7 +842,7 @@ export function framesOf(table: OdsChartTable, prefixes: ReadonlyMap<string, str
 
 		perCell.set(key, index + 1)
 		out.push({
-			frame: readElement(captured.document, captured.namespaces, captured.node),
+			frame: readElement(captured.document, captured.namespaces, captured.node, 0, true),
 			place: { kind: "cell", row: cell.row, col: cell.col, frame: index, markup: cell.markup }
 		})
 	}
@@ -962,6 +964,22 @@ export async function readOdsCharts(input: OdsChartInput): Promise<OdsChartParts
 
 		const drawing = `xl/drawings/drawing${table.index + 1}.xml`
 		const anchors: string[] = []
+		// The sheet's form buttons, read at its first control; none when its forms do not read (the controls stay
+		// named).
+		let buttons: ReadonlyMap<string, OdsFormButton> | undefined
+		const buttonsOf = (): ReadonlyMap<string, OdsFormButton> | undefined => {
+			if (buttons !== undefined || table.forms === undefined) return buttons
+
+			try {
+				const captured = parseCaptured(table.forms, input.prefixes)
+
+				buttons = formButtons(readElement(captured.document, captured.namespaces, captured.node, 0, true))
+			} catch {
+				buttons = new Map()
+			}
+
+			return buttons
+		}
 		const relationships: { id: string; type: string; target: string }[] = []
 
 		for (const { frame, place } of frames) {
@@ -975,7 +993,7 @@ export async function readOdsCharts(input: OdsChartInput): Promise<OdsChartParts
 				if (input.signal?.aborted === true) throw new OdsReadError("aborted", "Opening was aborted")
 				if (input.clock?.due === true) await input.clock.pause()
 
-				const translated = translateDrawing(frame, input.graphics, has)
+				const translated = translateDrawing(frame, input.graphics, has, frame.name === "draw:control" ? buttonsOf() : undefined)
 
 				if (translated.kind === "none") {
 					undrawn.add(table.index)
@@ -1001,6 +1019,9 @@ export async function readOdsCharts(input: OdsChartInput): Promise<OdsChartParts
 				}
 
 				shown++
+
+				// A control's form is the table's, which a copy of the sheet would not have: the sheet is not copied.
+				if (frame.name === "draw:control") undrawn.add(table.index)
 
 				const objectId = anchors.length + 2
 				let mediaName: string | null = null

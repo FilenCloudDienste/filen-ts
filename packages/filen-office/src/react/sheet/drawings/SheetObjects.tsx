@@ -13,6 +13,7 @@ import {
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetId } from "../../../core/sheet/protocol"
 import type { DrawingAnchor } from "../../../core/xlsx/drawings/anchor"
 import type { SheetDrawingObject, SheetDrawings } from "../../../core/xlsx/drawings/feature"
+import type { DrawingMacroArea } from "../../../core/xlsx/drawings/read"
 import type { DrawingRender } from "../../../core/xlsx/drawings/render"
 import type { DocxMedia } from "../../../dom/docx/protocol"
 import { rasterOpaque, rasterSize } from "../../../core/docx/objects/images"
@@ -35,7 +36,7 @@ import {
 } from "./canvasPicture"
 import { isMacPlatform, shortcutOf, type SheetKeyBindings } from "../keys"
 import { FittedPictures, fittedSize, wantsFit } from "./fitted"
-import { anchorBox, anchorOf, draggedBox, nearView, otherPanes, placeOnScreen, type Handle, type SheetBox } from "./geometry"
+import { anchorBox, anchorOf, draggedBox, macroAreaAt, nearView, otherPanes, placeOnScreen, type Handle, type SheetBox } from "./geometry"
 
 // A sheet's drawing objects over the grid (SheetGrid's children): each drawn as SVG from its display list (pictures'
 // media read once and shared), or by `renderGraphic` (charts), placed on its anchor and re-placed imperatively on
@@ -71,6 +72,18 @@ export interface SheetObjectsProps {
 	readonly onDelete: (object: SheetDrawingObject) => void
 	// A double-click, or Enter or F2 on the selected object (a chart's editor).
 	readonly onActivate?: (object: SheetDrawingObject) => void
+	// Given while the workbook's macros may run: a click (a press and release in place) on an object carrying a macro
+	// runs it instead of selecting it, as in Excel; Ctrl/Cmd or a secondary press still selects it, and a selected one is
+	// moved. `element` is the object's box as drawn, `macro` the one the press is on; `area` the group member it is a
+	// member's, undefined for the object's own. `drawn` is the object's laid-out size in px before the one-pixel minimum
+	// its element gets (a zero-size object still takes a pixel to be pressed), undefined when it is not laid out.
+	readonly onMacroClick?: (
+		object: SheetDrawingObject,
+		element: HTMLElement,
+		macro: string,
+		area: DrawingMacroArea | undefined,
+		drawn: { readonly width: number; readonly height: number } | undefined
+	) => void
 	// What draws objects the display list does not (chart frames; slicers and timelines, else drawn as their
 	// fallback shape), at their size in px and the zoom (the factor the sheet's own sizes are multiplied by: a chart
 	// lays out at 100 % and scales).
@@ -136,6 +149,23 @@ function paintId(): string {
 	return `fos${String(painted)}-`
 }
 
+// The macro a press on an object's box runs: its own, or the group member's where the press is (with that member).
+function pressedMacro(
+	object: SheetDrawingObject,
+	event: PointerEvent<HTMLElement>
+): { readonly macro: string; readonly area: DrawingMacroArea | undefined } | undefined {
+	if (object.macro !== undefined) return { macro: object.macro, area: undefined }
+	if (object.macroAreas === undefined) return undefined
+
+	const box = event.currentTarget.getBoundingClientRect()
+	const area =
+		box.width <= 0 || box.height <= 0
+			? undefined
+			: macroAreaAt(object, (event.clientX - box.left) / box.width, (event.clientY - box.top) / box.height)
+
+	return area === undefined ? undefined : { macro: area.macro, area }
+}
+
 export function SheetObjects(props: SheetObjectsProps) {
 	const { grid, handle, sheet, drawings, selected } = props
 	// The session's version: a group holding charts draws again when it moves (its charts follow the cells).
@@ -147,8 +177,19 @@ export function SheetObjects(props: SheetObjectsProps) {
 	const [echoes, setEchoes] = useState<ReadonlyMap<number, number>>(new Map())
 	const echoesRef = useRef<ReadonlyMap<number, number>>(echoes)
 	const drag = useRef<Drag | null>(null)
+	// A press on an object carrying a macro, which runs it once released in place.
+	const macroPress = useRef<{
+		readonly pointerId: number
+		readonly key: number
+		readonly x: number
+		readonly y: number
+		readonly macro: string
+		readonly area: DrawingMacroArea | undefined
+	} | null>(null)
 	// The box a drag shows until the session's answer lands, by key.
 	const draft = useRef<{ key: number; box: SheetBox } | null>(null)
+	// Each laid-out object's box as last placed, by key, before the one-pixel minimum of its element.
+	const laidOut = useRef<ReadonlyMap<number, SheetBox>>(new Map())
 	const [sizes, setSizes] = useState<ReadonlyMap<string, ObjectSize>>(new Map())
 	const setEcho = (key: number, echo: number, element: HTMLDivElement | null): void => {
 		const held = echoElements.current.get(key)
@@ -507,6 +548,7 @@ export function SheetObjects(props: SheetObjectsProps) {
 
 			if (marksChanged) setSvgOnly(new Set(svgOnlyRef.current))
 
+			laidOut.current = boxes
 			setSizes(previous => (sameSizes(previous, nextSizes) ? previous : nextSizes))
 
 			if (view !== null && axes !== null && layout !== null && !sameKeys(shownRef.current, nextNear)) {
@@ -584,6 +626,30 @@ export function SheetObjects(props: SheetObjectsProps) {
 	}
 
 	const begin = (event: PointerEvent<HTMLElement>, object: SheetDrawingObject, part: Handle | null): void => {
+		macroPress.current = null
+
+		// A selected object is moved like any other: only a press on one not selected runs its macro.
+		const pressed =
+			part === null &&
+			selected !== object.key &&
+			props.onMacroClick !== undefined &&
+			event.button === 0 &&
+			!event.ctrlKey &&
+			!event.metaKey
+				? pressedMacro(object, event)
+				: undefined
+
+		if (pressed !== undefined) {
+			event.stopPropagation()
+			event.preventDefault()
+
+			// As in Excel, a press on another object's macro leaves no object selected.
+			if (selected !== null) props.onSelect(null)
+			macroPress.current = { pointerId: event.pointerId, key: object.key, x: event.clientX, y: event.clientY, ...pressed }
+
+			return
+		}
+
 		if (event.button !== 0 && event.pointerType === "mouse") {
 			// A secondary press selects it for the menu that opens.
 			props.onSelect(object)
@@ -794,6 +860,23 @@ export function SheetObjects(props: SheetObjectsProps) {
 					}}
 					onPointerMove={follow}
 					onPointerUp={event => {
+						const press = macroPress.current
+
+						macroPress.current = null
+
+						if (
+							press !== null &&
+							press.pointerId === event.pointerId &&
+							press.key === object.key &&
+							Math.abs(event.clientX - press.x) < DRAG_SLOP &&
+							Math.abs(event.clientY - press.y) < DRAG_SLOP
+						) {
+							event.stopPropagation()
+							props.onMacroClick?.(object, event.currentTarget, press.macro, press.area, laidOut.current.get(object.key))
+
+							return
+						}
+
 						end(event, true)
 					}}
 					onPointerCancel={event => {

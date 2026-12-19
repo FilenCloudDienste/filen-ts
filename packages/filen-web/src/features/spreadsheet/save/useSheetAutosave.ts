@@ -13,6 +13,9 @@ export interface SheetAutosaveInput {
 	editing: boolean
 	// This file may be saved here now.
 	canSave: boolean
+	// A macro runs, or its changes wait for the user to keep or undo them: nothing is saved on its own, and a pending
+	// timer is cancelled (not deferred).
+	paused?: boolean
 	// Asks the overlay to save through its own save path; true when a save started.
 	onAutosave: (() => boolean) | undefined
 }
@@ -20,9 +23,9 @@ export interface SheetAutosaveInput {
 // Idle autosave, as the Word document editor's: a pause of the user's autosave delay after the last edit saves once,
 // while the user's setting (Settings, Office) says so, once that setting was read (never on the default before). A
 // version a save started for is not tried again (a failed save waits for the next edit); one whose save could not
-// start (a save in flight, a dialog open) is tried after the next pause. Offline, or with a cell entry open, it
-// waits.
-export function useSheetAutosave({ version, dirty, editing, canSave, onAutosave }: SheetAutosaveInput): void {
+// start (a save in flight, a dialog open) is tried after the next pause. Offline, with a cell entry open, or while
+// paused for a macro, it waits.
+export function useSheetAutosave({ version, dirty, editing, canSave, paused, onAutosave }: SheetAutosaveInput): void {
 	const settings = useOfficeSettings()
 	const online = useIsOnline()
 	const onAutosaveRef = useLatestRef(onAutosave)
@@ -45,6 +48,7 @@ export function useSheetAutosave({ version, dirty, editing, canSave, onAutosave 
 			!dirty ||
 			editing ||
 			!canSave ||
+			paused === true ||
 			!online ||
 			savedVersion.current === version
 		) {
@@ -70,6 +74,7 @@ export function useSheetAutosave({ version, dirty, editing, canSave, onAutosave 
 		dirty,
 		editing,
 		canSave,
+		paused,
 		online,
 		version,
 		retry,

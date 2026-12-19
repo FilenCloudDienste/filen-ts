@@ -55,6 +55,11 @@ const ALLOWED: readonly Allowed[] = [
 	},
 	{ file: "chains/keyring.ts", call: "setTimeout(resolve, SECOND_INSTANCE_MS)", reason: "the second instance's exit, or its bound" },
 	{
+		file: "chains/macroFrame.ts",
+		call: "sleep(OPEN_WINDOW_MS)",
+		reason: "negative window: an external open would reach the probe port or start a browser within it"
+	},
+	{
 		file: "chains/legacy.ts",
 		call: "the old app's pairs to converge",
 		reason: "3.x logs no lock lines; its timeout records a harness probe of who holds drive-write"

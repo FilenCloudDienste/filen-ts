@@ -11,6 +11,7 @@ import { isSealedOfficeFile } from "../core/encryption/index"
 import { SERVICES, type CallContext, type EngineSession, type OpenRequest, type Task } from "../dom/presentation/engine"
 import { openOdpCapability } from "../dom/presentation/engine/open/odp"
 import { openPptxCapability, pptxParts } from "../dom/presentation/engine/open/pptx"
+import { macroCapability } from "../dom/presentation/engine/macro"
 import { setDeckPassword } from "../dom/presentation/engine/password"
 import { SAVE_DEPENDENCIES } from "../dom/presentation/engine/save"
 import { mediaServing } from "../dom/presentation/media"
@@ -155,6 +156,20 @@ describe("password-protected ODP decks", () => {
 		expect(opened.deck.protection.encrypted).toEqual({ scheme: "odf" })
 		expect(opened.deck.slides).toHaveLength(1)
 		opened.package.release?.()
+	})
+
+	it("hands the decrypted package over for its macros, and nothing for a plain deck", async () => {
+		const h = await session("odp", encrypted, ENCRYPTED_ODP_PASSWORD)
+		const own = await macroCapability.macroPackage(h.context)
+
+		expect(own).not.toBeNull()
+		expect(own?.bytes).toEqual(await plainBytes("odp"))
+		h.close()
+
+		const plain = await session("odp", await plainBytes("odp"))
+
+		expect(await macroCapability.macroPackage(plain.context)).toBeNull()
+		plain.close()
 	})
 
 	it("keeps the deck sealed under its password when it saves", async () => {

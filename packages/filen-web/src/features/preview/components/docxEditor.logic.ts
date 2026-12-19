@@ -589,8 +589,8 @@ export interface DocxToolbarSlotProps extends DocxInputChannelProps {
 }
 
 // The feature whose commands act on each kind of object a press on the pages can hit. A cell is pressed on only
-// while the Border Painter is on (docxEditor.tsx).
-const OBJECT_FEATURES: Readonly<Record<Exclude<ObjectHitKind, "tableCell">, DocxCommandFeature>> = {
+// while the Border Painter is on, a macro trigger only while macros are enabled (docxEditor.tsx).
+const OBJECT_FEATURES: Readonly<Record<Exclude<ObjectHitKind, "tableCell" | "macroDrawing">, DocxCommandFeature>> = {
 	drawing: "drawings",
 	control: "forms",
 	commentMarker: "comments",

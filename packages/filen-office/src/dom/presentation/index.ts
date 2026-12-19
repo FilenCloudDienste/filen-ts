@@ -22,6 +22,8 @@ export {
 	type FromPresentationWorker,
 	type LayerPlan,
 	type LayerRole,
+	type MacroDeckShapeInfo,
+	type MacroDeckSlideInfo,
 	type MediaInsertSource,
 	type MediaRefusal,
 	type OpenInfo,

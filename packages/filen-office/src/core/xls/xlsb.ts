@@ -4,7 +4,9 @@ import { bytesSource, OpcPackage, type ByteSource, type Relationships } from "..
 import { XlsxReadError } from "../xlsx/read/errors"
 import { DEFAULT_XLSX_LIMITS, workbookReadLimits, workbookZipLimits } from "../xlsx/read/limits"
 import { XlsReadError } from "./errors"
-import type { XlsConversion } from "./index"
+import { isXlmAutoName, isXlmSheetContentType, isXlmSheetRelationship } from "../macros/xlm"
+import { isVbaProjectRelationship } from "../opc/macroFree"
+import { workbookMacroFacts, type XlsConversion } from "./index"
 import { newSheet, type XlsReadState, type XlsSheet } from "./sheet"
 import { writeXlsxPackage } from "./write"
 import { readXlsbComments, readXlsbSheet } from "./xlsbSheet"
@@ -62,7 +64,9 @@ export async function xlsbToXlsx(file: Uint8Array | ByteSource, options: XlsbToX
 
 	if (stylesBytes !== undefined) readXlsbStyles(stylesBytes, globals, losses)
 	if (stringsBytes !== undefined) readXlsbStrings(stringsBytes, globals.strings, limits.maxSharedStrings)
-	if (rels.all.some(relationship => relationship.type.endsWith("/vbaProject"))) losses.note("macros", undefined)
+	const vba = rels.all.some(isVbaProjectRelationship)
+
+	if (vba) losses.note("macros", undefined)
 
 	// Each sheet's part and kind from its relationship.
 	const parts = entries.map(entry => {
@@ -123,9 +127,21 @@ export async function xlsbToXlsx(file: Uint8Array | ByteSource, options: XlsbToX
 
 	throwIfAborted(options.signal)
 
+	const contentTypes = await opc.contentTypes()
+	const xlm =
+		globals.sheets.some(sheet => sheet.kind === "macro") ||
+		rels.all.some(
+			relationship =>
+				!relationship.external &&
+				(isXlmSheetRelationship(relationship.type) ||
+					(relationship.partName !== undefined && isXlmSheetContentType(contentTypes.typeOf(relationship.partName) ?? "")))
+		) ||
+		globals.names.some(name => isXlmAutoName(name.name))
+
 	return {
 		xlsx: await writeXlsxPackage({ globals, sheets, extraStrings: state.extraStrings, ...(theme !== undefined && { theme }) }),
-		lossy: losses.list()
+		lossy: losses.list(),
+		macroFacts: workbookMacroFacts(vba, xlm)
 	}
 }
 

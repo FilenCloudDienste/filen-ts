@@ -220,6 +220,12 @@ const APP_HELP_ROWS = [
 		descriptionKey: "settings:settingsOfficeSavedSignaturesDescription"
 	},
 	{
+		id: "macroFiles",
+		section: "office",
+		titleKey: "settings:settingsOfficeMacroFiles",
+		descriptionKey: "settings:settingsOfficeMacroFilesDescription"
+	},
+	{
 		id: "markupView",
 		section: "office",
 		titleKey: "settings:settingsOfficeMarkupView",

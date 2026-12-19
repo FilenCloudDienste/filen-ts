@@ -8,6 +8,7 @@ import { OfficeProofingRows } from "@/features/settings/components/office/proofi
 import { OfficeRegionalRows } from "@/features/settings/components/office/regionalRows"
 import { OfficePdfRows } from "@/features/settings/components/office/pdfRows"
 import { OfficeLayoutRows, OfficeWordRows } from "@/features/settings/components/office/deviceRows"
+import { OfficeMacroRows } from "@/features/settings/components/office/macroRows"
 import { SettingsGroup, SettingsPage } from "@/features/settings/components/settingsLayout"
 import { routeHead } from "@/lib/head/routeHead"
 import { i18n } from "@/lib/i18n"
@@ -66,6 +67,12 @@ function OfficePage() {
 				description={t("settingsOfficeLayoutDescription")}
 			>
 				<OfficeLayoutRows />
+			</SettingsGroup>
+			<SettingsGroup
+				title={t("settingsOfficeMacrosTitle")}
+				description={t("settingsOfficeMacrosDescription")}
+			>
+				<OfficeMacroRows />
 			</SettingsGroup>
 		</SettingsPage>
 	)

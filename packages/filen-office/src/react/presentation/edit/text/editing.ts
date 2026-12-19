@@ -23,8 +23,8 @@ export interface TextEditing {
 	// listeners hear when it flips. False with no body open.
 	readonly pending: boolean
 	// A command through the session: with a body open, after its pending setText and naming it, so an answer that
-	// changed it reseeds the view (find's replace); else the session's own.
-	command(op: DeckOp, session: PresentationSessionApi): Promise<CommandResult>
+	// changed it reseeds the view (find's replace); else the session's own. `group`: the session's history group.
+	command(op: DeckOp, session: PresentationSessionApi, group?: string): Promise<CommandResult>
 	// The link key pressed in the open body: the host that shows the link dialog hears it. Whether one did.
 	requestLink(): boolean
 	onLinkRequest(listener: () => void): () => void
@@ -212,7 +212,7 @@ export function createTextEditing(): TextEditing {
 		get pending() {
 			return active?.pending ?? false
 		},
-		command: (op, session) => (active === undefined ? session.command(op) : active.command(op)),
+		command: (op, session, group) => (active === undefined ? session.command(op, undefined, group) : active.command(op, group)),
 		expect(options) {
 			// Focus went elsewhere while this body opened: it holds nothing more until it is taken or given up.
 			if (held === undefined && focusMoved) return

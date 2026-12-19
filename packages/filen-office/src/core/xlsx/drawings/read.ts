@@ -45,6 +45,24 @@ export interface DrawingObjectRecord {
 	readonly control: string | null
 	// Every relationship id the object's markup names (pictures, charts, hyperlinks).
 	readonly relationships: readonly string[]
+	// The macro a click on it runs, as written (the drawn element's macro attribute, ECMA-376 Part 1 §20.5.2), "" for
+	// none.
+	readonly macro: string
+	// Where each member a group draws sits within the group's box, in drawing order, when one of them runs a macro; none
+	// for other objects.
+	readonly macroAreas: readonly DrawingMacroArea[]
+}
+
+// A group member's macro ("" for none: a member that only takes the click) and its box as fractions of the group's box
+// (0 to 1 from its left and top edge).
+export interface DrawingMacroArea {
+	readonly macro: string
+	// The member's element: the source id of the display-list items it draws (ItemInt.SOURCE).
+	readonly source: number
+	readonly x: number
+	readonly y: number
+	readonly width: number
+	readonly height: number
 }
 
 export interface DrawingPartRecord {
@@ -140,6 +158,168 @@ function locks(document: XmlDocument, element: number): { noMove: boolean; noRes
 	}
 
 	return { noMove, noResize }
+}
+
+interface Box {
+	readonly x: number
+	readonly y: number
+	readonly width: number
+	readonly height: number
+}
+
+// How deep groups are followed for their members' macros.
+const GROUP_DEPTH = 16
+const WHOLE: Box = Object.freeze({ x: 0, y: 0, width: 1, height: 1 })
+
+function numberAttribute(document: XmlDocument, node: number, name: string): number {
+	const value = Number(document.attribute(node, name) ?? "")
+
+	return Number.isFinite(value) ? value : Number.NaN
+}
+
+// An element's a:xfrm (a graphic frame's own xfrm, else its spPr's or grpSpPr's), -1 for none.
+function xfrmOf(document: XmlDocument, element: number): number {
+	const own = childByLocal(document, element, "xfrm")
+
+	if (own >= 0) return own
+
+	const properties = childByLocal(document, element, document.localName(element) === "grpSp" ? "grpSpPr" : "spPr")
+
+	return properties < 0 ? -1 : childByLocal(document, properties, "xfrm")
+}
+
+// A transform's offset and extent (or its child offset and extent), null when absent or degenerate.
+function xfrmBox(document: XmlDocument, xfrm: number, child: boolean): Box | null {
+	const off = childByLocal(document, xfrm, child ? "chOff" : "off")
+	const ext = childByLocal(document, xfrm, child ? "chExt" : "ext")
+
+	if (off < 0 || ext < 0) return null
+
+	const box = {
+		x: numberAttribute(document, off, "x"),
+		y: numberAttribute(document, off, "y"),
+		width: numberAttribute(document, ext, "cx"),
+		height: numberAttribute(document, ext, "cy")
+	}
+
+	return Number.isNaN(box.x + box.y + box.width + box.height) || box.width <= 0 || box.height < 0 ? null : box
+}
+
+// A transform's turn (rot, 60000ths of a degree) in half turns: 0 or 1; null for any other turn, which moves a box off
+// the axis-aligned one its offset and extent give.
+function halfTurns(document: XmlDocument, xfrm: number): 0 | 1 | null {
+	const rot = numberAttribute(document, xfrm, "rot")
+
+	if (Number.isNaN(rot)) return null
+
+	const turn = ((rot % 21600000) + 21600000) % 21600000
+
+	return turn === 0 ? 0 : turn === 10800000 ? 1 : null
+}
+
+// The elements whose own display-list items are all they draw: a graphic frame is drawn by its own renderer.
+const MACRO_MEMBERS: ReadonlySet<string> = new Set(["sp", "pic", "cxnSp"])
+
+// The axis-aligned box a box turned by `rot` (60000ths of a degree) about its centre covers; for a turn that does not
+// read, the square of its diagonal, which holds it at any turn.
+function turnedBounds(box: Box, rot: number): Box {
+	const angle = (rot / 60000) * (Math.PI / 180)
+	const cos = Math.abs(Math.cos(angle))
+	const sin = Math.abs(Math.sin(angle))
+	const diagonal = Math.hypot(box.width, box.height)
+	const width = Number.isFinite(angle) ? box.width * cos + box.height * sin : diagonal
+	const height = Number.isFinite(angle) ? box.width * sin + box.height * cos : diagonal
+
+	return { x: box.x + (box.width - width) / 2, y: box.y + (box.height - height) / 2, width, height }
+}
+
+// Every member a group (ECMA-376 Part 1 §20.5.2.17, CT_GroupShape) draws, in drawing order, each placed through the
+// group's child offset and extent (and its flips) into `frame`, a fraction of the outermost group's box, with the macro
+// it runs ("" for none): a click goes to the topmost member under it, so a member drawn over one carrying a macro takes
+// the click. A hidden member is not drawn and is left out. A member turned other than by half turns (itself or a group
+// around it), a graphic frame and a group whose members cannot be placed take the click over the box they may cover and
+// never run a macro. False when the group's own members cannot be placed.
+function groupMacroAreas(
+	document: XmlDocument,
+	group: number,
+	frame: Box,
+	drawn: (node: number) => number,
+	into: DrawingMacroArea[],
+	depth: number
+): boolean {
+	if (depth > GROUP_DEPTH) return false
+
+	const xfrm = xfrmOf(document, group)
+	const space = xfrm < 0 ? null : xfrmBox(document, xfrm, true)
+
+	if (space === null || space.height <= 0) return false
+
+	const turned = halfTurns(document, xfrm)
+
+	if (turned === null) return false
+
+	// A half turn about the box's centre places a member as both flips do.
+	const flipH = /^(1|true)$/.test(document.attribute(xfrm, "flipH") ?? "") !== (turned === 1)
+	const flipV = /^(1|true)$/.test(document.attribute(xfrm, "flipV") ?? "") !== (turned === 1)
+	const place = (box: Box): Box => {
+		const width = (box.width / space.width) * frame.width
+		const height = (box.height / space.height) * frame.height
+		const left = ((box.x - space.x) / space.width) * frame.width
+		const top = ((box.y - space.y) / space.height) * frame.height
+
+		return {
+			x: frame.x + (flipH ? frame.width - left - width : left),
+			y: frame.y + (flipV ? frame.height - top - height : top),
+			width,
+			height
+		}
+	}
+
+	for (const child of elements(document, group)) {
+		const local = document.localName(child)
+		const member = local === "AlternateContent" ? drawn(child) : child
+
+		if (member < 0) continue
+
+		const name = document.localName(member)
+
+		if (name === "nvGrpSpPr" || name === "grpSpPr") continue
+
+		// A hidden member is not drawn: it neither runs nor takes a click.
+		const named = cNvPrOf(document, member)
+
+		if (named >= 0 && /^(1|true)$/.test(document.attribute(named, "hidden") ?? "")) continue
+
+		const memberXfrm = xfrmOf(document, member)
+		const box = memberXfrm < 0 ? null : xfrmBox(document, memberXfrm, false)
+
+		if (box === null) continue
+
+		const square = halfTurns(document, memberXfrm) !== null
+		const covered = (): void => {
+			into.push({
+				macro: "",
+				source: member,
+				...place(square ? box : turnedBounds(box, numberAttribute(document, memberXfrm, "rot")))
+			})
+		}
+
+		if (name === "grpSp") {
+			if (!square || !groupMacroAreas(document, member, place(box), drawn, into, depth + 1)) covered()
+
+			continue
+		}
+
+		if (!MACRO_MEMBERS.has(name) || !square) {
+			covered()
+
+			continue
+		}
+
+		into.push({ macro: (document.attribute(member, "macro") ?? "").trim(), source: member, ...place(box) })
+	}
+
+	return true
 }
 
 // The graphicData uri of a graphic frame, "" for none.
@@ -264,6 +444,15 @@ export function readDrawingPart(document: XmlDocument): DrawingPartRecord {
 
 		relationshipIds(anchorNode, relationships)
 
+		const macroAreas: DrawingMacroArea[] = []
+
+		if (kind === "group") {
+			groupMacroAreas(document, content, WHOLE, node => drawnElement(document, node), macroAreas, 0)
+
+			// Only a group with a member that runs a macro needs where its members are.
+			if (!macroAreas.some(area => area.macro !== "")) macroAreas.length = 0
+		}
+
 		const descr = named < 0 ? "" : (document.attribute(named, "descr") ?? "")
 		const title = named < 0 ? "" : (document.attribute(named, "title") ?? "")
 
@@ -281,7 +470,9 @@ export function readDrawingPart(document: XmlDocument): DrawingPartRecord {
 			...(content < 0 ? { noMove: false, noResize: false } : locks(document, content)),
 			chartRelationship,
 			control,
-			relationships: [...new Set(relationships)]
+			relationships: [...new Set(relationships)],
+			macro: content < 0 ? "" : (document.attribute(content, "macro") ?? "").trim(),
+			macroAreas
 		})
 	}
 

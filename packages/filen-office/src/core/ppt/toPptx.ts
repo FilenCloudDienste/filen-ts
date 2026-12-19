@@ -1,4 +1,5 @@
 import { blipFile, blipKind, blipSize, complexText, type ArtProperty, type ArtRecord } from "../doc/toDocx/officeArt"
+import type { MacroFacts } from "../macros/types"
 import {
 	OpcPackage,
 	writeZip,
@@ -89,6 +90,8 @@ export interface PptConversion {
 	readonly losses: readonly PptLoss[]
 	readonly slides: number
 	readonly encrypted: boolean
+	// What macros the source deck holds, kept in the copy or not.
+	readonly macroFacts: MacroFacts
 	// Wipes the key an encrypted file's pictures are decrypted with when read; its pictures cannot be read after.
 	release(): void
 }
@@ -1096,6 +1099,7 @@ async function converted(file: PptFile): Promise<PptConversion> {
 		},
 		slides: document.slides.length,
 		encrypted: file.encrypted,
+		macroFacts: document.macroFacts,
 		release: () => file.key?.wipe()
 	}
 }

@@ -652,3 +652,42 @@ describe("show media: keyboard hotspots", () => {
 		stage.release()
 	})
 })
+
+describe("show actions: the opacity a hotspot shows at", () => {
+	it("hands an action the opacity its layer shows at, animated and inherited", () => {
+		const action = { kind: "refused", what: "macro" } as never
+		const render = {
+			ref: 1,
+			layers: [
+				{ shape: { slide: 1, id: 3 }, drawing: { width: 100, height: 50 }, matrix: [1, 0, 0, 1, 0, 0], actions: { click: action } }
+			]
+		} as never
+		const shown: number[] = []
+		const targets: StageTargets = {
+			action: (_action, _layer, _event, opacity) => shown.push(opacity),
+			trigger: () => undefined,
+			link: () => undefined,
+			session: undefined,
+			mediaEvents: () => EVENTS,
+			labels: { action: () => "", trigger: () => "", link: () => "" }
+		}
+		const stage = buildStageSlide(document, { w: 1280, h: 720 }, [], layerTree(Int32Array.of(), Int32Array.of()), 0)
+
+		document.body.append(stage.element)
+		stage.targets(render, () => -1, new Set(), targets)
+
+		const button = stage.element.querySelector<HTMLButtonElement>("button[data-fo-action]")
+
+		button?.click()
+		stage.element.style.opacity = "0.5"
+		button?.style.setProperty("opacity", "0.5")
+		button?.click()
+		stage.element.style.visibility = "hidden"
+		button?.click()
+
+		expect(shown).toEqual([1, 0.25, 0])
+
+		stage.release()
+		stage.element.remove()
+	})
+})

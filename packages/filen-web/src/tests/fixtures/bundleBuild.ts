@@ -3,9 +3,9 @@ import { build, mergeConfig, type InlineConfig, type Plugin, type PluginOption }
 
 // A production `vite build` of the app's config (unminified, nothing written) for the bundle-shape tests, with the
 // asset plugins reduced to their virtual modules. Their build work (cargo builds of the spellchecker and encoding
-// detector, the dictionary and OCR model downloads, the diagram frame's own build, hashing and gzipping every asset)
-// says nothing about a bundle's code and would make the unit suite need Rust and the network; the URLs those modules
-// give stay the build's own hashed ones wherever they come from a committed manifest.
+// detector, the dictionary and OCR model downloads, the diagram frame's own build, the macro frame's two scripts,
+// hashing and gzipping every asset) says nothing about a bundle's code and would make the unit suite need Rust and the
+// network; the URLs those modules give stay the build's own hashed ones wherever they come from a committed manifest.
 
 const PACKAGE_DIR = join(import.meta.dirname, "../../..")
 const ASSET_PLUGINS = new Set([
@@ -17,7 +17,8 @@ const ASSET_PLUGINS = new Set([
 	"filen:pdfjs-assets",
 	"filen:three-assets",
 	"filen:ocr-assets",
-	"filen:mermaid-frame"
+	"filen:mermaid-frame",
+	"filen:macro-frame"
 ])
 
 export interface BundleFile {

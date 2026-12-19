@@ -5,6 +5,7 @@ export { listValueAtCaret } from "../reflow/counters"
 export { offsetMap, type OffsetMap, type SourceMap } from "./maps"
 export { OBJECT_HIT_PROVIDERS, hitObject, type ObjectHit, type ObjectHitKind, type ObjectHitProvider } from "./objects"
 export { drawingPageBoxes } from "../objects/hits"
+export { docxMacroDrawing, type DocxMacroDrawing } from "../objects/macroDrawings"
 export { PageIndex } from "./pages"
 export {
 	canMoveOutlineEntry,

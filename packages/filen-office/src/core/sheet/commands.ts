@@ -3,7 +3,9 @@ import { xlsbToXlsx } from "../xls/xlsb"
 import { openXlsx, sheetOpenFailure, XlsxReadError } from "../xlsx/read/index"
 import { workbookReadLimits } from "../xlsx/read/limits"
 import { XlsxDocument } from "../xlsx/edit/document"
-import { clearCells, setArrayFormula, setCells } from "../xlsx/edit/cells"
+import { hasMacros } from "../macros/types"
+import { readBlock } from "../xlsx/edit/block"
+import { clearCells, setArrayFormula, setCells, setTypedCells, typedCellRefusals } from "../xlsx/edit/cells"
 import { copyCells, pasteCells, sheetCellsText } from "../xlsx/edit/clipboard"
 import { pasteSpecial } from "../xlsx/edit/pasteSpecial"
 import { applyFormat } from "../xlsx/edit/format"
@@ -62,6 +64,10 @@ export const cellsFeature = defineSheetFeature<XlsxDocument>({
 			run: (context, command) =>
 				setCells(context.doc, command.sheet, { ...command.cells, typed: true }, context.changes, undefined, context.slicing)
 		},
+		"cells.values": {
+			info: { write: true },
+			run: (context, command) => setTypedCells(context.doc, command.sheet, command.cells, context.changes, context.slicing)
+		},
 		"cells.array": {
 			info: { write: true },
 			run: (context, command) =>
@@ -81,6 +87,45 @@ export const cellsFeature = defineSheetFeature<XlsxDocument>({
 		}
 	},
 	queries: {
+		"cells.block": { run: (context, request) => readBlock(context.doc, request) },
+		"cells.refusals": { run: (context, request) => typedCellRefusals(context.doc, request.sheet, request.cells, context.slicing) },
+		macroProject: {
+			run: async context => {
+				const own = context.doc.macroPackage
+				const opc = context.doc.workbook.opc
+
+				// A package held in memory (an OpenDocument workbook's) is no file a project reads from.
+				if (own === undefined && (!hasMacros(context.doc.macroFacts()) || !opc.hasArchive)) return null
+
+				const source = own ?? opc.zip.source
+				const bytes = await source.read(0, source.size)
+
+				// The caller's own copy, which it may hand on (transfer): a read may be a view of the package itself.
+				return { bytes: bytes.slice() }
+			}
+		},
+		codeNames: {
+			run: async context => {
+				const names: { sheet: number; codeName: string }[] = []
+
+				for (const summary of context.doc.sheets()) {
+					try {
+						if (!context.doc.isReady(summary.id)) await context.doc.ready(summary.id, context.slicing, context.signal)
+					} catch (error) {
+						// A sheet that does not read has no module to name; an aborted read answers nothing.
+						if (context.signal?.aborted === true) throw error
+
+						continue
+					}
+
+					const codeName = context.doc.model(summary.id)?.codeName
+
+					if (codeName !== undefined) names.push({ sheet: summary.id, codeName })
+				}
+
+				return names
+			}
+		},
 		formulaPreview: {
 			run: (context, request) => {
 				const parsed = parseCellInput(request.formula)
@@ -270,7 +315,19 @@ async function openBinaryWorkbook(
 
 	if (options.signal?.aborted === true) return { kind: "aborted" }
 
-	return openXlsxSession(bytesSource(converted.xlsx), { ...options, kind: "xlsb", legacyLosses: converted.lossy }, onEvent, features)
+	return openXlsxSession(
+		bytesSource(converted.xlsx),
+		{
+			...options,
+			kind: "xlsb",
+			legacyLosses: converted.lossy,
+			legacyMacroFacts: converted.macroFacts,
+			// The conversion keeps no project: a decrypted original is the only copy of it the page can read.
+			...(options.encryption !== undefined && hasMacros(converted.macroFacts) && { macroPackage: source })
+		},
+		onEvent,
+		features
+	)
 }
 
 // Opens an xlsx (or its decrypted package) as a session: the package read, the active sheet parsed, the rest in
@@ -305,7 +362,8 @@ export async function openXlsxSession(
 		...(options.writeUnlocked !== undefined && { writeUnlocked: options.writeUnlocked }),
 		...(options.editSigned !== undefined && { editSigned: options.editSigned }),
 		...(options.encryption !== undefined && { encryption: options.encryption }),
-		...(options.legacyLosses !== undefined && { legacyLosses: options.legacyLosses })
+		...(options.legacyLosses !== undefined && { legacyLosses: options.legacyLosses }),
+		...(options.macroPackage !== undefined && { macroPackage: options.macroPackage })
 	})
 	const session = new SheetSession(
 		document,

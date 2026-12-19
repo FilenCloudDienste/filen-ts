@@ -1,5 +1,6 @@
 import { FIELD_HITS } from "../fields/hits"
 import { DRAWING_HITS } from "../objects/hits"
+import { MACRO_DRAWING_HITS } from "../objects/macroDrawings"
 import { FORM_HITS } from "../forms/hits"
 import { EQUATION_HITS } from "../math/hits"
 import { TABLE_CELL_HITS, TABLE_HITS } from "../edit/tables/hits"
@@ -10,7 +11,16 @@ import type { PagedEditor } from "./editor"
 // point (pictures and shapes, content controls, comment anchors, fields), and a view hands a press to the
 // feature's handler before placing the caret (DocxEditor `interactions`).
 
-export type ObjectHitKind = "drawing" | "control" | "commentMarker" | "field" | "noteRef" | "equation" | "tableBorder" | "tableCell"
+export type ObjectHitKind =
+	| "drawing"
+	| "control"
+	| "commentMarker"
+	| "field"
+	| "noteRef"
+	| "equation"
+	| "tableBorder"
+	| "tableCell"
+	| "macroDrawing"
 
 export interface ObjectHit {
 	readonly kind: ObjectHitKind
@@ -35,6 +45,7 @@ export interface ObjectHitProvider {
 
 // In the order they are asked: the first hit wins.
 export const OBJECT_HIT_PROVIDERS: readonly ObjectHitProvider[] = [
+	...MACRO_DRAWING_HITS,
 	...FORM_HITS,
 	...DRAWING_HITS,
 	...TABLE_HITS,

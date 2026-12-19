@@ -572,9 +572,10 @@ export class TextEditController {
 	}
 
 	// A command the page sends while this body is open (find's replace, a ribbon command on its shape): after this
-	// body's pending setText, naming the body so the answer reseeds it when the command changed it.
-	command(op: DeckOp): Promise<CommandResult> {
-		return this.stepWith(() => this.session.command(op, this.shape))
+	// body's pending setText, naming the body so the answer reseeds it when the command changed it. `group`: the
+	// session's history group the command joins.
+	command(op: DeckOp, group?: string): Promise<CommandResult> {
+		return this.stepWith(() => this.session.command(op, this.shape, group))
 	}
 
 	// Leaves the body: its last setText sent.

@@ -1,0 +1,257 @@
+import { useState } from "react"
+import type { MacroProcedureInfo } from "@filen/office/core/macros/bridge/protocol"
+import type { MacroEventBinding, MacroModule, MacroModuleKind } from "@filen/office/core/macros/types"
+import { cn } from "@filen/shared"
+import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Input } from "@/components/ui/input"
+import { MacroQualifiedName, MacroText } from "@/features/office/macros/macroBanner"
+import { isMacroEventProcedure, macroEventKeys } from "@/features/office/macros/macroUi.logic"
+
+// The Run Macro list, Excel's Alt+F8. It lists the procedures the sandbox can
+// start: public, parameterless Subs of standard modules, and Module.Sub of document modules. Event procedures
+// (Workbook_Open, Auto_Open, Document_Open, *_Click…) are never bound to events; they form their own group and run
+// only by explicit choice, behind a confirm. Procedures of a module that did not compile are listed disabled
+// with the reason.
+
+// Rows rendered at once; a filter narrows a longer list (a project may list up to MACRO_MAX_PROCEDURES).
+export const RUN_MACRO_VISIBLE_ROWS = 500
+
+interface Row {
+	readonly procedure: MacroProcedureInfo
+	// What the filter matches.
+	readonly label: string
+	// The names shown: the Sub alone, or Module and Sub, each sanitized and capped on its own.
+	readonly parts: readonly string[]
+	readonly event: boolean
+}
+
+function rowsOf(
+	procedures: readonly MacroProcedureInfo[],
+	modules: readonly MacroModule[],
+	events: readonly MacroEventBinding[] | undefined
+): Row[] {
+	const kinds = new Map<string, MacroModuleKind>()
+	const eventKeys = events === undefined || events.length === 0 ? undefined : macroEventKeys(events)
+
+	// By library and module: a LibreOffice Basic module's name is its library's own.
+	const keyOf = (library: string | undefined, module: string): string =>
+		library === undefined ? module.toLowerCase() : `${library.toLowerCase()}\u0000${module.toLowerCase()}`
+
+	for (const module of modules) {
+		kinds.set(keyOf(module.library, module.name), module.kind)
+	}
+
+	return procedures.map(procedure => {
+		const kind = kinds.get(keyOf(procedure.library, procedure.module))
+		// Standard modules' Subs by name, as Excel lists them; document and other modules' as Module.Sub.
+		const parts = kind === "standard" ? [procedure.name] : [procedure.module, procedure.name]
+
+		return {
+			procedure,
+			label: parts.join("."),
+			parts,
+			event: isMacroEventProcedure(procedure, kind, eventKeys)
+		}
+	})
+}
+
+export interface RunMacroDialogProps {
+	open: boolean
+	onOpenChange: (open: boolean) => void
+	// From the sandbox (sandboxHost procedures()).
+	procedures: readonly MacroProcedureInfo[]
+	// From the inspection, for each procedure's module kind.
+	modules: readonly MacroModule[]
+	// ODF event bindings: their procedures are event procedures too.
+	events?: readonly MacroEventBinding[]
+	// Why nothing can start now (the previous run's prompt is unanswered), or undefined.
+	blockedReason?: string
+	onRun: (procedure: MacroProcedureInfo) => void
+}
+
+export function RunMacroDialog({ open, onOpenChange, procedures, modules, events, blockedReason, onRun }: RunMacroDialogProps) {
+	const [selected, setSelected] = useState<number | null>(null)
+	const [filter, setFilter] = useState("")
+	// The event procedure waiting for its confirm.
+	const [confirming, setConfirming] = useState<Row | null>(null)
+	const rows = rowsOf(procedures, modules, events)
+	const needle = filter.trim().toLowerCase()
+	const matching = needle === "" ? rows : rows.filter(row => row.label.toLowerCase().includes(needle))
+	const visible = matching.slice(0, RUN_MACRO_VISIBLE_ROWS)
+	const regular = visible.filter(row => !row.event)
+	const eventRows = visible.filter(row => row.event)
+	const selectedRow = rows.find(row => row.procedure.index === selected)
+	const runnable = selectedRow !== undefined && selectedRow.procedure.notRunnable === undefined && blockedReason === undefined
+
+	const close = (): void => {
+		setConfirming(null)
+		onOpenChange(false)
+	}
+
+	const run = (row: Row): void => {
+		setConfirming(null)
+		onOpenChange(false)
+		onRun(row.procedure)
+	}
+
+	const start = (): void => {
+		if (!runnable) {
+			return
+		}
+
+		if (selectedRow.event) {
+			setConfirming(selectedRow)
+		} else {
+			run(selectedRow)
+		}
+	}
+
+	const renderGroup = (title: string, group: readonly Row[]) => (
+		<div
+			role="group"
+			aria-label={title}
+			className="flex flex-col gap-0.5"
+		>
+			<p className="px-2 py-1 text-xs font-medium text-muted-foreground">{title}</p>
+			{group.map(row => {
+				const reason = row.procedure.notRunnable
+
+				return (
+					<button
+						key={row.procedure.index}
+						type="button"
+						role="option"
+						aria-selected={row.procedure.index === selected}
+						aria-disabled={reason !== undefined}
+						data-slot="run-macro-row"
+						className={cn(
+							"flex flex-col items-start rounded-md px-2 py-1.5 text-left hover:bg-muted aria-selected:bg-muted",
+							reason !== undefined && "opacity-60"
+						)}
+						onClick={() => {
+							setSelected(row.procedure.index)
+						}}
+						onDoubleClick={() => {
+							setSelected(row.procedure.index)
+
+							if (reason === undefined && blockedReason === undefined) {
+								if (row.event) {
+									setConfirming(row)
+								} else {
+									run(row)
+								}
+							}
+						}}
+					>
+						<MacroQualifiedName
+							parts={row.parts}
+							className="font-medium"
+						/>
+						{reason !== undefined && (
+							<span className="text-xs text-muted-foreground">
+								{"Can't run: "}
+								<MacroText
+									text={reason}
+									field="status"
+								/>
+							</span>
+						)}
+					</button>
+				)
+			})}
+		</div>
+	)
+
+	return (
+		<Dialog
+			open={open}
+			onOpenChange={next => {
+				if (!next) {
+					close()
+				}
+			}}
+		>
+			<DialogContent className="sm:max-w-lg">
+				{confirming === null ? (
+					<>
+						<DialogHeader>
+							<DialogTitle>Run macro</DialogTitle>
+							<DialogDescription>
+								Macros run only when you start them. You can keep or undo their changes afterwards.
+							</DialogDescription>
+						</DialogHeader>
+						<Input
+							aria-label="Filter macros"
+							placeholder="Filter"
+							value={filter}
+							onChange={event => {
+								setFilter(event.target.value)
+							}}
+						/>
+						<div
+							role="listbox"
+							aria-label="Macros"
+							className="flex max-h-72 flex-col gap-2 overflow-y-auto"
+						>
+							{regular.length > 0 && renderGroup("Macros", regular)}
+							{eventRows.length > 0 && renderGroup("Event procedures (never run automatically)", eventRows)}
+							{visible.length === 0 && <p className="px-2 py-1 text-muted-foreground">No macros to run.</p>}
+							{matching.length > visible.length && (
+								<p className="px-2 py-1 text-xs text-muted-foreground">
+									{`Showing ${String(visible.length)} of ${String(matching.length)}. Filter to find others.`}
+								</p>
+							)}
+						</div>
+						{blockedReason !== undefined && <p className="text-muted-foreground">{blockedReason}</p>}
+						<DialogFooter>
+							<Button
+								variant="outline"
+								onClick={close}
+							>
+								Cancel
+							</Button>
+							<Button
+								disabled={!runnable}
+								onClick={start}
+							>
+								Run
+							</Button>
+						</DialogFooter>
+					</>
+				) : (
+					<>
+						<DialogHeader>
+							<DialogTitle>
+								{"Run "}
+								<MacroQualifiedName parts={[confirming.procedure.module, confirming.procedure.name]} />?
+							</DialogTitle>
+							<DialogDescription>
+								This is an event procedure. Office may run it on its own, for example when the file opens; Filen never does.
+								It runs now only because you chose it.
+							</DialogDescription>
+						</DialogHeader>
+						<DialogFooter>
+							<Button
+								variant="outline"
+								autoFocus
+								onClick={() => {
+									setConfirming(null)
+								}}
+							>
+								Back
+							</Button>
+							<Button
+								onClick={() => {
+									run(confirming)
+								}}
+							>
+								Run
+							</Button>
+						</DialogFooter>
+					</>
+				)}
+			</DialogContent>
+		</Dialog>
+	)
+}

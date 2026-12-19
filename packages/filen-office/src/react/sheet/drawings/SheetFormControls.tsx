@@ -52,6 +52,9 @@ export interface SheetFormControlsProps {
 	readonly onDelete: (control: SheetFormControl) => void
 	// A double-click on the selected control, or Enter on it (Format Control).
 	readonly onActivate?: (control: SheetFormControl) => void
+	// Given while the workbook's macros may run: a button carrying a macro runs it when activated (a click, Enter or
+	// Space). `element` is the button's box as drawn.
+	readonly onMacroPress?: (control: SheetFormControl, element: HTMLElement) => void
 	// The accessible name of a control without text of its own.
 	readonly label: (control: SheetFormControl) => string
 }
@@ -453,6 +456,13 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 						onChange={next => {
 							props.onChange(control, next)
 						}}
+						{...(props.onMacroPress !== undefined && control.kind === "button" && control.macro !== null && !isSelected
+							? {
+									onPress: (element: HTMLElement) => {
+										props.onMacroPress?.(control, element)
+									}
+								}
+							: {})}
 					/>
 					{isSelected ? (
 						<Frame
@@ -609,6 +619,8 @@ interface ViewProps {
 	// Its box is wider than tall (a spin button then steps across).
 	readonly wide: boolean
 	readonly onChange: (value: number) => void
+	// A button that runs its macro when activated.
+	readonly onPress?: (element: HTMLElement) => void
 }
 
 // One control drawn at its box (100 % of the element), operated when usable.
@@ -630,7 +642,28 @@ function ControlView(props: ViewProps): ReactNode {
 				<div
 					role="button"
 					aria-label={props.label}
-					aria-disabled
+					aria-disabled={props.onPress === undefined}
+					tabIndex={props.onPress === undefined || !props.tabbable ? undefined : 0}
+					onPointerDown={props.onPress === undefined ? undefined : keep}
+					onClick={
+						props.onPress === undefined
+							? undefined
+							: event => {
+									event.stopPropagation()
+									props.onPress?.(event.currentTarget)
+								}
+					}
+					onKeyDown={
+						props.onPress === undefined
+							? undefined
+							: event => {
+									if ((event.key === "Enter" || event.key === " ") && !event.repeat) {
+										event.preventDefault()
+										event.stopPropagation()
+										props.onPress?.(event.currentTarget)
+									}
+								}
+					}
 					style={{
 						position: "absolute",
 						inset: 0,

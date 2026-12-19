@@ -85,6 +85,45 @@ describe("office corpus workflow", () => {
 		expect(values(readVariable("./fuzz/sheet/run.ts", /env\["(FILEN_OFFICE_SHEET_FUZZ)"\]/u))).toEqual(["1"])
 	})
 
+	it("runs the macro fuzzers nightly on seeds of the run, past their pnpm test counts", () => {
+		const web = (path: string): string => text(`../../../filen-web/src/tests/${path}`)
+		const suites: readonly { readonly path: string; readonly source: string; readonly workflowPath: string }[] = [
+			{
+				path: "macros/macrosFuzz.test.ts",
+				source: text("./macros/macrosFuzz.test.ts"),
+				workflowPath: "src/tests/macros/macrosFuzz.test.ts"
+			},
+			{
+				path: "macros/parserFuzz.test.ts",
+				source: text("./macros/parserFuzz.test.ts"),
+				workflowPath: "src/tests/macros/parserFuzz.test.ts"
+			},
+			{
+				path: "macros/executionFuzz.test.ts",
+				source: text("./macros/executionFuzz.test.ts"),
+				workflowPath: "src/tests/macros/executionFuzz.test.ts"
+			},
+			{ path: "macroBridgeFuzz.test.ts", source: web("macroBridgeFuzz.test.ts"), workflowPath: "src/tests/macroBridgeFuzz.test.ts" }
+		]
+		const offsets: string[] = []
+
+		for (const suite of suites) {
+			const count = /process\.env\["(\w+)"\] (?:\|\||\?\?) "(\d+)"/u.exec(suite.source)
+			const seed = /process\.env\["(\w+_SEED)"\]/u.exec(suite.source)?.[1] ?? "?"
+			const nightly = Number(values(count?.[1] ?? "?")[0])
+
+			expect(WORKFLOW, suite.path).toContain(`run: pnpm exec vitest run --reporter=verbose ${suite.workflowPath}`)
+			expect(nightly, suite.path).toBeGreaterThan(Number(count?.[2]) * 9)
+			expect(values(seed), suite.path).toHaveLength(1)
+			expect(values(seed)[0], suite.path).toContain("FILEN_OFFICE_FUZZ_SEED")
+			offsets.push(/(\d{4,})/u.exec(values(seed)[0] ?? "")?.[1] ?? "")
+		}
+
+		// Apart from each other and from the format fuzzers'.
+		expect(new Set(offsets).size).toBe(offsets.length)
+		expect(offsets.every(offset => Number(offset) >= 6_000_000)).toBe(true)
+	})
+
 	it("runs the Word binary fuzzers on the run's seed, the converter's by its test name", () => {
 		const seed = readVariable("./docFuzz.test.ts", /process\.env\["(\w+_SEED)"\]/u)
 		const name = /describe\.skipIf\(!fetched\)\("(mutated Word binary documents)[^"]*"/u.exec(text("./docToDocxCorpus.test.ts"))?.[1]

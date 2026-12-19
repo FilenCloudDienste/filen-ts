@@ -28,6 +28,7 @@ import {
 	type ToPresentationWorker
 } from "./protocol"
 import { designInfo, designLayouts } from "../../core/presentation/edit/apply/design"
+import { ODP_MACROS_PART } from "../../core/odp/read/document"
 import { chartCapability } from "./engine/chart"
 import { reviewCapability } from "./engine/review"
 import { outlineCapability } from "./engine/outline"
@@ -37,6 +38,7 @@ import { pictureCapability } from "./engine/picture"
 import { clipCapability } from "./engine/clip"
 import { convertCapability, pptxCopyKeepsMacros } from "./engine/convert"
 import { embeddedCapability } from "./engine/embedded"
+import { macroCapability } from "./engine/macro"
 import { editCapability } from "./engine/edit"
 import { findCapability } from "./engine/find"
 import { jobsCapability } from "./engine/jobs"
@@ -120,7 +122,10 @@ export const PRESENTATION_LANES: { readonly [M in PresentationMethod]: Lane } = 
 	notesPage: "background",
 	handoutMaster: "background",
 	embeddedObjects: "background",
-	embeddedFile: "background"
+	embeddedFile: "background",
+	macroDeck: "priority",
+	macroText: "priority",
+	macroPackage: "background"
 }
 
 export interface CallSignal {
@@ -200,6 +205,7 @@ export type PictureCapability = Capability<"pictureFormat">
 export type GeometryCapability = Capability<"shapeGeometry">
 export type ClipCapability = Capability<"clip" | "clipParts" | "clipSlides">
 export type EmbeddedCapability = Capability<"embeddedObjects" | "embeddedFile">
+export type MacroCapability = Capability<"macroDeck" | "macroText" | "macroPackage">
 
 // The SmartArt engine: the gallery's previews (the protocol's smartArtPreview) and the text pane's outline. A
 // diagram's relayout goes through the session's renderer (smartArtRenderer).
@@ -259,7 +265,8 @@ export const CAPABILITIES = {
 	outline: outlineCapability satisfies OutlineCapability,
 	accessibility: accessibilityCapability satisfies AccessibilityCapability,
 	clip: clipCapability satisfies ClipCapability,
-	embedded: embeddedCapability
+	embedded: embeddedCapability,
+	macro: macroCapability satisfies MacroCapability
 } as const
 
 export const SERVICES: EngineServices = { smartart: smartartCapability }
@@ -291,6 +298,7 @@ export const METHOD_HANDLERS: Handlers = {
 	...CAPABILITIES.outline,
 	...CAPABILITIES.accessibility,
 	...CAPABILITIES.embedded,
+	...CAPABILITIES.macro,
 	smartArtPreview: (context, ...args) => context.session.services.smartart.smartArtPreview(context, ...args),
 	smartArtInfo: (context, ...args) => context.session.services.smartart.smartArtInfo(context, ...args),
 	smartArtShapes: (context, ...args) => context.session.services.smartart.smartArtShapes(context, ...args)
@@ -330,8 +338,14 @@ export function openInfo(deck: Deck, opened: OpenedPackage, viewOnly = opened.vi
 		show: deck.show,
 		...slideViewAids(deck),
 		design: designInfo(deck, part => pptxParts(deck)?.theme(part)),
-		...(pptxCopyKeepsMacros(deck) ? { pptxCopyExtension: "pptm" as const } : {})
+		...(pptxCopyKeepsMacros(deck) ? { pptxCopyExtension: "pptm" as const } : {}),
+		...(deckHasMacros(deck) ? { macros: true as const } : {})
 	}
+}
+
+// A VBA project (PresentationML, PowerPoint 97–2003), or the Basic or script libraries an OpenDocument deck keeps.
+function deckHasMacros(deck: Deck): boolean {
+	return deck.opaque.some(ref => ref.kind === "vbaProject" || ref.part === ODP_MACROS_PART)
 }
 
 // The worker's side of a message channel (a worker's `self`, a MessagePort, or an in-thread loopback).

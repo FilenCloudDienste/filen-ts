@@ -48,6 +48,21 @@ Document engines and editors shared by the Filen apps. `pnpm run lint`, `pnpm ru
 - Export: a tagged PDF (PDF/UA-1; slides, notes pages or handouts) and PNG or JPEG images (several as a stored zip), both drawn from the same display lists as the screen.
 - Slide show: `react/presentation/show`. One controller drives the stage, presenter view, keys, clickers and touch. Timings, triggers, media trim and bookmarks are compiled once per slide and sampled per frame.
 
+## Macros
+
+- `core/macros` reads VBA projects ([MS-OVBA]: OOXML `vbaProject.bin`, `.doc`, `.xls`, `.ppt`) and LibreOffice Basic libraries, lists Excel 4.0 macro sheets and ODF `Scripts/`, checks signatures and flags stomped source; `dom/macros/inspect` does all of it from bytes and never executes. Only module source runs (never p-code), in a bytecode VM with instruction, time, call-depth, heap and bridge budgets; XLM, Python, JavaScript and BeanShell are listed and never run.
+- The VM runs in a worker of a sandboxed, opaque-origin frame (`default-src 'none'`); the page answers its calls through an allow-listed, validated bridge of primitive document operations, so macro writes pass the same gates as user edits. No operation names a file or carries a URL.
+- Nothing runs on open, change, selection, hover, focus, timers or recalculation. A run starts only from the Run Macro list or a click on a visible shape or button, after consent for that file's project; one run is one undo step, and autosave waits for the user to keep or undo it.
+- Main known differences from Office (`src/tests/macros/conformance/deviations.json` lists every language and built-in difference):
+    - refused by design: file, registry, shell, network and environment access (error 70), `CreateObject` outside `Scripting.Dictionary` and `VBScript.RegExp` (error 429), `Declare`, auto-run and event procedures;
+    - `Decimal` is a Double; `Currency` (rounded to 1/10000, except that a product keeps its Double value) holds values within about ±9.007e11 (2^53/10000), and `LongLong` within ±2^53;
+    - `VBScript.RegExp` has no backreferences or lookaround (error 5017), and `Like` and `RegExp` match without backtracking;
+    - not implemented: `GoSub`/`Return`, `Erl`, the `Error` statement and function, `Spc`/`Tab` in `Debug.Print`, month-name date text, UserForms and ActiveX controls;
+    - a `For` or `For Each` whose header fails under `On Error Resume Next` is skipped instead of resuming in its body;
+    - smaller gaps in single built-ins, operators and conversions (for example Null propagation, some error numbers, `Format` and `Str` output, fixed-size arrays passed `ByRef`, module-qualified calls) are listed only in `deviations.json`.
+- A `GoTo` into a loop body that its header never ran for ends the loop at its `Next`; a loop left by `GoTo` and entered again that way continues with its own last limit and step, or enumerator. Each loop keeps that state apart, so no other loop's state is ever read.
+- Fuzzers (`src/tests/macros/*Fuzz.test.ts`) take their counts and seeds from `FILEN_OFFICE_MACRO_FUZZ`, `FILEN_OFFICE_MACRO_PARSE_FUZZ` and `FILEN_OFFICE_MACRO_RUN_FUZZ` (each with `_SEED`); a nightly job runs them far longer.
+
 ## Real-world corpus
 
 The corpus holds licensed real-world files in every supported format (DOCX, XLSX, CSV/TSV, PPTX, ODT, ODS, ODP, RTF, DOC, XLS, PPT and their template/macro variants); the corpus tests (`src/tests/*Corpus.test.ts`) run each engine over its own family. The files are never committed; `corpus/manifest.json` lists each one with its download URL, licence, size and SHA-256, and `corpus/README.md` lists the sources, licences, families and totals. `src/tests/corpusFiles.test.ts` checks every fetched family, with an engine or not, against the manifest.

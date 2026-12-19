@@ -1466,10 +1466,10 @@ export class ShowPlayer implements ShowController {
 			session: this.props.session,
 			...(this.props.media === undefined ? {} : { media: this.props.media }),
 			labels: this.props.labels,
-			action: (action, layer, event) => {
+			action: (action, layer, event, opacity) => {
 				this.input()
 
-				const handled = this.activator?.action(action, this.trigger(layer, event)) ?? "ignored"
+				const handled = this.activator?.action(action, { ...this.trigger(layer, event), opacity }) ?? "ignored"
 
 				if (handled === "ignored" || handled === "inert") this.click()
 			},
@@ -1500,7 +1500,8 @@ export class ShowPlayer implements ShowController {
 			via: "click",
 			mode: "show",
 			modifier: modifierOf(event),
-			shape: layer.shape
+			shape: layer.shape,
+			layer
 		}
 	}
 

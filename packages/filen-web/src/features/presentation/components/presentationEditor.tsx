@@ -123,6 +123,7 @@ import { usePresentationActiveDocument } from "@/features/presentation/hooks/use
 import { slideTransform } from "@/features/presentation/lib/slideTransformHost"
 import { SelectionTransformRoot } from "@/features/assistant/transform/selectionTransform"
 import { usePreviewAccessMode } from "@/features/preview/lib/accessMode"
+import { useDeckMacros } from "@/features/presentation/hooks/useDeckMacros"
 
 // The presentation editor: the ribbon (File, then the tabs whose groups the deck offers: in a deck that can only be
 // viewed that is the View tab and the read-only groups of others), the slide list with its edit commands (selection,
@@ -493,7 +494,7 @@ function noticesToasts(deck: PresentationDocument, store: PresentationStore, t: 
 }
 
 export function PresentationEditor({ store, document: deck, alt, item, variant, editing, saveCopy }: PresentationEditorProps) {
-	const { writable, renamed, onDirtyChange, saveRef, onSave, onAutosave } = editing
+	const { writable, renamed, onDirtyChange, saveRef, onSave, requestSave, onAutosave } = editing
 
 	const { t } = useTranslation("preview")
 	const phone = usePhoneWidth()
@@ -785,7 +786,28 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 		if (next >= 0) editor.go(next)
 	}
 
-	const show = useDeckPresentation({ store, deck, index, go, focusSlide: canvasRef, editable: editor.editable })
+	// The deck's macros: its banner, and the click actions that name one (in the show, and Ctrl+click on the slide).
+	const anon = usePreviewAccessMode() === "anon"
+	const { macros, onMacroAction } = useDeckMacros({
+		deck,
+		editor,
+		text,
+		item,
+		fileName: alt,
+		anon,
+		rootRef,
+		requestSave
+	})
+	const show = useDeckPresentation({
+		store,
+		deck,
+		index,
+		go,
+		focusSlide: canvasRef,
+		editable: editor.editable,
+		macro: onMacroAction,
+		macroLayer: macros.layer({ overlay: "z-[2147483647]", prompt: "fixed right-4 bottom-4 z-[2147483647] max-w-md" })
+	})
 	// View > Ruler, over the slide in view (not the Slide Sorter's or the Outline view's thumbnails).
 	const rulers = viewAids.ruler && !show.showing && (count > 0 || inMaster) && !sorter && !(outline && phone)
 	const findControls = usePresentationFind({
@@ -994,7 +1016,7 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 				ref={rootRef}
 				role="region"
 				aria-label={alt}
-				className="flex size-full flex-col"
+				className="relative flex size-full flex-col"
 				onKeyDownCapture={event => {
 					onRibbonEscape(event, event.currentTarget, focusDocument, "capture")
 				}}
@@ -1057,9 +1079,11 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 					copyExtension={info?.pptxCopyExtension}
 					saveCopy={saveCopy}
 				/>
+				{macros.banner}
 				<DeckNotes
 					deck={deck}
 					extra={autosaveNotice}
+					macroBanner={macros.present}
 				/>
 				<div className={phone ? "flex min-h-0 flex-1 flex-col-reverse" : "flex min-h-0 flex-1"}>
 					{inMaster ? (
@@ -1351,6 +1375,8 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 					)}
 				</div>
 				{show.layer}
+				{show.showing ? null : macros.layer({ prompt: "absolute right-4 bottom-4 z-40 max-w-md" })}
+				{macros.dialogs}
 				<GridGuidesHost editor={editor} />
 				<InputDialog
 					open={renaming && masterView.level !== undefined}

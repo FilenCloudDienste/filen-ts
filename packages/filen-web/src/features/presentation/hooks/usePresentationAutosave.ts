@@ -8,7 +8,8 @@ import { useLatestRef } from "@/lib/useLatestRef"
 // When a deck autosaves (lib/autosavePolicy.ts decides from the package's size): the editor reports its history's
 // revision and dirtiness and how its saves ended; this hook keeps the times the policy reads and asks the overlay to
 // save when one is due, while the user's autosave setting (Settings, Office) is on, once that setting was read.
-// Offline it waits. A save that could not start now (one in flight, a dialog open) is tried again a moment later.
+// Offline it waits. A save that could not start now (one in flight, a dialog open) is tried again a moment later. While
+// paused (a macro run and its prompt) nothing autosaves: a pending autosave is cancelled, not deferred.
 
 // A save that could not start is asked for again after this long.
 export const AUTOSAVE_BUSY_RETRY_MS = 5_000
@@ -37,6 +38,9 @@ export interface PresentationAutosave {
 	readonly active: boolean
 	// Reports how a save (the user's or this hook's) ended.
 	readonly settled: (outcome: PresentationSaveOutcome) => void
+	// Stops autosaving at once (an autosave due is cancelled), until resume().
+	readonly pause: () => void
+	readonly resume: () => void
 }
 
 interface Times {
@@ -73,6 +77,9 @@ export function usePresentationAutosave({
 	// Bumped to look again after a save ended or could not start.
 	const [check, setCheck] = useState(0)
 	const retry = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+	// Read by a timer that fires between pause() and the render that clears it.
+	const pausedRef = useRef(false)
+	const [paused, setPaused] = useState(false)
 	const wanted = onAutosave !== undefined
 	const active = wanted && tier.kind !== "off" && settings.loaded && settings.autosave && !E2E_AUTOSAVE_OFF
 
@@ -107,7 +114,7 @@ export function usePresentationAutosave({
 	}, [revision, dirty])
 
 	useEffect(() => {
-		if (!active || !dirty || !canSave || !online) {
+		if (!active || paused || !dirty || !canSave || !online) {
 			return undefined
 		}
 
@@ -128,6 +135,10 @@ export function usePresentationAutosave({
 		}
 
 		const timer = setTimeout(() => {
+			if (pausedRef.current) {
+				return
+			}
+
 			if (onAutosaveRef.current?.() !== true) {
 				// Not now (a save in flight, a dialog open): a little later.
 				clearTimeout(retry.current)
@@ -141,7 +152,7 @@ export function usePresentationAutosave({
 		return () => {
 			clearTimeout(timer)
 		}
-	}, [active, tier, dirty, dirtyBytes, canSave, online, revision, check, onAutosaveRef])
+	}, [active, paused, tier, dirty, dirtyBytes, canSave, online, revision, check, onAutosaveRef])
 
 	return {
 		active,
@@ -163,6 +174,16 @@ export function usePresentationAutosave({
 			}
 
 			setCheck(count => count + 1)
+		},
+		pause: () => {
+			pausedRef.current = true
+			clearTimeout(retry.current)
+			retry.current = undefined
+			setPaused(true)
+		},
+		resume: () => {
+			pausedRef.current = false
+			setPaused(false)
 		}
 	}
 }

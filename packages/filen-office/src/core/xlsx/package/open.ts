@@ -13,6 +13,8 @@ import {
 	type ZipOpenOptions
 } from "../../opc/index"
 import { coreProperties } from "../../opc/coreTitle"
+import { NO_MACRO_FACTS, type MacroFacts } from "../../macros/types"
+import { isXlmAutoName, isXlmSheetContentType, isXlmSheetRelationship } from "../../macros/xlm"
 import type { SheetKind, SheetOpenFailure } from "../../sheet/protocol"
 import { sliceClock, type SliceClock, type Slicing } from "../../slicing"
 import { parseXml, parseXmlSliced, XmlError, type XmlDocument } from "../../xml/index"
@@ -277,9 +279,9 @@ async function open(source: ByteSource, options: XlsxOpenOptions): Promise<XlsxO
 
 	// Macros: a VBA project, or an Excel 4.0 (XLM) macro sheet, which Excel too keeps only in a macro-enabled
 	// workbook and blocks with its macro settings.
-	const macros =
-		workbookRelationships.all.some(relationship => relationshipKind(relationship.type) === "vbaProject") ||
-		sheets.some(sheet => sheet.kind === "macrosheet")
+	const vba = workbookRelationships.all.some(relationship => relationshipKind(relationship.type) === "vbaProject")
+	const macroSheets = sheets.some(sheet => sheet.kind === "macrosheet")
+	const macros = vba || macroSheets
 
 	variant ??= "xlsx"
 
@@ -292,6 +294,18 @@ async function open(source: ByteSource, options: XlsxOpenOptions): Promise<XlsxO
 			record.localSheetId >= 0 && record.localSheetId < sheets.length ? (sheets[record.localSheetId]?.id ?? null) : null
 		)
 	)
+	// Excel 4.0 macros as the macro inspection finds them: a macro sheet by its relationship or its part's content
+	// type, or a name Excel runs on its own (Auto_Open...), which alone leaves the workbook macro-free.
+	const xlm =
+		macroSheets ||
+		workbookRelationships.all.some(
+			relationship =>
+				!relationship.external &&
+				(isXlmSheetRelationship(relationship.type) ||
+					(relationship.partName !== undefined && isXlmSheetContentType(contentTypes.typeOf(relationship.partName) ?? "")))
+		) ||
+		definedNames.some(name => isXlmAutoName(name.name))
+	const macroFacts: MacroFacts = { ...NO_MACRO_FACTS, vba, xlm }
 	const strict =
 		facts.strict ||
 		main.type.startsWith("http://purl.oclc.org/ooxml/") ||
@@ -328,6 +342,8 @@ async function open(source: ByteSource, options: XlsxOpenOptions): Promise<XlsxO
 			changes: new ChangeLog(name => parts.loadedRelationships(name)),
 			limits,
 			macros,
+			macroFacts,
+			...(facts.codeName === undefined ? {} : { codeName: facts.codeName }),
 			signatures: await signatureCount(opc, packageRelationships),
 			...(title === undefined ? {} : { title }),
 			...(properties === undefined ? {} : { properties })

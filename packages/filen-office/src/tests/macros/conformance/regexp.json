@@ -1,0 +1,1610 @@
+{
+	"description": "VBScript.RegExp: Test, Execute (Matches, FirstIndex, Length, SubMatches), Replace ($ forms), Global, IgnoreCase, MultiLine, syntax errors, and the backtracking features the linear engine refuses. Expected values are authored from documented VBA behaviour (RegExp results computed with an independent regex engine), not yet recorded in Office; record.ts records them.",
+	"programs": [
+		{
+			"id": "test /a+/ on \"baaa\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"a+\"",
+				"Debug.Print re.Test(\"baaa\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /a+/ on \"bbb\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"a+\"",
+				"Debug.Print re.Test(\"bbb\")"
+			],
+			"output": ["False"]
+		},
+		{
+			"id": "test /^abc$/ on \"abc\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"^abc$\"",
+				"Debug.Print re.Test(\"abc\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /^abc$/ on \"abcd\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"^abc$\"",
+				"Debug.Print re.Test(\"abcd\")"
+			],
+			"output": ["False"]
+		},
+		{
+			"id": "test /abc/ on \"ABC\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"abc\"",
+				"Debug.Print re.Test(\"ABC\")"
+			],
+			"output": ["False"]
+		},
+		{
+			"id": "test /abc/i on \"xABCx\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"abc\"",
+				"re.IgnoreCase = True",
+				"Debug.Print re.Test(\"xABCx\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /\\d+/ on \"abc123\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\d+\"",
+				"Debug.Print re.Test(\"abc123\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /^\\d+$/ on \"12a\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"^\\d+$\"",
+				"Debug.Print re.Test(\"12a\")"
+			],
+			"output": ["False"]
+		},
+		{
+			"id": "test /\\D/ on \"123\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\D\"",
+				"Debug.Print re.Test(\"123\")"
+			],
+			"output": ["False"]
+		},
+		{
+			"id": "test /\\w+/ on \"  \"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\w+\"",
+				"Debug.Print re.Test(\"  \")"
+			],
+			"output": ["False"]
+		},
+		{
+			"id": "test /\\W/ on \"abc_1\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\W\"",
+				"Debug.Print re.Test(\"abc_1\")"
+			],
+			"output": ["False"]
+		},
+		{
+			"id": "test /\\s/ on \"a b\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\s\"",
+				"Debug.Print re.Test(\"a b\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /\\S/ on \"   \"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\S\"",
+				"Debug.Print re.Test(\"   \")"
+			],
+			"output": ["False"]
+		},
+		{
+			"id": "test /[aeiou]/ on \"rhythm\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"[aeiou]\"",
+				"Debug.Print re.Test(\"rhythm\")"
+			],
+			"output": ["False"]
+		},
+		{
+			"id": "test /[^aeiou]/ on \"aeiou\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"[^aeiou]\"",
+				"Debug.Print re.Test(\"aeiou\")"
+			],
+			"output": ["False"]
+		},
+		{
+			"id": "test /[a-f0-9]+/ on \"XYZ\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"[a-f0-9]+\"",
+				"Debug.Print re.Test(\"XYZ\")"
+			],
+			"output": ["False"]
+		},
+		{
+			"id": "test /colou?r/ on \"color\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"colou?r\"",
+				"Debug.Print re.Test(\"color\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /colou?r/ on \"colour\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"colou?r\"",
+				"Debug.Print re.Test(\"colour\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /gr(a|e)y/ on \"grey\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"gr(a|e)y\"",
+				"Debug.Print re.Test(\"grey\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /gr(a|e)y/ on \"gruy\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"gr(a|e)y\"",
+				"Debug.Print re.Test(\"gruy\")"
+			],
+			"output": ["False"]
+		},
+		{
+			"id": "test /\\bcat\\b/ on \"concat\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\bcat\\b\"",
+				"Debug.Print re.Test(\"concat\")"
+			],
+			"output": ["False"]
+		},
+		{
+			"id": "test /\\bcat\\b/ on \"a cat!\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\bcat\\b\"",
+				"Debug.Print re.Test(\"a cat!\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /\\Bcat/ on \"concat\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\Bcat\"",
+				"Debug.Print re.Test(\"concat\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /a{3}/ on \"aa\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"a{3}\"",
+				"Debug.Print re.Test(\"aa\")"
+			],
+			"output": ["False"]
+		},
+		{
+			"id": "test /a{3}/ on \"xaaax\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"a{3}\"",
+				"Debug.Print re.Test(\"xaaax\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /a{2,}/ on \"a\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"a{2,}\"",
+				"Debug.Print re.Test(\"a\")"
+			],
+			"output": ["False"]
+		},
+		{
+			"id": "test /a{2,3}/ on \"aaaa\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"a{2,3}\"",
+				"Debug.Print re.Test(\"aaaa\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /^$/ on \"\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"^$\"",
+				"Debug.Print re.Test(\"\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /./ on \"\\n\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \".\"",
+				"Debug.Print re.Test(vbLf)"
+			],
+			"output": ["False"]
+		},
+		{
+			"id": "test /a.c/ on \"abc\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"a.c\"",
+				"Debug.Print re.Test(\"abc\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /a\\.c/ on \"abc\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"a\\.c\"",
+				"Debug.Print re.Test(\"abc\")"
+			],
+			"output": ["False"]
+		},
+		{
+			"id": "test /a\\.c/ on \"a.c\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"a\\.c\"",
+				"Debug.Print re.Test(\"a.c\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /\\$\\d/ on \"cost $5\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\$\\d\"",
+				"Debug.Print re.Test(\"cost $5\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /[.]/ on \"x\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"[.]\"",
+				"Debug.Print re.Test(\"x\")"
+			],
+			"output": ["False"]
+		},
+		{
+			"id": "test /\\(\\)/ on \"f()\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\(\\)\"",
+				"Debug.Print re.Test(\"f()\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /x*/ on \"abc\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"x*\"",
+				"Debug.Print re.Test(\"abc\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /(?:ab)+/ on \"ababab\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(?:ab)+\"",
+				"Debug.Print re.Test(\"ababab\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /^line2/ on \"line1\\nline2\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"^line2\"",
+				"Debug.Print re.Test(\"line1\" & vbLf & \"line2\")"
+			],
+			"output": ["False"]
+		},
+		{
+			"id": "test /^line2/m on \"line1\\nline2\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"^line2\"",
+				"re.MultiLine = True",
+				"Debug.Print re.Test(\"line1\" & vbLf & \"line2\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /line1$/ on \"line1\\nline2\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"line1$\"",
+				"Debug.Print re.Test(\"line1\" & vbLf & \"line2\")"
+			],
+			"output": ["False"]
+		},
+		{
+			"id": "test /line1$/m on \"line1\\nline2\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"line1$\"",
+				"re.MultiLine = True",
+				"Debug.Print re.Test(\"line1\" & vbLf & \"line2\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /\\t/ on \"a\\tb\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\t\"",
+				"Debug.Print re.Test(\"a\" & vbTab & \"b\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /\\n/ on \"a\\nb\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\n\"",
+				"Debug.Print re.Test(\"a\" & vbLf & \"b\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /\\x41/ on \"A\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\x41\"",
+				"Debug.Print re.Test(\"A\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /\\u0041/ on \"A\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\u0041\"",
+				"Debug.Print re.Test(\"A\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /[\\d.]+/ on \"1.5\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"[\\d.]+\"",
+				"Debug.Print re.Test(\"1.5\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /a|b|c/ on \"xyzc\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"a|b|c\"",
+				"Debug.Print re.Test(\"xyzc\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /[A-Z]/i on \"abc\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"[A-Z]\"",
+				"re.IgnoreCase = True",
+				"Debug.Print re.Test(\"abc\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /^[A-Z][a-z]+$/ on \"Hello\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"^[A-Z][a-z]+$\"",
+				"Debug.Print re.Test(\"Hello\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "test /^[A-Z][a-z]+$/ on \"hello\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"^[A-Z][a-z]+$\"",
+				"Debug.Print re.Test(\"hello\")"
+			],
+			"output": ["False"]
+		},
+		{
+			"id": "exec /\\d+/ on \"a12b345c6\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\d+\"",
+				"Set ms = re.Execute(\"a12b345c6\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["1", "1:2:12"]
+		},
+		{
+			"id": "exec /\\d+/g on \"a12b345c6\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\d+\"",
+				"re.Global = True",
+				"Set ms = re.Execute(\"a12b345c6\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["3", "1:2:12", "4:3:345", "8:1:6"]
+		},
+		{
+			"id": "exec /o/g on \"foo boo\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"o\"",
+				"re.Global = True",
+				"Set ms = re.Execute(\"foo boo\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["4", "1:1:o", "2:1:o", "5:1:o", "6:1:o"]
+		},
+		{
+			"id": "exec /O/gi on \"foo\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"O\"",
+				"re.Global = True",
+				"re.IgnoreCase = True",
+				"Set ms = re.Execute(\"foo\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["2", "1:1:o", "2:1:o"]
+		},
+		{
+			"id": "exec /x/g on \"abc\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"x\"",
+				"re.Global = True",
+				"Set ms = re.Execute(\"abc\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["0"]
+		},
+		{
+			"id": "exec /a*/g on \"baac\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"a*\"",
+				"re.Global = True",
+				"Set ms = re.Execute(\"baac\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["4", "0:0:", "1:2:aa", "3:0:", "4:0:"]
+		},
+		{
+			"id": "exec /(\\w+)@(\\w+)\\.com/ on \"mail bob@site.com now\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(\\w+)@(\\w+)\\.com\"",
+				"Set ms = re.Execute(\"mail bob@site.com now\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["1", "5:12:bob@site.com[bob][site]"]
+		},
+		{
+			"id": "exec /(\\w+)@(\\w+)\\.com/g on \"a@b.com, c@d.com\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(\\w+)@(\\w+)\\.com\"",
+				"re.Global = True",
+				"Set ms = re.Execute(\"a@b.com, c@d.com\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["2", "0:7:a@b.com[a][b]", "9:7:c@d.com[c][d]"]
+		},
+		{
+			"id": "exec /(a)|(b)/g on \"ab\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(a)|(b)\"",
+				"re.Global = True",
+				"Set ms = re.Execute(\"ab\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["2", "0:1:a[a][]", "1:1:b[][b]"]
+		},
+		{
+			"id": "exec /(\\d{3})-(\\d{4})/ on \"call 555-1234\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(\\d{3})-(\\d{4})\"",
+				"Set ms = re.Execute(\"call 555-1234\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["1", "5:8:555-1234[555][1234]"]
+		},
+		{
+			"id": "exec /^\\w+/gm on \"one two\\nthree four\\nfive\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"^\\w+\"",
+				"re.Global = True",
+				"re.MultiLine = True",
+				"Set ms = re.Execute(\"one two\" & vbLf & \"three four\" & vbLf & \"five\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["3", "0:3:one", "8:5:three", "19:4:five"]
+		},
+		{
+			"id": "exec /\\w+$/gm on \"one two\\nthree four\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\w+$\"",
+				"re.Global = True",
+				"re.MultiLine = True",
+				"Set ms = re.Execute(\"one two\" & vbLf & \"three four\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["2", "4:3:two", "14:4:four"]
+		},
+		{
+			"id": "exec /<.+>/ on \"<a><b>\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"<.+>\"",
+				"Set ms = re.Execute(\"<a><b>\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["1", "0:6:<a><b>"]
+		},
+		{
+			"id": "exec /<.+?>/g on \"<a><b>\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"<.+?>\"",
+				"re.Global = True",
+				"Set ms = re.Execute(\"<a><b>\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["2", "0:3:<a>", "3:3:<b>"]
+		},
+		{
+			"id": "exec /a+?/g on \"aaa\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"a+?\"",
+				"re.Global = True",
+				"Set ms = re.Execute(\"aaa\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["3", "0:1:a", "1:1:a", "2:1:a"]
+		},
+		{
+			"id": "exec /a{2,3}?/g on \"aaaaa\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"a{2,3}?\"",
+				"re.Global = True",
+				"Set ms = re.Execute(\"aaaaa\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["2", "0:2:aa", "2:2:aa"]
+		},
+		{
+			"id": "exec /(ab)*/ on \"ababx\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(ab)*\"",
+				"Set ms = re.Execute(\"ababx\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["1", "0:4:abab[ab]"]
+		},
+		{
+			"id": "exec /\\b\\w/g on \"hello big world\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\b\\w\"",
+				"re.Global = True",
+				"Set ms = re.Execute(\"hello big world\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["3", "0:1:h", "6:1:b", "10:1:w"]
+		},
+		{
+			"id": "exec /[^,]+/g on \"a,bb,,ccc\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"[^,]+\"",
+				"re.Global = True",
+				"Set ms = re.Execute(\"a,bb,,ccc\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["3", "0:1:a", "2:2:bb", "6:3:ccc"]
+		},
+		{
+			"id": "exec /(\\d+)(?:px)?/g on \"10px 20 30px\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(\\d+)(?:px)?\"",
+				"re.Global = True",
+				"Set ms = re.Execute(\"10px 20 30px\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["3", "0:4:10px[10]", "5:2:20[20]", "8:4:30px[30]"]
+		},
+		{
+			"id": "exec /(x)?y/g on \"y xy\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(x)?y\"",
+				"re.Global = True",
+				"Set ms = re.Execute(\"y xy\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["2", "0:1:y[]", "2:2:xy[x]"]
+		},
+		{
+			"id": "exec //g on \"ab\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\"",
+				"re.Global = True",
+				"Set ms = re.Execute(\"ab\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["3", "0:0:", "1:0:", "2:0:"]
+		},
+		{
+			"id": "exec /\\s+/g on \"a  b\\t c\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\s+\"",
+				"re.Global = True",
+				"Set ms = re.Execute(\"a  b\" & vbTab & \" c\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["2", "1:2:  ", "4:2:~ "]
+		},
+		{
+			"id": "exec /[aeiou]/gi on \"AbEcI\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"[aeiou]\"",
+				"re.Global = True",
+				"re.IgnoreCase = True",
+				"Set ms = re.Execute(\"AbEcI\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["3", "0:1:A", "2:1:E", "4:1:I"]
+		},
+		{
+			"id": "exec /(a(b(c)))/ on \"xabc\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(a(b(c)))\"",
+				"Set ms = re.Execute(\"xabc\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["1", "1:3:abc[abc][bc][c]"]
+		},
+		{
+			"id": "exec /\\d\\d?/g on \"1 22 333\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\d\\d?\"",
+				"re.Global = True",
+				"Set ms = re.Execute(\"1 22 333\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["4", "0:1:1", "2:2:22", "5:2:33", "7:1:3"]
+		},
+		{
+			"id": "exec /cat|category/ on \"category\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"cat|category\"",
+				"Set ms = re.Execute(\"category\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["1", "0:3:cat"]
+		},
+		{
+			"id": "exec /category|cat/ on \"category\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"category|cat\"",
+				"Set ms = re.Execute(\"category\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["1", "0:8:category"]
+		},
+		{
+			"id": "exec /(\\w)(\\w)?/g on \"abc\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(\\w)(\\w)?\"",
+				"re.Global = True",
+				"Set ms = re.Execute(\"abc\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["2", "0:2:ab[a][b]", "2:1:c[c][]"]
+		},
+		{
+			"id": "exec /^/gm on \"a\\nb\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"^\"",
+				"re.Global = True",
+				"re.MultiLine = True",
+				"Set ms = re.Execute(\"a\" & vbLf & \"b\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["2", "0:0:", "2:0:"]
+		},
+		{
+			"id": "replace /a/ on \"banana\" with \"o\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"a\"",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"banana\", \"o\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[bonana]"]
+		},
+		{
+			"id": "replace /a/g on \"banana\" with \"o\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"a\"",
+				"re.Global = True",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"banana\", \"o\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[bonono]"]
+		},
+		{
+			"id": "replace /A/gi on \"banana\" with \"o\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"A\"",
+				"re.Global = True",
+				"re.IgnoreCase = True",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"banana\", \"o\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[bonono]"]
+		},
+		{
+			"id": "replace /(\\w+) (\\w+)/ on \"hello world\" with \"$2 $1\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(\\w+) (\\w+)\"",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"hello world\", \"$2 $1\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[world hello]"]
+		},
+		{
+			"id": "replace /(\\d+)/g on \"a1b22\" with \"<$1>\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(\\d+)\"",
+				"re.Global = True",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"a1b22\", \"<$1>\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[a<1>b<22>]"]
+		},
+		{
+			"id": "replace /\\d+/g on \"a1b22\" with \"[$&]\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\d+\"",
+				"re.Global = True",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"a1b22\", \"[$&]\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[a[1]b[22]]"]
+		},
+		{
+			"id": "replace /b/ on \"abc\" with \"[$`]\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"b\"",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"abc\", \"[$`]\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[a[a]c]"]
+		},
+		{
+			"id": "replace /b/ on \"abc\" with \"[$']\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"b\"",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"abc\", \"[$']\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[a[c]c]"]
+		},
+		{
+			"id": "replace /b/ on \"abc\" with \"$$\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"b\"",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"abc\", \"$$\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[a$c]"]
+		},
+		{
+			"id": "replace /b/ on \"abc\" with \"$\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"b\"",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"abc\", \"$\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[a$c]"]
+		},
+		{
+			"id": "replace /x*/g on \"abc\" with \"-\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"x*\"",
+				"re.Global = True",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"abc\", \"-\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[-a-b-c-]"]
+		},
+		{
+			"id": "replace /^/gm on \"a\\nb\" with \"> \"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"^\"",
+				"re.Global = True",
+				"re.MultiLine = True",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"a\" & vbLf & \"b\", \"> \"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[> a|> b]"]
+		},
+		{
+			"id": "replace /\\s+/g on \"a   b \\t c\" with \" \"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\s+\"",
+				"re.Global = True",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"a   b \" & vbTab & \" c\", \" \"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[a b c]"]
+		},
+		{
+			"id": "replace /^\\s+|\\s+$/g on \"  trim me  \" with \"\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"^\\s+|\\s+$\"",
+				"re.Global = True",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"  trim me  \", \"\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[trim me]"]
+		},
+		{
+			"id": "replace /(\\d{3})(\\d{3})(\\d{4})/ on \"5551234567\" with \"($1) $2-$3\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(\\d{3})(\\d{3})(\\d{4})\"",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"5551234567\", \"($1) $2-$3\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[(555) 123-4567]"]
+		},
+		{
+			"id": "replace /[aeiou]/g on \"programming\" with \"\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"[aeiou]\"",
+				"re.Global = True",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"programming\", \"\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[prgrmmng]"]
+		},
+		{
+			"id": "replace /(.)/g on \"abc\" with \"$1$1\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(.)\"",
+				"re.Global = True",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"abc\", \"$1$1\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[aabbcc]"]
+		},
+		{
+			"id": "replace /a/g on \"aaa\" with \"$0\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"a\"",
+				"re.Global = True",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"aaa\", \"$0\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[$0$0$0]"]
+		},
+		{
+			"id": "replace /(a)/ on \"a\" with \"$2\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(a)\"",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"a\", \"$2\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[$2]"]
+		},
+		{
+			"id": "replace /(a)/ on \"a\" with \"$10\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(a)\"",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"a\", \"$10\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[a0]"]
+		},
+		{
+			"id": "replace /\\./g on \"1.2.3\" with \",\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\.\"",
+				"re.Global = True",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"1.2.3\", \",\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[1,2,3]"]
+		},
+		{
+			"id": "replace /z/g on \"abc\" with \"y\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"z\"",
+				"re.Global = True",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"abc\", \"y\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[abc]"]
+		},
+		{
+			"id": "replace /(\\w+)@(\\w+)/g on \"x@y and p@q\" with \"$2 at $1\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(\\w+)@(\\w+)\"",
+				"re.Global = True",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"x@y and p@q\", \"$2 at $1\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[y at x and q at p]"]
+		},
+		{
+			"id": "replace /\\b(\\w)/g on \"make title case\" with \"<$1>\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\b(\\w)\"",
+				"re.Global = True",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"make title case\", \"<$1>\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[<m>ake <t>itle <c>ase]"]
+		},
+		{
+			"id": "replace //g on \"ab\" with \".\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\"",
+				"re.Global = True",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"ab\", \".\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[.a.b.]"]
+		},
+		{
+			"id": "replace /o/ on \"foo\" with \"\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"o\"",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"foo\", \"\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[fo]"]
+		},
+		{
+			"id": "replace /(?:a|b)+/g on \"aabxba\" with \"#\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(?:a|b)+\"",
+				"re.Global = True",
+				"Debug.Print \"[\" & Replace(Replace(re.Replace(\"aabxba\", \"#\"), vbLf, \"|\"), vbTab, \"~\") & \"]\""
+			],
+			"output": ["[#x#]"]
+		},
+		{
+			"id": "test /(a)\\1/ on \"aa\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(a)\\1\"",
+				"Debug.Print re.Test(\"aa\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "exec /(\\w)\\1/g on \"aabbcd\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(\\w)\\1\"",
+				"re.Global = True",
+				"Set ms = re.Execute(\"aabbcd\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["2", "0:2:aa[a]", "2:2:bb[b]"]
+		},
+		{
+			"id": "exec /\\d+(?=px)/g on \"10px 20em 30px\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"\\d+(?=px)\"",
+				"re.Global = True",
+				"Set ms = re.Execute(\"10px 20em 30px\")",
+				"Debug.Print CStr(ms.Count)",
+				"For Each m In ms",
+				"line = m.FirstIndex & \":\" & m.Length & \":\" & Replace(Replace(m.Value, vbLf, \"|\"), vbTab, \"~\")",
+				"For i = 0 To m.SubMatches.Count - 1",
+				"line = line & \"[\" & Replace(Replace(m.SubMatches(i), vbLf, \"|\"), vbTab, \"~\") & \"]\"",
+				"Next",
+				"Debug.Print line",
+				"Next"
+			],
+			"output": ["2", "0:2:10", "10:2:30"]
+		},
+		{
+			"id": "test /q(?!u)/ on \"quit qat\"",
+			"source": [
+				"Dim re As Object, ms As Object, m As Object, i As Long, line As String",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"q(?!u)\"",
+				"Debug.Print re.Test(\"quit qat\")"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "syntax error in /(/",
+			"source": [
+				"Dim re As Object",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(\"",
+				"On Error Resume Next",
+				"Debug.Print re.Test(\"a\")",
+				"Debug.Print Err.Number"
+			],
+			"output": [" 5020 "]
+		},
+		{
+			"id": "syntax error in /a)/",
+			"source": [
+				"Dim re As Object",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"a)\"",
+				"On Error Resume Next",
+				"Debug.Print re.Test(\"a\")",
+				"Debug.Print Err.Number"
+			],
+			"output": [" 5017 "]
+		},
+		{
+			"id": "syntax error in /[a/",
+			"source": [
+				"Dim re As Object",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"[a\"",
+				"On Error Resume Next",
+				"Debug.Print re.Test(\"a\")",
+				"Debug.Print Err.Number"
+			],
+			"output": [" 5019 "]
+		},
+		{
+			"id": "syntax error in /a**/",
+			"source": [
+				"Dim re As Object",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"a**\"",
+				"On Error Resume Next",
+				"Debug.Print re.Test(\"a\")",
+				"Debug.Print Err.Number"
+			],
+			"output": [" 5018 "]
+		},
+		{
+			"id": "syntax error in /*a/",
+			"source": [
+				"Dim re As Object",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"*a\"",
+				"On Error Resume Next",
+				"Debug.Print re.Test(\"a\")",
+				"Debug.Print Err.Number"
+			],
+			"output": [" 5018 "]
+		},
+		{
+			"id": "RegExp defaults",
+			"source": ["Dim re As New RegExp", "Debug.Print \"[\" & re.Pattern & \"]\"; re.Global; re.IgnoreCase; re.MultiLine"],
+			"output": ["[]FalseFalseFalse"]
+		},
+		{
+			"id": "RegExp object type names",
+			"source": [
+				"Dim re As Object, ms As Object",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(a)\"",
+				"Set ms = re.Execute(\"a\")",
+				"Debug.Print TypeName(re); \" \"; TypeName(ms); \" \"; TypeName(ms(0)); \" \"; TypeName(ms(0).SubMatches)"
+			],
+			"output": ["IRegExp2 IMatchCollection2 IMatch2 ISubMatches"]
+		},
+		{
+			"id": "Match default member is Value",
+			"source": [
+				"Dim re As Object, ms As Object",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"b+\"",
+				"Set ms = re.Execute(\"abbc\")",
+				"Debug.Print ms(0); ms.Item(0).Value; ms.Count"
+			],
+			"output": ["bbbb 1 "]
+		},
+		{
+			"id": "Execute with no match gives an empty collection",
+			"source": [
+				"Dim re As Object, ms As Object, n As Long, m",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"z\"",
+				"Set ms = re.Execute(\"abc\")",
+				"For Each m In ms: n = n + 1: Next",
+				"Debug.Print ms.Count; n"
+			],
+			"output": [" 0  0 "]
+		},
+		{
+			"id": "Matches index past the end",
+			"source": [
+				"Dim re As Object, ms As Object, x",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"a\"",
+				"Set ms = re.Execute(\"a\")",
+				"On Error Resume Next",
+				"x = ms(1).Value",
+				"Debug.Print Err.Number <> 0"
+			],
+			"output": ["True"]
+		},
+		{
+			"id": "the pattern can change between calls",
+			"source": [
+				"Dim re As Object",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"a\"",
+				"Debug.Print re.Test(\"cat\");",
+				"re.Pattern = \"z\"",
+				"Debug.Print re.Test(\"cat\")"
+			],
+			"output": ["TrueFalse"]
+		},
+		{
+			"id": "Replace with a numeric input",
+			"source": [
+				"Dim re As Object",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"2\"",
+				"re.Global = True",
+				"Debug.Print re.Replace(1222, \"x\")"
+			],
+			"output": ["1xxx"]
+		},
+		{
+			"id": "validate e-mail addresses",
+			"source": [
+				"Dim re As Object, s",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"^[\\w.+-]+@[\\w-]+\\.[\\w.]+$\"",
+				"For Each s In Array(\"a@b.co\", \"bad@\", \"x.y+z@mail.example.org\", \"no at.com\")",
+				"Debug.Print re.Test(s);",
+				"Next",
+				"Debug.Print"
+			],
+			"output": ["TrueFalseTrueFalse"]
+		},
+		{
+			"id": "extract numbers and sum them",
+			"source": [
+				"Dim re As Object, m, total As Double",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"-?\\d+(\\.\\d+)?\"",
+				"re.Global = True",
+				"For Each m In re.Execute(\"a 1.5 b -2 c 10\")",
+				"total = total + CDbl(m.Value)",
+				"Next",
+				"Debug.Print total"
+			],
+			"output": [" 9.5 "]
+		},
+		{
+			"id": "SubMatches count and index",
+			"source": [
+				"Dim re As Object, m As Object",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"(\\d+)-(\\d+)-(\\d+)\"",
+				"Set m = re.Execute(\"2020-03-15\")(0)",
+				"Debug.Print m.SubMatches.Count; m.SubMatches(0); m.SubMatches(2)",
+				"On Error Resume Next",
+				"Debug.Print m.SubMatches(3)",
+				"Debug.Print Err.Number <> 0"
+			],
+			"output": [" 3 202015", "True"]
+		},
+		{
+			"id": "Global Test ignores Global",
+			"source": [
+				"Dim re As Object",
+				"Set re = CreateObject(\"VBScript.RegExp\")",
+				"re.Pattern = \"a\"",
+				"re.Global = True",
+				"Debug.Print re.Test(\"a\"); re.Test(\"a\"); re.Test(\"b\")"
+			],
+			"output": ["TrueTrueFalse"]
+		}
+	]
+}

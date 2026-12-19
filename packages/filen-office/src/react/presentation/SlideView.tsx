@@ -433,7 +433,8 @@ export function SlideView({
 		via: "click",
 		mode,
 		modifier: modifierOf(event),
-		shape: layer.shape
+		shape: layer.shape,
+		layer
 	})
 
 	// A text link inside a painted layer.
@@ -475,8 +476,11 @@ export function SlideView({
 	const onClick = (event: MouseEvent<HTMLDivElement>): void => {
 		if (actions === undefined || event.button !== 0) return
 
-		// A click that ends a selection is not a link activation.
-		if ((globalThis.getSelection?.()?.isCollapsed ?? true) === false) return
+		// A click that ends a selection on this slide is not a link activation. A selection elsewhere in the page is no
+		// part of it: a press on the editor's selection layer (which prevents the press's default) never clears one.
+		const selection = globalThis.getSelection?.()
+
+		if (selection?.isCollapsed === false && event.currentTarget.contains(selection.anchorNode)) return
 
 		const found = linkAt(event.target)
 

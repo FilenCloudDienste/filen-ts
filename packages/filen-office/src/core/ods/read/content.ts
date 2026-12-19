@@ -37,6 +37,8 @@ export interface OdsTable {
 	// table:shapes as written (shapes anchored to the page), and frames anchored to cells.
 	readonly shapes: Uint8Array | undefined
 	readonly frames: readonly OdsCellFrame[]
+	// office:forms as written: the controls its draw:control frames show.
+	readonly forms: Uint8Array | undefined
 	readonly protection: OdsTableProtection | null
 	readonly printRanges: string | undefined
 	readonly printed: boolean
@@ -127,6 +129,7 @@ interface TableState {
 	readonly names: OdfElement[]
 	shapes: Uint8Array | undefined
 	readonly frames: OdsCellFrame[]
+	forms: Uint8Array | undefined
 	rowOutline: number
 	colOutline: number
 	// Per open table:table-row-group / table:table-column-group, whether it is collapsed (table:display="false").
@@ -534,6 +537,7 @@ export class ContentReader implements ScanHandler {
 			}
 			case E["office:forms"]:
 				if (hasChildElements(markup)) this.issues.add("form", this.table?.name)
+				if (this.table !== null) this.table.forms = markup
 
 				// Controls bound to cells (form:linked-cell, form:source-cell-range, ODF 1.3 Part 3 §19.274, §19.311).
 				if (/:(?:linked-cell|source-cell-range)\s*=/.test(decodeUtf8(markup))) this.unheld.makeOpaque("form")
@@ -655,6 +659,7 @@ export class ContentReader implements ScanHandler {
 			names: [],
 			shapes: undefined,
 			frames: [],
+			forms: undefined,
 			rowOutline: 0,
 			colOutline: 0,
 			rowGroups: [],
@@ -1167,7 +1172,8 @@ export class ContentReader implements ScanHandler {
 			conditionalFormats: table.conditionalFormats,
 			names: table.names,
 			shapes: table.shapes,
-			frames: table.frames
+			frames: table.frames,
+			forms: table.forms
 		})
 		this.table = null
 	}

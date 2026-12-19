@@ -42,6 +42,7 @@ function deck(slides: number): Deck {
 		customShows: [],
 		protection: {},
 		gate: [],
+		opaque: [],
 		revision: 0
 	} as unknown as Deck
 }

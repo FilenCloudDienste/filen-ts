@@ -1,0 +1,495 @@
+import { describe, expect, it, vi } from "vitest"
+import { ITEM_INTS, ItemFlag, ItemInt, ItemKind, type DrawingText, type Paint, type Stroke } from "@filen/office/core/drawingml"
+import type { DeckOp, SlideRef, TextPage } from "@filen/office/core/presentation"
+import { FRAGMENT_INTS, FragmentInt, FragmentKind, LINE_INTS, LineInt } from "@filen/office/core/text"
+import type { CommandResult, MacroDeckSlideInfo, PresentationSessionApi, SlideLayer } from "@filen/office/dom/presentation"
+import { MacroBridgeRefusal } from "@/features/office/macros/bridge"
+import { macroTriggerHidden } from "@/features/office/macros/runController"
+import { DeckMacroHost, deckTriggerShape, type DeckMacroEditor } from "@/features/presentation/lib/macroDeck"
+
+vi.mock("@/lib/log", () => ({ log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
+
+// A macro run on a deck: what the sandbox reads of it, every op of a run joining one history group, the group taken
+// back when it outgrows the history, the run's step undone only while it is the last thing done, and click triggers on
+// hidden or transparent shapes refused.
+
+const SLIDE = 256 as SlideRef
+const SIZE = { cx: 12_192_000, cy: 6_858_000 }
+// The slide in px: 1280 x 720.
+const WIDTH = SIZE.cx / 9525
+const HEIGHT = SIZE.cy / 9525
+
+function slideInfo(revision: number, text = "Hello"): MacroDeckSlideInfo {
+	return {
+		ref: SLIDE,
+		revision,
+		name: "",
+		shapes: [
+			{
+				id: 2,
+				name: "Title 1",
+				kind: "placeholder",
+				xfrm: { x: 100, y: 200, cx: 3000, cy: 400, rot: 5_400_000, flipH: false, flipV: false },
+				hidden: false,
+				text
+			},
+			{ id: 3, name: "Picture 2", kind: "picture", hidden: true, text: undefined }
+		]
+	}
+}
+
+interface Fake {
+	readonly host: DeckMacroHost
+	readonly mocks: {
+		readonly flushText: ReturnType<typeof vi.fn>
+		readonly pauseAutosave: ReturnType<typeof vi.fn>
+		readonly resumeAutosave: ReturnType<typeof vi.fn>
+		readonly setChromeInert: ReturnType<typeof vi.fn>
+		readonly save: ReturnType<typeof vi.fn>
+	}
+	readonly session: { macroDeck: ReturnType<typeof vi.fn>; command: ReturnType<typeof vi.fn>; undo: ReturnType<typeof vi.fn> }
+	readonly editor: DeckMacroEditor
+	revision: number
+}
+
+function fake(results: CommandResult[]): Fake {
+	const state = { revision: 10 }
+	const session = {
+		macroDeck: vi.fn((known?: ReadonlyMap<SlideRef, number>) =>
+			Promise.resolve([
+				known?.get(SLIDE) === state.revision
+					? { ref: SLIDE, revision: state.revision, unchanged: true as const }
+					: slideInfo(state.revision)
+			])
+		),
+		command: vi.fn((_op: DeckOp, _open: undefined, _group: string | undefined) => {
+			const result = results.shift() ?? { ok: true, revision: state.revision + 1, dirty: true, group: "joined" as const }
+
+			if (result.ok) state.revision = result.revision
+
+			return Promise.resolve(result)
+		}),
+		macroText: vi.fn(() => Promise.resolve(null)),
+		undo: vi.fn(() => {
+			state.revision++
+
+			return Promise.resolve({ ok: true, revision: state.revision, dirty: false } satisfies CommandResult)
+		})
+	}
+	const mocks = {
+		flushText: vi.fn(() => Promise.resolve()),
+		pauseAutosave: vi.fn(),
+		resumeAutosave: vi.fn(),
+		setChromeInert: vi.fn(),
+		save: vi.fn(() => Promise.resolve())
+	}
+	const editor: DeckMacroEditor = {
+		session: () => session as unknown as PresentationSessionApi,
+		deck: () => ({ size: SIZE, format: "pptx" }),
+		layouts: () => [{ ref: 300 as SlideRef, master: 299 as SlideRef, type: "title", name: "Title Slide" }],
+		editable: () => true,
+		revision: () => state.revision,
+		flushText: mocks.flushText,
+		command: (op, group) => session.command(op, undefined, group),
+		undo: () => session.undo(),
+		fileName: () => "Quiz.pptm",
+		pauseAutosave: mocks.pauseAutosave,
+		resumeAutosave: mocks.resumeAutosave,
+		setChromeInert: mocks.setChromeInert,
+		save: mocks.save
+	}
+
+	return {
+		host: new DeckMacroHost(editor),
+		mocks,
+		session,
+		editor,
+		get revision() {
+			return state.revision
+		},
+		set revision(value: number) {
+			state.revision = value
+		}
+	}
+}
+
+const signal = new AbortController().signal
+const OP: DeckOp = { family: "shape", kind: "setHidden", slide: SLIDE, shapes: [2], hidden: true }
+
+describe("the deck a macro reads", () => {
+	it("lists slides and shapes in EMU and degrees, hidden ones invisible, and the layouts from the editor", async () => {
+		const { host } = fake([])
+		const listed = await host.bridge.list(signal)
+
+		expect(listed).toEqual({
+			slides: [
+				{
+					id: SLIDE,
+					name: "",
+					shapes: [
+						{
+							id: 2,
+							name: "Title 1",
+							kind: "placeholder",
+							x: 100,
+							y: 200,
+							width: 3000,
+							height: 400,
+							rotation: 90,
+							visible: true,
+							text: "Hello"
+						},
+						{
+							id: 3,
+							name: "Picture 2",
+							kind: "picture",
+							x: 0,
+							y: 0,
+							width: 0,
+							height: 0,
+							rotation: 0,
+							visible: false,
+							text: undefined
+						}
+					]
+				}
+			]
+		})
+		expect(host.view.slides()).toEqual([SLIDE])
+		expect(host.view.shapeIds(SLIDE)).toEqual(new Set([2, 3]))
+		expect(host.view.xfrm({ slide: SLIDE, id: 2 })).toMatchObject({ x: 100, cx: 3000 })
+		expect(host.view.layouts()).toEqual([{ ref: 300, type: "title", name: "Title Slide" }])
+		expect(host.view.deck.size).toEqual(SIZE)
+	})
+
+	it("reads only the slides an op changed again", async () => {
+		const { host, session } = fake([{ ok: true, revision: 11, dirty: true, group: "started" }])
+
+		await host.bridge.list(signal)
+		host.adapter.beginGroup(() => undefined)
+		await host.bridge.apply(OP, signal)
+
+		// The slide moved to revision 11: read again in full; a later read with nothing changed answers unchanged.
+		expect(session.macroDeck).toHaveBeenLastCalledWith(new Map([[SLIDE, 10]]))
+		await host.bridge.list(signal)
+		expect(session.macroDeck).toHaveBeenLastCalledWith(new Map([[SLIDE, 11]]))
+		expect(host.view.shapeIds(SLIDE)).toEqual(new Set([2, 3]))
+	})
+})
+
+describe("a macro run's history group", () => {
+	it("sends every op with the run's group, the open text first, and commits one step", async () => {
+		const deck = fake([
+			{ ok: true, revision: 11, dirty: true, group: "started" },
+			{ ok: true, revision: 12, dirty: true, group: "joined" }
+		])
+		const { host, session, mocks } = deck
+
+		host.adapter.beginGroup(() => undefined)
+		expect(await host.bridge.apply(OP, signal)).toEqual({})
+		expect(await host.bridge.apply(OP, signal)).toEqual({})
+
+		const groups = session.command.mock.calls.map((call: unknown[]) => call[2])
+
+		expect(groups[0]).toMatch(/^macro:/u)
+		expect(groups[1]).toBe(groups[0])
+		expect(mocks.flushText).toHaveBeenCalledTimes(1)
+		expect(await host.adapter.endGroup("commit")).toBe("changed")
+
+		// [Undo run]: one undo, while the run's step is on top.
+		await host.adapter.undoRun()
+		expect(session.undo).toHaveBeenCalledTimes(1)
+	})
+
+	it("reports a run that changed nothing as unchanged", async () => {
+		const { host } = fake([])
+
+		host.adapter.beginGroup(() => undefined)
+		expect(await host.adapter.endGroup("commit")).toBe("unchanged")
+	})
+
+	it("refuses [Undo run] once something else was done after the run", async () => {
+		const deck = fake([{ ok: true, revision: 11, dirty: true, group: "started" }])
+
+		deck.host.adapter.beginGroup(() => undefined)
+		await deck.host.bridge.apply(OP, signal)
+		expect(await deck.host.adapter.endGroup("commit")).toBe("changed")
+
+		deck.revision = 20
+		await expect(deck.host.adapter.undoRun()).rejects.toThrow()
+		expect(deck.session.undo).not.toHaveBeenCalled()
+	})
+
+	it("refuses [Undo run] when a save split the run into two steps", async () => {
+		const deck = fake([
+			{ ok: true, revision: 11, dirty: true, group: "started" },
+			{ ok: true, revision: 12, dirty: true, group: "started" }
+		])
+
+		deck.host.adapter.beginGroup(() => undefined)
+		await deck.host.bridge.apply(OP, signal)
+		await deck.host.bridge.apply(OP, signal)
+		expect(await deck.host.adapter.endGroup("commit")).toBe("changed")
+		await expect(deck.host.adapter.undoRun()).rejects.toThrow()
+	})
+
+	it("stops a run whose group outgrew the history and takes it back as one step", async () => {
+		const deck = fake([
+			{ ok: true, revision: 11, dirty: true, group: "started" },
+			{ ok: false, refusal: "tooLarge", revision: 11 }
+		])
+		const overflow = vi.fn()
+
+		deck.host.adapter.beginGroup(overflow)
+		await deck.host.bridge.apply(OP, signal)
+
+		const refused = await deck.host.bridge.apply(OP, signal)
+
+		expect(refused).toBeInstanceOf(MacroBridgeRefusal)
+		expect(overflow).toHaveBeenCalledTimes(1)
+		expect(await deck.host.adapter.endGroup("rollback")).toBe("unchanged")
+		expect(deck.session.undo).toHaveBeenCalledTimes(1)
+	})
+
+	it("refuses every op in a deck that can't be changed here", async () => {
+		const deck = fake([])
+		const host = new DeckMacroHost({ ...deck.editor, editable: () => false })
+
+		host.adapter.beginGroup(() => undefined)
+		expect(await host.bridge.apply(OP, signal)).toBeInstanceOf(MacroBridgeRefusal)
+		expect(deck.session.command).not.toHaveBeenCalled()
+	})
+
+	it("names the presentation in the run's init and hands the pause, chrome and save to the editor", async () => {
+		const { host, mocks } = fake([])
+
+		expect(host.adapter.init(undefined)).toEqual({ host: "deck", workbookName: "Quiz.pptm" })
+		host.adapter.pauseAutosave()
+		host.adapter.setChromeInert(true)
+		host.adapter.resumeAutosave()
+		await host.adapter.save()
+		expect(mocks.pauseAutosave).toHaveBeenCalledTimes(1)
+		expect(mocks.setChromeInert).toHaveBeenCalledWith(true)
+		expect(mocks.resumeAutosave).toHaveBeenCalledTimes(1)
+		expect(mocks.save).toHaveBeenCalledTimes(1)
+	})
+})
+
+type Item =
+	| { readonly fill: Paint; readonly hidden?: boolean }
+	| { readonly line: Paint; readonly width: number }
+	| { readonly image: number }
+	| { readonly picture: number }
+	| { readonly glyphs: string; readonly color: number }
+
+interface Run {
+	readonly text: string
+	readonly paint?: Paint
+	readonly alpha?: number
+}
+
+// A layer drawn at (x, y) with the given size in slide px: its items (each a path, picture or text item of its own) and
+// its text, one line of runs, each in a style of its own.
+function layer(
+	box: { readonly x: number; readonly y: number; readonly width: number; readonly height: number },
+	items: readonly Item[],
+	runs?: readonly Run[]
+): SlideLayer {
+	const paints: Paint[] = []
+	const strokes: Stroke[] = []
+	const images: { alpha: number }[] = []
+	const texts: DrawingText[] = []
+	const itemInts = new Int32Array(items.length * ITEM_INTS).fill(-1)
+
+	items.forEach((item, index) => {
+		const i = index * ITEM_INTS
+
+		itemInts[i + ItemInt.FLAGS] = 0
+		itemInts[i + ItemInt.COMMAND_COUNT] = 1
+
+		if ("fill" in item) {
+			itemInts[i + ItemInt.KIND] = ItemKind.PATH
+			itemInts[i + ItemInt.FILL] = paints.push(item.fill) - 1
+
+			if (item.hidden === true) itemInts[i + ItemInt.FLAGS] = ItemFlag.HIDDEN
+		} else if ("line" in item) {
+			itemInts[i + ItemInt.KIND] = ItemKind.PATH
+			itemInts[i + ItemInt.STROKE] = strokes.push({ width: item.width, paint: paints.push(item.line) - 1 } as Stroke) - 1
+		} else if ("picture" in item) {
+			// A shape whose fill is a picture at this alpha.
+			itemInts[i + ItemInt.KIND] = ItemKind.PATH
+			itemInts[i + ItemInt.FILL] =
+				paints.push({ kind: "image", image: images.push({ alpha: item.picture }) - 1, stretch: undefined, tile: undefined }) - 1
+		} else if ("image" in item) {
+			itemInts[i + ItemInt.KIND] = ItemKind.IMAGE
+			itemInts[i + ItemInt.REF] = images.push({ alpha: item.image }) - 1
+		} else {
+			itemInts[i + ItemInt.KIND] = ItemKind.TEXT
+			itemInts[i + ItemInt.REF] =
+				texts.push({
+					kind: "glyphs",
+					run: { text: item.glyphs, color: item.color },
+					positions: null,
+					anchor: "start"
+				} as DrawingText) - 1
+		}
+	})
+
+	let text: TextPage | undefined
+
+	if (runs !== undefined) {
+		const textPaints: Paint[] = []
+		const fragmentInts = new Int32Array(runs.length * FRAGMENT_INTS)
+		const lineInts = new Int32Array(LINE_INTS)
+		let at = 0
+
+		const styles = runs.map((run, index) => {
+			const fi = index * FRAGMENT_INTS
+
+			fragmentInts[fi + FragmentInt.TEXT_START] = at
+			at += run.text.length
+			fragmentInts[fi + FragmentInt.TEXT_END] = at
+			fragmentInts[fi + FragmentInt.STYLE] = index
+			fragmentInts[fi + FragmentInt.INFO] = FragmentKind.TEXT
+
+			return {
+				color: "FF0000",
+				...(run.paint === undefined ? {} : { paint: textPaints.push(run.paint) - 1 }),
+				...(run.alpha === undefined ? {} : { alpha: run.alpha })
+			}
+		})
+
+		lineInts[LineInt.FIRST_FRAGMENT] = 0
+		lineInts[LineInt.FRAGMENT_COUNT] = runs.length
+		lineInts[LineInt.SOURCE] = 0
+		text = {
+			page: {
+				lineCount: 1,
+				fragmentCount: runs.length,
+				lineInts,
+				fragmentInts,
+				sourceTexts: [runs.map(run => run.text).join("")]
+			},
+			styles,
+			paints: textPaints,
+			strokes: []
+		} as unknown as TextPage
+	}
+
+	return {
+		shape: { slide: SLIDE, id: 9 },
+		matrix: [box.width / 100, 0, 0, box.height / 100, box.x, box.y],
+		drawing: { width: 100, height: 100, itemCount: items.length, itemInts, paints, strokes, images, texts },
+		...(text === undefined ? {} : { text })
+	} as unknown as SlideLayer
+}
+
+const solid = (alpha: number): Paint => ({ kind: "solid", color: (0xff0000 * 256 + Math.round(alpha * 255)) >>> 0 })
+const FULL = { x: 0, y: 0, width: WIDTH, height: HEIGHT }
+const hidden = (shown: SlideLayer): boolean => macroTriggerHidden(deckTriggerShape(shown, SIZE))
+
+describe("a deck trigger's shape as drawn", () => {
+	it("refuses a full-slide transparent shape with a macro click action", () => {
+		expect(hidden(layer(FULL, []))).toBe(true)
+		expect(hidden(layer(FULL, [{ fill: solid(0) }]))).toBe(true)
+		expect(hidden(layer(FULL, [{ fill: solid(0.05) }]))).toBe(true)
+		// Text that is whitespace, or drawn transparent, shows nothing either.
+		expect(hidden(layer(FULL, [], [{ text: "  ", paint: solid(1) }]))).toBe(true)
+		expect(hidden(layer(FULL, [], [{ text: "Go", paint: solid(0) }]))).toBe(true)
+		expect(hidden(layer(FULL, [], [{ text: "Go", alpha: 0 }]))).toBe(true)
+	})
+
+	it("judges each text fragment by its own style: an opaque space beside transparent letters shows nothing", () => {
+		expect(
+			hidden(
+				layer(
+					FULL,
+					[],
+					[
+						{ text: "Go", paint: solid(0) },
+						{ text: " ", paint: solid(1) },
+						{ text: "on", alpha: 0.02 }
+					]
+				)
+			)
+		).toBe(true)
+	})
+
+	it("counts only paints drawn items use, fills and lines apart, and no hidden item", () => {
+		// A transparent fill with an opaque line: the line shows.
+		expect(deckTriggerShape(layer(FULL, [{ fill: solid(0) }, { line: solid(1), width: 1 }]), SIZE)).toMatchObject({
+			fillAlpha: 0,
+			lineAlpha: 1
+		})
+		// A zero-width line draws nothing.
+		expect(hidden(layer(FULL, [{ fill: solid(0) }, { line: solid(1), width: 0 }]))).toBe(true)
+		// An opaque fill on a hidden item, and a paint no item draws, show nothing.
+		expect(hidden(layer(FULL, [{ fill: solid(1), hidden: true }]))).toBe(true)
+
+		const unused = layer(FULL, [{ fill: solid(0) }])
+
+		expect(hidden({ ...unused, drawing: { ...unused.drawing, paints: [...unused.drawing.paints, solid(1)] } })).toBe(true)
+		// A transparent picture, and the drawing's own transparent text, neither.
+		expect(hidden(layer(FULL, [{ image: 0.05 }, { glyphs: "Go", color: 0xff000000 }]))).toBe(true)
+	})
+
+	it("runs a shape that shows a fill, a line, a picture or text", () => {
+		const button = { x: 100, y: 100, width: 200, height: 80 }
+
+		expect(hidden(layer(button, [{ fill: solid(1) }]))).toBe(false)
+		expect(hidden(layer(button, [{ line: solid(1), width: 2 }]))).toBe(false)
+		expect(hidden(layer(button, [{ picture: 1 }]))).toBe(false)
+		expect(hidden(layer(button, [{ image: 1 }]))).toBe(false)
+		expect(hidden(layer(button, [], [{ text: "Next", paint: solid(1) }]))).toBe(false)
+		expect(hidden(layer(button, [], [{ text: "Next" }]))).toBe(false)
+		expect(hidden(layer(button, [{ glyphs: "Next", color: 0xff0000ff }]))).toBe(false)
+	})
+
+	it("judges a picture fill by its picture's alpha", () => {
+		expect(hidden(layer(FULL, [{ picture: 0 }]))).toBe(true)
+		expect(hidden(layer(FULL, [{ picture: 0.05 }]))).toBe(true)
+		expect(hidden(layer(FULL, [{ picture: Number.NaN }]))).toBe(true)
+		// A picture fill naming no picture draws nothing.
+		expect(hidden(layer(FULL, [{ fill: { kind: "image", image: 3, stretch: undefined, tile: undefined } }]))).toBe(true)
+		expect(hidden(layer(FULL, [{ fill: { kind: "image", image: -1, stretch: undefined, tile: undefined } }]))).toBe(true)
+		// Drawn text filled with a transparent picture shows nothing; with a visible one it shows.
+		const filled = (alpha: number): SlideLayer => {
+			const drawn = layer(FULL, [{ picture: alpha }, { glyphs: "Go", color: 0xff0000ff }])
+			const run = { text: "Go", color: 0xff0000ff }
+
+			return {
+				...drawn,
+				drawing: {
+					...drawn.drawing,
+					// The picture item is hidden: only the text's fill is judged.
+					itemInts: Int32Array.from(drawn.drawing.itemInts, (value, index) =>
+						index === ItemInt.FLAGS ? ItemFlag.HIDDEN : value
+					),
+					texts: [{ kind: "glyphs", run, fill: 0, positions: null, anchor: "start" } as DrawingText]
+				}
+			}
+		}
+
+		expect(hidden(filled(0))).toBe(true)
+		expect(hidden(filled(1))).toBe(false)
+		// A text page's style filled with a picture: the page has no picture table, so it shows nothing.
+		expect(hidden(layer(FULL, [], [{ text: "Go", paint: { kind: "image", image: 0, stretch: undefined, tile: undefined } }]))).toBe(
+			true
+		)
+	})
+
+	it("judges a shape in the slide show at the opacity it shows at", () => {
+		const opaque = layer(FULL, [{ fill: solid(1) }, { line: solid(1), width: 2 }, { picture: 1 }], [{ text: "Go" }])
+
+		expect(macroTriggerHidden(deckTriggerShape(opaque, SIZE, 0))).toBe(true)
+		expect(macroTriggerHidden(deckTriggerShape(opaque, SIZE, 0.05))).toBe(true)
+		expect(macroTriggerHidden(deckTriggerShape(opaque, SIZE, Number.NaN))).toBe(true)
+		expect(macroTriggerHidden(deckTriggerShape(opaque, SIZE, 0.5))).toBe(false)
+		expect(macroTriggerHidden(deckTriggerShape(opaque, SIZE))).toBe(false)
+	})
+
+	it("refuses a shape off the slide or of no size", () => {
+		expect(hidden(layer({ x: WIDTH + 10, y: 0, width: 100, height: 100 }, [{ fill: solid(1) }]))).toBe(true)
+		expect(hidden(layer({ x: 10, y: 10, width: 0, height: 100 }, [{ fill: solid(1) }]))).toBe(true)
+	})
+})

@@ -1,0 +1,1052 @@
+{
+	"description": "Statements: declarations, control flow, procedures and arguments, With, GoTo, Static, Const, Enum, Debug.Print layout, End and Stop. Expected values are authored from documented VBA behaviour, not yet recorded in Office; record.ts records them.",
+	"programs": [
+		{
+			"id": "Debug.Print number spacing",
+			"source": ["Debug.Print 1; -1; 0; 1.5; -1.5"],
+			"output": [" 1 -1  0  1.5 -1.5 "]
+		},
+		{
+			"id": "Debug.Print strings and separators",
+			"source": ["Debug.Print \"a\"; \"b\"; \"c\"", "Debug.Print \"a\" & \"b\"", "Debug.Print \"x\";", "Debug.Print \"y\""],
+			"output": ["abc", "ab", "xy"]
+		},
+		{
+			"id": "Debug.Print print zones",
+			"source": ["Debug.Print \"a\", \"b\"", "Debug.Print 1, 2"],
+			"output": ["a             b", " 1             2 "]
+		},
+		{
+			"id": "Debug.Print an empty line",
+			"source": ["Debug.Print", "Debug.Print \"x\""],
+			"output": ["", "x"]
+		},
+		{
+			"id": "Debug.Print Booleans, Null, Empty and dates",
+			"source": ["Debug.Print True; False", "Debug.Print Null", "Debug.Print Empty; \"|\"", "Debug.Print #3/15/2020#"],
+			"output": ["TrueFalse", "Null", "|", "3/15/2020"]
+		},
+		{
+			"id": "Debug.Print an error value",
+			"source": ["Debug.Print CVErr(2042)"],
+			"output": ["Error 2042"]
+		},
+		{
+			"id": "Debug.Print Spc and Tab",
+			"source": ["Debug.Print \"a\"; Spc(3); \"b\"", "Debug.Print \"a\"; Tab(5); \"b\""],
+			"output": ["a   b", "a   b"]
+		},
+		{
+			"id": "If ElseIf Else",
+			"source": [
+				"Dim i As Integer",
+				"For i = 1 To 3",
+				"If i = 1 Then",
+				"Debug.Print \"one\"",
+				"ElseIf i = 2 Then",
+				"Debug.Print \"two\"",
+				"Else",
+				"Debug.Print \"many\"",
+				"End If",
+				"Next"
+			],
+			"output": ["one", "two", "many"]
+		},
+		{
+			"id": "single-line If with Else",
+			"source": [
+				"Dim x As Integer",
+				"x = 5",
+				"If x > 3 Then Debug.Print \"big\" Else Debug.Print \"small\"",
+				"If x > 9 Then Debug.Print \"huge\" Else Debug.Print \"not huge\""
+			],
+			"output": ["big", "not huge"]
+		},
+		{
+			"id": "single-line If with several statements",
+			"source": [
+				"Dim a As Integer, b As Integer",
+				"If True Then a = 1: b = 2",
+				"Debug.Print a; b",
+				"If False Then a = 5: b = 6",
+				"Debug.Print a; b"
+			],
+			"output": [" 1  2 ", " 1  2 "]
+		},
+		{
+			"id": "If on Null takes the Else branch",
+			"source": ["If Null Then Debug.Print \"then\" Else Debug.Print \"else\""],
+			"output": ["else"]
+		},
+		{
+			"id": "If on a non-numeric string is a type mismatch",
+			"source": ["If \"abc\" Then Debug.Print \"x\""],
+			"output": [],
+			"error": 13
+		},
+		{
+			"id": "If on numeric text",
+			"source": ["If \"1\" Then Debug.Print \"yes\"", "If \"0\" Then Debug.Print \"no\" Else Debug.Print \"zero\""],
+			"output": ["yes", "zero"]
+		},
+		{
+			"id": "If does not short-circuit And",
+			"module": [
+				"Function Touch(v As Boolean) As Boolean",
+				"Debug.Print \"touched\"",
+				"Touch = v",
+				"End Function",
+				"Sub Main()",
+				"If False And Touch(True) Then Debug.Print \"x\"",
+				"Debug.Print \"done\"",
+				"End Sub"
+			],
+			"output": ["touched", "done"]
+		},
+		{
+			"id": "Select Case values, lists, ranges and Is",
+			"source": [
+				"Dim v",
+				"For Each v In Array(1, 3, 5, 7, 12, -4)",
+				"Select Case v",
+				"Case 1: Debug.Print \"one\"",
+				"Case 2, 3: Debug.Print \"two or three\"",
+				"Case 4 To 6: Debug.Print \"four to six\"",
+				"Case Is >= 10: Debug.Print \"ten plus\"",
+				"Case Is < 0: Debug.Print \"negative\"",
+				"Case Else: Debug.Print \"other\"",
+				"End Select",
+				"Next"
+			],
+			"output": ["one", "two or three", "four to six", "other", "ten plus", "negative"]
+		},
+		{
+			"id": "Select Case strings",
+			"source": [
+				"Dim s",
+				"For Each s In Array(\"apple\", \"kiwi\", \"Zed\")",
+				"Select Case s",
+				"Case \"apple\", \"pear\": Debug.Print \"pome\"",
+				"Case \"a\" To \"m\": Debug.Print \"early\"",
+				"Case Else: Debug.Print \"else\"",
+				"End Select",
+				"Next"
+			],
+			"output": ["pome", "early", "else"]
+		},
+		{
+			"id": "Select Case takes the first match only",
+			"source": ["Select Case 5", "Case 1 To 10: Debug.Print \"first\"", "Case 5: Debug.Print \"second\"", "End Select"],
+			"output": ["first"]
+		},
+		{
+			"id": "Select Case True",
+			"source": [
+				"Dim n As Integer",
+				"n = 15",
+				"Select Case True",
+				"Case n Mod 15 = 0: Debug.Print \"FizzBuzz\"",
+				"Case n Mod 3 = 0: Debug.Print \"Fizz\"",
+				"Case Else: Debug.Print n",
+				"End Select"
+			],
+			"output": ["FizzBuzz"]
+		},
+		{
+			"id": "Select Case with no match and no Else",
+			"source": ["Select Case 9", "Case 1: Debug.Print \"one\"", "End Select", "Debug.Print \"after\""],
+			"output": ["after"]
+		},
+		{
+			"id": "Select Case evaluates the test once",
+			"module": [
+				"Dim calls As Integer",
+				"Function Next1() As Integer",
+				"calls = calls + 1",
+				"Next1 = calls",
+				"End Function",
+				"Sub Main()",
+				"Select Case Next1()",
+				"Case 5: Debug.Print \"five\"",
+				"Case 6: Debug.Print \"six\"",
+				"Case Else: Debug.Print \"else\"",
+				"End Select",
+				"Debug.Print calls",
+				"End Sub"
+			],
+			"output": ["else", " 1 "]
+		},
+		{
+			"id": "For Next counts up",
+			"source": ["Dim i As Integer", "For i = 1 To 5", "Debug.Print i;", "Next i", "Debug.Print", "Debug.Print i"],
+			"output": [" 1  2  3  4  5 ", " 6 "]
+		},
+		{
+			"id": "For Next with a negative Step",
+			"source": ["Dim i As Integer", "For i = 10 To 1 Step -3", "Debug.Print i;", "Next", "Debug.Print", "Debug.Print i"],
+			"output": [" 10  7  4  1 ", "-2 "]
+		},
+		{
+			"id": "For Next with a fractional Step",
+			"source": ["Dim x As Double", "For x = 0 To 1 Step 0.25", "Debug.Print x;", "Next", "Debug.Print"],
+			"output": [" 0  0.25  0.5  0.75  1 "]
+		},
+		{
+			"id": "For Next that never runs",
+			"source": ["Dim i As Integer, n As Integer", "For i = 5 To 1", "n = n + 1", "Next", "Debug.Print n; i"],
+			"output": [" 0  5 "]
+		},
+		{
+			"id": "For Next evaluates the bounds once",
+			"source": [
+				"Dim i As Integer, last As Integer, n As Integer",
+				"last = 3",
+				"For i = 1 To last",
+				"last = 10",
+				"n = n + 1",
+				"Next",
+				"Debug.Print n"
+			],
+			"output": [" 3 "]
+		},
+		{
+			"id": "For Next with the counter changed in the body",
+			"source": ["Dim i As Integer, n As Integer", "For i = 1 To 10", "i = i + 1", "n = n + 1", "Next", "Debug.Print n; i"],
+			"output": [" 5  11 "]
+		},
+		{
+			"id": "Step 0 loops until Exit For",
+			"source": [
+				"Dim i As Integer, n As Integer",
+				"For i = 1 To 2 Step 0",
+				"n = n + 1",
+				"If n = 5 Then Exit For",
+				"Next",
+				"Debug.Print n; i"
+			],
+			"output": [" 5  1 "]
+		},
+		{
+			"id": "nested For with Next i, j",
+			"source": [
+				"Dim i As Integer, j As Integer, s As Integer",
+				"For i = 1 To 3",
+				"For j = 1 To 3",
+				"s = s + i * j",
+				"Next j, i",
+				"Debug.Print s"
+			],
+			"output": [" 36 "]
+		},
+		{
+			"id": "Exit For leaves the innermost loop",
+			"source": [
+				"Dim i As Integer, j As Integer, n As Integer",
+				"For i = 1 To 3",
+				"For j = 1 To 3",
+				"If j = 2 Then Exit For",
+				"n = n + 1",
+				"Next",
+				"Next",
+				"Debug.Print n"
+			],
+			"output": [" 3 "]
+		},
+		{
+			"id": "For Integer counter overflows",
+			"source": ["Dim i As Integer", "For i = 32760 To 32767", "Next"],
+			"output": [],
+			"error": 6
+		},
+		{
+			"id": "Do While pre-test",
+			"source": ["Dim i As Integer", "Do While i < 3", "i = i + 1", "Loop", "Debug.Print i"],
+			"output": [" 3 "]
+		},
+		{
+			"id": "Do Until pre-test",
+			"source": ["Dim i As Integer", "Do Until i >= 4", "i = i + 2", "Loop", "Debug.Print i"],
+			"output": [" 4 "]
+		},
+		{
+			"id": "Do Loop While post-test runs once",
+			"source": ["Dim n As Integer", "Do", "n = n + 1", "Loop While False", "Debug.Print n"],
+			"output": [" 1 "]
+		},
+		{
+			"id": "Do Loop Until post-test",
+			"source": ["Dim n As Integer", "Do", "n = n + 3", "Loop Until n > 10", "Debug.Print n"],
+			"output": [" 12 "]
+		},
+		{
+			"id": "Do Loop with Exit Do",
+			"source": ["Dim n As Integer", "Do", "n = n + 1", "If n = 7 Then Exit Do", "Loop", "Debug.Print n"],
+			"output": [" 7 "]
+		},
+		{
+			"id": "Do While on Null stops",
+			"source": ["Dim n As Integer", "Do While Null", "n = n + 1", "Loop", "Debug.Print n"],
+			"output": [" 0 "]
+		},
+		{
+			"id": "While Wend",
+			"source": ["Dim i As Integer", "While i < 5", "i = i + 2", "Wend", "Debug.Print i"],
+			"output": [" 6 "]
+		},
+		{
+			"id": "nested Do loops with Exit Do",
+			"source": [
+				"Dim i As Integer, j As Integer, n As Integer",
+				"Do While i < 3",
+				"i = i + 1",
+				"j = 0",
+				"Do",
+				"j = j + 1",
+				"If j > i Then Exit Do",
+				"n = n + 1",
+				"Loop",
+				"Loop",
+				"Debug.Print n"
+			],
+			"output": [" 6 "]
+		},
+		{
+			"id": "GoTo a label",
+			"source": ["Dim n As Integer", "n = 1", "GoTo Skip", "n = 2", "Skip:", "Debug.Print n"],
+			"output": [" 1 "]
+		},
+		{
+			"id": "GoTo a line number",
+			"source": ["Dim n As Integer", "GoTo 20", "10 n = 5", "20 Debug.Print n"],
+			"output": [" 0 "]
+		},
+		{
+			"id": "GoTo backwards builds a loop",
+			"source": ["Dim n As Integer", "Again:", "n = n + 1", "If n < 4 Then GoTo Again", "Debug.Print n"],
+			"output": [" 4 "]
+		},
+		{
+			"id": "GoTo an undefined label does not compile",
+			"source": ["GoTo Nowhere"],
+			"output": ["!compile"]
+		},
+		{
+			"id": "With block",
+			"module": [
+				"Type Box",
+				"W As Integer",
+				"H As Integer",
+				"End Type",
+				"Sub Main()",
+				"Dim b As Box",
+				"With b",
+				".W = 3",
+				".H = 4",
+				"Debug.Print .W * .H",
+				"End With",
+				"End Sub"
+			],
+			"output": [" 12 "]
+		},
+		{
+			"id": "nested With blocks",
+			"source": [
+				"Dim c As New Collection, d As New Collection",
+				"With c",
+				".Add 1",
+				"With d",
+				".Add 2",
+				".Add 3",
+				"End With",
+				".Add 4",
+				"End With",
+				"Debug.Print c.Count; d.Count"
+			],
+			"output": [" 2  2 "]
+		},
+		{
+			"id": "Sub with ByRef and ByVal arguments",
+			"module": [
+				"Sub Change(ByRef a As Integer, ByVal b As Integer)",
+				"a = a + 1",
+				"b = b + 1",
+				"End Sub",
+				"Sub Main()",
+				"Dim x As Integer, y As Integer",
+				"x = 1: y = 1",
+				"Change x, y",
+				"Debug.Print x; y",
+				"End Sub"
+			],
+			"output": [" 2  1 "]
+		},
+		{
+			"id": "ByRef is the default",
+			"module": [
+				"Sub Bump(n As Long)",
+				"n = n * 2",
+				"End Sub",
+				"Sub Main()",
+				"Dim v As Long",
+				"v = 21",
+				"Bump v",
+				"Debug.Print v",
+				"End Sub"
+			],
+			"output": [" 42 "]
+		},
+		{
+			"id": "parentheses around an argument pass it ByVal",
+			"module": [
+				"Sub Bump(n As Long)",
+				"n = n * 2",
+				"End Sub",
+				"Sub Main()",
+				"Dim v As Long",
+				"v = 21",
+				"Bump (v)",
+				"Debug.Print v",
+				"Call Bump(v)",
+				"Debug.Print v",
+				"End Sub"
+			],
+			"output": [" 21 ", " 42 "]
+		},
+		{
+			"id": "ByRef with a mismatched type does not compile",
+			"module": ["Sub Bump(n As Long)", "n = n * 2", "End Sub", "Sub Main()", "Dim v As Integer", "Bump v", "End Sub"],
+			"output": ["!compile"]
+		},
+		{
+			"id": "ByRef Variant argument",
+			"module": ["Sub SetIt(v)", "v = \"changed\"", "End Sub", "Sub Main()", "Dim x", "x = 1", "SetIt x", "Debug.Print x", "End Sub"],
+			"output": ["changed"]
+		},
+		{
+			"id": "ByRef array element",
+			"module": [
+				"Sub Bump(n)",
+				"n = n + 100",
+				"End Sub",
+				"Sub Main()",
+				"Dim a(2)",
+				"a(1) = 1",
+				"Bump a(1)",
+				"Debug.Print a(1)",
+				"End Sub"
+			],
+			"output": [" 101 "]
+		},
+		{
+			"id": "Function returns by assigning its name",
+			"module": [
+				"Function Twice(n As Integer) As Integer",
+				"Twice = n * 2",
+				"End Function",
+				"Sub Main()",
+				"Debug.Print Twice(21)",
+				"End Sub"
+			],
+			"output": [" 42 "]
+		},
+		{
+			"id": "Function without an assignment returns the default",
+			"module": [
+				"Function Nothing1() As Long",
+				"End Function",
+				"Function Nothing2()",
+				"End Function",
+				"Function Nothing3() As String",
+				"End Function",
+				"Sub Main()",
+				"Debug.Print Nothing1(); IsEmpty(Nothing2()); \"[\" & Nothing3() & \"]\"",
+				"End Sub"
+			],
+			"output": [" 0 True[]"]
+		},
+		{
+			"id": "Exit Function keeps the value so far",
+			"module": [
+				"Function F(n As Integer) As Integer",
+				"F = 1",
+				"If n > 0 Then Exit Function",
+				"F = 2",
+				"End Function",
+				"Sub Main()",
+				"Debug.Print F(1); F(0)",
+				"End Sub"
+			],
+			"output": [" 1  2 "]
+		},
+		{
+			"id": "Exit Sub",
+			"module": [
+				"Sub S()",
+				"Debug.Print \"a\"",
+				"Exit Sub",
+				"Debug.Print \"b\"",
+				"End Sub",
+				"Sub Main()",
+				"S",
+				"Debug.Print \"c\"",
+				"End Sub"
+			],
+			"output": ["a", "c"]
+		},
+		{
+			"id": "recursion",
+			"module": [
+				"Function Fact(n As Integer) As Double",
+				"If n <= 1 Then Fact = 1 Else Fact = n * Fact(n - 1)",
+				"End Function",
+				"Function Fib(n As Integer) As Long",
+				"If n < 2 Then Fib = n Else Fib = Fib(n - 1) + Fib(n - 2)",
+				"End Function",
+				"Sub Main()",
+				"Debug.Print Fact(10); Fib(15)",
+				"End Sub"
+			],
+			"output": [" 3628800  610 "]
+		},
+		{
+			"id": "Optional arguments with defaults and IsMissing",
+			"module": [
+				"Function Greet(Optional name As String = \"world\", Optional punct) As String",
+				"If IsMissing(punct) Then punct = \"!\"",
+				"Greet = \"hello \" & name & punct",
+				"End Function",
+				"Sub Main()",
+				"Debug.Print Greet()",
+				"Debug.Print Greet(\"you\")",
+				"Debug.Print Greet(, \"?\")",
+				"Debug.Print Greet(punct:=\".\", name:=\"me\")",
+				"End Sub"
+			],
+			"output": ["hello world!", "hello you!", "hello world?", "hello me."]
+		},
+		{
+			"id": "IsMissing is False for a typed Optional",
+			"module": [
+				"Function M(Optional n As Integer) As Boolean",
+				"M = IsMissing(n)",
+				"End Function",
+				"Sub Main()",
+				"Debug.Print M(); M(1)",
+				"End Sub"
+			],
+			"output": ["FalseFalse"]
+		},
+		{
+			"id": "named arguments in any order",
+			"module": [
+				"Function Sub3(a As Integer, b As Integer, c As Integer) As Integer",
+				"Sub3 = a - b - c",
+				"End Function",
+				"Sub Main()",
+				"Debug.Print Sub3(c:=1, a:=10, b:=2)",
+				"End Sub"
+			],
+			"output": [" 7 "]
+		},
+		{
+			"id": "Call statement and parentheses",
+			"module": ["Sub Show(a, b)", "Debug.Print a; b", "End Sub", "Sub Main()", "Call Show(1, 2)", "Show 3, 4", "End Sub"],
+			"output": [" 1  2 ", " 3  4 "]
+		},
+		{
+			"id": "Function called as a statement discards the result",
+			"module": [
+				"Function Side() As Integer",
+				"Debug.Print \"side\"",
+				"Side = 1",
+				"End Function",
+				"Sub Main()",
+				"Side",
+				"Call Side",
+				"End Sub"
+			],
+			"output": ["side", "side"]
+		},
+		{
+			"id": "wrong number of arguments does not compile",
+			"module": ["Sub Two(a, b)", "End Sub", "Sub Main()", "Two 1", "End Sub"],
+			"output": ["!compile"]
+		},
+		{
+			"id": "Static locals keep their value",
+			"module": [
+				"Function Counter() As Integer",
+				"Static n As Integer",
+				"n = n + 1",
+				"Counter = n",
+				"End Function",
+				"Sub Main()",
+				"Counter",
+				"Counter",
+				"Debug.Print Counter()",
+				"End Sub"
+			],
+			"output": [" 3 "]
+		},
+		{
+			"id": "Static Sub makes every local static",
+			"module": [
+				"Static Sub Tick()",
+				"Dim n As Integer",
+				"n = n + 1",
+				"Debug.Print n;",
+				"End Sub",
+				"Sub Main()",
+				"Tick",
+				"Tick",
+				"Tick",
+				"Debug.Print",
+				"End Sub"
+			],
+			"output": [" 1  2  3 "]
+		},
+		{
+			"id": "Dim locals reset on each call",
+			"module": [
+				"Function Fresh() As Integer",
+				"Dim n As Integer",
+				"n = n + 1",
+				"Fresh = n",
+				"End Function",
+				"Sub Main()",
+				"Fresh",
+				"Debug.Print Fresh()",
+				"End Sub"
+			],
+			"output": [" 1 "]
+		},
+		{
+			"id": "module-level variables are shared by procedures",
+			"module": [
+				"Private total As Long",
+				"Sub AddIt(n As Long)",
+				"total = total + n",
+				"End Sub",
+				"Sub Main()",
+				"AddIt 5",
+				"AddIt 7",
+				"Debug.Print total",
+				"End Sub"
+			],
+			"output": [" 12 "]
+		},
+		{
+			"id": "Public variables of another module",
+			"module": ["Sub Main()", "Shared = 5", "Bump", "Debug.Print Shared; Module2.Shared", "End Sub"],
+			"modules": [
+				{
+					"name": "Module2",
+					"kind": "standard",
+					"source": ["Public Shared As Integer", "Sub Bump()", "Shared = Shared * 2", "End Sub"]
+				}
+			],
+			"output": [" 10  10 "]
+		},
+		{
+			"id": "Private procedures of another module are not visible",
+			"module": ["Sub Main()", "Hidden", "End Sub"],
+			"modules": [{ "name": "Module2", "kind": "standard", "source": ["Private Sub Hidden()", "End Sub"] }],
+			"output": ["!compile"]
+		},
+		{
+			"id": "Option Private Module still exposes to the project",
+			"module": ["Sub Main()", "Debug.Print Twice(4)", "End Sub"],
+			"modules": [
+				{
+					"name": "Module2",
+					"kind": "standard",
+					"source": ["Option Private Module", "Function Twice(n) As Long", "Twice = n * 2", "End Function"]
+				}
+			],
+			"output": [" 8 "]
+		},
+		{
+			"id": "a local shadows a module variable",
+			"module": [
+				"Dim x As Integer",
+				"Sub Main()",
+				"Dim x As Integer",
+				"x = 2",
+				"Show",
+				"Debug.Print x",
+				"End Sub",
+				"Sub Show()",
+				"Debug.Print x",
+				"End Sub"
+			],
+			"output": [" 0 ", " 2 "]
+		},
+		{
+			"id": "Const in a procedure and a module",
+			"module": [
+				"Const RATE As Double = 0.5",
+				"Private Const NAME1 = \"abc\"",
+				"Sub Main()",
+				"Const LOCAL1 As Integer = 3",
+				"Debug.Print RATE * LOCAL1; NAME1; TypeName(NAME1)",
+				"End Sub"
+			],
+			"output": [" 1.5 abcString"]
+		},
+		{
+			"id": "Const expressions",
+			"module": ["Const A = 2", "Const B = A * 10 + 1", "Const C = \"x\" & \"y\"", "Sub Main()", "Debug.Print B; C", "End Sub"],
+			"output": [" 21 xy"]
+		},
+		{
+			"id": "assigning to a Const does not compile",
+			"module": ["Const A = 2", "Sub Main()", "A = 3", "End Sub"],
+			"output": ["!compile"]
+		},
+		{
+			"id": "Enum values",
+			"module": [
+				"Enum Color",
+				"Red",
+				"Green = 5",
+				"Blue",
+				"End Enum",
+				"Sub Main()",
+				"Debug.Print Red; Green; Blue; Color.Blue; TypeName(Blue)",
+				"End Sub"
+			],
+			"output": [" 0  5  6  6 Long"]
+		},
+		{
+			"id": "Enum with a negative value",
+			"module": [
+				"Public Enum Flags",
+				"None = 0",
+				"Neg = -1",
+				"Big = &H7FFFFFFF",
+				"End Enum",
+				"Sub Main()",
+				"Debug.Print None; Neg; Big",
+				"End Sub"
+			],
+			"output": [" 0 -1  2147483647 "]
+		},
+		{
+			"id": "Enum member defined from other members",
+			"module": ["Public Enum Flags", "A = 1", "B = 2", "AB = A Or B", "End Enum", "Sub Main()", "Debug.Print AB", "End Sub"],
+			"output": [" 3 "]
+		},
+		{
+			"id": "Option Explicit refuses an undeclared variable",
+			"module": ["Option Explicit", "Sub Main()", "x = 1", "End Sub"],
+			"output": ["!compile"]
+		},
+		{
+			"id": "without Option Explicit an undeclared variable is a Variant",
+			"source": ["undeclared = 5", "Debug.Print undeclared; TypeName(undeclared); TypeName(neverSet)"],
+			"output": [" 5 IntegerEmpty"]
+		},
+		{
+			"id": "type declaration characters",
+			"source": [
+				"Dim i%, l&, s!, d#, c@, t$",
+				"i = 1.6: l = 2.5: s = 1 / 3: d = 1 / 3: c = 1 / 3: t = 12",
+				"Debug.Print i; l; s; d; c; t; TypeName(t)"
+			],
+			"output": [" 2  2  0.3333333  0.333333333333333  0.3333 12String"]
+		},
+		{
+			"id": "Dim several variables: only the last has the type",
+			"source": ["Dim a, b As Integer", "Debug.Print TypeName(a); \" \"; TypeName(b)"],
+			"output": ["Empty Integer"]
+		},
+		{
+			"id": "DefInt and DefStr",
+			"module": [
+				"DefInt I-K",
+				"DefStr S",
+				"Sub Main()",
+				"i = 2.5",
+				"s = 12",
+				"Debug.Print TypeName(i); TypeName(s); TypeName(x)",
+				"End Sub"
+			],
+			"output": ["IntegerStringEmpty"]
+		},
+		{
+			"id": "typed variable defaults",
+			"source": [
+				"Dim i As Integer, s As String, b As Boolean, d As Date, v As Variant, o As Object, c As Currency",
+				"Debug.Print i; \"[\" & s & \"]\"; b; d; IsEmpty(v); o Is Nothing; c"
+			],
+			"output": [" 0 []False12:00:00 AMTrueTrue 0 "]
+		},
+		{
+			"id": "assignment converts to the variable type",
+			"source": [
+				"Dim i As Integer, s As String, b As Boolean, d As Double",
+				"i = \"42\"",
+				"s = 3.5",
+				"b = \"true\"",
+				"d = \"1e2\"",
+				"Debug.Print i; s; b; d"
+			],
+			"output": [" 42 3.5True 100 "]
+		},
+		{
+			"id": "assignment of text to a number is a type mismatch",
+			"source": ["Dim i As Integer", "i = \"abc\""],
+			"output": [],
+			"error": 13
+		},
+		{
+			"id": "assignment overflow",
+			"source": ["Dim b As Byte", "b = 300"],
+			"output": [],
+			"error": 6
+		},
+		{
+			"id": "assigning Null to a typed variable",
+			"source": ["Dim s As String", "s = Null"],
+			"output": [],
+			"error": 94
+		},
+		{
+			"id": "Let keyword",
+			"source": ["Dim x As Integer", "Let x = 4", "Debug.Print x"],
+			"output": [" 4 "]
+		},
+		{
+			"id": "Set and Nothing",
+			"source": [
+				"Dim c As Collection",
+				"Debug.Print c Is Nothing",
+				"Set c = New Collection",
+				"Debug.Print c Is Nothing",
+				"Set c = Nothing",
+				"Debug.Print c Is Nothing"
+			],
+			"output": ["True", "False", "True"]
+		},
+		{
+			"id": "object assignment without Set",
+			"source": ["Dim c As Collection", "c = New Collection"],
+			"output": [],
+			"error": 91
+		},
+		{
+			"id": "Is compares references",
+			"source": ["Dim a As New Collection, b As Collection, c As New Collection", "Set b = a", "Debug.Print a Is b; a Is c"],
+			"output": ["TrueFalse"]
+		},
+		{
+			"id": "using Nothing is error 91",
+			"source": ["Dim c As Collection", "Debug.Print c.Count"],
+			"output": [],
+			"error": 91
+		},
+		{
+			"id": "Dim As New creates on first use",
+			"source": [
+				"Dim c As New Collection",
+				"Debug.Print c Is Nothing",
+				"c.Add 1",
+				"Debug.Print c.Count",
+				"Set c = Nothing",
+				"Debug.Print c.Count"
+			],
+			"output": ["False", " 1 ", " 0 "]
+		},
+		{
+			"id": "statements separated by colons",
+			"source": ["Dim a As Integer: a = 1: a = a + 1: Debug.Print a"],
+			"output": [" 2 "]
+		},
+		{
+			"id": "line continuation",
+			"source": ["Dim s As String", "s = \"a\" & _", "    \"b\" & _", "    \"c\"", "Debug.Print s"],
+			"output": ["abc"]
+		},
+		{
+			"id": "comments with an apostrophe and Rem",
+			"source": ["Debug.Print 1 ' a comment", "Rem another comment", "Debug.Print 2: Rem after a colon"],
+			"output": [" 1 ", " 2 "]
+		},
+		{
+			"id": "bracketed identifiers",
+			"source": ["Dim [my var] As Integer", "[my var] = 3", "Debug.Print [my var]"],
+			"output": [" 3 "]
+		},
+		{
+			"id": "identifiers are case-insensitive",
+			"source": ["Dim Value As Integer", "VALUE = 5", "Debug.Print value"],
+			"output": [" 5 "]
+		},
+		{
+			"id": "End stops the run",
+			"source": ["Debug.Print \"before\"", "End", "Debug.Print \"after\""],
+			"output": ["before"]
+		},
+		{
+			"id": "End inside a called procedure stops everything",
+			"module": ["Sub Inner()", "Debug.Print \"inner\"", "End", "End Sub", "Sub Main()", "Inner", "Debug.Print \"never\"", "End Sub"],
+			"output": ["inner"]
+		},
+		{
+			"id": "DoEvents returns 0",
+			"source": ["Debug.Print DoEvents()"],
+			"output": [" 0 "]
+		},
+		{
+			"id": "Swap through a temporary",
+			"source": ["Dim a As Integer, b As Integer, t As Integer", "a = 1: b = 2", "t = a: a = b: b = t", "Debug.Print a; b"],
+			"output": [" 2  1 "]
+		},
+		{
+			"id": "FizzBuzz",
+			"source": [
+				"Dim i As Integer, s As String",
+				"For i = 1 To 15",
+				"If i Mod 15 = 0 Then",
+				"s = s & \"FB \"",
+				"ElseIf i Mod 3 = 0 Then",
+				"s = s & \"F \"",
+				"ElseIf i Mod 5 = 0 Then",
+				"s = s & \"B \"",
+				"Else",
+				"s = s & i & \" \"",
+				"End If",
+				"Next",
+				"Debug.Print Trim(s)"
+			],
+			"output": ["1 2 F 4 B F 7 8 F B 11 F 13 14 FB"]
+		},
+		{
+			"id": "primes by trial division",
+			"module": [
+				"Function IsPrime(n As Long) As Boolean",
+				"Dim d As Long",
+				"If n < 2 Then Exit Function",
+				"For d = 2 To Int(Sqr(n))",
+				"If n Mod d = 0 Then Exit Function",
+				"Next",
+				"IsPrime = True",
+				"End Function",
+				"Sub Main()",
+				"Dim n As Long, s As String",
+				"For n = 1 To 30",
+				"If IsPrime(n) Then s = s & n & \",\"",
+				"Next",
+				"Debug.Print s",
+				"End Sub"
+			],
+			"output": ["2,3,5,7,11,13,17,19,23,29,"]
+		},
+		{
+			"id": "greatest common divisor",
+			"module": [
+				"Function Gcd(ByVal a As Long, ByVal b As Long) As Long",
+				"Do While b <> 0",
+				"Dim t As Long",
+				"t = b",
+				"b = a Mod b",
+				"a = t",
+				"Loop",
+				"Gcd = a",
+				"End Function",
+				"Sub Main()",
+				"Debug.Print Gcd(48, 18); Gcd(17, 5); Gcd(0, 9)",
+				"End Sub"
+			],
+			"output": [" 6  1  9 "]
+		},
+		{
+			"id": "string building with Mid and Len",
+			"module": [
+				"Function Reverse(s As String) As String",
+				"Dim i As Long",
+				"For i = Len(s) To 1 Step -1",
+				"Reverse = Reverse & Mid(s, i, 1)",
+				"Next",
+				"End Function",
+				"Sub Main()",
+				"Debug.Print Reverse(\"hello\")",
+				"End Sub"
+			],
+			"output": ["olleh"]
+		},
+		{
+			"id": "Property procedures in a standard module",
+			"module": [
+				"Private mValue As Integer",
+				"Property Get Value() As Integer",
+				"Value = mValue",
+				"End Property",
+				"Property Let Value(v As Integer)",
+				"mValue = v * 2",
+				"End Property",
+				"Sub Main()",
+				"Value = 5",
+				"Debug.Print Value",
+				"End Sub"
+			],
+			"output": [" 10 "]
+		},
+		{
+			"id": "module qualified calls",
+			"module": ["Sub Main()", "Debug.Print Module2.Twice(3); Twice(4)", "End Sub"],
+			"modules": [
+				{ "name": "Module2", "kind": "standard", "source": ["Public Function Twice(n) As Long", "Twice = n * 2", "End Function"] }
+			],
+			"output": [" 6  8 "]
+		},
+		{
+			"id": "Call by a qualified VBA name",
+			"source": ["Debug.Print VBA.Len(\"abc\"); VBA.UCase(\"x\")"],
+			"output": [" 3 X"]
+		},
+		{
+			"id": "Call by a module-qualified VBA name",
+			"source": ["Debug.Print VBA.Strings.Left(\"abc\", 1); VBA.Math.Abs(-2)"],
+			"output": ["a 2 "]
+		},
+		{
+			"id": "Declare of a Win32 function",
+			"module": [
+				"Private Declare PtrSafe Function GetTickCount Lib \"kernel32\" () As Long",
+				"Sub Main()",
+				"Debug.Print 1",
+				"End Sub"
+			],
+			"output": [" 1 "]
+		},
+		{
+			"id": "conditional compilation",
+			"module": [
+				"#Const DEBUGGING = 1",
+				"Sub Main()",
+				"#If DEBUGGING Then",
+				"Debug.Print \"debug\"",
+				"#Else",
+				"Debug.Print \"release\"",
+				"#End If",
+				"#If VBA7 Then",
+				"Debug.Print \"vba7\"",
+				"#End If",
+				"#If Win64 Then",
+				"Debug.Print \"win64\"",
+				"#End If",
+				"#If Mac Then",
+				"Debug.Print \"mac\"",
+				"#End If",
+				"End Sub"
+			],
+			"output": ["debug", "vba7", "win64"]
+		},
+		{
+			"id": "GoSub and Return",
+			"source": ["GoSub Here", "Debug.Print \"back\"", "Exit Sub", "Here:", "Debug.Print \"here\"", "Return"],
+			"output": ["here", "back"]
+		}
+	]
+}

@@ -10,6 +10,7 @@ import type {
 	SheetSessionOptions
 } from "../../core/sheet/protocol"
 import type { SheetFeature } from "../../core/sheet/registry"
+import type { MacroFacts } from "../../core/macros/types"
 import type { SheetLossyFeature } from "../../core/ods/convert/report"
 import type { XlsxDocument } from "../../core/xlsx/edit/document"
 import { XlsxReadError } from "../../core/xlsx/read/errors"
@@ -30,6 +31,8 @@ import { DEFAULT_OFFICE_PASSWORD, passwordOfficeKey } from "../encryption/webCry
 export interface LegacyWorkbookConversion {
 	readonly xlsx: Uint8Array
 	readonly lossy: readonly SheetLossyFeature[]
+	// What macros the original holds (the .xlsx keeps none).
+	readonly macroFacts?: MacroFacts
 }
 
 // `maxCells`: the session's cell budget, which the conversion is held to as well.
@@ -64,11 +67,19 @@ async function converted(
 	file: Uint8Array,
 	convert: LegacyWorkbookConverter,
 	maxCells: number
-): Promise<{ readonly xlsx: Uint8Array; readonly legacyLosses?: readonly SheetLossyFeature[] } | Failed> {
+): Promise<
+	{ readonly xlsx: Uint8Array; readonly legacyLosses?: readonly SheetLossyFeature[]; readonly legacyMacroFacts?: MacroFacts } | Failed
+> {
 	try {
 		const result = await convert(file, maxCells)
 
-		return result instanceof Uint8Array ? { xlsx: result } : { xlsx: result.xlsx, legacyLosses: result.lossy }
+		return result instanceof Uint8Array
+			? { xlsx: result }
+			: {
+					xlsx: result.xlsx,
+					legacyLosses: result.lossy,
+					...(result.macroFacts !== undefined && { legacyMacroFacts: result.macroFacts })
+				}
 	} catch (error) {
 		const reason = error instanceof XlsxReadError && error.code === "tooLarge" ? "tooLarge" : "malformed"
 
@@ -110,7 +121,12 @@ async function unlockWith(file: Uint8Array, encryption: Encrypted, password: str
 	try {
 		result = await openXlsxSession(
 			bytesSource(xlsx.xlsx),
-			{ ...context.options, encryption: sealing, ...(xlsx.legacyLosses !== undefined && { legacyLosses: xlsx.legacyLosses }) },
+			{
+				...context.options,
+				encryption: sealing,
+				...(xlsx.legacyLosses !== undefined && { legacyLosses: xlsx.legacyLosses }),
+				...(xlsx.legacyMacroFacts !== undefined && { legacyMacroFacts: xlsx.legacyMacroFacts })
+			},
 			context.onEvent,
 			context.features
 		)
@@ -189,7 +205,11 @@ export async function openLegacyWorkbook(source: ByteSource, context: LegacyCont
 
 			if ("kind" in xlsx) return xlsx
 
-			const options = { ...context.options, ...(xlsx.legacyLosses !== undefined && { legacyLosses: xlsx.legacyLosses }) }
+			const options = {
+				...context.options,
+				...(xlsx.legacyLosses !== undefined && { legacyLosses: xlsx.legacyLosses }),
+				...(xlsx.legacyMacroFacts !== undefined && { legacyMacroFacts: xlsx.legacyMacroFacts })
+			}
 
 			return opened(await openXlsxSession(bytesSource(xlsx.xlsx), options, context.onEvent, context.features), context.track)
 		}

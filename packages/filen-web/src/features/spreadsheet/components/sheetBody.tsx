@@ -115,6 +115,8 @@ import { commitForExport, liveConversion } from "@/features/spreadsheet/save/she
 import { resolveTheme, useTheme } from "@/providers/themeProvider"
 import { log } from "@/lib/log"
 import { loadFormulaBarShown, useFormulaBarShown } from "@/features/spreadsheet/components/formulaBarShown"
+import { SaveRefusedError } from "@/features/drive/lib/previewSave.logic"
+import { useSheetMacros } from "@/features/spreadsheet/macros/useSheetMacros"
 
 // The view's shortcuts that act on the whole workbook, taken from anywhere in its layer too.
 const LAYER_SHORTCUTS: ReadonlySet<SheetShortcut> = new Set<SheetShortcut>([
@@ -187,6 +189,14 @@ export interface SheetBodyProps {
 	onAutosave: (() => boolean) | undefined
 	// A password-protected workbook as stored: its PDF asks for the password and is encrypted with it.
 	encryptedFile?: Uint8Array | undefined
+	// The file as opened (the preview cache's buffer: read, never transferred): its macros are read from it.
+	fileBytes?: Uint8Array | undefined
+	// The drive file's uuid a consent to its macros may be remembered under; null or absent for none.
+	macroFileUuid?: string | null | undefined
+	// A save the user asks for ([Keep changes] after a macro); true when one started.
+	onSave?: (() => boolean) | undefined
+	// A save is in flight.
+	saving?: boolean | undefined
 }
 
 // The features whose menu groups are about a chartsheet's chart (the others' are about cells, which it has none of).
@@ -210,7 +220,11 @@ export function SheetBody({
 	layerKey,
 	onSaveAsXlsx,
 	onAutosave,
-	encryptedFile
+	encryptedFile,
+	fileBytes,
+	macroFileUuid,
+	onSave,
+	saving
 }: SheetBodyProps) {
 	const { t } = useTranslation(["preview", "common"])
 	const downloadable = usePreviewDownloadable()
@@ -360,12 +374,31 @@ export function SheetBody({
 		onDirtyChange?.(dirty)
 	}, [dirty, onDirtyChange])
 
+	// The workbook's macros: banner, dialogs, the run overlay and the click triggers (only a workbook that has some).
+	const macros = useSheetMacros({
+		handle,
+		model,
+		kind,
+		fileBytes,
+		fileName: alt,
+		fileUuid: macroFileUuid ?? null,
+		refusalText: refusal => t(refusalKey(refusal, kind)),
+		container: containerRef,
+		requestSave: onSave,
+		saving: saving === true,
+		dirty,
+		neverEditable
+	})
+	const macroRun = macros.run
+
 	useSheetAutosave({
 		version: grid.state.version,
 		dirty: grid.state.dirty,
 		editing: grid.editing !== null,
 		canSave: canEdit && saveRef !== undefined,
-		onAutosave
+		paused: macros.paused,
+		// Read at the moment it fires too: a run that just started pauses it before the view knows.
+		onAutosave: onAutosave === undefined ? undefined : () => (macroRun.paused ? false : onAutosave())
 	})
 
 	const clipboard = useSheetClipboard({
@@ -390,9 +423,23 @@ export function SheetBody({
 		run({ type: "format.apply", sheet, ranges: selection.ranges, patch })
 	}
 
+	// Nothing is saved while a macro runs, and nothing on its own until its changes were kept or undone.
+	function refuseForMacros(auto: boolean): void {
+		if (macroRun.running) {
+			throw new SaveRefusedError("previewSheetMacrosSaveRunning", { silent: auto })
+		}
+
+		if (auto && macroRun.paused) {
+			throw new SaveRefusedError("previewSheetMacrosSaveRunning", { silent: true })
+		}
+	}
+
 	// An open entry is committed first; the session saves after every edit already sent. A protected workbook's
 	// save comes back sealed, and nothing else leaves it.
-	async function save(): Promise<SpreadsheetSnapshot> {
+	async function save(options?: { readonly auto: boolean }): Promise<SpreadsheetSnapshot> {
+		const auto = options?.auto === true
+
+		refuseForMacros(auto)
 		await model.commitEditing(null)
 
 		const result = await handle.session.save()
@@ -401,6 +448,9 @@ export function SheetBody({
 			throw new Error(`spreadsheet: the save failed (${result.reason}): ${result.message}`)
 		}
 
+		// A run that started while the save was written may be in it.
+		refuseForMacros(auto)
+
 		if (handle.info.encrypted !== undefined) {
 			assertSealedUpload(result.bytes)
 		}
@@ -408,6 +458,7 @@ export function SheetBody({
 		return {
 			bytes: result.bytes,
 			commit: () => {
+				macros.saved()
 				handle.session.markSaved(result.version).then(
 					state => {
 						model.apply({ state, patches: [], invalidated: [], layouts: [] })
@@ -549,10 +600,11 @@ export function SheetBody({
 		ods,
 		renderChart: charts.renderChart,
 		onEditObject: charts.onEditObject,
-		bindings
+		bindings,
+		onMacroClick: macros.shapeClick
 	})
 	// Form controls: over the objects, under the other features' cards and popovers.
-	const formControls = useSheetFormControls({ grid, gridRef, handle, canEdit, text, ods })
+	const formControls = useSheetFormControls({ grid, gridRef, handle, canEdit, text, ods, onMacroPress: macros.controlPress })
 	// Features' parts of the view (sheetExtension.ts), in this order: their grid layers, overlays, menu groups,
 	// dialogs and shortcuts (the first to take a pointer press or a shortcut has it). The touch menu is the last
 	// overlay.
@@ -870,6 +922,11 @@ export function SheetBody({
 	// The same keys pressed elsewhere in the view's layer (focus left on the preview overlay itself after a click, as
 	// Safari and macOS Firefox do): the workbook's shortcuts, and F6 into the panes. The cells' own stay theirs.
 	useEditorLayerKeys(containerRef, (event, root) => {
+		// A run's undo step holds only the macro's edits: no shortcut reaches the workbook while it runs.
+		if (macroRun.running) {
+			return
+		}
+
 		if (event.key === "F6" && !event.ctrlKey && !event.metaKey && !event.altKey) {
 			const target = paneAfter(root, root, !event.shiftKey)
 
@@ -1002,6 +1059,7 @@ export function SheetBody({
 					/>
 				</div>
 			) : null}
+			{macros.banner}
 			<SheetFindBar
 				model={model}
 				gridRef={gridRef}
@@ -1090,7 +1148,11 @@ export function SheetBody({
 				</SheetFormulaBar>
 			</div>
 			{/* The chart editor's side panel takes a column at the right; on a narrow screen it covers the grid's lower part. */}
-			<div className="relative flex min-h-0 flex-1">
+			{/* The cells' area: a macro run's overlay covers it, and the rest of the view is made inert for the run. */}
+			<div
+				data-macro-run-host
+				className="relative flex min-h-0 flex-1"
+			>
 				<div className="flex min-h-0 min-w-0 flex-1 flex-col">
 					<SheetGridMenu
 						grid={grid}
@@ -1173,10 +1235,12 @@ export function SheetBody({
 						)}
 					</div>
 				)}
+				{macros.layer}
 			</div>
 			{extensions.map(extension => (
 				<Fragment key={extension.id}>{extension.dialogs}</Fragment>
 			))}
+			{macros.dialogs}
 			{merges.dialog}
 			{moveReplace.dialog}
 			<PasteSpecialDialog

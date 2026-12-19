@@ -28,6 +28,8 @@ function document(): DocxRtfDocument {
 		gate: [],
 		integrity: "verified",
 		take: () => Promise.resolve(new Uint8Array([1, 2, 3])),
+		macros: false,
+		macroPackage: () => Promise.reject(new Error("no macros in this test")),
 		prove: () => Promise.resolve([]),
 		write: () => Promise.reject(new Error("no writes in this test")),
 		convertEdited: () => Promise.reject(new Error("no conversions in this test")),

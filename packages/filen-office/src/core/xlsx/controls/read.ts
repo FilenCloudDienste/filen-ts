@@ -96,8 +96,8 @@ export interface ControlProperties {
 	readonly flat: boolean
 	// The first option button of a group.
 	readonly first: boolean
-	// A macro it runs when pressed.
-	readonly macro: boolean
+	// The macro it runs when pressed, as written (x:FmlaMacro, fmlaMacro); null for none.
+	readonly macro: string | null
 }
 
 export const DEFAULT_PROPERTIES: ControlProperties = {
@@ -115,7 +115,7 @@ export const DEFAULT_PROPERTIES: ControlProperties = {
 	multi: false,
 	flat: false,
 	first: false,
-	macro: false
+	macro: null
 }
 
 // The x:ClientData children each property is read from (and written to).
@@ -303,7 +303,7 @@ export function readVmlControls(document: XmlDocument): VmlControl[] {
 					props.range = text.trim() === "" ? null : text.trim()
 					break
 				case "FmlaMacro":
-					props.macro = text.trim() !== ""
+					props.macro = text.trim() === "" ? null : text.trim()
 					break
 				case "Checked":
 					props.checked = Math.max(0, Math.min(2, Math.trunc(number(text, 1))))
@@ -415,7 +415,9 @@ export function readControlPart(document: XmlDocument): ControlPart | null {
 	if (attribute("noThreeD") !== undefined || attribute("noThreeD2") !== undefined)
 		properties.flat = bool(attribute("noThreeD")) || bool(attribute("noThreeD2"))
 	if (attribute("firstButton") !== undefined) properties.first = bool(attribute("firstButton"))
-	if ((attribute("fmlaMacro") ?? "") !== "") properties.macro = true
+	const macro = attribute("fmlaMacro")?.trim() ?? ""
+
+	if (macro !== "") properties.macro = macro
 
 	return { root, kind: PART_KINDS[attribute("objectType") ?? ""] ?? null, properties }
 }

@@ -490,6 +490,13 @@ function RibbonKeyTips({
 	const active = layer !== null
 
 	const pick = (badge: KeyTipBadge, level: KeyTipLayer["level"]): void => {
+		// The ribbon went inert while the badges showed (a macro run): nothing is picked.
+		if (root?.closest("[inert]") !== null) {
+			setLayer(null)
+
+			return
+		}
+
 		if (level === "tabs" && badge.element.dataset["ribbonTab"] !== undefined) {
 			onTab(badge.element.dataset["ribbonTab"])
 			setLayer({ level: "commands", typed: "", badges: null })

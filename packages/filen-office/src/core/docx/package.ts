@@ -10,6 +10,7 @@ import {
 } from "../opc/index"
 import { CfbError, CfbFile, isCompoundFile } from "../cfb/index"
 import { isEncryptedContainer } from "../encryption/index"
+import { NO_MACRO_FACTS, VBA_MACRO_FACTS, type MacroFacts } from "../macros/types"
 import { XmlError, type XmlDocument } from "../xml/index"
 import { NO_SETTINGS, readSettings, type DocumentProtection, type DocxSettings, type WriteProtection } from "./model/settings"
 
@@ -35,6 +36,11 @@ export interface DocxFacts {
 	// ISO 29500 Strict namespaces (relationship types or settings).
 	readonly strict: boolean
 	readonly macros: boolean
+	// The main part relates a VBA project part (what a macro inspection reads); false for a macro-enabled type
+	// without one.
+	readonly project: boolean
+	// What macros the file holds, for the macro notice: a VBA project, never run on open.
+	readonly macroFacts: MacroFacts
 	readonly template: boolean
 	// Signatures in the package's digital signature origin.
 	readonly signatures: number
@@ -324,12 +330,16 @@ async function openWordprocessing(opc: OpcPackage, slicing: Slicing | undefined)
 		}
 	}
 
-	const macros = variant === "docm" || variant === "dotm" || kinds("vbaProject").length > 0
+	const project = kinds("vbaProject").length > 0
+	const macros = variant === "docm" || variant === "dotm" || project
 	const strict = main.type.startsWith(STRICT_RELATIONSHIP_BASE) || settings.strict
 	const facts: DocxFacts = {
 		variant: macros && variant === "docx" ? "docm" : macros && variant === "dotx" ? "dotm" : variant,
 		strict,
 		macros,
+		project,
+		// A macro-enabled main part counts as holding a project even without a vbaProject relationship.
+		macroFacts: macros ? VBA_MACRO_FACTS : NO_MACRO_FACTS,
 		template: variant === "dotx" || variant === "dotm",
 		signatures: await signatureCount(opc, packageRelationships),
 		documentProtection: settings.documentProtection,

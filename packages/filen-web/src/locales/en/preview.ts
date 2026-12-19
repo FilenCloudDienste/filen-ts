@@ -21,6 +21,7 @@ import { previewOfficeShared } from "@/locales/en/previewOffice/shared"
 import { previewOfficeRibbon } from "@/locales/en/previewOffice/ribbon"
 import { previewCommandBar } from "@/locales/en/previewOffice/commandBar"
 import { previewSheetViewer } from "@/locales/en/previewSheet/viewer"
+import { previewSheetMacros } from "@/locales/en/previewSheet/macros"
 import { previewPptxViewer } from "@/locales/en/previewPptx/viewer"
 import { previewPptxLegacy } from "@/locales/en/previewPptx/legacy"
 import { previewPptxRibbon } from "@/locales/en/previewPptx/ribbon"
@@ -1314,6 +1315,7 @@ export const preview = {
 	...previewOfficeRibbon,
 	...previewCommandBar,
 	...previewSheetViewer,
+	...previewSheetMacros,
 	...previewPptxViewer,
 	...previewPptxLegacy,
 	...previewPptxRibbon,
