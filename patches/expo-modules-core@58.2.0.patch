@@ -1,0 +1,42 @@
+diff --git a/ios/Utilities/Utilities.swift b/ios/Utilities/Utilities.swift
+index a80c006a98e00cb69ddcce2a4c76f8bea811151c..2233a015c054520ca21ebb179e4a174cba35710a 100644
+--- a/ios/Utilities/Utilities.swift
++++ b/ios/Utilities/Utilities.swift
+@@ -137,10 +137,36 @@ public struct Utilities {
+ #endif
+   }
+ 
++#if os(iOS) || os(tvOS)
++  /// The window to present from: foreground-active scenes first, the key window first within a scene.
++  @MainActor
++  static func presentingWindow() -> UIWindow? {
++    let scenes = UIApplication.shared.connectedScenes
++      .compactMap { $0 as? UIWindowScene }
++      .filter { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }
++      .sorted { $0.activationState == .foregroundActive && $1.activationState != .foregroundActive }
++
++    for scene in scenes {
++      let windows = scene.windows.sorted { $0.isKeyWindow && !$1.isKeyWindow }
++
++      if let window = windows.first(where: {
++        !$0.isHidden && $0.alpha > 0 && $0.windowLevel == .normal && $0.rootViewController != nil
++      }) {
++        return window
++      }
++    }
++    return nil
++  }
++#endif
++
+   nonisolated public func currentViewController() -> UIViewController? {
+     return MainActor.assumeIsolated {
+ #if os(iOS) || os(tvOS)
+-      var controller = Utilities.keyWindow()?.rootViewController
++      // The key window can be one that cannot present: an overlay or system window with no root view
++      // controller, a hidden one, or one above the normal level (the keyboard's). Every module that
++      // presents (pickers, share sheets) then failed with "no current view controller" although the
++      // app window was on screen, so the first visible normal-level window with a root is used.
++      var controller = Utilities.presentingWindow()?.rootViewController ?? Utilities.keyWindow()?.rootViewController
+ 
+       while let presentedController = controller?.presentedViewController, !presentedController.isBeingDismissed {
+         controller = presentedController
