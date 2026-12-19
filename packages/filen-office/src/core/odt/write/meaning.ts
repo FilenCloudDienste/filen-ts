@@ -1,5 +1,7 @@
 import { NodeKind, type XmlDocument } from "../../xml/index"
+import { capBefore, isAttachedCap, isLoneCap } from "../dropCap"
 import { effectiveTable, tableProperties } from "./tables"
+import { blipEffects, drawingLook } from "./drawings"
 
 // What a translated block of WordprocessingML means, as a string two blocks share exactly when the reader shows them
 // alike: paragraph and run properties as they take effect (docDefaults, the style chain and direct formatting
@@ -42,6 +44,9 @@ const TOGGLES = new Set([
 	"specVanish"
 ])
 const OFF = new Set(["0", "false", "off"])
+// Run properties nothing on a page shows (proofing, Web layout) and ODF has no form for: neither read nor written.
+const UNSHOWN = new Set(["noProof", "webHidden"])
+const REVISIONS = new Set(["ins", "del", "rPrChange"])
 // Values that say what an absent property says.
 const NEUTRAL = new Set([
 	'<color w:val="auto">',
@@ -87,6 +92,17 @@ export type Props = Map<string, PropertyValue>
 export interface PropertyValue {
 	readonly attributes: Map<string, string>
 	readonly children: string
+}
+
+// A revision's w:date as its ODF dc:date reads back (Part 3 §5.5.2 office:change-info): the zone designator "Z" and
+// fractions of a second dropped, a date alone at its midnight.
+function revisionDate(value: string | undefined): string {
+	const trimmed = (value ?? "")
+		.trim()
+		.replace(/Z$/u, "")
+		.replace(/\.\d+$/u, "")
+
+	return /^\d{4}-\d{2}-\d{2}$/u.test(trimmed) ? `${trimmed}T00:00:00` : trimmed
 }
 
 function attributesOf(document: XmlDocument, node: number): Map<string, string> {
@@ -141,10 +157,25 @@ export function readProps(document: XmlDocument, container: number, into: Props,
 	for (let child = document.firstChildElement(container); child >= 0; child = document.nextSiblingElement(child)) {
 		const local = document.localName(child)
 
-		if (skip?.has(local) === true) continue
+		if (skip?.has(local) === true || UNSHOWN.has(local)) continue
 
 		const attributes = attributesOf(document, child)
 		let children = ""
+
+		// A revision of the run or paragraph mark (w:ins, w:del, w:rPrChange) means its author and date: its id is
+		// the part's own, and a formatting change's former properties are none an ODF one records (Part 3 §5.5.6
+		// text:format-change).
+		if (REVISIONS.has(local)) {
+			into.set(local, {
+				attributes: new Map([
+					["author", attributes.get("author") ?? ""],
+					["date", revisionDate(attributes.get("date"))]
+				]),
+				children: ""
+			})
+
+			continue
+		}
 
 		for (let inner = document.firstChildElement(child); inner >= 0; inner = document.nextSiblingElement(inner)) {
 			children += canonicalElement(document, inner)
@@ -698,7 +729,14 @@ export class Meaning {
 		const compact = this.parts.compact ?? ((text: string) => text)
 
 		if (local === "p") {
-			blocks.push(compact(this.paragraph(document, child)))
+			// A drop cap's paragraph is one block with the paragraph after it.
+			if (isAttachedCap(document, child)) return
+
+			const cap = capBefore(document, child)
+			const meaning = this.paragraph(document, child)
+
+			// One holding no text (its letters deleted) shows nothing.
+			blocks.push(compact(cap < 0 || descendant(document, cap, "t") < 0 ? meaning : `${this.cap(document, cap)}\u2029${meaning}`))
 
 			const section = sectionOf(document, child)
 
@@ -717,11 +755,21 @@ export class Meaning {
 		}
 	}
 
-	// A story's blocks and sections as one list.
+	// A story's blocks and sections as one list. One met in a drop cap's letters (a comment, a note) is not theirs.
 	story(document: XmlDocument, container: number): string[] {
-		const { blocks, sections } = this.body(document, container)
+		const { capRun, loneCap } = this
 
-		return [...blocks, ...sections]
+		this.capRun = false
+		this.loneCap = false
+
+		try {
+			const { blocks, sections } = this.body(document, container)
+
+			return [...blocks, ...sections]
+		} finally {
+			this.capRun = capRun
+			this.loneCap = loneCap
+		}
 	}
 
 	paragraph(document: XmlDocument, paragraph: number): string {
@@ -742,6 +790,17 @@ export class Meaning {
 			}
 
 			readProps(document, child, direct, PARAGRAPH_SKIPPED)
+		}
+
+		// A drop cap paragraph apart from any text shows as a plain paragraph: its frame, line spacing and letters'
+		// size are the drop cap's.
+		const lone = isLoneCap(document, paragraph)
+
+		if (lone) {
+			direct.delete("framePr")
+			direct.delete("spacing")
+			mark.delete("sz")
+			mark.delete("szCs")
 		}
 
 		const base = this.chains.paragraph(styleId)
@@ -783,10 +842,48 @@ export class Meaning {
 		const numbering = numId === undefined || numId === "0" ? "" : `#${this.listOf(numId)}:${ilvl}`
 		const content: string[] = this.pendingStarts.length === 0 ? [] : this.pendingStarts.splice(0).map(name => `@bookmark:${name}`)
 
-		this.content(document, paragraph, "", base.rPr, content)
+		const outer = this.loneCap
+		const fields = this.fields
+
+		this.loneCap = lone
+		this.fields = []
+
+		try {
+			this.content(document, paragraph, "", base.rPr, content)
+
+			// A field going on past the paragraph (a table of contents' first).
+			if (this.fields.length > 0) content.push(`@fieldOpen${this.inCode() ? ":code" : ""}${this.fieldPath()}`)
+		} finally {
+			this.loneCap = outer
+			this.fields = fields
+		}
 
 		// No style is the default paragraph style.
 		return `P${styleId ?? this.chains.defaultParagraphStyle ?? ""}${numbering}|${propsText(pPr)}|M${propsText(markProps)}|${content.join("\u0001")}`
+	}
+
+	// Run meanings are a drop cap's letters'.
+	private capRun = false
+	// Run meanings are a lone drop cap paragraph's letters' (isLoneCap): their own size is the drop cap's.
+	private loneCap = false
+
+	// A drop cap paragraph as it shows: its frame's lines and distance, and its letters but for their size (the drop
+	// cap sizes them). Its other paragraph properties show nothing: a drop cap has its paragraph's.
+	private cap(document: XmlDocument, cap: number): string {
+		const pPr = childNamed(document, cap, "pPr")
+		const style = childNamed(document, pPr, "pStyle")
+		const frame = childNamed(document, pPr, "framePr")
+		const content: string[] = []
+
+		this.capRun = true
+
+		try {
+			this.content(document, cap, "", this.chains.paragraph(style < 0 ? undefined : document.attribute(style, "w:val")).rPr, content)
+		} finally {
+			this.capRun = false
+		}
+
+		return `C${document.attribute(frame, "w:lines") ?? ""}:${document.attribute(frame, "w:hSpace") ?? ""}|${content.join("\u0001")}`
 	}
 
 	// A list as what it numbers, its levels interned (a long document's paragraphs would each hold them again).
@@ -818,6 +915,22 @@ export class Meaning {
 	// Numbered lists met so far: their order is which list a paragraph counts in.
 	private counted = 0
 
+	// Fields (simple, or complex begun in the paragraph being read) around what is read, innermost last: a field's code
+	// shows nothing, its result is read inside it. Simple and complex fields of one code read alike.
+	private fields: { code: boolean; instruction: string }[] = []
+
+	private fieldPath(): string {
+		let path = ""
+
+		for (const field of this.fields) if (!field.code) path += `/field(${field.instruction.trim().replace(/\s+/gu, " ")})`
+
+		return path
+	}
+
+	private inCode(): boolean {
+		return this.fields.some(field => field.code)
+	}
+
 	private content(document: XmlDocument, node: number, wrapper: string, base: Props, out: string[]): void {
 		let last = ""
 
@@ -834,6 +947,10 @@ export class Meaning {
 
 			last = ""
 
+			if (this.inCode()) continue
+
+			const path = `${wrapper}${this.fieldPath()}`
+
 			if (local === "hyperlink") {
 				const id = document.attribute(child, "r:id")
 				const anchor = document.attribute(child, "w:anchor")
@@ -841,9 +958,15 @@ export class Meaning {
 
 				this.content(document, child, `${wrapper}/${key}`, base, out)
 			} else if (local === "fldSimple") {
-				const instruction = (document.attribute(child, "w:instr") ?? "").trim().replace(/\s+/gu, " ")
+				const field = { code: false, instruction: document.attribute(child, "w:instr") ?? "" }
 
-				this.content(document, child, `${wrapper}/field(${instruction})`, base, out)
+				this.fields.push(field)
+
+				try {
+					this.content(document, child, wrapper, base, out)
+				} finally {
+					this.fields.splice(this.fields.lastIndexOf(field), 1)
+				}
 			} else if (
 				local === "ins" ||
 				local === "del" ||
@@ -857,13 +980,13 @@ export class Meaning {
 				const name = document.attribute(child, "w:name") ?? ""
 
 				this.bookmarks.set(document.attribute(child, "w:id") ?? "", name)
-				out.push(`${wrapper}@bookmark:${name}`)
+				out.push(`${path}@bookmark:${name}`)
 			} else if (local === "bookmarkEnd") {
-				out.push(`${wrapper}@bookmarkEnd:${this.bookmarks.get(document.attribute(child, "w:id") ?? "") ?? "?"}`)
+				out.push(`${path}@bookmarkEnd:${this.bookmarks.get(document.attribute(child, "w:id") ?? "") ?? "?"}`)
 			} else if (local === "commentRangeStart" || local === "commentRangeEnd") {
-				out.push(`${wrapper}@${local}:${this.comment(document.attribute(child, "w:id") ?? "")}`)
+				out.push(`${path}@${local}:${this.comment(document.attribute(child, "w:id") ?? "")}`)
 			} else {
-				out.push(`${wrapper}@${canonicalElement(document, child)}`)
+				out.push(`${path}@${canonicalElement(document, child)}`)
 			}
 		}
 	}
@@ -882,14 +1005,56 @@ export class Meaning {
 			readProps(document, child, direct)
 		}
 
-		const effective = merge(merge(base, this.chains.character(styleId)), direct)
-		const key = `${wrapper}[${styleId ?? ""}|${propsText(effective)}]`
+		if (this.loneCap) {
+			direct.delete("sz")
+			direct.delete("szCs")
+		}
+
+		let effective = merge(merge(base, this.chains.character(styleId)), direct)
+
+		// A drop cap's letters are sized by it.
+		if (this.capRun && (effective.has("sz") || effective.has("szCs"))) {
+			effective = new Map(effective)
+			effective.delete("sz")
+			effective.delete("szCs")
+		}
+
+		const props = `[${styleId ?? ""}|${propsText(effective)}]`
+		let path = `${wrapper}${this.fieldPath()}`
+		let key = `${path}${props}`
 		let current = last
 
 		for (let child = document.firstChildElement(run); child >= 0; child = document.nextSiblingElement(child)) {
 			const local = document.localName(child)
 
 			if (local === "rPr" || SKIPPED.has(local)) continue
+
+			if (local === "fldChar") {
+				const type = document.attribute(child, "w:fldCharType")
+				const field = this.fields[this.fields.length - 1]
+
+				// An end without its begin in the paragraph closes a field begun in an earlier one (a table of contents).
+				if (type === "begin") this.fields.push({ code: true, instruction: "" })
+				else if (field !== undefined && type === "separate") field.code = false
+				else if (field !== undefined && type === "end") this.fields.pop()
+				else if (type === "end") out.push(`${path}@fieldEnd`)
+
+				path = `${wrapper}${this.fieldPath()}`
+				key = `${path}${props}`
+				current = ""
+
+				continue
+			}
+
+			if (local === "instrText" || local === "delInstrText") {
+				const field = this.fields[this.fields.length - 1]
+
+				if (field?.code === true) field.instruction += document.textContent(child)
+
+				continue
+			}
+
+			if (this.inCode()) continue
 
 			let text: string | undefined
 
@@ -963,7 +1128,9 @@ export class Meaning {
 
 	// A drawing as its markup without the ids that only number drawings, relationships as their targets.
 	private drawing(document: XmlDocument, node: number): string {
-		const picture = inlinePicture(document, node, this.parts.target)
+		const picture =
+			inlinePicture(document, node, this.parts.target) ??
+			drawingLook(document, node, this.parts.target, content => this.story(document, content).join("\u0002"))
 
 		if (picture !== undefined) return picture
 
@@ -1181,6 +1348,7 @@ function inlinePicture(document: XmlDocument, drawing: number, target: (id: stri
 		document.attribute(extent, "cx"),
 		document.attribute(extent, "cy"),
 		blip < 0 ? null : target(document.attribute(blip, "r:embed") ?? ""),
+		blipEffects(document, blip),
 		cropped === "<srcRect>" ? "" : cropped,
 		docPr < 0 ? "" : (document.attribute(docPr, "descr") ?? ""),
 		shape

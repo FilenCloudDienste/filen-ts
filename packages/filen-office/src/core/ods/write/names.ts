@@ -22,7 +22,9 @@ function key(name: XlsxDefinedName): string {
 	return `${name.sheet ?? ""}\u0000${name.name.toUpperCase()}`
 }
 
-const AREA = /^(?:'((?:[^']|'')+)'|([A-Za-z_][A-Za-z0-9_.]*))!(\$?[A-Z]{1,3}\$?\d+)(?::(\$?[A-Z]{1,3}\$?\d+))?$/
+// A sheet name holds no ":", so a quoted prefix holding one is a 3-D span ('Jan:Dec'!B2), which no
+// table:cell-range-address can say: it is written as a named-expression.
+const AREA = /^(?:'((?:[^':]|'')+)'|([A-Za-z_][A-Za-z0-9_.]*))!(\$?[A-Z]{1,3}\$?\d+)(?::(\$?[A-Z]{1,3}\$?\d+))?$/
 
 // The element a name is written as; `base`: the sheet its relative references are relative to (its first cell).
 export function nameElement(name: XlsxDefinedName, base: string): string {

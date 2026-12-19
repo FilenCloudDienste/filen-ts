@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest"
-import { formatPageRanges, normalizePageRanges, pageRangesCount, pageRangesPages, parsePageRanges } from "../core/pdfedit/pageRanges"
+import {
+	formatPageRanges,
+	normalizePageRanges,
+	pageRangeIndices,
+	pageRangesCount,
+	pageRangesPages,
+	parsePageRanges
+} from "../core/pdfedit/pageRanges"
 
 function ranges(text: string, count: number) {
 	const result = parsePageRanges(text, count)
@@ -88,5 +95,35 @@ describe("page ranges", () => {
 		expect(pageRangesCount(parsed.ranges)).toBe(7)
 		expect([...pageRangesPages(parsed.ranges)]).toEqual([1, 2, 3, 7, 10, 11, 12])
 		expect(formatPageRanges(parsed.ranges)).toBe("1-3, 7, 10-12")
+	})
+})
+
+describe("page range indices", () => {
+	it("are 0-based, ascending and distinct, whatever order and overlap the ranges come in", () => {
+		expect(
+			pageRangeIndices(
+				[
+					{ first: 5, last: 6 },
+					{ first: 1, last: 2 },
+					{ first: 2, last: 3 }
+				],
+				10
+			)
+		).toEqual([0, 1, 2, 4, 5])
+	})
+
+	it("leave out pages past the last, and ranges that are not whole page numbers", () => {
+		expect(
+			pageRangeIndices(
+				[
+					{ first: 3, last: Number.MAX_SAFE_INTEGER },
+					{ first: 0, last: 1 },
+					{ first: 1.5, last: 2 },
+					{ first: 2, last: 1 }
+				],
+				4
+			)
+		).toEqual([2, 3])
+		expect(pageRangeIndices([{ first: 9, last: 12 }], 4)).toEqual([])
 	})
 })

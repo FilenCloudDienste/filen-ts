@@ -69,6 +69,15 @@ export interface RootDeclarations {
 	readonly prefixes: ReadonlyMap<string, string>
 }
 
+// A child of a story part's root that is no story (w:background of the main document) written anew: it replaces
+// source child `node`, or goes in front of it with `before`; markup "" takes it out.
+export interface RootChild {
+	readonly part: StoryPart
+	readonly node: number
+	readonly before?: boolean
+	readonly markup: string
+}
+
 // A feature's share of a save beyond story content: the parts it keeps (comments, notes, media, settings,
 // custom XML, core properties) and where its new stories go.
 export interface PartContributor {
@@ -83,6 +92,9 @@ export interface PartContributor {
 	// Source story containers (items of their part) the save takes out of their part: a deleted comment. Each
 	// must be a child of its part's root.
 	removed?(parts: SaveParts, written: Omit<WrittenStories, "stories">): ReadonlyMap<StoryPart, readonly number[]>
+	// Children of story parts' roots that are no stories, written anew (RootChild). Each must be a child of its
+	// part's root.
+	rootChildren?(parts: SaveParts, written: Omit<WrittenStories, "stories">): readonly RootChild[]
 	// `part`'s root start tag rewritten with namespaces its stories now need (a paragraph id in a part that does
 	// not declare w14), with the prefix of each; undefined when none. Asked before the part's stories are
 	// written (`stories` is empty then).

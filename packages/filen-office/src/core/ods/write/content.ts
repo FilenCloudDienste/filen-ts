@@ -64,7 +64,8 @@ const NAMES = [
 	"office:font-face-decls",
 	"table:named-expressions",
 	"table:label-ranges",
-	"calcext:conditional-formats"
+	"calcext:conditional-formats",
+	"table:calculation-settings"
 ] as const
 
 const N = Object.fromEntries(NAMES.map((name, index) => [name, index + 1])) as Record<(typeof NAMES)[number], number>
@@ -81,6 +82,13 @@ const AFTER_TABLES: ReadonlySet<number> = new Set([
 	N["table:data-pilot-tables"],
 	N["table:consolidation"],
 	N["table:dde-links"]
+])
+// office:spreadsheet's children that follow table:calculation-settings (ODF 1.3 Part 3 §9.1.1), those the writer looks at.
+const AFTER_CALCULATION: ReadonlySet<number> = new Set([
+	N["table:content-validations"],
+	N["table:label-ranges"],
+	N["table:table"],
+	...AFTER_TABLES
 ])
 const ROW_WRAPPERS: ReadonlySet<number> = new Set([N["table:table-rows"], N["table:table-row-group"], N["table:table-header-rows"]])
 
@@ -239,6 +247,10 @@ export class ContentWriter implements StreamHandler {
 	private patchWith: string | null = null
 	// Sheets whose formats written anew went out.
 	private readonly conditionsDone = new Set<number>()
+	// Precision as shown as the workbook has it now, and whether table:calculation-settings carries it already (the
+	// source's does where it did not change).
+	private readonly precisionAsShown: boolean
+	private calculationDone: boolean
 
 	constructor(plan: ContentPlan) {
 		this.plan = plan
@@ -279,6 +291,8 @@ export class ContentWriter implements StreamHandler {
 			}
 		}
 
+		this.precisionAsShown = !plan.document.workbook.calc.fullPrecision
+		this.calculationDone = this.precisionAsShown === plan.source.precisionAsShown
 		this.filtersDone =
 			this.databaseRanges.size === 0 &&
 			(plan.filters === undefined || (plan.filters.replaced.size === 0 && plan.filters.added.length === 0))
@@ -704,6 +718,24 @@ export class ContentWriter implements StreamHandler {
 		if (piece.length > 0) this.out.push(piece)
 	}
 
+	// A table:calculation-settings of the writer's own where the source has none: precision as shown set.
+	private ownCalculation(): void {
+		this.calculationDone = true
+
+		if (!this.precisionAsShown) return
+
+		const table = this.ownPrefix(OdfNs.table, "table")
+
+		this.ownStructure(`<${table}:calculation-settings ${table}:precision-as-shown="true"/>`)
+	}
+
+	// The prefix the source declares a namespace under (its first), else `fallback`.
+	private ownPrefix(uri: string, fallback: string): string {
+		for (const [prefix, known] of this.plan.source.prefixes) if (known === uri && prefix !== "") return prefix
+
+		return fallback
+	}
+
 	// Markup of the writer's own beyond rows and styles (a table's tag, columns, names, ranges, validations, shapes):
 	// the save is proved by reading it all back.
 	private ownStructure(piece: string): void {
@@ -959,6 +991,30 @@ export class ContentWriter implements StreamHandler {
 			if (automatic !== "") this.own(`<office:automatic-styles>${automatic}</office:automatic-styles>`)
 		}
 
+		// Precision as shown changed: the source's table:calculation-settings takes it (§9.4.1), or a new one goes before
+		// the first element that follows it.
+		if (!this.calculationDone && this.parent() === N["office:spreadsheet"]) {
+			if (name === N["table:calculation-settings"]) {
+				this.flush(start)
+				this.calculationDone = true
+				this.ownStructure(
+					replaceAttribute(
+						decodeUtf8(this.stream.bytes(start, end)),
+						`${this.ownPrefix(OdfNs.table, "table")}:precision-as-shown`,
+						this.precisionAsShown ? "true" : undefined
+					)
+				)
+				this.copyFrom = end
+
+				return
+			}
+
+			if (AFTER_CALCULATION.has(name)) {
+				this.flush(start)
+				this.ownCalculation()
+			}
+		}
+
 		// A spreadsheet of no table: the new ones (their validations before them) go before the first element that
 		// follows the tables (ODF 1.3 Part 3 §9.1.1).
 		if (
@@ -1154,6 +1210,8 @@ export class ContentWriter implements StreamHandler {
 
 		if (name === N["office:spreadsheet"]) {
 			this.flush(start)
+
+			if (!this.calculationDone) this.ownCalculation()
 
 			if (!this.tablesDone) {
 				this.tablesDone = true

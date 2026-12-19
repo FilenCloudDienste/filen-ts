@@ -21,6 +21,7 @@ import { ActivityDetailsDialog } from "@/lib/activity/activityDetailsDialog"
 import { DriveJobCancelDialog } from "@/features/transfers/components/driveJobCancelDialog"
 import { ExtractPasswordDialog } from "@/features/transfers/components/extractPasswordDialog"
 import { DownloadAsPasswordDialog } from "@/features/drive/components/downloadAsPasswordDialog"
+import { PdfProtectionDialog } from "@/features/office/components/pdfProtectionDialog"
 import { DotFilenGuardDialog } from "@/features/drive/components/dotFilenConfirmDialog"
 import { NameConflictDialog } from "@/features/drive/components/nameConflictDialog"
 import { JobReportDialog } from "@/features/transfers/components/jobReportDialog"
@@ -189,6 +190,8 @@ function RootLayout() {
 						<ExtractPasswordDialog />
 						{/* Asked by a protected file's Download as, started from an item menu that has closed since. */}
 						<DownloadAsPasswordDialog />
+						{/* Asked by an editor's PDF export while Encrypt with password is on, from a menu that has closed since. */}
+						<PdfProtectionDialog />
 						{/* Asked by a move of the root `.filen`, from a drop or a pasted cut that has no dialog of its own. */}
 						<DotFilenGuardDialog />
 						{/* Asked by an upload or a move whose names clash, from a drop or a paste that has no dialog of its own. */}

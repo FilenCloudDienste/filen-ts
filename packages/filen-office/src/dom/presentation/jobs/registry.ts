@@ -2,7 +2,7 @@ import type { ByteSink } from "../../../core/opc/index"
 import type { Refused, SlideRef } from "../../../core/presentation/model"
 import type { CallSignal } from "../engine"
 import type { ConversionReport, PortLike, PresentationSessionApi } from "../protocol"
-import type { PdfSecurityKey } from "../../../core/pdfwrite/crypto"
+import type { PdfProtection, PdfSecurityKey } from "../../../core/pdfwrite/crypto"
 import type { JobDeckInfo, NotesPageExport, SlideExport } from "../../../core/presentation/pages"
 import type { DocxFontFace } from "../../docx/protocol"
 import type { DocxPdfExportReport } from "../../docx/pdfClient"
@@ -25,6 +25,10 @@ export interface PdfJobRequest {
 	readonly includeHidden: boolean
 	// Encrypt with the source's password (asked of the session, never sent here).
 	readonly protect: boolean
+	// Encrypt with these passwords and permissions instead (the session makes the key).
+	readonly protection?: PdfProtection
+	// An archival PDF/A file (ARCHIVAL_PDFA); not with `protect` or `protection`, as a PDF/A file cannot be encrypted.
+	readonly pdfa?: boolean
 	readonly title?: string
 	readonly lang?: string
 	readonly deterministic?: boolean
@@ -56,7 +60,8 @@ export interface JobSessionExports {
 	notesPage?(slide: SlideRef): Promise<NotesPageExport>
 	image?(part: string): ReturnType<PresentationSessionApi["image"]>
 	faces?(): Promise<readonly DocxFontFace[]>
-	pdfSecurity?(): Promise<PdfSecurityKey | undefined>
+	// The key of `protection`, else of the deck's own password (undefined without one).
+	pdfSecurity?(protection?: PdfProtection): Promise<PdfSecurityKey | undefined>
 }
 
 // The session as a job reads it.

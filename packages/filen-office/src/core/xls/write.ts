@@ -5,7 +5,7 @@ import { newVml } from "../xlsx/comments/vml"
 import { cellRef } from "../xlsx/write/text"
 import type { BiffRichString } from "./biff"
 import { biffError } from "./formula"
-import { CellKind, rangeText, type XlsSheet } from "./sheet"
+import { CellKind, rangeText, XLS_PROTECTION_LOCKS, type XlsProtection, type XlsProtectionLock, type XlsSheet } from "./sheet"
 import { colorMarkup, fontProperties, stylesXml, type ColorMarkup } from "./styles"
 import type { XlsGlobals } from "./workbook"
 
@@ -37,6 +37,8 @@ export interface XlsWorkbookRead {
 	readonly globals: XlsGlobals
 	readonly sheets: readonly XlsSheet[]
 	readonly extraStrings: readonly (string | BiffRichString)[]
+	// The source's theme part (DrawingML), which theme colors and fonts refer to.
+	readonly theme?: Uint8Array
 }
 
 function sharedStringsXml(workbook: XlsWorkbookRead, color: ColorMarkup): Uint8Array[] {
@@ -61,7 +63,7 @@ function sharedStringsXml(workbook: XlsWorkbookRead, color: ColorMarkup): Uint8A
 
 			if (to > from) {
 				const piece = string.text.slice(from, to)
-				const props = font < 0 ? undefined : globals.fonts[font >= 4 ? font - 1 : font]
+				const props = font < 0 ? undefined : globals.fonts[globals.fontIndex(font)]
 
 				out += `<r>${props === undefined ? "" : `<rPr>${fontProperties(props, color, "rFont")}</rPr>`}${textElement(piece)}</r>`
 			}
@@ -214,6 +216,21 @@ function sheetDataChunks(workbook: XlsWorkbookRead, sheet: XlsSheet): Uint8Array
 	return chunks
 }
 
+// The locks that differ from their defaults, as sheetProtection attributes.
+function protectionLocksMarkup(protection: XlsProtection): string {
+	const locks = protection.locks
+
+	if (locks === undefined) return ""
+
+	let markup = ""
+
+	for (const name of Object.keys(XLS_PROTECTION_LOCKS) as XlsProtectionLock[]) {
+		if (locks[name] !== XLS_PROTECTION_LOCKS[name]) markup += ` ${name}="${locks[name] ? "1" : "0"}"`
+	}
+
+	return markup
+}
+
 function viewMarkup(sheet: XlsSheet): string {
 	const view = sheet.view
 	let attributes = ""
@@ -282,7 +299,7 @@ interface SheetPart {
 	readonly vml: Uint8Array | null
 }
 
-function sheetPart(workbook: XlsWorkbookRead, sheet: XlsSheet, index: number, block: number): SheetPart {
+function sheetPart(workbook: XlsWorkbookRead, sheet: XlsSheet, index: number, block: number, color: ColorMarkup): SheetPart {
 	const rels: string[] = []
 	const relationship = (type: string, target: string, external: boolean): string => {
 		const id = `rId${String(rels.length + 1)}`
@@ -294,9 +311,11 @@ function sheetPart(workbook: XlsWorkbookRead, sheet: XlsSheet, index: number, bl
 		return id
 	}
 	const outline = !sheet.summaryBelow || !sheet.summaryRight
+	const tabColor = sheet.tabColor === undefined ? "" : color(sheet.tabColor, false).replace("<color", "<tabColor")
 	const sheetPr =
-		outline || sheet.fitToPage
+		outline || sheet.fitToPage || tabColor !== ""
 			? "<sheetPr>" +
+				tabColor +
 				(outline
 					? `<outlinePr${sheet.summaryBelow ? "" : ' summaryBelow="0"'}${sheet.summaryRight ? "" : ' summaryRight="0"'}/>`
 					: "") +
@@ -304,10 +323,19 @@ function sheetPart(workbook: XlsWorkbookRead, sheet: XlsSheet, index: number, bl
 				"</sheetPr>"
 			: ""
 	const heightTwips = sheet.defaultRowHeight
+	// Spreadsheet apps draw the outline bar to these depths (ECMA-376 §18.3.1.81).
+	let rowDepth = 0
+	let colDepth = 0
+
+	for (const props of sheet.rows.values()) rowDepth = Math.max(rowDepth, props.level)
+
+	for (const col of sheet.cols) colDepth = Math.max(colDepth, col.level)
+
 	const format =
 		`<sheetFormatPr${sheet.baseColWidth === undefined ? "" : ` baseColWidth="${String(sheet.baseColWidth)}"`}` +
 		`${sheet.defaultColWidth === undefined ? "" : ` defaultColWidth="${String(sheet.defaultColWidth)}"`}` +
-		` defaultRowHeight="${String(heightTwips === undefined ? DEFAULT_ROW_HEIGHT : heightTwips / 20)}"/>`
+		` defaultRowHeight="${String(heightTwips === undefined ? DEFAULT_ROW_HEIGHT : heightTwips / 20)}"` +
+		`${rowDepth > 0 ? ` outlineLevelRow="${String(rowDepth)}"` : ""}${colDepth > 0 ? ` outlineLevelCol="${String(colDepth)}"` : ""}/>`
 	const head = `${DECLARATION}<worksheet xmlns="${MAIN}" xmlns:r="${REL}">${sheetPr}${viewMarkup(sheet)}${format}${colsMarkup(sheet)}`
 	let tail = ""
 	const protection = sheet.protection
@@ -315,7 +343,7 @@ function sheetPart(workbook: XlsWorkbookRead, sheet: XlsSheet, index: number, bl
 	if (protection !== null)
 		tail +=
 			`<sheetProtection${protection.password === 0 ? "" : ` password="${protection.password.toString(16).toUpperCase().padStart(4, "0")}"`}` +
-			` sheet="1"${protection.objects ? ' objects="1"' : ""}${protection.scenarios ? ' scenarios="1"' : ""}/>`
+			` sheet="1"${protection.objects ? ' objects="1"' : ""}${protection.scenarios ? ' scenarios="1"' : ""}${protectionLocksMarkup(protection)}/>`
 
 	const filter = sheet.autoFilter ? autoFilterRef(workbook.globals, index) : undefined
 
@@ -380,7 +408,8 @@ function sheetPart(workbook: XlsWorkbookRead, sheet: XlsSheet, index: number, bl
 
 	let comments: Uint8Array | null = null
 	let vml: Uint8Array | null = null
-	const notes = sheet.notes.filter(note => note.row <= 0xffff && note.col <= 0xff)
+	const { lastRow, lastCol } = workbook.globals.dialect
+	const notes = sheet.notes.filter(note => note.row <= lastRow && note.col <= lastCol)
 
 	if (notes.length > 0) {
 		const authors = [...new Set(notes.map(note => note.author))]
@@ -499,7 +528,7 @@ export async function writeXlsxPackage(workbook: XlsWorkbookRead): Promise<Uint8
 	const parts: { readonly name: string; readonly part: SheetPart }[] = []
 
 	sheets.forEach((sheet, k) => {
-		const part = sheetPart(workbook, sheet, k, block)
+		const part = sheetPart(workbook, sheet, k, block, color)
 
 		block += Math.ceil((sheet.notes.length + 1) / 1024)
 		overrides += `<Override PartName="/xl/worksheets/sheet${String(k + 1)}.xml" ContentType="${SHEET_TYPE}"/>`
@@ -515,6 +544,11 @@ export async function writeXlsxPackage(workbook: XlsWorkbookRead): Promise<Uint8
 	workbookRels +=
 		`<Relationship Id="rId${String(count + 1)}" Type="${REL}/styles" Target="styles.xml"/>` +
 		`<Relationship Id="rId${String(count + 2)}" Type="${REL}/sharedStrings" Target="sharedStrings.xml"/>`
+
+	if (workbook.theme !== undefined) {
+		workbookRels += `<Relationship Id="rId${String(count + 3)}" Type="${REL}/theme" Target="theme/theme1.xml"/>`
+		overrides += '<Override PartName="/xl/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>'
+	}
 
 	data(
 		"[Content_Types].xml",
@@ -536,6 +570,8 @@ export async function writeXlsxPackage(workbook: XlsWorkbookRead): Promise<Uint8
 	data("xl/_rels/workbook.xml.rels", encodeUtf8(`${DECLARATION}<Relationships xmlns="${PACKAGE_RELS}">${workbookRels}</Relationships>`))
 	data("xl/styles.xml", encodeUtf8(styles.xml))
 	data("xl/sharedStrings.xml", sharedStringsXml(workbook, color))
+
+	if (workbook.theme !== undefined) data("xl/theme/theme1.xml", workbook.theme)
 
 	parts.forEach(({ name, part }, k) => {
 		data(name, part.chunks)

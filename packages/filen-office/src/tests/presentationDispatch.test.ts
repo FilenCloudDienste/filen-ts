@@ -75,12 +75,16 @@ const BUILT_METHODS: ReadonlySet<PresentationMethod> = new Set([
 	"redo",
 	"save",
 	"commitSaved",
+	"setPassword",
 	"find",
 	"text",
+	"outlineText",
 	"smartArtInfo",
+	"smartArtShapes",
 	"registerMedia",
 	"chartData",
 	"pictureFormat",
+	"shapeGeometry",
 	"freshParts",
 	"jobsPort",
 	"review",
@@ -89,7 +93,9 @@ const BUILT_METHODS: ReadonlySet<PresentationMethod> = new Set([
 	"clip",
 	"clipParts",
 	"clipSlides",
-	"outline"
+	"outline",
+	"embeddedObjects",
+	"embeddedFile"
 ])
 
 const parts: PartsApi = {
@@ -201,7 +207,12 @@ describe("presentation dispatch seams", () => {
 	})
 
 	it("routes every protocol method to a capability and refuses every method of a session without a deck as notImplemented", async () => {
-		const owned = [...Object.values(CAPABILITIES).flatMap(capability => Object.keys(capability)), "smartArtPreview", "smartArtInfo"]
+		const owned = [
+			...Object.values(CAPABILITIES).flatMap(capability => Object.keys(capability)),
+			"smartArtPreview",
+			"smartArtInfo",
+			"smartArtShapes"
+		]
 
 		expect(owned.sort()).toEqual([...PRESENTATION_METHODS].sort())
 		expect(new Set(owned).size).toBe(owned.length)

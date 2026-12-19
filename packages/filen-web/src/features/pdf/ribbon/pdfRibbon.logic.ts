@@ -44,6 +44,7 @@ const GROUP_LABELS: ReadonlyMap<string, PreviewKey> = new Map([
 	["comment", "previewPdfRibbonGroupComment"],
 	["pagesInsert", "previewPdfPagesInsert"],
 	["pagesPage", "previewPdfPagesToolbarLabel"],
+	["pagesMarks", "previewPdfMarksGroup"],
 	["redact", "previewPdfRedactMode"]
 ])
 

@@ -1,4 +1,4 @@
-import { refused, type Deck, type Refused, type SlideRef } from "../../presentation/model"
+import type { CustomShow, Deck, Refused, SlideRef } from "../../presentation/model"
 import { XmlEditor, escapeAttribute, type XmlDocument } from "../../xml/index"
 import { newSettingsAttributes, type SettingsAttribute } from "./emit/presentation"
 
@@ -180,9 +180,10 @@ export function renameIds(
 	return editor
 }
 
-// presentation:settings rewritten for the deck: each custom show's page list by the pages' names now, the start page
-// dropped when its page is gone, and with `show` (an edited Set Up Slide Show) its attributes saying it, written in
-// the presentation namespace's `prefix`. `settings` is the element parsed on its own (with its scope's declarations).
+// presentation:settings rewritten for the deck: each custom show's page list by the pages' names now (a show the deck
+// no longer has taken out, a new or renamed one added after the rest), the start page dropped when its page is gone,
+// and with `show` (an edited Set Up Slide Show) its attributes saying it, written in the presentation namespace's
+// `prefix`. `settings` is the element parsed on its own (with its scope's declarations).
 export function settingsMarkup(
 	document: XmlDocument,
 	node: number,
@@ -233,10 +234,13 @@ export function settingsMarkup(
 			else if (name === "presentation:pages") pagesAttribute = attribute
 		}
 
-		const show = showName === undefined ? undefined : shows.get(showName)
+		const show = showName === undefined || written.has(showName) ? undefined : shows.get(showName)
 
 		if (show === undefined) {
-			// A show the deck no longer has (none is deleted by any op today): kept as written.
+			// A show the deck no longer has (removed or renamed), or a second one by the same name (read as one).
+			editor.remove(child)
+			changed = true
+
 			continue
 		}
 
@@ -255,10 +259,15 @@ export function settingsMarkup(
 		changed = true
 	}
 
-	for (const show of deck.customShows) {
-		if (written.has(show.name)) continue
+	const added = deck.customShows.filter(show => !written.has(show.name))
 
-		return refused("unsupported", `a custom show the file does not have (${show.name})`)
+	if (added.length > 0) {
+		const qualified = document.name(node)
+		const colon = qualified.indexOf(":")
+		const prefix = colon < 0 ? (show?.prefix ?? "presentation") : qualified.slice(0, colon)
+
+		editor.append(node, customShowsMarkup(added, names, prefix))
+		changed = true
 	}
 
 	if (!changed) return document.raw(node)
@@ -280,7 +289,12 @@ export function newSettingsMarkup(
 
 	if (deck.customShows.length === 0 && attributes === "") return ""
 
-	const shows = deck.customShows
+	return `<${prefix}:settings${attributes}>${customShowsMarkup(deck.customShows, names, prefix)}</${prefix}:settings>`
+}
+
+// presentation:show elements (§9.6.2) for `shows`, their pages by name.
+function customShowsMarkup(shows: readonly CustomShow[], names: ReadonlyMap<SlideRef, string>, prefix: string): string {
+	return shows
 		.map(
 			show =>
 				`<${prefix}:show ${prefix}:name="${escapeAttribute(show.name)}" ${prefix}:pages="${escapeAttribute(
@@ -291,6 +305,4 @@ export function newSettingsMarkup(
 				)}"/>`
 		)
 		.join("")
-
-	return `<${prefix}:settings${attributes}>${shows}</${prefix}:settings>`
 }

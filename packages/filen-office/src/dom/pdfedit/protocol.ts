@@ -1,5 +1,5 @@
 import type * as Mupdf from "mupdf"
-import type { PdfAnnotationInfo, PdfAttachmentInfo, PdfCommentThread } from "../../core/pdfedit/annotations"
+import type { PdfAnnotationInfo, PdfAttachmentInfo, PdfCommentThread, PdfLinkInfo } from "../../core/pdfedit/annotations"
 import type { PdfMemoryProfile } from "../../core/pdfedit/budget"
 import type { RedactionFinding, RedactionManifest, RedactionMark, RedactionQuery, RedactionVerdict } from "../../core/pdfedit/redactVerify"
 import type { PdfSavePlan, PdfSaveRefusal } from "../../core/pdfedit/savePlan"
@@ -9,11 +9,13 @@ import type { PdfDigestName, PdfSignatureReport } from "../../core/pdfsign/types
 import type { PdfSignatureFieldHint } from "../pdf/signatureFields"
 import type { MupdfFormat } from "./formats"
 import type { PdfExtractArgs, PdfExtractBegun } from "./pages/extractRequest"
+import type { PdfPageImage, PdfPageImageArgs } from "./pageImageRequest"
 import type { PdfSourceAttach } from "./pages/sources"
 import type { SyncRangePort } from "./syncRange"
 import type { PdfPageText } from "./text"
 import type { OcrRenderedPage } from "./ocr/pipeline"
 import type { TextEditSource, TextEditStyle } from "./textEdit/prepare"
+import type { PdfPageMarks } from "../../core/pdfedit/pageMarks"
 import type { TextEditChar, TextEditHit } from "./textEdit/target"
 
 // What a page and a PDF engine worker (MuPDF) say to each other. Requests carry an id and get exactly one answer;
@@ -186,6 +188,8 @@ export interface PdfEngineOps {
 	state: { readonly args: Record<string, never>; readonly value: PdfEditState }
 	// The widgets of these 0-based pages.
 	widgets: { readonly args: { readonly pages: readonly number[] }; readonly value: readonly PdfPageWidgets[] }
+	// The document's outline as it now is, shaped as pdf.js's getOutline (pages/outline.ts readOutline).
+	editOutline: { readonly args: Record<string, never>; readonly value: readonly PdfEditOutlineNode[] }
 	// One command (commands/index.ts) as one journal operation.
 	dispatch: {
 		readonly args: { readonly command: string; readonly args: unknown; readonly op?: PdfCommandOp }
@@ -222,6 +226,8 @@ export interface PdfEngineOps {
 	detachSource: { readonly args: { readonly source: number }; readonly value: null }
 	// A new file of pages of the document (extract, split), held like a save's output (pages/extractRequest.ts).
 	extractBegin: { readonly args: PdfExtractArgs; readonly value: PdfExtractBegun }
+	// A page as it now stands drawn as a PNG or JPEG file (pageImageRequest.ts).
+	pageImage: { readonly args: PdfPageImageArgs; readonly value: PdfPageImage }
 	// --- Any role ---
 	// A page's text lines and links (the text layer, find, links after the swap).
 	text: { readonly args: { readonly page: number; readonly generation?: number }; readonly value: PdfPageText }
@@ -271,6 +277,8 @@ export interface PdfEngineOps {
 	// --- Annotations (any role; annotationRequests.ts) ---
 	// The annotations drawn on these 0-based pages (MuPDF page space: points, top-left origin, y down).
 	annotations: { readonly args: { readonly pages: readonly number[] }; readonly value: readonly PdfPageAnnotations[] }
+	// The link annotations of these 0-based pages, for the link tool (MuPDF page space).
+	links: { readonly args: { readonly pages: readonly number[] }; readonly value: readonly PdfPageLinks[] }
 	// The comment threads of these pages (every page when omitted).
 	comments: { readonly args: { readonly pages?: readonly number[] }; readonly value: readonly PdfCommentThread[] }
 	// The document's attachments: its embedded files and its file attachment annotations.
@@ -328,6 +336,13 @@ export interface PdfEngineOps {
 		readonly args: { readonly source: TextEditSource; readonly text: string; readonly style: TextEditStyle }
 		readonly value: Uint8Array | null
 	}
+	// Page marks laid out into an overlay PDF with a page per page of `pages` (distinct, 0-based), each the size of its
+	// page as it shows, before the command that grafts it (pageMarks.add). Served by a worker that registers
+	// marksPrepareRequest with its font files.
+	marksPrepare: {
+		readonly args: { readonly pages: readonly number[]; readonly spec: PdfPageMarks }
+		readonly value: Uint8Array
+	}
 	// The pages text recognition would read (isOcrCandidate): scanned, with (near) no text. Pages `from` (0 by default,
 	// at most the page count) on, `count` of them (every page by default), so a large document is scanned in runs that
 	// let renders and cancels in between; `pageCount` is the document's.
@@ -367,6 +382,11 @@ export interface PdfRequiredFields {
 export interface PdfPageAnnotations {
 	readonly page: number
 	readonly annotations: readonly PdfAnnotationInfo[]
+}
+
+export interface PdfPageLinks {
+	readonly page: number
+	readonly links: readonly PdfLinkInfo[]
 }
 
 // A port the signing save asks for the CMS on: it posts { digest } and is answered { cms } or { error }.
@@ -454,6 +474,14 @@ export type PdfSaveCheck = { readonly ok: true } | { readonly ok: false; readonl
 export type PdfAfterSave = "continue" | "adopt"
 
 export type PdfSaveOutcome = "saved" | "copied" | "failed"
+
+// An outline item of the edited document: its destination a named destination's name, or an explicit one whose page is
+// a { num, gen } reference (as pdf.js gives it, so a page moved since still resolves by its object).
+export interface PdfEditOutlineNode {
+	readonly title: string
+	readonly dest: string | readonly unknown[] | null
+	readonly items: readonly PdfEditOutlineNode[]
+}
 
 // A read document's outline entry: pdf.js's shape, `dest` a 0-based page index with an XYZ point in the page's
 // bottom-left user space (null: keep the axis), or null for a heading leading nowhere.

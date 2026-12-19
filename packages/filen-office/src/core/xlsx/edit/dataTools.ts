@@ -214,7 +214,8 @@ function sourceText(document: XlsxDocument, model: XlsxSheetModel, row: number, 
 	return document.cellView(model.id, row, col).text
 }
 
-function holdsData(store: SheetStore, row: number, col: number): boolean {
+// Whether the cell holds a value or a formula (one showing "" included).
+export function holdsData(store: SheetStore, row: number, col: number): boolean {
 	const slot = store.locate(row, col)
 
 	return slot >= 0 && (store.kind(slot) !== CellKind.EMPTY || store.formula(slot) >= 0)

@@ -77,6 +77,7 @@ describe("chart editing", () => {
 		const got = await session.query("chart.get", { sheet: sheets[0] ?? 0, part: CHART_PART })
 
 		expect(got?.refusal).toBeNull()
+		expect(got?.lookFixed).toBe(false)
 		expect(got?.info.title).toBe("Fruit")
 		expect(got?.info.legend).toBe("r")
 		expect(got?.info.plots.map(plot => [plot.type, plot.grouping])).toEqual([["column", "clustered"]])

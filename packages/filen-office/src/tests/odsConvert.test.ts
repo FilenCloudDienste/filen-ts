@@ -1804,3 +1804,101 @@ describe("converting xlsx links over huge ranges", () => {
 		expect(spent).toBeLessThan(budget(2000))
 	}, 60_000)
 })
+
+describe("converting 3-D references", () => {
+	const number = (value: number): string =>
+		`<table:table-row><table:table-cell office:value-type="float" office:value="${value}"><text:p>${value}</text:p></table:table-cell></table:table-row>`
+
+	it("writes an xlsx 3-D reference as OpenFormula's, in a cell and in a name spanning quoted sheets", async () => {
+		const source = buildWorkbook({
+			sheets: [
+				{ name: "Total", body: '<sheetData><row r="1"><c r="A1"><f>SUM(North:West!A1)</f><v>3</v></c></row></sheetData>' },
+				{ name: "North", body: '<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>' },
+				{ name: "West", body: '<sheetData><row r="1"><c r="A1"><v>2</v></c></row></sheetData>' },
+				{ name: "Q 1", body: "<sheetData/>" },
+				{ name: "Q 4", body: "<sheetData/>" }
+			],
+			workbookTail: "<definedNames><definedName name=\"Quarters\">'Q 1:Q 4'!$A$1</definedName></definedNames>"
+		})
+		const result = converted(await convertSheet(source, "xlsx", "ods"))
+		const content = strFromU8(unzipSync(result.bytes)["content.xml"] ?? new Uint8Array(0))
+
+		expect(content).toContain('table:formula="of:=SUM([$North.A1:$West.A1])"')
+		expect(content).toContain(
+			'<table:named-expression table:name="Quarters" table:expression="of:=[$&apos;Q 1&apos;.$A$1:$&apos;Q 4&apos;.$A$1]"'
+		)
+		expect(content).not.toContain("table:cell-range-address=\"$'Q 1:Q 4'")
+		expect(result.lossy.some(entry => entry.kind === "formula")).toBe(false)
+
+		const back = await readOds(result.bytes)
+
+		expect(formulaAt(back, 0, 0, 0)).toBe("SUM(North:West!A1)")
+		expect(back.workbook.definedNames.find(name => name.name === "Quarters")?.formula).toBe("'Q 1:Q 4'!$A$1")
+	})
+
+	it("writes an OpenFormula 3-D reference as Excel's, not as its cached value", async () => {
+		const body =
+			table(
+				"Total",
+				'<table:table-row><table:table-cell table:formula="of:=SUM([$North.A1:$West.A1])" office:value-type="float" office:value="3"><text:p>3</text:p></table:table-cell></table:table-row>'
+			) +
+			table("North", number(1)) +
+			table("West", number(2))
+		const result = converted(await convertSheet(odsBytes({ body }), "ods", "xlsx"))
+		const back = await readXlsx(result.bytes)
+
+		expect(formulaAt(back, 0, 0, 0)).toBe("SUM(North:West!A1)")
+		expect(result.lossy.some(entry => entry.kind === "formula")).toBe(false)
+	})
+
+	it("reads a 3-D named range and writes it to xlsx as a defined name", async () => {
+		const body =
+			table("Jan", number(1)) +
+			table("Dec", number(2)) +
+			'<table:named-expressions><table:named-range table:name="Months" table:base-cell-address="$Jan.$A$1" table:cell-range-address="$Jan.$A$1:$Dec.$A$1"/></table:named-expressions>'
+		const result = converted(await convertSheet(odsBytes({ body }), "ods", "xlsx"))
+		const back = await readXlsx(result.bytes)
+
+		expect(back.workbook.definedNames.find(name => name.name === "Months")?.formula).toBe("'Jan:Dec'!$A$1")
+		expect(result.lossy.some(entry => entry.kind === "definedName")).toBe(false)
+	})
+
+	it("checks every sheet a defined name's formula names, not only a leading one", async () => {
+		const source = buildWorkbook({
+			sheets: [
+				{ name: "Jan", body: '<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>' },
+				{ name: "Dec", body: '<sheetData><row r="1"><c r="A1"><v>2</v></c></row></sheetData>' }
+			],
+			workbookTail:
+				"<definedNames>" +
+				'<definedName name="Total">SUM(Jan!$A$1:$A$3)</definedName>' +
+				'<definedName name="Both">Jan!$A$1+Dec!$A$1&amp;"Missing!A1"</definedName>' +
+				'<definedName name="Lost">Jan!$A$1+Missing!$A$1</definedName>' +
+				'<definedName name="Spanned">SUM(&apos;Jan:Missing&apos;!$A$1)</definedName>' +
+				'<definedName name="Dynamic">INDEX(Jan!$A:$A,1):Jan!$A$10</definedName>' +
+				'<definedName name="Offset">OFFSET(Jan!$A$1,0,0):Dec!$B$2</definedName>' +
+				'<definedName name="Grouped">(Jan!A1):Dec!B2</definedName>' +
+				'<definedName name="Chained">Jan!A1:B2:Dec!C3</definedName>' +
+				'<definedName name="ChainedColumns">Jan!$A:$B:Jan!$C:$C</definedName>' +
+				'<definedName name="ChainedCells">Jan!A1:B2:C3:Dec!D4</definedName>' +
+				'<definedName name="ColumnShaped">Jan!A1:Foo:Dec!C3</definedName>' +
+				"</definedNames>"
+		})
+		const result = converted(await convertSheet(source, "xlsx", "ods"))
+		const back = await readOds(result.bytes)
+		const kept = back.workbook.definedNames.map(name => name.name)
+
+		expect(kept).toContain("Total")
+		expect(kept).toContain("Both")
+		expect(kept).toContain("Dynamic")
+		expect(kept).toContain("Offset")
+		expect(kept).toContain("Grouped")
+		expect(kept).toContain("Chained")
+		expect(kept).toContain("ChainedColumns")
+		expect(kept).toContain("ChainedCells")
+		expect(kept).not.toContain("ColumnShaped")
+		expect(kept).not.toContain("Lost")
+		expect(kept).not.toContain("Spanned")
+		expect(result.lossy.some(entry => entry.kind === "definedName")).toBe(true)
+	})
+})

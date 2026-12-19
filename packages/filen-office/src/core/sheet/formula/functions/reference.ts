@@ -335,7 +335,7 @@ export class ReferenceFunctions extends SheetFunctionPlugin {
 
 // The functions that read their argument as a reference, not as a value (the engine's doesNotNeedArgumentsToBeComputed:
 // what the reference holds is no dependency of theirs).
-const REFERENCE_READERS = ["ROW", "COLUMN", "ROWS", "COLUMNS", "ISFORMULA", "ISREF", "FORMULATEXT", "SHEET", "SHEETS"] as const
+const REFERENCE_READERS = ["ROW", "COLUMN", "ROWS", "COLUMNS", "ISFORMULA", "ISREF", "FORMULATEXT", "SHEET", "SHEETS", "CELL"] as const
 
 // A name defined in terms of another, followed this far at most (a circle of names ends here).
 const MAX_NAME_DEPTH = 16

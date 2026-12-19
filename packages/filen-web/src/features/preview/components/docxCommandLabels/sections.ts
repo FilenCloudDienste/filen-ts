@@ -11,7 +11,9 @@ export const SECTIONS_LABELS: DocxCommandLabels<"sections"> = {
 	"header.linkToPrevious": "previewDocxHeaderLinkToPrevious",
 	"header.remove": "previewDocxHeaderRemove",
 	"footer.remove": "previewDocxFooterRemove",
-	"page.setup": "previewDocxPageSetup"
+	"page.setup": "previewDocxPageSetup",
+	"page.color": "previewDocxPageColor",
+	"page.watermark": "previewDocxWatermark"
 }
 
 // Insert ▸ Section break ▸ each kind.

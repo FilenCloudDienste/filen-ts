@@ -2,6 +2,7 @@ import type { Node } from "prosemirror-model"
 import type { DocxEditContext } from "../../edit/context"
 import { decodeUtf8 } from "../../../xml/index"
 import { documentNotePosition } from "../../layout/notes"
+import { sourcePageColor } from "../../layout/pageColor"
 import { Ns } from "../../model/namespaces"
 import { documentProtectionHashAttributes } from "../../protection/hash"
 import { partReader, type PartReader } from "../../model/reader"
@@ -10,7 +11,7 @@ import { docSectionChanges, sectionStoryReferenced } from "../../stories/section
 import { Names, Out, freshContainer, spliceChildren } from "../markup"
 import { W_NAMESPACE } from "../source"
 import { DocxWriteError } from "../values"
-import type { PartContributor, SaveParts, WrittenStories } from "./index"
+import type { PartContributor, RootChild, SaveParts, WrittenStories } from "./index"
 
 // settings.xml: the track switch (w:trackRevisions) where the editor turned it from what the file has, the
 // even/odd headers switch (w:evenAndOddHeaders), mirror margins (w:mirrorMargins) and where notes go (w:pos of w:footnotePr / w:endnotePr) as the
@@ -184,16 +185,49 @@ async function writeSettings(parts: SaveParts, changes: ReadonlyMap<string, Sett
 }
 
 // The body's document among those written.
-function bodyDoc(context: DocxEditContext, written: WrittenStories): Node | undefined {
+function bodyDoc(context: DocxEditContext, written: Omit<WrittenStories, "stories">): Node | undefined {
 	const index = written.sessions.findIndex(session => session.story.story === context.model.body)
 
 	return index < 0 ? undefined : (written.docs[index] ?? written.sessions[index]?.state.doc)
+}
+
+// The w:background a page colour edit writes over the source's, or undefined when the source already has it. Theme
+// references and a fill picture of the source's go with it: Word's Page Color replaces them.
+function pageBackground(context: DocxEditContext, color: string | null): RootChild | undefined {
+	const model = context.model
+	const body = model.body
+	const part = body === undefined ? undefined : model.parts[body.part]
+
+	if (body === undefined || part === undefined || body.item < 0) return undefined
+
+	const source = sourcePageColor(model)
+	const node = model.background
+
+	if (color === null) return node < 0 ? undefined : { part, node, markup: "" }
+	if (node >= 0 && source?.val === color && source.themeColor === undefined && part.document.firstChildElement(node) < 0) return undefined
+
+	const reader = part.reader
+	const names = new Names(reader.namespaces.prefixFor(part.document.documentElement(), W_NAMESPACE) ?? "", "")
+	const markup = names.empty("background", [["color", color]])
+
+	// CT_Document: w:background comes before w:body.
+	return node >= 0 ? { part, node, markup } : { part, node: part.node(body.item), before: true, markup }
 }
 
 export const settingsParts: PartContributor = {
 	// Section edits (sections.ts writes them) and the document-wide even/odd switch.
 	attributes: ["sectionChanges"],
 	references: (story, docs) => (story.kind === "header" || story.kind === "footer") && sectionStoryReferenced(story, docs),
+	rootChildren(parts, written) {
+		const doc = bodyDoc(parts.context, written)
+		const color = doc === undefined ? undefined : docSectionChanges(doc).pageColor
+
+		if (color === undefined) return []
+
+		const child = pageBackground(parts.context, color)
+
+		return child === undefined ? [] : [child]
+	},
 	async contribute(parts, written) {
 		const context = parts.context
 		const model = context.model
@@ -214,6 +248,14 @@ export const settingsParts: PartContributor = {
 
 		if (mirror !== undefined && mirror !== model.settings.mirrorMargins)
 			changes.set("mirrorMargins", names => (mirror ? names.empty("mirrorMargins") : ""))
+
+		// Word writes w:displayBackgroundShape with a page colour it sets (§17.15.1.25).
+		if (
+			typeof edits?.pageColor === "string" &&
+			!model.settings.displayBackgroundShape &&
+			pageBackground(context, edits.pageColor) !== undefined
+		)
+			changes.set("displayBackgroundShape", names => names.empty("displayBackgroundShape"))
 
 		for (const [local, position, endnote] of [
 			["footnotePr", edits?.footnotePosition, false],

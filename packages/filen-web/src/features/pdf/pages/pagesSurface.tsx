@@ -1,4 +1,5 @@
 import { useEffect, useEffectEvent, useState, type ReactNode } from "react"
+import type { PdfPageMarksKind } from "@filen/office/core/pdfedit"
 import { useTranslation } from "react-i18next"
 import { XIcon } from "lucide-react"
 import { driveItemName } from "@filen/shared"
@@ -10,12 +11,14 @@ import { DriveFilePickerDialog } from "@/features/drive/components/driveFilePick
 import { narrowToAnyFile } from "@/features/drive/lib/download"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { PdfExtractDialog, type PdfCopyContext } from "@/features/pdf/pages/extractDialog"
-import { extractSuffix, partSuffix, unsignedSuffix } from "@/features/pdf/pages/names"
+import { batchCopyNames, extractSuffix, partSuffix, reducedSuffix, unsignedSuffix } from "@/features/pdf/pages/names"
+import { PdfExportImagesDialog, PdfReduceDialog } from "@/features/pdf/pages/exportDialogs"
 import { PdfOrganiseGrid } from "@/features/pdf/pages/organiseGrid"
 import { PdfPagesRail, type PdfPagesRailProps } from "@/features/pdf/pages/pagesRail"
 import { isPdfItem, usePagesView, usePdfPagesSurface, type PdfPagesSurfaceValue } from "@/features/pdf/pages/pagesSurfaceContext"
 import { bookmarkStarts } from "@/features/pdf/pages/pagesSurface.logic"
 import { PdfSplitDialog } from "@/features/pdf/pages/splitDialog"
+import { PdfPageMarksDialog } from "@/features/pdf/pages/pageMarksDialog"
 import { usePdfPagesRailOpen } from "@/features/pdf/pages/railOpen"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { setPdfRailTab, usePdfRailTab } from "@/features/preview/lib/pdfOutlineOpen"
@@ -478,6 +481,97 @@ export function PdfSplitToolPanel({ context }: PdfToolPanelProps) {
 		<PdfSplitPanel
 			onClose={() => {
 				context.finish()
+			}}
+		/>
+	)
+}
+
+// Watermark, Header & Footer and Bates numbering: the marks dialog over the document, closed by ending its tool.
+function PdfPageMarksPanel({ kind, context }: { kind: PdfPageMarksKind; context: PdfToolPanelProps["context"] }) {
+	const surface = usePdfPagesSurface()
+
+	return (
+		<PdfPageMarksDialog
+			kind={kind}
+			pageCount={surface.document.numPages}
+			online={surface.online}
+			onAdd={plan => surface.controller.addMarks(plan.pages, plan.spec)}
+			onClose={() => {
+				context.finish()
+			}}
+		/>
+	)
+}
+
+export function PdfWatermarkToolPanel({ context }: PdfToolPanelProps) {
+	return (
+		<PdfPageMarksPanel
+			kind="watermark"
+			context={context}
+		/>
+	)
+}
+
+export function PdfHeaderFooterToolPanel({ context }: PdfToolPanelProps) {
+	return (
+		<PdfPageMarksPanel
+			kind="headerFooter"
+			context={context}
+		/>
+	)
+}
+
+export function PdfBatesToolPanel({ context }: PdfToolPanelProps) {
+	return (
+		<PdfPageMarksPanel
+			kind="bates"
+			context={context}
+		/>
+	)
+}
+
+// Tools › Reduce file size: a smaller copy of the whole PDF saved beside it, the tool ending once it is saved.
+export function PdfReduceToolPanel({ context }: PdfToolPanelProps) {
+	const { t } = useTranslation("preview")
+	const surface = usePdfPagesSurface()
+	const copy = useCopyContext(surface)
+	const suffix = reducedSuffix(t)
+	const close = (): void => {
+		if (copy.progress === undefined) context.finish()
+	}
+
+	return (
+		<PdfReduceDialog
+			{...copy}
+			outputName={batchCopyNames(copy.name, [suffix], copy.taken)[0] ?? copy.name}
+			onClose={close}
+			onReduce={request => {
+				void surface.controller.reduceCopy(request.level, request.protect, suffix).then(outcome => {
+					if (outcome === "saved") context.finish()
+				})
+			}}
+		/>
+	)
+}
+
+// Pages › Export as images: pages saved as pictures beside the PDF, the tool ending once every page is saved.
+export function PdfExportImagesToolPanel({ context }: PdfToolPanelProps) {
+	const surface = usePdfPagesSurface()
+	const view = usePagesView(surface.controller)
+
+	return (
+		<PdfExportImagesDialog
+			pageCount={surface.document.numPages}
+			selected={[...view.selected].sort((a, b) => a - b)}
+			progress={view.progress}
+			online={surface.online}
+			onClose={() => {
+				if (view.progress === undefined) context.finish()
+			}}
+			onExport={request => {
+				void surface.controller.exportImages(request.pages, request.format, request.dpi).then(saved => {
+					if (saved) context.finish()
+				})
 			}}
 		/>
 	)

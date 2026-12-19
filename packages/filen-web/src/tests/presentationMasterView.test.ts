@@ -2,6 +2,7 @@ import type { TFunction } from "i18next"
 import { describe, expect, it } from "vitest"
 import { slideRef } from "@filen/office/core/presentation"
 import type { OpenInfo } from "@filen/office/dom/presentation"
+import { slideMasterGroups } from "@/features/presentation/components/ribbon/slideMaster"
 import { layoutNames, levelLabel, levelName, masterLevels, openingLevel } from "@/features/presentation/lib/masterView"
 
 // The Slide Master view's list: masters in the deck's order, each followed by its layouts, named as the menus name them.
@@ -71,5 +72,16 @@ describe("the Slide Master view's list", () => {
 		expect(levelName(t, levels[4] as never)).toBe("previewPptxRibbonLayoutBlank")
 		expect(levelLabel(t, levels[1] as never)).toBe('previewPptxMasterLayoutLabel{"name":"Title Slide"}')
 		expect(layoutNames(levels, M1)).toEqual(["Title Slide", "Quote"])
+	})
+})
+
+describe("the Slide Master tab's Master Layout group", () => {
+	it("is as wide as the controls of the level shown: a layout has no Text toggle", () => {
+		const width = (masterLevel: "master" | "layout") =>
+			slideMasterGroups({ editable: true, phone: false, selection: new Set(), t: t as never, masterView: true, masterLevel }).find(
+				group => group.id === "masterLayout"
+			)?.width ?? 0
+
+		expect(width("master") - width("layout")).toBe(30)
 	})
 })

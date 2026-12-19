@@ -9,12 +9,15 @@ import {
 	PATH_NO_STROKE,
 	builtinIndex,
 	opArity,
+	type GeometryHandle,
 	type GeometryProgram
 } from "./program"
 
 const NUMBER = /^-?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?$/
 // No valid coordinate or guide literal is longer; the guard keeps NUMBER's backtracking off huge tokens.
 const MAX_NUMBER_LENGTH = 32
+// A custom outline's a:ahLst is not read: its a:avLst compiles as guides, which no handle can set.
+const NO_HANDLES: readonly GeometryHandle[] = []
 
 // Compiles a:custGeom (§20.1.9.8) into a geometry program. Unknown guide names and malformed formulas read
 // as 0, as Office treats them; nothing throws.
@@ -139,6 +142,7 @@ export function compileCustomGeometry(reader: DrawingReader, node: number): Geom
 		guideCount: guides.length / 4,
 		rect,
 		paths: Int32Array.from(paths),
-		literals: Float64Array.from(pool.values)
+		literals: Float64Array.from(pool.values),
+		handles: NO_HANDLES
 	}
 }

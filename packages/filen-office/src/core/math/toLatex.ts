@@ -1,4 +1,5 @@
 import { MC_NAMESPACE, Namespaces, NodeKind, decodeUtf8, selectAlternateContent, type XmlDocument } from "../xml/index"
+import { MATH_URIS, WORD_URIS } from "./namespaces"
 import {
 	LATEX_ACCENTS,
 	LATEX_FENCES,
@@ -22,16 +23,6 @@ export interface OmmlLatex {
 	// The equation has what the subset cannot say (formatting, unsupported elements): editing it loses that.
 	readonly lossy: boolean
 }
-
-const MATH_URIS: ReadonlySet<string> = new Set([
-	"http://schemas.openxmlformats.org/officeDocument/2006/math",
-	"http://purl.oclc.org/ooxml/officeDocument/math"
-])
-
-const WORD_URIS: ReadonlySet<string> = new Set([
-	"http://schemas.openxmlformats.org/wordprocessingml/2006/main",
-	"http://purl.oclc.org/ooxml/wordprocessingml/main"
-])
 
 function reverse(map: ReadonlyMap<string, string>, keep: (value: string) => boolean = () => true): Map<string, string> {
 	const out = new Map<string, string>()

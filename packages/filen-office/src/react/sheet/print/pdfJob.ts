@@ -1,5 +1,7 @@
 import type { PdfFontAssets } from "../../../core/pdfwrite/fonts/assets"
+import { ARCHIVAL_PDFA } from "../../../core/pdfwrite/metadata"
 import type { Slicing } from "../../../core/slicing"
+import { offscreenCanvas, type RealmCanvas } from "../../../dom/presentation/services"
 import type { SheetWorkerJob } from "../../../dom/sheet/worker"
 import { exportSheetPdf } from "./pdfExport"
 import { SHEET_PDF_JOB, type SheetPdfJobArgs, type SheetPdfJobResult } from "./pdfClient"
@@ -7,6 +9,7 @@ import { SHEET_PDF_JOB, type SheetPdfJobArgs, type SheetPdfJobResult } from "./p
 // The print-to-PDF job a sheet worker serves (serveSheetWorker(scope, opener, { [SHEET_PDF_JOB]: sheetPdfJob(…) })):
 // the PDF made beside the session and handed to the page as one Blob. A password (a protected workbook's, checked
 // first) encrypts it; it is used for this export only. Progress is reported at most every PROGRESS_MS, and at the end.
+// The objects' shape effects are drawn on the worker's canvases (`canvas`, by default the realm's OffscreenCanvas).
 
 const PROGRESS_MS = 100
 
@@ -21,17 +24,23 @@ const WORKER_SLICING: Slicing = {
 		})
 }
 
-export function sheetPdfJob(assets: PdfFontAssets, slicing: Slicing = WORKER_SLICING): Readonly<Record<string, SheetWorkerJob>> {
+export function sheetPdfJob(
+	assets: PdfFontAssets,
+	slicing: Slicing = WORKER_SLICING,
+	canvas: RealmCanvas | undefined = offscreenCanvas(globalThis)
+): Readonly<Record<string, SheetWorkerJob>> {
 	return {
 		[SHEET_PDF_JOB]: async (args, context): Promise<SheetPdfJobResult> => {
 			let last = 0
-			const { request, password, deterministic } = args as SheetPdfJobArgs
+			const { request, password, pdfa, deterministic } = args as SheetPdfJobArgs
 			const result = await exportSheetPdf(request, {
 				session: context.session,
 				assets,
 				slicing,
 				signal: context.signal,
+				...(canvas !== undefined && { canvas }),
 				...(password !== undefined && { password }),
+				...(pdfa === true && { pdfa: ARCHIVAL_PDFA }),
 				...(deterministic === true && { deterministic: true }),
 				progress: (done, total) => {
 					const now = slicing.now()
@@ -51,6 +60,8 @@ export function sheetPdfJob(assets: PdfFontAssets, slicing: Slicing = WORKER_SLI
 				pages: result.pages,
 				missingImages: result.missingImages,
 				missingObjects: result.missingObjects,
+				approximatedObjects: result.approximatedObjects,
+				undrawnEffects: result.undrawnEffects,
 				missingGlyphs: result.missingGlyphs,
 				unshapedRuns: result.unshapedRuns
 			}

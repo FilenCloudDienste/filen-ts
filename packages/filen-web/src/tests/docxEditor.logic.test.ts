@@ -8,6 +8,7 @@ import {
 	DOCX_PARAGRAPH_STYLES,
 	NO_REVIEW,
 	NO_VALUES,
+	parseDocxEditorCommand,
 	type DocxEditorSnapshot,
 	type StorySearch
 } from "@filen/office/core/docx/edit"
@@ -26,8 +27,10 @@ import {
 	fromTwips,
 	lengthUnit,
 	marginsPresetOf,
+	PAGE_BORDER_STYLES,
 	pageSetupCommand,
 	pageSetupForm,
+	presetColumnWidths,
 	painterAction,
 	paperOf,
 	lineSpacingAtForRule,
@@ -245,7 +248,21 @@ describe("docx command catalogue", () => {
 			expect.arrayContaining(["insert.sectionBreak", "page.setup"])
 		)
 		expect(slotCommands("references").map(command => command.info.type)).toEqual(
-			expect.arrayContaining(["toc.insert", "note.insertFootnote", "field.updateAll"])
+			expect.arrayContaining([
+				"toc.insert",
+				"note.insertFootnote",
+				"field.updateAll",
+				"caption.insert",
+				"toc.insertFigures",
+				"crossref.insert",
+				"index.mark",
+				"index.insert",
+				"citation.insert",
+				"bibliography.insert",
+				"merge.recipients",
+				"merge.insertField",
+				"merge.preview"
+			])
 		)
 	})
 })
@@ -354,6 +371,15 @@ describe("object presses", () => {
 
 		expect(interactions?.control?.(press) ?? false).toBe(false)
 		expect(pressed).toEqual([])
+	})
+
+	it("never takes a press on a table cell (only the Border Painter does)", () => {
+		expect(
+			objectInteractions(
+				() => undefined,
+				() => true
+			)?.tableCell
+		).toBeUndefined()
 	})
 })
 
@@ -486,6 +512,21 @@ describe("formatting, tables and page setup logic", () => {
 			align: null,
 			vAlign: null,
 			shading: null,
+			textDirection: "lrTb" as const,
+			rowHeight: 0,
+			rowHeightRule: "auto" as const,
+			rowBreaks: true,
+			cellMargins: { top: 0, bottom: 0, left: 115, right: 115 },
+			ownMargins: null,
+			autoFit: "contents" as const,
+			styleOptions: {
+				headerRow: true,
+				totalRow: false,
+				bandedRows: true,
+				firstColumn: true,
+				lastColumn: false,
+				bandedColumns: false
+			},
 			styles: [],
 			rtl: false
 		}
@@ -589,6 +630,8 @@ describe("formatting, tables and page setup logic", () => {
 			orientation: "portrait" as const,
 			margins: { top: 1440, bottom: 1440, left: 1080, right: 1080, header: 720, footer: 720, gutter: 0 },
 			columns: { count: 1, space: 720, separator: false },
+			verticalAlignment: "top" as const,
+			pageBorders: null,
 			mirrorMargins: false,
 			pageNumbers: { start: null, format: "decimal" as const },
 			lineNumbers: null
@@ -599,27 +642,31 @@ describe("formatting, tables and page setup logic", () => {
 		expect(paperOf(11_900, 16_840)).toBe("a4")
 		expect(paperOf(1000, 2000)).toBe("custom")
 		expect(marginsPresetOf(form.margins, false)).toBe("moderate")
-		expect(pageSetupCommand(current, form)).toBeNull()
+		expect(pageSetupCommand(current, form, true)).toBeNull()
 
 		// Turned: the size and orientation go; the margins turn on their own.
 		const landscape = { ...form, orientation: "landscape" as const, margins: turnedMargins(form.margins, true) }
 
-		expect(pageSetupCommand(current, landscape)).toEqual({
+		expect(pageSetupCommand(current, landscape, true)).toEqual({
 			type: "page.setup",
 			size: { width: 12_240, height: 15_840 },
 			orientation: "landscape",
 			scope: "section"
 		})
 		expect(
-			pageSetupCommand(current, {
-				...form,
-				margins: { top: 720, bottom: 720, left: 720, right: 720 },
-				columns: 2,
-				numberStart: 5,
-				numberFormat: "lowerRoman",
-				lineNumbers: "newPage",
-				scope: "document"
-			})
+			pageSetupCommand(
+				current,
+				{
+					...form,
+					margins: { top: 720, bottom: 720, left: 720, right: 720 },
+					columns: 2,
+					numberStart: 5,
+					numberFormat: "lowerRoman",
+					lineNumbers: "newPage",
+					scope: "document"
+				},
+				true
+			)
 		).toEqual({
 			type: "page.setup",
 			// The whole document takes the paper and layout too, changed or not (Word's Apply to).
@@ -627,17 +674,19 @@ describe("formatting, tables and page setup logic", () => {
 			orientation: "portrait",
 			margins: { top: 720, bottom: 720, left: 720, right: 720 },
 			columns: { count: 2 },
+			verticalAlignment: "top",
 			pageNumbers: { start: 5, format: "lowerRoman" },
 			lineNumbers: { countBy: 1, start: 1, restart: "newPage" },
 			scope: "document"
 		})
 		// Nothing changed but "Whole document": every section gets this one's setup.
-		expect(pageSetupCommand(current, { ...form, scope: "document" })).toEqual({
+		expect(pageSetupCommand(current, { ...form, scope: "document" }, true)).toEqual({
 			type: "page.setup",
 			size: { width: 12_240, height: 15_840 },
 			orientation: "portrait",
 			margins: form.margins,
 			columns: { count: 1 },
+			verticalAlignment: "top",
 			lineNumbers: null,
 			scope: "document"
 		})
@@ -652,7 +701,7 @@ describe("formatting, tables and page setup logic", () => {
 		expect(marginsPresetOf(mirrored, true)).toBe("mirrored")
 		expect(marginsPresetOf(mirrored, false)).toBe("custom")
 		expect(marginsPresetOf(form.margins, true)).toBe("custom")
-		expect(pageSetupCommand(current, { ...form, margins: mirrored, mirrored: true })).toEqual({
+		expect(pageSetupCommand(current, { ...form, margins: mirrored, mirrored: true }, true)).toEqual({
 			type: "page.setup",
 			margins: mirrored,
 			mirrorMargins: true,
@@ -662,7 +711,8 @@ describe("formatting, tables and page setup logic", () => {
 		expect(
 			pageSetupCommand(
 				{ ...current, mirrorMargins: true },
-				{ ...pageSetupForm({ ...current, mirrorMargins: true }), mirrored: false }
+				{ ...pageSetupForm({ ...current, mirrorMargins: true }), mirrored: false },
+				true
 			)
 		).toEqual({
 			type: "page.setup",
@@ -676,6 +726,133 @@ describe("formatting, tables and page setup logic", () => {
 
 		for (const preset of MARGIN_PRESETS) {
 			expect(en).toHaveProperty(preset.label)
+		}
+	})
+
+	it("sends Word's Left and Right columns, vertical alignment and a box of page borders only when changed", () => {
+		const current = {
+			size: { width: 12_240, height: 15_840 },
+			orientation: "portrait" as const,
+			margins: { top: 1440, bottom: 1440, left: 1440, right: 1440, header: 720, footer: 720, gutter: 0 },
+			columns: { count: 1, space: 720, separator: false },
+			verticalAlignment: "top" as const,
+			pageBorders: null,
+			mirrorMargins: false,
+			pageNumbers: { start: null, format: "decimal" as const },
+			lineNumbers: null
+		}
+		const form = pageSetupForm(current)
+
+		expect(form).toMatchObject({ columnLayout: "equal", verticalAlignment: "top", border: null })
+		// Word's Left over 6.5": one of three columns (1.83"), half an inch, the rest.
+		expect(presetColumnWidths("left", 9360)).toEqual([
+			{ width: 2640, space: 720 },
+			{ width: 6000, space: 0 }
+		])
+		expect(pageSetupCommand(current, { ...form, columns: 2, columnLayout: "left" }, true)).toEqual({
+			type: "page.setup",
+			columns: { count: 2, space: 720, widths: presetColumnWidths("left", 9360) },
+			scope: "section"
+		})
+		expect(
+			pageSetupCommand(current, { ...form, verticalAlignment: "center", border: { style: "double", size: 6, color: "C00000" } }, true)
+		).toEqual({
+			type: "page.setup",
+			verticalAlignment: "center",
+			pageBorders: {
+				offsetFrom: "page",
+				top: { style: "double", size: 6, color: "C00000", space: 24 },
+				left: { style: "double", size: 6, color: "C00000", space: 24 },
+				bottom: { style: "double", size: 6, color: "C00000", space: 24 },
+				right: { style: "double", size: 6, color: "C00000", space: 24 }
+			},
+			scope: "section"
+		})
+
+		// Read back: the preset and the box are recognised, and removing them sends their absence.
+		const box = { style: "double" as const, size: 6, color: "C00000", space: 24 }
+		const designed = {
+			...current,
+			columns: { count: 2, space: 720, separator: false, widths: presetColumnWidths("right", 9360) },
+			verticalAlignment: "center" as const,
+			pageBorders: { offsetFrom: "page" as const, display: "allPages" as const, top: box, left: box, bottom: box, right: box }
+		}
+		const read = pageSetupForm(designed)
+
+		expect(read).toMatchObject({ columnLayout: "right", columns: 2, border: { style: "double", size: 6, color: "C00000" } })
+		expect(pageSetupCommand(designed, read, true)).toBeNull()
+		expect(pageSetupCommand(designed, { ...read, border: null, columns: 1, columnLayout: "equal" }, true)).toEqual({
+			type: "page.setup",
+			columns: { count: 1 },
+			pageBorders: null,
+			scope: "section"
+		})
+		// Borders the dialog cannot show stay as they are.
+		const custom = pageSetupForm({ ...designed, pageBorders: { ...designed.pageBorders, top: { ...box, space: 4 } } })
+
+		expect(custom.border).toBe("custom")
+		expect(pageSetupCommand(designed, { ...custom }, true)).toBeNull()
+
+		// "Whole document" gives every section the caret's columns, alignment and borders, changed or not; borders the
+		// dialog cannot show go as they are.
+		const whole = { ...read, scope: "document" as const }
+
+		expect(pageSetupCommand(designed, whole, true)).toMatchObject({
+			columns: { count: 2, space: 720, widths: presetColumnWidths("right", 9360) },
+			verticalAlignment: "center",
+			pageBorders: { offsetFrom: "page", top: box, left: box, bottom: box, right: box },
+			scope: "document"
+		})
+		const ownBorders = { ...designed, pageBorders: { ...designed.pageBorders, top: { ...box, space: 4 } } }
+
+		expect(pageSetupCommand(ownBorders, { ...pageSetupForm(ownBorders), scope: "document" }, true)).toMatchObject({
+			pageBorders: ownBorders.pageBorders
+		})
+		// Unequal columns no preset matches go to every section as they are.
+		const ownWidths = [
+			{ width: 3000, space: 500 },
+			{ width: 5860, space: 0 }
+		]
+		const ownColumns = { ...designed, columns: { count: 2, space: 500, separator: false, widths: ownWidths } }
+
+		expect(pageSetupForm(ownColumns).columnLayout).toBe("custom")
+		expect(pageSetupCommand(ownColumns, { ...pageSetupForm(ownColumns), scope: "document" }, true)).toMatchObject({
+			columns: { count: 2, space: 500, widths: ownWidths }
+		})
+		expect(pageSetupCommand(ownColumns, { ...pageSetupForm(ownColumns), scope: "document" }, false)).not.toHaveProperty("columns")
+
+		// Unequal columns page.setup would not take (a column without a width, more than 45) are left out, so the
+		// rest of the setup still applies to every section.
+		for (const widths of [
+			[
+				{ width: 0, space: 500 },
+				{ width: 8860, space: 0 }
+			],
+			Array.from({ length: 46 }, () => ({ width: 200, space: 0 }))
+		]) {
+			const odd = { ...designed, columns: { count: widths.length, space: 500, separator: false, widths } }
+			const sent = pageSetupCommand(odd, { ...pageSetupForm(odd), scope: "document" }, true)
+
+			expect(pageSetupForm(odd).columnLayout).toBe("custom")
+			expect(sent).not.toHaveProperty("columns")
+			expect(sent).toMatchObject({ margins: { top: 1440, bottom: 1440, left: 1440, right: 1440 }, scope: "document" })
+			expect(parseDocxEditorCommand(sent)).toBeDefined()
+		}
+		// A section with no borders shown may have an art border: none is given to every section only when chosen.
+		expect(pageSetupCommand(current, { ...form, scope: "document" }, true)).not.toHaveProperty("pageBorders")
+		// A document that keeps no page design: Whole document leaves its Left or Right columns, alignment and borders
+		// out (the editor would refuse them); equal columns still go.
+		const kept = pageSetupCommand(designed, whole, false)
+
+		expect(kept).not.toHaveProperty("columns")
+		expect(kept).not.toHaveProperty("verticalAlignment")
+		expect(kept).not.toHaveProperty("pageBorders")
+		expect(pageSetupCommand(designed, { ...whole, columns: 1, columnLayout: "equal" }, false)).toMatchObject({
+			columns: { count: 1 }
+		})
+
+		for (const entry of PAGE_BORDER_STYLES) {
+			expect(en).toHaveProperty(entry.label)
 		}
 	})
 })

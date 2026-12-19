@@ -9,7 +9,9 @@ import {
 	toggleLink,
 	toggleTitlePage
 } from "../../stories/headers"
-import { canBreak, deleteSectionBreak, insertSectionBreak, pageSetup } from "../../stories/sections"
+import { canBreak, deleteSectionBreak, insertSectionBreak, pageDesignSupported, pageSetup, setPageColor } from "../../stories/sections"
+import { applyWatermark } from "../../stories/watermark"
+import { settleMedia } from "../../objects/edit"
 import type { DocumentCommandContext, DocumentHandlers, FeatureHandlers } from "../registry"
 
 // Section breaks, page setup, headers and footers (document commands: they change the body's section
@@ -41,6 +43,19 @@ const document: DocumentHandlers = {
 	"page.setup": {
 		enabled: writable,
 		run: (context, command) => pageSetup(bound(context).editor, command)
+	},
+	"page.color": {
+		enabled: context => writable(context) && pageDesignSupported(context.context),
+		run: (context, command) => setPageColor(bound(context).editor, command.color)
+	},
+	"page.watermark": {
+		enabled: context => writable(context) && pageDesignSupported(context.context),
+		run: (context, command) => {
+			// Used or not, a picture is no longer on its way in: the next save may release what nothing uses.
+			if (command.watermark?.kind === "picture") settleMedia(context.context, [command.watermark.media])
+
+			return applyWatermark(bound(context).editor, command.watermark)
+		}
 	},
 	"header.edit": {
 		enabled: context => canEditHeader(bound(context).editor),

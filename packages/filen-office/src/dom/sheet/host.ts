@@ -20,6 +20,7 @@ import type { SheetOpener } from "./worker"
 import { openProtectedWorkbook, sheetEncryption } from "./protection"
 import { encryptedPackageVerdict, type DecryptedPackage, type LockedPackage } from "../encryption/sealedPackage"
 import { openLegacyWorkbook, type LegacyWorkbookConverter } from "./legacy"
+import { platformCellBudget } from "./budget"
 
 // The in-thread host: sessions run on the calling thread (mobile under Hermes, a WebView, tests), sliced so long
 // work yields. No Worker, MessageChannel or OffscreenCanvas is needed. The worker server (worker.ts) opens files
@@ -35,6 +36,8 @@ export interface SheetHostOptions {
 	// What an Excel 97–2003 workbook (.xls, .xlt) is converted to an .xlsx with (legacy.ts), decrypted first when it has
 	// a password to open. One that is really an encrypted OOXML package opens as that.
 	readonly legacy?: LegacyWorkbookConverter
+	// The most cells a file opens with; platformCellBudget() without it.
+	readonly maxCells?: number
 }
 
 const COALESCE = 256 * 1024
@@ -156,7 +159,7 @@ function opened(result: XlsxSessionOpen, track: (session: SheetSessionApi) => vo
 async function openDecrypted(
 	document: DecryptedPackage,
 	sealed: ByteSource,
-	options: SheetOpenOptions,
+	options: SheetSessionOptions,
 	onEvent: (event: SheetEvent) => void,
 	features: readonly SheetFeature<XlsxDocument>[]
 ): Promise<XlsxSessionOpen> {
@@ -180,7 +183,7 @@ async function openDecrypted(
 function lockedFile(
 	locked: LockedPackage,
 	sealed: ByteSource,
-	options: SheetOpenOptions,
+	options: SheetSessionOptions,
 	onEvent: (event: SheetEvent) => void,
 	features: readonly SheetFeature<XlsxDocument>[],
 	track: (session: SheetSessionApi) => void
@@ -236,32 +239,117 @@ function lockedFile(
 	}
 }
 
+// A password-encrypted OpenDocument spreadsheet: each try unlocks and opens the package (the key derivation is the
+// cost; ODF has no spin count to report).
+function lockedOds(
+	source: ByteSource,
+	options: SheetSessionOptions,
+	onEvent: (event: SheetEvent) => void,
+	features: readonly SheetFeature<XlsxDocument>[],
+	inflate: InflateHook | undefined,
+	track: (session: SheetSessionApi) => void
+): SheetLockedFile {
+	let disposed = false
+	let busy = false
+
+	return {
+		scheme: "odf",
+		spinCount: 0,
+		async unlock(password, unlockOptions = {}) {
+			if (disposed || busy) return { ok: false, reason: "aborted" }
+
+			busy = true
+
+			try {
+				const own = unlockOptions.signal
+				const outer = options.signal
+				// The try's own abort, or the open's (a close).
+				const signal =
+					own === undefined
+						? outer
+						: {
+								get aborted(): boolean {
+									return own.aborted || outer?.aborted === true
+								}
+							}
+				const result = await openOdsSession(
+					source,
+					signal === undefined ? options : { ...options, signal },
+					onEvent,
+					features,
+					inflate,
+					password
+				)
+
+				switch (result.kind) {
+					case "opened":
+						if (disposed) {
+							result.session.close()
+
+							return { ok: false, reason: "aborted" }
+						}
+
+						track(result.session)
+
+						return { ok: true, session: result.session, info: result.info }
+					case "password":
+						return { ok: false, reason: "wrongPassword" }
+					case "refused":
+						return { ok: false, reason: result.reason }
+					case "aborted":
+						return { ok: false, reason: "aborted" }
+					default:
+						return { ok: false, reason: "damaged" }
+				}
+			} finally {
+				busy = false
+			}
+		},
+		dispose() {
+			disposed = true
+		}
+	}
+}
+
 // Opens a workbook on the thread that holds it: an encrypted package is unlocked (Excel's default password first);
-// an Excel 97–2003 workbook opens through `legacy` (legacy.ts); a text file opens as text (text.ts), and here, beside
-// the workbook writer, also converts to .xlsx (saveAs.xlsx).
+// an Excel 97–2003 workbook opens through `legacy` (legacy.ts), an Excel binary workbook from its conversion
+// (core/xls); a text file opens as text (text.ts), and here, beside the workbook writer, also converts to .xlsx
+// (saveAs.xlsx).
 export async function openWorkbook(
 	source: ByteSource,
-	options: SheetOpenOptions,
+	opening: SheetSessionOptions,
 	onEvent: (event: SheetEvent) => void,
 	features: SheetHostOptions,
 	track: (session: SheetSessionApi) => void
 ): Promise<SheetOpenResult> {
+	const maxCells = opening.maxCells ?? features.maxCells ?? platformCellBudget()
+	const options: SheetSessionOptions = opening.maxCells === maxCells ? opening : { ...opening, maxCells }
+
 	if (isTextKind(options.kind)) return textOpener([saveAsXlsxFeature, ...(features.textFeatures ?? [])])(source, options, onEvent, track)
 	if (options.signal?.aborted === true) return { kind: "aborted" }
 
 	const workbook = features.features ?? []
 
-	// An OpenDocument spreadsheet: its own package (an encrypted one is refused, not unlocked).
+	// An OpenDocument spreadsheet: its own package, a password-encrypted one asking for its password.
 	if (options.kind === "ods" || options.kind === "ots") {
-		const result = await openOdsSession(source, options, onEvent, workbook, features.inflate ?? platformInflate())
+		const inflate = features.inflate ?? platformInflate()
+		const result = await openOdsSession(source, options, onEvent, workbook, inflate)
 
-		return result.kind === "refused" ? result : opened(result, track)
+		switch (result.kind) {
+			case "refused":
+				return result
+			case "password":
+				return { kind: "needsPassword", locked: lockedOds(source, options, onEvent, workbook, inflate, track) }
+			default:
+				return opened(result, track)
+		}
 	}
 	const legacy = features.legacy
 
-	if (legacy !== undefined && isLegacyKind(options.kind)) {
+	// An Excel 97–2003 compound file; an .xlsb is a package, converted where the package opens (openXlsxSession).
+	if (legacy !== undefined && isLegacyKind(options.kind) && options.kind !== "xlsb") {
 		if ((await encryptedPackageVerdict(source)) === undefined) {
-			return openLegacyWorkbook(source, { options, onEvent, features: workbook, track, convert: legacy })
+			return openLegacyWorkbook(source, { options, onEvent, features: workbook, track, convert: legacy, maxCells })
 		}
 
 		return openWorkbook(source, { ...options, kind: "xlsx" }, onEvent, features, track)

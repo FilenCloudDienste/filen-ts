@@ -44,6 +44,7 @@ import { axisMoveOrder, moveAxisSpans } from "./axisSpans"
 import { textSortFeature } from "./sort/text"
 import { textDataToolsFeature } from "./data/text"
 import { sheetText } from "./readText"
+import { DEFAULT_WORKBOOK_CELLS, MAX_WORKBOOK_CELLS } from "./cellBudget"
 import { defineSheetFeature, sheetRegistry, type SheetChangeSink, type SheetFeature, type SheetHandled } from "./registry"
 import { RenderStyleTable, SheetSession, sessionFeature, type SheetEntrySink, type SheetSessionDocument } from "./session"
 
@@ -52,8 +53,8 @@ import { RenderStyleTable, SheetSession, sessionFeature, type SheetEntrySink, ty
 // file is written back in its own encoding, separator and line ends; a character its legacy encoding cannot hold
 // is refused. Nothing here reaches the workbook reader, the writer or the formula engine.
 
-// The most cells a text file opens with, as the workbook view's limit.
-export const MAX_TEXT_CELLS = 5_000_000
+// The most cells a text file opens with when the host gives no budget, as the workbook view's limit.
+export const MAX_TEXT_CELLS = DEFAULT_WORKBOOK_CELLS
 
 const TEXT_KINDS: ReadonlySet<SheetFileKind> = new Set(["csv", "tsv", "tab"])
 
@@ -835,7 +836,11 @@ export async function openTextSession(
 		// opens with its first rows, view-only.
 		parsed = parseCsvFile(bytes, options.kind === "tsv" || options.kind === "tab", {
 			...(options.settings?.locale !== undefined && { listSeparator: options.settings.locale.argument }),
-			limits: { maxCells: MAX_TEXT_CELLS, maxRows: SHEET_MAX_ROWS, keepFirstRows: true }
+			limits: {
+				maxCells: Math.min(options.maxCells ?? MAX_TEXT_CELLS, MAX_WORKBOOK_CELLS),
+				maxRows: SHEET_MAX_ROWS,
+				keepFirstRows: true
+			}
 		})
 	} catch (error) {
 		return { kind: "failed", reason: "tooLarge", message: error instanceof Error ? error.message : String(error) }

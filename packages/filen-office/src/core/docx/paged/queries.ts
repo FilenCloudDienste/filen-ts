@@ -539,21 +539,11 @@ export interface DocxOutline {
 const MAX_HEADING = 255
 const OUTLINES: readonly WeakMap<Node, DocxOutline>[] = [new WeakMap(), new WeakMap(), new WeakMap()]
 
-// The body's headings (paragraphs with an outline level, from their style or direct formatting), in document
-// order: Word's navigation pane.
-export function docxOutline(editor: PagedEditor): DocxOutline {
-	const session = editor.body.session
-	const doc = session.state.doc
-	const view = editor.edits.view
-	const cache = OUTLINES[view] as WeakMap<Node, DocxOutline>
-	let outline = cache.get(doc)
-
-	if (outline !== undefined) return outline
-
+// A resolver of paragraphs' outline levels (w:outlineLvl, 0–8; 9 or undefined: body text) in a session's story,
+// from their style or direct formatting; it keeps the levels of the styles it read, so make one per pass.
+export function outlineLevels(session: Pick<DocxEditorSession, "formats" | "story" | "context">): (node: Node) => number | undefined {
 	const formats = session.formats
 	const part = session.story.part
-	const hidden = hiddenTypes(view)
-	const entries: DocxOutlineEntry[] = []
 	const styleLevels = new Map<string | null, number | undefined>()
 	// The outline level Word gives a built-in heading style (heading N, or a style based on one) whose definition
 	// sets none, or one an edit added that the file does not define yet: N − 1, fixed for those styles in Word.
@@ -597,6 +587,24 @@ export function docxOutline(editor: PagedEditor): DocxOutline {
 
 		return level === -1 ? (formats.paragraph(node).props.outlineLevel ?? headingStyleLevel(styleId)) : level
 	}
+
+	return levelOf
+}
+
+// The body's headings (paragraphs with an outline level, from their style or direct formatting), in document
+// order: Word's navigation pane.
+export function docxOutline(editor: PagedEditor): DocxOutline {
+	const session = editor.body.session
+	const doc = session.state.doc
+	const view = editor.edits.view
+	const cache = OUTLINES[view] as WeakMap<Node, DocxOutline>
+	let outline = cache.get(doc)
+
+	if (outline !== undefined) return outline
+
+	const hidden = hiddenTypes(view)
+	const entries: DocxOutlineEntry[] = []
+	const levelOf = outlineLevels(session)
 
 	doc.descendants((node, pos) => {
 		if (node.type !== nodes.paragraph) return node.type !== nodes.locked_block

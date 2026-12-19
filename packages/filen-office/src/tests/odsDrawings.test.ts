@@ -152,6 +152,31 @@ describe("ODS pictures and shapes edited", () => {
 		session.close()
 	})
 
+	it("refuses setting a shape's text and inserting a shape, which the file would not keep", async () => {
+		const { session, sheet } = await open(workbook(SHAPE))
+		const box = (await drawingsOf(session, sheet))?.objects[0]
+
+		if (box === undefined) throw new Error("no shape")
+
+		const text = await session.command({ type: "drawing.text", sheet, key: box.key, stamp: box.stamp, text: "Changed" })
+		const shape = await session.command({
+			type: "drawing.insertShape",
+			sheet,
+			placement: { from: { row: 0, col: 0, rowOff: 0, colOff: 0 } },
+			preset: "rect",
+			text: ""
+		})
+
+		expect(text.ok ? null : text.refusal).toEqual({ reason: "unsupported", detail: "shapes" })
+		expect(shape.ok ? null : shape.refusal).toEqual({ reason: "unsupported", detail: "shapes" })
+
+		const content = entry(await saved(session), "content.xml")
+
+		expect(content).toContain("<text:p>Hello</text:p>")
+		expect(content).not.toContain("Changed")
+		session.close()
+	})
+
 	it("moves a line's ends keeping its direction", async () => {
 		const { session, sheet } = await open(workbook(LINE))
 		const rule = (await drawingsOf(session, sheet))?.objects[0]

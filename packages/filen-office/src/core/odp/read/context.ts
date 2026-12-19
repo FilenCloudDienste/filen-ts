@@ -12,6 +12,7 @@ import {
 import type { DeckTally, PresentationBudgets } from "../../presentation/budget"
 import { BUILTIN_SUFFIX, builtinPresentationStyle } from "./builtinStyles"
 import type { PictureSizes } from "./fills"
+import type { FormulaMath } from "../../math/mathml"
 import type { SlideRef, SourceRef } from "../../presentation/model"
 import { tooLarge } from "../../presentation/refusal"
 import type { Namespaces, XmlDocument } from "../../xml/index"
@@ -125,6 +126,8 @@ export interface PackageFacts {
 	readonly templates: ReadonlyMap<string, TableTemplate>
 	// The sizes of the package's pictures read so far (bitmap tiles sized by lengths); absent: none.
 	readonly pictureSize?: PictureSizes
+	// A formula object's equation, read before the pages naming it ("/Object 1"); absent: none read.
+	readonly formula?: (path: string) => FormulaMath | undefined
 }
 
 export interface OwnStyle {
@@ -174,6 +177,12 @@ export class OdpContext {
 
 	// The package's picture sizes as fillOf takes them.
 	readonly pictureSizes: PictureSizes = part => this.facts.pictureSize?.(part)
+
+	// The equation of a formula object (ODF 1.3 Part 3 §16) the reading has read, else undefined (its frame then stays
+	// an object, drawn as its replacement picture).
+	formula(part: string): FormulaMath | undefined {
+		return this.facts.formula?.(part)
+	}
 
 	// An embedded object that is a chart (its manifest entry says so, Part 2 §4.3).
 	isChart(part: string): boolean {

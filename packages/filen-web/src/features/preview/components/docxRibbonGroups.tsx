@@ -3,17 +3,26 @@ import type { TFunction } from "i18next"
 import {
 	AlignCenterIcon,
 	ArrowDownToLineIcon,
+	ArrowDownUpIcon,
 	BetweenHorizontalEndIcon,
+	BookAIcon,
 	BookmarkIcon,
 	BracesIcon,
 	CalendarIcon,
+	CaptionsIcon,
 	CircleCheckIcon,
 	ChevronLeftIcon,
 	ChevronRightIcon,
+	EyeIcon,
 	FileDiffIcon,
 	ImageIcon,
+	ImagesIcon,
+	Link2Icon,
+	LibraryIcon,
 	LinkIcon,
+	ListTreeIcon,
 	LockIcon,
+	MailIcon,
 	MessageSquarePlusIcon,
 	MessagesSquareIcon,
 	MinusIcon,
@@ -21,15 +30,19 @@ import {
 	PaletteIcon,
 	PanelBottomIcon,
 	PanelTopIcon,
+	QuoteIcon,
 	RefreshCwIcon,
 	SeparatorHorizontalIcon,
 	Settings2Icon,
+	SlidersHorizontalIcon,
 	SigmaIcon,
 	SuperscriptIcon,
 	TableCellsMergeIcon,
 	TableIcon,
 	TableOfContentsIcon,
-	TypeIcon
+	TagIcon,
+	TypeIcon,
+	UsersIcon
 } from "lucide-react"
 import type { DocxEditorCommandType } from "@filen/office/core/docx/edit"
 import type { DocxMarkupMode } from "@filen/office/dom/docx"
@@ -51,7 +64,9 @@ import { DecideMenu, MarkupMenu, NewCommentButton, StepButton, TrackChangesButto
 import { DocxProtectButtons, type DocxProtectionControls } from "@/features/preview/components/docxRestrictEditing"
 import {
 	TableAlignment,
+	TableCellSize,
 	TableDesign,
+	TableData,
 	TableMerge,
 	TableRowsColumns,
 	type DocxTableTabProps
@@ -220,7 +235,7 @@ export function docxInsertGroups(
 	return groups
 }
 
-// The table of contents, footnotes and endnotes, updating fields.
+// The table of contents, footnotes and endnotes, captions and cross-references, the index, updating fields.
 export function docxReferencesGroups(props: DocxToolbarSlotProps, t: TFunction<"preview">): RibbonGroup[] {
 	const groups: RibbonGroup[] = []
 	const button = (type: DocxEditorCommandType, icon: ReactNode, input: boolean, text: boolean) =>
@@ -255,6 +270,72 @@ export function docxReferencesGroups(props: DocxToolbarSlotProps, t: TFunction<"
 					{button("note.insertEndnote", <ArrowDownToLineIcon />, false, true)}
 					<ConvertNotesMenu {...props} />
 					{button("note.options", <Settings2Icon />, true, false)}
+				</>
+			)
+		})
+	}
+
+	if (has(props.commands, "caption.insert", "toc.insertFigures", "crossref.insert")) {
+		groups.push({
+			id: "captions",
+			label: t("previewDocxRibbonCaptions"),
+			icon: CaptionsIcon,
+			width: 260,
+			priority: 2,
+			content: (
+				<>
+					{button("caption.insert", <CaptionsIcon />, true, true)}
+					{button("toc.insertFigures", <ImagesIcon />, true, false)}
+					{button("crossref.insert", <Link2Icon />, true, true)}
+				</>
+			)
+		})
+	}
+
+	if (has(props.commands, "index.mark", "index.insert")) {
+		groups.push({
+			id: "index",
+			label: t("previewDocxRibbonIndex"),
+			icon: BookAIcon,
+			width: 200,
+			priority: 1,
+			content: (
+				<>
+					{button("index.mark", <TagIcon />, true, true)}
+					{button("index.insert", <ListTreeIcon />, false, false)}
+				</>
+			)
+		})
+	}
+
+	if (has(props.commands, "citation.insert", "bibliography.insert")) {
+		groups.push({
+			id: "citations",
+			label: t("previewDocxRibbonCitations"),
+			icon: QuoteIcon,
+			width: 220,
+			priority: 1,
+			content: (
+				<>
+					{button("citation.insert", <QuoteIcon />, true, true)}
+					{button("bibliography.insert", <LibraryIcon />, false, true)}
+				</>
+			)
+		})
+	}
+
+	if (has(props.commands, "merge.recipients", "merge.insertField", "merge.preview")) {
+		groups.push({
+			id: "mailMerge",
+			label: t("previewDocxRibbonMailMerge"),
+			icon: MailIcon,
+			width: 300,
+			priority: 1,
+			content: (
+				<>
+					{button("merge.recipients", <UsersIcon />, true, true)}
+					{button("merge.insertField", <BracesIcon />, true, false)}
+					{button("merge.preview", <EyeIcon />, true, false)}
 				</>
 			)
 		})
@@ -412,34 +493,56 @@ export function docxTableGroups(props: DocxTableTabProps, t: TFunction<"preview"
 		})
 	}
 
-	if (has(props.commands, "table.cells.merge", "table.cell.split", "table.distributeColumns")) {
+	if (has(props.commands, "table.cells.merge", "table.cell.split", "table.split", "table.distributeColumns", "table.distributeRows")) {
 		groups.push({
 			id: "merge",
 			label: t("previewDocxRibbonMerge"),
 			icon: TableCellsMergeIcon,
-			width: 92,
+			width: 152,
 			priority: 4,
 			content: <TableMerge {...props} />
 		})
 	}
 
-	if (has(props.commands, "table.row.header", "table.cell.shading", "table.style")) {
+	if (has(props.commands, "table.sort", "table.toText")) {
+		groups.push({
+			id: "data",
+			label: t("previewDocxTableData"),
+			icon: ArrowDownUpIcon,
+			width: 92,
+			priority: 0,
+			content: <TableData {...props} />
+		})
+	}
+
+	if (has(props.commands, "table.autoFit", "table.row.height")) {
+		groups.push({
+			id: "cellSize",
+			label: t("previewDocxRibbonTableCellSize"),
+			icon: SlidersHorizontalIcon,
+			width: 64,
+			priority: 1,
+			content: <TableCellSize {...props} />
+		})
+	}
+
+	if (has(props.commands, "table.row.header", "table.cell.shading", "table.borders", "table.styleOption", "table.style")) {
 		groups.push({
 			id: "design",
 			label: t("previewDocxRibbonTableDesign"),
 			icon: PaletteIcon,
-			width: 108,
+			width: 180,
 			priority: 3,
 			content: <TableDesign {...props} />
 		})
 	}
 
-	if (has(props.commands, "table.align", "table.cell.vAlign")) {
+	if (has(props.commands, "table.align", "table.cell.vAlign", "table.cell.textDirection")) {
 		groups.push({
 			id: "alignment",
 			label: t("previewOfficeRibbonAlignment"),
 			icon: AlignCenterIcon,
-			width: 90,
+			width: 132,
 			priority: 2,
 			content: <TableAlignment {...props} />
 		})

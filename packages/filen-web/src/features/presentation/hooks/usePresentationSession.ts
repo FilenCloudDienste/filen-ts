@@ -92,6 +92,9 @@ export interface PresentationEditor {
 	readonly slides: PresentationSlideCommands
 	// What the overlay's save calls (the editor puts it in the overlay's ref while the deck can be saved).
 	readonly saveSource: PresentationSaveSource | undefined
+	// Text typed outside the text editor (an Outline view field) and not sent yet: `flush` sends it (its command's
+	// answer, or undefined when nothing was pending), and every save runs it first. Answers the release.
+	readonly holdDraft: (flush: () => Promise<unknown> | undefined) => () => void
 }
 
 // The slide commands on the selection (the rail's, the ribbon's and the keys').
@@ -124,6 +127,8 @@ export interface PresentationEditorView {
 	// Show tab).
 	readonly startShowFrom: (from?: ShowFrom) => void
 	readonly startPresenter?: (from: ShowFrom) => void
+	// Rehearse Timings (the Slide Show tab).
+	readonly startRehearsal?: () => void
 	// Saves now (the overlay's save, as Mod+S).
 	readonly save: () => void
 	// Opens the section dialog for a new section at the current slide, or to rename its section.
@@ -134,7 +139,14 @@ export interface PresentationEditorView {
 	readonly zoom: PresentationZoomView
 	// The Slide Master view (View ▸ Slide Master).
 	readonly master: PresentationMasterView
+	// View ▸ Presentation Views: Normal, Outline View or Slide Sorter.
+	readonly mode: PresentationViewMode
+	readonly setMode: (mode: PresentationViewMode) => void
 }
+
+// Normal: the slide with its rail; outline: the slides' titles and body text as one outline beside the slide; sorter:
+// the slides as a grid of thumbnails in place of the slide.
+export type PresentationViewMode = "normal" | "outline" | "sorter"
 
 // The Slide Master view: the masters and layouts in the rail, one of them on the canvas, and its commands (the Slide
 // Master tab's).
@@ -153,6 +165,8 @@ export interface PresentationMasterView {
 	readonly askRename: () => void
 	readonly insertPlaceholder: (kind: MasterPlaceholderKind) => void
 	readonly toggleTitle: () => void
+	// A master's text placeholder (a layout's are inserted as placeholders).
+	readonly toggleText: () => void
 	readonly toggleFooters: () => void
 }
 
@@ -271,6 +285,7 @@ export function usePresentationSession({
 		anchor: undefined
 	})
 	const [saving, setSaving] = useState(false)
+	const [drafts] = useState(() => new Set<() => Promise<unknown> | undefined>())
 	// The saved file's range port belongs to this editor: closed when it unmounts.
 	const [token] = useState(() => crypto.randomUUID())
 	const slides = deck.slides
@@ -315,6 +330,7 @@ export function usePresentationSession({
 		session === undefined
 			? undefined
 			: async ({ auto }) => {
+					await Promise.all(Array.from(drafts, flush => flush() ?? Promise.resolve()))
 					await text?.flush()
 
 					const edits = presentationSaveEdits(
@@ -578,6 +594,13 @@ export function usePresentationSession({
 		store,
 		document: deck,
 		saveSource,
+		holdDraft: flush => {
+			drafts.add(flush)
+
+			return () => {
+				drafts.delete(flush)
+			}
+		},
 		slides: commands,
 		editable,
 		current,

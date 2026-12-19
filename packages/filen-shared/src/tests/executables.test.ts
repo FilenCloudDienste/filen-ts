@@ -49,6 +49,15 @@ describe("isExecutableName", () => {
 		expect(isExecutableName("setup.exe . ")).toBe(true)
 	})
 
+	it("reads a long run of dots and spaces in linear time", () => {
+		const run = " .".repeat(200_000)
+		const started = performance.now()
+
+		expect(isExecutableName(`a${run}b`)).toBe(false)
+		expect(isExecutableName(`setup.exe${run}`)).toBe(true)
+		expect(performance.now() - started).toBeLessThan(1000)
+	})
+
 	it("reads an NTFS stream name as the file it names", () => {
 		expect(isExecutableName("setup.exe:x")).toBe(true)
 		expect(isExecutableName("setup.exe::$DATA")).toBe(true)

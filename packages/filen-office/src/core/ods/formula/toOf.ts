@@ -1,14 +1,15 @@
 import { SHEET_MAX_FORMULA_TEXT } from "../../sheet/protocol"
 import { columnName } from "../../sheet/refs/cellRef"
-import { referenceSpans, referenceText, withoutPrefix, type RefArea, type ReferenceSpan } from "../../sheet/refs/formulaRefs"
+import { referenceText, sheetSpanReferences, withoutPrefix, type RefArea, type SheetSpanReference } from "../../sheet/refs/formulaRefs"
 import { OPENFORMULA_NAMES } from "./functions.generated"
 import { translateFormula, type Translated } from "./toXlsx"
 
 // The store's formula grammar (SpreadsheetML file syntax without "=") as OpenFormula (ODF 1.3 Part 4), the inverse of
 // toXlsx: references A1 Sheet!A1:B2 become [.A1] [$Sheet.A1:.B2], "," between arguments ";", array rows "|", Excel's
 // union "," inside parentheses "~" and its intersection (a space) "!", and functions take OpenFormula's names
-// (functions.generated.ts). A formula is written only when reading it back gives what it was: anything else is
-// refused with a reason (structured, external and 3-D references among them, which an .ods cannot hold).
+// (functions.generated.ts), and a 3-D reference Jan:Mar!A1:B2 [$Jan.A1:$Mar.B2] (Part 4 §5.8). A formula is written
+// only when reading it back gives what it was: anything else is refused with a reason (structured and external
+// references among them, which an .ods cannot hold).
 
 const PREFIX = /^_xlfn\.(?:_xlws\.)?/i
 // The sign guard toXlsx writes for Part 4's CEILING and FLOOR (§6.17.1, §6.17.3), the mode's error guard optional.
@@ -56,18 +57,39 @@ function end(area: RefArea, start: boolean): string {
 	return colText + rowText
 }
 
-export function openFormulaReference(span: { readonly sheet: string | null; readonly area: RefArea }): string {
+// A reference in brackets; a 3-D one names its sheet at each end, a single cell as a range of that cell on each.
+export function openFormulaReference(span: {
+	readonly sheet: string | null
+	readonly lastSheet?: string | null
+	readonly area: RefArea
+}): string {
 	const sheet = span.sheet === null ? "" : `$${ofSheetName(span.sheet)}`
 	const area = span.area
+	const lastSheet = span.lastSheet ?? null
+
+	if (lastSheet !== null) return `[${sheet}.${end(area, true)}:$${ofSheetName(lastSheet)}.${end(area, false)}]`
+
 	const range = area.kind !== "cell" || area.range
 
 	return range ? `[${sheet}.${end(area, true)}:.${end(area, false)}]` : `[${sheet}.${end(area, true)}]`
 }
 
+// A range of one cell, both ends written alike, as that cell: a 3-D span's ends name one cell either way.
+function oneCell(area: RefArea): RefArea {
+	return area.kind === "cell" &&
+		area.range &&
+		area.startRow === area.endRow &&
+		area.startCol === area.endCol &&
+		area.startRowAbs === area.endRowAbs &&
+		area.startColAbs === area.endColAbs
+		? { ...area, range: false }
+		: area
+}
+
 // The formula with every reference spelled one way (sheet names quoted only where needed, letters upper case) and
 // every function name upper case: two spellings of one formula compare equal.
 export function canonicalFormula(text: string): string {
-	const spans = referenceSpans(text)
+	const spans = sheetSpanReferences(text)
 	let out = ""
 	let at = 0
 	let span = 0
@@ -76,7 +98,7 @@ export function canonicalFormula(text: string): string {
 		const next = spans[span]
 
 		if (next !== undefined && next.start === at) {
-			out += referenceText(next.area, next.sheet)
+			out += referenceText(next.lastSheet === null ? next.area : oneCell(next.area), next.sheet, next.lastSheet)
 			at = next.end
 			span++
 
@@ -160,17 +182,17 @@ const GUARD = /^SIGN\((.*?)\)\*SIGN\((.*?)\)(?:\*\(\((.*?)\)\*0\+1\))?<0$/s
 
 class Writer {
 	private readonly text: string
-	private readonly spans: readonly ReferenceSpan[]
+	private readonly spans: readonly SheetSpanReference[]
 	private readonly options: Options
 
 	constructor(text: string, options: Options) {
 		this.text = text
-		this.spans = referenceSpans(text)
+		this.spans = sheetSpanReferences(text)
 		this.options = options
 	}
 
 	// The span starting at `at`, if any (spans are few and ordered).
-	private spanAt(at: number): ReferenceSpan | undefined {
+	private spanAt(at: number): SheetSpanReference | undefined {
 		for (const span of this.spans) {
 			if (span.start === at) return span
 			if (span.start > at) return undefined
@@ -274,8 +296,8 @@ class Writer {
 				at++
 				operandEnd = true
 			} else if (c === "[" || c === "@" || c === "!" || c === "'") {
-				// Structured, external, 3-D and spill references, sheet-scoped names and the implicit intersection: none
-				// has an OpenFormula form an .ods reads back.
+				// Structured, external and spill references, sheet-scoped names and the implicit intersection: none has
+				// an OpenFormula form an .ods reads back.
 				return { refused: "reference" }
 			} else if (c === "#") {
 				const match = /^#(?:NULL!|DIV\/0!|VALUE!|REF!|NAME\?|NUM!|N\/A|GETTING_DATA)/.exec(text.slice(at, to))

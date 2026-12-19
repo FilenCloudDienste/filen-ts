@@ -334,6 +334,12 @@ export const previewDocxEditor = {
 	previewDocxMarkSectionOddPage: "Section Break (Odd Page)",
 	/** Docx editor, formatting marks shown — label of a section break after which the next section starts in the next column */
 	previewDocxMarkSectionNextColumn: "Section Break (Next Column)",
+	/** Docx editor — what a screen reader announces for a footnote reference in the text, followed by its number (e.g. "Footnote 1") */
+	previewDocxReadFootnote: "Footnote",
+	/** Docx editor — what a screen reader announces for an endnote reference in the text, followed by its number (e.g. "Endnote 1") */
+	previewDocxReadEndnote: "Endnote",
+	/** Docx editor — what a screen reader announces where a comment is anchored in the text */
+	previewDocxReadComment: "Comment",
 	/** Docx editor — screen reader description of the document's editing area: Tab works as in Word instead of moving focus, Escape leaves (from a header, footer or note it first goes back to the body text) */
 	previewDocxEditorKeys: "Tab inserts a tab or moves to the next table cell. Press Escape to leave the editor.",
 	/** Docx editor — bar above a document Word protects with a password to modify (w:writeProtection): it opens view-only until the password is given */
@@ -373,6 +379,32 @@ export const previewDocxEditor = {
 	previewDocxNavigation: "Navigation",
 	/** Docx editor — View tab: label of the toggle showing the Navigation pane (Word's "Navigation Pane" check box) */
 	previewDocxNavigationPane: "Navigation pane",
+	/** Docx editor — View tab toggle showing the rulers above and left of the pages (Word's "Ruler" check box); accessible name of the horizontal ruler */
+	previewDocxRuler: "Ruler",
+	/** Docx editor — accessible name of the vertical ruler left of the pages */
+	previewDocxRulerVertical: "Vertical ruler",
+	/** Docx editor, ruler — the marker setting the first line's indent */
+	previewDocxRulerFirstLine: "First line indent",
+	/** Docx editor, ruler — the marker setting the indent of the lines after the first */
+	previewDocxRulerHanging: "Hanging indent",
+	/** Docx editor, ruler — the marker setting the paragraph's left indent */
+	previewDocxRulerLeftIndent: "Left indent",
+	/** Docx editor, ruler — the marker setting the paragraph's right indent */
+	previewDocxRulerRightIndent: "Right indent",
+	/** Docx editor, ruler — the boundary setting the page's left margin */
+	previewDocxRulerMarginLeft: "Left margin",
+	/** Docx editor, ruler — the boundary setting the page's right margin */
+	previewDocxRulerMarginRight: "Right margin",
+	/** Docx editor, ruler — the boundary setting the page's top margin */
+	previewDocxRulerMarginTop: "Top margin",
+	/** Docx editor, ruler — the boundary setting the page's bottom margin */
+	previewDocxRulerMarginBottom: "Bottom margin",
+	/** Docx editor, ruler — a tab stop marker; {{alignment}} is Left, Center, Right, Decimal or Bar */
+	previewDocxRulerTabStop: "{{alignment}} tab stop",
+	/** Docx editor, ruler — the button left of the ruler choosing the kind of tab stop a click on the ruler sets; {{alignment}} is the current kind */
+	previewDocxRulerTabSelector: "Tab stop type: {{alignment}}. Click to change it, click the ruler to set a stop",
+	/** Docx editor, ruler — a marker's position; {{unit}} is in or cm */
+	previewDocxRulerValue: "{{value}} {{unit}}",
 	/** Docx editor, Navigation pane — button closing the pane */
 	previewDocxNavigationClose: "Close navigation pane",
 	/** Docx editor, Navigation pane — placeholder and accessible name of the search box (Ctrl+F focuses it) */
@@ -471,6 +503,8 @@ export const previewDocxEditor = {
 	previewDocxKeyPageNumber: "Insert page number",
 	/** Shortcuts list, Word — key that inserts a page break */
 	previewDocxKeyPageBreak: "Insert page break",
+	/** Shortcuts list, Word — key that inserts a column break */
+	previewDocxKeyColumnBreak: "Insert column break",
 	/** Shortcuts list, Word — key that inserts a section break starting on the next page */
 	previewDocxKeySectionBreak: "Insert section break (next page)",
 	/** Shortcuts list, Word — key that inserts a footnote */

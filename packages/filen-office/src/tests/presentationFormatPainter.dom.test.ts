@@ -60,6 +60,7 @@ function seed(shape: ShapeRef, runs: readonly RunProps[]): TextSeed {
 		shape,
 		revision: 0,
 		body: BODY,
+		chain: [],
 		resolved: [{ pPr: {}, runs }],
 		page: {} as TextSeed["page"],
 		layout: {} as TextSeed["layout"],

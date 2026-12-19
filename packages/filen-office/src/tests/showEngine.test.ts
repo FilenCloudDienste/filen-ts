@@ -5,7 +5,7 @@ import { bytesSource } from "../core/opc/index"
 import { DEFAULT_PRESENTATION_BUDGETS } from "../core/presentation/budget"
 import { slideRef, type ShapeNode, type SlideNode } from "../core/presentation/model"
 import type { SlideLayer, SlideRender } from "../core/presentation/output"
-import { drawingData } from "../core/presentation/render/slide"
+import { drawingDataOf as compactDrawing, type DrawingData } from "../core/drawingml/data"
 import { SERVICES, type CallContext, type EngineSession } from "../dom/presentation/engine"
 import { openOdpCapability } from "../dom/presentation/engine/open/odp"
 import { openPptxCapability } from "../dom/presentation/engine/open/pptx"
@@ -139,11 +139,11 @@ function nodeOf(shapes: readonly ShapeNode[]): SlideNode {
 
 const SLIDE = { w: 960, h: 540 }
 
-function drawingDataOf(list: DrawingList, width: number, height: number): ReturnType<typeof drawingData> {
+function drawingDataOf(list: DrawingList, width: number, height: number): DrawingData {
 	list.width = width
 	list.height = height
 
-	return drawingData(list)
+	return compactDrawing(list)
 }
 
 describe("planRuns shape lookup", () => {

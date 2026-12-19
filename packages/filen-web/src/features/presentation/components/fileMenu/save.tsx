@@ -28,6 +28,8 @@ export interface PresentationFileMenuContext {
 	readonly saveCopy?: LegacySaveCopy
 	// The body being typed in: sent to the deck before a conversion reads it (as Save sends it).
 	readonly text?: Pick<PresentationTextFlush, "flush">
+	// Opens the Encrypt with password dialog (the menu holds it: it outlives the menu's entries).
+	readonly protect?: () => void
 }
 
 export interface PresentationFileMenuEntryProps {

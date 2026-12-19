@@ -32,13 +32,15 @@ import {
 	type TabStop,
 	type TextStyle
 } from "../../text/index"
-import { DECORATION_FLOATS, DecorationFloat } from "../../text/displayList"
+import { DECORATION_FLOATS, DecorationFloat, FRAGMENT_KIND_MASK, FragmentKind } from "../../text/displayList"
 import { PresentationError, type Action, type ParaProps, type RunProps } from "../model"
-import type { RenderEffects, TextPage } from "../output"
+import type { RenderEffects, TextMath, TextPage } from "../output"
 import { AutonumberCounters, autonumberText } from "./autonum"
 import { resolveTextEffects, resolveTextFill, resolveTextLine } from "./color"
 import { fieldText, type FieldContext } from "./fields"
-import { assemblePage, PICTURE_BULLET_OBJECT, type PageObjects } from "./page"
+import { mathBox } from "../../docx/layout/math"
+import { isDisplayOmml, ommlMathTree } from "../math"
+import { assemblePage, MATH_OBJECT, PICTURE_BULLET_OBJECT, type PageObjects } from "./page"
 import type { ResolvedBody, ResolvedParagraph, TextFonts } from "./resolve"
 import { lineSpacing, paragraphSpace, PT_PX } from "./spacing"
 import { mirrorLines, splitUpright, stackUpright, turnOf } from "./vertical"
@@ -213,6 +215,13 @@ function scaledMetrics(metrics: NonNullable<ResolvedFont["metrics"]>, scale: num
 	)
 }
 
+interface SessionMath extends TextMath {
+	readonly paragraph: number
+	readonly width: number
+	readonly ascent: number
+	readonly descent: number
+}
+
 // Per layout call: the style table, the page tables and the interning of both.
 class Session {
 	readonly styles: StyleTable
@@ -225,6 +234,8 @@ class Session {
 	readonly linkInts: number[] = []
 	// Picture bullets: the paragraph, its marker's style and the image part (drawn over the marker's place).
 	readonly pictureBullets: { readonly paragraph: number; readonly style: number; readonly part: string }[] = []
+	// Equations laid out as inline boxes (the box's object id indexes this): drawn over their boxes.
+	readonly maths: SessionMath[] = []
 	// Per style id, the run's font size as drawn before any superscript or subscript reduction (px): percentage
 	// paragraph spacing is taken from it.
 	readonly sizes: number[] = []
@@ -648,6 +659,11 @@ function appendRuns(
 			continue
 		}
 
+		if (run.kind === "math" && appendMath(session, builder, run.omml, run.rPr, source)) {
+			runEnds.push(builder.length)
+			continue
+		}
+
 		const props = run.kind === "opaque" ? paragraph.defRPr : run.rPr
 		// A field's names in its run's language (a:rPr@lang, the paragraph's and the chain's merged in).
 		const text = run.kind === "fld" ? fieldText(run.type, run.text, fields, props.lang) : run.text
@@ -681,6 +697,51 @@ function appendRuns(
 	}
 }
 
+// An equation as an inline box of its laid-out size, in its run's font and colour; false when it has no tree (its
+// text is laid out instead).
+function appendMath(session: Session, builder: ParagraphBuilder, omml: string, rPr: RunProps, source: number): boolean {
+	const tree = ommlMathTree(omml)
+
+	if (tree === undefined) return false
+
+	const style = session.look(rPr, "latin")
+	const size = session.sizes[style] ?? 0
+	const font = session.styles.fontKey[style] ?? 0
+	const cache = session.env.cache
+	const display = isDisplayOmml(omml)
+	const box = mathBox(tree, size, display, (text, at) => (size > 0 ? (cache.width(font, text, 0, text.length) * at) / size : 0))
+	const id = session.maths.length
+
+	session.maths.push({
+		tree,
+		size,
+		color: session.docxStyles[style]?.color ?? "",
+		display,
+		paragraph: source,
+		width: box.width,
+		ascent: box.ascent,
+		descent: box.descent
+	})
+	builder.object(style, box.width, box.ascent, box.descent, id)
+
+	return true
+}
+
+// m:oMathParaPr's m:jc: a paragraph that is one equation on its own line is aligned as the equation says (centred
+// unless it says otherwise), whatever a:pPr@algn says, as PowerPoint draws it.
+function equationAlignment(paragraph: ResolvedParagraph): number | undefined {
+	let align: string | undefined
+
+	for (const run of paragraph.runs) {
+		if (run.kind === "r" && run.text === "") continue
+		if (run.kind !== "math" || align !== undefined || !isDisplayOmml(run.omml)) return undefined
+
+		align = ommlMathTree(run.omml)?.attributes?.align ?? "centerGroup"
+	}
+
+	return align === undefined ? undefined : align === "left" ? Alignment.START : align === "right" ? Alignment.END : Alignment.CENTER
+}
+
 function geometryOf(
 	paragraph: ResolvedParagraph,
 	left: number,
@@ -690,7 +751,7 @@ function geometryOf(
 ): ParagraphGeometry {
 	const pPr: ParaProps = paragraph.pPr
 	const rtl = pPr.rtl === true
-	let alignment = ALIGNMENT[pPr.algn ?? "l"] ?? Alignment.START
+	let alignment = equationAlignment(paragraph) ?? ALIGNMENT[pPr.algn ?? "l"] ?? Alignment.START
 
 	// a:pPr@algn names physical sides; core/text's START is the right edge of a right-to-left paragraph.
 	if (rtl && alignment === Alignment.START) alignment = Alignment.END
@@ -973,8 +1034,8 @@ function layoutAt(
 
 	const laid = sideways ? splitUpright(out, texts, session) : out
 	const assembled = stacked
-		? stackUpright(out, texts, session, frameWidth, frameHeight, vertical === "wordArtVert")
-		: assemblePage(laid, texts, session, frameWidth, frameHeight, pictureBullets(laid, session))
+		? stackUpright(out, texts, session, frameWidth, frameHeight, vertical === "wordArtVert", layout => equationObjects(layout, session))
+		: assemblePage(laid, texts, session, frameWidth, frameHeight, pageObjects(laid, session))
 	const page = prefixes.some(length => length > 0) ? { ...assembled, markers: prefixes.slice() } : assembled
 
 	runStarts[resolved.paragraphs.length] = runEnds.length
@@ -1001,16 +1062,85 @@ export type { Session as BodySession }
 const PICTURE_BULLET_SCALE = 0.7
 const PICTURE_BULLET_RISE = 0.22
 
-// The picture bullets of a laid-out body as page objects (PICTURE_BULLET_OBJECT, id = index into the page's
-// images): each square over its marker's place on its paragraph's first line.
-function pictureBullets(out: TextLayout, session: Session): PageObjects | undefined {
-	const bullets = session.pictureBullets
-
-	if (bullets.length === 0) return undefined
-
+// The objects of a laid-out body: its picture bullets, then its equations.
+function pageObjects(out: TextLayout, session: Session): PageObjects | undefined {
 	const floats: number[] = []
 	const ints: number[] = []
+	const images = pictureBullets(out, session, floats, ints)
+	const bullets = floats.length / 4
+	const maths = mathObjects(out, session, floats, ints)
+
+	if (floats.length === 0) return undefined
+
+	const kinds = new Uint8Array(floats.length / 4).fill(MATH_OBJECT)
+
+	kinds.fill(PICTURE_BULLET_OBJECT, 0, bullets)
+
+	return {
+		floats: Float32Array.from(floats),
+		ints: Int32Array.from(ints),
+		kinds,
+		images,
+		...(maths.length === 0 ? {} : { maths })
+	}
+}
+
+// The equations of a laid-out body as its page objects (stacked text draws no picture bullet).
+function equationObjects(out: TextLayout, session: Session): PageObjects | undefined {
+	const floats: number[] = []
+	const ints: number[] = []
+	const maths = mathObjects(out, session, floats, ints)
+
+	return maths.length === 0
+		? undefined
+		: {
+				floats: Float32Array.from(floats),
+				ints: Int32Array.from(ints),
+				kinds: new Uint8Array(maths.length).fill(MATH_OBJECT),
+				images: [],
+				maths
+			}
+}
+
+// The equations of a laid-out body as page objects (MATH_OBJECT, id = index into the page's maths): each over its
+// inline box on its line.
+function mathObjects(out: TextLayout, session: Session, floats: number[], ints: number[]): TextMath[] {
+	const maths: TextMath[] = []
+
+	if (session.maths.length === 0) return maths
+
+	for (let line = 0; line < out.lineCount; line++) {
+		const first = out.lineInts[line * LINE_INTS + LineInt.FIRST_FRAGMENT] ?? 0
+		const count = out.lineInts[line * LINE_INTS + LineInt.FRAGMENT_COUNT] ?? 0
+		const baseline = out.lineFloats[line * LINE_FLOATS + LineFloat.BASELINE] ?? 0
+
+		for (let k = first; k < first + count; k++) {
+			if (((out.fragmentInts[k * FRAGMENT_INTS + FragmentInt.INFO] ?? 0) & FRAGMENT_KIND_MASK) !== FragmentKind.OBJECT) continue
+
+			const math = session.maths[out.fragmentInts[k * FRAGMENT_INTS + FragmentInt.AUX] ?? -1]
+
+			if (math === undefined) continue
+
+			const x = out.fragmentFloats[k * FRAGMENT_FLOATS + FragmentFloat.X] ?? 0
+
+			floats.push(x, baseline - math.ascent, math.width, math.ascent + math.descent)
+			// Layer 1: the page's text layer.
+			ints.push(maths.length, 1, math.paragraph)
+			maths.push({ tree: math.tree, size: math.size, color: math.color, display: math.display })
+		}
+	}
+
+	return maths
+}
+
+// The picture bullets of a laid-out body as page objects (PICTURE_BULLET_OBJECT, id = index into the page's
+// images, returned): each square over its marker's place on its paragraph's first line.
+function pictureBullets(out: TextLayout, session: Session, floats: number[], ints: number[]): string[] {
+	const bullets = session.pictureBullets
 	const images: string[] = []
+
+	if (bullets.length === 0) return images
+
 	const parts = new Map<string, number>()
 
 	// Each paragraph's first line, found in one pass: the lines need not ascend by paragraph (sideways text is split
@@ -1056,14 +1186,7 @@ function pictureBullets(out: TextLayout, session: Session): PageObjects | undefi
 		}
 	}
 
-	return images.length === 0
-		? undefined
-		: {
-				floats: Float32Array.from(floats),
-				ints: Int32Array.from(ints),
-				kinds: new Uint8Array(floats.length / 4).fill(PICTURE_BULLET_OBJECT),
-				images
-			}
+	return images
 }
 
 // What a paragraph keeps on one line, as [start, end) pairs into `out` (reused): its marker (`prefix` long) with the

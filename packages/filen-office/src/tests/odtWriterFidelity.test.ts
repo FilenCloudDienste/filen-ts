@@ -80,13 +80,18 @@ describe("ODT writer fidelity", () => {
 				body: '<text:p text:style-name="P1">Dropped capital paragraph</text:p>'
 			},
 			async e => {
-				select(e, paragraphAt(e, 0) + 2)
+				// The drop cap's letter is a paragraph of its own: the text after it is the second.
+				select(e, paragraphAt(e, 1) + 2)
 				await e.editor.execute({ type: "align.center" })
 			}
 		)
 		const xml = await zipPartText(bytes)
-		const used = /<text:p text:style-name="([^"]+)">Dropped/u.exec(xml)?.[1]
+		const used = /<text:p text:style-name="([^"]+)">Dropped capital paragraph<\/text:p>/u.exec(xml)?.[1]
+		expect(used).toBeDefined()
 		expect(new RegExp(`<style:style style:name="${used}"[^>]*>(?:(?!</style:style>).)*<style:drop-cap`, "u").test(xml)).toBe(true)
+		expect(new RegExp(`<style:style style:name="${used}"[^>]*>(?:(?!</style:style>).)*fo:text-align="center"`, "u").test(xml)).toBe(
+			true
+		)
 	})
 	it("bulleting a middle item keeps the numbering after it continuing (ODF 1.3 Part 3 §19.786: only the preceding list continues)", async () => {
 		const LS =

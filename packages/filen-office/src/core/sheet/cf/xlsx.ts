@@ -106,6 +106,64 @@ export function conditionalFormats(context: SheetReadContext<XlsxDocument>, shee
 	return stateOf(document).formats.get(document.workbook, model, context.version)
 }
 
+// What the sheet's conditional formats show on the cells of `range`: `visit` for each cell a rule holds on, as its
+// tile shows it (outside a session call too: an edit's handler), the look holding on `rows` cells down from the one
+// named (blank cells past the last value read alike, visited once). False when a cell's look cannot be told here.
+export function sheetLooks(
+	document: XlsxDocument,
+	model: XlsxSheetModel,
+	range: SheetRange,
+	visit: (row: number, col: number, look: CfLook, rows: number) => void
+): boolean {
+	const formats = stateOf(document).formats.current(document.workbook, model)
+
+	if (formats === null) return true
+
+	const store = model.store as SheetStore
+
+	// Blank cells past the store's extent too: a rule may hold on a blank (containsBlanks, a formula, a comparison).
+	return formats.looksOver(
+		range,
+		(row, col) => {
+			const slot = store.locate(row, col)
+
+			return slot < 0 ? null : slotValue(document, model, row, col, slot)
+		},
+		store.rowExtent,
+		color => {
+			const rgb = document.styles.color(color ?? undefined)
+
+			return rgb < 0 ? 0 : rgb
+		},
+		model.view.rightToLeft,
+		visit
+	)
+}
+
+// The fill colour a look gives a cell (as its render style's fill: null for none or a patterned fill), or undefined
+// when it gives none.
+export function lookFill(document: XlsxDocument, look: CfLook): number | null | undefined {
+	if (look.fill === null) return undefined
+	if (look.fill.kind === "solid") return look.fill.rgb
+
+	const style: Building = {}
+
+	applyFill(style, look.fill.fill, color => document.styles.color(color))
+
+	return style.fill ?? null
+}
+
+// The font colour a look gives a cell, or undefined when it gives none (an automatic colour leaves the cell's).
+export function lookFontColor(document: XlsxDocument, look: CfLook): number | undefined {
+	const color = look.font?.color
+
+	if (color === undefined || color.auto === true) return undefined
+
+	const rgb = document.styles.color(color)
+
+	return rgb < 0 ? undefined : rgb
+}
+
 function formatOptions(document: XlsxDocument): NumFmtOptions {
 	const locale = document.numFmtLocale
 

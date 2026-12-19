@@ -3,7 +3,19 @@ import { useTranslation } from "react-i18next"
 import { NetworkIcon } from "lucide-react"
 import { toast } from "sonner"
 import { cn } from "@filen/shared"
-import type { DeckOp, InsertedImage, ShapeNode, ShapeRef, SlideRef, SmartArtDefRef, SmartArtOp } from "@filen/office/core/presentation"
+import {
+	smartArtToShapesOp,
+	smartArtToTextOp,
+	textToSmartArtOp,
+	type DeckOp,
+	type InsertedImage,
+	type ShapeNode,
+	type ShapeRef,
+	type SlideRef,
+	type SmartArtDefRef,
+	type SmartArtOp,
+	type Xfrm
+} from "@filen/office/core/presentation"
 import {
 	SMARTART_LAYOUTS,
 	type SmartArtCategory,
@@ -348,14 +360,16 @@ export function addNodeOp(
 	return { family: "smartart", kind: "addNode", target, relativeTo: node.id, position, id, ...extra }
 }
 
-// One command for `op` and the pane's unsent text before it (one undo step). True when it applied.
+// One command for `op` and the pane's unsent text before it (one undo step); `op` as a function is made knowing that
+// text. True when it applied.
 export async function runSmartArtOp(
 	editor: Pick<PresentationRibbonEditor, "command">,
-	op: SmartArtOp,
+	op: DeckOp | ((draft: SmartArtOp | undefined) => DeckOp),
 	focus?: { readonly node: string; readonly caret: number | "end" }
 ): Promise<boolean> {
 	const draft = smartArtPane.takeDraft()
-	const sent: DeckOp = draft === undefined ? op : { family: "batch", kind: "batch", ops: [draft.op, op] }
+	const made = typeof op === "function" ? op(draft?.op) : op
+	const sent: DeckOp = draft === undefined ? made : { family: "batch", kind: "batch", ops: [draft.op, made] }
 	let ok = false
 
 	try {
@@ -378,7 +392,9 @@ const EMPTY_SELECTION: PresentationRibbonEditor["selection"] = {
 	toggle: () => undefined,
 	clear: () => undefined,
 	selectNew: () => () => undefined,
-	reconcile: () => undefined
+	reconcile: () => undefined,
+	crop: () => undefined,
+	endCrop: () => undefined
 }
 
 export interface SmartArtDiagram {
@@ -672,18 +688,131 @@ export function SmartArtPreviewCanvas({
 	)
 }
 
+// ---- conversions -------------------------------------------------------------------------------------------------
+
+// Where a shape of the slide is among its siblings (back to front), as the worker holds the slide: a conversion puts
+// what it makes there. Undefined for a shape inside a group, or one the slide no longer has.
+async function slideIndex(session: Pick<PresentationSessionApi, "outline">, target: ShapeRef): Promise<number | undefined> {
+	const outline = await session.outline(target.slide)
+	const index = outline.shapes.findIndex(shape => shape.id === target.id)
+
+	return index < 0 ? undefined : index
+}
+
+function defaultName(kind: string, id: number): string {
+	return `${kind} ${String(Math.max(1, id - 1))}`
+}
+
+// The outline with the pane's unsent text of a node in it.
+function draftedNodes(nodes: SmartArtInfo["nodes"], target: ShapeRef, draft: SmartArtOp | undefined): SmartArtInfo["nodes"] {
+	if (draft?.kind !== "setNodeText" || !sameShape(draft.target, target)) return nodes
+
+	return nodes.map(node => (node.id === draft.node ? { ...node, text: draft.text } : node))
+}
+
+// Convert to Text or to Shapes (SmartArt Design ▸ Convert): the diagram replaced in its place, one undo step; the
+// pane's unsent text goes first. The outline is read again (after the pane's text a blur sent), not taken from the
+// pane, which keeps an older one while a re-read is pending. The shapes are laid out by the worker from the diagram it
+// holds, so the unsent text is sent (a step of its own) and answered before they are read. True when it applied.
+export async function convertSmartArt(
+	editor: Pick<PresentationRibbonEditor, "command" | "session">,
+	target: ShapeRef,
+	box: Xfrm,
+	to: "text" | "shapes"
+): Promise<boolean> {
+	try {
+		if (to === "text") {
+			const [index, info] = await Promise.all([slideIndex(editor.session, target), editor.session.smartArtInfo(target)])
+
+			if (index === undefined) return false
+
+			return await runSmartArtOp(editor, draft =>
+				smartArtToTextOp(
+					target.slide,
+					target.id,
+					index,
+					box,
+					draftedNodes(info.nodes, target, draft),
+					defaultName("TextBox", target.id)
+				)
+			)
+		}
+
+		const index = await slideIndex(editor.session, target)
+
+		if (index === undefined) return false
+
+		const draft = smartArtPane.takeDraft()
+
+		if (draft !== undefined) {
+			let sent = false
+
+			try {
+				sent = (await editor.command(draft.op)).ok
+			} finally {
+				draft.settled(sent)
+			}
+
+			if (!sent) return false
+		}
+
+		const op = smartArtToShapesOp(
+			target.slide,
+			target.id,
+			index,
+			await editor.session.smartArtShapes(target, { group: defaultName("Group", target.id), shape: "Shape" })
+		)
+
+		return await runSmartArtOp(editor, op)
+	} catch (error) {
+		log.warn("pptx", "SmartArt graphic not converted", { error, to })
+
+		return false
+	}
+}
+
+// Convert to SmartArt (Home ▸ Paragraph): the text shape replaced in its place by a diagram of `layout` whose nodes are
+// its paragraphs, one undo step. True when it applied.
+async function convertTextToSmartArt(
+	editor: Pick<PresentationRibbonEditor, "command" | "session" | "text">,
+	from: ShapeRef,
+	box: Xfrm,
+	layout: SmartArtLayoutEntry,
+	name: string
+): Promise<boolean> {
+	try {
+		// The open body's typing first: the nodes are its text as sent.
+		await editor.text?.flush()
+
+		const [index, seed] = await Promise.all([slideIndex(editor.session, from), editor.session.textSeed(from)])
+
+		if (index === undefined) return false
+
+		const op = textToSmartArtOp(from.slide, from.id, index, box, seed.body, { uniqueId: layout.uniqueId, source: "gallery" }, name)
+
+		return (await editor.command(op)).ok
+	} catch (error) {
+		log.warn("pptx", "text not converted to a SmartArt graphic", { error })
+
+		return false
+	}
+}
+
 // ---- the gallery -------------------------------------------------------------------------------------------------
 
 function SmartArtGalleryDialog({
 	editor,
 	slide,
 	before,
+	convert,
 	onClose
 }: {
 	editor: PresentationRibbonEditor
 	slide: SlideRef
 	// The slide's top-level shapes before the insert (the new graphic is selected once the next render has it).
 	before: readonly number[]
+	// Convert to SmartArt: the text shape the chosen layout replaces (its id and box), instead of an insert.
+	convert?: { readonly id: number; readonly box: Xfrm }
 	onClose: () => void
 }) {
 	const { t } = useTranslation("preview")
@@ -702,6 +831,18 @@ function SmartArtGalleryDialog({
 	]
 	const insert = (layout: SmartArtLayoutEntry): void => {
 		onClose()
+
+		if (convert !== undefined) {
+			void convertTextToSmartArt(editor, { slide, id: convert.id }, convert.box, layout, t("previewPptxSmartArtDefaultName")).then(
+				ok => {
+					if (ok) smartArtPane.setOpen(true)
+					else toast.error(t("previewPptxSmartArtConvertFailed"))
+				}
+			)
+
+			return
+		}
+
 		const withdraw = editor.selection.selectNew(slide, before)
 
 		void editor.command(insertSmartArtOp(slide, editor.info.size, layout, t("previewPptxSmartArtDefaultName"))).then(result => {
@@ -715,9 +856,9 @@ function SmartArtGalleryDialog({
 			open
 			pending={false}
 			wide
-			title={t("previewPptxSmartArtGalleryTitle")}
-			description={t("previewPptxSmartArtGalleryDescription")}
-			submitLabel={t("previewPptxSmartArtGalleryInsert")}
+			title={t(convert === undefined ? "previewPptxSmartArtGalleryTitle" : "previewPptxSmartArtConvertTitle")}
+			description={t(convert === undefined ? "previewPptxSmartArtGalleryDescription" : "previewPptxSmartArtConvertDescription")}
+			submitLabel={t(convert === undefined ? "previewPptxSmartArtGalleryInsert" : "previewPptxSmartArtConvertSubmit")}
 			cancelLabel={t("previewPptxSmartArtCancel")}
 			canSubmit={entry !== undefined}
 			onOpenChange={open => {
@@ -835,6 +976,62 @@ function InsertSmartArtControl({ editor }: { editor: PresentationRibbonEditor })
 							editor={live}
 							slide={slide}
 							before={before}
+							onClose={close}
+						/>
+					))
+				}}
+			/>
+			{dialog.view}
+		</>
+	)
+}
+
+// The one shape selected on the slide itself that a Convert to SmartArt takes (one that holds text), else undefined.
+export function convertibleTextShape(
+	editor: Pick<PresentationRibbonEditor, "info" | "render">,
+	selection: { readonly slide: SlideRef | undefined; readonly ids: readonly number[] }
+): SlideShape | undefined {
+	if (!canInsertSmartArt(editor.info) || selection.slide === undefined) return undefined
+
+	const shapes = selectedShapes(editor.render, selection)
+	const only = shapes.length === 1 ? shapes[0] : undefined
+
+	return only !== undefined &&
+		only.parent === undefined &&
+		only.lock === undefined &&
+		(only.role === "shape" || only.role === "placeholder") &&
+		only.body !== undefined &&
+		only.line !== true
+		? only
+		: undefined
+}
+
+// Home ▸ Paragraph ▸ Convert to SmartArt: the gallery, whose chosen layout replaces the selected text shape by a
+// diagram of its paragraphs. Off unless one text shape of the slide is selected in a PowerPoint deck.
+export function ConvertToSmartArtButton({ editor }: { editor: PresentationRibbonEditor }) {
+	const { t } = useTranslation("preview")
+	const dialog = useRibbonDialog(editor)
+	const selection = useShapeSelection(editor.selection)
+	const shape = convertibleTextShape(editor, selection)
+	const slide = selection.slide
+
+	return (
+		<>
+			<RibbonButton
+				label={t("previewPptxSmartArtConvertToSmartArt")}
+				icon={<NetworkIcon />}
+				disabled={shape === undefined || slide === undefined || SMARTART_LAYOUTS.length === 0}
+				onClick={() => {
+					if (shape === undefined || slide === undefined) return
+
+					const convert = { id: shape.id, box: shape.xfrm }
+
+					dialog.open((live, close) => (
+						<SmartArtGalleryDialog
+							editor={live}
+							slide={slide}
+							before={[]}
+							convert={convert}
 							onClose={close}
 						/>
 					))

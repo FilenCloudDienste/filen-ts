@@ -1,9 +1,11 @@
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
+import { partKey } from "../core/opc/index"
 import { diagramRelationshipOwner } from "../core/presentation/edit/apply/smartart"
 import type { DeckOp } from "../core/presentation/edit/ops"
-import type { FrameRef, ShapeRef, SlideNode } from "../core/presentation/model"
+import { smartArtToShapesOp, smartArtToTextOp, textToSmartArtOp } from "../core/presentation/edit/commands/smartart"
+import type { FrameRef, ShapeNode, ShapeRef, SlideNode } from "../core/presentation/model"
 import { parseDataModel } from "../core/smartart/data"
 import { diagramFindTexts, diagramOutline, newDiagramData, withDrawingReference, type DiagramOutlineNode } from "../core/smartart/edit"
 import { emitDiagram } from "../core/smartart/emit"
@@ -12,7 +14,7 @@ import { parseLayoutDef } from "../core/smartart/layoutDef"
 import { encodeUtf8, parseXml, type XmlDocument } from "../core/xml/index"
 import { pptxParts } from "../dom/presentation/engine/open/pptx"
 import { sessionEdits } from "../dom/presentation/engine/edit"
-import { layoutEditedDiagrams, smartartCapability } from "../dom/presentation/engine/smartart"
+import { layoutEditedDiagrams, smartArtRenderer, smartartCapability } from "../dom/presentation/engine/smartart"
 import { editHarness, shapeById, type EditHarness } from "./presentationEditFixtures"
 import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
 import { danglingReferences, openDeck, partsOf, rebaseSession, saveEdits, text } from "./pptxWriteFixtures"
@@ -20,6 +22,7 @@ import { danglingReferences, openDeck, partsOf, rebaseSession, saveEdits, text }
 import { changes, odpApplier, odpDeck, openOdpDeck, saveDeck, slideAt } from "./odpWriteFixtures"
 import { diagramRenderer } from "./smartartDriveFixtures"
 import { measurer } from "./smartartFixtures"
+import { image } from "./presentationObjectsFixtures"
 
 // SmartArt edits through the edit session: each op one undo step that puts the diagram's parts back, Find & Replace in
 // one batch with the text bodies, saves that write an edited diagram into its own parts (with the drawing the
@@ -45,7 +48,7 @@ const PNG = new Uint8Array([
 	0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0
 ])
 
-function diagramDeck(options: { readonly picture?: boolean } = {}): Uint8Array {
+function diagramDeck(options: { readonly picture?: boolean; readonly backdrop?: boolean } = {}): Uint8Array {
 	const ids = { layout: { uniqueId: "urn:filen:smartart:layout:row", category: "list" } }
 	let data = newDiagramData(["One", "Two", "Three"], ids)
 
@@ -53,6 +56,13 @@ function diagramDeck(options: { readonly picture?: boolean } = {}): Uint8Array {
 		data = data.replace(
 			"<dgm:spPr/>",
 			'<dgm:spPr><a:blipFill xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><a:blip r:embed="rId1"/></a:blipFill></dgm:spPr>'
+		)
+
+	// The diagram's background a picture (the data part's rId1), its outline red.
+	if (options.backdrop === true)
+		data = data.replace(
+			"<dgm:bg/><dgm:whole/>",
+			'<dgm:bg><a:blipFill xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></a:blipFill></dgm:bg><dgm:whole><a:ln w="12700"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:ln></dgm:whole>'
 		)
 
 	const dataWithCache = new TextDecoder().decode(withDrawingReference(doc(data), "rId15"))
@@ -102,7 +112,7 @@ function diagramDeck(options: { readonly picture?: boolean } = {}): Uint8Array {
 			},
 			"ppt/diagrams/colors1.xml": { data: COLORS, type: "application/vnd.openxmlformats-officedocument.drawingml.diagramColors+xml" },
 			"ppt/diagrams/drawing1.xml": { data: drawing, type: "application/vnd.ms-office.drawingml.diagramDrawing+xml" },
-			...(options.picture === true
+			...(options.picture === true || options.backdrop === true
 				? {
 						"ppt/diagrams/_rels/data1.xml.rels": {
 							data: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/></Relationships>'
@@ -696,5 +706,198 @@ describe("SmartArt in ODF", () => {
 		})
 
 		expect((await saveDeck(opened, changes())).outcome).toMatchObject({ kind: "refused", reason: "unsupported" })
+	})
+})
+
+describe("SmartArt conversions", () => {
+	const kinds = (diagram: Diagram): string[] =>
+		(diagram.h.session.deck.nodes.get(diagram.node.ref)?.shapes ?? []).map(shape => `${String(shape.id)}:${shape.kind}`)
+	const texts = (shapes: readonly ShapeNode[]): string[] =>
+		shapes.flatMap(shape => [
+			...(shape.text?.paragraphs ?? []).map(paragraph => paragraph.runs.map(run => (run.kind === "r" ? run.text : "")).join("")),
+			...texts(shape.children ?? [])
+		])
+
+	it("converts a diagram to shapes in its place, one undo step, and saves them with nothing dangling", async () => {
+		const diagram = await open()
+		const shapes = await smartartCapability.shapes(diagram.h.session, diagram.target, { group: "Group", shape: "Shape" })
+		const result = await diagram.h.command(smartArtToShapesOp(diagram.node.ref, 4, 1, shapes))
+
+		expect(result.ok).toBe(true)
+		expect(kinds(diagram)).toEqual(["2:sp", "4:grpSp", "6:frame"])
+
+		const group = shapeById(diagram.h.session.deck.nodes.get(diagram.node.ref)?.shapes ?? [], 4)
+
+		expect(group?.xfrm).toMatchObject({ x: 100_000, y: 900_000, cx: 6_000_000, cy: 3_000_000 })
+		expect(group?.children?.every(child => child.kind === "sp")).toBe(true)
+		expect(texts(group?.children ?? []).filter(each => each !== "")).toEqual(["One", "Two", "Three"])
+
+		const saved = await saveEdits(diagram.h, 1)
+
+		expect(text((await partsOf(saved)).get("ppt/slides/slide1.xml"))).not.toContain(DIAGRAM_URI)
+		expect(await danglingReferences(saved)).toEqual([])
+
+		await diagram.h.undo()
+
+		expect(kinds(diagram)).toEqual(["2:sp", "4:frame", "6:frame"])
+		expect(diagram.frame().kind).toBe("smartart")
+	})
+
+	it("carries the diagram's background and outline into the group, its picture related from the data part", async () => {
+		const diagram = await open(diagramDeck({ backdrop: true }))
+		const parts = pptxParts(diagram.h.session.deck)
+		const dataRelationships = await parts?.opc.relationships(partKey("/ppt/diagrams/data1.xml"))
+
+		// The data part's relationships, as a render of the slide reads them.
+		smartArtRenderer(diagram.h.session, {
+			services: {
+				xml: part => parts?.document(part),
+				relationship: (part, id) => {
+					const relationship = partKey(part) === partKey("/ppt/diagrams/data1.xml") ? dataRelationships?.byId(id) : undefined
+
+					return relationship?.partName === undefined
+						? undefined
+						: { target: `/${relationship.partName}`, external: false, type: relationship.type }
+				},
+				contentType: () => undefined
+			}
+		})
+		const shapes = await smartartCapability.shapes(diagram.h.session, diagram.target, { group: "Group", shape: "Shape" })
+		const markup = new TextDecoder().decode(shapes.shape.raw)
+
+		expect(markup).toMatch(/<p:grpSpPr>.*?<\/p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id="2" name="Shape 1"\/>/u)
+		expect(markup).toContain('<a:ln w="12700"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:ln>')
+		expect(shapes.relationships).toEqual([
+			{
+				id: "rIdShape1",
+				type: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
+				target: "ppt/media/image1.png"
+			}
+		])
+		expect(markup).toContain('<a:blip r:embed="rIdShape1"/>')
+		expect((await diagram.h.command(smartArtToShapesOp(diagram.node.ref, 4, 1, shapes))).ok).toBe(true)
+
+		const saved = await saveEdits(diagram.h, 1)
+
+		expect(await danglingReferences(saved)).toEqual([])
+		expect((await partsOf(saved)).has("ppt/media/image1.png")).toBe(true)
+	})
+
+	it("converts a diagram just inserted from the gallery, laid out on demand, with the picture put into it", async () => {
+		const diagram = await open()
+		const inserted = await diagram.h.command({
+			family: "smartart",
+			kind: "insert",
+			slide: diagram.node.ref,
+			shape: {
+				id: 0,
+				name: "Diagram",
+				hidden: false,
+				kind: "frame",
+				xfrm: { x: 0, y: 3_000_000, cx: 4_000_000, cy: 3_000_000, rot: 0, flipH: false, flipV: false }
+			},
+			layout: { uniqueId: "urn:filen:smartart:layout:picture-grid", source: "gallery" },
+			texts: ["Alpha", "Beta"]
+		})
+
+		expect(inserted.ok).toBe(true)
+
+		const id = diagram.h.session.deck.nodes.get(diagram.node.ref)?.shapes.at(-1)?.id ?? 0
+		const target = { slide: diagram.node.ref, id }
+		const placeholder = (await smartartCapability.info(diagram.h.session, target)).pictures?.[0]
+
+		if (placeholder === undefined) throw new Error("no picture placeholder")
+
+		const picture = await diagram.h.command({
+			family: "smartart",
+			kind: "setPicture",
+			target,
+			node: placeholder.node,
+			placeholder: placeholder.placeholder,
+			image: { ...image(3, 2), contentType: "image/jpeg" }
+		})
+
+		expect(picture.ok).toBe(true)
+		// Nothing has laid the edited diagram out: the conversion does.
+		expect(shapeById(diagram.h.session.deck.nodes.get(diagram.node.ref)?.shapes ?? [], id)?.frame).not.toHaveProperty("drawing")
+
+		const shapes = await smartartCapability.shapes(diagram.h.session, target, { group: "Group", shape: "Shape" })
+		const carried = shapes.relationships.find(each => each.bytes !== undefined)
+
+		// The inserted image goes with the group by its bytes, under a name of its own type.
+		expect(carried).toMatchObject({ contentType: "image/jpeg", target: "ppt/media/image.jpeg" })
+		expect(new TextDecoder().decode(shapes.shape.raw)).toContain(`r:embed="${carried?.id ?? ""}"`)
+
+		const index = (diagram.h.session.deck.nodes.get(diagram.node.ref)?.shapes ?? []).findIndex(shape => shape.id === id)
+
+		expect((await diagram.h.command(smartArtToShapesOp(diagram.node.ref, id, index, shapes))).ok).toBe(true)
+		expect(kinds(diagram).at(-1)).toBe(`${String(id)}:grpSp`)
+
+		const group = shapeById(diagram.h.session.deck.nodes.get(diagram.node.ref)?.shapes ?? [], id)
+
+		expect(texts(group?.children ?? []).filter(each => each !== "")).toEqual(["Alpha", "Beta"])
+
+		const saved = await saveEdits(diagram.h, 1)
+		const parts = await partsOf(saved)
+		const media = [...parts.keys()].filter(name => name.startsWith("ppt/media/") && name.endsWith(".jpeg"))
+
+		expect(media).toHaveLength(1)
+		expect(await danglingReferences(saved)).toEqual([])
+	})
+
+	it("refuses a diagram inside a group, which has no place of its own on the slide", async () => {
+		const diagram = await open()
+
+		expect((await diagram.h.command({ family: "shape", kind: "group", slide: diagram.node.ref, shapes: [2, 4], id: 50 })).ok).toBe(true)
+		await expect(
+			smartartCapability.shapes(diagram.h.session, diagram.target, { group: "Group", shape: "Shape" })
+		).rejects.toMatchObject({
+			reason: "unsupported"
+		})
+	})
+
+	it("converts a diagram to text: a bulleted text box of its outline in its place", async () => {
+		const diagram = await open()
+		const info = await smartartCapability.info(diagram.h.session, diagram.target)
+		const box = { x: 100_000, y: 900_000, cx: 6_000_000, cy: 3_000_000, rot: 0, flipH: false, flipV: false }
+		const result = await diagram.h.command(smartArtToTextOp(diagram.node.ref, 4, 1, box, info.nodes, "TextBox 3"))
+
+		expect(result.ok).toBe(true)
+		expect(kinds(diagram)).toEqual(["2:sp", "4:sp", "6:frame"])
+		expect(texts([shapeById(diagram.h.session.deck.nodes.get(diagram.node.ref)?.shapes ?? [], 4) as ShapeNode])).toEqual([
+			"One",
+			"Two",
+			"Three"
+		])
+		expect(await danglingReferences(await saveEdits(diagram.h, 1))).toEqual([])
+	})
+
+	it("converts a text box to a diagram of its paragraphs in its place", async () => {
+		const diagram = await open()
+		const node = diagram.h.session.deck.nodes.get(diagram.node.ref)
+		const source = shapeById(node?.shapes ?? [], 2)
+		const box = { x: 100_000, y: 100_000, cx: 3_000_000, cy: 500_000, rot: 0, flipH: false, flipV: false }
+		const result = await diagram.h.command(
+			textToSmartArtOp(
+				diagram.node.ref,
+				2,
+				0,
+				box,
+				source?.text,
+				{ uniqueId: "urn:filen:smartart:layout:list-vertical-bullet", source: "gallery" },
+				"Diagram"
+			)
+		)
+
+		expect(result.ok).toBe(true)
+		expect(kinds(diagram)).toEqual(["2:frame", "4:frame", "6:frame"])
+
+		const info = await smartartCapability.info(diagram.h.session, { slide: diagram.node.ref, id: 2 })
+
+		expect(info.nodes.map(each => each.text)).toEqual(["One fish"])
+
+		await diagram.h.undo()
+
+		expect(kinds(diagram)).toEqual(["2:sp", "4:frame", "6:frame"])
 	})
 })

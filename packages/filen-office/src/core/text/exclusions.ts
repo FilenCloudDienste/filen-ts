@@ -64,6 +64,13 @@ export class Exclusions {
 		}
 	}
 
+	// Obstacle `k` as left, top, right, bottom into `out`; its wrap side returned.
+	rectAt(k: number, out: Float64Array): Wrap {
+		out.set(this.rects.subarray(k * 4, k * 4 + 4))
+
+		return (this.wraps[k] ?? Wrap.BOTH) as Wrap
+	}
+
 	// A hash of the obstacles, to tell whether they changed.
 	key(): number {
 		let hash = this.count

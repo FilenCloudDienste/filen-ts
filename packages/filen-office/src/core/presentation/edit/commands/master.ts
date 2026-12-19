@@ -6,9 +6,9 @@ import { nextShapeIdOf } from "./insert"
 import { FOOTER_TYPES, LAST_FOOTER_IDX, LAYOUT_FOOTERS, PLACEHOLDER_NAMES, TITLE_TYPES } from "../placeholders"
 
 // The Slide Master view's commands as ops, from what the page holds (the layout's render, the deck's size): Insert
-// Placeholder, and the Title and Footers checkboxes of a layout (PowerPoint's Master Layout group). A placeholder made
-// here has no box or formatting of its own where its master has one (it inherits them), and an index no other
-// placeholder of the layout has.
+// Placeholder, and the Title and Footers checkboxes of a layout (PowerPoint's Master Layout group), and the Title, Text
+// and Footers of a master (its Master Layout dialog). A placeholder made on a layout has no box or formatting of its
+// own where its master has one (it inherits them), and an index no other placeholder of the layout has.
 
 export type MasterPlaceholderKind = "content" | "text" | "picture" | "chart" | "table" | "smartart" | "media"
 
@@ -97,8 +97,66 @@ export function hasFooters(render: SlideRender): boolean {
 	return layoutPlaceholders(render).some(placeholder => FOOTER_TYPES.has(placeholder.type))
 }
 
-// The Title checkbox: the layout's title placeholder removed, or one put back that takes the master's box and style.
-export function toggleTitleOp(render: SlideRender): DeckOp {
+// A master's text placeholder (its Master Layout's Text checkbox).
+export function hasText(render: SlideRender): boolean {
+	return layoutPlaceholders(render).some(placeholder => placeholder.type === "body")
+}
+
+// A master's placeholders inherit nothing: one put back takes the box PowerPoint's default master gives it (its
+// 16:9 master, 12192000 × 6858000 EMU), scaled to the deck's size. A layout's take their master's instead.
+export type MasterDeck = Pick<Deck, "size">
+
+const DEFAULT_MASTER_SIZE = { cx: 12_192_000, cy: 6_858_000 }
+
+type MasterBox = "title" | "body" | "dt" | "ftr" | "sldNum"
+
+const MASTER_BOXES: Readonly<Record<MasterBox, readonly [number, number, number, number]>> = {
+	title: [838_200, 365_125, 10_515_600, 1_325_563],
+	body: [838_200, 1_825_625, 10_515_600, 4_351_338],
+	dt: [838_200, 6_356_350, 2_743_200, 365_125],
+	ftr: [4_038_600, 6_356_350, 4_114_800, 365_125],
+	sldNum: [8_610_600, 6_356_350, 2_743_200, 365_125]
+}
+
+// A master's footers with the indices PowerPoint's default master gives them, and their alignment (its text 12 pt).
+const MASTER_FOOTERS: readonly { readonly type: PlaceholderType; readonly idx: number }[] = [
+	{ type: "dt", idx: 2 },
+	{ type: "ftr", idx: 3 },
+	{ type: "sldNum", idx: 4 }
+]
+
+interface FooterLook {
+	readonly box: MasterBox
+	readonly algn: "l" | "ctr" | "r"
+}
+
+const MASTER_FOOTER_LOOKS: ReadonlyMap<PlaceholderType, FooterLook> = new Map<PlaceholderType, FooterLook>([
+	["dt", { box: "dt", algn: "l" }],
+	["ftr", { box: "ftr", algn: "ctr" }],
+	["sldNum", { box: "sldNum", algn: "r" }]
+])
+
+const MASTER_FOOTER_SIZE = 1200
+
+function masterBox(deck: MasterDeck, which: MasterBox): Xfrm {
+	const [x, y, cx, cy] = MASTER_BOXES[which]
+	const sx = deck.size.cx / DEFAULT_MASTER_SIZE.cx
+	const sy = deck.size.cy / DEFAULT_MASTER_SIZE.cy
+
+	return {
+		x: Math.round(x * sx),
+		y: Math.round(y * sy),
+		cx: Math.round(cx * sx),
+		cy: Math.round(cy * sy),
+		rot: 0,
+		flipH: false,
+		flipV: false
+	}
+}
+
+// The Title checkbox: the title placeholder removed, or one put back that takes the master's box and style (on a
+// layout), or the default master's box (on the master, `master` its deck).
+export function toggleTitleOp(render: SlideRender, master?: MasterDeck): DeckOp {
 	const titles = layoutPlaceholders(render).filter(placeholder => TITLE_TYPES.has(placeholder.type))
 
 	if (titles.length > 0) return { family: "shape", kind: "delete", slide: render.ref, shapes: titles.map(title => title.id) }
@@ -115,9 +173,38 @@ export function toggleTitleOp(render: SlideRender): DeckOp {
 			hidden: false,
 			kind: "sp",
 			ph: { type: "title", idx: 0 },
-			text: { bodyPr: {}, paragraphs: [{ pPr: {}, runs: [] }] }
+			...(master === undefined ? {} : { xfrm: masterBox(master, "title") }),
+			text: { bodyPr: master === undefined ? {} : { anchor: "ctr" }, paragraphs: [{ pPr: {}, runs: [] }] }
 		},
 		index: 0
+	}
+}
+
+// The Text checkbox of a master: its text placeholder removed, or one put back in the default master's box (its
+// levels styled by the master's body style).
+export function toggleTextOp(render: SlideRender, master: MasterDeck): DeckOp {
+	const bodies = layoutPlaceholders(render).filter(placeholder => placeholder.type === "body")
+
+	if (bodies.length > 0) return { family: "shape", kind: "delete", slide: render.ref, shapes: bodies.map(each => each.id) }
+
+	const id = nextShapeIdOf(shapeIds(render))
+	const titles = layoutPlaceholders(render).filter(placeholder => TITLE_TYPES.has(placeholder.type)).length
+
+	return {
+		family: "shape",
+		kind: "insert",
+		slide: render.ref,
+		shape: {
+			id,
+			name: `${PLACEHOLDER_NAMES.body ?? "Placeholder"} ${String(Math.max(1, id - 1))}`,
+			hidden: false,
+			kind: "sp",
+			ph: { type: "body", idx: 1, idxWritten: true },
+			xfrm: masterBox(master, "body"),
+			text: { bodyPr: {}, paragraphs: [{ pPr: {}, runs: [] }] }
+		},
+		// Over the title, under everything else (PowerPoint's master order).
+		index: titles > 0 ? 1 : 0
 	}
 }
 
@@ -129,9 +216,10 @@ function footerRuns(type: PlaceholderType, fieldId: () => string): Run[] {
 	return []
 }
 
-// The Footers checkbox: the layout's date, footer and slide number placeholders removed, or put back (each takes the
-// master's box and style). `fieldId` makes a field's {GUID}.
-export function toggleFootersOps(render: SlideRender, fieldId: () => string): readonly DeckOp[] {
+// The Footers checkbox: the date, footer and slide number placeholders removed, or put back: on a layout each takes
+// the master's box and style, on the master (`master` its deck) the default master's box and alignment.
+// `fieldId` makes a field's {GUID}.
+export function toggleFootersOps(render: SlideRender, fieldId: () => string, master?: MasterDeck): readonly DeckOp[] {
 	const placeholders = layoutPlaceholders(render)
 	const footers = placeholders.filter(placeholder => FOOTER_TYPES.has(placeholder.type))
 
@@ -142,12 +230,22 @@ export function toggleFootersOps(render: SlideRender, fieldId: () => string): re
 	let idx = 0
 	const ops: ShapeOp[] = []
 
-	for (const { type, idx: preferred } of LAYOUT_FOOTERS) {
+	for (const { type, idx: preferred } of master === undefined ? LAYOUT_FOOTERS : MASTER_FOOTERS) {
 		idx = Math.max(idx, preferred)
 
 		while (used.has(idx)) idx++
 
 		used.add(idx)
+
+		const look = master === undefined ? undefined : MASTER_FOOTER_LOOKS.get(type)
+		const own =
+			master === undefined || look === undefined
+				? undefined
+				: {
+						xfrm: masterBox(master, look.box),
+						lstStyle: { levels: [{ algn: look.algn, defRPr: { sz: MASTER_FOOTER_SIZE } }] }
+					}
+
 		ops.push({
 			family: "shape",
 			kind: "insert",
@@ -158,7 +256,12 @@ export function toggleFootersOps(render: SlideRender, fieldId: () => string): re
 				hidden: false,
 				kind: "sp",
 				ph: { type, idx, idxWritten: true, ...(type === "dt" ? { sz: "half" as const } : { sz: "quarter" as const }) },
-				text: { bodyPr: {}, paragraphs: [{ pPr: {}, runs: footerRuns(type, fieldId) }] }
+				...(own === undefined ? {} : { xfrm: own.xfrm }),
+				text: {
+					bodyPr: own === undefined ? {} : { anchor: "ctr" },
+					...(own === undefined ? {} : { lstStyle: own.lstStyle }),
+					paragraphs: [{ pPr: {}, runs: footerRuns(type, fieldId) }]
+				}
 			}
 		})
 		id++

@@ -19,6 +19,35 @@ export const previewSheetClipboard = {
 	previewSheetFillLeft: "Left",
 	/** Fill submenu — opens the Series dialog */
 	previewSheetFillSeries: "Series…",
+	/** Fill submenu — opens the Custom Lists dialog */
+	previewSheetFillCustomLists: "Custom lists…",
+	/** Custom Lists dialog — title */
+	previewSheetCustomListsTitle: "Custom lists",
+	/** Custom Lists dialog — what it does */
+	previewSheetCustomListsDescription:
+		"Dragging the fill handle from an entry of a list fills in the entries after it, as it does with day and month names.",
+	/** Custom Lists dialog — heading of the lists */
+	previewSheetCustomListsLists: "Lists",
+	/** Custom Lists dialog — the first item of the lists, to type a new one */
+	previewSheetCustomListsNew: "New list",
+	/** Custom Lists dialog — heading of the picked list's entries */
+	previewSheetCustomListsEntries: "Entries",
+	/** Custom Lists dialog — under the entries box */
+	previewSheetCustomListsEntriesHint: "Type each entry on its own line, or separate them with commas.",
+	/** Custom Lists dialog — error: fewer than two entries */
+	previewSheetCustomListsTooFew: "A list needs at least two entries.",
+	/** Custom Lists dialog — error: an entry is too long */
+	previewSheetCustomListsTooLong: "Each entry can be at most 80 characters.",
+	/** Custom Lists dialog — error: too many entries */
+	previewSheetCustomListsTooMany: "A list can have at most 2,000 entries.",
+	/** Custom Lists dialog — button: keep the typed entries as a new list */
+	previewSheetCustomListsAdd: "Add",
+	/** Custom Lists dialog — button: keep the typed entries in place of the picked list */
+	previewSheetCustomListsReplace: "Update",
+	/** Custom Lists dialog — button: remove the picked list */
+	previewSheetCustomListsDelete: "Delete",
+	/** Custom Lists dialog — button: keep the lists and close */
+	previewSheetCustomListsSave: "Save",
 	/** Series dialog — title */
 	previewSheetSeriesTitle: "Series",
 	/** Series dialog — what it does */

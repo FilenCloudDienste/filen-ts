@@ -8,8 +8,13 @@ export type PdfWriteErrorReason =
 	| "unbalanced"
 	// A password the standard security handler cannot take (SASLprep prohibits it, ISO 32000-2 §7.6.4.3.3).
 	| "password"
+	// Restricted permissions with a permissions (owner) password that is empty or equal to the open password: a reader
+	// tries the given password, or none, as owner password first (Algorithm 12), so either lifts them.
+	| "protection"
 	// The platform lacks something the request needs (WebCrypto for encryption).
 	| "unsupported"
+	// Options a standard the request claims forbids (an encrypted PDF/A file).
+	| "conformance"
 	// A call out of order: drawing on a finished page, or after the document was finished.
 	| "state"
 

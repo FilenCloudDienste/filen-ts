@@ -25,6 +25,7 @@ import { TileRenderer } from "./render"
 import { syncRangeStreamHandle } from "./stream"
 import { nameCreated, resolveTarget, targetKey, type PdfStepKey } from "./stepKeys"
 import { serveSyncRange } from "./syncRange"
+import { readOutline } from "./pages/outline"
 import { fileRevisions } from "./verifyRequest"
 import { pageBoundsOf, pageTextLines, pageTextLinks, pointOf } from "./text"
 
@@ -41,6 +42,7 @@ const OUTPUT_SLICE = 4 * 1024 * 1024
 type EditOp =
 	| "state"
 	| "widgets"
+	| "editOutline"
 	| "dispatch"
 	| "undo"
 	| "redo"
@@ -421,6 +423,7 @@ export const EDIT_REQUESTS: Handlers = {
 		return { value: edit.snapshot(document) }
 	},
 	widgets: (context, { pages }) => ({ value: widgetsOf(editing(context), pages) }),
+	editOutline: context => ({ value: readOutline(editing(context).document) }),
 	dispatch: (context, { command: name, args, op }) => {
 		const open = editing(context)
 		const { document, edit } = open

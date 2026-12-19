@@ -25,6 +25,7 @@ import {
 	FORMATTING_MARKS,
 	NO_MARKERS,
 	NO_SOURCE,
+	NO_WRAPPERS,
 	REVISION_MARKS,
 	WRAPPER_MARKS,
 	docxSchema,
@@ -34,7 +35,8 @@ import {
 	markerNodeAttrs,
 	survivorsOf,
 	type MarkerAttrs,
-	type MarkerList
+	type MarkerList,
+	type ParagraphCopy
 } from "../schema"
 
 // Transactions the session makes itself (locking blocks, the repairs appended here) skip the invariants
@@ -500,7 +502,8 @@ const PROTECTED_ATTRS = new Set([
 	"omml",
 	"name",
 	"instruction",
-	"dirty"
+	"dirty",
+	"wrappers"
 ])
 const CONTAINERS: ReadonlySet<NodeType> = new Set([nodes.table, nodes.table_row, nodes.table_cell, nodes.sdt])
 const SOURCE_BLOCKS = new Set(["paragraph", "table", "table_row", "table_cell", "sdt", "locked_block"])
@@ -551,13 +554,18 @@ export function writableNew(node: Node): boolean {
 				diagramColors?: unknown
 				diagramDrawing?: unknown
 				group?: unknown
+				watermark?: unknown
+				member?: unknown
+				part?: unknown
 			} | null
 
 			return (
 				typeof overrides?.media === "number" ||
 				(typeof overrides?.docPr === "number" &&
-					(typeof overrides.shape === "string" ||
+					((typeof overrides.watermark === "object" && overrides.watermark !== null) ||
+						typeof overrides.shape === "string" ||
 						Array.isArray(overrides.group) ||
+						(typeof overrides.member === "number" && typeof overrides.part === "number") ||
 						(typeof overrides.chart === "number" && typeof overrides.workbook === "number") ||
 						(typeof overrides.diagram === "string" &&
 							typeof overrides.diagramData === "number" &&
@@ -629,6 +637,8 @@ export interface SourceCopies {
 	// w:tcPr, a content control's w:sdtPr) as a copy into another part keeps it (its `copy`, a control's
 	// `properties`): without what the copy has of its own (tracked changes, its id, span and merge).
 	readonly properties: (kind: CopiedElement, item: number, part: number) => ElementData | undefined
+	// What a new copy of paragraph `node` of part `part` keeps of it that no attribute holds (its `copy`).
+	readonly paragraph: (node: Node, part: number | undefined) => ParagraphCopy | undefined
 }
 
 export type CopiedElement = "table" | "row" | "cell" | "control"
@@ -740,6 +750,7 @@ function freshNode(node: Node, keep?: KeptMarkers): Node | null {
 		if (state !== undefined) attrs["state"] = state
 	}
 	if ("revision" in attrs) attrs["revision"] = 0
+	if ("wrappers" in attrs) attrs["wrappers"] = NO_WRAPPERS
 	if (type === nodes.sdt) attrs["state"] = copiedControl(node, keep)
 	if (type === nodes.table_cell && attrs["colwidth"] === null && foreignCopy(sourcePart(node, keep), keep)) {
 		const part = sourcePart(node, keep)
@@ -752,12 +763,21 @@ function freshNode(node: Node, keep?: KeptMarkers): Node | null {
 	if (node.isLeaf) return type.create(attrs, null, freshMarks(node.marks, keep?.fits, controlCopy(keep)))
 
 	const content = freshContent(node.content, keep)
-	const nodeMarks = modelledOn(node, keep) ?? freshMarks(node.marks, keep?.fits)
+	const nodeMarks = paragraphCopy(node, keep, modelledOn(node, keep) ?? freshMarks(node.marks, keep?.fits))
 
 	// Containers that lost all their content are left out rather than made invalid.
 	if (content.size === 0 && !type.validContent(content)) return type.createAndFill(attrs, null, nodeMarks)
 
 	return type.create(attrs, content, nodeMarks)
+}
+
+// A new copy of a source paragraph keeps what no attribute holds of it (a paragraph_copy mark, see ParagraphCopy).
+function paragraphCopy(node: Node, keep: KeptMarkers | undefined, nodeMarks: readonly Mark[]): readonly Mark[] {
+	if (node.type !== nodes.paragraph || node.attrs["src"] === NO_SOURCE) return nodeMarks
+
+	const copy = keep?.copies?.paragraph(node, sourcePart(node, keep))
+
+	return copy === undefined ? nodeMarks : docxSchema.marks.paragraph_copy.create({ value: copy }).addToSet(nodeMarks)
 }
 
 // The `props` of a copy of a table: no change record of its own (the original keeps it); a copy of a table of
@@ -904,21 +924,32 @@ function modelledOn(node: Node, keep: KeptMarkers | undefined): readonly Mark[] 
 	return type.create({ value: from === NO_SOURCE ? rest : { ...rest, from } }).addToSet(freshMarks(node.marks))
 }
 
-// A new chart, SmartArt graphic, shape or group: what only the body, headers and footers hold.
+// A new chart, SmartArt graphic, shape, group, group member taken out of one or watermark: what only the body, headers
+// and footers hold.
 function placedDrawing(node: Node): boolean {
 	if (node.type !== nodes.drawing) return false
 
-	const overrides = node.attrs["overrides"] as { shape?: unknown; chart?: unknown; diagram?: unknown; group?: unknown } | null
+	const overrides = node.attrs["overrides"] as {
+		shape?: unknown
+		chart?: unknown
+		diagram?: unknown
+		group?: unknown
+		member?: unknown
+		watermark?: unknown
+	} | null
 
 	return (
+		(typeof overrides?.watermark === "object" && overrides.watermark !== null) ||
 		typeof overrides?.shape === "string" ||
 		typeof overrides?.chart === "number" ||
 		typeof overrides?.diagram === "string" ||
-		Array.isArray(overrides?.group)
+		Array.isArray(overrides?.group) ||
+		typeof overrides?.member === "number"
 	)
 }
 
-// A new group holding drawings of another story part than `part` (their markup is that part's).
+// A new group holding drawings of another story part than `part`, or a group member taken out of one there (their
+// markup is that part's).
 function foreignGroup(node: Node, part: number | undefined): boolean {
 	if (node.type !== nodes.drawing || part === undefined) return false
 

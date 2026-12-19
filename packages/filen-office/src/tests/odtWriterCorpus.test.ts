@@ -30,8 +30,9 @@ const UNOPENED: Readonly<Record<string, string>> = {
 const REFUSED: Readonly<Record<string, string>> = {
 	// Two page columns set up where a section of its own follows (ODF page columns hold every section on the page).
 	"govuk__8_Energy_20_5_2026v2.odt": "sections",
-	// The bullet list toggled on a paragraph whose list the proof reads back with another identity.
-	"odftk__TestStyleSelection.odt": "proof",
+	// The bullet list toggled on a table of contents entry between two parts of a continued list: the proof reads the
+	// later part back with another identity.
+	"govuk__EMF1-Lot-5-Call-off-contract-and-order-form.odt": "proof",
 	// A list continuing another in an ODF 1.1 document, which has no text:continue-list.
 	"tika__testNPEOpenDocument.odt": "list"
 }

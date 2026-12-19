@@ -45,7 +45,7 @@ function objectTaken(styles: OdpStylesApi, context: OdpEmitContext, path: string
 }
 
 // A new "Object N": the first name the package has not and no package of the session had; undefined past MAX_OBJECTS.
-function freeObjectPath(styles: OdpStylesApi, context: OdpEmitContext): string | undefined {
+export function freeObjectPath(styles: OdpStylesApi, context: OdpEmitContext): string | undefined {
 	for (let n = 1; n <= MAX_OBJECTS; n++) if (!objectTaken(styles, context, `Object ${String(n)}`)) return `Object ${String(n)}`
 
 	return undefined
@@ -151,7 +151,8 @@ function objectOf(styles: OdpStylesApi, context: OdpEmitContext, version: HeldCh
 	return path
 }
 
-function objectXml(path: string): string {
+// The draw:object naming the package's object `path` (ODF 1.3 Part 3 §10.4.6.2).
+export function objectXml(path: string): string {
 	return `<draw:object xlink:href="./${escapeAttribute(path)}"${OBJECT_HREF}/>`
 }
 

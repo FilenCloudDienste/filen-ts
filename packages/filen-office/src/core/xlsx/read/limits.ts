@@ -1,14 +1,18 @@
+import type { ZipLimits } from "../../opc/zipReader"
+import { DEFAULT_WORKBOOK_CELLS, MAX_WORKBOOK_CELLS } from "../../sheet/cellBudget"
 import { XlsxReadError } from "./errors"
 
 // Caps on what one workbook may hold, checked as it is read, so a hostile file costs bounded memory and time.
-// A platform with less memory passes lower ones.
+// A platform with less memory passes lower ones (workbookReadLimits).
 export interface XlsxLimits {
 	readonly maxSheets: number
 	// Cells (stored slots) across every parsed sheet.
 	readonly maxCells: number
 	readonly maxSharedStrings: number
-	// Inflated bytes of one worksheet part.
+	// Inflated bytes of one worksheet part, which is inflated whole before it is parsed.
 	readonly maxSheetPart: number
+	// Inflated bytes of an OpenDocument content.xml: every sheet in one part, read as a stream.
+	readonly maxContentPart: number
 	// Inflated bytes of workbook.xml, styles.xml and the theme.
 	readonly maxMetaPart: number
 	readonly maxSharedStringsPart: number
@@ -25,24 +29,69 @@ export interface XlsxLimits {
 	readonly maxColRanges: number
 }
 
-export const DEFAULT_XLSX_LIMITS: XlsxLimits = {
-	maxSheets: 4096,
-	// The previous engine's cap.
-	maxCells: 5_000_000,
-	maxSharedStrings: 16_000_000,
-	maxSheetPart: 512 * 1024 * 1024,
-	maxMetaPart: 64 * 1024 * 1024,
-	maxSharedStringsPart: 512 * 1024 * 1024,
-	maxMetaElements: 2_000_000,
-	maxSections: 131_072,
-	maxMerges: 1_000_000,
-	maxDefinedNames: 1_000_000,
-	maxStyleRecords: 1_000_000,
-	maxColRanges: 262_144
+// Distinct strings one sheet's own table holds: a JS Map refuses past 2^24 entries, so the reader refuses first.
+// A sheet's own strings are at most one per cell, so the largest cell budget is this cap.
+export const MAX_SHEET_STRINGS = MAX_WORKBOOK_CELLS
+
+const MIB = 1024 * 1024
+// Inflated bytes allowed per cell: a sheet part's cell with its reference, style and value is 40 to 60 bytes.
+const SHEET_PART_BYTES_PER_CELL = 64
+// An OpenDocument cell spells its type, value and paragraph out (100 bytes and more); content.xml is streamed.
+const CONTENT_PART_BYTES_PER_CELL = 256
+// What a package holds besides the sheets and the strings: styles, drawings, media, pivot caches.
+const PACKAGE_OVERHEAD = 512 * MIB
+const MIN_PART = 512 * MIB
+// Inflated bytes of any other part: those are read whole with no cap of their own, so the per-entry cap the
+// sheet budget raises must not raise theirs.
+export const MAX_WHOLE_PART = 512 * MIB
+
+// The read caps for a budget of `maxCells`, the part sizes following it so a sheet within the budget is never
+// refused for its bytes.
+export function workbookReadLimits(maxCells: number): XlsxLimits {
+	const cells = Math.min(MAX_WORKBOOK_CELLS, Math.max(0, Math.floor(maxCells)))
+	const part = Math.max(MIN_PART, cells * SHEET_PART_BYTES_PER_CELL)
+
+	return {
+		maxSheets: 4096,
+		maxCells: cells,
+		maxSharedStrings: 16_000_000,
+		maxSheetPart: part,
+		maxContentPart: Math.max(MIN_PART, cells * CONTENT_PART_BYTES_PER_CELL),
+		maxMetaPart: 64 * MIB,
+		maxSharedStringsPart: part,
+		maxMetaElements: 2_000_000,
+		maxSections: 131_072,
+		maxMerges: 1_000_000,
+		maxDefinedNames: 1_000_000,
+		maxStyleRecords: 1_000_000,
+		maxColRanges: 262_144
+	}
 }
 
-// Distinct strings one sheet's own table holds: a JS Map refuses past 2^24 entries, so the reader refuses first.
-export const MAX_SHEET_STRINGS = 16_000_000
+// The package caps that let every part within `limits` through: the zip refuses on declared sizes, before reading.
+// An xlsx holds its cells in the sheet and shared strings parts, an OpenDocument spreadsheet in content.xml.
+export function workbookZipLimits(limits: XlsxLimits, format: "xlsx" | "ods"): Partial<ZipLimits> {
+	if (format === "ods")
+		return { maxEntryUncompressed: limits.maxContentPart, maxTotalUncompressed: limits.maxContentPart + PACKAGE_OVERHEAD }
+
+	return {
+		maxEntryUncompressed: Math.max(limits.maxSheetPart, limits.maxSharedStringsPart),
+		maxTotalUncompressed: limits.maxSheetPart + limits.maxSharedStringsPart + PACKAGE_OVERHEAD
+	}
+}
+
+// The first entry past MAX_WHOLE_PART that `large` does not name: what the per-entry cap let through for the
+// cell-holding parts only.
+export function oversizedEntry<T extends { readonly name: string; readonly uncompressedSize: number }>(
+	entries: Iterable<T>,
+	large: (name: string) => boolean
+): T | undefined {
+	for (const entry of entries) if (entry.uncompressedSize > MAX_WHOLE_PART && !large(entry.name)) return entry
+
+	return undefined
+}
+
+export const DEFAULT_XLSX_LIMITS: XlsxLimits = workbookReadLimits(DEFAULT_WORKBOOK_CELLS)
 
 type BudgetKind = "cells" | "sections" | "merges" | "colRanges"
 

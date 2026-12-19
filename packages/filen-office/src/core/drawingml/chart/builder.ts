@@ -12,6 +12,7 @@ import {
 import { NO_PAINT, fillChild, shapeFill, shapeLine, type PaintContext } from "../fill"
 import { D, EMU_PER_PT, EMU_PER_PX, type DrawingReader } from "../reader"
 import { resolveTypeface, type TextDefaults } from "../text"
+import type { BuiltInUnit } from "./model"
 
 export interface Rect {
 	readonly x: number
@@ -29,6 +30,8 @@ export interface ChartText {
 	readonly series: string
 	readonly chartTitle: string
 	readonly axisTitle: string
+	// The label of a built-in display unit (c:dispUnitsLbl with no text of its own); English where not given.
+	readonly displayUnits?: Readonly<Partial<Record<BuiltInUnit, string>>>
 }
 
 export const CHART_TEXT_EN: ChartText = {

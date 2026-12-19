@@ -1,18 +1,8 @@
 import { DrawingList, PATH_COMMAND_COORDS, PathCommand } from "../../../drawingml/displayList"
-import { appendArc, emitPaths, evaluateGuides, formulaAdjust, presetProgram } from "../../../drawingml/geometry/evaluate"
 import { EMU_PER_PX } from "../../../drawingml/reader"
 import { sitePoint } from "../../../presentation/connectors"
-import {
-	PATH_ARC,
-	PATH_CLOSE,
-	PATH_CUBIC,
-	PATH_LINE,
-	PATH_MOVE,
-	PATH_QUAD,
-	type CustomPath,
-	type ShapeNode,
-	type Xfrm
-} from "../../../presentation/model"
+import { geometryInto } from "../../../presentation/geometryPaths"
+import { PATH_ARC, PATH_CUBIC, PATH_QUAD, type ShapeNode, type Xfrm } from "../../../presentation/model"
 import { odpTargetIds } from "../../../anim/odf"
 import type { TimingTree } from "../../../anim/model"
 import type { Affine } from "./shape"
@@ -76,103 +66,6 @@ export function odpGlueTargets(shapes: readonly ShapeNode[]): Set<number> {
 
 const scratch = new DrawingList()
 
-// A custom outline's paths drawn for a w × h EMU box into `list` (px).
-function customInto(list: DrawingList, paths: readonly CustomPath[], w: number, h: number): void {
-	const end: [number, number] = [0, 0]
-
-	for (const path of paths) {
-		const sx = (path.w > 0 ? w / path.w : 1) / EMU_PER_PX
-		const sy = (path.h > 0 ? h / path.h : 1) / EMU_PER_PX
-		const coords = path.coords
-		let at = 0
-		let x = 0
-		let y = 0
-		let startX = 0
-		let startY = 0
-		let started = false
-		const start = (): void => {
-			if (!started) list.moveTo(x, y)
-
-			started = true
-		}
-		const point = (): [number, number] => {
-			const px = (coords[at] ?? 0) * sx
-			const py = (coords[at + 1] ?? 0) * sy
-
-			at += 2
-
-			return [px, py]
-		}
-
-		for (const command of path.commands) {
-			switch (command) {
-				case PATH_MOVE:
-					;[x, y] = point()
-					startX = x
-					startY = y
-					list.moveTo(x, y)
-					started = true
-					break
-				case PATH_LINE:
-					start()
-					;[x, y] = point()
-					list.lineTo(x, y)
-					break
-				case PATH_CUBIC: {
-					start()
-
-					const [x1, y1] = point()
-					const [x2, y2] = point()
-
-					;[x, y] = point()
-					list.cubicTo(x1, y1, x2, y2, x, y)
-					break
-				}
-				case PATH_QUAD: {
-					start()
-
-					const [x1, y1] = point()
-
-					;[x, y] = point()
-					list.quadTo(x1, y1, x, y)
-					break
-				}
-				case PATH_ARC: {
-					start()
-
-					const wR = coords[at] ?? 0
-					const hR = coords[at + 1] ?? 0
-
-					appendArc(
-						list,
-						x,
-						y,
-						Math.abs(wR * sx),
-						Math.abs(hR * sy),
-						coords[at + 2] ?? 0,
-						coords[at + 3] ?? 0,
-						end,
-						Math.abs(wR),
-						Math.abs(hR)
-					)
-					at += 4
-					x = end[0]
-					y = end[1]
-					break
-				}
-				case PATH_CLOSE:
-					if (started) list.close()
-
-					x = startX
-					y = startY
-					break
-				default:
-					break
-			}
-		}
-	}
-}
-
 // A connector's route as svg:d and svg:viewBox in page space (1/100 mm): its outline drawn in its box, placed by the
 // box's flips and turn and by `m`, its groups' mapping, and its ends (page EMU, x1 y1 x2 y2: where the route starts and
 // ends, which need not be corners of its box). Undefined for a straight connector, or an outline that is neither a
@@ -194,18 +87,7 @@ export function connectorRoute(shape: ShapeNode, xfrm: Xfrm, m: Affine): Connect
 
 	list.rewindPath(0, 0)
 
-	if (geometry.kind === "preset") {
-		const program = presetProgram(geometry.preset)
-
-		if (program === undefined) return undefined
-
-		const adjust =
-			geometry.guides.length === 0
-				? undefined
-				: formulaAdjust(new Map(geometry.guides.map(guide => [guide.name, guide.formula])), program)
-
-		emitPaths(list, program, evaluateGuides(program, w, h, adjust), w, h)
-	} else customInto(list, geometry.paths, w, h)
+	if (geometryInto(list, geometry, w, h) === undefined) return undefined
 
 	let d = ""
 	let left = Number.POSITIVE_INFINITY

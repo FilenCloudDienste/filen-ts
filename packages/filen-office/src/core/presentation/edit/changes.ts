@@ -3,6 +3,7 @@ import type { DeckChanges, Dirt, PartChanges, Touch } from "./apply"
 import { UNKNOWN_FINGERPRINT, touchKey, type DeckHistory, type Fingerprint, type FingerprintOf, type TouchKey } from "./history"
 import { commentsValue } from "../comments"
 import { notesValue } from "../notes"
+import { customThemesValue } from "./themeScheme"
 
 // What differs from the saved state, recomputed from the history's dirty keys: a key is dirty when the model's
 // fingerprint of it now differs from the one it had in the saved state (history.ts). Fingerprints are digests of
@@ -296,6 +297,8 @@ function presentationValue(deck: Deck, what: string): unknown {
 		// Each master's layouts in order (p:sldLayoutIdLst).
 		case "layoutList":
 			return deck.layouts.map(ref => [ref, deck.nodes.get(ref)?.parent])
+		case "themes":
+			return customThemesValue(deck)
 		default:
 			return undefined
 	}
@@ -319,6 +322,8 @@ function shapeValue(at: ShapeAt, dirt: string): unknown {
 			return shape.props?.ln
 		case "p.effects":
 			return shape.props?.effects
+		case "p.bevel":
+			return shape.props?.bevel
 		case "p.bodyPr":
 			return shape.props?.bodyPr
 		default:

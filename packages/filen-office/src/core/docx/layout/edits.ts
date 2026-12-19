@@ -49,6 +49,8 @@ export interface LayoutEdits {
 	readonly evenAndOddHeaders?: boolean | undefined
 	// Mirror margins as edited, document-wide (undefined: the settings').
 	readonly mirrorMargins?: boolean | undefined
+	// The page colour as edited, six hex digits (null: none; undefined: the source's w:background).
+	readonly pageColor?: string | null | undefined
 	// Where notes go as edited, document-wide (undefined: the settings').
 	readonly footnotePosition?: string | undefined
 	readonly endnotePosition?: string | undefined

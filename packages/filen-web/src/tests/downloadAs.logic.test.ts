@@ -56,7 +56,7 @@ function directory(name: string): DriveItem {
 }
 
 const DOCUMENTS = ["docx", "docm", "dotx", "dotm", "doc", "dot", "odt", "ott", "rtf"]
-const SPREADSHEETS = ["xlsx", "xlsm", "xltx", "xltm", "xls", "xlt", "ods", "ots", "csv", "tsv", "tab"]
+const SPREADSHEETS = ["xlsx", "xlsm", "xltx", "xltm", "xls", "xlt", "xlsb", "ods", "ots", "csv", "tsv", "tab"]
 
 function ids(item: DriveItem, variant: DriveVariant): string[] {
 	return driveSelectionActions([item], variant, { isOnline: true }).map(descriptor => descriptor.id)
@@ -86,7 +86,7 @@ describe("downloadAsSource", () => {
 	})
 
 	it("exports nothing else: other files, directories, undecryptable files", () => {
-		for (const name of ["photo.jpg", "notes.txt", "paper.pdf", "deck.key", "archive.zip", "book.xlsb", "data.numbers"]) {
+		for (const name of ["photo.jpg", "notes.txt", "paper.pdf", "deck.key", "archive.zip", "data.numbers"]) {
 			expect(downloadAsSource(file(name)), name).toBeNull()
 		}
 
@@ -122,7 +122,7 @@ describe("downloadAsTargets", () => {
 		for (const extension of ["xlsx", "xlsm", "xltx", "xltm"])
 			expect(downloadAsTargets([file(`a.${extension}`)]), extension).toEqual([["pdf"], ["ods"]])
 		for (const extension of ["ods", "ots"]) expect(downloadAsTargets([file(`a.${extension}`)]), extension).toEqual([["pdf"], ["xlsx"]])
-		for (const extension of ["xls", "xlt", "csv", "tsv", "tab"])
+		for (const extension of ["xls", "xlt", "xlsb", "csv", "tsv", "tab"])
 			expect(downloadAsTargets([file(`a.${extension}`)]), extension).toEqual([["pdf"], ["xlsx", "ods"]])
 	})
 

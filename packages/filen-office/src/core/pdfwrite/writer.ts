@@ -1,7 +1,15 @@
 import { imageDimensions } from "../opc/mediaPolicy"
 import { sliceClock, type SliceClock, type Slicing } from "../slicing"
 import { ByteWriter, concat } from "./bytes"
-import { platformRandom, securityOfKey, standardSecurity, type PdfSecurityKey, type RandomBytes, type SecurityHandler } from "./crypto"
+import {
+	platformRandom,
+	securityOfKey,
+	standardSecurity,
+	type PdfProtection,
+	type PdfSecurityKey,
+	type RandomBytes,
+	type SecurityHandler
+} from "./crypto"
 import { nativeZlibDeflate, type PdfDeflate } from "./deflate"
 import { PdfWriteError } from "./errors"
 import {
@@ -25,9 +33,9 @@ import {
 	type PdfImageTarget,
 	reducedSize
 } from "./images"
-import { xmpMetadata } from "./metadata"
-import { mapStrings, pdfName, PdfRef, PdfString, utf8, writeValue, type PdfDict, type PdfValue } from "./objects"
-import { PdfPage, type PdfImage, type PdfTextFont } from "./page"
+import { xmpMetadata, type PdfAConformance } from "./metadata"
+import { mapStrings, pdfDate, pdfName, PdfRef, PdfString, utf8, writeValue, type PdfDict, type PdfValue } from "./objects"
+import { NOTE_ICON, NOTE_RGB, PdfPage, type PdfImage, type PdfTextFont } from "./page"
 import {
 	gradientAlpha,
 	gradientKey,
@@ -38,6 +46,7 @@ import {
 	type PdfMesh,
 	type PdfMeshStream
 } from "./shading"
+import { srgbProfile } from "./srgbProfile"
 import { StructTree, type PdfStructOptions } from "./tagged"
 
 // The document writer: PDF 1.7 (ISO 32000-1) with a cross-reference stream and object streams (§7.5.7-8),
@@ -69,11 +78,16 @@ export interface PdfWriterOptions {
 	readonly lang?: string
 	// Tagged PDF with a structure tree, as PDF/UA-1 (ISO 14289-1) asks.
 	readonly tagged?: boolean
+	// An archival PDF/A file (ISO 19005-2 or -3, level B): an sRGB output intent, the PDF/A identification in the
+	// XMP, no image interpolation, CMYK JPEGs converted to RGB and no .notdef glyph shown. It cannot be encrypted:
+	// `password` or `securityKey` with it is refused.
+	readonly pdfa?: PdfAConformance
 	// The same input gives the same bytes: no dates, and the file ID from the content (encryption still takes
 	// fresh random salts and IVs unless `random` is given).
 	readonly deterministic?: boolean
-	// Encrypts with the standard security handler, AES-256 (user and owner password).
-	readonly password?: string
+	// Encrypts with the standard security handler, AES-256: one password as user and owner password, or distinct
+	// passwords with restricted permissions.
+	readonly password?: string | PdfProtection
 	// Encrypts as `password` does, with a key made where the password is (crypto.ts standardSecurityKey); `password`
 	// wins when both are given.
 	readonly securityKey?: PdfSecurityKey
@@ -88,6 +102,10 @@ export interface PdfWriterOptions {
 	readonly imageResolution?: number
 	// The quality (0-1) of a JPEG encoded again at fewer pixels. Default 0.9.
 	readonly jpegQuality?: number
+	// The pages written, by 0-based index among every page the document lays out (a page range): ascending and
+	// distinct. The caller paints only these, in order (includesPage), while destinations, bookmarks and links keep
+	// naming pages by that index; one on a page left out is dropped. Absent: every page.
+	readonly pages?: readonly number[]
 	// The random source for encryption and file IDs (tests only).
 	readonly random?: RandomBytes
 }
@@ -200,6 +218,7 @@ function sameNumbers(a: readonly number[], b: readonly number[]): boolean {
 export class PdfWriter implements PdfObjectSink {
 	readonly deterministic: boolean
 	readonly tagged: boolean
+	readonly pdfa: PdfAConformance | undefined
 	readonly signal: PdfAbortSignal | undefined
 	readonly struct: StructTree
 	private readonly parts: (Uint8Array | PdfBlobLike)[] = []
@@ -226,6 +245,8 @@ export class PdfWriter implements PdfObjectSink {
 	private readonly pageRefs: PdfRef[] = []
 	private readonly pageHeights: number[] = []
 	private pageCount = 0
+	// With `pages`: the page written for each document page kept, by document page index.
+	private readonly kept: ReadonlyMap<number, number> | undefined
 	private readonly content = new ByteWriter(64 * 1024)
 	private current: PdfPage | undefined
 	private finished = false
@@ -254,9 +275,13 @@ export class PdfWriter implements PdfObjectSink {
 	>()
 	private meshBytes = 0
 	private readonly destinations = new Map<string, PdfDestinationTarget>()
+	// Names whose destination is on a page left out (PdfWriterOptions.pages): bookmarks and links to them are dropped.
+	private readonly omittedDestinations = new Set<string>()
 	// Link annotations to named destinations, written at the end once every name is known.
 	private readonly namedLinks: { readonly ref: PdfRef; readonly annotation: PdfDict; readonly name: string }[] = []
 	private readonly outlines: OutlineItem[] = []
+	// The note icon's appearance, once written (noteAppearance).
+	private noteAppearanceRef: Promise<PdfRef> | undefined = undefined
 	private names = 0
 
 	private readonly options: PdfWriterOptions
@@ -267,6 +292,7 @@ export class PdfWriter implements PdfObjectSink {
 		this.security = security
 		this.deterministic = options.deterministic === true
 		this.tagged = options.tagged === true
+		this.pdfa = options.pdfa
 		this.signal = options.signal
 		this.struct = new StructTree()
 		this.deflate = options.deflate === null ? undefined : (options.deflate ?? nativeZlibDeflate())
@@ -275,6 +301,7 @@ export class PdfWriter implements PdfObjectSink {
 		this.imageResolution = Math.max(0, options.imageResolution ?? DEFAULT_IMAGE_RESOLUTION)
 		this.jpegQuality = Math.min(1, Math.max(0, options.jpegQuality ?? 0.9))
 		this.clock = options.slicing === undefined ? undefined : sliceClock(options.slicing)
+		this.kept = options.pages === undefined ? undefined : new Map(options.pages.map((page, index) => [page, index]))
 		this.pagesRef = this.allocate()
 		// A binary comment marks the file as binary (§7.5.2).
 		this.emit(new Uint8Array([...utf8("%PDF-1.7\n%"), 0xe2, 0xe3, 0xcf, 0xd3, 0x0a]))
@@ -283,6 +310,24 @@ export class PdfWriter implements PdfObjectSink {
 	static async create(options: PdfWriterOptions = {}): Promise<PdfWriter> {
 		// Salts, keys and IVs always come from the platform's CSPRNG unless a test passes its own source.
 		const random = options.random ?? platformRandom
+
+		// A PDF/A file has no Encrypt entry.
+		if (options.pdfa !== undefined && (options.password !== undefined || options.securityKey !== undefined))
+			throw new PdfWriteError("conformance", "A PDF/A file cannot be encrypted")
+
+		if (options.pages !== undefined) {
+			if (options.pages.length === 0) throw new PdfWriteError("state", "A PDF needs at least one page")
+
+			let previous = -1
+
+			for (const page of options.pages) {
+				if (!Number.isSafeInteger(page) || page <= previous)
+					throw new PdfWriteError("state", "The pages written must be ascending, distinct page indices")
+
+				previous = page
+			}
+		}
+
 		const security =
 			options.password !== undefined
 				? await standardSecurity(options.password, random)
@@ -433,6 +478,8 @@ export class PdfWriter implements PdfObjectSink {
 	beginPage(width: number, height: number): PdfPage {
 		if (this.finished) throw new PdfWriteError("state", "The document is finished")
 		if (this.current !== undefined) throw new PdfWriteError("state", "The previous page is not finished")
+		if (this.kept !== undefined && this.pageCount >= this.kept.size)
+			throw new PdfWriteError("state", "More pages than the pages written were begun")
 
 		const index = this.pageCount++
 		const ref = this.pageRef(index)
@@ -444,7 +491,17 @@ export class PdfWriter implements PdfObjectSink {
 		return this.current
 	}
 
-	// The reference of page `index`, also before the page is written (links to later pages).
+	// Whether document page `index` is written (PdfWriterOptions.pages): the caller paints only those.
+	includesPage(index: number): boolean {
+		return this.kept === undefined || this.kept.has(index)
+	}
+
+	// The page written for document page `index`, undefined for one left out.
+	private writtenPage(index: number): number | undefined {
+		return this.kept === undefined ? index : this.kept.get(index)
+	}
+
+	// The reference of written page `index`, also before the page is written (links to later pages).
 	pageRef(index: number): PdfRef {
 		let ref = this.pageRefs[index]
 
@@ -861,7 +918,7 @@ export class PdfWriter implements PdfObjectSink {
 		const common: PdfDict = {
 			Type: pdfName("XObject"),
 			Subtype: pdfName("Image"),
-			Interpolate: source.interpolate === true ? true : undefined
+			Interpolate: this.interpolate(source.interpolate)
 		}
 		let orientation = 1
 		const transform = source.transform
@@ -878,7 +935,8 @@ export class PdfWriter implements PdfObjectSink {
 
 			if (jpeg !== undefined) orientation = jpeg.orientation
 
-			if (jpeg?.passthrough === true && transform === undefined) {
+			// PDF/A with an RGB output intent has no DeviceCMYK: a CMYK JPEG is decoded to RGB.
+			if (jpeg?.passthrough === true && transform === undefined && !(this.pdfa !== undefined && jpeg.components === 4)) {
 				const again = jpeg.components === 3 ? await this.reencodedJpeg(source, jpeg, target) : undefined
 
 				if (again !== undefined) {
@@ -1066,7 +1124,7 @@ export class PdfWriter implements PdfObjectSink {
 			const common: PdfDict = {
 				Type: pdfName("XObject"),
 				Subtype: pdfName("Image"),
-				Interpolate: source.interpolate === true ? true : undefined
+				Interpolate: this.interpolate(source.interpolate)
 			}
 
 			entry = this.writeRgba(this.allocate(), this.name("Im"), common, source, 1)
@@ -1074,6 +1132,11 @@ export class PdfWriter implements PdfObjectSink {
 		}
 
 		return entry
+	}
+
+	// /Interpolate for an image: never in PDF/A, where it shall be false.
+	private interpolate(wanted: boolean | undefined): true | undefined {
+		return wanted === true && this.pdfa === undefined ? true : undefined
 	}
 
 	private async writeRgba(
@@ -1136,8 +1199,20 @@ export class PdfWriter implements PdfObjectSink {
 
 	// --- navigation
 
+	// A destination on a page left out is none: links to it have no Dest and bookmarks to it are dropped.
 	destination(name: string, target: PdfDestinationTarget): void {
-		this.destinations.set(name, target)
+		if (this.includesPage(target.page)) {
+			this.destinations.set(name, target)
+			this.omittedDestinations.delete(name)
+		} else {
+			this.destinations.delete(name)
+			this.omittedDestinations.add(name)
+		}
+	}
+
+	// Whether `name` was last declared on a page left out (PdfWriterOptions.pages).
+	omitsDestination(name: string): boolean {
+		return this.omittedDestinations.has(name)
 	}
 
 	// A link annotation whose /Dest is `name`. A name no destination defines is left out (ISO 32000-1 §12.5.6.5
@@ -1146,17 +1221,55 @@ export class PdfWriter implements PdfObjectSink {
 		this.namedLinks.push({ ref, annotation, name })
 	}
 
+	// The normal appearance of a text annotation (a speech bubble, NOTE_ICON pt square, filled with NOTE_RGB), written
+	// once. PDF/A requires an appearance stream on every annotation but Link and Popup (ISO 19005-2 §6.3.3).
+	noteAppearance(): Promise<PdfRef> {
+		let appearance = this.noteAppearanceRef
+
+		if (appearance === undefined) {
+			const ref = this.allocate()
+			const channel = (shift: number): string => String(round(((NOTE_RGB >>> shift) & 255) / 255))
+			const content = new ByteWriter(160).ascii(
+				`q ${channel(16)} ${channel(8)} ${channel(0)} rg 0 0 0 RG 0.6 w ` +
+					"1.5 6.5 m 1.5 18.5 l 18.5 18.5 l 18.5 6.5 l 9 6.5 l 5 2 l 6 6.5 l h B " +
+					"4.5 15 m 15.5 15 l 4.5 12.5 m 15.5 12.5 l 4.5 10 m 11.5 10 l S Q"
+			)
+
+			appearance = this.stream(
+				ref,
+				{
+					Type: pdfName("XObject"),
+					Subtype: pdfName("Form"),
+					BBox: [0, 0, NOTE_ICON, NOTE_ICON],
+					Resources: {}
+				},
+				content.take(),
+				{ compress: true }
+			).then(() => ref)
+			this.noteAppearanceRef = appearance
+		}
+
+		return appearance
+	}
+
 	// An outline entry (bookmark) at `level` (1 top) for a page position or a named destination, in order.
+	// One on a page left out, by position or by a name declared there, is dropped and its kept descendants take its
+	// place under its nearest kept ancestor; one to a name never declared is kept without a Dest.
 	outline(title: string, level: number, target: PdfDestinationTarget | string): void {
 		this.outlines.push({ title, level: Math.max(1, Math.floor(level)), target })
 	}
 
-	// [page /XYZ left top null] (§12.3.2.2): positions in px of a page written or yet to come.
-	explicitDestination(page: number, x?: number, y?: number): PdfValue {
-		const height = this.pageHeights[page]
+	// [page /XYZ left top null] (§12.3.2.2): positions in px of document page `page`, written or yet to come;
+	// undefined for a page left out.
+	explicitDestination(page: number, x?: number, y?: number): PdfValue | undefined {
+		const written = this.writtenPage(page)
+
+		if (written === undefined) return undefined
+
+		const height = this.pageHeights[written]
 
 		return [
-			this.pageRef(page),
+			this.pageRef(written),
 			pdfName("XYZ"),
 			x === undefined ? null : round(x * 0.75),
 			y === undefined || height === undefined ? null : round(height - y * 0.75),
@@ -1181,6 +1294,8 @@ export class PdfWriter implements PdfObjectSink {
 
 		for (let index = 0; index < this.pageCount; index++) pages.push(this.pageRef(index))
 
+		if (this.kept !== undefined && this.pageCount !== this.kept.size)
+			throw new PdfWriteError("state", "Fewer pages than the pages written were painted")
 		if (this.pageRefs.length > this.pageCount) throw new PdfWriteError("state", "A link targets a page that was never written")
 
 		this.object(this.pagesRef, { Type: pdfName("Pages"), Kids: pages, Count: pages.length })
@@ -1220,7 +1335,10 @@ export class PdfWriter implements PdfObjectSink {
 			const tree = this.allocate()
 
 			this.object(tree, {
-				Names: entries.flatMap(({ key, target }) => [new PdfString(key), this.explicitDestination(target.page, target.x, target.y)])
+				Names: entries.flatMap(({ key, target }) => [
+					new PdfString(key),
+					this.explicitDestination(target.page, target.x, target.y) ?? null
+				])
 			})
 			names = { Dests: tree }
 		}
@@ -1239,8 +1357,19 @@ export class PdfWriter implements PdfObjectSink {
 		await this.stream(
 			metadata,
 			{ Type: pdfName("Metadata"), Subtype: pdfName("XML") },
-			xmpMetadata({ title, author, subject, keywords, created, lang: this.options.lang, pdfua: this.tagged && title !== undefined })
+			xmpMetadata({
+				title,
+				author,
+				subject,
+				keywords,
+				created,
+				lang: this.options.lang,
+				pdfua: this.tagged && title !== undefined,
+				pdfa: this.pdfa
+			})
 		)
+
+		const outputIntents = this.pdfa === undefined ? undefined : await this.writeOutputIntent()
 
 		const catalog = this.allocate()
 
@@ -1251,6 +1380,7 @@ export class PdfWriter implements PdfObjectSink {
 			PageMode: outlines === undefined ? undefined : pdfName("UseOutlines"),
 			Names: names,
 			Metadata: metadata,
+			OutputIntents: outputIntents,
 			Lang: this.options.lang,
 			StructTreeRoot: structRoot,
 			MarkInfo: this.tagged ? { Marked: true } : undefined,
@@ -1267,7 +1397,9 @@ export class PdfWriter implements PdfObjectSink {
 			Author: author,
 			Subject: subject,
 			Keywords: keywords,
-			CreationDate: created === undefined ? undefined : pdfDate(created)
+			CreationDate: created === undefined ? undefined : pdfDate(created),
+			// PDF/A: matched by xmp:ModifyDate.
+			ModDate: created === undefined || this.pdfa === undefined ? undefined : pdfDate(created)
 		})
 		await this.flushObjects()
 
@@ -1300,32 +1432,69 @@ export class PdfWriter implements PdfObjectSink {
 		return { parts: this.parts, size: this.offset }
 	}
 
-	private async writeOutlines(pause: () => Promise<void>): Promise<PdfRef | undefined> {
-		if (this.outlines.length === 0) return undefined
+	// The PDF/A output intent: sRGB, the space every colour the writer paints is in.
+	private async writeOutputIntent(): Promise<PdfValue> {
+		const profile = this.allocate()
 
-		const root = this.allocate()
-		const refs = this.outlines.map(() => this.allocate())
+		await this.stream(profile, { N: 3 }, srgbProfile(), { compress: true })
+
+		return [
+			{
+				Type: pdfName("OutputIntent"),
+				S: pdfName("GTS_PDFA1"),
+				OutputConditionIdentifier: "sRGB IEC61966-2.1",
+				RegistryName: "http://www.color.org",
+				Info: "sRGB IEC61966-2.1",
+				DestOutputProfile: profile
+			}
+		]
+	}
+
+	private async writeOutlines(pause: () => Promise<void>): Promise<PdfRef | undefined> {
+		// Names are resolved only here: a destination may be declared after its bookmark.
+		const outlines: OutlineItem[] = []
 		const parents: number[] = []
-		const children: number[][] = this.outlines.map(() => [])
+		const children: number[][] = []
 		const top: number[] = []
-		const stack: number[] = []
+		// The open ancestors by level, dropped ones (index -1) included so their descendants stay at their depth.
+		const stackLevels: number[] = []
+		const stackIndices: number[] = []
 		// Each entry's index among its siblings.
 		const positions: number[] = []
 
-		this.outlines.forEach((item, index) => {
-			while (stack.length > 0 && (this.outlines[stack[stack.length - 1] ?? 0]?.level ?? 0) >= item.level) stack.pop()
+		for (const item of this.outlines) {
+			while (stackLevels.length > 0 && (stackLevels[stackLevels.length - 1] ?? 0) >= item.level) {
+				stackLevels.pop()
+				stackIndices.pop()
+			}
 
-			const parent = stack[stack.length - 1] ?? -1
+			const kept = typeof item.target === "string" ? !this.omittedDestinations.has(item.target) : this.includesPage(item.target.page)
+			let index = -1
 
-			parents[index] = parent
+			if (kept) {
+				let parent = -1
 
-			const siblings = parent === -1 ? top : children[parent]
+				for (let at = stackIndices.length - 1; at >= 0 && parent === -1; at--) parent = stackIndices[at] ?? -1
 
-			positions[index] = siblings?.length ?? 0
-			siblings?.push(index)
+				index = outlines.length
+				outlines.push(item)
+				children.push([])
+				parents[index] = parent
 
-			stack.push(index)
-		})
+				const siblings = parent === -1 ? top : children[parent]
+
+				positions[index] = siblings?.length ?? 0
+				siblings?.push(index)
+			}
+
+			stackLevels.push(item.level)
+			stackIndices.push(index)
+		}
+
+		if (outlines.length === 0) return undefined
+
+		const root = this.allocate()
+		const refs = outlines.map(() => this.allocate())
 
 		const counts: number[] = []
 		const countOf = (index: number): number => {
@@ -1348,8 +1517,8 @@ export class PdfWriter implements PdfObjectSink {
 			return parent === -1 ? top : (children[parent] ?? [])
 		}
 
-		for (let index = 0; index < this.outlines.length; index++) {
-			const item = this.outlines[index]
+		for (let index = 0; index < outlines.length; index++) {
+			const item = outlines[index]
 			const ref = refs[index]
 
 			if (item === undefined || ref === undefined) continue
@@ -1442,7 +1611,7 @@ export class PdfWriter implements PdfObjectSink {
 		this.emit(utf8(`startxref\n${position}\n%%EOF\n`))
 	}
 
-	// §14.4: a file identifier, random (or from the title, deterministic).
+	// ISO 32000 §14.4: a file identifier, random (or from the title, deterministic).
 	private documentId(): Uint8Array {
 		if (!this.deterministic) return (this.options.random ?? platformRandom)(16)
 
@@ -1456,13 +1625,6 @@ export interface GradientResources {
 }
 
 const ENDSTREAM = utf8("\nendstream\nendobj\n")
-
-// §7.9.4: D:YYYYMMDDHHmmSSZ (UTC).
-function pdfDate(date: Date): string {
-	const two = (value: number): string => String(value).padStart(2, "0")
-
-	return `D:${date.getUTCFullYear()}${two(date.getUTCMonth() + 1)}${two(date.getUTCDate())}${two(date.getUTCHours())}${two(date.getUTCMinutes())}${two(date.getUTCSeconds())}Z`
-}
 
 function round(value: number): number {
 	return Math.round(value * 1000) / 1000

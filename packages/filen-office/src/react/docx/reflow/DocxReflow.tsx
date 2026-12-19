@@ -2,6 +2,7 @@ import { useEffect, useImperativeHandle, useLayoutEffect, useRef, type ReactNode
 import type { DocxKeyBindings, PagedEditor } from "../../../core/docx/paged/index"
 import type { DocxEditorHandle, DocxEditorInteractions } from "../DocxEditor"
 import type { DocxEditorMark } from "../edit/surface"
+import type { DocxReadingLabels } from "../edit/reading"
 import type { DocxMarkLabels } from "../paint/marks"
 import type { DocxDocument } from "../store"
 import { ReflowView, type ReflowViewOptions } from "./view"
@@ -38,6 +39,8 @@ export interface DocxReflowProps {
 	readonly storyLabel?: (kind: "footnote" | "endnote" | "textbox", mark: string) => string
 	// The words formatting marks label breaks with (PagedEditor.formattingMarks shows them), English by default.
 	readonly markLabels?: DocxMarkLabels
+	// The words references the text shows as no text are read with (English by default).
+	readonly readingLabels?: DocxReadingLabels
 	// The same handle the paged editor fills.
 	readonly ref?: Ref<DocxEditorHandle>
 }
@@ -60,7 +63,8 @@ export function DocxReflow(props: DocxReflowProps): ReactNode {
 		interactions: props.interactions,
 		document: props.document,
 		storyLabel: props.storyLabel,
-		markLabels: props.markLabels
+		markLabels: props.markLabels,
+		readingLabels: props.readingLabels
 	}
 	const optionsRef = useRef(options)
 
@@ -78,7 +82,9 @@ export function DocxReflow(props: DocxReflowProps): ReactNode {
 		deleteSelection: () => viewRef.current?.deleteSelection() ?? false,
 		paste: content => viewRef.current?.paste(content) ?? false,
 		selectAll: () => viewRef.current?.selectAll() ?? false,
-		scrollElement: () => scrollerRef.current
+		scrollElement: () => scrollerRef.current,
+		// No pages here.
+		pageClientRect: () => undefined
 	}))
 
 	// The view, for the editor's lifetime; what changes later reaches it through update().

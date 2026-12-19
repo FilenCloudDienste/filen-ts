@@ -325,7 +325,8 @@ describe("a picture's format for the Picture tab", () => {
 		const h = await editHarness(pictureDeck(), EDIT)
 		const slide = h.session.deck.slides[0] as never
 
-		expect(await pictureFormat(h.context, { slide, id: 4 })).toEqual({})
+		// No crop or adjustments: only its image's own size (png(2, 1) at 96 per inch, in points).
+		expect(await pictureFormat(h.context, { slide, id: 4 })).toEqual({ size: { width: 1.5, height: 0.75 } })
 		await expect(pictureFormat(h.context, { slide, id: 2 })).rejects.toMatchObject({ reason: "unsupported" })
 	})
 })

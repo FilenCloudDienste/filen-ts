@@ -1,6 +1,7 @@
 import type { Slicing } from "../slicing"
 import { DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT } from "./model/model"
 import {
+	SHEET_GROUP_COMMANDS,
 	SHEET_MAX_COLS,
 	SHEET_MAX_ROWS,
 	TILE_COLS,
@@ -16,6 +17,7 @@ import {
 	type SheetCellDetail,
 	type SheetChange,
 	type SheetCommand,
+	type SheetCommandOf,
 	type SheetCommandResult,
 	type SheetDocState,
 	type SheetEvent,
@@ -113,6 +115,9 @@ export interface SheetSessionDocument {
 	readonly engineBuilding?: boolean
 	// The host's slicing, for the builds an edit needs.
 	useSlicing?(slicing: Slicing | undefined): void
+	// Before an edited document saves: what it would otherwise save uncalculated, calculated (calcPr calcOnSave under
+	// manual calculation, ECMA-376 Part 1 §18.2.2), its cells reported to `changes`; whether it calculated anything.
+	calculateBeforeSave?(changes: SheetChangeSink, slicing?: Slicing): Promise<boolean>
 	// `untouched`: the document is as it was opened (no edit, or every edit undone).
 	save(options: {
 		readonly slicing?: Slicing
@@ -481,8 +486,26 @@ class ChangeCollector implements SheetChangeSink {
 		this.sheetList = true
 	}
 
+	state(): void {
+		this.any = true
+	}
+
 	select(sheet: SheetId, selection: SheetSelectionState): void {
 		this.selection = { sheet, ...selection }
+	}
+
+	// What another collector gathered, as if reported here (a selection already set stays).
+	absorb(other: ChangeCollector): void {
+		for (const [sheet, list] of other.ranges) for (const range of list) addRange(this.ranges, sheet, range)
+		for (const [sheet, list] of other.contents) for (const range of list) addRange(this.contents, sheet, range)
+
+		this.moves.push(...other.moves)
+
+		for (const sheet of other.layouts) this.layouts.add(sheet)
+
+		this.sheetList ||= other.sheetList
+		this.selection ??= other.selection
+		this.any ||= other.any
 	}
 }
 
@@ -844,12 +867,25 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 	// --- State ---
 
 	private state(): SheetDocState {
-		return {
+		const state = {
 			version: this.version,
 			dirty: this.history.current !== this.history.saved,
 			canUndo: this.history.canUndo,
 			canRedo: this.history.canRedo
 		}
+
+		if (this.registry.state.length === 0) return state
+
+		const extensions: Record<string, unknown> = {}
+		const context = this.readContext(undefined)
+
+		for (const [name, produce] of this.registry.state) {
+			const value = produce(context)
+
+			if (value !== undefined) extensions[name] = value
+		}
+
+		return Object.keys(extensions).length > 0 ? { ...state, extensions } : state
 	}
 
 	private fullLayout(sheet: SheetId): SheetLayout {
@@ -1242,12 +1278,19 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 			if (kind === undefined || !runsOn(info, kind)) return { reason: "unsupported", detail: "sheet" }
 		}
 
-		if (info.protection !== undefined && typeof sheet === "number") return this.document.protects(sheet, info.protection)
+		if (info.protection !== undefined && typeof sheet === "number") {
+			// A sheet's protection is read with the sheet: one still parsing would read as unprotected.
+			if (!this.document.isReady(sheet)) await this.document.ready(sheet, this.slicing)
+
+			return this.document.protects(sheet, info.protection)
+		}
 
 		return null
 	}
 
 	private async run(command: SheetCommand): Promise<SheetCommandResult> {
+		if (command.type === "sheets.group") return this.runGroup(command)
+
 		const refusal = await this.gate(command)
 
 		if (refusal !== null) return this.refused(refusal)
@@ -1281,6 +1324,88 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 			this.history.record(handled)
 		}
+
+		await this.document.settle?.(collector)
+		this.rebuildLater()
+
+		return { ok: true, change: this.change(collector) }
+	}
+
+	// One edit on each sheet of a group: each sheet's edit gated, run and checked as a command of its own, the steps
+	// kept as one. A refusal undoes the sheets done, last first.
+	private async runGroup(group: SheetCommandOf<"sheets.group">): Promise<SheetCommandResult> {
+		const inner = group.command
+		const sheets = [...new Set(group.sheets)]
+
+		if (!SHEET_GROUP_COMMANDS.has(inner.type) || !("sheet" in inner) || sheets.length === 0)
+			return this.refused({ reason: "unsupported", detail: inner.type })
+
+		const handler = this.registry.command(inner.type) as unknown as {
+			run(
+				context: SheetCommandContext<D>,
+				command: SheetCommand
+			): ReturnType<NonNullable<ReturnType<SheetRegistry<D>["command"]>>["run"]>
+		}
+		const collector = new ChangeCollector()
+		const steps: SheetEditStep[] = []
+		// A refused group changed nothing the client holds: what the sheets done report as they are put back goes nowhere.
+		const putBack = async (): Promise<void> => {
+			const discarded = new ChangeCollector()
+
+			for (const step of [...steps].reverse()) await step.undo(discarded)
+		}
+
+		for (const sheet of sheets) {
+			const command = { ...inner, sheet } as SheetCommand
+			const refusal = await this.gate(command)
+
+			if (refusal !== null) {
+				await putBack()
+
+				return this.refused(refusal)
+			}
+
+			if (!this.document.isReady(sheet)) await this.document.ready(sheet, this.slicing)
+
+			const own = new ChangeCollector()
+
+			this.document.beginEdit?.(command)
+
+			const handled = await handler.run({ ...this.readContext(undefined), changes: own }, command)
+
+			if (handled !== null && "refused" in handled) {
+				await putBack()
+
+				return this.refused(handled.refused)
+			}
+
+			if (handled !== null) {
+				const unwritable = this.document.checkEdit?.(own.ranges, command) ?? null
+
+				if (unwritable !== null) {
+					await handled.undo(own)
+					this.document.editUndone?.()
+					await putBack()
+
+					return this.refused(unwritable)
+				}
+
+				steps.push(handled)
+			}
+
+			collector.absorb(own)
+		}
+
+		if (steps.length > 0)
+			this.history.record({
+				bytes: steps.reduce((bytes, step) => bytes + step.bytes, 0),
+				undo: async sink => {
+					for (const step of [...steps].reverse()) await step.undo(sink)
+				},
+				redo: async sink => {
+					for (const step of steps) await step.redo(sink)
+				}
+			})
 
 		await this.document.settle?.(collector)
 		this.rebuildLater()
@@ -1420,6 +1545,13 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 			const version = this.history.current
 
 			const restores: (() => void)[] = []
+
+			if (version !== 0 && this.document.calculateBeforeSave !== undefined) {
+				const collector = new ChangeCollector()
+
+				if ((await this.document.calculateBeforeSave(collector, this.slicing)) || collector.any)
+					this.onEvent({ type: "change", change: this.change(collector) })
+			}
 
 			const saved = await (async () => {
 				try {

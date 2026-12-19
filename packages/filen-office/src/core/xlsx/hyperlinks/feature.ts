@@ -30,10 +30,6 @@ declare module "../../sheet/protocol" {
 	interface SheetQueryMap {
 		"link.get": { request: SheetCell; result: SheetLink | null }
 	}
-	interface SheetRefusalReasons {
-		// A link target the shared link policy refuses, or a location that names no cells of the workbook.
-		linkTarget: true
-	}
 }
 
 export interface SheetLink {

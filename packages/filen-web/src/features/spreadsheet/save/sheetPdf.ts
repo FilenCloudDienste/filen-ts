@@ -1,4 +1,5 @@
 import { toast } from "sonner"
+import type { PdfProtection } from "@filen/office/core/pdfwrite"
 import type { SheetSessionApi } from "@filen/office/core/sheet"
 import { MAX_PRINT_PAGES } from "@filen/office/core/sheet/print"
 import { sheetPdf, type SheetPdfRequest } from "@filen/office/react/sheet/print"
@@ -20,21 +21,24 @@ export function pdfDownloadName(fileName: string): string {
 
 type SheetPdfOutcome = Awaited<ReturnType<typeof sheetPdf>>
 
-// The print made in the worker (see sheetPdf); `password` (a protected workbook's, checked first) encrypts the PDF
-// and goes with this export only.
+// The print made in the worker (see sheetPdf); `password` (a protected workbook's, checked first, or the passwords and
+// permissions chosen for the export) encrypts the PDF and goes with this export only; `pdfa` (never with it) writes an
+// archival PDF/A file.
 export function makeSheetPdf(
 	session: SheetSessionApi,
 	request: SheetPdfRequest,
 	options: {
 		readonly signal: AbortSignal
 		readonly onProgress: (done: number, total: number) => void
-		readonly password?: string | undefined
+		readonly password?: string | PdfProtection | undefined
+		readonly pdfa?: boolean | undefined
 	}
 ): Promise<SheetPdfOutcome> {
 	return sheetPdf(session, request, {
 		signal: options.signal,
 		onProgress: options.onProgress,
 		...(options.password !== undefined && { password: options.password }),
+		...(options.pdfa === true && { pdfa: true }),
 		...(PDF_DETERMINISTIC && { deterministic: true })
 	})
 }
@@ -53,13 +57,19 @@ export function sheetPdfMessages(result: SheetPdfOutcome): {
 	if (result.ok) {
 		const warnings: SheetPdfMessage[] = []
 
-		if (result.missingGlyphs > 0 || result.missingImages > 0 || result.missingObjects > 0) {
+		if (result.missingGlyphs > 0 || result.missingImages > 0 || result.missingObjects > 0 || result.undrawnEffects > 0) {
 			log.warn("preview", "spreadsheet pdf simplified", {
 				glyphs: result.missingGlyphs,
 				images: result.missingImages,
-				objects: result.missingObjects
+				objects: result.missingObjects,
+				effects: result.undrawnEffects
 			})
 			warnings.push({ key: "previewSheetPdfSimplified", values: {} })
+		}
+
+		if (result.approximatedObjects > 0) {
+			log.warn("preview", "spreadsheet pdf warp approximated", { objects: result.approximatedObjects })
+			warnings.push({ key: "previewSheetPdfWarpApproximated", values: {} })
 		}
 
 		if (result.unshapedRuns > 0) {
@@ -79,6 +89,8 @@ export function sheetPdfMessages(result: SheetPdfOutcome): {
 			return { warnings: [], error: { key: "previewSheetPdfTooMany", values: { pages: MAX_PRINT_PAGES } } }
 		case "passwordUnsupported":
 			return { warnings: [], error: { key: "previewSheetPdfPasswordUnsupported", values: {} } }
+		case "protectionInvalid":
+			return { warnings: [], error: { key: "previewOfficePdfProtectionInvalid", values: {} } }
 		case "pageTooLarge":
 			return { warnings: [], error: { key: "previewSheetPdfPageTooLarge", values: { page: result.pages ?? 1 } } }
 		default:
@@ -90,12 +102,14 @@ function messageText(message: SheetPdfMessage): string {
 	return Object.keys(message.values).length === 0 ? i18n.t(`preview:${message.key}`) : i18n.t(`preview:${message.key}`, message.values)
 }
 
-// `password` (a protected workbook's, checked first) encrypts the PDF; it goes with this export only.
+// `password` (a protected workbook's, checked first, or the passwords and permissions chosen for the export) encrypts
+// the PDF; it goes with this export only. `pdfa`: an archival PDF/A file (never with a password).
 export async function downloadSheetPdf(
 	session: SheetSessionApi,
 	request: SheetPdfRequest,
 	fileName: string,
-	password?: string
+	password?: string | PdfProtection,
+	pdfa = false
 ): Promise<void> {
 	const id = `sheet-pdf-${String(++exports)}`
 	const controller = new AbortController()
@@ -115,7 +129,7 @@ export async function downloadSheetPdf(
 	show(null, 0)
 
 	try {
-		const result = await makeSheetPdf(session, request, { signal: controller.signal, onProgress: show, password })
+		const result = await makeSheetPdf(session, request, { signal: controller.signal, onProgress: show, password, pdfa })
 
 		toast.dismiss(id)
 

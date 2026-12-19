@@ -6,6 +6,8 @@ import type { MathElement } from "../../core/math/index"
 import type { DocxAnnotations } from "./annotations"
 import type { DocxPageData, DocxTextStyle, DocxLinkTarget } from "../../core/docx/layout/pageData"
 import type { DrawingData } from "../../core/drawingml/data"
+import type { Paint, Stroke } from "../../core/drawingml/displayList"
+import type { RenderEffects } from "../../core/presentation/output"
 import type { ShapeEffect } from "../../core/drawingml/fill"
 import type { ChartText } from "../../core/drawingml/chart/builder"
 
@@ -57,7 +59,8 @@ export interface DocxOpenInfo {
 export type DocxObjectData =
 	// alt: the picture's accessible name (its alternative text, else its title), absent for none. effects: what is
 	// drawn around the whole drawing (glow, soft edge, reflection...), absent for none; a grouped element's are in the
-	// drawing (elementEffects). lostEffects: effects drawn nowhere (an effect DAG), absent for none.
+	// drawing (elementEffects). lostEffects: effects drawn nowhere (an effect DAG), absent for none. approximated: what
+	// it and its text box draw only approximately (prstTxWarp:<preset>, a WordArt warp), absent for none.
 	| {
 			readonly kind: "drawing"
 			readonly id: number
@@ -65,6 +68,7 @@ export type DocxObjectData =
 			readonly alt?: string
 			readonly effects?: readonly ShapeEffect[]
 			readonly lostEffects?: number
+			readonly approximated?: readonly string[]
 	  }
 	// fontSize: px of the run holding the equation.
 	| { readonly kind: "math"; readonly id: number; readonly tree: MathElement; readonly fontSize: number }
@@ -99,12 +103,24 @@ export type DocxEvent =
 			readonly styles: readonly DocxTextStyle[]
 			readonly decorations: readonly DecorationValue[]
 			readonly links: readonly DocxLinkTarget[]
+			// Appended to the session's text paint tables, as the styles are (DocxTextStyle.paint, .outline and .effects
+			// index the whole tables: runs' Word text effects); absent when none was added.
+			readonly textPaints?: DocxTextPaints
+			// The page colour every page is drawn on (w:background): six hex digits, "" for the paper's.
+			readonly pageColor: string
 			// Every page is laid out; pageCount is the final count.
 			readonly final: boolean
 			readonly pageCount: number
 	  }
 	// mainPartBytes: as in DocxOpenInfo, when the package got that far.
 	| { readonly type: "error"; readonly reason: DocxErrorReason; readonly message: string; readonly mainPartBytes?: number }
+
+// Fills, outlines and effects of text (a stroke's `paint` indexes paints).
+export interface DocxTextPaints {
+	readonly paints: readonly Paint[]
+	readonly strokes: readonly Stroke[]
+	readonly textEffects: readonly RenderEffects[]
+}
 
 // The engine's side of an open document, as a renderer calls it (worker or in-thread).
 export interface DocxSessionApi {

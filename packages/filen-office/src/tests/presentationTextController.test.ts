@@ -29,6 +29,7 @@ function seedOf(body: TextBody): TextSeed {
 		shape: SHAPE,
 		revision: 1,
 		body,
+		chain: [],
 		resolved: body.paragraphs.map(paragraph => ({
 			pPr: paragraph.pPr,
 			runs: paragraph.runs.map(run => (run.kind === "opaque" ? {} : run.rPr))
@@ -311,7 +312,7 @@ describe("presentation text controller typing steps", () => {
 		const seed = seedOf(plain("שלום"))
 		const controller = new TextEditController(
 			slowSession().api,
-			{ ...seed, resolved: [{ pPr: { rtl: true }, runs: [{}] }] },
+			{ ...seed, chain: [{ rtl: true }], resolved: [{ pPr: { rtl: true }, runs: [{}] }] },
 			new MeasureCache(new FakeMeasurer()),
 			() => undefined
 		)
@@ -328,7 +329,7 @@ describe("presentation text controller format", () => {
 		const defRPr = { sz: 4400, latin: { typeface: "Calibri" } }
 		const controller = new TextEditController(
 			slowSession().api,
-			{ ...seedOf(empty), resolved: [{ pPr: { algn: "ctr", defRPr }, runs: [] }] },
+			{ ...seedOf(empty), chain: [{ algn: "ctr", defRPr }], resolved: [{ pPr: { algn: "ctr", defRPr }, runs: [] }] },
 			new MeasureCache(new FakeMeasurer()),
 			() => undefined
 		)

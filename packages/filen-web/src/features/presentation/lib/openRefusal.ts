@@ -9,7 +9,7 @@ const REFUSAL_KEYS: Partial<Record<PresentationRefusal, PreviewKey>> = {
 	rightsManaged: "previewPptxRightsManaged",
 	unsupportedEncryption: "previewPptxUnsupportedEncryption",
 	damagedEncryption: "previewPptxDamagedEncryption",
-	// A password-protected OpenDocument deck (ODF encryption is refused, never opened).
+	// An encrypted package read without being unlocked first (the opener asks for a password it can open with).
 	encrypted: "previewPptxEncrypted",
 	unsupported: "previewPptxUnsupported",
 	notImplemented: "previewPptxUnsupported"

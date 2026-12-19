@@ -9,6 +9,7 @@ import {
 	type DrawingClip,
 	type DrawingImage,
 	type Stroke,
+	type TextBodyProps,
 	type TextParagraph
 } from "../core/drawingml/displayList"
 import { paintDrawingPdf } from "../core/drawingml/pdf"
@@ -451,5 +452,96 @@ describe("symbol-font bullets", () => {
 
 		expect(canvas.ops("fillText")).toEqual([])
 		expect(await shapedPdf(drawing)).toEqual([])
+	})
+})
+
+describe("WordArt warps on screen", () => {
+	// One body "Word" in a 200 x 100 px box at (10, 20), warped by `preset` (none when undefined).
+	function warped(preset: string | undefined, vertical: TextBodyProps["vertical"] = "horz"): DrawingData {
+		const target = list()
+		const text = target.text({
+			kind: "body",
+			body: {
+				insets: { left: 0, top: 0, right: 0, bottom: 0 },
+				anchor: "t",
+				anchorCenter: false,
+				vertical,
+				wrap: false,
+				rotation: 0,
+				upright: false,
+				columns: 1,
+				columnSpacing: 0,
+				autofit: "none",
+				fontScale: 1,
+				lineSpacingReduction: 0
+			},
+			paragraphs: [
+				{
+					align: "l",
+					level: 0,
+					marginLeft: 0,
+					indent: 0,
+					lineSpacing: 0,
+					spaceBefore: 0,
+					spaceAfter: 0,
+					rtl: false,
+					bullet: "",
+					bulletFont: "",
+					runs: [
+						{
+							text: "Word",
+							size: 12,
+							bold: false,
+							italic: false,
+							underline: "none",
+							strike: "noStrike",
+							color: rgba("000000"),
+							font: "Arial",
+							baseline: 0,
+							caps: "none",
+							spacing: 0,
+							lineBreak: false
+						}
+					],
+					endSize: 12
+				}
+			],
+			...(preset === undefined ? {} : { warp: { preset, adjust: new Map<string, number>() } })
+		})
+
+		target.width = 220
+		target.height = 120
+		target.addItem(ItemKind.TEXT, IDENTITY, 10, 20, 200, 100, target.commandCount, target.coordCount, -1, -1, text, -1, 0, 0)
+
+		return data(target)
+	}
+
+	// The warp matrix on the SVG text's group, undefined for none.
+	function svgWarp(drawing: DrawingData): number[] | undefined {
+		const transform = paintDrawing(drawing, context()).querySelector("text")?.parentElement?.getAttribute("transform") ?? ""
+		const match = /matrix\(([^)]*)\)/.exec(transform)
+
+		return match === null
+			? undefined
+			: (match[1] ?? "")
+					.trim()
+					.split(/[\s,]+/)
+					.map(Number)
+	}
+
+	it("draws a body's text through its warp's fit, as the canvas and PDF painters do", () => {
+		const matrix = svgWarp(warped("textPlain"))
+
+		expect(matrix).toHaveLength(6)
+		// The short word is stretched over the box's width and its glyphs' height over the box's height.
+		expect(matrix?.[0] ?? 0).toBeGreaterThan(1)
+		expect(matrix?.[3] ?? 0).toBeGreaterThan(1)
+		expect(matrix?.[1]).toBe(0)
+		expect(matrix?.[2]).toBe(0)
+	})
+
+	it("draws text without a warp, or sideways, straight", () => {
+		expect(svgWarp(warped(undefined))).toBeUndefined()
+		expect(svgWarp(warped("textPlain", "vert"))).toBeUndefined()
 	})
 })

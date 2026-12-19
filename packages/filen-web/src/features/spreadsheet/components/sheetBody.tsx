@@ -96,10 +96,14 @@ import { useSheetObjects } from "@/features/spreadsheet/objects/useSheetObjects"
 import { useSheetCharts } from "@/features/spreadsheet/charts/useSheetCharts"
 import { useSheetPivots } from "@/features/spreadsheet/pivot/useSheetPivots"
 import { useSheetNames } from "@/features/spreadsheet/names/useSheetNames"
+import { useSheetFormulaTools } from "@/features/spreadsheet/formulas/useSheetFormulaTools"
 import { useSheetAnnotations } from "@/features/spreadsheet/comments/useSheetAnnotations"
 import { useSheetSortFilter } from "@/features/spreadsheet/data/filterExtension"
 import { useSheetDataTools } from "@/features/spreadsheet/data/dataToolsExtension"
+import { useSheetWhatIf } from "@/features/spreadsheet/data/whatIfExtension"
+import { useSheetExternalLinks } from "@/features/spreadsheet/data/externalLinks"
 import { useSheetConditional } from "@/features/spreadsheet/data/cfExtension"
+import { useSheetSparklines } from "@/features/spreadsheet/sparklines/useSheetSparklines"
 import { useSheetFormula } from "@/features/spreadsheet/formulaBar/useSheetFormula"
 import { useSheetTouch } from "@/features/spreadsheet/touch/useSheetTouch"
 import { useSheetPrint } from "@/features/spreadsheet/print/useSheetPrint"
@@ -482,9 +486,13 @@ export function SheetBody({
 	const annotations = useSheetAnnotations({ grid, gridRef, handle, canEdit: cellsWritable, text })
 	const sortFilter = useSheetSortFilter({ grid, gridRef, handle, canEdit: cellsWritable, text, run })
 	const dataTools = useSheetDataTools({ grid, kind, canEdit: cellsWritable, text })
+	const whatIf = useSheetWhatIf({ grid, kind, canEdit: cellsWritable, text })
+	const externalLinks = useSheetExternalLinks({ grid, kind, canEdit: cellsWritable, text })
 	const conditional = useSheetConditional({ grid, model, gridRef, session: handle.session, canEdit: cellsWritable, text, run })
+	const ods = kind === "ods" || kind === "ots"
+	const sparklines = useSheetSparklines({ grid, canEdit: cellsWritable, text, ods })
 	const formula = useSheetFormula({ grid, gridRef, handle, canEdit: cellsWritable, run })
-	const fill = useSheetFill({ grid, canEdit: cellsWritable, run })
+	const fill = useSheetFill({ grid, session: handle.session, canEdit: cellsWritable, run })
 	const touch = useSheetTouch({ grid, gridRef, canEdit: cellsWritable, clipboard })
 	const print = useSheetPrint({
 		grid,
@@ -497,13 +505,19 @@ export function SheetBody({
 		onSavePdf:
 			startPdf === undefined
 				? undefined
-				: requests => {
-						startPdf(() => Promise.resolve(pdfRequest(requests, fileOf(), workbookOf(), regional)))
+				: (requests, pages) => {
+						startPdf(() =>
+							Promise.resolve({
+								...pdfRequest(requests, fileOf(), workbookOf(), regional),
+								...(pages === undefined ? {} : { pages })
+							})
+						)
 					}
 	})
 	const charts = useSheetCharts({ grid, gridRef, handle, canEdit, text })
 	const pivots = useSheetPivots({ grid, handle, canEdit: cellsWritable, text })
 	const names = useSheetNames({ grid, canEdit: cellsWritable, text })
+	const formulaTools = useSheetFormulaTools({ grid, gridRef, canEdit: cellsWritable, text })
 	// Pictures, shapes and chart frames: their overlay goes first, under the other features' cards and popovers.
 	const objects = useSheetObjects({
 		grid,
@@ -511,6 +525,7 @@ export function SheetBody({
 		handle,
 		canEdit,
 		text,
+		ods,
 		renderChart: charts.renderChart,
 		onEditObject: charts.onEditObject,
 		bindings
@@ -523,10 +538,14 @@ export function SheetBody({
 		charts.extension,
 		pivots.extension,
 		names,
+		formulaTools,
 		annotations,
 		sortFilter,
 		dataTools,
+		whatIf,
+		externalLinks,
 		conditional,
+		sparklines,
 		formula,
 		fill,
 		{ id: "touch", overlay: touch.overlay },
@@ -861,6 +880,7 @@ export function SheetBody({
 			text={text}
 			onDownloadCsv={downloadCsv}
 			onDownloadPdf={downloadPdf}
+			pdfProtected={encryptedFile !== undefined}
 			liveConversion={liveConversion(handle, kind, alt, () => commitForExport(model, sayInvalidEntry))}
 			onPrint={print.open}
 			onSaveAsXlsx={
@@ -929,6 +949,7 @@ export function SheetBody({
 						{...(!text && { painter })}
 						viewOnly={!mayEdit}
 						file={fileMenu}
+						ods={ods}
 						status={
 							handle.info.encrypted === undefined ? null : (
 								<PasswordBadge

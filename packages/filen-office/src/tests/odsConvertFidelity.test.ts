@@ -66,6 +66,17 @@ describe("an xlsx to ods conversion", () => {
 		expect(content).toContain('table:maximum-difference="0.01"')
 		expect(content).not.toContain("minimum-difference")
 	})
+
+	it("writes precision as displayed as table:precision-as-shown", async () => {
+		const source = buildWorkbook({
+			sheets: [{ name: "S", body: '<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>' }],
+			workbookTail: '<calcPr fullPrecision="0"/>'
+		})
+
+		expect(part(converted(await convertSheet(source, "xlsx", "ods")).bytes, "content.xml")).toContain(
+			'<table:calculation-settings table:precision-as-shown="true">'
+		)
+	})
 })
 
 describe("an ods to xlsx conversion", () => {
@@ -80,6 +91,14 @@ describe("an ods to xlsx conversion", () => {
 
 			expect(workbook).toContain('iterateDelta="0.01"')
 		}
+	})
+
+	it("reads table:precision-as-shown as precision as displayed", async () => {
+		const source = odsBytes({
+			body: `<table:calculation-settings table:precision-as-shown="true"/>${table("S", '<table:table-row><table:table-cell office:value-type="float" office:value="1"/></table:table-row>')}`
+		})
+
+		expect(part(converted(await convertSheet(source, "ods", "xlsx")).bytes, "xl/workbook.xml")).toContain('fullPrecision="0"')
 	})
 
 	it("keeps the day of a date before March 1904 in a 1904 date system workbook", async () => {

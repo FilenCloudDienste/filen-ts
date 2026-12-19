@@ -119,7 +119,7 @@ describe("run properties", () => {
 	it("ignores elements of other namespaces and unknown values", () => {
 		const document = xml(
 			'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">' +
-				'<w:rPr><w14:textOutline w14:w="9525"/><w14:b/><w:vertAlign w:val="sideways"/><w:color w:val="nonsense"/><w:sz w:val="0"/></w:rPr></w:document>'
+				'<w:rPr><w14:ligatures w14:val="standard"/><w14:b/><w:vertAlign w:val="sideways"/><w:color w:val="nonsense"/><w:sz w:val="0"/></w:rPr></w:document>'
 		)
 
 		expect(new PropsStore().run(document, find(document, "w:rPr"))).toEqual({})

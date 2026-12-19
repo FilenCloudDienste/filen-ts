@@ -9,19 +9,10 @@
 // descended into so their text survives, and malformed attributes read as absent.
 
 import { MC_NAMESPACE, Namespaces, NodeKind, selectAlternateContent, type XmlDocument } from "../xml/index"
+import { MATH_URIS, WORD_URIS } from "./namespaces"
 import { MathStyle, mathStyle, styleText } from "./alphabets"
 import { TokenKind, tokenize } from "./tokens"
 import { MathFrame, type MathAlign, type MathAttributes, type MathColumnAlign, type MathElement, type MathNode } from "./tree"
-
-const MATH_URIS: ReadonlySet<string> = new Set([
-	"http://schemas.openxmlformats.org/officeDocument/2006/math",
-	"http://purl.oclc.org/ooxml/officeDocument/math"
-])
-
-const WORD_URIS: ReadonlySet<string> = new Set([
-	"http://schemas.openxmlformats.org/wordprocessingml/2006/main",
-	"http://purl.oclc.org/ooxml/wordprocessingml/main"
-])
 
 export type LimitLocation = "undOvr" | "subSup"
 
@@ -166,6 +157,8 @@ class Converter {
 	readonly namespaces: Namespaces
 	readonly options: OmmlOptions
 	private depth = 0
+	// Whether content() dropped an element for nesting past MAX_NESTING.
+	truncated = false
 
 	constructor(document: XmlDocument, namespaces: Namespaces, options: OmmlOptions) {
 		this.document = document
@@ -287,11 +280,15 @@ class Converter {
 
 	// Converts the content of `node` into `out`.
 	content(node: number, out: Item[], flags: number): void {
-		if (this.depth >= MAX_NESTING) return
+		const document = this.document
+
+		if (this.depth >= MAX_NESTING) {
+			if (document.firstChildElement(node) >= 0) this.truncated = true
+
+			return
+		}
 
 		this.depth++
-
-		const document = this.document
 
 		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
 			this.node(child, out, flags)
@@ -974,8 +971,22 @@ function displayMath(content: readonly MathElement[], align: MathAlign): MathEle
 // The math element for an m:oMath (inline) or m:oMathPara (display; several equations stack as rows of an
 // mtable). Undefined for anything else or an equation without content.
 export function ommlToMathTree(document: XmlDocument, node: number, options: OmmlOptions = {}): MathElement | undefined {
-	const converter = new Converter(document, namespacesOf(document, options.namespaces), options)
+	return convertMath(new Converter(document, namespacesOf(document, options.namespaces), options), node, options)
+}
 
+// ommlToMathTree, and whether the tree leaves out content nested deeper than the conversion keeps.
+export function ommlToMathTreeChecked(
+	document: XmlDocument,
+	node: number,
+	options: OmmlOptions = {}
+): { readonly tree: MathElement | undefined; readonly truncated: boolean } {
+	const converter = new Converter(document, namespacesOf(document, options.namespaces), options)
+	const tree = convertMath(converter, node, options)
+
+	return { tree, truncated: converter.truncated }
+}
+
+function convertMath(converter: Converter, node: number, options: OmmlOptions): MathElement | undefined {
 	if (converter.isMath(node, "oMath")) {
 		const content = converter.equation(node)
 

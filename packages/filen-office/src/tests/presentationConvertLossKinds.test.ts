@@ -36,6 +36,7 @@ const LITERALS: Readonly<Record<string, ConversionLossKind>> = {
 	"pattern fill": "fill",
 	"picture bullet": "text",
 	"run kept as its source": "text",
+	"run kept as its characters: an equation": "text",
 	"spacing in percent of a line": "text",
 	"table style": "tableStyle",
 	"group fill": "fill",

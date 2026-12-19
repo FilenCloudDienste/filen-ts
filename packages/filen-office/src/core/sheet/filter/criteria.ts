@@ -1,6 +1,7 @@
 import { wildcardMatcher, type WildcardMatcher } from "../find/match"
 import type { SheetRgb } from "../protocol"
 import { SortType, textSortKey } from "../sort/order"
+import { iconCount, iconSetIndex } from "../cf/layers"
 
 // What one autofilter column lets through (ECMA-376 Part 1 §18.3.2), as plain data: the values checked in its list,
 // up to two custom conditions, the top or bottom items, a dynamic rule (above the average, a period of dates), a cell
@@ -108,7 +109,8 @@ export type SheetFilterCriteria =
 	| { readonly kind: "dynamic"; readonly type: SheetDynamicFilter }
 	// The cells whose fill (cell) or font colour is `color`; null for no fill or the automatic font colour.
 	| { readonly kind: "color"; readonly cell: boolean; readonly color: SheetRgb | null }
-	// Cells conditional formatting gives an icon (shown, never evaluated here).
+	// The cells conditional formatting gives icon `iconId` of `iconSet` (§18.18.42 ST_IconSetType); iconId -1 for the
+	// cells it gives none.
 	| { readonly kind: "icon"; readonly iconSet: string; readonly iconId: number }
 
 // The most conditions a custom filter holds, the longest condition text (Excel's custom AutoFilter dialog), and the
@@ -264,8 +266,9 @@ export class FilterTest {
 		this.conditions = criteria.kind === "custom" ? criteria.conditions.map(compileCondition) : []
 	}
 
-	// Whether the cell passes. `colorOf` reads the cell's fill (cell true) or font colour, for a colour filter.
-	passes(cell: FilterCell, colorOf?: (cell: boolean) => SheetRgb | null): boolean {
+	// Whether the cell passes. `colorOf` reads the cell's fill (cell true) or font colour, for a colour filter, and
+	// `iconOf` the icon it shows (filterIcon), for an icon filter.
+	passes(cell: FilterCell, colorOf?: (cell: boolean) => SheetRgb | null, iconOf?: () => number): boolean {
 		const criteria = this.criteria
 
 		switch (criteria.kind) {
@@ -309,9 +312,26 @@ export class FilterTest {
 			case "color":
 				return colorOf !== undefined && colorOf(criteria.cell) === criteria.color
 			case "icon":
-				return false
+				return iconOf !== undefined && iconOf() === filterIcon(criteria.iconSet, criteria.iconId)
 		}
 	}
+}
+
+// An icon as one number: `iconId` of the set at `setIndex` (an index into ICON_SETS), NO_ICON for none, and
+// UNKNOWN_ICON for an icon no cell shows here (a set not known, an id past its icons).
+export const NO_ICON = -1
+export const UNKNOWN_ICON = -2
+
+export function iconCode(setIndex: number, iconId: number): number {
+	return setIndex * 8 + iconId
+}
+
+export function filterIcon(iconSet: string, iconId: number): number {
+	if (iconId === -1) return NO_ICON
+
+	const set = iconSetIndex(iconSet)
+
+	return set < 0 || !Number.isInteger(iconId) || iconId < 0 || iconId >= iconCount(iconSet) ? UNKNOWN_ICON : iconCode(set, iconId)
 }
 
 // What a column's rule needs from the whole column: `numbers` are its numeric cells (data rows of the range).

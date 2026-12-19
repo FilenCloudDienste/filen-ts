@@ -1,6 +1,9 @@
 import { isMacPlatform } from "@filen/shared/keymap"
 import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react"
+import { HANDLE_PLACES } from "../../../core/docx/objects/hits"
+import { DrawingList, PathCommand } from "../../../core/drawingml/displayList"
 import { EMU_PER_PX } from "../../../core/drawingml/reader"
+import { geometryInto } from "../../../core/presentation/geometryPaths"
 import { canZOrder, zOrderOp } from "../../../core/presentation/edit/commands/arrange"
 import { canGroup, groupOp, ungroupOps } from "../../../core/presentation/edit/commands/group"
 import {
@@ -13,6 +16,7 @@ import {
 	xfrmsOp,
 	type PlacedShape
 } from "../../../core/presentation/edit/commands/shape"
+import { imageBox } from "../../../core/presentation/edit/commands/picture"
 import type { DeckOp } from "../../../core/presentation/edit/ops"
 import {
 	PATH_CLOSE,
@@ -21,6 +25,7 @@ import {
 	PATH_MOVE,
 	PATH_QUAD,
 	type Geometry,
+	type PresetGeometry,
 	type ShapeRef,
 	type SlideGrid,
 	type SlideRef,
@@ -35,8 +40,10 @@ import {
 	HANDLE_GRAB_PX,
 	ROTATE_OFFSET_PX,
 	ShapeDrag,
+	adjustPoints,
 	boxHandles,
 	boxPoint,
+	cropHandles,
 	endsOf,
 	handleAt,
 	handleCursor,
@@ -47,6 +54,7 @@ import {
 	previewMatrix,
 	rotatePoint,
 	type DragModifiers,
+	type DrawingHandle,
 	type GlueTarget,
 	type HandleHit,
 	type Point,
@@ -67,6 +75,7 @@ import {
 	slideShapes,
 	useShapeSelection,
 	type Bounds,
+	type PictureCropping,
 	type ShapeSelection,
 	type SlideShape
 } from "./selection"
@@ -169,11 +178,14 @@ function oneBody(shape: SlideShape): boolean {
 function placedOf(shape: SlideShape, expected: ReadonlyMap<number, PlacedShape> | undefined): PlacedShape {
 	const box = expected?.get(shape.id)
 	const route = box?.route ?? shape.route
+	// An adjust drag's outline until the render that has it arrives.
+	const adjust = box?.adjust ?? shape.adjust
 
 	return {
 		id: shape.id,
 		xfrm: box?.xfrm ?? shape.xfrm,
 		...(route === undefined ? {} : { route }),
+		...(adjust === undefined ? {} : { adjust }),
 		...(shape.locks === undefined ? {} : { locks: shape.locks }),
 		...(shape.line === true ? { line: true as const } : {}),
 		...(shape.connection === undefined ? {} : { connection: shape.connection }),
@@ -210,6 +222,14 @@ function sameBox(a: Xfrm, b: Xfrm): boolean {
 	return a.x === b.x && a.y === b.y && a.cx === b.cx && a.cy === b.cy && a.rot === b.rot && a.flipH === b.flipH && a.flipV === b.flipV
 }
 
+// Whether a render's outline holds the a:avLst values an adjust drop wrote (an adjust drop leaves the box as it was).
+function sameAdjust(now: PresetGeometry | undefined, expected: PresetGeometry | undefined): boolean {
+	if (expected === undefined) return true
+	if (now === undefined || now.preset !== expected.preset || now.guides.length !== expected.guides.length) return false
+
+	return expected.guides.every(guide => now.guides.some(shown => shown.name === guide.name && shown.formula === guide.formula))
+}
+
 // Within the rounding a box takes through a group's child space and back (a few EMU, a 1/60,000° turn).
 function nearBox(a: Xfrm, b: Xfrm): boolean {
 	const near = (p: number, q: number, slack: number): boolean => Math.abs(p - q) <= slack
@@ -226,8 +246,38 @@ function nearBox(a: Xfrm, b: Xfrm): boolean {
 	)
 }
 
-// The SVG path of the boxes' outlines and of their handles (screen px).
-function framePaths(shapes: readonly PlacedShape[], scale: number, handles: boolean): { outline: string; handles: string; rotate: string } {
+// A crop handle's mark (screen px, `k` px per EMU): an L along the two edges at a corner, a bar along the edge at a
+// side, drawn just inside the box.
+const CROP_ARM_PX = 10
+
+function cropMark(xfrm: Xfrm, handle: DrawingHandle, k: number, emuPerScreenPx: number): string {
+	const at = (point: Point): string => `${(point.x * k).toFixed(1)} ${(point.y * k).toFixed(1)}`
+	const point = handlePoint(xfrm, handle)
+	const ax = xfrm.cx > 0 ? (CROP_ARM_PX * emuPerScreenPx) / xfrm.cx : 0
+	const ay = xfrm.cy > 0 ? (CROP_ARM_PX * emuPerScreenPx) / xfrm.cy : 0
+	const [fx, fy] = HANDLE_PLACES[handle]
+
+	if (fx !== 0.5 && fy !== 0.5) {
+		const dx = fx === 0 ? ax : -ax
+		const dy = fy === 0 ? ay : -ay
+
+		return `M${at(boxPoint(xfrm, fx + dx, fy))}L${at(point)}L${at(boxPoint(xfrm, fx, fy + dy))}`
+	}
+
+	return fx === 0.5
+		? `M${at(boxPoint(xfrm, fx - ax, fy))}L${at(boxPoint(xfrm, fx + ax, fy))}`
+		: `M${at(boxPoint(xfrm, fx, fy - ay))}L${at(boxPoint(xfrm, fx, fy + ay))}`
+}
+
+// The SVG path of the boxes' outlines and of their handles (screen px). The picture that crops shows its crop marks
+// (`crop`) in place of its handles, and the whole image's box (`image`, dashed) around what it shows.
+function framePaths(
+	shapes: readonly PlacedShape[],
+	scale: number,
+	handles: boolean,
+	cropping?: PictureCropping,
+	adjusting?: number
+): { outline: string; handles: string; rotate: string; crop: string; image: string; adjust: string } {
 	const k = scale / EMU_PER_PX
 	const emuPerScreenPx = scale > 0 ? EMU_PER_PX / scale : EMU_PER_PX
 	const offset = ROTATE_OFFSET_PX * emuPerScreenPx
@@ -235,11 +285,26 @@ function framePaths(shapes: readonly PlacedShape[], scale: number, handles: bool
 	let outline = ""
 	let squares = ""
 	let rotate = ""
+	let crop = ""
+	let image = ""
+	let adjust = ""
 
 	const dot = (point: Point): string => `M${(point.x * k - 4).toFixed(1)} ${(point.y * k).toFixed(1)}a4 4 0 1 0 8 0a4 4 0 1 0 -8 0`
 
 	for (const shape of shapes) {
 		const xfrm = shape.xfrm
+
+		// An adjust drag shows the outline it gives.
+		if (shape.id === adjusting && shape.adjust !== undefined) outline += geometryOutline(shape.adjust, xfrm, k)
+
+		// Adjust handles (PowerPoint's yellow ones), not while a picture crops.
+		if (handles && shape.id !== cropping?.id)
+			for (const point of adjustPoints(shape)) {
+				const x = point.x * k
+				const y = point.y * k
+
+				adjust += `M${x.toFixed(1)} ${(y - 5).toFixed(1)}L${(x + 5).toFixed(1)} ${y.toFixed(1)}L${x.toFixed(1)} ${(y + 5).toFixed(1)}L${(x - 5).toFixed(1)} ${y.toFixed(1)}Z`
+			}
 
 		// A line shows as itself with a handle on each end (PowerPoint), any other shape as its box.
 		if (shape.line === true) {
@@ -257,6 +322,16 @@ function framePaths(shapes: readonly PlacedShape[], scale: number, handles: bool
 
 		if (!handles) continue
 
+		if (shape.id === cropping?.id) {
+			const whole = imageBox(xfrm, cropping.crop)
+
+			image += `M${at(boxPoint(whole, 0, 0))}L${at(boxPoint(whole, 1, 0))}L${at(boxPoint(whole, 1, 1))}L${at(boxPoint(whole, 0, 1))}Z`
+
+			for (const handle of cropHandles(shape, emuPerScreenPx)) crop += cropMark(xfrm, handle, k, emuPerScreenPx)
+
+			continue
+		}
+
 		for (const handle of boxHandles(shape, emuPerScreenPx)) {
 			const point = handlePoint(xfrm, handle)
 
@@ -273,7 +348,55 @@ function framePaths(shapes: readonly PlacedShape[], scale: number, handles: bool
 		rotate += `M${at(top)}L${at(knob)}M${(x - 5).toFixed(1)} ${y.toFixed(1)}a5 5 0 1 0 10 0a5 5 0 1 0 -10 0`
 	}
 
-	return { outline, handles: squares, rotate }
+	return { outline, handles: squares, rotate, crop, image, adjust }
+}
+
+const outlineScratch = new DrawingList()
+
+// A preset outline drawn in its box as an SVG path (screen px, `k` px per EMU), arcs as cubics.
+function geometryOutline(geometry: Geometry, xfrm: Xfrm, k: number): string {
+	const list = outlineScratch
+
+	list.rewindPath(0, 0)
+
+	if (geometryInto(list, geometry, xfrm.cx, xfrm.cy) === undefined) return ""
+
+	const coords = list.coords
+	let at = 0
+	let out = ""
+	const point = (): string => {
+		const placed = sitePoint(xfrm, (coords[at] ?? 0) * EMU_PER_PX, (coords[at + 1] ?? 0) * EMU_PER_PX)
+
+		at += 2
+
+		return `${(placed.x * k).toFixed(1)} ${(placed.y * k).toFixed(1)}`
+	}
+
+	for (let command = 0; command < list.commandCount; command++) {
+		switch (list.commands[command]) {
+			case PathCommand.MOVE:
+				out += `M${point()}`
+				break
+			case PathCommand.LINE:
+				out += `L${point()}`
+				break
+			case PathCommand.CUBIC:
+				out += `C${point()} ${point()} ${point()}`
+				break
+			case PathCommand.QUAD:
+				out += `Q${point()} ${point()}`
+				break
+			case PathCommand.CLOSE:
+				out += "Z"
+				break
+			default:
+				break
+		}
+	}
+
+	list.rewindPath(0, 0)
+
+	return out
 }
 
 // A connector's route as an SVG path (screen px, `k` px per EMU): each point placed through its box; undefined for one
@@ -374,10 +497,13 @@ export function ShapeEditLayer({
 	const rootRef = useRef<HTMLDivElement | null>(null)
 	const outlineRef = useRef<SVGPathElement | null>(null)
 	const handlesRef = useRef<SVGPathElement | null>(null)
+	const adjustRef = useRef<SVGPathElement | null>(null)
 	const rotateRef = useRef<SVGPathElement | null>(null)
 	const guidesRef = useRef<SVGPathElement | null>(null)
 	const sitesRef = useRef<SVGPathElement | null>(null)
 	const gluedRef = useRef<SVGPathElement | null>(null)
+	const cropMarksRef = useRef<SVGPathElement | null>(null)
+	const imageOutlineRef = useRef<SVGPathElement | null>(null)
 	const marqueeRef = useRef<SVGRectElement | null>(null)
 	const dragRef = useRef<ShapeDrag | undefined>(undefined)
 	const pendingRef = useRef<Pending | undefined>(undefined)
@@ -387,6 +513,10 @@ export function ShapeEditLayer({
 	const rafRef = useRef(0)
 	// Painted layer elements transformed by a preview, with the transform they had.
 	const previewedRef = useRef(new Map<HTMLElement, string>())
+	// Painted layer elements a crop preview clips, with the clip they had, and the picture it is shown for (a crop
+	// drag's, until the render showing the crop arrives): its image stays put while its box changes.
+	const clippedRef = useRef(new Map<HTMLElement, string>())
+	const cropPreviewRef = useRef<number | undefined>(undefined)
 	// Boxes an op wrote that the render does not show yet, and the commands still running.
 	const [expected, setExpected] = useState<ReadonlyMap<number, PlacedShape> | undefined>(undefined)
 	const inflightRef = useRef(0)
@@ -402,6 +532,9 @@ export function ShapeEditLayer({
 	const group = selectionGroup(render, selected)
 	const level = group === undefined ? shapes : siblingShapes(render, selected[0])
 	const emuPerScreenPx = scale > 0 ? EMU_PER_PX / scale : EMU_PER_PX
+	// The picture that crops: the one shape selected, while Crop is on.
+	const cropping =
+		editable && state.cropping !== undefined && placed.length === 1 && placed[0]?.id === state.cropping.id ? state.cropping : undefined
 
 	// The layer elements of the painted slide, by layer index.
 	const layerElements = (): Map<number, HTMLElement> => {
@@ -417,10 +550,38 @@ export function ShapeEditLayer({
 		return out
 	}
 
+	const restoreClips = (): void => {
+		for (const [element, clip] of clippedRef.current) element.style.clipPath = clip
+
+		clippedRef.current.clear()
+	}
+
 	const restorePreview = (): void => {
 		for (const [element, transform] of previewedRef.current) element.style.transform = transform
 
 		previewedRef.current.clear()
+		restoreClips()
+		cropPreviewRef.current = undefined
+	}
+
+	// A layer's element clipped to `box` (slide EMU), through the inverse of the matrix it is painted with.
+	const clipTo = (element: HTMLElement, matrix: readonly number[], box: Xfrm): void => {
+		const [a = 1, b = 0, c = 0, d = 1, e = 0, f = 0] = matrix
+		const det = a * d - b * c
+
+		if (det === 0 || !Number.isFinite(det)) return
+
+		const local = (point: Point): string => {
+			const x = point.x / EMU_PER_PX - e
+			const y = point.y / EMU_PER_PX - f
+
+			return `${((d * x - c * y) / det).toFixed(2)}px ${((-b * x + a * y) / det).toFixed(2)}px`
+		}
+		const corners = [boxPoint(box, 0, 0), boxPoint(box, 1, 0), boxPoint(box, 1, 1), boxPoint(box, 0, 1)]
+
+		if (!clippedRef.current.has(element)) clippedRef.current.set(element, element.style.clipPath)
+
+		element.style.clipPath = `polygon(${corners.map(local).join(",")})`
 	}
 
 	// Shows each shape's painted layers in the box it is moving to. A group member is drawn on its group's layers, so
@@ -434,6 +595,19 @@ export function ShapeEditLayer({
 			const shape = shapeOf(render, box.id)
 
 			if (shape === undefined || shape.parent !== undefined) continue
+
+			// A crop: the picture painted where it is, shown only inside its new box.
+			if (box.id === cropPreviewRef.current) {
+				for (const index of shape.layers) {
+					const element = elements.get(index)
+					const layer = render.layers[index]
+
+					if (element !== undefined && layer !== undefined && element.style.width !== "0px")
+						clipTo(element, layer.matrix, box.xfrm)
+				}
+
+				continue
+			}
 
 			// A connector given a new route shows only as its outline (its painted route is not the new one).
 			const delta =
@@ -461,13 +635,18 @@ export function ShapeEditLayer({
 		guides: readonly Guide[],
 		spacing: readonly Spacing[],
 		sites?: readonly Point[],
-		glued?: Point
+		glued?: Point,
+		crop: PictureCropping | undefined = cropping,
+		adjusting?: number
 	): void => {
-		const paths = framePaths(boxes, scale, editable && boxes.length <= HANDLES_LIMIT)
+		const paths = framePaths(boxes, scale, editable && boxes.length <= HANDLES_LIMIT, crop, adjusting)
 
 		outlineRef.current?.setAttribute("d", paths.outline)
 		handlesRef.current?.setAttribute("d", paths.handles)
+		adjustRef.current?.setAttribute("d", paths.adjust)
 		rotateRef.current?.setAttribute("d", paths.rotate)
+		cropMarksRef.current?.setAttribute("d", paths.crop)
+		imageOutlineRef.current?.setAttribute("d", paths.image)
 		guidesRef.current?.setAttribute("d", guidePath(guides, spacing, scale))
 		sitesRef.current?.setAttribute("d", sitesPath(sites ?? [], scale, SITE_RADIUS_PX))
 		gluedRef.current?.setAttribute("d", sitesPath(glued === undefined ? [] : [glued], scale, GLUED_RADIUS_PX))
@@ -482,11 +661,14 @@ export function ShapeEditLayer({
 
 		if (expected === undefined) return
 
-		const shown = [...expected].every(([id, { xfrm }]) => {
+		const shown = [...expected].every(([id, { xfrm, adjust }]) => {
 			const now = shapeOf(render, id)
 
 			// A member's box comes back through its group's child space, rounded on the way there and back.
-			return now === undefined || (now.parent === undefined ? sameBox(now.xfrm, xfrm) : nearBox(now.xfrm, xfrm))
+			return (
+				now === undefined ||
+				((now.parent === undefined ? sameBox(now.xfrm, xfrm) : nearBox(now.xfrm, xfrm)) && sameAdjust(now.adjust, adjust))
+			)
 		})
 
 		missesRef.current = shown ? 0 : missesRef.current + 1
@@ -495,6 +677,8 @@ export function ShapeEditLayer({
 		// mean they will not come (something else changed the slide).
 		if (shown || (inflightRef.current === 0 && missesRef.current >= 2)) {
 			previewedRef.current.clear()
+			restoreClips()
+			cropPreviewRef.current = undefined
 			setExpected(undefined)
 
 			return
@@ -505,6 +689,7 @@ export function ShapeEditLayer({
 
 		queueMicrotask(() => {
 			previewedRef.current.clear()
+			restoreClips()
 			preview(boxes)
 		})
 	}, [render])
@@ -605,13 +790,17 @@ export function ShapeEditLayer({
 
 		const others = othersOf(selected)
 
+		cropPreviewRef.current = hit.kind === "crop" ? hit.id : undefined
+
 		dragRef.current = new ShapeDrag({
 			kind: hit.kind,
 			slide,
 			shapes: placed,
 			id: hit.id,
-			...(hit.kind === "resize" ? { handle: hit.handle } : {}),
+			...(hit.kind === "resize" || hit.kind === "crop" ? { handle: hit.handle } : {}),
 			...(hit.kind === "end" ? { end: hit.end } : {}),
+			...(hit.kind === "adjust" ? { adjust: hit.index } : {}),
+			...(hit.kind === "crop" && cropping?.crop !== undefined ? { crop: cropping.crop } : {}),
 			start,
 			snap: snapOf(others),
 			threshold: snapThreshold(scale, EMU_PER_PX),
@@ -636,7 +825,15 @@ export function ShapeEditLayer({
 			if (moved.copy === true) restorePreview()
 			else preview(moved.shapes)
 
-			drawFrames(moved.shapes, moved.guides, moved.spacing, moved.sites, moved.glued)
+			drawFrames(
+				moved.shapes,
+				moved.guides,
+				moved.spacing,
+				moved.sites,
+				moved.glued,
+				drag.kind === "crop" && cropping !== undefined ? { id: cropping.id, crop: drag.crop } : cropping,
+				drag.kind === "adjust" ? drag.adjusting : undefined
+			)
 
 			return
 		}
@@ -693,9 +890,16 @@ export function ShapeEditLayer({
 
 		// Handles first, whatever the modifiers: Shift on a corner keeps the proportions, Ctrl resizes from the centre.
 		if (editable && placed.length <= HANDLES_LIMIT) {
-			const hit = handleAt(placed, point, grab, ROTATE_OFFSET_PX * emuPerScreenPx, emuPerScreenPx)
+			const hit = handleAt(placed, point, grab, ROTATE_OFFSET_PX * emuPerScreenPx, emuPerScreenPx, cropping?.id)
 
 			if (hit !== undefined) {
+				// The crop is being read again after a render: a drag from the crop held now could move the image.
+				if (hit.kind === "crop" && cropping?.reading === true) {
+					endPointer()
+
+					return
+				}
+
 				startDrag(hit, point)
 				frameRef.current = { point, modifiers: modifiersOf(event), screen }
 
@@ -768,7 +972,14 @@ export function ShapeEditLayer({
 
 			const hit =
 				editable && placed.length <= HANDLES_LIMIT
-					? handleAt(placed, point, HANDLE_GRAB_PX * emuPerScreenPx, ROTATE_OFFSET_PX * emuPerScreenPx, emuPerScreenPx)
+					? handleAt(
+							placed,
+							point,
+							HANDLE_GRAB_PX * emuPerScreenPx,
+							ROTATE_OFFSET_PX * emuPerScreenPx,
+							emuPerScreenPx,
+							cropping?.id
+						)
 					: undefined
 			const over =
 				hit === undefined ? hitPath(render, point, HANDLE_GRAB_PX * emuPerScreenPx * 0.5, new Set(state.ids))[0] : undefined
@@ -779,11 +990,13 @@ export function ShapeEditLayer({
 					? "grab"
 					: hit?.kind === "end"
 						? "crosshair"
-						: hit !== undefined && box !== undefined
-							? handleCursor(box, hit.handle)
-							: over !== undefined && editable
-								? "move"
-								: ""
+						: hit?.kind === "adjust"
+							? "pointer"
+							: hit !== undefined && box !== undefined
+								? handleCursor(box, hit.handle)
+								: over !== undefined && editable
+									? "move"
+									: ""
 
 			return
 		}
@@ -883,6 +1096,38 @@ export function ShapeEditLayer({
 			}
 
 			const moved = drag.move(slidePoint(event), modifiers)
+
+			// A crop handle's drop: the picture keeps cropping, from the crop the drop gave it (back to the one it had
+			// when the command is refused).
+			if (drag.kind === "crop" && cropping !== undefined) {
+				const op = drag.end()
+
+				if (op === undefined) {
+					restorePreview()
+					drawFrames(placed, [], [])
+
+					return
+				}
+
+				const { id, crop: before } = cropping
+
+				selection.crop(id, drag.crop)
+				void run(op, moved.shapes).then(result => {
+					if (result?.ok !== true) selection.crop(id, before)
+				})
+
+				return
+			}
+
+			// An adjust handle's drop: the frames without the outline preview, the handles where the drop left them.
+			if (drag.kind === "adjust") {
+				const op = drag.end()
+
+				drawFrames(op === undefined ? placed : moved.shapes, [], [])
+				void run(op, op === undefined ? undefined : moved.shapes)
+
+				return
+			}
 
 			if (moved.copy === true) {
 				// The originals stay; the copies become the selection once the render shows them.
@@ -1035,6 +1280,9 @@ export function ShapeEditLayer({
 					endPointer()
 					restorePreview()
 					drawFrames(placed, [], [])
+				} else if (cropping !== undefined) {
+					// Out of cropping, the picture still selected.
+					selection.endCrop()
 				} else if (group !== undefined) {
 					// Out of the group: the group is selected again (PowerPoint), one level per press.
 					selection.set([group.id])
@@ -1063,6 +1311,13 @@ export function ShapeEditLayer({
 				return
 			}
 			case "enter": {
+				if (cropping !== undefined) {
+					selection.endCrop()
+					event.preventDefault()
+
+					return
+				}
+
 				const only = selected.length === 1 ? selected[0] : undefined
 
 				if (only === undefined || !holdsText(only) || onEnterText === undefined || !editable) return
@@ -1149,7 +1404,8 @@ export function ShapeEditLayer({
 		const onHandle =
 			editable &&
 			placed.length <= HANDLES_LIMIT &&
-			handleAt(placed, point, HANDLE_GRAB_PX * emuPerScreenPx, ROTATE_OFFSET_PX * emuPerScreenPx, emuPerScreenPx) !== undefined
+			handleAt(placed, point, HANDLE_GRAB_PX * emuPerScreenPx, ROTATE_OFFSET_PX * emuPerScreenPx, emuPerScreenPx, cropping?.id) !==
+				undefined
 
 		if (!onHandle && ids.length > 0) selection.clear()
 	}
@@ -1168,7 +1424,7 @@ export function ShapeEditLayer({
 		onEnterText({ slide, id: shape.id }, { x: point.x / EMU_PER_PX, y: point.y / EMU_PER_PX })
 	}
 
-	const paths = framePaths(placed, scale, editable && placed.length <= HANDLES_LIMIT)
+	const paths = framePaths(placed, scale, editable && placed.length <= HANDLES_LIMIT, cropping)
 	// The group whose members are selected, framed dashed (its box as an op left it until the render shows it).
 	const groupOutline =
 		group === undefined ? "" : framePaths([{ id: group.id, xfrm: expected?.get(group.id)?.xfrm ?? group.xfrm }], scale, false).outline
@@ -1242,6 +1498,32 @@ export function ShapeEditLayer({
 					stroke={FRAME}
 					strokeWidth={1}
 					d={paths.handles}
+				/>
+				<path
+					ref={adjustRef}
+					data-fo-adjust-handles=""
+					fill="var(--fo-adjust-handle, #facc15)"
+					stroke="var(--fo-adjust-handle-stroke, #a16207)"
+					strokeWidth={1}
+					d={paths.adjust}
+				/>
+				<path
+					ref={imageOutlineRef}
+					data-fo-crop-image=""
+					fill="none"
+					stroke={FRAME}
+					strokeWidth={1}
+					strokeDasharray="4 3"
+					d={paths.image}
+				/>
+				<path
+					ref={cropMarksRef}
+					data-fo-crop-marks=""
+					fill="none"
+					stroke="var(--fo-crop-mark, #111)"
+					strokeWidth={3}
+					strokeLinecap="square"
+					d={paths.crop}
 				/>
 				<path
 					data-fo-group-frame=""

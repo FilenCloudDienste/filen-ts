@@ -5,6 +5,7 @@ import type { PdfGradient } from "../pdfwrite/shading"
 import type { PdfImageData } from "../pdfwrite/images"
 import type { PdfImage, PdfPage } from "../pdfwrite/page"
 import type { PdfImageSource, PlacedSize } from "../pdfwrite/writer"
+import type { ItemRange } from "./canvasEffects"
 import { closedCommands, commandBounds, compoundMask, type CompoundMask } from "./compoundLine"
 import type { DrawingData } from "./data"
 import {
@@ -29,6 +30,7 @@ import {
 	averageColor,
 	blockTop,
 	bodyFrame,
+	bodyWarp,
 	boundsThrough,
 	clamp,
 	finite,
@@ -36,14 +38,13 @@ import {
 	insetOf,
 	bulletRunOf,
 	bulletShown,
-	lineBaseline,
 	linearGradientLine,
-	linePieces,
 	MAX_COORD,
 	matrixOf,
 	mixRgba,
 	modify,
 	patternCoverage,
+	placeLines,
 	presetDashes,
 	PX_PER_PT,
 	recolorPixels,
@@ -146,7 +147,7 @@ class DrawingPainter {
 		return this.context.gray === true ? grayRgba(value) : value
 	}
 
-	async paint(placement: Matrix): Promise<void> {
+	async paint(placement: Matrix, items?: ItemRange): Promise<void> {
 		const data = this.data
 		const page = this.page
 		const width = clamp(data.width, 0, MAX_COORD, 0)
@@ -157,7 +158,7 @@ class DrawingPainter {
 		if (!identity(placement)) page.concat(placement)
 
 		try {
-			if (typeof data.background === "number" && width > 0 && height > 0) {
+			if (typeof data.background === "number" && width > 0 && height > 0 && (items?.start ?? 0) <= 0) {
 				page.fillColor(this.color(data.background)).rect(0, 0, width, height).fill()
 			}
 
@@ -168,8 +169,9 @@ class DrawingPainter {
 				Math.floor(data.itemInts.length / ITEM_INTS)
 			)
 			const itemClips = data.itemClips instanceof Int32Array ? data.itemClips : null
+			const end = Math.min(count, items?.end ?? count)
 
-			for (let item = 0; item < count; item++) {
+			for (let item = Math.max(0, items?.start ?? 0); item < end; item++) {
 				const i = item * ITEM_INTS
 				const flags = data.itemInts[i + ItemInt.FLAGS] ?? 0
 
@@ -1045,13 +1047,14 @@ class DrawingPainter {
 				letter * shown.length
 			)
 		}
-		const frame = bodyFrame(body, text.paragraphs, this.box(f), this.runs, measure)
+		const box = this.box(f)
+		const frame = bodyFrame(body, text.paragraphs, box, this.runs, measure)
 
 		if (frame === null) return
 
-		const { left, right, rotation, cx, cy, scale, columnStep } = frame
-		let cursor = frame.top
-		let column = 0
+		const { rotation, cx, cy, scale } = frame
+		const lines = placeLines(frame, measure)
+		const warp = bodyWarp(text.warp, lines, box, body.vertical)
 		const page = this.page
 
 		page.saveState()
@@ -1064,27 +1067,16 @@ class DrawingPainter {
 			page.concat([cos, sin, -sin, cos, cx - cos * cx + sin * cy, cy - sin * cx - cos * cy])
 		}
 
-		for (const line of frame.lines) {
-			if (line.column !== column) {
-				column = line.column
-				cursor = frame.top
-			}
+		if (warp !== undefined) page.concat(warp)
 
-			const shift = column * columnStep
-
-			cursor += line.before
-
-			const baseline = lineBaseline(line, cursor)
-
-			for (const piece of linePieces(line, left + shift, right + shift, measure, scale)) {
+		for (const { line, baseline, pieces } of lines) {
+			for (const piece of pieces) {
 				const run = piece.run
 				const raise = clamp(run.baseline, -1, 1, 0) * clamp(run.size, 1, 1000, 11) * PX_PER_PT * scale
 				const shaped = await this.shape(piece.text, run, line.paragraph.rtl)
 
 				this.show(shaped, piece.text, run, piece.x, baseline - raise, runPx(run, scale), opacity)
 			}
-
-			cursor += line.height + line.after
 		}
 
 		page.restoreState()
@@ -1107,7 +1099,13 @@ function spaced(raw: string): string {
 	return /[\t\n\f\r]/.test(raw) ? raw.replace(/[\t\n\f\r]/g, " ") : raw
 }
 
-// Paints `data` onto the context's page through `placement` (drawing px to page px).
-export async function paintDrawingPdf(context: PdfDrawingContext, data: PdfDrawingData, placement: Matrix): Promise<void> {
-	await new DrawingPainter(data, context).paint(placement)
+// Paints `data` onto the context's page through `placement` (drawing px to page px): its items in `items` (the
+// background with the first), all without.
+export async function paintDrawingPdf(
+	context: PdfDrawingContext,
+	data: PdfDrawingData,
+	placement: Matrix,
+	items?: ItemRange
+): Promise<void> {
+	await new DrawingPainter(data, context).paint(placement, items)
 }

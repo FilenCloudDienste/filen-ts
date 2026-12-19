@@ -7,6 +7,7 @@ import { columnIndex } from "../sheet/refs/cellRef"
 import { escapeAttribute, escapeText } from "../xml/index"
 import type { XlsxDefinedName, XlsxDxf, XlsxSection } from "../xlsx/model/types"
 import {
+	callsOpenDocumentOnly,
 	cellAddress,
 	columnText,
 	rangeAddress,
@@ -139,10 +140,13 @@ function withoutNamespace(text: string): string {
 	return text.replace(/^(?:of|oooc|msoxl):/, "").trim()
 }
 
-function expression(text: string, shift?: ReferenceShift): string | null {
+// `excel`: for a SpreadsheetML file, where a call only an OpenDocument spreadsheet calculates is refused too.
+function expression(text: string, shift?: ReferenceShift, excel = false): string | null {
 	const translated = translateExpression(text, shift)
 
-	return "text" in translated ? translated.text : null
+	if (!("text" in translated)) return null
+
+	return excel && callsOpenDocumentOnly(translated.text) ? null : translated.text
 }
 
 // The move from a condition's base cell (§19.584), which its relative references are relative to, to the cell at
@@ -298,7 +302,7 @@ interface ValidationRule {
 }
 
 // table:condition (ODF 1.3 Part 3 §19.618) as a validation type, operator and formulas.
-function validationRule(condition: string, shift?: ReferenceShift): ValidationRule | string {
+function validationRule(condition: string, shift: ReferenceShift | undefined, excel: boolean): ValidationRule | string {
 	const text = withoutNamespace(condition)
 	const list = /^cell-content-is-in-list\((.*)\)$/s.exec(text)
 
@@ -309,7 +313,7 @@ function validationRule(condition: string, shift?: ReferenceShift): ValidationRu
 		const only = (items[0] ?? "").trim()
 
 		if (items.length === 1 && (only.startsWith("[") || (!only.startsWith('"') && only !== "" && Number.isNaN(Number(only))))) {
-			const range = expression(only, shift)
+			const range = expression(only, shift, excel)
 
 			return range === null ? "list range" : { type: "list", operator: "between", formula1: range, formula2: null }
 		}
@@ -331,7 +335,7 @@ function validationRule(condition: string, shift?: ReferenceShift): ValidationRu
 	const truth = /^is-true-formula\((.*)\)$/s.exec(text)
 
 	if (truth !== null) {
-		const formula = expression(truth[1] ?? "", shift)
+		const formula = expression(truth[1] ?? "", shift, excel)
 
 		return formula === null ? "formula" : { type: "custom", operator: "between", formula1: formula, formula2: null }
 	}
@@ -339,7 +343,7 @@ function validationRule(condition: string, shift?: ReferenceShift): ValidationRu
 	const length = /^cell-content-text-length\(\)\s*(<=|>=|!=|<>|<|>|=)\s*(.*)$/s.exec(text)
 
 	if (length !== null) {
-		const value = expression(length[2] ?? "", shift)
+		const value = expression(length[2] ?? "", shift, excel)
 
 		return value === null
 			? "value"
@@ -348,7 +352,7 @@ function validationRule(condition: string, shift?: ReferenceShift): ValidationRu
 
 	const lengthBetween = /^cell-content-text-length-is-(not-)?between\((.*)\)$/s.exec(text)
 
-	if (lengthBetween !== null) return between("textLength", lengthBetween[1] !== undefined, lengthBetween[2] ?? "", shift)
+	if (lengthBetween !== null) return between("textLength", lengthBetween[1] !== undefined, lengthBetween[2] ?? "", shift, excel)
 
 	const typed = /^cell-content-is-(whole-number|decimal-number|date|time)\(\)\s+and\s+(.*)$/s.exec(text)
 
@@ -359,23 +363,23 @@ function validationRule(condition: string, shift?: ReferenceShift): ValidationRu
 		const compare = /^cell-content\(\)\s*(<=|>=|!=|<>|<|>|=)\s*(.*)$/s.exec(rest)
 
 		if (compare !== null) {
-			const value = expression(compare[2] ?? "", shift)
+			const value = expression(compare[2] ?? "", shift, excel)
 
 			return value === null ? "value" : { type, operator: OPERATORS[compare[1] ?? "="] ?? "equal", formula1: value, formula2: null }
 		}
 
 		const range = /^cell-content-is-(not-)?between\((.*)\)$/s.exec(rest)
 
-		if (range !== null) return between(type, range[1] !== undefined, range[2] ?? "", shift)
+		if (range !== null) return between(type, range[1] !== undefined, range[2] ?? "", shift, excel)
 	}
 
 	return "condition"
 }
 
-function between(type: string, negated: boolean, args: string, shift?: ReferenceShift): ValidationRule | string {
+function between(type: string, negated: boolean, args: string, shift: ReferenceShift | undefined, excel: boolean): ValidationRule | string {
 	const [low = "", high = ""] = splitArguments(args)
-	const formula1 = expression(low, shift)
-	const formula2 = expression(high, shift)
+	const formula1 = expression(low, shift, excel)
+	const formula2 = expression(high, shift, excel)
 
 	if (formula1 === null || formula2 === null) return "value"
 
@@ -437,7 +441,8 @@ function* validationsSection(
 	messages: ReadonlyMap<string, { readonly help: string; readonly error: string }>,
 	issues: OdsIssues,
 	names: Map<string, string>,
-	unheld: UnheldCollector | undefined
+	unheld: UnheldCollector | undefined,
+	excel: boolean
 ): Generator<void, string | null> {
 	const used = table.built.validations
 
@@ -477,7 +482,8 @@ function* validationsSection(
 									validation.attributes.get("table:base-cell-address"),
 									minOf(rects.map(rect => rect[0])),
 									minOf(rects.map(rect => rect[1]))
-								)
+								),
+						excel
 					)
 
 		if (typeof rule === "string") {
@@ -722,7 +728,9 @@ function argb(color: string | undefined): string | null {
 }
 
 // A conditional format's entry type and value (calcext:type, calcext:value) as a cfvo.
-function cfvo(entry: OdfElement): string {
+// A formula one an OpenDocument spreadsheet keeps as 0 where it has no translation; null for one a SpreadsheetML file
+// (`excel`) refuses.
+function cfvo(entry: OdfElement, excel: boolean): string | null {
 	const type = entry.attributes.get("calcext:type") ?? "number"
 	const value = entry.attributes.get("calcext:value") ?? "0"
 
@@ -737,8 +745,13 @@ function cfvo(entry: OdfElement): string {
 			return `<cfvo type="percentile" val="${escapeAttribute(value)}"/>`
 		case "percent":
 			return `<cfvo type="percent" val="${escapeAttribute(value)}"/>`
-		case "formula":
-			return `<cfvo type="formula" val="${escapeAttribute(expression(value) ?? "0")}"/>`
+		case "formula": {
+			const formula = expression(value, undefined, excel)
+
+			if (formula === null && excel) return null
+
+			return `<cfvo type="formula" val="${escapeAttribute(formula ?? "0")}"/>`
+		}
 		default:
 			return `<cfvo type="num" val="${escapeAttribute(value)}"/>`
 	}
@@ -855,7 +868,8 @@ export function conditionalSections(
 	formats: readonly OdfElement[],
 	tableName: string,
 	styles: OdsCellStyles,
-	issues: OdsIssues
+	issues: OdsIssues,
+	excel = false
 ): ConditionalSections {
 	const out: string[] = []
 	const halves: string[] = []
@@ -899,7 +913,7 @@ export function conditionalSections(
 					rule.name === "calcext:condition"
 						? baseShift(rule.attributes.get("calcext:base-cell-address"), originRow, originCol)
 						: undefined
-				const markup = cfRule(rule, styles, issues, tableName, priority, first, shift, extend)
+				const markup = cfRule(rule, styles, issues, tableName, priority, first, shift, extend, excel)
 
 				if (markup !== null) {
 					rules.push(markup)
@@ -935,8 +949,23 @@ function cfRule(
 	first: string,
 	shift: ReferenceShift | undefined,
 	// Adds a data bar's Excel 2010 half to the block, giving its id.
-	extend: (bar: string) => string
+	extend: (bar: string) => string,
+	excel: boolean
 ): string | null {
+	// A colour scale's, data bar's or icon set's thresholds as cfvos, null where one is refused.
+	const thresholds = (entries: readonly OdfElement[]): string | null => {
+		let out = ""
+
+		for (const entry of entries) {
+			const markup = cfvo(entry, excel)
+
+			if (markup === null) return null
+
+			out += markup
+		}
+
+		return out
+	}
 	const dxfId = (name: string | undefined): number => {
 		if (name === undefined) return -1
 
@@ -955,7 +984,7 @@ function cfRule(
 			const compare = /^(<=|>=|!=|<|>|=)(.*)$/s.exec(value)
 
 			if (compare !== null) {
-				const formula = expression(compare[2] ?? "", shift)
+				const formula = expression(compare[2] ?? "", shift, excel)
 
 				if (formula !== null)
 					return `<cfRule type="cellIs" ${head} operator="${CF_OPERATORS[compare[1] ?? "="] ?? "equal"}"><formula>${escapeText(formula)}</formula></cfRule>`
@@ -965,8 +994,8 @@ function cfRule(
 
 			if (range !== null) {
 				const [low = "", high = ""] = splitArguments(range[2] ?? "")
-				const formula1 = expression(low, shift)
-				const formula2 = expression(high, shift)
+				const formula1 = expression(low, shift, excel)
+				const formula2 = expression(high, shift, excel)
 
 				if (formula1 !== null && formula2 !== null) {
 					return `<cfRule type="cellIs" ${head} operator="${range[1] === undefined ? "between" : "notBetween"}"><formula>${escapeText(formula1)}</formula><formula>${escapeText(formula2)}</formula></cfRule>`
@@ -976,7 +1005,7 @@ function cfRule(
 			const formula = /^formula-is\((.*)\)$/s.exec(value)
 
 			if (formula !== null) {
-				const text = expression(formula[1] ?? "", shift)
+				const text = expression(formula[1] ?? "", shift, excel)
 
 				if (text !== null) return `<cfRule type="expression" ${head}><formula>${escapeText(text)}</formula></cfRule>`
 			}
@@ -1038,7 +1067,15 @@ function cfRule(
 				return null
 			}
 
-			return `<cfRule type="colorScale" priority="${priority}"><colorScale>${entries.map(cfvo).join("")}${entries
+			const ends = thresholds(entries)
+
+			if (ends === null) {
+				issues.add("conditionalFormat", table, "color scale formula")
+
+				return null
+			}
+
+			return `<cfRule type="colorScale" priority="${priority}"><colorScale>${ends}${entries
 				.map(entry => `<color rgb="${argb(entry.attributes.get("calcext:color")) ?? "FF000000"}"/>`)
 				.join("")}</colorScale></cfRule>`
 		}
@@ -1051,6 +1088,14 @@ function cfRule(
 				return null
 			}
 
+			const ends = thresholds(entries)
+
+			if (ends === null) {
+				issues.add("conditionalFormat", table, "data bar formula")
+
+				return null
+			}
+
 			const positive = argb(rule.attributes.get("calcext:positive-color")) ?? "FF638EC6"
 			const half = barHalf(rule, entries, positive)
 			const link =
@@ -1058,7 +1103,7 @@ function cfRule(
 					? ""
 					: `<extLst><ext uri="${DATA_BAR_EXT}" xmlns:x14="${X14_NS}"><x14:id>${extend(half)}</x14:id></ext></extLst>`
 
-			return `<cfRule type="dataBar" priority="${priority}"><dataBar${rule.attributes.get("calcext:show-value") === "false" ? ' showValue="0"' : ""}>${entries.map(cfvo).join("")}<color rgb="${positive}"/></dataBar>${link}</cfRule>`
+			return `<cfRule type="dataBar" priority="${priority}"><dataBar${rule.attributes.get("calcext:show-value") === "false" ? ' showValue="0"' : ""}>${ends}<color rgb="${positive}"/></dataBar>${link}</cfRule>`
 		}
 		case "calcext:icon-set": {
 			const type = rule.attributes.get("calcext:icon-set-type") ?? ""
@@ -1070,7 +1115,15 @@ function cfRule(
 				return null
 			}
 
-			return `<cfRule type="iconSet" priority="${priority}"><iconSet iconSet="${type}"${rule.attributes.get("calcext:show-value") === "false" ? ' showValue="0"' : ""}>${entries.map(cfvo).join("")}</iconSet></cfRule>`
+			const ends = thresholds(entries)
+
+			if (ends === null) {
+				issues.add("conditionalFormat", table, "icon set formula")
+
+				return null
+			}
+
+			return `<cfRule type="iconSet" priority="${priority}"><iconSet iconSet="${type}"${rule.attributes.get("calcext:show-value") === "false" ? ' showValue="0"' : ""}>${ends}</iconSet></cfRule>`
 		}
 		case "calcext:date-is": {
 			const period = DATES[rule.attributes.get("calcext:date") ?? ""]
@@ -1148,7 +1201,8 @@ export function* featurePartsSteps(
 	issues: OdsIssues,
 	prefixes: ReadonlyMap<string, string>,
 	charts: OdsChartParts = NO_CHARTS,
-	unheld?: UnheldCollector
+	unheld?: UnheldCollector,
+	excel = false
 ): Generator<void, OdsFeatureParts> {
 	const parts = new Map<string, Uint8Array>(charts.parts)
 	const overrides: string[] = [...charts.overrides]
@@ -1205,11 +1259,16 @@ export function* featurePartsSteps(
 			let formula: string | null
 
 			if (named.name === "table:named-range") {
-				const translated = rangeAddress(named.attributes.get("table:cell-range-address") ?? "")
+				// LibreOffice writes a name of one 3-D span ($Jan.$A$1:$Dec.$A$1) as a named range too.
+				const translated = rangeAddress(named.attributes.get("table:cell-range-address") ?? "", true)
 
 				formula = "text" in translated ? translated.text : null
 			} else if (named.name === "table:named-expression") {
-				const translated = expression(withoutNamespace(named.attributes.get("table:expression") ?? "").replace(/^=/, ""))
+				const translated = expression(
+					withoutNamespace(named.attributes.get("table:expression") ?? "").replace(/^=/, ""),
+					undefined,
+					excel
+				)
 
 				formula = translated
 			} else {
@@ -1272,7 +1331,7 @@ export function* featurePartsSteps(
 
 		if (filter !== undefined) sections.push(section("autoFilter", filter))
 
-		const conditions = conditionalSections(table.conditionalFormats, table.name, styles, issues)
+		const conditions = conditionalSections(table.conditionalFormats, table.name, styles, issues, excel)
 
 		for (const markup of conditions.blocks) sections.push(section("conditionalFormatting", markup))
 
@@ -1283,7 +1342,8 @@ export function* featurePartsSteps(
 			content.validationMessages,
 			issues,
 			validationNames,
-			unheld
+			unheld,
+			excel
 		)
 
 		if (validations !== null) sections.push(section("dataValidations", validations))

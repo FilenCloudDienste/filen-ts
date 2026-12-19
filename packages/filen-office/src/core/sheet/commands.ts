@@ -1,5 +1,7 @@
-import type { ByteSource } from "../opc/io"
+import { bytesSource, type ByteSource } from "../opc/io"
+import { xlsbToXlsx } from "../xls/xlsb"
 import { openXlsx, sheetOpenFailure, XlsxReadError } from "../xlsx/read/index"
+import { workbookReadLimits } from "../xlsx/read/limits"
 import { XlsxDocument } from "../xlsx/edit/document"
 import { clearCells, setCells } from "../xlsx/edit/cells"
 import { copyCells, pasteCells, sheetCellsText } from "../xlsx/edit/clipboard"
@@ -13,25 +15,34 @@ import { formattingFeature } from "../xlsx/edit/formatFeature"
 import { fitSample, resizeAxis } from "../xlsx/edit/resize"
 import { sortFeature } from "../xlsx/edit/sort"
 import { dataToolsFeature } from "../xlsx/edit/dataTools"
+import { dataSummaryFeature } from "../xlsx/edit/dataSummary"
+import { whatIfFeature } from "../xlsx/edit/whatIf"
+import { subtotalFeature } from "../xlsx/edit/subtotal"
 import { tablesFeature } from "../xlsx/edit/tables"
 import { addSheet, moveAxis, renameSheet } from "../xlsx/edit/structure-basic"
 import { STRUCTURE_FEATURES } from "../xlsx/edit/structure-features"
 import type { SheetEvent, SheetOpenFailure, SheetOpened, SheetSessionOptions } from "./protocol"
 import { axisMoveOrder, moveAxisSpans } from "./axisSpans"
 import { conditionalFormattingFeature } from "./cf/xlsx"
+import { sparklinesFeature } from "./sparkline/xlsx"
 import { xlsxClipboardHtmlFeature } from "./clipboard/xlsx"
 import { dataValidationFeature } from "./dv/xlsx"
 import { xlsxFillFeature } from "./fill/xlsx"
 import { xlsxFindFeature } from "./find/xlsx"
 import { xlsxAutoSumFeature } from "./functions/autoSumXlsx"
+import { xlsxAuditFeature } from "./audit/xlsx"
 import { xlsxAutoCompleteFeature } from "./autoComplete/xlsx"
 import { xlsxNavigateFeature } from "./navigate/xlsx"
 import { xlsxSelectionStatsFeature } from "./stats/xlsx"
 import { xlsxPrintFeature } from "./print/xlsx"
 import { digitWidthFeature } from "../xlsx/edit/digitWidth"
 import { namesFeature } from "../xlsx/edit/names"
+import { externalLinksFeature } from "../xlsx/edit/externalLinks"
+import { calculationFeature } from "../xlsx/edit/calculation"
 import { chartsFeature } from "../xlsx/charts/feature"
 import { pivotFeature } from "../xlsx/pivot/feature"
+import { slicersFeature } from "../xlsx/slicers/feature"
+import { slicerInsertFeature } from "../xlsx/slicers/insert"
 import { drawingsFeature } from "../xlsx/drawings/feature"
 import { saveAsFormatFeature } from "../ods/convert/feature"
 import { parseCellInput } from "./input/cellInput"
@@ -189,10 +200,13 @@ export const XLSX_FEATURES: readonly SheetFeature<XlsxDocument>[] = [
 	xlsxNavigateFeature,
 	xlsxSelectionStatsFeature,
 	xlsxAutoSumFeature,
+	xlsxAuditFeature,
 	xlsxAutoCompleteFeature,
 	xlsxPrintFeature,
 	digitWidthFeature,
 	namesFeature,
+	externalLinksFeature,
+	calculationFeature,
 	drawingsFeature,
 	chartsFeature,
 	xlsxFillFeature,
@@ -202,10 +216,16 @@ export const XLSX_FEATURES: readonly SheetFeature<XlsxDocument>[] = [
 	linksFeature,
 	sortFeature,
 	dataToolsFeature,
+	subtotalFeature,
+	dataSummaryFeature,
+	whatIfFeature,
 	filterFeature,
 	tablesFeature,
 	dataValidationFeature,
 	pivotFeature,
+	slicersFeature,
+	slicerInsertFeature,
+	sparklinesFeature,
 	saveAsFormatFeature,
 	// Last: a rule's look goes over what the features before it gave the cell.
 	conditionalFormattingFeature
@@ -216,6 +236,34 @@ export type XlsxSessionOpen =
 	| { readonly kind: "failed"; readonly reason: SheetOpenFailure; readonly message: string }
 	| { readonly kind: "aborted" }
 
+// An Excel binary workbook (.xlsb) opens from its conversion to an .xlsx, view-only as a legacy workbook does, with what
+// the conversion left out; the conversion is held to the session's cell budget.
+async function openBinaryWorkbook(
+	source: ByteSource,
+	options: SheetSessionOptions,
+	onEvent: (event: SheetEvent) => void,
+	features: readonly SheetFeature<XlsxDocument>[]
+): Promise<XlsxSessionOpen> {
+	let converted
+
+	try {
+		converted = await xlsbToXlsx(source, {
+			...(options.maxCells !== undefined && { maxTotalCells: options.maxCells }),
+			...(options.signal !== undefined && { signal: options.signal })
+		})
+	} catch (error) {
+		if (options.signal?.aborted === true) return { kind: "aborted" }
+
+		const reason = error instanceof XlsxReadError && error.code === "tooLarge" ? "tooLarge" : "malformed"
+
+		return { kind: "failed", reason, message: error instanceof Error ? error.message : String(error) }
+	}
+
+	if (options.signal?.aborted === true) return { kind: "aborted" }
+
+	return openXlsxSession(bytesSource(converted.xlsx), { ...options, kind: "xlsb", legacyLosses: converted.lossy }, onEvent, features)
+}
+
 // Opens an xlsx (or its decrypted package) as a session: the package read, the active sheet parsed, the rest in
 // idle slices. `features` adds to the base list.
 export async function openXlsxSession(
@@ -225,12 +273,14 @@ export async function openXlsxSession(
 	features: readonly SheetFeature<XlsxDocument>[] = []
 ): Promise<XlsxSessionOpen> {
 	const opened = await openXlsx(source, {
+		...(options.maxCells !== undefined && { readLimits: workbookReadLimits(options.maxCells) }),
 		...(options.slicing !== undefined && { slicing: options.slicing }),
 		...(options.signal !== undefined && { signal: options.signal })
 	})
 
 	if (!opened.ok) {
 		if (opened.reason === "aborted") return { kind: "aborted" }
+		if (opened.binary === true) return openBinaryWorkbook(source, options, onEvent, features)
 
 		return {
 			kind: "failed",

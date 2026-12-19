@@ -21,6 +21,7 @@ import {
 	ref,
 	type NamedDests
 } from "./objects"
+import { mergeOutlineItems } from "./outline"
 
 // Copies pages from one document into another through ONE graft map (shared fonts, images and appearance streams are
 // copied once). MuPDF's graftPage copies a page's content, resources and boxes but not its annotations, so these are
@@ -39,9 +40,12 @@ export interface CopyPagesOptions {
 	// "strip": pages from another file (scripts and additional actions dropped). "keep": an extract of the user's own
 	// document.
 	readonly scripts: "strip" | "keep"
-	// Copy the outline items that go to copied pages (and the headings above them) as the target's outline. For a new
-	// document only: an existing outline is replaced.
-	readonly outline?: boolean
+	// Copy the outline items that go to copied pages (and the headings above them): "new" as the outline of a new
+	// document, "merge" into the target's outline at the place of the pages (mergeOutlineItems).
+	readonly outline?: "new" | "merge"
+	// For a new document: carry the source's document-level entries (copyDocumentEntries). "whole" when `pages` are
+	// every source page in order, so page labels still fit.
+	readonly documentEntries?: "whole" | "pages"
 }
 
 export interface CopiedPages {
@@ -120,7 +124,10 @@ export function copyPages(
 
 	registerFields(context)
 
-	if (options.outline === true) copyOutline(context)
+	if (options.outline === "new") copyOutline(context)
+	else if (options.outline === "merge") mergeOutline(context, start - 1 + pages.length)
+
+	if (options.documentEntries !== undefined) copyDocumentEntries(context, options.documentEntries === "whole")
 
 	return { pages: copied, flattenedSignatures: context.flattened, targets: context.targets }
 }
@@ -137,10 +144,43 @@ function copyOutline(context: Context): void {
 
 	const visible = copyOutlineChildren(context, source, outlines, 0, { nodes: 0 })
 
-	if (at(outlines, "First").isNull()) return
+	if (at(outlines, "First").isNull()) {
+		const num = numOf(outlines)
+
+		if (num !== null) context.target.deleteObject(num)
+
+		return
+	}
 
 	outlines.put("Count", visible)
 	catalog(context.target).put("Outlines", outlines)
+}
+
+// The source outline's items that go to copied pages, added to the target's top level after the bookmarks of the pages
+// up to `afterPage`.
+function mergeOutline(context: Context, afterPage: number): void {
+	const source = at(catalog(context.source), "Outlines")
+
+	if (!source.isDictionary()) return
+
+	// Made as a parent for the copies, then dropped once they are linked into the target's outline.
+	const holder = context.target.addObject(context.target.newDictionary())
+
+	copyOutlineChildren(context, source, holder, 0, { nodes: 0 })
+
+	const copied: PDFObject[] = []
+	let item = ref(holder, "First")
+
+	while (!item.isNull()) {
+		copied.push(item)
+		item = ref(item, "Next")
+	}
+
+	mergeOutlineItems(context.target, copied, afterPage)
+
+	const num = numOf(holder)
+
+	if (num !== null) context.target.deleteObject(num)
 }
 
 // Copies the children of `source` under `parent`; returns how many of them (with open descendants) are visible.
@@ -194,6 +234,11 @@ function copyOutlineChildren(context: Context, source: PDFObject, parent: PDFObj
 
 			visible += 1 + (open ? below : 0)
 			kept.push(made)
+		} else {
+			// Nothing under it was kept either (a kept item gives it /First), so nothing refers to it.
+			const madeNum = numOf(made)
+
+			if (madeNum !== null) context.target.deleteObject(madeNum)
 		}
 
 		item = ref(dict, "Next")
@@ -216,6 +261,114 @@ function copyOutlineChildren(context: Context, source: PDFObject, parent: PDFObj
 	}
 
 	return visible
+}
+
+// Catalog entries carried to a new document as they are, once copyReachesPage clears them: optional content (which
+// groups are hidden, printed or viewed only; its groups are the ones the copied pages' resources name, through the
+// same graft map), XMP metadata, output intents (the colour conditions printing targets) and how the document opens.
+const CARRIED_CATALOG = ["OCProperties", "Metadata", "OutputIntents", "ViewerPreferences", "PageLayout", "PageMode"]
+// Bounds the check of a carried value; a larger one is not carried.
+const CARRY_MAX_NODES = 100_000
+const PAGE_TREE_TYPES = new Set(["Page", "Pages", "Catalog"])
+
+// Whether `value` (in the source) reaches a page, the page tree or the catalog, which a graft would copy with every
+// page of the source; true too when it is too large or too deep to tell.
+function copyReachesPage(value: PDFObject): boolean {
+	const seen = new Set<number>()
+	let nodes = 0
+	const reaches = (object: PDFObject, depth: number): boolean => {
+		if (++nodes > CARRY_MAX_NODES || depth > MAX_DEPTH) return true
+
+		const num = numOf(object)
+
+		if (num !== null) {
+			if (seen.has(num)) return false
+
+			seen.add(num)
+		}
+
+		const resolved = deref(object)
+		let found = false
+
+		if (resolved.isDictionary()) {
+			const type = nameOf(ref(resolved, "Type"))
+
+			if (type !== null && PAGE_TREE_TYPES.has(type)) return true
+
+			resolved.forEach(child => {
+				if (!found && reaches(child, depth + 1)) found = true
+			})
+		} else if (resolved.isArray()) {
+			resolved.forEach(child => {
+				if (!found && reaches(child, depth + 1)) found = true
+			})
+		}
+
+		return found
+	}
+
+	return reaches(value, 0)
+}
+
+// XMP namespaces of conformance claims (PDF/A, PDF/UA, PDF/E: ISO 19005, 14289, 24517; PDF/X, PDF/VT: ISO 15930,
+// 16612) and the PDF/X version property. A copy drops the structure tree and writes object streams, so it may no longer
+// meet the claimed part.
+const CONFORMANCE_CLAIM = /aiim\.org\/pdf(?:a|ua|e)\/ns\/id|npes\.org\/pdf(?:x|vt)\/ns\/id|GTS_PDFX/
+// Document information keys of a PDF/X claim (ISO 15930).
+const INFO_CLAIM_PREFIX = "GTS_PDFX"
+
+// Whether a /Metadata stream claims conformance to a PDF subset standard. XMP may be UTF-16 or UTF-32 (ISO 16684-1):
+// the namespaces are ASCII, so dropping NUL bytes reads them in any of these encodings.
+function claimsConformance(metadata: PDFObject): boolean {
+	if (!metadata.isStream()) return false
+
+	const text = new TextDecoder("latin1").decode(metadata.readStream().asUint8Array()).replaceAll("\0", "")
+
+	return CONFORMANCE_CLAIM.test(text)
+}
+
+// The source's document-level entries in a new document made from its pages: the catalog's CARRIED_CATALOG (not
+// metadata claiming a conformance level), the document information dictionary (without PDF/X claim keys) and the open
+// action unless it runs a script (gone when it goes to a page not copied); page labels only for a copy of every page,
+// since they number positions.
+function copyDocumentEntries(context: Context, whole: boolean): void {
+	const sourceRoot = catalog(context.source)
+	const targetRoot = catalog(context.target)
+	const carry = (value: PDFObject): PDFObject | null => (value.isNull() || copyReachesPage(value) ? null : graft(context, value))
+
+	for (const key of whole ? [...CARRIED_CATALOG, "PageLabels"] : CARRIED_CATALOG) {
+		const source = ref(sourceRoot, key)
+
+		if (key === "Metadata" && claimsConformance(source)) continue
+
+		const value = carry(source)
+
+		if (value !== null) targetRoot.put(key, value)
+	}
+
+	const info = ref(context.source.getTrailer(), "Info")
+	const infoDict = deref(info)
+
+	if (infoDict.isDictionary() && !copyReachesPage(info)) {
+		const copy = context.source.newDictionary()
+
+		infoDict.forEach((value, key) => {
+			if (typeof key === "string" && !key.startsWith(INFO_CLAIM_PREFIX)) copy.put(key, value)
+		})
+
+		context.target.getTrailer().put("Info", context.target.addObject(graft(context, copy)))
+	}
+
+	// The document-level scripts an open action may call (/Names /JavaScript) are not carried, so a script is dropped.
+	const open = ref(sourceRoot, "OpenAction")
+	const resolved = deref(open)
+	const action = resolved.isArray()
+		? remapDest(context, open)
+		: resolved.isDictionary() && nameOf(ref(resolved, "S")) !== "JavaScript"
+			? remapAction(context, open)
+			: null
+
+	if (action !== null) targetRoot.put("OpenAction", action)
 }
 
 function graft(context: Context, value: PDFObject): PDFObject {

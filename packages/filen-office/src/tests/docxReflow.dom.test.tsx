@@ -31,7 +31,8 @@ import { BlockHeights, estimateHeight } from "../react/docx/reflow/heights"
 import { ReflowView, type ReflowViewOptions } from "../react/docx/reflow/view"
 import { LiveStarts } from "../react/docx/edit/window"
 import { emptyDocxDocument } from "./docxDocumentStubs.dom"
-import { buildDocx, p } from "./docxSynthetic"
+import { NAMESPACES, buildDocx, p } from "./docxSynthetic"
+import { GRADIENT, SHADOW } from "./docxTextEffectsFixtures"
 import { pagedEditor } from "./pagedDomFixtures"
 
 Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true)
@@ -1094,6 +1095,61 @@ describe("ReflowView, as the pages resolve it", () => {
 
 		expect(paragraphs.map(paragraph => paragraph.dataset["foContextual"] ?? "")).toEqual(["bottom", "top", "", ""])
 		expect(paragraphs[0]?.getAttribute("style")).toContain("padding-bottom: 13.33px")
+	})
+
+	it("draws a filtered shadow of the glyphs only: a run's highlight and border outside it, a style's on its runs", async () => {
+		// The run's effects and border are direct formatting no property mark carries: the view draws them from its w:rPr.
+		const art =
+			`<w:style w:type="paragraph" w:styleId="Art"><w:name w:val="Art"/><w:rPr><w:highlight w:val="yellow"/>${SHADOW}` +
+			"<w14:textFill><w14:noFill/></w14:textFill></w:rPr></w:style>"
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body:
+					`<w:p><w:r><w:rPr><w:bdr w:val="single" w:sz="4" w:space="0" w:color="FF0000"/><w:sz w:val="56"/><w:highlight w:val="yellow"/><w:vertAlign w:val="superscript"/>${GRADIENT}${SHADOW}</w:rPr>` +
+					'<w:t>Fancy</w:t></w:r><w:r><w:t> plain</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Art"/></w:pPr><w:r><w:t>Styled</w:t></w:r></w:p>',
+				parts: [
+					{
+						name: "word/styles.xml",
+						contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml",
+						data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles ${NAMESPACES}>${art}</w:styles>`
+					}
+				],
+				relationships: [{ id: "rIdS", type: "styles", target: "styles.xml" }]
+			})
+		)
+
+		open(editor)
+
+		const filtered = [...scroller.querySelectorAll<HTMLElement>("span")].filter(span =>
+			(span.getAttribute("style") ?? "").includes("drop-shadow(")
+		)
+
+		expect(filtered.map(span => span.textContent)).toEqual(["Fancy", "Styled"])
+
+		for (const span of filtered) {
+			const own = span.getAttribute("style") ?? ""
+			const backdrop = span.parentElement?.getAttribute("style") ?? ""
+
+			expect(own).not.toContain("background-color")
+			expect(own).not.toContain("border-box")
+			expect(own).not.toMatch(/(^|; )border:/)
+			expect(backdrop).toContain("background-color: #FFFF00")
+			expect(backdrop).not.toContain("filter")
+		}
+
+		// The backdrop's box is of the run's font and shift: its glyphs' element is not shifted again.
+		const fancy = filtered[0]?.parentElement?.getAttribute("style") ?? ""
+
+		expect(fancy).toMatch(/(^|; )border:/)
+		expect(fancy).toContain("font-size: 18.67pt")
+		expect(fancy).toContain("vertical-align: super")
+		expect(filtered[0]?.getAttribute("style")).not.toContain("vertical-align")
+
+		// The paragraph's element draws neither the style's filter nor its highlight.
+		const styled = scroller.querySelectorAll<HTMLElement>(".fo-docx-reflow-p")[1]?.getAttribute("style") ?? ""
+
+		expect(styled).not.toContain("filter")
+		expect(styled).not.toContain("background-color")
 	})
 
 	it("shows fields as their codes while the editor does, as the pages show them", async () => {

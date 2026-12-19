@@ -1,5 +1,5 @@
+export { changeBarX } from "../../../core/docx/pdf/review"
 export {
-	changeBarX,
 	indexAnnotations,
 	placeBalloons,
 	type BalloonLayout,

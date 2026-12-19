@@ -13,19 +13,29 @@ import { visibleNotes } from "../../xlsx/comments/feature"
 import { annotationStore } from "../../xlsx/comments/store"
 import { compact, type SheetDrawingData } from "../../xlsx/drawings/render"
 import { cloneModel } from "../../presentation/edit/changes"
-import { decodeUtf8, encodeUtf8, parseXml } from "../../xml/index"
+import { decodeUtf8, encodeUtf8, escapeText, parseXml } from "../../xml/index"
+import { setBuiltInNames } from "../../xlsx/edit/names"
+import { referenceText } from "../refs/formulaRefs"
 import { sectionMarkup } from "../cf/sections"
 import { defineSheetFeature, type SheetChangeSink, type SheetHandled } from "../registry"
-import { AxisFlag, type SheetAxisLayout, type SheetId, type SheetRange } from "../protocol"
+import { AxisFlag, SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetAxisLayout, type SheetId, type SheetRange } from "../protocol"
 import { withRuns, type AxisRun } from "../axisRuns"
 import { sliceClock, type Slicing } from "../../slicing"
 import { paperSizeKnown } from "./paper"
-import { readPageSetup, type SheetPageSetup, type SheetPrintMargins } from "./setup"
+import {
+	DEFAULT_HEADER_FOOTER,
+	readPageSetup,
+	type SheetHeaderFooter,
+	type SheetPageSetup,
+	type SheetPrintMargins,
+	type SheetPrintSpan
+} from "./setup"
 
 // Printing an xlsx sheet: its print settings as the file now holds them (with what a range prints when no print area
-// is set), and the print dialog's choices written back into pageSetup, printOptions, pageMargins and sheetPr's
+// is set), and the page setup's choices written back into pageSetup, printOptions, pageMargins and sheetPr's
 // pageSetUpPr, each as a splice of the element the file has (its other attributes, a printer settings part's r:id
-// among them, kept).
+// among them, kept); headerFooter, rowBreaks and colBreaks written anew; the print area and titles as the sheet's
+// _xlnm.Print_Area and _xlnm.Print_Titles names. One command, one undo step.
 
 // What the print dialog changes; a field left out keeps the file's value.
 export interface SheetPrintPatch {
@@ -41,6 +51,15 @@ export interface SheetPrintPatch {
 	readonly horizontalCentered?: boolean
 	readonly verticalCentered?: boolean
 	readonly margins?: SheetPrintMargins
+	readonly headerFooter?: SheetHeaderFooter
+	// Manual page breaks: the rows (columns) a new page starts at; the sheet's others are removed.
+	readonly rowBreaks?: readonly number[]
+	readonly colBreaks?: readonly number[]
+	// The print area's ranges, or null to clear it (the used range prints).
+	readonly printArea?: readonly SheetRange[] | null
+	// Rows and columns repeated on every page, or null for none.
+	readonly titleRows?: SheetPrintSpan | null
+	readonly titleCols?: SheetPrintSpan | null
 }
 
 export interface SheetPrintSetupResult {
@@ -83,6 +102,8 @@ declare module "../protocol" {
 		"print.headerImages": { request: { readonly sheet: SheetId }; result: readonly SheetHeaderImage[] }
 		// null for a sheet that is not a worksheet.
 		"print.rows": { request: { readonly sheet: SheetId }; result: SheetPrintRows | null }
+		// A worksheet's page setup alone (no used range is worked out); null for another sheet.
+		"print.pageSetup": { request: { readonly sheet: SheetId }; result: SheetPageSetup | null }
 		"print.settings": {
 			request: { readonly sheet: SheetId }
 			// null for a sheet that does not print (a dialog or macro sheet without cells here), or that is gone.
@@ -260,9 +281,50 @@ function withAttributes(markup: string, name: string, updates: ReadonlyMap<strin
 
 const MARGIN_NAMES: readonly (keyof SheetPrintMargins)[] = ["left", "right", "top", "bottom", "header", "footer"]
 
-function validPatch(patch: SheetPrintPatch): boolean {
-	const whole = (value: number, low: number, high: number): boolean => Number.isInteger(value) && value >= low && value <= high
+// Excel keeps at most 1,026 manual breaks on each axis, and 255 characters in each header and footer.
+const MAX_BREAKS = 1026
+const MAX_HEADER_FOOTER = 255
+const MAX_PRINT_RANGES = 255
 
+// CT_HeaderFooter's children in schema order (§18.3.1.46), with the texts they hold.
+const HEADER_FOOTER_PARTS = [
+	["oddHeader", "odd", "header"],
+	["oddFooter", "odd", "footer"],
+	["evenHeader", "even", "header"],
+	["evenFooter", "even", "footer"],
+	["firstHeader", "first", "header"],
+	["firstFooter", "first", "footer"]
+] as const
+
+const PRINT_AREA_NAME = "_xlnm.Print_Area"
+const PRINT_TITLES_NAME = "_xlnm.Print_Titles"
+
+function whole(value: number, low: number, high: number): boolean {
+	return Number.isInteger(value) && value >= low && value <= high
+}
+
+// Ascending, each a row (column) past the first.
+function validBreaks(breaks: readonly number[] | undefined, limit: number): boolean {
+	if (breaks === undefined) return true
+	if (breaks.length > MAX_BREAKS) return false
+
+	return breaks.every((value, k) => whole(value, 1, limit - 1) && (k === 0 || value > (breaks[k - 1] ?? 0)))
+}
+
+function validSpan(span: SheetPrintSpan | null | undefined, limit: number): boolean {
+	return span === undefined || span === null || (whole(span.first, 0, limit - 1) && whole(span.last, span.first, limit - 1))
+}
+
+function validRange(range: SheetRange): boolean {
+	return (
+		whole(range.startRow, 0, SHEET_MAX_ROWS - 1) &&
+		whole(range.endRow, range.startRow, SHEET_MAX_ROWS - 1) &&
+		whole(range.startCol, 0, SHEET_MAX_COLS - 1) &&
+		whole(range.endCol, range.startCol, SHEET_MAX_COLS - 1)
+	)
+}
+
+function validPatch(patch: SheetPrintPatch): boolean {
 	if (patch.paperSize !== undefined && !paperSizeKnown(patch.paperSize)) return false
 	if (patch.scale !== undefined && !whole(patch.scale, 10, 400)) return false
 	if (patch.fit !== undefined && (!whole(patch.fit.width, 0, 32_767) || !whole(patch.fit.height, 0, 32_767))) return false
@@ -275,26 +337,144 @@ function validPatch(patch: SheetPrintPatch): boolean {
 	)
 		return false
 
-	return true
+	const headerFooter = patch.headerFooter
+
+	if (headerFooter !== undefined && !HEADER_FOOTER_PARTS.every(([, page, side]) => headerFooter[page][side].length <= MAX_HEADER_FOOTER))
+		return false
+	if (!validBreaks(patch.rowBreaks, SHEET_MAX_ROWS) || !validBreaks(patch.colBreaks, SHEET_MAX_COLS)) return false
+	if (!validSpan(patch.titleRows, SHEET_MAX_ROWS) || !validSpan(patch.titleCols, SHEET_MAX_COLS)) return false
+
+	const area = patch.printArea
+
+	return area === undefined || area === null || (area.length > 0 && area.length <= MAX_PRINT_RANGES && area.every(validRange))
+}
+
+function sameHeaderFooter(a: SheetHeaderFooter, b: SheetHeaderFooter): boolean {
+	return (
+		a.differentFirst === b.differentFirst &&
+		a.differentOddEven === b.differentOddEven &&
+		a.scaleWithDoc === b.scaleWithDoc &&
+		a.alignWithMargins === b.alignWithMargins &&
+		HEADER_FOOTER_PARTS.every(([, page, side]) => a[page][side] === b[page][side])
+	)
+}
+
+// headerFooter as written anew: only what differs from the schema's defaults; none when nothing does.
+function headerFooterMarkup(prefix: string, value: SheetHeaderFooter): string[] {
+	const name = qualify(prefix, "headerFooter")
+	let open = `<${name}`
+
+	if (value.differentOddEven) open += attr("differentOddEven", "1")
+	if (value.differentFirst) open += attr("differentFirst", "1")
+	if (value.scaleWithDoc !== DEFAULT_HEADER_FOOTER.scaleWithDoc) open += attr("scaleWithDoc", "0")
+	if (value.alignWithMargins !== DEFAULT_HEADER_FOOTER.alignWithMargins) open += attr("alignWithMargins", "0")
+
+	let children = ""
+
+	for (const [element, page, side] of HEADER_FOOTER_PARTS) {
+		const text = value[page][side]
+
+		if (text !== "") children += `<${qualify(prefix, element)}>${escapeText(text)}</${qualify(prefix, element)}>`
+	}
+
+	if (children === "" && open === `<${name}`) return []
+
+	return [children === "" ? `${open}/>` : `${open}>${children}</${name}>`]
+}
+
+// rowBreaks or colBreaks with a manual break at each index (§18.3.1.74, §18.3.1.14); none when there are none. A
+// break runs across the whole sheet: `max` is the other axis's last index.
+function breaksMarkup(prefix: string, name: "rowBreaks" | "colBreaks", breaks: readonly number[]): string[] {
+	if (breaks.length === 0) return []
+
+	const max = name === "rowBreaks" ? SHEET_MAX_COLS - 1 : SHEET_MAX_ROWS - 1
+	const brk = qualify(prefix, "brk")
+	let out = `<${qualify(prefix, name)}${attr("count", breaks.length)}${attr("manualBreakCount", breaks.length)}>`
+
+	for (const id of breaks) out += `<${brk}${attr("id", id)}${attr("max", max)}${attr("man", "1")}/>`
+
+	return [`${out}</${qualify(prefix, name)}>`]
+}
+
+function sameIndices(a: readonly number[], b: readonly number[]): boolean {
+	return a.length === b.length && a.every((value, k) => value === b[k])
+}
+
+// A range as an absolute reference: whole rows or columns as 1:3 or A:C.
+function absoluteReference(range: SheetRange, sheetName: string): string {
+	const rows = range.startCol === 0 && range.endCol === SHEET_MAX_COLS - 1
+	const cols = range.startRow === 0 && range.endRow === SHEET_MAX_ROWS - 1
+	const kind = rows && !cols ? "rows" : cols && !rows ? "cols" : "cell"
+
+	return referenceText(
+		{
+			kind,
+			range: kind !== "cell" || range.startRow !== range.endRow || range.startCol !== range.endCol,
+			startRow: kind === "cols" ? 0 : range.startRow,
+			startCol: kind === "rows" ? 0 : range.startCol,
+			endRow: kind === "cols" ? 0 : range.endRow,
+			endCol: kind === "rows" ? 0 : range.endCol,
+			startRowAbs: true,
+			startColAbs: true,
+			endRowAbs: true,
+			endColAbs: true
+		},
+		sheetName
+	)
+}
+
+// The built-in names the patch sets: the print area, and the titles (columns first, then rows, as Excel writes them).
+function printNames(
+	patch: SheetPrintPatch,
+	current: SheetPageSetup,
+	sheetName: string
+): { readonly name: string; readonly formula: string | null }[] {
+	const out: { name: string; formula: string | null }[] = []
+
+	if (patch.printArea !== undefined) {
+		out.push({
+			name: PRINT_AREA_NAME,
+			formula: patch.printArea === null ? null : patch.printArea.map(range => absoluteReference(range, sheetName)).join(",")
+		})
+	}
+
+	if (patch.titleRows !== undefined || patch.titleCols !== undefined) {
+		const rows = patch.titleRows === undefined ? current.titleRows : patch.titleRows
+		const cols = patch.titleCols === undefined ? current.titleCols : patch.titleCols
+		const parts: string[] = []
+
+		if (cols !== null)
+			parts.push(absoluteReference({ startRow: 0, endRow: SHEET_MAX_ROWS - 1, startCol: cols.first, endCol: cols.last }, sheetName))
+		if (rows !== null)
+			parts.push(absoluteReference({ startRow: rows.first, endRow: rows.last, startCol: 0, endCol: SHEET_MAX_COLS - 1 }, sheetName))
+
+		out.push({ name: PRINT_TITLES_NAME, formula: parts.length === 0 ? null : parts.join(",") })
+	}
+
+	return out
 }
 
 interface PrintSections {
 	readonly pageSetup: readonly string[]
 	readonly printOptions: readonly string[]
 	readonly pageMargins: readonly string[]
+	readonly headerFooter: readonly string[]
+	readonly rowBreaks: readonly string[]
+	readonly colBreaks: readonly string[]
 	readonly fitToPage: boolean | undefined
 }
 
-export function setPrintSetup(document: XlsxDocument, sheet: SheetId, patch: SheetPrintPatch, changes: SheetChangeSink): SheetHandled {
-	const model = document.model(sheet)
+const SECTION_NAMES = ["pageSetup", "printOptions", "pageMargins", "headerFooter", "rowBreaks", "colBreaks"] as const
 
-	if (model === null || document.entry(sheet)?.kind !== "worksheet") return { refused: { reason: "unsupported", detail: "sheet" } }
-	if (!validPatch(patch)) return { refused: { reason: "tooLarge", detail: "print" } }
-
-	const prefix = elementPrefix(model)
-
-	if (prefix === null) return { refused: { reason: "unsupported", detail: "print" } }
-
+// The patch's choices in the worksheet's own elements; the names are set apart (printNames).
+function setPrintSections(
+	document: XlsxDocument,
+	model: XlsxSheetModel,
+	prefix: string,
+	current: SheetPageSetup,
+	patch: SheetPrintPatch,
+	changes: SheetChangeSink
+): SheetHandled {
 	const workbook = document.workbook
 	const state = refState(workbook)
 	let before: PrintSections
@@ -304,6 +484,9 @@ export function setPrintSetup(document: XlsxDocument, sheet: SheetId, patch: She
 			pageSetup: state.sectionMarkup(model, "pageSetup"),
 			printOptions: state.sectionMarkup(model, "printOptions"),
 			pageMargins: state.sectionMarkup(model, "pageMargins"),
+			headerFooter: state.sectionMarkup(model, "headerFooter"),
+			rowBreaks: state.sectionMarkup(model, "rowBreaks"),
+			colBreaks: state.sectionMarkup(model, "colBreaks"),
 			fitToPage: model.fitToPage
 		}
 	} catch (error) {
@@ -312,7 +495,6 @@ export function setPrintSetup(document: XlsxDocument, sheet: SheetId, patch: She
 		throw error
 	}
 
-	const current = sheetPageSetup(document, model)
 	const page = new Map<string, string | null>()
 	const options = new Map<string, string | null>()
 	let fitToPage = before.fitToPage
@@ -348,6 +530,9 @@ export function setPrintSetup(document: XlsxDocument, sheet: SheetId, patch: She
 
 	const margins = patch.margins
 	const marginsChanged = margins !== undefined && MARGIN_NAMES.some(name => margins[name] !== current.margins[name])
+	const headerFooter = patch.headerFooter
+	const rowBreaks = patch.rowBreaks
+	const colBreaks = patch.colBreaks
 	const one = (occurrences: readonly string[]): string => occurrences.join("")
 	const after: PrintSections = {
 		pageSetup: page.size === 0 ? before.pageSetup : [withAttributes(one(before.pageSetup), qualify(prefix, "pageSetup"), page)],
@@ -363,21 +548,26 @@ export function setPrintSetup(document: XlsxDocument, sheet: SheetId, patch: She
 							new Map(MARGIN_NAMES.map(name => [name, formatNumber(margins[name])]))
 						)
 					],
+		headerFooter:
+			headerFooter === undefined || sameHeaderFooter(headerFooter, current.headerFooter)
+				? before.headerFooter
+				: headerFooterMarkup(prefix, headerFooter),
+		rowBreaks:
+			rowBreaks === undefined || sameIndices(rowBreaks, current.rowBreaks)
+				? before.rowBreaks
+				: breaksMarkup(prefix, "rowBreaks", rowBreaks),
+		colBreaks:
+			colBreaks === undefined || sameIndices(colBreaks, current.colBreaks)
+				? before.colBreaks
+				: breaksMarkup(prefix, "colBreaks", colBreaks),
 		fitToPage
 	}
 
-	if (
-		after.pageSetup === before.pageSetup &&
-		after.printOptions === before.printOptions &&
-		after.pageMargins === before.pageMargins &&
-		after.fitToPage === before.fitToPage
-	)
-		return null
+	if (SECTION_NAMES.every(name => after[name] === before[name]) && after.fitToPage === before.fitToPage) return null
 
 	const apply = (sections: PrintSections, sink: SheetChangeSink): void => {
-		if (after.pageSetup !== before.pageSetup) state.setSection(model, "pageSetup", sections.pageSetup)
-		if (after.printOptions !== before.printOptions) state.setSection(model, "printOptions", sections.printOptions)
-		if (after.pageMargins !== before.pageMargins) state.setSection(model, "pageMargins", sections.pageMargins)
+		for (const name of SECTION_NAMES) if (after[name] !== before[name]) state.setSection(model, name, sections[name])
+
 		if (after.fitToPage !== before.fitToPage) {
 			if (sections.fitToPage === undefined) delete model.fitToPage
 			else model.fitToPage = sections.fitToPage
@@ -385,13 +575,12 @@ export function setPrintSetup(document: XlsxDocument, sheet: SheetId, patch: She
 			workbook.changes.sheetSection(model.id, "sheetPr")
 		}
 
-		sink.layout(sheet)
+		sink.layout(model.id)
 	}
 
 	apply(after, changes)
 
-	const size = (sections: PrintSections): number =>
-		one(sections.pageSetup).length + one(sections.printOptions).length + one(sections.pageMargins).length
+	const size = (sections: PrintSections): number => SECTION_NAMES.reduce((sum, name) => sum + one(sections[name]).length, 0)
 
 	return {
 		bytes: 2 * (size(before) + size(after)) + 64,
@@ -400,6 +589,70 @@ export function setPrintSetup(document: XlsxDocument, sheet: SheetId, patch: She
 		},
 		redo: sink => {
 			apply(after, sink)
+		}
+	}
+}
+
+export async function setPrintSetup(
+	document: XlsxDocument,
+	sheet: SheetId,
+	patch: SheetPrintPatch,
+	changes: SheetChangeSink
+): Promise<SheetHandled> {
+	const model = document.model(sheet)
+	const entry = document.entry(sheet)
+
+	if (model === null || entry?.kind !== "worksheet") return { refused: { reason: "unsupported", detail: "sheet" } }
+	if (!validPatch(patch)) return { refused: { reason: "tooLarge", detail: "print" } }
+
+	const prefix = elementPrefix(model)
+
+	if (prefix === null) return { refused: { reason: "unsupported", detail: "print" } }
+
+	const current = sheetPageSetup(document, model)
+	const sections = setPrintSections(document, model, prefix, current, patch, changes)
+
+	if (sections !== null && "refused" in sections) return sections
+
+	const names = printNames(patch, current, entry.name)
+
+	if (names.length === 0) return sections
+
+	const named = await setBuiltInNames(document, sheet, names, changes)
+
+	if (named === null) return sections
+	if ("refused" in named) {
+		if (sections !== null) await sections.undo(changes)
+
+		return named
+	}
+
+	// The print area and titles are the sheet's page setup: what shows its pages lays them out again.
+	changes.layout(sheet)
+
+	if (sections === null) {
+		return {
+			bytes: named.bytes,
+			undo: async sink => {
+				await named.undo(sink)
+				sink.layout(sheet)
+			},
+			redo: async sink => {
+				await named.redo(sink)
+				sink.layout(sheet)
+			}
+		}
+	}
+
+	return {
+		bytes: sections.bytes + named.bytes,
+		undo: async sink => {
+			await named.undo(sink)
+			await sections.undo(sink)
+		},
+		redo: async sink => {
+			await sections.redo(sink)
+			await named.redo(sink)
 		}
 	}
 }
@@ -715,6 +968,13 @@ export const xlsxPrintFeature = defineSheetFeature<XlsxDocument>({
 		"print.notes": { run: (context, request) => printNotes(context.doc, request.sheet) },
 		"print.headerImages": { run: (context, request) => headerImages(context.doc, request.sheet) },
 		"print.rows": { run: (context, request) => printRows(context.doc, request.sheet, context.version, context.slicing) },
+		"print.pageSetup": {
+			run: async (context, request) => {
+				if (context.doc.entry(request.sheet)?.kind !== "worksheet") return null
+
+				return sheetPageSetup(context.doc, await context.doc.ready(request.sheet, context.slicing))
+			}
+		},
 		"print.settings": {
 			run: async (context, request) => {
 				const entry = context.doc.entry(request.sheet)

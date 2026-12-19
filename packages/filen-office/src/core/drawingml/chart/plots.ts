@@ -1,14 +1,22 @@
 import { ItemFlag } from "../displayList"
 import { D } from "../reader"
 import { plainParagraph } from "../text"
-import { categoryBand, categoryPosition, crossingValue, valuePosition, axisPosition, type AxisState } from "./axes"
+import {
+	axisPosition,
+	categoryBand,
+	categoryPosition,
+	crossingValue,
+	drawRadarUnitLabel,
+	tickLabels,
+	valuePosition,
+	type AxisState
+} from "./axes"
 import { estimateHeight, estimateWidth, labelBody, PX_PER_PT, type ChartBuilder, type Rect } from "./builder"
 import { cacheLabels, type CachedValues, type ErrorBarData, type SeriesData } from "./data"
-import { formatNumber } from "./format"
 import { labelText, placeLabel, pointConfig, seriesLabels, type PendingLabel } from "./labels"
 import type { Plot } from "./model"
 import { mutedText } from "./palette"
-import { scaleFraction, scaleTicks } from "./scale"
+import { scaleFraction, scaleMinorTicks, scaleTicks } from "./scale"
 import { appendMarker, pointFill, pointOverridden, pointStroke, seriesName, type SeriesStyle } from "./series"
 
 // Drawing of each plot kind into the builder's list. Every series becomes one path item (plus one per
@@ -28,6 +36,64 @@ export interface PlotFrame {
 	readonly blanks: Blanks
 	// Category names shared by the plot (from the first series with categories).
 	readonly categories: readonly string[]
+	// On a date axis, each point's slot (NaN where it has no date); undefined when points sit by index.
+	readonly slots: Float64Array | undefined
+}
+
+// Points along the category axis: one per category, or on a date axis the points placed by date.
+function pointTotal(frame: PlotFrame, category: AxisState): number {
+	return frame.slots?.length ?? category.count
+}
+
+// Whether point `k` has a place along the category axis.
+function placed(frame: PlotFrame, k: number): boolean {
+	return frame.slots === undefined || !Number.isNaN(frame.slots[k] ?? Number.NaN)
+}
+
+// The category (slot) point `k` sits at.
+function pointSlot(frame: PlotFrame, k: number): number {
+	return frame.slots === undefined ? k : (frame.slots[k] ?? Number.NaN)
+}
+
+// On a date axis whose dates are out of order, the point indices sorted by slot (stable on ties, unplaced points
+// last), so lines and areas join points in date order; null when the points already sit in order.
+function slotOrder(frame: PlotFrame, count: number): Uint32Array | null {
+	const slots = frame.slots
+
+	if (slots === undefined) return null
+
+	let last = -Infinity
+	let sorted = true
+
+	for (let k = 0; k < count; k++) {
+		const slot = slots[k] ?? Number.NaN
+
+		if (Number.isNaN(slot)) continue
+		if (slot < last) {
+			sorted = false
+
+			break
+		}
+
+		last = slot
+	}
+
+	if (sorted) return null
+
+	const order = new Uint32Array(count)
+
+	for (let k = 0; k < count; k++) order[k] = k
+
+	// TypedArray sort is stable; NaN slots compare after every date.
+	return order.sort((a, b) => {
+		const sa = slots[a] ?? Number.NaN
+		const sb = slots[b] ?? Number.NaN
+
+		if (Number.isNaN(sa)) return Number.isNaN(sb) ? 0 : 1
+		if (Number.isNaN(sb)) return -1
+
+		return sa - sb
+	})
 }
 
 function clamp(value: number, low: number, high: number): number {
@@ -297,7 +363,8 @@ function pushPixel(frame: PlotFrame, out: number[], x: number, y: number): void 
 	else out.push(a, c)
 }
 
-// c:trendline of a series (§21.2.2.211) over its points (x a category number or an x value, in data order).
+// c:trendline of a series (§21.2.2.211) over its points (x a category number or an x value): in axis order on
+// category plots (slot order on a date axis), in data order on scatter and bubble plots.
 function drawTrendlines(frame: PlotFrame, series: SeriesData, style: SeriesStyle, xs: number[], ys: number[]): void {
 	const { builder, inner } = frame
 	const reader = builder.reader
@@ -525,7 +592,8 @@ function drawErrorBars(
 
 // Error bars and trendlines of a series on a category plot: `anchors` the value each point is drawn at
 // (stacked, NaN where it is not), `cross` its pixel along the category axis. Trendlines fit the raw values
-// at x = 1, 2, 3...
+// at x = 1, 2, 3..., taken in `sequence` order (slot order on an out-of-order date axis) so a moving average
+// runs along the axis.
 function categoryOverlays(
 	frame: PlotFrame,
 	series: SeriesData,
@@ -533,7 +601,8 @@ function categoryOverlays(
 	count: number,
 	anchors: ArrayLike<number>,
 	totals: Float64Array | null,
-	cross: ArrayLike<number>
+	cross: ArrayLike<number>,
+	sequence: Uint32Array | null
 ): void {
 	const value = frame.valueAxis
 	const values = series.values.numbers
@@ -548,12 +617,19 @@ function categoryOverlays(
 	const xs: number[] = []
 	const ys: number[] = []
 
-	for (let k = 0; k < Math.min(count, series.values.count); k++) {
+	const points = Math.min(count, series.values.count)
+	const length = sequence === null ? points : sequence.length
+
+	for (let j = 0; j < length; j++) {
+		const k = sequence === null ? j : (sequence[j] ?? j)
+
+		if (k >= points) continue
+
 		const v = values?.[k] ?? Number.NaN
 
-		if (!Number.isFinite(v)) continue
+		if (!Number.isFinite(v) || !placed(frame, k)) continue
 
-		xs.push(k + 1)
+		xs.push(pointSlot(frame, k) + 1)
 		ys.push(v)
 	}
 
@@ -628,15 +704,16 @@ export function drawBars(frame: PlotFrame): void {
 	const band = categoryBand(category)
 	const width = band / (n - (n - 1) * overlap + gap)
 	const start = (-(n - (n - 1) * overlap) * width) / 2
-	const count = category.count
+	const count = pointTotal(frame, category)
 	const base = crossingValue(value, category.axis)
 	const positive = new Float64Array(count)
 	const negative = new Float64Array(count)
 	const totals = percent ? categoryTotals(plot, count, frame.blanks) : null
 	const vertical = !plot.horizontal
 	const position = { x: 0, y: 0, w: 0, h: 0, end: 0, origin: 0, along: 0 }
+	const sequence = plot.series.some(series => series.trendlines.length > 0) ? slotOrder(frame, count) : null
 	const place = (k: number, offset: number, low: number, high: number): void => {
-		const c0 = categoryPosition(category, k) + start + offset
+		const c0 = categoryPosition(category, pointSlot(frame, k)) + start + offset
 		const p0 = axisClamp(value, valuePosition(value, low))
 		const p1 = axisClamp(value, valuePosition(value, high))
 
@@ -672,7 +749,7 @@ export function drawBars(frame: PlotFrame): void {
 		for (let k = 0; k < points; k++) {
 			let v = seriesValue(series, k, frame.blanks)
 
-			if (!Number.isFinite(v)) continue
+			if (!Number.isFinite(v) || !placed(frame, k)) continue
 			if (totals !== null) v = (totals[k] ?? 0) === 0 ? 0 : v / (totals[k] ?? 1)
 
 			let low = base
@@ -716,9 +793,9 @@ export function drawBars(frame: PlotFrame): void {
 		if (series.errorBars.length > 0 || series.trendlines.length > 0) {
 			const centres = new Float64Array(points)
 
-			for (let k = 0; k < points; k++) centres[k] = categoryPosition(category, k) + start + offset + width / 2
+			for (let k = 0; k < points; k++) centres[k] = categoryPosition(category, pointSlot(frame, k)) + start + offset + width / 2
 
-			categoryOverlays(frame, series, style, points, highs, totals, centres)
+			categoryOverlays(frame, series, style, points, highs, totals, centres, sequence)
 		}
 
 		if (labels === undefined) return
@@ -780,7 +857,16 @@ function smoothRun(builder: ChartBuilder, xs: Float64Array, ys: Float64Array, ru
 }
 
 // A polyline through finite points; NaN breaks the line (gaps) unless blanks span them.
-function polyline(builder: ChartBuilder, xs: Float64Array, ys: Float64Array, smooth: boolean, span: boolean, closed: boolean): void {
+// `order`, when given, is the sequence the points are joined in; otherwise index order.
+function polyline(
+	builder: ChartBuilder,
+	xs: Float64Array,
+	ys: Float64Array,
+	smooth: boolean,
+	span: boolean,
+	closed: boolean,
+	order: Uint32Array | null = null
+): void {
 	let run: number[] = []
 	const flush = (): void => {
 		if (run.length === 0) return
@@ -798,7 +884,9 @@ function polyline(builder: ChartBuilder, xs: Float64Array, ys: Float64Array, smo
 		run = []
 	}
 
-	for (let k = 0; k < xs.length; k++) {
+	for (let j = 0; j < xs.length; j++) {
+		const k = order === null ? j : (order[j] ?? j)
+
 		if (Number.isFinite(xs[k] ?? Number.NaN) && Number.isFinite(ys[k] ?? Number.NaN)) run.push(k)
 		else if (!span) flush()
 	}
@@ -872,7 +960,7 @@ export function drawLinesOrAreas(frame: PlotFrame): void {
 
 	if (category === undefined || value === undefined) return
 
-	const count = category.count
+	const count = pointTotal(frame, category)
 	const stacked = plot.grouping === "stacked" || plot.grouping === "percentStacked"
 	const percent = plot.grouping === "percentStacked"
 	const area = plot.kind === "area"
@@ -903,7 +991,9 @@ export function drawLinesOrAreas(frame: PlotFrame): void {
 		}
 	}
 
-	for (let k = 0; k < count; k++) xs[k] = categoryPosition(category, k)
+	for (let k = 0; k < count; k++) xs[k] = categoryPosition(category, pointSlot(frame, k))
+
+	const sequence = slotOrder(frame, count)
 
 	plot.series.forEach((series, order) => {
 		const style = styles.get(series.node)
@@ -918,7 +1008,7 @@ export function drawLinesOrAreas(frame: PlotFrame): void {
 		for (let k = 0; k < Math.min(count, series.values.count); k++) {
 			let v = seriesValue(series, k, blanks)
 
-			if (!Number.isFinite(v)) continue
+			if (!Number.isFinite(v) || !placed(frame, k)) continue
 			if (totals !== null) v = (totals[k] ?? 0) === 0 ? 0 : v / (totals[k] ?? 1)
 			if (stacked) {
 				v += cumulative[k] ?? 0
@@ -938,36 +1028,45 @@ export function drawLinesOrAreas(frame: PlotFrame): void {
 			let first = -1
 			let last = -1
 
-			for (let k = 0; k < count; k++) {
+			for (let j = 0; j < count; j++) {
+				const k = sequence === null ? j : (sequence[j] ?? j)
+
 				if (!Number.isFinite(ys[k] ?? Number.NaN)) continue
 				if (first < 0) {
-					first = k
+					first = j
 					builder.list.moveTo(xs[k] ?? 0, previous === null ? baseY : axisClamp(value, valuePosition(value, previous[k] ?? 0)))
 				}
 
 				builder.list.lineTo(xs[k] ?? 0, ys[k] ?? 0)
-				last = k
+				last = j
 			}
 
 			if (first >= 0) {
-				for (let k = last; k >= first; k--)
-					builder.list.lineTo(xs[k] ?? 0, previous === null ? baseY : axisClamp(value, valuePosition(value, previous[k] ?? 0)))
+				for (let j = last; j >= first; j--) {
+					const k = sequence === null ? j : (sequence[j] ?? j)
+
+					if (Number.isFinite(xs[k] ?? Number.NaN))
+						builder.list.lineTo(
+							xs[k] ?? 0,
+							previous === null ? baseY : axisClamp(value, valuePosition(value, previous[k] ?? 0))
+						)
+				}
 
 				builder.list.close()
 			}
 
 			builder.end(style.fill, style.stroke, inner, ItemFlag.EVEN_ODD, series.node)
-			categoryOverlays(frame, series, style, count, tips ?? ys, totals, xs)
+			categoryOverlays(frame, series, style, count, tips ?? ys, totals, xs, sequence)
 			pointLabels(frame, series, order, xs, ys, "ctr")
 
 			return
 		}
 
 		builder.begin()
-		polyline(builder, xs, ys, smoothFlag(frame, series), blanks === "span", false)
+		polyline(builder, xs, ys, smoothFlag(frame, series), blanks === "span", false, sequence)
 		builder.end(-1, style.stroke, inner, 0, series.node)
 		drawMarkers(builder, style, xs, ys, inner, series.node)
-		categoryOverlays(frame, series, style, count, tips ?? ys, totals, xs)
+		categoryOverlays(frame, series, style, count, tips ?? ys, totals, xs, sequence)
 		pointLabels(frame, series, order, xs, ys, "r")
 	})
 
@@ -1489,15 +1588,20 @@ export function drawRadar(frame: PlotFrame): void {
 					width: 1,
 					round: false
 				})
+	const minorStroke =
+		value.axis.minorGridlines < 0
+			? -1
+			: builder.line(builder.reader.child(value.axis.minorGridlines, D.C, "spPr"), {
+					color: mutedText(builder.theme, 0.07),
+					width: 1,
+					round: false
+				})
 
-	if (gridStroke >= 0) {
+	// One closed polygon through every spoke per radius.
+	const web = (radii: readonly number[], stroke: number): void => {
 		builder.begin()
 
-		for (const tick of ticks) {
-			const r = reach(tick)
-
-			if (r <= 0) continue
-
+		for (const r of radii) {
 			for (let k = 0; k <= count; k++) {
 				const angle = angles[k % count] ?? 0
 				const x = cx + r * Math.cos(angle)
@@ -1508,7 +1612,22 @@ export function drawRadar(frame: PlotFrame): void {
 			}
 		}
 
-		builder.end(-1, gridStroke, box, 0, value.axis.node)
+		builder.end(-1, stroke, box, 0, value.axis.node)
+	}
+
+	if (minorStroke >= 0) {
+		// Minor values skip the major ones; rings closer than 2px apart are noise.
+		const radii = scaleMinorTicks(scale, value.axis.minor)
+			.map(reach)
+			.filter(r => r > 0)
+
+		if (radii.length > 0 && radius / (radii.length + 1) >= 2) web(radii, minorStroke)
+	}
+
+	if (gridStroke >= 0) {
+		const radii = ticks.map(reach).filter(r => r > 0)
+
+		if (radii.length > 0) web(radii, gridStroke)
 	}
 
 	const spokeStroke = category.axis.deleted
@@ -1550,20 +1669,25 @@ export function drawRadar(frame: PlotFrame): void {
 
 	if (!value.axis.deleted && value.axis.labelPosition !== "none") {
 		const valueText = value.text
+		const labels = tickLabels(value, builder.date1904)
+		let widest = 0
 
-		for (const tick of ticks) {
-			const label = formatNumber(tick, value.format, builder.date1904)
+		ticks.forEach((tick, index) => {
+			const label = labels[index] ?? ""
 			const width = estimateWidth(label, valueText.size) + 4
 			const height = estimateHeight(valueText.size)
 			const y = cy - reach(tick)
 
+			widest = Math.max(widest, width)
 			builder.label(
 				[plainParagraph(label, valueText, "r")],
 				{ x: cx - 4 - width, y: y - height / 2, w: width, h: height },
 				labelBody("ctr"),
 				value.axis.node
 			)
-		}
+		})
+
+		drawRadarUnitLabel(builder, value, cx, cy, radius, widest)
 	}
 
 	if (!category.axis.deleted && category.axis.labelPosition !== "none") {
@@ -1590,6 +1714,19 @@ export function drawRadar(frame: PlotFrame): void {
 			)
 		}
 	}
+}
+
+// The categories of a plot (the first series' with any) when they are numbers: the dates a date axis places.
+export function dateCategories(plot: Plot | undefined): (CachedValues & { readonly numbers: Float64Array }) | undefined {
+	for (const series of plot?.series ?? []) {
+		if (series.categories.count === 0) continue
+
+		const numbers = series.categories.numbers
+
+		return numbers === null ? undefined : { ...series.categories, numbers }
+	}
+
+	return undefined
 }
 
 // The category names of a plot: the first series' categories, formatted with `format` when numeric.

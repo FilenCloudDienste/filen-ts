@@ -39,6 +39,7 @@ export const DOWNLOAD_AS_FORMATS: Readonly<Record<string, DownloadAsFormat>> = {
 	ots: "ods",
 	xls: "xls",
 	xlt: "xls",
+	xlsb: "xls",
 	csv: "text",
 	tsv: "text",
 	tab: "text",

@@ -19,6 +19,8 @@ import type {
 	SheetRenderStyle,
 	SheetSelectionState,
 	SheetSessionSettings,
+	SheetStateExtensionMap,
+	SheetStateExtensionName,
 	SheetTileLayerMap,
 	SheetTileLayerName
 } from "./protocol"
@@ -44,6 +46,8 @@ export interface SheetChangeSink {
 	layout(sheet: SheetId): void
 	// The sheet list changed (added, deleted, moved, renamed, hidden, tab colour).
 	sheets(): void
+	// What a state extension carries changed alone (a workbook-wide setting): the change goes out as one.
+	state?(): void
 	select(sheet: SheetId, selection: SheetSelectionState): void
 }
 
@@ -170,6 +174,10 @@ export type SheetLayoutProducers<D> = {
 	readonly [K in SheetLayoutExtensionName]?: (context: SheetReadContext<D>, sheet: SheetId) => SheetLayoutExtensionMap[K] | undefined
 }
 
+export type SheetStateProducers<D> = {
+	readonly [K in SheetStateExtensionName]?: (context: SheetReadContext<D>) => SheetStateExtensionMap[K] | undefined
+}
+
 // What a feature's ready hook found on a sheet: the cells whose tiles show it, and whether the sheet's layout does.
 export interface SheetReadyResult {
 	readonly ranges: readonly SheetRange[]
@@ -218,6 +226,8 @@ export interface SheetFeature<D> {
 	readonly dependents?: SheetDependentsHook<D>
 	readonly layoutDependents?: SheetLayoutDependentsHook<D>
 	readonly layout?: SheetLayoutProducers<D>
+	// Carried by the session's state (SheetDocState), sent with every change: what is the workbook's, not a sheet's.
+	readonly state?: SheetStateProducers<D>
 	readonly cell?: SheetCellDetailProducers<D>
 	readonly save?: SheetSaveHook<D>
 	readonly observe?: SheetObserveHook<D>
@@ -242,6 +252,7 @@ export interface SheetRegistry<D> {
 	// Each layout dependents hook, in feature order.
 	readonly layoutDependents: readonly SheetLayoutDependentsHook<D>[]
 	readonly layout: readonly (readonly [SheetLayoutExtensionName, (context: SheetReadContext<D>, sheet: SheetId) => unknown])[]
+	readonly state: readonly (readonly [SheetStateExtensionName, (context: SheetReadContext<D>) => unknown])[]
 	readonly cell: readonly (readonly [SheetCellDetailName, (context: SheetReadContext<D>, cell: SheetCell) => unknown])[]
 	// Each save hook, in feature order.
 	readonly save: readonly SheetSaveHook<D>[]
@@ -270,6 +281,7 @@ export function sheetRegistry<D>(features: readonly SheetFeature<D>[]): SheetReg
 	const dependents: (readonly [string, SheetDependentsHook<D>])[] = []
 	const layoutDependents: SheetLayoutDependentsHook<D>[] = []
 	const layout: (readonly [SheetLayoutExtensionName, (context: SheetReadContext<D>, sheet: SheetId) => unknown])[] = []
+	const state: (readonly [SheetStateExtensionName, (context: SheetReadContext<D>) => unknown])[] = []
 	const cell: (readonly [SheetCellDetailName, (context: SheetReadContext<D>, cell: SheetCell) => unknown])[] = []
 	const save: SheetSaveHook<D>[] = []
 	const observe: SheetObserveHook<D>[] = []
@@ -307,6 +319,13 @@ export function sheetRegistry<D>(features: readonly SheetFeature<D>[]): SheetReg
 			layout.push([name as SheetLayoutExtensionName, produce as (context: SheetReadContext<D>, sheet: SheetId) => unknown])
 		}
 
+		for (const [name, produce] of Object.entries(feature.state ?? {})) {
+			if (produce === undefined) continue
+
+			claim(extensionOwners, "state extension", `state:${name}`, feature.id)
+			state.push([name as SheetStateExtensionName, produce as (context: SheetReadContext<D>) => unknown])
+		}
+
 		for (const [name, produce] of Object.entries(feature.cell ?? {})) {
 			if (produce === undefined) continue
 
@@ -325,6 +344,7 @@ export function sheetRegistry<D>(features: readonly SheetFeature<D>[]): SheetReg
 		dependents,
 		layoutDependents,
 		layout,
+		state,
 		cell,
 		save,
 		observe

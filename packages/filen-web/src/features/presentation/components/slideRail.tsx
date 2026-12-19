@@ -1,14 +1,13 @@
 import { useState, type KeyboardEvent } from "react"
 import { useTranslation } from "react-i18next"
-import { SlideRail, type PresentationDocument, type PresentationStore } from "@filen/office/react/presentation"
+import { RAIL_ITEM_CHROME, SlideRail, type PresentationDocument, type PresentationStore } from "@filen/office/react/presentation"
 import { usePhoneWidth } from "@/features/office/components/ribbon/phoneMedia"
 
 // Thumbnail width (css px) of the vertical rail and of the phone's strip under the slide.
 export const RAIL_THUMB_WIDTH = 160
 export const STRIP_THUMB_WIDTH = 96
-// What a vertical rail item adds to its thumbnail (presentation.css .fo-slide-rail-item: 4px and 8px padding, the
-// 1.75em number at 12px, a 6px gap), and the rail's 1px border.
-const RAIL_ITEM_CHROME = 4 + 21 + 6 + 8 + 1
+// What a vertical rail item adds to its thumbnail, and the rail's 1px border.
+export const RAIL_CHROME = RAIL_ITEM_CHROME + 1
 
 // What the editor adds to the rail: the selection beside the current slide, extending it, dragging it elsewhere and
 // its own keys (SlideRail's props of the same names).
@@ -52,7 +51,7 @@ export function PresentationSlideRail({
 			}}
 			data-preview-surface
 			className={phone ? "h-24 w-full shrink-0 border-t border-border" : "h-full shrink-0 border-r border-border"}
-			style={phone ? undefined : { width: RAIL_THUMB_WIDTH + RAIL_ITEM_CHROME + gutter }}
+			style={phone ? undefined : { width: RAIL_THUMB_WIDTH + RAIL_CHROME + gutter }}
 		>
 			<SlideRail
 				slides={document.slides}

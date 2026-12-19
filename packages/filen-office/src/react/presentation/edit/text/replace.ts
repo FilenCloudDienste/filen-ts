@@ -13,13 +13,13 @@ export interface TextRange {
 	readonly to: number
 }
 
-// Whether [from, to) holds only text and line breaks: a slide number, a date field or content kept as its source
-// (math) would be lost to plain text, so such a range is not offered.
+// Whether [from, to) holds only text and line breaks: a slide number, a date field, an equation or content kept as its
+// source would be lost to plain text, so such a range is not offered.
 export function slidePlainRange(doc: Node, range: TextRange): boolean {
 	let plain = true
 
 	doc.nodesBetween(range.from, range.to, node => {
-		if (node.type.name === "field" || node.type.name === "opaque") plain = false
+		if (node.type.name === "field" || node.type.name === "math" || node.type.name === "opaque") plain = false
 
 		return plain
 	})

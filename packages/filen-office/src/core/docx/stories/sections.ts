@@ -24,6 +24,7 @@ import {
 import { resolveSection } from "../styles/index"
 import { wantReviewIndex } from "../review/index"
 import { documentNotePosition } from "../layout/notes"
+import { sourcePageColor } from "../layout/pageColor"
 import { Names, Out, freshContainer, spliceChildren } from "../write/markup"
 import { R_NAMESPACE, W_NAMESPACE, sectionWritten } from "../write/source"
 import { sectionFault } from "../write/checks/sections"
@@ -79,6 +80,10 @@ export interface SectionEdit {
 		readonly restart?: string
 	} | null
 	readonly titlePage?: boolean
+	// ST_VerticalJc; null: none (top).
+	readonly vAlign?: string | null
+	// null: none.
+	readonly pageBorders?: PageBordersEdit | null
 	readonly footnotes?: NotePositionProps | null
 	readonly endnotes?: NotePositionProps | null
 	readonly headers?: HeaderReferenceEdits
@@ -87,6 +92,25 @@ export interface SectionEdit {
 	readonly change?: SectionChangeRecord | null
 	// The source's own w:sectPrChange was rejected: the properties it recorded stand (references stay).
 	readonly rejected?: boolean
+}
+
+// Page borders as a section edit writes them (w:pgBorders): each side's ST_Border, eighths of a point, colour
+// ("auto" or RRGGBB) and points of space; the source's z order kept.
+export interface PageBordersEdit {
+	readonly offsetFrom?: string
+	readonly display?: string
+	readonly zOrder?: string
+	readonly top?: PageBorderEdit
+	readonly left?: PageBorderEdit
+	readonly bottom?: PageBorderEdit
+	readonly right?: PageBorderEdit
+}
+
+export interface PageBorderEdit {
+	readonly style: string
+	readonly size: number
+	readonly color: string
+	readonly space: number
 }
 
 // The SectionEdit fields of the properties a w:sectPrChange records.
@@ -98,6 +122,8 @@ const RECORDED_FIELDS = [
 	"pageNumbering",
 	"lineNumbering",
 	"titlePage",
+	"vAlign",
+	"pageBorders",
 	"footnotes",
 	"endnotes"
 ] as const
@@ -108,6 +134,8 @@ export interface DocSectionChanges {
 	readonly evenAndOddHeaders?: boolean
 	// Mirror margins (w:mirrorMargins in settings).
 	readonly mirrorMargins?: boolean
+	// The page colour (w:background of the main document), six hex digits; null: none.
+	readonly pageColor?: string | null
 	// Where notes go, document-wide (w:pos of w:footnotePr / w:endnotePr in settings: Word ignores a section's).
 	readonly footnotePosition?: string
 	readonly endnotePosition?: string
@@ -530,6 +558,9 @@ function changedChildren(
 	}
 
 	if (edit.titlePage !== undefined) changes.set("titlePg", onOff(names, "titlePg", edit.titlePage))
+	if (edit.vAlign !== undefined)
+		changes.set("vAlign", edit.vAlign === null || edit.vAlign === "top" ? "" : names.val("vAlign", edit.vAlign))
+	if (edit.pageBorders !== undefined) changes.set("pgBorders", pageBordersMarkup(names, edit.pageBorders))
 
 	// Word takes w:countBy 1 to 100 only (MS-OI29500 Part 1 §17.6.8 c): a source's other count (0: no line numbers,
 	// as absent() reads it) is written as no line numbering, in a section written anew and in a record alike.
@@ -568,6 +599,36 @@ function changedChildren(
 	return changes
 }
 
+// w:pgBorders (CT_PageBorders: its sides in schema order), "" for none.
+function pageBordersMarkup(names: Names, borders: PageBordersEdit | null): string {
+	if (borders === null) return ""
+
+	const sides = (["top", "left", "bottom", "right"] as const).flatMap(side => {
+		const border = borders[side]
+
+		return border === undefined
+			? []
+			: [
+					names.empty(side, [
+						["val", border.style],
+						["sz", String(border.size)],
+						["space", String(border.space)],
+						["color", border.color]
+					])
+				]
+	})
+
+	if (sides.length === 0) return ""
+
+	const tag = names.empty("pgBorders", [
+		["zOrder", borders.zOrder],
+		["display", borders.display],
+		["offsetFrom", borders.offsetFrom]
+	])
+
+	return `${tag.slice(0, -2)}>${sides.join("")}</${names.el("pgBorders")}>`
+}
+
 // The section properties a command edits, as their absence reads (ECMA-376 17.6; a page as layout takes it), for
 // the properties a recorded change says a section had before. Line numbering has no such form: Word takes
 // w:countBy 1 to 100 only (MS-OI29500 Part 1 §17.6.8 c), so a record of a section without it holds none.
@@ -598,7 +659,9 @@ const DEFAULTS: readonly (readonly [string, (names: Names) => string])[] = [
 	],
 	["pgNumType", names => names.empty("pgNumType")],
 	["cols", names => names.empty("cols", [["space", "720"]])],
-	["titlePg", names => names.empty("titlePg", [["val", "0"]])]
+	["titlePg", names => names.empty("titlePg", [["val", "0"]])],
+	["vAlign", names => names.val("vAlign", "top")],
+	["pgBorders", names => names.empty("pgBorders")]
 ]
 
 const NO_LOCALS: ReadonlySet<string> = new Set()
@@ -624,6 +687,10 @@ function absent(part: StoryPart, node: number): boolean {
 			return /^(0|false|off)$/.test(reader.attr(node, Ns.W, "val") ?? "")
 		case "type":
 			return reader.attr(node, Ns.W, "val") === "nextPage"
+		case "vAlign":
+			return reader.attr(node, Ns.W, "val") === "top"
+		case "pgBorders":
+			return document.firstChildElement(node) < 0
 		case "cols":
 			return (
 				document.firstChildElement(node) < 0 &&
@@ -1360,6 +1427,10 @@ export function pageSetup(editor: PagedEditor, setup: DocxPageSetup): boolean {
 	const { states } = bodySectionsOf(editor)
 	const context = editor.body.session.context
 	const part = editor.body.session.story.part
+
+	// An OpenDocument text saved back keeps none of these (core/convert/text): refused rather than dropped.
+	if (!pageDesignSupported(context) && !withoutPageDesign(setup)) return false
+
 	const indices = setup.scope === "document" ? allSections(states) : [caretSection(editor)]
 
 	return editSections(
@@ -1419,12 +1490,15 @@ export function pageSetup(editor: PagedEditor, setup: DocxPageSetup): boolean {
 			if (marginsChanged) next = { ...next, pageMargins: margins }
 
 			if (setup.columns !== undefined) {
+				const widths = setup.columns.widths
+
 				next = {
 					...next,
 					columns: {
 						count: setup.columns.count,
 						space: setup.columns.space ?? twips(current.columns.space, 720),
-						separator: setup.columns.separator ?? current.columns.separator
+						separator: setup.columns.separator ?? current.columns.separator,
+						...(widths === undefined ? {} : { widths: widths.map(column => ({ width: column.width, space: column.space })) })
 					}
 				}
 			} else {
@@ -1441,6 +1515,34 @@ export function pageSetup(editor: PagedEditor, setup: DocxPageSetup): boolean {
 							widths
 						}
 					}
+			}
+
+			if (setup.verticalAlignment !== undefined && setup.verticalAlignment !== current.vAlign)
+				next = { ...next, vAlign: setup.verticalAlignment }
+
+			if (setup.pageBorders !== undefined) {
+				const borders = setup.pageBorders
+				const zOrder = current.pageBorders?.zOrder
+
+				next = {
+					...next,
+					pageBorders:
+						borders === null
+							? null
+							: {
+									...(zOrder === undefined ? {} : { zOrder }),
+									...(borders.display === undefined || borders.display === "allPages"
+										? {}
+										: { display: borders.display }),
+									// Measured from the page edge unless told otherwise, as Word's dialog does (the schema's default is
+									// the text).
+									offsetFrom: borders.offsetFrom ?? "page",
+									...(borders.top === undefined ? {} : { top: borders.top }),
+									...(borders.left === undefined ? {} : { left: borders.left }),
+									...(borders.bottom === undefined ? {} : { bottom: borders.bottom }),
+									...(borders.right === undefined ? {} : { right: borders.right })
+								}
+				}
 			}
 
 			if (setup.pageNumbers !== undefined) {
@@ -1487,6 +1589,43 @@ export function pageSetup(editor: PagedEditor, setup: DocxPageSetup): boolean {
 			return true
 		}
 	)
+}
+
+// Whether `setup` asks for none of the page design (unequal columns, page borders, vertical alignment), which an
+// OpenDocument text saved back does not keep (core/convert/text reports them lost).
+function withoutPageDesign(setup: DocxPageSetup): boolean {
+	return setup.columns?.widths === undefined && setup.pageBorders === undefined && setup.verticalAlignment === undefined
+}
+
+// Whether the page design commands (page colour, borders, vertical alignment, unequal columns, watermark) are kept by
+// the document's format.
+export function pageDesignSupported(context: DocxEditContext): boolean {
+	return context.format !== "odt"
+}
+
+// The page colour as edited: six hex digits, "" for none (the source's resolved through the theme).
+export function pageColorOf(context: DocxEditContext, doc: Node | undefined): string {
+	const edited = doc === undefined ? undefined : docSectionChanges(doc).pageColor
+
+	if (edited !== undefined) return edited ?? ""
+
+	return context.resolver.color(sourcePageColor(context.model)) ?? ""
+}
+
+// The page colour of every page (Word's Design > Page Color): w:background as the save writes it.
+export function setPageColor(editor: PagedEditor, color: string | null): boolean {
+	const session = editor.body.session
+	const context = session.context
+
+	if (session.readOnly || !pageDesignSupported(context)) return false
+
+	const doc = session.state.doc
+
+	if ((color ?? "") === pageColorOf(context, doc)) return false
+
+	const tr = session.state.tr.setDocAttribute("sectionChanges", Object.freeze({ ...docSectionChanges(doc), pageColor: color }))
+
+	return dispatchBody(editor, tr)
 }
 
 // The twips of page width margins and gutter take.

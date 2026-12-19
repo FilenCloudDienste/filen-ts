@@ -1,17 +1,19 @@
 import type { Node } from "prosemirror-model"
 import { Selection, type EditorState } from "prosemirror-state"
-import { EditorView, type NodeView, type NodeViewConstructor } from "prosemirror-view"
+import { EditorView, type NodeView, type NodeViewConstructor, type ViewMutationRecord } from "prosemirror-view"
 import { docxSchema, isWriteCommand } from "../../../core/docx/edit/index"
 import {
 	besideNode,
 	docxKeyBindings,
 	docxKeyFor,
+	outlineLevels,
 	type DocxKeyBindings,
 	type DocxKeyRun,
 	type PagedEditor
 } from "../../../core/docx/paged/index"
 import { drawingName } from "../../../core/docx/objects/edit"
 import { attrText, clipboardMemory, fieldText, plainSlice, plainText, safeClipboardHtml, symbolText, type PastedContent } from "./clipboard"
+import { DOCX_READING_LABELS, sameReadingLabels, showHeadingLevel, type DocxReadingLabels } from "./reading"
 import { StoryInput, textboxAttributes, viewPlugins } from "./storyInput"
 import {
 	blockIndex,
@@ -29,7 +31,7 @@ import {
 } from "./window"
 import { scheduleIdle } from "@filen/shared/dom/scheduleIdle"
 
-export { plainSlice, plainText, safeClipboardHtml }
+export { DOCX_READING_LABELS, plainSlice, plainText, safeClipboardHtml, type DocxReadingLabels }
 
 // The input sink of paged editing: a real ProseMirror view that holds focus and receives all input (keys,
 // beforeinput, IME composition, clipboard, drag and drop) while the pages show the document. It is invisible
@@ -63,6 +65,8 @@ export interface EditSinkOptions {
 	readonly onFind?: (replace: boolean) => void
 	// Word's Go To (Ctrl+G); without it the key finds.
 	readonly onGoTo?: () => void
+	// The words references the text shows as no text are read with (English by default).
+	readonly readingLabels?: DocxReadingLabels
 }
 
 const DEFAULT_WINDOW = 20
@@ -86,23 +90,15 @@ function atom(text: (node: Node) => string, tag: "span" | "br" = "span"): NodeVi
 	}
 }
 
+// A run of blocks the view does not hold.
+function gapParagraph(): NodeView {
+	return { dom: element("p"), update: (next: Node) => isGap(next), ignoreMutation: () => true }
+}
+
+// The input view's nodes. Paragraphs, note and comment references and drawings read the sink's layout and words:
+// EditSink makes those, the entries here are placeholders.
 export const NODE_VIEWS: Readonly<Record<string, NodeViewConstructor>> = {
-	paragraph: node => {
-		if (isGap(node)) {
-			return {
-				dom: element("p"),
-				update: (next: Node) => isGap(next),
-				ignoreMutation: () => true
-			} satisfies NodeView
-		}
-
-		const dom = element("p")
-
-		// Right-to-left paragraphs: the browser's own caret motion and IME follow the text's direction.
-		dom.dir = "auto"
-
-		return { dom, contentDOM: dom, update: (next: Node) => next.type === node.type && !isGap(next) } satisfies NodeView
-	},
+	paragraph: gapParagraph,
 	table: () => {
 		const dom = element("table")
 		const contentDOM = element("tbody")
@@ -174,9 +170,203 @@ function drawingView(editor: PagedEditor): NodeViewConstructor {
 	}
 }
 
-const MARK_VIEWS = Object.fromEntries(Object.keys(docxSchema.marks).map(name => [name, () => ({ dom: element("span") })]))
+// What a refresh of the reading reads: the views it brings up to date share it (the styles' outline levels and
+// numbering are read once for all of them).
+interface ReadPass {
+	readonly editor: PagedEditor
+	readonly labels: DocxReadingLabels
+	// A paragraph's outline level (0–8; 9 or undefined: body text).
+	readonly level: (node: Node) => number | undefined
+	// Whether a paragraph may draw a list marker (numbering of its own or of its style).
+	readonly numbered: (node: Node) => boolean
+}
 
-export class EditSink {
+// Views whose reading follows the layout (a list item's number, a note's mark), the styles (a heading's level) or
+// the host's words, which change without their nodes: brought up to date after each layout.
+interface ReadView {
+	refresh(pass: ReadPass): void
+}
+
+interface ReadViews {
+	readonly views: Set<ReadView>
+	pass(): ReadPass
+}
+
+// Positions are read only out of ProseMirror's updates (getPos is unreliable during one).
+function positionOf(getPos: () => number | undefined): number | undefined {
+	try {
+		return getPos()
+	} catch {
+		return undefined
+	}
+}
+
+// The list markers paragraphs read (their elements are the input view's, never ProseMirror's).
+const MARKERS = new WeakSet<object>()
+
+// A paragraph: a heading (role and level) where it has an outline level, its list marker read before its text.
+// The text is in an inner element so the marker can stand before it outside ProseMirror's content.
+class ParagraphView implements NodeView {
+	readonly dom = element("p")
+	readonly contentDOM = element("span")
+	private node: Node
+	private marker: HTMLSpanElement | undefined
+	private readonly getPos: () => number | undefined
+	private readonly reads: ReadViews
+
+	constructor(node: Node, getPos: () => number | undefined, reads: ReadViews) {
+		this.node = node
+		this.getPos = getPos
+		this.reads = reads
+		// Right-to-left paragraphs: the browser's own caret motion and IME follow the text's direction.
+		this.dom.dir = "auto"
+		this.dom.appendChild(this.contentDOM)
+		reads.views.add(this)
+		this.refresh(reads.pass())
+	}
+
+	update(next: Node): boolean {
+		if (next.type !== this.node.type || isGap(next)) return false
+
+		this.node = next
+		this.heading(this.reads.pass())
+
+		return true
+	}
+
+	refresh(pass: ReadPass): void {
+		this.heading(pass)
+
+		const pos = positionOf(this.getPos)
+
+		if (pos === undefined) return
+
+		this.setMarker(pass.numbered(this.node) ? pass.editor.geometry.markerText(pos + 1) : "")
+	}
+
+	ignoreMutation(mutation: ViewMutationRecord): boolean {
+		if (mutation.type === "selection") return false
+
+		if (MARKERS.has(mutation.target) || (this.marker?.contains(mutation.target) ?? false)) return true
+
+		if (mutation.target !== this.dom) return false
+
+		if (mutation.type === "attributes") return true
+
+		return mutation.type === "childList" && [...mutation.addedNodes, ...mutation.removedNodes].every(added => MARKERS.has(added))
+	}
+
+	destroy(): void {
+		this.reads.views.delete(this)
+	}
+
+	private heading(pass: ReadPass): void {
+		showHeadingLevel(this.dom, pass.level(this.node))
+	}
+
+	private setMarker(text: string): void {
+		const marker = this.marker
+
+		if (text === "") {
+			if (marker !== undefined) {
+				marker.remove()
+				this.marker = undefined
+			}
+
+			return
+		}
+
+		if (marker !== undefined) {
+			if (marker.textContent !== text) marker.textContent = text
+
+			return
+		}
+
+		const created = element("span")
+
+		created.contentEditable = "false"
+		created.textContent = text
+		MARKERS.add(created)
+		this.dom.insertBefore(created, this.contentDOM)
+		this.marker = created
+	}
+}
+
+// A footnote or endnote reference: its mark as drawn (a number, a symbol), named as a note reference.
+class NoteRefView implements NodeView {
+	readonly dom = element("span")
+	private readonly node: Node
+	private readonly getPos: () => number | undefined
+	private readonly reads: ReadViews
+
+	constructor(node: Node, getPos: () => number | undefined, reads: ReadViews) {
+		this.node = node
+		this.getPos = getPos
+		this.reads = reads
+		this.dom.contentEditable = "false"
+		this.dom.setAttribute("role", "doc-noteref")
+		reads.views.add(this)
+		this.refresh(reads.pass())
+	}
+
+	refresh(pass: ReadPass): void {
+		const pos = positionOf(this.getPos)
+		const mark = pos === undefined ? "" : pass.editor.geometry.atomText(pos)
+		const kind = this.node.attrs["kind"] === "endnote" ? pass.labels.endnote : pass.labels.footnote
+		const name = mark === "" ? kind : `${kind} ${mark}`
+
+		if (this.dom.textContent !== mark) this.dom.textContent = mark
+		if (this.dom.getAttribute("aria-label") !== name) this.dom.setAttribute("aria-label", name)
+	}
+
+	ignoreMutation(): boolean {
+		return true
+	}
+
+	destroy(): void {
+		this.reads.views.delete(this)
+	}
+}
+
+// A comment's anchor: zero width on the pages, read as a comment.
+class CommentRefView implements NodeView {
+	readonly dom = element("span")
+	private readonly reads: ReadViews
+
+	constructor(reads: ReadViews) {
+		this.reads = reads
+		this.dom.contentEditable = "false"
+		this.dom.setAttribute("role", "img")
+		reads.views.add(this)
+		this.refresh(reads.pass())
+	}
+
+	refresh(pass: ReadPass): void {
+		if (this.dom.getAttribute("aria-label") !== pass.labels.comment) this.dom.setAttribute("aria-label", pass.labels.comment)
+	}
+
+	ignoreMutation(): boolean {
+		return true
+	}
+
+	destroy(): void {
+		this.reads.views.delete(this)
+	}
+}
+
+// Tracked changes as the elements assistive technology announces as insertions and deletions.
+const REVISION_TAGS: Readonly<Record<string, "ins" | "del">> = {
+	insertion: "ins",
+	move_to: "ins",
+	deletion: "del",
+	move_from: "del"
+}
+
+const MARK_VIEWS = Object.fromEntries(
+	Object.keys(docxSchema.marks).map(name => [name, () => ({ dom: element(REVISION_TAGS[name] ?? "span") })])
+)
+
+export class EditSink implements ReadViews {
 	readonly element: HTMLDivElement
 	readonly view: EditorView
 	private readonly editor: PagedEditor
@@ -203,6 +393,10 @@ export class EditSink {
 	private destroyed = false
 	// Focus as the view's own events tell it (a view taken out of the document hears no blur).
 	private hasFocus = false
+	// The views whose reading follows the layout, styles or words, and what they read (until the next event).
+	readonly views = new Set<ReadView>()
+	private readingLabels: DocxReadingLabels
+	private readPass: ReadPass | undefined
 
 	constructor(editor: PagedEditor, parent: HTMLElement, options: EditSinkOptions) {
 		this.editor = editor
@@ -235,13 +429,20 @@ export class EditSink {
 		this.describedBy = options.describedBy
 		this.readOnlyShown = this.readOnly
 		this.real = editor.state
+		this.readingLabels = options.readingLabels ?? DOCX_READING_LABELS
 		this.view = new EditorView(this.element, {
 			state: this.viewState(editor.state),
 			editable: () => !this.readOnly,
 			dispatchTransaction: tr => this.input.dispatch(tr),
 			// History's undo is below (beforeinput, the keys).
 			plugins: viewPlugins(editor.state),
-			nodeViews: { ...NODE_VIEWS, drawing: drawingView(editor) },
+			nodeViews: {
+				...NODE_VIEWS,
+				paragraph: (node, _view, getPos) => (isGap(node) ? gapParagraph() : new ParagraphView(node, getPos, this)),
+				note_ref: (node, _view, getPos) => new NoteRefView(node, getPos, this),
+				comment_ref: () => new CommentRefView(this),
+				drawing: drawingView(editor)
+			},
 			markViews: MARK_VIEWS,
 			...this.input.clipboardProps(() => {
 				const state = this.editor.state
@@ -308,8 +509,13 @@ export class EditSink {
 		// Commands from a toolbar change the session without the view, and editing can move to another story
 		// (a header): the view follows.
 		this.stopListening = editor.subscribe(event => {
+			this.readPass = undefined
+
 			if (event.type === "pages") {
-				if (event.final) this.warmUp()
+				if (event.final) {
+					this.warmUp()
+					this.refreshReading()
+				}
 
 				return
 			}
@@ -344,6 +550,51 @@ export class EditSink {
 		this.label = label
 		this.describedBy = describedBy
 		this.view.setProps({})
+	}
+
+	// The words references are read with, as the host's change (the language).
+	setReadingLabels(labels: DocxReadingLabels): void {
+		if (sameReadingLabels(labels, this.readingLabels)) return
+
+		this.readingLabels = labels
+		this.readPass = undefined
+		this.refreshReading()
+	}
+
+	// What the reading views read now: made once until the next editor event.
+	pass(): ReadPass {
+		if (this.readPass !== undefined) return this.readPass
+
+		const editor = this.editor
+		const session = editor.session
+		const formats = session.formats
+		const styleNumbered = new Map<string | null, boolean>()
+		const numbered = (node: Node): boolean => {
+			if (node.attrs["numId"] !== null) return true
+
+			const styleId = node.attrs["styleId"] as string | null
+			let known = styleNumbered.get(styleId)
+
+			if (known === undefined) {
+				known = formats.styleParagraph(styleId).props.numbering !== undefined
+				styleNumbered.set(styleId, known)
+			}
+
+			return known
+		}
+
+		this.readPass = { editor, labels: this.readingLabels, level: outlineLevels(session), numbered }
+
+		return this.readPass
+	}
+
+	// Brings the reading views up to date with the layout, styles and words.
+	private refreshReading(): void {
+		if (this.destroyed || this.views.size === 0) return
+
+		const pass = this.pass()
+
+		for (const view of this.views) view.refresh(pass)
 	}
 
 	setReadOnly(readOnly: boolean): void {

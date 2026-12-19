@@ -746,13 +746,15 @@ export class StoryWriting {
 	// comments, proofErr) when their source neighbours are also their neighbours here. `region` is the
 	// container's content in the source and what must follow the last child there (the body's final
 	// section properties); when everything after the last child is as it was, it is copied whole and true
-	// returned.
+	// returned. `wrap`: called before each child and (with null) after the last, to open and close what wraps
+	// the children (a table's row-level content controls); markers before a child are written inside it.
 	*writeChildren(
 		out: Out,
 		container: Node,
 		sourceContainer: number,
 		write: (child: Node, out: Out) => Generator<void, void>,
-		region?: { readonly from: number; readonly to: number; readonly tail: readonly number[] }
+		region?: { readonly from: number; readonly to: number; readonly tail: readonly number[] },
+		wrap?: (out: Out, child: Node | null) => void
 	): Generator<void, boolean> {
 		const siblings = sourceContainer === NO_SOURCE ? NO_SIBLINGS : this.siblingsOf(sourceContainer)
 		let previous = -1
@@ -762,6 +764,8 @@ export class StoryWriting {
 			const before = (child.attrs["before"] as MarkerList | undefined) ?? []
 
 			if (this.due()) yield
+
+			wrap?.(out, child)
 
 			if (this.canCopy(child)) {
 				const own = src(child)
@@ -803,6 +807,8 @@ export class StoryWriting {
 		}
 
 		const end = (container.attrs["end"] as MarkerList | undefined) ?? []
+
+		wrap?.(out, null)
 
 		if (region !== undefined && previous >= 0) {
 			const rest = siblings.slice(indexOf(siblings, previous) + 1)

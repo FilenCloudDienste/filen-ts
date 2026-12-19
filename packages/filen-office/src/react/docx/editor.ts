@@ -25,7 +25,7 @@ export {
 	type DrawingHandle,
 	type PageBox
 } from "./edit/objects"
-export { EditSink, plainText, type EditSinkOptions } from "./edit/sink"
+export { DOCX_READING_LABELS, EditSink, plainText, type DocxReadingLabels, type EditSinkOptions } from "./edit/sink"
 export { plainTextRange, replaceSelectionText, type DocxTextRange, type DocxTextTarget } from "./edit/replace"
 export { paintMath } from "./paint/math"
 export { DOCX_MARK_LABELS, paintMarks, type DocxMarkLabels, type PageMarksContext } from "./paint/marks"

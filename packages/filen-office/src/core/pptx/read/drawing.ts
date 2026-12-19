@@ -29,7 +29,10 @@ import {
 	type TextBody,
 	type Xfrm
 } from "../../presentation/model"
+import { equationText } from "../../presentation/math"
 import { tooLarge } from "../../presentation/refusal"
+import { ommlTree, treeXml, type XElement } from "../../math/ommlTrack"
+import { NodeKind } from "../../xml/index"
 import { G, type PartReader } from "./xml"
 
 // DrawingML (ECMA-376 Part 1 §20.1, §21.1) into the presentation model's own types: colours stay theme-relative,
@@ -883,6 +886,56 @@ function textOf(r: PartReader, run: number): string {
 	return r.text(r.child(run, G.A, "t"))
 }
 
+// An a14:m (an equation in a paragraph): its m:oMathPara or m:oMath as the model holds it, its characters, and the
+// a:rPr of its first math run that has one. Undefined when it holds no equation.
+function readMath(context: ReadContext, node: number): Run | undefined {
+	const r = context.reader
+	const document = r.document
+	let root = -1
+
+	for (let child = r.first(node); child >= 0 && root < 0; child = r.next(child))
+		if (r.is(child, G.M, "oMathPara") || r.is(child, G.M, "oMath")) root = child
+
+	if (root < 0) return undefined
+
+	let tree: XElement
+
+	// Nesting past what the conversion's recursion takes (a hostile part) reads as content kept as its source.
+	try {
+		tree = ommlTree(document, root, r.namespaces)
+	} catch (error) {
+		if (error instanceof RangeError) return undefined
+
+		throw error
+	}
+
+	const omml = treeXml(tree)
+	const text = equationText(omml, tree)
+	let rPr = -1
+
+	for (let at = root + 1; at < document.count && document.start(at) < document.end(root) && rPr < 0; at++) {
+		if (document.kinds[at] === NodeKind.Element && r.is(at, G.M, "r")) {
+			for (let child = r.first(at); child >= 0 && rPr < 0; child = r.next(child)) if (r.is(child, G.A, "rPr")) rPr = child
+		}
+	}
+
+	context.tally.characters += text.length
+
+	return { kind: "math", omml, text, rPr: rPr < 0 ? {} : readRunProps(context, rPr) }
+}
+
+// The equation an mc:AlternateContent inside a paragraph holds in the branch read (an a14 Choice), if any.
+function alternateMath(context: ReadContext, node: number): Run | undefined {
+	const r = context.reader
+	const branch = r.alternate(node)
+
+	if (branch < 0 || !r.is(branch, G.MC, "Choice")) return undefined
+
+	const math = r.child(branch, G.A14, "m")
+
+	return math < 0 ? undefined : readMath(context, math)
+}
+
 // The text a mc:AlternateContent inside a paragraph shows (math with a picture Fallback): its Fallback runs'.
 function alternateText(r: PartReader, node: number): string {
 	const fallback = r.child(node, G.MC, "Fallback")
@@ -911,7 +964,10 @@ export function readTextBody(context: ReadContext, node: number): TextBody {
 			const group = r.group(child)
 
 			if (group === G.MC && r.local(child) === "AlternateContent") {
-				out.push({ kind: "opaque", src: sourceRef(context, child), text: alternateText(r, child) })
+				out.push(alternateMath(context, child) ?? { kind: "opaque", src: sourceRef(context, child), text: alternateText(r, child) })
+				runs++
+			} else if (group === G.A14 && r.local(child) === "m") {
+				out.push(readMath(context, child) ?? { kind: "opaque", src: sourceRef(context, child), text: "" })
 				runs++
 			} else if (group === G.A) {
 				switch (r.local(child)) {

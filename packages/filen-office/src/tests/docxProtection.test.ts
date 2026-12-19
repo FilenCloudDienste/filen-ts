@@ -277,6 +277,25 @@ describe("document protection: commands", () => {
 		expect(tracked.context.review.tracking).toBe(true)
 	})
 
+	it("refuses the page colour and the watermark under tracked-changes protection, which no revision records", async () => {
+		const { editor } = await pagedEditor(buildDocx({ body: p("Some text"), settings: protection("trackedChanges") }))
+		const watermark = { type: "page.watermark", watermark: { kind: "text", text: "DRAFT" } } as const
+
+		expect(commandAllowed(editor.body.session, "page.color")).toBe(false)
+		expect(editor.snapshot().enabled["page.color"]).toBe(false)
+		expect(await editor.execute({ type: "page.color", color: "FFF2CC" })).toBe(false)
+		expect(commandAllowed(editor.body.session, "page.watermark")).toBe(false)
+		expect(editor.snapshot().enabled["page.watermark"]).toBe(false)
+		expect(await editor.execute(watermark)).toBe(false)
+		editor.dispose()
+
+		const open = await pagedEditor(buildDocx({ body: p("Some text") }))
+
+		expect(await open.editor.execute({ type: "page.color", color: "FFF2CC" })).toBe(true)
+		expect(await open.editor.execute(watermark)).toBe(true)
+		open.editor.dispose()
+	})
+
 	it("routes document commands through the mode: comments in comments mode, none in forms mode", async () => {
 		for (const [edit, allowed] of [
 			["comments", true],
@@ -479,6 +498,9 @@ describe("document protection: what reaches beyond the selection", () => {
 
 		select(session, 2)
 		expect(commandAllowed(session, "table.align")).toBe(false)
+		expect(commandAllowed(session, "table.borders")).toBe(false)
+		expect(commandAllowed(session, "table.cell.border")).toBe(false)
+		expect(session.snapshot().enabled["table.cell.border"]).toBe(false)
 		expect(commandAllowed(session, "drawing.resize")).toBe(false)
 		expect(commandAllowed(session, "table.row.insertBelow")).toBe(true)
 		expect(session.execute({ type: "style.set", style: "heading1" })).toBe(false)

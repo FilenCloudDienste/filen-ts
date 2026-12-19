@@ -1,4 +1,5 @@
-import type { PdfBlobLike, PdfDecodedImage } from "../../../core/pdfwrite/index"
+import type { ItemRange } from "../../../core/drawingml/canvasEffects"
+import { ARCHIVAL_PDFA, type PdfBlobLike, type PdfDecodedImage } from "../../../core/pdfwrite/index"
 import { refused, type SlideRef } from "../../../core/presentation/model"
 import { handoutPage, pageCount, type HandoutsPerPage, type SlideExport } from "../../../core/presentation/pages"
 import type { DocxPdfExportReport } from "../../docx/pdfClient"
@@ -11,7 +12,8 @@ import type { JobDefinition, JobSession } from "./registry"
 
 // PDF of slides (one per page), notes pages (one per slide) or handouts (1, 2, 3, 4, 6 or 9 slides per page), read
 // slide by slide from the session (unsaved edits included): at most one handout page of renders is held at a time.
-// A protected deck's PDF is encrypted under its password by the key the session makes (the password stays there).
+// A protected deck's PDF is encrypted under its password by the key the session makes (the password stays there), or
+// under the protection chosen for the export.
 
 const FALLBACK_LANG = "en"
 
@@ -59,14 +61,21 @@ async function effectsPixels(
 	session: JobSession,
 	layer: SlideLayer,
 	size: { readonly width: number; readonly height: number },
-	pixelsPerPx: number
+	pixelsPerPx: number,
+	items: ItemRange | undefined
 ): Promise<PresentationPdfEffects | undefined> {
 	const image = session.image
-	const raster = await rasterizeLayerEffects(layer, size, pixelsPerPx, {
-		canvas,
-		pictures,
-		read: async part => (image === undefined ? null : ((await image(part))?.bytes ?? null))
-	})
+	const raster = await rasterizeLayerEffects(
+		layer,
+		size,
+		pixelsPerPx,
+		{
+			canvas,
+			pictures,
+			read: async part => (image === undefined ? null : ((await image(part))?.bytes ?? null))
+		},
+		items
+	)
 
 	return raster === undefined ? undefined : { box: raster.box, image: { width: raster.width, height: raster.height, rgba: raster.rgba } }
 }
@@ -108,9 +117,14 @@ export const pdfJob: JobDefinition<"pdf"> = {
 
 		if (request.layout === "notes" && session.notesPage === undefined) return refused("notImplemented", "notes pages")
 
-		const securityKey = request.protect ? await session.pdfSecurity?.() : undefined
+		const securityKey =
+			request.protection !== undefined
+				? await session.pdfSecurity?.(request.protection)
+				: request.protect
+					? await session.pdfSecurity?.()
+					: undefined
 
-		if (request.protect && securityKey === undefined)
+		if ((request.protect || request.protection !== undefined) && securityKey === undefined)
 			return refused("passwordUnsupported", "the deck has no password to protect the PDF with")
 
 		const faces = (await session.faces?.()) ?? []
@@ -129,6 +143,7 @@ export const pdfJob: JobDefinition<"pdf"> = {
 				signal: context.signal,
 				deterministic: request.deterministic === true,
 				...(securityKey === undefined ? {} : { securityKey }),
+				...(request.pdfa === true ? { pdfa: ARCHIVAL_PDFA } : {}),
 				...(realm.slicing === undefined ? {} : { slicing: realm.slicing }),
 				...(realm.deflate === undefined ? {} : { deflate: realm.deflate }),
 				...(realm.decoder === undefined ? {} : { decoder: realm.decoder })
@@ -140,8 +155,12 @@ export const pdfJob: JobDefinition<"pdf"> = {
 				...(canvas === undefined || pictures === undefined
 					? {}
 					: {
-							effects: (layer: SlideLayer, size: { readonly width: number; readonly height: number }, pixelsPerPx: number) =>
-								effectsPixels(canvas, pictures, session, layer, size, pixelsPerPx)
+							effects: (
+								layer: SlideLayer,
+								size: { readonly width: number; readonly height: number },
+								pixelsPerPx: number,
+								items?: ItemRange
+							) => effectsPixels(canvas, pictures, session, layer, size, pixelsPerPx, items)
 						})
 			}
 		)

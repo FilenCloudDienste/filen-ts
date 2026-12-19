@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest"
 import { servePresentation } from "../dom/presentation/engine"
 import type { OpenInfo, PresentationEvent } from "../dom/presentation/protocol"
 import { loopback, LoopbackSession } from "./fixtures/presentation/loopback"
-import { buildPpt, FIXTURE_PNG, type FixtureOptions } from "./pptFixtures"
+import { cfbBytes } from "../core/cfb/index"
+import { buildPpt, concat, container, cString, FIXTURE_PNG, record, u32, type FixtureOptions } from "./pptFixtures"
 
 // A PowerPoint 97–2003 deck through the presentation worker's protocol (servePresentation over the loopback): the
 // ppt opener converts it to the in-memory pptx in the worker and the other capabilities read that deck as a pptx.
@@ -91,8 +92,41 @@ describe("ppt through the presentation worker", () => {
 		stop()
 	})
 
+	it("lists an embedded object's file from the converted package and hands out its bytes", async () => {
+		const workbook = await cfbBytes([{ path: ["Workbook"], bytes: new Uint8Array(64).fill(7) }])
+		const deck = await buildPpt({
+			png: FIXTURE_PNG,
+			slides: [{ shapes: [{ picture: true, oleShape: true, anchor: [1000, 100, 2000, 800], clientData: [record(0x0bc1, u32(2))] }] }],
+			documentRecords: [
+				container(0x0409, [
+					container(0x0fcc, [
+						record(0x0fcd, concat(u32(0), u32(0))),
+						record(0x0fc3, concat(u32(1), u32(0), u32(2), u32(3), u32(100), u32(0))),
+						cString(2, "Excel.Sheet.8")
+					])
+				])
+			],
+			// An uncompressed ExOleObjStg: the storage as it is.
+			objects: new Map([[100, record(0x1011, workbook)]])
+		})
+		const { event, session, stop } = await open(deck.bytes, "Deck.ppt")
+
+		info(event)
+		expect(await session.call("embeddedObjects").answer).toEqual([
+			{ part: "ppt/embeddings/oleObject1.bin", name: "oleObject1.xls", executable: false }
+		])
+
+		const found = await session.call("embeddedFile", "ppt/embeddings/oleObject1.bin").answer
+
+		expect(found?.name).toBe("oleObject1.xls")
+		expect(found?.bytes).toEqual(workbook)
+		// A buffer of its own (the answer transfers it), not a view of the deck's stream.
+		expect(found?.bytes.byteLength).toBe(found?.bytes.buffer.byteLength)
+		expect(await session.call("embeddedFile", "ppt/embeddings/missing.bin").answer).toBeNull()
+		stop()
+	})
+
 	it("refuses a compound file that is not a presentation, typed", async () => {
-		const { cfbBytes } = await import("../core/cfb/index")
 		const { event, stop } = await open(await cfbBytes([{ path: ["WordDocument"], bytes: new Uint8Array(16) }]), "Not.ppt")
 
 		expect(event).toMatchObject({ type: "error", reason: "unsupported" })

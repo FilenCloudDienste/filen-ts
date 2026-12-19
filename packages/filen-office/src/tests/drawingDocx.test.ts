@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest"
 import { DocxDrawings } from "../core/docx/drawing"
 import { Item } from "../core/docx/index"
 import { ItemInt, ItemKind, rgba, rgbaHex } from "../core/drawingml/displayList"
-import { modelOf } from "./docxSynthetic"
+import { buildDocx, modelOf } from "./docxSynthetic"
+import { editedLayout } from "./pagedFixtures"
 
 const THEME = `<?xml version="1.0" encoding="UTF-8"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="T"><a:themeElements>
 	<a:clrScheme name="c"><a:dk1><a:srgbClr val="111111"/></a:dk1><a:lt1><a:srgbClr val="FEFEFE"/></a:lt1><a:dk2><a:srgbClr val="222222"/></a:dk2><a:lt2><a:srgbClr val="EEEEEE"/></a:lt2>
@@ -416,5 +417,119 @@ describe("docx drawing bridge", () => {
 		if (info === undefined) throw new Error("the drawing is read")
 
 		expect(await failing.drawing(info)).toEqual({ kind: "placeholder", reason: "failed" })
+	})
+})
+
+const CHARTEX_NS = "http://schemas.microsoft.com/office/drawing/2014/chartex"
+const CHARTEX_CX1 = "http://schemas.microsoft.com/office/drawing/2015/9/8/chartex"
+const CHARTEX_TYPE = "http://schemas.microsoft.com/office/2014/relationships/chartEx"
+
+function chartexPart(layout: string): string {
+	const values = [10, -4, 6]
+	const points = (items: readonly (string | number)[]): string =>
+		items.map((value, index) => `<cx:pt idx="${index}">${value}</cx:pt>`).join("")
+
+	return `<?xml version="1.0" encoding="UTF-8"?><cx:chartSpace xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:cx="${CHARTEX_NS}"><cx:chartData><cx:data id="0"><cx:strDim type="cat"><cx:f>S!A1</cx:f><cx:lvl ptCount="3">${points(["Start", "Loss", "Gain"])}</cx:lvl></cx:strDim><cx:numDim type="val"><cx:f>S!B1</cx:f><cx:lvl ptCount="3" formatCode="General">${points(values)}</cx:lvl></cx:numDim></cx:data></cx:chartData><cx:chart><cx:plotArea><cx:plotAreaRegion><cx:series layoutId="${layout}"><cx:tx><cx:txData><cx:f>S!B1</cx:f><cx:v>Flow</cx:v></cx:txData></cx:tx><cx:dataId val="0"/></cx:series></cx:plotAreaRegion><cx:axis id="0"><cx:catScaling gapWidth="0.5"/><cx:tickLabels/></cx:axis><cx:axis id="1"><cx:valScaling/><cx:tickLabels/></cx:axis></cx:plotArea></cx:chart></cx:chartSpace>`
+}
+
+// An Office 2016 chart as Word writes it: the cx:chart in an mc:Choice requiring a chartex namespace, a "chart not
+// available" text box in the mc:Fallback.
+function chartexRun(): string {
+	const choice = `<mc:Choice Requires="cx1"><w:drawing><wp:inline><wp:extent cx="3048000" cy="1905000"/><wp:docPr id="1" name="Chart 1"/><a:graphic><a:graphicData uri="${CHARTEX_NS}"><cx:chart xmlns:cx="${CHARTEX_NS}" r:id="rId20"/></a:graphicData></a:graphic></wp:inline></w:drawing></mc:Choice>`
+	const fallback = `<mc:Fallback>${inline(
+		SHAPE,
+		'<wps:wsp><wps:cNvSpPr/><wps:spPr><a:prstGeom prst="rect"/></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:t>This chart isn\'t available in your version of Word.</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp>',
+		3048000,
+		1905000
+	).slice("<w:r>".length, -"</w:r>".length)}</mc:Fallback>`
+
+	return `<w:r><mc:AlternateContent xmlns:cx1="${CHARTEX_CX1}">${choice}${fallback}</mc:AlternateContent></w:r>`
+}
+
+describe("docx Office 2016 charts", () => {
+	const open = (layout: string | undefined) =>
+		modelOf({
+			body: `<w:p>${chartexRun()}</w:p>`,
+			relationships: [{ id: "rId20", type: CHARTEX_TYPE, target: "charts/chartEx1.xml" }],
+			parts:
+				layout === undefined
+					? []
+					: [
+							{
+								name: "word/charts/chartEx1.xml",
+								contentType: "application/vnd.ms-office.chartex+xml",
+								data: chartexPart(layout)
+							}
+						]
+		})
+
+	it("reads the chartex choice and draws the chart where its part draws", async () => {
+		const model = await open("waterfall")
+		const info = model.drawings[0]
+
+		expect(model.drawings).toHaveLength(1)
+		expect(info?.graphic).toBe("chartEx")
+		expect(model.stories.some(story => story.kind === "textbox")).toBe(false)
+
+		if (info === undefined) throw new Error("the chart is read")
+
+		const result = await (await DocxDrawings.open(model)).drawing(info)
+
+		if (result.kind !== "drawing") throw new Error("the chart converts")
+
+		expect(result.list.itemCount).toBeGreaterThan(0)
+		expect(JSON.stringify(result.list.texts)).toContain("Loss")
+	})
+
+	it("keeps drawing the chart after an edit lays its paragraph out again", async () => {
+		const edited = await editedLayout(
+			buildDocx({
+				body: `<w:p><w:r><w:t xml:space="preserve">Before </w:t></w:r>${chartexRun()}</w:p>`,
+				relationships: [{ id: "rId20", type: CHARTEX_TYPE, target: "charts/chartEx1.xml" }],
+				parts: [
+					{
+						name: "word/charts/chartEx1.xml",
+						contentType: "application/vnd.ms-office.chartex+xml",
+						data: chartexPart("waterfall")
+					}
+				]
+			})
+		)
+		let at = -1
+
+		edited.session.state.doc.descendants((node, pos) => {
+			if (at < 0 && node.isText) at = pos
+
+			return at < 0
+		})
+
+		await edited.edit(edited.session.state.tr.insertText("typed ", at))
+
+		const extension = edited.edits.extension
+
+		expect([...edited.edits.overlayRecords()].length).toBeGreaterThan(0)
+		// The document's drawing and the overlay's, both read from the chartex choice.
+		expect(extension.drawings.length).toBeGreaterThan(1)
+		expect(extension.drawings.every(drawing => drawing?.graphic === "chartEx")).toBe(true)
+		expect(extension.stories.some(story => story?.kind === "textbox")).toBe(false)
+
+		const info = extension.drawings.at(-1)
+
+		if (info === undefined) throw new Error("the chart is read again")
+
+		const result = await (await DocxDrawings.open(edited.edits.model)).drawing(info)
+
+		if (result.kind !== "drawing") throw new Error("the chart converts")
+
+		expect(JSON.stringify(result.list.texts)).toContain("Loss")
+	})
+
+	it("keeps Word's fallback where the chart part does not draw or is missing", async () => {
+		for (const layout of ["regionMap", undefined]) {
+			const model = await open(layout)
+
+			expect(model.drawings.map(drawing => drawing.graphic)).toEqual(["shape"])
+			expect(model.stories.some(story => story.kind === "textbox")).toBe(true)
+		}
 	})
 })

@@ -125,6 +125,7 @@ const TABLE: readonly (readonly [Press | null, Press | null, SheetShortcut])[] =
 	[{ key: "L", ctrl: true, shift: true }, { key: "f", meta: true, shift: true }, "filter"],
 	[{ key: "l", ctrl: true, alt: true }, { key: "l", meta: true, alt: true }, "reapplyFilter"],
 	[{ key: "l", ctrl: true }, { key: "t", ctrl: true }, "formatAsTable"],
+	[{ key: "e", ctrl: true }, { key: "e", meta: true }, "flashFill"],
 	[{ key: "ArrowDown", alt: true }, { key: "ArrowDown", alt: true }, "openDropdown"],
 	[{ key: "=", code: "Equal", alt: true }, { key: "T", meta: true, shift: true }, "autoSum"],
 	// Option+= types "≠"; browsers keep Command+Shift+T for reopening a tab.
@@ -137,7 +138,10 @@ const TABLE: readonly (readonly [Press | null, Press | null, SheetShortcut])[] =
 	[{ key: "5", ctrl: true, alt: true }, { key: "∞", code: "Digit5", ctrl: true, alt: true }, "selectObject"],
 	[{ key: "F6" }, { key: "F6" }, "nextPane"],
 	[{ key: "F6", shift: true }, { key: "F6", shift: true }, "previousPane"],
-	[{ key: "F10", shift: true }, { key: "F10", shift: true }, "contextMenu"]
+	[{ key: "F10", shift: true }, { key: "F10", shift: true }, "contextMenu"],
+	[{ key: "F9" }, { key: "F9" }, "calculateNow"],
+	[{ key: "F9", shift: true }, { key: "F9", shift: true }, "calculateSheet"],
+	[{ key: "F2", ctrl: true }, { key: "F2", meta: true }, "insertFunction"]
 ]
 
 describe("the sheet shortcut table", () => {

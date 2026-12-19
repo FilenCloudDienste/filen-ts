@@ -11,6 +11,7 @@ import {
 	LineInt,
 	type TextLayout
 } from "./displayList"
+import { kashidaCount, kashidaTatweelsBefore } from "./kashida"
 import { clusterStart, nextCluster } from "./layout"
 import { Caps, type StyleTable } from "./styles"
 
@@ -239,7 +240,14 @@ export class HitTester {
 
 		const letterSpacing = styles.letterSpacing[style] ?? 0
 		const own = letterSpacing < 0 ? Math.max(0, raw + letterSpacing * clusters) : raw + letterSpacing * clusters
-		const advance = own * (styles.scaleX[style] ?? 1) + word * spaces + letter * clusters
+		const aux = layout.fragmentInts[f * FRAGMENT_INTS + 4] ?? 0
+		// The tatweels drawn before `offset` (at positions of the whole fragment's words).
+		const kashida =
+			aux > 0
+				? kashidaTatweelsBefore(aux, kashidaCount(text, start, layout.fragmentInts[f * FRAGMENT_INTS + 1] ?? end, end)) *
+					styles.tatweelWidth(style)
+				: 0
+		const advance = own * (styles.scaleX[style] ?? 1) + word * spaces + letter * clusters + kashida
 
 		if (beyond) return advance
 

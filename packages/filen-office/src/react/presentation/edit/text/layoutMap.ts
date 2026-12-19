@@ -74,10 +74,10 @@ function docLength(run: Run): number {
 	return run.kind === "r" ? run.text.length : 1
 }
 
-// A run's laid-out length without the worker's run ends: text by its length, a break one, a field or kept content
-// by the text the model holds.
+// A run's laid-out length without the worker's run ends: text by its length, a break or an equation (an inline box)
+// one, a field or kept content by the text the model holds.
 function storedLength(run: Run): number {
-	return run.kind === "br" ? 1 : run.text.length
+	return run.kind === "br" || run.kind === "math" ? 1 : run.text.length
 }
 
 // The measuring tables the HitTester reads, rebuilt from the transferred rows on `cache` (the fonts of this thread's

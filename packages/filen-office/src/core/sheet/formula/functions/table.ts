@@ -7,12 +7,23 @@ import {
 	type ImplementedFunctions,
 	type SimpleCellAddress
 } from "hyperformula"
-import { SPILL_FUNCTION, TABLE_FUNCTION } from "../../functions/engineNames"
+import { GOAL_SEEK_FUNCTION, MULTIPLE_OPERATIONS_FUNCTION, SPILL_FUNCTION, TABLE_FUNCTION } from "../../functions/engineNames"
 import { cellKey, cellKeyCol, cellKeyRow, MAX_COLUMNS, MAX_ROWS } from "../../model/model"
 import { valueSet } from "../exactSearch"
+import { GOAL_SEEK_STEPS, seekGoal } from "../goalSeek"
 import { isProvided, materialize } from "../providedCells"
 import { indirectReaders, readsInto, recordRead, type IndirectRead, type IndirectReader } from "./indirect"
-import { SheetFunctionPlugin, unmodeledError, unwrap, type PluginAst, type PluginCall, type PluginScalar, type PluginState } from "./plugin"
+import {
+	rawNumber,
+	SheetFunctionPlugin,
+	unmodeledError,
+	unwrap,
+	valueError,
+	type PluginAst,
+	type PluginCall,
+	type PluginScalar,
+	type PluginState
+} from "./plugin"
 import { spillSizeAt, unspilled } from "./spill"
 
 // Data tables (support.microsoft.com "Calculate multiple results by using a data table"; ECMA-376 Part 1 §18.3.1.40,
@@ -35,6 +46,12 @@ const MAX_EVALUATIONS = 4_000_000
 
 // Reads of a block of at most this many cells are indexed cell by cell; larger ones are tried one by one.
 const INDEXED_READ = 64
+
+// Searches run again at most with what a case read unlinked (functions/indirect.ts) linked in.
+const MAX_RELINKS = 16
+
+// The address of no cell: a goal seek is calculated in none, so no cell's reads are its own.
+const NOWHERE: SimpleCellAddress = { sheet: -1, row: -1, col: -1 }
 
 type Vertex = object
 
@@ -233,14 +250,145 @@ export class TableFunctions extends SheetFunctionPlugin {
 			repeatLastArgs: 1,
 			vectorizationForbidden: true,
 			isDependentOnSheetStructureChange: true
+		},
+		[MULTIPLE_OPERATIONS_FUNCTION]: {
+			method: "multipleOperations",
+			parameters: [{ argumentType: FunctionArgumentType.ANY }],
+			repeatLastArgs: 1,
+			vectorizationForbidden: true,
+			isDependentOnSheetStructureChange: true
+		},
+		[GOAL_SEEK_FUNCTION]: {
+			method: "goalSeek",
+			parameters: [{ argumentType: FunctionArgumentType.ANY }],
+			repeatLastArgs: 1,
+			vectorizationForbidden: true
 		}
 	}
 
-	table(ast: PluginCall, state: PluginState): unknown {
-		const [modeArg, formulasArg, inputArg, valuesArg, input2Arg, values2Arg] = ast.args
+	// FILEN.GOALSEEK(formula, target, input) (engineNames.ts), calculated in no cell: the formula cell's result with the
+	// input cell taking the values the search (goalSeek.ts) tries, each case calculated as a data table's is and
+	// everything set back after.
+	goalSeek(ast: PluginCall, state: PluginState): unknown {
+		const [formulaArg, targetArg, inputArg, ...rest] = ast.args
 		const at = state.formulaAddress
-		const modeNode = modeArg === undefined ? undefined : (unwrap(modeArg) as PluginAst & { value?: unknown })
-		const mode = modeNode?.value
+		const formulas = cellsOf(formulaArg, at)
+		const input = cellsOf(inputArg, at)
+
+		if (rest.length > 0 || targetArg === undefined || formulas?.length !== 1 || input?.length !== 1) return new CellError(ErrorType.REF)
+
+		const target = rawNumber(this.evaluateAst(targetArg, state) as PluginScalar)
+
+		if (target === undefined) return valueError()
+
+		const graph = this.dependencyGraph
+		const formula = formulas[0] as SimpleCellAddress
+		const inputs = [input[0] as SimpleCellAddress]
+		const startValue = graph.getScalarValue(inputs[0] as SimpleCellAddress)
+		const start = startValue === EmptyValue ? 0 : rawNumber(startValue)
+
+		if (start === undefined) return valueError()
+
+		materialize(graph, inputs)
+
+		const vertex = graph.addressMapping.getCell(inputs[0] as SimpleCellAddress)
+		const given: (Input | undefined)[] = [
+			vertex === undefined
+				? undefined
+				: {
+						address: inputs[0] as SimpleCellAddress,
+						vertex,
+						held: isValue(vertex) ? vertex.parsedValue : isFormula(vertex) ? vertex.valueOrUndef() : undefined
+					}
+		]
+		const extra: IndirectReader[] = []
+
+		for (let pass = 0; pass < MAX_RELINKS; pass++) {
+			const cone = this.cone(NOWHERE, undefined, inputs, formulas, extra)
+
+			if (cone === null) return unmodeledError()
+
+			const steps = Math.min(GOAL_SEEK_STEPS, Math.floor(MAX_EVALUATIONS / Math.max(1, cone.formulas)))
+			const found: CaseReads = new Map()
+			const into = (reader: SimpleCellAddress, read: IndirectRead): void => {
+				const key = addressKey(reader)
+				let entry = found.get(key)
+
+				if (entry === undefined) {
+					entry = { address: reader, reads: new Map() }
+					found.set(key, entry)
+				}
+
+				entry.reads.set(readKey(read), read)
+			}
+			const saved = cone.order.map(node => (isFormula(node) ? node.valueOrUndef() : undefined))
+			let solved: ReturnType<typeof seekGoal>
+
+			try {
+				solved = readsInto(into, () =>
+					unspilled(() =>
+						seekGoal(
+							value => {
+								this.give(given, 0, value)
+								this.calculate(cone.order)
+
+								const result = graph.getScalarValue(formula)
+
+								return result instanceof CellError ? null : (rawNumber(result === EmptyValue ? 0 : result) ?? null)
+							},
+							start,
+							target,
+							steps
+						)
+					)
+				)
+			} finally {
+				this.restore(cone.order, saved, given)
+			}
+
+			let relinked = false
+
+			for (const { address, reads } of found.values()) {
+				const missed = [...reads.values()].filter(read => cone.unlinked(address, read))
+
+				if (missed.length === 0) continue
+
+				extra.push({ address, reads: missed })
+				relinked = true
+			}
+
+			if (relinked) continue
+			if (solved === null) return new CellError(ErrorType.NA)
+
+			return SimpleRangeValue.onlyValues([[solved.found ? 1 : 0, solved.input, solved.result]])
+		}
+
+		return unmodeledError()
+	}
+
+	table(ast: PluginCall, state: PluginState): unknown {
+		const [modeArg, ...args] = ast.args
+		const mode = modeArg === undefined ? undefined : (unwrap(modeArg) as PluginAst & { value?: unknown }).value
+
+		return mode === 0 || mode === 1 || mode === 2 ? this.tabulate(mode, args, state) : new CellError(ErrorType.REF)
+	}
+
+	// FILEN.MULTIPLEOPERATIONS(formula, input, value, [input2, value2]) (engineNames.ts): a data table of one case, every
+	// argument a single cell.
+	multipleOperations(ast: PluginCall, state: PluginState): unknown {
+		const args = ast.args
+		const at = state.formulaAddress
+
+		if ((args.length !== 3 && args.length !== 5) || args.some(arg => cellsOf(arg, at)?.length !== 1))
+			return new CellError(ErrorType.REF)
+
+		return this.tabulate(args.length === 5 ? 2 : 0, args, state)
+	}
+
+	// A data table's cells (mode as FILEN.TABLE's) from its arguments after the mode.
+	private tabulate(mode: 0 | 1 | 2, args: readonly PluginAst[], state: PluginState): unknown {
+		const [formulasArg, inputArg, valuesArg, input2Arg, values2Arg] = args
+		const at = state.formulaAddress
 		const twoD = mode === 2
 		const formulas = cellsOf(formulasArg, at)
 		const input = cellsOf(inputArg, at)
@@ -249,8 +397,7 @@ export class TableFunctions extends SheetFunctionPlugin {
 		const values2 = twoD ? cellsOf(values2Arg, at) : null
 
 		if (
-			(mode !== 0 && mode !== 1 && !twoD) ||
-			ast.args.length !== (twoD ? 6 : 4) ||
+			args.length !== (twoD ? 5 : 3) ||
 			formulas === null ||
 			input?.length !== 1 ||
 			values === null ||

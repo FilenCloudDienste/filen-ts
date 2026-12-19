@@ -5,7 +5,7 @@ import { fitScale, paginate, type PrintAxis, type PrintSheet } from "../core/she
 import { paperPoints, universalMeasure } from "../core/sheet/print/paper"
 import { DEFAULT_PAGE_SETUP, readPageSetup, type SheetPageSetup, type SheetPrintNames } from "../core/sheet/print/setup"
 import { xlsxPrintFeature } from "../core/sheet/print/xlsx"
-import type { SheetSessionApi } from "../core/sheet/protocol"
+import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetSessionApi } from "../core/sheet/protocol"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { transferables } from "../dom/sheet/messages"
 import { ZipArchive } from "../core/opc/zipReader"
@@ -473,6 +473,115 @@ describe("print settings in a session", () => {
 
 		expect((await session.query("print.settings", { sheet: 0 }))?.setup.orientation).toBe("portrait")
 		expect(parts(await savedBytes(session))["xl/worksheets/sheet1.xml"]).toBe(parts(bytes)["xl/worksheets/sheet1.xml"])
+	})
+
+	it("sets the print area and the print titles as the sheet's names, clears them, and undoes each as one step", async () => {
+		const { session, bytes } = await open({
+			sheets: [
+				{ name: "My Data", body: '<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>' },
+				{ name: "Other", body: "<sheetData/>" }
+			]
+		})
+
+		changeOf(
+			await session.command({
+				type: "print.setup",
+				sheet: 0,
+				patch: {
+					printArea: [
+						{ startRow: 0, startCol: 0, endRow: 9, endCol: 2 },
+						{ startRow: 0, startCol: 4, endRow: SHEET_MAX_ROWS - 1, endCol: 4 }
+					],
+					titleRows: { first: 0, last: 1 },
+					titleCols: { first: 0, last: 0 },
+					orientation: "landscape"
+				}
+			})
+		)
+
+		expect((await session.query("print.settings", { sheet: 0 }))?.setup).toMatchObject({
+			orientation: "landscape",
+			printArea: [
+				{ startRow: 0, startCol: 0, endRow: 9, endCol: 2 },
+				{ startRow: 0, startCol: 4, endRow: SHEET_MAX_ROWS - 1, endCol: 4 }
+			],
+			titleRows: { first: 0, last: 1 },
+			titleCols: { first: 0, last: 0 }
+		})
+
+		const workbookXml = parts(await savedBytes(session))["xl/workbook.xml"] ?? ""
+
+		expect(workbookXml).toContain(
+			"<definedName name=\"_xlnm.Print_Area\" localSheetId=\"0\">'My Data'!$A$1:$C$10,'My Data'!$E:$E</definedName>"
+		)
+		expect(workbookXml).toContain(
+			"<definedName name=\"_xlnm.Print_Titles\" localSheetId=\"0\">'My Data'!$A:$A,'My Data'!$1:$2</definedName>"
+		)
+		expect((await session.query("print.settings", { sheet: 1 }))?.setup).toMatchObject({ printArea: null, titleRows: null })
+		// The page setup alone, without the used range worked out.
+		expect(await session.query("print.pageSetup", { sheet: 0 })).toEqual((await session.query("print.settings", { sheet: 0 }))?.setup)
+
+		// One step: the names and the page setup go back together.
+		await session.undo()
+
+		expect(parts(await savedBytes(session))["xl/workbook.xml"]).toBe(parts(bytes)["xl/workbook.xml"])
+		expect((await session.query("print.settings", { sheet: 0 }))?.setup).toMatchObject({ orientation: "portrait", printArea: null })
+
+		await session.redo()
+
+		changeOf(await session.command({ type: "print.setup", sheet: 0, patch: { printArea: null, titleCols: null } }))
+
+		const cleared = await session.query("print.settings", { sheet: 0 })
+
+		expect(cleared?.setup).toMatchObject({ printArea: null, titleRows: { first: 0, last: 1 }, titleCols: null })
+		expect(parts(await savedBytes(session))["xl/workbook.xml"]).not.toContain("Print_Area")
+	})
+
+	it("writes the header, footer and manual breaks in schema order, removes them, and refuses them out of range", async () => {
+		const { session, bytes } = await open({ sheets: [{ name: "S", body: '<sheetData/><pageSetup orientation="portrait"/>' }] })
+		const headerFooter = {
+			...DEFAULT_PAGE_SETUP.headerFooter,
+			differentFirst: true,
+			odd: { header: "&LQ1 & Q2&R&P of &N", footer: "&C<Draft>" },
+			first: { header: "&CCover", footer: "" }
+		}
+
+		changeOf(await session.command({ type: "print.setup", sheet: 0, patch: { headerFooter, rowBreaks: [10, 20], colBreaks: [5] } }))
+
+		const sheetXml = parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
+
+		expect(sheetXml).toContain(
+			'<pageSetup orientation="portrait"/><headerFooter differentFirst="1"><oddHeader>&amp;LQ1 &amp; Q2&amp;R&amp;P of &amp;N</oddHeader><oddFooter>&amp;C&lt;Draft&gt;</oddFooter><firstHeader>&amp;CCover</firstHeader></headerFooter>' +
+				'<rowBreaks count="2" manualBreakCount="2"><brk id="10" max="16383" man="1"/><brk id="20" max="16383" man="1"/></rowBreaks>' +
+				'<colBreaks count="1" manualBreakCount="1"><brk id="5" max="1048575" man="1"/></colBreaks>'
+		)
+		expect((await session.query("print.settings", { sheet: 0 }))?.setup).toMatchObject({
+			headerFooter,
+			rowBreaks: [10, 20],
+			colBreaks: [5]
+		})
+
+		changeOf(
+			await session.command({
+				type: "print.setup",
+				sheet: 0,
+				patch: { headerFooter: DEFAULT_PAGE_SETUP.headerFooter, rowBreaks: [], colBreaks: [] }
+			})
+		)
+
+		expect(parts(await savedBytes(session))["xl/worksheets/sheet1.xml"]).toBe(parts(bytes)["xl/worksheets/sheet1.xml"])
+
+		for (const patch of [
+			{ rowBreaks: [0] },
+			{ rowBreaks: [5, 5] },
+			{ colBreaks: [SHEET_MAX_COLS] },
+			{ titleRows: { first: 2, last: 1 } },
+			{ printArea: [] },
+			{ printArea: [{ startRow: 3, startCol: 0, endRow: 1, endCol: 0 }] },
+			{ headerFooter: { ...headerFooter, odd: { header: "x".repeat(256), footer: "" } } }
+		]) {
+			expect((await session.command({ type: "print.setup", sheet: 0, patch })).ok).toBe(false)
+		}
 	})
 
 	it("keeps the written settings through a structure edit and its undo, with the manual breaks moved", async () => {

@@ -425,7 +425,9 @@ describe("xlsx reader: workbook", () => {
 			fullCalcOnLoad: true,
 			iterate: true,
 			iterateCount: 50,
-			iterateDelta: 0.001
+			iterateDelta: 0.001,
+			fullPrecision: true,
+			calcOnSave: true
 		})
 		expect(workbook.date1904).toBe(true)
 		expect(workbook.activeTab).toBe(1)

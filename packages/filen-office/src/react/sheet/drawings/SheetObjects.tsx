@@ -70,8 +70,9 @@ export interface SheetObjectsProps {
 	readonly onDelete: (object: SheetDrawingObject) => void
 	// A double-click, or Enter or F2 on the selected object (a chart's editor).
 	readonly onActivate?: (object: SheetDrawingObject) => void
-	// What draws objects the display list does not (chart frames), at their size in px and the zoom (the factor the
-	// sheet's own sizes are multiplied by: a chart lays out at 100 % and scales).
+	// What draws objects the display list does not (chart frames; slicers and timelines, else drawn as their
+	// fallback shape), at their size in px and the zoom (the factor the sheet's own sizes are multiplied by: a chart
+	// lays out at 100 % and scales).
 	readonly renderGraphic?: (object: SheetDrawingObject, width: number, height: number, scale: number) => ReactNode | undefined
 	// The accessible name of an object (its alternative text, else a description of it).
 	readonly label: (object: SheetDrawingObject) => string
@@ -643,6 +644,12 @@ export function SheetObjects(props: SheetObjectsProps) {
 			{objects.map(object => {
 				const isSelected = selected === object.key
 				const size = sizes.get(object.stamp)
+				const drawn = near.has(object.key) || isSelected
+				// A slicer or timeline the host draws; else its fallback shape.
+				const control =
+					drawn && (object.kind === "slicer" || object.kind === "timeline")
+						? props.renderGraphic?.(object, size?.width ?? 0, size?.height ?? 0, size?.scale ?? 1)
+						: undefined
 
 				return (
 					<div
@@ -708,10 +715,12 @@ export function SheetObjects(props: SheetObjectsProps) {
 								handle.current?.renderer.scrollBy(event.deltaX * line, event.deltaY * line)
 							}}
 						>
-							{!near.has(object.key) && !isSelected ? null : object.kind === "chart" || object.kind === "chartex" ? (
+							{!drawn ? null : object.kind === "chart" || object.kind === "chartex" ? (
 								(props.renderGraphic?.(object, size?.width ?? 0, size?.height ?? 0, size?.scale ?? 1) ?? (
 									<ObjectPlaceholder />
 								))
+							) : control !== undefined ? (
+								control
 							) : (
 								<ObjectDrawing
 									sheet={sheet}

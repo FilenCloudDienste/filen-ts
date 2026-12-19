@@ -6,7 +6,7 @@ import { sessionEdits } from "../dom/presentation/engine/edit"
 import { odpParts } from "../dom/presentation/engine/open/odp"
 import { odpBytes } from "./odpFixtures"
 import { driveSession } from "./odpWriteDrive"
-import { entriesOf, text } from "./odpWriteFixtures"
+import { entriesOf, odpDeck, text } from "./odpWriteFixtures"
 import { editDeck, editHarness, shapeById } from "./presentationEditFixtures"
 import { differingParts, saveEdits } from "./pptxWriteFixtures"
 
@@ -86,18 +86,73 @@ describe("shape duplicate", () => {
 		h.close()
 	})
 
-	it("refuses a placeholder and leaves the slide as it was", async () => {
+	it("copies a placeholder as a placeholder of the slide, in its layout's box offset", async () => {
 		const h = await editHarness(editDeck(), EDIT)
 		const slide = await h.slide(0)
 		const before = ids(slide.shapes)
+		const op = duplicateOp(slide.ref, [2])
 
-		expect(await h.command({ family: "shape", kind: "duplicate", slide: slide.ref, shapes: [3, 2], dx: 0, dy: 0 })).toMatchObject({
-			ok: false,
-			refusal: "unsupported"
-		})
-		expect(ids(slide.shapes)).toEqual(before)
+		if (op === undefined) throw new Error("no op")
+
+		expect(await h.command(op)).toMatchObject({ ok: true })
+
+		const [copy] = slide.shapes.slice(before.length)
+
+		expect(copy?.ph?.type).toBe("title")
+		expect(copy?.text?.paragraphs[0]?.runs[0]).toMatchObject({ text: "Title" })
+		// The original stays in its layout's place; the copy holds that box, moved.
+		expect(shapeById(slide.shapes, 2)?.xfrm).toBeUndefined()
+		expect(copy?.xfrm).toBeDefined()
+
+		const bytes = await saveEdits(h, sessionEdits(h.session).history.revision)
+		const reopened = await editHarness(bytes, EDIT)
+		const back = await reopened.slide(0)
+		const titles = back.shapes.filter(shape => shape.ph?.type === "title")
+
+		expect(titles).toHaveLength(2)
+		expect(titles[1]?.xfrm).toMatchObject({ x: copy?.xfrm?.x, y: copy?.xfrm?.y })
 		expect(duplicateOp(slide.ref, [])).toBeUndefined()
+		reopened.close()
 		h.close()
+	})
+
+	it("copies an ODP placeholder as a frame of its class, offset, and saves and reopens it", async () => {
+		const d = await driveSession(odpDeck())
+		const slide = d.session.deck.slides[0] as SlideRef
+		const shapes = async (drive: typeof d, ref: SlideRef): Promise<readonly ShapeNode[]> =>
+			(await odpParts(drive.session.deck)?.slide(ref))?.shapes ?? []
+		const title = (await shapes(d, slide)).find(shape => shape.ph?.type === "title")
+
+		if (title?.xfrm === undefined) throw new Error("no title")
+
+		const op = duplicateOp(slide, [title.id])
+
+		if (op === undefined) throw new Error("no op")
+
+		expect(await d.command(op)).toMatchObject({ ok: true })
+
+		const saved = await d.save()
+
+		expect(saved.result.kind).toBe("written")
+
+		const markup = text((await entriesOf(saved.bytes as Uint8Array)).get("content.xml"))
+		const intro = markup.slice(markup.indexOf('draw:name="Intro"'), markup.indexOf('draw:name="Middle"'))
+
+		expect(intro.match(/presentation:class="title"/gu)).toHaveLength(2)
+
+		const reopened = await driveSession(saved.bytes as Uint8Array)
+		const back = await shapes(reopened, reopened.session.deck.slides[0] as SlideRef)
+		const titles = back.filter(shape => shape.ph?.type === "title")
+
+		expect(titles).toHaveLength(2)
+		expect(titles.map(shape => shape.text?.paragraphs[0]?.runs.map(run => ("text" in run ? run.text : "")).join(""))).toEqual([
+			"Hello bold world",
+			"Hello bold world"
+		])
+		expect(titles[0]?.xfrm).toMatchObject({ x: title.xfrm.x, y: title.xfrm.y })
+		expect(titles[1]?.xfrm?.x).toBeCloseTo(title.xfrm.x + OFFSET, -3)
+		expect(titles[1]?.xfrm?.y).toBeCloseTo(title.xfrm.y + OFFSET, -3)
+		expect(titles[1]?.xfrm).toMatchObject({ cx: title.xfrm.cx, cy: title.xfrm.cy })
 	})
 
 	it("copies an ODP shape as an element of its own", async () => {

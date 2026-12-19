@@ -5,6 +5,7 @@ export const INSERT_LABELS: Required<DocxCommandLabels<"insert">> = {
 	"link.set": "previewDocxInsertLink",
 	"link.remove": "previewDocxRemoveLink",
 	"insert.pageBreak": "previewDocxInsertPageBreak",
+	"insert.columnBreak": "previewDocxInsertColumnBreak",
 	"insert.lineBreak": "previewDocxInsertLineBreak",
 	"insert.horizontalLine": "previewDocxInsertHorizontalLine",
 	"insert.symbol": "previewDocxInsertSymbol"

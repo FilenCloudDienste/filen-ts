@@ -99,6 +99,8 @@ export interface ExportOptions {
 	readonly layout?: "slides" | "handouts"
 	readonly perPage?: HandoutsPerPage
 	readonly securityKey?: PdfSecurityKey
+	// An archival PDF/A file.
+	readonly pdfa?: boolean
 	readonly refs?: readonly SlideRef[]
 	// The realm's canvas (SVG pictures drawn through its svg()); none by default.
 	readonly canvas?: RealmCanvas
@@ -108,6 +110,8 @@ export interface ExportOptions {
 	readonly decoder?: PdfImageDecoder
 	// Each picture part the export reads from the session.
 	readonly onImage?: (part: string) => void
+	// The slides as the export reads them, changed (a hand-made layer in place of a rendered one).
+	readonly exported?: (slides: readonly SlideExport[]) => readonly SlideExport[]
 }
 
 function joined(chunks: readonly Uint8Array[], size: number): Uint8Array {
@@ -148,8 +152,12 @@ export async function deckPdf(
 	const securityKey = options.securityKey
 	const onImage = options.onImage
 	const base = reader.session
+	const exported = options.exported
 	const session: JobSession = {
 		...reader.session,
+		...(exported === undefined || base.exportSlides === undefined
+			? {}
+			: { exportSlides: async (refs: readonly SlideRef[]) => exported((await base.exportSlides?.(refs)) ?? []) }),
 		...(securityKey === undefined ? {} : { pdfSecurity: () => Promise.resolve(securityKey) }),
 		...(onImage === undefined || base.image === undefined
 			? {}
@@ -172,6 +180,7 @@ export async function deckPdf(
 				...(options.refs === undefined ? {} : { slides: options.refs }),
 				includeHidden: true,
 				protect: securityKey !== undefined,
+				...(options.pdfa === true ? { pdfa: true } : {}),
 				deterministic: securityKey === undefined
 			},
 			{

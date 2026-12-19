@@ -18,7 +18,7 @@ import {
 import { DecorationFloat } from "../../text/displayList"
 import type { TextPage } from "../output"
 import type { BodySession } from "./body"
-import { pageOf } from "./page"
+import { pageOf, type PageObjects } from "./page"
 
 // Vertical DrawingML text (a:bodyPr@vert, ECMA-376 §20.1.10.83 ST_TextVerticalType). core/text has no vertical
 // writing mode, so both kinds below are built from the horizontal layout of the same body and measurer.
@@ -51,7 +51,9 @@ export function stackUpright(
 	// The horizontal layout's width (the column length, the box's height) and height (the box's width).
 	length: number,
 	across: number,
-	leftToRight: boolean
+	leftToRight: boolean,
+	// The page objects of the stacked layout (its equations).
+	objects: (stacked: TextLayout) => PageObjects | undefined
 ): TextPage {
 	const styles = session.styles
 	const cache = session.env.cache
@@ -79,7 +81,22 @@ export function stackUpright(
 			const info = out.fragmentInts[fi + FragmentInt.INFO] ?? 0
 
 			if ((info & FRAGMENT_KIND_MASK) !== FragmentKind.TEXT) {
-				y += out.fragmentFloats[k * FRAGMENT_FLOATS + FragmentFloat.WIDTH] ?? 0
+				const aux = out.fragmentInts[fi + FragmentInt.AUX] ?? -1
+				const math = (info & FRAGMENT_KIND_MASK) === FragmentKind.OBJECT ? session.maths[aux] : undefined
+
+				if (math === undefined) {
+					y += out.fragmentFloats[k * FRAGMENT_FLOATS + FragmentFloat.WIDTH] ?? 0
+					continue
+				}
+
+				// An equation stays upright in the column, centred across it, as tall as it is.
+				const tall = math.ascent + math.descent
+				const x = center - math.width / 2
+				const last = k === first + count - 1
+
+				stacked.addLine(y, tall, y + math.ascent, x, math.width, start, end, last ? flags : flags & ~LineFlag.LAST, source)
+				stacked.addFragment(x, math.width, 0, 0, start, end, style, info, aux)
+				y += tall
 				continue
 			}
 
@@ -101,7 +118,9 @@ export function stackUpright(
 		}
 	}
 
-	return pageOf(stacked.compact(), texts, session, across, length)
+	const tight = stacked.compact()
+
+	return pageOf(tight, texts, session, across, length, objects(tight))
 }
 
 // eaVert and mongolianVert: the East Asian clusters of every text fragment become fragments of their own flagged

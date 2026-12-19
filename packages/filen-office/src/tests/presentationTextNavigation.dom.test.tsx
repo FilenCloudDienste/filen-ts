@@ -52,6 +52,7 @@ function seedOf(shape: ShapeRef, texts: readonly string[]): TextSeed {
 		shape,
 		revision: 1,
 		body,
+		chain: [],
 		resolved: texts.map(() => ({ pPr: {}, runs: [{}] })),
 		...laid(body),
 		matrix: [1, 0, 0, 1, 40, 50]

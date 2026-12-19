@@ -241,7 +241,7 @@ describe("convertText docx → odt", () => {
 		)
 	})
 
-	it("counts what it leaves out: macros, run properties, drawings (their text kept), fields kept as results", async () => {
+	it("counts what it leaves out: macros, run properties, drawings (their text kept); a date field stays a field", async () => {
 		const body =
 			'<w:p><w:r><w:rPr><w:kern w:val="28"/></w:rPr><w:t>kerned</w:t></w:r></w:p>' +
 			'<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> DATE \\@ "d MMMM yyyy" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>2 January 2024</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>' +
@@ -256,7 +256,6 @@ describe("convertText docx → odt", () => {
 
 		expect(converted.lossy.features).toEqual([
 			{ kind: "drawing", count: 1 },
-			{ kind: "field", count: 1 },
 			{ kind: "macros", count: 1 },
 			{ kind: "runFormat", count: 1 }
 		])

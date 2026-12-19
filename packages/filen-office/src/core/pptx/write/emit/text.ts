@@ -1,11 +1,10 @@
 import { EMU_PER_PX, type TextBodyProps } from "../../../drawingml/index"
-import { colorXml } from "../../../presentation/render/markup"
+import { colorXml, fontRefXml, runPropsMarkup } from "../../../presentation/render/markup"
 import {
 	refused,
 	type Action,
 	type Bullet,
 	type Deck,
-	type FontRef,
 	type ListStyle,
 	type Paragraph,
 	type ParaProps,
@@ -20,7 +19,8 @@ import {
 import { partKey, Relationships } from "../../../opc/index"
 import { classifyHyperlink } from "../../../presentation/actions"
 import { DeckTally, DEFAULT_PRESENTATION_BUDGETS } from "../../../presentation/budget"
-import { NodeKind, escapeText } from "../../../xml/index"
+import { A14_NAMESPACE, canonicalOmml, declaredOmml } from "../../../presentation/math"
+import { MC_NAMESPACE, NodeKind, escapeText } from "../../../xml/index"
 import { readTextBody } from "../../read/drawing"
 import { G } from "../../read/xml"
 import type { EmitPiece, EmitResult, PptxEmitFamily } from "../types"
@@ -31,7 +31,6 @@ import {
 	actionPieces,
 	attr,
 	childElements,
-	effectListXml,
 	fillMarkup,
 	lineMarkup,
 	mergeChildren,
@@ -68,12 +67,6 @@ function spacingXml(tag: string, spacing: Spacing | undefined): string {
 	return "pct" in spacing
 		? `<a:${tag}><a:spcPct${attr("val", spacing.pct)}/></a:${tag}>`
 		: `<a:${tag}><a:spcPts${attr("val", spacing.pts)}/></a:${tag}>`
-}
-
-function fontXml(tag: string, font: FontRef | undefined): string {
-	if (font === undefined) return ""
-
-	return `<a:${tag}${attr("typeface", font.typeface)}${attr("panose", font.panose)}${attr("pitchFamily", font.pitchFamily)}${attr("charset", font.charset)}/>`
 }
 
 const RUN_ATTRIBUTES: ReadonlySet<string> = new Set([
@@ -115,34 +108,17 @@ const RUN_CHILDREN: ReadonlySet<string> = new Set([
 // a:rPr / a:defRPr / a:endParaRPr (CT_TextCharacterProperties, §21.1.2.3.2) from the model; `source` is the element
 // it replaces (its unmodeled attributes and children stay).
 export function runPropsXml(context: EmitContext, tag: string, props: RunProps, source: number): readonly EmitPiece[] | Refused {
-	const out = new Pieces().text(
-		`<${tag}${attr("lang", props.lang)}${attr("altLang", props.altLang)}${attr("sz", props.sz)}${attr("b", props.b)}${attr("i", props.i)}` +
-			`${attr("u", props.u)}${attr("strike", props.strike)}${attr("kern", props.kern)}${attr("cap", props.cap)}${attr("spc", props.spc)}` +
-			`${attr("baseline", props.baseline)}${attr("noProof", props.noProof)}` +
-			unmodeledAttributes(context, source, RUN_ATTRIBUTES)
-	)
+	const modelled = runPropsMarkup(props, {
+		fill: fill => fillMarkup(context, fill),
+		line: (line, lineTag) => lineMarkup(context, line, lineTag)
+	})
+
+	if (isRefused(modelled)) return modelled
+
+	const out = new Pieces().text(`<${tag}${modelled.attributes}${unmodeledAttributes(context, source, RUN_ATTRIBUTES)}`)
 	const children = new Pieces()
-	let failure: Refused | undefined
-	const value = (written: string | Refused): string => {
-		if (typeof written === "string") return written
 
-		failure = written
-
-		return ""
-	}
-
-	children.text(props.ln === undefined ? "" : value(lineMarkup(context, props.ln)))
-	children.text(props.fill === undefined ? "" : value(fillMarkup(context, props.fill)))
-	children.text(props.effects === undefined ? "" : effectListXml(props.effects))
-	children.text(props.highlight === undefined ? "" : `<a:highlight>${colorXml(props.highlight)}</a:highlight>`)
-
-	if (props.uLn === "text") children.text("<a:uLnTx/>")
-	else if (props.uLn !== undefined) children.text(value(lineMarkup(context, props.uLn, "a:uLn")))
-
-	if (props.uFill === "text") children.text("<a:uFillTx/>")
-	else if (props.uFill !== undefined) children.text(`<a:uFill>${value(fillMarkup(context, props.uFill))}</a:uFill>`)
-
-	children.text(fontXml("latin", props.latin) + fontXml("ea", props.ea) + fontXml("cs", props.cs) + fontXml("sym", props.sym))
+	children.text(modelled.children)
 
 	for (const [name, action] of [
 		["hlinkClick", props.hlinkClick],
@@ -175,7 +151,6 @@ export function runPropsXml(context: EmitContext, tag: string, props: RunProps, 
 		}
 	}
 
-	if (failure !== undefined) return failure
 	if (children.out.length === 0) return out.text("/>").out
 
 	return out.text(">").append(children.out).text(`</${tag}>`).out
@@ -232,7 +207,7 @@ export function paraPropsXml(context: EmitContext, tag: string, props: ParaProps
 		children.text("pct" in props.buSz ? `<a:buSzPct${attr("val", props.buSz.pct)}/>` : `<a:buSzPts${attr("val", props.buSz.pts)}/>`)
 
 	if (props.buFont === "text") children.text("<a:buFontTx/>")
-	else children.text(fontXml("buFont", props.buFont))
+	else children.text(fontRefXml("buFont", props.buFont))
 
 	children.text(bulletXml(context, props.bullet))
 
@@ -357,7 +332,8 @@ export function bodyPrXml(context: EmitContext, props: Partial<TextBodyProps>, s
 	return out.text("</a:bodyPr>").out
 }
 
-// The run elements of a source paragraph, in the order the reader models them (r, br, fld, mc:AlternateContent).
+// The run elements of a source paragraph, in the order the reader models them (r, br, fld, a14:m,
+// mc:AlternateContent).
 function sourceRuns(context: EmitContext, paragraph: number): number[] {
 	const r = readerOf(context)
 
@@ -369,7 +345,11 @@ function sourceRuns(context: EmitContext, paragraph: number): number[] {
 		const group = r.group(child)
 		const local = r.local(child)
 
-		if ((group === G.MC && local === "AlternateContent") || (group === G.A && (local === "r" || local === "br" || local === "fld")))
+		if (
+			(group === G.MC && local === "AlternateContent") ||
+			(group === G.A14 && local === "m") ||
+			(group === G.A && (local === "r" || local === "br" || local === "fld"))
+		)
 			out.push(child)
 	}
 
@@ -409,6 +389,35 @@ function runXml(context: EmitContext, run: Run, source: number): readonly EmitPi
 		Object.keys(props).length === 0 && rPrOf() < 0 ? [] : runPropsXml(context, "a:rPr", props, rPrOf())
 
 	switch (run.kind) {
+		case "math": {
+			if (invalidXml(run.text) || canonicalOmml(run.omml) !== run.omml)
+				return refused("malformed", "An equation that does not read back")
+
+			const rPr = rPrPieces(run.rPr)
+
+			if (isRefused(rPr)) return rPr
+
+			// The equation's characters as a plain run: what a consumer without Office Math shows.
+			const plain = new Pieces()
+				.text("<a:r>")
+				.append(rPr)
+				.text(`<a:t>${escapeText(run.text)}</a:t></a:r>`).out
+
+			if (context.mathAsText === true) return plain
+
+			const math = `<a14:m xmlns:a14="${A14_NAMESPACE}">${declaredOmml(run.omml)}</a14:m>`
+
+			// Inside a shape PowerPoint's way (an a14 Choice) the equation stands as it is; elsewhere it is an a14 Choice
+			// of its own (ECMA-376 Part 3 §10.2), its Fallback its characters.
+			return context.mathChoice === true
+				? [math]
+				: new Pieces()
+						.text(
+							`<mc:AlternateContent xmlns:mc="${MC_NAMESPACE}"><mc:Choice xmlns:a14="${A14_NAMESPACE}" Requires="a14">${math}</mc:Choice><mc:Fallback>`
+						)
+						.append(plain)
+						.text("</mc:Fallback></mc:AlternateContent>").out
+		}
 		case "opaque": {
 			const node = sourceNode(context, run.src)
 
@@ -455,7 +464,11 @@ function paragraphXml(context: EmitContext, paragraph: Paragraph, basis: Basis |
 	const pristine = node < 0 ? undefined : basis?.paragraphs.get(node)
 	const same = basis?.same ?? sameModel
 
-	if (pristine !== undefined && same(paragraph, pristine)) return [{ hole: node }]
+	// A Fallback (mathAsText) writes an equation's characters, never its source.
+	const asText = context.mathAsText === true
+
+	if (pristine !== undefined && same(paragraph, pristine) && !(asText && paragraph.runs.some(run => run.kind === "math")))
+		return [{ hole: node }]
 
 	const r = readerOf(context)
 	const out = new Pieces().text(node >= 0 ? `<a:p${unmodeledAttributes(context, node, new Set())}>` : "<a:p>")
@@ -478,7 +491,7 @@ function paragraphXml(context: EmitContext, paragraph: Paragraph, basis: Basis |
 		const source = runs[index] ?? -1
 
 		if (run === undefined) continue
-		if (source >= 0 && pristine !== undefined && same(run, pristine.runs[index])) {
+		if (source >= 0 && pristine !== undefined && same(run, pristine.runs[index]) && !(asText && run.kind === "math")) {
 			out.hole(source)
 
 			continue

@@ -1,6 +1,7 @@
-import type { TextBodyProps } from "../../drawingml/displayList"
+import type { TextBodyProps, TextWarp } from "../../drawingml/displayList"
 import { drawingReader } from "../../drawingml/reader"
 import { readBodyProps } from "../../drawingml/text"
+import { readWarp } from "../../drawingml/warp"
 import { Relationships, type Relationship } from "../../opc/index"
 import { readColor, readTextBody, type ReadContext } from "../../pptx/read/drawing"
 import { styleOf } from "../../pptx/read/slide"
@@ -24,6 +25,8 @@ export interface SmartArtText {
 	readonly shape: ShapeNode
 	readonly body: TextBody
 	readonly bodyPr: TextBodyProps
+	// The body's WordArt warp (a:prstTxWarp), absent for none.
+	readonly warp?: TextWarp
 }
 
 // Relationship attributes a text body uses: hyperlinks and picture bullets.
@@ -119,6 +122,7 @@ export class SmartArtTexts {
 		const color = part === "" || sp < 0 ? undefined : this.textColor(reader.attr(sp, "modelId"))
 		const style = cached === undefined || color === undefined ? cached : { ...cached, font: { ...cached.font, color } }
 		const bodyPrNode = reader.child(txBody, G.A, "bodyPr")
+		const warp = readWarp(drawingReader(document), bodyPrNode)
 
 		this.texts.push({
 			owner: this.owner,
@@ -131,7 +135,8 @@ export class SmartArtTexts {
 				text: body
 			},
 			body,
-			bodyPr: readBodyProps(drawingReader(document), bodyPrNode)
+			bodyPr: readBodyProps(drawingReader(document), bodyPrNode),
+			...(warp === undefined ? {} : { warp })
 		})
 
 		return this.texts.length - 1

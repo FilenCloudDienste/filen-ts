@@ -31,13 +31,26 @@ const ARGUMENT_SWITCHES: Readonly<Record<string, string>> = {
 	PAGEREF: "",
 	NOTEREF: "",
 	DATE: "",
-	TIME: ""
+	TIME: "",
+	XE: "frty",
+	INDEX: "bcdefghklpsz",
+	CITATION: "flmpsv",
+	BIBLIOGRAPHY: "flm",
+	MERGEFIELD: "bf"
 }
 
-interface Token {
+// A word of a field code: quoted text (its quotes taken off), a switch (its character) or a word as written.
+export interface FieldToken {
 	readonly value: string
 	readonly quoted: boolean
 	readonly switch: boolean
+}
+
+type Token = FieldToken
+
+// The words of `instruction` in order (IF and COMPARE read whether an operand was quoted).
+export function fieldTokens(instruction: string): FieldToken[] {
+	return tokenize(instruction)
 }
 
 function tokenize(instruction: string): Token[] {

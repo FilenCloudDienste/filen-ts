@@ -72,7 +72,7 @@ function renderOf(shapes: readonly Shape[]): SlideRender {
 function seedOf(shape: ShapeRef, text: string): TextSeed {
 	const body: TextBody = { bodyPr: {}, paragraphs: [{ pPr: {}, runs: [{ kind: "r", text, rPr: {} }] }] }
 
-	return { shape, revision: 1, body, resolved: [{ pPr: {}, runs: [{}] }], matrix: [1, 0, 0, 1, 0, 0] } as unknown as TextSeed
+	return { shape, revision: 1, body, chain: [], resolved: [{ pPr: {}, runs: [{}] }], matrix: [1, 0, 0, 1, 0, 0] } as unknown as TextSeed
 }
 
 let host: HTMLDivElement

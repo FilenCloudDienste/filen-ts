@@ -23,6 +23,7 @@ import { parseXml, type XmlDocument } from "../../../xml/index"
 import { isRefused } from "../../refusal"
 import { checkTextBody } from "../xmlText"
 import { sameBytes } from "../../../docx/write/bytes"
+import { passesOn, withLevelStyles } from "../levelStyle"
 
 // The text ops on the model, in place. setText puts a whole new body on one shape; its inverse is a setText of the
 // body it had, with the shape's source markup as bytes when that body came from the source (`raw`), so an undo after
@@ -197,7 +198,7 @@ function bodyInverse(target: ShapeRef, shape: ShapeNode, context: ApplyContext):
 
 	const prior: TextBody = shape.text === undefined ? { bodyPr: {}, paragraphs: [] } : cloneModel(shape.text)
 
-	return { family: "text", kind: "setText", target, body: prior, ...(raw === undefined ? {} : { raw }) }
+	return { family: "text", kind: "setText", target, body: prior, asIs: true, ...(raw === undefined ? {} : { raw }) }
 }
 
 // The body a setText puts in: the op's own with its refs live, or, when it carries the source bytes of a body whose
@@ -409,7 +410,12 @@ function setText(deck: Deck, op: SetText, context: ApplyContext): ApplyResult<Se
 	if ("src" in put) {
 		found.shape.src = put.src
 		putBody(found.node, found.shape, put.body)
-	} else putBody(found.node, found.shape, put)
+	} else
+		putBody(
+			found.node,
+			found.shape,
+			op.asIs === true || !passesOn(deck, found.node, found.shape) ? put : withLevelStyles(put, before?.lstStyle)
+		)
 
 	// By-paragraph effects move with their paragraphs (apply/timing.ts); the inverse puts the timing back after the body.
 	const timing = remapParagraphs(deck.format, found.node, op.target.id, before, found.shape.text, context)

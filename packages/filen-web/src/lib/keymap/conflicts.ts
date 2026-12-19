@@ -426,7 +426,8 @@ export const RESOLVED_COLLISIONS: readonly (readonly [string, string])[] = [
 	// The spreadsheet grid matches its keys on its own keydown, in the sheet alone (its cells, its cell editor, and its
 	// layer for the workbook's own: find, print, go to). The sheet is a body of the preview overlay, which shows one file
 	// at a time, so the PDF viewer's, the image editor's, the presentation editor's and the running show's keys never
-	// mount with it; the code and Markdown editors' (editor.*) bind inside CodeMirror, which no sheet holds, and the Word
+	// mount with it, nor do the Word editor's (docx.*), another body of the same overlay; the code and Markdown editors'
+	// (editor.*) bind inside CodeMirror, which no sheet holds, the chat composer's bind inside its own input, and the Word
 	// viewer's find acts in its own layer; the listings under the overlay (drive, photos, chats) stand down while a
 	// dialog is open, and the notes route never mounts the overlay.
 	["sheet.selectAll", "drive.selectAll"],
@@ -470,6 +471,11 @@ export const RESOLVED_COLLISIONS: readonly (readonly [string, string])[] = [
 	["sheet.goTo", "presentation.objects.group"],
 	["sheet.goTo", "presentation.show.start"],
 	["sheet.replace", "presentation.show.hidePointer"],
+	["sheet.flashFill", "docx.alignCenter"],
+	["sheet.flashFill", "editor.code"],
+	["sheet.flashFill", "chats.composer.inlineCode"],
+	["sheet.flashFill", "presentation.text.alignCenter"],
+	["sheet.flashFill", "presentation.show.eraser"],
 	// Mod+D duplicates the objects selected on the slide, whose canvas takes it first and stops it, and the slides in
 	// the slide list, whose own keydown takes it there (PowerPoint's both).
 	["presentation.objects.duplicate", "presentation.duplicateSlide"],
@@ -738,10 +744,12 @@ export const RESOLVED_COLLISIONS: readonly (readonly [string, string])[] = [
 	["docx.superscript", "editor.fontSizeIncrease"],
 	["docx.superscript", "preview.imageZoomIn"],
 	["docx.superscript", "sheet.insertCells"],
+	["docx.toggleFieldCode", "sheet.calculateSheet"],
 	["docx.underline", "sheet.underline"],
 	["docx.undo", "editor.undo"],
 	["docx.undo", "sheet.undo"],
 	["docx.unhang", "sheet.autoSum"],
+	["docx.updateField", "sheet.calculateNow"],
 	["docx.wordCount", "editor.findPrevious"],
 	["docx.zoomIn", "editor.fontSizeIncrease"],
 	["docx.zoomIn", "preview.imageZoomIn"],

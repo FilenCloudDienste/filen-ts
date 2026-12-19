@@ -391,6 +391,8 @@ export class DocumentEdits implements LayoutEdits {
 	evenAndOddHeaders: boolean | undefined = undefined
 	// Mirror margins as edited (LayoutEdits).
 	mirrorMargins: boolean | undefined = undefined
+	// The page colour as edited (LayoutEdits).
+	pageColor: string | null | undefined = undefined
 	// Where notes go as edited, document-wide (LayoutEdits).
 	footnotePosition: string | undefined = undefined
 	endnotePosition: string | undefined = undefined
@@ -649,7 +651,7 @@ export class DocumentEdits implements LayoutEdits {
 			drawings: extension.drawings,
 			vml: extension.vml
 		})
-		const part = buildPart(reader, tables as ModelTables, extension.parts.length, partName, template.relationships)
+		const part = buildPart(reader, tables as ModelTables, extension.parts.length, partName, template.relationships, this.model.chartex)
 		const story = extension.stories[first]
 
 		if (story === undefined) return undefined
@@ -1158,7 +1160,14 @@ export class DocumentEdits implements LayoutEdits {
 		const drawings = extension.drawings.length
 		const vml = extension.vml.length
 		const tables = Object.assign(new ModelTables(), { stories: extension.stories, drawings: extension.drawings, vml: extension.vml })
-		const part = buildPart(partReader(parsed), tables as ModelTables, index, source.name, this.withPictures(source, bytes))
+		const part = buildPart(
+			partReader(parsed),
+			tables as ModelTables,
+			index,
+			source.name,
+			this.withPictures(source, bytes),
+			this.model.chartex
+		)
 
 		extension.parts.push(part)
 
@@ -1828,6 +1837,7 @@ export class StoryEdits {
 		const settings = changes as {
 			evenAndOddHeaders?: unknown
 			mirrorMargins?: unknown
+			pageColor?: unknown
 			footnotePosition?: unknown
 			endnotePosition?: unknown
 		} | null
@@ -1835,6 +1845,8 @@ export class StoryEdits {
 
 		this.edits.evenAndOddHeaders = typeof evenAndOdd === "boolean" ? evenAndOdd : undefined
 		this.edits.mirrorMargins = typeof settings?.mirrorMargins === "boolean" ? settings.mirrorMargins : undefined
+		this.edits.pageColor =
+			settings?.pageColor === null ? null : typeof settings?.pageColor === "string" ? settings.pageColor : undefined
 		this.edits.footnotePosition = typeof settings?.footnotePosition === "string" ? settings.footnotePosition : undefined
 		this.edits.endnotePosition = typeof settings?.endnotePosition === "string" ? settings.endnotePosition : undefined
 
@@ -3535,7 +3547,11 @@ export class StoryEdits {
 		const model = this.edits.model
 		// A row written again: its row of the table it was written in.
 		const row = record.part.kinds[record.item] === Item.Row
-		const block = row ? record.part.parent(record.item) : record.item
+		let block = row ? record.part.parent(record.item) : record.item
+
+		// Through the row-level content controls or custom XML around the row.
+		while (row && block >= 0 && record.part.kinds[block] !== Item.Table) block = record.part.parent(block)
+
 		const story = model.storyOf(record.part, record.part.parent(block)) as Story | undefined
 		let shadow: Node | null = null
 

@@ -5,6 +5,7 @@ import {
 	GEOM_COMMAND_ARITY,
 	GeomCommand,
 	GuideOp,
+	NO_ARGUMENT,
 	OP_BY_FORMULA,
 	PATH_FILL_MASK,
 	PATH_NO_STROKE,
@@ -109,6 +110,13 @@ export function evaluateGuides(
 		slots[BUILTIN_COUNT + k] = override === undefined ? (program.adjustDefaults[k] ?? 0) : finite(override)
 	}
 
+	runGuides(program, slots)
+
+	return slots
+}
+
+// The guide slots evaluated in order, from the built-ins and adjust values already in `slots`.
+function runGuides(program: GeometryProgram, slots: Float64Array): void {
 	const first = BUILTIN_COUNT + program.adjustNames.length
 	const guides = program.guides
 
@@ -124,8 +132,174 @@ export function evaluateGuides(
 			)
 		)
 	}
+}
 
-	return slots
+// An adjust handle where the slots a shape is drawn with put it.
+export interface PlacedHandle {
+	readonly polar: boolean
+	// The guides it sets (gdRefX, gdRefY; polar: gdRefR, gdRefAng), "" for none.
+	readonly refs: readonly [string, string]
+	// EMU of the box before its turn and flips.
+	readonly x: number
+	readonly y: number
+	// The lowest and highest value refs[0] takes, then refs[1]'s; NaN where the handle has no limit.
+	readonly limits: readonly [number, number, number, number]
+}
+
+function handleArgument(program: GeometryProgram, slots: Float64Array, arg: number): number {
+	return arg === NO_ARGUMENT ? Number.NaN : operand(program, slots, arg)
+}
+
+// The program's adjust handles placed by the slots evaluateGuides gave for drawing it (position and limits share the
+// path's guides).
+export function geometryHandles(program: GeometryProgram, slots: Float64Array): PlacedHandle[] {
+	return program.handles.map(handle => {
+		const arg = (index: number): number => handleArgument(program, slots, handle.args[index] ?? NO_ARGUMENT)
+
+		return {
+			polar: handle.polar,
+			refs: handle.refs,
+			x: arg(4),
+			y: arg(5),
+			limits: [arg(0), arg(1), arg(2), arg(3)]
+		}
+	})
+}
+
+// Values tried across a handle's range before the nearest is refined, and the refining steps (golden section): enough
+// to reach a unit of the widest range a preset gives (2^32).
+const HANDLE_SAMPLES = 48
+const HANDLE_REFINES = 48
+const GOLDEN = (Math.sqrt(5) - 1) / 2
+// EMU: misses this close count as equal (the one nearer the value it had wins, so a flat stretch does not jump).
+const SAME_MISS = 0.5
+
+// The adjust values that bring handle `index` of a preset's program nearest (x, y), EMU of a w × h box before its turn
+// and flips: each value the handle sets, within its limits, rounded as a:avLst holds it (an XY handle's first value
+// follows x and its second y; a polar handle's both follow the point). `values`: the adjust values now, in
+// adjustNames order. Undefined when the handle sets no adjust value of the program. The position is a guide formula
+// of the values, so each one is found by search: sampled across its range, then refined about the nearest sample.
+export function draggedHandle(
+	program: GeometryProgram,
+	w: number,
+	h: number,
+	values: ArrayLike<number>,
+	index: number,
+	x: number,
+	y: number
+): Map<string, number> | undefined {
+	const handle = program.handles[index]
+
+	if (handle === undefined) return undefined
+
+	const refs = [program.adjustNames.indexOf(handle.refs[0]), program.adjustNames.indexOf(handle.refs[1])]
+
+	if (refs[0] === -1 && refs[1] === -1) return undefined
+
+	const adjusts = Float64Array.from(program.adjustNames, (_, k) => finite(values[k] ?? program.adjustDefaults[k] ?? 0))
+	const slots = new Float64Array(program.slotCount)
+	const args = handle.args
+
+	fillBuiltins(slots, w, h)
+
+	const settle = (): void => {
+		slots.set(adjusts, BUILTIN_COUNT)
+		runGuides(program, slots)
+	}
+	const solve = (side: number): void => {
+		const k = refs[side] ?? -1
+
+		if (k < 0) return
+
+		settle()
+
+		let low = handleArgument(program, slots, args[side * 2] ?? NO_ARGUMENT)
+		let high = handleArgument(program, slots, args[side * 2 + 1] ?? NO_ARGUMENT)
+
+		// No range to search without both limits.
+		if (!Number.isFinite(low) || !Number.isFinite(high)) return
+		if (low > high) [low, high] = [high, low]
+
+		const now = Math.min(high, Math.max(low, adjusts[k] ?? 0))
+		const miss = (value: number): number => {
+			adjusts[k] = value
+			settle()
+
+			const dx = handleArgument(program, slots, args[4] ?? NO_ARGUMENT) - x
+			const dy = handleArgument(program, slots, args[5] ?? NO_ARGUMENT) - y
+
+			return handle.polar ? Math.hypot(dx, dy) : Math.abs(side === 0 ? dx : dy)
+		}
+		let best = now
+		let bestMiss = miss(now)
+		const consider = (value: number, missed: number): void => {
+			if (
+				missed < bestMiss - SAME_MISS ||
+				(Math.abs(missed - bestMiss) <= SAME_MISS && Math.abs(value - now) < Math.abs(best - now))
+			) {
+				best = value
+				bestMiss = missed
+			}
+		}
+		const step = (high - low) / HANDLE_SAMPLES
+
+		for (let sample = 0; sample <= HANDLE_SAMPLES; sample++) {
+			const value = sample === HANDLE_SAMPLES ? high : low + sample * step
+
+			consider(value, miss(value))
+		}
+
+		let a = Math.max(low, best - step)
+		let b = Math.min(high, best + step)
+		let c = b - GOLDEN * (b - a)
+		let d = a + GOLDEN * (b - a)
+		let missC = miss(c)
+		let missD = miss(d)
+
+		for (let refine = 0; refine < HANDLE_REFINES && b - a > 0.5; refine++) {
+			if (missC <= missD) {
+				b = d
+				d = c
+				missD = missC
+				c = b - GOLDEN * (b - a)
+				missC = miss(c)
+			} else {
+				a = c
+				c = d
+				missC = missD
+				d = a + GOLDEN * (b - a)
+				missD = miss(d)
+			}
+		}
+
+		consider(c, missC)
+		consider(d, missD)
+
+		const lowest = Math.ceil(low)
+		const highest = Math.floor(high)
+		const rounded = Math.round(best)
+
+		adjusts[k] = lowest > highest ? Math.round(low) : Math.min(highest, Math.max(lowest, rounded))
+	}
+
+	// One value placed, then the other with it, then the first again with the second's (a position may follow both).
+	if (refs[0] !== -1 && refs[1] !== -1) {
+		const [first, second] = handle.polar ? [1, 0] : [0, 1]
+
+		solve(first)
+		solve(second)
+		solve(first)
+	} else solve(refs[0] === -1 ? 1 : 0)
+
+	const out = new Map<string, number>()
+
+	for (let side = 0; side < 2; side++) {
+		const k = refs[side] ?? -1
+
+		if (k >= 0) out.set(program.adjustNames[k] ?? "", adjusts[k] ?? 0)
+	}
+
+	return out
 }
 
 // Adjust overrides from a:avLst formulas by guide name (usually "val n"; built-ins and earlier adjust values may

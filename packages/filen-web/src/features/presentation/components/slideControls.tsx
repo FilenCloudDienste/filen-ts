@@ -1,3 +1,4 @@
+import type { ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import {
 	ChevronDownIcon,
@@ -33,6 +34,8 @@ import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 import { RibbonButton, RibbonMenuTrigger } from "@/features/office/components/ribbon/ribbonControls"
 import { keepFocus } from "@/features/office/lib/officeControls"
 import { layoutLabel, layoutsByMaster } from "@/features/presentation/components/deckChrome.logic"
+import { useReuseSlides } from "@/features/presentation/hooks/useReuseSlides"
+import type { PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
 import { usePresentationEditor } from "@/features/presentation/hooks/usePresentationSession"
 import { presentationShortcutKeys } from "@/features/presentation/lib/keymap/editor"
 import { Kbd, KbdKeys } from "@/lib/keymap/kbd"
@@ -131,8 +134,23 @@ function LayoutItems({
 }
 
 // New slide (PowerPoint's split button): the button adds a slide on the layout PowerPoint picks, the arrow lists the
-// layouts.
-export function NewSlideControl() {
+// layouts and, with the ribbon's editor, Reuse Slides.
+export function NewSlideControl({ ribbon }: { ribbon?: PresentationRibbonEditor | undefined }) {
+	return ribbon === undefined ? <NewSlideMenu /> : <NewSlideWithReuse ribbon={ribbon} />
+}
+
+function NewSlideWithReuse({ ribbon }: { ribbon: PresentationRibbonEditor }) {
+	const reuse = useReuseSlides(ribbon)
+
+	return (
+		<>
+			<NewSlideMenu extra={reuse.items} />
+			{reuse.view}
+		</>
+	)
+}
+
+function NewSlideMenu({ extra }: { extra?: ReactNode }) {
 	const { t } = useTranslation("preview")
 	const scope = usePresentationEditor()
 	const overrides = useBindings()
@@ -188,6 +206,7 @@ export function NewSlideControl() {
 							editor.slides.add(layout)
 						}}
 					/>
+					{extra}
 				</DropdownMenuContent>
 			</DropdownMenu>
 		</span>

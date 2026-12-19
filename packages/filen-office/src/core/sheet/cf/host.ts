@@ -144,6 +144,10 @@ export class DocumentFormulaHost implements FormulaHost {
 		return this.document.date1904
 	}
 
+	get openDocument(): boolean {
+		return this.document.workbook.format === "ods"
+	}
+
 	// A sheet that is not parsed yet cannot be read (its rules wait for it: SheetFeature.ready).
 	private model(sheet: SheetId): XlsxSheetModel {
 		const model = this.document.model(sheet)
@@ -236,7 +240,8 @@ export class DocumentFormulaHost implements FormulaHost {
 			name,
 			formula,
 			position,
-			entry === undefined ? undefined : { cell: entry, names: text => this.definedName(text, entry.sheet) }
+			entry === undefined ? undefined : { cell: entry, names: text => this.definedName(text, entry.sheet) },
+			this.openDocument
 		)
 	}
 }

@@ -7,10 +7,11 @@ import {
 	PencilIcon,
 	PlusIcon,
 	SquareDashedIcon,
+	TextIcon,
 	Trash2Icon,
 	XIcon
 } from "lucide-react"
-import { MASTER_PLACEHOLDER_KINDS, hasFooters, hasTitle, type MasterPlaceholderKind } from "@filen/office/core/presentation"
+import { MASTER_PLACEHOLDER_KINDS, hasFooters, hasText, hasTitle, type MasterPlaceholderKind } from "@filen/office/core/presentation"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem } from "@/components/ui/dropdown-menu"
 import { RibbonButton, RibbonMenuTrigger } from "@/features/office/components/ribbon/ribbonControls"
 import type { PresentationGroups } from "@/features/presentation/components/ribbon/tabs"
@@ -18,8 +19,9 @@ import { usePresentationEditor } from "@/features/presentation/hooks/usePresenta
 import type { PreviewKey } from "@/lib/i18n"
 
 // The Slide Master tab (shown only in the Slide Master view, PowerPoint's): Edit Master (Insert Layout, Duplicate,
-// Delete, Rename), Master Layout (Insert Placeholder, and the Title and Footers of a layout) and Close Master View.
-// The commands act on the layout or master shown; a master takes no placeholders here (as PowerPoint's).
+// Delete, Rename), Master Layout (Insert Placeholder and the Title and Footers of a layout; the Title, Text and
+// Footers of a master, as its Master Layout dialog puts them back) and Close Master View. The commands act on the
+// layout or master shown; a master takes no inserted placeholders (as PowerPoint's).
 
 const BUTTON = 30
 const TEXT_BUTTON = 108
@@ -48,7 +50,8 @@ export const slideMasterGroups: PresentationGroups = context => [
 		id: "masterLayout",
 		label: context.t("previewPptxRibbonMasterLayout", { ns: "preview" }),
 		icon: SquareDashedIcon,
-		width: MENU + 2 * BUTTON,
+		// A layout's: Insert Placeholder, Title and Footers; a master's has Text too.
+		width: MENU + (context.masterLevel === "layout" ? 2 : 3) * BUTTON,
 		priority: 2,
 		content: <MasterLayoutControls />
 	},
@@ -116,8 +119,8 @@ function MasterLayoutControls() {
 	const master = view.master
 	const layout = master.ref !== undefined && editor.document.info?.layouts?.some(each => each.ref === master.ref) === true
 	const render = master.ref === undefined ? undefined : editor.document.renders.get(master.ref)
-	// A layout's own placeholders are known once it rendered.
-	const disabled = !editor.editable || !layout || render === undefined
+	// A layout's or master's own placeholders are known once it rendered.
+	const disabled = !editor.editable || master.ref === undefined || render === undefined
 
 	return (
 		<>
@@ -125,7 +128,7 @@ function MasterLayoutControls() {
 				<RibbonMenuTrigger
 					label={t("previewPptxRibbonInsertPlaceholder")}
 					icon={<SquareDashedIcon />}
-					disabled={disabled}
+					disabled={disabled || !layout}
 				/>
 				<DropdownMenuContent
 					align="start"
@@ -150,6 +153,15 @@ function MasterLayoutControls() {
 				pressed={render !== undefined && hasTitle(render)}
 				onClick={master.toggleTitle}
 			/>
+			{layout ? null : (
+				<RibbonButton
+					label={t("previewPptxRibbonMasterTextToggle")}
+					icon={<TextIcon />}
+					disabled={disabled}
+					pressed={render !== undefined && hasText(render)}
+					onClick={master.toggleText}
+				/>
+			)}
 			<RibbonButton
 				label={t("previewPptxRibbonLayoutFootersToggle")}
 				icon={<FootprintsIcon />}

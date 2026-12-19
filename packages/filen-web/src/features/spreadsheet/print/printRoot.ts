@@ -41,17 +41,22 @@ export function svgElement(markup: string): SVGSVGElement | null {
 	return document.importNode(root, true) as unknown as SVGSVGElement
 }
 
-// The first `total` pages of a print, drawn one after another (each a few milliseconds on the main thread).
-export async function renderPages(options: PrintRenderOptions, total: number, progress: (done: number) => void): Promise<PrintedPage[]> {
+// The pages of a print at `indices` (0-based), drawn one after another (each a few milliseconds on the main thread).
+export async function renderPages(
+	options: PrintRenderOptions,
+	indices: readonly number[],
+	progress: (done: number) => void
+): Promise<PrintedPage[]> {
 	const out: PrintedPage[] = []
+	let done = 0
 
-	for (let k = 0; k < total; k++) {
+	for (const k of indices) {
 		const svg = await renderPrintPage(options, k)
 		const at = printPageAt(options.job, k)
 
 		if (svg !== null && at !== null) out.push({ svg, width: at.sheet.pagination.paper.width, height: at.sheet.pagination.paper.height })
 
-		progress(k + 1)
+		progress(++done)
 	}
 
 	return out

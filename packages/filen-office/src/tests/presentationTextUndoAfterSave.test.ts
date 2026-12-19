@@ -62,7 +62,7 @@ describe("text undo across a save", () => {
 
 		const now = await h.slide(0)
 
-		expect(texts(shapeById(now.shapes, 3))).toEqual(["Area x2", "Second"])
+		expect(texts(shapeById(now.shapes, 3))).toEqual(["Area x²", "Second"])
 
 		const again = await saveEdits(h, (undone as { revision: number }).revision)
 		const xml = text((await partsOf(again)).get("ppt/slides/slide1.xml"))
@@ -73,7 +73,7 @@ describe("text undo across a save", () => {
 		const redone = await h.redo()
 
 		expect(redone).toMatchObject({ ok: true })
-		expect(texts(shapeById((await h.slide(0)).shapes, 3))).toEqual(["Big Area x2", "Second"])
+		expect(texts(shapeById((await h.slide(0)).shapes, 3))).toEqual(["Big Area x²", "Second"])
 		h.close()
 	})
 })

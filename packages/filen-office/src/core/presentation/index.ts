@@ -1,4 +1,5 @@
 export {
+	BEVEL_PRESETS,
 	PATH_ARC,
 	PATH_CLOSE,
 	PATH_CUBIC,
@@ -11,6 +12,8 @@ export {
 	type Action,
 	type Author,
 	type Background,
+	type Bevel,
+	type BevelPreset,
 	type Bullet,
 	type ClrMap,
 	type ClrMapKey,
@@ -73,8 +76,12 @@ export {
 	type Xfrm
 } from "./model"
 export {
+	CELL_ANCHORS,
+	CELL_DIRECTIONS,
 	TEXT_STYLE_FLOATS,
 	TEXT_STYLE_INTS,
+	cellTextCode,
+	cellTextOf,
 	TextStyleFloat,
 	TextStyleInt,
 	type ActionSummary,
@@ -94,6 +101,8 @@ export {
 } from "./output"
 export {
 	DECK_OP_FAMILIES,
+	THEME_SCHEME_SLOTS,
+	DEFAULT_THEME_COLORS,
 	type CellRange,
 	type ChartOp,
 	type CommentModel,
@@ -120,6 +129,7 @@ export {
 	type PictureAdjust,
 	type PictureOp,
 	type PresentationOp,
+	type ImportedDesign,
 	type ImportedSlide,
 	type RawPart,
 	type ShapeOp,
@@ -129,6 +139,9 @@ export {
 	type TableOp,
 	type TextOp,
 	type ThemeChoice,
+	type ThemeColorScheme,
+	type ThemeFontScheme,
+	type ThemeSchemeSlot,
 	type TimingOp,
 	type TransitionOp,
 	type ZOrder
@@ -176,6 +189,18 @@ export {
 	type FlipCandidate,
 	type PlacedShape
 } from "./edit/commands/shape"
+export {
+	aspectRatioOp,
+	croppedFrame,
+	fillCrop,
+	fillOp,
+	fitOp,
+	imageBox,
+	pictureFrameOp,
+	ratioBox,
+	sameCrop,
+	type ImageSize
+} from "./edit/commands/picture"
 export { canZOrder, zOrderOp, Z_ORDERS } from "./edit/commands/arrange"
 export {
 	nameOp,
@@ -189,19 +214,51 @@ export {
 	type OutlineRow
 } from "./edit/commands/selectionPane"
 export { slideOutline, type OutlineShape, type SlideOutline } from "./outline"
+export {
+	OUTLINE_BREAK,
+	OUTLINE_MAX_LEVEL,
+	outlineBodyShape,
+	outlineEditBody,
+	outlineLines,
+	outlineTitleShape,
+	paragraphOutlineText,
+	type OutlineLine
+} from "./edit/commands/outlineText"
 export { presentationHref, xmlSafeText } from "./edit/xmlText"
+export {
+	bodyEquation,
+	latexEquation,
+	latexMathTree,
+	ommlLatex,
+	withEquation,
+	type BodyEquation,
+	type EquationLatex,
+	type EquationRead,
+	type MathRun
+} from "./math"
 export { canGroup, canUngroup, groupOp, ungroupOps } from "./edit/commands/group"
 export { oneStep } from "./edit/commands/batch"
+export {
+	smartArtTextBody,
+	smartArtTextsOf,
+	smartArtToShapesOp,
+	smartArtToTextOp,
+	textToSmartArtOp,
+	type SmartArtOutlineNode
+} from "./edit/commands/smartart"
 export {
 	MASTER_PLACEHOLDER_KINDS,
 	copyLayoutName,
 	hasFooters,
+	hasText,
 	hasTitle,
 	insertPlaceholderOp,
 	layoutPlaceholders,
 	newLayoutName,
 	toggleFootersOps,
+	toggleTextOp,
 	toggleTitleOp,
+	type MasterDeck,
 	type MasterPlaceholderKind
 } from "./edit/commands/master"
 export { DATE_FIELD_TYPES, dateFieldFormat, dateFieldPreview, headerFooterOp, shownFooters } from "./edit/commands/headerFooter"
@@ -237,6 +294,7 @@ export {
 	insertFreeformOp,
 	insertPictureOp,
 	insertShapeOp,
+	insertEquationOp,
 	insertTableOp,
 	insertTextBoxOp,
 	nextShapeIdOf,
@@ -248,11 +306,14 @@ export {
 	type ShapeGalleryGroup
 } from "./edit/commands/insert"
 export { galleryIcon, type GalleryIcon, type GalleryIconPath } from "./edit/commands/galleryIcons"
+export { editPointsOp, shapeOutline, type ShapeOutline } from "./edit/commands/points"
 export {
+	CELL_MARGIN_PRESETS,
 	TABLE_STYLE_GALLERY,
 	canMerge,
 	canSplit,
 	cellAt,
+	cellBordersOps,
 	cellPropsOp,
 	columnsBox,
 	selectionRange,
@@ -261,6 +322,7 @@ export {
 	tableShapeOfLayer,
 	tableStyleOp,
 	wholeTable,
+	type CellBorderPreset,
 	type TableCommand,
 	type TableShape
 } from "./edit/commands/table"
@@ -283,12 +345,16 @@ export {
 	changeLevel,
 	clearFormatting,
 	effectiveParaProps,
+	editedTabStops,
 	effectiveRunProps,
+	insertEquation,
 	insertField,
 	mapParaProps,
 	mapRunProps,
 	plainTextBody,
 	selectionParaProps,
+	selectionParagraphs,
+	selectedEquation,
 	selectionRunProps,
 	setBullet,
 	setHyperlink,
@@ -302,6 +368,7 @@ export {
 	toggleUnderline,
 	type ParaPatch,
 	type RunPatch,
+	type TabStopEdit,
 	type TextCommand,
 	type TextDefaults
 } from "./edit/commands/text"
@@ -329,8 +396,11 @@ export {
 } from "./edit/commands/timing"
 export {
 	INSERT_CHART_TYPES,
+	chartAxisTitleEdit,
+	chartAxisVisibleEdit,
 	chartBox,
 	chartEditOp,
+	chartGridlinesEdit,
 	chartLabelsEdit,
 	chartLegendEdit,
 	chartTitleEdit,
@@ -427,9 +497,12 @@ export {
 	masterOfLayout,
 	slideSizeName,
 	slideSizeOp,
+	themeColorsOp,
+	themeFontsOp,
 	variantOp,
 	type BackgroundFillKind,
 	type DesignThemeInfo,
 	type PresentationDesignInfo,
 	type SlideSizeName
 } from "./edit/commands/design"
+export { HANDOUT_LAYOUTS, fitBox, handoutPage, type HandoutPage, type HandoutsPerPage, type NotesPageExport } from "./pages"

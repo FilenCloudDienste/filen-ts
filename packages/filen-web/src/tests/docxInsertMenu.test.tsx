@@ -15,6 +15,7 @@ import {
 	type DocxFieldContext
 } from "@filen/office/core/docx/edit"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
+import { SMARTART_LAYOUTS } from "@filen/office/core/smartart"
 import type { DocxObjectPress } from "@filen/office/react/docx/editor"
 import { slotCommands, type DocxInputRequest } from "@/features/preview/components/docxEditor.logic"
 import { fieldChipAction, linkTarget } from "@/features/preview/components/docxInsert.logic"
@@ -36,6 +37,12 @@ vi.mock("@filen/office/core/docx/paged", async () => ({
 	docxOutline: () => ({ doc: null, entries: paged.outline }),
 	docxBookmarks: () => paged.bookmarks,
 	goToOutlineEntry: () => true
+}))
+const previewed = vi.hoisted(() => vi.fn())
+
+vi.mock("@filen/office/react/docx", async () => ({
+	...(await vi.importActual<typeof import("@filen/office/react/docx")>("@filen/office/react/docx")),
+	docxSmartArtPreview: previewed
 }))
 vi.mock("@filen/office/core/docx/edit", async () => ({
 	...(await vi.importActual<typeof import("@filen/office/core/docx/edit")>("@filen/office/core/docx/edit")),
@@ -183,6 +190,30 @@ describe("the Insert, Layout and References dropdowns", () => {
 		expect(parseDocxEditorCommand(command)).toEqual(command)
 	})
 
+	it("shows each SmartArt layout with its preview, drawn by the document's own renderer", async () => {
+		vi.stubGlobal("IntersectionObserver", undefined)
+		previewed.mockReset()
+		previewed.mockResolvedValue({ width: 84, height: 63, close: vi.fn() })
+
+		try {
+			renderMenu(SmartArtMenu)
+			fireEvent.click(screen.getByRole("button", { name: "Insert a SmartArt graphic" }))
+
+			const item = await screen.findByRole("menuitem", { name: "Basic list" })
+
+			expect(item.querySelector("canvas")).not.toBeNull()
+			await waitFor(() => {
+				expect(previewed).toHaveBeenCalledTimes(SMARTART_LAYOUTS.length)
+			})
+			expect(previewed).toHaveBeenCalledWith(
+				{ uniqueId: expect.stringContaining("list-basic") as string, source: "gallery" },
+				expect.objectContaining({ widthPx: expect.any(Number) as number })
+			)
+		} finally {
+			vi.unstubAllGlobals()
+		}
+	})
+
 	it("asks for the text of a SmartArt graphic of the layout picked, and inserts the outline typed, a tab a level down", async () => {
 		const { requestInput } = renderMenu(SmartArtMenu)
 
@@ -243,6 +274,10 @@ describe("the Insert, Layout and References dropdowns", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Breaks" }))
 		fireEvent.click(await screen.findByRole("menuitem", { name: "Page break" }))
 		expect(execute).toHaveBeenLastCalledWith({ type: "insert.pageBreak" })
+
+		fireEvent.click(screen.getByRole("button", { name: "Breaks" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Column break" }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "insert.columnBreak" })
 
 		fireEvent.click(screen.getByRole("button", { name: "Breaks" }))
 		fireEvent.click(await screen.findByRole("menuitem", { name: "Next page" }))

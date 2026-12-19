@@ -1,7 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react"
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import type { SheetCommand } from "@filen/office/core/sheet"
+import { SHEET_MAX_COLS, type SheetCommand, type SheetShapePreset, type SheetSlicerSource } from "@filen/office/core/sheet"
 import type {
 	SheetCellPointer,
 	SheetGridExtension,
@@ -21,6 +21,12 @@ import { isPictureFile, preparePicture, type PictureSource } from "@/features/pr
 import type { SheetBodyExtension } from "@/features/spreadsheet/components/sheetExtension"
 import type { SheetHandle } from "@/features/spreadsheet/hooks/useSheetSession"
 import { clearImageRequest, useImageRequest } from "@/features/spreadsheet/objects/insertRequests"
+import { IconsDialog } from "@/features/spreadsheet/objects/iconsDialog"
+import { registerIconsOpen, registerShapeInsert } from "@/features/spreadsheet/objects/shapeRequests"
+import { ShapeTextDialog } from "@/features/spreadsheet/objects/shapeTextDialog"
+import { InsertSlicerDialog } from "@/features/spreadsheet/slicers/insertSlicerDialog"
+import { SheetSlicerView, SheetTimelineView } from "@/features/spreadsheet/slicers/sheetSlicers"
+import { registerSlicerInsert, type SlicerInsertKind } from "@/features/spreadsheet/slicers/slicerRequests"
 import { objectLabel, objectsEditable, pictureRefusalKey } from "@/features/spreadsheet/objects/objects.logic"
 import { selectObject, useObjectSelection } from "@/features/spreadsheet/objects/objectSelection"
 import type { PreviewKey } from "@/lib/i18n"
@@ -28,10 +34,11 @@ import { log } from "@/lib/log"
 
 // Pictures, shapes, text boxes and chart frames over the grid: drawn on their anchors, selected by a click (a click
 // on a cell gives the selection back to the cells), moved and resized by dragging, nudged by the arrows and resized
-// by Shift with them (from the trailing or bottom edge; Alt for 1 px steps), deleted, given alternative text from
-// the grid's menu, and pictures inserted at the active cell from this device or the drive (the grid's menu, the
-// toolbar's Insert menu through insertRequests). Ctrl+Alt+5 selects the first object in view from the cells (Excel's
-// key for floating shapes); Tab then cycles them. Chart frames are drawn by `renderChart`.
+// by Shift with them (from the trailing or bottom edge; Alt for 1 px steps), deleted, given alternative text and a
+// group taken apart from the grid's menu, and pictures inserted at the active cell from this device or the drive (the
+// grid's menu, the toolbar's Insert menu through insertRequests). Ctrl+Alt+5 selects the first object in view from the
+// cells (Excel's key for floating shapes); Tab then cycles them. Chart frames are drawn by `renderChart`, slicers and timelines by
+// their views (sheetSlicers.tsx).
 
 // What the file chooser offers: pictures a workbook shows, and WebP (converted).
 const PICTURE_ACCEPT = "image/*,.svg,.emf,.wmf,.tif,.tiff,.webp"
@@ -43,6 +50,8 @@ export interface SheetObjectsOptions {
 	canEdit: boolean
 	// A text file: it holds no objects.
 	text: boolean
+	// An OpenDocument spreadsheet: it keeps no added shapes and no edited shape text.
+	ods: boolean
 	// Draws a chart frame at its size in px and the zoom (the charts feature); a placeholder without it.
 	renderChart?: ((object: SheetDrawingObject, width: number, height: number, scale: number) => ReactNode) | undefined
 	// A chart frame double-clicked: its editor opens.
@@ -61,7 +70,7 @@ interface TakeDeps {
 
 // One picture through the shared pipeline (size, header, WebP to PNG, an SVG's PNG), then into the sheet at the
 // active cell; the new picture is selected. True when it went in.
-async function takePicture(source: PictureSource, outer: AbortSignal | undefined, deps: TakeDeps): Promise<boolean> {
+async function takePicture(source: PictureSource, outer: AbortSignal | undefined, deps: TakeDeps, alt = ""): Promise<boolean> {
 	const controller = new AbortController()
 	const abort = (): void => {
 		controller.abort()
@@ -87,7 +96,7 @@ async function takePicture(source: PictureSource, outer: AbortSignal | undefined
 			bytes: prepared.value.bytes,
 			...(prepared.value.fallback === undefined ? {} : { fallback: prepared.value.fallback }),
 			name: "",
-			alt: ""
+			alt
 		})
 
 		if (!inserted) {
@@ -124,6 +133,7 @@ export function useSheetObjects({
 	handle,
 	canEdit,
 	text,
+	ods,
 	renderChart,
 	onEditObject,
 	bindings
@@ -136,6 +146,17 @@ export function useSheetObjects({
 	const runningRef = useRef(new Set<AbortController>())
 	const [driveOpen, setDriveOpen] = useState(false)
 	const [altFor, setAltFor] = useState<SheetDrawingObject | null>(null)
+	const [iconsOpen, setIconsOpen] = useState(false)
+	// The shape whose text is being edited, with the text it held.
+	const [textFor, setTextFor] = useState<{ readonly object: SheetDrawingObject; readonly text: string } | null>(null)
+	// Insert ▸ Slicer or Timeline: the field picker for the table or pivot table at the cell it was asked at.
+	const [slicerFor, setSlicerFor] = useState<{
+		readonly kind: SlicerInsertKind
+		readonly source: SheetSlicerSource
+		readonly sheet: number
+		readonly row: number
+		readonly col: number
+	} | null>(null)
 	const drawings = text ? undefined : grid.layout?.extensions?.drawings
 	const selected = selection !== null && selection.sheet === grid.sheet ? selection.key : null
 	const selectedObject = selected === null ? undefined : drawings?.objects.find(object => object.key === selected)
@@ -171,23 +192,144 @@ export function useSheetObjects({
 		return result.ok
 	}
 
-	const take = (source: PictureSource, outer?: AbortSignal): Promise<boolean> =>
-		takePicture(source, outer, {
-			running: runningRef.current,
-			model,
-			run,
-			say: (key, kind) => {
-				if (kind === "info") {
-					toast.info(t(key))
-				} else {
-					toast.error(t(key))
+	const take = (source: PictureSource, outer?: AbortSignal, alt?: string): Promise<boolean> =>
+		takePicture(
+			source,
+			outer,
+			{
+				running: runningRef.current,
+				model,
+				run,
+				say: (key, kind) => {
+					if (kind === "info") {
+						toast.info(t(key))
+					} else {
+						toast.error(t(key))
+					}
 				}
-			}
-		})
+			},
+			alt
+		)
 
 	// A sheet whose protection locks its objects takes no edits of them (the session refuses them alike).
 	const editable = canEdit && !text && objectsEditable(grid.layout)
 	const insertable = editable
+	const shapesEditable = editable && !ods
+
+	// A shape's text dialog, opened with the text it holds (none for an object whose text is not edited here).
+	const editText = async (object: SheetDrawingObject): Promise<void> => {
+		const held = await session.query("drawing.shapeText", { sheet: grid.sheet, key: object.key, stamp: object.stamp }).catch(() => null)
+
+		if (held !== null) setTextFor({ object, text: held })
+	}
+
+	// The toolbar's Shapes menu, Text box and WordArt: at the active cell, selected; a text box or WordArt opens for its
+	// text (WordArt holding placeholder text, as Excel inserts it).
+	const insertShape = async (preset: SheetShapePreset): Promise<void> => {
+		const { sheet, selection: cells } = model.getSnapshot()
+		const text = preset.startsWith("wordArt:") ? t("previewSheetWordArtText") : ""
+		const inserted = await run({
+			type: "drawing.insertShape",
+			sheet,
+			placement: { from: { row: cells.active.row, col: cells.active.col, rowOff: 0, colOff: 0 } },
+			preset,
+			text
+		})
+		const added = inserted ? model.layout(sheet)?.extensions?.drawings?.objects.at(-1) : undefined
+
+		if (added === undefined) return
+
+		selectObject(model, { sheet, key: added.key })
+
+		if (preset === "textBox" || text !== "") setTextFor({ object: added, text })
+	}
+
+	const onShapeRequest = useEffectEvent((preset: SheetShapePreset) => {
+		if (shapesEditable) void insertShape(preset)
+		else if (insertable) toast.info(t("previewSheetShapeOds"))
+	})
+
+	useEffect(
+		() =>
+			registerShapeInsert(model, preset => {
+				onShapeRequest(preset)
+			}),
+		[model]
+	)
+
+	// What the active cell is in: a slicer filters a table's or pivot table's fields, a timeline a pivot table's dates.
+	const openSlicerInsert = async (kind: SlicerInsertKind): Promise<void> => {
+		const { sheet, selection: cells } = model.getSnapshot()
+		const { row, col } = cells.active
+		const source = await session.query("slicer.source", { sheet, row, col }).catch(() => null)
+
+		if (source === null || (kind === "timeline" && (source.kind !== "pivot" || source.dateFields.length === 0))) {
+			toast.info(t(kind === "slicer" ? "previewSheetSlicerNoSource" : "previewSheetTimelineNoSource"))
+
+			return
+		}
+
+		setSlicerFor({ kind, source, sheet, row, col })
+	}
+
+	const insertSlicers = async (fields: readonly string[]): Promise<void> => {
+		if (slicerFor === null) {
+			return
+		}
+
+		const { kind, source, sheet, row, col } = slicerFor
+		// Beside what it filters, its top row: right of it, left when the grid ends first (a frame spans about four
+		// default columns, the n-th slicer one more).
+		const right = source.range.endCol + 2
+		const spread = (kind === "slicer" ? fields.length : 1) + 4
+		const from = {
+			row: source.range.startRow,
+			col: right + spread <= SHEET_MAX_COLS ? right : Math.max(0, source.range.startCol - 1 - spread),
+			rowOff: 0,
+			colOff: 0
+		}
+
+		setSlicerFor(null)
+
+		const inserted = await run(
+			kind === "slicer"
+				? { type: "slicer.insert", sheet, row, col, fields, from }
+				: { type: "timeline.insert", sheet, row, col, field: fields[0] ?? "", from }
+		)
+		const added = inserted ? model.layout(sheet)?.extensions?.drawings?.objects.at(-1) : undefined
+
+		if (added !== undefined) {
+			selectObject(model, { sheet, key: added.key })
+		}
+	}
+
+	const onSlicerRequest = useEffectEvent((kind: SlicerInsertKind) => {
+		if (insertable && ods) {
+			toast.info(t("previewSheetSlicerOds"))
+		} else if (insertable) {
+			void openSlicerInsert(kind)
+		}
+	})
+
+	useEffect(
+		() =>
+			registerSlicerInsert(model, kind => {
+				onSlicerRequest(kind)
+			}),
+		[model]
+	)
+
+	const onIconsRequest = useEffectEvent(() => {
+		if (insertable) setIconsOpen(true)
+	})
+
+	useEffect(
+		() =>
+			registerIconsOpen(model, () => {
+				onIconsRequest()
+			}),
+		[model]
+	)
 
 	// The toolbar's Insert menu asks: the chooser opens in the commit of the click that asked (a user activation); the
 	// drive's picker shows while its request stands.
@@ -222,6 +364,15 @@ export function useSheetObjects({
 			if (done) {
 				selectObject(model, null)
 				gridRef.current?.focus()
+			}
+		})
+	}
+
+	// A group taken apart: its first member is selected.
+	const ungroup = (object: SheetDrawingObject): void => {
+		void run({ type: "drawing.ungroup", sheet: grid.sheet, key: object.key, stamp: object.stamp }).then(done => {
+			if (done) {
+				selectObject(model, { sheet: grid.sheet, key: object.key })
 			}
 		})
 	}
@@ -309,14 +460,36 @@ export function useSheetObjects({
 					}
 					onDelete={remove}
 					onActivate={object => {
-						// A chart opens its editor; any other object its alternative text, the one thing edited of it here.
+						// A chart opens its editor, a shape its text; any other object its alternative text.
 						if (object.kind === "chart" || object.kind === "chartex") {
 							onEditObject?.(object)
+						} else if (shapesEditable && object.kind === "shape") {
+							void editText(object)
 						} else if (editable) {
 							setAltFor(object)
 						}
 					}}
-					{...(renderChart === undefined ? {} : { renderGraphic: renderChart })}
+					renderGraphic={(object, width, height, scale) => {
+						if ((object.kind === "slicer" || object.kind === "timeline") && object.control !== undefined) {
+							const View = object.kind === "slicer" ? SheetSlicerView : SheetTimelineView
+
+							return (
+								<View
+									handle={handle}
+									sheet={grid.sheet}
+									name={object.control}
+									version={grid.state.version}
+									width={width}
+									height={height}
+									scale={scale}
+									usable={canEdit && !text}
+									run={run}
+								/>
+							)
+						}
+
+						return renderChart?.(object, width, height, scale)
+					}}
 					{...(bindings === undefined ? {} : { bindings })}
 					label={object => objectLabel(object, key => t(key))}
 				/>
@@ -325,6 +498,16 @@ export function useSheetObjects({
 			<>
 				{selectedObject === undefined ? null : (
 					<>
+						{selectedObject.kind === "shape" && !ods ? (
+							<ContextMenuItem
+								disabled={!editable}
+								onClick={() => {
+									void editText(selectedObject)
+								}}
+							>
+								{t("previewSheetShapeEditText")}
+							</ContextMenuItem>
+						) : null}
 						<ContextMenuItem
 							disabled={!editable}
 							onClick={() => {
@@ -333,6 +516,16 @@ export function useSheetObjects({
 						>
 							{t("previewSheetObjectAltText")}
 						</ContextMenuItem>
+						{selectedObject.kind === "group" && !ods ? (
+							<ContextMenuItem
+								disabled={!editable}
+								onClick={() => {
+									ungroup(selectedObject)
+								}}
+							>
+								{t("previewSheetObjectUngroup")}
+							</ContextMenuItem>
+						) : null}
 						<ContextMenuItem
 							disabled={!editable}
 							onClick={() => {
@@ -395,6 +588,46 @@ export function useSheetObjects({
 						onClose={closeDrive}
 					/>
 				) : null}
+				{iconsOpen ? (
+					<IconsDialog
+						onClose={() => {
+							setIconsOpen(false)
+						}}
+						onPick={(svg, name) => {
+							setIconsOpen(false)
+							void take(fileSource(new File([svg], `${name}.svg`, { type: "image/svg+xml" })), undefined, name)
+						}}
+					/>
+				) : null}
+				{slicerFor === null ? null : (
+					<InsertSlicerDialog
+						kind={slicerFor.kind}
+						source={slicerFor.source}
+						onClose={() => {
+							setSlicerFor(null)
+						}}
+						onInsert={fields => {
+							void insertSlicers(fields)
+						}}
+					/>
+				)}
+				{textFor === null ? null : (
+					<ShapeTextDialog
+						initial={textFor.text}
+						onClose={() => {
+							setTextFor(null)
+						}}
+						onApply={value => {
+							const { object } = textFor
+							// A text box just inserted is named by what the layout lists now.
+							const current =
+								model.layout(grid.sheet)?.extensions?.drawings?.objects.find(entry => entry.key === object.key) ?? object
+
+							setTextFor(null)
+							void run({ type: "drawing.text", sheet: grid.sheet, key: current.key, stamp: current.stamp, text: value })
+						}}
+					/>
+				)}
 				{altFor === null ? null : (
 					<InputDialog
 						open

@@ -9,11 +9,12 @@ import "@/lib/i18n"
 // bottom margins, Custom staying chosen, "Whole document" applying the section's setup everywhere, and a
 // refusal keeping the dialog open with why.
 
-const setup = vi.hoisted(() => ({ current: undefined as DocxCurrentPageSetup | undefined }))
+const setup = vi.hoisted(() => ({ current: undefined as DocxCurrentPageSetup | undefined, design: true }))
 
 vi.mock("@filen/office/core/docx/paged", async () => ({
 	...(await vi.importActual<typeof import("@filen/office/core/docx/paged")>("@filen/office/core/docx/paged")),
-	currentPageSetup: () => setup.current
+	currentPageSetup: () => setup.current,
+	pageDesignSupportedOf: () => setup.design
 }))
 
 const { DocxPageSetupDialog } = await import("@/features/preview/components/docxPageSetupDialog")
@@ -24,13 +25,16 @@ const LETTER: DocxCurrentPageSetup = {
 	// 1440 and 1441 twips both show as 1".
 	margins: { top: 1440, bottom: 1440, left: 1441, right: 1440, header: 720, footer: 720, gutter: 0 },
 	columns: { count: 1, space: 720, separator: false },
+	verticalAlignment: "top",
+	pageBorders: null,
 	mirrorMargins: false,
 	pageNumbers: { start: null, format: "decimal" },
 	lineNumbers: null
 }
 
-function renderDialog(applies = true) {
-	setup.current = LETTER
+function renderDialog(applies = true, current = LETTER, design = true) {
+	setup.current = current
+	setup.design = design
 
 	const execute = vi.fn(() => applies)
 	const onInputDone = vi.fn()
@@ -141,6 +145,41 @@ describe("DocxPageSetupDialog", () => {
 			orientation: "portrait",
 			margins: { top: 1440, bottom: 1440, left: 1441, right: 1440 },
 			columns: { count: 1 },
+			verticalAlignment: "top",
+			lineNumbers: null,
+			scope: "document"
+		})
+	})
+
+	it("keeps a document's Left columns where it keeps no page design, offering no other and sending none for Whole document", async () => {
+		// Word's Left preset over 6.5" of text.
+		const left = {
+			...LETTER,
+			margins: { ...LETTER.margins, left: 1440 },
+			columns: {
+				count: 2,
+				space: 720,
+				separator: false,
+				widths: [
+					{ width: 2640, space: 720 },
+					{ width: 6000, space: 0 }
+				]
+			}
+		}
+		const { execute } = renderDialog(true, left, false)
+
+		fireEvent.click(screen.getByRole("combobox", { name: "Columns" }))
+		expect(await screen.findByRole("option", { name: "Left" })).toBeTruthy()
+		expect(screen.queryByRole("option", { name: "Right" })).toBeNull()
+		fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" })
+		fireEvent.click(screen.getByRole("combobox", { name: "Apply to" }))
+		choose(await screen.findByRole("option", { name: "Whole document" }))
+		fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+		expect(execute).toHaveBeenCalledWith({
+			type: "page.setup",
+			size: { width: 12_240, height: 15_840 },
+			orientation: "portrait",
+			margins: { top: 1440, bottom: 1440, left: 1440, right: 1440 },
 			lineNumbers: null,
 			scope: "document"
 		})

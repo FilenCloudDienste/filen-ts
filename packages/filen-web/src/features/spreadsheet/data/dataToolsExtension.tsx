@@ -28,6 +28,7 @@ import {
 	ResizeTableDialog,
 	TextToColumnsDialog
 } from "@/features/spreadsheet/data/dataToolsDialogs"
+import { AdvancedFilterDialog, ConsolidateDialog, SubtotalDialog } from "@/features/spreadsheet/data/dataSummaryDialogs"
 import { sortTarget } from "@/features/spreadsheet/data/sortCommands"
 import { refusalKey } from "@/features/spreadsheet/lib/sheetMessages.logic"
 
@@ -50,6 +51,13 @@ type Open =
 	| { readonly type: "table"; readonly range: SheetRange; readonly header: boolean }
 	| { readonly type: "toRange"; readonly row: number; readonly col: number }
 	| { readonly type: "resize"; readonly row: number; readonly col: number; readonly range: SheetRange }
+	| { readonly type: "subtotal"; readonly range: SheetRange; readonly names: ReadonlyMap<number, string> }
+	| {
+			readonly type: "consolidate"
+			readonly at: { readonly row: number; readonly col: number }
+			readonly initial: { readonly sheet: number; readonly range: SheetRange } | null
+	  }
+	| { readonly type: "advancedFilter"; readonly list: SheetRange | null }
 
 const STYLE_GROUP_KEYS = {
 	light: "previewSheetTableStyleLight",
@@ -70,6 +78,41 @@ export function useSheetDataTools({ grid, kind, canEdit, text }: SheetDataToolsO
 
 	function refused(refusal: SheetRefusal): void {
 		toast.error(t(refusalKey(refusal, kind)), { id: refusal.reason })
+	}
+
+	function send(command: SheetCommand, done?: () => void): void {
+		void model.intent()
+		void model.command(command, false).then(
+			result => {
+				if (result.ok) {
+					done?.()
+
+					return
+				}
+
+				// Replacing the cells takes no second question.
+				if (
+					result.refusal.reason === "occupied" &&
+					(command.type === "data.textToColumns" || command.type === "data.consolidate" || command.type === "filter.advanced")
+				) {
+					replace.ask(() => {
+						void model.intent()
+						void model.command({ ...command, replace: true }, false).then(
+							replaced => {
+								if (replaced.ok) done?.()
+								else refused(replaced.refusal)
+							},
+							() => undefined
+						)
+					})
+
+					return
+				}
+
+				refused(result.refusal)
+			},
+			() => undefined
+		)
 	}
 
 	function cellText(row: number, col: number): string {
@@ -143,6 +186,57 @@ export function useSheetDataTools({ grid, kind, canEdit, text }: SheetDataToolsO
 		setOpen({ type: "split", range: column, samples })
 	}
 
+	async function openSubtotal(): Promise<void> {
+		const target = await dataTarget()
+
+		if (target === null || target.range.endRow <= target.range.startRow) {
+			toast.error(t("previewSheetSubtotalNeedsList"))
+
+			return
+		}
+
+		const names = new Map<number, string>()
+
+		for (let col = target.range.startCol; col <= Math.min(target.range.endCol, target.range.startCol + SAMPLED - 1); col++) {
+			names.set(col, cellText(target.range.startRow, col))
+		}
+
+		setOpen({ type: "subtotal", range: target.range, names })
+	}
+
+	function openConsolidate(): void {
+		const { sheet, selection } = model.getSnapshot()
+		const range = selection.ranges.length === 1 ? selection.ranges[0] : undefined
+		const single = range === undefined || (range.startRow === range.endRow && range.startCol === range.endCol)
+
+		setOpen({
+			type: "consolidate",
+			at: selection.active,
+			initial: single ? null : { sheet, range }
+		})
+	}
+
+	async function openAdvancedFilter(): Promise<void> {
+		const target = await sortTarget(model)
+
+		setOpen({ type: "advancedFilter", list: target?.range ?? null })
+	}
+
+	// Flash fill: the column of the active cell, over the data around it.
+	async function flashFill(): Promise<void> {
+		const { sheet, selection } = model.getSnapshot()
+		const { row, col } = selection.active
+		const region = await model.session.query("dataRegion", { sheet, row, col })
+
+		if (region.startCol === region.endCol) {
+			toast.error(t("previewSheetFlashFillNoData"))
+
+			return
+		}
+
+		send({ type: "fill.flash", sheet, range: region, col })
+	}
+
 	async function openTable(): Promise<void> {
 		const snapshot = model.getSnapshot()
 
@@ -161,38 +255,6 @@ export function useSheetDataTools({ grid, kind, canEdit, text }: SheetDataToolsO
 		}
 
 		setOpen({ type: "table", range: target.range, header: target.header })
-	}
-
-	function send(command: SheetCommand, done?: () => void): void {
-		void model.intent()
-		void model.command(command, false).then(
-			result => {
-				if (result.ok) {
-					done?.()
-
-					return
-				}
-
-				// Replacing the cells takes no second question.
-				if (result.refusal.reason === "occupied" && command.type === "data.textToColumns") {
-					replace.ask(() => {
-						void model.intent()
-						void model.command({ ...command, replace: true }, false).then(
-							replaced => {
-								if (replaced.ok) done?.()
-								else refused(replaced.refusal)
-							},
-							() => undefined
-						)
-					})
-
-					return
-				}
-
-				refused(result.refusal)
-			},
-			() => undefined
-		)
 	}
 
 	async function removeDuplicates(range: SheetRange, header: boolean, columns: number[]): Promise<void> {
@@ -229,7 +291,17 @@ export function useSheetDataTools({ grid, kind, canEdit, text }: SheetDataToolsO
 				textToColumns: () => {
 					void openSplit()
 				},
+				flashFill: () => {
+					void flashFill()
+				},
 				...(!text && {
+					subtotal: () => {
+						void openSubtotal()
+					},
+					consolidate: openConsolidate,
+					advancedFilter: () => {
+						void openAdvancedFilter()
+					},
 					formatAsTable: () => {
 						void openTable()
 					}
@@ -245,6 +317,10 @@ export function useSheetDataTools({ grid, kind, canEdit, text }: SheetDataToolsO
 				return true
 			case "textToColumns":
 				ribbon?.textToColumns()
+
+				return true
+			case "flashFill":
+				ribbon?.flashFill()
 
 				return true
 			case "formatAsTable":
@@ -333,6 +409,58 @@ export function useSheetDataTools({ grid, kind, canEdit, text }: SheetDataToolsO
 					onConfirm={() => {
 						close()
 						send({ type: "table.toRange", sheet, row: open.row, col: open.col })
+					}}
+				/>
+			)
+			break
+		case "subtotal":
+			dialog = (
+				<SubtotalDialog
+					range={open.range}
+					names={open.names}
+					onClose={close}
+					onRemoveAll={() => {
+						close()
+						send({ type: "data.removeSubtotals", sheet, range: open.range })
+					}}
+					onApply={choice => {
+						close()
+						send({
+							type: "data.subtotal",
+							sheet,
+							range: open.range,
+							...choice,
+							labels: { group: t("previewSheetSubtotalGroupLabel"), grand: t("previewSheetSubtotalGrandLabel") }
+						})
+					}}
+				/>
+			)
+			break
+		case "consolidate":
+			dialog = (
+				<ConsolidateDialog
+					sheets={grid.sheets}
+					sheet={sheet}
+					at={open.at}
+					initial={open.initial}
+					onClose={close}
+					onApply={choice => {
+						close()
+						send({ type: "data.consolidate", sheet, to: open.at, ...choice })
+					}}
+				/>
+			)
+			break
+		case "advancedFilter":
+			dialog = (
+				<AdvancedFilterDialog
+					sheets={grid.sheets}
+					sheet={sheet}
+					list={open.list}
+					onClose={close}
+					onApply={({ copyTo, ...choice }) => {
+						close()
+						send({ type: "filter.advanced", sheet, ...choice, ...(copyTo !== null && { copyTo }) })
 					}}
 				/>
 			)

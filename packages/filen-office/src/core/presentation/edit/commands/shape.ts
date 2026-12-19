@@ -1,6 +1,6 @@
 import { EMU_PER_PX } from "../../../drawingml/reader"
 import { HANDLE_PLACES, type DrawingHandle } from "../../../docx/objects/hits"
-import type { Action, ConnectionEnd, Geometry, ShapeConnection, ShapeLocks, ShapeRef, SlideRef, Xfrm } from "../../model"
+import type { Action, ConnectionEnd, Geometry, PresetGeometry, ShapeConnection, ShapeLocks, ShapeRef, SlideRef, Xfrm } from "../../model"
 import { FULL_TURN, ownDelta, ownThrough } from "../../groupSpace"
 import type { DeckOp } from "../ops"
 import { presentationHref, xmlSafeText } from "../xmlText"
@@ -24,6 +24,8 @@ export interface PlacedShape {
 	// A connector's route of its own (an ODF connector's svg:d), whose ends need not be its box's corners: dragging an
 	// end re-routes it.
 	readonly route?: Geometry
+	// A preset outline with adjust handles: the preset and the a:avLst values it overrides.
+	readonly adjust?: PresetGeometry
 	// A group member's: its enclosing groups' own boxes, outermost first (groupSpace.ts). Its `xfrm` is the box as it
 	// shows on the slide; the op writes it back in the group's child space.
 	readonly space?: readonly Xfrm[]

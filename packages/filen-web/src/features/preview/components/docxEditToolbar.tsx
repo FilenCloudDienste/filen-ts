@@ -12,6 +12,7 @@ import {
 	CopyIcon,
 	FileCogIcon,
 	ImageIcon,
+	LanguagesIcon,
 	ItalicIcon,
 	ListIcon,
 	ListIndentDecreaseIcon,
@@ -21,11 +22,15 @@ import {
 	MoveHorizontalIcon,
 	PanelLeftIcon,
 	PilcrowIcon,
+	PilcrowLeftIcon,
+	PilcrowRightIcon,
 	Redo2Icon,
 	RemoveFormattingIcon,
+	RulerIcon,
 	ScissorsIcon,
 	SearchIcon,
 	SmartphoneIcon,
+	StampIcon,
 	StrikethroughIcon,
 	TypeIcon,
 	UnderlineIcon,
@@ -79,8 +84,10 @@ import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.lo
 import { DocxBreaksMenu } from "@/features/preview/components/docxInsertMenu"
 import { DocxListMenu, type DocxListMenuKind } from "@/features/preview/components/docxListMenus"
 import { DocxBordersMenu, DocxParagraphShadingButton } from "@/features/preview/components/docxParagraphBorders"
+import { DocxPageColorButton } from "@/features/preview/components/docxPageDesign"
 import { docxInsertGroups, docxReferencesGroups, docxReviewGroups, docxTableGroups } from "@/features/preview/components/docxRibbonGroups"
 import type { DocxProtectionControls } from "@/features/preview/components/docxRestrictEditing"
+import type { DocxTableBorderTools } from "@/features/preview/components/docxTableMenu"
 import { reflowCommands } from "@/features/preview/components/docxReflow.logic"
 import {
 	DOCX_ZOOM_FITS,
@@ -164,8 +171,17 @@ const BREAKS = [...INSERT_SLOT, ...LAYOUT_SLOT]
 const LINE_SPACING = COMMAND_LABELS["paragraph.lineSpacing"] !== undefined
 const PARAGRAPH_DIALOG = COMMAND_LABELS["paragraph.indent"] !== undefined || COMMAND_LABELS["paragraph.spacing"] !== undefined
 const PAGE_SETUP = COMMAND_LABELS["page.setup"] !== undefined
+const PAGE_COLOR = COMMAND_LABELS["page.color"] !== undefined
+const WATERMARK = COMMAND_LABELS["page.watermark"] !== undefined
 const BORDERS = COMMAND_LABELS["paragraph.borders"] !== undefined
 const SHADING = COMMAND_LABELS["paragraph.shading"] !== undefined
+const LANGUAGE = COMMAND_LABELS["language.set"] !== undefined
+// Home > Paragraph's Left-to-Right and Right-to-Left Text Direction buttons.
+const DIRECTIONS = (["paragraph.leftToRight", "paragraph.rightToLeft"] as const).flatMap(type => {
+	const label = COMMAND_LABELS[type]
+
+	return label === undefined ? [] : [{ type, label, rtl: type === "paragraph.rightToLeft" }]
+})
 
 // A button's width with its gap, a dropdown trigger's, as the browsers lay them out (ribbonFit's estimates).
 const BUTTON = 30
@@ -222,8 +238,12 @@ export interface DocxEditToolbarProps {
 	stylesPane?: { open: boolean; onChange: (open: boolean) => void } | undefined
 	fonts: readonly DocxFontChoice[]
 	theme: readonly (readonly DocxSwatch[])[]
+	// The page colour in effect (Layout > Page Color): six hex digits, "" for none.
+	pageColor: string
 	painter: DocxPainterState
 	onPainterCancel: () => void
+	// The Table tab's pen and Border Painter.
+	tableBorders?: DocxTableBorderTools | undefined
 	// Every field shows its code (view.fieldCodes).
 	fieldCodes: boolean
 	// Formatting marks are shown (view.formattingMarks, Show/Hide ¶).
@@ -231,6 +251,8 @@ export interface DocxEditToolbarProps {
 	// Word's Navigation pane: shown or not (View ▸ Navigation pane), and its search (Home ▸ Find, as Ctrl+F); without
 	// it Find opens the find bar.
 	navigation?: { open: boolean; onChange: (open: boolean) => void; onSearch: () => void } | undefined
+	// The rulers: shown or not (View ▸ Ruler); absent where the view has none.
+	ruler?: { shown: boolean; onChange: (shown: boolean) => void } | undefined
 	// The status bar's word count and the Word Count dialog it opens (Review ▸ Word count too).
 	words?: { store: DocxWordCountStore; onOpen: () => void } | undefined
 	// The input request channel the tabs take part in (docxEditor.logic.ts DocxInputRequest).
@@ -319,6 +341,40 @@ function FormattingMarksButton({
 			}}
 		>
 			<PilcrowIcon />
+		</TooltipIconButton>
+	)
+}
+
+// A text direction button, pressed while the paragraphs read in its direction.
+function DirectionButton({
+	type,
+	label,
+	rtl,
+	pressed,
+	disabled,
+	execute
+}: {
+	type: "paragraph.leftToRight" | "paragraph.rightToLeft"
+	label: PreviewKey
+	rtl: boolean
+	pressed: boolean
+	disabled: boolean
+	execute: (command: DocxEditorCommand) => void
+}) {
+	const { t } = useTranslation("preview")
+
+	return (
+		<TooltipIconButton
+			label={t(label)}
+			disabled={disabled}
+			pressed={pressed}
+			className={cn(pressed && "bg-accent text-foreground")}
+			onMouseDown={keepFocus}
+			onClick={() => {
+				execute({ type })
+			}}
+		>
+			{rtl ? <PilcrowLeftIcon /> : <PilcrowRightIcon />}
 		</TooltipIconButton>
 	)
 }
@@ -857,7 +913,7 @@ export function DocxEditToolbar(props: DocxEditToolbarProps) {
 					label: t("previewDocxRibbonParagraph"),
 					icon: PilcrowIcon,
 					width:
-						(LISTS.length + ALIGN.length) * BUTTON +
+						(LISTS.length + ALIGN.length + DIRECTIONS.length) * BUTTON +
 						3 * MENU +
 						(LINE_SPACING ? MENU : 0) +
 						(PARAGRAPH_DIALOG ? BUTTON : 0) +
@@ -869,6 +925,15 @@ export function DocxEditToolbar(props: DocxEditToolbarProps) {
 						<>
 							{LISTS.map(command => listButton(command))}
 							{ALIGN.map(button)}
+							{DIRECTIONS.map(direction => (
+								<DirectionButton
+									key={direction.type}
+									{...direction}
+									pressed={snapshot?.values.direction === (direction.rtl ? "rtl" : "ltr")}
+									disabled={commandOff(direction.type)}
+									execute={execute}
+								/>
+							))}
 							{lineSpacingMenu}
 							{SHADING ? (
 								<DocxParagraphShadingButton
@@ -963,6 +1028,40 @@ export function DocxEditToolbar(props: DocxEditToolbarProps) {
 				})
 			}
 
+			if (PAGE_COLOR || WATERMARK) {
+				groups.push({
+					id: "pageBackground",
+					label: t("previewDocxRibbonPageBackground"),
+					icon: FileCogIcon,
+					width: (PAGE_COLOR ? 48 : 0) + (WATERMARK ? 112 : 0),
+					priority: 5,
+					single: !(PAGE_COLOR && WATERMARK),
+					content: (
+						<>
+							{PAGE_COLOR ? (
+								<DocxPageColorButton
+									color={props.pageColor}
+									theme={props.theme}
+									disabled={commandOff("page.color")}
+									execute={props.execute}
+								/>
+							) : null}
+							{WATERMARK ? (
+								<RibbonButton
+									label={t("previewDocxWatermark")}
+									icon={<StampIcon />}
+									text={t("previewDocxWatermark")}
+									disabled={commandOff("page.watermark")}
+									onClick={() => {
+										props.requestInput("page.watermark")
+									}}
+								/>
+							) : null}
+						</>
+					)
+				})
+			}
+
 			groups.push(
 				{
 					id: "breaks",
@@ -994,21 +1093,36 @@ export function DocxEditToolbar(props: DocxEditToolbarProps) {
 		case "review": {
 			const words = props.words
 
-			if (words !== undefined) {
+			if (words !== undefined || LANGUAGE) {
 				groups.push({
 					id: "proofing",
 					label: t("previewDocxRibbonProofing"),
 					icon: WholeWordIcon,
-					width: 116,
+					width: (words === undefined ? 0 : 116) + (LANGUAGE ? 104 : 0),
 					priority: 1,
-					single: true,
+					single: words === undefined || !LANGUAGE,
 					content: (
-						<RibbonButton
-							label={t("previewDocxWordCountTitle")}
-							icon={<WholeWordIcon />}
-							text={t("previewDocxWordCountTitle")}
-							onClick={words.onOpen}
-						/>
+						<>
+							{words === undefined ? null : (
+								<RibbonButton
+									label={t("previewDocxWordCountTitle")}
+									icon={<WholeWordIcon />}
+									text={t("previewDocxWordCountTitle")}
+									onClick={words.onOpen}
+								/>
+							)}
+							{LANGUAGE ? (
+								<RibbonButton
+									label={t("previewDocxLanguage")}
+									icon={<LanguagesIcon />}
+									text={t("previewDocxLanguage")}
+									disabled={commandOff("language.set")}
+									onClick={() => {
+										props.requestInput("language.set")
+									}}
+								/>
+							) : null}
+						</>
 					)
 				})
 			}
@@ -1090,17 +1204,30 @@ export function DocxEditToolbar(props: DocxEditToolbarProps) {
 			}
 
 			const navigation = props.navigation
+			const ruler = props.ruler
+			const shows = [fieldCodes, navigation, ruler].filter(item => item !== undefined).length
 
-			if (fieldCodes !== undefined || navigation !== undefined) {
+			if (shows > 0) {
 				groups.push({
 					id: "show",
 					label: t("previewOfficeRibbonShow"),
 					icon: CodeIcon,
-					width: (fieldCodes === undefined ? 0 : 150) + (navigation === undefined ? 0 : 160),
+					width: (fieldCodes === undefined ? 0 : 150) + (navigation === undefined ? 0 : 160) + (ruler === undefined ? 0 : 100),
 					priority: 1,
-					single: fieldCodes === undefined || navigation === undefined,
+					single: shows === 1,
 					content: (
 						<>
+							{ruler === undefined ? null : (
+								<RibbonButton
+									label={t("previewDocxRuler")}
+									icon={<RulerIcon />}
+									text={t("previewDocxRuler")}
+									pressed={ruler.shown}
+									onClick={() => {
+										ruler.onChange(!ruler.shown)
+									}}
+								/>
+							)}
 							{navigation === undefined ? null : (
 								<RibbonButton
 									label={t("previewDocxNavigationPane")}
@@ -1132,7 +1259,7 @@ export function DocxEditToolbar(props: DocxEditToolbarProps) {
 			break
 		}
 		case "table":
-			groups.push(...docxTableGroups({ ...slotProps(TABLE_SLOT), theme: props.theme }, t))
+			groups.push(...docxTableGroups({ ...slotProps(TABLE_SLOT), theme: props.theme, borders: props.tableBorders }, t))
 			break
 		case "picture":
 			groups.push({

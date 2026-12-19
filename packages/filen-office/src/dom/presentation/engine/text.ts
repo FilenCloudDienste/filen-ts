@@ -2,6 +2,7 @@ import { reviveNotesFor } from "./edit"
 import type { FontRequest } from "../../../core/fonts/index"
 import type { Slicing } from "../../../core/opc/index"
 import { findShape } from "../../../core/presentation/edit/changes"
+import { levelSeed, passesOn } from "../../../core/presentation/edit/levelStyle"
 import {
 	PresentationError,
 	type Refused,
@@ -17,7 +18,7 @@ import { resolveShape } from "../../../core/presentation/inherit"
 import { refitNormAutofit, spAutoFitXfrm } from "../../../core/presentation/text/autofit"
 import { turnOf } from "../../../core/presentation/text/vertical"
 import { fontRequests, layoutBody, type LayoutOptions, type TextEnvironment } from "../../../core/presentation/text/body"
-import { resolveBody, type BodyContext } from "../../../core/presentation/text/resolve"
+import { chainParaProps, resolveBody, type BodyContext } from "../../../core/presentation/text/resolve"
 import { transferableLayout } from "../../../core/presentation/text/transfer"
 import type { CallContext, EngineSession, TextCapability } from "../engine"
 import { writeTextMailbox } from "../textMailbox"
@@ -226,15 +227,20 @@ async function textSeedHeld(context: CallContext, shape: ShapeRef, services: Tex
 	await found.prepare(fontRequests(resolved))
 
 	const result = layoutBody(resolved, found.box, found.environment, found.options)
+	// A layout's or master's placeholder: its level formatting as its text's own (edit/levelStyle.ts).
+	const seeded = cellModel === undefined && node !== undefined && passesOn(session.deck, node, model) ? levelSeed(body) : { body }
 
 	return {
 		shape,
 		revision: found.revision,
-		body,
+		body: seeded.body,
+		...(seeded.levels === undefined ? {} : { levels: seeded.levels }),
 		resolved: resolved.paragraphs.map(paragraph => ({
 			pPr: paragraph.pPr,
 			runs: paragraph.runs.map((run): RunProps => (run.kind === "opaque" ? paragraph.defRPr : run.rPr))
 		})),
+		// Under the body the editor holds: a placeholder's level formatting moved onto its text is no longer its list's.
+		chain: Array.from({ length: 9 }, (_, level) => chainParaProps(found.context, seeded.body.lstStyle, level)),
 		page: result.page,
 		layout: transferableLayout(result),
 		matrix: layer.textMatrix ?? cellMatrix(layer, cell) ?? layer.matrix

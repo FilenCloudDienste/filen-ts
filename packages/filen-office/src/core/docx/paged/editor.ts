@@ -24,6 +24,7 @@ import {
 } from "../edit/index"
 import { writesUnholdableText } from "../edit/commands/base"
 import { commandAllowed } from "../edit/protection"
+import { withTableGeometry } from "../edit/tables/laid"
 import { docStyleChanges } from "../edit/styleChanges"
 import type { DocxStyles } from "../styles/styles"
 import { hostStories } from "../forms/sessions"
@@ -45,8 +46,9 @@ import type { StoryTemplate } from "../stories/clone"
 import { DocumentEdits, foldTransactions, StoryEdits, type PendingChange, type StoryChange, type TopEntry } from "./edits"
 import { PagedGeometry, type Affinity, type CaretBox, type HitResult, type PageRect } from "./geometry"
 import { DocumentHistory } from "./history"
-import { hitObject, type ObjectHit } from "./objects"
+import { hitObject, type ObjectHit, type ObjectHitKind } from "./objects"
 import { PageIndex } from "./pages"
+import { countSession, type DocxTextCount } from "./queries"
 
 // Paged editing of a document, headless: an editing session whose document the layout follows edit by
 // edit (only the pages that change are laid out again: the ones in view within the edit's task, the rest in
@@ -649,9 +651,9 @@ export class PagedEditor {
 	}
 
 	// The object (a picture, a content control...) at page point (x, y), as the features find them. `zoom`:
-	// screen px per page px (providers whose grab distance is a screen distance use it).
-	hitObject(page: number, x: number, y: number, zoom = 1): ObjectHit | undefined {
-		return hitObject(this, page, x, y, zoom)
+	// screen px per page px (providers whose grab distance is a screen distance use it); `accept`: the kinds asked for.
+	hitObject(page: number, x: number, y: number, zoom = 1, accept?: (kind: ObjectHitKind) => boolean): ObjectHit | undefined {
+		return hitObject(this, page, x, y, zoom, accept)
 	}
 
 	// Hears a user edit any story's session refused (DocxEditorSession.onRefused).
@@ -740,6 +742,11 @@ export class PagedEditor {
 	// Page `index` as shown, evicted or not: its number, section, size and sources, without laying it out.
 	pageInfo(index: number): PageDisplayList | undefined {
 		return this.shown[index]
+	}
+
+	// The body's words and characters in the revision view shown (kept per document state).
+	bodyCount(): Promise<DocxTextCount> {
+		return countSession(this.body.session, this.edits.view)
 	}
 
 	// Pages [first, last] with what they show, for a reader that keeps none of them: evicted ones are laid out again
@@ -913,7 +920,8 @@ export class PagedEditor {
 			let done: boolean
 
 			try {
-				done = this.session.execute(command)
+				// What the pages show of a table, for the commands that keep it.
+				done = this.session.execute(withTableGeometry(this, command))
 			} finally {
 				this.commandRunning = false
 			}
@@ -1022,14 +1030,42 @@ export class PagedEditor {
 		return !story.session.readOnly && redoDepth(story.session.state) > 0
 	}
 
+	// Runs `run`, a command editing several stories, as one undo step; when it returns false, what it changed is
+	// taken back.
+	groupHistory(run: () => boolean): boolean {
+		return this.history.group(run, story => {
+			story.session.execute({ type: "history.undo" })
+		})
+	}
+
 	// Undoes (or redoes) the most recent edit in whichever story it was, entering that story when it is on the
 	// pages.
 	private step(undo: boolean): boolean {
 		if (this.body.session.readOnly) return false
 
-		const story = undo ? this.history.nextUndo(entry => this.undoable(entry)) : this.history.nextRedo(entry => this.redoable(entry))
+		const step = undo ? this.history.nextUndo(entry => this.undoable(entry)) : this.history.nextRedo(entry => this.redoable(entry))
 
-		if (story === undefined) return false
+		if (step === undefined) return false
+
+		const story = step[0] as EditedStory
+
+		// One command's edits of several stories go back together, each where it is (the last made first). With the
+		// body among them, the story being edited may lose the reference showing it: back to the body, as an undo of the body's alone goes.
+		if (step.length > 1) {
+			let done = false
+
+			if (this.active !== this.body && step.includes(this.body)) this.exitStory()
+
+			this.history.stepped(undo, () => {
+				for (let k = 0; k < step.length; k++) {
+					const entry = step[undo ? step.length - 1 - k : k] as EditedStory
+
+					if (entry.session.execute({ type: undo ? "history.undo" : "history.redo" })) done = true
+				}
+			})
+
+			return done
+		}
 
 		// A story no page shows (a comment, a note nothing refers to yet) is undone where it is.
 		if (

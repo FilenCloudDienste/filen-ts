@@ -79,7 +79,8 @@ function filterPlan(document: XlsxDocument, source: OdsSource): { replaced: Map<
 }
 const SETTINGS = "settings.xml"
 
-// settings.xml where a sheet's view or the active sheet changed (renamed sheets keep theirs), null when it stays.
+// settings.xml where a sheet's view, the active sheet or the calculation mode changed (renamed sheets keep theirs), null
+// when it stays.
 async function settingsChange(document: XlsxDocument, source: OdsSource): Promise<{ bytes: Uint8Array; fresh: boolean } | null> {
 	const entry = source.odf.archive.get(SETTINGS)
 
@@ -112,12 +113,16 @@ async function settingsChange(document: XlsxDocument, source: OdsSource): Promis
 	const readBack = document.workbook.sheets.find(sheet => stated !== undefined && sheet.name === stated) ?? document.workbook.sheets[0]
 	const activeChanged = active?.id !== sourceActive?.id || active?.name !== sourceActive?.name || readBack?.id !== sourceActive?.id
 
-	if (!activeChanged && !renamed && sheets.every(sheet => !sheet.changed)) return null
+	// LibreOffice's AutoCalculate, where the calculation mode changed.
+	const autoCalculate = document.workbook.calc.mode !== "manual"
+	const calculation = autoCalculate === source.settings.autoCalculate ? undefined : autoCalculate
+
+	if (!activeChanged && !renamed && calculation === undefined && sheets.every(sheet => !sheet.changed)) return null
 
 	// A package without settings.xml gets one (and its manifest entry) once a view is to be kept.
 	const bytes =
 		entry === undefined ? encodeUtf8(emptySettings(source.version ?? source.odf.facts.version)) : await source.odf.archive.read(entry)
-	const written = writeSettings(bytes, active?.name ?? "", activeChanged || entry === undefined, sheets)
+	const written = writeSettings(bytes, active?.name ?? "", activeChanged || entry === undefined, sheets, calculation)
 
 	return written === null ? null : { bytes: written, fresh: entry === undefined }
 }

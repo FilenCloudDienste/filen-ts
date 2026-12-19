@@ -14,12 +14,16 @@ import {
 	type Effect,
 	type EffectList,
 	type FillProps,
+	type FontRef,
 	type Geometry,
 	type LineEnd,
-	type LineProps
+	type LineProps,
+	type Refused,
+	type RunProps
 } from "../model"
 import type { RenderServices } from "./services"
 import type { PictureAdjust } from "../edit/ops"
+import { isRefused } from "../refusal"
 
 // The scratch document of one slide: resolved DrawingML elements written as markup, parsed once, and handed to the
 // shared shape converter. Copied source groups are re-serialized with one prefix per namespace group (Strict URIs
@@ -319,8 +323,9 @@ function lineEnd(name: string, end: LineEnd | undefined): string {
 	return end === undefined ? "" : `<a:${name}${attribute("type", end.type)}${attribute("w", end.w)}${attribute("len", end.len)}/>`
 }
 
-export function lineXml(line: LineProps | "none", image: Parameters<typeof fillXml>[1]): string {
-	if (line === "none") return "<a:ln><a:noFill/></a:ln>"
+// a:ln, or the element `tag` of its type (a:uLn).
+export function lineXml(line: LineProps | "none", image: Parameters<typeof fillXml>[1], tag = "a:ln"): string {
+	if (line === "none") return `<${tag}><a:noFill/></${tag}>`
 
 	let dash = ""
 
@@ -335,7 +340,7 @@ export function lineXml(line: LineProps | "none", image: Parameters<typeof fillX
 	const join = line.join === undefined ? "" : line.join === "miter" ? "<a:miter/>" : `<a:${line.join}/>`
 	const fill = line.fill === undefined ? "" : fillXml(line.fill, image)
 
-	return `<a:ln${attribute("w", line.w)}${attribute("cap", line.cap)}${attribute("cmpd", line.compound)}${attribute("algn", line.align)}>${fill}${dash}${join}${lineEnd("headEnd", line.head)}${lineEnd("tailEnd", line.tail)}</a:ln>`
+	return `<${tag}${attribute("w", line.w)}${attribute("cap", line.cap)}${attribute("cmpd", line.compound)}${attribute("algn", line.align)}>${fill}${dash}${join}${lineEnd("headEnd", line.head)}${lineEnd("tailEnd", line.tail)}</${tag}>`
 }
 
 function effectXml(effect: Effect): string {
@@ -358,6 +363,97 @@ function effectXml(effect: Effect): string {
 
 export function effectsXml(effects: EffectList): string {
 	return `<a:effectLst>${effects.effects.map(effectXml).join("")}</a:effectLst>`
+}
+
+const EFFECT_ORDER: readonly Effect["kind"][] = ["blur", "glow", "innerShdw", "outerShdw", "prstShdw", "reflection", "softEdge"]
+
+// a:effectLst in schema order (CT_EffectList is a sequence).
+export function effectListXml(effects: EffectList): string {
+	const sorted = [...effects.effects].sort((a, b) => EFFECT_ORDER.indexOf(a.kind) - EFFECT_ORDER.indexOf(b.kind))
+
+	return effectsXml({ effects: sorted })
+}
+
+// A run attribute: a number that is not finite is left out.
+function runAttribute(name: string, value: string | number | boolean | undefined): string {
+	return typeof value === "number" && !Number.isFinite(value) ? "" : attribute(name, value)
+}
+
+export function fontRefXml(tag: string, font: FontRef | undefined): string {
+	if (font === undefined) return ""
+
+	return `<a:${tag}${attribute("typeface", font.typeface)}${attribute("panose", font.panose)}${runAttribute("pitchFamily", font.pitchFamily)}${runAttribute("charset", font.charset)}/>`
+}
+
+// How a writer of a:rPr writes a fill and a line (a picture names its image as the part it is written into relates it).
+export interface RunPaintWriters {
+	readonly fill: (fill: FillProps | "none") => string | Refused
+	readonly line: (line: LineProps | "none", tag: string) => string | Refused
+}
+
+// The modelled attributes of a:rPr (CT_TextCharacterProperties, ECMA-376 §21.1.2.3.9) and its children before its
+// actions (a:hlinkClick, a:hlinkMouseOver), in schema order.
+export function runPropsMarkup(
+	props: RunProps,
+	writers: RunPaintWriters
+): { readonly attributes: string; readonly children: string } | Refused {
+	const attributes =
+		`${runAttribute("lang", props.lang)}${runAttribute("altLang", props.altLang)}${runAttribute("sz", props.sz)}${runAttribute("b", props.b)}${runAttribute("i", props.i)}` +
+		`${runAttribute("u", props.u)}${runAttribute("strike", props.strike)}${runAttribute("kern", props.kern)}${runAttribute("cap", props.cap)}${runAttribute("spc", props.spc)}` +
+		`${runAttribute("baseline", props.baseline)}${runAttribute("noProof", props.noProof)}`
+	const parts: (string | Refused)[] = [
+		props.ln === undefined ? "" : writers.line(props.ln, "a:ln"),
+		props.fill === undefined ? "" : writers.fill(props.fill),
+		props.effects === undefined ? "" : effectListXml(props.effects),
+		props.highlight === undefined ? "" : `<a:highlight>${colorXml(props.highlight)}</a:highlight>`,
+		props.uLn === "text" ? "<a:uLnTx/>" : props.uLn === undefined ? "" : writers.line(props.uLn, "a:uLn"),
+		props.uFill === "text" ? "<a:uFillTx/>" : props.uFill === undefined ? "" : wrapped("a:uFill", writers.fill(props.uFill)),
+		fontRefXml("latin", props.latin) + fontRefXml("ea", props.ea) + fontRefXml("cs", props.cs) + fontRefXml("sym", props.sym)
+	]
+	let children = ""
+
+	for (const part of parts) {
+		if (isRefused(part)) return part
+
+		children += part
+	}
+
+	return { attributes, children }
+}
+
+function wrapped(tag: string, inner: string | Refused): string | Refused {
+	return isRefused(inner) ? inner : `<${tag}>${inner}</${tag}>`
+}
+
+function hasPicture(fill: FillProps | "none" | "text" | undefined): boolean {
+	return fill !== undefined && fill !== "none" && fill !== "text" && fill.kind === "picture"
+}
+
+// Run properties as they stand outside any part (no relationships): without a picture fill or line and without
+// actions, which name what a part relates.
+export function standaloneRunProps(props: RunProps): RunProps {
+	const { hlinkClick: _click, hlinkMouseOver: _hover, fill, ln, uLn, uFill, ...rest } = props
+	const lineFill = (line: LineProps | "none" | "text" | undefined): boolean =>
+		line !== undefined && line !== "none" && line !== "text" && hasPicture(line.fill)
+
+	return {
+		...rest,
+		...(fill === undefined || hasPicture(fill) ? {} : { fill }),
+		...(ln === undefined || lineFill(ln) ? {} : { ln }),
+		...(uLn === undefined || lineFill(uLn) ? {} : { uLn }),
+		...(uFill === undefined || hasPicture(uFill) ? {} : { uFill })
+	}
+}
+
+// a:rPr of standaloneRunProps, its prefix declared on it.
+export function standaloneRunPropsXml(props: RunProps): string {
+	const markup = runPropsMarkup(standaloneRunProps(props), {
+		fill: value => fillXml(value, () => undefined),
+		line: (value, tag) => lineXml(value, () => undefined, tag)
+	})
+	const open = `<a:rPr xmlns:a="${TRANSITIONAL.get(D.A)?.[1] ?? ""}"${isRefused(markup) ? "" : markup.attributes}`
+
+	return isRefused(markup) || markup.children === "" ? `${open}/>` : `${open}>${markup.children}</a:rPr>`
 }
 
 function point(coords: Float64Array, at: number): string {

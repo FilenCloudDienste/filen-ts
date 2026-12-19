@@ -237,7 +237,7 @@ export const FORM_DESIGN_COMMANDS: PdfCommandTable<PdfFormDesignCommands> = {
 		run: (context, args) => {
 			requirePage(context, args.page)
 			refused(() => {
-				moveFormField(context.page(args.page), args.widget, args.rect)
+				moveFormField(context.document, context.page(args.page), args.widget, args.rect)
 			})
 
 			return [args.page]

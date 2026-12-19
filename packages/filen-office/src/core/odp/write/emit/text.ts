@@ -191,6 +191,21 @@ function fieldElement(type: string): string | undefined {
 	return undefined
 }
 
+// Whether a text link has an ODF form (hrefOf): a link, a page, a relative jump; a custom show, a medium and a jump to
+// the end or the last viewed page have none.
+export function odpWritesLink(action: Action): boolean {
+	switch (action.kind) {
+		case "url":
+		case "refused":
+		case "slide":
+			return true
+		case "internal":
+			return action.jump !== "end" && action.jump !== "lastViewed"
+		default:
+			return false
+	}
+}
+
 function hrefOf(action: Action, scope: TextWriteScope): string | Refused {
 	switch (action.kind) {
 		case "url":
@@ -451,6 +466,8 @@ function writeRuns(scope: TextWriteScope, paragraph: Paragraph, base: RunProps):
 		cursor.out += open
 
 		switch (run.kind) {
+			// An equation has no ODF text form (Impress holds formulas as objects): its characters.
+			case "math":
 			case "r": {
 				const failed = writeChars(cursor, run.text, index === lastText)
 

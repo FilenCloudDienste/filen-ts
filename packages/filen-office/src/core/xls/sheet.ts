@@ -179,6 +179,34 @@ export interface XlsSetup {
 	readonly footerMargin: number
 }
 
+// The SpreadsheetML sheetProtection switches past objects and scenarios (ECMA-376 §18.3.1.85), true where the action
+// is locked, with the value each has when its attribute is left out; in BrtSheetProtection's flag order.
+export const XLS_PROTECTION_LOCKS = {
+	formatCells: true,
+	formatColumns: true,
+	formatRows: true,
+	insertColumns: true,
+	insertRows: true,
+	insertHyperlinks: true,
+	deleteColumns: true,
+	deleteRows: true,
+	selectLockedCells: false,
+	sort: true,
+	autoFilter: true,
+	pivotTables: true,
+	selectUnlockedCells: false
+} as const
+
+export type XlsProtectionLock = keyof typeof XLS_PROTECTION_LOCKS
+
+export interface XlsProtection {
+	readonly password: number
+	readonly objects: boolean
+	readonly scenarios: boolean
+	// Unset: every lock at its default.
+	readonly locks?: Readonly<Record<XlsProtectionLock, boolean>>
+}
+
 export interface XlsSheet {
 	readonly bound: XlsBoundSheet
 	readonly cells: CellTable
@@ -197,7 +225,7 @@ export interface XlsSheet {
 	readonly view: XlsView
 	header: string
 	footer: string
-	protection: { readonly password: number; readonly objects: boolean; readonly scenarios: boolean } | null
+	protection: XlsProtection | null
 	autoFilter: boolean
 	readonly margins: { left?: number; right?: number; top?: number; bottom?: number }
 	setup: XlsSetup | null
@@ -210,6 +238,8 @@ export interface XlsSheet {
 	printHeadings: boolean
 	readonly rowBreaks: number[]
 	readonly colBreaks: number[]
+	// The sheet tab's color (an icv or an extended color).
+	tabColor: number | undefined
 }
 
 // What the sheets of one workbook share as they are read: the strings they add after the shared ones (a formula's
@@ -275,20 +305,21 @@ export function newSheet(bound: XlsBoundSheet): XlsSheet {
 		printGrid: false,
 		printHeadings: false,
 		rowBreaks: [],
-		colBreaks: []
+		colBreaks: [],
+		tabColor: undefined
 	}
 }
 
-// A cell whose formula is a shared, array or data table formula (PtgExp, PtgTbl): the key (row * 256 + column) of the
+// A cell whose formula is a shared, array or data table formula (PtgExp, PtgTbl): the key (row * columns + column) of the
 // cell it names, the cell whose FORMULA record the SHRFMLA, ARRAY or TABLE record follows.
-interface Following {
+export interface Following {
 	readonly index: number
 	readonly row: number
 	readonly col: number
 	readonly key: number
 }
 
-type Block =
+export type Block =
 	| { readonly kind: "shared"; readonly tokens: Uint8Array; readonly extra: Uint8Array }
 	| { readonly kind: "array"; readonly text: string | undefined; readonly ref: string }
 	| { readonly kind: "table"; readonly formula: XlsFormula }
@@ -843,7 +874,7 @@ export function readSheet(stream: Uint8Array, bound: XlsBoundSheet, state: XlsRe
 // The formulas of cells that name a shared, array or data table formula. A shared formula's cells become one
 // SpreadsheetML shared formula: its first cell in reading order holds the text and the range of the cells, the others
 // its index. The first cell of an array formula or data table holds it; its other cells keep their values.
-function resolveFollowing(
+export function resolveFollowing(
 	sheet: XlsSheet,
 	following: readonly Following[],
 	blocks: ReadonlyMap<number, Block>,
@@ -863,7 +894,7 @@ function resolveFollowing(
 		}
 
 		if (block.kind !== "shared") {
-			if (cell.key !== cell.row * 256 + cell.col) continue
+			if (cell.key !== cell.row * globals.columns + cell.col) continue
 			if (block.kind === "array") {
 				if (block.text === undefined) unread(1)
 				else sheet.formulas.set(cell.index, { kind: "array", text: block.text, ref: block.ref })
@@ -901,7 +932,7 @@ function resolveFollowing(
 			}
 		}
 
-		const text = decompileFormula(block.tokens, block.extra, globals, master)
+		const text = decompileFormula(block.tokens, block.extra, globals, master, globals.dialect)
 
 		if (text === undefined) {
 			unread(cells.length)

@@ -22,6 +22,8 @@ export function saveAsXlsxBodyKey(kind: SheetFileKind): PreviewKey {
 		return "previewSheetSaveAsXlsxTextBody"
 	}
 
+	if (kind === "xlsb") return "previewSheetSaveAsXlsxXlsbBody"
+
 	return kind === "xlt" ? "previewSheetSaveAsXlsxXltBody" : "previewSpreadsheetSaveAsXlsxBody"
 }
 

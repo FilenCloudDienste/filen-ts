@@ -3,7 +3,7 @@ import { FormulaError } from "../../sheet/cf/formula/values"
 import { SHEET_MAX_COLS, type SheetId } from "../../sheet/protocol"
 import type { XlsxDocument } from "../edit/document"
 import type { SheetStore } from "../model/store"
-import { ColFlag, RowFlag, rowRunAt, type XlsxSheetModel } from "../model/types"
+import { ColFlag, RowFlag, rowRunAt, type XlsxColRange, type XlsxSheetModel } from "../model/types"
 import { usedRange } from "../write/cells"
 import type { ChartCell, ChartCells, ChartSheetCells } from "./cache"
 import type { ChartNameLookup } from "./refs"
@@ -77,19 +77,35 @@ export interface HiddenAxes {
 	readonly cols: ReadonlySet<number>
 }
 
+const hiddenColumnSets = new WeakMap<readonly XlsxColRange[], ReadonlySet<number>>()
+
+// The hidden columns of a sheet's column ranges, built once per ranges list (a sheet's list is replaced, never changed).
+export function hiddenColumns(ranges: readonly XlsxColRange[]): ReadonlySet<number> {
+	let cols = hiddenColumnSets.get(ranges)
+
+	if (cols === undefined) {
+		const set = new Set<number>()
+
+		for (const range of ranges)
+			if ((range.flags & ColFlag.HIDDEN) !== 0)
+				for (let col = range.first; col <= Math.min(range.last, SHEET_MAX_COLS - 1); col++) set.add(col)
+
+		cols = set
+		hiddenColumnSets.set(ranges, cols)
+	}
+
+	return cols
+}
+
 // The sheet's hidden rows and columns, read from its rows and column ranges (not its whole layout).
 export function hiddenAxes(model: XlsxSheetModel): HiddenAxes {
 	const rows = new Set<number>()
-	const cols = new Set<number>()
+	const cols = hiddenColumns(model.cols)
 	const store = model.store as SheetStore
 
 	for (const block of store.blocks)
 		for (let i = 0; i < block.rowCount; i++)
 			if (((block.rowFlags[i] ?? 0) & RowFlag.HIDDEN) !== 0) rows.add(block.firstRow + (block.rows[i] ?? 0))
-
-	for (const range of model.cols)
-		if ((range.flags & ColFlag.HIDDEN) !== 0)
-			for (let col = range.first; col <= Math.min(range.last, SHEET_MAX_COLS - 1); col++) cols.add(col)
 
 	// Rows the store does not hold, in runs (an OpenDocument source's): looked up, not listed.
 	const runs = model.rowRuns

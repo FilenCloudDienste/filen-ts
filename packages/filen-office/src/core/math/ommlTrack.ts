@@ -1,5 +1,6 @@
 import { appendAll } from "../arrays"
 import { NodeKind, Namespaces, encodeUtf8, escapeAttribute, escapeText, parseXml, type XmlDocument } from "../xml/index"
+import { MATH_URIS, WORD_URIS } from "./namespaces"
 
 // Tracked changes inside equations, as Word records them (ISO/IEC 29500-1 §17.13.5, §22.1.2.23): math runs and
 // other math objects wrapped in w:ins / w:del (CT_RunTrackChange holds m:EG_OMathMathElements), and the insertion
@@ -9,14 +10,6 @@ import { NodeKind, Namespaces, encodeUtf8, escapeAttribute, escapeText, parseXml
 // theirs, declared on the equation): its changes listed, accepted or rejected, the whole of it deleted or inserted,
 // and an edit recorded as the difference between the equation and the new one.
 
-const MATH_URIS: ReadonlySet<string> = new Set([
-	"http://schemas.openxmlformats.org/officeDocument/2006/math",
-	"http://purl.oclc.org/ooxml/officeDocument/math"
-])
-const WORD_URIS: ReadonlySet<string> = new Set([
-	"http://schemas.openxmlformats.org/wordprocessingml/2006/main",
-	"http://purl.oclc.org/ooxml/wordprocessingml/main"
-])
 const MATH = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 const WORD = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
@@ -1363,13 +1356,16 @@ export function diffTrees(
 
 // ---- run properties ----------------------------------------------------------------------------------------
 
-// The w:rPr of an equation's first run that has one.
-export function firstRunProperties(root: XElement): XElement | undefined {
+// The run properties (by default w:rPr) of an equation's first run that has them.
+export function firstRunProperties(
+	root: XElement,
+	isRunProperties: (name: string) => boolean = name => name === "w:rPr"
+): XElement | undefined {
 	const stack: XElement[] = [root]
 
 	for (let next = stack.pop(); next !== undefined; next = stack.pop()) {
 		if (next.name === "m:r") {
-			const rPr = next.children.find((child): child is XElement => isElement(child) && child.name === "w:rPr")
+			const rPr = next.children.find((child): child is XElement => isElement(child) && isRunProperties(child.name))
 
 			if (rPr !== undefined) return rPr
 		}

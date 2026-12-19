@@ -231,7 +231,16 @@ const LOCK_ELEMENTS: readonly (readonly [string, string])[] = [
 	["cNvGrpSpPr", "grpSpLocks"],
 	["cNvGraphicFramePr", "graphicFrameLocks"]
 ]
-const LOCK_FLAGS: readonly (keyof ShapeLocks)[] = ["noGrp", "noUngrp", "noSelect", "noRot", "noChangeAspect", "noMove", "noResize"]
+const LOCK_FLAGS: readonly (keyof ShapeLocks)[] = [
+	"noGrp",
+	"noUngrp",
+	"noSelect",
+	"noRot",
+	"noChangeAspect",
+	"noMove",
+	"noResize",
+	"noAdjustHandles"
+]
 
 // The file's own locks on a shape (what the editor should not let the user change), absent when it sets none.
 function lockedBy(r: PartReader, nv: number, nvGroup: G): { locks?: ShapeLocks } {
@@ -311,7 +320,7 @@ class ShapeReader {
 				const branch = this.branch(child)
 
 				if (branch >= 0) {
-					for (const shape of this.tree(branch, depth, true)) out.push(shape)
+					for (const shape of this.tree(branch, depth, !this.equationChoice(branch))) out.push(shape)
 				} else {
 					this.counted()
 					out.push({
@@ -338,6 +347,31 @@ class ShapeReader {
 		}
 
 		return out
+	}
+
+	// An a14 Choice that is one text shape holding equations (as PowerPoint writes one, its Fallback a picture of
+	// them): the shape is read and written as an equation shape, the whole wrapper written again when it changes.
+	private equationChoice(branch: number): boolean {
+		const r = this.context.reader
+
+		if (!r.is(branch, G.MC, "Choice")) return false
+
+		let shape = -1
+
+		for (let child = r.first(branch); child >= 0; child = r.next(child)) {
+			if (shape >= 0 || !r.is(child, G.P, "sp")) return false
+
+			shape = child
+		}
+
+		const document = r.document
+
+		if (shape < 0) return false
+
+		for (let at = shape + 1; at < document.count && document.start(at) < document.end(shape); at++)
+			if (r.is(at, G.A14, "m")) return true
+
+		return false
 	}
 
 	// The branch of a shape-level mc:AlternateContent: a chartex Choice (Office 2016 charts) when every cx:chart in it

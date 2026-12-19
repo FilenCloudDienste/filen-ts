@@ -1,0 +1,435 @@
+import { describe, expect, it, vi } from "vitest"
+import { NodeSelection, TextSelection } from "prosemirror-state"
+import type { DocxEditorCommand } from "@filen/office/core/docx/edit"
+import { bytesSource } from "@filen/office/core/opc"
+import { decodeUtf8, parseXml } from "@filen/office/core/xml"
+import { translateOdt } from "../core/odt/index"
+import { blipEffects } from "../core/odt/write/drawings"
+import { OdtWriteRefusal } from "../core/odt/write/writer"
+import { exifJpeg, odtBytes, type OdtParts } from "./odtFixtures"
+import { editOdt, odtEditsOf, odtSource, saveOdt, zipPartText, type OdtEditing } from "./odtWriteFixtures"
+import { PNG, paragraphs } from "./rtfWriteFixtures"
+
+// Drawings an edit makes or changes in an ODF text document: shapes as custom shapes of their preset, text boxes as
+// frames holding their text, pictures turned (draw:transform), cropped (fo:clip of the picture's own size), mirrored
+// (style:mirror) and placed or wrapped as floating frames; each read back as the edit has it.
+
+const BODY = "<text:p>One two</text:p><text:p>Three</text:p>"
+
+async function editing(parts: OdtParts = { body: BODY }): Promise<OdtEditing> {
+	const opened = await editOdt(odtBytes(parts))
+	const first = paragraphs(opened.session.state.doc)[0]
+
+	if (first === undefined) throw new Error("no paragraph")
+
+	opened.session.dispatch(opened.session.state.tr.setSelection(TextSelection.create(opened.session.state.doc, first.pos + 4)))
+
+	return opened
+}
+
+async function run(opened: OdtEditing, command: DocxEditorCommand): Promise<void> {
+	expect(await opened.editor.execute(command)).toBe(true)
+}
+
+// A picture inserted where the caret is, selected.
+async function picture(opened: OdtEditing): Promise<void> {
+	const at = opened.session.state.selection.from
+	const media = opened.session.context.media.add(PNG)
+
+	if (media === undefined) throw new Error("no picture")
+
+	await run(opened, { type: "image.insert", media })
+	opened.session.dispatch(opened.session.state.tr.setSelection(NodeSelection.create(opened.session.state.doc, at)))
+}
+
+// The saved file's content.xml and styles.xml, and its translation read back.
+async function saved(opened: OdtEditing): Promise<{ content: string; styles: string; document: string }> {
+	const bytes = (await saveOdt(opened)).bytes
+	const read = await translateOdt(bytesSource(bytes))
+
+	if (!read.ok) throw new Error(read.message)
+
+	return {
+		content: await zipPartText(bytes),
+		styles: await zipPartText(bytes, "styles.xml"),
+		document: decodeUtf8(read.translation.parts.get("word/document.xml") as Uint8Array)
+	}
+}
+
+// The source's first drawing, selected.
+function selectDrawing(opened: OdtEditing): void {
+	let at = -1
+
+	opened.session.state.doc.descendants((node, pos) => {
+		if (node.type.name === "drawing") at = pos
+
+		return at < 0
+	})
+
+	if (at < 0) throw new Error("no drawing")
+
+	opened.session.dispatch(opened.session.state.tr.setSelection(NodeSelection.create(opened.session.state.doc, at)))
+}
+
+// A picture of graphic properties `graphic` (paragraph-anchored where `floating`), its picture a camera JPEG of 40 × 20
+// px (30 × 15 pt) whose frame header follows a long EXIF segment.
+function sourcePicture(graphic: string, floating = false): OdtParts {
+	const place = floating ? 'text:anchor-type="paragraph" svg:x="1cm" svg:y="0cm"' : 'text:anchor-type="as-char"'
+
+	return {
+		automatic: `<style:style style:name="fr1" style:family="graphic"><style:graphic-properties ${graphic}/></style:style>`,
+		body: `<text:p>One <draw:frame draw:style-name="fr1" draw:name="Image1" ${place} svg:width="1cm" svg:height="1cm"><draw:image xlink:href="Pictures/a.jpg"/></draw:frame> two</text:p><text:p>Three</text:p>`,
+		extra: [{ name: "Pictures/a.jpg", data: exifJpeg(40, 20, 20_000) }]
+	}
+}
+
+// A JPEG of 40 × 20 px whose frame header lies past the first MiB (seventeen full application segments before it).
+function farJpeg(): Uint8Array {
+	const segment = 65_537
+	const out = new Uint8Array(2 + 17 * segment + 4)
+
+	out.set([0xff, 0xd8])
+
+	for (let k = 0; k < 17; k++) out.set([0xff, 0xe2, 0xff, 0xff], 2 + k * segment)
+
+	return Uint8Array.from([...out.subarray(0, out.length - 4), ...exifJpeg(40, 20, 16).subarray(2)])
+}
+
+// Two camera JPEGs neither cropped by the source, `plain` and `crop` (last: the one selectDrawing selects); how often a
+// save asks the source for each.
+async function twoPictures(): Promise<{ opened: OdtEditing; reads: () => Promise<{ plain: number; crop: number }> }> {
+	const frame = (name: string): string =>
+		`<draw:frame text:anchor-type="as-char" svg:width="1cm" svg:height="1cm"><draw:image xlink:href="Pictures/${name}"/></draw:frame>`
+	const opened = await editing({
+		body: `<text:p>One ${frame("plain.jpg")} two ${frame("crop.jpg")}</text:p><text:p>Three</text:p>`,
+		extra: [
+			{ name: "Pictures/plain.jpg", data: exifJpeg(40, 20, 20_000) },
+			{ name: "Pictures/crop.jpg", data: exifJpeg(40, 20, 20_000) }
+		]
+	})
+	const reads = async (): Promise<{ plain: number; crop: number }> => {
+		const get = vi.spyOn(opened.source.archive, "get")
+
+		try {
+			const { content } = await saved(opened)
+
+			expect(content).toContain('fo:clip="rect(3.75pt, 0pt, 0pt, 15pt)"')
+
+			const names = get.mock.calls.map(call => call[0])
+
+			return {
+				plain: names.filter(name => name === "Pictures/plain.jpg").length,
+				crop: names.filter(name => name === "Pictures/crop.jpg").length
+			}
+		} finally {
+			get.mockRestore()
+		}
+	}
+
+	return { opened, reads }
+}
+
+function graphicStyle(content: string, name: string): string {
+	return new RegExp(`<style:style style:name="${name}" style:family="graphic">(.*?)</style:style>`, "u").exec(content)?.[1] ?? ""
+}
+
+describe("ODT writer: new and changed drawings", () => {
+	it("writes a new shape as a custom shape of its preset in front of the text, in the default theme's colours", async () => {
+		const opened = await editing()
+
+		await run(opened, { type: "shape.insert", preset: "rect" })
+
+		// The edit states the colours itself: the translation has no theme its style references could name.
+		const edited = decodeUtf8((await odtEditsOf(opened)).parts.get("word/document.xml") as Uint8Array)
+
+		expect(edited).toContain(
+			'<a:solidFill><a:srgbClr val="4472C4"/></a:solidFill><a:ln w="12700"><a:solidFill><a:srgbClr val="2F528F"/>'
+		)
+
+		const { content, document } = await saved(opened)
+		const shape = /<draw:custom-shape draw:style-name="(\w+)"[^>]*>(.*?)<\/draw:custom-shape>/u.exec(content)
+
+		expect(shape?.[0]).toMatch(/text:anchor-type="paragraph" svg:x="19\.992205pt" svg:y="0pt" svg:width="72pt" svg:height="72pt"/u)
+		expect(shape?.[2]).toBe('<draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="rectangle"/>')
+		expect(graphicStyle(content, shape?.[1] ?? "")).toContain(
+			'draw:fill="solid" draw:fill-color="#4472c4" draw:stroke="solid" svg:stroke-color="#2f528f" svg:stroke-width="1pt" style:wrap="run-through" style:run-through="foreground"'
+		)
+		expect(document).toContain('<a:prstGeom prst="rect">')
+		expect(document).toContain('<a:solidFill><a:srgbClr val="4472C4"></a:srgbClr></a:solidFill><a:ln w="12700">')
+	})
+
+	it("writes a preset ODF names no type for under LibreOffice's ooxml name, turned, and reads the preset back", async () => {
+		const opened = await editing()
+
+		await run(opened, { type: "shape.insert", preset: "rightArrow" })
+		await run(opened, { type: "drawing.rotate", by: 90 })
+
+		const { content, document } = await saved(opened)
+
+		expect(content).toContain('draw:type="ooxml-rightArrow"')
+		expect(content).toContain('draw:transform="rotate (-1.5707963267948966) translate (91.992205pt 0pt)"')
+		expect(document).toContain('<a:prstGeom prst="rightArrow">')
+		expect(document).toMatch(/<a:xfrm rot="5400000">/u)
+	})
+
+	it("writes a line's arrowhead as a marker of the document's styles", async () => {
+		const opened = await editing()
+
+		await run(opened, { type: "shape.insert", preset: "lineArrow" })
+
+		const { content, styles, document } = await saved(opened)
+
+		expect(styles).toContain(
+			'<draw:marker draw:name="Arrow" draw:display-name="Arrow" svg:viewBox="0 0 20 20" svg:d="M10 0L20 20H0Z"/>'
+		)
+		expect(content).toContain('draw:marker-end="Arrow" draw:marker-end-width="1.5pt" draw:marker-end-center="false"')
+		expect(document).toContain('<a:tailEnd type="triangle"/>')
+	})
+
+	it("writes a text box as a frame holding its text, growing with it", async () => {
+		const opened = await editing()
+
+		await run(opened, { type: "textBox.insert", text: "Hello\nWorld" })
+
+		const { content, document } = await saved(opened)
+
+		expect(content).toMatch(
+			/<draw:frame draw:style-name="\w+" draw:name="Frame1" text:anchor-type="paragraph" svg:x="[\d.]+pt" svg:y="0pt" svg:width="144pt" draw:z-index="\d+"><draw:text-box fo:min-height="[\d.]+pt"><text:p>Hello<\/text:p><text:p>World<\/text:p><\/draw:text-box><\/draw:frame>/u
+		)
+		expect(content).toContain('fo:border="0.5pt solid #000000"')
+		expect(document).toContain('<wps:cNvSpPr txBox="1"/>')
+		expect(document).toMatch(/<w:txbxContent>.*Hello.*World.*<\/w:txbxContent>/u)
+	})
+
+	it("writes a turned picture with draw:transform", async () => {
+		const opened = await editing()
+
+		await picture(opened)
+		await run(opened, { type: "drawing.rotate", by: 90 })
+
+		const { content, document } = await saved(opened)
+
+		expect(content).toContain(
+			'text:anchor-type="as-char" svg:width="1.5pt" svg:height="1.5pt" draw:transform="rotate (-1.5707963267948966) translate (1.5pt 0pt)"'
+		)
+		expect(document).toContain('<a:xfrm rot="5400000">')
+	})
+
+	it("writes a picture's crop as fo:clip of the picture's own size", async () => {
+		const opened = await editing()
+
+		await picture(opened)
+		await run(opened, { type: "drawing.crop", left: 25000, top: 0, right: 0, bottom: 10000 })
+
+		const { content, document } = await saved(opened)
+
+		// 2 px at 96 dpi: 1.5 pt a side.
+		expect(content).toContain('fo:clip="rect(0pt, 0pt, 0.15pt, 0.375pt)"')
+		expect(document).toContain('<a:srcRect l="25000" b="10000"/>')
+	})
+
+	it("writes a floating picture where it was placed, its wrap and its distance from the text", async () => {
+		const opened = await editing()
+
+		await picture(opened)
+		await run(opened, { type: "drawing.wrap", mode: "square" })
+
+		const { content, document } = await saved(opened)
+		const frame = /<draw:frame draw:style-name="(\w+)"[^>]*>/u.exec(content)
+
+		expect(frame?.[0]).toContain('text:anchor-type="paragraph" svg:x="19.992205pt" svg:y="0pt"')
+		expect(graphicStyle(content, frame?.[1] ?? "")).toContain(
+			'style:wrap="parallel" fo:margin-top="0pt" fo:margin-bottom="0pt" fo:margin-left="9pt" fo:margin-right="9pt" style:horizontal-pos="from-left" style:horizontal-rel="paragraph" style:vertical-pos="from-top" style:vertical-rel="paragraph"'
+		)
+		expect(document).toContain('<wp:wrapSquare wrapText="bothSides"/>')
+	})
+
+	it("writes a picture behind the text as running through in the background", async () => {
+		const opened = await editing()
+
+		await picture(opened)
+		await run(opened, { type: "drawing.wrap", mode: "behind" })
+
+		const { content, document } = await saved(opened)
+
+		expect(content).toContain('style:wrap="run-through" style:run-through="background"')
+		expect(document).toContain('behindDoc="1"')
+	})
+
+	it("keeps a mirrored picture mirrored when it is changed", async () => {
+		const opened = await editing({
+			automatic:
+				'<style:style style:name="fr1" style:family="graphic"><style:graphic-properties style:mirror="horizontal"/></style:style>',
+			body: '<text:p>One <draw:frame draw:style-name="fr1" text:anchor-type="as-char" svg:width="1cm" svg:height="1cm"><draw:image xlink:href="Pictures/a.png"/></draw:frame> two</text:p><text:p>Three</text:p>',
+			extra: [{ name: "Pictures/a.png", data: PNG }]
+		})
+		let at = -1
+
+		opened.session.state.doc.descendants((node, pos) => {
+			if (node.type.name === "drawing") at = pos
+
+			return at < 0
+		})
+		opened.session.dispatch(opened.session.state.tr.setSelection(NodeSelection.create(opened.session.state.doc, at)))
+		await run(opened, { type: "drawing.resize", cx: 720_000, cy: 720_000 })
+
+		const { content, document } = await saved(opened)
+
+		expect(content).toContain('style:mirror="horizontal"')
+		expect(content).toContain('svg:width="56.692913pt"')
+		expect(document).toMatch(/<a:xfrm flipH="1">/u)
+	})
+
+	it("crops a camera JPEG the source holds, its size read past its EXIF segment", async () => {
+		const opened = await editing(sourcePicture('style:wrap="none"'))
+
+		selectDrawing(opened)
+		await run(opened, { type: "drawing.crop", left: 50000, top: 25000, right: 0, bottom: 0 })
+
+		const { content, document } = await saved(opened)
+
+		expect(content).toContain('fo:clip="rect(3.75pt, 0pt, 0pt, 15pt)"')
+		expect(document).toContain('<a:srcRect l="50000" t="25000"/>')
+	})
+
+	it("crops a newly inserted camera JPEG", async () => {
+		const opened = await editing()
+		const at = opened.session.state.selection.from
+		const media = opened.session.context.media.add(exifJpeg(40, 20, 20_000))
+
+		if (media === undefined) throw new Error("no picture")
+
+		await run(opened, { type: "image.insert", media })
+		opened.session.dispatch(opened.session.state.tr.setSelection(NodeSelection.create(opened.session.state.doc, at)))
+		await run(opened, { type: "drawing.crop", left: 50000, top: 25000, right: 0, bottom: 0 })
+
+		const { content } = await saved(opened)
+
+		expect(content).toContain('fo:clip="rect(3.75pt, 0pt, 0pt, 15pt)"')
+	})
+
+	it("keeps a floating picture's opacity when it is moved", async () => {
+		const opened = await editing(sourcePicture('draw:image-opacity="40%" style:wrap="none"', true))
+
+		selectDrawing(opened)
+		await run(opened, { type: "drawing.position", x: 254_000, y: 127_000 })
+
+		const { content, document } = await saved(opened)
+		const frame = /<draw:frame draw:style-name="(\w+)"[^>]*svg:x="20pt"[^>]*>/u.exec(content)
+
+		expect(graphicStyle(content, frame?.[1] ?? "")).toContain('draw:image-opacity="40%"')
+		expect(document).toContain('<a:alphaModFix amt="40000"/>')
+	})
+
+	it("reads a picture's alpha modulation and other effects off its blip", () => {
+		const document = parseXml(
+			new TextEncoder().encode(
+				'<a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:alphaModFix amt="25000"/><a:lum bright="20000"/><a:extLst/></a:blip>'
+			)
+		)
+
+		expect(blipEffects(document, document.documentElement())).toEqual({ alpha: 25000, others: ["lum"] })
+	})
+
+	it("writes a turned floating picture placed by alignment, the alignment kept", async () => {
+		const opened = await editing(
+			sourcePicture(
+				'style:wrap="none" style:horizontal-pos="center" style:horizontal-rel="paragraph" style:vertical-pos="top" style:vertical-rel="paragraph"',
+				true
+			)
+		)
+
+		selectDrawing(opened)
+		await run(opened, { type: "drawing.rotate", by: 90 })
+
+		const { content, document } = await saved(opened)
+		const frame = /<draw:frame draw:style-name="(\w+)"[^>]*>/u.exec(content)
+
+		expect(frame?.[0]).toContain('draw:transform="rotate (-1.5707963267948966) translate (')
+		expect(frame?.[0]).not.toContain("svg:x=")
+		expect(graphicStyle(content, frame?.[1] ?? "")).toContain('style:horizontal-pos="center" style:horizontal-rel="paragraph"')
+		expect(graphicStyle(content, frame?.[1] ?? "")).toContain('style:vertical-pos="top"')
+		expect(document).toContain("<wp:align>center</wp:align>")
+		expect(document).toMatch(/<a:xfrm rot="5400000">/u)
+	})
+
+	it("writes a mirrored, turned source shape's turn the other way, as ODF mirrors after turning", async () => {
+		const opened = await editing({
+			automatic:
+				'<style:style style:name="gr1" style:family="graphic"><style:graphic-properties draw:fill="solid" draw:fill-color="#4472c4" draw:stroke="none" style:wrap="none"/></style:style>',
+			body: '<text:p>One <draw:custom-shape draw:style-name="gr1" draw:name="Shape1" text:anchor-type="paragraph" svg:width="2cm" svg:height="1cm" draw:transform="rotate (-0.5235987755982988) translate (1cm 0cm)"><draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="right-arrow" draw:mirror-horizontal="true"/></draw:custom-shape> two</text:p><text:p>Three</text:p>'
+		})
+
+		selectDrawing(opened)
+		await run(opened, { type: "drawing.resize", cx: 1_440_000, cy: 720_000 })
+
+		const edited = decodeUtf8((await odtEditsOf(opened)).parts.get("word/document.xml") as Uint8Array)
+
+		const { content, document } = await saved(opened)
+
+		// 30° clockwise in ODF reads as 330° under DrawingML's mirror, and is written back as 30°.
+		expect(edited).toContain('<a:xfrm rot="19800000" flipH="1">')
+		expect(content).toMatch(
+			/<draw:custom-shape [^>]*svg:width="113\.385827pt" svg:height="56\.692913pt" draw:transform="rotate \(-0\.5235987755982988\) /u
+		)
+		expect(content).toContain('draw:mirror-horizontal="true"')
+		expect(document).toContain('<a:xfrm rot="19800000" flipH="1">')
+	})
+
+	it("still refuses a drawing ODF's frames and shapes do not hold", async () => {
+		const opened = await editing()
+
+		await run(opened, {
+			type: "chart.insert",
+			chart: "bar",
+			cells: [
+				[null, "A"],
+				["x", 1]
+			]
+		})
+
+		await expect(saveOdt(opened)).rejects.toThrow(OdtWriteRefusal)
+	})
+
+	it("reads past the first bytes only the JPEG an edit crops, once per source", async () => {
+		const { opened, reads } = await twoPictures()
+
+		selectDrawing(opened)
+		await run(opened, { type: "drawing.crop", left: 50000, top: 25000, right: 0, bottom: 0 })
+
+		const first = await reads()
+
+		expect(first.crop).toBeGreaterThan(first.plain)
+
+		const second = await reads()
+
+		expect(second.crop).toBe(second.plain)
+	})
+
+	it("reads no JPEG again that the translation found no size in, refusing its crop", async () => {
+		const source = await odtSource(
+			odtBytes({
+				automatic:
+					'<style:style style:name="fr1" style:family="graphic"><style:graphic-properties fo:clip="rect(1pt, 0pt, 0pt, 0pt)"/></style:style>',
+				body: '<text:p>One <draw:frame draw:style-name="fr1" text:anchor-type="as-char" svg:width="1cm" svg:height="1cm"><draw:image xlink:href="Pictures/a.jpg"/></draw:frame> two</text:p>',
+				extra: [{ name: "Pictures/a.jpg", data: farJpeg() }]
+			})
+		)
+
+		expect(source.translation.unsizedPictures?.has("Pictures/a.jpg")).toBe(true)
+
+		const opened = await editOdt(source)
+
+		selectDrawing(opened)
+		await run(opened, { type: "drawing.crop", left: 50000, top: 25000, right: 0, bottom: 0 })
+
+		const get = vi.spyOn(source.archive, "get")
+
+		try {
+			await expect(saveOdt(opened)).rejects.toThrow(OdtWriteRefusal)
+			expect(get.mock.calls.filter(call => call[0] === "Pictures/a.jpg")).toHaveLength(0)
+		} finally {
+			get.mockRestore()
+		}
+	})
+})

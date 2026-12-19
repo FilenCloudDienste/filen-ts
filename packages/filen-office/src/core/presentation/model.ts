@@ -49,6 +49,8 @@ export type GateReason = "signed" | "strict" | "writeProtected" | "malformed"
 
 // Why something is refused (typed, never silent). notImplemented: a capability not built yet. passwordUnsupported: a
 // protected PDF was asked for, but the deck has no password, or one the PDF security handler cannot take.
+// protectionInvalid: a PDF protection that is malformed, or restricts permissions with a permissions password that is
+// empty or equal to the open password, which would lift them.
 // invalidValue: a value the user typed and can correct (an axis bound that is not a number, a unit that is not
 // positive, a minimum not below the maximum).
 export type PresentationRefusal =
@@ -62,6 +64,7 @@ export type PresentationRefusal =
 	| "needsPassword"
 	| "wrongPassword"
 	| "passwordUnsupported"
+	| "protectionInvalid"
 	| "rightsManaged"
 	| "unsupportedEncryption"
 	| "damagedEncryption"
@@ -223,6 +226,7 @@ export interface ShapeLocks {
 	readonly noChangeAspect?: true
 	readonly noMove?: true
 	readonly noResize?: true
+	readonly noAdjustHandles?: true
 }
 
 export interface ShapeNode {
@@ -296,7 +300,36 @@ export interface ShapePropsEdit {
 	fill?: FillProps | "none" | undefined
 	ln?: LineProps | "none" | undefined
 	effects?: EffectList | undefined
+	// The top bevel of the shape's a:sp3d (an a:sp3d written over any level's or style's, the rest of the shape's own
+	// kept); "none": an a:sp3d without one.
+	bevel?: Bevel | "none" | undefined
 	bodyPr?: Partial<TextBodyProps> | undefined
+}
+
+// ST_BevelPresetType (ECMA-376 Part 1 §20.1.10.9).
+export const BEVEL_PRESETS = [
+	"circle",
+	"relaxedInset",
+	"cross",
+	"coolSlant",
+	"angle",
+	"softRound",
+	"convex",
+	"slope",
+	"divot",
+	"riblet",
+	"hardEdge",
+	"artDeco"
+] as const
+
+export type BevelPreset = (typeof BEVEL_PRESETS)[number]
+
+// a:bevelT (§20.1.5.2): its preset, width and height (EMU). A shape whose own spPr has no a:scene3d is written with a
+// default one (a front camera, a three-point light rig), so the bevel stays lit whatever its levels and style hold.
+export interface Bevel {
+	readonly prst: BevelPreset
+	readonly w: number
+	readonly h: number
 }
 
 export type Geometry =
@@ -308,6 +341,8 @@ export type Geometry =
 			// a:rect, as guide names or numbers.
 			readonly textRect?: { readonly l: string; readonly t: string; readonly r: string; readonly b: string }
 	  }
+
+export type PresetGeometry = Extract<Geometry, { readonly kind: "preset" }>
 
 export interface GeometryGuide {
 	readonly name: string
@@ -492,10 +527,15 @@ export type Run =
 	| { readonly kind: "r"; readonly text: string; readonly rPr: RunProps }
 	| { readonly kind: "br"; readonly rPr: RunProps }
 	| { readonly kind: "fld"; readonly type: string; readonly id: string; readonly text: string; readonly rPr: RunProps }
-	// Content kept as its source (a14:m math, unknown run content): `text` is what find and the outline see.
+	// An Office Math equation (a14:m, ECMA-376 Part 1 §22.1): `omml` its m:oMathPara (on a line of its own) or m:oMath
+	// (inline), m: prefixed and undeclared, any other namespace it uses declared on it (core/presentation/math.ts
+	// canonicalOmml); `text` its characters, what find and the outline see; `rPr` the a:rPr of its first math run,
+	// which sets its size and colour.
+	| { readonly kind: "math"; readonly omml: string; readonly text: string; readonly rPr: RunProps }
+	// Content kept as its source (unknown run content): `text` is what find and the outline see.
 	| { readonly kind: "opaque"; readonly src: SourceRef; readonly text: string }
 
-// a:rPr as written; absent fields inherit (§1.3 chain).
+// a:rPr as written; absent fields inherit from the placeholder, layout, master and presentation defaults.
 export interface RunProps {
 	// Hundredths of a point.
 	readonly sz?: number
@@ -716,7 +756,8 @@ export interface ModifyVerifier {
 }
 
 export interface EncryptionInfoSummary {
-	readonly scheme: "agile" | "standard" | "rc4" | "rc4CryptoApi" | "xor"
+	// odf: a password-encrypted OpenDocument package (ODF 1.3 Part 2 §4.8).
+	readonly scheme: "agile" | "standard" | "rc4" | "rc4CryptoApi" | "xor" | "odf"
 	readonly keyBits?: number
 }
 

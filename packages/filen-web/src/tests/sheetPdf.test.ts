@@ -60,7 +60,17 @@ describe("a spreadsheet's PDF download", () => {
 		const job = vi.fn((_name: string, _args: unknown, options: { signal?: AbortSignal; onProgress?: (value: unknown) => void }) => {
 			options.onProgress?.({ done: 3, total: 9 })
 
-			return Promise.resolve({ ok: true, blob, pages: 9, missingImages: 0, missingGlyphs: 0, unshapedRuns: 0, missingObjects: 0 })
+			return Promise.resolve({
+				ok: true,
+				blob,
+				pages: 9,
+				missingImages: 0,
+				missingGlyphs: 0,
+				unshapedRuns: 0,
+				missingObjects: 0,
+				approximatedObjects: 0,
+				undrawnEffects: 0
+			})
 		})
 
 		await downloadSheetPdf(session(job), REQUEST, "Budget.xlsx")
@@ -83,7 +93,9 @@ describe("a spreadsheet's PDF download", () => {
 					missingImages: 1,
 					missingGlyphs: 0,
 					unshapedRuns: 0,
-					missingObjects: 0
+					missingObjects: 0,
+					approximatedObjects: 0,
+					undrawnEffects: 0
 				})
 			),
 			REQUEST,
@@ -103,7 +115,9 @@ describe("a spreadsheet's PDF download", () => {
 					missingImages: 0,
 					missingGlyphs: 0,
 					unshapedRuns: 2,
-					missingObjects: 0
+					missingObjects: 0,
+					approximatedObjects: 0,
+					undrawnEffects: 0
 				})
 			),
 			REQUEST,
@@ -195,7 +209,9 @@ describe("a spreadsheet's PDF download", () => {
 				missingImages: 0,
 				missingGlyphs: 0,
 				unshapedRuns: 0,
-				missingObjects: 0
+				missingObjects: 0,
+				approximatedObjects: 0,
+				undrawnEffects: 0
 			})
 		)
 

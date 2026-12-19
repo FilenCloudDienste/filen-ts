@@ -72,6 +72,13 @@ const DEFINITIONS: Readonly<Record<string, Definition>> = {
 	// What bullets and numbering give a Normal paragraph (no w:next: the next item keeps it).
 	"List Paragraph": { priority: 34, pPr: '<w:ind w:left="720"/><w:contextualSpacing/>', rPr: "", qFormat: true, ownNext: true },
 	"table of figures": { priority: 99, pPr: '<w:spacing w:after="0"/>', rPr: "", qFormat: false, hidden: true },
+	// Insert Caption's paragraphs: 9 points, italic, the theme's second text colour.
+	caption: {
+		priority: 35,
+		pPr: '<w:spacing w:after="200" w:line="240" w:lineRule="auto"/>',
+		rPr: '<w:i/><w:iCs/><w:color w:val="0E2841" w:themeColor="text2"/><w:sz w:val="18"/><w:szCs w:val="18"/>',
+		qFormat: true
+	},
 	// What Word gives a link it inserts (the current Office theme's hyperlink colour; the theme colour rules).
 	Hyperlink: { priority: 99, pPr: "", rPr: '<w:color w:val="467886" w:themeColor="hyperlink"/><w:u w:val="single"/>', qFormat: false },
 	header: headerFooter(LETTER_TEXT_WIDTH),

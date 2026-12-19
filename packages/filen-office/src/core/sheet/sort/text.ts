@@ -3,7 +3,20 @@ import { EN_US_LOCALE, localizedNumber } from "../input/locale"
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetCommandOf, type SheetLocale } from "../protocol"
 import { defineSheetFeature, type SheetChangeSink, type SheetHandled } from "../registry"
 import { TEXT_SHEET, type TextSheetDocument } from "../text"
-import { SortType, fillSortValue, sortOrder, sortValueScratch, textSortKey, type SortValue, type SortValueScratch } from "./order"
+import {
+	SortListRanks,
+	SortType,
+	fillMatchValue,
+	fillSortValue,
+	sortByProblem,
+	sortOrder,
+	sortPasses,
+	sortValueScratch,
+	textSortKey,
+	type SortPass,
+	type SortValue,
+	type SortValueScratch
+} from "./order"
 
 // Sorting a text file (CSV, TSV): its fields ordered as Excel orders the values it reads them as (a field that reads
 // as a number is a number, TRUE and FALSE logical values, #N/A and the other error texts errors, the rest text), the
@@ -79,7 +92,8 @@ export function sortText(document: TextSheetDocument, command: SheetCommandOf<"s
 			? key.index >= range.startCol && key.index <= range.endCol
 			: key.index >= range.startRow && key.index <= range.endRow
 
-		if (!Number.isInteger(key.index) || !inside) return { refused: { reason: "unsupported", detail: "sortKeys" } }
+		if (!Number.isInteger(key.index) || !inside || sortByProblem(key.by))
+			return { refused: { reason: "unsupported", detail: "sortKeys" } }
 	}
 
 	const table = document.rows
@@ -91,11 +105,27 @@ export function sortText(document: TextSheetDocument, command: SheetCommandOf<"s
 	const count = last - first + 1
 	const locale = document.settings.locale ?? EN_US_LOCALE
 	const scratch = sortValueScratch()
-	const order = sortOrder(count, keys, (key, item) => {
+	const passes = sortPasses(keys)
+	// A text file's cells have no colour and no icon; a custom list ranks its values.
+	const ranks = keys.map(key => (key.by?.kind === "list" ? new SortListRanks(key.by.items, key.descending) : null))
+	const order = sortOrder(count, passes, (p, item) => {
+		const pass = passes[p] as SortPass
+		const key = keys[pass.key]
 		const line = first + item
-		const index = keys[key]?.index ?? 0
+		const index = key?.index ?? 0
+		const text = rows ? (table[line]?.[index] ?? "") : (table[index]?.[line] ?? "")
 
-		return valueOf(rows ? (table[line]?.[index] ?? "") : (table[index]?.[line] ?? ""), caseSensitive, locale, scratch)
+		if (pass.read === "match") {
+			const by = key?.by
+
+			return fillMatchValue(scratch, by?.kind === "icon" ? by.iconId === -1 : by?.kind !== "list" && by?.color === null)
+		}
+
+		const value = valueOf(text, caseSensitive, locale, scratch)
+
+		if (pass.read === "value") return value
+
+		return (ranks[pass.key] as SortListRanks).fill(scratch, value.type, value.type === SortType.TEXT ? text : null)
 	})
 	let moved = false
 
@@ -179,5 +209,9 @@ export const textSortFeature = defineSheetFeature<TextSheetDocument>({
 			info: { write: true },
 			run: (context, command) => sortText(context.doc, command, context.changes)
 		}
+	},
+	queries: {
+		// A text file's cells show no colour and no icon.
+		"sort.looks": { run: () => ({ fills: [null], fonts: [null], icons: [], undecided: false }) }
 	}
 })

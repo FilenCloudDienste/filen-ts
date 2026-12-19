@@ -309,6 +309,29 @@ describe("bar charts", () => {
 		expect(texts(list)).toEqual(["A", "B", "C", "0", "1", "2", "3", "4", "5"])
 	})
 
+	it("reads the chart style as the chart panel does, an invalid one as the default", () => {
+		const styled = (style: string) => {
+			const part = new TextDecoder()
+				.decode(chartPart(plot("clustered")))
+				.replace('<c:roundedCorners val="0"/>', `<c:roundedCorners val="0"/>${style}`)
+
+			return convertChart(context(), parseXml(new TextEncoder().encode(part)), 480 * EMU, 320 * EMU).list
+		}
+
+		// Style 48 is monochrome Accent 6, which never paints the Accent 1 default.
+		expect(filledWith(styled('<c:style val="48"/>'), rgba("4472C4"))).toHaveLength(0)
+
+		for (const invalid of ['<c:style val="49"/>', '<c:style val="0"/>', '<c:style val="3.5"/>']) {
+			const list = styled(invalid)
+
+			expect(filledWith(list, rgba("4472C4"))).toHaveLength(1)
+			expect(filledWith(list, rgba("ED7D31"))).toHaveLength(1)
+		}
+
+		// A c:style nested deeper than the chart space's children is not the chart style.
+		expect(filledWith(styled('<c:extLst><c:ext uri="x"><c:style val="48"/></c:ext></c:extLst>'), rgba("4472C4"))).toHaveLength(1)
+	})
+
 	it("places bars from the value axis crossing to the value", () => {
 		const { list } = convert(plot("clustered"))
 		const item = filledWith(list, rgba("4472C4"))[0] ?? 0
@@ -517,6 +540,16 @@ describe("surface charts", () => {
 		expect(texts(list)).toEqual(expect.arrayContaining(["0-10", "10-20", "20-30", "Front", "Back", "A", "C"]))
 		// The value axis is the bands: its tick labels are not drawn.
 		expect(texts(list)).not.toContain("30")
+	})
+
+	it("names the bands in the value axis's display unit", () => {
+		const scaled = surface()
+			.replace('<c:max val="30"/>', '<c:max val="30000"/>')
+			.replace('<c:majorUnit val="10"/>', '<c:majorUnit val="10000"/><c:dispUnits><c:builtInUnit val="thousands"/></c:dispUnits>')
+		const list = convert(scaled, legend).list
+
+		expect(texts(list)).toEqual(expect.arrayContaining(["0-10", "10-20", "20-30"]))
+		expect(texts(list)).not.toContain("0-10000")
 	})
 
 	it("draws a wireframe's band edges as lines instead", () => {

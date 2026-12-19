@@ -99,6 +99,7 @@ function documentOf(editor: PagedEditor): DocxDocument {
 		pages,
 		pageCount: pages.length,
 		tables: tablesOf(editor.layout),
+		pageColor: editor.layout.pageColor(),
 		session,
 		media: new DocxMediaCache(session),
 		error: undefined

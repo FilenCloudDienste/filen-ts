@@ -17,6 +17,7 @@ import { Region, SOURCE_INTS, SourceFlag, SourceInt, type PageDisplayList } from
 import {
 	TURN_INTS,
 	TurnInt,
+	turnAngleOf,
 	turnMatrixAt,
 	turnRect,
 	turnX,
@@ -243,17 +244,25 @@ export class PagedGeometry {
 
 		if (matrix === undefined) return box
 
+		const angle = turnAngleOf(matrix)
+
 		const x0 = turnX(matrix, box.x, box.top)
 		const x1 = turnX(matrix, box.x, box.top + box.height)
+		const y0 = turnY(matrix, box.x, box.top)
+		const y1 = turnY(matrix, box.x, box.top + box.height)
+
+		// Turns nested in a sideways page can add up to upright (or upside down) text, and a warped box's fit shears or
+		// scales it: a caret standing up, through the middle of its mapped segment (a sheared one leans).
+		if (angle === 0 || angle === 180) return { ...box, x: (x0 + x1) / 2, top: Math.min(y0, y1), height: Math.abs(y1 - y0) }
 
 		return {
 			...box,
 			x: Math.min(x0, x1),
-			top: turnY(matrix, box.x, box.top),
+			top: (y0 + y1) / 2,
 			height: 0,
 			width: Math.abs(x1 - x0),
 			along: box.x,
-			turn: page.turnInts[turn * TURN_INTS + TurnInt.ANGLE] === 270 ? 270 : 90
+			turn: angle
 		}
 	}
 
@@ -502,6 +511,24 @@ export class PagedGeometry {
 		const start = this.mapOf(found.page, found.source, found.located).toLayout[0] ?? 0
 
 		return start > 0 ? (found.page.sourceTexts[found.source] ?? "").slice(0, start).replaceAll("\ufffc", "\u2022") : ""
+	}
+
+	// The text drawn for the inline atom at `pos` (a note reference's number or mark), or "" (none, or not laid out).
+	atomText(pos: number): string {
+		const block = this.textblock(pos)
+		const found = block === undefined ? undefined : this.sourceOf(block)
+
+		if (block === undefined || found === undefined) return ""
+
+		const offset = pos - block.pos - 1
+
+		if (offset < 0 || offset >= block.node.content.size) return ""
+
+		const map = this.mapOf(found.page, found.source, found.located).toLayout
+		const from = map[offset] ?? 0
+		const to = map[offset + 1] ?? from
+
+		return to > from ? (found.page.sourceTexts[found.source] ?? "").slice(from, to).replaceAll("\ufffc", "") : ""
 	}
 
 	// ---- positions -> boxes -------------------------------------------------------------------------------

@@ -4,16 +4,37 @@ import { closeHistory } from "prosemirror-history"
 import { TextSelection, type EditorState, type Transaction } from "prosemirror-state"
 import { Item, Revision, RevisionFlag, type Section, type StoryPart } from "../../model/index"
 import { Ns } from "../../model/namespaces"
-import type { PropsStore } from "../../props/index"
+import type { PropsStore, TableLook } from "../../props/index"
 import { resolveSection } from "../../styles/resolve"
+import { formulaTextDate } from "../../../sheet/input/locale"
+import type { SheetLocale } from "../../../sheet/protocol"
 import { minuteDate, paragraphChange, type ParagraphChange } from "../../review/track"
+import { MAX_TWIPS } from "../commands/base"
 import type { DocxShadingFill } from "../commands/formatting"
 import { fillOf } from "../formats"
-import { MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, type DocxCellVAlign, type DocxTableAlign } from "../commands/tables"
+import {
+	MAX_TABLE_COLUMNS,
+	MAX_TABLE_ROWS,
+	type DocxCellBorder,
+	type DocxCellEdge,
+	type DocxCellMargins,
+	type DocxCellTextDirection,
+	type DocxCellVAlign,
+	type DocxRowHeightRule,
+	type DocxTableAlign,
+	type DocxTableAutoFit,
+	type DocxTableBorderPreset,
+	type DocxTableSeparator,
+	type DocxTableSortKind,
+	type DocxTableStyleOption
+} from "../commands/tables"
+import { MAIN, dataAttr, type ElementData } from "../copies"
+import { DEFAULT_TABLE_LOOK } from "../../styles/index"
+import type { Mutable } from "../../styles/merge"
 import type { DocxEditContext } from "../context"
 import { markCommand, markerNode } from "../invariants/core"
 import { minColumn, tableCellMargins } from "./margins"
-import { NO_MARKERS, NO_SOURCE, docxSchema, tableEdge, type MarkerAttrs, type MarkerList } from "../schema"
+import { NO_MARKERS, NO_SOURCE, NO_WRAPPERS, docxSchema, tableEdge, type MarkerAttrs, type MarkerList } from "../schema"
 import {
 	RECORD_KEYS,
 	cellOverrides,
@@ -29,11 +50,14 @@ import {
 	tableMap,
 	tableOverrides,
 	unresolvedChange,
+	type CellBorderOverrides,
+	type CellBorderSide,
 	type CellOverrides,
 	type GridChange,
 	type MapRow,
 	type RowOverrides,
 	type ShadingTheme,
+	type TableCellMargins,
 	type TableMap,
 	type TableOverrides,
 	type TableRect,
@@ -376,7 +400,8 @@ function newCell(
 	)
 }
 
-// A new row modelled on `model` (properties copied) holding `cells`.
+// A new row modelled on `model` (properties copied) holding `cells`, next to it: inside the content controls and
+// custom XML elements around it too.
 function newRow(part: StoryPart, model: Node | undefined, cells: readonly Node[], stamp: TrackStamp | undefined): Node {
 	const overrides: Record<string, unknown> = model === undefined ? {} : withoutKeys(rowOverrides(model), ["from", "ins", "del", "change"])
 	const source = model === undefined ? NO_SOURCE : propertySource(part, model, Item.Row)
@@ -385,7 +410,7 @@ function newRow(part: StoryPart, model: Node | undefined, cells: readonly Node[]
 	if (stamp !== undefined) overrides["ins"] = stamp
 
 	return nodes.table_row.create(
-		{ revision: stamp === undefined ? 0 : RevisionFlag.Inserted },
+		{ revision: stamp === undefined ? 0 : RevisionFlag.Inserted, wrappers: model?.attrs["wrappers"] ?? NO_WRAPPERS },
 		cells,
 		withValue(marks.row_props, [], overrides)
 	)
@@ -1622,21 +1647,29 @@ export function distributeColumns(state: EditorState, context: DocxEditContext, 
 	return regrid(state, part, at, grid, stamp)
 }
 
+type CellPatch = { readonly [K in keyof CellOverrides]?: CellOverrides[K] | undefined }
+
 // Sets `patch` on every cell the selection touches.
 // `patch`: a key given as undefined goes.
-function patchCells(
+function patchCells(state: EditorState, context: DocxEditContext, part: StoryPart, at: TableAt, patch: CellPatch): Transaction | null {
+	return patchEachCell(state, context, part, at, at.cells, () => patch)
+}
+
+// Sets on every cell of `rect` the patch `patchOf` gives it (none: as it is), from its row and grid columns.
+function patchEachCell(
 	state: EditorState,
 	context: DocxEditContext,
 	part: StoryPart,
 	at: TableAt,
-	patch: { readonly [K in keyof CellOverrides]?: CellOverrides[K] | undefined }
+	rect: TableRect,
+	patchOf: (cell: Node, r: number, start: number, end: number) => CellPatch | undefined
 ): Transaction | null {
 	const stamp = trackStamp(context)
 
 	if (stamp === null) return null
 
 	const { map, pos } = at
-	const { top, bottom, left, right } = at.cells
+	const { top, bottom, left, right } = rect
 	const tr = state.tr
 
 	for (let r = bottom - 1; r >= top; r--) {
@@ -1644,10 +1677,15 @@ function patchCells(
 
 		for (let index = row.starts.length - 1; index >= 0; index--) {
 			const start = row.starts[index] ?? 0
+			const end = start + (row.spans[index] ?? 1)
 
-			if (start >= right || start + (row.spans[index] ?? 1) <= left) continue
+			if (start >= right || end <= left) continue
 
 			const cell = map.cell(r, index)
+			const patch = patchOf(cell, r, start, end)
+
+			if (patch === undefined) continue
+
 			const current = cellOverrides(cell)
 			const patched = Object.fromEntries(Object.entries({ ...current, ...patch }).filter(([, value]) => value !== undefined))
 
@@ -1696,6 +1734,1069 @@ export function alignCells(
 	align: DocxCellVAlign
 ): Transaction | null {
 	return patchCells(state, context, part, at, { vAlign: align })
+}
+
+// The cell edges a Borders preset sets on the selected cells (`rtl`: the table runs right to left, its left
+// edge the cells' end). Edges between selected cells are set on both cells meeting there, so neither one's
+// own border wins over the other's. A preset whose edges all show `border` already takes them away (Word's
+// Borders buttons toggle).
+export function setCellBorders(
+	state: EditorState,
+	context: DocxEditContext,
+	part: StoryPart,
+	at: TableAt,
+	preset: DocxTableBorderPreset,
+	border: DocxCellBorder,
+	rtl: boolean
+): Transaction | null {
+	const rect = at.rect
+	const sidesOf = (r: number, start: number, end: number): CellBorderSide[] => presetSides(at, preset, rtl, r, start, end)
+	const shown = preset !== "none" && everySideShows(part, context, at, sidesOf, border)
+	const value = preset === "none" || shown ? null : border
+
+	return patchEachCell(state, context, part, at, rect, (cell, r, start, end) => {
+		const sides = sidesOf(r, start, end)
+
+		if (sides.length === 0) return undefined
+
+		const borders: Record<string, DocxCellBorder | null> = { ...cellOverrides(cell).borders }
+
+		for (const side of sides) borders[side] = value
+
+		return { borders: borders as CellBorderOverrides }
+	})
+}
+
+const OPPOSITE: Readonly<Record<CellBorderSide, CellBorderSide>> = { top: "bottom", bottom: "top", start: "end", end: "start" }
+
+// One edge of the selected cell (a merged one whole) drawn with `border` (Word's Border Painter): its `edge` side
+// and the opposite side of each cell across it that lies within it, so neither cell's border wins over the other's
+// there. A cell across it that is wider keeps its own: a cell border runs the whole of the cell's side.
+export function paintCellEdge(
+	state: EditorState,
+	context: DocxEditContext,
+	part: StoryPart,
+	at: TableAt,
+	edge: DocxCellEdge,
+	border: DocxCellBorder,
+	rtl: boolean
+): Transaction | null {
+	const { map, rect } = at
+	const side: CellBorderSide = edge === "left" ? (rtl ? "end" : "start") : edge === "right" ? (rtl ? "start" : "end") : edge
+	const targets = new Map<Node, CellBorderSide[]>()
+	const add = (r: number, index: number, to: CellBorderSide): void => {
+		const cell = map.cell(r, index)
+		const sides = targets.get(cell)
+
+		if (sides === undefined) targets.set(cell, [to])
+		else if (!sides.includes(to)) sides.push(to)
+	}
+	// The cells of row `r` within grid columns [start, end), on side `to`; a cell a vertical merge continues also on
+	// the merge's first cell, which stands for the whole of it.
+	const across = (r: number, start: number, end: number, to: CellBorderSide): void => {
+		const row = map.row(r)
+
+		for (let index = 0; index < row.starts.length; index++) {
+			const from = row.starts[index] ?? 0
+			const span = row.spans[index] ?? 1
+
+			if (from < start || from + span > end) continue
+
+			add(r, index, to)
+
+			const top = map.chain(r, index).top
+
+			if (top < r) {
+				const first = map.cellExactly(top, from, span)
+
+				if (first >= 0) add(top, first, to)
+			}
+		}
+	}
+
+	for (let r = rect.top; r < rect.bottom; r++) {
+		const row = map.row(r)
+
+		for (let index = 0; index < row.starts.length; index++) {
+			const start = row.starts[index] ?? 0
+			const end = start + (row.spans[index] ?? 1)
+
+			if (start >= rect.right || end <= rect.left || !presetSides(at, edge, rtl, r, start, end).includes(side)) continue
+
+			add(r, index, side)
+
+			if (side === "top") {
+				if (r > 0) across(r - 1, start, end, "bottom")
+			} else if (side === "bottom") {
+				const next = continuesTo(at, r, start) + 1
+
+				if (next < map.height) across(next, start, end, "top")
+			} else {
+				const neighbour = side === "start" ? index - 1 : index + 1
+				const from = row.starts[neighbour]
+
+				if (from === undefined) continue
+
+				const meets = side === "start" ? from + (row.spans[neighbour] ?? 1) === start : from === end
+
+				if (meets) add(r, neighbour, OPPOSITE[side])
+			}
+		}
+	}
+
+	if (targets.size === 0) return null
+
+	return patchEachCell(state, context, part, at, { top: 0, bottom: map.height, left: 0, right: map.width }, cell => {
+		const sides = targets.get(cell)
+
+		if (sides === undefined) return undefined
+
+		const borders: Record<string, DocxCellBorder | null> = { ...cellOverrides(cell).borders }
+
+		for (const to of sides) borders[to] = border
+
+		return { borders: borders as CellBorderOverrides }
+	})
+}
+
+// The edges of the cell of row `r` over grid columns [start, end) a Borders preset sets.
+function presetSides(at: TableAt, preset: DocxTableBorderPreset, rtl: boolean, r: number, start: number, end: number): CellBorderSide[] {
+	const rect = at.rect
+	const edge = {
+		top: r === rect.top,
+		// A vertical merge's first cell stands for the whole of it.
+		bottom: r === rect.bottom - 1 || continuesTo(at, r, start) >= rect.bottom - 1,
+		start: start === rect.left,
+		end: end === rect.right
+	}
+	const left = rtl ? "end" : "start"
+	const right = rtl ? "start" : "end"
+	const sides: CellBorderSide[] = []
+	const outer = (side: CellBorderSide): boolean => edge[side]
+
+	for (const side of ["top", "bottom", "start", "end"] as const) {
+		switch (preset) {
+			case "all":
+			case "none":
+				sides.push(side)
+				break
+			case "outside":
+				if (outer(side)) sides.push(side)
+				break
+			case "inside":
+				if (!outer(side)) sides.push(side)
+				break
+			case "insideH":
+				if ((side === "top" || side === "bottom") && !outer(side)) sides.push(side)
+				break
+			case "insideV":
+				if ((side === "start" || side === "end") && !outer(side)) sides.push(side)
+				break
+			case "top":
+			case "bottom":
+				if (side === preset && outer(side)) sides.push(side)
+				break
+			case "left":
+				if (side === left && outer(side)) sides.push(side)
+				break
+			case "right":
+				if (side === right && outer(side)) sides.push(side)
+				break
+		}
+	}
+
+	return sides
+}
+
+// Whether every edge `sidesOf` gives the selected cells shows `border` now: the cell's own (an edit's, else its
+// source's w:tcBorders), else the table's (its own w:tblBorders, else its style's) for where the edge lies.
+function everySideShows(
+	part: StoryPart,
+	context: DocxEditContext,
+	at: TableAt,
+	sidesOf: (r: number, start: number, end: number) => CellBorderSide[],
+	border: DocxCellBorder
+): boolean {
+	const { map, rect } = at
+	const table = tableBorders(part, context, at.table)
+	let any = false
+
+	for (let r = rect.top; r < rect.bottom; r++) {
+		const row = map.row(r)
+
+		for (let index = 0; index < row.starts.length; index++) {
+			const start = row.starts[index] ?? 0
+			const end = start + (row.spans[index] ?? 1)
+
+			if (start >= rect.right || end <= rect.left) continue
+
+			const cell = map.cell(r, index)
+			const own = cellOverrides(cell).borders
+			const source = propertySource(part, cell, Item.Cell)
+			const sourceBorders =
+				source === NO_SOURCE ? undefined : context.store.cell(part.document, part.cells.tcPr[part.aux[source] ?? -1] ?? -1).borders
+
+			for (const side of sidesOf(r, start, end)) {
+				const set = own?.[side]
+				let shown: DocxCellBorder | null | undefined = set === undefined ? borderOf(sourceBorders?.[side]) : set
+
+				if (shown === undefined) {
+					const outer =
+						side === "top"
+							? r === 0
+							: side === "bottom"
+								? continuesTo(at, r, start) === map.height - 1
+								: side === "start"
+									? start === 0
+									: end >= map.width
+					const key = outer ? side : side === "top" || side === "bottom" ? "insideH" : "insideV"
+
+					shown = table[key] ?? null
+				}
+
+				if (shown === null || shown.style !== border.style || shown.size !== border.size || shown.color !== border.color)
+					return false
+
+				any = true
+			}
+		}
+	}
+
+	return any
+}
+
+type TableBorderSide = "top" | "bottom" | "start" | "end" | "insideH" | "insideV"
+
+// A border element as a command's border (style, size, "auto" or "RRGGBB"), null for none, undefined for absent.
+function borderOf(
+	border: { readonly style: string; readonly size?: number; readonly val?: string } | undefined
+): DocxCellBorder | null | undefined {
+	if (border === undefined) return undefined
+	if (border.style === "nil" || border.style === "none") return null
+
+	return {
+		style: border.style as DocxCellBorder["style"],
+		size: border.size ?? 0,
+		color: (border.val ?? "auto").toUpperCase() === "AUTO" ? "auto" : (border.val ?? "").toUpperCase()
+	}
+}
+
+// The table's own borders by edge: an editor table's single lines, else its w:tblBorders, else its style
+// hierarchy's (nearest first).
+function tableBorders(part: StoryPart, context: DocxEditContext, table: Node): Partial<Record<TableBorderSide, DocxCellBorder | null>> {
+	const out: Partial<Record<TableBorderSide, DocxCellBorder | null>> = {}
+	const sides: readonly TableBorderSide[] = ["top", "bottom", "start", "end", "insideH", "insideV"]
+	const overrides = tableOverrides(table)
+
+	if (overrides.borders === true) for (const side of sides) out[side] = { style: "single", size: 4, color: "auto" }
+
+	const src = propertySource(part, table, Item.Table)
+	const layers = [
+		src === NO_SOURCE ? undefined : context.store.table(part.document, part.tables.tblPr[part.aux[src] ?? -1] ?? -1).borders
+	]
+
+	for (
+		let style = context.resolver.tableStyle((table.attrs["styleId"] as string | null) ?? undefined), depth = 0;
+		style !== undefined && depth < 64;
+		style = context.styles.parent(style), depth++
+	)
+		layers.push(style.table.borders)
+
+	for (const layer of layers) {
+		for (const side of sides) {
+			const border = out[side] === undefined ? borderOf(layer?.[side]) : undefined
+
+			if (border !== undefined) out[side] = border
+		}
+	}
+
+	return out
+}
+
+// The last row a cell starting vertical merge at row `r`, grid column `start` runs on to (itself when none).
+function continuesTo(at: TableAt, r: number, start: number): number {
+	let last = r
+
+	for (let next = r + 1; next < at.map.height; next++) {
+		const row = at.map.row(next)
+		const index = row.starts.indexOf(start)
+
+		if (index < 0 || at.map.cell(next, index).attrs["vMerge"] !== "continue") break
+
+		last = next
+	}
+
+	return last
+}
+
+// Sets `patch` on the rows the selection touches.
+function patchRows(
+	state: EditorState,
+	context: DocxEditContext,
+	part: StoryPart,
+	at: TableAt,
+	patch: RowOverrides,
+	top = at.rect.top,
+	bottom = at.rect.bottom
+): Transaction | null {
+	const stamp = trackStamp(context)
+
+	if (stamp === null) return null
+
+	const { map, pos } = at
+	const tr = state.tr
+
+	for (let r = bottom - 1; r >= top; r--) {
+		const row = map.row(r).node
+		const current = rowOverrides(row)
+		const next = { ...current, ...patch }
+
+		if (sameValue(next, current)) continue
+
+		setOverrides(tr, map.rowPos(pos, r), row, trackedRow(part, row, next, stamp))
+	}
+
+	return tr.docChanged ? finish(tr) : null
+}
+
+// The selected rows' height (w:trHeight): at least or exactly `twips`, or as tall as their content.
+export function setRowHeight(
+	state: EditorState,
+	context: DocxEditContext,
+	part: StoryPart,
+	at: TableAt,
+	twips: number,
+	rule: DocxRowHeightRule
+): Transaction | null {
+	return patchRows(state, context, part, at, { height: rule === "auto" ? null : { value: twips, rule } })
+}
+
+// Whether the selected rows may break across pages (w:cantSplit).
+export function allowRowBreak(
+	state: EditorState,
+	context: DocxEditContext,
+	part: StoryPart,
+	at: TableAt,
+	allow: boolean
+): Transaction | null {
+	return patchRows(state, context, part, at, { cantSplit: !allow })
+}
+
+// The table's props with `patch`, recorded while tracking.
+function patchTable(state: EditorState, context: DocxEditContext, part: StoryPart, at: TableAt, patch: TableOverrides): Transaction | null {
+	const current = tableOverrides(at.table)
+	const stamp = trackStamp(context)
+	const next = { ...current, ...patch }
+
+	if (stamp === null || sameValue(next, current)) return null
+
+	return finish(setTableProps(state.tr, at, trackedTable(part, at.table, { props: next }, stamp)))
+}
+
+// The table's default cell margins (w:tblCellMar).
+export function setCellMargins(
+	state: EditorState,
+	context: DocxEditContext,
+	part: StoryPart,
+	at: TableAt,
+	margins: TableCellMargins
+): Transaction | null {
+	return patchTable(state, context, part, at, {
+		cellMargins: { top: margins.top, bottom: margins.bottom, left: margins.left, right: margins.right }
+	})
+}
+
+// The table style option `option` on or off (w:tblLook), the others as the table has them.
+export function setStyleOption(
+	state: EditorState,
+	context: DocxEditContext,
+	part: StoryPart,
+	at: TableAt,
+	option: DocxTableStyleOption,
+	on: boolean
+): Transaction | null {
+	const look: Mutable<TableLook> = { ...tableLook(part, context.store, at.table) }
+
+	switch (option) {
+		case "headerRow":
+			look.firstRow = on
+			break
+		case "totalRow":
+			look.lastRow = on
+			break
+		case "firstColumn":
+			look.firstColumn = on
+			break
+		case "lastColumn":
+			look.lastColumn = on
+			break
+		case "bandedRows":
+			look.noHBand = !on
+			break
+		case "bandedColumns":
+			look.noVBand = !on
+			break
+	}
+
+	return patchTable(state, context, part, at, { styleOptions: look })
+}
+
+// The table's style options: what a command set, the source's (or a copy's) w:tblLook, else Word's default
+// (which a table the editor made is written with).
+export function tableLook(part: StoryPart, store: PropsStore, table: Node): TableLook {
+	const overrides = tableOverrides(table)
+
+	if (overrides.styleOptions !== undefined) return overrides.styleOptions
+	if (overrides.look === true) return DEFAULT_TABLE_LOOK
+
+	const src = propertySource(part, table, Item.Table)
+
+	if (src !== NO_SOURCE) return sourceTableProps(part, store, src, overrides.source === "rejected").look ?? DEFAULT_TABLE_LOOK
+
+	const copied = overrides.copy?.children.find(child => child.uri === MAIN && child.name === "tblLook")
+
+	return copied === undefined ? DEFAULT_TABLE_LOOK : lookOfData(copied)
+}
+
+const LOOK_BITS: readonly (readonly [keyof TableLook, number])[] = [
+	["firstRow", 0x0020],
+	["lastRow", 0x0040],
+	["firstColumn", 0x0080],
+	["lastColumn", 0x0100],
+	["noHBand", 0x0200],
+	["noVBand", 0x0400]
+]
+
+// A copied w:tblLook: its attributes, else its hex mask (§17.4.56).
+function lookOfData(data: ElementData): TableLook {
+	const out: Mutable<TableLook> = { ...DEFAULT_TABLE_LOOK }
+	const explicit = LOOK_BITS.some(([key]) => dataAttr(data, key) !== undefined)
+	const mask = Number.parseInt(dataAttr(data, "val") ?? "0", 16)
+
+	for (const [key, bit] of LOOK_BITS) {
+		const value = dataAttr(data, key)
+
+		out[key] = explicit ? value !== undefined && !/^(?:0|false|off)$/i.test(value) : Number.isFinite(mask) && (mask & bit) !== 0
+	}
+
+	return out
+}
+
+// AutoFit: columns sized to their content (no preferred widths), the table as wide as the text area, or fixed
+// column widths (w:tblLayout fixed). Fixed and window keep the widths the columns have, as Word does, writing them
+// into the grid and the cells: `laid`, the grid's widths as laid out (twips), else as the table gives them.
+export function autoFitTable(
+	state: EditorState,
+	context: DocxEditContext,
+	part: StoryPart,
+	at: TableAt,
+	mode: DocxTableAutoFit,
+	laid?: readonly number[]
+): Transaction | null {
+	const stamp = trackStamp(context)
+
+	if (stamp === null) return null
+
+	const current = tableOverrides(at.table)
+	const props: TableOverrides = {
+		...current,
+		layout: mode === "fixed" ? "fixed" : "autofit",
+		width: mode === "window" ? { value: 5000, type: "pct" } : { value: 0, type: "auto" }
+	}
+	const contents = mode === "contents"
+	const { map } = at
+	// Sized by content: the grid gives no widths either (gridCol 0, as a table nothing has laid out yet has).
+	const grid = contents ? Array.from({ length: Math.max(map.grid.length, map.width) }, () => 0) : keptWidths(part, context, at, laid)
+	const rows: Node[] = []
+	let changed = !sameValue(props, current)
+
+	for (let r = 0; r < map.height; r++) {
+		const row = map.row(r)
+		const cells: Node[] = []
+
+		for (let index = 0; index < row.starts.length; index++) {
+			const cell = map.cell(r, index)
+			const overrides = cellOverrides(cell)
+			const colwidth = contents ? null : widthOf(grid, row.starts[index] ?? 0, row.spans[index] ?? 1)
+			const { autoWidth: _autoWidth, ...rest } = overrides
+			const next: CellOverrides = contents ? { ...rest, autoWidth: true } : rest
+
+			if (colwidth === cell.attrs["colwidth"] && sameValue(next, overrides)) {
+				cells.push(cell)
+
+				continue
+			}
+
+			const sized = cellWith(cell, { colwidth })
+			const tracked = trackedCell(part, row.node, cell, next, colwidth, stamp)
+
+			cells.push(sized.mark(withValue(marks.cell_props, sized.marks, tracked)))
+			changed = true
+		}
+
+		rows.push(cells.every((cell, index) => cell === row.node.child(index)) ? row.node : row.node.copy(Fragment.fromArray(cells)))
+	}
+
+	if (!changed && sameNumbers(grid, at.table.attrs["grid"] as readonly number[])) return null
+
+	const tr = state.tr
+	const next = trackedTable(part, at.table, { props, grid }, stamp)
+	const cellPos = replaceTable(tr, at, rows, { grid, props: propsAttr(at.table, next) })
+
+	return finish(caretIn(tr, cellPos(at.anchor.row, at.anchor.index) + 2))
+}
+
+// The widths (twips) of the table's grid columns as they are: `laid` (as laid out) when it covers them, else per
+// column its grid width, or the widest preferred width (w:tcW in twips) of a cell spanning it alone, or the
+// average of the others; none narrower than its cell margins leave room for.
+function keptWidths(part: StoryPart, context: DocxEditContext, at: TableAt, laid: readonly number[] | undefined): number[] {
+	const { map } = at
+	const count = Math.max(map.grid.length, map.width)
+	const min = minColumn(tableCellMargins(part, context, at.table))
+
+	if (laid !== undefined && laid.length >= count) return laid.slice(0, count).map(width => Math.max(min, Math.round(width)))
+
+	const widths = Array.from({ length: count }, (_, c) => map.grid[c] ?? 0)
+
+	for (let r = 0; r < map.height && widths.some(width => !(width > 0)); r++) {
+		const row = map.row(r)
+
+		for (let index = 0; index < row.starts.length; index++) {
+			const start = row.starts[index] ?? 0
+
+			if ((row.spans[index] ?? 1) !== 1 || (widths[start] ?? 0) > 0) continue
+
+			const width = cellWidth(part, context.store, map.cell(r, index))
+
+			if (width > 0) widths[start] = width
+		}
+	}
+
+	const known = widths.filter(width => width > 0)
+	const fill = known.length === 0 ? DEFAULT_COLUMN : Math.round(known.reduce((sum, width) => sum + width, 0) / known.length)
+
+	return widths.map(width => Math.max(min, width > 0 ? width : fill))
+}
+
+// A cell's preferred width in twips (an edit's, else its source's w:tcW of type dxa), 0 when it has none.
+function cellWidth(part: StoryPart, store: PropsStore, cell: Node): number {
+	const own = cell.attrs["colwidth"] as number | null
+
+	if (own !== null) return own
+	if (cellOverrides(cell).autoWidth === true) return 0
+
+	const source = propertySource(part, cell, Item.Cell)
+	const width = source === NO_SOURCE ? undefined : store.cell(part.document, part.cells.tcPr[part.aux[source] ?? -1] ?? -1).width
+
+	return width?.type === "dxa" && width.value > 0 ? width.value : 0
+}
+
+export function setCellTextDirection(
+	state: EditorState,
+	context: DocxEditContext,
+	part: StoryPart,
+	at: TableAt,
+	direction: DocxCellTextDirection
+): Transaction | null {
+	return patchCells(state, context, part, at, { textDirection: direction })
+}
+
+// The selected cells' own margins (w:tcMar), or none (null: the table's margins apply).
+export function setOwnCellMargins(
+	state: EditorState,
+	context: DocxEditContext,
+	part: StoryPart,
+	at: TableAt,
+	margins: DocxCellMargins | null
+): Transaction | null {
+	return patchEachCell(state, context, part, at, at.cells, cell => {
+		if (margins !== null) return { margins: { top: margins.top, bottom: margins.bottom, left: margins.left, right: margins.right } }
+
+		// A source's w:tcMar is taken away; margins an edit gave the cell go.
+		return { margins: ownMargins(part, context, cell) ? null : undefined }
+	})
+}
+
+// Whether a cell's source (or the copy it is) has margins of its own (w:tcMar).
+function ownMargins(part: StoryPart, context: DocxEditContext, cell: Node): boolean {
+	const overrides = cellOverrides(cell)
+	const source = propertySource(part, cell, Item.Cell)
+
+	if (source === NO_SOURCE) return overrides.copy?.children.some(child => child.uri === MAIN && child.name === "tcMar") === true
+
+	return context.store.cell(part.document, part.cells.tcPr[part.aux[source] ?? -1] ?? -1).margins !== undefined
+}
+
+// The rows a row command spanning rows acts on: the selected ones, or every row when the selection is in one.
+export function selectedRows(at: TableAt): { readonly top: number; readonly bottom: number } {
+	return at.rect.bottom - at.rect.top > 1 ? { top: at.rect.top, bottom: at.rect.bottom } : { top: 0, bottom: at.map.height }
+}
+
+// The rows of selectedRows made equally tall (Word's Distribute Rows): what they take together shared out as each
+// one's minimum height. `laid`: their heights as laid out (twips), else their own heights, which every row then needs.
+export function distributeRows(
+	state: EditorState,
+	context: DocxEditContext,
+	part: StoryPart,
+	at: TableAt,
+	laid?: readonly number[]
+): Transaction | null {
+	const { top, bottom } = selectedRows(at)
+	const count = bottom - top
+
+	if (count < 2) return null
+
+	let total = 0
+
+	for (let r = top; r < bottom; r++) {
+		const height = laid !== undefined && laid.length === count ? laid[r - top] : rowHeightOf(part, context.store, at.map.row(r).node)
+
+		if (height === undefined || !(height > 0)) return null
+
+		total += height
+	}
+
+	const each = Math.max(1, Math.min(MAX_TWIPS, Math.round(total / count)))
+
+	return patchRows(state, context, part, at, { height: { value: each, rule: "atLeast" } }, top, bottom)
+}
+
+// A row's own height (twips): an edit's, else its source's; undefined when as tall as its content.
+function rowHeightOf(part: StoryPart, store: PropsStore, row: Node): number | undefined {
+	const overrides = rowOverrides(row)
+
+	if (overrides.height !== undefined) return overrides.height?.value
+
+	const source = propertySource(part, row, Item.Row)
+	const height = source === NO_SOURCE ? undefined : sourceRowProps(part, store, source, overrides.source === "rejected").height
+
+	return height === undefined || height.rule === "auto" || height.value <= 0 ? undefined : height.value
+}
+
+// ---- sort ----------------------------------------------------------------------------------------------
+
+const collator = new Intl.Collator(undefined, { sensitivity: "accent", numeric: false })
+
+// The first number in a text, digits grouped by threes: with "." as the decimal symbol "," groups them, with ","
+// "." does; spaces group them in both.
+const POINT_NUMBER = /[-+\u2212]?(?:(?:\d{1,3}(?:[,\u00a0\u202f ]\d{3})+(?!\d)|\d+)(?:\.\d+)?|\.\d+)/
+const COMMA_NUMBER = /[-+\u2212]?(?:(?:\d{1,3}(?:[.\u00a0\u202f ]\d{3})+(?!\d)|\d+)(?:,\d+)?|,\d+)/
+
+// How a sort reads numbers and dates: the document's decimal symbol (w:decimalSymbol, which Word writes from the
+// regional settings) and the day, month and year order of its default language.
+export interface SortLocale {
+	readonly decimal: "." | ","
+	readonly dateOrder: SheetLocale["dateOrder"]
+}
+
+const dateOrders = new Map<string, SheetLocale["dateOrder"]>()
+
+// The order a language writes numeric dates in (en-US's when it is none Intl knows).
+function dateOrderOf(language: string | undefined): SheetLocale["dateOrder"] {
+	const tag = language ?? ""
+	let order = dateOrders.get(tag)
+
+	if (order !== undefined) return order
+
+	order = "mdy"
+
+	try {
+		const parts = new Intl.DateTimeFormat(tag === "" ? "en-US" : tag, { year: "numeric", month: "numeric", day: "numeric" })
+			.formatToParts(0)
+			.map(part => part.type)
+			.filter(type => type === "year" || type === "month" || type === "day")
+
+		order = parts[0] === "year" ? "ymd" : parts[0] === "day" ? "dmy" : "mdy"
+	} catch {
+		// Not a language tag Intl takes.
+	}
+
+	dateOrders.set(tag, order)
+
+	return order
+}
+
+export function sortLocale(context: DocxEditContext): SortLocale {
+	return {
+		decimal: context.model.settings.decimalSymbol === "," ? "," : ".",
+		dateOrder: dateOrderOf(context.styles.defaultRun.lang?.latin ?? undefined)
+	}
+}
+
+// A year-less date ("5 Jan") reads in the clock's year.
+function clockYear(): number {
+	return new Date().getUTCFullYear()
+}
+
+// A cell's text as a sort key of `kind`: numbers and dates as their value (NaN for none, sorted first, as Word
+// sorts what holds none), text as it is. Dates are the locale's numeric order, ISO dates and English month-name
+// dates (d mmm yyyy, mmmm d, yyyy), each at UTC midnight so the same day written two ways keys equal.
+function sortKey(text: string, kind: DocxTableSortKind, locale: SortLocale): number | string {
+	const trimmed = text.trim()
+
+	if (kind === "text") return trimmed
+
+	if (kind === "date") {
+		if (trimmed === "") return Number.NaN
+
+		const date = formulaTextDate(
+			trimmed,
+			{ decimal: locale.decimal, group: "", argument: "", dateOrder: locale.dateOrder },
+			clockYear,
+			false
+		)
+
+		return date === null ? Number.NaN : Date.UTC(date.year, date.month - 1, date.day)
+	}
+
+	const comma = locale.decimal === ","
+	const match = (comma ? COMMA_NUMBER : POINT_NUMBER).exec(trimmed)
+
+	if (match === null) return Number.NaN
+
+	const digits = match[0].replace(comma ? /[.\u00a0\u202f ]/g : /[,\u00a0\u202f ]/g, "").replace("\u2212", "-")
+
+	return Number(comma ? digits.replace(",", ".") : digits)
+}
+
+function compareKeys(a: number | string, b: number | string): number {
+	if (typeof a === "string" && typeof b === "string")
+		return a === "" || b === "" ? (a === "" ? 0 : 1) - (b === "" ? 0 : 1) : collator.compare(a, b)
+
+	const x = typeof a === "number" ? a : Number.NaN
+	const y = typeof b === "number" ? b : Number.NaN
+
+	if (Number.isNaN(x) || Number.isNaN(y)) return (Number.isNaN(x) ? 0 : 1) - (Number.isNaN(y) ? 0 : 1)
+
+	return x - y
+}
+
+// The rows a sort reorders: selectedRows less the header row (`header`) and the table's repeated header rows at
+// its top; null when a vertical merge crosses them (cells merged over rows cannot change places).
+function sortRange(at: TableAt, header: boolean): { readonly top: number; readonly bottom: number } | null {
+	const { map } = at
+	const rows = selectedRows(at)
+	let top = rows.top
+
+	if (top === 0) while (top < rows.bottom && map.row(top).header) top++
+	if (header && top === rows.top) top++
+
+	for (let r = top; r < rows.bottom; r++) {
+		const row = map.row(r)
+
+		for (let index = 0; index < row.starts.length; index++) if (map.cell(r, index).attrs["vMerge"] !== null) return null
+	}
+
+	return rows.bottom - top < 2 ? null : { top, bottom: rows.bottom }
+}
+
+export function canSort(at: TableAt): boolean {
+	return sortRange(at, false) !== null
+}
+
+// Sorts rows by the text of their cells in grid column `column` (Word's Sort, by one column): stable, rows moving
+// whole with their formatting and tracked changes. A sort is not recorded as a tracked change.
+export function sortRows(
+	state: EditorState,
+	locale: SortLocale,
+	at: TableAt,
+	column: number,
+	kind: DocxTableSortKind,
+	descending: boolean,
+	header: boolean
+): Transaction | null {
+	const range = sortRange(at, header)
+	const { map } = at
+
+	if (range === null) return null
+
+	const keyed: { readonly row: Node; readonly key: number | string; readonly index: number }[] = []
+
+	for (let r = range.top; r < range.bottom; r++) {
+		const index = map.cellAt(r, column)
+
+		keyed.push({ row: map.table.child(r), key: index < 0 ? "" : sortKey(map.cell(r, index).textContent, kind, locale), index: r })
+	}
+
+	keyed.sort((a, b) => {
+		const order = compareKeys(a.key, b.key)
+
+		return order === 0 ? a.index - b.index : descending ? -order : order
+	})
+
+	if (keyed.every((entry, k) => entry.index === range.top + k)) return null
+
+	const rows: Node[] = []
+
+	for (let r = 0; r < map.height; r++)
+		rows.push(r >= range.top && r < range.bottom ? (keyed[r - range.top]?.row ?? map.table.child(r)) : map.table.child(r))
+
+	const tr = state.tr
+	const cellPos = replaceTable(tr, at, rows, {})
+
+	return finish(caretIn(tr, cellPos(range.top, 0) + 2))
+}
+
+// ---- split, and conversions to and from text ----------------------------------------------------------
+
+// A new empty paragraph, inserted as a tracked change while tracking.
+function newParagraph(stamp: TrackStamp | undefined): Node {
+	return nodes.paragraph.create(
+		{ revision: stamp === undefined ? 0 : RevisionFlag.Inserted },
+		null,
+		stamp === undefined ? [] : withChange([], { inserted: stamp })
+	)
+}
+
+// Splits the table above the selection's first row (Word's Split Table): the rows from there on are a table of
+// their own after a new paragraph, modelled on this one; above the first row, the paragraph goes before the table.
+// Vertical merges crossing the split end there and start again below it.
+export function splitTable(state: EditorState, context: DocxEditContext, part: StoryPart, at: TableAt): Transaction | null {
+	const stamp = trackStamp(context)
+
+	if (stamp === null) return null
+
+	const { map, pos } = at
+	const split = at.cells.top
+	const tr = state.tr
+	const paragraph = newParagraph(stamp)
+
+	if (split === 0) {
+		tr.insert(pos, paragraph)
+
+		return finish(caretIn(tr, pos + 1))
+	}
+
+	const fix = (r: number, ends: boolean): Node => {
+		const row = map.row(r)
+		const cells: Node[] = []
+
+		for (let index = 0; index < row.starts.length; index++) {
+			const cell = map.cell(r, index)
+			const vMerge = cell.attrs["vMerge"] as string | null
+			const start = row.starts[index] ?? 0
+			const span = row.spans[index] ?? 1
+			const below = r + 1 < map.height ? map.cellExactly(r + 1, start, span) : -1
+			const goesOn = below >= 0 && map.continues(r + 1, below)
+			let next = vMerge
+
+			// The last row above: a merge it starts ends with it. The first row below: a merge it continues starts
+			// again, or ends when it goes no further.
+			if (ends) next = vMerge === "restart" ? null : vMerge
+			else if (vMerge === "continue") next = goesOn ? "restart" : null
+
+			cells.push(next === vMerge ? cell : cellWith(cell, { vMerge: next }))
+		}
+
+		return cells.every((cell, index) => cell === row.node.child(index)) ? row.node : row.node.copy(Fragment.fromArray(cells))
+	}
+	const above: Node[] = []
+	const below: Node[] = []
+
+	for (let r = 0; r < map.height; r++) {
+		const node = r === split - 1 ? fix(r, true) : r === split ? fix(r, false) : map.table.child(r)
+
+		if (r < split) above.push(node)
+		else below.push(node)
+	}
+
+	const table = at.table
+	const overrides = tableOverrides(table)
+	const src = propertySource(part, table, Item.Table)
+	const own = withoutKeys(overrides, ["change", "gridChange", "source", "from"])
+	const props = src === NO_SOURCE ? own : { ...own, from: src }
+	const first = table.type.create({ ...table.attrs, end: NO_MARKERS }, Fragment.fromArray(above), table.marks)
+	const second = table.type.create(
+		{ ...table.attrs, src: NO_SOURCE, before: NO_MARKERS, props: Object.keys(props).length === 0 ? null : props },
+		Fragment.fromArray(below),
+		table.marks
+	)
+
+	tr.replaceWith(pos, pos + table.nodeSize, [first, paragraph, second])
+
+	return finish(caretIn(tr, pos + first.nodeSize + 1))
+}
+
+// The character a separator stands for ("paragraph": none).
+function separatorChar(separator: DocxTableSeparator): string | undefined {
+	if (typeof separator === "object") return separator.char
+
+	switch (separator) {
+		case "tab":
+			return "\t"
+		case "comma":
+			return ","
+		case "semicolon":
+			return ";"
+		default:
+			return undefined
+	}
+}
+
+// The content of a paragraph cut at each `char` of its text (the character left out).
+function splitContent(paragraph: Node, char: string): Fragment[] {
+	const out: Fragment[] = []
+	let from = 0
+
+	paragraph.forEach((child, offset) => {
+		if (!child.isText) return
+
+		const text = child.text ?? ""
+
+		for (let k = text.indexOf(char); k >= 0; k = text.indexOf(char, k + char.length)) {
+			out.push(paragraph.content.cut(from, offset + k))
+			from = offset + k + char.length
+		}
+	})
+
+	out.push(paragraph.content.cut(from))
+
+	return out
+}
+
+// The paragraphs a conversion to a table takes: the sibling blocks the selection touches, all paragraphs holding
+// no section break (Word converts no break or table with them), with where they lie.
+function selectedParagraphs(state: EditorState): { readonly from: number; readonly to: number; readonly blocks: readonly Node[] } | null {
+	const { $from, $to } = state.selection
+	const depth = Math.min($from.sharedDepth($to.pos), $from.depth - 1, $to.depth - 1)
+
+	if (depth < 0 || $from.depth !== depth + 1 || $to.depth !== depth + 1) return null
+
+	const container = $from.node(depth)
+	const first = $from.index(depth)
+	const last = $to.index(depth)
+	const blocks: Node[] = []
+
+	for (let index = first; index <= last; index++) {
+		const block = container.child(index)
+
+		if (block.type !== nodes.paragraph || block.attrs["sectPr"] !== NO_SOURCE) return null
+
+		blocks.push(block)
+	}
+
+	return { from: $from.before(depth + 1), to: $to.after(depth + 1), blocks }
+}
+
+export function canConvertText(state: EditorState): boolean {
+	return selectedParagraphs(state) !== null
+}
+
+// The selected paragraphs as a table (Word's Convert Text to Table): a paragraph a row, cut into cells at
+// `separator`, or with "paragraph" `columns` paragraphs a row. Each cell holds its part of the text with the
+// paragraph's formatting; the table is as table.insert makes one, as wide as the space it fills. While tracking, the
+// text is recorded as deleted and the table as inserted (the transaction is the user's edit).
+export function tableFromText(
+	state: EditorState,
+	context: DocxEditContext,
+	part: StoryPart,
+	separator: DocxTableSeparator,
+	columns: number | undefined
+): Transaction | null {
+	const selected = selectedParagraphs(state)
+
+	if (selected === null) return null
+
+	const char = separatorChar(separator)
+	const cellRows: Node[][] = []
+
+	const piece = (paragraph: Node, content: Fragment, first: boolean): Node =>
+		paragraph.type.create(
+			first ? { ...paragraph.attrs, sectPr: NO_SOURCE } : { ...paragraph.attrs, sectPr: NO_SOURCE, before: NO_MARKERS },
+			content,
+			first
+				? paragraph.marks
+				: paragraph.marks.filter(mark => mark.type !== marks.paragraph_change && mark.type !== marks.section_change)
+		)
+
+	if (char === undefined) {
+		const per = Math.max(1, columns ?? 1)
+
+		for (let k = 0; k < selected.blocks.length; k += per)
+			cellRows.push(selected.blocks.slice(k, k + per).map(block => piece(block, block.content, true)))
+	} else {
+		for (const block of selected.blocks) cellRows.push(splitContent(block, char).map((content, k) => piece(block, content, k === 0)))
+	}
+
+	const cols = Math.max(columns ?? 1, ...cellRows.map(row => row.length))
+
+	if (cols > MAX_TABLE_COLUMNS || cellRows.length > MAX_TABLE_ROWS) return null
+
+	const { styleId, props, column } = newTableLayout(state, context, part, cols)
+	const rows = cellRows.map(cells =>
+		nodes.table_row.create(
+			null,
+			Array.from({ length: cols }, (_, k) => {
+				const content = cells[k]
+
+				return nodes.table_cell.create({ colspan: 1, colwidth: column }, content ?? emptyParagraph(cells[0]))
+			})
+		)
+	)
+	const table = nodes.table.create({ styleId, grid: Array.from({ length: cols }, () => column), props }, rows)
+	const $from = state.doc.resolve(selected.from)
+	const container = $from.parent
+	const index = $from.index()
+	const after = state.doc.resolve(selected.to).index()
+	const out: Node[] = []
+
+	// Word wants no table right after another (they would show as one) and a paragraph after a table that ends a cell.
+	if (tableEdge(container.maybeChild(index - 1), true)) out.push(nodes.paragraph.create())
+
+	out.push(table)
+
+	if (after >= container.childCount || tableEdge(container.maybeChild(after), false)) out.push(nodes.paragraph.create())
+
+	const tr = state.tr.replaceWith(selected.from, selected.to, out)
+
+	return closeHistory(caretIn(tr, selected.from + (out[0] === table ? 0 : (out[0]?.nodeSize ?? 0)) + 4))
+}
+
+// The table as text (Word's Convert Table to Text): a paragraph per row, its cells' first paragraphs joined by
+// `separator` (with "paragraph" every paragraph of every cell one of its own); a cell's further blocks follow its
+// row's paragraph. While tracking, the table is recorded as deleted and the text as inserted (the user's edit).
+export function tableToText(state: EditorState, at: TableAt, separator: DocxTableSeparator): Transaction | null {
+	const { map } = at
+	const char = separatorChar(separator)
+	const out: Node[] = []
+
+	for (let r = 0; r < map.height; r++) {
+		const row = map.row(r)
+		const rest: Node[] = []
+		let line: Node | null = null
+
+		for (let index = 0; index < row.starts.length; index++) {
+			const cell = map.cell(r, index)
+			const merged = cell.attrs["vMerge"] === "continue"
+
+			if (char === undefined) {
+				if (!merged) cell.forEach(block => out.push(block))
+
+				continue
+			}
+
+			const first = merged ? null : cell.firstChild
+			const text = first?.type === nodes.paragraph ? first : null
+
+			if (line === null) line = text ?? emptyParagraph(first)
+			else line = line.copy(line.content.append(Fragment.from(docxSchema.text(char))).append(text?.content ?? Fragment.empty))
+
+			if (!merged)
+				cell.forEach((block, _offset, k) => {
+					if (k > 0 || text === null) rest.push(block)
+				})
+		}
+
+		if (line !== null) out.push(line.type.create({ ...line.attrs, sectPr: NO_SOURCE }, line.content, line.marks))
+
+		appendAll(out, rest)
+	}
+
+	if (out.length === 0) out.push(nodes.paragraph.create())
+
+	const tr = state.tr.replaceWith(at.pos, at.pos + at.table.nodeSize, out)
+
+	return closeHistory(caretIn(tr, at.pos + 1))
 }
 
 // ---- for accepting and rejecting tracked changes --------------------------------------------------------

@@ -206,3 +206,48 @@ describe("the status bar's circular references", () => {
 		})
 	})
 })
+
+describe("the status bar's Calculate", () => {
+	beforeEach(() => {
+		vi.stubGlobal("crypto", webcrypto)
+	})
+
+	it("shows Calculate while manual calculation holds results back, until Calculate Now", async () => {
+		const model = await openGrid(await workbook([{ name: "One", rows: [[1, null]] }]), "xlsx")
+		const sheet = model.getSnapshot().sheet
+		const set = (col: number, input: string) =>
+			model.command({ type: "cells.set", sheet, cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(col), inputs: [input] } })
+
+		render(
+			<GridHarness model={model}>
+				{() => (
+					<SheetStatusBar
+						model={model}
+						session={sessionOf(model)}
+						cellless={false}
+					/>
+				)}
+			</GridHarness>
+		)
+
+		await act(async () => {
+			await set(1, "=A1*2")
+			await model.command({ type: "calc.mode", mode: "manual" })
+		})
+		expect(screen.queryByText(/previewSheetCalculateStatus/)).toBeNull()
+
+		await act(async () => {
+			await set(0, "5")
+		})
+		await waitFor(() => {
+			expect(screen.getByText(/previewSheetCalculateStatus/)).toBeTruthy()
+		})
+
+		await act(async () => {
+			await model.command({ type: "calc.now" })
+		})
+		await waitFor(() => {
+			expect(screen.queryByText(/previewSheetCalculateStatus/)).toBeNull()
+		})
+	})
+})

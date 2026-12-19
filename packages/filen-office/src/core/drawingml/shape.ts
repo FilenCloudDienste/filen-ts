@@ -1,4 +1,5 @@
 import type { XmlDocument } from "../xml/index"
+import { BEVEL_DEFAULT, CAMERAS, MIN_DEPTH, presetTurns } from "./camera3d"
 import { readColor, colorChild } from "./color"
 import { DrawingList, IDENTITY, ItemFlag, ItemKind, PathCommand, boxMatrix, multiply, type Rgba, type TextBodyProps } from "./displayList"
 import {
@@ -24,6 +25,8 @@ import type { GeometryProgram } from "./geometry/program"
 import { readBlip } from "./picture"
 import { D, EMU_PER_PX, drawingReader, type DrawingReader } from "./reader"
 import { DEFAULT_TEXT, readBodyProps, readTextBody, resolveTypeface, type TextDefaults } from "./text"
+import { verticalRotation } from "./paintShared"
+import { readWarp, warpApproximated } from "./warp"
 
 // DrawingML shape trees (§20.1.2.2, §20.5 wps/wpg, §20.4 pictures, the dsp: SmartArt drawing) to the display
 // list. Shapes, pictures, connectors and groups (nested, with child coordinate systems) are converted; graphic
@@ -63,6 +66,12 @@ export interface ShapeConversion {
 	readonly childEffects: number
 	// Of those, the effect DAGs, which no painter draws (each counted as one).
 	readonly childDags: number
+	// With ShapeTreeOptions.own3D, the elements (nested ones included) whose own 3D shows (shows3D), all drawn flat.
+	readonly flat3D: number
+	// The presets of the WordArt warps (a:prstTxWarp) of the text bodies the painters draw that are drawn only
+	// approximately: one affine map fitted to curved or non-parallel paths, or straight text (an unknown preset, sideways
+	// text, an empty text rectangle). The host reports them; a story's warp is its host's.
+	readonly approximateWarps: string[]
 }
 
 // Nesting of groups (and alternate content) drawn; Office itself nests far less.
@@ -170,6 +179,113 @@ export function ownEffects(
 	})
 
 	return { effects: out, dag: read.approximated.includes("effectDag") }
+}
+
+// Whether an element's own 3D shows (§20.1.5): its properties' (spPr, grpSpPr) a:scene3d and a:sp3d, else its style's
+// effect reference's, and its text's a:bodyPr's. A camera shows when it turns the plane (a text camera's revolution
+// too: text has no turn of its own); a shape's extrusion when its camera turns, slants or foreshortens the depth; a
+// contour, a bevel or a material other than the default matte always (a shape's top bevel only with a size).
+// An edited top bevel (`bevelEdit`) stands for the shape's a:sp3d: its own a:sp3d is read without its top bevel and
+// its style's not at all; a sized edit is written with its own a:scene3d, so its style's is not read either.
+export function shows3D(
+	reader: DrawingReader,
+	element: number,
+	properties: number,
+	effectRef: StyleRef | undefined,
+	bevelEdit?: "none" | "sized"
+): boolean {
+	const own = (name: string, styled: boolean): { reader: DrawingReader; node: number } | undefined => {
+		const node = properties < 0 ? -1 : reader.child(properties, D.A, name)
+
+		if (node >= 0) return { reader, node }
+		if (!styled || effectRef === undefined || effectRef.node < 0) return undefined
+
+		const styledNode = effectRef.reader.child(effectRef.node, D.A, name)
+
+		return styledNode < 0 ? undefined : { reader: effectRef.reader, node: styledNode }
+	}
+	const scene = own("scene3d", bevelEdit !== "sized")
+	const solid = own("sp3d", bevelEdit === undefined)
+	const view = scene === undefined ? FACE_ON : cameraView(scene.reader, scene.node, false)
+
+	if (view.turns) return true
+
+	if (solid !== undefined) {
+		const material = solid.reader.attr(solid.node, "prstMaterial")
+
+		if ((material !== undefined && material !== "warmMatte") || solidShows(solid.reader, solid.node, bevelEdit === undefined, view))
+			return true
+	}
+
+	const bodyPr = bodyPrOf(reader, element)
+
+	if (bodyPr < 0) return false
+
+	const textScene = reader.child(bodyPr, D.A, "scene3d")
+	const textSolid = reader.child(bodyPr, D.A, "sp3d")
+
+	return (
+		(textScene >= 0 && cameraView(reader, textScene, true).turns) || (textSolid >= 0 && solidShows(reader, textSolid, true, undefined))
+	)
+}
+
+// What a camera does to a face-on plane: turns it, slants its depth (the oblique presets' share of it, percent) or
+// foreshortens it (the perspective presets). An unknown preset shows it face on.
+interface CameraView {
+	readonly turns: boolean
+	readonly slant: number
+	readonly perspective: boolean
+}
+
+const FACE_ON: CameraView = { turns: false, slant: 0, perspective: false }
+
+function cameraView(reader: DrawingReader, scene: number, text: boolean): CameraView {
+	const camera = reader.child(scene, D.A, "camera")
+
+	if (camera < 0) return FACE_ON
+
+	const preset = CAMERAS.get(reader.attr(camera, "prst") ?? "")
+	const rot = reader.child(camera, D.A, "rot")
+	const turned = (name: string): boolean => reader.angle(rot, name, 0) % 360 !== 0
+	const turns = rot >= 0 ? turned("lat") || turned("lon") || (text && turned("rev")) : preset !== undefined && presetTurns(preset)
+	const slant = preset?.slant
+
+	return {
+		turns,
+		slant: turns || slant === undefined || Math.hypot(slant[0], slant[1]) === 0 ? 0 : slant[2],
+		perspective: preset?.perspective === true
+	}
+}
+
+// A solid's extrusion shows only through a shape's camera (`view`); a text's solid shows whatever its camera.
+function solidShows(reader: DrawingReader, sp3d: number, topBevel: boolean, view: CameraView | undefined): boolean {
+	const bevel = (name: string, sized: boolean): boolean => {
+		const node = reader.child(sp3d, D.A, name)
+
+		return (
+			node >= 0 &&
+			reader.attr(node, "prst") !== "none" &&
+			(!sized || (reader.emu(node, "w", BEVEL_DEFAULT) > 0 && reader.emu(node, "h", BEVEL_DEFAULT) > 0))
+		)
+	}
+	const extrusion = Math.max(0, reader.emu(sp3d, "extrusionH", 0)) / EMU_PER_PX
+	const extruded = extrusion > 0 && (view === undefined || view.perspective || (extrusion * view.slant) / 100 > MIN_DEPTH)
+
+	return extruded || reader.emu(sp3d, "contourW", 0) > 0 || (topBevel && bevel("bevelT", view !== undefined)) || bevel("bevelB", false)
+}
+
+// A shape's text body properties: its own a:bodyPr (wps), else its txBody's.
+function bodyPrOf(reader: DrawingReader, node: number): number {
+	const document = reader.document
+
+	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
+		const local = document.localName(child)
+
+		if (local === "bodyPr") return child
+		if (local === "txBody") return reader.child(child, D.A, "bodyPr")
+	}
+
+	return -1
 }
 
 // The axis-aligned bounds in drawing space of a `width` x `height` px box placed by `matrix`.
@@ -470,14 +586,19 @@ class ShapeWalker {
 	readonly textboxes: number[] = []
 	// Elements this deep and deeper carry their own effects; the host draws those of shallower ones.
 	readonly ownDepth: number
+	// Counts the elements whose own 3D shows, which no host draws.
+	readonly own3D: boolean
 	unsupported = 0
 	childEffects = 0
 	childDags = 0
+	flat3D = 0
+	readonly approximateWarps: string[] = []
 
-	constructor(context: ShapeContext, ownDepth: number) {
+	constructor(context: ShapeContext, ownDepth: number, own3D: boolean = false) {
 		this.context = context
 		this.list = context.list
 		this.ownDepth = ownDepth
+		this.own3D = own3D
 	}
 
 	// The effects a nested element carries beyond the first outer shadow its items draw (`carried`), counted. Only
@@ -660,6 +781,8 @@ class ShapeWalker {
 		const scope = list.effectScope
 		const effects = depth >= this.ownDepth ? this.nestedEffects(reader, grpSpPr, undefined, false) : undefined
 
+		if (this.own3D && shows3D(reader, node, grpSpPr, undefined)) this.flat3D++
+
 		if (effects !== undefined)
 			list.effectScope = list.addElementEffects({
 				effects,
@@ -724,6 +847,7 @@ class ShapeWalker {
 
 		if (depth >= this.ownDepth)
 			this.carry(this.nestedEffects(reader, spPr, effectRef, carried), first, matrix, placement.width, placement.height)
+		if (this.own3D && shows3D(reader, node, spPr, effectRef)) this.flat3D++
 	}
 
 	private paths(
@@ -886,10 +1010,20 @@ class ShapeWalker {
 			}
 		}
 
+		// A story (a Word text box, a slide's hosted body) is laid out by its host, which reads, fits and reports its
+		// warp (warp.ts) itself; the painters draw a body's.
+		const warp = parsed === undefined ? undefined : readWarp(reader, bodyPr >= 0 ? bodyPr : reader.child(txBody, D.A, "bodyPr"))
 		const text =
 			parsed === undefined
 				? list.text({ kind: "story", body, story: hosted ?? context.story?.(content) ?? content })
-				: list.text({ kind: "body", body, paragraphs: parsed.paragraphs })
+				: list.text({ kind: "body", body, paragraphs: parsed.paragraphs, ...(warp === undefined ? {} : { warp }) })
+
+		if (
+			warp !== undefined &&
+			(verticalRotation(body.vertical) !== 0 ||
+				warpApproximated(warp, Math.max(0, rect[2] - rect[0]), Math.max(0, rect[3] - rect[1])))
+		)
+			this.approximateWarps.push(warp.preset)
 
 		if (content >= 0) this.textboxes.push(content)
 		list.addItem(
@@ -986,6 +1120,7 @@ class ShapeWalker {
 		if (line !== undefined) this.paths(program, adjust, box.w, box.h, matrix, NO_PAINT, line, -1, node)
 
 		if (depth >= this.ownDepth) this.carry(this.nestedEffects(reader, spPr, undefined, shadow >= 0 && image >= 0), first, matrix, w, h)
+		if (this.own3D && shows3D(reader, node, spPr, undefined)) this.flat3D++
 	}
 }
 
@@ -1042,7 +1177,9 @@ export function convertGraphic(
 		textboxes: walker.textboxes,
 		unsupported: walker.unsupported,
 		childEffects: walker.childEffects,
-		childDags: walker.childDags
+		childDags: walker.childDags,
+		flat3D: walker.flat3D,
+		approximateWarps: walker.approximateWarps
 	}
 }
 
@@ -1050,6 +1187,8 @@ export interface ShapeTreeOptions {
 	// The tree's own elements carry their effects too (a SmartArt drawing's shapes, which no host draws around); else
 	// the host draws theirs and only nested elements carry their own.
 	readonly ownEffects?: boolean
+	// No host draws the tree's elements' 3D (a SmartArt drawing's shapes): count those whose 3D shows in flat3D.
+	readonly own3D?: boolean
 }
 
 // Converts a shape tree whose coordinates are already in the frame's EMU (dsp:spTree of a SmartArt drawing, a slide's
@@ -1063,7 +1202,7 @@ export function convertShapeTree(
 	options: ShapeTreeOptions = {}
 ): ShapeConversion {
 	const reader = drawingReader(document)
-	const walker = new ShapeWalker(context, options.ownEffects === true ? 0 : 1)
+	const walker = new ShapeWalker(context, options.ownEffects === true ? 0 : 1, options.own3D === true)
 	const list = context.list
 	const frame = rootFrame(width, height)
 
@@ -1079,6 +1218,8 @@ export function convertShapeTree(
 		textboxes: walker.textboxes,
 		unsupported: walker.unsupported,
 		childEffects: walker.childEffects,
-		childDags: walker.childDags
+		childDags: walker.childDags,
+		flat3D: walker.flat3D,
+		approximateWarps: walker.approximateWarps
 	}
 }

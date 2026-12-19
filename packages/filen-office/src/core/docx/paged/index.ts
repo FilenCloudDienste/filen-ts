@@ -17,6 +17,7 @@ export {
 	goToOutlineEntry,
 	moveOutlineEntry,
 	outlineEntryAt,
+	outlineLevels,
 	outlineSectionEnd,
 	type DocxOutline,
 	type DocxOutlineEntry,
@@ -70,6 +71,7 @@ export {
 	type DocxKeyRun,
 	type KeyLike
 } from "./keys"
-export { tableBorderOf, type DocxTableBorder } from "../edit/tables/hits"
+export { tableBorderOf, tableCellEdgeOf, type DocxCellEdgeTarget, type DocxTableBorder } from "../edit/tables/hits"
 export * from "./annotations"
 export * from "./uiQueries"
+export { docxRulerOf, sameDocxRuler, type DocxRulerArea, type DocxRulerEdge, type DocxRulerGeometry } from "./ruler"

@@ -1,4 +1,4 @@
-import type { ShapeRef, TableCellProps, TableModel } from "../../model"
+import type { LineProps, ShapeRef, TableCellProps, TableModel } from "../../model"
 import { areasOf, coveringRange, type CellArea } from "../apply/table"
 import type { CellRange, DeckOp } from "../ops"
 import { EMU_PER_PX } from "../../../drawingml/reader"
@@ -170,6 +170,159 @@ export function tableCommandOps(target: ShapeRef, table: TableShape, selection: 
 export function cellPropsOp(target: ShapeRef, table: TableShape, selection: CellRange, props: TableCellProps): DeckOp {
 	return { family: "table", kind: "setCellProps", target, range: selectionRange(table, selection), props }
 }
+
+// The Borders menu: which sides of the selected cells take the pen's line. Left and right are the table's physical
+// sides (mirrored onto the model's start and end sides in a right-to-left table).
+export type CellBorderPreset =
+	| "all"
+	| "outside"
+	| "inside"
+	| "top"
+	| "bottom"
+	| "left"
+	| "right"
+	| "insideH"
+	| "insideV"
+	| "none"
+	| "tl2br"
+	| "bl2tr"
+
+type CellSide = "l" | "r" | "t" | "b"
+type BorderSet = { -readonly [side in CellSide | "tl2br" | "bl2tr"]?: LineProps | "none" }
+
+const OPPOSITE: Readonly<Record<CellSide, CellSide>> = { l: "r", r: "l", t: "b", b: "t" }
+const SIDES: readonly CellSide[] = ["t", "b", "l", "r"]
+
+function wantsSide(preset: CellBorderPreset, side: CellSide, outer: boolean): boolean {
+	switch (preset) {
+		case "all":
+		case "none":
+			return true
+		case "outside":
+			return outer
+		case "inside":
+			return !outer
+		case "top":
+			return outer && side === "t"
+		case "bottom":
+			return outer && side === "b"
+		case "left":
+			return outer && side === "l"
+		case "right":
+			return outer && side === "r"
+		case "insideH":
+			return !outer && (side === "t" || side === "b")
+		case "insideV":
+			return !outer && (side === "l" || side === "r")
+		case "tl2br":
+		case "bl2tr":
+			return false
+	}
+}
+
+// The ops a Borders preset makes: each cell draws its own sides, so a side on the selection's edge is set on the
+// neighbouring cell's facing side as well (a shared edge never keeps the other cell's line). One op for the range
+// when every selected cell takes the same sides, else one per merged area.
+export function cellBordersOps(
+	target: ShapeRef,
+	table: TableShape,
+	selection: CellRange,
+	preset: CellBorderPreset,
+	line: LineProps,
+	rtl = false
+): DeckOp[] {
+	const range = selectionRange(table, selection)
+	const physical: CellBorderPreset = rtl && preset === "left" ? "right" : rtl && preset === "right" ? "left" : preset
+	const value: LineProps | "none" = physical === "none" ? "none" : line
+	const lastRow = range.row + range.rows
+	const lastCol = range.col + range.cols
+	const inRange = (area: CellArea): boolean =>
+		area.r >= range.row && area.r + area.rows <= lastRow && area.c >= range.col && area.c + area.cols <= lastCol
+	const inside = new Map<CellArea, BorderSet>()
+	const outside = new Map<CellArea, BorderSet>()
+	const put = (held: Map<CellArea, BorderSet>, area: CellArea, side: keyof BorderSet): void => {
+		let set = held.get(area)
+
+		if (set === undefined) {
+			set = {}
+			held.set(area, set)
+		}
+
+		set[side] = value
+	}
+	const neighbours = (area: CellArea, side: CellSide): CellArea[] =>
+		table.areas.filter(other =>
+			side === "t" || side === "b"
+				? (side === "t" ? other.r + other.rows === area.r : other.r === area.r + area.rows) &&
+					other.c < area.c + area.cols &&
+					area.c < other.c + other.cols
+				: (side === "l" ? other.c + other.cols === area.c : other.c === area.c + area.cols) &&
+					other.r < area.r + area.rows &&
+					area.r < other.r + other.rows
+		)
+
+	for (const area of table.areas) {
+		if (!inRange(area)) continue
+
+		const outer: Readonly<Record<CellSide, boolean>> = {
+			t: area.r === range.row,
+			b: area.r + area.rows === lastRow,
+			l: area.c === range.col,
+			r: area.c + area.cols === lastCol
+		}
+
+		for (const side of SIDES) {
+			if (!wantsSide(physical, side, outer[side])) continue
+
+			put(inside, area, side)
+
+			if (outer[side]) for (const other of neighbours(area, side)) put(outside, other, OPPOSITE[side])
+		}
+
+		if (physical === "none") {
+			put(inside, area, "tl2br")
+			put(inside, area, "bl2tr")
+		} else if (physical === "tl2br" || physical === "bl2tr") {
+			put(inside, area, physical)
+		}
+	}
+
+	const op = (at: CellRange, borders: BorderSet): DeckOp => ({
+		family: "table",
+		kind: "setCellProps",
+		target,
+		range: at,
+		props: { borders }
+	})
+	const areaRange = (area: CellArea): CellRange => ({ row: area.r, col: area.c, rows: area.rows, cols: area.cols })
+	const sets = [...inside.values()]
+	const first = sets[0]
+	const sameSides = (a: BorderSet, b: BorderSet): boolean => {
+		const keys = Object.keys(a)
+
+		return keys.length === Object.keys(b).length && keys.every(key => key in b)
+	}
+	const uniform = first !== undefined && sets.length === table.areas.filter(inRange).length && sets.every(set => sameSides(set, first))
+	const ops: DeckOp[] = uniform ? [op(range, first)] : [...inside].map(([area, borders]) => op(areaRange(area), borders))
+
+	for (const [area, borders] of outside) ops.push(op(areaRange(area), borders))
+
+	return ops
+}
+
+// The Cell Margins presets (PowerPoint's): left and right, top and bottom, EMU.
+export const CELL_MARGIN_PRESETS: readonly {
+	readonly id: "normal" | "none" | "narrow" | "wide"
+	readonly marL: number
+	readonly marR: number
+	readonly marT: number
+	readonly marB: number
+}[] = [
+	{ id: "normal", marL: 91440, marR: 91440, marT: 45720, marB: 45720 },
+	{ id: "none", marL: 0, marR: 0, marT: 0, marB: 0 },
+	{ id: "narrow", marL: 45720, marR: 45720, marT: 45720, marB: 45720 },
+	{ id: "wide", marL: 137160, marR: 137160, marT: 137160, marB: 137160 }
+]
 
 // A style of the gallery (or none, `styleId` null), or one flag set with the style kept.
 export function tableStyleOp(

@@ -238,7 +238,7 @@ describe("ribbon dialogs run from the overflow", () => {
 	it("opens a picture's crop", async () => {
 		mount(pictureGroups, "picture", true)
 
-		await fromOverflow("Crop")
+		await menuFromOverflow("Crop options", "Crop by edges")
 
 		expect(await screen.findByRole("dialog", { name: "Crop" })).toBeTruthy()
 	})
@@ -341,7 +341,7 @@ describe("picture crop and corrections", () => {
 	it("takes a decimal comma", async () => {
 		const ops = mount(pictureGroups, "picture", true)
 
-		await fromOverflow("Crop")
+		await menuFromOverflow("Crop options", "Crop by edges")
 
 		const dialog = await screen.findByRole("dialog", { name: "Crop" })
 
@@ -359,7 +359,7 @@ describe("picture crop and corrections", () => {
 	it("refuses what is no number", async () => {
 		mount(pictureGroups, "picture", true)
 
-		await fromOverflow("Crop")
+		await menuFromOverflow("Crop options", "Crop by edges")
 
 		const dialog = await screen.findByRole("dialog", { name: "Crop" })
 
@@ -391,7 +391,7 @@ describe("picture crop and corrections", () => {
 	it("adds a top crop to a picture cropped on the left, keeping the left crop", async () => {
 		const ops = mount(pictureGroups, "picture", true, FORMATTED)
 
-		await fromOverflow("Crop")
+		await menuFromOverflow("Crop options", "Crop by edges")
 
 		const dialog = await screen.findByRole("dialog", { name: "Crop" })
 
@@ -410,7 +410,7 @@ describe("picture crop and corrections", () => {
 	it("issues no command when either dialog is applied unchanged", async () => {
 		const ops = mount(pictureGroups, "picture", true, FORMATTED)
 
-		await fromOverflow("Crop")
+		await menuFromOverflow("Crop options", "Crop by edges")
 		await applied(await screen.findByRole("dialog", { name: "Crop" }))
 		await fromOverflow("Corrections")
 
@@ -496,5 +496,55 @@ describe("a video's poster from a file", () => {
 		input.dispatchEvent(new Event("change"))
 
 		expect(taken).toEqual(["poster.png"])
+	})
+})
+
+describe("picture tools", () => {
+	it("turns the canvas's crop handles on and off with Crop", async () => {
+		mount(pictureGroups, "picture", true)
+
+		await fromOverflow("Crop")
+		fireEvent.click(screen.getByRole("button", { name: "More commands" }))
+		await waitFor(() => {
+			expect(screen.getByRole("button", { name: "Crop" }).getAttribute("aria-pressed")).toBe("true")
+		})
+	})
+
+	it("fills the picture's box with its image, the overflow cut evenly", async () => {
+		const ops = mount(pictureGroups, "picture", true, { size: { width: 1, height: 1 } })
+
+		await menuFromOverflow("Crop options", "Fill")
+		await waitFor(() => {
+			expect(ops).toEqual([
+				{ family: "picture", kind: "crop", target: { slide: ref, id: 7 }, crop: { l: 0, r: 0, t: 16_667, b: 16_667 } }
+			])
+		})
+	})
+
+	it("recolors the picture, keeping its brightness", async () => {
+		const ops = mount(pictureGroups, "picture", true, { adjust: { brightness: 10_000, grayscale: true } })
+
+		await menuFromOverflow("Color", "Sepia")
+		await waitFor(() => {
+			expect(ops).toMatchObject([
+				{
+					family: "picture",
+					kind: "adjust",
+					adjust: { brightness: 10_000, duotone: [{ kind: "preset", name: "black" }, { rgb: "D9C3A5" }] }
+				}
+			])
+		})
+		expect((ops[0] as { adjust: object }).adjust).not.toHaveProperty("grayscale")
+	})
+
+	it("gives the picture a border from Picture border", async () => {
+		const ops = mount(pictureGroups, "picture", true)
+
+		fireEvent.click(screen.getByRole("button", { name: "More commands" }))
+		fireEvent.click(await screen.findByRole("button", { name: "Picture border" }))
+		fireEvent.click(await screen.findByRole("button", { name: "No outline" }))
+		await waitFor(() => {
+			expect(ops).toEqual([{ family: "shape", kind: "setProps", target: { slide: ref, id: 7 }, props: { ln: "none" } }])
+		})
 	})
 })

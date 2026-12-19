@@ -10,8 +10,8 @@ import { CellKind } from "../core/xlsx/model/types"
 import { CORPUS_DIR } from "./corpusDir"
 import { ODS_ENCRYPTED, odsDocument } from "./odsFixtures"
 
-// The licensed corpus's spreadsheets: every one opens (an encrypted one is refused, as LibreOffice asks for its
-// password), and its formulas, built into the engine as a session builds them, give the results LibreOffice cached.
+// The licensed corpus's spreadsheets: every one opens (an encrypted one asks for its password, as LibreOffice does,
+// and opens with it), and its formulas, built into the engine as a session builds them, give the results LibreOffice cached.
 
 const DIR = join(CORPUS_DIR, "ods")
 const FILES = existsSync(DIR)
@@ -31,17 +31,25 @@ const ACCEPTED: Readonly<Record<string, string>> = {
 }
 
 describe.skipIf(FILES.length === 0)("ODS corpus", () => {
-	it("opens every file but the encrypted ones, which are refused with their reason", { timeout: 600_000 }, async () => {
+	it("opens every file, the encrypted ones through their password", { timeout: 600_000 }, async () => {
 		const failures: string[] = []
 
 		for (const name of FILES) {
-			const result = await openOds(bytesSource(new Uint8Array(readFileSync(join(DIR, name)))))
+			const bytes = new Uint8Array(readFileSync(join(DIR, name)))
+			const result = await openOds(bytesSource(bytes))
 
-			if (!result.ok) failures.push(`${name}: ${result.reason}`)
+			if (result.ok) continue
+
+			failures.push(`${name}: ${result.reason}`)
+
+			// LibreOffice's test files are saved with the password "test".
+			const unlocked = await openOds(bytesSource(bytes), { password: "test" })
+
+			if (!unlocked.ok) failures.push(`${name} with its password: ${unlocked.reason}`)
 		}
 
 		// AES-256-CBC (ODF 1.2+) and the legacy Blowfish CFB of OpenOffice.org 1.x-3.x packages alike.
-		expect(failures).toEqual(ODS_ENCRYPTED.filter(name => FILES.includes(name)).map(name => `${name}: encrypted`))
+		expect(failures).toEqual(ODS_ENCRYPTED.filter(name => FILES.includes(name)).map(name => `${name}: password`))
 	})
 
 	it.skipIf(!FILES.includes(RTL))("opens a right-to-left sheet (style:writing-mode rl-tb) mirrored", async () => {

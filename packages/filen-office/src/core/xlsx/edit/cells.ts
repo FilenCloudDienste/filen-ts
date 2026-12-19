@@ -296,7 +296,15 @@ function entryState(
 				shown: undefined
 			}
 		case "number":
-			return { present: true, kind: CellKind.NUMBER, value: entry.value, style, formula: -1, shown: undefined }
+			// Under precision as displayed it is stored as its format shows it.
+			return {
+				present: true,
+				kind: CellKind.NUMBER,
+				value: document.displayedValue(style, entry.value),
+				style,
+				formula: -1,
+				shown: undefined
+			}
 		case "boolean":
 			return { present: true, kind: CellKind.BOOLEAN, value: entry.value ? 1 : 0, style, formula: -1, shown: undefined }
 		case "error":

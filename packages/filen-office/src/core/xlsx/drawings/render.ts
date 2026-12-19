@@ -138,8 +138,9 @@ export function compact(list: DrawingList, effects?: readonly ShapeEffect[]): Sh
 
 export type DrawingRender =
 	// live: it holds charts (in a group), whose data follows the cells: what it shows, asked again with this stamp as
-	// `since` when the session's version moves.
-	| { readonly kind: "drawing"; readonly drawing: SheetDrawingData; readonly live?: string }
+	// `since` when the session's version moves. approximated: what it draws only approximately (prstTxWarp:<preset>: a
+	// WordArt warp fitted by one affine map or drawn straight), once per occurrence; absent for none.
+	| { readonly kind: "drawing"; readonly drawing: SheetDrawingData; readonly live?: string; readonly approximated?: readonly string[] }
 	// A drawing holding charts still shows what the request's `since` names.
 	| { readonly kind: "same"; readonly stamp: string }
 	// chart: a chart frame (its own renderer draws it); graphic: a frame of another kind; empty: nothing to draw.
@@ -187,7 +188,11 @@ export async function renderObject(
 		// What the element draws around itself beyond its items' shadows (§20.1.8).
 		const outer = elementEffects(context, drawingReader(document), object.content, carriesShadow(result.list))
 
-		return { kind: "drawing", drawing: compact(list, outer.effects) }
+		return {
+			kind: "drawing",
+			drawing: compact(list, outer.effects),
+			...(result.approximateWarps.length === 0 ? {} : { approximated: result.approximateWarps.map(preset => `prstTxWarp:${preset}`) })
+		}
 	} catch {
 		return { kind: "placeholder", reason: "failed" }
 	}

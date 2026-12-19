@@ -20,6 +20,8 @@ import { fullscreenSupported } from "@/lib/media/fullscreen"
 import { MENU_ESCAPE_MS } from "@/lib/media/menuEscape"
 import { log } from "@/lib/log"
 import { SetUpShowHost } from "@/features/presentation/components/slideshow/setUpHost"
+import { CustomShowsHost } from "@/features/presentation/components/slideshow/customShowsHost"
+import { useRehearsal } from "@/features/presentation/components/slideshow/rehearsal"
 import { useChosenShowOptions } from "@/features/presentation/components/slideshow/showSettings"
 import {
 	focusByRibbonRule,
@@ -102,6 +104,9 @@ export interface DeckPresentation {
 	readonly startShowFrom: (from?: ShowFrom) => void
 	// With the presenter view (its popup, or this window when the popup is blocked).
 	readonly startPresenter: (from: ShowFrom) => void
+	// Rehearse Timings: from the show's first slide, each slide timed, the timings offered to be kept when it ends (an
+	// editable deck).
+	readonly startRehearsal: () => void
 	// The note about a refused action, over the canvas or the show.
 	readonly refusedNote: (over: "canvas" | "show") => ReactNode
 	// The full-page show while it runs, the presenter's view and prompts, and the link gate's dialog.
@@ -253,9 +258,10 @@ export function useDeckPresentation({
 		}
 	}
 
-	// Ending the show closes the link confirmation it opened.
+	// Ending the show closes the link confirmation it opened; a rehearsal offers its timings.
 	const endShow = (): void => {
 		setShowing(undefined)
+		rehearsal.finish()
 		browsing.current = false
 		linkGate.cancel()
 
@@ -275,6 +281,13 @@ export function useDeckPresentation({
 		fullscreenActive,
 		returnFocus: () => endFocus(origin, focusSlide)
 	})
+	const rehearsal = useRehearsal({ deck, editable, returnFocus: () => endFocus(origin, focusSlide) })
+	// The rehearsal as of the last render, for the full-screen listener.
+	const finishRehearsal = useRef(rehearsal.finish)
+
+	useEffect(() => {
+		finishRehearsal.current = rehearsal.finish
+	})
 
 	const startShowFrom = (from?: ShowFrom): void => {
 		origin.current = showOrigin()
@@ -287,6 +300,16 @@ export function useDeckPresentation({
 		setShowing({ from, browse })
 
 		if (!browse) void fullscreen()
+	}
+
+	// A rehearsal runs full screen whatever the show type, from the show's first slide.
+	const startRehearsal = (): void => {
+		origin.current = showOrigin()
+		showMenu.current = { open: false, escapedAt: -Infinity }
+		browsing.current = false
+		rehearsal.begin()
+		setShowing({ from: undefined, browse: false })
+		void fullscreen()
 	}
 
 	// The browsed show's Full screen: in, or back to its window.
@@ -374,7 +397,10 @@ export function useDeckPresentation({
 
 			// A browsed show goes back to its window.
 			if (gate.current.pending) gate.current.cancel()
-			else if (!browsing.current && !menu.open && performance.now() - menu.escapedAt >= MENU_ESCAPE_MS) setShowing(undefined)
+			else if (!browsing.current && !menu.open && performance.now() - menu.escapedAt >= MENU_ESCAPE_MS) {
+				setShowing(undefined)
+				finishRehearsal.current()
+			}
 		}
 
 		document.addEventListener("fullscreenchange", onChange)
@@ -418,6 +444,7 @@ export function useDeckPresentation({
 		},
 		startShowFrom,
 		startPresenter,
+		startRehearsal,
 		refusedNote,
 		layer: (
 			<>
@@ -439,7 +466,16 @@ export function useDeckPresentation({
 								store.setWindow(slide)
 							}}
 							onEnd={endShow}
-							controllerRef={presenter.attach}
+							controllerRef={controller => {
+								const detach = presenter.attach(controller)
+								const off = controller === null ? undefined : rehearsal.attach(controller)
+
+								return () => {
+									off?.()
+									detach?.()
+								}
+							}}
+							rehearsing={rehearsal.rehearsing}
 							overlay={presenter.stageOverlay}
 							onKey={presenter.stageProps.onKey}
 							onPointer={presenter.stageProps.onPointer}
@@ -460,10 +496,16 @@ export function useDeckPresentation({
 								: {})}
 						/>
 						{refusedNote("show")}
+						{rehearsal.bar}
 					</div>
 				)}
 				{presenter.layer}
+				{rehearsal.prompt}
 				<SetUpShowHost
+					store={store}
+					deck={deck}
+				/>
+				<CustomShowsHost
 					store={store}
 					deck={deck}
 				/>

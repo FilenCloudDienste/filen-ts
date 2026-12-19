@@ -45,6 +45,7 @@ export function seedOf(text: string, overrides: Partial<TextSeed> = {}): TextSee
 		shape: SHAPE,
 		revision: 1,
 		body,
+		chain: [],
 		resolved: [{ pPr: {}, runs: [{}] }],
 		...laid(body),
 		matrix: [1, 0, 0, 1, 40, 50],

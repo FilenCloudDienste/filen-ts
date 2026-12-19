@@ -37,7 +37,7 @@ import {
 	type LayoutTuning,
 	type PageFrame
 } from "./flow"
-import { layoutCompat, lineSpacingRule, pageGeometry, type LayoutCompat, type PageGeometry } from "./geometry"
+import { layoutCompat, lineSpacingRule, pageGeometry, turnedPageGeometry, type LayoutCompat, type PageGeometry } from "./geometry"
 import { FootnoteArea, NoteNumbering, type FootnoteState, type NoteNumberingSnapshot, type PlacedNote } from "./notes"
 import { ObjectTable, type ObjectSizer } from "./objects"
 import {
@@ -55,7 +55,19 @@ import {
 import { entriesAhead } from "./entriesAhead"
 import { CountsRebase, SectionPageCounts, type PageCounts } from "./sectionCounts"
 import { DecorationTable, RunStyles, borderWidth, type DecorationValue, type FontSource, type RunStyleInfo } from "./styles"
+import { LaidTables } from "./laidTables"
+import { documentPageColor } from "./pageColor"
 import { laidRows, sameNumbers, tableGrid, type TableSnapshot } from "./table"
+import {
+	TurnFlag,
+	sectionUpright,
+	textDirectionLeftToRight,
+	textDirectionTurn,
+	turnMatrix,
+	unturnX,
+	unturnY,
+	type TurnAngle
+} from "./turns"
 import { EPSILON, points, twips } from "./units"
 
 export interface LayoutOptions {
@@ -163,6 +175,8 @@ export class DocumentLayout {
 	readonly styles: StyleTable
 	readonly objects: ObjectTable
 	readonly renderedBreaks: RenderedBreak[] = []
+	// Tables' geometry as laid out (laid out with edits only).
+	readonly laidTables = new LaidTables()
 	// Index of each page's first body line (as RenderedBreak.line counts).
 	readonly pageFirstLines: number[] = []
 	final = false
@@ -449,6 +463,17 @@ export class DocumentLayout {
 
 	attachRelayer(relayer: (first: number, last: number) => ReadonlyMap<number, PageDisplayList> | undefined): void {
 		this.relayer = relayer
+	}
+
+	// The page colour (layout/pageColor.ts) as edited now: six hex digits, "" for none (set by layoutDocument).
+	private pageColorOf: (() => string) | undefined = undefined
+
+	attachPageColor(source: () => string): void {
+		this.pageColorOf = source
+	}
+
+	pageColor(): string {
+		return this.pageColorOf?.() ?? ""
 	}
 
 	// Drops what page `index` shows, keeping a stand-in (PageDisplayList.evicted) that restore() or peek() lay out
@@ -788,6 +813,9 @@ class Paginator {
 	private geometry: PageGeometry | undefined = undefined
 	// The geometry the open page's header and footer were laid out with.
 	private openGeometry: PageGeometry | undefined = undefined
+	// The open page's body text runs sideways (its first section's w:textDirection): laid out in a frame of its own
+	// (turnedPageGeometry, bodyFrame) and drawn turned onto the page as it closes; 0 for horizontal text.
+	private pageTurn: 0 | TurnAngle = 0
 	private column = 0
 	// Where the section's part of the open page began (undefined until its first step there; null when it
 	// cannot be laid out again: it began inside a table): to balance its columns, or to align it vertically
@@ -819,6 +847,8 @@ class Paginator {
 	// The body's blocks as the edit styleRefsEdited last saw left them.
 	private styleRefBlocks: BodyBlocks | undefined = undefined
 	private frame: PageFrame = { width: 816, height: 1056, marginLeft: 96, marginRight: 96, marginTop: 96, marginBottom: 96, odd: true }
+	// The page the body lays out on: `frame`, or the turned frame of a page whose text runs sideways.
+	private bodyFrame: PageFrame = this.frame
 	private headerStory = -1
 	private footerStory = -1
 	private headerBottom = 0
@@ -1427,7 +1457,12 @@ class Paginator {
 		const next = this.resolved(index)
 		const sameSize = Math.abs(next.pageWidth - previous.pageWidth) < 1 && Math.abs(next.pageHeight - previous.pageHeight) < 1
 
-		if (this.pageOpen && next.type === "continuous" && sameSize) {
+		// A section whose text runs another way starts a page of its own.
+		const sameTurn =
+			textDirectionTurn(next.textDirection) === this.pageTurn &&
+			textDirectionLeftToRight(next.textDirection) === textDirectionLeftToRight(this.pageProps.textDirection)
+
+		if (this.pageOpen && next.type === "continuous" && sameSize && sameTurn) {
 			// The section's columns end level before the next section starts below them, unless w:noColumnBalance.
 			if (!this.compat.noColumnBalance) this.balanceColumns()
 
@@ -1437,10 +1472,10 @@ class Paginator {
 
 			this.startSection(index)
 			this.balanceStart = undefined
-			this.geometry = pageGeometry(next, this.pageCompat(), this.frame.odd)
+			this.geometry = this.bodyGeometry(next, pageGeometry(next, this.pageCompat(), this.frame.odd))
 			this.sectionOnPage(this.geometry)
 			this.pageParity ||= mirrored(next, this.pageCompat())
-			this.engine.gridPitch = this.geometry.gridPitch
+			this.engine.setGrid(this.geometry)
 			this.sectionTop = this.contentBottom
 			this.column = 0
 			this.setArea(0, this.sectionTop, this.sectionTop <= this.bodyTop + EPSILON)
@@ -1455,6 +1490,7 @@ class Paginator {
 			this.pageOpen &&
 			next.type === "nextColumn" &&
 			sameSize &&
+			sameTurn &&
 			this.geometry !== undefined &&
 			this.column + 1 < this.geometry.columnX.length
 		) {
@@ -1681,19 +1717,22 @@ class Paginator {
 		area.exclusions = this.exclusions
 		area.footnotes = this.footnotes
 		area.values = this.values
-		area.frame = this.frame
+		area.frame = this.bodyFrame
+		area.turn = this.pageTurn
+		area.physical = this.frame
+		area.mirrored = this.pageTurn !== 0 && textDirectionLeftToRight(this.pageProps.textDirection)
+		area.shift = 0
 		area.token = nextToken()
 	}
 
 	// Lays out a header or footer story at `top`; its height. Its wrapping floats' obstacles are left in
 	// storyWraps.
-	private layoutStory(story: number, output: PageOutput, region: Region, top: number): number {
+	private layoutStory(story: number, output: PageOutput, region: Region, top: number, geometry: PageGeometry): number {
 		const context = this.storyContext(story, true)
-		const geometry = this.geometry
 
 		this.storyWraps.clear()
 
-		if (context === undefined || geometry === undefined) return 0
+		if (context === undefined) return 0
 
 		const root = this.model.stories[story]
 
@@ -1723,12 +1762,12 @@ class Paginator {
 		wraps.clear()
 
 		if (header >= 0) {
-			headerBottom = geometry.header + this.layoutStory(header, this.header, Region.HEADER, geometry.header)
+			headerBottom = geometry.header + this.layoutStory(header, this.header, Region.HEADER, geometry.header, geometry)
 			wraps.addShifted(this.storyWraps, 0)
 		}
 
 		if (footer >= 0) {
-			const height = this.layoutStory(footer, this.footer, Region.FOOTER, 0)
+			const height = this.layoutStory(footer, this.footer, Region.FOOTER, 0, geometry)
 
 			footerTop = geometry.height - geometry.footer - height
 
@@ -1736,7 +1775,7 @@ class Paginator {
 			// margins, which moving would take along.
 			if (this.footer.pinned) {
 				this.footer.reset()
-				this.layoutStory(footer, this.footer, Region.FOOTER, footerTop)
+				this.layoutStory(footer, this.footer, Region.FOOTER, footerTop, geometry)
 				wraps.addShifted(this.storyWraps, 0)
 			} else {
 				this.footer.move(new OutputMark(), null, 0, footerTop)
@@ -1786,7 +1825,8 @@ class Paginator {
 
 		this.geometry = geometry
 		this.openGeometry = geometry
-		this.engine.gridPitch = geometry.gridPitch
+		this.pageTurn = textDirectionTurn(section.textDirection)
+		this.engine.setGrid(geometry)
 		this.page.reset()
 		this.header.reset()
 		this.footer.reset()
@@ -1814,11 +1854,8 @@ class Paginator {
 		this.pageSection = this.sectionIndex
 		this.pageProps = section
 		this.pageSections.length = 0
-		this.sectionOnPage(geometry)
 
 		this.anchor = this.anchorHere()
-
-		const textWidth = geometry.width - geometry.left - geometry.right
 
 		this.headerStory = sectionInfo === undefined ? -1 : this.headerFooter(sectionInfo.effectiveHeaders, odd)
 		this.footerStory = sectionInfo === undefined ? -1 : this.headerFooter(sectionInfo.effectiveFooters, odd)
@@ -1835,8 +1872,10 @@ class Paginator {
 		const headerBottom = this.layoutHeaderFooter(this.headerStory, this.footerStory, geometry)
 		const footerTop = this.laidFooterTop
 
-		// Body text wraps around the header's and footer's wrapping floats (ECMA-376 §20.4.2.3).
-		this.exclusions.addShifted(this.headerFooterWraps, 0)
+		// Body text wraps around the header's and footer's wrapping floats (ECMA-376 §20.4.2.3); sideways body text
+		// around them turned into its frame (below).
+		if (this.pageTurn === 0) this.exclusions.addShifted(this.headerFooterWraps, 0)
+
 		this.pageWraps = this.headerFooterWraps.key()
 
 		// The header and footer cannot wait for fonts: when they needed one still loading, the page is laid out
@@ -1846,19 +1885,48 @@ class Paginator {
 		this.headerBottom = headerBottom
 		this.footerTop = footerTop
 
-		this.bodyTop = geometry.topFixed ? geometry.top : Math.max(geometry.top, headerBottom)
-		this.bodyBottom = geometry.bottomFixed ? geometry.bottom : Math.min(geometry.bottom, footerTop)
+		const body = this.bodyGeometry(section, geometry)
+		const textWidth = body.width - body.left - body.right
+
+		this.geometry = body
+		this.engine.setGrid(body)
+		this.bodyFrame =
+			body === geometry
+				? this.frame
+				: {
+						width: body.width,
+						height: body.height,
+						marginLeft: body.left,
+						marginRight: body.right,
+						marginTop: body.top,
+						marginBottom: body.height - body.bottom,
+						odd
+					}
+		this.sectionOnPage(body)
+
+		if (body !== geometry) this.turnedWraps(body)
+
+		this.bodyTop = body.topFixed ? body.top : Math.max(body.top, headerBottom)
+		this.bodyBottom = body.bottomFixed ? body.bottom : Math.min(body.bottom, footerTop)
 
 		if (this.bodyBottom - this.bodyTop < 24) this.bodyBottom = this.bodyTop + 24
 
-		this.notesPerColumn = geometry.columnX.length > 1
+		this.notesPerColumn = body.columnX.length > 1
 		this.footnotes.startPage(
-			geometry.left + (this.notesPerColumn ? (geometry.columnX[0] ?? 0) : 0),
-			this.notesPerColumn ? (geometry.columnWidths[0] ?? textWidth) : textWidth,
+			body.left + (this.notesPerColumn ? (body.columnX[0] ?? 0) : 0),
+			this.notesPerColumn ? (body.columnWidths[0] ?? textWidth) : textWidth,
 			this.values,
-			this.frame,
+			this.bodyFrame,
 			this.bodyTop,
-			this.bodyBottom
+			this.bodyBottom,
+			this.pageTurn === 0
+				? null
+				: {
+						turn: this.pageTurn,
+						physical: this.frame,
+						mirrored: textDirectionLeftToRight(this.pageProps.textDirection),
+						shift: 0
+					}
 		)
 		this.column = 0
 		this.balanceStart = undefined
@@ -1890,7 +1958,8 @@ class Paginator {
 		this.columnSeparators(geometry)
 
 		this.lineNumbers(page)
-		this.pageBorders(page, geometry)
+		this.turnBody(page)
+		this.pageBorders(page, this.pageTurn === 0 ? geometry : (this.openGeometry ?? geometry))
 
 		// Both counted (each keeps what it found for the pages after); the header and footer laid out again once.
 		const chapters = this.countChapters(page)
@@ -1906,8 +1975,8 @@ class Paginator {
 			number: this.pageNumber,
 			numberText: pageNumberText(this.pageNumber, this.values.pageFormat, this.values.chapter),
 			section: this.pageSection,
-			width: geometry.width,
-			height: geometry.height,
+			width: this.pageTurn === 0 ? geometry.width : (this.openGeometry ?? geometry).width,
+			height: this.pageTurn === 0 ? geometry.height : (this.openGeometry ?? geometry).height,
 			bodyFirst,
 			bodyLast: this.lastBodyItem(page),
 			footnotes: this.footnotes.referenced
@@ -1958,6 +2027,86 @@ class Paginator {
 		if (this.progress >= this.maxPages) this.finished = true
 	}
 
+	// Where the open page's text area starts and ends on the page, its header and footer laid out.
+	private textTop(geometry: PageGeometry): number {
+		if (this.pageTurn === 0) return this.bodyTop
+
+		return geometry.topFixed ? geometry.top : Math.max(geometry.top, this.headerBottom)
+	}
+
+	private textBottom(geometry: PageGeometry): number {
+		if (this.pageTurn === 0) return this.bodyBottom
+
+		const bottom = geometry.bottomFixed ? geometry.bottom : Math.min(geometry.bottom, this.footerTop)
+
+		return Math.max(bottom, this.textTop(geometry) + 24)
+	}
+
+	// The geometry the body of `section` lays out in on the open page, whose own is `page`: the page's, or for text
+	// running sideways the turned frame between the header and footer.
+	private bodyGeometry(section: ResolvedSectionProps, page: PageGeometry): PageGeometry {
+		const turn = this.pageTurn
+
+		return turn === 0 ? page : turnedPageGeometry(page, section, turn, this.textTop(page), this.textBottom(page))
+	}
+
+	// The header's and footer's wrapping floats (headerFooterWraps, on the page) as obstacles of the open page's
+	// sideways body, laid out in `body` (mirrored across its text band when its lines follow each other left to
+	// right, as turnBody draws them). Their sides lie across the lines: text runs on both sides of them.
+	private turnedWraps(body: PageGeometry): void {
+		const turn = this.pageTurn
+		const wraps = this.headerFooterWraps
+
+		if (turn === 0 || wraps.count === 0) return
+
+		const m = turnMatrix(turn, 0, 0, this.frame.width, this.frame.height)
+		const mirrored = textDirectionLeftToRight(this.pageProps.textDirection)
+		const rect = new Float64Array(4)
+
+		for (let k = 0; k < wraps.count; k++) {
+			wraps.rectAt(k, rect)
+
+			const [left = 0, top = 0, right = 0, bottom = 0] = rect
+			const x0 = unturnX(m, left, top)
+			const y0 = unturnY(m, left, top)
+			const x1 = unturnX(m, right, bottom)
+			const y1 = unturnY(m, right, bottom)
+			const low = Math.min(y0, y1)
+			const high = Math.max(y0, y1)
+
+			this.exclusions.add(
+				Math.min(x0, x1),
+				mirrored ? body.top + body.bottom - high : low,
+				Math.max(x0, x1),
+				mirrored ? body.top + body.bottom - low : high,
+				Wrap.BOTH
+			)
+		}
+	}
+
+	// Sideways body text (pageTurn): what the body placed on the page is drawn turned onto it, East Asian characters
+	// upright in text running top to bottom, its lines following each other left to right for tbLrV. The objects it
+	// placed stand upright where they lie on the page, and its clips are put on the page.
+	private turnBody(page: PageOutput): void {
+		const turn = this.pageTurn
+		const geometry = this.geometry
+		const opened = this.openGeometry
+
+		if (turn === 0 || geometry === undefined || opened === undefined) return
+
+		const from = new OutputMark()
+		const direction = this.pageProps.textDirection
+
+		if (sectionUpright(direction)) page.uprightSince(from, this.engine.styles.table)
+		if (textDirectionLeftToRight(direction)) page.mirrorSince(from, geometry.top, geometry.bottom - geometry.top)
+
+		const at = page.turnCount
+
+		page.addTurn(turn, 0, 0, opened.width, opened.height, from, TurnFlag.UPRIGHT_OBJECTS)
+
+		if (page.turnCount > at) page.toPage(at, from)
+	}
+
 	// w:pgBorders: lines at their space from the page edge or around the text area.
 	private pageBorders(page: PageOutput, geometry: PageGeometry): void {
 		const borders = this.pageProps.pageBorders
@@ -1977,8 +2126,8 @@ class Paginator {
 		const right = resolver.border(borders.right)
 		const x0 = fromPage ? space(borders.left) : geometry.left - space(borders.left)
 		const x1 = fromPage ? geometry.width - space(borders.right) : geometry.width - geometry.right + space(borders.right)
-		const y0 = fromPage ? space(borders.top) : this.bodyTop - space(borders.top)
-		const y1 = fromPage ? geometry.height - space(borders.bottom) : this.bodyBottom + space(borders.bottom)
+		const y0 = fromPage ? space(borders.top) : this.textTop(geometry) - space(borders.top)
+		const y1 = fromPage ? geometry.height - space(borders.bottom) : this.textBottom(geometry) + space(borders.bottom)
 		const line = (border: typeof top, x: number, y: number, width: number, height: number): void => {
 			if (border !== undefined) page.addGraphic(PageGraphic.BORDER, decorations.border(border), layer, x, y, width, height)
 		}
@@ -4233,6 +4382,9 @@ export class LayoutDriver {
 
 		if (parts !== undefined && parts.size > 0) edits?.compacted?.(this.shownOf(parts))
 
+		const model = this.layout.model.parts
+
+		this.layout.laidTables.release(part => model[part] === undefined)
 		this.releaseObjects()
 	}
 
@@ -4489,7 +4641,7 @@ export function layoutDocument(
 			recordMaps: options.recordMaps ?? false,
 			...(options.mapParagraph === undefined ? {} : { mapParagraph: options.mapParagraph }),
 			now: date,
-			...(options.edits === undefined ? {} : { edits: options.edits })
+			...(options.edits === undefined ? {} : { edits: options.edits, laidTables: layout.laidTables })
 		})
 
 		if (codes !== undefined) engine.content.setFieldCodes(codes)
@@ -4511,6 +4663,7 @@ export function layoutDocument(
 					last
 				)
 	)
+	layout.attachPageColor(() => documentPageColor(model, resolver, options.edits))
 	const slice = options.sliceMs ?? 8
 	const now = options.now ?? monotonicNow()
 	const pause = options.yield ?? defaultYield

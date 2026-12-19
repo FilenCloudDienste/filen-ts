@@ -29,6 +29,8 @@ import { planRefEdit } from "../../xlsx/refs/plan"
 import { currentSection } from "../write/features"
 import { textSheetName } from "../../xlsx/convert/text"
 import { openOds } from "../open"
+import { openFormula } from "../formula/toOf"
+import { callsOpenDocumentOnly } from "../formula/toXlsx"
 import { odsSource, type OdsSource } from "../source"
 import type { OdsIssue } from "../issues"
 import { SheetLossyReport, type SheetLossyKind } from "./report"
@@ -622,6 +624,59 @@ function fixedArrays(model: XlsxSheetModel): void {
 	}
 }
 
+// OpenFormula's MULTIPLE.OPERATIONS has no SpreadsheetML function: the cells calling it keep their results, each
+// reported.
+function operationsAsValues(model: XlsxSheetModel, sheet: string, report: SheetLossyReport): void {
+	const store = model.store as SheetStore
+	const formulas = store.formulas
+	const calling = new Set<number>()
+
+	for (let id = 0; id < formulas.length; id++) {
+		const text = formulas.formula(id).text
+
+		if (callsOpenDocumentOnly(text)) calling.add(id)
+	}
+
+	if (calling.size === 0) return
+
+	const writes: CellWrite[] = []
+
+	for (const block of store.blocks) {
+		const ids = block.formulas
+
+		if (ids === null) continue
+
+		for (let index = 0; index < block.rowCount; index++) {
+			const end = block.rowStarts[index + 1] ?? 0
+			const row = block.firstRow + (block.rows[index] ?? 0)
+
+			for (let k = block.rowStarts[index] ?? 0; k < end; k++) {
+				const id = ids[k] ?? -1
+
+				if (!calling.has(id)) continue
+
+				const col = block.cols[k] ?? 0
+				const slot = store.locate(row, col)
+				const text = formulas.formula(id).text
+				const written = openFormula(text)
+
+				writes.push({
+					row,
+					col,
+					kind: store.kind(slot),
+					value: store.value(slot),
+					style: store.style(slot),
+					formula: -1,
+					origin: -1
+				})
+				report.formula(sheet, cellRef(row, col), "text" in written ? written.text : `=${text}`)
+			}
+		}
+	}
+
+	store.setCells(writes)
+}
+
 // Every row written: the writer writes the rows an edit marked.
 function markRows(model: XlsxSheetModel): void {
 	for (const block of model.store.blocks) {
@@ -655,7 +710,7 @@ function workbookXml(workbook: XlsxWorkbook): string {
 			.join("") +
 		"</sheets>" +
 		(names.length === 0 ? "" : `<definedNames>${names.join("")}</definedNames>`) +
-		`<calcPr${calc.iterate ? `${attr("iterate", 1)}${attr("iterateCount", calc.iterateCount)}${attr("iterateDelta", calc.iterateDelta)}` : ""}/>` +
+		`<calcPr${calc.mode === "manual" ? attr("calcMode", "manual") : ""}${calc.iterate ? `${attr("iterate", 1)}${attr("iterateCount", calc.iterateCount)}${attr("iterateDelta", calc.iterateDelta)}` : ""}${calc.fullPrecision ? "" : attr("fullPrecision", 0)}/>` +
 		"</workbook>"
 	)
 }
@@ -754,6 +809,7 @@ export async function odsToXlsx(source: Uint8Array, options: SheetConvertOptions
 	const turns = options.turns
 	const clock = abortClock(options)
 	const opened = await openOds(bytesSource(source), {
+		forExcel: true,
 		...(clock !== undefined && { slicing: clock }),
 		...(turns !== undefined && { signal: turns.signal }),
 		...(options.inflate !== undefined && { inflate: options.inflate })
@@ -763,7 +819,11 @@ export async function odsToXlsx(source: Uint8Array, options: SheetConvertOptions
 		switch (opened.reason) {
 			case "aborted":
 				return { ok: false, reason: "aborted", message: opened.message }
+			// No password is given here: a protected spreadsheet converts in a session opened with it.
 			case "encrypted":
+			case "password":
+			case "wrongPassword":
+			case "damagedEncryption":
 				return { ok: false, reason: "encrypted", message: opened.message }
 			case "tooLarge":
 				return { ok: false, reason: "tooLarge", message: opened.message }
@@ -850,6 +910,7 @@ export async function odsToXlsx(source: Uint8Array, options: SheetConvertOptions
 
 		excelErrors(model, entry.name, report)
 		fixedArrays(model)
+		operationsAsValues(model, entry.name, report)
 		if (!placeStyleRuns(model, styles, budget, rowBudget, entry.name, report))
 			return { ok: false, reason: "tooLarge", message: `${entry.name} has more formatted rows than a conversion lays out` }
 		if (!placeRowRuns(model, rowBudget))

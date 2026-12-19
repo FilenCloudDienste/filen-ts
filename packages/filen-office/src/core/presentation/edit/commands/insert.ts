@@ -15,6 +15,7 @@ import {
 	type TextBody,
 	type Xfrm
 } from "../../model"
+import type { MathRun } from "../../math"
 import type { DeckOp, InsertedImage } from "../ops"
 import { EMU_PER_PX } from "../../../drawingml/reader"
 import { EMU_PER_INCH } from "./design"
@@ -550,7 +551,7 @@ export interface DrawnPath {
 }
 
 // Bézier extremes of one cubic coordinate (where its derivative is zero, inside (0, 1)) into `out`.
-function cubicExtremes(p0: number, p1: number, p2: number, p3: number, out: number[]): void {
+export function cubicExtremes(p0: number, p1: number, p2: number, p3: number, out: number[]): void {
 	const a = -p0 + 3 * p1 - 3 * p2 + p3
 	const b = 2 * (p0 - 2 * p1 + p2)
 	const c = p1 - p0
@@ -680,6 +681,21 @@ export function insertTextBoxOp(deck: InsertDeck, slide: SlideRef, id: number, b
 	}
 
 	return { family: "shape", kind: "insert", slide, shape }
+}
+
+// An equation in a text box of its own, as PowerPoint's Insert Equation makes one where no text is being edited:
+// the text box's size and place, the equation its one paragraph (a line of its own, centred).
+export function insertEquationOp(deck: InsertDeck, slide: SlideRef, id: number, equation: MathRun, box?: Xfrm): DeckOp {
+	const op = insertTextBoxOp(deck, slide, id, box)
+
+	if (op.family !== "shape" || op.kind !== "insert") return op
+
+	const shape: ShapeNode = {
+		...op.shape,
+		text: { bodyPr: { wrap: true, autofit: "shape" }, paragraphs: [{ pPr: { algn: "ctr" }, runs: [equation] }] }
+	}
+
+	return { ...op, shape }
 }
 
 // The box a picture takes: its pixels at 96 dpi, scaled down to fit the slide (keeping its proportions), centred.

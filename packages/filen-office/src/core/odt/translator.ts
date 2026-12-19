@@ -10,8 +10,10 @@ import {
 	type OdfStyleSheet,
 	type StyleScope
 } from "../odf/index"
-import { MarkupFlow, paragraph, type Block, type Flow, type ParagraphBlock, type RawBlock } from "./flow"
+import { blockXml, MarkupFlow, paragraph, type Block, type Flow, type ParagraphBlock, type RawBlock } from "./flow"
+import { dropCapSize, withCapSize } from "./dropCap"
 import { Frames } from "./frames"
+import { indexInstruction } from "./indexes"
 import { listIndent, levelGeometry, Lists } from "./lists"
 import { Pages } from "./pages"
 import { modeRtl, paragraphProperties, runProperties, type Attributes, type PropsSink } from "./props"
@@ -56,10 +58,22 @@ interface ChangeRecord {
 	readonly kind: "insertion" | "deletion" | "format"
 	readonly author: string
 	readonly date: string
-	// For a deletion: the deleted text as runs (w:delText).
-	deleted: string
-	// For a deletion: it holds one paragraph at most and nothing else, which `deleted` shows whole.
+	// For a deletion: the paragraphs it holds, in order. Where it holds more than one, it took the paragraph marks
+	// between them: the first paragraph's text ends the paragraph the change mark is in, the last's begins the one
+	// after (Part 3 §5.5.8).
+	readonly paragraphs: readonly DeletedParagraph[]
+	// For a deletion: it holds paragraphs only, which `paragraphs` shows whole.
 	readonly whole: boolean
+}
+
+interface DeletedParagraph {
+	// Its paragraph properties (pPr content before rPr): those before numbering (w:numPr) and after, and its paragraph
+	// mark's run properties.
+	readonly head: string
+	readonly tail: string
+	readonly markRPr: string
+	// Its text as runs (w:delText).
+	readonly runs: string
 }
 
 // Elements that carry nothing to show or are read elsewhere.
@@ -188,7 +202,89 @@ class Runs {
 		this.translator = translator
 	}
 
+	// The paragraph's first characters taken apart as its drop cap, while it takes them: `remaining` characters (code
+	// points), or up to the first white space for a word.
+	private cap: { readonly runs: Runs; remaining: number; readonly word: boolean; readonly size: number; taken: boolean } | undefined
+
+	startCap(length: number | "word", size: number): void {
+		this.cap = {
+			runs: new Runs(this.translator),
+			remaining: length === "word" ? Infinity : length,
+			word: length === "word",
+			size,
+			taken: false
+		}
+	}
+
+	// The drop cap's runs, undefined where it took no text.
+	takeCap(): string | undefined {
+		const cap = this.cap
+
+		if (cap === undefined) return undefined
+
+		this.release()
+		this.cap = undefined
+
+		return cap.taken ? cap.runs.result() : undefined
+	}
+
+	// A drop cap that took no text is none: the markers it holds go back to the paragraph, in their place (nothing
+	// else came to the paragraph while the drop cap took what came).
+	private release(): void {
+		const cap = this.cap
+
+		if (cap === undefined || cap.taken) return
+
+		this.flush()
+		this.out += cap.runs.result()
+		this.cap = undefined
+	}
+
+	private capture(text: string, rPr: string, origin: string): string {
+		const cap = this.cap
+
+		if (cap === undefined || cap.remaining === 0) return text
+
+		let k = 0
+
+		while (k < text.length && cap.remaining > 0) {
+			const code = text.charCodeAt(k)
+
+			if (cap.word && (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0xa0 || code === 0x3000)) {
+				cap.remaining = 0
+
+				break
+			}
+
+			k += code >= 0xd800 && code < 0xdc00 && k + 1 < text.length ? 2 : 1
+			cap.remaining--
+		}
+
+		if (k === 0) {
+			if (cap.remaining === 0) this.release()
+
+			return text
+		}
+
+		// Flushed at once: a tracked insertion open now wraps them.
+		cap.runs.addText(text.slice(0, k), withCapSize(rPr, cap.size), origin)
+		cap.runs.flush()
+		cap.taken = true
+
+		return text.slice(k)
+	}
+
+	// Anything but text and markers ends the drop cap: before its first characters, the paragraph has none (they
+	// would show before what comes first).
+	private endCap(): void {
+		if (this.cap === undefined) return
+
+		this.cap.remaining = 0
+		this.release()
+	}
+
 	addText(text: string, rPr: string, origin = ""): void {
+		if (this.cap !== undefined) text = this.capture(text, rPr, origin)
 		if (text === "") return
 
 		this.translator.spendCharacters(text.length)
@@ -201,11 +297,60 @@ class Runs {
 	}
 
 	addRun(inner: string, rPr: string, origin = ""): void {
+		this.endCap()
 		this.flush()
-		this.out += this.wrap(`<w:r${origin}>${rPr === "" ? "" : `<w:rPr>${rPr}</w:rPr>`}${inner}</w:r>`)
+		this.out += this.wrap(`<w:r${origin}>${this.properties(rPr)}${inner}</w:r>`)
 	}
 
 	addRaw(markup: string): void {
+		this.endCap()
+		this.flush()
+		this.out += markup
+
+		if (markup.startsWith("<w:hyperlink") || (markup.startsWith("<w:fldSimple") && !markup.endsWith("/>"))) this.wrappers++
+		else if (markup === "</w:hyperlink>" || markup === "</w:fldSimple>") this.wrappers--
+	}
+
+	// Wrappers open where the walk is (a hyperlink, a simple field around text): no paragraph ends inside one.
+	private wrappers = 0
+
+	get wrapped(): boolean {
+		return this.wrappers > 0
+	}
+
+	// The paragraphs a deletion across paragraph marks ended before the last (ECMA-376 Part 1 §17.13.5.15): each its
+	// content, its mark's revision (w:del) and the properties of the paragraph after it.
+	readonly ended: { readonly content: string; readonly mark: string; readonly next: DeletedParagraph }[] = []
+
+	endParagraph(mark: string, next: DeletedParagraph): void {
+		this.endCap()
+		this.flush()
+		this.ended.push({ content: this.out, mark, next })
+		this.out = ""
+	}
+
+	// A run's properties. Inside a tracked formatting change (Part 3 §5.5.6 text:format-change), which records no
+	// formatting it replaced, the change's w:rPrChange (ECMA-376 Part 1 §17.13.5.31) holds the formatting the run has.
+	private properties(rPr: string): string {
+		const format = this.translator.deleting ? undefined : this.translator.formatChange
+		const all =
+			format === undefined
+				? rPr
+				: `${rPr}<w:rPrChange w:id="${this.translator.id()}" w:author="${esc(format.author)}" w:date="${esc(format.date)}"><w:rPr>${rPr}</w:rPr></w:rPrChange>`
+
+		return all === "" ? "" : `<w:rPr>${all}</w:rPr>`
+	}
+
+	// A bookmark or comment range boundary: one at a drop cap's letters stays with them, in its place.
+	addMarker(markup: string): void {
+		const cap = this.cap
+
+		if (cap !== undefined && cap.remaining > 0) {
+			cap.runs.addRaw(markup)
+
+			return
+		}
+
 		this.flush()
 		this.out += markup
 	}
@@ -230,7 +375,7 @@ class Runs {
 
 		if (from < text.length) inner += `<${tag} xml:space="preserve">${escText(text.slice(from))}</${tag}>`
 
-		this.out += this.wrap(`<w:r${this.origin}>${this.rPr === "" ? "" : `<w:rPr>${this.rPr}</w:rPr>`}${inner}</w:r>`)
+		this.out += this.wrap(`<w:r${this.origin}>${this.properties(this.rPr)}${inner}</w:r>`)
 		this.text = ""
 	}
 
@@ -268,6 +413,9 @@ export class Translator implements PropsSink {
 	readonly endnotes = new PartWriter()
 	readonly comments = new PartWriter()
 	commentCount = 0
+	// Each office:annotation by comment id: its office:name, the name LibreOffice's loext:parent-name gives of the
+	// comment it answers, and its loext:resolved.
+	readonly annotations: { readonly name: string | undefined; readonly parent: string | undefined; readonly resolved: boolean }[] = []
 	noteCount = 0
 	endnoteCount = 0
 	private nextRelationship = 100
@@ -283,6 +431,8 @@ export class Translator implements PropsSink {
 	private openAnnotations = new Map<string, number>()
 	// The tracked insertion open where the walk is: each run and paragraph mark it covers gets a w:ins of its own id.
 	insertion: { readonly author: string; readonly date: string } | undefined = undefined
+	// The tracked formatting change open where the walk is: each run it covers gets a w:rPrChange of its own id.
+	formatChange: { readonly author: string; readonly date: string } | undefined = undefined
 	deleting = false
 
 	// Lossy reasons of the top-level block being translated, and across the document.
@@ -356,6 +506,7 @@ export class Translator implements PropsSink {
 			this.pendingAnchors.length > 0 ||
 			this.openAnnotations.size > 0 ||
 			this.insertion !== undefined ||
+			this.formatChange !== undefined ||
 			this.deleting ||
 			this.depth !== 0
 		)
@@ -436,6 +587,7 @@ export class Translator implements PropsSink {
 		const saved = {
 			blockBase: this.blockBase,
 			insertion: this.insertion,
+			formatChange: this.formatChange,
 			deleting: this.deleting,
 			breakAfter: this.breakAfter,
 			spaceBelow: this.spaceBelow
@@ -444,6 +596,7 @@ export class Translator implements PropsSink {
 
 		this.blockBase = undefined
 		this.insertion = undefined
+		this.formatChange = undefined
 		this.deleting = false
 		this.breakAfter = false
 		this.spaceBelow = undefined
@@ -458,6 +611,7 @@ export class Translator implements PropsSink {
 		appendAll(this.pendingAnchors, anchors)
 		this.blockBase = saved.blockBase
 		this.insertion = saved.insertion
+		this.formatChange = saved.formatChange
 		this.deleting = saved.deleting
 		this.breakAfter = saved.breakAfter
 		this.spaceBelow = saved.spaceBelow
@@ -473,6 +627,80 @@ export class Translator implements PropsSink {
 
 		this.openAnnotations.clear()
 		flow.appendToLast(runs.result())
+	}
+
+	// The index being translated as a TOC field: its code goes before its first entry's content, its end after its
+	// last entry's (entries are siblings, as a table of contents built as paragraphs has them).
+	private indexEntries: { readonly first: number; readonly last: number; readonly instruction: string } | undefined = undefined
+	private tocMarks: boolean | undefined = undefined
+
+	// An index as a TOC field: its entries paragraphs only, at least one; undefined for one kept as the entries it shows.
+	private indexField(node: number): { readonly first: number; readonly last: number; readonly instruction: string } | undefined {
+		const document = this.document
+		const children = function* (parent: number): Generator<number> {
+			for (let child = document.firstChildElement(parent); child >= 0; child = document.nextSiblingElement(child)) yield child
+		}
+		const instruction = indexInstruction(
+			{
+				name: child => this.name(child),
+				attributes: child => this.attributes(child),
+				children,
+				styleName: name => {
+					const style = this.sheet.commonStyle("paragraph", name)
+
+					if (style === undefined) return undefined
+
+					return name === this.styles.defaultParagraphStyle ? "Normal" : (style.displayName ?? style.name)
+				},
+				hasTocMarks: () => (this.tocMarks ??= this.holdsTocMarks())
+			},
+			node
+		)
+
+		if (instruction === undefined) return undefined
+
+		let first = -1
+		let last = -1
+		// Entries are paragraphs, in lists or not (their translations are sibling paragraphs either way). Lists nest no
+		// deeper than the translator nests blocks.
+		const entries = (parent: number, list: boolean, depth: number): boolean => {
+			if (depth > MAX_NESTING) throw new OdtScanError("Content is nested too deeply")
+
+			for (const child of children(parent)) {
+				const name = this.name(child)
+
+				if (name === "text:soft-page-break" || (!list && name === "text:index-title")) continue
+
+				if (name === "text:p" || name === "text:h") {
+					if (first < 0) first = child
+
+					last = child
+				} else if (name === "text:list" || (list && (name === "text:list-item" || name === "text:list-header"))) {
+					if (!entries(child, true, depth + 1)) return false
+				} else return false
+			}
+
+			return true
+		}
+
+		for (const body of children(node))
+			if (this.name(body) === "text:index-body" && !entries(body, false, this.depth + 1)) return undefined
+
+		return first < 0 ? undefined : { first, last, instruction }
+	}
+
+	private holdsTocMarks(): boolean {
+		const document = this.document
+
+		for (let node = 0; node < document.count; node++) {
+			if (document.kind(node) !== NodeKind.Element) continue
+
+			const name = this.name(node)
+
+			if (name === "text:toc-mark" || name === "text:toc-mark-start") return true
+		}
+
+		return false
 	}
 
 	// One block element, its translation added to `flow`.
@@ -544,14 +772,19 @@ export class Translator implements PropsSink {
 			case "text:table-index":
 			case "text:object-index":
 			case "text:user-index":
-			case "text:bibliography":
-				this.lossy("index")
+			case "text:bibliography": {
+				const field = this.indexField(node)
+
+				if (field === undefined) this.lossy("index")
+				else this.indexEntries = field
 
 				for (let child = this.document.firstChildElement(node); child >= 0; child = this.document.nextSiblingElement(child)) {
 					if (this.name(child) === "text:index-body") this.blocks(child, flow, list)
 				}
 
+				this.indexEntries = undefined
 				break
+			}
 			case "text:index-title":
 			case "text:index-body":
 				this.blocks(node, flow, list)
@@ -578,24 +811,27 @@ export class Translator implements PropsSink {
 				this.pendingAnchors.push(this.frames.translate(node, "page"))
 				break
 			case "text:change": {
-				// A deletion between blocks (Part 3 §5.5.8.4): the deleted paragraph shown deleted, its mark too
-				// (ECMA-376 Part 1 §17.13.5.15), so rejecting it brings the paragraph back.
+				// A deletion between blocks (Part 3 §5.5.8.4): each deleted paragraph shown deleted, its mark too
+				// (ECMA-376 Part 1 §17.13.5.15), so rejecting it brings the paragraphs back.
 				const record = this.changes.get(this.attributes(node).get("text:change-id") ?? "")
 
-				// What the paragraph cannot show (more paragraphs, a table) is left out.
+				// What a paragraph cannot show (a table) is left out.
 				if (record?.kind === "deletion" && !record.whole) this.lossy("trackedChange")
 
-				if (record?.kind === "deletion" && record.deleted !== "") {
+				if (record?.kind === "deletion" && record.paragraphs.some(item => item.runs !== "")) {
 					const author = esc(record.author)
 					const date = esc(record.date)
 
-					flow.add(
-						paragraph(
-							"",
-							`<w:del w:id="${this.id()}" w:author="${author}" w:date="${date}"/>`,
-							`<w:del w:id="${this.id()}" w:author="${author}" w:date="${date}">${record.deleted}</w:del>`
+					for (const item of record.paragraphs)
+						flow.add(
+							paragraph(
+								`${item.head}${item.tail}`,
+								`<w:del w:id="${this.id()}" w:author="${author}" w:date="${date}"/>${item.markRPr}`,
+								item.runs === ""
+									? ""
+									: `<w:del w:id="${this.id()}" w:author="${author}" w:date="${date}">${item.runs}</w:del>`
+							)
 						)
-					)
 				}
 
 				break
@@ -781,6 +1017,8 @@ export class Translator implements PropsSink {
 		let tabLeft = parseLength((style.ownIndent ? style.paragraph : style.resolvedParagraph).get("fo:margin-left")) ?? 0
 		const listStyleName = this.resolver.inherited("paragraph", styleName, this.scope, "style:list-style-name")
 
+		const listed = list !== undefined && list.instance !== undefined
+
 		if (list !== undefined && list.instance !== undefined) {
 			const ilvl = Math.min(list.level, 9) - 1
 			const levelStyle = this.lists.level(list.instance, Math.min(list.level, 10))
@@ -863,22 +1101,52 @@ export class Translator implements PropsSink {
 		}
 
 		const base = { styleKey: `${this.scope}\u0000${styleName ?? ""}`, text: style.text, fontSize: style.fontSize }
+		// A drop cap of a numbered paragraph would sit before its label: left out.
+		const dropCap = style.dropCap !== undefined && numPr !== "" ? undefined : style.dropCap
+		const capSize = dropCap === undefined ? undefined : dropCapSize(style.fontSize, dropCap.lines)
+
+		if (style.dropCap !== undefined && dropCap === undefined) this.lossy("textEffect")
+
+		const index = this.indexEntries
+
+		if (index?.first === node) runs.addRaw(tocCode(index.instruction))
+		if (dropCap !== undefined && capSize !== undefined) runs.startCap(dropCap.length, capSize.size)
 
 		this.inline(node, runs, base, undefined, { trimLeading: true })
+
+		if (index?.last === node) runs.addRaw(TOC_END)
+
+		const cap = runs.takeCap()
 
 		// Comment ranges still open run on to their office:annotation-end (or the end of the story, storyBlocks).
 		const markRPr = this.styles.runProperties(`mark\u0000${base.styleKey}`, undefined, style.text, style.fontSize, this)
 		const insertion = this.insertion
 
+		const content = runs.result()
+		const listNumPr = listed ? numPr : ""
+		// Paragraphs a deletion across paragraph marks ended first: the first has this paragraph's properties, each
+		// later one those of the deleted paragraph it begins with.
+		const ended: ParagraphBlock[] = []
+		let ownPPr = cap === undefined ? pPr : pPr.replace("<w:pageBreakBefore/>", "")
+		let ownMark = markRPr
+
+		for (const item of runs.ended) {
+			ended.push(paragraph(ownPPr, `${item.mark}${ownMark}`, item.content))
+			// The paragraphs of a list item a deletion took the marks of were the list's (a deletion records no list).
+			ownPPr = `${item.next.head}${listNumPr}${item.next.tail}`
+			ownMark = item.next.markRPr
+		}
+
 		// A paragraph ending inside a tracked insertion has its mark inserted too (ECMA-376 Part 1 §17.13.5.16): rejecting
 		// the insertion joins it with the next.
 		const block = paragraph(
-			pPr,
+			ownPPr,
 			insertion === undefined
-				? markRPr
-				: `<w:ins w:id="${this.id()}" w:author="${esc(insertion.author)}" w:date="${esc(insertion.date)}"/>${markRPr}`,
-			runs.result()
+				? ownMark
+				: `<w:ins w:id="${this.id()}" w:author="${esc(insertion.author)}" w:date="${esc(insertion.date)}"/>${ownMark}`,
+			content
 		)
+		const first = ended[0] ?? block
 
 		if (flow.body) {
 			const below = this.spaceBelow
@@ -886,13 +1154,29 @@ export class Translator implements PropsSink {
 			if (below !== undefined) {
 				this.spaceBelow = undefined
 
-				if (flow.last === below.table) this.addSpacing(block, styleName, below.twips, 0)
+				if (flow.last === below.table) this.addSpacing(first, styleName, below.twips, 0)
 				else this.lossy("tableSpacing")
 			}
 
 			this.lastParagraph = block
 			this.lastParagraphStyle = styleName
 		}
+
+		// The drop cap's letters as a paragraph of their own before it (a page break before goes with them).
+		if (cap !== undefined && dropCap !== undefined && capSize !== undefined) {
+			// Its space above is the text's (a table's before it included).
+			const before = /<w:spacing\b[^>]*\bw:before="(-?\d+)"/u.exec(first.pPr)?.[1]
+
+			first.cap = blockXml(
+				paragraph(
+					`${style.styleId === undefined ? "" : `<w:pStyle w:val="${esc(style.styleId)}"/>`}${pPr.includes("<w:pageBreakBefore/>") ? "<w:pageBreakBefore/>" : ""}<w:framePr w:dropCap="drop" w:lines="${dropCap.lines}" w:hSpace="${twips(dropCap.distance)}" w:wrap="around" w:vAnchor="text" w:hAnchor="text"/><w:spacing${before === undefined ? "" : ` w:before="${before}"`} w:after="0" w:line="${capSize.line}" w:lineRule="exact"/>`,
+					withCapSize("", capSize.size),
+					cap
+				)
+			)
+		}
+
+		for (const item of ended) flow.add(item)
 
 		flow.add(block)
 	}
@@ -1306,7 +1590,7 @@ export class Translator implements PropsSink {
 		if (kind === "text:bookmark-end" || kind === "text:reference-mark-end") {
 			const id = this.bookmarkIds.get(key)
 
-			if (id !== undefined) runs.addRaw(`<w:bookmarkEnd w:id="${id}"/>`)
+			if (id !== undefined) runs.addMarker(`<w:bookmarkEnd w:id="${id}"/>`)
 
 			return
 		}
@@ -1315,9 +1599,9 @@ export class Translator implements PropsSink {
 
 		if (kind === "text:bookmark-start" || kind === "text:reference-mark-start") this.bookmarkIds.set(key, id)
 
-		runs.addRaw(`<w:bookmarkStart w:id="${id}" w:name="${esc(name)}"/>`)
+		runs.addMarker(`<w:bookmarkStart w:id="${id}" w:name="${esc(name)}"/>`)
 
-		if (kind === "text:bookmark" || kind === "text:reference-mark") runs.addRaw(`<w:bookmarkEnd w:id="${id}"/>`)
+		if (kind === "text:bookmark" || kind === "text:reference-mark") runs.addMarker(`<w:bookmarkEnd w:id="${id}"/>`)
 	}
 
 	private note(node: number, runs: Runs, rPr: string): void {
@@ -1345,7 +1629,7 @@ export class Translator implements PropsSink {
 
 		const flow = new MarkupFlow()
 
-		if (body >= 0) this.storyBlocks(body, flow)
+		if (body >= 0) this.apart(() => this.storyBlocks(body, flow))
 
 		const first = flow.blocks.find((block): block is ParagraphBlock => block.kind === "p")
 		const reference = `<w:r><w:rPr>${style}</w:rPr>${custom ? `<w:t>${escText(label)}</w:t>` : `<w:${tag}Ref/>`}</w:r><w:r><w:t xml:space="preserve"> </w:t></w:r>`
@@ -1367,35 +1651,56 @@ export class Translator implements PropsSink {
 
 		this.openAnnotations = new Map()
 
-		for (let child = this.document.firstChildElement(node); child >= 0; child = this.document.nextSiblingElement(child)) {
-			const name = this.name(child)
+		this.apart(() => {
+			for (let child = this.document.firstChildElement(node); child >= 0; child = this.document.nextSiblingElement(child)) {
+				const name = this.name(child)
 
-			if (name === "dc:creator") author = this.document.textContent(child)
-			else if (name === "dc:date") date = this.document.textContent(child)
-			else if (name === "meta:creator-initials" || name === "loext:sender-initials") initials = this.document.textContent(child)
-			else this.block(child, flow)
-		}
+				if (name === "dc:creator") author = this.document.textContent(child)
+				else if (name === "dc:date") date = this.document.textContent(child)
+				else if (name === "meta:creator-initials" || name === "loext:sender-initials") initials = this.document.textContent(child)
+				else this.block(child, flow)
+			}
+		})
 
 		if (flow.blocks.length === 0) flow.add(paragraph("", "", ""))
 
 		this.closeOpenAnnotations(flow)
 		this.openAnnotations = outer
 
+		const name = attributes.get("office:name")
+		const parent = attributes.get("loext:parent-name")
+
+		this.annotations[id] = { name, parent: parent === "" ? undefined : parent, resolved: attributes.get("loext:resolved") === "true" }
 		this.comments.add(
-			`<w:comment w:id="${id}" w:author="${esc(author)}"${date === "" ? "" : ` w:date="${esc(wmlDate(date))}"`}${initials === "" ? "" : ` w:initials="${esc(initials)}"`}>${flow.xml()}</w:comment>`
+			`<w:comment w:id="${id}" w:author="${esc(author)}"${date === "" ? "" : ` w:date="${esc(wmlDate(date))}"`}${initials === "" ? "" : ` w:initials="${esc(initials)}"`}>${commentXml(flow, id)}</w:comment>`
 		)
 
-		const name = attributes.get("office:name")
-
 		// A point comment, or the start of a range office:annotation-end closes (or the end of the story).
-		runs.addRaw(`<w:commentRangeStart w:id="${id}"/>`)
+		runs.addMarker(`<w:commentRangeStart w:id="${id}"/>`)
 
 		if (name !== undefined) this.openAnnotations.set(name, id)
 		else this.closeAnnotation(id, runs)
 	}
 
+	// A note's or a comment's own text, translated where its anchor is: a deletion or formatting change around the
+	// anchor holds the anchor, not that text (a deletion's text is w:delText, a w:del's alone).
+	private apart(translate: () => void): void {
+		const deleting = this.deleting
+		const format = this.formatChange
+
+		this.deleting = false
+		this.formatChange = undefined
+
+		try {
+			translate()
+		} finally {
+			this.deleting = deleting
+			this.formatChange = format
+		}
+	}
+
 	private closeAnnotation(id: number, runs: Runs): void {
-		runs.addRaw(`<w:commentRangeEnd w:id="${id}"/>`)
+		runs.addMarker(`<w:commentRangeEnd w:id="${id}"/>`)
 		runs.addRun(`<w:commentReference w:id="${id}"/>`, "")
 	}
 
@@ -1417,8 +1722,7 @@ export class Translator implements PropsSink {
 
 				let author = ""
 				let date = ""
-				let deleted = ""
-				let paragraphs = 0
+				const paragraphs: DeletedParagraph[] = []
 				let whole = true
 
 				for (let child = this.document.firstChildElement(change); child >= 0; child = this.document.nextSiblingElement(child)) {
@@ -1432,24 +1736,65 @@ export class Translator implements PropsSink {
 							else if (infoName === "dc:date") date = wmlDate(this.document.textContent(info))
 						}
 					} else if (name === "text:p" || name === "text:h") {
-						paragraphs++
-						deleted += this.deletedRuns(child)
+						if (kind === "text:deletion") paragraphs.push(this.deletedParagraph(child))
 					} else {
 						this.lossy("trackedChange")
 						whole = false
 					}
 				}
 
-				if (paragraphs > 1 || kind === "text:format-change") this.lossy("trackedChange")
-
 				this.changes.set(id, {
 					kind: kind === "text:insertion" ? "insertion" : kind === "text:deletion" ? "deletion" : "format",
 					author,
 					date,
-					deleted,
-					whole: whole && paragraphs <= 1
+					paragraphs,
+					whole
 				})
 			}
+		}
+	}
+
+	// A paragraph a deletion holds: its style's paragraph properties (out of any list: the paragraph it stood as
+	// was one in the list the change mark's paragraph is in, or none) and its text.
+	private deletedParagraph(node: number): DeletedParagraph {
+		const styleName = this.attributes(node).get("text:style-name")
+		const style = this.styles.paragraph(styleName, this.scope)
+		const pageRtl = this.direction ?? this.pages.rtl
+		const inheritedMode = style.resolvedParagraph.get("style:writing-mode")
+		const props = paragraphProperties(
+			style.paragraph,
+			style.children,
+			style.resolvedParagraph,
+			{
+				tabsRelativeToIndent: this.settings.tabsRelativeToIndent,
+				marginLeft: parseLength((style.ownIndent ? style.paragraph : style.resolvedParagraph).get("fo:margin-left")) ?? 0,
+				inheritedTabs: style.inheritedTabs,
+				indents: style.ownIndent,
+				ownIndents: true,
+				fontSize: style.fontSize,
+				hyphenate: style.text.get("fo:hyphenate"),
+				pageRtl,
+				bidi:
+					!style.paragraph.has("style:writing-mode") &&
+					(inheritedMode === undefined || modeRtl(inheritedMode) === undefined) &&
+					pageRtl !== this.styles.pageRtl
+						? pageRtl
+						: undefined
+			},
+			this
+		)
+
+		return {
+			head: `${style.styleId === undefined ? "" : `<w:pStyle w:val="${esc(style.styleId)}"/>`}${props.head}`,
+			tail: props.tail,
+			markRPr: this.styles.runProperties(
+				`mark\u0000${this.scope}\u0000${styleName ?? ""}`,
+				undefined,
+				style.text,
+				style.fontSize,
+				this
+			),
+			runs: this.deletedRuns(node)
 		}
 	}
 
@@ -1457,10 +1802,12 @@ export class Translator implements PropsSink {
 		const runs = new Runs(this)
 		const style = this.styles.paragraph(this.attributes(node).get("text:style-name"), this.scope)
 		const saved = this.insertion
+		const format = this.formatChange
 
 		for (const reason of style.reasons) this.lossy(reason)
 
 		this.insertion = undefined
+		this.formatChange = undefined
 		this.deleting = true
 		this.inline(
 			node,
@@ -1478,6 +1825,7 @@ export class Translator implements PropsSink {
 
 		this.deleting = false
 		this.insertion = saved
+		this.formatChange = format
 
 		return deleted
 	}
@@ -1489,15 +1837,40 @@ export class Translator implements PropsSink {
 		if (record === undefined) return
 
 		if (name === "text:change") {
-			if (record.kind === "deletion" && runs !== undefined && record.deleted !== "") {
-				runs.addRaw(
-					`<w:del w:id="${this.id()}" w:author="${esc(record.author)}" w:date="${esc(record.date)}">${record.deleted}</w:del>`
-				)
+			if (record.kind !== "deletion" || runs === undefined) return
+
+			const author = esc(record.author)
+			const date = esc(record.date)
+			const deleted = (item: DeletedParagraph | undefined): void => {
+				if (item !== undefined && item.runs !== "")
+					runs.addRaw(`<w:del w:id="${this.id()}" w:author="${author}" w:date="${date}">${item.runs}</w:del>`)
+			}
+			const [first, ...rest] = record.paragraphs
+
+			// A deletion across paragraph marks: the paragraph ends after the first paragraph's text, its mark deleted, and
+			// each later one begins a paragraph of its own (the last goes on with what follows the change mark).
+			// Inside a hyperlink or a field, or in a deletion's own text, the paragraph cannot end: its text alone shows.
+			if (rest.length > 0 && (runs.wrapped || this.deleting)) {
+				this.lossy("trackedChange")
+
+				for (const item of record.paragraphs) deleted(item)
+
+				return
+			}
+
+			deleted(first)
+
+			for (const item of rest) {
+				runs.endParagraph(`<w:del w:id="${this.id()}" w:author="${author}" w:date="${date}"/>`, item)
+				deleted(item)
 			}
 		} else if (name === "text:change-start") {
 			if (record.kind === "insertion") this.insertion = { author: record.author, date: record.date }
+			else if (record.kind === "format") this.formatChange = { author: record.author, date: record.date }
 		} else if (record.kind === "insertion") {
 			this.insertion = undefined
+		} else if (record.kind === "format") {
+			this.formatChange = undefined
 		}
 	}
 
@@ -1530,6 +1903,39 @@ const REFERENCE_SWITCHES: ReadonlyMap<string, string> = new Map([
 	["number-no-superior", " \\n"],
 	["number-all-superior", " \\w"]
 ])
+
+// A comment's w14:paraId, on its last paragraph: what commentsExtended keys its thread and state on (MS-DOCX
+// 2.5.3.1). Derived from the comment id, so unique among the translation's (no other paragraph has one), nonzero and
+// below 0x80000000.
+export function commentParaId(id: number): string {
+	return (id + 1).toString(16).toUpperCase().padStart(8, "0")
+}
+
+function commentXml(flow: MarkupFlow, id: number): string {
+	const blocks = flow.blocks
+	let last = blocks.length - 1
+
+	while (last >= 0 && blocks[last]?.kind !== "p") last--
+
+	let out = ""
+
+	blocks.forEach((block, k) => {
+		const xml = blockXml(block)
+		// After a drop cap paragraph written before it.
+		const at = block.kind === "p" ? (block.cap?.length ?? 0) : 0
+
+		out += k === last ? `${xml.slice(0, at)}<w:p w14:paraId="${commentParaId(id)}"${xml.slice(at + 4)}` : xml
+	})
+
+	return out
+}
+
+// A TOC field's begin, code and separate, and its end (§17.16.18): an index's entries are its result.
+function tocCode(instruction: string): string {
+	return `<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve">${escText(instruction)}</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>`
+}
+
+const TOC_END = '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
 
 // The field type a cross-reference element becomes (the ODT writer pairs fields with their sources by it).
 export function referenceCode(name: string, format: string | undefined): string {
@@ -1637,7 +2043,7 @@ function datePicture(style: OdfDataStyle | undefined): string | undefined {
 }
 
 // A link target after "#": percent-decoded, without LibreOffice's "|outline" style suffixes.
-function decodeAnchor(target: string): string {
+export function decodeAnchor(target: string): string {
 	let decoded: string
 
 	try {

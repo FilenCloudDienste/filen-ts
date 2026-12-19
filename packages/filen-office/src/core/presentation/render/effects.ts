@@ -27,9 +27,6 @@ export class RenderReport {
 	}
 }
 
-// 3D on a shape (§20.1.5): read past, drawn flat.
-export const FLAT: readonly string[] = ["scene3d", "sp3d"]
-
 // The effects of a resolved element's spPr (its own, else its style's effect reference) beyond the first outer
 // shadow, which the drawing itself carries; with `carried` false (the drawing drew no fill or line to carry it) that
 // shadow too. A group's effects (grpSpPr, §20.1.2.2.22; no style) are all drawn around the group: its drawing carries

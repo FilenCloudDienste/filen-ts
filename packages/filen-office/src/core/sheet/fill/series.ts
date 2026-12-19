@@ -40,29 +40,111 @@ const COPY: FillValue = { kind: "copy" }
 
 // Excel's built-in lists ("Create or delete a custom list for sorting and filling data"), the short ones first so a
 // word in both ("May") steps through its own kind.
-const LISTS: readonly (readonly string[])[] = [
+const BUILT_IN_LISTS: readonly (readonly string[])[] = [
 	["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
 	["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
 	["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
 	["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
 ]
 
-const LIST_INDEX: ReadonlyMap<string, { readonly list: number; readonly index: number }> = (() => {
-	const index = new Map<string, { list: number; index: number }>()
+interface ListItem {
+	readonly list: number
+	readonly index: number
+}
 
-	LISTS.forEach((list, k) =>
-		list.forEach((item, i) => {
-			const key = item.toLowerCase()
+// The lists a fill steps through: the built-in English days and months, the regional format's own (as Excel and
+// Calc take the system language's names), then the user's custom lists (Excel's Edit Custom Lists, Calc's Sort
+// Lists). Words found together step through the first list holding them all; a list of fewer than two distinct items
+// is none.
+export class FillLists {
+	readonly lists: readonly (readonly string[])[]
+	// Each word's place in every list holding it, in list order.
+	private readonly index = new Map<string, ListItem[]>()
 
-			if (!index.has(key)) index.set(key, { list: k, index: i })
-		})
-	)
+	constructor(lists: readonly (readonly string[])[]) {
+		const kept: (readonly string[])[] = []
 
-	return index
-})()
+		for (const list of lists) {
+			const items = list.map(item => item.trim()).filter(item => item !== "")
 
-function listItem(text: string): { readonly list: number; readonly index: number } | undefined {
-	return LIST_INDEX.get(text.toLowerCase())
+			if (new Set(items.map(item => item.toLowerCase())).size < 2) continue
+
+			const k = kept.length
+
+			kept.push(items)
+			items.forEach((item, i) => {
+				const key = item.toLowerCase()
+				const found = this.index.get(key)
+
+				if (found === undefined) this.index.set(key, [{ list: k, index: i }])
+				else if (found[found.length - 1]?.list !== k) found.push({ list: k, index: i })
+			})
+		}
+
+		this.lists = kept
+	}
+
+	item(text: string): ListItem | undefined {
+		return this.index.size === 0 ? undefined : this.index.get(text.toLowerCase())?.[0]
+	}
+
+	// The first list holding every word, and each word's place in it.
+	common(texts: readonly string[]): { readonly list: number; readonly indices: readonly number[] } | undefined {
+		if (this.index.size === 0 || texts.length === 0) return undefined
+
+		const found = texts.map(text => this.index.get(text.toLowerCase()))
+
+		if (found.some(items => items === undefined)) return undefined
+
+		for (const lead of found[0] ?? []) {
+			const indices: number[] = []
+
+			for (const items of found) {
+				const item = items?.find(candidate => candidate.list === lead.list)
+
+				if (item === undefined) break
+
+				indices.push(item.index)
+			}
+
+			if (indices.length === texts.length) return { list: lead.list, indices }
+		}
+
+		return undefined
+	}
+}
+
+export const DEFAULT_FILL_LISTS = /* @__PURE__ */ new FillLists(BUILT_IN_LISTS)
+
+// The names a regional format shows days and months in (its short ones first, as the built-in lists).
+export interface FillListNames {
+	readonly months: readonly string[]
+	readonly monthsShort: readonly string[]
+	readonly monthsAlone?: readonly string[]
+	readonly monthsShortAlone?: readonly string[]
+	readonly days: readonly string[]
+	readonly daysShort: readonly string[]
+}
+
+let lastLists: { names: FillListNames | undefined; custom: readonly (readonly string[])[] | undefined; lists: FillLists } | null = null
+
+// The lists for a regional format's names and the user's custom lists: built once while both stay the same objects
+// (the session's settings keep them until configured again).
+export function fillListsOf(names: FillListNames | undefined, custom: readonly (readonly string[])[] | undefined): FillLists {
+	if (names === undefined && (custom === undefined || custom.length === 0)) return DEFAULT_FILL_LISTS
+	if (lastLists !== null && lastLists.names === names && lastLists.custom === custom) return lastLists.lists
+
+	const lists = new FillLists([
+		...BUILT_IN_LISTS,
+		...(names === undefined
+			? []
+			: [names.daysShort, names.days, names.monthsShort, names.months, names.monthsShortAlone ?? [], names.monthsAlone ?? []]),
+		...(custom ?? [])
+	])
+
+	lastLists = { names, custom, lists }
+
+	return lists
 }
 
 // A quarter ("Q3", "Qtr 3", "Quarter3"): its word and spacing as written, and its number less one.
@@ -259,7 +341,8 @@ export function fillSeries(
 	source: readonly FillSourceCell[],
 	mode: FillMode,
 	backward: boolean,
-	calendar?: FillCalendar
+	calendar?: FillCalendar,
+	lists: FillLists = DEFAULT_FILL_LISTS
 ): (k: number) => FillValue {
 	const n = source.length
 	const unit = backward ? -1 : 1
@@ -299,11 +382,11 @@ export function fillSeries(
 	const texts = source.every(cell => cell.kind === "text") ? source.map(cell => (cell.kind === "text" ? cell.text : "")) : null
 
 	if (texts !== null) {
-		const items = texts.map(listItem)
+		const common = lists.common(texts)
 
-		if (items.every(item => item !== undefined && item.list === items[0]?.list)) {
-			const list = LISTS[items[0]?.list ?? 0] ?? []
-			const indices = items.map(item => item?.index ?? 0)
+		if (common !== undefined) {
+			const list = lists.lists[common.list] ?? []
+			const indices = common.indices
 			const length = list.length
 			const steps = indices.slice(1).map((index, i) => modulo(index - (indices[i] ?? 0), length))
 			const step = n === 1 ? modulo(unit, length) : steps.every(found => found === steps[0]) ? (steps[0] ?? 0) : null
@@ -349,7 +432,7 @@ export function fillSeries(
 	// Position by position: numbers one more each time round, quarters the next quarter.
 	const parsedQuarters = source.map(cell => (cell.kind === "text" ? quarter(cell.text) : null))
 	const parsed = source.map((cell, i) =>
-		cell.kind === "text" && parsedQuarters[i] === null && listItem(cell.text) === undefined ? textNumber(cell.text) : null
+		cell.kind === "text" && parsedQuarters[i] === null && lists.item(cell.text) === undefined ? textNumber(cell.text) : null
 	)
 
 	return k => {
@@ -438,7 +521,12 @@ function nextWeekday(calendar: FillCalendar, serial: number, step: number): numb
 // steps on from the last one past weekends, and by months, years or weekdays leaves the time of day behind
 // (LibreOffice measured). AutoFill extends the line's leading
 // filled cells as the fill handle does.
-export function seriesLine(cells: readonly FillSourceCell[], options: SeriesOptions, calendar: FillCalendar): (SeriesCell | null)[] {
+export function seriesLine(
+	cells: readonly FillSourceCell[],
+	options: SeriesOptions,
+	calendar: FillCalendar,
+	lists: FillLists = DEFAULT_FILL_LISTS
+): (SeriesCell | null)[] {
 	const length = cells.length
 	const out: (SeriesCell | null)[] = new Array<SeriesCell | null>(length).fill(null)
 	const { type, step, stop } = options
@@ -450,7 +538,7 @@ export function seriesLine(cells: readonly FillSourceCell[], options: SeriesOpti
 
 		if (lead === 0 || lead === length) return out
 
-		const extend = fillSeries(cells.slice(0, lead), "auto", false, calendar)
+		const extend = fillSeries(cells.slice(0, lead), "auto", false, calendar, lists)
 
 		for (let i = lead; i < length; i++) out[i] = { value: extend(i - lead), source: (i - lead) % lead }
 
@@ -494,7 +582,7 @@ export function seriesLine(cells: readonly FillSourceCell[], options: SeriesOpti
 	const first = cells[0]
 
 	if (first?.kind === "text" && type === "linear") {
-		const number = listItem(first.text) === undefined ? textNumber(first.text) : null
+		const number = lists.item(first.text) === undefined ? textNumber(first.text) : null
 
 		if (number === null) return out
 

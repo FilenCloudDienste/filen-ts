@@ -20,14 +20,17 @@ import {
 	type LineEnd,
 	type PlacedShape
 } from "../../../core/presentation/edit/commands/shape"
+import { croppedFrame, pictureFrameOp } from "../../../core/presentation/edit/commands/picture"
+import { adjustHandles, adjustOp, adjustedGeometry } from "../../../core/presentation/edit/commands/adjust"
 import type { DeckOp } from "../../../core/presentation/edit/ops"
-import type { ConnectionEnd, SlideRef, Xfrm } from "../../../core/presentation/model"
-import { draggedEnd, routeEnds, sitePoint } from "../../../core/presentation/connectors"
+import type { ConnectionEnd, EdgeFractions, PresetGeometry, SlideRef, Xfrm } from "../../../core/presentation/model"
+import { boxPoint as ownPoint, draggedEnd, routeEnds, sitePoint } from "../../../core/presentation/connectors"
 import { SnapTargets, type Guide, type SnapGrid, type Spacing } from "./guides"
 import { boundsOf, unionBounds, type Bounds } from "./selection"
 
 // One pointer drag on the selection, headless: moving it (copying it with Ctrl), resizing it by a handle of one of
-// its shapes (the rest follow by the same proportions), turning it by that shape's rotate handle, or dragging one end of a line. The
+// its shapes (the rest follow by the same proportions), turning it by that shape's rotate handle, dragging one end of
+// a line, or reshaping one shape by an adjust handle of its preset outline. The
 // file's own locks hold: a shape locked against moving, resizing or turning shows no handle for it and keeps its box
 // while the rest of the selection changes, and a locked aspect keeps the proportions (Shift frees them, as in
 // PowerPoint). move() gives the boxes to show (the
@@ -52,6 +55,10 @@ export type HandleHit =
 	| { readonly kind: "resize"; readonly id: number; readonly handle: DrawingHandle }
 	| { readonly kind: "rotate"; readonly id: number }
 	| { readonly kind: "end"; readonly id: number; readonly end: LineEnd }
+	// A picture's crop handle (its box's handles while it crops).
+	| { readonly kind: "crop"; readonly id: number; readonly handle: DrawingHandle }
+	// An adjust handle of a preset outline: its index in the preset's a:ahLst.
+	| { readonly kind: "adjust"; readonly id: number; readonly index: number }
 
 // A point of the box given as fractions of its width and height (from its top-left as it shows unturned), turned
 // with it about its centre. EMU.
@@ -114,18 +121,54 @@ export function endsOf(shape: PlacedShape): { readonly start: Point; readonly en
 	return shape.route === undefined ? lineEnds(shape.xfrm) : routeEnds(shape.route, shape.xfrm)
 }
 
-// The handle of a selected shape under a slide point (front shapes first); `grab` and `offset` in EMU.
+// Whether a selected shape shows the adjust handles of its outline (not where the file locks them, ECMA-376 Part 1
+// §20.1.2.2 noAdjustHandles).
+export function hasAdjustHandles(shape: PlacedShape): shape is PlacedShape & { readonly adjust: PresetGeometry } {
+	return shape.adjust !== undefined && shape.locks?.noAdjustHandles !== true
+}
+
+// A selected shape's adjust handles where they show on the slide (EMU), in a:ahLst order; none on a box with no area.
+export function adjustPoints(shape: PlacedShape): Point[] {
+	const xfrm = shape.xfrm
+
+	if (!hasAdjustHandles(shape) || !(xfrm.cx > 0 || xfrm.cy > 0)) return []
+
+	return adjustHandles(shape.adjust, xfrm.cx, xfrm.cy).map(point => sitePoint(xfrm, point.x, point.y))
+}
+
+// The crop handles of a picture that crops: its box's handles (a box too small for them its corners only), none
+// where the file locks it against resizing.
+export function cropHandles(shape: PlacedShape, emuPerScreenPx: number): readonly DrawingHandle[] {
+	return canResize(shape) ? shownHandles(shape.xfrm, emuPerScreenPx) : []
+}
+
+// The handle of a selected shape under a slide point (front shapes first); `grab` and `offset` in EMU. `cropping`:
+// the picture whose crop handles show in place of its others.
 export function handleAt(
 	shapes: readonly PlacedShape[],
 	point: Point,
 	grab: number,
 	offset: number,
-	emuPerScreenPx: number
+	emuPerScreenPx: number,
+	cropping?: number
 ): HandleHit | undefined {
 	const near = (target: Point): boolean => Math.hypot(target.x - point.x, target.y - point.y) <= grab
 
 	for (let k = shapes.length - 1; k >= 0; k--) {
 		const shape = shapes[k] as PlacedShape
+
+		if (shape.id === cropping) {
+			for (const handle of cropHandles(shape, emuPerScreenPx))
+				if (near(handlePoint(shape.xfrm, handle))) return { kind: "crop", id: shape.id, handle }
+
+			continue
+		}
+
+		// Adjust handles over the box's (PowerPoint draws them on top), the last one first.
+		const adjusts = adjustPoints(shape)
+
+		for (let index = adjusts.length - 1; index >= 0; index--)
+			if (near(adjusts[index] as Point)) return { kind: "adjust", id: shape.id, index }
 
 		if (hasEndHandles(shape)) {
 			const ends = endsOf(shape)
@@ -187,7 +230,7 @@ export function multiply(m: readonly number[], n: readonly number[]): number[] {
 	return [a * p + c * q, b * p + d * q, a * r + c * s, b * r + d * s, a * t + c * u + e, b * t + d * u + f]
 }
 
-export type DragKind = "move" | "resize" | "rotate" | "end"
+export type DragKind = "move" | "resize" | "rotate" | "end" | "crop" | "adjust"
 
 export interface DragModifiers {
 	// Shift: along one axis (move), proportions kept (corner resize), 15° steps (rotate).
@@ -236,6 +279,10 @@ export interface ShapeDragOptions {
 	readonly handle?: DrawingHandle
 	// The end of the line pressed (kind "end").
 	readonly end?: LineEnd
+	// The picture's crop as the drag starts (kind "crop").
+	readonly crop?: EdgeFractions
+	// The adjust handle pressed (kind "adjust"): its index in the outline's a:ahLst.
+	readonly adjust?: number
 	readonly start: Point
 	// The other shapes' bounds, the slide's size and the grid objects snap to (absent: none), for snapping (absent: no
 	// snapping).
@@ -263,6 +310,10 @@ export class ShapeDrag {
 	private glued: ConnectionEnd | undefined
 	// Whether the end left the point it was pressed at: a click on its handle keeps the glue it has.
 	private endMoved = false
+	// A crop drag's crop at its last frame.
+	private cropped: EdgeFractions | undefined
+	// An adjust drag's outline at its last frame (undefined: as it was).
+	private adjusted: PresetGeometry | undefined
 
 	constructor(options: ShapeDragOptions) {
 		this.kind = options.kind
@@ -270,10 +321,21 @@ export class ShapeDrag {
 		this.targets = options.snap === undefined ? undefined : new SnapTargets(options.snap.others, options.snap.slide, options.snap.grid)
 		this.primary = options.shapes.find(shape => shape.id === options.id) ?? options.shapes[options.shapes.length - 1]
 		this.frame = { shapes: options.shapes, guides: [], spacing: [] }
+		this.cropped = options.crop
 	}
 
 	get current(): DragFrame {
 		return this.frame
+	}
+
+	// A crop drag's crop at its last frame.
+	get crop(): EdgeFractions | undefined {
+		return this.cropped
+	}
+
+	// The shape an adjust drag reshapes.
+	get adjusting(): number | undefined {
+		return this.kind === "adjust" ? this.primary?.id : undefined
 	}
 
 	move(point: Point, modifiers: DragModifiers): DragFrame {
@@ -317,9 +379,28 @@ export class ShapeDrag {
 			case "resize":
 				this.frame = this.resize(dx, dy, modifiers)
 				break
+			case "crop": {
+				const primary = this.primary
+				const handle = this.options.handle
+
+				if (primary === undefined || handle === undefined) break
+
+				const next = croppedFrame(primary.xfrm, this.options.crop, handle, dx, dy)
+
+				this.cropped = next.crop
+				this.frame = {
+					shapes: shapes.map(shape => (shape.id === primary.id ? { ...shape, xfrm: next.xfrm } : shape)),
+					guides: [],
+					spacing: []
+				}
+				break
+			}
 			case "end":
 				if (dx !== 0 || dy !== 0) this.endMoved = true
 				this.frame = this.lineEnd(point, modifiers)
+				break
+			case "adjust":
+				this.frame = this.adjust(point)
 				break
 			case "rotate": {
 				const primary = this.primary
@@ -390,6 +471,36 @@ export class ShapeDrag {
 						: shape
 			),
 			guides,
+			spacing: []
+		}
+	}
+
+	// The pressed adjust handle follows the pointer (by the offset it was pressed at): the outline's values it sets as
+	// its preset gives them for the point, within their limits. The box stays.
+	private adjust(point: Point): DragFrame {
+		const primary = this.primary
+		const index = this.options.adjust
+
+		if (primary === undefined || index === undefined || !hasAdjustHandles(primary)) return this.frame
+
+		const xfrm = primary.xfrm
+		const handle = adjustHandles(primary.adjust, xfrm.cx, xfrm.cy)[index]
+
+		if (handle === undefined) return this.frame
+
+		const from = ownPoint(xfrm, this.options.start)
+		const to = ownPoint(xfrm, point)
+
+		this.adjusted = adjustedGeometry(primary.adjust, xfrm.cx, xfrm.cy, index, {
+			x: handle.x + to.x - from.x,
+			y: handle.y + to.y - from.y
+		})
+
+		const shown = this.adjusted ?? primary.adjust
+
+		return {
+			shapes: this.options.shapes.map(shape => (shape.id === primary.id ? { ...shape, adjust: shown } : shape)),
+			guides: [],
 			spacing: []
 		}
 	}
@@ -539,8 +650,24 @@ export class ShapeDrag {
 			)
 		}
 
-		const move = xfrmsOp(this.options.slide, this.options.shapes, this.frame.shapes)
 		const primary = this.primary
+
+		// An adjust handle's drop: the shape's outline with the values it set.
+		if (this.kind === "adjust")
+			return primary === undefined || this.adjusted === undefined
+				? undefined
+				: adjustOp(this.options.slide, primary.id, this.adjusted)
+
+		// A crop handle's drop: the crop and the box in one step.
+		if (this.kind === "crop") {
+			const box = this.frame.shapes.find(shape => shape.id === primary?.id)
+
+			return primary === undefined || box === undefined
+				? undefined
+				: pictureFrameOp(this.options.slide, primary, this.options.crop, { xfrm: box.xfrm, crop: this.cropped })
+		}
+
+		const move = xfrmsOp(this.options.slide, this.options.shapes, this.frame.shapes)
 		const end = this.options.end
 
 		// A connector's end glues to the site it was dropped on, or comes off the one it was on.

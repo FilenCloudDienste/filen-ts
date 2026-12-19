@@ -126,6 +126,11 @@ const EXTENSIONS: ReadonlyMap<string, string> = new Map([
 	["audio/ogg", ".ogg"]
 ])
 
+// A part name's extension (with its dot) for a content type, or undefined for one without a known extension.
+export function partExtension(contentType: string): string | undefined {
+	return EXTENSIONS.get(contentType.toLowerCase())
+}
+
 // Relationship kinds whose targets a duplicated slide gets its own copy of (the targets belong to one slide: a notes
 // slide points back at it, comments and charts are edited per slide); everything else is shared (layouts, images,
 // media, fonts, hyperlinks).
@@ -692,7 +697,7 @@ export class PackageWriter {
 
 			directory = template[0]
 			base = template[1]
-			extension = template[2] === "" ? (EXTENSIONS.get(contentType.toLowerCase()) ?? ".bin") : template[2]
+			extension = template[2] === "" ? (partExtension(contentType) ?? ".bin") : template[2]
 		}
 
 		for (let n = 1; ; n++) {

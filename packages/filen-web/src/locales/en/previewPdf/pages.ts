@@ -66,6 +66,12 @@ export const previewPdfPages = {
 	previewPdfPagesDuplicated_one: "{{count}} page duplicated",
 	/** Screen reader announcement after pages were duplicated */
 	previewPdfPagesDuplicated_other: "{{count}} pages duplicated",
+	/** Screen reader announcement after a watermark, header and footer or Bates numbers were added; {{page}} is the page's number */
+	previewPdfPagesMarkedSingle: "Marks added to page {{page}}",
+	/** Screen reader announcement after a watermark, header and footer or Bates numbers were added to pages */
+	previewPdfPagesMarked_one: "Marks added to {{count}} page",
+	/** Screen reader announcement after a watermark, header and footer or Bates numbers were added to pages */
+	previewPdfPagesMarked_other: "Marks added to {{count}} pages",
 	/** Screen reader announcement after pages were inserted; {{position}} is the number of the first new page */
 	previewPdfPagesInsertedSingle: "Page inserted at position {{position}}",
 	/** Screen reader announcement after pages were inserted; {{position}} is the number of the first new page */
@@ -103,7 +109,7 @@ export const previewPdfPages = {
 	previewPdfExtractDescription: "The pages open as a new PDF. Review it, then save it beside this one.",
 	/** PDF Extract and Split dialogs — label of the choice of pages */
 	previewPdfExtractPages: "Pages",
-	/** PDF Extract dialog — extracts the pages selected in the pages rail; {{pages}} lists them, like "2-4, 7" */
+	/** PDF Extract and Export as images dialogs — the pages selected in the pages rail; {{pages}} lists them, like "2-4, 7" */
 	previewPdfExtractSelected: "Selected pages ({{pages}})",
 	/** PDF Extract dialog — extracts the pages typed in the field next to it */
 	previewPdfExtractRange: "Pages",
@@ -183,7 +189,7 @@ export const previewPdfPages = {
 	previewPdfSplitBySelection: "Before each selected page",
 	/** PDF Split dialog — cut where each top-level bookmark begins */
 	previewPdfSplitByBookmarks: "By bookmarks",
-	/** PDF Split dialog — note when the PDF has no bookmarks to split by */
+	/** PDF Split and Link dialogs — note when the PDF has no bookmarks to split by or link to */
 	previewPdfSplitNoBookmarks: "This PDF has no bookmarks.",
 	/** PDF Split dialog — one file for each typed range */
 	previewPdfSplitByRanges: "By ranges",
@@ -261,5 +267,101 @@ export const previewPdfPages = {
 	/** PDF crop — how to place the crop with the keyboard, read with the crop area */
 	previewPdfCropKeys: "Arrow keys move it, Shift moves it farther, Tab goes to its edges and corners, Enter applies, Escape cancels.",
 	/** PDF crop — screen reader announcement of the crop's place, in points (1/72 inch) */
-	previewPdfCropPosition: "Crop {{width}} by {{height}} points, {{left}} from the left and {{top}} from the top"
+	previewPdfCropPosition: "Crop {{width}} by {{height}} points, {{left}} from the left and {{top}} from the top",
+	/** PDF ribbon, Pages tab — group of the tools that add a watermark, a header and footer, or Bates numbers to pages */
+	previewPdfMarksGroup: "Page marks",
+	/** PDF ribbon, Pages tab — opens the dialog that adds a watermark (large text across each page, such as DRAFT) */
+	previewPdfMarksWatermark: "Watermark",
+	/** PDF ribbon, Pages tab — opens the dialog that adds headers and footers (text and page numbers at the top and bottom of pages) */
+	previewPdfMarksHeaderFooter: "Header & Footer",
+	/** PDF ribbon, Pages tab — opens the dialog that adds Bates numbers (a legal numbering scheme: a prefix and a sequential number on each page) */
+	previewPdfMarksBates: "Bates numbering",
+	/** PDF watermark dialog — title */
+	previewPdfMarksWatermarkTitle: "Add watermark",
+	/** PDF watermark dialog — description */
+	previewPdfMarksWatermarkDescription: "Text across the middle of each page, drawn over its content.",
+	/** PDF header and footer dialog — title */
+	previewPdfMarksHeaderFooterTitle: "Add header & footer",
+	/** PDF header and footer dialog — description */
+	previewPdfMarksHeaderFooterDescription: "Text at the top and bottom of each page, such as page numbers.",
+	/** PDF Bates numbering dialog — title */
+	previewPdfMarksBatesTitle: "Add Bates numbers",
+	/** PDF Bates numbering dialog — description */
+	previewPdfMarksBatesDescription: "A sequential number on each page, with an optional prefix and suffix.",
+	/** PDF page marks dialogs — the button that adds the marks */
+	previewPdfMarksSubmit: "Add",
+	/** PDF watermark dialog — label of the watermark's text */
+	previewPdfMarksWatermarkText: "Text",
+	/** PDF watermark dialog — example text shown in the empty text field */
+	previewPdfMarksWatermarkPlaceholder: "e.g. CONFIDENTIAL",
+	/** PDF watermark dialog — label of the rotation in degrees */
+	previewPdfMarksAngle: "Rotation (degrees)",
+	/** PDF watermark dialog — error under the rotation */
+	previewPdfMarksAngleInvalid: "Enter an angle from -360 to 360",
+	/** PDF watermark dialog — label of the opacity in percent */
+	previewPdfMarksOpacity: "Opacity (%)",
+	/** PDF watermark dialog — error under the opacity */
+	previewPdfMarksOpacityInvalid: "Enter a whole number from 1 to 100",
+	/** PDF page marks dialogs — label of the font choice */
+	previewPdfMarksFace: "Font",
+	/** PDF page marks dialogs — font choice */
+	previewPdfMarksFaceSans: "Sans serif",
+	/** PDF page marks dialogs — font choice */
+	previewPdfMarksFaceSerif: "Serif",
+	/** PDF page marks dialogs — font choice */
+	previewPdfMarksFaceMono: "Monospace",
+	/** PDF page marks dialogs — label of the font size in points */
+	previewPdfMarksSize: "Size (pt)",
+	/** PDF page marks dialogs — error under the font size */
+	previewPdfMarksSizeInvalid: "Enter a size from 4 to 500",
+	/** PDF page marks dialogs — label of the text colour */
+	previewPdfMarksColor: "Color",
+	/** PDF page marks dialogs — switch that makes the text bold */
+	previewPdfMarksBold: "Bold",
+	/** PDF page marks dialogs — label of the distance from the page edges in points */
+	previewPdfMarksMargin: "Margin (pt)",
+	/** PDF page marks dialogs — error under the margin */
+	previewPdfMarksMarginInvalid: "Enter a margin from 0 to 1000",
+	/** PDF page marks dialogs — position on the page */
+	previewPdfMarksSlotTopLeft: "Header left",
+	/** PDF page marks dialogs — position on the page */
+	previewPdfMarksSlotTopCenter: "Header center",
+	/** PDF page marks dialogs — position on the page */
+	previewPdfMarksSlotTopRight: "Header right",
+	/** PDF page marks dialogs — position on the page */
+	previewPdfMarksSlotBottomLeft: "Footer left",
+	/** PDF page marks dialogs — position on the page */
+	previewPdfMarksSlotBottomCenter: "Footer center",
+	/** PDF page marks dialogs — position on the page */
+	previewPdfMarksSlotBottomRight: "Footer right",
+	/** PDF header and footer dialog — help under the six text fields; {{page}} and {{pages}} are the literal codes to type (keep them as they are) */
+	previewPdfMarksTokens: "Type {{page}} for the page number and {{pages}} for the last page number.",
+	/** PDF header and footer dialog — error when every text field is empty */
+	previewPdfMarksSlotsEmpty: "Enter text for at least one position",
+	/** PDF header and footer dialog — label of the number the first page gets */
+	previewPdfMarksFirstNumber: "Start numbering at",
+	/** PDF page marks dialogs — error under a number field */
+	previewPdfMarksNumberInvalid: "Enter a whole number of 0 or more",
+	/** PDF Bates numbering dialog — label of the text before the number */
+	previewPdfMarksBatesPrefix: "Prefix",
+	/** PDF Bates numbering dialog — label of the text after the number */
+	previewPdfMarksBatesSuffix: "Suffix",
+	/** PDF Bates numbering dialog — label of where the number goes */
+	previewPdfMarksPosition: "Position",
+	/** PDF Bates numbering dialog — label of the first number */
+	previewPdfMarksBatesStart: "Start number",
+	/** PDF Bates numbering dialog — label of how many digits the number is padded to with zeros */
+	previewPdfMarksBatesDigits: "Digits",
+	/** PDF Bates numbering dialog — error under the digits */
+	previewPdfMarksDigitsInvalid: "Enter a number of digits from 1 to 15",
+	/** PDF Bates numbering dialog — what the first marked page will show; {{number}} is that Bates number */
+	previewPdfMarksBatesFirst: "First page: {{number}}",
+	/** PDF page marks dialogs — label of which pages get the marks */
+	previewPdfMarksPages: "Pages",
+	/** PDF page marks dialogs — every page */
+	previewPdfMarksPagesAll: "All pages",
+	/** PDF page marks dialogs — the pages typed in the field beside it */
+	previewPdfMarksPagesRange: "Only",
+	/** PDF page marks dialogs — accessible name of the typed pages field */
+	previewPdfMarksPagesRangeLabel: "Page range"
 } as const

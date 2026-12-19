@@ -127,3 +127,49 @@ export function scaleTicks(scale: Scale): number[] {
 
 	return out
 }
+
+// Minor ticks one axis draws at most: beyond this they would merge into a band anyway.
+const MAX_MINOR_TICKS = 2000
+
+// Whether `value` sits on a major tick.
+function onMajor(scale: Scale, value: number): boolean {
+	const steps = scale.logBase > 1 ? Math.log(value / scale.min) / Math.log(scale.major) : (value - scale.min) / scale.major
+
+	return Math.abs(steps - Math.round(steps)) < 1e-6
+}
+
+// Minor tick values between the major ones. A linear axis steps by `minor` (c:minorUnit; automatic is a fifth of the
+// major unit, as Office picks it); a logarithmic one marks the multiples 2 to base - 1 of each power (every power
+// when the base is above 10), as Office and LibreOffice draw them.
+export function scaleMinorTicks(scale: Scale, minor: number | undefined): number[] {
+	const out: number[] = []
+
+	if (scale.logBase > 1) {
+		const base = scale.logBase
+		const multiples = base <= 10 ? Math.floor(base) - 1 : 1
+
+		for (let power = scale.min; power < scale.max && out.length < MAX_MINOR_TICKS; power *= base) {
+			for (let k = 1; k <= multiples; k++) {
+				const value = power * k
+
+				if (value > scale.min && value < scale.max * (1 - 1e-9) && !onMajor(scale, value)) out.push(value)
+			}
+		}
+
+		return out
+	}
+
+	const step = minor !== undefined && minor > 0 ? minor : scale.major / 5
+
+	if (!(step > 0) || step >= scale.major || (scale.max - scale.min) / step > MAX_MINOR_TICKS) return out
+
+	const count = Math.floor((scale.max - scale.min) / step + 1e-9)
+
+	for (let k = 1; k <= count; k++) {
+		const value = roundTo(scale.min + k * step, step)
+
+		if (value < scale.max && !onMajor(scale, value)) out.push(value)
+	}
+
+	return out
+}

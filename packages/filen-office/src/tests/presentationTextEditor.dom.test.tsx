@@ -175,6 +175,7 @@ describe("presentation text editor view", () => {
 			shape: SHAPE,
 			revision: 1,
 			body,
+			chain: [],
 			resolved: [
 				{ pPr: {}, runs: [{}, {}, {}] },
 				{ pPr: {}, runs: [{}] },

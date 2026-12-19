@@ -29,13 +29,17 @@ import {
 } from "../../core/docx/pdf/types"
 import { Emphasis, RunEffect } from "../../core/docx/layout/effects"
 import { pageObjects } from "../../core/docx/layout/turns"
+import { TrackedLook, type RunStyleInfo } from "../../core/docx/layout/styles"
+import { TextEffectTables } from "../../core/docx/layout/textEffects"
 import { symbolTable, type FontManager, type FontRequest, type FontSlot } from "../../core/fonts/index"
 import { LINE_FLOATS, LINE_INTS, LineInt } from "../../core/text/index"
 import { sliceClock, type Slicing } from "../../core/slicing"
 import { pdfLanguage } from "../../core/docx/pdf/lang"
 import { coreProperties } from "../../core/opc/coreTitle"
 import { bookmarkIndex, paragraphLinks, paragraphOf, sourceLinkMap } from "./links"
+import type { DocxPdfMarkup } from "./annotate"
 import type { DocxMedia, DocxObjectData } from "./protocol"
+import { revisionAuthorRgb } from "../../core/docx/pdf/review"
 
 // A laid-out document as DocxPdfDocument: what the pages show (the layout's display lists, its styles with the
 // face each draws with, the objects and pictures on them), with what a tagged PDF needs from the model beside
@@ -53,6 +57,12 @@ export interface DocxPdfLive {
 	objects(ids: readonly number[]): Promise<readonly DocxObjectData[]>
 	// Called unbound: what reading needs is all it may hold (a snapshot's reader keeps it for the export).
 	readonly media: (partName: string) => Promise<DocxMedia | null>
+	// What the review mode adds: comments written as notes (DocxPdfDocument.comments) and change bars in `barColor`
+	// (DocxPdfPage.changeBars); absent: none. "pages": placed on the pages the snapshot reads, which it keeps until it
+	// has read them all; "placed": placed where the layout has them already.
+	readonly markup?:
+		| { readonly kind: "pages"; readonly barColor: number; read(pages: readonly PageDisplayList[]): DocxPdfMarkup }
+		| { readonly kind: "placed"; readonly barColor: number; read(): DocxPdfMarkup }
 }
 
 export interface DocxPdfSnapshotOptions {
@@ -80,6 +90,17 @@ const HEX = /^[0-9A-Fa-f]{6}$/
 const IMAGE_FORMATS = new Set(["png", "jpeg", "gif", "bmp", "webp", "tiff"])
 // Objects asked for at once by a sliced snapshot.
 const OBJECT_CHUNK = 8
+
+// A text style's colour (0xRRGGBBAA): a tracked change's author's, as the Markup view draws it, else its own.
+function textColor(info: RunStyleInfo | undefined): number {
+	const author = info === undefined || info.revision === TrackedLook.NONE ? undefined : revisionAuthorRgb(info.author)
+
+	if (author !== undefined) return (author * 256 + 255) >>> 0
+
+	const color = info?.color
+
+	return color !== undefined && HEX.test(color) ? (Number.parseInt(color, 16) * 256 + 255) >>> 0 : BLACK
+}
 
 function checkAbort(signal: { readonly aborted: boolean } | undefined): void {
 	if (signal?.aborted === true) throw Object.assign(new Error("The PDF export was aborted"), { name: "AbortError" })
@@ -117,8 +138,9 @@ async function stylesOf(
 	layout: DocumentLayout,
 	fonts: FontManager,
 	signal: { readonly aborted: boolean } | undefined
-): Promise<{ styles: DocxPdfStyle[]; faces: DocxPdfFace[] }> {
+): Promise<{ styles: DocxPdfStyle[]; faces: DocxPdfFace[]; textEffects: TextEffectTables }> {
 	const table = layout.styles
+	const textEffects = new TextEffectTables()
 	const faces: DocxPdfFace[] = []
 	const faceIndex = new Map<string, number>()
 	const styles: DocxPdfStyle[] = []
@@ -182,9 +204,10 @@ async function stylesOf(
 			}
 		}
 
-		const color = info?.color
 		const effect = info?.effect
 		const emphasis = info?.emphasis
+		// Word text effects: the fill and outline drawn, the glow, shadow and reflection left out (reported).
+		const { effects: lostEffects, ...drawn } = textEffects.fields(run?.textEffects)
 		const symbolFont =
 			request !== undefined && faces[face]?.kind === "bundled" && symbolTable(request.family) !== undefined
 				? request.family
@@ -198,12 +221,14 @@ async function stylesOf(
 			language:
 				run === undefined ? undefined : slot === "eastAsia" ? run.lang.eastAsia : slot === "cs" ? run.lang.bidi : run.lang.latin,
 			size: style.size * font.scale,
-			color: color !== undefined && HEX.test(color) ? (Number.parseInt(color, 16) * 256 + 255) >>> 0 : BLACK,
+			color: textColor(info),
 			letterSpacing: table.letterSpacing[id] ?? 0,
 			scaleX: table.scaleX[id] ?? 1,
 			shift: table.shift[id] ?? 0,
 			fit: font.source === "local" ? "scale" : "spread",
 			...(symbolFont === undefined ? {} : { symbolFont }),
+			...drawn,
+			...(lostEffects === undefined ? {} : { lostEffects: true as const }),
 			...(effect === undefined || effect === RunEffect.NONE ? {} : { effect }),
 			...(emphasis === undefined || emphasis === Emphasis.NONE
 				? {}
@@ -218,7 +243,7 @@ async function stylesOf(
 		})
 	}
 
-	return { styles, faces }
+	return { styles, faces, textEffects }
 }
 
 // The paragraph item and part a source names, or undefined for generated text.
@@ -467,7 +492,7 @@ function objectsOf(
 function pdfObject(object: DocxObjectData): DocxPdfObject {
 	if (object.kind !== "drawing") return object
 
-	const { effects, lostEffects, ...rest } = object
+	const { effects, lostEffects, approximated, ...rest } = object
 	const { clips, shadows, elementEffects, itemEffects, ...drawing } = object.drawing
 	// Shadows (the items' and those drawn around the drawing or a grouped element) and the other effects are not
 	// painted, nor are those the screen leaves out.
@@ -480,6 +505,7 @@ function pdfObject(object: DocxObjectData): DocxPdfObject {
 	return {
 		...rest,
 		...(undrawn ? { effects: true as const } : {}),
+		...((approximated?.length ?? 0) > 0 ? { approximated: true as const } : {}),
 		drawing: {
 			...drawing,
 			paints: [...drawing.paints],
@@ -513,7 +539,7 @@ export async function docxPdfSnapshot(live: DocxPdfLive, options: DocxPdfSnapsho
 
 	if (layout.cancelled || !layout.final) throw new DocxPdfSnapshotError("The document is not laid out")
 
-	const { styles, faces } = await stylesOf(layout, fonts, signal)
+	const { styles, faces, textEffects } = await stylesOf(layout, fonts, signal)
 	const links: DocxPdfLinkTarget[] = []
 	const linkKeys = new Map<string, number>()
 	const linkIndex = (target: DocxPdfLinkTarget): number => {
@@ -535,10 +561,14 @@ export async function docxPdfSnapshot(live: DocxPdfLive, options: DocxPdfSnapsho
 	const headingsSeen = new Set<string>()
 	// Where each paragraph starts ("part:item" of its first line), for bookmarks.
 	const starts = new Map<string, { page: number; y: number }>()
+	const markupReader = live.markup
+	// The pages the markup is placed on.
+	const markupPages: PageDisplayList[] | undefined = markupReader?.kind === "pages" ? [] : undefined
 
 	// Evicted pages laid out again a few at a time, each copied below and let go.
 	for (const page of layout.shownPages()) {
 		checkAbort(signal)
+		markupPages?.push(page)
 
 		const roles: DocxPdfRole[] = []
 		const keys: string[] = []
@@ -637,6 +667,24 @@ export async function docxPdfSnapshot(live: DocxPdfLive, options: DocxPdfSnapsho
 
 	objectIds.delete(-1)
 
+	const markup =
+		markupReader === undefined ? undefined : markupReader.kind === "pages" ? markupReader.read(markupPages ?? []) : markupReader.read()
+	const comments = markup?.comments ?? []
+
+	// Pages laid out again for the snapshot go now.
+	if (markupPages !== undefined) markupPages.length = 0
+
+	if (markup !== undefined && markup.bars.size > 0) {
+		for (let index = 0; index < pages.length; index++) {
+			const page = pages[index]
+			const bars = page === undefined ? undefined : markup.bars.get(page.index)
+
+			if (page !== undefined && bars !== undefined && bars.length > 0) pages[index] = { ...page, changeBars: bars }
+		}
+	}
+
+	checkAbort(signal)
+
 	const objects = new Map<number, DocxPdfObject>()
 	const ids = [...objectIds]
 	// Sliced, the objects are asked for a few at a time: building them may never give the host a turn on its own.
@@ -695,8 +743,11 @@ export async function docxPdfSnapshot(live: DocxPdfLive, options: DocxPdfSnapsho
 		.find(value => value !== undefined)
 	const core = await coreProperties(model.package.opc)
 
+	const pageColor = layout.pageColor()
+
 	return {
 		pages,
+		...(pageColor === "" ? {} : { pageColor }),
 		styles,
 		faces,
 		decorations: layout.decorations.slice(),
@@ -709,7 +760,10 @@ export async function docxPdfSnapshot(live: DocxPdfLive, options: DocxPdfSnapsho
 		outline,
 		lang,
 		title: core.title ?? options.title,
-		properties: { author: core.author, subject: core.subject, keywords: core.keywords }
+		properties: { author: core.author, subject: core.subject, keywords: core.keywords },
+		...(textEffects.paints.length === 0 ? {} : { paints: textEffects.paints, strokes: textEffects.strokes }),
+		...(comments.length === 0 ? {} : { comments }),
+		...(markupReader === undefined || markup === undefined || markup.bars.size === 0 ? {} : { changeBarColor: markupReader.barColor })
 	}
 }
 
@@ -745,7 +799,8 @@ export function snapshotTransfer(doc: DocxPdfDocument): ArrayBuffer[] {
 			page.clipInts,
 			page.turnFloats,
 			page.turnInts,
-			page.objectTurns
+			page.objectTurns,
+			page.changeBars
 		])
 			if (array !== undefined) add(array)
 	}

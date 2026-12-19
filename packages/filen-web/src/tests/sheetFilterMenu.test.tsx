@@ -32,7 +32,8 @@ const VALUES: SheetFilterValues = {
 	criteria: { kind: "values", values: ["apple", "fig"], blank: true, dates: [] },
 	unknown: false,
 	kind: "text",
-	sorted: null
+	sorted: null,
+	looks: { fills: [null, 0xffff00], fonts: [null], icons: [], undecided: false }
 }
 
 const HANDLE = {
@@ -97,6 +98,54 @@ describe("the filter menu", () => {
 			col: 1,
 			criteria: { kind: "values", values: ["apple"], blank: true, dates: [] }
 		})
+	})
+
+	it("filters by a colour the column's cells show", async () => {
+		const { run } = show()
+
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		fireEvent.click(screen.getByRole("button", { name: preview.previewSheetFilterByColor }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "#FFFF00" }))
+		expect(run).toHaveBeenLastCalledWith({
+			type: "filter.column",
+			sheet: 2,
+			row: 0,
+			col: 1,
+			criteria: { kind: "color", cell: true, color: 0xffff00 }
+		})
+	})
+
+	it("sorts by a colour the column's cells show, it on top", async () => {
+		const { run } = show()
+
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		fireEvent.click(screen.getByRole("button", { name: preview.previewSheetSortByColor }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: preview.previewSheetLooksNoFill }))
+		expect(run).toHaveBeenLastCalledWith({
+			type: "sort.apply",
+			sheet: 2,
+			range: RANGE.range,
+			orientation: "rows",
+			header: true,
+			caseSensitive: false,
+			keys: [{ index: 1, descending: false, by: { kind: "cellColor", color: null } }]
+		})
+	})
+
+	it("offers no colours where the cells show one alike and no icon", async () => {
+		show(1, { ...VALUES, looks: { fills: [null], fonts: [null], icons: [], undecided: false } })
+
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		expect(screen.getByRole("button", { name: preview.previewSheetFilterByColor })).toHaveProperty("disabled", true)
 	})
 
 	it("checks every shown value at once, and leaves out what a search hides", async () => {

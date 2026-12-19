@@ -16,8 +16,10 @@ import {
 	type AxisState
 } from "./axes"
 import { chartDate1904, type ErrorBarData } from "./data"
+import { dateAxisLayout, dateSlots } from "./dateAxis"
 import { drawChartex } from "./chartex"
 import { decodeXstring } from "../../xlsx/model/strings"
+import { chartStyleOf } from "../../xlsx/charts/model"
 import { formatNumber } from "./format"
 import { CHART_TEXT_EN, ChartBuilder, PX_PER_PT, estimateHeight, estimateWidth, labelBody, type ChartText, type Rect } from "./builder"
 import { emitLabels, type PendingLabel } from "./labels"
@@ -31,6 +33,7 @@ import {
 	drawRadar,
 	drawScatter,
 	drawSurface,
+	dateCategories,
 	errorSpans,
 	plotCategories,
 	surfaceTruncated,
@@ -104,26 +107,6 @@ function manualLayout(reader: DrawingReader, owner: number): Manual | undefined 
 		edge: reader.attr(reader.child(manual, D.C, "xMode"), "val") === "edge",
 		inner: reader.attr(reader.child(manual, D.C, "layoutTarget"), "val") === "inner"
 	}
-}
-
-function chartStyle(reader: DrawingReader, root: number): number {
-	const document = reader.document
-	const end = document.end(root)
-
-	// c:style may sit inside mc:AlternateContent next to c14:style (whose values are 100 higher).
-	for (let node = root + 1; node < document.count && document.start(node) < end; node++) {
-		if (reader.local(node) !== "style") continue
-
-		const group = reader.group(node)
-
-		if (group !== D.C && group !== D.C14) continue
-
-		const value = reader.number(node, "val", 2)
-
-		return value > 100 ? value - 100 : value
-	}
-
-	return 2
 }
 
 interface LegendEntry {
@@ -323,7 +306,7 @@ export function convertChart(
 	const builder = new ChartBuilder(
 		paintContext,
 		reader,
-		chartStyle(reader, root),
+		chartStyleOf(reader, root),
 		date1904,
 		probe.textProps(reader.child(root, D.C, "txPr"), base),
 		matrix,
@@ -567,6 +550,53 @@ export function convertChart(
 		else value.format = value.axis.format
 	}
 
+	// Date axes over numeric categories: points spaced by date in the axis's base unit. A date axis also used by a plot
+	// it cannot place by date (text categories, radar) stays a category axis, as Office shows text on one.
+	const datePlots = new Map<AxisState, Plot[]>()
+	const textDateAxes = new Set<AxisState>()
+
+	for (const [plot, axes] of plotAxes) {
+		const category = axes.category
+
+		if (category?.axis.kind !== "date" || surfaceRows.has(plot)) continue
+		if ((plot.kind === "bar" || plot.kind === "line" || plot.kind === "area") && dateCategories(plot) !== undefined) {
+			const list = datePlots.get(category) ?? []
+
+			list.push(plot)
+			datePlots.set(category, list)
+		} else textDateAxes.add(category)
+	}
+
+	const slots = new Map<Plot, Float64Array>()
+
+	for (const [category, list] of datePlots) {
+		if (textDateAxes.has(category)) continue
+
+		const dates: number[] = []
+
+		for (const plot of list) for (const date of dateCategories(plot)?.numbers ?? []) dates.push(date)
+
+		const layout = dateAxisLayout(
+			category.axis,
+			dates,
+			date1904,
+			category.axis.format ?? dateCategories(list[0])?.formatCode ?? "General",
+			category.horizontal ? W * 0.7 : H * 0.6,
+			category.text.size,
+			category.horizontal
+		)
+
+		if (layout === undefined) continue
+
+		category.dates = layout.scale
+		category.dateTicks = layout.ticks
+		category.count = layout.count
+		category.categories = layout.labels
+
+		for (const plot of list)
+			slots.set(plot, dateSlots(layout.scale, dateCategories(plot)?.numbers ?? new Float64Array(0), layout.count))
+	}
+
 	for (const axisStateValue of states.values()) {
 		if (axisStateValue.axis.kind === "val" && axisStateValue.axis.format !== undefined)
 			axisStateValue.format = axisStateValue.axis.format
@@ -607,6 +637,7 @@ export function convertChart(
 		const ticks = scaleTicks(scale)
 		const list: SurfaceBand[] = []
 		const count = Math.max(0, ticks.length - 1)
+		const unit = value?.axis.displayUnit ?? 1
 
 		for (let k = 0; k < count; k++) {
 			const low = ticks[k] ?? 0
@@ -618,7 +649,8 @@ export function convertChart(
 			list.push({
 				low,
 				high,
-				label: `${formatNumber(low, format, date1904)}-${formatNumber(high, format, date1904)}`,
+				// Band names read in the value axis's display unit, as its tick labels do.
+				label: `${formatNumber(low / unit, format, date1904)}-${formatNumber(high / unit, format, date1904)}`,
 				fill: plot.wireframe ? -1 : builder.fill(spPr, color),
 				stroke: plot.wireframe ? builder.line(spPr, { color, width: 1.5 * PX_PER_PT, round: true }) : builder.line(spPr, undefined)
 			})
@@ -860,7 +892,8 @@ export function convertChart(
 			valueAxis: axes.value,
 			labels: pending,
 			blanks,
-			categories: categories.get(plot) ?? []
+			categories: categories.get(plot) ?? [],
+			slots: slots.get(plot)
 		}
 
 		switch (plot.kind) {

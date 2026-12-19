@@ -595,6 +595,12 @@ function* planSteps(
 		if (fitted.length > 0) document.workbook.changes.sheetRows(sheet)
 	}
 
+	// Under precision as displayed a cell calculates with its number as its format shows it: the numbers and formulas
+	// whose format changed are given to the engine again, and what reads them recalculated.
+	const reformatted = reformattedCells(document, sheet, log)
+
+	if (reformatted.length > 0) document.recalculate(sheet, reformatted, log, changes)
+
 	// What each touched cell now holds (CellLog.seal), in steps.
 	log.after.length = 0
 
@@ -611,6 +617,9 @@ function* planSteps(
 		restoreStyles(store, log, which)
 		document.workbook.changes.sheetRows(sheet)
 		restoreAxisChange(document, axes, which, sink)
+
+		if (reformatted.length > 0) document.recalculate(sheet, reformatted, null, sink)
+
 		report(sink)
 	}
 
@@ -623,6 +632,28 @@ function* planSteps(
 		undo: sink => replay("before", sink),
 		redo: sink => replay("after", sink)
 	}
+}
+
+// The cells a format edit gave another number format that hold a number or a formula, where precision as displayed
+// makes the format what they calculate with (none otherwise).
+function reformattedCells(document: XlsxDocument, sheet: SheetId, log: CellLog): { row: number; col: number }[] {
+	if (!document.displayedPrecision || document.engine === null) return []
+
+	const styles = document.styles
+	const cells: { row: number; col: number }[] = []
+
+	for (let i = 0; i < log.size; i++) {
+		const before = log.before[i]
+		const row = log.rows[i] ?? 0
+		const col = log.cols[i] ?? 0
+		const state = document.state(sheet, row, col)
+
+		if (before === undefined || log.direct[i] !== true || !state.present) continue
+		if (state.formula < 0 && state.kind !== CellKind.NUMBER) continue
+		if (styles.numFmtCode(before.style) !== styles.numFmtCode(state.style)) cells.push({ row, col })
+	}
+
+	return cells
 }
 
 // What a patch asks that the styles part cannot hold: a number format code the Format Cells dialog refuses too

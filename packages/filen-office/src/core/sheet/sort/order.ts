@@ -1,3 +1,6 @@
+import type { SheetSortBy, SheetSortKey } from "../protocol"
+import { iconCount, iconSetIndex } from "../cf/layers"
+
 // Excel's sort order ("Sort data in a workbook in the browser", support.microsoft.com, "Default sort orders"): in an
 // ascending sort numbers (dates are numbers) come first, from the smallest negative to the largest positive, then
 // text, then logical values (FALSE before TRUE), then errors (all equal); blank cells are last whatever the
@@ -473,4 +476,84 @@ export function sortOrder(
 	})
 
 	return order
+}
+
+// --- Keys beyond the values ---
+
+// One comparison sortOrder makes for a sort key (SheetSortKey): its cells' values, whether each matches the key's
+// colour or icon (0) or not (1), or a custom list's rank. A custom list key compares its rank, then the values (for
+// those not in it).
+export interface SortPass {
+	readonly key: number
+	readonly read: "value" | "match" | "list"
+	readonly descending: boolean
+}
+
+export function sortPasses(keys: readonly SheetSortKey[]): SortPass[] {
+	const passes: SortPass[] = []
+
+	keys.forEach((key, index) => {
+		const by = key.by
+
+		if (by === undefined) passes.push({ key: index, read: "value", descending: key.descending })
+		else if (by.kind === "list") {
+			passes.push({ key: index, read: "list", descending: false })
+			passes.push({ key: index, read: "value", descending: key.descending })
+		} else passes.push({ key: index, read: "match", descending: key.descending })
+	})
+
+	return passes
+}
+
+// Whether a key's `by` cannot be sorted on: a list of no items (or too many, or an item holding a comma, which a sort
+// condition's comma-separated customList (§18.3.1.91) cannot hold), a colour that is no rgb, an icon of no set known.
+export function sortByProblem(by: SheetSortBy | undefined): boolean {
+	if (by === undefined) return false
+
+	switch (by.kind) {
+		case "cellColor":
+		case "fontColor":
+			return by.color !== null && (!Number.isInteger(by.color) || by.color < 0 || by.color > 0xffffff)
+		case "icon":
+			return (
+				by.iconId !== -1 &&
+				(!Number.isInteger(by.iconId) || by.iconId < 0 || by.iconId >= iconCount(by.iconSet) || iconSetIndex(by.iconSet) < 0)
+			)
+		case "list":
+			return by.items.length === 0 || by.items.length > MAX_SORT_LIST_ITEMS || by.items.some(item => item.includes(","))
+	}
+}
+
+// The most items a custom list key takes.
+export const MAX_SORT_LIST_ITEMS = 10_000
+
+// A custom list's ranks: each item's place, any case (the first of equal ones).
+export class SortListRanks {
+	private readonly ranks = new Map<string, number>()
+	readonly size: number
+
+	constructor(items: readonly string[], descending: boolean) {
+		this.size = items.length
+
+		items.forEach((item, index) => {
+			const key = item.trim().toLowerCase()
+
+			if (!this.ranks.has(key)) this.ranks.set(key, descending ? items.length - 1 - index : index)
+		})
+	}
+
+	// A cell's value as the list key's pass reads it, into `into`: its rank, past every rank when the list does not hold
+	// it, blank last. `text` is a text cell's text (null for another kind).
+	fill(into: SortValueScratch, type: SortType, text: string | null): SortValue {
+		if (type === SortType.BLANK) return fillSortValue(into, SortType.BLANK, 0, "")
+
+		const rank = text === null ? undefined : this.ranks.get(text.trim().toLowerCase())
+
+		return fillSortValue(into, SortType.NUMBER, rank ?? this.size, "")
+	}
+}
+
+// A match pass's value: 0 for a cell that matches, 1 for one that does not.
+export function fillMatchValue(into: SortValueScratch, matches: boolean): SortValue {
+	return fillSortValue(into, SortType.NUMBER, matches ? 0 : 1, "")
 }

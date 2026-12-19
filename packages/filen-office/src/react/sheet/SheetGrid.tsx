@@ -28,6 +28,7 @@ import {
 } from "../../core/sheet/protocol"
 import type { FillDirection } from "../../core/sheet/fill/fill"
 import type {} from "../../core/xlsx/edit/outline"
+import type {} from "../../core/xlsx/edit/calculation"
 import type { FontAssets } from "../../core/fonts/index"
 import { autofitSizes } from "./autofit"
 import {
@@ -2089,6 +2090,13 @@ export function SheetGrid({
 				grid.setShowFormulas(!grid.getSnapshot().showFormulas)
 
 				return true
+			case "calculateNow":
+			case "calculateSheet":
+				if (!formats) return false
+
+				edit(() => grid.command({ type: "calc.now", ...(shortcut === "calculateSheet" && { sheet }) }))
+
+				return true
 			case "insertCells":
 			case "deleteCells":
 				insertOrDelete(shortcut === "insertCells" ? "axis.insert" : "axis.delete")
@@ -2467,7 +2475,7 @@ export function SheetGrid({
 		// Focus went to a control that edits the same entry (a formula bar marks itself so).
 		if (related instanceof Element && related.closest("[data-sheet-editor]") !== null) return
 		// The window or tab losing focus leaves the entry open: focus comes back to it.
-		if (!document.hasFocus()) return
+		if (!document.hasFocus() || grid.holdsEntry()) return
 		if (grid.getSnapshot().editing !== null) void grid.commitEditing(null)
 	}
 

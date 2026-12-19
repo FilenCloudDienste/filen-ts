@@ -1,3 +1,4 @@
+import { isOuterEffect } from "../../../core/drawingml/canvasEffects"
 import type { ShapeEffect } from "../../../core/drawingml/fill"
 import { clamp, MAX_COORD } from "../../../core/drawingml/paintShared"
 
@@ -135,13 +136,15 @@ export function paintDrawingEffects(
 }
 
 // Draws `effects` on `content`, an element already in its parent, its frame `box` in its user space; filters, masks
-// and gradients go into `defs`. `idPrefix` keeps the ids unique in the page. No-op for no drawable effect.
+// and gradients go into `defs`. `idPrefix` keeps the ids unique in the page. No-op for no drawable effect. With
+// `outerOnly`, only the outer effects (shadows, glows, reflection) show: `content` itself, never.
 export function paintElementEffects(
 	content: SVGElement,
 	effects: readonly ShapeEffect[] | undefined,
 	box: EffectBox,
 	idPrefix: string,
-	defs: Element
+	defs: Element,
+	outerOnly = false
 ): void {
 	const x = clamp(box.x, -MAX_COORD, MAX_COORD, 0)
 	const y = clamp(box.y, -MAX_COORD, MAX_COORD, 0)
@@ -150,19 +153,37 @@ export function paintElementEffects(
 
 	if (width <= 0 && height <= 0) return
 
+	if (outerOnly) {
+		// The content goes into a holder that shows only what the filter casts from it (nothing without one); the
+		// reflection mirrors the content itself.
+		const holder = content.ownerDocument.createElementNS(SVG_NS, "g")
+
+		content.parentNode?.replaceChild(holder, content)
+		holder.appendChild(content)
+
+		const drawn = drawEffects(content, effects, { x, y, width, height }, idPrefix, defs, holder)
+
+		if (!holder.hasAttribute("filter")) holder.setAttribute("opacity", "0")
+		if (drawn?.mirror !== undefined) holder.parentNode?.insertBefore(drawn.mirror, holder.nextSibling)
+
+		return
+	}
+
 	const drawn = drawEffects(content, effects, { x, y, width, height }, idPrefix, defs)
 
 	if (drawn?.mirror !== undefined) content.parentNode?.insertBefore(drawn.mirror, content.nextSibling)
 }
 
 // The filter and reflection of `effects` on `content` (given the id `${idPrefix}fx-content`); `mirror` is the
-// reflection's group, for the caller to place right after the content. Undefined when nothing is drawable.
+// reflection's group, for the caller to place right after the content. Undefined when nothing is drawable. With
+// `castOn`, only the shadows and glows are filtered, onto it (the content's holder), without the content.
 function drawEffects(
 	content: SVGElement,
 	effects: readonly ShapeEffect[] | undefined,
 	box: EffectBox,
 	idPrefix: string,
-	defs: Element
+	defs: Element,
+	castOn?: SVGElement
 ): { readonly mirror: SVGElement | undefined } | undefined {
 	if (!Array.isArray(effects) || effects.length === 0) return undefined
 
@@ -183,7 +204,7 @@ function drawEffects(
 	for (const [k, effect] of effects.entries()) {
 		if (k >= MAX_EFFECTS) break
 
-		if (typeof effect !== "object" || effect === null) continue
+		if (typeof effect !== "object" || effect === null || (castOn !== undefined && !isOuterEffect(effect))) continue
 
 		switch (effect.kind) {
 			case "innerShadow": {
@@ -274,7 +295,7 @@ function drawEffects(
 
 			for (const result of [...shadows, ...glows]) svgChild(merge, "feMergeNode", { in: result })
 
-			svgChild(merge, "feMergeNode", { in: current })
+			if (castOn === undefined) svgChild(merge, "feMergeNode", { in: current })
 		}
 
 		// A user-space region: a bounding-box region is empty for straight lines and would hide them.
@@ -286,7 +307,7 @@ function drawEffects(
 		filter.setAttribute("width", round(box.width + margin * 2))
 		filter.setAttribute("height", round(box.height + margin * 2))
 		defs.appendChild(filter)
-		content.setAttribute("filter", `url(#${idPrefix}fx)`)
+		;(castOn ?? content).setAttribute("filter", `url(#${idPrefix}fx)`)
 	}
 
 	return { mirror: reflection === undefined ? undefined : reflect(content, reflection, box, idPrefix, defs) }

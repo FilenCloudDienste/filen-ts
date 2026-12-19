@@ -37,6 +37,11 @@ export function unsignedSuffix(t: TFunction<"preview">): CopySuffix {
 	return numbered(t, t("previewPdfPagesUnsignedSuffix"))
 }
 
+// "reduced": a smaller copy (Reduce file size).
+export function reducedSuffix(t: TFunction<"preview">): CopySuffix {
+	return numbered(t, t("previewPdfReduceSuffix"))
+}
+
 // One name per suffix, in order, each free in `taken` (names in the directory, as nameCollisionKey keys them) and different from the
 // names before it in the batch.
 export function batchCopyNames(original: string, suffixes: readonly CopySuffix[], taken: ReadonlySet<string>): string[] {

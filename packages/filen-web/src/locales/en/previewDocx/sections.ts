@@ -79,7 +79,7 @@ export const previewDocxSections = {
 	/** Docx editor — ⋯ menu item opening the Page setup dialog */
 	previewDocxPageSetupAction: "Page setup…",
 	/** Docx editor — Page setup dialog description */
-	previewDocxPageSetupBody: "Paper, margins, columns and numbering of the pages.",
+	previewDocxPageSetupBody: "Paper, margins, columns, borders and numbering of the pages.",
 	/** Docx editor — Page setup field: paper size */
 	previewDocxPaperSize: "Paper size",
 	/** Docx editor — paper size */
@@ -138,6 +138,90 @@ export const previewDocxSections = {
 	previewDocxMarginRight: "Right ({{unit}})",
 	/** Docx editor — Page setup field: text columns */
 	previewDocxColumns: "Columns",
+	/** Docx editor — columns preset: two columns, the narrow one on the left (Word's "Left") */
+	previewDocxColumnsLeft: "Left",
+	/** Docx editor — columns preset: two columns, the narrow one on the right (Word's "Right") */
+	previewDocxColumnsRight: "Right",
+	/** Docx editor — Page setup field: where the text sits between the top and bottom margins */
+	previewDocxPageAlign: "Vertical alignment",
+	/** Docx editor — vertical alignment option */
+	previewDocxPageAlignTop: "Top",
+	/** Docx editor — vertical alignment option */
+	previewDocxPageAlignCenter: "Center",
+	/** Docx editor — vertical alignment option: the paragraphs spread over the page */
+	previewDocxPageAlignJustified: "Justified",
+	/** Docx editor — vertical alignment option */
+	previewDocxPageAlignBottom: "Bottom",
+	/** Docx editor — Page setup field: borders around the page */
+	previewDocxPageBorders: "Page borders",
+	/** Docx editor — page borders option */
+	previewDocxPageBordersNone: "None",
+	/** Docx editor — page borders option: a border all round the page */
+	previewDocxPageBordersBox: "Box",
+	/** Docx editor — Layout tab group holding the page colour (Word's Page Background) */
+	previewDocxRibbonPageBackground: "Page background",
+	/** Docx editor — Layout tab colour picker: the colour of every page */
+	previewDocxPageColor: "Page color",
+	/** Docx editor — page colour option: no colour */
+	previewDocxPageColorNone: "No color",
+	/** Docx editor — Layout tab button opening the Watermark dialog, and the dialog's title (Word's Design > Watermark) */
+	previewDocxWatermark: "Watermark",
+	/** Docx editor — Watermark dialog description */
+	previewDocxWatermarkBody: "Text or a picture behind the text of every page.",
+	/** Docx editor — Watermark dialog field: what the watermark is */
+	previewDocxWatermarkKind: "Watermark",
+	/** Docx editor — Watermark dialog option: no watermark (removes the one the document has) */
+	previewDocxWatermarkNone: "No watermark",
+	/** Docx editor — Watermark dialog option: a text watermark */
+	previewDocxWatermarkText: "Text",
+	/** Docx editor — Watermark dialog option: a picture watermark */
+	previewDocxWatermarkPicture: "Picture",
+	/** Docx editor — Watermark dialog field: the text shown */
+	previewDocxWatermarkTextLabel: "Text",
+	/** Docx editor — Watermark dialog error: the text is empty, spans lines or is too long */
+	previewDocxWatermarkTextInvalid: "Enter one line of text, up to 255 characters.",
+	/** Docx editor — Watermark dialog field: the text's font */
+	previewDocxWatermarkFont: "Font",
+	/** Docx editor — Watermark dialog error: a font name it cannot use */
+	previewDocxWatermarkFontInvalid: "Enter a font name of up to 31 characters, without quotes or semicolons.",
+	/** Docx editor — Watermark dialog field: the text's colour */
+	previewDocxWatermarkColor: "Color",
+	/** Docx editor — Watermark colour option: light grey, Word's default */
+	previewDocxWatermarkSilver: "Silver",
+	/** Docx editor — Watermark dialog switch: the text is half transparent */
+	previewDocxWatermarkSemitransparent: "Semitransparent",
+	/** Docx editor — Watermark dialog field: how the text is laid on the page */
+	previewDocxWatermarkLayout: "Layout",
+	/** Docx editor — Watermark layout option: the text rises 45 degrees */
+	previewDocxWatermarkDiagonal: "Diagonal",
+	/** Docx editor — Watermark layout option: level text */
+	previewDocxWatermarkHorizontal: "Horizontal",
+	/** Docx editor — Watermark dialog button choosing the picture */
+	previewDocxWatermarkChoosePicture: "Select picture…",
+	/** Docx editor — Watermark dialog: the document's own picture watermark is kept unless another picture is chosen */
+	previewDocxWatermarkCurrentPicture: "The document's picture",
+	/** Docx editor — Watermark dialog field: the picture's size */
+	previewDocxWatermarkScale: "Scale",
+	/** Docx editor — Watermark scale option: fitted to the page's margins */
+	previewDocxWatermarkScaleAuto: "Auto",
+	/** Docx editor — Watermark scale option; {{percent}} is the scale */
+	previewDocxWatermarkScalePercent: "{{percent}}%",
+	/** Docx editor — Watermark dialog switch: the picture is shown faded */
+	previewDocxWatermarkWashout: "Washout",
+	/** Docx editor — Watermark text suggestion (written into the document) */
+	previewDocxWatermarkConfidential: "CONFIDENTIAL",
+	/** Docx editor — Watermark text suggestion (written into the document) */
+	previewDocxWatermarkDoNotCopy: "DO NOT COPY",
+	/** Docx editor — Watermark text suggestion (written into the document) */
+	previewDocxWatermarkDraft: "DRAFT",
+	/** Docx editor — Watermark text suggestion (written into the document) */
+	previewDocxWatermarkSample: "SAMPLE",
+	/** Docx editor — Watermark text suggestion (written into the document) */
+	previewDocxWatermarkUrgent: "URGENT",
+	/** Docx editor — Watermark text suggestion (written into the document) */
+	previewDocxWatermarkAsap: "ASAP",
+	/** Docx editor — Watermark dialog error: the document could not take the watermark */
+	previewDocxWatermarkRefused: "The watermark could not be set.",
 	/** Docx editor — Page setup field: the first page number of the section */
 	previewDocxPageNumberStart: "Start page numbers at",
 	/** Docx editor — Page setup option: page numbers continue from the previous section */

@@ -15,3 +15,4 @@ export {
 	type ThemeVariant
 } from "./themes/model"
 export { FILEN_THEMES, filenTheme } from "./themes/catalog"
+export { retypePackage, type PackageRole, type RetypedPackage } from "./retype"

@@ -1,7 +1,14 @@
-import { useId, useState } from "react"
+import { useEffect, useId, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { ArrowDownIcon, ArrowUpIcon, CopyIcon, PlusIcon, Trash2Icon } from "lucide-react"
-import { columnName, type SheetCommand } from "@filen/office/core/sheet"
+import {
+	DEFAULT_FILL_LISTS,
+	columnName,
+	sortByProblem,
+	type SheetCellLooks,
+	type SheetCommand,
+	type SheetSortBy
+} from "@filen/office/core/sheet"
 import { entryText, type SheetGridModel } from "@filen/office/react/sheet"
 import { FormDialog } from "@/components/dialogs/formDialog"
 import { Button } from "@/components/ui/button"
@@ -10,16 +17,48 @@ import { Label } from "@/components/ui/label"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { setSortFilterOpen, type SortFilterOpen } from "@/features/spreadsheet/data/sortFilterState"
+import { listLabel, lookValue, looksOfKind, type LookPick } from "@/features/spreadsheet/data/cellLooks.logic"
+import { LookLabel } from "@/features/spreadsheet/data/cellLooks"
+import { useCustomLists } from "@/features/spreadsheet/fill/customLists"
 
-// Excel's Sort dialog: levels (sort by a column, then by the next where it ties, up to 64), each ascending or
-// descending, added, copied, removed and moved; whether the first row is a header; case-sensitive order; and the
-// orientation (rows top to bottom by columns, or columns left to right by rows).
+// Excel's Sort dialog: levels (sort by a column, then by the next where it ties, up to 64), each on the cells' values
+// (ascending, descending, or a custom list's order either way), a cell colour, a font colour or a conditional
+// formatting icon (on top or on bottom), added, copied, removed and moved; whether the first row is a header;
+// case-sensitive order; and the orientation (rows top to bottom by columns, or columns left to right by rows).
 
 const MAX_LEVELS = 64
 
 interface Level {
 	readonly key: number
 	readonly descending: boolean
+	readonly by?: SheetSortBy
+}
+
+type SortOn = "values" | LookPick["kind"]
+
+const SORT_ON = [
+	{ value: "values", key: "previewSheetSortOnValues" },
+	{ value: "cellColor", key: "previewSheetSortOnCellColor" },
+	{ value: "fontColor", key: "previewSheetSortOnFontColor" },
+	{ value: "icon", key: "previewSheetSortOnIcon" }
+] as const
+
+function sortOn(level: Level): SortOn {
+	return level.by === undefined || level.by.kind === "list" ? "values" : level.by.kind
+}
+
+// A level on `on`, its key and direction kept: a colour or icon level takes the first look its cells show. With no
+// icon shown, "no icon" of the default set a sort condition names.
+function levelOn(level: Level, on: SortOn, looks: SheetCellLooks | null): Level {
+	if (on === "values") return { key: level.key, descending: level.descending }
+
+	const first = looksOfKind(looks, on)[0]
+
+	return {
+		key: level.key,
+		descending: level.descending,
+		by: first ?? (on === "icon" ? { kind: "icon", iconSet: "3Arrows", iconId: -1 } : { kind: on, color: null })
+	}
 }
 
 type SortOpen = Extract<SortFilterOpen, { type: "sort" }>
@@ -33,6 +72,15 @@ export function SortDialog({ model, open, run }: { model: SheetGridModel; open: 
 	const [columns, setColumns] = useState(true)
 	const [levels, setLevels] = useState<readonly Level[]>([{ key: open.key, descending: false }])
 	const [chosen, setChosen] = useState(0)
+	// The colours and icons each key's cells show, read once a level orders on them (again when the header or the
+	// orientation changes what the keys' cells are).
+	const [looks, setLooks] = useState<{ readonly of: string; readonly byKey: ReadonlyMap<number, SheetCellLooks> }>({
+		of: "",
+		byKey: new Map()
+	})
+	const customLists = useCustomLists(state => state.lists)
+	// The lists a sort can take (one whose items a saved sort state cannot hold is left out).
+	const lists = [...DEFAULT_FILL_LISTS.lists, ...customLists].filter(items => !sortByProblem({ kind: "list", items }))
 	// The header row's texts at open (what a column is called while the first row is a header).
 	const [names] = useState(() => {
 		const { sheet } = model.getSnapshot()
@@ -57,6 +105,77 @@ export function SortDialog({ model, open, run }: { model: SheetGridModel; open: 
 	]
 
 	for (let index = first; index <= Math.min(last, first + 1023); index++) keys.push(index)
+
+	const looksOf = `${String(columns)}|${String(columns && header)}`
+	const heldLooks = looks.of === looksOf ? looks.byKey : null
+	const wanted = [...new Set(levels.filter(level => sortOn(level) !== "values").map(level => level.key))]
+		.filter(key => heldLooks?.has(key) !== true)
+		.join(",")
+
+	useEffect(() => {
+		if (wanted === "") return undefined
+
+		let live = true
+		const { sheet } = model.getSnapshot()
+
+		void Promise.all(
+			wanted.split(",").map(async key => {
+				const found = await model.session.query("sort.looks", {
+					sheet,
+					range,
+					orientation: columns ? "rows" : "cols",
+					header: columns && header,
+					key: Number(key)
+				})
+
+				return [Number(key), found] as const
+			})
+		).then(
+			found => {
+				if (!live) return
+
+				setLooks(current => {
+					const byKey = new Map(current.of === looksOf ? current.byKey : [])
+
+					for (const [key, value] of found) byKey.set(key, value)
+
+					return { of: looksOf, byKey }
+				})
+			},
+			() => undefined
+		)
+
+		return () => {
+			live = false
+		}
+	}, [wanted, looksOf, model, range, columns, header])
+
+	// A values level's order: ascending, descending, or a custom list's order either way.
+	const orderOptions = [
+		...orders,
+		...lists.flatMap((items, index) => [
+			{ value: `list:${String(index)}:asc`, label: listLabel(items, false) },
+			{ value: `list:${String(index)}:desc`, label: listLabel(items, true) }
+		])
+	]
+
+	function orderValue(level: Level): string {
+		if (level.by?.kind !== "list") return level.descending ? "descending" : "ascending"
+
+		const items = level.by.items
+		const index = lists.findIndex(list => list === items)
+
+		return index < 0 ? (level.descending ? "descending" : "ascending") : `list:${String(index)}:${level.descending ? "desc" : "asc"}`
+	}
+
+	function withOrder(level: Level, value: string): Level {
+		const match = /^list:(\d+):(asc|desc)$/.exec(value)
+		const items = match === null ? undefined : lists[Number(match[1])]
+
+		if (match === null || items === undefined) return { key: level.key, descending: value === "descending" }
+
+		return { key: level.key, descending: match[2] === "desc", by: { kind: "list", items } }
+	}
 
 	function label(index: number): string {
 		if (!columns) return t("previewSheetSortRowName", { number: index + 1 })
@@ -112,7 +231,11 @@ export function SortDialog({ model, open, run }: { model: SheetGridModel; open: 
 					orientation: columns ? "rows" : "cols",
 					header: columns && header,
 					caseSensitive,
-					keys: levels.map(level => ({ index: level.key, descending: level.descending }))
+					keys: levels.map(level => ({
+						index: level.key,
+						descending: level.descending,
+						...(level.by !== undefined && { by: level.by })
+					}))
 				})
 				close()
 			}}
@@ -193,7 +316,7 @@ export function SortDialog({ model, open, run }: { model: SheetGridModel; open: 
 							key={index}
 							role="listitem"
 							aria-current={index === chosen}
-							className="flex items-center gap-2 rounded-xl p-1 aria-current:bg-muted"
+							className="flex flex-wrap items-center gap-2 rounded-xl p-1 aria-current:bg-muted"
 							onFocus={() => {
 								setChosen(index)
 							}}
@@ -233,31 +356,74 @@ export function SortDialog({ model, open, run }: { model: SheetGridModel; open: 
 								</SelectContent>
 							</Select>
 							<Select
-								items={orders}
-								value={level.descending ? "descending" : "ascending"}
+								value={sortOn(level)}
 								onValueChange={(next: string | null) => {
-									setLevel(index, { ...level, descending: next === "descending" })
+									const on = SORT_ON.find(item => item.value === next)?.value ?? "values"
+
+									setLevel(index, levelOn(level, on, heldLooks?.get(level.key) ?? null))
 								}}
 							>
 								<SelectTrigger
-									aria-label={t("previewSheetSortOrder")}
-									className="w-36 shrink-0"
+									aria-label={t("previewSheetSortOn")}
+									className="w-40 shrink-0"
 								>
-									<SelectValue />
+									<SelectValue>
+										{t(SORT_ON.find(item => item.value === sortOn(level))?.key ?? "previewSheetSortOnValues")}
+									</SelectValue>
 								</SelectTrigger>
 								<SelectContent data-preview-surface>
 									<SelectGroup>
-										{orders.map(item => (
+										{SORT_ON.map(item => (
 											<SelectItem
 												key={item.value}
 												value={item.value}
 											>
-												{item.label}
+												{t(item.key)}
 											</SelectItem>
 										))}
 									</SelectGroup>
 								</SelectContent>
 							</Select>
+							{level.by === undefined || level.by.kind === "list" ? (
+								<Select
+									items={orderOptions}
+									value={orderValue(level)}
+									onValueChange={(next: string | null) => {
+										setLevel(index, withOrder(level, next ?? "ascending"))
+									}}
+								>
+									<SelectTrigger
+										aria-label={t("previewSheetSortOrder")}
+										className="w-44 shrink-0"
+									>
+										<SelectValue />
+									</SelectTrigger>
+									<SelectContent
+										data-preview-surface
+										className="max-h-72"
+									>
+										<SelectGroup>
+											{orderOptions.map(item => (
+												<SelectItem
+													key={item.value}
+													value={item.value}
+												>
+													{item.label}
+												</SelectItem>
+											))}
+										</SelectGroup>
+									</SelectContent>
+								</Select>
+							) : (
+								<LookOrder
+									level={level}
+									by={level.by}
+									looks={heldLooks?.get(level.key) ?? null}
+									onChange={next => {
+										setLevel(index, next)
+									}}
+								/>
+							)}
 						</div>
 					))}
 				</div>
@@ -317,5 +483,89 @@ export function SortDialog({ model, open, run }: { model: SheetGridModel; open: 
 				</div>
 			</div>
 		</FormDialog>
+	)
+}
+
+// A colour or icon level's look (of those its key's cells show) and whether it goes on top or on bottom.
+function LookOrder({
+	level,
+	by,
+	looks,
+	onChange
+}: {
+	level: Level
+	by: LookPick
+	looks: SheetCellLooks | null
+	onChange: (level: Level) => void
+}) {
+	const { t } = useTranslation("preview")
+	const offered = looksOfKind(looks, by.kind)
+	const options = offered.some(look => lookValue(look) === lookValue(by)) ? offered : [by, ...offered]
+	const places = [
+		{ value: "top", label: t("previewSheetSortOnTop") },
+		{ value: "bottom", label: t("previewSheetSortOnBottom") }
+	]
+
+	return (
+		<>
+			<Select
+				value={lookValue(by)}
+				onValueChange={(next: string | null) => {
+					const look = options.find(option => lookValue(option) === next)
+
+					if (look !== undefined) onChange({ ...level, by: look })
+				}}
+			>
+				<SelectTrigger
+					aria-label={t("previewSheetSortLook")}
+					className="w-36 shrink-0"
+				>
+					<SelectValue>
+						<LookLabel look={by} />
+					</SelectValue>
+				</SelectTrigger>
+				<SelectContent
+					data-preview-surface
+					className="max-h-72"
+				>
+					<SelectGroup>
+						{options.map(look => (
+							<SelectItem
+								key={lookValue(look)}
+								value={lookValue(look)}
+							>
+								<LookLabel look={look} />
+							</SelectItem>
+						))}
+					</SelectGroup>
+				</SelectContent>
+			</Select>
+			<Select
+				items={places}
+				value={level.descending ? "bottom" : "top"}
+				onValueChange={(next: string | null) => {
+					onChange({ ...level, descending: next === "bottom" })
+				}}
+			>
+				<SelectTrigger
+					aria-label={t("previewSheetSortPlace")}
+					className="w-28 shrink-0"
+				>
+					<SelectValue />
+				</SelectTrigger>
+				<SelectContent data-preview-surface>
+					<SelectGroup>
+						{places.map(item => (
+							<SelectItem
+								key={item.value}
+								value={item.value}
+							>
+								{item.label}
+							</SelectItem>
+						))}
+					</SelectGroup>
+				</SelectContent>
+			</Select>
+		</>
 	)
 }

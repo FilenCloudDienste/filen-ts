@@ -250,6 +250,18 @@ const APP_HELP_ROWS = [
 		descriptionKey: "settings:settingsOfficeAutoListsDescription"
 	},
 	{
+		id: "autoReplace",
+		section: "office",
+		titleKey: "settings:settingsOfficeAutoReplace",
+		descriptionKey: "settings:settingsOfficeAutoReplaceDescription"
+	},
+	{
+		id: "autoCapitalize",
+		section: "office",
+		titleKey: "settings:settingsOfficeAutoCapitalize",
+		descriptionKey: "settings:settingsOfficeAutoCapitalizeDescription"
+	},
+	{
 		id: "ribbonTabsOnly",
 		section: "office",
 		titleKey: "settings:settingsOfficeRibbonTabsOnly",

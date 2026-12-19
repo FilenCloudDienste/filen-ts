@@ -3,8 +3,8 @@ import type { Paragraph, ParaProps, Run, RunProps, SourceRef, TextBody } from ".
 import { editableParagraphs } from "./editable"
 
 // The editing schema of one DrawingML text body (a shape's p:txBody, a notes body): the document is the body's
-// paragraphs; text carries one `run` mark holding its a:rPr; a:br, a:fld and content kept as source (a14:m math,
-// unknown run content) are inline atoms. a:bodyPr and a:lstStyle are not in the document: they stay with the body the
+// paragraphs; text carries one `run` mark holding its a:rPr; a:br, a:fld, equations (a14:m) and content kept as
+// source (unknown run content) are inline atoms. a:bodyPr and a:lstStyle are not in the document: they stay with the body the
 // editor was seeded with.
 //
 // A paragraph node built from the body keeps `origin`, its index in that body. Converting back, a paragraph whose
@@ -47,6 +47,15 @@ export const presentationTextSchema = new Schema({
 			atom: true,
 			attrs: { type: { default: "" }, id: { default: "" }, text: { default: "" }, rPr: { default: EMPTY_RUN_PROPS } },
 			toDOM: node => ["span", { "data-fo-field": String(node.attrs["type"]) }, String(node.attrs["text"])],
+			leafText: node => String(node.attrs["text"])
+		},
+		// An equation (a14:m): its XML as the model holds it, its characters and its run properties.
+		math: {
+			group: "inline",
+			inline: true,
+			atom: true,
+			attrs: { omml: { default: "" }, text: { default: "" }, rPr: { default: EMPTY_RUN_PROPS } },
+			toDOM: node => ["span", { "data-fo-math": "" }, String(node.attrs["text"])],
 			leafText: node => String(node.attrs["text"])
 		},
 		opaque: {
@@ -103,6 +112,8 @@ function inlineOf(run: Run): Node | undefined {
 			return schema.nodes.br.create({ rPr: run.rPr })
 		case "fld":
 			return schema.nodes.field.create({ type: run.type, id: run.id, text: run.text, rPr: run.rPr })
+		case "math":
+			return schema.nodes.math.create({ omml: run.omml, text: run.text, rPr: run.rPr })
 		case "opaque":
 			return schema.nodes.opaque.create({ src: run.src, text: run.text })
 	}
@@ -149,6 +160,13 @@ function runsOf(node: Node): Run[] {
 				kind: "fld",
 				type: String(child.attrs["type"]),
 				id: String(child.attrs["id"]),
+				text: String(child.attrs["text"]),
+				rPr: child.attrs["rPr"] as RunProps
+			})
+		} else if (child.type.name === "math" && child.attrs["omml"] !== "") {
+			runs.push({
+				kind: "math",
+				omml: String(child.attrs["omml"]),
 				text: String(child.attrs["text"]),
 				rPr: child.attrs["rPr"] as RunProps
 			})

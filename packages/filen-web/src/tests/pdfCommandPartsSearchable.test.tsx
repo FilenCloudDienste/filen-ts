@@ -17,6 +17,9 @@ const STATE: PdfViewerState = {
 	zoom: 100,
 	zoomMode: "custom",
 	rotation: 0,
+	spread: "none",
+	presenting: false,
+	layers: [],
 	find: { open: false, query: "", caseSensitive: false, done: true, count: 0, capped: false, active: -1 }
 }
 

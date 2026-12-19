@@ -102,11 +102,41 @@ export interface RawPart {
 
 // A slide of another deck as a save writes a copy of it (pptx: core/pptx/write/splice.ts exportSlides): its parts, the
 // slide first, its relationships to its layout and notes master still naming its deck's; its layout's
-// ST_SlideLayoutType and name; its notes' body, for a deck without a notes master of its own.
+// ST_SlideLayoutType and name; its notes' body, for a deck without a notes master of its own. A slide an ODP deck
+// takes comes `portable` instead (no parts).
 export interface ImportedSlide {
 	readonly parts: readonly RawPart[]
+	readonly portable?: PortableSlide
 	readonly layout: { readonly type?: string; readonly name?: string }
 	readonly notes?: TextBody
+	// Its master and layout in the deck it came from (that deck's refs): with an ImportedDesign of that master, the slide
+	// keeps them (PowerPoint's "Keep Source Formatting").
+	readonly design?: { readonly master: SlideRef; readonly layout: SlideRef }
+}
+
+// A page of an ODP deck as another ODP deck takes it (a page's markup names its own document's styles): as the reader
+// resolved it, every shape typed with no source, each picture an image it carries (`images`, by ids its fills name
+// as "inserted", which the deck taking it gives ids of its own), with its background, transition, animations (on the
+// shapes' ids), visibility and whether the master's shapes show on it. Its jumps to a slide name slides of its deck:
+// `from` is its own ref there, so a jump to a page pasted with it lands on that page's copy.
+export interface PortableSlide {
+	readonly from?: SlideRef
+	readonly shapes: readonly ShapeNode[]
+	readonly images: readonly CarriedImage[]
+	readonly background?: Background
+	readonly transition?: Transition
+	readonly timing?: TimingTree
+	readonly hidden?: true
+	readonly showMasterShapes?: false
+}
+
+// A master of another deck as a save writes a copy of it, for slides that keep their source formatting: its parts, the
+// master first, then every part it reaches (its layouts, its theme, their pictures), model names of that deck; and
+// each of its layouts' parts by the ref that deck gave the layout.
+export interface ImportedDesign {
+	readonly master: SlideRef
+	readonly parts: readonly RawPart[]
+	readonly layouts: readonly { readonly ref: SlideRef; readonly part: string }[]
 }
 
 export type SlideOp =
@@ -134,8 +164,9 @@ export type SlideOp =
 			}[]
 	  }
 	// Slides of another deck pasted at `at`, each on this deck's layout that matches its own (PowerPoint's "Use
-	// Destination Theme"). As applied, the op carries the slides' refs and the layouts they took (a redo gives them the
-	// same).
+	// Destination Theme"), or with `designs` on its own master and layout, held as this deck's (PowerPoint's "Keep Source
+	// Formatting"). As applied, the op carries the slides' refs and the layouts they took, the designs under the part
+	// names they took here and, per design, the refs of its master and its layouts (a redo gives them the same).
 	| {
 			readonly family: "slide"
 			readonly kind: "import"
@@ -143,6 +174,8 @@ export type SlideOp =
 			readonly slides: readonly ImportedSlide[]
 			readonly refs?: readonly SlideRef[]
 			readonly layouts?: readonly SlideRef[]
+			readonly designs?: readonly ImportedDesign[]
+			readonly designRefs?: readonly (readonly SlideRef[])[]
 	  }
 	// Slides moved together to `to` of the deck without them; or (a move's undo) each of `slides` put at its index in
 	// `at` (ascending, distinct, in the deck), the others filling the rest in their order.
@@ -256,6 +289,13 @@ export interface PastedShape {
 	readonly shape?: ShapeNode
 }
 
+// What a duplicate takes of a copy of its shapes (ShapeOp duplicate), as a paste takes a clip.
+export interface DuplicateCarry {
+	readonly shapes: readonly PastedShape[]
+	readonly relationships?: readonly CarriedRelationship[]
+	readonly images?: readonly CarriedImage[]
+}
+
 export type ShapeOp =
 	// `parent`: a group's id on the slide; `index`: z-position among its siblings (end when absent). With `raw`, the
 	// shape is that source element (an undone delete).
@@ -356,6 +396,9 @@ export type ShapeOp =
 	| { readonly family: "shape"; readonly kind: "ungroup"; readonly slide: SlideRef; readonly group: number }
 	// Copies of shapes of one slide (Duplicate, Ctrl+D), each moved by (dx, dy) EMU and put on top of its siblings, in
 	// the order named. `ids`: the copies' ids, which the op as applied carries (a redo gives them the same).
+	// `carried`: the shapes as a copy of them reads (one per shape named, in that order), for shapes owning parts of
+	// their own (a chart, a diagram, an embedded object, a medium, ink, markup kept whole): each copy is given parts of
+	// its own as a paste of it would be. As applied, its markup and relationships as the slide took them.
 	| {
 			readonly family: "shape"
 			readonly kind: "duplicate"
@@ -364,6 +407,7 @@ export type ShapeOp =
 			readonly dx: number
 			readonly dy: number
 			readonly ids?: readonly number[]
+			readonly carried?: DuplicateCarry
 	  }
 	// Copied shapes put on top of the slide, in the order named, each moved by (dx, dy) EMU (Paste). `relationships`:
 	// what their markup names that the slide is given (pptx). As applied, the op carries the markup renamed to the
@@ -411,7 +455,9 @@ export type ShapeOp =
 	  }
 
 export type TextOp =
-	// The whole new body of one shape. `burst` groups the transactions of one typing run into one history step.
+	// The whole new body of one shape. `burst` groups the transactions of one typing run into one history step. On a
+	// layout's or master's placeholder the formatting a whole level shares moves to its list style (edit/levelStyle.ts),
+	// unless `asIs` (an undo puts the body back exactly as it was).
 	| {
 			readonly family: "text"
 			readonly kind: "setText"
@@ -419,6 +465,7 @@ export type TextOp =
 			readonly body: TextBody
 			readonly burst?: number
 			readonly raw?: Uint8Array
+			readonly asIs?: true
 	  }
 	// The worker's autofit result for a body: normAutofit fontScale and lnSpcReduction (1/100,000), spAutoFit height (EMU).
 	| {
@@ -712,16 +759,24 @@ export type TimingOp =
 			readonly behavior: Behavior
 	  }
 
-export type TransitionOp = {
-	readonly family: "transition"
-	readonly kind: "set"
-	readonly slides: readonly SlideRef[]
-	readonly transition: Transition | undefined
-	// Per slide of `slides`, its p:transition (with its mc:AlternateContent) as it was.
-	readonly raws?: readonly (Uint8Array | undefined)[]
-	// The sound a transition's sound part "inserted:<id>" names, as registerMedia registered it (embedded when saved).
-	readonly media?: InsertedMedia
-}
+export type TransitionOp =
+	| {
+			readonly family: "transition"
+			readonly kind: "set"
+			readonly slides: readonly SlideRef[]
+			readonly transition: Transition | undefined
+			// Per slide of `slides`, its p:transition (with its mc:AlternateContent) as it was.
+			readonly raws?: readonly (Uint8Array | undefined)[]
+			// The sound a transition's sound part "inserted:<id>" names, as registerMedia registered it (embedded when saved).
+			readonly media?: InsertedMedia
+	  }
+	// Each slide's advance-after time (Rehearse Timings), the rest of its transition kept; a slide without one gets an
+	// instant cut that advances on a click too.
+	| {
+			readonly family: "transition"
+			readonly kind: "setAdvance"
+			readonly timings: readonly { readonly slide: SlideRef; readonly afterMs: number }[]
+	  }
 
 export type MotionPathOp = {
 	readonly family: "motionPath"
@@ -750,6 +805,54 @@ export type ThemeChoice =
 	  }
 	| { readonly kind: "deck"; readonly part: string }
 
+// The twelve slots of a theme's colour scheme (a:clrScheme, ECMA-376 Part 1 §20.1.6.2), in schema order.
+export const THEME_SCHEME_SLOTS = [
+	"dk1",
+	"lt1",
+	"dk2",
+	"lt2",
+	"accent1",
+	"accent2",
+	"accent3",
+	"accent4",
+	"accent5",
+	"accent6",
+	"hlink",
+	"folHlink"
+] as const
+
+export type ThemeSchemeSlot = (typeof THEME_SCHEME_SLOTS)[number]
+
+// Our own theme's colours (the one a deck that brings no theme is written with): what a slot a theme lacks stands for.
+export const DEFAULT_THEME_COLORS: Readonly<Record<ThemeSchemeSlot, string>> = {
+	dk1: "000000",
+	lt1: "FFFFFF",
+	dk2: "1F2937",
+	lt2: "F3F4F6",
+	accent1: "2563EB",
+	accent2: "F97316",
+	accent3: "6B7280",
+	accent4: "EAB308",
+	accent5: "0EA5E9",
+	accent6: "16A34A",
+	hlink: "1D4ED8",
+	folHlink: "7C3AED"
+}
+
+// A theme's colour scheme: its name and each slot as six hex digits.
+export interface ThemeColorScheme {
+	readonly name: string
+	readonly colors: Readonly<Record<ThemeSchemeSlot, string>>
+}
+
+// A theme's font scheme (a:fontScheme, §20.1.4.1.18): its name and the Latin heading (major) and body (minor)
+// typefaces; the scheme's other scripts stay as the theme has them.
+export interface ThemeFontScheme {
+	readonly name: string
+	readonly major: string
+	readonly minor: string
+}
+
 export type DesignOp =
 	| {
 			readonly family: "design"
@@ -759,6 +862,15 @@ export type DesignOp =
 			readonly raw?: readonly RawPart[]
 	  }
 	| { readonly family: "design"; readonly kind: "setVariant"; readonly master: SlideRef; readonly variant: number }
+	// The colours or fonts of a master's theme part (every master on that part follows): a scheme of the user's, or
+	// "theme" for the part as the file (or the gallery theme) has it; an absent one stays as it is. Pptx only.
+	| {
+			readonly family: "design"
+			readonly kind: "setThemeScheme"
+			readonly master: SlideRef
+			readonly colors?: ThemeColorScheme | "theme"
+			readonly fonts?: ThemeFontScheme | "theme"
+	  }
 	// EMU; "maximize" or "ensureFit" scales content like PowerPoint's dialog.
 	| {
 			readonly family: "design"
@@ -901,9 +1013,12 @@ export type MediaTimingOp =
 	  }
 	| { readonly family: "mediaTiming"; readonly kind: "removeBookmark"; readonly target: ShapeRef; readonly name: string }
 
-// Presentation-level settings: Set Up Slide Show (p:showPr in presProps.xml; ODF presentation:settings), replaced
-// whole.
-export type PresentationOp = { readonly family: "presentation"; readonly kind: "setShow"; readonly show: ShowSettings }
+// Presentation-level settings, each replaced whole: Set Up Slide Show (p:showPr in presProps.xml; ODF
+// presentation:settings) and the custom shows (p:custShowLst; ODF presentation:show). A show range naming a custom show
+// no longer there plays every slide.
+export type PresentationOp =
+	| { readonly family: "presentation"; readonly kind: "setShow"; readonly show: ShowSettings }
+	| { readonly family: "presentation"; readonly kind: "setCustomShows"; readonly shows: readonly CustomShow[] }
 
 // Several ops as one step, applied in order and all or nothing: a refusal undoes the ones before it, in reverse,
 // and refuses the batch. Its inverse is its ops' inverses, the last op's first.

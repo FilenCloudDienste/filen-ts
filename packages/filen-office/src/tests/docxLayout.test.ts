@@ -518,6 +518,67 @@ describe("sections", () => {
 		expect(tops[6]).toBeCloseTo(96 + 24 + 48 + 72 + 36 + 48 + LINE, 1)
 	})
 
+	it("widens characters to the pitch of a character document grid (linesAndChars, snapToChars)", async () => {
+		const grid = (type: string, charSpace: number): string =>
+			`<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/><w:docGrid w:type="${type}" w:linePitch="360" w:charSpace="${String(charSpace)}"/></w:sectPr>`
+		const big = '<w:sz w:val="48"/>'
+		const paragraphs =
+			p("abcd") +
+			p("abcdefgh") +
+			p("一二") +
+			p("一二三四") +
+			p("一二", "", big) +
+			p("一二三四", "", big) +
+			p("abcd", "", '<w:snapToGrid w:val="0"/>') +
+			p("abcdefgh", "", '<w:snapToGrid w:val="0"/>') +
+			p("abcd", '<w:snapToGrid w:val="0"/>') +
+			p("abcdefgh", '<w:snapToGrid w:val="0"/>')
+		// Per pair of paragraphs: the width the second one's extra characters add.
+		const steps = (result: DocumentLayout): number[] => {
+			const widths = body(result, 0).map(line => line.width)
+
+			return [0, 2, 4, 6, 8].map(k => (widths[k + 1] ?? 0) - (widths[k] ?? 0))
+		}
+		const plain = steps(await layout({ body: paragraphs }))
+		// The default font is 10 pt; a pitch 2 pt wider (charSpace 2 * 4096) adds 2 pt (8/3 px) after each East
+		// Asian character and half that after any other.
+		const chars = steps(await layout({ body: paragraphs, section: grid("linesAndChars", 8192) }))
+		const extra = 8 / 3
+
+		expect(chars[0]).toBeCloseTo((plain[0] ?? 0) + 4 * (extra / 2), 3)
+		expect(chars[1]).toBeCloseTo((plain[1] ?? 0) + 2 * extra, 3)
+		expect(chars[2]).toBeCloseTo((plain[2] ?? 0) + 2 * extra, 3)
+		expect(chars[3]).toBeCloseTo(plain[3] ?? 0, 3)
+		expect(chars[4]).toBeCloseTo(plain[4] ?? 0, 3)
+
+		// Snapped, a character fills whole 12 pt (16 px) cells: 10 pt text one, 24 pt text (32 px) exactly two.
+		const snapped = await layout({ body: paragraphs, section: grid("snapToChars", 8192) })
+		const snap = steps(snapped)
+
+		expect(snap[0]).toBeCloseTo((plain[0] ?? 0) + 4 * (extra / 2), 3)
+		expect(snap[1]).toBeCloseTo((plain[1] ?? 0) + 2 * extra, 3)
+		expect(snap[2]).toBeCloseTo(plain[2] ?? 0, 3)
+		expect(snap[3]).toBeCloseTo(plain[3] ?? 0, 3)
+		// snapToChars keeps the line grid: 18 pt (24 px) rows.
+		const tops = body(snapped, 0).map(line => line.top)
+
+		expect((tops[1] ?? 0) - (tops[0] ?? 0)).toBeCloseTo(24, 1)
+
+		// Without w:charSpace a linesAndChars grid adds nothing.
+		expect(steps(await layout({ body: paragraphs, section: grid("linesAndChars", 0) }))).toEqual(plain)
+
+		// A pitch of zero or less leaves the grid out instead of collapsing the text.
+		const plainWidths = body(await layout({ body: paragraphs }), 0).map(line => line.width)
+
+		for (const type of ["linesAndChars", "snapToChars"]) {
+			for (const charSpace of [-40960, -81920, -2147483648]) {
+				const widths = body(await layout({ body: paragraphs, section: grid(type, charSpace) }), 0).map(line => line.width)
+
+				expect(widths).toEqual(plainWidths)
+			}
+		}
+	})
+
 	it("numbers pages in fields, restarts and formats page numbers", async () => {
 		const footer =
 			'<w:p><w:r><w:t xml:space="preserve">Page </w:t></w:r><w:fldSimple w:instr=" PAGE "><w:r><w:t>9</w:t></w:r></w:fldSimple><w:r><w:t xml:space="preserve"> of </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> NUMPAGES </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>9</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>'

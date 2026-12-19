@@ -1040,7 +1040,10 @@ function edit(deck: Deck, op: Extract<ChartOp, { kind: "edit" }>): ApplyResult<C
 	const object = edited(() => {
 		const reading = objectReading(base.object as Uint8Array)
 		const was = reading === undefined ? null : readChartInfo(reading)
-		const now = reading === undefined ? null : readChartInfo(parseXml(applyChartEdit(reading, op.edit, hostOf(undefined))))
+		const now =
+			reading === undefined || was === null
+				? null
+				: readChartInfo(parseXml(applyChartEdit(reading, objectEdit(op.edit, base.document, was), hostOf(undefined))))
 
 		if (was === null || now === null) throw new ChartRefused("a chart object that does not read")
 
@@ -1050,6 +1053,17 @@ function edit(deck: Deck, op: Extract<ChartOp, { kind: "edit" }>): ApplyResult<C
 	if (isRefused(object)) return object
 
 	return made(deck, found, op, newVersion(deck, base.lineage, { document, bytes, object }), base)
+}
+
+// The object's reading numbers its axes itself (c:axId 1 and 2), apart from the shown chart's: an axis edit names
+// the axis at the same place there.
+function objectEdit(edit: SheetChartEdit, shown: XmlDocument, object: ChartInfo): SheetChartEdit {
+	if (edit.kind !== "axis") return edit
+
+	const place = readChartInfo(shown)?.axes.findIndex(axis => axis.id === edit.axis) ?? -1
+	const axis = place < 0 ? undefined : object.axes[place]
+
+	return axis === undefined ? edit : { ...edit, axis: axis.id }
 }
 
 // An ODP chart object as DrawingML, read as core/ods/charts reads one.

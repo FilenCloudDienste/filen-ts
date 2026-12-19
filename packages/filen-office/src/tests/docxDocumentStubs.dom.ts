@@ -23,6 +23,7 @@ export function emptyDocxDocument(session: DocxSessionApi = emptyDocxSession()):
 		pages: [],
 		pageCount: 0,
 		tables: { styles: [], decorations: [], links: [] },
+		pageColor: "",
 		session,
 		media: new DocxMediaCache(session, undefined, { create: () => "blob:picture", revoke: () => undefined }),
 		error: undefined

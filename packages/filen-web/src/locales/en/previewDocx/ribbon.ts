@@ -25,6 +25,14 @@ export const previewDocxRibbon = {
 	previewDocxRibbonPageSetup: "Page setup",
 	/** Docx editor — ribbon group on the References tab: inserting and updating a table of contents */
 	previewDocxRibbonToc: "Table of contents",
+	/** Docx editor — ribbon group on the References tab: captions, a table of figures and cross-references */
+	previewDocxRibbonCaptions: "Captions",
+	/** Docx editor — ribbon group on the References tab: marking index entries and inserting an index */
+	previewDocxRibbonIndex: "Index",
+	/** Docx editor — ribbon group on the References tab: citing sources and inserting a bibliography */
+	previewDocxRibbonCitations: "Citations & bibliography",
+	/** Docx editor — ribbon group on the References tab: mail merge recipients, merge fields and previewing records */
+	previewDocxRibbonMailMerge: "Mail merge",
 	/** Docx editor — ribbon group on the References tab: updating every field */
 	previewDocxRibbonFields: "Fields",
 	/** Docx editor — ribbon group on the Review tab: track changes and the markup shown */
@@ -43,6 +51,8 @@ export const previewDocxRibbon = {
 	previewDocxRibbonMerge: "Merge",
 	/** Docx editor — ribbon group on the Table tab: header row, shading and table style */
 	previewDocxRibbonTableDesign: "Design",
+	/** Docx editor — contextual Table tab group: AutoFit and the table properties */
+	previewDocxRibbonTableCellSize: "Cell size",
 	/** Docx editor — Table tab dropdown: delete the selected rows, columns or the whole table */
 	previewDocxRibbonTableDelete: "Delete",
 	/** Docx editor — accessible name of Word's Mini toolbar, the small formatting toolbar shown above selected text */

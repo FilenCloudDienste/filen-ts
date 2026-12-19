@@ -1,4 +1,5 @@
 import type { DocxTransactionTransformer, FeatureHandlers } from "../registry"
+import { CITATION_HANDLERS } from "./citations"
 import { COMMENT_HANDLERS } from "./comments"
 import { DRAWING_HANDLERS } from "./drawings"
 import { FIELD_HANDLERS } from "./fields"
@@ -8,6 +9,7 @@ import { INSERT_HANDLERS } from "./insert"
 import { LIST_HANDLERS } from "./lists"
 import { MATH_HANDLERS } from "./math"
 import { NOTE_HANDLERS } from "./notes"
+import { REFERENCE_HANDLERS } from "./references"
 import { REVIEW_HANDLERS, REVIEW_TRANSFORMER } from "./review"
 import { SECTION_HANDLERS } from "./sections"
 import { STYLE_HANDLERS } from "./styles"
@@ -25,6 +27,8 @@ export const FEATURE_HANDLERS: readonly FeatureHandlers[] = [
 	SECTION_HANDLERS,
 	NOTE_HANDLERS,
 	FIELD_HANDLERS,
+	REFERENCE_HANDLERS,
+	CITATION_HANDLERS,
 	FORM_HANDLERS,
 	DRAWING_HANDLERS,
 	MATH_HANDLERS

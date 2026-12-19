@@ -63,6 +63,11 @@ export type CellWriter = (sheet: SheetId, row: number, col: number, state: CellS
 
 const ENTRY_BYTES = 120
 
+// A cell's key in a log: sheet ids stay below 2^18 in a session, so the key stays exact.
+function logKey(sheet: SheetId, row: number, col: number): number {
+	return sheet * 17_179_869_184 + cellKeyOf(row, col)
+}
+
 // The cells an edit touched, each once, with what it held before the edit and (once sealed) after it. `direct`
 // cells were written by the edit itself; the rest are results the formula engine recalculated.
 export class CellLog {
@@ -82,9 +87,9 @@ export class CellLog {
 		return this.rows.length * ENTRY_BYTES
 	}
 
-	// Records a cell before it is first written. Sheet ids stay below 2^18 in a session: the key stays exact.
+	// Records a cell before it is first written.
 	touch(sheet: SheetId, row: number, col: number, state: () => CellState, direct: boolean): void {
-		const key = sheet * 17_179_869_184 + cellKeyOf(row, col)
+		const key = logKey(sheet, row, col)
 		const index = this.keys.get(key)
 
 		if (index !== undefined) {
@@ -99,6 +104,13 @@ export class CellLog {
 		this.cols.push(col)
 		this.direct.push(direct)
 		this.before.push(state())
+	}
+
+	// Whether the edit wrote the cell itself (not a result it recalculated).
+	isDirect(sheet: SheetId, row: number, col: number): boolean {
+		const index = this.keys.get(logKey(sheet, row, col))
+
+		return index !== undefined && this.direct[index] === true
 	}
 
 	// Records what every touched cell holds once the edit is done; `from` and `to` seal a part of them at a time,

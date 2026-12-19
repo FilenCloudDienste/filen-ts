@@ -9,6 +9,7 @@ import type { PresentationBudgets } from "../../../core/presentation/budget"
 import { insertedImage, insertedImageWritten } from "../../../core/presentation/edit/apply/picture"
 import { chartDocument, chartRelationshipOwner } from "../../../core/presentation/edit/apply/chart"
 import { diagramRelationshipOwner } from "../../../core/presentation/edit/apply/smartart"
+import { foreignDesignPart } from "../../../core/presentation/edit/apply/design"
 import { prepareSlideMedia } from "../media"
 import { cloneModel } from "../../../core/presentation/edit/changes"
 import { bodyShowsNumber } from "../../../core/presentation/slideNumbers"
@@ -1120,7 +1121,12 @@ function heldImage(deck: EngineSession["deck"], part: string): { readonly bytes:
 	if (deck.format !== "odp") {
 		const released = releasedMediaBytes(deck, part)
 
-		return released === undefined ? undefined : { bytes: released.bytes, type: released.contentType }
+		if (released !== undefined) return { bytes: released.bytes, type: released.contentType }
+
+		// A picture another deck's master shows, held with it until a save writes it.
+		const design = foreignDesignPart(deck, part)
+
+		return design === undefined ? undefined : { bytes: design.bytes, type: design.contentType }
 	}
 
 	const held = heldOdpMedia(deck, part)

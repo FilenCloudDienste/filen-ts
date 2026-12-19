@@ -1,5 +1,6 @@
 import { cssFont, glyphWidthScale, type LineSpacingRule, type ResolvedFont } from "../fonts/index"
 import { lineAscentDescent } from "../fonts/metrics"
+import { TATWEEL } from "./kashida"
 import type { MeasureCache } from "./measure"
 
 export const Caps = { NONE: 0, CAPS: 1, SMALL_CAPS: 2 } as const
@@ -50,6 +51,8 @@ export interface TextStyle {
 	readonly border?: number
 	// Emphasis marks over or under the text. Default none.
 	readonly marks?: MarkRoom
+	// Room kept above the text besides the marks' (px), for an annotation drawn over it (ruby). Default 0.
+	readonly roomAbove?: number
 	// Automatic hyphenation's language: a pattern set (hyphenationLanguage); 0 none. Default 0.
 	readonly language?: number
 }
@@ -108,6 +111,7 @@ export class StyleTable {
 	// Em size actually drawn (substitute scale applied).
 	em = new Float64Array(16)
 	private hyphen = new Float64Array(16)
+	private tatweel = new Float64Array(16)
 
 	constructor(cache: MeasureCache, rule: LineSpacingRule = "gdi") {
 		this.cache = cache
@@ -159,7 +163,7 @@ export class StyleTable {
 		const room =
 			style.marks === undefined || style.marks === MarkRoom.NONE ? 0 : MARK_ROOM * ((this.ascent[id] ?? 0) + (this.descent[id] ?? 0))
 
-		this.markAbove[id] = style.marks === MarkRoom.ABOVE ? room : 0
+		this.markAbove[id] = (style.marks === MarkRoom.ABOVE ? room : 0) + Math.max(0, style.roomAbove ?? 0)
 		this.markBelow[id] = style.marks === MarkRoom.BELOW ? room : 0
 		this.letterSpacing[id] = letterSpacing
 		this.scaleX[id] = scaleX
@@ -174,6 +178,7 @@ export class StyleTable {
 		this.decorated[id] = keys.some(key => key !== 0) ? 1 : 0
 		this.spaceWidth[id] = Math.max(0, this.cache.width(fontKey, " ", 0, 1) + letterSpacing) * scaleX
 		this.hyphen[id] = Number.NaN
+		this.tatweel[id] = Number.NaN
 
 		return id
 	}
@@ -193,6 +198,19 @@ export class StyleTable {
 		if (Number.isNaN(width)) {
 			width = Math.max(0, this.cache.width(this.fontKey[id] ?? 0, "-", 0, 1) + (this.letterSpacing[id] ?? 0)) * (this.scaleX[id] ?? 1)
 			this.hyphen[id] = width
+		}
+
+		return width
+	}
+
+	// Width of one tatweel (U+0640), the unit kashida justification lengthens Arabic words by.
+	tatweelWidth(id: number): number {
+		let width = this.tatweel[id] ?? Number.NaN
+
+		if (Number.isNaN(width)) {
+			width =
+				Math.max(0, this.cache.width(this.fontKey[id] ?? 0, TATWEEL, 0, 1) + (this.letterSpacing[id] ?? 0)) * (this.scaleX[id] ?? 1)
+			this.tatweel[id] = width
 		}
 
 		return width
@@ -242,6 +260,7 @@ export class StyleTable {
 		this.markBelow = float64(this.markBelow)
 		this.em = float64(this.em)
 		this.hyphen = float64(this.hyphen)
+		this.tatweel = float64(this.tatweel)
 		this.caps = caps
 	}
 }

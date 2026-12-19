@@ -26,6 +26,7 @@ export {
 	type DocxParagraphStyleInfo,
 	type DocxShortcutEntry
 } from "./commands"
+export { MAX_TWIPS } from "./commands/base"
 export type { CommentCommand } from "./commands/comments"
 export { CROP_WHOLE, DOCX_SHAPE_GALLERY, MAX_LINE_WIDTH } from "./commands/drawings"
 export type {
@@ -40,7 +41,28 @@ export type {
 	DocxWrapMode,
 	DrawingCommand
 } from "./commands/drawings"
-export { DATE_FIELD_CODE, FIELD_CATALOGUE, TIME_FIELD_CODE, fieldCodeType, type FieldCommand } from "./commands/fields"
+export {
+	DATE_FIELD_CODE,
+	FIELD_CATALOGUE,
+	TIME_FIELD_CODE,
+	fieldCodeType,
+	type DocxCaptionFormat,
+	type DocxCaptionPart,
+	type DocxCaptionPosition,
+	type DocxCrossReferenceShow,
+	type DocxCrossReferenceTarget,
+	type FieldCommand,
+	DOCX_SOURCE_TYPES,
+	MERGE_FIELD_NAME,
+	MERGE_FIELD_NAME_MAX,
+	MERGE_TEXT_MAX,
+	type DocxNewSource,
+	type DocxSourcePerson,
+	type DocxSourceType
+} from "./commands/fields"
+export { canAddSources, documentSources, loadedSources, type BibliographySources, type DocxSource } from "../fields/bibliography"
+export { insertableMergeField, mergeRecipients, mergeRecord, type MergeRecipients } from "../fields/merge"
+export { crossReferenceRefusal, type DocxCrossReferenceRefusal } from "./handlers/references"
 export { MAX_BOOKMARK_NAME, sessionBookmarks, validBookmarkName, type BookmarkIndex, type DocxBookmark } from "../fields/bookmarks"
 export {
 	DEFAULT_DATE_PICTURE,
@@ -121,15 +143,52 @@ export {
 } from "./commands/notes"
 export { DOCX_MARKUP_VIEWS, type DocxMarkupView, type ReviewCommand } from "./commands/review"
 export {
+	DOCX_PAGE_ALIGNMENTS,
+	DOCX_PAGE_BORDER_SIDES,
 	DOCX_PAGE_NUMBER_FORMATS,
+	DOCX_WATERMARK_LAYOUTS,
+	MAX_WATERMARK_FONT,
+	MAX_WATERMARK_SCALE,
+	MAX_WATERMARK_TEXT,
+	acceptedColumnWidths,
+	type DocxColumnWidth,
 	type DocxLineNumberRestart,
 	type DocxOrientation,
+	type DocxPageAlignment,
+	type DocxPageBorder,
+	type DocxPageBorders,
+	type DocxPageBorderSide,
 	type DocxPageNumberFormat,
 	type DocxPageSetup,
 	type DocxSectionBreak,
+	type DocxWatermark,
+	type DocxWatermarkLayout,
 	type SectionCommand
 } from "./commands/sections"
-export { MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, type DocxCellVAlign, type DocxTableAlign, type TableCommand } from "./commands/tables"
+export {
+	DEFAULT_CELL_BORDER,
+	DOCX_CELL_EDGES,
+	DOCX_TABLE_BORDER_PRESETS,
+	DOCX_TABLE_SEPARATORS,
+	DOCX_TABLE_SORT_KINDS,
+	DOCX_TABLE_STYLE_OPTIONS,
+	MAX_CELL_MARGIN,
+	MAX_TABLE_COLUMNS,
+	MAX_TABLE_ROWS,
+	type DocxCellBorder,
+	type DocxCellEdge,
+	type DocxCellMargins,
+	type DocxCellTextDirection,
+	type DocxCellVAlign,
+	type DocxRowHeightRule,
+	type DocxTableAlign,
+	type DocxTableAutoFit,
+	type DocxTableBorderPreset,
+	type DocxTableSeparator,
+	type DocxTableSortKind,
+	type DocxTableStyleOption,
+	type TableCommand
+} from "./commands/tables"
 export {
 	MAX_STYLE_NAME,
 	parseStyleDefinition,
@@ -249,6 +308,16 @@ export {
 	type StoryMatch,
 	type StorySearch
 } from "./find"
+export {
+	FIND_SPECIALS,
+	FindChar,
+	findSpecialCode,
+	findSpansParagraphs,
+	replacementPieces,
+	type DocxFindSyntax,
+	type FindSpecial,
+	type ReplacementPiece
+} from "../findPattern"
 export { FormatResolver, alignmentOf, type ListKind, type RunToggle } from "./formats"
 export { RunBases, formattingMarks, type RunBase } from "./formatting"
 export {

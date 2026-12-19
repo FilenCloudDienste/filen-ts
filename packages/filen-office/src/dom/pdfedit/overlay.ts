@@ -61,8 +61,88 @@ export function graftOverlay(
 		if (source.countPages() < 1) throw new PdfOverlayError("The overlay has no page")
 
 		const overlayPage = source.loadPage(0)
-		const overlayObject = overlayPage.getObject()
-		const page = document.loadPage(pageIndex)
+		const map = document.newGraftMap()
+
+		try {
+			return graftPage(document, map, overlayPage, pageIndex, options)
+		} finally {
+			map.destroy()
+			overlayPage.destroy()
+		}
+	} finally {
+		source.destroy()
+	}
+}
+
+// Marked content (§14.8.2.2) an overlay is drawn in: it is pagination (a header, footer or watermark), not content.
+export interface OverlayArtifact {
+	readonly subtype?: "Header" | "Footer" | "Watermark"
+}
+
+// The display sizes of a page and its overlay page may differ by this much (points): rounding, not another layout.
+const SIZE_TOLERANCE = 0.5
+
+// Grafts page k of `overlay` onto page `targets[k]`, each overlay page the size of its target's display box (drawn
+// with the identity), through ONE graft map: what the overlay pages share (their fonts) is copied once. Every size is
+// checked before anything changes; throws PdfOverlayError when the overlay's pages do not match the targets (then the
+// document is unchanged).
+export function graftOverlayPages(
+	mupdf: MupdfModule,
+	document: Mupdf.PDFDocument,
+	targets: readonly number[],
+	overlay: Uint8Array,
+	artifact?: OverlayArtifact
+): void {
+	const source = new mupdf.PDFDocument(overlay)
+
+	try {
+		if (source.countPages() !== targets.length) throw new PdfOverlayError("The overlay's pages do not match the pages")
+
+		targets.forEach((target, index) => {
+			const overlayPage = source.loadPage(index)
+			const page = document.loadPage(target)
+			const [ox0 = 0, oy0 = 0, ox1 = 0, oy1 = 0] = overlayPage.getBounds()
+			const [px0 = 0, py0 = 0, px1 = 0, py1 = 0] = page.getBounds()
+
+			overlayPage.destroy()
+			page.destroy()
+
+			if (Math.abs(ox1 - ox0 - (px1 - px0)) > SIZE_TOLERANCE || Math.abs(oy1 - oy0 - (py1 - py0)) > SIZE_TOLERANCE)
+				throw new PdfOverlayError("An overlay page does not fit its page")
+		})
+
+		const map = document.newGraftMap()
+
+		try {
+			targets.forEach((target, index) => {
+				const overlayPage = source.loadPage(index)
+
+				try {
+					graftPage(document, map, overlayPage, target, {}, artifact)
+				} finally {
+					overlayPage.destroy()
+				}
+			})
+		} finally {
+			map.destroy()
+		}
+	} finally {
+		source.destroy()
+	}
+}
+
+function graftPage(
+	document: Mupdf.PDFDocument,
+	map: Mupdf.PDFGraftMap,
+	overlayPage: Mupdf.PDFPage,
+	pageIndex: number,
+	options: GraftOverlayOptions,
+	artifact?: OverlayArtifact
+): GraftedOverlay {
+	const overlayObject = overlayPage.getObject()
+	const page = document.loadPage(pageIndex)
+
+	try {
 		const pageObject = page.getObject()
 		const box = overlayObject.getInheritable("MediaBox")
 
@@ -72,7 +152,6 @@ export function graftOverlay(
 		const matrix =
 			options.toPage ??
 			concatMatrix(concatMatrix(overlayPage.getTransform(), options.toDisplay ?? IDENTITY_MATRIX), pageInverse(page))
-		const map = document.newGraftMap()
 		const contents = overlayObject.get("Contents")
 		// One content stream is copied as stored (still compressed); a content array is decoded and joined.
 		const xobject = contents.isStream() ? map.graftObject(contents) : document.addStream(joinedContent(contents), {})
@@ -91,15 +170,19 @@ export function graftOverlay(
 		if (group.isDictionary()) xobject.put("Group", map.graftObject(group))
 
 		const name = attachXObject(document, pageObject, xobject)
+		const draw = `q /${name} Do Q`
 
-		appendContent(document, pageObject, `q /${name} Do Q\n`)
-		map.destroy()
-		overlayPage.destroy()
-		page.destroy()
+		appendContent(
+			document,
+			pageObject,
+			artifact === undefined
+				? `${draw}\n`
+				: `/Artifact <</Type /Pagination${artifact.subtype === undefined ? "" : ` /Subtype /${artifact.subtype}`}>> BDC ${draw} EMC\n`
+		)
 
 		return { name, xobject }
 	} finally {
-		source.destroy()
+		page.destroy()
 	}
 }
 

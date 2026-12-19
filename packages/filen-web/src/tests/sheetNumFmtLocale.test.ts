@@ -66,6 +66,17 @@ describe("the number format locale built from Intl", () => {
 		expect(quotedText("")).toBe("")
 	})
 
+	it("keeps the month names standing alone where a date declines them, and none where it does not", () => {
+		const polish = numFmtLocaleOf("pl", ",", " ")
+
+		expect(polish.months[0]).not.toBe(polish.monthsAlone?.[0])
+		expect(polish.monthsAlone?.[0]).toBe(
+			new Intl.DateTimeFormat("pl", { month: "long", timeZone: "UTC" }).format(Date.UTC(2000, 0, 15))
+		)
+		expect(numFmtLocaleOf("en-US", ".", ",").monthsAlone).toBeUndefined()
+		expect(numFmtLocaleOf("ja", ".", ",").monthsAlone).toBeUndefined()
+	})
+
 	it("falls back to en-US's for an unknown tag, with the given separators", () => {
 		expect(numFmtLocaleOf("not a tag", ",", ".")).toEqual({ ...NUMFMT_EN_US, decimal: ",", group: "." })
 	})

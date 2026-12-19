@@ -1,3 +1,4 @@
+import type { PdfProtection } from "../../../core/pdfwrite/crypto"
 import type { SheetAbortSignal, SheetSessionApi } from "../../../core/sheet/protocol"
 import { SheetSessionClosedError, sheetJobs } from "../../../dom/sheet/client"
 import type { SheetPdfRefusal, SheetPdfRequest } from "./pdfExport"
@@ -15,6 +16,8 @@ export type SheetPdfJobResult =
 			readonly pages: number
 			readonly missingImages: number
 			readonly missingObjects: number
+			readonly approximatedObjects: number
+			readonly undrawnEffects: number
 			readonly missingGlyphs: number
 			readonly unshapedRuns: number
 	  }
@@ -22,11 +25,14 @@ export type SheetPdfJobResult =
 
 export type { SheetPdfRefusal, SheetPdfRequest }
 
-// What the job is sent: the print, and the password that encrypts the PDF (a protected workbook's own).
+// What the job is sent: the print, and the password that encrypts the PDF (a protected workbook's own, or the
+// passwords and permissions chosen for the export).
 // `deterministic`: no creation date, a file identifier from the title (equal exports compare byte for byte).
 export interface SheetPdfJobArgs {
 	readonly request: SheetPdfRequest
-	readonly password?: string
+	readonly password?: string | PdfProtection
+	// An archival PDF/A file (ARCHIVAL_PDFA); not with `password`, as a PDF/A file cannot be encrypted.
+	readonly pdfa?: boolean
 	readonly deterministic?: boolean
 }
 
@@ -36,7 +42,8 @@ export async function sheetPdf(
 	options: {
 		readonly signal?: SheetAbortSignal
 		readonly onProgress?: (done: number, total: number) => void
-		readonly password?: string
+		readonly password?: string | PdfProtection
+		readonly pdfa?: boolean
 		readonly deterministic?: boolean
 	} = {}
 ): Promise<SheetPdfJobResult | { readonly ok: false; readonly reason: "unsupported" | "closed" }> {
@@ -49,6 +56,7 @@ export async function sheetPdf(
 	const args: SheetPdfJobArgs = {
 		request,
 		...(options.password !== undefined && { password: options.password }),
+		...(options.pdfa === true && { pdfa: true }),
 		...(options.deterministic === true && { deterministic: true })
 	}
 

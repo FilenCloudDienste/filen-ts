@@ -3,7 +3,7 @@ import { MAX_COLUMNS, MAX_ROWS } from "../model/model"
 import { MAX_RANGE_CELLS } from "../refs/formulaRefs"
 import { providedSheet } from "./providedCells"
 import { compareLookup, lookupValue, sameClass, type Lookup } from "./functions/values"
-import type { PluginScalar } from "./functions/plugin"
+import { cutBlocksBy, type PluginScalar } from "./functions/plugin"
 
 // Whole-column (A:A) and whole-row (1:1) references, as far as the engine reads them. HyperFormula ends one at the
 // sheet's height (or width), so a single cell written in the grid's last row makes every whole-column reference of
@@ -19,6 +19,14 @@ import type { PluginScalar } from "./functions/plugin"
 // MAX_RANGE_CELLS cells (A:XFD, 1:1048576): then it reads them only as far as the last filled column (row) of its
 // sheets, every one past that empty in every row it reads, and its cells read are at most wholeReadCells. The
 // formula engine holds a formula that would read more (formulaEngine.ts unreadable).
+//
+// A block of more than MAX_RANGE_CELLS cells (a lookup table's $A$2:$X$100000) is read the same way along its rows
+// (blockRead): as many rows as its sheet's filled cells reach past row 1, one more, so every block of a sheet reads as
+// many and paired blocks keep one size; its columns are read whole, so its empty rest is whole rows, as a whole
+// column's is. What reads Excel's full block (ROWS, blank counts) adds that rest itself, as for a whole range
+// (functions/plugin.ts). The formula engine holds a formula whose block, so read, is still past MAX_RANGE_CELLS, and
+// checks it again as the sheet's cells grow. A smaller block of more than one row spanning the rows of such a block on
+// its sheet (INDEX's lookup column beside the table, XLOOKUP's) is cut short with it, so the two keep pairing.
 
 type Graph = HyperFormula["dependencyGraph"]
 
@@ -224,6 +232,17 @@ export function wholeReadCells(columns: boolean, span: number, height: number, w
 	return along * Math.min(span, Math.max(1, columns ? width : height))
 }
 
+// The rows the engine reads of a block of `rows` by `cols` cells where its sheet's filled cells end at `height`: all of
+// them within MAX_RANGE_CELLS, at most height + 1 past it. Every column is read.
+export function blockRead(rows: number, cols: number, height: number): number {
+	return rows * cols <= MAX_RANGE_CELLS ? rows : Math.min(rows, height + 1)
+}
+
+// A block's first and last rows as one number.
+function spanKey(first: number, last: number): number {
+	return first * MAX_ROWS + last
+}
+
 // One engine's whole-range ends, by engine sheet id.
 export class WholeRanges {
 	private graph: Graph | null = null
@@ -237,6 +256,15 @@ export class WholeRanges {
 	// engine walks) is kept while it stands.
 	private version = 0
 	private last: { range: WholeRange; version: number; across: number } | null = null
+	// The last block cut short whose read was computed, read for every address the engine walks.
+	private lastBlock: { range: WholeRange; version: number; rows: number } | null = null
+	// Whether a block past MAX_RANGE_CELLS was given to the engine; then, by engine sheet id, the rows of those it holds
+	// (spanKey), read from its ranges once they may have changed (a block given, rows moved); and the last range asked
+	// about, asked again for every address the engine walks.
+	private hugeGiven = false
+	private readonly spans = new Map<number, Set<number>>()
+	private spansVersion = 0
+	private lastSpan: { range: WholeRange; version: number; spans: boolean } | null = null
 	// Sheets whose whole columns (rows) one formula pairs (SUMIFS(One!B:B,Two!A:A,…)), by upper-case name: a union of
 	// them, by each one's parent. Their ranges end in one place, so the pairs keep one size.
 	private readonly links = new Map<string, string>()
@@ -431,6 +459,21 @@ export class WholeRanges {
 		return across
 	}
 
+	// The rows the engine reads of a block cut short (blockRead of one past MAX_RANGE_CELLS), as its sheet's cells stand.
+	blockRows(graph: Graph, range: WholeRange): number {
+		this.use(graph)
+
+		const last = this.lastBlock
+
+		if (last !== null && last.range === range && last.version === this.version) return last.rows
+
+		const rows = Math.min(range.end.row - range.start.row + 1, this.extent(graph, range.sheet).height + 1)
+
+		this.lastBlock = { range, version: this.version, rows }
+
+		return rows
+	}
+
 	// One past the last covered cell of the sheet's group, along whole columns (`columns`) or whole rows.
 	private groupEnd(graph: Graph, sheet: number, columns: boolean): number {
 		const cache = columns ? this.columnEnds : this.rowEnds
@@ -545,7 +588,50 @@ export class WholeRanges {
 	// what is covered read again. Linked sheets stay linked.
 	reset(): void {
 		this.sheets.clear()
+		this.spans.clear()
+		this.spansVersion++
 		this.changed()
+	}
+
+	// A formula reading a block past MAX_RANGE_CELLS was given to the engine.
+	blocksGiven(): void {
+		this.hugeGiven = true
+		this.spans.clear()
+		this.spansVersion++
+		this.lastBlock = null
+	}
+
+	// Whether a block of no more than MAX_RANGE_CELLS cells and more than one row spans the rows of a block past
+	// MAX_RANGE_CELLS of its sheet the engine holds: it is cut short as that one is.
+	spansHuge(graph: Graph, range: WholeRange): boolean {
+		if (!this.hugeGiven) return false
+
+		this.use(graph)
+
+		const last = this.lastSpan
+
+		if (last !== null && last.range === range && last.version === this.spansVersion) return last.spans
+
+		let spans = this.spans.get(range.sheet)
+
+		if (spans === undefined) {
+			spans = new Set()
+
+			for (const vertex of graph.rangeMapping.rangesInSheet(range.sheet)) {
+				const held = vertex.range
+
+				if ((held.end.row - held.start.row + 1) * (held.end.col - held.start.col + 1) > MAX_RANGE_CELLS)
+					spans.add(spanKey(held.start.row, held.end.row))
+			}
+
+			this.spans.set(range.sheet, spans)
+		}
+
+		const result = spans.size > 0 && spans.has(spanKey(range.start.row, range.end.row))
+
+		this.lastSpan = { range, version: this.spansVersion, spans: result }
+
+		return result
 	}
 
 	// What a cell written at the sheet's far edge makes whole-column (whole-row) references read: whether its column
@@ -869,6 +955,43 @@ function* storedIn(
 
 type EffectiveExtent = (this: WholeRange, graph: Graph) => number
 
+interface BlockPrototype {
+	effectiveHeight?: EffectiveExtent
+	effectiveEndRow?: EffectiveExtent
+	isFinite?: (this: WholeRange) => boolean
+}
+
+// Formulas being evaluated now (the engine's evaluateAstToCellValue, nested): a block is cut short only while one
+// reads it. What the engine does to its graph (rows inserted into a block join every address added) reads it whole.
+let evaluating = 0
+
+// Whether a range is a block read cut short now (a whole range's end is infinite: never one): one past
+// MAX_RANGE_CELLS, or a smaller one of more than one row spanning the rows of such a block of its sheet.
+function cut(range: WholeRange, graph: Graph): boolean {
+	if (evaluating === 0 || active === null) return false
+
+	const rows = range.end.row - range.start.row + 1
+	const cols = range.end.col - range.start.col + 1
+
+	if (!Number.isFinite(rows) || !Number.isFinite(cols)) return false
+
+	return rows * cols > MAX_RANGE_CELLS || (rows > 1 && active.spansHuge(graph, range))
+}
+
+function installBlocks(prototype: BlockPrototype): void {
+	if (typeof prototype.isFinite !== "function" || typeof prototype.effectiveEndRow !== "function")
+		throw new Error("spreadsheet: no engine block range")
+
+	prototype.effectiveEndRow = function (graph) {
+		return active === null || !cut(this, graph) ? this.end.row : this.start.row + active.blockRows(graph, this) - 1
+	}
+	prototype.effectiveHeight = function (graph) {
+		return active === null || !cut(this, graph) ? this.end.row - this.start.row + 1 : active.blockRows(graph, this)
+	}
+	// What reads a block's size as Excel counts it (functions/plugin.ts) knows the smaller ones cut short too.
+	cutBlocksBy((graph, range) => active !== null && evaluating > 0 && active.spansHuge(graph as Graph, range as WholeRange))
+}
+
 // Ends the engine's whole-column and whole-row ranges as above. Its range classes are not exported: they are found
 // from the ranges of a throwaway engine, and their extent methods replaced once (HyperFormula is pinned exactly).
 export function installWholeRanges(licenseKey: string): void {
@@ -966,16 +1089,41 @@ export function installWholeRanges(licenseKey: string): void {
 			}
 		}
 
+		const evaluator = Object.getPrototypeOf(probe.evaluator) as {
+			evaluateAstToCellValue?: (this: unknown, ...args: unknown[]) => unknown
+		}
+		const evaluate = evaluator.evaluateAstToCellValue
+
+		if (typeof evaluate !== "function") throw new Error("spreadsheet: no engine evaluator")
+
+		evaluator.evaluateAstToCellValue = function (...args) {
+			evaluating++
+
+			try {
+				return evaluate.apply(this, args)
+			} finally {
+				evaluating--
+			}
+		}
+
 		installSparseSearch(Object.getPrototypeOf(Object.getPrototypeOf(probe.columnSearch)) as SearchPrototype)
 
 		const lookups = HyperFormula.getFunctionPlugin("XLOOKUP")?.prototype as { doXlookup?: Xlookup } | undefined
 
 		if (lookups?.doXlookup !== undefined) installRowRead(lookups as { doXlookup: Xlookup })
 
+		let blocks = false
+
 		for (const vertex of probe.dependencyGraph.graph.getInfiniteRanges()) {
 			const range = (vertex as { range?: WholeRange }).range
 
 			if (range === undefined) continue
+
+			// The finite block class the whole-range classes extend: a block past MAX_RANGE_CELLS read as blockRead.
+			if (!blocks) {
+				blocks = true
+				installBlocks(Object.getPrototypeOf(Object.getPrototypeOf(range)) as BlockPrototype)
+			}
 
 			const prototype = Object.getPrototypeOf(range) as {
 				effectiveHeight?: EffectiveExtent

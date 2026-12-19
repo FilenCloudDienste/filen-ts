@@ -216,11 +216,14 @@ function alignmentOf(props: ResolvedParagraphProps): Alignment {
 		case "right":
 			return Alignment.END
 		case "both":
+			return Alignment.BOTH
+		// The three kashida lengths are not told apart: every line takes the most whole tatweels that fit.
 		case "mediumKashida":
 		case "highKashida":
 		case "lowKashida":
+			return Alignment.KASHIDA
 		case "thaiDistribute":
-			return Alignment.BOTH
+			return Alignment.THAI_DISTRIBUTE
 		case "distribute":
 			return Alignment.DISTRIBUTE
 		default:
@@ -329,31 +332,18 @@ export interface PageGeometry {
 	readonly columnWidths: readonly number[]
 	readonly separator: boolean
 	readonly gridPitch: number
+	// The character grid (w:docGrid linesAndChars or snapToChars, ECMA-376 §17.6.5): "none", "chars" (each character
+	// widened by `charSpace`) or "snap" (East Asian characters fill whole grid cells as well).
+	readonly charGrid: "none" | "chars" | "snap"
+	// The character pitch minus the document's default font size (w:charSpace, 4096ths of a point), in px.
+	readonly charSpace: number
 }
 
 // A w:col gap in px, at most the text width (a huge one would push later columns off the page).
 const columnSpace = (space: number | undefined, textWidth: number): number => Math.min(textWidth, Math.max(0, twips(space ?? 0)))
 
-// `odd`: the page number is odd (mirrored margins swap the inside and outside on even pages).
-export function pageGeometry(section: ResolvedSectionProps, compat: LayoutCompat, odd: boolean): PageGeometry {
-	const width = twips(section.pageWidth)
-	const height = twips(section.pageHeight)
-	const margins = section.margins
-	const gutter = twips(Math.max(0, margins.gutter))
-	let left = twips(margins.left)
-	let right = twips(margins.right)
-	let top = twips(Math.abs(margins.top))
-	const bottomMargin = twips(Math.abs(margins.bottom))
-
-	if (compat.mirrorMargins && !odd) [left, right] = [right, left]
-
-	// resolveSection fits the gutter to the width; at the top it leaves the page its least text height.
-	if (compat.gutterAtTop) top += Math.min(gutter, Math.max(0, height - top - bottomMargin - twips(PAGE_MIN_TWIPS)))
-	else if (section.rtlGutter) right += gutter
-	else if (compat.mirrorMargins && !odd) right += gutter
-	else left += gutter
-
-	const textWidth = Math.max(1, width - left - right)
+// The columns of a section's text area `textWidth` px wide: offsets from its start and widths.
+function columnsOf(section: ResolvedSectionProps, textWidth: number): { columnX: number[]; columnWidths: number[]; count: number } {
 	const columns = section.columns
 	// No column narrower than the least text width (a file's 45 columns spaced 22" apart would be 1 px each).
 	const minColumn = twips(PAGE_MIN_TWIPS)
@@ -407,6 +397,30 @@ export function pageGeometry(section: ResolvedSectionProps, compat: LayoutCompat
 		for (let c = 0; c < columnX.length; c++) columnX[c] = textWidth - (columnX[c] ?? 0) - (columnWidths[c] ?? 0)
 	}
 
+	return { columnX, columnWidths, count }
+}
+
+// `odd`: the page number is odd (mirrored margins swap the inside and outside on even pages).
+export function pageGeometry(section: ResolvedSectionProps, compat: LayoutCompat, odd: boolean): PageGeometry {
+	const width = twips(section.pageWidth)
+	const height = twips(section.pageHeight)
+	const margins = section.margins
+	const gutter = twips(Math.max(0, margins.gutter))
+	let left = twips(margins.left)
+	let right = twips(margins.right)
+	let top = twips(Math.abs(margins.top))
+	const bottomMargin = twips(Math.abs(margins.bottom))
+
+	if (compat.mirrorMargins && !odd) [left, right] = [right, left]
+
+	// resolveSection fits the gutter to the width; at the top it leaves the page its least text height.
+	if (compat.gutterAtTop) top += Math.min(gutter, Math.max(0, height - top - bottomMargin - twips(PAGE_MIN_TWIPS)))
+	else if (section.rtlGutter) right += gutter
+	else if (compat.mirrorMargins && !odd) right += gutter
+	else left += gutter
+
+	const textWidth = Math.max(1, width - left - right)
+	const { columnX, columnWidths, count } = columnsOf(section, textWidth)
 	const grid = section.docGrid
 
 	return {
@@ -422,10 +436,50 @@ export function pageGeometry(section: ResolvedSectionProps, compat: LayoutCompat
 		footer: twips(margins.footer),
 		columnX,
 		columnWidths,
-		separator: columns.separator && count > 1,
+		separator: section.columns.separator && count > 1,
 		gridPitch:
-			(grid.type === "lines" || grid.type === "linesAndChars") && grid.linePitch !== undefined && grid.linePitch > 0
+			(grid.type === "lines" || grid.type === "linesAndChars" || grid.type === "snapToChars") &&
+			grid.linePitch !== undefined &&
+			grid.linePitch > 0
 				? twips(grid.linePitch)
-				: 0
+				: 0,
+		charGrid: grid.type === "linesAndChars" ? "chars" : grid.type === "snapToChars" ? "snap" : "none",
+		charSpace: Number.isFinite(grid.charSpace) ? points((grid.charSpace ?? 0) / 4096) : 0
+	}
+}
+
+// The body of a page whose text runs sideways (a section's w:textDirection, ST_TextDirection ECMA-376 §17.18.93): the frame the body is
+// laid out in before it is drawn turned by `angle` onto the page (layout/turns.ts), as a page of its own: as wide as
+// the page is tall, its left margin the page's top (90: text runs top to bottom, lines follow each other right to
+// left) or bottom (270). `textTop` and `textBottom`: where the page's text area starts and ends once the header and
+// footer, which stay horizontal, have pushed it.
+export function turnedPageGeometry(
+	page: PageGeometry,
+	section: ResolvedSectionProps,
+	angle: 90 | 270,
+	textTop: number,
+	textBottom: number
+): PageGeometry {
+	const width = page.height
+	const height = page.width
+	const left = angle === 90 ? textTop : page.height - textBottom
+	const right = angle === 90 ? page.height - textBottom : textTop
+	const top = angle === 90 ? page.right : page.left
+	const bottom = height - (angle === 90 ? page.left : page.right)
+	const { columnX, columnWidths, count } = columnsOf(section, Math.max(1, width - left - right))
+
+	return {
+		...page,
+		width,
+		height,
+		left,
+		right,
+		top,
+		bottom,
+		topFixed: true,
+		bottomFixed: true,
+		columnX,
+		columnWidths,
+		separator: section.columns.separator && count > 1
 	}
 }

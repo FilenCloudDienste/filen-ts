@@ -1,10 +1,12 @@
-import type { SheetId, SheetLocale } from "../protocol"
+import { SHEET_MAX_EDIT_CELLS, type SheetId, type SheetLocale } from "../protocol"
 import { textFieldNumber, textFieldText } from "../csv/csvView"
 import { defineSheetFeature, type SheetCommandContext, type SheetHandled } from "../registry"
 import { textFeature, type TextSheetDocument } from "../text"
 import { autoFillWrites, entryCells, fillPlan, seriesWrites, type FillWrites } from "./fill"
-import { fillSeries, seriesLine, type FillCalendar, type FillSourceCell } from "./series"
+import { fillListsOf, fillSeries, seriesLine, type FillCalendar, type FillSourceCell } from "./series"
 import { dateSerial, MAX_SERIAL_1900, serialDate, type DateParts } from "../numfmt/date"
+import { inGrid } from "../data/tools"
+import { flashWrites } from "./flash"
 
 // Fill over a text file: each target takes its source's text as it is, or a number or text of its own. A field that
 // reads as a plain number in the session's locale is a number, written back with the locale's decimal point (where
@@ -78,7 +80,14 @@ export const textFillFeature = defineSheetFeature<TextSheetDocument>({
 						command.target,
 						command.mode,
 						(row, col) => read(context.doc, context.doc.settings.locale, row, col),
-						fillSeries
+						(cells, mode, backward) =>
+							fillSeries(
+								cells,
+								mode,
+								backward,
+								undefined,
+								fillListsOf(context.doc.settings.locale?.numFmt, context.doc.settings.fillLists)
+							)
 					)
 				)
 
@@ -109,9 +118,42 @@ export const textFillFeature = defineSheetFeature<TextSheetDocument>({
 						command.range,
 						command.orientation,
 						(row, col) => read(context.doc, locale, row, col),
-						cells => seriesLine(cells, options, SERIALS)
+						cells => seriesLine(cells, options, SERIALS, fillListsOf(locale?.numFmt, context.doc.settings.fillLists))
 					)
 				)
+			}
+		},
+		"fill.flash": {
+			info: { write: true },
+			run: (context, command) => {
+				const { sheet, range, col } = command
+
+				if (!inGrid(range)) return { refused: { reason: "tooLarge" } }
+				if (col < range.startCol || col > range.endCol) return { refused: { reason: "unsupported", detail: "flashColumn" } }
+
+				const last = Math.min(range.endRow, context.doc.rows.length - 1)
+
+				if ((last - range.startRow + 1) * (range.endCol - range.startCol + 1) > SHEET_MAX_EDIT_CELLS)
+					return { refused: { reason: "tooLarge" } }
+
+				const writes =
+					last < range.startRow ? null : flashWrites({ ...range, endRow: last }, col, (row, at) => context.doc.text(row, at))
+
+				if (writes === null) return { refused: { reason: "noPattern" } }
+
+				const set = textFeature.commands?.["cells.set"]
+
+				return set === undefined
+					? { refused: { reason: "unsupported" } }
+					: set.run(context, {
+							type: "cells.set",
+							sheet,
+							cells: {
+								rows: Uint32Array.from(writes.rows),
+								cols: new Uint16Array(writes.rows.length).fill(col),
+								inputs: writes.texts
+							}
+						})
 			}
 		},
 		"fill.copy": {

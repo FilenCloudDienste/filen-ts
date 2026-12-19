@@ -5,9 +5,9 @@ import type {
 	SheetEncryptionRefusal,
 	SheetEvent,
 	SheetLockedFile,
-	SheetOpenOptions,
 	SheetOpenResult,
-	SheetSessionApi
+	SheetSessionApi,
+	SheetSessionOptions
 } from "../../core/sheet/protocol"
 import type { SheetFeature } from "../../core/sheet/registry"
 import type { SheetLossyFeature } from "../../core/ods/convert/report"
@@ -32,7 +32,8 @@ export interface LegacyWorkbookConversion {
 	readonly lossy: readonly SheetLossyFeature[]
 }
 
-export type LegacyWorkbookConverter = (file: Uint8Array) => Promise<Uint8Array | LegacyWorkbookConversion>
+// `maxCells`: the session's cell budget, which the conversion is held to as well.
+export type LegacyWorkbookConverter = (file: Uint8Array, maxCells: number) => Promise<Uint8Array | LegacyWorkbookConversion>
 
 type Encrypted = Extract<XlsEncryption, { kind: "encrypted" }>
 
@@ -42,11 +43,12 @@ type Unlocked =
 	| { readonly kind: "refused"; readonly reason: SheetEncryptionRefusal }
 
 interface LegacyContext {
-	readonly options: SheetOpenOptions
+	readonly options: SheetSessionOptions
 	readonly onEvent: (event: SheetEvent) => void
 	readonly features: readonly SheetFeature<XlsxDocument>[]
 	readonly track: (session: SheetSessionApi) => void
 	readonly convert: LegacyWorkbookConverter
+	readonly maxCells: number
 }
 
 function opened(result: XlsxSessionOpen, track: (session: SheetSessionApi) => void): SheetOpenResult {
@@ -60,10 +62,11 @@ type Failed = Extract<SheetOpenResult, { kind: "failed" }>
 // The .xlsx of `file` and the session options that say what it lacks, or why it is not one.
 async function converted(
 	file: Uint8Array,
-	convert: LegacyWorkbookConverter
+	convert: LegacyWorkbookConverter,
+	maxCells: number
 ): Promise<{ readonly xlsx: Uint8Array; readonly legacyLosses?: readonly SheetLossyFeature[] } | Failed> {
 	try {
-		const result = await convert(file)
+		const result = await convert(file, maxCells)
 
 		return result instanceof Uint8Array ? { xlsx: result } : { xlsx: result.xlsx, legacyLosses: result.lossy }
 	} catch (error) {
@@ -94,7 +97,7 @@ async function unlockWith(file: Uint8Array, encryption: Encrypted, password: str
 			break
 	}
 
-	const xlsx = await converted(decrypted.file, context.convert)
+	const xlsx = await converted(decrypted.file, context.convert, context.maxCells)
 
 	decrypted.file.fill(0)
 
@@ -182,7 +185,7 @@ export async function openLegacyWorkbook(source: ByteSource, context: LegacyCont
 		case "damaged":
 			return { kind: "refused", reason: "damaged" }
 		case "plain": {
-			const xlsx = await converted(file, context.convert)
+			const xlsx = await converted(file, context.convert, context.maxCells)
 
 			if ("kind" in xlsx) return xlsx
 

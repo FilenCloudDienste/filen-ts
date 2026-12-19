@@ -7,7 +7,8 @@ import { MARKUP_LABELS } from "@/features/preview/components/docxViewer.logic"
 import { PreferenceToggleRow, SettingsSelectRow } from "@/features/settings/components/settingRows"
 
 // Office → Word documents: how a document opens on this device (its markup, pages or Mobile view, formatting marks)
-// and the AutoFormat As You Type it is edited with (smart quotes, automatic lists).
+// and the AutoFormat As You Type and AutoCorrect it is edited with (smart quotes, automatic lists, text replacement,
+// automatic capitals).
 export function OfficeWordRows() {
 	const { t } = useTranslation(["settings", "preview"])
 	const view = useOfficeViewSettings()
@@ -69,6 +70,26 @@ export function OfficeWordRows() {
 				disabled={false}
 				onCheckedChange={autoLists => {
 					setOfficeViewSettings({ autoLists })
+				}}
+			/>
+			<PreferenceToggleRow
+				title={t("settingsOfficeAutoReplace")}
+				helpId="autoReplace"
+				description={t("settingsOfficeAutoReplaceDescription")}
+				checked={view.autoReplace ?? true}
+				disabled={false}
+				onCheckedChange={autoReplace => {
+					setOfficeViewSettings({ autoReplace })
+				}}
+			/>
+			<PreferenceToggleRow
+				title={t("settingsOfficeAutoCapitalize")}
+				helpId="autoCapitalize"
+				description={t("settingsOfficeAutoCapitalizeDescription")}
+				checked={view.autoCapitalize ?? true}
+				disabled={false}
+				onCheckedChange={autoCapitalize => {
+					setOfficeViewSettings({ autoCapitalize })
 				}}
 			/>
 		</>

@@ -240,6 +240,22 @@ export class StoryInput {
 		return true
 	}
 
+	// After Enter split the paragraph at the caret of `before` (the state it was pressed in), when `split`:
+	// AutoCorrect of the word it ended (a line break is typing the session corrects itself). `done`, what the key
+	// returned.
+	private autoCorrected(before: EditorState, split: boolean, done: boolean): boolean {
+		const session = this.host.session()
+		const caret = before.selection
+
+		if (split && caret.empty && session.state.doc !== before.doc && session.state.selection.from > caret.from) {
+			const tr = session.autoCorrection(caret.from)
+
+			if (tr !== null) this.run(tr)
+		}
+
+		return done
+	}
+
 	// beforeinput: undo and redo from outside the keyboard (Edit menu, shake, a soft keyboard's key), in the
 	// editor's order across stories; typing over a selection and word or line deletions as transactions.
 	beforeInput(view: EditorView, event: InputEvent): boolean {
@@ -376,10 +392,14 @@ export class StoryInput {
 				// Mod+Enter: the page break's shortcut.
 				if (mod) break
 
-				return autoLinked(
-					session,
-					() => this.run(extend ? lineBreak(state) : splitParagraph(state, session.formats)),
-					tr => this.run(tr)
+				return this.autoCorrected(
+					state,
+					!extend,
+					autoLinked(
+						session,
+						() => this.run(extend ? lineBreak(state) : splitParagraph(state, session.formats)),
+						tr => this.run(tr)
+					)
 				)
 			case "Tab":
 				return (

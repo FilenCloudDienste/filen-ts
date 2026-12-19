@@ -535,3 +535,145 @@ describe("the tab row's arrow keys", () => {
 		expect(screen.queryByLabelText(label("previewSpreadsheetSheetName"))).toBeNull()
 	})
 })
+
+function shownName(model: SheetGridModel): string | undefined {
+	const { sheets, sheet } = model.getSnapshot()
+
+	return sheets.find(entry => entry.id === sheet)?.name
+}
+
+async function settled(): Promise<void> {
+	await act(async () => {
+		await new Promise(resolve => setTimeout(resolve, 20))
+	})
+}
+
+// jsdom has no DragEvent: a MouseEvent carries the pointer's position and modifier keys a drop reads.
+class TestDragEvent extends MouseEvent {}
+
+function dataTransfer(): { dropEffect: string; effectAllowed: string; setData: () => void } {
+	return { dropEffect: "none", effectAllowed: "all", setData: () => undefined }
+}
+
+function drag(from: string, to: string, init: { clientX?: number; ctrlKey?: boolean } = {}): void {
+	const transfer = dataTransfer()
+	const target = screen.getByRole("tab", { name: to })
+
+	fireEvent.dragStart(screen.getByRole("tab", { name: from }), { dataTransfer: transfer })
+	fireEvent.dragOver(target, { dataTransfer: transfer, ...init })
+	fireEvent.drop(target, { dataTransfer: transfer, ...init })
+}
+
+describe("the sheet tabs dragged", () => {
+	beforeEach(() => {
+		toasts.length = 0
+		vi.stubGlobal("crypto", webcrypto)
+		vi.stubGlobal("DragEvent", TestDragEvent)
+	})
+
+	it("moves a sheet to where its tab is dropped", async () => {
+		const model = await opened()
+
+		show(model)
+		// jsdom lays nothing out: a drop at x 0 is on a tab's first half (before it), past it on its second.
+		drag("One", "Three", { clientX: 1 })
+		await waitFor(() => {
+			expect(names(model)).toEqual(["Two", "Three", "One"])
+		})
+
+		drag("One", "Two", { clientX: 0 })
+		await waitFor(() => {
+			expect(names(model)).toEqual(["One", "Two", "Three"])
+		})
+	})
+
+	it("copies a sheet where its tab is dropped with Ctrl held, and shows the copy", async () => {
+		const model = await opened()
+
+		show(model)
+		drag("One", "Three", { clientX: 0, ctrlKey: true })
+		await waitFor(() => {
+			expect(names(model)).toHaveLength(4)
+		})
+
+		const snapshot = model.getSnapshot()
+
+		expect(names(model)[0]).toBe("One")
+		expect(names(model)[3]).toBe("Three")
+		expect(snapshot.sheets[2]?.id).toBe(snapshot.sheet)
+	})
+
+	it("leaves the order alone when a tab is dropped where it is", async () => {
+		const model = await opened()
+		const command = vi.spyOn(model, "command")
+
+		show(model)
+		drag("Two", "Three", { clientX: 0 })
+		drag("Two", "One", { clientX: 1 })
+		await settled()
+		expect(names(model)).toEqual(["One", "Two", "Three"])
+		expect(command.mock.calls.filter(([sent]) => sent.type === "sheet.move")).toEqual([])
+	})
+})
+
+describe("the sheet tabs grouped", () => {
+	beforeEach(() => {
+		toasts.length = 0
+		vi.stubGlobal("crypto", webcrypto)
+	})
+
+	function groupNames(model: SheetGridModel): string[] {
+		const { sheets, group } = model.getSnapshot()
+
+		return group.map(id => sheets.find(sheet => sheet.id === id)?.name ?? "")
+	}
+
+	it("groups with Shift- and Ctrl-click, makes an entry on every grouped sheet as one step, and ungroups", async () => {
+		const model = await opened()
+
+		show(model)
+		fireEvent.click(screen.getByRole("tab", { name: "Three" }), { shiftKey: true })
+		expect(groupNames(model)).toEqual(["One", "Two", "Three"])
+		fireEvent.click(screen.getByRole("tab", { name: "Two" }), { ctrlKey: true })
+		expect(groupNames(model)).toEqual(["One", "Three"])
+		expect(document.querySelector("[data-sheet-group]")).not.toBeNull()
+
+		const { sheet, sheets } = model.getSnapshot()
+
+		void model.intent()
+		await model.command({ type: "cells.set", sheet, cells: { rows: Uint32Array.of(4), cols: Uint16Array.of(0), inputs: ["grouped"] } })
+
+		const read = async (name: string) => {
+			const id = sheets.find(entry => entry.name === name)?.id ?? -1
+
+			return (await model.session.query("cell", { sheet: id, row: 4, col: 0 })).input
+		}
+
+		expect([await read("One"), await read("Two"), await read("Three")]).toEqual(["grouped", "", "grouped"])
+
+		await model.undo()
+		expect([await read("One"), await read("Three")]).toEqual(["", ""])
+
+		tabMenu("One")
+		await choose("previewSheetUngroup")
+		expect(model.getSnapshot().group).toEqual([])
+	})
+
+	it("ungroups when a sheet outside the group is shown", async () => {
+		const model = await opened()
+
+		show(model)
+		fireEvent.click(screen.getByRole("tab", { name: "Two" }), { ctrlKey: true })
+		expect(groupNames(model)).toEqual(["One", "Two"])
+		fireEvent.click(screen.getByRole("tab", { name: "Two" }))
+		await waitFor(() => {
+			expect(shownName(model)).toBe("Two")
+		})
+		expect(groupNames(model)).toEqual(["One", "Two"])
+		fireEvent.click(screen.getByRole("tab", { name: "Three" }))
+		await waitFor(() => {
+			expect(shownName(model)).toBe("Three")
+		})
+		expect(model.getSnapshot().group).toEqual([])
+	})
+})

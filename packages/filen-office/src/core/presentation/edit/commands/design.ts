@@ -1,5 +1,5 @@
 import type { Background, FillProps, SlideRef } from "../../model"
-import type { DesignOp, InsertedImage } from "../ops"
+import type { DesignOp, InsertedImage, ThemeColorScheme, ThemeFontScheme, ThemeSchemeSlot } from "../ops"
 
 // The Design tab's commands, as the ops they send. Pure and page-safe: they read the deck as the page holds it
 // (OpenInfo, its design info), so the page builds an op without a round trip.
@@ -15,6 +15,10 @@ export interface DesignThemeInfo {
 	// Six hex digits each: the background and text as the master maps them, then accent1–6.
 	readonly colors?: { readonly background: string; readonly text: string; readonly accents: readonly string[] }
 	readonly fonts?: { readonly major: string; readonly minor: string }
+	// Pptx: the theme's twelve colour slots, six hex digits each (what Customize Colors starts from).
+	readonly scheme?: Readonly<Partial<Record<ThemeSchemeSlot, string>>>
+	// The colour and font schemes the user set on the theme, by name (none: the theme's own).
+	readonly custom?: { readonly colors?: string; readonly fonts?: string }
 }
 
 export interface PresentationDesignInfo {
@@ -83,6 +87,16 @@ export function deckThemeOp(theme: DesignThemeInfo, slides: readonly SlideRef[])
 
 export function variantOp(master: SlideRef, variant: number): DesignOp {
 	return { family: "design", kind: "setVariant", master, variant }
+}
+
+// The colours of the master's theme: a scheme, or the theme's own back.
+export function themeColorsOp(master: SlideRef, colors: ThemeColorScheme | "theme"): DesignOp {
+	return { family: "design", kind: "setThemeScheme", master, colors }
+}
+
+// The heading and body fonts of the master's theme: a scheme, or the theme's own back.
+export function themeFontsOp(master: SlideRef, fonts: ThemeFontScheme | "theme"): DesignOp {
+	return { family: "design", kind: "setThemeScheme", master, fonts }
 }
 
 // The master a slide is on, from its layout (SlideRender.layout) and the deck's layouts.

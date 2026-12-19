@@ -1,12 +1,20 @@
+import { unlockOdfPackage, type OdfSealing } from "../../../../core/odf/crypto"
+import { odfPasswordState } from "../../../../core/odf/encryption"
 import { openOdp, type OdpParts } from "../../../../core/odp/read/document"
-import type { Deck } from "../../../../core/presentation/model"
-import type { OpenCapability } from "../../engine"
+import { bytesSource, PRESENTATION_ZIP_LIMITS } from "../../../../core/opc/index"
+import { DEFAULT_PRESENTATION_BUDGETS } from "../../../../core/presentation/budget"
+import { refused, type Deck } from "../../../../core/presentation/model"
+import type { OpenCapability, OpenOutcome, OpenRequest } from "../../engine"
 
 // Opens an OpenDocument presentation (.odp, .otp) into a session, from bytes or a range source. Pages are parsed on
-// demand through the deck's parts (odpParts), which the view capability reads like a PresentationML deck's. An
-// encrypted package is refused "encrypted" (ODF encryption is not opened, as for ODT and ODS).
+// demand through the deck's parts (odpParts), which the view capability reads like a PresentationML deck's. A
+// password-encrypted package (ODF 1.3 Part 2 §4.8–§4.12) asks for its password and is decrypted here, in the worker
+// that keeps the key: the plain package it holds opens like any other, its saves sealed again under the password.
+// An encryption no password opens (OpenPGP keys, the zip's own, a cipher not read) is refused.
 
 const parts = new WeakMap<Deck, OdpParts>()
+const sealings = new WeakMap<Deck, OdfSealing>()
+const passwords = new WeakMap<Deck, string>()
 
 // The parts of a deck this opener opened (the package, the scanned content, the lazy page parse), or undefined.
 export function odpParts(deck: Deck): OdpParts | undefined {
@@ -18,26 +26,87 @@ export function bindOdpParts(deck: Deck, odp: OdpParts): void {
 	parts.set(deck, odp)
 }
 
+// The sealing a password-encrypted deck opened with, which its saves are sealed with, or undefined.
+export function odpSealing(deck: Deck): OdfSealing | undefined {
+	return sealings.get(deck)
+}
+
+// The open password of a password-encrypted deck (its PresentationML copy and PDF export are protected with it).
+export function odpPassword(deck: Deck): string | undefined {
+	return passwords.get(deck)
+}
+
+function opened(request: OpenRequest, deck: Deck, odp: OdpParts, encryption?: { sealing: OdfSealing; password: string }): OpenOutcome {
+	parts.set(deck, odp)
+
+	if (encryption !== undefined) {
+		deck.protection.encrypted = { scheme: "odf" }
+		sealings.set(deck, encryption.sealing)
+		passwords.set(deck, encryption.password)
+	}
+
+	return {
+		kind: "opened",
+		deck,
+		package: {
+			format: "odp",
+			variant: deck.variant,
+			bytes: request.source.size,
+			source: request.source,
+			sourceKind: request.sourceKind,
+			archive: odp.odf.archive,
+			locks: 0,
+			// The session drops the sealing and the open password when it closes.
+			...(encryption === undefined
+				? {}
+				: {
+						release: () => {
+							sealings.delete(deck)
+							passwords.delete(deck)
+						}
+					})
+		}
+	}
+}
+
+async function openEncrypted(request: OpenRequest): Promise<OpenOutcome> {
+	if ((await odfPasswordState(request.source)) !== "password")
+		return refused("unsupportedEncryption", "An encryption this app does not open")
+	if (request.password === undefined) return { kind: "needsPassword" }
+
+	// The decrypted streams held to the limits the deck opens with; a wrong password fails on the check stream alone.
+	const unlocked = await unlockOdfPackage(request.source, request.password, {
+		limits: { ...PRESENTATION_ZIP_LIMITS, maxEntries: DEFAULT_PRESENTATION_BUDGETS.zipEntries }
+	})
+
+	if (!unlocked.ok) {
+		switch (unlocked.reason) {
+			case "wrongPassword":
+				return { kind: "needsPassword" }
+			case "aborted":
+				return refused("aborted", "unlock")
+			case "unsupported":
+				return refused("unsupportedEncryption", unlocked.message)
+			case "damaged":
+				return refused("damagedEncryption", unlocked.message)
+		}
+	}
+
+	const plain = await openOdp(bytesSource(unlocked.bytes))
+
+	if (plain.kind === "refused")
+		// A plain package still encrypted is not what its manifest decrypts to.
+		return plain.reason === "encrypted" ? refused("damagedEncryption", "The decrypted package is encrypted") : plain
+
+	return opened(request, plain.deck, plain.parts, { sealing: unlocked.sealing, password: request.password })
+}
+
 export const openOdpCapability: OpenCapability = {
 	async open(request) {
-		const opened = await openOdp(request.source)
+		const odp = await openOdp(request.source)
 
-		if (opened.kind === "refused") return opened
+		if (odp.kind === "refused") return odp.reason === "encrypted" ? openEncrypted(request) : odp
 
-		parts.set(opened.deck, opened.parts)
-
-		return {
-			kind: "opened",
-			deck: opened.deck,
-			package: {
-				format: "odp",
-				variant: opened.deck.variant,
-				bytes: request.source.size,
-				source: request.source,
-				sourceKind: request.sourceKind,
-				archive: opened.parts.odf.archive,
-				locks: 0
-			}
-		}
+		return opened(request, odp.deck, odp.parts)
 	}
 }

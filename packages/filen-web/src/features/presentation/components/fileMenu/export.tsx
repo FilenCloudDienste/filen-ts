@@ -22,9 +22,11 @@ import { usePresentationImageExport } from "@/features/presentation/hooks/usePre
 import { usePresentationPdfExport } from "@/features/presentation/hooks/usePresentationPdfExport"
 import { usePresentationEditor } from "@/features/presentation/hooks/usePresentationSession"
 import { usePresentationPrint } from "@/features/presentation/print/usePresentationPrint"
+import { PdfaMenuItem } from "@/features/office/components/pdfaMenuItem"
+import { PdfEncryptMenuItem } from "@/features/office/components/pdfEncryptMenuItem"
 
 // Export as PDF (slides, notes pages, handouts of 1, 2, 3, 4, 6 or 9), Export as images (the current slide, or all as a
-// .zip, at a chosen width) and Print. Each reads the open deck as it is now, unsaved edits included. None is offered
+// .zip, at a chosen width) and Print… (its dialog). Each reads the open deck as it is now, unsaved edits included. None is offered
 // where the file may not be downloaded (a link that disallows downloads): a print or an export is a copy of the file.
 
 type PerPage = NonNullable<PdfJobRequest["perPage"]>
@@ -98,9 +100,21 @@ export function PresentationExportItems({ document, current, fileName, downloads
 								))}
 							</DropdownMenuSubContent>
 						</DropdownMenuSub>
+						{print === undefined ? null : (
+							// The print dialog, whose Save as PDF exports the slides chosen there.
+							<DropdownMenuItem
+								onClick={() => {
+									print(current)
+								}}
+							>
+								{t("previewPptxExportPdfChoose")}
+							</DropdownMenuItem>
+						)}
+						<DropdownMenuSeparator />
+						<PdfaMenuItem isProtected={info?.protection.encrypted === true} />
+						<PdfEncryptMenuItem />
 						{hidden ? (
 							<>
-								<DropdownMenuSeparator />
 								<DropdownMenuCheckboxItem
 									checked={includeHidden}
 									onCheckedChange={checked => {
@@ -179,7 +193,11 @@ export function PresentationExportItems({ document, current, fileName, downloads
 				</DropdownMenuSub>
 			)}
 			{print === undefined ? null : (
-				<DropdownMenuItem onClick={print}>
+				<DropdownMenuItem
+					onClick={() => {
+						print(current)
+					}}
+				>
 					<PrinterIcon />
 					{t("previewPptxExportPrint")}
 				</DropdownMenuItem>

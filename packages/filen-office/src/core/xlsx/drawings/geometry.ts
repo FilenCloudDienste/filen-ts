@@ -1,5 +1,5 @@
 import { axisEntryAt, entriesBefore, entryCount } from "../../sheet/axisRuns"
-import { AxisFlag, type SheetAxisLayout } from "../../sheet/protocol"
+import { AxisFlag, SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetAxisLayout } from "../../sheet/protocol"
 import { EMU_PER_PX, type DrawingAnchor, type DrawingMarker } from "./anchor"
 
 // Where an anchor's edges lie on the sheet, in EMU from its top left, through the sheet's row and column sizes (a
@@ -68,5 +68,46 @@ export function anchorBox(anchor: DrawingAnchor, rows: SheetAxisPositions, cols:
 
 			return { ...from, cx: Math.max(0, to.x - from.x), cy: Math.max(0, to.y - from.y) }
 		}
+	}
+}
+
+// The index whose span holds `at` (EMU, at least 0) and the offset into it: the last index starting at or before it, so
+// an edge past hidden entries lies in the next shown one.
+function spanAt(axis: SheetAxisPositions, at: number, limit: number): { index: number; offset: number } {
+	let low = 0
+	let high = limit - 1
+
+	while (low < high) {
+		const middle = (low + high + 1) >> 1
+
+		if (axis.start(middle) <= at) low = middle
+		else high = middle - 1
+	}
+
+	return { index: low, offset: Math.max(0, Math.min(at - axis.start(low), axis.size(low))) }
+}
+
+function markerAt(rows: SheetAxisPositions, cols: SheetAxisPositions, x: number, y: number): DrawingMarker {
+	const col = spanAt(cols, x, SHEET_MAX_COLS)
+	const row = spanAt(rows, y, SHEET_MAX_ROWS)
+
+	return { row: row.index, col: col.index, rowOff: row.offset, colOff: col.offset }
+}
+
+// The anchor of the same kind as `like` (and its editAs) that puts an object in `box` (EMU, from A1's top left; an edge
+// before the sheet's start lies on it).
+export function boxAnchor(like: DrawingAnchor, box: AnchorBox, rows: SheetAxisPositions, cols: SheetAxisPositions): DrawingAnchor {
+	const x = Math.max(0, Math.round(box.x))
+	const y = Math.max(0, Math.round(box.y))
+	const cx = Math.max(0, Math.round(box.cx))
+	const cy = Math.max(0, Math.round(box.cy))
+
+	switch (like.mode) {
+		case "absolute":
+			return { mode: "absolute", x, y, cx, cy }
+		case "oneCell":
+			return { mode: "oneCell", from: markerAt(rows, cols, x, y), cx, cy }
+		case "twoCell":
+			return { mode: "twoCell", editAs: like.editAs, from: markerAt(rows, cols, x, y), to: markerAt(rows, cols, x + cx, y + cy) }
 	}
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useEffectEvent, useState } from "react"
 import { driveItemName } from "@filen/shared"
 import type { SheetEncryptionRefusal, SheetFileKind, SheetOpened, SheetOpenResult } from "@filen/office/core/sheet"
 import { type DriveItem } from "@/features/drive/lib/item"
@@ -9,7 +9,7 @@ import { spreadsheetSaveFormat } from "@/features/spreadsheet/lib/fileKind"
 import { openSheet } from "@/features/spreadsheet/lib/sheetHosts"
 import { SheetEventRelay } from "@/features/spreadsheet/lib/sheetEvents"
 import { withWorkbookDigit } from "@/features/spreadsheet/lib/sheetDigitWidth"
-import { sheetKindOf } from "@/features/spreadsheet/lib/sheetKind"
+import { openedSheetKind, sheetKindOf } from "@/features/spreadsheet/lib/sheetKind"
 import { log } from "@/lib/log"
 import { type ErrorDTO } from "@/lib/sdk/errors"
 
@@ -87,6 +87,9 @@ export function useSheetSession(item: DriveItem, documentKey: string): SheetSess
 	const [opened, setOpened] = useState<{ bytes: Uint8Array; writeUnlocked: boolean; state: Opened } | null>(null)
 	const source = bytes.status === "success" ? bytes.bytes : null
 	const unlockedWrite = writeUnlocked?.source === source && writeUnlocked.key === documentKey
+	// The live name (a rename keeps the session), which CELL("filename") gives.
+	const fileName = driveItemName(item)
+	const openingName = useEffectEvent(() => fileName)
 
 	useEffect(() => {
 		if (source === null) {
@@ -121,7 +124,14 @@ export function useSheetSession(item: DriveItem, documentKey: string): SheetSess
 				})
 				.then(measured => {
 					if (live) {
-						show({ status: "ready", id: newSessionId(), handle: { ...measured, events }, kind, unnamed, format })
+						show({
+							status: "ready",
+							id: newSessionId(),
+							handle: { ...measured, events },
+							kind: openedSheetKind(kind, measured.info.kind),
+							unnamed,
+							format
+						})
 					}
 				})
 		}
@@ -171,7 +181,11 @@ export function useSheetSession(item: DriveItem, documentKey: string): SheetSess
 
 		const copy = file.slice()
 
-		openSheet(copy, { kind, writeUnlocked: unlockedWrite, signal: leaving.signal }, events.emit).then(
+		openSheet(
+			copy,
+			{ kind, writeUnlocked: unlockedWrite, signal: leaving.signal, settings: { fileName: openingName() } },
+			events.emit
+		).then(
 			result => {
 				if (!live) {
 					if (result.kind === "opened") {
@@ -226,6 +240,12 @@ export function useSheetSession(item: DriveItem, documentKey: string): SheetSess
 			close?.()
 		}
 	}, [source, extension, typeSaysTsv, format, unlockedWrite])
+
+	const readySession = opened?.state.status === "ready" ? opened.state.handle.session : null
+
+	useEffect(() => {
+		readySession?.configure({ fileName })
+	}, [readySession, fileName])
 
 	if (bytes.status === "error") {
 		return { status: "error", dto: bytes.dto, retry: bytes.refetch }

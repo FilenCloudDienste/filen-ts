@@ -21,6 +21,7 @@ export type DocxCommandInput =
 	| "equation"
 	| "pageSetup"
 	| "sectionBreak"
+	| "watermark"
 
 // Where contextual menus offer a command.
 export type DocxCommandContext = "table" | "drawing" | "control" | "comment" | "revision" | "header" | "note"
@@ -160,7 +161,8 @@ const VERBATIM_TEXT: ReadonlySet<string> = new Set([
 	"control.text",
 	"control.items",
 	"drawing.altText",
-	"image.insert"
+	"image.insert",
+	"page.watermark"
 ])
 
 function carriesXmlText(value: unknown, depth: number): boolean {

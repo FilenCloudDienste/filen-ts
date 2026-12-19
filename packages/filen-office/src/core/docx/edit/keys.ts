@@ -77,7 +77,9 @@ const UNBOUND_COMMANDS: ReadonlySet<DocxEditorCommandType> = new Set<DocxEditorC
 	"toc.update",
 	"table.insert",
 	"insert.symbol",
-	"page.setup"
+	"page.setup",
+	// Word's Ctrl+Shift+Enter is a presentation's Start Slide Show on a Mac: unbound until a user binds it.
+	"insert.columnBreak"
 ])
 
 // Word's Copy and Paste Formatting (Ctrl+Shift+C and V) are a browser's inspector and plain paste: the desktop app's.

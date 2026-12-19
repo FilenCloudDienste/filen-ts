@@ -86,11 +86,14 @@ import { previewSheetNotes } from "@/locales/en/previewSheet/notes"
 import { previewSheetClipboard } from "@/locales/en/previewSheet/clipboard"
 import { previewSheetSortFilter } from "@/locales/en/previewSheet/sortFilter"
 import { previewSheetDataTools } from "@/locales/en/previewSheet/dataTools"
+import { previewSheetWhatIf } from "@/locales/en/previewSheet/whatIf"
 import { previewSheetFormula } from "@/locales/en/previewSheet/formula"
 import { previewSheetTouch } from "@/locales/en/previewSheet/touch"
 import { previewSheetPrint } from "@/locales/en/previewSheet/print"
 import { previewSheetFormats } from "@/locales/en/previewSheet/formats"
 import { previewSheetObjects } from "@/locales/en/previewSheet/objects"
+import { previewSheetSparklines } from "@/locales/en/previewSheet/sparklines"
+import { previewSheetSlicers } from "@/locales/en/previewSheet/slicers"
 import { previewSheetCharts } from "@/locales/en/previewSheet/charts"
 import { previewSheetPivot } from "@/locales/en/previewSheet/pivot"
 import { previewSheetNames } from "@/locales/en/previewSheet/names"
@@ -110,6 +113,7 @@ import { previewPdfFillSign } from "@/locales/en/previewPdf/fillSign"
 import { previewPdfTextEdit } from "@/locales/en/previewPdf/textEdit"
 import { previewPdfSigning } from "@/locales/en/previewPdf/signing"
 import { previewPdfOcr } from "@/locales/en/previewPdf/ocr"
+import { previewPdfExport } from "@/locales/en/previewPdf/export"
 import { previewPdfRedaction } from "@/locales/en/previewPdf/redaction"
 import { previewPdfShell } from "@/locales/en/previewPdf/shell"
 import { previewPdfNotices } from "@/locales/en/previewPdf/notices"
@@ -173,7 +177,7 @@ export const preview = {
 	previewDiscardAction: "Discard",
 	/** Toast — the editor's content could not be read for saving (the spreadsheet could not be written out) */
 	previewSaveFailed: "This file couldn't be saved.",
-	/** Toast shown after a save fails because the file's own parent directory no longer exists — the editor locks read-only for the rest of this session (mobile parity: retrying against the same broken parent would only fail again); every other save failure keeps the editor open for a retry instead */
+	/** Toast shown after a save fails because the file's own parent directory no longer exists — the editor locks read-only for the rest of this session (retrying against the same broken parent would only fail again); every other save failure keeps the editor open for a retry instead */
 	previewReadOnlyAfterSaveFailure: "This file is now read-only — saving failed and can't be retried until you reopen it.",
 
 	// ── Changes made elsewhere ───────────────────────────────────────────────
@@ -482,6 +486,46 @@ export const preview = {
 	previewDocxFindMatchCase: "Match case",
 	/** Docx viewer — find bar toggle: only matches that are whole words, not part of a longer word (Word's "Find whole words only") */
 	previewDocxFindWholeWords: "Find whole words only",
+	/** Docx editor — find bar menu button (and its tooltip) with how the search text is read and the special characters to insert */
+	previewDocxFindOptions: "Search options",
+	/** Docx editor — heading of the search options' choice of how the search text is read */
+	previewDocxFindSyntax: "Search for",
+	/** Docx editor — search option: the text as typed, apart from special characters such as ^p (Word's default) */
+	previewDocxFindSyntaxLiteral: "Text",
+	/** Docx editor — search option: Word's wildcards (? any character, * any text, [a-z] one of a set) */
+	previewDocxFindSyntaxWildcards: "Use wildcards",
+	/** Docx editor — search option: the search text is a regular expression */
+	previewDocxFindSyntaxRegex: "Regular expressions",
+	/** Docx editor — search options submenu inserting a special character code into the find field */
+	previewDocxFindSpecialFind: "Special character in Find",
+	/** Docx editor — search options submenu inserting a special character code into the replace field */
+	previewDocxFindSpecialReplace: "Special character in Replace",
+	/** Docx editor — special character: the end of a paragraph (Word's ^p) */
+	previewDocxFindSpecialParagraph: "Paragraph mark",
+	/** Docx editor — special character: a tab (Word's ^t) */
+	previewDocxFindSpecialTab: "Tab character",
+	/** Docx editor — special character: a line break within a paragraph (Shift+Enter, Word's ^l) */
+	previewDocxFindSpecialLineBreak: "Manual line break",
+	/** Docx editor — special character: a page break (Word's ^m) */
+	previewDocxFindSpecialPageBreak: "Manual page break",
+	/** Docx editor — special character matching any one character */
+	previewDocxFindSpecialAnyCharacter: "Any character",
+	/** Docx editor — special character matching any digit */
+	previewDocxFindSpecialAnyDigit: "Any digit",
+	/** Docx editor — special character matching any letter */
+	previewDocxFindSpecialAnyLetter: "Any letter",
+	/** Docx editor — special character matching spaces and tabs */
+	previewDocxFindSpecialWhiteSpace: "White space",
+	/** Docx editor — special character matching a footnote reference mark */
+	previewDocxFindSpecialFootnote: "Footnote mark",
+	/** Docx editor — special character matching an endnote reference mark */
+	previewDocxFindSpecialEndnote: "Endnote mark",
+	/** Docx editor — special character matching a picture or other graphic in the text */
+	previewDocxFindSpecialGraphic: "Graphic",
+	/** Docx editor — special character in the replacement: the text that was found */
+	previewDocxFindSpecialFoundText: "Find what text",
+	/** Docx editor — shown beside the find field (and announced) when the search text is not a valid wildcard search or regular expression */
+	previewDocxFindInvalid: "Invalid search",
 	/** Docx viewer — find bar button closing the field (also Escape) */
 	previewDocxFindClose: "Close find",
 	/** Docx viewer — toolbar menu (and its tooltip) choosing how comments and tracked changes show, as Word's "Display for Review" */
@@ -1302,11 +1346,14 @@ export const preview = {
 	...previewSheetClipboard,
 	...previewSheetSortFilter,
 	...previewSheetDataTools,
+	...previewSheetWhatIf,
 	...previewSheetFormula,
 	...previewSheetTouch,
 	...previewSheetPrint,
 	...previewSheetFormats,
 	...previewSheetObjects,
+	...previewSheetSparklines,
+	...previewSheetSlicers,
 	...previewSheetCharts,
 	...previewSheetPivot,
 	...previewSheetNames,
@@ -1332,6 +1379,7 @@ export const preview = {
 	...previewPdfTextEdit,
 	...previewPdfSigning,
 	...previewPdfOcr,
+	...previewPdfExport,
 	...previewPdfRedaction,
 	...previewPdfShell,
 	...previewPdfNotices,

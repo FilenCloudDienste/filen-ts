@@ -31,6 +31,14 @@ function monthNames(language: string, month: "long" | "short"): string[] {
 	})
 }
 
+// Twelve names, January first, standing alone; null where they are the names a date writes (most languages).
+function aloneMonthNames(language: string, month: "long" | "short", inDate: readonly string[]): string[] | null {
+	const alone = formatter(language, { month })
+	const names = Array.from({ length: 12 }, (_, i) => alone.format(Date.UTC(2000, i, 15)))
+
+	return names.some((name, i) => name !== inDate[i] && !/^\d*$/.test(name)) ? names : null
+}
+
 // Seven names, Sunday first.
 function dayNames(language: string, weekday: "long" | "short"): string[] {
 	const format = formatter(language, { weekday })
@@ -122,6 +130,8 @@ export function numFmtLocaleOf(language: string, decimal: string, group: string)
 			days: dayNames(language, "long"),
 			daysShort: dayNames(language, "short")
 		}
+		const monthsAlone = aloneMonthNames(language, "long", names.months)
+		const monthsShortAlone = aloneMonthNames(language, "short", names.monthsShort)
 		const clock = formatter(language, { hour: "numeric", hour12: true })
 
 		return {
@@ -129,6 +139,8 @@ export function numFmtLocaleOf(language: string, decimal: string, group: string)
 			decimal,
 			group,
 			...names,
+			...(monthsAlone !== null && { monthsAlone }),
+			...(monthsShortAlone !== null && { monthsShortAlone }),
 			am: partOf(clock, SAMPLE, "dayPeriod") ?? NUMFMT_EN_US.am,
 			pm: partOf(clock, SAMPLE + 12 * 3_600_000, "dayPeriod") ?? NUMFMT_EN_US.pm,
 			shortDate: codeOf(formatter(language, { year: "numeric", month: "numeric", day: "numeric" }), names),

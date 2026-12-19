@@ -23,6 +23,8 @@ export interface SlideRailProps {
 	// `section`: the name of the section this slide starts, for its accessible name.
 	readonly slideLabel: (index: number, count: number, hidden: boolean, section?: string) => string
 	readonly orientation?: "vertical" | "horizontal"
+	// A grid (the Slide Sorter): as many columns as the width holds, each item its number beside its thumbnail.
+	readonly layout?: "list" | "grid"
 	// CSS px.
 	readonly thumbWidth?: number
 	readonly overscan?: number
@@ -41,6 +43,9 @@ export interface SlideRailProps {
 
 export const DEFAULT_THUMB_WIDTH = 160
 export { RAIL_ITEM_GAP }
+// What an item adds to its thumbnail's width (presentation.css .fo-slide-rail-item: 4px and 8px padding, the 1.75em
+// number at 12px, a 6px gap).
+export const RAIL_ITEM_CHROME = 4 + 21 + 6 + 8
 // A section header's extent along the rail (px).
 export const RAIL_HEADER_EXTENT = 28
 export const RAIL_HEADER_EXTENT_HORIZONTAL = 24
@@ -57,6 +62,7 @@ export function SlideRail({
 	label,
 	slideLabel,
 	orientation,
+	layout,
 	thumbWidth,
 	overscan,
 	className,
@@ -133,6 +139,7 @@ export function SlideRail({
 			}}
 			thumbsVersion={thumbs}
 			orientation={vertical ? "vertical" : "horizontal"}
+			{...(layout === "grid" && vertical ? { layout: "grid" as const, cellChrome: RAIL_ITEM_CHROME } : {})}
 			thumbWidth={thumbWidth ?? DEFAULT_THUMB_WIDTH}
 			overscan={overscan ?? 3}
 			{...(className === undefined ? {} : { className })}

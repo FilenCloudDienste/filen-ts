@@ -12,11 +12,11 @@ import {
 import { Region } from "../../core/docx/layout/index"
 import type { DocxKeyBindings, HitResult, ObjectHit, ObjectHitKind, PagedEditor } from "../../core/docx/paged/index"
 import type { PastedContent } from "./edit/clipboard"
-import { EditSink } from "./edit/sink"
+import { DOCX_READING_LABELS, EditSink, type DocxReadingLabels } from "./edit/sink"
 import { EditSurface, type DocxEditorMark } from "./edit/surface"
 import { DOCX_MARK_LABELS, type DocxMarkLabels } from "./paint/marks"
 import { unitDragSelection } from "./edit/unitDrag"
-import type { DocxDocument } from "./store"
+import { pageColorStyle, type DocxDocument } from "./store"
 import {
 	anchoredScrollTop,
 	pageAt,
@@ -58,6 +58,10 @@ export interface DocxEditorHandle {
 	selectAll(): boolean
 	// The element that scrolls the pages (overlays an app places over them follow its scroll events).
 	scrollElement(): HTMLElement | null
+	// Where page `index` is on screen (client px), also while it is scrolled out of view and not drawn.
+	pageClientRect(
+		index: number
+	): { readonly left: number; readonly top: number; readonly width: number; readonly height: number } | undefined
 }
 
 export interface ClientPoint {
@@ -135,6 +139,8 @@ export interface DocxEditorProps {
 	readonly overlays?: (page: DocxPageOverlay) => ReactNode
 	// The words formatting marks label breaks with (PagedEditor.formattingMarks shows them), English by default.
 	readonly markLabels?: DocxMarkLabels
+	// The words a screen reader announces note and comment references with, English by default.
+	readonly readingLabels?: DocxReadingLabels
 	readonly ref?: Ref<DocxEditorHandle>
 }
 
@@ -339,7 +345,11 @@ export function DocxEditor(props: DocxEditorProps) {
 		if (interactions === undefined) return false
 
 		const point = pointAt(event.clientX, event.clientY)
-		const hit = point === undefined ? undefined : editor.hitObject(point.index, point.x, point.y, zoom)
+		// Only the kinds the app acts on are looked for: one it leaves alone never hides one it takes under it.
+		const hit =
+			point === undefined
+				? undefined
+				: editor.hitObject(point.index, point.x, point.y, zoom, kind => interactions[kind] !== undefined)
 		const handler = hit === undefined ? undefined : interactions[hit.kind]
 
 		if (point === undefined || hit === undefined || handler === undefined) return false
@@ -445,7 +455,19 @@ export function DocxEditor(props: DocxEditorProps) {
 		deleteSelection: () => sinkRef.current?.deleteSelection() ?? false,
 		paste: content => sinkRef.current?.paste(content) ?? false,
 		selectAll: () => sinkRef.current?.selectAll() ?? false,
-		scrollElement: () => containerRef.current
+		scrollElement: () => containerRef.current,
+		pageClientRect(index) {
+			const content = contentRef.current?.getBoundingClientRect()
+
+			if (content === undefined || index < 0 || index >= count) return undefined
+
+			return {
+				left: content.left + leftOf(index),
+				top: content.top + (layout.tops[index] ?? 0),
+				width: layout.widths[index] ?? 0,
+				height: layout.heights[index] ?? 0
+			}
+		}
 	}))
 
 	// Handlers the input view calls back read the current render's layout.
@@ -532,6 +554,7 @@ export function DocxEditor(props: DocxEditorProps) {
 		const sink = new EditSink(editor, host, {
 			label: props.label,
 			...(props.describedBy === undefined ? {} : { describedBy: props.describedBy }),
+			...(props.readingLabels === undefined ? {} : { readingLabels: props.readingLabels }),
 			readOnly: readOnlyRef.current,
 			apple: props.apple === true,
 			desktop: props.desktop === true,
@@ -580,6 +603,7 @@ export function DocxEditor(props: DocxEditorProps) {
 		readOnlyRef.current = props.readOnly === true
 		sinkRef.current?.setReadOnly(props.readOnly === true)
 		sinkRef.current?.setLabels(props.label, props.describedBy)
+		sinkRef.current?.setReadingLabels(props.readingLabels ?? DOCX_READING_LABELS)
 		caretClientRectRef.current = caretClientRect
 		pageMoveRef.current = pageMove
 		onFindRef.current = props.onFind
@@ -1028,7 +1052,7 @@ export function DocxEditor(props: DocxEditorProps) {
 				<div
 					ref={contentRef}
 					className="fo-docx-pages-content"
-					style={{ height: layout.total, width: layout.contentWidth }}
+					style={{ height: layout.total, width: layout.contentWidth, ...pageColorStyle(document.pageColor) }}
 				>
 					{pages}
 				</div>

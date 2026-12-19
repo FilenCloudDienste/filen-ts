@@ -243,7 +243,8 @@ export function morphShapes(
 	const own = new Map<number, { first: SlideLayer; count: number }>()
 
 	for (const layer of render.layers) {
-		if (layer.shape.slide !== render.ref || layer.box === undefined) continue
+		// An effects-only layer draws nothing of the object's own (its shape, its count of layers).
+		if (layer.shape.slide !== render.ref || layer.box === undefined || layer.effectsOnly === true) continue
 		if (!boxes.has(layer.box.id)) boxes.set(layer.box.id, layer.box)
 
 		// The object's own drawing (a group's children draw theirs on their own layers).

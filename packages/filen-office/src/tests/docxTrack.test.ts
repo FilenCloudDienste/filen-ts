@@ -1222,6 +1222,7 @@ describe("docx tracked changes: recording details", () => {
 				pageBreakBefore: null,
 				widowControl: null,
 				contextualSpacing: null,
+				bidi: null,
 				outlineLevel: null,
 				shading: null
 			})

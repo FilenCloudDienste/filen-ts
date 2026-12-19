@@ -149,6 +149,16 @@ export const settingsOffice = {
 	/** Settings > Office — automatic lists switch description; "1. " and "- " are what the user types, keep them as written */
 	settingsOfficeAutoListsDescription:
 		"Typing 1. or - and a space at the start of a paragraph starts a list. Applies to documents opened afterwards.",
+	/** Settings > Office — switch: Word's AutoCorrect "Replace text as you type" ((c) becomes ©, teh becomes the), with dashes, fractions and ordinals */
+	settingsOfficeAutoReplace: "Replace text as you type",
+	/** Settings > Office — replace text switch description; "(c)", "©", "--" and "1/2" are what the user types or gets, keep them as written */
+	settingsOfficeAutoReplaceDescription:
+		"Common typing errors and symbols such as (c) become ©, -- a dash and 1/2 ½. Applies to documents opened afterwards.",
+	/** Settings > Office — switch: Word's AutoCorrect "Capitalize first letter of sentences" and "Correct TWo INitial CApitals" */
+	settingsOfficeAutoCapitalize: "Capitalize sentences and correct two initial capitals",
+	/** Settings > Office — capitalization switch description */
+	settingsOfficeAutoCapitalizeDescription:
+		"The first letter of a sentence becomes a capital, and THe becomes The. Applies to documents opened afterwards.",
 
 	// ── Editor layout (this device) ──────────────────────────────────────────
 	/** Settings > Office — group title: how the editors are laid out */

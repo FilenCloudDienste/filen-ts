@@ -69,6 +69,9 @@ import { presentationTextLabels } from "@/features/presentation/components/ribbo
 import { TextLinkHost } from "@/features/presentation/components/ribbon/homeTextControls"
 import { RibbonDialogsHost } from "@/features/presentation/components/ribbon/ribbonDialogs"
 import { PresentationSlideRail } from "@/features/presentation/components/slideRail"
+import { PresentationSlideSorter } from "@/features/presentation/components/slideSorter"
+import { sorterThumbWidth } from "@/features/presentation/lib/slideSorter"
+import { PresentationOutline } from "@/features/presentation/components/outlineView"
 import { MasterViewBar, PresentationMasterRail } from "@/features/presentation/components/masterView"
 import { useMasterView } from "@/features/presentation/hooks/useMasterView"
 import { levelLabel, levelName } from "@/features/presentation/lib/masterView"
@@ -88,15 +91,17 @@ import {
 	type PresentationEditing,
 	type PresentationEditor as Editor,
 	type PresentationEditorScope,
-	type PresentationMasterView
+	type PresentationMasterView,
+	type PresentationViewMode
 } from "@/features/presentation/hooks/usePresentationSession"
 import { useDeckPresentation, type DeckKeyEvent } from "@/features/presentation/hooks/useDeckPresentation"
 import { presentationEditorKey } from "@/features/presentation/lib/keymap/editor"
 import { onFormatKey } from "@/features/presentation/lib/formatKeys"
-import type { PresentationZoomChange } from "@/features/presentation/lib/zoom"
+import { presentationZoom, type PresentationZoom, type PresentationZoomChange } from "@/features/presentation/lib/zoom"
 import { usePresentationZoom } from "@/features/presentation/hooks/usePresentationZoom"
 import { PresentationStatusZoom } from "@/features/presentation/components/ribbon/view"
 import { usePresentationTextBindings } from "@/features/presentation/lib/keymap/text"
+import { usePresentationPrintSlide } from "@/features/presentation/print/usePresentationPrint"
 import { DocxFindField } from "@/features/preview/components/docxToolbar"
 import { keyForEditor } from "@/lib/keymap/dialogGuard"
 import { useEditorLayerKeys } from "@/lib/keymap/editorLayerKeys"
@@ -108,6 +113,7 @@ import { IN_EDITORS, useAction } from "@/lib/keymap/useAction"
 import type { PreviewKey } from "@/lib/i18n"
 import { PresentationMotionPaths } from "@/features/presentation/components/ribbon/motionPaths"
 import { PresentationShapeDrawing } from "@/features/presentation/components/ribbon/shapeDrawing"
+import { PresentationShapePoints } from "@/features/presentation/components/ribbon/shapePoints"
 import { usePresentationActiveDocument } from "@/features/presentation/hooks/usePresentationActiveDocument"
 import { slideTransform } from "@/features/presentation/lib/slideTransformHost"
 import { SelectionTransformRoot } from "@/features/assistant/transform/selectionTransform"
@@ -234,7 +240,8 @@ function PresentationRibbon({
 	file,
 	status,
 	replacement,
-	masterView
+	masterView,
+	masterLevel
 }: {
 	editable: boolean
 	info: PresentationDocument["info"]
@@ -253,6 +260,8 @@ function PresentationRibbon({
 	replacement: ReactNode
 	// The Slide Master view is open.
 	masterView: boolean
+	// What it shows.
+	masterLevel: "master" | "layout" | undefined
 }) {
 	const { t } = useTranslation("preview")
 	// The context's: the default namespace's, as the group files are given it (they pass ns: "preview").
@@ -266,6 +275,7 @@ function PresentationRibbon({
 		selection: kinds,
 		t: groupT,
 		masterView,
+		...(masterLevel === undefined ? {} : { masterLevel }),
 		...(editor === undefined ? {} : { editor })
 	}
 	// A tab with nothing to offer here (its slice has no commands yet, or none for a deck that can only be viewed) is
@@ -515,6 +525,13 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 	const canvasRef = useRef<HTMLDivElement | null>(null)
 	// The slide view's zoom, and Ctrl/Cmd+wheel (a trackpad pinch) on the slide, as the document editor's page.
 	const { scale, setScale, zoomMode, zoomBy } = usePresentationZoom(canvasRef)
+	// View ▸ Presentation Views, and the Slide Sorter's own zoom (its thumbnails' size; fit: 100%).
+	const [viewMode, setViewMode] = useState<PresentationViewMode>("normal")
+	const [sorterZoom, setSorterZoom] = useState<PresentationZoom>("fit")
+	const sorterScale = sorterZoom === "fit" ? 1 : sorterZoom
+	const sorterZoomBy = (change: PresentationZoomChange): void => {
+		setSorterZoom(previous => presentationZoom(previous, previous === "fit" ? 1 : previous, change))
+	}
 	const rootRef = useRef<HTMLDivElement | null>(null)
 	const info = deck.info
 	const reasons = presentationViewOnlyReasons(
@@ -542,6 +559,7 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 	const transformHost = slideTransform(text, () => editable)
 
 	usePresentationActiveDocument(deck, index, editor.editable, transformHost, text)
+	usePresentationPrintSlide(deck.session, editor.currentRef)
 
 	// The Slide Master view's rename dialog.
 	const [renaming, setRenaming] = useState(false)
@@ -559,6 +577,7 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 		...masterView,
 		open: () => {
 			setEditingText(undefined)
+			setViewMode("normal")
 			masterView.open()
 			setSelectedTab("slideMaster")
 		},
@@ -569,6 +588,19 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 		}
 	}
 	const inMaster = masterView.ref !== undefined
+	// The Outline view and the Slide Sorter show a deck with slides, outside the Slide Master view.
+	const sorter = viewMode === "sorter" && !inMaster && count > 0
+	const outline = viewMode === "outline" && !inMaster && count > 0
+	const viewZoomBy = sorter ? sorterZoomBy : zoomBy
+	const setMode = (next: PresentationViewMode): void => {
+		setEditingText(undefined)
+
+		if (inMaster) master.close()
+		// The slide's objects are not shown in the Slide Sorter: none stays selected for the ribbon.
+		if (next === "sorter") shapes.clear()
+
+		setViewMode(next)
+	}
 
 	// The view is offered only at desktop width: a window narrowed to phone width while it is open closes it.
 	if (phone && inMaster) master.close()
@@ -821,7 +853,7 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 	useEditorLayerKeys(rootRef, (event, root) => {
 		if (show.onKey(event) || onPaneKey(event, root, focusCanvas)) return
 
-		onEditorKey(event, editor, overrides, zoomBy, selectionPane, focusCanvas, master)
+		onEditorKey(event, editor, overrides, viewZoomBy, selectionPane, focusCanvas, master)
 	})
 
 	const scope: PresentationEditorScope = {
@@ -838,13 +870,18 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 			startShow: show.startShow,
 			startShowFrom: show.startShowFrom,
 			startPresenter: show.startPresenter,
+			startRehearsal: show.startRehearsal,
 			save: () => {
 				onSave()
 			},
 			askSection: setSectionDialog,
 			openFind,
-			zoom: { scale, fit: zoomMode === "fit", set: zoomBy },
-			master
+			zoom: sorter
+				? { scale: sorterScale, fit: sorterZoom === "fit", set: sorterZoomBy }
+				: { scale, fit: zoomMode === "fit", set: zoomBy },
+			master,
+			mode: viewMode,
+			setMode
 		}
 	}
 	const session = deck.session
@@ -961,7 +998,7 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 					)
 						return
 
-					onEditorKey(event, editor, overrides, zoomBy, selectionPane, focusCanvas, master)
+					onEditorKey(event, editor, overrides, viewZoomBy, selectionPane, focusCanvas, master)
 					onPageKey(event, show.showing, step => {
 						if (!inMaster) {
 							go(step === "first" ? 0 : step === "last" ? count - 1 : index + step)
@@ -1001,6 +1038,7 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 					status={status}
 					replacement={replacement}
 					masterView={inMaster}
+					masterLevel={masterView.level?.kind}
 				/>
 				{inMaster ? <MasterViewBar /> : null}
 				<LegacyPresentationBar
@@ -1019,6 +1057,39 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 							levels={masterView.levels}
 							master={master}
 							onCommandKey={event => onMasterRailKey(event, editor, master, overrides)}
+						/>
+					) : sorter ? (
+						<SlideListContextMenu>
+							<PresentationSlideSorter
+								document={deck}
+								store={store}
+								current={index}
+								thumbWidth={sorterThumbWidth(sorterScale, phone)}
+								onSelect={editor.go}
+								onOpen={at => {
+									editor.go(at)
+									setViewMode("normal")
+									// Once the slide is shown again.
+									requestAnimationFrame(focusCanvas)
+								}}
+								{...(editor.editable
+									? {
+											edit: {
+												selected: editor.selectedIndices,
+												onExtend: editor.extend,
+												onMove: editor.slides.moveTo,
+												onCommandKey: event => onRailKey(event, editor, overrides)
+											}
+										}
+									: {})}
+							/>
+						</SlideListContextMenu>
+					) : outline ? (
+						<PresentationOutline
+							deck={deck}
+							editor={editor}
+							current={index}
+							phone={phone}
 						/>
 					) : railOpen && count > 0 ? (
 						<SlideListContextMenu>
@@ -1040,17 +1111,18 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 							/>
 						</SlideListContextMenu>
 					) : null}
-					{show.showing ? null : (
+					{show.showing || sorter ? null : (
 						<SmartArtTextPane
 							editor={slideEditor}
 							editable={editor.editable}
 							phone={phone}
 						/>
 					)}
+					{/* Kept mounted under the Slide Sorter (and the Outline view at phone widths), so the slide comes back as it was. */}
 					<SelectionTransformRoot
 						host={transformHost}
 						readOnly={!editable}
-						className="flex min-h-0 min-w-0 flex-1 flex-col"
+						className={sorter || (outline && phone) ? "hidden" : "flex min-h-0 min-w-0 flex-1 flex-col"}
 					>
 						<SlideCanvasContextMenu
 							editor={slideEditor}
@@ -1131,6 +1203,10 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 														editor={slideEditor}
 														scale={scale}
 													/>
+													<PresentationShapePoints
+														editor={slideEditor}
+														scale={scale}
+													/>
 													<div
 														ref={setMediaControls}
 														className="pointer-events-none absolute inset-0"
@@ -1203,14 +1279,14 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 							/>
 						) : null}
 					</SelectionTransformRoot>
-					{show.showing || inMaster ? null : (
+					{show.showing || inMaster || sorter ? null : (
 						<AnimationPane
 							editor={slideEditor}
 							editable={editor.editable}
 							phone={phone}
 						/>
 					)}
-					{show.showing || inMaster ? null : (
+					{show.showing || inMaster || sorter ? null : (
 						<PresentationCommentsPane
 							editor={slideEditor}
 							editable={editor.editable}
@@ -1218,7 +1294,7 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 						/>
 					)}
 					{/* Docked right of the slide, as PowerPoint's. */}
-					{show.showing ? null : (
+					{show.showing || sorter ? null : (
 						<SelectionPane
 							editor={slideEditor}
 							store={selectionPane}

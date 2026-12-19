@@ -6,7 +6,9 @@ import { pptxSpliceWriter } from "../core/pptx/write/save"
 import type { PptxSnapshot, SpliceWriter } from "../core/pptx/write/types"
 import { SERVICES, type CallContext, type EngineSession, type OpenedPackage } from "../dom/presentation/engine"
 import { pptxParts, openPptxCapability } from "../dom/presentation/engine/open/pptx"
-import { editCapability } from "../dom/presentation/engine/edit"
+import { editCapability, sessionEdits } from "../dom/presentation/engine/edit"
+import { setDeckPassword } from "../dom/presentation/engine/password"
+import { isSealedOfficeFile } from "../core/encryption/index"
 import { pptxSaveSource, rebasePptx, SAVE_DEPENDENCIES } from "../dom/presentation/engine/save"
 import type { PresentationEvent, SaveResult } from "../dom/presentation/protocol"
 import {
@@ -1030,6 +1032,65 @@ describe("presentation save of an encrypted deck", () => {
 		expect(await h.commit(SAVE_DEPENDENCIES, saved)).toEqual({ dirty: false })
 		expect(h.session.package.source.size).toBeLessThan(file.length)
 		expect(h.session.deck.protection.encrypted).toBeDefined()
+	})
+
+	it.each([
+		["set", "after"],
+		["removed", null]
+	] as const)("writes a retried save anew when the password was %s while its upload failed", { timeout: 60_000 }, async (_, password) => {
+		const plain = await deckBytes()
+		const h = await harness(
+			password === null ? { bytes: await encryptedOfficeFile(agileStreams(plain, "filen")), password: "filen" } : {}
+		)
+
+		// The edit capability's history made first, so the password change does not replace the test's.
+		sessionEdits(h.session)
+		bindSaveHistory(h.session.deck, h.history)
+
+		const base = testWriter(() => new Map([[SLIDE1, new TextEncoder().encode("<p:sld/>")]]))
+		// The password changes after the package is written and before its upload's answer.
+		let change: (() => Promise<unknown>) | undefined
+		const writer: SpliceWriter = {
+			snapshot: input => base.snapshot(input),
+			async write(snapshot, sink, options) {
+				const written = await base.write(snapshot, sink, options)
+
+				await change?.()
+
+				return written
+			}
+		}
+		const deps: SaveDependencies = { ...dependencies(writer), savers: { pptx: { writer, seal: SAVE_DEPENDENCIES.savers.pptx!.seal! } } }
+
+		h.drive.failFinalize = true
+		h.history.edit()
+		change = () => setDeckPassword(h.context, password)
+
+		expect((await h.save(deps)).result).toEqual({ kind: "refused", reason: "failed" })
+
+		change = undefined
+		h.drive.failFinalize = false
+
+		const retried = await h.save(deps)
+		const file = h.drive.files.get(retried.uuid!)!
+
+		expect(retried.result).toMatchObject({ kind: "written", revision: 1 })
+		// Written again from the source, not the package kept from the failed upload.
+		expect(base.snapshots).toBe(2)
+		expect(await isSealedOfficeFile(file)).toBe(password !== null)
+
+		const reopened = await openPptxCapability.open({
+			source: bytesSource(file),
+			sourceKind: "bytes",
+			options: { format: "pptx", fileName: "deck.pptx" },
+			...(password === null ? {} : { password })
+		})
+
+		expect(reopened.kind).toBe("opened")
+
+		if (reopened.kind === "opened") reopened.package.release?.()
+
+		expect(await h.commit(deps, retried)).toEqual({ dirty: false })
 	})
 })
 

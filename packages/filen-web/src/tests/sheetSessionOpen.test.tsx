@@ -121,5 +121,5 @@ describe("useSheetSession open failures", () => {
 
 // An opened workbook with just what the hook reads; `close` stands for the session's.
 function opened(close: () => void): SheetOpenResult {
-	return { kind: "opened", info: { kind: "xlsx" }, session: { close } } as unknown as SheetOpenResult
+	return { kind: "opened", info: { kind: "xlsx" }, session: { close, configure: () => undefined } } as unknown as SheetOpenResult
 }

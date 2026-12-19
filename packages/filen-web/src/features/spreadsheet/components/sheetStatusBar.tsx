@@ -47,10 +47,13 @@ export function SheetStatusBar({ model, session, cellless }: { model: SheetGridM
 
 	const summary = asked ? statusSummary(stats) : null
 	const circular = circularStatus(grid.circular, sheet)
+	// Excel's "Calculate": manual calculation left formulas waiting for Calculate Now.
+	const calculate = grid.state.extensions?.calculation?.pending === true
 
 	return (
 		<div className="flex h-6 shrink-0 items-center justify-end gap-4 border-t border-border bg-muted/40 px-3 text-xs text-muted-foreground tabular-nums">
-			{/* Excel's status bar names a circular reference at its left, apart from the summary. */}
+			{/* Excel's status bar shows "Calculate" and names a circular reference at its left, apart from the summary. */}
+			{calculate ? <span className={circular === null ? "mr-auto" : undefined}>{t("previewSheetCalculateStatus")}</span> : null}
 			{circular === null ? null : (
 				<span className="mr-auto">
 					{circular === "" ? t("previewSheetCircularStatusElsewhere") : t("previewSheetCircularStatus", { cell: circular })}

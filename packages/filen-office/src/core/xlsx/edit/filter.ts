@@ -1,4 +1,4 @@
-import { appendAll, spliceAll } from "../../arrays"
+import { spliceAll } from "../../arrays"
 import {
 	DATE_1904_OFFSET,
 	FilterTest,
@@ -8,6 +8,10 @@ import {
 	datePeriod,
 	filterContext,
 	todaySerial,
+	NO_ICON,
+	UNKNOWN_ICON,
+	filterIcon,
+	iconCode,
 	type CalendarParts,
 	type FilterCell,
 	type SheetFilterCriteria
@@ -21,9 +25,28 @@ import {
 	type AutoFilterColumn
 } from "../../sheet/filter/autoFilter"
 import { columnName } from "../../sheet/refs/cellRef"
-import { FilterButton, type SheetFilterItem, type SheetFilterLayout, type SheetFilterValues } from "../../sheet/filter/types"
+import { advancedCriteria, passesCriteria, type AdvancedCriteria } from "../../sheet/data/advancedFilter"
+import { KEY_SEPARATOR, duplicateKeyPart } from "../../sheet/data/tools"
+import { EN_US_LOCALE } from "../../sheet/input/locale"
+import {
+	FilterButton,
+	MAX_CELL_LOOKS,
+	type SheetCellLooks,
+	type SheetFilterItem,
+	type SheetFilterLayout,
+	type SheetFilterValues
+} from "../../sheet/filter/types"
+import { ICON_SETS } from "../../sheet/cf/layers"
 import { serialDate, type DateParts } from "../../sheet/numfmt/index"
-import { SHEET_MAX_ROWS, type SheetId, type SheetRange, type SheetRefusal, type SheetRgb } from "../../sheet/protocol"
+import {
+	SHEET_MAX_EDIT_CELLS,
+	SHEET_MAX_ROWS,
+	type SheetId,
+	type SheetRange,
+	type SheetRefusal,
+	type SheetRgb,
+	type SheetSortKey
+} from "../../sheet/protocol"
 import {
 	defineSheetFeature,
 	type SheetChangeSink,
@@ -36,15 +59,20 @@ import { visibleRanges, type RowSpan } from "../../sheet/visibleRows"
 import { decodeUtf8, parseXml, XmlEditor } from "../../xml/index"
 import type { SheetStore } from "../model/store"
 import { CellKind, RowFlag, type XlsxDefinedName, type XlsxSheetModel } from "../model/types"
+import { lookFill, lookFontColor, sheetLooks } from "../../sheet/cf/xlsx"
 import { RefRefused } from "../refs/catalogue"
 import { editMarkup } from "../refs/markup"
 import { tableInfo, type TableInfo } from "../refs/tables"
 import { liveRelationships, refState } from "../refs/state"
 import { intersects } from "../refs/moveRefs"
-import { inGrid, parseSqref, sectionSqrefs } from "../refs/sqref"
+import { inGrid } from "../refs/sqref"
 import { nameWithFormula } from "../refs/plan"
 import { isoSerial } from "../../sheet/numfmt/date"
+import type { Slicing } from "../../slicing"
+import { parseRangeRef } from "../write/text"
+import { entryYear, readEntry } from "./cells"
 import type { XlsxDocument } from "./document"
+import { sortRange } from "./sort"
 import { MAX_HIDDEN_ROWS } from "./hide"
 import { CellLog, NO_ROW, cellKeyOf, rowState, type RowState } from "./history"
 import { sameBytes } from "../../docx/write/bytes"
@@ -53,9 +81,9 @@ import { sameBytes } from "../../docx/write/bytes"
 // column's criteria (criteria.ts) are set or cleared, and every data row of the range is hidden or shown again by
 // all of the range's columns at once (§18.3.1.73 row hidden), as Excel applies a filter: rows another filter or the
 // user hid inside the range show again when they pass. The sheet's autofilter keeps its _xlnm._FilterDatabase name
-// (§18.2.6) on the range, as Excel writes it. Criteria a cell's value cannot decide here (icons from conditional
-// formatting, colours under conditional formatting, a kind this reader does not know) are kept as written, and a
-// filter over them is refused rather than worked out wrongly.
+// (§18.2.6) on the range, as Excel writes it. Colours and icons are read as the cells show them, conditional formats
+// applied. Criteria that cannot be decided here (a kind this reader does not know, a look a formula not calculated
+// here decides) are kept as written, and a filter over them is refused rather than worked out wrongly.
 
 const TABLE_TYPE = "/table"
 const TABLE_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"
@@ -314,6 +342,27 @@ function targetAt(targets: readonly FilterTarget[], row: number, col: number): F
 	return targets.find(target => within(target.range, row, col))
 }
 
+// A table without filter buttons as a slicer filters it: a filter whose every column hides its button (as Excel
+// writes one a slicer sets); undefined when no such table holds the cell.
+function buttonlessTarget(tables: readonly FilterTable[], row: number, col: number): FilterTarget | undefined {
+	const table = tables.find(candidate => candidate.filter === null && within(candidate.info.ref, row, col))
+	const range = table === undefined ? null : tableFilterRange(table)
+
+	if (table === undefined || range === null) return undefined
+
+	const name = table.prefix === "" ? "filterColumn" : `${table.prefix}:filterColumn`
+	const columns = table.info.columns.map((_, colId) => ({
+		colId,
+		criteria: null,
+		unknown: false,
+		hiddenButton: true,
+		showButton: true,
+		markup: `<${name} colId="${String(colId)}" hiddenButton="1"/>`
+	}))
+
+	return { table, filter: { ref: range, columns, sort: null, markup: "", prefix: table.prefix }, range }
+}
+
 // --- Cells ---
 
 const BLANK_CELL: FilterCell = { type: SortType.BLANK, number: 0, text: "", date: false }
@@ -473,7 +522,19 @@ interface ColumnTest {
 	readonly blank: boolean
 	// A colour filter reads each cell's colours (a blank cell's from its row or column).
 	readonly colors: boolean
+	// What conditional formatting shows over the column's data rows, for a colour or icon filter.
+	readonly looks: ColumnLooks | null
 }
+
+// What conditional formatting gives each data row's cell of a column (by offset from the range's second row): its
+// fill and font colours (LOOK_UNSET where no rule sets one, -1 for none) and icon (filterIcon's numbers).
+interface ColumnLooks {
+	readonly fill: Int32Array | null
+	readonly font: Int32Array | null
+	readonly icons: Int32Array | null
+}
+
+const LOOK_UNSET = -2
 
 function needsText(criteria: SheetFilterCriteria): boolean {
 	return criteria.kind === "values" || criteria.kind === "custom"
@@ -482,39 +543,211 @@ function needsText(criteria: SheetFilterCriteria): boolean {
 // Why a column's criteria cannot be worked out here, or null.
 function unworkable(column: AutoFilterColumn): SheetRefusal | null {
 	if (column.unknown) return { reason: "filterCriteria", detail: "unknown" }
-	if (column.criteria?.kind === "icon") return { reason: "filterCriteria", detail: "iconFilter" }
 
 	return null
 }
 
-// The ranges the sheet's conditional formatting applies to (its own and the x14 ones in extLst): what a cell shows
-// there may not be its own colour. null when one of them does not read (or the markup cannot be read): it may cover
-// anything.
-function formattedRanges(document: XlsxDocument, model: XlsxSheetModel): SheetRange[] | null {
-	const state = refState(document.workbook)
-	const out: SheetRange[] = []
+// What conditional formatting shows over `data` (one column) that the criteria read: colours, or icons. null when a
+// look cannot be told here.
+function columnLooks(
+	document: XlsxDocument,
+	model: XlsxSheetModel,
+	data: SheetRange,
+	criteria: Extract<SheetFilterCriteria, { kind: "color" | "icon" }>
+): ColumnLooks | null {
+	const count = data.endRow - data.startRow + 1
+	const icon = criteria.kind === "icon"
+	const values = new Int32Array(count).fill(icon ? NO_ICON : LOOK_UNSET)
+	const read = sheetLooks(document, model, data, (row, _col, look, rows) => {
+		const at = row - data.startRow
 
-	try {
-		for (const section of ["conditionalFormatting", "extLst"] as const)
-			for (const markup of state.sectionMarkup(model, section))
-				for (const sqref of sectionSqrefs(section, markup)) {
-					const ranges = parseSqref(sqref)
+		if (icon) {
+			if (look.icon !== null) values.fill(iconCode(look.icon.set, look.icon.icon), at, at + rows)
 
-					if (ranges === null) return null
+			return
+		}
 
-					appendAll(out, ranges)
-				}
-	} catch (error) {
-		if (error instanceof RefRefused) return null
+		const rgb = criteria.cell ? lookFill(document, look) : lookFontColor(document, look)
 
-		throw error
+		if (rgb !== undefined) values.fill(rgb ?? -1, at, at + rows)
+	})
+
+	if (!read) return null
+
+	return icon
+		? { fill: null, font: null, icons: values }
+		: { fill: criteria.cell ? values : null, font: criteria.cell ? null : values, icons: null }
+}
+
+// A cell's fill (cell) or font colour as shown, conditional formatting's `looks` over the column's (index `index`)
+// taken first; null for none or automatic.
+function shownColor(
+	document: XlsxDocument,
+	model: XlsxSheetModel,
+	row: number,
+	col: number,
+	slot: number,
+	cell: boolean,
+	looks: ColumnLooks | null,
+	index: number
+): SheetRgb | null {
+	const set = (cell ? looks?.fill : looks?.font)?.[index] ?? LOOK_UNSET
+
+	if (set !== LOOK_UNSET) return set < 0 ? null : set
+
+	return cellColor(document, model, row, col, slot, cell)
+}
+
+// The distinct colours and icons the cells of `span` (one column, or one row) show, conditional formats applied; a
+// cell at offset k along it counted where `counted(k)`.
+export function cellLooksOf(
+	document: XlsxDocument,
+	model: XlsxSheetModel,
+	span: SheetRange,
+	counted: ((offset: number) => boolean) | null
+): SheetCellLooks {
+	const store = model.store as SheetStore
+	const down = span.startCol === span.endCol
+	const count = down ? span.endRow - span.startRow + 1 : span.endCol - span.startCol + 1
+	// Down a column, the rows past every cell and style run the sheet holds all start from the column's format: what
+	// they show is read once per look conditional formatting gives a run of them, and once for those it gives none.
+	const held = down ? Math.max(0, Math.min(count, Math.max(store.rowExtent, model.styleRuns?.rowExtent ?? 0) - span.startRow)) : count
+	let fill: Int32Array | null = null
+	let font: Int32Array | null = null
+	let icons: Int32Array | null = null
+	// Past `held`: the looks counted rows show (icon codes NO_ICON for none), and whether a counted row shows no
+	// conditional look. `next`: the first offset past `held` no visit has reached.
+	const tailFills = new Set<number>()
+	const tailFonts = new Set<number>()
+	const tailIcons = new Set<number>()
+	let tailPlain = false
+	let next = held
+	let plainFill: number | undefined
+	let plainFont: number | undefined
+	const plain = (cell: boolean): number => {
+		const known = cell ? plainFill : plainFont
+
+		if (known !== undefined) return known
+
+		const rgb = cellColor(document, model, span.startRow + held, span.startCol, -1, cell) ?? -1
+
+		if (cell) plainFill = rgb
+		else plainFont = rgb
+
+		return rgb
+	}
+	const anyCounted = (from: number, to: number): boolean => {
+		if (counted === null) return from < to
+
+		for (let k = from; k < to; k++) if (counted(k)) return true
+
+		return false
+	}
+	const decided = sheetLooks(document, model, span, (row, col, look, rows) => {
+		const k = down ? row - span.startRow : col - span.startCol
+		const rgb = lookFill(document, look)
+		const color = lookFontColor(document, look)
+		const icon = look.icon === null ? NO_ICON : iconCode(look.icon.set, look.icon.icon)
+		const within = Math.min(k + rows, held)
+
+		if (k < within) {
+			if (rgb !== undefined) (fill ??= new Int32Array(held).fill(LOOK_UNSET)).fill(rgb ?? -1, k, within)
+			if (color !== undefined) (font ??= new Int32Array(held).fill(LOOK_UNSET)).fill(color, k, within)
+			if (icon !== NO_ICON) (icons ??= new Int32Array(held).fill(NO_ICON)).fill(icon, k, within)
+		}
+
+		const from = Math.max(k, held)
+		const to = k + rows
+
+		if (from >= to) return
+
+		if (!tailPlain && anyCounted(next, from)) tailPlain = true
+
+		next = to
+
+		if (!anyCounted(from, to)) return
+
+		tailFills.add(rgb === undefined ? plain(true) : (rgb ?? -1))
+		tailFonts.add(color ?? plain(false))
+		tailIcons.add(icon)
+	})
+
+	if (!decided) {
+		fill = null
+		font = null
+		icons = null
+		tailFills.clear()
+		tailFonts.clear()
+		tailIcons.clear()
+		tailPlain = false
+		next = held
 	}
 
-	return out
+	if (!tailPlain && anyCounted(next, count)) tailPlain = true
+
+	// Every counted cell shows an icon or none once any shows one.
+	const anyIcon = icons !== null || [...tailIcons].some(code => code !== NO_ICON)
+	const fills = new Set<number>()
+	const fonts = new Set<number>()
+	const shownIcons = new Set<number>()
+	const take = (k: number): void => {
+		const row = down ? span.startRow + k : span.startRow
+		const col = down ? span.startCol : span.startCol + k
+		const ownFill = fill?.[k] ?? LOOK_UNSET
+		const ownFont = font?.[k] ?? LOOK_UNSET
+		const slot = ownFill === LOOK_UNSET || ownFont === LOOK_UNSET ? store.locate(row, col) : -1
+
+		if (fills.size < MAX_CELL_LOOKS)
+			fills.add(ownFill !== LOOK_UNSET ? ownFill : (cellColor(document, model, row, col, slot, true) ?? -1))
+		if (fonts.size < MAX_CELL_LOOKS)
+			fonts.add(ownFont !== LOOK_UNSET ? ownFont : (cellColor(document, model, row, col, slot, false) ?? -1))
+		if (anyIcon && shownIcons.size < MAX_CELL_LOOKS) shownIcons.add(icons?.[k] ?? NO_ICON)
+	}
+
+	for (let k = 0; k < held; k++) if (counted === null || counted(k)) take(k)
+
+	const add = (set: Set<number>, code: number): void => {
+		if (set.size < MAX_CELL_LOOKS) set.add(code)
+	}
+
+	for (const code of tailFills) add(fills, code)
+	for (const code of tailFonts) add(fonts, code)
+	if (anyIcon) for (const code of tailIcons) add(shownIcons, code)
+
+	if (tailPlain) {
+		add(fills, plain(true))
+		add(fonts, plain(false))
+
+		if (anyIcon) add(shownIcons, NO_ICON)
+	}
+
+	const colors = (set: ReadonlySet<number>): (SheetRgb | null)[] => [...set].map(rgb => (rgb < 0 ? null : rgb))
+	const setOf = (code: number): string => ICON_SETS[Math.floor(code / 8)] ?? ""
+	// "No icon" names the column's own set: "NoIcons" is not a §18.18.42 ST_IconSetType value.
+	const firstIcon = [...shownIcons].find(code => code !== NO_ICON)
+
+	return {
+		fills: colors(fills),
+		fonts: colors(fonts),
+		icons:
+			firstIcon === undefined
+				? []
+				: [...shownIcons].map(code =>
+						code === NO_ICON ? { iconSet: setOf(firstIcon), iconId: -1 } : { iconSet: setOf(code), iconId: code % 8 }
+					),
+		undecided: !decided
+	}
 }
 
 // A cell's fill (cell) or font colour as shown without conditional formatting; null for none or automatic.
-function cellColor(document: XlsxDocument, model: XlsxSheetModel, row: number, col: number, slot: number, cell: boolean): SheetRgb | null {
+export function cellColor(
+	document: XlsxDocument,
+	model: XlsxSheetModel,
+	row: number,
+	col: number,
+	slot: number,
+	cell: boolean
+): SheetRgb | null {
 	const style = slot < 0 ? document.startingStyle(model, row, col) : (model.store as SheetStore).style(slot)
 	const render = document.styles.renderStyle(style)
 
@@ -536,7 +769,9 @@ function dxfColor(document: XlsxDocument, dxfId: number, cell: boolean): SheetRg
 
 	const fill = dxf.fill
 
-	if (fill === undefined || (fill.kind === "pattern" && fill.pattern === "none")) return null
+	// In a differential format a fill with no pattern named is solid ([MS-OI29500] §2.1.680): none only without colours.
+	if (fill === undefined || (fill.kind === "pattern" && fill.pattern === "none" && fill.bg === undefined && fill.fg === undefined))
+		return null
 	if (fill.kind !== "pattern") return undefined
 
 	const rgb = document.styles.color(fill.bg ?? fill.fg)
@@ -548,8 +783,8 @@ function today(document: XlsxDocument): number {
 	return todaySerial((document.settings.clock ?? Date.now)(), document.date1904)
 }
 
-// Each column's test, the whole column's context worked out first; refused for a colour filter on cells conditional
-// formatting may colour.
+// Each column's test, the whole column's context worked out first, and what conditional formatting shows for a colour
+// or icon filter; refused where that cannot be told here.
 function columnTests(
 	document: XlsxDocument,
 	model: XlsxSheetModel,
@@ -560,17 +795,21 @@ function columnTests(
 	const calendar = calendarOf(document.date1904)
 	const now = today(document)
 
-	if (columns.some(column => column.criteria.kind === "color")) {
-		const formatted = formattedRanges(document, model)
+	const looks = new Map<number, ColumnLooks>()
 
-		for (const { col, criteria } of columns) {
-			if (criteria.kind !== "color") continue
+	for (const { col, criteria } of columns) {
+		if ((criteria.kind !== "color" && criteria.kind !== "icon") || range.endRow <= range.startRow) continue
 
-			const data = { startRow: range.startRow + 1, endRow: range.endRow, startCol: col, endCol: col }
+		const read = columnLooks(
+			document,
+			model,
+			{ startRow: range.startRow + 1, endRow: range.endRow, startCol: col, endCol: col },
+			criteria
+		)
 
-			if (formatted === null || formatted.some(ranged => intersects(ranged, data)))
-				return { reason: "filterCriteria", detail: "colorFilter" }
-		}
+		if (read === null) return { reason: "filterCriteria", detail: criteria.kind === "icon" ? "iconFilter" : "colorFilter" }
+
+		looks.set(col, read)
 	}
 
 	return columns.map(({ col, criteria }) => {
@@ -585,7 +824,14 @@ function columnTests(
 
 		const test = new FilterTest(criteria, filterContext(criteria, numbers, now, document.date1904), calendar)
 
-		return { col, test, withText: needsText(criteria), blank: test.passes(BLANK_CELL), colors: criteria.kind === "color" }
+		return {
+			col,
+			test,
+			withText: needsText(criteria),
+			blank: test.passes(BLANK_CELL),
+			colors: criteria.kind === "color" || criteria.kind === "icon",
+			looks: looks.get(col) ?? null
+		}
 	})
 }
 
@@ -595,9 +841,11 @@ function passing(document: XlsxDocument, model: XlsxSheetModel, range: SheetRang
 	const count = range.endRow - range.startRow
 	const pass = new Uint8Array(count).fill(1)
 
-	for (const { col, test, withText, blank, colors } of tests) {
-		// Rows with no cell in the column are blank (a colour filter reads their row's or column's colours).
+	for (const { col, test, withText, blank, colors, looks } of tests) {
+		// Rows with no cell in the column are blank (a colour or icon filter reads their look).
 		const seen = blank && !colors ? null : new Uint8Array(count)
+		const icons = looks?.icons ?? null
+		const iconOf = icons === null ? undefined : (index: number) => icons[index] ?? NO_ICON
 
 		store.forEachCell({ startRow: range.startRow + 1, endRow: range.endRow, startCol: col, endCol: col }, (row, _, slot) => {
 			const index = row - range.startRow - 1
@@ -605,9 +853,10 @@ function passing(document: XlsxDocument, model: XlsxSheetModel, range: SheetRang
 			if (seen !== null) seen[index] = 1
 			if (pass[index] === 0) return
 
-			const colorOf = colors ? (cell: boolean) => cellColor(document, model, row, col, slot, cell) : undefined
+			const colorOf = colors ? (cell: boolean) => shownColor(document, model, row, col, slot, cell, looks, index) : undefined
+			const icon = iconOf === undefined ? undefined : () => iconOf(index)
 
-			if (!test.passes(readCell(document, model, row, col, slot, withText), colorOf)) pass[index] = 0
+			if (!test.passes(readCell(document, model, row, col, slot, withText), colorOf, icon)) pass[index] = 0
 		})
 
 		if (seen === null) continue
@@ -616,7 +865,13 @@ function passing(document: XlsxDocument, model: XlsxSheetModel, range: SheetRang
 			if (seen[index] === 1 || pass[index] === 0) continue
 
 			const row = range.startRow + 1 + index
-			const passes = colors ? test.passes(BLANK_CELL, cell => cellColor(document, model, row, col, -1, cell)) : blank
+			const passes = colors
+				? test.passes(
+						BLANK_CELL,
+						cell => shownColor(document, model, row, col, -1, cell, looks, index),
+						iconOf === undefined ? undefined : () => iconOf(index)
+					)
+				: blank
 
 			if (!passes) pass[index] = 0
 		}
@@ -633,14 +888,29 @@ interface RowChanges {
 }
 
 function rowChanges(store: SheetStore, range: SheetRange, pass: Uint8Array): RowChanges | "tooLarge" {
+	return rowsHidden(
+		store,
+		pass.length,
+		index => range.startRow + 1 + index,
+		index => pass[index] === 0
+	)
+}
+
+// `count` rows hidden or shown: each row `rowAt(index)` hidden where `hideAt(index)`.
+function rowsHidden(
+	store: SheetStore,
+	count: number,
+	rowAt: (index: number) => number,
+	hideAt: (index: number) => boolean
+): RowChanges | "tooLarge" {
 	const changes: RowChanges = { rows: [], before: [], after: [] }
 	let added = 0
 
-	for (let index = 0; index < pass.length; index++) {
-		const row = range.startRow + 1 + index
+	for (let index = 0; index < count; index++) {
+		const row = rowAt(index)
 		const state = rowState(store, row)
 		const hidden = (state.flags & RowFlag.HIDDEN) !== 0
-		const hide = pass[index] === 0
+		const hide = hideAt(index)
 
 		if (hidden === hide) continue
 
@@ -686,13 +956,13 @@ function criteriaRefusal(criteria: SheetFilterCriteria | null): SheetRefusal | n
 		case "color":
 			return null
 		case "icon":
-			return { reason: "filterCriteria", detail: criteria.kind }
+			return filterIcon(criteria.iconSet, criteria.iconId) === UNKNOWN_ICON ? { reason: "unsupported", detail: "iconFilter" } : null
 	}
 }
 
 // The dxf a colour filter names: a solid fill of the colour (both colours, as Excel writes it) or none, or the font
 // colour (automatic for null). Styles are append-only: an equal appended dxf is reused.
-function colorDxf(document: XlsxDocument, criteria: { readonly cell: boolean; readonly color: SheetRgb | null }): number {
+export function colorDxf(document: XlsxDocument, criteria: { readonly cell: boolean; readonly color: SheetRgb | null }): number {
 	const argb = criteria.color === null ? undefined : (0xff000000 | criteria.color) >>> 0
 	const id = criteria.cell
 		? document.workbook.styles.appendDxf({
@@ -859,6 +1129,8 @@ export interface FilterEditParts {
 		readonly after: Uint8Array
 	} | null
 	readonly names: { readonly before: readonly XlsxDefinedName[]; readonly after: readonly XlsxDefinedName[] } | null
+	// filterMode as the edit leaves it; worked out from what the filters then hide when absent.
+	readonly mode?: boolean
 }
 
 function applyParts(
@@ -923,21 +1195,24 @@ function partsApplier(
 		applyParts(document, model, parts, which, sink)
 
 		if (modes === null) {
-			syncFilterMode(document, model)
+			if (parts.mode === undefined) syncFilterMode(document, model)
+			else if (parts.mode !== (model.filterMode ?? sourceFilterMode(model))) setFilterMode(document, model, parts.mode)
+
 			modes = { before, after: model.filterMode }
+		} else setFilterMode(document, model, which === "before" ? modes.before : modes.after)
 
-			return
-		}
-
-		const mode = which === "before" ? modes.before : modes.after
-
-		if (model.filterMode === mode) return
-
-		if (mode === undefined) delete model.filterMode
-		else model.filterMode = mode
-
-		document.workbook.changes.sheetSection(model.id, "sheetPr")
+		// An advanced filter's range counts while the sheet is filtered (advancedRange).
+		filteringRanges.delete(document)
 	}
+}
+
+function setFilterMode(document: XlsxDocument, model: XlsxSheetModel, mode: boolean | undefined): void {
+	if (model.filterMode === mode) return
+
+	if (mode === undefined) delete model.filterMode
+	else model.filterMode = mode
+
+	document.workbook.changes.sheetSection(model.id, "sheetPr")
 }
 
 // The ranges of a sheet's filters that filter something (have criteria), worked out once per task: an evaluation
@@ -960,9 +1235,15 @@ function filterRanges(document: XlsxDocument, model: XlsxSheetModel): readonly S
 	let ranges = bySheet.get(model.id)
 
 	if (ranges === undefined) {
-		ranges = filterTargets(document, model, tablesNow(document, model) ?? [])
-			.filter(target => target.filter.columns.some(column => column.criteria !== null || column.unknown))
-			.map(target => target.range)
+		const tables = tablesNow(document, model)
+		const all = filterTargets(document, model, tables ?? [])
+		const targets = all.filter(filters).map(target => target.range)
+		// A table's filter rules the list out (advancedRange): none counts before the tables are read.
+		const advanced = tables === null ? null : advancedRange(document, model, all)
+
+		if (advanced !== null) targets.push(advanced)
+
+		ranges = targets
 		bySheet.set(model.id, ranges)
 	}
 
@@ -1036,16 +1317,31 @@ export async function visibleSelection(
 	return visibleRanges(ranges, filteredOutRows(document, await document.ready(sheet)))
 }
 
+// A filter target with criteria: one that filters something.
+function filters(target: FilterTarget): boolean {
+	return target.filter.columns.some(column => column.criteria !== null || column.unknown)
+}
+
+// The sheetPr sections read for their filterMode, each parsed once.
+const sourceFilterModes = new WeakMap<Uint8Array, boolean>()
+
 // The source's own filterMode, read from its sheetPr.
 function sourceFilterMode(model: XlsxSheetModel): boolean {
 	const bytes = model.sections.find(section => section.name === "sheetPr")?.bytes ?? null
 
 	if (bytes === null) return false
 
-	const document = parseXml(bytes)
-	const value = document.attribute(document.documentElement(), "filterMode")
+	let mode = sourceFilterModes.get(bytes)
 
-	return value === "1" || value === "true"
+	if (mode === undefined) {
+		const document = parseXml(bytes)
+		const value = document.attribute(document.documentElement(), "filterMode")
+
+		mode = value === "1" || value === "true"
+		sourceFilterModes.set(bytes, mode)
+	}
+
+	return mode
 }
 
 // filterMode follows what the sheet's filters now hide; left to the source while it agrees with it.
@@ -1257,6 +1553,309 @@ function criteriaOf(document: XlsxDocument, filter: AutoFilter, range: SheetRang
 	return out
 }
 
+// --- Advanced filters ---
+
+// Excel's Data > Advanced shown in place, as Excel saves it: no autofilter, the list named _FilterDatabase and the
+// criteria range Criteria (§18.2.5, both local to the list's sheet), and the sheet filtered (sheetPr filterMode) until
+// the filter is cleared. Its range filters as an autofilter's does (SUBTOTAL, visible-cell edits); Clear shows its
+// rows again and Reapply reads the criteria range again.
+
+const CRITERIA_NAME = "_xlnm.Criteria"
+
+// Whether the advanced filter last shown in place on a sheet left repeated rows out. The file keeps no record of it:
+// Reapply in a later session lets them through.
+const uniqueOnly = new WeakMap<XlsxSheetModel, boolean>()
+
+function localName(document: XlsxDocument, sheet: SheetId, name: string): XlsxDefinedName | undefined {
+	const upper = name.toUpperCase()
+
+	return document.workbook.definedNames.find(entry => entry.sheet === sheet && entry.name.toUpperCase() === upper)
+}
+
+// A name's formula as a range of one sheet ("'My data'!$A$1:$C$9"), or null.
+function nameArea(document: XlsxDocument, formula: string): { readonly sheet: SheetId; readonly range: SheetRange } | null {
+	const bang = formula.lastIndexOf("!")
+
+	if (bang <= 0) return null
+
+	const written = formula.slice(0, bang)
+	const quoted = written.length >= 2 && written.startsWith("'") && written.endsWith("'")
+	const name = (quoted ? written.slice(1, -1).replaceAll("''", "'") : written).toLowerCase()
+	const entry = document.workbook.sheets.find(candidate => candidate.name.toLowerCase() === name)
+	const range = parseRangeRef(formula.slice(bang + 1).replaceAll("$", ""))
+
+	return entry === undefined || range === undefined ? null : { sheet: entry.id, range }
+}
+
+function areaFormula(document: XlsxDocument, sheet: SheetId, range: SheetRange): string | null {
+	const entry = document.workbook.sheet(sheet)
+
+	return entry === undefined ? null : `${quotedSheetName(entry.name)}!${absoluteRange(range)}`
+}
+
+// The list an advanced filter shows in place on the sheet, or null for none. Excel keeps a _FilterDatabase name after
+// an autofilter is removed: while the sheet has an autofilter or a table filters, filterMode is theirs, not a list's.
+function advancedRange(document: XlsxDocument, model: XlsxSheetModel, targets: readonly FilterTarget[]): SheetRange | null {
+	const formula = localName(document, model.id, FILTER_DATABASE)?.formula
+
+	if (formula === undefined || targets.some(target => target.table === null || filters(target))) return null
+
+	const area = nameArea(document, formula)
+
+	if (area === null || area.sheet !== model.id || area.range.endRow <= area.range.startRow) return null
+
+	return (model.filterMode ?? sourceFilterMode(model)) ? area.range : null
+}
+
+// `names` with the sheet's local name `name` on `formula` (null removes it), or why that cannot be written.
+function withLocalName(
+	names: readonly XlsxDefinedName[],
+	sheet: SheetId,
+	name: string,
+	formula: string | null,
+	hidden: boolean
+): readonly XlsxDefinedName[] | SheetRefusal {
+	const upper = name.toUpperCase()
+	const at = names.findIndex(entry => entry.sheet === sheet && entry.name.toUpperCase() === upper)
+	const existing = names[at]
+
+	if (existing === undefined) return formula === null ? names : [...names, { name, sheet, formula, hidden, source: null }]
+	if (formula === null) return names.filter((_, index) => index !== at)
+	if (existing.formula === formula) return names
+
+	const updated = nameWithFormula(existing, formula)
+
+	return updated === null
+		? { reason: "structureLocked", detail: "definedNames" }
+		: names.map((entry, index) => (index === at ? updated : entry))
+}
+
+// The rows of `range` from `range.startRow + 1` to `last` (its first row the labels) that `criteria` (a criteria range,
+// null for none) lets through, 1 by index; with `unique`, a row repeating an earlier one that passes does not.
+export async function advancedRows(
+	document: XlsxDocument,
+	model: XlsxSheetModel,
+	range: SheetRange,
+	last: number,
+	criteria: { readonly sheet: SheetId; readonly range: SheetRange } | null,
+	unique: boolean,
+	slicing?: Slicing
+): Promise<Uint8Array | SheetRefusal> {
+	const width = range.endCol - range.startCol + 1
+
+	if ((last - range.startRow + 1) * width > 4 * SHEET_MAX_EDIT_CELLS) return { reason: "tooLarge" }
+
+	const read = await advancedCriteriaOf(document, model, range, criteria, slicing)
+
+	if ("reason" in read) return read
+
+	const store = model.store as SheetStore
+	const seen = new Set<string>()
+	const pass = new Uint8Array(Math.max(0, last - range.startRow))
+	const cells: FilterCell[] = new Array<FilterCell>(width).fill(BLANK_CELL)
+
+	for (let row = range.startRow + 1; row <= last; row++) {
+		for (let col = range.startCol; col <= range.endCol; col++)
+			cells[col - range.startCol] = readCell(document, model, row, col, store.locate(row, col), true)
+
+		let passes = passesCriteria(read, col => cells[col - range.startCol] ?? BLANK_CELL)
+
+		if (passes && unique) {
+			const key = cells.map(cell => duplicateKeyPart(cell.text)).join(KEY_SEPARATOR)
+
+			if (seen.has(key)) passes = false
+			else seen.add(key)
+		}
+
+		if (passes) pass[row - range.startRow - 1] = 1
+	}
+
+	return pass
+}
+
+// The criteria of an advanced filter, or why they do not read. A comparison's value reads as it would typed into a
+// cell (in the session's locale), so dates and percentages compare by their numbers.
+async function advancedCriteriaOf(
+	document: XlsxDocument,
+	model: XlsxSheetModel,
+	range: SheetRange,
+	criteria: { readonly sheet: SheetId; readonly range: SheetRange } | null,
+	slicing: Slicing | undefined
+): Promise<AdvancedCriteria | SheetRefusal> {
+	if (criteria === null) return { alternatives: [] }
+
+	const labels = new Map<string, number>()
+
+	for (let col = range.endCol; col >= range.startCol; col--) {
+		const label = document.cellView(model.id, range.startRow, col).text.trim().toLowerCase()
+
+		if (label !== "") labels.set(label, col)
+	}
+
+	const source = await document.ready(criteria.sheet, slicing)
+	const store = source.store as SheetStore
+	const area = criteria.range
+	const locale = document.settings.locale ?? EN_US_LOCALE
+	const year = entryYear(document)
+
+	return advancedCriteria(
+		labels,
+		area.endRow - area.startRow + 1,
+		area.endCol - area.startCol + 1,
+		(row, col) => {
+			const at = { row: area.startRow + row, col: area.startCol + col }
+			const slot = store.locate(at.row, at.col)
+			const cell = readCell(document, source, at.row, at.col, slot, false)
+
+			return {
+				text:
+					cell.type === SortType.BLANK
+						? ""
+						: cell.type === SortType.TEXT
+							? cell.text
+							: document.cellView(source.id, at.row, at.col).text,
+				number: cell.type === SortType.NUMBER ? cell.number : null,
+				formula: slot >= 0 && store.formula(slot) >= 0 && cell.type !== SortType.NUMBER && cell.type !== SortType.TEXT
+			}
+		},
+		value => {
+			const entry = readEntry(value, false, document.dateBase, locale, year)
+
+			return entry.type === "number" ? entry.value : null
+		}
+	)
+}
+
+// An advanced filter shown in place on `list`: its data rows hidden where `pass` (by index) is 0 and shown where 1
+// (and past what `pass` covers), the sheet's autofilter turned off with the rows it hid shown, the names set and the
+// sheet filtered: one step.
+export async function advancedFilterInPlace(
+	document: XlsxDocument,
+	model: XlsxSheetModel,
+	list: SheetRange,
+	pass: Uint8Array,
+	criteria: { readonly sheet: SheetId; readonly range: SheetRange } | null,
+	unique: boolean,
+	changes: SheetChangeSink
+): Promise<SheetHandled> {
+	await document.engineBeforeRows(changes)
+
+	const sheet = model.id
+	const own = sheetFilter(document, model)
+	let section: FilterEditParts["section"] = null
+
+	if (own !== null)
+		try {
+			section = { before: refState(document.workbook).sectionMarkup(model, "autoFilter"), after: [] }
+		} catch (error) {
+			if (error instanceof RefRefused) return { refused: { reason: "structureLocked", detail: "autoFilter" } }
+
+			throw error
+		}
+
+	const rows: number[] = []
+	const hide: boolean[] = []
+
+	pass.forEach((passes, index) => {
+		rows.push(list.startRow + 1 + index)
+		hide.push(passes === 0)
+	})
+
+	// Hidden rows past those read: the list's own, and those of the autofilter turned off outside the list.
+	const read = list.startRow + pass.length
+	const inList = (row: number): boolean => row > list.startRow && row <= list.endRow
+
+	const top = Math.min(list.startRow, own?.ref.startRow ?? list.startRow)
+	const bottom = Math.max(list.endRow, own?.ref.endRow ?? list.endRow)
+
+	for (const span of hiddenRowSpans(model))
+		for (let row = Math.max(span.first, top + 1); row <= Math.min(span.last, bottom); row++)
+			if (inList(row) ? row > read : own !== null && row > own.ref.startRow && row <= own.ref.endRow) {
+				rows.push(row)
+				hide.push(false)
+			}
+
+	const changed = rowsHidden(
+		model.store as SheetStore,
+		rows.length,
+		index => rows[index] ?? 0,
+		index => hide[index] === true
+	)
+
+	if (changed === "tooLarge") return { refused: { reason: "tooLarge", detail: "rows" } }
+
+	const before = document.workbook.definedNames
+	const database = areaFormula(document, sheet, list)
+	const criteriaFormula = criteria === null ? null : areaFormula(document, criteria.sheet, criteria.range)
+	const named = database === null ? before : withLocalName(before, sheet, FILTER_DATABASE, database, true)
+
+	if ("reason" in named) return { refused: named }
+
+	const names = withLocalName(named, sheet, CRITERIA_NAME, criteriaFormula, false)
+
+	if ("reason" in names) return { refused: names }
+
+	uniqueOnly.set(model, unique)
+
+	return editStep(
+		document,
+		model,
+		{
+			sheet,
+			rows: changed,
+			section,
+			table: null,
+			names: names === before ? null : { before: before.slice(), after: names.slice() },
+			mode: true
+		},
+		changes
+	)
+}
+
+// The advanced filter on `list` cleared: its rows shown, the sheet no longer filtered (the names kept, as Excel
+// keeps them).
+async function advancedFilterOff(
+	document: XlsxDocument,
+	model: XlsxSheetModel,
+	list: SheetRange,
+	changes: SheetChangeSink
+): Promise<SheetHandled> {
+	const rows: number[] = []
+
+	for (const span of hiddenRowSpans(model))
+		for (let row = Math.max(span.first, list.startRow + 1); row <= Math.min(span.last, list.endRow); row++) rows.push(row)
+
+	const changed = rowsHidden(
+		model.store as SheetStore,
+		rows.length,
+		index => rows[index] ?? 0,
+		() => false
+	)
+
+	if (changed === "tooLarge") return { refused: { reason: "tooLarge", detail: "rows" } }
+
+	return editStep(document, model, { sheet: model.id, rows: changed, section: null, table: null, names: null, mode: false }, changes)
+}
+
+// The advanced filter on `list` applied again: its criteria range read again from its name.
+async function advancedReapply(
+	document: XlsxDocument,
+	model: XlsxSheetModel,
+	list: SheetRange,
+	changes: SheetChangeSink
+): Promise<SheetHandled> {
+	const formula = localName(document, model.id, CRITERIA_NAME)?.formula
+	const criteria = formula === undefined ? null : nameArea(document, formula)
+
+	if (formula !== undefined && criteria === null) return { refused: { reason: "criteriaRange", detail: "name" } }
+
+	const unique = uniqueOnly.get(model) ?? false
+	const last = Math.min(list.endRow, (model.store as SheetStore).rowExtent - 1)
+	const pass = await advancedRows(document, model, list, last, criteria, unique)
+
+	return "reason" in pass ? { refused: pass } : advancedFilterInPlace(document, model, list, pass, criteria, unique, changes)
+}
+
 // --- Commands ---
 
 async function context(document: XlsxDocument, sheet: SheetId): Promise<{ model: XlsxSheetModel; tables: FilterTable[] } | SheetRefusal> {
@@ -1361,13 +1960,15 @@ async function toggleFilter(
 	return "reason" in parts ? { refused: parts } : editStep(document, model, parts, changes)
 }
 
-async function setColumn(
+// `buttonless`: a table without filter buttons takes the criteria too (a slicer's), its buttons hidden.
+export async function setColumn(
 	document: XlsxDocument,
 	sheet: SheetId,
 	row: number,
 	col: number,
 	criteria: SheetFilterCriteria | null,
-	changes: SheetChangeSink
+	changes: SheetChangeSink,
+	buttonless = false
 ): Promise<SheetHandled> {
 	const refusal = criteriaRefusal(criteria)
 
@@ -1380,7 +1981,7 @@ async function setColumn(
 	await document.engineBeforeRows(changes)
 
 	const { model, tables } = found
-	const at = targetAt(filterTargets(document, model, tables), row, col)
+	const at = targetAt(filterTargets(document, model, tables), row, col) ?? (buttonless ? buttonlessTarget(tables, row, col) : undefined)
 
 	if (at === undefined) return { refused: { reason: "unsupported", detail: "noFilter" } }
 
@@ -1421,9 +2022,16 @@ async function clearFilter(
 	await document.engineBeforeRows(changes)
 
 	const { model, tables } = found
-	const target = targetAt(filterTargets(document, model, tables), row, col)
+	const targets = filterTargets(document, model, tables)
+	const target = targetAt(targets, row, col)
 
-	if (target === undefined) return { refused: { reason: "unsupported", detail: "noFilter" } }
+	if (target === undefined) {
+		const list = advancedRange(document, model, targets)
+
+		return list !== null && within(list, row, col)
+			? advancedFilterOff(document, model, list, changes)
+			: { refused: { reason: "unsupported", detail: "noFilter" } }
+	}
 
 	const clear = new Map<number, SheetFilterCriteria | null>()
 
@@ -1450,9 +2058,16 @@ async function reapplyFilter(
 	await document.engineBeforeRows(changes)
 
 	const { model, tables } = found
-	const at = targetAt(filterTargets(document, model, tables), row, col)
+	const targets = filterTargets(document, model, tables)
+	const at = targetAt(targets, row, col)
 
-	if (at === undefined) return { refused: { reason: "unsupported", detail: "noFilter" } }
+	if (at === undefined) {
+		const list = advancedRange(document, model, targets)
+
+		return list !== null && within(list, row, col)
+			? advancedReapply(document, model, list, changes)
+			: { refused: { reason: "unsupported", detail: "noFilter" } }
+	}
 
 	const target = grownTarget(model, at, tables)
 
@@ -1467,7 +2082,86 @@ async function reapplyFilter(
 
 	if ("reason" in parts) return { refused: parts }
 
-	return emptyEdit(parts) ? null : editStep(document, model, parts, changes)
+	const filtered = emptyEdit(parts) ? null : await editStep(document, model, parts, changes)
+	// The sort state is applied again too, over the rows the filter now shows (as Excel's Reapply does): left alone
+	// where it does not read here, protection does not allow sorting, or the sort is refused.
+	const keys = document.protects(sheet, "sort") === null ? sortKeysOf(document, target.filter, target.range) : null
+	const sorted =
+		keys === null
+			? null
+			: await sortRange(
+					document,
+					{
+						type: "sort.apply",
+						sheet,
+						range: { ...target.range, startRow: target.range.startRow + 1 },
+						orientation: "rows",
+						header: false,
+						caseSensitive: target.filter.sort?.caseSensitive === true,
+						keys
+					},
+					changes,
+					undefined,
+					true
+				)
+
+	if (sorted === null || "refused" in sorted) return filtered
+	if (filtered === null) return sorted
+
+	return {
+		bytes: filtered.bytes + sorted.bytes,
+		undo: async sink => {
+			await sorted.undo(sink)
+			await filtered.undo(sink)
+		},
+		redo: async sink => {
+			await filtered.redo(sink)
+			await sorted.redo(sink)
+		}
+	}
+}
+
+// A filter's sort state as sort keys over its range (a colour's from its dxf), or null when it has none or one that
+// does not read here (left to right, a key outside the range, a sortBy not known).
+function sortKeysOf(document: XlsxDocument, filter: AutoFilter, range: SheetRange): SheetSortKey[] | null {
+	const sort = filter.sort
+
+	if (sort === null || sort.columnSort || sort.conditions.length === 0 || range.endRow <= range.startRow) return null
+
+	const keys: SheetSortKey[] = []
+
+	for (const condition of sort.conditions) {
+		const col = condition.ref.startCol
+		const by = condition.by
+
+		if (condition.ref.endCol !== col || col < range.startCol || col > range.endCol || by === null) return null
+
+		if (by === undefined) {
+			keys.push({ index: col, descending: condition.descending })
+
+			continue
+		}
+
+		switch (by.sortBy) {
+			case "cellColor":
+			case "fontColor": {
+				const color = dxfColor(document, by.dxfId, by.sortBy === "cellColor")
+
+				if (color === undefined) return null
+
+				keys.push({ index: col, descending: condition.descending, by: { kind: by.sortBy, color } })
+				break
+			}
+			case "icon":
+				keys.push({ index: col, descending: condition.descending, by: { kind: "icon", iconSet: by.iconSet, iconId: by.iconId } })
+				break
+			case "value":
+				keys.push({ index: col, descending: condition.descending, by: { kind: "list", items: by.customList } })
+				break
+		}
+	}
+
+	return keys
 }
 
 // --- The values list ---
@@ -1479,12 +2173,15 @@ function dominantKind(numbers: number, dates: number, texts: number): "text" | "
 	return "text"
 }
 
-async function filterValues(
+// `every`: a slicer's list, every value of the column's rows (not only those the other columns' criteria let
+// through), each marked with whether such a row holds it (`data`); blanks counted in every row.
+export async function filterValues(
 	document: XlsxDocument,
 	sheet: SheetId,
 	row: number,
 	col: number,
-	limit: number
+	limit: number,
+	every = false
 ): Promise<SheetFilterValues | null> {
 	// A sheet an edit took away while the request was on its way has no filter.
 	if (document.entry(sheet) === undefined) return null
@@ -1494,7 +2191,7 @@ async function filterValues(
 	if ("reason" in found) return null
 
 	const { model, tables } = found
-	const at = targetAt(filterTargets(document, model, tables), row, col)
+	const at = targetAt(filterTargets(document, model, tables), row, col) ?? (every ? buttonlessTarget(tables, row, col) : undefined)
 
 	if (at === undefined) return null
 
@@ -1533,17 +2230,28 @@ async function filterValues(
 	let texts = 0
 	let present = 0
 	let more = false
+	// Every mode: listed items no let-through row holds yet, the let-through rows with a cell, and those blank.
+	let dataless = 0
+	let throughPresent = 0
+	let throughBlanks = 0
 
 	store.forEachCell({ startRow: range.startRow + 1, endRow: range.endRow, startCol: col, endCol: col }, (r, _, slot) => {
-		if (shown[r - range.startRow - 1] === 0) return
+		const through = shown[r - range.startRow - 1] !== 0
 
-		// Once the list is full, only the counts still change: they need no display text.
-		const cell = readCell(document, model, r, col, slot, !more)
+		if (!through && !every) return
 
-		present++
+		// Once the list is full, only the counts and listed items' data flags still change: the rest needs no display
+		// text.
+		const text = !more || (every && through && dataless > 0)
+		const cell = readCell(document, model, r, col, slot, text)
+
+		if (every || through) present++
+		if (every && through) throughPresent++
 
 		if (cell.type === SortType.BLANK) {
 			blanks++
+
+			if (every && through) throughBlanks++
 
 			return
 		}
@@ -1554,11 +2262,21 @@ async function filterValues(
 			if (cell.date) dates++
 		} else texts++
 
-		if (more) return
+		if (more && !text) return
 
 		const key = cell.text.toLowerCase()
+		const known = seen.get(key)
 
-		if (seen.has(key)) return
+		if (known !== undefined) {
+			if (every && through && known.item.data !== true) {
+				known.item = { ...known.item, data: true }
+				dataless--
+			}
+
+			return
+		}
+
+		if (more) return
 
 		if (seen.size >= limit) {
 			more = true
@@ -1568,19 +2286,24 @@ async function filterValues(
 
 		const checked = test === null ? true : test.passes(cell, own => cellColor(document, model, r, col, slot, own))
 		const parts = cell.date ? calendar(cell.number) : null
-		const item: SheetFilterItem =
-			parts === null
-				? { text: cell.text, checked }
-				: { text: cell.text, checked, date: { year: parts.year, month: parts.month, day: parts.day } }
+		const item: SheetFilterItem = {
+			text: cell.text,
+			checked,
+			...(parts === null ? {} : { date: { year: parts.year, month: parts.month, day: parts.day } }),
+			...(every ? { data: through } : {})
+		}
+
+		if (every && !through) dataless++
 
 		seen.set(key, { value: sortValueOf(cell, false), item })
 	})
 
 	// Rows the store holds no cell for in the column are blank too.
-	let shownRows = 0
+	let throughRows = 0
 
-	for (const value of shown) shownRows += value
+	for (const value of shown) throughRows += value
 
+	const shownRows = every ? range.endRow - range.startRow : throughRows
 	blanks += shownRows - present
 
 	if (blanks > 0 && test !== null) blankChecked = test.passes(BLANK_CELL)
@@ -1600,12 +2323,26 @@ async function filterValues(
 		range,
 		header,
 		items,
-		blank: blanks > 0 ? { checked: blankChecked } : null,
+		blank:
+			blanks === 0
+				? null
+				: every
+					? { checked: blankChecked, data: throughBlanks > 0 || throughRows > throughPresent }
+					: { checked: blankChecked },
 		more,
 		criteria,
 		unknown: own?.unknown === true,
 		kind: dominantKind(numbers, dates, texts),
-		sorted
+		sorted,
+		looks:
+			range.endRow > range.startRow
+				? cellLooksOf(
+						document,
+						model,
+						{ startRow: range.startRow + 1, endRow: range.endRow, startCol: col, endCol: col },
+						k => shown[k] === 1
+					)
+				: { fills: [], fonts: [], icons: [], undecided: false }
 	}
 }
 
@@ -1645,13 +2382,17 @@ function filterLayout(context: SheetReadContext<XlsxDocument>, sheet: SheetId): 
 
 	if (model === null) return undefined
 
-	const tables = cacheOf(document).loaded.get(sheet) === true ? (tablesNow(document, model) ?? []) : []
+	const loaded = cacheOf(document).loaded.get(sheet) === true
+	const tables = loaded ? (tablesNow(document, model) ?? []) : []
 	const targets = filterTargets(document, model, tables)
+	// A table's filter rules the list out (advancedRange): none is shown before the tables are read (the ready hook).
+	const advanced = loaded || tableRelationships(document, model).length === 0 ? advancedRange(document, model, targets) : null
 
-	if (targets.length === 0) return undefined
+	if (targets.length === 0 && advanced === null) return undefined
 
 	return {
-		ranges: targets.map(target => ({ table: target.table?.info.name ?? null, range: target.range, buttons: buttonsOf(target) }))
+		ranges: targets.map(target => ({ table: target.table?.info.name ?? null, range: target.range, buttons: buttonsOf(target) })),
+		...(advanced !== null && { advanced })
 	}
 }
 
@@ -1695,7 +2436,13 @@ export const filterFeature = defineSheetFeature<XlsxDocument>({
 		const model = await context.doc.ready(sheet, context.slicing, context.signal)
 		const tables = await loadTables(context.doc, model)
 
-		return { ranges: [], layout: tables.some(table => table.filter !== null) }
+		// The list an advanced filter shows waits for the tables only where the sheet has some (filterLayout).
+		return {
+			ranges: [],
+			layout:
+				tables.some(table => table.filter !== null) ||
+				(tableRelationships(context.doc, model).length > 0 && localName(context.doc, sheet, FILTER_DATABASE) !== undefined)
+		}
 	},
 	layout: { filters: filterLayout }
 })

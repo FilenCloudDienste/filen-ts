@@ -22,7 +22,7 @@ import { deckWebglTransitions, morphShapes, morphVector, TransitionKindScanner }
 import type { PptxParts } from "../core/pptx/package"
 import { PRESET_GEOMETRY } from "../core/drawingml/geometry/presets.generated"
 import { DrawingList, ItemKind } from "../core/drawingml/displayList"
-import { drawingData } from "../core/presentation/render/slide"
+import { drawingDataOf } from "../core/drawingml/data"
 import type { SlideLayer, SlideRender } from "../core/presentation/output"
 import { slideRef, type ShapeNode } from "../core/presentation/model"
 import { budget, cpuMs } from "./timing"
@@ -282,7 +282,7 @@ describe("morph descriptors", () => {
 		list.close()
 		list.addItem(ItemKind.PATH, [1, 0, 0, 1, 0, 0], 0, 0, w, h, command, coord, -1, -1, -1, -1, 0, 0)
 
-		return drawingData(list)
+		return drawingDataOf(list)
 	}
 
 	function layer(id: number, w: number, h: number): SlideLayer {
@@ -492,7 +492,7 @@ describe("morph outlines", () => {
 
 		return {
 			shape: { slide: ref, id: 2 },
-			drawing: { ...drawingData(list), paints, strokes },
+			drawing: { ...drawingDataOf(list), paints, strokes },
 			matrix: [1, 0, 0, 1, 0, 0],
 			role: "shape",
 			box: { id: 2, xfrm: { x: 0, y: 0, cx: 952500, cy: 476250, rot: 0, flipH: false, flipV: false } }

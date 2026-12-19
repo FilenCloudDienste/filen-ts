@@ -6,6 +6,10 @@ export interface NumFmtLocale {
 	// January first.
 	readonly months: readonly string[]
 	readonly monthsShort: readonly string[]
+	// The month names standing alone, where a date declines them (Polish "styczeń" beside "stycznia"): a series
+	// fills through these too.
+	readonly monthsAlone?: readonly string[]
+	readonly monthsShortAlone?: readonly string[]
 	// Sunday first.
 	readonly days: readonly string[]
 	readonly daysShort: readonly string[]

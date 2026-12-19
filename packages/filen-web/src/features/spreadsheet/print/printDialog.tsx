@@ -2,7 +2,9 @@ import { useEffect, useId, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react"
+import { pageRangeIndices, parsePageRanges, type PageRange } from "@filen/office/core/pdfedit/pageRanges"
 import type { SheetCommand, SheetFileKind } from "@filen/office/core/sheet"
+import { MAX_PRINT_PAGES } from "@filen/office/core/sheet/print"
 import type { SheetGridModel, SheetGridState } from "@filen/office/react/sheet"
 import {
 	layOutPrint,
@@ -38,6 +40,7 @@ import {
 	type PrintScope,
 	type PrintSheetSettings
 } from "@/features/spreadsheet/print/print.logic"
+import { marginPresetOf, type MarginPreset } from "@/features/spreadsheet/print/pageLayout.logic"
 import { canvasMeasure, printPages, renderPages, svgElement } from "@/features/spreadsheet/print/printRoot"
 import type { PreviewKey } from "@/lib/i18n"
 import { PrintDialogFrame } from "@/lib/print/printDialogFrame"
@@ -104,8 +107,9 @@ export interface SheetPrintDialogProps {
 	// The choices are written into the file (a workbook being edited).
 	canSave: boolean
 	run: (command: SheetCommand) => void
-	// Saves the pages as a PDF instead of printing them (undefined: not offered).
-	onSavePdf?: ((requests: readonly PrintSheetRequest[]) => void) | undefined
+	// Saves the pages as a PDF instead of printing them (undefined: not offered); `pages`: those chosen (1-based through
+	// the print), undefined for all.
+	onSavePdf?: ((requests: readonly PrintSheetRequest[], pages: readonly PageRange[] | undefined) => void) | undefined
 	onClose: () => void
 }
 
@@ -122,8 +126,8 @@ function logFailedObjects(job: PrintJob): void {
 	log.warn("preview", "spreadsheet print objects failed", { objects: job.failed.size, keys: [...job.failed] })
 }
 
-// The print dialog: what prints (the active sheet, the workbook or the selection), paper, orientation, scaling,
-// gridlines and headings, with the pages as they will print. The choices are saved into the active sheet's page setup
+// The print dialog: what prints (the active sheet, the workbook or the selection), paper, orientation, margins,
+// scaling, gridlines, headings and centring, with the pages as they will print. The choices are saved into the active sheet's page setup
 // when the file is edited here, then the browser prints the pages.
 export function SheetPrintDialog({ active, grid, model, kind, name, canSave, run, onSavePdf, onClose }: SheetPrintDialogProps) {
 	const { t } = useTranslation(["preview", "common"])
@@ -142,6 +146,8 @@ export function SheetPrintDialog({ active, grid, model, kind, name, canSave, run
 		readonly svg: string | null
 	} | null>(null)
 	const [progress, setProgress] = useState<{ done: number; pages: number } | null>(null)
+	// Which pages print: kept apart from the form, whose changes lay the pages out again.
+	const [pageChoice, setPageChoice] = useState<{ readonly scope: "all" | "range"; readonly range: string }>({ scope: "all", range: "" })
 	const [measure] = useState(() => (typeof document === "undefined" ? () => 0 : canvasMeasure()))
 	const text = isTextSheetKind(kind)
 	// Every sheet's settings, asked once when the workbook is first chosen.
@@ -270,6 +276,12 @@ export function SheetPrintDialog({ active, grid, model, kind, name, canSave, run
 	}, [printed, pages, shown, name, language, id])
 
 	const percentInvalid = form.scaling === "custom" && percentOf(form.percent) === null
+	// Typed pages are read against the pages laid out; past the pages a browser prints, against those a PDF takes.
+	const pageLimit = printed?.more === true ? MAX_PRINT_PAGES : pages
+	const parsedRange = pageChoice.scope === "range" ? parsePageRanges(pageChoice.range, pageLimit) : null
+	// The pages chosen: undefined for all, null while the typed ones cannot be read.
+	const chosen: readonly PageRange[] | undefined | null = parsedRange === null ? undefined : parsedRange.ok ? parsedRange.ranges : null
+	const rangeInvalid = pageChoice.scope === "range" && pageChoice.range.trim() !== "" && chosen === null
 	const busy = progress !== null
 	const change = (patch: Partial<PrintForm>): void => {
 		if (patch.scope === "workbook" && workbook === null) {
@@ -280,7 +292,16 @@ export function SheetPrintDialog({ active, grid, model, kind, name, canSave, run
 	}
 
 	function print(): void {
-		if (printed === null || pending) {
+		if (printed === null || pending || chosen === null) {
+			return
+		}
+
+		const laid = Math.min(pages, MAX_BROWSER_PAGES)
+		const indices = chosen === undefined ? Array.from({ length: laid }, (_, k) => k) : pageRangeIndices(chosen, laid)
+
+		if (indices.length === 0) {
+			toast.error(t("previewSheetPrintNothing"))
+
 			return
 		}
 
@@ -290,9 +311,9 @@ export function SheetPrintDialog({ active, grid, model, kind, name, canSave, run
 			run({ type: "print.setup", sheet: active.sheet.id, patch })
 		}
 
-		const total = Math.min(pages, MAX_BROWSER_PAGES)
+		const total = indices.length
 		setProgress({ done: 0, pages: total })
-		renderPages({ job: printed, values: headerValues(name, language), id: `${id}-print` }, total, done => {
+		renderPages({ job: printed, values: headerValues(name, language), id: `${id}-print` }, indices, done => {
 			setProgress({ done, pages: total })
 		}).then(
 			async out => {
@@ -316,7 +337,7 @@ export function SheetPrintDialog({ active, grid, model, kind, name, canSave, run
 
 	// The same pages as a PDF, made in the worker; the dialog closes, the toast counts.
 	function savePdf(): void {
-		if (pending) {
+		if (pending || chosen === null) {
 			return
 		}
 
@@ -326,7 +347,7 @@ export function SheetPrintDialog({ active, grid, model, kind, name, canSave, run
 			return
 		}
 
-		onSavePdf(requests)
+		onSavePdf(requests, chosen)
 		onClose()
 	}
 
@@ -350,6 +371,15 @@ export function SheetPrintDialog({ active, grid, model, kind, name, canSave, run
 					}
 				]
 			: SCALINGS.map(item => ({ value: item.value, label: t(item.key) }))
+	// The sheet's own margins are offered as they are when they are no preset.
+	const marginItems: readonly { readonly value: MarginPreset | "custom"; readonly label: string }[] = [
+		...(marginPresetOf(active.setup.margins) === "custom"
+			? [{ value: "custom" as const, label: t("previewSheetPrintMarginsSheet") }]
+			: []),
+		{ value: "normal", label: t("previewSheetPageLayoutMarginsNormal") },
+		{ value: "wide", label: t("previewSheetPageLayoutMarginsWide") },
+		{ value: "narrow", label: t("previewSheetPageLayoutMarginsNarrow") }
+	]
 	const cut = pages > MAX_BROWSER_PAGES || printed?.more === true
 
 	return (
@@ -358,7 +388,7 @@ export function SheetPrintDialog({ active, grid, model, kind, name, canSave, run
 			description={t("previewSheetPrintDescription")}
 			className="sm:max-w-3xl"
 			busy={busy}
-			canPrint={pages > 0 && !percentInvalid && !pending}
+			canPrint={pages > 0 && !percentInvalid && !pending && chosen !== null}
 			printLabel={
 				progress !== null
 					? t("previewSheetPrintProgress", { done: progress.done, pages: progress.pages })
@@ -373,7 +403,7 @@ export function SheetPrintDialog({ active, grid, model, kind, name, canSave, run
 					<Button
 						type="button"
 						variant="outline"
-						disabled={busy || pages === 0 || percentInvalid || pending}
+						disabled={busy || pages === 0 || percentInvalid || pending || chosen === null}
 						onClick={() => {
 							savePdf()
 						}}
@@ -490,6 +520,50 @@ export function SheetPrintDialog({ active, grid, model, kind, name, canSave, run
 					</SelectContent>
 				</Select>
 			</Field>
+			<Field>
+				<FieldLabel id={`${id}-pages-label`}>{t("previewPdfPrintPages")}</FieldLabel>
+				<RadioGroup
+					aria-labelledby={`${id}-pages-label`}
+					name={`${id}-pages`}
+					value={pageChoice.scope}
+					disabled={busy}
+					className="flex flex-col gap-2"
+					onValueChange={(next: unknown) => {
+						if (next === "all" || next === "range") {
+							setPageChoice({ ...pageChoice, scope: next })
+						}
+					}}
+				>
+					<div className="flex items-center gap-2">
+						<RadioGroupItem
+							id={`${id}-pages-all`}
+							value="all"
+						/>
+						<Label htmlFor={`${id}-pages-all`}>{t("previewPdfPrintAll")}</Label>
+					</div>
+					<div className="flex items-center gap-2">
+						<RadioGroupItem
+							id={`${id}-pages-range`}
+							value="range"
+						/>
+						<Label htmlFor={`${id}-pages-range`}>{t("previewPdfPrintRange")}</Label>
+						<Input
+							aria-label={t("previewPdfPrintRangeLabel")}
+							aria-invalid={rangeInvalid}
+							placeholder={t("previewPdfPageRangePlaceholder")}
+							autoComplete="off"
+							spellCheck={false}
+							className="h-8 min-w-0 flex-1 leading-5"
+							value={pageChoice.range}
+							disabled={busy}
+							onChange={event => {
+								setPageChoice({ scope: "range", range: event.target.value })
+							}}
+						/>
+					</div>
+				</RadioGroup>
+				{rangeInvalid ? <FieldError>{t("previewPdfPageRangeInvalid", { last: pageLimit })}</FieldError> : null}
+			</Field>
 			{text ? null : (
 				<Field orientation="horizontal">
 					<Switch
@@ -563,6 +637,37 @@ export function SheetPrintDialog({ active, grid, model, kind, name, canSave, run
 				</RadioGroup>
 			</Field>
 			<Field>
+				<FieldLabel htmlFor={`${id}-margins`}>{t("previewSheetPageLayoutMargins")}</FieldLabel>
+				<Select
+					items={marginItems}
+					value={form.margins}
+					disabled={busy}
+					onValueChange={(next: string | null) => {
+						const found = marginItems.find(item => item.value === next)
+
+						if (found !== undefined) {
+							change({ margins: found.value })
+						}
+					}}
+				>
+					<SelectTrigger id={`${id}-margins`}>
+						<SelectValue />
+					</SelectTrigger>
+					<SelectContent data-preview-surface>
+						<SelectGroup>
+							{marginItems.map(item => (
+								<SelectItem
+									key={item.value}
+									value={item.value}
+								>
+									{item.label}
+								</SelectItem>
+							))}
+						</SelectGroup>
+					</SelectContent>
+				</Select>
+			</Field>
+			<Field>
 				<FieldLabel htmlFor={`${id}-scaling`}>{t("previewSheetPrintScaling")}</FieldLabel>
 				<Select
 					items={scalingItems}
@@ -631,6 +736,28 @@ export function SheetPrintDialog({ active, grid, model, kind, name, canSave, run
 					}}
 				/>
 				<FieldLabel htmlFor={`${id}-headings`}>{t("previewSheetPrintHeadings")}</FieldLabel>
+			</Field>
+			<Field orientation="horizontal">
+				<Switch
+					id={`${id}-horizontal`}
+					checked={form.horizontalCentered}
+					disabled={busy}
+					onCheckedChange={horizontalCentered => {
+						change({ horizontalCentered })
+					}}
+				/>
+				<FieldLabel htmlFor={`${id}-horizontal`}>{t("previewSheetPageSetupCenterHorizontally")}</FieldLabel>
+			</Field>
+			<Field orientation="horizontal">
+				<Switch
+					id={`${id}-vertical`}
+					checked={form.verticalCentered}
+					disabled={busy}
+					onCheckedChange={verticalCentered => {
+						change({ verticalCentered })
+					}}
+				/>
+				<FieldLabel htmlFor={`${id}-vertical`}>{t("previewSheetPageSetupCenterVertically")}</FieldLabel>
 			</Field>
 			{canSave && !text ? null : <p className="text-xs text-muted-foreground">{t("previewSheetPrintNotSaved")}</p>}
 		</PrintDialogFrame>

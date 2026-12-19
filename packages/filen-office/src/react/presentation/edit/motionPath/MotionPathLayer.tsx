@@ -50,6 +50,8 @@ export interface MotionPathView {
 	readonly pathEditMode?: "relative" | "fixed"
 	// The shape's centre as rendered, EMU.
 	readonly center: { readonly x: number; readonly y: number }
+	// A shape's outline in Edit Points rather than a motion path: no start and end markers.
+	readonly outline?: true
 }
 
 export interface MotionPathLabels {
@@ -608,7 +610,7 @@ export function MotionPathLayer(props: MotionPathLayerProps) {
 					const at = placementOf(view.center, size, scale)
 					const isEditing = view.node === editingView?.node && working !== undefined
 					const flat = playedPoints(view.path, size, maxSegments)
-					const markers = markersData(flat, at)
+					const markers = view.outline === true ? { start: "", end: "" } : markersData(flat, at)
 					const d = isEditing ? editableData(at, working) : polylineData(at, flat)
 					const isChosen = chosen.has(view.effect)
 

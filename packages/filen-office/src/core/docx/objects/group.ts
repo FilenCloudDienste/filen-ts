@@ -15,24 +15,37 @@ import { markCommand } from "../edit/invariants/index"
 import type { DocumentCommandContext } from "../edit/registry"
 import { NO_SOURCE, docxSchema } from "../edit/schema"
 import { drawingStory } from "../model/story"
+import { memberInParent, readMemberXfrm } from "../../drawingml/memberTransform"
+import type { Xfrm } from "../../presentation/model"
+import { Ns } from "../model/namespaces"
+import type { DrawingInfo } from "../model/drawings"
+import type { StoryPart } from "../model/index"
 import {
 	EMU_PER_PX,
 	changedEdit,
 	drawingEdit,
 	drawingState,
 	drawingZ,
+	graphicTop,
 	graphicTransform,
 	isNewGroup,
+	isNewMember,
 	isNewPicture,
 	isNewShape,
+	memberDrawing,
+	memberSource,
 	sourceDrawing,
-	type DrawingEdit
+	sourceFactsOf,
+	type DrawingEdit,
+	type DrawingState
 } from "./edit"
 import { drawingPageBoxes } from "./hits"
 
 // Several floating drawings selected at once (shift and a press on each), and grouping them: the members become one
 // group (wpg:wgp, [MS-DOCX] 2.6.3) floating where they were on their page, each placed in the group's own space; the
-// group is resized, turned and placed as one, and ungrouped back into its members where the group put them.
+// group is resized, turned and placed as one, and ungrouped back into its members where the group put them. A group of
+// the source (and a group member taken out of one) comes apart too: each member a drawing of its own, its transform
+// composed with the group's.
 
 const nodes = docxSchema.nodes
 // ST_PositiveCoordinate as commands bound it.
@@ -157,6 +170,8 @@ function groupable(context: DocxEditContext, node: Node, part: number): boolean 
 
 	if (state.wrap === "inline" || !state.placeable) return false
 	if (isNewPicture(node) || isNewShape(node) || isNewGroup(node)) return true
+	// A member taken out of a group: its markup is its part's.
+	if (isNewMember(node)) return drawingEdit(node)?.part === part
 
 	const drawing = sourceDrawing(context, node)
 	const storyPart = drawing === undefined ? undefined : context.model.parts[drawing.part]
@@ -277,15 +292,157 @@ export function groupDrawings(context: DocumentCommandContext): Transaction | nu
 
 // ---- ungrouping ---------------------------------------------------------------------------------------------------
 
+// What a source group (or a group member taken out of one) holds besides its members.
+const GROUP_OWN: ReadonlySet<string> = new Set(["cNvPr", "cNvGrpSpPr", "grpSpPr"])
+
+interface MarkupGroup {
+	readonly part: StoryPart
+	// Its own frame (where it shows, its child space) and its members' elements with what each stands for.
+	readonly frame: Xfrm
+	readonly members: readonly { readonly element: number; readonly drawing: DrawingInfo; readonly own: Xfrm }[]
+	readonly state: DrawingState
+}
+
+// The group kept as markup the selection is (a node selection of a floating source wpg:wgp, or of a wpg:grpSp taken out
+// of its group) when it can come apart: the file lets it (no a:grpSpLocks noUngrp), it shows, and every member is a
+// shape, picture or group with a transform of its own. Undefined otherwise. Where it is aligned rather than placed by
+// offsets, `at` gives where it shows on its page (EMUs, relative to the page).
+function markupGroup(context: DocumentCommandContext, node: Node): MarkupGroup | undefined {
+	const edit = context.context
+	const drawing = isNewMember(node) ? memberSource(edit, node) : sourceDrawing(edit, node)
+	const part = drawing === undefined ? undefined : edit.model.parts[drawing.part]
+
+	if (drawing === undefined || part === undefined || drawing.graphic !== "group" || drawing.hidden) return undefined
+	if (drawing.part !== context.session.story.part.index || !drawingStory(context.session.story.story.kind)) return undefined
+
+	const state = drawingState(edit, node)
+
+	if (state.wrap === "inline" || !state.placeable || !state.rotatable) return undefined
+
+	const document = part.document
+	const reader = part.reader
+	const top = graphicTop(part, drawing)
+	const own = readMemberXfrm(document, graphicTransform(part, drawing))
+
+	if (top < 0 || own === undefined || reader.group(top) !== Ns.Wpg) return undefined
+
+	const properties = reader.child(top, Ns.Wpg, "cNvGrpSpPr")
+	const locks = properties < 0 ? -1 : reader.child(properties, Ns.A, "grpSpLocks")
+
+	if (locks >= 0 && reader.flag(locks, Ns.None, "noUngrp")) return undefined
+
+	const members: { element: number; drawing: DrawingInfo; own: Xfrm }[] = []
+
+	for (let child = document.firstChildElement(top); child >= 0; child = document.nextSiblingElement(child)) {
+		if (reader.group(child) === Ns.Wpg && GROUP_OWN.has(document.localName(child))) continue
+
+		const member = memberDrawing(edit, drawing.part, child)
+		const xfrm = member === undefined ? undefined : readMemberXfrm(document, graphicTransform(part, member))
+
+		if (member === undefined || xfrm === undefined || !sourceFactsOf(edit, member).rotatable) return undefined
+
+		members.push({ element: child, drawing: member, own: xfrm })
+	}
+
+	if (members.length === 0) return undefined
+
+	return {
+		part,
+		members,
+		state,
+		frame: {
+			x: state.posX ?? 0,
+			y: state.posY ?? 0,
+			cx: state.cx,
+			cy: state.cy,
+			rot: Math.round(state.rot * 60000),
+			flipH: state.flipH,
+			flipV: state.flipV,
+			// Without a child space of its own its members are placed in its box as its markup has it.
+			chX: own.chX ?? own.x,
+			chY: own.chY ?? own.y,
+			chCx: own.chCx ?? own.cx,
+			chCy: own.chCy ?? own.cy
+		}
+	}
+}
+
 export function canUngroup(context: DocumentCommandContext): boolean {
 	const selection = context.session.state.selection
 
-	return !context.session.readOnly && selection instanceof NodeSelection && isNewGroup(selection.node)
+	return (
+		!context.session.readOnly &&
+		selection instanceof NodeSelection &&
+		selection.node.type === nodes.drawing &&
+		(isNewGroup(selection.node) || markupGroup(context, selection.node) !== undefined)
+	)
 }
 
-// The transaction putting the members of the group this editor made, selected (a node selection of it), back as
-// drawings of their own where the group shows them (scaled with it, turned about its middle with it), floating as it
-// does, all selected; null when the selection is no such group.
+function degrees(rot: number): number {
+	const turned = (rot / 60000) % 360
+
+	return turned < 0 ? turned + 360 : turned + 0
+}
+
+// The members of the group kept as markup, selected, as drawings of their own where it shows them (their transforms
+// composed with its own: scaled, mirrored and turned with it), floating as it does, above one another in its place.
+function ungroupMarkup(context: DocumentCommandContext, pos: number, groupNode: Node, group: MarkupGroup): Transaction | null {
+	const edit = context.context
+	const state = context.session.state
+	const placed = group.state.posX !== undefined && group.state.posY !== undefined
+	let frame = group.frame
+	let relH = group.state.relH
+	let relV = group.state.relV
+
+	// Aligned rather than placed: its members are placed on its page where it shows (a turn keeps its middle).
+	if (!placed) {
+		const found = drawingPageBoxes(context.editor, [pos]).get(pos)
+
+		if (found === undefined) return null
+
+		frame = {
+			...frame,
+			x: Math.round((found.box.x + found.box.width / 2) * EMU_PER_PX - frame.cx / 2),
+			y: Math.round((found.box.y + found.box.height / 2) * EMU_PER_PX - frame.cy / 2)
+		}
+		relH = "page"
+		relV = "page"
+	}
+
+	const z = drawingZ(edit, groupNode, group.state)
+	const out = group.members.map((member, k) => {
+		const box = memberInParent(frame, member.own, member.drawing.graphic === "group")
+		const overrides: DrawingEdit = Object.freeze({
+			member: member.element,
+			part: member.drawing.part,
+			docPr: edit.ids.next("docPr"),
+			wrap: group.state.wrap,
+			relH,
+			relV,
+			posX: Math.round(box.x),
+			posY: Math.round(box.y),
+			cx: Math.min(Math.max(1, Math.round(box.cx)), MAX_EXTENT),
+			cy: Math.min(Math.max(1, Math.round(box.cy)), MAX_EXTENT),
+			rot: degrees(box.rot),
+			flipH: box.flipH,
+			flipV: box.flipV,
+			z: Math.min(z + k, MAX_Z)
+		})
+
+		return nodes.drawing.create({ src: NO_SOURCE, kind: "drawing", index: -1, anchored: true, overrides }, null, groupNode.marks)
+	})
+	const tr = state.tr.replaceWith(pos, pos + 1, out)
+	const selection = drawingsSelection(
+		tr.doc,
+		out.map((_, k) => pos + k)
+	)
+
+	return closeHistory(markCommand(selection === undefined ? tr : tr.setSelection(selection))).scrollIntoView()
+}
+
+// The transaction putting the members of the group selected (a node selection of it) back as drawings of their own
+// where the group shows them (scaled with it, turned about its middle with it), floating as it does, all selected; null
+// when the selection is no group that can come apart.
 export function ungroupDrawing(context: DocumentCommandContext): Transaction | null {
 	if (!canUngroup(context)) return null
 
@@ -293,6 +450,13 @@ export function ungroupDrawing(context: DocumentCommandContext): Transaction | n
 	const state = context.session.state
 	const pos = state.selection.from
 	const groupNode = (state.selection as NodeSelection).node
+
+	if (!isNewGroup(groupNode)) {
+		const markup = markupGroup(context, groupNode)
+
+		return markup === undefined ? null : ungroupMarkup(context, pos, groupNode, markup)
+	}
+
 	const own = drawingEdit(groupNode)
 	const group = drawingState(edit, groupNode)
 	const members = own?.group ?? []

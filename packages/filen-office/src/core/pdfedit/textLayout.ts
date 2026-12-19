@@ -1,7 +1,8 @@
 import { BidiResolver } from "../text/bidi"
 import { BREAK_ALLOWED, BREAK_MANDATORY, BreakFinder } from "../text/lineBreak"
 import { PdfFontSet, type PdfFontAssets, type PdfFontFaceRequest, type PdfShapedText } from "../pdfwrite/fonts"
-import { PdfWriter, type PdfAbortSignal } from "../pdfwrite/writer"
+import type { PdfPage } from "../pdfwrite/page"
+import { PdfWriter, type PdfAbortSignal, type PdfOutput } from "../pdfwrite/writer"
 import type { PdfFontMatch } from "./fontMatch"
 
 // New text for a PDF page, laid out into a one-page PDF of its own (the overlay that dom/pdfedit/overlay.ts grafts):
@@ -53,10 +54,10 @@ export interface TextOverlay {
 }
 
 // pdfwrite pages are in CSS px (96 per inch, y down); PDF points are 3/4 px.
-const PX_PER_PT = 4 / 3
+export const PX_PER_PT = 4 / 3
 const FAUX_ITALIC = 0.21
 
-interface Line {
+export interface TextLine {
 	readonly start: number
 	readonly end: number
 	readonly level: number
@@ -85,7 +86,6 @@ export async function layoutTextOverlay(request: TextOverlayRequest): Promise<Te
 		const writer = await PdfWriter.create({ deterministic: true, ...(request.signal === undefined ? {} : { signal: request.signal }) })
 		const page = writer.beginPage(request.pageWidth * PX_PER_PT, request.pageHeight * PX_PER_PT)
 		const [dx, dy] = frame.direction
-		const size = style.size * PX_PER_PT
 		let widest = 0
 
 		lines.forEach((line, index) => {
@@ -101,33 +101,18 @@ export async function layoutTextOverlay(request: TextOverlayRequest): Promise<Te
 			const across = index * frame.lineHeight
 			const x = frame.origin[0] + along * dx - across * dy
 			const y = frame.origin[1] + along * dy + across * dx
-			const first = shaped.runs[0]
-			const shear = first?.fauxItalic === true ? FAUX_ITALIC : 0
 
-			page.text(shaped.runs, {
-				x: x * PX_PER_PT,
-				y: y * PX_PER_PT,
-				size,
-				color: ((style.color & 0xffffff) * 256 + 255) >>> 0,
-				text: text.slice(line.start, line.end),
-				...(dx !== 1 || shear !== 0 ? { transform: [dx, dy, -shear * dx - dy, dx - shear * dy] as const } : {}),
-				...(first?.fauxBold === true ? { render: "fillStroke" as const, strokeWidth: size / 30 } : {})
+			drawShapedLine(page, shaped, text.slice(line.start, line.end), {
+				origin: [x, y],
+				direction: frame.direction,
+				size: style.size,
+				color: ((style.color & 0xffffff) * 256 + 255) >>> 0
 			})
 		})
 
 		await writer.endPage(page)
 
-		const output = await writer.finish()
-		const bytes = new Uint8Array(output.size)
-		let at = 0
-
-		for (const part of output.parts) {
-			if (!(part instanceof Uint8Array)) throw new Error("The text overlay has a part that is not bytes")
-
-			bytes.set(part, at)
-			at += part.length
-		}
-
+		const bytes = overlayBytes(await writer.finish())
 		let missing = 0
 
 		for (const count of fonts.missing().values()) missing += count
@@ -138,14 +123,60 @@ export async function layoutTextOverlay(request: TextOverlayRequest): Promise<Te
 	}
 }
 
-function shapeLine(fonts: PdfFontSet, face: PdfFontFaceRequest, text: string, line: Line): PdfShapedText {
+// Draws a shaped line on an overlay page: its baseline from `origin` along `direction` (display space, points),
+// `size` points per em, `color` 0xRRGGBBAA; synthetic italic shears it, synthetic bold strokes it too.
+export function drawShapedLine(
+	page: PdfPage,
+	shaped: PdfShapedText,
+	text: string,
+	line: {
+		readonly origin: readonly [number, number]
+		readonly direction: readonly [number, number]
+		readonly size: number
+		readonly color: number
+	}
+): void {
+	if (shaped.runs.length === 0) return
+
+	const [dx, dy] = line.direction
+	const size = line.size * PX_PER_PT
+	const first = shaped.runs[0]
+	const shear = first?.fauxItalic === true ? FAUX_ITALIC : 0
+
+	page.text(shaped.runs, {
+		x: line.origin[0] * PX_PER_PT,
+		y: line.origin[1] * PX_PER_PT,
+		size,
+		color: line.color,
+		text,
+		...(dx !== 1 || shear !== 0 ? { transform: [dx, dy, -shear * dx - dy, dx - shear * dy] as const } : {}),
+		...(first?.fauxBold === true ? { render: "fillStroke" as const, strokeWidth: size / 30 } : {})
+	})
+}
+
+// The writer's output as one buffer (an overlay is small: written in memory).
+export function overlayBytes(output: PdfOutput): Uint8Array {
+	const bytes = new Uint8Array(output.size)
+	let at = 0
+
+	for (const part of output.parts) {
+		if (!(part instanceof Uint8Array)) throw new Error("The text overlay has a part that is not bytes")
+
+		bytes.set(part, at)
+		at += part.length
+	}
+
+	return bytes
+}
+
+export function shapeLine(fonts: PdfFontSet, face: PdfFontFaceRequest, text: string, line: TextLine): PdfShapedText {
 	return fonts.shape(text, line.start, line.end, face, { level: line.level, flags: 0, bidi: true })
 }
 
 // Hard breaks at line feeds; within a paragraph, greedy filling at UAX #14 opportunities, trailing spaces hanging.
 // A piece wider than the frame gets a line of its own.
-function breakLines(fonts: PdfFontSet, face: PdfFontFaceRequest, text: string, size: number, width: number | null): Line[] {
-	const lines: Line[] = []
+export function breakLines(fonts: PdfFontSet, face: PdfFontFaceRequest, text: string, size: number, width: number | null): TextLine[] {
+	const lines: TextLine[] = []
 	const finder = new BreakFinder()
 	const bidi = new BidiResolver()
 	let paragraphStart = 0

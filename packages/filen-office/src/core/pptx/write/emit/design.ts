@@ -1,12 +1,20 @@
 import { relationshipKind } from "../../../docx/index"
-import { partKey } from "../../../opc/index"
-import { backgroundRaw, galleryDesigns, type GalleryDesign } from "../../../presentation/edit/apply/design"
+import { parseRelationships, partKey } from "../../../opc/index"
+import {
+	backgroundRaw,
+	foreignDesigns,
+	galleryDesigns,
+	type ForeignDesign,
+	type GalleryDesign
+} from "../../../presentation/edit/apply/design"
+import { customTheme, customThemes } from "../../../presentation/edit/themeScheme"
 import type { DeckChanges } from "../../../presentation/edit/apply"
 import { refused, type Background, type Deck, type Refused, type SlideRef } from "../../../presentation/model"
 import { colorXml, fillXml } from "../../../presentation/render/markup"
 import { filenTheme } from "../../../templates/themes/catalog"
+import type { FilenTheme } from "../../../templates/themes/model"
 import { LAYOUT_TYPES, layoutXml, masterXml, themeXml } from "../../../templates/themes/pptx"
-import { decodeUtf8, encodeUtf8, escapeAttribute, type XmlDocument } from "../../../xml/index"
+import { XmlEditor, decodeUtf8, encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../../xml/index"
 import { G, P_MAIN, partReader } from "../../read/xml"
 import { PART_CONTENT_TYPES, RELATIONSHIPS, XML_DECLARATION, zipName, type PackageWriter, type PendingRelationship } from "../parts"
 import type { EmitPiece, PptxEmitFamily } from "../types"
@@ -124,6 +132,7 @@ export async function spliceDesign(input: DesignSpliceInput): Promise<Refused | 
 	const { writer, deck, changes, mainPart } = input
 	const sized = changes.presentation.has("size")
 	const gallery = galleryDesigns(deck)
+	const foreign = foreignDesigns(deck)
 	const masters = deck.masters.flatMap(ref => {
 		const node = deck.nodes.get(ref)
 
@@ -150,6 +159,8 @@ export async function spliceDesign(input: DesignSpliceInput): Promise<Refused | 
 	const deckKeys = new Set(masters.map(master => partKey(zipName(master.part))))
 	const added = masters.filter(master => !baseKeys.has(partKey(zipName(master.part))))
 	const removed = base.filter(master => !deckKeys.has(partKey(master.part)))
+
+	if (changes.presentation.has("themes")) writeCustomThemes(input)
 
 	if (changes.presentation.has("defaults")) {
 		const refusal = writeDefaults(input, document)
@@ -190,16 +201,20 @@ export async function spliceDesign(input: DesignSpliceInput): Promise<Refused | 
 
 	for (const master of added) {
 		const design = gallery.get(master.ref)
+		const pasted = design === undefined ? foreign.get(master.ref) : undefined
+		const count = design === undefined ? (pasted?.layouts.length ?? 0) : LAYOUT_TYPES.length
 
-		if (design === undefined) return refused("failed", `The new master ${master.part} is not one the session made`)
-		if (next + LAYOUT_TYPES.length > LAST_ID) return refused("tooLarge", "No free master id")
+		if (design === undefined && pasted === undefined)
+			return refused("failed", `The new master ${master.part} is not one the session made`)
+		if (next + count > LAST_ID) return refused("tooLarge", "No free master id")
 
-		const refusal = await addGallery(input, design, next)
+		const refusal =
+			design === undefined ? await addForeign(input, pasted as ForeignDesign, next) : await addGallery(input, design, next)
 
 		if (refusal !== undefined) return refusal
 
 		ids.set(master.ref, next)
-		next += LAYOUT_TYPES.length + 1
+		next += count + 1
 	}
 
 	// Each slide onto its layout: only the relationship, the slide's markup stays.
@@ -299,6 +314,21 @@ function writeDefaults(input: DesignSpliceInput, document: XmlDocument): Refused
 	return undefined
 }
 
+// The theme parts whose colour or font schemes the user set, as the session holds them, where a node of the deck
+// still names them and the package has them (a gallery theme this save adds is written with them by addGallery).
+function writeCustomThemes(input: DesignSpliceInput): void {
+	const { writer, deck } = input
+	const named = new Set<string>()
+
+	for (const node of deck.nodes.values()) if (node.theme !== undefined) named.add(partKey(node.theme.part))
+
+	for (const [key, entry] of customThemes(deck)) {
+		const name = zipName(entry.part)
+
+		if (named.has(key) && writer.exists(name) && !writer.isAdded(name)) writer.replace(name, entry.bytes)
+	}
+}
+
 function writeSize(input: DesignSpliceInput, document: XmlDocument): Refused | undefined {
 	const r = partReader(document)
 	const size = r.child(document.documentElement(), G.P, "sldSz")
@@ -317,6 +347,11 @@ function writeSize(input: DesignSpliceInput, document: XmlDocument): Refused | u
 	return undefined
 }
 
+// A gallery design's theme part: with the schemes the user set on it, else as the gallery makes it.
+function galleryThemeBytes(deck: Deck, design: GalleryDesign, theme: FilenTheme): Uint8Array {
+	return customTheme(deck, design.names.theme)?.bytes ?? encodeUtf8(XML_DECLARATION + themeXml(theme, design.variant))
+}
+
 // A gallery master's parts added: its theme, the master and its layouts, each with its relationships.
 async function addGallery(input: DesignSpliceInput, design: GalleryDesign, masterId: number): Promise<Refused | undefined> {
 	const { writer, deck } = input
@@ -329,7 +364,7 @@ async function addGallery(input: DesignSpliceInput, design: GalleryDesign, maste
 	for (const name of [names.theme, names.master, ...names.layouts])
 		if (!writer.claim(name)) return refused("failed", `The design part ${name} is taken`)
 
-	writer.add(names.theme, PART_CONTENT_TYPES.theme, encodeUtf8(XML_DECLARATION + themeXml(theme, design.variant)))
+	writer.add(names.theme, PART_CONTENT_TYPES.theme, galleryThemeBytes(deck, design, theme))
 
 	const layoutRefs = names.layouts.map((_, index) => ({ id: masterId + 1 + index, rId: `rId${String(index + 1)}` }))
 
@@ -358,6 +393,69 @@ async function addGallery(input: DesignSpliceInput, design: GalleryDesign, maste
 	return undefined
 }
 
+// A master of another deck a paste held (its parts under this deck's names, the master first): every part added with
+// its relationships, the master's layout list given ids from `masterId` on (its layouts' entries in order).
+async function addForeign(input: DesignSpliceInput, design: ForeignDesign, masterId: number): Promise<Refused | undefined> {
+	const { writer, deck } = input
+	const [master] = design.parts
+
+	if (master === undefined) return refused("malformed", "A pasted master without its part")
+
+	// A part the package still has under its name (one a save after an undo kept for a redo, as the history names it)
+	// is written over; any other name is claimed.
+	const kept = new Set<string>()
+
+	for (const part of design.parts) {
+		const name = zipName(part.name)
+
+		if (writer.exists(name) && !writer.isAdded(name)) kept.add(partKey(name))
+		else if (!writer.claim(name)) return refused("failed", `The design part ${name} is taken`)
+	}
+
+	for (const part of design.parts) {
+		const name = zipName(part.name)
+		let bytes = customTheme(deck, part.name)?.bytes ?? part.bytes
+
+		if (part === master) {
+			const document = parseXml(bytes)
+			const r = partReader(document)
+			const editor = new XmlEditor(document)
+			let id = masterId
+
+			for (const entry of r.children(r.child(document.documentElement(), G.P, "sldLayoutIdLst"), G.P, "sldLayoutId"))
+				editor.setAttribute(entry, "id", String(++id))
+
+			if (id - masterId > design.layouts.length) return refused("malformed", "A pasted master lists more layouts than it has")
+
+			bytes = editor.changed ? editor.serialize() : bytes
+		}
+
+		const relationships = await writer.loadRelationships(name)
+
+		if (kept.has(partKey(name))) {
+			writer.replace(name, bytes)
+
+			for (const relationship of relationships.all()) relationships.remove(relationship.id)
+		} else {
+			writer.add(name, part.contentType, bytes)
+		}
+
+		if (part.rels === undefined) continue
+
+		for (const relationship of parseRelationships(part.rels, name).all) {
+			const target = relationship.external ? relationship.target : relationship.partName
+
+			if (target === undefined) continue
+
+			// Under the ids the part's markup names (a kept part's own ones, taken out above, among them).
+			if (kept.has(partKey(name))) relationships.restore(relationship.type, target, relationship.id, relationship.external)
+			else relationships.add(relationship.type, target, relationship.external, relationship.id)
+		}
+	}
+
+	return undefined
+}
+
 // A gallery master the package has, made again at the deck's size under the ids and relationships it was written
 // with.
 async function rewriteGallery(input: DesignSpliceInput, design: GalleryDesign, at: BaseMaster): Promise<Refused | undefined> {
@@ -374,7 +472,7 @@ async function rewriteGallery(input: DesignSpliceInput, design: GalleryDesign, a
 	if (layoutRefs.length !== LAYOUT_TYPES.length) return refused("malformed", `The gallery master ${at.part} lost its layouts`)
 
 	writer.replace(at.part, encodeUtf8(XML_DECLARATION + masterXml(theme, design.variant, deck.size, layoutRefs)))
-	writer.replace(zipName(design.names.theme), encodeUtf8(XML_DECLARATION + themeXml(theme, design.variant)))
+	writer.replace(zipName(design.names.theme), galleryThemeBytes(deck, design, theme))
 
 	for (const [index, name] of design.names.layouts.entries()) {
 		const type = LAYOUT_TYPES[index]

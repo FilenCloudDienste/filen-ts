@@ -1,6 +1,8 @@
 import { Fragment, isValidElement, type ReactNode } from "react"
 import type { SheetGridExtension, SheetShortcut } from "@filen/office/react/sheet"
 import type { CfMenuAction } from "@/features/spreadsheet/data/cf.logic"
+import type { WhatIfAction } from "@/features/spreadsheet/data/whatIf.logic"
+import type { SheetPageLayoutCommands } from "@/features/spreadsheet/print/useSheetPrint"
 
 // What a feature adds to the sheet view, from a hook of its own that SheetBody calls: the grid's paint layers,
 // decorators and pointer hook, overlays over the cells, items in the grid's menu and the shortcuts it handles. Every
@@ -33,10 +35,21 @@ export interface SheetRibbonCommands {
 		readonly remove: () => void
 	}
 	readonly fillSeries?: () => void
+	readonly customLists?: () => void
 	readonly dataValidation?: () => void
 	readonly removeDuplicates?: () => void
 	readonly textToColumns?: () => void
+	readonly flashFill?: () => void
+	// Data ▸ Subtotal, Consolidate and Advanced filter: a workbook's.
+	readonly subtotal?: () => void
+	readonly consolidate?: () => void
+	readonly advancedFilter?: () => void
 	readonly formatAsTable?: () => void
+	// Data ▸ Edit Links.
+	readonly editLinks?: () => void
+	// Data ▸ What-If Analysis (a workbook's); `scenarios`: the Scenario Manager is offered; `dataTable`: Data Table is
+	// offered (a format that keeps it).
+	readonly whatIf?: { readonly run: (action: WhatIfAction) => void; readonly scenarios: boolean; readonly dataTable: boolean }
 	readonly conditionalFormat?: (action: CfMenuAction) => void
 	readonly object?: {
 		readonly chart: boolean
@@ -44,6 +57,19 @@ export interface SheetRibbonCommands {
 		readonly remove: (() => void) | undefined
 	}
 	readonly editChart?: () => void
+	// The Page Layout tab: a workbook whose page setup is written here.
+	readonly pageLayout?: SheetPageLayoutCommands
+	// Formulas ▸ Function Library and Formula Auditing: each present while it can run.
+	readonly formulaTools?: {
+		readonly insertFunction: (() => void) | undefined
+		readonly tracePrecedents: (() => void) | undefined
+		readonly traceDependents: (() => void) | undefined
+		readonly removeArrows: (() => void) | undefined
+		readonly errorChecking: (() => void) | undefined
+		readonly arrowsShown: boolean
+	}
+	// View ▸ Page Break Preview: the pages' edges drawn on the grid (a workbook's).
+	readonly pageBreakPreview?: { readonly shown: boolean; readonly toggle: () => void }
 }
 
 // Every feature's ribbon commands, as one.

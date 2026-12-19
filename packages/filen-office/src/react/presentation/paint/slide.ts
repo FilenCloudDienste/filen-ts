@@ -4,10 +4,11 @@ import { encodePng } from "../../../core/metafile/dib"
 import { PngSteps } from "../../../core/drawingml/shadePng"
 import { mergeShadedRuns } from "./shadeRuns"
 import type { RenderEffects, SlideLayer, TextPage } from "../../../core/presentation/output"
-import { PICTURE_BULLET_OBJECT } from "../../../core/presentation/text/page"
+import { MATH_OBJECT, PICTURE_BULLET_OBJECT } from "../../../core/presentation/text/page"
 import type { PresentationSessionApi } from "../../../dom/presentation/protocol"
 import { drawingImages, paintDrawing } from "../../docx/paint/drawing"
 import { filterColor, innerShadowFilter, softEdgeFilter, svgChild, type FilterColor } from "../../docx/paint/effects"
+import { paintMath } from "../../docx/paint/math"
 import { paintPage, type PaintedPage } from "../../docx/paint/page"
 import type { SlidePainter } from "../SlideView"
 
@@ -440,9 +441,12 @@ function paint(render: Parameters<SlidePainter>[0], context: Parameters<SlidePai
 	const window = document.defaultView
 	let released = false
 
+	const pageWidth = context.page === undefined ? width : Math.max(1, finite(context.page.width))
+	const pageHeight = context.page === undefined ? height : Math.max(1, finite(context.page.height))
+
 	root.className = "fo-slide"
 	root.dataset["foSlide"] = String(render.index)
-	root.style.cssText = `position:relative;width:${String(width)}px;height:${String(height)}px;overflow:hidden;background:#fff`
+	root.style.cssText = `position:relative;width:${String(pageWidth)}px;height:${String(pageHeight)}px;overflow:hidden;background:#fff`
 
 	// Pictures the drawings carry as bytes (no part to load): held in the session's cache under the name the worker
 	// gives each bitmap (bytesKey), so every paint of the session shares one blob URL per bitmap; unnamed, or without a
@@ -682,8 +686,9 @@ function paint(render: Parameters<SlidePainter>[0], context: Parameters<SlidePai
 		}
 	}
 
-	// Paints `data` into `holder` now, and again whenever one of its pictures arrives.
-	const drawInto = (holder: HTMLElement, data: DrawingData, prefix: string): void => {
+	// Paints `data` into `holder` now, and again whenever one of its pictures arrives; with `effectsOnly`, only its
+	// nested elements' outer effects (SlideLayer.effectsOnly).
+	const drawInto = (holder: HTMLElement, data: DrawingData, prefix: string, effectsOnly = false): void => {
 		// The holder is the drawing's frame: paintDrawing's SVG fills its parent (100%), and an unsized absolute holder
 		// would leave it at the SVG default 300 x 150. A flat frame (a straight line) gets 1 px on its flat side, in
 		// unscaled units, since a zero-size SVG renders nothing; the stroke overflows it.
@@ -694,7 +699,13 @@ function paint(render: Parameters<SlidePainter>[0], context: Parameters<SlidePai
 			const shade = (image: SVGImageElement, paint: ShadedPaint, scale: number): void => {
 				requests.push({ image, paint, scale, bucket: 1 })
 			}
-			const svg = paintDrawing(mergeShadedRuns(data), { document, idPrefix: prefix, imageUrl, shade })
+			const svg = paintDrawing(mergeShadedRuns(data), {
+				document,
+				idPrefix: prefix,
+				imageUrl,
+				shade,
+				...(effectsOnly ? { elementEffectsOnly: true } : {})
+			})
 
 			shadeAll(requests, svg)
 
@@ -810,7 +821,10 @@ function paint(render: Parameters<SlidePainter>[0], context: Parameters<SlidePai
 	const background = document.createElement("div")
 
 	background.className = "fo-slide-background"
-	background.style.cssText = "position:absolute;left:0;top:0"
+	background.style.cssText =
+		pageWidth === width && pageHeight === height
+			? "position:absolute;left:0;top:0"
+			: `position:absolute;left:0;top:0;transform-origin:0 0;transform:scale(${String(width > 0 ? pageWidth / width : 1)},${String(height > 0 ? pageHeight / height : 1)})`
 	drawInto(background, render.background, `fo-s${String(id)}-bg-`)
 	root.append(background)
 
@@ -848,6 +862,7 @@ function paint(render: Parameters<SlidePainter>[0], context: Parameters<SlidePai
 			for (const inner of page.root.querySelectorAll<HTMLElement>("[data-fo-layer]")) delete inner.dataset["foLayer"]
 
 			bulletPictures(page, text)
+			paintEquations(page, text, document)
 			holder.append(page.root)
 		}
 		// Mirror copies under the shape, each faded from startAlpha to endAlpha over endPos of its height.
@@ -885,7 +900,7 @@ function paint(render: Parameters<SlidePainter>[0], context: Parameters<SlidePai
 				drawing.setAttribute("aria-label", layer.alt)
 			}
 
-			drawInto(drawing, layer.drawing, `fo-s${String(id)}-${String(index)}-`)
+			drawInto(drawing, layer.drawing, `fo-s${String(id)}-${String(index)}-`, layer.effectsOnly === true)
 
 			if (!onText) reflect(inner => drawInto(inner, layer.drawing, `fo-s${String(id)}-${String(index)}-r-`))
 
@@ -950,6 +965,31 @@ function paint(render: Parameters<SlidePainter>[0], context: Parameters<SlidePai
 			for (const key of held) cache?.release(key)
 
 			held.length = 0
+		}
+	}
+}
+
+// A text page's equations: each object box shows its equation as MathML in its run's size and colour (one that
+// cannot be built shows nothing; its text is in the page's find text).
+function paintEquations(painted: PaintedPage, text: TextPage, document: Document): void {
+	for (const object of painted.objects) {
+		const math = object.kind === MATH_OBJECT ? text.maths?.[object.id] : undefined
+
+		if (math === undefined) continue
+
+		try {
+			const element = paintMath(math.tree, document)
+			const style = object.element.style
+
+			style.display = "flex"
+			style.alignItems = "center"
+			style.justifyContent = "center"
+			style.whiteSpace = "nowrap"
+			style.fontSize = `${String(Math.min(Math.max(math.size, 1), 1000))}px`
+			style.color = math.color === "" ? "transparent" : `#${math.color}`
+			object.element.appendChild(element)
+		} catch {
+			// An equation the tree checks refuse: nothing drawn.
 		}
 	}
 }

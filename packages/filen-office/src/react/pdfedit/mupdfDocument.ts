@@ -16,7 +16,8 @@ import { PageViewport } from "./viewport"
 export type PdfEditEngine = Pick<PdfEngineClient, "call" | "queued">
 
 // What the viewer read of its pdf.js document before the swap, which the editor's engine does not serve: the
-// document's information, restrictions, signatures and bookmarks (the editing tools never change them).
+// document's information, restrictions, signatures and bookmarks (bookmarks until a change alters them: then the
+// engine reads them).
 export interface PdfDocumentFacts {
 	readonly info: unknown
 	readonly permissions: ReadonlySet<number> | null
@@ -43,32 +44,15 @@ interface PageEntry {
 class PageStore {
 	readonly engine: PdfEditEngine
 	readonly tileSize: number
-	readonly generation: number | undefined
 	// What every request carries: the read document's generation, nothing for a PDF.
 	readonly at: { readonly generation?: number }
 	private readonly pages = new Map<number, PageEntry>()
 	private readonly texts = new Map<number, Promise<PdfPageText>>()
-	private outline: Promise<readonly unknown[] | null> | null = null
 
 	constructor(engine: PdfEditEngine, tileSize: number, generation: number | undefined) {
 		this.engine = engine
 		this.tileSize = tileSize
-		this.generation = generation
 		this.at = generation === undefined ? {} : { generation }
-	}
-
-	// A read document's outline, asked once (a failed ask is asked again).
-	readOutline(generation: number): Promise<readonly unknown[] | null> {
-		if (this.outline === null) {
-			const outline = this.engine.call("outline", { generation })
-
-			this.outline = outline
-			outline.catch(() => {
-				if (this.outline === outline) this.outline = null
-			})
-		}
-
-		return this.outline
 	}
 
 	page(index: number): Promise<MupdfPage> {
@@ -178,7 +162,8 @@ class MupdfPage implements PdfPage<ReadableStream> {
 	}
 
 	// Tiles of the canvas's pixels at the viewport's scale times the transform's (the device pixel ratio), drawn as they
-	// arrive. Cancelling drops the tiles still queued; one being drawn finishes.
+	// arrive; the transform's translation shifts the page under the canvas (a detail canvas over part of the page).
+	// Cancelling drops the tiles still queued; one being drawn finishes.
 	render(params: PdfRenderParams): PdfRenderTask {
 		const context =
 			(params.canvasContext as CanvasRenderingContext2D | undefined) ??
@@ -189,6 +174,9 @@ class MupdfPage implements PdfPage<ReadableStream> {
 
 		const { viewport } = params
 		const ratio = params.transform?.[0] ?? 1
+		// The canvas's origin in the page's pixels.
+		const originX = -Math.round(params.transform?.[4] ?? 0)
+		const originY = -Math.round(params.transform?.[5] ?? 0)
 		const scale = viewport.scale * ratio
 		const rotation = viewportRotation(viewport.rotation)
 		const width = context.canvas.width
@@ -203,7 +191,7 @@ class MupdfPage implements PdfPage<ReadableStream> {
 
 		for (let y = 0; y < height; y += size) {
 			for (let x = 0; x < width; x += size) {
-				const tile: PdfTile = [x, y, Math.min(width, x + size), Math.min(height, y + size)]
+				const tile: PdfTile = [originX + x, originY + y, originX + Math.min(width, x + size), originY + Math.min(height, y + size)]
 				const queued = this.store.engine.queued("render", {
 					page: this.index,
 					scale,
@@ -219,7 +207,7 @@ class MupdfPage implements PdfPage<ReadableStream> {
 					queued.promise.then((drawn: PdfRenderValue) => {
 						const bitmap = drawn.bitmap as unknown as ImageBitmap
 
-						if (!cancelled) context.drawImage(bitmap, drawn.tile[0], drawn.tile[1])
+						if (!cancelled) context.drawImage(bitmap, drawn.tile[0] - originX, drawn.tile[1] - originY)
 
 						drawn.bitmap.close()
 					})
@@ -276,26 +264,66 @@ class MupdfPage implements PdfPage<ReadableStream> {
 	}
 }
 
+// A revision's outline, asked when first wanted (a failed ask is asked again) and shared by the revisions after it
+// until a change may alter it.
+class OutlineSource {
+	private readonly read: () => Promise<readonly unknown[] | null>
+	private value: Promise<readonly unknown[] | null> | null = null
+
+	constructor(read: () => Promise<readonly unknown[] | null>) {
+		this.read = read
+	}
+
+	get(): Promise<readonly unknown[] | null> {
+		if (this.value === null) {
+			const value = this.read()
+
+			this.value = value
+			value.catch(() => {
+				if (this.value === value) this.value = null
+			})
+		}
+
+		return this.value
+	}
+}
+
 export class MupdfPdfDocument implements PdfDomDocument {
 	readonly numPages: number
 	readonly facts: PdfDocumentFacts
 	private readonly store: PageStore
+	private readonly outline: OutlineSource
 
-	private constructor(store: PageStore, pageCount: number, facts: PdfDocumentFacts) {
+	private constructor(store: PageStore, pageCount: number, facts: PdfDocumentFacts, outline: OutlineSource) {
 		this.store = store
 		this.numPages = pageCount
 		this.facts = facts
+		this.outline = outline
 	}
 
 	static open(engine: PdfEditEngine, options: MupdfDocumentOptions): MupdfPdfDocument {
-		return new MupdfPdfDocument(new PageStore(engine, options.tileSize, options.generation), options.pageCount, options.facts)
+		const { generation, facts } = options
+		// A PDF's outline is the viewer's until a change alters it; a read document's is asked of the engine.
+		const outline = new OutlineSource(() =>
+			generation === undefined ? Promise.resolve(facts.outline) : engine.call("outline", { generation })
+		)
+
+		return new MupdfPdfDocument(new PageStore(engine, options.tileSize, generation), options.pageCount, facts, outline)
 	}
 
-	// The revision after a change that touched `pages` (or every page, after an undo or redo).
-	next(pages: readonly number[], pageCount: number): MupdfPdfDocument {
+	// The revision after a change that touched `pages` (or every page, after an undo or redo). `outline`: the change may
+	// have altered the outline, which this revision reads again from the engine.
+	next(pages: readonly number[], pageCount: number, outline = false): MupdfPdfDocument {
 		this.store.touch(pages)
 
-		return new MupdfPdfDocument(this.store, pageCount, this.facts)
+		const engine = this.store.engine
+
+		return new MupdfPdfDocument(
+			this.store,
+			pageCount,
+			this.facts,
+			outline ? new OutlineSource(() => engine.call("editOutline", {})) : this.outline
+		)
 	}
 
 	// The same revision without the author's restrictions (the owner password unlocked them, or a save made them the
@@ -303,7 +331,7 @@ export class MupdfPdfDocument implements PdfDomDocument {
 	unrestricted(): MupdfPdfDocument {
 		return this.facts.permissions === null
 			? this
-			: new MupdfPdfDocument(this.store, this.numPages, { ...this.facts, permissions: null })
+			: new MupdfPdfDocument(this.store, this.numPages, { ...this.facts, permissions: null }, this.outline)
 	}
 
 	getPage(pageNumber: number): Promise<PdfPage<ReadableStream>> {
@@ -331,9 +359,7 @@ export class MupdfPdfDocument implements PdfDomDocument {
 	}
 
 	getOutline(): Promise<readonly unknown[] | null> {
-		const { generation } = this.store
-
-		return generation === undefined ? Promise.resolve(this.facts.outline) : this.store.readOutline(generation)
+		return this.outline.get()
 	}
 
 	getMetadata(): Promise<{ readonly info: unknown }> {

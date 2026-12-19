@@ -37,6 +37,7 @@ function seedOf(body: TextBody, revision = 1): TextSeed {
 		shape: SHAPE,
 		revision,
 		body,
+		chain: [],
 		resolved: body.paragraphs.map(paragraph => ({
 			pPr: paragraph.pPr,
 			runs: paragraph.runs.map(run => (run.kind === "opaque" ? {} : run.rPr))

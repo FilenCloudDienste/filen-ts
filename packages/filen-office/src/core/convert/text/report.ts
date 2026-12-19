@@ -4,7 +4,8 @@ import type { OdtLossyReason } from "../../odt/types"
 import type { RtfPreservedKind } from "../../rtf/reader"
 
 export type TextSourceFormat = "docx" | "odt" | "rtf" | "doc"
-export type TextTargetFormat = "docx" | "odt"
+// "txt", "html" and "rtf": a document saved as plain text, a web page or RTF from its WordprocessingML (export.ts).
+export type TextTargetFormat = "docx" | "odt" | "rtf" | "txt" | "html"
 
 // What an RTF file holds that its translation keeps in the source bytes only (RtfPreservedKind), and code pages the
 // platform could not decode. A text box's (rtfTextbox) and WordArt's text and a group's text boxes (rtfShapeGroup)
@@ -40,9 +41,9 @@ export type DocxToOdtLossyKind =
 	// drawn (ink, a 3D model, a part that is missing: any text it holds is written after its paragraph), or a text box
 	// whose text could not stay in its frame.
 	| "drawing"
-	// A complex or simple field other than PAGE, NUMPAGES and HYPERLINK, kept as its shown result.
+	// A complex or simple field without an ODF field of the same meaning (odtFields.ts), kept as its shown result.
 	| "field"
-	// Office Math, kept as its text.
+	// Office Math kept as its text: an equation the target holds no formula object for, or (.odt) one with no MathML form.
 	| "math"
 	// A content control, kept as its content.
 	| "contentControl"
@@ -89,7 +90,22 @@ export type OdtToDocxLossyKind =
 	// neighbours' borders joined, and a bordered paragraph kept apart from the next by style:join-border false.
 	| "paragraphPadding"
 
-export type TextLossyKind = OdtLossyReason | DocNotConvertedKind | RtfLossyKind | OdtToDocxLossyKind | DocxToOdtLossyKind
+// What a plain text, HTML or RTF file of a WordprocessingML document leaves out (beyond what DocxToOdtLossyKind names
+// alike: drawings, equations as text, tracked changes shown as accepted, links no URI names, tables nested in cells).
+export type DocxExportLossyKind =
+	// A picture the format cannot hold (any in plain text; one of a type the format has no form for).
+	| "picture"
+	// Headers and footers, and comments: a flowing file has no page furniture or margin notes.
+	| "headerFooter"
+	| "comment"
+
+export type TextLossyKind =
+	| OdtLossyReason
+	| DocNotConvertedKind
+	| RtfLossyKind
+	| OdtToDocxLossyKind
+	| DocxToOdtLossyKind
+	| DocxExportLossyKind
 
 export interface TextLossyFeature {
 	readonly kind: TextLossyKind

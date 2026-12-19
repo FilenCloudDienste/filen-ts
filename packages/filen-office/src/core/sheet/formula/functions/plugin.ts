@@ -18,7 +18,7 @@ import {
 } from "hyperformula"
 import { wildcardMatcher } from "../../find/match"
 import { MAX_COLUMNS, MAX_ROWS } from "../../model/model"
-import { MAX_ARRAY_CELLS } from "../../refs/formulaRefs"
+import { MAX_ARRAY_CELLS, MAX_RANGE_CELLS } from "../../refs/formulaRefs"
 
 // The engine's plugin types, read from the plugin class (HyperFormula does not export them by name).
 type RunFunction = FunctionPlugin["runFunction"]
@@ -595,7 +595,8 @@ export function installLiftTracking(): void {
 }
 
 // A whole column's (row's) rows and columns as Excel counts them, wherever the engine ends reading it
-// (formula/wholeRanges.ts): its columns have all 1,048,576 rows and its rows 16,384 columns. Null for another value.
+// (formula/wholeRanges.ts): its columns have all 1,048,576 rows and its rows 16,384 columns; a block past
+// MAX_RANGE_CELLS its own. Null for another value.
 export function wholeSize(value: SimpleRangeValue): { readonly rows: number; readonly cols: number } | null {
 	const range = value.range
 
@@ -604,12 +605,42 @@ export function wholeSize(value: SimpleRangeValue): { readonly rows: number; rea
 	const columns = range.end.row === Number.POSITIVE_INFINITY
 	const rows = range.end.col === Number.POSITIVE_INFINITY
 
-	if (!columns && !rows) return null
+	// A block cut short, read only as far as its sheet's cells reach (wholeRanges.ts blockRead).
+	if (!columns && !rows) return hugeBlockSize(range, (value as unknown as { readonly dependencyGraph?: unknown }).dependencyGraph)
 
 	return {
 		rows: columns ? MAX_ROWS - range.start.row : range.end.row - range.start.row + 1,
 		cols: rows ? MAX_COLUMNS - range.start.col : range.end.col - range.start.col + 1
 	}
+}
+
+// A block of its sheet (engine sheet id) as the engine reads it.
+export interface PluginBlock {
+	readonly sheet?: number
+	readonly start: { readonly row: number; readonly col: number }
+	readonly end: { readonly row: number; readonly col: number }
+}
+
+// Whether a smaller block of more than one row is cut short with a block past MAX_RANGE_CELLS spanning its rows, as the
+// engine `graph` holds them (formula/wholeRanges.ts).
+let cutBlock: ((graph: unknown, range: PluginBlock & { readonly sheet: number }) => boolean) | null = null
+
+export function cutBlocksBy(test: (graph: unknown, range: PluginBlock & { readonly sheet: number }) => boolean): void {
+	cutBlock = test
+}
+
+// A finite block's rows and columns where the engine reads it cut short: it holds more than MAX_RANGE_CELLS cells, or
+// (its sheet and the engine's `graph` given) spans the rows of one that does; null otherwise.
+export function hugeBlockSize(range: PluginBlock, graph?: unknown): { readonly rows: number; readonly cols: number } | null {
+	const rows = range.end.row - range.start.row + 1
+	const cols = range.end.col - range.start.col + 1
+
+	if (!Number.isFinite(rows) || !Number.isFinite(cols)) return null
+	if (rows * cols > MAX_RANGE_CELLS) return { rows, cols }
+
+	if (rows < 2 || range.sheet === undefined || graph === undefined || cutBlock === null) return null
+
+	return cutBlock(graph, range as PluginBlock & { readonly sheet: number }) ? { rows, cols } : null
 }
 
 // The cells of a whole column (row) past where the engine ends reading it, every one of them empty.

@@ -325,6 +325,87 @@ export async function defineName(
 	)
 }
 
+// A sheet's built-in names (_xlnm.Print_Area, _xlnm.Print_Titles) set to a formula each, or removed (null): one edit
+// of the names, as the page setup writes them. Null when every name already is what it is given.
+export async function setBuiltInNames(
+	document: XlsxDocument,
+	sheet: SheetId,
+	names: readonly { readonly name: string; readonly formula: string | null }[],
+	changes: SheetChangeSink
+): Promise<SheetHandled> {
+	const current = document.workbook.definedNames
+	const wanted = names.filter(entry => {
+		const existing = current.find(named => named.sheet === sheet && sameDefinedName(named.name, entry.name))
+
+		return entry.formula === null ? existing !== undefined : existing?.formula !== entry.formula
+	})
+
+	if (wanted.length === 0) return null
+	if (!(await allSheets(document))) return { refused: { reason: "structureLocked", detail: "unreadSheet" } }
+
+	return editNames(
+		document,
+		null,
+		list => {
+			let out = list.slice()
+
+			for (const { name, formula } of wanted) {
+				const index = out.findIndex(named => named.sheet === sheet && sameDefinedName(named.name, name))
+				const existing = out[index]
+
+				if (formula === null) {
+					out = out.filter((_, k) => k !== index)
+
+					continue
+				}
+
+				if (existing === undefined) {
+					out.push({ name, sheet, formula, hidden: false, source: null })
+
+					continue
+				}
+
+				const next = nameWithFormula(existing, formula)
+
+				if (next === null) return null
+
+				out[index] = next
+			}
+
+			return out
+		},
+		changes
+	)
+}
+
+// Workbook names added as one edit of the names (the names a slicer or timeline cache takes, "#N/A"); a name already
+// defined refuses ("taken").
+export async function addWorkbookNames(
+	document: XlsxDocument,
+	names: readonly { readonly name: string; readonly formula: string }[],
+	changes: SheetChangeSink
+): Promise<SheetHandled> {
+	const current = document.workbook.definedNames
+
+	if (names.length === 0) return null
+
+	for (const { name } of names) {
+		const problem = definedNameProblem(name)
+
+		if (problem !== null) return refusedName(problem)
+		if (current.some(entry => sameDefinedName(entry.name, name))) return refusedName("taken")
+	}
+
+	if (!(await allSheets(document))) return { refused: { reason: "structureLocked", detail: "unreadSheet" } }
+
+	return editNames(
+		document,
+		null,
+		list => [...list, ...names.map(({ name, formula }) => ({ name, sheet: null, formula, hidden: false, source: null }))],
+		changes
+	)
+}
+
 // names.delete: what referred to a name deleted reads #NAME? from then on, as in Excel.
 export async function deleteNames(document: XlsxDocument, keys: readonly SheetNameKey[], changes: SheetChangeSink): Promise<SheetHandled> {
 	const names = document.workbook.definedNames

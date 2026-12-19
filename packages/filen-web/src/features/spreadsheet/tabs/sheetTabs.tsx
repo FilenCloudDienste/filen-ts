@@ -1,5 +1,5 @@
 import { isImeKeydown } from "@filen/shared/keymap"
-import { useEffect, useState, type ComponentType, type ReactNode } from "react"
+import { useEffect, useState, type ComponentType, type DragEvent, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { CheckIcon, MoreHorizontalIcon, PlusIcon } from "lucide-react"
 import { cn } from "@filen/shared"
@@ -34,7 +34,18 @@ import { useEscapeClosesMenu } from "@/features/spreadsheet/components/menuEscap
 import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
 import { FormDialog } from "@/components/dialogs/formDialog"
 import { InputDialog } from "@/components/dialogs/inputDialog"
-import { TAB_COLORS, addSheetAndShow, cssColor, moveTarget, nextShown } from "@/features/spreadsheet/tabs/sheetTabs.logic"
+import {
+	TAB_COLORS,
+	addSheetAndShow,
+	clickedGroup,
+	cssColor,
+	dropCommand,
+	dropPoint,
+	moveTarget,
+	nextShown,
+	sameDrop,
+	type TabDrop
+} from "@/features/spreadsheet/tabs/sheetTabs.logic"
 import { useProtection } from "@/features/spreadsheet/tabs/useProtection"
 import { useSheetTabRequests } from "@/features/spreadsheet/tabs/tabRequests"
 import { workbookStructureLocks } from "@/features/spreadsheet/lib/modelStore"
@@ -95,12 +106,14 @@ function useStructureLocked(grid: GridFields<"sheet" | "state">, wanted: boolean
 }
 
 // The workbook's sheets as tabs along the bottom edge (hidden ones left out), each with its colour. Arrow keys move
-// between them (roving tabindex); F2 or a double click renames. Each tab's menu (right click, long press, or the
+// between them (roving tabindex); F2 or a double click renames. A tab dragged along the bar moves its sheet there, a
+// copy of it with Ctrl (Option on a Mac) held; Shift- and Ctrl-click (Command-click) group sheets with the one shown,
+// so its cell edits are made on all of them. Each tab's menu (right click, long press, or the
 // active tab's ⋯ button) inserts, duplicates, renames, deletes, moves, hides, colours and protects; the workbook's
 // structure protection turns the sheet changes off.
 // What the tabs show (the layout for its protection, which the tab menu reads through the model): a selection move
 // or an entry's keystroke changes none of it.
-const TAB_FIELDS = ["sheets", "sheet", "state", "layout"] as const
+const TAB_FIELDS = ["sheets", "sheet", "state", "layout", "group"] as const
 
 export function SheetTabs({ model, canEdit, run }: { model: SheetGridModel; canEdit: boolean; run: (command: SheetCommand) => void }) {
 	const { t } = useTranslation(["preview", "common"])
@@ -121,6 +134,10 @@ export function SheetTabs({ model, canEdit, run }: { model: SheetGridModel; canE
 	const [unhideChoice, setUnhideChoice] = useState<SheetId | null>(null)
 	// The tab whose menu is open.
 	const [menuSheet, setMenuSheet] = useState<SheetId | null>(null)
+	// The tab being dragged, and where it would land.
+	const [dragged, setDragged] = useState<SheetId | null>(null)
+	const [dropAt, setDropAt] = useState<TabDrop | null>(null)
+	const grouped = grid.group.length > 1
 
 	useEscapeClosesMenu(menuSheet !== null, () => {
 		setMenuSheet(null)
@@ -132,6 +149,38 @@ export function SheetTabs({ model, canEdit, run }: { model: SheetGridModel; canE
 		if (sheet !== grid.sheet) {
 			void model.showSheet(sheet)
 		}
+	}
+
+	// A tab clicked: with Shift or Ctrl (Command) held it groups sheets with the one shown, else shows its sheet.
+	function clickTab(sheet: SheetId, event: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }): void {
+		const mode = event.shiftKey ? "range" : event.ctrlKey || event.metaKey ? "toggle" : null
+
+		if (mode === null || model.formulaOpen()) {
+			select(sheet)
+
+			return
+		}
+
+		model.setGroup(clickedGroup(shown, grid.group, grid.sheet, sheet, mode))
+	}
+
+	function endDrag(): void {
+		setDragged(null)
+		setDropAt(null)
+	}
+
+	// Where a drag over the bar would drop: before or after the tab under the pointer, by its half.
+	function dropTarget(event: DragEvent<HTMLElement>): TabDrop | null {
+		const tab = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-sheet-id]") : null
+		const id = tab === null ? Number.NaN : Number(tab.dataset["sheetId"])
+
+		if (tab === null || !Number.isInteger(id)) {
+			return null
+		}
+
+		const rect = tab.getBoundingClientRect()
+
+		return { sheet: id, after: event.clientX > rect.left + rect.width / 2 }
 	}
 
 	function addAndShow(command: SheetCommand): void {
@@ -311,6 +360,22 @@ export function SheetTabs({ model, canEdit, run }: { model: SheetGridModel; canE
 				>
 					{t("previewSheetUnhide")}
 				</Item>
+				<Item
+					disabled={!canEdit || shown.length < 2 || grid.group.length === shown.length}
+					onClick={() => {
+						model.setGroup(shown.map(entry => entry.id))
+					}}
+				>
+					{t("previewSheetSelectAllSheets")}
+				</Item>
+				<Item
+					disabled={!grouped}
+					onClick={() => {
+						model.setGroup([])
+					}}
+				>
+					{t("previewSheetUngroup")}
+				</Item>
 				<Sub>
 					<SubTrigger disabled={!structure}>{t("previewSheetTabColor")}</SubTrigger>
 					<SubContent>
@@ -392,6 +457,43 @@ export function SheetTabs({ model, canEdit, run }: { model: SheetGridModel; canE
 				role="tablist"
 				aria-label={t("previewSpreadsheetSheets")}
 				className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto"
+				onDragOver={event => {
+					if (dragged === null) {
+						return
+					}
+
+					const target = dropTarget(event)
+
+					event.preventDefault()
+					event.dataTransfer.dropEffect = event.ctrlKey || event.altKey ? "copy" : "move"
+
+					if (!sameDrop(target, dropAt)) {
+						setDropAt(target)
+					}
+				}}
+				onDrop={event => {
+					if (dragged === null) {
+						return
+					}
+
+					event.preventDefault()
+
+					const target = dropTarget(event) ?? dropAt
+					const point = target === null ? null : dropPoint(sheets, target.sheet, target.after)
+					const command = point === null ? null : dropCommand(sheets, dragged, point, event.ctrlKey || event.altKey)
+
+					endDrag()
+
+					if (command === null || !structureAllowed()) {
+						return
+					}
+
+					if (command.type === "sheet.duplicate") {
+						addAndShow(command)
+					} else {
+						run(command)
+					}
+				}}
 				onKeyDown={event => {
 					// Only keys pressed on a tab: the menu button and the tab menus (portaled, but bubbling through React) keep theirs.
 					if (
@@ -432,12 +534,24 @@ export function SheetTabs({ model, canEdit, run }: { model: SheetGridModel; canE
 			>
 				{shown.map((sheet, index) => {
 					const active = index === activeIndex
+					const inGroup = grouped && grid.group.includes(sheet.id)
+					const dropHere = dragged !== null && dropAt?.sheet === sheet.id ? (dropAt.after ? "after" : "before") : null
 
 					return (
 						<div
 							key={sheet.id}
-							className="flex shrink-0 items-center"
+							className="relative flex shrink-0 items-center"
 						>
+							{dropHere === null ? null : (
+								<span
+									aria-hidden
+									data-tab-drop={dropHere}
+									className={cn(
+										"pointer-events-none absolute inset-y-1 w-0.5 rounded-full bg-primary",
+										dropHere === "before" ? "-left-0.5" : "-right-0.5"
+									)}
+								/>
+							)}
 							<ContextMenu
 								open={menuSheet === sheet.id}
 								onOpenChange={open => {
@@ -450,21 +564,33 @@ export function SheetTabs({ model, canEdit, run }: { model: SheetGridModel; canE
 											type="button"
 											role="tab"
 											aria-selected={active}
+											data-sheet-id={sheet.id}
+											{...(inGroup && { "data-grouped": true })}
+											draggable={structure}
 											tabIndex={active ? 0 : -1}
 											className={cn(
 												"relative h-7 shrink-0 rounded-md px-3 text-xs whitespace-nowrap focus-ring transition-colors",
 												active
 													? "bg-background font-medium text-foreground shadow-sm ring-1 ring-border"
-													: "text-muted-foreground hover:bg-accent/60"
+													: inGroup
+														? "bg-background/70 text-foreground ring-1 ring-border/70"
+														: "text-muted-foreground hover:bg-accent/60",
+												dragged === sheet.id && "opacity-50"
 											)}
+											onDragStart={event => {
+												event.dataTransfer.effectAllowed = "copyMove"
+												event.dataTransfer.setData("text/plain", sheet.name)
+												setDragged(sheet.id)
+											}}
+											onDragEnd={endDrag}
 											onMouseDown={event => {
 												// The formula's editor keeps focus (its blur would commit the entry).
 												if (event.button === 0 && model.formulaOpen()) {
 													event.preventDefault()
 												}
 											}}
-											onClick={() => {
-												select(sheet.id)
+											onClick={event => {
+												clickTab(sheet.id, event)
 											}}
 											onDoubleClick={() => {
 												if (structure) {
@@ -514,6 +640,14 @@ export function SheetTabs({ model, canEdit, run }: { model: SheetGridModel; canE
 					)
 				})}
 			</div>
+			{grouped ? (
+				<span
+					data-sheet-group
+					className="shrink-0 rounded-sm bg-primary/10 px-1.5 py-0.5 text-xs font-medium text-primary"
+				>
+					{t("previewSheetGroupLabel", { count: grid.group.length })}
+				</span>
+			) : null}
 			<InputDialog
 				open={structure && renaming !== null}
 				pending={false}

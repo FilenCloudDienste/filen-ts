@@ -32,6 +32,8 @@ type GridShortcut =
 	| "formulaFromAbove"
 	| "valueFromAbove"
 	| "showFormulas"
+	| "calculateNow"
+	| "calculateSheet"
 	| "insertCells"
 	| "deleteCells"
 	| "groupOutline"
@@ -91,6 +93,7 @@ const APP_ACTIONS = [
 	"dataValidation",
 	"removeDuplicates",
 	"textToColumns",
+	"flashFill",
 	"formatAsTable",
 	"openDropdown",
 	"hyperlink",
@@ -112,6 +115,11 @@ const APP_ACTIONS = [
 	"unhideSheet",
 	"protectSheet",
 	"autoSum",
+	"insertFunction",
+	"tracePrecedents",
+	"traceDependents",
+	"removeArrows",
+	"errorChecking",
 	"borderOutline",
 	"borderNone",
 	"hideRows",
@@ -166,6 +174,9 @@ export const SHEET_SHORTCUTS: readonly ShortcutEntry[] = [
 	entry("formulaFromAbove", "mod+quote", "ctrl+quote"),
 	entry("valueFromAbove", "mod+shift+quote", "ctrl+shift+quote"),
 	entry("showFormulas", "mod+backquote", "ctrl+backquote"),
+	// "F9: Calculates all worksheets in all open workbooks", "Shift+F9: Calculates the active worksheet".
+	entry("calculateNow", "f9"),
+	entry("calculateSheet", "shift+f9"),
 	entry("insertCells", "mod+shift+equal,mod+add", "mod+shift+equal,ctrl+shift+equal"),
 	entry("deleteCells", "mod+minus,mod+subtract", "mod+minus,ctrl+minus"),
 	// Excel's Paste Values.
@@ -265,6 +276,8 @@ export const SHEET_SHORTCUTS: readonly ShortcutEntry[] = [
 	entry("dataValidation", ""),
 	entry("removeDuplicates", ""),
 	entry("textToColumns", ""),
+	// "Flash Fill: Ctrl+E", Command+E on a Mac.
+	entry("flashFill", "mod+e"),
 	// Excel's Insert Table: Ctrl+L (the browser keeps Ctrl+T for a new tab), Control+T on a Mac.
 	entry("formatAsTable", "mod+l", "ctrl+t"),
 	// Opens the selected drop-down: an autofilter's menu, a validation list (Option+Down on a Mac).
@@ -283,6 +296,13 @@ export const SHEET_SHORTCUTS: readonly ShortcutEntry[] = [
 	// "AutoSum formula: Alt+Equal sign". On a Mac "Insert the AutoSum formula: Command+Shift+T", which browsers keep
 	// for reopening a tab: Option+= (the Windows keys) first.
 	entry("autoSum", "alt+equal", "alt+equal,mod+shift+t"),
+	// The function dialog: Calc's Function Wizard (Ctrl+F2, Command+F2 on a Mac); Excel's Shift+F3 is Find here.
+	entry("insertFunction", "mod+f2"),
+	// Formulas ▸ Formula Auditing: Excel has no keys for them.
+	entry("tracePrecedents", ""),
+	entry("traceDependents", ""),
+	entry("removeArrows", ""),
+	entry("errorChecking", ""),
 	// The workbook's sheets.
 	entry("newSheet", "shift+f11"),
 	entry("renameSheet", ""),

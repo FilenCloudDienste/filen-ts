@@ -1,4 +1,5 @@
 import type { EditorState } from "prosemirror-state"
+import { findPattern, type DocxFindSyntax } from "@filen/office/core/docx/edit"
 import { clampZoom } from "@filen/office/dom/docx"
 
 // The editor's find state, how Find seeds from the selection, and Ctrl/Cmd+wheel zoom steps.
@@ -13,6 +14,8 @@ export interface FindState {
 	caseSensitive: boolean
 	// Word's "Find whole words only".
 	wholeWord: boolean
+	// Plain text (with Word's special characters), Word's wildcards or a regular expression.
+	syntax: DocxFindSyntax
 	// The current match; -1 until a search picks one (the first after the caret).
 	active: number
 }
@@ -24,7 +27,16 @@ export const FIND_CLOSED: FindState = {
 	query: "",
 	caseSensitive: false,
 	wholeWord: false,
+	syntax: "literal",
 	active: -1
+}
+
+// The query is a pattern that does not parse (a regular expression or wildcards); an empty query is none.
+export function findQueryInvalid(find: Pick<FindState, "query" | "caseSensitive" | "wholeWord" | "syntax">): boolean {
+	return (
+		find.query.length > 0 &&
+		findPattern(find.query, { caseSensitive: find.caseSensitive, wholeWord: find.wholeWord, syntax: find.syntax }) === null
+	)
 }
 
 // The longest selection Find takes as its query (Word's Find what holds 255 characters).
@@ -73,4 +85,12 @@ export const WHEEL_SENSITIVITY = 0.0015
 // state updater, so steps arriving faster than renders add up.
 export function wheelZoom(previous: "fit" | number, fit: number, deltaY: number): number {
 	return clampZoom((previous === "fit" ? fit : previous) - deltaY * WHEEL_SENSITIVITY)
+}
+
+// `value` with `code` put in place of its selection [start, end), and where the caret goes after it.
+export function insertedCode(value: string, start: number, end: number, code: string): { value: string; caret: number } {
+	const from = Math.max(0, Math.min(start, value.length))
+	const to = Math.max(from, Math.min(end, value.length))
+
+	return { value: value.slice(0, from) + code + value.slice(to), caret: from + code.length }
 }

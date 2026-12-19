@@ -346,6 +346,30 @@ export class Theme {
 	}
 }
 
+const NO_FONTS: ThemeFontSet = { latin: "", eastAsia: "", complex: "", scripts: new Map() }
+
+// The default Office theme's colour scheme (Office 2013 and later), which Word draws a document without a theme part
+// in; no fonts (a document without a theme names its own).
+export const OFFICE_THEME = new Theme(
+	"Office Theme",
+	new Map<SchemeSlot, string>([
+		["dk1", "000000"],
+		["lt1", "FFFFFF"],
+		["dk2", "44546A"],
+		["lt2", "E7E6E6"],
+		["accent1", "4472C4"],
+		["accent2", "ED7D31"],
+		["accent3", "A5A5A5"],
+		["accent4", "FFC000"],
+		["accent5", "5B9BD5"],
+		["accent6", "70AD47"],
+		["hlink", "0563C1"],
+		["folHlink", "954F72"]
+	]),
+	NO_FONTS,
+	NO_FONTS
+)
+
 function readFontSet(r: PartReader, node: number): ThemeFontSet {
 	const document = r.document
 	let latin = ""

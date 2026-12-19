@@ -1,10 +1,11 @@
 import { bytesSource, type ByteSource } from "../../core/opc/io"
 import type { Slicing } from "../../core/slicing"
-import type { SheetHost, SheetSessionApi } from "../../core/sheet/protocol"
+import type { SheetHost, SheetSessionApi, SheetSessionOptions } from "../../core/sheet/protocol"
 import type { SheetFeature } from "../../core/sheet/registry"
 import { isTextKind, openTextSession, type TextSheetDocument } from "../../core/sheet/text"
 import { saveAsCellsFeature } from "../../core/sheet/save/cells"
 import { serveSheetWorker, type SheetOpener, type SheetWorkerScope } from "./worker"
+import { platformCellBudget } from "./budget"
 
 // Text files (CSV, TSV, .tab) on their own: a host and a worker that load neither the workbook reader and writer
 // nor the formula engine, for an app that opens a text file in a worker of its own.
@@ -20,7 +21,13 @@ export function textOpener(features: readonly SheetFeature<TextSheetDocument>[] 
 	return async (source, options, onEvent, track) => {
 		if (!isTextKind(options.kind)) return { kind: "failed", reason: "unsupported", message: "Not a text file" }
 
-		const opened = await openTextSession(await wholeSource(source), options, onEvent, all)
+		const budgeted: SheetSessionOptions = options
+		const opened = await openTextSession(
+			await wholeSource(source),
+			budgeted.maxCells === undefined ? { ...options, maxCells: platformCellBudget() } : budgeted,
+			onEvent,
+			all
+		)
 
 		if (opened.kind === "opened") track(opened.session)
 

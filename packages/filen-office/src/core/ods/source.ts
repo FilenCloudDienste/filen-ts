@@ -122,6 +122,8 @@ export interface OdsSource {
 	readonly prefixes: ReadonlyMap<string, string>
 	readonly styles: OdsCellStyles
 	readonly settings: OdsSettings
+	// table:calculation-settings table:precision-as-shown as content.xml has it.
+	readonly precisionAsShown: boolean
 	readonly tables: readonly OdsTableSource[]
 	// The features' parts as built from content.xml (notes, charts), by name.
 	readonly parts: ReadonlyMap<string, Uint8Array>

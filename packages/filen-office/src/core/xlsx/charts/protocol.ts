@@ -1,5 +1,5 @@
 import type { ImagePlacement } from "../drawings/media"
-import type { ChartEditType, SheetChartEdit } from "./edit"
+import type { SheetChartEdit, SheetChartType } from "./edit"
 import type { ChartGrouping, ChartInfo } from "./model"
 import type { ChartRender } from "./render"
 
@@ -16,7 +16,7 @@ declare module "../../sheet/protocol" {
 		"chart.insert": {
 			readonly sheet: SheetId
 			readonly range: SheetRange
-			readonly chart: ChartEditType
+			readonly chart: SheetChartType
 			readonly grouping?: ChartGrouping
 			readonly placement: ChartPlacement
 		}
@@ -33,10 +33,11 @@ declare module "../../sheet/protocol" {
 			request: { readonly sheet: SheetId }
 			result: { readonly part: string; readonly width: number; readonly height: number } | null
 		}
-		// A chart as the chart editor shows it, and why it cannot be edited (null when it can).
+		// A chart as the chart editor shows it, and why it cannot be edited (null when it can). `lookFixed`: the file
+		// cannot hold an edit of the series' look (colours, lines, markers, trendlines, error bars) or the chart style.
 		"chart.get": {
 			request: { readonly sheet: SheetId; readonly part: string }
-			result: { readonly info: ChartInfo; readonly refusal: SheetRefusal | null } | null
+			result: { readonly info: ChartInfo; readonly refusal: SheetRefusal | null; readonly lookFixed: boolean } | null
 		}
 	}
 	interface SheetRefusalReasons {

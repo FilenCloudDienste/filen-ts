@@ -86,6 +86,12 @@ export interface DocxValuesSnapshot {
 	readonly borders: DocxParagraphBordersValue | "mixed" | null
 	// The paragraphs' background, "RRGGBB", or "none".
 	readonly paragraphShading: string | "mixed" | null
+	// The paragraphs' direction (w:bidi).
+	readonly direction: "ltr" | "rtl" | "mixed" | null
+	// The language of the content's script (a w:lang tag, "" for none).
+	readonly language: string | "mixed" | null
+	// Spelling skips the content (w:noProof).
+	readonly noProof: DocxFormatValue | null
 }
 
 export const NO_VALUES: DocxValuesSnapshot = Object.freeze({
@@ -105,7 +111,10 @@ export const NO_VALUES: DocxValuesSnapshot = Object.freeze({
 	tabs: null,
 	flow: null,
 	borders: null,
-	paragraphShading: null
+	paragraphShading: null,
+	direction: null,
+	language: null,
+	noProof: null
 })
 
 // The link at the selection: the caret's (inside a link or at its start), or the one link holding all of a
@@ -132,6 +141,7 @@ interface ParagraphValues {
 	readonly outlineLevel: number
 	readonly borders: DocxParagraphBordersValue
 	readonly shading: string
+	readonly direction: "ltr" | "rtl"
 }
 
 // What a selection holds: characters by their formatting values, paragraphs by theirs.
@@ -260,7 +270,8 @@ function paragraphValues(state: ProviderState, paragraph: Node): ParagraphValues
 				end: borders?.end !== undefined,
 				between: borders?.between !== undefined
 			}),
-			shading: format.props.shading?.fill ?? "none"
+			shading: format.props.shading?.fill ?? "none",
+			direction: format.props.bidi ? "rtl" : "ltr"
 		}
 		state.paragraphValues.set(format, values)
 	}
@@ -500,7 +511,10 @@ function computeValues(state: ProviderState, editor: EditorState): DocxValuesSna
 		tabs: single(paras, values => values.tabs),
 		flow: flowOf(state, paras),
 		borders: single(paras, values => values.borders),
-		paragraphShading: single(paras, values => values.shading)
+		paragraphShading: single(paras, values => values.shading),
+		direction: single(paras, values => values.direction),
+		language: single(runs, values => values.language),
+		noProof: hasRuns ? share(runs, chars, values => values.noProof) : null
 	}
 }
 

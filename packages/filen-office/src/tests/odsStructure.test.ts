@@ -485,7 +485,7 @@ describe("ODS validations", () => {
 			type: "validation.set",
 			sheet: sheets[0] ?? 0,
 			ranges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 }],
-			rule: { ...RULE, type: "list", operator: "between", value1: "=Sheet9:Sheet10!A1:A3", value2: "" }
+			rule: { ...RULE, type: "list", operator: "between", value1: "=@A1:A3", value2: "" }
 		})
 
 		expect(result.ok).toBe(false)

@@ -20,8 +20,10 @@ import {
 	ListIcon,
 	ListOrderedIcon,
 	ListChevronsUpDownIcon,
+	PilcrowIcon,
 	PilcrowLeftIcon,
 	RemoveFormattingIcon,
+	SquareDashedTextIcon,
 	StrikethroughIcon,
 	SubscriptIcon,
 	SuperscriptIcon,
@@ -30,11 +32,13 @@ import {
 	UnderlineIcon
 } from "lucide-react"
 import { DOCX_COMMON_FONTS } from "@filen/office/core/docx/edit"
+import type { TextBodyProps } from "@filen/office/core/drawingml"
 import {
 	FONT_SIZES,
 	changeLevel,
 	clearFormatting,
 	oneStep,
+	selectionParagraphs,
 	setBullet,
 	setHyperlink,
 	setParaProps,
@@ -96,9 +100,14 @@ import {
 import {
 	returnRibbonFocus,
 	takeRibbonOrigin,
+	useRibbonDialog,
 	useRibbonFocusRecording,
 	type RibbonOrigin
 } from "@/features/presentation/components/ribbon/ribbonDialogs"
+import { ParagraphDialog, TextBoxDialog } from "@/features/presentation/components/ribbon/textDialogs"
+import { ConvertToSmartArtButton } from "@/features/presentation/components/ribbon/insertSmartArt"
+import { commonBodyPr } from "@/features/presentation/components/ribbon/textDialogs.logic"
+import type { PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
 import type { PreviewKey } from "@/lib/i18n"
 import { i18n } from "@/lib/i18n"
 
@@ -150,7 +159,7 @@ function useTextTarget(editor: TextRibbonEditor, editable: boolean): TextTarget 
 		},
 		setBodyPr: patch => {
 			if (controller !== undefined) {
-				controller.setBodyPr(patch)
+				controller.setBodyPr(typeof patch === "function" ? patch(controller.format().bodyPr) : patch)
 
 				return
 			}
@@ -166,12 +175,44 @@ function useTextTarget(editor: TextRibbonEditor, editable: boolean): TextTarget 
 							family: "text",
 							kind: "setText",
 							target: shape,
-							body: { ...seed.body, bodyPr: { ...seed.body.bodyPr, ...patch } }
+							body: {
+								...seed.body,
+								bodyPr: { ...seed.body.bodyPr, ...(typeof patch === "function" ? patch(seed.body.bodyPr) : patch) }
+							}
 						})
 				}
 
 				await sendAsOne(editor, ops)
 			})()
+		},
+		readBodyPr: async () => {
+			if (controller !== undefined) return controller.format().bodyPr
+
+			const held: Partial<TextBodyProps>[] = []
+
+			// A shape whose body cannot be read is left out, as setBodyPr leaves it.
+			for (const shape of shapes) {
+				const seed = await editor.session.textSeed(shape).catch(() => undefined)
+
+				if (seed !== undefined) held.push(seed.body.bodyPr)
+			}
+
+			return commonBodyPr(held)
+		},
+		readParagraphs: async () => {
+			if (controller !== undefined) return selectionParagraphs(controller.state, controller.defaults)
+
+			const held: ParaProps[] = []
+
+			// Each body is read with everything selected; the command only reads, so no op is made. A shape whose body
+			// cannot be read is left out, as apply leaves it.
+			await formatShapesOp(editor.session, shapes, defaults => state => {
+				held.push(...selectionParagraphs(state, defaults))
+
+				return false
+			})
+
+			return held
 		}
 	}
 }
@@ -762,9 +803,58 @@ function LinkDialog({ target, editor, onClose }: { target: TextTarget; editor: T
 	)
 }
 
+type TextDialogKind = "paragraph" | "textBox"
+
+// The Paragraph or Text box dialog over the live editor's text target (shown by the ribbon's dialog host, which
+// outlives a control run from the ribbon's overflow).
+function LiveTextDialog({ editor, kind, onClose }: { editor: PresentationRibbonEditor; kind: TextDialogKind; onClose: () => void }) {
+	const text = editor.text
+
+	return text === undefined ? null : (
+		<TextDialogOver
+			editor={{
+				info: editor.info,
+				render: editor.render,
+				selection: editor.selection,
+				session: editor.session,
+				text,
+				command: op => editor.command(op)
+			}}
+			kind={kind}
+			onClose={onClose}
+		/>
+	)
+}
+
+function TextDialogOver({ editor, kind, onClose }: { editor: TextRibbonEditor; kind: TextDialogKind; onClose: () => void }) {
+	const target = useTextTarget(editor, true)
+
+	return kind === "paragraph" ? (
+		<ParagraphDialog
+			target={target}
+			onClose={onClose}
+		/>
+	) : (
+		<TextBoxDialog
+			target={target}
+			onClose={onClose}
+		/>
+	)
+}
+
 function ParagraphControls({ target, editor }: { target: TextTarget; editor: TextRibbonEditor }) {
 	const { t } = useTranslation("preview")
 	const [linking, setLinking] = useState(false)
+	const dialogs = useRibbonDialog(editor)
+	const openDialog = (kind: TextDialogKind): void => {
+		dialogs.open((live, close) => (
+			<LiveTextDialog
+				editor={live}
+				kind={kind}
+				onClose={close}
+			/>
+		))
+	}
 	const paragraph = target.paragraph
 	const bodyPr = target.bodyPr
 	const disabled = !target.enabled
@@ -859,6 +949,24 @@ function ParagraphControls({ target, editor }: { target: TextTarget; editor: Tex
 					if (!editor.text.requestLink()) setLinking(true)
 				}}
 			/>
+			<RibbonButton
+				label={t("previewPptxTextParagraphAction")}
+				icon={<PilcrowIcon />}
+				disabled={disabled}
+				onClick={() => {
+					openDialog("paragraph")
+				}}
+			/>
+			<RibbonButton
+				label={t("previewPptxTextBoxAction")}
+				icon={<SquareDashedTextIcon />}
+				disabled={disabled}
+				onClick={() => {
+					openDialog("textBox")
+				}}
+			/>
+			<ConvertToSmartArtButton editor={editor} />
+			{dialogs.view}
 			{linking ? (
 				<LinkDialog
 					target={target}

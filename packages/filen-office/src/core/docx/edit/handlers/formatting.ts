@@ -20,6 +20,7 @@ import {
 	MAX_HALF_POINTS,
 	MAX_TAB_STOPS,
 	DOCX_PARAGRAPH_BORDER_SIDES,
+	PARAGRAPH_FLOW_FLAGS,
 	type DocxHighlightColor,
 	type DocxTextColor,
 	type FormattingCommand
@@ -45,7 +46,7 @@ import {
 	type RunValues
 } from "../formats"
 import type { DocumentCommandContext, DocumentCommandHandler, FeatureHandlers, StoryCommandContext, StoryCommandHandler } from "../registry"
-import { FORMATTING_MARKS, NO_SOURCE, PARAGRAPH_FLAGS, docxSchema, type ColorAttrs, type IndentAttrs } from "../schema"
+import { FORMATTING_MARKS, NO_SOURCE, docxSchema, type ColorAttrs, type IndentAttrs } from "../schema"
 import { PARAGRAPH_ATTRS } from "../../review/track"
 import type { DocxEditorSession } from "../session"
 
@@ -481,6 +482,87 @@ function spacingChange(twips: number): MarkChange {
 	return { type: marks.spacing, next: at => (at.style.spacing === twips ? undefined : mark) }
 }
 
+type LanguageSlot = "latin" | "eastAsia" | "bidi"
+
+// Languages written in complex scripts (right to left, Indic, South-East Asian, Tibetan: the scripts Word formats
+// with the complex script properties) and in East Asian ones, by primary subtag.
+const COMPLEX_LANGUAGES: ReadonlySet<string> = new Set([
+	"ar",
+	"arc",
+	"as",
+	"bn",
+	"bo",
+	"ckb",
+	"dv",
+	"dz",
+	"fa",
+	"gu",
+	"he",
+	"hi",
+	"iw",
+	"km",
+	"kn",
+	"ks",
+	"lo",
+	"ml",
+	"mr",
+	"my",
+	"ne",
+	"or",
+	"pa",
+	"ps",
+	"sa",
+	"sd",
+	"si",
+	"syr",
+	"ta",
+	"te",
+	"th",
+	"ug",
+	"ur",
+	"yi"
+])
+const EAST_ASIAN_LANGUAGES: ReadonlySet<string> = new Set(["ja", "ko", "zh", "yue", "ii"])
+
+// Which w:lang slot a language goes in: w:bidi for complex scripts, w:eastAsia for East Asian ones, else w:val.
+export function languageSlot(language: string): LanguageSlot {
+	const primary = language.split("-", 1)[0]?.toLowerCase() ?? ""
+
+	return COMPLEX_LANGUAGES.has(primary) ? "bidi" : EAST_ASIAN_LANGUAGES.has(primary) ? "eastAsia" : "latin"
+}
+
+// language.set's language: the slot of its script, and the slot the run's own text takes its language from (w:bidi
+// for complex script runs, else w:val) where that differs, so the text is proofed in it and reported as it; the
+// other slots kept; left out where the styles give it.
+function languageChange(language: string): MarkChange {
+	const slot = languageSlot(language)
+
+	return {
+		type: marks.lang,
+		next: at => {
+			const current = marks.lang.isInSet(at.marks)?.attrs as Readonly<Record<LanguageSlot, string | null>> | undefined
+			const own = { latin: current?.latin ?? null, eastAsia: current?.eastAsia ?? null, bidi: current?.bidi ?? null }
+			const base: LanguageSlot = at.values.complex ? "bidi" : "latin"
+
+			own[slot] = !at.cell && at.styleRun.lang[slot] === language ? null : language
+
+			if (base !== slot) own[base] = !at.cell && at.styleRun.lang[base] === language ? null : language
+
+			if (own.latin === null && own.eastAsia === null && own.bidi === null) return undefined
+			if (current !== undefined && current.latin === own.latin && current.eastAsia === own.eastAsia && current.bidi === own.bidi)
+				return marks.lang.isInSet(at.marks)
+
+			return marks.lang.create(own)
+		}
+	}
+}
+
+function noProofChange(noProof: boolean): MarkChange {
+	const mark = marks.no_proof.create({ value: noProof })
+
+	return { type: marks.no_proof, next: at => (!at.cell && at.styleRun.noProof === noProof ? undefined : mark) }
+}
+
 // ---- paragraphs ----------------------------------------------------------------------------------------
 
 function sameValues(a: object, b: object): boolean {
@@ -814,7 +896,7 @@ function stepped(context: StoryCommandContext, changes: AttrChanges): Transactio
 // paragraph.flow: the properties given, on each selected paragraph.
 function flow(context: StoryCommandContext, command: Cmd<"paragraph.flow">): Transaction | null {
 	const formats = context.session.formats
-	const flags = PARAGRAPH_FLAGS.filter(flag => command[flag] !== undefined)
+	const flags = PARAGRAPH_FLOW_FLAGS.filter(flag => command[flag] !== undefined)
 	const level = command.outlineLevel
 	const cleared: Record<string, null> = {}
 
@@ -835,6 +917,20 @@ function flow(context: StoryCommandContext, command: Cmd<"paragraph.flow">): Tra
 		if (level !== undefined) attrs["outlineLevel"] = ownValue(level, source.outlineLevel, inherited.outlineLevel ?? 9, at.cell)
 
 		changes.set(at.node, at.pos, attrs)
+	}
+
+	return stepped(context, changes)
+}
+
+// paragraph.leftToRight and paragraph.rightToLeft: the selected paragraphs' w:bidi.
+function direction(context: StoryCommandContext, rtl: boolean): Transaction | null {
+	const formats = context.session.formats
+	const changes = new AttrChanges()
+
+	for (const at of selectedParagraphs(context.state)) {
+		const inherited = formats.paragraphWith(at.node, { bidi: null }).props.bidi
+
+		changes.set(at.node, at.pos, { bidi: ownValue(rtl, formats.sourceProps(at.node).bidi, inherited, at.cell) })
 	}
 
 	return stepped(context, changes)
@@ -1164,6 +1260,15 @@ export const FORMATTING_HANDLERS: FeatureHandlers = {
 		"paragraph.spacing": storyHandler<"paragraph.spacing">(spacing, writable),
 		"paragraph.lineSpacing": storyHandler<"paragraph.lineSpacing">(spacing, writable),
 		"paragraph.flow": storyHandler(flow),
+		"paragraph.leftToRight": storyHandler(context => direction(context, false)),
+		"paragraph.rightToLeft": storyHandler(context => direction(context, true)),
+		"language.set": runHandler<"language.set">((_context, command) =>
+			command.language === undefined
+				? [noProofChange(command.noProof)]
+				: command.noProof === undefined
+					? [languageChange(command.language)]
+					: [languageChange(command.language), noProofChange(command.noProof)]
+		),
 		"paragraph.borders": storyHandler(borders),
 		"paragraph.shading": storyHandler(shading)
 	},

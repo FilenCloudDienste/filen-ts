@@ -8,23 +8,28 @@ import {
 	documentProtectionOf,
 	findInStories,
 	isWriteCommand,
+	loadedSources,
 	protectionAvailable,
 	protectionOf,
 	setDocumentProtection,
 	replaceAll,
 	replaceMatches,
 	selectMatch,
+	DEFAULT_CELL_BORDER,
+	type DocxCellBorder,
 	type DocxEditStrings,
 	type DocxEditorCommand,
 	type DocxEditorCommandType,
 	type DocxFontChoice,
 	type DocxWriteProtection,
 	type DocumentMatch,
+	type DocxFindSyntax,
 	type ReplaceAllResult,
+	type StoryFindOptions,
 	type StorySearch,
 	writeProtectionOf
 } from "@filen/office/core/docx/edit"
-import { docxKeyFor, docxLinkAt, type DocxLinkAt, type PagedEditor } from "@filen/office/core/docx/paged"
+import { docxKeyFor, docxLinkAt, tableCellEdgeOf, type DocxLinkAt, type PagedEditor } from "@filen/office/core/docx/paged"
 import type { SpellingIssue, SpellingMark } from "@filen/office/core/docx/spelling"
 import { DocxSpelling } from "@filen/office/core/docx/spelling"
 import { DocxSaveError } from "@filen/office/core/docx/write"
@@ -47,9 +52,11 @@ import {
 	plainText,
 	useDocxEditor,
 	type DocxEditorHandle,
+	type DocxEditorInteractions,
 	type DocxMarkLabels,
 	type DocxObjectPress,
-	type DocxPageOverlay
+	type DocxPageOverlay,
+	type DocxReadingLabels
 } from "@filen/office/react/docx/editor"
 import "@filen/office/css/docx.css"
 import "@filen/office/css/docx-objects.css"
@@ -93,6 +100,7 @@ import {
 import {
 	FIND_CLOSED,
 	closedFind,
+	findQueryInvalid,
 	findSeed,
 	openedFind,
 	wheelZoom,
@@ -105,7 +113,7 @@ import { useDocxAuthorGate } from "@/features/preview/components/docxAuthorGate"
 import { DocxCommentPopover } from "@/features/preview/components/docxCommentPopover"
 import { DocxContextCommands } from "@/features/preview/components/docxContextMenu"
 import { DocxEditToolbar, type DocxRibbonClipboard } from "@/features/preview/components/docxEditToolbar"
-import { DocxFileMenu } from "@/features/preview/components/docxFileMenu"
+import { DocxFileMenu, type DocxTemplateControl } from "@/features/preview/components/docxFileMenu"
 import { onRibbonEscape, ribbonLanding } from "@/features/office/components/ribbon/ribbonFocus"
 import { useDocxPdfExport } from "@/features/preview/hooks/useDocxPdfExport"
 import { editedFile } from "@/features/preview/lib/docxLiveFile"
@@ -118,11 +126,15 @@ import { DocxParagraphDialog } from "@/features/preview/components/docxFormatCon
 import { DocxNumberingValueDialog } from "@/features/preview/components/docxListMenus"
 import { DocxListDefineDialog } from "@/features/preview/components/docxListDefine"
 import { DocxTabsDialog } from "@/features/preview/components/docxTabsDialog"
+import { DocxRulers } from "@/features/preview/components/docxRuler"
+import { DocxLanguageDialog } from "@/features/preview/components/docxLanguageDialog"
 import { DocxHeaderChip } from "@/features/preview/components/docxHeaderChip"
 import { DocxLayoutBusy } from "@/features/preview/components/docxLayoutBusy"
 import { DocxPageSetupDialog } from "@/features/preview/components/docxPageSetupDialog"
+import { DocxWatermarkDialog } from "@/features/preview/components/docxWatermarkDialog"
 import { DocxTableBorderDrag } from "@/features/preview/components/docxTableBorderDrag"
-import { DocxTableSplitDialog } from "@/features/preview/components/docxTableMenu"
+import { DocxTableConvertDialog, DocxTableFormulaDialog, DocxTableSortDialog } from "@/features/preview/components/docxTableDialogs"
+import { DocxTablePropertiesDialog, DocxTableSplitDialog, type DocxTableBorderTools } from "@/features/preview/components/docxTableMenu"
 import { useDocxImageInsert } from "@/features/preview/components/docxImageInsert"
 import { useReflowMode } from "@/features/preview/components/docxReflow.logic"
 import { setDocxFormattingMarks, useDocxFormattingMarks } from "@/features/preview/lib/docxFormattingMarks"
@@ -149,7 +161,7 @@ import { DocxTouchSelection } from "@/features/preview/components/docxTouchSelec
 import { SaveRefusedError } from "@/features/drive/lib/previewSave.logic"
 import { defaultSpellingLanguage, documentSpellingChecker } from "@/features/spellcheck/lib/spellcheck"
 import { loadOfficeSettings, saveOfficeAutosave, useOfficeSettings } from "@/features/office/lib/officeSettings"
-import { officeViewSettings } from "@/features/office/lib/officeViewSettings"
+import { officeViewSettings, setOfficeViewSettings, useOfficeViewSettings } from "@/features/office/lib/officeViewSettings"
 import { officeChartText } from "@/features/office/lib/chartText"
 import { createListenerSet } from "@/lib/listenerSet"
 import { E2E_AUTOSAVE_OFF } from "@/features/office/lib/officeAutosave"
@@ -200,15 +212,19 @@ function noStories(): readonly StorySearch[] {
 
 // Find's options, one object per combination: the find controls' replace closures hold them, so a new object
 // per render would re-render the toolbar on every keystroke.
-const FIND_OPTIONS = [
-	{ caseSensitive: false, wholeWord: false },
-	{ caseSensitive: false, wholeWord: true },
-	{ caseSensitive: true, wholeWord: false },
-	{ caseSensitive: true, wholeWord: true }
-] as const
+const FIND_SYNTAXES: readonly DocxFindSyntax[] = ["literal", "wildcards", "regex"]
+const FIND_OPTIONS: readonly StoryFindOptions[] = FIND_SYNTAXES.flatMap(syntax =>
+	[false, true].flatMap(caseSensitive => [false, true].map(wholeWord => ({ caseSensitive, wholeWord, syntax })))
+)
 
-function findOptionsOf(caseSensitive: boolean, wholeWord: boolean): (typeof FIND_OPTIONS)[number] {
-	return FIND_OPTIONS[(caseSensitive ? 2 : 0) + (wholeWord ? 1 : 0)] ?? FIND_OPTIONS[0]
+function findOptionsOf(caseSensitive: boolean, wholeWord: boolean, syntax: DocxFindSyntax): StoryFindOptions {
+	return (
+		FIND_OPTIONS[FIND_SYNTAXES.indexOf(syntax) * 4 + (caseSensitive ? 2 : 0) + (wholeWord ? 1 : 0)] ?? {
+			caseSensitive,
+			wholeWord,
+			syntax
+		}
+	)
 }
 const NO_SPELLING: readonly SpellingMark[] = []
 // The toast shown while a save looks for the blocks the writer refuses.
@@ -275,6 +291,11 @@ interface MenuTarget {
 // What features draw over each page once offered.
 const REVIEW_OVERLAY = featureLanded("comments") || featureLanded("review")
 const OBJECT_OVERLAY = featureLanded("drawings")
+
+// `keepFocus`: the focus stays where it is (a ruler slider the keyboard moves) instead of going back to the document.
+interface ExecuteOptions {
+	readonly keepFocus?: boolean
+}
 
 // What `execute` runs before the view's first commit.
 function executeNothing(): void {
@@ -469,6 +490,8 @@ export interface DocxEditViewProps {
 	checkPassword?: ((password: string, signal: AbortSignal) => Promise<"accepted" | "wrong" | "aborted" | "failed">) | undefined
 	// The document is saved in another format (an RTF document: rtfEditing.ts): its proof and writer.
 	backend?: DocxEditingBackend | undefined
+	// New document from template or Save as template in the File menu (docxViewer.tsx), held while edits are unsaved.
+	template?: DocxTemplateControl | undefined
 }
 
 export type DocxProtectedEditViewProps = Omit<DocxEditViewProps, "bytes" | "encryption" | "encryptionIntegrity"> & {
@@ -570,7 +593,8 @@ export function DocxEditView({
 	onEditorOpened,
 	encryptedFile,
 	checkPassword,
-	backend
+	backend,
+	template
 }: DocxEditViewProps) {
 	const { t } = useTranslation("preview")
 	// The device's choice of markup and view (Settings, Office) as the document opens; the menus change them after.
@@ -598,6 +622,11 @@ export function DocxEditView({
 		sectionEvenPage: t("previewDocxMarkSectionEvenPage"),
 		sectionOddPage: t("previewDocxMarkSectionOddPage"),
 		sectionNextColumn: t("previewDocxMarkSectionNextColumn")
+	}
+	const readingLabels: DocxReadingLabels = {
+		footnote: t("previewDocxReadFootnote"),
+		endnote: t("previewDocxReadEndnote"),
+		comment: t("previewDocxReadComment")
 	}
 
 	useEffect(() => {
@@ -726,11 +755,13 @@ export function DocxEditView({
 	}
 	// One function for the editor's lifetime: the toolbar's buttons take no new props on a keystroke. It runs
 	// the latest executeCommand (set after commit, below), which the author gate it is given to precedes.
-	const executeRef = useRef<(command: DocxEditorCommand) => void>(executeNothing)
-	const [execute] = useState(() => (command: DocxEditorCommand): void => {
-		executeRef.current(command)
+	const executeRef = useRef<(command: DocxEditorCommand, options?: ExecuteOptions) => void>(executeNothing)
+	const [execute] = useState(() => (command: DocxEditorCommand, options?: ExecuteOptions): void => {
+		executeRef.current(command, options)
 	})
 	const settings = useOfficeSettings()
+	// View ▸ Ruler, kept on the device.
+	const rulerShown = useOfficeViewSettings().ruler ?? true
 	// The Word keys in effect, as the user bound them (Settings → Keyboard).
 	const keyBindings = useDocxKeyBindings()
 	const { withAuthor, dialog: authorDialog } = useDocxAuthorGate({ authorName: settings.authorName, editor, execute })
@@ -742,6 +773,9 @@ export function DocxEditView({
 	}>(() => ({ editor: undefined, elements: new Map() }))
 	// The object a press on the pages hit, for the feature that acts on it (handles, pickers, popovers).
 	const [press, setPress] = useState<DocxObjectPress | null>(null)
+	// The Table tab's pen (the Borders menu and the Border Painter draw with it), and whether the Border Painter is on.
+	const [tablePen, setTablePen] = useState<DocxCellBorder>(DEFAULT_CELL_BORDER)
+	const [borderPainter, setBorderPainter] = useState(false)
 	const online = useIsOnline()
 	const onAutosaveRef = useLatestRef(onAutosave)
 	// The user gave the password to modify, or chose to edit a document recommended read-only, this session.
@@ -763,17 +797,22 @@ export function DocxEditView({
 	// The editor's layout is what the pages show; the menu's mode follows it.
 	const pagesView = editor === undefined ? markupInfo(markupMode).view : editorMarkupView(editor.view)
 	const shownMode = shownMarkup(markupMode, pagesView)
-	// Download as ▸ PDF: the document with its unsaved edits in the Final view (markup left out, the toast says so).
+	// Comments and tracked changes in the document: the markup menu is offered.
+	const annotated = (document.info?.comments ?? 0) + (document.info?.revisions ?? 0)
+	const review = toolbarSnapshot?.review
+	// Comments and changes there are or can be now (tracking turned on, a comment added): the markup modes.
+	const reviewing = annotated > 0 || review?.tracking === true || (review?.revisionCount ?? 0) + (review?.commentCount ?? 0) > 0
+	// Download as ▸ PDF: the document with its unsaved edits in the Final view, or with markup as the pages show it.
 	const pdf = useDocxPdfExport({
 		fileName: alt,
 		source: () => ({
 			kind: "editor",
-			live: signal => opened.editing.pdfSource(signal),
-			markup: reviewing && shownMode !== "none",
+			live: (signal, markup) => opened.editing.pdfSource(signal, markup),
 			...(backend?.untranslated === undefined ? {} : { untranslated: backend.untranslated })
 		}),
 		encryptedFile,
-		checkPassword
+		checkPassword,
+		markup: reviewing ? () => shownMode : undefined
 	})
 	// Download as ▸ another format: the document as the editor holds it, unsaved edits included. A password-protected
 	// one converts from its saved file, which the conversion refuses with why (an OpenDocument copy is never protected).
@@ -845,7 +884,7 @@ export function DocxEditView({
 	// The Navigation pane's search is the same find: its matches are marked and listed while the pane is open.
 	const finding = find.open || navigation.open
 	const searching = finding && find.query.length > 0 && editor !== undefined
-	const findOptions = findOptionsOf(find.caseSensitive, find.wholeWord)
+	const findOptions = findOptionsOf(find.caseSensitive, find.wholeWord, find.syntax)
 	const liveStories = useSyncExternalStore(
 		searching
 			? listener =>
@@ -879,11 +918,6 @@ export function DocxEditView({
 	}, [searching, editor])
 	const selection = controls.state?.selection
 	const viewOnly = editorViewOnlyReasons(toolbarSnapshot?.readOnlyReasons ?? [], writable, renamed)
-	// Comments and tracked changes in the document: the markup menu is offered.
-	const annotated = (document.info?.comments ?? 0) + (document.info?.revisions ?? 0)
-	const review = toolbarSnapshot?.review
-	// Comments and changes there are or can be now (tracking turned on, a comment added): the markup modes.
-	const reviewing = annotated > 0 || review?.tracking === true || (review?.revisionCount ?? 0) + (review?.commentCount ?? 0) > 0
 	// Margin balloons get a column right of the pages where the window has room for one; "fit" leaves it.
 	const balloonsWanted =
 		!reflow &&
@@ -983,6 +1017,11 @@ export function DocxEditView({
 	useEffect(() => {
 		opened.editing.setAuthor(settings.authorName ?? undefined, authorInitials)
 	}, [opened, settings.authorName, authorInitials])
+
+	// FILENAME fields show the file's name as it is now (a rename keeps the document open).
+	useEffect(() => {
+		opened.editing.setFileName(alt)
+	}, [opened, alt])
 
 	useEffect(() => {
 		onDirtyChange(dirty)
@@ -1165,7 +1204,7 @@ export function DocxEditView({
 			return
 		}
 
-		const key = `${find.query}\u0000${String(find.caseSensitive)}\u0000${String(find.wholeWord)}`
+		const key = `${find.query}\u0000${String(find.caseSensitive)}\u0000${String(find.wholeWord)}\u0000${find.syntax}`
 
 		if (revealedRef.current !== key) {
 			revealedRef.current = key
@@ -1286,7 +1325,7 @@ export function DocxEditView({
 	// Safari and macOS Firefox do).
 	useEditorLayerKeys(rootRef, onPaneKey)
 
-	const runRef = useLatestRef((command: DocxEditorCommand, author?: string): void => {
+	const runRef = useLatestRef((command: DocxEditorCommand, author?: string, options?: ExecuteOptions): void => {
 		if (author !== undefined) {
 			opened.editing.setAuthor(author, authorInitials)
 		}
@@ -1295,34 +1334,53 @@ export function DocxEditView({
 		if (!readOnly || !isWriteCommand(command.type)) {
 			const done = controls.execute(command)
 
-			// An async command (a field update, a picture) settles later: a failure is told.
+			// An async command (a field update, a picture) settles later: a failure is told, and a bibliography
+			// inserted where the sources name another style is told it is formatted in APA.
 			if (typeof done !== "boolean") {
-				done.catch((error: unknown) => {
-					log.error("docx", "command failed", { type: command.type, error })
-					toast.error(t("previewDocxCommandFailed"))
-				})
+				const context = editor?.body.session.context
+
+				done.then(
+					inserted => {
+						if (
+							inserted &&
+							command.type === "bibliography.insert" &&
+							context !== undefined &&
+							loadedSources(context)?.apa === false
+						) {
+							toast.info(t("previewDocxBibliographyOtherStyle"))
+						}
+					},
+					(error: unknown) => {
+						log.error("docx", "command failed", { type: command.type, error })
+						toast.error(t("previewDocxCommandFailed"))
+					}
+				)
 			}
 		}
 
-		focusEditor()
+		if (options?.keepFocus !== true) {
+			focusEditor()
+		}
 	})
 	// A command the session refuses now asks for nothing; one that records the author asks for the name first.
 	// The editor's own snapshot: a component may act right after moving the selection (a control pressed).
-	const executeCommand = (command: DocxEditorCommand): void => {
+	const executeCommand = (command: DocxEditorCommand, options?: ExecuteOptions): void => {
 		const now = editor?.snapshot()
 
 		if (now === undefined || (readOnly && isWriteCommand(command.type)) || !now.enabled[command.type]) {
-			focusEditor()
+			if (options?.keepFocus !== true) {
+				focusEditor()
+			}
 
 			return
 		}
 
 		if (commandNeedsAuthor(command, now.review)) {
 			withAuthor(author => {
-				runRef.current(command, author)
+				runRef.current(command, author, options)
 			})
 		} else {
-			runRef.current(command)
+			runRef.current(command, undefined, options)
 		}
 	}
 
@@ -1409,12 +1467,21 @@ export function DocxEditView({
 		query: find.query,
 		caseSensitive: find.caseSensitive,
 		wholeWord: find.wholeWord,
+		syntax: find.syntax,
+		invalid: findQueryInvalid(find),
 		count: matches.length,
 		capped,
 		active,
-		search: (query, caseSensitive, wholeWord) => {
+		search: (query, caseSensitive, wholeWord, syntax) => {
 			revealedRef.current = null
-			setFind(previous => ({ ...previous, query, caseSensitive, wholeWord: wholeWord ?? previous.wholeWord, active: -1 }))
+			setFind(previous => ({
+				...previous,
+				query,
+				caseSensitive,
+				wholeWord: wholeWord ?? previous.wholeWord,
+				syntax: syntax ?? previous.syntax,
+				active: -1
+			}))
 		},
 		step: direction => {
 			const next = stepMatch(active, matches.length, direction)
@@ -1445,7 +1512,7 @@ export function DocxEditView({
 				// The next match takes the replaced one's place.
 				const stories = editor.searchStories()
 				const after = findInStories(stories, find.query, findOptions, STORY_FIND_LIMIT)
-				const next = firstStoryMatchFrom(after, stories, match.story, match.from + replacement.length)
+				const next = firstStoryMatchFrom(after, stories, match.story, tr.mapping.map(match.to))
 
 				setFind(previous => ({ ...previous, active: next }))
 				reveal(after, next)
@@ -1712,7 +1779,78 @@ export function DocxEditView({
 
 	// Presses on objects go to their feature while it can change the document (the toolbar's snapshot: it
 	// changes only with what that depends on).
-	const interactions = objectInteractions(setPress, feature => featureEditable(toolbarSnapshot, readOnly, feature))
+	const objectPresses = objectInteractions(setPress, feature => featureEditable(toolbarSnapshot, readOnly, feature))
+	// The Border Painter is on while the caret is in a table the pages show and the document can be changed; a press
+	// outside every table (the caret then leaves them) turns it off.
+	const painterShown = editor !== undefined && !reflow && !readOnly && toolbarSnapshot?.context.table != null
+
+	if (borderPainter && toolbarSnapshot !== undefined && !painterShown) {
+		setBorderPainter(false)
+	}
+
+	const painting = borderPainter && painterShown
+	// While it is on, a press on the pages draws the pen on the cell edge nearest it, and nothing else takes a press.
+	const interactions: DocxEditorInteractions | undefined = painting
+		? {
+				tableCell: target => {
+					const edge = tableCellEdgeOf(editor, target.hit, target.page)
+
+					if (edge === undefined) {
+						return false
+					}
+
+					editor.select(edge.caret)
+					execute({ type: "table.cell.border", edge: edge.edge, border: tablePen })
+
+					return true
+				}
+			}
+		: objectPresses
+	const tableBorders: DocxTableBorderTools = {
+		pen: tablePen,
+		onPen: setTablePen,
+		painter: painterShown ? { on: painting, onChange: setBorderPainter } : undefined
+	}
+
+	// Escape turns the Border Painter off. Captured on the window so the host's own Escape (closing the preview) does
+	// not take it first. An Escape that has an open layer to close is left to it: focus in a menu, popover or dialog,
+	// on a control whose popup is expanded (a combobox list keeps focus in its input), or with a ribbon popup open
+	// that took no focus (the collapsed ribbon's peek opened by pointer).
+	useEffect(() => {
+		if (!painting) {
+			return
+		}
+
+		const key = (event: KeyboardEvent): void => {
+			if (event.key !== "Escape" || isImeKeydown(event)) {
+				return
+			}
+
+			const target = event.target instanceof Element ? event.target : null
+
+			if (
+				target?.getAttribute("aria-expanded") === "true" ||
+				window.document.querySelector("[data-ribbon-popup][data-open]") !== null
+			) {
+				return
+			}
+
+			const layer = target?.closest('[role="menu"], [role="listbox"], [role="dialog"], [role="alertdialog"]') ?? null
+			const root = rootRef.current
+
+			if (layer === null || (root !== null && layer.contains(root))) {
+				event.preventDefault()
+				event.stopPropagation()
+				setBorderPainter(false)
+			}
+		}
+
+		window.addEventListener("keydown", key, true)
+
+		return () => {
+			window.removeEventListener("keydown", key, true)
+		}
+	}, [painting])
 	const onPressDone = (): void => {
 		setPress(null)
 	}
@@ -1934,7 +2072,9 @@ export function DocxEditView({
 				fileMenu={
 					<DocxFileMenu
 						onDownloadPdf={pdf.onDownloadPdf}
+						pdfProtected={pdf.pdfProtected}
 						liveFile={liveFile}
+						template={template === undefined ? undefined : { ...template, blocked: dirty }}
 						autosave={{
 							checked: settings.autosave,
 							onChange: next => {
@@ -1985,11 +2125,23 @@ export function DocxEditView({
 				stylesPane={{ open: stylesOpen, onChange: setStylesOpen }}
 				fonts={fonts !== null && fonts.editor === editor ? fonts.fonts : NO_FONTS}
 				theme={current?.theme ?? []}
+				pageColor={document.pageColor}
 				painter={painter}
 				onPainterCancel={cancelPainter}
+				tableBorders={tableBorders}
 				fieldCodes={editor?.fieldCodes === true}
 				formattingMarks={formattingMarks}
 				navigation={{ open: navigation.open, onChange: setNavigationOpen, onSearch: openNavigationSearch }}
+				ruler={
+					reflow
+						? undefined
+						: {
+								shown: rulerShown,
+								onChange: shown => {
+									setOfficeViewSettings({ ruler: shown })
+								}
+							}
+				}
 				words={wordStore === undefined ? undefined : { store: wordStore, onOpen: openWordCount }}
 				{...inputChannel}
 			/>
@@ -2022,442 +2174,465 @@ export function DocxEditView({
 						focusEditor={focusEditor}
 					/>
 				)}
-				<ContextMenu
-					onOpenChange={(open, details) => {
-						if (open) {
-							return
-						}
-
-						// A press on the Mini toolbar closes the menu and keeps the toolbar, as Word's; else both go.
-						const target = details.event.target
-						const onMini = target instanceof Node && miniRef.current?.contains(target) === true
-
-						keepMiniRef.current = onMini
-						setMini(previous => (previous === null || !onMini ? null : { ...previous, kind: "selection" }))
-
-						if (!onMini) {
-							focusEditor()
-						}
+				<DocxRulers
+					editor={editor}
+					handleRef={handleRef}
+					shown={rulerShown && !reflow}
+					values={toolbarSnapshot?.values}
+					enabled={{
+						indent: !readOnly && toolbarSnapshot?.enabled["paragraph.indent"] === true,
+						tabs: !readOnly && toolbarSnapshot?.enabled["paragraph.tabs"] === true,
+						margins: !readOnly && toolbarSnapshot?.enabled["page.setup"] === true
 					}}
+					zoom={zoom}
+					execute={execute}
 				>
-					<ContextMenuTrigger
-						ref={setWrapper}
-						data-preview-surface
-						className="relative min-h-0 min-w-0 flex-1 select-auto"
-						onKeyDownCapture={event => {
-							if (
-								event.key === "ArrowDown" &&
-								event.altKey &&
-								!event.ctrlKey &&
-								!event.metaKey &&
-								!event.shiftKey &&
-								!inReview(event.target) &&
-								openControlPicker()
-							) {
-								event.preventDefault()
-								event.stopPropagation()
-							}
-						}}
-						onPointerDownCapture={event => {
-							setTouch(event.pointerType === "touch" || event.pointerType === "pen")
-							// A press in a popup portaled from here (a balloon's menu) is not one on the pages.
-							mousePressRef.current =
-								event.pointerType === "mouse" &&
-								event.button === 0 &&
-								event.target instanceof Node &&
-								event.currentTarget.contains(event.target) &&
-								!inReview(event.target)
-									? (editor?.activeStory ?? null)
-									: null
-
-							// Ctrl+Click (Cmd+Click on a Mac) follows a link, placing no caret; a plain click edits it (Word's).
-							if (
-								event.button !== 0 ||
-								!(APPLE ? event.metaKey : event.ctrlKey) ||
-								editor === undefined ||
-								inReview(event.target)
-							) {
+					<ContextMenu
+						onOpenChange={(open, details) => {
+							if (open) {
 								return
 							}
 
-							const hit = handleRef.current?.hitTest(event.clientX, event.clientY)
-							const link = hit === undefined ? undefined : docxLinkAt(editor, hit.pos)
+							// A press on the Mini toolbar closes the menu and keeps the toolbar, as Word's; else both go.
+							const target = details.event.target
+							const onMini = target instanceof Node && miniRef.current?.contains(target) === true
 
-							if (link !== undefined) {
-								event.preventDefault()
-								event.stopPropagation()
-								links.follow(link)
-							}
-						}}
-						// The format painter paints the selection a press in the document made (Word's).
-						onPointerUp={event => {
-							// The primary button's release only: a right click opens the context menu, it paints nothing.
-							if (
-								painter !== "off" &&
-								event.isPrimary &&
-								event.button === 0 &&
-								press === null &&
-								event.target instanceof Node &&
-								wrapper?.contains(event.target) === true
-							) {
-								execute({ type: "format.paste" })
-							}
+							keepMiniRef.current = onMini
+							setMini(previous => (previous === null || !onMini ? null : { ...previous, kind: "selection" }))
 
-							// A selection made with the mouse (dragged, a word or paragraph clicked, Shift+click) shows the Mini
-							// toolbar; one the keyboard makes never does.
-							if (
-								mousePressRef.current !== null &&
-								event.pointerType === "mouse" &&
-								event.button === 0 &&
-								painter === "off" &&
-								press === null &&
-								editable
-							) {
-								showMiniForSelection(event.clientX, event.clientY, mousePressRef.current)
-							}
-
-							mousePressRef.current = null
-						}}
-						// Touch gets the touch menu (below), not this menu's long press.
-						onTouchStartCapture={event => {
-							event.stopPropagation()
-						}}
-						{...pasteAndDrop}
-						onContextMenuCapture={event => {
-							// The review layer's balloons and fields keep the browser's own menu (spelling in a comment).
-							if (inReview(event.target)) {
-								event.stopPropagation()
-
-								return
-							}
-
-							const handle = handleRef.current
-
-							if (touch || handle === null || editor === undefined) {
-								event.preventDefault()
-								event.stopPropagation()
-
-								return
-							}
-
-							const hit = handle.hitTest(event.clientX, event.clientY)
-							const current = editor.selection()
-
-							// A press outside the selection moves the caret there first, as in Word.
-							if (hit !== undefined && (hit.pos < current.from || hit.pos > current.to)) {
-								editor.select(hit)
-							}
-
-							const pos = hit?.pos ?? current.head
-							const issue = spelling?.spellingAt(pos)
-
-							setMenu({ pos, issue, suggestions: issue?.kind === "spelling" ? undefined : [], link: docxLinkAt(editor, pos) })
-
-							// A right click shows the Mini toolbar above the menu (not the keyboard's menu key).
-							const native = event.nativeEvent
-
-							if (
-								editable &&
-								mouseContextMenu({
-									button: event.button,
-									pointerType: native instanceof PointerEvent ? native.pointerType : undefined
-								})
-							) {
-								miniNonce += 1
-								setMini({
-									kind: "menu",
-									at: { x: event.clientX, y: event.clientY, below: 0 },
-									pointer: { x: event.clientX, y: event.clientY },
-									key: miniNonce
-								})
-							} else {
-								setMini(null)
-							}
-
-							if (issue?.kind === "spelling" && spelling !== undefined) {
-								spelling
-									.suggestions(pos)
-									.then(found => {
-										setMenu(previous =>
-											previous?.pos === pos ? { ...previous, suggestions: found.slice(0, MAX_SUGGESTIONS) } : previous
-										)
-									})
-									.catch(() => {
-										setMenu(previous => (previous?.pos === pos ? { ...previous, suggestions: [] } : previous))
-									})
+							if (!onMini) {
+								focusEditor()
 							}
 						}}
 					>
-						{describedBy === undefined ? null : (
-							<span
-								id={describedBy}
-								className="sr-only"
-							>
-								{t("previewDocxEditorKeys")}
-							</span>
-						)}
-						{editor === undefined ? null : reflow ? (
-							<DocxReflowSurface
-								editor={editor}
-								document={document}
-								handleRef={handleRef}
-								label={alt}
-								{...(describedBy === undefined ? {} : { describedBy })}
-								readOnly={readOnly}
-								apple={APPLE}
-								desktop={DESKTOP}
-								keyBindings={keyBindings}
-								marks={marks}
-								markLabels={markLabels}
-								onFind={openFind}
-								{...(interactions === undefined ? {} : { interactions })}
-							/>
-						) : (
-							<>
-								<DocxEditor
-									ref={handleRef}
+						<ContextMenuTrigger
+							ref={setWrapper}
+							data-preview-surface
+							className="relative min-h-0 min-w-0 flex-1 select-auto"
+							onKeyDownCapture={event => {
+								if (
+									event.key === "ArrowDown" &&
+									event.altKey &&
+									!event.ctrlKey &&
+									!event.metaKey &&
+									!event.shiftKey &&
+									!inReview(event.target) &&
+									openControlPicker()
+								) {
+									event.preventDefault()
+									event.stopPropagation()
+								}
+							}}
+							onPointerDownCapture={event => {
+								setTouch(event.pointerType === "touch" || event.pointerType === "pen")
+								// A press in a popup portaled from here (a balloon's menu) is not one on the pages.
+								mousePressRef.current =
+									event.pointerType === "mouse" &&
+									event.button === 0 &&
+									event.target instanceof Node &&
+									event.currentTarget.contains(event.target) &&
+									!inReview(event.target)
+										? (editor?.activeStory ?? null)
+										: null
+
+								// Ctrl+Click (Cmd+Click on a Mac) follows a link, placing no caret; a plain click edits it (Word's).
+								if (
+									event.button !== 0 ||
+									!(APPLE ? event.metaKey : event.ctrlKey) ||
+									editor === undefined ||
+									inReview(event.target)
+								) {
+									return
+								}
+
+								const hit = handleRef.current?.hitTest(event.clientX, event.clientY)
+								const link = hit === undefined ? undefined : docxLinkAt(editor, hit.pos)
+
+								if (link !== undefined) {
+									event.preventDefault()
+									event.stopPropagation()
+									links.follow(link)
+								}
+							}}
+							// The format painter paints the selection a press in the document made (Word's).
+							onPointerUp={event => {
+								// The primary button's release only: a right click opens the context menu, it paints nothing.
+								if (
+									painter !== "off" &&
+									event.isPrimary &&
+									event.button === 0 &&
+									press === null &&
+									event.target instanceof Node &&
+									wrapper?.contains(event.target) === true
+								) {
+									execute({ type: "format.paste" })
+								}
+
+								// A selection made with the mouse (dragged, a word or paragraph clicked, Shift+click) shows the Mini
+								// toolbar; one the keyboard makes never does.
+								if (
+									mousePressRef.current !== null &&
+									event.pointerType === "mouse" &&
+									event.button === 0 &&
+									painter === "off" &&
+									press === null &&
+									editable
+								) {
+									showMiniForSelection(event.clientX, event.clientY, mousePressRef.current)
+								}
+
+								mousePressRef.current = null
+							}}
+							// Touch gets the touch menu (below), not this menu's long press.
+							onTouchStartCapture={event => {
+								event.stopPropagation()
+							}}
+							{...pasteAndDrop}
+							onContextMenuCapture={event => {
+								// The review layer's balloons and fields keep the browser's own menu (spelling in a comment).
+								if (inReview(event.target)) {
+									event.stopPropagation()
+
+									return
+								}
+
+								const handle = handleRef.current
+
+								if (touch || handle === null || editor === undefined) {
+									event.preventDefault()
+									event.stopPropagation()
+
+									return
+								}
+
+								const hit = handle.hitTest(event.clientX, event.clientY)
+								const current = editor.selection()
+
+								// A press outside the selection moves the caret there first, as in Word.
+								if (hit !== undefined && (hit.pos < current.from || hit.pos > current.to)) {
+									editor.select(hit)
+								}
+
+								const pos = hit?.pos ?? current.head
+								const issue = spelling?.spellingAt(pos)
+
+								setMenu({
+									pos,
+									issue,
+									suggestions: issue?.kind === "spelling" ? undefined : [],
+									link: docxLinkAt(editor, pos)
+								})
+
+								// A right click shows the Mini toolbar above the menu (not the keyboard's menu key).
+								const native = event.nativeEvent
+
+								if (
+									editable &&
+									mouseContextMenu({
+										button: event.button,
+										pointerType: native instanceof PointerEvent ? native.pointerType : undefined
+									})
+								) {
+									miniNonce += 1
+									setMini({
+										kind: "menu",
+										at: { x: event.clientX, y: event.clientY, below: 0 },
+										pointer: { x: event.clientX, y: event.clientY },
+										key: miniNonce
+									})
+								} else {
+									setMini(null)
+								}
+
+								if (issue?.kind === "spelling" && spelling !== undefined) {
+									spelling
+										.suggestions(pos)
+										.then(found => {
+											setMenu(previous =>
+												previous?.pos === pos
+													? { ...previous, suggestions: found.slice(0, MAX_SUGGESTIONS) }
+													: previous
+											)
+										})
+										.catch(() => {
+											setMenu(previous => (previous?.pos === pos ? { ...previous, suggestions: [] } : previous))
+										})
+								}
+							}}
+						>
+							{describedBy === undefined ? null : (
+								<span
+									id={describedBy}
+									className="sr-only"
+								>
+									{t("previewDocxEditorKeys")}
+								</span>
+							)}
+							{editor === undefined ? null : reflow ? (
+								<DocxReflowSurface
 									editor={editor}
 									document={document}
-									zoom={zoom}
-									gap={PAGE_GAP}
-									className="size-full"
+									handleRef={handleRef}
 									label={alt}
 									{...(describedBy === undefined ? {} : { describedBy })}
 									readOnly={readOnly}
 									apple={APPLE}
 									desktop={DESKTOP}
 									keyBindings={keyBindings}
-									onFind={openFind}
-									onGoTo={openGoTo}
-									onPage={pages.setPage}
 									marks={marks}
 									markLabels={markLabels}
-									aside={aside}
+									readingLabels={readingLabels}
+									onFind={openFind}
 									{...(interactions === undefined ? {} : { interactions })}
-									{...(overlays === undefined ? {} : { overlays })}
 								/>
-								{reviewLayer}
-								<DocxLayoutBusy busy={document.status === "streaming"} />
-							</>
-						)}
-						{editor === undefined || reflow ? null : (
-							<DocxTableBorderDrag
-								editor={editor}
-								press={press?.hit.kind === "tableBorder" ? press : null}
-								onPressDone={onPressDone}
+							) : (
+								<>
+									<DocxEditor
+										ref={handleRef}
+										editor={editor}
+										document={document}
+										zoom={zoom}
+										gap={PAGE_GAP}
+										className={painting ? "size-full [&_.fo-docx-page-content]:cursor-cell" : "size-full"}
+										label={alt}
+										{...(describedBy === undefined ? {} : { describedBy })}
+										readOnly={readOnly}
+										apple={APPLE}
+										desktop={DESKTOP}
+										keyBindings={keyBindings}
+										onFind={openFind}
+										onGoTo={openGoTo}
+										onPage={pages.setPage}
+										marks={marks}
+										markLabels={markLabels}
+										readingLabels={readingLabels}
+										aside={aside}
+										{...(interactions === undefined ? {} : { interactions })}
+										{...(overlays === undefined ? {} : { overlays })}
+									/>
+									{reviewLayer}
+									<DocxLayoutBusy busy={document.status === "streaming"} />
+								</>
+							)}
+							{editor === undefined || reflow ? null : (
+								<DocxTableBorderDrag
+									editor={editor}
+									press={press?.hit.kind === "tableBorder" ? press : null}
+									onPressDone={onPressDone}
+									container={wrapper}
+									zoom={zoom}
+									readOnly={readOnly}
+									execute={execute}
+								/>
+							)}
+							{header === null || toolbarSnapshot === undefined ? null : (
+								<DocxHeaderChip
+									header={header}
+									enabled={toolbarSnapshot.enabled}
+									readOnly={readOnly}
+									execute={execute}
+									onClose={() => {
+										editor?.exitStory()
+										focusEditor()
+									}}
+								/>
+							)}
+							{objectProps === null ? null : (
+								<>
+									<DocxFormControls
+										{...objectProps}
+										press={press?.hit.kind === "control" ? press : null}
+									/>
+									<DocxEquationPopover
+										{...objectProps}
+										press={press?.hit.kind === "equation" ? press : null}
+									/>
+									<DocxFieldChip
+										{...objectProps}
+										press={press?.hit.kind === "field" || press?.hit.kind === "noteRef" ? press : null}
+									/>
+									<DocxDrawingPress
+										{...objectProps}
+										press={press?.hit.kind === "drawing" ? press : null}
+									/>
+									<DocxCommentPopover
+										{...objectProps}
+										withAuthor={withAuthor}
+										press={press?.hit.kind === "commentMarker" ? press : null}
+									/>
+								</>
+							)}
+							<DocxTouchSelection
+								handleRef={handleRef}
 								container={wrapper}
-								zoom={zoom}
-								readOnly={readOnly}
-								execute={execute}
-							/>
-						)}
-						{header === null || toolbarSnapshot === undefined ? null : (
-							<DocxHeaderChip
-								header={header}
-								enabled={toolbarSnapshot.enabled}
-								readOnly={readOnly}
-								execute={execute}
-								onClose={() => {
-									editor?.exitStory()
-									focusEditor()
+								shown={touch && hasSelection && !reflow}
+								selectionKey={
+									selection === undefined || !touch
+										? ""
+										: `${String(selection.anchor)}:${String(selection.head)}:${String(zoom)}`
+								}
+								actions={{
+									cut: editable
+										? () => {
+												void cut()
+											}
+										: null,
+									copy: () => {
+										void copy()
+									},
+									paste: editable
+										? () => {
+												void paste(false)
+											}
+										: null,
+									selectAll
 								}}
 							/>
-						)}
-						{objectProps === null ? null : (
-							<>
-								<DocxFormControls
-									{...objectProps}
-									press={press?.hit.kind === "control" ? press : null}
+							{/* The pages' layout rests while Mobile view shows the document: it waits for the editor only. */}
+							{editor === undefined || (!reflow && document.status === "loading") ? (
+								<LoadingState
+									size="lg"
+									className="absolute inset-0 text-inherit"
 								/>
-								<DocxEquationPopover
-									{...objectProps}
-									press={press?.hit.kind === "equation" ? press : null}
-								/>
-								<DocxFieldChip
-									{...objectProps}
-									press={press?.hit.kind === "field" || press?.hit.kind === "noteRef" ? press : null}
-								/>
-								<DocxDrawingPress
-									{...objectProps}
-									press={press?.hit.kind === "drawing" ? press : null}
-								/>
-								<DocxCommentPopover
-									{...objectProps}
-									withAuthor={withAuthor}
-									press={press?.hit.kind === "commentMarker" ? press : null}
-								/>
-							</>
-						)}
-						<DocxTouchSelection
-							handleRef={handleRef}
-							container={wrapper}
-							shown={touch && hasSelection && !reflow}
-							selectionKey={
-								selection === undefined || !touch
-									? ""
-									: `${String(selection.anchor)}:${String(selection.head)}:${String(zoom)}`
-							}
-							actions={{
-								cut: editable
-									? () => {
-											void cut()
-										}
-									: null,
-								copy: () => {
+							) : null}
+						</ContextMenuTrigger>
+						<ContextMenuContent
+							ref={contextMenuRef}
+							data-preview-surface
+							// Focus stays where a press on the Mini toolbar put it.
+							finalFocus={() => {
+								const keep = keepMiniRef.current
+
+								keepMiniRef.current = false
+
+								return !keep
+							}}
+						>
+							{transformAvailable && hasSelection ? (
+								<>
+									<TransformSubmenu
+										parts={CONTEXT_MENU_PARTS}
+										onPick={choice => {
+											const selection = takeTransformSelection()
+
+											if (selection !== null) {
+												pickTransform(selection, choice)
+											}
+										}}
+									/>
+									<ContextMenuSeparator />
+								</>
+							) : null}
+							{menuIssue?.kind === "spelling" && spelling !== undefined && menu !== null ? (
+								<>
+									{menu.suggestions === undefined ? (
+										<ContextMenuItem disabled>{t("previewDocxSpellingLoading")}</ContextMenuItem>
+									) : menu.suggestions.length === 0 ? (
+										<ContextMenuItem disabled>{t("previewDocxSpellingNone")}</ContextMenuItem>
+									) : (
+										menu.suggestions.map(suggestion => (
+											<ContextMenuItem
+												key={suggestion}
+												className="font-medium"
+												disabled={!editable}
+												onClick={() => {
+													spelling.replaceWord(menu.pos, suggestion)
+												}}
+											>
+												{suggestion}
+											</ContextMenuItem>
+										))
+									)}
+									<ContextMenuItem
+										onClick={() => {
+											spelling.ignoreAll(menu.pos)
+										}}
+									>
+										{t("previewDocxSpellingIgnoreAll")}
+									</ContextMenuItem>
+									<ContextMenuItem
+										onClick={() => {
+											void spelling.addToDictionary(menu.pos)
+										}}
+									>
+										{t("previewDocxSpellingAdd")}
+									</ContextMenuItem>
+									<ContextMenuSeparator />
+								</>
+							) : null}
+							{menuIssue?.kind === "repeated" && spelling !== undefined && menu !== null ? (
+								<>
+									<ContextMenuItem
+										disabled={!editable}
+										onClick={() => {
+											spelling.replaceWord(menu.pos, "")
+										}}
+									>
+										{t("previewDocxSpellingDeleteRepeated")}
+									</ContextMenuItem>
+									<ContextMenuItem
+										onClick={() => {
+											spelling.ignoreAll(menu.pos)
+										}}
+									>
+										{t("previewDocxSpellingIgnoreRepeated")}
+									</ContextMenuItem>
+									<ContextMenuSeparator />
+								</>
+							) : null}
+							{menu?.link === undefined ? null : (
+								<>
+									<ContextMenuItem
+										onClick={() => {
+											if (menu.link !== undefined) {
+												links.follow(menu.link)
+											}
+										}}
+									>
+										{t("previewDocxOpenLink")}
+										<MenuShortcut className="text-xs text-muted-foreground">
+											{t("previewDocxOpenLinkClick", { modifier: APPLE ? "⌘" : "Ctrl" })}
+										</MenuShortcut>
+									</ContextMenuItem>
+									<ContextMenuSeparator />
+								</>
+							)}
+							<ContextMenuItem
+								disabled={!hasSelection || !editable}
+								onClick={() => {
+									void cut()
+								}}
+							>
+								{t("previewDocxCut")}
+							</ContextMenuItem>
+							<ContextMenuItem
+								disabled={!hasSelection}
+								onClick={() => {
 									void copy()
-								},
-								paste: editable
-									? () => {
-											void paste(false)
-										}
-									: null,
-								selectAll
-							}}
-						/>
-						{/* The pages' layout rests while Mobile view shows the document: it waits for the editor only. */}
-						{editor === undefined || (!reflow && document.status === "loading") ? (
-							<LoadingState
-								size="lg"
-								className="absolute inset-0 text-inherit"
+								}}
+							>
+								{t("previewDocxCopy")}
+							</ContextMenuItem>
+							<ContextMenuItem
+								disabled={!editable}
+								onClick={() => {
+									void paste(false)
+								}}
+							>
+								{t("previewDocxPaste")}
+							</ContextMenuItem>
+							<ContextMenuSeparator />
+							<ContextMenuItem onClick={selectAll}>{t("previewDocxSelectAll")}</ContextMenuItem>
+							<DocxContextCommands
+								snapshot={toolbarSnapshot}
+								readOnly={readOnly}
+								execute={execute}
+								requestInput={requestInput}
+								surface={surface}
 							/>
-						) : null}
-					</ContextMenuTrigger>
-					<ContextMenuContent
-						ref={contextMenuRef}
-						data-preview-surface
-						// Focus stays where a press on the Mini toolbar put it.
-						finalFocus={() => {
-							const keep = keepMiniRef.current
-
-							keepMiniRef.current = false
-
-							return !keep
-						}}
-					>
-						{transformAvailable && hasSelection ? (
-							<>
-								<TransformSubmenu
-									parts={CONTEXT_MENU_PARTS}
-									onPick={choice => {
-										const selection = takeTransformSelection()
-
-										if (selection !== null) {
-											pickTransform(selection, choice)
-										}
-									}}
-								/>
-								<ContextMenuSeparator />
-							</>
-						) : null}
-						{menuIssue?.kind === "spelling" && spelling !== undefined && menu !== null ? (
-							<>
-								{menu.suggestions === undefined ? (
-									<ContextMenuItem disabled>{t("previewDocxSpellingLoading")}</ContextMenuItem>
-								) : menu.suggestions.length === 0 ? (
-									<ContextMenuItem disabled>{t("previewDocxSpellingNone")}</ContextMenuItem>
-								) : (
-									menu.suggestions.map(suggestion => (
-										<ContextMenuItem
-											key={suggestion}
-											className="font-medium"
-											disabled={!editable}
-											onClick={() => {
-												spelling.replaceWord(menu.pos, suggestion)
-											}}
-										>
-											{suggestion}
-										</ContextMenuItem>
-									))
-								)}
-								<ContextMenuItem
-									onClick={() => {
-										spelling.ignoreAll(menu.pos)
-									}}
-								>
-									{t("previewDocxSpellingIgnoreAll")}
-								</ContextMenuItem>
-								<ContextMenuItem
-									onClick={() => {
-										void spelling.addToDictionary(menu.pos)
-									}}
-								>
-									{t("previewDocxSpellingAdd")}
-								</ContextMenuItem>
-								<ContextMenuSeparator />
-							</>
-						) : null}
-						{menuIssue?.kind === "repeated" && spelling !== undefined && menu !== null ? (
-							<>
-								<ContextMenuItem
-									disabled={!editable}
-									onClick={() => {
-										spelling.replaceWord(menu.pos, "")
-									}}
-								>
-									{t("previewDocxSpellingDeleteRepeated")}
-								</ContextMenuItem>
-								<ContextMenuItem
-									onClick={() => {
-										spelling.ignoreAll(menu.pos)
-									}}
-								>
-									{t("previewDocxSpellingIgnoreRepeated")}
-								</ContextMenuItem>
-								<ContextMenuSeparator />
-							</>
-						) : null}
-						{menu?.link === undefined ? null : (
-							<>
-								<ContextMenuItem
-									onClick={() => {
-										if (menu.link !== undefined) {
-											links.follow(menu.link)
-										}
-									}}
-								>
-									{t("previewDocxOpenLink")}
-									<MenuShortcut className="text-xs text-muted-foreground">
-										{t("previewDocxOpenLinkClick", { modifier: APPLE ? "⌘" : "Ctrl" })}
-									</MenuShortcut>
-								</ContextMenuItem>
-								<ContextMenuSeparator />
-							</>
-						)}
-						<ContextMenuItem
-							disabled={!hasSelection || !editable}
-							onClick={() => {
-								void cut()
-							}}
-						>
-							{t("previewDocxCut")}
-						</ContextMenuItem>
-						<ContextMenuItem
-							disabled={!hasSelection}
-							onClick={() => {
-								void copy()
-							}}
-						>
-							{t("previewDocxCopy")}
-						</ContextMenuItem>
-						<ContextMenuItem
-							disabled={!editable}
-							onClick={() => {
-								void paste(false)
-							}}
-						>
-							{t("previewDocxPaste")}
-						</ContextMenuItem>
-						<ContextMenuSeparator />
-						<ContextMenuItem onClick={selectAll}>{t("previewDocxSelectAll")}</ContextMenuItem>
-						<DocxContextCommands
-							snapshot={toolbarSnapshot}
-							readOnly={readOnly}
-							execute={execute}
-							requestInput={requestInput}
-							surface={surface}
-						/>
-					</ContextMenuContent>
-				</ContextMenu>
+						</ContextMenuContent>
+					</ContextMenu>
+				</DocxRulers>
 				{editor === undefined || !stylesOpen ? null : (
 					<DocxStylesPane
 						editor={editor}
@@ -2535,12 +2710,22 @@ export function DocxEditView({
 			{pdf.prompt}
 			{image.dialogs}
 			{editor === undefined ? null : (
-				<DocxPageSetupDialog
-					editor={editor}
-					readOnly={readOnly}
-					enabled={toolbarSnapshot?.enabled["page.setup"] === true}
-					{...inputChannel}
-				/>
+				<>
+					<DocxPageSetupDialog
+						editor={editor}
+						readOnly={readOnly}
+						enabled={toolbarSnapshot?.enabled["page.setup"] === true}
+						{...inputChannel}
+					/>
+					<DocxWatermarkDialog
+						editor={editor}
+						readOnly={readOnly}
+						enabled={toolbarSnapshot?.enabled["page.watermark"] === true}
+						media={opened.editing}
+						pictures={backend === undefined}
+						{...inputChannel}
+					/>
+				</>
 			)}
 			<DocxParagraphDialog
 				values={toolbarSnapshot?.values}
@@ -2549,6 +2734,16 @@ export function DocxEditView({
 				{...inputChannel}
 			/>
 			<DocxTabsDialog
+				values={toolbarSnapshot?.values}
+				execute={execute}
+				{...inputChannel}
+			/>
+			<DocxTablePropertiesDialog
+				table={toolbarSnapshot?.context.table ?? null}
+				execute={execute}
+				{...inputChannel}
+			/>
+			<DocxLanguageDialog
 				values={toolbarSnapshot?.values}
 				execute={execute}
 				{...inputChannel}
@@ -2566,11 +2761,31 @@ export function DocxEditView({
 				{...inputChannel}
 			/>
 			{editor === undefined ? null : (
-				<DocxTableSplitDialog
-					editor={editor}
-					readOnly={readOnly}
-					{...inputChannel}
-				/>
+				<>
+					<DocxTableSplitDialog
+						editor={editor}
+						readOnly={readOnly}
+						{...inputChannel}
+					/>
+					<DocxTableSortDialog
+						editor={editor}
+						table={toolbarSnapshot?.context.table ?? null}
+						readOnly={readOnly}
+						{...inputChannel}
+					/>
+					<DocxTableConvertDialog
+						editor={editor}
+						table={toolbarSnapshot?.context.table ?? null}
+						readOnly={readOnly}
+						{...inputChannel}
+					/>
+					<DocxTableFormulaDialog
+						editor={editor}
+						table={toolbarSnapshot?.context.table ?? null}
+						readOnly={readOnly}
+						{...inputChannel}
+					/>
+				</>
 			)}
 		</div>
 	)

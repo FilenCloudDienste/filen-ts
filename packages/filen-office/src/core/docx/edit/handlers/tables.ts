@@ -3,30 +3,49 @@ import { Mark, type Node } from "prosemirror-model"
 import type { EditorState, Transaction } from "prosemirror-state"
 import type { StoryDoc } from "../build"
 import type { DocxCommandOf, DocxEditorCommandType } from "../commands"
-import { MAX_TABLE_COLUMNS, MAX_TABLE_ROWS } from "../commands/tables"
+import { DEFAULT_CELL_BORDER, MAX_TABLE_COLUMNS, MAX_TABLE_ROWS } from "../commands/tables"
+import { tableRightToLeft } from "../snapshot/table"
 import type { FeatureHandlers, StoryCommandContext, StoryCommandHandler } from "../registry"
 import { NO_SOURCE, docxSchema } from "../schema"
 import type { DocxEditorSession } from "../session"
 import {
 	alignCells,
 	alignTable,
+	allowRowBreak,
+	autoFitTable,
+	canConvertText,
 	canInsertTable,
 	canMerge,
+	canSort,
 	canSplit,
 	deleteColumns,
 	deleteRows,
 	deleteTable,
 	distributeColumns,
+	distributeRows,
 	insertColumns,
 	insertRows,
 	insertTable,
 	mergeCells,
+	paintCellEdge,
 	removeNewTables,
+	selectedRows,
+	setCellBorders,
+	setCellMargins,
+	setCellTextDirection,
 	setColumnWidth,
+	setOwnCellMargins,
+	setRowHeight,
+	setStyleOption,
 	setTableStyle,
 	shadeCells,
+	sortLocale,
+	sortRows,
 	splitCell,
+	splitTable,
 	tableAt,
+	tableFromText,
+	tableToText,
 	toggleHeaderRows,
 	type TableAt
 } from "../tables/ops"
@@ -269,7 +288,78 @@ export const TABLE_HANDLERS: FeatureHandlers = {
 		),
 		"table.distributeColumns": onTable((context, table) =>
 			distributeColumns(context.state, context.context, context.session.story.part, table)
-		)
+		),
+		"table.borders": onTable((context, table, command) => {
+			const part = context.session.story.part
+
+			return setCellBorders(
+				context.state,
+				context.context,
+				part,
+				table,
+				command.preset,
+				command.border ?? DEFAULT_CELL_BORDER,
+				tableRightToLeft(part, context.context, table.table)
+			)
+		}),
+		"table.cell.border": onTable((context, table, command) => {
+			const part = context.session.story.part
+
+			return paintCellEdge(
+				context.state,
+				context.context,
+				part,
+				table,
+				command.edge,
+				command.border,
+				tableRightToLeft(part, context.context, table.table)
+			)
+		}),
+		"table.row.height": onTable((context, table, command) =>
+			setRowHeight(context.state, context.context, context.session.story.part, table, command.twips, command.rule)
+		),
+		"table.row.allowBreak": onTable((context, table, command) =>
+			allowRowBreak(context.state, context.context, context.session.story.part, table, command.allow)
+		),
+		"table.cellMargins": onTable((context, table, command) =>
+			setCellMargins(context.state, context.context, context.session.story.part, table, command)
+		),
+		"table.autoFit": onTable((context, table, command) =>
+			autoFitTable(context.state, context.context, context.session.story.part, table, command.mode, command.widths)
+		),
+		"table.styleOption": onTable((context, table, command) =>
+			setStyleOption(context.state, context.context, context.session.story.part, table, command.option, command.on)
+		),
+		"table.cell.textDirection": onTable((context, table, command) =>
+			setCellTextDirection(context.state, context.context, context.session.story.part, table, command.direction)
+		),
+		"table.cell.margins": onTable((context, table, command) =>
+			setOwnCellMargins(context.state, context.context, context.session.story.part, table, command.margins)
+		),
+		"table.distributeRows": onTable(
+			(context, table, command) => distributeRows(context.state, context.context, context.session.story.part, table, command.heights),
+			table => selectedRows(table).bottom - selectedRows(table).top > 1
+		),
+		"table.sort": onTable(
+			(context, table, command) =>
+				sortRows(
+					context.state,
+					sortLocale(context.context),
+					table,
+					command.column,
+					command.kind,
+					command.descending,
+					command.header
+				),
+			canSort
+		),
+		"table.split": onTable((context, table) => splitTable(context.state, context.context, context.session.story.part, table)),
+		"table.fromText": {
+			enabled: context => canConvertText(context.state),
+			run: (context, command) =>
+				tableFromText(context.state, context.context, context.session.story.part, command.separator, command.columns)
+		},
+		"table.toText": onTable((context, table, command) => tableToText(context.state, table, command.separator))
 	},
 	units: TABLE_UNITS
 }

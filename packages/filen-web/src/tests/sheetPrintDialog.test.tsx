@@ -275,6 +275,61 @@ describe("the print dialog", () => {
 		})
 	})
 
+	it("prints and saves only the pages typed, refusing pages the print does not have", async () => {
+		const rows = Array.from({ length: 120 }, (_, k) => [`row ${String(k + 1)}`, k])
+		const model = await openGrid(await workbook([{ name: "Data", rows }]), "xlsx")
+		const active = await sheetSettings(model, "xlsx", model.getSnapshot().sheets[0] ?? SHEET)
+		const onSavePdf = vi.fn()
+		let printed: string[] = []
+		const print = stubPrint(() => {
+			printed = [...document.querySelectorAll(".fo-print-root .fo-print-page svg")].map(svg => svg.textContent)
+		})
+
+		if (active === null) throw new Error("no settings")
+
+		render(
+			<GridHarness model={model}>
+				{grid => (
+					<SheetPrintDialog
+						active={active}
+						grid={grid}
+						model={model}
+						kind="xlsx"
+						name="book.xlsx"
+						canSave={false}
+						run={() => undefined}
+						onSavePdf={onSavePdf}
+						onClose={() => undefined}
+					/>
+				)}
+			</GridHarness>
+		)
+
+		await screen.findByText("Page 1 of 3")
+
+		const field = screen.getByRole("textbox", { name: preview.previewPdfPrintRangeLabel })
+		const printButton = (): HTMLButtonElement => screen.getByRole("button", { name: preview.previewSheetPrintButton })
+		const pdfButton = (): HTMLButtonElement => screen.getByRole("button", { name: preview.previewSheetPrintSaveAsPdf })
+
+		fireEvent.change(field, { target: { value: "4" } })
+		expect(printButton().disabled).toBe(true)
+		expect(pdfButton().disabled).toBe(true)
+
+		fireEvent.change(field, { target: { value: "3" } })
+		await waitFor(() => {
+			expect(printButton().disabled).toBe(false)
+		})
+		fireEvent.click(pdfButton())
+		expect(onSavePdf.mock.lastCall?.[1]).toEqual([{ first: 3, last: 3 }])
+
+		fireEvent.click(printButton())
+		await waitFor(() => {
+			expect(print).toHaveBeenCalledTimes(1)
+		})
+		expect(printed).toHaveLength(1)
+		expect(printed[0]).toContain("row 120")
+	}, 30_000)
+
 	it("draws the header's date and time in the regional format, not the browser's language", async () => {
 		vi.spyOn(navigator, "languages", "get").mockReturnValue(["en-US"])
 		setRegionalFormat("de-DE")

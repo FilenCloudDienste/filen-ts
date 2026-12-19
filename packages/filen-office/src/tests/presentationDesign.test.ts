@@ -280,6 +280,44 @@ describe("a gallery theme on a pptx deck", () => {
 		h.close()
 	})
 
+	it("writes the edits made on the gallery master and its layouts before the save that adds them", async () => {
+		const bytes = await designDeck(["title", "obj"])
+		const h = await editHarness(bytes)
+		const deck = h.session.deck
+
+		await run(h, { family: "design", kind: "setTheme", theme: { kind: "gallery", id: "slate", variant: 0 }, slides: [...deck.slides] })
+
+		const master = deck.masters[1]
+		const layout = deck.layouts.find(ref => deck.nodes.get(ref)?.parent === master)
+		const moved = async (ref: typeof master, at: number): Promise<number> => {
+			const shape = ref === undefined ? undefined : deck.nodes.get(ref)?.shapes.find(each => each.kind === "sp")
+
+			if (ref === undefined || shape === undefined) throw new Error("no gallery shape")
+
+			const xfrm: Xfrm = { x: at, y: at, cx: 100000, cy: 100000, rot: 0, flipH: false, flipV: false }
+
+			return run(h, { family: "shape", kind: "setXfrm", target: { slide: ref, id: shape.id }, xfrm })
+		}
+
+		await moved(master, 4242)
+
+		const saved = await saveEdits(h, await moved(layout, 5353))
+		const written = [...(await partsOf(saved))].map(([name, data]) => [name, new TextDecoder().decode(data)] as const)
+		const holding = (offset: number): string[] =>
+			written.filter(([, markup]) => markup.includes(`<a:off x="${String(offset)}" y="${String(offset)}"/>`)).map(([name]) => name)
+
+		expect(holding(4242)).toEqual([expect.stringMatching(/^ppt\/slideMasters\/slideMaster\d+\.xml$/u)])
+		expect(holding(5353)).toEqual([expect.stringMatching(/^ppt\/slideLayouts\/slideLayout\d+\.xml$/u)])
+		expect(await danglingReferences(saved)).toEqual([])
+
+		const back = await openPptx(bytesSource(saved))
+
+		if (back.kind !== "opened") throw new Error("reopen")
+
+		expect(back.deck.masters).toHaveLength(2)
+		h.close()
+	})
+
 	// The existing slides are changed (their layout), never added: the save keeps each slide part, its name and bytes.
 	const designChanges: readonly (readonly [string, (h: EditHarness) => DeckOp])[] = [
 		["a variant", h => ({ family: "design", kind: "setVariant", master: h.session.deck.masters[0] as never, variant: 3 })],

@@ -14,6 +14,8 @@ import { DEFLATE_HELD, MEDIA_LIMITS, storedByType } from "../../opc/mediaPolicy"
 import type { ByteChunks } from "../../opc/pieces"
 import type { WriteZipReport } from "../../opc/zipWriter"
 import { DEFAULT_PRESENTATION_BUDGETS } from "../../presentation/budget"
+import { customTheme } from "../../presentation/edit/themeScheme"
+import { DEFAULT_THEME_COLORS, THEME_SCHEME_SLOTS } from "../../presentation/edit/ops"
 import { MIN_MASTER_LAYOUT_ID, MIN_SLIDE_ID } from "../../presentation/ids"
 import { PresentationError, refused, slideRef, type Deck, type Refused, type SlideNode, type SlideRef } from "../../presentation/model"
 import { NodeKind, XmlEditor, decodeUtf8, encodeUtf8, escapeAttribute, escapeText, parseXml, type XmlDocument } from "../../xml/index"
@@ -68,10 +70,8 @@ const CONTENT_TYPES =
 // renderer substitutes them.
 const DEFAULT_THEME =
 	`<a:theme xmlns:a="${URIS["a"] ?? ""}" name="Filen"><a:themeElements><a:clrScheme name="Filen">` +
-	'<a:dk1><a:srgbClr val="000000"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="1F2937"/></a:dk2>' +
-	'<a:lt2><a:srgbClr val="F3F4F6"/></a:lt2><a:accent1><a:srgbClr val="2563EB"/></a:accent1><a:accent2><a:srgbClr val="F97316"/></a:accent2>' +
-	'<a:accent3><a:srgbClr val="6B7280"/></a:accent3><a:accent4><a:srgbClr val="EAB308"/></a:accent4><a:accent5><a:srgbClr val="0EA5E9"/></a:accent5>' +
-	'<a:accent6><a:srgbClr val="16A34A"/></a:accent6><a:hlink><a:srgbClr val="1D4ED8"/></a:hlink><a:folHlink><a:srgbClr val="7C3AED"/></a:folHlink></a:clrScheme>' +
+	THEME_SCHEME_SLOTS.map(slot => `<a:${slot}><a:srgbClr val="${DEFAULT_THEME_COLORS[slot]}"/></a:${slot}>`).join("") +
+	"</a:clrScheme>" +
 	'<a:fontScheme name="Filen"><a:majorFont><a:latin typeface="Calibri Light"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont>' +
 	'<a:minorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont></a:fontScheme>' +
 	'<a:fmtScheme name="Filen"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill>' +
@@ -628,6 +628,8 @@ class Fresh {
 	// Source part key → fresh part name, for nodes (written from the model) and copied parts.
 	private readonly mapped = new Map<string, string>()
 	private readonly pending: { from: string; to: string }[] = []
+	// Source part → the bytes its copy is written with in place of the source's (a theme whose schemes the user set).
+	private readonly copiedAs = new Map<string, Uint8Array>()
 	private readonly nodeParts = new Map<SlideRef, string>()
 	// Fresh part → its image relationships naming a foreign SVG picture (id → the SVG's source name).
 	private readonly svgBlips = new Map<string, Map<string, string>>()
@@ -908,7 +910,11 @@ class Fresh {
 			// Any part but XML streams from its entry; XML is read whole (a Strict part is written as Transitional).
 			if (!XML_TYPE.test(type) && entry !== undefined && archive !== undefined && archive.get(entry.name) === entry)
 				this.streamed(to, type, { length: entry.uncompressedSize, crc32: entry.crc32, chunks: () => archive.stream(entry) })
-			else this.writer.replace(to, XML_TYPE.test(type) ? transitionalPart(await opc.read(from)) : await opc.read(from))
+			else {
+				const bytes = this.copiedAs.get(partKey(from)) ?? (await opc.read(from))
+
+				this.writer.replace(to, XML_TYPE.test(type) ? transitionalPart(bytes) : bytes)
+			}
 
 			for (const relationship of relationships.all) {
 				const target = relationship.external ? relationship.target : relationship.partName
@@ -1020,12 +1026,31 @@ class Fresh {
 
 		const presentationRels = await writer.loadRelationships(main)
 
-		// Themes: each master's and the notes master's, copied (or ours).
+		// Themes: each master's and the notes master's, copied (or ours); one whose schemes the user set, as the session
+		// holds it (copied with the source's relationships, or added: a gallery theme has none).
+		const customised = new Map<string, string>()
 		const themeOf = async (node: SlideNode): Promise<string> => {
 			const theme = node.theme?.part
+			const custom = theme === undefined ? undefined : customTheme(this.deck, theme)
 
 			if (theme !== undefined && this.source?.package.has(zipName(theme)) === true) {
+				if (custom !== undefined) this.copiedAs.set(partKey(zipName(theme)), custom.bytes)
+
 				const name = this.target(zipName(theme))
+
+				return name
+			}
+
+			if (custom !== undefined) {
+				const key = partKey(custom.part)
+				const held = customised.get(key)
+
+				if (held !== undefined) return held
+
+				const name = writer.allocate("theme", PART_CONTENT_TYPES.theme)
+
+				writer.add(name, PART_CONTENT_TYPES.theme, custom.bytes)
+				customised.set(key, name)
 
 				return name
 			}

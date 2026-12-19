@@ -67,6 +67,20 @@ export function pdfRaw(syntax: string | Uint8Array): PdfRaw {
 	return new PdfRaw(typeof syntax === "string" ? new ByteWriter(syntax.length).ascii(syntax).take() : syntax)
 }
 
+// §7.9.4: D:YYYYMMDDHHmmSSZ (UTC), for a date pdfDateWritable accepts.
+export function pdfDate(date: Date): string {
+	const pad = (value: number, size = 2): string => String(value).padStart(size, "0")
+
+	return `D:${pad(date.getUTCFullYear(), 4)}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`
+}
+
+// Whether pdfDate can write `date`: a valid date whose year fits YYYY (0-9999).
+export function pdfDateWritable(date: Date): boolean {
+	const year = date.getUTCFullYear()
+
+	return year >= 0 && year <= 9999
+}
+
 // §7.9.2.2: a text string's bytes.
 export function textStringBytes(text: string): Uint8Array {
 	if (isPrintableAscii(text)) return new ByteWriter(text.length).ascii(text).take()

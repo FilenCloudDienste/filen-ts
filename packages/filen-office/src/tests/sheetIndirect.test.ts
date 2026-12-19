@@ -1691,8 +1691,9 @@ describe("INDIRECT in a workbook", () => {
 		expect(engineCellFormula(storedFormula('CONCAT("A1 : B2",S!A1:T!B2)'))).toBe("=CONCAT(\"A1 : B2\",'S'!A1:'T'!B2)")
 	})
 
-	it("keeps the file's result for a block of cells past what one range may cover, and still reads whole columns", async () => {
-		// The engine reads a block address by address, a small sheet's empty ones too: these would take gigabytes.
+	it("keeps the file's result for a dynamic block past what one range may cover, and still reads whole columns", async () => {
+		// The engine reads a block address by address: an OFFSET or INDIRECT block this large would take gigabytes. A block
+		// written out is read only as far as its sheet's cells reach.
 		const formula = (cell: string, text: string, cached: number): string => `<c r="${cell}"><f>${text}</f><v>${cached}</v></c>`
 		const bytes = buildXlsx({
 			sheets: [
@@ -1732,7 +1733,8 @@ describe("INDIRECT in a workbook", () => {
 		ok(await session.command({ type: "cells.set", sheet, cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(0), inputs: ["5"] } }))
 		expect(await texts(session, sheet, ["C3", "D3", "E3", "F3", "G3", "H3", "I3", "M3", "Z3", "N4", "O4", "P4"])).toEqual([
 			"7",
-			"8",
+			// L1:Z1048576 written out: M3, Z3, N4, O4 and P4 summed.
+			"73",
 			"7",
 			"5",
 			"9",
@@ -1892,7 +1894,8 @@ describe("INDIRECT in a workbook", () => {
 
 		expect(spent).toBeLessThan(budget(400))
 
-		expect([counta, sum, wide, trailing]).toEqual(["#ERROR!", "#ERROR!", "#ERROR!", "#ERROR!"])
+		// Blocks written out, read as far as the sheet's cells reach: M3 counted; L1, L3 and M3 summed.
+		expect([counta, sum, wide, trailing]).toEqual(["1", "80", "80", "80"])
 		expect(small).toBe("7")
 		expect(process.memoryUsage().heapUsed - heap).toBeLessThan(400 * 1024 * 1024)
 		session.close()
@@ -1919,7 +1922,7 @@ describe("INDIRECT in a workbook", () => {
 		await session.intent()
 		ok(await session.command({ type: "cells.set", sheet, cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(0), inputs: ["2"] } }))
 
-		// Inside A1:Z2, a hundred thousand rows would make it 2.6 million cells, which the engine reads one by one.
+		// Inside A1:Z2, a hundred thousand rows would make it 2.6 million cells, an empty one joined at each address.
 		const refused = await session.command({ type: "axis.insert", sheet, axis: "rows", at: 1, count: 100_000 })
 
 		expect(refused.ok ? null : refused.refusal.reason).toBe("tooLarge")

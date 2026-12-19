@@ -451,13 +451,17 @@ function dataSdtPr(w: StoryWriting, data: ElementData, state: ControlState): str
 // The start of source content control `own` (`mark`) around inline content, up to its w:sdtContent start
 // tag. `again`: a content control split in two, whose second part has no w:id of its own.
 export function openSdtWrapper(w: StoryWriting, out: Out, mark: Mark, own: number, again: boolean): void {
+	openSourceSdt(w, out, own, controlState(mark), again)
+}
+
+// The start of source content control `own` around inline content, rows or cells, with `state` applied.
+export function openSourceSdt(w: StoryWriting, out: Out, own: number, state: ControlState | null, again: boolean): void {
 	const part = w.part
 	const document = part.document
 	const element = part.node(own)
 	const row = part.aux[own] ?? -1
 	const content = part.sdts.content[row] ?? -1
 	const sdtPr = part.sdts.sdtPr[row] ?? -1
-	const state = controlState(mark)
 
 	if (content < 0) throw new DocxWriteError("missingSource", "A content control without content")
 
@@ -481,7 +485,7 @@ export function openSdtWrapper(w: StoryWriting, out: Out, mark: Mark, own: numbe
 	openTag(out, document, content)
 }
 
-// The end of source content control `own` around inline content, from its w:sdtContent end tag.
+// The end of source content control `own` around inline content, rows or cells, from its w:sdtContent end tag.
 export function closeSdtWrapper(w: StoryWriting, out: Out, own: number): void {
 	const part = w.part
 	const document = part.document

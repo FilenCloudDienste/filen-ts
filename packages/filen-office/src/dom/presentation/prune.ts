@@ -445,13 +445,15 @@ function stillNamed(session: EngineSession, history: DeckHistory | undefined): S
 		const images =
 			op.family === "shape" && op.kind === "paste"
 				? (op.images ?? [])
-				: op.family === "slide" && op.kind === "restore"
-					? op.slides.flatMap(slide => {
-							for (const part of slide.parts) back.push(part.name)
+				: op.family === "shape" && op.kind === "duplicate"
+					? (op.carried?.images ?? [])
+					: op.family === "slide" && op.kind === "restore"
+						? op.slides.flatMap(slide => {
+								for (const part of slide.parts) back.push(part.name)
 
-							return slide.images ?? []
-						})
-					: []
+								return slide.images ?? []
+							})
+						: []
 
 		for (const { id, image } of images) if (!carried.has(id)) carried.set(id, image)
 	}
@@ -650,8 +652,9 @@ function heldShapeIds(deck: Deck, history: DeckHistory): Map<string, Set<string>
 		if (op.family !== "shape") return
 
 		// A paste's markup names the relationships it carried to its slide.
-		if (op.kind === "paste") {
-			for (const shape of op.shapes) if (shape.raw !== undefined) note(op.slide, shape.raw)
+		if (op.kind === "paste" || op.kind === "duplicate") {
+			for (const shape of (op.kind === "paste" ? op.shapes : op.carried?.shapes) ?? [])
+				if (shape.raw !== undefined) note(op.slide, shape.raw)
 
 			return
 		}

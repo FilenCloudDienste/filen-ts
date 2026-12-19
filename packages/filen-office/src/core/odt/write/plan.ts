@@ -6,6 +6,7 @@ import { sliceClock } from "../../slicing"
 import { turn, type RtfJob } from "../../rtf/turns"
 import { Namespaces, NodeKind, decodeUtf8, encodeUtf8, parseXml, parseXmlSliced, type XmlDocument } from "../../xml/index"
 import { StyleMapper } from "../styles"
+import type { PictureSize } from "../frames"
 import { configBoolean } from "../translate"
 import type { OdtOrigin, OdtTranslation } from "../types"
 import { OdtWriteRefusal } from "./emit"
@@ -100,6 +101,20 @@ const ATTRIBUTES: Readonly<Record<string, ReadonlySet<string> | undefined>> = {
 	"text:change-end": new Set(["text:change-id"])
 }
 const CHANGE_MARKS: ReadonlySet<string> = new Set(["text:change", "text:change-start", "text:change-end"])
+// Indexes the translator may read as a TOC field (a lossy "index" locks the others): their entries are rewritable
+// paragraphs, their definition (the *-source element) is kept as it is.
+const INDEXES: ReadonlySet<string> = new Set([
+	"text:table-of-content",
+	"text:illustration-index",
+	"text:table-index",
+	"text:index-body",
+	"text:index-title"
+])
+const INDEX_SOURCES: ReadonlySet<string> = new Set([
+	"text:table-of-content-source",
+	"text:illustration-index-source",
+	"text:table-index-source"
+])
 
 // A source element of content.xml parsed on its own (inside the root's start tag, so its prefixes resolve).
 export interface UnitTree {
@@ -122,8 +137,10 @@ export interface UnitTree {
 
 // A tracked change's record in the source (OdtPlan.changeRecords).
 export interface ChangeRecord {
-	readonly kind: "insertion" | "deletion" | "other"
+	readonly kind: "insertion" | "deletion" | "format" | "other"
 	readonly simple: boolean
+	// A deletion's paragraphs (text:p and text:h): past one, it took the paragraph marks between them.
+	readonly paragraphs: number
 	// The text:changed-region's span in content.xml.
 	readonly start: number
 	readonly end: number
@@ -235,6 +252,10 @@ export class OdtPlan {
 	private styleState: PlanStyles | undefined
 	// Per stream and prefix, the numbers N of every double-quoted "<prefix>N" in the stream: the write rounds share it.
 	private readonly quoted = new Map<Uint8Array, Map<string, Set<string>>>()
+
+	// Own sizes of the source's JPEGs whose frame header lies past the bytes the translation sniffed, by entry (read
+	// for the pictures an edit crops: sizeCroppedPictures).
+	readonly pictureSizes = new Map<string, PictureSize>()
 
 	// Where content.xml's prologue (font faces, automatic styles) ends: office:body.
 	get prologueEnd(): number {
@@ -485,6 +506,9 @@ export class OdtPlan {
 			switch (name) {
 				case "text:p":
 				case "text:h":
+					// One block for each paragraph a deletion across paragraph marks in it ends (Translator.inlineChange).
+					for (let k = this.paragraphBreaks(document, namespaces, at); k >= 0; k--) emitters.push(at)
+					break
 				case "table:table":
 					emitters.push(at)
 					break
@@ -493,9 +517,21 @@ export class OdtPlan {
 				case "text:list-header":
 				case "text:section":
 				case "text:numbered-paragraph":
+				case "text:index-body":
+				case "text:index-title":
 					if (name === "text:section" || name === "text:numbered-paragraph") structural = true
 
 					for (let child = document.firstChildElement(at); child >= 0; child = document.nextSiblingElement(child)) flow(child)
+
+					break
+				case "text:table-of-content":
+				case "text:illustration-index":
+				case "text:table-index":
+					// Its entries (and title) are its blocks; its definition stays as the source has it.
+					structural = true
+
+					for (let child = document.firstChildElement(at); child >= 0; child = document.nextSiblingElement(child))
+						if (elementName(document, namespaces, child) === "text:index-body") flow(child)
 
 					break
 				default:
@@ -527,8 +563,8 @@ export class OdtPlan {
 
 				const name = elementName(document, namespaces, child)
 
-				if (name.startsWith("draw:") || name.startsWith("dr3d:") || ATOMS.has(name)) continue
-				if (!REWRITABLE.has(name) && name !== "text:section") return name
+				if (name.startsWith("draw:") || name.startsWith("dr3d:") || ATOMS.has(name) || INDEX_SOURCES.has(name)) continue
+				if (!REWRITABLE.has(name) && name !== "text:section" && !INDEXES.has(name)) return name
 				if (CHANGE_MARKS.has(name) && !inParagraph) return name
 
 				const paragraph = name === "text:p" || name === "text:h"
@@ -666,7 +702,7 @@ export class OdtPlan {
 			const shape = marks.join(" ")
 			const fits =
 				record?.simple === true &&
-				(record.kind === "insertion" ? shape === "text:change-start text:change-end" && filled.has(id) : shape === "text:change") &&
+				(record.kind === "deletion" ? shape === "text:change" : shape === "text:change-start text:change-end" && filled.has(id)) &&
 				this.changeMarks().get(id)?.length === marks.length
 
 			if (!fits) return marks[0]
@@ -675,11 +711,37 @@ export class OdtPlan {
 		return undefined
 	}
 
+	// The paragraph marks a paragraph's deletions took (Part 3 §5.5.8: a deletion holding n paragraphs took n - 1),
+	// where its own content holds their change marks (not a note's, a comment's or a frame's).
+	private paragraphBreaks(document: XmlDocument, namespaces: Namespaces, paragraph: number): number {
+		if (this.changeRecords().size === 0) return 0
+
+		let breaks = 0
+		const walk = (node: number): void => {
+			for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
+				const name = elementName(document, namespaces, child)
+
+				if (name.startsWith("draw:") || name.startsWith("dr3d:") || ATOMS.has(name)) continue
+
+				if (name === "text:change") {
+					const record = this.changeRecords().get(attributeOf(document, namespaces, child, "text:change-id") ?? "")
+
+					if (record?.kind === "deletion" && record.paragraphs > 1) breaks += record.paragraphs - 1
+				} else walk(child)
+			}
+		}
+
+		walk(paragraph)
+
+		return breaks
+	}
+
 	private records: Map<string, ChangeRecord> | undefined
 
 	// The source's tracked-change records by id (text:changed-region in text:tracked-changes, Part 3 §5.5.2), each
-	// with its span in content.xml. Simple: one insertion or deletion whose change info is an author and a date and,
-	// for a deletion, one paragraph with content holding no change marks (all a rewrite records anew).
+	// with its span in content.xml. Simple: one insertion, deletion or format change whose change info is an author and
+	// a date and, for a deletion, paragraphs holding no change marks, one alone holding content (all a rewrite records
+	// anew).
 	changeRecords(): Map<string, ChangeRecord> {
 		if (this.records !== undefined) return this.records
 
@@ -720,13 +782,14 @@ export class OdtPlan {
 			for (let child = document.firstChildElement(region); child >= 0; child = document.nextSiblingElement(child)) changes.push(child)
 
 			const change = changes.length === 1 ? (changes[0] ?? -1) : -1
+			const changeName = change < 0 ? "" : named(change)
 			const kind =
-				change < 0
-					? "other"
-					: named(change) === "text:insertion"
-						? "insertion"
-						: named(change) === "text:deletion"
-							? "deletion"
+				changeName === "text:insertion"
+					? "insertion"
+					: changeName === "text:deletion"
+						? "deletion"
+						: changeName === "text:format-change"
+							? "format"
 							: "other"
 			let simple =
 				kind !== "other" &&
@@ -737,16 +800,16 @@ export class OdtPlan {
 				})
 			let info = 0
 			let paragraphs = 0
+			// Text to record in a lone paragraph: a deletion of nothing the translation reads would be left out unseen.
+			let shown = false
 
-			for (
-				let child = change < 0 ? -1 : document.firstChildElement(change);
-				simple && child >= 0;
-				child = document.nextSiblingElement(child)
-			) {
+			for (let child = change < 0 ? -1 : document.firstChildElement(change); child >= 0; child = document.nextSiblingElement(child)) {
 				const name = named(child)
 
 				if (name === "office:change-info") {
 					info++
+
+					if (!simple) continue
 
 					const parts: string[] = []
 
@@ -757,18 +820,19 @@ export class OdtPlan {
 				} else if ((name === "text:p" || name === "text:h") && kind === "deletion") {
 					paragraphs++
 
+					if (!simple) continue
+
 					const raw = decodeUtf8(document.raw(child))
 
-					// Text to record: a deletion of nothing the translation reads would be left out unseen.
-					simple =
-						(document.textContent(child).trim() !== "" || /:(?:s|tab|line-break)[\s/>]/u.test(raw)) &&
-						!/change-id\s*=/u.test(raw)
+					if (/change-id\s*=/u.test(raw)) simple = false
+					else if (document.textContent(child).trim() !== "" || /:(?:s|tab|line-break)[\s/>]/u.test(raw)) shown = true
 				} else simple = false
 			}
 
 			records.set(id, {
 				kind,
-				simple: simple && info === 1 && paragraphs === (kind === "deletion" ? 1 : 0),
+				paragraphs,
+				simple: simple && info === 1 && (kind === "deletion" ? paragraphs > 1 || (paragraphs === 1 && shown) : paragraphs === 0),
 				start: document.start(region) + shift,
 				end: document.end(region) + shift
 			})

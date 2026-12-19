@@ -645,11 +645,75 @@ describe("flattening, links and attachments", () => {
 		page.createLink([10, 60, 50, 90], "#page=2")
 		page.createLink([10, 100, 50, 130], "mailto:ann@example.com")
 
-		expect(listLinks(open(save(document)), 0)).toEqual([
-			{ page: 0, rect: [10, 10, 50, 50], target: { kind: "uri", uri: "https://example.com/a" } },
-			{ page: 0, rect: [10, 60, 50, 90], target: { kind: "page", page: 1 } },
-			{ page: 0, rect: [10, 100, 50, 130], target: { kind: "uri", uri: "mailto:ann@example.com" } }
+		expect(listLinks(open(save(document)), 0)).toMatchObject([
+			{ page: 0, rect: [10, 10, 50, 50], target: { kind: "uri", uri: "https://example.com/a" }, locked: false },
+			{ page: 0, rect: [10, 60, 50, 90], target: { kind: "page", page: 1 }, locked: false },
+			{ page: 0, rect: [10, 100, 50, 130], target: { kind: "uri", uri: "mailto:ann@example.com" }, locked: false }
 		])
+	})
+
+	it("keeps link targets after links it cannot list (a direct dict, a malformed rect)", () => {
+		const document = open()
+
+		run(document, "Links", () => {
+			const uri = (address: string) => ({ S: "URI", URI: document.newString(address) })
+			const annots = document.newArray()
+			const direct = document.newDictionary()
+
+			direct.put("Type", document.newName("Annot"))
+			direct.put("Subtype", document.newName("Link"))
+			direct.put("Rect", [10, 200, 50, 230])
+			direct.put("A", uri("https://example.com/direct"))
+			annots.push(direct)
+			annots.push(document.addObject({ Type: "Annot", Subtype: "Link", Rect: [10, 10, 50, 40], A: uri("https://example.com/a") }))
+			annots.push(document.addObject({ Type: "Annot", Subtype: "Link", Rect: [10, "x", 50, 80], A: uri("https://example.com/bad") }))
+			annots.push(document.addObject({ Type: "Annot", Subtype: "Link", Rect: [10, 100, 50, 130], A: uri("https://example.com/b") }))
+			document.loadPage(0).getObject().put("Annots", annots)
+		})
+
+		const reopened = open(save(document))
+
+		expect(reopened.loadPage(0).getLinks()).toHaveLength(4)
+		expect(listLinks(reopened, 0).map(link => link.target)).toEqual([
+			{ kind: "uri", uri: "https://example.com/a" },
+			{ kind: "uri", uri: "https://example.com/b" }
+		])
+	})
+
+	it("pairs links by rect past many links MuPDF drops, with shared rects and rects on cell edges", () => {
+		const document = open()
+		const count = 1500
+
+		run(document, "Links", () => {
+			const annots = document.newArray()
+
+			for (let index = 0; index < count; index++) {
+				const y = (index % 300) * 2.02 + 0.01
+				// No action: MuPDF does not list it.
+				annots.push(document.addObject({ Type: "Annot", Subtype: "Link", Rect: [5, y, 9, y + 1] }))
+				annots.push(
+					document.addObject({
+						Type: "Annot",
+						Subtype: "Link",
+						Rect: [10.02, y, 50.04, y + 1.99],
+						A: { S: "URI", URI: document.newString(`https://example.com/${index}`) }
+					})
+				)
+			}
+
+			document.loadPage(0).getObject().put("Annots", annots)
+		})
+
+		const reopened = open(save(document))
+
+		expect(reopened.loadPage(0).getLinks()).toHaveLength(count)
+
+		const listed = listLinks(reopened, 0)
+		const targets = listed.filter((_, index) => index % 2 === 1).map(link => link.target)
+
+		expect(listed).toHaveLength(count * 2)
+		expect(listed.filter((_, index) => index % 2 === 0).every(link => link.target.kind === "none")).toBe(true)
+		expect(targets).toEqual(Array.from({ length: count }, (_, index) => ({ kind: "uri", uri: `https://example.com/${index}` })))
 	})
 
 	// Link annotations as a hostile file writes them (MuPDF's createLink refuses most of these URIs).

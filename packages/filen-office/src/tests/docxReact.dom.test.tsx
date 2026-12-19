@@ -273,6 +273,7 @@ function pagesEvent(
 		pages,
 		styles: tables ? [STYLE] : [],
 		decorations: [],
+		pageColor: "",
 		links: tables ? TABLES.links : [],
 		final,
 		pageCount
@@ -391,6 +392,40 @@ describe("useDocxDocument and DocxPages", () => {
 		expect(container.querySelector<HTMLElement>(".fo-docx-pages-content")?.style.width).toBe(`${816 + 2 * 16 + 300}px`)
 		expect(last?.[0]?.left).toBe(16)
 		expect(container.querySelector(".fo-docx-pages-content .probe-overlay")).not.toBeNull()
+	})
+
+	it("draws every page on the document's page colour, and on the paper again once it has none", async () => {
+		const manual = manualHost()
+		const source: DocxSource = { host: manual.host, bytes: bytesSource(new Uint8Array(1)) }
+
+		function Coloured() {
+			const document = useDocxDocument(source)
+
+			return (
+				<DocxPages
+					document={document}
+					zoom={1}
+					overscan={0}
+					pageLabel={index => `Page ${index + 1}`}
+				/>
+			)
+		}
+
+		act(() => root.render(<Coloured />))
+		manual.emit({
+			type: "opened",
+			info: { variant: "docx", gate: [], estimatedPages: 1, pageWidth: 816, pageHeight: 1056, mainPartBytes: 1000 }
+		})
+		manual.emit({ ...pagesEvent([page(0, ["Text"])], true, false), pageColor: "FFF2CC" } as DocxEvent)
+		await flush()
+
+		const content = (): HTMLElement | null => container.querySelector<HTMLElement>(".fo-docx-pages-content")
+
+		expect(content()?.style.getPropertyValue("--fo-page-bg")).toBe("#FFF2CC")
+
+		manual.emit(pagesEvent([], true, false))
+		await flush()
+		expect(content()?.style.getPropertyValue("--fo-page-bg")).toBe("")
 	})
 
 	it("names painted form check boxes with the labels the host supplies", async () => {

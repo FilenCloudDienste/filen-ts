@@ -25,6 +25,7 @@ import { decoratePane, decoratorInset, paintScene, type SheetCellDecorator } fro
 import type { SheetGridModel } from "../model"
 import { NO_OUTLINE } from "../outline"
 import { CF_BAR_DECORATOR, CF_ICON_DECORATOR } from "../overlays/cf"
+import { SPARKLINE_DECORATOR } from "../overlays/sparklines"
 import { BorderPainter } from "../paint/borders"
 import { rgb, type GridCanvas } from "../paint/canvas"
 import { paintCells } from "../paint/cells"
@@ -54,7 +55,7 @@ export const PRINT_THEME: SheetGridTheme = {
 	headerLine: "#a6a6a6"
 }
 
-const PRINTED_DECORATORS: readonly SheetCellDecorator[] = [CF_BAR_DECORATOR, CF_ICON_DECORATOR]
+const PRINTED_DECORATORS: readonly SheetCellDecorator[] = [SPARKLINE_DECORATOR, CF_BAR_DECORATOR, CF_ICON_DECORATOR]
 // The headings' band at 100 %: column letters a default row high, row numbers as wide as pagination made them.
 const HEADING_FONT_PX = 11
 

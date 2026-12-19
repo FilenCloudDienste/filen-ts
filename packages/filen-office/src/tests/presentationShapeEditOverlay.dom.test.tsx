@@ -509,3 +509,82 @@ describe("the canvas layer's Mac Control copy", () => {
 		expect(ops).toMatchObject([{ kind: "duplicate", shapes: [2], dx: 50 * EMU, dy: 0 }])
 	})
 })
+
+describe("the canvas layer's crop handles", () => {
+	it("a cropping picture's handle crops it: its image clipped in place while dragged, one crop and box step at the drop", async () => {
+		mount([{ xfrm: box(100, 100, 200, 100), role: "picture" }])
+		click(150, 150)
+		act(() => {
+			selection.crop(2, undefined)
+		})
+		expect(host.querySelector("[data-fo-crop-marks]")?.getAttribute("d")).not.toBe("")
+		pointer("pointerdown", 100, 150)
+		pointer("pointermove", 150, 150)
+		await vi.waitFor(() => {
+			expect(host.querySelector<HTMLElement>("[data-fo-layer='0']")?.style.clipPath).toContain("polygon(50.00px 0.00px")
+		})
+		// The image is not stretched to the new box.
+		expect(host.querySelector<HTMLElement>("[data-fo-layer='0']")?.style.transform).toBe("")
+		pointer("pointerup", 150, 150)
+		await settle()
+		expect(ops).toMatchObject([
+			{
+				family: "batch",
+				ops: [
+					{ family: "picture", kind: "crop", target: { id: 2 }, crop: { l: 25_000, r: 0, t: 0, b: 0 } },
+					{ family: "shape", kind: "setXfrm", xfrm: { x: 150 * EMU, cx: 150 * EMU } }
+				]
+			}
+		])
+		expect(selection.getSnapshot().cropping).toEqual({ id: 2, crop: { l: 25_000, r: 0, t: 0, b: 0 } })
+	})
+
+	it("a crop handle's drag waits while a later render's crop is read again, then goes from the crop read", async () => {
+		const shapes = [{ xfrm: box(100, 100, 200, 100), role: "picture" as const }]
+		let answer: (crop: { l: number; t: number; r: number; b: number } | undefined) => void = () => undefined
+		const read = vi.fn(() => new Promise<{ l: number; t: number; r: number; b: number } | undefined>(resolve => (answer = resolve)))
+
+		mount(shapes)
+		click(150, 150)
+		act(() => {
+			selection.crop(2, { l: 25_000, t: 0, r: 0, b: 0 }, read)
+		})
+		// An undo renders the slide again: the crop is read before a drag may go from it.
+		act(() => {
+			selection.reconcile(renderOf(shapes))
+		})
+		expect(selection.getSnapshot().cropping?.reading).toBe(true)
+		pointer("pointerdown", 100, 150)
+		pointer("pointermove", 150, 150)
+		pointer("pointerup", 150, 150)
+		await settle()
+		expect(ops).toEqual([])
+
+		await act(async () => {
+			answer(undefined)
+			await Promise.resolve()
+		})
+		expect(selection.getSnapshot().cropping).toEqual({ id: 2, crop: undefined })
+		pointer("pointerdown", 100, 150)
+		pointer("pointermove", 150, 150)
+		pointer("pointerup", 150, 150)
+		await settle()
+		expect(ops).toMatchObject([
+			{ family: "batch", ops: [{ kind: "crop", crop: { l: 25_000, r: 0, t: 0, b: 0 } }, { kind: "setXfrm" }] }
+		])
+	})
+
+	it("Escape ends cropping and keeps the picture selected", () => {
+		mount([{ xfrm: box(100, 100, 200, 100), role: "picture" }])
+		click(150, 150)
+		act(() => {
+			selection.crop(2, undefined)
+		})
+		act(() => {
+			layer().dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Escape" }))
+		})
+		expect(selection.getSnapshot()).toMatchObject({ ids: [2] })
+		expect(selection.getSnapshot().cropping).toBeUndefined()
+		expect(host.querySelector("[data-fo-crop-marks]")?.getAttribute("d")).toBe("")
+	})
+})

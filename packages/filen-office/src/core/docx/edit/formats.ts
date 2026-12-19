@@ -17,7 +17,7 @@ import type { ParagraphFormat } from "../styles/index"
 import { HIGHLIGHT_COLORS } from "../theme/color"
 import type { DocxHighlightColor, DocxShadingFill } from "./commands/formatting"
 import type { DocxEditContext } from "./context"
-import { formattingMarks, runPropsOf } from "./formatting"
+import { baseOnlyProps, formattingMarks, runPropsOf, type RunBase } from "./formatting"
 import { choiceKind, type DocxListLevelDefinition, type ListKind, type ListLevelChoice, type ListStart } from "./listLibrary"
 import { MarkChanges, MarkSetChanges, sameSet } from "./marks"
 import { holdsFormatting } from "../fields/format"
@@ -29,7 +29,8 @@ import {
 	inlineLevel,
 	type ColorAttrs,
 	type IndentAttrs,
-	type ParagraphFlag
+	type ParagraphFlag,
+	paragraphCopyOf
 } from "./schema"
 
 const NO_MARKS: readonly Mark[] = []
@@ -132,6 +133,10 @@ export interface RunValues {
 	readonly spacing: number
 	// Complex script content (w:rtl or w:cs): size and font are the w:szCs and w:cs ones.
 	readonly complex: boolean
+	// The language of the content's script (w:lang's w:bidi for complex script, else w:val); "" for none.
+	readonly language: string
+	// w:noProof: spelling skips it.
+	readonly noProof: boolean
 }
 
 interface Formatting {
@@ -145,6 +150,9 @@ interface Formatting {
 	readonly styleValues: Map<ParagraphFormat, RunValues>
 	// FormatResolver.toggles per paragraph format.
 	readonly toggles: Map<ParagraphFormat, number>
+	// The direct props with each source run base (FormatResolver.directProps), without and with the plain mark.
+	readonly bases: WeakMap<RunBase, RunProps>
+	readonly plainBases: WeakMap<RunBase, RunProps>
 }
 
 interface TrieNode {
@@ -429,6 +437,7 @@ function saysSource(node: Node, source: ParagraphProps): boolean {
 		attrs["tabs"] === (source.tabs ?? null) &&
 		attrs["outlineLevel"] === (source.outlineLevel ?? null) &&
 		attrs["shading"] === (source.shading ?? null) &&
+		paragraphCopyOf(node) === undefined &&
 		PARAGRAPH_FLAGS.every(flag => attrs[flag] === (source[flag] ?? null))
 	)
 }
@@ -600,8 +609,9 @@ export class FormatResolver {
 		const outlineLevel = node.attrs["outlineLevel"] as number | null
 		const shading = node.attrs["shading"] as ShadingProps | null
 		const flags = PARAGRAPH_FLAGS.map(flag => node.attrs[flag] as boolean | null)
+		const frame = paragraphCopyOf(node)?.frame
 
-		const key = JSON.stringify([styleId, numId, ilvl, align, indent, spacing, borders, tabs, outlineLevel, shading, flags])
+		const key = JSON.stringify([styleId, numId, ilvl, align, indent, spacing, borders, tabs, outlineLevel, shading, flags, frame])
 		let bySource = this.overrides.get(source)
 
 		if (bySource === undefined) {
@@ -627,6 +637,7 @@ export class FormatResolver {
 				pageBreakBefore: _pageBreakBefore,
 				widowControl: _widowControl,
 				contextualSpacing: _contextualSpacing,
+				bidi: _bidi,
 				...rest
 			} = source
 			const own: Partial<Record<ParagraphFlag, boolean>> = {}
@@ -652,7 +663,8 @@ export class FormatResolver {
 				...(indent !== null ? { indent } : {}),
 				...(spacing !== null ? { spacing } : {}),
 				...(borders !== null ? { borders } : {}),
-				...(tabs !== null ? { tabs } : {})
+				...(tabs !== null ? { tabs } : {}),
+				...(frame === undefined ? {} : { frame })
 			}
 			bySource.set(key, direct)
 		}
@@ -840,7 +852,9 @@ export class FormatResolver {
 					color: color === undefined ? undefined : colorKey(color.attrs as ColorAttrs),
 					values: new Map(),
 					styleValues: new Map(),
-					toggles: new Map()
+					toggles: new Map(),
+					bases: new WeakMap(),
+					plainBases: new WeakMap()
 				}
 				this.formattings.set(key, formatting)
 			}
@@ -856,9 +870,32 @@ export class FormatResolver {
 		return this.formatting(marksOf).props
 	}
 
-	// The effective formatting of content with `marksOf` in `paragraph`.
+	// The effective formatting of content with `marksOf` in `paragraph`: its property marks over what of its source
+	// w:rPr no mark carries (baseOnlyProps).
 	resolvedRun(paragraph: ParagraphFormat, marksOf: readonly Mark[]): ResolvedRunProps {
-		return this.context.resolver.run(paragraph, this.runProps(marksOf))
+		return this.context.resolver.run(paragraph, this.directProps(marksOf))
+	}
+
+	private directProps(marksOf: readonly Mark[]): RunProps {
+		const formatting = this.formatting(marksOf)
+		const run = marks.run.isInSet(marksOf)
+		const base = run === undefined ? undefined : this.context.bases.get(run.attrs["base"] as number)
+
+		if (base === undefined) return formatting.props
+
+		const plain = marks.plain.isInSet(marksOf) !== undefined
+		const known = plain ? formatting.plainBases : formatting.bases
+		const cached = known.get(base)
+
+		if (cached !== undefined) return cached
+
+		const own = baseOnlyProps(base, plain)
+		// One object per base and marks: the resolver keeps a run's look per direct props object.
+		const props = own === undefined ? formatting.props : { ...own, ...formatting.props }
+
+		known.set(base, props)
+
+		return props
 	}
 
 	// The formatting values of content with `marksOf` in `paragraph`.
@@ -917,7 +954,9 @@ export class FormatResolver {
 				caps: resolved.caps,
 				smallCaps: resolved.smallCaps,
 				spacing: resolved.spacing,
-				complex
+				complex,
+				language: (complex ? resolved.lang.bidi : resolved.lang.latin) ?? "",
+				noProof: resolved.noProof
 			}
 			byKey.set(key, values)
 		}

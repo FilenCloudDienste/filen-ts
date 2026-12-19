@@ -1,6 +1,7 @@
 import { useTranslation } from "react-i18next"
-import { PaintBucketIcon, PaletteIcon, PenLineIcon, SparklesIcon } from "lucide-react"
-import type { DeckOp, FillProps } from "@filen/office/core/presentation"
+import { PaintBucketIcon, PaletteIcon, PenLineIcon, ShapesIcon, SparklesIcon } from "lucide-react"
+import { SHAPE_GALLERY, type DeckOp, type FillProps, type ShapeGalleryGroup } from "@filen/office/core/presentation"
+import { selectedShapes, useShapeSelection, type SlideShape } from "@filen/office/react/presentation"
 import { Button } from "@/components/ui/button"
 import {
 	DropdownMenu,
@@ -14,6 +15,8 @@ import {
 	DropdownMenuSubTrigger
 } from "@/components/ui/dropdown-menu"
 import { DocxColorGrid } from "@/features/office/components/officeColorGrid"
+import { ShapeThumbnail } from "@/features/office/components/shapeGallery"
+import { SHAPE_GROUP_KEYS, SHAPE_PRESET_LABELS } from "@/features/office/lib/shapeGallery"
 import { RibbonMenuTrigger } from "@/features/office/components/ribbon/ribbonControls"
 import { OUTLINE_WEIGHTS, keepFocus } from "@/features/office/lib/officeControls"
 import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
@@ -27,6 +30,7 @@ import {
 	type FormatSection
 } from "@/features/presentation/components/ribbon/formatShapeDialog"
 import { useRibbonDialog } from "@/features/presentation/components/ribbon/ribbonDialogs"
+import { editsPoints, shapePoints } from "@/features/presentation/components/ribbon/shapePoints"
 import {
 	ARROWHEADS,
 	ARROW_PRESETS,
@@ -35,9 +39,11 @@ import {
 	GLOW_SIZES,
 	INNER_SHADOWS,
 	OUTER_SHADOWS,
+	BEVELS,
 	REFLECTIONS,
 	SOFT_EDGES,
 	STYLE_VARIANTS,
+	bevelOp,
 	effectsOp,
 	glowEffect,
 	lineEnd,
@@ -142,9 +148,20 @@ function FillControl({ editor, more }: { editor: PresentationRibbonEditor; more:
 	)
 }
 
-function OutlineControl({ editor, more }: { editor: PresentationRibbonEditor; more: (section: FormatSection) => void }) {
+// The outline of the selected shapes `targets` takes (Picture Border on the Picture tab: `label`, no More Lines).
+export function OutlineControl({
+	editor,
+	more,
+	targets,
+	label = "previewPptxShapeOutline"
+}: {
+	editor: PresentationRibbonEditor
+	more?: (section: FormatSection) => void
+	targets?: (shape: SlideShape) => boolean
+	label?: PreviewKey
+}) {
 	const { t } = useTranslation("preview")
-	const { slide, ids } = useFormatTargets(editor)
+	const { slide, ids } = useFormatTargets(editor, targets)
 	const { rows } = useThemeColors(editor)
 	const send = (op: DeckOp | undefined): void => {
 		if (op !== undefined) void editor.command(op)
@@ -167,7 +184,7 @@ function OutlineControl({ editor, more }: { editor: PresentationRibbonEditor; mo
 
 	return (
 		<DocxColorButton
-			label={t("previewPptxShapeOutline")}
+			label={t(label)}
 			icon={<PenLineIcon />}
 			rgb={undefined}
 			disabled={slide === undefined || ids.length === 0}
@@ -249,14 +266,16 @@ function OutlineControl({ editor, more }: { editor: PresentationRibbonEditor; mo
 							)
 						)}
 					</div>
-					{option(
-						"more",
-						t("previewPptxShapeMoreLine"),
-						() => {
-							more("line")
-						},
-						close
-					)}
+					{more === undefined
+						? null
+						: option(
+								"more",
+								t("previewPptxShapeMoreLine"),
+								() => {
+									more("line")
+								},
+								close
+							)}
 				</div>
 			)}
 		</DocxColorButton>
@@ -270,16 +289,32 @@ const EFFECT_MENUS: readonly { readonly family: EffectFamily; readonly label: Pr
 	{ family: "reflection", label: "previewPptxShapeReflection", none: "previewPptxShapeNoReflection" }
 ]
 
-function EffectsControl({ editor }: { editor: PresentationRibbonEditor }) {
+// The effects of the selected shapes `targets` takes (Picture Effects on the Picture tab: `label`).
+export function EffectsControl({
+	editor,
+	targets,
+	label = "previewPptxShapeEffects"
+}: {
+	editor: PresentationRibbonEditor
+	targets?: (shape: SlideShape) => boolean
+	label?: PreviewKey
+}) {
 	const { t } = useTranslation("preview")
 	const focus = useCommandMenuFocus()
-	const { slide, ids } = useFormatTargets(editor)
+	const { slide, ids } = useFormatTargets(editor, targets)
 	const { odp, base } = useThemeColors(editor)
 	const accents = base.filter(swatch => swatch.key.startsWith("theme:accent"))
 	const run = (family: EffectFamily, effect: Parameters<typeof effectsOp>[3]): void => {
 		focus.ran()
 
 		const op = slide === undefined ? undefined : effectsOp(slide, ids, family, effect)
+
+		if (op !== undefined) void editor.command(op)
+	}
+	const runBevel = (prst: Parameters<typeof bevelOp>[2]): void => {
+		focus.ran()
+
+		const op = slide === undefined ? undefined : bevelOp(slide, ids, prst)
 
 		if (op !== undefined) void editor.command(op)
 	}
@@ -299,7 +334,7 @@ function EffectsControl({ editor }: { editor: PresentationRibbonEditor }) {
 	return (
 		<DropdownMenu onOpenChange={focus.opened}>
 			<RibbonMenuTrigger
-				label={t("previewPptxShapeEffects")}
+				label={t(label)}
 				icon={<SparklesIcon />}
 				disabled={slide === undefined || ids.length === 0}
 			/>
@@ -379,6 +414,37 @@ function EffectsControl({ editor }: { editor: PresentationRibbonEditor }) {
 						</DropdownMenuSubContent>
 					</DropdownMenuSub>
 				))}
+				{/* ODF draws 3D only in a dr3d:scene, which a drawing shape cannot take. */}
+				{odp ? null : (
+					<DropdownMenuSub>
+						<DropdownMenuSubTrigger>{t("previewPptxShapeBevelEffect")}</DropdownMenuSubTrigger>
+						<DropdownMenuSubContent
+							data-preview-surface
+							className="max-h-[min(32rem,70dvh)]"
+						>
+							<DropdownMenuItem
+								className="text-xs"
+								onClick={() => {
+									runBevel(undefined)
+								}}
+							>
+								{t("previewPptxShapeNoBevel")}
+							</DropdownMenuItem>
+							<DropdownMenuSeparator />
+							{BEVELS.map(bevel => (
+								<DropdownMenuItem
+									key={bevel.prst}
+									className="text-xs"
+									onClick={() => {
+										runBevel(bevel.prst)
+									}}
+								>
+									{t(bevel.label)}
+								</DropdownMenuItem>
+							))}
+						</DropdownMenuSubContent>
+					</DropdownMenuSub>
+				)}
 			</DropdownMenuContent>
 		</DropdownMenu>
 	)
@@ -449,6 +515,90 @@ function StylesControl({ editor }: { editor: PresentationRibbonEditor }) {
 	)
 }
 
+// Change Shape: the selected shapes' outline replaced by a preset's at its default adjustments (lines keep theirs, their
+// ends are what they edit); Edit Points: the one selected shape's outline on the slide, its points to drag.
+function EditShapeControl({ editor }: { editor: PresentationRibbonEditor }) {
+	const { t } = useTranslation("preview")
+	const focus = useCommandMenuFocus()
+	const state = useShapeSelection(editor.selection)
+	const selected = selectedShapes(editor.render, state)
+	const slide = editor.render?.ref
+	const ids = selected.filter(shape => formats(shape) && shape.line !== true).map(shape => shape.id)
+	const only = selected.length === 1 && selected[0] !== undefined && editsPoints(selected[0]) ? selected[0] : undefined
+	const groups = (Object.keys(SHAPE_GALLERY) as ShapeGalleryGroup[]).filter(group => group !== "lines")
+
+	return (
+		<DropdownMenu
+			onOpenChange={focus.opened}
+			onOpenChangeComplete={focus.closed}
+		>
+			<RibbonMenuTrigger
+				label={t("previewPptxShapeEditShape")}
+				icon={<ShapesIcon />}
+				disabled={slide === undefined || ids.length === 0}
+			/>
+			<DropdownMenuContent
+				finalFocus={focus.finalFocus}
+				data-preview-surface
+			>
+				<DropdownMenuSub>
+					<DropdownMenuSubTrigger>{t("previewPptxShapeChangeShape")}</DropdownMenuSubTrigger>
+					<DropdownMenuSubContent
+						data-preview-surface
+						className="max-h-96 w-[19.5rem] overflow-y-auto"
+					>
+						{groups.map((group, index) => (
+							<DropdownMenuGroup key={group}>
+								{index === 0 ? null : <DropdownMenuSeparator />}
+								<DropdownMenuLabel>{t(SHAPE_GROUP_KEYS[group])}</DropdownMenuLabel>
+								<div className="grid grid-cols-9 gap-0.5 px-1 pb-1">
+									{SHAPE_GALLERY[group].map(preset => {
+										const label = t(SHAPE_PRESET_LABELS[preset])
+
+										return (
+											<DropdownMenuItem
+												key={preset}
+												aria-label={label}
+												title={label}
+												className="size-8 justify-center p-0"
+												onClick={() => {
+													focus.ran()
+
+													const op =
+														slide === undefined
+															? undefined
+															: propsOp(slide, ids, { geometry: { kind: "preset", preset, guides: [] } })
+
+													if (op !== undefined) void editor.command(op)
+												}}
+											>
+												<ShapeThumbnail preset={preset} />
+											</DropdownMenuItem>
+										)
+									})}
+								</div>
+							</DropdownMenuGroup>
+						))}
+					</DropdownMenuSubContent>
+				</DropdownMenuSub>
+				<DropdownMenuItem
+					disabled={only === undefined}
+					onClick={() => {
+						if (only === undefined || slide === undefined) return
+
+						// After the menu gives focus back, so the slide keeps it for the points.
+						focus.afterClose(() => {
+							shapePoints.edit(slide, only)
+						})
+					}}
+				>
+					{t("previewPptxShapeEditPoints")}
+				</DropdownMenuItem>
+			</DropdownMenuContent>
+		</DropdownMenu>
+	)
+}
+
 function StyleGroup({ editor }: { editor: PresentationRibbonEditor }) {
 	const dialog = useFormatDialog(editor)
 
@@ -475,6 +625,14 @@ export const shapeFormatGroups: PresentationGroups = context => {
 	if (editor === undefined || !context.editable) return []
 
 	return [
+		{
+			id: "editShape",
+			label: context.t("previewPptxShapeEditShape", { ns: "preview" }),
+			icon: ShapesIcon,
+			width: MENU,
+			priority: 4,
+			content: <EditShapeControl editor={editor} />
+		},
 		{
 			id: "shapeStyles",
 			label: context.t("previewPptxShapeStyles", { ns: "preview" }),

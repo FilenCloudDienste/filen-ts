@@ -5,6 +5,7 @@ import type { Translator } from "./translator"
 import { presetOfOdfType } from "../odf/presetShapes"
 import { color } from "./props"
 import { decompose, transformMatrix } from "../odf/transform"
+import { MAX_IMAGE_BYTES, sniffImage } from "../docx/objects/images"
 import { emu, esc } from "./wml"
 
 // Frames and shapes (Part 3 §10) as DrawingML in w:drawing: images as pictures, text boxes and shapes as
@@ -55,6 +56,61 @@ export const IMAGE_KINDS = {
 } as const satisfies Readonly<Record<string, { readonly extension: string; readonly contentType: string }>>
 
 export type ImageKind = keyof typeof IMAGE_KINDS | "unknown"
+
+// A raster picture's own size in points (its pixels at the resolution it names, 96 dpi where none), which fo:clip
+// measures its sides against; undefined where the bytes given do not say (a JPEG's frame header can follow EXIF and
+// other segments well past SNIFF_LENGTH: jpegHeaderEnd says how far to read).
+export interface PictureSize {
+	readonly width: number
+	readonly height: number
+}
+
+const RASTER: ReadonlySet<string> = new Set(["png", "jpeg", "gif", "bmp"])
+
+export function pictureSize(bytes: Uint8Array): PictureSize | undefined {
+	// Only the header is read: no size or pixel budget applies to a picture already in the file.
+	const found = sniffImage(bytes.subarray(0, Math.min(bytes.length, MAX_IMAGE_BYTES)), Number.POSITIVE_INFINITY)
+
+	if (typeof found === "string" || !RASTER.has(found.format)) return undefined
+
+	return { width: (found.width / found.dpiX) * 72, height: (found.height / found.dpiY) * 72 }
+}
+
+// How many of a JPEG's first bytes hold its segments up to the fixed part of its frame header (SOFn), as far as `head`
+// shows them: `{ need }` with a longer prefix to read when the header lies past it, else the length to stop at (the
+// header read, or a scan, the image's end or a malformed segment came first). Segments are skipped by their lengths
+// (ITU-T T.81 B.1.1), stray bytes before a marker one by one, as the size sniffer reads them.
+export function jpegHeaderEnd(head: Uint8Array): number | { readonly need: number } {
+	let at = 2
+
+	while (at + 4 <= head.length) {
+		const marker = head[at + 1] ?? 0
+
+		if (head[at] !== 0xff || marker === 0xff) {
+			at++
+
+			continue
+		}
+
+		if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+			at += 2
+
+			continue
+		}
+
+		if (marker === 0xda || marker === 0xd9 || marker === 0x00 || (marker >= 0x02 && marker <= 0xbf)) return at
+
+		const length = ((head[at + 2] ?? 0) << 8) | (head[at + 3] ?? 0)
+
+		if (length < 2) return at
+		if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc)
+			return at + 9 <= head.length ? at + 9 : { need: at + 9 }
+
+		at += 2 + length
+	}
+
+	return { need: at + 4 }
+}
 
 // How many of a stream's first bytes imageKind reads: room for an SVG's prolog (XML declaration, comments, DOCTYPE)
 // before its root.
@@ -123,6 +179,8 @@ export class Frames {
 	private readonly translator: Translator
 	// Package streams' kinds, sniffed before translating (see translate.ts).
 	readonly kinds = new Map<string, ImageKind>()
+	// Raster pictures' own sizes (pictureSize), by stream.
+	readonly sizes = new Map<string, PictureSize>()
 	readonly media: MediaReference[] = []
 	private readonly mediaParts = new Map<string, string>()
 	// While an as-char group is translated: its members' placements and graphics, for one group drawing.
@@ -523,9 +581,11 @@ export class Frames {
 		const flipH = mirror.includes("horizontal") ? ' flipH="1"' : ""
 		const flipV = mirror.includes("vertical") !== placement.flipV ? ' flipV="1"' : ""
 		const rot = rotationOf(placement)
+		const clip = properties.get("fo:clip")
+		const crop = cropped(clip) ? srcRect(clip, this.sizes.get(source)) : ""
 
 		if (
-			cropped(properties.get("fo:clip")) ||
+			crop === undefined ||
 			ADJUSTMENTS.some(name => (parsePercent(properties.get(name)) ?? 0) !== 0) ||
 			(parsePercent(properties.get("draw:gamma")) ?? 100) !== 100 ||
 			(properties.get("draw:color-mode") ?? "standard") !== "standard"
@@ -540,7 +600,7 @@ export class Frames {
 
 		const id = translator.id()
 
-		return `<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${id}" name="${esc(placement.name || `Image ${id}`)}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rId}"${alpha === "" ? "/>" : `>${alpha}</a:blip>`}<a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm${rot}${flipH}${flipV}><a:off x="0" y="0"/><a:ext cx="${emu(placement.width)}" cy="${emu(placement.height)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>${this.line(placement.graphic)}</pic:spPr></pic:pic></a:graphicData></a:graphic>`
+		return `<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${id}" name="${esc(placement.name || `Image ${id}`)}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rId}"${alpha === "" ? "/>" : `>${alpha}</a:blip>`}${crop ?? ""}<a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm${rot}${flipH}${flipV}><a:off x="0" y="0"/><a:ext cx="${emu(placement.width)}" cy="${emu(placement.height)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>${this.line(placement.graphic)}</pic:spPr></pic:pic></a:graphicData></a:graphic>`
 	}
 
 	// A wps:wsp: geometry, fill and line from the graphic style, text from `textNode`'s blocks.
@@ -638,8 +698,10 @@ export class Frames {
 		const width = parseLength(properties.get("svg:stroke-width")) ?? 0
 		const hex = color(properties.get("svg:stroke-color")) ?? "3465A4"
 		const dash = stroke === "dash" ? '<a:prstDash val="dash"/>' : ""
+		const end = (tag: "headEnd" | "tailEnd", name: string | undefined): string =>
+			name === undefined || name === "" ? "" : `<a:${tag} type="${markerType(name)}"/>`
 
-		return `<a:ln w="${Math.max(3175, emu(width))}"><a:solidFill><a:srgbClr val="${hex}"/></a:solidFill>${dash}</a:ln>`
+		return `<a:ln w="${Math.max(3175, emu(width))}"><a:solidFill><a:srgbClr val="${hex}"/></a:solidFill>${dash}${end("headEnd", properties.get("draw:marker-start"))}${end("tailEnd", properties.get("draw:marker-end"))}</a:ln>`
 	}
 
 	// A text frame's border (fo:border); drawn as the shape outline when all sides agree.
@@ -693,7 +755,19 @@ export class Frames {
 				mirrorX = geometryAttributes.get("draw:mirror-horizontal") === "true"
 				mirrorY = geometryAttributes.get("draw:mirror-vertical") === "true"
 
-				if (path !== undefined) {
+				const type = geometryAttributes.get("draw:type") ?? ""
+				const typeModifiers = (geometryAttributes.get("draw:modifiers") ?? "")
+					.trim()
+					.split(/\s+/u)
+					.filter(item => item !== "")
+					.map(item => Number(item) || 0)
+				// A DrawingML preset by its own name (LibreOffice's "ooxml-" types): the preset it is, its outline the
+				// preset's (the path it carries is that outline evaluated).
+				const named = type.startsWith("ooxml-")
+					? presetOfOdfType(type, typeModifiers, placement.width, placement.height)
+					: undefined
+
+				if (path !== undefined && named === undefined) {
 					const equations = new Map<string, string>()
 
 					for (let child = document.firstChildElement(enhanced); child >= 0; child = document.nextSiblingElement(child)) {
@@ -725,12 +799,7 @@ export class Frames {
 					paths = enhancedPath(path, evaluator)
 				} else {
 					// The outline the type draws (§19.145), as the DrawingML preset it is, mirrored as the shape says.
-					const modifiers = (geometryAttributes.get("draw:modifiers") ?? "")
-						.trim()
-						.split(/\s+/u)
-						.filter(item => item !== "")
-						.map(item => Number(item) || 0)
-					const preset = presetOfOdfType(geometryAttributes.get("draw:type") ?? "", modifiers, placement.width, placement.height)
+					const preset = named ?? presetOfOdfType(type, typeModifiers, placement.width, placement.height)
 
 					if (preset === undefined) translator.lossy("shapeApproximated")
 
@@ -835,6 +904,22 @@ export class Frames {
 	}
 }
 
+// A line end (draw:marker-start/-end, Part 3 §20.164) as the DrawingML arrowhead (§20.1.10.33 ST_LineEndType) its
+// marker's name says, as LibreOffice names them.
+function markerType(name: string): string {
+	const label = name.replace(/_20_/gu, " ").toLowerCase()
+
+	return /circle|oval|dot/u.test(label)
+		? "oval"
+		: /square|diamond/u.test(label)
+			? "diamond"
+			: /line|open/u.test(label)
+				? "arrow"
+				: /stealth|concave/u.test(label)
+					? "stealth"
+					: "triangle"
+}
+
 const ADJUSTMENTS = ["draw:luminance", "draw:contrast", "draw:red", "draw:green", "draw:blue"]
 
 // An a:xfrm's rot attribute (60000ths of a degree, clockwise), empty when unturned.
@@ -846,7 +931,7 @@ function rotationOf(placement: Placement): string {
 
 // Whether fo:clip crops: rect(top, right, bottom, left) with any side not zero (LibreOffice writes a zero
 // rectangle on every picture). A value that does not parse counts as a crop.
-function cropped(clip: string | undefined): boolean {
+export function cropped(clip: string | undefined): boolean {
 	if (clip === undefined || clip === "auto") return false
 
 	const sides = /^rect\((.*)\)$/u
@@ -857,6 +942,40 @@ function cropped(clip: string | undefined): boolean {
 	if (sides?.length !== 4) return true
 
 	return sides.some(side => side !== "auto" && parseLength(side) !== 0)
+}
+
+// fo:clip (rect(top, right, bottom, left): lengths cut off the picture's own size) as a:srcRect (ECMA-376 Part 1
+// §20.1.8.55, thousandths of a percent of each side); undefined when the picture's size is unknown, or the clip does
+// not parse or leaves nothing.
+function srcRect(clip: string | undefined, size: PictureSize | undefined): string | undefined {
+	const sides = /^rect\((.*)\)$/u
+		.exec((clip ?? "").trim())?.[1]
+		?.trim()
+		.split(/\s*,\s*|\s+/u)
+
+	if (size === undefined || sides?.length !== 4 || !(size.width > 0 && size.height > 0)) return undefined
+
+	const values = sides.map(side => (side === "auto" ? 0 : parseLength(side)))
+
+	if (values.some(value => value === undefined || !Number.isFinite(value))) return undefined
+
+	const [top = 0, right = 0, bottom = 0, left = 0] = values as number[]
+
+	// One that leaves nothing of the picture is not drawn as a crop.
+	if (left + right >= size.width || top + bottom >= size.height) return undefined
+	const out = [
+		["l", left / size.width],
+		["t", top / size.height],
+		["r", right / size.width],
+		["b", bottom / size.height]
+	] as const
+	const attributes = out
+		.map(([name, fraction]) => [name, Math.round(fraction * 100_000)] as const)
+		.filter(([, value]) => value !== 0)
+		.map(([name, value]) => ` ${name}="${value}"`)
+		.join("")
+
+	return attributes === "" ? "" : `<a:srcRect${attributes}/>`
 }
 
 // The bounds of what `paths` draw, as a placement within `placement` and the view box they fill; undefined when

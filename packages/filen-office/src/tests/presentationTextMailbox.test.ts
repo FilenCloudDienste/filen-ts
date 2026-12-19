@@ -36,7 +36,7 @@ function laid(body: TextBody) {
 function seedOf(body: TextBody): TextSeed {
 	const { page, layout } = laid(body)
 
-	return { shape: SHAPE, revision: 1, body, resolved: [{ pPr: {}, runs: [{}] }], page, layout, matrix: [1, 0, 0, 1, 0, 0] }
+	return { shape: SHAPE, revision: 1, body, chain: [], resolved: [{ pPr: {}, runs: [{}] }], page, layout, matrix: [1, 0, 0, 1, 0, 0] }
 }
 
 const scope = globalThis as { crossOriginIsolated?: boolean; requestAnimationFrame?: (callback: () => void) => number }

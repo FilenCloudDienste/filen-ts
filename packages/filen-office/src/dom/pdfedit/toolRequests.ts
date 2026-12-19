@@ -1,7 +1,9 @@
 import { isOcrCandidate } from "../../core/pdfedit/ocrGeometry"
 import type { PdfFontAssets } from "../../core/pdfwrite/fonts"
+import { layoutPageMarks } from "../../core/pdfedit/pageMarkLayout"
+import { parsePageMarks } from "../../core/pdfedit/pageMarks"
 import { parseTextEditChars } from "./commands/textEdit"
-import { checkPage, parseRect } from "./commands/types"
+import { checkPage, isPageList, parseRect } from "./commands/types"
 import { PdfEngineRefusal, type PdfEngineContext } from "./context"
 import { editing } from "./editRequests"
 import { ocrPageSummary, renderPageForOcr } from "./ocr/page"
@@ -11,10 +13,10 @@ import { prepareTextEdit } from "./textEdit/prepare"
 import { hitTestText } from "./textEdit/target"
 
 // The requests tools make besides commands: what a click on a page could edit, the page under an opened text editor
-// without the text it replaces, new text laid out ahead of the command that grafts it, and text recognition's page
-// scan, renders and store flushes.
+// without the text it replaces, new text and page marks laid out ahead of the commands that graft them, and text
+// recognition's page scan, renders and store flushes.
 
-type ToolOp = "textHit" | "textPreview" | "textPrepare" | "ocrScan" | "ocrRender" | "ocrFlush"
+type ToolOp = "textHit" | "textPreview" | "textPrepare" | "marksPrepare" | "ocrScan" | "ocrRender" | "ocrFlush"
 
 type Handlers = { readonly [K in ToolOp]: PdfRequestHandler<K> }
 
@@ -38,6 +40,29 @@ export function textPrepareRequest(assets: PdfFontAssets): PdfRequestHandler<"te
 		const overlay = await prepareTextEdit(source, text, assets, style)
 
 		return overlay === null ? { value: null } : { value: overlay, transfer: [overlay.buffer] }
+	}
+}
+
+// marksPrepare with the font files the worker serves: the marked pages' display sizes are read here, so the overlay's
+// pages fit them; pageMarks.add refuses an overlay whose pages no longer fit.
+export function marksPrepareRequest(assets: PdfFontAssets): PdfRequestHandler<"marksPrepare"> {
+	return async (context, { pages, spec }) => {
+		const parsed = parsePageMarks(spec)
+
+		if (parsed === null || !isPageList(pages) || new Set(pages).size !== pages.length) throw new PdfEngineRefusal("badRequest")
+
+		const { document } = context.open()
+		const sizes = pages.map(index => {
+			const loaded = document.loadPage(pageIndex(context, index))
+			const [x0 = 0, y0 = 0, x1 = 0, y1 = 0] = loaded.getBounds()
+
+			loaded.destroy()
+
+			return { width: x1 - x0, height: y1 - y0 }
+		})
+		const { bytes } = await layoutPageMarks({ pages: sizes, spec: parsed, assets })
+
+		return { value: bytes, transfer: [bytes.buffer] }
 	}
 }
 
@@ -95,6 +120,9 @@ export const TOOL_REQUESTS: Handlers = {
 	},
 	// Font files are the host's: a worker without them never lays out text.
 	textPrepare: () => {
+		throw new PdfEngineRefusal("badRequest", "text layout is not served")
+	},
+	marksPrepare: () => {
 		throw new PdfEngineRefusal("badRequest", "text layout is not served")
 	},
 	ocrScan: (context, { from, count }) => {

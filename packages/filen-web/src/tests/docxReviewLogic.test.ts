@@ -12,6 +12,7 @@ import {
 	type ReviewPage,
 	type ReviewTranslate
 } from "@/features/preview/components/docxReview.logic"
+import { languageName } from "@/lib/i18n/languageNames"
 import { preview } from "@/locales/en/preview"
 import { fakeInstance } from "@/tests/support/fakeInstance"
 
@@ -136,6 +137,23 @@ describe("formatting changes in Word's words", () => {
 			)
 		).toBe("Font: Bold, Italic")
 		expect(formatDescription([{ kind: "indent", side: "left", twips: 567 }], t, "cm", "en-GB")).toBe("Indent: Left: 1 cm")
+		expect(formatDescription([{ kind: "bidi", on: true }], t, "cm", "en-GB")).toBe("Right-to-left")
+		expect(formatDescription([{ kind: "bidi", on: false }], t, "cm", "en-GB")).toBe("Left-to-right")
+		expect(formatDescription([{ kind: "language", language: "en-GB" }], t, "cm", "en-US", "en")).toBe(languageName("en-GB", "en"))
+		expect(formatDescription([{ kind: "language", language: null }], t, "cm", "en-US", "en")).toBe("No language")
+		expect(formatDescription([{ kind: "noProof", on: true }], t, "cm", "en-GB")).toBe("Do not check spelling or grammar")
+		expect(
+			formatDescription(
+				[
+					{ kind: "language", language: "de-DE" },
+					{ kind: "noProof", on: false }
+				],
+				t,
+				"cm",
+				"en-US",
+				"en"
+			)
+		).toBe(`${languageName("de-DE", "en")}, Check spelling and grammar`)
 		expect(
 			formatDescription(
 				[

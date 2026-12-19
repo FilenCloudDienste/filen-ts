@@ -67,7 +67,49 @@ export interface Plot {
 }
 
 export type AxisKind = "cat" | "val" | "date" | "ser"
+// ST_TimeUnit (§21.2.3.48).
+export type TimeUnit = "days" | "months" | "years"
 export type AxisSide = "b" | "l" | "r" | "t"
+// ST_TickMark.
+export type TickMark = "out" | "in" | "cross" | "none"
+// ST_BuiltInUnit and the divisor of each.
+export type BuiltInUnit =
+	| "hundreds"
+	| "thousands"
+	| "tenThousands"
+	| "hundredThousands"
+	| "millions"
+	| "tenMillions"
+	| "hundredMillions"
+	| "billions"
+	| "trillions"
+
+const BUILT_IN_UNITS: Readonly<Record<BuiltInUnit, number>> = {
+	hundreds: 1e2,
+	thousands: 1e3,
+	tenThousands: 1e4,
+	hundredThousands: 1e5,
+	millions: 1e6,
+	tenMillions: 1e7,
+	hundredMillions: 1e8,
+	billions: 1e9,
+	trillions: 1e12
+}
+
+function isBuiltInUnit(text: string): text is BuiltInUnit {
+	return Object.hasOwn(BUILT_IN_UNITS, text)
+}
+
+// The c:builtInUnit of a c:dispUnits (its val defaulting to thousands), undefined when absent or unknown.
+function builtInUnit(reader: DrawingReader, units: number): BuiltInUnit | undefined {
+	const child = units < 0 ? -1 : reader.child(units, D.C, "builtInUnit")
+
+	if (child < 0) return undefined
+
+	const name = reader.attr(child, "val") ?? "thousands"
+
+	return isBuiltInUnit(name) ? name : undefined
+}
 
 export interface Axis {
 	readonly id: number
@@ -79,6 +121,8 @@ export interface Axis {
 	readonly min: number | undefined
 	readonly max: number | undefined
 	readonly major: number | undefined
+	// c:minorUnit; undefined is automatic.
+	readonly minor: number | undefined
 	readonly logBase: number
 	readonly crossAxis: number
 	readonly crosses: "autoZero" | "min" | "max"
@@ -88,12 +132,36 @@ export interface Axis {
 	// Format code from c:numFmt, undefined when linked to the source.
 	readonly format: string | undefined
 	readonly labelPosition: "nextTo" | "low" | "high" | "none"
-	readonly majorTick: "out" | "in" | "cross" | "none"
+	readonly majorTick: TickMark
+	readonly minorTick: TickMark
+	// c:dispUnits: tick labels show values divided by `displayUnit` (1 when none), with the
+	// c:dispUnitsLbl node (-1 when absent) naming the unit (`displayUnitName`, undefined for a c:custUnit).
+	readonly displayUnit: number
+	readonly displayUnitName: BuiltInUnit | undefined
+	readonly displayUnitLabel: number
 	readonly spPr: number
 	readonly txPr: number
 	readonly title: number
 	readonly crossBetween: "between" | "midCat"
 	readonly labelSkip: number
+	// Date axes (c:dateAx, §21.2.2.39): the unit points are spaced by and the unit of c:majorUnit; undefined is automatic.
+	readonly baseTimeUnit: TimeUnit | undefined
+	readonly majorTimeUnit: TimeUnit | undefined
+}
+
+function timeUnit(text: string | undefined): TimeUnit | undefined {
+	return text === "days" || text === "months" || text === "years" ? text : undefined
+}
+
+// A tick mark element; absent is `fallback`, present without val the schema default "cross".
+function tickMark(reader: DrawingReader, node: number, local: string, fallback: TickMark): TickMark {
+	const child = reader.child(node, D.C, local)
+
+	if (child < 0) return fallback
+
+	const mark = reader.attr(child, "val")
+
+	return mark === "out" || mark === "in" || mark === "none" ? mark : "cross"
 }
 
 function value(reader: DrawingReader, node: number, local: string): string | undefined {
@@ -197,6 +265,13 @@ function readAxis(reader: DrawingReader, node: number, kind: AxisKind): Axis {
 	const crosses = value(reader, node, "crosses")
 	const labelPosition = value(reader, node, "tickLblPos")
 	const majorTick = value(reader, node, "majorTickMark")
+	const units = reader.child(node, D.C, "dispUnits")
+	const unitName = builtInUnit(reader, units)
+	const customUnit = units < 0 ? undefined : numberValue(reader, units, "custUnit")
+	let displayUnit = 1
+
+	if (kind === "val" && unitName !== undefined) displayUnit = BUILT_IN_UNITS[unitName]
+	else if (kind === "val" && customUnit !== undefined && customUnit > 0 && Number.isFinite(customUnit)) displayUnit = customUnit
 	const numFmt = reader.child(node, D.C, "numFmt")
 	const logBase = numberValue(reader, scaling, "logBase") ?? 0
 
@@ -210,6 +285,7 @@ function readAxis(reader: DrawingReader, node: number, kind: AxisKind): Axis {
 		min: numberValue(reader, scaling, "min"),
 		max: numberValue(reader, scaling, "max"),
 		major: numberValue(reader, node, "majorUnit"),
+		minor: numberValue(reader, node, "minorUnit"),
 		logBase: logBase >= 2 && logBase <= 1000 ? logBase : 0,
 		crossAxis: numberValue(reader, node, "crossAx") ?? -1,
 		crosses: crosses === "min" || crosses === "max" ? crosses : "autoZero",
@@ -219,11 +295,17 @@ function readAxis(reader: DrawingReader, node: number, kind: AxisKind): Axis {
 		format: numFmt >= 0 && !reader.bool(numFmt, "sourceLinked", false) ? reader.attr(numFmt, "formatCode") : undefined,
 		labelPosition: labelPosition === "low" || labelPosition === "high" || labelPosition === "none" ? labelPosition : "nextTo",
 		majorTick: majorTick === "in" || majorTick === "cross" || majorTick === "none" ? majorTick : "out",
+		minorTick: tickMark(reader, node, "minorTickMark", "none"),
+		displayUnit,
+		displayUnitName: displayUnit === 1 ? undefined : unitName,
+		displayUnitLabel: displayUnit === 1 ? -1 : reader.child(units, D.C, "dispUnitsLbl"),
 		spPr: reader.child(node, D.C, "spPr"),
 		txPr: reader.child(node, D.C, "txPr"),
 		title: reader.child(node, D.C, "title"),
 		crossBetween: value(reader, node, "crossBetween") === "midCat" ? "midCat" : "between",
-		labelSkip: Math.max(0, numberValue(reader, node, "tickLblSkip") ?? 0)
+		labelSkip: Math.max(0, numberValue(reader, node, "tickLblSkip") ?? 0),
+		baseTimeUnit: kind === "date" ? timeUnit(value(reader, node, "baseTimeUnit")) : undefined,
+		majorTimeUnit: kind === "date" ? timeUnit(value(reader, node, "majorTimeUnit")) : undefined
 	}
 }
 

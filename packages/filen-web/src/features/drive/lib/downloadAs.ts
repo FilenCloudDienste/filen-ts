@@ -63,6 +63,7 @@ import {
 } from "@/features/presentation/lib/fileKind"
 import { presentationPool } from "@/features/presentation/lib/presentationEngine"
 import { makePresentationPdf, PresentationJobRefused, presentationPdfRequest } from "@/features/presentation/lib/presentationJobs"
+import { pdfaExport } from "@/features/office/lib/officeViewSettings"
 import {
 	conversionLossLines,
 	openConvertSession,
@@ -172,7 +173,11 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 
 // The file's bytes: a buffer the preview already holds or is loading (shared: `owned` false, copied before it is
 // handed to a worker), else a read of its own, cancelled with the export.
-async function fileBytes(item: DriveItem, context: DownloadAsContext, signal: AbortSignal): Promise<{ bytes: Uint8Array; owned: boolean }> {
+export async function fileBytes(
+	item: DriveItem,
+	context: DownloadAsContext,
+	signal: AbortSignal
+): Promise<{ bytes: Uint8Array; owned: boolean }> {
 	const joined = await abortable(joinPreviewBytes(context.cacheScope, item.data.uuid), signal)
 
 	if (joined !== undefined) {
@@ -564,6 +569,7 @@ async function printWorkbook(
 		const result = await makeSheetPdf(session, request, {
 			signal: run.signal,
 			password,
+			pdfa: pdfaExport(password !== undefined),
 			onProgress: (done, total) => {
 				run.show({ kind: "sheet", done, total })
 			}

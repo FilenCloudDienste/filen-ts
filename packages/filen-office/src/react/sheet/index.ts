@@ -22,6 +22,7 @@ export {
 } from "./layers"
 export { rgb, type GridCanvas } from "./paint/canvas"
 export { CF_BAR_DECORATOR, CF_ICON_DECORATOR, CONDITIONAL_FORMATTING_EXTENSION, drawIcon, iconShape } from "./overlays/cf"
+export { SPARKLINE_DECORATOR, SPARKLINES_EXTENSION } from "./overlays/sparklines"
 export {
 	FILTER_BUTTONS_LAYER,
 	FILTER_BUTTON_SIZE,

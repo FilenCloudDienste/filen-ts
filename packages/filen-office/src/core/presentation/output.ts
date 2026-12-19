@@ -1,6 +1,7 @@
 import type { DrawingData, Paint, Rgba, Stroke } from "../drawingml/index"
 import type { DecorationValue, DocxLinkTarget, DocxPageData, DocxTextStyle } from "../docx/layout/index"
 import type { MediaTiming } from "../anim/media"
+import type { MathElement } from "../math/index"
 import type { MediaPlayback } from "./edit/ops"
 import type {
 	Action,
@@ -8,6 +9,7 @@ import type {
 	LockReason,
 	ParaProps,
 	PlaceholderType,
+	PresetGeometry,
 	RunProps,
 	ShapeConnection,
 	ShapeLocks,
@@ -64,7 +66,18 @@ export interface TextPage {
 	// The pictures the page's picture-bullet objects (text/page.ts PICTURE_BULLET_OBJECT) show, by object id: part
 	// names (an inserted image's "inserted:<id>"); absent when it has none.
 	readonly images?: readonly string[]
+	// The equations the page's math objects (text/page.ts MATH_OBJECT) show, by object id; absent when it has none.
+	readonly maths?: readonly TextMath[]
 	readonly markers?: Int32Array
+}
+
+// An equation of a text page: its tree, its font size (px), its colour (six hex digits, "" for none drawn), and
+// whether it stands on a line of its own (display layout).
+export interface TextMath {
+	readonly tree: MathElement
+	readonly size: number
+	readonly color: string
+	readonly display: boolean
 }
 
 // A TextLayout (core/text/displayList.ts) with the StyleTable rows HitTester reads, as typed arrays the page
@@ -95,6 +108,24 @@ export interface TransferableTextLayout {
 	readonly runEnds?: Int32Array
 	// Per font key, 1 when the font is measured with kerning.
 	readonly kerning?: Uint8Array
+}
+
+// A table area's text layout as SlideLayer.table.cellText packs it: the anchor's index, and the direction's (tcPr@vert,
+// ECMA-376 §21.1.3.17: horizontal, turned 90° or 270°; any other kind is "other").
+export const CELL_ANCHORS = ["t", "ctr", "b"] as const
+export const CELL_DIRECTIONS = ["horz", "vert", "vert270", "other"] as const
+
+export function cellTextCode(anchor: "t" | "ctr" | "b", vert: string | undefined): number {
+	const direction = vert === undefined || vert === "horz" ? 0 : vert === "vert" ? 1 : vert === "vert270" ? 2 : 3
+
+	return CELL_ANCHORS.indexOf(anchor) | (direction << 2)
+}
+
+export function cellTextOf(code: number): {
+	readonly anchor: (typeof CELL_ANCHORS)[number]
+	readonly direction: (typeof CELL_DIRECTIONS)[number]
+} {
+	return { anchor: CELL_ANCHORS[code & 3] ?? "t", direction: CELL_DIRECTIONS[(code >> 2) & 3] ?? "horz" }
 }
 
 export const TEXT_STYLE_INTS = 3
@@ -160,6 +191,8 @@ export interface GroupMember {
 	readonly line?: true
 	// An ODF connector's route of its own (the box's `route`).
 	readonly route?: Geometry
+	// The box's `adjust`.
+	readonly adjust?: PresetGeometry
 	readonly body?: ShapeBodyKind
 	readonly lock?: LockReason
 	readonly media?: SlideMediaInfo
@@ -184,6 +217,9 @@ export interface SlideLayer {
 	readonly effects?: RenderEffects
 	// The shape draws no fill, line or picture: its effects are drawn on its text instead (PowerPoint).
 	readonly effectsOnText?: true
+	// Only the outer effects of the drawing's nested elements are drawn (shadows, glows, reflections), never its items:
+	// effects cast across a cut, from items the layers after it draw. It has no text, effects, alt or actions.
+	readonly effectsOnly?: true
 	readonly role: LayerRole
 	readonly alt?: string
 	readonly actions?: ActionSummary
@@ -220,6 +256,9 @@ export interface SlideLayer {
 		// The connection sites a connector's end glues to (the editor's renders of a slide, a preset shape's):
 		// x y pairs in EMU of the box before its turn and flips, in its geometry's a:cxnLst order.
 		readonly sites?: readonly number[]
+		// A preset outline with adjust handles (ECMA-376 Part 1 §20.1.9.1; the editor's renders of a slide): its preset
+		// and the a:avLst values it overrides, where the handles sit and what a drag of one writes.
+		readonly adjust?: PresetGeometry
 		readonly body?: ShapeBodyKind
 		// A group's shown members, back to front (one hidden or without a box of its own is not drawn).
 		readonly members?: readonly GroupMember[]
@@ -229,12 +268,16 @@ export interface SlideLayer {
 	// On a table frame's base layer: its structure as drawn, for picking cells and building the table commands on the
 	// page. Column and row edges in px of the layer's matrix space (rows grown to their text), and the merged areas:
 	// row, col, rows, cols per origin cell, row-major; `textBoxes` each area's text box (x, y, width, height: the cell
-	// less its margins), where the editor places a cell's body; the table's style id and its style options.
+	// less its margins), where the editor places a cell's body; `margins` each area's left, top, right and bottom
+	// margins (px); `cellText` each area's text layout: its anchor (CELL_ANCHORS index) in the low two bits, its
+	// direction (CELL_DIRECTIONS index) above them; the table's style id and its style options.
 	readonly table?: {
 		readonly columnEdges: readonly number[]
 		readonly rowEdges: readonly number[]
 		readonly areas: Int32Array
 		readonly textBoxes: Float64Array
+		readonly margins: Float64Array
+		readonly cellText: Uint8Array
 		readonly styleId?: string
 		readonly flags: TableModel["flags"]
 	}
@@ -283,13 +326,26 @@ export interface NotesParagraph {
 	readonly runs: readonly NotesRun[]
 }
 
+// The formatting the seed of a layout's or master's placeholder moved from one level of its list style onto the
+// level's own paragraphs (pPr) and characters (rPr).
+export interface LevelCarry {
+	readonly pPr: Partial<ParaProps>
+	readonly rPr: Partial<RunProps>
+}
+
 // What the text editor view starts from on entering a body: the body as the model holds it, the effective props
 // per paragraph and run (inheritance applied, for the ribbon), and the worker's layout of it.
 export interface TextSeed {
 	readonly shape: ShapeRef
 	readonly revision: number
 	readonly body: TextBody
+	// By level, what of the list style `body` carries on its text instead (a layout's or master's placeholder): a
+	// paragraph changing level trades the one level's for the other's.
+	readonly levels?: readonly (LevelCarry | undefined)[]
 	readonly resolved: readonly { readonly pPr: ParaProps; readonly runs: readonly RunProps[] }[]
+	// By level (0-8), the paragraph properties along the chain under `body` (its own list style included), without
+	// any paragraph's own a:pPr: what a paragraph shows where it sets nothing itself.
+	readonly chain: readonly ParaProps[]
 	readonly page: TextPage
 	readonly layout: TransferableTextLayout
 	// The body's text matrix (SlideLayer.textMatrix): TextPage px → slide px.

@@ -110,6 +110,9 @@ export function updateListLevel(form: DocxListDefineForm, change: Partial<DocxLi
 	return { ...form, levels: form.levels.map((level, index) => (index === form.level ? { ...level, ...change } : level)) }
 }
 
+// The files a picture bullet (or a picture watermark) may be picked from.
+export const BULLET_PICTURE_ACCEPT = "image/png,image/jpeg,image/gif,image/bmp,image/webp,image/svg+xml,.svg,.webp"
+
 // The pictures a picture bullet takes: those the dialog's preview shows as they are, and an SVG as the PNG drawn
 // from it (Word's picture bullets hold no SVG).
 const BULLET_PICTURE_FORMATS: ReadonlySet<string> = new Set(["png", "jpeg", "gif", "bmp"])

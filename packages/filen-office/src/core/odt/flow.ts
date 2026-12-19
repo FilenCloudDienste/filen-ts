@@ -1,3 +1,5 @@
+import { CAP_TEXT_RSID } from "./dropCap"
+
 // Blocks as the translator produces them: a paragraph keeps its pPr apart from its content, so a section
 // break (the sectPr closing a section lives in its last paragraph's pPr) can still be added to it.
 
@@ -9,6 +11,9 @@ export interface ParagraphBlock {
 	readonly markRPr: string
 	content: string
 	sectPr: string
+	// A drop cap paragraph written before it (w:framePr w:dropCap): one block with it, as its ODF paragraph is, while
+	// it carries CAP_TEXT_RSID.
+	cap?: string
 }
 
 export interface RawBlock {
@@ -27,7 +32,7 @@ export function blockXml(block: Block): string {
 
 	const inner = `${block.pPr}${block.markRPr === "" ? "" : `<w:rPr>${block.markRPr}</w:rPr>`}${block.sectPr}`
 
-	return `<w:p>${inner === "" ? "" : `<w:pPr>${inner}</w:pPr>`}${block.content}</w:p>`
+	return `${block.cap === undefined ? "<w:p>" : `${block.cap}<w:p w:rsidR="${CAP_TEXT_RSID}">`}${inner === "" ? "" : `<w:pPr>${inner}</w:pPr>`}${block.content}</w:p>`
 }
 
 // Where translated blocks go: a story's markup (cells, notes, text boxes, headers) or the document body.

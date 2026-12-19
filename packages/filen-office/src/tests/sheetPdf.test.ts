@@ -133,6 +133,37 @@ describe("a sheet's print as a PDF", () => {
 		session.close()
 	})
 
+	it("writes only the pages asked for, numbered as in the whole print, with the sheet's outline item on the first", async () => {
+		const { session, info } = await opened(rows(120))
+		const progress: string[] = []
+		const result = await exportSheetPdf(
+			{ ...request(info, 120), pages: [{ first: 2, last: 3 }] },
+			{
+				session,
+				assets: nodeFontAssets,
+				deterministic: true,
+				progress: (done, total) => progress.push(`${String(done)}/${String(total)}`)
+			}
+		)
+
+		expect(result.ok).toBe(true)
+
+		if (!result.ok) return
+
+		expect(result.pages).toBe(2)
+		expect(progress).toEqual(["1/2", "2/2"])
+
+		const text = readable(pdfBytes(result.output.parts))
+
+		expect(text).toContain("/Count 2")
+		expect(text).toMatch(/\/Title \(Data\)/)
+
+		const none = await exportSheetPdf({ ...request(info, 120), pages: [{ first: 4, last: 9 }] }, { session, assets: nodeFontAssets })
+
+		expect(none).toEqual({ ok: false, reason: "nothing" })
+		session.close()
+	})
+
 	it("carries the workbook's author, subject and keywords, as Excel's Save as PDF does", async () => {
 		const { session, info } = await opened(rows(2))
 		const result = await exportSheetPdf(
@@ -175,6 +206,38 @@ describe("a sheet's print as a PDF", () => {
 		expect(text).toContain("/Encrypt")
 		expect(text).toContain("/AESV3")
 		expect(text).not.toContain("row 1")
+		session.close()
+	})
+
+	it("encrypts the PDF with the passwords and permissions chosen for the export", async () => {
+		const { session, info } = await opened(rows(10))
+		const result = await exportSheetPdf(request(info, 10), {
+			session,
+			assets: nodeFontAssets,
+			deterministic: true,
+			password: { userPassword: "", ownerPassword: "owner", permissions: { copy: false } }
+		})
+
+		if (!result.ok) throw new Error(result.reason)
+
+		const text = Buffer.from(pdfBytes(result.output.parts)).toString("latin1")
+
+		expect(text).toContain("/AESV3")
+		// Every Table 22 bit but copy (5) and the two low reserved ones.
+		expect(text).toMatch(/\/P -20\b/u)
+		session.close()
+	})
+
+	it("refuses restricted permissions a permissions password would not hold, before laying anything out", async () => {
+		const { session, info } = await opened(rows(10))
+		const result = await exportSheetPdf(request(info, 10), {
+			session,
+			assets: nodeFontAssets,
+			deterministic: true,
+			password: { userPassword: "same", ownerPassword: "same", permissions: { print: "low" } }
+		})
+
+		expect(result).toEqual({ ok: false, reason: "protectionInvalid" })
 		session.close()
 	})
 

@@ -169,6 +169,49 @@ function defined<T extends object>(value: { [K in keyof T]: T[K] | null }): T {
 	return out as T
 }
 
+// The RunProps keys the property marks carry (runPropsOf).
+export const MARK_PROPS: ReadonlySet<string> = new Set([
+	"styleId",
+	"bold",
+	"boldCs",
+	"italic",
+	"italicCs",
+	"underline",
+	"strike",
+	"doubleStrike",
+	"caps",
+	"smallCaps",
+	"vertAlign",
+	"color",
+	"highlight",
+	"shading",
+	"fonts",
+	"size",
+	"sizeCs",
+	"spacing",
+	"lang",
+	"noProof",
+	"webHidden"
+])
+
+// What of a run base's direct formatting no property mark carries (text effects, borders, hidden text, a raised
+// baseline...), which its w:rPr bytes keep as they are; with the plain mark only its w:rtl and w:cs, as
+// writeRunProperties writes it. Its tracked change is not its look. Undefined when there is none.
+export function baseOnlyProps(base: RunBase, plain: boolean): RunProps | undefined {
+	const out: Record<string, unknown> = {}
+	let any = false
+
+	for (const [name, value] of Object.entries(base.props)) {
+		if (value === undefined || name === "change" || MARK_PROPS.has(name)) continue
+		if (plain && name !== "rtl" && name !== "cs") continue
+
+		out[name] = value
+		any = true
+	}
+
+	return any ? (out as RunProps) : undefined
+}
+
 // The direct run properties the formatting marks of a node stand for (formattingMarks backwards). Properties
 // without a mark (kerning, position, effects) are not among them.
 export function runPropsOf(marksOf: readonly Mark[]): RunProps {

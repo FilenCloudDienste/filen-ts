@@ -169,6 +169,10 @@ export const EXECUTABLE_EXTENSIONS: ReadonlySet<string> = new Set([
 // as "setup.exe").
 export function isExecutableName(name: string): boolean {
 	const colon = name.indexOf(":")
+	let end = colon === -1 ? name.length : colon
 
-	return EXECUTABLE_EXTENSIONS.has(extensionOf((colon === -1 ? name : name.slice(0, colon)).replace(/[. ]+$/, "")))
+	// A backward scan: an end-anchored regex retries from every start of a long dot or space run, quadratic in its length.
+	while (end > 0 && (name[end - 1] === "." || name[end - 1] === " ")) end--
+
+	return EXECUTABLE_EXTENSIONS.has(extensionOf(name.slice(0, end)))
 }

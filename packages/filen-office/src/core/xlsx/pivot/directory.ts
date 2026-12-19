@@ -8,7 +8,7 @@ import { intersects } from "../refs/moveRefs"
 import { lastSegment } from "../refs/plan"
 import { MAX_SOURCE_CELLS, openPivot, partBytes, readSource, relationshipsOf, resolveSource, sheetTables } from "./open"
 import { onPivotsMoved, onPivotsRemoved } from "./moves"
-import { pivotArea, readPivotRecords, type PivotDefinition } from "./parts"
+import { pivotArea, readPivotRecords, withDateFilters, type PivotDefinition } from "./parts"
 
 // The workbook's pivot tables as GETPIVOTDATA reads them (sheet/formula/functions/pivotData.ts): each one's area and
 // its records and layout. The areas are read when the tables are first needed; the records only once a formula calls
@@ -194,7 +194,7 @@ async function sheetEntries(document: XlsxDocument, directory: PivotDirectory, s
 
 					const table = await read
 
-					return table === null ? null : { table, layout: definition.layout }
+					return table === null ? null : { table, layout: withDateFilters(definition.layout, table, definition.dateFilters) }
 				})
 			}
 

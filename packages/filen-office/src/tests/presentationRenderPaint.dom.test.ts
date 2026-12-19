@@ -2,7 +2,8 @@
 import { describe, expect, it, vi } from "vitest"
 import { DrawingList, IDENTITY, ItemKind, rgba } from "../core/drawingml/displayList"
 import type { SlideRender } from "../core/presentation/output"
-import { drawingData, renderSlide } from "../core/presentation/render/slide"
+import { drawingDataOf } from "../core/drawingml/data"
+import { renderSlide } from "../core/presentation/render/slide"
 import type { PresentationSessionApi } from "../dom/presentation/protocol"
 import { paintSlide, releaseSlidePictures, SLIDE_PICTURE_BYTES, slidePictureCount } from "../react/presentation/paint/slide"
 import type { PaintedSlide, SlidePaintContext, SlidePainter } from "../react/presentation/SlideView"
@@ -71,6 +72,27 @@ describe("paintSlide", () => {
 		expect(layers[2]?.querySelector<HTMLElement>(".fo-slide-drawing")?.getAttribute("aria-label")).toBe("A chart of the quarter")
 		expect(root.querySelectorAll("svg")).toHaveLength(5)
 		painted.release()
+	})
+
+	it("draws a render on a page of another size: the root at the page, the background stretched over it", () => {
+		const render = fixtureSlideRender(fixtureDeck(), 0)
+		const width = render.background.width
+		const height = render.background.height
+		const painted = paintSlide(render, { ...context(), page: { width: 720, height: 960 } })
+		const root = painted.root as HTMLElement
+		const background = root.querySelector<HTMLElement>(".fo-slide-background")
+
+		expect(root.style.width).toBe("720px")
+		expect(root.style.height).toBe("960px")
+		expect(background?.style.transform).toBe(`scale(${String(720 / width)},${String(960 / height)})`)
+		// The layers keep their own places (a notes page's are at the page's size already).
+		expect(root.querySelectorAll("[data-fo-layer]")).toHaveLength(render.layers.length)
+		painted.release()
+
+		const same = paintSlide(render, context())
+
+		expect((same.root as HTMLElement).querySelector<HTMLElement>(".fo-slide-background")?.style.transform).toBe("")
+		same.release()
 	})
 
 	it("draws glow, blur and extra shadows as filters and a reflection as a masked mirror copy", () => {
@@ -228,6 +250,67 @@ describe("paintSlide", () => {
 		})
 	})
 
+	it("draws an effects-only layer's outer effects without its items, its reflection of them, nothing for the rest", () => {
+		const render = fixtureSlideRender(fixtureDeck(), 0)
+		const layer = (effects: Parameters<DrawingList["addElementEffects"]>[0]["effects"]): SlideRender["layers"][number] => {
+			const list = new DrawingList()
+			const command = list.commandCount
+			const coord = list.coordCount
+
+			list.width = 100
+			list.height = 50
+			list.moveTo(0, 0)
+			list.lineTo(100, 0)
+			list.lineTo(100, 50)
+			list.close()
+			list.effectScope = list.addElementEffects({ effects, parent: -1, x: 0, y: 0, width: 100, height: 50 })
+			list.addItem(
+				ItemKind.PATH,
+				IDENTITY,
+				0,
+				0,
+				100,
+				50,
+				command,
+				coord,
+				list.paint({ kind: "solid", color: rgba("C00000") }),
+				-1,
+				-1,
+				-1,
+				0,
+				0
+			)
+
+			return { ...(render.layers[0] as SlideRender["layers"][number]), drawing: drawingDataOf(list), effectsOnly: true }
+		}
+		const root = paintSlide(
+			{
+				...render,
+				layers: [
+					layer([
+						{ kind: "glow", color: rgba("FFC000"), radius: 6 },
+						{ kind: "softEdge", radius: 4 },
+						{ kind: "reflection", blur: 0, startAlpha: 0.5, endAlpha: 0, endPos: 0.6, distance: 3, direction: 90 }
+					]),
+					layer([{ kind: "softEdge", radius: 4 }])
+				]
+			},
+			context()
+		).root as HTMLElement
+		const [cast, plain] = [...root.querySelectorAll<HTMLElement>(".fo-slide-drawing")]
+		const holder = cast?.querySelector('g[filter^="url(#"]')
+		const filter = cast?.querySelector(`filter[id="${(holder?.getAttribute("filter") ?? "").slice(5, -1)}"]`)
+
+		// The glow alone: the merge holds no content and nothing softens it; the content sits in the filtered holder.
+		expect([...(filter?.querySelectorAll("feMergeNode") ?? [])].map(node => node.getAttribute("in"))).toEqual(["g0"])
+		expect(filter?.querySelector("feComponentTransfer, feMorphology")).toBeNull()
+		expect(holder?.querySelector("[id$='fx-content'] path")).not.toBeNull()
+		// The reflection mirrors the content, beside the holder.
+		expect(holder?.nextElementSibling?.querySelector("use")?.getAttribute("href")).toMatch(/fx-content$/u)
+		// No outer effect: the content does not show.
+		expect(plain?.querySelector("g[opacity='0'] path")).not.toBeNull()
+	})
+
 	it("draws every SVG as a block, so a drawing shorter than a text line is not moved down to the baseline", () => {
 		const render = fixtureSlideRender(fixtureDeck(), 0)
 		const root = paintSlide(render, context()).root as HTMLElement
@@ -264,7 +347,7 @@ describe("paintSlide", () => {
 		const render = fixtureSlideRender(fixtureDeck(), 0)
 		const line: SlideRender = {
 			...render,
-			layers: [{ ...(render.layers[0] as SlideRender["layers"][number]), drawing: drawingData(list), matrix: [1, 0, 0, 1, 10, 20] }]
+			layers: [{ ...(render.layers[0] as SlideRender["layers"][number]), drawing: drawingDataOf(list), matrix: [1, 0, 0, 1, 10, 20] }]
 		}
 		const root = paintSlide(line, context()).root as HTMLElement
 		const holder = root.querySelector<HTMLElement>(".fo-slide-drawing")

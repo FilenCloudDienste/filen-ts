@@ -11,7 +11,18 @@ import {
 	type DecorationKind,
 	type UprightMeasure
 } from "../../text/index"
-import { TURN_FLOATS, TURN_INTS, TurnInt, turnsOf, type TurnAngle } from "./turns"
+import {
+	TURN_FLOATS,
+	TURN_INTS,
+	TurnInt,
+	turnMatrixAt,
+	turnRect,
+	turnsOf,
+	type BoxAngle,
+	type TurnedRect,
+	type TurnMatrix,
+	type WARP
+} from "./turns"
 
 // A page's display list: the text lines of every story on it (core/text layout), plus graphics (fills,
 // borders, rules), placed objects and the paragraphs the lines come from, all in typed arrays. Coordinates
@@ -37,7 +48,10 @@ export const PageGraphic = {
 	// A cell's diagonal border from the box's top left to its bottom right corner (w:tl2br), and from its top
 	// right to its bottom left (w:tr2bl): key is a border key, the line's width the border's.
 	DIAGONAL_DOWN: 6,
-	DIAGONAL_UP: 7
+	DIAGONAL_UP: 7,
+	// A table cell's box on one row, nothing drawn: key is the cell's LaidTables.cellKey. Only layouts for editing
+	// have them (pointing at a cell's edge).
+	CELL: 8
 } as const
 
 export type PageGraphic = (typeof PageGraphic)[keyof typeof PageGraphic]
@@ -55,6 +69,9 @@ export type Layer = (typeof Layer)[keyof typeof Layer]
 
 // Clip rectangles (rows of exact height cut their cells' content): clipFloats x, y, width, height; clipInts
 // the lines [first, end) and objects [first, end) drawn through the clip.
+// A turn record's unused warp map.
+const IDENTITY_MAP: readonly number[] = [1, 0, 0, 1, 0, 0]
+
 export const CLIP_FLOATS = 4
 export const CLIP_INTS = 4
 
@@ -95,7 +112,10 @@ export const SourceFlag = {
 	// SourceMark.ROW).
 	ROW_END: 32,
 	// The paragraph ends a section (not the last): SectionMark << SECTION_SHIFT, how the next section starts.
-	SECTION_MASK: 7 << 6
+	SECTION_MASK: 7 << 6,
+	// The paragraph's East Asian characters lie sideways with its lines in text running top to bottom (a vert text
+	// box): uprightSince leaves them.
+	SIDEWAYS: 512
 } as const
 
 export const SECTION_SHIFT = 6
@@ -352,6 +372,8 @@ export class PageOutput {
 	turnCount = 0
 	turnFloats = new Float32Array(0)
 	turnInts = new Int32Array(0)
+	// Per clip, the turn whose frame its box was laid out in (-1: the page's); toPage() puts it on the page.
+	private clipTurns = new Int32Array(4)
 	// w:lastRenderedPageBreak offsets per source (body paragraphs only), for checks against Word's breaks.
 	sourceBreaks: (readonly number[] | undefined)[] = []
 	// Ranges that keep their place when the page's text moves (moveText): objects positioned on the page or
@@ -377,11 +399,26 @@ export class PageOutput {
 	}
 
 	// What was added since `from` was laid out in the frame of the box (x, y, width, height) and is drawn turned by
-	// `angle` onto it (see layout/turns.ts).
-	addTurn(angle: TurnAngle, x: number, y: number, width: number, height: number, from: OutputMark): void {
+	// `angle` onto it (see layout/turns.ts), or with angle WARP through `map` (a, b, c, d, e, f from the box's top left
+	// corner); the turns and clips added since then lie in its frame. `flags`: TurnFlag.
+	addTurn(
+		angle: BoxAngle | typeof WARP,
+		x: number,
+		y: number,
+		width: number,
+		height: number,
+		from: OutputMark,
+		flags = 0,
+		map: readonly number[] = IDENTITY_MAP
+	): void {
 		if (this.text.lineCount <= from.lines && this.graphicCount <= from.graphics && this.objectCount <= from.objects) return
 
 		const index = this.turnCount
+
+		for (let t = from.turns; t < index; t++)
+			if ((this.turnInts[t * TURN_INTS + TurnInt.PARENT] ?? -1) < 0) this.turnInts[t * TURN_INTS + TurnInt.PARENT] = index
+
+		for (let c = from.clips; c < this.clipCount; c++) if ((this.clipTurns[c] ?? -1) < 0) this.clipTurns[c] = index
 
 		if ((index + 1) * TURN_INTS > this.turnInts.length) {
 			this.turnInts = growI32(this.turnInts, (index + 1) * TURN_INTS)
@@ -395,6 +432,9 @@ export class PageOutput {
 		this.turnFloats[f + 1] = y
 		this.turnFloats[f + 2] = width
 		this.turnFloats[f + 3] = height
+
+		for (let k = 0; k < 6; k++) this.turnFloats[f + 4 + k] = map[k] ?? 0
+
 		this.turnInts[i] = angle
 		this.turnInts[i + 1] = from.lines
 		this.turnInts[i + 2] = this.text.lineCount
@@ -402,7 +442,71 @@ export class PageOutput {
 		this.turnInts[i + 4] = this.graphicCount
 		this.turnInts[i + 5] = from.objects
 		this.turnInts[i + 6] = this.objectCount
+		this.turnInts[i + TurnInt.PARENT] = -1
+		this.turnInts[i + TurnInt.FLAGS] = flags
 		this.turnCount++
+	}
+
+	// Turn `turn`, laid out last over everything since `from`, settled: the objects placed in its frame outside any
+	// turn within it and the clips laid out in its frame or within it are put on the page, where they are drawn
+	// upright (objects) or cut (clips, in page coordinates as painters take them).
+	toPage(turn: number, from: OutputMark): void {
+		const i = turn * TURN_INTS
+		const objectTo = this.turnInts[i + TurnInt.OBJECT_TO] ?? 0
+		const rect: TurnedRect = { x: 0, y: 0, width: 0, height: 0 }
+		const matrix = turnMatrixAt(this.turnFloats, this.turnInts, turn)
+		const inner = turnsOf(turn, this.turnInts, objectTo, TurnInt.OBJECT_FROM)
+
+		for (let o = this.turnInts[i + TurnInt.OBJECT_FROM] ?? 0; o < objectTo; o++) {
+			if ((inner?.[o] ?? -1) >= 0) continue
+
+			const f = o * OBJECT_FLOATS
+
+			turnRect(
+				matrix,
+				this.objectFloats[f] ?? 0,
+				this.objectFloats[f + 1] ?? 0,
+				this.objectFloats[f + 2] ?? 0,
+				this.objectFloats[f + 3] ?? 0,
+				rect
+			)
+			this.objectFloats[f] = rect.x
+			this.objectFloats[f + 1] = rect.y
+			this.objectFloats[f + 2] = rect.width
+			this.objectFloats[f + 3] = rect.height
+		}
+
+		// Its objects are drawn upright now; those of the turns within it keep theirs.
+		this.turnInts[i + TurnInt.OBJECT_FROM] = objectTo
+
+		const matrices = new Map<number, TurnMatrix>()
+
+		for (let c = from.clips; c < this.clipCount; c++) {
+			const owner = this.clipTurns[c] ?? -1
+			const at = owner < 0 ? turn : owner
+			let m = matrices.get(at)
+
+			if (m === undefined) {
+				m = turnMatrixAt(this.turnFloats, this.turnInts, at)
+				matrices.set(at, m)
+			}
+
+			const f = c * CLIP_FLOATS
+
+			turnRect(
+				m,
+				this.clipFloats[f] ?? 0,
+				this.clipFloats[f + 1] ?? 0,
+				this.clipFloats[f + 2] ?? 0,
+				this.clipFloats[f + 3] ?? 0,
+				rect
+			)
+			this.clipFloats[f] = rect.x
+			this.clipFloats[f + 1] = rect.y
+			this.clipFloats[f + 2] = rect.width
+			this.clipFloats[f + 3] = rect.height
+			this.clipTurns[c] = -1
+		}
 	}
 
 	addClip(
@@ -423,6 +527,10 @@ export class PageOutput {
 			this.clipInts = growI32(this.clipInts, (index + 1) * CLIP_INTS)
 			this.clipFloats = growF32(this.clipFloats, (index + 1) * CLIP_FLOATS)
 		}
+
+		if (index + 1 > this.clipTurns.length) this.clipTurns = growI32(this.clipTurns, index + 1)
+
+		this.clipTurns[index] = -1
 
 		const f = index * CLIP_FLOATS
 		const i = index * CLIP_INTS
@@ -492,6 +600,13 @@ export class PageOutput {
 	// Sources [from, to) are text of object `id`'s text box; those of a box inside it keep theirs.
 	ownSources(from: number, to: number, id: number): void {
 		for (let s = from; s < to; s++) if (this.sourceOwners[s] === -1) this.sourceOwners[s] = id
+	}
+
+	// Sources [from, to) keep their East Asian characters sideways (SourceFlag.SIDEWAYS); those of a box inside them
+	// keep their own.
+	keepSideways(from: number, to: number): void {
+		for (let s = from; s < to; s++)
+			if (this.sourceOwners[s] === -1) this.sourceInts[s * SOURCE_INTS + SourceInt.FLAGS] = this.sourceFlags(s) | SourceFlag.SIDEWAYS
 	}
 
 	sourceFlags(source: number): number {
@@ -628,7 +743,16 @@ export class PageOutput {
 		this.graphicCount = Math.min(this.graphicCount, mark.graphics)
 		this.objectCount = Math.min(this.objectCount, mark.objects)
 		this.clipCount = Math.min(this.clipCount, mark.clips)
-		this.turnCount = Math.min(this.turnCount, mark.turns)
+
+		if (mark.turns < this.turnCount) {
+			this.turnCount = mark.turns
+
+			// What lay in a turn taken back lies in the frame it lay in.
+			for (let t = 0; t < this.turnCount; t++)
+				if ((this.turnInts[t * TURN_INTS + TurnInt.PARENT] ?? -1) >= mark.turns) this.turnInts[t * TURN_INTS + TurnInt.PARENT] = -1
+
+			for (let c = 0; c < this.clipCount; c++) if ((this.clipTurns[c] ?? -1) >= mark.turns) this.clipTurns[c] = -1
+		}
 
 		if (mark.sources < this.sourceCount) {
 			this.sourceCount = mark.sources
@@ -719,7 +843,8 @@ export class PageOutput {
 	}
 
 	// East Asian characters on the lines added since `from` stand upright in their sideways text (core/text/upright.ts):
-	// those lines are laid down again with them split out.
+	// those lines are laid down again with them split out. Lines of turns added since, which run their own way, are
+	// left as they are.
 	uprightSince(from: OutputMark, measure: UprightMeasure): void {
 		const text = this.text
 
@@ -728,11 +853,14 @@ export class PageOutput {
 		const tail = new TextLayout()
 		// Only the texts of these lines (by source) are looked through.
 		const texts: string[] = []
+		const inner = this.innerLines(from)
 
 		for (let line = from.lines; line < text.lineCount; line++) {
 			const source = text.lineInts[line * LINE_INTS + LineInt.SOURCE] ?? 0
 
-			texts[source] = this.sourceTexts[source] ?? ""
+			if (inner?.[line - from.lines] !== 1 && (this.sourceFlags(source) & SourceFlag.SIDEWAYS) === 0)
+				texts[source] = this.sourceTexts[source] ?? ""
+
 			copyLine(text, line, tail)
 		}
 
@@ -745,15 +873,55 @@ export class PageOutput {
 		for (let line = 0; line < split.lineCount; line++) copyLine(split, line, text)
 	}
 
+	// Per line since `from`, 1 for one of a turn added since (undefined for none).
+	private innerLines(from: OutputMark): Uint8Array | undefined {
+		if (this.turnCount <= from.turns) return undefined
+
+		const out = new Uint8Array(Math.max(0, this.text.lineCount - from.lines))
+
+		for (let t = from.turns; t < this.turnCount; t++) {
+			const to = Math.min(this.text.lineCount, this.turnInts[t * TURN_INTS + TurnInt.LINE_TO] ?? 0)
+
+			for (let line = Math.max(from.lines, this.turnInts[t * TURN_INTS + TurnInt.LINE_FROM] ?? 0); line < to; line++)
+				out[line - from.lines] = 1
+		}
+
+		return out
+	}
+
 	// Mirrors what was added since `from` across the band [top, top + height): the first line ends up at its bottom
-	// (lines and what they carry move whole; graphics and objects take their mirrored place).
+	// (lines and what they carry move whole; graphics, objects and clips take their mirrored place). A turn added
+	// since is a box mirrored whole: what lies in its frame moves with it.
 	mirrorSince(from: OutputMark, top: number, height: number): void {
 		const text = this.text
 		const sum = 2 * top + height
+		// Per turn since `from`, how far its box moves, set once for the outermost (those lying in no other since).
+		const turnShift: number[] = []
+
+		for (let t = this.turnCount - 1; t >= from.turns; t--) {
+			const parent = this.turnInts[t * TURN_INTS + TurnInt.PARENT] ?? -1
+			const y = this.turnFloats[t * TURN_FLOATS + 1] ?? 0
+
+			turnShift[t - from.turns] =
+				parent > t && parent < this.turnCount
+					? (turnShift[parent - from.turns] ?? 0)
+					: sum - (this.turnFloats[t * TURN_FLOATS + 3] ?? 0) - 2 * y
+		}
+
+		const shiftOf = (owners: Int32Array | undefined, k: number): number | undefined => {
+			const turn = owners?.[k] ?? -1
+
+			return turn >= from.turns ? turnShift[turn - from.turns] : undefined
+		}
+		const lineTurns =
+			this.turnCount > from.turns ? turnsOf(this.turnCount, this.turnInts, text.lineCount, TurnInt.LINE_FROM) : undefined
+
+		for (let t = from.turns; t < this.turnCount; t++)
+			this.turnFloats[t * TURN_FLOATS + 1] = (this.turnFloats[t * TURN_FLOATS + 1] ?? 0) + (turnShift[t - from.turns] ?? 0)
 
 		for (let line = from.lines; line < text.lineCount; line++) {
 			const f = line * LINE_FLOATS
-			const dy = sum - (text.lineFloats[f + 1] ?? 0) - 2 * (text.lineFloats[f] ?? 0)
+			const dy = shiftOf(lineTurns, line) ?? sum - (text.lineFloats[f + 1] ?? 0) - 2 * (text.lineFloats[f] ?? 0)
 
 			text.lineFloats[f] = (text.lineFloats[f] ?? 0) + dy
 			text.lineFloats[f + 2] = (text.lineFloats[f + 2] ?? 0) + dy
@@ -766,16 +934,31 @@ export class PageOutput {
 				text.decorationFloats[d * DECORATION_FLOATS + 1] = (text.decorationFloats[d * DECORATION_FLOATS + 1] ?? 0) + dy
 		}
 
+		const graphicTurns =
+			lineTurns === undefined ? undefined : turnsOf(this.turnCount, this.turnInts, this.graphicCount, TurnInt.GRAPHIC_FROM)
+
 		for (let g = from.graphics; g < this.graphicCount; g++) {
 			const f = g * GRAPHIC_FLOATS
+			const y = this.graphicFloats[f + 1] ?? 0
 
-			this.graphicFloats[f + 1] = sum - (this.graphicFloats[f + 1] ?? 0) - (this.graphicFloats[f + 3] ?? 0)
+			this.graphicFloats[f + 1] = y + (shiftOf(graphicTurns, g) ?? sum - 2 * y - (this.graphicFloats[f + 3] ?? 0))
 		}
+
+		const objectTurns =
+			lineTurns === undefined ? undefined : turnsOf(this.turnCount, this.turnInts, this.objectCount, TurnInt.OBJECT_FROM)
 
 		for (let o = from.objects; o < this.objectCount; o++) {
 			const f = o * OBJECT_FLOATS
+			const y = this.objectFloats[f + 1] ?? 0
 
-			this.objectFloats[f + 1] = sum - (this.objectFloats[f + 1] ?? 0) - (this.objectFloats[f + 3] ?? 0)
+			this.objectFloats[f + 1] = y + (shiftOf(objectTurns, o) ?? sum - 2 * y - (this.objectFloats[f + 3] ?? 0))
+		}
+
+		for (let c = from.clips; c < this.clipCount; c++) {
+			const f = c * CLIP_FLOATS
+			const y = this.clipFloats[f + 1] ?? 0
+
+			this.clipFloats[f + 1] = y + (shiftOf(this.clipTurns, c) ?? sum - 2 * y - (this.clipFloats[f + 3] ?? 0))
 		}
 	}
 
@@ -1024,8 +1207,10 @@ export class PageOutput {
 
 		if (lineMap === null || objectMap === null) return
 
-		this.appendTurns(source, dx, dy, from, to, lineMap, lineStart, graphicMap, graphicStart, objectMap, objectStart)
-
+		const turnMap = this.appendTurns(source, dx, dy, from, to, lineMap, lineStart, graphicMap, graphicStart, objectMap, objectStart)
+		const turnStart = from?.turns ?? 0
+		// A growing output's clips may still lie in the frame of one of its turns (clipTurns).
+		const clipTurns = source instanceof PageOutput ? source.clipTurns : undefined
 		const clipEnd = Math.min(source.clipCount, to?.clips ?? source.clipCount)
 
 		for (let c = from?.clips ?? 0; c < clipEnd; c++) {
@@ -1035,6 +1220,8 @@ export class PageOutput {
 			const objects = remap(objectMap, objectStart, source.clipInts[i + 2] ?? 0, source.clipInts[i + 3] ?? 0)
 
 			if (lines === null && objects === null) continue
+
+			const index = this.clipCount
 
 			this.addClip(
 				(source.clipFloats[f] ?? 0) + dx,
@@ -1046,10 +1233,15 @@ export class PageOutput {
 				objects?.[0] ?? this.objectCount,
 				objects?.[1] ?? this.objectCount
 			)
+
+			const owner = clipTurns?.[c] ?? -1
+
+			if (owner >= turnStart && this.clipCount > index) this.clipTurns[index] = turnMap[owner - turnStart] ?? -1
 		}
 	}
 
-	// The turns of what append() copied, onto the copies (a turn left with nothing copied is dropped).
+	// The turns of what append() copied, onto the copies (a turn left with nothing copied is dropped); the copy of each
+	// source turn from `from`, -1 when dropped.
 	private appendTurns(
 		source: OutputView,
 		dx: number,
@@ -1062,10 +1254,14 @@ export class PageOutput {
 		graphicStart: number,
 		objectMap: Int32Array,
 		objectStart: number
-	): void {
+	): Int32Array {
 		const turnEnd = Math.min(source.turnCount, to?.turns ?? source.turnCount)
+		const turnStart = from?.turns ?? 0
+		const firstTurn = this.turnCount
+		// The copy of each source turn, -1 when dropped.
+		const turnMap = new Int32Array(Math.max(0, turnEnd - turnStart)).fill(-1)
 
-		for (let t = from?.turns ?? 0; t < turnEnd; t++) {
+		for (let t = turnStart; t < turnEnd; t++) {
 			const f = t * TURN_FLOATS
 			const i = t * TURN_INTS
 			const lines = remap(lineMap, lineStart, source.turnInts[i + 1] ?? 0, source.turnInts[i + 2] ?? 0)
@@ -1089,6 +1285,9 @@ export class PageOutput {
 			this.turnFloats[at + 1] = (source.turnFloats[f + 1] ?? 0) + dy
 			this.turnFloats[at + 2] = source.turnFloats[f + 2] ?? 0
 			this.turnFloats[at + 3] = source.turnFloats[f + 3] ?? 0
+
+			for (let k = 4; k < TURN_FLOATS; k++) this.turnFloats[at + k] = source.turnFloats[f + k] ?? 0
+
 			this.turnInts[ints] = source.turnInts[i] ?? 90
 			this.turnInts[ints + 1] = lines?.[0] ?? this.text.lineCount
 			this.turnInts[ints + 2] = lines?.[1] ?? this.text.lineCount
@@ -1096,8 +1295,22 @@ export class PageOutput {
 			this.turnInts[ints + 4] = graphics?.[1] ?? this.graphicCount
 			this.turnInts[ints + 5] = objects?.[0] ?? this.objectCount
 			this.turnInts[ints + 6] = objects?.[1] ?? this.objectCount
+			this.turnInts[ints + TurnInt.PARENT] = t
+			this.turnInts[ints + TurnInt.FLAGS] = source.turnInts[i + TurnInt.FLAGS] ?? 0
+			turnMap[t - turnStart] = index
 			this.turnCount++
 		}
+
+		// The frames the copies lie in: the copies of their source's (a turn's frame comes after it).
+		for (let index = firstTurn; index < this.turnCount; index++) {
+			const t = this.turnInts[index * TURN_INTS + TurnInt.PARENT] ?? -1
+			const parent = source.turnInts[t * TURN_INTS + TurnInt.PARENT] ?? -1
+
+			this.turnInts[index * TURN_INTS + TurnInt.PARENT] =
+				parent >= turnStart && parent < turnEnd ? (turnMap[parent - turnStart] ?? -1) : -1
+		}
+
+		return turnMap
 	}
 }
 

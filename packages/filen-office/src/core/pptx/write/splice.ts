@@ -30,7 +30,19 @@ import {
 	noteSharedDiagramParts,
 	type PackageDiagramData
 } from "./emit/smartart"
-import { URIS, alternateUnit, childElements, sameModel, xfrmXml, type EmitContext, type Pristine } from "./emit/shape"
+import {
+	URIS,
+	alternateUnit,
+	childElements,
+	equationAlternate,
+	equationShape,
+	equationWrapper,
+	sameModel,
+	sameShape,
+	xfrmXml,
+	type EmitContext,
+	type Pristine
+} from "./emit/shape"
 import { slideRoot } from "./emit/slide"
 import { placeTransition } from "./emit/transition"
 import { builtinTableStyleIds, builtinTableStylesPart } from "./emit/table"
@@ -55,7 +67,7 @@ import {
 } from "./parts"
 import { isRawPart, type RawPart } from "../../presentation/edit/ops"
 import { copiedWithoutNotes } from "../../presentation/edit/apply/slide"
-import { galleryDesigns } from "../../presentation/edit/apply/design"
+import { foreignDesigns, galleryDesigns } from "../../presentation/edit/apply/design"
 import { diagramDrawingRelId, diagramRelationshipOwner, notePackageDrawingRel } from "../../presentation/edit/apply/smartart"
 import type { EmitPiece, EmitRequest, EmitResult, PptxPartIndex, PptxSaveInput, PptxSnapshot, PptxSource } from "./types"
 import { normalSlide, type GateExpectation, type NormalSlide } from "./verify"
@@ -693,6 +705,10 @@ class Splice {
 		})
 
 		if (designResult !== undefined) return designResult
+
+		const designEditsResult = await this.designEdits()
+
+		if (designEditsResult !== undefined) return designEditsResult
 
 		const presentationResult = await this.presentation(presentation)
 
@@ -1395,12 +1411,48 @@ class Splice {
 		return undefined
 	}
 
+	// A master the design step added from the markup the session holds (a gallery theme's, or one another deck's slides
+	// brought with Keep Source Formatting): its edits since, and its layouts', written over the added parts under the
+	// relationships the step gave them (an untouched one stays as it was).
+	private async designEdits(): Promise<Refused | undefined> {
+		for (const design of [...galleryDesigns(this.deck).values(), ...foreignDesigns(this.deck).values()]) {
+			if (!this.deck.masters.includes(design.master)) continue
+
+			for (const each of [design.master, ...design.layouts]) {
+				const node = this.deck.nodes.get(each)
+				const name = node === undefined ? "" : zipName(node.part)
+
+				if (node?.src?.format !== "pptx" || !this.writer.isAdded(name) || !this.input.changes.parts.has(node.part)) continue
+
+				const relationships = new Relationships(
+					(await this.writer.loadRelationships(name))
+						.all()
+						.map(relationship => ({ ...relationship, partName: relationship.external ? undefined : relationship.target }))
+				)
+				const refusal = await this.writeFromSource(name, node, modelName(name), relationships, node.src.epoch, false)
+
+				if (refusal !== undefined) return refusal
+			}
+		}
+
+		return undefined
+	}
+
+	// A layout of a master this save's design step adds (a gallery theme's, or a pasted slide's own): related now,
+	// written there.
+	private designLayout(type: string, target: string): boolean {
+		if (relationshipKind(type) !== "slideLayout") return false
+
+		const key = partKey(target)
+
+		return this.deck.layouts.some(ref => partKey(zipName(this.deck.nodes.get(ref)?.part ?? "")) === key)
+	}
+
 	// A slide (or a layout) restored by an undo after the save that removed it, from the parts the session holds
 	// (RawSources.parts: the slide first, then the parts it owned and the shared ones its removal took). Every held part
-	// the slide reaches
-	// is written again under a free name (the notes slide under its node's), with the relationships between them
-	// rewritten; a shared one the package still has with the same bytes is reused. A relationship to a part that is
-	// neither held nor in the package refuses the save (never a dangling relationship); one to a slide gone since
+	// the slide reaches is written again under a free name (the notes slide under its node's), with the relationships
+	// between them rewritten; a shared one the package still has with the same bytes is reused. A relationship to a part
+	// that is neither held nor in the package refuses the save (never a dangling relationship); one to a slide gone since
 	// becomes a "next slide" jump, as a removal writes it. One the source itself lacked (RawPart.absent) is written back
 	// as the source had it.
 	private async addRawSlide(name: string, node: SlideNode, raw: RawPart, layoutPart: string | undefined): Promise<Refused | undefined> {
@@ -1510,7 +1562,7 @@ class Splice {
 					} else if (!writer.exists(target) && inherited(part, target)) {
 						// The source already lacked it when the part was held: written back as it was (gate 2: inherited).
 						writer.inheritedMissing.add(partKey(target))
-					} else if (!writer.exists(target)) {
+					} else if (!writer.exists(target) && !this.designLayout(relationship.type, target)) {
 						if (relationshipKind(relationship.type) !== "slide")
 							return refused("stale", `The restored ${part.name} relates to ${target}, neither held nor in the package`)
 
@@ -1760,7 +1812,15 @@ class Splice {
 				continue
 			}
 
+			// A shape of an equation wrapper is written in place of the whole wrapper (its Fallback goes with it), only
+			// when it changed.
+			const wrapper = equationWrapper(context, shape)
+			const before = pristine.shapes.get(element)
+
+			if (wrapper >= 0 && before !== undefined && sameShape(shape, before)) continue
+
 			if (
+				wrapper < 0 &&
 				dirt.kind === "xfrm" &&
 				sameShapeExceptXfrm(shape, pristine.shapes.get(element)) &&
 				setXfrmAttributes(editor, r, element, shape.xfrm, shape.kind === "grpSp")
@@ -1768,21 +1828,21 @@ class Splice {
 				continue
 
 			const request = { slide: node, shape, touch: { kind: "shape", slide: node.ref, shape: id, dirt } } as const
-			let result = emitPptx(emitFamilyOf(request), request, context)
+			const write = (inner: EmitContext): EmitResult => {
+				const written = emitPptx(emitFamilyOf(request), request, inner)
 
-			if (
-				result.kind === "refused" &&
-				result.reason === "notImplemented" &&
-				sameShapeExceptXfrmAndNv(shape, pristine.shapes.get(element))
-			) {
-				result = emitPptx("shape", request, context)
+				return written.kind === "refused" &&
+					written.reason === "notImplemented" &&
+					sameShapeExceptXfrmAndNv(shape, pristine.shapes.get(element))
+					? emitPptx("shape", request, inner)
+					: written
 			}
-
+			const result = equationShape(context, shape) ? equationAlternate(context, write) : write(context)
 			const markup = markupOf(result)
 
 			if (isRefused(markup)) return markup
 
-			replaceChanged(editor, document, element, assemble(document, markup))
+			replaceChanged(editor, document, wrapper >= 0 ? wrapper : element, assemble(document, markup))
 		}
 
 		this.expect(name, node)
@@ -2117,11 +2177,17 @@ class Splice {
 		if (list >= 0) {
 			editor.append(list, markup)
 		} else {
-			const after = [r.child(root, G.P, "custDataLst"), r.child(root, G.P, "embeddedFontLst"), r.child(root, G.P, "notesSz")].find(
-				node => node >= 0
-			)
+			// CT_Presentation order: notesSz, smartTags, embeddedFontLst, custShowLst, photoAlbum, custDataLst, kinsoku,
+			// defaultTextStyle, modifyVerifier, extLst.
+			const element = `<${q("custShowLst")}>${markup}</${q("custShowLst")}>`
+			const before = ["photoAlbum", "custDataLst", "kinsoku", "defaultTextStyle", "modifyVerifier", "extLst"]
+				.map(local => r.child(root, G.P, local))
+				.find(node => node >= 0)
+			const after = ["embeddedFontLst", "smartTags", "notesSz"].map(local => r.child(root, G.P, local)).find(node => node >= 0)
 
-			if (after !== undefined) editor.insertAfter(after, `<${q("custShowLst")}>${markup}</${q("custShowLst")}>`)
+			if (before !== undefined) editor.insertBefore(before, element)
+			else if (after !== undefined) editor.insertAfter(after, element)
+			else editor.append(root, element)
 		}
 	}
 
@@ -2419,9 +2485,21 @@ function leftOut(type: string): boolean {
 	return LEFT_OUT.has(relationshipKind(type) ?? "") || (MODERN_COMMENT_TYPES.test(type) && type.includes("/2018/"))
 }
 
+// What a copy of a master leaves out for another deck: the slides and the notes and handout masters (its layouts and
+// theme go with it).
+const DESIGN_LEFT_OUT: ReadonlySet<string> = new Set(["notesMaster", "handoutMaster", "slide", "comments", "commentAuthors"])
+
+function designLeftOut(type: string): boolean {
+	return DESIGN_LEFT_OUT.has(relationshipKind(type) ?? "") || (MODERN_COMMENT_TYPES.test(type) && type.includes("/2018/"))
+}
+
 // The parts of a slide a scratch writer wrote (its copy), the slide first: every part it reaches, but for those another
 // deck has its own of (LEFT_OUT, kept as relationships to rewrite there, comments dropped). Model names.
-async function exportedParts(writer: PackageWriter, slide: string): Promise<RawPart[] | Refused> {
+async function exportedParts(
+	writer: PackageWriter,
+	slide: string,
+	skip: (type: string) => boolean = leftOut
+): Promise<RawPart[] | Refused> {
 	const out: RawPart[] = []
 	const queue = [slide]
 	const seen = new Set<string>([partKey(slide)])
@@ -2445,7 +2523,7 @@ async function exportedParts(writer: PackageWriter, slide: string): Promise<RawP
 
 			kept.push(relationship)
 
-			if (relationship.external || leftOut(relationship.type)) continue
+			if (relationship.external || skip(relationship.type)) continue
 
 			const key = partKey(relationship.target)
 
@@ -2477,6 +2555,43 @@ export async function exportSlides(input: PptxSaveInput, refs: readonly SlideRef
 
 	try {
 		return await new Splice(input, writer).export(refs)
+	} catch (error) {
+		if (error instanceof PresentationError) return refused(error.reason, error.message)
+
+		throw error
+	} finally {
+		endDiagramFacts(input.deck)
+	}
+}
+
+// Masters as a save would write a copy of each (the session's edits of them, a theme it applied, the colours or fonts
+// it set), each with every part it reaches but slides and notes masters (its layouts, its theme, their pictures), for
+// slides pasted into another deck with their source formatting. A scratch writer as for exportSlides: a deck with
+// changes is written whole first, a deck without any is read as its package has it.
+export async function exportDesigns(input: PptxSaveInput, masters: readonly SlideNode[]): Promise<RawPart[][] | Refused> {
+	const writer = new PackageWriter(input.source.package, await input.source.package.contentTypes())
+
+	writer.exportFor(input.deck)
+	beginDiagramFacts(input.deck)
+
+	try {
+		if (!input.changes.empty) {
+			const written = await new Splice(input, writer).run()
+
+			if (isRefused(written)) return written
+		}
+
+		const out: RawPart[][] = []
+
+		for (const master of masters) {
+			const parts = await exportedParts(writer, zipName(master.part), designLeftOut)
+
+			if (isRefused(parts)) return parts
+
+			out.push(parts)
+		}
+
+		return out
 	} catch (error) {
 		if (error instanceof PresentationError) return refused(error.reason, error.message)
 

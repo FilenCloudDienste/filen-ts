@@ -8,10 +8,16 @@ export function ribbonShape(commands: SheetRibbonCommands): string {
 		newComment,
 		note,
 		fillSeries,
+		customLists,
 		dataValidation,
 		removeDuplicates,
 		textToColumns,
+		flashFill,
+		subtotal,
+		consolidate,
+		advancedFilter,
 		formatAsTable,
+		editLinks,
 		conditionalFormat,
 		object,
 		editChart
@@ -22,10 +28,16 @@ export function ribbonShape(commands: SheetRibbonCommands): string {
 		flag(newComment !== undefined),
 		note === undefined ? "-" : flag(note.exists) + flag(note.shown),
 		flag(fillSeries !== undefined),
+		flag(customLists !== undefined),
 		flag(dataValidation !== undefined),
 		flag(removeDuplicates !== undefined),
 		flag(textToColumns !== undefined),
+		flag(flashFill !== undefined),
+		flag(subtotal !== undefined),
+		flag(consolidate !== undefined),
+		flag(advancedFilter !== undefined),
 		flag(formatAsTable !== undefined),
+		flag(editLinks !== undefined),
 		flag(conditionalFormat !== undefined),
 		object === undefined ? "-" : flag(object.chart) + flag(object.altText !== undefined) + flag(object.remove !== undefined),
 		flag(editChart !== undefined)
@@ -89,6 +101,12 @@ class RibbonRelay {
 			}
 		}
 
+		if (shown.customLists !== undefined) {
+			commands.customLists = () => {
+				this.commands().customLists?.()
+			}
+		}
+
 		if (shown.dataValidation !== undefined) {
 			commands.dataValidation = () => {
 				this.commands().dataValidation?.()
@@ -107,9 +125,39 @@ class RibbonRelay {
 			}
 		}
 
+		if (shown.flashFill !== undefined) {
+			commands.flashFill = () => {
+				this.commands().flashFill?.()
+			}
+		}
+
+		if (shown.subtotal !== undefined) {
+			commands.subtotal = () => {
+				this.commands().subtotal?.()
+			}
+		}
+
+		if (shown.consolidate !== undefined) {
+			commands.consolidate = () => {
+				this.commands().consolidate?.()
+			}
+		}
+
+		if (shown.advancedFilter !== undefined) {
+			commands.advancedFilter = () => {
+				this.commands().advancedFilter?.()
+			}
+		}
+
 		if (shown.formatAsTable !== undefined) {
 			commands.formatAsTable = () => {
 				this.commands().formatAsTable?.()
+			}
+		}
+
+		if (shown.editLinks !== undefined) {
+			commands.editLinks = () => {
+				this.commands().editLinks?.()
 			}
 		}
 

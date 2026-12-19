@@ -16,11 +16,13 @@ import {
 	TextHyphenator,
 	TextLayout,
 	Wrap,
+	clusterCount,
 	kinsokuLists,
 	kinsokuOf,
 	type Exclusions,
 	type PrepareOptions
 } from "../../text/index"
+import { fitTextWarp } from "../../drawingml/warp"
 import type { DocxModel } from "../model/document"
 import { FieldCharType, Item, RevisionView } from "../model/kinds"
 import type { StoryPart } from "../model/part"
@@ -28,7 +30,17 @@ import type { ListMarker, NumberingCounters } from "../numbering/counter"
 import type { PropsStore } from "../props/store"
 import type { FrameProps, ResolvedBorder, ResolvedParagraphBorders, ResolvedParagraphProps } from "../props/types"
 import type { CellFormat, ParagraphFormat, PropertyResolver } from "../styles/resolve"
-import { BuiltParagraph, ContentBuilder, CountJournal, FieldFlag, pageNumberText, type PageValues, type StoryContext } from "./content"
+import {
+	BuiltParagraph,
+	ContentBuilder,
+	CountJournal,
+	FieldFlag,
+	RubyAlign,
+	pageNumberText,
+	type PageValues,
+	type RubyAnnotation,
+	type StoryContext
+} from "./content"
 import { FieldKind, fieldInfo } from "./fields"
 import {
 	borderInset,
@@ -38,16 +50,30 @@ import {
 	spaceAfter,
 	spaceBefore,
 	type AutoSpacing,
-	type LayoutCompat
+	type LayoutCompat,
+	type PageGeometry
 } from "./geometry"
 import type { NoteNumbering } from "./notes"
 import { ObjectKind, type FloatSpec, type ObjectSizer, type ObjectTable } from "./objects"
 import { PageGraphic, Layer, OBJECT_FLOATS, OBJECT_INTS, OutputMark, PageOutput, Region, SourceFlag } from "./output"
 import { REF_SPAN, refItem, refPart, type LayoutEdits } from "./edits"
-import { borderWidth, modelAuthors, type DecorationTable, type RunStyles } from "./styles"
+import { documentPageColor } from "./pageColor"
+import { borderWidth, charGridOf, darkFill, modelAuthors, type DecorationTable, type RunStyles } from "./styles"
+import type { LaidTables } from "./laidTables"
 import { TableLayout, type TableSnapshot } from "./table"
-import { verticalTurn } from "./turns"
-import { EPSILON, points, twips } from "./units"
+import {
+	WARP,
+	turnMatrix,
+	turnRect,
+	turnWithin,
+	unturnX,
+	unturnY,
+	uprightAscent,
+	verticalTurn,
+	type TurnAngle,
+	type TurnedRect
+} from "./turns"
+import { EPSILON, halfPoints, points, twips } from "./units"
 
 export const FlowStatus = {
 	DONE: 0,
@@ -126,6 +152,14 @@ export interface FootnoteSink {
 const NO_PAGE = new PageOutput()
 
 // Where a flow places content: a column of a page, a table cell, a header, a note or a text box.
+// A section's sideways page (Area.turn, Area.physical, Area.mirrored, Area.shift).
+export interface Sideways {
+	readonly turn: TurnAngle
+	readonly physical: PageFrame
+	readonly mirrored: boolean
+	readonly shift: number
+}
+
 export class Area {
 	page: PageOutput = NO_PAGE
 	region: Region = Region.BODY
@@ -146,6 +180,17 @@ export class Area {
 	footnotes: FootnoteSink | null = null
 	values: PageValues = { page: 1, pageFormat: undefined, numPages: 1, sectionPages: 1 }
 	frame: PageFrame = { width: 816, height: 1056, marginLeft: 96, marginRight: 96, marginTop: 96, marginBottom: 96, odd: true }
+	// The frame is a section's sideways page (layout/turns.ts) drawn turned by `turn` onto `physical`, the page as it
+	// is printed (the frame itself when 0): objects stand upright in it, and floats positioned on the page or its
+	// margins are positioned on `physical`.
+	turn: 0 | TurnAngle = 0
+	physical: PageFrame = this.frame
+	// The sideways frame's lines follow each other left to right (tbLrV): what is laid out in it is mirrored across
+	// its text band before it is turned.
+	mirrored = false
+	// How far a text box's own mirroring moved what is laid out in it across the frame: content at y, `height` tall,
+	// is drawn at `textBand(frame) + shift - y - height` before it is turned when `mirrored`, at `y + shift` otherwise.
+	shift = 0
 	// Changes whenever the area is reused for another column or page.
 	token = 0
 
@@ -165,6 +210,10 @@ export class Area {
 		this.footnotes = from.footnotes
 		this.values = from.values
 		this.frame = from.frame
+		this.turn = from.turn
+		this.physical = from.physical
+		this.mirrored = from.mirrored
+		this.shift = from.shift
 		this.token = from.token
 
 		return this
@@ -195,6 +244,8 @@ export interface EngineInit {
 	readonly recordMaps?: boolean
 	readonly mapParagraph?: (part: StoryPart, paragraph: number) => boolean
 	readonly edits?: LayoutEdits
+	// Where tables' laid-out geometry is kept (layouts for editing).
+	readonly laidTables?: LaidTables
 	// The time DATE and TIME fields show.
 	readonly now: Date
 }
@@ -234,9 +285,16 @@ export class Engine {
 	private readonly scratchCursor = new LayoutCursor()
 	private readonly scanBuilt = new BuiltParagraph()
 	gridPitch = 0
+	// The default paragraph's font size in px (the base of a character grid's pitch), read when first needed.
+	private gridBase = -1
+	// pageDark(), and the edited page colour it was read for.
+	private pageDarkValue: boolean | undefined = undefined
+	private pageDarkKey: string | null | undefined = undefined
 	readonly autoSpacing: AutoSpacing
 	// Unsaved edits laid out in place of their source (see LayoutEdits), read whenever a flow is set up.
 	readonly edits: LayoutEdits | undefined
+	// Tables' laid-out geometry, kept for edits that keep it (see LaidTables); undefined when not editing.
+	readonly laidTables: LaidTables | undefined
 	// What formatting marks need of each source is recorded (PageOutput.markSource): with the maps, in layouts for
 	// editing, where they are shown; a viewer's pages carry none.
 	readonly recordMarks: boolean
@@ -257,6 +315,7 @@ export class Engine {
 		this.compat = init.compat
 		this.tuning = init.tuning
 		this.edits = init.edits
+		this.laidTables = init.laidTables
 		this.recordMarks = init.recordMaps ?? false
 		this.layouter = new ParagraphLayouter(init.styles.table)
 
@@ -296,8 +355,36 @@ export class Engine {
 		})
 	}
 
+	// The document grid of the section laid out from now on: its line pitch and character grid.
+	setGrid(geometry: PageGeometry): void {
+		this.gridPitch = geometry.gridPitch
+
+		if (geometry.charGrid === "none") {
+			this.content.charGrid = null
+
+			return
+		}
+
+		if (this.gridBase < 0) this.gridBase = halfPoints(this.resolver.run(this.resolver.paragraph({}), {}).size)
+
+		this.content.charGrid = charGridOf(geometry.charGrid, geometry.charSpace, this.gridBase)
+	}
+
 	memoKey(part: number, item: number): number {
 		return this.edits?.memoKey?.(part, item) ?? part * REF_SPAN + item
+	}
+
+	// The page colour is dark: automatic text on it turns white (ECMA-376 Part 1 §17.3.2.6), as on any dark fill.
+	// Read again only when an edit changed the colour.
+	pageDark(): boolean {
+		const edited = this.edits?.pageColor
+
+		if (this.pageDarkValue === undefined || this.pageDarkKey !== edited) {
+			this.pageDarkKey = edited
+			this.pageDarkValue = darkFill(documentPageColor(this.model, this.resolver, this.edits))
+		}
+
+		return this.pageDarkValue
 	}
 
 	// Whether the body flow yields now, between two blocks or rows (see yieldAt).
@@ -433,7 +520,9 @@ export class Engine {
 		// Count the last paragraph's space after in the height.
 		trailing = true,
 		// Collects the wrapping floats' obstacles for the page body (headers and footers).
-		bodyExclusions: Exclusions | null = null
+		bodyExclusions: Exclusions | null = null,
+		// `frame` is a section's sideways page (notes on it).
+		sideways: Sideways | null = null
 	): number {
 		const part = story.part
 		const root = this.model.stories[story.story]
@@ -454,6 +543,10 @@ export class Engine {
 		area.bottom = Infinity
 		area.values = values
 		area.frame = frame
+		area.turn = sideways?.turn ?? 0
+		area.physical = sideways?.physical ?? frame
+		area.mirrored = sideways?.mirrored ?? false
+		area.shift = sideways?.shift ?? 0
 		area.bodyExclusions = bodyExclusions
 		area.token = nextToken()
 		flow.run(area)
@@ -669,7 +762,8 @@ export class BlockFlow {
 	// Fonts that are missing suspend the flow (otherwise layout goes on with what resolves).
 	readonly suspendable: boolean
 	cell: CellFormat | undefined = undefined
-	// The fill behind the container (its cell's or table's, else an outer one's) is dark: see ContentBuilder.build.
+	// The fill behind the container (its cell's or table's, else an outer one's, else the page's) is dark: see
+	// ContentBuilder.build.
 	darkFill = false
 	// For formatting marks (set after setContainer, setRange or setRefs, which clear them): the SourceFlag bits of the
 	// source of the container's last paragraph (a cell's end, a section's break) and of its first (a row's last cell
@@ -726,6 +820,7 @@ export class BlockFlow {
 	// A float of the pending paragraph is placed against its anchor's line or character.
 	private anchoring = false
 	private hitTester: HitTester | undefined = undefined
+	private readonly turnedBox: TurnedRect = { x: 0, y: 0, width: 0, height: 0 }
 	// Output before a float or frame that keeps its place on the page (PageOutput.pin).
 	private readonly pinMark = new OutputMark()
 	private readonly floatArea = new Area()
@@ -764,7 +859,7 @@ export class BlockFlow {
 
 		this.part = part
 		this.cell = cell
-		this.darkFill = false
+		this.darkFill = this.pageFillDark()
 		this.clearMarks()
 		this.count = 0
 
@@ -792,7 +887,7 @@ export class BlockFlow {
 
 		this.part = part
 		this.cell = undefined
-		this.darkFill = false
+		this.darkFill = this.pageFillDark()
 		this.clearMarks()
 		this.count = 0
 
@@ -805,6 +900,12 @@ export class BlockFlow {
 		this.reset()
 
 		return this
+	}
+
+	// What lies behind a container before its own fill: the page, but for a text box's (its shape is taken to have the
+	// light fill text boxes are given by default).
+	private pageFillDark(): boolean {
+		return this.region !== Region.TEXTBOX && this.engine.pageDark()
 	}
 
 	// Blocks [from, to) of another flow, as it lays them out.
@@ -980,7 +1081,18 @@ export class BlockFlow {
 					: { ...began, numPages: area.values.numPages, sectionPages: area.values.sectionPages }
 
 		this.noteRefs = engine.notes.pageRefCount
-		engine.content.build(this.story, parts, items, formats, area.width, values, this.built, this.darkFill)
+		engine.content.uprightObjects = area.turn !== 0
+		engine.content.build(
+			this.story,
+			parts,
+			items,
+			formats,
+			area.width,
+			values,
+			this.built,
+			this.darkFill,
+			this.cell?.props.fitText === true
+		)
 		this.builtValues = values
 		this.builtWidth = area.width
 		this.pageFields = undefined
@@ -1016,7 +1128,18 @@ export class BlockFlow {
 		const { items, parts, formats } = this.group()
 
 		this.noteRefs = engine.notes.pageRefCount
-		engine.content.build(this.story, parts, items, formats, area.width, area.values, built, this.darkFill)
+		engine.content.uprightObjects = area.turn !== 0
+		engine.content.build(
+			this.story,
+			parts,
+			items,
+			formats,
+			area.width,
+			area.values,
+			built,
+			this.darkFill,
+			this.cell?.props.fitText === true
+		)
 		this.builtValues = area.values
 		this.builtWidth = area.width
 		this.pageFields = undefined
@@ -1054,7 +1177,18 @@ export class BlockFlow {
 
 		this.renote = false
 		this.noteRefs = engine.notes.pageRefCount
-		engine.content.build(this.story, parts, items, formats, area.width, this.builtValues ?? area.values, this.built, this.darkFill)
+		engine.content.uprightObjects = area.turn !== 0
+		engine.content.build(
+			this.story,
+			parts,
+			items,
+			formats,
+			area.width,
+			this.builtValues ?? area.values,
+			this.built,
+			this.darkFill,
+			this.cell?.props.fitText === true
+		)
 		parts.length = 0
 		formats.length = 0
 		this.builtValues ??= area.values
@@ -1635,7 +1769,18 @@ export class BlockFlow {
 			const { items, parts, formats } = this.group()
 
 			this.noteRefs = engine.notes.pageRefCount
-			engine.content.build(this.story, parts, items, formats, area.width, area.values, built, this.darkFill)
+			engine.content.uprightObjects = area.turn !== 0
+			engine.content.build(
+				this.story,
+				parts,
+				items,
+				formats,
+				area.width,
+				area.values,
+				built,
+				this.darkFill,
+				this.cell?.props.fitText === true
+			)
 			// The scratch is module-wide: emptied, so a long-lived worker keeps no closed document's parts.
 			parts.length = 0
 			formats.length = 0
@@ -1984,13 +2129,21 @@ export class BlockFlow {
 			this.anchorAt[k * 2 + 1] = character
 
 			const f = index * OBJECT_FLOATS
-			const width = objects.widths[id] ?? 0
-			const height = objects.heights[id] ?? 0
-			const x = horizontalPosition(spec, area, width, character)
-			const y =
+			const turned = area.turn !== 0
+			const width = (turned ? objects.heights[id] : objects.widths[id]) ?? 0
+			const height = (turned ? objects.widths[id] : objects.heights[id]) ?? 0
+			let x = horizontalPosition(spec, area, width, character)
+			let y =
 				spec.verticalFrom === "line"
 					? this.keptOnPage(area, spec, verticalPosition(spec, area, lineTop, height), height, paragraphTop)
 					: (page.objectFloats[f + 1] ?? 0)
+
+			if (turned) {
+				const box = this.physicalBox(area, spec, x, y, width, height)
+
+				x = box.x
+				y = box.y
+			}
 
 			// Positions are stored as float32.
 			if (Math.abs(x - (page.objectFloats[f] ?? 0)) < 0.01 && Math.abs(y - (page.objectFloats[f + 1] ?? 0)) < 0.01) continue
@@ -2034,7 +2187,8 @@ export class BlockFlow {
 			wordWrap: props.wordWrap,
 			hyphenator,
 			hyphenationZone: engine.compat.hyphenationZone,
-			hyphenLimit: engine.compat.hyphenLimit
+			hyphenLimit: engine.compat.hyphenLimit,
+			...(this.built.rubyRanges.length > 0 ? { keepTogether: this.built.rubyRanges } : {})
 		}
 	}
 
@@ -2156,7 +2310,50 @@ export class BlockFlow {
 				(text.lineFloats[(start + placed - 1) * LINE_FLOATS] ?? 0) + (text.lineFloats[(start + placed - 1) * LINE_FLOATS + 1] ?? 0)
 			)
 
+		if (this.built.rubies.length > 0) this.rubyLines(area, start, placed)
 		if (this.built.boxedObjects.length > 0) this.inlineBoxes(area, start, placed)
+	}
+
+	// The annotations of the rubies whose base text starts on lines [start, start + placed), each a line of its own
+	// over its base (generated text, no paragraph of its own), its baseline `raise` above the base line's.
+	private rubyLines(area: Area, start: number, placed: number): void {
+		const page = area.page
+		const text = page.text
+		const built = this.built
+		const rubies = built.rubies
+		const hitTester = (this.hitTester ??= new HitTester(this.engine.layouter.styles))
+		// Rubies and lines both run in text order: one cursor walks the rubies, found first by bisection.
+		let next = 0
+		let high = rubies.length
+
+		if (placed > 0) {
+			const first = text.lineInts[start * LINE_INTS + LineInt.TEXT_START] ?? 0
+
+			while (next < high) {
+				const middle = (next + high) >>> 1
+
+				if ((rubies[middle]?.start ?? 0) < first) next = middle + 1
+				else high = middle
+			}
+		}
+
+		for (let line = start; line < start + placed && next < rubies.length; line++) {
+			const from = text.lineInts[line * LINE_INTS + LineInt.TEXT_START] ?? 0
+			const to = text.lineInts[line * LINE_INTS + LineInt.TEXT_END] ?? 0
+			const baseline = text.lineFloats[line * LINE_FLOATS + 2] ?? 0
+
+			for (; next < rubies.length; next++) {
+				const ruby = rubies[next]
+
+				if (ruby === undefined || ruby.start >= to) break
+				if (ruby.start < from) continue
+
+				const a = hitTester.xAtOffset(text, line, built.text, ruby.start)
+				const b = hitTester.xAtOffset(text, line, built.text, Math.min(ruby.end, to))
+
+				rubyLine(page, ruby, Math.min(a, b), Math.max(a, b), baseline - ruby.raise)
+			}
+		}
 	}
 
 	// Text boxes inside inline objects on lines [start, start + placed).
@@ -2178,8 +2375,12 @@ export class BlockFlow {
 				if (!this.built.boxedObjects.includes(id)) continue
 
 				const x = text.fragmentFloats[k * FRAGMENT_FLOATS] ?? 0
+				const ascent =
+					area.turn === 0
+						? (objects.ascents[id] ?? 0)
+						: uprightAscent(objects.widths[id] ?? 0, objects.heights[id] ?? 0, objects.ascents[id] ?? 0)
 
-				this.textboxes(area, id, x, baseline - (objects.ascents[id] ?? 0), this.behindText(area))
+				this.textboxes(area, id, x, baseline - ascent, this.behindText(area))
 			}
 		}
 	}
@@ -2195,20 +2396,48 @@ export class BlockFlow {
 		const engine = this.engine
 		const objects = engine.objects
 		const stories = objects.textboxes[id]
-		const insets = objects.insets[id] ?? [0, 0, 0, 0]
+		// An upright box in a section's sideways frame (Area.turn): its sides and the way its text runs as the page
+		// shows them, turned into the frame.
+		const sideways = area.turn !== 0
+		const insets = frameInsets(objects.insets[id] ?? NO_INSETS, area.turn, area.mirrored)
 
 		if (stories === undefined || engine.boxDepth >= MAX_BOX_DEPTH) return
 
-		const across = (objects.widths[id] ?? 0) - (insets[0] ?? 0) - (insets[2] ?? 0)
+		const across = ((sideways ? objects.heights[id] : objects.widths[id]) ?? 0) - (insets[0] ?? 0) - (insets[2] ?? 0)
 		const vertical = objects.verticals[id]
-		const turn = verticalTurn(vertical)
-		const tall = (objects.heights[id] ?? 0) - (insets[1] ?? 0) - (insets[3] ?? 0)
+		const turn = turnWithin(verticalTurn(vertical), area.turn)
+		const tall = ((sideways ? objects.widths[id] : objects.heights[id]) ?? 0) - (insets[1] ?? 0) - (insets[3] ?? 0)
 		// Sideways text runs along the box's height (layout/turns.ts).
-		const width = turn === 0 ? across : tall
+		const width = turn === 0 || turn === 180 ? across : tall
+		// eaVert and mongolianVert keep East Asian characters upright; mongolianVert's lines follow each other left to
+		// right.
+		const upright = vertical === "eaVert" || vertical === "mongolianVert"
+		const leftToRight = vertical === "mongolianVert"
+		// Text running the way of a section's sideways frame is laid out in that frame, as the frame's own lines are:
+		// objects upright, floats placed as the page shows them (`mirrored`: its lines end up left to right once the box
+		// and the section have mirrored them; `shift`: the box mirrors them across its own band first when its lines run
+		// the other way than the section's).
+		const boxTop = y + (insets[1] ?? 0)
+		const boxBand = 2 * boxTop + tall
+		const withFrame: Sideways | null =
+			area.turn !== 0 && turn === 0
+				? {
+						turn: area.turn,
+						physical: area.physical,
+						mirrored: leftToRight,
+						shift:
+							leftToRight === area.mirrored
+								? area.shift
+								: leftToRight
+									? boxBand + area.shift - textBand(area.frame)
+									: textBand(area.frame) + area.shift - boxBand
+					}
+				: null
 		const firstSource = area.page.sourceCount
 		const outer = engine.boxBehindText
-		const boxTop = y + (insets[1] ?? 0)
-		const mark = turn === 0 ? undefined : area.page.mark(new OutputMark())
+		// WordArt text runs across the page as laid out; sideways text is drawn straight (warpApproximation reports it).
+		const warp = verticalTurn(vertical) === 0 ? objects.warps[id] : undefined
+		const mark = turn === 0 && withFrame === null && warp === undefined ? undefined : area.page.mark(new OutputMark())
 		let top = boxTop
 
 		engine.boxBehindText = behind
@@ -2232,7 +2461,10 @@ export class BlockFlow {
 					area.frame,
 					x + (insets[0] ?? 0),
 					top,
-					width
+					width,
+					true,
+					null,
+					withFrame
 				)
 			}
 		} finally {
@@ -2240,12 +2472,40 @@ export class BlockFlow {
 			engine.boxDepth--
 		}
 
-		if (mark !== undefined && turn !== 0) {
-			const page = area.page
+		const page = area.page
 
-			// eaVert and mongolianVert keep East Asian characters upright; mongolianVert's lines run left to right.
-			if (vertical === "eaVert" || vertical === "mongolianVert") page.uprightSince(mark, engine.styles.table)
-			if (vertical === "mongolianVert") page.mirrorSince(mark, boxTop, across)
+		// The warp's fit, drawn through before the box's own turn.
+		if (warp !== undefined && mark !== undefined) {
+			const left = x + (insets[0] ?? 0)
+			const room = turn === 0 || turn === 180 ? tall : across
+			const table = engine.styles.table
+			const fit = fitTextWarp(
+				warp,
+				page.text,
+				mark.lines,
+				page.text.lineCount,
+				{
+					ascent: style =>
+						style < 0 || style >= table.count ? undefined : (table.ascent[style] ?? 0) + (table.shift[style] ?? 0),
+					descent: style =>
+						style < 0 || style >= table.count ? undefined : (table.descent[style] ?? 0) - (table.shift[style] ?? 0)
+				},
+				width,
+				room,
+				left,
+				boxTop
+			)
+			if (fit !== undefined) page.addTurn(WARP, left, boxTop, width, room, mark, 0, fit.matrix)
+		}
+
+		if (mark !== undefined && withFrame !== null) {
+			// Its lines are the frame's: the section stands their East Asian characters upright when its text runs top
+			// to bottom, and mirrors them across its text band when its lines follow each other left to right.
+			if (!upright) page.keepSideways(firstSource, page.sourceCount)
+			if (leftToRight !== area.mirrored) page.mirrorSince(mark, boxTop, tall)
+		} else if (mark !== undefined && turn !== 0) {
+			if (upright) page.uprightSince(mark, engine.styles.table)
+			if (leftToRight) page.mirrorSince(mark, boxTop, turn === 180 ? tall : across)
 
 			page.addTurn(turn, x + (insets[0] ?? 0), boxTop, across, tall, mark)
 		}
@@ -2300,17 +2560,20 @@ export class BlockFlow {
 
 		for (let k = 0; k < floats.length; k++) {
 			const id = floats[k] ?? -1
-			const spec = objects.floats[id]
+			const given = objects.floats[id]
 
 			this.floatObjects.push(-1)
 			this.floatWraps.push(0)
 
-			if (spec === undefined) continue
+			if (given === undefined) continue
 
-			const width = objects.widths[id] ?? 0
-			const height = objects.heights[id] ?? 0
+			// Upright in a section's sideways frame (Area.turn): its height runs along the lines.
+			const turned = area.turn !== 0
+			const spec = area.turn === 0 ? given : turnedSpec(given, area.turn, area.mirrored)
+			const width = (turned ? objects.heights[id] : objects.widths[id]) ?? 0
+			const height = (turned ? objects.widths[id] : objects.heights[id]) ?? 0
 			const lineTop = this.anchorAt[k * 2] ?? Number.NaN
-			const x = horizontalPosition(spec, area, width, this.anchorAt[k * 2 + 1] ?? Number.NaN)
+			let x = horizontalPosition(spec, area, width, this.anchorAt[k * 2 + 1] ?? Number.NaN)
 
 			if (byAnchorLine(spec)) this.anchoring = true
 
@@ -2327,6 +2590,13 @@ export class BlockFlow {
 			const pinned = !followsAnchor(spec) && ((area.region === Region.BODY && !wraps) || area.region === Region.FOOTER)
 			const mark = pinned ? area.page.mark(this.pinMark) : null
 			let y = verticalPosition(spec, area, spec.verticalFrom === "line" && !Number.isNaN(lineTop) ? lineTop : paragraphTop, height)
+
+			if (turned) {
+				const box = this.physicalBox(area, spec, x, y, width, height)
+
+				x = box.x
+				y = box.y
+			}
 
 			y = this.keptOnPage(area, spec, y, height, paragraphTop)
 
@@ -2364,6 +2634,38 @@ export class BlockFlow {
 		const onPage = this.engine.compat.floatsOnAnchorPage && area.region === Region.BODY && !area.inTable && area.breaks
 
 		return onPage && followsAnchor(spec) && y + height > area.frame.height ? Math.max(area.frame.height - height, paragraphTop) : y
+	}
+
+	// A float positioned at (x, y) in a section's sideways frame (Area.turn), `width` by `height` there: its box in
+	// the frame, an axis positioned on the page or its margins positioned on the page as printed instead (the
+	// frame's lines are mirrored before they are turned when they follow each other left to right).
+	private physicalBox(area: Area, spec: FloatSpec, x: number, y: number, width: number, height: number): TurnedRect {
+		const physical = area.physical
+		const frame = area.frame
+		const m = turnMatrix(area.turn, 0, 0, physical.width, physical.height)
+		// Where the frame draws it across its text band (Area.mirrored, Area.shift).
+		const sum = textBand(frame) + area.shift
+		const box = turnRect(m, x, area.mirrored ? sum - y - height : y + area.shift, width, height, this.turnedBox)
+		const inCell = area.inTable && spec.layoutInCell
+
+		if (onPageHorizontally(spec) && !(inCell && (spec.horizontalFrom === "page" || spec.horizontalFrom === "margin")))
+			box.x = horizontalPosition(spec, area, box.width, Number.NaN, physical)
+
+		if (!followsAnchor(spec) && !(inCell && (spec.verticalFrom === "page" || spec.verticalFrom === "margin")))
+			box.y = verticalPosition(spec, area, 0, box.height, physical)
+
+		const x0 = unturnX(m, box.x, box.y)
+		const y0 = unturnY(m, box.x, box.y)
+		const x1 = unturnX(m, box.x + box.width, box.y + box.height)
+		const y1 = unturnY(m, box.x + box.width, box.y + box.height)
+		const top = Math.min(y0, y1)
+
+		box.x = Math.min(x0, x1)
+		box.y = area.mirrored ? sum - top - height : top - area.shift
+		box.width = width
+		box.height = height
+
+		return box
 	}
 
 	// Paragraphs in a frame (w:framePr other than drop caps; neighbours with the same frame share it): laid
@@ -2891,8 +3193,7 @@ function sameFrame(a: FrameProps | undefined, b: FrameProps): boolean {
 }
 
 // `character`: the anchor character's x for ST_RelFromH character (NaN until its line is laid out: the column then).
-function horizontalPosition(spec: FloatSpec, area: Area, width: number, character: number): number {
-	const frame = area.frame
+function horizontalPosition(spec: FloatSpec, area: Area, width: number, character: number, frame = area.frame): number {
 	let start: number
 	let size: number
 
@@ -2971,8 +3272,96 @@ function followsAnchor(spec: FloatSpec): boolean {
 	}
 }
 
-function verticalPosition(spec: FloatSpec, area: Area, paragraphTop: number, height: number): number {
-	const frame = area.frame
+// Placed across the page or its margins horizontally (ST_RelFromH), whatever text anchors it.
+function onPageHorizontally(spec: FloatSpec): boolean {
+	switch (spec.horizontalFrom) {
+		case "page":
+		case "margin":
+		case "leftMargin":
+		case "rightMargin":
+		case "insideMargin":
+		case "outsideMargin":
+			return true
+		default:
+			return false
+	}
+}
+
+const NO_INSETS: readonly number[] = [0, 0, 0, 0]
+
+// The top plus the bottom of a section's sideways frame's text band: a frame mirrored across it (Area.mirrored)
+// draws content at y, `height` tall, at this minus y minus `height`.
+function textBand(frame: PageFrame): number {
+	return frame.marginTop + frame.height - frame.marginBottom
+}
+
+// A box's insets (left, top, right, bottom) as the sides of a section's sideways frame turned by `turn` meet them:
+// at 90 the frame's left is the page's top and its top the page's right; at 270 its left is the bottom, its top the
+// left. A frame whose lines follow each other left to right (`mirrored`) has its top and bottom the other way round.
+function frameInsets(insets: readonly number[], turn: 0 | TurnAngle, mirrored: boolean): readonly number[] {
+	if (turn === 0) return insets
+
+	const [left = 0, top = 0, right = 0, bottom = 0] = insets
+
+	if (turn === 90) return mirrored ? [top, left, bottom, right] : [top, right, bottom, left]
+
+	return mirrored ? [bottom, right, top, left] : [bottom, left, top, right]
+}
+
+// By turn (90, 270) and mirroring.
+const turnedSpecs = [
+	new WeakMap<FloatSpec, FloatSpec>(),
+	new WeakMap<FloatSpec, FloatSpec>(),
+	new WeakMap<FloatSpec, FloatSpec>(),
+	new WeakMap<FloatSpec, FloatSpec>()
+]
+
+// A float's wrapping as a section's sideways frame turned by `turn` (`mirrored`: see frameInsets) meets it: its
+// distances from the text by the frame's sides (frameInsets), its wrap polygon turned into the frame, and text on
+// both sides of it along the lines (its own sides lie across them).
+function turnedSpec(spec: FloatSpec, turn: TurnAngle, mirrored: boolean): FloatSpec {
+	const cache = turnedSpecs[(turn === 90 ? 0 : 2) + (mirrored ? 1 : 0)] as WeakMap<FloatSpec, FloatSpec>
+	let turned = cache.get(spec)
+
+	if (turned === undefined) {
+		const [distLeft = 0, distTop = 0, distRight = 0, distBottom = 0] = frameInsets(
+			[spec.distLeft, spec.distTop, spec.distRight, spec.distBottom],
+			turn,
+			mirrored
+		)
+		const polygon = spec.polygon
+		let points: number[] | undefined
+
+		if (polygon !== undefined) {
+			points = []
+
+			// A point at (u, v) of the box on the page lies at (v, 1 - u) of it in a frame turned by 90, (1 - v, u) by
+			// 270; mirroring takes its second coordinate across.
+			for (let k = 0; k + 1 < polygon.length; k += 2) {
+				const u = polygon[k] ?? 0
+				const v = polygon[k + 1] ?? 0
+				const across = turn === 90 ? 1 - u : u
+
+				points.push(turn === 90 ? v : 1 - v, mirrored ? 1 - across : across)
+			}
+		}
+
+		turned = {
+			...spec,
+			distLeft,
+			distTop,
+			distRight,
+			distBottom,
+			wrapText: spec.wrapText === "largest" ? "largest" : "bothSides",
+			polygon: points
+		}
+		cache.set(spec, turned)
+	}
+
+	return turned
+}
+
+function verticalPosition(spec: FloatSpec, area: Area, paragraphTop: number, height: number, frame = area.frame): number {
 	let start: number
 	let size: number
 
@@ -3023,4 +3412,50 @@ export function entersBlocks(kind: number, view: RevisionView): boolean {
 		((kind === Item.Insertion || kind === Item.MoveTo) && view !== RevisionView.Original) ||
 		((kind === Item.Deletion || kind === Item.MoveFrom) && view !== RevisionView.Final)
 	)
+}
+
+// One ruby annotation as a line over its base text [left, right) (px), on `baseline`: w:rubyAlign places it, the
+// distributed alignments spreading its characters over a wider base.
+function rubyLine(page: PageOutput, ruby: RubyAnnotation, left: number, right: number, baseline: number): void {
+	const text = page.text
+	// Letter spacing applies per grapheme cluster, as the text engine spaces them.
+	const characters = clusterCount(ruby.text, 0, ruby.text.length)
+	const room = right - left - ruby.width
+	let x = left + room / 2
+	let spacing = 0
+
+	if (ruby.align === RubyAlign.START) x = left
+	else if (ruby.align === RubyAlign.END) x = right - ruby.width
+	else if (room > 0 && ruby.align === RubyAlign.DISTRIBUTE_LETTER && characters > 1) {
+		spacing = room / (characters - 1)
+		x = left
+	} else if (room > 0 && ruby.align === RubyAlign.DISTRIBUTE_SPACE) {
+		spacing = room / characters
+		x = left + spacing / 2
+	}
+
+	const source = page.addSource(Region.GENERATED, -1, -1, 0, ruby.text)
+	const pieces = ruby.pieces
+
+	text.addLine(
+		baseline - ruby.ascent,
+		ruby.ascent + ruby.descent,
+		baseline,
+		x,
+		// The spacing after the last character lies past the annotation's end.
+		ruby.width + spacing * (characters - 1),
+		0,
+		ruby.text.length,
+		0,
+		source
+	)
+
+	for (let k = 0; k + 3 < pieces.length; k += 4) {
+		const pieceStart = pieces[k] ?? 0
+		const pieceEnd = pieces[k + 1] ?? 0
+		const width = (pieces[k + 3] ?? 0) + spacing * (clusterCount(ruby.text, pieceStart, pieceEnd) - (k + 4 >= pieces.length ? 1 : 0))
+
+		text.addFragment(x, width, 0, spacing, pieceStart, pieceEnd, pieces[k + 2] ?? 0, FragmentKind.TEXT, 0)
+		x += width
+	}
 }

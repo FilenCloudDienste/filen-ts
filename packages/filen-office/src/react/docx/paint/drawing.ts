@@ -26,6 +26,7 @@ import {
 	averageColor,
 	blockTop,
 	bodyFrame,
+	bodyWarp,
 	clamp,
 	finite,
 	fontFamilyOf,
@@ -33,13 +34,12 @@ import {
 	index,
 	insetOf,
 	invert,
-	lineBaseline,
-	linePieces,
 	matrixOf,
 	MAX_COORD,
 	mixRgba,
 	mod,
 	modify,
+	placeLines,
 	presetDashes,
 	PX_PER_PT,
 	rgbaOf,
@@ -68,6 +68,9 @@ export interface DrawingPaintContext {
 	// The advance width (px) of `text` in a CSS font shorthand, for text the renderer wraps (NaN: estimated);
 	// a canvas of `document` without it.
 	measureText?(text: string, font: string): number
+	// Only the outer effects (shadows, glows, reflections) of the drawing's outermost nested elements are drawn, never
+	// its items: a slide layer cast across a cut (SlideLayer.effectsOnly).
+	readonly elementEffectsOnly?: boolean
 }
 
 // One measuring context per document, made when first asked for (null: the document has none); a document gone takes
@@ -337,7 +340,9 @@ class Painter {
 		// The surface the drawing starts on (white under a metafile's raster operations).
 		const background = typeof data.background === "number" ? rgbaOf(data.background) : undefined
 
-		if (background !== undefined && width > 0 && height > 0) {
+		const effectsOnly = this.context.elementEffectsOnly === true
+
+		if (!effectsOnly && background !== undefined && width > 0 && height > 0) {
 			const surface = this.el("rect")
 
 			surface.setAttribute("width", fmt(width))
@@ -362,7 +367,7 @@ class Painter {
 		// The open groups of nested elements' effects, outermost first (each element's items are consecutive), and every
 		// such group made; clip groups open inside the innermost.
 		const effectGroups: { entry: number; group: SVGGElement }[] = []
-		const effected: { entry: number; group: SVGGElement }[] = []
+		const effected: { entry: number; group: SVGGElement; outermost: boolean }[] = []
 
 		for (let item = 0; item < count; item++) {
 			const i = item * ITEM_INTS
@@ -395,6 +400,10 @@ class Painter {
 			if (chain === undefined) continue
 
 			const effectChain = itemEffects === null ? EMPTY_CHAIN : this.effectChain(index(itemEffects[item]))
+
+			// Effects alone: an item no element holds draws nothing.
+			if (effectsOnly && effectChain.length === 0) continue
+
 			let sharedEffects = 0
 
 			while (
@@ -412,7 +421,7 @@ class Painter {
 
 					;(effectGroups[k - 1]?.group ?? root).appendChild(opened.group)
 					effectGroups.push(opened)
-					effected.push(opened)
+					effected.push({ ...opened, outermost: k === 0 })
 				}
 
 				open.length = 0
@@ -488,11 +497,14 @@ class Painter {
 
 		const entries = Array.isArray(data.elementEffects) ? data.elementEffects : []
 
-		for (const { entry, group } of effected) {
+		for (const { entry, group, outermost } of effected) {
 			const effects = entries[entry]
 
+			// Effects alone: an inner element's lie within its outermost element's items, which are not drawn.
+			if (effectsOnly && !outermost) continue
+
 			if (effects !== undefined && effects !== null && typeof effects === "object")
-				paintElementEffects(group, effects.effects, effects, `${this.id("e")}-`, this.defs())
+				paintElementEffects(group, effects.effects, effects, `${this.id("e")}-`, this.defs(), effectsOnly)
 		}
 	}
 
@@ -1946,56 +1958,45 @@ class Painter {
 
 			return (Number.isFinite(measured) && measured >= 0 ? measured : value.length * px * 0.55) + letter
 		}
-		const frame = bodyFrame(body, text.paragraphs, this.box(f), this.runs, measure)
+		const box = this.box(f)
+		const frame = bodyFrame(body, text.paragraphs, box, this.runs, measure)
 
 		if (frame === null) return undefined
 
-		const { left, right, rotation, cx, cy, scale, columnStep } = frame
-		let cursor = frame.top
-		let column = 0
+		const { rotation, cx, cy, scale } = frame
+		const lines = placeLines(frame, measure)
+		const warp = bodyWarp(text.warp, lines, box, body.vertical)
 		const group = this.el("g")
 		let transform = this.transform(f)
 
 		if (rotation !== 0) transform += `${transform === "" ? "" : " "}rotate(${fmt(rotation)} ${fmt(cx)} ${fmt(cy)})`
+		// The warp's fit is applied to the text first, then the body's rotation and the item's transform.
+		if (warp !== undefined) transform += `${transform === "" ? "" : " "}matrix(${warp.map(fmt).join(" ")})`
 		if (transform !== "") group.setAttribute("transform", transform)
 
-		for (const line of frame.lines) {
-			if (line.column !== column) {
-				column = line.column
-				cursor = frame.top
+		for (const { baseline, pieces } of lines) {
+			if (pieces.length === 0) continue
+
+			// Each piece at its measured place, so the browser's own layout cannot move the wrap.
+			const element = this.el("text")
+
+			element.setAttributeNS(XML_NS, "xml:space", "preserve")
+
+			for (const piece of pieces) {
+				const run = piece.run
+				const span = pieces.length === 1 ? element : this.el("tspan")
+				const raise = clamp(run.baseline, -1, 1, 0) * clamp(run.size, 1, 1000, 11) * PX_PER_PT * scale
+
+				span.setAttribute("x", fmt(piece.x))
+				span.setAttribute("y", fmt(baseline - raise))
+				span.textContent = piece.text
+				this.runStyle(span, run, scale)
+				this.runOutline(span, run, scale)
+
+				if (span !== element) element.appendChild(span)
 			}
 
-			const shift = column * columnStep
-
-			cursor += line.before
-
-			const baseline = lineBaseline(line, cursor)
-			const pieces = linePieces(line, left + shift, right + shift, measure, scale)
-
-			if (pieces.length > 0) {
-				// Each piece at its measured place, so the browser's own layout cannot move the wrap.
-				const element = this.el("text")
-
-				element.setAttributeNS(XML_NS, "xml:space", "preserve")
-
-				for (const piece of pieces) {
-					const run = piece.run
-					const span = pieces.length === 1 ? element : this.el("tspan")
-					const raise = clamp(run.baseline, -1, 1, 0) * clamp(run.size, 1, 1000, 11) * PX_PER_PT * scale
-
-					span.setAttribute("x", fmt(piece.x))
-					span.setAttribute("y", fmt(baseline - raise))
-					span.textContent = piece.text
-					this.runStyle(span, run, scale)
-					this.runOutline(span, run, scale)
-
-					if (span !== element) element.appendChild(span)
-				}
-
-				group.appendChild(element)
-			}
-
-			cursor += line.height + line.after
+			group.appendChild(element)
 		}
 
 		return group.firstChild === null ? undefined : group

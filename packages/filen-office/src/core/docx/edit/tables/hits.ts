@@ -1,8 +1,13 @@
 import type { Node } from "prosemirror-model"
 import { LINE_FLOATS, LINE_INTS, LineFloat, LineInt } from "../../../text/index"
+import { Item, type StoryPart } from "../../model/index"
+import { ref } from "../../layout/edits"
 import { GRAPHIC_FLOATS, GRAPHIC_INTS, PageGraphic, SOURCE_INTS, SourceFlag, SourceInt, type PageDisplayList } from "../../layout/index"
+import { GraphicInt } from "../../layout/output"
 import type { ObjectHit, ObjectHitProvider } from "../../paged/objects"
 import type { PagedEditor } from "../../paged/editor"
+import type { HitResult } from "../../paged/geometry"
+import { DOCX_CELL_EDGES, type DocxCellEdge } from "../commands/tables"
 import { docxSchema } from "../schema"
 import { tableRightToLeft } from "../snapshot/table"
 import { tableMap, type TableMap } from "./map"
@@ -320,4 +325,181 @@ export function tableBorderOf(editor: PagedEditor, hit: ObjectHit): DocxTableBor
 		rtl: tableRightToLeft(part, session.context, table),
 		minTwips: minColumn(tableCellMargins(part, session.context, table))
 	}
+}
+
+// Cells of the active story's tables, for drawing one edge of one (Word's Border Painter): the cell whose box (an
+// editing layout's PageGraphic.CELL) the point is in, the innermost of nested ones, or else the nearest within
+// TOLERANCE screen px, and the edge of it nearest the point (`part` "edge:<edge>"); `pos` is the cell's.
+function cellAt(editor: PagedEditor, pageIndex: number, x: number, y: number, zoom = 1): ObjectHit | undefined {
+	const page = editor.page(pageIndex)
+
+	if (page === undefined) return undefined
+
+	const floats = page.graphicFloats
+	const ints = page.graphicInts
+	const reach = TOLERANCE / (zoom > 0 ? zoom : 1)
+	let found = -1
+	let distance = Infinity
+	let area = Infinity
+
+	for (let k = 0; k < page.graphicCount; k++) {
+		if (ints[k * GRAPHIC_INTS] !== PageGraphic.CELL) continue
+
+		const left = floats[k * GRAPHIC_FLOATS] ?? 0
+		const top = floats[k * GRAPHIC_FLOATS + 1] ?? 0
+		const width = floats[k * GRAPHIC_FLOATS + 2] ?? 0
+		const height = floats[k * GRAPHIC_FLOATS + 3] ?? 0
+		const away = Math.max(left - x, x - left - width, top - y, y - top - height, 0)
+		const size = width * height
+
+		if (away > reach || away > distance || (away === distance && size >= area)) continue
+
+		found = k
+		distance = away
+		area = size
+	}
+
+	if (found < 0) return undefined
+
+	const box = {
+		x: floats[found * GRAPHIC_FLOATS] ?? 0,
+		y: floats[found * GRAPHIC_FLOATS + 1] ?? 0,
+		width: floats[found * GRAPHIC_FLOATS + 2] ?? 0,
+		height: floats[found * GRAPHIC_FLOATS + 3] ?? 0
+	}
+	const cell = editor.layout.laidTables.cellOf(ints[found * GRAPHIC_INTS + GraphicInt.KEY] ?? 0)
+	const pos = cell === undefined ? undefined : cellPosition(editor, pageIndex, box, cell)
+
+	if (pos === undefined) return undefined
+
+	const away: Readonly<Record<DocxCellEdge, number>> = {
+		top: Math.abs(y - box.y),
+		bottom: Math.abs(box.y + box.height - y),
+		left: Math.abs(x - box.x),
+		right: Math.abs(box.x + box.width - x)
+	}
+	let edge: DocxCellEdge = "top"
+
+	for (const side of DOCX_CELL_EDGES) if (away[side] < away[edge]) edge = side
+
+	return { kind: "tableCell", story: editor.activeStory, pos, box, part: `edge:${edge}` }
+}
+
+// The position of the cell (a ref) a box on page `pageIndex` was drawn for in the active story's document: among
+// the tables around the text at the box's middle, else among all of the story's.
+function cellPosition(
+	editor: PagedEditor,
+	pageIndex: number,
+	box: { readonly x: number; readonly y: number; readonly width: number; readonly height: number },
+	cell: number
+): number | undefined {
+	const doc = editor.session.state.doc
+	const hit = editor.hitTest(pageIndex, box.x + box.width / 2, box.y + box.height / 2)
+
+	if (hit !== undefined) {
+		const $pos = doc.resolve(hit.pos)
+
+		for (let depth = $pos.depth; depth >= 1; depth--) {
+			if ($pos.node(depth).type !== nodes.table) continue
+
+			const found = cellIn(editor, $pos.node(depth), $pos.before(depth), cell)
+
+			if (found !== undefined) return found
+		}
+	}
+
+	let found: number | undefined
+
+	doc.descendants((node, pos) => {
+		if (found !== undefined || node.isTextblock) return false
+		if (node.type === nodes.table) found = cellIn(editor, node, pos, cell)
+
+		return found === undefined
+	})
+
+	return found
+}
+
+// The position of the cell of `table` (at `tablePos`) laid out as `cell` (a ref), or undefined.
+function cellIn(editor: PagedEditor, table: Node, tablePos: number, cell: number): number | undefined {
+	const story = editor.session.story.part
+	let rowPos = tablePos + 1
+
+	for (let r = 0; r < table.childCount; r++) {
+		const row = table.child(r)
+		let cellPos = rowPos + 1
+
+		for (let index = 0; index < row.childCount; index++) {
+			const node = row.child(index)
+			const src = node.attrs["src"]
+
+			if (typeof src === "number" && src >= 0 && story.kinds[src] === Item.Cell && ref(story.index, src) === cell) return cellPos
+
+			// A row laid out from an overlay: the cell holding one of its paragraphs there.
+			const paragraph = ownTextblock(node, cellPos + 1)
+			const key = paragraph === undefined ? undefined : editor.story.keyOf(paragraph.pos, paragraph.node)
+			const part = key === undefined ? undefined : editor.edits.part(key.part)
+			const item = key === undefined || part === undefined ? -1 : cellHolding(part, key.item)
+
+			if (key !== undefined && item >= 0 && ref(key.part, item) === cell) return cellPos
+
+			cellPos += node.nodeSize
+		}
+
+		rowPos += row.nodeSize
+	}
+
+	return undefined
+}
+
+// The first textblock among `node`'s content (starting at `start`), nested tables left out.
+function ownTextblock(node: Node, start: number): { readonly node: Node; readonly pos: number } | undefined {
+	let pos = start
+
+	for (let index = 0; index < node.childCount; index++) {
+		const child = node.child(index)
+
+		if (child.isTextblock) return { node: child, pos }
+
+		if (child.type !== nodes.table) {
+			const inner = ownTextblock(child, pos + 1)
+
+			if (inner !== undefined) return inner
+		}
+
+		pos += child.nodeSize
+	}
+
+	return undefined
+}
+
+// The innermost cell of `part` holding item `item`, or -1.
+function cellHolding(part: StoryPart, item: number): number {
+	for (let k = item - 1; k >= 0; k--) if (part.kinds[k] === Item.Cell && part.end(k) > item) return k
+
+	return -1
+}
+
+// After every other kind, and only on request: every point of a table is in a cell.
+export const TABLE_CELL_HITS: readonly ObjectHitProvider[] = [{ kind: "tableCell", hit: cellAt, onRequest: true }]
+
+// What a "tableCell" hit points at: the caret in its cell (where table.cell.border acts) and the edge.
+export interface DocxCellEdgeTarget {
+	readonly caret: HitResult
+	readonly edge: DocxCellEdge
+}
+
+const EDGE_PART = /^edge:(top|bottom|left|right)$/
+
+// The cell edge of a "tableCell" hit, or undefined when the cell is gone or the hit is another kind's.
+export function tableCellEdgeOf(editor: PagedEditor, hit: ObjectHit, page: number): DocxCellEdgeTarget | undefined {
+	const edge = hit.kind === "tableCell" ? (EDGE_PART.exec(hit.part ?? "")?.[1] as DocxCellEdge | undefined) : undefined
+	const session = edge === undefined ? undefined : editor.storySession(hit.story)
+	const cell = session?.state.doc.nodeAt(hit.pos)
+
+	if (edge === undefined || cell?.type !== nodes.table_cell || hit.story !== editor.activeStory) return undefined
+
+	const paragraph = ownTextblock(cell, hit.pos + 1)
+
+	return paragraph === undefined ? undefined : { caret: { pos: paragraph.pos + 1, affinity: 1, page, line: -1, atom: false }, edge }
 }

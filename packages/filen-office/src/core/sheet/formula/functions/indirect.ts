@@ -11,6 +11,7 @@ import {
 } from "hyperformula"
 import { rangeAddresses } from "../../../ods/formula/toXlsx"
 import { OFFSET_FUNCTION, RANGE_FUNCTION } from "../../functions/engineNames"
+import type { CellFacts } from "./info"
 import { MAX_COLUMNS, MAX_ROWS } from "../../model/model"
 import { singleReference } from "../../refs/formulaRefs"
 import {
@@ -67,6 +68,12 @@ export interface IndirectHost {
 	position(id: number): number
 	// The formula vertex calculated SHEET or SHEETS, whose result changes when sheets are inserted, removed or moved.
 	sheetReader(vertex: SheetReader): void
+	// What CELL reads of the cell `at` (an engine address) besides its value; null where the workbook does not say.
+	cell(at: SimpleCellAddress): CellFacts | null
+	// The workbook's file name, "" without one (CELL("filename")).
+	fileName(): string
+	// Whether calculation is manual (INFO("recalc")).
+	manual(): boolean
 }
 
 // A formula vertex of the engine's, as a function's calculation is handed it.
@@ -141,6 +148,21 @@ export function recordSheetReader(vertex: SheetReader | undefined): void {
 // The formula at `at` as the user sees it, for the engine running now; null without one.
 export function shownFormulaAt(at: SimpleCellAddress): string | null {
 	return host === null ? null : host.formula(at)
+}
+
+// What CELL reads of a cell besides its value, for the engine running now; null outside one.
+export function cellFacts(at: SimpleCellAddress): CellFacts | null {
+	return host === null ? null : host.cell(at)
+}
+
+// The file name of the engine running now's workbook; "" outside one.
+export function workbookFileName(): string {
+	return host === null ? "" : host.fileName()
+}
+
+// Whether the engine running now calculates manually.
+export function recalcManual(): boolean {
+	return host !== null && host.manual()
 }
 
 // The engine's range of a block, or null before installIndirect.

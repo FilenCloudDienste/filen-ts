@@ -686,7 +686,7 @@ describe("ODT writer", () => {
 		expect(content).toContain('<text:list text:style-name="L1"><text:list-item><text:p>One</text:p>')
 	})
 
-	it("refuses a tracked formatting change: ODF records no formatting a change replaced", async () => {
+	it("writes a tracked formatting change as one with the formatting the text has (ODF records none it replaced)", async () => {
 		const bytes = document("<text:p>One two</text:p>")
 		const editing = await editOdt(bytes)
 		const first = paragraphs(editing.session.state.doc)[0]
@@ -698,7 +698,12 @@ describe("ODT writer", () => {
 		select(editing, first.pos + 1, first.pos + 4)
 		expect(await editing.editor.execute({ type: "format.bold" })).toBe(true)
 
-		await expect(saveOdt(editing)).rejects.toThrow(/format/u)
+		const content = await entry((await saveOdt(editing)).bytes, "content.xml")
+
+		expect(content).toMatch(
+			/<text:p><text:change-start text:change-id="([^"]+)"\/><text:span text:style-name="[^"]+">One<\/text:span><text:change-end text:change-id="\1"\/> two<\/text:p>/u
+		)
+		expect(content).toMatch(/<text:format-change><office:change-info><dc:creator>Filen<\/dc:creator>/u)
 	})
 
 	it("writes a text box's new text into its frame, the frame kept", async () => {

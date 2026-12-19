@@ -1,12 +1,13 @@
 import type { Mark, Node } from "prosemirror-model"
 import { decodeUtf8 } from "../../xml/index"
 import type { RunBase } from "../edit/formatting"
-import { NO_SOURCE, PARAGRAPH_FLAGS, docxSchema, inlineLevel } from "../edit/schema"
+import { NO_SOURCE, PARAGRAPH_FLAGS, docxSchema, inlineLevel, paragraphCopyOf } from "../edit/schema"
 import {
 	MAX_TAB_POSITION,
 	TAB_ALIGNMENTS,
 	TAB_LEADERS,
 	type BorderProps,
+	type FrameProps,
 	type ParagraphProps,
 	type ShadingProps,
 	type TabStop
@@ -82,6 +83,7 @@ export function writeParagraph(w: StoryWriting, out: Out, node: Node): void {
 	for (const mark of node.marks)
 		if (
 			mark.type !== marks.para_id &&
+			mark.type !== marks.paragraph_copy &&
 			!(mark.type === marks.paragraph_change && writableChange(mark.attrs["value"])) &&
 			!(mark.type === marks.section_change && sectionEditOf(node) !== undefined)
 		)
@@ -92,7 +94,7 @@ export function writeParagraph(w: StoryWriting, out: Out, node: Node): void {
 	if (owner && id !== undefined && !sameParagraphId(w, source, id)) writeParagraphIdTag(w, out, source, id)
 	else if (owner && w.force === undefined && w.textId !== undefined) openTagWithout(out, document, part.node(source), w.textId)
 	else if (owner) openTag(out, document, part.node(source))
-	else out.text(newParagraphTag(w, source, id))
+	else out.text(newParagraphTag(w, source, id, source === NO_SOURCE ? paragraphCopyOf(node)?.rsidR : undefined))
 
 	writeParagraphProperties(w, out, node, source, owner)
 	writeInline(w, out, node, owner ? source : NO_SOURCE)
@@ -490,8 +492,35 @@ function writeParagraphProperties(w: StoryWriting, out: Out, node: Node, source:
 
 		if (!/^<[^>]*>\s*<\/[^>]*>$/.test(spliced)) out.text(spliced)
 	} else {
+		const frame = source === NO_SOURCE ? paragraphCopyOf(node)?.frame : undefined
+
+		if (frame !== undefined) changes.set("framePr", frameMarkup(names, frame))
+
 		out.text(freshContainer(names, "pPr", changes, PARAGRAPH_PROPERTIES))
 	}
+}
+
+// w:framePr (ECMA-376 Part 1 §17.3.1.11) of FrameProps: positions in twips.
+function frameMarkup(names: Names, frame: FrameProps): string {
+	const number = (value: number | undefined): string | undefined => (value === undefined ? undefined : String(Math.round(value)))
+
+	return names.empty("framePr", [
+		["dropCap", frame.dropCap],
+		["lines", number(frame.lines)],
+		["w", number(frame.width)],
+		["h", number(frame.height)],
+		["vSpace", number(frame.vSpace)],
+		["hSpace", number(frame.hSpace)],
+		["wrap", frame.wrap],
+		["hAnchor", frame.hAnchor],
+		["vAnchor", frame.vAnchor],
+		["x", number(frame.x)],
+		["xAlign", frame.xAlign],
+		["y", number(frame.y)],
+		["yAlign", frame.yAlign],
+		["hRule", frame.hRule],
+		["anchorLock", frame.anchorLock === undefined ? undefined : frame.anchorLock ? "1" : "0"]
+	])
 }
 
 // ---- inline content ----------------------------------------------------------------------------------------

@@ -1,9 +1,20 @@
 import type { CompiledTimegraph } from "../../core/anim/model"
 import type { PresentationDesignInfo } from "../../core/presentation/edit/commands/design"
-import type { DeckOp, FileLike, ImportedSlide, InsertedMedia, PictureAdjust, SmartArtDefRef } from "../../core/presentation/edit/ops"
+import type {
+	CarriedRelationship,
+	DeckOp,
+	FileLike,
+	ImportedDesign,
+	ImportedSlide,
+	InsertedMedia,
+	PastedShape,
+	PictureAdjust,
+	SmartArtDefRef
+} from "../../core/presentation/edit/ops"
 import type { PresentationClip } from "../../core/presentation/edit/clip"
 import type { SlideReview } from "../../core/presentation/comments"
 import type { SlideOutline } from "../../core/presentation/outline"
+import type { NotesPageExport } from "../../core/presentation/pages"
 import type { SmartArtInfo } from "../../core/smartart/edit"
 import type {
 	CustomShow,
@@ -11,6 +22,7 @@ import type {
 	EdgeFractions,
 	Format,
 	GateReason,
+	Geometry,
 	PresentationRefusal,
 	Section,
 	ShapeRef,
@@ -26,6 +38,7 @@ import type { DocxFontFace } from "../docx/protocol"
 import type { TextMailboxTicket } from "./textMailbox"
 import type { ChartData } from "../../core/presentation/edit/apply/chart"
 import type { ShadedMesh } from "../../core/drawingml/shade"
+import type { EmbeddedFile, EmbeddedObject } from "../../core/opc/embeddedObject"
 
 export type { ChartData } from "../../core/presentation/edit/apply/chart"
 
@@ -170,6 +183,11 @@ export type CommandResult =
 	// shown raw to a user.
 	| { readonly ok: false; readonly refusal: PresentationRefusal; readonly detail?: string }
 
+// encrypted: whether the deck's next save is sealed under a password.
+export type SetPasswordResult =
+	| { readonly ok: true; readonly encrypted: boolean }
+	| { readonly ok: false; readonly refusal: PresentationRefusal }
+
 // Cut and Copy (engine/clip.ts): the shapes of one slide, or slides (a cut's held as its delete holds them, for the
 // paste that puts them back).
 export type ClipRequest =
@@ -191,9 +209,10 @@ export type ClipPartsResult =
 	| { readonly ok: true; readonly parts: readonly ClipPart[] }
 	| { readonly ok: false; readonly refusal: PresentationRefusal }
 
-// Slides of this deck as a paste into another takes them (engine/clip.ts clipSlides).
+// Slides of this deck as a paste into another takes them (engine/clip.ts clipSlides), with the masters asked for
+// (Keep Source Formatting).
 export type ClipSlidesResult =
-	| { readonly ok: true; readonly slides: readonly ImportedSlide[] }
+	| { readonly ok: true; readonly slides: readonly ImportedSlide[]; readonly designs?: readonly ImportedDesign[] }
 	| { readonly ok: false; readonly refusal: PresentationRefusal }
 
 export interface FindOptions {
@@ -213,6 +232,33 @@ export interface SlideTexts {
 	readonly slides: readonly { readonly index: number; readonly text: string; readonly notes: string }[]
 	// Cut at the characters asked for: the last slide's text (or notes) ends early and the slides after it are left out.
 	readonly truncated: boolean
+}
+
+// A slide's title or body placeholder as the Outline view edits it: the body the slide's shape holds (undefined: the
+// placeholder has no text of its own).
+export interface OutlinePlaceholder {
+	readonly id: number
+	readonly body: TextBody | undefined
+	// The shape is locked against edits (ShapeNode.lock): shown, never changed.
+	readonly locked: boolean
+}
+
+// A slide of the Outline view, by index in the deck. `unchanged`: the slide is still at the revision the caller knew,
+// and its placeholders are left out.
+export interface OutlineSlideText {
+	readonly index: number
+	readonly ref: SlideRef
+	readonly revision: number
+	readonly unchanged?: true
+	readonly title?: OutlinePlaceholder
+	readonly body?: OutlinePlaceholder
+}
+
+// A diagram as the shapes it is drawn with: one group's markup (its namespaces declared on it) and the relationships
+// it names, as a paste takes them.
+export interface SmartArtShapes {
+	readonly shape: PastedShape
+	readonly relationships: readonly CarriedRelationship[]
 }
 
 // Per match: slide index, shape id, paragraph, start, end, flags (FIND_IN_*).
@@ -298,10 +344,12 @@ export interface ConversionReport {
 	readonly losses: readonly { readonly kind: string; readonly count: number; readonly slides?: readonly number[] }[]
 }
 
-// A picture's crop (1/100,000 of the box per edge) and adjustments, each absent when it has none.
+// A picture's crop (1/100,000 of the box per edge) and adjustments, each absent when it has none, and its image's own
+// size (any unit, for its proportions: Fill, Fit, an aspect-ratio crop), absent when its header states none.
 export interface PictureFormat {
 	readonly crop?: EdgeFractions
 	readonly adjust?: PictureAdjust
+	readonly size?: { readonly width: number; readonly height: number }
 }
 
 export interface PresentationSessionApi {
@@ -325,8 +373,9 @@ export interface PresentationSessionApi {
 	clip(request: ClipRequest): Promise<ClipResult>
 	// The bytes of parts a clip of this deck names (core/presentation/edit/clip.ts clipPartNames), for a paste into another.
 	clipParts(names: readonly string[]): Promise<ClipPartsResult>
-	// Slides of this deck as a save writes a copy of each, for a paste into another (pptx).
-	clipSlides(slides: readonly SlideRef[]): Promise<ClipSlidesResult>
+	// Slides of this deck as a save writes a copy of each, for a paste into another (pptx). `designs`: their masters too
+	// (true), or the masters listed (a cut's, with no slides), for a paste that keeps the source formatting.
+	clipSlides(slides: readonly SlideRef[], designs?: boolean | readonly SlideRef[]): Promise<ClipSlidesResult>
 	undo(open?: ShapeRef): Promise<CommandResult>
 	redo(open?: ShapeRef): Promise<CommandResult>
 	// Takes back the step whose command answered `revision`, while it is still the last thing done (saves aside): the
@@ -338,6 +387,10 @@ export interface PresentationSessionApi {
 	// The text of slides `from` to `to` (indices in the deck, inclusive), at most `maxChars` characters of it. Reads
 	// slides as find does: no edit state starts.
 	text(from: number, to: number, maxChars: number): Promise<SlideTexts>
+	// Every slide's title and body placeholder for the Outline view, read as find reads slides. `known`: the slide
+	// revisions the caller holds; a slide still parsed at that revision, or let go of since (no edit touched it), answers
+	// `unchanged`.
+	outlineText(known?: ReadonlyMap<SlideRef, number>): Promise<readonly OutlineSlideText[]>
 	media(part: string, port: PortLike): Promise<PortStreamMeta | MediaRefusal>
 	// Registers a medium for media.insert (InsertedMedia without poster or duration: the page probes those).
 	registerMedia(source: MediaInsertSource): Promise<InsertedMedia | MediaRefusal>
@@ -361,11 +414,17 @@ export interface PresentationSessionApi {
 	): Promise<BitmapLike>
 	// A diagram's nodes as the text pane lists them, the definitions it names and those the deck embeds.
 	smartArtInfo(target: ShapeRef): Promise<SmartArtInfo>
+	// A diagram on the slide itself as one group of the shapes it is drawn with (Convert to Shapes), its group and
+	// shapes named `names.group` and `names.shape` with a number: what a paste in its place reads.
+	smartArtShapes(target: ShapeRef, names: { readonly group: string; readonly shape: string }): Promise<SmartArtShapes>
 	// A chart frame's chart for the Chart tab (info null when the chart does not read) and, with `workbook`, its data
 	// as a workbook for Edit Data (kind "xls": an embedded .xls the first Edit Data turns into an .xlsx part).
 	chartData(target: ShapeRef, options?: { readonly workbook?: boolean }): Promise<ChartData>
 	// A picture's crop and adjustments as an edit of it starts from (the Picture tab's Crop and Corrections dialogs).
 	pictureFormat(target: ShapeRef): Promise<PictureFormat>
+	// A shape's outline as it resolves (its own, its placeholder chain's, a plain shape's rectangle); null for a shape
+	// with none (a picture, a group, a frame) or one this build cannot read. What Edit Points starts from.
+	shapeGeometry(target: ShapeRef): Promise<Geometry | null>
 	timegraph(slide: SlideRef): Promise<CompiledTimegraph>
 	layers(slide: SlideRef, widthPx: number, plan: LayerPlan): Promise<readonly ShowLayer[]>
 	// Writes to the save port (pull protocol, ≤ 1 MiB chunks, ≤ 4 in flight).
@@ -377,6 +436,10 @@ export interface PresentationSessionApi {
 		readonly size: number
 		readonly revision: number
 	}): Promise<{ readonly dirty: boolean }>
+	// Encrypt with Password: the deck's saves sealed under `password` from the next one on (a PresentationML deck as
+	// Agile, an OpenDocument one per entry with AES-256-CBC), or without one (null). The deck reads dirty until a save
+	// writes it, even with no edit. Refused for a deck saved only as a copy (PowerPoint 97–2003) or view-only.
+	setPassword(password: string | null): Promise<SetPasswordResult>
 	// Serves a jobs worker on `port` (exports and conversions read the unsaved session through it).
 	jobsPort(port: PortLike): Promise<void>
 	// Streams a fresh package of the session's state to `port`.
@@ -386,6 +449,14 @@ export interface PresentationSessionApi {
 	review(slide: SlideRef, options?: { readonly comments?: boolean }): Promise<SlideReview>
 	// The slide's own objects for the Selection Pane: hidden ones included, groups with their members, back to front.
 	outline(slide: SlideRef): Promise<SlideOutline>
+	// The slide's notes page as a print or an export lays it out (core/presentation/pages.ts): its notes slide (or the
+	// notes master's art) rendered at the deck's notes size, and where the slide shows on it.
+	notesPage(slide: SlideRef): Promise<NotesPageExport>
+	// The deck's embedded objects that hold a file to hand out (core/opc embeddedObjects), from the package as last
+	// opened or saved; empty for a deck without one (OpenDocument).
+	embeddedObjects(): Promise<readonly EmbeddedObject[]>
+	// The file one of those parts holds, its bytes its own (transferred); null when the part holds none.
+	embeddedFile(part: string): Promise<EmbeddedFile | null>
 	// Drops the session's password and caches.
 	close(): void
 }
@@ -406,22 +477,29 @@ export const PRESENTATION_METHODS: readonly PresentationMethod[] = [
 	"retract",
 	"find",
 	"text",
+	"outlineText",
 	"media",
 	"registerMedia",
 	"image",
 	"shade",
 	"smartArtPreview",
 	"smartArtInfo",
+	"smartArtShapes",
 	"chartData",
 	"pictureFormat",
+	"shapeGeometry",
 	"timegraph",
 	"layers",
 	"save",
 	"commitSaved",
+	"setPassword",
 	"jobsPort",
 	"freshParts",
 	"review",
-	"outline"
+	"outline",
+	"notesPage",
+	"embeddedObjects",
+	"embeddedFile"
 ]
 
 export type PresentationArgs<M extends PresentationMethod> = Parameters<PresentationSessionApi[M]>
@@ -534,6 +612,9 @@ function resultTransferables(result: PresentationResult, into: Set<unknown>): vo
 		case "render":
 			for (const render of result.value) renderTransferables(render, into)
 			return
+		case "notesPage":
+			renderTransferables(result.value.page.render, into)
+			return
 		case "textSeed":
 		case "layoutText":
 			presentationTransferables(result.value.page, into)
@@ -568,11 +649,17 @@ function resultTransferables(result: PresentationResult, into: Set<unknown>): vo
 		case "image":
 			if (result.value !== null) addView(result.value.bytes, into)
 			return
+		case "embeddedFile":
+			if (result.value !== null) addView(result.value.bytes, into)
+			return
 		case "layers":
 			for (const layer of result.value) addBitmap(layer.bitmap, into)
 			return
 		case "smartArtPreview":
 			addBitmap(result.value, into)
+			return
+		case "smartArtShapes":
+			if (result.value.shape.raw !== undefined) addView(result.value.shape.raw, into)
 			return
 		default:
 			return

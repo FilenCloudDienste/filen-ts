@@ -38,6 +38,7 @@ import {
 import { scheduleIdle } from "@filen/shared/dom/scheduleIdle"
 import type { DocxDocument } from "../store"
 import { DOCX_MARK_LABELS, sameLabels, type DocxMarkLabels } from "../paint/marks"
+import { DOCX_READING_LABELS, sameReadingLabels, type DocxReadingLabels } from "../edit/reading"
 import { StoryCounters, markerCopy } from "../../../core/docx/reflow/counters"
 import { laidTable, sameTableLook, sourceTable } from "../../../core/docx/reflow/tables"
 import { CodeScan, blockPositions, storyDecorations, type ReflowSource, type TableSource } from "./decorate"
@@ -73,6 +74,8 @@ export interface ReflowViewOptions {
 	readonly storyLabel?: ((kind: "footnote" | "endnote" | "textbox", mark: string) => string) | undefined
 	// The words formatting marks label breaks with (English by default).
 	readonly markLabels?: DocxMarkLabels | undefined
+	// The words references the text shows as no text are read with (English by default).
+	readonly readingLabels?: DocxReadingLabels | undefined
 }
 
 // Blocks held on each side of the selection's ends.
@@ -1776,7 +1779,15 @@ export class ReflowView implements ReflowNodeHost {
 		const labels = options.markLabels ?? DOCX_MARK_LABELS
 		const before = previous.markLabels ?? DOCX_MARK_LABELS
 
-		if (this.editor.formattingMarks && labels !== before && !sameLabels(labels, before)) this.refresh()
+		if (
+			(this.editor.formattingMarks && labels !== before && !sameLabels(labels, before)) ||
+			!sameReadingLabels(this.readingLabels, previous.readingLabels ?? DOCX_READING_LABELS)
+		)
+			this.refresh()
+	}
+
+	get readingLabels(): DocxReadingLabels {
+		return this.options.readingLabels ?? DOCX_READING_LABELS
 	}
 
 	// The labels formatting marks are drawn with while the editor shows them (Show/Hide ¶), else undefined.

@@ -150,7 +150,7 @@ type AddStory = (kind: DocxHeaderKind, id?: string, template?: StoryTemplate) =>
 // a copy of story `copy` (the one an unlinked section showed, stories/clone.ts), else one empty paragraph of
 // the Header or Footer style (added for section `section` when the document lacks it: its tabs are that
 // section's).
-function newStory(editor: PagedEditor, kind: DocxHeaderKind, section: number, copy?: number): number | undefined {
+export function newStory(editor: PagedEditor, kind: DocxHeaderKind, section: number, copy?: number): number | undefined {
 	const template = copy === undefined ? undefined : copyOf(editor, copy)
 	const add: AddStory = editor.addStory.bind(editor)
 	const session = add(kind, undefined, template)

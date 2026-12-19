@@ -11,6 +11,7 @@ import {
 	TriangleAlertIcon,
 	MaximizeIcon,
 	MessageSquareTextIcon,
+	RegexIcon,
 	ReplaceAllIcon,
 	ReplaceIcon,
 	SearchIcon,
@@ -27,6 +28,9 @@ import {
 	type DocxViewerState
 } from "@filen/office/dom/docx"
 import { cn } from "@filen/shared"
+import { FIND_SPECIALS, findSpecialCode, type DocxFindSyntax, type FindSpecial } from "@filen/office/core/docx/edit"
+import { insertedCode } from "@/features/preview/components/docxEditorFind.logic"
+import type { PreviewKey } from "@/lib/i18n"
 import {
 	DOCX_ZOOM_FITS,
 	DOCX_ZOOM_PRESETS,
@@ -45,7 +49,12 @@ import {
 	DropdownMenuContent,
 	DropdownMenuLabel,
 	DropdownMenuRadioGroup,
+	DropdownMenuItem,
 	DropdownMenuRadioItem,
+	DropdownMenuSeparator,
+	DropdownMenuSub,
+	DropdownMenuSubContent,
+	DropdownMenuSubTrigger,
 	DropdownMenuTrigger
 } from "@/components/ui/dropdown-menu"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
@@ -302,6 +311,124 @@ export function MarkupMenu({
 	)
 }
 
+const SYNTAX_LABELS: Readonly<Record<DocxFindSyntax, PreviewKey>> = {
+	literal: "previewDocxFindSyntaxLiteral",
+	wildcards: "previewDocxFindSyntaxWildcards",
+	regex: "previewDocxFindSyntaxRegex"
+}
+
+const SPECIAL_LABELS: Readonly<Record<FindSpecial, PreviewKey>> = {
+	paragraph: "previewDocxFindSpecialParagraph",
+	tab: "previewDocxFindSpecialTab",
+	lineBreak: "previewDocxFindSpecialLineBreak",
+	pageBreak: "previewDocxFindSpecialPageBreak",
+	anyCharacter: "previewDocxFindSpecialAnyCharacter",
+	anyDigit: "previewDocxFindSpecialAnyDigit",
+	anyLetter: "previewDocxFindSpecialAnyLetter",
+	whiteSpace: "previewDocxFindSpecialWhiteSpace",
+	footnote: "previewDocxFindSpecialFootnote",
+	endnote: "previewDocxFindSpecialEndnote",
+	graphic: "previewDocxFindSpecialGraphic",
+	foundText: "previewDocxFindSpecialFoundText"
+}
+
+// The find field's options menu: how the query reads (Word's Use wildcards, LibreOffice's Regular expressions)
+// and the special characters (Word's Special menu) each field takes in that syntax. `onInsert` puts a code in a
+// field and gives the field focus goes back to.
+function FindOptionsMenu({
+	syntax,
+	replaceShown,
+	onSyntax,
+	onInsert
+}: {
+	syntax: DocxFindSyntax
+	replaceShown: boolean
+	onSyntax: (syntax: DocxFindSyntax) => void
+	onInsert: (field: "find" | "replace", code: string) => HTMLElement | undefined
+}) {
+	const { t } = useTranslation("preview")
+	const focusRef = useRef<HTMLElement | null>(null)
+	const fields: ("find" | "replace")[] = replaceShown ? ["find", "replace"] : ["find"]
+
+	return (
+		<DropdownMenu>
+			<Tooltip>
+				<TooltipTrigger
+					render={
+						<DropdownMenuTrigger
+							render={
+								<Button
+									variant="ghost"
+									size="icon-sm"
+									aria-label={t("previewDocxFindOptions")}
+									className={syntax === "literal" ? undefined : "bg-accent text-foreground"}
+								>
+									<RegexIcon />
+								</Button>
+							}
+						/>
+					}
+				/>
+				<TooltipContent>{t("previewDocxFindOptions")}</TooltipContent>
+			</Tooltip>
+			<DropdownMenuContent
+				align="end"
+				className="w-auto min-w-48"
+				finalFocus={() => {
+					const target = focusRef.current
+
+					focusRef.current = null
+
+					return target?.isConnected === true ? target : true
+				}}
+			>
+				<DropdownMenuRadioGroup
+					value={syntax}
+					onValueChange={(next: DocxFindSyntax) => {
+						onSyntax(next)
+					}}
+				>
+					<DropdownMenuLabel>{t("previewDocxFindSyntax")}</DropdownMenuLabel>
+					{(Object.keys(SYNTAX_LABELS) as DocxFindSyntax[]).map(option => (
+						<DropdownMenuRadioItem
+							key={option}
+							value={option}
+							closeOnClick
+						>
+							{t(SYNTAX_LABELS[option])}
+						</DropdownMenuRadioItem>
+					))}
+				</DropdownMenuRadioGroup>
+				<DropdownMenuSeparator />
+				{fields.map(field => (
+					<DropdownMenuSub key={field}>
+						<DropdownMenuSubTrigger>
+							{t(field === "find" ? "previewDocxFindSpecialFind" : "previewDocxFindSpecialReplace")}
+						</DropdownMenuSubTrigger>
+						<DropdownMenuSubContent className="w-auto min-w-48">
+							{FIND_SPECIALS.map(kind => {
+								const code = findSpecialCode(kind, field, syntax)
+
+								return code === undefined ? null : (
+									<DropdownMenuItem
+										key={kind}
+										onClick={() => {
+											focusRef.current = onInsert(field, code) ?? null
+										}}
+									>
+										<span className="flex-1">{t(SPECIAL_LABELS[kind])}</span>
+										<span className="font-mono text-xs text-muted-foreground">{code}</span>
+									</DropdownMenuItem>
+								)
+							})}
+						</DropdownMenuSubContent>
+					</DropdownMenuSub>
+				))}
+			</DropdownMenuContent>
+		</DropdownMenu>
+	)
+}
+
 export function DocxFindField({
 	find,
 	focus,
@@ -339,6 +466,9 @@ export function DocxFindField({
 	const current = find.count === 0 ? 0 : find.active + 1
 	const counts = { current, total: find.count }
 	const replace = find.replace
+	// Wildcards always match case, and whole words apply to plain text only (as in Word).
+	const caseFixed = find.syntax === "wildcards"
+	const wholeWordOff = find.syntax !== undefined && find.syntax !== "literal"
 
 	// Mod+F again in the field selects what it holds, as in a browser's find bar.
 	const findAgain = useAction(
@@ -383,13 +513,17 @@ export function DocxFindField({
 		}
 	}, [])
 
-	const search = (query: string, caseSensitive: boolean, wholeWord: boolean | undefined): void => {
+	const search = (query: string, caseSensitive: boolean, wholeWord: boolean | undefined, syntax?: DocxFindSyntax): void => {
 		if (timer.current !== null) {
 			clearTimeout(timer.current)
 			timer.current = null
 		}
 
-		find.search(query, caseSensitive, wholeWord)
+		if (syntax === undefined) {
+			find.search(query, caseSensitive, wholeWord)
+		} else {
+			find.search(query, caseSensitive, wholeWord, syntax)
+		}
 	}
 
 	const close = (): void => {
@@ -439,7 +573,13 @@ export function DocxFindField({
 	const matchCaseKey = useAction(
 		"editor.findMatchCase",
 		keyboardEvent => {
+			// A disabled toggle still takes its key.
 			keyboardEvent.preventDefault()
+
+			if (caseFixed) {
+				return
+			}
+
 			search(text, !find.caseSensitive, find.wholeWord)
 		},
 		FIELD_KEYS,
@@ -452,7 +592,13 @@ export function DocxFindField({
 				return
 			}
 
+			// A disabled toggle still takes its key.
 			keyboardEvent.preventDefault()
+
+			if (wholeWordOff) {
+				return
+			}
+
 			search(text, find.caseSensitive, !find.wholeWord)
 		},
 		FIELD_KEYS,
@@ -543,16 +689,22 @@ export function DocxFindField({
 				aria-hidden="true"
 				className="min-w-12 shrink-0 text-center text-xs text-muted-foreground tabular-nums"
 			>
-				{text.length > 0 && searched ? t(find.capped ? "previewDocxFindCountCapped" : "previewDocxFindCount", counts) : null}
+				{text.length > 0 && searched
+					? find.invalid === true
+						? t("previewDocxFindInvalid")
+						: t(find.capped ? "previewDocxFindCountCapped" : "previewDocxFindCount", counts)
+					: null}
 			</span>
 			<span
 				role="status"
 				className="sr-only"
 			>
 				{text.length > 0 && searched
-					? find.count === 0
-						? t("previewDocxFindNoMatches")
-						: t(find.capped ? "previewDocxFindStatusCapped" : "previewDocxFindStatus", counts)
+					? find.invalid === true
+						? t("previewDocxFindInvalid")
+						: find.count === 0
+							? t("previewDocxFindNoMatches")
+							: t(find.capped ? "previewDocxFindStatusCapped" : "previewDocxFindStatus", counts)
 					: null}
 			</span>
 			<TooltipIconButton
@@ -578,8 +730,9 @@ export function DocxFindField({
 			<TooltipIconButton
 				label={t("previewDocxFindMatchCase")}
 				shortcut={<Kbd action="editor.findMatchCase" />}
-				pressed={find.caseSensitive}
-				className={find.caseSensitive ? "bg-accent text-foreground" : undefined}
+				pressed={find.caseSensitive || caseFixed}
+				disabled={caseFixed}
+				className={find.caseSensitive || caseFixed ? "bg-accent text-foreground" : undefined}
 				onClick={() => {
 					search(text, !find.caseSensitive, find.wholeWord)
 				}}
@@ -590,14 +743,52 @@ export function DocxFindField({
 				<TooltipIconButton
 					label={t("previewDocxFindWholeWords")}
 					shortcut={<Kbd action="editor.findWholeWord" />}
-					pressed={find.wholeWord}
-					className={find.wholeWord ? "bg-accent text-foreground" : undefined}
+					pressed={find.wholeWord && !wholeWordOff}
+					disabled={wholeWordOff}
+					className={find.wholeWord && !wholeWordOff ? "bg-accent text-foreground" : undefined}
 					onClick={() => {
 						search(text, find.caseSensitive, find.wholeWord !== true)
 					}}
 				>
 					<WholeWordIcon />
 				</TooltipIconButton>
+			)}
+			{find.syntax === undefined ? null : (
+				<FindOptionsMenu
+					syntax={find.syntax}
+					replaceShown={replace !== undefined && replaceOpen && !replace.disabled}
+					onSyntax={syntax => {
+						search(text, find.caseSensitive, find.wholeWord, syntax)
+					}}
+					onInsert={(field, code) => {
+						const input = field === "find" ? inputRef.current : replaceRef.current
+
+						if (input === null) {
+							return undefined
+						}
+
+						const next = insertedCode(
+							input.value,
+							input.selectionStart ?? input.value.length,
+							input.selectionEnd ?? input.value.length,
+							code
+						)
+
+						if (field === "find") {
+							setText(next.value)
+							search(next.value, find.caseSensitive, find.wholeWord)
+						} else {
+							setReplacement(next.value)
+						}
+
+						// The caret goes after the code once the field has its new value.
+						requestAnimationFrame(() => {
+							input.setSelectionRange(next.caret, next.caret)
+						})
+
+						return input
+					}}
+				/>
 			)}
 			{replace === undefined ? null : (
 				<TooltipIconButton

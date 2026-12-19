@@ -21,7 +21,7 @@ import "@/features/presentation/components/presentationTheme.css"
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu"
 import { PresentationDownloadAsMenu } from "@/features/presentation/components/fileMenu/downloadAs"
 import { PresentationExportItems } from "@/features/presentation/components/fileMenu/export"
-import { usePresentationPrintKey } from "@/features/presentation/print/usePresentationPrint"
+import { usePresentationPrintHost, usePresentationPrintSlide } from "@/features/presentation/print/usePresentationPrint"
 import { recordContentVerdict } from "@/features/drive/lib/contentVerdicts"
 import { narrowToAnyFile } from "@/features/drive/lib/download"
 import { driveItemMime, type DriveItem } from "@/features/drive/lib/item"
@@ -420,7 +420,7 @@ function DeckSession({
 	)
 	const document = usePresentationDocument(store)
 
-	usePresentationPrintKey(document.session, document.info)
+	const printDialog = usePresentationPrintHost(document.session, document.info, alt)
 
 	if (document.status === "error") {
 		const reason = document.error?.reason ?? "failed"
@@ -477,26 +477,32 @@ function DeckSession({
 
 	if (place?.editing !== undefined) {
 		return (
-			<PresentationEditor
-				store={store}
-				document={document}
-				alt={alt}
-				item={place.item}
-				variant={place.variant}
-				editing={place.editing}
-				saveCopy={saveCopy}
-			/>
+			<>
+				<PresentationEditor
+					store={store}
+					document={document}
+					alt={alt}
+					item={place.item}
+					variant={place.variant}
+					editing={place.editing}
+					saveCopy={saveCopy}
+				/>
+				{printDialog}
+			</>
 		)
 	}
 
 	return (
-		<DeckSurface
-			store={store}
-			document={document}
-			alt={alt}
-			saveCopy={saveCopy}
-			item={place?.item}
-		/>
+		<>
+			<DeckSurface
+				store={store}
+				document={document}
+				alt={alt}
+				saveCopy={saveCopy}
+				item={place?.item}
+			/>
+			{printDialog}
+		</>
 	)
 }
 
@@ -575,6 +581,8 @@ function DeckSurface({
 	const count = deck.slides.length
 	const index = Math.min(current, Math.max(0, count - 1))
 	const ref: SlideRef | undefined = deck.slides[index]?.ref
+
+	usePresentationPrintSlide(deck.session, ref)
 	// The text selected on the slide shown, for the open document.
 	const [selection] = useState(elementSelection)
 

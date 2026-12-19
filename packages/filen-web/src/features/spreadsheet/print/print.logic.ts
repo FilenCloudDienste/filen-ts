@@ -3,6 +3,7 @@ import { COMMON_PAPER_SIZES, paperPoints, type SheetPageSetup, type SheetPrintPa
 import type { PrintChart, PrintSheetRequest, SheetPdfRequest } from "@filen/office/react/sheet/print"
 import { i18n, type PreviewKey } from "@/lib/i18n"
 import { fileStem } from "@/features/spreadsheet/save/sheetSave.logic"
+import { MARGIN_PRESETS, marginPresetOf, sameMargins, type MarginPreset } from "@/features/spreadsheet/print/pageLayout.logic"
 import { regionalLanguage } from "@/features/office/lib/regionalFormat"
 
 // The print dialog's choices and what they print: the sheets and ranges, each sheet's setup with the dialog's choices
@@ -22,6 +23,10 @@ export interface PrintForm {
 	readonly percent: string
 	readonly gridLines: boolean
 	readonly headings: boolean
+	// A preset, or "custom" for the sheet's own margins.
+	readonly margins: MarginPreset | "custom"
+	readonly horizontalCentered: boolean
+	readonly verticalCentered: boolean
 }
 
 // What the browser lays out for one print at most (each page an SVG in the document).
@@ -58,7 +63,10 @@ export function formOf(setup: SheetPageSetup, scope: PrintScope = "sheet"): Prin
 		scaling: scalingOf(setup),
 		percent: String(setup.scale),
 		gridLines: setup.gridLines,
-		headings: setup.headings
+		headings: setup.headings,
+		margins: marginPresetOf(setup.margins),
+		horizontalCentered: setup.horizontalCentered,
+		verticalCentered: setup.verticalCentered
 	}
 }
 
@@ -105,7 +113,10 @@ export function applyForm(setup: SheetPageSetup, form: PrintForm): SheetPageSetu
 		fitToHeight: fit?.height ?? setup.fitToHeight,
 		scale: fit === null ? percent : setup.scale,
 		gridLines: form.gridLines,
-		headings: form.headings
+		headings: form.headings,
+		margins: form.margins === "custom" ? setup.margins : MARGIN_PRESETS[form.margins],
+		horizontalCentered: form.horizontalCentered,
+		verticalCentered: form.verticalCentered
 	}
 }
 
@@ -126,6 +137,9 @@ export function patchOf(setup: SheetPageSetup, form: PrintForm): SheetPrintPatch
 	if (!next.fitToPage && (setup.fitToPage || next.scale !== setup.scale)) patch.scale = next.scale
 	if (next.gridLines !== setup.gridLines) patch.gridLines = next.gridLines
 	if (next.headings !== setup.headings) patch.headings = next.headings
+	if (!sameMargins(next.margins, setup.margins)) patch.margins = next.margins
+	if (next.horizontalCentered !== setup.horizontalCentered) patch.horizontalCentered = next.horizontalCentered
+	if (next.verticalCentered !== setup.verticalCentered) patch.verticalCentered = next.verticalCentered
 
 	return Object.keys(patch).length === 0 ? null : patch
 }

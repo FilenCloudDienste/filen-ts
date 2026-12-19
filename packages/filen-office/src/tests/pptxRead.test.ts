@@ -461,13 +461,17 @@ describe("pptx text", () => {
 		expect(shapes[2]?.text?.bodyPr).toEqual({})
 	})
 
-	it("keeps math as an opaque run with its fallback's text", async () => {
+	it("reads math as an equation run, and keeps other alternate content as an opaque run with its fallback's text", async () => {
 		const math =
-			`<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice xmlns:a14="${A14}" Requires="a14"><a14:m><m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"/></a14:m></mc:Choice>` +
+			`<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice xmlns:a14="${A14}" Requires="a14"><a14:m><m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:oMath><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath></m:oMathPara></a14:m></mc:Choice>` +
 			'<mc:Fallback><a:r><a:rPr><a:blipFill><a:blip r:embed="rId9"/></a:blipFill></a:rPr><a:t>x²</a:t></a:r></mc:Fallback></mc:AlternateContent>'
-		const shapes = await shapesOf(sp(2, "Math", undefined, "", `<a:bodyPr/><a:p>${math}</a:p>`))
+		const other =
+			'<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice xmlns:x9="urn:unknown" Requires="x9"><x9:run/></mc:Choice>' +
+			"<mc:Fallback><a:r><a:t>kept</a:t></a:r></mc:Fallback></mc:AlternateContent>"
+		const shapes = await shapesOf(sp(2, "Math", undefined, "", `<a:bodyPr/><a:p>${math}${other}</a:p>`))
 
-		expect(shapes[0]?.text?.paragraphs[0]?.runs[0]).toMatchObject({ kind: "opaque", text: "x²", src: { format: "pptx" } })
+		expect(shapes[0]?.text?.paragraphs[0]?.runs[0]).toMatchObject({ kind: "math", text: "x^2" })
+		expect(shapes[0]?.text?.paragraphs[0]?.runs[1]).toMatchObject({ kind: "opaque", text: "kept", src: { format: "pptx" } })
 	})
 })
 

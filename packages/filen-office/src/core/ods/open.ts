@@ -1,13 +1,16 @@
-import { OdfPackage } from "../odf/package"
+import { OdfPackage, type OdfEncryption } from "../odf/package"
+import { unlockOdfPackage, type OdfSealing } from "../odf/crypto"
+import { odfEncryptionReadable } from "../odf/encryption"
 import { readStyleSheet } from "../odf/load"
 import { metaTitle } from "../odf/meta"
 import { OdfStyleResolver } from "../odf/resolve"
 import { OpcPackage, type LinkedPart } from "../opc/package"
-import type { ByteSource } from "../opc/io"
-import type { InflateHook } from "../opc/zipReader"
+import { bytesSource, type ByteSource } from "../opc/io"
+import { ZipError } from "../opc/errors"
+import { ZipArchive, type InflateHook, type ZipLimits } from "../opc/zipReader"
 import { runSliced, sliceClock, type Slicing } from "../slicing"
 import { XlsxReadError } from "../xlsx/read/errors"
-import { DEFAULT_XLSX_LIMITS, type XlsxLimits } from "../xlsx/read/limits"
+import { DEFAULT_XLSX_LIMITS, MAX_WHOLE_PART, oversizedEntry, workbookZipLimits, type XlsxLimits } from "../xlsx/read/limits"
 import { XlsxParts } from "../xlsx/package/parts"
 import type { XlsxOpenFailure } from "../xlsx/package/open"
 import { ChangeLog } from "../xlsx/model/changes"
@@ -27,10 +30,29 @@ import { OdfNs } from "../odf/namespaces"
 import { readOdsCharts } from "./charts/read"
 import { DEFAULT_VIEW } from "../xlsx/read/worksheet"
 
-export type OdsOpenFailure = XlsxOpenFailure
+export type OdsOpenFailure =
+	// "encrypted": an encryption no password opens here (OpenPGP keys, the zip's own, a cipher not read).
+	| XlsxOpenFailure
+	// Password-encrypted: no password was given.
+	| "password"
+	| "wrongPassword"
+	// The password verified, then a stream did not decrypt, inflate or check.
+	| "damagedEncryption"
+
+// A workbook opened through its password: what its saves are sealed with, and whether the whole package was one
+// authenticated stream (OdfUnlock.integrity).
+export interface OdsEncryption {
+	readonly sealing: OdfSealing
+	readonly integrity: "verified" | "unchecked"
+}
 
 export type OdsOpenResult =
-	| { readonly ok: true; readonly workbook: XlsxWorkbook; readonly issues: readonly OdsIssue[] }
+	| {
+			readonly ok: true
+			readonly workbook: XlsxWorkbook
+			readonly issues: readonly OdsIssue[]
+			readonly encryption?: OdsEncryption
+	  }
 	| { readonly ok: false; readonly reason: OdsOpenFailure; readonly message: string }
 
 export interface OdsOpenOptions {
@@ -38,13 +60,19 @@ export interface OdsOpenOptions {
 	readonly signal?: { readonly aborted: boolean }
 	readonly inflate?: InflateHook
 	readonly readLimits?: Partial<XlsxLimits>
+	// Read for a SpreadsheetML file: names, validations and conditional formats calling what Excel has no function for
+	// are refused (and reported) instead of kept for the engine.
+	readonly forExcel?: boolean
+	// The password of a password-encrypted package.
+	readonly password?: string
 }
 
 const XML_NAMESPACE = "http://www.w3.org/XML/1998/namespace"
 
 // Opens an OpenDocument spreadsheet (.ods, .ots) into the xlsx workbook model, which odsWriter saves edits of: the
 // package and its styles, then content.xml in one streamed pass that builds every sheet. Never throws: every failure
-// is a typed result. An encrypted package is refused ("encrypted"), as core/odf refuses it.
+// is a typed result. A password-encrypted package opens through `password` (its plain package held in memory, the
+// decrypted streams held to the same limits); without one it answers "password".
 export async function openOds(source: ByteSource, options: OdsOpenOptions = {}): Promise<OdsOpenResult> {
 	try {
 		return await open(source, options)
@@ -66,18 +94,78 @@ export async function openOds(source: ByteSource, options: OdsOpenOptions = {}):
 	}
 }
 
-async function open(source: ByteSource, options: OdsOpenOptions): Promise<OdsOpenResult> {
+// Only content.xml, read as a stream, may be past MAX_WHOLE_PART: every other stream (the manifest, styles.xml,
+// settings.xml) is read whole, some while the package opens, so the directory is checked before that.
+async function oversizedStream(source: ByteSource, limits: Partial<ZipLimits>): Promise<string | undefined> {
+	if ((limits.maxEntryUncompressed ?? 0) <= MAX_WHOLE_PART) return undefined
+
+	let archive: ZipArchive
+
+	try {
+		archive = await ZipArchive.open(source, { limits })
+	} catch (error) {
+		// Opening the package meets the same failure and reports it.
+		if (error instanceof ZipError) return undefined
+
+		throw error
+	}
+
+	return oversizedEntry(archive.entries, name => name === "content.xml")?.name
+}
+
+// A password-encrypted package unlocked, then opened as the plain package it holds.
+async function openEncrypted(
+	source: ByteSource,
+	encryption: OdfEncryption | undefined,
+	options: OdsOpenOptions,
+	limits: Partial<ZipLimits>
+): Promise<OdsOpenResult> {
+	if (encryption === undefined || !odfEncryptionReadable(encryption))
+		return { ok: false, reason: "encrypted", message: "An encryption no password opens here" }
+	if (options.password === undefined) return { ok: false, reason: "password", message: "The spreadsheet has a password" }
+
+	const unlocked = await unlockOdfPackage(source, options.password, {
+		limits,
+		...(options.signal !== undefined && { signal: options.signal })
+	})
+
+	if (!unlocked.ok) {
+		switch (unlocked.reason) {
+			case "wrongPassword":
+				return { ok: false, reason: "wrongPassword", message: unlocked.message }
+			case "aborted":
+				return { ok: false, reason: "aborted", message: unlocked.message }
+			case "unsupported":
+				return { ok: false, reason: "encrypted", message: unlocked.message }
+			case "damaged":
+				return { ok: false, reason: "damagedEncryption", message: unlocked.message }
+		}
+	}
+
+	return open(bytesSource(unlocked.bytes), options, { sealing: unlocked.sealing, integrity: unlocked.integrity })
+}
+
+async function open(source: ByteSource, options: OdsOpenOptions, encryption?: OdsEncryption): Promise<OdsOpenResult> {
 	const limits: XlsxLimits = { ...DEFAULT_XLSX_LIMITS, ...options.readLimits }
 	const clock = options.slicing === undefined ? undefined : sliceClock(options.slicing)
+	const zipLimits = workbookZipLimits(limits, "ods")
+	const oversized = await oversizedStream(source, zipLimits)
+
+	if (oversized !== undefined) return { ok: false, reason: "tooLarge", message: `${oversized} is too large` }
+
 	const opened = await OdfPackage.open(source, {
 		kinds: ["spreadsheet"],
+		limits: zipLimits,
 		...(options.inflate !== undefined && { inflate: options.inflate })
 	})
 
 	if (!opened.ok) {
 		switch (opened.reason) {
 			case "encrypted":
-				return { ok: false, reason: "encrypted", message: opened.message }
+				// A plain package that still reads as encrypted is not the one its manifest was decrypted into.
+				return encryption === undefined
+					? openEncrypted(source, opened.encryption, options, zipLimits)
+					: { ok: false, reason: "damagedEncryption", message: opened.message }
 			case "notZip":
 				return { ok: false, reason: "notZip", message: opened.message }
 			case "compoundFile":
@@ -96,7 +184,7 @@ async function open(source: ByteSource, options: OdsOpenOptions): Promise<OdsOpe
 	const entry = odf.archive.get("content.xml")
 
 	if (entry === undefined) return { ok: false, reason: "invalidPackage", message: "The package has no content.xml" }
-	if (entry.uncompressedSize > limits.maxSheetPart) return { ok: false, reason: "tooLarge", message: "content.xml is too large" }
+	if (entry.uncompressedSize > limits.maxContentPart) return { ok: false, reason: "tooLarge", message: "content.xml is too large" }
 
 	const { sheet, prologue } = await readStyleSheet(odf, clock)
 
@@ -144,7 +232,10 @@ async function open(source: ByteSource, options: OdsOpenOptions): Promise<OdsOpe
 		signal: options.signal,
 		graphics: resolver
 	})
-	const built: OdsWorkbookParts = await runSliced(buildSheetsSteps(content, styles, settings, issues, prefixes, charts), clock)
+	const built: OdsWorkbookParts = await runSliced(
+		buildSheetsSteps(content, styles, settings, issues, prefixes, charts, options.forExcel === true),
+		clock
+	)
 	const opc = OpcPackage.fromParts(
 		charts.media.size === 0 ? built.parts : new Map<string, Uint8Array | LinkedPart>([...built.parts, ...charts.media])
 	)
@@ -178,11 +269,14 @@ async function open(source: ByteSource, options: OdsOpenOptions): Promise<OdsOpe
 		date1904,
 		calc: {
 			calcId: 0,
-			mode: "auto",
+			mode: settings.autoCalculate ? "auto" : "manual",
 			fullCalcOnLoad: false,
 			iterate: built.iterate.enabled,
 			iterateCount: built.iterate.count,
-			iterateDelta: built.iterate.delta
+			iterateDelta: built.iterate.delta,
+			fullPrecision: !built.precisionAsShown,
+			// OpenDocument has no such setting: Excel's default.
+			calcOnSave: true
 		},
 		protection: built.protection,
 		fileSharing: null,
@@ -213,6 +307,7 @@ async function open(source: ByteSource, options: OdsOpenOptions): Promise<OdsOpe
 		prefixes,
 		styles,
 		settings,
+		precisionAsShown: built.precisionAsShown,
 		tables: content.tables.map((table, index) => {
 			const model = models.get(index)
 			const tableStyle = styles.sheetStyle(table.styleName)
@@ -266,7 +361,7 @@ async function open(source: ByteSource, options: OdsOpenOptions): Promise<OdsOpe
 		)
 	})
 
-	return { ok: true, workbook, issues: read }
+	return { ok: true, workbook, issues: read, ...(encryption !== undefined && { encryption }) }
 }
 
 async function isUtf16(odf: OdfPackage, entry: NonNullable<ReturnType<OdfPackage["archive"]["get"]>>): Promise<boolean> {

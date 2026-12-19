@@ -9,8 +9,10 @@ import { installComplexPrecision } from "./complex"
 import { ConvertFunctions } from "./convert"
 import { CriteriaFunctions } from "./criteria"
 import { DateFunctions } from "./date"
+import { ExternalFunctions } from "./external"
 import { GroupFunctions } from "./groupby"
 import { IndirectFunctions } from "./indirect"
+import { InfoFunctions } from "./info"
 import { LambdaFunctions } from "./lambda"
 import { LogicalFunctions } from "./logical"
 import { installTableLookups, installWildcardMatch, LookupFunctions } from "./lookup"
@@ -44,6 +46,7 @@ const PLUGINS: readonly FunctionPluginDefinition[] = [
 	LambdaFunctions,
 	GroupFunctions,
 	IndirectFunctions,
+	InfoFunctions,
 	SpillFunctions,
 	TableFunctions,
 	LogicalFunctions,
@@ -55,6 +58,7 @@ const PLUGINS: readonly FunctionPluginDefinition[] = [
 	ConvertFunctions,
 	MiscFunctions,
 	PivotDataFunctions,
+	ExternalFunctions,
 	RegexFunctions,
 	MathFunctions
 ]

@@ -4,7 +4,8 @@ import { escapeAttribute, Namespaces, parseXml, XmlEditor, type XmlDocument } fr
 
 // settings.xml written again where the view an edit changed is held (ODF 1.3 Part 3 §3.10, LibreOffice's
 // "ooo:view-settings"): the active sheet, and per sheet its frozen panes, scroll position, active cell, zoom and grid,
-// as settings.ts reads them. Every other byte stays as it was.
+// as settings.ts reads them; and whether it calculates automatically ("ooo:configuration-settings" AutoCalculate).
+// Every other byte stays as it was.
 
 export interface SheetViewState {
 	readonly name: string
@@ -85,14 +86,15 @@ export function emptySettings(version: string | undefined): string {
 	return `<?xml version="1.0" encoding="UTF-8"?><office:document-settings xmlns:office="${OdfNs.office}" xmlns:config="${OdfNs.config}" xmlns:ooo="${OdfNs.ooo}"${version === undefined ? "" : ` office:version="${escapeAttribute(version)}"`}><office:settings>${viewSetMarkup("config:")}</office:settings></office:document-settings>`
 }
 
-// settings.xml with the views given; null when nothing in it changes. A settings.xml without a view (no
-// office:settings, no ooo:view-settings, no Views or no entry in it) gets the levels it lacks, as emptySettings has
-// them, and is kept only when the views given then change something.
+// settings.xml with the views given, and AutoCalculate where `autoCalculate` is given; null when nothing in it
+// changes. A settings.xml without a view (no office:settings, no ooo:view-settings, no Views or no entry in it) gets
+// the levels it lacks, as emptySettings has them, and is kept only when the views given then change something.
 export function writeSettings(
 	bytes: Uint8Array,
 	activeSheet: string,
 	activeChanged: boolean,
 	sheets: readonly SheetViewState[],
+	autoCalculate?: boolean,
 	grown = false
 ): Uint8Array | null {
 	const document = parseXml(bytes)
@@ -148,7 +150,7 @@ export function writeSettings(
 		if (declared.get(prefix.slice(0, -1)) !== OdfNs.config) editor.setAttribute(root, `xmlns:${prefix.slice(0, -1)}`, OdfNs.config)
 		if (!declared.has("ooo")) editor.setAttribute(root, "xmlns:ooo", OdfNs.ooo)
 
-		return writeSettings(editor.serialize(), activeSheet, activeChanged, sheets, true)
+		return writeSettings(editor.serialize(), activeSheet, activeChanged, sheets, autoCalculate, true)
 	}
 
 	const setItems = (entry: number, items: readonly Item[]): void => {
@@ -189,6 +191,20 @@ export function writeSettings(
 	}
 
 	if (activeChanged) setItems(view, [{ name: "ActiveTable", type: "string", value: activeSheet }])
+
+	if (autoCalculate !== undefined && settings !== undefined) {
+		const item: Item = { name: "AutoCalculate", type: "boolean", value: autoCalculate ? "true" : "false" }
+		const configuration = elements(document, settings).find(
+			node => config(node, "config-item-set") && nameOf(node) === "ooo:configuration-settings"
+		)
+
+		if (configuration !== undefined) setItems(configuration, [item])
+		else
+			editor.append(
+				settings,
+				`<${prefix}config-item-set ${prefix}name="ooo:configuration-settings">${itemMarkup(prefix, item)}</${prefix}config-item-set>`
+			)
+	}
 
 	const tables = elements(document, view).find(node => config(node, "config-item-map-named") && nameOf(node) === "Tables")
 	const entries = new Map<string, number>()

@@ -4,7 +4,7 @@ import { ecmaFallback, transitionOption } from "../core/anim/presets/transitions
 import { DrawingList } from "../core/drawingml/index"
 import { slideRef, type ShapeNode, type SlideNode } from "../core/presentation/model"
 import type { SlideLayer, SlideRender } from "../core/presentation/output"
-import { drawingData } from "../core/presentation/render/slide"
+import { drawingDataOf as compactDrawing, type DrawingData } from "../core/drawingml/data"
 import { BACKDROP_LAYER, backdropWanted, planShowLayers, STATIC_LAYER } from "../dom/presentation/engine/show"
 
 // A prism transition that turns the content only (p14:prism isContent, MS-PPTX §2.3.3.20) needs the slides' backdrop
@@ -15,13 +15,13 @@ import { BACKDROP_LAYER, backdropWanted, planShowLayers, STATIC_LAYER } from "..
 const EMU = 9525
 const SLIDE = { w: 960, h: 540 }
 
-function drawingDataOf(width: number, height: number): ReturnType<typeof drawingData> {
+function drawingDataOf(width: number, height: number): DrawingData {
 	const list = new DrawingList()
 
 	list.width = width
 	list.height = height
 
-	return drawingData(list)
+	return compactDrawing(list)
 }
 
 function drawn(id: number, x: number, y: number, w: number, h: number, owner = 256): SlideLayer {

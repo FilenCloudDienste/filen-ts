@@ -65,6 +65,8 @@ const LETTER: DocxCurrentPageSetup = {
 	orientation: "portrait",
 	margins: { top: 1440, bottom: 1440, left: 1440, right: 1440, header: 720, footer: 720, gutter: 0 },
 	columns: { count: 1, space: 720, separator: false },
+	verticalAlignment: "top",
+	pageBorders: null,
 	mirrorMargins: false,
 	pageNumbers: { start: null, format: "decimal" },
 	lineNumbers: null
@@ -104,6 +106,8 @@ describe("page setup of the caret's section", () => {
 			orientation: "portrait",
 			margins: { top: 1000, bottom: 1200, left: 1300, right: 1100, header: 500, footer: 600, gutter: 0 },
 			columns: { count: 1, space: 720, separator: false },
+			verticalAlignment: "top",
+			pageBorders: null,
 			mirrorMargins: false,
 			pageNumbers: { start: 4, format: null },
 			lineNumbers: null
@@ -136,6 +140,8 @@ describe("page setup of the caret's section", () => {
 			orientation: "landscape",
 			margins: { top: 1300, bottom: 1100, left: 720, right: 1000, header: 500, footer: 600, gutter: 360 },
 			columns: { count: 2, space: 360, separator: true },
+			verticalAlignment: "top",
+			pageBorders: null,
 			mirrorMargins: false,
 			pageNumbers: { start: 7, format: "upperRoman" },
 			lineNumbers: { countBy: 5, start: 3, distance: 360, restart: "newSection" }

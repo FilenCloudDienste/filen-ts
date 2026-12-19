@@ -11,4 +11,14 @@ describe("office chart text", () => {
 		expect(text.chartTitle).toBe("Chart Title")
 		expect(text.axisTitle).toBe("Axis Title")
 	})
+
+	it("hands the renderer the built-in display unit labels from the catalog", () => {
+		expect(officeChartText().displayUnits).toEqual({
+			hundreds: "Hundreds",
+			thousands: "Thousands",
+			millions: "Millions",
+			billions: "Billions",
+			trillions: "Trillions"
+		})
+	})
 })

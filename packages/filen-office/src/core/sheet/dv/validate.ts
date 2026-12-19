@@ -53,6 +53,10 @@ class EntryHost implements FormulaHost {
 		return this.base.date1904
 	}
 
+	get openDocument(): boolean {
+		return this.base.openDocument === true
+	}
+
 	private here(sheet: SheetId, row: number, col: number): boolean {
 		return sheet === this.sheet && row === this.row && col === this.col
 	}

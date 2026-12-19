@@ -1,4 +1,4 @@
-import type { PdfOutlineItem } from "@filen/office/dom/pdf"
+import { outlinePath, type PdfOutlineItem } from "@filen/office/dom/pdf"
 
 // The outline pane's tree over the flattened outline (loadPdfOutline: reading order, each item's depth): which rows
 // show under the collapsed ones, how the arrow keys move, which rows' destinations to resolve (the rows on screen and a
@@ -167,4 +167,92 @@ export function outlineKeyTarget({
 	if (editing) return railShows ? "rail" : "none"
 
 	return paneShows ? "pane" : "none"
+}
+
+// --- Editing (the editor's outline tab) ---
+
+// An index past any item's: the end of a list of items.
+export const OUTLINE_END = Number.MAX_SAFE_INTEGER
+
+// The item before `index` under the same parent, or null.
+export function previousSibling(items: readonly PdfOutlineItem[], index: number): number | null {
+	const depth = items[index]?.depth ?? 0
+
+	for (let at = index - 1; at >= 0; at--) {
+		const item = items[at]
+
+		if (item === undefined || item.depth < depth) return null
+		if (item.depth === depth) return at
+	}
+
+	return null
+}
+
+// The item after `index` under the same parent, or null.
+export function nextSibling(items: readonly PdfOutlineItem[], index: number): number | null {
+	const depth = items[index]?.depth ?? 0
+
+	for (let at = index + 1; at < items.length; at++) {
+		const item = items[at]
+
+		if (item === undefined || item.depth < depth) return null
+		if (item.depth === depth) return at
+	}
+
+	return null
+}
+
+export type OutlineDirection = "up" | "down" | "in" | "out"
+
+// The outline.move arguments that move item `index` one step (above the item before it, below the one after it,
+// under the one before it as its last, or out after its parent); null where it cannot go. Places are the items' own
+// indexes (hidden items counted), the move's index counted without the item moved.
+export function outlineMove(
+	items: readonly PdfOutlineItem[],
+	index: number,
+	direction: OutlineDirection
+): { readonly path: number[]; readonly was: string; readonly parent: number[]; readonly index: number } | null {
+	const item = items[index]
+
+	if (item === undefined) return null
+
+	const path = outlinePath(items, index)
+	const parent = path.slice(0, -1)
+	const move = (to: number[], at: number) => ({ path, was: item.title, parent: to, index: at })
+
+	switch (direction) {
+		case "up": {
+			const previous = items[previousSibling(items, index) ?? -1]
+
+			return previous === undefined ? null : move(parent, previous.index)
+		}
+		case "down": {
+			const next = items[nextSibling(items, index) ?? -1]
+
+			return next === undefined ? null : move(parent, next.index)
+		}
+		case "in": {
+			const previous = previousSibling(items, index)
+
+			return previous === null ? null : move(outlinePath(items, previous), OUTLINE_END)
+		}
+		case "out": {
+			const up = parentOf(items, index)
+			const above = up === null ? undefined : items[up]
+
+			return above === undefined ? null : move(parent.slice(0, -1), above.index + 1)
+		}
+	}
+}
+
+// Where a new bookmark goes: after the focused item, under its parent; at the end without one.
+export function outlineAddPlace(
+	items: readonly PdfOutlineItem[],
+	focused: number | null
+): { readonly parent: number[]; readonly index: number } {
+	const item = focused === null ? undefined : items[focused]
+
+	if (focused === null || item === undefined) return { parent: [], index: OUTLINE_END }
+
+	return { parent: outlinePath(items, focused).slice(0, -1), index: item.index + 1 }
 }

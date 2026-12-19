@@ -8,10 +8,12 @@ import type { PictureBullet } from "../../../core/docx/numbering/index"
 import { drawingEdit, drawingState, isNewPicture, sourceDrawing } from "../../../core/docx/objects/edit"
 import type { PagedEditor } from "../../../core/docx/paged/index"
 import type { ObjectHitKind } from "../../../core/docx/paged/objects"
+import { outlineLevels } from "../../../core/docx/paged/queries"
 import type { CssFaces } from "../../../core/docx/reflow/css"
 import { docxNotes } from "../../../core/docx/stories/notes"
 import { attrText, fieldText, symbolText } from "../edit/clipboard"
 import { EMU_PER_PAGE_PX } from "../edit/objects"
+import { showHeadingLevel, type DocxReadingLabels } from "../edit/reading"
 import { gapRowCount, isGap } from "../edit/window"
 import { paintMath } from "../paint/math"
 import { paintObjects } from "../paint/objects"
@@ -37,11 +39,13 @@ export interface ReflowNodeHost {
 	readonly facesVersion: number
 	// How equations show tracked changes (the revision view, authors' colours).
 	readonly equationView: OmmlRevisionView
+	// The words references the text shows as no text are read with.
+	readonly readingLabels: DocxReadingLabels
 	// Shows story `story` (a note, a text box) in `mount`, editable as the rest, its reference at `at` (`mark` a
 	// note's mark as shown, for its name).
 	nest(story: number, mount: HTMLElement, at: () => number | undefined, mark?: () => string): NestedStory
-	// `refresh` is called when the faces the document's fonts draw with, or the revision view, change; the returned
-	// function stops that.
+	// `refresh` is called when the faces the document's fonts draw with, the revision view or the reading labels
+	// change; the returned function stops that.
 	live(refresh: () => void): () => void
 	// A press on `element` hits an object of `kind` at the position `getPos` gives (in `session`'s story).
 	target(element: HTMLElement, kind: ObjectHitKind, session: ReflowSource, getPos: () => number | undefined): void
@@ -84,6 +88,22 @@ function noteMark(decorations: readonly Decoration[]): string {
 export function reflowNodeViews(host: ReflowNodeHost, session: ReflowSource): Record<string, NodeViewConstructor> {
 	const editor = host.editor
 	const part = session.story.part
+	// Outline levels by one resolver while the style definitions it read stand (FormatResolver.generation).
+	let levels: ((node: Node) => number | undefined) | undefined
+	let levelsOf: unknown
+	let levelsAt = -1
+	const levelOf = (node: Node): number | undefined => {
+		const formats = session.formats
+
+		if (levels === undefined || levelsOf !== formats || levelsAt !== formats.generation) {
+			levels = outlineLevels(session)
+			levelsOf = formats
+			levelsAt = formats.generation
+		}
+
+		return levels(node)
+	}
+
 	return {
 		paragraph: node => {
 			if (isGap(node)) {
@@ -100,6 +120,9 @@ export function reflowNodeViews(host: ReflowNodeHost, session: ReflowSource): Re
 				const { css, cases } = paragraphStyle(session, shown, host.faces)
 
 				if (dom.getAttribute("style") !== css) dom.setAttribute("style", css)
+
+				showHeadingLevel(dom, levelOf(shown))
+
 				// Cased text in the neutral language the pages measured it in (casesText).
 				if (cases !== dom.hasAttribute("lang")) {
 					if (cases) dom.setAttribute("lang", "")
@@ -294,14 +317,23 @@ export function reflowNodeViews(host: ReflowNodeHost, session: ReflowSource): Re
 			}
 		},
 		comment_ref: node => {
+			// A comment's anchor, read as a comment.
 			const dom = element("span", "fo-docx-reflow-comment-ref")
 			const id = node.attrs["id"]
+			const name = (): void => {
+				const label = host.readingLabels.comment
+
+				if (dom.getAttribute("aria-label") !== label) dom.setAttribute("aria-label", label)
+			}
 
 			dom.contentEditable = "false"
+			dom.setAttribute("role", "img")
 
 			if (typeof id === "string") dom.dataset["foComment"] = id
 
-			return { dom, ignoreMutation: () => true }
+			name()
+
+			return { dom, ignoreMutation: () => true, destroy: host.live(name) }
 		},
 		drawing: (node, _view, getPos) => drawingView(host, session, node, getPos),
 		math: (node, _view, getPos) => {

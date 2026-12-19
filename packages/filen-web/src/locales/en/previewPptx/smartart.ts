@@ -78,6 +78,25 @@ export const previewPptxSmartArt = {
 	previewPptxSmartArtChangeStyle: "Style",
 	/** Presentation editor — SmartArt Design ribbon: menu of color sets */
 	previewPptxSmartArtChangeColors: "Change colors",
+	/** Presentation editor — SmartArt Design ribbon: group holding the Convert menu */
+	previewPptxSmartArtConvertGroup: "Convert",
+	/** Presentation editor — SmartArt Design ribbon: menu that turns the graphic into ordinary text or shapes */
+	previewPptxSmartArtConvert: "Convert",
+	/** Presentation editor — SmartArt Design ribbon, Convert menu: replace the graphic with a bulleted text box of its text */
+	previewPptxSmartArtConvertToText: "Convert to text",
+	/** Presentation editor — SmartArt Design ribbon, Convert menu: replace the graphic with a group of ordinary shapes */
+	previewPptxSmartArtConvertToShapes: "Convert to shapes",
+	/** Presentation editor — error toast when converting to or from a SmartArt graphic fails */
+	previewPptxSmartArtConvertFailed: "The graphic could not be converted",
+	/** Presentation editor — Home ribbon, Paragraph group: button that turns the selected text into a SmartArt graphic */
+	previewPptxSmartArtConvertToSmartArt: "Convert to SmartArt",
+	/** Presentation editor — Convert to SmartArt dialog: title */
+	previewPptxSmartArtConvertTitle: "Convert to a SmartArt graphic",
+	/** Presentation editor — Convert to SmartArt dialog: description under the title */
+	previewPptxSmartArtConvertDescription:
+		"Pick a layout. Each paragraph of the text becomes a shape, its list level its place in the graphic.",
+	/** Presentation editor — Convert to SmartArt dialog: the button that replaces the text with the chosen graphic */
+	previewPptxSmartArtConvertSubmit: "Convert",
 	/** Presentation editor — text pane: accessible name of the pane beside the slide */
 	previewPptxSmartArtTextPaneLabel: "SmartArt text pane",
 	/** Presentation editor — text pane: heading */

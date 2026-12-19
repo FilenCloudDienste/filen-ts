@@ -47,6 +47,7 @@ function contextOf(slide: SlideRender) {
 				shape,
 				revision: 1,
 				body: { bodyPr: {}, paragraphs: [] },
+				chain: [],
 				resolved: [{ pPr: {}, runs: [{ b: true }] }],
 				page: {},
 				layout: {},

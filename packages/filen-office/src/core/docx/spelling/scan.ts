@@ -99,8 +99,11 @@ export class ParagraphScanner {
 				| { latin: string | null; eastAsia: string | null; bidi: string | null }
 				| undefined
 
+			// w:noProof is a formatting mark (a command may have changed it); hidden text is the base's.
+			const noProof = marks.no_proof.isInSet(marksOf)?.attrs["value"] as boolean | null | undefined
+
 			facts = {
-				skip: (direct?.noProof ?? style.noProof) || (direct?.vanish ?? style.vanish) || (direct?.specVanish ?? style.specVanish),
+				skip: (noProof ?? style.noProof) || (direct?.vanish ?? style.vanish) || (direct?.specVanish ?? style.specVanish),
 				complex: style.rtl || style.cs || props?.rtl === true || props?.cs === true,
 				latin: lang?.latin ?? style.lang.latin,
 				eastAsia: lang?.eastAsia ?? style.lang.eastAsia,

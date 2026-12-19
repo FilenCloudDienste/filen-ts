@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import { driveItemName } from "@filen/shared"
+import { driveItemName, formatBytes } from "@filen/shared"
 import { usePdfEditSession, type PdfEditSessionModel, type PdfEditSnapshot } from "@filen/office/react/pdfedit"
 import { currentRootUuid } from "@/features/drive/lib/actions"
 import { narrowToAnyFile } from "@/features/drive/lib/download"
@@ -39,7 +39,7 @@ import { pdfFormSaveGate, type PdfFormSaveChoice } from "@/features/pdf/forms/fo
 import { PdfXfaSaveDialog } from "@/features/pdf/forms/formNotices"
 import { formOverlaySession } from "@/features/pdf/session/fieldOverlay.logic"
 import { accountKeepsVersions } from "@/features/pdf/save/accountVersions"
-import { PdfEngineError } from "@filen/office/dom/pdfedit"
+import { changeFailedKey } from "@/features/pdf/session/changeFailed.logic"
 import { useIsOnline } from "@/lib/useIsOnline"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { singleOrCountKey } from "@/lib/i18n"
@@ -115,11 +115,6 @@ function editorSignatureSource(
 }
 
 const LINE = "flex shrink-0 items-center gap-2 border-b bg-muted px-3 py-1.5 text-xs text-muted-foreground"
-
-// A change the engine refused, as the user is told it.
-function changeFailedKey(error: unknown): "previewPdfOverBudget" | "previewPdfChangeFailed" {
-	return error instanceof PdfEngineError && error.failure === "overBudget" ? "previewPdfOverBudget" : "previewPdfChangeFailed"
-}
 
 export interface PdfEditOptions {
 	// The editor of a new document of extracted pages instead of the file `item` (which names and places its copy).
@@ -229,6 +224,7 @@ export function usePdfEdit(
 			openVerifier: (channel, password) => openPdfEngineOnChannel(channel, password),
 			openEditor: openPdfEditEngineOnChannel,
 			write: (content, suffix) => writeEditedCopy(item, content, "pdf", suffix),
+			writeFile: (blob, extension, suffix) => writeEditedCopy(item, { blob }, extension, suffix),
 			fileSize: draft?.draft.size ?? Number(item.data.size),
 			onCopied: (names, items) => {
 				for (const made of items) recordOwnSave(made.data.uuid)
@@ -239,6 +235,10 @@ export function usePdfEdit(
 						name: names[0] ?? ""
 					})
 				)
+			},
+			onReduced: (name, made, size, original) => {
+				recordOwnSave(made.data.uuid)
+				toast.success(t("previewPdfReduceSaved", { name, size: formatBytes(size), original: formatBytes(original) }))
 			},
 			onFailed: key => {
 				toast.error(t(key))

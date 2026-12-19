@@ -39,6 +39,62 @@ export const previewPptxDesign = {
 	previewPptxDesignVariant: "Variant {{n}}",
 	/** Presentation editor — Variants tooltip when the current theme is not a Filen theme */
 	previewPptxDesignVariantsUnavailable: "Color variants are offered for Filen themes",
+	/** Presentation editor — Design tab, Variants: menu of the current theme's color palettes */
+	previewPptxDesignColors: "Colors",
+	/** Presentation editor — Design tab, Variants: menu of the current theme's heading and body fonts */
+	previewPptxDesignFonts: "Fonts",
+	/** Presentation editor — Colors menu item opening the dialog that sets each theme color */
+	previewPptxDesignColorsCustomize: "Customize Colors…",
+	/** Presentation editor — Colors menu item: back to the colors the theme itself has */
+	previewPptxDesignColorsReset: "Reset Theme Colors",
+	/** Presentation editor — Customize Colors dialog title */
+	previewPptxDesignColorsTitle: "Customize theme colors",
+	/** Presentation editor — Customize Colors dialog description */
+	previewPptxDesignColorsBody: "The colors of the current slide's theme. Every slide on the theme follows.",
+	/** Presentation editor — theme color slot name in Customize Colors */
+	previewPptxDesignColorsSlot_dk1: "Text/Background – Dark 1",
+	/** Presentation editor — theme color slot name in Customize Colors */
+	previewPptxDesignColorsSlot_lt1: "Text/Background – Light 1",
+	/** Presentation editor — theme color slot name in Customize Colors */
+	previewPptxDesignColorsSlot_dk2: "Text/Background – Dark 2",
+	/** Presentation editor — theme color slot name in Customize Colors */
+	previewPptxDesignColorsSlot_lt2: "Text/Background – Light 2",
+	/** Presentation editor — theme color slot name in Customize Colors */
+	previewPptxDesignColorsSlot_accent1: "Accent 1",
+	/** Presentation editor — theme color slot name in Customize Colors */
+	previewPptxDesignColorsSlot_accent2: "Accent 2",
+	/** Presentation editor — theme color slot name in Customize Colors */
+	previewPptxDesignColorsSlot_accent3: "Accent 3",
+	/** Presentation editor — theme color slot name in Customize Colors */
+	previewPptxDesignColorsSlot_accent4: "Accent 4",
+	/** Presentation editor — theme color slot name in Customize Colors */
+	previewPptxDesignColorsSlot_accent5: "Accent 5",
+	/** Presentation editor — theme color slot name in Customize Colors */
+	previewPptxDesignColorsSlot_accent6: "Accent 6",
+	/** Presentation editor — theme color slot name in Customize Colors */
+	previewPptxDesignColorsSlot_hlink: "Hyperlink",
+	/** Presentation editor — theme color slot name in Customize Colors */
+	previewPptxDesignColorsSlot_folHlink: "Followed Hyperlink",
+	/** Presentation editor — Fonts menu item: a heading and body font pair; {{major}} heading, {{minor}} body */
+	previewPptxDesignFontsPair: "{{major}} / {{minor}}",
+	/** Presentation editor — Fonts menu item opening the dialog that sets the theme's heading and body fonts */
+	previewPptxDesignFontsCustomize: "Customize Fonts…",
+	/** Presentation editor — Fonts menu item: back to the fonts the theme itself has */
+	previewPptxDesignFontsReset: "Reset Theme Fonts",
+	/** Presentation editor — Customize Fonts dialog title */
+	previewPptxDesignFontsTitle: "Customize theme fonts",
+	/** Presentation editor — Customize Fonts dialog description */
+	previewPptxDesignFontsBody: "The heading and body fonts of the current slide's theme. Every slide on the theme follows.",
+	/** Presentation editor — Customize Fonts field: the theme's heading font */
+	previewPptxDesignFontsHeading: "Heading font",
+	/** Presentation editor — Customize Fonts field: the theme's body font */
+	previewPptxDesignFontsBodyFont: "Body font",
+	/** Presentation editor — Customize Colors and Fonts field: the name saved with the colors or fonts */
+	previewPptxDesignSchemeName: "Name",
+	/** Presentation editor — default name of customized theme colors or fonts; {{n}} counts from 1 */
+	previewPptxDesignSchemeCustomName: "Custom {{n}}",
+	/** Presentation editor — Customize Colors and Fonts submit button */
+	previewPptxDesignSchemeSave: "Save",
 	/** Presentation editor — Design tab menu: the slide size */
 	previewPptxDesignSlideSize: "Slide size",
 	/** Slide size: 16:9 at 13.333 × 7.5 in */

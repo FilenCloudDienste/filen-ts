@@ -4,18 +4,17 @@ import { DrawingList } from "../core/drawingml/displayList"
 import { convertSmartArt } from "../core/drawingml/smartart"
 import { newDiagramData } from "../core/smartart/edit"
 import { smartArtColorsDef, smartArtLayoutDef, smartArtStyleDef } from "../core/smartart/gallery/defs"
-import { SMARTART_COLORS, SMARTART_LAYOUTS, SMARTART_STYLES } from "../core/smartart/gallery/index"
+import { SMARTART_COLORS, SMARTART_LAYOUTS, SMARTART_PREVIEW_BOX as PREVIEW_BOX, SMARTART_STYLES } from "../core/smartart/gallery/index"
 import { encodeUtf8, parseXml, type XmlDocument } from "../core/xml/index"
 import { relayoutDiagram, sampleData } from "../dom/presentation/engine/smartart"
 import { adapterMeasurers } from "./smartartFixtures"
 import { budget, cpuMs } from "./timing"
 
-// The gallery's cost in the presentation worker (plan §1.12): every registry layout's preview, laid out from a
+// The gallery's cost in the presentation worker: every registry layout's preview, laid out from a
 // three-item sample with the default style and colours and drawn into a display list, within 1 s of CPU together
 // (smartartGalleryPerf); and every registry layout relaid with 30 items through the slide text adapter within the
 // 60 ms relayout budget.
 
-const PREVIEW_BOX = { w: 4_572_000, h: 3_429_000 }
 const SLIDE_BOX = { w: 8_000_000, h: 4_500_000 }
 const SAMPLE = ["First item", "Second item", "Third item"]
 const THIRTY = Array.from({ length: 30 }, (_, i) =>

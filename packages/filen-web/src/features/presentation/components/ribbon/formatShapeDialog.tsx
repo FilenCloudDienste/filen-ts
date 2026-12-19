@@ -59,13 +59,18 @@ export function formats(shape: SlideShape): boolean {
 	return (shape.role === "shape" || shape.role === "placeholder") && shape.lock === undefined
 }
 
-export function useFormatTargets(editor: PresentationRibbonEditor): {
+// The selected shapes a format command acts on: those `targets` takes (Shape Format's by default, the Picture tab's
+// pictures).
+export function useFormatTargets(
+	editor: PresentationRibbonEditor,
+	targets: (shape: SlideShape) => boolean = formats
+): {
 	readonly slide: SlideRef | undefined
 	readonly ids: readonly number[]
 } {
 	const state = useShapeSelection(editor.selection)
 	const ids = selectedShapes(editor.render, state)
-		.filter(formats)
+		.filter(targets)
 		.map(shape => shape.id)
 
 	return { slide: editor.render?.ref, ids }

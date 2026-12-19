@@ -2,15 +2,21 @@ import { describe, expect, it } from "vitest"
 import {
 	clampPdfScale,
 	isPdfCommandEnabled,
+	asOptionalContentConfig,
 	pdfBox,
+	pdfBoxCovers,
 	pdfCanvasDims,
+	pdfDetailRegion,
 	pdfFitScale,
+	pdfLayers,
 	pdfPageInView,
 	pdfPageRotation,
 	pdfPercentScale,
 	pdfRenderRatio,
 	pdfRenderTransform,
 	pdfRotate,
+	pdfSpreadStart,
+	pdfStepPage,
 	pdfStepZoomScale,
 	pdfWheelZoomScale,
 	pdfZoomPercent,
@@ -19,6 +25,9 @@ import {
 	PDF_MIN_SCALE,
 	PDF_PAGE_EVICT_MARGIN_PX,
 	PDF_PAGE_RENDER_MARGIN_PX,
+	PDF_SPREAD_GAP_PX,
+	PDF_LAYERS_LIMIT,
+	type PdfOptionalContentConfig,
 	type PdfViewerState
 } from "../dom/pdf/index"
 
@@ -121,11 +130,11 @@ describe("zoom", () => {
 	}
 
 	it("steps along the zoom menu's percentages, then to the ends of the range", () => {
-		expect(walk(1)).toEqual([125, 150, 200, 250, 267])
+		expect(walk(1)).toEqual([125, 150, 200, 250, 400, 800, 1600])
 		expect(walk(-1)).toEqual([75, 50, 33])
 		expect(pdfStepZoomScale(PDF_MAX_SCALE, 1)).toBe(PDF_MAX_SCALE)
 		expect(pdfStepZoomScale(PDF_MIN_SCALE, -1)).toBe(PDF_MIN_SCALE)
-		expect(pdfStepZoomScale(PDF_MAX_SCALE, -1)).toBe(pdfPercentScale(250))
+		expect(pdfStepZoomScale(PDF_MAX_SCALE, -1)).toBe(pdfPercentScale(800))
 		expect(pdfStepZoomScale(PDF_MIN_SCALE, 1)).toBe(pdfPercentScale(50))
 	})
 
@@ -144,9 +153,13 @@ describe("zoom", () => {
 		expect(pdfWheelZoomScale(1.5, 1_000_000)).toBe(PDF_MIN_SCALE)
 	})
 
+	it("zooms a wheel notch by the same ratio at every scale", () => {
+		expect(pdfWheelZoomScale(1.5, -100) / 1.5).toBeCloseTo(pdfWheelZoomScale(12, -100) / 12)
+	})
+
 	it("shows the base scale as 100 %", () => {
 		expect(pdfZoomPercent(PDF_BASE_SCALE)).toBe(100)
-		expect(pdfZoomPercent(PDF_MAX_SCALE)).toBe(267)
+		expect(pdfZoomPercent(PDF_MAX_SCALE)).toBe(1600)
 	})
 })
 
@@ -158,6 +171,9 @@ describe("isPdfCommandEnabled", () => {
 		zoom: 33,
 		zoomMode: "custom",
 		rotation: 0,
+		spread: "none",
+		presenting: false,
+		layers: [],
 		find: { open: true, query: "a", caseSensitive: false, done: true, count: 0, capped: false, active: -1 }
 	}
 
@@ -174,6 +190,8 @@ describe("isPdfCommandEnabled", () => {
 		expect(isPdfCommandEnabled(state, "page.last")).toBe(true)
 		expect(isPdfCommandEnabled({ ...state, page: 3 }, "page.last")).toBe(false)
 		expect(isPdfCommandEnabled({ ...state, page: 3 }, "page.first")).toBe(true)
+		expect(isPdfCommandEnabled(state, "layer.toggle")).toBe(false)
+		expect(isPdfCommandEnabled({ ...state, layers: [{ id: "1R", name: "A", depth: 0, visible: true }] }, "layer.toggle")).toBe(true)
 	})
 })
 
@@ -215,6 +233,121 @@ describe("fit, presets and rotation", () => {
 	it("reads a menu percent as a scale", () => {
 		expect(pdfPercentScale(100)).toBe(PDF_BASE_SCALE)
 		expect(pdfPercentScale(50)).toBe(0.75)
-		expect(pdfPercentScale(1000)).toBe(PDF_MAX_SCALE)
+		expect(pdfPercentScale(5000)).toBe(PDF_MAX_SCALE)
+	})
+
+	it("fits a spread's two pages side by side, the gap between them", () => {
+		// (432 - 2 × 16 - gap) / (2 × 100)
+		expect(pdfFitScale("fitWidth", 100, 400, 432, 300, 1.5, 2)).toBe((400 - PDF_SPREAD_GAP_PX) / 200)
+		// Two portrait pages make a landscape spread: opened whole.
+		expect(pdfFitScale("auto", 300, 400, 2000, 432, 1.5, 2)).toBe(1)
+	})
+})
+
+describe("spreads", () => {
+	it("finds the first page of a page's spread", () => {
+		expect([1, 2, 3, 4, 5].map(page => pdfSpreadStart(page, "none"))).toEqual([1, 2, 3, 4, 5])
+		expect([1, 2, 3, 4, 5].map(page => pdfSpreadStart(page, "odd"))).toEqual([1, 1, 3, 3, 5])
+		// A cover page alone, then 2-3, 4-5.
+		expect([1, 2, 3, 4, 5].map(page => pdfSpreadStart(page, "even"))).toEqual([1, 2, 2, 4, 4])
+	})
+
+	it("steps a whole spread at a time, within the document", () => {
+		expect(pdfStepPage(2, 1, "none", 5)).toBe(3)
+		expect(pdfStepPage(1, -1, "none", 5)).toBe(1)
+		expect(pdfStepPage(2, 1, "odd", 5)).toBe(3)
+		expect(pdfStepPage(4, -1, "odd", 5)).toBe(1)
+		expect(pdfStepPage(5, 1, "odd", 5)).toBe(5)
+		expect(pdfStepPage(1, 1, "even", 5)).toBe(2)
+		expect(pdfStepPage(3, 1, "even", 5)).toBe(4)
+		expect(pdfStepPage(3, -1, "even", 5)).toBe(1)
+		expect(pdfStepPage(5, -1, "even", 5)).toBe(2)
+	})
+})
+
+describe("detail region", () => {
+	it("covers the part of the page in view and half of it more each way, within the page", () => {
+		expect(pdfDetailRegion(4000, 6000, { left: 1000, top: 2000, width: 800, height: 600 }, 2, 1e9)).toEqual({
+			left: 600,
+			top: 1700,
+			width: 1600,
+			height: 1200
+		})
+		expect(pdfDetailRegion(4000, 6000, { left: -100, top: -50, width: 800, height: 600 }, 2, 1e9)).toEqual({
+			left: 0,
+			top: 0,
+			width: 1050,
+			height: 825
+		})
+	})
+
+	it("drops the margin past the byte cap, and is null with the page out of view", () => {
+		// 1600 × 1200 at ratio 2 is 30.7 MB; 800 × 600 is 7.7 MB.
+		expect(pdfDetailRegion(4000, 6000, { left: 1000, top: 2000, width: 800, height: 600 }, 2, 16 * 1024 * 1024)).toEqual({
+			left: 1000,
+			top: 2000,
+			width: 800,
+			height: 600
+		})
+		expect(pdfDetailRegion(4000, 6000, { left: 4100, top: 0, width: 800, height: 600 }, 2, 1e9)).toBeNull()
+	})
+
+	it("tells whether a drawn region still covers the view", () => {
+		const region = { left: 600, top: 1700, width: 1600, height: 1200 }
+
+		expect(pdfBoxCovers(region, { left: 1000, top: 2000, width: 800, height: 600 })).toBe(true)
+		expect(pdfBoxCovers(region, { left: 1500, top: 2000, width: 800, height: 600 })).toBe(false)
+	})
+})
+
+// A stand-in for pdf.js's OptionalContentConfig.
+function layerConfig(order: unknown, groups: Record<string, { name: string; visible: boolean }>): PdfOptionalContentConfig {
+	return {
+		getOrder: () => order,
+		getGroup: id => groups[id] ?? null,
+		setVisibility: (id, visible = true) => {
+			const group = groups[id]
+
+			if (group !== undefined) group.visible = visible
+		}
+	}
+}
+
+describe("layers", () => {
+	it("lists the groups in /Order, a nested array one level deeper under its label", () => {
+		const config = layerConfig(["1R", { name: "Floors", order: ["2R", "3R"] }, { name: null, order: ["4R"] }, "missing"], {
+			"1R": { name: "Walls", visible: true },
+			"2R": { name: "Ground", visible: false },
+			"3R": { name: "First", visible: true },
+			"4R": { name: "Notes", visible: true }
+		})
+
+		expect(pdfLayers(config)).toEqual([
+			{ id: "1R", name: "Walls", depth: 0, visible: true },
+			{ id: null, name: "Floors", depth: 0, visible: true },
+			{ id: "2R", name: "Ground", depth: 1, visible: false },
+			{ id: "3R", name: "First", depth: 1, visible: true },
+			{ id: "4R", name: "Notes", depth: 1, visible: true }
+		])
+	})
+
+	it("lists nothing without groups and stops at the row limit", () => {
+		expect(pdfLayers(layerConfig(null, {}))).toEqual([])
+
+		const groups: Record<string, { name: string; visible: boolean }> = {}
+		const order: string[] = []
+
+		for (let index = 0; index < PDF_LAYERS_LIMIT + 10; index++) {
+			groups[`${String(index)}R`] = { name: String(index), visible: true }
+			order.push(`${String(index)}R`)
+		}
+
+		expect(pdfLayers(layerConfig(order, groups))).toHaveLength(PDF_LAYERS_LIMIT)
+	})
+
+	it("takes only a config with pdf.js's methods", () => {
+		expect(asOptionalContentConfig(null)).toBeNull()
+		expect(asOptionalContentConfig({ getOrder: () => null })).toBeNull()
+		expect(asOptionalContentConfig(layerConfig(null, {}))).not.toBeNull()
 	})
 })

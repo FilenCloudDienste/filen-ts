@@ -163,8 +163,10 @@ export const CellFlag = {
 	CLIPPED: 1 << 17,
 	// Conditional formatting draws a data bar (the "cfBars" layer) or an icon (the "cfIcons" layer) in the cell.
 	CF_BAR: 1 << 18,
-	CF_ICON: 1 << 19
-	// Bits 20-31 are free for features: claim one here, never reuse one.
+	CF_ICON: 1 << 19,
+	// A sparkline is drawn in the cell (the "sparklines" layer).
+	SPARKLINE: 1 << 20
+	// Bits 21-31 are free for features: claim one here, never reuse one.
 } as const
 
 // One tile's cells, sparse: only the cells with something to draw or to know (a value, a style other than the
@@ -320,8 +322,9 @@ export interface SheetStyleAppend {
 
 // --- Workbook and sheets ---
 
-// "ods" and "ots" open view-only (an OpenDocument spreadsheet and its template).
-export type SheetFileKind = "xlsx" | "xlsm" | "xltx" | "xltm" | "xls" | "xlt" | "ods" | "ots" | "csv" | "tsv" | "tab"
+// "ods" and "ots" open view-only (an OpenDocument spreadsheet and its template); "xls", "xlt" and "xlsb" open from
+// their conversion to an .xlsx.
+export type SheetFileKind = "xlsx" | "xlsm" | "xltx" | "xltm" | "xlsb" | "xls" | "xlt" | "ods" | "ots" | "csv" | "tsv" | "tab"
 
 export type SheetState = "visible" | "hidden" | "veryHidden"
 
@@ -471,7 +474,7 @@ export interface SheetLayoutPatch {
 // --- Writability ---
 
 // Why a session opened read-only, or became so. The app turns each into its message.
-//   legacyFormat   .xls / .xlt: only "save as .xlsx"
+//   legacyFormat   .xls / .xlt / .xlsb: only "save as .xlsx"
 //   lossy          saving would lose part of the file (the gate's proof failed)
 //   tooLarge       too large to prove that saving loses nothing
 //   unsafe         a text file that would not save back as it was (encoding, line ends, quoting)
@@ -549,9 +552,35 @@ export interface SheetDocState {
 	readonly dirty: boolean
 	readonly canUndo: boolean
 	readonly canRedo: boolean
+	// What workbook-wide data features add (the workbook's calculation), by name; absent with none.
+	readonly extensions?: SheetStateExtensions
 }
 
+// Workbook-wide data features add to SheetDocState, by name, as SheetLayoutExtensionMap.
+export interface SheetStateExtensionMap {
+	readonly _reserved?: never
+}
+
+export type SheetStateExtensionName = Exclude<keyof SheetStateExtensionMap, "_reserved"> & string
+
+export type SheetStateExtensions = { readonly [K in SheetStateExtensionName]?: SheetStateExtensionMap[K] }
+
 // --- Commands ---
+
+// What a sort key orders on besides the values (Excel's Sort On and Order, §18.3.1.91 sortCondition): the cells
+// whose fill or font colour is `color` (null: no fill, the automatic font colour), or that show icon `iconId` of
+// `iconSet` (-1: no icon), first (last when descending), the rest in their order; or the values in a custom list's
+// order (reversed when descending), any case, the values not in it after them in value order (the key's direction), blanks last.
+export type SheetSortBy =
+	| { readonly kind: "cellColor" | "fontColor"; readonly color: SheetRgb | null }
+	| { readonly kind: "icon"; readonly iconSet: string; readonly iconId: number }
+	| { readonly kind: "list"; readonly items: readonly string[] }
+
+export interface SheetSortKey {
+	readonly index: number
+	readonly descending: boolean
+	readonly by?: SheetSortBy
+}
 
 // Edits as data. Sheets by SheetId; inputs as typed (the session parses them with the session's locale).
 export interface SheetCommandMap {
@@ -566,6 +595,10 @@ export interface SheetCommandMap {
 	// At `index` in the sheet order (default: after the last); a name the session proposes when absent.
 	"sheet.add": { readonly name?: string; readonly index?: number }
 	"sheet.rename": { readonly sheet: SheetId; readonly name: string }
+	// One edit made on several sheets at once (Excel's and Calc's grouped sheets): `command`, written for one of them,
+	// run again with each sheet of `sheets` in its place, first to last, the whole one undo step. A refusal on any
+	// sheet refuses it all, the sheets already edited put back. Only the cell edits in SHEET_GROUP_COMMANDS.
+	"sheets.group": { readonly sheets: readonly SheetId[]; readonly command: SheetCommand }
 	// Text from the clipboard put at `at`. When `clip` names a copy this session made (SheetQueryMap "copy") and the
 	// text is still that copy's, the copy is pasted instead (formulas moved relative to `at`, formats; a cut moves
 	// its cells), else the text is read as tab-separated values. `values` pastes values only (Paste Values): the copy's
@@ -591,8 +624,8 @@ export interface SheetCommandMap {
 		readonly orientation: "rows" | "cols"
 		readonly header: boolean
 		readonly caseSensitive: boolean
-		// Column (row) indices in the sheet.
-		readonly keys: readonly { readonly index: number; readonly descending: boolean }[]
+		// Column (row) indices in the sheet; `by` orders on something other than the values (SheetSortBy).
+		readonly keys: readonly SheetSortKey[]
 	}
 }
 
@@ -674,6 +707,17 @@ export type SheetCommandType = keyof SheetCommandMap & string
 export type SheetCommandOf<T extends SheetCommandType> = { readonly type: T } & SheetCommandMap[T]
 
 export type SheetCommand = { [T in SheetCommandType]: SheetCommandOf<T> }[SheetCommandType]
+
+// The edits grouped sheets share (SheetCommandMap "sheets.group"): entries, clearing, formats, borders and sizes, as
+// Excel applies them to every sheet of a group.
+export const SHEET_GROUP_COMMANDS: ReadonlySet<SheetCommandType> = new Set<SheetCommandType>([
+	"cells.set",
+	"cells.clear",
+	"format.apply",
+	"format.borders",
+	"format.clear",
+	"axis.resize"
+])
 
 // --- Queries ---
 
@@ -974,6 +1018,11 @@ export interface SheetSessionSettings {
 	// What charts show where the file names nothing (unnamed series, automatic titles), in the app's language;
 	// English without it.
 	readonly chartText?: ChartText
+	// The user's custom lists (Excel's Edit Custom Lists, Calc's Sort Lists), each its items in order: the fill
+	// handle and the Series dialog's AutoFill step through them as through the day and month names.
+	readonly fillLists?: readonly (readonly string[])[]
+	// The workbook's file name ("Budget.xlsx"), which CELL("filename") and CELL("address") of another sheet give.
+	readonly fileName?: string
 }
 
 // What a grid reads from: tiles, layouts and queries. A read-only source (a database's tables) implements only this;
@@ -1030,7 +1079,7 @@ export type SheetOpenFailure =
 	| "malformed"
 	// Past the archive, part or cell limits.
 	| "tooLarge"
-	// A spreadsheet format Filen does not open (.xlsb, .numbers).
+	// A spreadsheet format Filen does not open (.numbers).
 	| "unsupported"
 	| "failed"
 
@@ -1053,10 +1102,11 @@ export type SheetOpenResult =
 // A password-protected workbook waiting for its password. Excel's default password ("VelvetSweatshop") was tried
 // first: a file it opens never asks.
 export interface SheetLockedFile {
-	// An encrypted package's ([MS-OFFCRYPTO] §2.3.4), or an Excel 97–2003 workbook's password to open (XOR, RC4 or
-	// CryptoAPI RC4: §2.3.7, §2.3.6, §2.3.5).
-	readonly scheme: "standard" | "agile" | "xor" | "rc4" | "cryptoApiRc4"
-	// Hash iterations an unlock costs: what an "Unlocking…" state waits on (0 for an Excel 97–2003 workbook).
+	// An encrypted package's ([MS-OFFCRYPTO] §2.3.4), an Excel 97–2003 workbook's password to open (XOR, RC4 or
+	// CryptoAPI RC4: §2.3.7, §2.3.6, §2.3.5), or a password-encrypted OpenDocument spreadsheet's (ODF 1.3 Part 2 §4.8).
+	readonly scheme: "standard" | "agile" | "xor" | "rc4" | "cryptoApiRc4" | "odf"
+	// Hash iterations an unlock costs: what an "Unlocking…" state waits on (0 for an Excel 97–2003 workbook and an
+	// OpenDocument spreadsheet).
 	readonly spinCount: number
 	// One try at a time; may be called again after a wrong password or an abort.
 	unlock(
@@ -1123,6 +1173,9 @@ export interface SheetSessionOptions extends SheetOpenOptions {
 	readonly encryption?: SheetEncryption
 	// An Excel 97–2003 workbook opened from the .xlsx it was converted to: what that conversion left out.
 	readonly legacyLosses?: readonly SheetLossyFeature[]
+	// The most cells the file opens with, set by the host from the platform's memory (workbookCellBudget); the
+	// readers' defaults without it.
+	readonly maxCells?: number
 }
 
 // A decrypted package held where it was unlocked (a protection worker), for a session in another realm: `take`

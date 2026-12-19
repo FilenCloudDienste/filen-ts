@@ -118,6 +118,85 @@ export interface PivotDefinition {
 	readonly refreshRefusal: string | null
 	// The cache asks to be refreshed when the file opens (§18.10.1.3 refreshOnLoad): its records are the source's.
 	readonly refreshOnLoad: boolean
+	// Date range filters (a timeline's), by field.
+	readonly dateFilters: ReadonlyMap<number, PivotDateFilter>
+}
+
+// A filter letting through a field's dates from `start` to `end` (serials, whole days, both included): §18.10.1.33
+// filter of type dateBetween, as a timeline sets it. `id` and `name` are the filter's own (a timeline's cache names
+// it by id).
+export interface PivotDateFilter {
+	readonly start: number
+	readonly end: number
+	readonly id: number
+	readonly name: string
+}
+
+// The items of a field a date range leaves out: those holding no date in it (whole days: `end` takes in its day).
+export function outsideDates(items: readonly PivotItem[], filter: Pick<PivotDateFilter, "start" | "end">): Set<string> {
+	const start = Math.floor(filter.start)
+	const after = Math.floor(filter.end) + 1
+	const out = new Set<string>()
+
+	for (const item of items) if (item.kind !== "number" || item.number < start || item.number >= after) out.add(item.key)
+
+	return out
+}
+
+// The layout as it is calculated: each date filter's field hiding the items outside its range too.
+export function withDateFilters(layout: PivotLayout, table: PivotTable, filters: ReadonlyMap<number, PivotDateFilter>): PivotLayout {
+	if (filters.size === 0) return layout
+
+	const hidden = new Map(layout.hidden)
+
+	for (const [field, filter] of filters) {
+		const items = table.fields[field]?.items
+
+		if (items === undefined) continue
+
+		const out = outsideDates(items, filter)
+
+		for (const key of hidden.get(field) ?? []) out.add(key)
+
+		hidden.set(field, out)
+	}
+
+	return { ...layout, hidden }
+}
+
+// The table's filters (§18.10.1.34 filters) when each is a date range on a field of `count`; null when any other is.
+function readDateFilters(document: XmlDocument, filters: number, count: number): Map<number, PivotDateFilter> | null {
+	const out = new Map<number, PivotDateFilter>()
+
+	for (const filter of childElements(document, filters)) {
+		if (document.localName(filter) !== "filter") continue
+
+		const field = int(attr(document, filter, "fld"), -1)
+
+		if (attr(document, filter, "type") !== "dateBetween" || field < 0 || field >= count || out.has(field)) return null
+
+		const autoFilter = childByLocal(document, filter, "autoFilter")
+		const column = autoFilter < 0 ? -1 : childByLocal(document, autoFilter, "filterColumn")
+		const custom = column < 0 ? -1 : childByLocal(document, column, "customFilters")
+		let start = Number.NaN
+		let end = Number.NaN
+
+		for (const condition of custom < 0 ? [] : childElements(document, custom)) {
+			const value = (attr(document, condition, "val") ?? "").trim()
+			const number = NUMERIC.test(value) ? Number(value) : Number.NaN
+			const operator = attr(document, condition, "operator") ?? "equal"
+
+			if (operator === "greaterThanOrEqual") start = number
+			else if (operator === "lessThanOrEqual") end = number
+			else return null
+		}
+
+		if (!Number.isFinite(start) || !Number.isFinite(end)) return null
+
+		out.set(field, { start, end, id: int(attr(document, filter, "id"), 0), name: attr(document, filter, "name") ?? "" })
+	}
+
+	return out
 }
 
 const NUMERIC = /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/
@@ -226,6 +305,75 @@ export function isoSerial(text: string, date1904: boolean): number {
 	const serial = days - epoch
 
 	return !date1904 && serial < 61 ? serial - 1 : serial
+}
+
+// A cache field's shared items as cells, and whether they are dates (d items).
+export function cacheFieldCells(
+	cache: Uint8Array,
+	field: number,
+	date1904: boolean
+): { readonly cells: PivotCell[]; readonly dates: boolean } {
+	const document = parseXml(cache)
+	const fields = childByLocal(document, document.documentElement(), "cacheFields")
+	const node = (fields < 0 ? [] : childElements(document, fields).filter(entry => document.localName(entry) === "cacheField"))[field]
+	const shared = node === undefined ? -1 : childByLocal(document, node, "sharedItems")
+	const items = shared < 0 ? [] : childElements(document, shared)
+
+	return {
+		cells: items.map(item => cacheCell(document, item, date1904)),
+		dates: items.some(item => document.localName(item) === "d")
+	}
+}
+
+// Each cache field's first and last date among its shared items (serials, whole days), null for a field holding no
+// date: the fields a timeline can filter.
+export function cacheFieldDates(cache: Uint8Array, date1904: boolean): ({ readonly start: number; readonly end: number } | null)[] {
+	const document = parseXml(cache)
+	const fields = childByLocal(document, document.documentElement(), "cacheFields")
+
+	return (fields < 0 ? [] : childElements(document, fields))
+		.filter(field => document.localName(field) === "cacheField")
+		.map(field => {
+			const shared = childByLocal(document, field, "sharedItems")
+			let start = Number.POSITIVE_INFINITY
+			let end = Number.NEGATIVE_INFINITY
+
+			for (const node of shared < 0 ? [] : childElements(document, shared)) {
+				if (document.localName(node) !== "d") continue
+
+				const serial = Math.floor(isoSerial(attr(document, node, "v") ?? "", date1904))
+
+				if (!Number.isFinite(serial)) continue
+
+				start = Math.min(start, serial)
+				end = Math.max(end, serial)
+			}
+
+			// A field without its items listed: the range its sharedItems give (minDate, maxDate).
+			if (start > end && shared >= 0) {
+				start = Math.floor(isoSerial(attr(document, shared, "minDate") ?? "", date1904))
+				end = Math.floor(isoSerial(attr(document, shared, "maxDate") ?? "", date1904))
+			}
+
+			return Number.isFinite(start) && Number.isFinite(end) && start <= end ? { start, end } : null
+		})
+}
+
+// Each cache field's name and the keys of its shared items, by index (sharedKeys).
+export function cacheFieldKeys(cache: Uint8Array, date1904: boolean): { readonly names: string[]; readonly keys: string[][] } {
+	const document = parseXml(cache)
+	const fields = childByLocal(document, document.documentElement(), "cacheFields")
+	const names: string[] = []
+	const keys: string[][] = []
+
+	for (const field of fields < 0 ? [] : childElements(document, fields)) {
+		if (document.localName(field) !== "cacheField") continue
+
+		names.push(attr(document, field, "name") ?? "")
+		keys.push(sharedKeys(document, field, date1904))
+	}
+
+	return { names, keys }
 }
 
 // The keys of a cache field's shared items, by index (as itemKey makes them from cells).
@@ -557,7 +705,12 @@ export function readPivotDefinition(table: Uint8Array, cache: Uint8Array | null,
 	for (const name of ["formats", "conditionalFormats", "chartFormats", "pivotHierarchies", "rowHierarchiesUsage", "colHierarchiesUsage"])
 		if (childByLocal(document, root, name) >= 0) rewrite(name)
 
-	if (childByLocal(document, root, "filters") >= 0) refresh("label and value filters")
+	const filtersNode = childByLocal(document, root, "filters")
+	const dateFilters = filtersNode < 0 ? new Map<number, PivotDateFilter>() : readDateFilters(document, filtersNode, fieldNames.length)
+
+	// Date ranges are calculated, and kept as written when the cells are; a table written again does not write them.
+	if (dateFilters === null) refresh("label and value filters")
+	else if (dateFilters.size > 0) rewrite("date filters")
 
 	const field = (index: number): boolean => index >= 0 && index < fieldNames.length
 
@@ -588,7 +741,8 @@ export function readPivotDefinition(table: Uint8Array, cache: Uint8Array | null,
 		attributes: { other, form },
 		rewriteRefusal,
 		refreshRefusal,
-		refreshOnLoad: cacheDocument !== null && cacheRoot >= 0 && bool(attr(cacheDocument, cacheRoot, "refreshOnLoad"), false)
+		refreshOnLoad: cacheDocument !== null && cacheRoot >= 0 && bool(attr(cacheDocument, cacheRoot, "refreshOnLoad"), false),
+		dateFilters: dateFilters ?? new Map()
 	}
 }
 
@@ -950,6 +1104,186 @@ export function relocatedTable(table: Uint8Array, location: PivotLocation): Uint
 	return encodeUtf8(pieces.join(""))
 }
 
+// A start tag (`markup` an element's text) with attributes set (null removes one).
+function retagged(markup: string, set: Readonly<Record<string, string | null>>): string {
+	const close = markup.indexOf(">")
+	const selfClosing = markup.charAt(close - 1) === "/"
+	let head = markup.slice(0, selfClosing ? close - 1 : close)
+
+	for (const [name, value] of Object.entries(set)) {
+		head = head.replace(new RegExp(`\\s${name}\\s*=\\s*(?:"[^"]*"|'[^']*')`), "")
+
+		if (value !== null) head += ` ${name}="${escapeAttribute(value)}"`
+	}
+
+	return head + markup.slice(selfClosing ? close - 1 : close)
+}
+
+// The table's filter on a field's dates (as a timeline writes it: whole days, its own name and id).
+function dateFilterMarkup(p: string, field: number, filter: PivotDateFilter): string {
+	return (
+		`<${p}filter fld="${String(field)}" type="dateBetween" evalOrder="-1" id="${String(filter.id)}" name="${escapeAttribute(filter.name)}">` +
+		`<${p}autoFilter ref="A1"><${p}filterColumn colId="0"><${p}customFilters and="1">` +
+		`<${p}customFilter operator="greaterThanOrEqual" val="${String(filter.start)}"/><${p}customFilter operator="lessThanOrEqual" val="${String(filter.end)}"/>` +
+		`</${p}customFilters></${p}filterColumn></${p}autoFilter>` +
+		`<${p}extLst><${p}ext xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main" uri="{0605FD5F-26C8-4aeb-8148-2DB25E43FE9A}"><x15:pivotFilter useWholeDay="1"/></${p}ext></${p}extLst>` +
+		`</${p}filter>`
+	)
+}
+
+// Elements after filters in a pivotTableDefinition (§A.2 CT_pivotTableDefinition).
+const AFTER_FILTERS: ReadonlySet<string> = new Set(["rowHierarchiesUsage", "colHierarchiesUsage", "extLst"])
+
+// The pivot table part refreshed (relocatedTable) with one field's filter set: the items `hidden` names (by key; the
+// cache's items `keys` by index) hidden, listed when the field listed none; and, when `dates` is given, its date
+// range filter set (null removes it). The rest stays as written.
+export function filteredTable(
+	table: Uint8Array,
+	location: PivotLocation,
+	field: number,
+	change: {
+		readonly keys: readonly string[]
+		readonly hidden: ReadonlySet<string> | null
+		readonly dates?: PivotDateFilter | null
+	}
+): Uint8Array {
+	const relocated = relocatedTable(table, location)
+	const document = parseXml(relocated)
+	const root = document.documentElement()
+	const text = (node: number): string => decodeUtf8(document.raw(node))
+	const pieces: string[] = []
+	let at = 0
+	const cut = (start: number, end: number, insert: string): void => {
+		pieces.push(decodeUtf8(relocated.subarray(at, start)), insert)
+		at = end
+	}
+	const p = document.prefix(root) === "" ? "" : `${document.prefix(root)}:`
+	const pageFields = childByLocal(document, root, "pageFields")
+	let filtersDone = change.dates === undefined
+
+	for (const child of childElements(document, root)) {
+		const local = document.localName(child)
+
+		if (local === "pivotFields" && change.hidden !== null) {
+			const node = childElements(document, child).filter(entry => document.localName(entry) === "pivotField")[field]
+
+			if (node === undefined) continue
+
+			const hidden = change.hidden
+			const page = attr(document, node, "axis") === "axisPage"
+			const multiple = page && hidden.size > 0 ? { multipleItemSelectionAllowed: "1" } : {}
+			const items = childByLocal(document, node, "items")
+			let markup: string
+
+			if (items >= 0) {
+				const inner = childElements(document, items)
+					.map(item => {
+						const raw = text(item)
+
+						if ((attr(document, item, "t") ?? "data") !== "data") return raw
+
+						const key = change.keys[int(attr(document, item, "x"), -1)]
+
+						return key === undefined ? raw : retagged(raw, { h: hidden.has(key) ? "1" : null })
+					})
+					.join("")
+				const ownBytes = document.raw(node)
+				const headEnd = ownBytes.indexOf(0x3e) + 1
+				const itemsStart = document.start(items) - document.start(node)
+				const itemsEnd = document.end(items) - document.start(node)
+				const itemsBytes = ownBytes.subarray(itemsStart, itemsEnd)
+				const tag = decodeUtf8(itemsBytes.subarray(0, itemsBytes.indexOf(0x3e) + 1))
+				const open = tag.endsWith("/>") ? `${tag.slice(0, -2)}>` : tag
+				const closing = `</${document.name(items)}>`
+
+				markup =
+					retagged(decodeUtf8(ownBytes.subarray(0, headEnd)), multiple) +
+					decodeUtf8(ownBytes.subarray(headEnd, itemsStart)) +
+					open +
+					inner +
+					closing +
+					decodeUtf8(ownBytes.subarray(itemsEnd))
+			} else {
+				const q = document.prefix(node) === "" ? "" : `${document.prefix(node)}:`
+				const subtotal = bool(attr(document, node, "defaultSubtotal"), true) ? `<${q}item t="default"/>` : ""
+				const list = change.keys.map((key, x) => `<${q}item${hidden.has(key) ? ' h="1"' : ""} x="${String(x)}"/>`).join("")
+				const count = change.keys.length + (subtotal === "" ? 0 : 1)
+				const own = text(node)
+				const head = retagged(own.slice(0, own.indexOf(">") + 1), multiple)
+				const selfClosing = head.endsWith("/>")
+				const open = selfClosing ? `${head.slice(0, -2)}>` : head
+
+				markup = selfClosing
+					? `${open}<${q}items count="${String(count)}">${list}${subtotal}</${q}items></${document.name(node)}>`
+					: `${open}<${q}items count="${String(count)}">${list}${subtotal}</${q}items>${own.slice(own.indexOf(">") + 1)}`
+			}
+
+			const fields = childElements(document, child)
+			const before = fields.indexOf(node)
+
+			cut(document.start(child), document.end(child), "")
+			pieces.push(
+				decodeUtf8(
+					relocated.subarray(document.start(child), fields[0] === undefined ? document.end(child) : document.start(fields[0]))
+				)
+			)
+
+			for (const [k, entry] of fields.entries()) pieces.push(k === before ? markup : text(entry))
+
+			const last = fields.at(-1)
+
+			pieces.push(decodeUtf8(relocated.subarray(last === undefined ? document.end(child) : document.end(last), document.end(child))))
+		} else if (child === pageFields && change.hidden !== null) {
+			const entries = childElements(document, child).map(entry =>
+				int(attr(document, entry, "fld"), -1) === field ? retagged(text(entry), { item: null }) : text(entry)
+			)
+			const own = text(child)
+
+			cut(
+				document.start(child),
+				document.end(child),
+				`${own.slice(0, own.indexOf(">") + 1)}${entries.join("")}</${document.name(child)}>`
+			)
+		} else if (local === "filters" && !filtersDone) {
+			filtersDone = true
+
+			const kept = childElements(document, child)
+				.filter(entry => int(attr(document, entry, "fld"), -1) !== field)
+				.map(text)
+			const q = document.prefix(child) === "" ? "" : `${document.prefix(child)}:`
+
+			if (change.dates !== null && change.dates !== undefined) kept.push(dateFilterMarkup(q, field, change.dates))
+
+			cut(
+				document.start(child),
+				document.end(child),
+				kept.length === 0
+					? ""
+					: `<${document.name(child)} count="${String(kept.length)}">${kept.join("")}</${document.name(child)}>`
+			)
+		} else if (AFTER_FILTERS.has(local) && !filtersDone) {
+			filtersDone = true
+
+			if (change.dates !== null && change.dates !== undefined)
+				cut(
+					document.start(child),
+					document.start(child),
+					`<${p}filters count="1">${dateFilterMarkup(p, field, change.dates)}</${p}filters>`
+				)
+		}
+	}
+
+	if (!filtersDone && change.dates !== null && change.dates !== undefined) {
+		const close = relocated.lastIndexOf(0x3c)
+
+		cut(close, close, `<${p}filters count="1">${dateFilterMarkup(p, field, change.dates)}</${p}filters>`)
+	}
+
+	pieces.push(decodeUtf8(relocated.subarray(at)))
+
+	return encodeUtf8(pieces.join(""))
+}
+
 // The cache definition set to refresh on load.
 export function refreshingCache(cache: Uint8Array): Uint8Array {
 	const document = parseXml(cache)
@@ -970,6 +1304,16 @@ export function cacheIds(section: string): number[] {
 	for (const match of section.matchAll(/<(?:\w+:)?pivotCache\b[^>]*?\bcacheId="(\d+)"/g)) ids.push(Number(match[1]))
 
 	return ids
+}
+
+// The cacheIds the workbook takes: those its pivotCaches section lists and those its extLst lists (a timeline's cache
+// is listed there, in x15:timelineCachePivotCaches, and shares the id space).
+export function takenCacheIds(caches: string, extLst: string): Set<number> {
+	const taken = new Set(cacheIds(caches))
+
+	for (const match of extLst.matchAll(/\bcacheId\s*=\s*["'](\d+)["']/g)) taken.add(Number(match[1]))
+
+	return taken
 }
 
 // The pivotCaches section with a cache added (`prefix`: the workbook's SpreadsheetML prefix, "" for the default

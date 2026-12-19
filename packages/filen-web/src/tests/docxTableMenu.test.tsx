@@ -19,7 +19,16 @@ vi.mock("@filen/office/core/docx/paged", async () => ({
 	tableBorderOf: () => border.value
 }))
 
-const { DocxTableSplitDialog, TableAlignment, TableDesign, TableRowsColumns } = await import("@/features/preview/components/docxTableMenu")
+const {
+	DocxTablePropertiesDialog,
+	DocxTableSplitDialog,
+	TableAlignment,
+	TableCellSize,
+	TableData,
+	TableDesign,
+	TableMerge,
+	TableRowsColumns
+} = await import("@/features/preview/components/docxTableMenu")
 const { DocxTableBorderDrag } = await import("@/features/preview/components/docxTableBorderDrag")
 
 const TABLE: DocxTableContext = {
@@ -39,6 +48,14 @@ const TABLE: DocxTableContext = {
 	align: "center",
 	vAlign: null,
 	shading: "FF0000",
+	textDirection: "lrTb",
+	rowHeight: 0,
+	rowHeightRule: "auto",
+	rowBreaks: true,
+	cellMargins: { top: 0, bottom: 0, left: 115, right: 115 },
+	ownMargins: null,
+	autoFit: "contents",
+	styleOptions: { headerRow: true, totalRow: false, bandedRows: true, firstColumn: true, lastColumn: false, bandedColumns: false },
 	styles: [
 		{ id: "TableGrid", name: "Table Grid" },
 		{ id: "GridTable4", name: "Grid Table 4" }
@@ -97,10 +114,13 @@ function renderGroups(state: DocxEditorSnapshot, readOnly = false) {
 			<TableRowsColumns {...props} />
 			<TableDesign {...props} />
 			<TableAlignment {...props} />
+			<TableCellSize {...props} />
+			<TableMerge {...props} />
+			<TableData {...props} />
 		</>
 	)
 
-	return { execute }
+	return { execute, requestInput: props.requestInput }
 }
 
 afterEach(() => {
@@ -135,6 +155,176 @@ describe("the Table tab's groups", () => {
 		renderGroups(snapshot(TABLE), true)
 		expect(screen.getByRole("button", { name: "Insert row above" }).hasAttribute("disabled")).toBe(true)
 		expect(screen.getByRole("button", { name: "Header row" }).hasAttribute("disabled")).toBe(true)
+	})
+})
+
+describe("the Table tab's borders, style options, AutoFit and text direction", () => {
+	it("send the command each choice stands for, showing what the table has", async () => {
+		const { execute, requestInput } = renderGroups(snapshot(TABLE))
+
+		fireEvent.click(screen.getByRole("button", { name: "Borders" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Outside borders" }))
+		expect(execute).toHaveBeenLastCalledWith({
+			type: "table.borders",
+			preset: "outside",
+			border: { style: "single", size: 4, color: "auto" }
+		})
+		await waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+		})
+		// The pen's style and width go with the next preset.
+		fireEvent.click(screen.getByRole("button", { name: "Border style" }))
+		fireEvent.click(await screen.findByRole("menuitemradio", { name: "Double" }))
+		await waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+		})
+		fireEvent.click(screen.getByRole("button", { name: "Border width" }))
+		fireEvent.click(await screen.findByRole("menuitemradio", { name: "1.5 pt" }))
+		await waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+		})
+		fireEvent.click(screen.getByRole("button", { name: "Borders" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Top border" }))
+		expect(execute).toHaveBeenLastCalledWith({
+			type: "table.borders",
+			preset: "top",
+			border: { style: "double", size: 12, color: "auto" }
+		})
+		await waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+		})
+		fireEvent.click(screen.getByRole("button", { name: "Style options" }))
+		expect((await screen.findByRole("menuitemcheckbox", { name: "Banded rows" })).getAttribute("aria-checked")).toBe("true")
+		fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Banded columns" }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "table.styleOption", option: "bandedColumns", on: true })
+		await waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+		})
+		fireEvent.click(screen.getByRole("button", { name: "AutoFit" }))
+		expect((await screen.findByRole("menuitemradio", { name: "AutoFit contents" })).getAttribute("aria-checked")).toBe("true")
+		fireEvent.click(screen.getByRole("menuitemradio", { name: "AutoFit window" }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "table.autoFit", mode: "window" })
+		await waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+		})
+		fireEvent.click(screen.getByRole("button", { name: "Text direction" }))
+		fireEvent.click(await screen.findByRole("menuitemradio", { name: "Rotate text up" }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "table.cell.textDirection", direction: "btLr" })
+		fireEvent.click(screen.getByRole("button", { name: "Properties…" }))
+		expect(requestInput).toHaveBeenLastCalledWith("table.row.height")
+	})
+})
+
+describe("the Table tab's Border Painter", () => {
+	it("shares the editor's pen with the Borders menu and turns the painter on and off", async () => {
+		const execute = vi.fn()
+		const onPen = vi.fn()
+		const onChange = vi.fn()
+		const props = {
+			commands: slotCommands("table"),
+			snapshot: snapshot(TABLE),
+			readOnly: false,
+			apple: false,
+			execute,
+			surface: "pages" as const,
+			theme: [],
+			inputRequest: null,
+			requestInput: vi.fn(),
+			onInputDone: vi.fn()
+		}
+		const pen = { style: "dashed", size: 8, color: "00AA00" } as const
+		const { rerender } = render(
+			<TableDesign
+				{...props}
+				borders={{ pen, onPen, painter: { on: false, onChange } }}
+			/>
+		)
+		const painter = screen.getByRole("button", { name: "Border Painter" })
+
+		expect(painter.getAttribute("aria-pressed")).toBe("false")
+		fireEvent.click(painter)
+		expect(onChange).toHaveBeenLastCalledWith(true)
+
+		rerender(
+			<TableDesign
+				{...props}
+				borders={{ pen, onPen, painter: { on: true, onChange } }}
+			/>
+		)
+		expect(screen.getByRole("button", { name: "Border Painter" }).getAttribute("aria-pressed")).toBe("true")
+		fireEvent.click(screen.getByRole("button", { name: "Border Painter" }))
+		expect(onChange).toHaveBeenLastCalledWith(false)
+
+		fireEvent.click(screen.getByRole("button", { name: "Borders" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Left border" }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "table.borders", preset: "left", border: pen })
+		await waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+		})
+		fireEvent.click(screen.getByRole("button", { name: "Border style" }))
+		fireEvent.click(await screen.findByRole("menuitemradio", { name: "Double" }))
+		expect(onPen).toHaveBeenLastCalledWith({ ...pen, style: "double" })
+	})
+
+	it("is not offered where the view cannot point at cell edges", () => {
+		renderGroups(snapshot(TABLE))
+		expect(screen.queryByRole("button", { name: "Border Painter" })).toBeNull()
+	})
+})
+
+describe("the Table tab's split, distribute and data tools", () => {
+	it("runs Split table and Distribute rows, and asks for Sort, Formula and Convert to text", () => {
+		const { execute, requestInput } = renderGroups(snapshot(TABLE))
+
+		fireEvent.click(screen.getByRole("button", { name: "Split table" }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "table.split" })
+		fireEvent.click(screen.getByRole("button", { name: "Distribute rows" }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "table.distributeRows" })
+		fireEvent.click(screen.getByRole("button", { name: "Sort…" }))
+		expect(requestInput).toHaveBeenLastCalledWith("table.sort")
+		fireEvent.click(screen.getByRole("button", { name: "Formula…" }))
+		expect(requestInput).toHaveBeenLastCalledWith("insert.field", "formula")
+		fireEvent.click(screen.getByRole("button", { name: "Convert to text…" }))
+		expect(requestInput).toHaveBeenLastCalledWith("table.toText")
+	})
+})
+
+describe("DocxTablePropertiesDialog", () => {
+	it("sends what changed: the rows' height and breaking, the table's cell margins", () => {
+		const execute = vi.fn()
+		const onInputDone = vi.fn()
+
+		render(
+			<DocxTablePropertiesDialog
+				table={TABLE}
+				execute={execute}
+				inputRequest={{ type: "table.row.height", nonce: 3 }}
+				requestInput={vi.fn()}
+				onInputDone={onInputDone}
+			/>
+		)
+
+		const height = screen.getByRole("textbox", { name: /^Height/ })
+
+		expect(height.hasAttribute("disabled")).toBe(true)
+		fireEvent.click(screen.getByRole("switch", { name: "Allow row to break across pages" }))
+		const [top, cellTop] = screen.getAllByRole("textbox", { name: /^Top/ })
+
+		if (top === undefined || cellTop === undefined) throw new Error("no margin fields")
+
+		fireEvent.change(top, { target: { value: "abc" } })
+		expect(screen.getByRole("button", { name: "Apply" }).hasAttribute("disabled")).toBe(true)
+		fireEvent.change(top, { target: { value: "0" } })
+		// The cells' own margins: off while they are the table's.
+		expect(cellTop.hasAttribute("disabled")).toBe(true)
+		fireEvent.click(screen.getByRole("switch", { name: "Same as the whole table" }))
+		fireEvent.change(cellTop, { target: { value: "0.1" } })
+		fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+		expect(execute.mock.calls).toEqual([
+			[{ type: "table.row.allowBreak", allow: false }],
+			[{ type: "table.cell.margins", margins: { top: 144, bottom: 0, left: 115, right: 115 } }]
+		])
+		expect(onInputDone).toHaveBeenCalledWith(3)
 	})
 })
 

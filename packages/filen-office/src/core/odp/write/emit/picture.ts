@@ -34,7 +34,15 @@ const EXTENSIONS: Readonly<Record<string, string>> = {
 	"image/png": "png",
 	"image/jpeg": "jpg",
 	"image/gif": "gif",
-	"image/svg+xml": "svg"
+	"image/svg+xml": "svg",
+	// What a page of another deck brings (its own pictures' types).
+	"image/bmp": "bmp",
+	"image/webp": "webp",
+	"image/tiff": "tif",
+	"image/x-wmf": "wmf",
+	"image/wmf": "wmf",
+	"image/x-emf": "emf",
+	"image/emf": "emf"
 }
 
 // Entries an image of this save already became, by registry id and by content (one entry per distinct image however
@@ -126,6 +134,13 @@ function entryPath(part: string): string {
 // Before a crop of a source picture applies: its image's own size from the entry's header, which the crop's fo:clip
 // is written in (the engine awaits this; apply refuses the crop when the size stays unknown).
 export async function prepareOdpPictureOp(deck: Deck, op: DeckOp, opc: OdpPackageView, slicing?: Slicing): Promise<void> {
+	// A crop with its box (Fill, an aspect ratio, a crop handle) comes as one step.
+	if (op.family === "batch") {
+		for (const each of op.ops) await prepareOdpPictureOp(deck, each, opc, slicing)
+
+		return
+	}
+
 	if (op.family !== "picture" || op.kind !== "crop" || op.crop === undefined) return
 
 	const node = deck.nodes.get(op.target.slide)

@@ -35,6 +35,8 @@ export const previewSheetSave = {
 	previewSheetPdfPasswordUnsupported: "The PDF could not be made: this workbook's password cannot protect a PDF",
 	/** Toast after the PDF was downloaded, when some characters had no font or some pictures could not be put in */
 	previewSheetPdfSimplified: "Some characters or pictures could not be put in the PDF",
+	/** Toast after the PDF was downloaded, when WordArt text that follows a curve or slant (a text warp) is drawn with a simpler shape or straight */
+	previewSheetPdfWarpApproximated: "Some WordArt text in the PDF is drawn with a simpler shape than in the workbook",
 	/** Spreadsheet viewer — file menu checkbox: save edits automatically about 30 seconds after the last one (the same setting as Settings → Advanced → Documents) */
 	previewSheetAutosave: "Save automatically",
 	/** Spreadsheet viewer — confirm dialog body before a CSV or TSV file is saved as an .xlsx copy */

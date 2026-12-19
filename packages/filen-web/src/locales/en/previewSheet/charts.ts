@@ -21,7 +21,7 @@ export const previewSheetCharts = {
 	previewSheetChartTypeDoughnut: "Doughnut",
 	/** Chart types — points at x and y values */
 	previewSheetChartTypeScatter: "Scatter",
-	/** Chart types — a radar chart, which the editor shows but cannot make */
+	/** Chart types — values on spokes from a centre */
 	previewSheetChartTypeRadar: "Radar",
 	/** Chart types — a kind the editor cannot change (stock, surface, bubble) */
 	previewSheetChartTypeOther: "Other",
@@ -161,6 +161,138 @@ export const previewSheetCharts = {
 	previewSheetChartPositionAbove: "Above",
 	/** Label positions — below a point */
 	previewSheetChartPositionBelow: "Below",
+	/** Chart editor panel — an option that leaves the choice to the chart (its style's colour, line or marker) */
+	previewSheetChartAutomatic: "Automatic",
+	/** Chart editor panel — the chart's colour set (Excel's "Change Colors"); replaces the series' own colours */
+	previewSheetChartColors: "Colors",
+	/** Chart editor panel — hint under the colours field */
+	previewSheetChartColorsHint: "Replaces the colors set on single series.",
+	/** Chart colours — a different theme colour for each series */
+	previewSheetChartColorsColorful: "Colorful",
+	/** Chart colours — shades of gray */
+	previewSheetChartColorsGray: "Grayscale",
+	/** Chart colours — shades of the theme's first accent colour */
+	previewSheetChartColorsAccent1: "Shades of accent 1",
+	/** Chart colours — shades of the theme's second accent colour */
+	previewSheetChartColorsAccent2: "Shades of accent 2",
+	/** Chart colours — shades of the theme's third accent colour */
+	previewSheetChartColorsAccent3: "Shades of accent 3",
+	/** Chart colours — shades of the theme's fourth accent colour */
+	previewSheetChartColorsAccent4: "Shades of accent 4",
+	/** Chart colours — shades of the theme's fifth accent colour */
+	previewSheetChartColorsAccent5: "Shades of accent 5",
+	/** Chart colours — shades of the theme's sixth accent colour */
+	previewSheetChartColorsAccent6: "Shades of accent 6",
+	/** Chart editor panel — a series' formatting group (colour, line, markers, trendline, error bars) */
+	previewSheetChartSeriesFormat: "Format",
+	/** Chart editor panel — a series' colour button */
+	previewSheetChartSeriesColor: "Color",
+	/** Chart editor panel — a series colour the editor can't show (a theme colour, a gradient or a picture) */
+	previewSheetChartColorCustom: "Custom",
+	/** Chart editor panel — a line series' line style */
+	previewSheetChartSeriesLine: "Line",
+	/** Chart editor panel — the border style of a bar, area or slice */
+	previewSheetChartSeriesBorder: "Border",
+	/** Chart editor panel — line or border width in points; empty is automatic */
+	previewSheetChartSeriesWidth: "Width (pt)",
+	/** Line styles — no line */
+	previewSheetChartDashNone: "No line",
+	/** Line styles — an unbroken line */
+	previewSheetChartDashSolid: "Solid",
+	/** Line styles — Excel's "Round Dot" */
+	previewSheetChartDashRoundDot: "Round dot",
+	/** Line styles — Excel's "Square Dot" */
+	previewSheetChartDashSquareDot: "Square dot",
+	/** Line styles — dots */
+	previewSheetChartDashDot: "Dot",
+	/** Line styles — dashes */
+	previewSheetChartDashDash: "Dash",
+	/** Line styles — dash then dot */
+	previewSheetChartDashDashDot: "Dash dot",
+	/** Line styles — long dashes */
+	previewSheetChartDashLongDash: "Long dash",
+	/** Line styles — long dash then dot */
+	previewSheetChartDashLongDashDot: "Long dash dot",
+	/** Line styles — long dash then two dots */
+	previewSheetChartDashLongDashDotDot: "Long dash dot dot",
+	/** Line styles — square dash then dot */
+	previewSheetChartDashSquareDashDot: "Square dash dot",
+	/** Line styles — square dash then two dots */
+	previewSheetChartDashSquareDashDotDot: "Square dash dot dot",
+	/** Chart editor panel — a line series' marker shape */
+	previewSheetChartSeriesMarker: "Marker",
+	/** Chart editor panel — marker size (2 to 72); empty is automatic */
+	previewSheetChartSeriesMarkerSize: "Marker size",
+	/** Marker shapes — no marker */
+	previewSheetChartMarkerNone: "None",
+	/** Marker shapes — a circle */
+	previewSheetChartMarkerCircle: "Circle",
+	/** Marker shapes — a square */
+	previewSheetChartMarkerSquare: "Square",
+	/** Marker shapes — a diamond */
+	previewSheetChartMarkerDiamond: "Diamond",
+	/** Marker shapes — a triangle */
+	previewSheetChartMarkerTriangle: "Triangle",
+	/** Marker shapes — an x */
+	previewSheetChartMarkerX: "X",
+	/** Marker shapes — a star */
+	previewSheetChartMarkerStar: "Star",
+	/** Marker shapes — a plus sign */
+	previewSheetChartMarkerPlus: "Plus",
+	/** Marker shapes — a short horizontal line */
+	previewSheetChartMarkerDash: "Dash",
+	/** Marker shapes — a small dot */
+	previewSheetChartMarkerDot: "Dot",
+	/** Chart editor panel — a series' trendline kind */
+	previewSheetChartTrendline: "Trendline",
+	/** Trendlines — none */
+	previewSheetChartTrendlineNone: "None",
+	/** Trendlines — a straight line fit */
+	previewSheetChartTrendlineLinear: "Linear",
+	/** Trendlines — an exponential fit */
+	previewSheetChartTrendlineExp: "Exponential",
+	/** Trendlines — a logarithmic fit */
+	previewSheetChartTrendlineLog: "Logarithmic",
+	/** Trendlines — a polynomial fit */
+	previewSheetChartTrendlinePoly: "Polynomial",
+	/** Trendlines — a power fit */
+	previewSheetChartTrendlinePower: "Power",
+	/** Trendlines — a moving average */
+	previewSheetChartTrendlineMovingAvg: "Moving average",
+	/** Chart editor panel — a polynomial trendline's order (2 to 6) */
+	previewSheetChartTrendlineOrder: "Order",
+	/** Chart editor panel — a moving average's number of periods */
+	previewSheetChartTrendlinePeriod: "Period",
+	/** Chart editor panel — periods a trendline forecasts forward */
+	previewSheetChartTrendlineForward: "Forecast forward",
+	/** Chart editor panel — periods a trendline forecasts backward */
+	previewSheetChartTrendlineBackward: "Forecast backward",
+	/** Chart editor panel — a series' error bars amount kind */
+	previewSheetChartErrorBars: "Error bars",
+	/** Error bars — none */
+	previewSheetChartErrorBarsNone: "None",
+	/** Error bars — the standard error of the values */
+	previewSheetChartErrorBarsStdErr: "Standard error",
+	/** Error bars — a percentage of each value */
+	previewSheetChartErrorBarsPercentage: "Percentage",
+	/** Error bars — a number of standard deviations */
+	previewSheetChartErrorBarsStdDev: "Standard deviation",
+	/** Error bars — a fixed amount */
+	previewSheetChartErrorBarsFixed: "Fixed value",
+	/** Error bars — amounts read from cells (made in another app; choosing another kind replaces them) */
+	previewSheetChartErrorBarsCustom: "Custom",
+	/** Chart editor panel — the error amount (a value, percentage or number of standard deviations) */
+	previewSheetChartErrorBarsAmount: "Amount",
+	/** Chart editor panel — which way error bars extend */
+	previewSheetChartErrorBarsDirection: "Direction",
+	/** Error bar directions — above and below */
+	previewSheetChartErrorBarsBoth: "Both",
+	/** Error bar directions — above (plus) only */
+	previewSheetChartErrorBarsPlus: "Plus",
+	/** Error bar directions — below (minus) only */
+	previewSheetChartErrorBarsMinus: "Minus",
+	/** Chart editor panel — shows caps at the ends of error bars */
+	previewSheetChartErrorBarsCap: "End caps",
 	/** Toast — the chart holds something the editor cannot change without losing it */
 	previewSheetChartUnsupported: "This chart uses features the editor doesn't support, so it can't be changed that way.",
 	/** Toast — a value typed into the chart editor can't be used (not a number, a unit that isn't positive, a minimum not below the maximum) */

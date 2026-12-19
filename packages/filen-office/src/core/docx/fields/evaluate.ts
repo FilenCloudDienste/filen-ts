@@ -11,15 +11,45 @@ import { Ns } from "../model/namespaces"
 import { NumberingCounters, formatNumber, type Numbering } from "../numbering/index"
 import { englishLanguage } from "../numbering/formats"
 import { bookmarkIndex, type DocxBookmark } from "./bookmarks"
-import { type FieldCode, caseFormat, dateTimeResult, generalSwitches, hasSwitch, parseFieldCode, switchOf } from "./code"
+import {
+	type FieldCode,
+	caseFormat,
+	datePicture,
+	dateTimeResult,
+	fieldTokens,
+	generalSwitches,
+	hasSwitch,
+	parseFieldCode,
+	switchOf
+} from "./code"
+import { numericDatePicture, shortTimePicture } from "./datePictures"
+import { indexResult } from "./indexes"
+import {
+	compareNumbers,
+	evaluateFormula,
+	formulaErrorText,
+	formulaText,
+	textNumber,
+	type CellRange,
+	type FormulaScope,
+	type FormulaSymbols
+} from "./formula"
+import type { DocumentProperties, PropertyValue } from "./properties"
+import { bibliographyResult, citationResult, type BibliographySources } from "./bibliography"
+import { mergeFieldResult } from "./merge"
 import type { FieldUpdate } from "./result"
+import type { XmlDocument } from "../../xml/index"
+import { tableMap } from "../edit/tables/map"
+import { NoteNumbering } from "../layout/notes"
+import { partReader } from "../model/reader"
 
 // Field codes and what updating a field computes (ECMA-376 Part 1 §17.16): the instruction parsed into its
 // type, arguments and switches (§17.16.1), the general formatting switches \* (§17.16.4.3), numeric pictures
 // \# (§17.16.4.2) and date-time pictures \@ (§17.16.4.1), and the results of the fields an update recomputes
-// from the document as laid out: PAGE, NUMPAGES, SECTIONPAGES, SECTION, DATE, TIME, REF, PAGEREF and SEQ.
-// Every other field keeps the result Word stored (Word itself cannot compute most of them without data
-// outside the file). Updates are explicit (Word's F9, Update Field, Update Table), never per keystroke.
+// from the document as laid out (UPDATABLE_FIELDS): page numbers and counts, dates, references to bookmarks,
+// headings and notes, sequences, formulas, conditions, document properties and variables, and the statistics.
+// Every other field keeps the result Word stored (Word itself cannot compute most of them without data outside
+// the file). Updates are explicit (Word's F9, Update Field, Update Table), never per keystroke.
 
 const nodes = docxSchema.nodes
 
@@ -242,11 +272,24 @@ export interface FieldPages {
 	sectionPages(section: number): number
 }
 
-// Where fields are updated: the body's session, every session of the document and its pages.
+// The body's statistics (Word's document statistics, as NUMWORDS and NUMCHARS show them).
+export interface FieldCounts {
+	readonly words: number
+	// Characters with and without spaces.
+	readonly characters: number
+	readonly charactersNoSpaces: number
+}
+
+// Where fields are updated: the body's session, every session of the document and its pages; the document's
+// properties and statistics where they were read (fields showing them keep their results without).
 export interface FieldHost {
 	readonly body: { readonly session: DocxEditorSession }
 	readonly sessions: readonly DocxEditorSession[]
 	readonly pages: FieldPages | undefined
+	readonly properties?: DocumentProperties
+	readonly counts?: FieldCounts
+	// The bibliography sources, where read (CITATION and BIBLIOGRAPHY keep their results without).
+	readonly sources?: BibliographySources
 }
 
 // ---- headings --------------------------------------------------------------------------------------------
@@ -485,7 +528,7 @@ export function rewritableSourceAt(part: StoryPart, first: number, last: number)
 
 // ---- evaluation ------------------------------------------------------------------------------------------
 
-// Field types an update recomputes.
+// Field types an update recomputes ("=" stands for every formula: "= SUM(ABOVE)", "=2*3").
 export const UPDATABLE_FIELDS: ReadonlySet<string> = new Set([
 	"PAGE",
 	"NUMPAGES",
@@ -496,8 +539,119 @@ export const UPDATABLE_FIELDS: ReadonlySet<string> = new Set([
 	"REF",
 	"PAGEREF",
 	"SEQ",
-	"STYLEREF"
+	"STYLEREF",
+	"NOTEREF",
+	"=",
+	"IF",
+	"COMPARE",
+	"DOCPROPERTY",
+	"DOCVARIABLE",
+	"AUTHOR",
+	"TITLE",
+	"SUBJECT",
+	"KEYWORDS",
+	"COMMENTS",
+	"LASTSAVEDBY",
+	"REVNUM",
+	"TEMPLATE",
+	"CREATEDATE",
+	"SAVEDATE",
+	"PRINTDATE",
+	"FILENAME",
+	"NUMWORDS",
+	"NUMCHARS",
+	"USERNAME",
+	"USERINITIALS",
+	"INDEX",
+	"CITATION",
+	"BIBLIOGRAPHY",
+	"MERGEFIELD"
 ])
+
+// A field type as UPDATABLE_FIELDS names it: a formula's ("=2*3") is "=".
+export function updatableType(type: string): string {
+	return type.startsWith("=") ? "=" : type
+}
+
+// Fields that show the document's properties (read before an update computes them).
+const PROPERTY_FIELDS: ReadonlySet<string> = new Set([
+	"DOCPROPERTY",
+	"AUTHOR",
+	"TITLE",
+	"SUBJECT",
+	"KEYWORDS",
+	"COMMENTS",
+	"LASTSAVEDBY",
+	"REVNUM",
+	"TEMPLATE",
+	"CREATEDATE",
+	"SAVEDATE",
+	"PRINTDATE"
+])
+const COUNTED_PROPERTIES: ReadonlySet<string> = new Set(["words", "characters", "characterswithspaces"])
+
+// The sources a CITATION or BIBLIOGRAPHY field is formatted with: one inserted in the editor (not in the file) in
+// APA whatever style the list names, as it was inserted (Word reformats it in the list's style when it updates it).
+function fieldSources(sources: BibliographySources | undefined, node: Node): BibliographySources | undefined {
+	return sources === undefined || sources.apa || (node.attrs["src"] as number) !== NO_SOURCE ? sources : { ...sources, apa: true }
+}
+
+// What a field with `code` reads besides the story: the document's properties, the body's statistics, the
+// bibliography's sources.
+export function fieldNeeds(code: FieldCode): { readonly properties: boolean; readonly counts: boolean; readonly sources: boolean } {
+	const counts =
+		code.type === "NUMWORDS" ||
+		code.type === "NUMCHARS" ||
+		(code.type === "DOCPROPERTY" && COUNTED_PROPERTIES.has(code.args[0]?.trim().toLowerCase() ?? ""))
+
+	return { properties: PROPERTY_FIELDS.has(code.type), counts, sources: code.type === "CITATION" || code.type === "BIBLIOGRAPHY" }
+}
+
+// The core properties these fields show (ECMA-376 Part 2 §11.1), by their elements' local names.
+const CORE_FIELDS: Readonly<Record<string, string>> = {
+	AUTHOR: "creator",
+	TITLE: "title",
+	SUBJECT: "subject",
+	KEYWORDS: "keywords",
+	COMMENTS: "description",
+	LASTSAVEDBY: "lastmodifiedby",
+	REVNUM: "revision",
+	CREATEDATE: "created",
+	SAVEDATE: "modified",
+	PRINTDATE: "lastprinted"
+}
+
+// DOCPROPERTY's built-in names (lower case, Word's): where each is read. "live": computed now.
+const BUILT_IN_PROPERTIES: Readonly<Record<string, readonly ["core" | "app" | "live", string]>> = {
+	author: ["core", "creator"],
+	title: ["core", "title"],
+	subject: ["core", "subject"],
+	keywords: ["core", "keywords"],
+	comments: ["core", "description"],
+	category: ["core", "category"],
+	lastsavedby: ["core", "lastmodifiedby"],
+	revisionnumber: ["core", "revision"],
+	createtime: ["core", "created"],
+	lastsavedtime: ["core", "modified"],
+	lastprinted: ["core", "lastprinted"],
+	company: ["app", "company"],
+	manager: ["app", "manager"],
+	template: ["app", "template"],
+	hyperlinkbase: ["app", "hyperlinkbase"],
+	lines: ["app", "lines"],
+	paragraphs: ["app", "paragraphs"],
+	totaleditingtime: ["app", "totaltime"],
+	nameofapplication: ["app", "application"],
+	security: ["app", "docsecurity"],
+	pages: ["live", "pages"],
+	words: ["live", "words"],
+	characters: ["live", "charactersNoSpaces"],
+	characterswithspaces: ["live", "characters"]
+}
+
+// The comparison operators of IF and COMPARE (§17.16.5.28, §17.16.5.11).
+const COMPARISON = /^(.+?)(<=|>=|<>|=|<|>)(.+)$/su
+const OPERATORS: ReadonlySet<string> = new Set(["=", "<", ">", "<=", ">=", "<>"])
 
 // Fields numbering by a list of their own (§17.16.5.37, §17.16.5.4-6), which an update does not count.
 const LIST_NUMBERS: ReadonlySet<string> = new Set(["LISTNUM", "AUTONUM", "AUTONUMLGL", "AUTONUMOUT"])
@@ -506,6 +660,8 @@ const LIST_NUMBERS: ReadonlySet<string> = new Set(["LISTNUM", "AUTONUM", "AUTONU
 // and for a REF to one (en-US).
 export const MISSING_BOOKMARK = "Error! Bookmark not defined."
 export const MISSING_REFERENCE = "Error! Reference source not found."
+// And for a REF showing the text of a bookmark the field is in (en-US).
+export const SELF_REFERENCE = "Error! Not a valid bookmark self-reference."
 
 // The tracked update of a field atom (its result before an update made while tracking changes, who made it
 // and when: fields/result.ts), or null.
@@ -533,7 +689,8 @@ export function fieldCodeType(instruction: string): string {
 
 // Whether field atom `node` (of `session`'s story) is one an update recomputes.
 export function updatableField(session: DocxEditorSession, node: Node): boolean {
-	if (node.type !== nodes.field || !UPDATABLE_FIELDS.has(parseFieldCode(node.attrs["instruction"] as string).type)) return false
+	if (node.type !== nodes.field || !UPDATABLE_FIELDS.has(updatableType(parseFieldCode(node.attrs["instruction"] as string).type)))
+		return false
 
 	return (node.attrs["src"] as number) === NO_SOURCE || rewritableSource(session.story.part, node) !== undefined
 }
@@ -557,6 +714,8 @@ export class FieldEvaluation {
 	private styled: Map<string, number[]> | undefined = undefined
 	// The [from, to) of `doc` this update recomputes, when it recomputes a range of fields.
 	private readonly scope: { readonly from: number; readonly to: number } | undefined
+	// The marks of the body's note references by position, numbered once (null: numbering layout alone knows).
+	private notes: ReadonlyMap<number, string> | null | undefined = undefined
 
 	constructor(
 		host: FieldHost,
@@ -645,9 +804,473 @@ export class FieldEvaluation {
 				return this.sequence(code, pos, language)
 			case "STYLEREF":
 				return this.styleReference(code, pos)
+			case "NOTEREF":
+				return this.noteReference(code, pos)
+			case "INDEX":
+				return this.index(code, language)
+			case "CITATION": {
+				const sources = fieldSources(this.host.sources, node)
+
+				return sources === undefined ? undefined : citationResult(node.attrs["instruction"] as string, sources)
+			}
+			case "BIBLIOGRAPHY": {
+				const sources = fieldSources(this.host.sources, node)
+
+				return sources === undefined ? undefined : bibliographyResult(sources, language())
+			}
+			case "MERGEFIELD":
+				return mergeFieldResult(code, node.attrs["instruction"] as string, this.session.context)
+			case "IF":
+				return this.condition(node, pos)
+			case "COMPARE":
+				return this.comparison(node, pos)
+			case "DOCPROPERTY":
+				return this.documentProperty(code, node, pos)
+			case "DOCVARIABLE":
+				return this.variable(code)
+			case "AUTHOR":
+			case "TITLE":
+			case "SUBJECT":
+			case "KEYWORDS":
+			case "COMMENTS":
+			case "LASTSAVEDBY":
+			case "REVNUM":
+			case "CREATEDATE":
+			case "SAVEDATE":
+			case "PRINTDATE": {
+				// With an argument (AUTHOR "name") Word sets the property: its result stays.
+				const properties = this.host.properties
+
+				if (properties === undefined || code.args.length > 0) return undefined
+
+				return this.propertyResult(properties.core.get(CORE_FIELDS[code.type] ?? ""), code, node, pos)
+			}
+			case "TEMPLATE": {
+				const properties = this.host.properties
+
+				// \p: the template's full path, which the file does not hold.
+				if (properties === undefined || hasSwitch(code, "p")) return undefined
+
+				return this.propertyResult(properties.app.get("template"), code, node, pos)
+			}
+			case "FILENAME": {
+				const name = this.session.context.fileName
+
+				return name === undefined || hasSwitch(code, "p") ? undefined : caseFormat(name, code)
+			}
+			case "NUMWORDS":
+			case "NUMCHARS": {
+				const counts = this.host.counts
+
+				if (counts === undefined) return undefined
+
+				return numberResult(code.type === "NUMWORDS" ? counts.words : counts.charactersNoSpaces, code, undefined, language)
+			}
+			case "USERNAME":
+			case "USERINITIALS": {
+				const identity = this.session.context.identity
+				const value = code.type === "USERNAME" ? identity.author : identity.initials
+
+				return value === undefined || code.args.length > 0 ? undefined : caseFormat(value, code)
+			}
 			default:
-				return undefined
+				return code.type.startsWith("=") ? this.formula(node, pos) : undefined
 		}
+	}
+
+	// ---- formulas, conditions --------------------------------------------------------------------------
+
+	private symbols(): FormulaSymbols {
+		const settings = this.session.context.model.settings
+		const decimal = settings.decimalSymbol === undefined || settings.decimalSymbol.length !== 1 ? "." : settings.decimalSymbol
+		const list =
+			settings.listSeparator !== undefined && settings.listSeparator.length === 1 && settings.listSeparator !== decimal
+				? settings.listSeparator
+				: decimal === ","
+					? ";"
+					: ","
+
+		return { decimal, list }
+	}
+
+	// A formula (= expression, §17.16.3): its value under a \# picture or \* format, else with at most two decimal
+	// places. An expression that cannot be read keeps the result it has (Word's syntax error for a field without
+	// one); a division by zero or an undefined bookmark gives Word's error.
+	private formula(node: Node, pos: number): string | undefined {
+		const instruction = node.attrs["instruction"] as string
+		const code = parseFieldCode(instruction)
+		const symbols = this.symbols()
+		const result = evaluateFormula(formulaExpression(instruction), this.formulaScope(pos, symbols), symbols)
+
+		if (!result.ok) return result.error === "syntax" && (node.attrs["result"] as string) !== "" ? undefined : formulaErrorText(result)
+
+		return numberResult(result.value, code, formulaText(result.value, symbols), () => this.language(node, pos)?.latin)
+	}
+
+	// What a formula at `pos` reads: the cells of the table holding it, and bookmarks.
+	private formulaScope(pos: number, symbols: FormulaSymbols): FormulaScope {
+		const doc = this.doc
+		const $pos = doc.resolve(pos)
+		let depth = $pos.depth
+
+		while (depth > 0 && $pos.node(depth).type !== nodes.table_cell) depth--
+
+		const bookmark = (name: string): number | undefined => {
+			const found = this.bookmark(name)
+
+			return found === undefined ? undefined : textNumber(this.bookmarkText(found), symbols)
+		}
+
+		if (depth < 2) return { direction: () => undefined, cells: () => undefined, bookmark }
+
+		const table = $pos.node(depth - 2)
+		const tablePos = $pos.before(depth - 2)
+		const map = tableMap(table, this.session.story.part, this.session.context.store)
+		const ownRow = $pos.index(depth - 2)
+		const ownCell = $pos.index(depth - 1)
+		const column = map.row(ownRow).starts[ownCell] ?? 0
+		const number = (r: number, index: number): number => {
+			const cell = map.cell(r, index)
+			const at = map.cellPos(tablePos, r, index)
+
+			return textNumber(rangeText(doc, at + 1, at + cell.nodeSize - 1, undefined, this.results), symbols)
+		}
+
+		return {
+			bookmark,
+			// Word adds the cells next to the field's up to the first that holds no number (a heading, a blank cell);
+			// cells continuing a vertical merge are the merged cell's.
+			direction: direction => {
+				const out: number[] = []
+				const vertical = direction === "ABOVE" || direction === "BELOW"
+				const step = direction === "ABOVE" || direction === "LEFT" ? -1 : 1
+				const end = vertical ? map.height : map.row(ownRow).starts.length
+
+				for (let at = (vertical ? ownRow : ownCell) + step; at >= 0 && at < end; at += step) {
+					const r = vertical ? at : ownRow
+					const index = vertical ? map.cellAt(at, column) : at
+
+					if (index < 0) break
+					if (vertical && map.vMerge(r, index) === "continue") continue
+
+					const value = number(r, index)
+
+					if (Number.isNaN(value)) break
+
+					out.push(value)
+				}
+
+				return out
+			},
+			cells: (range: CellRange) => {
+				const out: number[] = []
+
+				for (let r = range.top; r <= range.bottom && r < map.height; r++) {
+					const count = map.row(r).starts.length
+
+					for (let index = range.left; index <= range.right && index < count; index++) {
+						if (r === ownRow && index === ownCell) continue
+
+						const value = number(r, index)
+
+						if (!Number.isNaN(value)) out.push(value)
+					}
+				}
+
+				return out
+			}
+		}
+	}
+
+	// An IF or COMPARE operand: quoted text as written; a number; a bookmark's text; a formula's value; else the
+	// word as written.
+	private operand(token: { readonly value: string; readonly quoted: boolean }, pos: number, symbols: FormulaSymbols): string | number {
+		if (token.quoted) return token.value
+
+		const plain = token.value.trim()
+
+		if (/^[-+]?(\d+(\.\d*)?|\.\d+)$/u.test(plain.replace(symbols.decimal, "."))) return Number(plain.replace(symbols.decimal, "."))
+
+		const bookmark = this.bookmark(plain)
+
+		if (bookmark !== undefined) {
+			const text = this.bookmarkText(bookmark)
+			const value = textNumber(text, symbols)
+
+			return Number.isNaN(value) || String(value) !== text.trim().replace(symbols.decimal, ".") ? text : value
+		}
+
+		const result = evaluateFormula(plain, this.formulaScope(pos, symbols), symbols)
+
+		return result.ok ? result.value : token.value
+	}
+
+	// The operands of an IF or COMPARE code: [left, operator, right, ...rest], an operator written without spaces
+	// ("1>2") split off; undefined when there is no comparison.
+	private comparisonOf(
+		node: Node,
+		pos: number
+	): { readonly result: boolean; readonly rest: readonly { readonly value: string; readonly quoted: boolean }[] } | undefined {
+		const tokens = fieldTokens(node.attrs["instruction"] as string).slice(1)
+		let words: { value: string; quoted: boolean }[] = []
+
+		for (const token of tokens) {
+			if (token.switch) break
+
+			words.push({ value: token.value, quoted: token.quoted })
+		}
+
+		const first = words[0]
+		const second = words[1]
+
+		if (first === undefined) return undefined
+
+		if (second === undefined || second.quoted || !OPERATORS.has(second.value)) {
+			const split = first.quoted ? null : COMPARISON.exec(first.value)
+
+			if (split === null) return undefined
+
+			words = [
+				{ value: split[1] ?? "", quoted: false },
+				{ value: split[2] ?? "", quoted: false },
+				{ value: split[3] ?? "", quoted: false },
+				...words.slice(1)
+			]
+		}
+
+		const [left, operator, right] = words
+
+		if (left === undefined || operator === undefined || right === undefined) return undefined
+
+		const symbols = this.symbols()
+		const a = this.operand(left, pos, symbols)
+		const b = this.operand(right, pos, symbols)
+		let result: boolean
+
+		if (typeof a === "number" && typeof b === "number") result = compareNumbers(a, operator.value, b)
+		else {
+			const x = String(a)
+			const y = String(b)
+
+			// = and <> match a quoted right operand's wildcards: ? one character, * any run.
+			if ((operator.value === "=" || operator.value === "<>") && right.quoted && /[?*]/u.test(y)) {
+				const matches = wildcardMatch(y, x)
+
+				result = operator.value === "=" ? matches : !matches
+			} else {
+				result = compareNumbers(x < y ? -1 : x > y ? 1 : 0, operator.value, 0)
+			}
+		}
+
+		return { result, rest: words.slice(3) }
+	}
+
+	// IF (§17.16.5.28): the text after the comparison it holds, else the text after that ("" when none).
+	private condition(node: Node, pos: number): string | undefined {
+		const compared = this.comparisonOf(node, pos)
+
+		if (compared === undefined) return undefined
+
+		const chosen = compared.rest[compared.result ? 0 : 1]?.value ?? ""
+
+		return caseFormat(chosen, parseFieldCode(node.attrs["instruction"] as string))
+	}
+
+	// COMPARE (§17.16.5.11): 1 when the comparison holds, else 0.
+	private comparison(node: Node, pos: number): string | undefined {
+		const compared = this.comparisonOf(node, pos)
+
+		return compared === undefined ? undefined : compared.result ? "1" : "0"
+	}
+
+	// ---- document properties ---------------------------------------------------------------------------
+
+	// DOCPROPERTY (§17.16.5.18): a built-in property by Word's name, else a custom property; the statistics
+	// (pages, words, characters) as they are now. An unknown name keeps the result it has.
+	private documentProperty(code: FieldCode, node: Node, pos: number): string | undefined {
+		const properties = this.host.properties
+		const name = code.args[0]?.trim().toLowerCase()
+
+		if (properties === undefined || name === undefined || name === "") return undefined
+
+		const builtIn = BUILT_IN_PROPERTIES[name]
+
+		if (builtIn !== undefined) {
+			const [source, key] = builtIn
+
+			if (source === "core") return this.propertyResult(properties.core.get(key), code, node, pos)
+			if (source === "app") return this.propertyResult(properties.app.get(key), code, node, pos)
+
+			if (key === "pages") {
+				const count = this.host.pages?.count
+
+				return count === undefined || count === 0
+					? undefined
+					: this.propertyResult({ kind: "number", value: count }, code, node, pos)
+			}
+
+			const counts = this.host.counts
+
+			return counts === undefined
+				? undefined
+				: this.propertyResult({ kind: "number", value: counts[key as keyof FieldCounts] }, code, node, pos)
+		}
+
+		const custom = properties.custom.get(name)
+
+		return custom === undefined ? undefined : this.propertyResult(custom, code, node, pos)
+	}
+
+	// A property's text: text as it is, numbers under \# or \*, dates under \@ (else the field language's short date
+	// and time), yes or no as Word shows them ("Y", "N"). A property the file lacks shows as nothing, a date it
+	// lacks keeps the result.
+	private propertyResult(value: PropertyValue | undefined, code: FieldCode, node: Node, pos: number): string | undefined {
+		const language = (): string | undefined => this.language(node, pos)?.latin
+
+		if (value === undefined) return code.type === "CREATEDATE" || code.type === "SAVEDATE" || code.type === "PRINTDATE" ? undefined : ""
+
+		switch (value.kind) {
+			case "text": {
+				const number = /^-?\d+$/u.test(value.text) ? Number(value.text) : Number.NaN
+
+				return Number.isSafeInteger(number) && (switchOf(code, "#") !== undefined || numberFormatOf(code) !== undefined)
+					? numberResult(number, code, undefined, language)
+					: caseFormat(value.text, code)
+			}
+			case "number":
+				return numberResult(value.value, code, undefined, language)
+			case "bool":
+				return caseFormat(value.value ? "Y" : "N", code)
+			case "date": {
+				const lang = this.language(node, pos)
+				const picture =
+					switchOf(code, "@")?.arg ??
+					(lang?.latin === undefined || englishLanguage(lang.latin)
+						? "M/d/yyyy h:mm:ss am/pm"
+						: `${numericDatePicture(lang.latin)} ${shortTimePicture(lang.latin)}`)
+
+				return caseFormat(datePicture(value.date, picture, lang?.latin, undefined, lang?.eastAsia), code)
+			}
+		}
+	}
+
+	// DOCVARIABLE (§17.16.5.19): a variable of the settings' w:docVars; one the document lacks keeps the result.
+	private variable(code: FieldCode): string | undefined {
+		const name = code.args[0]?.trim().toLowerCase()
+
+		if (name === undefined || name === "") return undefined
+
+		const value = documentVariables(this.session.context.model.settings.document).get(name)
+
+		return value === undefined ? undefined : caseFormat(value, code)
+	}
+
+	// ---- note references -------------------------------------------------------------------------------
+
+	// NOTEREF (§17.16.5.40): the mark of the footnote or endnote reference the bookmark holds, \p with "above" or
+	// "below". Numbers that restart per section or page, or that a section formats its own way, are layout's:
+	// those results stay, as does a reference with a custom mark.
+	private noteReference(code: FieldCode, pos: number): string | undefined {
+		const bookmark = this.bookmark(code.args[0])
+
+		if (bookmark === undefined) return MISSING_BOOKMARK
+
+		const body = this.host.body.session
+
+		if (this.holder(bookmark) !== body) return undefined
+
+		const doc = this.docOf(body)
+		let at = -1
+
+		doc.nodesBetween(Math.max(0, bookmark.from), Math.min(bookmark.to, doc.content.size), (node, nodePos) => {
+			if (at >= 0) return false
+			if (node.type === nodes.note_ref) at = nodePos
+
+			return !node.isLeaf
+		})
+
+		const mark = at < 0 ? undefined : this.noteMarks()?.get(at)
+
+		if (mark === undefined) return undefined
+
+		const text = hasSwitch(code, "p") ? `${mark} ${this.relative(bookmark, pos)}` : mark
+
+		return caseFormat(text, code)
+	}
+
+	// The marks of the body's note references in order, numbered as the document's settings say; null when a
+	// section restarts or formats them otherwise.
+	private noteMarks(): ReadonlyMap<number, string> | null {
+		if (this.notes !== undefined) return this.notes
+
+		const body = this.host.body.session
+		const context = body.context
+		const numbering = new NoteNumbering(context.model)
+		const part = body.story.part
+		const settings = [numbering.documentFootnotes, numbering.documentEndnotes]
+		let numbered = settings.every(setting => setting.restart === "continuous")
+
+		for (const section of context.model.sections) {
+			if (!numbered || section.sectPr < 0) continue
+
+			const props = context.store.section(part.document, section.sectPr)
+
+			for (const notes of [props.footnotes, props.endnotes])
+				if (notes?.numFormat !== undefined || notes?.numStart !== undefined || (notes?.numRestart ?? "continuous") !== "continuous")
+					numbered = false
+		}
+
+		if (!numbered) {
+			this.notes = null
+
+			return null
+		}
+
+		const counts = [0, 0]
+		const out = new Map<number, string>()
+		const reader = part.reader
+		const customMark = (item: number): boolean => {
+			const value = item >= 0 && item < part.count ? reader.attr(part.node(item), Ns.W, "customMarkFollows") : undefined
+
+			return value === "1" || value === "true" || value === "on"
+		}
+		const next = (endnote: boolean): string => {
+			const kind = endnote ? 1 : 0
+			const setting = settings[kind] ?? numbering.documentFootnotes
+
+			return numberText(setting.start + (counts[kind] = (counts[kind] ?? 0) + 1) - 1, setting.format)
+		}
+
+		this.docOf(body).descendants((node, nodePos) => {
+			if (node.type === nodes.note_ref) {
+				const src = node.attrs["src"] as number
+
+				if (node.attrs["custom"] !== true && !(src !== NO_SOURCE && customMark(src)))
+					out.set(nodePos, next(node.attrs["kind"] === "endnote"))
+
+				return false
+			}
+
+			// References kept in a locked block's bytes count where they are.
+			if (node.type === nodes.locked_block) {
+				const first = node.attrs["src"] as number
+
+				if (first >= 0 && first < part.count)
+					for (let item = first; item < part.end(first); item++) {
+						const kind = part.kinds[item]
+
+						if ((kind === Item.FootnoteReference || kind === Item.EndnoteReference) && !customMark(item))
+							next(kind === Item.EndnoteReference)
+					}
+
+				return false
+			}
+
+			return !node.isLeaf
+		})
+		this.notes = out
+
+		return out
 	}
 
 	// The list number of the paragraph a bookmark starts in (see reference), "" when it has none.
@@ -824,6 +1447,9 @@ export class FieldEvaluation {
 			// A list number field there (LISTNUM, AUTONUM) is drawn by Word from its list, which this editor does not
 			// count: the result Word stored stays.
 			if (this.holdsListNumbers(bookmark)) return undefined
+			// Its text would hold this field's own result (\p shows the position alone).
+			if (!hasSwitch(code, "p") && this.holder(bookmark) === this.session && bookmark.from <= pos && pos < bookmark.to)
+				return SELF_REFERENCE
 
 			text = this.bookmarkText(bookmark)
 		}
@@ -894,6 +1520,25 @@ export class FieldEvaluation {
 		this.styled = styled
 
 		return styled
+	}
+
+	// INDEX in the body (indexes.ts): its XE entries with the pages they are on.
+	private index(code: FieldCode, language: () => string | undefined): string | undefined {
+		const pages = this.host.pages
+
+		if (this.session !== this.host.body.session || pages === undefined) return undefined
+
+		return indexResult(
+			code,
+			this.doc,
+			at => {
+				const index = pages.pageAt(this.session, at)
+				const page = index === undefined ? undefined : pages.page(index)
+
+				return index === undefined || page === undefined ? undefined : { index, text: page.numberText }
+			},
+			language()
+		)
 	}
 
 	// PAGEREF (§17.16.5.43): the page number of the bookmark's start in its section's format (or a \* format);
@@ -1116,6 +1761,80 @@ export class FieldEvaluation {
 	}
 }
 
+// ---- formulas, conditions, variables ----------------------------------------------------------------------
+
+// A formula field's expression: its code after the "=", up to its first switch.
+export function formulaExpression(instruction: string): string {
+	const text = instruction.replace(/^\s*=/u, "")
+	const end = text.indexOf("\\")
+
+	return end < 0 ? text : text.slice(0, end)
+}
+
+// Whether text wholly matches a comparison's wildcard pattern (? one character, * any run), by code point.
+// Linear two-pointer glob with star backtracking: O(n·m) worst case, unlike a backtracking RegExp.
+function wildcardMatch(pattern: string, text: string): boolean {
+	const p = Array.from(pattern)
+	const t = Array.from(text)
+	let i = 0
+	let j = 0
+	let star = -1
+	let mark = 0
+
+	while (i < t.length) {
+		const char = p[j]
+
+		if (char !== undefined && char !== "*" && (char === "?" || char === t[i])) {
+			i++
+			j++
+		} else if (char === "*") {
+			star = j
+			mark = i
+			j++
+		} else if (star >= 0) {
+			j = star + 1
+			mark++
+			i = mark
+		} else {
+			return false
+		}
+	}
+
+	while (p[j] === "*") j++
+
+	return j === p.length
+}
+
+const VARIABLES = new WeakMap<object, ReadonlyMap<string, string>>()
+const NO_VARIABLES: ReadonlyMap<string, string> = new Map()
+
+// The document variables of a settings part (w:docVars, §17.15.1.32), by lower-case name, read once.
+function documentVariables(document: XmlDocument | undefined): ReadonlyMap<string, string> {
+	if (document === undefined) return NO_VARIABLES
+
+	let found = VARIABLES.get(document)
+
+	if (found === undefined) {
+		const reader = partReader(document)
+		const out = new Map<string, string>()
+		const root = document.documentElement()
+		const variables = root < 0 ? -1 : reader.child(root, Ns.W, "docVars")
+
+		if (variables >= 0)
+			for (let child = document.firstChildElement(variables); child >= 0; child = document.nextSiblingElement(child)) {
+				const name = reader.attr(child, Ns.W, "name")?.toLowerCase()
+				const value = reader.attr(child, Ns.W, "val")
+
+				if (name !== undefined && value !== undefined && !out.has(name)) out.set(name, value)
+			}
+
+		found = out
+		VARIABLES.set(document, found)
+	}
+
+	return found
+}
+
 // ---- list numbers ----------------------------------------------------------------------------------------
 
 interface ListEntry {
@@ -1332,8 +2051,15 @@ function lowerBound(list: readonly { readonly item: number }[], item: number): n
 // ---- the paged editor as a host ----------------------------------------------------------------------------
 
 // What an update reads from a paged editor: the pages shown (call once layout settled), positions of the body
-// and of the story being edited located on them.
-export function pagedFieldHost(editor: PagedEditor): FieldHost {
+// and of the story being edited located on them, and the document's properties and statistics when read.
+export function pagedFieldHost(
+	editor: PagedEditor,
+	extras: {
+		readonly properties?: DocumentProperties | undefined
+		readonly counts?: FieldCounts | undefined
+		readonly sources?: BibliographySources | undefined
+	} = {}
+): FieldHost {
 	let sections: Map<number, number> | undefined
 	const geometryOf = (session: DocxEditorSession): PagedGeometry | undefined =>
 		session === editor.body.session ? editor.body.geometry : session === editor.session ? editor.geometry : undefined
@@ -1341,6 +2067,9 @@ export function pagedFieldHost(editor: PagedEditor): FieldHost {
 	return {
 		body: editor.body,
 		sessions: editor.sessions,
+		...(extras.properties === undefined ? {} : { properties: extras.properties }),
+		...(extras.counts === undefined ? {} : { counts: extras.counts }),
+		...(extras.sources === undefined ? {} : { sources: extras.sources }),
 		pages: {
 			get count() {
 				return editor.pageCount

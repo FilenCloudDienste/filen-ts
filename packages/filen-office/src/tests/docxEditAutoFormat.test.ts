@@ -146,8 +146,9 @@ describe("docx AutoFormat As You Type", () => {
 	})
 
 	it("leaves other text, list items, content after the start and a disabled setting alone", async () => {
+		// Capitals left as typed: AutoCorrect would start the sentence with one.
 		for (const typed of ["1.5 ", "ab. ", "iiii. ", "x1. ", "** "]) {
-			const session = await sessionOf({ body: p(""), ...PARTS })
+			const session = await sessionOf({ body: p(""), ...PARTS }, { autoFormat: { lists: true, quotes: true, capitalize: false } })
 
 			select(session, 1)
 			type(session, typed)
@@ -156,11 +157,11 @@ describe("docx AutoFormat As You Type", () => {
 		}
 
 		// Not at the start of the paragraph.
-		const later = await sessionOf({ body: p("text"), ...PARTS })
+		const later = await sessionOf({ body: p("Text"), ...PARTS })
 
 		select(later, 5)
 		type(later, " 1. ")
-		expect(nodeText(later.state.doc.child(0))).toBe("text 1. ")
+		expect(nodeText(later.state.doc.child(0))).toBe("Text 1. ")
 
 		const off = await sessionOf({ body: p(""), ...PARTS }, { autoFormat: { lists: false, quotes: false } })
 

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 import {
 	loadPdfInfo,
 	loadPdfOutline,
+	outlinePath,
 	parsePdfDate,
 	pdfDocumentInfo,
 	pdfOutline,
@@ -22,9 +23,9 @@ describe("pdfOutline", () => {
 		const ref = { num: 4, gen: 0 }
 
 		expect(pdfOutline([node("One", "first", [node("One.a", [ref, { name: "XYZ" }])]), node("Two", "second")])).toEqual([
-			{ title: "One", depth: 0, dest: "first" },
-			{ title: "One.a", depth: 1, dest: [ref, { name: "XYZ" }] },
-			{ title: "Two", depth: 0, dest: "second" }
+			{ title: "One", depth: 0, dest: "first", index: 0 },
+			{ title: "One.a", depth: 1, dest: [ref, { name: "XYZ" }], index: 0 },
+			{ title: "Two", depth: 0, dest: "second", index: 1 }
 		])
 	})
 
@@ -36,14 +37,45 @@ describe("pdfOutline", () => {
 				node("Empty", null)
 			])
 		).toEqual([
-			{ title: "Part", depth: 0, dest: null },
-			{ title: "Chapter", depth: 1, dest: "c" }
+			{ title: "Part", depth: 0, dest: null, index: 0 },
+			{ title: "Chapter", depth: 1, dest: "c", index: 0 }
 		])
 	})
 
 	it("cleans titles and skips nodes that are not bookmarks", () => {
-		expect(pdfOutline([null, 3, node("  A\u0000\tB\n ", "a"), node("   ", "b")])).toEqual([{ title: "A B", depth: 0, dest: "a" }])
+		expect(pdfOutline([null, 3, node("  A\u0000\tB\n ", "a"), node("   ", "b")])).toEqual([
+			{ title: "A B", depth: 0, dest: "a", index: 2 }
+		])
 		expect(pdfOutline(null)).toEqual([])
+	})
+
+	it("addresses each item by its place among the items read, hidden ones counted", () => {
+		const items = pdfOutline([
+			{ title: "Website", dest: null, url: "https://example.com", items: [] },
+			node("Part", null, [node("", "x"), node("Chapter", "c", [node("Section", "s")])]),
+			node("Appendix", "a")
+		])
+
+		expect(items.map(item => item.title)).toEqual(["Part", "Chapter", "Section", "Appendix"])
+		expect(items.map((_, at) => outlinePath(items, at))).toEqual([[1], [1, 1], [1, 1, 0], [2]])
+	})
+
+	it("flattens one outline read once", () => {
+		const raw = [node("One", "first")]
+
+		expect(pdfOutline(raw)).toBe(pdfOutline(raw))
+	})
+
+	it("keeps long and deep outlines of real documents whole", () => {
+		const long = Array.from({ length: 5000 }, (_, index) => node(`B${String(index)}`, "d"))
+
+		expect(pdfOutline(long)).toHaveLength(5000)
+
+		let deep = node("leaf", "d")
+
+		for (let level = 0; level < 12; level++) deep = node(`L${String(level)}`, "d", [deep])
+
+		expect(pdfOutline([deep])).toHaveLength(13)
 	})
 
 	it("bounds the menu in length and depth", () => {
@@ -118,7 +150,7 @@ describe("read once per document", () => {
 	it("asks the worker once, however often it is read", async () => {
 		const document = fakeDocument(Promise.resolve([node("A", "a")]))
 
-		expect(await loadPdfOutline(document)).toEqual([{ title: "A", depth: 0, dest: "a" }])
+		expect(await loadPdfOutline(document)).toEqual([{ title: "A", depth: 0, dest: "a", index: 0 }])
 		await loadPdfOutline(document)
 		expect((await loadPdfInfo(document)).title).toBe("T")
 		await loadPdfInfo(document)

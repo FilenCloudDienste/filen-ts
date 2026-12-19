@@ -1,6 +1,5 @@
 import type { Node } from "prosemirror-model"
 import { describe, expect, it } from "vitest"
-import { TURN_FLOATS } from "@filen/office/core/docx"
 import { PagedGeometry } from "@filen/office/core/docx/paged"
 import { HitTester } from "@filen/office/core/text"
 import { buildDocx } from "./docxSynthetic"
@@ -59,7 +58,7 @@ function box(edited: EditedLayout): { x: number; y: number; width: number; heigh
 		x: page?.turnFloats[0] ?? 0,
 		y: page?.turnFloats[1] ?? 0,
 		width: page?.turnFloats[2] ?? 0,
-		height: page?.turnFloats[TURN_FLOATS - 1] ?? 0
+		height: page?.turnFloats[3] ?? 0
 	}
 }
 

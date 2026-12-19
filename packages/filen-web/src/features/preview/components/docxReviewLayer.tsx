@@ -398,7 +398,7 @@ export function ChangeCard({
 	readOnly: boolean
 	execute: (command: DocxEditorCommand) => void
 }) {
-	const { t } = useTranslation("preview")
+	const { t, i18n } = useTranslation("preview")
 	// Keys picked at run time: the catalog's English as the default value lets any of them take values.
 	const translate: ReviewTranslate = (key, values) => (values === undefined ? t(key) : t(key, { ...values, defaultValue: preview[key] }))
 
@@ -410,7 +410,7 @@ export function ChangeCard({
 				color={revisionColor(revision.author)}
 			/>
 			<p className="break-words">
-				<span className="font-medium">{changeTitle(revision, translate)}</span>
+				<span className="font-medium">{changeTitle(revision, translate, i18n.language)}</span>
 				{revision.text.length > 0 ? <span className="text-muted-foreground"> “{revision.text}”</span> : null}
 			</p>
 			{readOnly ? null : (

@@ -47,7 +47,8 @@ import { usePdfPageKeys } from "@/features/pdf/pages/pagesKeys"
 import { pageShown } from "@/features/pdf/pages/pagesSurface.logic"
 import type { RibbonGroup } from "@/features/office/components/ribbon/officeRibbon"
 import { togglePdfPagesRail, usePdfPagesRailOpen } from "@/features/pdf/pages/railOpen"
-import { PdfOutlinePane } from "@/features/preview/components/pdfOutlinePane"
+import { PdfOutlinePane, type PdfOutlineEditor } from "@/features/preview/components/pdfOutlinePane"
+import { toolEnabled } from "@/features/pdf/tools/registry"
 import { outlineKeyTarget } from "@/features/preview/lib/pdfOutline.logic"
 import { useMediumWidth, usePhoneWidth } from "@/features/office/components/ribbon/phoneMedia"
 import { closePdfOutlinePane, setPdfRailTab, togglePdfOutlinePane, usePdfOutlinePaneOpen } from "@/features/preview/lib/pdfOutlineOpen"
@@ -424,6 +425,16 @@ export function PdfReaderShell({
 		viewer.pages.scrollerRef.current?.focus()
 	}
 
+	// Bookmark editing in the editor's rail tab, where the document's pages may be changed.
+	const outlineEditor: PdfOutlineEditor | null =
+		edit !== null && toolEnabled("pages", edit.policy).enabled
+			? {
+					run: (command, args) => {
+						edit.toolContext.edit(session => session.dispatch(command, args))
+					}
+				}
+			: null
+
 	// The outline as a tree: the viewer's pane (with its close button) or the editor's rail tab.
 	const outlinePane = (onClose: (() => void) | undefined, className: string | undefined): ReactNode => (
 		<PdfOutlinePane
@@ -434,6 +445,7 @@ export function PdfReaderShell({
 				dispatch({ type: "page.goto", page: to.page, left: to.left, top: to.top })
 			}}
 			{...(onClose === undefined ? {} : { onClose })}
+			{...(onClose === undefined && outlineEditor !== null ? { editor: outlineEditor } : {})}
 			{...(className === undefined ? {} : { className })}
 		/>
 	)
@@ -506,7 +518,12 @@ export function PdfReaderShell({
 				break
 			case "preview.pdfOutline":
 				switch (
-					outlineKeyTarget({ hasOutline: outline.length > 0, editing: edit !== null, paneShows: !phone, railShows: medium })
+					outlineKeyTarget({
+						hasOutline: outline.length > 0 || outlineEditor !== null,
+						editing: edit !== null,
+						paneShows: !phone,
+						railShows: medium
+					})
 				) {
 					case "pane":
 						togglePdfOutlinePane()
@@ -687,7 +704,9 @@ export function PdfReaderShell({
 					</>
 				)}
 				<div className="flex min-h-0 flex-1 max-sm:flex-col">
-					{surface === null ? null : <PdfPagesSide outline={outline.length === 0 ? null : outlinePane(undefined, undefined)} />}
+					{surface === null ? null : (
+						<PdfPagesSide outline={outline.length === 0 && outlineEditor === null ? null : outlinePane(undefined, undefined)} />
+					)}
 					{edit === null && paneOpen && outline.length > 0
 						? outlinePane(() => {
 								closePdfOutlinePane()

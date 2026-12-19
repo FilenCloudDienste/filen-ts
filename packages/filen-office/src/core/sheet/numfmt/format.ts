@@ -856,3 +856,41 @@ export function formatValue(
 		...(out.repeatOffset >= 0 && { repeat: { offset: out.repeatOffset, char: out.repeatChar } })
 	}
 }
+
+// `value` as `format` shows it, as Excel's "Set precision as displayed" (calcPr fullPrecision="0") calculates with it:
+// rounded to the digits a number or scientific section shows (its percent and thousands scaling taken into account),
+// a fraction with a fixed denominator rounded to it. General, dates, times, text and other fractions keep the value.
+export function displayedNumber(format: NumFmt, value: number): number {
+	if (value === 0 || !Number.isFinite(value)) return value
+
+	const section = pick(format, value)
+
+	if (section === null) return value
+
+	const shift = scale(section)
+
+	if (section.kind === SectionKind.FRACTION) {
+		const fixed = section.fraction?.fixed ?? 0
+
+		if (fixed <= 0) return value
+
+		const factor = 10 ** shift
+
+		return (Math.round(Math.abs(value) * factor * fixed) / fixed / factor) * Math.sign(value)
+	}
+
+	if (section.kind !== SectionKind.NUMBER && section.kind !== SectionKind.SCIENTIFIC) return value
+
+	const d = decompose(value, { digits: "", point: 0 })
+	const point = d.point + shift
+
+	if (section.kind === SectionKind.NUMBER) roundDigits(d, point + 1 + section.fractionDigits)
+	else {
+		const integers = section.integerDigits
+		const exponent = integers > 1 ? Math.floor(point / integers) * integers : integers > 0 ? point - (integers - 1) : point + 1
+
+		roundDigits(d, point - exponent + 1 + section.fractionDigits)
+	}
+
+	return d.digits === "" ? 0 : Math.sign(value) * Number(`0.${d.digits}e${d.point + 1}`)
+}

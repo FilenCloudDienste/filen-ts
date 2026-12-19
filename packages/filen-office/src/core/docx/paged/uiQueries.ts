@@ -1,5 +1,6 @@
 import { sessionBookmarks, type BookmarkIndex, type DocxBookmark } from "../fields/bookmarks"
-import { datePicture } from "../fields/evaluate"
+import { captionLabels, captionsOf, type DocxCaption } from "../fields/captions"
+import { datePicture, pagedFieldHost, rangeText } from "../fields/evaluate"
 import {
 	DOCX_NOTE_NUMBER_FORMATS,
 	DOCX_NOTE_POSITIONS,
@@ -11,18 +12,24 @@ import {
 	type DocxNotePosition,
 	type DocxNoteRestart
 } from "../edit/commands/notes"
+import { DOCX_BORDER_STYLES, MAX_BORDER_SIZE, MAX_BORDER_SPACE, MIN_BORDER_SIZE, type DocxBorderStyle } from "../edit/commands/formatting"
 import {
+	DOCX_PAGE_BORDER_SIDES,
 	DOCX_PAGE_NUMBER_FORMATS,
+	type DocxColumnWidth,
 	type DocxLineNumberRestart,
 	type DocxOrientation,
+	type DocxPageAlignment,
+	type DocxPageBorders,
 	type DocxPageNumberFormat
 } from "../edit/commands/sections"
 import { docxSchema } from "../edit/schema"
 import { NoteNumbering } from "../layout/notes"
-import { bodySectionsOf, caretSection, docSectionChanges, mirrorMargins, sectionProps } from "../stories/sections"
+import { bodySectionsOf, caretSection, docSectionChanges, mirrorMargins, pageDesignSupported, sectionProps } from "../stories/sections"
 import { resolveSection } from "../styles/index"
-import type { SectionProps } from "../props/index"
+import type { BorderProps, PageBorders, SectionProps } from "../props/index"
 import type { PagedEditor } from "./editor"
+import { docxOutline } from "./queries"
 
 // What an app's dialogs show before they change something: the caret's section's page setup and note numbering
 // (what page.setup and note.options would change, edits included), the bookmarks a link can go to, and a date
@@ -68,7 +75,16 @@ export interface DocxCurrentPageSetup {
 		readonly footer: number
 		readonly gutter: number
 	}
-	readonly columns: { readonly count: number; readonly space: number; readonly separator: boolean }
+	// `widths`: unequal columns, as wide as they say (absent for equal ones).
+	readonly columns: {
+		readonly count: number
+		readonly space: number
+		readonly separator: boolean
+		readonly widths?: readonly DocxColumnWidth[]
+	}
+	readonly verticalAlignment: DocxPageAlignment
+	// null: none, or none the page setup dialog could show (an art border, a theme colour stays as it is until changed).
+	readonly pageBorders: DocxPageBorders | null
 	// Mirror margins, document-wide: `margins.left` is the inside margin and `margins.right` the outside one.
 	readonly mirrorMargins: boolean
 	// `start` null: numbering continues from the previous section; `format` null: one the commands do not offer.
@@ -82,12 +98,53 @@ export interface DocxCurrentPageSetup {
 }
 
 const PAGE_NUMBER_FORMATS: ReadonlySet<string> = new Set(DOCX_PAGE_NUMBER_FORMATS)
+const BORDER_STYLES: ReadonlySet<string> = new Set(DOCX_BORDER_STYLES)
+
+// A page border side as page.setup takes it: undefined for none, null for one it cannot express.
+function pageBorderOf(border: BorderProps | undefined): DocxPageBorders["top"] | null {
+	if (border === undefined || border.style === "nil" || border.style === "none") return undefined
+	if (!BORDER_STYLES.has(border.style) || border.themeColor !== undefined) return null
+
+	return {
+		style: border.style as DocxBorderStyle,
+		size: Math.min(MAX_BORDER_SIZE, Math.max(MIN_BORDER_SIZE, Math.round(border.size ?? MIN_BORDER_SIZE))),
+		color: border.val === undefined || border.val === "auto" ? "auto" : border.val.toUpperCase(),
+		space: Math.min(MAX_BORDER_SPACE, Math.max(0, Math.round(border.space ?? 0)))
+	}
+}
+
+function pageBordersOf(borders: PageBorders | undefined): DocxPageBorders | null {
+	if (borders === undefined) return null
+
+	const out: { -readonly [K in keyof DocxPageBorders]: DocxPageBorders[K] } = {
+		offsetFrom: borders.offsetFrom ?? "text",
+		display: borders.display ?? "allPages"
+	}
+
+	for (const side of DOCX_PAGE_BORDER_SIDES) {
+		const border = pageBorderOf(borders[side])
+
+		if (border === null) return null
+		if (border !== undefined) out[side] = border
+	}
+
+	return DOCX_PAGE_BORDER_SIDES.some(side => out[side] !== undefined) ? out : null
+}
+
+// The watermark the pages show, as the Watermark dialog opens with it (null: none).
+export { currentWatermark, type DocxCurrentWatermark } from "../stories/watermark"
+
+// Whether `editor`'s document keeps a page colour, page borders, vertical alignment, unequal columns and a watermark
+// (not one saved back as an OpenDocument text).
+export function pageDesignSupportedOf(editor: PagedEditor): boolean {
+	return pageDesignSupported(editor.body.session.context)
+}
 const NOTE_NUMBER_FORMATS: ReadonlySet<string> = new Set(DOCX_NOTE_NUMBER_FORMATS)
 // Word's line numbers' distance from the text when the file gives none ("Auto": a quarter inch, as layout takes it).
 const LINE_NUMBER_DISTANCE = 360
 
 // The properties of the caret's section as edited (from the markup a save writes).
-function caretSectionProps(editor: PagedEditor): SectionProps {
+export function caretSectionProps(editor: PagedEditor): SectionProps {
 	const { session, part, states } = bodySectionsOf(editor)
 	const state = states[caretSection(editor)] ?? states[states.length - 1]
 
@@ -104,6 +161,14 @@ export function currentPageSetup(editor: PagedEditor): DocxCurrentPageSetup {
 	const lines = props.lineNumbering
 	// Word shows no line numbers for w:countBy 0.
 	const countBy = lines === undefined ? 0 : Math.round(lines.countBy ?? 1)
+	const own = props.columns.columns
+	const widths =
+		props.columns.equalWidth || own === undefined || own.length < 2
+			? undefined
+			: own.map((column, k) => ({
+					width: Math.round(column.width ?? 0),
+					space: k < own.length - 1 ? Math.round(column.space ?? 0) : 0
+				}))
 
 	return {
 		size: { width: Math.round(props.pageWidth), height: Math.round(props.pageHeight) },
@@ -117,7 +182,14 @@ export function currentPageSetup(editor: PagedEditor): DocxCurrentPageSetup {
 			footer: Math.round(margins.footer),
 			gutter: Math.round(margins.gutter)
 		},
-		columns: { count: props.columns.count, space: Math.round(props.columns.space), separator: props.columns.separator },
+		columns: {
+			count: props.columns.count,
+			space: Math.round(props.columns.space),
+			separator: props.columns.separator,
+			...(widths === undefined ? {} : { widths })
+		},
+		verticalAlignment: props.vAlign,
+		pageBorders: pageBordersOf(props.pageBorders),
 		mirrorMargins: mirrorMargins(editor.body.session.context, editor.body.session.state.doc),
 		pageNumbers: {
 			start: numbering.start ?? null,
@@ -227,4 +299,92 @@ export function docxBookmarkStart(editor: PagedEditor, name: string): number | u
 // The date `ms` (epoch milliseconds) under a \@ date-time picture, month and day names in `language`.
 export function formatDatePicture(ms: number, picture: string, language?: string): string {
 	return datePicture(new Date(ms), picture, language)
+}
+
+// ---- cross-references -----------------------------------------------------------------------------------
+
+export interface DocxReferenceParagraph {
+	// The paragraph's position in the body's document (crossref.insert's target).
+	readonly pos: number
+	// Its list number as drawn ("2.1"), "" for none.
+	readonly number: string
+	readonly text: string
+}
+
+export interface DocxReferenceNote {
+	// The note reference's position in the body's document.
+	readonly pos: number
+	readonly kind: DocxNoteKind
+	// Its place among the notes of its kind, from 1.
+	readonly index: number
+}
+
+// What Insert Cross-reference offers: the body's headings, numbered paragraphs (headings left out), captions by
+// label, note references, and the bookmarks of docxBookmarks.
+export interface DocxReferenceTargets {
+	readonly headings: readonly DocxReferenceParagraph[]
+	readonly numbered: readonly DocxReferenceParagraph[]
+	readonly captions: readonly DocxCaption[]
+	readonly labels: readonly string[]
+	readonly notes: readonly DocxReferenceNote[]
+	readonly bookmarks: readonly DocxBookmark[]
+}
+
+const nodes = docxSchema.nodes
+
+// Characters of a paragraph a reference list shows.
+const MAX_REFERENCE_TEXT = 255
+
+// The labels a caption may take (captionLabels of the body).
+export function docxCaptionLabels(editor: PagedEditor): readonly string[] {
+	return captionLabels(editor.body.session.state.doc)
+}
+
+// Read once as the dialog opens: one walk of the body.
+export function docxReferenceTargets(editor: PagedEditor): DocxReferenceTargets {
+	const session = editor.body.session
+	const doc = session.state.doc
+	const host = pagedFieldHost(editor)
+	const marker = (pos: number): string => (host.pages?.markerAt(session, pos + 1) ?? "").replace(/[\s.]+$/u, "")
+	const headingAt = new Set(docxOutline(editor).entries.map(entry => entry.pos))
+	const headings: DocxReferenceParagraph[] = []
+	const numbered: DocxReferenceParagraph[] = []
+	const notes: DocxReferenceNote[] = []
+	const counts = { footnote: 0, endnote: 0 }
+
+	doc.descendants((node, pos) => {
+		if (node.type === nodes.note_ref) {
+			const kind = node.attrs["kind"] === "endnote" ? "endnote" : "footnote"
+
+			counts[kind]++
+			notes.push(Object.freeze({ pos, kind, index: counts[kind] }))
+
+			return false
+		}
+
+		if (node.type !== nodes.paragraph) return node.type !== nodes.locked_block && !node.isLeaf
+
+		const heading = headingAt.has(pos)
+
+		if (heading || node.attrs["numId"] !== null) {
+			const text = rangeText(doc, pos + 1, pos + node.nodeSize - 1)
+				.replace(/\s+/g, " ")
+				.trim()
+				.slice(0, MAX_REFERENCE_TEXT)
+
+			if (text !== "") (heading ? headings : numbered).push(Object.freeze({ pos, number: marker(pos), text }))
+		}
+
+		// Note references inside the paragraph.
+		return true
+	})
+
+	return {
+		headings,
+		numbered,
+		captions: captionsOf(doc),
+		labels: captionLabels(doc),
+		notes,
+		bookmarks: docxBookmarks(editor)
+	}
 }

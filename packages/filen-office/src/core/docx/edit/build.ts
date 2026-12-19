@@ -1,15 +1,17 @@
 import { Mark, type Node } from "prosemirror-model"
 import { NodeKind } from "../../xml/index"
-import { FieldCharType, ITEM_NAMES, Item, RevisionView, type DrawingInfo, type Story, type StoryPart } from "../model/index"
+import { FieldCharType, ITEM_NAMES, Item, RevisionView, SdtLevel, type DrawingInfo, type Story, type StoryPart } from "../model/index"
 import { El, Ns } from "../model/namespaces"
 import { fieldCodeType } from "../fields/evaluate"
 import { fieldFormatting, unformattableFields } from "../fields/format"
 import { storedResult } from "../fields/result"
+import { sourceControl, typeable, type ControlInfo, type ControlType } from "../forms/controls"
 import type { DocxEditContext } from "./context"
 import { builtFrom } from "./origin"
 import {
 	NO_MARKERS,
 	NO_SOURCE,
+	NO_WRAPPERS,
 	docxSchema,
 	makeMark,
 	makeNode,
@@ -19,7 +21,8 @@ import {
 	type MarkerAttrs,
 	type MarkerKind,
 	type MarkerList,
-	type MarkerNodeAttrs
+	type MarkerNodeAttrs,
+	type WrapperList
 } from "./schema"
 
 // One story as an editing document. What a writer may copy as source bytes (only the first node in
@@ -94,6 +97,15 @@ const TRIM = /^[ \t\r\n]+|[ \t\r\n]+$/g
 
 // Longest preview text kept on a locked block.
 const PREVIEW_LIMIT = 2000
+
+// Content control types whose rows or cells take free edits: no rule ties their content to a value or a shape.
+const WRAPPER_FREE_TYPES: ReadonlySet<ControlType> = new Set([
+	"richText",
+	"repeatingSection",
+	"repeatingSectionItem",
+	"buildingBlock",
+	"other"
+])
 
 // w:proofErr elements of a part by the inline container holding them (they are no model items): each
 // sits before the child item `before` (-1: after the last), `node` is its XML node.
@@ -845,30 +857,7 @@ export class DocxDocBuilder {
 				: null
 
 		const rows: Node[] = []
-		const end = part.end(item)
-		let pending: MarkerAttrs[] | null = null
-
-		for (let child = item + 1; child < end; child = part.end(child)) {
-			const marker = this.marker(child)
-
-			if (marker !== undefined) {
-				;(pending ??= []).push(marker)
-			} else if (part.kinds[child] === Item.Row) {
-				rows.push(this.row(child, pending ?? NO_MARKERS))
-				pending = null
-
-				if (resume !== undefined) {
-					const held: LockReason | null = this.tableFailure
-
-					yield
-					resume()
-					this.tableFailure = held
-				}
-			} else {
-				this.tableFailure ??= "tableStructure"
-			}
-		}
-
+		const pending = yield* this.rowsIn(item, NO_WRAPPERS, rows, resume)
 		const failure: LockReason | null = this.tableFailure ?? (rows.length === 0 ? "tableStructure" : null)
 
 		this.tableFailure = saved
@@ -898,6 +887,115 @@ export class DocxDocBuilder {
 		)
 	}
 
+	// The rows of a table, or of a row-level content control or custom XML element in one (`wrappers`: those
+	// around `container`'s rows, `container` last), into `rows`; the markers after the last row. Markers stay
+	// where the writer puts them: before a row inside all its wrappers, after a table's last row outside them, so
+	// markers next to a wrapper but outside it, or after a wrapper's last row inside it, fail the table.
+	private *rowsIn(
+		container: number,
+		wrappers: WrapperList,
+		rows: Node[],
+		resume: (() => void) | undefined
+	): Generator<void, MarkerAttrs[] | null> {
+		const part = this.part
+		const end = part.end(container)
+		let pending: MarkerAttrs[] | null = null
+
+		for (let child = container + 1; child < end; child = part.end(child)) {
+			const marker = this.marker(child)
+
+			if (marker !== undefined) {
+				;(pending ??= []).push(marker)
+			} else if (part.kinds[child] === Item.Row) {
+				rows.push(this.row(child, pending ?? NO_MARKERS, wrappers))
+				pending = null
+
+				if (resume !== undefined) {
+					const held: LockReason | null = this.tableFailure
+
+					yield
+					resume()
+					this.tableFailure = held
+				}
+			} else if (this.tableWrapper(child, SdtLevel.Row)) {
+				const count = rows.length
+
+				if (pending !== null) this.tableFailure ??= "tableStructure"
+
+				const inner = yield* this.rowsIn(child, [...wrappers, child], rows, resume)
+
+				if (inner !== null || rows.length === count) this.tableFailure ??= "tableStructure"
+
+				pending = null
+			} else {
+				this.tableFailure ??= "tableStructure"
+			}
+		}
+
+		return pending
+	}
+
+	// Whether `item` is a content control (of `level`) or custom XML element around rows or cells that the writer
+	// can open and close around them again; a locked control fails the table.
+	private tableWrapper(item: number, level: SdtLevel): boolean {
+		const part = this.part
+		const kind = part.kinds[item]
+
+		if (kind === Item.CustomXml) return true
+		if (kind !== Item.Sdt) return false
+
+		const row = part.aux[item] ?? -1
+
+		if (part.sdtLevel(row) !== level || (part.sdts.content[row] ?? -1) < 0) return false
+
+		const info = sourceControl(part, item)
+
+		// Deleting its rows or cells would delete the control, or editing them its content.
+		if (info.lock !== "unlocked") {
+			this.tableFailure ??= "contentLocked"
+		} else if (
+			typeable(info) !== undefined ||
+			!WRAPPER_FREE_TYPES.has(info.type) ||
+			info.binding !== null ||
+			info.showingPlaceholder ||
+			info.temporary ||
+			!this.itemsFree(item, info)
+		) {
+			// Wrapped rows and cells carry no control the form rules see: content only form commands change (a
+			// group allows edits only in the controls inside it, ECMA-376 §17.5.2.15), text a typed control constrains
+			// or derives its value from (plain text, date, combo box), content bound to a custom XML
+			// part the editor would not update, placeholder text (w:showingPlcHdr) or a temporary control
+			// (w:temporary) whose flag or wrapper an edit would have to drop, and repeating section items that
+			// cannot be added or removed.
+			this.tableFailure ??= "tableStructure"
+		}
+
+		return true
+	}
+
+	// Whether rows or cells of repeating section `item` (or of an item of one) may be added and removed: the
+	// section allows it (w15:doNotAllowInsertDeleteSection) and is neither bound nor locked.
+	private itemsFree(item: number, info: ControlInfo): boolean {
+		if (info.type === "repeatingSection") return !info.fixedItems && !info.richBinding
+		if (info.type !== "repeatingSectionItem") return true
+
+		const part = this.part
+		const section = part.parent(item)
+
+		if (section < 0 || part.kinds[section] !== Item.Sdt) return false
+
+		const outer = sourceControl(part, section)
+
+		return (
+			outer.type === "repeatingSection" &&
+			!outer.fixedItems &&
+			!outer.richBinding &&
+			outer.binding === null &&
+			outer.lock !== "contentLocked" &&
+			outer.lock !== "sdtContentLocked"
+		)
+	}
+
 	private grid(tblGrid: number): readonly number[] {
 		if (tblGrid < 0) return []
 
@@ -912,7 +1010,7 @@ export class DocxDocBuilder {
 		return out
 	}
 
-	private row(item: number, before: MarkerList): Node {
+	private row(item: number, before: MarkerList, wrappers: WrapperList): Node {
 		const part = this.part
 		const rowRow = part.aux[item] ?? -1
 
@@ -921,21 +1019,7 @@ export class DocxDocBuilder {
 		}
 
 		const cells: Node[] = []
-		const end = part.end(item)
-		let pending: MarkerAttrs[] | null = null
-
-		for (let child = item + 1; child < end; child = part.end(child)) {
-			const marker = this.marker(child)
-
-			if (marker !== undefined) {
-				;(pending ??= []).push(marker)
-			} else if (part.kinds[child] === Item.Cell) {
-				cells.push(this.cell(child, pending ?? NO_MARKERS))
-				pending = null
-			} else {
-				this.tableFailure ??= "tableStructure"
-			}
-		}
+		const pending = this.cellsIn(item, NO_WRAPPERS, cells)
 
 		if (cells.length === 0) {
 			this.tableFailure ??= "tableStructure"
@@ -945,12 +1029,42 @@ export class DocxDocBuilder {
 
 		return makeNode(
 			docxSchema.nodes.table_row,
-			{ src: item, before, end: pending ?? NO_MARKERS, revision: part.rows.revision[part.aux[item] ?? -1] ?? 0 },
+			{ src: item, before, end: pending ?? NO_MARKERS, revision: part.rows.revision[part.aux[item] ?? -1] ?? 0, wrappers },
 			cells
 		)
 	}
 
-	private cell(item: number, before: MarkerList): Node {
+	// The cells of a row, or of a cell-level content control or custom XML element in one, as rowsIn reads rows.
+	private cellsIn(container: number, wrappers: WrapperList, cells: Node[]): MarkerAttrs[] | null {
+		const part = this.part
+		const end = part.end(container)
+		let pending: MarkerAttrs[] | null = null
+
+		for (let child = container + 1; child < end; child = part.end(child)) {
+			const marker = this.marker(child)
+
+			if (marker !== undefined) {
+				;(pending ??= []).push(marker)
+			} else if (part.kinds[child] === Item.Cell) {
+				cells.push(this.cell(child, pending ?? NO_MARKERS, wrappers))
+				pending = null
+			} else if (this.tableWrapper(child, SdtLevel.Cell)) {
+				const count = cells.length
+
+				if (pending !== null) this.tableFailure ??= "tableStructure"
+				if (this.cellsIn(child, [...wrappers, child], cells) !== null || cells.length === count)
+					this.tableFailure ??= "tableStructure"
+
+				pending = null
+			} else {
+				this.tableFailure ??= "tableStructure"
+			}
+		}
+
+		return pending
+	}
+
+	private cell(item: number, before: MarkerList, wrappers: WrapperList): Node {
 		const part = this.part
 		const row = part.aux[item] ?? -1
 
@@ -975,7 +1089,8 @@ export class DocxDocBuilder {
 				rowspan: 1,
 				colwidth: null,
 				vMerge: props.vMerge ?? null,
-				revision: part.cells.revision[row] ?? 0
+				revision: part.cells.revision[row] ?? 0,
+				wrappers
 			},
 			content
 		)

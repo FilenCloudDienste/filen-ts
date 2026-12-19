@@ -38,13 +38,15 @@ export interface DocxPdfStyle {
 	readonly effect?: number
 	readonly emphasis?: number
 	readonly markY?: number
-	// DrawingML text (presentations; DocxTextStyle's fields of the same names): the fill drawn in place of `color`
-	// (DocxPdfDocument.paints index), the glyphs' opacity and their outline (DocxPdfDocument.strokes index). Absent,
-	// the run draws exactly as without them. Text effects (shadow, glow, reflection) are not drawn: the presentation
-	// export counts them as left out instead of carrying them here.
+	// DrawingML text (presentations) and a document run's Word text effects (DocxTextStyle's fields of the same names):
+	// the fill drawn in place of `color` (DocxPdfDocument.paints index), the glyphs' opacity and their outline
+	// (DocxPdfDocument.strokes index). Absent, the run draws exactly as without them. Text effects (shadow, glow,
+	// reflection) are not drawn: the presentation export counts them as left out instead of carrying them here, a
+	// document's styles mark them (`lostEffects`) and the export counts its text drawn without them.
 	readonly paint?: number
 	readonly alpha?: number
 	readonly outline?: number
+	readonly lostEffects?: true
 }
 
 // Where a style's glyphs come from: a bundled family (substitutes, and faces a document may not have
@@ -148,6 +150,9 @@ export interface DocxPdfPage {
 	// Per source: its role, and the key of its paragraph in the document ("" for generated text).
 	readonly roles: readonly DocxPdfRole[]
 	readonly keys: readonly string[]
+	// Lines with tracked changes, marked by a bar in the margin (DocxPdfDocument.changeBarColor): top and height pairs,
+	// merged where they touch; absent for none.
+	readonly changeBars?: Float32Array
 }
 
 // A drawing's display list as data (core/drawingml/pdf.ts paints it), scaled from its frame onto the object box.
@@ -155,8 +160,17 @@ export type DocxPdfDrawing = PdfDrawingData
 
 // effects: the drawing has shadows or effects (drawn on screen or not), which the PDF leaves out.
 export type DocxPdfObject =
-	| { readonly kind: "drawing"; readonly id: number; readonly drawing: DocxPdfDrawing; readonly alt?: string; readonly effects?: true }
-	| { readonly kind: "math"; readonly id: number; readonly tree: MathElement; readonly fontSize: number }
+	// approximated: a WordArt warp it or its text box draws only approximately.
+	| {
+			readonly kind: "drawing"
+			readonly id: number
+			readonly drawing: DocxPdfDrawing
+			readonly alt?: string
+			readonly effects?: true
+			readonly approximated?: true
+	  }
+	// color: 0xRRGGBB the equation is drawn in; black when absent.
+	| { readonly kind: "math"; readonly id: number; readonly tree: MathElement; readonly fontSize: number; readonly color?: number }
 	| { readonly kind: "separator"; readonly id: number }
 	| { readonly kind: "checkbox"; readonly id: number; readonly checked: boolean }
 	| { readonly kind: "placeholder"; readonly id: number; readonly reason: string }
@@ -170,8 +184,26 @@ export interface DocxPdfOutlineEntry {
 	readonly y: number
 }
 
+// A comment, written as a text annotation with a pop-up (ISO 32000-1 §12.5.6.4, §12.5.6.14) where its commented text
+// starts.
+export interface DocxPdfComment {
+	// The page (DocxPdfPage.index) and the point on it, px from its top-left.
+	readonly page: number
+	readonly x: number
+	readonly y: number
+	// "" when it names none.
+	readonly author: string
+	// ISO 8601, or "".
+	readonly date: string
+	readonly text: string
+	// The comment this one replies to (index into DocxPdfDocument.comments), or -1.
+	readonly parent: number
+}
+
 export interface DocxPdfDocument {
 	readonly pages: readonly DocxPdfPage[]
+	// The colour every page is filled with first (w:background): six hex digits; absent for the paper's.
+	readonly pageColor?: string
 	readonly styles: readonly DocxPdfStyle[]
 	readonly faces: readonly DocxPdfFace[]
 	readonly decorations: readonly DecorationValue[]
@@ -194,7 +226,11 @@ export interface DocxPdfDocument {
 	readonly title: string
 	// Its core properties' author, subject and keywords (Info /Author, /Subject, /Keywords).
 	readonly properties?: PdfDocumentProperties
-	// The tables DrawingML text styles index (DocxPdfStyle.paint, .outline); absent for documents.
+	// The tables DrawingML text styles index (DocxPdfStyle.paint, .outline); absent without any.
 	readonly paints?: readonly Paint[]
 	readonly strokes?: readonly Stroke[]
+	// Comments written as annotations; absent: none.
+	readonly comments?: readonly DocxPdfComment[]
+	// The colour of the pages' change bars (DocxPdfPage.changeBars), 0xRRGGBB.
+	readonly changeBarColor?: number
 }

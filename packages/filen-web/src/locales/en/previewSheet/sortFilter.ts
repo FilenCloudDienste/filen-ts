@@ -58,6 +58,42 @@ export const previewSheetSortFilter = {
 	previewSheetSortColumnName: "Column {{name}}",
 	/** Sort dialog — a row to sort columns by */
 	previewSheetSortRowName: "Row {{number}}",
+	/** Sort dialog — what a sort level orders on */
+	previewSheetSortOn: "Sort on",
+	/** Sort dialog — a level orders on the cells' values */
+	previewSheetSortOnValues: "Cell values",
+	/** Sort dialog — a level puts the cells of one fill colour on top or on bottom */
+	previewSheetSortOnCellColor: "Cell color",
+	/** Sort dialog — a level puts the cells of one font colour on top or on bottom */
+	previewSheetSortOnFontColor: "Font color",
+	/** Sort dialog — a level puts the cells showing one conditional formatting icon on top or on bottom */
+	previewSheetSortOnIcon: "Conditional formatting icon",
+	/** Sort dialog — the colour or icon a level puts on top or on bottom */
+	previewSheetSortLook: "Color or icon",
+	/** Sort dialog — whether a level's colour or icon goes first or last */
+	previewSheetSortPlace: "Position",
+	/** Sort dialog — the level's colour or icon goes first */
+	previewSheetSortOnTop: "On top",
+	/** Sort dialog — the level's colour or icon goes last */
+	previewSheetSortOnBottom: "On bottom",
+	/** Filter menu — submenu sorting the range with a colour or icon of the column's cells on top */
+	previewSheetSortByColor: "Sort by color",
+	/** Filter menu — submenu showing only the rows whose cell has a colour or icon */
+	previewSheetFilterByColor: "Filter by color",
+	/** Sort and filter by color menus — the cells' fill colours */
+	previewSheetLooksCellColor: "Cell color",
+	/** Sort and filter by color menus — the cells' font colours */
+	previewSheetLooksFontColor: "Font color",
+	/** Sort and filter by color menus — the conditional formatting icons the cells show */
+	previewSheetLooksCellIcon: "Cell icon",
+	/** Sort and filter by color — cells without a fill */
+	previewSheetLooksNoFill: "No fill",
+	/** Sort and filter by color — the automatic font colour */
+	previewSheetLooksAutomatic: "Automatic",
+	/** Sort and filter by color — cells without a conditional formatting icon */
+	previewSheetLooksNoIcon: "No cell icon",
+	/** Sort and filter by color — one icon of an icon set, counted from the lowest value's */
+	previewSheetLooksIcon: "Icon {{number}}",
 	/** Sort dialog — uppercase and lowercase letters order apart */
 	previewSheetSortCaseSensitive: "Case sensitive",
 	/** Sort dialog — which way the sort goes */

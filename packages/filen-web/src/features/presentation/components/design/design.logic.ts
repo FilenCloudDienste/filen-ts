@@ -61,7 +61,20 @@ export function galleryPreview(theme: FilenTheme, variant: number): ThemePreview
 export function deckThemePreview(info: DesignThemeInfo, gallery: (id: string) => FilenTheme | undefined): ThemePreview {
 	const ours = info.gallery === undefined ? undefined : gallery(info.gallery.id)
 
-	if (ours !== undefined && info.gallery !== undefined) return galleryPreview(ours, info.gallery.variant)
+	// A gallery theme recoloured or refonted by the user shows as it now is.
+	if (ours !== undefined && info.gallery !== undefined) {
+		const preview = galleryPreview(ours, info.gallery.variant)
+
+		return info.custom === undefined
+			? preview
+			: {
+					...preview,
+					...(info.custom.colors === undefined || info.colors === undefined
+						? {}
+						: { background: info.colors.background, text: info.colors.text, accents: info.colors.accents }),
+					...(info.custom.fonts === undefined || info.fonts === undefined ? {} : { headingFont: previewFont(info.fonts.major) })
+				}
+	}
 
 	return {
 		background: info.colors?.background ?? "FFFFFF",

@@ -7,16 +7,28 @@ import { TooltipProvider } from "@/components/ui/tooltip"
 import { DocxFileMenu } from "@/features/preview/components/docxFileMenu"
 import { useDocxPdfExport, type DocxPdfExportTarget } from "@/features/preview/hooks/useDocxPdfExport"
 import { PreviewDownloadableProvider } from "@/features/preview/lib/accessMode"
+import { officeViewSettings } from "@/features/office/lib/officeViewSettings"
 import "@/lib/i18n"
 
 const exports = vi.hoisted(() => ({
 	calls: [] as { kind: string; name: string; password: string | undefined }[],
+	pages: [] as unknown[],
+	markups: [] as unknown[],
 	unlocks: [] as string[]
 }))
 
 vi.mock("@/features/preview/lib/docxPdf", () => ({
-	downloadDocxPdf: (source: { kind: string }, name: string, password?: string) => {
+	downloadDocxPdf: (
+		source: { kind: string },
+		name: string,
+		password?: string,
+		_protection?: unknown,
+		pages?: unknown,
+		markup?: unknown
+	) => {
 		exports.calls.push({ kind: source.kind, name, password })
+		exports.pages.push(pages)
+		exports.markups.push(markup)
 
 		return Promise.resolve()
 	},
@@ -29,6 +41,12 @@ vi.mock("@/features/preview/lib/docxPdf", () => ({
 	}
 }))
 
+// Download as ▸ PDF, then every page in its dialog.
+async function choosePdf(): Promise<void> {
+	fireEvent.click(await screen.findByRole("menuitem", { name: "PDF document (.pdf)" }))
+	fireEvent.click(await screen.findByRole("button", { name: "Download" }))
+}
+
 const target: DocxPdfExportTarget = { fileName: "Report.docx", source: () => ({ kind: "file", bytes: new Uint8Array([1]) }) }
 
 function Harness({ exportTarget }: { exportTarget: DocxPdfExportTarget | null }) {
@@ -36,7 +54,10 @@ function Harness({ exportTarget }: { exportTarget: DocxPdfExportTarget | null })
 
 	return (
 		<TooltipProvider>
-			<DocxFileMenu onDownloadPdf={pdf.onDownloadPdf} />
+			<DocxFileMenu
+				onDownloadPdf={pdf.onDownloadPdf}
+				pdfProtected={pdf.pdfProtected}
+			/>
 			{pdf.prompt}
 		</TooltipProvider>
 	)
@@ -56,11 +77,132 @@ describe("the Word document's File menu", () => {
 
 		fireEvent.click(screen.getByRole("button", { name: "File" }))
 		fireEvent.click(await screen.findByRole("menuitem", { name: "Download as" }))
-		fireEvent.click(await screen.findByRole("menuitem", { name: "PDF document (.pdf)" }))
+		await choosePdf()
 
 		await waitFor(() => {
 			expect(exports.calls).toEqual([{ kind: "file", name: "Report.docx", password: undefined }])
 		})
+	})
+
+	it("exports the pages typed in Download as PDF's dialog, and none while they cannot be read", async () => {
+		exports.calls.length = 0
+		exports.pages.length = 0
+		render(
+			<PreviewDownloadableProvider
+				downloadable
+				onDownload={() => undefined}
+			>
+				<Harness exportTarget={target} />
+			</PreviewDownloadableProvider>
+		)
+
+		fireEvent.click(screen.getByRole("button", { name: "File" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Download as" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "PDF document (.pdf)" }))
+
+		const field = await screen.findByLabelText("Pages to include")
+		const submit = screen.getByRole("button", { name: "Download" })
+
+		fireEvent.change(field, { target: { value: "3-1" } })
+		expect(submit.hasAttribute("disabled")).toBe(true)
+		expect(screen.getByText("Enter page numbers such as 1-3, 7, 10-")).toBeTruthy()
+
+		fireEvent.change(field, { target: { value: "5, 2-3" } })
+		fireEvent.click(submit)
+
+		await waitFor(() => {
+			expect(exports.pages).toEqual([
+				[
+					{ first: 2, last: 3 },
+					{ first: 5, last: 5 }
+				]
+			])
+		})
+	})
+
+	it("offers the document showing markup as the review mode shows it, only for a document with markup", async () => {
+		exports.markups.length = 0
+
+		const { unmount } = render(
+			<PreviewDownloadableProvider
+				downloadable
+				onDownload={() => undefined}
+			>
+				<Harness exportTarget={{ ...target, markup: () => "all" }} />
+			</PreviewDownloadableProvider>
+		)
+
+		fireEvent.click(screen.getByRole("button", { name: "File" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Download as" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "PDF document (.pdf)" }))
+		fireEvent.click(await screen.findByRole("radio", { name: "Document showing markup" }))
+		fireEvent.click(screen.getByRole("button", { name: "Download" }))
+
+		await waitFor(() => {
+			expect(exports.markups).toEqual(["all"])
+		})
+		unmount()
+
+		render(
+			<PreviewDownloadableProvider
+				downloadable
+				onDownload={() => undefined}
+			>
+				<Harness exportTarget={target} />
+			</PreviewDownloadableProvider>
+		)
+
+		fireEvent.click(screen.getByRole("button", { name: "File" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Download as" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "PDF document (.pdf)" }))
+		await screen.findByLabelText("Pages to include")
+
+		expect(screen.queryByRole("radio", { name: "Document showing markup" })).toBeNull()
+		fireEvent.click(screen.getByRole("button", { name: "Download" }))
+
+		await waitFor(() => {
+			expect(exports.markups).toEqual(["all", undefined])
+		})
+	})
+
+	it("offers PDF/A beside the PDF, off until chosen, and never for a protected document", async () => {
+		const { unmount } = render(
+			<PreviewDownloadableProvider
+				downloadable
+				onDownload={() => undefined}
+			>
+				<Harness exportTarget={target} />
+			</PreviewDownloadableProvider>
+		)
+
+		fireEvent.click(screen.getByRole("button", { name: "File" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Download as" }))
+
+		const pdfa = await screen.findByRole("menuitemcheckbox", { name: "PDF/A (archival)" })
+
+		expect(pdfa.getAttribute("aria-checked")).toBe("false")
+		fireEvent.click(pdfa)
+		await waitFor(() => {
+			expect(officeViewSettings().pdfa).toBe(true)
+		})
+		unmount()
+
+		render(
+			<PreviewDownloadableProvider
+				downloadable
+				onDownload={() => undefined}
+			>
+				<Harness exportTarget={{ ...target, encryptedFile: new Uint8Array([0xd0, 0xcf]) }} />
+			</PreviewDownloadableProvider>
+		)
+
+		fireEvent.click(screen.getByRole("button", { name: "File" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Download as" }))
+
+		const locked = await screen.findByRole("menuitemcheckbox", { name: "PDF/A (archival)" })
+
+		expect(locked.getAttribute("aria-checked")).toBe("false")
+		expect(locked.getAttribute("aria-disabled")).toBe("true")
 	})
 
 	it("is not offered where the file may not be downloaded, nor in the trash", () => {
@@ -98,7 +240,7 @@ describe("the Word document's File menu", () => {
 
 		fireEvent.click(screen.getByRole("button", { name: "File" }))
 		fireEvent.click(await screen.findByRole("menuitem", { name: "Download as" }))
-		fireEvent.click(await screen.findByRole("menuitem", { name: "PDF document (.pdf)" }))
+		await choosePdf()
 
 		const field = await screen.findByLabelText("Document password")
 
@@ -135,7 +277,7 @@ describe("the Word document's File menu", () => {
 
 		fireEvent.click(screen.getByRole("button", { name: "File" }))
 		fireEvent.click(await screen.findByRole("menuitem", { name: "Download as" }))
-		fireEvent.click(await screen.findByRole("menuitem", { name: "PDF document (.pdf)" }))
+		await choosePdf()
 		// SASLprep prohibits control characters (RFC 4013 §2.3, RFC 3454 C.2.1).
 		fireEvent.change(await screen.findByLabelText("Document password"), { target: { value: "right\u0007" } })
 		fireEvent.click(screen.getByRole("button", { name: "Download PDF" }))
@@ -182,7 +324,7 @@ describe("the Word document's File menu", () => {
 
 		fireEvent.click(screen.getByRole("button", { name: "File" }))
 		fireEvent.click(await screen.findByRole("menuitem", { name: "Download as" }))
-		fireEvent.click(await screen.findByRole("menuitem", { name: "PDF document (.pdf)" }))
+		await choosePdf()
 		fireEvent.change(await screen.findByLabelText("Document password"), { target: { value: "not it" } })
 		fireEvent.click(screen.getByRole("button", { name: "Download PDF" }))
 
@@ -222,7 +364,7 @@ describe("the Word document's File menu", () => {
 
 		fireEvent.click(screen.getByRole("button", { name: "File" }))
 		fireEvent.click(await screen.findByRole("menuitem", { name: "Download as" }))
-		fireEvent.click(await screen.findByRole("menuitem", { name: "PDF document (.pdf)" }))
+		await choosePdf()
 		fireEvent.change(await screen.findByLabelText("Document password"), { target: { value: "right" } })
 		fireEvent.click(screen.getByRole("button", { name: "Download PDF" }))
 

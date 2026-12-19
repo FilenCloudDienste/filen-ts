@@ -3,6 +3,7 @@ import { EditorState, TextSelection, type Selection, type Transaction } from "pr
 import { Mapping, ReplaceStep, Transform, type Step } from "prosemirror-transform"
 import type { TextBodyProps } from "../../../../core/drawingml/index"
 import {
+	carryMovedRuns,
 	selectionParaProps,
 	selectionRunProps,
 	type TextCommand,
@@ -17,7 +18,6 @@ import {
 	type TextBody
 } from "../../../../core/presentation/model"
 import type { TextPage, TextSeed } from "../../../../core/presentation/output"
-import { editableParagraphs } from "../../../../core/presentation/text/editable"
 import { bodyToDoc, docToBody, presentationTextSchema } from "../../../../core/presentation/text/schema"
 import type { TextSpelling } from "../../../../core/presentation/text/spelling"
 import type { MeasureCache } from "../../../../core/text/index"
@@ -82,37 +82,13 @@ export interface TextEditListener {
 	(): void
 }
 
-// Paragraph defaults by level from a seed's resolved paragraphs (one per paragraph the editor shows, so a body
-// without paragraphs has its empty one's): per level, the resolved props of the paragraph at that level that writes
-// the fewest of its own (closest to the chain); levels no paragraph uses take the nearest lower one's.
+// Paragraph defaults by level: the seed's chain, without any paragraph's own a:pPr (a paragraph's own properties
+// never stand in for its level's). The seed's level formatting carried on its text goes along (a level change
+// trades it).
 export function defaultsOf(seed: TextSeed): TextDefaults {
-	const byLevel: (ParaProps | undefined)[] = []
-	const owned: number[] = []
-
-	editableParagraphs(seed.body).forEach((paragraph, index) => {
-		const resolved = seed.resolved[index]
-
-		if (resolved === undefined) return
-
-		const level = Math.max(0, Math.min(8, paragraph.pPr.lvl ?? 0))
-		const own = Object.keys(paragraph.pPr).length
-
-		if (byLevel[level] === undefined || own < (owned[level] ?? Infinity)) {
-			byLevel[level] = resolved.pPr
-			owned[level] = own
-		}
-	})
-
 	return {
-		paragraph: level => {
-			for (let at = Math.max(0, Math.min(8, level)); at >= 0; at--) {
-				const props = byLevel[at]
-
-				if (props !== undefined) return props
-			}
-
-			return byLevel.find(props => props !== undefined) ?? {}
-		}
+		...(seed.levels === undefined ? {} : { carried: seed.levels }),
+		paragraph: level => seed.chain[Math.max(0, Math.min(8, level))] ?? {}
 	}
 }
 
@@ -235,8 +211,11 @@ export class TextEditController {
 	// A transaction from the input sink or a command. `typing` (inserting and deleting text) continues the current
 	// burst while it is adjacent to the last typing and less than TYPING_GROUP_MS after it; anything else starts the
 	// next, with the changes before it sent as their own step.
-	dispatch(tr: Transaction, typing = false): void {
+	dispatch(transaction: Transaction, typing = false): void {
 		if (this.closed) return
+
+		// Characters moved into a paragraph of another level take that level's carried formatting.
+		const tr = carryMovedRuns(transaction, this.defaults)
 
 		if (!tr.docChanged) {
 			this.state = this.state.apply(tr)

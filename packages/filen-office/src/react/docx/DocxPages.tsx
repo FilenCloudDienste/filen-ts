@@ -14,8 +14,8 @@ import type { DocxLinkTarget, DocxPageData, DocxSessionApi } from "../../dom/doc
 import { matchTop, type DocxFindMatch } from "./find"
 import type { DocxMediaCache } from "./media"
 import { paintObjects, type DocxObjectLabels } from "./paint/objects"
-import { paintPage, type PaintedPage } from "./paint/page"
-import type { DocxDocument, DocxTables } from "./store"
+import { KASHIDA_CLASS, paintPage, type PaintedPage } from "./paint/page"
+import { pageColorStyle, type DocxDocument, type DocxTables } from "./store"
 import { anchoredScrollTop, pageAt, pageLeft, readViewport, stackPages, type PageLayout, type PagesViewport } from "./viewport"
 
 // The page list: scroll height from the page sizes, only the pages in view (plus `overscan` on each side)
@@ -389,7 +389,7 @@ export function DocxPages({
 		>
 			<div
 				className="fo-docx-pages-content"
-				style={{ height: layout.total, width: layout.contentWidth }}
+				style={{ height: layout.total, width: layout.contentWidth, ...pageColorStyle(document.pageColor) }}
 			>
 				{pages}
 				{overlay === undefined ? null : (
@@ -423,9 +423,13 @@ interface DocxPageViewProps {
 	readonly highlights: Highlights | null
 }
 
-// The text node and offset holding character `offset` of an element's text, walking nested spans.
+// The text node and offset holding character `offset` of an element's text, walking nested spans (the tatweels
+// kashida justification draws are no text of the document).
 function textPosition(element: HTMLElement, offset: number, end: boolean): { node: Node; offset: number } | undefined {
-	const walker = element.ownerDocument.createTreeWalker(element, NodeFilter.SHOW_TEXT)
+	const walker = element.ownerDocument.createTreeWalker(element, NodeFilter.SHOW_TEXT, {
+		acceptNode: node =>
+			node.parentElement?.classList.contains(KASHIDA_CLASS) === true ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
+	})
 	let remaining = offset
 	let last: Node | undefined
 

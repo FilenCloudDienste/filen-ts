@@ -3,14 +3,28 @@ import { numFmtProblem, unwritableText } from "../../sheet/numfmt/edit"
 import { NodeKind, XmlEditor, decodeUtf8, escapeAttribute, escapeText, type XmlDocument } from "../../xml/index"
 import {
 	AXIS_ELEMENTS,
+	ERROR_VALUE_TYPES,
+	FILL_ELEMENTS,
+	FILLED_PLOTS,
+	LINE_DASHES,
+	MARKER_SYMBOLS,
+	RGB,
+	TRENDLINE_TYPES,
 	axisNodes,
 	chartRoot,
+	fillOf,
+	plotFilled,
 	plotNodes,
 	val,
+	type ChartErrorBarType,
+	type ChartErrorValueType,
 	type ChartGrouping,
 	type ChartLabelPosition,
 	type ChartLabels,
 	type ChartLegendPosition,
+	type ChartLineDash,
+	type ChartMarkerSymbol,
+	type ChartTrendlineType,
 	type ChartType
 } from "./model"
 import { CHART_STRICT_NAMESPACE } from "./parts"
@@ -21,6 +35,39 @@ import { CHART_STRICT_NAMESPACE } from "./parts"
 // ("chartUnsupported"), so nothing a later Office version wrote is lost or left inconsistent.
 
 export type ChartEditType = Exclude<ChartType, "radar" | "other">
+// What a sheet's chart can be made or changed to: radar charts too.
+export type SheetChartType = ChartEditType | "radar"
+
+// A series' look; each field given is set, null makes it automatic.
+export interface ChartSeriesFormatPatch {
+	// RRGGBB: the fill of a series drawn as areas, the line (and markers) of the others.
+	readonly color?: string | null
+	// Its line, a filled series' border: "none" draws none.
+	readonly dash?: ChartLineDash | "none" | null
+	// Points.
+	readonly width?: number | null
+	// Line, scatter and radar series only.
+	readonly marker?: ChartMarkerSymbol | null
+	readonly markerSize?: number | null
+}
+
+export interface ChartTrendlinePatch {
+	readonly type: ChartTrendlineType
+	// Polynomial order (2-6) and moving average period (2-255).
+	readonly order?: number
+	readonly period?: number
+	// Periods forecast forward and backward (not for a moving average); null none.
+	readonly forward?: number | null
+	readonly backward?: number | null
+}
+
+export interface ChartErrorBarsPatch {
+	readonly type: ChartErrorBarType
+	readonly valueType: Exclude<ChartErrorValueType, "cust">
+	// The fixed value, percentage or number of standard deviations (none for the standard error).
+	readonly value?: number
+	readonly endCap: boolean
+}
 
 export interface ChartAxisPatch {
 	readonly min?: number | null
@@ -36,7 +83,7 @@ export interface ChartAxisPatch {
 }
 
 export type SheetChartEdit =
-	| { readonly kind: "type"; readonly plot: number; readonly type: ChartEditType; readonly grouping?: ChartGrouping }
+	| { readonly kind: "type"; readonly plot: number; readonly type: SheetChartType; readonly grouping?: ChartGrouping }
 	// "" shows the automatic title; null removes it.
 	| { readonly kind: "title"; readonly text: string | null }
 	| { readonly kind: "legend"; readonly position: ChartLegendPosition | null }
@@ -64,6 +111,13 @@ export type SheetChartEdit =
 			readonly categories?: string | null
 			readonly values?: string
 	  }
+	| { readonly kind: "series.format"; readonly series: number; readonly id?: number; readonly format: ChartSeriesFormatPatch }
+	// The series' first trendline set (or one added); null removes them all.
+	| { readonly kind: "series.trendline"; readonly series: number; readonly id?: number; readonly trendline: ChartTrendlinePatch | null }
+	// The series' error bars along the value axis (y of a scatter series) set; null removes them.
+	| { readonly kind: "series.errorBars"; readonly series: number; readonly id?: number; readonly errorBars: ChartErrorBarsPatch | null }
+	// A built-in chart style (1-48): its colours replace the series' own.
+	| { readonly kind: "style"; readonly style: number }
 
 type ChartEditRefusal = "chartUnsupported" | "chartValue" | "formula" | "tooLarge"
 
@@ -324,18 +378,16 @@ const SERIES_KIND: Readonly<Record<string, SeriesKind>> = {
 	radarChart: "radar"
 }
 
-const TARGET_ELEMENT: Readonly<Record<ChartEditType, string>> = {
+const TARGET_ELEMENT: Readonly<Record<SheetChartType, string>> = {
 	column: "barChart",
 	bar: "barChart",
 	line: "lineChart",
 	area: "areaChart",
 	pie: "pieChart",
 	doughnut: "doughnutChart",
-	scatter: "scatterChart"
+	scatter: "scatterChart",
+	radar: "radarChart"
 }
-
-// Plot kinds whose series are areas of colour (their spPr is a fill) rather than lines and points.
-const FILLED: ReadonlySet<string> = new Set(["bar", "area", "pie"])
 
 // Where data labels may sit (ST_DLblPos), by plot (Excel's "Label Position" choices; others make Excel repair the file).
 export function labelPositions(type: ChartType, grouping: ChartGrouping | null): readonly ChartLabelPosition[] {
@@ -878,6 +930,481 @@ function moveSeries(context: Context, plot: number, from: number, to: number): v
 	})
 }
 
+// --- Series look ---
+
+// a:spPr and a:ln children by slot (CT_ShapeProperties, CT_LineProperties), the fill choice one slot.
+const SHAPE_ORDER: readonly string[] = ["xfrm", "custGeom", "prstGeom", "fill", "ln", "effectLst", "effectDag", "scene3d", "sp3d", "extLst"]
+const LINE_ORDER: readonly string[] = ["fill", "dash", "join", "headEnd", "tailEnd", "extLst"]
+const MARKER_ORDER: readonly string[] = ["symbol", "size", "spPr", "extLst"]
+const TRENDLINE_ORDER: readonly string[] = [
+	"name",
+	"spPr",
+	"trendlineType",
+	"order",
+	"period",
+	"forward",
+	"backward",
+	"intercept",
+	"dispRSqr",
+	"dispEq",
+	"trendlineLbl",
+	"extLst"
+]
+const ERROR_BARS_ORDER: readonly string[] = ["errDir", "errBarType", "errValType", "noEndCap", "plus", "minus", "val", "spPr", "extLst"]
+const ERROR_TYPES: ReadonlySet<string> = new Set(["both", "plus", "minus"])
+
+interface LinePatch {
+	readonly color?: string | null
+	readonly dash?: ChartLineDash | "none" | null
+	readonly width?: number | null
+}
+
+// The DrawingML main prefix (with its colon) to write at `node`, and the declaration it needs there when the part
+// binds none.
+function mainPrefix(context: Context, node: number): { readonly a: string; readonly declaration: string } {
+	const namespaces = context.reader.namespaces
+	const bound = namespaces.prefixFor(node, context.main)
+
+	if (bound !== undefined) return { a: bound === "" ? "" : `${bound}:`, declaration: "" }
+
+	const scope = namespaces.inScope(node)
+	let prefix = "a"
+
+	for (let n = 0; scope.has(prefix); n++) prefix = `a${String(n)}`
+
+	return { a: `${prefix}:`, declaration: ` xmlns:${prefix}="${escapeAttribute(context.main)}"` }
+}
+
+function slotOf(local: string, line: boolean): string {
+	if (FILL_ELEMENTS.has(local)) return "fill"
+	if (line && (local === "prstDash" || local === "custDash")) return "dash"
+	if (line && (local === "round" || local === "bevel" || local === "miter")) return "join"
+
+	return local
+}
+
+// An element's children as written, by slot; anything the schema does not put there refuses.
+function slots(context: Context, node: number, group: D, order: readonly string[], line: boolean, what: string): Map<string, string> {
+	const out = new Map<string, string>()
+
+	for (const child of children(context, node)) {
+		const slot = slotOf(context.reader.local(child), line)
+
+		if (context.reader.group(child) !== group || !order.includes(slot)) refuse(what)
+
+		out.set(slot, (out.get(slot) ?? "") + raw(context, child))
+	}
+
+	return out
+}
+
+function ordered(order: readonly string[], parts: ReadonlyMap<string, string>): string {
+	let out = ""
+
+	for (const slot of order) out += parts.get(slot) ?? ""
+
+	return out
+}
+
+function solidFill(a: string, rgb: string): string {
+	return `<${a}solidFill><${a}srgbClr val="${rgb.toUpperCase()}"/></${a}solidFill>`
+}
+
+function isNoFill(context: Context, owner: number): boolean {
+	const fill = fillOf(context.reader, owner)
+
+	return fill >= 0 && context.reader.local(fill) === "noFill"
+}
+
+// An a:ln with `patch` applied; null when nothing is left. A line set to none stays so when only its colour changes
+// (a series of markers only takes the colour on its markers).
+function lineMarkup(context: Context, ln: number, a: string, patch: LinePatch): string | null {
+	const parts = ln < 0 ? new Map<string, string>() : slots(context, ln, D.A, LINE_ORDER, true, "line")
+	let hidden = isNoFill(context, ln)
+
+	if (patch.dash !== undefined) {
+		if (patch.dash === "none") {
+			hidden = true
+			parts.set("fill", `<${a}noFill/>`)
+			parts.delete("dash")
+		} else {
+			if (hidden) parts.delete("fill")
+
+			hidden = false
+
+			if (patch.dash === null) parts.delete("dash")
+			else parts.set("dash", `<${a}prstDash val="${patch.dash}"/>`)
+		}
+	}
+
+	if (patch.color !== undefined && !hidden) {
+		if (patch.color === null) parts.delete("fill")
+		else parts.set("fill", solidFill(a, patch.color))
+	}
+
+	let attributes = ""
+
+	for (const attribute of ln < 0 ? [] : context.document.attributes(ln))
+		if (attribute.name !== "w" || patch.width === undefined) attributes += ` ${attribute.name}="${escapeAttribute(attribute.value)}"`
+
+	if (patch.width !== undefined && patch.width !== null) attributes += ` w="${String(Math.round(patch.width * 12700))}"`
+
+	const body = ordered(LINE_ORDER, parts)
+
+	if (body === "" && attributes.trim() === "") return null
+
+	const name = ln < 0 ? `${a}ln` : context.document.name(ln)
+
+	return `<${name}${attributes}>${body}</${name}>`
+}
+
+// A c:spPr (in `owner`) with its fill and line changed: a fill of null removes the colour (`keepNone`: "no fill"
+// stays). Null when nothing is left.
+function shapeMarkup(
+	context: Context,
+	owner: number,
+	spPr: number,
+	fill: string | null | undefined,
+	line: LinePatch | undefined,
+	keepNone: boolean
+): string | null {
+	const { a, declaration } = mainPrefix(context, spPr >= 0 ? spPr : owner)
+	const parts = spPr < 0 ? new Map<string, string>() : slots(context, spPr, D.A, SHAPE_ORDER, false, "shape properties")
+
+	if (fill !== undefined) {
+		if (fill !== null) parts.set("fill", solidFill(a, fill))
+		else if (!(keepNone && isNoFill(context, spPr))) parts.delete("fill")
+	}
+
+	if (line !== undefined) {
+		const markup = lineMarkup(context, context.reader.child(spPr, D.A, "ln"), a, line)
+
+		if (markup === null) parts.delete("ln")
+		else parts.set("ln", markup)
+	}
+
+	const body = ordered(SHAPE_ORDER, parts)
+
+	if (body === "") return null
+
+	const tag = spPr >= 0 ? startTag(context, spPr) : `<${context.c}spPr>`
+	const name = spPr >= 0 ? context.document.name(spPr) : `${context.c}spPr`
+
+	return `${declaration === "" ? tag : `${tag.slice(0, -1)}${declaration}>`}${body}</${name}>`
+}
+
+function markerMarkup(context: Context, series: number, patch: ChartSeriesFormatPatch, keepNone: boolean): string | null {
+	const marker = chartChild(context, series, "marker")
+
+	if (marker >= 0) checkExtensions(context, marker, "marker")
+
+	const parts = marker < 0 ? new Map<string, string>() : slots(context, marker, D.C, MARKER_ORDER, false, "marker")
+
+	if (patch.marker !== undefined) {
+		if (patch.marker === null) parts.delete("symbol")
+		else parts.set("symbol", valElement(context, "symbol", patch.marker))
+	}
+
+	if (patch.markerSize !== undefined) {
+		if (patch.markerSize === null) parts.delete("size")
+		else parts.set("size", valElement(context, "size", patch.markerSize))
+	}
+
+	if (patch.color !== undefined) {
+		const markup = shapeMarkup(
+			context,
+			marker >= 0 ? marker : series,
+			chartChild(context, marker, "spPr"),
+			patch.color,
+			{ color: patch.color },
+			keepNone
+		)
+
+		if (markup === null) parts.delete("spPr")
+		else parts.set("spPr", markup)
+	}
+
+	const body = ordered(MARKER_ORDER, parts)
+
+	if (body === "") return null
+
+	return marker >= 0
+		? `${startTag(context, marker)}${body}</${context.document.name(marker)}>`
+		: `<${context.c}marker>${body}</${context.c}marker>`
+}
+
+function checkFormat(patch: ChartSeriesFormatPatch): void {
+	const { color, dash, width, marker, markerSize } = patch
+
+	if (color !== undefined && color !== null && !RGB.test(color)) refuse("series colour", "chartValue")
+	if (dash !== undefined && dash !== null && dash !== "none" && !LINE_DASHES.has(dash)) refuse("line dash", "chartValue")
+	if (width !== undefined && width !== null && !(Number.isFinite(width) && width > 0 && width <= 1584)) refuse("line width", "chartValue")
+	if (marker !== undefined && marker !== null && !MARKER_SYMBOLS.has(marker)) refuse("marker", "chartValue")
+	if (markerSize !== undefined && markerSize !== null && !(Number.isInteger(markerSize) && markerSize >= 2 && markerSize <= 72))
+		refuse("marker size", "chartValue")
+}
+
+// `reset`: the chart style's colours replace the series' own (a slice's colour included; lines and fills set to none
+// stay so).
+function editSeriesFormat(context: Context, plot: number, series: number, patch: ChartSeriesFormatPatch, reset: boolean): void {
+	const element = context.reader.local(plot)
+	const kind = SERIES_KIND[element]
+	const order = SERIES_ORDER[kind ?? ""]
+
+	if (kind === undefined || order === undefined) refuse(`series of ${element}`)
+
+	checkExtensions(context, series, "series")
+	checkFormat(patch)
+
+	const filled = plotFilled(context.reader, plot)
+	const lined = !filled && (kind === "line" || kind === "scatter" || kind === "radar")
+
+	// Slices take their colours from the chart style (c:varyColors) or each point's own.
+	if (patch.color !== undefined && kind === "pie" && !reset) refuse("colour of a pie series")
+	if ((patch.marker !== undefined || patch.markerSize !== undefined) && !lined) refuse("markers")
+
+	const line: LinePatch = {
+		...(lined && patch.color !== undefined ? { color: patch.color } : {}),
+		...(patch.dash === undefined ? {} : { dash: patch.dash }),
+		...(patch.width === undefined ? {} : { width: patch.width })
+	}
+	const touchesLine = line.color !== undefined || line.dash !== undefined || line.width !== undefined
+
+	if ((filled && patch.color !== undefined) || touchesLine)
+		setChild(
+			context,
+			series,
+			order,
+			"spPr",
+			shapeMarkup(
+				context,
+				series,
+				chartChild(context, series, "spPr"),
+				filled ? patch.color : undefined,
+				touchesLine ? line : undefined,
+				reset
+			)
+		)
+
+	if (lined && (patch.marker !== undefined || patch.markerSize !== undefined || patch.color !== undefined))
+		setChild(context, series, order, "marker", markerMarkup(context, series, patch, reset))
+
+	if (!reset || patch.color !== null) return
+
+	// Points' own colours (c:dPt spPr) go too.
+	for (const point of context.reader.children(series, D.C, "dPt")) {
+		const spPr = chartChild(context, point, "spPr")
+
+		if (spPr < 0) continue
+
+		checkExtensions(context, point, "data point")
+
+		const markup = shapeMarkup(context, point, spPr, filled ? null : undefined, lined ? { color: null } : undefined, true)
+
+		if (markup === null) context.editor.remove(spPr)
+		else context.editor.replace(spPr, markup)
+	}
+}
+
+// Plots that take trendlines and error bars: 2-D bar, line, area and scatter plots.
+function analysisKind(context: Context, plot: number, what: string): { kind: SeriesKind; order: readonly string[] } {
+	const element = context.reader.local(plot)
+	const kind = SERIES_KIND[element]
+	const order = SERIES_ORDER[kind ?? ""]
+
+	if (
+		kind === undefined ||
+		order === undefined ||
+		!(kind === "bar" || kind === "line" || kind === "area" || kind === "scatter") ||
+		element.includes("3D")
+	)
+		refuse(`${what} on ${element}`)
+
+	return { kind, order }
+}
+
+function keptChildren(context: Context, node: number, local: string): string {
+	return node < 0
+		? ""
+		: context.reader
+				.children(node, D.C, local)
+				.map(child => raw(context, child))
+				.join("")
+}
+
+function wholeIn(value: number | undefined, low: number, high: number, fallback: number, what: string): number {
+	const out = value ?? fallback
+
+	if (!(Number.isInteger(out) && out >= low && out <= high)) refuse(what, "chartValue")
+
+	return out
+}
+
+function editTrendline(context: Context, plot: number, series: number, patch: ChartTrendlinePatch | null): void {
+	const { order } = analysisKind(context, plot, "trendline")
+	const { grouping } = plotType(context, plot)
+
+	// Excel draws none on stacked plots (a type change drops them there).
+	if (grouping === "stacked" || grouping === "percentStacked") refuse("trendline on a stacked plot")
+
+	checkExtensions(context, series, "series")
+
+	const existing = context.reader.children(series, D.C, "trendline")
+
+	if (patch === null) {
+		for (const node of existing) context.editor.remove(node)
+
+		return
+	}
+
+	if (!TRENDLINE_TYPES.has(patch.type)) refuse("trendline type", "chartValue")
+
+	const first = existing[0] ?? -1
+	const sameType = first >= 0 && (val(context.reader, first, "trendlineType") ?? "linear") === patch.type
+	// A patch without an order or period keeps the trendline's own while its type stays; 2 otherwise.
+	const ownWhole = (local: string, low: number, high: number): number => {
+		const value = sameType ? Number(val(context.reader, first, local)) : Number.NaN
+
+		return Number.isInteger(value) && value >= low && value <= high ? value : 2
+	}
+	const moving = patch.type === "movingAvg"
+	const polynomialOrder = patch.type === "poly" ? wholeIn(patch.order, 2, 6, ownWhole("order", 2, 6), "trendline order") : null
+	const period = moving ? wholeIn(patch.period, 2, 255, ownWhole("period", 2, 255), "trendline period") : null
+
+	for (const forecast of [patch.forward, patch.backward])
+		if (forecast !== undefined && forecast !== null && !(Number.isFinite(forecast) && forecast >= 0)) refuse("forecast", "chartValue")
+
+	if (first >= 0) {
+		checkExtensions(context, first, "trendline")
+		slots(context, first, D.C, TRENDLINE_ORDER, false, "trendline")
+	}
+
+	const kept = (local: string): string => keptChildren(context, first, local)
+	const forecast = (local: "forward" | "backward", value: number | null | undefined): string =>
+		moving ? "" : value === undefined ? kept(local) : value === null ? "" : valElement(context, local, value)
+	// A moving average shows no equation or R² (Excel refuses them there); the intercept is set for these fits only.
+	const display = moving
+		? valElement(context, "dispRSqr", 0) + valElement(context, "dispEq", 0)
+		: (kept("dispRSqr") || valElement(context, "dispRSqr", 0)) + (kept("dispEq") || valElement(context, "dispEq", 0))
+	const intercept = patch.type === "linear" || patch.type === "exp" || patch.type === "poly" ? kept("intercept") : ""
+	const body =
+		kept("name") +
+		kept("spPr") +
+		valElement(context, "trendlineType", patch.type) +
+		(polynomialOrder === null ? "" : valElement(context, "order", polynomialOrder)) +
+		(period === null ? "" : valElement(context, "period", period)) +
+		forecast("forward", patch.forward) +
+		forecast("backward", patch.backward) +
+		intercept +
+		display +
+		(moving ? "" : kept("trendlineLbl")) +
+		kept("extLst")
+
+	if (first >= 0) context.editor.replace(first, `${startTag(context, first)}${body}</${context.document.name(first)}>`)
+	else insertChild(context, series, order, "trendline", `<${context.c}trendline>${body}</${context.c}trendline>`)
+}
+
+const ERROR_DEFAULTS: Readonly<Record<string, number>> = { fixedVal: 1, percentage: 5, stdDev: 1 }
+
+function editErrorBars(context: Context, plot: number, series: number, patch: ChartErrorBarsPatch | null): void {
+	const { kind, order } = analysisKind(context, plot, "error bars")
+
+	checkExtensions(context, series, "series")
+
+	const scatter = kind === "scatter"
+	const nodes = context.reader.children(series, D.C, "errBars")
+	const target = scatter ? nodes.find(node => (val(context.reader, node, "errDir") ?? "y") === "y") : nodes[0]
+
+	if (patch === null) {
+		if (target !== undefined) context.editor.remove(target)
+
+		return
+	}
+
+	const valueType: string = patch.valueType
+
+	// Custom values read from cells of their own, which this edit does not write.
+	if (!ERROR_TYPES.has(patch.type) || valueType === "cust" || !ERROR_VALUE_TYPES.has(valueType)) refuse("error bars", "chartValue")
+
+	const value = patch.valueType === "stdErr" ? null : (patch.value ?? ERROR_DEFAULTS[patch.valueType] ?? 1)
+
+	if (value !== null && !(Number.isFinite(value) && value >= 0 && (patch.valueType !== "stdDev" || value > 0)))
+		refuse("error amount", "chartValue")
+
+	const node = target ?? -1
+
+	if (node >= 0) {
+		checkExtensions(context, node, "error bars")
+		slots(context, node, D.C, ERROR_BARS_ORDER, false, "error bars")
+	}
+
+	const body =
+		(scatter ? valElement(context, "errDir", "y") : keptChildren(context, node, "errDir")) +
+		valElement(context, "errBarType", patch.type) +
+		valElement(context, "errValType", patch.valueType) +
+		valElement(context, "noEndCap", patch.endCap ? 0 : 1) +
+		(value === null ? "" : valElement(context, "val", value)) +
+		keptChildren(context, node, "spPr") +
+		keptChildren(context, node, "extLst")
+
+	if (node >= 0) context.editor.replace(node, `${startTag(context, node)}${body}</${context.document.name(node)}>`)
+	else insertChild(context, series, order, "errBars", `<${context.c}errBars>${body}</${context.c}errBars>`)
+}
+
+// Children of c:chartSpace c:style goes before (CT_ChartSpace).
+const AFTER_STYLE: ReadonlySet<string> = new Set(["clrMapOvr", "pivotSource", "protection", "chart"])
+
+function editStyle(context: Context, space: number, plots: readonly number[], style: number): void {
+	if (!(Number.isInteger(style) && style >= 1 && style <= 48)) refuse("chart style", "chartValue")
+
+	const reader = context.reader
+	const document = context.document
+	let found = false
+	let before = -1
+
+	for (const child of children(context, space)) {
+		const group = reader.group(child)
+		const local = reader.local(child)
+
+		if (group === D.C && AFTER_STYLE.has(local)) {
+			before = child
+
+			break
+		}
+
+		if (group === D.C && local === "style") {
+			context.editor.setAttribute(child, "val", String(style))
+			found = true
+		} else if (group === D.MC) {
+			// Office writes c14:style (100 higher) with c:style as its fallback.
+			const end = document.end(child)
+
+			for (let node = child + 1; node < document.count && document.start(node) < end; node++) {
+				if (document.kind(node) !== NodeKind.Element || reader.local(node) !== "style") continue
+
+				const own = reader.group(node)
+
+				if (own === D.C || own === D.C14) {
+					context.editor.setAttribute(node, "val", String(own === D.C14 ? style + 100 : style))
+					found = true
+				}
+			}
+		}
+	}
+
+	if (!found) {
+		if (before < 0) refuse("chart part")
+
+		context.editor.insertBefore(before, valElement(context, "style", style))
+	}
+
+	for (const plot of plots) {
+		if (SERIES_KIND[reader.local(plot)] === undefined) continue
+
+		for (const series of reader.children(plot, D.C, "ser")) editSeriesFormat(context, plot, series, { color: null }, true)
+	}
+}
+
 // --- Type ---
 
 // A child element renamed (cat and xVal, val and yVal hold the same types).
@@ -918,9 +1445,9 @@ function withoutPositions(context: Context, node: number): string {
 	return out + decodeUtf8(bytes.subarray(at))
 }
 
-function convertSeries(context: Context, series: number, from: string, to: string, stacked: boolean): string {
+// `sameFamily`: the series stay areas of colour, or lines and points (their spPr and points' colours keep their sense).
+function convertSeries(context: Context, series: number, from: string, to: string, stacked: boolean, sameFamily: boolean): string {
 	const order = SERIES_ORDER[to] ?? []
-	const sameFamily = FILLED.has(from) === FILLED.has(to)
 	const parts = new Map<string, string[]>()
 
 	checkExtensions(context, series, "series")
@@ -1045,7 +1572,7 @@ function editType(
 	plotArea: number,
 	plots: readonly number[],
 	index: number,
-	type: ChartEditType,
+	type: SheetChartType,
 	grouping: ChartGrouping | undefined
 ): void {
 	const plot = plots[index]
@@ -1086,7 +1613,10 @@ function editType(
 	// A new grouping allows other positions (outEnd is for clustered bars only): they go, as on a new kind.
 	const labels =
 		plotLabels < 0 ? "" : changedKind || groupingIn !== groupingOut ? withoutPositions(context, plotLabels) : raw(context, plotLabels)
-	const seriesMarkup = series.map(node => convertSeries(context, node, from, to, stacked)).join("")
+	const filledFrom = plotFilled(reader, plot)
+	// A radar plot keeps its style when it stays one; a new plot's style is written below.
+	const filledTo = target === element ? filledFrom : FILLED_PLOTS.has(target)
+	const seriesMarkup = series.map(node => convertSeries(context, node, from, to, stacked, filledFrom === filledTo)).join("")
 	const axisIds = reader.children(plot, D.C, "axId").map(node => reader.number(node, "val", -1))
 	const allAxes = axisNodes(reader, plotArea)
 	const byId = new Map(allAxes.map(axis => [reader.number(chartChild(context, axis, "axId"), "val", -1), axis] as const))
@@ -1163,7 +1693,11 @@ function editType(
 				? valElement(context, "grouping", groupingOut ?? "standard") + valElement(context, "varyColors", 0)
 				: target === "scatterChart"
 					? valElement(context, "scatterStyle", "lineMarker") + valElement(context, "varyColors", 0)
-					: valElement(context, "varyColors", 1)
+					: target === "radarChart"
+						? (target === element && chartChild(context, plot, "radarStyle") >= 0
+								? raw(context, chartChild(context, plot, "radarStyle"))
+								: valElement(context, "radarStyle", "marker")) + valElement(context, "varyColors", 0)
+						: valElement(context, "varyColors", 1)
 	const keep = (local: string, fallback: string): string => {
 		const node = chartChild(context, plot, local)
 
@@ -1266,6 +1800,27 @@ export function applyChartEdit(document: XmlDocument, edit: SheetChartEdit, host
 			editSeries(context, found.plot, found.series, edit)
 			break
 		}
+		case "series.format": {
+			const found = seriesOf(context, all, edit)
+
+			editSeriesFormat(context, found.plot, found.series, edit.format, false)
+			break
+		}
+		case "series.trendline": {
+			const found = seriesOf(context, all, edit)
+
+			editTrendline(context, found.plot, found.series, edit.trendline)
+			break
+		}
+		case "series.errorBars": {
+			const found = seriesOf(context, all, edit)
+
+			editErrorBars(context, found.plot, found.series, edit.errorBars)
+			break
+		}
+		case "style":
+			editStyle(context, space, plots, edit.style)
+			break
 	}
 
 	return context.editor.serialize()

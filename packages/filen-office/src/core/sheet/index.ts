@@ -43,7 +43,7 @@ export {
 	type CellView,
 	type SpreadsheetKind
 } from "./model/model"
-export { MAX_SHEET_CELLS, type AxisEdit } from "./model/edits"
+export type { AxisEdit } from "./model/edits"
 export {
 	cellName,
 	columnIndex,
@@ -120,8 +120,23 @@ export {
 export { parseTsv, pastedCells, pastedInputs, type GridClip, type PastedBlock } from "./clipboard/tsv"
 export { MAX_HTML_COPY_CELLS } from "./clipboard/html"
 export type { FillMode, SeriesOptions, SeriesRequest } from "./fill/series"
+export { DEFAULT_FILL_LISTS } from "./fill/series"
+export { sortByProblem } from "./sort/order"
 export type { SheetMoveCommand } from "./move/plan"
 export { splitText, type SheetDuplicateCount, type SheetSplitFormat, type SheetTextSplit } from "./data/tools"
+export { SUBTOTAL_FUNCTIONS } from "./data/subtotal"
+export { CONSOLIDATE_FUNCTIONS, type ConsolidateFunction } from "./data/consolidate"
+export {
+	SCENARIO_MAX_CELLS,
+	SCENARIO_MAX_NAME,
+	type SheetCellAt,
+	type SheetGoalSeek,
+	type SheetScenario,
+	type SheetScenarioCell,
+	type SheetScenarioInput,
+	type SheetScenarios,
+	type WhatIfProblem
+} from "./data/whatIf"
 export { TABLE_STYLE_GROUPS, tableExpansion, type SheetTableLayout, type SheetTablesLayout } from "./tables"
 export { gridMove, isTypedCharacter, type GridBounds } from "./grid/navigation"
 export { newSheetName, type CellEntry } from "./grid/gridEdits"
@@ -190,8 +205,44 @@ export {
 	type SheetFilterDate,
 	type SheetFilterOperator
 } from "./filter/criteria"
-export { FilterButton, type SheetFilterItem, type SheetFilterLayout, type SheetFilterRange, type SheetFilterValues } from "./filter/types"
+export {
+	FilterButton,
+	MAX_CELL_LOOKS,
+	type SheetCellIcon,
+	type SheetCellLooks,
+	type SheetFilterItem,
+	type SheetFilterLayout,
+	type SheetFilterRange,
+	type SheetFilterValues
+} from "./filter/types"
 export { CfBarFlag, ICON_SETS, iconCount, iconSetIndex, type IconSetName } from "./cf/layers"
+export { SPARKLINE_COLORS, SparklineColor, SparklineFlag, SparklineKindCode } from "./sparkline/layers"
+export type { SparklineKind } from "./sparkline/read"
+export type { SheetSparklineGroup } from "./sparkline/xlsx"
+export type { SparklineGroupPatch } from "../xlsx/edit/sparklines"
+export type { SheetSlicer, SheetSlicerItem, SheetSlicerLook, SheetTimeline } from "../xlsx/slicers/feature"
+export { MAX_SLICER_INSERT, type SheetSlicerSource } from "../xlsx/slicers/insert"
+export type { DateRange as SheetDateRange, TimelineLevel as SheetTimelineLevel } from "../xlsx/slicers/parts"
+export {
+	MAX_TIMELINE_PERIODS,
+	TIMELINE_PERIOD_WIDTH,
+	periodGroup,
+	periodLabel,
+	periodRange,
+	periodSelected,
+	selectionLabel,
+	timelinePeriods,
+	type TimelinePeriod,
+	type TimelineText
+} from "../xlsx/slicers/periods"
+export {
+	MAX_SHAPE_TEXT,
+	SHEET_SHAPE_GALLERY,
+	SHEET_WORDART_STYLES,
+	type SheetShapeGalleryGroup,
+	type SheetShapePreset,
+	type SheetWordArtStyle
+} from "../xlsx/drawings/shapes"
 export {
 	CF_CELL_OPERATORS,
 	CF_ICON_SETS,
@@ -223,6 +274,8 @@ export type { DvListItem } from "./dv/validate"
 export { MAX_VALIDATION_ERROR, MAX_VALIDATION_LIST, MAX_VALIDATION_PROMPT, MAX_VALIDATION_TITLE } from "../xlsx/edit/dv"
 export { quotedSheetName } from "../xlsx/edit/filter"
 export type { SheetDefinedName, SheetNameKey } from "../xlsx/edit/names"
+export type { SheetExternalLink } from "../xlsx/edit/externalLinks"
+export type { SheetCalcMode, SheetCalculation } from "../xlsx/edit/calculation"
 export {
 	BUILT_IN_NAME_PREFIX,
 	MAX_DEFINED_NAME,
@@ -257,6 +310,7 @@ export {
 	type SignaturePart
 } from "./functions/formulaEditing"
 export { autoSum, type AutoSumCells, type SheetAutoSum } from "./functions/autoSum"
+export { SHEET_TRACE_LIMIT, type SheetTraceArea } from "./audit/xlsx"
 export {
 	autoCompleteIndex,
 	autoCompletion,

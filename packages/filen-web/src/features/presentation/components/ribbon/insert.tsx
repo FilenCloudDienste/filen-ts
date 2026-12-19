@@ -15,7 +15,7 @@ export const insertGroups: PresentationGroups = context =>
 					width: 124,
 					priority: 5,
 					single: true,
-					content: <NewSlideControl />
+					content: <NewSlideControl ribbon={context.editor} />
 				}
 			]
 		: []

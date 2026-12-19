@@ -9,6 +9,32 @@ export const previewPptxEditor = {
 	previewPptxEditorSave: "Save",
 	/** Presentation editor — File menu item: downloads the file as it is saved in the drive */
 	previewPptxEditorDownload: "Download",
+	/** Presentation editor — File menu item: opens the dialog that adds a password needed to open the presentation */
+	previewPptxEditorProtect: "Encrypt with password…",
+	/** Presentation editor — File menu item on a password-protected presentation: opens the dialog that changes or removes its password */
+	previewPptxEditorProtectChange: "Change password…",
+	/** Encrypt with password dialog — title */
+	previewPptxEditorProtectTitle: "Encrypt with password",
+	/** Encrypt with password dialog — description */
+	previewPptxEditorProtectBody: "Anyone who opens the presentation will need this password. It can't be recovered if you forget it.",
+	/** Encrypt with password dialog — label of the new password */
+	previewPptxEditorProtectPassword: "Password",
+	/** Encrypt with password dialog — label of the field repeating the new password */
+	previewPptxEditorProtectConfirm: "Confirm password",
+	/** Encrypt with password dialog — error when the two passwords differ */
+	previewPptxEditorProtectMismatch: "The passwords don't match.",
+	/** Encrypt with password dialog — checkbox that shows the typed passwords */
+	previewPptxEditorProtectShow: "Show passwords",
+	/** Encrypt with password dialog — submit button */
+	previewPptxEditorProtectSubmit: "Encrypt",
+	/** Encrypt with password dialog — button on a protected presentation: saves it without a password from now on */
+	previewPptxEditorProtectRemove: "Remove password",
+	/** Toast — the password was set; the presentation is saved with it */
+	previewPptxEditorProtectDone: "The presentation will be saved with this password.",
+	/** Toast — the password was removed; the presentation is saved without one */
+	previewPptxEditorProtectRemoved: "The presentation will be saved without a password.",
+	/** Toast — the password could not be set or removed */
+	previewPptxEditorProtectFailed: "The password couldn't be changed.",
 	/** Presentation editor — File menu checkbox: saves changes by itself a while after the last one (the same setting as Settings → Documents) */
 	previewPptxEditorAutosave: "Save automatically",
 	/** Presentation editor — under the File menu's autosave checkbox when this presentation is too large to save by itself */
@@ -65,8 +91,78 @@ export const previewPptxEditor = {
 	previewPptxClipboardGone: "What you copied is no longer available. Copy it again.",
 	/** Toast — Paste refused: the copied pictures and media are too large to bring into this presentation */
 	previewPptxClipboardTooLarge: "What you copied is too large to paste here.",
+	/** Toast (loading) — slides copied from an OpenDocument or 97–2003 presentation are being converted before they are pasted */
+	previewPptxClipboardPreparing: "Preparing the slides to paste…",
 	/** Toast — a ribbon or menu Cut, Copy or Paste the browser blocked; {{shortcut}} is the keyboard shortcut that still works, e.g. "Ctrl+V" */
 	previewPptxClipboardBlocked: "The browser blocked the clipboard. Press {{shortcut}} instead.",
+	/** Ribbon menu button (Home ▸ Clipboard, beside Paste) — opens the paste options: Paste and Paste Special */
+	previewPptxPasteOptions: "Paste options",
+	/** Menu item (Home ▸ Clipboard ▸ Paste options) — opens a dialog to choose how the clipboard's content is pasted */
+	previewPptxPasteSpecialMenu: "Paste special…",
+	/** Dialog title — choosing how the clipboard's content is pasted */
+	previewPptxPasteSpecialTitle: "Paste special",
+	/** Dialog description (Paste special) */
+	previewPptxPasteSpecialBody: "Choose how to paste what's on the clipboard.",
+	/** Label of the choices in the Paste special dialog */
+	previewPptxPasteSpecialAs: "Paste as",
+	/** Button — pastes with the choice made in the Paste special dialog */
+	previewPptxPasteSpecialApply: "Paste",
+	/** Paste special choice — the content takes the presentation's fonts and colors */
+	previewPptxPasteSpecialDestination: "Use destination theme",
+	/** Description of the "Use destination theme" choice */
+	previewPptxPasteSpecialDestinationBody: "Keeps bold, italics, lists, tables and links, and uses this presentation's fonts and colors.",
+	/** Paste special choice — text pasted from another app keeps its own fonts, sizes and colors */
+	previewPptxPasteSpecialSource: "Keep source formatting",
+	/** Description of the "Keep source formatting" choice */
+	previewPptxPasteSpecialSourceBody: "Keeps the fonts, sizes and colors the text has in the app it came from.",
+	/** Description of the "Use destination theme" choice for slides copied from another presentation */
+	previewPptxPasteSpecialSlidesDestinationBody: "The slides take this presentation's theme and its matching layouts.",
+	/** Description of the "Keep source formatting" choice for slides copied from another presentation */
+	previewPptxPasteSpecialSlidesSourceBody: "The slides keep the theme, layouts and background of the presentation they came from.",
+	/** Paste special choice — only the text is pasted, without formatting */
+	previewPptxPasteSpecialText: "Keep text only",
+	/** Description of the "Keep text only" choice */
+	previewPptxPasteSpecialTextBody: "Pastes the text alone, a line to a paragraph.",
+	/** Paste special choice — the clipboard's picture is pasted as a picture */
+	previewPptxPasteSpecialPicture: "Picture",
+	/** Description of the "Picture" choice */
+	previewPptxPasteSpecialPictureBody: "Pastes the clipboard's picture as a picture.",
+	/** Toast — Paste special found nothing on the clipboard it can paste */
+	previewPptxPasteSpecialNothing: "There's nothing on the clipboard that can be pasted here.",
+	/** Menu item (Home ▸ New slide menu) — inserts slides of a presentation chosen on this device */
+	previewPptxReuseFromDevice: "Reuse slides from this device…",
+	/** Menu item (Home ▸ New slide menu) — inserts slides of a presentation chosen in the drive */
+	previewPptxReuseFromDrive: "Reuse slides from Drive…",
+	/** Drive picker title — choosing a presentation whose slides are reused */
+	previewPptxReuseDriveTitle: "Reuse slides",
+	/** Drive picker description — choosing a presentation whose slides are reused */
+	previewPptxReuseDriveDescription: "Choose a presentation whose slides you want to insert.",
+	/** Dialog title — choosing slides of another presentation to insert */
+	previewPptxReuseTitle: "Reuse slides",
+	/** Dialog description; {{name}} is the other presentation's file name */
+	previewPptxReuseBody: "Choose the slides of {{name}} to insert after the current slide.",
+	/** Switch in the Reuse slides dialog — the inserted slides keep their own theme instead of this presentation's */
+	previewPptxReuseKeepSource: "Keep source formatting",
+	/** Dialog status while the other presentation opens */
+	previewPptxReuseOpening: "Opening the presentation…",
+	/** Button — selects every slide in the Reuse slides dialog */
+	previewPptxReuseSelectAll: "Select all",
+	/** Button — clears the selection in the Reuse slides dialog */
+	previewPptxReuseSelectNone: "Select none",
+	/** Accessible name of the slide list in the Reuse slides dialog */
+	previewPptxReuseSlides: "Slides",
+	/** Accessible name of a slide in the Reuse slides dialog; {{number}} is its number */
+	previewPptxReuseSlide: "Slide {{number}}",
+	/** Button — inserts the chosen slides; {{count}} is how many */
+	previewPptxReuseInsert_one: "Insert {{count}} slide",
+	/** Button — inserts the chosen slides; {{count}} is how many */
+	previewPptxReuseInsert_other: "Insert {{count}} slides",
+	/** Error in the Reuse slides dialog — the chosen file is not a presentation */
+	previewPptxReuseNotPresentation: "That file isn't a presentation.",
+	/** Error in the Reuse slides dialog — the chosen presentation is protected with a password */
+	previewPptxReuseProtected: "Slides of a password-protected presentation can't be reused.",
+	/** Error in the Reuse slides dialog — the presentation could not be opened or its slides inserted */
+	previewPptxReuseFailed: "The slides couldn't be inserted.",
 	/** Toast — after a save: changes that could not be written safely were undone; {{count}} is how many */
 	previewPptxEditorSaveReverted_one: "{{count}} change couldn't be saved and was undone.",
 	/** Toast — after a save: changes that could not be written safely were undone; {{count}} is how many */

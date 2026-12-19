@@ -1,3 +1,4 @@
+import { sameBytes } from "../../docx/write/bytes"
 import { partKey } from "../../opc/partNames"
 import type { Relationship } from "../../opc/relationships"
 import { pivotTable, type PivotTable } from "../../sheet/pivot/compute"
@@ -10,7 +11,7 @@ import { RefRefused } from "../refs/catalogue"
 import { lastSegment } from "../refs/plan"
 import { liveRelationships, refState } from "../refs/state"
 import "./protocol"
-import { readPivotDefinition, type PivotDefinition, type PivotSourceRef } from "./parts"
+import { cacheFieldKeys, readPivotDefinition, type PivotDefinition, type PivotSourceRef } from "./parts"
 
 // A workbook's pivot table parts as read for the pivot tables feature (feature.ts) and GETPIVOTDATA (directory.ts):
 // the tables a sheet relates to, their definitions and caches, and the cells of their sources.
@@ -86,11 +87,75 @@ export async function openPivot(document: XlsxDocument, sheet: SheetId, part: st
 	const cache = await cacheRelation(document.workbook, part)
 	const cacheBytes = cache === null ? null : await partBytes(document.workbook, cache)
 
+	return pivotOf(document, table, cache, cacheBytes)
+}
+
+function pivotOf(document: XlsxDocument, table: Uint8Array, cache: string | null, cacheBytes: Uint8Array | null): OpenPivot | null {
 	try {
 		return { table, cache, cacheBytes, definition: readPivotDefinition(table, cacheBytes, document.workbook.date1904) }
 	} catch {
 		return null
 	}
+}
+
+// Reads kept per document and key while the bytes they read stay the same: slicers and timelines read their pivot
+// tables after every edit, and a slicer filters each table sharing its cache. What they return is shared: callers
+// must not change it.
+const keptReads = new WeakMap<XlsxDocument, Map<string, { readonly from: readonly (Uint8Array | null)[]; readonly value: unknown }>>()
+
+function sameFrom(a: readonly (Uint8Array | null)[], b: readonly (Uint8Array | null)[]): boolean {
+	return (
+		a.length === b.length &&
+		a.every((bytes, k) => {
+			const other = b[k] ?? null
+
+			return bytes === null || other === null ? bytes === other : sameBytes(bytes, other)
+		})
+	)
+}
+
+export function keptRead<T>(document: XlsxDocument, key: string, from: readonly (Uint8Array | null)[], read: () => T): T {
+	let reads = keptReads.get(document)
+
+	if (reads === undefined) {
+		reads = new Map()
+		keptReads.set(document, reads)
+	}
+
+	const known = reads.get(key)
+
+	if (known !== undefined && sameFrom(known.from, from)) return known.value as T
+
+	const value = read()
+
+	reads.set(key, { from, value })
+
+	return value
+}
+
+// openPivot of a table part a sheet relates to (sheetTables lists it), kept while its and its cache's bytes stay the
+// same.
+export async function keptPivot(document: XlsxDocument, part: string): Promise<OpenPivot | null> {
+	const table = await partBytes(document.workbook, part)
+
+	if (table === null) return null
+
+	const cache = await cacheRelation(document.workbook, part)
+	const cacheBytes = cache === null ? null : await partBytes(document.workbook, cache)
+
+	return keptRead(document, `pivot\n${partKey(part)}\n${String(document.workbook.date1904)}`, [table, cacheBytes], () =>
+		pivotOf(document, table, cache, cacheBytes)
+	)
+}
+
+// A cache's fields' shared item keys (cacheFieldKeys), kept while its bytes stay the same.
+export function keptCacheKeys(document: XlsxDocument, cache: string, bytes: Uint8Array): string[][] {
+	return keptRead(
+		document,
+		`keys\n${partKey(cache)}\n${String(document.date1904)}`,
+		[bytes],
+		() => cacheFieldKeys(bytes, document.date1904).keys
+	)
 }
 
 // --- The source ---

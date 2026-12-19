@@ -31,9 +31,11 @@ import { designInfo, designLayouts } from "../../core/presentation/edit/apply/de
 import { chartCapability } from "./engine/chart"
 import { reviewCapability } from "./engine/review"
 import { outlineCapability } from "./engine/outline"
+import { geometryCapability } from "./engine/geometry"
 import { pictureCapability } from "./engine/picture"
 import { clipCapability } from "./engine/clip"
 import { convertCapability } from "./engine/convert"
+import { embeddedCapability } from "./engine/embedded"
 import { editCapability } from "./engine/edit"
 import { findCapability } from "./engine/find"
 import { jobsCapability } from "./engine/jobs"
@@ -47,7 +49,7 @@ import { smartartCapability } from "./engine/smartart"
 import { textCapability, type TextServices } from "./engine/text"
 import { thumbsCapability } from "./engine/thumbs"
 import { viewCapability } from "./engine/view"
-import { rebasableSource } from "./save"
+import { passwordPending, rebasableSource } from "./save"
 import { streamOpenWindow } from "./window"
 
 // The presentation worker's engine: a registry of capabilities, each in its own file under engine/ with one owner,
@@ -76,7 +78,7 @@ export interface OpenedPackage {
 	readonly viewOnly?: boolean
 }
 
-// Which lane a call runs in: the priority lane is served before the next background slice (§ scheduler).
+// Which lane a call runs in: the priority lane is served before the next background slice (scheduler.ts).
 export type Lane = "priority" | "background"
 
 export const PRESENTATION_LANES: { readonly [M in PresentationMethod]: Lane } = {
@@ -93,22 +95,29 @@ export const PRESENTATION_LANES: { readonly [M in PresentationMethod]: Lane } = 
 	retract: "priority",
 	find: "background",
 	text: "background",
+	outlineText: "background",
 	media: "background",
 	registerMedia: "background",
 	image: "background",
 	shade: "background",
 	smartArtPreview: "background",
 	smartArtInfo: "priority",
+	smartArtShapes: "priority",
 	chartData: "priority",
 	pictureFormat: "priority",
+	shapeGeometry: "priority",
 	timegraph: "background",
 	layers: "background",
 	save: "background",
 	commitSaved: "background",
+	setPassword: "priority",
 	jobsPort: "background",
 	freshParts: "background",
 	review: "priority",
-	outline: "priority"
+	outline: "priority",
+	notesPage: "background",
+	embeddedObjects: "background",
+	embeddedFile: "background"
 }
 
 export interface CallSignal {
@@ -175,20 +184,22 @@ export type ViewCapability = Capability<"render" | "image" | "shade">
 export type ThumbsCapability = Capability<"thumbnails">
 export type TextCapability = Capability<"textSeed" | "layoutText">
 export type EditCapability = Capability<"command" | "undo" | "redo" | "retract">
-export type SaveCapability = Capability<"save" | "commitSaved">
+export type SaveCapability = Capability<"save" | "commitSaved" | "setPassword">
 export type MediaCapability = Capability<"media" | "registerMedia">
 export type ShowCapability = Capability<"timegraph" | "layers">
-export type FindCapability = Capability<"find" | "text">
-export type JobsCapability = Capability<"jobsPort">
+export type FindCapability = Capability<"find" | "text" | "outlineText">
+export type JobsCapability = Capability<"jobsPort" | "notesPage">
 export type ConvertCapability = Capability<"freshParts">
 export type ReviewCapability = Capability<"review">
 export type OutlineCapability = Capability<"outline">
 export type PictureCapability = Capability<"pictureFormat">
+export type GeometryCapability = Capability<"shapeGeometry">
 export type ClipCapability = Capability<"clip" | "clipParts" | "clipSlides">
+export type EmbeddedCapability = Capability<"embeddedObjects" | "embeddedFile">
 
 // The SmartArt engine: the gallery's previews (the protocol's smartArtPreview) and the text pane's outline. A
 // diagram's relayout goes through the session's renderer (smartArtRenderer).
-export interface SmartArtCapability extends Capability<"smartArtPreview" | "smartArtInfo"> {
+export interface SmartArtCapability extends Capability<"smartArtPreview" | "smartArtInfo" | "smartArtShapes"> {
 	preview(
 		session: EngineSession,
 		layout: SmartArtDefRef,
@@ -202,6 +213,12 @@ export interface SmartArtCapability extends Capability<"smartArtPreview" | "smar
 	): Promise<BitmapLike>
 	// The text pane's outline of a diagram and the definitions the deck embeds.
 	info(session: EngineSession, target: ShapeRef): Promise<SmartArtInfo>
+	// A diagram as one group of the shapes it is drawn with (Convert to Shapes).
+	shapes(
+		session: EngineSession,
+		target: ShapeRef,
+		names: { readonly group: string; readonly shape: string }
+	): Promise<PresentationValue<"smartArtShapes">>
 }
 
 export interface OpenRequest {
@@ -233,9 +250,11 @@ export const CAPABILITIES = {
 	convert: convertCapability,
 	chart: chartCapability,
 	picture: pictureCapability satisfies PictureCapability,
+	geometry: geometryCapability satisfies GeometryCapability,
 	review: reviewCapability satisfies ReviewCapability,
 	outline: outlineCapability satisfies OutlineCapability,
-	clip: clipCapability satisfies ClipCapability
+	clip: clipCapability satisfies ClipCapability,
+	embedded: embeddedCapability
 } as const
 
 export const SERVICES: EngineServices = { smartart: smartartCapability }
@@ -261,11 +280,14 @@ export const METHOD_HANDLERS: Handlers = {
 	...CAPABILITIES.convert,
 	...CAPABILITIES.chart,
 	...CAPABILITIES.picture,
+	...CAPABILITIES.geometry,
 	...CAPABILITIES.review,
 	...CAPABILITIES.clip,
 	...CAPABILITIES.outline,
+	...CAPABILITIES.embedded,
 	smartArtPreview: (context, ...args) => context.session.services.smartart.smartArtPreview(context, ...args),
-	smartArtInfo: (context, ...args) => context.session.services.smartart.smartArtInfo(context, ...args)
+	smartArtInfo: (context, ...args) => context.session.services.smartart.smartArtInfo(context, ...args),
+	smartArtShapes: (context, ...args) => context.session.services.smartart.smartArtShapes(context, ...args)
 }
 
 // What the methods that edit or save the deck in place answer in a view-only session (Save as a copy still works):
@@ -275,7 +297,8 @@ const VIEW_ONLY_ANSWERS: { readonly [M in PresentationMethod]?: PresentationValu
 	undo: { ok: false, refusal: "viewOnly" },
 	redo: { ok: false, refusal: "viewOnly" },
 	retract: { ok: false, refusal: "viewOnly" },
-	save: { kind: "refused", reason: "viewOnly" }
+	save: { kind: "refused", reason: "viewOnly" },
+	setPassword: { ok: false, refusal: "viewOnly" }
 }
 
 function isViewOnly(opened: OpenedPackage, options: PresentationOpenOptions): boolean {
@@ -464,7 +487,14 @@ export function servePresentation(endpoint: PresentationEndpoint, options: Serve
 				scheduler.schedule(lane, task, sessionSignal)
 			},
 			emit: event => {
-				if (sessions.has(s)) post({ t: "event", s, event })
+				if (!sessions.has(s)) return
+
+				// A password change no saved file holds yet keeps the deck dirty whatever its history says.
+				post({
+					t: "event",
+					s,
+					event: event.type === "changed" && !event.dirty && passwordPending(outcome.deck) ? { ...event, dirty: true } : event
+				})
 			},
 			onClose: listener => {
 				closers.push(listener)

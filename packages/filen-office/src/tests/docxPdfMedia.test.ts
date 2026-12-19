@@ -137,6 +137,46 @@ describe("PDF export pictures", () => {
 		expect(result.report.refused.get("image")).toBeUndefined()
 	})
 
+	it("writes only the pages of a page set, reading a picture before the first of them that draws it", async () => {
+		const engine = await laidOut()
+		const live = engine.pdfSource()
+
+		if (live === undefined) throw new Error("not laid out")
+
+		const snapshot = await docxPdfSnapshot(live, { title: "Pictures" })
+		const events: string[] = []
+		const write = async (pages: readonly number[]): Promise<void> => {
+			const result = await writeDocxPdf(
+				{
+					...snapshot,
+					readMedia: async part => {
+						events.push(`read ${part}`)
+
+						return (await snapshot.readMedia?.(part)) ?? null
+					}
+				},
+				{
+					assets: pdfAssets,
+					deterministic: true,
+					pages,
+					onProgress: (done, total) => events.push(`page ${String(done)}/${String(total)}`)
+				}
+			)
+
+			expect(result.report.refused.get("image")).toBeUndefined()
+		}
+
+		// The first picture's first page is left out: it is read for page 2. The second picture is on no page written.
+		await write([1])
+		expect(events).toEqual([`read ${FIRST}`, "page 1/1"])
+
+		events.length = 0
+		await write([0, 2])
+		expect(events).toEqual([`read ${FIRST}`, "page 1/2", `read ${SECOND}`, "page 2/2"])
+
+		engine.close()
+	})
+
 	it("lets a picture go after the last page its plan names", async () => {
 		const engine = await laidOut()
 		const live = engine.pdfSource()
@@ -199,6 +239,26 @@ describe("PDF export pictures", () => {
 
 		expect(asked).toEqual([FIRST, SECOND])
 		expect(result.report.refused.find(([kind]) => kind === "image")).toBeUndefined()
+	})
+
+	it("exports the pages typed for a document laid out in the worker, and refuses a range past its last page", async () => {
+		const progress: number[] = []
+		const result = await exportDocxPdfInWorker(channel([]), {
+			input: { kind: "bytes", bytes: picturesDocx() },
+			options: { title: "Pictures", pages: [{ first: 3, last: Number.MAX_SAFE_INTEGER }] },
+			onProgress: value => {
+				if (value.phase === "pages") progress.push(value.total)
+			}
+		})
+
+		expect(result.blob.size).toBeGreaterThan(0)
+		expect(new Set(progress)).toEqual(new Set([1]))
+		await expect(
+			exportDocxPdfInWorker(channel([]), {
+				input: { kind: "bytes", bytes: picturesDocx() },
+				options: { title: "Pictures", pages: [{ first: 4, last: 9 }] }
+			})
+		).rejects.toMatchObject({ reason: "noPages" })
 	})
 
 	it("writes a large picture drawn small with the pixels its drawn size needs, not every pixel of its source", async () => {

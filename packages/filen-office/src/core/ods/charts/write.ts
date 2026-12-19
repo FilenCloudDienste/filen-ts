@@ -1,5 +1,6 @@
 import { maxOf, minOf } from "../../arrays"
 import type { PartChange } from "../../opc/index"
+import { partKey } from "../../opc/partNames"
 import { OdfNs } from "../../odf/namespaces"
 import { canonicalAttributes, elementName } from "../../odf/tree"
 import { singleReference } from "../../sheet/refs/formulaRefs"
@@ -63,6 +64,42 @@ function shown(info: ChartInfo): unknown {
 		})),
 		axes: info.axes.map(axis => ({ ...axis, id: 0 }))
 	}
+}
+
+// Whether the series' look (colours, lines, markers, trendlines, error bars) and the chart style are as read: the
+// patch does not write them, so an edit of them refuses rather than being lost on save. A type change drops what the
+// new type cannot hold from the chart part only (the object keeps its own styles), which is no edit of the look.
+function sameLook(was: ChartInfo, now: ChartInfo): boolean {
+	if (was.style !== now.style) return false
+
+	const before = new Map<number, { type: ChartType; series: ChartPlotInfo["series"][number] }>()
+
+	for (const plot of was.plots) for (const series of plot.series) before.set(series.idx, { type: plot.type, series })
+
+	for (const plot of now.plots)
+		for (const series of plot.series) {
+			const old = before.get(series.idx)
+
+			if (
+				old !== undefined &&
+				old.type === plot.type &&
+				!sameJson(
+					{ format: old.series.format, trendlines: old.series.trendlines, errorBars: old.series.errorBars },
+					{ format: series.format, trendlines: series.trendlines, errorBars: series.errorBars }
+				)
+			)
+				return false
+		}
+
+	return true
+}
+
+// Whether a chart's look and style are fixed (sameLook refuses an edit of them): a chart read from the OpenDocument
+// file, whose patch does not write them.
+export function odsChartLookFixed(document: XlsxDocument, part: string): boolean {
+	const key = partKey(part)
+
+	return odsSource(document.workbook)?.charts.some(chart => partKey(chart.part) === key) ?? false
 }
 
 function infoOf(bytes: Uint8Array): ChartInfo {
@@ -625,6 +662,7 @@ function chartObject(source: OdsSource, chart: OdsChartSource, now: Uint8Array |
 			const was = infoOf(read)
 			const edited = infoOf(now)
 
+			if (!sameLook(was, edited)) refuse("a series' colours, lines, trendlines or error bars, or the chart style")
 			if (sameJson(shown(was), shown(edited))) return null
 			if (chart.refusal !== null) refuse(chart.refusal)
 

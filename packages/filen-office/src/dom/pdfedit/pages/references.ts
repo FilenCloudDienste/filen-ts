@@ -15,6 +15,7 @@ import {
 	targetDest,
 	type NamedDests
 } from "./objects"
+import { linkKids, outlineTree, recountOutline } from "./outline"
 
 // What deleting pages leaves pointing at them, removed: outline items (an item with surviving children stays as a
 // heading without a destination), link annotations and GoTo actions on the remaining pages, named destinations, an
@@ -90,7 +91,10 @@ function pruneOutline(doc: PDFDocument, dead: (holder: PDFObject) => boolean): v
 	const budget = { nodes: 0 }
 
 	pruneOutlineChildren(root, dead, 0, budget)
-	recountOutline(root, true, 0)
+
+	const tree = outlineTree(doc)
+
+	if (tree !== null) recountOutline(tree.order)
 }
 
 function pruneOutlineChildren(parent: PDFObject, dead: (holder: PDFObject) => boolean, depth: number, budget: { nodes: number }): void {
@@ -129,72 +133,7 @@ function pruneOutlineChildren(parent: PDFObject, dead: (holder: PDFObject) => bo
 		item = next
 	}
 
-	relink(parent, kept)
-}
-
-function relink(parent: PDFObject, kept: readonly PDFObject[]): void {
-	const first = kept[0]
-	const last = kept.at(-1)
-
-	if (first === undefined || last === undefined) {
-		parent.delete("First")
-		parent.delete("Last")
-
-		return
-	}
-
-	parent.put("First", first)
-	parent.put("Last", last)
-	kept.forEach((item, index) => {
-		const dict = deref(item)
-		const previous = kept[index - 1]
-		const next = kept[index + 1]
-
-		if (previous === undefined) dict.delete("Prev")
-		else dict.put("Prev", previous)
-
-		if (next === undefined) dict.delete("Next")
-		else dict.put("Next", next)
-	})
-}
-
-// Rewrites /Count from the children: open items count their visible descendants, closed ones the same negated; the
-// root counts what is visible. Returns what the node adds to its parent's visible count.
-function recountOutline(node: PDFObject, isRoot: boolean, depth: number): number {
-	let visible = 0
-	let item = ref(node, "First")
-	const seen = new Set<number>()
-
-	while (!item.isNull() && depth <= MAX_DEPTH) {
-		const num = numOf(item)
-
-		if (num !== null) {
-			if (seen.has(num)) break
-
-			seen.add(num)
-		}
-
-		const dict = deref(item)
-
-		if (!dict.isDictionary()) break
-
-		visible += 1 + recountOutline(dict, false, depth + 1)
-		item = ref(dict, "Next")
-	}
-
-	const count = at(node, "Count")
-	const open = isRoot || (count.isNumber() && count.asNumber() > 0)
-
-	if (visible === 0) {
-		if (isRoot) node.put("Count", 0)
-		else node.delete("Count")
-
-		return 0
-	}
-
-	node.put("Count", open ? visible : -visible)
-
-	return open ? visible : 0
+	linkKids(parent, kept)
 }
 
 // Links to removed pages go; other annotations lose a GoTo action to one.

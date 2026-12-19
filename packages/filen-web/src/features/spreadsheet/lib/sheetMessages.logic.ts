@@ -2,10 +2,11 @@ import type { SheetFileKind, SheetRefusal, SheetViewOnlyReason, SheetWritability
 import type { PreviewKey } from "@/lib/i18n"
 import { isTextSheetKind } from "@/features/spreadsheet/lib/sheetKind"
 
-// A view-only format's note names the format the file is in: an .xls, its template (an .xlt), or an OpenDocument
-// spreadsheet (.ods, .ots).
+// A view-only format's note names the format the file is in: an .xls, its template (an .xlt), an Excel binary
+// workbook (.xlsb), or an OpenDocument spreadsheet (.ods, .ots).
 function legacyKey(kind: SheetFileKind): PreviewKey {
 	if (kind === "ods" || kind === "ots") return "previewSheetReadOnlyOds"
+	if (kind === "xlsb") return "previewSheetReadOnlyXlsb"
 
 	return kind === "xlt" ? "previewSheetReadOnlyXlt" : "previewSpreadsheetReadOnlyXls"
 }
@@ -156,6 +157,14 @@ export function refusalKey(refusal: SheetRefusal, kind: SheetFileKind): PreviewK
 					return "previewSheetTableStyleUnknown"
 				case "pasteSpecialCopy":
 					return "previewSheetPasteSpecialNeedsCopy"
+				case "subtotalRange":
+					return "previewSheetSubtotalNeedsList"
+				case "consolidateOverlap":
+					return "previewSheetConsolidateOverlap"
+				case "advancedFilterOverlap":
+					return "previewSheetAdvancedFilterOverlap"
+				case "flashColumn":
+					return "previewSheetFlashFillNoData"
 				default:
 					return "previewSheetUnsupported"
 			}
@@ -189,10 +198,50 @@ export function refusalKey(refusal: SheetRefusal, kind: SheetFileKind): PreviewK
 			return "previewSheetPivotOverlap"
 		case "pivotSource":
 			return "previewSheetPivotSourceInvalid"
+		case "slicerUnavailable":
+			return "previewSheetSlicerRefused"
 		case "definedName":
 			return definedNameKey(refusal.detail)
 		case "noOutline":
 			return "previewSheetNoOutline"
+		case "noPattern":
+			return "previewSheetFlashFillNoPattern"
+		case "whatIf":
+			return whatIfKey(refusal.detail)
+		case "criteriaRange":
+			return refusal.detail === "formula"
+				? "previewSheetAdvancedFilterFormula"
+				: refusal.detail === "name"
+					? "previewSheetAdvancedFilterCriteriaGone"
+					: "previewSheetAdvancedFilterLabel"
+	}
+}
+
+// A refused what-if analysis's toast, by what was wrong (WhatIfProblem).
+function whatIfKey(detail: string | undefined): PreviewKey {
+	switch (detail) {
+		case "goalSeekFormula":
+			return "previewSheetGoalSeekNeedsFormula"
+		case "goalSeekInput":
+			return "previewSheetGoalSeekNeedsValue"
+		case "goalSeekNone":
+			return "previewSheetGoalSeekNoResult"
+		case "dataTableRange":
+			return "previewSheetDataTableSelect"
+		case "dataTableInput":
+			return "previewSheetDataTableInputInvalid"
+		case "scenarioName":
+			return "previewSheetScenarioNameInvalid"
+		case "scenarioCells":
+			return "previewSheetScenarioCellsInvalid"
+		case "scenarioFormula":
+			return "previewSheetScenarioFormula"
+		case "scenarioLocked":
+			return "previewSheetScenarioLocked"
+		case "scenarioMissing":
+			return "previewSheetScenarioMissing"
+		default:
+			return "previewSheetScenarioValuesInvalid"
 	}
 }
 

@@ -12,6 +12,7 @@ import { homeEditingGroups, homeGroups } from "@/features/presentation/component
 import { homeTextGroups } from "@/features/presentation/components/ribbon/homeText"
 import { homeArrangeGroups } from "@/features/presentation/components/ribbon/homeArrange"
 import { insertGroups } from "@/features/presentation/components/ribbon/insert"
+import { insertEquationGroups } from "@/features/presentation/components/ribbon/insertEquation"
 import { insertHeaderFooterGroups } from "@/features/presentation/components/ribbon/insertHeaderFooter"
 import { insertChartsGroups } from "@/features/presentation/components/ribbon/insertCharts"
 import { insertMediaGroups } from "@/features/presentation/components/ribbon/insertMedia"
@@ -80,6 +81,8 @@ export interface PresentationRibbonContext {
 	readonly editor?: PresentationRibbonEditor
 	// The Slide Master view is open: its tab first, and only the tabs whose commands apply to a layout or master.
 	readonly masterView?: boolean
+	// What the Slide Master view shows: a master or one of its layouts.
+	readonly masterLevel?: "master" | "layout"
 }
 
 // A group file: the groups it adds to its tab for this context (none when they do not apply).
@@ -98,7 +101,15 @@ export const PRESENTATION_TABS: readonly PresentationTab[] = [
 	{ id: "home", groups: [homeGroups, homeTextGroups, homeArrangeGroups, homeEditingGroups] },
 	{
 		id: "insert",
-		groups: [insertGroups, insertObjectsGroups, insertHeaderFooterGroups, insertChartsGroups, insertMediaGroups, insertSmartArtGroups]
+		groups: [
+			insertGroups,
+			insertObjectsGroups,
+			insertHeaderFooterGroups,
+			insertEquationGroups,
+			insertChartsGroups,
+			insertMediaGroups,
+			insertSmartArtGroups
+		]
 	},
 	{ id: "design", groups: [designGroups] },
 	{ id: "transitions", groups: [transitionsGroups] },

@@ -6,6 +6,8 @@ import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { saveDocx } from "@filen/office/core/docx/write"
 import { SMARTART_LAYOUTS } from "@filen/office/core/smartart"
 import { DocxDrawings } from "../core/docx/drawing"
+import { newDiagramParts, smartArtSampleOutline } from "../core/docx/objects/smartart"
+import { SMARTART_PREVIEW_BOX } from "../core/smartart/gallery/index"
 import { mediaInUse } from "../core/docx/objects/edit"
 import { openBytes } from "./docxEditFixtures"
 import { NAMESPACES, buildDocx, p } from "./docxSynthetic"
@@ -175,5 +177,39 @@ describe("docx SmartArt insertion", () => {
 
 		editor.dispatch(editor.session.state.tr.setSelection(NodeSelection.create(editor.session.state.doc, 0)))
 		expect(editor.canExecute("smartArt.insert")).toBe(false)
+	})
+})
+
+describe("docx SmartArt without a theme part, and the gallery's previews", () => {
+	it("draws a document without a theme part in the default Office theme's colours, as Word does", async () => {
+		const opened = await pagedEditor(docx(p("One")))
+		const drawings = await DocxDrawings.open(opened.editor.edits.model)
+
+		expect(opened.editor.edits.model.package.part("theme")).toBeUndefined()
+		expect(drawings.theme.scheme("accent1")).toBe("4472C4")
+		expect(drawings.theme.scheme("tx1")).toBe("000000")
+		expect(drawings.theme.scheme("bg1")).toBe("FFFFFF")
+	})
+
+	it("lays every gallery layout out over its sample text as an insert would, for its preview", () => {
+		for (const layout of SMARTART_LAYOUTS) {
+			const outline = smartArtSampleOutline(layout.uniqueId)
+
+			expect(outline, layout.uniqueId).toBeDefined()
+			expect(
+				newDiagramParts(layout.uniqueId, outline ?? "", SMARTART_PREVIEW_BOX.w, SMARTART_PREVIEW_BOX.h),
+				layout.uniqueId
+			).toBeDefined()
+		}
+	})
+
+	it("writes a sample outline a tab a level down, a node per line", () => {
+		const layout = SMARTART_LAYOUTS.find(entry => entry.sample.some(node => node.level > 1))
+
+		expect(layout).toBeDefined()
+
+		const outline = smartArtSampleOutline(layout?.uniqueId ?? "") ?? ""
+
+		expect(outline.split("\n")).toEqual(layout?.sample.map(node => `${"\t".repeat(node.level - 1)}${node.text}`))
 	})
 })

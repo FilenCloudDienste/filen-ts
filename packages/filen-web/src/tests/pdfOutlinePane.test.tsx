@@ -34,7 +34,12 @@ afterEach(() => {
 const DOCUMENT = { numPages: 1000 } as unknown as PdfDomDocument
 
 function outline(count: number): PdfOutlineItem[] {
-	return Array.from({ length: count }, (_, index) => ({ title: `Chapter ${String(index)}`, depth: index % 2, dest: [index] }))
+	return Array.from({ length: count }, (_, index) => ({
+		title: `Chapter ${String(index)}`,
+		depth: index % 2,
+		dest: [index],
+		index: index % 2 === 0 ? index / 2 : 0
+	}))
 }
 
 async function settle(): Promise<void> {
@@ -82,9 +87,9 @@ describe("PdfOutlinePane", () => {
 
 		const onClose = vi.fn()
 		const items: PdfOutlineItem[] = [
-			{ title: "Part", depth: 0, dest: [0] },
-			{ title: "Section", depth: 1, dest: [1] },
-			{ title: "Next", depth: 0, dest: [2] }
+			{ title: "Part", depth: 0, dest: [0], index: 0 },
+			{ title: "Section", depth: 1, dest: [1], index: 0 },
+			{ title: "Next", depth: 0, dest: [2], index: 1 }
 		]
 
 		render(
@@ -187,5 +192,86 @@ describe("PdfOutlinePane", () => {
 		})
 		await settle()
 		expect(document.activeElement?.getAttribute("role")).toBe("treeitem")
+	})
+
+	it("edits bookmarks in the editor: adds one going to the page shown, renames with F2, deletes with the delete key", async () => {
+		mockViewportHeight(element => element.getAttribute("role") === "tree", 280)
+
+		const run = vi.fn()
+		const items: PdfOutlineItem[] = [
+			{ title: "Part", depth: 0, dest: [0], index: 0 },
+			{ title: "Section", depth: 1, dest: [1], index: 0 },
+			{ title: "Next", depth: 0, dest: [2], index: 2 }
+		]
+
+		render(
+			<PdfOutlinePane
+				document={DOCUMENT}
+				outline={items}
+				page={7}
+				onGo={vi.fn()}
+				editor={{ run }}
+			/>
+		)
+		await settle()
+
+		const tree = screen.getByRole("tree")
+
+		act(() => {
+			screen.getByRole("treeitem", { name: /Section/u }).focus()
+		})
+		fireEvent.keyDown(tree, { key: "F2" })
+		await settle()
+
+		const name = screen.getByRole("textbox")
+
+		expect((name as HTMLInputElement).value).toBe("Section")
+		fireEvent.change(name, { target: { value: "Overview" } })
+		fireEvent.click(screen.getByRole("button", { name: "Rename" }))
+		await settle()
+		expect(run).toHaveBeenLastCalledWith("outline.rename", { path: [0, 0], was: "Section", title: "Overview" })
+
+		act(() => {
+			screen.getByRole("treeitem", { name: /Next/u }).focus()
+		})
+		// Delete as the editor's delete is bound: Backspace too, not with a modifier.
+		fireEvent.keyDown(tree, { key: "Delete", code: "Delete", ctrlKey: true })
+		fireEvent.keyDown(tree, { key: "Delete", code: "Delete", altKey: true })
+		expect(run).not.toHaveBeenCalledWith("outline.delete", expect.anything())
+		fireEvent.keyDown(tree, { key: "Delete", code: "Delete" })
+		expect(run).toHaveBeenLastCalledWith("outline.delete", { path: [2], was: "Next" })
+		run.mockClear()
+		fireEvent.keyDown(tree, { key: "Backspace", code: "Backspace" })
+		expect(run).toHaveBeenLastCalledWith("outline.delete", { path: [2], was: "Next" })
+
+		fireEvent.click(screen.getByRole("button", { name: "Add bookmark" }))
+		await settle()
+		fireEvent.change(screen.getByRole("textbox"), { target: { value: "Appendix" } })
+		fireEvent.click(screen.getByRole("button", { name: "Add" }))
+		await settle()
+		// After the focused item, to the page shown (0-based).
+		expect(run).toHaveBeenLastCalledWith("outline.add", { parent: [], index: 3, title: "Appendix", page: 6 })
+	})
+
+	it("offers adding the first bookmark of a document without any", async () => {
+		const run = vi.fn()
+
+		render(
+			<PdfOutlinePane
+				document={DOCUMENT}
+				outline={[]}
+				page={1}
+				onGo={vi.fn()}
+				editor={{ run }}
+			/>
+		)
+		await settle()
+		expect(screen.getByText("No bookmarks")).toBeTruthy()
+		fireEvent.click(screen.getByRole("button", { name: "Add bookmark" }))
+		await settle()
+		fireEvent.change(screen.getByRole("textbox"), { target: { value: "Start" } })
+		fireEvent.click(screen.getByRole("button", { name: "Add" }))
+		await settle()
+		expect(run).toHaveBeenLastCalledWith("outline.add", { parent: [], index: Number.MAX_SAFE_INTEGER, title: "Start", page: 0 })
 	})
 })

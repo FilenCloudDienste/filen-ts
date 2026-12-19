@@ -248,7 +248,9 @@ const EMPTY_SELECTION: PresentationRibbonEditor["selection"] = {
 	toggle: () => undefined,
 	clear: () => undefined,
 	selectNew: () => () => undefined,
-	reconcile: () => undefined
+	reconcile: () => undefined,
+	crop: () => undefined,
+	endCrop: () => undefined
 }
 
 export interface SlideAnimations {

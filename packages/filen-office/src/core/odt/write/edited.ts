@@ -1,5 +1,6 @@
 import { type PartBytes } from "../../opc/index"
 import { parseXml, type XmlDocument } from "../../xml/index"
+import { capBefore, isAttachedCap } from "../dropCap"
 import { OdtWriteRefusal } from "./emit"
 import { canonicalElement, DEFAULT_NOTES, DEFAULT_NUMBERING, noteNumberingOf, notesKey, sectionNotes, type NotesNumbering } from "./meaning"
 import { BODY_PART, OdtPlan, type Segment } from "./plan"
@@ -21,6 +22,8 @@ export const IGNORED_PARTS = new Set([
 // Header and footer parts: written into styles.xml's master pages (OdtWrite.writeStories).
 const STORY_PART = /^word\/(header|footer)\d+\.xml$|^word\/_rels\/(header|footer)\d+\.xml\.rels$/u
 const NOTE_PARTS = new Set(["word/footnotes.xml", "word/endnotes.xml", "word/comments.xml"])
+// Parts of comments' threads, states and durable ids: removed with the last comment.
+const COMMENT_PARTS = new Set(["word/commentsExtended.xml", "word/commentsIds.xml", "word/commentsExtensible.xml"])
 
 export function fnv(bytes: Uint8Array): number {
 	let hash = 0x811c9dc5
@@ -36,6 +39,16 @@ export function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
 	for (let k = 0; k < a.length; k++) if (a[k] !== b[k]) return false
 
 	return true
+}
+
+// Whether a translated block and an edited one are the same bytes, with the drop cap paragraphs one with them.
+export function sameBlock(tDoc: XmlDocument, t: number, eDoc: XmlDocument, e: number): boolean {
+	if (!equalBytes(tDoc.raw(t), eDoc.raw(e))) return false
+
+	const tCap = capBefore(tDoc, t)
+	const eCap = capBefore(eDoc, e)
+
+	return tCap < 0 || eCap < 0 ? tCap === eCap : equalBytes(tDoc.raw(tCap), eDoc.raw(eCap))
 }
 
 export function bodyOf(document: XmlDocument): number {
@@ -55,9 +68,11 @@ function blocksOf(document: XmlDocument, container: number): { blocks: number[];
 	for (let child = document.firstChildElement(container); child >= 0; child = document.nextSiblingElement(child)) {
 		const local = document.localName(child)
 
-		// Bookmark ends left between blocks (a paragraph that held a start was deleted) mark nothing: no block.
+		// Bookmark ends left between blocks (a paragraph that held a start was deleted) mark nothing: no block. A drop
+		// cap's paragraph is one block with the paragraph after it.
 		if (local === "sectPr") section = child
-		else if (local !== "bookmarkStart" && local !== "bookmarkEnd" && local !== "proofErr") blocks.push(child)
+		else if (local !== "bookmarkStart" && local !== "bookmarkEnd" && local !== "proofErr" && !isAttachedCap(document, child))
+			blocks.push(child)
 	}
 
 	return { blocks, section }
@@ -149,6 +164,89 @@ function byId(document: XmlDocument | undefined): Map<string, { node: number; by
 	return out
 }
 
+export interface CommentThread {
+	readonly parent: string | undefined
+	readonly done: boolean
+}
+
+function localOf(name: string): string {
+	return name.slice(name.indexOf(":") + 1)
+}
+
+// Each comment's thread and state as commentsExtended keys them on its last paragraph's w14:paraId (MS-DOCX
+// 2.5.3.1): the w:id of its thread's first comment, and whether it is resolved. A loop of parents threads nothing.
+function threadsOf(comments: XmlDocument | undefined, extended: XmlDocument | undefined): Map<string, CommentThread> {
+	const out = new Map<string, CommentThread>()
+
+	if (comments === undefined) return out
+
+	const byParaId = new Map<string, string>()
+	const ids: string[] = []
+	const root = comments.documentElement()
+
+	for (let comment = comments.firstChildElement(root); comment >= 0; comment = comments.nextSiblingElement(comment)) {
+		const id = comments.attribute(comment, "w:id") ?? ""
+		let paraId: string | undefined
+
+		for (let block = comments.firstChildElement(comment); block >= 0; block = comments.nextSiblingElement(block)) {
+			if (comments.localName(block) !== "p") continue
+
+			paraId = undefined
+
+			for (const attribute of comments.attributes(block))
+				if (localOf(attribute.name) === "paraId") paraId = attribute.value.toUpperCase()
+		}
+
+		ids.push(id)
+
+		if (paraId !== undefined) byParaId.set(paraId, id)
+	}
+
+	const entries = new Map<string, { parent: string | undefined; done: boolean }>()
+
+	if (extended !== undefined) {
+		const top = extended.documentElement()
+
+		for (let entry = extended.firstChildElement(top); entry >= 0; entry = extended.nextSiblingElement(entry)) {
+			if (extended.localName(entry) !== "commentEx") continue
+
+			let paraId: string | undefined
+			let parent: string | undefined
+			let done = false
+
+			for (const attribute of extended.attributes(entry)) {
+				const local = localOf(attribute.name)
+
+				if (local === "paraId") paraId = byParaId.get(attribute.value.toUpperCase())
+				else if (local === "paraIdParent") parent = byParaId.get(attribute.value.toUpperCase())
+				else if (local === "done") done = attribute.value === "1" || attribute.value === "true"
+			}
+
+			if (paraId !== undefined) entries.set(paraId, { parent, done })
+		}
+	}
+
+	for (const id of ids) {
+		const seen = new Set([id])
+		let parent: string | undefined
+
+		for (let at = entries.get(id)?.parent; at !== undefined; at = entries.get(at)?.parent) {
+			if (seen.has(at)) {
+				parent = undefined
+
+				break
+			}
+
+			seen.add(at)
+			parent = at
+		}
+
+		out.set(id, { parent, done: entries.get(id)?.done ?? false })
+	}
+
+	return out
+}
+
 export interface WriteMode {
 	// Gate 1: every block that may be rewritten is, each on its own; failures lock instead of refusing.
 	readonly prove: boolean
@@ -185,6 +283,9 @@ export class EditedDocument {
 	readonly dirtyComments = new Set<string>()
 	readonly eNotes: Record<"footnote" | "endnote", Map<string, { node: number; bytes: Uint8Array }>>
 	readonly eComments: Map<string, { node: number; bytes: Uint8Array }>
+	// Each edited comment's thread (the w:id of the comment it answers) and state, and the comments answered.
+	readonly threads: Map<string, CommentThread>
+	readonly answered = new Set<string>()
 	readonly newStyles = new Map<string, number>()
 	// Definitions the edit changed (w:abstractNumId -> before and after), and styles (w:styleId -> before and after).
 	readonly changedLists = new Map<string, { before: number; after: number }>()
@@ -280,6 +381,25 @@ export class EditedDocument {
 
 			if (was === undefined || !equalBytes(was.bytes, comment.bytes)) this.dirtyComments.add(id)
 		}
+
+		const threads = threadsOf(plan.translatedXml("word/comments.xml"), plan.translatedXml("word/commentsExtended.xml"))
+
+		this.threads = threadsOf(plan.editedXml("word/comments.xml"), plan.editedXml("word/commentsExtended.xml"))
+
+		// A comment answering another, or resolved, or no longer, is written anew (LibreOffice's loext:parent-name
+		// and loext:resolved), and so is a comment answered that has no name for a reply to give.
+		for (const [id, thread] of this.threads) {
+			const was = threads.get(id)
+
+			if (was === undefined || was.parent !== thread.parent || was.done !== thread.done) this.dirtyComments.add(id)
+		}
+
+		for (const [id, thread] of this.threads) {
+			if (thread.parent === undefined || !this.dirtyComments.has(id) || !this.eComments.has(thread.parent)) continue
+			if (plan.translation.annotationNames?.has(thread.parent) !== true) this.dirtyComments.add(thread.parent)
+		}
+
+		for (const thread of this.threads.values()) if (thread.parent !== undefined) this.answered.add(thread.parent)
 	}
 
 	// Parts besides the body: what the writer can write of their changes, and refusals for the rest.
@@ -287,7 +407,7 @@ export class EditedDocument {
 		const plan = this.plan
 
 		for (const name of plan.edits.removed ?? []) {
-			if (!NOTE_PARTS.has(name)) throw new OdtWriteRefusal("part", `the edit removed ${name}`)
+			if (!NOTE_PARTS.has(name) && !COMMENT_PARTS.has(name)) throw new OdtWriteRefusal("part", `the edit removed ${name}`)
 		}
 
 		for (const [name, bytes] of plan.edits.parts) {
@@ -301,28 +421,10 @@ export class EditedDocument {
 			if (name === "word/styles.xml") this.checkStyles()
 			else if (name === "word/numbering.xml") this.checkNumbering()
 			else if (name === "word/settings.xml") this.checkSettings()
-			else if (name === "word/commentsExtended.xml") this.checkCommentsExtended(bytes)
-			// Comments' durable ids and UTC dates: an annotation has its own date (Part 3 §14.1).
-			else if (name === "word/commentsIds.xml" || name === "word/commentsExtensible.xml") continue
+			// Threads and states are each comment's (threadsOf); durable ids and UTC dates: an annotation has its own
+			// date (Part 3 §14.1).
+			else if (COMMENT_PARTS.has(name)) continue
 			else throw new OdtWriteRefusal("part", `the edit changed ${name}`)
-		}
-	}
-
-	// A comment's thread and state (w15:commentEx): a reply or a resolved comment has no form in ODF 1.3's
-	// office:annotation (Part 3 §14.1), a comment of its own (done 0, no parent) is just that.
-	private checkCommentsExtended(bytes: Uint8Array): void {
-		const document = parseXml(bytes)
-		const root = document.documentElement()
-
-		for (let child = document.firstChildElement(root); child >= 0; child = document.nextSiblingElement(child)) {
-			if (document.localName(child) !== "commentEx") continue
-
-			for (const attribute of document.attributes(child)) {
-				const local = attribute.name.slice(attribute.name.indexOf(":") + 1)
-
-				if ((local === "done" && attribute.value !== "0" && attribute.value !== "false") || local === "paraIdParent")
-					throw new OdtWriteRefusal("comment", "a reply or a resolved comment (ODF 1.3 annotations record neither)")
-			}
 		}
 	}
 
@@ -469,10 +571,15 @@ export class EditedDocument {
 	keys(document: XmlDocument, blocks: readonly number[], edited: boolean): string[] {
 		return blocks.map((block, index) => {
 			const bytes = document.raw(block)
+			const cap = capBefore(document, block)
 
-			if (edited && (this.touchesDirty(document, block) || this.forced.has(block))) return `dirty${index}`
+			if (edited && (this.touchesDirty(document, block) || (cap >= 0 && this.touchesDirty(document, cap)) || this.forced.has(block)))
+				return `dirty${index}`
+			if (cap < 0) return `${fnv(bytes)}:${bytes.length}`
 
-			return `${fnv(bytes)}:${bytes.length}`
+			const capBytes = document.raw(cap)
+
+			return `${fnv(capBytes)}:${capBytes.length}+${fnv(bytes)}:${bytes.length}`
 		})
 	}
 

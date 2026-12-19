@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import type { SheetCommand } from "@filen/office/core/sheet"
 import type { SheetGridModel } from "@filen/office/react/sheet"
 import "@/lib/i18n"
@@ -17,10 +17,10 @@ afterEach(() => {
 
 const RANGE = { startRow: 0, startCol: 0, endRow: 5, endCol: 2 }
 
-function renderSort() {
+function renderSort(query: (...args: unknown[]) => Promise<unknown> = () => Promise.reject(new Error("no session"))) {
 	const run = vi.fn<(command: SheetCommand) => void>()
 	// No header texts: every column goes by its letter.
-	const model = { getSnapshot: () => ({ sheet: 3 }), entry: () => null } as unknown as SheetGridModel
+	const model = { getSnapshot: () => ({ sheet: 3 }), entry: () => null, session: { query } } as unknown as SheetGridModel
 
 	render(
 		<SortDialog
@@ -59,16 +59,17 @@ function button(name: string): HTMLButtonElement {
 
 const ASC = preview.previewSheetSortOrderAscending
 const DESC = preview.previewSheetSortOrderDescending
+const ON = preview.previewSheetSortOnValues
 
 describe("the Sort dialog", () => {
 	it("shows each level's order by its text", async () => {
 		renderSort()
 
-		expect(levels()).toEqual([`Column B / ${ASC}`])
+		expect(levels()).toEqual([`Column B / ${ON} / ${ASC}`])
 
 		fireEvent.click(screen.getByRole("combobox", { name: preview.previewSheetSortOrder }))
 		choose(await screen.findByRole("option", { name: DESC }))
-		expect(levels()).toEqual([`Column B / ${DESC}`])
+		expect(levels()).toEqual([`Column B / ${ON} / ${DESC}`])
 	})
 
 	it("adds, moves, copies and deletes levels with the chosen one following, and sends the keys in order", async () => {
@@ -77,7 +78,7 @@ describe("the Sort dialog", () => {
 		// Each new level takes the first column not yet used.
 		fireEvent.click(button(preview.previewSheetSortAddLevel))
 		fireEvent.click(button(preview.previewSheetSortAddLevel))
-		expect(levels()).toEqual([`Column B / ${ASC}`, `Column A / ${ASC}`, `Column C / ${ASC}`])
+		expect(levels()).toEqual([`Column B / ${ON} / ${ASC}`, `Column A / ${ON} / ${ASC}`, `Column C / ${ON} / ${ASC}`])
 		expect(chosen()).toBe(2)
 
 		const order = screen.getAllByRole("combobox", { name: preview.previewSheetSortOrder })[2]
@@ -88,19 +89,24 @@ describe("the Sort dialog", () => {
 		choose(await screen.findByRole("option", { name: DESC }))
 
 		fireEvent.click(button(preview.previewSheetSortMoveUp))
-		expect(levels()).toEqual([`Column B / ${ASC}`, `Column C / ${DESC}`, `Column A / ${ASC}`])
+		expect(levels()).toEqual([`Column B / ${ON} / ${ASC}`, `Column C / ${ON} / ${DESC}`, `Column A / ${ON} / ${ASC}`])
 		expect(chosen()).toBe(1)
 
 		fireEvent.click(button(preview.previewSheetSortCopyLevel))
-		expect(levels()).toEqual([`Column B / ${ASC}`, `Column C / ${DESC}`, `Column C / ${DESC}`, `Column A / ${ASC}`])
+		expect(levels()).toEqual([
+			`Column B / ${ON} / ${ASC}`,
+			`Column C / ${ON} / ${DESC}`,
+			`Column C / ${ON} / ${DESC}`,
+			`Column A / ${ON} / ${ASC}`
+		])
 		expect(chosen()).toBe(2)
 
 		fireEvent.click(button(preview.previewSheetSortDeleteLevel))
-		expect(levels()).toEqual([`Column B / ${ASC}`, `Column C / ${DESC}`, `Column A / ${ASC}`])
+		expect(levels()).toEqual([`Column B / ${ON} / ${ASC}`, `Column C / ${ON} / ${DESC}`, `Column A / ${ON} / ${ASC}`])
 		expect(chosen()).toBe(1)
 
 		fireEvent.click(button(preview.previewSheetSortMoveDown))
-		expect(levels()).toEqual([`Column B / ${ASC}`, `Column A / ${ASC}`, `Column C / ${DESC}`])
+		expect(levels()).toEqual([`Column B / ${ON} / ${ASC}`, `Column A / ${ON} / ${ASC}`, `Column C / ${ON} / ${DESC}`])
 		expect(chosen()).toBe(2)
 
 		fireEvent.click(button(preview.previewSheetSortApply))
@@ -129,11 +135,47 @@ describe("the Sort dialog", () => {
 
 		expect(header.checked).toBe(false)
 		expect(header.disabled).toBe(true)
-		expect(levels()).toEqual([`Row 1 / ${ASC}`])
+		expect(levels()).toEqual([`Row 1 / ${ON} / ${ASC}`])
 
 		fireEvent.click(button(preview.previewSheetSortApply))
 		expect(run).toHaveBeenCalledWith(
 			expect.objectContaining({ orientation: "cols", header: false, keys: [{ index: 0, descending: false }] })
+		)
+	})
+
+	it("orders a level by a custom list, either way", async () => {
+		const run = renderSort()
+
+		fireEvent.click(screen.getByRole("combobox", { name: preview.previewSheetSortOrder }))
+		choose(await screen.findByRole("option", { name: "Sat, Fri, Thu, Wed, …" }))
+		fireEvent.click(button(preview.previewSheetSortApply))
+		expect(run).toHaveBeenCalledWith(
+			expect.objectContaining({
+				keys: [{ index: 1, descending: true, by: { kind: "list", items: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] } }]
+			})
+		)
+	})
+
+	it("puts a colour the key's cells show on top or on bottom", async () => {
+		const query = vi.fn().mockResolvedValue({ fills: [null, 0xff0000], fonts: [null], icons: [], undecided: false })
+		const run = renderSort(query)
+
+		fireEvent.click(screen.getByRole("combobox", { name: preview.previewSheetSortOn }))
+		choose(await screen.findByRole("option", { name: preview.previewSheetSortOnCellColor }))
+
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		expect(query).toHaveBeenCalledWith("sort.looks", { sheet: 3, range: RANGE, orientation: "rows", header: true, key: 1 })
+
+		fireEvent.click(screen.getByRole("combobox", { name: preview.previewSheetSortLook }))
+		choose(await screen.findByRole("option", { name: "#FF0000" }))
+		fireEvent.click(screen.getByRole("combobox", { name: preview.previewSheetSortPlace }))
+		choose(await screen.findByRole("option", { name: preview.previewSheetSortOnBottom }))
+		fireEvent.click(button(preview.previewSheetSortApply))
+		expect(run).toHaveBeenCalledWith(
+			expect.objectContaining({ keys: [{ index: 1, descending: true, by: { kind: "cellColor", color: 0xff0000 } }] })
 		)
 	})
 })

@@ -918,7 +918,7 @@ export async function verifyDocxParts(input: VerifyPartsInput, slicing?: Slicing
 	}
 	const storyParts = new Map<string, StoryPart>(model.parts.map(part => [partKey(part.name), part]))
 	const storiesByPart = new Map<string, StoryChange[]>()
-	const cutsByPart = new Map<string, { from: number; to: number }[]>()
+	const cutsByPart = new Map<string, { from: number; to: number; bytes?: Uint8Array }[]>()
 	const added = new Set(changes.add.map(change => partKey(change.name)))
 
 	for (const cut of changes.removed) {
@@ -940,6 +940,47 @@ export async function verifyDocxParts(input: VerifyPartsInput, slicing?: Slicing
 
 		if (list === undefined) cutsByPart.set(key, [{ from: cut.from, to: cut.to }])
 		else list.push({ from: cut.from, to: cut.to })
+	}
+
+	// Root children that are no stories, written anew: each in place of a whole child of the root (or in front of
+	// one), its new bytes one well-formed element (or none) under the part's own root start tag.
+	for (const child of changes.children ?? []) {
+		const key = partKey(child.part.name)
+		const document = child.part.document
+		const rootNode = document.documentElement()
+		const node = nodeAt(document, child.from)
+
+		if (
+			storyParts.get(key) !== child.part ||
+			node >= document.count ||
+			document.start(node) !== child.from ||
+			(child.to !== child.from && document.end(node) !== child.to) ||
+			document.parent(node) !== rootNode
+		)
+			fail("content", `${child.part.name}: a rewritten element is not a child of its root`)
+
+		if (child.bytes.length > 0) {
+			const tag = decodeUtf8(document.bytes, document.start(rootNode), document.openEnd(rootNode))
+			const open = encodeUtf8(document.isSelfClosing(rootNode) ? tag.replace(/\/\s*>$/, ">") : tag)
+			const close = encodeUtf8(`</${document.name(rootNode)}>`)
+			const wrapped = new Uint8Array(open.length + child.bytes.length + close.length)
+
+			wrapped.set(open, 0)
+			wrapped.set(child.bytes, open.length)
+			wrapped.set(close, open.length + child.bytes.length)
+
+			const parsed = parseChecked(child.part.name, wrapped)
+			const root = parsed.documentElement()
+			const first = parsed.firstChild(root)
+
+			if (first < 0 || parsed.nextSibling(first) >= 0 || parsed.firstChildElement(root) !== first)
+				fail("content", `${child.part.name}: a rewritten element is not one element`)
+		}
+
+		const list = cutsByPart.get(key)
+
+		if (list === undefined) cutsByPart.set(key, [{ from: child.from, to: child.to, bytes: child.bytes }])
+		else list.push({ from: child.from, to: child.to, bytes: child.bytes })
 	}
 
 	for (const story of changes.stories) {
@@ -1430,7 +1471,7 @@ async function checkAssembly(
 	name: string,
 	part: StoryPart,
 	stories: readonly StoryChange[],
-	cuts: readonly { readonly from: number; readonly to: number }[],
+	cuts: readonly { readonly from: number; readonly to: number; readonly bytes?: Uint8Array }[],
 	root: string | undefined,
 	written: PartBytes,
 	inPackage: boolean,
@@ -1447,7 +1488,7 @@ async function checkAssembly(
 		to: number
 		output: Uint8Array | BytePieces
 		trusted: readonly number[]
-	}[] = cuts.map(cut => ({ story: undefined, ...cut, output: new Uint8Array(), trusted: [] }))
+	}[] = cuts.map(cut => ({ story: undefined, from: cut.from, to: cut.to, output: cut.bytes ?? new Uint8Array(), trusted: [] }))
 
 	if (root !== undefined)
 		replaced.push({

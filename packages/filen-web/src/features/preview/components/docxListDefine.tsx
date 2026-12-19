@@ -15,6 +15,7 @@ import { cn } from "@filen/shared"
 import { lengthUnit, useInputForm, type DocxInputChannelProps } from "@/features/preview/components/docxEditor.logic"
 import { DocxChoiceField } from "@/features/preview/components/docxFields"
 import {
+	BULLET_PICTURE_ACCEPT,
 	DOCX_BULLET_SYMBOLS,
 	bulletPictureBytes,
 	listDefineCommand,
@@ -78,8 +79,6 @@ const BODY_KEYS: Readonly<Record<DocxListDefineKind, PreviewKey>> = {
 const LEVEL_NUMBERS = ["1", "2", "3", "4", "5", "6", "7", "8", "9"] as const
 
 // What a picture bullet takes from this device: pictures the preview shows, WebP (converted) and SVG (as PNG).
-const BULLET_PICTURE_ACCEPT = "image/png,image/jpeg,image/gif,image/bmp,image/webp,image/svg+xml,.svg,.webp"
-
 function BulletPicture({
 	picture,
 	onPick,

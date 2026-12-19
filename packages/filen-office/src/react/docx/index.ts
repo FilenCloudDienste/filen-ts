@@ -20,3 +20,4 @@ export { DocxDocumentStore, IDLE_DOCUMENT, type DocxDocument, type DocxSource, t
 export { useDocxDocument } from "./useDocxDocument"
 export { useDocxViewer, type DocxViewer, type DocxViewerOptions } from "./useDocxViewer"
 export { patchPage, type PaintedLine } from "./paint/page"
+export { docxSmartArtPreview, type SmartArtPreviewBitmap, type SmartArtPreviewLayout } from "./smartArtPreview"

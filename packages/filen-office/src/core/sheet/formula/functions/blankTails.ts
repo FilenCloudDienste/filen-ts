@@ -1,7 +1,16 @@
 import { CellError, EmptyValue, HyperFormula, SimpleRangeValue } from "hyperformula"
 import { MAX_COLUMNS, MAX_ROWS } from "../../model/model"
 import { MAX_ARRAY_CELLS } from "../../refs/formulaRefs"
-import { rawNumber, unmodeledError, wholeTail, type PluginAst, type PluginCall, type PluginScalar, type PluginState } from "./plugin"
+import {
+	hugeBlockSize,
+	rawNumber,
+	unmodeledError,
+	wholeTail,
+	type PluginAst,
+	type PluginCall,
+	type PluginScalar,
+	type PluginState
+} from "./plugin"
 
 // A whole column's (row's) cells past where the engine ends reading it (formula/wholeRanges.ts) are all empty, and
 // Excel counts them: COUNTIF(A:A,"") is 1,048,576 less the column's filled cells. The engine's COUNTIF, COUNTIFS
@@ -15,6 +24,7 @@ export interface Plugin {
 		readonly criterionBuilder: { fromCellValue(raw: unknown, helper: unknown): { lambda(value: unknown): boolean } | undefined }
 	}
 	readonly arithmeticHelper: unknown
+	readonly dependencyGraph: unknown
 }
 
 type Method = (this: Plugin, ast: PluginCall, state: PluginState) => unknown
@@ -153,6 +163,40 @@ const SELF_GUARDED = new Set(["COUNTBLANK", "COUNTIF", "COUNTIFS", "LOOKUP", "SU
 
 const WHOLE = new Set(["COLUMN_RANGE", "ROW_RANGE", "NAMED_EXPRESSION"])
 
+interface AddressNode {
+	readonly row: number
+	readonly type: unknown
+	toSimpleCellAddress(base: unknown): { readonly sheet: number; readonly row: number; readonly col: number }
+}
+
+// A whole column or row, a name (which may be one), or a block the engine reads only as far as its sheet's cells reach
+// (formula/wholeRanges.ts blockRead): one past MAX_RANGE_CELLS, or a smaller one of more than one row cut short with it.
+function isWhole(plugin: Plugin, ast: Node, state: PluginState): boolean {
+	if (WHOLE.has(ast.type)) return true
+	if (ast.type !== "CELL_RANGE") return false
+
+	const from = ast["start"] as AddressNode | undefined
+	const to = ast["end"] as AddressNode | undefined
+
+	if (from === undefined || to === undefined) return false
+	// Ends of one kind (both absolute, both relative) tell its rows as written: one row is never cut short.
+	if (from.type === to.type && from.row === to.row) return false
+
+	const start = from.toSimpleCellAddress(state.formulaAddress)
+	const end = to.toSimpleCellAddress(state.formulaAddress)
+
+	return (
+		hugeBlockSize(
+			{
+				sheet: start.sheet,
+				start: { row: Math.min(start.row, end.row), col: Math.min(start.col, end.col) },
+				end: { row: Math.max(start.row, end.row), col: Math.max(start.col, end.col) }
+			},
+			plugin.dependencyGraph
+		) !== null
+	)
+}
+
 function unwrapped(ast: Node): Node {
 	let node = ast
 
@@ -183,13 +227,16 @@ function complete(ast: Node): boolean {
 }
 
 // Whether a whole column or row (or a name, which may be one) is read anywhere in the argument.
-function holdsWhole(ast: Node): boolean {
-	return WHOLE.has(ast.type) || (ast.type !== "ARRAY" && !complete(ast) && children(ast).some(holdsWhole))
+function holdsWhole(plugin: Plugin, ast: Node, state: PluginState): boolean {
+	return (
+		isWhole(plugin, ast, state) ||
+		(ast.type !== "ARRAY" && !complete(ast) && children(ast).some(child => holdsWhole(plugin, child, state)))
+	)
 }
 
 // The most empty cells past the engine's end of any whole column (row) read in the argument.
 function tailIn(plugin: Plugin, ast: Node, state: PluginState): number {
-	if (WHOLE.has(ast.type)) {
+	if (isWhole(plugin, ast, state)) {
 		const value = plugin.evaluateAst(ast, state)
 
 		return value instanceof SimpleRangeValue ? wholeTail(value) : 0
@@ -201,13 +248,14 @@ function tailIn(plugin: Plugin, ast: Node, state: PluginState): number {
 // Whether the whole columns and rows read in the argument with an empty rest past the engine's end are all columns
 // (`columns`) or all rows; true when none has one.
 function tailsAlong(plugin: Plugin, ast: Node, state: PluginState, columns: boolean): boolean {
-	if (WHOLE.has(ast.type)) {
+	if (isWhole(plugin, ast, state)) {
 		const value = plugin.evaluateAst(ast, state)
 		const range = value instanceof SimpleRangeValue ? value.range : undefined
 
 		if (range === undefined || wholeTail(value as SimpleRangeValue) === 0) return true
 
-		return (range.end.row === Number.POSITIVE_INFINITY) === columns
+		// A block past MAX_RANGE_CELLS is cut short along its rows alone: its empty rest is rows, as a whole column's.
+		return hugeBlockSize(range, plugin.dependencyGraph) === null ? (range.end.row === Number.POSITIVE_INFINITY) === columns : columns
 	}
 
 	return ast.type === "ARRAY" || complete(ast) || children(ast).every(child => tailsAlong(plugin, child, state, columns))
@@ -238,9 +286,27 @@ function exactMatch(ast: Node | undefined): boolean {
 // cells past where the engine ends reading them added to `tails` (per row, or per column); null where the engine
 // cannot read it so (a whole column through a function not in `allowed` that reads it by row, or is unknown here).
 function atLastLine(plugin: Plugin, ast: Node, state: PluginState, tails: Set<number>, allowed: ReadonlySet<string>): Node | null {
-	if (WHOLE.has(ast.type)) {
+	if (isWhole(plugin, ast, state)) {
 		const value = plugin.evaluateAst(ast, state)
 		const range = value instanceof SimpleRangeValue ? (value.range as FixedRange | undefined) : undefined
+		const block = range === undefined ? null : hugeBlockSize(range, plugin.dependencyGraph)
+
+		// A block past MAX_RANGE_CELLS the engine reads to its end is any other; else its own last row (past its sheet's
+		// cells, so empty) stands for every row of the rest.
+		if (value instanceof SimpleRangeValue && range !== undefined && block !== null) {
+			const tail = wholeTail(value)
+
+			if (tail === 0) return ast
+
+			tails.add(tail / value.width())
+
+			const at = (col: number) => ({
+				sheet: range.sheet,
+				toSimpleCellAddress: () => ({ sheet: range.sheet, col, row: range.end.row })
+			})
+
+			return { type: "CELL_RANGE", start: at(range.start.col), end: at(range.end.col) } as unknown as Node
+		}
 
 		if (value instanceof SimpleRangeValue && range !== undefined) {
 			const columns = range.end.row === Number.POSITIVE_INFINITY
@@ -280,8 +346,9 @@ function atLastLine(plugin: Plugin, ast: Node, state: PluginState, tails: Set<nu
 			const name = String(ast["procedureName"])
 			const args = ast["args"] as Node[]
 
-			if (SELF_GUARDED.has(name) || !holdsWhole(ast)) return ast
-			if (RANGE_AGGREGATES.has(name) && args.every(arg => !holdsWhole(arg) || WHOLE.has(unwrapped(arg).type))) return ast
+			if (SELF_GUARDED.has(name) || !holdsWhole(plugin, ast, state)) return ast
+			if (RANGE_AGGREGATES.has(name) && args.every(arg => !holdsWhole(plugin, arg, state) || isWhole(plugin, unwrapped(arg), state)))
+				return ast
 			// An exact MATCH finds the first: the engine's rows hold an empty one, the same as all past its end.
 			if (name === "MATCH" && exactMatch(args[2]) && args.every(arg => atLastLine(plugin, arg, state, new Set(), UNIFORM) !== null))
 				return ast
@@ -487,7 +554,7 @@ function takeReadsTails(plugin: Plugin, args: readonly Node[], state: PluginStat
 // the end of its sheet's cells, so one with a cell far down builds an array as large as a block that size would. Not
 // for XLOOKUP, which a block of any size is given to too: it searches its arrays and gives one line of them.
 function wholeTooLarge(plugin: Plugin, ast: Node, state: PluginState): boolean {
-	if (WHOLE.has(ast.type)) {
+	if (isWhole(plugin, ast, state)) {
 		const value = plugin.evaluateAst(ast, state)
 
 		return value instanceof SimpleRangeValue && value.width() * value.height() > MAX_ARRAY_CELLS
@@ -510,7 +577,7 @@ function refusingTails(run: Method, name: string): Method {
 			(name === "FILTER" && filterReadsTails(this, args, state)) ||
 			(name === "TAKE" && takeReadsTails(this, args, state))
 
-		if (!plain && args.some(arg => holdsWhole(arg) && tailIn(this, arg, state) > 0)) return unmodeledError()
+		if (!plain && args.some(arg => holdsWhole(this, arg, state) && tailIn(this, arg, state) > 0)) return unmodeledError()
 
 		return run.call(this, ast, state)
 	}

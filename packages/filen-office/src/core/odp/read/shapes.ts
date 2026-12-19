@@ -1,6 +1,14 @@
 import { groupBounds } from "../../presentation/groupBounds"
 import { connectorEnds, nearestSite, odfGluePoint, shownShapes } from "../../presentation/connectors"
-import { NO_PROPERTIES, parseLength, parsePercent, type OdfListStyle, type OdfProperties, type StyleScope } from "../../odf/index"
+import {
+	NO_PROPERTIES,
+	parseAngle,
+	parseLength,
+	parsePercent,
+	type OdfListStyle,
+	type OdfProperties,
+	type StyleScope
+} from "../../odf/index"
 import { Evaluator, GeometryError, enhancedPath, pointsPath, svgPath, type SubPath } from "../../odt/geometry"
 import type { PictureAdjust } from "../../presentation/edit/ops"
 import { tooDeep, tooLarge } from "../../presentation/refusal"
@@ -29,6 +37,7 @@ import {
 	type Xfrm
 } from "../../presentation/model"
 import { NodeKind } from "../../xml/index"
+import { equationText } from "../../presentation/math"
 import { presetOfOdfType } from "../../odf/presetShapes"
 import { decompose, transformMatrix, type Matrix } from "../../odf/transform"
 import { readScene } from "../../metafile/dr3d"
@@ -778,15 +787,17 @@ function cellProps(context: OdpContext, fragment: Fragment, styleName: string): 
 
 						return color === undefined ? undefined : { kind: "solid" as const, color }
 					})())
-	const borders: { [side in "l" | "r" | "t" | "b"]?: LineProps | "none" } = {}
+	const borders: { [side in "l" | "r" | "t" | "b" | "tl2br" | "bl2tr"]?: LineProps | "none" } = {}
 
 	for (const [side, name] of [
-		["l", "left"],
-		["r", "right"],
-		["t", "top"],
-		["b", "bottom"]
+		["l", "fo:border-left"],
+		["r", "fo:border-right"],
+		["t", "fo:border-top"],
+		["b", "fo:border-bottom"],
+		["tl2br", "style:diagonal-tl-br"],
+		["bl2tr", "style:diagonal-bl-tr"]
 	] as const) {
-		const value = cell.attributes.get(`fo:border-${name}`)
+		const value = cell.attributes.get(name)
 
 		if (value === undefined) continue
 		if (value === "none" || parseLength(value.trim().split(/\s+/u)[0]) === 0) {
@@ -822,6 +833,13 @@ function cellProps(context: OdpContext, fragment: Fragment, styleName: string): 
 	if (vertical === "middle") out.anchor = "ctr"
 	else if (vertical === "bottom") out.anchor = "b"
 	else if (vertical === "top") out.anchor = "t"
+
+	// §20.339 style:rotation-angle, counter-clockwise: 270 turns the text to run top to bottom (tcPr@vert "vert").
+	const angle = parseAngle(cell.attributes.get("style:rotation-angle"))
+	const turned = angle === undefined ? undefined : ((Math.round(angle) % 360) + 360) % 360
+
+	if (turned === 270) out.vert = "vert"
+	else if (turned === 90) out.vert = "vert270"
 
 	return Object.keys(out).length === 0 ? undefined : out
 }
@@ -987,6 +1005,30 @@ function readShape(context: OdpContext, scope: ShapeScope, node: number, depth: 
 						kind: "frame",
 						xfrm,
 						frame: { kind: "chart", part: `${path}/chart.xml`, workbook: { part: `${path}/content.xml`, kind: "odfTable" } }
+					}
+				}
+
+				// A formula object (ODF 1.3 Part 3 §16) is a text box holding its equation on a line of its own, centred.
+				const formula = path === undefined ? undefined : context.formula(path)
+
+				if (formula !== undefined) {
+					const props = graphicProps(context, style, empty, RECT, false)
+					const bodyPr = bodyPrOf(style.graphic, style.paragraph, wrap)
+					const rPr = formula.size === undefined ? {} : { sz: formula.size }
+					const text = equationText(formula.omml)
+
+					context.countRuns(1, text.length)
+
+					return {
+						...base,
+						kind: "sp",
+						xfrm,
+						props: { ...props, bodyPr },
+						text: {
+							bodyPr,
+							paragraphs: [{ pPr: { algn: "ctr" }, runs: [{ kind: "math", omml: formula.omml, text, rPr }] }]
+						},
+						...(presentationClass === undefined ? { txBox: true as const } : {})
 					}
 				}
 

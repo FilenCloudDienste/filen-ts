@@ -49,7 +49,8 @@ export const LineFlag = {
 export const FragmentFloat = { X: 0, WIDTH: 1, WORD_SPACING: 2, LETTER_SPACING: 3 } as const
 
 // fragmentInts: text start, text end, style, info (kind | flags | bidi level << 8), aux (object id for
-// objects, TabLeader for tabs).
+// objects, TabLeader for tabs, for text the tatweels (U+0640) drawn at each of its kashidaPositions(), counted in
+// its width).
 export const FragmentInt = { TEXT_START: 0, TEXT_END: 1, STYLE: 2, INFO: 3, AUX: 4 } as const
 
 export const FragmentKind = { TEXT: 0, TAB: 1, OBJECT: 2 } as const

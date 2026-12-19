@@ -1,6 +1,6 @@
 import { escapeAttribute } from "../xml/index"
 import { encodeXstring } from "../xlsx/edit/document"
-import type { XlsBorder, XlsFont, XlsGlobals, XlsXf } from "./workbook"
+import { EXTENDED_COLOR, type XlsBorder, type XlsFont, type XlsGlobals, type XlsXf } from "./workbook"
 
 // A BIFF8 workbook's FORMAT, FONT and XF records as a SpreadsheetML styles part (ECMA-376 §18.8). Every XF keeps its
 // index as a cellXfs record, so a cell's ixfe is its style index; fills and borders are shared where equal. Colors are
@@ -61,9 +61,14 @@ function hex(rgb: number): string {
 
 export type ColorMarkup = (icv: number, auto: boolean) => string
 
-// An icv as a <color>: RGB from the palette; the automatic color when `auto` (a border's), else nothing.
+// An icv as a <color>: RGB from the palette, or an extended color as given; the automatic color when `auto` (a
+// border's), else nothing.
 export function colorMarkup(globals: XlsGlobals): ColorMarkup {
 	return (icv, auto) => {
+		const extended = icv >= EXTENDED_COLOR ? globals.extendedColors[icv - EXTENDED_COLOR] : undefined
+
+		if (extended !== undefined) return `<color ${extended}/>`
+
 		const rgb = globals.color(icv)
 
 		if (rgb !== undefined) return `<color rgb="${hex(rgb)}"/>`
@@ -102,7 +107,7 @@ export function stylesXml(globals: XlsGlobals): XlsStyles {
 
 	const formatId = (ifmt: number): number => ids.get(ifmt) ?? (ifmt < FIRST_CUSTOM ? ifmt : 0)
 
-	// Fonts: BIFF has no font 4, so an XF's ifnt past 3 is one less here.
+	// Fonts: BIFF8 has no font 4, so an XF's ifnt past 3 is one less here.
 	const fonts = globals.fonts.length === 0 ? [defaultFont()] : globals.fonts
 	const fontXml = fonts.map(font => fontMarkup(font, color)).join("")
 
@@ -126,7 +131,7 @@ export function stylesXml(globals: XlsGlobals): XlsStyles {
 	let cellXfs = ""
 
 	for (const xf of xfs) {
-		const fontId = Math.min(xf.font >= 4 ? xf.font - 1 : xf.font, fonts.length - 1)
+		const fontId = Math.min(globals.fontIndex(xf.font), fonts.length - 1)
 		const fillId = index(fills, fillMarkup(xf, color))
 		const borderId = index(borders, borderMarkup(xf, color))
 
@@ -192,7 +197,8 @@ export function fontProperties(font: XlsFont, color: ColorMarkup, name: string):
 		color(font.color, false) +
 		`<${name} val="${escapeAttribute(encodeXstring(font.name))}"/>` +
 		(font.family > 0 && font.family < 6 ? `<family val="${String(font.family)}"/>` : "") +
-		(font.charset > 0 ? `<charset val="${String(font.charset)}"/>` : "")
+		(font.charset > 0 ? `<charset val="${String(font.charset)}"/>` : "") +
+		(font.scheme === 1 ? '<scheme val="major"/>' : font.scheme === 2 ? '<scheme val="minor"/>' : "")
 	)
 }
 

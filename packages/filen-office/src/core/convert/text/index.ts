@@ -2,6 +2,7 @@ import type { DocDecryption } from "../../doc/decrypt"
 import type { ProtectionKeyHash } from "../../doc/toDocx/index"
 import type { RtfTurns } from "../../rtf/turns"
 import { TextConversionError, type TextConversion, type TextSourceFormat, type TextTargetFormat } from "./report"
+import { exportDocx } from "./export"
 import { docToDocx, odtToDocx, odtTranslationToDocx, rtfToDocx } from "./toDocx"
 import { docxToOdt } from "./toOdt"
 
@@ -20,7 +21,8 @@ export type {
 export { withoutOrigins } from "./toDocx"
 
 // Text document conversions, bytes in and bytes out, with what the target could not hold counted by kind:
-// .docx → .odt, and .odt, .rtf, .doc → .docx. Nothing is dropped silently: each approximation or omission is in the
+// .docx → .odt, .odt, .rtf, .doc → .docx, and any of them saved as plain text, HTML or (but .rtf) RTF through its
+// WordprocessingML. Nothing is dropped silently: each approximation or omission is in the
 // report, and a file that cannot be converted is refused with a reason. Run where the document engine runs (a worker):
 // a whole document is read and written.
 
@@ -34,7 +36,23 @@ export interface TextConvertOptions {
 	readonly protectionKey?: (verifier: number) => Promise<ProtectionKeyHash>
 }
 
-const CONVERSIONS: ReadonlySet<string> = new Set(["docx>odt", "odt>docx", "rtf>docx", "doc>docx"])
+const CONVERSIONS: ReadonlySet<string> = new Set([
+	"docx>odt",
+	"odt>docx",
+	"rtf>docx",
+	"doc>docx",
+	"docx>txt",
+	"docx>html",
+	"docx>rtf",
+	"odt>txt",
+	"odt>html",
+	"odt>rtf",
+	"rtf>txt",
+	"rtf>html",
+	"doc>txt",
+	"doc>html",
+	"doc>rtf"
+])
 
 export function canConvertText(from: TextSourceFormat, to: TextTargetFormat): boolean {
 	return CONVERSIONS.has(`${from}>${to}`)
@@ -49,6 +67,19 @@ export async function convertText(
 	if (!canConvertText(from, to)) return { ok: false, refusal: { reason: "unsupported", message: `no conversion from ${from} to ${to}` } }
 
 	try {
+		if (to === "txt" || to === "html" || to === "rtf") {
+			// Another source through the .docx it converts to, both steps' losses counted.
+			const docx =
+				from === "docx" ? undefined : await (from === "odt" ? odtToDocx : from === "rtf" ? rtfToDocx : docToDocx)(source, options)
+			const result = await exportDocx(docx?.bytes ?? source, to, options)
+
+			if (docx !== undefined)
+				for (const feature of docx.lossy.report(from, "docx").features) result.lossy.add(feature.kind, feature.count)
+			if (options.turns?.signal.aborted === true) throw new TextConversionError("aborted", "aborted")
+
+			return { ok: true, bytes: result.bytes, lossy: result.lossy.report(from, to) }
+		}
+
 		const result =
 			from === "docx"
 				? await docxToOdt(source, options)

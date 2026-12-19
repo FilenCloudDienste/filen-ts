@@ -1,8 +1,10 @@
 import { spliceAll } from "../../arrays"
-import type { Node } from "prosemirror-model"
+import type { MarkType, Node } from "prosemirror-model"
 import type { EditorState, Transaction } from "prosemirror-state"
 import type { Mapping } from "prosemirror-transform"
 import type { DocxEditorSession } from "../edit/session"
+import { SetAttrsStep } from "../edit/attrs"
+import { markStepPieces, markStepTypes, markStepsOf } from "../edit/marks"
 import { docxSchema } from "../edit/schema"
 import type { SpellingChecker, SpellingIssue, SpellingMark, SpellingSuggestOptions } from "../../spelling/checker"
 import { type SpellingTimers, defaultTimers, inWordStyle, spellingQuery } from "../../spelling/words"
@@ -144,6 +146,77 @@ function changedRange(mapping: Mapping): { from: number; to: number } | undefine
 			to = Math.max(to, end)
 		})
 	})
+
+	return from <= to ? { from, to } : undefined
+}
+
+// The mark types a run's spelling facts read (scan.ts: skipped, script and language): a step changing only
+// others (bold, colour, size) leaves every verdict as it was.
+const SPELLING_MARKS: ReadonlySet<MarkType> = new Set([
+	docxSchema.marks.lang,
+	docxSchema.marks.no_proof,
+	docxSchema.marks.char_style,
+	docxSchema.marks.run,
+	docxSchema.marks.plain,
+	docxSchema.marks.deletion,
+	docxSchema.marks.move_from
+])
+
+// The range of `tr`'s document that its steps moving no position changed for spelling (a language, w:noProof,
+// character or paragraph style set), or undefined. Other formatting changes nothing checked.
+function restyledRange(tr: Transaction): { from: number; to: number } | undefined {
+	let from = Number.POSITIVE_INFINITY
+	let to = Number.NEGATIVE_INFINITY
+	const steps = tr.steps
+
+	// One forward pass: the running range is carried through each step's map, so no step maps through all later ones.
+	for (let index = 0; index < steps.length; index++) {
+		const step = steps[index]
+
+		if (step === undefined) continue
+
+		const parts = markStepsOf(step)
+
+		if (parts !== undefined) {
+			for (const part of parts) {
+				if (!markStepTypes(part).some(type => SPELLING_MARKS.has(type))) continue
+
+				for (const piece of markStepPieces(part)) {
+					from = Math.min(from, piece.from)
+					to = Math.max(to, piece.to)
+				}
+			}
+
+			continue
+		}
+
+		if (step instanceof SetAttrsStep) {
+			// The document after the step (it moves nothing): a style change reaches all of the node's content.
+			const doc = tr.docs[index + 1] ?? tr.doc
+
+			for (const entry of step.entries) {
+				if (!Object.hasOwn(entry.attrs, "styleId")) continue
+
+				from = Math.min(from, entry.pos)
+				to = Math.max(to, entry.pos + (doc.nodeAt(entry.pos)?.nodeSize ?? 1))
+			}
+
+			continue
+		}
+
+		if (from > to) continue
+
+		const map = step.getMap()
+
+		from = map.map(from, 1)
+		to = map.map(to, -1)
+
+		// Deleted outright: the moving step's own range covers it.
+		if (from > to) {
+			from = Number.POSITIVE_INFINITY
+			to = Number.NEGATIVE_INFINITY
+		}
+	}
 
 	return from <= to ? { from, to } : undefined
 }
@@ -349,6 +422,11 @@ export class DocxSpelling {
 			// The paragraphs around it too: an edit at a paragraph's edge joins or splits paragraphs.
 			if (range !== undefined)
 				this.dirty = addRange(this.dirty, Math.max(0, range.from - 1), Math.min(tr.doc.content.size, range.to + 1))
+
+			const restyled = restyledRange(tr)
+
+			if (restyled !== undefined)
+				this.dirty = addRange(this.dirty, Math.max(0, restyled.from - 1), Math.min(tr.doc.content.size, restyled.to + 1))
 		}
 
 		if (changed) {

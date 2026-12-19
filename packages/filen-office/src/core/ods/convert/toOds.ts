@@ -39,6 +39,7 @@ import { cellRef, columnName, parseRangeRef } from "../../xlsx/write/text"
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetProtectedAction, type SheetRange } from "../../sheet/protocol"
 import { OdfNs } from "../../odf/namespaces"
 import { ofSheetName, openFormula } from "../formula/toOf"
+import { formulaSheets } from "../../sheet/refs/formulaRefs"
 import { openOds } from "../open"
 import { odsSource, setOdsSource, type OdsSource } from "../source"
 import { saveOds } from "../write/save"
@@ -970,11 +971,8 @@ function prepareNames(workbook: XlsxWorkbook, report: SheetLossyReport, titles: 
 		}
 
 		// A name of another workbook's cells ([1]Sheet!A1, ECMA-376 Part 1 §18.17.2.3) or of a sheet that is not
-		// here: OpenDocument would take it for a sheet of this one.
-		const area = /^(?:'((?:[^']|'')+)'|([^!'\s]+))!/.exec(name.formula.trim())
-		const named = area === null ? undefined : (area[1]?.replaceAll("''", "'") ?? area[2] ?? "")
-
-		if (/\[\d+\]/.test(name.formula) || (named !== undefined && !sheets.has(named.toUpperCase()))) {
+		// here: OpenDocument would take it for a sheet of this one. A 3-D span (Jan:Dec!A1) names both its ends.
+		if (/\[\d+\]/.test(name.formula) || !formulaSheets(name.formula).every(end => sheets.has(end.toUpperCase()))) {
 			report.note(/\[\d+\]/.test(name.formula) ? "externalLink" : "definedName", scope)
 
 			continue
@@ -1518,7 +1516,7 @@ async function packageOf(content: string, styles: string, files: PackageFiles = 
 }
 
 // How the workbook calculates, which the writer copies (ODF 1.3 Part 3 §9.4.1): its null date (the 1904 date system's
-// day 0, §9.4.2) and its iteration (§9.4.3).
+// day 0, §9.4.2), its iteration (§9.4.3) and precision as shown.
 function calculation(workbook: XlsxWorkbook): string {
 	const calc = workbook.calc
 	const date = workbook.date1904 ? '<table:null-date table:date-value="1904-01-01"/>' : ""
@@ -1526,7 +1524,11 @@ function calculation(workbook: XlsxWorkbook): string {
 		? `<table:iteration table:status="enable"${attr("table:steps", String(calc.iterateCount))}${attr("table:maximum-difference", String(calc.iterateDelta))}/>`
 		: ""
 
-	return date === "" && iteration === "" ? "" : `<table:calculation-settings>${date}${iteration}</table:calculation-settings>`
+	const precision = calc.fullPrecision ? "" : ' table:precision-as-shown="true"'
+
+	return date === "" && iteration === "" && precision === ""
+		? ""
+		: `<table:calculation-settings${precision}>${date}${iteration}</table:calculation-settings>`
 }
 
 // An empty spreadsheet of one table the save leaves out (every sheet is new), its default cell style the look of

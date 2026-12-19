@@ -14,6 +14,7 @@ import {
 	LINE_INTS
 } from "../text/displayList"
 import { TabLeader } from "../text/paragraph"
+import { paintedEffectRuns, paintedItemCount, paintOuterEffects, type ItemRange } from "./canvasEffects"
 import { closedCommands, commandBounds, compoundMask, type CompoundMask } from "./compoundLine"
 import type { DrawingData } from "./data"
 import {
@@ -43,6 +44,7 @@ import {
 	averageColor,
 	blockTop,
 	bodyFrame,
+	bodyWarp,
 	boundsThrough,
 	clamp,
 	finite,
@@ -50,15 +52,14 @@ import {
 	FONT_FAMILY,
 	index,
 	insetOf,
-	lineBaseline,
 	linearGradientLine,
-	linePieces,
 	MAX_COORD,
 	matrixOf,
 	mixRgba,
 	mod,
 	modify,
 	patternCoverage,
+	placeLines,
 	presetDashes,
 	PX_PER_PT,
 	recolorPixels,
@@ -78,7 +79,8 @@ import { layoutBlock } from "./textBlock"
 // the slide on screen: paths with every paint kind (solid, linear and path gradients, preset patterns, pictures
 // stretched or tiled, Gouraud-shaded meshes rasterised at the drawn resolution, metafile gradients with their spread),
 // strokes with caps, joins, dashes and compound or inset lines, clips and boolean clip regions, pictures cropped and
-// recoloured, shadows, and text drawn with fillText in the faces the worker registered.
+// recoloured, shadows, nested elements' outer effects (canvasEffects.ts), and text drawn with fillText in the faces
+// the worker registered.
 //
 // The canvas is typed structurally (Canvas2DLike), so the module needs no DOM and runs against a recorder in tests.
 // The data crossed a thread boundary: every number is checked before it reaches the context. Nothing is fetched or
@@ -184,6 +186,8 @@ const MAX_ITEMS = 200_000
 const MAX_DASHES = 32
 const MAX_RUNS = 50_000
 const MAX_CLIP_CHAIN = 1024
+// Items redrawn for element effects, in all.
+const MAX_EFFECT_COPIES = 200_000
 const MAX_CLIP_SHAPES = 4096
 const MAX_GLYPHS = 20_000
 // Gradient periods drawn for a reflected or repeated metafile gradient.
@@ -392,19 +396,38 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 	private readonly data: DrawingData
 	private readonly context: CanvasPaintContext<I>
 	private readonly recolored: WeakMap<DrawingImage, Recolored<I>>
-	// Drawing space → device.
-	private readonly base: Matrix
+	// Drawing space → device (moved or mirrored while an element's effects are cast from a copy of its items).
+	private base: Matrix
 	// The item being drawn: its local space → device.
 	private local: Matrix = IDENTITY_MATRIX
-	// A shadow's silhouette is being drawn (castShadow).
+	// A shadow's silhouette is being drawn (castShadow), or a far-off copy whose shadow alone lands.
 	private casting = false
+	// The opacity items are drawn at (the context's when painting starts, times a reflection's).
+	private alpha = 1
+	// Copies of an element's items are being drawn for its effects: without the items' own shadows.
+	private copying = false
+	// Items left to redraw for element effects.
+	private copies = MAX_EFFECT_COPIES
+	// Only the nested elements' outer effects are drawn, not the items (PaintDrawingOptions.elementEffectsOnly), those
+	// opening in `effectItems` (PaintDrawingOptions.elementEffectsItems).
+	private readonly effectsOnly: boolean
+	private readonly effectItems: ItemRange | undefined
 
-	constructor(ctx: Canvas2DLike<I>, data: DrawingData, base: Matrix, context: CanvasPaintContext<I>) {
+	constructor(
+		ctx: Canvas2DLike<I>,
+		data: DrawingData,
+		base: Matrix,
+		context: CanvasPaintContext<I>,
+		effectsOnly: boolean,
+		effectItems?: ItemRange
+	) {
 		this.ctx = ctx
 		this.data = data
 		this.base = base
 		this.context = context
 		this.recolored = recoloredOf(context)
+		this.effectsOnly = effectsOnly
+		this.effectItems = effectsOnly ? effectItems : undefined
 	}
 
 	private place(m: Matrix): void {
@@ -438,34 +461,123 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		try {
 			this.place(this.base)
 
-			if (typeof data.background === "number" && width > 0 && height > 0) {
+			if (!this.effectsOnly && typeof data.background === "number" && width > 0 && height > 0) {
 				ctx.fillStyle = canvasColor(data.background)
 				ctx.fillRect(0, 0, width, height)
 			}
 
-			const count = Math.min(
-				index(data.itemCount) < 0 ? 0 : data.itemCount,
-				MAX_ITEMS,
-				Math.floor(data.itemFloats.length / ITEM_FLOATS),
-				Math.floor(data.itemInts.length / ITEM_INTS)
-			)
-			const itemClips = data.itemClips instanceof Int32Array ? data.itemClips : null
+			const count = paintedItemCount(data)
+			const runs = paintedEffectRuns(data)
+			const from = this.effectItems?.start ?? 0
+			const to = this.effectItems?.end ?? count
+			let run = 0
+
+			this.alpha = clamp(ctx.globalAlpha, 0, 1, 1)
+
+			if (this.effectsOnly) {
+				for (const { entry, start, end } of runs) if (start >= from && start < to) this.elementEffects(entry, start, end)
+
+				return
+			}
 
 			for (let item = 0; item < count; item++) {
-				const flags = data.itemInts[item * ITEM_INTS + ItemInt.FLAGS] ?? 0
+				// An element's items are consecutive: its effects go under them, from its first.
+				for (let next = runs[run]; next !== undefined && next.start === item; next = runs[++run])
+					this.elementEffects(next.entry, next.start, next.end)
 
-				if ((flags & ItemFlag.HIDDEN) !== 0) continue
-
-				const chain = this.clipChain(itemClips === null ? -1 : index(itemClips[item]))
-
-				// A malformed clip hides the item rather than showing what it would have clipped away.
-				if (chain === undefined) continue
-
-				this.item(item, flags, chain)
+				this.drawItem(item)
 			}
 		} finally {
 			ctx.restore()
 		}
+	}
+
+	private drawItem(item: number): void {
+		const data = this.data
+		const flags = data.itemInts[item * ITEM_INTS + ItemInt.FLAGS] ?? 0
+
+		if ((flags & ItemFlag.HIDDEN) !== 0) return
+
+		const chain = this.clipChain(data.itemClips instanceof Int32Array ? index(data.itemClips[item]) : -1)
+
+		// A malformed clip hides the item rather than showing what it would have clipped away.
+		if (chain === undefined) return
+
+		this.item(item, flags, chain)
+	}
+
+	// --- Element effects ---
+
+	// The outer effects of a nested element (an elementEffects entry) whose items are [start, end), cast from copies of
+	// them as paintOuterEffects draws a layer's: its own copies leave out the items' shadows and the effects of
+	// elements nested in it.
+	private elementEffects(entryIndex: number, start: number, end: number): void {
+		const entry = Array.isArray(this.data.elementEffects) ? this.data.elementEffects[entryIndex] : undefined
+
+		if (entry === undefined || entry === null || typeof entry !== "object" || !Array.isArray(entry.effects)) return
+		if (entry.effects.length === 0 || end - start > this.copies) return
+
+		const { ctx } = this
+		const base = this.base
+		const alpha = this.alpha
+		const local = this.local
+		const bottom = clamp(entry.y, -MAX_COORD, MAX_COORD, 0) + clamp(entry.height, 0, MAX_COORD, 0)
+		let away: number | undefined
+
+		const copy = (placed: Matrix, opacity: number, offCanvas: boolean): void => {
+			if (end - start > this.copies) return
+
+			this.copies -= end - start
+			this.base = placed
+			this.alpha = opacity
+			this.copying = true
+			this.casting = offCanvas
+
+			try {
+				for (let item = start; item < end; item++) this.drawItem(item)
+			} finally {
+				this.base = base
+				this.alpha = alpha
+				this.local = local
+				this.copying = false
+				this.casting = false
+			}
+		}
+
+		paintOuterEffects(
+			ctx,
+			entry.effects,
+			{
+				offset: (dx, dy) => [base[0] * dx + base[2] * dy, base[1] * dx + base[3] * dy],
+				blurScale: scaleOf(base),
+				// How far right the items reach on the device, measured only for a shadow or glow the copy budget still
+				// covers: no more work than the copy it places.
+				away: () => {
+					if (end - start > this.copies) return undefined
+
+					let reach = -Infinity
+
+					for (let item = start; item < end; item++) {
+						const at = this.reach(
+							item * ITEM_INTS,
+							item * ITEM_FLOATS,
+							multiply(base, matrixOf(this.data.itemFloats, item * ITEM_FLOATS))
+						)
+
+						if (at !== undefined) reach = Math.max(reach, at)
+					}
+
+					away = Number.isFinite(reach) ? Math.max(0, reach) + 1 : undefined
+
+					return away
+				}
+			},
+			{
+				away: () => copy(multiply([1, 0, 0, 1, -(away ?? 0), 0], base), alpha, true),
+				// Mirrored about the element's bottom edge, `distance` below it.
+				mirrored: (distance, opacity) => copy(multiply(base, [1, 0, 0, -1, 0, 2 * bottom + distance]), alpha * opacity, false)
+			}
+		)
 	}
 
 	// --- Clips ---
@@ -661,7 +773,7 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 
 			if (opacity <= 0) return
 
-			ctx.globalAlpha = opacity
+			ctx.globalAlpha = opacity * this.alpha
 
 			switch (flags & ItemFlag.BLEND_MASK) {
 				case ItemFlag.BLEND_MULTIPLY:
@@ -681,7 +793,7 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 
 			this.local = multiply(this.base, matrixOf(data.itemFloats, f))
 
-			if (!this.castShadow(shadow, i, f, flags)) this.shadow(shadow)
+			if (!this.copying && !this.castShadow(shadow, i, f, flags)) this.shadow(shadow)
 
 			switch (data.itemInts[i + ItemInt.KIND]) {
 				case ItemKind.PATH:
@@ -1787,37 +1899,31 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 
 			return ctx.measureText(value).width
 		}
-		const frame = bodyFrame(body, text.paragraphs, this.box(f), this.runs, measure)
+		const box = this.box(f)
+		const frame = bodyFrame(body, text.paragraphs, box, this.runs, measure)
 
 		if (frame === null) return
 
-		const { left, right, rotation, cx, cy, scale, columnStep } = frame
-		let cursor = frame.top
-		let column = 0
+		const { rotation, cx, cy, scale } = frame
+		const lines = placeLines(frame, measure)
+		const warp = bodyWarp(text.warp, lines, box, body.vertical)
+		let placed = this.local
 
 		if (rotation !== 0) {
 			const radians = (rotation * Math.PI) / 180
 			const cos = Math.cos(radians)
 			const sin = Math.sin(radians)
 
-			this.place(multiply(this.local, [cos, sin, -sin, cos, cx - cos * cx + sin * cy, cy - sin * cx - cos * cy]))
+			placed = multiply(placed, [cos, sin, -sin, cos, cx - cos * cx + sin * cy, cy - sin * cx - cos * cy])
 		}
+
+		if (warp !== undefined) placed = multiply(placed, warp)
+		if (placed !== this.local) this.place(placed)
 
 		ctx.textAlign = "left"
 
-		for (const line of frame.lines) {
-			if (line.column !== column) {
-				column = line.column
-				cursor = frame.top
-			}
-
-			const shift = column * columnStep
-
-			cursor += line.before
-
-			const baseline = lineBaseline(line, cursor)
-
-			for (const piece of linePieces(line, left + shift, right + shift, measure, scale)) {
+		for (const { baseline, pieces } of lines) {
+			for (const piece of pieces) {
 				const run = piece.run
 				const size = runPx(run, scale)
 				const raise = clamp(run.baseline, -1, 1, 0) * clamp(run.size, 1, 1000, 11) * PX_PER_PT * scale
@@ -1827,28 +1933,42 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 				this.show(piece.text, run, piece.x, baseline - raise, size, (color & 255) === 0 ? null : canvasColor(color))
 				this.outline(piece.text, run, piece.x, baseline - raise, scale)
 			}
-
-			cursor += line.height + line.after
 		}
 	}
 }
 
-// Paints `data` onto `ctx` through `matrix` (drawing px → the context's pixels, a b c d e f). The context's own
-// transform is replaced while painting and restored after.
+export interface PaintDrawingOptions {
+	// Draws only the outer effects of the drawing's nested elements (DrawingData.elementEffects), not the drawing: what
+	// a PDF, which has no blur of its own, places under the drawing's vectors.
+	readonly elementEffectsOnly?: boolean
+	// With elementEffectsOnly: only the elements whose effects open in these items (a PDF places each split's raster
+	// between the vectors drawn before and after it: elementEffectSplits).
+	readonly elementEffectsItems?: ItemRange
+}
+
+// Paints `data` onto `ctx` through `matrix` (drawing px → the context's pixels, a b c d e f), its nested elements'
+// outer effects (shadows, glows, reflections) under their items. The context's own transform is replaced while
+// painting and restored after; its opacity applies to everything drawn.
 export function paintDrawingCanvas<I extends CanvasSized>(
 	ctx: Canvas2DLike<I>,
 	data: DrawingData,
 	matrix: readonly number[],
-	images: CanvasPaintContext<I>
+	images: CanvasPaintContext<I>,
+	options: PaintDrawingOptions = {}
 ): void {
-	new CanvasDrawingPainter(ctx, data, matrixOf(matrix), images).paint()
+	new CanvasDrawingPainter(ctx, data, matrixOf(matrix), images, options.elementEffectsOnly === true, options.elementEffectsItems).paint()
 }
 
 // Every image a drawing shows (picture fills and image items, hidden items skipped), once each, so the caller can
-// decode them before painting.
-export function canvasDrawingImages(data: DrawingData): DrawingImage[] {
+// decode them before painting; with `items`, those items' alone.
+export function canvasDrawingImages(data: DrawingData, items?: ItemRange): DrawingImage[] {
 	const ints = data.itemInts
-	const count = Math.min(index(data.itemCount) < 0 ? 0 : data.itemCount, MAX_ITEMS, Math.floor(ints.length / ITEM_INTS))
+	const count = Math.min(
+		index(data.itemCount) < 0 ? 0 : data.itemCount,
+		MAX_ITEMS,
+		Math.floor(ints.length / ITEM_INTS),
+		items?.end ?? Infinity
+	)
 	const seen = new Set<DrawingImage>()
 	const out: DrawingImage[] = []
 	const add = (imageIndex: number): void => {
@@ -1865,7 +1985,7 @@ export function canvasDrawingImages(data: DrawingData): DrawingImage[] {
 		if (paint !== undefined && paint !== null && paint.kind === "image") add(index(paint.image))
 	}
 
-	for (let item = 0; item < count; item++) {
+	for (let item = Math.max(0, items?.start ?? 0); item < count; item++) {
 		const i = item * ITEM_INTS
 
 		if (((ints[i + ItemInt.FLAGS] ?? 0) & ItemFlag.HIDDEN) !== 0) continue

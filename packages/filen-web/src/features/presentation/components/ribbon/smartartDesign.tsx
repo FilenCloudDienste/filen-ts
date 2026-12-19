@@ -9,8 +9,10 @@ import {
 	PaletteIcon,
 	PanelLeftIcon,
 	PlusIcon,
+	RefreshCcwIcon,
 	SparklesIcon
 } from "lucide-react"
+import { toast } from "sonner"
 import type { SmartArtDefRef, SmartArtOp } from "@filen/office/core/presentation"
 import {
 	SMARTART_COLORS,
@@ -36,6 +38,7 @@ import {
 	activeNodeIndex,
 	addNodeOp,
 	canInsertSmartArt,
+	convertSmartArt,
 	SmartArtPreviewCanvas,
 	useSmartArtPreviews,
 	newNodeId,
@@ -48,8 +51,9 @@ import type { PreviewKey } from "@/lib/i18n"
 
 // The SmartArt Design tab, while one SmartArt graphic is selected: Create graphic (add a shape after, before, above
 // or below the node chosen in the text pane, or the last one; promote, demote, move up and down, each off where the
-// outline makes it impossible; the text pane), Layouts (our gallery's and the file's own), and SmartArt styles (style
-// and colours: our gallery's and the file's own). The file's own definitions switch within this file only.
+// outline makes it impossible; the text pane), Layouts (our gallery's and the file's own), SmartArt styles (style
+// and colours: our gallery's and the file's own), and Convert (to text, to shapes). The file's own definitions switch
+// within this file only.
 
 const BUTTON = 30
 const MENU = 44
@@ -314,6 +318,56 @@ function DefinitionItems({
 	)
 }
 
+// ---- convert -------------------------------------------------------------------------------------------------------
+
+const CONVERSIONS: readonly { readonly to: "text" | "shapes"; readonly label: PreviewKey }[] = [
+	{ to: "text", label: "previewPptxSmartArtConvertToText" },
+	{ to: "shapes", label: "previewPptxSmartArtConvertToShapes" }
+]
+
+// Convert ▾ (PowerPoint's SmartArt Design ▸ Reset ▸ Convert): the diagram as a bulleted text box of its outline, or as
+// a group of the shapes it is drawn with; either in its place, one undo step. A diagram inside a group has no place of
+// its own on the slide and is not converted.
+function ConvertMenu({ editor }: { editor: PresentationRibbonEditor }) {
+	const { t } = useTranslation("preview")
+	const { target, shape, info } = useSmartArtDiagram(editor)
+	const focus = useCommandMenuFocus()
+	const usable =
+		target !== undefined && shape !== undefined && info !== undefined && shape.parent === undefined && shape.lock === undefined
+
+	return (
+		<DropdownMenu onOpenChange={focus.opened}>
+			<RibbonMenuTrigger
+				label={t("previewPptxSmartArtConvert")}
+				icon={<RefreshCcwIcon />}
+				disabled={!usable}
+			/>
+			<DropdownMenuContent
+				finalFocus={focus.finalFocus}
+				data-preview-surface
+			>
+				{CONVERSIONS.map(item => (
+					<DropdownMenuItem
+						key={item.to}
+						disabled={!usable}
+						onClick={() => {
+							focus.ran()
+
+							if (target === undefined || shape === undefined) return
+
+							void convertSmartArt(editor, target, shape.xfrm, item.to).then(ok => {
+								if (!ok) toast.error(t("previewPptxSmartArtConvertFailed"))
+							})
+						}}
+					>
+						{t(item.label)}
+					</DropdownMenuItem>
+				))}
+			</DropdownMenuContent>
+		</DropdownMenu>
+	)
+}
+
 // ---- the groups --------------------------------------------------------------------------------------------------
 
 export const smartartDesignGroups: PresentationGroups = context => {
@@ -370,6 +424,15 @@ export const smartartDesignGroups: PresentationGroups = context => {
 					/>
 				</>
 			)
+		},
+		{
+			id: "smartartConvert",
+			label: t("previewPptxSmartArtConvertGroup", { ns: "preview" }),
+			icon: RefreshCcwIcon,
+			width: MENU,
+			priority: 1,
+			single: true,
+			content: <ConvertMenu editor={editor} />
 		}
 	]
 }

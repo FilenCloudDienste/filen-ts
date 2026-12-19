@@ -76,6 +76,9 @@ const EXAMPLES: Readonly<Record<DocxEditorCommandType, object>> = {
 	"paragraph.hangingIndent": { direction: 1 },
 	"paragraph.tabs": { set: [{ position: 1440, alignment: "right", leader: "dot" }] },
 	"paragraph.flow": { keepNext: true, outlineLevel: 9 },
+	"paragraph.leftToRight": {},
+	"paragraph.rightToLeft": {},
+	"language.set": { language: "ar-SA", noProof: false },
 	"paragraph.borders": { bottom: { style: "single", size: 6, color: "auto", space: 1 }, top: null },
 	"paragraph.shading": { fill: "FFEE00", theme: "accent1", tint: 51 },
 	"format.copy": {},
@@ -83,6 +86,7 @@ const EXAMPLES: Readonly<Record<DocxEditorCommandType, object>> = {
 	"link.set": { target: "https://filen.io/", text: "Filen" },
 	"link.remove": {},
 	"insert.pageBreak": {},
+	"insert.columnBreak": {},
 	"insert.lineBreak": {},
 	"insert.horizontalLine": {},
 	"insert.symbol": { text: "\u00a9" },
@@ -119,6 +123,20 @@ const EXAMPLES: Readonly<Record<DocxEditorCommandType, object>> = {
 	"table.cell.shading": { fill: "FFEE00" },
 	"table.cell.vAlign": { align: "bottom" },
 	"table.distributeColumns": {},
+	"table.borders": { preset: "outside", border: { style: "double", size: 6, color: "FF0000" } },
+	"table.cell.border": { edge: "right", border: { style: "dashed", size: 8, color: "00AA00" } },
+	"table.row.height": { twips: 720, rule: "exact" },
+	"table.row.allowBreak": { allow: false },
+	"table.cellMargins": { top: 0, bottom: 0, left: 108, right: 108 },
+	"table.autoFit": { mode: "window" },
+	"table.styleOption": { option: "bandedColumns", on: true },
+	"table.cell.textDirection": { direction: "btLr" },
+	"table.cell.margins": { margins: { top: 0, bottom: 0, left: 144, right: 144 } },
+	"table.distributeRows": { heights: [400, 600] },
+	"table.sort": { column: 0, kind: "text", descending: false, header: false },
+	"table.split": {},
+	"table.fromText": { separator: "tab" },
+	"table.toText": { separator: { char: "|" } },
 	"insert.sectionBreak": { kind: "nextPage" },
 	"header.edit": {},
 	"footer.edit": {},
@@ -129,6 +147,8 @@ const EXAMPLES: Readonly<Record<DocxEditorCommandType, object>> = {
 	"footer.remove": {},
 	"section.deleteBreak": {},
 	"page.setup": { orientation: "landscape", margins: { top: 1440, left: 1080 }, columns: { count: 2, space: 720 } },
+	"page.color": { color: "FFF2CC" },
+	"page.watermark": { watermark: { kind: "text", text: "DRAFT" } },
 	"note.insertFootnote": {},
 	"note.insertEndnote": {},
 	"note.goto": {},
@@ -148,6 +168,16 @@ const EXAMPLES: Readonly<Record<DocxEditorCommandType, object>> = {
 	"insert.field": { instruction: "SEQ Figure \\* ARABIC" },
 	"bookmark.delete": { name: "_Toc123" },
 	"bookmark.rename": { name: "Results2026", to: "Results2027" },
+	"caption.insert": { label: "Figure", position: "below", format: "ARABIC", excludeLabel: false, text: ": Results" },
+	"toc.insertFigures": { label: "Figure", hyperlinks: true },
+	"crossref.insert": { target: { kind: "caption", pos: 12, part: "label" }, show: "text", hyperlink: true, position: false },
+	"index.mark": { entry: "Fruit", subentry: "Apple", bold: true },
+	"index.insert": {},
+	"citation.insert": { tag: "Smi20", pages: "4" },
+	"bibliography.insert": {},
+	"merge.insertField": { name: "First Name" },
+	"merge.recipients": { text: "Name,City\nAda,London" },
+	"merge.preview": { record: 0 },
 	"control.check": {},
 	"control.choose": { value: "Option B" },
 	"control.date": { iso: "2026-10-12" },
@@ -232,6 +262,11 @@ const INVALID: readonly object[] = [
 	{ type: "paragraph.flow" },
 	{ type: "paragraph.flow", keepNext: "yes" },
 	{ type: "paragraph.flow", outlineLevel: 10 },
+	{ type: "paragraph.flow", bidi: true },
+	{ type: "language.set" },
+	{ type: "language.set", language: "x" },
+	{ type: "language.set", language: "en US" },
+	{ type: "language.set", language: "de-DE", noProof: "yes" },
 	{ type: "paragraph.borders" },
 	{ type: "paragraph.borders", top: { style: "zigzag", size: 6, color: "auto", space: 1 } },
 	{ type: "paragraph.borders", top: { style: "single", size: 1, color: "auto", space: 1 } },
@@ -263,12 +298,34 @@ const INVALID: readonly object[] = [
 	{ type: "page.setup" },
 	{ type: "page.setup", size: { width: 10, height: 15840 } },
 	{ type: "page.setup", columns: { count: 46 } },
+	{ type: "page.color", color: "yellow" },
+	{ type: "page.watermark" },
+	{ type: "page.watermark", watermark: { kind: "text", text: " " } },
+	{ type: "page.watermark", watermark: { kind: "text", text: "TWO\nLINES" } },
+	{ type: "page.watermark", watermark: { kind: "text", text: "DRAFT", font: 'Evil";color:red' } },
+	{ type: "page.watermark", watermark: { kind: "text", text: "DRAFT", layout: "upside" } },
+	{ type: "page.watermark", watermark: { kind: "picture", media: 1, scale: 501 } },
+	{ type: "page.watermark", watermark: { kind: "shape" } },
 	{ type: "toc.insert", levels: 10, hyperlinks: true },
 	{ type: "insert.date", format: "<script>" },
 	{ type: "bookmark.add", name: "_Toc123" },
 	{ type: "insert.field", instruction: "MERGEFIELD Name" },
 	{ type: "insert.field", instruction: "PAGE\u0000" },
 	{ type: "bookmark.rename", name: "Results", to: "_Toc1" },
+	{ type: "caption.insert", label: "Figure_1", position: "below", format: "ARABIC", excludeLabel: false, text: "" },
+	{ type: "toc.insertFigures", label: "", hyperlinks: true },
+	{ type: "crossref.insert", target: { kind: "note", pos: 1 }, show: "text", hyperlink: true, position: false },
+	{ type: "index.mark", entry: "a:b" },
+	{ type: "citation.insert" },
+	{ type: "citation.insert", tag: "Smi20", source: { type: "Book", authors: [], title: "A" } },
+	{ type: "citation.insert", source: { type: "Book", authors: [] } },
+	{ type: "citation.insert", source: { type: "Poem", authors: [], title: "A" } },
+	{ type: "citation.insert", source: { type: "Book", authors: [{ last: "Smith" }], corporate: "ACME" } },
+	{ type: "citation.insert", source: { type: "Book", authors: [{ first: "Jo" }] } },
+	{ type: "citation.insert", tag: "a\u0007b" },
+	{ type: "merge.insertField", name: "a\u0007b" },
+	{ type: "merge.insertField", name: "a".repeat(256) },
+	{ type: "merge.preview", record: -2 },
 	{ type: "control.date", iso: "2026-02-30" },
 	{ type: "control.text", text: "a\u0007b" },
 	{ type: "control.insert", kind: "button" },
@@ -405,6 +462,7 @@ describe("docx editor command registry", () => {
 		})
 		expect(commandInfo("review.track")?.author).toBe(true)
 		expect(commandInfo("toc.insert")).toMatchObject({ scope: "document", async: true })
+		expect(commandInfo("index.insert")).toMatchObject({ scope: "document", async: true })
 		expect(commandInfo("image.insert")).toMatchObject({ async: true, input: "image" })
 		expect(commandInfo("table.row.delete")).toMatchObject({ scope: "story", context: "table" })
 		expect(commandInfo("view.reflow")).toMatchObject({ write: false, scope: "document" })
@@ -604,9 +662,15 @@ describe("docx editor command registry", () => {
 		expect(session.dispatch(markCommand(session.state.tr.removeNodeMark(0, docxSchema.marks.paragraph_change)))).toBe(true)
 		expect(session.state.doc.firstChild?.marks).toEqual([])
 
+		// paragraph_copy is a node mark copies keep, not one only commands set.
 		for (const name of Object.keys(docxSchema.marks)) {
-			expect(INLINE_MARK_NAMES.includes(name) !== (BLOCK_NODE_MARKS as readonly string[]).includes(name), name).toBe(true)
+			const block = (BLOCK_NODE_MARKS as readonly string[]).includes(name) || name === "paragraph_copy"
+
+			expect(INLINE_MARK_NAMES.includes(name) !== block, name).toBe(true)
 		}
+
+		expect(docxSchema.nodes.doc.allowsMarkType(docxSchema.marks.paragraph_copy)).toBe(true)
+		expect(docxSchema.nodes.paragraph.allowsMarkType(docxSchema.marks.paragraph_copy)).toBe(false)
 
 		// A new comment anchor with its id stays; an atom with nothing to be written from goes.
 		const nodes = docxSchema.nodes
@@ -788,6 +852,8 @@ describe("docx editor command registry", () => {
 
 		expect(session.snapshot().enabled["insert.pageBreak"]).toBe(false)
 		expect(session.execute({ type: "insert.pageBreak" })).toBe(false)
+		expect(session.snapshot().enabled["insert.columnBreak"]).toBe(false)
+		expect(session.execute({ type: "insert.columnBreak" })).toBe(false)
 		expect(session.state.doc).toBe(doc)
 		expectGated(session)
 
@@ -806,6 +872,7 @@ describe("docx editor command registry", () => {
 		const headerDoc = header.state.doc
 
 		expect(header.execute({ type: "insert.pageBreak" })).toBe(false)
+		expect(header.execute({ type: "insert.columnBreak" })).toBe(false)
 		expect(header.state.doc).toBe(headerDoc)
 		expectGated(header)
 

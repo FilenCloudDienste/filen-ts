@@ -16,6 +16,7 @@ import { FieldCharType, Item, type StoryPart } from "../model/index"
 import { Ns } from "../model/namespaces"
 import type { ParagraphProps } from "../props/index"
 import { hasStyleDefinition } from "../write/styles"
+import { seqIdentifier } from "./captions"
 import { bookmarkIndex, bookmarkNameTaken, hiddenBookmarkName, insertBookmark, type DocxBookmark } from "./bookmarks"
 import { hasSwitch, outlineLevels, parseFieldCode, rangeText, switchOf, type FieldCode, type FieldHost } from "./evaluate"
 
@@ -33,9 +34,16 @@ const marks = docxSchema.marks
 export const NO_ENTRIES = DEFAULT_EDIT_STRINGS.noTocEntries
 // Word's paragraph style of a table of figures' entries.
 const FIGURES_STYLE = "table of figures"
+// The same style as OpenDocument names it ("Illustration Index 1", "Table Index 1"); its "toc N" are "Contents N".
+const FIGURES_ALIAS = /^(?:illustration|table|figure|drawing) index 1$/
 // Word's default table: heading levels 1 to 3, links, no tab leaders in Web view, outline levels.
 export function tocInstruction(levels: number, hyperlinks: boolean): string {
 	return ` TOC \\o "1-${String(levels)}"${hyperlinks ? " \\h" : ""} \\z \\u `
+}
+
+// Word's table of figures: the captions of a label (its SEQ identifier), with links, no tab leaders in Web view.
+export function figuresInstruction(label: string, hyperlinks: boolean): string {
+	return ` TOC${hyperlinks ? " \\h" : ""} \\z \\c "${seqIdentifier(label)}" `
 }
 
 export interface TocOptions {
@@ -296,9 +304,9 @@ function tocLevel(context: DocxEditContext, styleId: string | undefined, figures
 
 	const name = context.styles.byId(styleId)?.canonicalName ?? ""
 
-	if (figures) return name === FIGURES_STYLE || /^tableoffigures$/i.test(styleId) ? 1 : undefined
+	if (figures) return name === FIGURES_STYLE || FIGURES_ALIAS.test(name) || /^tableoffigures$/i.test(styleId) ? 1 : undefined
 
-	const match = /^toc ([1-9])$/.exec(name) ?? /^toc([1-9])$/i.exec(styleId)
+	const match = /^(?:toc|contents) ([1-9])$/.exec(name) ?? /^toc([1-9])$/i.exec(styleId)
 
 	return match === null ? undefined : Number(match[1])
 }
@@ -714,7 +722,8 @@ export interface TocBuild {
 // then given directly).
 function tocStyle(context: DocxEditContext, level: number, figures: boolean): string | null {
 	const name = figures ? FIGURES_STYLE : `toc ${String(level)}`
-	const existing = context.styles.byName(name, "paragraph")
+	const existing =
+		context.styles.byName(name, "paragraph") ?? (figures ? undefined : context.styles.byName(`contents ${String(level)}`, "paragraph"))
 
 	if (existing !== undefined) return existing.id
 	if (!hasStyleDefinition(name)) return null

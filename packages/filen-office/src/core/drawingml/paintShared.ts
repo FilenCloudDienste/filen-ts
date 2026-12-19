@@ -7,10 +7,12 @@ import {
 	type Rgba,
 	type TextBodyProps,
 	type TextParagraph,
-	type TextRun
+	type TextRun,
+	type TextWarp
 } from "./displayList"
 import { nextCluster } from "../text/layout"
 import { lumTransfer } from "./lum"
+import { fitWarp } from "./warp"
 
 // What the canvas, PDF and SVG painters read from a display list the same way: number guards, colour maths, dash
 // presets, matrices, picture recolouring and the frame and line-height maths of a text body. Each painter measures
@@ -822,6 +824,78 @@ export function bodyFrame(
 // A body line's baseline from its top: centred in its height as a 1.2 em line, 0.95 em below that line's top.
 export function lineBaseline(line: BodyLine, top: number): number {
 	return top + (line.height - line.size * 1.2) / 2 + line.size * 0.95
+}
+
+// A body line where it is drawn: its baseline and its positioned pieces (each column's lines from the frame's top).
+export interface PlacedLine {
+	readonly line: BodyLine
+	readonly baseline: number
+	readonly pieces: readonly BodyPiece[]
+}
+
+// The frame's lines placed once, for a warp's fit and the painter's glyphs alike.
+export function placeLines(frame: BodyFrame, measure: BodyMeasure): PlacedLine[] {
+	const placed: PlacedLine[] = []
+	let cursor = frame.top
+	let column = 0
+
+	for (const line of frame.lines) {
+		if (line.column !== column) {
+			column = line.column
+			cursor = frame.top
+		}
+
+		const shift = column * frame.columnStep
+
+		cursor += line.before
+		placed.push({
+			line,
+			baseline: lineBaseline(line, cursor),
+			pieces: linePieces(line, frame.left + shift, frame.right + shift, measure, frame.scale)
+		})
+		cursor += line.height + line.after
+	}
+
+	return placed
+}
+
+// The map (box px → box px) drawing a body's placed lines through its WordArt warp (warp.ts), fitted to the lines'
+// extent (each line's em box: 0.95 em above its baseline, 0.25 em below) in its text rectangle `box`; undefined for no
+// warp, an unknown one, sideways text (laid out across the box), an empty text rectangle or no text.
+export function bodyWarp(
+	warp: TextWarp | undefined,
+	lines: readonly PlacedLine[],
+	box: readonly [number, number, number, number],
+	vertical: string
+): Matrix | undefined {
+	if (typeof warp !== "object" || warp === null || verticalRotation(vertical) !== 0) return undefined
+
+	const [x, y, width, height] = box
+	let x0 = Infinity
+	let y0 = Infinity
+	let x1 = -Infinity
+	let y1 = -Infinity
+
+	for (const { line, baseline, pieces } of lines) {
+		for (const piece of pieces) {
+			if (!(piece.width > 0)) continue
+
+			x0 = Math.min(x0, piece.x)
+			x1 = Math.max(x1, piece.x + piece.width)
+			y0 = Math.min(y0, baseline - line.size * 0.95)
+			y1 = Math.max(y1, baseline + line.size * 0.25)
+		}
+	}
+
+	if (!(x1 > x0) || !(y1 > y0)) return undefined
+
+	const fit = fitWarp(warp, [x0 - x, y0 - y, x1 - x, y1 - y], width, height)
+
+	if (fit === undefined) return undefined
+
+	const [a = 1, b = 0, c = 0, d = 1, e = 0, f = 0] = fit.matrix
+
+	return [a, b, c, d, e + x - (a * x + c * y), f + y - (b * x + d * y)]
 }
 
 // A measured line's text as positioned pieces between `left` and `right`: aligned, indented on its paragraph's

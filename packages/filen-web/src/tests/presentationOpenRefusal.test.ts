@@ -2,11 +2,11 @@ import { describe, expect, it } from "vitest"
 import { openRefusalKey } from "@/features/presentation/lib/openRefusal"
 import { previewPptxViewer } from "@/locales/en/previewPptx/viewer"
 
-// What the viewer says when a deck refuses to open: each typed reason its own words, a password-protected
-// OpenDocument deck included; anything else the generic failure.
+// What the viewer says when a deck refuses to open: each typed reason its own words, an encrypted package that was
+// not unlocked included; anything else the generic failure.
 
 describe("the viewer's words for a deck that refuses to open", () => {
-	it("names a password-protected OpenDocument presentation", () => {
+	it("names a password-protected presentation that was not unlocked", () => {
 		const key = openRefusalKey("encrypted")
 
 		expect(key).toBe("previewPptxEncrypted")

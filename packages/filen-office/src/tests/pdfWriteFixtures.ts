@@ -15,6 +15,7 @@ import {
 	type PdfImageSize,
 	type PdfImageTarget,
 	type PdfObjectSink,
+	type PdfProtection,
 	type PdfRef,
 	type PdfTextFont,
 	type PdfTextRun
@@ -391,7 +392,7 @@ export function naturalWidth(runs: readonly PdfTextRun[], size: number): number 
 
 export interface SyntheticOptions {
 	readonly pages: number
-	readonly password?: string
+	readonly password?: string | PdfProtection
 	readonly tagged?: boolean
 	readonly deterministic?: boolean
 	readonly signal?: { readonly aborted: boolean; readonly reason?: unknown }

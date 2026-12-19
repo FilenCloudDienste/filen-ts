@@ -260,6 +260,16 @@ export const previewDocxReview = {
 	previewDocxFormatContextualSpacing: "Don't add space between paragraphs of the same style",
 	/** Docx editor — formatting change: space between paragraphs of the same style */
 	previewDocxFormatNoContextualSpacing: "Add space between paragraphs of the same style",
+	/** Docx editor — formatting change: the paragraph reads right to left */
+	previewDocxFormatRightToLeft: "Right-to-left",
+	/** Docx editor — formatting change: the paragraph reads left to right */
+	previewDocxFormatLeftToRight: "Left-to-right",
+	/** Docx editor — formatting change: the text is marked as no language */
+	previewDocxFormatNoLanguage: "No language",
+	/** Docx editor — formatting change: spelling and grammar skip the text */
+	previewDocxFormatNoProof: "Do not check spelling or grammar",
+	/** Docx editor — formatting change: spelling and grammar check the text */
+	previewDocxFormatProof: "Check spelling and grammar",
 	/** Docx editor — formatting change: outline level */
 	previewDocxFormatLevel: "Level {{level}}",
 	/** Docx editor — formatting change: no outline level */

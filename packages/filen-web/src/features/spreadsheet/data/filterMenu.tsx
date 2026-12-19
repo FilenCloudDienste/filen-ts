@@ -30,9 +30,11 @@ import {
 	type ConditionItem
 } from "@/features/spreadsheet/data/sortFilter.logic"
 import { setSortFilterOpen } from "@/features/spreadsheet/data/sortFilterState"
+import { offeredLooks, type LookPick } from "@/features/spreadsheet/data/cellLooks.logic"
+import { LooksMenu } from "@/features/spreadsheet/data/cellLooks"
 
-// A header's filter menu, as Excel's: sort the filter's range by the column, clear the column's filter, its text,
-// number or date conditions, and the list of its values (searched, checked), applied with OK. Opened from the
+// A header's filter menu, as Excel's: sort the filter's range by the column (or by a colour or icon its cells show),
+// clear the column's filter, filter by a colour or icon, its text, number or date conditions, and the list of its values (searched, checked), applied with OK. Opened from the
 // header's button (or Alt+Down on it), beside it.
 
 // The list's row height (px) and how many rows it shows: it draws only the rows in view, so a column of 10,000
@@ -161,7 +163,7 @@ export function FilterMenu({
 	const labels = sortKeys(kind)
 	const filtered = isFiltered(range, col)
 
-	function sort(descending: boolean): void {
+	function sort(descending: boolean, by?: LookPick): void {
 		run({
 			type: "sort.apply",
 			sheet,
@@ -169,10 +171,13 @@ export function FilterMenu({
 			orientation: "rows",
 			header: true,
 			caseSensitive: false,
-			keys: [{ index: col, descending }]
+			keys: [{ index: col, descending, ...(by !== undefined && { by }) }]
 		})
 		close()
 	}
+
+	const looks = offeredLooks(ready?.looks)
+	const side = rightToLeft ? "left" : "right"
 
 	function setColumn(criteria: Extract<SheetCommand, { type: "filter.column" }>["criteria"]): void {
 		run({ type: "filter.column", sheet, row, col, criteria })
@@ -382,6 +387,15 @@ export function FilterMenu({
 					<ArrowDownZAIcon />
 					{t(labels.descending)}
 				</MenuButton>
+				<LooksMenu
+					label={t("previewSheetSortByColor")}
+					looks={looks}
+					disabled={!canEdit || ready === null}
+					side={side}
+					onPick={pick => {
+						sort(false, pick)
+					}}
+				/>
 				<div className="my-1 h-px bg-border" />
 				<MenuButton
 					disabled={!canEdit || !filtered}
@@ -392,6 +406,19 @@ export function FilterMenu({
 					<FilterXIcon />
 					{t("previewSheetFilterClearColumn", { name: header })}
 				</MenuButton>
+				<LooksMenu
+					label={t("previewSheetFilterByColor")}
+					looks={looks}
+					disabled={!canEdit || ready === null}
+					side={side}
+					onPick={pick => {
+						setColumn(
+							pick.kind === "icon"
+								? { kind: "icon", iconSet: pick.iconSet, iconId: pick.iconId }
+								: { kind: "color", cell: pick.kind === "cellColor", color: pick.color }
+						)
+					}}
+				/>
 				<DropdownMenu>
 					<DropdownMenuTrigger
 						disabled={!canEdit || ready === null}

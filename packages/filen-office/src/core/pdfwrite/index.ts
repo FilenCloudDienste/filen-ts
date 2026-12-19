@@ -1,5 +1,14 @@
 export { ContentBuilder, LineCap, LineJoin, type Matrix } from "./content"
-export { hash2B, preparePassword, standardSecurity, type RandomBytes, type SecurityHandler } from "./crypto"
+export {
+	hash2B,
+	pdfProtectionRefusal,
+	preparePassword,
+	standardSecurity,
+	type PdfPermissions,
+	type PdfProtection,
+	type RandomBytes,
+	type SecurityHandler
+} from "./crypto"
 export { nativeZlibDeflate, type PdfDeflate } from "./deflate"
 export { PdfWriteError, type PdfWriteErrorReason } from "./errors"
 export {
@@ -15,12 +24,14 @@ export {
 	type PdfImageTarget,
 	type PdfReencodedJpeg
 } from "./images"
+export { ARCHIVAL_PDFA, type PdfAConformance } from "./metadata"
 export { PdfName, PdfRaw, PdfRef, PdfString, pdfHex, pdfName, pdfRaw, textStringBytes, type PdfDict, type PdfValue } from "./objects"
 export {
 	PdfPage,
 	type PdfArtifact,
 	type PdfImage,
 	type PdfLinkTarget,
+	type PdfNote,
 	type PdfTextFont,
 	type PdfTextOptions,
 	type PdfTextRun

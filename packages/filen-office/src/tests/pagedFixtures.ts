@@ -233,14 +233,20 @@ export async function savedDigest(bytes: Uint8Array): Promise<string[]> {
 // `budgetMs`: how long an edit lays out in its own task (the rest continues in slices).
 export async function pagedEditor(
 	bytes: Uint8Array,
-	budgetMs = Infinity
+	budgetMs = Infinity,
+	// The format the file is saved back as (a document converted from one).
+	format?: "odt" | "rtf"
 ): Promise<{ editor: PagedEditor; pkg: DocxPackage; context: DocxEditContext }> {
 	const loaded = await loadDocx(bytes)
 	const opened = await openDocxPackage(bytesSource(bytes))
 
 	if (!opened.ok) throw new Error(opened.message)
 
-	const context = await openDocxEditContext(opened.package, loaded.model, { store: loaded.store, resolver: loaded.resolver })
+	const context = await openDocxEditContext(opened.package, loaded.model, {
+		store: loaded.store,
+		resolver: loaded.resolver,
+		...(format === undefined ? {} : { format })
+	})
 	const edits = new DocumentEdits(loaded.model)
 
 	edits.define({ context, styles: await partXml(opened.package, "styles"), numbering: await partXml(opened.package, "numbering") })

@@ -1,6 +1,6 @@
 import type { Node } from "prosemirror-model"
 import { NodeKind, decodeUtf8 } from "../../xml/index"
-import { NO_SOURCE, docxSchema, endsWithTable } from "../edit/schema"
+import { NO_SOURCE, NO_WRAPPERS, docxSchema, endsWithTable, type WrapperList } from "../edit/schema"
 import {
 	cellOverrides,
 	previousGrid,
@@ -13,20 +13,24 @@ import {
 	sourceTableProps,
 	tableMap,
 	tableOverrides,
+	type CellBorderOverrides,
 	type CellOverrides,
 	type RowOverrides,
 	type ShadingTheme,
 	type SourceResolution,
+	type TableCellMargins,
 	type TableMap,
 	type TableOverrides,
 	type TrackStamp
 } from "../edit/tables/map"
-import { DOCX_THEME_COLORS } from "../edit/commands/formatting"
-import { dataAttr, dataChildren, type ElementData } from "../edit/copies"
+import { DOCX_BORDER_STYLES, DOCX_THEME_COLORS } from "../edit/commands/formatting"
+import type { DocxCellBorder } from "../edit/commands/tables"
+import { MAIN, dataAttr, dataChildren, type ElementData } from "../edit/copies"
 import { Item, Revision, RevisionFlag } from "../model/index"
 import { Ns } from "../model/namespaces"
-import type { TableCellProps, TableProps, TableRowProps } from "../props/index"
+import type { TableCellProps, TableLook, TableProps, TableRowProps } from "../props/index"
 import { closeTag, copyNode, freshContainer, openTag, Out, spliceChildren } from "./markup"
+import { closeSdtWrapper, openSourceSdt } from "./sdt"
 import { refuseBlockMarks, src } from "./source"
 import type { StoryWriting } from "./story"
 import { DocxWriteError, integer, name as checkName } from "./values"
@@ -189,6 +193,70 @@ function gridMarkup(w: StoryWriting, grid: readonly number[], change?: { readonl
 			: `<${names.el("tblGridChange")} ${names.attr("id")}="${String(w.env.nextRevisionId())}"><${names.el("tblGrid")}>${columns(change.grid)}</${names.el("tblGrid")}></${names.el("tblGridChange")}>`
 
 	return `<${names.el("tblGrid")}>${columns(grid)}${recorded}</${names.el("tblGrid")}>`
+}
+
+// ---- row- and cell-level wrappers ------------------------------------------------------------------------
+
+// What opens and closes the content controls and custom XML elements around a container's rows or cells (their
+// `wrappers`) as writeChildren writes them: those of the previous child that the next one does not share are
+// closed, the next one's others opened. A source control opened again (its rows no longer together) has no w:id.
+function wrapping(w: StoryWriting): (out: Out, child: Node | null) => void {
+	const open: number[] = []
+
+	return (out, child) => {
+		const wanted = child === null ? NO_WRAPPERS : ((child.attrs["wrappers"] as WrapperList | undefined) ?? NO_WRAPPERS)
+
+		if (open.length === 0 && wanted.length === 0) return
+
+		let common = 0
+
+		while (common < open.length && common < wanted.length && open[common] === wanted[common]) common++
+
+		while (open.length > common) {
+			const item = open.pop()
+
+			if (item !== undefined) closeWrapper(w, out, item)
+		}
+
+		for (let k = common; k < wanted.length; k++) {
+			const item = wanted[k] ?? NO_SOURCE
+
+			openWrapper(w, out, item)
+			open.push(item)
+		}
+	}
+}
+
+function openWrapper(w: StoryWriting, out: Out, item: number): void {
+	const part = w.part
+	const again = w.openedWrappers.has(item)
+
+	w.openedWrappers.add(item)
+
+	switch (part.kinds[item]) {
+		case Item.Sdt:
+			openSourceSdt(w, out, item, null, again)
+
+			return
+		case Item.CustomXml: {
+			openTag(out, part.document, part.node(item))
+
+			const properties = part.aux[item] ?? -1
+
+			if (properties >= 0) w.copyNode(out, properties)
+
+			return
+		}
+		default:
+			throw new DocxWriteError("missingSource", "A table row or cell wrapper without its source")
+	}
+}
+
+function closeWrapper(w: StoryWriting, out: Out, item: number): void {
+	const part = w.part
+
+	if (part.kinds[item] === Item.Sdt) closeSdtWrapper(w, out, item)
+	else closeTag(out, part.document, part.node(item))
 }
 
 // ---- tracked property changes ---------------------------------------------------------------------------
@@ -381,14 +449,26 @@ function trackChanges(
 
 // What a command recorded must be what the writer knows: anything else refuses the save rather than being
 // left out.
-const TABLE_KEYS = new Set(["from", "copy", "align", "width", "borders", "look", "change", "gridChange", "source"])
-const ROW_KEYS = new Set(["from", "copy", "header", "gridBefore", "gridAfter", "ins", "del", "change", "source"])
-const CELL_KEYS = new Set(["from", "copy", "shading", "shadingTheme", "vAlign", "ins", "del", "change", "source"])
 // What a change record keeps of the properties before it.
-const TABLE_PROPS = new Set(["align", "width", "borders", "look"])
-const ROW_PROPS = new Set(["header", "gridBefore", "gridAfter"])
-const CELL_PROPS = new Set(["shading", "shadingTheme", "vAlign"])
+const TABLE_PROPS = new Set(["align", "width", "borders", "look", "layout", "cellMargins", "styleOptions"])
+const ROW_PROPS = new Set(["header", "gridBefore", "gridAfter", "height", "cantSplit"])
+const CELL_PROPS = new Set(["shading", "shadingTheme", "vAlign", "borders", "textDirection", "autoWidth", "margins"])
+const RECORDS = ["from", "copy", "change", "source"]
+const TABLE_KEYS = new Set([...RECORDS, ...TABLE_PROPS, "gridChange"])
+const ROW_KEYS = new Set([...RECORDS, ...ROW_PROPS, "ins", "del"])
+const CELL_KEYS = new Set([...RECORDS, ...CELL_PROPS, "ins", "del"])
 const V_ALIGN = new Set(["top", "center", "bottom"])
+const TEXT_DIRECTIONS = new Set(["lrTb", "tbRl", "btLr"])
+const BORDER_STYLES: ReadonlySet<string> = new Set(DOCX_BORDER_STYLES)
+const BORDER_COLOR = /^(?:auto|[0-9A-F]{6})$/
+const LOOK_BITS: readonly (readonly [keyof TableLook, number])[] = [
+	["firstRow", 0x0020],
+	["lastRow", 0x0040],
+	["firstColumn", 0x0080],
+	["lastColumn", 0x0100],
+	["noHBand", 0x0200],
+	["noVBand", 0x0400]
+]
 
 function checkKeys(value: object, known: ReadonlySet<string>, what: string): void {
 	for (const key of Object.keys(value))
@@ -547,7 +627,33 @@ function tableChanges(
 		)
 	}
 
-	if (overrides.look === true) {
+	if (overrides.layout !== undefined) {
+		if (overrides.layout !== "fixed" && overrides.layout !== "autofit")
+			throw new DocxWriteError("invalidValue", `w:tblLayout: ${JSON.stringify(overrides.layout)}`)
+
+		changes.set("tblLayout", names.empty("tblLayout", [["type", overrides.layout]]))
+	}
+
+	if (overrides.cellMargins !== undefined) changes.set("tblCellMar", marginsElement(w, "tblCellMar", overrides.cellMargins))
+
+	if (overrides.styleOptions !== undefined) {
+		const look = overrides.styleOptions
+		let mask = 0
+
+		for (const [key, bit] of LOOK_BITS) {
+			if (typeof look[key] !== "boolean") throw new DocxWriteError("invalidValue", `w:tblLook ${key}`)
+			if (look[key]) mask |= bit
+		}
+
+		// Both forms, as Word writes them: the attributes, and the hex mask readers before Word 2010 take.
+		changes.set(
+			"tblLook",
+			names.empty("tblLook", [
+				["val", mask.toString(16).toUpperCase().padStart(4, "0")],
+				...LOOK_BITS.map(([key]) => [key, look[key] ? "1" : "0"] as const)
+			])
+		)
+	} else if (overrides.look === true) {
 		changes.set(
 			"tblLook",
 			names.empty("tblLook", [
@@ -705,7 +811,7 @@ export function* writeTable(w: StoryWriting, out: Out, node: Node): Generator<vo
 			out.text(gridMarkup(w, grid, overrides.gridChange))
 		}
 
-		yield* w.writeChildren(out, node, NO_SOURCE, (row, rowOut) => writeRow(w, rowOut, row, gridBefore(node)))
+		yield* w.writeChildren(out, node, NO_SOURCE, (row, rowOut) => writeRow(w, rowOut, row, gridBefore(node)), undefined, wrapping(w))
 		out.text(`</${names.el("tbl")}>`)
 
 		return
@@ -748,7 +854,14 @@ export function* writeTable(w: StoryWriting, out: Out, node: Node): Generator<vo
 		if (!gridWritten && tblGrid >= 0) w.copyProperties(out, [tblGrid], TRACKED_TABLE)
 		else out.text(gridMarkup(w, written, overrides.gridChange))
 
-		yield* w.writeChildren(out, node, NO_SOURCE, (child, rowOut) => writeRow(w, rowOut, child, gridBefore(node)))
+		yield* w.writeChildren(
+			out,
+			node,
+			NO_SOURCE,
+			(child, rowOut) => writeRow(w, rowOut, child, gridBefore(node)),
+			undefined,
+			wrapping(w)
+		)
 		out.text(`</${names.el("tbl")}>`)
 
 		return
@@ -774,11 +887,14 @@ export function* writeTable(w: StoryWriting, out: Out, node: Node): Generator<vo
 
 	if (tblGrid < 0 && gridWritten) out.text(gridMarkup(w, written, overrides.gridChange))
 
-	yield* w.writeChildren(out, node, item, (child, rowOut) => writeRow(w, rowOut, child, gridBefore(node)), {
-		from,
-		to: document.contentEnd(element),
-		tail: []
-	})
+	yield* w.writeChildren(
+		out,
+		node,
+		item,
+		(child, rowOut) => writeRow(w, rowOut, child, gridBefore(node)),
+		{ from, to: document.contentEnd(element), tail: [] },
+		wrapping(w)
+	)
 	closeTag(out, document, element)
 }
 
@@ -810,6 +926,32 @@ function rowChanges(w: StoryWriting, overrides: RowOverrides, props: TableRowPro
 		changes.set(local, value > 0 ? names.val(local, String(value)) : "")
 		// Its width was the old columns'.
 		changes.set(width, "")
+	}
+
+	if (overrides.cantSplit !== undefined) {
+		if (typeof overrides.cantSplit !== "boolean") throw new DocxWriteError("invalidValue", "w:cantSplit")
+		if (overrides.cantSplit !== (props.cantSplit ?? false))
+			changes.set("cantSplit", overrides.cantSplit ? names.empty("cantSplit") : "")
+	}
+
+	const height = overrides.height
+
+	if (height === null) {
+		if (props.height !== undefined) changes.set("trHeight", "")
+	} else if (height !== undefined) {
+		if (height.rule !== "atLeast" && height.rule !== "exact") throw new DocxWriteError("invalidValue", "w:trHeight hRule")
+
+		integer("w:trHeight val", height.value, 1)
+
+		if (props.height?.value !== height.value || props.height.rule !== height.rule)
+			changes.set(
+				"trHeight",
+				// "atLeast" is the default rule (§17.4.81), which Word leaves out.
+				names.empty("trHeight", [
+					["val", String(height.value)],
+					["hRule", height.rule === "exact" ? "exact" : undefined]
+				])
+			)
 	}
 
 	return changes
@@ -890,7 +1032,7 @@ function* writeRow(w: StoryWriting, out: Out, node: Node, grid: readonly number[
 
 		if (trPr < 0 && changes.size > 0) out.text(freshContainer(names, "trPr", changes, ROW_PROPERTIES))
 
-		yield* w.writeChildren(out, node, own, cell, { from, to: document.contentEnd(element), tail: [] })
+		yield* w.writeChildren(out, node, own, cell, { from, to: document.contentEnd(element), tail: [] }, wrapping(w))
 		closeTag(out, document, element)
 
 		return
@@ -915,7 +1057,7 @@ function* writeRow(w: StoryWriting, out: Out, node: Node, grid: readonly number[
 		out.text(freshContainer(names, "trPr", changes, ROW_PROPERTIES))
 	}
 
-	yield* w.writeChildren(out, node, NO_SOURCE, cell)
+	yield* w.writeChildren(out, node, NO_SOURCE, cell, undefined, wrapping(w))
 	out.text(`</${names.el("tr")}>`)
 }
 
@@ -966,7 +1108,8 @@ function cellChanges(
 	props: TableCellProps,
 	baseSpan: number,
 	baseVMerge: string | null,
-	modelled: boolean
+	modelled: boolean,
+	baseBorders: () => Map<string, string>
 ): Map<string, string> {
 	const names = w.names
 	const span = node.attrs["colspan"] as number
@@ -982,8 +1125,19 @@ function cellChanges(
 	if (vMerge !== baseVMerge)
 		changes.set("vMerge", vMerge === null ? "" : vMerge === "continue" ? names.empty("vMerge") : names.val("vMerge", "restart"))
 
-	// A width an edit gave the cell (twips).
-	if (colwidth !== null && (props.width?.type !== "dxa" || props.width.value !== colwidth)) {
+	if (overrides.autoWidth !== undefined && typeof overrides.autoWidth !== "boolean") throw new DocxWriteError("invalidValue", "w:tcW")
+
+	// A width an edit gave the cell (twips), else none when the column is sized by its content.
+	if (colwidth === null && overrides.autoWidth === true) {
+		if (props.width?.type !== "auto")
+			changes.set(
+				"tcW",
+				names.empty("tcW", [
+					["w", "0"],
+					["type", "auto"]
+				])
+			)
+	} else if (colwidth !== null && (props.width?.type !== "dxa" || props.width.value !== colwidth)) {
 		integer("w:tcW w", colwidth, 0)
 		changes.set(
 			"tcW",
@@ -1015,7 +1169,94 @@ function cellChanges(
 
 	if (overrides.vAlign !== undefined) changes.set("vAlign", names.val("vAlign", overrides.vAlign))
 
+	if (overrides.textDirection !== undefined) {
+		if (!TEXT_DIRECTIONS.has(overrides.textDirection))
+			throw new DocxWriteError("invalidValue", `w:textDirection: ${JSON.stringify(overrides.textDirection)}`)
+
+		changes.set("textDirection", overrides.textDirection === "lrTb" ? "" : names.val("textDirection", overrides.textDirection))
+	}
+
+	if (overrides.borders !== undefined) changes.set("tcBorders", cellBorders(w, overrides.borders, baseBorders()))
+
+	if (overrides.margins !== undefined)
+		changes.set("tcMar", overrides.margins === null ? "" : marginsElement(w, "tcMar", overrides.margins))
+
 	return changes
+}
+
+// A w:tblCellMar or w:tcMar of twips (CT_TcMar order: top, left, bottom, right).
+function marginsElement(w: StoryWriting, local: string, margins: TableCellMargins): string {
+	const names = w.names
+	const side = (name: string, value: number): string => {
+		integer(`w:${local} ${name}`, value, 0)
+
+		return names.empty(name, [
+			["w", String(value)],
+			["type", "dxa"]
+		])
+	}
+
+	return `<${names.el(local)}>${side("top", margins.top)}${side("left", margins.left)}${side("bottom", margins.bottom)}${side("right", margins.right)}</${names.el(local)}>`
+}
+
+// One side of w:tcBorders: a line, or none (w:val="nil", which hides the neighbouring cell's and the table's too).
+function borderElement(w: StoryWriting, local: string, border: DocxCellBorder | null): string {
+	if (border === null) return w.names.empty(local, [["val", "nil"]])
+	if (!BORDER_STYLES.has(border.style)) throw new DocxWriteError("invalidValue", `w:${local} val: ${JSON.stringify(border.style)}`)
+	if (!BORDER_COLOR.test(border.color)) throw new DocxWriteError("invalidValue", `w:${local} color: ${JSON.stringify(border.color)}`)
+
+	integer(`w:${local} sz`, border.size, 2, 96)
+
+	return w.names.empty(local, [
+		["val", border.style],
+		["sz", String(border.size)],
+		["space", "0"],
+		["color", border.color]
+	])
+}
+
+// The sides of w:tcBorders a command left as they were, by local name: the source's or a copy's (`base`).
+// CT_TcBorders order: top, start (left), bottom, end (right), insideH, insideV, tl2br, tr2bl.
+function cellBorders(w: StoryWriting, sides: CellBorderOverrides, base: Map<string, string>): string {
+	const keep = (...locals: string[]): string => locals.map(local => base.get(local) ?? "").join("")
+	const side = (key: keyof CellBorderOverrides, local: string, ...aliases: string[]): string => {
+		const value = sides[key]
+
+		return value === undefined ? keep(local, ...aliases) : borderElement(w, local, value)
+	}
+	const inner =
+		side("top", "top") +
+		side("start", "left", "start") +
+		side("bottom", "bottom") +
+		side("end", "right", "end") +
+		keep("insideH", "insideV", "tl2br", "tr2bl")
+
+	return inner === "" ? "" : `<${w.names.el("tcBorders")}>${inner}</${w.names.el("tcBorders")}>`
+}
+
+// The children of the w:tcBorders a cell's properties start from, as markup by local name: its source's
+// (`tcPr`: as before the source's own change once that was rejected), or a copy's.
+function sourceBorders(w: StoryWriting, tcPr: number, rejected: boolean, copy: ElementData | undefined): Map<string, string> {
+	const out = new Map<string, string>()
+
+	if (tcPr >= 0) {
+		const change = rejected ? childrenOf(w, tcPr).get("tcPrChange")?.[0] : undefined
+		const container = (change === undefined ? undefined : childrenOf(w, change).get("tcPr")?.[0]) ?? tcPr
+		const borders = childrenOf(w, container).get("tcBorders")?.[0]
+
+		if (borders !== undefined)
+			for (const [local, nodes] of childrenOf(w, borders))
+				out.set(
+					local,
+					markup(sub => nodes.forEach(node => copyNode(sub, w.part.document, node)))
+				)
+
+		return out
+	}
+
+	const holder = copy?.children.find(child => child.uri === MAIN && child.name === "tcBorders")
+
+	return holder === undefined ? out : dataChildren(w.part, w.names.w, holder)
 }
 
 function* writeCellContent(w: StoryWriting, out: Out, node: Node, spanned: number | undefined): Generator<void, void> {
@@ -1062,9 +1303,12 @@ function* writeCellContent(w: StoryWriting, out: Out, node: Node, spanned: numbe
 		model === NO_SOURCE
 			? copiedProperties(w, overrides.copy)
 			: resolvedChanges(w, tcPr, "tcPrChange", "tcPr", resolution, ["cellIns", "cellDel"], ["cellMerge"])
+	let borders: Map<string, string> | undefined
+	const baseBorders = (): Map<string, string> =>
+		(borders ??= sourceBorders(w, tcPr, resolution === "rejected", model === NO_SOURCE ? overrides.copy : undefined))
 	const changes = new Map([
 		...base,
-		...cellChanges(w, node, overrides, node.attrs["colwidth"] as number | null, props, baseSpan, baseVMerge, modelled)
+		...cellChanges(w, node, overrides, node.attrs["colwidth"] as number | null, props, baseSpan, baseVMerge, modelled, baseBorders)
 	])
 
 	trackChanges(
@@ -1082,7 +1326,10 @@ function* writeCellContent(w: StoryWriting, out: Out, node: Node, spanned: numbe
 	if (change !== undefined) {
 		// Merged or split since: the width of the columns it spans, as rejecting it in the editor gives it.
 		const colwidth = change.reshaped === true && spanned !== undefined ? spanned : change.colwidth
-		const previous = new Map([...base, ...cellChanges(w, node, change.props, colwidth, props, baseSpan, baseVMerge, modelled)])
+		const previous = new Map([
+			...base,
+			...cellChanges(w, node, change.props, colwidth, props, baseSpan, baseVMerge, modelled, baseBorders)
+		])
 
 		changes.set(
 			"tcPrChange",

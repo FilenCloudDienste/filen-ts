@@ -26,6 +26,14 @@ export const previewPptxCharts = {
 	previewPptxChartTitle: "Chart title",
 	/** Presentation editor — Chart tab menu: where the legend shows */
 	previewPptxChartLegend: "Legend",
+	/** Presentation editor — Chart tab menu and its first heading: show or hide each axis of the chart */
+	previewPptxChartAxes: "Axes",
+	/** Presentation editor — Chart tab Axes menu heading: show or hide each axis's title */
+	previewPptxChartAxisTitles: "Axis titles",
+	/** Presentation editor — the text a new axis title starts with (the user then edits it in Format chart) */
+	previewPptxChartAxisTitleText: "Axis Title",
+	/** Presentation editor — Chart tab Axes menu heading: show or hide each axis's major gridlines */
+	previewPptxChartGridlines: "Gridlines",
 	/** Presentation editor — Chart tab toggle: show each point's value on the chart */
 	previewPptxChartLabels: "Data labels",
 	/** Presentation editor — Chart tab button opening every chart setting (series, axes, title, legend, labels) */

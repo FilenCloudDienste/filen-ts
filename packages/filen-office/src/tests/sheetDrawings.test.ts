@@ -687,3 +687,29 @@ describe("sheet drawings", () => {
 		session.close()
 	})
 })
+
+describe("sheet WordArt", () => {
+	it("tells which warps a shape draws only approximately", async () => {
+		const arch = TEXT_BOX.replace("<a:bodyPr/>", '<a:bodyPr><a:prstTxWarp prst="textArchUp"><a:avLst/></a:prstTxWarp></a:bodyPr>')
+		const bytes = withMedia(
+			buildFixture({
+				...DRAWINGS,
+				parts: { ...DRAWINGS.parts, "xl/drawings/drawing1.xml": { text: wsDr(PICTURE, arch), type: TYPES.drawing } }
+			}),
+			{ "xl/media/image1.png": PNG }
+		)
+		const { session, sheets } = await openDrawings(bytes)
+		const sheet = sheets[0] ?? 0
+		const drawings = await drawingsOf(session, sheet)
+		const render = async (name: string): Promise<unknown> => {
+			const object = objectOf(drawings, name)
+			const rendered = await session.query("drawing.render", { sheet, key: object.key, stamp: object.stamp })
+
+			return rendered?.kind === "drawing" ? rendered.approximated : null
+		}
+
+		expect(await render("TextBox 2")).toEqual(["prstTxWarp:textArchUp"])
+		expect(await render("Picture 1")).toBeUndefined()
+		session.close()
+	})
+})

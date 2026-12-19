@@ -8,6 +8,8 @@ import { smartartCapability } from "../dom/presentation/engine/smartart"
 import { chartData } from "../dom/presentation/engine/chart"
 import { clipPartNames, importSlidesOp, pasteShapesOp, type ShapeClip } from "../core/presentation/edit/clip"
 import { insertChartOp, sampleChartCells } from "../core/presentation/edit/commands/chart"
+import { groupOp } from "../core/presentation/edit/commands/group"
+import { DUPLICATE_OFFSET_PX, duplicateOp } from "../core/presentation/edit/commands/shape"
 import type { DeckOp, ImportedSlide, RawPart } from "../core/presentation/edit/ops"
 import { importedSlideParts } from "../core/pptx/write/importSlide"
 import type { ShapeNode, SlideNode, SlideRef, Xfrm } from "../core/presentation/model"
@@ -560,6 +562,173 @@ async function exported(d: Drive, slides: readonly SlideRef[]): Promise<readonly
 
 	return result.slides
 }
+
+// Duplicate (Ctrl+D, Ctrl+drag) of objects that own parts: each copy is given parts of its own, as a paste of it is.
+describe("presentation duplicate: objects that own parts", () => {
+	function duplicated(d: Drive, slide: SlideRef, ids: readonly number[], space?: readonly Xfrm[]): Promise<{ readonly ok: boolean }> {
+		const op = duplicateOp(slide, ids, undefined, undefined, space)
+
+		if (op === undefined) throw new Error("no op")
+
+		return d.command(op)
+	}
+
+	it("duplicates a saved chart as a chart of its own, offset, and undoes and redoes it across saves", async () => {
+		const { d, slide, id } = await withChart()
+
+		await saved(d)
+
+		const original = frames(d, slide, "chart")[0]?.xfrm
+
+		expect(await duplicated(d, slide, [id])).toMatchObject({ ok: true })
+
+		const charts = frames(d, slide, "chart")
+
+		expect(charts).toHaveLength(2)
+		expect(new Set(charts.map(shape => (shape.frame?.kind === "chart" ? shape.frame.part : ""))).size).toBe(2)
+		expect(charts[1]?.xfrm?.x).toBe((original?.x ?? 0) + DUPLICATE_OFFSET_PX * 9525)
+
+		const first = await saved(d)
+
+		expect(await danglingReferences(first)).toEqual([])
+		expect(named(first, /^ppt\/charts\/chart\d+\.xml$/u)).toHaveLength(2)
+		expect(named(first, /^ppt\/embeddings\/.*\.xlsx$/u)).toHaveLength(2)
+		expect(await d.undo()).toMatchObject({ ok: true })
+		expect(frames(d, slide, "chart")).toHaveLength(1)
+		expect(await danglingReferences(await saved(d))).toEqual([])
+		expect(await d.redo()).toMatchObject({ ok: true })
+
+		const redone = await saved(d)
+
+		expect(await danglingReferences(redone)).toEqual([])
+		expect(frames(d, slide, "chart")).toHaveLength(2)
+		expect(named(redone, /^ppt\/charts\/chart\d+\.xml$/u)).toHaveLength(2)
+	})
+
+	it("takes a duplicate's copy in its own turn: an undo sent right after it undoes the duplicate", async () => {
+		const { d, slide, id } = await withChart()
+
+		await saved(d)
+
+		const op = duplicateOp(slide, [id])
+
+		if (op === undefined) throw new Error("no op")
+
+		const order: string[] = []
+		const duplicate = d.command(op).then(result => {
+			order.push("duplicate")
+
+			return result
+		})
+		const undo = d.undo().then(result => {
+			order.push("undo")
+
+			return result
+		})
+
+		expect(await duplicate).toMatchObject({ ok: true })
+		expect(await undo).toMatchObject({ ok: true })
+		expect(order).toEqual(["duplicate", "undo"])
+		// The original chart stays; the copy is what the undo took.
+		expect(frames(d, slide, "chart").map(shape => shape.id)).toEqual([id])
+		expect(await d.redo()).toMatchObject({ ok: true })
+		expect(frames(d, slide, "chart")).toHaveLength(2)
+	})
+
+	it("duplicates a chart no save stored yet", async () => {
+		const { d, slide, id } = await withChart()
+
+		expect(await duplicated(d, slide, [id])).toMatchObject({ ok: true })
+
+		const bytes = await saved(d)
+
+		expect(await danglingReferences(bytes)).toEqual([])
+		expect(named(bytes, /^ppt\/charts\/chart\d+\.xml$/u)).toHaveLength(2)
+		expect(named(bytes, /^ppt\/embeddings\/.*\.xlsx$/u)).toHaveLength(2)
+	})
+
+	it("duplicates a diagram, an embedded object and ink, each with parts of its own", async () => {
+		const d = await driveSession(objectsDeck(), "pptx")
+		const [first] = d.session.deck.slides as [SlideRef, SlideRef]
+
+		await viewCapability.render(d.context, [first])
+		expect(await duplicated(d, first, [4, 7, 8, 9])).toMatchObject({ ok: true })
+		expect(nodeOf(d, first).shapes.map(shape => shape.name)).toEqual([
+			"TextBox 1",
+			"Diagram 3",
+			"Object 6",
+			"Ink 7",
+			"Ink 8",
+			"Diagram 3",
+			"Object 6",
+			"Ink 7",
+			"Ink 8"
+		])
+
+		const copies = nodeOf(d, first).shapes.slice(5)
+
+		expect(copies.map(shape => shape.xfrm?.x)).toEqual([100000, 200000, 300000, 900000].map(x => x + DUPLICATE_OFFSET_PX * 9525))
+		expect(await drawnIds(d, first)).toEqual(expect.arrayContaining(copies.map(shape => shape.id)))
+
+		const bytes = await saved(d)
+
+		expect(await danglingReferences(bytes)).toEqual([])
+		expect(named(bytes, /^ppt\/diagrams\/data\d+\.xml$/u)).toHaveLength(2)
+		expect(named(bytes, /^ppt\/diagrams\/drawing\d+\.xml$/u)).toHaveLength(2)
+		expect(named(bytes, /^ppt\/embeddings\/oleObject\d+\.bin$/u)).toHaveLength(2)
+		expect(named(bytes, /^ppt\/ink\/ink\d+\.xml$/u)).toHaveLength(4)
+
+		const back = await openDeck(bytes)
+		const read = await back.parts.slide(back.deck.slides[0] as SlideRef)
+
+		expect(read.shapes.map(shape => shape.name)).toHaveLength(9)
+	})
+
+	it("duplicates a chart inside a group into the group, in the group's space", async () => {
+		const { d, slide, id } = await withChart()
+		const box = nodeOf(d, slide).shapes.find(shape => shape.frame === undefined)?.id ?? 0
+		const grouping = groupOp(slide, [box, id])
+
+		if (grouping === undefined) throw new Error("no group op")
+
+		expect(await d.command(grouping)).toMatchObject({ ok: true })
+
+		const made = nodeOf(d, slide).shapes.find(shape => shape.kind === "grpSp")
+
+		if (made?.xfrm === undefined) throw new Error("no group")
+
+		// The group moved off its child space: a member's box in the group's space is no longer its slide box.
+		expect(
+			await d.command({
+				family: "shape",
+				kind: "setXfrm",
+				target: { slide, id: made.id },
+				xfrm: { ...made.xfrm, x: made.xfrm.x + 500000, y: made.xfrm.y + 300000 }
+			})
+		).toMatchObject({ ok: true })
+
+		const group = nodeOf(d, slide).shapes.find(shape => shape.kind === "grpSp")
+		const member = group?.children?.find(shape => shape.id === id)
+
+		if (group?.xfrm === undefined || member?.xfrm === undefined) throw new Error("no group")
+
+		expect(await duplicated(d, slide, [id], [group.xfrm])).toMatchObject({ ok: true })
+
+		const members = nodeOf(d, slide).shapes.find(shape => shape.kind === "grpSp")?.children ?? []
+		const copy = members.at(-1)
+		const offset = DUPLICATE_OFFSET_PX * 9525
+
+		expect(members.filter(shape => shape.frame?.kind === "chart")).toHaveLength(2)
+		expect(copy?.frame?.kind).toBe("chart")
+		expect(copy?.xfrm).toMatchObject({ x: member.xfrm.x + offset, y: member.xfrm.y + offset, cx: member.xfrm.cx, cy: member.xfrm.cy })
+		expect(nodeOf(d, slide).shapes.filter(shape => shape.frame?.kind === "chart")).toHaveLength(0)
+
+		const bytes = await saved(d)
+
+		expect(await danglingReferences(bytes)).toEqual([])
+		expect(named(bytes, /^ppt\/charts\/chart\d+\.xml$/u)).toHaveLength(2)
+	})
+})
 
 describe("presentation clipboard: slides into another deck", () => {
 	it("pastes slides with the destination's theme: its matching layout and placeholders, its pictures and chart, its jumps made next-slide ones", async () => {

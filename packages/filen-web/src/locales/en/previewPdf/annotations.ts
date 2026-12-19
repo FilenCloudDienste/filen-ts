@@ -145,5 +145,54 @@ export const previewPdfAnnotations = {
 	/** Toast when a file attached to a PDF is empty or no longer in the document */
 	previewPdfAnnotAttachmentMissing: "This attachment is empty or no longer in the file.",
 	/** Annotation toolbar: downloads the file a file attachment annotation carries */
-	previewPdfAnnotAttachmentDownloadAny: "Download attachment"
+	previewPdfAnnotAttachmentDownloadAny: "Download attachment",
+	/** Ribbon button (Tools tab) for drawing links on PDF pages and changing where existing links go */
+	previewPdfLinkTool: "Link",
+	/** Accessible name of a PDF page while the Link tool is active. {{page}} is the page number */
+	previewPdfLinkSurface: "Page {{page}}: drag to draw a link, or press Enter to place one",
+	/** Screen reader hint on a PDF page while the Link tool is active */
+	previewPdfLinkHint:
+		"Arrow keys move the new link, Alt with the arrows resizes it, Enter confirms it and Escape cancels. Tab to a link to change it, or press Delete to remove it.",
+	/** Accessible name of a link on a PDF page that opens a web or email address. {{url}} is the address */
+	previewPdfLinkToUrl: "Link to {{url}}",
+	/** Accessible name of a link on a PDF page that goes to another page. {{page}} is the page number */
+	previewPdfLinkToPage: "Link to page {{page}}",
+	/** Accessible name of a link on a PDF page whose destination can't be opened here (refused or broken) */
+	previewPdfLinkToNone: "Link without a destination that can be opened",
+	/** Tooltip on a link on a PDF page that the document doesn't allow to be changed */
+	previewPdfLinkLocked: "This link is locked",
+	/** Title of the dialog shown after drawing a new link on a PDF page */
+	previewPdfLinkAddTitle: "Add link",
+	/** Title of the dialog that changes an existing link on a PDF page */
+	previewPdfLinkEditTitle: "Edit link",
+	/** Description in the link dialog */
+	previewPdfLinkDescription: "Choose where the link goes when it's clicked.",
+	/** Label of the choice of link destination in the link dialog */
+	previewPdfLinkKind: "Link to",
+	/** Link destination choice: a web or email address */
+	previewPdfLinkKindUrl: "Web or email address",
+	/** Link destination choice: a page of this PDF */
+	previewPdfLinkKindPage: "Page in this PDF",
+	/** Link destination choice: where a bookmark of this PDF goes */
+	previewPdfLinkKindBookmark: "Bookmark",
+	/** Label of the address field in the link dialog */
+	previewPdfLinkUrlLabel: "Address",
+	/** Placeholder of the address field in the link dialog (an example address, not translated) */
+	previewPdfLinkUrlPlaceholder: "https://example.com",
+	/** Error under the address field when the address can't be used for a link */
+	previewPdfLinkUrlInvalid: "Enter a web address (https://…) or an email address.",
+	/** Label of the page number field in the link dialog */
+	previewPdfLinkPageLabel: "Page number",
+	/** Error under the page number field. {{last}} is the number of the PDF's last page */
+	previewPdfLinkPageInvalid: "Enter a page number from 1 to {{last}}.",
+	/** Label of the bookmark picker in the link dialog */
+	previewPdfLinkBookmarkLabel: "Bookmark",
+	/** Placeholder of the bookmark picker in the link dialog before one is chosen */
+	previewPdfLinkBookmarkPlaceholder: "Choose a bookmark",
+	/** Link dialog button that removes the link from the page */
+	previewPdfLinkRemove: "Remove link",
+	/** Link dialog button that adds the new link */
+	previewPdfLinkAdd: "Add",
+	/** Link dialog button that saves the changes to the link */
+	previewPdfLinkSave: "Save"
 } as const

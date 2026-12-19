@@ -211,19 +211,21 @@ describe("docx editing documents", () => {
 		expect(story.doc.child(2).attrs).toMatchObject({ reason: "fieldStructure", deletable: true })
 	})
 
-	it("locks tables whose rows or cells hold anything but rows and cells", async () => {
+	it("locks tables whose rows or cells hold anything but rows, cells and their wrappers", async () => {
 		const story = await bodyOf({
 			body:
 				'<w:tbl><w:tblGrid><w:gridCol w:w="100"/></w:tblGrid><w:sdt><w:sdtContent><w:tr><w:tc><w:p/></w:tc></w:tr></w:sdtContent></w:sdt></w:tbl>' +
 				"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>ok</w:t></w:r></w:p></w:tc></w:tr></w:tbl>" +
 				"<w:tbl><w:tr><w:tc><w:tcPr/></w:tc></w:tr></w:tbl>" +
+				"<w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr><w:sdt><w:sdtContent/></w:sdt></w:tbl>" +
 				p("after")
 		})
 
-		expect(types(story.doc)).toEqual(["locked_block", "table", "locked_block", "paragraph"])
-		expect(story.doc.child(0).attrs).toMatchObject({ kind: "table", reason: "tableStructure" })
+		expect(types(story.doc)).toEqual(["table", "table", "locked_block", "locked_block", "paragraph"])
 		expect(story.doc.child(2).attrs).toMatchObject({ kind: "table", reason: "tableStructure" })
-		expect(story.stats.tables).toBe(3)
+		// A content control around no row.
+		expect(story.doc.child(3).attrs).toMatchObject({ kind: "table", reason: "tableStructure" })
+		expect(story.stats.tables).toBe(4)
 	})
 
 	it("keeps range markers inside atoms as survivors", async () => {

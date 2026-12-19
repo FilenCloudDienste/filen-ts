@@ -1,9 +1,11 @@
-import type { SheetId } from "../../sheet/protocol"
+import type { SheetId, SheetRefusal } from "../../sheet/protocol"
 import { defineSheetFeature } from "../../sheet/registry"
 import type { XlsxDocument } from "../edit/document"
 import type { DrawingAnchor } from "./anchor"
 import { deleteObjects, drawingsRefusal, moveObject, objectStamp, setAltText } from "./edit"
 import { insertImage, mediaBytes, type ImagePlacement } from "./media"
+import { insertShape, setShapeText, shapeText, type ShapePlacement, type SheetShapePreset } from "./shapes"
+import { ungroupObject } from "./ungroup"
 import type { DrawingObjectKind, DrawingPartRecord } from "./read"
 import { D, drawingReader } from "../../drawingml/reader"
 import { NodeKind, type XmlDocument } from "../../xml/index"
@@ -15,7 +17,7 @@ import { drawingStore, type DrawingStore } from "./store"
 
 // Drawing objects on a sheet (pictures, shapes, text boxes, connectors, groups, chart frames): listed with their
 // anchors in the layout ("drawings"), drawn on request (drawing.render, drawing.media), moved, resized, deleted, given
-// alternative text, and pictures inserted. A sheet whose drawing part does not read shows no objects and refuses their
+// alternative text, pictures, shapes and text boxes inserted, a shape's text set, and a group taken apart. A sheet whose drawing part does not read shows no objects and refuses their
 // edits ("drawingUnavailable"); the part is then saved as it was.
 
 declare module "../../sheet/protocol" {
@@ -35,6 +37,17 @@ declare module "../../sheet/protocol" {
 			readonly name: string
 			readonly alt: string
 		}
+		// A shape, line, text box or WordArt (shapes.SHEET_SHAPE_GALLERY, SHEET_WORDART_STYLES) holding `text` (a line holds none).
+		"drawing.insertShape": {
+			readonly sheet: SheetId
+			readonly placement: ShapePlacement
+			readonly preset: SheetShapePreset
+			readonly text: string
+		}
+		// A shape's text, as plain paragraphs (one per line).
+		"drawing.text": { readonly sheet: SheetId; readonly key: number; readonly stamp: string; readonly text: string }
+		// A group taken apart: its members become objects of their own where it showed them, in its place in z-order.
+		"drawing.ungroup": { readonly sheet: SheetId; readonly key: number; readonly stamp: string }
 	}
 	interface SheetQueryMap {
 		// One object drawn as a display list (charts are drawn by the charts feature).
@@ -45,15 +58,11 @@ declare module "../../sheet/protocol" {
 		}
 		// A picture an object shows: its bytes and the type to show them as; null when it is not a picture of the package.
 		"drawing.media": { request: { readonly partName: string }; result: { readonly bytes: Uint8Array; readonly type: string } | null }
+		// A shape's text, one paragraph per line; null when the object holds no text edited here.
+		"drawing.shapeText": { request: { readonly sheet: SheetId; readonly key: number; readonly stamp: string }; result: string | null }
 	}
 	interface SheetLayoutExtensionMap {
 		readonly drawings?: SheetDrawings
-	}
-	interface SheetRefusalReasons {
-		// The sheet's drawing part could not be read (detail: why).
-		drawingUnavailable: true
-		// The file locks the object (a:picLocks noMove or noResize).
-		objectLocked: true
 	}
 }
 
@@ -71,6 +80,8 @@ export interface SheetDrawingObject {
 	readonly anchor: DrawingAnchor
 	// A chart frame's chart part.
 	readonly chartPart?: string
+	// A slicer's or timeline's name.
+	readonly control?: string
 }
 
 export interface SheetDrawings {
@@ -111,7 +122,8 @@ export function drawingObjects(store: DrawingStore, sheet: SheetId): SheetDrawin
 			noMove: object.noMove,
 			noResize: object.noResize,
 			anchor: object.anchor,
-			...(chartPart === undefined ? {} : { chartPart })
+			...(chartPart === undefined ? {} : { chartPart }),
+			...(object.control === null ? {} : { control: object.control })
 		})
 	}
 
@@ -162,6 +174,14 @@ function worksheet(document: XlsxDocument, sheet: SheetId): boolean {
 	return document.entry(sheet)?.kind === "worksheet"
 }
 
+// An OpenDocument spreadsheet's drawings are written back from their source objects, which keep no added shapes, no
+// edited shape text and no group taken apart: those edits are refused there rather than lost on save.
+const ODS_SHAPES: SheetRefusal = { reason: "unsupported", detail: "shapes" }
+
+function shapesRefusal(document: XlsxDocument, sheet: SheetId): SheetRefusal | null {
+	return document.workbook.format === "ods" ? ODS_SHAPES : drawingsRefusal(document, sheet)
+}
+
 export const drawingsFeature = defineSheetFeature<XlsxDocument>({
 	id: "drawings",
 	commands: {
@@ -194,6 +214,30 @@ export const drawingsFeature = defineSheetFeature<XlsxDocument>({
 					command.alt,
 					context.changes
 				)
+		},
+		"drawing.insertShape": {
+			info: { write: true, protection: "objects" },
+			check: (context, target) => shapesRefusal(context.doc, target.sheet),
+			run: (context, command) =>
+				context.doc.workbook.format === "ods"
+					? { refused: ODS_SHAPES }
+					: insertShape(context.doc, command.sheet, command.placement, command.preset, command.text, context.changes)
+		},
+		"drawing.text": {
+			info: { write: true, protection: "objects" },
+			check: (context, target) => shapesRefusal(context.doc, target.sheet),
+			run: (context, command) =>
+				context.doc.workbook.format === "ods"
+					? { refused: ODS_SHAPES }
+					: setShapeText(context.doc, command.sheet, command.key, command.stamp, command.text, context.changes)
+		},
+		"drawing.ungroup": {
+			info: { write: true, protection: "objects" },
+			check: (context, target) => shapesRefusal(context.doc, target.sheet),
+			run: (context, command) =>
+				context.doc.workbook.format === "ods"
+					? { refused: ODS_SHAPES }
+					: ungroupObject(context.doc, command.sheet, command.key, command.stamp, context.changes)
 		}
 	},
 	queries: {
@@ -232,7 +276,8 @@ export const drawingsFeature = defineSheetFeature<XlsxDocument>({
 				return rendered.kind === "drawing" ? { ...rendered, live: stamp } : rendered
 			}
 		},
-		"drawing.media": { run: (context, request) => mediaBytes(context.doc, request.partName) }
+		"drawing.media": { run: (context, request) => mediaBytes(context.doc, request.partName) },
+		"drawing.shapeText": { run: (context, request) => shapeText(context.doc, request.sheet, request.key, request.stamp) }
 	},
 	ready: async (context, sheet) => {
 		if (!worksheet(context.doc, sheet)) return { ranges: [] }

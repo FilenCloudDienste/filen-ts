@@ -1,13 +1,26 @@
 import type { CSSProperties, ReactNode, RefObject } from "react"
 import { useTranslation } from "react-i18next"
 import { usePreviewDownloadOfflineBlocked } from "@/features/preview/lib/accessMode"
-import { BookOpenIcon, ListTreeIcon, MaximizeIcon, RotateCcwIcon, RotateCwIcon, SearchIcon, ZoomInIcon } from "lucide-react"
+import {
+	BookOpenIcon,
+	Columns2Icon,
+	LayersIcon,
+	ListTreeIcon,
+	PresentationIcon,
+	RotateCcwIcon,
+	RotateCwIcon,
+	SearchIcon,
+	ZoomInIcon
+} from "lucide-react"
 import {
 	isPdfCommandEnabled,
 	pdfPercentScale,
 	resolveDestination,
+	PDF_SPREAD_MODES,
 	PDF_ZOOM_PRESETS,
+	type PdfLayer,
 	type PdfOutlineItem,
+	type PdfSpreadMode,
 	type PdfViewerCommand,
 	type PdfViewerState
 } from "@filen/office/dom/pdf"
@@ -26,7 +39,14 @@ import { BAR_BUTTON, BAR_MENU, pageControlsWidth, ZOOM_CONTROLS_WIDTH } from "@/
 import { pdfPageCommandEnabled, type PdfScrollRoom } from "@/features/preview/lib/pdfScrollRoom.logic"
 import { DocxFindField } from "@/features/preview/components/docxToolbar"
 import type { DocxFindControls } from "@/features/preview/components/docxViewer.logic"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem } from "@/components/ui/dropdown-menu"
+import {
+	DropdownMenu,
+	DropdownMenuCheckboxItem,
+	DropdownMenuContent,
+	DropdownMenuItem,
+	DropdownMenuRadioGroup,
+	DropdownMenuRadioItem
+} from "@/components/ui/dropdown-menu"
 import { fullscreenSupported } from "@/lib/media/fullscreen"
 import { Kbd } from "@/lib/keymap/kbd"
 import { MenuShortcut } from "@/components/ui/menuShortcut"
@@ -58,9 +78,13 @@ function findControls(state: PdfViewerState, dispatch: (command: PdfViewerComman
 	}
 }
 
+// The most bookmarks the menu lists (the outline pane, a virtualized tree, shows them all).
+const OUTLINE_MENU_LIMIT = 1000
+
 // The bookmarks menu (a plain render function: this module exports a hook, not components).
 function outlineMenu(
 	label: string,
+	more: (count: number) => string,
 	document: PdfDomDocument,
 	outline: readonly PdfOutlineItem[],
 	dispatch: (command: PdfViewerCommand) => void
@@ -76,7 +100,7 @@ function outlineMenu(
 				data-preview-surface
 				className="max-h-[min(28rem,var(--available-height))] max-w-80 overflow-y-auto"
 			>
-				{outline.map((item, index) => {
+				{outline.slice(0, OUTLINE_MENU_LIMIT).map((item, index) => {
 					const dest = item.dest
 					const style: CSSProperties = { paddingInlineStart: `${String(0.5 + item.depth * 0.75)}rem` }
 
@@ -98,6 +122,100 @@ function outlineMenu(
 						>
 							{item.title}
 						</DropdownMenuItem>
+					)
+				})}
+				{outline.length > OUTLINE_MENU_LIMIT ? (
+					<DropdownMenuItem disabled>{more(outline.length - OUTLINE_MENU_LIMIT)}</DropdownMenuItem>
+				) : null}
+			</DropdownMenuContent>
+		</DropdownMenu>
+	)
+}
+
+const SPREAD_LABELS = {
+	none: "previewPdfPageDisplaySingle",
+	odd: "previewPdfPageDisplayTwo",
+	even: "previewPdfPageDisplayCover"
+} as const satisfies Record<PdfSpreadMode, string>
+
+// Single page, two pages, or two with a cover page (plain render functions: this module exports a hook).
+function spreadMenu(
+	label: string,
+	spreadLabel: (mode: PdfSpreadMode) => string,
+	spread: PdfSpreadMode,
+	dispatch: (command: PdfViewerCommand) => void
+): ReactNode {
+	return (
+		<DropdownMenu>
+			<RibbonMenuTrigger
+				label={label}
+				icon={<Columns2Icon />}
+			/>
+			<DropdownMenuContent
+				align="start"
+				data-preview-surface
+			>
+				<DropdownMenuRadioGroup
+					value={spread}
+					onValueChange={value => {
+						const mode = PDF_SPREAD_MODES.find(entry => entry === value)
+
+						if (mode !== undefined) dispatch({ type: "view.spread", mode })
+					}}
+				>
+					{PDF_SPREAD_MODES.map(mode => (
+						<DropdownMenuRadioItem
+							key={mode}
+							value={mode}
+						>
+							{spreadLabel(mode)}
+						</DropdownMenuRadioItem>
+					))}
+				</DropdownMenuRadioGroup>
+			</DropdownMenuContent>
+		</DropdownMenu>
+	)
+}
+
+// The document's layers in its own order, each shown or hidden by its check box; a label row (a group of layers) is
+// a heading.
+function layersMenu(label: string, layers: readonly PdfLayer[], dispatch: (command: PdfViewerCommand) => void): ReactNode {
+	return (
+		<DropdownMenu>
+			<RibbonMenuTrigger
+				label={label}
+				icon={<LayersIcon />}
+			/>
+			<DropdownMenuContent
+				align="start"
+				data-preview-surface
+				className="max-h-[min(28rem,var(--available-height))] max-w-80 overflow-y-auto"
+			>
+				{layers.map((layer, index) => {
+					const style: CSSProperties = { paddingInlineStart: `${String(0.5 + layer.depth * 0.75)}rem` }
+					const id = layer.id
+
+					return id === null ? (
+						<DropdownMenuItem
+							key={index}
+							disabled
+							style={style}
+							className="text-xs whitespace-normal text-muted-foreground"
+						>
+							{layer.name}
+						</DropdownMenuItem>
+					) : (
+						<DropdownMenuCheckboxItem
+							key={index}
+							checked={layer.visible}
+							style={style}
+							className="whitespace-normal"
+							onCheckedChange={() => {
+								dispatch({ type: "layer.toggle", id })
+							}}
+						>
+							{layer.name}
+						</DropdownMenuCheckboxItem>
 					)
 				})}
 			</DropdownMenuContent>
@@ -252,7 +370,13 @@ export function usePdfCommandParts({
 			single: true,
 			content:
 				outlinePane === undefined || phone ? (
-					outlineMenu(t("previewCommandBarOutline"), document, outline, dispatch)
+					outlineMenu(
+						t("previewCommandBarOutline"),
+						count => t("previewPdfOutlineMenuMore", { count }),
+						document,
+						outline,
+						dispatch
+					)
 				) : (
 					<RibbonButton
 						label={t("previewPdfOutlinePane")}
@@ -265,17 +389,33 @@ export function usePdfCommandParts({
 		})
 	}
 
-	if (fullscreenSupported()) {
-		groups.push({
-			id: "view",
-			label: t("previewOfficeRibbonTabView"),
-			icon: MaximizeIcon,
-			width: BAR_BUTTON,
-			priority: 1,
-			single: true,
-			content: <FullScreenButton />
-		})
-	}
+	const fullscreen = fullscreenSupported()
+	const hasLayers = state.layers.length > 0
+
+	// Page display, the layers (a document with any), presentation and full screen.
+	groups.push({
+		id: "view",
+		label: t("previewOfficeRibbonTabView"),
+		icon: Columns2Icon,
+		width: BAR_MENU * (hasLayers ? 2 : 1) + (fullscreen ? 2 * BAR_BUTTON : 0),
+		priority: 1,
+		content: (
+			<>
+				{spreadMenu(t("previewPdfPageDisplay"), mode => t(SPREAD_LABELS[mode]), state.spread, dispatch)}
+				{hasLayers ? layersMenu(t("previewPdfLayers"), state.layers, dispatch) : null}
+				{fullscreen ? (
+					<>
+						<RibbonButton
+							label={t("previewPdfPresentation")}
+							icon={<PresentationIcon />}
+							onClick={command({ type: "view.presentation" })}
+						/>
+						<FullScreenButton />
+					</>
+				) : null}
+			</>
+		)
+	})
 
 	groups.push(...(extraGroups ?? []))
 

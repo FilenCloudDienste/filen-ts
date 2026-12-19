@@ -407,11 +407,13 @@ describe("the ODS reader", () => {
 	})
 
 	it("gives the engine no name over a huge area: a formula reading one keeps its cached result", async () => {
+		// The sheet's cells reach row 200: read only that far, the name's 16,384 columns are still past two million cells.
 		const result = await openOdsFixture({
 			body:
 				table(
 					"Data",
-					`<table:table-row>${CELL('table:formula="of:=ROWS(Huge)" office:value-type="float" office:value="21949"', "21949")}${CELL('table:formula="of:=SUM(Small)" office:value-type="float" office:value="0"', "0")}</table:table-row>`
+					`<table:table-row>${CELL('table:formula="of:=ROWS(Huge)" office:value-type="float" office:value="21949"', "21949")}${CELL('table:formula="of:=SUM(Small)" office:value-type="float" office:value="0"', "0")}</table:table-row>` +
+						`<table:table-row table:number-rows-repeated="198"><table:table-cell/></table:table-row><table:table-row>${CELL('office:value-type="float" office:value="1"', "1")}</table:table-row>`
 				) +
 				'<table:named-expressions><table:named-range table:name="Huge" table:base-cell-address="$Data.$A$1" table:cell-range-address="$Data.$A$1:.$XFD$21949"/><table:named-range table:name="Small" table:base-cell-address="$Data.$A$1" table:cell-range-address="$Data.$C$1:.$D$2"/></table:named-expressions>'
 		})
@@ -448,7 +450,7 @@ describe("the ODS reader", () => {
 		expect(shownRows(odsDocument(result), 0)).toEqual([["3", "4"]])
 	})
 
-	it("refuses an encrypted package and a damaged stream with typed reasons, never in part", async () => {
+	it("refuses an encrypted package without its password and a damaged stream with typed reasons, never in part", async () => {
 		const encrypted = odsBytes({
 			body: table("S", "<table:table-row><table:table-cell/></table:table-row>"),
 			manifestEntries: encryptedEntry("settings.xml")
@@ -464,7 +466,19 @@ describe("the ODS reader", () => {
 		expect(text.ok ? "opened" : text.reason).toBe("notSpreadsheet")
 		const locked = await openOds(bytesSource(encrypted))
 
-		expect(locked.ok ? "opened" : locked.reason).toBe("encrypted")
+		// A password-encrypted package asks for its password; one in a cipher not read is refused.
+		expect(locked.ok ? "opened" : locked.reason).toBe("password")
+
+		const unreadable = await openOds(
+			bytesSource(
+				odsBytes({
+					body: table("S", "<table:table-row><table:table-cell/></table:table-row>"),
+					manifestEntries: encryptedEntry("settings.xml").replace("aes256-cbc", "aes256-ctr")
+				})
+			)
+		)
+
+		expect(unreadable.ok ? "opened" : unreadable.reason).toBe("encrypted")
 	})
 
 	it("refuses a workbook holding more cells than the limit as too large", async () => {

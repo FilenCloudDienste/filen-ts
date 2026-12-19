@@ -10,7 +10,9 @@ import { createShapeSelection } from "@filen/office/react/presentation"
 import { themeSwatches } from "@/features/presentation/components/design/design.logic"
 import { shapeFormatGroups } from "@/features/presentation/components/ribbon/shapeFormat"
 import {
+	BEVELS,
 	OUTER_SHADOWS,
+	bevelOp,
 	draftFill,
 	draftLine,
 	effectsOp,
@@ -202,7 +204,26 @@ describe("Format Shape dialog: what it keeps", () => {
 			expect(await screen.findByRole("menuitem", { name: "Offset: bottom right" })).toBeTruthy()
 			expect(screen.queryByRole("menuitem", { name: "Inside: center" }) !== null).toBe(inner)
 			expect(screen.queryByRole("menuitem", { name: "Glow" }) !== null).toBe(inner)
+			expect(screen.queryByRole("menuitem", { name: "Bevel" }) !== null).toBe(inner)
 		})
+
+	it("a bevel pick sets each shape's top bevel in one step; No bevel takes it off", async () => {
+		const ops = mount([1, 2], "pptx")
+
+		fireEvent.click(screen.getByRole("button", { name: "Shape effects" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Bevel" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Cool slant" }))
+
+		expect(ops.at(-1)).toEqual(bevelOp(ref, [1, 2], "coolSlant"))
+		expect(BEVELS).toHaveLength(12)
+		expect(bevelOp(ref, [3], "circle")).toEqual({
+			family: "shape",
+			kind: "setProps",
+			target: { slide: ref, id: 3 },
+			props: { bevel: { prst: "circle", w: 76_200, h: 76_200 } }
+		})
+		expect(bevelOp(ref, [3], undefined)).toMatchObject({ props: { bevel: "none" } })
+	})
 })
 
 describe("shape format values", () => {

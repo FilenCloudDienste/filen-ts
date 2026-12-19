@@ -1,19 +1,23 @@
 import { useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
+import type { PdfProtection } from "@filen/office/core/pdfwrite"
 import type { SheetSessionApi } from "@filen/office/core/sheet"
 import { checkSheetPassword } from "@filen/office/dom/sheet"
 import type { SheetPdfRequest } from "@filen/office/react/sheet/print"
 import { pdfPasswordAllowed } from "@/features/office/lib/pdfPassword"
 import { DocxPasswordPrompt } from "@/features/preview/components/docxPasswordPrompt"
 import { downloadSheetPdf } from "@/features/spreadsheet/save/sheetPdf"
+import { pdfaExport } from "@/features/office/lib/officeViewSettings"
+import { exportPdfProtection } from "@/features/office/lib/pdfExportProtection"
 import { log } from "@/lib/log"
 
 // Download as ▸ PDF for a spreadsheet, and the password prompt a protected workbook asks first (render `prompt` beside
 // the menu), as a Word document's: the password is checked in the worker against the file as stored, then goes with
 // that one export (the PDF is encrypted with it) and is kept nowhere. A workbook Excel's default password opens is
-// not asked about, and its PDF is not protected. `start` takes the print to export (null when nothing prints);
-// undefined when nothing may be downloaded.
+// not asked about, and its PDF is not protected. While Encrypt with password is on, the passwords and permissions
+// chosen for the export are asked before anything else and encrypt the PDF instead. `start` takes the print to export
+// (null when nothing prints); undefined when nothing may be downloaded.
 export type SheetPrintRequest = () => Promise<SheetPdfRequest | null>
 
 export function useSheetPdfExport({
@@ -29,10 +33,13 @@ export function useSheetPdfExport({
 	offered: boolean
 }): { readonly start: ((request: SheetPrintRequest) => void) | undefined; readonly prompt: ReactNode } {
 	const { t } = useTranslation("preview")
-	// The print the prompt is asked for.
-	const [asking, setAsking] = useState<SheetPrintRequest | null>(null)
+	// The print the prompt is asked for, and the protection chosen for it.
+	const [asking, setAsking] = useState<{
+		readonly request: SheetPrintRequest
+		readonly protection: PdfProtection | undefined
+	} | null>(null)
 
-	const exportWith = (request: SheetPrintRequest, password: string | undefined): void => {
+	const exportWith = (request: SheetPrintRequest, password: string | undefined, protection: PdfProtection | undefined): void => {
 		void request().then(
 			print => {
 				if (print === null) {
@@ -41,7 +48,13 @@ export function useSheetPdfExport({
 					return undefined
 				}
 
-				return downloadSheetPdf(session, print, fileName, password)
+				return downloadSheetPdf(
+					session,
+					print,
+					fileName,
+					protection ?? password,
+					pdfaExport(encryptedFile !== undefined || protection !== undefined)
+				)
 			},
 			(error: unknown) => {
 				log.warn("preview", "spreadsheet pdf settings failed", error)
@@ -53,22 +66,26 @@ export function useSheetPdfExport({
 	const start = !offered
 		? undefined
 		: (request: SheetPrintRequest) => {
-				if (encryptedFile === undefined) {
-					exportWith(request, undefined)
+				void exportPdfProtection().then(protection => {
+					if (protection === null) return
 
-					return
-				}
+					if (encryptedFile === undefined) {
+						exportWith(request, undefined, protection)
 
-				// Opened with Excel's default password: nothing to ask, nothing to protect.
-				void checkSheetPassword(session, encryptedFile, "").then(
-					verdict => {
-						if (verdict === "default") exportWith(request, undefined)
-						else setAsking(() => request)
-					},
-					() => {
-						setAsking(() => request)
+						return
 					}
-				)
+
+					// Opened with Excel's default password: nothing to ask, nothing to protect.
+					void checkSheetPassword(session, encryptedFile, "").then(
+						verdict => {
+							if (verdict === "default") exportWith(request, undefined, protection)
+							else setAsking({ request, protection })
+						},
+						() => {
+							setAsking({ request, protection })
+						}
+					)
+				})
 			}
 
 	const prompt =
@@ -105,7 +122,7 @@ export function useSheetPdfExport({
 
 					// The prompt closes as the export starts (its toast shows the progress); one export per password.
 					setAsking(null)
-					exportWith(asking, password)
+					exportWith(asking.request, password, asking.protection)
 
 					return "accepted"
 				}}

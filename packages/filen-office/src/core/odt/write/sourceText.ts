@@ -1,5 +1,6 @@
 import { OdfNs, elementName } from "../../odf/index"
 import { NodeKind, type Namespaces, type XmlDocument } from "../../xml/index"
+import { capBefore } from "../dropCap"
 import { FIELDS_AS_TEXT, PASS_THROUGH_INLINE } from "../translator"
 
 // A source paragraph's characters, each with the text:span style it was written in, so a rewrite of the paragraph
@@ -17,7 +18,7 @@ export interface SourceText {
 }
 
 // A unit standing for an object (a picture, a note, a comment, a field's result).
-const OBJECT = "￼"
+export const OBJECT = "￼"
 
 // Fields the translator keeps as w:fldSimple results (copied whole when their code and result stay).
 export const KEPT_FIELDS: ReadonlySet<string> = new Set([
@@ -181,6 +182,30 @@ export function odfText(document: XmlDocument, namespaces: Namespaces, paragraph
 	return known ? { text, styles } : undefined
 }
 
+// The characters one child of a run adds to wmlText (an object one, a code or property none).
+export function runChildText(document: XmlDocument, at: number): string {
+	switch (document.localName(at)) {
+		case "t":
+		case "delText":
+			return document.textContent(at)
+		case "tab":
+			return "\t"
+		case "br":
+		case "cr":
+			return "\n"
+		case "softHyphen":
+			return "\u00AD"
+		case "noBreakHyphen":
+			return "\u2011"
+		case "drawing":
+		case "footnoteReference":
+		case "endnoteReference":
+			return OBJECT
+		default:
+			return ""
+	}
+}
+
 // The characters of a WordprocessingML paragraph as the ODT writer walks it (OdfEmitter.content and run).
 export function wmlText(document: XmlDocument, paragraph: number): string {
 	let out = ""
@@ -204,35 +229,13 @@ export function wmlText(document: XmlDocument, paragraph: number): string {
 		}
 	}
 	const run = (node: number): void => {
-		for (let at = document.firstChildElement(node); at >= 0; at = document.nextSiblingElement(at)) {
-			switch (document.localName(at)) {
-				case "t":
-				case "delText":
-					out += document.textContent(at)
-					break
-				case "tab":
-					out += "\t"
-					break
-				case "br":
-				case "cr":
-					out += "\n"
-					break
-				case "softHyphen":
-					out += "­"
-					break
-				case "noBreakHyphen":
-					out += "‑"
-					break
-				case "drawing":
-				case "footnoteReference":
-				case "endnoteReference":
-					out += OBJECT
-					break
-				default:
-					break
-			}
-		}
+		for (let at = document.firstChildElement(node); at >= 0; at = document.nextSiblingElement(at)) out += runChildText(document, at)
 	}
+
+	// A drop cap's paragraph one with it comes first.
+	const cap = capBefore(document, paragraph)
+
+	if (cap >= 0) content(cap)
 
 	content(paragraph)
 

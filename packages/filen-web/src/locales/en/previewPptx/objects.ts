@@ -33,6 +33,12 @@ export const previewPptxObjects = {
 	previewPptxInsertPictureDriveDescription: "Choose a picture from your drive.",
 	/** Presentation editor — Insert tab group and menu: insert a shape */
 	previewPptxInsertShapes: "Shapes",
+	/** Presentation editor — Insert tab button: insert an equation typed as LaTeX (PowerPoint's Insert ▸ Equation), or edit the equation selected */
+	previewPptxInsertEquation: "Equation",
+	/** Presentation editor — title of the dialog where a new equation is typed as LaTeX */
+	previewPptxEquationInsertTitle: "Insert equation",
+	/** Presentation editor — title of the dialog where the selected equation is changed as LaTeX */
+	previewPptxEquationEditTitle: "Edit equation",
 	/** Presentation editor — Insert tab button: insert a text box */
 	previewPptxInsertTextBox: "Text box",
 	/** Presentation editor — Insert tab group and button: the date, footer and slide number the slides show */
@@ -434,6 +440,17 @@ export const previewPptxObjects = {
 		"Drawing a shape. Click to add points, or move with the arrow keys and press Space to add one; drag to draw freehand; Enter finishes, Escape cancels.",
 	/** Presentation editor — Shape Format tab group */
 	previewPptxShapeStyles: "Shape styles",
+	/** Presentation editor — Shape Format menu: change the selected shapes' outline or edit its points */
+	previewPptxShapeEditShape: "Edit shape",
+	/** Presentation editor — Edit Shape menu: replace the selected shapes' outline with another preset shape */
+	previewPptxShapeChangeShape: "Change shape",
+	/** Presentation editor — Edit Shape menu: drag the points of the selected shape's outline */
+	previewPptxShapeEditPoints: "Edit points",
+	/** Presentation editor — toast: Edit Points was chosen on a shape whose outline is not one path it can edit */
+	previewPptxShapeEditPointsUnavailable: "The points of this shape's outline can't be edited.",
+	/** Presentation editor, slide — accessible name of the slide while a shape's points are edited */
+	previewPptxShapeEditingPoints:
+		"Editing shape points. Drag a point or click the outline to add one; Tab moves between points, arrow keys move the point, Delete removes it, Escape ends.",
 	/** Presentation editor — Shape Format button: the fill colour of the selected shapes */
 	previewPptxShapeFill: "Shape fill",
 	/** Presentation editor — Shape Format: remove the fill */
@@ -556,6 +573,34 @@ export const previewPptxObjects = {
 	previewPptxShapeReflectionHalf: "Half reflection",
 	/** Presentation editor — reflection preset */
 	previewPptxShapeReflectionFull: "Full reflection",
+	/** Presentation editor — Shape Effects submenu: a raised edge drawn around the shape */
+	previewPptxShapeBevelEffect: "Bevel",
+	/** Presentation editor — Shape Effects: remove the bevel */
+	previewPptxShapeNoBevel: "No bevel",
+	/** Presentation editor — bevel preset (PowerPoint's name) */
+	previewPptxShapeBevel_circle: "Circle",
+	/** Presentation editor — bevel preset (PowerPoint's name) */
+	previewPptxShapeBevel_relaxedInset: "Relaxed inset",
+	/** Presentation editor — bevel preset (PowerPoint's name) */
+	previewPptxShapeBevel_cross: "Cross",
+	/** Presentation editor — bevel preset (PowerPoint's name) */
+	previewPptxShapeBevel_coolSlant: "Cool slant",
+	/** Presentation editor — bevel preset (PowerPoint's name) */
+	previewPptxShapeBevel_angle: "Angle",
+	/** Presentation editor — bevel preset (PowerPoint's name) */
+	previewPptxShapeBevel_softRound: "Soft round",
+	/** Presentation editor — bevel preset (PowerPoint's name) */
+	previewPptxShapeBevel_convex: "Convex",
+	/** Presentation editor — bevel preset (PowerPoint's name) */
+	previewPptxShapeBevel_slope: "Slope",
+	/** Presentation editor — bevel preset (PowerPoint's name) */
+	previewPptxShapeBevel_divot: "Divot",
+	/** Presentation editor — bevel preset (PowerPoint's name) */
+	previewPptxShapeBevel_riblet: "Riblet",
+	/** Presentation editor — bevel preset (PowerPoint's name) */
+	previewPptxShapeBevel_hardEdge: "Hard edge",
+	/** Presentation editor — bevel preset (PowerPoint's name) */
+	previewPptxShapeBevel_artDeco: "Art deco",
 	/** Presentation editor — Shape Format menu: preset fill, line and effect combinations in theme colours */
 	previewPptxShapeStyleGallery: "Shape style gallery",
 	/** Presentation editor — Shape style gallery row: white fill with a coloured outline */
@@ -606,6 +651,66 @@ export const previewPptxObjects = {
 	previewPptxPictureCropBottom: "Bottom (%)",
 	/** Presentation editor — crop dialog error: the edges cut more than the whole picture */
 	previewPptxPictureCropTooMuch: "The edges together must leave part of the picture.",
+	/** Presentation editor — Picture tab menu: recolor the picture */
+	previewPptxPictureColor: "Color",
+	/** Presentation editor — Color menu heading for the colour modes */
+	previewPptxPictureRecolor: "Recolor",
+	/** Presentation editor — Color menu item: the picture's own colours */
+	previewPptxPictureRecolorNone: "No recolor",
+	/** Presentation editor — Color menu item: brown tones of an old photograph */
+	previewPptxPictureRecolorSepia: "Sepia",
+	/** Presentation editor — Color menu item: very light and low contrast, for a picture behind text */
+	previewPptxPictureRecolorWashout: "Washout",
+	/** Presentation editor — Color menu item: black and white only, a quarter of the tones black */
+	previewPptxPictureRecolorBlackWhite25: "Black and white: 25%",
+	/** Presentation editor — Color menu item: black and white only, half of the tones black */
+	previewPptxPictureRecolorBlackWhite50: "Black and white: 50%",
+	/** Presentation editor — Color menu item: black and white only, three quarters of the tones black */
+	previewPptxPictureRecolorBlackWhite75: "Black and white: 75%",
+	/** Presentation editor — Color menu heading for the theme colour variations */
+	previewPptxPictureRecolorVariations: "Variations",
+	/** Presentation editor — Color menu item: the picture in dark tones of a theme colour; {{color}} its name */
+	previewPptxPictureRecolorDark: "{{color}} dark",
+	/** Presentation editor — Color menu item: the picture in light tones of a theme colour; {{color}} its name */
+	previewPptxPictureRecolorLight: "{{color}} light",
+	/** Presentation editor — Picture tab group and gallery of frames, shadows and edges */
+	previewPptxPictureStyles: "Picture styles",
+	/** Presentation editor — Picture style: a thin white frame */
+	previewPptxPictureStyleSimpleWhite: "Simple frame, white",
+	/** Presentation editor — Picture style: a thin black frame */
+	previewPptxPictureStyleSimpleBlack: "Simple frame, black",
+	/** Presentation editor — Picture style: a wide black frame */
+	previewPptxPictureStyleThickBlack: "Thick frame, black",
+	/** Presentation editor — Picture style: a shadow below and to the right */
+	previewPptxPictureStyleDropShadow: "Drop shadow rectangle",
+	/** Presentation editor — Picture style: a soft shadow all around */
+	previewPptxPictureStyleCenterShadow: "Center shadow rectangle",
+	/** Presentation editor — Picture style: edges fading out */
+	previewPptxPictureStyleSoftEdge: "Soft edge rectangle",
+	/** Presentation editor — Picture style: rounded corners with a reflection below */
+	previewPptxPictureStyleReflectedRounded: "Reflected rounded rectangle",
+	/** Presentation editor — Picture style: two opposite corners rounded, a white frame */
+	previewPptxPictureStyleRoundedWhite: "Rounded diagonal corner, white",
+	/** Presentation editor — Picture style: an oval with a white frame and a shadow */
+	previewPptxPictureStyleOval: "Oval",
+	/** Presentation editor — Picture tab menu: the picture's outline colour, weight and dashes */
+	previewPptxPictureBorder: "Picture border",
+	/** Presentation editor — Picture tab menu: shadow, glow, soft edges, reflection and bevel */
+	previewPptxPictureEffects: "Picture effects",
+	/** Presentation editor — Picture tab menu beside Crop */
+	previewPptxPictureCropOptions: "Crop options",
+	/** Presentation editor — Crop options submenu: cut the picture to a shape's outline */
+	previewPptxPictureCropToShape: "Crop to shape",
+	/** Presentation editor — Crop options submenu: cut the picture to width:height proportions */
+	previewPptxPictureAspectRatio: "Aspect ratio",
+	/** Presentation editor — Aspect ratio item; {{width}} and {{height}} are small whole numbers, e.g. 16:9 */
+	previewPptxPictureAspectRatioItem: "{{width}}:{{height}}",
+	/** Presentation editor — Crop options item: fill the picture's box, cutting what overflows */
+	previewPptxPictureFill: "Fill",
+	/** Presentation editor — Crop options item: show the whole picture, the box fitted to it */
+	previewPptxPictureFit: "Fit",
+	/** Presentation editor — Crop options item opening the crop dialog */
+	previewPptxPictureCropEdges: "Crop by edges",
 	/** Presentation editor — dialog field error: a value outside its range */
 	previewPptxValueRange: "Enter a number from {{min}} to {{max}}.",
 	/** Presentation editor — dialog submit button applying the change */
@@ -667,5 +772,75 @@ export const previewPptxObjects = {
 	/** Presentation editor — Table tab button: the fill of the selected cells */
 	previewPptxTableShading: "Shading",
 	/** Presentation editor — Table shading: no fill */
-	previewPptxTableNoShading: "No shading"
+	previewPptxTableNoShading: "No shading",
+	/** Presentation editor — Table tab group: the cells' border lines and the pen they are drawn with */
+	previewPptxTableDrawBorders: "Draw borders",
+	/** Presentation editor — Table tab menu: which sides of the selected cells get the pen's line */
+	previewPptxTableBorders: "Borders",
+	/** Presentation editor — Borders menu item */
+	previewPptxTableBordersAll: "All borders",
+	/** Presentation editor — Borders menu item */
+	previewPptxTableBordersOutside: "Outside borders",
+	/** Presentation editor — Borders menu item */
+	previewPptxTableBordersInside: "Inside borders",
+	/** Presentation editor — Borders menu item: removes every border of the selected cells */
+	previewPptxTableBordersNone: "No border",
+	/** Presentation editor — Borders menu item */
+	previewPptxTableBordersTop: "Top border",
+	/** Presentation editor — Borders menu item */
+	previewPptxTableBordersBottom: "Bottom border",
+	/** Presentation editor — Borders menu item */
+	previewPptxTableBordersLeft: "Left border",
+	/** Presentation editor — Borders menu item */
+	previewPptxTableBordersRight: "Right border",
+	/** Presentation editor — Borders menu item: the lines between the selected rows */
+	previewPptxTableBordersInsideH: "Inside horizontal border",
+	/** Presentation editor — Borders menu item: the lines between the selected columns */
+	previewPptxTableBordersInsideV: "Inside vertical border",
+	/** Presentation editor — Borders menu item: a line from the top left to the bottom right corner of each cell */
+	previewPptxTableBordersDiagonalDown: "Diagonal down border",
+	/** Presentation editor — Borders menu item: a line from the bottom left to the top right corner of each cell */
+	previewPptxTableBordersDiagonalUp: "Diagonal up border",
+	/** Presentation editor — Table tab menu: the width of the line the Borders menu draws */
+	previewPptxTablePenWeight: "Pen weight",
+	/** Presentation editor — Table tab button: the colour of the line the Borders menu draws */
+	previewPptxTablePenColor: "Pen color",
+	/** Presentation editor — Table tab group: where the cells' text sits */
+	previewPptxTableAlignment: "Alignment",
+	/** Presentation editor — Table tab button: the cells' text at their top */
+	previewPptxTableAlignTop: "Align top",
+	/** Presentation editor — Table tab button: the cells' text centred between their top and bottom */
+	previewPptxTableAlignMiddle: "Center vertically",
+	/** Presentation editor — Table tab button: the cells' text at their bottom */
+	previewPptxTableAlignBottom: "Align bottom",
+	/** Presentation editor — Table tab menu: which way the cells' text runs */
+	previewPptxTableTextDirection: "Text direction",
+	/** Presentation editor — Text direction option */
+	previewPptxTableTextHorizontal: "Horizontal",
+	/** Presentation editor — Text direction option: the text turned to run top to bottom */
+	previewPptxTableTextRotate90: "Rotate all text 90°",
+	/** Presentation editor — Text direction option: the text turned to run bottom to top */
+	previewPptxTableTextRotate270: "Rotate all text 270°",
+	/** Presentation editor — Table tab menu: the space between the cells' edges and their text */
+	previewPptxTableCellMargins: "Cell margins",
+	/** Presentation editor — Cell margins preset */
+	previewPptxTableMarginsNormal: "Normal",
+	/** Presentation editor — Cell margins preset */
+	previewPptxTableMarginsNone: "None",
+	/** Presentation editor — Cell margins preset */
+	previewPptxTableMarginsNarrow: "Narrow",
+	/** Presentation editor — Cell margins preset */
+	previewPptxTableMarginsWide: "Wide",
+	/** Presentation editor — Cell margins menu item opening the dialog */
+	previewPptxTableMarginsCustom: "Custom margins…",
+	/** Presentation editor — Cell margins dialog description */
+	previewPptxTableMarginsDescription: "The space between the edges of the selected cells and their text.",
+	/** Presentation editor — Cell margins dialog field; {{unit}} is in or cm */
+	previewPptxTableMarginLeft: "Left ({{unit}})",
+	/** Presentation editor — Cell margins dialog field; {{unit}} is in or cm */
+	previewPptxTableMarginRight: "Right ({{unit}})",
+	/** Presentation editor — Cell margins dialog field; {{unit}} is in or cm */
+	previewPptxTableMarginTop: "Top ({{unit}})",
+	/** Presentation editor — Cell margins dialog field; {{unit}} is in or cm */
+	previewPptxTableMarginBottom: "Bottom ({{unit}})"
 } as const

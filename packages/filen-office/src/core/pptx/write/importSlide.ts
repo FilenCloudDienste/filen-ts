@@ -6,8 +6,9 @@ import { NodeKind, parseXml, XmlEditor } from "../../xml/index"
 import { G, partReader } from "../read/xml"
 import { relationshipsPartBytes, type PendingRelationship } from "./parts"
 
-// A slide of another deck pasted with this deck's theme (PowerPoint's "Use Destination Theme"): the parts its copy
-// holds (splice.ts exportSlides) made this deck's. The slide is related to `layout` and its placeholders take the
+// A slide of another deck pasted with this deck's theme (PowerPoint's "Use Destination Theme"), or onto its own layout
+// held here with its master ("Keep Source Formatting"): the parts its copy holds (splice.ts exportSlides) made this
+// deck's. The slide is related to `layout` and its placeholders take the
 // layout's placeholder indices by type (a placeholder whose written idx the layout lacks would inherit nothing:
 // MS-OI29500 §2.1.1127(b)); its jumps to slides of its deck become "next slide" jumps, as a removal writes them; its
 // notes are related to this deck's notes master, or left out where the deck has none in its package.

@@ -20,6 +20,7 @@ import type { CellFormat, ParagraphFormat, PropertyResolver, RowPosition, TableF
 import { ref, refItem, refPart } from "./edits"
 import { Area, BlockFlow, byParity, FlowStatus, nextToken, type Engine, type FlowSnapshot } from "./flow"
 import { PageGraphic, Layer, OutputMark, SourceFlag } from "./output"
+import { cellContentWidths } from "./contentWidths"
 import { borderWidth, shadingDark } from "./styles"
 import { textDirectionLeftToRight, textDirectionTurn, textDirectionUpright, type TurnAngle } from "./turns"
 import { EPSILON, twips } from "./units"
@@ -517,6 +518,39 @@ export class LaidRows {
 	}
 }
 
+// Whether cell `cell` holds nothing but one paragraph mark: no text, tab, break or object.
+function markOnly(part: StoryPart, cell: number): boolean {
+	const end = part.end(cell)
+	let paragraphs = 0
+
+	for (let item = cell + 1; item < end; item++) {
+		const kind = part.kinds[item]
+
+		if (kind === Item.Paragraph) {
+			if (++paragraphs > 1) return false
+		} else if (kind === Item.Text) {
+			if (part.text(item) !== "") return false
+		} else if (kind === undefined || !MARK_ONLY.has(kind)) {
+			return false
+		}
+	}
+
+	return paragraphs === 1
+}
+
+// What a paragraph holding nothing visible may hold besides its runs.
+const MARK_ONLY: ReadonlySet<number> = new Set([
+	Item.Run,
+	Item.BookmarkStart,
+	Item.BookmarkEnd,
+	Item.CommentRangeStart,
+	Item.CommentRangeEnd,
+	Item.PermissionStart,
+	Item.PermissionEnd,
+	Item.LastRenderedPageBreak,
+	Item.Opaque
+])
+
 // The rows table `item` of `part` is laid out with (see LaidRows).
 export function laidRows(engine: Engine, part: StoryPart, item: number): LaidRows {
 	return new LaidRows(part, item, engine.view, engine.edits?.rows?.get(ref(part.index, item)), index => engine.part(index))
@@ -592,6 +626,12 @@ export function tableGrid(
 	while (grid.length < Math.min(columns, MAX_TABLE_COLUMNS)) grid.push(0)
 
 	if (usable) preferGrid(grid, preferred, spanned, wanted)
+	else if (props.layout === "autofit") {
+		// Columns neither the grid nor their cells give a width are sized by their content, in what the others leave.
+		const open = grid.map(width => width <= 0)
+
+		if (open.includes(true)) fitContent(engine, laid, props, grid, open, wanted > 0 ? wanted : areaWidth, cellProps)
+	}
 
 	const known = grid.reduce((sum, w) => sum + w, 0)
 	const zero = grid.filter(w => w <= 0).length
@@ -611,6 +651,118 @@ export function tableGrid(
 	}
 
 	return grid
+}
+
+// Sizes the grid columns `open` by the content of their cells (single column ones; a cell spanning columns gives
+// the open ones among them what it needs beyond the others) in `room` px less what the other columns take, as
+// Word's and CSS's automatic table layout do: every column its unwrapped width when they fit, else its narrowest
+// plus a share of what is left in proportion to how much more it wants, never narrower than its narrowest unless
+// even those do not fit. A cell that does not wrap (w:noWrap) needs its unwrapped width.
+function fitContent(
+	engine: Engine,
+	laid: LaidRows,
+	props: TableFormat["props"],
+	grid: number[],
+	open: readonly boolean[],
+	room: number,
+	cellProps: (part: StoryPart, cell: number) => TableCellProps
+): void {
+	const min: number[] = grid.map(() => 0)
+	const max: number[] = grid.map(() => 0)
+	const rows = laid.items
+	const spans: { column: number; span: number; min: number; max: number }[] = []
+
+	for (let k = 0; k < rows.length && k < 32; k++) {
+		const row = rows[k] ?? -1
+		const from = laid.partAt(k)
+		const rowProps = engine.store.rowLook(from.document, from.rows.trPr[from.aux[row] ?? -1] ?? -1)
+		let column = rowProps.gridBefore ?? 0
+
+		for (const cell of cellItems(from, row, engine.view)) {
+			const own = cellProps(from, cell)
+			const span = Math.max(1, own.gridSpan ?? 1)
+
+			if (column >= grid.length) break
+
+			const margins =
+				twips(marginTwips(own.margins?.start ?? props.cellMargins.start)) +
+				twips(marginTwips(own.margins?.end ?? props.cellMargins.end))
+			const content = own.vMerge === "continue" ? { min: 0, max: 0 } : cellContentWidths(engine, from, cell)
+			const narrowest = (own.noWrap === true ? content.max : content.min) + margins
+			const widest = content.max + margins
+
+			if (span === 1) {
+				min[column] = Math.max(min[column] ?? 0, narrowest)
+				max[column] = Math.max(max[column] ?? 0, widest)
+			} else {
+				spans.push({ column, span: Math.min(span, grid.length - column), min: narrowest, max: widest })
+			}
+
+			column += span
+		}
+	}
+
+	for (const entry of spans) {
+		let taken = 0
+		let takenMax = 0
+		let count = 0
+
+		for (let c = entry.column; c < entry.column + entry.span; c++) {
+			if (open[c] === true) {
+				taken += min[c] ?? 0
+				takenMax += max[c] ?? 0
+				count++
+			} else {
+				taken += grid[c] ?? 0
+				takenMax += grid[c] ?? 0
+			}
+		}
+
+		if (count === 0) continue
+
+		for (let c = entry.column; c < entry.column + entry.span; c++) {
+			if (open[c] !== true) continue
+
+			min[c] = (min[c] ?? 0) + Math.max(0, entry.min - taken) / count
+			max[c] = (max[c] ?? 0) + Math.max(0, entry.max - takenMax) / count
+		}
+	}
+
+	let fixed = 0
+	let sumMin = 0
+	let sumMax = 0
+
+	for (let c = 0; c < grid.length; c++) {
+		if (open[c] !== true) {
+			fixed += grid[c] ?? 0
+
+			continue
+		}
+
+		// An empty column keeps room for a caret.
+		min[c] = Math.max(min[c] ?? 0, 8)
+		max[c] = Math.max(max[c] ?? 0, min[c] ?? 0)
+		sumMin += min[c] ?? 0
+		sumMax += max[c] ?? 0
+	}
+
+	const free = Math.max(0, room - fixed)
+
+	for (let c = 0; c < grid.length; c++) {
+		if (open[c] !== true) continue
+
+		const low = min[c] ?? 0
+		const high = max[c] ?? 0
+
+		grid[c] =
+			sumMax <= free
+				? high
+				: sumMin >= free
+					? sumMin > 0
+						? (low * free) / sumMin
+						: low
+					: low + ((high - low) * (free - sumMin)) / (sumMax - sumMin)
+	}
 }
 
 // Replaces the grid's columns with the cells' preferred widths (see tableGrid) when any differs from it by
@@ -648,8 +800,13 @@ function preferGrid(grid: number[], preferred: number[], spanned: readonly numbe
 		if (width !== undefined && Math.abs(width - (grid[c] ?? 0)) > POINT) differs = true
 	}
 
-	// Cells wider or narrower together than the table's own preferred width are no truer than the grid.
-	if (!differs || (wanted > 0 && Math.abs(total - wanted) > POINT)) return
+	// Cells wider or narrower together than the table's own preferred width are no truer than the grid, but truer than
+	// a grid column of no width (scaled with the others to the table's width after).
+	if (!differs || (wanted > 0 && Math.abs(total - wanted) > POINT)) {
+		for (let c = 0; c < grid.length; c++) if ((grid[c] ?? 0) <= 0 && (preferred[c] ?? 0) > 0) grid[c] = preferred[c] ?? 0
+
+		return
+	}
 
 	for (let c = 0; c < grid.length; c++) grid[c] = preferred[c] ?? grid[c] ?? 0
 }
@@ -685,10 +842,14 @@ export class TableLayout {
 	private repeatedOn = -1
 	private row = 0
 	private continuing = false
+	// The parts of the row under way laid out so far (split at pages).
+	private rowPart = 0
 	private token = -1
 	private started = false
 	private breakChecked = false
 	private readonly infos = new Map<number, RowInfo>()
+	// The table lies in a section's sideways frame (Area.turn), whose direction its cells take.
+	private frameTurn = 0
 	private readonly pool: BlockFlow[] = []
 	private readonly headerPool: BlockFlow[] = []
 	private readonly cellArea = new Area()
@@ -963,7 +1124,9 @@ export class TableLayout {
 				x: bidi ? this.tableX + this.tableWidth - start - width : this.tableX + start,
 				width: Math.max(1, width),
 				continued: format.props.vMerge === "continue",
-				turn: textDirectionTurn(format.props.textDirection),
+				// A cell's direction is as the page shows it: in a section's sideways frame, one running the section's way
+				// runs with the frame, and one running the opposite way is laid out the section's way too.
+				turn: this.frameTurn === 0 ? textDirectionTurn(format.props.textDirection) : 0,
 				mirrored: textDirectionLeftToRight(format.props.textDirection),
 				upright: textDirectionUpright(format.props.textDirection),
 				rows: format.props.vMerge === "restart" ? -1 : 1
@@ -1062,6 +1225,11 @@ export class TableLayout {
 	run(area: Area, top: number): FlowStatus {
 		const page = area.page
 
+		if (area.turn !== this.frameTurn) {
+			this.frameTurn = area.turn
+			this.infos.clear()
+		}
+
 		if (this.token !== area.token) {
 			const fresh = !this.started
 
@@ -1138,6 +1306,7 @@ export class TableLayout {
 				}
 
 				this.continuing = false
+				this.rowPart = 0
 				this.infos.delete(this.row - 64)
 				this.row++
 				this.rowsPlaced++
@@ -1405,7 +1574,12 @@ export class TableLayout {
 			} else {
 				if (status === FlowStatus.OVERFLOW) overflow = true
 
-				height = Math.max(height, bottom - top)
+				// An empty cell whose mark is hidden (w:hideMark) gives the row no height of its own: rows used as
+				// thin spacers are as tall as their other cells or their w:trHeight.
+				height = Math.max(
+					height,
+					slot.format.props.hideMark && markOnly(slot.part, slot.item) ? margins.top + margins.bottom : bottom - top
+				)
 			}
 		}
 
@@ -1510,9 +1684,10 @@ export class TableLayout {
 				height = Math.max(0, area.bottom - top)
 				this.keepMerges(area, pool, started)
 				this.layTurned(area, info, index, pool, turned, cellMarks, cellEnds, top, height)
-				this.drawRow(area, info, index, top, height, true)
+				this.drawRow(area, info, index, top, height, true, header)
 				this.y = top + height
 				this.continuing = true
+				this.rowPart++
 				this.rowsPlaced++
 
 				return FlowStatus.OVERFLOW
@@ -1536,7 +1711,7 @@ export class TableLayout {
 
 		this.endMerges(area, info, index, top, height)
 		this.endTurnedMerges(area, info, index, top, height)
-		this.drawRow(area, info, index, top, height, false)
+		this.drawRow(area, info, index, top, height, false, header)
 		this.y = top + height
 
 		return FlowStatus.DONE
@@ -2029,7 +2204,29 @@ export class TableLayout {
 		})
 	}
 
-	private drawRow(area: Area, info: RowInfo, index: number, top: number, height: number, split: boolean): void {
+	private drawRow(area: Area, info: RowInfo, index: number, top: number, height: number, split: boolean, header: boolean): void {
+		this.engine.laidTables?.record(
+			ref(this.laid.partAt(index).index, this.rows[index] ?? -1),
+			this.grid,
+			height,
+			header ? 0 : this.rowPart,
+			!split
+		)
+
+		const laid = this.engine.laidTables
+
+		if (laid !== undefined)
+			for (const slot of info.slots)
+				area.page.addGraphic(
+					PageGraphic.CELL,
+					laid.cellKey(ref(slot.part.index, slot.item)),
+					Layer.BEHIND,
+					slot.x,
+					top,
+					slot.width,
+					height
+				)
+
 		info.slots.forEach((slot, k) => {
 			if (!slot.continued && this.mergedSlots[k] !== true) this.diagonals(area, slot, info, top, height)
 		})

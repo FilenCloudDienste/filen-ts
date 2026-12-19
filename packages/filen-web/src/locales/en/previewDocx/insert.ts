@@ -5,10 +5,12 @@ export const previewDocxInsert = {
 	previewDocxInsertLink: "Link…",
 	/** Docx editor — command removing the link at the selection, keeping its text */
 	previewDocxRemoveLink: "Remove link",
-	/** Docx editor — Insert menu submenu holding the page, line and section breaks */
+	/** Docx editor — Insert menu submenu holding the page, column, line and section breaks */
 	previewDocxInsertBreaks: "Breaks",
 	/** Docx editor — Insert ▸ Breaks item: the text after the caret starts on a new page */
 	previewDocxInsertPageBreak: "Page break",
+	/** Docx editor — Insert ▸ Breaks item: the text after the caret starts in the next column */
+	previewDocxInsertColumnBreak: "Column break",
 	/** Docx editor — Insert ▸ Breaks item: a line break inside the paragraph (Shift+Enter) */
 	previewDocxInsertLineBreak: "Line break",
 	/** Docx editor — Insert menu item and command: Word's horizontal line (an empty paragraph with a bottom border) */

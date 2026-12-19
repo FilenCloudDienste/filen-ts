@@ -3,6 +3,7 @@ import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetId, type SheetRange } from ".
 import { cellName } from "../refs/cellRef"
 import type { XlsxBorderEdge, XlsxColor, XlsxDxf, XlsxFont } from "../../xlsx/model/types"
 import { FormulaEvaluator, formulaSheets, ruleTruth, type FormulaHost } from "./formula/evaluate"
+import { FUNCTIONS } from "./formula/functions"
 import { parseFormula, type AreaRef, type FormulaNode, type ParsedFormula } from "./formula/syntax"
 import { FormulaError, Unsupported, compareNumbers, compareValues, type Scalar } from "./formula/values"
 import { CfBarFlag, iconCount, iconSetIndex } from "./layers"
@@ -207,6 +208,88 @@ function moved(ref: AreaRef, anchorRow: number, anchorCol: number, range: SheetR
 	return { startRow: Math.min(r1, r2), startCol: Math.min(c1, c2), endRow: Math.max(r1, r2), endCol: Math.max(c1, c2) }
 }
 
+// The rows a per-cell formula reads relative to the cell evaluated (from row + low to row + high) on a sheet (null:
+// the rule's own).
+interface RowReach {
+	readonly sheet: string | null
+	readonly low: number
+	readonly high: number
+}
+
+// Calls whose result is not told by the rows they read: they read where their arguments point, or are random.
+const UNREACHED_CALLS: ReadonlySet<string> = new Set(["INDIRECT", "OFFSET", "ANCHORARRAY", "RAND", "RANDBETWEEN", "RANDARRAY"])
+
+// Collects into `out` what `node` reads relative to the cell's row; false when its result may depend on the cell's
+// row otherwise (ROW(), a name, a reference ROW() reads the position of, a range growing with the row, a call this
+// evaluator lacks).
+function rowReach(node: FormulaNode, anchorRow: number, positional: boolean, out: RowReach[]): boolean {
+	switch (node.kind) {
+		case "area": {
+			const ref = node.ref
+
+			if (ref.startRowAbs && ref.endRowAbs) return true
+			if (positional || ref.startRowAbs !== ref.endRowAbs) return false
+
+			out.push({ sheet: ref.sheet, low: ref.startRow - anchorRow, high: ref.endRow - anchorRow })
+
+			return true
+		}
+		case "name":
+			return false
+		case "call": {
+			// A call the workbook's engine calculates may read the cell's position (CELL("row",A1)).
+			if (UNREACHED_CALLS.has(node.name) || !FUNCTIONS.has(node.name)) return false
+
+			const row = node.name === "ROW"
+
+			if (row && node.args.length === 0) return false
+
+			return node.args.every(arg => rowReach(arg, anchorRow, positional || row, out))
+		}
+		case "unary":
+		case "percent":
+			return rowReach(node.operand, anchorRow, positional, out)
+		case "binary": {
+			if (node.op !== ":") return rowReach(node.left, anchorRow, positional, out) && rowReach(node.right, anchorRow, positional, out)
+
+			// A range between two references spans what lies between them: both moving with the row (one fixed end
+			// grows it), on one sheet.
+			const ends: RowReach[] = []
+
+			if (!rowReach(node.left, anchorRow, positional, ends) || !rowReach(node.right, anchorRow, positional, ends)) return false
+			if (ends.length === 0) return true
+			if (fixedRows(node.left) || fixedRows(node.right) || ends.some(end => end.sheet !== (ends[0] as RowReach).sheet)) return false
+
+			out.push({
+				sheet: (ends[0] as RowReach).sheet,
+				low: Math.min(...ends.map(end => end.low)),
+				high: Math.max(...ends.map(end => end.high))
+			})
+
+			return true
+		}
+		default:
+			return true
+	}
+}
+
+// Whether `node` holds a reference that does not move with the row.
+function fixedRows(node: FormulaNode): boolean {
+	switch (node.kind) {
+		case "area":
+			return node.ref.startRowAbs || node.ref.endRowAbs
+		case "call":
+			return node.args.some(fixedRows)
+		case "unary":
+		case "percent":
+			return fixedRows(node.operand)
+		case "binary":
+			return fixedRows(node.left) || fixedRows(node.right)
+		default:
+			return false
+	}
+}
+
 class PreparedRule {
 	readonly rule: CfRule
 	readonly block: CfBlock
@@ -306,6 +389,35 @@ class PreparedRule {
 	// The index of a formula cfvo among the rule's parsed formulas, -1 for one of another type.
 	cfvoFormula(cfvo: Cfvo): number {
 		return this.cfvoFormulas.get(cfvo) ?? -1
+	}
+
+	private reachesRead = false
+	private reaches: readonly RowReach[] | null = null
+
+	// What the formulas evaluated per cell read relative to the cell's row, once asked; null when a cell's result may
+	// depend on its row otherwise (or the workbook's engine calculates a formula). A scale, bar or icon set evaluates
+	// none per cell.
+	rowReaches(): readonly RowReach[] | null {
+		if (this.reachesRead) return this.reaches
+
+		this.reachesRead = true
+
+		const type = this.rule.type
+
+		if (type !== "cellIs" && !FORMULA_TYPES.has(type)) {
+			this.reaches = []
+
+			return this.reaches
+		}
+
+		const out: RowReach[] = []
+
+		for (const formula of this.formulas)
+			if (formula instanceof Unsupported || !rowReach(formula.root, this.anchorRow, false, out)) return null
+
+		this.reaches = out
+
+		return out
 	}
 }
 
@@ -993,7 +1105,8 @@ export class SheetConditionalFormats {
 		row: number,
 		col: number,
 		colorOf: ColorOf,
-		rightToLeft: boolean
+		rightToLeft: boolean,
+		status?: CfLookStatus
 	): CfLook | null {
 		let look: CfLook | null = null
 		let undecided: Undecided | null = null
@@ -1003,7 +1116,11 @@ export class SheetConditionalFormats {
 
 			if (covers[i]?.[cell] !== 1) continue
 			// Nothing is known of its statistics yet: the tile is patched once they are read.
-			if (STATISTIC_TYPES.has(rule.rule.type) && !this.available(rule)) continue
+			if (STATISTIC_TYPES.has(rule.rule.type) && !this.available(rule)) {
+				if (status !== undefined) status.undecided = true
+
+				continue
+			}
 
 			const next: CfLook = look ?? {
 				font: null,
@@ -1026,6 +1143,7 @@ export class SheetConditionalFormats {
 
 				// A formula not calculated here: the rule is not applied (never guessed), and what it would decide
 				// is not decided below it either: whether it stops, and what it would set.
+				if (status !== undefined) status.undecided = true
 				if (rule.rule.stopIfTrue) break
 
 				undecided ??= {
@@ -1050,6 +1168,258 @@ export class SheetConditionalFormats {
 
 		return look
 	}
+
+	// The looks of the cells of `within` the rules hold on, by `visit` (each cell's value from `value`), as a tile
+	// shows them once every statistic is read: what a filter or a sort by colour or icon reads. Rows from `blankFrom`
+	// hold no values (`value` gives null there): down a column, the blank cells the same rules cover and read alike on
+	// show one look, read once and visited with the count of rows it holds on. False when a cell's look cannot be told
+	// here (a formula not calculated here).
+	looksOver(
+		within: SheetRange,
+		value: (row: number, col: number) => Scalar,
+		blankFrom: number,
+		colorOf: ColorOf,
+		rightToLeft: boolean,
+		visit: LookVisit
+	): boolean {
+		// Only the cells within the rules' bounds: a range may reach far past them (a filter's, a whole column).
+		const rules = this.rulesOn(within)
+		const range = coverOf(rules, within)
+
+		if (range === null) return true
+
+		const pass: LooksPass = {
+			rules,
+			covers: rules.map(() => COVERED),
+			value,
+			colorOf,
+			rightToLeft,
+			status: { undecided: false },
+			visit
+		}
+		// Every statistic read now, none left for later.
+		const later = this.later
+		const warming = this.warming
+
+		this.later = null
+		this.warming = false
+
+		try {
+			this.pass(() => {
+				const blank = Math.max(range.startRow, blankFrom)
+
+				if (blank > range.startRow) this.heldLooks(pass, { ...range, endRow: Math.min(range.endRow, blank - 1) })
+				if (blank <= range.endRow && !pass.status.undecided) this.blankLooks(pass, { ...range, startRow: blank })
+			})
+		} finally {
+			this.later = later
+			this.warming = warming
+		}
+
+		return !pass.status.undecided
+	}
+
+	// looksOver on rows holding values, cell by cell.
+	private heldLooks(pass: LooksPass, range: SheetRange): void {
+		const { rules, covers, value, colorOf, rightToLeft, status, visit } = pass
+		// Each cell's rules (positions in `rules`, ascending) from the rules' own parts clipped to the range, as an id
+		// of a list held once: one number per cell, however many rules and blocks there are.
+		const width = range.endCol - range.startCol + 1
+		const onCell = new Int32Array((range.endRow - range.startRow + 1) * width)
+		const lists: number[][] = [[]]
+		// A list's id with one more rule after it, by list id * rules + position.
+		const grown = new Map<number, number>()
+
+		rules.forEach((rule, position) => {
+			rule.index.each(range, part => {
+				const startRow = Math.max(part.startRow, range.startRow)
+				const endRow = Math.min(part.endRow, range.endRow)
+				const startCol = Math.max(part.startCol, range.startCol)
+				const endCol = Math.min(part.endCol, range.endCol)
+
+				for (let row = startRow; row <= endRow; row++)
+					for (
+						let cell = (row - range.startRow) * width + startCol - range.startCol, last = cell + endCol - startCol;
+						cell <= last;
+						cell++
+					) {
+						const id = onCell[cell] as number
+						const list = lists[id] as number[]
+
+						// Parts of one rule may overlap: it is listed once.
+						if (list[list.length - 1] === position) continue
+
+						const key = id * rules.length + position
+						let next = grown.get(key)
+
+						if (next === undefined) {
+							next = lists.length
+							lists.push([...list, position])
+							grown.set(key, next)
+						}
+
+						onCell[cell] = next
+					}
+			})
+		})
+
+		// A list's rules, made when a cell first reads it (a list only grown through is never read).
+		const byList: (PreparedRule[] | undefined)[] = []
+
+		for (let index = 0; index < onCell.length && !status.undecided; index++) {
+			const id = onCell[index] as number
+
+			if (id === 0) continue
+
+			const row = range.startRow + Math.floor(index / width)
+			const col = range.startCol + (index % width)
+			const on = (byList[id] ??= (lists[id] as number[]).map(position => rules[position] as PreparedRule))
+			const look = this.look(on, covers, 0, value(row, col), row, col, colorOf, rightToLeft, status)
+
+			if (look !== null && !status.undecided) visit(row, col, look, 1)
+		}
+	}
+
+	// looksOver on blank rows: cut into blocks the same rules cover; in each, the rows every rule reads alike on are read
+	// once per column, the others cell by cell. Visited row by row down each column.
+	private blankLooks(pass: LooksPass, range: SheetRange): void {
+		const { rules, covers, value, colorOf, rightToLeft, status, visit } = pass
+		const rowCuts = new Set([range.startRow, range.endRow + 1])
+		const colCuts = new Set([range.startCol, range.endCol + 1])
+
+		for (const rule of rules)
+			rule.index.each(range, part => {
+				if (part.startRow > range.startRow) rowCuts.add(part.startRow)
+				if (part.endRow < range.endRow) rowCuts.add(part.endRow + 1)
+				if (part.startCol > range.startCol) colCuts.add(part.startCol)
+				if (part.endCol < range.endCol) colCuts.add(part.endCol + 1)
+			})
+
+		const rowsAt = [...rowCuts].sort((a, b) => a - b)
+		const colsAt = [...colCuts].sort((a, b) => a - b)
+		const lookAt = (on: readonly PreparedRule[], row: number, col: number, rows: number): void => {
+			const look = this.look(on, covers, 0, value(row, col), row, col, colorOf, rightToLeft, status)
+
+			if (look !== null && !status.undecided) visit(row, col, look, rows)
+		}
+
+		for (let i = 0; i + 1 < rowsAt.length && !status.undecided; i++) {
+			const top = rowsAt[i] as number
+			const bottom = (rowsAt[i + 1] as number) - 1
+
+			for (let j = 0; j + 1 < colsAt.length && !status.undecided; j++) {
+				const left = colsAt[j] as number
+				const right = (colsAt[j + 1] as number) - 1
+				const corner: SheetRange = { startRow: top, endRow: top, startCol: left, endCol: left }
+				const on = rules.filter(rule => rule.index.any(corner))
+
+				if (on.length === 0) continue
+
+				let alike: [number, number] | null = [top, bottom]
+
+				for (const rule of on) {
+					alike = this.alikeRows(rule, alike[0], alike[1])
+
+					if (alike === null) break
+				}
+
+				for (let col = left; col <= right && !status.undecided; col++)
+					for (let row = top; row <= bottom && !status.undecided; row++) {
+						if (alike !== null && row === alike[0]) {
+							lookAt(on, row, col, alike[1] - alike[0] + 1)
+
+							row = alike[1]
+
+							continue
+						}
+
+						lookAt(on, row, col, 1)
+					}
+			}
+		}
+	}
+
+	// The rows of top..bottom (blank cells) on which the rule's result is the same on every cell of a column: what its
+	// formulas read there lies past the last row holding a value (and does not wrap past the sheet's end). null for none.
+	private alikeRows(rule: PreparedRule, top: number, bottom: number): [number, number] | null {
+		const reaches = rule.rowReaches()
+
+		if (reaches === null) return null
+
+		let first = top
+		let last = bottom
+
+		for (const reach of reaches) {
+			const sheet = reach.sheet === null ? this.sheet : this.host.sheetByName(reach.sheet)
+
+			// A sheet the workbook does not have reads as an error, on every row.
+			if (sheet === null) continue
+
+			let rows: number
+
+			try {
+				rows = this.host.extent(sheet).rows
+			} catch (error) {
+				if (error instanceof Unsupported) return null
+
+				throw error
+			}
+
+			first = Math.max(first, rows - reach.low)
+			last = Math.min(last, SHEET_MAX_ROWS - 1 - reach.high)
+		}
+
+		return first <= last ? [first, last] : null
+	}
+}
+
+type LookVisit = (row: number, col: number, look: CfLook, rows: number) => void
+
+// What a looksOver call reads with.
+interface LooksPass {
+	readonly rules: readonly PreparedRule[]
+	readonly covers: readonly Uint8Array[]
+	readonly value: (row: number, col: number) => Scalar
+	readonly colorOf: ColorOf
+	readonly rightToLeft: boolean
+	readonly status: CfLookStatus
+	readonly visit: LookVisit
+}
+
+// The part of `range` within the bounds of `rules`, or null for none.
+function coverOf(rules: readonly PreparedRule[], range: SheetRange): SheetRange | null {
+	let cover: SheetRange | null = null
+
+	for (const rule of rules) {
+		const bounds = rule.bounds
+
+		cover =
+			cover === null
+				? bounds
+				: {
+						startRow: Math.min(cover.startRow, bounds.startRow),
+						startCol: Math.min(cover.startCol, bounds.startCol),
+						endRow: Math.max(cover.endRow, bounds.endRow),
+						endCol: Math.max(cover.endCol, bounds.endCol)
+					}
+	}
+
+	return cover === null
+		? null
+		: {
+				startRow: Math.max(cover.startRow, range.startRow),
+				startCol: Math.max(cover.startCol, range.startCol),
+				endRow: Math.min(cover.endRow, range.endRow),
+				endCol: Math.min(cover.endCol, range.endCol)
+			}
+}
+
+// One cell, covered: what `look` reads for each rule already known to cover the cell.
+const COVERED = new Uint8Array([1])
+
+// Whether a look left something undecided (a rule whose formula is not calculated here).
+export interface CfLookStatus {
+	undecided: boolean
 }
 
 function barLook(

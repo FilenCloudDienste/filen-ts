@@ -1,3 +1,4 @@
+import type { Node } from "prosemirror-model"
 import { FieldCharType, Item, type StoryPart } from "../model/index"
 import { Ns } from "../model/namespaces"
 import { rewritableSourceAt } from "./evaluate"
@@ -17,6 +18,16 @@ export interface FieldUpdate {
 	readonly date: string
 	readonly id: string
 	readonly code?: { readonly before: string; readonly after: string }
+}
+
+// A field atom's attributes for `result` set without tracking: an update read from tracked changes in its code
+// alone keeps the result as its result before.
+export function untrackedFieldResult(node: Node, result: string): Record<string, unknown> {
+	const update = (node.attrs["update"] as FieldUpdate | null | undefined) ?? null
+
+	return update?.code !== undefined && update.result === node.attrs["result"]
+		? { result, update: Object.freeze({ ...update, result }) }
+		: { result }
 }
 
 export interface StoredResult {

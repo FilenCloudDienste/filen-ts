@@ -3,9 +3,16 @@ import type { AnyFile } from "@filen/sdk-rs"
 import { deleteOrder, rangesToPages } from "@filen/office/core/pdfedit/pageOrder"
 import type { PageRange } from "@filen/office/core/pdfedit/pageRanges"
 import { preparedPassword } from "@filen/office/core/pdfedit/security"
-import type { PdfCommandResult, PdfMemoryProfile } from "@filen/office/core/pdfedit"
+import type { PdfCommandResult, PdfMemoryProfile, PdfPageImageFormat, PdfPageMarks, PdfReduceLevel } from "@filen/office/core/pdfedit"
 import type { CropMargins, CropRect } from "@filen/office/core/pdfedit/crop"
-import { createSyncRangeBuffer, PdfEngineError, serveSyncRange, type PdfByteChannel, type PdfEngineArgs } from "@filen/office/dom/pdfedit"
+import {
+	createSyncRangeBuffer,
+	PdfEngineError,
+	serveSyncRange,
+	type PdfByteChannel,
+	type PdfEngineArgs,
+	type PdfExtractBegun
+} from "@filen/office/dom/pdfedit"
 import type { PdfEditSessionModel } from "@filen/office/react/pdfedit"
 import { BLOCK_BYTES } from "@filen/shared/videos"
 import type { DriveItem } from "@/features/drive/lib/item"
@@ -13,7 +20,7 @@ import type { PreviewAccessMode } from "@/features/preview/lib/accessMode"
 import type { PdfEngine } from "@/features/pdf/session/engineWorker"
 import { checkHeldOutput, serveHeldOutput, uploadHeldOutput } from "@/features/pdf/save/pdfSave"
 import { actionPages, pageChangeAnnouncement, remapSelection, type PageChange } from "@/features/pdf/pages/organise.logic"
-import type { CopySuffix } from "@/features/pdf/pages/names"
+import { extractSuffix, type CopySuffix } from "@/features/pdf/pages/names"
 import { openSyncRange, syncRangeSlots } from "@/lib/media/syncRange"
 import type { ActionOutcome } from "@/lib/actions/outcome"
 import { log } from "@/lib/log"
@@ -83,6 +90,21 @@ export type PdfCopyWrite = (
 	suffix: CopySuffix
 ) => Promise<{ outcome: ActionOutcome<DriveItem>; name: string } | null>
 
+// Uploads a file that is not a PDF beside it (a page drawn as a picture), named "<name> (<suffix>).<extension>".
+export type PdfFileWrite = (
+	blob: Blob,
+	extension: string,
+	suffix: CopySuffix
+) => Promise<{ outcome: ActionOutcome<DriveItem>; name: string } | null>
+
+// How a smaller copy ended.
+export type PdfReduceOutcome = "saved" | "notSmaller" | "failed"
+
+const PAGE_IMAGE_TYPES: Readonly<Record<PdfPageImageFormat, { readonly extension: string; readonly mime: string }>> = {
+	png: { extension: "png", mime: "image/png" },
+	jpeg: { extension: "jpg", mime: "image/jpeg" }
+}
+
 // What the controller works with, bound by the viewer on every render.
 export interface PdfPagesHost {
 	readonly t: TFunction<"preview">
@@ -102,8 +124,11 @@ export interface PdfPagesHost {
 	) => Promise<PdfEngine>
 	// Uploads a new file beside the PDF (writeEditedCopy).
 	readonly write: PdfCopyWrite
+	readonly writeFile: PdfFileWrite
 	readonly fileSize: number
 	readonly onCopied: (names: readonly string[], items: readonly DriveItem[]) => void
+	// A smaller copy was saved: its name, its size and the size of the file it was made from (bytes).
+	readonly onReduced: (name: string, item: DriveItem, size: number, original: number) => void
 	readonly onFailed: (
 		key:
 			| "previewPdfExtractFailed"
@@ -112,6 +137,9 @@ export interface PdfPagesHost {
 			| "previewPdfPagesInsertImageFailed"
 			| "previewPdfPagesLastPage"
 			| "previewPdfOverBudget"
+			| "previewPdfReduceFailed"
+			| "previewPdfReduceNotSmaller"
+			| "previewPdfExportImagesFailed"
 	) => void
 }
 
@@ -457,6 +485,39 @@ export class PdfPagesController {
 		})
 	}
 
+	// Lays out page marks (a watermark, a header and footer, Bates numbers) for `pages` in the engine and adds them as
+	// one step. Resolves whether they were added (a failure is the editor's to report).
+	addMarks(pages: readonly number[], spec: PdfPageMarks): Promise<boolean> {
+		if (this.host === null) return Promise.resolve(false)
+
+		const done = Promise.withResolvers<boolean>()
+
+		this.run(
+			async session => {
+				try {
+					const overlay = await session.engine.call("marksPrepare", { pages, spec })
+					const result = await session.dispatch("pageMarks.add", { pages, overlay, kind: spec.kind }, undefined, [overlay.buffer])
+
+					this.changed(
+						result,
+						this.view.ids.map((_, index) => index),
+						{ kind: "marked", pages: result.pages }
+					)
+					done.resolve(true)
+				} catch (error) {
+					done.resolve(false)
+
+					throw error
+				}
+			},
+			() => {
+				done.resolve(false)
+			}
+		)
+
+		return done.promise
+	}
+
 	// New pages go after the current one.
 	private insertAt(): number {
 		return Math.min(this.view.ids.length, this.view.current + 1)
@@ -652,6 +713,154 @@ export class PdfPagesController {
 		return done.promise
 	}
 
+	// A smaller copy of the whole document beside the PDF (its images downsampled for `level`): written in the engine,
+	// checked by a verifying engine and uploaded, only when it is smaller than the file.
+	reduceCopy(level: PdfReduceLevel, protect: boolean, suffix: CopySuffix): Promise<PdfReduceOutcome> {
+		if (this.host === null) return Promise.resolve("failed")
+
+		const done = Promise.withResolvers<PdfReduceOutcome>()
+		const fail = (
+			key: "previewPdfReduceFailed" | "previewPdfReduceNotSmaller" | "previewPdfOverBudget",
+			outcome: PdfReduceOutcome
+		): void => {
+			this.set({ progress: undefined })
+			this.host?.onFailed(key)
+			done.resolve(outcome)
+		}
+
+		this.set({ progress: { done: 0, count: 1 } })
+		this.run(
+			async session => {
+				const host = this.host
+
+				if (host === null) {
+					fail("previewPdfReduceFailed", "failed")
+
+					return
+				}
+
+				const { engine } = session
+				const pages = Array.from({ length: session.getSnapshot().state.pageCount }, (_, index) => index)
+				let begun: PdfExtractBegun
+
+				try {
+					begun = await engine.call("extractBegin", {
+						pages,
+						protect,
+						inputBytes: host.fileSize,
+						memory: host.memory(),
+						reduce: level
+					})
+				} catch (error) {
+					log.warn("pdf", "making a smaller copy failed", { error })
+
+					fail("previewPdfReduceFailed", "failed")
+
+					return
+				}
+
+				if (begun.status === "refused") {
+					fail(begun.reason === "overBudget" ? "previewPdfOverBudget" : "previewPdfReduceFailed", "failed")
+
+					return
+				}
+
+				if (begun.size >= host.fileSize) {
+					await engine.call("saveEnd", { outcome: "failed", next: "continue" }).catch(() => undefined)
+
+					fail("previewPdfReduceNotSmaller", "notSmaller")
+
+					return
+				}
+
+				const saved = await this.uploadHeld(session, begun, suffix).catch((error: unknown) => {
+					log.warn("pdf", "saving a smaller copy failed", { error })
+
+					return null
+				})
+
+				if (saved === null) {
+					fail("previewPdfReduceFailed", "failed")
+
+					return
+				}
+
+				this.set({ progress: undefined })
+				host.onReduced(saved.name, saved.item, begun.size, host.fileSize)
+				done.resolve("saved")
+			},
+			() => {
+				// The editor did not start: nothing was made.
+				fail("previewPdfReduceFailed", "failed")
+			}
+		)
+
+		return done.promise
+	}
+
+	// Pages (0-based) drawn as picture files beside the PDF, one at a time, each saved before the next is drawn.
+	// Resolves whether every page was saved; those saved before a failure stay.
+	exportImages(pages: readonly number[], format: PdfPageImageFormat, dpi: number): Promise<boolean> {
+		if (this.host === null) return Promise.resolve(false)
+
+		const done = Promise.withResolvers<boolean>()
+		const type = PAGE_IMAGE_TYPES[format]
+
+		this.set({ progress: { done: 0, count: pages.length } })
+		this.run(
+			async session => {
+				const host = this.host
+				const names: string[] = []
+				const items: DriveItem[] = []
+				let failed = false
+
+				if (host === null) {
+					this.set({ progress: undefined })
+					done.resolve(false)
+
+					return
+				}
+
+				for (const page of pages) {
+					try {
+						const drawn = await session.engine.call("pageImage", { page, format, dpi, memory: host.memory() })
+						const written = await host.writeFile(
+							new Blob([drawn.bytes], { type: type.mime }),
+							type.extension,
+							extractSuffix(host.t, [{ first: page + 1, last: page + 1 }])
+						)
+
+						if (written?.outcome.status !== "success") throw new Error("the upload failed")
+
+						names.push(written.name)
+						items.push(written.outcome.item)
+					} catch (error) {
+						log.warn("pdf", "exporting a page as an image failed", { error, page, made: names.length, count: pages.length })
+						failed = true
+
+						break
+					}
+
+					this.set({ progress: { done: names.length, count: pages.length } })
+				}
+
+				this.set({ progress: undefined })
+
+				if (names.length > 0) host.onCopied(names, items)
+				if (failed) host.onFailed("previewPdfExportImagesFailed")
+
+				done.resolve(!failed)
+			},
+			() => {
+				this.set({ progress: undefined })
+				this.host?.onFailed("previewPdfExportImagesFailed")
+				done.resolve(false)
+			}
+		)
+
+		return done.promise
+	}
+
 	// Extracted pages as a new unsaved document (the draft view shows it): written in the engine and checked by a
 	// verifying engine, then held there while the draft is open. The pages in `deletes` go from this PDF only once the
 	// draft was saved. Resolves whether the draft opened.
@@ -799,42 +1008,55 @@ export class PdfPagesController {
 
 			if (begun.status === "refused") throw new Error(begun.reason)
 
-			let made = false
-
-			try {
-				// Encrypted whenever the engine says (without owner access it always is): opened with the document's password.
-				const check = await checkHeldOutput(
-					engine,
-					host.openVerifier,
-					begun.encryption === "None" ? undefined : host.password(),
-					begun.size,
-					{
-						pageCount: begun.pageCount,
-						versions: 1,
-						encryption: begun.encryption
-					}
-				)
-
-				if (!check.ok) throw new Error(`the new file failed its check: ${"reason" in check ? check.reason : "redaction"}`)
-
-				// A refused upload (over quota) never reads the port: the helper frees the engine's write, so saveEnd below runs.
-				const { written, made: uploaded } = await uploadHeldOutput(engine, port =>
-					host.write({ port, size: begun.size }, file.suffix)
-				)
-
-				if (!written.ok) throw written.error
-
-				const value = written.value
-
-				if (!uploaded || value?.outcome.status !== "success") throw new Error("the upload failed")
-
-				made = true
-				saved.push({ name: value.name, item: value.outcome.item })
-			} finally {
-				await engine.call("saveEnd", { outcome: made ? "copied" : "failed", next: "continue" }).catch(() => undefined)
-			}
-
+			saved.push(await this.uploadHeld(session, begun, file.suffix))
 			this.set({ progress: { done: saved.length, count: files.length } })
+		}
+	}
+
+	// The engine's held new file checked by a verifying engine and uploaded beside the PDF; the held file is ended
+	// ("copied", or "failed" when this throws).
+	private async uploadHeld(
+		session: PdfEditSessionModel,
+		begun: Extract<PdfExtractBegun, { readonly status: "written" }>,
+		suffix: CopySuffix
+	): Promise<{ readonly name: string; readonly item: DriveItem }> {
+		const host = this.host
+
+		if (host === null) throw new Error("no host")
+
+		const { engine } = session
+		let made = false
+
+		try {
+			// Encrypted whenever the engine says (without owner access it always is): opened with the document's password.
+			const check = await checkHeldOutput(
+				engine,
+				host.openVerifier,
+				begun.encryption === "None" ? undefined : host.password(),
+				begun.size,
+				{
+					pageCount: begun.pageCount,
+					versions: 1,
+					encryption: begun.encryption
+				}
+			)
+
+			if (!check.ok) throw new Error(`the new file failed its check: ${"reason" in check ? check.reason : "redaction"}`)
+
+			// A refused upload (over quota) never reads the port: the helper frees the engine's write, so saveEnd below runs.
+			const { written, made: uploaded } = await uploadHeldOutput(engine, port => host.write({ port, size: begun.size }, suffix))
+
+			if (!written.ok) throw written.error
+
+			const value = written.value
+
+			if (!uploaded || value?.outcome.status !== "success") throw new Error("the upload failed")
+
+			made = true
+
+			return { name: value.name, item: value.outcome.item }
+		} finally {
+			await engine.call("saveEnd", { outcome: made ? "copied" : "failed", next: "continue" }).catch(() => undefined)
 		}
 	}
 }

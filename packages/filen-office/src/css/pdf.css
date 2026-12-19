@@ -16,6 +16,55 @@
 	position: relative;
 }
 
+/* The part in view redrawn at full sharpness over a page zoomed past the canvas byte cap (PdfPages). */
+.fo-pdf-detail {
+	position: absolute;
+	pointer-events: none;
+}
+
+/* Two pages a row (PdfPages `spread`): the left page against the gap's left side, the right one against its right.
+   "even" shows page 1 alone on the right, as a book's cover. Unlayered, so it wins over a host's flex column. */
+.fo-pdf-column[data-spread] {
+	display: grid;
+	grid-template-columns: repeat(2, max-content);
+	justify-content: center;
+	align-items: center;
+	column-gap: 8px;
+
+	> .fo-pdf-page {
+		justify-self: start;
+	}
+}
+
+.fo-pdf-column[data-spread="odd"] > .fo-pdf-page:nth-child(odd),
+.fo-pdf-column[data-spread="even"] > .fo-pdf-page:nth-child(even) {
+	justify-self: end;
+}
+
+.fo-pdf-column[data-spread="even"] > .fo-pdf-page:first-child {
+	grid-column-start: 2;
+}
+
+/* Presentation (the page scroller in full screen): one page at a time on black, each snapped to the screen's centre
+   and a screen's height from the next. */
+.fo-pdf-scroller:fullscreen {
+	background: #000;
+	overflow: auto;
+	scroll-snap-type: y mandatory;
+
+	.fo-pdf-column {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		row-gap: 100vh;
+	}
+
+	.fo-pdf-page {
+		scroll-snap-align: center;
+		scroll-snap-stop: always;
+	}
+}
+
 /* A password field's text in a form overlay: masked like a password input, without being one (dom/pdf/formWidgets.ts). */
 .fo-pdf-masked {
 	-webkit-text-security: disc;

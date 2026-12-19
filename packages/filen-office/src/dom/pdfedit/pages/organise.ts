@@ -396,7 +396,7 @@ export function insertImagePage(mupdf: MupdfModule, doc: PDFDocument, bytes: Uin
 
 // Inserts pages of a second open document before page `at` through one graft map. Scripts and additional actions of
 // the inserted pages are dropped, signed signature fields are drawn into their pages, form fields join this
-// document's form (renamed when a name is taken), and the inserted pages are untagged.
+// document's form (renamed when a name is taken), their bookmarks join its outline, and the inserted pages are untagged.
 export function insertPagesFrom(doc: PDFDocument, source: PDFDocument, pages: readonly number[], at_: number): PageOpResult {
 	const count = doc.countPages()
 	const sourceCount = source.countPages()
@@ -407,7 +407,7 @@ export function insertPagesFrom(doc: PDFDocument, source: PDFDocument, pages: re
 
 	const start = Math.max(0, Math.min(count, Math.trunc(at_)))
 
-	copyPages(doc, source, pages, start, { scripts: "strip" })
+	copyPages(doc, source, pages, start, { scripts: "strip", outline: "merge" })
 
 	return insertedResult(doc, count, start, pages.length)
 }

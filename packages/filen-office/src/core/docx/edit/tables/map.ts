@@ -1,9 +1,9 @@
 import type { Mark, Node } from "prosemirror-model"
 import { Item, Revision, type StoryPart } from "../../model/index"
 import { Ns } from "../../model/namespaces"
-import type { PropsStore, TableCellProps, TableProps, TableRowProps } from "../../props/index"
+import type { PropsStore, TableCellProps, TableLook, TableProps, TableRowProps } from "../../props/index"
 import type { DocxThemeColor } from "../commands/formatting"
-import type { DocxCellVAlign, DocxTableAlign } from "../commands/tables"
+import type { DocxCellBorder, DocxCellTextDirection, DocxCellVAlign, DocxTableAlign } from "../commands/tables"
 import type { ElementData } from "../copies"
 import { NO_SOURCE, docxSchema } from "../schema"
 
@@ -40,6 +40,12 @@ export interface TableOverrides {
 	// A table the editor made: single borders (when no grid style applies) and Word's look of a new table.
 	readonly borders?: boolean
 	readonly look?: boolean
+	// w:tblLayout: fixed column widths, or columns sized by their content.
+	readonly layout?: "fixed" | "autofit"
+	// w:tblCellMar in twips.
+	readonly cellMargins?: TableCellMargins
+	// w:tblLook: which conditional formats of the table's style apply (over `look`).
+	readonly styleOptions?: TableLook
 	// Changes recorded while tracking: of the table's properties (w:tblPrChange) and of its grid
 	// (w:tblGridChange).
 	readonly change?: TableChange
@@ -50,6 +56,13 @@ export interface TableOverrides {
 // A property change recorded while tracking: its stamp (the id is the change's, shared by everything one
 // command changed) and what the properties were before it. One per property element, the first: a later
 // tracked edit of the same element adds to it.
+export interface TableCellMargins {
+	readonly top: number
+	readonly bottom: number
+	readonly left: number
+	readonly right: number
+}
+
 export interface TableChange extends TrackStamp {
 	readonly styleId: string | null
 	readonly props: TableOverrides
@@ -80,6 +93,10 @@ export interface RowOverrides {
 	readonly header?: boolean
 	readonly gridBefore?: number
 	readonly gridAfter?: number
+	// w:trHeight in twips, null for none (as tall as the content).
+	readonly height?: { readonly value: number; readonly rule: "atLeast" | "exact" } | null
+	// w:cantSplit: the row is kept on one page.
+	readonly cantSplit?: boolean
 	// The stamps of the row's tracked insertion or deletion (its revision bits say which applies).
 	readonly ins?: TrackStamp
 	readonly del?: TrackStamp
@@ -104,11 +121,22 @@ export interface CellOverrides {
 	// The theme colour the fill is (w:themeFill with w:themeFillTint or w:themeFillShade), set with `shading`.
 	readonly shadingTheme?: ShadingTheme
 	readonly vAlign?: DocxCellVAlign
+	// w:tcBorders sides commands set (null: no border, w:val="nil"); the others are as the source has them.
+	readonly borders?: CellBorderOverrides
+	readonly textDirection?: DocxCellTextDirection
+	// w:tcMar in twips, or null for none (the table's margins).
+	readonly margins?: TableCellMargins | null
+	// w:tcW "auto": no preferred width, the column sized by its content (a width an edit gave the cell wins).
+	readonly autoWidth?: boolean
 	readonly ins?: TrackStamp
 	readonly del?: TrackStamp
 	readonly change?: CellChange
 	readonly source?: SourceResolution
 }
+
+export type CellBorderSide = "top" | "bottom" | "start" | "end"
+
+export type CellBorderOverrides = { readonly [Side in CellBorderSide]?: DocxCellBorder | null }
 
 // Overrides keys that are no property: the model, tracked insertions and deletions, change records.
 export const RECORD_KEYS: readonly string[] = ["from", "copy", "ins", "del", "change", "gridChange", "source"]

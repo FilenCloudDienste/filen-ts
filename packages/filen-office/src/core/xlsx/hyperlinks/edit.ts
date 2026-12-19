@@ -14,6 +14,13 @@ import { namespacesOf } from "../write/namespaces"
 import { cutLinks, editLinks, readLinks, subtract, type LinksSection } from "./links"
 import { resolvePlace } from "./location"
 
+declare module "../../sheet/protocol" {
+	interface SheetRefusalReasons {
+		// A link target the shared link policy refuses, or a location that names no cells of the workbook.
+		linkTarget: true
+	}
+}
+
 // Hyperlinks inserted, edited and removed (Ctrl+K): the sheet's hyperlinks section with an external target's
 // relationship (TargetMode External), the text the cell shows, and the look Excel gives a link (the theme's hyperlink
 // colour, underlined) or takes away with it. Limits from Excel's "Excel specifications and limits"

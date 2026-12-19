@@ -12,7 +12,7 @@ import type { RenderReport } from "./effects"
 import type { RenderServices } from "./services"
 import type { SmartArtTexts } from "./smartartText"
 import { INSERTED_IMAGE_ID, PART_IMAGE_ID } from "../../smartart/emit"
-import { drawingMarkup } from "../../smartart/style"
+import { diagramBackdropNodes, drawingMarkup } from "../../smartart/style"
 import { drawScene } from "../../metafile/dr3d"
 
 // Graphic frames other than tables: charts (the shared chart converter), SmartArt (the drawing PowerPoint caches
@@ -38,8 +38,6 @@ function imagesOf(services: RenderServices, part: string): PaintContext["images"
 	}
 }
 
-const DIAGRAM_FILLS = new Set(["noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill"])
-
 // A diagram's background and outline (ECMA-376 §21.4.3.1 bg, §21.4.3.10 whole): the data model's fill and line over
 // the whole frame, drawn under its shapes. The drawing cache leaves them out, so they come from the data part (its
 // pictures are relationships of that part).
@@ -49,19 +47,12 @@ function diagramBackdrop(context: ShapeContext, services: RenderServices, data: 
 	if (document === undefined) return false
 
 	const reader = drawingReader(document)
-	const root = document.documentElement()
-	const bg = reader.child(root, D.Dgm, "bg")
-	const whole = reader.child(root, D.Dgm, "whole")
-	let fill = ""
+	const backdrop = diagramBackdropNodes(reader)
 
-	for (let child = bg < 0 ? -1 : document.firstChildElement(bg); child >= 0; child = document.nextSiblingElement(child)) {
-		if (reader.group(child) === D.A && DIAGRAM_FILLS.has(document.localName(child))) fill = drawingMarkup(reader, child, 0, true)
-	}
+	if (backdrop === undefined) return false
 
-	const ln = whole < 0 ? -1 : reader.child(whole, D.A, "ln")
-	const line = ln < 0 ? "" : drawingMarkup(reader, ln)
-
-	if ((fill === "" || fill.startsWith("<a:noFill")) && line === "") return false
+	const fill = backdrop.fill < 0 ? "" : drawingMarkup(reader, backdrop.fill, 0, true)
+	const line = backdrop.line < 0 ? "" : drawingMarkup(reader, backdrop.line)
 
 	const markup =
 		'<dsp:drawing xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
@@ -248,10 +239,14 @@ export async function drawFrame(
 					: { ...smartContext, body: txBody => texts.add(drawn, relaid ? "" : (drawing ?? ""), txBody) },
 				document,
 				width,
-				height
+				height,
+				{ own3D: true }
 			)
 
 			if (conversion !== undefined && conversion.unsupported > 0) report.refuse("smartartElement", conversion.unsupported)
+			if (conversion !== undefined && conversion.flat3D > 0) report.approximate("smartart:3d", conversion.flat3D)
+
+			for (const preset of conversion?.approximateWarps ?? []) report.approximate(`prstTxWarp:${preset}`)
 
 			return conversion !== undefined
 		}

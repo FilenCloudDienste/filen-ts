@@ -122,8 +122,14 @@ export class OdtDrawings {
 	// a copy of, writes it again): a chart's object, a diagram's shapes, and what each lost.
 	private readonly chartsWritten = new Map<string, { readonly path: string; readonly lost: boolean }>()
 	private readonly diagramsWritten = new Map<string, { readonly markup: string; readonly lost: number }>()
-	// Chart objects written: their directory and content.xml.
-	readonly objects: { readonly path: string; readonly content: Uint8Array }[] = []
+	// Objects written (charts, and the converter's formulas): their directory, content.xml, media type and replacement
+	// image (an SVG, at ObjectReplacements/ under the object's name).
+	readonly objects: {
+		readonly path: string
+		readonly content: Uint8Array
+		readonly mediaType: string
+		readonly replacement?: Uint8Array
+	}[] = []
 
 	// The package's theme part, read for the drawings' colours when one is drawn.
 	useTheme(document: XmlDocument | undefined): void {
@@ -494,7 +500,7 @@ export class OdtDrawings {
 			if (object === undefined) return ""
 
 			written = { path: `Object ${String(this.objects.length + 1)}`, lost: object.lost }
-			this.objects.push({ path: written.path, content: object.content })
+			this.objects.push({ path: written.path, content: object.content, mediaType: "application/vnd.oasis.opendocument.chart" })
 			this.chartsWritten.set(key, written)
 		}
 

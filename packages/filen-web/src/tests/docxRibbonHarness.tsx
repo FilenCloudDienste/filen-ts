@@ -55,6 +55,14 @@ export const TABLE: DocxTableContext = {
 	align: "center",
 	vAlign: null,
 	shading: "FF0000",
+	textDirection: "lrTb",
+	rowHeight: 0,
+	rowHeightRule: "auto",
+	rowBreaks: true,
+	cellMargins: { top: 0, bottom: 0, left: 115, right: 115 },
+	ownMargins: null,
+	autoFit: "contents",
+	styleOptions: { headerRow: true, totalRow: false, bandedRows: true, firstColumn: true, lastColumn: false, bandedColumns: false },
 	styles: [
 		{ id: "TableGrid", name: "Table Grid" },
 		{ id: "GridTable4", name: "Grid Table 4" }
@@ -162,6 +170,7 @@ export function renderRibbon(props: Partial<DocxEditToolbarProps> = {}) {
 			styleEntries={builtInStyleEntries(["normal", "heading1", "heading2"])}
 			fonts={FONTS}
 			theme={themeSwatches(name => THEME[name])}
+			pageColor=""
 			painter="off"
 			onPainterCancel={onPainterCancel}
 			fieldCodes={false}

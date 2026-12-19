@@ -637,7 +637,7 @@ describe("PdfPages", () => {
 			scroller.dispatchEvent(zoom)
 		})
 		expect(zoom.defaultPrevented).toBe(true)
-		expect(latest.viewer?.state.zoom).toBe(110)
+		expect(latest.viewer?.state.zoom).toBe(111)
 	})
 
 	it("turns every page, its own /Rotate included, and paints the canvas and text layer again", async () => {
@@ -2053,7 +2053,7 @@ describe("usePdfViewer zoom anchor", () => {
 		act(() => {
 			scroller.dispatchEvent(wheel)
 		})
-		expect(latest.viewer?.state.zoom).toBe(135)
+		expect(latest.viewer?.state.zoom).toBe(138)
 		expect(pointAt(40).page).toBe(pointer.page)
 		expect(pointAt(40).fy).toBeCloseTo(pointer.fy, 6)
 
@@ -2215,3 +2215,330 @@ describe("usePdfViewer pending target", () => {
 		}
 	})
 })
+
+describe("usePdfViewer spreads", () => {
+	it("lays pages out two a row and steps a spread at a time, keeping the page in view", async () => {
+		const { pdfjs, opened } = fakePdfJs([fakePage([]), fakePage([]), fakePage([]), fakePage([]), fakePage([])])
+
+		await mount(pdfjs, opened)
+
+		const column = pageElement(1).parentElement as HTMLElement
+
+		expect(column.classList.contains("fo-pdf-column")).toBe(true)
+		expect(column.dataset["spread"]).toBeUndefined()
+
+		act(() => {
+			latest.viewer?.dispatch({ type: "view.spread", mode: "even" })
+		})
+		expect(column.dataset["spread"]).toBe("even")
+		expect(latest.viewer?.state.spread).toBe("even")
+		expect(scrolled.at(-1)).toBe(pageElement(1))
+
+		// The cover page alone, then 2-3 and 4-5.
+		act(() => {
+			latest.viewer?.dispatch({ type: "page.next" })
+			latest.viewer?.dispatch({ type: "page.next" })
+		})
+		expect(scrolled.slice(-2)).toEqual([pageElement(2), pageElement(4)])
+
+		act(() => {
+			latest.viewer?.dispatch({ type: "view.spread", mode: "none" })
+		})
+		expect(column.dataset["spread"]).toBeUndefined()
+	})
+})
+
+// A document with optional content: pdf.js hands out a new config per call.
+function withLayers(pdf: PdfDomDocument, visible: Record<string, boolean>, reads: { count: number }): PdfDomDocument {
+	return {
+		...pdf,
+		getOptionalContentConfig: () => {
+			reads.count++
+
+			const state = { ...visible }
+
+			return Promise.resolve({
+				getOrder: () => Object.keys(state),
+				getGroup: (id: string) => (id in state ? { name: `Layer ${id}`, visible: state[id] } : null),
+				setVisibility: (id: string, on = true) => {
+					state[id] = on
+				}
+			})
+		}
+	}
+}
+
+function LayersViewer({ pdfjs, document: pdf }: { pdfjs: PdfJsDom; document: PdfDomDocument }) {
+	const viewer = usePdfViewer(pdf)
+
+	latest.viewer = viewer
+
+	return (
+		<PdfPages
+			pdfjs={pdfjs}
+			{...viewer.pages}
+			pageLabel={(page, total) => `Page ${String(page)} of ${String(total)}`}
+		/>
+	)
+}
+
+describe("usePdfViewer layers", () => {
+	it("lists the layers, renders with the toggled visibility, and keeps the choice for the document opened again", async () => {
+		const page = fakePage([])
+		const { pdfjs, document: base } = fakePdfJs([page])
+		const reads = { count: 0 }
+		const pdf = withLayers(base, { "1R": true, "2R": false }, reads)
+		const root = createRoot(host)
+
+		roots.push(root)
+		act(() => {
+			root.render(
+				<LayersViewer
+					pdfjs={pdfjs}
+					document={pdf}
+				/>
+			)
+		})
+		await settle()
+		await show(1)
+		expect(latest.viewer?.state.layers).toEqual([
+			{ id: "1R", name: "Layer 1R", depth: 0, visible: true },
+			{ id: "2R", name: "Layer 2R", depth: 0, visible: false }
+		])
+
+		// The document's own visibility: the page painted before the layers were read stays current.
+		const painted = page.render.mock.calls.length
+
+		act(() => {
+			latest.viewer?.dispatch({ type: "layer.toggle", id: "2R" })
+		})
+		await settle()
+		expect(latest.viewer?.state.layers.find(layer => layer.id === "2R")?.visible).toBe(true)
+		expect(page.render.mock.calls.length).toBe(painted + 1)
+
+		const config = await (page.render.mock.calls.at(-1)?.[0].optionalContentConfigPromise as Promise<{
+			getGroup: (id: string) => unknown
+		}>)
+
+		expect(config.getGroup("2R")).toEqual({ name: "Layer 2R", visible: true })
+
+		// A reopen (a new document of the same file) starts from the reader's choice.
+		const reopened = withLayers({ ...base }, { "1R": true, "2R": false }, reads)
+
+		act(() => {
+			root.render(
+				<LayersViewer
+					pdfjs={pdfjs}
+					document={reopened}
+				/>
+			)
+		})
+		await settle()
+		expect(reads.count).toBe(2)
+		expect(latest.viewer?.state.layers.find(layer => layer.id === "2R")?.visible).toBe(true)
+	})
+
+	it("shows no layers for a document without optional content, and renders with its own visibility", async () => {
+		const page = fakePage([])
+		const { pdfjs, opened } = fakePdfJs([page])
+
+		await mount(pdfjs, opened)
+		await show(1)
+		expect(latest.viewer?.state.layers).toEqual([])
+		expect(page.render).toHaveBeenCalled()
+		expect(page.render.mock.calls.every(([params]) => params.optionalContentConfigPromise === undefined)).toBe(true)
+	})
+})
+
+describe("usePdfViewer presentation", () => {
+	it("goes full screen on the pages, fits a page at a time, steps on keys, and puts the view back on leaving", async () => {
+		const { pdfjs, opened } = fakePdfJs([fakePage([]), fakePage([]), fakePage([])])
+
+		await mount(pdfjs, opened)
+
+		const scroller = host.firstElementChild as HTMLElement
+		let fullscreen: Element | null = null
+		const request = vi.fn(() => {
+			fullscreen = scroller
+
+			return Promise.resolve()
+		})
+
+		Object.defineProperty(scroller, "requestFullscreen", { value: request, configurable: true })
+		Object.defineProperty(document, "fullscreenElement", { get: () => fullscreen, configurable: true })
+		act(() => {
+			latest.viewer?.dispatch({ type: "view.spread", mode: "odd" })
+			latest.viewer?.dispatch({ type: "view.presentation" })
+		})
+		expect(request).toHaveBeenCalledOnce()
+		act(() => {
+			document.dispatchEvent(new Event("fullscreenchange"))
+		})
+		await settle()
+		expect(latest.viewer?.state.presenting).toBe(true)
+		expect(latest.viewer?.state.spread).toBe("none")
+		expect(latest.viewer?.state.zoomMode).toBe("fitPage")
+
+		// Keys step a page at a time and never reach a host's keymap.
+		const outer = vi.fn()
+
+		host.addEventListener("keydown", outer)
+
+		const key = new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true })
+
+		act(() => {
+			scroller.dispatchEvent(key)
+		})
+		expect(key.defaultPrevented).toBe(true)
+		expect(outer).not.toHaveBeenCalled()
+		expect(scrolled.at(-1)).toBe(pageElement(2))
+
+		// A form field's keys edit the field instead.
+		const field = document.createElement("input")
+
+		scroller.append(field)
+
+		const typed = new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true })
+
+		act(() => {
+			field.dispatchEvent(typed)
+		})
+		expect(typed.defaultPrevented).toBe(false)
+		expect(outer).toHaveBeenCalledTimes(1)
+		expect(scrolled.at(-1)).toBe(pageElement(2))
+		field.remove()
+
+		// A focused link takes Enter and a focused button takes Space for itself; other step keys still turn the page.
+		const link = document.createElement("a")
+
+		link.className = "fo-pdf-link"
+		link.setAttribute("role", "link")
+		link.tabIndex = 0
+		scroller.append(link)
+
+		const control = document.createElement("div")
+
+		control.setAttribute("role", "button")
+		control.tabIndex = 0
+		scroller.append(control)
+
+		const follow = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })
+		const turns = scrolled.length
+
+		act(() => {
+			link.dispatchEvent(follow)
+		})
+		expect(follow.defaultPrevented).toBe(false)
+		expect(outer).toHaveBeenCalledTimes(2)
+		expect(scrolled.length).toBe(turns)
+
+		const press = new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true })
+
+		act(() => {
+			control.dispatchEvent(press)
+		})
+		expect(press.defaultPrevented).toBe(false)
+		expect(outer).toHaveBeenCalledTimes(3)
+		expect(scrolled.length).toBe(turns)
+
+		// A link ignores Space, so Space on it turns the page once and stays out of the host's keymap.
+		const spaced = new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true })
+
+		act(() => {
+			link.dispatchEvent(spaced)
+		})
+		expect(spaced.defaultPrevented).toBe(true)
+		expect(outer).toHaveBeenCalledTimes(3)
+		expect(scrolled.length).toBe(turns + 1)
+		expect(scrolled.at(-1)).toBe(pageElement(2))
+
+		const onward = new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true })
+
+		act(() => {
+			link.dispatchEvent(onward)
+		})
+		expect(onward.defaultPrevented).toBe(true)
+		expect(outer).toHaveBeenCalledTimes(3)
+		expect(scrolled.length).toBe(turns + 2)
+		link.remove()
+		control.remove()
+
+		fullscreen = null
+		act(() => {
+			document.dispatchEvent(new Event("fullscreenchange"))
+		})
+		await settle()
+		expect(latest.viewer?.state.presenting).toBe(false)
+		expect(latest.viewer?.state.spread).toBe("odd")
+		Reflect.deleteProperty(document, "fullscreenElement")
+	})
+})
+
+describe("PdfPages detail canvas", () => {
+	it("draws the part in view again at full sharpness over a page the byte cap rendered softer", async () => {
+		const page = fakePage([])
+		// MuPDF's render reads the canvas size as it is called.
+		const sizes: [number, number][] = []
+
+		page.render.mockImplementation(params => {
+			if (params.canvas instanceof HTMLCanvasElement) sizes.push([params.canvas.width, params.canvas.height])
+
+			return { promise: Promise.resolve(), cancel: vi.fn() }
+		})
+
+		const { pdfjs, document: pdf } = fakePdfJs([page])
+		const root = createRoot(host)
+
+		roots.push(root)
+		act(() => {
+			root.render(
+				<DetailViewer
+					pdfjs={pdfjs}
+					document={pdf}
+				/>
+			)
+		})
+		await settle()
+
+		const scroller = host.firstElementChild as HTMLElement
+
+		vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+			const box = this === scroller ? { left: 0, top: 0, right: 50, bottom: 50 } : { left: -40, top: -40, right: 110, bottom: 110 }
+
+			return {
+				...box,
+				x: box.left,
+				y: box.top,
+				width: box.right - box.left,
+				height: box.bottom - box.top,
+				toJSON: () => box
+			} as DOMRect
+		})
+		await show(1)
+
+		// The whole page (150 × 150 at 100 %) was capped; the 50 × 50 in view at (40, 40) renders at the full ratio.
+		const detail = host.querySelector<HTMLCanvasElement>(".fo-pdf-detail")
+
+		expect(detail).not.toBeNull()
+		expect(page.render.mock.calls.at(-1)?.[0].transform).toEqual([1, 0, 0, 1, -40, -40])
+		expect(sizes.at(-1)).toEqual([50, 50])
+		expect(detail?.hidden).toBe(false)
+		expect(detail?.style.left).toBe("40px")
+		expect(detail?.style.width).toBe("50px")
+	})
+})
+
+function DetailViewer({ pdfjs, document: pdf }: { pdfjs: PdfJsDom; document: PdfDomDocument }) {
+	const viewer = usePdfViewer(pdf)
+
+	latest.viewer = viewer
+
+	return (
+		<PdfPages
+			pdfjs={pdfjs}
+			{...viewer.pages}
+			pageLabel={(page, total) => `Page ${String(page)} of ${String(total)}`}
+			maxCanvasBytes={150 * 150}
+		/>
+	)
+}

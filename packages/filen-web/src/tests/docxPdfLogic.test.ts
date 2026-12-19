@@ -37,6 +37,28 @@ describe("Download as PDF", () => {
 		expect(pdfReportKey({ missing: [], refused: [["untranslated", 0]] })).toBeNull()
 	})
 
+	it("tells about WordArt drawn with a simpler shape after shape effects, before unshaped text", () => {
+		expect(pdfReportKey({ missing: [], refused: [["warp", 1]] })).toBe("previewDocxPdfWarpApproximated")
+		expect(
+			pdfReportKey({
+				missing: [],
+				refused: [
+					["warp", 1],
+					["shaping", 1]
+				]
+			})
+		).toBe("previewDocxPdfWarpApproximated")
+		expect(
+			pdfReportKey({
+				missing: [],
+				refused: [
+					["warp", 1],
+					["effects", 1]
+				]
+			})
+		).toBe("previewDocxPdfEffectsLeftOut")
+	})
+
 	it("tells about shape effects left out after pictures, before unshaped text", () => {
 		expect(pdfReportKey({ missing: [], refused: [["effects", 2]] })).toBe("previewDocxPdfEffectsLeftOut")
 		expect(

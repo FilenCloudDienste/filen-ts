@@ -25,13 +25,17 @@ import {
 	LineFloat,
 	LineInt,
 	SMALL_CAPS_SCALE,
-	TabLeader
+	TATWEEL,
+	TabLeader,
+	kashidaPositions,
+	kashidaTatweels
 } from "../../text/index"
 import { symbolTable, symbolToUnicode } from "../../fonts/index"
 import { GRAPHIC_FLOATS, GRAPHIC_INTS, GraphicInt, Layer, OBJECT_FLOATS, OBJECT_INTS, ObjectInt, PageGraphic } from "../layout/output"
 import { Emphasis, OUTLINE_WIDTH, PAPER, RunEffect, effectFillsPaper, effectShadows, effectStrokes } from "../layout/effects"
 import type { DecorationValue } from "../layout/styles"
 import { borderLines } from "../layout/borderLines"
+import { CHANGE_BAR_WIDTH, changeBarX } from "./review"
 import { TurnInt, turnMatrixAt, turnsOf, type TurnMatrix } from "../layout/turns"
 import { paintDrawingPdf, pictureSource } from "../../drawingml/pdf"
 import type { DrawingImage, Paint } from "../../drawingml/index"
@@ -80,8 +84,10 @@ const MAX_HEADING = 6
 // Refused or approximated content, counted per kind for the export's report. shaping: text runs drawn without
 // their font's layout tables (the font asked for more work than the shaping limits allow). untranslated: what the
 // source file shows that the document laid out never held (an RTF's equations, shapes, form fields...). effects: a
-// drawing whose shadows, glow, soft edge, blur or reflection the PDF leaves out (it has no blur of its own).
-export type DocxPdfRefusal = "image" | "placeholder" | "link" | "shaping" | "untranslated" | "effects"
+// drawing whose shadows, glow, soft edge, blur or reflection the PDF leaves out (it has no blur of its own), or text
+// drawn without its Word text effects' glow, shadow or reflection (per fragment). warp: a
+// drawing whose WordArt warp is fitted by one affine map or drawn straight.
+export type DocxPdfRefusal = "image" | "placeholder" | "link" | "shaping" | "untranslated" | "effects" | "warp"
 
 export interface PagePaintContext {
 	readonly writer: PdfWriter
@@ -244,6 +250,11 @@ function refuse(context: PagePaintContext, kind: DocxPdfRefusal): void {
 	context.refused.set(kind, (context.refused.get(kind) ?? 0) + 1)
 }
 
+// A 0xRRGGBB colour as RGBA; black when absent.
+function rgbColor(color: number | undefined): number {
+	return color === undefined ? BLACK : ((color & 0xffffff) * 256 + 255) >>> 0
+}
+
 function hexColor(color: string | undefined): number | undefined {
 	return color !== undefined && /^[0-9A-Fa-f]{6}$/.test(color) ? (Number.parseInt(color, 16) * 256 + 255) >>> 0 : undefined
 }
@@ -402,6 +413,23 @@ function fillRect(page: PdfPage, color: number, x: number, y: number, width: num
 	page.fillColor(color).rect(left, top, w, h).fill()
 }
 
+// Change bars of a page (DocxPdfPage.changeBars), 2 px wide a little left of its leftmost line, as the review layer
+// draws them on screen: page furniture, an artifact in a tagged file.
+export function paintChangeBars(page: PdfPage, data: DocxPdfPage, color: number): void {
+	const bars = data.changeBars
+
+	if (bars === undefined || bars.length < 2) return
+
+	const x = changeBarX(data)
+	const rgba = rgbColor(color)
+
+	page.beginArtifact({ type: "Layout" })
+
+	for (let k = 0; k + 1 < bars.length; k += 2) fillRect(page, rgba, x, bars[k] ?? 0, CHANGE_BAR_WIDTH, bars[k + 1] ?? 0)
+
+	page.endArtifact()
+}
+
 // A page graphic: fills, border lines, column and note rules.
 function paintGraphic(page: PdfPage, data: DocxPdfPage, decorations: readonly DecorationValue[], index: number): void {
 	const f = index * GRAPHIC_FLOATS
@@ -434,7 +462,10 @@ function paintGraphic(page: PdfPage, data: DocxPdfPage, decorations: readonly De
 			return
 		}
 		case PageGraphic.REVISION_BAR:
-			// Only the Markup view draws change bars; the export is the Final view.
+			// The layout lays out none: change bars come from the document's markup (paintChangeBars).
+			return
+		case PageGraphic.CELL:
+			// A cell's box for pointing at its edges: nothing to draw.
 			return
 		case PageGraphic.DIAGONAL_DOWN:
 		case PageGraphic.DIAGONAL_UP: {
@@ -730,9 +761,12 @@ export class DocxPagePainter {
 
 	async paint(): Promise<void> {
 		const { page, data } = this
+		const color = this.context.doc.pageColor === undefined ? undefined : hexColor(this.context.doc.pageColor)
 
-		// Behind the text: graphics and objects of the BEHIND layer.
+		// Behind the text: the page colour, graphics and objects of the BEHIND layer.
 		page.beginArtifact({ type: "Layout" })
+
+		if (color !== undefined) fillRect(page, color, 0, 0, data.width, data.height)
 
 		for (let g = 0; g < data.graphicCount; g++) {
 			if ((data.graphicInts[g * GRAPHIC_INTS + GraphicInt.LAYER] ?? Layer.TEXT) === Layer.BEHIND) this.graphic(g)
@@ -1270,7 +1304,27 @@ export class DocxPagePainter {
 
 		if (style === undefined) return
 
-		const fragmentText = symbolMapped(text.slice(start, end), style.symbolFont)
+		const mapped = symbolMapped(text.slice(start, end), style.symbolFont)
+		// Kashida justification's tatweels, drawn before each position (offsets in the fragment).
+		const tatweels = data.fragmentInts[fi + FragmentInt.AUX] ?? 0
+		const kashida = tatweels > 0 && mapped.length === end - start ? kashidaPositions(text, start, end) : []
+		const fragmentText = kashida.length > 0 ? withTatweels(mapped, start, kashida, tatweels) : mapped
+		// The fragment's offset of a cluster of the drawn text; -1 for a tatweel kashida added.
+		const sourceOf = (cluster: number): number => {
+			let shift = 0
+
+			for (let index = 0; index < kashida.length; index++) {
+				const at = (kashida[index] ?? 0) - start + shift
+				const count = kashidaTatweels(tatweels, index)
+
+				if (cluster < at) break
+				if (cluster < at + count) return -1
+
+				shift += count
+			}
+
+			return cluster - shift
+		}
 		const placed = await this.shapeFragment(fragmentText, styleId, info)
 
 		if (placed.length === 0) return
@@ -1292,13 +1346,20 @@ export class DocxPagePainter {
 		const upright = (info & FragmentFlag.UPRIGHT) !== 0
 		// Link ranges over this fragment's text.
 		const links = this.linkPieces(source, start, end)
-		const linkOf = (cluster: number): number => {
+		const linkOf = (drawn: number): number => {
+			let cluster = sourceOf(drawn)
+
+			// A tatweel is part of the link the letter after it is.
+			for (let next = drawn + 1; cluster < 0 && next <= fragmentText.length; next++) cluster = sourceOf(next)
+
 			for (const [from, to, link] of links) if (cluster + start >= from && cluster + start < to) return link
 
 			return -1
 		}
 		const look = drawingLook(style, context.doc)
 		const lang = context.langs[styleId]
+
+		if (style.lostEffects === true) refuse(context, "effects")
 		// Segments: consecutive glyphs drawn alike (size, link, faux style).
 		let at = 0
 		let pen = 0
@@ -1413,7 +1474,12 @@ export class DocxPagePainter {
 			const advance = ((advances[k] ?? 0) + spread) * fit * scaleX
 
 			// One mark per character: none over spaces or the further glyphs of a cluster.
-			if (glyph !== undefined && glyph.cluster !== placed[k - 1]?.cluster && !/\s/.test(fragmentText.charAt(glyph.cluster))) {
+			if (
+				glyph !== undefined &&
+				glyph.cluster !== placed[k - 1]?.cluster &&
+				!/\s/.test(fragmentText.charAt(glyph.cluster)) &&
+				sourceOf(glyph.cluster) >= 0
+			) {
 				centres.push(x0 + left + (advances[k] ?? 0) * fit * scaleX * 0.5)
 			}
 
@@ -1591,6 +1657,7 @@ export class DocxPagePainter {
 				)
 
 				if (entry.effects === true) refuse(context, "effects")
+				if (entry.approximated === true) refuse(context, "warp")
 
 				break
 			}
@@ -1616,7 +1683,7 @@ export class DocxPagePainter {
 
 				break
 			case "math":
-				await this.paintMath(entry.tree, entry.fontSize, x, y, width, height)
+				await this.paintMath(entry.tree, entry.fontSize, rgbColor(entry.color), x, y, width, height)
 
 				break
 			case "placeholder":
@@ -1664,8 +1731,17 @@ export class DocxPagePainter {
 	}
 
 	// An equation laid out by the layout's own math rules (core/docx/layout/math.ts): the box it reserved filled
-	// with the tokens, fraction bars and radicals that layout places, the tokens measured in the face drawn.
-	private async paintMath(tree: MathElement, fontSize: number, x: number, y: number, width: number, height: number): Promise<void> {
+	// with the tokens, fraction bars and radicals that layout places, the tokens measured in the face drawn, all in
+	// `color` (RGBA).
+	private async paintMath(
+		tree: MathElement,
+		fontSize: number,
+		color: number,
+		x: number,
+		y: number,
+		width: number,
+		height: number
+	): Promise<void> {
 		const { fonts } = this.context
 		const all = mathText(tree)
 		const request = (italic: boolean): PdfFontFaceRequest => ({ family: MATH_FAMILY, bold: false, italic, slot: "ascii" })
@@ -1715,16 +1791,16 @@ export class DocxPagePainter {
 					x: item.x,
 					y: item.y,
 					size: item.size,
-					color: BLACK,
+					color,
 					text: item.text,
 					width: item.width
 				})
 
 				if (scaled) page.restoreState()
 			} else if (item.kind === "rule") {
-				page.fillColor(BLACK).rect(item.x, item.y, item.width, item.height).fill()
+				page.fillColor(color).rect(item.x, item.y, item.width, item.height).fill()
 			} else if (item.points.length >= 4) {
-				page.strokeColor(BLACK).lineWidth(item.width).lineJoin("round").lineCap("round")
+				page.strokeColor(color).lineWidth(item.width).lineJoin("round").lineCap("round")
 				page.moveTo(item.points[0] ?? 0, item.points[1] ?? 0)
 
 				for (let k = 2; k + 1 < item.points.length; k += 2) page.lineTo(item.points[k] ?? 0, item.points[k + 1] ?? 0)
@@ -1780,17 +1856,18 @@ function textGradient(paint: NonNullable<DrawingLook["gradient"]>, box: readonly
 
 // How a DrawingML style's optional fields draw (DocxPdfStyle.paint, alpha, outline): the fill colour with the glyphs'
 // opacity (a solid fill's; a paint's is its own), a gradient or pattern fill in its mean colour, and the outline's width and colour (text rendering mode 2,
-// or 1 for text without a fill, ISO 32000-1 §9.3.6). A document's styles have none of the fields: their colour as is.
+// or 1 for text without a fill, ISO 32000-1 §9.3.6). A style with none of the fields (a document run without Word text
+// effects): its colour as is, or its character effect.
 function drawingLook(style: DocxPdfStyle, doc: DocxPdfDocument): DrawingLook {
 	if (style.paint === undefined && style.alpha === undefined && style.outline === undefined) {
 		const effect = (style.effect ?? RunEffect.NONE) as RunEffect
 
 		if (effect === RunEffect.NONE) return { color: style.color, filled: true, stroke: undefined, gradient: undefined }
 
-		// A document run's character effect: hollow or relief glyphs filled with the paper, an outline in the run's
-		// colour, offset copies under them.
+		// A document run's character effect: hollow or relief glyphs filled with the paper (the page colour where one is
+		// set), an outline in the run's colour, offset copies under them.
 		return {
-			color: effectFillsPaper(effect) ? PAPER : style.color,
+			color: effectFillsPaper(effect) ? (hexColor(doc.pageColor) ?? PAPER) : style.color,
 			filled: true,
 			stroke: effectStrokes(effect) ? { width: OUTLINE_WIDTH * style.size, color: style.color } : undefined,
 			gradient: undefined,
@@ -1937,4 +2014,20 @@ function sliceRuns(placed: readonly Placed[], from: number, to: number): PdfText
 	}
 
 	return out
+}
+
+// `text` (the fragment text from source offset `start`) with the tatweels a fragment with `aux` draws before each of
+// `positions`.
+function withTatweels(text: string, start: number, positions: readonly number[], aux: number): string {
+	let out = ""
+	let at = 0
+
+	for (let index = 0; index < positions.length; index++) {
+		const position = (positions[index] ?? 0) - start
+
+		out += text.slice(at, position) + TATWEEL.repeat(kashidaTatweels(aux, index))
+		at = position
+	}
+
+	return out + text.slice(at)
 }

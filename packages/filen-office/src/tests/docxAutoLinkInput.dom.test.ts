@@ -11,7 +11,8 @@ import { emptyDocxDocument } from "./docxDocumentStubs.dom"
 import { pagedEditor } from "./pagedDomFixtures"
 
 // Space, Tab, Enter and Shift+Enter after a typed web address make it a link in both editing surfaces, as Word's
-// AutoFormat As You Type does; one undo right after the key takes back only the link.
+// AutoFormat As You Type does; one undo right after the key takes back only the link. Enter also ends a word for
+// AutoCorrect.
 
 const DOCUMENT = emptyDocxDocument()
 
@@ -84,8 +85,8 @@ function links(doc: Node): string[] {
 	return out
 }
 
-async function open(surface: (typeof SURFACES)[number]): Promise<{ editor: PagedEditor; view: EditorView }> {
-	const { editor } = await pagedEditor(DOC)
+async function open(surface: (typeof SURFACES)[number], doc: Uint8Array = DOC): Promise<{ editor: PagedEditor; view: EditorView }> {
+	const { editor } = await pagedEditor(doc)
 	const session = editor.body.session
 	const end = session.state.doc.child(0).nodeSize - 1
 	const view = surface.open(editor)
@@ -141,6 +142,20 @@ for (const surface of SURFACES) {
 				expect(links(session.state.doc)).toEqual(["www.filen.io>http://www.filen.io"])
 			})
 		}
+
+		it("Enter corrects the word it ends; one undo takes back only the correction", async () => {
+			const { editor, view } = await open(surface, buildDocx({ body: p("We saw teh") }))
+			const session = editor.body.session
+
+			expect(key(view, "Enter").defaultPrevented).toBe(true)
+			expect(session.state.doc.childCount).toBe(2)
+			expect(session.state.doc.child(0).textContent).toBe("We saw the")
+
+			await editor.execute({ type: "history.undo" })
+
+			expect(session.state.doc.child(0).textContent).toBe("We saw teh")
+			expect(session.state.doc.childCount).toBe(2)
+		})
 
 		it("leaves a Space after other text to the browser", async () => {
 			const { editor, view } = await open(surface)

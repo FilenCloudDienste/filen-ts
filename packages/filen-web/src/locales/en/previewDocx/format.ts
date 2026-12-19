@@ -227,5 +227,19 @@ export const previewDocxFormat = {
 	/** Docx editor — Borders menu item: borders between the paragraphs */
 	previewDocxBorderInside: "Inside horizontal border",
 	/** Docx editor — Paragraph group button: the paragraphs' background colour */
-	previewDocxParagraphShading: "Shading"
+	previewDocxParagraphShading: "Shading",
+	/** Docx editor — Paragraph group button: the paragraphs read left to right (Word's Left-to-Right Text Direction) */
+	previewDocxLeftToRight: "Left-to-right text direction",
+	/** Docx editor — Paragraph group button: the paragraphs read right to left, as Arabic or Hebrew (Word's Right-to-Left Text Direction) */
+	previewDocxRightToLeft: "Right-to-left text direction",
+	/** Docx editor — Review tab button and dialog title: the language the selected text is checked in (Word's Language, Set Proofing Language) */
+	previewDocxLanguage: "Language",
+	/** Docx editor — Language dialog description */
+	previewDocxLanguageBody: "Spelling checks the selected text in this language.",
+	/** Docx editor — Language dialog field: the language picked for the selected text */
+	previewDocxLanguageMark: "Mark selected text as",
+	/** Docx editor — Language dialog field placeholder: the selection holds several languages or none */
+	previewDocxLanguageMixed: "Choose a language",
+	/** Docx editor — Language dialog switch: spelling skips the selected text (w:noProof) */
+	previewDocxLanguageNoProof: "Do not check spelling"
 } as const

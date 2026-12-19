@@ -11,13 +11,15 @@ import {
 	paragraphTextSources,
 	runAttributes,
 	runSources,
+	twipsPoints,
 	type FontFaces
 } from "./inverse"
 import { PARAGRAPH_SKIPPED, StyleChains, canonicalElement, descendant, readProps, type Props, type PropertyValue } from "./meaning"
-import { mapText, wmlText, type SourceText, type TextMapping } from "./sourceText"
+import { mapText, OBJECT, runChildText, wmlText, type SourceText, type TextMapping } from "./sourceText"
 import { ByteKeyMap } from "./byteKeys"
 import { effectiveTable, gridSpan, type EffectiveTable } from "./tables"
 import { withoutTableSpacing, type SpacingShift } from "./tableSpacing"
+import { capBefore, isAttachedCap, isLoneCap, startsWithText, type DropCap } from "../dropCap"
 import { levelGeometry } from "../lists"
 
 // WordprocessingML blocks written as ODF text (Part 3 §5, §9, §6): paragraphs and headings with their runs as
@@ -212,6 +214,74 @@ function propsOf(document: XmlDocument, node: number, skip?: ReadonlySet<string>
 	if (node >= 0) readProps(document, node, props, skip)
 
 	return props
+}
+
+// A run's tracked formatting change (w:rPrChange) is written as change marks around it, not as a property.
+const RUN_SKIPPED: ReadonlySet<string> = new Set(["rPrChange"])
+
+// A tracked change's author and date (w:author, w:date).
+interface Revision {
+	readonly author: string
+	readonly date: string | undefined
+}
+
+function revisionOf(document: XmlDocument, node: number): Revision {
+	return { author: document.attribute(node, "w:author") ?? "", date: document.attribute(node, "w:date") }
+}
+
+function sameRevision(a: Revision, b: Revision): boolean {
+	return a.author === b.author && a.date === b.date
+}
+
+// The deletion of a paragraph's mark (w:del in its pPr's rPr, ECMA-376 Part 1 §17.13.5.15), or -1.
+function deletedMark(document: XmlDocument, paragraph: number): number {
+	const pPr = child(document, paragraph, "pPr")
+	const rPr = pPr < 0 ? -1 : child(document, pPr, "rPr")
+
+	return rPr < 0 ? -1 : child(document, rPr, "del")
+}
+
+export function hasDeletedMark(document: XmlDocument, block: number): boolean {
+	return document.localName(block) === "p" && deletedMark(document, block) >= 0
+}
+
+// What a drop cap paragraph's properties hold for the drop cap alone: its paragraph's, its mark's.
+const CAP_PARAGRAPH = ["framePr", "spacing"]
+const CAP_RUN = ["sz", "szCs"]
+
+function withoutCap(props: Props, names: readonly string[]): { readonly props: Props; readonly key: string } {
+	const out: Props = new Map(props)
+
+	for (const name of names) out.delete(name)
+
+	return { props: out, key: propsKey(withoutNumbering(out)) }
+}
+
+// A drop cap written as none: one line (LibreOffice shows a drop cap over two lines or more), cancelling one a
+// paragraph style gives.
+const NO_DROP_CAP = '<style:drop-cap style:lines="1"/>'
+
+// The drop cap a cap paragraph makes: its frame's lines and distance (twips), its letters' count (code points), and
+// whether they are the paragraph's first word.
+interface WrittenDropCap {
+	readonly lines: number
+	readonly count: number
+	readonly word: boolean
+	readonly distance: number
+}
+
+function dropCapMarkup(dropCap: WrittenDropCap): string {
+	return `<style:drop-cap style:lines="${dropCap.lines}" style:length="${dropCap.count}"${dropCap.distance > 0 ? ` style:distance="${twipsPoints(dropCap.distance)}"` : ""}/>`
+}
+
+// Whether a source drop cap shows as `written` does: a word's, where the letters are the first word.
+function sameDropCap(source: DropCap | undefined, written: WrittenDropCap): boolean {
+	return (
+		source !== undefined &&
+		source.lines === written.lines &&
+		Math.round(source.distance * 20) === written.distance &&
+		(source.length === "word" ? written.word : source.length === written.count)
+	)
 }
 
 function child(document: XmlDocument, node: number, local: string): number {
@@ -503,10 +573,10 @@ export interface EmitContext {
 	// Relationship targets of the part being written: a hyperlink's URL, a picture's package path.
 	hyperlink(id: string): string | undefined
 	// A tracked change recorded in text:tracked-changes (Part 3 §5.5): its id.
-	change(kind: "insertion" | "deletion", author: string, date: string | undefined, deleted: string): string
-	// A new or changed inline picture as a draw:frame holding a draw:image (Part 3 §10.4.2, §10.4.4); refuses what
-	// one cannot show as it does.
-	picture(document: XmlDocument, drawing: number): string
+	change(kind: "insertion" | "deletion" | "format-change", author: string, date: string | undefined, deleted: string): string
+	// A new or changed drawing (a picture, a shape, a text box) as a frame or a custom shape (drawings.ts), `text`
+	// writing a text box's blocks; refuses what ODF cannot show as it does.
+	picture(document: XmlDocument, drawing: number, text: (blocks: readonly number[]) => string): string
 	list(numId: string): ListTarget | undefined
 	// The master page a paragraph starts (a section break before it): its name, "" for none; undefined when the
 	// paragraph's own says.
@@ -544,6 +614,11 @@ export interface EmitContext {
 	// What a conversion leaves out, counted.
 	lose?(kind: "nestedNote"): void
 	commentKey(id: string): string
+	// A comment's thread and state: the w:id of the comment it answers, whether it is resolved, and whether replies
+	// answer it (they name it). Undefined: none of these.
+	commentThread?(id: string): { readonly parent: string | undefined; readonly resolved: boolean; readonly answered: boolean } | undefined
+	// The office:name comment `id` has where it is written: its source's, else one `registry` gives (once).
+	commentName?(id: string, registry: StyleRegistry): string
 	fieldKey(document: XmlDocument, field: number): string
 	// Names of the source's reference marks and bookmarks.
 	readonly referenceMarks: Set<string>
@@ -583,6 +658,47 @@ interface InlineState {
 	deferred?: string[]
 	// Index in out of the last raw single space; trailing while trimLeading holds (only that space sets it).
 	space?: number
+	// Complex fields (ECMA-376 Part 1 §17.16.18) open in the paragraph, innermost last.
+	fields?: ComplexField[]
+	// Deleted text, written as a deletion's record.
+	readonly record?: boolean
+	// The tracked formatting change open: its change id, author and date.
+	format?: (Revision & { readonly id: string }) | undefined
+}
+
+// A deletion across paragraph marks being written: its record's paragraphs so far, and the one being written (its
+// style, styling and text).
+interface JoinedDeletion {
+	readonly revision: Revision
+	paragraphs: string
+	style: string | undefined
+	styling: ParagraphStyling
+	state: InlineState
+}
+
+// A complex field: its code until its separate, then its result. A table of contents' result is its entries,
+// written as they are (its code and end stay with the index element); a page reference's result is collected and
+// written as a text:bookmark-ref.
+interface ComplexField {
+	code: boolean
+	instruction: string
+	page: boolean
+	result: string
+	// The characters of the result the text mapping counts.
+	units: number
+	run: number
+}
+
+// A PAGEREF instruction's bookmark when it shows the page number alone (with \h a link, which ODF's has anyway),
+// undefined for any other.
+export function pageReference(instruction: string): string | undefined {
+	const match = /^\s*PAGEREF\s+(?:"((?:[^"\\]|\\.)*)"|([^\s"\\]+))((?:\s+\\h)?)\s*$/u.exec(instruction)
+
+	if (match === null) return undefined
+
+	const name = match[1] === undefined ? match[2] : match[1].replace(/\\(.)/gu, "$1")
+
+	return name === undefined || name === "" ? undefined : name
 }
 
 // What span styles give text over one paragraph text base (its properties, size and scope), learned as asked and
@@ -857,7 +973,8 @@ export class OdfEmitter {
 			list = undefined
 		}
 
-		for (const node of nodes) {
+		for (let k = 0; k < nodes.length; k++) {
+			const node = nodes[k] ?? -1
 			const local = document.localName(node)
 
 			if (local === "tbl") {
@@ -873,6 +990,24 @@ export class OdfEmitter {
 				this.refuse("unsupported", `a ${local} block`)
 			}
 
+			// A drop cap's paragraph is written with the paragraph after it.
+			if (isAttachedCap(document, node)) continue
+
+			// Paragraphs whose marks a deletion took are one ODF paragraph with the paragraph after them.
+			const joined: number[] = []
+
+			for (let last = node; deletedMark(document, last) >= 0;) {
+				const next = nodes[k + joined.length + 1] ?? -1
+
+				if (next < 0 || document.localName(next) !== "p" || isAttachedCap(document, next))
+					this.refuse("tracked", "a deleted paragraph mark with no paragraph after it")
+
+				joined.push(next)
+				last = next
+			}
+
+			k += joined.length
+
 			const numbering = this.numbering(document, node)
 
 			if (numbering === undefined || numbering.target.outline) {
@@ -883,7 +1018,8 @@ export class OdfEmitter {
 						node,
 						undefined,
 						numbering?.target.outline === true ? numbering.ilvl : undefined,
-						texts?.(node)
+						texts?.(node),
+						joined
 					)
 				)
 
@@ -920,7 +1056,7 @@ export class OdfEmitter {
 			this.lastList.set(numbering.target.style, numbering.numId)
 			this.last = numbering.numId
 			this.used.add(numbering.numId)
-			out += this.charge(() => this.paragraph(document, node, undefined, undefined, texts?.(node)))
+			out += this.charge(() => this.paragraph(document, node, undefined, undefined, texts?.(node), joined))
 		}
 
 		close()
@@ -1009,21 +1145,34 @@ export class OdfEmitter {
 
 	// A paragraph. `source`: the source paragraph it takes the place of. `heading`: the outline level (0-based) of
 	// a heading numbered by the outline style. `text`: the source text its characters take their span styles from.
+	// `joined`: the paragraphs after it that are one ODF paragraph with it, a deletion having taken the paragraph
+	// marks before them (Part 3 §5.5.8).
 	paragraph(
 		document: XmlDocument,
 		node: number,
 		source: ParagraphSource | undefined,
 		heading: number | undefined,
-		text?: SourceText
+		text?: SourceText,
+		joined: readonly number[] = []
 	): string {
 		const context = this.context
 		const pPr = child(document, node, "pPr")
 		const markNode = pPr < 0 ? -1 : child(document, pPr, "rPr")
-		const { props: mark, key: markKey } = this.runProps(document, markNode)
+
+		if (joined.length === 0 && deletedMark(document, node) >= 0)
+			this.refuse("tracked", "a deleted paragraph mark with no paragraph after it")
+
+		// A drop cap paragraph apart from any text is a plain paragraph: its frame, line spacing and letters' size
+		// are the drop cap's.
+		const lone = isLoneCap(document, node)
+		const { props: mark, key: markKey } = lone
+			? withoutCap(this.markProps(document, markNode).props, CAP_RUN)
+			: this.markProps(document, markNode)
 
 		if (pPr >= 0 && child(document, pPr, "pPrChange") >= 0) this.refuseProperty("paragraph", "pPrChange")
 
-		const own = this.shifted(this.paragraphProps(document, pPr), context.tableSpacing?.(document, node))
+		const ownProps = this.paragraphProps(document, pPr)
+		const own = this.shifted(lone ? withoutCap(ownProps.props, CAP_PARAGRAPH) : ownProps, context.tableSpacing?.(document, node))
 		const direct = this.listIndents(own.props)
 		// Numbering is where the paragraph sits (its list), not how it looks: a source paragraph matches without it.
 		const pPrKey = direct === own.props ? own.key : propsKey(withoutNumbering(direct))
@@ -1039,13 +1188,40 @@ export class OdfEmitter {
 			(listed ? candidate.listed || !pPrKey.includes("<ind") : !candidate.listed)
 		// A paragraph starting a page style (its source style names a master page, Part 3 §19.501) keeps starting it.
 		const sourceStyle = source?.styleName === undefined ? undefined : context.sheet.style("paragraph", source.styleName, context.scope)
-		const master = context.masterOf(document, node) ?? (sourceStyle?.attributes.get("style:master-page-name") || undefined)
-		const known =
-			master !== undefined
+		const capNode = capBefore(document, node)
+		const master =
+			(capNode >= 0 ? context.masterOf(document, capNode) : undefined) ??
+			context.masterOf(document, node) ??
+			(sourceStyle?.attributes.get("style:master-page-name") || undefined)
+		// A paragraph whose style's tab stops would show elsewhere (they count from another indent) takes a style of
+		// its own that keeps them in place.
+		const found =
+			master !== undefined || (listed && this.tabsMove(direct))
 				? undefined
 				: fits(source)
 					? source
 					: context.paragraphSources.get(`${pPrKey}|${markKey}|${listed ? "listed" : "plain"}`)
+		// Its drop cap (style:drop-cap, Part 3 §17.9): the paragraph before it that is one with it. Where it has none,
+		// a drop cap the style it would take gives is cancelled where the translator would show one (on text, out of
+		// lists).
+		const cap = capNode
+		const dropCap = cap >= 0 ? this.dropCapOf(document, cap, node) : undefined
+		const shown = (styleName: string | undefined): DropCap | undefined => context.mapper.paragraph(styleName, context.scope).dropCap
+		const styleId = direct.get("pStyle")?.attributes.get("val")
+		const takes =
+			found?.styleName ??
+			source?.styleName ??
+			(styleId === undefined ? context.mapper.defaultParagraphStyle : context.paragraphStyle(styleId))
+		let override: string | undefined
+
+		if (dropCap !== undefined) {
+			// The source's drop cap kept where it shows as the edit's does.
+			if (!sameDropCap(shown(takes), dropCap)) override = dropCapMarkup(dropCap)
+		} else if (!listed && shown(takes) !== undefined && startsWithText(document, node)) {
+			override = NO_DROP_CAP
+		}
+
+		const known = override === undefined ? found : undefined
 		let element: "text:p" | "text:h"
 		let attributes: [string, string][]
 		let styleName: string | undefined
@@ -1062,11 +1238,24 @@ export class OdfEmitter {
 			styling = this.stylingOf(styleName)
 		} else {
 			// A new paragraph's style follows from its properties alone: made once for each set of them.
-			const cacheKey = source === undefined && master === undefined ? `${pPrKey}\u0000${markKey}` : undefined
+			// Tab stops kept in place count from the paragraph's indent: one style per indent they count from.
+			const tabsFrom = listed && this.tabsMove(direct) ? `\u0000${String(this.tabMargin(direct, styleId))}` : ""
+			const cacheKey =
+				source === undefined && master === undefined ? `${pPrKey}\u0000${markKey}\u0000${override ?? ""}${tabsFrom}` : undefined
 			let made = cacheKey === undefined ? undefined : this.paragraphStyles.get(cacheKey)
 
 			if (made === undefined) {
-				made = this.paragraphStyle(direct, mark, source, master)
+				made = this.paragraphStyle(
+					cap >= 0 &&
+						!direct.has("pageBreakBefore") &&
+						this.paragraphProps(document, child(document, cap, "pPr")).props.has("pageBreakBefore")
+						? new Map([...direct, ["pageBreakBefore", { attributes: new Map(), children: "" }]])
+						: direct,
+					mark,
+					source,
+					master,
+					override
+				)
 
 				if (cacheKey !== undefined) {
 					if (this.paragraphStyles.size >= CACHE_LIMIT) this.paragraphStyles.clear()
@@ -1086,7 +1275,20 @@ export class OdfEmitter {
 		this.currentStyle = styleName
 
 		const starts = this.startsBefore(document, node)
-		const content = this.inline(document, node, styling, text === undefined ? undefined : mapText(text, wmlText(document, node)))
+		const outer = this.capRun
+
+		this.capRun = lone ? { base: styling.base } : undefined
+
+		let content: string
+
+		try {
+			content =
+				joined.length > 0
+					? this.joinedInline(document, [node, ...joined], styling, cap)
+					: this.inline(document, node, styling, text === undefined ? undefined : mapText(text, wmlText(document, node)), cap)
+		} finally {
+			this.capRun = outer
+		}
 
 		const inner = `${starts}${content}`
 
@@ -1098,6 +1300,26 @@ export class OdfEmitter {
 	}
 
 	private readonly paragraphStyles = new Map<string, { name: string; styling: ParagraphStyling }>()
+
+	// The drop cap a cap paragraph gives the paragraph after it.
+	// Undefined where it holds no letters (they were deleted).
+	private dropCapOf(document: XmlDocument, cap: number, paragraph: number): WrittenDropCap | undefined {
+		const frame = child(document, child(document, cap, "pPr"), "framePr")
+		const all = wmlText(document, cap)
+		// A comment's start among them is no letter.
+		const letters = all.replace(/\ufffc/gu, "")
+		const count = [...letters].length
+		const rest = wmlText(document, paragraph).slice(all.length)
+
+		if (count === 0) return undefined
+
+		return {
+			lines: Math.max(1, Number(attributeOf(document, frame, "w:lines") ?? "1") || 1),
+			count,
+			word: !/\s/u.test(letters) && (rest === "" || /^\s/u.test(rest)),
+			distance: Math.max(0, Number(attributeOf(document, frame, "w:hSpace") ?? "0") || 0)
+		}
+	}
 
 	// Bookmarks started between blocks before a paragraph (the paragraph holding the start was deleted, Part 3
 	// §6.2.1.3: a bookmark marks text): started at its start, the first paragraph after them.
@@ -1166,6 +1388,51 @@ export class OdfEmitter {
 		return attributes.size > 0 ? new Map([...direct, ["ind", { attributes, children: "" }]]) : direct
 	}
 
+	// Whether the style's tab stops would show elsewhere for the paragraph: they count from its indent
+	// (TabsRelativeToIndent), and it counts from another than its style's.
+	private tabsMove(direct: Props): boolean {
+		if (!this.context.tabsRelativeToIndent) return false
+
+		const styleId = direct.get("pStyle")?.attributes.get("val")
+		const chain = this.context.chains.paragraph(styleId).pPr
+
+		return chain.has("tabs") && this.tabMargin(direct, styleId) !== (Number(chain.get("ind")?.attributes.get("left") ?? "0") / 20 || 0)
+	}
+
+	// Where tab stops count from (TabsRelativeToIndent), in points: the paragraph's own left indent, else a label-alignment
+	// list level's, else its style's (as the translator reads them back).
+	private tabMargin(direct: Props, styleId: string | undefined): number {
+		const own = direct.get("ind")?.attributes.get("left")
+
+		if (own !== undefined) return Number(own) / 20 || 0
+
+		const chain = this.context.chains.paragraph(styleId).pPr
+		const numPr = direct.get("numPr") ?? chain.get("numPr")
+		const numId = numPr === undefined ? undefined : /<numId val="([^"]*)">/u.exec(numPr.children)?.[1]
+
+		if (numPr !== undefined && numId !== undefined) {
+			const ilvl = Number(/<ilvl val="([^"]*)">/u.exec(numPr.children)?.[1] ?? "0")
+			const target = this.context.list(numId)
+			// A list the save writes anew has label-alignment levels.
+			const style =
+				target === undefined || target.outline ? undefined : this.context.sheet.listStyle(target.style, this.context.scope)
+			const level = style?.levels.get(ilvl + 1)
+			const mode =
+				style === undefined
+					? target === undefined || target.outline
+						? undefined
+						: "label-alignment"
+					: level === undefined
+						? undefined
+						: levelGeometry(level).mode
+			const left = mode === "label-alignment" ? this.context.levelIndent(numId, ilvl)?.attributes.get("left") : undefined
+
+			if (left !== undefined) return Number(left) / 20 || 0
+		}
+
+		return Number(chain.get("ind")?.attributes.get("left") ?? "0") / 20 || 0
+	}
+
 	private stylingOf(name: string | undefined): ParagraphStyling {
 		const key = name ?? ""
 		let styling = this.styling.get(key)
@@ -1184,7 +1451,8 @@ export class OdfEmitter {
 		direct: Props,
 		mark: Props,
 		source: ParagraphSource | undefined,
-		master?: string
+		master?: string,
+		dropCap?: string
 	): { name: string; styling: ParagraphStyling } {
 		const context = this.context
 		const styleId = direct.get("pStyle")?.attributes.get("val")
@@ -1197,7 +1465,7 @@ export class OdfEmitter {
 		const paragraph = new Map<string, string>(automatic?.properties.get("paragraph")?.attributes ?? [])
 		let tabs: string | undefined
 		const sourceDirect = source === undefined ? new Map<string, PropertyValue>() : this.sourceProps(source.pPr)
-		const marginLeft = Number(direct.get("ind")?.attributes.get("left") ?? "0") / 20
+		const marginLeft = this.tabMargin(direct, styleId)
 		const changed = new Set<string>()
 		// Paragraph properties that are the style's text properties in ODF (hyphenation): undefined to remove.
 		const paragraphText = new Map<string, string | undefined>()
@@ -1263,6 +1531,16 @@ export class OdfEmitter {
 				.join("")
 		}
 
+		// Tab stops count from the indent (TabsRelativeToIndent): a paragraph counting from another indent than its
+		// style's (its own, a list level's) keeps the style's stops where they show, as its own.
+		if (tabs === undefined && this.tabsMove(direct)) {
+			const inherited = context.chains.paragraph(styleId).pPr.get("tabs")
+			const written =
+				inherited === undefined ? undefined : paragraphAttributes("tabs", inherited, { tabsRelativeToIndent: true, marginLeft })
+
+			if (written?.tabs !== undefined) tabs = written.tabs
+		}
+
 		// What else the source's paragraph properties hold (a drop cap, a background image: Part 3 §17.9, §17.3),
 		// which no edit reaches, in schema order after the tab stops; a background image goes with a changed
 		// background colour.
@@ -1271,6 +1549,7 @@ export class OdfEmitter {
 		for (const item of sourceChildren) {
 			if (item.name === "style:tab-stops") continue
 			if (item.name === "style:background-image" && changed.has("shd")) continue
+			if (item.name === "style:drop-cap" && dropCap !== undefined) continue
 
 			const markup = elementMarkup(item)
 
@@ -1278,6 +1557,9 @@ export class OdfEmitter {
 
 			others += markup
 		}
+
+		// A drop cap comes after the tab stops, before the rest (Part 3 §17.6).
+		if (dropCap !== undefined) others = dropCap + others
 
 		// Text properties: the paragraph mark's.
 		const sourceMark = source === undefined ? new Map<string, PropertyValue>() : this.sourceProps(source.mark)
@@ -1388,8 +1670,25 @@ export class OdfEmitter {
 
 	// --- Inline content ---
 
-	private inline(document: XmlDocument, paragraph: number, styling: ParagraphStyling, mapping: TextMapping | undefined): string {
+	// `cap`: a drop cap paragraph one with it, whose letters come first at the paragraph's own size.
+	private inline(
+		document: XmlDocument,
+		paragraph: number,
+		styling: ParagraphStyling,
+		mapping: TextMapping | undefined,
+		cap = -1
+	): string {
 		const state: InlineState = { trimLeading: true, out: "", open: "", offset: 0, mapping }
+
+		if (cap >= 0) {
+			this.capRun = { base: styling.base }
+
+			try {
+				this.content(document, cap, styling, state)
+			} finally {
+				this.capRun = undefined
+			}
+		}
 
 		this.content(document, paragraph, styling, state)
 		this.closeSpan(state)
@@ -1404,8 +1703,16 @@ export class OdfEmitter {
 	}
 
 	private content(document: XmlDocument, node: number, styling: ParagraphStyling, state: InlineState): void {
-		for (let at = document.firstChildElement(node); at >= 0; at = document.nextSiblingElement(at)) {
+		this.contentOf(document, document.firstChildElement(node), -1, styling, state)
+	}
+
+	// The inline elements from `first` up to `stop` (-1: to the last).
+	private contentOf(document: XmlDocument, first: number, stop: number, styling: ParagraphStyling, state: InlineState): void {
+		for (let at = first; at >= 0 && at !== stop; at = document.nextSiblingElement(at)) {
 			const local = document.localName(at)
+
+			// A tracked formatting change goes on over runs only.
+			if (local !== "r" && local !== "pPr" && local !== "proofErr" && local !== "lastRenderedPageBreak") this.closeFormat(state)
 
 			switch (local) {
 				case "pPr":
@@ -1449,6 +1756,23 @@ export class OdfEmitter {
 								: undefined
 						const bytes =
 							atom?.bytes ?? (live === undefined ? undefined : withContent(live.bytes, escText(document.textContent(at))))
+
+						if (
+							bytes === undefined &&
+							instruction === "PAGEREF" &&
+							pageReference(document.attribute(at, "w:instr") ?? "") !== undefined
+						) {
+							this.pageRef(
+								document,
+								child(document, at, "r"),
+								document.attribute(at, "w:instr") ?? "",
+								document.textContent(at),
+								styling,
+								state,
+								1
+							)
+							break
+						}
 
 						// Named by its keyword only, and only when it reads as one: a malformed instruction may begin with text.
 						if (bytes === undefined)
@@ -1561,7 +1885,7 @@ export class OdfEmitter {
 					// A tracked deletion (§5.5.5): a change mark where the text was, the text in the change's record.
 					this.closeSpan(state)
 
-					const deleted: InlineState = { trimLeading: true, out: "", open: "", offset: 0, mapping: undefined }
+					const deleted: InlineState = { trimLeading: true, out: "", open: "", offset: 0, mapping: undefined, record: true }
 
 					this.content(document, at, styling, deleted)
 					this.closeSpan(deleted)
@@ -1585,6 +1909,186 @@ export class OdfEmitter {
 					this.refuse("unsupported", `${local} in a paragraph`)
 			}
 		}
+
+		this.closeFormat(state)
+	}
+
+	// A run's tracked formatting change (w:rPrChange, ECMA-376 Part 1 §17.13.5.31) as a text:format-change (Part 3
+	// §5.5.6): change marks around the runs it covers, its record an author and a date. ODF records no formatting the
+	// change replaced, as LibreOffice keeps none.
+	private formatChange(document: XmlDocument, run: number, state: InlineState): void {
+		const rPr = child(document, run, "rPr")
+		const change = rPr < 0 ? -1 : child(document, rPr, "rPrChange")
+
+		if (change < 0) {
+			this.closeFormat(state)
+
+			return
+		}
+
+		if (state.record === true || (state.fields?.length ?? 0) > 0)
+			this.refuse("tracked", "a tracked formatting change in deleted text or a field")
+
+		// The formatting before the change (its w:rPr) has no place in ODF: the run is written with the formatting it
+		// has, which a rejection in LibreOffice keeps.
+		const revision = revisionOf(document, change)
+
+		if (state.format !== undefined && sameRevision(state.format, revision)) return
+
+		this.closeFormat(state)
+		this.closeSpan(state)
+
+		const id = this.context.change("format-change", revision.author, revision.date, "")
+
+		state.out += `<text:change-start text:change-id="${esc(id)}"/>`
+		state.format = { ...revision, id }
+	}
+
+	private closeFormat(state: InlineState): void {
+		const format = state.format
+
+		if (format === undefined) return
+
+		this.closeSpan(state)
+		state.out += `<text:change-end text:change-id="${esc(format.id)}"/>`
+		state.format = undefined
+	}
+
+	// A paragraph mark's properties, but its deletion (the paragraph joins the next, see joinedInline).
+	private markProps(document: XmlDocument, rPr: number): { readonly props: Props; readonly key: string } {
+		if (rPr >= 0 && child(document, rPr, "rPrChange") >= 0) this.refuseProperty("run", "rPrChange")
+
+		const known = this.runProps(document, rPr)
+
+		if (!known.props.has("del")) return known
+
+		const props = new Map(known.props)
+
+		props.delete("del")
+
+		return { props, key: propsKey(props) }
+	}
+
+	// Paragraphs whose marks a tracked deletion took (ECMA-376 Part 1 §17.13.5.15), and the paragraph after them, as
+	// one ODF paragraph (Part 3 §5.5.8): what stays of each in it, in order, and a change mark where each deletion was,
+	// its record the paragraphs it took. A deletion goes on from a paragraph's last deleted text, by its mark's
+	// author and date, through the mark to the next paragraph's first deleted text of the same; each paragraph it holds
+	// has the style of the paragraph it was (the first, this paragraph's).
+	private joinedInline(document: XmlDocument, nodes: readonly number[], styling: ParagraphStyling, cap: number): string {
+		const state: InlineState = { trimLeading: true, out: "", open: "", offset: 0, mapping: undefined }
+		const hostStyle = this.currentStyle
+		let open: JoinedDeletion | undefined
+		const fresh = (): InlineState => ({ trimLeading: true, out: "", open: "", offset: 0, mapping: undefined, record: true })
+		const endParagraph = (deletion: JoinedDeletion): void => {
+			this.closeSpan(deletion.state)
+
+			const style = deletion.style === undefined ? "" : ` text:style-name="${esc(deletion.style)}"`
+
+			deletion.paragraphs += `<text:p${style}>${paragraphEnd(deletion.state)}</text:p>`
+			deletion.state = fresh()
+		}
+		const close = (): void => {
+			if (open === undefined) return
+
+			endParagraph(open)
+			this.closeFormat(state)
+			this.closeSpan(state)
+
+			const id = this.context.change("deletion", open.revision.author, open.revision.date, open.paragraphs)
+
+			state.out += `<text:change text:change-id="${esc(id)}"/>`
+			open = undefined
+		}
+
+		if (cap >= 0) {
+			this.capRun = { base: styling.base }
+
+			try {
+				this.content(document, cap, styling, state)
+			} finally {
+				this.capRun = undefined
+			}
+		}
+
+		for (let k = 0; k < nodes.length; k++) {
+			const node = nodes[k] ?? -1
+			const markDeletion = k < nodes.length - 1 ? deletedMark(document, node) : -1
+			const mark = markDeletion < 0 ? undefined : revisionOf(document, markDeletion)
+			const own = (): { name: string | undefined; styling: ParagraphStyling } =>
+				k === 0 ? { name: hostStyle, styling } : this.recordStyle(document, node)
+			const children: number[] = []
+
+			for (let at = document.firstChildElement(node); at >= 0; at = document.nextSiblingElement(at))
+				if (document.localName(at) !== "pPr") children.push(at)
+
+			// The deletions at its end the mark's deletion goes on from.
+			let tail = children.length
+
+			while (
+				mark !== undefined &&
+				tail > 0 &&
+				document.localName(children[tail - 1] ?? -1) === "del" &&
+				sameRevision(revisionOf(document, children[tail - 1] ?? -1), mark)
+			)
+				tail--
+
+			for (let c = 0; c < children.length; c++) {
+				const at = children[c] ?? -1
+				const deletion = document.localName(at) === "del"
+
+				if (c >= tail && mark !== undefined) {
+					if (open !== undefined && !sameRevision(open.revision, mark)) close()
+					if (open === undefined) {
+						const style = own()
+
+						open = { revision: mark, paragraphs: "", style: style.name, styling: style.styling, state: fresh() }
+					}
+				} else if (!(open !== undefined && deletion && sameRevision(open.revision, revisionOf(document, at)))) {
+					close()
+					this.contentOf(document, at, document.nextSiblingElement(at), styling, state)
+
+					continue
+				}
+
+				this.content(document, at, open.styling, open.state)
+			}
+
+			if (mark === undefined) continue
+
+			if (open !== undefined && !sameRevision(open.revision, mark)) close()
+			if (open === undefined) {
+				const style = own()
+
+				open = { revision: mark, paragraphs: "", style: style.name, styling: style.styling, state: fresh() }
+			}
+
+			endParagraph(open)
+
+			const next = this.recordStyle(document, nodes[k + 1] ?? -1)
+
+			open.style = next.name
+			open.styling = next.styling
+		}
+
+		close()
+		this.closeSpan(state)
+
+		return paragraphEnd(state)
+	}
+
+	// The ODF style of a paragraph a deletion holds whole or in part: the one its properties make.
+	private recordStyle(document: XmlDocument, paragraph: number): { name: string | undefined; styling: ParagraphStyling } {
+		const pPr = child(document, paragraph, "pPr")
+		const direct = withoutNumbering(this.paragraphProps(document, pPr).props)
+		const mark = this.markProps(document, pPr < 0 ? -1 : child(document, pPr, "rPr")).props
+		const fallback = this.context.mapper.defaultParagraphStyle
+
+		// Nothing of its own: the default paragraph style, which a paragraph naming none has.
+		if (direct.size === 0 && mark.size === 0) return { name: undefined, styling: this.stylingOf(fallback) }
+
+		const made = this.paragraphStyle(direct, mark, undefined)
+
+		return { name: made.name === fallback ? undefined : made.name, styling: made.styling }
 	}
 
 	private readonly bookmarks = new Map<string, string>()
@@ -1645,12 +2149,31 @@ export class OdfEmitter {
 	// A run's properties and their key, by the rPr's bytes (documents repeat a few run property sets). Read only.
 	private readonly runPropsCache = new ByteKeyMap<{ readonly props: Props; readonly key: string }>(CACHE_LIMIT)
 
+	// The letters of a drop cap being written: the paragraph's text base, whose size they have in ODF (the drop cap
+	// sizes them).
+	private capRun: { readonly base: Props } | undefined = undefined
+
 	private runProps(document: XmlDocument, rPr: number): { readonly props: Props; readonly key: string } {
+		const cap = this.capRun
+
+		if (cap !== undefined) {
+			const props: Props = new Map(propsOf(document, rPr, RUN_SKIPPED))
+
+			for (const name of ["sz", "szCs"]) {
+				const base = cap.base.get(name)
+
+				if (base === undefined) props.delete(name)
+				else props.set(name, base)
+			}
+
+			return { props, key: propsKey(props) }
+		}
+
 		const raw = rPr < 0 ? NO_BYTES : document.raw(rPr)
 		let known = this.runPropsCache.get(raw)
 
 		if (known === undefined) {
-			const props = propsOf(document, rPr)
+			const props = propsOf(document, rPr, RUN_SKIPPED)
 
 			known = { props, key: propsKey(props) }
 
@@ -1835,8 +2358,41 @@ export class OdfEmitter {
 	}
 
 	private run(document: XmlDocument, run: number, styling: ParagraphStyling, state: InlineState): void {
+		this.formatChange(document, run, state)
+
 		for (let at = document.firstChildElement(run); at >= 0; at = document.nextSiblingElement(at)) {
 			const local = document.localName(at)
+
+			if (local === "fldChar") {
+				this.fieldChar(document, run, document.attribute(at, "w:fldCharType"), styling, state)
+
+				continue
+			}
+
+			const field = state.fields?.[state.fields.length - 1]
+
+			if (local === "instrText" || local === "delInstrText") {
+				if (field?.code === true) field.instruction += document.textContent(at)
+
+				continue
+			}
+
+			if (field !== undefined && (field.code || field.page)) {
+				// A code shows nothing; a page reference's result is written at its end, as its text (a tab or break
+				// in it dropped). Either still takes the characters the text mapping counts for it.
+				const text = runChildText(document, at)
+
+				if (field.code) state.offset += text.length
+				else if (local === "t" || local === "delText") {
+					field.result += text
+
+					if (field.run < 0) field.run = run
+				} else if (text === OBJECT) this.refuse("field", "the field PAGEREF")
+
+				if (!field.code) field.units += text.length
+
+				continue
+			}
 
 			switch (local) {
 				case "rPr":
@@ -1886,7 +2442,7 @@ export class OdfEmitter {
 					// the edit made or changed: a frame of its own.
 					const box = atom === undefined ? this.textBox(document, at) : undefined
 
-					state.out += atom?.bytes ?? box ?? this.context.picture(document, at)
+					state.out += atom?.bytes ?? box ?? this.context.picture(document, at, blocks => this.blocks(document, blocks))
 					state.trimLeading = false
 					break
 				}
@@ -1962,6 +2518,57 @@ export class OdfEmitter {
 					this.refuse("unsupported", `${local} in a run`)
 			}
 		}
+	}
+
+	private fieldChar(document: XmlDocument, run: number, type: string | undefined, styling: ParagraphStyling, state: InlineState): void {
+		const fields = (state.fields ??= [])
+
+		if (type === "begin") {
+			fields.push({ code: true, instruction: "", page: false, result: "", units: 0, run: -1 })
+
+			return
+		}
+
+		// The end of a table of contents begun in an earlier paragraph.
+		const field = fields[fields.length - 1]
+
+		if (field === undefined) return
+
+		if (field.code) {
+			const code = field.instruction.trim().split(/\s+/u)[0]?.toUpperCase() ?? ""
+
+			field.code = false
+
+			if (code === "PAGEREF") field.page = true
+			else if (code !== "TOC") this.refuse("field", FIELD_KEYWORD.test(code) ? `the field ${code}` : "a field")
+		}
+
+		if (type !== "end") return
+
+		fields.pop()
+
+		if (field.page)
+			this.pageRef(document, field.run < 0 ? run : field.run, field.instruction, field.result, styling, state, field.units)
+	}
+
+	// A page reference (PAGEREF) as ODF's (Part 3 §7.7.6 text:bookmark-ref, text:reference-format "page").
+	private pageRef(
+		document: XmlDocument,
+		run: number,
+		instruction: string,
+		result: string,
+		styling: ParagraphStyling,
+		state: InlineState,
+		units: number
+	): void {
+		const name = pageReference(instruction)
+
+		if (name === undefined) this.refuse("field", "the field PAGEREF")
+
+		this.openSpan(document, run, styling, state, -1)
+		state.out += `<text:bookmark-ref text:reference-format="page" text:ref-name="${esc(name)}">${escText(result)}</text:bookmark-ref>`
+		state.offset += units
+		state.trimLeading = false
 	}
 
 	// A run's text, each stretch in the span its characters take.
@@ -2182,12 +2789,27 @@ export class OdfEmitter {
 	// initials are meta:creator-initials, new in ODF 1.3; before it, LibreOffice's own loext:sender-initials, which
 	// LibreOffice and the translator read: a foreign element (ODF 1.2 Part 1 §3.17, ODF 1.1 §1.5) whose content
 	// office:process-content false keeps out of the annotation's text for any other reader.
+	// A reply names the comment it answers with LibreOffice's loext:parent-name, a resolved comment has its
+	// loext:resolved: foreign attributes (Part 1 §3.17) LibreOffice and the translator read. A comment replies answer
+	// is named; at a point, its office:annotation-end follows it (an empty range).
 	private newAnnotation(id: string, point: boolean): { markup: string; name: string | undefined } {
 		const comment = this.context.comment(id)
 
 		if (comment === undefined) return this.refuse("comment", "a comment without content")
-		if (!point && (this.context.version ?? 1.3) < 1.2)
-			return this.refuse("comment", "a comment over a range (ODF 1.0 and 1.1 annotations mark a point)")
+
+		const thread = this.context.commentThread?.(id)
+		const registry = this.context.registry
+
+		if ((this.context.version ?? 1.3) < 1.2) {
+			if (thread !== undefined && (thread.answered || thread.parent !== undefined))
+				return this.refuse("comment", "a reply (ODF 1.0 and 1.1 annotations have no names to answer)")
+			if (!point) return this.refuse("comment", "a comment over a range (ODF 1.0 and 1.1 annotations mark a point)")
+		}
+
+		const named = (answering: string): string =>
+			this.context.commentName?.(answering, registry) ?? registry.name("__Annotation__", true)
+		const parent = thread?.parent === undefined ? undefined : named(thread.parent)
+		const loext = `${thread?.resolved === true ? ' loext:resolved="true"' : ""}${parent === undefined ? "" : ` loext:parent-name="${esc(parent)}"`}`
 
 		const { document, node } = comment
 		const author = document.attribute(node, "w:author") ?? ""
@@ -2197,7 +2819,8 @@ export class OdfEmitter {
 
 		for (let at = document.firstChildElement(node); at >= 0; at = document.nextSiblingElement(at)) blocks.push(at)
 
-		const name = point ? undefined : this.context.registry.name("__Annotation__", true)
+		// Its source's name where it had one: an office:annotation-end the save keeps, or a reply, still names it.
+		const name = thread?.answered === true || !point ? named(id) : undefined
 		const notes = this.context.notes
 		let body: string
 
@@ -2210,8 +2833,8 @@ export class OdfEmitter {
 		}
 
 		return {
-			markup: `<office:annotation${name === undefined ? "" : ` office:name="${esc(name)}"`}><dc:creator>${escText(author)}</dc:creator>${date === undefined ? "" : `<dc:date>${escText(date.replace(/Z$/u, ""))}</dc:date>`}${initials === undefined ? "" : (this.context.version ?? 1.3) >= 1.3 ? `<meta:creator-initials>${escText(initials)}</meta:creator-initials>` : `<loext:sender-initials office:process-content="false" xmlns:loext="${OdfNs.loext}">${escText(initials)}</loext:sender-initials>`}${body}</office:annotation>`,
-			name
+			markup: `<office:annotation${name === undefined ? "" : ` office:name="${esc(name)}"`}${loext === "" ? "" : `${loext} xmlns:loext="${OdfNs.loext}"`}><dc:creator>${escText(author)}</dc:creator>${date === undefined ? "" : `<dc:date>${escText(date.replace(/Z$/u, ""))}</dc:date>`}${initials === undefined ? "" : (this.context.version ?? 1.3) >= 1.3 ? `<meta:creator-initials>${escText(initials)}</meta:creator-initials>` : `<loext:sender-initials office:process-content="false" xmlns:loext="${OdfNs.loext}">${escText(initials)}</loext:sender-initials>`}${body}</office:annotation>${point && name !== undefined ? `<office:annotation-end office:name="${esc(name)}"/>` : ""}`,
+			name: point ? undefined : name
 		}
 	}
 

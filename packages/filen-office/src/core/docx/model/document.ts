@@ -1,8 +1,9 @@
+import { chartexDrawable } from "../../drawingml/chart/chartex"
 import { OpcError, Relationships, ZipError, partKey } from "../../opc/index"
 import { XmlError, parseXml, sliceClock, type Slicing, type XmlDocument } from "../../xml/index"
 import { PENDING_MEDIA, pendingMediaTarget } from "../pendingMedia"
 import type { DocxPackage } from "../package"
-import { ModelTables, buildPart, buildPartSliced, type BuildCounts, type MaxIds } from "./build"
+import { ModelTables, buildPart, buildPartSliced, type BuildCounts, type ChartexDraws, type MaxIds } from "./build"
 import {
 	readCommentsExtended,
 	readCommentsExtensible,
@@ -93,6 +94,7 @@ export interface ModelInit {
 	readonly missingParts: readonly string[]
 	readonly malformedParts: readonly string[]
 	readonly rejectedParts: readonly string[]
+	readonly chartex: ChartexDraws
 }
 
 // Pictures an editor holds that its package does not have yet (new pictures), by the part name the layout of
@@ -144,6 +146,8 @@ export class DocxModel {
 	readonly malformedParts: readonly string[]
 	// Parts referenced in a role their root element does not fit (a header that is the main document).
 	readonly rejectedParts: readonly string[]
+	// Whether a chartex part the document relates draws: parts built later (edited blocks) read its mc:Choice by it.
+	readonly chartex: ChartexDraws
 	// A derived model's pictures not in the package yet (DocumentEdits sets it).
 	pendingMedia: PendingMedia | undefined = undefined
 
@@ -185,6 +189,7 @@ export class DocxModel {
 		this.missingParts = init.missingParts
 		this.malformedParts = init.malformedParts
 		this.rejectedParts = init.rejectedParts
+		this.chartex = init.chartex
 	}
 
 	// Malformed markup was found and kept opaque: such a document is view-only.
@@ -402,6 +407,30 @@ export async function buildDocxModel(pkg: DocxPackage, options: DocxModelOptions
 	const missingParts: string[] = []
 	const malformedParts: string[] = []
 	const rejectedParts: string[] = []
+	// Per chartex part (partKey), whether it draws (chartexDrawable).
+	const chartexParts = new Map<string, boolean>()
+	const chartex: ChartexDraws = name => chartexParts.get(partKey(name)) === true
+	const judgeChartex = async (relationships: Relationships): Promise<void> => {
+		for (const relationship of relationships.all) {
+			const name = relationship.partName
+
+			if (relationship.external || name === undefined || !relationship.type.endsWith("/chartEx")) continue
+
+			const key = partKey(name)
+
+			if (chartexParts.has(key)) continue
+
+			chartexParts.set(key, false)
+
+			if (!pkg.has(name)) continue
+
+			try {
+				chartexParts.set(key, chartexDrawable(await pkg.xml(name, clock)))
+			} catch (error) {
+				if (!isDocumentError(error)) throw error
+			}
+		}
+	}
 	const load = async (name: string): Promise<LoadedPart | undefined> => {
 		if (!pkg.has(name)) {
 			missingParts.push(name)
@@ -431,6 +460,8 @@ export async function buildDocxModel(pkg: DocxPackage, options: DocxModelOptions
 			relationships = new Relationships([])
 		}
 
+		await judgeChartex(relationships)
+
 		return { name, document, relationships }
 	}
 	const readerOf = (document: XmlDocument): PartReader | Promise<PartReader> =>
@@ -439,8 +470,8 @@ export async function buildDocxModel(pkg: DocxPackage, options: DocxModelOptions
 		const index = parts.length
 		const part =
 			clock === undefined
-				? buildPart(reader, tables, index, loaded.name, loaded.relationships)
-				: await buildPartSliced(reader, tables, index, loaded.name, loaded.relationships, clock)
+				? buildPart(reader, tables, index, loaded.name, loaded.relationships, chartex)
+				: await buildPartSliced(reader, tables, index, loaded.name, loaded.relationships, clock, chartex)
 
 		parts.push(part)
 		indexByKey.set(partKey(loaded.name), index)
@@ -659,6 +690,7 @@ export async function buildDocxModel(pkg: DocxPackage, options: DocxModelOptions
 				mainReader.namespaces.elementUri(main.document.documentElement()) === STRICT_WORDPROCESSINGML),
 		missingParts,
 		malformedParts,
-		rejectedParts
+		rejectedParts,
+		chartex
 	})
 }

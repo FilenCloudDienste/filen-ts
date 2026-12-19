@@ -56,7 +56,8 @@ import { DocxAnnotationLayer, type DocxBalloonKey } from "@/features/preview/com
 import { DocxPreviewFallback } from "@/features/preview/components/docxPreviewFallback"
 import { DocxPasswordGate, type PasswordVerdict } from "@/features/preview/components/docxPasswordPrompt"
 import { DocxEditView, DocxProtectedEditView, type DocxSaveSource } from "@/features/preview/components/docxEditor"
-import { DocxFileMenu } from "@/features/preview/components/docxFileMenu"
+import { DocxFileMenu, type DocxTemplateControl } from "@/features/preview/components/docxFileMenu"
+import { docxTemplateAction, runDocxTemplateAction } from "@/features/preview/lib/docxTemplate"
 import { useLeaveViewerFullScreen } from "@/features/preview/components/commandBar.logic"
 import { onCommandBarF6, onRibbonEscape } from "@/features/office/components/ribbon/ribbonFocus"
 import { useDocxPdfExport, type DocxPdfExportTarget } from "@/features/preview/hooks/useDocxPdfExport"
@@ -155,6 +156,7 @@ function DocxViewerBody({ item, alt, variant, editing, canSaveCopy, onOpenFile }
 	const anon = usePreviewAccessMode() === "anon"
 	const archive = useProvidedPreviewOrigin() !== null
 	const origin = variant === undefined ? null : readOnlyOrigin(item, variant)
+	const template = useDocxTemplate(item, alt, canSaveCopy === true && !anon && !archive, onOpenFile)
 
 	// The worker starts while the file downloads; a buffer already cached, or a failed download, starts none.
 	// The editor lays out on this thread and needs no worker.
@@ -226,6 +228,8 @@ function DocxViewerBody({ item, alt, variant, editing, canSaveCopy, onOpenFile }
 										encrypted={key?.document.integrity}
 										context={context}
 										pdf={pdf}
+										// A password-protected Word file is a compound file: no package to retype.
+										template={key === null ? template : undefined}
 									/>
 								)
 
@@ -236,6 +240,7 @@ function DocxViewerBody({ item, alt, variant, editing, canSaveCopy, onOpenFile }
 
 								const editProps = {
 									alt,
+									template: key === null ? template : undefined,
 									encryptedFile: key === null ? undefined : ready.bytes,
 									writable: editing.writable,
 									renamed: editing.renamed,
@@ -289,6 +294,7 @@ function DocxViewerBody({ item, alt, variant, editing, canSaveCopy, onOpenFile }
 									encrypted={rtf.integrity}
 									context={{ anon, archive, linked: isLinkedEmbedItem(item), origin }}
 									pdf={pdf}
+									template={format === "odt" ? template : undefined}
 								/>
 							)
 
@@ -310,6 +316,7 @@ function DocxViewerBody({ item, alt, variant, editing, canSaveCopy, onOpenFile }
 									saveRef={editing.saveRef}
 									onAutosave={editing.onAutosave}
 									viewer={() => viewer}
+									template={format === "odt" ? template : undefined}
 								/>
 							)
 						}}
@@ -786,6 +793,57 @@ function DocxLegacyView({
 	)
 }
 
+// New document from template on a .dotx, .dotm or .ott, Save as template on a .docx, .docm or .odt: a copy of the saved
+// file beside it (the copy-name rule). A new document opens in this preview's place; a template saved is only named.
+// Offered where a copy can be saved beside the file (`canSave`).
+function useDocxTemplate(
+	item: DriveItem,
+	name: string,
+	canSave: boolean,
+	onOpenFile: ((item: DriveItem) => void) | undefined
+): DocxTemplateControl | undefined {
+	const { t } = useTranslation("preview")
+	const [pending, setPending] = useState(false)
+	const action = canSave ? docxTemplateAction(name) : undefined
+
+	if (action === undefined) {
+		return undefined
+	}
+
+	const failed = action === "fromTemplate" ? "previewDocxNewFromTemplateFailed" : "previewDocxSaveAsTemplateFailed"
+
+	return {
+		action,
+		pending,
+		onSelect: () => {
+			setPending(true)
+			void runDocxTemplateAction(item, action)
+				.catch((e: unknown) => {
+					log.error("docx", action === "fromTemplate" ? "new document from template failed" : "save as template failed", e)
+
+					return { status: "error", dto: null } as const
+				})
+				.then(outcome => {
+					if (outcome.status === "error") {
+						toast.error(outcome.dto === null ? t(failed) : errorLabel(outcome.dto))
+
+						return
+					}
+
+					if (action === "fromTemplate") {
+						toast.success(t("previewDocxCreatedFromTemplate", { name: outcome.name }))
+						onOpenFile?.(outcome.item)
+					} else {
+						toast.success(t("previewDocxSavedAsTemplate", { name: outcome.name }))
+					}
+				})
+				.finally(() => {
+					setPending(false)
+				})
+		}
+	}
+}
+
 function DocxDocumentView({
 	content,
 	alt,
@@ -793,7 +851,8 @@ function DocxDocumentView({
 	encrypted,
 	legacy,
 	context,
-	pdf
+	pdf,
+	template
 }: {
 	content: DocxContent
 	alt: string
@@ -805,9 +864,10 @@ function DocxDocumentView({
 	context: DocxOpenContext
 	// Download as ▸ PDF (absent: not offered).
 	pdf?: DocxPdfExportTarget
+	// New document from template or Save as template (absent: not offered).
+	template?: DocxTemplateControl | undefined
 }) {
 	const { t } = useTranslation("preview")
-	const pdfExport = useDocxPdfExport(pdf ?? null)
 	// A retry, or a markup mode laid out differently, opens the same content again under a fresh source (a new
 	// document on the shared worker).
 	// Opened in the device's markup (Settings, Office).
@@ -825,6 +885,19 @@ function DocxDocumentView({
 	}
 
 	const document = useDocxDocument(current.source)
+	// The content has comments or tracked changes (kept while a markup mode opens it again, whose counts come anew).
+	const [reviewed, setReviewed] = useState<{ readonly content: DocxContent; readonly reviewed: boolean } | null>(null)
+	const info = document.info
+
+	if (info !== undefined && reviewed?.content !== content) {
+		setReviewed({ content, reviewed: (info.comments ?? 0) + (info.revisions ?? 0) > 0 })
+	}
+
+	const mode = current.mode
+	// Download as ▸ PDF: the file in the Final view, or with markup as the mode shown lays it out.
+	const pdfExport = useDocxPdfExport(
+		pdf === undefined ? null : reviewed?.content === content && reviewed.reviewed ? { ...pdf, markup: () => mode } : pdf
+	)
 	const failure = docxFailure(document, content.bytes.size)
 	// A decrypted package is not on the page: docx-preview has nothing to read.
 	const file = failure?.fallback === true && format === "docx" ? content.file : null
@@ -884,7 +957,15 @@ function DocxDocumentView({
 			encrypted={encrypted}
 			legacy={legacy}
 			context={context}
-			fileMenu={pdfExport.onDownloadPdf === undefined ? undefined : <DocxFileMenu onDownloadPdf={pdfExport.onDownloadPdf} />}
+			fileMenu={
+				pdfExport.onDownloadPdf === undefined && template === undefined ? undefined : (
+					<DocxFileMenu
+						onDownloadPdf={pdfExport.onDownloadPdf}
+						pdfProtected={pdfExport.pdfProtected}
+						template={template === undefined ? undefined : { ...template, blocked: false }}
+					/>
+				)
+			}
 			prompt={pdfExport.prompt}
 		/>
 	)

@@ -1,15 +1,64 @@
 import { useEffect, useId, useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
-import { CropIcon, ImageIcon, RefreshCcwIcon, SunMediumIcon, TextQuoteIcon } from "lucide-react"
-import { oneStep, type DeckOp, type EdgeFractions, type PictureAdjust, type ShapeRef } from "@filen/office/core/presentation"
+import {
+	CropIcon,
+	FrameIcon,
+	ImageIcon,
+	PaletteIcon,
+	RatioIcon,
+	RefreshCcwIcon,
+	SunMediumIcon,
+	SwatchBookIcon,
+	TextQuoteIcon
+} from "lucide-react"
+import {
+	SHAPE_GALLERY,
+	aspectRatioOp,
+	fillOp,
+	fitOp,
+	oneStep,
+	type DeckOp,
+	type EdgeFractions,
+	type PictureAdjust,
+	type PlacedShape,
+	type ShapeGalleryGroup,
+	type ShapeRef
+} from "@filen/office/core/presentation"
 import type { PictureFormat, PresentationSessionApi } from "@filen/office/dom/presentation"
 import { selectedShapes, useShapeSelection, type SlideShape } from "@filen/office/react/presentation"
 import { FormDialog } from "@/components/dialogs/formDialog"
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuGroup,
+	DropdownMenuItem,
+	DropdownMenuLabel,
+	DropdownMenuSeparator,
+	DropdownMenuSub,
+	DropdownMenuSubContent,
+	DropdownMenuSubTrigger
+} from "@/components/ui/dropdown-menu"
 import { Field, FieldError, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
-import { RibbonButton } from "@/features/office/components/ribbon/ribbonControls"
+import { RibbonButton, RibbonMenuTrigger } from "@/features/office/components/ribbon/ribbonControls"
+import { ShapeThumbnail } from "@/features/office/components/shapeGallery"
+import { SHAPE_GROUP_KEYS, SHAPE_PRESET_LABELS } from "@/features/office/lib/shapeGallery"
+import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
+import { useThemeColors } from "@/features/presentation/components/ribbon/formatShapeDialog"
+import {
+	ASPECT_RATIOS,
+	PICTURE_STYLES,
+	RECOLOR_MODES,
+	accentRecolors,
+	pictureStyleProps,
+	recolored,
+	recolorOf,
+	type Recolor
+} from "@/features/presentation/components/ribbon/picture.logic"
+import { EffectsControl, OutlineControl } from "@/features/presentation/components/ribbon/shapeFormat"
+import { propsOp } from "@/features/presentation/components/ribbon/shapeFormat.logic"
 import { AltTextDialog } from "@/features/presentation/components/ribbon/arrange"
 import { PictureSourceMenu } from "@/features/presentation/components/ribbon/insertObjects"
 import { useRibbonDialog } from "@/features/presentation/components/ribbon/ribbonDialogs"
@@ -17,10 +66,11 @@ import { sizeGroup } from "@/features/presentation/components/ribbon/sizeControl
 import type { PresentationGroups, PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
 import type { PreviewKey } from "@/lib/i18n"
 
-// The Picture tab: corrections (brightness, contrast, transparency, grayscale), reset, Change Picture (this device or
-// the drive, keeping the box), crop by edge and alt text, on the one picture selected. Every command is one op. Crop
-// and Corrections start from the picture's own crop and adjustments (one read as they open) and send nothing when
-// left as they were.
+// The Picture tab: corrections (brightness, contrast, transparency, grayscale), Color (a colour mode or a duotone of a
+// theme colour), reset, Change Picture (this device or the drive, keeping the box), Picture Styles, Border and
+// Effects, Crop (the canvas's crop handles), crop to a shape or an aspect ratio, Fill, Fit, crop by edge and alt text,
+// on the one picture selected. Every command is one op. Each starts from the picture's own crop, adjustments and
+// image size (one read as it runs or its dialog opens) and sends nothing when it would leave them as they are.
 
 const BUTTON = 30
 const MENU = 44
@@ -30,13 +80,46 @@ function isPicture(shape: SlideShape): boolean {
 	return shape.role === "picture" && shape.lock === undefined
 }
 
-function useSelectedPicture(editor: PresentationRibbonEditor): { readonly target: ShapeRef; readonly shape: SlideShape } | undefined {
+interface SelectedPicture {
+	readonly target: ShapeRef
+	readonly shape: SlideShape
+}
+
+function useSelectedPicture(editor: PresentationRibbonEditor): SelectedPicture | undefined {
 	const state = useShapeSelection(editor.selection)
 	const selected = selectedShapes(editor.render, state)
 	const only = selected.length === 1 && selected[0]?.role === "picture" ? selected[0] : undefined
 	const slide = editor.render?.ref
 
 	return only === undefined || slide === undefined ? undefined : { target: { slide, id: only.id }, shape: only }
+}
+
+// The picture as the crop commands take it.
+function placedPicture(shape: SlideShape): PlacedShape {
+	return {
+		id: shape.id,
+		xfrm: shape.xfrm,
+		...(shape.locks === undefined ? {} : { locks: shape.locks }),
+		...(shape.space === undefined ? {} : { space: shape.space })
+	}
+}
+
+// Runs the op `make` builds from the picture's format, read first (a read that fails runs nothing).
+function withFormat(
+	editor: PresentationRibbonEditor,
+	picture: SelectedPicture | undefined,
+	make: (format: PictureFormat) => DeckOp | undefined
+): void {
+	if (picture === undefined) return
+
+	void editor.session.pictureFormat(picture.target).then(
+		format => {
+			const op = make(format)
+
+			if (op !== undefined) void editor.command(op)
+		},
+		() => undefined
+	)
 }
 
 // A percentage field's value (a decimal comma taken as a point), or undefined outside [min, max].
@@ -297,13 +380,308 @@ function CorrectionsDialog({
 	)
 }
 
-function PictureControls({ editor, group }: { editor: PresentationRibbonEditor; group: "adjust" | "arrange" }) {
+// Color: PowerPoint's Recolor row (no recolor, grayscale, sepia, washout, black and white) and the dark and light
+// variations of each accent, each replacing the picture's colour mode.
+function ColorMenu({ editor, picture }: { editor: PresentationRibbonEditor; picture: SelectedPicture | undefined }) {
+	const { t } = useTranslation("preview")
+	const focus = useCommandMenuFocus()
+	const { odp, base } = useThemeColors(editor)
+	const modes = RECOLOR_MODES.filter(recolor => !odp || recolor.odp)
+	const variations = odp ? [] : accentRecolors(base.filter(swatch => swatch.key.startsWith("theme:accent")))
+	const pick = (recolor: Recolor): void => {
+		focus.ran()
+		withFormat(editor, picture, format => {
+			if (picture === undefined || recolorOf(format.adjust, [recolor]) === recolor.id) return undefined
+
+			return { family: "picture", kind: "adjust", target: picture.target, adjust: recolored(format.adjust, recolor) }
+		})
+	}
+
+	return (
+		<DropdownMenu
+			onOpenChange={focus.opened}
+			onOpenChangeComplete={focus.closed}
+		>
+			<RibbonMenuTrigger
+				label={t("previewPptxPictureColor")}
+				icon={<PaletteIcon />}
+				disabled={picture === undefined}
+			/>
+			<DropdownMenuContent
+				finalFocus={focus.finalFocus}
+				data-preview-surface
+				className="max-h-[min(32rem,70dvh)] w-auto"
+			>
+				<DropdownMenuGroup>
+					<DropdownMenuLabel>{t("previewPptxPictureRecolor")}</DropdownMenuLabel>
+					{modes.map(recolor => (
+						<DropdownMenuItem
+							key={recolor.id}
+							className="text-xs"
+							onClick={() => {
+								pick(recolor)
+							}}
+						>
+							{t(recolor.label)}
+						</DropdownMenuItem>
+					))}
+				</DropdownMenuGroup>
+				{variations.length === 0 ? null : (
+					<>
+						<DropdownMenuSeparator />
+						<DropdownMenuGroup>
+							<DropdownMenuLabel>{t("previewPptxPictureRecolorVariations")}</DropdownMenuLabel>
+							<div className="grid grid-cols-6 gap-0.5 px-1 pb-1">
+								{variations.map(recolor => {
+									const rgb = `#${recolor.color.rgb}`
+									const color = t(recolor.color.label.name)
+									const label =
+										recolor.variation === "dark"
+											? t("previewPptxPictureRecolorDark", { color })
+											: t("previewPptxPictureRecolorLight", { color })
+
+									return (
+										<DropdownMenuItem
+											key={recolor.id}
+											aria-label={label}
+											title={label}
+											className="justify-center p-1"
+											onClick={() => {
+												pick(recolor)
+											}}
+										>
+											<span
+												aria-hidden="true"
+												className="h-5 w-7 rounded-sm border"
+												style={{
+													background:
+														recolor.variation === "dark"
+															? `linear-gradient(90deg, color-mix(in srgb, ${rgb} 55%, black), white)`
+															: `linear-gradient(90deg, black, color-mix(in srgb, ${rgb} 45%, white))`
+												}}
+											/>
+										</DropdownMenuItem>
+									)
+								})}
+							</div>
+						</DropdownMenuGroup>
+					</>
+				)}
+			</DropdownMenuContent>
+		</DropdownMenu>
+	)
+}
+
+// The Picture Styles gallery: a frame, a shadow, soft edges or a reflection, some with an outline of their own.
+function StylesMenu({ editor, picture }: { editor: PresentationRibbonEditor; picture: SelectedPicture | undefined }) {
+	const { t } = useTranslation("preview")
+	const focus = useCommandMenuFocus()
+	const odp = editor.info.format === "odp"
+	const styles = PICTURE_STYLES.filter(style => !odp || style.odp)
+
+	return (
+		<DropdownMenu
+			onOpenChange={focus.opened}
+			onOpenChangeComplete={focus.closed}
+		>
+			<RibbonMenuTrigger
+				label={t("previewPptxPictureStyles")}
+				icon={<SwatchBookIcon />}
+				disabled={picture === undefined}
+			/>
+			<DropdownMenuContent
+				finalFocus={focus.finalFocus}
+				data-preview-surface
+				className="max-h-[min(32rem,70dvh)]"
+			>
+				{styles.map(style => (
+					<DropdownMenuItem
+						key={style.id}
+						className="text-xs"
+						onClick={() => {
+							focus.ran()
+
+							const op =
+								picture === undefined
+									? undefined
+									: propsOp(picture.target.slide, [picture.target.id], pictureStyleProps(style, odp))
+
+							if (op !== undefined) void editor.command(op)
+						}}
+					>
+						{t(style.label)}
+					</DropdownMenuItem>
+				))}
+			</DropdownMenuContent>
+		</DropdownMenu>
+	)
+}
+
+// The crop commands beside Crop: to a shape (an ODP picture is a frame, its box its only outline), to an aspect ratio,
+// Fill, Fit, and by edge in a dialog.
+function CropMenu({
+	editor,
+	picture,
+	onEdges
+}: {
+	editor: PresentationRibbonEditor
+	picture: SelectedPicture | undefined
+	onEdges: () => void
+}) {
+	const { t } = useTranslation("preview")
+	const focus = useCommandMenuFocus()
+	const odp = editor.info.format === "odp"
+	const groups = (Object.keys(SHAPE_GALLERY) as ShapeGalleryGroup[]).filter(group => group !== "lines")
+	const framed = (make: (shape: PlacedShape, format: PictureFormat) => DeckOp | undefined): void => {
+		focus.ran()
+		withFormat(editor, picture, format => (picture === undefined ? undefined : make(placedPicture(picture.shape), format)))
+	}
+	const slide = picture?.target.slide
+
+	return (
+		<DropdownMenu
+			onOpenChange={focus.opened}
+			onOpenChangeComplete={focus.closed}
+		>
+			<RibbonMenuTrigger
+				label={t("previewPptxPictureCropOptions")}
+				icon={<RatioIcon />}
+				disabled={picture === undefined || slide === undefined}
+			/>
+			<DropdownMenuContent
+				finalFocus={focus.finalFocus}
+				data-preview-surface
+			>
+				{odp ? null : (
+					<DropdownMenuSub>
+						<DropdownMenuSubTrigger>{t("previewPptxPictureCropToShape")}</DropdownMenuSubTrigger>
+						<DropdownMenuSubContent
+							data-preview-surface
+							className="max-h-96 w-[19.5rem] overflow-y-auto"
+						>
+							{groups.map((group, index) => (
+								<DropdownMenuGroup key={group}>
+									{index === 0 ? null : <DropdownMenuSeparator />}
+									<DropdownMenuLabel>{t(SHAPE_GROUP_KEYS[group])}</DropdownMenuLabel>
+									<div className="grid grid-cols-9 gap-0.5 px-1 pb-1">
+										{SHAPE_GALLERY[group].map(preset => {
+											const label = t(SHAPE_PRESET_LABELS[preset])
+
+											return (
+												<DropdownMenuItem
+													key={preset}
+													aria-label={label}
+													title={label}
+													className="size-8 justify-center p-0"
+													onClick={() => {
+														focus.ran()
+
+														const op =
+															picture === undefined
+																? undefined
+																: propsOp(picture.target.slide, [picture.target.id], {
+																		geometry: { kind: "preset", preset, guides: [] }
+																	})
+
+														if (op !== undefined) void editor.command(op)
+													}}
+												>
+													<ShapeThumbnail preset={preset} />
+												</DropdownMenuItem>
+											)
+										})}
+									</div>
+								</DropdownMenuGroup>
+							))}
+						</DropdownMenuSubContent>
+					</DropdownMenuSub>
+				)}
+				<DropdownMenuSub>
+					<DropdownMenuSubTrigger>{t("previewPptxPictureAspectRatio")}</DropdownMenuSubTrigger>
+					<DropdownMenuSubContent
+						data-preview-surface
+						className="max-h-[min(32rem,70dvh)]"
+					>
+						{ASPECT_RATIOS.map(([width, height]) => (
+							<DropdownMenuItem
+								key={`${String(width)}:${String(height)}`}
+								className="text-xs"
+								onClick={() => {
+									framed((shape, format) =>
+										slide === undefined
+											? undefined
+											: aspectRatioOp(slide, shape, format.crop, format.size, width, height)
+									)
+								}}
+							>
+								{t("previewPptxPictureAspectRatioItem", { width, height })}
+							</DropdownMenuItem>
+						))}
+					</DropdownMenuSubContent>
+				</DropdownMenuSub>
+				<DropdownMenuItem
+					className="text-xs"
+					onClick={() => {
+						framed((shape, format) => (slide === undefined ? undefined : fillOp(slide, shape, format.crop, format.size)))
+					}}
+				>
+					{t("previewPptxPictureFill")}
+				</DropdownMenuItem>
+				<DropdownMenuItem
+					className="text-xs"
+					onClick={() => {
+						framed((shape, format) => (slide === undefined ? undefined : fitOp(slide, shape, format.crop, format.size)))
+					}}
+				>
+					{t("previewPptxPictureFit")}
+				</DropdownMenuItem>
+				<DropdownMenuSeparator />
+				<DropdownMenuItem
+					className="text-xs"
+					onClick={() => {
+						focus.ran()
+						onEdges()
+					}}
+				>
+					{t("previewPptxPictureCropEdges")}
+				</DropdownMenuItem>
+			</DropdownMenuContent>
+		</DropdownMenu>
+	)
+}
+
+function StyleControls({ editor }: { editor: PresentationRibbonEditor }) {
+	const picture = useSelectedPicture(editor)
+
+	return (
+		<>
+			<StylesMenu
+				editor={editor}
+				picture={picture}
+			/>
+			<OutlineControl
+				editor={editor}
+				targets={isPicture}
+				label="previewPptxPictureBorder"
+			/>
+			<EffectsControl
+				editor={editor}
+				targets={isPicture}
+				label="previewPptxPictureEffects"
+			/>
+		</>
+	)
+}
+
+function PictureControls({ editor, group }: { editor: PresentationRibbonEditor; group: "adjust" | "crop" }) {
 	const { t } = useTranslation("preview")
 	const picture = useSelectedPicture(editor)
 	const dialog = useRibbonDialog(editor)
 	const run = (op: DeckOp): void => {
 		void editor.command(op)
 	}
+	const state = useShapeSelection(editor.selection)
+	const cropping = picture !== undefined && state.cropping?.id === picture.target.id
 	const open = (kind: "crop" | "corrections" | "alt"): void => {
 		if (picture === undefined) return
 
@@ -365,6 +743,10 @@ function PictureControls({ editor, group }: { editor: PresentationRibbonEditor; 
 							open("corrections")
 						}}
 					/>
+					<ColorMenu
+						editor={editor}
+						picture={picture}
+					/>
 					{picture === undefined ? (
 						<RibbonButton
 							label={t("previewPptxPictureChange")}
@@ -401,8 +783,33 @@ function PictureControls({ editor, group }: { editor: PresentationRibbonEditor; 
 					<RibbonButton
 						label={t("previewPptxPictureCrop")}
 						icon={<CropIcon />}
-						disabled={picture === undefined}
+						disabled={picture === undefined || picture.shape.locks?.noResize === true}
+						pressed={cropping}
 						onClick={() => {
+							if (picture === undefined) return
+
+							if (cropping) {
+								editor.selection.endCrop()
+
+								return
+							}
+
+							const { target } = picture
+							const { session } = editor
+							const read = (): Promise<EdgeFractions | undefined> => session.pictureFormat(target).then(format => format.crop)
+
+							void read().then(
+								crop => {
+									editor.selection.crop(target.id, crop, read)
+								},
+								() => undefined
+							)
+						}}
+					/>
+					<CropMenu
+						editor={editor}
+						picture={picture}
+						onEdges={() => {
 							open("crop")
 						}}
 					/>
@@ -433,7 +840,7 @@ export const pictureGroups: PresentationGroups = context => {
 			id: "adjust",
 			label: t("previewPptxPictureAdjust", { ns: "preview" }),
 			icon: SunMediumIcon,
-			width: 2 * BUTTON + MENU,
+			width: 2 * BUTTON + 2 * MENU,
 			priority: 3,
 			content: (
 				<PictureControls
@@ -443,15 +850,23 @@ export const pictureGroups: PresentationGroups = context => {
 			)
 		},
 		{
+			id: "pictureStyles",
+			label: t("previewPptxPictureStyles", { ns: "preview" }),
+			icon: FrameIcon,
+			width: 3 * MENU,
+			priority: 4,
+			content: <StyleControls editor={editor} />
+		},
+		{
 			id: "crop",
 			label: t("previewPptxPictureCrop", { ns: "preview" }),
 			icon: CropIcon,
-			width: 2 * BUTTON,
+			width: 2 * BUTTON + MENU,
 			priority: 4,
 			content: (
 				<PictureControls
 					editor={editor}
-					group="arrange"
+					group="crop"
 				/>
 			)
 		},

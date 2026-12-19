@@ -64,7 +64,7 @@ describe("presentation transfer rule", () => {
 			s: 1,
 			id: 1,
 			method: "textSeed",
-			value: { shape: target, revision: 1, body, resolved: [], page, layout, matrix: [1, 0, 0, 1, 0, 0] }
+			value: { shape: target, revision: 1, body, chain: [], resolved: [], page, layout, matrix: [1, 0, 0, 1, 0, 0] }
 		})
 
 		expect(dash.byteLength).toBe(16)

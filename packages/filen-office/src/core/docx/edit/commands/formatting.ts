@@ -206,6 +206,15 @@ export type FormattingCommand =
 			readonly contextualSpacing?: boolean
 			readonly outlineLevel?: number
 	  }
+	// Word's Left-to-Right and Right-to-Left Text Direction buttons: the paragraphs' direction (w:bidi); alignment
+	// stays logical, so a paragraph aligned to its start moves to the other edge.
+	| { readonly type: "paragraph.leftToRight" }
+	| { readonly type: "paragraph.rightToLeft" }
+	// Word's Language dialog (Set Proofing Language): the text's language (w:lang, in the slot of the language's
+	// script: w:bidi for complex scripts, w:eastAsia for East Asian ones, else w:val) and, when given, whether
+	// spelling skips it (w:noProof); either alone, as Word applies its checkbox without a language.
+	| { readonly type: "language.set"; readonly language: string; readonly noProof?: boolean }
+	| { readonly type: "language.set"; readonly language?: undefined; readonly noProof: boolean }
 	// Word's Borders button: each side given gets that border, or none (null); the other sides stay.
 	| ({ readonly type: "paragraph.borders" } & { readonly [Side in DocxParagraphBorderSide]?: DocxParagraphBorder | null })
 	// Word's Shading button: the paragraphs' background.
@@ -270,6 +279,9 @@ export const FORMATTING_COMMANDS: readonly DocxCommandInfo<FormattingCommand["ty
 	{ type: "paragraph.hangingIndent", labelKey: "docx.paragraph.hangingIndent", icon: "indent", group: "paragraph", ...story },
 	{ type: "paragraph.tabs", labelKey: "docx.paragraph.tabs", icon: "tab-stops", group: "paragraph", ...story },
 	{ type: "paragraph.flow", labelKey: "docx.paragraph.flow", icon: "paragraph-flow", group: "paragraph", ...story },
+	{ type: "paragraph.leftToRight", labelKey: "docx.paragraph.leftToRight", icon: "left-to-right", group: "paragraph", ...story },
+	{ type: "paragraph.rightToLeft", labelKey: "docx.paragraph.rightToLeft", icon: "right-to-left", group: "paragraph", ...story },
+	{ type: "language.set", labelKey: "docx.language.set", icon: "language", group: "format", ...story },
 	{ type: "paragraph.borders", labelKey: "docx.paragraph.borders", icon: "borders", group: "paragraph", ...story },
 	{
 		type: "paragraph.shading",
@@ -408,7 +420,12 @@ export function shadingFillArgs(value: object): DocxShadingFill | undefined {
 }
 
 const BORDER_STYLES = new Set<string>(DOCX_BORDER_STYLES)
-const FLOW_FLAGS = ["keepNext", "keepLines", "pageBreakBefore", "widowControl", "contextualSpacing"] as const
+// The flags paragraph.flow sets.
+export const PARAGRAPH_FLOW_FLAGS = ["keepNext", "keepLines", "pageBreakBefore", "widowControl", "contextualSpacing"] as const
+
+// A BCP 47 language tag as w:lang holds one (ST_Lang): Word keeps at most 84 characters.
+const LANGUAGE_TAG = /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/
+const MAX_LANGUAGE_TAG = 84
 
 function borderArg(value: object, key: string): { readonly ok: boolean; readonly value?: DocxParagraphBorder | null } {
 	const border = field(value, key)
@@ -528,7 +545,7 @@ export const parseFormattingCommand: DocxCommandParser<FormattingCommand> = (typ
 		case "paragraph.flow": {
 			const out: Record<string, boolean | number> = {}
 
-			for (const flag of FLOW_FLAGS) {
+			for (const flag of PARAGRAPH_FLOW_FLAGS) {
 				const parsed = optional(value, flag, boolArg)
 
 				if (!parsed.ok) return undefined
@@ -553,6 +570,21 @@ export const parseFormattingCommand: DocxCommandParser<FormattingCommand> = (typ
 			}
 
 			return Object.keys(out).length === 0 ? undefined : { type, ...out }
+		}
+		case "language.set": {
+			const language = optional(value, "language", (input, key) => {
+				const tag = stringArg(input, key, MAX_LANGUAGE_TAG, 2)
+
+				return tag !== undefined && LANGUAGE_TAG.test(tag) ? tag : undefined
+			})
+			const noProof = optional(value, "noProof", boolArg)
+
+			if (!language.ok || !noProof.ok) return undefined
+			if (language.value === undefined) return noProof.value === undefined ? undefined : { type, noProof: noProof.value }
+
+			return noProof.value === undefined
+				? { type, language: language.value }
+				: { type, language: language.value, noProof: noProof.value }
 		}
 		case "paragraph.shading": {
 			const fill = shadingFillArgs(value)

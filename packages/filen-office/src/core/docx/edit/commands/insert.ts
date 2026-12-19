@@ -14,6 +14,8 @@ export type InsertCommand =
 	| { readonly type: "link.set"; readonly heading: number; readonly text?: string }
 	| { readonly type: "link.remove" }
 	| { readonly type: "insert.pageBreak" }
+	// Word's Column Break: the text after it starts the next column (the next page in a single-column section).
+	| { readonly type: "insert.columnBreak" }
 	| { readonly type: "insert.lineBreak" }
 	// Word's horizontal line: an empty paragraph with a bottom border (AutoFormat's "---").
 	| { readonly type: "insert.horizontalLine" }
@@ -44,6 +46,7 @@ export const INSERT_COMMANDS: readonly DocxCommandInfo<InsertCommand["type"]>[] 
 		write: true,
 		scope: "story"
 	},
+	{ type: "insert.columnBreak", labelKey: "docx.insert.columnBreak", icon: "column-break", group: "insert", write: true, scope: "story" },
 	{ type: "insert.lineBreak", labelKey: "docx.insert.lineBreak", icon: "line-break", group: "insert", write: true, scope: "story" },
 	{
 		type: "insert.horizontalLine",

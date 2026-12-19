@@ -1,3 +1,6 @@
+import type { TextWarp } from "../../drawingml/displayList"
+import { drawingReader } from "../../drawingml/reader"
+import { readWarp, warpApproximated } from "../../drawingml/warp"
 import type { DocxModel } from "../model/document"
 import type { AnchorPosition, DrawingInfo, VmlInfo, WrapType } from "../model/drawings"
 import { Item, RevisionView } from "../model/kinds"
@@ -7,6 +10,7 @@ import type { PictureBullet } from "../numbering/numbering"
 import { ommlToMathTree, type MathElement, type OmmlRevisionView } from "../../math/index"
 import { ref } from "./edits"
 import { mathBox } from "./math"
+import { verticalTurn } from "./turns"
 import { emu, points } from "./units"
 
 // Everything layout places as a box: drawings, VML, equations and note separators. Drawing content is
@@ -93,6 +97,8 @@ export class ObjectTable {
 	readonly insets: (readonly number[] | undefined)[] = []
 	// How a text box's text runs (wps:bodyPr@vert, ST_TextVerticalType), undefined for horizontal text.
 	readonly verticals: (string | undefined)[] = []
+	// A text box's WordArt warp (wps:bodyPr a:prstTxWarp), undefined for none.
+	readonly warps: (TextWarp | undefined)[] = []
 	// Equations measured while a font was still loading: measured again once fonts are in.
 	readonly provisional = new Set<number>()
 	private readonly byItem = new Map<number, number>()
@@ -166,7 +172,8 @@ export class ObjectTable {
 		float: FloatSpec | undefined,
 		textboxes: readonly number[] | undefined,
 		insets: readonly number[] | undefined,
-		vertical?: string
+		vertical?: string,
+		warp?: TextWarp
 	): number {
 		const id = this.count++
 
@@ -181,6 +188,7 @@ export class ObjectTable {
 		this.textboxes.push(textboxes)
 		this.insets.push(insets)
 		this.verticals.push(vertical)
+		this.warps.push(warp)
 
 		if (item >= 0) this.byItem.set(ref(part, item), id)
 
@@ -209,11 +217,26 @@ export class ObjectTable {
 				this.floats[id] = undefined
 				this.textboxes[id] = undefined
 				this.insets[id] = undefined
+				this.warps[id] = undefined
 				this.provisional.delete(id)
 			}
 
 			this.byPart.delete(part)
 		}
+	}
+
+	// The name text box `id`'s warp is reported under where it is drawn only approximately: sideways text (drawn
+	// straight), an unknown preset, or one affine map fitted to curved or non-parallel paths; undefined for none.
+	warpApproximation(id: number): string | undefined {
+		const warp = this.warps[id]
+
+		if (warp === undefined) return undefined
+
+		const insets = this.insets[id]
+		const width = (this.widths[id] ?? 0) - (insets?.[0] ?? 0) - (insets?.[2] ?? 0)
+		const height = (this.heights[id] ?? 0) - (insets?.[1] ?? 0) - (insets?.[3] ?? 0)
+
+		return verticalTurn(this.verticals[id]) !== 0 || warpApproximated(warp, width, height) ? `prstTxWarp:${warp.preset}` : undefined
 	}
 
 	// The parts holding objects not released.
@@ -383,6 +406,13 @@ function drawingInsets(part: StoryPart, drawing: DrawingInfo): number[] {
 	return [inset("lIns", 91440), inset("tIns", 45720), inset("rIns", 91440), inset("bIns", 45720)]
 }
 
+// The text box's WordArt warp (wps:bodyPr a:prstTxWarp, ECMA-376 §20.1.9.19), undefined for none.
+function drawingWarp(part: StoryPart, drawing: DrawingInfo): TextWarp | undefined {
+	const bodyPr = drawing.graphicData < 0 ? -1 : part.reader.descendant(drawing.graphicData, Ns.Wps, "bodyPr")
+
+	return bodyPr < 0 ? undefined : readWarp(drawingReader(part.document, part.reader.namespaces), bodyPr)
+}
+
 // wps:bodyPr@vert (ST_TextVerticalType, ECMA-376 §20.1.10.83): how the text box's text runs, undefined for "horz".
 function drawingVertical(part: StoryPart, drawing: DrawingInfo): string | undefined {
 	const reader = part.reader
@@ -521,6 +551,32 @@ function equationSize(
 	return { width: box.width, height: box.ascent + box.descent, ascent: box.ascent }
 }
 
+// The width (px) an inline drawing or VML object at `item` takes on its line, its effect extent included, as objectAt
+// sizes it without a sizer; 0 for a floating, hidden or unknown one. Registers nothing.
+export function inlineObjectWidth(model: DocxModel, part: StoryPart, item: number): number {
+	const kind = part.kinds[item]
+
+	if (kind === Item.Drawing) {
+		const drawing = model.drawings[part.aux[item] ?? -1]
+
+		if (drawing === undefined || drawing.hidden || drawingFloat(drawing, part) !== undefined) return 0
+
+		return emu(drawing.width + drawing.effectLeft + drawing.effectRight)
+	}
+
+	if (kind !== Item.VmlPicture && kind !== Item.EmbeddedObject) return 0
+
+	const vml = model.vml[part.aux[item] ?? -1]
+
+	if (vml === undefined) return 0
+
+	const style = vmlStyle(vml.shape < 0 ? undefined : part.reader.attr(vml.shape, Ns.None, "style"))
+
+	if (style.get("visibility") === "hidden" || style.get("display") === "none" || style.get("position") === "absolute") return 0
+
+	return vmlLength(style.get("width")) ?? 0
+}
+
 export interface PlacedObject {
 	readonly id: number
 	readonly width: number
@@ -580,7 +636,8 @@ export function objectAt(
 			float,
 			textboxes,
 			textboxes === undefined ? undefined : drawingInsets(part, drawing),
-			textboxes === undefined ? undefined : drawingVertical(part, drawing)
+			textboxes === undefined ? undefined : drawingVertical(part, drawing),
+			textboxes === undefined ? undefined : drawingWarp(part, drawing)
 		)
 
 		return { id, width, height, ascent: custom?.ascent ?? height, anchored }

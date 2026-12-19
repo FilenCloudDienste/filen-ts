@@ -2,12 +2,12 @@ import { useEffect, useEffectEvent, useRef, useState, type ReactNode, type RefOb
 import { useTranslation } from "react-i18next"
 import type { SheetRange } from "@filen/office/core/sheet"
 import type { SheetGridHandle, SheetGridState } from "@filen/office/react/sheet"
-import { SheetChart, type ChartEditType, type SheetChartEdit, type SheetChartSource } from "@filen/office/react/sheet/charts"
+import { SheetChart, type SheetChartEdit, type SheetChartSource, type SheetChartType } from "@filen/office/react/sheet/charts"
 import type { SheetDrawingObject } from "@filen/office/react/sheet/drawings"
 import { ContextMenuItem, ContextMenuSub, ContextMenuSubContent, ContextMenuSubTrigger } from "@/components/ui/context-menu"
 import { ChartPanel, type ChartPanelState } from "@/features/spreadsheet/charts/chartPanel"
 import { ChartSheetView } from "@/features/spreadsheet/charts/chartSheetView"
-import { CHART_TYPES } from "@/features/spreadsheet/charts/chartPanel.logic"
+import { SHEET_CHART_TYPES } from "@/features/spreadsheet/charts/chartPanel.logic"
 import { registerChartInsert } from "@/features/spreadsheet/charts/chartRequests"
 import type { SheetBodyExtension } from "@/features/spreadsheet/components/sheetExtension"
 import type { SheetHandle } from "@/features/spreadsheet/hooks/useSheetSession"
@@ -140,7 +140,11 @@ export function useSheetCharts({ grid, gridRef, handle, canEdit, text }: SheetCh
 		session.query("chart.get", { sheet: open.sheet, part: open.part }).then(
 			got => {
 				if (!cancelled)
-					setPanelState(got === null ? { status: "gone" } : { status: "ready", info: got.info, readOnly: got.refusal !== null })
+					setPanelState(
+						got === null
+							? { status: "gone" }
+							: { status: "ready", info: got.info, readOnly: got.refusal !== null, lookFixed: got.lookFixed }
+					)
 			},
 			() => {
 				if (!cancelled) setPanelState({ status: "gone" })
@@ -162,7 +166,7 @@ export function useSheetCharts({ grid, gridRef, handle, canEdit, text }: SheetCh
 		if (object.chartPart !== undefined && object.kind === "chart") openPart(object.chartPart)
 	}
 
-	const insert = async (type: ChartEditType): Promise<void> => {
+	const insert = async (type: SheetChartType): Promise<void> => {
 		const sheet = grid.sheet
 		let range = grid.selection.ranges[0]
 
@@ -189,7 +193,7 @@ export function useSheetCharts({ grid, gridRef, handle, canEdit, text }: SheetCh
 	}
 
 	// The toolbar's Insert menu asks for a chart of the selection.
-	const onRequest = useEffectEvent((type: ChartEditType) => {
+	const onRequest = useEffectEvent((type: SheetChartType) => {
 		if (insertable) void insert(type)
 	})
 
@@ -266,7 +270,7 @@ export function useSheetCharts({ grid, gridRef, handle, canEdit, text }: SheetCh
 						<ContextMenuSub>
 							<ContextMenuSubTrigger>{t("previewSheetChartInsertMenu")}</ContextMenuSubTrigger>
 							<ContextMenuSubContent>
-								{CHART_TYPES.map(type => (
+								{SHEET_CHART_TYPES.map(type => (
 									<ContextMenuItem
 										key={type.value}
 										onClick={() => {

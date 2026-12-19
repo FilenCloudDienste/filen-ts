@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest"
-import { ItemFloat, ItemInt, ItemKind, pathGradientCircle, rgbaHex, type Paint } from "../core/drawingml/displayList"
+import { ItemFloat, ItemInt, ItemKind, pathGradientCircle, rgbaHex, type Paint, type TextWarp } from "../core/drawingml/displayList"
 import type { DrawingData } from "../core/drawingml/data"
 import { drawingReader } from "../core/drawingml/reader"
 import { renderSlide } from "../core/presentation/render/slide"
 import { pickColor } from "../core/presentation/render/smartartText"
-import { fitTextWarp, readTextWarp, warpPaths, type TextWarp } from "../core/presentation/render/warp"
+import { fitTextWarp, listedStyles, readTextWarp, warpPaths, type WarpFit } from "../core/drawingml/warp"
 import type { ShapeNode } from "../core/presentation/model"
 import type { RenderEffects } from "../core/presentation/output"
 import { parseXml, type XmlDocument } from "../core/xml/index"
@@ -43,6 +43,10 @@ function apply(matrix: readonly number[], x: number, y: number): [number, number
 
 function warp(preset: string, adjust: Record<string, number> = {}): TextWarp {
 	return { preset, adjust: new Map(Object.entries(adjust)) }
+}
+
+function fitPage(warp: TextWarp, page: ReturnType<typeof fixtureTextPage>, width: number, height: number): WarpFit | undefined {
+	return fitTextWarp(warp, page.page, 0, page.page.lineCount, listedStyles(page.styles), width, height)
 }
 
 // Two fixture lines: "abcdefghij" (90 px) and "abcde" (45 px), 24 px each, so the extent is 90 × 48 px.
@@ -88,7 +92,7 @@ describe("WordArt text warps", () => {
 	})
 
 	it("stretches textPlain text over the whole text box, its extent's corners onto the box's", () => {
-		const fit = fitTextWarp(warp("textPlain"), PAGE.page, PAGE.styles, 200, 100)
+		const fit = fitPage(warp("textPlain"), PAGE, 200, 100)
 
 		expect(fit?.approximate).toBe(false)
 		expect(apply(fit?.matrix ?? [], 0, 0).map(value => Math.round(value * 1000) / 1000)).toEqual([0, 0])
@@ -96,7 +100,7 @@ describe("WordArt text warps", () => {
 	})
 
 	it("shears textPlain with adj 70000 into its parallelogram: the top from l to 0.6 w, the bottom from 0.4 w to r", () => {
-		const fit = fitTextWarp(warp("textPlain", { adj: 70000 }), PAGE.page, PAGE.styles, 200, 100)
+		const fit = fitPage(warp("textPlain", { adj: 70000 }), PAGE, 200, 100)
 		const round = (point: [number, number]): number[] => point.map(value => Math.round(value * 1000) / 1000)
 
 		expect(fit?.approximate).toBe(false)
@@ -107,7 +111,7 @@ describe("WordArt text warps", () => {
 	})
 
 	it("sits textArchUp text on the arc: its bottom centre at the apex for centred text, level there, reported as approximated", () => {
-		const fit = fitTextWarp(warp("textArchUp"), fixtureTextPage(["abcdefghij"]).page, fixtureTextPage(["abcdefghij"]).styles, 90, 60)
+		const fit = fitPage(warp("textArchUp"), fixtureTextPage(["abcdefghij"]), 90, 60)
 		const [x, y] = apply(fit?.matrix ?? [], 45, 24)
 
 		expect(fit?.approximate).toBe(true)
@@ -142,7 +146,7 @@ describe("WordArt text warps", () => {
 		for (let run = 0; run < 5; run++) {
 			const start = cpuMs()
 
-			for (let k = 0; k < 100; k++) fitTextWarp(warp(k % 2 === 0 ? "textArchUp" : "textWave1"), PAGE.page, PAGE.styles, 200 + k, 100)
+			for (let k = 0; k < 100; k++) fitPage(warp(k % 2 === 0 ? "textArchUp" : "textWave1"), PAGE, 200 + k, 100)
 
 			runs.push((cpuMs() - start) / 100)
 		}

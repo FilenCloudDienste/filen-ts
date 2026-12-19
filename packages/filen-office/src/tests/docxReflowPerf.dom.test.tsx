@@ -22,6 +22,7 @@ const DOCUMENT: DocxDocument = {
 	pages: [],
 	pageCount: 0,
 	tables: { styles: [], decorations: [], links: [] },
+	pageColor: "",
 	session: SESSION,
 	media: new DocxMediaCache(SESSION),
 	error: undefined

@@ -113,3 +113,72 @@ export function insertSheetBefore(model: SheetGridModel, name: string): Promise<
 
 	return addSheetAndShow(model, index < 0 ? { type: "sheet.add", name } : { type: "sheet.add", name, index })
 }
+
+// Where a tab dragged over the bar would land: before or after the tab `sheet`.
+export interface TabDrop {
+	readonly sheet: SheetId
+	readonly after: boolean
+}
+
+// Whether two landing points are one: both none, or the same side of the same tab.
+export function sameDrop(a: TabDrop | null, b: TabDrop | null): boolean {
+	if (a === null || b === null) return a === b
+
+	return a.sheet === b.sheet && a.after === b.after
+}
+
+// Where a tab dropped on `over` goes (before it, or after it when `after`): the position in the sheet order, hidden
+// sheets counted, the dropped sheet still in its place.
+export function dropPoint(sheets: readonly SheetSummary[], over: SheetId, after: boolean): number | null {
+	const index = sheets.findIndex(entry => entry.id === over)
+
+	return index < 0 ? null : after ? index + 1 : index
+}
+
+// The command a tab dragged to `point` (dropPoint) runs: the sheet moved there, or a copy of it put there (Ctrl-drag,
+// Option-drag on a Mac). Null when the sheet would stay where it is.
+export function dropCommand(sheets: readonly SheetSummary[], sheet: SheetId, point: number, copy: boolean): SheetCommand | null {
+	const from = sheets.findIndex(entry => entry.id === sheet)
+
+	if (from < 0 || point < 0 || point > sheets.length) {
+		return null
+	}
+
+	if (copy) {
+		return { type: "sheet.duplicate", sheet, index: point }
+	}
+
+	// Its place in the order once taken out of where it was.
+	const to = point > from ? point - 1 : point
+
+	return to === from ? null : { type: "sheet.move", sheet, to }
+}
+
+// The sheets a click on `clicked` groups with the one shown: Shift takes every visible sheet between them, Ctrl
+// (Command on a Mac) adds or takes out the one clicked (never the one shown), as Excel's and Calc's tabs do.
+export function clickedGroup(
+	shown: readonly SheetSummary[],
+	group: readonly SheetId[],
+	active: SheetId,
+	clicked: SheetId,
+	mode: "range" | "toggle"
+): SheetId[] {
+	if (mode === "range") {
+		const a = shown.findIndex(entry => entry.id === active)
+		const b = shown.findIndex(entry => entry.id === clicked)
+
+		if (a < 0 || b < 0) {
+			return [...group]
+		}
+
+		return shown.slice(Math.min(a, b), Math.max(a, b) + 1).map(entry => entry.id)
+	}
+
+	const current = group.length > 0 ? group : [active]
+
+	if (clicked === active) {
+		return [...current]
+	}
+
+	return current.includes(clicked) ? current.filter(id => id !== clicked) : [...current, clicked]
+}

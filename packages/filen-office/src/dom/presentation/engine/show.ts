@@ -22,6 +22,7 @@ import {
 } from "../../../core/anim/runs"
 import { compileSource } from "../../../core/anim/timegraph"
 import { paintTextPageCanvas } from "../../../core/drawingml/canvas"
+import { elementEffectsBounds } from "../../../core/drawingml/canvasEffects"
 import {
 	DrawingList,
 	EMU_PER_PX,
@@ -30,6 +31,7 @@ import {
 	ItemFloat,
 	ItemInt,
 	ItemKind,
+	drawingDataOf,
 	measurePath,
 	multiply,
 	type DrawingData,
@@ -38,7 +40,6 @@ import {
 import { findShape } from "../../../core/presentation/edit/changes"
 import { PresentationError, type ColorModel, type ShapeNode, type SlideNode, type SlideRef } from "../../../core/presentation/model"
 import type { RenderEffects, SlideLayer, SlideRender, TextPage } from "../../../core/presentation/output"
-import { drawingData } from "../../../core/presentation/render/slide"
 import { fileFallback } from "../../../core/pptx/read/transition"
 import { playableTransition, transitionOption } from "../../../core/anim/presets/transitions/catalog"
 import { deckWebglTransitions, morphShapes, pptxGeometry } from "../../../core/anim/morphShapes"
@@ -972,12 +973,19 @@ function pieceBounds(piece: LayerPiece): Box | undefined {
 	if (piece.bands === undefined) {
 		const reach = effectReach(layer.effects)
 		const [dx0, dy0, dx1, dy1] = drawingExtent(layer.drawing)
-		const [x0, y0, x1, y1] = transformRect(layer.matrix, dx0, dy0, dx1, dy1)
+		const drawn = transformRect(layer.matrix, dx0, dy0, dx1, dy1)
+		// The outer effects of elements nested in the drawing (a grouped shape's glow or reflection) reach past it, and
+		// the layer's own effects are cast from them too.
+		const nested = elementEffectsBounds(layer.drawing)
+		const [x0, y0, x1, y1] =
+			nested === undefined
+				? drawn
+				: union(drawn, transformRect(layer.matrix, nested.x, nested.y, nested.x + nested.width, nested.y + nested.height))
 		const reflection = layer.effects?.find(effect => effect.kind === "reflection")
-		// A reflection mirrors the drawing below its bottom edge.
-		const below = reflection === undefined ? 0 : y1 - y0 + reflection.distance
+		// A reflection mirrors what is drawn about the drawing's bottom edge.
+		const below = reflection === undefined ? y1 : Math.max(y1, 2 * drawn[3] + reflection.distance - y0)
 
-		box = [x0 - reach, y0 - reach, x1 + reach, y1 + reach + below]
+		box = [x0 - reach, y0 - reach, x1 + reach, below + reach]
 	}
 
 	const text = textBounds(layer, piece.bands)
@@ -1156,7 +1164,7 @@ export function layerScales(layers: readonly PlannedLayer[], scale: number, budg
 	)
 }
 
-const EMPTY = drawingData(new DrawingList())
+const EMPTY = drawingDataOf(new DrawingList())
 
 function paintLayer(
 	ctx: Parameters<typeof paintSlideCanvas>[0],

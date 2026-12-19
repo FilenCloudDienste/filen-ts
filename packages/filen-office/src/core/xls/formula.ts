@@ -1,11 +1,24 @@
 import { columnName } from "../sheet/refs/cellRef"
 import { biffFunction, USER_DEFINED } from "./ftab"
-import { f64, i16, u16, u32, u8 } from "./biff"
+import { f64, i16, i32, u16, u32, u8 } from "./biff"
 
-// A BIFF8 parsed formula (Rgce, [MS-XLS] §2.5.198) as the text of an Excel formula, without the "=": its tokens are
-// Reverse Polish, so each one pops its operands off a stack. Explicit parentheses are tokens of their own (PtgParen);
-// any others a precedence needs are added. Undefined for what has no cell-formula text here (a reference into another
-// workbook, a macro-sheet command, a token this reader does not know): the cell then keeps its cached value.
+// A BIFF8 parsed formula (Rgce, [MS-XLS] §2.5.198) or a BIFF12 one ([MS-XLSB] §2.5.98.88) as the text of an Excel
+// formula, without the "=": its tokens are Reverse Polish, so each one pops its operands off a stack. Explicit
+// parentheses are tokens of their own (PtgParen); any others a precedence needs are added. Undefined for what has no
+// cell-formula text here (a reference into another workbook, a table reference, a macro-sheet command, a token this
+// reader does not know): the cell then keeps its cached value.
+
+// The token layout: BIFF12 has 4-byte rows (RgceLoc, §2.5.98.91), 14-bit columns, UTF-16 string tokens and wider
+// array constants; its other tokens are laid out as BIFF8's.
+export interface FormulaDialect {
+	readonly biff12: boolean
+	// The grid's last row and column: a range spanning all of them is a whole column or row.
+	readonly lastRow: number
+	readonly lastCol: number
+}
+
+export const BIFF8: FormulaDialect = { biff12: false, lastRow: 0xffff, lastCol: 0xff }
+export const BIFF12: FormulaDialect = { biff12: true, lastRow: 0xfffff, lastCol: 0x3fff }
 
 export interface FormulaNames {
 	// The "Sheet1!" (or "'Sheet 1:Sheet 3'!") an XTI (an EXTERNSHEET entry) stands for; "#REF!" for a deleted sheet;
@@ -77,10 +90,6 @@ const BINARY: Readonly<Record<number, readonly [string, Prec]>> = {
 	0x11: [":", Prec.Range]
 }
 
-// BIFF8's last row and column: a range spanning all of them is a whole column or row, which stays one in a larger grid.
-const LAST_ROW = 0xffff
-const LAST_COL = 0xff
-
 function colText(col: number, relative: boolean): string {
 	return (relative ? "" : "$") + columnName(col)
 }
@@ -96,35 +105,42 @@ interface Loc {
 	readonly colRel: boolean
 }
 
-// A RgceLoc (§2.5.211) at `at`, or a RgceLocRel (§2.5.212) resolved against `base` when `base` is given.
-function loc(bytes: Uint8Array, rowAt: number, colAt: number, base: FormulaBase | null): Loc {
-	const rawRow = u16(bytes, rowAt)
+// A RgceLoc (§2.5.211) at `at`, or a RgceLocRel (§2.5.212) resolved against `base` when `base` is given; a relative
+// offset past either edge wraps around the grid.
+function loc(bytes: Uint8Array, rowAt: number, colAt: number, base: FormulaBase | null, dialect: FormulaDialect): Loc {
+	const wide = dialect.biff12
 	const colField = u16(bytes, colAt)
 	const rowRel = (colField & 0x8000) !== 0
 	const colRel = (colField & 0x4000) !== 0
-	let row = rawRow
+	let row = wide ? u32(bytes, rowAt) : u16(bytes, rowAt)
 	let col = colField & 0x3fff
 
 	if (base !== null) {
-		if (rowRel) row = (base.row + i16(bytes, rowAt)) & LAST_ROW
-		if (colRel) {
-			const offset = col & 0xff
+		if (rowRel) {
+			row = wide
+				? (((base.row + i32(bytes, rowAt)) % (dialect.lastRow + 1)) + dialect.lastRow + 1) % (dialect.lastRow + 1)
+				: (base.row + i16(bytes, rowAt)) & dialect.lastRow
+		}
 
-			col = (base.col + (offset >= 0x80 ? offset - 0x100 : offset)) & LAST_COL
+		if (colRel) {
+			const span = wide ? 0x4000 : 0x100
+			const offset = col & (span - 1)
+
+			col = (base.col + (offset >= span >> 1 ? offset - span : offset)) & dialect.lastCol
 		}
 	}
 
-	return { row, col: col & LAST_COL, rowRel, colRel }
+	return { row: Math.min(row, dialect.lastRow), col: col & dialect.lastCol, rowRel, colRel }
 }
 
 function cellText(at: Loc): string {
 	return colText(at.col, at.colRel) + rowText(at.row, at.rowRel)
 }
 
-function areaText(first: Loc, last: Loc): string {
-	// Whole columns and rows, however their relative flags are set.
-	if (first.row === 0 && last.row === LAST_ROW) return `${colText(first.col, first.colRel)}:${colText(last.col, last.colRel)}`
-	if (first.col === 0 && last.col === LAST_COL) return `${rowText(first.row, first.rowRel)}:${rowText(last.row, last.rowRel)}`
+function areaText(first: Loc, last: Loc, dialect: FormulaDialect): string {
+	// Whole columns and rows, however their relative flags are set; either stays one in a larger grid.
+	if (first.row === 0 && last.row === dialect.lastRow) return `${colText(first.col, first.colRel)}:${colText(last.col, last.colRel)}`
+	if (first.col === 0 && last.col === dialect.lastCol) return `${rowText(first.row, first.rowRel)}:${rowText(last.row, last.rowRel)}`
 
 	return `${cellText(first)}:${cellText(last)}`
 }
@@ -139,8 +155,24 @@ function stringText(text: string): string {
 	return `"${text.replaceAll('"', '""')}"`
 }
 
-// A ShortXLUnicodeString inside the tokens (PtgStr): its text and size.
-function tokenString(bytes: Uint8Array, at: number): { readonly text: string; readonly size: number } {
+// Characters of UTF-16 at `at`.
+function utf16Text(bytes: Uint8Array, at: number, count: number): string {
+	let text = ""
+
+	for (let k = 0; k < count; k++) text += String.fromCharCode(u16(bytes, at + k * 2))
+
+	return text
+}
+
+// The string of a PtgStr: a ShortXLUnicodeString (BIFF8), or a 2-byte count and UTF-16 (BIFF12, §2.5.98.74); its text
+// and size.
+function tokenString(bytes: Uint8Array, at: number, dialect: FormulaDialect): { readonly text: string; readonly size: number } {
+	if (dialect.biff12) {
+		const count = u16(bytes, at)
+
+		return { text: utf16Text(bytes, at + 2, count), size: 2 + count * 2 }
+	}
+
 	const count = u8(bytes, at)
 	const wide = (u8(bytes, at + 1) & 1) !== 0
 	let text = ""
@@ -154,14 +186,18 @@ function tokenString(bytes: Uint8Array, at: number): { readonly text: string; re
 class Extra {
 	private at = 0
 	private readonly bytes: Uint8Array
+	private readonly dialect: FormulaDialect
 
-	constructor(bytes: Uint8Array) {
+	constructor(bytes: Uint8Array, dialect: FormulaDialect) {
 		this.bytes = bytes
+		this.dialect = dialect
 	}
 
 	// PtgExtraArray (§2.5.199): columns - 1, rows - 1, then each value row by row.
 	array(): string | undefined {
 		const bytes = this.bytes
+
+		if (this.dialect.biff12) return this.array12()
 
 		if (this.at + 3 > bytes.length) return undefined
 
@@ -217,11 +253,65 @@ class Extra {
 		return `{${lines.join(";")}}`
 	}
 
-	// PtgExtraMem (§2.5.200): a count and that many Ref8U, skipped.
-	mem(): void {
-		const count = u16(this.bytes, this.at)
+	// A BIFF12 PtgExtraArray ([MS-XLSB] §2.5.98.41): rows and columns, then each SerAr (§2.5.98.93) row by row.
+	private array12(): string | undefined {
+		const bytes = this.bytes
 
-		this.at += 2 + count * 8
+		if (this.at + 8 > bytes.length) return undefined
+
+		const rows = u32(bytes, this.at)
+		const cols = u32(bytes, this.at + 4)
+
+		this.at += 8
+
+		// Each value takes 2 bytes at least: a count past what is left is damage.
+		if (rows === 0 || cols === 0 || rows * cols * 2 > bytes.length - this.at) return undefined
+
+		const lines: string[] = []
+
+		for (let r = 0; r < rows; r++) {
+			const values: string[] = []
+
+			for (let c = 0; c < cols; c++) {
+				if (this.at >= bytes.length) return undefined
+
+				const type = u8(bytes, this.at++)
+
+				switch (type) {
+					case 0x00:
+						values.push(numberText(f64(bytes, this.at)))
+						this.at += 8
+						break
+					case 0x01: {
+						const count = u16(bytes, this.at)
+
+						values.push(stringText(utf16Text(bytes, this.at + 2, count)))
+						this.at += 2 + count * 2
+						break
+					}
+					case 0x02:
+						values.push(u8(bytes, this.at) !== 0 ? "TRUE" : "FALSE")
+						this.at += 1
+						break
+					case 0x04:
+						values.push(biffError(u8(bytes, this.at)))
+						this.at += 4
+						break
+					default:
+						return undefined
+				}
+			}
+
+			lines.push(values.join(","))
+		}
+
+		return `{${lines.join(";")}}`
+	}
+
+	// PtgExtraMem (§2.5.200): a count and that many Ref8U (BIFF12: UncheckedRfX), skipped.
+	mem(): void {
+		if (this.dialect.biff12) this.at += 4 + u32(this.bytes, this.at) * 16
+		else this.at += 2 + u16(this.bytes, this.at) * 8
 	}
 }
 
@@ -234,10 +324,18 @@ export function decompileFormula(
 	tokens: Uint8Array,
 	extra: Uint8Array,
 	names: FormulaNames,
-	base: FormulaBase | null = null
+	base: FormulaBase | null = null,
+	dialect: FormulaDialect = BIFF8
 ): string | undefined {
 	const stack: Operand[] = []
-	const more = new Extra(extra)
+	const more = new Extra(extra, dialect)
+	// A RgceLoc's size, and where its column is after its row.
+	const locSize = dialect.biff12 ? 6 : 4
+	const rowSize = dialect.biff12 ? 4 : 2
+	const cell = (at: number, from: FormulaBase | null): string => cellText(loc(tokens, at, at + rowSize, from, dialect))
+	// A RgceArea: both rows, then both columns.
+	const area = (at: number, from: FormulaBase | null): string =>
+		areaText(loc(tokens, at, at + 2 * rowSize, from, dialect), loc(tokens, at + rowSize, at + 2 * rowSize + 2, from, dialect), dialect)
 	const atom = (text: string): void => {
 		stack.push({ text, prec: Prec.Atom })
 	}
@@ -299,7 +397,7 @@ export function decompileFormula(
 
 				continue
 			case 0x17: {
-				const { text, size } = tokenString(tokens, at + 1)
+				const { text, size } = tokenString(tokens, at + 1, dialect)
 
 				atom(stringText(text))
 				at += 1 + size
@@ -362,7 +460,7 @@ export function decompileFormula(
 				if (text === undefined) return undefined
 
 				atom(text)
-				at += 8
+				at += dialect.biff12 ? 15 : 8
 				break
 			}
 			case 0x01: {
@@ -411,12 +509,12 @@ export function decompileFormula(
 				break
 			}
 			case 0x04:
-				atom(cellText(loc(tokens, at + 1, at + 3, null)))
-				at += 5
+				atom(cell(at + 1, null))
+				at += 1 + locSize
 				break
 			case 0x05:
-				atom(areaText(loc(tokens, at + 1, at + 5, null), loc(tokens, at + 3, at + 7, null)))
-				at += 9
+				atom(area(at + 1, null))
+				at += 1 + 2 * locSize
 				break
 			case 0x06:
 				// PtgMemArea: what follows computes the reference; its extra data lists the areas, unused here.
@@ -432,24 +530,19 @@ export function decompileFormula(
 				break
 			case 0x0a:
 				atom("#REF!")
-				at += 5
+				at += 1 + locSize
 				break
 			case 0x0b:
 				atom("#REF!")
-				at += 9
+				at += 1 + 2 * locSize
 				break
 			case 0x0c:
-				atom(cellText(loc(tokens, at + 1, at + 3, base ?? { row: 0, col: 0 })))
-				at += 5
+				atom(cell(at + 1, base ?? { row: 0, col: 0 }))
+				at += 1 + locSize
 				break
 			case 0x0d:
-				atom(
-					areaText(
-						loc(tokens, at + 1, at + 5, base ?? { row: 0, col: 0 }),
-						loc(tokens, at + 3, at + 7, base ?? { row: 0, col: 0 })
-					)
-				)
-				at += 9
+				atom(area(at + 1, base ?? { row: 0, col: 0 }))
+				at += 1 + 2 * locSize
 				break
 			case 0x0e:
 			case 0x0f:
@@ -464,14 +557,18 @@ export function decompileFormula(
 				at += 7
 				break
 			}
+			// PtgRef3d, PtgArea3d: `base` is given only for a shared formula or a BIFF12 name. The specifications name a
+			// RgceLocRel only inside a NameParsedFormula, but a shared formula's 3-D reference is filled down like its
+			// PtgRefN, its relative parts offsets from the shared formula's first cell (as LibreOffice and Apache POI read
+			// them), else every cell sharing it would name the same cell. A plain cell formula passes no base: a RgceLoc.
 			case 0x1a:
 			case 0x1c: {
 				const sheet = names.sheet(u16(tokens, at + 1))
 
 				if (sheet === undefined) return undefined
 
-				atom(sheetArea(sheet, (ptg & 0x1f) === 0x1c ? null : cellText(loc(tokens, at + 3, at + 5, null))))
-				at += 7
+				atom(sheetArea(sheet, (ptg & 0x1f) === 0x1c ? null : cell(at + 3, base)))
+				at += 3 + locSize
 				break
 			}
 			case 0x1b:
@@ -480,13 +577,8 @@ export function decompileFormula(
 
 				if (sheet === undefined) return undefined
 
-				atom(
-					sheetArea(
-						sheet,
-						(ptg & 0x1f) === 0x1d ? null : areaText(loc(tokens, at + 3, at + 7, null), loc(tokens, at + 5, at + 9, null))
-					)
-				)
-				at += 11
+				atom(sheetArea(sheet, (ptg & 0x1f) === 0x1d ? null : area(at + 3, base)))
+				at += 3 + 2 * locSize
 				break
 			}
 			default:

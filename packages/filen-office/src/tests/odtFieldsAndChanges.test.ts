@@ -155,6 +155,66 @@ describe("ODT tracked paragraph changes", () => {
 		)
 		expect(translation.lossy.has("trackedChange")).toBe(false)
 	})
+
+	it("shows a formatting change as a w:rPrChange holding the formatting the runs have", async () => {
+		const translation = await translated({
+			automatic: '<style:style style:name="T1" style:family="text"><style:text-properties fo:font-weight="bold"/></style:style>',
+			body: '<text:tracked-changes><text:changed-region text:id="f1"><text:format-change><office:change-info><dc:creator>Ann</dc:creator><dc:date>2024-01-03T00:00:00</dc:date></office:change-info></text:format-change></text:changed-region></text:tracked-changes><text:p>One <text:change-start text:change-id="f1"/><text:span text:style-name="T1">two</text:span><text:change-end text:change-id="f1"/> three</text:p>'
+		})
+		const xml = partText(translation, "word/document.xml")
+
+		expect(xml).toMatch(
+			/<w:r><w:rPr>(<w:b\/>(?:<w:bCs\/>)?)<w:rPrChange w:id="\d+" w:author="Ann" w:date="2024-01-03T00:00:00"><w:rPr>\1<\/w:rPr><\/w:rPrChange><\/w:rPr><w:t xml:space="preserve">two<\/w:t><\/w:r>/u
+		)
+		expect(xml.match(/<w:rPrChange /gu)).toHaveLength(1)
+		expect(translation.lossy.has("trackedChange")).toBe(false)
+	})
+
+	it("ends the paragraph at each paragraph mark a deletion took, the deleted paragraphs with their styles", async () => {
+		const translation = await translated({
+			automatic:
+				'<style:style style:name="P9" style:family="paragraph"><style:paragraph-properties fo:text-align="center"/></style:style>',
+			body: '<text:tracked-changes><text:changed-region text:id="d2"><text:deletion><office:change-info><dc:creator>Bob</dc:creator><dc:date>2024-01-02T00:00:00</dc:date></office:change-info><text:p>world</text:p><text:p text:style-name="P9">middle</text:p><text:p text:style-name="P9">Foo</text:p></text:deletion></text:changed-region></text:tracked-changes><text:p>Hello <text:change text:change-id="d2"/>bar</text:p>'
+		})
+		const xml = partText(translation, "word/document.xml")
+		const blocks = xml.match(/<w:p>.*?<\/w:p>/gu) ?? []
+		const deletedMark = /<w:pPr>(?:(?!<\/w:pPr>).)*<w:rPr><w:del w:id="\d+" w:author="Bob" w:date="2024-01-02T00:00:00"\/>/u
+
+		expect(blocks).toHaveLength(3)
+		expect(blocks[0]).toMatch(deletedMark)
+		expect(blocks[0]).toMatch(
+			/Hello <\/w:t><\/w:r><w:del [^>]*><w:r><w:delText xml:space="preserve">world<\/w:delText><\/w:r><\/w:del><\/w:p>$/u
+		)
+		expect(blocks[1]).toMatch(deletedMark)
+		expect(blocks[1]).toMatch(/<w:jc w:val="center"\/>.*<w:delText xml:space="preserve">middle<\/w:delText>/u)
+		expect(blocks[2]).not.toMatch(/<w:rPr><w:del /u)
+		expect(blocks[2]).toMatch(
+			/<w:jc w:val="center"\/>.*<w:delText xml:space="preserve">Foo<\/w:delText><\/w:r><\/w:del><w:r><w:t xml:space="preserve">bar<\/w:t>/u
+		)
+		expect(translation.lossy.has("trackedChange")).toBe(false)
+	})
+
+	it("shows each paragraph of a deletion between blocks deleted", async () => {
+		const translation = await translated({
+			body: '<text:tracked-changes><text:changed-region text:id="d3"><text:deletion><office:change-info><dc:creator>Bob</dc:creator><dc:date>2024-01-02T00:00:00</dc:date></office:change-info><text:p>gone one</text:p><text:p>gone two</text:p></text:deletion></text:changed-region></text:tracked-changes><text:p>before</text:p><text:change text:change-id="d3"/><text:p>after</text:p>'
+		})
+		const xml = partText(translation, "word/document.xml")
+
+		expect(xml.match(/<w:p><w:pPr>(?:(?!<\/w:pPr>).)*<w:rPr><w:del /gu)).toHaveLength(2)
+		expect(xml).toContain('<w:delText xml:space="preserve">gone one</w:delText>')
+		expect(xml).toContain('<w:delText xml:space="preserve">gone two</w:delText>')
+		expect(translation.lossy.has("trackedChange")).toBe(false)
+	})
+
+	it("keeps a deletion's state out of the text of a note it deleted", async () => {
+		const translation = await translated({
+			body: '<text:tracked-changes><text:changed-region text:id="d4"><text:deletion><office:change-info><dc:creator>Bob</dc:creator><dc:date>2024-01-02T00:00:00</dc:date></office:change-info><text:p>o<text:note text:id="n1" text:note-class="footnote"><text:note-citation/><text:note-body><text:p>def</text:p></text:note-body></text:note>x</text:p></text:deletion></text:changed-region></text:tracked-changes><text:p>Hello <text:change text:change-id="d4"/>bar</text:p>'
+		})
+		const notes = partText(translation, "word/footnotes.xml")
+
+		expect(notes).toContain("def</w:t>")
+		expect(notes).not.toContain("<w:delText")
+	})
 })
 
 describe("ODT conditional sections", () => {

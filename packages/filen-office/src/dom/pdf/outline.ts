@@ -1,6 +1,6 @@
 import type { PdfDocument } from "./types"
 
-// The document's bookmarks (pdf.js getOutline) flattened in reading order for a menu, and its Info dictionary
+// The document's bookmarks (pdf.js getOutline) flattened in reading order for a tree or a menu, and its Info dictionary
 // (getMetadata) reduced to what a properties dialog shows. Each is one worker round trip, read once per open
 // document and kept with it.
 
@@ -10,18 +10,21 @@ export interface PdfOutlineItem {
 	readonly depth: number
 	// Where it leads (resolveDestination), or null for a heading that only groups others.
 	readonly dest: string | readonly unknown[] | null
+	// Its place among its parent's items as read (items not shown counted too): the item's address in the outline,
+	// with its ancestors' (outlinePath), for an edit.
+	readonly index: number
 }
 
-// A menu never holds more; deeper levels are left out (both bound a hostile or generated outline).
-export const PDF_OUTLINE_LIMIT = 1000
-export const PDF_OUTLINE_MAX_DEPTH = 6
+// Bounds against a hostile or generated outline, far above any real document's.
+export const PDF_OUTLINE_LIMIT = 100_000
+export const PDF_OUTLINE_MAX_DEPTH = 64
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
 	return typeof value === "object" && value !== null
 }
 
 // Control characters and runs of whitespace (producers pad titles with both) collapse to one space.
-function cleanText(value: unknown): string {
+export function outlineText(value: unknown): string {
 	if (typeof value !== "string") return ""
 
 	let out = ""
@@ -42,15 +45,24 @@ function destOf(value: unknown): string | readonly unknown[] | null {
 	return null
 }
 
+// One flattening per outline read (a revision that keeps the outline hands out the same array).
+const flattened = new WeakMap<readonly unknown[], PdfOutlineItem[]>()
+
 export function pdfOutline(raw: readonly unknown[] | null): PdfOutlineItem[] {
+	if (raw === null) return []
+
+	const known = flattened.get(raw)
+
+	if (known !== undefined) return known
+
 	const items: PdfOutlineItem[] = []
 
 	const walk = (nodes: readonly unknown[], depth: number): void => {
-		for (const node of nodes) {
+		for (const [index, node] of nodes.entries()) {
 			if (items.length >= PDF_OUTLINE_LIMIT) return
 			if (!isRecord(node)) continue
 
-			const title = cleanText(node["title"])
+			const title = outlineText(node["title"])
 			const children: readonly unknown[] = Array.isArray(node["items"]) ? (node["items"] as readonly unknown[]) : []
 			const dest = destOf(node["dest"])
 			const grouping = children.length > 0 && depth + 1 < PDF_OUTLINE_MAX_DEPTH
@@ -58,15 +70,33 @@ export function pdfOutline(raw: readonly unknown[] | null): PdfOutlineItem[] {
 			// Nothing to show or follow (a bookmark to a URL leads out of the document).
 			if (title.length === 0 || (dest === null && !grouping)) continue
 
-			items.push({ title, depth, dest })
+			items.push({ title, depth, dest, index })
 
 			if (grouping) walk(children, depth + 1)
 		}
 	}
 
-	if (raw !== null) walk(raw, 0)
+	walk(raw, 0)
+	flattened.set(raw, items)
 
 	return items
+}
+
+// The address of item `at` of a flattened outline: its own and its ancestors' indexes, top level first.
+export function outlinePath(items: readonly PdfOutlineItem[], at: number): number[] {
+	const path: number[] = []
+	let depth = Number.POSITIVE_INFINITY
+
+	for (let index = at; index >= 0 && depth > 0; index--) {
+		const item = items[index]
+
+		if (item !== undefined && item.depth < depth) {
+			path.push(item.index)
+			depth = item.depth
+		}
+	}
+
+	return path.reverse()
 }
 
 export interface PdfDocumentInfo {
@@ -83,7 +113,7 @@ export interface PdfDocumentInfo {
 }
 
 function infoText(info: Readonly<Record<string, unknown>>, key: string): string | null {
-	const text = cleanText(info[key])
+	const text = outlineText(info[key])
 
 	return text.length > 0 ? text : null
 }

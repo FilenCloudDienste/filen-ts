@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest"
-import { DiagramStyles, drawingMarkup, pickColor } from "../core/smartart/style"
+import { DiagramStyles, diagramBackdropNodes, drawingMarkup, pickColor } from "../core/smartart/style"
 import { drawingReader } from "../core/drawingml/reader"
 import { encodeUtf8, parseXml } from "../core/xml/index"
 import { A, DGM } from "./smartartFixtures"
+
+const R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 
 // Shape styles from a diagram's style and colour definitions (ECMA-376 §21.4.4, §21.4.5), on definitions written
 // for these tests.
@@ -42,6 +44,37 @@ describe("SmartArt colour lists", () => {
 
 		expect(node).toBeGreaterThanOrEqual(0)
 		expect(drawingMarkup(reader, found)).toBe('<a:schemeClr val="accent3"><a:lumMod val="75000"/></a:schemeClr>')
+	})
+})
+
+describe("SmartArt markup and backdrop", () => {
+	it("maps relationship ids, drops those mapped to nothing, and overrides the element's own attributes", () => {
+		const fill = doc(
+			`<x:blipFill xmlns:x="${A}" xmlns:q="${R}" dpi="96"><x:blip q:embed="rId1" q:link="rId2"/><x:stretch><x:fillRect/></x:stretch></x:blipFill>`
+		)
+		const reader = drawingReader(fill)
+		const root = fill.documentElement()
+
+		expect(drawingMarkup(reader, root, 0, id => (id === "rId1" ? "rId9" : undefined), new Map([["dpi", "300"]]))).toBe(
+			'<a:blipFill dpi="300"><a:blip r:embed="rId9"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>'
+		)
+		expect(drawingMarkup(reader, root, 0, true)).toBe(
+			'<a:blipFill dpi="96"><a:blip r:embed="rId1" r:link="rId2"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>'
+		)
+		expect(drawingMarkup(reader, root)).toBe('<a:blipFill dpi="96"><a:blip/><a:stretch><a:fillRect/></a:stretch></a:blipFill>')
+	})
+
+	it("reads a data model's bg fill and whole line, and nothing when neither draws", () => {
+		const model = (inner: string) => doc(`<dgm:dataModel xmlns:dgm="${DGM}" xmlns:a="${A}"><dgm:ptLst/>${inner}</dgm:dataModel>`)
+		const both = model(
+			'<dgm:bg><a:noFill/><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></dgm:bg><dgm:whole><a:ln w="9525"/></dgm:whole>'
+		)
+		const nodes = diagramBackdropNodes(drawingReader(both))
+
+		expect(nodes === undefined ? undefined : [both.localName(nodes.fill), both.localName(nodes.line)]).toEqual(["solidFill", "ln"])
+		expect(diagramBackdropNodes(drawingReader(model("<dgm:bg><a:noFill/></dgm:bg><dgm:whole/>")))).toBeUndefined()
+		expect(diagramBackdropNodes(drawingReader(model("")))).toBeUndefined()
+		expect(diagramBackdropNodes(drawingReader(model('<dgm:whole><a:ln w="1"/></dgm:whole>')))?.fill).toBe(-1)
 	})
 })
 

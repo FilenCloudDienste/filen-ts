@@ -3387,10 +3387,11 @@ describe("paged layout of edits", { timeout: 60_000 }, () => {
 	it("saves a locked table holding a section break in a cell, and refuses a locked section break moved into one", async () => {
 		const cell = (inner: string): string => `<w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr>${inner}</w:tc>`
 		const row = `<w:tr>${cell(para("cell one text", `<w:sectPr>${LANDSCAPE}</w:sectPr>`))}${cell(para("cell two text"))}</w:tr>`
-		// A row inside w:customXml locks the table.
+		// A row inside a content-locked content control locks the table.
+		const lockedRow = `<w:sdt><w:sdtPr><w:lock w:val="sdtContentLocked"/></w:sdtPr><w:sdtContent>${row}</w:sdtContent></w:sdt>`
 		const table =
 			'<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>' +
-			`<w:customXml w:element="r">${row}</w:customXml>${row}</w:tbl>`
+			`${lockedRow}${row}</w:tbl>`
 		const edited = await editedLayout(
 			buildDocx({ body: para("P zero text") + table + para(words(30, 1)) + `<w:sectPr>${PAGE}</w:sectPr>` })
 		)
@@ -3408,10 +3409,7 @@ describe("paged layout of edits", { timeout: 60_000 }, () => {
 		const wrapped = await editedLayout(
 			buildDocx({
 				body:
-					table.replace(
-						`<w:customXml w:element="r">${row}</w:customXml>`,
-						`<w:tr>${cell(para("cell one text"))}${cell(para("cell two text"))}</w:tr>`
-					) +
+					table.replace(lockedRow, `<w:tr>${cell(para("cell one text"))}${cell(para("cell two text"))}</w:tr>`) +
 					`<w:customXml w:element="x">${para("Wrapped break", `<w:sectPr>${LANDSCAPE}</w:sectPr>`)}</w:customXml>` +
 					para(words(30, 2)) +
 					`<w:sectPr>${PAGE}</w:sectPr>`

@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next"
 import {
 	paintSlide,
 	presentationActions,
+	showOptionsOf,
 	SlideShow,
 	type InkStore,
 	type PresentationActionPolicy,
@@ -11,6 +12,7 @@ import {
 	type ShowBarState,
 	type ShowController,
 	type ShowFrom,
+	type ShowOptions,
 	type ShowScreen
 } from "@filen/office/react/presentation"
 import { BrowseBar } from "@/features/presentation/components/slideshow/browseBar"
@@ -31,6 +33,23 @@ const NOTE_MS = 4000
 const NOTES: Partial<Record<string, PreviewKey>> = {
 	budget: "previewPptxShowTimingTooLarge",
 	fontScale: "previewPptxShowFontScaled"
+}
+
+// A rehearsal runs the show's slides, advancing on clicks only: no timings, loop, kiosk or inactivity restart, full
+// screen.
+function rehearsalOptions(options: ShowOptions): ShowOptions {
+	return {
+		loop: false,
+		kiosk: false,
+		useTimings: false,
+		browse: false,
+		...(options.range === undefined ? {} : { range: options.range }),
+		...(options.customShow === undefined ? {} : { customShow: options.customShow }),
+		...(options.withoutAnimation === undefined ? {} : { withoutAnimation: options.withoutAnimation }),
+		...(options.withoutNarration === undefined ? {} : { withoutNarration: options.withoutNarration }),
+		...(options.reducedMotion === undefined ? {} : { reducedMotion: options.reducedMotion }),
+		...(options.penColor === undefined ? {} : { penColor: options.penColor })
+	}
 }
 
 export interface DeckSlideShowProps {
@@ -54,6 +73,8 @@ export interface DeckSlideShowProps {
 	// Browsed by an individual: the show in the page's window with its status bar; `fullscreen` says whether the page
 	// is in full screen (undefined: the browser has none), which Escape leaves before it ends the show. Read once.
 	readonly browse?: { readonly fullscreen: boolean | undefined; readonly onFullscreen: () => void }
+	// Rehearse Timings: slides advance on clicks only, the show neither loops nor restarts as a kiosk.
+	readonly rehearsing?: boolean
 }
 
 export function DeckSlideShow({
@@ -69,7 +90,8 @@ export function DeckSlideShow({
 	onPointer,
 	ink,
 	onMenu,
-	browse
+	browse,
+	rehearsing = false
 }: DeckSlideShowProps) {
 	const { t } = useTranslation("preview")
 	const chosen = useChosenShowOptions(store)
@@ -148,7 +170,13 @@ export function DeckSlideShow({
 				painter={paintSlide}
 				bindings={bindings}
 				{...(deck.session === undefined ? {} : { session: deck.session })}
-				{...(chosen === undefined ? (deck.info?.show === undefined ? {} : { settings: deck.info.show }) : { options: chosen })}
+				{...(rehearsing
+					? { options: rehearsalOptions(chosen ?? showOptionsOf(deck.info?.show)) }
+					: chosen === undefined
+						? deck.info?.show === undefined
+							? {}
+							: { settings: deck.info.show }
+						: { options: chosen })}
 				{...(from === undefined ? {} : { from })}
 				onSlide={index => {
 					live.current.index = index

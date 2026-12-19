@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest"
 import { DrawingList, rgba } from "../core/drawingml/index"
 import { slideRef, type ShapeRef, type TextBody } from "../core/presentation/model"
 import type { SlideLayer, SlideRender, TextSeed } from "../core/presentation/output"
-import { drawingData } from "../core/presentation/render/slide"
+import { drawingDataOf } from "../core/drawingml/data"
 import { layoutBody } from "../core/presentation/text/body"
 import { resolveBody } from "../core/presentation/text/resolve"
 import { transferableLayout } from "../core/presentation/text/transfer"
@@ -42,7 +42,7 @@ function empty(width: number, height: number) {
 	list.width = width
 	list.height = height
 
-	return drawingData(list)
+	return drawingDataOf(list)
 }
 
 // A slide with one empty placeholder (its prompt laid out) and one shape with text.
@@ -79,7 +79,16 @@ function session(): PresentationSessionApi {
 	const seed = (): TextSeed => {
 		const { body, page, layout } = laid("")
 
-		return { shape: SHAPE, revision: 1, body, resolved: [{ pPr: {}, runs: [{}] }], page, layout, matrix: [1, 0, 0, 1, 10, 10] }
+		return {
+			shape: SHAPE,
+			revision: 1,
+			body,
+			chain: [],
+			resolved: [{ pPr: {}, runs: [{}] }],
+			page,
+			layout,
+			matrix: [1, 0, 0, 1, 10, 10]
+		}
 	}
 
 	return {

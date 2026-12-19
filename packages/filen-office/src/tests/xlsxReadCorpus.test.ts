@@ -8,6 +8,7 @@ import { openXlsx, parseRange, XlsxReadError, type SheetStore, type XlsxSheet, t
 import type { CorpusManifest } from "../scripts/corpusManifest"
 import { CORPUS_DIR } from "./corpusDir"
 import { readXlsxCells, type XlsxCell } from "./oracles/sheet/xlsxCells"
+import { xlsbToXlsx } from "../core/xls/xlsb"
 
 // Every OOXML spreadsheet of the corpus read twice, by the reader and by the oracles' independent plain reader
 // (a tree parse of each part): every cell's value, type and formula must agree, and every cell the oracle sees
@@ -274,13 +275,20 @@ describe.skipIf(FILES.length === 0)("xlsx reader against the plain reader over t
 	})
 })
 
-// Excel binary workbooks (MS-XLSB), often renamed .xlsx: the open path refuses them as unsupported, never as damaged.
+// Excel binary workbooks (MS-XLSB), often renamed .xlsx: the package reader marks them binary, never damaged, and their
+// conversion is a package it opens.
 const BINARY = manifest.files.filter(file => file.path.startsWith("xlsb/")).filter(file => existsSync(join(CORPUS_DIR, file.path)))
 
 describe.skipIf(BINARY.length === 0)("xlsx reader over the corpus's binary workbooks", () => {
-	it.each(BINARY.map(file => file.path))("refuses %s as unsupported", async path => {
-		const opened = await openXlsx(bytesSource(new Uint8Array(readFileSync(join(CORPUS_DIR, path)))))
+	it.each(BINARY.map(file => file.path))("marks %s binary and opens its conversion", async path => {
+		const bytes = new Uint8Array(readFileSync(join(CORPUS_DIR, path)))
+		const opened = await openXlsx(bytesSource(bytes))
 
 		expect(opened.ok ? "opened" : opened.reason).toBe("unsupported")
+		expect(!opened.ok && opened.binary).toBe(true)
+
+		const converted = await openXlsx(bytesSource((await xlsbToXlsx(bytes)).xlsx))
+
+		expect(converted.ok).toBe(true)
 	})
 })

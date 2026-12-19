@@ -20,6 +20,11 @@ function fixedCombo(id: "pdf.delete" | "pdf.escape", combos: Readonly<Record<str
 	return combos[id] ?? PDF_EDITOR_FIXED_ACTIONS.find(def => def.id === id)?.defaultCombo ?? ""
 }
 
+// Whether a key is the editor's delete (pdf.delete as bound), modifiers included.
+export function isPdfDeleteKey(event: ChordEvent, combos: Readonly<Record<string, string>>, mac: boolean): boolean {
+	return matchesCombo(event, fixedCombo("pdf.delete", combos), mac)
+}
+
 export function pdfSurfaceKey(
 	event: ChordEvent & { readonly key: string; readonly code: string; readonly metaKey: boolean; readonly ctrlKey: boolean },
 	tools: readonly PdfTool[],
@@ -31,7 +36,7 @@ export function pdfSurfaceKey(
 	}
 
 	if (matchesCombo(event, fixedCombo("pdf.escape", combos), mac)) return { kind: "key", key: "Escape" }
-	if (matchesCombo(event, fixedCombo("pdf.delete", combos), mac)) return { kind: "key", key: "Delete" }
+	if (isPdfDeleteKey(event, combos, mac)) return { kind: "key", key: "Delete" }
 	if (event.metaKey || event.ctrlKey) return null
 	if (event.key === "Enter") return { kind: "key", key: "Enter" }
 	if (isArrow(event.key)) return { kind: "key", key: event.key }

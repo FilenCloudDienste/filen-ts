@@ -11,6 +11,7 @@ import {
 } from "../../../core/presentation/model"
 import { shapeText } from "../../../core/presentation/edit/clip"
 import { notesText } from "../../../core/presentation/notes"
+import { outlineBodyShape, outlineTitleShape } from "../../../core/presentation/edit/commands/outlineText"
 import {
 	FIND_IN_NOTES,
 	FIND_IN_SMARTART,
@@ -19,10 +20,13 @@ import {
 	PRESENTATION_FIND_INTS,
 	PRESENTATION_FIND_LIMIT,
 	type FindOptions,
+	type OutlinePlaceholder,
+	type OutlineSlideText,
 	type SlideTexts
 } from "../protocol"
 import type { CallContext, EngineSession, FindCapability } from "../engine"
 import { holdSlide, useSlide } from "./residency"
+import { pptxParts } from "./open/pptx"
 import { viewParts, type ViewParts } from "./view"
 
 // Find across the deck, slide by slide in deck order. Per match, PRESENTATION_FIND_INTS ints: the slide's index in the
@@ -312,6 +316,51 @@ export async function textOfSlides(context: CallContext, from: number, to: numbe
 	return { slides, truncated: false }
 }
 
+function outlinePlaceholder(shape: ShapeNode | undefined): OutlinePlaceholder | undefined {
+	return shape === undefined ? undefined : { id: shape.id, body: shape.text, locked: shape.lock !== undefined }
+}
+
+// Every slide's title and body placeholder (core edit/commands/outlineText.ts), read as find reads slides. A slide still
+// parsed at the revision `known` gives for it answers `unchanged`, unread, as does one `known` names that the session
+// let go of: only a slide no edit touched is let go of (residency.ts), and it parses again as it was read.
+export async function outlineOfSlides(context: CallContext, known?: ReadonlyMap<SlideRef, number>): Promise<OutlineSlideText[]> {
+	const deck = context.session.deck
+	const parts = viewParts(deck)
+	const releases = pptxParts(deck) !== undefined
+	const clock = sliceClock(context.slicing)
+	const out: OutlineSlideText[] = []
+
+	for (const [index, ref] of deck.slides.entries()) {
+		if (context.signal.aborted) throw new PresentationError("aborted", "outlineText")
+		if (clock.due) await clock.pause()
+
+		const parsed = deck.nodes.get(ref)
+		const held = known?.get(ref)
+
+		if (held !== undefined && (parsed === undefined ? releases : parsed.revision === held)) {
+			out.push({ index, ref, revision: held, unchanged: true })
+			continue
+		}
+
+		const node = await slideNode(context.session, parts, ref, clock)
+
+		if (node === undefined) continue
+
+		const title = outlinePlaceholder(outlineTitleShape(node.shapes))
+		const body = outlinePlaceholder(outlineBodyShape(node.shapes))
+
+		out.push({
+			index,
+			ref,
+			revision: node.revision,
+			...(title === undefined ? {} : { title }),
+			...(body === undefined ? {} : { body })
+		})
+	}
+
+	return out
+}
+
 // `text` cut to `room` units, never between the halves of a surrogate pair.
 function cut(text: string, room: number): string {
 	if (text.length <= room) return text
@@ -323,5 +372,6 @@ function cut(text: string, room: number): string {
 
 export const findCapability: FindCapability = {
 	find: (context, query, options) => findInDeck(context, query, options),
-	text: (context, from, to, maxChars) => textOfSlides(context, from, to, maxChars)
+	text: (context, from, to, maxChars) => textOfSlides(context, from, to, maxChars),
+	outlineText: (context, known) => outlineOfSlides(context, known)
 }

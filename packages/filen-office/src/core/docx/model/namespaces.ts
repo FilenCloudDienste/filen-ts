@@ -24,10 +24,13 @@ export const Ns = {
 	O: 19,
 	W10: 20,
 	Dsp: 21,
-	Xml: 22
+	Xml: 22,
+	Cx: 23
 } as const
 
 export type Ns = (typeof Ns)[keyof typeof Ns]
+
+const CHARTEX = "http://schemas.microsoft.com/office/drawing/2014/chartex"
 
 const GROUP_URIS: readonly (readonly [Ns, readonly string[]])[] = [
 	[Ns.W, ["http://schemas.openxmlformats.org/wordprocessingml/2006/main", "http://purl.oclc.org/ooxml/wordprocessingml/main"]],
@@ -61,7 +64,8 @@ const GROUP_URIS: readonly (readonly [Ns, readonly string[]])[] = [
 	[Ns.O, ["urn:schemas-microsoft-com:office:office"]],
 	[Ns.W10, ["urn:schemas-microsoft-com:office:word"]],
 	[Ns.Dsp, ["http://schemas.microsoft.com/office/drawing/2008/diagram"]],
-	[Ns.Xml, ["http://www.w3.org/XML/1998/namespace"]]
+	[Ns.Xml, ["http://www.w3.org/XML/1998/namespace"]],
+	[Ns.Cx, [CHARTEX]]
 ]
 
 const GROUP_BY_URI = new Map<string, Ns>()
@@ -93,7 +97,7 @@ export const GRAPHIC_URIS: ReadonlyMap<string, GraphicKind> = new Map<string, Gr
 	["http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas", "canvas"],
 	["http://schemas.openxmlformats.org/drawingml/2006/chart", "chart"],
 	["http://purl.oclc.org/ooxml/drawingml/chart", "chart"],
-	["http://schemas.microsoft.com/office/drawing/2014/chartex", "chartEx"],
+	[CHARTEX, "chartEx"],
 	["http://schemas.openxmlformats.org/drawingml/2006/diagram", "smartArt"],
 	["http://purl.oclc.org/ooxml/drawingml/diagram", "smartArt"],
 	["http://schemas.microsoft.com/office/word/2010/wordprocessingInk", "ink"],
@@ -103,7 +107,8 @@ export const GRAPHIC_URIS: ReadonlyMap<string, GraphicKind> = new Map<string, Gr
 export type GraphicKind = "picture" | "shape" | "group" | "canvas" | "chart" | "chartEx" | "smartArt" | "ink" | "lockedCanvas" | "unknown"
 
 // mc:Choice branches are taken only when every required namespace is one the model reads; anything else
-// (ink, chartex, 3D models) falls back to the producer's own fallback, usually a picture.
+// (ink, 3D models; chartex unless its chart draws, understandsChoiceWithChartex) falls back to the producer's own
+// fallback, usually a picture.
 const UNDERSTOOD_CHOICE_URIS = new Set<string>([
 	...(URIS_OF_GROUP[Ns.Wps] ?? []),
 	...(URIS_OF_GROUP[Ns.Wpg] ?? []),
@@ -116,6 +121,14 @@ const UNDERSTOOD_CHOICE_URIS = new Set<string>([
 
 export function understandsChoice(uri: string): boolean {
 	return UNDERSTOOD_CHOICE_URIS.has(uri)
+}
+
+// The chartex namespaces an mc:Choice of an Office 2016 chart requires (cx, cx1, cx2...: .../office/drawing/<date>/chartex).
+// Their Choice is read only where its chart part draws; elsewhere the Fallback, a "chart not available" notice.
+const CHARTEX_REQUIRES = /^http:\/\/schemas\.microsoft\.com\/office\/drawing\/\d{4}(?:\/\d{1,2}){0,3}\/chartex$/
+
+export function understandsChoiceWithChartex(uri: string): boolean {
+	return UNDERSTOOD_CHOICE_URIS.has(uri) || CHARTEX_REQUIRES.test(uri)
 }
 
 // Element codes. Only the names the model branches on get one; everything else is El.Unknown.
@@ -369,7 +382,7 @@ const W_CODES: readonly (readonly [string, El])[] = [
 export const CODES_BY_GROUP: readonly ReadonlyMap<string, El>[] = (() => {
 	const out: Map<string, El>[] = []
 
-	for (let group = 0; group <= Ns.Xml; group++) out.push(new Map())
+	for (let group = 0; group <= Ns.Cx; group++) out.push(new Map())
 
 	out[Ns.W] = new Map(W_CODES)
 	out[Ns.MC] = new Map<string, El>([

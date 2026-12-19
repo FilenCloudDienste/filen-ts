@@ -25,6 +25,8 @@ import type {
 	ResolvedTableCellProps,
 	ResolvedTableProps,
 	ResolvedTableRowProps,
+	ResolvedTextEffects,
+	ResolvedTextFill,
 	RunProps,
 	SectionProps,
 	ShadingProps,
@@ -32,9 +34,11 @@ import type {
 	TableCellProps,
 	TableProps,
 	TableRowProps,
+	W14Color,
+	W14Fill,
 	WidthProps
 } from "../props/types"
-import { HIGHLIGHT_COLORS, applyThemeShade, applyThemeTint } from "../theme/color"
+import { HIGHLIGHT_COLORS, applyColorTransforms, applyThemeShade, applyThemeTint, type ValuedColorTransformKind } from "../theme/color"
 import type { Theme } from "../theme/theme"
 import { resolveCellMargins } from "./cellMargins"
 import { mergeCell, mergeIndent, mergeParagraph, mergeRow, mergeRun, mergeTable, type Mutable } from "./merge"
@@ -186,6 +190,17 @@ function nearColor(a: string, b: string): boolean {
 
 	return true
 }
+
+// Whether glyphs painted with `fill` (undefined: the run's own colour) cover what lies under them.
+function opaqueFill(fill: ResolvedTextFill | undefined): boolean {
+	if (fill === undefined) return true
+	if (fill.kind === "none") return false
+	if (fill.kind === "solid") return (fill.color & 0xff) === 0xff
+
+	return fill.stops.every(([, color]) => (color & 0xff) === 0xff)
+}
+
+const EMU_PER_POINT = 12700
 
 const ZERO_DXA: WidthProps = { value: 0, type: "dxa" }
 const AUTO_WIDTH: WidthProps = { value: 0, type: "auto" }
@@ -441,6 +456,117 @@ export class PropertyResolver {
 		return color.val === undefined || color.val === "auto" ? undefined : color.val
 	}
 
+	// A w14 colour as 0xRRGGBBAA; undefined for a scheme colour the theme does not have.
+	private w14Color(color: W14Color): number | undefined {
+		const base =
+			color.rgb ?? (color.scheme === undefined ? undefined : this.theme?.schemeColor(color.scheme, this.settings.colorMapping))
+
+		if (base === undefined) return undefined
+
+		const hex =
+			color.transforms === undefined
+				? base
+				: applyColorTransforms(
+						base,
+						color.transforms.map(([kind, value]) => ({ kind: kind as ValuedColorTransformKind, value }))
+					)
+
+		return (Number.parseInt(hex, 16) * 256 + Math.round((color.alpha ?? 1) * 255)) >>> 0
+	}
+
+	private w14Fill(fill: W14Fill | undefined): ResolvedTextFill | undefined {
+		if (fill === undefined) return undefined
+		if (fill.kind === "none") return fill
+
+		if (fill.kind === "solid") {
+			const color = this.w14Color(fill.color)
+
+			return color === undefined ? undefined : { kind: "solid", color }
+		}
+
+		const stops: (readonly [number, number])[] = []
+
+		for (const [position, stop] of fill.stops) {
+			const color = this.w14Color(stop)
+
+			if (color !== undefined) stops.push([position, color])
+		}
+
+		if (stops.length === 0) return undefined
+
+		return {
+			kind: "gradient",
+			stops,
+			angle: fill.angle,
+			...(fill.path === undefined ? {} : { path: fill.path }),
+			...(fill.focus === undefined ? {} : { focus: fill.focus })
+		}
+	}
+
+	// The run's w14 text effects (MS-DOCX §2.6) with their colours resolved; undefined for none drawn.
+	private textEffects(acc: RunProps): ResolvedTextEffects | undefined {
+		if (
+			acc.textFill === undefined &&
+			acc.textOutline === undefined &&
+			acc.textGlow === undefined &&
+			acc.textShadow === undefined &&
+			acc.textReflection === undefined
+		)
+			return undefined
+
+		const out: Mutable<ResolvedTextEffects> = {}
+		const fill = this.w14Fill(acc.textFill)
+		const outline = acc.textOutline
+		const outlineFill = this.w14Fill(outline?.fill)
+		const glow = acc.textGlow
+		const glowColor = glow === undefined ? undefined : this.w14Color(glow.color)
+		const shadow = acc.textShadow
+		const shadowColor = shadow === undefined ? undefined : this.w14Color(shadow.color)
+		const reflection = acc.textReflection
+
+		if (fill !== undefined) out.fill = fill
+		if (outline !== undefined && outline.width > 0 && outlineFill !== undefined && outlineFill.kind !== "none")
+			out.outline = { width: outline.width / EMU_PER_POINT, fill: outlineFill }
+		if (glow !== undefined && glowColor !== undefined && glow.radius > 0)
+			out.glow = { radius: glow.radius / EMU_PER_POINT, color: glowColor }
+
+		// A shadow collapsed to nothing, or one exactly under an opaque glyph, draws nothing.
+		if (
+			shadow !== undefined &&
+			shadowColor !== undefined &&
+			(shadowColor & 0xff) > 0 &&
+			shadow.sx !== 0 &&
+			shadow.sy !== 0 &&
+			!(shadow.distance === 0 && shadow.blur === 0 && shadow.sx === 1 && shadow.sy === 1 && opaqueFill(fill))
+		) {
+			const angle = (shadow.direction * Math.PI) / 180
+
+			out.shadow = {
+				blur: shadow.blur / EMU_PER_POINT,
+				dx: (shadow.distance * Math.cos(angle)) / EMU_PER_POINT,
+				dy: (shadow.distance * Math.sin(angle)) / EMU_PER_POINT,
+				sx: shadow.sx,
+				sy: shadow.sy,
+				color: shadowColor
+			}
+		}
+
+		if (reflection !== undefined && reflection.startAlpha + reflection.endAlpha > 0) {
+			out.reflection = {
+				blur: reflection.blur / EMU_PER_POINT,
+				startAlpha: reflection.startAlpha,
+				endAlpha: reflection.endAlpha,
+				endPos: reflection.endPos,
+				distance: reflection.distance / EMU_PER_POINT,
+				direction: reflection.direction
+			}
+		}
+
+		for (const _ in out) return out
+
+		return undefined
+	}
+
 	border(border: BorderProps | undefined): ResolvedBorder | undefined {
 		if (border === undefined || border.style === "nil") return undefined
 		if (
@@ -497,6 +623,7 @@ export class PropertyResolver {
 	private finishRun(acc: RunProps, styleId: string | undefined): ResolvedRunProps {
 		const underline = acc.underline
 		const highlight = acc.highlight === undefined || acc.highlight === "none" ? undefined : HIGHLIGHT_COLORS[acc.highlight]
+		const textEffects = this.textEffects(acc)
 		const value = {
 			styleId,
 			fonts: this.fonts(acc.fonts),
@@ -539,7 +666,8 @@ export class PropertyResolver {
 			emphasis: acc.emphasis === "none" ? undefined : acc.emphasis,
 			fitText: acc.fitText,
 			lang: { latin: acc.lang?.latin, eastAsia: acc.lang?.eastAsia, bidi: acc.lang?.bidi },
-			eastAsianLayout: acc.eastAsianLayout
+			eastAsianLayout: acc.eastAsianLayout,
+			...(textEffects === undefined ? {} : { textEffects })
 		}
 
 		return this.runInterner.internWithId(value, id => ({ id, ...value }))

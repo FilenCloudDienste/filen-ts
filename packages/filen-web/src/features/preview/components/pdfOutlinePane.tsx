@@ -2,30 +2,41 @@ import { useEffect, useState, type KeyboardEvent } from "react"
 import { useTranslation } from "react-i18next"
 import { useVirtualList } from "@/lib/virtualList"
 import { focusWhenMounted } from "@/lib/focusWhenMounted"
-import { ChevronDownIcon, ChevronRightIcon, XIcon } from "lucide-react"
-import { resolveDestination, type PdfDestination, type PdfOutlineItem } from "@filen/office/dom/pdf"
+import { BookmarkPlusIcon, ChevronDownIcon, ChevronRightIcon, XIcon } from "lucide-react"
+import { outlinePath, resolveDestination, type PdfDestination, type PdfOutlineItem } from "@filen/office/dom/pdf"
+import { PDF_OUTLINE_TITLE_MAX, type PdfCommandArgs, type PdfOutlineCommands } from "@filen/office/dom/pdfedit"
 import type { PdfDomDocument } from "@filen/office/react/pdf"
 import { scheduleIdle } from "@filen/shared/dom/scheduleIdle"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu"
+import { InputDialog } from "@/components/dialogs/inputDialog"
 import { cn } from "@filen/shared"
+import { useBindings } from "@/lib/keymap/registry"
+import { isMacPlatform } from "@/lib/keymap/kbd.logic"
+import { isPdfDeleteKey } from "@/features/pdf/tools/toolKeys.logic"
 import {
 	currentSection,
 	hasChildren,
+	outlineAddPlace,
 	outlineKeyMove,
+	outlineMove,
 	outlinePositions,
 	rowsToResolve,
 	visibleRows,
+	type OutlineDirection,
 	type OutlineKey
 } from "@/features/preview/lib/pdfOutline.logic"
 
 // The document's outline as a tree beside the pages (the viewer's left pane, the editor's rail tab): the bookmarks as
 // rows, collapsible, the arrow keys moving through them and Enter going to one; the section the current page is in is
-// marked. A row's destination is resolved (which on a ranged file can read the page tree) only once it is on screen
+// marked. In the editor, bookmarks are added (going to the page shown), renamed (F2), pointed at the page shown, moved
+// and deleted (the editor's delete key) from a button and the rows' context menu. A row's destination is resolved (which on a ranged file can read the page tree) only once it is on screen
 // or near it, in idle time, and kept with the document.
 
 const ROW_HEIGHT = 28
 const OVERSCAN = 8
 const KEYS = new Set<string>(["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Home", "End"])
+const MAC = isMacPlatform()
 
 // Each document's resolved rows, per outline read from it: item index to its 1-based page, null for one leading
 // nowhere. Keyed by both, as a host can pair a new document (a relaid e-book) with the old one's outline for a moment.
@@ -97,6 +108,13 @@ function resolveInIdle(
 	}
 }
 
+// Runs a bookmark command on the editor (starting it on first use).
+export interface PdfOutlineEditor {
+	readonly run: <K extends keyof PdfOutlineCommands>(command: K, args: PdfCommandArgs[K]) => void
+}
+
+const NO_COLLAPSED: ReadonlySet<number> = new Set()
+
 export interface PdfOutlinePaneProps {
 	readonly document: PdfDomDocument
 	readonly outline: readonly PdfOutlineItem[]
@@ -105,14 +123,24 @@ export interface PdfOutlinePaneProps {
 	readonly onGo: (to: PdfDestination) => void
 	// The pane's own close button (the viewer's pane; the editor's tab has none).
 	readonly onClose?: () => void
+	// Bookmark editing, where the document may be changed.
+	readonly editor?: PdfOutlineEditor
 	readonly className?: string
 }
 
-export function PdfOutlinePane({ document, outline, page, onGo, onClose, className }: PdfOutlinePaneProps) {
+export function PdfOutlinePane({ document, outline, page, onGo, onClose, editor, className }: PdfOutlinePaneProps) {
 	const { t } = useTranslation("preview")
+	const bindings = useBindings()
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
-	const [collapsed, setCollapsed] = useState<ReadonlySet<number>>(() => new Set())
+	// The collapsed items of the outline they were collapsed in (an edited outline's indexes are others).
+	const [fold, setFold] = useState<{ readonly outline: readonly PdfOutlineItem[]; readonly collapsed: ReadonlySet<number> }>(() => ({
+		outline,
+		collapsed: NO_COLLAPSED
+	}))
+	const collapsed = fold.outline === outline ? fold.collapsed : NO_COLLAPSED
 	const [focused, setFocused] = useState(0)
+	// The Add or Rename dialog open.
+	const [prompt, setPrompt] = useState<{ readonly kind: "add" } | { readonly kind: "rename"; readonly index: number } | null>(null)
 	const resolved = resolvedOf(document, outline)
 	// Taken again as destinations resolve (the cache is outside React state).
 	const [seen, setSeen] = useState<Resolution>(() => ({ resolved }))
@@ -157,16 +185,58 @@ export function PdfOutlinePane({ document, outline, page, onGo, onClose, classNa
 	}
 
 	const toggle = (index: number): void => {
-		setCollapsed(previous => {
-			const next = new Set(previous)
+		const next = new Set(collapsed)
 
-			if (!next.delete(index)) next.add(index)
+		if (!next.delete(index)) next.add(index)
 
-			return next
-		})
+		setFold({ outline, collapsed: next })
+	}
+
+	const focusedItem = outline[focused]
+
+	const move = (direction: OutlineDirection): void => {
+		const args = outlineMove(outline, focused, direction)
+
+		if (editor !== undefined && args !== null) editor.run("outline.move", args)
+	}
+
+	const remove = (): void => {
+		if (editor !== undefined && focusedItem !== undefined) {
+			editor.run("outline.delete", { path: outlinePath(outline, focused), was: focusedItem.title })
+		}
+	}
+
+	const submitPrompt = (title: string): void => {
+		if (editor !== undefined && prompt !== null) {
+			if (prompt.kind === "add") {
+				editor.run("outline.add", { ...outlineAddPlace(outline, outline.length === 0 ? null : focused), title, page: page - 1 })
+			} else {
+				const item = outline[prompt.index]
+
+				if (item !== undefined) editor.run("outline.rename", { path: outlinePath(outline, prompt.index), was: item.title, title })
+			}
+		}
+
+		setPrompt(null)
 	}
 
 	const onKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
+		if (editor !== undefined && focusedItem !== undefined) {
+			if (event.key === "F2") {
+				event.preventDefault()
+				setPrompt({ kind: "rename", index: focused })
+
+				return
+			}
+
+			if (isPdfDeleteKey(event, bindings, MAC)) {
+				event.preventDefault()
+				remove()
+
+				return
+			}
+		}
+
 		if (event.key === "Enter" || event.key === " ") {
 			event.preventDefault()
 			go(focused)
@@ -204,87 +274,178 @@ export function PdfOutlinePane({ document, outline, page, onGo, onClose, classNa
 					</TooltipIconButton>
 				</div>
 			)}
-			<div
-				ref={setScrollElement}
-				role="tree"
-				aria-label={t("previewPdfOutlinePane")}
-				tabIndex={focusedRendered ? -1 : 0}
-				className="min-h-0 flex-1 scrollbar-gutter-stable overflow-y-auto py-1 outline-none"
-				onKeyDown={onKeyDown}
-				onFocus={event => {
-					if (event.target !== event.currentTarget) return
+			{editor === undefined ? null : (
+				<div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border pr-1 pl-3">
+					<span className="min-w-0 truncate text-xs text-muted-foreground">
+						{outline.length === 0 ? t("previewPdfOutlineEmpty") : null}
+					</span>
+					<TooltipIconButton
+						label={t("previewPdfOutlineAdd")}
+						onClick={() => {
+							setPrompt({ kind: "add" })
+						}}
+					>
+						<BookmarkPlusIcon />
+					</TooltipIconButton>
+				</div>
+			)}
+			<ContextMenu disabled={editor === undefined || focusedItem === undefined}>
+				<ContextMenuTrigger className="flex min-h-0 flex-1 flex-col select-auto">
+					<div
+						ref={setScrollElement}
+						role="tree"
+						aria-label={t("previewPdfOutlinePane")}
+						tabIndex={focusedRendered ? -1 : 0}
+						className="min-h-0 flex-1 scrollbar-gutter-stable overflow-y-auto py-1 outline-none"
+						onKeyDown={onKeyDown}
+						onFocus={event => {
+							if (event.target !== event.currentTarget) return
 
-					const first = virtualRows.map(row => rows[row.index]).find(index => index !== undefined)
+							const first = virtualRows.map(row => rows[row.index]).find(index => index !== undefined)
 
-					if (first !== undefined) {
-						setFocused(first)
-						event.currentTarget.querySelector<HTMLElement>(`[data-item="${String(first)}"]`)?.focus()
-					}
-				}}
-			>
-				<div
-					className="relative w-full"
-					style={{ height: list.totalSize }}
-				>
-					{virtualRows.map(row => {
-						const index = rows[row.index]
-						const item = index === undefined ? undefined : outline[index]
+							if (first !== undefined) {
+								setFocused(first)
+								event.currentTarget.querySelector<HTMLElement>(`[data-item="${String(first)}"]`)?.focus()
+							}
+						}}
+					>
+						<div
+							className="relative w-full"
+							style={{ height: list.totalSize }}
+						>
+							{virtualRows.map(row => {
+								const index = rows[row.index]
+								const item = index === undefined ? undefined : outline[index]
 
-						if (index === undefined || item === undefined) return null
+								if (index === undefined || item === undefined) return null
 
-						const parent = hasChildren(outline, index)
-						const open = parent && !collapsed.has(index)
+								const parent = hasChildren(outline, index)
+								const open = parent && !collapsed.has(index)
 
-						return (
-							<div
-								key={index}
-								role="treeitem"
-								data-item={index}
-								aria-level={item.depth + 1}
-								aria-posinset={positions[index]?.posInSet}
-								aria-setsize={positions[index]?.setSize}
-								aria-expanded={parent ? open : undefined}
-								aria-current={current === index ? "location" : undefined}
-								aria-disabled={item.dest === null ? true : undefined}
-								tabIndex={focused === index ? 0 : -1}
-								className={cn(
-									"absolute top-0 left-0 flex w-full cursor-default items-center gap-1 rounded-sm pr-2 text-sm focus-ring-row",
-									current === index ? "bg-accent font-medium text-accent-foreground" : "hover:bg-accent/50",
-									item.dest === null ? "text-muted-foreground" : undefined
-								)}
-								style={{
-									height: ROW_HEIGHT,
-									transform: `translateY(${String(row.start)}px)`,
-									paddingInlineStart: `${String(0.25 + item.depth * 0.75)}rem`
-								}}
-								onFocus={() => {
-									setFocused(index)
-								}}
-								onClick={() => {
-									setFocused(index)
-									go(index)
-								}}
-							>
-								{parent ? (
-									<span
-										aria-hidden="true"
-										className="flex size-4 shrink-0 items-center justify-center"
-										onClick={event => {
-											event.stopPropagation()
-											toggle(index)
+								return (
+									<div
+										key={index}
+										role="treeitem"
+										data-item={index}
+										aria-level={item.depth + 1}
+										aria-posinset={positions[index]?.posInSet}
+										aria-setsize={positions[index]?.setSize}
+										aria-expanded={parent ? open : undefined}
+										aria-current={current === index ? "location" : undefined}
+										aria-disabled={item.dest === null ? true : undefined}
+										tabIndex={focused === index ? 0 : -1}
+										className={cn(
+											"absolute top-0 left-0 flex w-full cursor-default items-center gap-1 rounded-sm pr-2 text-sm focus-ring-row",
+											current === index ? "bg-accent font-medium text-accent-foreground" : "hover:bg-accent/50",
+											item.dest === null ? "text-muted-foreground" : undefined
+										)}
+										style={{
+											height: ROW_HEIGHT,
+											transform: `translateY(${String(row.start)}px)`,
+											paddingInlineStart: `${String(0.25 + item.depth * 0.75)}rem`
+										}}
+										onFocus={() => {
+											setFocused(index)
+										}}
+										onContextMenu={() => {
+											setFocused(index)
+										}}
+										onClick={() => {
+											setFocused(index)
+											go(index)
 										}}
 									>
-										{open ? <ChevronDownIcon className="size-3.5" /> : <ChevronRightIcon className="size-3.5" />}
-									</span>
-								) : (
-									<span className="size-4 shrink-0" />
-								)}
-								<span className="min-w-0 truncate">{item.title}</span>
-							</div>
-						)
-					})}
-				</div>
-			</div>
+										{parent ? (
+											<span
+												aria-hidden="true"
+												className="flex size-4 shrink-0 items-center justify-center"
+												onClick={event => {
+													event.stopPropagation()
+													toggle(index)
+												}}
+											>
+												{open ? (
+													<ChevronDownIcon className="size-3.5" />
+												) : (
+													<ChevronRightIcon className="size-3.5" />
+												)}
+											</span>
+										) : (
+											<span className="size-4 shrink-0" />
+										)}
+										<span className="min-w-0 truncate">{item.title}</span>
+									</div>
+								)
+							})}
+						</div>
+					</div>
+				</ContextMenuTrigger>
+				<ContextMenuContent>
+					<ContextMenuItem
+						onClick={() => {
+							setPrompt({ kind: "rename", index: focused })
+						}}
+					>
+						{t("previewPdfOutlineRename")}
+					</ContextMenuItem>
+					<ContextMenuItem
+						onClick={() => {
+							if (editor !== undefined && focusedItem !== undefined) {
+								editor.run("outline.setPage", {
+									path: outlinePath(outline, focused),
+									was: focusedItem.title,
+									page: page - 1
+								})
+							}
+						}}
+					>
+						{t("previewPdfOutlineSetPage")}
+					</ContextMenuItem>
+					<ContextMenuSeparator />
+					{(
+						[
+							["up", "previewPdfOutlineMoveUp"],
+							["down", "previewPdfOutlineMoveDown"],
+							["in", "previewPdfOutlineIndent"],
+							["out", "previewPdfOutlineOutdent"]
+						] as const
+					).map(([direction, label]) => (
+						<ContextMenuItem
+							key={direction}
+							disabled={outlineMove(outline, focused, direction) === null}
+							onClick={() => {
+								move(direction)
+							}}
+						>
+							{t(label)}
+						</ContextMenuItem>
+					))}
+					<ContextMenuSeparator />
+					<ContextMenuItem
+						variant="destructive"
+						onClick={remove}
+					>
+						{t("previewPdfOutlineDelete")}
+					</ContextMenuItem>
+				</ContextMenuContent>
+			</ContextMenu>
+			{editor === undefined ? null : (
+				<InputDialog
+					open={prompt !== null}
+					pending={false}
+					title={prompt?.kind === "rename" ? t("previewPdfOutlineRenameTitle") : t("previewPdfOutlineAdd")}
+					body={prompt?.kind === "rename" ? t("previewPdfOutlineRenameBody") : t("previewPdfOutlineAddBody", { page })}
+					label={t("previewPdfOutlineName")}
+					initialValue={prompt?.kind === "rename" ? (outline[prompt.index]?.title ?? "") : ""}
+					maxLength={PDF_OUTLINE_TITLE_MAX}
+					submitLabel={prompt?.kind === "rename" ? t("previewPdfOutlineRename") : t("previewPdfOutlineAddSubmit")}
+					validate={value => value.trim().length > 0}
+					onOpenChange={open => {
+						if (!open) setPrompt(null)
+					}}
+					onSubmit={submitPrompt}
+				/>
+			)}
 		</div>
 	)
 }

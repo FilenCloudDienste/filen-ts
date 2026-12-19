@@ -398,6 +398,7 @@ describe("large blocks joined to their stored cells", () => {
 		}
 	})
 
+	// Two random workbooks edited through every structural change, checked after each: seconds on a loaded runner.
 	it("follow edits: cells set and cleared, written past the end, rows and columns inserted and removed, undone", () => {
 		for (const dense of [false, true]) {
 			const { book: workbook, formulas } = book(dense ? 31 : 17, false, dense)
@@ -462,7 +463,7 @@ describe("large blocks joined to their stored cells", () => {
 				pair.destroy()
 			}
 		}
-	})
+	}, 60_000)
 
 	it("read a formula inside the block that reads the block as the full join does", () => {
 		const grid: Grid = new Map<string, Typed>([

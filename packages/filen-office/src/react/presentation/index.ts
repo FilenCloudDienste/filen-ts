@@ -38,7 +38,7 @@ export {
 	type PresentationJump,
 	type PresentationMediaRequest
 } from "./links"
-export { SlideRail, type SlideRailProps } from "./rail/SlideRail"
+export { RAIL_ITEM_CHROME, SlideRail, type SlideRailProps } from "./rail/SlideRail"
 export { MasterRail, type MasterRailItem, type MasterRailProps } from "./rail/MasterRail"
 export { NotesPanel, type NotesPanelProps } from "./notes/NotesPanel"
 export { NotesText } from "./notes/NotesText"
@@ -60,6 +60,7 @@ export {
 	useShapeSelection,
 	type Bounds,
 	type ClickTarget,
+	type PictureCropping,
 	type SelectionKind,
 	type ShapeSelection,
 	type ShapeSelectionState,
@@ -101,6 +102,7 @@ export { SlideShow, type ShowBarState, type SlideShowProps } from "./show/player
 export { changePointer, type PointerChange } from "./show/pointer"
 export { type ShowMediaEvents, type ShowMediaHandle, type ShowMediaMount } from "./show/stage"
 export { DEFAULT_SHOW_OPTIONS, showOptionsOf, type ShowOptions } from "./show/timeline"
+export { RehearsalClock, rehearsalTime, rehearsedTimingsOp } from "./show/rehearsal"
 export {
 	showMediaMount,
 	type MediaCommand,

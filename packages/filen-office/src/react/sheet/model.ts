@@ -1,5 +1,6 @@
 import {
 	CellFlag,
+	SHEET_GROUP_COMMANDS,
 	SHEET_MAX_COLS,
 	SHEET_MAX_ROWS,
 	cellTileKey,
@@ -104,6 +105,12 @@ export interface SheetGridSnapshot {
 	readonly readOnly: boolean
 	// Formulas are shown in their cells instead of their results (Ctrl+`).
 	readonly showFormulas: boolean
+	// The sheets grouped with the one shown (Shift- or Ctrl-click on the tabs), the shown one among them, in sheet
+	// order: the cell edits made on it are made on every one of them. Empty when no sheets are grouped.
+	readonly group: readonly SheetId[]
+	// Counts the edits, undos and redos made (recalculated results arriving are none): what is drawn over the cells
+	// for the workbook as it stood (tracer arrows) is stale once it moves.
+	readonly edits: number
 }
 
 export interface SheetGridSheetError {
@@ -262,6 +269,21 @@ function sameActive(a: GridActiveCell, b: GridActiveCell): boolean {
 	return a.text === b.text && a.input === b.input && a.flags === b.flags && a.known === b.known
 }
 
+// A sheet group: the visible worksheets of `ids`, in sheet order; empty under two. A group edits cells, which chart,
+// dialog and macro sheets do not hold.
+export function groupOf(sheets: readonly SheetSummary[], ids: readonly SheetId[]): readonly SheetId[] {
+	const wanted = new Set(ids)
+	const group = sheets
+		.filter(entry => entry.state === "visible" && entry.kind === "worksheet" && wanted.has(entry.id))
+		.map(entry => entry.id)
+
+	return group.length > 1 ? group : []
+}
+
+function sameIds(a: readonly SheetId[], b: readonly SheetId[]): boolean {
+	return a.length === b.length && a.every((id, index) => id === b[index])
+}
+
 export class SheetGridModel {
 	// What the grid reads from.
 	readonly session: SheetReadSource
@@ -355,7 +377,9 @@ export class SheetGridModel {
 			failed: null,
 			sheetError: null,
 			readOnly: false,
-			showFormulas: false
+			showFormulas: false,
+			group: [],
+			edits: 0
 		}
 	}
 
@@ -402,6 +426,13 @@ export class SheetGridModel {
 	private update(patch: Partial<SheetGridSnapshot>, chromeOnly = false): void {
 		const previous = this.snapshot
 		const next = { ...previous, ...patch }
+
+		// A sheet deleted or hidden leaves the group; showing one outside it ungroups.
+		if (next.group.length > 0 && (patch.sheets !== undefined || patch.sheet !== undefined)) {
+			const group = next.group.includes(next.sheet) ? groupOf(next.sheets, next.group) : []
+
+			if (!sameIds(group, next.group)) next.group = group
+		}
 
 		if (patch.active === undefined) {
 			const active = this.activeCell(next.sheet, next.selection.active)
@@ -458,6 +489,16 @@ export class SheetGridModel {
 		this.zoom = percent === null ? null : Math.min(400, Math.max(10, percent))
 		this.axesMemo = null
 		this.repaint()
+	}
+
+	// Groups `sheets` with the one shown (which joins them), as Excel's Shift- and Ctrl-click on the tabs do; fewer
+	// than two visible sheets ungroup.
+	setGroup(sheets: readonly SheetId[]): void {
+		const joined = groupOf(this.snapshot.sheets, [...sheets, this.snapshot.sheet])
+		// The sheet shown is always one of its group.
+		const group = joined.includes(this.snapshot.sheet) ? joined : []
+
+		if (!sameIds(group, this.snapshot.group)) this.update({ group }, true)
 	}
 
 	setShowFormulas(showFormulas: boolean): void {
@@ -1023,6 +1064,19 @@ export class SheetGridModel {
 		return celllessSheet(this.snapshot, sheet)
 	}
 
+	// A dialog that adds to the open entry (Insert Function) holds it open: its editor losing focus to the dialog
+	// leaves it uncommitted, for the dialog to add to or Cancel to leave as it was.
+	private entryHeld = false
+
+	holdEntry(held: boolean): void {
+		this.entryHeld = held
+	}
+
+	// Whether an entry editor's blur leaves the entry open.
+	holdsEntry(): boolean {
+		return this.entryHeld
+	}
+
 	// Starts an entry in the active cell from `text`, or from what the cell holds (its input) when null. False when
 	// the cell cannot be edited.
 	startEditing(text: string | null, mode: GridEditing["mode"]): boolean {
@@ -1331,7 +1385,13 @@ export class SheetGridModel {
 	// Runs a command and applies its change. `report`: a refusal goes to onRefusal.
 	async command(command: SheetCommand, report = true): Promise<SheetCommandResult> {
 		const moves = this.moves
-		const result = await (this.edit?.command(command) ?? this.refused())
+		const { group, sheet } = this.snapshot
+		// A cell edit of the sheet shown goes to every sheet grouped with it, as one step.
+		const sent: SheetCommand =
+			group.length > 1 && SHEET_GROUP_COMMANDS.has(command.type) && "sheet" in command && command.sheet === sheet
+				? { type: "sheets.group", sheets: [sheet, ...group.filter(id => id !== sheet)], command }
+				: command
+		const result = await (this.edit?.command(sent) ?? this.refused())
 		// Changes before this answer arrived before it: a newer version is this command's step.
 		const before = this.snapshot.state.version
 
@@ -1423,7 +1483,7 @@ export class SheetGridModel {
 	// `moves`: the selection moves counted when the command was sent.
 	private settle(result: SheetCommandResult, reported: SheetCommand | "undo" | "redo" | null, moves: number): void {
 		if (result.ok) {
-			this.apply(result.change, moves)
+			this.apply(result.change, moves, true)
 
 			return
 		}
@@ -1465,7 +1525,8 @@ export class SheetGridModel {
 	// A change, as a command answer or an event carries it: patches folded into held tiles (or kept for tiles still
 	// on their way), invalidated tiles dropped, layouts, the sheet list, styles and the selection taken. `moves`: for
 	// a command's answer, the selection moves counted when it was sent; its selection is dropped once the user moved.
-	apply(change: SheetChange, moves = this.moves): void {
+	// `edited`: the answer to a command, an undo or a redo that went through, counted in the same snapshot.
+	apply(change: SheetChange, moves = this.moves, edited = false): void {
 		if (this.disposed) return
 
 		this.fitter.changed(change)
@@ -1513,6 +1574,8 @@ export class SheetGridModel {
 		if (change.styles !== undefined) this.appendStyles(change.styles)
 
 		const update: { -readonly [K in keyof SheetGridSnapshot]?: SheetGridSnapshot[K] } = {}
+
+		if (edited) update.edits = this.snapshot.edits + 1
 
 		if (change.sheets !== undefined) {
 			const ids = new Set(change.sheets.map(sheet => sheet.id))

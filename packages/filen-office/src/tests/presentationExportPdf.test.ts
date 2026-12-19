@@ -2,7 +2,7 @@ import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { standardSecurityKey } from "../core/pdfwrite/crypto"
 import { fitBox, handoutPage, pageCount, type HandoutsPerPage } from "../core/presentation/pages"
-import { JPEG_32x24 } from "./pdfWriteFixtures"
+import { JPEG_32x24, inflatedStreams } from "./pdfWriteFixtures"
 import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
 import { deckPdf, installTestRealm, jobSession, openDeck } from "./presentationExportFixtures"
 import { installPresentationRealm, type RealmCanvas } from "../dom/presentation/services"
@@ -254,6 +254,16 @@ describe("presentation PDF export", () => {
 			reader.close()
 			installJobsRealm(undefined)
 		}
+	})
+
+	it("writes an archival PDF/A-2b file when asked", { timeout: 60_000 }, async () => {
+		const context = await openDeck(deck())
+		const { bytes } = await deckPdf(context, { pdfa: true })
+		const text = new TextDecoder("latin1").decode(bytes)
+
+		expect(text).toContain("<pdfaid:part>2</pdfaid:part>")
+		expect(text).toContain("<pdfaid:conformance>B</pdfaid:conformance>")
+		expect(inflatedStreams(bytes)).toContain("/GTS_PDFA1")
 	})
 
 	it("writes the same bytes for the same deck", { timeout: 60_000 }, async () => {

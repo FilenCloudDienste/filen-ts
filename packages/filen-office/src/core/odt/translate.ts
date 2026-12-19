@@ -1,5 +1,5 @@
 import { appendAll } from "../arrays"
-import { ZipError, sliceClock, type ByteSource, type SliceClock, type Slicing, type ZipLimits } from "../opc/index"
+import { ZipError, sliceClock, type ByteSource, type SliceClock, type Slicing, type ZipArchive, type ZipLimits } from "../opc/index"
 import { runSliced } from "../slicing"
 import type { LinkedPart } from "../opc/package"
 import { METHOD_STORED } from "../opc/zipReader"
@@ -13,7 +13,8 @@ import {
 	locateBody,
 	parseLength,
 	readContentPrologue,
-	type ContentPrologue
+	type ContentPrologue,
+	type OdfStyle
 } from "../odf/index"
 import { ODF_LINE_GAP, ODF_OBJECT_LINES, ODF_PADDING, ODF_STYLE_NS } from "../docx/layout/geometry"
 import { metaTitle } from "../odf/meta"
@@ -32,12 +33,12 @@ import {
 import { paragraph } from "./flow"
 import { hyphenationSettings } from "./hyphenation"
 import { NOTE_RESTARTS, NUMBER_FORMATS } from "./numberFormats"
-import { IMAGE_KINDS, imageKind, SNIFF_LENGTH, type ImageKind } from "./frames"
+import { cropped, IMAGE_KINDS, imageKind, jpegHeaderEnd, pictureSize, SNIFF_LENGTH, type ImageKind, type PictureSize } from "./frames"
 import { GeometryError } from "./geometry"
 import { readContentPrologueSliced } from "../odf/prologue"
 import { BodyFlow } from "./pages"
 import { BodyScanner, OdtScanError, type BodyBatch } from "./scan"
-import { Translator, type TranslatorSettings } from "./translator"
+import { commentParaId, Translator, type TranslatorSettings } from "./translator"
 import type { OdtOrigin, OdtTranslateResult, OdtTranslation } from "./types"
 import { PART_NAMESPACES, REL, twips, XML_DECLARATION } from "./wml"
 
@@ -71,25 +72,25 @@ function mayBePicture(name: string): boolean {
 	)
 }
 
-// The first SNIFF_LENGTH bytes of a stream (fewer where it is shorter), inflating no further than they reach.
-async function head(odf: OdfPackage, name: string, clock: SliceClock | undefined): Promise<Uint8Array> {
-	const entry = odf.archive.get(name)
+// The first `length` bytes of a stream (fewer where it is shorter), inflating no further than they reach.
+async function head(archive: ZipArchive, name: string, clock: SliceClock | undefined, length = SNIFF_LENGTH): Promise<Uint8Array> {
+	const entry = archive.get(name)
 
 	if (entry === undefined) return new Uint8Array(0)
 
 	if (entry.method === METHOD_STORED) {
-		const { dataOffset } = await odf.archive.layout(entry)
+		const { dataOffset } = await archive.layout(entry)
 
-		return odf.archive.source.read(dataOffset, Math.min(SNIFF_LENGTH, entry.compressedSize))
+		return archive.source.read(dataOffset, Math.min(length, entry.compressedSize))
 	}
 
 	// A step can inflate nothing (a stored deflate block not yet whole) or less than the sniff needs: chunks are
 	// copied in (each is the caller's only until the stream moves on) until it is held.
-	const out = new Uint8Array(Math.min(SNIFF_LENGTH, entry.uncompressedSize))
+	const out = new Uint8Array(Math.min(length, entry.uncompressedSize))
 	let held = 0
 
 	try {
-		for await (const chunk of odf.archive.stream(entry, clock)) {
+		for await (const chunk of archive.stream(entry, clock)) {
 			const take = Math.min(chunk.length, out.length - held)
 
 			out.set(chunk.subarray(0, take), held)
@@ -104,6 +105,46 @@ async function head(odf: OdfPackage, name: string, clock: SliceClock | undefined
 	}
 
 	return out.subarray(0, held)
+}
+
+// How far into a JPEG its frame header is looked for: EXIF (with its thumbnail), ICC and other application segments
+// come first, each at most 64 KiB.
+const JPEG_HEADER_LIMIT = 1024 * 1024
+
+// A JPEG's own size where its frame header may lie past its first bytes: its segments are walked by their lengths, the
+// prefix read again longer (doubling) until the header is in it.
+export async function jpegSize(archive: ZipArchive, name: string, clock: SliceClock | undefined): Promise<PictureSize | undefined> {
+	let held = await head(archive, name, clock)
+
+	for (;;) {
+		const end = jpegHeaderEnd(held)
+
+		if (typeof end === "number") return pictureSize(held.subarray(0, end))
+		if (end.need > JPEG_HEADER_LIMIT) return undefined
+
+		const longer = await head(archive, name, clock, Math.min(JPEG_HEADER_LIMIT, Math.max(end.need + SNIFF_LENGTH, held.length * 2)))
+
+		// The stream ends before the header.
+		if (longer.length <= held.length) return undefined
+
+		held = longer
+	}
+}
+
+// Whether any graphic style of the document crops (fo:clip, Part 3 §20.179): only then do pictures' own sizes past
+// their first bytes matter.
+function cropsPictures(sheet: OdfStyleSheet): boolean {
+	const crops = (style: OdfStyle | undefined): boolean => cropped(style?.properties.get("graphic")?.attributes.get("fo:clip"))
+
+	if (crops(sheet.defaults.get("graphic"))) return true
+
+	for (const style of sheet.commonStyles("graphic")) if (crops(style)) return true
+
+	for (const scope of ["styles", "content"] as const) {
+		for (const name of sheet.automaticNames("graphic", scope)) if (crops(sheet.style("graphic", name, scope))) return true
+	}
+
+	return false
 }
 
 export function configBoolean(settings: XmlDocument | undefined, name: string): boolean | undefined {
@@ -255,9 +296,23 @@ async function translate(odf: OdfPackage, options: OdtTranslateOptions): Promise
 	const floatsOnPage = !(configBoolean(settingsXml, "DoNotCaptureDrawObjsOnPage") ?? false)
 	const gap = lineGap(configurationSettings(settingsXml))
 	const kinds = new Map<string, ImageKind>()
+	const sizes = new Map<string, PictureSize>()
+	// JPEGs whose frame header lies past their first bytes (EXIF first): sized once a style crops.
+	const unsized: string[] = []
+	// Those of them read to no size (header past the limit, truncated stream).
+	const unsizable = new Set<string>()
 
 	for (const entry of odf.archive.entries) {
-		if (mayBePicture(entry.name) && kinds.size < 10_000) kinds.set(entry.name, imageKind(await head(odf, entry.name, clock)))
+		if (!mayBePicture(entry.name) || kinds.size >= 10_000) continue
+
+		const bytes = await head(odf.archive, entry.name, clock)
+		const size = pictureSize(bytes)
+		const kind = imageKind(bytes)
+
+		kinds.set(entry.name, kind)
+
+		if (size !== undefined) sizes.set(entry.name, size)
+		else if (kind === "jpeg" && bytes.length === SNIFF_LENGTH) unsized.push(entry.name)
 	}
 
 	const content = odf.archive.get("content.xml")
@@ -273,9 +328,21 @@ async function translate(odf: OdfPackage, options: OdtTranslateOptions): Promise
 		const sheet = clock === undefined ? new OdfStyleSheet(styles, prologue) : await OdfStyleSheet.build(styles, prologue, clock)
 		sheet.keepAtMost = KEEP_STYLES
 
+		if (unsized.length > 0 && cropsPictures(sheet)) {
+			for (const name of unsized) {
+				const size = await jpegSize(odf.archive, name, clock)
+
+				if (size === undefined) unsizable.add(name)
+				else sizes.set(name, size)
+			}
+		}
+
+		unsized.length = 0
+
 		const created = new Translator(odf, sheet, new OdfStyleResolver(sheet, { keepAtMost: KEEP_STYLES }), settings)
 
 		for (const [name, kind] of kinds) created.frames.kinds.set(name, kind)
+		for (const [name, size] of sizes) created.frames.sizes.set(name, size)
 
 		created.pages.body = body
 		created.document = prologue.document
@@ -419,7 +486,8 @@ async function translate(odf: OdfPackage, options: OdtTranslateOptions): Promise
 		translation: {
 			...assemble(odf, translator, body, origins, originsExact, floatsOnPage, gap, title),
 			endState,
-			...(translator.tableSpacing.size === 0 ? {} : { tableSpacing: translator.tableSpacing })
+			...(translator.tableSpacing.size === 0 ? {} : { tableSpacing: translator.tableSpacing }),
+			...(unsizable.size === 0 ? {} : { unsizedPictures: unsizable })
 		}
 	}
 }
@@ -446,6 +514,49 @@ function notesProperties(translator: Translator, noteClass: "footnote" | "endnot
 	if (noteClass === "footnote" && configuration.get("text:footnotes-position") === "document") translator.lossy("sectionProperties")
 
 	return `<w:${noteClass}Pr>${format === undefined ? "" : `<w:numFmt w:val="${format}"/>`}${Number.isInteger(start) && start > 0 ? `<w:numStart w:val="${start + 1}"/>` : ""}${restart === undefined ? "" : `<w:numRestart w:val="${restart}"/>`}</w:${noteClass}Pr>`
+}
+
+const W15_NS = "http://schemas.microsoft.com/office/word/2012/wordml"
+
+// word/commentsExtended.xml for annotations LibreOffice threads (loext:parent-name, the office:name of the one
+// answered) or marks resolved (loext:resolved); undefined where none is. A reply answers its thread's first comment,
+// as Word threads them (MS-DOCX 2.5.3.1); a parent name naming no annotation, or a loop, threads nothing.
+export function commentsExtended(
+	annotations: readonly { readonly name: string | undefined; readonly parent: string | undefined; readonly resolved: boolean }[]
+): string | undefined {
+	if (!annotations.some(annotation => annotation.resolved || annotation.parent !== undefined)) return undefined
+
+	const byName = new Map<string, number>()
+
+	annotations.forEach((annotation, id) => {
+		if (annotation.name !== undefined && !byName.has(annotation.name)) byName.set(annotation.name, id)
+	})
+
+	let entries = ""
+
+	annotations.forEach((annotation, id) => {
+		const seen = new Set([id])
+		let root: number | undefined
+
+		for (let at = annotation.parent === undefined ? undefined : byName.get(annotation.parent); at !== undefined;) {
+			if (seen.has(at)) {
+				root = undefined
+
+				break
+			}
+
+			seen.add(at)
+			root = at
+
+			const next = annotations[at]?.parent
+
+			at = next === undefined ? undefined : byName.get(next)
+		}
+
+		entries += `<w15:commentEx w15:paraId="${commentParaId(id)}"${root === undefined ? "" : ` w15:paraIdParent="${commentParaId(root)}"`} w15:done="${annotation.resolved ? "1" : "0"}"/>`
+	})
+
+	return `${XML_DECLARATION}<w15:commentsEx xmlns:w15="${W15_NS}">${entries}</w15:commentsEx>`
 }
 
 function assemble(
@@ -552,6 +663,18 @@ function assemble(
 		)
 		override("word/comments.xml", "comments")
 		relate("comments", "comments.xml")
+
+		const extended = commentsExtended(translator.annotations)
+
+		if (extended !== undefined) {
+			parts.set("word/commentsExtended.xml", encodeUtf8(extended))
+			overrides.push(
+				'<Override PartName="/word/commentsExtended.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml"/>'
+			)
+			relationships.push(
+				`<Relationship Id="rIdOdt${relationships.length + 1}" Type="http://schemas.microsoft.com/office/2011/relationships/commentsExtended" Target="commentsExtended.xml"/>`
+			)
+		}
 	}
 
 	for (const [name, bytes] of translator.pages.parts) parts.set(name, bytes)
@@ -610,15 +733,29 @@ function assemble(
 		)
 	)
 
+	const annotationNames = new Map<string, string>()
+
+	translator.annotations.forEach((annotation, id) => {
+		if (annotation.name !== undefined) annotationNames.set(String(id), annotation.name)
+	})
+
 	return {
 		parts,
 		origins,
 		originsExact,
+		...(annotationNames.size === 0 ? {} : { annotationNames }),
 		facts: odf.facts,
 		lossy: translator.lossyCounts,
 		objects: translator.objectKinds,
 		numbering: translator.lists.numStyles,
 		media: new Map(translator.frames.media.map(media => [media.part, media.source])),
+		pictureSizes: new Map(
+			translator.frames.media.flatMap(media => {
+				const size = translator.frames.sizes.get(media.source)
+
+				return size === undefined ? [] : [[media.source, size] as const]
+			})
+		),
 		sections: translator.pages.sections
 	}
 }

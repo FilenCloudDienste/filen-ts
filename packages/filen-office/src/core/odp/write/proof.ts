@@ -25,7 +25,7 @@ import type { OdpWriteSource } from "./source"
 import { OdpStyles, takenInStreams } from "./styles"
 import { isRefused } from "../../presentation/refusal"
 
-// Proof gate 1 for ODP (§1.5.3): before the first edit on a slide, each source shape is written by the emitters as an
+// Proof gate 1 for ODP: before the first edit on a slide, each source shape is written by the emitters as an
 // edit of what it already says (its box, its text, its name, title and visibility rewritten from the model) and read
 // back by the reader; a shape that does not read back as the model holds it is locked (proofFailed): selectable,
 // its bytes kept, moved only when its box alone writes back (isBoxWritable). A locked shape's content is never
@@ -288,7 +288,8 @@ function readBack(
 	const context = new OdpContext(sheet, parts.budgets, new DeckTally(parts.budgets), pages, {
 		mediaType: part => parts.context.mediaType(part),
 		has: part => parts.context.hasPart(part),
-		templates: new Map()
+		templates: new Map(),
+		formula: part => parts.context.formula(part)
 	})
 
 	const page = fragment.document.firstChildElement(fragment.document.documentElement())

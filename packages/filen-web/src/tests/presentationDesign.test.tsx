@@ -4,7 +4,13 @@ import "@/tests/support/officeKeys"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import i18n from "i18next"
-import { slideRef, type DeckOp, type PresentationDesignInfo } from "@filen/office/core/presentation"
+import {
+	DEFAULT_THEME_COLORS,
+	slideRef,
+	type DeckOp,
+	type DesignThemeInfo,
+	type PresentationDesignInfo
+} from "@filen/office/core/presentation"
 import { FILEN_THEMES } from "@filen/office/core/templates"
 import type { CommandResult, OpenInfo, SlideLayer, SlideRender } from "@filen/office/dom/presentation"
 import { createShapeSelection } from "@filen/office/react/presentation"
@@ -53,18 +59,15 @@ const LAYOUT_NAMES = {
 	vertTx: "Title and Vertical Text",
 	vertTitleAndTx: "Vertical Title and Text"
 }
-const DESIGN: PresentationDesignInfo = {
-	themes: [
-		{
-			master: MASTER,
-			key: "/ppt/slideMasters/slideMaster1.xml",
-			name: "Filen filen 1",
-			gallery: { id: "filen", variant: 0 },
-			colors: { background: "FFFFFF", text: "000000", accents: ["2563EB", "F97316", "6B7280"] },
-			fonts: { major: "Calibri Light", minor: "Calibri" }
-		}
-	]
+const DESIGN_THEME: DesignThemeInfo = {
+	master: MASTER,
+	key: "/ppt/slideMasters/slideMaster1.xml",
+	name: "Filen filen 1",
+	gallery: { id: "filen", variant: 0 },
+	colors: { background: "FFFFFF", text: "000000", accents: ["2563EB", "F97316", "6B7280"] },
+	fonts: { major: "Calibri Light", minor: "Calibri" }
 }
+const DESIGN: PresentationDesignInfo = { themes: [DESIGN_THEME] }
 
 function mount(
 	format: "pptx" | "odp" = "pptx",
@@ -95,6 +98,7 @@ function mount(
 		editor: {
 			store: {},
 			session: {},
+			info,
 			editable: true,
 			current: 1,
 			currentRef: SLIDES[1]?.ref,
@@ -219,6 +223,149 @@ describe("Design tab", () => {
 			},
 			{ family: "design", kind: "setVariant", master: MASTER, variant: 1 }
 		])
+	})
+
+	it("recolours the current theme with a Filen palette, and offers the theme's own colours back once customised", async () => {
+		const { ops } = mount()
+
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "Colors" }))
+			await Promise.resolve()
+		})
+
+		expect(screen.queryByRole("menuitem", { name: "Reset Theme Colors" })).toBeNull()
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Slate, variant 2" }))
+
+		const slate = FILEN_THEMES.find(theme => theme.id === "slate")
+
+		expect(ops).toEqual([
+			{
+				family: "design",
+				kind: "setThemeScheme",
+				master: MASTER,
+				colors: { name: "Slate, variant 2", colors: slate?.variants[1].colors }
+			}
+		])
+		cleanup()
+
+		const custom = mount("pptx", false, {
+			design: { themes: [{ ...DESIGN_THEME, custom: { colors: "Mine" } }] }
+		})
+
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "Colors" }))
+			await Promise.resolve()
+		})
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Reset Theme Colors" }))
+		expect(custom.ops).toEqual([{ family: "design", kind: "setThemeScheme", master: MASTER, colors: "theme" }])
+	})
+
+	it("sets each theme colour and the scheme's name through Customize Colors", async () => {
+		const theme = FILEN_THEMES[0]
+
+		if (theme === undefined) throw new Error("no Filen theme")
+
+		const scheme = theme.variants[0].colors
+		const { ops } = mount("pptx", true, { design: { themes: [{ ...DESIGN_THEME, scheme }] } })
+
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "Colors" }))
+			await Promise.resolve()
+		})
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Customize Colors…" }))
+
+		const dialog = await screen.findByRole("dialog", { name: "Customize theme colors" })
+
+		fireEvent.change(within(dialog).getByLabelText("Accent 1"), { target: { value: "#c00000" } })
+		fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Brand" } })
+		fireEvent.click(within(dialog).getByRole("button", { name: "Save" }))
+
+		await waitFor(() => {
+			expect(ops).toEqual([
+				{
+					family: "design",
+					kind: "setThemeScheme",
+					master: MASTER,
+					colors: { name: "Brand", colors: { ...scheme, accent1: "C00000" } }
+				}
+			])
+		})
+	})
+
+	it("starts a slot the theme lacks as the default theme's colour, not black", async () => {
+		const theme = FILEN_THEMES[0]
+
+		if (theme === undefined) throw new Error("no Filen theme")
+
+		const scheme = Object.fromEntries(Object.entries(theme.variants[0].colors).filter(([slot]) => slot !== "lt1"))
+		const { ops } = mount("pptx", true, { design: { themes: [{ ...DESIGN_THEME, scheme }] } })
+
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "Colors" }))
+			await Promise.resolve()
+		})
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Customize Colors…" }))
+
+		const dialog = await screen.findByRole("dialog", { name: "Customize theme colors" })
+
+		fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Brand" } })
+		fireEvent.click(within(dialog).getByRole("button", { name: "Save" }))
+
+		await waitFor(() => {
+			expect(ops).toEqual([
+				{
+					family: "design",
+					kind: "setThemeScheme",
+					master: MASTER,
+					colors: { name: "Brand", colors: { ...scheme, lt1: DEFAULT_THEME_COLORS.lt1 } }
+				}
+			])
+		})
+	})
+
+	it("sets the theme's heading and body fonts from a pair or Customize Fonts", async () => {
+		const { ops } = mount("pptx", true)
+
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "Fonts" }))
+			await Promise.resolve()
+		})
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Cambria / Calibri" }))
+
+		expect(ops).toEqual([
+			{
+				family: "design",
+				kind: "setThemeScheme",
+				master: MASTER,
+				fonts: { name: "Cambria / Calibri", major: "Cambria", minor: "Calibri" }
+			}
+		])
+
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "Fonts" }))
+			await Promise.resolve()
+		})
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Customize Fonts…" }))
+
+		const dialog = await screen.findByRole("dialog", { name: "Customize theme fonts" })
+
+		fireEvent.click(within(dialog).getByRole("button", { name: "Save" }))
+
+		await waitFor(() => {
+			expect(ops[1]).toEqual({
+				family: "design",
+				kind: "setThemeScheme",
+				master: MASTER,
+				fonts: { name: "Custom 1", major: "Calibri Light", minor: "Calibri" }
+			})
+		})
+	})
+
+	it("offers no theme colours or fonts in an OpenDocument presentation", () => {
+		mount("odp")
+
+		expect(screen.queryByRole("button", { name: "Colors" })).toBeNull()
+		expect(screen.queryByRole("button", { name: "Fonts" })).toBeNull()
 	})
 
 	it("says why a scaled size change was refused and stays open for Don't scale", async () => {

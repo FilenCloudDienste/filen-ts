@@ -33,8 +33,10 @@ export interface AutoFilterColumn {
 export interface AutoFilterSortCondition {
 	readonly ref: SheetRange
 	readonly descending: boolean
-	// sortBy other than "value" (a cell colour, a font colour, an icon), or a custom list: kept, not applied here.
+	// sortBy other than "value" (a cell colour, a font colour, an icon), or a custom list.
 	readonly byValue: boolean
+	// What it orders on besides the values; null for a sortBy this reader does not know (kept, never applied).
+	readonly by: SortConditionBy | null | undefined
 }
 
 export interface AutoFilterSort {
@@ -208,21 +210,57 @@ function readCriteria(document: XmlDocument, node: number): { criteria: SheetFil
 				found = { criteria: { kind: "color", cell: bool(document.attribute(child, "cellColor"), true), color: null }, dxfId }
 				break
 			}
-			case "iconFilter":
-				found = {
-					criteria: {
-						kind: "icon",
-						iconSet: document.attribute(child, "iconSet") ?? "",
-						iconId: Number(document.attribute(child, "iconId") ?? "-1")
-					}
-				}
+			case "iconFilter": {
+				// No iconId: the cells with no icon (§18.3.2.6).
+				const iconId = Number(document.attribute(child, "iconId") ?? "-1")
+
+				if (!Number.isInteger(iconId) || iconId < -1) return "unknown"
+
+				found = { criteria: { kind: "icon", iconSet: document.attribute(child, "iconSet") ?? "", iconId } }
 				break
+			}
 			default:
 				return "unknown"
 		}
 	}
 
 	return found ?? { criteria: null }
+}
+
+// A sort condition's sortBy and what it names (§18.3.1.91): undefined for the values, null for what does not read.
+function readConditionBy(
+	document: XmlDocument,
+	node: number,
+	sortBy: string,
+	customList: string | undefined
+): SortConditionBy | null | undefined {
+	switch (sortBy) {
+		case "value": {
+			if (customList === undefined) return undefined
+
+			const items = customList
+				.split(",")
+				.map(item => item.trim())
+				.filter(item => item !== "")
+
+			return items.length === 0 ? null : { sortBy: "value", customList: items }
+		}
+		case "cellColor":
+		case "fontColor": {
+			const dxfId = Number(document.attribute(node, "dxfId") ?? "-1")
+
+			return Number.isInteger(dxfId) && dxfId >= 0 ? { sortBy, dxfId } : null
+		}
+		case "icon": {
+			const iconId = Number(document.attribute(node, "iconId") ?? "-1")
+
+			return Number.isInteger(iconId) && iconId >= -1
+				? { sortBy: "icon", iconSet: document.attribute(node, "iconSet") ?? "", iconId }
+				: null
+		}
+		default:
+			return null
+	}
 }
 
 function readSort(document: XmlDocument, node: number): AutoFilterSort | null {
@@ -240,11 +278,13 @@ function readSort(document: XmlDocument, node: number): AutoFilterSort | null {
 		if (conditionRef === null) continue
 
 		const sortBy = document.attribute(child, "sortBy") ?? "value"
+		const customList = document.attribute(child, "customList")
 
 		conditions.push({
 			ref: conditionRef,
 			descending: bool(document.attribute(child, "descending"), false),
-			byValue: sortBy === "value" && document.attribute(child, "customList") === undefined
+			byValue: sortBy === "value" && customList === undefined,
+			by: readConditionBy(document, child, sortBy, customList)
 		})
 	}
 
@@ -325,6 +365,14 @@ function numberText(value: number): string {
 	return Number.isInteger(value) ? String(value) : String(Number(value.toPrecision(15)))
 }
 
+// [MS-XLSX] 2.7.10's set for a custom icon left empty: no §18.18.42 ST_IconSetType value, and an iconFilter naming it
+// is ignored ([MS-XLSX] 2.6.57). With no iconId only "no icon" is meant, so the required iconSet takes the default set.
+const NO_ICON_SET = "NoIcons"
+
+function writtenIconSet(set: string): string {
+	return set === NO_ICON_SET ? "3Arrows" : set
+}
+
 // The criteria's child element. `extra` adds what only a whole column knows: a top 10's threshold (filterVal), a
 // dynamic period's bounds (val, maxVal), a colour's dxf.
 export function criteriaMarkup(
@@ -371,7 +419,7 @@ export function criteriaMarkup(
 		case "color":
 			return `<${q("colorFilter")}${attr("dxfId", extra.dxfId ?? 0)}${criteria.cell ? "" : attr("cellColor", 0)}/>`
 		case "icon":
-			return `<${q("iconFilter")}${attr("iconSet", criteria.iconSet)}${attr("iconId", criteria.iconId)}/>`
+			return `<${q("iconFilter")}${attr("iconSet", writtenIconSet(criteria.iconSet))}${criteria.iconId < 0 ? "" : attr("iconId", criteria.iconId)}/>`
 	}
 }
 
@@ -395,11 +443,36 @@ export function columnMarkup(prefix: string, column: AutoFilterColumn | null, co
 	return criteria === null && kept.length === 0 && !column.hiddenButton && column.showButton ? "" : out
 }
 
+// What a sort condition orders on besides the values (§18.3.1.91): a cell or font colour (its dxf), an icon (iconId -1:
+// none), or a custom list's items.
+export type SortConditionBy =
+	| { readonly sortBy: "cellColor" | "fontColor"; readonly dxfId: number }
+	| { readonly sortBy: "icon"; readonly iconSet: string; readonly iconId: number }
+	| { readonly sortBy: "value"; readonly customList: readonly string[] }
+
 export interface SortStateInput {
 	readonly ref: SheetRange
 	readonly caseSensitive: boolean
 	readonly columnSort: boolean
-	readonly conditions: readonly { readonly ref: SheetRange; readonly descending: boolean }[]
+	readonly conditions: readonly { readonly ref: SheetRange; readonly descending: boolean; readonly by?: SortConditionBy }[]
+}
+
+function conditionBy(by: SortConditionBy | undefined): string {
+	if (by === undefined) return ""
+
+	switch (by.sortBy) {
+		case "cellColor":
+		case "fontColor":
+			return attr("sortBy", by.sortBy) + attr("dxfId", by.dxfId)
+		case "icon":
+			return (
+				attr("sortBy", "icon") +
+				(by.iconSet === NO_ICON_SET ? "" : attr("iconSet", by.iconSet)) +
+				(by.iconId < 0 ? "" : attr("iconId", by.iconId))
+			)
+		case "value":
+			return attr("customList", by.customList.join(","))
+	}
 }
 
 export function sortStateMarkup(prefix: string, sort: SortStateInput): string {
@@ -407,7 +480,7 @@ export function sortStateMarkup(prefix: string, sort: SortStateInput): string {
 	let inner = ""
 
 	for (const condition of sort.conditions)
-		inner += `<${qualify(prefix, "sortCondition")}${condition.descending ? attr("descending", 1) : ""}${attr("ref", rangeName(condition.ref))}/>`
+		inner += `<${qualify(prefix, "sortCondition")}${condition.descending ? attr("descending", 1) : ""}${conditionBy(condition.by)}${attr("ref", rangeName(condition.ref))}/>`
 
 	return `<${name}${sort.columnSort ? attr("columnSort", 1) : ""}${sort.caseSensitive ? attr("caseSensitive", 1) : ""}${attr("ref", rangeName(sort.ref))}>${inner}</${name}>`
 }

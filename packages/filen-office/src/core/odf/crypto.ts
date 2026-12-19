@@ -912,6 +912,12 @@ async function packageSealing(scheme: EntryScheme, key: Uint8Array, manifest: Od
 	}
 }
 
+// The sealing of a package given a password it did not have: per entry, AES-256-CBC under a PBKDF2 key from the
+// password's SHA-256 start key (ODF 1.3 Part 2 §4.8–§4.12, what every LibreOffice since 3.4 opens).
+export function passwordOdfSealing(password: string): Promise<OdfSealing> {
+	return entriesSealing(password, "aes-cbc")
+}
+
 function decodeAscii(bytes: Uint8Array): string {
 	return String.fromCharCode(...bytes.subarray(0, 256)).trim()
 }

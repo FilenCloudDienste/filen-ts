@@ -142,6 +142,8 @@ describe("ODF charts in an ODS session", () => {
 		const chart = await session.query("chart.get", { sheet, part: PART })
 
 		expect(chart?.refusal).toBeNull()
+		// The object's patch does not write the series' look or the chart style.
+		expect(chart?.lookFixed).toBe(true)
 		expect(chart?.info.title).toBe("Sales")
 		expect(chart?.info.legend).toBe("r")
 		expect(chart?.info.plots[0]?.type).toBe("column")
@@ -265,6 +267,20 @@ describe("ODF charts in an ODS session", () => {
 		const { session, sheet } = await open(workbook(chartObject()))
 
 		expect((await session.command({ type: "chart.edit", sheet, part: PART, edit: { kind: "title", text: "" } })).ok).toBe(false)
+		session.close()
+	})
+
+	it("refuses a series' look and the chart style, which it does not write, rather than losing them on save", async () => {
+		const { session, sheet } = await open(workbook(chartObject()))
+
+		for (const edit of [
+			{ kind: "series.format", series: 0, format: { color: "FF0000" } },
+			{ kind: "series.errorBars", series: 0, errorBars: { type: "both", valueType: "stdErr", endCap: true } },
+			{ kind: "style", style: 3 }
+		] as const)
+			expect((await session.command({ type: "chart.edit", sheet, part: PART, edit })).ok).toBe(false)
+
+		expect((await session.command({ type: "chart.edit", sheet, part: PART, edit: { kind: "title", text: "Kept" } })).ok).toBe(true)
 		session.close()
 	})
 

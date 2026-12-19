@@ -14,7 +14,7 @@ import { connectorRoute, type ConnectorRoute } from "./algorithms/conn"
 import { originalShape, param } from "./algorithms/shared"
 import type { DataPoint } from "./data"
 import type { Box, DiagramLayout, LaidShape, LayoutNode } from "./interp"
-import { DiagramStyles, drawingMarkup, type ShapeStyle } from "./style"
+import { DiagramStyles, FILL_ELEMENTS, drawingMarkup, type ShapeStyle } from "./style"
 import { BULLET_HANG, LINE_PCT, SPACE_AFTER_CHILD_PCT, SPACE_AFTER_NODE_PCT, childFontPt, textLevel } from "./textDefaults"
 
 // A laid-out diagram as the drawing PowerPoint caches beside it (MS-ODRAWXML §2.4 dsp:drawing, the part named by
@@ -435,8 +435,6 @@ function styleIndexes(drawn: readonly Drawn[]): { index: number; total: number }
 	})
 }
 
-const FILLS = new Set(["noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill"])
-
 // A presentation point's own fill and line (dgm:spPr), as markup; undefined for what it does not set.
 interface OwnProps {
 	readonly fill: string | undefined
@@ -458,7 +456,7 @@ function ownProps(pres: DataPoint, options: EmitOptions): OwnProps | undefined {
 
 		const name = document.localName(child)
 
-		if (FILLS.has(name)) fill = drawingMarkup(reader, child, 0, true)
+		if (FILL_ELEMENTS.has(name)) fill = drawingMarkup(reader, child, 0, true)
 		else if (name === "ln") line = drawingMarkup(reader, child, 0, true)
 	}
 

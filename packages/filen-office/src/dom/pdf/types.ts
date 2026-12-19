@@ -44,6 +44,9 @@ export interface PdfRenderParams {
 	readonly intent?: string | undefined
 	// pdf.js AnnotationMode: 0 none, 1 their appearances, 2 forms as HTML, 3 appearances with entered values.
 	readonly annotationMode?: number | undefined
+	// The optional content visibility to draw with (getOptionalContentConfig's, toggled); the document's default
+	// without one. pdf.js's documents only.
+	readonly optionalContentConfigPromise?: Promise<unknown> | undefined
 }
 
 export interface PdfTextContent {
@@ -80,6 +83,9 @@ export interface PdfDocument<S = unknown> {
 	getPermissions?(): Promise<ReadonlySet<number> | null>
 	// The signatures' metadata (field name, /ByteRange, ...) from the AcroForm alone, no page loaded; null when unsigned.
 	getSignatures?(): Promise<unknown[] | null>
+	// The optional content groups' visibility (a new config per call), for rendering and the layers list. pdf.js's
+	// documents only.
+	getOptionalContentConfig?(params?: { readonly intent?: string }): Promise<unknown>
 }
 
 export interface PdfLoadingTask<S = unknown> {

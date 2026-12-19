@@ -56,6 +56,8 @@ import {
 import { planSlices, slicePage, SliceTiles, sliceView, smallPage, surveyPage, type TileFetch } from "./printSlices"
 import { noteBox } from "./printRanges"
 import { escapeSvgText, SvgCanvas, xmlChars } from "./svgCanvas"
+import { slicerMarkup, timelineMarkup } from "./slicerMarkup"
+import type { TimelineText } from "../../../core/xlsx/slicers/periods"
 
 // A print as a list of pages over the grid model's session: each sheet cut into pages (and the pages listing its
 // notes, when it prints them at the end), then each page drawn as SVG once the tiles it shows are held, with the
@@ -194,8 +196,16 @@ async function drawingMarkup(job: PrintJob, drawing: SheetDrawingData, width: nu
 	return xmlChars(new XMLSerializer().serializeToString(svg))
 }
 
-// An object drawn once per print: a chart through the charts feature (chart.render, laid out at the object's size), a
-// picture or shape through the drawings feature (drawing.render). Null when it does not draw; a failure is also
+// A printed timeline's month and quarter names.
+const MONTHS = new Intl.DateTimeFormat(undefined, { month: "short", timeZone: "UTC" })
+const TIMELINE_TEXT: TimelineText = {
+	month: month => MONTHS.format(Date.UTC(2000, month, 1)),
+	quarter: quarter => `Q${String(quarter + 1)}`
+}
+
+// An object drawn once per print: a slicer or timeline from its state (slicer.get, timeline.get), a chart through the
+// charts feature (chart.render, laid out at the object's size), a picture or shape through the drawings feature
+// (drawing.render). Null when it does not draw; a failure is also
 // recorded in job.failed.
 function objectMarkup(job: PrintJob, sheet: PrintJobSheet, object: SheetDrawingObject, box: SheetBox): Promise<string | null> {
 	const key = `${String(sheet.sheet)}:${String(object.key)}:${object.stamp}`
@@ -204,6 +214,23 @@ function objectMarkup(job: PrintJob, sheet: PrintJobSheet, object: SheetDrawingO
 	if (made === undefined) {
 		made = (async () => {
 			try {
+				if (object.control !== undefined && (object.kind === "slicer" || object.kind === "timeline")) {
+					const markup =
+						object.kind === "slicer"
+							? await job.model.session
+									.query("slicer.get", { sheet: sheet.sheet, name: object.control })
+									.then(slicer => (slicer === null ? null : slicerMarkup(slicer, box.width, box.height, job.measure)))
+							: await job.model.session
+									.query("timeline.get", { sheet: sheet.sheet, name: object.control })
+									.then(timeline =>
+										timeline === null
+											? null
+											: timelineMarkup(timeline, box.width, box.height, TIMELINE_TEXT, job.measure)
+									)
+
+					if (markup !== null) return markup
+				}
+
 				if (object.chartPart !== undefined) {
 					const chart = await job.model.session.query("chart.render", {
 						part: object.chartPart,

@@ -5,8 +5,8 @@ import { PdfWriteError } from "./errors"
 import { utf8 } from "./objects"
 
 // The standard security handler, revision 6: AES-256 (ISO 32000-2 §7.6.4, Algorithms 2.A, 2.B, 8, 9 and 10;
-// streams and strings per §7.6.3.3 with AESV3). The user and owner passwords are the source document's
-// password, and every permission is granted (the password protects reading, as it did in the source).
+// streams and strings per §7.6.3.3 with AESV3). A user (open) password, an owner (permissions) password and the
+// permission bits of Table 22; one password alone is both, with every permission granted.
 //
 // Only WebCrypto: SHA-256/384/512 and AES-CBC. AES-CBC without padding (Algorithm 2.B, UE, OE) is AES-CBC
 // with PKCS#7 padding minus its last block, which depends only on the blocks before it; AES-ECB of one block
@@ -214,6 +214,59 @@ export interface SecurityHandler {
 // Every permission (bits 3-6 and 9-12), as a signed 32-bit value with the reserved high bits set (Table 22).
 const ALL_PERMISSIONS = -4
 
+// Table 22 bits (1-based) a restriction clears.
+const PRINT = 1 << 2
+const MODIFY = 1 << 3
+const COPY = 1 << 4
+const ANNOTATE = 1 << 5
+const FILL_FORMS = 1 << 8
+const ASSEMBLE = 1 << 10
+const PRINT_HIGH = 1 << 11
+
+// What a reader who opens with the user password may do; every field defaults to allowed. Bit 10 (accessibility
+// extraction) stays set: ISO 32000-2 deprecates it and readers ignore it.
+export interface PdfPermissions {
+	// "low" prints only a degraded rendering (bit 3 without bit 12).
+	readonly print?: "none" | "low" | "high"
+	// Changes other than annotating, filling forms and assembling (bit 4).
+	readonly modify?: boolean
+	// Copying or extracting text and graphics (bit 5).
+	readonly copy?: boolean
+	// Adding or changing annotations and filling forms (bit 6).
+	readonly annotate?: boolean
+	// Filling existing form fields, even without `annotate` (bit 9).
+	readonly fillForms?: boolean
+	// Inserting, rotating or deleting pages and making bookmarks or thumbnails (bit 11).
+	readonly assemble?: boolean
+}
+
+// The /P value of a set of permissions (Table 22).
+export function permissionFlags(permissions: PdfPermissions = {}): number {
+	let flags = ALL_PERMISSIONS
+
+	if (permissions.print === "none") flags &= ~(PRINT | PRINT_HIGH)
+	else if (permissions.print === "low") flags &= ~PRINT_HIGH
+	if (permissions.modify === false) flags &= ~MODIFY
+	if (permissions.copy === false) flags &= ~COPY
+	if (permissions.annotate === false) flags &= ~ANNOTATE
+	// Bit 6 also grants form filling, so bit 9 is cleared only when both are refused.
+	if (permissions.fillForms === false && permissions.annotate === false) flags &= ~FILL_FORMS
+	if (permissions.assemble === false) flags &= ~ASSEMBLE
+
+	return flags
+}
+
+// An encrypted PDF's passwords and permissions. Without `ownerPassword` the user password is the owner password
+// too, unless permissions are restricted: then the owner password is random, so no password lifts them.
+export interface PdfProtection {
+	// Needed to open the document; empty opens it without one (the permissions still apply).
+	readonly userPassword: string
+	// Lifts the permissions (full access); with restricted permissions it must be non-empty and differ from the user
+	// password. Empty without restrictions means the user password.
+	readonly ownerPassword?: string
+	readonly permissions?: PdfPermissions
+}
+
 // The standard security handler's state as plain data: the /Encrypt entries and the file key. Made where the password
 // is (standardSecurityKey) and turned into a handler where the PDF is written (securityOfKey), so a writer can seal a
 // document under a password it never holds. The file key opens this one PDF only.
@@ -222,32 +275,104 @@ export interface PdfSecurityKey {
 	readonly fileKey: Uint8Array
 }
 
-// Algorithms 8, 9 and 10 for one password used as both user and owner password.
-export async function standardSecurityKey(password: string, random: RandomBytes = platformRandom): Promise<PdfSecurityKey> {
-	const secret = preparePassword(password)
-	const fileKey = random(32)
-	const userValidation = random(8)
-	const userKeySalt = random(8)
-	const U = concat([await hash2B(secret, userValidation, new Uint8Array(0)), userValidation, userKeySalt])
-	const UE = await aesCbcNoPad(await hash2B(secret, userKeySalt, new Uint8Array(0)), ZERO_IV, fileKey)
-	const ownerValidation = random(8)
-	const ownerKeySalt = random(8)
-	const O = concat([await hash2B(secret, ownerValidation, U), ownerValidation, ownerKeySalt])
-	const OE = await aesCbcNoPad(await hash2B(secret, ownerKeySalt, U), ZERO_IV, fileKey)
-	const permsBlock = new Uint8Array(16)
-	const view = new DataView(permsBlock.buffer)
+// Algorithms 8, 9 and 10. A string is one password used as both user and owner password, every permission granted.
+export async function standardSecurityKey(
+	protection: string | PdfProtection,
+	random: RandomBytes = platformRandom
+): Promise<PdfSecurityKey> {
+	const options: PdfProtection = typeof protection === "string" ? { userPassword: protection } : protection
+	const P = permissionFlags(options.permissions)
+	const restricted = P !== ALL_PERMISSIONS
+	// Owner first: a prohibited owner password throws before the user secret exists.
+	const givenOwner = options.ownerPassword !== undefined ? preparePassword(options.ownerPassword) : undefined
+	let userSecret: Uint8Array
 
-	view.setInt32(0, ALL_PERMISSIONS, true)
-	view.setUint32(4, 0xffffffff, true)
-	// EncryptMetadata true, then "adb", then 4 random bytes.
-	permsBlock.set([0x54, 0x61, 0x64, 0x62], 8)
-	permsBlock.set(random(4), 12)
+	try {
+		userSecret = preparePassword(options.userPassword)
+	} catch (error) {
+		givenOwner?.fill(0)
 
-	const Perms = await aesCbcNoPad(fileKey, ZERO_IV, permsBlock)
+		throw error
+	}
 
-	secret.fill(0)
+	let ownerSecret: Uint8Array | undefined
+	let fileKey: Uint8Array | undefined
 
-	return { dictionary: { O, U, OE, UE, Perms, P: ALL_PERMISSIONS }, fileKey }
+	try {
+		// A random owner password is 32 bytes no one holds (Algorithm 9 takes the password bytes as they are). An empty
+		// owner password without restrictions is the user password: sealed as given, it would open the file with no
+		// password at all.
+		ownerSecret =
+			givenOwner !== undefined && (givenOwner.length > 0 || restricted) ? givenOwner : restricted ? random(32) : userSecret.slice()
+
+		// A reader tries the given password, or none, as owner password first (Algorithm 12): an owner password equal
+		// to the user password, or empty, would lift every restriction.
+		if (restricted && (ownerSecret.length === 0 || equalBytes(userSecret, ownerSecret)))
+			throw new PdfWriteError("protection", "The permissions password must be set and differ from the open password")
+
+		fileKey = random(32)
+		const userValidation = random(8)
+		const userKeySalt = random(8)
+		const U = concat([await hash2B(userSecret, userValidation, new Uint8Array(0)), userValidation, userKeySalt])
+		const UE = await aesCbcNoPad(await hash2B(userSecret, userKeySalt, new Uint8Array(0)), ZERO_IV, fileKey)
+		const ownerValidation = random(8)
+		const ownerKeySalt = random(8)
+		const O = concat([await hash2B(ownerSecret, ownerValidation, U), ownerValidation, ownerKeySalt])
+		const OE = await aesCbcNoPad(await hash2B(ownerSecret, ownerKeySalt, U), ZERO_IV, fileKey)
+		const permsBlock = new Uint8Array(16)
+		const view = new DataView(permsBlock.buffer)
+
+		view.setInt32(0, P, true)
+		view.setUint32(4, 0xffffffff, true)
+		// EncryptMetadata true, then "adb", then 4 random bytes.
+		permsBlock.set([0x54, 0x61, 0x64, 0x62], 8)
+		permsBlock.set(random(4), 12)
+
+		const Perms = await aesCbcNoPad(fileKey, ZERO_IV, permsBlock)
+
+		return { dictionary: { O, U, OE, UE, Perms, P }, fileKey }
+	} catch (error) {
+		fileKey?.fill(0)
+
+		throw error
+	} finally {
+		userSecret.fill(0)
+		ownerSecret?.fill(0)
+		givenOwner?.fill(0)
+	}
+}
+
+// What standardSecurityKey would refuse `protection` for, checked without any hashing: "password" (SASLprep
+// prohibits one of them) or "protection" (restricted permissions an owner password, empty or equal to the user
+// password, would lift); undefined when it takes it. A platform that cannot run SASLprep throws its PdfWriteError.
+export function pdfProtectionRefusal(protection: string | PdfProtection): "password" | "protection" | undefined {
+	const options: PdfProtection = typeof protection === "string" ? { userPassword: protection } : protection
+	let user: Uint8Array | undefined
+	let owner: Uint8Array | undefined
+
+	try {
+		user = preparePassword(options.userPassword)
+		owner = options.ownerPassword === undefined ? undefined : preparePassword(options.ownerPassword)
+
+		const restricted = permissionFlags(options.permissions) !== ALL_PERMISSIONS
+
+		return restricted && owner !== undefined && (owner.length === 0 || equalBytes(user, owner)) ? "protection" : undefined
+	} catch (error) {
+		if (error instanceof PdfWriteError && error.reason === "password") return "password"
+
+		throw error
+	} finally {
+		user?.fill(0)
+		owner?.fill(0)
+	}
+}
+
+function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
+	if (a.length !== b.length) return false
+
+	for (let index = 0; index < a.length; index++) if (a[index] !== b[index]) return false
+
+	return true
 }
 
 // The handler of a key made by standardSecurityKey: strings and streams get a fresh IV each (`random`). The file key
@@ -277,6 +402,6 @@ export function securityOfKey(key: PdfSecurityKey, random: RandomBytes = platfor
 	}
 }
 
-export async function standardSecurity(password: string, random: RandomBytes = platformRandom): Promise<SecurityHandler> {
-	return securityOfKey(await standardSecurityKey(password, random), random)
+export async function standardSecurity(protection: string | PdfProtection, random: RandomBytes = platformRandom): Promise<SecurityHandler> {
+	return securityOfKey(await standardSecurityKey(protection, random), random)
 }

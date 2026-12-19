@@ -1,7 +1,7 @@
 // Our own SmartArt gallery (layouts written from ECMA-376 §21.4 semantics; no Microsoft definition files): what
-// Insert ▸ SmartArt and "change layout" list. This registry holds names and sample data only, so the page may import
-// it; the definitions themselves (defs.ts) are worker-only, kept out of the main bundle. Each family's generated
-// data is one names module listed here and one definitions module listed in defs.ts, in gallery order.
+// Insert ▸ SmartArt and "change layout" list. This registry holds names and sample data only and never imports the
+// definitions (defs.ts), so listing the gallery loads no layout. Each family's generated data is one names module
+// listed here and one definitions module listed in defs.ts, in gallery order.
 
 import { COLORS_COLORS } from "./colors"
 import { CYCLE_LAYOUTS } from "./cycle"
@@ -52,6 +52,12 @@ export const SMARTART_LAYOUTS: readonly SmartArtLayoutEntry[] = [
 export const SMARTART_STYLES: readonly SmartArtStyleEntry[] = [...STYLES_STYLES]
 
 export const SMARTART_COLORS: readonly SmartArtColorsEntry[] = [...COLORS_COLORS]
+
+// A gallery layout's preview: its diagram box (4 : 3, as the SmartArt galleries show it), EMU, and the canvas widths
+// a preview is drawn at, px.
+export const SMARTART_PREVIEW_BOX = { w: 4_572_000, h: 3_429_000 } as const
+export const SMARTART_PREVIEW_MIN_WIDTH = 16
+export const SMARTART_PREVIEW_MAX_WIDTH = 1024
 
 export function smartArtLayout(uniqueId: string): SmartArtLayoutEntry | undefined {
 	return SMARTART_LAYOUTS.find(entry => entry.uniqueId === uniqueId)

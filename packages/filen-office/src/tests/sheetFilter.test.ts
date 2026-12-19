@@ -18,9 +18,9 @@ import { IMMEDIATE, savedBytes } from "./sheetSessionFixtures"
 import { buildFixture, parts, type Fixture } from "./xlsxWriteFixtures"
 import { TYPES, relationship } from "./xlsxRefsFixtures"
 
-// Autofilters: what each kind of criteria lets through (§18.3.2), the element read and written back with what it
-// held kept, and the filter commands over a workbook: rows hidden and shown, the _FilterDatabase name, a table's
-// filter, the values list, undo, protection and the refusals.
+// Autofilters: what each kind of criteria lets through (ECMA-376 §18.3.2), the element read and written back with
+// what it held kept, and the filter commands over a workbook: rows hidden and shown, the _FilterDatabase name, a
+// table's filter, the values list, undo, protection and the refusals.
 
 const textCell = (text: string): FilterCell => ({ type: SortType.TEXT, number: 0, text, date: false })
 const numberCell = (number: number, text = String(number), date = false): FilterCell => ({ type: SortType.NUMBER, number, text, date })
@@ -671,7 +671,7 @@ describe("filter commands", () => {
 			sheets: [
 				{
 					name: "Data",
-					body: `${FRUIT.sheets[0]!.body!}<autoFilter ref="A1:B6"><filterColumn colId="1"><iconFilter iconSet="3Arrows" iconId="0"/></filterColumn></autoFilter>`
+					body: `${FRUIT.sheets[0]!.body!}<autoFilter ref="A1:B6"><filterColumn colId="1"><customFilters><customFilter operator="newer" val="1"/></customFilters></filterColumn></autoFilter>`
 				}
 			],
 			sharedStrings: FRUIT.sharedStrings!
@@ -685,7 +685,7 @@ describe("filter commands", () => {
 			criteria: { kind: "values", values: ["fig"], blank: false, dates: [] }
 		})
 
-		expect(refused.ok ? null : refused.refusal).toEqual({ reason: "filterCriteria", detail: "iconFilter" })
+		expect(refused.ok ? null : refused.refusal).toEqual({ reason: "filterCriteria", detail: "unknown" })
 		withIcons.session.close()
 
 		const guarded = `${FRUIT.sheets[0]!.body!}<sheetProtection sheet="1" autoFilter="0"/><autoFilter ref="A1:B6"/>`
@@ -745,8 +745,8 @@ describe("filter commands", () => {
 		opened.session.close()
 	})
 
-	it("refuses a colour filter over cells a conditional format may colour, a whole column or a list that does not read", async () => {
-		const refusal = async (sqref: string): Promise<string | null> => {
+	it("filters by colour over cells conditional formatting covers, by the colour they show", async () => {
+		const hidden = async (sqref: string): Promise<number[] | string> => {
 			const opened = await open({
 				sheets: [
 					{
@@ -758,23 +758,26 @@ describe("filter commands", () => {
 					}
 				]
 			})
+			const sheet = opened.info.sheets[0]!.id
 			const result = await opened.session.command({
 				type: "filter.column",
-				sheet: opened.info.sheets[0]!.id,
+				sheet,
 				row: 0,
 				col: 1,
-				criteria: { kind: "color", cell: true, color: 0xffff00 }
+				criteria: { kind: "color", cell: true, color: null }
 			})
+			const out = result.ok
+				? hiddenRows(await opened.session.layout(sheet))
+				: `${result.refusal.reason}:${result.refusal.detail ?? ""}`
 
 			opened.session.close()
 
-			return result.ok ? null : `${result.refusal.reason}:${result.refusal.detail ?? ""}`
+			return out
 		}
 
-		expect(await refusal("B:B")).toBe("filterCriteria:colorFilter")
-		expect(await refusal("B2")).toBe("filterCriteria:colorFilter")
-		expect(await refusal("D1 B:")).toBe("filterCriteria:colorFilter")
-		// Over another column, it does not colour column B.
-		expect(await refusal("A:A")).toBeNull()
+		// The rule's dxf names no fill: the cells show none, under it or not.
+		expect(await hidden("B:B")).toEqual([])
+		expect(await hidden("B2")).toEqual([])
+		expect(await hidden("A:A")).toEqual([])
 	})
 })

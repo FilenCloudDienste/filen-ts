@@ -18,7 +18,17 @@ import { parseNameBox } from "@/features/spreadsheet/lib/nameBox.logic"
 // Select all and unchecks them with Unselect all).
 const MAX_LISTED = 256
 
-function Check({ id, label, checked, onChange }: { id: string; label: string; checked: boolean; onChange: (checked: boolean) => void }) {
+export function Check({
+	id,
+	label,
+	checked,
+	onChange
+}: {
+	id: string
+	label: string
+	checked: boolean
+	onChange: (checked: boolean) => void
+}) {
 	return (
 		<div className="flex items-center gap-2">
 			<input

@@ -1,10 +1,33 @@
 import { decodeUtf8 } from "../../xml/index"
 import { sliceClock, type SliceClock, type Slicing } from "../../slicing"
-import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetCommandOf, type SheetId, type SheetRange, type SheetRefusal } from "../../sheet/protocol"
+import {
+	SHEET_MAX_COLS,
+	SHEET_MAX_ROWS,
+	type SheetCommandOf,
+	type SheetId,
+	type SheetRange,
+	type SheetQueryRequest,
+	type SheetRefusal,
+	type SheetSortKey
+} from "../../sheet/protocol"
+import type { SheetCellLooks } from "../../sheet/filter/types"
 import { defineSheetFeature, type SheetChangeSink, type SheetHandled } from "../../sheet/registry"
 import { formulaTranslator } from "../../sheet/refs/formulaRefs"
-import { sortStateMarkup } from "../../sheet/filter/autoFilter"
-import { BLANK_SORT_VALUE, sortOrder, sortValueScratch, type SortValue } from "../../sheet/sort/order"
+import { sortStateMarkup, type SortConditionBy } from "../../sheet/filter/autoFilter"
+import {
+	BLANK_SORT_VALUE,
+	SortListRanks,
+	SortType,
+	fillMatchValue,
+	sortByProblem,
+	sortOrder,
+	sortPasses,
+	sortValueScratch,
+	type SortPass,
+	type SortValue
+} from "../../sheet/sort/order"
+import { NO_ICON, filterIcon, iconCode } from "../../sheet/filter/criteria"
+import { lookFill, lookFontColor, sheetLooks } from "../../sheet/cf/xlsx"
 import type { CellWrite, SheetStore } from "../model/store"
 import { CARRIED, CellKind, ColFlag, FormulaKind, RowFlag, SLOT_BLOCK, type XlsxSheetModel } from "../model/types"
 import type { EngineCell, RecalculatedCell } from "../../sheet/formula/index"
@@ -16,7 +39,19 @@ import { unshare } from "./cells"
 import { reportLogged } from "./format"
 import type { XlsxDocument } from "./document"
 import { CellLog, StoreSnapshot, cellKeyOf, rowState, type ShownResult } from "./history"
-import { fillCellSortValue, filterTargets, loadTables, sortStateParts, tableBody, type FilterTable, type SortStateEdit } from "./filter"
+import {
+	cellColor as cellColorOf,
+	cellLooksOf,
+	colorDxf,
+	fillCellSortValue,
+	filterTargets,
+	loadTables,
+	readCell,
+	sortStateParts,
+	tableBody,
+	type FilterTable,
+	type SortStateEdit
+} from "./filter"
 import { moveAnnotations } from "./sortAnnotations"
 
 // Sort (sort.apply): the rows of a range ordered by up to 64 keys (columns of the range), or its columns by rows
@@ -286,7 +321,11 @@ function sortStateEdit(
 			ref: data,
 			caseSensitive: command.caseSensitive,
 			columnSort: false,
-			conditions: command.keys.map(key => ({ ref: { ...data, startCol: key.index, endCol: key.index }, descending: key.descending }))
+			conditions: command.keys.map(key => ({
+				ref: { ...data, startCol: key.index, endCol: key.index },
+				descending: key.descending,
+				...conditionBy(document, key)
+			}))
 		})
 
 		return sortStateParts(document, model, target, markup)
@@ -301,7 +340,11 @@ function sortStateEdit(
 			ref: body,
 			caseSensitive: command.caseSensitive,
 			columnSort: false,
-			conditions: command.keys.map(key => ({ ref: { ...body, startCol: key.index, endCol: key.index }, descending: key.descending }))
+			conditions: command.keys.map(key => ({
+				ref: { ...body, startCol: key.index, endCol: key.index },
+				descending: key.descending,
+				...conditionBy(document, key)
+			}))
 		})
 
 		return sortStateParts(document, model, { table, filter: table.filter, range: body }, markup)
@@ -310,11 +353,30 @@ function sortStateEdit(
 	return null
 }
 
+// What a key's sort condition says beyond its range and direction.
+function conditionBy(document: XlsxDocument, key: SheetSortKey): { by?: SortConditionBy } {
+	const by = key.by
+
+	if (by === undefined) return {}
+
+	switch (by.kind) {
+		case "cellColor":
+		case "fontColor":
+			return { by: { sortBy: by.kind, dxfId: colorDxf(document, { cell: by.kind === "cellColor", color: by.color }) } }
+		case "icon":
+			return { by: { sortBy: "icon", iconSet: by.iconSet, iconId: by.iconId } }
+		case "list":
+			return { by: { sortBy: "value", customList: by.items } }
+	}
+}
+
 export async function sortRange(
 	document: XlsxDocument,
 	command: SheetCommandOf<"sort.apply">,
 	changes: SheetChangeSink,
-	slicing?: Slicing
+	slicing?: Slicing,
+	// The sort state left as it is (a sort that applies it again).
+	stateKept = false
 ): Promise<SheetHandled> {
 	const { sheet, range, orientation, header, caseSensitive, keys } = command
 	const rows = orientation === "rows"
@@ -328,17 +390,130 @@ export async function sortRange(
 			? key.index >= range.startCol && key.index <= range.endCol
 			: key.index >= range.startRow && key.index <= range.endRow
 
-		if (!Number.isInteger(key.index) || !inside) return { refused: { reason: "unsupported", detail: "sortKeys" } }
+		if (!Number.isInteger(key.index) || !inside || sortByProblem(key.by))
+			return { refused: { reason: "unsupported", detail: "sortKeys" } }
 	}
+
+	const passes = sortPasses(keys)
 
 	return reorderLines(
 		document,
 		{ sheet, range, rows, header, caseSensitive },
-		lines => sortOrder(lines.count, keys, (key, item) => lines.value(item, keys[key]?.index ?? 0)),
-		(model, tables, area) => sortStateEdit(document, model, tables, command, area),
+		lines => {
+			const readers: (((item: number) => SortValue) | null)[] = []
+
+			for (const key of keys) {
+				const reader = keyReader(document, lines, rows, key)
+
+				if (reader !== null && "reason" in reader) return reader
+
+				readers.push(reader)
+			}
+
+			return sortOrder(lines.count, passes, (p, item) => {
+				const pass = passes[p] as SortPass
+
+				return pass.read === "value"
+					? lines.value(item, keys[pass.key]?.index ?? 0)
+					: (readers[pass.key] as (item: number) => SortValue)(item)
+			})
+		},
+		stateKept ? null : (model, tables, area) => sortStateEdit(document, model, tables, command, area),
 		changes,
 		slicing
 	)
+}
+
+// What a key ordering on something other than the values reads for each item (sortPasses' "match" or "list" pass),
+// or null for a value key. Colours and icons are read as the cells show them, conditional formats applied: refused
+// where a look cannot be told here.
+function keyReader(
+	document: XlsxDocument,
+	lines: LineArrangement,
+	rows: boolean,
+	key: SheetSortKey
+): ((item: number) => SortValue) | SheetRefusal | null {
+	const by = key.by
+
+	if (by === undefined) return null
+
+	const model = lines.model
+	const scratch = sortValueScratch()
+	const at = (item: number): { row: number; col: number } =>
+		rows ? { row: lines.line(item), col: key.index } : { row: key.index, col: lines.line(item) }
+
+	if (by.kind === "list") {
+		const ranks = new SortListRanks(by.items, key.descending)
+
+		return item => {
+			const slot = lines.slot(item, key.index)
+
+			if (slot < 0) return ranks.fill(scratch, SortType.BLANK, null)
+
+			const { row, col } = at(item)
+			const cell = readCell(document, model, row, col, slot, false)
+
+			return ranks.fill(scratch, cell.type, cell.type === SortType.TEXT ? cell.text : null)
+		}
+	}
+
+	// The items' looks under conditional formatting, by sheet line; blank lines showing one look, by runs of them.
+	const looks = new Map<number, number>()
+	const runs: { readonly from: number; readonly to: number; readonly shown: number }[] = []
+	const lookOf = (line: number): number | undefined => looks.get(line) ?? runs.find(run => line >= run.from && line <= run.to)?.shown
+
+	if (lines.count > 0) {
+		let first = Number.POSITIVE_INFINITY
+		let last = Number.NEGATIVE_INFINITY
+
+		for (let item = 0; item < lines.count; item++) {
+			first = Math.min(first, lines.line(item))
+			last = Math.max(last, lines.line(item))
+		}
+
+		const span = rows
+			? { startRow: first, endRow: last, startCol: key.index, endCol: key.index }
+			: { startRow: key.index, endRow: key.index, startCol: first, endCol: last }
+		const read = sheetLooks(document, model, span, (row, col, look, count) => {
+			const line = rows ? row : col
+			let shown: number | undefined
+
+			if (by.kind === "icon") {
+				if (look.icon !== null) shown = iconCode(look.icon.set, look.icon.icon)
+			} else {
+				const rgb = by.kind === "cellColor" ? lookFill(document, look) : lookFontColor(document, look)
+
+				if (rgb !== undefined) shown = rgb ?? -1
+			}
+
+			if (shown === undefined) return
+
+			if (count === 1) looks.set(line, shown)
+			else runs.push({ from: line, to: line + count - 1, shown })
+		})
+
+		if (!read) return { reason: "unsupported", detail: by.kind === "icon" ? "sortIcon" : "sortColor" }
+	}
+
+	if (by.kind === "icon") {
+		const wanted = filterIcon(by.iconSet, by.iconId)
+
+		return item => fillMatchValue(scratch, (lookOf(lines.line(item)) ?? NO_ICON) === wanted)
+	}
+
+	const cell = by.kind === "cellColor"
+	const wanted = by.color ?? -1
+
+	return item => {
+		const line = lines.line(item)
+		const shown = lookOf(line)
+
+		if (shown !== undefined) return fillMatchValue(scratch, shown === wanted)
+
+		const { row, col } = at(item)
+
+		return fillMatchValue(scratch, (cellColorOf(document, model, row, col, lines.slot(item, key.index), cell) ?? -1) === wanted)
+	}
 }
 
 function lineRangeInGrid(range: SheetRange): boolean {
@@ -384,9 +559,12 @@ export function movableLines(model: XlsxSheetModel, range: SheetRange, rows: boo
 // The visible lines a reorder places, as its arrangement reads them: `count` of them, the `item`th at sheet line
 // `line(item)`, its cell at `position` (a column of a row, a row of a column) as a sort compares it.
 export interface LineArrangement {
+	readonly model: XlsxSheetModel
 	readonly count: number
 	line(item: number): number
 	value(item: number, position: number): SortValue
+	// The store slot of the item's cell at `position`, -1 for none.
+	slot(item: number, position: number): number
 }
 
 // Lines of `target.range` reordered, as sort.apply moves them: `arrange` gives, for each visible place in order, the
@@ -400,7 +578,7 @@ export async function reorderLines(
 		readonly header: boolean
 		readonly caseSensitive: boolean
 	},
-	arrange: (lines: LineArrangement) => ArrayLike<number>,
+	arrange: (lines: LineArrangement) => ArrayLike<number> | SheetRefusal,
 	stateEditOf: ((model: XlsxSheetModel, tables: readonly FilterTable[], area: SheetRange) => SortStateEdit | null) | null,
 	changes: SheetChangeSink,
 	slicing?: Slicing
@@ -465,10 +643,15 @@ export async function reorderLines(
 		return fillCellSortValue(document, model, row, col, slot, caseSensitive, sortScratch)
 	}
 	const order = arrange({
+		model,
 		count: visible.length,
 		line: item => firstLine + (visible[item] ?? 0),
-		value: (item, position) => valueOf(visible[item] ?? 0, position)
+		value: (item, position) => valueOf(visible[item] ?? 0, position),
+		slot: (item, position) => slotAt(cells, visible[item] ?? 0, position)
 	})
+
+	if ("reason" in order) return { refused: order }
+
 	// The line each visible place takes its cells from.
 	const moves: number[] = []
 
@@ -878,6 +1061,33 @@ async function writeMoves(
 	return formulas
 }
 
+// The colours and icons the cells of a sort key show past the header, up to the last line the store holds.
+async function sortLooks(
+	document: XlsxDocument,
+	request: SheetQueryRequest<"sort.looks">,
+	slicing: Slicing | undefined
+): Promise<SheetCellLooks> {
+	const none: SheetCellLooks = { fills: [], fonts: [], icons: [], undecided: false }
+
+	if (document.entry(request.sheet) === undefined || !lineRangeInGrid(request.range)) return none
+
+	const model = await document.ready(request.sheet, slicing)
+	const rows = request.orientation === "rows"
+	const { firstLine, lastLine } = movableLines(model, request.range, rows, request.header)
+	const key = request.key
+
+	if (lastLine < firstLine || !Number.isInteger(key)) return none
+
+	return cellLooksOf(
+		document,
+		model,
+		rows
+			? { startRow: firstLine, endRow: lastLine, startCol: key, endCol: key }
+			: { startRow: key, endRow: key, startCol: firstLine, endCol: lastLine },
+		null
+	)
+}
+
 export const sortFeature = defineSheetFeature<XlsxDocument>({
 	id: "sort",
 	commands: {
@@ -885,5 +1095,8 @@ export const sortFeature = defineSheetFeature<XlsxDocument>({
 			info: { write: true, protection: "sort" },
 			run: (context, command) => sortRange(context.doc, command, context.changes, context.slicing)
 		}
+	},
+	queries: {
+		"sort.looks": { run: (context, request) => sortLooks(context.doc, request, context.slicing) }
 	}
 })

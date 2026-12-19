@@ -453,9 +453,11 @@ describe("renderSlide", () => {
 		})
 	})
 
-	it("draws the Fallback picture of a14:m math, never the equation's text", async () => {
+	it("draws an equation of an a14 Choice from its math, never the Fallback's picture", async () => {
+		const omml =
+			"<m:oMathPara><m:oMath><m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f></m:oMath></m:oMathPara>"
 		const math =
-			`<mc:AlternateContent><mc:Choice Requires="a14">${sp(8, '<p:txBody><a:bodyPr/><a:p><a14:m><m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"/></a14:m></a:p></p:txBody>', "<p:nvPr/>", '<a:xfrm><a:off x="0" y="0"/><a:ext cx="95250" cy="95250"/></a:xfrm>')}</mc:Choice>` +
+			`<mc:AlternateContent><mc:Choice Requires="a14">${sp(8, `<p:txBody><a:bodyPr/><a:p><a14:m>${omml.replace("<m:oMathPara>", '<m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">')}</a14:m></a:p></p:txBody>`, "<p:nvPr/>", '<a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="952500"/></a:xfrm>')}</mc:Choice>` +
 			`<mc:Fallback>${sp(8, "", "<p:nvPr/>", '<a:xfrm><a:off x="9525" y="9525"/><a:ext cx="95250" cy="95250"/></a:xfrm><a:blipFill><a:blip r:embed="rId9"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>')}</mc:Fallback></mc:AlternateContent>`
 		const fixture = renderServices(
 			withTheme({ parts: { [SLIDE_PART]: part(math) }, rels: { [SLIDE_PART]: { rId9: "/ppt/media/math.png" } } })
@@ -466,22 +468,23 @@ describe("renderSlide", () => {
 			[],
 			[
 				{
-					id: 0,
+					id: 8,
 					name: "",
 					hidden: false,
-					kind: "opaque",
-					lock: "alternateContent",
-					src: src(fixture, SLIDE_PART, elementById(document, 8))
+					kind: "sp",
+					// The reader's source of a shape in a Choice: the shape element there.
+					src: src(fixture, SLIDE_PART, document.firstChildElement(document.firstChildElement(elementById(document, 8)))),
+					text: { bodyPr: {}, paragraphs: [{ pPr: {}, runs: [{ kind: "math", omml, text: "(1)/(2)", rPr: {} }] }] }
 				}
 			]
 		)
 		const render = await renderSlide(deck, SLIDE, fixture.services, SLICING)
 		const data = render.layers[0]?.drawing as DrawingData
-		const paint = fillOf(data, itemsOf(data, ItemKind.PATH)[0] ?? -1)
 
-		expect(paint?.kind === "image" ? data.images[paint.image]?.partName : undefined).toBe("/ppt/media/math.png")
-		expect(data.texts).toHaveLength(0)
-		expect(render.layers[0]?.lock).toBe("alternateContent")
+		expect(data.images.map(image => image.partName)).not.toContain("/ppt/media/math.png")
+		// The equation is laid out with the shape's text (the text layout draws it: presentationEquations.test.ts).
+		expect(fixture.requests[0]?.body.paragraphs[0]?.runs[0]).toMatchObject({ kind: "math", omml })
+		expect(render.layers[0]?.text).toBeDefined()
 	})
 
 	it("renders an svgBlip picture with its SVG part and keeps the PNG fallback", async () => {

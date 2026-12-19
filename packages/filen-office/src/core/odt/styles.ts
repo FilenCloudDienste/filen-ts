@@ -7,6 +7,7 @@ import {
 	type OdfStyleSheet,
 	type StyleScope
 } from "../odf/index"
+import { dropCapOf, type DropCap } from "./dropCap"
 import { odfHyphenates } from "./hyphenation"
 import { defaultPageRtl } from "./pages"
 import { paragraphProperties, runProperties, setsIndent, type Attributes, type PropsSink } from "./props"
@@ -38,6 +39,8 @@ export interface ParagraphStyle {
 	readonly reasons: readonly OdtLossyReason[]
 	// The tab stops the common style it names gives, and the margin its w:style placed them from.
 	readonly inheritedTabs: InheritedTabs | undefined
+	// Its drop cap, inherited or its own.
+	readonly dropCap: DropCap | undefined
 }
 
 export interface InheritedTabs {
@@ -119,6 +122,7 @@ export class StyleMapper {
 		const resolvedParagraph = resolved.properties("paragraph").attributes
 		const resolvedText = resolved.properties("text").attributes
 		const fontSize = parseLength(resolvedText.get("fo:font-size")) ?? DEFAULT_SIZE
+		const dropCap = dropCapOf(resolved.properties("paragraph").children)
 
 		if (odf?.automatic === true) {
 			const own = odf.properties.get("paragraph")
@@ -137,7 +141,8 @@ export class StyleMapper {
 				ownIndent: own !== undefined && setsIndent(own.attributes),
 				resolvedParagraph,
 				resolvedText,
-				fontSize
+				fontSize,
+				dropCap
 			}
 		} else {
 			const common = odf === undefined ? this.defaultParagraphStyle : odf.name
@@ -152,7 +157,8 @@ export class StyleMapper {
 				ownIndent: false,
 				resolvedParagraph,
 				resolvedText,
-				fontSize
+				fontSize,
+				dropCap
 			}
 		}
 

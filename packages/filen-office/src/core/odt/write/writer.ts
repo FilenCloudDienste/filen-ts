@@ -3,16 +3,20 @@ import { BytePieces, crc32 } from "../../opc/index"
 import { OdfNs, OdfPackage, OdfStyleResolver, elementName, parseLength, parseRelativeLength, type StyleScope } from "../../odf/index"
 import { RtfAborted, jobOf, turn, type RtfJob, type RtfTurns } from "../../rtf/turns"
 import type { RtfLockedBlock } from "../../rtf/write/proof"
-import { Namespaces, decodeUtf8, encodeUtf8, parseXml, type XmlDocument } from "../../xml/index"
+import { Namespaces, NodeKind, decodeUtf8, encodeUtf8, parseXml, type XmlDocument } from "../../xml/index"
 import { libreOfficeFormat, wordFormatSequence } from "../../docx/numbering/libreoffice"
+import { isAttachedCap } from "../dropCap"
 import { LIST_FORMATS } from "../lists"
 import { NOTE_RESTARTS, NUMBER_FORMATS } from "../numberFormats"
 import { MAX_COLUMNS } from "../tables"
-import { dateCode, FIELDS_AS_TEXT, referenceCode } from "../translator"
+import { dateCode, decodeAnchor, FIELDS_AS_TEXT, referenceCode } from "../translator"
 import type { OdtTranslation } from "../types"
+import { jpegSize } from "../translate"
+import { sliceClock } from "../../slicing"
 import { esc, escText, twips as twipsOf } from "../wml"
 import {
 	AtomPool,
+	hasDeletedMark,
 	OdfEmitter,
 	OdtWriteRefusal,
 	StyleRegistry,
@@ -45,6 +49,8 @@ import {
 	type Props
 } from "./meaning"
 import { translateRun, type SpanFrame } from "./span"
+import { odfDrawing } from "./drawings"
+import { pictureSize, type PictureSize } from "../frames"
 import { KEPT_FIELDS, odfText, sourceTextOf, wmlText, type SourceText } from "./sourceText"
 import { runProperties } from "../props"
 import type { OdtSource } from "./source"
@@ -67,9 +73,20 @@ import {
 	type Unit,
 	type UnitTree
 } from "./plan"
-import { EditedDocument, equalBytes, fnv, IGNORED_PARTS, relationshipsOf, type WriteMode, type WriteResult } from "./edited"
+import {
+	EditedDocument,
+	equalBytes,
+	fnv,
+	IGNORED_PARTS,
+	RELS_PART,
+	relationshipsOf,
+	sameBlock,
+	type WriteMode,
+	type WriteResult
+} from "./edited"
 import { declaredFaces, type Replacement, Stream } from "./stream"
 import { matchBlocks } from "./match"
+import { TOC_INDEXES, tocSpans } from "./indexSpans"
 import { savedMeta, sourcePackage, writePackage } from "./package"
 import { expectedManifest, expectedMeta, expectedOf, proveSpans, type SpanPlan, type SpanWindow, verify } from "./proof"
 
@@ -98,6 +115,15 @@ export interface OdtWritten {
 export interface OdtWriteNotice {
 	readonly kind: "commentPoint"
 	readonly count: number
+}
+
+// Line ends as draw:marker shapes (svg:d in a 20 by 20 box, the tip at the top), named as LibreOffice names them.
+const MARKERS: Readonly<Record<string, { readonly name: string; readonly viewBox: string; readonly d: string }>> = {
+	triangle: { name: "Arrow", viewBox: "0 0 20 20", d: "M10 0L20 20H0Z" },
+	stealth: { name: "Stealth", viewBox: "0 0 20 20", d: "M10 0L20 20L10 14L0 20Z" },
+	arrow: { name: "Line_20_Arrow", viewBox: "0 0 20 20", d: "M10 0L20 17L17 20L10 6L3 20L0 17Z" },
+	diamond: { name: "Diamond", viewBox: "0 0 20 20", d: "M10 0L20 10L10 20L0 10Z" },
+	oval: { name: "Oval", viewBox: "0 0 20 20", d: "M10 0A10 10 0 1 1 10 20A10 10 0 1 1 10 0Z" }
 }
 
 const COMMENT_STORIES = /^word\/(?:document|header\d+|footer\d+|footnotes|endnotes)\.xml$/u
@@ -274,7 +300,7 @@ class OdtWrite {
 			precedingList: (document, paragraph) => (document === doc.eBody ? this.precedingList(paragraph) : undefined),
 			// Node numbers are per document: only the body's blocks start page styles.
 			masterOf: (document, paragraph) => (document === doc.eBody ? doc.masters.get(paragraph) : undefined),
-			picture: (document, drawing) => this.picture(document, drawing, doc.eRels, this.content),
+			picture: (document, drawing, text) => this.picture(document, drawing, doc.eRels, this.content, text),
 			change: (kind, author, date, deleted) => {
 				const id = this.content.registry.name("ctFilen", true)
 
@@ -302,6 +328,22 @@ class OdtWrite {
 			fieldKey: (document, field) => fieldKey(document, field),
 			...markNames(plan.contentBytes),
 			commentKey: id => (doc.dirtyComments.has(id) ? `new:comment:${id}` : `comment:${id}`),
+			commentThread: id => {
+				const thread = doc.threads.get(id)
+				const answered = doc.answered.has(id)
+
+				return thread === undefined && !answered ? undefined : { parent: thread?.parent, resolved: thread?.done === true, answered }
+			},
+			commentName: (id, registry) => {
+				let name = this.commentNames.get(id) ?? plan.translation.annotationNames?.get(id)
+
+				if (name === undefined) {
+					name = registry.name("__Annotation__", true)
+					this.commentNames.set(id, name)
+				}
+
+				return name
+			},
 			bookmarkName: (document, id) => {
 				let names = this.bookmarkNames.get(document)
 
@@ -1279,7 +1321,7 @@ class OdtWrite {
 					? -1
 					: doc.tBlocks.length === doc.eBlocks.length
 						? index + 1
-						: doc.eBlocks.findIndex(block => equalBytes(doc.eBody.raw(block), doc.tBody.raw(next)))
+						: doc.eBlocks.findIndex(block => sameBlock(doc.tBody, next, doc.eBody, block))
 
 			if (edited < 0) throw new OdtWriteRefusal("sections", "a removed section break before a changed paragraph")
 
@@ -1412,7 +1454,7 @@ class OdtWrite {
 				sourceStarts >= 0 &&
 				!doc.masters.has(startsAt) &&
 				startsAt !== next &&
-				equalBytes(doc.tBody.raw(sourceStarts), doc.eBody.raw(next))
+				sameBlock(doc.tBody, sourceStarts, doc.eBody, next)
 			) {
 				doc.masters.set(startsAt, section.start ?? section.master)
 				doc.forced.add(startsAt)
@@ -2141,51 +2183,40 @@ class OdtWrite {
 		document: XmlDocument,
 		drawing: number,
 		rels: Map<string, { target: string; external: boolean }>,
-		stream: Stream
+		stream: Stream,
+		text: (blocks: readonly number[]) => string
 	): string {
-		const inline = descendant(document, drawing, "inline")
+		return odfDrawing(document, drawing, {
+			declarations: stream.declarations,
+			graphicStyle: properties => stream.registry.style("graphic", "fr", "", `<style:graphic-properties${properties}/>`),
+			name: prefix => stream.registry.name(prefix, true),
+			picture: id => this.pictureEntry(rels.get(id)),
+			text,
+			marker: type => this.marker(type)
+		})
+	}
 
-		if (inline < 0) {
-			const shape = descendant(document, drawing, "txbx") >= 0 || descendant(document, drawing, "wsp") >= 0
-
-			throw new OdtWriteRefusal("drawing", shape ? "a changed text box or shape" : "a new or moved floating picture")
-		}
-
-		const data = descendant(document, inline, "graphicData")
-
-		if (data < 0 || document.attribute(data, "uri") !== "http://schemas.openxmlformats.org/drawingml/2006/picture") {
-			throw new OdtWriteRefusal("drawing", "a new or changed shape")
-		}
-
-		const crop = descendant(document, data, "srcRect")
-		const xfrm = descendant(document, data, "xfrm")
-		const blip = descendant(document, data, "blip")
-		const extent = descendant(document, inline, "extent")
-		const docPr = descendant(document, inline, "docPr")
-
-		if (crop >= 0 && [...document.attributes(crop)].some(attribute => attribute.value !== "0"))
-			throw new OdtWriteRefusal("drawing", "a cropped picture")
-		if (xfrm >= 0 && ["rot", "flipH", "flipV"].some(name => (document.attribute(xfrm, name) ?? "0") !== "0")) {
-			throw new OdtWriteRefusal("drawing", "a rotated or flipped picture")
-		}
-
-		const descr = docPr < 0 ? "" : (document.attribute(docPr, "descr") ?? "")
-		const title = docPr < 0 ? "" : (document.attribute(docPr, "title") ?? "")
-
-		if (title !== "" && title !== descr) throw new OdtWriteRefusal("drawing", "a picture's title beside its description")
-
-		const relationship = rels.get(blip < 0 ? "" : (document.attribute(blip, "r:embed") ?? ""))
-
+	// The package entry a picture relationship's part is written as (its source entry, or one the write adds), and the
+	// picture's own size.
+	private pictureEntry(relationship: { target: string; external: boolean } | undefined): {
+		readonly href: string
+		readonly size: PictureSize | undefined
+	} {
 		if (relationship === undefined || relationship.external) throw new OdtWriteRefusal("drawing", "a picture held outside the file")
 
 		const part = relationship.target.startsWith("/") ? relationship.target.slice(1) : `word/${relationship.target}`
-		let href = this.plan.translation.media.get(part) ?? this.pictureParts.get(part)
+		const translation = this.plan.translation
+		const source = translation.media.get(part)
+
+		if (source !== undefined) return { href: source, size: translation.pictureSizes?.get(source) ?? this.plan.pictureSizes.get(source) }
+
+		const bytes = this.plan.edits.parts.get(part)
+
+		if (bytes === undefined) throw new OdtWriteRefusal("drawing", "a picture whose part the edit does not hold")
+
+		let href = this.pictureParts.get(part)
 
 		if (href === undefined) {
-			const bytes = this.plan.edits.parts.get(part)
-
-			if (bytes === undefined) throw new OdtWriteRefusal("drawing", "a picture whose part the edit does not hold")
-
 			const extension = /\.([A-Za-z0-9]+)$/u.exec(part)?.[1]?.toLowerCase() ?? "png"
 
 			const stem = `Pictures/${fnv(bytes).toString(16).padStart(8, "0")}${bytes.length.toString(16)}`
@@ -2212,16 +2243,49 @@ class OdtWrite {
 			this.pictureParts.set(part, href)
 		}
 
-		const size = (name: string): string => {
-			const emu = Number(document.attribute(extent, name) ?? "0")
+		return { href, size: pictureSize(bytes) }
+	}
 
-			return `${Math.round((emu / 12_700) * 1_000_000) / 1_000_000}pt`
+	// Line ends' draw:marker elements (Part 3 §16.45) the write adds to office:styles, by ST_LineEndType.
+	private readonly markers = new Map<string, string>()
+	private markerNames: Set<string> | undefined
+
+	private marker(type: string): string {
+		const known = this.markers.get(type)
+
+		if (known !== undefined) return known
+
+		const shape = MARKERS[type]
+
+		if (shape === undefined) throw new OdtWriteRefusal("drawing", "a line end ODF has no marker for")
+
+		if (this.markerNames === undefined) {
+			const styles = this.plan.stylesDocument
+			const namespaces = new Namespaces(styles)
+
+			this.markerNames = new Set()
+
+			for (let node = styles.firstChildElement(styles.documentElement()); node >= 0; node = styles.nextSiblingElement(node)) {
+				if (elementName(styles, namespaces, node) !== "office:styles") continue
+
+				for (let child = styles.firstChildElement(node); child >= 0; child = styles.nextSiblingElement(child)) {
+					if (elementName(styles, namespaces, child) === "draw:marker")
+						this.markerNames.add(attributeOf(styles, namespaces, child, "draw:name") ?? "")
+				}
+			}
 		}
 
-		// Its own graphic style: the default graphic style's stroke and fill are for shapes, a picture has neither.
-		const style = stream.registry.style("graphic", "fr", "", '<style:graphic-properties draw:stroke="none" draw:fill="none"/>')
+		let name = shape.name
 
-		return `<draw:frame${stream.declarations} draw:style-name="${esc(style)}" draw:name="${esc(stream.registry.name("Image", true))}" text:anchor-type="as-char" svg:width="${size("cx")}" svg:height="${size("cy")}" draw:z-index="0"><draw:image xlink:href="${esc(href)}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>${descr === "" ? "" : `<svg:desc>${escText(descr)}</svg:desc>`}</draw:frame>`
+		for (let k = 2; this.markerNames.has(name); k++) name = `${shape.name}_${k}`
+
+		this.markerNames.add(name)
+		this.markers.set(type, name)
+		this.newStylesMarkup.push(
+			`<draw:marker${this.styles.declarations} draw:name="${esc(name)}" draw:display-name="${esc(shape.name.replace(/_20_/gu, " "))}" svg:viewBox="${shape.viewBox}" svg:d="${shape.d}"/>`
+		)
+
+		return name
 	}
 
 	private levelIndents: Map<string, Map<number, PropertyValue>> | undefined
@@ -2838,7 +2902,7 @@ class OdtWrite {
 					const edited = doc.eBlocks[k]
 					const translated = doc.tBlocks[(first?.origin.first ?? 0) + k - segment.from]
 
-					if (edited === undefined || translated === undefined || !equalBytes(doc.eBody.raw(edited), doc.tBody.raw(translated)))
+					if (edited === undefined || translated === undefined || !sameBlock(doc.tBody, translated, doc.eBody, edited))
 						return undefined
 				}
 
@@ -2999,10 +3063,10 @@ class OdtWrite {
 			atoms: pool,
 			paragraphSources: new Map(),
 			links: new Map(),
-			picture: (document, drawing) => {
+			picture: (document, drawing, text) => {
 				const rels = this.plan.edits.parts.get(part.replace(/^word\//u, "word/_rels/") + ".rels")
 
-				return this.picture(document, drawing, rels === undefined ? this.doc.eRels : relationshipsOf(rels), this.styles)
+				return this.picture(document, drawing, rels === undefined ? this.doc.eRels : relationshipsOf(rels), this.styles, text)
 			}
 		}
 		const sources = { drawings: [] as string[], fields: [] as { name: string; bytes: string }[], paragraphs: [] as number[] }
@@ -3078,6 +3142,8 @@ class OdtWrite {
 
 	private readonly released: Unit[] = []
 	private readonly bookmarkNames = new WeakMap<XmlDocument, Map<string, string>>()
+	// Names given to comments written anew that had none, by w:id.
+	private readonly commentNames = new Map<string, string>()
 
 	private segment(segment: Omit<Segment, "id">, replacements: Replacement[], whole = false): void {
 		const id = this.segments.length
@@ -3228,6 +3294,9 @@ class OdtWrite {
 				const block = doc.tBlocks[unit.origin.first + k]
 
 				if (block === undefined || doc.tBody.localName(block) !== "p") return
+				// A paragraph a deletion across paragraph marks began is one element with the one before: the
+				// element's style is the first's, never this one's.
+				if (k > 0 && emitters[k - 1] === emitter) return
 
 				const source = paragraphSource(tree, emitter, doc.tBody, block, this.tableSpacing?.shift(doc.tBody, block))
 
@@ -3267,9 +3336,17 @@ class OdtWrite {
 						const open = decodeUtf8(
 							tree.document.raw(child).subarray(0, tree.document.openEnd(child) - tree.document.start(child))
 						)
-
 						// An empty link's tag is self-closed; the link written anew wraps its text.
-						this.context.links.set(href.value, tree.document.isSelfClosing(child) ? open.replace(/\s*\/>$/u, ">") : open)
+						const tag = tree.document.isSelfClosing(child) ? open.replace(/\s*\/>$/u, ">") : open
+
+						this.context.links.set(href.value, tag)
+
+						// A link within the document by the anchor its translation names ("#Heading|outline" as "#Heading").
+						if (href.value.startsWith("#")) {
+							const anchor = `#${decodeAnchor(href.value.slice(1))}`
+
+							if (!this.context.links.has(anchor)) this.context.links.set(anchor, tag)
+						}
 					}
 				}
 
@@ -3684,7 +3761,7 @@ class OdtWrite {
 	// place; undefined when they do not.
 	private inPlace(units: readonly Unit[], tBlocks: readonly number[], eBlocks: readonly number[]): Replacement[] | undefined {
 		const doc = this.doc
-		const emitters: { tree: UnitTree; node: number; opaque: string | undefined; block: number }[] = []
+		const emitters: InPlaceEmitter[] = []
 
 		for (const unit of units) {
 			if (unit.origin.count === 0) continue
@@ -3702,23 +3779,29 @@ class OdtWrite {
 		// Paired by what they hold (a block removed and another added keep the count, not the places).
 		const paired = this.pairBlocks(tBlocks, eBlocks)
 		const pairs = paired.pairs
+		const blocksInserted = paired.inserted
+		const dropped = this.droppedIndexes(units, paired)
 		// Blocks the edit inserted, written beside the source block before them (or before the first): never inside a
 		// list item, where they would join its item.
 		const insert = (after: number): boolean => {
 			const blocks = paired.inserted.get(after)
 
 			if (blocks === undefined) return true
+			// Paragraphs a deletion took the marks of are one ODF paragraph with the paragraph after them.
+			if (blocks.some(block => hasDeletedMark(doc.eBody, eBlocks[block] ?? -1))) return false
 
 			const anchor = emitters[after < 0 ? 0 : after]
 
 			if (anchor === undefined) return false
 
-			const parent = anchor.tree.document.parent(anchor.node)
+			// Beside an index that goes whole, not inside it.
+			const node = dropped.get(after < 0 ? 0 : after)?.root ?? anchor.node
+			const parent = anchor.tree.document.parent(node)
 			const parentName = parent > 0 ? elementName(anchor.tree.document, anchor.tree.namespaces, parent) : ""
 
 			if (parentName === "text:list-item" || parentName === "text:list-header") return false
 
-			const at = (after < 0 ? anchor.tree.document.start(anchor.node) : anchor.tree.document.end(anchor.node)) + anchor.tree.shift
+			const at = (after < 0 ? anchor.tree.document.start(node) : anchor.tree.document.end(node)) + anchor.tree.shift
 			const index = this.doc.eIndex(blocks[0] ?? -1)
 
 			if (index >= 0) this.seedLists({ units: [], from: index, to: index, at: 0 })
@@ -3761,6 +3844,55 @@ class OdtWrite {
 
 			if (emitter === undefined) return undefined
 
+			const drop = dropped.get(k)
+
+			if (drop !== undefined) {
+				if (emitter.opaque !== undefined) throw new OdtWriteRefusal("locked", `a block holding ${emitter.opaque}`)
+
+				// The index's first block writes what the edit kept of it in its place.
+				if (k === drop.first) {
+					const { root, kept } = drop
+					const start = emitter.tree.document.start(root) + emitter.tree.shift
+					const first = this.doc.eIndex(eBlocks[kept[0] ?? -1] ?? -1)
+
+					this.writingAt = start
+
+					if (first >= 0) this.seedLists({ units: [], from: first, to: first, at: 0 })
+
+					out.push({
+						start,
+						end: emitter.tree.document.end(root) + emitter.tree.shift,
+						text:
+							kept.length === 0
+								? ""
+								: this.emitter.blocks(
+										doc.eBody,
+										kept.map(block => eBlocks[block] ?? -1),
+										() => undefined
+									)
+					})
+					this.written += kept.length
+				}
+
+				continue
+			}
+
+			// The paragraphs a deletion across paragraph marks split one element into: written together in its place.
+			let last = k
+
+			while (sameEmitter(emitters[last + 1], emitter)) last++
+
+			if (last > k) {
+				const written = this.splitInPlace(emitters, k, last, tBlocks, eBlocks, { pairs, inserted: blocksInserted })
+
+				if (written === undefined) return undefined
+
+				appendAll(out, written)
+				k = last
+
+				continue
+			}
+
 			if (e < 0) {
 				if (emitter.opaque !== undefined) throw new OdtWriteRefusal("locked", `a block holding ${emitter.opaque}`)
 
@@ -3770,7 +3902,10 @@ class OdtWrite {
 				continue
 			}
 
-			if (!this.mode.prove && equalBytes(doc.tBody.raw(t), doc.eBody.raw(e)) && !this.touchesDirty(e)) {
+			// Paragraphs a deletion took the marks of are one ODF paragraph with the paragraph after them.
+			if (hasDeletedMark(doc.eBody, e)) return undefined
+
+			if (!this.mode.prove && sameBlock(doc.tBody, t, doc.eBody, e) && !this.touchesDirty(e)) {
 				const fixed = this.fixedTable(emitter.tree, emitter.node, t, this.doc.masters.get(e))
 
 				if (fixed !== undefined) out.push(fixed)
@@ -3790,7 +3925,11 @@ class OdtWrite {
 			}
 
 			const following = emitters[k + 1]
-			const joins = following !== undefined && (pairs[k + 1] ?? -1) < 0 ? { ...following, block: tBlocks[k + 1] ?? -1 } : undefined
+			// A split paragraph's element holds more than the source block after this one: none of it joins.
+			const joins =
+				following !== undefined && (pairs[k + 1] ?? -1) < 0 && !sameEmitter(emitters[k + 2], following)
+					? { ...following, block: tBlocks[k + 1] ?? -1 }
+					: undefined
 			const replaced = this.replaceBlock(doc.tBody, t, doc.eBody, e, emitter.tree, emitter.node, joins)
 
 			if (replaced === undefined) return undefined
@@ -3819,44 +3958,316 @@ class OdtWrite {
 		return out
 	}
 
-	// For each source block, the edited block it became (-1: removed), and the edited blocks inserted after each source
-	// block (by its index; -1: before the first).
-	private pairBlocks(tBlocks: readonly number[], eBlocks: readonly number[]): { pairs: number[]; inserted: Map<number, number[]> } {
+	// The source blocks [first, last] one paragraph element holds (a deletion across paragraph marks split it) as the
+	// edited blocks they became, written in the element's place: one ODF paragraph for each run of edited paragraphs
+	// whose marks a deletion took and the paragraph after them. Inside a list item, each further paragraph gets an item
+	// of its own at the same level. Undefined where the edited blocks are not a run of their own.
+	private splitInPlace(
+		emitters: readonly InPlaceEmitter[],
+		first: number,
+		last: number,
+		tBlocks: readonly number[],
+		eBlocks: readonly number[],
+		paired: { readonly pairs: readonly number[]; readonly inserted: Map<number, number[]> }
+	): Replacement[] | undefined {
 		const doc = this.doc
-		const key = (document: XmlDocument, block: number): string => `${fnv(document.raw(block))}:${document.raw(block).length}`
-		const match = matchBlocks(
-			tBlocks.map(block => key(doc.tBody, block)),
-			eBlocks.map(block => key(doc.eBody, block))
-		)
-		const out = Array.from(match)
-		const inserted = new Map<number, number[]>()
-		let previousT = -1
-		let previousE = -1
+		const emitter = emitters[first]
 
-		for (let t = 0; t <= tBlocks.length; t++) {
-			const e = t < tBlocks.length ? (match[t] ?? -1) : eBlocks.length
+		if (emitter === undefined) return undefined
 
-			if (e < 0) continue
+		const { tree, node } = emitter
+		const t = tBlocks[first] ?? -1
+		const range: number[] = []
+		let opaque: string | undefined
+		let same = !this.mode.prove
 
-			const removed = t - previousT - 1
-			const added = e - previousE - 1
-			const changed = Math.min(removed, added)
+		for (let k = first; k <= last; k++) {
+			const e = paired.pairs[k] ?? -1
 
-			// Changed blocks pair in order with the first source blocks between; the rest were removed, or inserted after
-			// the last of them.
-			for (let k = 0; k < changed; k++) out[previousT + 1 + k] = previousE + 1 + k
+			opaque ??= emitters[k]?.opaque
 
-			if (added > removed)
-				inserted.set(
-					t - 1,
-					Array.from({ length: added - removed }, (_unused, k) => previousE + 1 + changed + k)
-				)
+			if (e >= 0) range.push(e)
 
-			previousT = t
-			previousE = e
+			same &&= e >= 0 && sameBlock(doc.tBody, tBlocks[k] ?? -1, doc.eBody, eBlocks[e] ?? -1) && !this.touchesDirty(eBlocks[e] ?? -1)
+
+			if (k < last) {
+				const inserted = paired.inserted.get(k)
+
+				if (inserted !== undefined) {
+					appendAll(range, inserted)
+					same = false
+				}
+			}
 		}
 
-		return { pairs: out, inserted }
+		if (range.some((at, k) => at !== (range[0] ?? 0) + k)) return undefined
+
+		if (same) return this.framesWithin(tree, node, t)
+
+		if (opaque !== undefined) {
+			// Gate 1 locks the block; an edit that reached it anyway is refused.
+			if (!this.mode.prove) throw new OdtWriteRefusal("locked", `a block holding ${opaque}`)
+
+			this.failedBlocks.set(emitter.block, opaque)
+
+			return []
+		}
+
+		// Blocks inserted between the pieces are written with them.
+		for (let k = first; k < last; k++) paired.inserted.delete(k)
+
+		if (range.length === 0) {
+			this.written++
+
+			return [{ ...this.removal(tree, node), text: "" }]
+		}
+
+		const blocks = range.map(at => eBlocks[at] ?? -1)
+
+		// A deletion going on past them joins a paragraph after them: not theirs alone.
+		if (hasDeletedMark(doc.eBody, blocks[blocks.length - 1] ?? -1)) return undefined
+
+		const paragraphs: number[][] = []
+		let open: number[] = []
+
+		for (const block of blocks) {
+			if (doc.eBody.localName(block) !== "p") return undefined
+
+			open.push(block)
+
+			if (!hasDeletedMark(doc.eBody, block)) {
+				paragraphs.push(open)
+				open = []
+			}
+		}
+
+		if (paragraphs.length === 1) {
+			const [head, ...following] = paragraphs[0] ?? []
+
+			return this.replaceBlock(doc.tBody, t, doc.eBody, head ?? -1, tree, node, undefined, following)
+		}
+
+		const parent = tree.document.parent(node)
+		const parentName = parent > 0 ? elementName(tree.document, tree.namespaces, parent) : ""
+		const item = parentName === "text:list-item" || parentName === "text:list-header"
+		const numbering = numberingOf(doc.tBody, t)
+
+		if (!splitAlone(tree, node)) return undefined
+
+		// Each in the list the element is in (none outside one), at its level.
+		if (paragraphs.some(([head]) => numberingOf(doc.eBody, head ?? -1) !== numbering)) return undefined
+
+		const start = tree.document.start(node) + tree.shift
+		let text = ""
+
+		this.writingAt = start
+
+		for (const [k, [head, ...following]] of paragraphs.entries()) {
+			if (k > 0 && item) text += `</${parentName}><${parentName}>`
+
+			text += this.emitter.paragraph(
+				doc.eBody,
+				head ?? -1,
+				k === 0 ? paragraphSource(tree, node, doc.tBody, t, this.tableSpacing?.shift(doc.tBody, t)) : undefined,
+				this.outlineLevel(doc.eBody, head ?? -1),
+				undefined,
+				following
+			)
+		}
+
+		this.written += blocks.length
+
+		return [{ start, end: tree.document.end(node) + tree.shift, text }]
+	}
+
+	// Index elements (read as a TOC field), at any depth of a unit, whose field the edit no longer holds, by each of
+	// their source blocks (indexes into tBlocks), with the edited blocks (indexes into eBlocks, in order) that took the
+	// place of their paragraphs: the index goes whole, its definition with it (kept, its next update would bring the
+	// entries back), and those blocks are written in its place as body paragraphs. Blocks inserted within it are taken
+	// from `paired.inserted`.
+	private droppedIndexes(
+		units: readonly Unit[],
+		paired: {
+			readonly pairs: readonly number[]
+			readonly inserted: Map<number, number[]>
+			readonly tSpans: readonly [number, number][]
+			readonly eSpans: readonly [number, number][]
+		}
+	): Map<number, DroppedIndex> {
+		const dropped = new Map<number, DroppedIndex>()
+
+		if (paired.tSpans.length === 0) return dropped
+
+		const within = (at: number): boolean => paired.eSpans.some(([first, last]) => at >= first && at <= last)
+		const spanned = (from: number, to: number): boolean => paired.tSpans.some(([first, last]) => first < to && last >= from)
+		let from = 0
+
+		for (const unit of units) {
+			const count = unit.origin.count
+			const unitFrom = from
+
+			from += count
+
+			if (count === 0 || !spanned(unitFrom, from)) continue
+
+			const tree = this.plan.tree(unit)
+			const emitters = tree.emitters
+
+			if (emitters === undefined) continue
+
+			const document = tree.document
+			const top = document.documentElement()
+			// Each node's nearest index element ancestor (itself included), -1 for none: memoized, so a unit's walk
+			// is linear in its nodes.
+			const indexOf = new Map<number, number>()
+			const indexAt = (node: number): number => {
+				const path: number[] = []
+				let at = node
+				let found = -1
+
+				while (at > 0 && at !== top) {
+					const known = indexOf.get(at)
+
+					if (known !== undefined) {
+						found = known
+						break
+					}
+
+					path.push(at)
+
+					if (TOC_INDEXES.has(elementName(document, tree.namespaces, at))) {
+						found = at
+						break
+					}
+
+					at = document.parent(at)
+				}
+
+				for (const visited of path) indexOf.set(visited, found)
+
+				return found
+			}
+
+			for (let k = 0; k < emitters.length;) {
+				const root = indexAt(emitters[k] ?? -1)
+				let end = k + 1
+
+				while (end < emitters.length && root >= 0 && indexAt(emitters[end] ?? -1) === root) end++
+
+				const first = unitFrom + k
+				const to = unitFrom + end
+
+				k = end
+
+				if (root < 0 || !spanned(first, to)) continue
+
+				const kept: number[] = []
+				let field = false
+
+				for (let t = first; t < to; t++) {
+					const e = paired.pairs[t] ?? -1
+
+					if (e >= 0) {
+						kept.push(e)
+						field ||= within(e)
+					}
+
+					// Inserted after the index's last block, it stays after the index.
+					if (t < to - 1) appendAll(kept, paired.inserted.get(t) ?? [])
+				}
+
+				if (field) continue
+
+				for (let t = first; t < to - 1; t++) paired.inserted.delete(t)
+
+				// Start tags restyled within the index go with it.
+				const start = document.start(root) + tree.shift
+				const stop = document.end(root) + tree.shift
+				const patches = this.unitPatches.get(unit.index)
+
+				if (patches !== undefined) {
+					const rest = patches.filter(patch => patch.start < start || patch.start >= stop)
+
+					if (rest.length > 0) this.unitPatches.set(unit.index, rest)
+					else this.unitPatches.delete(unit.index)
+				}
+
+				const index: DroppedIndex = { root, first, kept }
+
+				for (let t = first; t < to; t++) dropped.set(t, index)
+			}
+		}
+
+		return dropped
+	}
+
+	// For each source block, the edited block it became (-1: removed), and the edited blocks inserted after each source
+	// block (by its index; -1: before the first). Tables of contents both sides hold pair apart from the blocks around
+	// them: their entries, their code in the first and their end in the last, stay within their index.
+	private pairBlocks(
+		tBlocks: readonly number[],
+		eBlocks: readonly number[]
+	): { pairs: number[]; inserted: Map<number, number[]>; tSpans: [number, number][]; eSpans: [number, number][] } {
+		const doc = this.doc
+		const key = (document: XmlDocument, block: number): string => `${fnv(document.raw(block))}:${document.raw(block).length}`
+		const tKeys = tBlocks.map(block => key(doc.tBody, block))
+		const eKeys = eBlocks.map(block => key(doc.eBody, block))
+		const out = new Array<number>(tBlocks.length).fill(-1)
+		const inserted = new Map<number, number[]>()
+		const tSpans = tocSpans(doc.tBody, tBlocks)
+		const eSpans = tocSpans(doc.eBody, eBlocks)
+		const cuts: [number, number][] = []
+
+		if (tSpans.length > 0 && tSpans.length === eSpans.length) {
+			tSpans.forEach(([tFirst, tLast], k) => {
+				const [eFirst, eLast] = eSpans[k] ?? [0, 0]
+
+				cuts.push([tFirst, eFirst], [tLast + 1, eLast + 1])
+			})
+		}
+
+		cuts.push([tBlocks.length, eBlocks.length])
+
+		let tFrom = 0
+		let eFrom = 0
+
+		for (const [tTo, eTo] of cuts) {
+			const match = matchBlocks(tKeys.slice(tFrom, tTo), eKeys.slice(eFrom, eTo))
+			let previousT = tFrom - 1
+			let previousE = eFrom - 1
+
+			for (let k = 0; k < match.length; k++) if ((match[k] ?? -1) >= 0) out[tFrom + k] = (match[k] ?? 0) + eFrom
+
+			for (let t = tFrom; t <= tTo; t++) {
+				const e = t < tTo ? (out[t] ?? -1) : eTo
+
+				if (e < 0) continue
+
+				const removed = t - previousT - 1
+				const added = e - previousE - 1
+				const changed = Math.min(removed, added)
+
+				// Changed blocks pair in order with the first source blocks between; the rest were removed, or inserted after
+				// the last of them.
+				for (let k = 0; k < changed; k++) out[previousT + 1 + k] = previousE + 1 + k
+
+				if (added > removed) {
+					const blocks = Array.from({ length: added - removed }, (_unused, k) => previousE + 1 + changed + k)
+					const known = inserted.get(t - 1)
+
+					if (known === undefined) inserted.set(t - 1, blocks)
+					else appendAll(known, blocks)
+				}
+
+				previousT = t
+				previousE = e
+			}
+
+			tFrom = tTo
+			eFrom = eTo
+		}
+
+		return { pairs: out, inserted, tSpans, eSpans }
 	}
 
 	// The span a removed block takes with it: its element, or the list item it alone made.
@@ -3888,7 +4299,8 @@ class OdtWrite {
 		e: number,
 		tree: UnitTree,
 		node: number,
-		joins?: { readonly tree: UnitTree; readonly node: number; readonly block: number }
+		joins?: { readonly tree: UnitTree; readonly node: number; readonly block: number },
+		following: readonly number[] = []
 	): Replacement[] | undefined {
 		const tLocal = tDoc.localName(t)
 		const eLocal = eDoc.localName(e)
@@ -3897,6 +4309,28 @@ class OdtWrite {
 		const end = tree.document.end(node) + tree.shift
 
 		if (tLocal === "p" && eLocal === "p" && (name === "text:p" || name === "text:h")) {
+			// Paragraphs one with those after them (a deletion took their marks): written whole, in the source's place.
+			if (following.length > 0) {
+				if (joins !== undefined || numberingOf(tDoc, t) !== numberingOf(eDoc, e)) return undefined
+
+				this.written += 1 + following.length
+
+				return [
+					{
+						start,
+						end,
+						text: this.emitter.paragraph(
+							eDoc,
+							e,
+							paragraphSource(tree, node, tDoc, t, this.tableSpacing?.shift(tDoc, t)),
+							this.outlineLevel(tDoc, t),
+							undefined,
+							following
+						)
+					}
+				]
+			}
+
 			if (numberingOf(tDoc, t) !== numberingOf(eDoc, e)) {
 				// A paragraph put in a list where it stood: its element becomes the list (the lists before it known).
 				if (tDoc !== this.doc.tBody || numberingOf(tDoc, t) !== "" || inList(tree, node) || numberingOf(eDoc, e) === "")
@@ -3919,8 +4353,7 @@ class OdtWrite {
 
 			// Its text as it was, only its page style now another: its start tag restyled, its content kept.
 			const master = eDoc === this.doc.eBody ? this.doc.masters.get(e) : undefined
-			const restyled =
-				master === undefined || !equalBytes(tDoc.raw(t), eDoc.raw(e)) ? undefined : this.restyledStart(tree, node, master)
+			const restyled = master === undefined || !sameBlock(tDoc, t, eDoc, e) ? undefined : this.restyledStart(tree, node, master)
 
 			if (restyled !== undefined) {
 				this.written++
@@ -4902,7 +5335,7 @@ class OdtWrite {
 					const t = tBlocks[b] ?? -1
 					const e = eBlocks[b] ?? -1
 
-					if (!this.mode.prove && equalBytes(tDoc.raw(t), eDoc.raw(e))) continue
+					if (!this.mode.prove && sameBlock(tDoc, t, eDoc, e)) continue
 
 					const replaced = this.replaceBlock(tDoc, t, eDoc, e, tree, emitters[b] ?? -1)
 
@@ -4963,11 +5396,22 @@ class OdtWrite {
 				continue
 			}
 
-			const replaced = this.replaceBlock(doc.tBody, block, doc.eBody, doc.eBlocks[from + k] ?? -1, tree, node)
+			// The blocks after it its element made too (paragraphs a deletion in it took the marks before): one with it.
+			const following: number[] = []
+
+			while (tree.emitters[k + following.length + 1] === node) following.push(doc.eBlocks[from + k + following.length + 1] ?? -1)
+
+			// Brought back apart (splitInPlace), they would each need a list item of their own beside paragraphs of
+			// the same item: a unit that is rewritten only in place cannot write that.
+			if (following.length > 0 && tree.structural && !splitAlone(tree, node))
+				throw new OdtWriteRefusal("structure", "a paragraph split by a deletion beside others in its list item")
+
+			const replaced = this.replaceBlock(doc.tBody, block, doc.eBody, doc.eBlocks[from + k] ?? -1, tree, node, undefined, following)
 
 			if (replaced === undefined) throw new OdtWriteRefusal("structure", "blocks the writer cannot rewrite in place")
 
 			appendAll(replacements, replaced)
+			k += following.length
 		}
 
 		this.segment(
@@ -5075,7 +5519,7 @@ function blocksIn(document: XmlDocument, cell: number): number[] {
 	for (let child = document.firstChildElement(cell); child >= 0; child = document.nextSiblingElement(child)) {
 		const local = document.localName(child)
 
-		if (local === "p" || local === "tbl") out.push(child)
+		if ((local === "p" && !isAttachedCap(document, child)) || local === "tbl") out.push(child)
 	}
 
 	return out
@@ -5094,6 +5538,30 @@ function numIdOf(document: XmlDocument, paragraph: number): string | undefined {
 	const numPr = pPr < 0 ? -1 : childNamed(document, pPr, "numPr")
 
 	return numPr < 0 ? undefined : document.attribute(childNamed(document, numPr, "numId"), "w:val")
+}
+
+// A source block's element in a unit being rewritten in place.
+interface InPlaceEmitter {
+	readonly tree: UnitTree
+	readonly node: number
+	readonly opaque: string | undefined
+	readonly block: number
+}
+
+// Whether a paragraph element is alone in its list item, or in none.
+function splitAlone(tree: UnitTree, node: number): boolean {
+	const document = tree.document
+	const parent = document.parent(node)
+	const name = parent > 0 ? elementName(document, tree.namespaces, parent) : ""
+
+	return (
+		(name !== "text:list-item" && name !== "text:list-header") ||
+		(document.firstChildElement(parent) === node && document.nextSiblingElement(node) < 0)
+	)
+}
+
+function sameEmitter(a: InPlaceEmitter | undefined, b: InPlaceEmitter): boolean {
+	return a !== undefined && a.node === b.node && a.tree === b.tree
 }
 
 function numberingOf(document: XmlDocument, paragraph: number): string {
@@ -5127,6 +5595,9 @@ function paragraphSource(
 
 		if (markNode >= 0) readProps(tDoc, markNode, mark)
 	}
+
+	// A deleted mark joins the paragraph with the next (OdfEmitter.markProps): no property of the element's.
+	mark.delete("del")
 
 	// The translation writes both sides beside a table (Translator.addSpacing): nothing is inherited.
 	if (shift !== undefined) direct = withoutTableSpacing(direct, shift, undefined)
@@ -5538,6 +6009,86 @@ function movedAll(segments: readonly Segment[], replacements: readonly Replaceme
 	return segments.map(segment => out.get(segment.id) ?? segment)
 }
 
+// Per source, the own sizes read for its JPEGs past the bytes the translation sniffed (null: none could be read): the
+// saves of one source share them.
+const croppedSizes = new WeakMap<OdtSource, Map<string, PictureSize | null>>()
+const SRC_RECT = encodeUtf8("srcRect")
+
+// The own sizes fo:clip needs of the source JPEGs the edited parts crop (a:srcRect not all zero) that the translation
+// left unsized (it sizes them only where a style of the source crops).
+async function sizeCroppedPictures(plan: OdtPlan, job: RtfJob | undefined): Promise<void> {
+	const { translation, source } = plan
+	// As the write reads them: the part's own relationships where the edit holds them, else the body's.
+	const relsOf = (part: string): Map<string, { target: string; external: boolean }> => {
+		const translated = translation.parts.get(RELS_PART)
+
+		return relationshipsOf(
+			plan.edits.parts.get(part.replace(/^word\//u, "word/_rels/") + ".rels") ??
+				plan.edits.parts.get(RELS_PART) ??
+				(translated instanceof Uint8Array ? translated : undefined)
+		)
+	}
+	const wanted = new Set<string>()
+
+	for (const [name, bytes] of plan.edits.parts) {
+		if (!name.endsWith(".xml") || indexOf(bytes, SRC_RECT, 0) < 0) continue
+
+		const document = plan.editedXml(name)
+
+		if (document === undefined) continue
+
+		let rels: Map<string, { target: string; external: boolean }> | undefined
+
+		for (let node = 0; node < document.count; node++) {
+			if (document.kinds[node] !== NodeKind.Element || document.localName(node) !== "srcRect") continue
+			if (!["l", "t", "r", "b"].some(side => Math.round(Number(document.attribute(node, side) ?? 0)) !== 0)) continue
+
+			const parent = document.parent(node)
+			let blip = parent < 0 ? -1 : document.firstChildElement(parent)
+
+			while (blip >= 0 && document.localName(blip) !== "blip") blip = document.nextSiblingElement(blip)
+
+			const id = blip < 0 ? undefined : document.attribute(blip, "r:embed")
+
+			if (id === undefined) continue
+
+			rels ??= relsOf(name)
+
+			const relationship = rels.get(id)
+
+			if (relationship === undefined || relationship.external) continue
+
+			const part = relationship.target.startsWith("/") ? relationship.target.slice(1) : `word/${relationship.target}`
+			const media = part.endsWith(".jpeg") ? translation.media.get(part) : undefined
+
+			if (media !== undefined && translation.pictureSizes?.has(media) !== true && translation.unsizedPictures?.has(media) !== true)
+				wanted.add(media)
+		}
+	}
+
+	if (wanted.size === 0) return
+
+	let sizes = croppedSizes.get(source)
+
+	if (sizes === undefined) {
+		sizes = new Map()
+		croppedSizes.set(source, sizes)
+	}
+
+	const clock = job === undefined ? undefined : sliceClock(job.aborting)
+
+	for (const media of wanted) {
+		let size = sizes.get(media)
+
+		if (size === undefined) {
+			size = (await jpegSize(source.archive, media, clock)) ?? null
+			sizes.set(media, size)
+		}
+
+		if (size !== null) plan.pictureSizes.set(media, size)
+	}
+}
+
 // Writes the edited document as ODT; refuses (OdtWriteRefusal) what it cannot write as edited, and any failure on the
 // way is such a refusal. `turns`: in slices. `now`: the save time in epoch milliseconds (meta.xml's dc:date).
 export async function writeOdt(
@@ -5577,6 +6128,7 @@ async function write(
 	if (pointed !== undefined && pointed.count > 0) plan = await OdtPlan.create(source, pointed.edits, job)
 
 	await plan.preload(job)
+	await sizeCroppedPictures(plan, job)
 	await turn(job)
 
 	let doc: EditedDocument | undefined
@@ -5865,4 +6417,12 @@ function mirroredTag(text: string, on: boolean, usage: string | undefined, attri
 // Markup starting with a master page region's start tag, the region hidden (style:display="false").
 function hiddenTag(text: string, attribute: StyleAttribute): string {
 	return retag(text, attribute.name, true, `${attribute.declare} ${attribute.name}="false"`)
+}
+
+// An index element a rewrite drops: its element in its unit's tree, its first source block (an index into tBlocks),
+// and the edited blocks written in its place.
+interface DroppedIndex {
+	readonly root: number
+	readonly first: number
+	readonly kept: readonly number[]
 }

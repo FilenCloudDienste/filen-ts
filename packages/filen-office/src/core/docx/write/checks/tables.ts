@@ -117,6 +117,36 @@ function first(views: readonly View[], local: string): View | undefined {
 	return views.find(view => isW(view, local))
 }
 
+// The rows of a table or the cells of a row (`local`) among `views`, in order, through the content controls
+// and custom XML elements around them.
+function unwrapped(views: readonly View[], local: string, resolver: Resolver): View[] {
+	const out: View[] = []
+	const stack = [...views].reverse()
+
+	for (let view = stack.pop(); view !== undefined; view = stack.pop()) {
+		if (isW(view, local)) {
+			out.push(view)
+		} else if (isW(view, "sdt")) {
+			const content = first(resolver.children(view), "sdtContent")
+
+			if (content !== undefined) pushReversed(stack, resolver.children(content))
+		} else if (isW(view, "customXml")) {
+			pushReversed(stack, resolver.children(view))
+		}
+	}
+
+	return out
+}
+
+// Pushes `views` last first; a loop, as spread arguments overflow the call stack on a long wrapped section.
+function pushReversed(stack: View[], views: readonly View[]): void {
+	for (let k = views.length - 1; k >= 0; k--) {
+		const view = views[k]
+
+		if (view !== undefined) stack.push(view)
+	}
+}
+
 function intVal(view: View | undefined, fallback: number): number {
 	if (view === undefined) return fallback
 
@@ -198,9 +228,7 @@ function* tableFaults(table: View, resolver: Resolver, skeleton: XmlDocument | u
 	let above: Cells | undefined
 	let rows = 0
 
-	for (const row of children) {
-		if (!isW(row, "tr")) continue
-
+	for (const row of unwrapped(children, "tr", resolver)) {
 		above = rowFaults(row, above, tblGrid === undefined ? undefined : columns, resolver, skeleton, counts)
 
 		if (++rows % ROW_STEP === 0) yield
@@ -213,8 +241,7 @@ const ROW_STEP = 32
 // A row's cells by first column: their spans, and whether each takes part in a merge.
 type Cells = Map<number, { span: number; merged: boolean }>
 
-// Faults of one row under the row `above` (when judged), against a grid of `columns` (when it has one); the
-// row's cells, when it is judged.
+// Faults of one row under the row `above`, against a grid of `columns` (when it has one); the row's cells.
 function rowFaults(
 	row: View,
 	above: Cells | undefined,
@@ -222,13 +249,12 @@ function rowFaults(
 	resolver: Resolver,
 	skeleton: XmlDocument | undefined,
 	counts: Counts
-): Cells | undefined {
+): Cells {
 	const parts = resolver.children(row)
 	const trPr = first(parts, "trPr")
 	const trChildren = trPr === undefined ? [] : resolver.children(trPr)
 	let column = intVal(first(trChildren, "gridBefore"), 0)
 	const here: Cells = new Map()
-	let judged = true
 
 	counts.record += recordFaults(trChildren, resolver, skeleton)
 
@@ -236,15 +262,7 @@ function rowFaults(
 
 	if (tblPrEx !== undefined) counts.record += recordFaults(resolver.children(tblPrEx), resolver, skeleton)
 
-	for (const part of parts) {
-		if (isW(part, "trPr") || isW(part, "tblPrEx")) continue
-		// Cells inside content controls or custom XML: not judged.
-		if (!isW(part, "tc")) {
-			if (isW(part, "sdt") || isW(part, "customXml")) judged = false
-
-			continue
-		}
-
+	for (const part of unwrapped(parts, "tc", resolver)) {
 		const content = resolver.children(part)
 		const tcPr = first(content, "tcPr")
 		const props = tcPr === undefined ? [] : resolver.children(tcPr)
@@ -271,9 +289,9 @@ function rowFaults(
 
 	column += intVal(first(trChildren, "gridAfter"), 0)
 
-	if (judged && columns !== undefined && column > columns) counts.wide++
+	if (columns !== undefined && column > columns) counts.wide++
 
-	return judged ? here : undefined
+	return here
 }
 
 // Faults of every table in `doc` under `root` (nested ones included), a step at a time.

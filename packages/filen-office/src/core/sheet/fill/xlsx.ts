@@ -5,13 +5,15 @@ import type { SheetStore } from "../../xlsx/model/store"
 import { CellKind, FormulaKind, type XlsxSheetModel } from "../../xlsx/model/types"
 import { dateSerial, MAX_SERIAL_1900, MAX_SERIAL_1904, serialDate, type DateParts } from "../numfmt/date"
 import { isTimeFormat } from "../numfmt/edit"
+import { NUMFMT_EN_US } from "../numfmt/locale"
 import type { NumFmt } from "../numfmt/parse"
 import { defineSheetFeature, type SheetChangeSink, type SheetHandled } from "../registry"
 import { sliceClock, type Slicing } from "../../slicing"
 import { formulaTranslator } from "../refs/formulaRefs"
-import { SHEET_MAX_CELL_TEXT, SHEET_MAX_COLS, type SheetId, type SheetRange } from "../protocol"
+import { SHEET_MAX_CELL_TEXT, SHEET_MAX_COLS, SHEET_MAX_EDIT_CELLS, type SheetId, type SheetRange } from "../protocol"
+import { holdsData } from "../../xlsx/edit/dataTools"
 import { filteredOutRows } from "../../xlsx/edit/filter"
-import { visibleRanges } from "../visibleRows"
+import { rowHidden, visibleRanges } from "../visibleRows"
 import {
 	autoFillWrites,
 	entryCells,
@@ -22,7 +24,18 @@ import {
 	type FillPlan,
 	type FillWrites
 } from "./fill"
-import { fillSeries, seriesLine, type FillCalendar, type FillSourceCell, type FillTemporal, type FillValue } from "./series"
+import { inGrid, splitInput } from "../data/tools"
+import { flashWrites } from "./flash"
+import {
+	fillListsOf,
+	fillSeries,
+	seriesLine,
+	type FillCalendar,
+	type FillLists,
+	type FillSourceCell,
+	type FillTemporal,
+	type FillValue
+} from "./series"
 
 // Fill over an xlsx sheet: each target takes its source cell as it is (its value of whatever type, its format), a
 // formula moved by the target's offset, so a copy is exact where a typed entry would be read again. Refused where a
@@ -65,6 +78,14 @@ function sourceCell(document: XlsxDocument, model: XlsxSheetModel, sheet: SheetI
 		default:
 			return { kind: "other" }
 	}
+}
+
+// The names numbers show in (kept for OpenDocument too, whose entries read without them); the en-US stand-in adds
+// nothing to the built-in lists.
+function listsOf(document: XlsxDocument): FillLists {
+	const shown = document.numFmtLocale
+
+	return fillListsOf(shown === undefined || shown.months === NUMFMT_EN_US.months ? undefined : shown, document.settings.fillLists)
 }
 
 function calendar(document: XlsxDocument): FillCalendar {
@@ -248,13 +269,14 @@ export const xlsxFillFeature = defineSheetFeature<XlsxDocument>({
 				const model = await document.ready(command.sheet)
 				const read = (row: number, col: number): FillSourceCell => sourceCell(document, model, command.sheet, row, col)
 				const dates = calendar(document)
+				const lists = listsOf(document)
 				// A filter's hidden rows are left as they are, as Fill Down leaves them.
 				const handled = await writeFill(
 					document,
 					command.sheet,
 					visibleWrites(
 						autoFillWrites(command.source, command.target, command.mode, read, (cells, mode, backward) =>
-							fillSeries(cells, mode, backward, dates)
+							fillSeries(cells, mode, backward, dates, lists)
 						),
 						filteredOutRows(document, model)
 					),
@@ -288,12 +310,13 @@ export const xlsxFillFeature = defineSheetFeature<XlsxDocument>({
 				if (stop !== null && stop.type !== "number") return { refused: { reason: "unsupported", detail: "stop" } }
 
 				const options = { ...command.options, stop: stop === null ? null : stop.value }
+				const lists = listsOf(document)
 
 				return writeFill(
 					document,
 					command.sheet,
 					visibleWrites(
-						seriesWrites(command.range, command.orientation, read, cells => seriesLine(cells, options, dates)),
+						seriesWrites(command.range, command.orientation, read, cells => seriesLine(cells, options, dates, lists)),
 						filteredOutRows(document, model)
 					),
 					context.changes,
@@ -305,6 +328,65 @@ export const xlsxFillFeature = defineSheetFeature<XlsxDocument>({
 			info: { write: true },
 			run: (context, command) =>
 				fillCells(context.doc, command.sheet, command.ranges, command.direction, context.changes, context.slicing)
+		},
+		"fill.flash": {
+			info: { write: true },
+			run: async (context, command) => {
+				const { sheet, range, col } = command
+
+				if (!inGrid(range)) return { refused: { reason: "tooLarge" } }
+				if (col < range.startCol || col > range.endCol) return { refused: { reason: "unsupported", detail: "flashColumn" } }
+
+				const document = context.doc
+				const model = await document.ready(sheet, context.slicing)
+				const store = model.store as SheetStore
+				const last = Math.min(range.endRow, store.rowExtent - 1)
+
+				if (last < range.startRow) return { refused: { reason: "noPattern" } }
+				if ((last - range.startRow + 1) * (range.endCol - range.startCol + 1) > SHEET_MAX_EDIT_CELLS)
+					return { refused: { reason: "tooLarge" } }
+
+				const hidden = filteredOutRows(document, model)
+				const writes = flashWrites(
+					{ ...range, endRow: last },
+					col,
+					(row, at) => document.cellView(sheet, row, at).text,
+					row => rowHidden(hidden, row),
+					row => !holdsData(store, row, col)
+				)
+
+				if (writes === null) return { refused: { reason: "noPattern" } }
+
+				const handled = await setCells(
+					document,
+					sheet,
+					{
+						rows: Uint32Array.from(writes.rows),
+						cols: new Uint16Array(writes.rows.length).fill(col),
+						// Written as the pattern makes it, never read as a number or date (Excel's Flash Fill writes text).
+						inputs: writes.texts.map(text => splitInput(text, "text"))
+					},
+					context.changes,
+					undefined,
+					context.slicing
+				)
+
+				if (handled !== null && !("refused" in handled))
+					context.changes.select(sheet, {
+						activeRow: writes.rows[0] ?? range.startRow,
+						activeCol: col,
+						ranges: [
+							{
+								startRow: writes.rows[0] ?? range.startRow,
+								endRow: writes.rows[writes.rows.length - 1] ?? range.startRow,
+								startCol: col,
+								endCol: col
+							}
+						]
+					})
+
+				return handled
+			}
 		},
 		"fill.entry": {
 			info: { write: true },

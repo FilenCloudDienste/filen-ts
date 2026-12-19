@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { bytesSource } from "@filen/office/core/opc"
 import { translateOdt } from "../core/odt/index"
-import { odtBytes, translated } from "./odtFixtures"
+import { exifJpeg, odtBytes, translated } from "./odtFixtures"
 
 // What an ODT translation approximates is flagged on the blocks that show it, and only there; a document nested
 // past what the translator follows is refused as malformed.
@@ -96,9 +96,9 @@ describe("ODT lossy flags", () => {
 		expect(translation.lossy.get("textEffect")).toBe(2)
 	})
 
-	it("flags a table of contents kept as its entries, and a bookmark between blocks", async () => {
+	it("flags an index kept as its entries, and a bookmark between blocks", async () => {
 		const translation = await translated({
-			body: '<text:table-of-content text:name="toc"><text:table-of-content-source/><text:index-body><text:p>entry</text:p></text:index-body></text:table-of-content><text:bookmark text:name="b"/><text:p>after</text:p>'
+			body: '<text:alphabetical-index text:name="idx"><text:alphabetical-index-source/><text:index-body><text:p>entry</text:p></text:index-body></text:alphabetical-index><text:bookmark text:name="b"/><text:p>after</text:p>'
 		})
 
 		expect(translation.origins[0]?.lossy).toContain("index")
@@ -119,6 +119,47 @@ describe("ODT lossy flags", () => {
 			expect((await translated(picture(graphic))).lossy.has("imageAdjustment")).toBe(true)
 		})
 	}
+
+	it("translates a crop as a:srcRect of the picture's own size (2 px at 96 dpi: 1.5 pt)", async () => {
+		const translation = await translated(picture('fo:clip="rect(0.375pt, 0pt, 0pt, 0.75pt)"'))
+		const document = new TextDecoder().decode(translation.parts.get("word/document.xml") as Uint8Array)
+
+		expect(document).toContain('<a:srcRect l="50000" t="25000"/>')
+		expect(translation.lossy.has("imageAdjustment")).toBe(false)
+	})
+
+	it("flags a crop of a picture whose own size it cannot read", async () => {
+		const parts = picture('fo:clip="rect(0.375pt, 0pt, 0pt, 0.75pt)"')
+		const unreadable = { ...parts, extra: [{ name: "Pictures/a.png", data: PNG.slice(0, 12) }] }
+		const translation = await translated(unreadable)
+
+		expect(translation.lossy.has("imageAdjustment")).toBe(true)
+		expect(new TextDecoder().decode(translation.parts.get("word/document.xml") as Uint8Array)).not.toContain("srcRect")
+	})
+
+	it("translates a crop of a camera JPEG whose frame header follows a long EXIF segment", async () => {
+		// 40 × 20 px at 96 dpi: 30 × 15 pt; the header lies past the first bytes sniffed.
+		const translation = await translated({
+			automatic:
+				'<style:style style:name="fr1" style:family="graphic"><style:graphic-properties fo:clip="rect(3.75pt, 0pt, 0pt, 15pt)"/></style:style>',
+			body: '<text:p><draw:frame draw:style-name="fr1" text:anchor-type="as-char" svg:width="1cm" svg:height="1cm"><draw:image xlink:href="Pictures/a.jpg"/></draw:frame></text:p>',
+			extra: [{ name: "Pictures/a.jpg", data: exifJpeg(40, 20, 20_000) }]
+		})
+		const document = new TextDecoder().decode(translation.parts.get("word/document.xml") as Uint8Array)
+
+		expect(document).toContain('<a:srcRect l="50000" t="25000"/>')
+		expect(translation.lossy.has("imageAdjustment")).toBe(false)
+		expect(translation.pictureSizes?.get("Pictures/a.jpg")).toEqual({ width: 30, height: 15 })
+	})
+
+	it("reads no JPEG past its first bytes where no style crops", async () => {
+		const translation = await translated({
+			body: '<text:p><draw:frame text:anchor-type="as-char" svg:width="1cm" svg:height="1cm"><draw:image xlink:href="Pictures/a.jpg"/></draw:frame></text:p>',
+			extra: [{ name: "Pictures/a.jpg", data: exifJpeg(40, 20, 20_000) }]
+		})
+
+		expect(translation.pictureSizes?.has("Pictures/a.jpg")).toBe(false)
+	})
 
 	it("translates image opacity as DrawingML alpha", async () => {
 		const translation = await translated(picture('draw:image-opacity="40%"'))

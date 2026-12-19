@@ -9,6 +9,7 @@ import { drawingObjects } from "../drawings/feature"
 import { drawingStore } from "../drawings/store"
 import { DrawingWrites } from "../drawings/writes"
 import { refState } from "../refs/state"
+import { odsChartLookFixed } from "../../ods/charts/write"
 import { freePartName, partFolder } from "../comments/parts"
 import { escapeAttribute, parseXml, type XmlDocument } from "../../xml/index"
 import { chartBook } from "./book"
@@ -17,7 +18,7 @@ import { chartAreas } from "./refs"
 import { referenceSpans } from "../../sheet/refs/formulaRefs"
 import { chartNames, documentCells, readySheets } from "./cells"
 import { chartLayout, chartSource, newChartPart } from "./create"
-import { ChartEditRefused, applyChartEdit, type ChartEditType, type SheetChartEdit } from "./edit"
+import { ChartEditRefused, applyChartEdit, type SheetChartEdit, type SheetChartType } from "./edit"
 import { chartFormulaHost } from "./formulas"
 import { chartRoot, readChartInfo, type ChartGrouping } from "./model"
 import { CHART_NAMESPACE, CHART_STRICT_NAMESPACE, CHART_TYPE, chartRelationship } from "./parts"
@@ -170,7 +171,7 @@ async function insertChart(
 	command: {
 		readonly sheet: SheetId
 		readonly range: SheetRange
-		readonly chart: ChartEditType
+		readonly chart: SheetChartType
 		readonly grouping?: ChartGrouping
 		readonly placement: ChartPlacement
 	},
@@ -327,7 +328,9 @@ export const chartsFeature = defineSheetFeature<XlsxDocument>({
 					const parsed = fresh.parsed ?? parseXml(fresh.bytes)
 					const info = readChartInfo(parsed)
 
-					return info === null ? null : { info, refusal: editRefusal(parsed) }
+					return info === null
+						? null
+						: { info, refusal: editRefusal(parsed), lookFixed: odsChartLookFixed(context.doc, request.part) }
 				} catch {
 					return null
 				}

@@ -8,6 +8,7 @@ import {
 	referenceSpans,
 	rewriteFormula,
 	sameSheet,
+	spansInOpenDocumentCalls,
 	type RefArea
 } from "../refs/formulaRefs"
 import { MAX_NAME_DEPTH, type FormulaPosition } from "./formula/evaluate"
@@ -187,16 +188,25 @@ function readsEntryUnseen(
 
 // The formula with the entry's cell read as the entry: each reference to that cell alone spelled as its value (but where
 // a function reads the reference's position); null when a range holds the cell (the engine would read the cell as it
-// is) or the entry has no literal.
-function withEntry(formula: string, ownSheet: string, entry: EntryCell): string | null {
+// is), an OpenDocument spreadsheet's MULTIPLE.OPERATIONS takes it as an argument (a reference, never a value), or the
+// entry has no literal.
+function withEntry(formula: string, ownSheet: string, entry: EntryCell, openDocument: boolean): string | null {
 	const spans = referenceSpans(formula)
+	let inCalls: boolean[] | null = null
 	let text = ""
 	let at = 0
 
-	for (const span of spans) {
+	for (const [k, span] of spans.entries()) {
 		if (span.sheet !== null && !sameSheet(span.sheet, ownSheet)) continue
 		if (!contains(span.area, entry.row, entry.col)) continue
 		if (span.area.range || span.area.kind !== "cell") return null
+
+		if (openDocument) {
+			inCalls ??= spansInOpenDocumentCalls(formula, spans)
+
+			if (inCalls[k] === true) return null
+		}
+
 		if (READS_POSITION.test(formula.slice(0, span.start))) continue
 
 		const value = literal(entry.value)
@@ -218,17 +228,19 @@ function scalarOf(value: CalculatedValue): Scalar | undefined {
 
 // The formula's value for a cell as the engine calculates it; undefined when the engine cannot (it is busy, lacks a
 // function or a name the formula reads, or the formula may read the entry under check other than as a reference to its
-// cell alone: a range holding it, a name, INDIRECT, OFFSET). `ownSheet`: the name of the position's sheet; `index`: its
-// index among the engine's sheets; `names`: the defined names the entry's sheet reads.
+// cell alone: a range holding it, a name, INDIRECT, OFFSET, a MULTIPLE.OPERATIONS argument). `ownSheet`: the name of the position's sheet; `index`: its
+// index among the engine's sheets; `names`: the defined names the entry's sheet reads; `openDocument`: whether the
+// workbook is an OpenDocument spreadsheet, whose own calls the engine also calculates (engineLacks).
 export function engineValue(
 	engine: FormulaCalculator,
 	index: number,
 	ownSheet: string,
 	formula: string,
 	position: FormulaPosition,
-	entry?: { readonly cell: EntryCell; readonly names: NameFormula }
+	entry?: { readonly cell: EntryCell; readonly names: NameFormula },
+	openDocument = false
 ): FormulaValue | undefined {
-	if (holdsBracket(formula) || engineLacks(formula)) return undefined
+	if (holdsBracket(formula) || engineLacks(formula, undefined, undefined, openDocument)) return undefined
 
 	const rows = position.row - position.anchorRow
 	const cols = position.col - position.anchorCol
@@ -247,7 +259,7 @@ export function engineValue(
 	if (entry !== undefined && entry.cell.sheet === position.sheet) {
 		if (readsEntryUnseen(text, ownSheet, entry.cell, entry.names, 0, new Set())) return undefined
 
-		const entered = withEntry(text, ownSheet, entry.cell)
+		const entered = withEntry(text, ownSheet, entry.cell, openDocument)
 
 		if (entered === null) return undefined
 

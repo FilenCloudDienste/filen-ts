@@ -3,16 +3,22 @@ import type { EditorState, Transaction } from "prosemirror-state"
 
 // One undo order across the stories a document's editor edits. Each story's session keeps its own history;
 // this records which story received each history event, in order, so undo takes back the most recent edit
-// wherever it was (entering that story first, as Word moves to the header). O(1) per event.
+// wherever it was (entering that story first, as Word moves to the header). One command editing several stories
+// (group) is one step: its stories' events are taken back together. O(1) per event.
 
 // Events remembered at most (sessions keep 100 each by default).
 const MAX_EVENTS = 10_000
 
 export class DocumentHistory<S> {
-	private readonly undos: S[] = []
-	private readonly redos: S[] = []
+	// Each step: the stories whose events it is, in the order made (one, or several for one command).
+	private readonly undos: S[][] = []
+	private readonly redos: S[][] = []
 	private readonly depths = new Map<S, { undo: number; redo: number }>()
 	private versionValue = 0
+	// The step a command editing several stories is making (group), once it has an event.
+	private gathering: S[] | undefined = undefined
+	// Set while the stories of a step undo or redo together: the step moves as one, not by story.
+	private replaying = false
 
 	// Changes whenever what undo or redo would do changes.
 	get version(): number {
@@ -26,7 +32,7 @@ export class DocumentHistory<S> {
 
 		this.depths.set(story, { undo, redo: redoDepth(state) })
 
-		for (let k = 0; k < undo; k++) this.undos.unshift(story)
+		for (let k = 0; k < undo; k++) this.undos.unshift([story])
 	}
 
 	// A story's session applied `transactions` and is now at `state`.
@@ -44,14 +50,27 @@ export class DocumentHistory<S> {
 
 		if (transactions.some(tr => isHistoryTransaction(tr))) {
 			// The session undid or redid itself (its own keys, a menu): the event moves between the stacks.
-			if (undo < depth.undo) move(this.undos, this.redos, story)
-			else if (undo > depth.undo) move(this.redos, this.undos, story)
+			if (!this.replaying) {
+				if (undo < depth.undo) move(this.undos, this.redos, story)
+				else if (undo > depth.undo) move(this.redos, this.undos, story)
+			}
 
 			changed = true
 		} else if (undo !== depth.undo) {
 			// A new event (the depth also drops when the session's bounded history cut its oldest ones).
-			changed = this.undos[this.undos.length - 1] !== story || this.redos.length > 0 || depth.undo === 0
-			this.undos.push(story)
+			const gathering = this.gathering
+			const last = this.undos[this.undos.length - 1]
+
+			if (gathering !== undefined) {
+				if (gathering.length === 0) this.undos.push(gathering)
+
+				gathering.push(story)
+				changed = true
+			} else {
+				changed = last?.length !== 1 || last[0] !== story || this.redos.length > 0 || depth.undo === 0
+				this.undos.push([story])
+			}
+
 			this.redos.length = 0
 
 			if (this.undos.length > MAX_EVENTS) this.undos.splice(0, this.undos.length - MAX_EVENTS)
@@ -64,31 +83,97 @@ export class DocumentHistory<S> {
 		if (changed) this.versionValue++
 	}
 
-	// The story whose edit undo takes back next (skipping events a session no longer holds: its history is
-	// bounded), or undefined.
-	nextUndo(undoable: (story: S) => boolean): S | undefined {
+	// Runs `run` as one step across the stories it edits. When it returns false (or throws), the stories take
+	// back what it made them do (`undo`, the last first) and no step is left.
+	group(run: () => boolean, undo: (story: S) => void): boolean {
+		if (this.gathering !== undefined) return run()
+
+		const gathered: S[] = []
+		let done = false
+
+		this.gathering = gathered
+
+		try {
+			done = run()
+		} finally {
+			this.gathering = undefined
+
+			if (!done && gathered.length > 0) {
+				this.replay(() => {
+					for (let k = gathered.length - 1; k >= 0; k--) undo(gathered[k] as S)
+				})
+
+				const index = this.undos.lastIndexOf(gathered)
+
+				if (index >= 0) this.undos.splice(index, 1)
+
+				this.versionValue++
+			}
+		}
+
+		return done
+	}
+
+	// The stories whose edits undo takes back next, as one step (skipping steps a session no longer holds: its
+	// history is bounded), or undefined.
+	nextUndo(undoable: (story: S) => boolean): readonly S[] | undefined {
 		return next(this.undos, undoable)
 	}
 
-	nextRedo(redoable: (story: S) => boolean): S | undefined {
+	nextRedo(redoable: (story: S) => boolean): readonly S[] | undefined {
 		return next(this.redos, redoable)
+	}
+
+	// The top step's stories undo (or redo) in `run`: the step moves to the other stack as one.
+	stepped(undo: boolean, run: () => void): void {
+		const from = undo ? this.undos : this.redos
+		const step = from[from.length - 1]
+
+		this.replay(run)
+
+		if (step === undefined || from[from.length - 1] !== step) return
+
+		from.pop()
+		;(undo ? this.redos : this.undos).push(step)
+		this.versionValue++
+	}
+
+	private replay(run: () => void): void {
+		const replaying = this.replaying
+
+		this.replaying = true
+
+		try {
+			run()
+		} finally {
+			this.replaying = replaying
+		}
 	}
 }
 
-function move<S>(from: S[], to: S[], story: S): void {
-	const index = from.lastIndexOf(story)
+// One event of `story` moves: out of the latest step holding it (a step of several stories keeps the others).
+function move<S>(from: S[][], to: S[][], story: S): void {
+	for (let k = from.length - 1; k >= 0; k--) {
+		const step = from[k] as S[]
+		const index = step.lastIndexOf(story)
 
-	if (index >= 0) from.splice(index, 1)
+		if (index < 0) continue
 
-	to.push(story)
+		if (step.length === 1) from.splice(k, 1)
+		else step.splice(index, 1)
+
+		break
+	}
+
+	to.push([story])
 }
 
-// The top of `stack` that can still act, dropping those above it that cannot.
-function next<S>(stack: S[], can: (story: S) => boolean): S | undefined {
+// The top of `stack` that can still act (each of its stories), dropping those above it that cannot.
+function next<S>(stack: S[][], can: (story: S) => boolean): readonly S[] | undefined {
 	while (stack.length > 0) {
-		const top = stack[stack.length - 1] as S
+		const top = stack[stack.length - 1] as S[]
 
-		if (can(top)) return top
+		if (top.every(can)) return top
 
 		stack.pop()
 	}

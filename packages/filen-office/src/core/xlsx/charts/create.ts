@@ -3,7 +3,7 @@ import type { SheetRange } from "../../sheet/protocol"
 import { escapeText } from "../../xml/entities"
 import { encodeUtf8 } from "../../xml/index"
 import type { ChartSheetCells } from "./cache"
-import type { ChartEditType } from "./edit"
+import type { SheetChartType } from "./edit"
 import type { ChartGrouping } from "./model"
 import { CHART_NAMESPACE, CHART_STRICT_NAMESPACE } from "./parts"
 
@@ -28,7 +28,7 @@ function isLabel(sheet: ChartSheetCells, row: number, col: number): boolean {
 }
 
 // Where a range's labels and series are (Excel's reading of a selection).
-export function chartLayout(sheet: ChartSheetCells, range: SheetRange, type: ChartEditType): ChartLayout {
+export function chartLayout(sheet: ChartSheetCells, range: SheetRange, type: SheetChartType): ChartLayout {
 	const rows = range.endRow - range.startRow + 1
 	const cols = range.endCol - range.startCol + 1
 	const corner = sheet.cell(range.startRow, range.startCol)
@@ -96,7 +96,7 @@ export interface ChartSource {
 }
 
 // The series a range makes, as formulas on `sheetName`.
-export function chartSource(sheetName: string, range: SheetRange, layout: ChartLayout, type: ChartEditType): ChartSource {
+export function chartSource(sheetName: string, range: SheetRange, layout: ChartLayout, type: SheetChartType): ChartSource {
 	const firstRow = range.startRow + (layout.byColumns ? (layout.nameLine ? 1 : 0) : layout.categoryLine ? 1 : 0)
 	const firstCol = range.startCol + (layout.byColumns ? (layout.categoryLine ? 1 : 0) : layout.nameLine ? 1 : 0)
 	const series: Line[] = []
@@ -148,7 +148,7 @@ export function chartSource(sheetName: string, range: SheetRange, layout: ChartL
 // The chart part (c:chartSpace) for `source`, without caches (the caller fills them from the cells).
 export function newChartPart(
 	source: ChartSource,
-	type: ChartEditType,
+	type: SheetChartType,
 	grouping: ChartGrouping | undefined,
 	options: { readonly strict: boolean; readonly date1904: boolean; readonly numericCategories: boolean }
 ): Uint8Array {
@@ -197,9 +197,11 @@ export function newChartPart(
 				? `<c:areaChart>${v("grouping", groupingOut ?? "standard")}${v("varyColors", 0)}${series}${axes}</c:areaChart>`
 				: scatter
 					? `<c:scatterChart>${v("scatterStyle", "lineMarker")}${v("varyColors", 0)}${series}${axes}</c:scatterChart>`
-					: type === "pie"
-						? `<c:pieChart>${v("varyColors", 1)}${series}${v("firstSliceAng", 0)}</c:pieChart>`
-						: `<c:doughnutChart>${v("varyColors", 1)}${series}${v("firstSliceAng", 0)}${v("holeSize", 75)}</c:doughnutChart>`
+					: type === "radar"
+						? `<c:radarChart>${v("radarStyle", "marker")}${v("varyColors", 0)}${series}${axes}</c:radarChart>`
+						: type === "pie"
+							? `<c:pieChart>${v("varyColors", 1)}${series}${v("firstSliceAng", 0)}</c:pieChart>`
+							: `<c:doughnutChart>${v("varyColors", 1)}${series}${v("firstSliceAng", 0)}${v("holeSize", 75)}</c:doughnutChart>`
 	const horizontal = type === "bar"
 	const axis = (kind: "catAx" | "valAx", id: number, cross: number, position: string, between: string): string =>
 		`<c:${kind}>${v("axId", id)}<c:scaling>${v("orientation", "minMax")}</c:scaling>${v("delete", 0)}${v("axPos", position)}` +

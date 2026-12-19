@@ -1,11 +1,19 @@
-import { refused, type ColorModel, type Deck, type Refused, type ShowSettings } from "../../model"
+import { DEFAULT_PRESENTATION_BUDGETS } from "../../budget"
+import { refused, type ColorModel, type CustomShow, type Deck, type Refused, type ShowSettings } from "../../model"
 import type { ApplyFamily, ApplyResult, Touch } from "../apply"
 import { cloneModel } from "../changes"
 import type { DeckOp, PresentationOp } from "../ops"
 
-// Set Up Slide Show: deck.show replaced whole; its inverse sets the settings it replaced.
+// Set Up Slide Show: deck.show replaced whole; its inverse sets the settings it replaced. The custom shows: replaced
+// whole too, a show range naming one that is gone set to every slide (the inverse puts both back, the shows first).
 
 const SHOW_TOUCHES: readonly Touch[] = [{ kind: "presentation", what: "show" }]
+const CUSTOM_SHOW_TOUCHES: readonly Touch[] = [
+	{ kind: "presentation", what: "customShows" },
+	{ kind: "presentation", what: "show" }
+]
+// p:custShow@id is an xsd:unsignedInt (ECMA-376 Part 1 §19.2.1.6).
+const MAX_CUSTOM_SHOW_ID = 4_294_967_295
 // p:kiosk@restart is an xsd:unsignedInt (ECMA-376 Part 1 §19.2.1.18).
 export const MAX_RESTART_MS = 4_294_967_295
 const KINDS: ReadonlySet<string> = new Set(["present", "browse", "kiosk"])
@@ -70,8 +78,58 @@ export function checkOdpShow(deck: Deck, show: ShowSettings): Refused | undefine
 	return undefined
 }
 
+// The custom shows, or why the deck cannot hold them: each named (in ODF, which finds a show by its name, no two by
+// the same name), with its own id, holding the deck's slides (a slide may come more than once).
+export function checkCustomShows(deck: Deck, shows: readonly CustomShow[]): Refused | undefined {
+	if (!Array.isArray(shows)) return refused("malformed", "custom shows")
+	if (shows.length > DEFAULT_PRESENTATION_BUDGETS.customShows) return refused("tooLarge", "custom shows")
+
+	const slides = new Set(deck.slides)
+	const names = new Set<string>()
+	const ids = new Set<number>()
+
+	for (const show of shows) {
+		if (typeof show.name !== "string" || show.name.trim() === "") return refused("malformed", "custom show name")
+
+		if (deck.format === "odp" && names.has(show.name)) return refused("malformed", `custom show name ${show.name} given twice`)
+		if (!Number.isInteger(show.id) || show.id < 0 || show.id > MAX_CUSTOM_SHOW_ID || ids.has(show.id))
+			return refused("malformed", `custom show id ${String(show.id)}`)
+		if (!Array.isArray(show.slides)) return refused("malformed", `custom show ${show.name} slides`)
+
+		for (const ref of show.slides) if (!slides.has(ref)) return refused("notFound", `a slide of custom show ${show.name}`)
+
+		names.add(show.name)
+		ids.add(show.id)
+	}
+
+	return undefined
+}
+
 export const applyPresentation: ApplyFamily<PresentationOp> = {
 	apply(deck, op) {
+		if (op.kind === "setCustomShows") {
+			const failure = checkCustomShows(deck, op.shows)
+
+			if (failure !== undefined) return failure
+
+			const prior = deck.customShows
+			const priorShow = deck.show
+			const inverse: DeckOp[] = [{ family: "presentation", kind: "setCustomShows", shows: prior }]
+
+			deck.customShows = op.shows.map(show => ({ name: show.name, id: show.id, slides: [...show.slides] }))
+
+			const range = priorShow.range
+
+			if (range.kind === "customShow" && !deck.customShows.some(show => show.id === range.id)) {
+				deck.show = { ...cloneModel(priorShow), range: { kind: "all" } }
+				inverse.push({ family: "presentation", kind: "setShow", show: priorShow })
+			}
+
+			deck.revision++
+
+			return { kind: "applied", inverse: { ops: inverse, bytes: 0 }, op }
+		}
+
 		const failure = checkShow(deck, op.show)
 
 		if (failure !== undefined) return failure
@@ -83,7 +141,7 @@ export const applyPresentation: ApplyFamily<PresentationOp> = {
 
 		return { kind: "applied", inverse: { ops: [{ family: "presentation", kind: "setShow", show: prior }], bytes: 0 }, op }
 	},
-	touches: () => SHOW_TOUCHES
+	touches: op => (op.kind === "setCustomShows" ? CUSTOM_SHOW_TOUCHES : SHOW_TOUCHES)
 }
 
 // A slide op that changes the slide list keeps the show's slide range inside the deck: a range never ends past the

@@ -13,7 +13,9 @@ import {
 import {
 	pageMatchRange,
 	pdfBox,
+	pdfBoxCovers,
 	pdfCanvasDims,
+	pdfDetailRegion,
 	pdfLinks,
 	pdfPageRotation,
 	pdfRenderRatio,
@@ -23,10 +25,12 @@ import {
 	PDF_PAGE_RENDER_MARGIN_PX,
 	PDF_ZOOM_RENDER_DELAY_MS,
 	PDF_FIND_INTS,
+	type PdfBox,
 	type PdfDestination,
 	type PdfPage as PdfPageProxy,
 	type PdfRect,
 	type PdfRenderTask,
+	type PdfSpreadMode,
 	type PdfViewport
 } from "../../dom/pdf/index"
 import { paintMatches } from "./highlight"
@@ -77,11 +81,21 @@ export interface PdfPagesFind {
 	readonly reveal: number
 }
 
+// The optional content visibility the pages render with: `epoch` changes with every toggle, which paints them again.
+export interface PdfPagesLayers {
+	readonly config: Promise<unknown>
+	readonly epoch: number
+}
+
 export interface PdfPagesBinding {
 	readonly document: PdfDomDocument
 	readonly scale: number
 	// The view's turn, added to each page's own /Rotate (0, 90, 180 or 270).
 	readonly rotation: number
+	// Pages side by side (pdf.css lays the column out as two columns).
+	readonly spread: PdfSpreadMode
+	// Null: the document's own visibility.
+	readonly layers: PdfPagesLayers | null
 	readonly find: PdfPagesFind
 	readonly scrollerRef: RefObject<HTMLDivElement | null>
 	readonly registerPage: (page: number, element: HTMLElement | null) => void
@@ -379,6 +393,8 @@ interface PageColumnContext {
 	readonly total: number
 	readonly scale: number
 	readonly rotation: number
+	readonly layers: PdfPagesLayers | null
+	readonly scrollerRef: RefObject<HTMLDivElement | null>
 	readonly find: PdfPagesFind
 	readonly watcher: PageWatcher
 	readonly slots: PageSlots
@@ -571,6 +587,8 @@ export function PdfPageColumn({
 	document,
 	scale,
 	rotation,
+	spread,
+	layers,
 	find,
 	scrollerRef,
 	registerPage,
@@ -658,6 +676,8 @@ export function PdfPageColumn({
 		total,
 		scale,
 		rotation,
+		layers,
+		scrollerRef,
 		find,
 		watcher,
 		slots,
@@ -691,13 +711,18 @@ export function PdfPageColumn({
 	return (
 		<div
 			ref={scrollerRef}
-			className={className}
+			className={classes("fo-pdf-scroller", className)}
 			tabIndex={tabIndex}
 			onClick={onClick}
 			onAuxClick={onAuxClick}
 		>
 			<PageColumn value={context}>
-				<div className={classNames?.column}>{pageSlots}</div>
+				<div
+					className={classes("fo-pdf-column", classNames?.column)}
+					data-spread={spread === "none" ? undefined : spread}
+				>
+					{pageSlots}
+				</div>
 			</PageColumn>
 		</div>
 	)
@@ -811,6 +836,8 @@ function PdfPageView({ page: pageNumber, near: nearView, wrapperRef }: PdfPageVi
 		total,
 		scale,
 		rotation,
+		layers,
+		scrollerRef,
 		find,
 		watcher,
 		slots,
@@ -828,6 +855,8 @@ function PdfPageView({ page: pageNumber, near: nearView, wrapperRef }: PdfPageVi
 	const active = find.active >= from && find.active < to ? find.active : -1
 	const reveal = active >= 0 ? find.reveal : 0
 	const canvasRef = useRef<HTMLCanvasElement | null>(null)
+	// The part in view at full sharpness, over a canvas the byte cap rendered at a lower ratio (a page zoomed far in).
+	const detailRef = useRef<HTMLCanvasElement | null>(null)
 	const textRef = useRef<HTMLDivElement | null>(null)
 	const layerRef = useRef<PdfTextLayer | null>(null)
 	// The page last read, for its engine resources' release on unmount (the read's own cleanup runs on every new
@@ -847,17 +876,24 @@ function PdfPageView({ page: pageNumber, near: nearView, wrapperRef }: PdfPageVi
 	const [structured, setStructured] = useState(false)
 	// Read from the document shown (a page of the previous one only sizes and shows its bitmap until replaced).
 	const fresh = loaded !== null && loaded.document === document
-	// The page, scale and turn the canvas was painted at, or null; a zoom, a turn or a new page makes it stale in the
-	// same render.
+	// The page, scale, turn and layer visibility the canvas was painted at, or null; a zoom, a turn, a new page or a
+	// layer toggled makes it stale in the same render.
 	const [paintedAt, setPaintedAt] = useState<{
 		readonly page: PdfPageProxy<ReadableStream>
 		readonly scale: number
 		readonly rotation: number
+		readonly layers: number
 	} | null>(null)
+	const layersEpoch = layers?.epoch ?? 0
 	// Bumped when a text layer has rendered, for the find highlights.
 	const [textEpoch, setTextEpoch] = useState(0)
 	const [links, setLinks] = useState<readonly PageLink[]>([])
-	const rendered = paintedAt !== null && paintedAt.page === proxy && paintedAt.scale === scale && paintedAt.rotation === rotation
+	const rendered =
+		paintedAt !== null &&
+		paintedAt.page === proxy &&
+		paintedAt.scale === scale &&
+		paintedAt.rotation === rotation &&
+		paintedAt.layers === layersEpoch
 	// The canvas holds a bitmap at this turn: a zoom keeps it on screen, stretched to the new size, until the sharper
 	// one replaces it. A turn does not (stretched across, it would be distorted).
 	const painted = paintedAt !== null && paintedAt.rotation === rotation
@@ -953,7 +989,12 @@ function PdfPageView({ page: pageNumber, near: nearView, wrapperRef }: PdfPageVi
 
 			target.width = dims.bufferWidth
 			target.height = dims.bufferHeight
-			task = proxy.render({ canvas: target, viewport, transform: pdfRenderTransform(ratio) })
+			task = proxy.render({
+				canvas: target,
+				viewport,
+				transform: pdfRenderTransform(ratio),
+				...(layers === null ? {} : { optionalContentConfigPromise: layers.config })
+			})
 			task.promise.then(
 				() => {
 					if (cancelled) return
@@ -967,7 +1008,7 @@ function PdfPageView({ page: pageNumber, near: nearView, wrapperRef }: PdfPageVi
 						offscreen = null
 					}
 
-					setPaintedAt({ page: proxy, scale, rotation })
+					setPaintedAt({ page: proxy, scale, rotation, layers: layersEpoch })
 					watcher.settled()
 				},
 				() => {
@@ -998,7 +1039,142 @@ function PdfPageView({ page: pageNumber, near: nearView, wrapperRef }: PdfPageVi
 				offscreen.height = 0
 			}
 		}
-	}, [proxy, fresh, nearView, rendered, painted, zoomed, scale, rotation, maxCanvasBytes, watcher])
+	}, [proxy, fresh, nearView, rendered, painted, zoomed, scale, rotation, layers, layersEpoch, maxCanvasBytes, watcher])
+
+	// The page's box at this zoom and turn (the page as last read).
+	const shownViewport = proxy?.getViewport({ scale, rotation: pdfPageRotation(proxy.rotate, rotation) })
+	// The byte cap keeps the whole page's canvas below the device pixel ratio: the part in view gets a detail canvas.
+	const pixelRatio = window.devicePixelRatio > 0 ? window.devicePixelRatio : 1
+	const detailed =
+		shownViewport !== undefined &&
+		pdfRenderRatio(shownViewport.width, shownViewport.height, pixelRatio, maxCanvasBytes) < pixelRatio * 0.999
+
+	// A page whose canvas the byte cap kept below the device pixel ratio gets the part in view (and a margin) drawn
+	// again at full sharpness on a second canvas over it, redrawn once a scroll pauses with the view past that part.
+	// Only after the whole page painted, and dropped at once on a zoom, a turn or a layer toggle (stale).
+	useEffect(() => {
+		const detail = detailRef.current
+		const canvas = canvasRef.current
+		const scroller = scrollerRef.current
+
+		if (detail === null) return
+
+		const release = (target: HTMLCanvasElement): void => {
+			target.width = 0
+			target.height = 0
+		}
+
+		const hide = (): void => {
+			detail.hidden = true
+			release(detail)
+		}
+
+		if (proxy === null || !fresh || !nearView || !rendered || canvas === null || scroller === null) {
+			hide()
+
+			return
+		}
+
+		const viewport = proxy.getViewport({ scale, rotation: pdfPageRotation(proxy.rotate, rotation) })
+
+		const width = Math.floor(viewport.width)
+		const height = Math.floor(viewport.height)
+		let covered: PdfBox | null = null
+		let task: PdfRenderTask | null = null
+		let offscreen: HTMLCanvasElement | null = null
+		let timer: ReturnType<typeof setTimeout> | null = null
+
+		const draw = (): void => {
+			timer = null
+
+			const page = canvas.getBoundingClientRect()
+			const view = scroller.getBoundingClientRect()
+			const left = Math.max(0, view.left - page.left)
+			const top = Math.max(0, view.top - page.top)
+			const inView: PdfBox = {
+				left,
+				top,
+				width: Math.min(width, view.right - page.left) - left,
+				height: Math.min(height, view.bottom - page.top) - top
+			}
+
+			if (covered !== null && inView.width > 0 && inView.height > 0 && pdfBoxCovers(covered, inView)) return
+
+			const region = pdfDetailRegion(width, height, inView, pixelRatio, maxCanvasBytes)
+
+			task?.cancel()
+
+			if (offscreen !== null) release(offscreen)
+
+			if (region === null) {
+				covered = null
+				hide()
+
+				return
+			}
+
+			const ratio = pdfRenderRatio(region.width, region.height, pixelRatio, maxCanvasBytes)
+			const target = canvas.ownerDocument.createElement("canvas")
+
+			// Sized before render: a renderer may read the canvas size synchronously, and resizing clears it.
+			target.width = Math.floor(region.width * ratio)
+			target.height = Math.floor(region.height * ratio)
+
+			const own = proxy.render({
+				canvas: target,
+				viewport,
+				transform: [ratio, 0, 0, ratio, -region.left * ratio, -region.top * ratio],
+				...(layers === null ? {} : { optionalContentConfigPromise: layers.config })
+			})
+
+			offscreen = target
+			task = own
+			own.promise.then(
+				() => {
+					if (task !== own) return
+
+					detail.width = target.width
+					detail.height = target.height
+					detail.getContext("2d")?.drawImage(target, 0, 0)
+					release(target)
+					offscreen = null
+					detail.style.left = `${String(canvas.offsetLeft + region.left)}px`
+					detail.style.top = `${String(canvas.offsetTop + region.top)}px`
+					detail.style.width = `${String(region.width)}px`
+					detail.style.height = `${String(region.height)}px`
+					detail.hidden = false
+					covered = region
+				},
+				() => {
+					// Cancelled or failed: the whole page's canvas still shows.
+				}
+			)
+		}
+
+		const schedule = (): void => {
+			if (timer !== null) clearTimeout(timer)
+
+			timer = setTimeout(draw, PDF_ZOOM_RENDER_DELAY_MS)
+		}
+
+		scroller.addEventListener("scroll", schedule, { passive: true })
+		window.addEventListener("resize", schedule)
+		draw()
+
+		return () => {
+			scroller.removeEventListener("scroll", schedule)
+			window.removeEventListener("resize", schedule)
+
+			if (timer !== null) clearTimeout(timer)
+
+			task?.cancel()
+			task = null
+
+			if (offscreen !== null) release(offscreen)
+
+			hide()
+		}
+	}, [proxy, fresh, nearView, rendered, scale, rotation, layers, maxCanvasBytes, scrollerRef, detailed, pixelRatio])
 
 	// Before the text layer's effect, which reads it.
 	useEffect(() => {
@@ -1183,7 +1359,7 @@ function PdfPageView({ page: pageNumber, near: nearView, wrapperRef }: PdfPageVi
 
 	// The text layer and links follow the canvas: pdf.js turns the layer by the viewport's rotation (pdf.css). Sized by
 	// the page as last read, the previous document's until the new one's is.
-	const viewport = proxy?.getViewport({ scale, rotation: pdfPageRotation(proxy.rotate, rotation) })
+	const viewport = shownViewport
 
 	return (
 		<>
@@ -1195,6 +1371,14 @@ function PdfPageView({ page: pageNumber, near: nearView, wrapperRef }: PdfPageVi
 				className={classNames?.canvas?.(painted)}
 				style={viewport === undefined ? undefined : { width: Math.floor(viewport.width), height: Math.floor(viewport.height) }}
 			/>
+			{detailed ? (
+				<canvas
+					ref={detailRef}
+					aria-hidden="true"
+					className="fo-pdf-detail"
+					hidden
+				/>
+			) : null}
 			<div
 				ref={textRef}
 				className={classes("fo-pdf-text-layer", classNames?.textLayer)}

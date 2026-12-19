@@ -124,3 +124,17 @@ export async function odtLayout(bytes: Uint8Array): Promise<{ readonly layout: D
 
 	return { layout, translation: opened.translation }
 }
+
+// A JPEG as a camera writes one: an EXIF segment (`exifBytes` long, its thumbnail's room) before the frame header of
+// `width` × `height` pixels, then an empty scan. No JFIF segment: 96 dpi.
+export function exifJpeg(width: number, height: number, exifBytes = 9000): Uint8Array {
+	const exif = new Uint8Array(exifBytes)
+
+	exif.set([0x45, 0x78, 0x69, 0x66, 0, 0, 0x4d, 0x4d, 0, 0x2a, 0, 0, 0, 8, 0, 0])
+
+	const length = exif.length + 2
+	const sof = [0xff, 0xc0, 0, 17, 8, height >> 8, height & 0xff, width >> 8, width & 0xff, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]
+	const sos = [0xff, 0xda, 0, 12, 3, 1, 0, 2, 0x11, 3, 0x11, 0, 0x3f, 0]
+
+	return Uint8Array.from([0xff, 0xd8, 0xff, 0xe1, length >> 8, length & 0xff, ...exif, ...sof, ...sos, 0, 0xff, 0xd9])
+}

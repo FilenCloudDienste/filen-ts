@@ -2,7 +2,7 @@ import type { Node } from "prosemirror-model"
 import { parseFraction } from "../../../drawingml/reader"
 import { NodeKind, decodeUtf8, escapeAttribute, type XmlDocument } from "../../../xml/index"
 import type { DocxEditContext } from "../../edit/context"
-import { NO_SOURCE, docxSchema } from "../../edit/schema"
+import { NO_SOURCE, PICTURE_WATERMARK_ID, TEXT_WATERMARK_ID, docxSchema } from "../../edit/schema"
 import type { DrawingInfo } from "../../model/drawings"
 import { Item, type StoryPart } from "../../model/index"
 import { Ns } from "../../model/namespaces"
@@ -16,22 +16,28 @@ import {
 	drawingEdit,
 	drawingState,
 	drawingZ,
+	graphicTop,
 	graphicTransform,
 	isLinePreset,
 	isNewChart,
 	isNewDiagram,
 	isNewGroup,
+	isNewMember,
 	isNewPicture,
 	isNewShape,
+	isNewWatermark,
+	memberSource,
 	pictureFill,
 	sameCrop,
 	shapeProperties,
 	sourceDrawing,
+	sourceFactsOf,
 	textBoxLines,
 	type DrawingState
 } from "../../objects/edit"
 import { sniffImage } from "../../objects/images"
 import { pendingMediaRelationship } from "../../pendingMedia"
+import { OFFICE_THEME, applyColorTransforms } from "../../theme/index"
 import { textElement, type Out } from "../markup"
 import { chartRelationship } from "../parts/charts"
 import { diagramRelationships } from "../parts/diagrams"
@@ -56,6 +62,8 @@ const A_URI = "http://schemas.openxmlformats.org/drawingml/2006/main"
 const PIC_URI = "http://schemas.openxmlformats.org/drawingml/2006/picture"
 const R_URI = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 const W10_URI = "urn:schemas-microsoft-com:office:word"
+const V_URI = "urn:schemas-microsoft-com:vml"
+const O_URI = "urn:schemas-microsoft-com:office:office"
 const SVG_URI = "http://schemas.microsoft.com/office/drawing/2016/SVG/main"
 const WPS_URI = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
 const C_URI = "http://schemas.openxmlformats.org/drawingml/2006/chart"
@@ -1010,8 +1018,8 @@ function lineMarkup(color: DocxShapeColor | undefined, width: number | undefined
 	return `<a:ln${width === undefined ? "" : ` w="${int(width)}"`}>${fill}${ends}</a:ln>`
 }
 
-// A new drawing's w:drawing: its inline or anchor frame (wp:docPr `id`, `name`; `locks` in its
-// wp:cNvGraphicFramePr) around a:graphic `graphic`, `declare` on the w:drawing.
+// A new drawing's w:drawing: its inline or anchor frame (wp:docPr `id`, `name`, `docPr`'s further attributes and
+// children; `locks` in its wp:cNvGraphicFramePr) around a:graphic `graphic`, `declare` on the w:drawing.
 function newFrame(
 	w: StoryWriting,
 	node: Node,
@@ -1020,7 +1028,8 @@ function newFrame(
 	name: string,
 	locks: string,
 	graphic: string,
-	declare: string
+	declare: string,
+	docPr: { readonly attributes: string; readonly children: string } = NO_DOC_PR
 ): string {
 	const context = w.env.context
 	const part = w.part
@@ -1031,7 +1040,9 @@ function newFrame(
 	const inner =
 		`<${q("extent")} cx="${int(state.cx)}" cy="${int(state.cy)}"/><${q("effectExtent")} l="${int(reachH)}" t="${int(reachV)}" r="${int(reachH)}" b="${int(reachV)}"/>` +
 		`${state.wrap === "inline" ? "" : wrapMarkup(part, wp.prefix, state.wrap, -1)}` +
-		`<${q("docPr")} id="${String(id)}" name="${escapeAttribute(name)}"${descr}/>` +
+		(docPr.children === ""
+			? `<${q("docPr")} id="${String(id)}" name="${escapeAttribute(name)}"${descr}${docPr.attributes}/>`
+			: `<${q("docPr")} id="${String(id)}" name="${escapeAttribute(name)}"${descr}${docPr.attributes}>${docPr.children}</${q("docPr")}>`) +
 		(locks === "" ? `<${q("cNvGraphicFramePr")}/>` : `<${q("cNvGraphicFramePr")}>${locks}</${q("cNvGraphicFramePr")}>`) +
 		graphic
 	const frame =
@@ -1045,6 +1056,8 @@ function newFrame(
 
 	return `<${w.names.el("drawing")}${declare}>${frame}</${w.names.el("drawing")}>`
 }
+
+const NO_DOC_PR = { attributes: "", children: "" }
 
 // ---- a new shape, text box or WordArt --------------------------------------------------------------------------
 
@@ -1061,6 +1074,12 @@ const TEXT_BOX_STYLE =
 	'<a:lnRef idx="0"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="0"><a:schemeClr val="accent1"/></a:fillRef>' +
 	'<a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="dk1"/></a:fontRef>'
 const ARROW_HEAD = 'type="triangle"'
+// The default Office theme's accent 1, its 50% shade (SHAPE_STYLE's outline), and its first two line widths (lnRef
+// idx 1 and 2).
+const OFFICE_ACCENT1 = OFFICE_THEME.schemeColor("accent1") ?? "4472C4"
+const OFFICE_ACCENT1_SHADE = applyColorTransforms(OFFICE_ACCENT1, [{ kind: "shade", value: 0.5 }])
+const THEME_LINE_THIN = 6350
+const THEME_LINE = 12700
 
 // A new text box's paragraphs (WordArt: centred, bold, large, in accent 1), as w:txbxContent holds them.
 function textBoxContent(w: StoryWriting, text: string, wordArt: boolean): string {
@@ -1105,6 +1124,10 @@ function newShapeElement(
 	const wordArt = text !== undefined && edit.wordArt === true
 	const ends =
 		(edit.arrows === "both" ? `<a:headEnd ${ARROW_HEAD}/>` : "") + (edit.arrows === undefined ? "" : `<a:tailEnd ${ARROW_HEAD}/>`)
+	// A document without a theme part resolves no style reference (and the theme colours in it): the shape states the
+	// colours and widths the default Office theme's references give.
+	const themeless = w.env.context.resolver.theme === undefined
+	const plain = themeless && text === undefined
 	// A fill and outline a command set, else Word's for a text box and WordArt (none from the style).
 	const fill =
 		state.fill !== undefined
@@ -1112,16 +1135,23 @@ function newShapeElement(
 			: wordArt
 				? "<a:noFill/>"
 				: text !== undefined
-					? '<a:solidFill><a:schemeClr val="lt1"/></a:solidFill>'
-					: ""
+					? themeless
+						? colorFill(local => `a:${local}`, "FFFFFF")
+						: '<a:solidFill><a:schemeClr val="lt1"/></a:solidFill>'
+					: plain && !line
+						? colorFill(local => `a:${local}`, OFFICE_ACCENT1)
+						: ""
 	// A text box's style draws no outline (lnRef idx="0"), so its a:ln always states the width.
-	const width = text !== undefined && !wordArt ? (state.lineWidth ?? TEXT_BOX_LINE) : state.lineWidth
+	const width =
+		text !== undefined && !wordArt
+			? (state.lineWidth ?? TEXT_BOX_LINE)
+			: (state.lineWidth ?? (plain ? (line ? THEME_LINE_THIN : THEME_LINE) : undefined))
 	const outline =
 		state.line === undefined && text !== undefined
 			? wordArt
 				? lineMarkup("none", width, "")
 				: `<a:ln w="${int(width ?? TEXT_BOX_LINE)}"><a:solidFill><a:prstClr val="black"/></a:solidFill></a:ln>`
-			: lineMarkup(state.line, width, ends)
+			: lineMarkup(state.line ?? (plain ? (line ? OFFICE_ACCENT1 : OFFICE_ACCENT1_SHADE) : undefined), width, ends)
 	const style = wordArt ? "" : `<wps:style>${line ? LINE_STYLE : text !== undefined ? TEXT_BOX_STYLE : SHAPE_STYLE}</wps:style>`
 	const insets = `lIns="${String(TEXT_BOX_INSET_X)}" tIns="${String(TEXT_BOX_INSET_Y)}" rIns="${String(TEXT_BOX_INSET_X)}" bIns="${String(TEXT_BOX_INSET_Y)}"`
 	const body = line
@@ -1274,53 +1304,68 @@ function inheritedDeclarations(document: XmlDocument, element: number): string {
 	return out
 }
 
-// A source drawing's own element (its wps:wsp, pic:pic or wpg:wgp, the last a wpg:grpSp in a group) as a member of
-// a group at `at` in its space: its transform anew (size and turn as commands set them, mirroring and a group's own
-// space kept), its fill, outline, crop and picture as commands set them; the rest, text box stories included, as
-// the source has it.
-function sourceMemberElement(w: StoryWriting, out: Out, member: Node, at: Offset): void {
+// A graphic element kept as markup (a source drawing's own wps:wsp, pic:pic or wpg:wgp, or a member taken out of its
+// group, `drawing`) written for `node`: at `at` in a group's space, or (`top`) as a drawing's own graphic. Its transform
+// anew (size, turn and mirroring as the node has them, a group's own space kept), its fill, outline, crop and picture as
+// commands set them; the rest, text box stories included, as the source has it. A group is a wpg:grpSp inside a group
+// and a wpg:wgp as a drawing's own.
+function markupElement(w: StoryWriting, out: Out, node: Node, drawing: DrawingInfo | undefined, at: Offset, top: boolean): void {
 	const context = w.env.context
 	const part = w.part
-	const drawing = sourceDrawing(context, member)
 
 	if (drawing === undefined || drawing.part !== part.index || drawing.graphicData < 0)
-		throw new DocxWriteError("missingSource", "A grouped drawing without its DrawingML")
+		throw new DocxWriteError("missingSource", "A drawing kept as markup without its DrawingML")
 
 	const document = part.document
 	const reader = part.reader
-	const element = document.firstChildElement(drawing.graphicData)
+	const element = graphicTop(part, drawing)
 	const xfrm = graphicTransform(part, drawing)
 
 	if (element < 0 || xfrm < 0) throw new DocxWriteError("unsupported", "A grouped drawing without a transform")
 
-	const base = drawingState(context, member.type.create({ ...member.attrs, overrides: null }))
-	const state = drawingState(context, member)
+	const base = sourceFactsOf(context, drawing)
+	const state = drawingState(context, node)
 	const edits: Edit[] = []
 	const a = document.prefix(xfrm)
 	const q = (local: string): string => (a === "" ? local : `${a}:${local}`)
-	const space = children(document, xfrm)
+	const local = document.localName(element)
+	const group = local === "wgp" || local === "grpSp"
+	let space = children(document, xfrm)
 		.filter(child => reader.group(child) === Ns.A && (document.localName(child) === "chOff" || document.localName(child) === "chExt"))
 		.map(child => decodeUtf8(document.bytes, document.start(child), document.end(child)))
 		.join("")
-	const kept = keptAttributes(document, xfrm, new Set(["rot"]))
+
+	// A group without a child space placed its members in its own box, which it no longer is.
+	if (group && space === "") {
+		const off = reader.child(xfrm, Ns.A, "off")
+		const ext = reader.child(xfrm, Ns.A, "ext")
+
+		space =
+			`<${q("chOff")} x="${int(reader.int(off, Ns.None, "x", 0))}" y="${int(reader.int(off, Ns.None, "y", 0))}"/>` +
+			`<${q("chExt")} cx="${int(reader.int(ext, Ns.None, "cx", 0))}" cy="${int(reader.int(ext, Ns.None, "cy", 0))}"/>`
+	}
+
+	const kept = keptAttributes(document, xfrm, new Set(["rot", "flipH", "flipV"]))
+	const turn = state.rot === 0 ? "" : ` rot="${int(state.rot * 60000)}"`
+	const mirror = `${state.flipH ? ' flipH="1"' : ""}${state.flipV ? ' flipV="1"' : ""}`
 
 	edits.push({
 		from: document.start(xfrm),
 		to: document.end(xfrm),
-		text: `<${q("xfrm")}${state.rot === 0 ? "" : ` rot="${int(state.rot * 60000)}"`}${kept}><${q("off")} x="${int(at.x)}" y="${int(at.y)}"/><${q("ext")} cx="${int(state.cx)}" cy="${int(state.cy)}"/>${space}</${q("xfrm")}>`
+		text: `<${q("xfrm")}${turn}${mirror}${kept}><${q("off")} x="${int(at.x)}" y="${int(at.y)}"/><${q("ext")} cx="${int(state.cx)}" cy="${int(state.cy)}"/>${space}</${q("xfrm")}>`
 	})
 
-	// The element's start tag takes the declarations its ancestors made; a top-level group becomes a nested one.
+	// The element's start tag takes the declarations its ancestors made; a group is named for where it goes.
 	const qname = document.name(element)
 	const nameEnd = document.start(element) + 1 + qname.length
 	const declarations = inheritedDeclarations(document, element)
-	const nested = document.localName(element) === "wgp"
 	const prefix = document.prefix(element)
-	const renamed = prefix === "" ? "grpSp" : `${prefix}:grpSp`
+	const wanted = top ? "wgp" : "grpSp"
+	const renamed = group && local !== wanted ? (prefix === "" ? wanted : `${prefix}:${wanted}`) : qname
 
-	edits.push({ from: document.start(element) + 1, to: nameEnd, text: `${nested ? renamed : qname}${declarations}` })
+	edits.push({ from: document.start(element) + 1, to: nameEnd, text: `${renamed}${declarations}` })
 
-	if (nested && !document.isSelfClosing(element)) {
+	if (renamed !== qname && !document.isSelfClosing(element)) {
 		const close = `</${qname}>`
 		const end = document.end(element)
 
@@ -1330,7 +1375,7 @@ function sourceMemberElement(w: StoryWriting, out: Out, member: Node, at: Offset
 		edits.push({ from: end - close.length, to: end, text: `</${renamed}>` })
 	}
 
-	if (!sameCrop(state.crop, base.crop) && typeof drawingEdit(member)?.media !== "number") {
+	if (!sameCrop(state.crop, base.crop) && typeof drawingEdit(node)?.media !== "number") {
 		const fill = pictureFill(part, drawing)
 		const blip = fill < 0 ? -1 : reader.child(fill, Ns.A, "blip")
 
@@ -1343,7 +1388,7 @@ function sourceMemberElement(w: StoryWriting, out: Out, member: Node, at: Offset
 		else edits.push({ from: document.end(blip), to: document.end(blip), text: markup })
 	}
 
-	pictureEdits(w, part, member, drawing, edits)
+	pictureEdits(w, part, node, drawing, edits)
 	shapePropertyEdits(part, drawing, base, state, edits)
 	writeEdited(w, out, document.start(element), document.end(element), edits)
 }
@@ -1357,7 +1402,8 @@ function groupMembers(w: StoryWriting, out: Out, node: Node, r: string): void {
 		const at = { x: state.posX ?? 0, y: state.posY ?? 0 }
 		const docPr = drawingEdit(member)?.docPr
 
-		if (member.attrs["src"] !== NO_SOURCE) sourceMemberElement(w, out, member, at)
+		if (member.attrs["src"] !== NO_SOURCE) markupElement(w, out, member, sourceDrawing(context, member), at, false)
+		else if (isNewMember(member)) markupElement(w, out, member, memberSource(context, member), at, false)
 		else if (typeof docPr !== "number") throw new DocxWriteError("missingSource", "A grouped drawing")
 		else if (isNewPicture(member)) out.text(newPictureElement(w, member, state, `Picture ${String(uniqueDocPr(w, docPr))}`, r, at))
 		else if (isNewShape(member)) {
@@ -1409,16 +1455,209 @@ function writeNewGroup(w: StoryWriting, out: Out, node: Node): void {
 	out.text(`</wpg:wgp></a:graphicData></a:graphic>${tail}`)
 }
 
+// A member of a source group taken out of it: a wp:anchor around its own markup (markupElement), named as its group
+// named it.
+function writeNewMember(w: StoryWriting, out: Out, node: Node): void {
+	const docPr = drawingEdit(node)?.docPr
+	const context = w.env.context
+	const drawing = memberSource(context, node)
+
+	if (typeof docPr !== "number" || drawing === undefined) throw new DocxWriteError("missingSource", "A drawing taken out of its group")
+
+	const state = drawingState(context, node)
+	const id = uniqueDocPr(w, docPr)
+	const own = drawing.docPr < 0 ? undefined : w.part.document.attribute(drawing.docPr, "name")
+	const name =
+		own === undefined || own === ""
+			? `${drawing.graphic === "group" ? "Group" : drawing.graphic === "picture" ? "Picture" : "Shape"} ${String(id)}`
+			: own
+	const uri = drawing.graphic === "group" ? WPG_URI : drawing.graphic === "picture" ? PIC_URI : WPS_URI
+	const locks = state.lockAspect ? `<a:graphicFrameLocks xmlns:a="${A_URI}" noChangeAspect="1"/>` : ""
+	// Its markup is written as it goes (its text box stories with it), into the frame's graphic.
+	const frame = newFrame(w, node, state, id, name, locks, GRAPHIC_SLOT, "", memberDocPr(w.part, drawing, state.descr))
+	const slot = frame.indexOf(GRAPHIC_SLOT)
+
+	out.text(`${frame.slice(0, slot)}<a:graphic xmlns:a="${A_URI}"><a:graphicData uri="${uri}">`)
+	markupElement(w, out, node, drawing, { x: 0, y: 0 }, true)
+	out.text(`</a:graphicData></a:graphic>${frame.slice(slot + GRAPHIC_SLOT.length)}`)
+}
+
+// What a member's cNvPr says that a drawing's own wp:docPr says for it (ECMA-376 Part 1 §20.4.2.5): its title, its
+// hidden flag, its hyperlinks and its extensions (the decorative flag among them) but its a16:creationId, which stays
+// with the member's own cNvPr; its descr (`descr`) is the drawing's.
+function memberDocPr(part: StoryPart, drawing: DrawingInfo, descr: string): { readonly attributes: string; readonly children: string } {
+	const own = drawing.docPr
+
+	if (own < 0) return NO_DOC_PR
+
+	const document = part.document
+	const reader = part.reader
+	const bytes = document.bytes
+	const spans = document.attributeSpans(own)
+	let attributes = drawing.hidden ? ' hidden="1"' : ""
+	let children = ""
+	const redescribed = descr !== "" && descr !== (reader.attr(own, Ns.None, "descr") ?? "")
+
+	for (let k = 0; k < spans.length; k += 4) {
+		if (decodeUtf8(bytes, spans[k] ?? 0, spans[k + 1] ?? 0) === "title")
+			attributes += ` ${decodeUtf8(bytes, spans[k] ?? 0, (spans[k + 3] ?? 0) + 1)}`
+	}
+
+	for (let child = document.firstChildElement(own); child >= 0; child = document.nextSiblingElement(child)) {
+		const local = document.localName(child)
+
+		if (reader.group(child) !== Ns.A || (local !== "hlinkClick" && local !== "hlinkHover" && local !== "extLst")) continue
+
+		// Its start tag takes the declarations its ancestors made (its a: prefix is declared on the source's a:graphic).
+		const nameEnd = document.start(child) + 1 + document.name(child).length
+		const head = decodeUtf8(bytes, document.start(child), nameEnd) + inheritedDeclarations(document, child)
+
+		if (local !== "extLst") {
+			children += head + decodeUtf8(bytes, nameEnd, document.end(child))
+			continue
+		}
+
+		let extensions = ""
+
+		for (let ext = document.firstChildElement(child); ext >= 0; ext = document.nextSiblingElement(ext)) {
+			const content = document.firstChildElement(ext)
+			const kind = content < 0 ? "" : document.localName(content)
+
+			// A picture marked decorative has no alt text: described anew, it is not.
+			if (kind === "creationId" || (kind === "decorative" && redescribed)) continue
+
+			extensions += decodeUtf8(bytes, document.start(ext), document.end(ext))
+		}
+
+		if (extensions !== "")
+			children +=
+				head +
+				decodeUtf8(bytes, nameEnd, document.openEnd(child)) +
+				extensions +
+				decodeUtf8(bytes, document.contentEnd(child), document.end(child))
+	}
+
+	return { attributes, children }
+}
+
+// ---- a new watermark ----------------------------------------------------------------------------------------------
+
+// The shapetypes Word's watermarks refer to: WordArt along a straight path, its text fitted to the shape (o:spt 136),
+// and a picture frame (o:spt 75), as Word writes them.
+function wordArtShapetype(v: string, o: string): string {
+	const formulas = [
+		"sum #0 0 10800",
+		"prod #0 2 1",
+		"sum 21600 0 @1",
+		"sum 0 0 @2",
+		"sum 21600 0 @3",
+		"if @0 @3 0",
+		"if @0 21600 @1",
+		"if @0 0 @2",
+		"if @0 @4 21600",
+		"mid @5 @6",
+		"mid @8 @5",
+		"mid @7 @8",
+		"mid @6 @7",
+		"sum @6 0 @5"
+	]
+
+	return (
+		`<${v}:shapetype id="_x0000_t136" coordsize="21600,21600" ${o}:spt="136" adj="10800" path="m@7,l@8,m@5,21600l@6,21600e">` +
+		`<${v}:formulas>${formulas.map(eqn => `<${v}:f eqn="${eqn}"/>`).join("")}</${v}:formulas>` +
+		`<${v}:path textpathok="t" ${o}:connecttype="custom" ${o}:connectlocs="@9,0;@10,10800;@11,21600;@12,10800" ${o}:connectangles="270,180,90,0"/>` +
+		`<${v}:textpath on="t" fitshape="t"/><${v}:handles><${v}:h position="#0,bottomRight" xrange="6629,14971"/></${v}:handles>` +
+		`<${o}:lock ${v}:ext="edit" text="t" shapetype="t"/></${v}:shapetype>`
+	)
+}
+
+function pictureFrameShapetype(v: string, o: string): string {
+	const formulas = [
+		"if lineDrawn pixelLineWidth 0",
+		"sum @0 1 0",
+		"sum 0 0 @1",
+		"prod @2 1 2",
+		"prod @3 21600 pixelWidth",
+		"prod @3 21600 pixelHeight",
+		"sum @0 0 1",
+		"prod @6 1 2",
+		"prod @7 21600 pixelWidth",
+		"sum @8 21600 0",
+		"prod @7 21600 pixelHeight",
+		"sum @10 21600 0"
+	]
+
+	return (
+		`<${v}:shapetype id="_x0000_t75" coordsize="21600,21600" ${o}:spt="75" ${o}:preferrelative="t" path="m@4@5l@4@11@9@11@9@5xe" filled="f" stroked="f">` +
+		`<${v}:stroke joinstyle="miter"/><${v}:formulas>${formulas.map(eqn => `<${v}:f eqn="${eqn}"/>`).join("")}</${v}:formulas>` +
+		`<${v}:path ${o}:extrusionok="f" gradientshapeok="t" ${o}:connecttype="rect"/><${o}:lock ${v}:ext="edit" aspectratio="t"/></${v}:shapetype>`
+	)
+}
+
+// Word's washout: contrast and brightness of v:imagedata in 1/65536ths.
+const WASHOUT = ' gain="19661f" blacklevel="22938f"'
+
+// A watermark as Word writes one: a w:pict of a VML shape behind the text (a negative z-index), centred on the
+// margins, without wrapping.
+function writeNewWatermark(w: StoryWriting, out: Out, node: Node): void {
+	const edit = drawingEdit(node)
+	const watermark = edit?.watermark
+	const docPr = edit?.docPr
+	const cx = edit?.cx
+	const cy = edit?.cy
+
+	if (watermark === undefined || typeof docPr !== "number" || typeof cx !== "number" || typeof cy !== "number")
+		throw new DocxWriteError("missingSource", "A new watermark")
+
+	const part = w.part
+	const v = prefixOf(part, V_URI, "v")
+	const o = prefixOf(part, O_URI, "o")
+	const w10 = prefixOf(part, W10_URI, "w10")
+	const position =
+		`position:absolute;margin-left:0;margin-top:0;width:${points(cx)};height:${points(cy)}` +
+		`${watermark.kind === "text" && watermark.diagonal ? ";rotation:315" : ""};z-index:-251654144;` +
+		"mso-position-horizontal:center;mso-position-horizontal-relative:margin;mso-position-vertical:center;mso-position-vertical-relative:margin"
+	const wrap = `<${w10.prefix}:wrap anchorx="margin" anchory="margin"/>`
+	let declare = v.declare + o.declare + w10.declare
+	let shape: string
+
+	if (watermark.kind === "text") {
+		const font = escapeAttribute(`font-family:"${watermark.font}";font-size:1pt`)
+
+		shape =
+			wordArtShapetype(v.prefix, o.prefix) +
+			`<${v.prefix}:shape id="${TEXT_WATERMARK_ID}${String(docPr)}" type="#_x0000_t136" style="${position}" ${o.prefix}:allowincell="f" fillcolor="#${watermark.color}" stroked="f">` +
+			(watermark.semitransparent ? `<${v.prefix}:fill opacity=".5"/>` : "") +
+			`<${v.prefix}:textpath on="t" fitshape="t" style="${font}" string="${escapeAttribute(watermark.text)}"/>${wrap}</${v.prefix}:shape>`
+	} else {
+		const media = edit?.media
+
+		if (typeof media !== "number") throw new DocxWriteError("missingSource", "A new watermark's picture")
+
+		const r = prefixOf(part, R_URI, "r")
+
+		declare += r.declare
+		shape =
+			pictureFrameShapetype(v.prefix, o.prefix) +
+			`<${v.prefix}:shape id="${PICTURE_WATERMARK_ID}${String(docPr)}" type="#_x0000_t75" style="${position}" ${o.prefix}:allowincell="f">` +
+			`<${v.prefix}:imagedata ${r.prefix}:id="${pictureRelationship(w, media)}" ${o.prefix}:title=""${watermark.washout ? WASHOUT : ""}/>${wrap}</${v.prefix}:shape>`
+	}
+
+	out.text(`<${w.names.el("pict")}${declare}>${shape}</${w.names.el("pict")}>`)
+}
+
 export const drawingAtoms: readonly AtomWriter[] = [
 	{
 		type: nodes.drawing,
 		edited: (node: Node) => (node.attrs["overrides"] ?? null) !== null,
 		write(w, out, node) {
 			if (src(node) === NO_SOURCE) {
-				if (isNewShape(node)) writeNewShape(w, out, node)
+				if (isNewWatermark(node)) writeNewWatermark(w, out, node)
+				else if (isNewShape(node)) writeNewShape(w, out, node)
 				else if (isNewChart(node)) writeNewChart(w, out, node)
 				else if (isNewDiagram(node)) writeNewDiagram(w, out, node)
 				else if (isNewGroup(node)) writeNewGroup(w, out, node)
+				else if (isNewMember(node)) writeNewMember(w, out, node)
 				else writeNewPicture(w, out, node)
 			} else writeChangedDrawing(w, out, node)
 		}

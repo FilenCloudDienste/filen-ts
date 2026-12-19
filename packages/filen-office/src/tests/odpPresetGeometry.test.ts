@@ -7,7 +7,7 @@ import { slideRef, type Geometry, type ShapeNode, type SlideRef, type Xfrm } fro
 import { odpParts } from "../dom/presentation/engine/open/odp"
 import { FIXTURE_FIRST_SLIDE, fixtureDeck } from "./fixtures/presentation/deck"
 import { presetProgram } from "../core/drawingml/geometry/evaluate"
-import { PRESET_ANGLE_ADJUSTS, PRESET_GEOMETRY } from "../core/drawingml/geometry/presets.generated"
+import { PRESET_GEOMETRY } from "../core/drawingml/geometry/presets.generated"
 import { odpBytes } from "./odpFixtures"
 import { driveSession } from "./odpWriteDrive"
 import { freshFromPptx } from "./odpWriteFreshFixtures"
@@ -228,7 +228,7 @@ describe("every preset converted from pptx to ODP", () => {
 
 			if (program === undefined) return
 
-			const angles = PRESET_ANGLE_ADJUSTS[name] ?? []
+			const angles = program.handles.flatMap(handle => (handle.polar && handle.refs[1] !== "" ? [handle.refs[1]] : []))
 			const guides = program.adjustNames.map((adjust, i): [string, number] => {
 				const value = program.adjustDefaults[i] ?? 0
 

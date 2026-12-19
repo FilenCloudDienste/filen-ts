@@ -1,12 +1,19 @@
-import { useEffect, useRef, useSyncExternalStore } from "react"
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react"
 import { Selection, type EditorState } from "prosemirror-state"
 import { useTranslation } from "react-i18next"
 import {
+	AlignVerticalJustifyCenterIcon,
+	AlignVerticalJustifyEndIcon,
+	AlignVerticalJustifyStartIcon,
 	BetweenHorizontalEndIcon,
 	BetweenHorizontalStartIcon,
 	BetweenVerticalEndIcon,
 	BetweenVerticalStartIcon,
+	Grid2x2Icon,
 	PaintBucketIcon,
+	PenLineIcon,
+	RotateCwSquareIcon,
+	SquareDashedIcon,
 	TableCellsMergeIcon,
 	TableCellsSplitIcon,
 	TableIcon,
@@ -17,11 +24,14 @@ import {
 	type LucideIcon
 } from "lucide-react"
 import {
+	CELL_MARGIN_PRESETS,
 	TABLE_STYLE_GALLERY,
 	canMerge,
 	canSplit,
 	cellAt,
+	cellBordersOps,
 	cellPropsOp,
+	cellTextOf,
 	columnsBox,
 	oneStep,
 	selectionRange,
@@ -29,29 +39,48 @@ import {
 	tableShapeOfLayer,
 	tableStyleOp,
 	wholeTable,
+	type CellBorderPreset,
 	type CellRange,
 	type DesignThemeInfo,
 	type ShapeRef,
 	type TableCommand,
+	type TableCellProps,
 	type TableShape
 } from "@filen/office/core/presentation"
+import type { SheetBorderEdges } from "@filen/office/core/sheet"
 import type { SlideLayer, SlideRender } from "@filen/office/dom/presentation"
 import { createTextEditing, selectedShapes, useShapeSelection, useTextEditing, type ShapeSelection } from "@filen/office/react/presentation"
-import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem } from "@/components/ui/dropdown-menu"
+import { FormDialog } from "@/components/dialogs/formDialog"
+import {
+	DropdownMenu,
+	DropdownMenuCheckboxItem,
+	DropdownMenuContent,
+	DropdownMenuItem,
+	DropdownMenuRadioGroup,
+	DropdownMenuRadioItem,
+	DropdownMenuSeparator
+} from "@/components/ui/dropdown-menu"
+import { Field, FieldError, FieldLabel } from "@/components/ui/field"
+import { Input } from "@/components/ui/input"
 import { DocxColorGrid } from "@/features/office/components/officeColorGrid"
 import { RibbonButton, RibbonMenuTrigger } from "@/features/office/components/ribbon/ribbonControls"
-import { STANDARD_SWATCHES } from "@/features/office/lib/officeControls"
+import { OUTLINE_WEIGHTS, STANDARD_SWATCHES } from "@/features/office/lib/officeControls"
 import { DocxColorButton } from "@/features/preview/components/docxFormatControls"
+import { fromTwips, lengthUnit, toTwips, type DocxLengthUnit } from "@/features/preview/components/docxEditor.logic"
 import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
 import { designState } from "@/features/presentation/components/design/designState"
+import { useRibbonDialog } from "@/features/presentation/components/ribbon/ribbonDialogs"
+import { BorderIcon } from "@/features/spreadsheet/toolbar/bordersMenu"
 import type { PresentationGroups, PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
 import { usePresentationEditor } from "@/features/presentation/hooks/usePresentationSession"
 import type { PreviewKey } from "@/lib/i18n"
 
 // The Table tab (PowerPoint's Table Layout and Table Design in one): rows and columns beside the selected cells (a
 // range Shift+pressed, Shift+dragged or Shift+arrowed over the table, else the cell the caret is in, else the whole table), delete,
-// merge and split, distribute, the style gallery, the style options and the cells' shading. The table's structure comes from its render layer (SlideLayer.table); every
-// command is one op through the editor's session, several ops as one batch.
+// merge and split, distribute, the style gallery, the style options, the cells' shading, their borders (drawn with
+// the pen's weight and colour), and their text's vertical alignment, direction and margins. The table's structure
+// comes from its render layer (SlideLayer.table); every command is one op through the editor's session, several ops
+// as one batch.
 
 const BUTTON = 30
 const MENU = 44
@@ -773,6 +802,485 @@ function ShadingControl({ editor }: { editor: PresentationRibbonEditor }) {
 	)
 }
 
+// ---- borders ------------------------------------------------------------------------------------------------------
+
+const EMU_PER_PT = 12_700
+const EMU_PER_PX = 9525
+// The pen's Automatic colour.
+const AUTOMATIC_PEN = "000000"
+
+// The line the Borders menu draws: its weight (pt) and colour (RRGGBB).
+interface Pen {
+	readonly points: number
+	readonly rgb: string
+}
+
+interface PenStore {
+	readonly get: () => Pen
+	readonly set: (next: Pen) => void
+	readonly subscribe: (listener: () => void) => () => void
+}
+
+// One pen per editor, kept while the ribbon refits (a control in an overflow popup remounts).
+const penStores = new WeakMap<ShapeSelection, PenStore>()
+
+function penStoreOf(selection: ShapeSelection): PenStore {
+	let store = penStores.get(selection)
+
+	if (store === undefined) {
+		let current: Pen = { points: 1, rgb: AUTOMATIC_PEN }
+		const listeners = new Set<() => void>()
+
+		store = {
+			get: () => current,
+			set: next => {
+				current = next
+
+				for (const listener of listeners) listener()
+			},
+			subscribe: listener => {
+				listeners.add(listener)
+
+				return () => {
+					listeners.delete(listener)
+				}
+			}
+		}
+		penStores.set(selection, store)
+	}
+
+	return store
+}
+
+const THIN = { style: "thin" } as const
+
+const BORDER_PRESETS: readonly { readonly preset: CellBorderPreset; readonly label: PreviewKey; readonly edges: SheetBorderEdges }[] = [
+	{ preset: "bottom", label: "previewPptxTableBordersBottom", edges: { bottom: THIN } },
+	{ preset: "top", label: "previewPptxTableBordersTop", edges: { top: THIN } },
+	{ preset: "left", label: "previewPptxTableBordersLeft", edges: { left: THIN } },
+	{ preset: "right", label: "previewPptxTableBordersRight", edges: { right: THIN } },
+	{ preset: "none", label: "previewPptxTableBordersNone", edges: {} },
+	{
+		preset: "all",
+		label: "previewPptxTableBordersAll",
+		edges: { top: THIN, bottom: THIN, left: THIN, right: THIN, insideHorizontal: THIN, insideVertical: THIN }
+	},
+	{ preset: "outside", label: "previewPptxTableBordersOutside", edges: { top: THIN, bottom: THIN, left: THIN, right: THIN } },
+	{ preset: "inside", label: "previewPptxTableBordersInside", edges: { insideHorizontal: THIN, insideVertical: THIN } },
+	{ preset: "insideH", label: "previewPptxTableBordersInsideH", edges: { insideHorizontal: THIN } },
+	{ preset: "insideV", label: "previewPptxTableBordersInsideV", edges: { insideVertical: THIN } },
+	{ preset: "tl2br", label: "previewPptxTableBordersDiagonalDown", edges: { diagonalDown: THIN } },
+	{ preset: "bl2tr", label: "previewPptxTableBordersDiagonalUp", edges: { diagonalUp: THIN } }
+]
+
+function BordersControls({ editor }: { editor: PresentationRibbonEditor }) {
+	const { t } = useTranslation("preview")
+	const table = useSelectedTable(editor)
+	const cells = useCells(editor, table)
+	const store = penStoreOf(editor.selection)
+	const pen = useSyncExternalStore(store.subscribe, store.get)
+	const borders = useCommandMenuFocus()
+	const weights = useCommandMenuFocus()
+	const disabled = table === undefined || cells === undefined
+
+	return (
+		<>
+			<DropdownMenu onOpenChange={borders.opened}>
+				<RibbonMenuTrigger
+					label={t("previewPptxTableBorders")}
+					icon={<Grid2x2Icon />}
+					disabled={disabled}
+				/>
+				<DropdownMenuContent
+					finalFocus={borders.finalFocus}
+					data-preview-surface
+				>
+					{BORDER_PRESETS.map(({ preset, label, edges }, index) => (
+						<div key={preset}>
+							{index === 4 || index === 10 ? <DropdownMenuSeparator /> : null}
+							<DropdownMenuItem
+								onClick={() => {
+									borders.ran()
+
+									if (table === undefined || cells === undefined) return
+
+									run(
+										editor,
+										cellBordersOps(
+											table.target,
+											table.shape,
+											cells,
+											preset,
+											{
+												w: Math.round(pen.points * EMU_PER_PT),
+												fill: { kind: "solid", color: { kind: "srgb", rgb: pen.rgb } }
+											},
+											table.layer.table.flags.rtl === true
+										)
+									)
+								}}
+							>
+								<BorderIcon edges={edges} />
+								{t(label)}
+							</DropdownMenuItem>
+						</div>
+					))}
+				</DropdownMenuContent>
+			</DropdownMenu>
+			<DropdownMenu onOpenChange={weights.opened}>
+				<RibbonMenuTrigger
+					label={t("previewPptxTablePenWeight")}
+					icon={<PenLineIcon />}
+					disabled={disabled}
+				/>
+				<DropdownMenuContent
+					finalFocus={weights.finalFocus}
+					data-preview-surface
+				>
+					<DropdownMenuRadioGroup
+						value={String(pen.points)}
+						onValueChange={(value: string) => {
+							weights.ran()
+							store.set({ ...pen, points: Number(value) })
+						}}
+					>
+						{OUTLINE_WEIGHTS.map(points => (
+							<DropdownMenuRadioItem
+								key={points}
+								value={String(points)}
+							>
+								{t("previewPptxShapeOutlinePoints", { points })}
+							</DropdownMenuRadioItem>
+						))}
+					</DropdownMenuRadioGroup>
+				</DropdownMenuContent>
+			</DropdownMenu>
+			<DocxColorButton
+				label={t("previewPptxTablePenColor")}
+				icon={<PenLineIcon />}
+				rgb={pen.rgb}
+				disabled={disabled}
+			>
+				{close => (
+					<DocxColorGrid
+						theme={[]}
+						standard={STANDARD_SWATCHES}
+						chosen={pen.rgb}
+						none={{ label: t("previewOfficeColorAutomatic"), key: AUTOMATIC_PEN }}
+						onPick={swatch => {
+							close()
+							store.set({ ...pen, rgb: swatch === null ? AUTOMATIC_PEN : swatch.rgb.toUpperCase() })
+						}}
+					/>
+				)}
+			</DocxColorButton>
+		</>
+	)
+}
+
+// ---- alignment, direction and margins ------------------------------------------------------------------------------
+
+// What every selected area shares of its text layout (SlideLayer.table.cellText) and margins (px): a value when all
+// agree, else undefined.
+function sharedCellFormat(table: SelectedTable, cells: CellRange) {
+	const layer = table.layer.table
+	const areas = layer.areas
+	let anchor: string | undefined
+	let direction: string | undefined
+	const margins: (number | undefined)[] = []
+	let first = true
+
+	for (let k = 0; k + 3 < areas.length; k += 4) {
+		const row = areas[k] ?? 0
+		const col = areas[k + 1] ?? 0
+
+		if (row < cells.row || row >= cells.row + cells.rows || col < cells.col || col >= cells.col + cells.cols) continue
+
+		const text = cellTextOf(layer.cellText[k / 4] ?? 0)
+
+		for (let side = 0; side < 4; side++) {
+			const value = Math.round((layer.margins[k + side] ?? 0) * EMU_PER_PX)
+
+			margins[side] = first || margins[side] === value ? value : undefined
+		}
+
+		anchor = first || anchor === text.anchor ? text.anchor : undefined
+		direction = first || direction === text.direction ? text.direction : undefined
+		first = false
+	}
+
+	return { anchor, direction, marL: margins[0], marT: margins[1], marR: margins[2], marB: margins[3] }
+}
+
+const ANCHOR_BUTTONS: readonly { readonly anchor: "t" | "ctr" | "b"; readonly label: PreviewKey; readonly icon: LucideIcon }[] = [
+	{ anchor: "t", label: "previewPptxTableAlignTop", icon: AlignVerticalJustifyStartIcon },
+	{ anchor: "ctr", label: "previewPptxTableAlignMiddle", icon: AlignVerticalJustifyCenterIcon },
+	{ anchor: "b", label: "previewPptxTableAlignBottom", icon: AlignVerticalJustifyEndIcon }
+]
+
+const DIRECTIONS: readonly { readonly vert: "horz" | "vert" | "vert270"; readonly label: PreviewKey }[] = [
+	{ vert: "horz", label: "previewPptxTableTextHorizontal" },
+	{ vert: "vert", label: "previewPptxTableTextRotate90" },
+	{ vert: "vert270", label: "previewPptxTableTextRotate270" }
+]
+
+const MARGIN_LABELS: Readonly<Record<(typeof CELL_MARGIN_PRESETS)[number]["id"], PreviewKey>> = {
+	normal: "previewPptxTableMarginsNormal",
+	none: "previewPptxTableMarginsNone",
+	narrow: "previewPptxTableMarginsNarrow",
+	wide: "previewPptxTableMarginsWide"
+}
+
+type MarginSide = "marL" | "marR" | "marT" | "marB"
+
+// The largest margin the dialog takes (EMU, 10 cm).
+const MAX_MARGIN = 3_600_000
+
+// A typed margin as EMU; undefined when it is no length within [0, MAX_MARGIN], null when left empty (the side
+// kept as it is).
+function typedMargin(text: string, unit: DocxLengthUnit): number | null | undefined {
+	if (text.trim() === "") return null
+
+	const twips = toTwips(text, unit)
+
+	if (!Number.isFinite(twips)) return undefined
+
+	const emu = Math.round(twips * 635)
+
+	return emu < 0 || emu > MAX_MARGIN ? undefined : emu
+}
+
+function shownMargin(emu: number | undefined, unit: DocxLengthUnit): string {
+	return emu === undefined ? "" : String(fromTwips(emu / 635, unit))
+}
+
+function MarginField({
+	label,
+	unit,
+	value,
+	onChange
+}: {
+	label: string
+	unit: DocxLengthUnit
+	value: string
+	onChange: (value: string) => void
+}) {
+	const { t } = useTranslation("preview")
+	const id = useId()
+	const invalid = typedMargin(value, unit) === undefined
+
+	return (
+		<Field data-invalid={invalid}>
+			<FieldLabel htmlFor={id}>{label}</FieldLabel>
+			<Input
+				id={id}
+				inputMode="decimal"
+				value={value}
+				aria-invalid={invalid}
+				onChange={event => {
+					onChange(event.target.value)
+				}}
+			/>
+			{invalid ? <FieldError>{t("previewPptxValueRange", { min: 0, max: fromTwips(MAX_MARGIN / 635, unit) })}</FieldError> : null}
+		</Field>
+	)
+}
+
+// Custom margins: the selected cells' four margins, a side left empty (cells that differ) kept as each has it.
+function CellMarginsDialog({
+	current,
+	unit,
+	apply,
+	onClose
+}: {
+	current: Readonly<Record<MarginSide, number | undefined>>
+	unit: DocxLengthUnit
+	apply: (props: TableCellProps) => void
+	onClose: () => void
+}) {
+	const { t } = useTranslation("preview")
+	const [texts, setTexts] = useState({
+		marL: shownMargin(current.marL, unit),
+		marR: shownMargin(current.marR, unit),
+		marT: shownMargin(current.marT, unit),
+		marB: shownMargin(current.marB, unit)
+	})
+	const values = {
+		marL: typedMargin(texts.marL, unit),
+		marR: typedMargin(texts.marR, unit),
+		marT: typedMargin(texts.marT, unit),
+		marB: typedMargin(texts.marB, unit)
+	}
+	const valid = Object.values(values).every(value => value !== undefined)
+	const field = (side: MarginSide, label: string) => (
+		<MarginField
+			label={label}
+			unit={unit}
+			value={texts[side]}
+			onChange={value => {
+				setTexts(previous => ({ ...previous, [side]: value }))
+			}}
+		/>
+	)
+
+	return (
+		<FormDialog
+			open
+			pending={false}
+			title={t("previewPptxTableCellMargins")}
+			description={t("previewPptxTableMarginsDescription")}
+			submitLabel={t("previewPptxObjectsApply")}
+			cancelLabel={t("previewPptxInsertCancel")}
+			canSubmit={valid}
+			onOpenChange={open => {
+				if (!open) onClose()
+			}}
+			onSubmit={event => {
+				event.preventDefault()
+
+				const props: Partial<Record<MarginSide, number>> = {}
+
+				for (const side of ["marL", "marR", "marT", "marB"] as const) {
+					const value = values[side]
+
+					// A side typed as it was (shown rounded) keeps its exact value.
+					if (typeof value === "number" && texts[side] !== shownMargin(current[side], unit)) props[side] = value
+				}
+
+				if (Object.keys(props).length > 0) apply(props)
+
+				onClose()
+			}}
+		>
+			<div className="grid grid-cols-2 gap-3">
+				{field("marL", t("previewPptxTableMarginLeft", { unit }))}
+				{field("marR", t("previewPptxTableMarginRight", { unit }))}
+				{field("marT", t("previewPptxTableMarginTop", { unit }))}
+				{field("marB", t("previewPptxTableMarginBottom", { unit }))}
+			</div>
+		</FormDialog>
+	)
+}
+
+function AlignmentControls({ editor }: { editor: PresentationRibbonEditor }) {
+	const { t } = useTranslation("preview")
+	const table = useSelectedTable(editor)
+	const cells = useCells(editor, table)
+	const direction = useCommandMenuFocus()
+	const margins = useCommandMenuFocus()
+	const dialog = useRibbonDialog(editor)
+	const shared = table === undefined || cells === undefined ? undefined : sharedCellFormat(table, cells)
+	const disabled = table === undefined || cells === undefined
+	const set = (props: TableCellProps): void => {
+		if (table !== undefined && cells !== undefined) void editor.command(cellPropsOp(table.target, table.shape, cells, props))
+	}
+	const custom = (): void => {
+		if (table === undefined || cells === undefined || shared === undefined) return
+
+		const { target, shape } = table
+		const unit = lengthUnit(navigator.language)
+
+		dialog.open((live, close) => (
+			<CellMarginsDialog
+				current={shared}
+				unit={unit}
+				apply={props => {
+					void live.command(cellPropsOp(target, shape, cells, props))
+				}}
+				onClose={close}
+			/>
+		))
+	}
+
+	return (
+		<>
+			{ANCHOR_BUTTONS.map(({ anchor, label, icon: Icon }) => (
+				<RibbonButton
+					key={anchor}
+					label={t(label)}
+					icon={<Icon />}
+					disabled={disabled}
+					pressed={shared?.anchor === anchor}
+					onClick={() => {
+						set({ anchor })
+					}}
+				/>
+			))}
+			<DropdownMenu onOpenChange={direction.opened}>
+				<RibbonMenuTrigger
+					label={t("previewPptxTableTextDirection")}
+					icon={<RotateCwSquareIcon />}
+					disabled={disabled}
+				/>
+				<DropdownMenuContent
+					finalFocus={direction.finalFocus}
+					data-preview-surface
+				>
+					<DropdownMenuRadioGroup
+						value={shared?.direction ?? ""}
+						onValueChange={(value: string) => {
+							direction.ran()
+
+							const chosen = DIRECTIONS.find(each => each.vert === value)
+
+							if (chosen !== undefined) set({ vert: chosen.vert })
+						}}
+					>
+						{DIRECTIONS.map(each => (
+							<DropdownMenuRadioItem
+								key={each.vert}
+								value={each.vert}
+							>
+								{t(each.label)}
+							</DropdownMenuRadioItem>
+						))}
+					</DropdownMenuRadioGroup>
+				</DropdownMenuContent>
+			</DropdownMenu>
+			<DropdownMenu onOpenChange={margins.opened}>
+				<RibbonMenuTrigger
+					label={t("previewPptxTableCellMargins")}
+					icon={<SquareDashedIcon />}
+					disabled={disabled}
+				/>
+				<DropdownMenuContent
+					finalFocus={margins.finalFocus}
+					data-preview-surface
+				>
+					{CELL_MARGIN_PRESETS.map(({ id, ...props }) => (
+						<DropdownMenuCheckboxItem
+							key={id}
+							checked={
+								shared !== undefined &&
+								shared.marL === props.marL &&
+								shared.marR === props.marR &&
+								shared.marT === props.marT &&
+								shared.marB === props.marB
+							}
+							onClick={() => {
+								margins.ran()
+								set(props)
+							}}
+						>
+							{t(MARGIN_LABELS[id])}
+						</DropdownMenuCheckboxItem>
+					))}
+					<DropdownMenuSeparator />
+					<DropdownMenuItem
+						onClick={() => {
+							margins.ran()
+							custom()
+						}}
+					>
+						{t("previewPptxTableMarginsCustom")}
+					</DropdownMenuItem>
+				</DropdownMenuContent>
+			</DropdownMenu>
+			{dialog.view}
+		</>
+	)
+}
+
 export const tableGroups: PresentationGroups = context => {
 	const editor = context.editor
 
@@ -818,6 +1326,22 @@ export const tableGroups: PresentationGroups = context => {
 					<ShadingControl editor={editor} />
 				</>
 			)
+		},
+		{
+			id: "drawBorders",
+			label: t("previewPptxTableDrawBorders", { ns: "preview" }),
+			icon: Grid2x2Icon,
+			width: 2 * MENU + BUTTON,
+			priority: 3,
+			content: <BordersControls editor={editor} />
+		},
+		{
+			id: "alignment",
+			label: t("previewPptxTableAlignment", { ns: "preview" }),
+			icon: AlignVerticalJustifyCenterIcon,
+			width: 3 * BUTTON + 2 * MENU,
+			priority: 2,
+			content: <AlignmentControls editor={editor} />
 		}
 	]
 }

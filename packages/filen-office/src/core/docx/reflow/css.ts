@@ -1,7 +1,7 @@
 import { runEffect, runEffectCss, runEmphasis } from "../layout/effects"
 import { borderWidth } from "../layout/styles"
 import { twips } from "../layout/units"
-import type { ResolvedBorder, ResolvedRunProps, ResolvedShading } from "../props/index"
+import type { ResolvedBorder, ResolvedRunProps, ResolvedShading, ResolvedTextEffects, ResolvedTextFill } from "../props/index"
 import type { ParagraphFormat } from "../styles/index"
 import { shadingColor } from "../theme/color"
 
@@ -30,6 +30,10 @@ interface RunEntry {
 	readonly rest: string
 	readonly answers: (string | undefined)[]
 	css: string | undefined
+	// A filtered run's filter, and its backdrop's declarations after its font families (runFilter).
+	readonly filter: string | undefined
+	readonly backdrop: string | undefined
+	filtered: RunFilter | undefined
 }
 
 const runs = new WeakMap<ResolvedRunProps, RunEntry>()
@@ -183,8 +187,7 @@ export function casesText(run: ResolvedRunProps): boolean {
 	return run.caps || run.smallCaps
 }
 
-// A run's declarations within its paragraph; `faces` names the faces the document registered for its fonts.
-export function runCss(run: ResolvedRunProps, faces?: CssFaces): string {
+function entryOf(run: ResolvedRunProps): RunEntry {
 	let entry = runs.get(run)
 
 	if (entry === undefined) {
@@ -192,6 +195,36 @@ export function runCss(run: ResolvedRunProps, faces?: CssFaces): string {
 		runs.set(run, entry)
 	}
 
+	return entry
+}
+
+// A run's shadow and glow drawn by a CSS filter, which takes in everything its element draws: they go on an element
+// of their own that draws the run's glyphs only (runCss and `filter`), inside one that draws the run's background and
+// border (`backdrop`), so the shadow is of the glyphs, as Word draws it. An inline box's background and border cover
+// the content area of its own font (CSS 2.1 10.6.1): the backdrop carries the run's font, size and vertical shift,
+// which its glyphs' element then leaves out. Undefined for a run with none; `faces` as for runCss.
+export interface RunFilter {
+	readonly filter: string
+	readonly backdrop: string | undefined
+}
+
+export function runFilter(run: ResolvedRunProps, faces?: CssFaces): RunFilter | undefined {
+	const entry = entryOf(run)
+
+	if (entry.filter === undefined) return undefined
+
+	refresh(entry, faces)
+
+	return entry.filtered
+}
+
+// A run's declarations within its paragraph, without its filter (runFilter); `faces` names the faces the document
+// registered for its fonts.
+export function runCss(run: ResolvedRunProps, faces?: CssFaces): string {
+	return refresh(entryOf(run), faces)
+}
+
+function refresh(entry: RunEntry, faces: CssFaces | undefined): string {
 	const { families, answers } = entry
 	let same = entry.css !== undefined
 
@@ -211,7 +244,85 @@ export function runCss(run: ResolvedRunProps, faces?: CssFaces): string {
 
 	entry.css = css
 
+	if (entry.filter !== undefined) {
+		const backdrop = entry.backdrop
+
+		entry.filtered = {
+			filter: entry.filter,
+			backdrop: backdrop === undefined ? undefined : font.length === 0 ? backdrop : `${font}; ${backdrop}`
+		}
+	}
+
 	return css
+}
+
+// 0xRRGGBBAA as a CSS colour.
+function rgba(value: number): string {
+	const v = value >>> 0
+
+	return `rgba(${(v >>> 24) & 255},${(v >>> 16) & 255},${(v >>> 8) & 255},${String(Math.round(((v & 255) / 255) * 1000) / 1000)})`
+}
+
+// A fill's one colour (a gradient's first stop).
+function fillColor(fill: ResolvedTextFill): string | undefined {
+	if (fill.kind === "solid") return rgba(fill.color)
+	if (fill.kind === "gradient") return fill.stops[0] === undefined ? undefined : rgba(fill.stops[0][1])
+
+	return undefined
+}
+
+// A run's Word text effects (lengths in points): its fill (a gradient clipped to the glyphs), outline, shadow and glow.
+// A reflection has no CSS for inline text: not drawn in the reflowed view. `background` is the run's highlight or
+// shading; true when it was painted here (as a layer under a gradient fill, which clips the background colour).
+// `filter` takes the filter that draws the shadow and glow, which must not take in the background.
+function textEffectsCss(effects: ResolvedTextEffects, background: string | undefined, out: string[], filter: string[]): boolean {
+	const fill = effects.fill
+	const shadows: string[] = []
+	const { shadow, glow } = effects
+
+	if (shadow !== undefined) shadows.push(`${pt(shadow.dx)} ${pt(shadow.dy)} ${pt(shadow.blur)} ${rgba(shadow.color)}`)
+	if (glow !== undefined) shadows.push(`0 0 ${pt(glow.radius)} ${rgba(glow.color)}`)
+
+	// Glyphs with a transparent fill would show a text-shadow through them: their shadows are of the painted glyphs.
+	const filtered = shadows.length > 0 && (fill?.kind === "none" || fill?.kind === "gradient")
+	let painted = false
+
+	if (fill?.kind === "none") out.push("-webkit-text-fill-color: transparent")
+	else if (fill?.kind === "solid") out.push(`color: ${rgba(fill.color)}`)
+	else if (fill?.kind === "gradient") {
+		const stops = fill.stops.map(([position, value]) => `${rgba(value)} ${String(Math.round(position * 10000) / 100)}%`).join(", ")
+		const image =
+			fill.path === undefined ? `linear-gradient(${String(Math.round(fill.angle + 90))}deg, ${stops})` : `radial-gradient(${stops})`
+
+		// A filtered run's background is drawn outside the filter (runFilter).
+		if (background === undefined || filtered)
+			out.push(
+				`background-image: ${image}`,
+				"-webkit-background-clip: text",
+				"background-clip: text",
+				"-webkit-text-fill-color: transparent"
+			)
+		else {
+			out.push(
+				`background-image: ${image}, linear-gradient(${background}, ${background})`,
+				"-webkit-background-clip: text, border-box",
+				"background-clip: text, border-box",
+				"-webkit-text-fill-color: transparent"
+			)
+			painted = true
+		}
+	}
+
+	const stroke = effects.outline === undefined ? undefined : fillColor(effects.outline.fill)
+
+	if (effects.outline !== undefined && stroke !== undefined) out.push(`-webkit-text-stroke: ${pt(effects.outline.width)} ${stroke}`)
+
+	if (shadows.length === 0) return painted
+
+	if (filtered) filter.push(`filter: ${shadows.map(value => `drop-shadow(${value})`).join(" ")}`)
+	else out.push(`text-shadow: ${shadows.join(", ")}`)
+
+	return painted
 }
 
 function runEntry(run: ResolvedRunProps): RunEntry {
@@ -225,11 +336,19 @@ function runEntry(run: ResolvedRunProps): RunEntry {
 	// Half-points.
 	const size = (complex ? run.sizeCs : run.size) / 2
 	const script = run.vertAlign !== "baseline"
-
 	// Superscript and subscript at two thirds of the size, as Word draws them.
-	if (size > 0) out.push(`font-size: ${pt(script ? (size * 2) / 3 : size)}`)
-	if (script) out.push(`vertical-align: ${run.vertAlign === "superscript" ? "super" : "sub"}`)
-	else if (run.position !== 0) out.push(`vertical-align: ${pt(run.position / 2)}`)
+	const fontSize = size > 0 ? `font-size: ${pt(script ? (size * 2) / 3 : size)}` : undefined
+	const shift = script
+		? `vertical-align: ${run.vertAlign === "superscript" ? "super" : "sub"}`
+		: run.position !== 0
+			? `vertical-align: ${pt(run.position / 2)}`
+			: undefined
+
+	if (fontSize !== undefined) out.push(fontSize)
+
+	const shiftAt = out.length
+
+	if (shift !== undefined) out.push(shift)
 
 	if (complex ? run.boldCs : run.bold) out.push("font-weight: 700")
 	if (complex ? run.italicCs : run.italic) out.push("font-style: italic")
@@ -268,18 +387,52 @@ function runEntry(run: ResolvedRunProps): RunEntry {
 	const shading = run.shading
 	const background =
 		color(run.highlight) ?? (shading === undefined ? undefined : color(shadingColor(shading.pattern, shading.color, shading.fill)))
+	const filters: string[] = []
+	const painted = run.textEffects !== undefined && textEffectsCss(run.textEffects, background, out, filters)
+	const filter = filters[0]
+	// What the run draws around its glyphs: outside a filter (runFilter).
+	const box: string[] = []
 
-	if (background !== undefined) out.push(`background-color: ${background}`)
-	if (run.spacing !== 0) out.push(`letter-spacing: ${px(twips(run.spacing))}`)
+	if (background !== undefined && !painted) box.push(`background-color: ${background}`)
 
 	const frame = borderCss(run.border)
 
-	if (frame !== undefined) out.push(`border: ${frame}`)
+	if (frame !== undefined) box.push(`border: ${frame}`)
+	if (filter === undefined) out.push(...box)
+	if (run.spacing !== 0) out.push(`letter-spacing: ${px(twips(run.spacing))}`)
+
 	// Hidden text (w:vanish) is not shown, as Word shows it without formatting marks; with them (the view sets
 	// --fo-reflow-hidden) it shows dotted underlined.
-	if (run.vanish && !run.specVanish) {
-		out.push("display: var(--fo-reflow-hidden, none)", "text-decoration: var(--fo-reflow-hidden-line, none)")
+	const hidden = run.vanish && !run.specVanish
+	const display = "display: var(--fo-reflow-hidden, none)"
+
+	if (hidden) out.push(display, "text-decoration: var(--fo-reflow-hidden-line, none)")
+
+	let backdrop: string | undefined
+
+	if (filter !== undefined && box.length > 0) {
+		// The backdrop shifts the glyphs with it (runFilter).
+		if (shift !== undefined) out.splice(shiftAt, 1)
+
+		const own: string[] = []
+
+		if (fontSize !== undefined) own.push(fontSize)
+		if (shift !== undefined) own.push(shift)
+
+		own.push(...box)
+
+		if (hidden) own.push(display)
+
+		backdrop = own.join("; ")
 	}
 
-	return { families, rest: out.join("; "), answers: families.map(() => undefined), css: undefined }
+	return {
+		families,
+		rest: out.join("; "),
+		answers: families.map(() => undefined),
+		css: undefined,
+		filter,
+		backdrop,
+		filtered: undefined
+	}
 }

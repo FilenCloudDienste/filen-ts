@@ -3,17 +3,25 @@ import {
 	labelPositions,
 	type ChartAxisInfo,
 	type ChartEditType,
+	type ChartErrorBars,
+	type ChartErrorValueType,
+	type ChartLineDash,
+	type ChartMarkerSymbol,
+	type ChartSeriesInfo,
+	type ChartTrendlineType,
 	type ChartGrouping,
 	type ChartLabelPosition,
 	type ChartLegendPosition,
 	type ChartPlotInfo,
-	type ChartType
+	type ChartType,
+	type SheetChartType
 } from "@filen/office/react/sheet/charts"
 import type { PreviewKey } from "@/lib/i18n"
 
 // What the chart editor panel offers and how it reads its fields: the chart types and layouts it makes, axis names,
 // label positions every plot allows, and the number fields' text (empty is automatic).
 
+// The types a chart can be changed to in any editor (presentations and documents too).
 export const CHART_TYPES: readonly { readonly value: ChartEditType; readonly key: PreviewKey }[] = [
 	{ value: "column", key: "previewSheetChartTypeColumn" },
 	{ value: "bar", key: "previewSheetChartTypeBar" },
@@ -24,18 +32,25 @@ export const CHART_TYPES: readonly { readonly value: ChartEditType; readonly key
 	{ value: "scatter", key: "previewSheetChartTypeScatter" }
 ]
 
+// The types a sheet's chart is made as or changed to: radar charts too.
+export const SHEET_CHART_TYPES: readonly { readonly value: SheetChartType; readonly key: PreviewKey }[] = [
+	...CHART_TYPES,
+	{ value: "radar", key: "previewSheetChartTypeRadar" }
+]
+
 // The types a group of a combination chart can take (the session refuses the others there).
-export const COMBO_TYPES: ReadonlySet<ChartEditType> = new Set(["column", "line", "area"])
+export const COMBO_TYPES: ReadonlySet<SheetChartType> = new Set(["column", "line", "area"])
 
 export function typeKey(type: ChartType): PreviewKey {
-	return (
-		CHART_TYPES.find(entry => entry.value === type)?.key ??
-		(type === "radar" ? "previewSheetChartTypeRadar" : "previewSheetChartTypeOther")
-	)
+	return SHEET_CHART_TYPES.find(entry => entry.value === type)?.key ?? "previewSheetChartTypeOther"
 }
 
 export function editableType(type: ChartType): type is ChartEditType {
 	return CHART_TYPES.some(entry => entry.value === type)
+}
+
+export function sheetEditableType(type: ChartType): type is SheetChartType {
+	return SHEET_CHART_TYPES.some(entry => entry.value === type)
 }
 
 // The layouts a type has (none for pie, doughnut and scatter).
@@ -131,4 +146,114 @@ export function selectionReference(range: SheetRange | undefined): string | null
 // A series' label in the panel: its name, else its number.
 export function seriesLabel(name: string, index: number, numbered: (number: number) => string): string {
 	return name.trim() === "" ? numbered(index + 1) : name
+}
+
+// --- Series look and chart colours ---
+
+// The chart style's colour column (c:style 1-48 runs eight columns a row): what Excel's Change Colors picks.
+export const COLOR_SCHEMES: readonly { readonly value: string; readonly key: PreviewKey }[] = [
+	{ value: "1", key: "previewSheetChartColorsColorful" },
+	{ value: "0", key: "previewSheetChartColorsGray" },
+	{ value: "2", key: "previewSheetChartColorsAccent1" },
+	{ value: "3", key: "previewSheetChartColorsAccent2" },
+	{ value: "4", key: "previewSheetChartColorsAccent3" },
+	{ value: "5", key: "previewSheetChartColorsAccent4" },
+	{ value: "6", key: "previewSheetChartColorsAccent5" },
+	{ value: "7", key: "previewSheetChartColorsAccent6" }
+]
+
+export function styleColumn(style: number): string {
+	return String((style - 1) % 8)
+}
+
+// The style of `column` in the row `style` is in (the row is its effects, kept).
+export function styleWithColumn(style: number, column: string): number {
+	return Math.floor((style - 1) / 8) * 8 + Number(column) + 1
+}
+
+export const DASH_OPTIONS: readonly { readonly value: ChartLineDash | "none" | "auto"; readonly key: PreviewKey }[] = [
+	{ value: "auto", key: "previewSheetChartAutomatic" },
+	{ value: "none", key: "previewSheetChartDashNone" },
+	{ value: "solid", key: "previewSheetChartDashSolid" },
+	{ value: "sysDot", key: "previewSheetChartDashRoundDot" },
+	{ value: "sysDash", key: "previewSheetChartDashSquareDot" },
+	{ value: "dot", key: "previewSheetChartDashDot" },
+	{ value: "dash", key: "previewSheetChartDashDash" },
+	{ value: "dashDot", key: "previewSheetChartDashDashDot" },
+	{ value: "lgDash", key: "previewSheetChartDashLongDash" },
+	{ value: "lgDashDot", key: "previewSheetChartDashLongDashDot" },
+	{ value: "lgDashDotDot", key: "previewSheetChartDashLongDashDotDot" },
+	{ value: "sysDashDot", key: "previewSheetChartDashSquareDashDot" },
+	{ value: "sysDashDotDot", key: "previewSheetChartDashSquareDashDotDot" }
+]
+
+export const MARKER_OPTIONS: readonly { readonly value: ChartMarkerSymbol | "auto"; readonly key: PreviewKey }[] = [
+	{ value: "auto", key: "previewSheetChartAutomatic" },
+	{ value: "none", key: "previewSheetChartMarkerNone" },
+	{ value: "circle", key: "previewSheetChartMarkerCircle" },
+	{ value: "square", key: "previewSheetChartMarkerSquare" },
+	{ value: "diamond", key: "previewSheetChartMarkerDiamond" },
+	{ value: "triangle", key: "previewSheetChartMarkerTriangle" },
+	{ value: "x", key: "previewSheetChartMarkerX" },
+	{ value: "star", key: "previewSheetChartMarkerStar" },
+	{ value: "plus", key: "previewSheetChartMarkerPlus" },
+	{ value: "dash", key: "previewSheetChartMarkerDash" },
+	{ value: "dot", key: "previewSheetChartMarkerDot" }
+]
+
+export const TRENDLINE_OPTIONS: readonly { readonly value: ChartTrendlineType | "none"; readonly key: PreviewKey }[] = [
+	{ value: "none", key: "previewSheetChartTrendlineNone" },
+	{ value: "linear", key: "previewSheetChartTrendlineLinear" },
+	{ value: "exp", key: "previewSheetChartTrendlineExp" },
+	{ value: "log", key: "previewSheetChartTrendlineLog" },
+	{ value: "poly", key: "previewSheetChartTrendlinePoly" },
+	{ value: "power", key: "previewSheetChartTrendlinePower" },
+	{ value: "movingAvg", key: "previewSheetChartTrendlineMovingAvg" }
+]
+
+export const ERROR_BAR_OPTIONS: readonly { readonly value: Exclude<ChartErrorValueType, "cust"> | "none"; readonly key: PreviewKey }[] = [
+	{ value: "none", key: "previewSheetChartErrorBarsNone" },
+	{ value: "stdErr", key: "previewSheetChartErrorBarsStdErr" },
+	{ value: "percentage", key: "previewSheetChartErrorBarsPercentage" },
+	{ value: "stdDev", key: "previewSheetChartErrorBarsStdDev" },
+	{ value: "fixedVal", key: "previewSheetChartErrorBarsFixed" }
+]
+
+export const ERROR_DIRECTION_OPTIONS: readonly { readonly value: ChartErrorBars["type"]; readonly key: PreviewKey }[] = [
+	{ value: "both", key: "previewSheetChartErrorBarsBoth" },
+	{ value: "plus", key: "previewSheetChartErrorBarsPlus" },
+	{ value: "minus", key: "previewSheetChartErrorBarsMinus" }
+]
+
+const LINE_PLOTS: ReadonlySet<string> = new Set(["lineChart", "line3DChart", "scatterChart", "radarChart"])
+const AREA_PLOTS: ReadonlySet<string> = new Set(["barChart", "bar3DChart", "areaChart", "area3DChart"])
+const SLICE_PLOTS: ReadonlySet<string> = new Set(["pieChart", "pie3DChart", "ofPieChart", "doughnutChart"])
+const ANALYSIS_PLOTS: ReadonlySet<string> = new Set(["barChart", "lineChart", "areaChart", "scatterChart"])
+
+// What a series of the plot can set (what the session takes there, as Excel's Format Data Series offers it): its
+// colour (slices take the chart's), its line or border, markers on lines (a filled radar draws none), trendlines on
+// unstacked 2-D bar, line, area and scatter plots, error bars on those stacked or not.
+export function seriesLook(plot: ChartPlotInfo): {
+	readonly color: boolean
+	readonly line: boolean
+	readonly lined: boolean
+	readonly trendline: boolean
+	readonly errorBars: boolean
+} {
+	const lined = !plot.filled && LINE_PLOTS.has(plot.element)
+	const area = AREA_PLOTS.has(plot.element) || (plot.filled && plot.element === "radarChart")
+	const analysis = ANALYSIS_PLOTS.has(plot.element)
+
+	return {
+		color: lined || area,
+		line: lined || area || SLICE_PLOTS.has(plot.element),
+		lined,
+		trendline: analysis && plot.grouping !== "stacked" && plot.grouping !== "percentStacked",
+		errorBars: analysis
+	}
+}
+
+// The error bars the panel edits: along the value axis (y of a scatter series).
+export function valueErrorBars(series: ChartSeriesInfo, plot: ChartPlotInfo): ChartErrorBars | null {
+	return (plot.element === "scatterChart" ? series.errorBars.find(bars => bars.direction !== "x") : series.errorBars[0]) ?? null
 }

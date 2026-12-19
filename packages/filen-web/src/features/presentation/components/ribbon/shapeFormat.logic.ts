@@ -1,6 +1,8 @@
 import {
+	BEVEL_PRESETS,
 	applyMods,
 	oneStep,
+	type BevelPreset,
 	type ColorMod,
 	type ColorModel,
 	type DeckOp,
@@ -43,7 +45,7 @@ const MIDDLE_TONES: readonly Tone[] = [
 const DARK_TONES: readonly Tone[] = [50, 35, 25, 15, 5].map(percent => ({ lighter: true, percent }))
 const LIGHT_TONES: readonly Tone[] = [5, 15, 25, 35, 50].map(percent => ({ lighter: false, percent }))
 
-// a:lumMod and a:lumOff (§20.1.2.3.20-.21) of a tone.
+// a:lumMod and a:lumOff (ECMA-376 §20.1.2.3.20-.21) of a tone.
 function toneMods(tone: Tone): ColorMod[] {
 	const percent = tone.percent * 1000
 
@@ -185,7 +187,7 @@ export function draftFill(draft: FillDraft): FillProps | "none" | undefined {
 
 // --- Lines ---
 
-// ST_PresetLineDashVal (§20.1.10.48) as PowerPoint's Dashes menu lists them.
+// ST_PresetLineDashVal (ECMA-376 §20.1.10.48) as PowerPoint's Dashes menu lists them.
 export const DASHES = [
 	{ value: "solid", label: "previewPptxShapeDashSolid" },
 	{ value: "sysDot", label: "previewPptxShapeDashRoundDot" },
@@ -199,7 +201,7 @@ export const DASHES = [
 
 export type DashValue = (typeof DASHES)[number]["value"]
 
-// ST_LineEndType (§20.1.10.33).
+// ST_LineEndType (ECMA-376 §20.1.10.33).
 export const ARROWHEADS = [
 	{ value: "none", label: "previewPptxShapeArrowNone" },
 	{ value: "triangle", label: "previewPptxShapeArrowTriangle" },
@@ -375,6 +377,19 @@ export const REFLECTIONS: readonly EffectPreset[] = [
 // Which effect menus a deck takes: ODF's graphic style holds one outer shadow and nothing else.
 export function offersEffect(family: EffectFamily, odp: boolean): boolean {
 	return !odp || family === "shadow"
+}
+
+// PowerPoint's Bevel gallery: each preset 6 pt wide and high.
+const BEVEL_EMU = 6 * EMU_PER_PT
+
+export const BEVELS: readonly { readonly prst: BevelPreset; readonly label: PreviewKey }[] = BEVEL_PRESETS.map(prst => ({
+	prst,
+	label: `previewPptxShapeBevel_${prst}`
+}))
+
+// One setProps per shape, one step: the top bevel set (undefined: taken off), the rest of each shape's 3D kept.
+export function bevelOp(slide: SlideRef, ids: readonly number[], prst: BevelPreset | undefined): DeckOp | undefined {
+	return propsOp(slide, ids, { bevel: prst === undefined ? "none" : { prst, w: BEVEL_EMU, h: BEVEL_EMU } })
 }
 
 // --- Shape Styles ---

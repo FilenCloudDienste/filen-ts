@@ -3,7 +3,7 @@ import { bytesSource } from "@filen/office/core/opc"
 import { Relationships } from "../core/opc/relationships"
 import { encodeUtf8 } from "@filen/office/core/xml"
 import { sliceClock } from "../core/slicing"
-import { MAX_SHEET_STRINGS } from "../core/xlsx/read/limits"
+import { MAX_SHEET_STRINGS, workbookReadLimits } from "../core/xlsx/read/limits"
 import { DEFAULT_XLSX_LIMITS, openXlsx, type XlsxLimits, type XlsxSheet, type XlsxWorkbook } from "../core/xlsx/read/index"
 import { readSharedStrings } from "../core/xlsx/read/sharedStrings"
 import { readWorksheet } from "../core/xlsx/read/worksheet"
@@ -125,8 +125,8 @@ describe("xlsx reader: counts are capped before they cost memory", () => {
 
 	it("keeps the default cell cap below what one sheet's string table can hold", () => {
 		// A JS Map holds at most 2^24 entries; a sheet's own strings are at most one per cell.
-		expect(DEFAULT_XLSX_LIMITS.maxCells).toBe(5_000_000)
-		expect(DEFAULT_XLSX_LIMITS.maxCells).toBeLessThan(MAX_SHEET_STRINGS)
+		expect(DEFAULT_XLSX_LIMITS.maxCells).toBe(8_000_000)
+		expect(workbookReadLimits(Number.MAX_SAFE_INTEGER).maxCells).toBeLessThanOrEqual(MAX_SHEET_STRINGS)
 		expect(MAX_SHEET_STRINGS).toBeLessThan(2 ** 24)
 	})
 })

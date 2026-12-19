@@ -8,8 +8,11 @@ import { DropdownMenuItem, DropdownMenuSub, DropdownMenuSubContent, DropdownMenu
 import { DownloadAsItemProvider, EditorDownloadAsItems, type LivePresentation } from "@/features/drive/components/editorDownloadAs"
 import { downloadAsTargets } from "@/features/drive/lib/downloadAs.logic"
 import type { DriveItem } from "@/features/drive/lib/item"
+import { itemTypeExtension } from "@/features/drive/lib/preview.logic"
+import { EmbeddedFilesMenu } from "@/features/office/components/embeddedFilesMenu"
 import type { PresentationFileMenuEntryProps } from "@/features/presentation/components/fileMenu/save"
 import { usePresentationEditor } from "@/features/presentation/hooks/usePresentationSession"
+import { presentationFileKind } from "@/features/presentation/lib/fileKind"
 import { readFreshPackage, saveConvertedCopy } from "@/features/presentation/lib/presentationConvert"
 import { usePreviewDownloadable } from "@/features/preview/lib/accessMode"
 import { useIsOnline } from "@/lib/useIsOnline"
@@ -17,7 +20,8 @@ import { useIsOnline } from "@/lib/useIsOnline"
 // Download as another format: the formats the open deck converts to (an .odp of a PowerPoint deck, a .pptx of an
 // OpenDocument one, either of a 97–2003 one), written from its session so unsaved changes are in it, and downloaded
 // under the file's name (the item menus' Download as, lib/downloadAs.ts); offered only where the file may be
-// downloaded. A deck this editor only views for what it is (Strict Open XML, signed, protected from changes) also
+// downloaded, beside the deck's embedded files (EmbeddedFilesMenu, read from the package the session holds, so a
+// 97–2003 deck's objects are listed from the package it was converted to). A deck this editor only views for what it is (Strict Open XML, signed, protected from changes) also
 // offers Save a copy as .pptx where a copy may be saved beside it: a Transitional copy (sealed with the deck's password
 // when it has one), whose differences the deck's surface then lists, with the copy opened from there.
 
@@ -27,25 +31,30 @@ const COPY_GATES: ReadonlySet<GateReason> = new Set(["strict", "signed", "writeP
 // Decks whose copy is being saved (a second pick while one is would save two).
 const savingCopies = new WeakSet<PresentationSessionApi>()
 
-function DownloadAsMenu({ item, live }: { item: DriveItem; live: LivePresentation }) {
+function DownloadAsMenu({ item, live, session }: { item: DriveItem; live: LivePresentation; session: PresentationSessionApi }) {
 	const { t } = useTranslation("preview")
 	const downloadable = usePreviewDownloadable()
 	const conversions = downloadAsTargets([item])
 		.flat()
 		.filter(target => target !== "pdf")
 
-	if (!downloadable || conversions.length === 0) return null
+	if (!downloadable) return null
 
 	return (
-		<DropdownMenuSub>
-			<DropdownMenuSubTrigger>{t("previewPptxConvertDownloadAs")}</DropdownMenuSubTrigger>
-			<DropdownMenuSubContent data-preview-surface>
-				<EditorDownloadAsItems
-					first
-					livePresentation={live}
-				/>
-			</DropdownMenuSubContent>
-		</DropdownMenuSub>
+		<>
+			{conversions.length === 0 ? null : (
+				<DropdownMenuSub>
+					<DropdownMenuSubTrigger>{t("previewPptxConvertDownloadAs")}</DropdownMenuSubTrigger>
+					<DropdownMenuSubContent data-preview-surface>
+						<EditorDownloadAsItems
+							first
+							livePresentation={live}
+						/>
+					</DropdownMenuSubContent>
+				</DropdownMenuSub>
+			)}
+			{presentationFileKind(itemTypeExtension(item))?.format === "odp" ? null : <EmbeddedFilesMenu held={session} />}
+		</>
 	)
 }
 
@@ -56,6 +65,7 @@ export function PresentationDownloadAsMenu({ item, session }: { item: DriveItem;
 			<DownloadAsMenu
 				item={item}
 				live={(target, signal) => readFreshPackage(session, target, signal)}
+				session={session}
 			/>
 		</DownloadAsItemProvider>
 	)
@@ -78,6 +88,7 @@ export function PresentationDownloadAsEntries({ context }: PresentationFileMenuE
 				<DownloadAsItemProvider item={item}>
 					<DownloadAsMenu
 						item={item}
+						session={session}
 						live={async (target, signal) => {
 							// The body being typed in goes to the deck first, as Save sends it.
 							await context.text?.flush()

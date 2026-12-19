@@ -3,6 +3,8 @@ import { EditorState, TextSelection, type Transaction } from "prosemirror-state"
 import { closeHistory, history, isHistoryTransaction, redo, redoDepth, undo, undoDepth } from "prosemirror-history"
 import { ReplaceStep } from "prosemirror-transform"
 import { Item, type Story } from "../model/index"
+import { Ns } from "../model/namespaces"
+import { CAP_TEXT_RSID } from "../../odt/dropCap"
 import { drawingStory } from "../model/story"
 import { commentParaIds } from "../review/comments"
 import { ReviewIndex } from "../review/index"
@@ -58,6 +60,7 @@ import { AttrChanges } from "./attrs"
 import { baseFits } from "./formatting"
 import { knowOrigins } from "./origin"
 import { commandAllowed, internalViolation, type DocxProtectionChange } from "./protection"
+import { COMPLETES, autoCorrect, type AutoCorrectOptions } from "./autoCorrect"
 import { readOnlyReasons, type DocxReadOnlyReason } from "./readOnly"
 import { registeredTransformer, storyHandler, type DocxTransactionTransformer, type StoryCommandContext } from "./registry"
 import { NO_SOURCE, docxSchema, type IndentAttrs, type LockReason } from "./schema"
@@ -144,6 +147,13 @@ export interface DocxAutoFormat {
 	readonly lists: boolean
 	// Straight quotes typed become curly ones.
 	readonly quotes: boolean
+	// AutoCorrect's replacement list ((c) → ©, teh → the), dashes, ordinals and fractions (default: on).
+	readonly replace?: boolean
+	// The first letter of a sentence and TWo INitial CApitals (default: on).
+	readonly capitalize?: boolean
+	// The language (BCP 47) of text without a w:lang, as Word takes the keyboard's: the user's locale (default:
+	// English).
+	readonly language?: string
 }
 
 const AUTO_FORMAT_ON: DocxAutoFormat = { lists: true, quotes: true }
@@ -203,8 +213,9 @@ function quotesOf(language: string | null | undefined): QuotePairs {
 	return QUOTES_OF_LANGUAGE.get((dash < 0 ? language : language.slice(0, dash)).toLowerCase()) ?? ENGLISH_QUOTES
 }
 
-// The character a user transaction typed at a caret that AutoFormat As You Type acts on (a space, a tab, a
-// straight quote); undefined for anything else (a paste, a composition, a replacement, an undo).
+// The character a user transaction typed at a caret that AutoFormat As You Type and AutoCorrect act on (a space,
+// a tab, a line break as "\n", a straight quote, a character completing a symbol entry); undefined for anything
+// else (a paste, a composition, a replacement, an undo).
 function typedTrigger(tr: Transaction): string | undefined {
 	if (tr.steps.length !== 1 || isHistoryTransaction(tr) || tr.getMeta("composition") !== undefined || tr.getMeta("uiEvent") !== undefined)
 		return undefined
@@ -217,8 +228,11 @@ function typedTrigger(tr: Transaction): string | undefined {
 	const node = step.slice.content.child(0)
 
 	if (node.type === nodes.tab) return "\t"
+	if (node.type === nodes.break) return "\n"
 
-	return node.text === " " || node.text === '"' || node.text === "'" ? node.text : undefined
+	const text = node.text
+
+	return text === " " || text === '"' || text === "'" || (text !== undefined && COMPLETES.has(text)) ? text : undefined
 }
 
 // The roman numeral `text` (lower case) stands for, 0 when it is none in its usual form.
@@ -468,6 +482,20 @@ export function sourceCopies(context: DocxEditContext): SourceCopies {
 
 			// A control's copy keeps its binding: Word keeps a mapped control mapped wherever it is pasted.
 			return elementData(part, element, LEFT_OUT[kind])
+		},
+		paragraph(node, index) {
+			const part = partOf(index)
+			const own = node.attrs["src"] as number
+
+			if (part === undefined || own < 0 || own >= part.count || part.kinds[own] !== Item.Paragraph) return undefined
+
+			const pPr = part.paragraphs.pPr[part.aux[own] ?? -1] ?? -1
+			const frame = pPr < 0 ? undefined : context.store.paragraph(part.document, pPr).frame
+			const joined = part.reader.attr(part.node(own), Ns.W, "rsidR") === CAP_TEXT_RSID
+
+			if (frame === undefined && !joined) return undefined
+
+			return { ...(frame === undefined ? {} : { frame }), ...(joined ? { rsidR: CAP_TEXT_RSID } : {}) }
 		}
 	}
 
@@ -523,6 +551,7 @@ export class DocxEditorSession {
 	private readonly reasons: readonly DocxReadOnlyReason[]
 	private readonly transformer: DocxTransactionTransformer | undefined
 	private readonly autoFormat: DocxAutoFormat
+	private readonly autoCorrectOptions: AutoCorrectOptions
 	private readonly listeners = new Set<(snapshot: DocxEditorSnapshot) => void>()
 	private readonly appliedListeners = new Set<(transactions: readonly Transaction[], state: EditorState) => void>()
 	private readonly refusedListeners = new Set<(reason: DocxRefusalReason) => void>()
@@ -540,6 +569,8 @@ export class DocxEditorSession {
 	private blockTallies = new WeakMap<Node, Tally>()
 	private selectionTally: { doc: Node; from: number; to: number; tally: Tally } | null = null
 	private dirtyOf: { doc: Node; saved: Node; dirty: boolean } | null = null
+	// A document a display-only transaction made (dispatchDisplay), to the one it was made from.
+	private readonly displayedFrom = new WeakMap<Node, Node>()
 	private savedFormsOf: { saved: Node; forms: Map<number, Node> } | null = null
 	private provided: DocxProvidedSnapshot | undefined = undefined
 	private enabledOf: Readonly<Record<DocxEditorCommandType, boolean>> | undefined = undefined
@@ -555,6 +586,10 @@ export class DocxEditorSession {
 		this.reasons = readOnlyReasons(context, story, this.hostReadOnly)
 		this.transformer = options.transformer === null ? undefined : (options.transformer ?? registeredTransformer())
 		this.autoFormat = options.autoFormat ?? AUTO_FORMAT_ON
+		this.autoCorrectOptions = {
+			replace: this.autoFormat.replace ?? true,
+			capitalize: this.autoFormat.capitalize ?? true
+		}
 
 		this.builder = new DocxDocBuilder(context)
 		this.story = options.built !== undefined && options.built.story === story ? options.built : this.builder.build(story)
@@ -897,6 +932,31 @@ export class DocxEditorSession {
 		return true
 	}
 
+	// Applies the session's own transaction changing only what the document shows, never what a save writes
+	// (merge fields showing a record): no undo step, and a document with no unsaved changes stays so (one being
+	// written too). False when it was refused.
+	dispatchDisplay(tr: Transaction): boolean {
+		const before = this.current.doc
+		const clean = this.saved === before || !this.docDirty(before)
+
+		if (!this.dispatch(markInternal(tr).setMeta("addToHistory", false))) return false
+
+		const after = this.current.doc
+
+		if (after === before) return true
+
+		this.displayedFrom.set(after, before)
+
+		if (clean) {
+			this.saved = after
+
+			// A snapshot made meanwhile (a listener of the transaction) is made again.
+			if (this.cached !== null) this.changed()
+		}
+
+		return true
+	}
+
 	// Word's AutoFormat As You Type after `typed` (typedTrigger) was typed at the caret: its own undo step, so an
 	// undo right after it gives back what was typed.
 	private autoFormatTyped(typed: string): void {
@@ -906,25 +966,62 @@ export class DocxEditorSession {
 
 		// The typed character is right before the caret, in a paragraph.
 		if (!empty || $from.parent.type !== nodes.paragraph || before === null) return
-		if (typed === "\t" ? before.type !== nodes.tab : before.text?.endsWith(typed) !== true) return
+		if (
+			typed === "\t"
+				? before.type !== nodes.tab
+				: typed === "\n"
+					? before.type !== nodes.break
+					: before.text?.endsWith(typed) !== true
+		)
+			return
 
+		const quote = typed === '"' || typed === "'"
+		const listed = (typed === " " || typed === "\t") && this.autoFormat.lists ? this.autoList(state) : null
 		const tr =
-			typed === " " || typed === "\t"
-				? this.autoFormat.lists
-					? this.autoList(state)
-					: null
-				: this.autoFormat.quotes
+			listed ??
+			(quote
+				? this.autoFormat.quotes
 					? smartQuote(state, typed, this.languageOf($from.parent, before.marks))
 					: null
+				: autoCorrect(
+						state,
+						$from.parent,
+						$from.start(),
+						$from.pos - 1,
+						this.autoCorrectOptions,
+						this.languageOf($from.parent, before.marks),
+						typed === "\t" || typed === "\n" ? undefined : typed
+					))
 
 		// Typing after it starts an undo step of its own too.
 		if (tr !== null && this.apply(closeHistory(tr))) this.apply(closeHistory(this.current.tr))
 	}
 
+	// The AutoCorrect of the word that ends at `pos` when Enter ended it (the paragraph was split there), as an undo
+	// step of its own (one undo right after the key takes back only the correction, as in Word); null when nothing
+	// changes.
+	autoCorrection(pos: number): Transaction | null {
+		if (this.disposed || this.readOnly || pos < 1 || pos > this.current.doc.content.size) return null
+
+		const state = this.current
+		const $pos = state.doc.resolve(pos)
+		const paragraph = $pos.parent
+		const before = $pos.nodeBefore
+
+		if (paragraph.type !== nodes.paragraph || before === null) return null
+
+		const tr = autoCorrect(state, paragraph, $pos.start(), pos, this.autoCorrectOptions, this.languageOf(paragraph, before.marks))
+
+		return tr === null ? null : closeHistory(tr)
+	}
+
 	// The language (w:lang, Latin script) of text with `marks` in `paragraph`, through its styles and the
-	// document's defaults.
+	// document's defaults; without one, the user's (DocxAutoFormat.language).
 	private languageOf(paragraph: Node, marksOf: readonly Mark[]): string | null | undefined {
-		return this.context.resolver.run(this.formats.paragraph(paragraph), this.formats.runProps(marksOf)).lang.latin
+		return (
+			this.context.resolver.run(this.formats.paragraph(paragraph), this.formats.runProps(marksOf)).lang.latin ??
+			this.autoFormat.language
+		)
 	}
 
 	// "1. " (a number or letter and "." or ")") or "* ", "- ", "> " typed at the start of a paragraph in no list
@@ -1007,9 +1104,16 @@ export class DocxEditorSession {
 		tracking: boolean = this.context.review.tracking,
 		protection: DocxProtectionChange | undefined = this.context.protectionChange
 	): void {
-		if (doc === this.saved && tracking === this.savedTracking && protection === this.savedProtection) return
+		let at: Node | undefined = this.current.doc
 
-		this.saved = doc
+		// Display-only changes made after `doc` (while it was written) are saved with it.
+		while (at !== undefined && at !== doc) at = this.displayedFrom.get(at)
+
+		const written = at === undefined ? doc : this.current.doc
+
+		if (written === this.saved && tracking === this.savedTracking && protection === this.savedProtection) return
+
+		this.saved = written
 		this.savedTracking = tracking
 		this.savedProtection = protection
 		this.changed()
@@ -1075,6 +1179,11 @@ export class DocxEditorSession {
 		this.cached ??= this.computeSnapshot()
 
 		return this.cached
+	}
+
+	// The snapshot's `dirty`, without the rest of a snapshot.
+	isDirty(): boolean {
+		return this.dirty(this.current.doc)
 	}
 
 	// ---- internals --------------------------------------------------------------------------------------
@@ -1727,10 +1836,16 @@ export class DocxEditorSession {
 	}
 
 	private dirty(doc: Node): boolean {
-		const cached = this.dirtyOf
-
 		if (this.context.review.persist && this.context.review.tracking !== this.savedTracking) return true
 		if (this.context.protectionChange !== this.savedProtection) return true
+
+		return this.docDirty(doc)
+	}
+
+	// Whether `doc` differs from the last saved document.
+	private docDirty(doc: Node): boolean {
+		const cached = this.dirtyOf
+
 		if (cached !== null && cached.doc === doc && cached.saved === this.saved) return cached.dirty
 
 		const dirty = !this.saved.eq(doc)

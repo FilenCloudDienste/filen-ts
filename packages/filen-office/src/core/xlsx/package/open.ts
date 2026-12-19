@@ -2,7 +2,16 @@ import { CfbError, CfbFile, isCompoundFile } from "../../cfb/index"
 import { relationshipKind } from "../../docx/package"
 import { parseTheme, SCHEME_SLOTS } from "../../docx/theme/theme"
 import { isEncryptedContainer } from "../../encryption/index"
-import { OpcError, OpcPackage, ZipError, partKey, type ByteSource, type Relationships, type ZipOpenOptions } from "../../opc/index"
+import {
+	CONTENT_TYPES_PART,
+	OpcError,
+	OpcPackage,
+	ZipError,
+	partKey,
+	type ByteSource,
+	type Relationships,
+	type ZipOpenOptions
+} from "../../opc/index"
 import { coreProperties } from "../../opc/coreTitle"
 import type { SheetKind, SheetOpenFailure } from "../../sheet/protocol"
 import { sliceClock, type SliceClock, type Slicing } from "../../slicing"
@@ -12,7 +21,7 @@ import { SharedStrings } from "../model/sharedStrings"
 import type { XlsxDefinedName, XlsxSheetEntry, XlsxTheme, XlsxVariant } from "../model/types"
 import { XlsxWorkbook, readError } from "../model/workbook"
 import { XlsxReadError } from "../read/errors"
-import { DEFAULT_XLSX_LIMITS, type XlsxLimits } from "../read/limits"
+import { DEFAULT_XLSX_LIMITS, oversizedEntry, workbookZipLimits, type XlsxLimits } from "../read/limits"
 import { countElements } from "../read/scan"
 import { readSharedStrings } from "../read/sharedStrings"
 import { readStyles } from "../read/styles"
@@ -32,7 +41,7 @@ export type XlsxOpenFailure =
 	| "invalidPackage"
 	// A valid package that is not a workbook (a document, a presentation...).
 	| "notSpreadsheet"
-	// A workbook whose main part is not SpreadsheetML (.xlsb).
+	// A workbook whose main part is not SpreadsheetML: a binary workbook (.xlsb, `binary` set on the result).
 	| "unsupported"
 	// The workbook, styles or shared strings part does not read.
 	| "malformed"
@@ -43,7 +52,8 @@ export type XlsxOpenFailure =
 
 export type XlsxOpenResult =
 	| { readonly ok: true; readonly workbook: XlsxWorkbook }
-	| { readonly ok: false; readonly reason: XlsxOpenFailure; readonly message: string }
+	// `binary`: the package is an Excel binary workbook (.xlsb), which core/xls converts to an .xlsx.
+	| { readonly ok: false; readonly reason: XlsxOpenFailure; readonly message: string; readonly binary?: true }
 
 export interface XlsxOpenOptions extends ZipOpenOptions {
 	// Host turns while parts inflate and parse (the in-thread host); one clock across the whole open.
@@ -141,7 +151,7 @@ async function open(source: ByteSource, options: XlsxOpenOptions): Promise<XlsxO
 	let opc: OpcPackage
 
 	try {
-		opc = await OpcPackage.open(source, options)
+		opc = await OpcPackage.open(source, { ...options, limits: { ...workbookZipLimits(limits, "xlsx"), ...options.limits } })
 	} catch (error) {
 		if (error instanceof ZipError) {
 			switch (error.code) {
@@ -159,6 +169,13 @@ async function open(source: ByteSource, options: XlsxOpenOptions): Promise<XlsxO
 
 		throw error
 	}
+
+	// Only a sheet or the shared strings part may be past MAX_WHOLE_PART; the content types and relationships are
+	// read before the sheets are known, so they are held to it first.
+	const contentTypesKey = partKey(CONTENT_TYPES_PART)
+	const structural = oversizedEntry(opc.entries(), name => partKey(name) !== contentTypesKey && !name.toLowerCase().endsWith(".rels"))
+
+	if (structural !== undefined) return failure("tooLarge", `Part ${structural.name} is too large`)
 
 	let contentTypes
 	let packageRelationships: Relationships
@@ -183,7 +200,8 @@ async function open(source: ByteSource, options: XlsxOpenOptions): Promise<XlsxO
 	let variant = contentType === undefined ? undefined : MAIN_CONTENT_TYPES.get(contentType)
 
 	if (variant === undefined && contentType !== undefined) {
-		if (contentType.includes("ms-excel.sheet.binary")) return failure("unsupported", "A binary workbook (.xlsb)")
+		if (contentType.includes("ms-excel.sheet.binary"))
+			return { ok: false, reason: "unsupported", message: "A binary workbook (.xlsb)", binary: true }
 		if (
 			contentType.includes("wordprocessingml") ||
 			contentType.includes("presentationml") ||
@@ -251,6 +269,14 @@ async function open(source: ByteSource, options: XlsxOpenOptions): Promise<XlsxO
 			model: null
 		}
 	})
+	const cellParts = new Set(sheets.flatMap(sheet => (sheet.part === "" ? [] : [partKey(sheet.part)])))
+
+	if (stringsPart !== undefined) cellParts.add(partKey(stringsPart))
+
+	const oversized = oversizedEntry(opc.entries(), name => cellParts.has(partKey(name)))
+
+	if (oversized !== undefined) return failure("tooLarge", `Part ${oversized.name} is too large`)
+
 	// Macros: a VBA project, or an Excel 4.0 (XLM) macro sheet, which Excel too keeps only in a macro-enabled
 	// workbook and blocks with its macro settings.
 	const macros =

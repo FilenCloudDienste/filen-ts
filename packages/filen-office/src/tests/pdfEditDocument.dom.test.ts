@@ -122,6 +122,30 @@ describe("the editor's document", () => {
 		expect(await document.getPageIndex({ num: 7, gen: 0 })).toBe(1)
 	})
 
+	it("renders the part of the page a translated transform puts under the canvas (a detail canvas)", async () => {
+		const { engine, tiles } = fakeEngine()
+		const document = MupdfPdfDocument.open(engine, { pageCount: 1, tileSize: 512, facts: FACTS })
+		const page = await document.getPage(1)
+		const viewport = page.getViewport({ scale: 1.5, rotation: 0 })
+		const drawn: Drawn[] = []
+		const context = {
+			canvas: { width: 600, height: 300 },
+			drawImage: (_bitmap: unknown, x: number, y: number) => {
+				drawn.push({ tile: [], at: [x, y] })
+			}
+		}
+
+		await page.render({ canvasContext: context, viewport, transform: [2, 0, 0, 2, -800, -1000] }).promise
+		expect(tiles).toEqual([
+			{ page: 0, scale: 3, rotation: 0, tile: [800, 1000, 1312, 1300], priority: "visible" },
+			{ page: 0, scale: 3, rotation: 0, tile: [1312, 1000, 1400, 1300], priority: "visible" }
+		])
+		expect(drawn.map(entry => entry.at)).toEqual([
+			[0, 0],
+			[512, 0]
+		])
+	})
+
 	it("names a read document's generation in every request, and keeps each line's direction", async () => {
 		const requests: (readonly [string, unknown])[] = []
 		const rtl: PdfPageText = {

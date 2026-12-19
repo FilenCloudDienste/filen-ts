@@ -37,6 +37,59 @@ export const EMPTY_ANNOTATIONS: DocxAnnotations = {
 	rectFloats: new Float32Array(0)
 }
 
+// Merges [top, top + height) spans (pairs, any order) where they overlap or touch, sorted by top.
+export function mergeSpans(spans: readonly number[]): Float32Array {
+	const pairs: [number, number][] = []
+
+	for (let k = 0; k + 1 < spans.length; k += 2) pairs.push([spans[k] ?? 0, spans[k + 1] ?? 0])
+
+	pairs.sort((a, b) => a[0] - b[0])
+
+	const out: number[] = []
+
+	for (const [top, height] of pairs) {
+		const last = out.length - 2
+
+		if (last >= 0 && top <= (out[last] ?? 0) + (out[last + 1] ?? 0) + 0.5) {
+			out[last + 1] = Math.max(out[last + 1] ?? 0, top + height - (out[last] ?? 0))
+		} else {
+			out.push(top, height)
+		}
+	}
+
+	return Float32Array.from(out)
+}
+
+// The change bars of tracked changes' boxes: per page, the lines they are on as merged top and height pairs.
+export function changeBarsOf(
+	revisions: readonly { readonly firstRect: number; readonly rectCount: number }[],
+	rectPages: ArrayLike<number>,
+	rectFloats: ArrayLike<number>
+): Map<number, Float32Array> {
+	const spans = new Map<number, number[]>()
+
+	for (const revision of revisions) {
+		for (let rect = revision.firstRect; rect < revision.firstRect + revision.rectCount; rect++) {
+			const page = rectPages[rect] ?? -1
+			const f = rect * RECT_FLOATS
+			let list = spans.get(page)
+
+			if (list === undefined) {
+				list = []
+				spans.set(page, list)
+			}
+
+			list.push(rectFloats[f + 1] ?? 0, Math.max(1, rectFloats[f + 3] ?? 0))
+		}
+	}
+
+	const out = new Map<number, Float32Array>()
+
+	for (const [page, list] of spans) out.set(page, mergeSpans(list))
+
+	return out
+}
+
 // How tracked changes and comments show, as in Word's Review > Display for Review. Simple markup lays out
 // the document as if every change were accepted and marks changed lines; all markup lays out insertions
 // and deletions inline; no markup shows the accepted result alone; original the text before any change.

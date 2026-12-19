@@ -55,10 +55,20 @@ export function pickColor(method: string | undefined, index: number, total: numb
 
 const MAX_MARKUP_DEPTH = 32
 
+// A relationship id as the written markup names it; undefined leaves the attribute out.
+export type RelationshipMap = (id: string) => string | undefined
+
 // A DrawingML subtree written again with the a: prefix (definitions may bind the namespace to any prefix); foreign
 // elements and extension lists are left out, and so are prefixed attributes; with `relationships`, the
-// relationship references (r:embed, r:link, r:id) are kept with the r: prefix, for markup that binds it.
-export function drawingMarkup(reader: DrawingReader, node: number, depth = 0, relationships = false): Markup {
+// relationship references (r:embed, r:link, r:id) are kept with the r: prefix (mapped, when it is a function), for
+// markup that binds it. `overrides` replaces (or, undefined, drops) unprefixed attributes of `node` itself.
+export function drawingMarkup(
+	reader: DrawingReader,
+	node: number,
+	depth = 0,
+	relationships: boolean | RelationshipMap = false,
+	overrides?: ReadonlyMap<string, string | undefined>
+): Markup {
 	const document = reader.document
 	const name = document.localName(node)
 
@@ -72,13 +82,19 @@ export function drawingMarkup(reader: DrawingReader, node: number, depth = 0, re
 		const colon = attribute.name.indexOf(":")
 
 		if (colon < 0) {
-			out += ` ${attribute.name}="${escapeAttribute(attribute.value)}"`
-		} else if (relationships) {
+			if (overrides?.has(attribute.name) !== true) out += ` ${attribute.name}="${escapeAttribute(attribute.value)}"`
+		} else if (relationships !== false) {
 			const local = attribute.name.slice(colon + 1)
 
-			if (reader.attrNs(node, D.R, local) === attribute.value) out += ` r:${local}="${escapeAttribute(attribute.value)}"`
+			if (reader.attrNs(node, D.R, local) !== attribute.value) continue
+
+			const mapped = relationships === true ? attribute.value : relationships(attribute.value)
+
+			if (mapped !== undefined) out += ` r:${local}="${escapeAttribute(mapped)}"`
 		}
 	}
+
+	if (overrides !== undefined) out += markupAttributes(overrides)
 
 	let inner = ""
 
@@ -88,6 +104,37 @@ export function drawingMarkup(reader: DrawingReader, node: number, depth = 0, re
 	}
 
 	return inner === "" ? `${out}/>` : `${out}>${inner}</a:${name}>`
+}
+
+// Attributes as markup, those whose value is undefined left out.
+export function markupAttributes(values: ReadonlyMap<string, string | undefined>): string {
+	let out = ""
+
+	for (const [key, value] of values) if (value !== undefined) out += ` ${key}="${escapeAttribute(value)}"`
+
+	return out
+}
+
+// The DrawingML fill choices (ECMA-376 §20.1.8 EG_FillProperties).
+export const FILL_ELEMENTS: ReadonlySet<string> = new Set(["noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill"])
+
+// A diagram's background and outline (ECMA-376 §21.4.3.1 bg, §21.4.3.10 whole) in its data model: the bg fill (the
+// last fill it lists; -1 for none) and the whole's a:ln (-1 for none), or undefined when neither draws anything.
+export function diagramBackdropNodes(reader: DrawingReader): { readonly fill: number; readonly line: number } | undefined {
+	const document = reader.document
+	const root = document.documentElement()
+	const bg = reader.child(root, D.Dgm, "bg")
+	const whole = reader.child(root, D.Dgm, "whole")
+	let fill = -1
+
+	for (let child = bg < 0 ? -1 : document.firstChildElement(bg); child >= 0; child = document.nextSiblingElement(child))
+		if (reader.group(child) === D.A && FILL_ELEMENTS.has(document.localName(child))) fill = child
+
+	const line = whole < 0 ? -1 : reader.child(whole, D.A, "ln")
+
+	if ((fill < 0 || document.localName(fill) === "noFill") && line < 0) return undefined
+
+	return { fill, line }
 }
 
 const COLOR_ELEMENTS: ReadonlySet<string> = new Set(["scrgbClr", "srgbClr", "hslClr", "sysClr", "schemeClr", "prstClr"])

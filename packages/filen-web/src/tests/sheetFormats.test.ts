@@ -52,6 +52,40 @@ describe("spreadsheet formats", () => {
 		).toBe("previewSheetReadOnlyOds")
 	})
 
+	it("routes .xlsb as a binary workbook: view-only, offering Save as .xlsx, saying its format", () => {
+		expect(preview.previewCategoryForExtension("xlsb")).toBe("spreadsheet")
+		expect(fileKind.isEditableSpreadsheetExtension("xlsb")).toBe(false)
+		// A rename to .xls changes the file's format, though both open view-only.
+		expect(fileKind.spreadsheetSaveFormat("xlsb")).not.toBe(fileKind.spreadsheetSaveFormat("xls"))
+		expect(sheetKind.sheetKindOf("xlsb", new Uint8Array([0x50, 0x4b, 3, 4]), false)).toEqual({ kind: "xlsb", unnamed: false })
+		expect(sheetKind.isLegacySheetKind("xlsb")).toBe(true)
+		expect(saveAs.savesAsXlsx("xlsb")).toBe(true)
+		expect(saveAs.saveAsXlsxBodyKey("xlsb")).toBe("previewSheetSaveAsXlsxXlsbBody")
+		expect(messages.viewOnlyKey("legacyFormat", "xlsb")).toBe("previewSheetReadOnlyXlsb")
+	})
+
+	it("takes a binary workbook named .xlsx for the .xlsb it is: its note and Save as .xlsx name that format", () => {
+		const kind = sheetKind.openedSheetKind("xlsx", "xlsb")
+
+		expect(kind).toBe("xlsb")
+		expect(saveAs.savesAsXlsx(kind)).toBe(true)
+		expect(saveAs.saveAsXlsxBodyKey(kind)).toBe("previewSheetSaveAsXlsxXlsbBody")
+		expect(
+			messages.readOnlyNoteKey({
+				editable: true,
+				readOnlyReason: undefined,
+				unnamed: false,
+				renamed: false,
+				writability: { state: "viewOnly", reason: "legacyFormat" },
+				kind
+			})
+		).toBe("previewSheetReadOnlyXlsb")
+		// Any other session keeps the kind its name gave (a template, an .xlsm, a sniffed file).
+		expect(sheetKind.openedSheetKind("xltx", "xltx")).toBe("xltx")
+		expect(sheetKind.openedSheetKind("xls", "xls")).toBe("xls")
+		expect(sheetKind.openedSheetKind("xlsx", "xlsx")).toBe("xlsx")
+	})
+
 	it("opens .xltx and .xltm as workbooks, telling them apart from .xlsx and .xlsm", () => {
 		expect(fileKind.spreadsheetFileKind("xltx")).toBe("xlsx")
 		expect(fileKind.spreadsheetFileKind("xltm")).toBe("xlsx")

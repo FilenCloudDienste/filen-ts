@@ -2,7 +2,7 @@ import { useEffect, type RefObject } from "react"
 import type { TFunction } from "i18next"
 import { toast } from "sonner"
 import { EMU_PER_PX } from "@filen/office/core/drawingml"
-import { deleteSlidesOp, insertTextBoxOp, type ShapeRef, type SlideRef } from "@filen/office/core/presentation"
+import { deleteSlidesOp, insertTableOp, insertTextBoxOp, type ShapeRef, type SlideRef } from "@filen/office/core/presentation"
 import type { ClipRequest, PresentationSessionApi } from "@filen/office/dom/presentation"
 import { selectedShapes, shapeOf, slideShapes, type ShapeSelection } from "@filen/office/react/presentation"
 import { isTextField } from "@/features/presentation/components/deckChrome.logic"
@@ -10,18 +10,26 @@ import { insertObject } from "@/features/presentation/components/ribbon/insertOb
 import type { PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
 import type { PresentationEditor } from "@/features/presentation/hooks/usePresentationSession"
 import { blobSink, runPresentationJob } from "@/features/presentation/lib/presentationJobs"
+import { convertedSlides, endConversions } from "@/features/presentation/lib/foreignSlides"
+import { pastedHtml, type PasteFormatting } from "@/features/presentation/lib/pastedHtml"
+import { presentationPool } from "@/features/presentation/lib/presentationEngine"
 import {
 	clipboardPayload,
 	clipboardRefusalKey,
 	clipOfPaste,
 	heldClip,
 	holdClip,
+	pasteChoices,
 	planPaste,
+	pastedParagraphsOp,
+	pastedTableOp,
 	pastedTextOp,
 	releaseClipsOf,
 	type ClipboardScope,
 	type HeldClip,
-	type PastedData
+	type PasteChoice,
+	type PastedData,
+	type SlideTargetFormat
 } from "@/features/presentation/lib/presentationClipboard"
 import { isMacPlatform } from "@/lib/keymap/kbd.logic"
 import { log } from "@/lib/log"
@@ -38,6 +46,9 @@ export interface PresentationClipboardCommands {
 	// The selected objects (on the slide) or slides (in the slide list, or with no object selected); `at`: the menu's own.
 	readonly copy: (cut: boolean, at?: ClipboardScope) => void
 	readonly paste: (at?: ClipboardScope) => void
+	// Paste Special: reads the clipboard inside the press, then asks how to paste what it holds (`ask` shows the
+	// choices and answers with the one taken).
+	readonly pasteSpecial: (ask: (choices: readonly PasteChoice[], paste: (choice: PasteChoice) => void) => void) => void
 	// What the ribbon's Cut and Copy act on now: objects, slides, or nothing.
 	readonly scope: () => ClipboardScope | undefined
 }
@@ -162,10 +173,14 @@ export function usePresentationClipboard({
 	const latest = useLatestRef({ editor, canvas, masterView, selection, slideEditor, takePictures, t })
 	const session = editor.document.session
 
-	// A clip that needs its deck's session (its parts, its slides) goes when the deck closes.
+	// A clip that needs its deck's session (its parts, its slides) goes when the deck closes, and so does a copy of the
+	// deck being made for a paste of its slides.
 	useEffect(
 		() => () => {
-			if (session !== undefined) releaseClipsOf(session)
+			if (session === undefined) return
+
+			releaseClipsOf(session)
+			endConversions(session)
 		},
 		[session]
 	)
@@ -221,7 +236,22 @@ export function usePresentationClipboard({
 		const made = live.clip(request).then(answer => {
 			if (!answer.ok) throw new ClipRefused(answer.refusal)
 
-			return holdClip(answer.clip, live)
+			// Slides go into a deck of another format through their deck's copy in that format, made when they are
+			// pasted there.
+			const convert =
+				answer.clip.kind === "slides"
+					? (refs: readonly SlideRef[], designs: boolean, format: SlideTargetFormat) =>
+							convertedSlides(
+								presentationPool,
+								live,
+								latest.current.editor.document.slides.map(slide => slide.ref),
+								refs,
+								format,
+								designs
+							)
+					: undefined
+
+			return holdClip(answer.clip, live, undefined, convert)
 		})
 		// Decided now, inside the gesture: an item the clipboard is promised must arrive. A lone picture and slides give
 		// other apps a picture too.
@@ -278,7 +308,8 @@ export function usePresentationClipboard({
 		})
 	}
 
-	const pasteClip = async (clip: HeldClip): Promise<void> => {
+	// `keep` "source": slides of another deck keep their own masters (Paste Special).
+	const pasteClip = async (clip: HeldClip, keep: "destination" | "source" = "destination"): Promise<void> => {
 		const { editor: current, canvas, masterView, selection: shapes } = latest.current
 		const live = current.document.session
 		const info = current.document.info
@@ -294,13 +325,28 @@ export function usePresentationClipboard({
 
 		const slide = canvas
 		const render = slide === undefined ? undefined : current.document.renders.get(slide)
-		const plan = await planPaste(clip, {
-			session: live,
-			format: info.format,
-			order: current.document.slides.map(entry => entry.ref),
-			current: current.current,
-			slide,
-			boxes: slideShapes(render).map(shape => shape.xfrm)
+		const made = clip.clip
+		// Slides of a deck of another format wait for its copy in this deck's.
+		const progress =
+			made.kind === "slides" &&
+			clip.source !== live &&
+			info.format !== "ppt" &&
+			(keep === "source" || (made.format !== info.format && made.held === undefined))
+				? toast.loading(latest.current.t("previewPptxClipboardPreparing"))
+				: undefined
+		const plan = await planPaste(
+			clip,
+			{
+				session: live,
+				format: info.format,
+				order: current.document.slides.map(entry => entry.ref),
+				current: current.current,
+				slide,
+				boxes: slideShapes(render).map(shape => shape.xfrm)
+			},
+			keep
+		).finally(() => {
+			if (progress !== undefined) toast.dismiss(progress)
 		})
 
 		if (plan.kind === "refused") {
@@ -324,11 +370,19 @@ export function usePresentationClipboard({
 		if (!(await current.command(plan.op)).ok) withdraw()
 	}
 
-	const pasteData = (data: PastedData | null, at: ClipboardScope): boolean => {
+	// `choice` (Paste Special): how; none, the clip with the slide's theme, else another app's HTML, its text, its
+	// pictures.
+	const pasteData = (data: PastedData | null, at: ClipboardScope, choice?: PasteChoice): boolean => {
 		const own = clipOfPaste(data, heldClip())
 
-		if (own !== undefined) {
+		if (own !== undefined && (choice === undefined || choice === "destination" || choice === "slidesDestination")) {
 			void pasteClip(own)
+
+			return true
+		}
+
+		if (own !== undefined && choice === "slidesSource") {
+			void pasteClip(own, "source")
 
 			return true
 		}
@@ -340,10 +394,41 @@ export function usePresentationClipboard({
 
 		if (ribbon?.info.editable !== true) return false
 
+		if (choice === "picture") {
+			if (images.length === 0) return false
+
+			pictures(images)
+
+			return true
+		}
+
+		const deck = { size: ribbon.info.size, format: ribbon.info.format }
+		const formatting: PasteFormatting | undefined =
+			own !== undefined || choice === "text" ? undefined : choice === "source" ? "source" : "destination"
+		// Another app's HTML: its text as formatted text, a table of it as a table.
+		const content = formatting === undefined ? undefined : pastedHtml(data.html, formatting)
+
+		if (content?.kind === "table") {
+			const rows = content.rows.length
+			const cols = content.rows[0]?.length ?? 0
+
+			void insertObject(ribbon, (slide, id) => {
+				const op = insertTableOp(deck, slide, rows, cols, id)
+
+				return op === undefined ? undefined : pastedTableOp(op, content)
+			})
+
+			return true
+		}
+
+		if (content !== undefined) {
+			void insertObject(ribbon, (slide, id) => pastedParagraphsOp(insertTextBoxOp(deck, slide, id), content.paragraphs))
+
+			return true
+		}
+
 		// Another app's text: a text box on the slide; its pictures (with no text) go in as pictures.
 		if (data.text.trim() !== "") {
-			const deck = { size: ribbon.info.size, format: ribbon.info.format }
-
 			void insertObject(ribbon, (slide, id) => pastedTextOp(insertTextBoxOp(deck, slide, id), data.text))
 
 			return true
@@ -422,6 +507,37 @@ export function usePresentationClipboard({
 				if (pasteData(data, at)) return
 				if (data === null) blocked("V")
 				else if (data.files.some(file => file.type.startsWith("image/"))) latest.current.takePictures(data.files)
+			})
+		},
+		pasteSpecial: ask => {
+			const at = scope() ?? "shapes"
+
+			void readClipboard().then(data => {
+				if (data === null) {
+					blocked("V")
+
+					return
+				}
+
+				const own = clipOfPaste(data, heldClip())
+				const live = latest.current.editor.document.session
+				// Slides of another deck into a PresentationML deck: with its theme or with their own.
+				const slides =
+					own?.clip.kind === "slides" &&
+					own.source !== live &&
+					latest.current.editor.document.info?.format === "pptx" &&
+					!latest.current.masterView
+				const choices = pasteChoices(data, slides ? "slides" : own !== undefined)
+
+				if (choices.length === 0) {
+					toast.error(latest.current.t("previewPptxPasteSpecialNothing"))
+
+					return
+				}
+
+				ask(choices, choice => {
+					if (!pasteData(data, at, choice)) toast.error(latest.current.t("previewPptxClipboardNotHere"))
+				})
 			})
 		}
 	}

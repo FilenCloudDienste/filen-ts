@@ -46,8 +46,9 @@ const SECTIONS: ReadonlySet<string> = new Set([
 	// refused (conditions.ts).
 	"extLst"
 ])
-// Workbook sections (defined names: print areas, checked below).
-const WORKBOOK_SECTIONS: ReadonlySet<string> = new Set(["sheets", "bookViews", "workbookProtection", "definedNames"])
+// Workbook sections (defined names: print areas, checked below; calcPr: the calculation mode, written to settings.xml's
+// AutoCalculate, and precision as shown, to content.xml's table:calculation-settings).
+const WORKBOOK_SECTIONS: ReadonlySet<string> = new Set(["sheets", "bookViews", "workbookProtection", "definedNames", "calcPr"])
 const PRINT_AREA = "_XLNM.PRINT_AREA"
 // Names the writer keeps with what they name: a sheet's print area on its table, its filter's range with its database
 // range.

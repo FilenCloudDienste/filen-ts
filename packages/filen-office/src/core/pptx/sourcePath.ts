@@ -78,26 +78,70 @@ export function resolvePath(document: XmlDocument, path: readonly PathStep[] | u
 	if (root === undefined || node < 0 || document.name(node) !== root.name) return undefined
 
 	for (const step of rest) {
-		let found = -1
-		let ordinal = 0
+		node = childAt(document, node, step)
 
-		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
-			if (document.name(child) !== step.name) continue
-			if (step.id !== undefined && shapeId(document, child) !== step.id) continue
-
-			if (ordinal++ === step.ordinal) {
-				found = child
-
-				break
-			}
-		}
-
-		if (found < 0) return undefined
-
-		node = found
+		if (node < 0) return movedShape(document, path)
 	}
 
 	return node
+}
+
+function childAt(document: XmlDocument, node: number, step: PathStep): number {
+	let ordinal = 0
+
+	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
+		if (document.name(child) !== step.name) continue
+		if (step.id !== undefined && shapeId(document, child) !== step.id) continue
+		if (ordinal++ === step.ordinal) return child
+	}
+
+	return -1
+}
+
+// A shape moved into or out of a group (grouped, ungrouped) has another path in the document written since: it is
+// found by its cNvPr id, unique on a slide (ECMA-376 §19.3.1.12), and the rest of the path is taken from it. An id two
+// elements share (an mc:AlternateContent's branches) finds nothing.
+function movedShape(document: XmlDocument, path: readonly PathStep[]): number | undefined {
+	let anchor = path.length - 1
+
+	while (anchor >= 0 && (path[anchor]?.id === undefined || path[anchor]?.id?.startsWith("cTn:") === true)) anchor--
+
+	const step = path[anchor]
+
+	if (step === undefined) return undefined
+
+	let node = shapesById(document).get(`${step.name} ${step.id ?? ""}`) ?? -1
+
+	for (let k = anchor + 1; k < path.length && node >= 0; k++) node = childAt(document, node, path[k] as PathStep)
+
+	return node < 0 ? undefined : node
+}
+
+// Each shape element of a document by its name and cNvPr id (-1 where two share them), built once per document.
+const shapeIndexes = new WeakMap<XmlDocument, Map<string, number>>()
+
+function shapesById(document: XmlDocument): Map<string, number> {
+	let index = shapeIndexes.get(document)
+
+	if (index !== undefined) return index
+
+	index = new Map()
+
+	for (let node = 0; node < document.count; node++) {
+		if (document.kind(node) !== ELEMENT) continue
+
+		const id = shapeId(document, node)
+
+		if (id === undefined || id.startsWith("cTn:")) continue
+
+		const key = `${document.name(node)} ${id}`
+
+		index.set(key, index.has(key) ? -1 : node)
+	}
+
+	shapeIndexes.set(document, index)
+
+	return index
 }
 
 export function isSourceRef(value: unknown): value is SourceRef {

@@ -3,7 +3,7 @@ import type { DocxPdfPage, DocxPdfRole } from "../../docx/pdf/types"
 import type { DrawingImage } from "../../drawingml/displayList"
 import { MISSING_IMAGE, imageFormat, imageHandling } from "../../drawingml/picture"
 import type { TextLayout } from "../../text/index"
-import type { TextPage } from "../output"
+import type { TextMath, TextPage } from "../output"
 import type { BodySession } from "./body"
 
 // A laid-out body as the docx painters' page data: one page the size of the body's box (turned for vertical
@@ -14,6 +14,8 @@ import type { BodySession } from "./body"
 // An object of a text page that is a picture bullet (objectInts: index into TextPage.images, layer, paragraph); above
 // the docx object kinds.
 export const PICTURE_BULLET_OBJECT = 64
+// An object of a text page that is an equation (objectInts: index into TextPage.maths, layer, paragraph).
+export const MATH_OBJECT = 65
 
 // The picture a picture bullet shows, as a drawing image of its part (looked up by its part name).
 export function bulletImage(part: string): DrawingImage {
@@ -22,12 +24,13 @@ export function bulletImage(part: string): DrawingImage {
 	return { ...MISSING_IMAGE, partName: part, format, handling: imageHandling(format) }
 }
 
-// The objects a body's page carries (picture bullets), OBJECT_FLOATS and OBJECT_INTS per object.
+// The objects a body's page carries (picture bullets, equations), OBJECT_FLOATS and OBJECT_INTS per object.
 export interface PageObjects {
 	readonly floats: Float32Array
 	readonly ints: Int32Array
 	readonly kinds: Uint8Array
 	readonly images: readonly string[]
+	readonly maths?: readonly TextMath[]
 }
 
 export function assemblePage(
@@ -114,7 +117,8 @@ export function pageOf(
 		textEffects: session.effects,
 		decorations: session.decorations.values,
 		links: session.links,
-		...(objects === undefined ? {} : { images: objects.images })
+		...(objects === undefined || objects.images.length === 0 ? {} : { images: objects.images }),
+		...(objects?.maths === undefined ? {} : { maths: objects.maths })
 	}
 }
 

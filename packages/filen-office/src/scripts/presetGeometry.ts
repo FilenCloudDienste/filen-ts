@@ -9,6 +9,7 @@ import {
 	OP_BY_FORMULA,
 	PATH_FILL_NAMES,
 	PATH_NO_STROKE,
+	encodeHandle,
 	encodeSlot,
 	opArity
 } from "../core/drawingml/geometry/program"
@@ -80,12 +81,19 @@ export interface EncodedShape {
 	// Its connection sites (a:cxnLst) in list order, comma-separated, each an x and a y: a decimal slot of the program
 	// (built-in guides, then adjust values, then guides) or "=" and a literal. Empty without a list.
 	readonly sites: string
+	// Its adjust handles (a:ahLst), the program's last section; empty without a list.
+	readonly handles: string
 }
 
-// One shape element -> its encoded program; `mirrorY` turns it upside down (every y read as h - y, the text
-// rectangle's top and bottom swapped). Arcs refuse: their sweeps would have to turn too.
+// One shape element -> its encoded program without its adjust handles; `mirrorY` turns it upside down (every y read
+// as h - y, the text rectangle's top and bottom swapped). Arcs refuse: their sweeps would have to turn too.
 export function encodeShape(document: XmlDocument, shape: number, mirrorY = false): string {
 	return compileShape(document, shape, mirrorY).program
+}
+
+// The program with its adjust handles.
+export function withHandles(encoded: EncodedShape): string {
+	return encoded.handles === "" ? encoded.program : `${encoded.program}|${encoded.handles}`
 }
 
 export function compileShape(document: XmlDocument, shape: number, mirrorY = false): EncodedShape {
@@ -225,6 +233,36 @@ export function compileShape(document: XmlDocument, shape: number, mirrorY = fal
 		return `${site(document.attribute(pos, "x"), false)} ${site(document.attribute(pos, "y"), true)}`
 	})
 	let sites = encodedSites
+	// a:ahLst in list order (§20.1.9.3 ahPolar, §20.1.9.14 ahXY): each handle sets adjust values, within its limits.
+	const handleList = child(document, shape, "ahLst")
+	const handleRef = (token: string | undefined): string | undefined => {
+		if (token === undefined) return undefined
+		if (!adjust.includes(token) || adjust.indexOf(token) % 2 !== 0) throw new Error(`${name}: handle sets ${token}, no adjust value`)
+
+		return token
+	}
+	const limit = (token: string | undefined): string | undefined => (token === undefined ? undefined : argument(token))
+	const handles = (handleList < 0 ? [] : elements(document, handleList)).map(handle => {
+		const polar = document.localName(handle) === "ahPolar"
+
+		if (!polar && document.localName(handle) !== "ahXY") throw new Error(`${name}: unknown handle ${document.localName(handle)}`)
+
+		const pos = child(document, handle, "pos")
+
+		if (pos < 0) throw new Error(`${name}: handle without a position`)
+
+		const attribute = (key: string): string | undefined => document.attribute(handle, key)
+		const [refA, refB, minA, maxA, minB, maxB] = polar
+			? ["gdRefR", "gdRefAng", "minR", "maxR", "minAng", "maxAng"]
+			: ["gdRefX", "gdRefY", "minX", "maxX", "minY", "maxY"]
+
+		return encodeHandle(
+			polar,
+			[handleRef(attribute(refA ?? "")), handleRef(attribute(refB ?? ""))],
+			[limit(attribute(minA ?? "")), limit(attribute(maxA ?? "")), limit(attribute(minB ?? "")), limit(attribute(maxB ?? ""))],
+			[argument(document.attribute(pos, "x")), y(document.attribute(pos, "y"))]
+		)
+	})
 
 	// A site's idx goes with its direction (a:cxn@ang): upside down, the site that faced down faces up and takes the
 	// idx the upward one had.
@@ -243,7 +281,11 @@ export function compileShape(document: XmlDocument, shape: number, mirrorY = fal
 		})
 	}
 
-	return { program: [adjust.join(" "), guides.join(" "), rect.join(" "), paths.join(" ")].join("|"), sites: sites.join(",") }
+	return {
+		program: [adjust.join(" "), guides.join(" "), rect.join(" "), paths.join(" ")].join("|"),
+		sites: sites.join(","),
+		handles: handles.join(" ")
+	}
 }
 
 const FULL_TURN = 21_600_000
@@ -270,26 +312,8 @@ function siteAngle(name: string, token: string | undefined): number {
 	return angle
 }
 
-// The adjust values a shape's polar handles turn (a:ahPolar@gdRefAng, §20.1.9.3): angles, which a SmartArt
-// layout gives in degrees (MS-OI29500 §2.1.1615).
-export function angleAdjusts(document: XmlDocument, shape: number): string[] {
-	const handles = child(document, shape, "ahLst")
-	const adjusts = child(document, shape, "avLst")
-	const names = new Set((adjusts < 0 ? [] : elements(document, adjusts)).map(gd => document.attribute(gd, "name") ?? ""))
-	const out: string[] = []
-
-	for (const handle of handles < 0 ? [] : elements(document, handles)) {
-		const angle = document.localName(handle) === "ahPolar" ? document.attribute(handle, "gdRefAng") : undefined
-
-		if (angle !== undefined && names.has(angle) && !out.includes(angle)) out.push(angle)
-	}
-
-	return out
-}
-
 export interface PresetTables {
 	readonly programs: Map<string, string>
-	readonly angles: Map<string, string[]>
 	readonly sites: Map<string, string>
 }
 
@@ -297,15 +321,16 @@ export function presetTable(definitions: Uint8Array): PresetTables {
 	const document = parseXml(definitions)
 	const root = document.documentElement()
 	const programs = new Map<string, string>()
-	const angles = new Map<string, string[]>()
 	const sites = new Map<string, string>()
 	const add = (name: string, encoded: EncodedShape): void => {
+		const program = withHandles(encoded)
+
 		// upDownArrow is defined twice, identically.
-		if (programs.has(name) && (programs.get(name) !== encoded.program || (sites.get(name) ?? "") !== encoded.sites)) {
+		if (programs.has(name) && (programs.get(name) !== program || (sites.get(name) ?? "") !== encoded.sites)) {
 			throw new Error(`${name} is defined twice, differently`)
 		}
 
-		programs.set(name, encoded.program)
+		programs.set(name, program)
 
 		if (encoded.sites.length > 0) sites.set(name, encoded.sites)
 	}
@@ -316,10 +341,6 @@ export function presetTable(definitions: Uint8Array): PresetTables {
 		const name = document.localName(shape)
 
 		add(name, compileShape(document, shape))
-
-		const angle = angleAdjusts(document, shape)
-
-		if (angle.length > 0) angles.set(name, angle)
 	}
 
 	// ECMA-376 5th edition defines upDownArrow twice and upArrow not at all. PowerPoint's upArrow is downArrow upside
@@ -332,7 +353,7 @@ export function presetTable(definitions: Uint8Array): PresetTables {
 		add("upArrow", compileShape(document, down, true))
 	}
 
-	return { programs, angles, sites }
+	return { programs, sites }
 }
 
 function sorted<T>(table: ReadonlyMap<string, T>): [string, T][] {
@@ -347,11 +368,6 @@ export async function renderTable(tables: PresetTables): Promise<string> {
 		"",
 		"export const PRESET_GEOMETRY: Readonly<Record<string, string>> = {",
 		...sorted(tables.programs).map(([name, encoded]) => `\t${JSON.stringify(name)}: ${JSON.stringify(encoded)},`),
-		"}",
-		"",
-		"// Per preset, the adjust values its polar handles turn (a:ahPolar@gdRefAng): angles.",
-		"export const PRESET_ANGLE_ADJUSTS: Readonly<Record<string, readonly string[]>> = {",
-		...sorted(tables.angles).map(([name, angle]) => `\t${JSON.stringify(name)}: ${JSON.stringify(angle)},`),
 		"}",
 		""
 	].join("\n")

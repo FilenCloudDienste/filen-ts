@@ -20,7 +20,7 @@ export class PropsReader {
 		this.model = partReader(document)
 	}
 
-	// The WordprocessingML and relationship prefix bindings in scope at `node`: only those change what a
+	// The WordprocessingML, relationship and w14 prefix bindings in scope at `node`: only those change what a
 	// container parses to, so equal bytes are shared only between equal bindings. One string per scope map.
 	signature(node: number): string {
 		const scope = this.model.namespaces.inScope(node)
@@ -32,7 +32,7 @@ export class PropsReader {
 			for (const [prefix, uri] of scope) {
 				const group = groupOf(uri)
 
-				if (group === Ns.W || group === Ns.R) bindings.push(`${prefix}=${uri}`)
+				if (group === Ns.W || group === Ns.R || group === Ns.W14) bindings.push(`${prefix}=${uri}`)
 			}
 
 			signature = bindings.sort().join("\u0000")

@@ -2,7 +2,7 @@
 import { describe, expect, it, vi } from "vitest"
 import type { RenderEffects, SlideRender } from "../core/presentation/output"
 import { DrawingList, IDENTITY, ItemKind, type Paint } from "../core/drawingml/displayList"
-import { drawingData } from "../core/presentation/render/slide"
+import { drawingDataOf } from "../core/drawingml/data"
 import { paintSlide, releaseSlidePictures } from "../react/presentation/paint/slide"
 import type { PresentationSessionApi } from "../dom/presentation/protocol"
 import type { DocxTextStyle } from "../core/docx/layout/index"
@@ -157,8 +157,8 @@ describe("slide compositor: pictures a drawing carries as bytes", () => {
 			index: 0,
 			revision: 0,
 			hidden: false,
-			background: drawingData(new DrawingList()),
-			layers: [{ shape: { slide: 1, id: 2 } as never, drawing: drawingData(list), matrix: [1, 0, 0, 1, 0, 0], role: "picture" }],
+			background: drawingDataOf(new DrawingList()),
+			layers: [{ shape: { slide: 1, id: 2 } as never, drawing: drawingDataOf(list), matrix: [1, 0, 0, 1, 0, 0], role: "picture" }],
 			notesText: "",
 			animated: false
 		}

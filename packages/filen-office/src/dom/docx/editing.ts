@@ -15,6 +15,7 @@ import {
 } from "../../core/docx/edit/index"
 import type { DocumentLayout } from "../../core/docx/layout/document"
 import { DocumentEdits, PagedEditor, type PagedEditorOptions } from "../../core/docx/paged/index"
+import { EditAnnotations } from "../../core/docx/paged/annotations"
 import { mediaInUse, releaseUnusedMedia, settleMedia } from "../../core/docx/objects/edit"
 import { compositionMarked, flushComposition } from "../../core/docx/review/track"
 import type { DocxPrepareOptions, DocxPreparedSave, DocxSaveInput, DocxSaveTimings } from "../../core/docx/write/save"
@@ -24,6 +25,9 @@ import { HitTester } from "../../core/text/index"
 import type { XmlDocument } from "../../core/xml/index"
 import { DocxEngine, type DocxEngineOpen, type DocxEngineServices } from "./engine"
 import type { DocxHost } from "./host"
+import { pdfCommentsOf, type DocxPdfMarkup } from "./annotate"
+import { changeBarsOf, markupInfo, type DocxMarkupInfo, type DocxMarkupMode } from "./annotations"
+import { changeBarRgb } from "../../core/docx/pdf/review"
 import type { DocxPdfLive } from "./pdfSnapshot"
 import type { DocxOpenOptions } from "./protocol"
 import { isSealedOfficeFile } from "../../core/encryption/index"
@@ -135,6 +139,9 @@ export interface DocxEditingHost {
 	// them); undefined clears it. `initials`: what comments record for it (w:initials), the user's own; derived
 	// from the name when undefined, none when empty (w:initials is optional). Holds for the document from now on, also before it opened.
 	setAuthor(name: string | undefined, initials?: string): void
+	// The file's name as the app shows it, which FILENAME fields show from their next update; undefined: none
+	// (they keep their results). Holds for the document from now on, also before it opened.
+	setFileName(name: string | undefined): void
 	// Shows tracked changes another way (DocxOpenOptions.view), laid out again in place: no reopen. False
 	// before the editor opened or when the document already shows that view.
 	setView(view: "final" | "markup" | "original"): boolean
@@ -143,9 +150,10 @@ export interface DocxEditingHost {
 	addMedia(chunks: Uint8Array | readonly Uint8Array[], info?: DocxMediaInfo): number | undefined
 	// Gives up a handle addMedia gave that no command will use (the user cancelled, say): its bytes go now.
 	releaseMedia(handle: number): void
-	// The document with its unsaved edits in the Final view, for PDF export (pdfSnapshot.ts): the pages as laid
-	// out when they show that view, else laid out again apart. Undefined before it opened or once closed.
-	pdfSource(signal?: { readonly aborted: boolean }): Promise<DocxPdfLive | undefined>
+	// The document with its unsaved edits for PDF export (pdfSnapshot.ts). Without `markup`, in the Final view: the
+	// pages as laid out when they show that view, else laid out again apart. With it, the pages as shown, and their
+	// comments as notes where the review mode shows comments. Undefined before it opened or once closed.
+	pdfSource(signal?: { readonly aborted: boolean }, markup?: DocxMarkupMode): Promise<DocxPdfLive | undefined>
 }
 
 export interface DocxWritten {
@@ -408,6 +416,7 @@ export function inThreadEditingHost(
 	let proofLocked = 0
 	let author = editing.author
 	let initials: string | undefined
+	let fileName: string | undefined
 	let current: PagedEditor | undefined
 	// Set once the editor is open: how saves slice their work here, and the zipper.
 	let writing: { readonly slicing: Slicing; readonly zipper: DocxZipper } | undefined
@@ -580,6 +589,7 @@ export function inThreadEditingHost(
 			// The name as it is now (setAuthor may have changed it since the host was made).
 			context.identity.author = author
 			context.identity.initials = identityInitials(author, initials)
+			context.fileName = fileName
 
 			if (closed || edits === undefined) return
 
@@ -726,6 +736,11 @@ export function inThreadEditingHost(
 				for (const session of current.sessions) session.invalidate()
 			}
 		},
+		setFileName(name) {
+			fileName = name
+
+			if (current !== undefined) current.body.session.context.fileName = name
+		},
 		setView(view) {
 			return (
 				current?.setView(
@@ -734,8 +749,26 @@ export function inThreadEditingHost(
 			)
 		},
 		addMedia: (chunks, info) => current?.addMedia(chunks, info),
-		pdfSource: async signal =>
-			(await liveEngine?.pdfFinalSource((current?.view ?? RevisionView.Final) === RevisionView.Final, signal)) ?? undefined,
+		pdfSource: async (signal, markup) => {
+			const editor = current
+
+			if (markup === undefined)
+				return (await liveEngine?.pdfFinalSource((editor?.view ?? RevisionView.Final) === RevisionView.Final, signal)) ?? undefined
+
+			const live = liveEngine?.pdfSource()
+
+			if (live === undefined || editor === undefined) return live
+
+			const shown = markupInfo(markup)
+
+			return {
+				...live,
+				view: editor.view,
+				...(shown.comments || shown.changeBars
+					? { markup: { kind: "placed", barColor: changeBarRgb(shown), read: () => editorPdfMarkup(editor, shown) } as const }
+					: {})
+			}
+		},
 		releaseMedia(handle) {
 			const live = saveInput
 
@@ -751,5 +784,27 @@ export function inThreadEditingHost(
 			)
 				live.context.media.release(handle)
 		}
+	}
+}
+
+// What review mode `shown` marks of an editor's document, where its pages (all of them) have it now: its comments
+// as PDF notes (placed where they start; no range is boxed) and the bars beside changed lines (no comment boxed).
+function editorPdfMarkup(editor: PagedEditor, shown: DocxMarkupInfo): DocxPdfMarkup {
+	const live = new EditAnnotations(editor)
+
+	try {
+		const changes = shown.changeBars
+			? live.read(
+					Array.from({ length: editor.pageCount }, (_, page) => page),
+					{ comments: false }
+				)
+			: undefined
+
+		return {
+			comments: shown.comments ? pdfCommentsOf(live.readStarts()) : [],
+			bars: changes === undefined ? new Map() : changeBarsOf(changes.revisions, changes.rectPages, changes.rectFloats)
+		}
+	} finally {
+		live.dispose()
 	}
 }

@@ -109,6 +109,7 @@ function echoHandlers(): { readonly [M in PresentationMethod]: MethodHandler<M> 
 				shape: target,
 				revision: 3,
 				body: fixtureBody(["Slide 1"]),
+				chain: [],
 				resolved: [{ pPr: { algn: "l" }, runs: [{ sz: 4400 }] }],
 				page: fixtureTextPage(["Slide 1"]),
 				layout: fixtureTextLayout(["Slide 1"]),
@@ -153,6 +154,7 @@ function echoHandlers(): { readonly [M in PresentationMethod]: MethodHandler<M> 
 								shape: open,
 								revision: 4,
 								body: fixtureBody(["Slide 1"]),
+								chain: [],
 								resolved: [],
 								page: fixtureTextPage(["Slide 1"]),
 								layout: fixtureTextLayout(["Slide 1"]),
@@ -165,6 +167,8 @@ function echoHandlers(): { readonly [M in PresentationMethod]: MethodHandler<M> 
 		find: (_context, query) => Promise.resolve(new Int32Array([0, 2, 0, 0, query.length, 0])),
 		text: (_context, from, to, maxChars) =>
 			Promise.resolve({ slides: [{ index: from, text: `to ${String(to)}`, notes: "" }], truncated: maxChars < 4 }),
+		outlineText: () =>
+			Promise.resolve([{ index: 0, ref: slideRef(10), revision: 2, title: { id: 2, body: fixtureBody(["Title"]), locked: false } }]),
 		media: (_context, part, media) => {
 			media.postMessage({ part })
 
@@ -186,8 +190,11 @@ function echoHandlers(): { readonly [M in PresentationMethod]: MethodHandler<M> 
 				nodes: [{ id: "a", level: 1, type: "node", text: "A" }],
 				deckDefinitions: []
 			}),
+		smartArtShapes: (_context, _target, names) =>
+			Promise.resolve({ shape: { raw: new TextEncoder().encode(`<p:grpSp name="${names.group}"/>`) }, relationships: [] }),
 		chartData: () => Promise.resolve({ info: null, data: false }),
 		pictureFormat: (_context, target) => Promise.resolve({ crop: { l: target.id, t: 0, r: 0, b: 0 }, adjust: { grayscale: true } }),
+		shapeGeometry: () => Promise.resolve({ kind: "preset", preset: "rect", guides: [] }),
 		timegraph: () => Promise.resolve(timegraph),
 		layers: (_context, _slide, widthPx, plan) =>
 			Promise.resolve(plan.shapes.map(id => ({ shape: id, bitmap: bitmap(widthPx, 10), x: 0, y: 0, width: widthPx, height: 10 }))),
@@ -198,6 +205,7 @@ function echoHandlers(): { readonly [M in PresentationMethod]: MethodHandler<M> 
 			return Promise.resolve({ kind: "written", bytes: 1024, revision: 5, notices: [{ kind: "saveReverted", ops: 0 }] })
 		},
 		commitSaved: (_context, options) => Promise.resolve({ dirty: options.revision < 6 }),
+		setPassword: (_context, password) => Promise.resolve({ ok: true, encrypted: password !== null }),
 		jobsPort: (_context, jobs) => {
 			jobs.postMessage({ serving: true })
 
@@ -215,7 +223,22 @@ function echoHandlers(): { readonly [M in PresentationMethod]: MethodHandler<M> 
 				can: { reply: true, resolve: true }
 			}),
 		outline: (_context, slide) =>
-			Promise.resolve({ slide, revision: 4, shapes: [{ id: 2, name: "Title 1", hidden: false, role: "placeholder" }] })
+			Promise.resolve({ slide, revision: 4, shapes: [{ id: 2, name: "Title 1", hidden: false, role: "placeholder" }] }),
+		notesPage: (_context, slide) =>
+			Promise.resolve({
+				page: { render: fixtureSlideRender(deck, deck.slides.indexOf(slide)), kinds: ["art"] },
+				width: 720,
+				height: 960,
+				slideBox: { x: 120, y: 72, width: 480, height: 270 },
+				slideAfter: 1
+			}),
+		embeddedObjects: () => Promise.resolve([{ part: "ppt/embeddings/oleObject1.bin", name: "Budget.xlsx", executable: false }]),
+		embeddedFile: (_context, part) =>
+			Promise.resolve(
+				part === "ppt/embeddings/oleObject1.bin"
+					? { name: "Budget.xlsx", bytes: new Uint8Array([0x50, 0x4b]), executable: false }
+					: null
+			)
 	}
 }
 
@@ -325,6 +348,15 @@ describe("the presentation protocol", () => {
 			type: "image/png"
 		})
 		expect(await session.call("image", "/ppt/media/missing.png").answer).toBeNull()
+		expect(await session.call("embeddedObjects").answer).toEqual([
+			{ part: "ppt/embeddings/oleObject1.bin", name: "Budget.xlsx", executable: false }
+		])
+		expect(await session.call("embeddedFile", "ppt/embeddings/oleObject1.bin").answer).toEqual({
+			name: "Budget.xlsx",
+			bytes: new Uint8Array([0x50, 0x4b]),
+			executable: false
+		})
+		expect(await session.call("embeddedFile", "ppt/embeddings/missing.bin").answer).toBeNull()
 
 		const mesh = { points: Float32Array.of(0, 0, 1, 0, 0, 1), colors: Uint32Array.of(1, 2, 3), ramp: null }
 		const shaded = await session.call("shade", [mesh], 2, 1024).answer
@@ -338,6 +370,9 @@ describe("the presentation protocol", () => {
 		})
 		expect(await session.call("find", "point", { caseSensitive: true }).answer).toEqual(new Int32Array([0, 2, 0, 0, 5, 0]))
 		expect(await session.call("text", 1, 2, 3).answer).toEqual({ slides: [{ index: 1, text: "to 2", notes: "" }], truncated: true })
+		expect(await session.call("outlineText", new Map([[slideRef(10), 1]])).answer).toEqual([
+			{ index: 0, ref: slideRef(10), revision: 2, title: { id: 2, body: fixtureBody(["Title"]), locked: false } }
+		])
 
 		const media = port()
 		const mediaMessage = new Promise(resolve =>
@@ -364,11 +399,16 @@ describe("the presentation protocol", () => {
 			root: `doc${String(shape.id)}`,
 			nodes: [{ id: "a", text: "A" }]
 		})
+		expect(await session.call("smartArtShapes", shape, { group: "Group", shape: "Shape" }).answer).toEqual({
+			shape: { raw: new TextEncoder().encode('<p:grpSp name="Group"/>') },
+			relationships: []
+		})
 		expect(await session.call("chartData", shape).answer).toEqual({ info: null, data: false })
 		expect(await session.call("pictureFormat", shape).answer).toEqual({
 			crop: { l: shape.id, t: 0, r: 0, b: 0 },
 			adjust: { grayscale: true }
 		})
+		expect(await session.call("shapeGeometry", shape).answer).toEqual({ kind: "preset", preset: "rect", guides: [] })
 		expect(await session.call("timegraph", slideRef(10)).answer).toEqual(timegraph)
 		expect(await session.call("layers", slideRef(10), 1280, { shapes: [2, 3], dpr: 2 }).answer).toMatchObject([
 			{ shape: 2, width: 1280 },
@@ -396,6 +436,8 @@ describe("the presentation protocol", () => {
 				revision: 5
 			}).answer
 		).toEqual({ dirty: true })
+		expect(await session.call("setPassword", "secret").answer).toEqual({ ok: true, encrypted: true })
+		expect(await session.call("setPassword", null).answer).toEqual({ ok: true, encrypted: false })
 
 		const jobs = port()
 
@@ -425,6 +467,16 @@ describe("the presentation protocol", () => {
 			slide: slideRef(10),
 			revision: 4,
 			shapes: [{ id: 2, name: "Title 1", hidden: false, role: "placeholder" }]
+		})
+
+		const notes = await session.call("notesPage", slideRef(10)).answer
+
+		expect(notes).toEqual({
+			page: { render: fixtureSlideRender(deck, 0), kinds: ["art"] },
+			width: 720,
+			height: 960,
+			slideBox: { x: 120, y: 72, width: 480, height: 270 },
+			slideAfter: 1
 		})
 
 		const called = new Set(channel.toWorker.flatMap(message => (message.t === "call" ? [message.method] : [])))
@@ -488,6 +540,7 @@ describe("the presentation protocol", () => {
 			retract: () => session.call("retract", 1).answer,
 			find: () => session.call("find", "x").answer,
 			text: () => session.call("text", 0, 0, 10).answer,
+			outlineText: () => session.call("outlineText").answer,
 			media: () => session.call("media", "/ppt/media/media1.mp4", ports()).answer,
 			registerMedia: () =>
 				session.call("registerMedia", { kind: "range", port: ports(), size: 1, checked: false, name: "a.mp4", type: "video/mp4" })
@@ -496,21 +549,27 @@ describe("the presentation protocol", () => {
 			layers: () => session.call("layers", slideRef(10), 1280, { shapes: [], dpr: 1 }).answer,
 			save: () => session.call("save", { reason: "auto", port: ports() }).answer,
 			commitSaved: () => session.call("commitSaved", { file: { uuid: "u", name: "n" }, port: ports(), size: 1, revision: 1 }).answer,
+			setPassword: () => session.call("setPassword", "secret").answer,
 			image: () => session.call("image", "/ppt/media/image1.png").answer,
 			shade: () =>
 				session.call("shade", [{ points: Float32Array.of(0, 0, 1, 0, 0, 1), colors: Uint32Array.of(1, 2, 3), ramp: null }], 1, 1024)
 					.answer,
 			smartArtPreview: () => session.call("smartArtPreview", { uniqueId: "urn:x", source: "gallery" }, { widthPx: 96 }).answer,
 			smartArtInfo: () => session.call("smartArtInfo", shape).answer,
+			smartArtShapes: () => session.call("smartArtShapes", shape, { group: "Group", shape: "Shape" }).answer,
 			chartData: () => session.call("chartData", shape).answer,
 			pictureFormat: () => session.call("pictureFormat", shape).answer,
+			shapeGeometry: () => session.call("shapeGeometry", shape).answer,
 			jobsPort: () => session.call("jobsPort", ports()).answer,
 			freshParts: () => session.call("freshParts", "pptx", ports()).answer,
 			review: () => session.call("review", slideRef(10)).answer,
-			outline: () => session.call("outline", slideRef(10)).answer
+			outline: () => session.call("outline", slideRef(10)).answer,
+			notesPage: () => session.call("notesPage", slideRef(10)).answer,
+			embeddedObjects: () => session.call("embeddedObjects").answer,
+			embeddedFile: () => session.call("embeddedFile", "ppt/embeddings/oleObject1.bin").answer
 		}
 
-		// Built by their slices: edits (command, undo, redo), saving (save, commitSaved), find, the SmartArt text pane's
+		// Built by their slices: edits (command, undo, redo), saving (save, commitSaved, setPassword), find, the SmartArt text pane's
 		// info, shaded rasters, the jobs port, and registerMedia (it answers a typed MediaRefusal value: this host serves no range sources).
 		const built: ReadonlySet<PresentationMethod> = new Set([
 			"command",
@@ -519,13 +578,17 @@ describe("the presentation protocol", () => {
 			"retract",
 			"save",
 			"commitSaved",
+			"setPassword",
 			"find",
 			"text",
+			"outlineText",
 			"smartArtInfo",
+			"smartArtShapes",
 			"shade",
 			"registerMedia",
 			"chartData",
 			"pictureFormat",
+			"shapeGeometry",
 			"jobsPort",
 			"jobsPort",
 			"freshParts",
@@ -533,7 +596,9 @@ describe("the presentation protocol", () => {
 			"clip",
 			"clipParts",
 			"clipSlides",
-			"outline"
+			"outline",
+			"embeddedObjects",
+			"embeddedFile"
 		])
 
 		for (const method of PRESENTATION_METHODS.filter(method => !built.has(method))) {

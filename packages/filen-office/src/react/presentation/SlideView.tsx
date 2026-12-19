@@ -15,6 +15,9 @@ export interface SlidePaintContext {
 	readonly document: Document
 	readonly session: PresentationSessionApi | undefined
 	readonly signal: { readonly aborted: boolean }
+	// The page the render is drawn on, px, where it is not its background's size: a notes page (its layers at the
+	// notes size, its background at the slide's, stretched over the page as the PDF export draws it).
+	readonly page?: { readonly width: number; readonly height: number }
 }
 
 // The compositor's result. Its root is drawn at slide px; each layer's outermost element carries
@@ -212,6 +215,7 @@ function paintsAlike(a: SlideLayer, b: SlideLayer): boolean {
 		sameValue(a.text, b.text) &&
 		sameValue(a.prompt, b.prompt) &&
 		sameValue(a.effects, b.effects) &&
+		a.effectsOnly === b.effectsOnly &&
 		a.alt === b.alt &&
 		sameRelative(relativeText(a), relativeText(b))
 	)

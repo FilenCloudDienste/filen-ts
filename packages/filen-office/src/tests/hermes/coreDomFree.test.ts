@@ -19,7 +19,10 @@ const MEMBER = new RegExp(`^\\s*(?:\\??\\.\\s*|(?:\\?\\.\\s*)?\\[\\s*["'\`])(${N
 const CAST = /\(\s*globalThis\s+as\b/g
 const DESTRUCTURED = /=\s*\(?\s*globalThis\b/g
 // Allowed reads: [file relative to core, global].
-const ALLOWED: readonly (readonly [string, string])[] = [["docx/forms/dates.ts", "navigator"]]
+const ALLOWED: readonly (readonly [string, string])[] = [
+	["docx/forms/dates.ts", "navigator"],
+	["sheet/formula/functions/info.ts", "navigator"]
+]
 
 function sources(dir: string): string[] {
 	return readdirSync(dir, { withFileTypes: true, recursive: true })

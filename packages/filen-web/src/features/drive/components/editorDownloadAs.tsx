@@ -1,7 +1,8 @@
-import { createContext, use, type ReactNode } from "react"
+import type { ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
 import { type DriveItem } from "@/features/drive/lib/item"
+import { DownloadAsItemContext, useDownloadAsItem } from "@/features/drive/lib/downloadAsItem"
 import { DOWNLOAD_AS_TARGETS, downloadAsTargets } from "@/features/drive/lib/downloadAs.logic"
 import { startDownloadAs, type LiveConversion, type LiveFile, type LivePresentation } from "@/features/drive/lib/downloadAs"
 import { usePreviewAccessMode, usePreviewCacheScope, usePreviewDownloadable } from "@/features/preview/lib/accessMode"
@@ -12,8 +13,6 @@ export type { LiveConversion, LiveFile, LivePresentation }
 // menu makes them (lib/downloadAs.ts) from the saved file, or from the open workbook's or presentation's session where
 // the viewer hands one (`live`, `livePresentation`: unsaved edits included, nothing read again). The viewer provides
 // the file; offered only where it may be downloaded.
-
-const DownloadAsItemContext = createContext<DriveItem | null>(null)
 
 export function DownloadAsItemProvider({ item, children }: { item: DriveItem; children: ReactNode }) {
 	return <DownloadAsItemContext value={item}>{children}</DownloadAsItemContext>
@@ -34,7 +33,7 @@ export function EditorDownloadAsItems({
 	first?: boolean
 }) {
 	const { t } = useTranslation("drive")
-	const item = use(DownloadAsItemContext)
+	const item = useDownloadAsItem()
 	// Where the file may be downloaded (a public link's page downloads it through its own button: no host Download).
 	const downloadable = usePreviewDownloadable()
 	const accessMode = usePreviewAccessMode()

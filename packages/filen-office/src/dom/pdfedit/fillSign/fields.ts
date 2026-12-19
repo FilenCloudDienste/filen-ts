@@ -1,14 +1,15 @@
 import type { PDFDocument, PDFObject, PDFPage, PDFWidget } from "mupdf"
 import type { PdfPageRect } from "../../../core/pdfedit/visualSignature"
-import { deref, lazyPages, MAX_FIELD_DEPTH, MAX_FIELDS } from "../fields"
+import { deref, lazyPages, MAX_FIELD_DEPTH, MAX_FIELDS, ref } from "../fields"
+import { committedText, FormPages, redrawField, reformatForm, showTextValue } from "./formScripts"
 
 // AcroForm fields of an open MuPDF document: what a field overlay shows (kind, value, flags, options, the /TU
 // label) and the value setters a form edit applies. Each setter changes one field and regenerates the appearance
 // of every widget of that field (a field may have widgets on several pages: a radio group, a repeated name); it
 // returns the pages it touched so the caller re-renders only those. Journal operations are the caller's: one
 // setter call is one form edit. A password field (PDF 32000-1 §12.7.4.3: its value should not be stored) is never
-// filled here: its value would be written into the file. Scripts never run (the session disables JavaScript): calculated fields keep their
-// last value, which pdfFormScripts reports.
+// filled here: its value would be written into the file. Scripts never run (the session disables JavaScript): a text
+// field's standard helper actions are done without them (formScripts.ts); any other script is left unrun.
 
 export type PdfFieldKind = "text" | "checkbox" | "radio" | "combo" | "list" | "button" | "signature"
 
@@ -64,7 +65,8 @@ export type PdfFieldValue =
 	| { readonly kind: "radio" }
 	| { readonly kind: "choice"; readonly values: readonly string[] }
 
-export type PdfFieldRefusal = "readOnly" | "password" | "wrongKind" | "notAnOption" | "notFound"
+// invalid: the field's keystroke or validate action (a standard helper) refuses the value.
+export type PdfFieldRefusal = "readOnly" | "password" | "wrongKind" | "notAnOption" | "notFound" | "invalid"
 
 // A setter refused: nothing changed.
 export class PdfFieldError extends Error {
@@ -250,7 +252,38 @@ export function resolverOf(document: PDFDocument, pageOf: PdfPageResolver | unde
 	return pageObject => pages().get(pageObject)
 }
 
-// Regenerates the appearance of every widget of `widget`'s field; the pages touched, `pageIndex0` first.
+// The page whose /Annots lists each annotation, by object number: where a widget is when its /P is missing or wrong
+// (/P is optional, ISO 32000-1 Table 164). Built on the first lookup of a call, bounded.
+export function lazyAnnotPages(document: PDFDocument): () => Map<number, number> {
+	let pages: Map<number, number> | null = null
+
+	return () => {
+		if (pages === null) {
+			const found = new Map<number, number>()
+			const count = document.countPages()
+			let scanned = 0
+
+			for (let index = 0; index < count && scanned < MAX_FIELDS; index++) {
+				const annots = deref(ref(document.findPage(index), "Annots"))
+
+				if (!annots.isArray()) continue
+
+				for (let at = 0; at < annots.length && scanned < MAX_FIELDS; at++, scanned++) {
+					const entry = annots.get(at)
+
+					if (entry.isIndirect() && !found.has(entry.asIndirect())) found.set(entry.asIndirect(), index)
+				}
+			}
+
+			pages = found
+		}
+
+		return pages
+	}
+}
+
+// Regenerates the appearance of every widget of `widget`'s field (a text field's in its format action's text); the
+// pages touched, `pageIndex0` first.
 export function refreshField(
 	document: PDFDocument,
 	page: PDFPage,
@@ -258,35 +291,13 @@ export function refreshField(
 	widget: PDFWidget,
 	pageOf: PdfPageResolver
 ): number[] {
-	const pages = new Set<number>([pageIndex0])
-	const own = widget.getObject().asIndirect()
+	const pages = new FormPages(document, pageOf, { page, index: pageIndex0 })
 
-	widget.update()
-
-	for (const number of siblingWidgets(widget.getObject())) {
-		if (number === own) continue
-
-		const pageObject = document.newIndirect(number).resolve().get("P")
-		const index = pageObject.isIndirect() ? pageOf(pageObject.asIndirect()) : undefined
-
-		if (index === undefined) continue
-
-		// A page loaded here is closed again: MuPDF keeps a page open while a wrapper of it lives.
-		const target = index === pageIndex0 ? page : document.loadPage(index)
-
-		try {
-			const other = findWidget(target, number)
-
-			if (other !== null) {
-				other.update()
-				pages.add(index)
-			}
-		} finally {
-			if (target !== page) target.destroy()
-		}
+	try {
+		return redrawField(document, { widget, index: pageIndex0 }, pages)
+	} finally {
+		pages.close()
 	}
-
-	return [...pages]
 }
 
 // Text clipped to the field's maximum length (code points, so a surrogate pair is never split); a single-line field
@@ -357,8 +368,22 @@ export function setFieldValue(
 
 	switch (value.kind) {
 		case "text": {
-			if (field.kind === "text") widget.setTextValue(clipFieldText(field, value.text))
-			else if (field.kind === "combo" && field.editable) widget.setChoiceValue(value.text)
+			if (field.kind === "text") {
+				const target = fieldOf(widget.getObject())
+				const pages = new FormPages(document, pageOf, { page, index: pageIndex0 })
+
+				try {
+					const text = committedText(target, clipFieldText(field, value.text), pages.scripts)
+
+					if (text === null) throw new PdfFieldError("invalid")
+
+					return showTextValue(document, target, text, pages, { widget, index: pageIndex0 })
+				} finally {
+					pages.close()
+				}
+			}
+
+			if (field.kind === "combo" && field.editable) widget.setChoiceValue(value.text)
 			else throw new PdfFieldError("wrongKind")
 
 			break
@@ -393,6 +418,7 @@ export function setFieldValue(
 // loaded).
 function widgetPages(document: PDFDocument, pageOf: PdfPageResolver): Map<number, Set<number>> {
 	const fields = deref(document.getTrailer().get("Root", "AcroForm", "Fields"))
+	const annotPages = lazyAnnotPages(document)
 	const byPage = new Map<number, Set<number>>()
 	const seen = new Set<number>()
 	const visit = (node: PDFObject, depth: number): void => {
@@ -412,10 +438,12 @@ function widgetPages(document: PDFDocument, pageOf: PdfPageResolver): Map<number
 			return
 		}
 
-		const pageObject = dict.get("P")
-		const page = pageObject.isIndirect() ? pageOf(pageObject.asIndirect()) : undefined
+		if (!node.isIndirect()) return
 
-		if (page !== undefined && node.isIndirect()) {
+		const pageObject = dict.get("P")
+		const page = (pageObject.isIndirect() ? pageOf(pageObject.asIndirect()) : undefined) ?? annotPages().get(node.asIndirect())
+
+		if (page !== undefined) {
 			const set = byPage.get(page) ?? new Set<number>()
 
 			set.add(node.asIndirect())
@@ -428,27 +456,55 @@ function widgetPages(document: PDFDocument, pageOf: PdfPageResolver): Map<number
 	return byPage
 }
 
-// Clear form: every field back to its default value (/DV, else empty), appearances regenerated. Returns the pages
-// touched.
+// Clear form: every field back to its default value (/DV, else empty), appearances regenerated (a default value in its
+// format action's text). Returns the pages touched.
 export function resetForm(document: PDFDocument, pageOf?: PdfPageResolver): number[] {
 	// No field list: every field (an empty list resets nothing).
 	document.resetForm(document.newNull(), true)
 
-	const byPage = widgetPages(document, resolverOf(document, pageOf))
+	const resolve = resolverOf(document, pageOf)
+	const byPage = widgetPages(document, resolve)
+	const touched = new Set<number>()
+	const missed: number[] = []
 
 	for (const [index, widgets] of byPage) {
 		const page = document.loadPage(index)
+		const left = new Set(widgets)
 
 		try {
 			for (const widget of page.getWidgets()) {
-				if (widgets.has(widget.getObject().asIndirect())) widget.update()
+				if (left.delete(widget.getObject().asIndirect())) widget.update()
 			}
 		} finally {
 			page.destroy()
 		}
+
+		if (left.size < widgets.size) touched.add(index)
+
+		missed.push(...left)
 	}
 
-	return [...byPage.keys()].sort((a, b) => a - b)
+	// A widget its /P puts on a page that does not list it.
+	if (missed.length > 0) {
+		const pages = new FormPages(document, resolve)
+
+		try {
+			for (const number of missed) {
+				const found = pages.widget(number)
+
+				if (found === null) continue
+
+				found.widget.update()
+				touched.add(found.index)
+			}
+		} finally {
+			pages.close()
+		}
+	}
+
+	for (const index of reformatForm(document, resolve)) touched.add(index)
+
+	return [...touched].sort((a, b) => a - b)
 }
 
 // Required fields without a value, for the warning on save (never a refusal). Fields that cannot be filled here

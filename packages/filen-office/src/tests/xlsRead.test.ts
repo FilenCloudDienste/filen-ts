@@ -5,7 +5,9 @@ import { decompileFormula, type FormulaNames } from "../core/xls/formula"
 import { XlsReadError, xlsToXlsx } from "../core/xls/index"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { xlsFile, xlsLabel, xlsNumber, xlsRecord, xlsWorkbookStream } from "./encryption/xls"
-import { IMMEDIATE, firstTile, openFixture, tileEntry } from "./sheetSessionFixtures"
+import { axisEntryAt } from "../core/sheet/axisRuns"
+import { AxisFlag, type SheetAxisLayout } from "../core/sheet/protocol"
+import { IMMEDIATE, changeOf, firstTile, openFixture, savedBytes, tileEntry } from "./sheetSessionFixtures"
 
 // Excel 97–2003 workbooks ([MS-XLS] BIFF8) read into an .xlsx: formulas from their parsed tokens, cell formats,
 // sizes, names, notes, hyperlinks and view settings, built record by record.
@@ -236,6 +238,26 @@ describe("BIFF8 formula tokens", () => {
 		// A reference into another workbook (an XTI the names do not know) and a macro command (fCeFunc).
 		expect(decompileFormula(Uint8Array.from([0x3a, ...u16(3), ...u16(0), ...u16(0)]), new Uint8Array(0), NO_NAMES)).toBeUndefined()
 		expect(decompileFormula(Uint8Array.from([0x42, 0, ...u16(0x8001)]), new Uint8Array(0), NO_NAMES)).toBeUndefined()
+	})
+
+	it("fills a shared formula's 3-D references down from its first cell, and reads a plain formula's as they stand", () => {
+		const other: FormulaNames = { ...NO_NAMES, sheet: ixti => (ixti === 0 ? "Other!" : undefined) }
+		// PtgRef3d: one row down, same column (both relative); PtgArea3d: rows 0 to +2 relative, columns $A to $B.
+		const down = Uint8Array.from([0x3a, ...u16(0), ...u16(1), ...u16(0xc000)])
+		const block = Uint8Array.from([0x3b, ...u16(0), ...u16(0), ...u16(2), ...u16(0x8000), ...u16(0x8001)])
+
+		expect(decompileFormula(down, new Uint8Array(0), other, { row: 4, col: 2 })).toBe("Other!C6")
+		expect(decompileFormula(block, new Uint8Array(0), other, { row: 4, col: 2 })).toBe("Other!$A5:$B7")
+		// Past the last row, an offset wraps around the grid, as a PtgRefN's does.
+		expect(
+			decompileFormula(Uint8Array.from([0x3a, ...u16(0), ...u16(0xffff), ...u16(0xc000)]), new Uint8Array(0), other, {
+				row: 0,
+				col: 0
+			})
+		).toBe("Other!A65536")
+		// A cell's own formula: a RgceLoc, the row and column themselves.
+		expect(decompileFormula(down, new Uint8Array(0), other)).toBe("Other!A2")
+		expect(decompileFormula(block, new Uint8Array(0), other)).toBe("Other!$A1:$B3")
 	})
 })
 
@@ -728,5 +750,84 @@ describe("an .xls's array formulas, data tables and what it leaves out", () => {
 		expect(files["xl/worksheets/_rels/sheet1.xml.rels"]).toContain('Target="../../a.xls"')
 		expect(files["xl/worksheets/sheet1.xml"]?.match(/<hyperlink /g)?.length).toBe(1)
 		expect(lossy).toEqual([{ kind: "other", count: 1, sheets: ["S"] }])
+	})
+})
+
+function axisFlags(layout: SheetAxisLayout, index: number): number {
+	const k = axisEntryAt(layout, index)
+
+	return k < 0 ? 0 : (layout.flags[k] ?? 0)
+}
+
+describe("an .xls's row and column groups", () => {
+	// ROW: rw, colMic, colMac, miyRw, reserved, unused, flags (outline level 0-2, fCollapsed 0x10, fDyZero 0x20,
+	// fUnsynced 0x40, 0x100 always set), ixfe.
+	const row = (index: number, flags: number): Uint8Array =>
+		record(0x0208, [...u16(index), ...u16(0), ...u16(1), ...u16(300), ...u16(0), ...u16(0), ...u16(0x100 | flags), ...u16(15)])
+	// COLINFO: colFirst, colLast, coldx, ixfe, flags (fHidden 0x01, level 8-10, fCollapsed 0x1000), reserved.
+	const col = (index: number, flags: number): Uint8Array =>
+		record(0x007d, [...u16(index), ...u16(index), ...u16(10 * 256), ...u16(0), ...u16(flags), ...u16(0)])
+	const records = [
+		// WSBOOL: summaries above and left (fRowSumsBelow 0x40, fColSumsRight 0x80 clear).
+		record(0x0081, u16(0x0401)),
+		col(1, 0x0100 | 0x01),
+		col(2, 0x0200 | 0x01),
+		col(0, 0x1000),
+		row(0, 0x10),
+		row(1, 0x01 | 0x20 | 0x40),
+		row(2, 0x02 | 0x20 | 0x40)
+	]
+
+	it("keeps levels, collapsed groups and summary placement, and the outline depths", async () => {
+		const sheet =
+			parts((await xlsToXlsx(await xlsFile(xlsWorkbookStream([{ name: "S", records }])))).xlsx)["xl/worksheets/sheet1.xml"] ?? ""
+
+		expect(sheet).toContain('<outlinePr summaryBelow="0" summaryRight="0"/>')
+		expect(sheet).toMatch(/<sheetFormatPr [^>]*outlineLevelRow="2" outlineLevelCol="2"\/>/)
+		expect(sheet).toMatch(/<row r="1"[^>]* collapsed="1"/)
+		expect(sheet).toMatch(/<row r="2"[^>]* hidden="1" outlineLevel="1"/)
+		expect(sheet).toMatch(/<row r="3"[^>]* hidden="1" outlineLevel="2"/)
+		expect(sheet).toMatch(/<col min="1" max="1" [^>]*collapsed="1"\/>/)
+		expect(sheet).toMatch(/<col min="3" max="3" [^>]*hidden="1"[^>]* outlineLevel="2"\/>/)
+	})
+
+	it("opens with its groups collapsed and expands them as an .xlsx group", async () => {
+		const { session, info } = await openFixture((await xlsToXlsx(await xlsFile(xlsWorkbookStream([{ name: "S", records }])))).xlsx)
+
+		try {
+			const id = info.sheets[0]!.id
+			const layout = await session.layout(id)
+
+			expect(layout.summaryAbove).toBe(true)
+			expect(layout.summaryLeft).toBe(true)
+			expect((axisFlags(layout.rows, 1) & AxisFlag.OUTLINE_MASK) >> AxisFlag.OUTLINE_SHIFT).toBe(1)
+			expect((axisFlags(layout.rows, 2) & AxisFlag.OUTLINE_MASK) >> AxisFlag.OUTLINE_SHIFT).toBe(2)
+			expect(axisFlags(layout.rows, 1) & AxisFlag.HIDDEN).not.toBe(0)
+			expect(axisFlags(layout.cols, 2) & AxisFlag.HIDDEN).not.toBe(0)
+
+			const level = changeOf(
+				await session.command({ type: "axis.outline", sheet: id, axis: "rows", edit: { op: "level", level: 3 } })
+			)
+			const rows = level.layouts[0]?.layout.rows
+
+			expect(rows === undefined ? -1 : axisFlags(rows, 1) & AxisFlag.HIDDEN).toBe(0)
+			expect(rows === undefined ? -1 : axisFlags(rows, 2) & AxisFlag.HIDDEN).toBe(0)
+
+			changeOf(
+				await session.command({
+					type: "axis.outline",
+					sheet: id,
+					axis: "cols",
+					edit: { op: "ungroup", spans: [{ start: 1, end: 2 }] }
+				})
+			)
+
+			const saved = parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
+
+			expect(saved).toMatch(/<sheetFormatPr [^>]*outlineLevelCol="1"/)
+			expect(saved).not.toMatch(/<row r="2"[^>]* hidden="1"/)
+		} finally {
+			session.close()
+		}
 	})
 })

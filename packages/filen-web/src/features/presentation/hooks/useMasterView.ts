@@ -5,6 +5,7 @@ import {
 	insertPlaceholderOp,
 	newLayoutName,
 	toggleFootersOps,
+	toggleTextOp,
 	toggleTitleOp,
 	type SlideRef
 } from "@filen/office/core/presentation"
@@ -145,15 +146,21 @@ export function useMasterView({
 
 			void editor.command(insertPlaceholderOp(info, render, kind))
 		},
+		// A master's placeholders take the default master's boxes (they inherit none).
 		toggleTitle: () => {
-			if (level?.kind !== "layout" || render === undefined) return
+			if (level === undefined || render === undefined || info === undefined) return
 
-			void editor.command(toggleTitleOp(render))
+			void editor.command(toggleTitleOp(render, level.kind === "master" ? info : undefined))
+		},
+		toggleText: () => {
+			if (level?.kind !== "master" || render === undefined || info === undefined) return
+
+			void editor.command(toggleTextOp(render, info))
 		},
 		toggleFooters: () => {
-			if (level?.kind !== "layout" || render === undefined) return
+			if (level === undefined || render === undefined || info === undefined) return
 
-			void editor.run(toggleFootersOps(render, fieldId))
+			void editor.run(toggleFootersOps(render, fieldId, level.kind === "master" ? info : undefined))
 		}
 	}
 }

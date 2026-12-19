@@ -3,15 +3,12 @@ import { useTranslation } from "react-i18next"
 import { LayoutTemplateIcon } from "lucide-react"
 import { MasterRail, type PresentationDocument, type PresentationStore } from "@filen/office/react/presentation"
 import { CloseMasterViewButton } from "@/features/presentation/components/ribbon/slideMaster"
-import { RAIL_THUMB_WIDTH } from "@/features/presentation/components/slideRail"
+import { RAIL_CHROME, RAIL_THUMB_WIDTH } from "@/features/presentation/components/slideRail"
 import type { PresentationMasterView } from "@/features/presentation/hooks/usePresentationSession"
 import { levelLabel, type MasterLevel } from "@/features/presentation/lib/masterView"
 
 // The Slide Master view's frame: the rail of masters and layouts beside the slide, and the bar over the slide that
 // says what is edited and closes the view.
-
-// What a rail item adds to its thumbnail, and the rail's border (as the slide rail's).
-const RAIL_ITEM_CHROME = 4 + 21 + 6 + 8 + 1
 
 export function PresentationMasterRail({
 	document,
@@ -41,7 +38,7 @@ export function PresentationMasterRail({
 			}}
 			data-preview-surface
 			className="h-full shrink-0 border-r border-border"
-			style={{ width: RAIL_THUMB_WIDTH + RAIL_ITEM_CHROME + gutter }}
+			style={{ width: RAIL_THUMB_WIDTH + RAIL_CHROME + gutter }}
 		>
 			<MasterRail
 				items={levels.map(level => ({ ref: level.ref, kind: level.kind, label: levelLabel(t, level) }))}

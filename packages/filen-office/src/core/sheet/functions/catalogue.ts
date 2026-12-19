@@ -22,8 +22,7 @@
 //   "plugin" for those the app's own engine plugins add (core/sheet/formula/functions); "missing" for the rest, whose
 //   result in the file is kept until a plugin adds them. (A few "hyperformula" functions are replaced by a plugin
 //   where the engine's own differs from Excel: they stay "hyperformula".)
-// - Still "missing", each with its reason: CELL and INFO answer about the running Excel and its window (file name,
-//   directory, operating system, a cell's width and format code as shown there); FORECAST.ETS and its CONFINT,
+// - Still "missing", each with its reason: FORECAST.ETS and its CONFINT,
 //   SEASONALITY and STAT variants are Excel's own fit of exponential triple smoothing, whose parameter search
 //   Microsoft does not publish; LEFTB, LENB, MIDB, RIGHTB, REPLACEB, FINDB and SEARCHB count bytes only under a
 //   double-byte default language of the installation that saved the file, which a file does not record. A formula
@@ -139,7 +138,7 @@ const ROWS: readonly Row[] = [
 	["CEILING", "compatibility", "number significance", "hyperformula"],
 	["_xlfn.CEILING.MATH", "math", "number [significance] [mode]", "hyperformula"],
 	["_xlfn.CEILING.PRECISE", "math", "number [significance]", "hyperformula"],
-	["CELL", "information", "info_type [reference]", "missing", { volatility: "arguments" }],
+	["CELL", "information", "info_type [reference]", "plugin", { volatility: "arguments" }],
 	["CHAR", "text", "number", "hyperformula"],
 	["CHIDIST", "compatibility", "x deg_freedom", "hyperformula"],
 	["CHIINV", "compatibility", "probability deg_freedom", "hyperformula"],
@@ -344,7 +343,7 @@ const ROWS: readonly Row[] = [
 	["_xlfn.IMTAN", "engineering", "inumber", "hyperformula"],
 	["INDEX", "lookup", "reference row_num [column_num] [area_num]", "hyperformula"],
 	["INDIRECT", "lookup", "ref_text [a1]", "plugin", { volatility: "always" }],
-	["INFO", "information", "type_text", "missing", { volatility: "arguments" }],
+	["INFO", "information", "type_text", "plugin", { volatility: "arguments" }],
 	["INT", "math", "number", "hyperformula"],
 	["INTERCEPT", "statistical", "known_ys known_xs", "plugin"],
 	["INTRATE", "financial", "settlement maturity investment redemption [basis]", "plugin"],

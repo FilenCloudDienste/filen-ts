@@ -96,6 +96,28 @@ export const previewPptxRibbon = {
 	previewPptxEditorKeyPasteFormat: "Paste formatting (presentations)",
 	/** Presentation editor — ribbon tab shown only in the Slide Master view: editing the masters and layouts slides are built on */
 	previewPptxRibbonTabSlideMaster: "Slide Master",
+	/** Presentation editor — View tab group switching between the Normal, Outline and Slide Sorter views (PowerPoint's View ▸ Presentation Views) */
+	previewPptxRibbonPresentationViews: "Presentation Views",
+	/** Presentation editor — View tab button: the slide with the slide list beside it (PowerPoint's Normal view) */
+	previewPptxRibbonNormalView: "Normal",
+	/** Presentation editor — View tab button: every slide's title and body text as one editable outline beside the slide (PowerPoint's Outline View) */
+	previewPptxRibbonOutlineView: "Outline View",
+	/** Presentation editor — View tab button: every slide as a grid of thumbnails to reorder, select and section (PowerPoint's Slide Sorter) */
+	previewPptxRibbonSlideSorter: "Slide Sorter",
+	/** Presentation editor — accessible name of the Slide Sorter's grid of slides */
+	previewPptxSorterLabel: "Slide Sorter",
+	/** Presentation editor — accessible name of the Outline view's list of slides */
+	previewPptxOutlineLabel: "Outline",
+	/** Presentation editor — Outline view: accessible name of a slide's title field; {{slide}} is the slide number */
+	previewPptxOutlineTitleLabel: "Slide {{slide}} title",
+	/** Presentation editor — Outline view: accessible name of a slide's body text field (one line per paragraph, Tab and Shift+Tab change a line's level); {{slide}} is the slide number */
+	previewPptxOutlineBodyLabel: "Slide {{slide}} text",
+	/** Presentation editor — Outline view: shown in place of the title of a slide whose layout has no title placeholder */
+	previewPptxOutlineNoTitle: "No title",
+	/** Presentation editor — Outline view: shown while the slides' text is read */
+	previewPptxOutlineLoading: "Reading the slides…",
+	/** Presentation editor — Outline view: shown when the slides' text could not be read */
+	previewPptxOutlineFailed: "The slides' text could not be read.",
 	/** Presentation editor — View tab group holding the Slide Master button */
 	previewPptxRibbonMasterViews: "Master Views",
 	/** Presentation editor — View tab button: opens the Slide Master view, where the masters and layouts of the deck are edited (PowerPoint's View ▸ Slide Master) */
@@ -128,9 +150,11 @@ export const previewPptxRibbon = {
 	previewPptxRibbonPlaceholderSmartArt: "SmartArt",
 	/** Presentation editor — Insert Placeholder menu item: a placeholder for a video or audio clip */
 	previewPptxRibbonPlaceholderMedia: "Media",
-	/** Presentation editor — Slide Master tab toggle: whether the selected layout has a title placeholder */
+	/** Presentation editor — Slide Master tab toggle: whether the selected layout or master has a title placeholder */
 	previewPptxRibbonLayoutTitleToggle: "Title",
-	/** Presentation editor — Slide Master tab toggle: whether the selected layout has the date, footer and slide number placeholders */
+	/** Presentation editor — Slide Master tab toggle, shown on a master: whether the master has its body text placeholder */
+	previewPptxRibbonMasterTextToggle: "Text",
+	/** Presentation editor — Slide Master tab toggle: whether the selected layout or master has the date, footer and slide number placeholders */
 	previewPptxRibbonLayoutFootersToggle: "Footers",
 	/** Presentation editor — Slide Master tab button and the view's bar button: back to the slides (PowerPoint's Close Master View) */
 	previewPptxRibbonCloseMasterView: "Close Master View",

@@ -516,6 +516,11 @@ export interface XlsxCalcProperties {
 	readonly iterate: boolean
 	readonly iterateCount: number
 	readonly iterateDelta: number
+	// calcPr fullPrecision (§18.2.2): false calculates with each number as its cell's format shows it ("Set precision as
+	// displayed").
+	readonly fullPrecision: boolean
+	// calcPr calcOnSave (§18.2.2): under manual calculation, what waits is calculated before a save.
+	readonly calcOnSave: boolean
 }
 
 export interface XlsxWorkbookProtection {

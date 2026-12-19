@@ -12,8 +12,11 @@ import {
 import { MAX_COMMENT_CHARS, MAX_RECTS, dateOf, preview } from "../../core/docx/model/comments"
 import { Ns } from "../../core/docx/model/namespaces"
 import { FRAGMENT_FLOATS, FRAGMENT_INTS, HitTester, LINE_FLOATS, LINE_INTS, LineInt, type StyleTable } from "../../core/text/index"
+import type { DocxPdfComment } from "../../core/docx/pdf/types"
 import {
 	EMPTY_ANNOTATIONS,
+	RECT_FLOATS,
+	changeBarsOf,
 	type DocxAnnotations,
 	type DocxComment,
 	type DocxCommentRun,
@@ -698,64 +701,156 @@ function xAt(page: PageDisplayList, line: number, offset: number): number {
 	return x
 }
 
-// `styles`: the layout's text styles, to place positions inside lines exactly (by measuring).
-export function collectAnnotations(
+// Where a comment's range (anchor row `row`, -1 for none) starts or ends as laid out: its reference stands in for a
+// missing marker.
+function commentPosition(model: DocxModel, annotator: Annotator, row: number, side: "start" | "end"): Position | undefined {
+	if (row < 0) return undefined
+
+	const anchors = model.commentAnchors
+	const part = (side === "start" ? anchors.startPart[row] : anchors.endPart[row]) ?? -1
+
+	if (part >= 0) return annotator.position(part, (side === "start" ? anchors.startItem[row] : anchors.endItem[row]) ?? -1, side)
+
+	const referencePart = anchors.referencePart[row] ?? -1
+
+	return referencePart >= 0 ? annotator.position(referencePart, anchors.referenceItem[row] ?? -1, side) : undefined
+}
+
+function commentParagraphsOf(model: DocxModel, storyIndex: number): DocxCommentRun[][] {
+	const story = model.stories[storyIndex]
+	const part = story === undefined ? undefined : model.parts[story.part]
+
+	return part === undefined || story === undefined ? [] : commentParagraphs(part, story.item)
+}
+
+// A comment's text as plain text, a line per paragraph.
+export function commentPlainText(paragraphs: readonly (readonly DocxCommentRun[])[]): string {
+	return paragraphs.map(runs => runs.map(run => run.text).join("")).join("\n")
+}
+
+// Replies are followed up to this many comments to the first laid out.
+const MAX_THREAD_DEPTH = 64
+
+interface NotePlace {
+	readonly page: number
+	readonly x: number
+	readonly y: number
+}
+
+// Comments (`count`, in document order) as PDF notes: each where its commented text starts (`place`; a reply with
+// none laid out where the comment it replies to is), its reply linked to it (`parent`: index, -1 for none). Comments
+// with no place on the pages are left out.
+function pdfComments(
+	count: number,
+	place: (index: number) => NotePlace | undefined,
+	parentOf: (index: number) => number,
+	fields: (index: number) => Pick<DocxPdfComment, "author" | "date" | "text">
+): DocxPdfComment[] {
+	// Per comment its index in the output (-1: left out), and per output entry its comment.
+	const indices = new Int32Array(count).fill(-1)
+	const placed: number[] = []
+	const out: DocxPdfComment[] = []
+
+	for (let index = 0; index < count; index++) {
+		let at = place(index)
+
+		for (let up = parentOf(index), hops = 0; at === undefined && up >= 0 && hops < MAX_THREAD_DEPTH; hops++) {
+			at = place(up)
+			up = parentOf(up)
+		}
+
+		if (at === undefined) continue
+
+		indices[index] = out.length
+		placed.push(index)
+		out.push({ page: at.page, x: at.x, y: at.y, ...fields(index), parent: -1 })
+	}
+
+	// A parent may come after its reply: linked once every comment is placed.
+	out.forEach((comment, k) => {
+		const parent = parentOf(placed[k] ?? -1)
+		const at = parent < 0 ? -1 : (indices[parent] ?? -1)
+
+		if (at >= 0) out[k] = { ...comment, parent: at }
+	})
+
+	return out
+}
+
+function firstBox(rectPages: ArrayLike<number>, rectFloats: ArrayLike<number>, first: number, count: number): NotePlace | undefined {
+	if (count <= 0) return undefined
+
+	const box = first * RECT_FLOATS
+
+	return { page: rectPages[first] ?? 0, x: rectFloats[box] ?? 0, y: rectFloats[box + 1] ?? 0 }
+}
+
+// What a review mode adds to a PDF of a laid-out document: its comments as notes (see pdfComments) and, per page,
+// the bars beside lines with tracked changes, each when asked for.
+export interface DocxPdfMarkup {
+	readonly comments: readonly DocxPdfComment[]
+	readonly bars: ReadonlyMap<number, Float32Array>
+}
+
+export function collectPdfMarkup(
 	model: DocxModel,
 	pages: readonly PageDisplayList[],
 	view: RevisionView,
+	want: { readonly comments: boolean; readonly bars: boolean },
 	styles?: StyleTable
-): DocxAnnotations {
-	if (model.comments.length === 0 && model.parts.every(part => part.revisions.count === 0)) return EMPTY_ANNOTATIONS
+): DocxPdfMarkup {
+	const comments = want.comments && model.comments.length > 0
+	const bars = want.bars && model.parts.some(part => part.revisions.count > 0)
+
+	if (!comments && !bars) return { comments: [], bars: new Map() }
 
 	const annotator = new Annotator(model, pages, view, styles)
-	// Numbered as the layout numbers them: an author's colour is the same in the text and in the margin.
-	const { names: authors, index: author } = revisionAuthors(model)
 
-	const anchors = model.commentAnchors
+	return {
+		comments: comments ? pdfCommentsAt(model, annotator) : [],
+		bars: bars ? changeBarsOf(revisionBoxes(model, annotator), annotator.rectPages, annotator.rectFloats) : new Map()
+	}
+}
+
+// The comments as PDF notes, each where its commented text starts.
+function pdfCommentsAt(model: DocxModel, annotator: Annotator): DocxPdfComment[] {
 	const byId = new Map(model.comments.map((comment, index) => [comment.id, index]))
-	const comments: DocxComment[] = model.comments.map(comment => {
-		const story = model.stories[comment.story]
-		const part = story === undefined ? undefined : model.parts[story.part]
-		const row = comment.anchor
-		let from: Position | undefined
-		let to: Position | undefined
+	const parents = model.comments.map(comment => (comment.parentId === undefined ? -1 : (byId.get(comment.parentId) ?? -1)))
+	const places = model.comments.map(comment => {
+		const at = commentPosition(model, annotator, comment.anchor, "start")
+		const rects = annotator.rects(at, at)
 
-		if (row >= 0) {
-			const startPart = anchors.startPart[row] ?? -1
-			const endPart = anchors.endPart[row] ?? -1
-			const referencePart = anchors.referencePart[row] ?? -1
-
-			from =
-				startPart >= 0
-					? annotator.position(startPart, anchors.startItem[row] ?? -1, "start")
-					: referencePart >= 0
-						? annotator.position(referencePart, anchors.referenceItem[row] ?? -1, "start")
-						: undefined
-			to =
-				endPart >= 0
-					? annotator.position(endPart, anchors.endItem[row] ?? -1, "end")
-					: referencePart >= 0
-						? annotator.position(referencePart, anchors.referenceItem[row] ?? -1, "end")
-						: undefined
-		}
-
-		const rects = annotator.rects(from, to)
-
-		return {
-			id: comment.id,
-			author: author(comment.author),
-			initials: comment.initials?.trim() ?? "",
-			date: dateOf(comment.dateUtc ?? comment.date),
-			paragraphs: part === undefined || story === undefined ? [] : commentParagraphs(part, story.item),
-			parent: comment.parentId === undefined ? -1 : (byId.get(comment.parentId) ?? -1),
-			done: comment.done,
-			firstRect: rects.first,
-			rectCount: rects.count
-		}
+		return firstBox(annotator.rectPages, annotator.rectFloats, rects.first, rects.count)
 	})
 
-	const revisions: DocxRevision[] = []
+	return pdfComments(
+		model.comments.length,
+		index => places[index],
+		index => parents[index] ?? -1,
+		index => {
+			const comment = model.comments[index]
 
+			return {
+				author: comment?.author ?? "",
+				date: dateOf(comment?.dateUtc ?? comment?.date),
+				text: comment === undefined ? "" : commentPlainText(commentParagraphsOf(model, comment.story))
+			}
+		}
+	)
+}
+
+// Each tracked change (by part, in row order) with the boxes of what it changed: `visit` gets its part, row,
+// description and boxes (into the annotator's rects).
+function forEachRevision(
+	model: DocxModel,
+	annotator: Annotator,
+	visit: (
+		part: StoryPart,
+		row: number,
+		described: { kind: DocxRevisionKind; target: DocxRevisionTarget },
+		rects: { first: number; count: number }
+	) => void
+): void {
 	model.parts.forEach((part, partIndex) => {
 		const table = part.revisions
 
@@ -765,7 +860,6 @@ export function collectAnnotations(
 
 			if (described === undefined || item < 0) continue
 
-			const node = table.node[row] ?? -1
 			const kind = part.kinds[item] ?? 0
 			let rects: { first: number; count: number }
 
@@ -792,20 +886,95 @@ export function collectAnnotations(
 				rects = annotator.rects(at, at)
 			}
 
-			revisions.push({
-				kind: described.kind,
-				target: described.target,
-				author: author(model.string(table.author[row] ?? -1)),
-				date: dateOf(model.string(table.date[row] ?? -1)),
-				text:
-					described.kind === "formatting" || described.target !== "text"
-						? ""
-						: preview(part.paragraphText(item, RevisionView.Markup)),
-				properties: described.kind === "formatting" && described.target !== "section" ? changedProperties(part, node) : [],
-				firstRect: rects.first,
-				rectCount: rects.count
-			})
+			visit(part, row, described, rects)
 		}
+	})
+}
+
+// Every tracked change's boxes, as rect ranges into the annotator's rects.
+function revisionBoxes(model: DocxModel, annotator: Annotator): { firstRect: number; rectCount: number }[] {
+	const out: { firstRect: number; rectCount: number }[] = []
+
+	forEachRevision(model, annotator, (_part, _row, _described, rects) => out.push({ firstRect: rects.first, rectCount: rects.count }))
+
+	return out
+}
+
+// Annotations as PDF notes (see pdfComments): a viewer's, or an editor's live ones.
+export function pdfCommentsOf(data: Pick<DocxAnnotations, "authors" | "comments" | "rectPages" | "rectFloats">): DocxPdfComment[] {
+	return pdfComments(
+		data.comments.length,
+		index => {
+			const comment = data.comments[index]
+
+			return comment === undefined ? undefined : firstBox(data.rectPages, data.rectFloats, comment.firstRect, comment.rectCount)
+		},
+		index => data.comments[index]?.parent ?? -1,
+		index => {
+			const comment = data.comments[index]
+
+			return {
+				author: data.authors[comment?.author ?? -1] ?? "",
+				date: comment?.date ?? "",
+				text: comment === undefined ? "" : commentPlainText(comment.paragraphs)
+			}
+		}
+	)
+}
+
+// `styles`: the layout's text styles, to place positions inside lines exactly (by measuring).
+export function collectAnnotations(
+	model: DocxModel,
+	pages: readonly PageDisplayList[],
+	view: RevisionView,
+	styles?: StyleTable
+): DocxAnnotations {
+	if (model.comments.length === 0 && model.parts.every(part => part.revisions.count === 0)) return EMPTY_ANNOTATIONS
+
+	const annotator = new Annotator(model, pages, view, styles)
+	// Numbered as the layout numbers them: an author's colour is the same in the text and in the margin.
+	const { names: authors, index: author } = revisionAuthors(model)
+
+	const byId = new Map(model.comments.map((comment, index) => [comment.id, index]))
+	const comments: DocxComment[] = model.comments.map(comment => {
+		const rects = annotator.rects(
+			commentPosition(model, annotator, comment.anchor, "start"),
+			commentPosition(model, annotator, comment.anchor, "end")
+		)
+
+		return {
+			id: comment.id,
+			author: author(comment.author),
+			initials: comment.initials?.trim() ?? "",
+			date: dateOf(comment.dateUtc ?? comment.date),
+			paragraphs: commentParagraphsOf(model, comment.story),
+			parent: comment.parentId === undefined ? -1 : (byId.get(comment.parentId) ?? -1),
+			done: comment.done,
+			firstRect: rects.first,
+			rectCount: rects.count
+		}
+	})
+
+	const revisions: DocxRevision[] = []
+
+	forEachRevision(model, annotator, (part, row, described, rects) => {
+		const table = part.revisions
+		const item = table.item[row] ?? -1
+
+		revisions.push({
+			kind: described.kind,
+			target: described.target,
+			author: author(model.string(table.author[row] ?? -1)),
+			date: dateOf(model.string(table.date[row] ?? -1)),
+			text:
+				described.kind === "formatting" || described.target !== "text"
+					? ""
+					: preview(part.paragraphText(item, RevisionView.Markup)),
+			properties:
+				described.kind === "formatting" && described.target !== "section" ? changedProperties(part, table.node[row] ?? -1) : [],
+			firstRect: rects.first,
+			rectCount: rects.count
+		})
 	})
 
 	return {

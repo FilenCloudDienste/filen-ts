@@ -1,3 +1,4 @@
+import { Ns } from "../model/namespaces"
 import { MAX_MEASURE_TEXT } from "../model/reader"
 import type { PropsReader } from "./reader"
 import type {
@@ -43,6 +44,8 @@ import type {
 	ThemeColorName,
 	ThemeFontRef,
 	UnderlineProps,
+	W14Color,
+	W14Fill,
 	WidthProps,
 	WidthType
 } from "./types"
@@ -51,8 +54,8 @@ import type {
 // any real table (Word's limit is 63) and bounding what a hostile file's spans make layout and conversion allocate.
 export const MAX_TABLE_COLUMNS = 1024
 
-// Parsers for the property containers. Unknown children (w14:*, future elements) are skipped: the XML
-// keeps them, and these objects only describe what rendering needs.
+// Parsers for the property containers. Unknown children (future elements, the w14 ones rendering does not use) are
+// skipped: the XML keeps them, and these objects only describe what rendering needs.
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] }
 
@@ -146,6 +149,11 @@ export function parseBorder(r: PropsReader, node: number): BorderProps {
 
 function parseColorOf(r: PropsReader, node: number): ColorProps | undefined {
 	return colorAttributes(r, node, "color", "themeColor", "themeTint", "themeShade")
+}
+
+// The colour of w:background (CT_Background, §17.2.1): w:color with its theme reference.
+export function parseBackgroundColor(r: PropsReader, node: number): ColorProps | undefined {
+	return parseColorOf(r, node)
 }
 
 export function parseShading(r: PropsReader, node: number): ShadingProps {
@@ -486,12 +494,180 @@ export function parseRunProps(r: PropsReader, node: number): RunProps {
 			case "rPrChange":
 				out.change = parseChange(r, c, "rPr", parseRunProps, EMPTY_RUN)
 				break
+			default:
+				if (r.model.group(c) === Ns.W14) parseTextEffect(r, c, out)
+				break
 		}
 	}
 
 	if (revisions !== undefined) out.revisions = revisions
 
 	return out
+}
+
+// DrawingML fractions (1000ths of a percent) and angles (60000ths of a degree) of w14 attributes.
+const W14_FRACTION = 100000
+const W14_DEGREE = 60000
+// Bounds on what a hostile file makes a run's effects hold.
+const MAX_W14_STOPS = 64
+const MAX_W14_TRANSFORMS = 16
+// 200 pt in EMU: past Word's own limits for these effects (its outline, glow, shadow and reflection sizes).
+const MAX_W14_LENGTH = 2540000
+const W14_TRANSFORMS = new Set(["tint", "shade", "hueMod", "sat", "satOff", "satMod", "lum", "lumOff", "lumMod"])
+
+function w14Number(r: PropsReader, node: number, local: string, fallback: number): number {
+	const value = r.model.number(node, Ns.W14, local, Number.NaN)
+
+	return Number.isFinite(value) ? value : fallback
+}
+
+// A length in EMU, bounded.
+function w14Length(r: PropsReader, node: number, local: string): number {
+	return Math.min(MAX_W14_LENGTH, Math.max(0, w14Number(r, node, local, 0)))
+}
+
+// The w14:srgbClr or w14:schemeClr inside `node`, with its transforms (CT_ColorChoice).
+function parseW14Color(r: PropsReader, node: number): W14Color | undefined {
+	const document = r.document
+
+	for (let c = document.firstChildElement(node); c >= 0; c = document.nextSiblingElement(c)) {
+		if (r.model.group(c) !== Ns.W14) continue
+
+		const local = document.localName(c)
+		const value = r.model.attr(c, Ns.W14, "val")
+		const out: Mutable<W14Color> = {}
+
+		if (local === "srgbClr" && value !== undefined && /^[0-9a-fA-F]{6}$/.test(value)) out.rgb = value.toUpperCase()
+		else if (local === "schemeClr" && value !== undefined) out.scheme = value
+		else continue
+
+		const transforms: (readonly [string, number])[] = []
+
+		for (let t = document.firstChildElement(c); t >= 0 && transforms.length < MAX_W14_TRANSFORMS; t = document.nextSiblingElement(t)) {
+			if (r.model.group(t) !== Ns.W14) continue
+
+			const kind = document.localName(t)
+			const amount = w14Number(r, t, "val", Number.NaN)
+
+			if (!Number.isFinite(amount)) continue
+
+			// Word writes w14:alpha as transparency (LibreOffice reads it so too), unlike DrawingML a:alpha.
+			if (kind === "alpha") out.alpha = 1 - Math.min(1, Math.max(0, amount / W14_FRACTION))
+			else if (W14_TRANSFORMS.has(kind)) transforms.push([kind, amount / W14_FRACTION])
+		}
+
+		if (transforms.length > 0) out.transforms = transforms
+
+		return out
+	}
+
+	return undefined
+}
+
+// The w14:noFill, w14:solidFill or w14:gradFill inside `node` (CT_FillTextEffect).
+function parseW14Fill(r: PropsReader, node: number): W14Fill | undefined {
+	const document = r.document
+
+	for (let c = document.firstChildElement(node); c >= 0; c = document.nextSiblingElement(c)) {
+		if (r.model.group(c) !== Ns.W14) continue
+
+		switch (document.localName(c)) {
+			case "noFill":
+				return { kind: "none" }
+			case "solidFill": {
+				const color = parseW14Color(r, c)
+
+				return color === undefined ? undefined : { kind: "solid", color }
+			}
+			case "gradFill": {
+				const stops: (readonly [number, W14Color])[] = []
+				const list = r.model.child(c, Ns.W14, "gsLst")
+
+				for (
+					let gs = list < 0 ? -1 : document.firstChildElement(list);
+					gs >= 0 && stops.length < MAX_W14_STOPS;
+					gs = document.nextSiblingElement(gs)
+				) {
+					const color = r.model.is(gs, Ns.W14, "gs") ? parseW14Color(r, gs) : undefined
+
+					if (color !== undefined) stops.push([Math.min(1, Math.max(0, w14Number(r, gs, "pos", 0) / W14_FRACTION)), color])
+				}
+
+				if (stops.length === 0) return undefined
+
+				stops.sort((a, b) => a[0] - b[0])
+
+				const linear = r.model.child(c, Ns.W14, "lin")
+				const path = r.model.child(c, Ns.W14, "path")
+				const shape = path < 0 ? undefined : r.model.attr(path, Ns.W14, "path")
+
+				if (shape === "circle" || shape === "rect" || shape === "shape") {
+					const rect = r.model.child(path, Ns.W14, "fillToRect")
+					const side = (local: string): number => (rect < 0 ? 0 : w14Number(r, rect, local, 0) / W14_FRACTION)
+
+					return { kind: "gradient", stops, angle: 0, path: shape, focus: [side("l"), side("t"), side("r"), side("b")] }
+				}
+
+				return { kind: "gradient", stops, angle: linear < 0 ? 0 : w14Number(r, linear, "ang", 0) / W14_DEGREE }
+			}
+		}
+	}
+
+	return undefined
+}
+
+// A Word 2010 text effect child of w:rPr (MS-DOCX §2.6): lengths kept in EMU, fractions and angles converted.
+function parseTextEffect(r: PropsReader, node: number, out: Mutable<RunProps>): void {
+	switch (r.document.localName(node)) {
+		case "textFill": {
+			const fill = parseW14Fill(r, node)
+
+			if (fill !== undefined) out.textFill = fill
+
+			break
+		}
+		case "textOutline": {
+			const fill = parseW14Fill(r, node)
+			const width = w14Length(r, node, "w")
+
+			out.textOutline = fill === undefined ? { width } : { width, fill }
+
+			break
+		}
+		case "glow": {
+			const color = parseW14Color(r, node)
+
+			if (color !== undefined) out.textGlow = { radius: w14Length(r, node, "rad"), color }
+
+			break
+		}
+		case "shadow": {
+			const color = parseW14Color(r, node)
+
+			if (color !== undefined)
+				out.textShadow = {
+					blur: w14Length(r, node, "blurRad"),
+					distance: w14Length(r, node, "dist"),
+					direction: w14Number(r, node, "dir", 0) / W14_DEGREE,
+					sx: Math.min(10, Math.max(-10, w14Number(r, node, "sx", W14_FRACTION) / W14_FRACTION)),
+					sy: Math.min(10, Math.max(-10, w14Number(r, node, "sy", W14_FRACTION) / W14_FRACTION)),
+					color
+				}
+
+			break
+		}
+		case "reflection":
+			out.textReflection = {
+				blur: w14Length(r, node, "blurRad"),
+				startAlpha: Math.min(1, Math.max(0, w14Number(r, node, "stA", W14_FRACTION) / W14_FRACTION)),
+				endAlpha: Math.min(1, Math.max(0, w14Number(r, node, "endA", 0) / W14_FRACTION)),
+				endPos: Math.min(1, Math.max(0, w14Number(r, node, "endPos", W14_FRACTION) / W14_FRACTION)),
+				distance: w14Length(r, node, "dist"),
+				direction: w14Number(r, node, "dir", 90 * W14_DEGREE) / W14_DEGREE
+			}
+
+			break
+	}
 }
 
 function parseFrame(r: PropsReader, node: number): FrameProps {

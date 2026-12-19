@@ -1,5 +1,5 @@
-import { preparedPassword, type PdfAllowed, type PdfSecurityChoice, type PdfSecuritySummary } from "@filen/office/core/pdfedit/security"
-import { pdfPasswordAllowed } from "@/features/office/lib/pdfPassword"
+import type { PdfAllowed, PdfSecurityChoice, PdfSecuritySummary } from "@filen/office/core/pdfedit/security"
+import { pdfPasswordAllowed, samePdfPassword } from "@/features/office/lib/pdfPassword"
 
 // The Protect document dialog's rules: the form a document starts with, and the choice (or the field errors) a form
 // makes. The engine plans the write options from the choice and refuses again what these rules let through.
@@ -75,14 +75,6 @@ function sameAllowed(a: PdfAllowed, b: PdfAllowed): boolean {
 	return a.print === b.print && a.copy === b.copy && a.change === b.change
 }
 
-// Equal as the handler stores them (SASLprep'd).
-function samePassword(a: string, b: string): boolean {
-	const left = preparedPassword(a)
-	const right = preparedPassword(b)
-
-	return left.ok && right.ok ? left.value === right.value : a === b
-}
-
 function unchanged(current: PdfSecuritySummary, form: ProtectForm): PdfSecurityChoice {
 	return form.upgrade && current.rc4 && current.upgrade === null ? { kind: "upgrade" } : { kind: "keep" }
 }
@@ -105,7 +97,7 @@ export function protectChoice(current: PdfSecuritySummary, form: ProtectForm): P
 
 	const owner = issue(form.ownerPassword, form.ownerConfirm)
 	const open = issue(form.openPassword, form.openConfirm)
-	const same = form.ownerPassword !== "" && form.openPassword !== "" && samePassword(form.ownerPassword, form.openPassword)
+	const same = form.ownerPassword !== "" && form.openPassword !== "" && samePdfPassword(form.ownerPassword, form.openPassword)
 	const errors = { password: null, owner, open, same }
 	const blank = form.ownerPassword === "" && form.ownerConfirm === "" && form.openPassword === "" && form.openConfirm === ""
 

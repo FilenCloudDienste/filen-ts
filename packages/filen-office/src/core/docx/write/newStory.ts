@@ -159,11 +159,11 @@ function w14(w: StoryWriting): string {
 }
 
 // The start tag of a paragraph not written as its source (new, or a copy of source paragraph `source`),
-// with the w14:paraId it was given. A copy never repeats its source's id while the source's own paragraph
-// (its first occurrence) is written with it; one given another id leaves it to the copy (a comment's split,
-// its id moved to its last paragraph).
-export function newParagraphTag(w: StoryWriting, source: number, id: string | undefined): string {
-	const p = w.names.el("p")
+// with the w14:paraId it was given and the w:rsidR (`rsidR`) a new copy keeps. A copy never repeats its source's
+// id while the source's own paragraph (its first occurrence) is written with it; one given another id leaves it
+// to the copy (a comment's split, its id moved to its last paragraph).
+export function newParagraphTag(w: StoryWriting, source: number, id: string | undefined, rsidR?: string): string {
+	const p = rsidR === undefined ? w.names.el("p") : `${w.names.el("p")} ${w.names.attr("rsidR")}="${rsidR}"`
 
 	if (id === undefined) return `<${p}>`
 

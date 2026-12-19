@@ -3,6 +3,7 @@ import {
 	listAnnotationAttachments,
 	listAnnotations,
 	listDocumentAttachments,
+	listLinks,
 	PdfAnnotationError,
 	readAttachment,
 	readCommentThreads,
@@ -12,9 +13,10 @@ import { PdfEngineRefusal, type PdfEngineContext } from "./context"
 import type { PdfRequestHandler } from "./requests"
 
 // The annotation tools' reads (any role; nothing changes the document): a page's annotations for the select tool and
-// the popover, the comment threads for the Comments panel, and the attachments, handed out only as bytes to download.
+// the popover, a page's links for the link tool, the comment threads for the Comments panel, and the attachments,
+// handed out only as bytes to download.
 
-type AnnotationOp = "annotations" | "comments" | "attachments" | "attachment"
+type AnnotationOp = "annotations" | "links" | "comments" | "attachments" | "attachment"
 
 type Handlers = { readonly [K in AnnotationOp]: PdfRequestHandler<K> }
 
@@ -38,6 +40,13 @@ export const ANNOTATION_REQUESTS: Handlers = {
 				page,
 				annotations: withPageScope(document, () => listAnnotations(document, page))
 			}))
+		}
+	},
+	links: (context, { pages }) => {
+		const { document } = context.open()
+
+		return {
+			value: pagesOf(context, pages).map(page => ({ page, links: withPageScope(document, () => listLinks(document, page)) }))
 		}
 	},
 	comments: (context, { pages }) => {

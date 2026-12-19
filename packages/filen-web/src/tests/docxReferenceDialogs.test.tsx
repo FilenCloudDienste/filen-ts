@@ -1,0 +1,162 @@
+// @vitest-environment jsdom
+
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
+import { cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { createElement } from "react"
+import type { PagedEditor } from "@filen/office/core/docx/paged"
+import { DocxCrossReferenceDialog, DocxIndexEntryDialog } from "@/features/preview/components/docxReferenceDialogs"
+import { stubElementSize } from "@/tests/stubElementSize"
+
+const targets = vi.hoisted(() => ({
+	headings: [{ pos: 0, number: "1", text: "Methods" }],
+	numbered: [],
+	captions: [{ pos: 20, label: "Figure", text: "Figure 1: Results", numberEnd: 30 }],
+	labels: ["Figure", "Table", "Equation"],
+	notes: [],
+	bookmarks: []
+}))
+const refusal = vi.hoisted(() => ({ value: undefined as "body" | "self" | undefined }))
+const bodyWalks = vi.hoisted(() => ({ count: 0 }))
+
+vi.mock("@filen/office/core/docx/paged", () => ({
+	docxReferenceTargets: () => {
+		bodyWalks.count++
+
+		return targets
+	},
+	docxBookmarks: () => [{ name: "Total" }],
+	docxCaptionLabels: () => targets.labels
+}))
+// A native select in place of the popup one (jsdom has no layout for it to open in).
+vi.mock("@/features/preview/components/docxFields", async importOriginal => ({
+	...(await importOriginal<typeof import("@/features/preview/components/docxFields")>()),
+	DocxChoiceField: (props: {
+		label: string
+		value: string
+		items: readonly { value: string; label: string }[]
+		onChange: (value: string) => void
+	}) =>
+		createElement(
+			"select",
+			{
+				"aria-label": props.label,
+				value: props.value,
+				onChange: (event: { target: { value: string } }) => {
+					props.onChange(event.target.value)
+				}
+			},
+			props.items.map(item => createElement("option", { key: item.value, value: item.value }, item.label))
+		)
+}))
+vi.mock("@filen/office/core/docx/edit", async importOriginal => ({
+	...(await importOriginal<typeof import("@filen/office/core/docx/edit")>()),
+	crossReferenceRefusal: () => refusal.value
+}))
+
+let restoreSize: () => void = () => undefined
+
+beforeAll(() => {
+	restoreSize = stubElementSize({ clientHeight: 224, clientWidth: 400 })
+})
+
+afterAll(() => {
+	restoreSize()
+})
+
+afterEach(() => {
+	cleanup()
+	refusal.value = undefined
+	bodyWalks.count = 0
+})
+
+function formOf(element: HTMLElement): HTMLFormElement {
+	const form = element.closest("form")
+
+	if (form === null) throw new Error("no form")
+
+	return form
+}
+
+const session = { state: { doc: { resolve: () => ({ parent: { isTextblock: false } }) }, selection: { from: 0, to: 0 } } }
+const editor = { session, body: { session } } as unknown as PagedEditor
+
+describe("References dialogs", () => {
+	it("inserts a cross-reference to the heading picked, as a hyperlink to its text", () => {
+		const run = vi.fn(() => true)
+		const close = vi.fn()
+
+		render(createElement(DocxCrossReferenceDialog, { editor, enabled: () => true, run, close }))
+		fireEvent.click(screen.getByRole("button", { name: "1 Methods" }))
+		fireEvent.submit(formOf(screen.getByRole("button", { name: "1 Methods" })))
+
+		expect(run).toHaveBeenCalledWith({
+			type: "crossref.insert",
+			target: { kind: "paragraph", pos: 0 },
+			show: "text",
+			hyperlink: true,
+			position: false
+		})
+		expect(close).toHaveBeenCalled()
+	})
+
+	it("offers above/below for a page number", () => {
+		const run = vi.fn(() => true)
+
+		render(createElement(DocxCrossReferenceDialog, { editor, enabled: () => true, run, close: () => undefined }))
+		fireEvent.click(screen.getByRole("button", { name: "1 Methods" }))
+		fireEvent.change(screen.getByRole("combobox", { name: "previewDocxRefShow" }), { target: { value: "page" } })
+		fireEvent.click(screen.getByRole("switch", { name: "previewDocxRefIncludePosition" }))
+		fireEvent.submit(formOf(screen.getByRole("button", { name: "1 Methods" })))
+
+		expect(run).toHaveBeenCalledWith({
+			type: "crossref.insert",
+			target: { kind: "paragraph", pos: 0 },
+			show: "page",
+			hyperlink: true,
+			position: true
+		})
+	})
+
+	it("says why a reference cannot go inside the text it refers to, and does not insert it", () => {
+		const run = vi.fn(() => true)
+
+		refusal.value = "self"
+		render(createElement(DocxCrossReferenceDialog, { editor, enabled: () => true, run, close: () => undefined }))
+		fireEvent.click(screen.getByRole("button", { name: "1 Methods" }))
+		expect(screen.getByText("previewDocxRefSelf")).toBeTruthy()
+		fireEvent.submit(formOf(screen.getByRole("button", { name: "1 Methods" })))
+		expect(run).not.toHaveBeenCalled()
+	})
+
+	it("offers bookmarks alone outside the body, without walking the body", () => {
+		const run = vi.fn(() => true)
+		const note = { session: { ...session }, body: { session } } as unknown as PagedEditor
+
+		render(createElement(DocxCrossReferenceDialog, { editor: note, enabled: () => true, run, close: () => undefined }))
+		expect(bodyWalks.count).toBe(0)
+		fireEvent.click(screen.getByRole("button", { name: "Total" }))
+		fireEvent.submit(formOf(screen.getByRole("button", { name: "Total" })))
+		expect(run).toHaveBeenCalledWith({
+			type: "crossref.insert",
+			target: { kind: "bookmark", name: "Total" },
+			show: "text",
+			hyperlink: true,
+			position: false
+		})
+	})
+
+	it("refuses an index entry holding a colon or a quote", () => {
+		const run = vi.fn(() => true)
+
+		render(createElement(DocxIndexEntryDialog, { editor, enabled: () => true, run, close: () => undefined }))
+
+		const input = screen.getAllByRole("textbox")[0] as HTMLInputElement
+
+		fireEvent.change(input, { target: { value: 'a"b' } })
+		fireEvent.submit(formOf(input))
+		expect(run).not.toHaveBeenCalled()
+		fireEvent.change(input, { target: { value: "Fruit" } })
+		fireEvent.submit(formOf(input))
+		expect(run).toHaveBeenCalledWith({ type: "index.mark", entry: "Fruit" })
+	})
+})

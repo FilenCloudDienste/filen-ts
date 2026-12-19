@@ -1,4 +1,6 @@
 import { useState, type SubmitEvent } from "react"
+import { cn } from "@filen/shared"
+import { useVirtualList } from "@/lib/virtualList"
 import { useTranslation } from "react-i18next"
 import { TABLE_LIMITS } from "@/features/preview/components/docxEditor.logic"
 import { FormDialog } from "@/components/dialogs/formDialog"
@@ -6,8 +8,8 @@ import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 
-// The editor's dialogs' shared fields: a labelled choice, and the rows × columns dialog (a new table, a cell
-// split).
+// The editor's dialogs' shared fields: a labelled choice, a list to pick from, and the rows × columns dialog (a new
+// table, a cell split).
 
 export function DocxChoiceField<T extends string>({
 	label,
@@ -158,5 +160,76 @@ export function DocxRowsColumnsDialog({
 				) : null}
 			</FieldGroup>
 		</FormDialog>
+	)
+}
+
+// A row's line (20px) in its py-1, the 2px gap between rows and the list's p-1.
+const PICK_ROW_HEIGHT = 28
+const PICK_ROW_GAP = 2
+const PICK_LIST_PADDING = 4
+
+// A list to pick one entry from (bookmarks, headings, captions): a window over fixed-height rows, as a long document
+// has thousands. `selected`: the picked entry's index, -1 for none.
+export function DocxPickRows({
+	labels,
+	label,
+	selected,
+	onSelect
+}: {
+	labels: readonly string[]
+	label: string
+	selected: number
+	onSelect: (index: number) => void
+}) {
+	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
+	const list = useVirtualList({
+		count: labels.length,
+		getScrollElement: () => scrollElement,
+		estimateSize: () => PICK_ROW_HEIGHT,
+		gap: PICK_ROW_GAP,
+		paddingStart: PICK_LIST_PADDING,
+		paddingEnd: PICK_LIST_PADDING,
+		overscan: 8
+	})
+
+	return (
+		<div
+			ref={setScrollElement}
+			className="max-h-56 scrollbar-gutter-stable overflow-y-auto rounded-xl border px-1"
+		>
+			<ul
+				aria-label={label}
+				className="relative w-full"
+				style={{ height: list.totalSize }}
+			>
+				{list.virtualItems.map(row => {
+					const text = labels[row.index]
+
+					return text === undefined ? null : (
+						<li
+							key={row.key}
+							aria-posinset={row.index + 1}
+							aria-setsize={labels.length}
+							className="absolute top-0 left-0 w-full"
+							style={{ height: PICK_ROW_HEIGHT, transform: `translateY(${String(row.start)}px)` }}
+						>
+							<button
+								type="button"
+								aria-pressed={selected === row.index}
+								className={cn(
+									"w-full truncate rounded-lg px-2 py-1 text-left text-sm hover:bg-accent",
+									selected === row.index && "bg-accent text-accent-foreground"
+								)}
+								onClick={() => {
+									onSelect(row.index)
+								}}
+							>
+								{text}
+							</button>
+						</li>
+					)
+				})}
+			</ul>
+		</div>
 	)
 }

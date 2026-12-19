@@ -3,7 +3,7 @@ import { NodeKind, sliceClock, type Slicing } from "../../xml/index"
 import { Column, StringTable } from "./columns"
 import { readDrawing, readVml, type DrawingInfo, type VmlInfo, type VmlKind } from "./drawings"
 import { FieldCharType, Item, Revision, RevisionFlag, SdtLevel } from "./kinds"
-import { El, Ns, understandsChoice } from "./namespaces"
+import { El, Ns, understandsChoice, understandsChoiceWithChartex } from "./namespaces"
 import { StoryPart, type PartItems, type PartTables } from "./part"
 import { afterSubtree, type PartReader } from "./reader"
 import { noteType, type Story, type StoryKind } from "./story"
@@ -175,7 +175,12 @@ class PartBuilder {
 	}
 	private readonly branches = new Column()
 
-	constructor(reader: PartReader, shared: ModelTables, partIndex: number) {
+	// Whether a chartex part draws (ChartexDraws); undefined: no chartex mc:Choice is read.
+	private readonly chartex: ChartexDraws | undefined
+	private relationships: Relationships | undefined = undefined
+
+	constructor(reader: PartReader, shared: ModelTables, partIndex: number, chartex?: ChartexDraws) {
+		this.chartex = chartex
 		this.reader = reader
 		this.document = reader.document
 		this.shared = shared
@@ -193,6 +198,8 @@ class PartBuilder {
 	// The build, yielding after each top-level block of a story part.
 	*steps(name: string, relationships: Relationships): Generator<void, StoryPart> {
 		const document = this.document
+
+		this.relationships = relationships
 		const root = document.documentElement()
 
 		switch (this.reader.code(root)) {
@@ -1029,7 +1036,7 @@ class PartBuilder {
 	private alternateContent(node: number, parent: number, depth: number, ctx: Ctx, top: boolean): void {
 		const reader = this.reader
 		const document = this.document
-		const selected = reader.selectBranch(node, understandsChoice)
+		const selected = this.branch(node)
 		const alternates = this.alternate
 		const item = this.open(Item.AlternateContent, node, parent, alternates.item.length)
 		const firstBranch = this.branches.length
@@ -1411,6 +1418,39 @@ class PartBuilder {
 		this.close(item)
 	}
 
+	// The branch of an mc:AlternateContent read: a chartex Choice (Office 2016 charts) when every cx:chart in it names a
+	// part that draws, else selectBranch's.
+	private branch(node: number): number {
+		const reader = this.reader
+		const selected = reader.selectBranch(node, understandsChoice)
+		const draws = this.chartex
+		const relationships = this.relationships
+
+		if (draws === undefined || relationships === undefined) return selected
+
+		const choice = reader.selectBranch(node, understandsChoiceWithChartex)
+
+		if (choice < 0 || choice === selected || reader.code(choice) !== El.Choice) return selected
+
+		const document = this.document
+		const end = document.end(choice)
+		let charts = 0
+
+		for (let at = choice + 1; at < document.count && document.start(at) < end; at++) {
+			if (reader.group(at) !== Ns.Cx || document.localName(at) !== "chart") continue
+
+			const id = reader.attr(at, Ns.R, "id")
+			const relationship = id === undefined ? undefined : relationships.byId(id)
+			const part = relationship === undefined || relationship.external ? undefined : relationship.partName
+
+			if (part === undefined || !draws(part)) return selected
+
+			charts++
+		}
+
+		return charts > 0 ? choice : selected
+	}
+
 	private ruby(node: number, parent: number, depth: number): void {
 		const document = this.document
 		const item = this.open(Item.Ruby, node, parent, -1)
@@ -1505,7 +1545,7 @@ class PartBuilder {
 				if (depth > MAX_DEPTH) {
 					this.shared.counts.depthLimited++
 				} else {
-					const selected = reader.selectBranch(node, understandsChoice)
+					const selected = this.branch(node)
 
 					if (selected >= 0) found += this.nestedStories(selected, parent, depth + 1, drawings)
 				}
@@ -1533,14 +1573,18 @@ function drain<T>(steps: Generator<void, T>): T {
 	}
 }
 
+// Whether the chartex part `partName` (as a relationship names it) draws: its mc:Choice is read over the Fallback.
+export type ChartexDraws = (partName: string) => boolean
+
 export function buildPart(
 	reader: PartReader,
 	shared: ModelTables,
 	partIndex: number,
 	name: string,
-	relationships: Relationships
+	relationships: Relationships,
+	chartex?: ChartexDraws
 ): StoryPart {
-	return drain(new PartBuilder(reader, shared, partIndex).steps(name, relationships))
+	return drain(new PartBuilder(reader, shared, partIndex, chartex).steps(name, relationships))
 }
 
 // buildPart in slices: the host is given a turn between top-level blocks whenever the slice is used up.
@@ -1551,10 +1595,11 @@ export async function buildPartSliced(
 	partIndex: number,
 	name: string,
 	relationships: Relationships,
-	slicing: Slicing
+	slicing: Slicing,
+	chartex?: ChartexDraws
 ): Promise<StoryPart> {
 	const clock = sliceClock(slicing)
-	const steps = new PartBuilder(reader, shared, partIndex).steps(name, relationships)
+	const steps = new PartBuilder(reader, shared, partIndex, chartex).steps(name, relationships)
 
 	for (;;) {
 		const step = steps.next()

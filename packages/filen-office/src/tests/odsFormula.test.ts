@@ -77,7 +77,7 @@ describe("OpenFormula to Excel's grammar", () => {
 	})
 
 	it("gives CEILING and FLOOR's error where the signs differ, as Part 4 §6.17.1 and §6.17.3 do", () => {
-		// Literal arguments: decided here. LibreOffice 7.5 gives Err:502 and writes it to SpreadsheetML as #VALUE!.
+		// Literal arguments: the signs are known while converting. LibreOffice 7.5 gives Err:502 and writes it to SpreadsheetML as #VALUE!.
 		expect(text("of:=CEILING(2.5;-2)")).toBe("#VALUE!")
 		expect(text("of:=CEILING(-2.5;2;1)")).toBe("#VALUE!")
 		expect(text("of:=FLOOR(-2.5;2)")).toBe("#VALUE!")
@@ -135,15 +135,25 @@ describe("OpenFormula to Excel's grammar", () => {
 		expect(text("of:=SUMPRODUCT([.A1:.A2];[.B1:.B2])")).toBe("SUMPRODUCT(A1:A2,B1:B2)")
 	})
 
+	it("reads 3-D references, one cell or a range across sheets, quoted or not (§5.8)", () => {
+		expect(text("of:=SUM([Sheet1.A1:Sheet2.B2])")).toBe("SUM(Sheet1:Sheet2!A1:B2)")
+		// JAN and DEC read as columns: the span is quoted.
+		expect(text("of:=SUM([$Jan.B2:$Dec.B2])")).toBe("SUM('Jan:Dec'!B2)")
+		expect(text("of:=SUM([$Sales.$B$2:$Costs.B$2])")).toBe("SUM(Sales:Costs!$B$2:B$2)")
+		expect(text("of:=SUM([$'Jan 1'.A1:$'Mar''s'.B2])")).toBe("SUM('Jan 1:Mar''s'!A1:B2)")
+		expect(text("of:=SUM([$Sales.A:$Costs.B])")).toBe("SUM(Sales:Costs!A:B)")
+		expect(refused("of:=SUM([$Jan.A:$Dec.2])")).toBe("reference")
+	})
+
 	it("takes LibreOffice's own Excel-grammar formulas as they are", () => {
 		expect(text("msoxl:=SUM(A1:A3)")).toBe("SUM(A1:A3)")
 	})
 
 	it("refuses what has no Excel equivalent, never guessing", () => {
 		expect(refused("of:=ORG.OPENOFFICE.WEEKS(1;2;0)")).toBe("function ORG.OPENOFFICE.WEEKS")
-		expect(refused("of:=MULTIPLE.OPERATIONS([.A1];[.B1];1)")).toBe("function MULTIPLE.OPERATIONS")
 		expect(refused("of:=FORMULA([.A1])")).toBe("function FORMULA")
-		expect(refused("of:=SUM([Sheet1.A1:Sheet2.B2])")).toBe("3D reference")
+		// A 3-D span whose first end names no sheet: the formula's own has no name in the store's grammar.
+		expect(refused("of:=SUM([.A1:$Sheet2.B2])")).toBe("3D reference")
 		expect(refused("of:=['file:///x.ods'#$Sheet1.A1]")).toBe("external reference")
 		expect(refused("of:=[.A1]&#rif!")).toBe("error literal #rif!")
 		expect(refused("xyz:=1")).toBe("formula grammar xyz")
@@ -152,6 +162,8 @@ describe("OpenFormula to Excel's grammar", () => {
 	it("reads cell range addresses of names and print ranges", () => {
 		expect(rangeAddress("$Sheet1.$A$1:.$B$5")).toEqual({ text: "Sheet1!$A$1:$B$5" })
 		expect(rangeAddress("Sheet1.A1:Sheet1.D20 'Sheet 2'.B2")).toEqual({ text: "Sheet1!A1:D20,'Sheet 2'!B2" })
+		// A range address holds no 3-D span in SpreadsheetML (a print range, a chart's or a name's cells).
+		expect(rangeAddress("$Sheet1.A1:$Sheet2.B2")).toEqual({ refused: "3D reference" })
 	})
 })
 

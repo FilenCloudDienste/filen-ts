@@ -107,5 +107,107 @@ export const previewSheetPrint = {
 	/** Saved PDF — text a screen reader reads for a picture that has no description of its own */
 	previewSheetPrintPictureAlt: "Picture",
 	/** Saved PDF — text a screen reader reads for a chart sheet's chart; {{name}} is the sheet's name */
-	previewSheetPrintChartSheetAlt: "Chart: {{name}}"
+	previewSheetPrintChartSheetAlt: "Chart: {{name}}",
+	/** Print dialog — margins choice: the sheet's own margins, which match no preset */
+	previewSheetPrintMarginsSheet: "Sheet's margins",
+	/** Ribbon — the Page Layout tab */
+	previewSheetRibbonTabPageLayout: "Page Layout",
+	/** Ribbon, View tab — group holding Page Break Preview */
+	previewSheetRibbonWorkbookViews: "Workbook Views",
+	/** Ribbon, View tab — toggle drawing where pages break on the grid */
+	previewSheetPageBreakPreview: "Page Break Preview",
+	/** Page Layout tab — margins menu, and the print dialog's margins choice */
+	previewSheetPageLayoutMargins: "Margins",
+	/** Margins preset: Excel's normal margins */
+	previewSheetPageLayoutMarginsNormal: "Normal",
+	/** Margins preset: wide margins (1 in) */
+	previewSheetPageLayoutMarginsWide: "Wide",
+	/** Margins preset: narrow margins (0.25 in left and right) */
+	previewSheetPageLayoutMarginsNarrow: "Narrow",
+	/** Margins menu — opens Page Setup on its margins */
+	previewSheetPageLayoutCustomMargins: "Custom margins…",
+	/** Page Layout tab — paper size menu */
+	previewSheetPageLayoutSize: "Size",
+	/** Page Layout tab — print area menu */
+	previewSheetPageLayoutPrintArea: "Print Area",
+	/** Print Area menu — the selection becomes the print area */
+	previewSheetPageLayoutSetPrintArea: "Set print area",
+	/** Print Area menu — the selection is added to the print area */
+	previewSheetPageLayoutAddToPrintArea: "Add to print area",
+	/** Print Area menu — the sheet prints its used range again */
+	previewSheetPageLayoutClearPrintArea: "Clear print area",
+	/** Page Layout tab — page breaks menu */
+	previewSheetPageLayoutBreaks: "Breaks",
+	/** Breaks menu — a new page starts above and left of the active cell */
+	previewSheetPageLayoutInsertBreak: "Insert page break",
+	/** Breaks menu — removes the page break at the active cell */
+	previewSheetPageLayoutRemoveBreak: "Remove page break",
+	/** Breaks menu — removes every manual page break on the sheet */
+	previewSheetPageLayoutResetBreaks: "Reset all page breaks",
+	/** Page Layout tab — opens Page Setup on the rows and columns repeated on every page */
+	previewSheetPageLayoutPrintTitles: "Print Titles",
+	/** Page Layout tab — opens Page Setup on the header and footer */
+	previewSheetPageLayoutHeaderFooter: "Header & Footer",
+	/** Page Setup dialog title, and the Page Layout tab's group */
+	previewSheetPageSetup: "Page Setup",
+	/** Page Setup dialog — the button that applies the choices */
+	previewSheetPageSetupOk: "OK",
+	/** Page Setup dialog — tab with the margins */
+	previewSheetPageSetupMargins: "Margins",
+	/** Page Setup dialog — tab with the header and footer */
+	previewSheetPageSetupHeaderFooter: "Header/Footer",
+	/** Page Setup dialog — tab with the print area and print titles */
+	previewSheetPageSetupSheet: "Sheet",
+	/** Page Setup dialog — top margin */
+	previewSheetPageSetupTop: "Top",
+	/** Page Setup dialog — bottom margin */
+	previewSheetPageSetupBottom: "Bottom",
+	/** Page Setup dialog — left margin */
+	previewSheetPageSetupLeft: "Left",
+	/** Page Setup dialog — right margin */
+	previewSheetPageSetupRight: "Right",
+	/** Page Setup dialog — distance from the paper's top edge to the header */
+	previewSheetPageSetupHeaderMargin: "Header",
+	/** Page Setup dialog — distance from the paper's bottom edge to the footer */
+	previewSheetPageSetupFooterMargin: "Footer",
+	/** Page Setup dialog — the unit the margins are in */
+	previewSheetPageSetupInches: "Margins are in inches.",
+	/** Page Setup dialog — a margin is not a number from 0 to under 50 */
+	previewSheetPageSetupMarginInvalid: "Enter each margin as a number of inches, 0 or more and less than 50.",
+	/** Page Setup dialog — checkbox: center the printed cells across the page */
+	previewSheetPageSetupCenterHorizontally: "Center horizontally",
+	/** Page Setup dialog — checkbox: center the printed cells down the page */
+	previewSheetPageSetupCenterVertically: "Center vertically",
+	/** Page Setup dialog — the header's sections */
+	previewSheetPageSetupHeader: "Header",
+	/** Page Setup dialog — the footer's sections */
+	previewSheetPageSetupFooter: "Footer",
+	/** Page Setup dialog — the left section of a header or footer */
+	previewSheetPageSetupLeftSection: "Left section",
+	/** Page Setup dialog — the center section of a header or footer */
+	previewSheetPageSetupCenterSection: "Center section",
+	/** Page Setup dialog — the right section of a header or footer */
+	previewSheetPageSetupRightSection: "Right section",
+	/** Page Setup dialog — a header or footer is longer than 255 characters */
+	previewSheetPageSetupTooLong: "A header or footer holds at most 255 characters.",
+	/** Page Setup dialog — a section holds a code that moves text into another section; keep the codes (&L, &C, &R, &&, &") as they are */
+	previewSheetPageSetupStrayCode:
+		'A section cannot hold &L, &C or &R, end in a single & (write && for an ampersand) or leave a font name (&") open.',
+	/** Page Setup dialog — the codes a header or footer section can hold; keep the codes (&P, &N, ...) as they are */
+	previewSheetPageSetupCodes:
+		"Codes: &P page number, &N number of pages, &D date, &T time, &F file name, &A sheet name, && an ampersand.",
+	/** Page Setup dialog — the print area field */
+	previewSheetPageSetupPrintArea: "Print area",
+	/** Page Setup dialog — what the print area field takes */
+	previewSheetPageSetupPrintAreaHint: "Ranges such as $A$1:$F$40, separated by commas. Leave empty to print the used range.",
+	/** Page Setup dialog — the rows repeated at the top of every page */
+	previewSheetPageSetupTitleRows: "Rows to repeat at top",
+	/** Page Setup dialog — what the rows to repeat field takes */
+	previewSheetPageSetupTitleRowsHint: "Whole rows, such as $1:$2.",
+	/** Page Setup dialog — the columns repeated at the left of every page */
+	previewSheetPageSetupTitleCols: "Columns to repeat at left",
+	/** Page Setup dialog — what the columns to repeat field takes */
+	previewSheetPageSetupTitleColsHint: "Whole columns, such as $A:$B.",
+	/** Page Setup dialog — a reference does not read */
+	previewSheetPageSetupInvalidReference: "This isn't a valid reference."
 }

@@ -4,6 +4,7 @@ import { DecorationKind, FRAGMENT_LEVEL_SHIFT, FragmentFlag, FragmentKind, LineF
 import { ClearSide, type Exclusions } from "./exclusions"
 import { BREAK_ALLOWED, BREAK_HYPHEN, BREAK_MANDATORY, BREAK_NONE, BreakFinder, type Kinsoku } from "./lineBreak"
 import { BreakKind, TabAlignment, TabLeader, type ParagraphText } from "./paragraph"
+import { kashidaAux, kashidaCount, mergedKashida } from "./kashida"
 import { Caps, DECORATION_SLOTS, Strike, type StyleTable } from "./styles"
 import { lineBreakTable, wordBreakTable } from "./unicode"
 
@@ -12,9 +13,14 @@ import { lineBreakTable, wordBreakTable } from "./unicode"
 // floats. Two phases: prepare() segments and measures a paragraph once (independent of geometry);
 // layout() fits lines for a geometry and can stop at a bottom edge and resume, for pagination.
 
-export const Alignment = { START: 0, CENTER: 1, END: 2, BOTH: 3, DISTRIBUTE: 4 } as const
+// KASHIDA justifies Arabic words with tatweels, spaces taking only what no whole tatweel fills; THAI_DISTRIBUTE
+// spreads the room between characters as DISTRIBUTE does, the last line left as it is.
+export const Alignment = { START: 0, CENTER: 1, END: 2, BOTH: 3, DISTRIBUTE: 4, KASHIDA: 5, THAI_DISTRIBUTE: 6 } as const
 
 export type Alignment = (typeof Alignment)[keyof typeof Alignment]
+
+// The narrowest tatweel (px) kashida justification draws.
+const MIN_TATWEEL = 0.5
 
 export const LineRule = { AUTO: 0, EXACT: 1, AT_LEAST: 2, GRID: 3 } as const
 
@@ -325,6 +331,8 @@ export class ParagraphLayouter {
 	private pW = new Float64Array(64)
 	private pWord = new Float64Array(64)
 	private pLetter = new Float64Array(64)
+	// The piece's tatweels as a text fragment's aux (kashidaAux).
+	private pKashida = new Int32Array(64)
 	private pLevel = new Uint8Array(64)
 	private order = new Int32Array(64)
 	private sectionLevels = new Uint8Array(64)
@@ -1077,7 +1085,7 @@ export class ParagraphLayouter {
 						const piece = this.addPiece(p, item, start, fit, fit)
 
 						this.pWidth[piece] = fitWidth
-						this.pClusters[this.pieceCount - 1] = this.countClusters(p.text, start, fit)
+						this.pClusters[this.pieceCount - 1] = clusterCount(p.text, start, fit)
 						this.pInner[this.pieceCount - 1] = countSpaces(p.text, start, fit)
 						this.nextItem = item
 						this.nextOffset = fit
@@ -1099,7 +1107,7 @@ export class ParagraphLayouter {
 				this.pSpace[piece] = space
 				this.pInner[this.pieceCount - 1] = partial ? countSpaces(p.text, start, contentEnd) : (p.innerSpaces[item] ?? 0)
 				this.pTrailing[this.pieceCount - 1] = trailing
-				this.pClusters[this.pieceCount - 1] = partial ? this.countClusters(p.text, start, contentEnd) : (p.clusters[item] ?? 0)
+				this.pClusters[this.pieceCount - 1] = partial ? clusterCount(p.text, start, contentEnd) : (p.clusters[item] ?? 0)
 
 				if (this.tabPending && this.tabAlign === TabAlignment.DECIMAL && Number.isNaN(this.tabDecimal) && kind === ItemKind.TEXT) {
 					const at = indexIn(p.text, g.decimalSeparator ?? 0x2e, start, contentEnd)
@@ -1400,15 +1408,7 @@ export class ParagraphLayouter {
 		const caps = styles.caps[style] ?? Caps.NONE
 		const raw = caps === Caps.NONE ? styles.cache.measure(font, p.text, start, end) : widthUpper(styles, font, p.text, start, end)
 
-		return advanceOf(raw, styles.letterSpacing[style] ?? 0, this.countClusters(p.text, start, end)) * (styles.scaleX[style] ?? 1)
-	}
-
-	private countClusters(text: string, start: number, end: number): number {
-		let clusters = 0
-
-		for (let k = start; k < end; k = nextCluster(text, k, end)) clusters++
-
-		return clusters
+		return advanceOf(raw, styles.letterSpacing[style] ?? 0, clusterCount(p.text, start, end)) * (styles.scaleX[style] ?? 1)
 	}
 
 	// Adds a piece and returns its index; the caller writes its width and space (pWidth, pSpace) itself: a
@@ -1433,6 +1433,7 @@ export class ParagraphLayouter {
 		this.pLeader[k] = 0
 		this.pWord[k] = 0
 		this.pLetter[k] = 0
+		this.pKashida[k] = 0
 		this.pLevel[k] = p.kind[item] === ItemKind.TAB || p.kind[item] === ItemKind.BREAK ? p.level : (p.levels[item] ?? 0)
 
 		return k
@@ -1572,6 +1573,7 @@ export class ParagraphLayouter {
 			if (((this.pFlags[k] ?? 0) & FragmentFlag.HYPHEN) !== 0) w += this.styles.hyphenWidth(p.style[item] ?? 0)
 
 			this.pW[k] = w
+			this.pKashida[k] = 0
 		}
 
 		this.resolveTabs(p, g, from, to, segStart)
@@ -1586,13 +1588,13 @@ export class ParagraphLayouter {
 		if (free < this.leastFree) this.leastFree = free
 		let justified = false
 
-		if (alignment === Alignment.BOTH || alignment === Alignment.DISTRIBUTE) {
+		if (alignment >= Alignment.BOTH) {
 			const lineBreakEnd = ended === BreakKind.LINE || ended >= BreakKind.LINE_CLEAR_LEFT
 			const lastRow = fill === Fill.END || (fill === Fill.FORCED && !lineBreakEnd) || (lineBreakEnd && g.expandLineBreaks === false)
 			const tabAllows = lastTab < 0 || this.pAlign[lastTab] === TabAlignment.START
 
 			if (free > EPSILON && tabAllows && (alignment === Alignment.DISTRIBUTE || !lastRow)) {
-				justified = this.justify(p, alignment === Alignment.DISTRIBUTE, Math.max(from, lastTab + 1), lastContent, free)
+				justified = this.justify(p, alignment, Math.max(from, lastTab + 1), lastContent, free)
 			}
 
 			alignment = Alignment.START
@@ -1615,7 +1617,8 @@ export class ParagraphLayouter {
 	// distribute and for East Asian lines without spaces. A Latin line without spaces stays as it is.
 	// Lines mixing ideographs with spaced Latin words widen only the spaces: whether Word also spaces the
 	// ideographs there is unverified (the corpus has no justified CJK paragraphs and no rendered output).
-	private justify(p: PreparedParagraph, distribute: boolean, from: number, last: number, free: number): boolean {
+	private justify(p: PreparedParagraph, alignment: number, from: number, last: number, free: number): boolean {
+		const distribute = alignment === Alignment.DISTRIBUTE || alignment === Alignment.THAI_DISTRIBUTE
 		let spaces = 0
 		let clusters = 0
 		let eastAsian = false
@@ -1632,6 +1635,10 @@ export class ParagraphLayouter {
 			lastText = k
 		}
 
+		const lengthened = alignment === Alignment.KASHIDA ? this.kashida(p, from, last, free) : 0
+
+		free -= lengthened
+
 		if (!distribute && spaces > 0) {
 			const extra = free / spaces
 
@@ -1645,6 +1652,7 @@ export class ParagraphLayouter {
 			return true
 		}
 
+		if (lengthened > 0) return true
 		if ((!distribute && !eastAsian) || clusters < 2) return false
 
 		const extra = free / (clusters - 1)
@@ -1661,6 +1669,51 @@ export class ParagraphLayouter {
 		}
 
 		return true
+	}
+
+	// Lengthens the Arabic words of pieces [from, last] with as many whole tatweels as fit in `free`: as many at every
+	// kashida position, then one more at each of the first positions in logical order. Returns the width added.
+	private kashida(p: PreparedParagraph, from: number, last: number, free: number): number {
+		const styles = this.styles
+		let room = 0
+
+		for (let k = from; k <= last; k++) {
+			const item = this.pItem[k] ?? 0
+
+			if (p.kind[item] !== ItemKind.TEXT) continue
+
+			// A face without a tatweel of some width lengthens nothing (and would want countless of them).
+			const width = styles.tatweelWidth(p.style[item] ?? 0)
+			const count = width >= MIN_TATWEEL ? kashidaCount(p.text, this.pStart[k] ?? 0, this.pContentEnd[k] ?? 0) : 0
+
+			this.pKashida[k] = count
+			room += count * width
+		}
+
+		if (room <= 0) return 0
+
+		const tatweels = Math.floor(free / room)
+		let left = free - tatweels * room
+		let added = 0
+		// Extras stop at the first position one does not fit, so they stay a prefix whatever fragments merge.
+		let extras = true
+
+		for (let k = from; k <= last; k++) {
+			const count = this.pKashida[k] ?? 0
+
+			if (count === 0) continue
+
+			const width = styles.tatweelWidth(p.style[this.pItem[k] ?? 0] ?? 0)
+			const extra: number = extras ? Math.min(count, Math.floor(left / width)) : 0
+
+			extras &&= extra === count
+			left -= extra * width
+			this.pKashida[k] = kashidaAux(tatweels, extra)
+			this.pW[k] = (this.pW[k] ?? 0) + (tatweels * count + extra) * width
+			added += (tatweels * count + extra) * width
+		}
+
+		return added
 	}
 
 	// Tab widths: left stops reach their position; right, centre and decimal stops pull the following
@@ -1851,7 +1904,13 @@ export class ParagraphLayouter {
 			const end = k === lastContent ? (this.pContentEnd[k] ?? 0) : (this.pEnd[k] ?? 0)
 			const x = this.pU[k] ?? 0
 			const w = this.pW[k] ?? 0
-			const aux = kind === ItemKind.OBJECT ? (p.objectId[p.aux[item] ?? 0] ?? 0) : kind === ItemKind.TAB ? (this.pLeader[k] ?? 0) : 0
+			// Text: the tatweels at each kashida position.
+			const aux =
+				kind === ItemKind.OBJECT
+					? (p.objectId[p.aux[item] ?? 0] ?? 0)
+					: kind === ItemKind.TAB
+						? (this.pLeader[k] ?? 0)
+						: (this.pKashida[k] ?? 0)
 			const word = this.pWord[k] ?? 0
 			const letter = this.pLetter[k] ?? 0
 			const rtl = (level & 1) === 1
@@ -1863,11 +1922,13 @@ export class ParagraphLayouter {
 				fStyle === style &&
 				fWord === word &&
 				fLetter === letter &&
+				mergedKashida(fAux, aux) !== undefined &&
 				Math.abs(fx + fw - x) < 0.01 &&
 				(rtl ? end === fStart : start === fEnd)
 
 			if (continues) {
 				fw += w
+				fAux = mergedKashida(fAux, aux) ?? fAux
 				fStart = Math.min(fStart, start)
 				fEnd = Math.max(fEnd, end)
 				fInfo |= info & FragmentFlag.HYPHEN
@@ -2026,6 +2087,7 @@ export class ParagraphLayouter {
 		this.pW = resizeF64(this.pW, size)
 		this.pWord = resizeF64(this.pWord, size)
 		this.pLetter = resizeF64(this.pLetter, size)
+		this.pKashida = resizeInt(this.pKashida, size)
 		this.pLevel = resizeU8(this.pLevel, size)
 	}
 
@@ -2114,6 +2176,15 @@ function countSpaces(text: string, start: number, end: number): number {
 // The end of the extended grapheme cluster (UAX #29) starting at `at`, a cluster boundary.
 export function nextCluster(text: string, at: number, end: number): number {
 	return clusterEnd(text, at, end, null)
+}
+
+// The extended grapheme clusters in [start, end): the units letter spacing is applied per.
+export function clusterCount(text: string, start: number, end: number): number {
+	let clusters = 0
+
+	for (let k = start; k < end; k = nextCluster(text, k, end)) clusters++
+
+	return clusters
 }
 
 // Grapheme_Cluster_Break Control in the BMP (the code units UAX #29 GB4/GB5 break around).

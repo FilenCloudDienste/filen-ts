@@ -1,4 +1,5 @@
-import { Namespaces, XmlEditor, type XmlDocument } from "../../../xml/index"
+import { encodeUtf8, Namespaces, XmlEditor, type XmlDocument } from "../../../xml/index"
+import { addedSources, sourceMarkup, sourcesPartMarkup, sourcesPart, sourcesPropertiesMarkup } from "../../fields/bibliography"
 import { partReader } from "../../model/reader"
 import { BindingStores, CORE_PROPERTIES_STORE, boundNode, changedBindings, editedValue, type BoundControl } from "../../forms/binding"
 import { holdsBindings } from "../../forms/positions"
@@ -58,7 +59,57 @@ export function updatedNode(document: XmlDocument, namespaces: Namespaces, contr
 	return node >= 0 && document.firstChildElement(node) < 0 ? node : -1
 }
 
+const CUSTOM_XML_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml"
+const CUSTOM_XML_PROPS_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps"
+const CUSTOM_XML_PROPS_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.customXmlProperties+xml"
+const CUSTOM_XML_CONTENT_TYPE = "application/xml"
+
+// Sources added in the editor (bibliography.ts): appended to the file's list, or a new list item made for them as
+// Word makes one (customXml/itemN.xml with its properties part naming the bibliography schema, related from the
+// main part). Each save writes them from the package as opened.
+async function writeSources(parts: SaveParts): Promise<void> {
+	const sources = addedSources(parts.context)
+
+	if (sources.length === 0) return
+
+	const { part, prefix } = await sourcesPart(parts.pkg)
+
+	if (part !== undefined) {
+		const document = await parts.xml(part)
+		const root = document?.documentElement() ?? -1
+
+		if (document === undefined || root < 0) return
+
+		const editor = new XmlEditor(document)
+
+		editor.append(root, sources.map(source => sourceMarkup(source, prefix)).join(""))
+		parts.replace(part, editor.serialize())
+
+		return
+	}
+
+	let n = 1
+
+	while (
+		parts.freeName(`customXml/item${n}.xml`) !== `customXml/item${n}.xml` ||
+		parts.freeName(`customXml/itemProps${n}.xml`) !== `customXml/itemProps${n}.xml`
+	)
+		n++
+
+	const item = `customXml/item${n}.xml`
+	const props = `customXml/itemProps${n}.xml`
+	const id = globalThis.crypto.randomUUID().toUpperCase()
+
+	parts.add(props, encodeUtf8(sourcesPropertiesMarkup(id)), CUSTOM_XML_PROPS_CONTENT_TYPE)
+	parts.add(item, encodeUtf8(sourcesPartMarkup(sources)), CUSTOM_XML_CONTENT_TYPE, {
+		relationships: [{ id: "rId1", type: CUSTOM_XML_PROPS_TYPE, target: `itemProps${n}.xml` }]
+	})
+	parts.relationship(parts.pkg.mainPart, { type: CUSTOM_XML_TYPE, target: `../${item}` })
+}
+
 async function contribute(parts: SaveParts, written: WrittenStories): Promise<void> {
+	await writeSources(parts)
+
 	const changed = changedStores(written)
 
 	if (changed.size === 0) return

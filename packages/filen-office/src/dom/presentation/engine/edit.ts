@@ -8,13 +8,14 @@ import { noteIssuedNames } from "../../../core/presentation/issuedNames"
 import { carryRelationships, withHeldRelationships } from "../../../core/pptx/write/carry"
 import { importedSlideParts } from "../../../core/pptx/write/importSlide"
 import { notesBoxOf, prepareReview } from "./review"
+import { duplicateCarried } from "./clip"
 import { proveOdpSlide } from "../../../core/odp/write/proof"
 import { odpSourceReading } from "../../../core/odp/write/session"
 import { odpWriteSource } from "../../../core/odp/write/source"
 import { encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../../core/xml/index"
 import { crc32, parseRelationships, partKey, relationshipsPartName, Relationships } from "../../../core/opc/index"
 import type { PptxParts } from "../../../core/pptx/package"
-import { heldEffects, readLine, type ReadContext } from "../../../core/pptx/read/drawing"
+import { fillOf, heldEffects, readLine, type ReadContext } from "../../../core/pptx/read/drawing"
 import { readSlidePart } from "../../../core/pptx/read/slide"
 import { G, P_MAIN, partReader, type PartReader } from "../../../core/pptx/read/xml"
 import { sourcePictureFill } from "../../../core/pptx/write/emit/picture"
@@ -47,6 +48,8 @@ import {
 import {
 	designInfo,
 	designLayouts,
+	foreignDesignPart,
+	judgesEverySlide,
 	predictedDesignTouches,
 	predictedSizeTouches,
 	type DesignReading
@@ -673,6 +676,15 @@ function basePart(parts: PptxParts, slide: SlideNode): string | undefined {
 	return src?.format === "pptx" && !isRawPart(src.part) && src.epoch === parts.epoch && parts.opc.has(src.part) ? src.part : undefined
 }
 
+// Whether a layout part is one a node of the deck has (a gallery or a pasted master's layout no save wrote yet).
+function heldLayout(deck: Deck, part: string): boolean {
+	const key = partKey(part)
+
+	for (const ref of deck.layouts) if (partKey(deck.nodes.get(ref)?.part ?? "") === key) return true
+
+	return false
+}
+
 // Relationship kinds a restored part may name outside what it held: the writer re-targets or drops slide jumps.
 const RESTORE_UNCHECKED: ReadonlySet<string> = new Set(["slide"])
 
@@ -846,7 +858,9 @@ function contextFor(
 					RESTORE_UNCHECKED.has(reference.kind) ||
 					names.has(partKey(reference.part)) ||
 					parts.opc.has(reference.part) ||
-					part.absent?.includes(reference.part) === true
+					part.absent?.includes(reference.part) === true ||
+					// A layout a design op made or held that no save wrote yet (a pasted slide's).
+					(reference.kind === "slideLayout" && heldLayout(deck, reference.part))
 				)
 					continue
 
@@ -885,6 +899,21 @@ function contextFor(
 			}
 
 			return ln < 0 ? undefined : readLine(context, ln)
+		},
+		sourceFill: src => {
+			const document = state.raw.get(src.part)?.document ?? (src.epoch === parts.epoch ? parts.document(src.part) : undefined)
+
+			if (document === undefined || src.node <= 0 || src.node >= document.count) return refused("notFound", src.part)
+
+			const reader = partReader(document)
+			const properties = reader.child(src.node, G.P, reader.local(src.node) === "grpSp" ? "grpSpPr" : "spPr")
+			// A picture fill names an image through the slide's relationships.
+			const context = {
+				...effectsContext(reader, src.part, src.epoch),
+				relationships: withHeldRelationships(deck, src.part, cache.relationships.get(partKey(src.part)) ?? new Relationships([]))
+			}
+
+			return properties < 0 ? undefined : fillOf(context, properties)
 		},
 		sourceEffects: src => {
 			const document = state.raw.get(src.part)?.document ?? (src.epoch === parts.epoch ? parts.document(src.part) : undefined)
@@ -1144,7 +1173,22 @@ function contextFor(
 
 			return readPart(parts, ref ?? slideRef(state.nextRef++), part.name, document, relationships)
 		},
-		newDesignPart: kind => newPartName(state, deck, parts, kind)
+		newDesignPart: kind => newPartName(state, deck, parts, kind),
+		themeBytes: part => parts.theme(part)?.document.bytes.slice(),
+		newCarriedPart: like => newMediaName(state, deck, parts, like),
+		// An XML part of another deck's master (a chart, a diagram's parts) read as the package's are.
+		holdPart(part) {
+			if (!XML_CONTENT.test(part.contentType) || parts.document(part.name) !== undefined) return undefined
+			if (part.bytes.length > parts.budgets.xmlPartBytes) return refused("tooLarge", `the pasted part ${part.name}`)
+
+			try {
+				parts.adopt(part.name, parseXml(part.bytes))
+			} catch {
+				return refused("malformed", `the pasted part ${part.name}`)
+			}
+
+			return undefined
+		}
 	}
 
 	return reading
@@ -1264,12 +1308,15 @@ async function prepareOdp(
 	const unproved = aroundShapesOnly(op, touches)
 
 	// A theme or size change judges every slide (its master, its shapes): all parsed first.
-	if (op.family === "design" && (op.kind !== "setBackground" || op.slides === "all")) for (const ref of deck.slides) slides.add(ref)
+	if (op.family === "design" && judgesEverySlide(op)) for (const ref of deck.slides) slides.add(ref)
 
 	if (op.family === "slide") {
 		if (op.kind === "delete" || op.kind === "hide" || op.kind === "move") for (const ref of op.slides) slides.add(ref)
 		if (op.kind === "duplicate" || op.kind === "setLayout" || op.kind === "reset") slides.add(op.slide)
 		if (op.kind === "delete") for (const ref of await source.linkingTo(op.slides, deck)) slides.add(ref)
+		// Pages of another deck take a layout of the master of the page they follow (apply/slide.ts importLayout).
+		if (op.kind === "import")
+			for (const ref of [deck.slides[op.at - 1], deck.slides[op.at]]) if (ref !== undefined) await parts.slide(ref, slicing)
 	}
 
 	for (const ref of slides) {
@@ -1346,7 +1393,7 @@ async function prepare(
 	const slides = slidesOf(opTouches(op))
 
 	// A theme or size change judges every slide (its master, its shapes): all parsed first.
-	if (op.family === "design" && (op.kind !== "setBackground" || op.slides === "all")) for (const ref of deck.slides) slides.add(ref)
+	if (op.family === "design" && judgesEverySlide(op)) for (const ref of deck.slides) slides.add(ref)
 
 	if (op.family === "slide") {
 		if (op.kind === "delete" || op.kind === "hide" || op.kind === "move" || op.kind === "setHeaderFooter")
@@ -1668,7 +1715,7 @@ function predictedTouches(deck: Deck, op: DeckOp): Touch[] {
 
 			out.push({ ...target, dirt: { kind: "xfrm" } }, { ...target, dirt: { kind: "node" } })
 
-			for (const group of ["geometry", "fill", "ln", "effects", "bodyPr"] as const)
+			for (const group of ["geometry", "fill", "ln", "effects", "bevel", "bodyPr"] as const)
 				out.push({ ...target, dirt: { kind: "props", group } })
 		}
 	}
@@ -1682,7 +1729,7 @@ const SHAPE_DIRTS: readonly Dirt[] = [
 	{ kind: "node" },
 	{ kind: "xfrm" },
 	{ kind: "text" },
-	...(["geometry", "fill", "ln", "effects", "bodyPr", "style"] as const).map(group => ({ kind: "props", group }) as const)
+	...(["geometry", "fill", "ln", "effects", "bevel", "bodyPr", "style"] as const).map(group => ({ kind: "props", group }) as const)
 ]
 const SLIDE_PART_DIRTS: readonly Dirt[] = (
 	["background", "timing", "transition", "hf", "clrMapOvr", "attributes", "notes", "comments"] as const
@@ -1823,6 +1870,8 @@ function changed(session: EngineSession, state: EditState, touches: readonly Tou
 				!deck.masters.includes(touch.slide))
 	)
 	const showChanged = touches.some(touch => touch.kind === "presentation" && touch.what === "show")
+	// The custom shows: edited, or a slide they hold deleted or put back.
+	const customShowsChanged = touches.some(touch => touch.kind === "presentation" && touch.what === "customShows")
 	// A design op: the slide size, or masters and layouts added or dropped (node touches on nodes no slide list holds).
 	// A layout or master renamed, added or removed (the Slide Master view's commands) is one too.
 	const designChanged = touches.some(
@@ -1841,7 +1890,7 @@ function changed(session: EngineSession, state: EditState, touches: readonly Tou
 		canUndo: state.history.canUndo,
 		canRedo: state.history.canRedo,
 		slides: changedSlides(deck, touches, list),
-		...(listChanged || showChanged || designChanged
+		...(listChanged || showChanged || customShowsChanged || designChanged
 			? {
 					info: {
 						...(listChanged
@@ -1854,6 +1903,7 @@ function changed(session: EngineSession, state: EditState, touches: readonly Tou
 								}
 							: {}),
 						...(showChanged ? { show: deck.show } : {}),
+						...(customShowsChanged ? { customShows: deck.customShows } : {}),
 						...(designChanged
 							? {
 									size: { ...deck.size },
@@ -1980,12 +2030,18 @@ function fingerprintBytes(map: ReadonlyMap<TouchKey, Fingerprint>): number {
 }
 
 // `open`: the body open in the text editor view, answered as a seed when the step touched it.
-async function command(context: CallContext, op: DeckOp, options: EditOptions, open?: ShapeRef): Promise<CommandResult> {
+async function command(context: CallContext, asked: DeckOp, options: EditOptions, open?: ShapeRef): Promise<CommandResult> {
 	const session = context.session
 	const state = stateOf(session)
-
 	return serial(session, async () => {
 		if (session.deck.gate.length > 0) return { ok: false, refusal: "viewOnly" }
+
+		// A duplicate's copy is made in this turn: undo, redo or an edit queued after it cannot land between the two.
+		const op = await duplicateCarried(context, asked, async probe => {
+			await prepare(session, state, probe, context.slicing, options)
+
+			return contextFor(session, state)
+		})
 
 		await reviveFor(session, state, op, context.slicing, options)
 
@@ -2465,7 +2521,8 @@ export function chartPartSource(session: EngineSession, parts: PptxParts): Chart
 			if (held !== undefined) return held
 		}
 
-		return undefined
+		// A part of another deck's master a paste holds (a chart on its layout).
+		return foreignDesignPart(session.deck, name)
 	}
 	const opc = parts.opc
 

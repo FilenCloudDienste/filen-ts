@@ -84,11 +84,13 @@ export function filterAt(layout: SheetLayout | null, row: number, col: number): 
 	return null
 }
 
-// The filter Clear and Reapply act on: the one at the cell, else the sheet's own; its header's first cell.
+// The filter Clear and Reapply act on: the one at the cell, else the sheet's own, else an advanced filter shown in
+// place; its header's first cell.
 export function clearTarget(layout: SheetLayout | null, row: number, col: number): { row: number; col: number } | null {
-	const at = filterAt(layout, row, col) ?? layout?.extensions?.filters?.ranges.find(range => range.table === null) ?? null
+	const filters = layout?.extensions?.filters
+	const at = filterAt(layout, row, col)?.range ?? filters?.ranges.find(range => range.table === null)?.range ?? filters?.advanced ?? null
 
-	return at === null ? null : { row: at.range.startRow, col: at.range.startCol }
+	return at === null ? null : { row: at.startRow, col: at.startCol }
 }
 
 // --- The values list ---

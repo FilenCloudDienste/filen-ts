@@ -7,7 +7,7 @@ import { compileSource } from "../core/anim/timegraph"
 import { DrawingList } from "../core/drawingml/index"
 import { DEFAULT_PRESENTATION_BUDGETS } from "../core/presentation/budget"
 import { slideRef, type SlideRef } from "../core/presentation/model"
-import { drawingData } from "../core/presentation/render/slide"
+import { drawingDataOf } from "../core/drawingml/data"
 import type { BitmapLike, PresentationSessionApi, ShowLayer, SlideRender } from "../dom/presentation/protocol"
 import { layerParents, showLayerIndex } from "../dom/presentation/engine/show"
 import type { ShowController } from "../react/presentation/show/controller"
@@ -83,13 +83,13 @@ class Bitmap implements BitmapLike {
 
 const slides = [0, 1, 2].map(n => ({ ref: slideRef(500 + n), hidden: false }))
 
-function background(): ReturnType<typeof drawingData> {
+function background(): ReturnType<typeof drawingDataOf> {
 	const list = new DrawingList()
 
 	list.width = 1280
 	list.height = 720
 
-	return drawingData(list)
+	return drawingDataOf(list)
 }
 
 function session(

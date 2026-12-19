@@ -26,6 +26,7 @@ const REFUSALS: Record<PresentationRefusal, true> = {
 	needsPassword: true,
 	wrongPassword: true,
 	passwordUnsupported: true,
+	protectionInvalid: true,
 	rightsManaged: true,
 	unsupportedEncryption: true,
 	damagedEncryption: true,

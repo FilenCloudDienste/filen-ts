@@ -1,4 +1,4 @@
-import { BreakKind, ParagraphBuilder, TabAlignment, TabLeader, type StyleTable } from "../../text/index"
+import { BreakKind, ParagraphBuilder, TabAlignment, TabLeader, clusterCount, type StyleTable } from "../../text/index"
 import type { DocxModel } from "../model/document"
 import { BreakClear, BreakType, FieldCharType, Item, RevisionView } from "../model/kinds"
 import { Ns } from "../model/namespaces"
@@ -7,7 +7,7 @@ import type { CounterSetSnapshot, ListMarker, NumberingCounters } from "../numbe
 import type { PictureBullet } from "../numbering/numbering"
 import { EMPTY_RUN } from "../props/parse"
 import type { PropsStore } from "../props/store"
-import type { ResolvedRunProps, RunProps } from "../props/types"
+import type { FitTextProps, ResolvedRunProps, RunProps } from "../props/types"
 import type { CellFormat, ParagraphFormat, PropertyResolver } from "../styles/resolve"
 import {
 	FieldKind,
@@ -24,7 +24,8 @@ import {
 } from "./fields"
 import { TAB_LEADERS } from "./geometry"
 import { objectAt, ObjectKind, type ObjectSizer, type ObjectTable } from "./objects"
-import { TrackedLook, revisionLook, shadingDark, type RunStyles } from "./styles"
+import { TrackedLook, revisionLook, shadingDark, type CharGrid, type RunStyles } from "./styles"
+import { uprightAscent } from "./turns"
 import { halfPoints, points, twips } from "./units"
 
 // Builds the text a paragraph lays out from the model: runs resolved to styles, fields shown as their
@@ -88,6 +89,31 @@ export interface NoteNumbers {
 }
 
 // The story a paragraph belongs to, and its own counters.
+// Text of natural width `measured.natural` fitted into `target` px: squeezed when wider, spread when narrower.
+function fitted(
+	measured: { readonly end: number; readonly natural: number; readonly characters: number },
+	target: number,
+	width: number,
+	id: number | undefined
+): FitGroup {
+	const { end, natural, characters } = measured
+
+	if (!(natural > 0) || characters === 0 || !(target > 0)) return { end, width, id, scale: 1, spacing: 0 }
+
+	return target >= natural
+		? { end, width, id, scale: 1, spacing: (target - natural) / characters }
+		: { end, width, id, scale: target / natural, spacing: 0 }
+}
+
+// Runs fitted into one width (w:fitText): where the group ends (item), its width and id, and how its text is drawn.
+interface FitGroup {
+	readonly end: number
+	readonly width: number
+	readonly id: number | undefined
+	readonly scale: number
+	readonly spacing: number
+}
+
 export interface StoryContext {
 	readonly part: StoryPart
 	readonly story: number
@@ -102,6 +128,36 @@ export interface StoryContext {
 }
 
 export const FieldFlag = { PAGE: 1, TOTALS: 2 } as const
+
+// How a ruby's annotation sits over its base text (w:rubyAlign, ST_RubyAlign).
+export const RubyAlign = { CENTER: 0, START: 1, END: 2, DISTRIBUTE_LETTER: 3, DISTRIBUTE_SPACE: 4 } as const
+
+export type RubyAlign = (typeof RubyAlign)[keyof typeof RubyAlign]
+
+// A ruby's annotation (phonetic guide), drawn over its base text [start, end) of the paragraph text.
+export interface RubyAnnotation {
+	readonly start: number
+	readonly end: number
+	// The annotation as drawn, and its pieces of one style: start, end, style and width (px) per piece.
+	readonly text: string
+	readonly pieces: readonly number[]
+	readonly width: number
+	readonly ascent: number
+	readonly descent: number
+	// Its baseline above the base text's (px).
+	readonly raise: number
+	readonly align: RubyAlign
+}
+
+// The w:rubyAlign values; rightVertical sits at the end as right does.
+const RUBY_ALIGN: Readonly<Record<string, RubyAlign>> = {
+	center: RubyAlign.CENTER,
+	left: RubyAlign.START,
+	right: RubyAlign.END,
+	rightVertical: RubyAlign.END,
+	distributeLetter: RubyAlign.DISTRIBUTE_LETTER,
+	distributeSpace: RubyAlign.DISTRIBUTE_SPACE
+}
 
 export class BuiltParagraph {
 	first = -1
@@ -135,6 +191,9 @@ export class BuiltParagraph {
 	dropCap: "drop" | "margin" | undefined = undefined
 	// Where each item's content landed in `text` (SOURCE_MAP_INTS per item), when the layout records it.
 	map: Int32Array | undefined = undefined
+	// Ruby annotations in text order, and their base texts as [start, end) pairs (kept on one line).
+	readonly rubies: RubyAnnotation[] = []
+	readonly rubyRanges: number[] = []
 
 	reset(): void {
 		this.first = -1
@@ -158,6 +217,8 @@ export class BuiltParagraph {
 		this.empty = true
 		this.dropCap = undefined
 		this.map = undefined
+		this.rubies.length = 0
+		this.rubyRanges.length = 0
 	}
 }
 
@@ -387,6 +448,12 @@ export class ContentBuilder {
 	private story: StoryContext | undefined = undefined
 	private format: ParagraphFormat | undefined = undefined
 	private columnWidth = 0
+	// The w:fitText group the runs being built belong to.
+	private fit: FitGroup | undefined = undefined
+	// The paragraphs built lie in a cell fitting its text into its width (w:tcFitText).
+	private fitCell = false
+	// That fit for the paragraph being built.
+	private cellFit: FitGroup | undefined = undefined
 	private readonly map: number[] = []
 
 	constructor(services: ContentServices) {
@@ -401,6 +468,14 @@ export class ContentBuilder {
 	setShowHidden(on: boolean): void {
 		this.showHidden = on
 	}
+
+	// The paragraphs built from now on lie in a section's sideways frame, where inline objects stand upright: their
+	// height runs along the line, their width across it.
+	uprightObjects = false
+
+	// The character grid of the section the paragraphs built from now on lie in (null: none). A paragraph with
+	// w:snapToGrid off lays its text out without it.
+	charGrid: CharGrid | null = null
 
 	// Shows fields as their codes (see FieldCodes), or as their results when undefined. Takes effect for the
 	// paragraphs built from now on: the layout lays out again.
@@ -481,7 +556,8 @@ export class ContentBuilder {
 		columnWidth: number,
 		page: PageValues,
 		out: BuiltParagraph,
-		dark: boolean = false
+		dark: boolean = false,
+		fitCell: boolean = false
 	): void {
 		const services = this.services
 		const styles = services.styles
@@ -500,6 +576,7 @@ export class ContentBuilder {
 		this.page = page
 		this.story = story
 		this.columnWidth = columnWidth
+		this.fitCell = fitCell
 		this.map.length = 0
 		out.first = first
 		out.firstPart = firstPart.index
@@ -516,6 +593,7 @@ export class ContentBuilder {
 		services.notes.beginParagraph()
 
 		styles.darkBackground = darkBehind(formats[0] ?? lastFormat)
+		styles.setCharGrid((formats[0] ?? lastFormat).props.snapToGrid ? this.charGrid : null)
 		this.marker(story, firstPart, first, formats[0] ?? lastFormat)
 		this.resetFields()
 
@@ -523,11 +601,13 @@ export class ContentBuilder {
 			const format = formats[k] ?? lastFormat
 
 			styles.darkBackground = darkBehind(format)
+			styles.setCharGrid(format.props.snapToGrid ? this.charGrid : null)
 			this.format = format
 			this.paragraph(parts[k] ?? firstPart, items[k] ?? -1, format)
 		}
 
 		styles.darkBackground = false
+		styles.setCharGrid(null)
 		out.text = builder.finish().text
 
 		if (services.recordMaps || this.map.length > 0) out.map = Int32Array.from(this.map)
@@ -631,6 +711,22 @@ export class ContentBuilder {
 			simpleEnd = -1
 		}
 
+		this.fit = undefined
+
+		if (this.fitCell) {
+			const indent = format.props.indent
+			const room = this.columnWidth - twips(Math.max(0, indent.start) + Math.max(0, indent.end) + Math.max(0, indent.firstLine))
+
+			this.cellFit = fitted(
+				this.measureRuns(part, paragraph + 1, end, format, () => true),
+				room,
+				0,
+				undefined
+			)
+		} else {
+			this.cellFit = undefined
+		}
+
 		// Fields stop at each paragraph's end; shown as codes, a field spanning paragraphs joins them (their marks
 		// are hidden) and goes on.
 		if (this.codes === undefined) this.resetFields()
@@ -655,6 +751,18 @@ export class ContentBuilder {
 					const row = part.runs.rPr[part.aux[item] ?? -1] ?? -1
 
 					run = resolver.run(format, store.runLook(part.document, row))
+
+					const fitText = run.fitText
+
+					if (fitText === undefined || !(fitText.width > 0)) this.fit = undefined
+					else if (
+						this.fit === undefined ||
+						item >= this.fit.end ||
+						this.fit.width !== fitText.width ||
+						this.fit.id !== fitText.id
+					)
+						this.fit = this.fitGroup(part, item, end, format, fitText)
+
 					runEnd = next
 					revision = view === RevisionView.Markup ? this.revisionOf(part, item, paragraph) : TrackedLook.NONE
 					runHidden = run.vanish || run.specVanish
@@ -805,7 +913,7 @@ export class ContentBuilder {
 
 					break
 				case Item.Ruby:
-					if (this.hidden === 0 && !runHidden) this.ruby(part, item, run, revision)
+					if (this.hidden === 0 && !runHidden) this.ruby(part, item, format, run, revision)
 
 					break
 				case Item.Paragraph:
@@ -860,11 +968,86 @@ export class ContentBuilder {
 		const builder = this.builder
 
 		const styles = this.services.styles
+		const fit = run.fitText === undefined ? this.cellFit : this.fit
 
 		styles.forEachStyle(text, run, revision, (from, to, style) => {
-			builder.append(styles.drawn(style, from === 0 && to === text.length ? text : text.slice(from, to)), style)
+			const fitted = fit === undefined ? style : styles.fitted(style, fit.scale, fit.spacing)
+
+			builder.append(styles.drawn(fitted, from === 0 && to === text.length ? text : text.slice(from, to)), fitted)
 		})
 		this.out.empty = false
+	}
+
+	// The runs from `from` on fitted into one width (w:fitText `fit`: the run's, and those after it with the same
+	// width and id, Word's Fit Text): their text squeezed (scaled) or spread (spaced out) to take that width.
+	private fitGroup(part: StoryPart, from: number, end: number, format: ParagraphFormat, fit: FitTextProps): FitGroup {
+		const measured = this.measureRuns(
+			part,
+			from,
+			end,
+			format,
+			run => run.fitText !== undefined && run.fitText.width === fit.width && run.fitText.id === fit.id
+		)
+
+		return fitted(measured, twips(fit.width), fit.width, fit.id)
+	}
+
+	// The natural width and character count of the text of the runs from `from` on (before `end`, the paragraph's)
+	// that `accept` takes, up to the first it does not: and the item where they end.
+	private measureRuns(
+		part: StoryPart,
+		from: number,
+		end: number,
+		format: ParagraphFormat,
+		accept: (run: ResolvedRunProps) => boolean
+	): { readonly end: number; readonly natural: number; readonly characters: number } {
+		const services = this.services
+		const styles = services.styles
+		let natural = 0
+		let characters = 0
+		let item = from
+
+		while (item < end) {
+			const kind = part.kinds[item]
+
+			if (kind === Item.Paragraph || kind === Item.Table) break
+			// A drawing's text boxes are laid out on their own.
+			if (kind === Item.Drawing || kind === Item.VmlPicture || kind === Item.EmbeddedObject) {
+				item = part.end(item)
+
+				continue
+			}
+			if (kind !== Item.Run) {
+				item++
+
+				continue
+			}
+
+			const run = services.resolver.run(format, services.store.runLook(part.document, part.runs.rPr[part.aux[item] ?? -1] ?? -1))
+
+			if (!accept(run)) break
+
+			const runEnd = part.end(item)
+
+			if (!(run.vanish || run.specVanish) || this.showHidden) {
+				for (let child = item + 1; child < runEnd; child++) {
+					if (part.kinds[child] !== Item.Text) continue
+
+					const text = this.textOf(part, child)
+
+					styles.forEachStyle(text, run, TrackedLook.NONE, (start, stop, style) => {
+						const drawn = styles.drawn(style, text.slice(start, stop))
+
+						natural += this.width(style, drawn, 0, drawn.length)
+						characters += drawn.length
+					})
+				}
+			}
+
+			item = runEnd
+		}
+
+		return { end: item, natural, characters }
 	}
 
 	private tab(run: ResolvedRunProps, revision: TrackedLook): void {
@@ -1222,22 +1405,130 @@ export class ContentBuilder {
 		const multiple =
 			!services.stretchObjects && spacing !== undefined && spacing.lineRule === "auto" && spacing.line > 0 ? spacing.line / 240 : 1
 
-		builder.object(style, placed.width, placed.ascent / multiple, (placed.height - placed.ascent) / multiple, placed.id)
+		const upright = this.uprightObjects
+		const ascent = upright ? uprightAscent(placed.width, placed.height, placed.ascent) : placed.ascent
+		const across = upright ? placed.width : placed.height
+
+		builder.object(style, upright ? placed.height : placed.width, ascent / multiple, (across - ascent) / multiple, placed.id)
 
 		if ((services.objects.textboxes[placed.id]?.length ?? 0) > 0) this.out.boxedObjects.push(placed.id)
 
 		this.out.empty = false
 	}
 
-	// Ruby: the base text (the annotation above it is not laid out yet).
-	private ruby(part: StoryPart, item: number, run: ResolvedRunProps, revision: TrackedLook): void {
-		for (let child = item + 1; child < part.end(item); child = part.end(child)) {
-			if (part.kinds[child] !== Item.RubyBase) continue
+	// A ruby (w:ruby, a phonetic guide): its base text in the base runs' formatting, kept on one line with room above it
+	// for the annotation (w:rt), which the flow draws over it (BuiltParagraph.rubies). The annotation is sized by
+	// w:hps and its baseline raised w:hpsRaise above the base's (the EQ field's \up Word writes phonetic guides as);
+	// a base narrower than its annotation spreads under it.
+	private ruby(part: StoryPart, item: number, format: ParagraphFormat, run: ResolvedRunProps, revision: TrackedLook): void {
+		const services = this.services
+		const styles = services.styles
+		const table = this.table
+		const builder = this.builder
+		const reader = part.reader
+		const properties = part.aux[item] ?? -1
+		const hps = reader.int(reader.child(properties, Ns.W, "hps"), Ns.W, "val", 0)
+		const raised = reader.int(reader.child(properties, Ns.W, "hpsRaise"), Ns.W, "val", -1)
+		const align = RUBY_ALIGN[reader.attr(reader.child(properties, Ns.W, "rubyAlign"), Ns.W, "val") ?? ""] ?? RubyAlign.CENTER
+		const lookOf = (runItem: number): RunProps => services.store.runLook(part.document, part.runs.rPr[part.aux[runItem] ?? -1] ?? -1)
+		let annotation = ""
+		// The direct formatting of the annotation's first run.
+		let annotationLook: RunProps | undefined
+		// The base text in pieces of one run: text, then its run.
+		const base: (string | ResolvedRunProps)[] = []
 
-			for (let inner = child + 1; inner < part.end(child); inner++) {
-				if (part.kinds[inner] === Item.Text) this.text(this.textOf(part, inner), run, revision)
+		for (let child = item + 1; child < part.end(item); child = part.end(child)) {
+			const kind = part.kinds[child]
+
+			if (kind !== Item.RubyText && kind !== Item.RubyBase) continue
+
+			let inner = run
+
+			for (let at = child + 1; at < part.end(child); at++) {
+				const innerKind = part.kinds[at]
+
+				if (innerKind === Item.Run) {
+					const look = lookOf(at)
+
+					inner = services.resolver.run(format, look)
+
+					if (kind === Item.RubyText) annotationLook ??= look
+				} else if (innerKind === Item.Text) {
+					const text = this.textOf(part, at)
+
+					if (kind === Item.RubyText) annotation += text
+					else base.push(text, inner)
+				}
 			}
 		}
+
+		const start = builder.length
+
+		if (annotation === "" || base.length === 0) {
+			for (let k = 0; k + 1 < base.length; k += 2) this.text(base[k] as string, base[k + 1] as ResolvedRunProps, revision)
+
+			return
+		}
+
+		// The annotation, in its run's formatting (the ruby's own run's without one) at w:hps.
+		const outer = part.parent(item)
+		const look = annotationLook ?? (part.kinds[outer] === Item.Run ? lookOf(outer) : EMPTY_RUN)
+		const guideRun = services.resolver.run(format, hps > 0 ? sizedRun(look, hps) : look)
+
+		const pieces: number[] = []
+		let drawnText = ""
+		let width = 0
+		let ascent = 0
+		let descent = 0
+
+		styles.forEachStyle(annotation, guideRun, revision, (from, to, style) => {
+			const drawn = styles.drawn(style, annotation.slice(from, to))
+			const pieceWidth = this.width(style, drawn, 0, drawn.length)
+
+			pieces.push(drawnText.length, drawnText.length + drawn.length, style, pieceWidth)
+			drawnText += drawn
+			width += pieceWidth
+			ascent = Math.max(ascent, table.ascent[style] ?? 0)
+			descent = Math.max(descent, table.descent[style] ?? 0)
+		})
+
+		// The base text's own styles and extent, then the same styles keeping the room above it.
+		const baseStyles: number[] = []
+		let baseWidth = 0
+		let baseAscent = 0
+		let characters = 0
+
+		for (let k = 0; k + 1 < base.length; k += 2) {
+			const text = base[k] as string
+
+			styles.forEachStyle(text, base[k + 1] as ResolvedRunProps, revision, (from, to, style) => {
+				const drawn = styles.drawn(style, text.slice(from, to))
+
+				baseStyles.push(style)
+				baseWidth += this.width(style, drawn, 0, drawn.length)
+				baseAscent = Math.max(baseAscent, table.ascent[style] ?? 0)
+				characters += clusterCount(drawn, 0, drawn.length)
+			})
+		}
+
+		const raise = raised >= 0 ? halfPoints(raised) : baseAscent + descent
+		const room = Math.max(0, raise + ascent - baseAscent)
+		const spacing = width > baseWidth && characters > 0 ? (width - baseWidth) / characters : 0
+		let piece = 0
+
+		for (let k = 0; k + 1 < base.length; k += 2) {
+			const text = base[k] as string
+
+			styles.forEachStyle(text, base[k + 1] as ResolvedRunProps, revision, (from, to) => {
+				const style = styles.withRoom(baseStyles[piece++] ?? 0, room, spacing)
+
+				builder.append(styles.drawn(style, text.slice(from, to)), style)
+			})
+		}
+
+		this.out.empty = false
+		this.out.rubies.push({ start, end: builder.length, text: drawnText, pieces, width, ascent, descent, raise, align })
+		this.out.rubyRanges.push(start, builder.length)
 	}
 }
 

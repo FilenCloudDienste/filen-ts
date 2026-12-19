@@ -4,12 +4,14 @@ import { returnRibbonFocus, takeRibbonOrigin, type RibbonOrigin } from "@/featur
 
 // What Set Up Slide Show chose for an open deck it could not save it in (a deck that can only be viewed, or a refused
 // change; used by every show started until the deck is closed, in place of the deck's own settings, OpenInfo.show),
-// and whether its dialog is open. Kept per deck store, gone with it. The dialog
+// and whether its dialog (or the Custom Shows dialog) is open. Kept per deck store, gone with it. The dialog
 // is asked for from the ribbon (whose groups unmount when an overflow menu closes) and shown by the deck's show layer.
 
 interface DeckShowState {
 	chosen: ShowOptions | undefined
 	setUpOpen: boolean
+	// The Custom Shows dialog is open.
+	customShowsOpen: boolean
 	// Where focus goes back to when the dialog closes (the ribbon's rule).
 	origin: RibbonOrigin | undefined
 	readonly listeners: Set<() => void>
@@ -21,7 +23,7 @@ function stateOf(store: PresentationStore): DeckShowState {
 	let state = states.get(store)
 
 	if (state === undefined) {
-		state = { chosen: undefined, setUpOpen: false, origin: undefined, listeners: new Set() }
+		state = { chosen: undefined, setUpOpen: false, customShowsOpen: false, origin: undefined, listeners: new Set() }
 		states.set(store, state)
 	}
 
@@ -57,6 +59,23 @@ export function setSetUpOpen(store: PresentationStore, open: boolean): void {
 	}
 }
 
+export function setCustomShowsOpen(store: PresentationStore, open: boolean): void {
+	const state = stateOf(store)
+
+	if (state.customShowsOpen === open) return
+
+	state.customShowsOpen = open
+
+	if (open) state.origin = takeRibbonOrigin()
+
+	changed(state)
+
+	if (!open && state.origin !== undefined) {
+		returnRibbonFocus(state.origin, () => state.customShowsOpen)
+		state.origin = undefined
+	}
+}
+
 function subscribe(store: PresentationStore): (listener: () => void) => () => void {
 	return listener => {
 		const state = stateOf(store)
@@ -75,4 +94,8 @@ export function useChosenShowOptions(store: PresentationStore): ShowOptions | un
 
 export function useSetUpOpen(store: PresentationStore): boolean {
 	return useSyncExternalStore(subscribe(store), () => stateOf(store).setUpOpen)
+}
+
+export function useCustomShowsOpen(store: PresentationStore): boolean {
+	return useSyncExternalStore(subscribe(store), () => stateOf(store).customShowsOpen)
 }

@@ -1,6 +1,4 @@
-import { LINE_FLOATS } from "../../../core/text/index"
-import { RECT_FLOATS, type DocxAnnotations } from "../../../dom/docx/annotations"
-import type { DocxPageData } from "../../../dom/docx/protocol"
+import { RECT_FLOATS, changeBarsOf, type DocxAnnotations } from "../../../dom/docx/annotations"
 
 // Where comments and tracked changes go beside and on the pages, as numbers an app draws with its own UI:
 // comment threads and formatting changes anchored per page, the lines change bars mark, and the boxes of
@@ -43,9 +41,10 @@ export interface DocxAnnotationIndex {
 interface PageBuild {
 	readonly threads: DocxAnnotationAnchor[]
 	readonly formatting: DocxAnnotationAnchor[]
-	readonly bars: number[]
 	readonly ranges: number[]
 }
+
+const NO_BARS = new Float32Array(0)
 
 function rectAt(annotations: DocxAnnotations, rect: number): DocxAnnotationAnchor & { readonly page: number } {
 	const f = rect * RECT_FLOATS
@@ -107,36 +106,13 @@ function threadRoots(comments: DocxAnnotations["comments"]): Int32Array {
 	return roots
 }
 
-// Merges [top, top + height) spans (sorted by top) where they overlap or touch.
-function mergeSpans(spans: number[]): Float32Array {
-	const pairs: [number, number][] = []
-
-	for (let k = 0; k + 1 < spans.length; k += 2) pairs.push([spans[k] ?? 0, spans[k + 1] ?? 0])
-
-	pairs.sort((a, b) => a[0] - b[0])
-
-	const out: number[] = []
-
-	for (const [top, height] of pairs) {
-		const last = out.length - 2
-
-		if (last >= 0 && top <= (out[last] ?? 0) + (out[last + 1] ?? 0) + 0.5) {
-			out[last + 1] = Math.max(out[last + 1] ?? 0, top + height - (out[last] ?? 0))
-		} else {
-			out.push(top, height)
-		}
-	}
-
-	return Float32Array.from(out)
-}
-
 export function indexAnnotations(annotations: DocxAnnotations): DocxAnnotationIndex {
 	const builds = new Map<number, PageBuild>()
 	const build = (page: number): PageBuild => {
 		let entry = builds.get(page)
 
 		if (entry === undefined) {
-			entry = { threads: [], formatting: [], bars: [], ranges: [] }
+			entry = { threads: [], formatting: [], ranges: [] }
 			builds.set(page, entry)
 		}
 
@@ -186,13 +162,11 @@ export function indexAnnotations(annotations: DocxAnnotations): DocxAnnotationIn
 
 			build(page).formatting.push({ ...anchor, index })
 		}
-
-		for (let rect = revision.firstRect; rect < revision.firstRect + revision.rectCount; rect++) {
-			const { page, y, height } = rectAt(annotations, rect)
-
-			build(page).bars.push(y, Math.max(1, height))
-		}
 	})
+
+	const bars = changeBarsOf(annotations.revisions, annotations.rectPages, annotations.rectFloats)
+
+	for (const page of bars.keys()) build(page)
 
 	const pages = new Map<number, DocxPageAnnotations>()
 
@@ -200,21 +174,12 @@ export function indexAnnotations(annotations: DocxAnnotations): DocxAnnotationIn
 		pages.set(page, {
 			threads: entry.threads.sort(byPosition),
 			formatting: entry.formatting.sort(byPosition),
-			bars: mergeSpans(entry.bars),
+			bars: bars.get(page) ?? NO_BARS,
 			ranges: Int32Array.from(entry.ranges)
 		})
 	}
 
 	return { pages, threads, unanchored }
-}
-
-// Where change bars stand on a page: a little left of its leftmost line (the body's margin edge).
-export function changeBarX(page: DocxPageData, offset = 12): number {
-	let left = Number.POSITIVE_INFINITY
-
-	for (let line = 0; line < page.lineCount; line++) left = Math.min(left, page.lineFloats[line * LINE_FLOATS + 3] ?? 0)
-
-	return Number.isFinite(left) ? Math.max(2, left - offset) : 2
 }
 
 export interface BalloonPlacement {

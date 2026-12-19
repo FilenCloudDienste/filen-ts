@@ -3,7 +3,17 @@ import { ByteWriter, writeHex } from "./bytes"
 import { ContentBuilder, type Matrix } from "./content"
 import { PdfWriteError } from "./errors"
 import { orientationMatrix } from "./images"
-import { pdfName, textStringBytes, writeName, writeValue, type PdfDict, type PdfRef, type PdfValue } from "./objects"
+import {
+	pdfDate,
+	pdfDateWritable,
+	pdfName,
+	textStringBytes,
+	writeName,
+	writeValue,
+	type PdfDict,
+	type PdfRef,
+	type PdfValue
+} from "./objects"
 import type { PdfGradient, PdfMesh } from "./shading"
 import type { PdfStructOptions } from "./tagged"
 import type { PdfObjectSink, PdfWriter } from "./writer"
@@ -21,6 +31,8 @@ export interface PdfTextFont {
 	readonly postScriptName: string
 	// The glyph's advance as /W states it, 1/1000 em.
 	advance(glyph: number): number
+	// Whether the code draws .notdef (PDF/A shows none; the pen moves past it instead). Absent: never.
+	notdef?(glyph: number): boolean
 	write(sink: PdfObjectSink, ref: PdfRef): Promise<void>
 	close(): void
 }
@@ -70,8 +82,30 @@ export type PdfLinkTarget =
 	| { readonly uri: string }
 	// A named destination (see PdfWriter.destination).
 	| { readonly dest: string }
-	// A page (index) and optionally a position on it (px).
+	// A page (its index among every page the document lays out, PdfWriterOptions.pages) and optionally a position
+	// on it (px).
 	| { readonly page: number; readonly x?: number; readonly y?: number }
+
+// A comment as a text annotation (ISO 32000-1 §12.5.6.4) with a pop-up window (§12.5.6.14).
+export interface PdfNote {
+	readonly contents: string
+	// /T, the author viewers show.
+	readonly author?: string
+	// /M and /CreationDate.
+	readonly date?: Date
+	// The note this one replies to (/IRT, threaded under it; no pop-up of its own).
+	readonly inReplyTo?: PdfRef
+}
+
+// The side of a text annotation's icon, pt.
+export const NOTE_ICON = 20
+
+// A note's colour, 0xRRGGBB (opaque: PDF/A forbids annotation opacity).
+export const NOTE_RGB = 0xffd400
+// Print, NoZoom, NoRotate (§12.5.3): the icon keeps its size and prints.
+const NOTE_FLAGS = 4 | 8 | 16
+const POPUP_WIDTH = 216
+const POPUP_HEIGHT = 144
 
 export interface PdfArtifact {
 	readonly type?: "Pagination" | "Layout" | "Page" | "Background"
@@ -452,6 +486,7 @@ export class PdfPage extends ContentBuilder {
 		// MIN_MOVE are carried to the next glyph rather than written (the error never reaches MIN_MOVE).
 		let pending = 0
 		const perPx = 1000 / size
+		const showNotdef = this.writer.pdfa === undefined
 
 		for (const run of runs) {
 			const fontName = this.writer.fontName(run.font)
@@ -484,12 +519,21 @@ export class PdfPage extends ContentBuilder {
 					rise = wantedRise
 				}
 
+				const move = pending + dx
+				const wanted = (run.advances[index] ?? 0) + (word !== 0 && isSpace(run, index) ? word * perPx : 0)
+
+				if (!showNotdef && run.font.notdef?.(glyph) === true) {
+					// Nothing drawn: the pen still moves past it, character spacing included.
+					pending = move + wanted + charSpacing * perPx - dx
+
+					continue
+				}
+
 				if (!open) {
 					out.byte(0x5b)
 					open = true
 				}
 
-				const move = pending + dx
 				const written = Math.abs(move) >= MIN_MOVE ? Math.round(move) : 0
 
 				if (written !== 0) {
@@ -508,8 +552,6 @@ export class PdfPage extends ContentBuilder {
 
 				codeByte(out, glyph >>> 8)
 				codeByte(out, glyph & 255)
-
-				const wanted = (run.advances[index] ?? 0) + (word !== 0 && isSpace(run, index) ? word * perPx : 0)
 
 				pending = move - written + wanted - run.font.advance(glyph) - dx
 			}
@@ -601,8 +643,10 @@ export class PdfPage extends ContentBuilder {
 	}
 
 	// A link over the box (px). URIs pass the shared link policy (a refused one returns false and adds no
-	// annotation); `node` is the Link structure element in a tagged document (one is opened under the current
-	// element when omitted). `contents` is the alternate description (ISO 14289-1 §7.18.5).
+	// annotation), as does a link to a page left out of the export, by position or by a name already declared there
+	// (a name declared there only later cannot recall the annotation: it is written without a Dest); `node` is the
+	// Link structure element in a tagged document (one is opened under the current element when omitted).
+	// `contents` is the alternate description (ISO 14289-1 §7.18.5).
 	link(
 		box: readonly [number, number, number, number],
 		target: PdfLinkTarget,
@@ -623,7 +667,13 @@ export class PdfPage extends ContentBuilder {
 			dest = target.dest
 		} else {
 			dest = this.writer.explicitDestination(target.page, target.x, target.y)
+
+			// A page left out of the export: the link would go nowhere.
+			if (dest === undefined) return false
 		}
+
+		// A name (also an internal URI fragment) declared on a page left out: the link would go nowhere.
+		if (typeof dest === "string" && this.writer.omitsDestination(dest)) return false
 
 		const ref = this.writer.allocate()
 		const [x, y, width, height] = box
@@ -661,6 +711,75 @@ export class PdfPage extends ContentBuilder {
 		this.annotations.push(ref)
 
 		return true
+	}
+
+	// A comment whose icon's top-left is at (x, y) px (kept on the page); in a tagged document an Annot structure
+	// element under the current element. Returns the annotation, for replies.
+	async note(x: number, y: number, note: PdfNote): Promise<PdfRef> {
+		this.live()
+
+		const appearance = await this.writer.noteAppearance()
+
+		this.live()
+
+		const ref = this.writer.allocate()
+		const widthPt = this.width * 0.75
+		const left = Math.max(0, Math.min(x * 0.75, widthPt - NOTE_ICON))
+		const top = Math.max(NOTE_ICON, Math.min(this.heightPt - y * 0.75, this.heightPt))
+		let structParent: number | undefined
+
+		if (this.writer.tagged) {
+			const node = this.writer.struct.open("Annot")
+
+			structParent = this.writer.struct.annotation(node, this.index, ref)
+			this.writer.struct.close(node)
+		}
+
+		let popup: PdfRef | undefined
+
+		// Replies show in their thread's window.
+		if (note.inReplyTo === undefined) {
+			popup = this.writer.allocate()
+
+			const popupLeft = Math.max(0, Math.min(left + NOTE_ICON, widthPt - POPUP_WIDTH))
+			const popupTop = Math.max(POPUP_HEIGHT, top)
+
+			this.writer.object(popup, {
+				Type: pdfName("Annot"),
+				Subtype: pdfName("Popup"),
+				Rect: [popupLeft, popupTop - POPUP_HEIGHT, popupLeft + POPUP_WIDTH, popupTop],
+				P: this.ref,
+				Parent: ref,
+				Open: false
+			})
+		}
+
+		// The date is the document's (untrusted): one PDF dates cannot hold is left out.
+		const date = note.date === undefined || !pdfDateWritable(note.date) ? undefined : pdfDate(note.date)
+
+		this.writer.object(ref, {
+			Type: pdfName("Annot"),
+			Subtype: pdfName("Text"),
+			Rect: [left, top - NOTE_ICON, left + NOTE_ICON, top],
+			F: NOTE_FLAGS,
+			P: this.ref,
+			Contents: note.contents,
+			T: note.author,
+			M: date,
+			CreationDate: date,
+			C: [((NOTE_RGB >>> 16) & 255) / 255, ((NOTE_RGB >>> 8) & 255) / 255, (NOTE_RGB & 255) / 255],
+			Name: pdfName("Comment"),
+			Open: false,
+			AP: { N: appearance },
+			Popup: popup,
+			IRT: note.inReplyTo,
+			StructParent: structParent
+		})
+		this.annotations.push(ref)
+
+		if (popup !== undefined) this.annotations.push(popup)
+
+		return ref
 	}
 
 	// Checks the page closes cleanly.

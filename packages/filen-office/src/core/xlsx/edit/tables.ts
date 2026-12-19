@@ -56,7 +56,7 @@ function refused(reason: SheetRefusal["reason"], detail?: string): { refused: Sh
 }
 
 // Steps run one after another as one: undone last first. Refused part way, what ran is undone.
-class Steps {
+export class Steps {
 	private readonly list: SheetEditStep[] = []
 
 	async add(handled: SheetHandled, changes: SheetChangeSink): Promise<SheetRefusal | null> {

@@ -3,19 +3,31 @@ import type { PdfOutlineItem } from "@filen/office/dom/pdf"
 import {
 	currentSection,
 	hasChildren,
+	nextSibling,
+	outlineAddPlace,
 	outlineKeyMove,
+	outlineMove,
+	OUTLINE_END,
 	outlineKeyTarget,
 	outlinePositions,
 	OUTLINE_RESOLVE_MARGIN,
 	parentOf,
+	previousSibling,
 	rowsToResolve,
 	visibleRows
 } from "@/features/preview/lib/pdfOutline.logic"
 
-const item = (title: string, depth: number): PdfOutlineItem => ({ title, depth, dest: [depth] })
+const item = (title: string, depth: number, index: number): PdfOutlineItem => ({ title, depth, dest: [depth], index })
 
 // 0 Intro, 1 Methods (2 Data, 3 Model (4 Fit)), 5 Results
-const OUTLINE = [item("Intro", 0), item("Methods", 0), item("Data", 1), item("Model", 1), item("Fit", 2), item("Results", 0)]
+const OUTLINE = [
+	item("Intro", 0, 0),
+	item("Methods", 0, 1),
+	item("Data", 1, 0),
+	item("Model", 1, 1),
+	item("Fit", 2, 0),
+	item("Results", 0, 2)
+]
 
 describe("the outline pane's tree", () => {
 	it("hides a collapsed item's descendants", () => {
@@ -90,7 +102,7 @@ describe("the outline's sibling positions", () => {
 			{ posInSet: 3, setSize: 3 }
 		])
 		// A sibling after a deeper subtree is counted under its own parent, not the subtree's.
-		expect(outlinePositions([item("A", 0), item("A1", 1), item("A1a", 2), item("A2", 1), item("B", 0)])).toEqual([
+		expect(outlinePositions([item("A", 0, 0), item("A1", 1, 0), item("A1a", 2, 0), item("A2", 1, 1), item("B", 0, 1)])).toEqual([
 			{ posInSet: 1, setSize: 2 },
 			{ posInSet: 1, setSize: 2 },
 			{ posInSet: 1, setSize: 1 },
@@ -101,7 +113,7 @@ describe("the outline's sibling positions", () => {
 	})
 
 	it("is linear in a large flat outline: no sibling search per item", () => {
-		const flat = Array.from({ length: 20_000 }, (_, index) => item(String(index), 0))
+		const flat = Array.from({ length: 20_000 }, (_, index) => item(String(index), 0, index))
 		const searches = [
 			vi.spyOn(Array.prototype, "indexOf"),
 			vi.spyOn(Array.prototype, "lastIndexOf"),
@@ -119,5 +131,38 @@ describe("the outline's sibling positions", () => {
 		} finally {
 			for (const spy of searches) spy.mockRestore()
 		}
+	})
+})
+
+describe("editing the outline", () => {
+	// Hidden items (a link out of the document) are counted in the indexes: Methods is the third item read.
+	const READ = [
+		item("Intro", 0, 0),
+		item("Methods", 0, 2),
+		item("Data", 1, 0),
+		item("Model", 1, 1),
+		item("Fit", 2, 0),
+		item("Results", 0, 3)
+	]
+
+	it("finds an item's siblings", () => {
+		expect([previousSibling(READ, 3), previousSibling(READ, 2), previousSibling(READ, 5)]).toEqual([2, null, 1])
+		expect([nextSibling(READ, 1), nextSibling(READ, 3), nextSibling(READ, 5)]).toEqual([5, null, null])
+	})
+
+	it("moves an item one step, addressing items by their indexes as read", () => {
+		expect(outlineMove(READ, 5, "up")).toEqual({ path: [3], was: "Results", parent: [], index: 2 })
+		expect(outlineMove(READ, 0, "down")).toEqual({ path: [0], was: "Intro", parent: [], index: 2 })
+		expect(outlineMove(READ, 3, "in")).toEqual({ path: [2, 1], was: "Model", parent: [2, 0], index: OUTLINE_END })
+		expect(outlineMove(READ, 4, "out")).toEqual({ path: [2, 1, 0], was: "Fit", parent: [2], index: 2 })
+		expect([outlineMove(READ, 0, "up"), outlineMove(READ, 5, "down"), outlineMove(READ, 2, "in"), outlineMove(READ, 0, "out")]).toEqual(
+			[null, null, null, null]
+		)
+	})
+
+	it("adds after the focused item, or at the end", () => {
+		expect(outlineAddPlace(READ, 3)).toEqual({ parent: [2], index: 2 })
+		expect(outlineAddPlace(READ, 1)).toEqual({ parent: [], index: 3 })
+		expect(outlineAddPlace([], null)).toEqual({ parent: [], index: OUTLINE_END })
 	})
 })

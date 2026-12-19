@@ -10,7 +10,8 @@ import {
 	type ByteSource,
 	type Slicing,
 	type WriteZipReport,
-	type ZipArchive
+	type ZipArchive,
+	writeZip
 } from "../../core/opc/index"
 import type { DeckChanges } from "../../core/presentation/edit/apply"
 import {
@@ -58,6 +59,28 @@ import {
 
 // Progress events at most this often (bytes sent).
 const PROGRESS_STEP = 4 * 1024 * 1024
+
+// A password chosen, changed or removed (setPassword) that no saved file holds yet, by deck: the change's number,
+// which the save writing it carries to its commit. Such a deck saves even with no edit, its package copied whole.
+const passwordChanges = new WeakMap<Deck, number>()
+// The deck's last password change, kept after the file holds it: a package sealed under another one is not resent.
+const protections = new WeakMap<Deck, number>()
+let passwordChangeCount = 0
+
+export function markPasswordChanged(session: EngineSession): void {
+	passwordChanges.set(session.deck, ++passwordChangeCount)
+	protections.set(session.deck, passwordChangeCount)
+
+	// A package kept for a retry was sealed for the protection before.
+	const saves = sessions.get(session)
+
+	if (saves !== undefined) saves.retained = undefined
+}
+
+// The deck's password changed since its file was last saved.
+export function passwordPending(deck: Deck): boolean {
+	return passwordChanges.has(deck)
+}
 
 // The deck's history as the save needs it (the edit capability binds it, bindSaveHistory).
 export interface SaveHistory {
@@ -357,8 +380,15 @@ function relocation(from: ZipArchive, to: ZipArchive, target: ByteSource, writte
 	}
 }
 
-// Seals a written zip for an encrypted deck (MS-OFFCRYPTO Agile) with the key the session opened it with.
-export type SealPackage = (zip: Uint8Array, deck: Deck, slicing: Slicing) => Promise<Uint8Array>
+// A deck's sealing as its protection stood in a save's turn: the save seals with it whatever the password does after,
+// and ends it when the save ends (a password changed meanwhile lets go of its key only then).
+export interface HeldSeal {
+	seal(zip: Uint8Array, slicing: Slicing): Promise<Uint8Array>
+	end(): void
+}
+
+// Holds the sealing of an encrypted deck's save as its password stands now.
+export type SealPackage = (deck: Deck) => HeldSeal
 
 // A format's save: the splice writer, what it reads the session's package as (pptx: the archive and package plus the
 // deck's part map; odp: the reader's parts), and the sealing of encrypted packages.
@@ -415,6 +445,8 @@ export interface SavedPackage {
 	// The entries it added that are the session's own (prune.ts), and those it left out.
 	readonly authored?: readonly string[]
 	readonly pruned?: readonly string[]
+	// The password change it wrote (passwordChanges).
+	readonly reseal?: number
 }
 
 interface PendingSave {
@@ -438,6 +470,9 @@ interface RetainedSave {
 	readonly inserted: InsertedWrites | undefined
 	readonly authored?: readonly string[]
 	readonly pruned?: readonly string[]
+	readonly reseal?: number
+	// The deck's protection it was sealed (or left plain) for (protections).
+	readonly protection: number | undefined
 }
 
 interface SessionSaves {
@@ -634,9 +669,10 @@ export async function saveSession(
 
 	const history = histories.get(deck)
 
-	// Clean with no save or command ahead of it: nothing to write. Otherwise whether it is dirty is asked in its turn,
-	// after the commands queued before it.
-	if (history === undefined || (!history.dirty && turnsIdle(session, deck))) return end("unchanged", { kind: "unchanged" })
+	// Clean with no save or command ahead of it and no password change: nothing to write. Otherwise whether it is
+	// dirty is asked in its turn, after the commands queued before it.
+	if (history === undefined || (!history.dirty && !passwordChanges.has(deck) && turnsIdle(session, deck)))
+		return end("unchanged", { kind: "unchanged" })
 
 	const saver = dependencies.savers[deck.format]
 
@@ -698,12 +734,34 @@ export async function saveSession(
 
 	// The changed slides as the snapshot saw them: what a refusal of the writer's check names is resolved on it.
 	let outline: DeckOutline | undefined
+	// The sealing taken in the turn with the password change the save writes (reseal), or none for a plain deck.
+	let held: HeldSeal | undefined
+	// The protection the package is sealed (or left plain) for, read in the same turn as the sealing.
+	let protection: number | undefined
 
 	try {
 		const taken = await deckTurn(deck, async () => {
+			protection = protections.get(deck)
+
+			if (deck.protection.encrypted !== undefined) {
+				if (active.seal === undefined) throw new PresentationError("notImplemented", "seal an encrypted deck")
+
+				held = active.seal(deck)
+			}
+
 			history.settle?.()
 
-			if (!history.dirty) return undefined
+			const reseal = passwordChanges.get(deck)
+			// No edit to write, the password changed: the package as it is, copied whole.
+			const whole = (): { readonly revision: number; readonly whole: true; readonly reseal: number } | undefined => {
+				if (reseal === undefined) return undefined
+
+				point = history.savePoint()
+
+				return { revision: point.revision, whole: true, reseal }
+			}
+
+			if (!history.dirty) return whole()
 
 			const changes = history.changes()
 
@@ -715,7 +773,7 @@ export async function saveSession(
 			if (changes.empty) {
 				history.commit(history.savePoint())
 
-				return undefined
+				return whole()
 			}
 
 			point = history.savePoint()
@@ -727,7 +785,7 @@ export async function saveSession(
 
 			saves.retained = undefined
 
-			if (retained?.revision === point.revision && retained.package === session.package) {
+			if (retained?.revision === point.revision && retained.package === session.package && retained.protection === protection) {
 				return { revision: point.revision, retained }
 			}
 
@@ -746,7 +804,7 @@ export async function saveSession(
 			const snapshot = await active.writer.snapshot({ ...input, prune: plan.prune, keep: plan.keep, own: plan.own ?? [] })
 			const proof = active.proof
 
-			if (proof === undefined || isRefused(snapshot)) return { revision: point.revision, snapshot }
+			if (proof === undefined || isRefused(snapshot)) return { revision: point.revision, snapshot, reseal }
 
 			// The damage the source file had at open, read once: a save of this session is never let off for its own.
 			let baseline = sourceDamage.get(deck)
@@ -761,13 +819,13 @@ export async function saveSession(
 			// save keeps it rather than refuse); damage the save would write refuses it.
 			const failed = plan.prune.length > 0 ? await proof.gate(snapshot, known) : await proof.every(snapshot, known)
 
-			if (failed?.reason !== "proofFailed") return { revision: point.revision, snapshot: failed ?? snapshot }
-			if (plan.prune.length === 0) return { revision: point.revision, snapshot: failed }
+			if (failed?.reason !== "proofFailed") return { revision: point.revision, snapshot: failed ?? snapshot, reseal }
+			if (plan.prune.length === 0) return { revision: point.revision, snapshot: failed, reseal }
 
 			const kept = await active.writer.snapshot({ ...input, keep: plan.keep, own: plan.own ?? [] })
 			const still = isRefused(kept) ? undefined : await proof.every(kept, known)
 
-			return { revision: point.revision, snapshot: still ?? kept }
+			return { revision: point.revision, snapshot: still ?? kept, reseal }
 		})
 
 		if (taken === undefined) return unchanged()
@@ -779,6 +837,12 @@ export async function saveSession(
 			return await resend(taken.retained)
 		}
 
+		if ("whole" in taken) {
+			writer.announce()
+
+			return await copyWhole(taken.revision, taken.reseal)
+		}
+
 		// A writer's stale (a part the session held is gone) is this session's fault, not a change of the file: stale
 		// answers only a save the file's rebase overtook.
 		if (isRefused(taken.snapshot))
@@ -786,7 +850,7 @@ export async function saveSession(
 
 		writer.announce()
 
-		return await write(taken.snapshot, taken.revision)
+		return await write(taken.snapshot, taken.revision, taken.reseal)
 	} catch (error) {
 		if (point !== undefined) history.abandon(point)
 
@@ -801,6 +865,7 @@ export async function saveSession(
 
 		return end(reason === "aborted" ? "cancelled" : "failed", refusedResult(reason))
 	} finally {
+		held?.end()
 		saves.running = false
 
 		if (!landed) ended()
@@ -832,10 +897,60 @@ export async function saveSession(
 		return end("refused", refusedResult(reason))
 	}
 
-	async function write(snapshot: PptxSnapshot, revision: number): Promise<SaveResult> {
+	// The kept zip sealed for an encrypted deck and sent: what goes out.
+	async function sealed(zip: readonly Uint8Array[] | undefined, seal: HeldSeal | undefined): Promise<readonly Uint8Array[] | undefined> {
+		if (seal === undefined || zip === undefined) return zip
+
+		return [
+			await sealInto(
+				joined(zip),
+				bytes => seal.seal(bytes, context.slicing),
+				writer,
+				file => progressOf(session, writer, file.length)
+			)
+		]
+	}
+
+	// The session's package copied whole (a password change with no edit), sealed as the deck was protected in the turn.
+	async function copyWhole(revision: number, reseal: number): Promise<SaveResult> {
+		const pkg = session.package
+		const archive = pkg.archive
+
+		if (archive === undefined) {
+			if (point !== undefined) history?.abandon(point)
+
+			return end("refused", refusedResult("notImplemented"))
+		}
+
+		const seal = held
+		const limit = dependencies.inMemoryLimit ?? IN_MEMORY_LIMIT
+		const kept = seal !== undefined ? keepingSink(undefined) : pkg.bytes <= limit ? keepingSink(writer) : undefined
+
+		if (seal === undefined) progressOf(session, writer, undefined)
+
+		const pass = (pkg.source as RemoteByteSource).beginCopies?.()
+		let downloaded: number | undefined
+		let report: WriteZipReport
+
+		try {
+			report = await writeZip({ items: archive.entries.map(entry => ({ kind: "copy", entry })) }, archive, kept ?? writer)
+		} finally {
+			downloaded = pass?.end()
+		}
+
+		const zip = kept?.chunks()
+		const written = new Set<string>()
+
+		return land(
+			{ revision, zip, upload: await sealed(zip, seal), written, report, package: pkg, inserted: undefined, reseal, protection },
+			downloaded ?? downloadedBytes(pkg, report, written)
+		)
+	}
+
+	async function write(snapshot: PptxSnapshot, revision: number, reseal: number | undefined): Promise<SaveResult> {
 		const pkg = session.package
 		const limit = dependencies.inMemoryLimit ?? IN_MEMORY_LIMIT
-		const seal = deck.protection.encrypted === undefined ? undefined : active.seal
+		const seal = held
 		// Sealed: the whole zip in memory first, whatever its size (the deck itself is held decrypted in memory).
 		const writeOptions: PptxSaveOptions = {
 			slicing: context.slicing,
@@ -875,19 +990,7 @@ export async function saveSession(
 		if (outcome.kind === "refused") return refuse(outcome.reason, outcome.detail)
 
 		const zip = kept?.chunks()
-		let upload = zip
-
-		if (seal !== undefined && zip !== undefined) {
-			const sealed = await sealInto(
-				joined(zip),
-				bytes => seal(bytes, deck, context.slicing),
-				writer,
-				file => progressOf(session, writer, file.length)
-			)
-
-			upload = [sealed]
-		}
-
+		const upload = await sealed(zip, seal)
 		const written = writtenNames(snapshot)
 		const transfer = { downloaded: downloaded ?? downloadedBytes(pkg, outcome.report, written) }
 		const inserted = insertedWrites(deck, snapshot.changes.add, snapshot.changes.replace)
@@ -895,7 +998,19 @@ export async function saveSession(
 		const pruned = snapshot.changes.remove ?? []
 
 		return land(
-			{ revision, zip, upload, written, report: outcome.report, package: pkg, inserted, authored, pruned },
+			{
+				revision,
+				zip,
+				upload,
+				written,
+				report: outcome.report,
+				package: pkg,
+				inserted,
+				authored,
+				pruned,
+				...(reseal === undefined ? {} : { reseal }),
+				protection
+			},
 			transfer.downloaded
 		)
 	}
@@ -919,7 +1034,7 @@ export async function saveSession(
 		},
 		downloaded: number
 	): Promise<SaveResult> {
-		const { revision, zip, upload, written, report, inserted, authored, pruned } = saved
+		const { revision, zip, upload, written, report, inserted, authored, pruned, reseal, protection: sealedFor } = saved
 		const release = holdReads(saved.package.source)
 
 		writer.commit()
@@ -937,8 +1052,9 @@ export async function saveSession(
 		if (!uploaded) {
 			release()
 
-			// Kept for a retry at this revision (an autosave after a failed upload sends it again, downloading nothing).
-			if (zip !== undefined && upload !== undefined) {
+			// Kept for a retry at this revision (an autosave after a failed upload sends it again, downloading nothing),
+			// unless the password changed while it was out.
+			if (zip !== undefined && upload !== undefined && sealedFor === protections.get(deck)) {
 				savesOf(session).retained = {
 					revision,
 					package: saved.package,
@@ -948,7 +1064,9 @@ export async function saveSession(
 					report,
 					inserted,
 					...(authored === undefined ? {} : { authored }),
-					...(pruned === undefined ? {} : { pruned })
+					...(pruned === undefined ? {} : { pruned }),
+					...(reseal === undefined ? {} : { reseal }),
+					protection: sealedFor
 				}
 			}
 
@@ -985,7 +1103,8 @@ export async function saveSession(
 				report,
 				inserted,
 				...(authored === undefined ? {} : { authored }),
-				...(pruned === undefined ? {} : { pruned })
+				...(pruned === undefined ? {} : { pruned }),
+				...(reseal === undefined ? {} : { reseal })
 			},
 			release
 		}
@@ -1039,7 +1158,7 @@ async function commitPending(
 		closeUnused(session, options)
 
 		// The page's commit of a save the session moved onto itself (commitLate): nothing left to do.
-		if (saves.committedLate === options.revision) return { dirty: history?.dirty ?? false }
+		if (saves.committedLate === options.revision) return { dirty: (history?.dirty ?? false) || passwordChanges.has(session.deck) }
 
 		throw new PresentationError("stale", `no written save at revision ${String(options.revision)}`)
 	}
@@ -1089,8 +1208,11 @@ async function rebaseOnto(
 	saves.pending = undefined
 	saves.retained = undefined
 
-	// The save landed whatever the rebase does next.
+	// The save landed whatever the rebase does next, the password it wrote with it (unless changed since).
 	history?.commit(pending.saved.point)
+
+	if (pending.saved.reseal !== undefined && passwordChanges.get(session.deck) === pending.saved.reseal)
+		passwordChanges.delete(session.deck)
 
 	try {
 		if (rebaser === undefined) throw new PresentationError("notImplemented", `rebase ${session.deck.format}`)
@@ -1131,7 +1253,7 @@ async function rebaseOnto(
 		pending.saved.pruned
 	)
 
-	const dirty = history?.dirty ?? false
+	const dirty = (history?.dirty ?? false) || passwordChanges.has(session.deck)
 
 	// The saved state moved: the page's dirty indicator and unsaved guard follow (no slide changed).
 	if (history === undefined) session.emit({ type: "changed", revision: 0, dirty, slides: [] })

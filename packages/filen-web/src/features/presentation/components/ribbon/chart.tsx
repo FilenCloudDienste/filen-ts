@@ -1,8 +1,11 @@
 import { useEffect, useState } from "react"
 import { useTranslation } from "react-i18next"
-import { ChartColumnIcon, Heading1Icon, ListIcon, SlidersHorizontalIcon, TableIcon, TagIcon } from "lucide-react"
+import { Axis3dIcon, ChartColumnIcon, Heading1Icon, ListIcon, SlidersHorizontalIcon, TableIcon, TagIcon } from "lucide-react"
 import {
+	chartAxisTitleEdit,
+	chartAxisVisibleEdit,
 	chartEditOp,
+	chartGridlinesEdit,
 	chartLabelsEdit,
 	chartLegendEdit,
 	chartTitleEdit,
@@ -14,11 +17,13 @@ import { selectedShapes, useShapeSelection } from "@filen/office/react/presentat
 import type { ChartEditType, SheetChartEdit } from "@filen/office/react/sheet/charts"
 import {
 	DropdownMenu,
+	DropdownMenuCheckboxItem,
 	DropdownMenuContent,
 	DropdownMenuGroup,
 	DropdownMenuLabel,
 	DropdownMenuRadioGroup,
-	DropdownMenuRadioItem
+	DropdownMenuRadioItem,
+	DropdownMenuSeparator
 } from "@/components/ui/dropdown-menu"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { RibbonButton, RibbonMenuTrigger } from "@/features/office/components/ribbon/ribbonControls"
@@ -27,12 +32,12 @@ import { CHART_ICONS } from "@/features/presentation/components/ribbon/insertCha
 import { useRibbonDialog } from "@/features/presentation/components/ribbon/ribbonDialogs"
 import type { PresentationGroups, PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
 import { ChartPanel } from "@/features/spreadsheet/charts/chartPanel"
-import { CHART_TYPES, LEGEND_OPTIONS, editableType, typeKey } from "@/features/spreadsheet/charts/chartPanel.logic"
+import { CHART_TYPES, LEGEND_OPTIONS, axisKey, editableType, typeKey } from "@/features/spreadsheet/charts/chartPanel.logic"
 
 // The Chart tab, on the one chart selected: Edit data (its workbook in the sheet engine), the chart's type, its title,
-// legend and data labels, and Format chart (the spreadsheet's chart editor panel: series, axes and the rest). What the
-// chart holds is read from the worker for each render of its slide; every command is one op. A chart the editor
-// cannot read (one the converter does not draw) shows the tab off.
+// legend, axes (each axis, its title and its gridlines) and data labels, and Format chart (the spreadsheet's chart
+// editor panel: series, axes and the rest). What the chart holds is read from the worker for each render of its slide;
+// every command is one op. A chart the editor cannot read (one the converter does not draw) shows the tab off.
 
 const BUTTON = 30
 const MENU = 44
@@ -245,6 +250,63 @@ function ChartControls({ editor, group }: { editor: PresentationRibbonEditor; gr
 							</DropdownMenuGroup>
 						</DropdownMenuContent>
 					</DropdownMenu>
+					<DropdownMenu>
+						<RibbonMenuTrigger
+							label={t("previewPptxChartAxes")}
+							icon={<Axis3dIcon />}
+							disabled={off || info.axes.length === 0}
+						/>
+						<DropdownMenuContent data-preview-surface>
+							{info === null ? null : (
+								<>
+									<DropdownMenuGroup>
+										<DropdownMenuLabel>{t("previewPptxChartAxes")}</DropdownMenuLabel>
+										{info.axes.map(axis => (
+											<DropdownMenuCheckboxItem
+												key={axis.id}
+												checked={axis.visible}
+												onCheckedChange={shown => {
+													run(chartAxisVisibleEdit(axis.id, shown))
+												}}
+											>
+												{t(axisKey(axis, info.axes))}
+											</DropdownMenuCheckboxItem>
+										))}
+									</DropdownMenuGroup>
+									<DropdownMenuSeparator />
+									<DropdownMenuGroup>
+										<DropdownMenuLabel>{t("previewPptxChartAxisTitles")}</DropdownMenuLabel>
+										{info.axes.map(axis => (
+											<DropdownMenuCheckboxItem
+												key={axis.id}
+												checked={axis.title !== null}
+												onCheckedChange={shown => {
+													run(chartAxisTitleEdit(axis.id, shown ? t("previewPptxChartAxisTitleText") : null))
+												}}
+											>
+												{t(axisKey(axis, info.axes))}
+											</DropdownMenuCheckboxItem>
+										))}
+									</DropdownMenuGroup>
+									<DropdownMenuSeparator />
+									<DropdownMenuGroup>
+										<DropdownMenuLabel>{t("previewPptxChartGridlines")}</DropdownMenuLabel>
+										{info.axes.map(axis => (
+											<DropdownMenuCheckboxItem
+												key={axis.id}
+												checked={axis.majorGridlines}
+												onCheckedChange={shown => {
+													run(chartGridlinesEdit(axis.id, shown))
+												}}
+											>
+												{t(axisKey(axis, info.axes))}
+											</DropdownMenuCheckboxItem>
+										))}
+									</DropdownMenuGroup>
+								</>
+							)}
+						</DropdownMenuContent>
+					</DropdownMenu>
 					<RibbonButton
 						label={t("previewPptxChartLabels")}
 						icon={<TagIcon />}
@@ -324,7 +386,7 @@ export const chartGroups: PresentationGroups = context => {
 			id: "chartElements",
 			label: t("previewPptxChartElements", { ns: "preview" }),
 			icon: ListIcon,
-			width: 3 * BUTTON + MENU,
+			width: 3 * BUTTON + 2 * MENU,
 			priority: 3,
 			content: (
 				<ChartControls

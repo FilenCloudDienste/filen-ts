@@ -9,6 +9,7 @@ import {
 	CRITERION_FUNCTION,
 	INDEX_REFERENCE_FUNCTION,
 	INTERSECT_FUNCTION,
+	MULTIPLE_OPERATIONS_FUNCTION,
 	NULL_FUNCTION,
 	OFFSET_FUNCTION,
 	RANGE_FUNCTION,
@@ -640,7 +641,9 @@ function formulaParts(text: string): Part[] {
 			} else if (next === BRACKET_OPEN) {
 				index = skipBracket(text, end)
 			} else {
-				const lastEnd = next === 58 ? readWord(text, end + 1) : end
+				// A sheet named like a cell is always quoted, so an unquoted cell before ":" is a range's end
+				// (Jan!A1:B2:C3:Dec!D4), never a 3-D span's first sheet.
+				const lastEnd = next === 58 && point(text.slice(index, end))?.kind !== "cell" ? readWord(text, end + 1) : end
 
 				if (lastEnd > end + 1 && text.charCodeAt(lastEnd) === 33) {
 					index = emit(index, lastEnd + 1, text.slice(index, end), text.slice(end + 1, lastEnd), false)
@@ -898,7 +901,38 @@ export interface ReferenceSpan {
 // The references of a formula (without its "="), in order: what a formula being typed highlights. References into
 // other workbooks, 3-D spans and names are left out.
 export function referenceSpans(formula: string): ReferenceSpan[] {
-	const spans: ReferenceSpan[] = []
+	return spansOf(formula, false)
+}
+
+// A reference with the last sheet of a 3-D span (Jan:Mar!A1), null for one naming a single sheet or none.
+export interface SheetSpanReference extends ReferenceSpan {
+	readonly lastSheet: string | null
+}
+
+// The references of a formula (without its "="), in order, 3-D spans among them; references into other workbooks and
+// names are left out.
+export function sheetSpanReferences(formula: string): SheetSpanReference[] {
+	return spansOf(formula, true)
+}
+
+// Every sheet of this workbook a formula (without its "=") names, each end of a 3-D span (Jan:Dec!A1) on its own,
+// whatever follows the prefix (a cell, a sheet-scoped name, #REF!); string literals and other workbooks left out.
+export function formulaSheets(formula: string): string[] {
+	const sheets: string[] = []
+
+	for (const part of formulaParts(formula)) {
+		if (typeof part === "string" || part.ref.external || part.ref.sheet === null) continue
+
+		sheets.push(part.ref.sheet)
+
+		if (part.ref.lastSheet !== null) sheets.push(part.ref.lastSheet)
+	}
+
+	return sheets
+}
+
+function spansOf(formula: string, spanning: boolean): SheetSpanReference[] {
+	const spans: SheetSpanReference[] = []
 	let offset = 0
 
 	for (const part of formulaParts(formula)) {
@@ -913,16 +947,102 @@ export function referenceSpans(formula: string): ReferenceSpan[] {
 
 		offset = end
 
-		if (part.ref.area !== null && !part.ref.external && part.ref.lastSheet === null)
-			spans.push({ start, end, sheet: part.ref.sheet, area: part.ref.area })
+		if (part.ref.area !== null && !part.ref.external && (spanning || part.ref.lastSheet === null))
+			spans.push({ start, end, sheet: part.ref.sheet, lastSheet: part.ref.lastSheet, area: part.ref.area })
 	}
 
 	return spans
 }
 
-// A reference's text: the cell or range, behind a sheet prefix (quoted where the name needs it) when `sheet` is given.
-export function referenceText(area: RefArea, sheet: string | null = null): string {
-	return `${sheet === null ? "" : sheetPrefix(sheet)}${areaText(area)}`
+// A reference into another workbook in formula text: where it is (its "[n]" prefix included) and what it names. The
+// book is what the brackets hold (the externalReference's 1-based position in a file); `sheet` is null for a name of
+// the workbook ([1]!Rate), `area` null where the prefix is followed by something else ([1]Sheet1!Name, #REF!).
+export interface ExternalSpan {
+	readonly start: number
+	readonly end: number
+	readonly book: string
+	readonly sheet: string | null
+	readonly lastSheet: string | null
+	readonly area: RefArea | null
+	readonly name: string | null
+}
+
+const EXTERNAL_PREFIX = /^\[([^\]]*)\]([\s\S]*)$/
+
+// The references into other workbooks of a formula (without its "="), in order.
+export function externalReferenceSpans(formula: string): ExternalSpan[] {
+	if (!formula.includes("[")) return []
+
+	const spans: ExternalSpan[] = []
+	let offset = 0
+
+	for (const part of formulaParts(formula)) {
+		if (typeof part === "string") {
+			externalNames(part, offset, spans)
+			offset += part.length
+
+			continue
+		}
+
+		const start = offset
+		const end = start + part.prefix.length + part.areaText.length
+
+		offset = end
+
+		if (!part.ref.external || part.ref.sheet === null) continue
+
+		const prefix = EXTERNAL_PREFIX.exec(part.ref.sheet)
+
+		if (prefix === null) continue
+
+		spans.push({
+			start,
+			end,
+			book: prefix[1] ?? "",
+			sheet: prefix[2] ?? "",
+			lastSheet: part.ref.lastSheet,
+			area: part.ref.area,
+			name: null
+		})
+	}
+
+	return spans
+}
+
+// The names of other workbooks ([1]!Rate) in a run of formula text holding no reference, at `offset` in the formula.
+function externalNames(text: string, offset: number, into: ExternalSpan[]): void {
+	let index = 0
+
+	while (index < text.length) {
+		const code = text.charCodeAt(index)
+
+		if (code === QUOTE || code === APOSTROPHE) index = skipQuoted(text, index, code)
+		else if (code === BRACKET_OPEN) {
+			const end = skipBracket(text, index)
+			const before = index > 0 ? text.charCodeAt(index - 1) : 0
+			const nameEnd = text.charCodeAt(end) === 33 ? readWord(text, end + 1) : end + 1
+
+			if (nameEnd > end + 1 && !isWordChar(before) && before !== BRACKET_CLOSE)
+				into.push({
+					start: offset + index,
+					end: offset + nameEnd,
+					book: text.slice(index + 1, end - 1),
+					sheet: null,
+					lastSheet: null,
+					area: null,
+					name: text.slice(end + 1, nameEnd)
+				})
+
+			index = Math.max(end, index + 1)
+		} else if (isWordChar(code)) index = readWord(text, index)
+		else index++
+	}
+}
+
+// A reference's text: the cell or range, behind a sheet prefix (quoted where the name needs it) when `sheet` is given,
+// a 3-D span's (Jan:Mar!) when `lastSheet` is too.
+export function referenceText(area: RefArea, sheet: string | null = null, lastSheet: string | null = null): string {
+	return `${sheet === null ? "" : sheetPrefix(sheet, lastSheet)}${areaText(area)}`
 }
 
 // A shared formula's text for a cell `rows` down and `cols` right of the one that stores it: relative
@@ -1273,8 +1393,14 @@ function mapWords(formula: string, map: (word: string, called: boolean) => strin
 // Whether a formula calls a function the formula engine does not calculate (one the function catalogue does not
 // mark "hyperformula" or "plugin", or no worksheet function at all: an add-in's, a LAMBDA's), or names one that
 // `unknownName` (given the name in upper case) says the engine lacks. Such a formula keeps the result its file
-// stored: under an error trap (IFERROR, ISERROR) the engine's #NAME? for the call would read as a value.
-export function engineLacks(formula: string, unknownName?: (name: string) => boolean, lambdas?: ReadonlySet<string>): boolean {
+// stored: under an error trap (IFERROR, ISERROR) the engine's #NAME? for the call would read as a value. An
+// OpenDocument spreadsheet's (`openDocument`) also calculates the calls of its own grammar (OPENDOCUMENT_SPELLED).
+export function engineLacks(
+	formula: string,
+	unknownName?: (name: string) => boolean,
+	lambdas?: ReadonlySet<string>,
+	openDocument = false
+): boolean {
 	let index = 0
 
 	while (index < formula.length) {
@@ -1294,7 +1420,11 @@ export function engineLacks(formula: string, unknownName?: (name: string) => boo
 				const word = formula.slice(index, end)
 				const bare = bareFunctionName(word).toUpperCase()
 				const support =
-					isParameter(word) || ENGINE_SPELLED.has(bare) || lambdas?.has(word.toUpperCase()) === true || TRIM_FUNCTION.test(bare)
+					isParameter(word) ||
+					ENGINE_SPELLED.has(bare) ||
+					(openDocument && OPENDOCUMENT_SPELLED.has(bare)) ||
+					lambdas?.has(word.toUpperCase()) === true ||
+					TRIM_FUNCTION.test(bare)
 						? "plugin"
 						: functionSupport(bare)
 
@@ -1336,6 +1466,204 @@ export function calledFunctions(formula: string): string[] {
 		} else {
 			index++
 		}
+	}
+
+	return out
+}
+
+// A whole argument of a function call: the function (upper-case, without _xlfn./_xlws.) and the argument's index. The
+// call is "" for a span alone in parentheses, which reads as the reference it holds wherever it stands.
+export interface CallArgument {
+	readonly call: string
+	readonly index: number
+}
+
+const ARGUMENT_OPEN = 1
+const ARGUMENT_SEPARATOR = 2
+
+// What a reference operator may follow or precede: an operator, a separator, an opening group or a closing one.
+// After a reference and a space anything else is the intersection operator's other operand.
+const BEFORE_OPERAND = new Set([40, 44, 59, 123, 43, 45, 42, 47, 94, 38, 61, 60, 62, 64])
+const AFTER_OPERAND = new Set([41, 44, 59, 125, 43, 45, 42, 47, 94, 38, 61, 60, 62, 37])
+
+// The positions of the parentheses (not a call's) holding a "," or ";" of their own: a union of references.
+function unionGroups(formula: string): Set<number> {
+	const unions = new Set<number>()
+	// Open groups: a parenthesis by its position, -1 for a call or an array constant.
+	const stack: number[] = []
+	let index = 0
+
+	while (index < formula.length) {
+		const code = formula.charCodeAt(index)
+
+		if (code === QUOTE || code === APOSTROPHE) index = skipQuoted(formula, index, code)
+		else if (code === BRACKET_OPEN) index = skipBracket(formula, index)
+		else if (code === HASH) index = skipError(formula, index)
+		else if (isWordChar(code)) {
+			const end = readWord(formula, index)
+
+			if (formula.charCodeAt(end) === 40) {
+				stack.push(-1)
+				index = end + 1
+			} else index = end
+		} else {
+			if (code === 40) stack.push(index)
+			else if (code === 123) stack.push(-1)
+			else if (code === 41 || code === 125) stack.pop()
+			else if (code === 44 || code === 59) {
+				const top = stack.at(-1)
+
+				if (top !== undefined && top >= 0) unions.add(top)
+			}
+
+			index++
+		}
+	}
+
+	return unions
+}
+
+// Where a span stands: the call it is a whole argument of; "operand" where it is an operand of a reference operator
+// (range ":", intersection " ", union ","), so it names cells together with another reference; null for any other.
+export type SpanContext = CallArgument | "operand" | null
+
+// For each span (in order, not overlapping) where it stands. A whole argument has the call's "(" or a "," between its
+// arguments before it, and a "," or the call's ")" after it, spaces aside.
+export function spanCallArguments(formula: string, spans: readonly { readonly start: number; readonly end: number }[]): SpanContext[] {
+	const out: SpanContext[] = []
+	// Open groups: a call by its name, or null for parentheses and array constants; `open` the position of a
+	// parenthesis' "(", -1 for the others.
+	const stack: { name: string | null; index: number; open: number }[] = []
+	let unions: Set<number> | null = null
+	let last = 0
+	let index = 0
+
+	for (const span of spans) {
+		while (index < span.start) {
+			const code = formula.charCodeAt(index)
+
+			if (code === QUOTE || code === APOSTROPHE) {
+				index = skipQuoted(formula, index, code)
+				last = 0
+			} else if (code === BRACKET_OPEN) {
+				index = skipBracket(formula, index)
+				last = 0
+			} else if (code === HASH) {
+				index = skipError(formula, index)
+				last = 0
+			} else if (isWordChar(code)) {
+				const end = readWord(formula, index)
+
+				if (formula.charCodeAt(end) === 40) {
+					stack.push({ name: bareFunctionName(formula.slice(index, end)).toUpperCase(), index: 0, open: -1 })
+					index = end + 1
+					last = ARGUMENT_OPEN
+				} else {
+					index = end
+					last = 0
+				}
+			} else {
+				if (code === 40 || code === 123) {
+					stack.push({ name: null, index: 0, open: code === 40 ? index : -1 })
+					last = ARGUMENT_OPEN
+				} else if (code === 41 || code === 125) {
+					stack.pop()
+					last = 0
+				} else if (code === 44 || code === 59) {
+					const top = stack.at(-1)
+
+					if (top !== undefined) top.index++
+
+					last = ARGUMENT_SEPARATOR
+				} else if (!isSpace(code)) last = 0
+
+				index++
+			}
+		}
+
+		const top = stack.at(-1)
+		let before = span.start
+		let after = span.end
+
+		while (before > 0 && isSpace(formula.charCodeAt(before - 1))) before--
+		while (after < formula.length && isSpace(formula.charCodeAt(after))) after++
+
+		const previous = before > 0 ? formula.charCodeAt(before - 1) : -1
+		const next = after < formula.length ? formula.charCodeAt(after) : -1
+		let operand = previous === 58 || next === 58 || next === HASH
+
+		// A space between the span and something that is no operator: the intersection operator.
+		if (!operand && before < span.start && previous !== -1 && !BEFORE_OPERAND.has(previous)) operand = true
+		if (!operand && after > span.end && next !== -1 && !AFTER_OPERAND.has(next)) operand = true
+
+		// Inside parentheses holding a union, up to the nearest call.
+		for (let level = stack.length - 1; !operand && level >= 0; level--) {
+			const group = stack[level]
+
+			if (group === undefined || group.name !== null) break
+			if (group.open < 0) continue
+
+			unions ??= unionGroups(formula)
+
+			if (unions.has(group.open)) operand = true
+		}
+
+		let context: SpanContext = operand ? "operand" : null
+
+		if (!operand && index === span.start && last !== 0 && top !== undefined) {
+			if (top.name !== null && (next === 44 || next === 41)) context = { call: top.name, index: top.index }
+			else if (top.name === null && last === ARGUMENT_OPEN && next === 41) context = { call: "", index: 0 }
+		}
+
+		out.push(context)
+
+		index = Math.max(index, span.end)
+		last = 0
+	}
+
+	return out
+}
+
+// For each span (in order, not overlapping) whether it stands within the arguments of one of an OpenDocument
+// spreadsheet's own calls (isOpenDocumentCall), at any depth.
+export function spansInOpenDocumentCalls(formula: string, spans: readonly { readonly start: number; readonly end: number }[]): boolean[] {
+	const out: boolean[] = []
+	// Open groups: whether each is such a call.
+	const stack: boolean[] = []
+	let open = 0
+	let index = 0
+
+	for (const span of spans) {
+		while (index < span.start) {
+			const code = formula.charCodeAt(index)
+
+			if (code === QUOTE || code === APOSTROPHE) index = skipQuoted(formula, index, code)
+			else if (code === BRACKET_OPEN) index = skipBracket(formula, index)
+			else if (code === HASH) index = skipError(formula, index)
+			else if (isWordChar(code)) {
+				const end = readWord(formula, index)
+
+				if (formula.charCodeAt(end) === 40) {
+					const own = isOpenDocumentCall(bareFunctionName(formula.slice(index, end)))
+
+					stack.push(own)
+
+					if (own) open++
+
+					index = end + 1
+				} else index = end
+			} else {
+				if (code === 40 || code === 123) stack.push(false)
+				else if (code === 41 || code === 125) {
+					if (stack.pop() === true) open--
+				}
+
+				index++
+			}
+		}
+
+		out.push(open > 0)
+		index = Math.max(index, span.end)
 	}
 
 	return out
@@ -1443,6 +1771,17 @@ const ENGINE_SPELLED: ReadonlyMap<string, string> = new Map([
 	["ANCHORARRAY", ANCHOR_FUNCTION],
 	["SINGLE", INTERSECT_FUNCTION]
 ])
+
+// Calls an OpenDocument spreadsheet's formulas hold that Excel has no function for, and the engine-only functions they
+// reach it as: what-if analysis's multiple operations (OpenFormula MULTIPLE.OPERATIONS). A SpreadsheetML workbook's
+// call of one is no function (engineLacks).
+const OPENDOCUMENT_SPELLED: ReadonlyMap<string, string> = new Map([["MULTIPLE.OPERATIONS", MULTIPLE_OPERATIONS_FUNCTION]])
+
+// Whether a function is one of an OpenDocument spreadsheet's own (MULTIPLE.OPERATIONS), which only the engine
+// calculates, and in such a workbook alone.
+export function isOpenDocumentCall(name: string): boolean {
+	return OPENDOCUMENT_SPELLED.has(name.toUpperCase())
+}
 
 // The engine-only function a stored call reaches the engine as (ANCHORARRAY, SINGLE), upper case; undefined for others.
 export function engineSpelledName(name: string): string | undefined {
@@ -3377,7 +3716,7 @@ export function engineFormula(written: string, aliases?: ReadonlyMap<string, str
 				callNext = true
 			} else if (next === 40) {
 				const bare = code === 95 ? bareFunctionName(word) : word
-				const name = ENGINE_SPELLED.get(bare.toUpperCase()) ?? bare
+				const name = ENGINE_SPELLED.get(bare.toUpperCase()) ?? OPENDOCUMENT_SPELLED.get(bare.toUpperCase()) ?? bare
 
 				wrapNext = ARRAY_ARGUMENTS.has(name.toUpperCase())
 				criteriaNext = CRITERIA.get(name.toUpperCase()) ?? null

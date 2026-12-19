@@ -84,11 +84,21 @@ export type PdfLinkTarget =
 	| { readonly kind: "page"; readonly page: number }
 	| { readonly kind: "none" }
 
+// A link annotation of a page: `id` its object number (as an annotation's), `locked` as an annotation's.
 export interface PdfLinkInfo {
 	readonly page: number
+	readonly id: number
 	readonly rect: PdfRect
 	readonly target: PdfLinkTarget
+	readonly locked: boolean
 }
+
+// Where a link made or changed in the editor goes: a URL the shared link policy allows, the top of a page (0-based),
+// or where a bookmark goes (its path in the outline and its title as shown, as the bookmark commands name it).
+export type PdfLinkDestination =
+	| { readonly kind: "uri"; readonly uri: string }
+	| { readonly kind: "page"; readonly page: number }
+	| { readonly kind: "bookmark"; readonly path: readonly number[]; readonly was: string }
 
 // An embedded file, offered only as bytes to download (never opened inline). `source`: the document's EmbeddedFiles
 // name tree, or a FileAttachment annotation (with its ref).

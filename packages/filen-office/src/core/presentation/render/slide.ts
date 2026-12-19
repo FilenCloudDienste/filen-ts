@@ -11,13 +11,18 @@ import {
 	PathCommand,
 	boxMatrix,
 	multiply,
-	type TextBodyProps
+	type ElementEffects,
+	type TextBodyProps,
+	type TextWarp
 } from "../../drawingml/displayList"
-import type { DrawingData } from "../../drawingml/data"
+import { effectChain, isOuterEffect, paintedEffectRuns } from "../../drawingml/canvasEffects"
+import { drawingDataOf, type DrawingData } from "../../drawingml/data"
 import type { DrawingTheme } from "../../drawingml/color"
+import { styleRef, type ShapeEffect } from "../../drawingml/fill"
 import { D, EMU_PER_PX, drawingReader, type DrawingReader } from "../../drawingml/reader"
-import { emitPaths, evaluateGuides } from "../../drawingml/geometry/evaluate"
-import { convertShapeTree, shapeGeometry, type ShapeContext } from "../../drawingml/shape"
+import { emitPaths, evaluateGuides, presetProgram } from "../../drawingml/geometry/evaluate"
+import { convertShapeTree, shapeGeometry, shows3D, type ShapeContext } from "../../drawingml/shape"
+import { fitTextWarp, listedStyles, readTextWarp } from "../../drawingml/warp"
 import { NodeKind, parseXml, sliceClock, type SliceClock, type XmlDocument } from "../../xml/index"
 import { runSliced, type Slicing } from "../../slicing"
 import { DEFAULT_PRESENTATION_BUDGETS, type PresentationBudgets } from "../budget"
@@ -30,6 +35,7 @@ import {
 	type Deck,
 	type Geometry,
 	type MediaRef,
+	type PresetGeometry,
 	type ShapeNode,
 	type SlideNode,
 	type SlideRef,
@@ -39,10 +45,20 @@ import {
 import { shownThrough } from "../groupSpace"
 import { presetSites } from "../connectionSites"
 import { odfGlueAt } from "../connectors"
-import type { GroupMember, LayerRole, ShapeBodyKind, SlideLayer, SlideMediaInfo, SlideRender, TextPage } from "../output"
+import {
+	cellTextCode,
+	type GroupMember,
+	type LayerRole,
+	type ShapeBodyKind,
+	type SlideLayer,
+	type SlideMediaInfo,
+	type SlideRender,
+	type TextPage
+} from "../output"
 import { LINE_FLOATS } from "../../text/displayList"
 import { turnOf } from "../text/vertical"
-import { FLAT, RenderReport, layerEffects } from "./effects"
+import { RenderReport, layerEffects } from "./effects"
+import { drawShape3D, readShape3D, readText3D, shiftedItem } from "./threeD"
 import { drawFrame, olePicture } from "./frame"
 import { SmartArtTexts } from "./smartartText"
 import { ScratchWriter, colorXml, effectsXml, fillXml } from "./markup"
@@ -64,9 +80,10 @@ import {
 } from "./resolve"
 import type { PlaceholderLevel, RenderServices, TableTextStyle, TextLayoutRequest } from "./services"
 import { finishPictures } from "./pictures"
+import { ListCopier } from "../../metafile/embed"
+import { MetafileLimit } from "../../metafile/limits"
 import { promptBody, type PlaceholderPrompts } from "./prompts"
 import { renderTableSteps, type TableRenderInput } from "./table"
-import { fitTextWarp, readTextWarp } from "./warp"
 import { ThemeCache, levels as chainOf } from "./theme"
 
 // A slide to its SlideRender: the background, then one layer per shape that paints (the master's and the layout's
@@ -85,6 +102,8 @@ interface TextTarget {
 	readonly chain: readonly PlaceholderLevel[]
 	readonly body: TextBody
 	readonly bodyPr: TextBodyProps
+	// A hosted body's own WordArt warp (a SmartArt drawing's); a shape's is read from its source and placeholders.
+	readonly warp?: TextWarp
 	// Nothing visible in it (no body, or no characters): its layer carries the text box for the editor to enter it,
 	// and nothing is laid out for painting.
 	readonly empty?: true
@@ -409,6 +428,36 @@ function sitesOf(entry: Entry, reader: DrawingReader, document: XmlDocument, tre
 	return out
 }
 
+// An a:prstGeom whose preset has adjust handles (§20.1.9.1) as the outline the editor drags them on: the preset and the
+// a:avLst values it overrides. Undefined for any other outline.
+function presetAdjust(reader: DrawingReader, spPr: number): PresetGeometry | undefined {
+	const element = reader.child(spPr, D.A, "prstGeom")
+
+	if (element < 0) return undefined
+
+	const preset = reader.attr(element, "prst") ?? "rect"
+
+	if ((presetProgram(preset)?.handles.length ?? 0) === 0) return undefined
+
+	const guides = reader
+		.children(reader.child(element, D.A, "avLst"), D.A, "gd")
+		.map(gd => ({ name: reader.attr(gd, "name") ?? "", formula: reader.attr(gd, "fmla") ?? "" }))
+		.filter(guide => guide.name !== "" && guide.formula !== "")
+
+	return { kind: "preset", preset, guides }
+}
+
+// The adjustable outline of a shape or connector as it resolves (its spPr in the scratch tree).
+function adjustOf(entry: Entry, reader: DrawingReader, document: XmlDocument, tree: number): PresetGeometry | undefined {
+	const kind = entry.shape.kind
+
+	if ((kind !== "sp" && kind !== "cxnSp") || tree < 0) return undefined
+
+	const spPr = reader.child(document.firstChildElement(tree), D.P, "spPr")
+
+	return spPr < 0 ? undefined : presetAdjust(reader, spPr)
+}
+
 // One resolved element. `local`: the top-level element in its own box (offset and rotation in the layer matrix).
 // `editable`: a shape of the rendered node, however deep in its groups (what the editor enters), so one with no
 // visible text still gets its text box (a group member's on a layer of its own over the group's drawing).
@@ -428,7 +477,7 @@ function writeElement(
 	editable: boolean
 ): void {
 	const source = levels[0]?.source
-	// A shape drawn from its Fallback (math): its text is the Fallback picture.
+	// A shape whose source is a whole mc:AlternateContent: the branch drawn is its look, text included.
 	const fallback = source !== undefined && shape.src?.format === "pptx" && source.element !== shape.src.node
 	const text = (): void => {
 		if (fallback) return
@@ -740,34 +789,13 @@ function stampChanged(deck: Deck, stamp: RenderStamp): boolean {
 	return false
 }
 
-export function drawingData(list: DrawingList): DrawingData {
-	const compact = list.compact()
-
-	return {
-		width: compact.width,
-		height: compact.height,
-		commands: compact.commands,
-		coords: compact.coords,
-		itemCount: compact.itemCount,
-		itemFloats: compact.itemFloats,
-		itemInts: compact.itemInts,
-		paints: compact.paints,
-		strokes: compact.strokes,
-		images: compact.images,
-		texts: compact.texts,
-		shadows: compact.shadows,
-		...(compact.itemClips === null ? {} : { clips: compact.clips, itemClips: compact.itemClips }),
-		...(compact.background === undefined ? {} : { background: compact.background })
-	}
-}
-
 function emptyDrawing(width: number, height: number): DrawingData {
 	const list = new DrawingList()
 
 	list.width = width
 	list.height = height
 
-	return drawingData(list)
+	return drawingDataOf(list)
 }
 
 // The text box of a story item: its rectangle inside the insets, turned as turnOf turns the body (vert, eaVert and
@@ -907,7 +935,8 @@ async function renderOnce(
 						? sitesOf(entry, part.reader, part.document, part.trees[k] ?? -1, entry.xfrm, deck.format === "odp")
 						: undefined
 				const route = glue && deck.format === "odp" ? ownRoute(shape) : undefined
-				const members = entryMembers(entry, services, glue && deck.format === "odp")
+				const adjust = glue && route === undefined ? adjustOf(entry, part.reader, part.document, part.trees[k] ?? -1) : undefined
+				const members = entryMembers(entry, services, glue, glue && deck.format === "odp")
 				const box = {
 					id: shape.id,
 					xfrm: { ...entry.xfrm },
@@ -918,6 +947,7 @@ async function renderOnce(
 					...(route === undefined ? {} : { route }),
 					...(glue && shape.kind === "cxnSp" ? { connection: shape.connection ?? {} } : {}),
 					...(sites === undefined ? {} : { sites }),
+					...(adjust === undefined ? {} : { adjust }),
 					...(body === undefined ? {} : { body }),
 					...(members === undefined ? {} : { members }),
 					...(shape.ph === undefined ? {} : { placeholder: { type: shape.ph.type, idx: shape.ph.idx } })
@@ -947,7 +977,7 @@ async function renderOnce(
 		hidden: node.hidden,
 		...(node.parent === undefined ? {} : { layout: node.parent }),
 		...(node.showMasterShapes ? {} : { hidesMasterShapes: true as const }),
-		background: drawingData(background),
+		background: drawingDataOf(background),
 		layers,
 		notesText: notesText(deck, node),
 		...(notes === undefined ? {} : { notes }),
@@ -1063,22 +1093,25 @@ function heldRoles(shape: ShapeNode): LayerRole[] {
 }
 
 // A group's shown members for the editor (SlideLayer.box.members), each placed on the slide through its groups; once
-// per entry (the scratch keeps its entries per slide revision).
+// per entry (the scratch keeps its entries per slide revision). The editor's carry the adjustable outlines too.
 const membersOf = new WeakMap<Entry, readonly GroupMember[]>()
+const editorMembersOf = new WeakMap<Entry, readonly GroupMember[]>()
 
-// `routes`: members carry an ODF connector's route of its own (ownRoute). Those are built afresh for every render (a
-// sent render's arrays are transferred); the rest are kept per entry.
-function entryMembers(entry: Entry, services: RenderServices, routes: boolean): readonly GroupMember[] | undefined {
+// `editor`: members carry their adjustable outline (memberAdjust). `routes`: they carry an ODF connector's route of
+// its own (ownRoute); those are built afresh for every render (a sent render's arrays are transferred), the rest are
+// kept per entry.
+function entryMembers(entry: Entry, services: RenderServices, editor: boolean, routes: boolean): readonly GroupMember[] | undefined {
 	if (entry.shape.kind !== "grpSp" || entry.shape.children === undefined) return undefined
 
 	if (routes && holdsRoute(entry.shape.children, 0))
-		return groupMembers(entry.owner, services, entry.shape.children, [entry.xfrm], entry.shape.lock, 0, true)
+		return groupMembers(entry.owner, services, entry.shape.children, [entry.xfrm], entry.shape.lock, 0, editor, true)
 
-	let members = membersOf.get(entry)
+	const cache = editor ? editorMembersOf : membersOf
+	let members = cache.get(entry)
 
 	if (members === undefined) {
-		members = groupMembers(entry.owner, services, entry.shape.children, [entry.xfrm], entry.shape.lock, 0, false)
-		membersOf.set(entry, members)
+		members = groupMembers(entry.owner, services, entry.shape.children, [entry.xfrm], entry.shape.lock, 0, editor, false)
+		cache.set(entry, members)
 	}
 
 	return members
@@ -1125,6 +1158,20 @@ function memberLine(services: RenderServices, shape: ShapeNode): boolean {
 	return preset !== undefined && LINE_PRESETS.has(preset)
 }
 
+// A member's adjustable outline: its edit's, else its source's.
+function memberAdjust(services: RenderServices, shape: ShapeNode): PresetGeometry | undefined {
+	if (shape.kind !== "sp" && shape.kind !== "cxnSp") return undefined
+
+	const geometry = shape.props?.geometry
+
+	if (geometry !== undefined)
+		return geometry.kind === "preset" && (presetProgram(geometry.preset)?.handles.length ?? 0) > 0 ? geometry : undefined
+
+	const source = levelSource(services, shape)
+
+	return source === undefined || source.properties < 0 ? undefined : presetAdjust(source.reader, source.properties)
+}
+
 function groupMembers(
 	owner: SlideNode,
 	services: RenderServices,
@@ -1132,6 +1179,7 @@ function groupMembers(
 	chain: readonly Xfrm[],
 	groupLock: ShapeNode["lock"],
 	depth: number,
+	editor: boolean,
 	routes: boolean
 ): GroupMember[] {
 	const out: GroupMember[] = []
@@ -1147,9 +1195,10 @@ function groupMembers(
 		const lock = shape.lock ?? groupLock
 		const members =
 			shape.kind === "grpSp" && shape.children !== undefined
-				? groupMembers(owner, services, shape.children, [...chain, own], lock, depth + 1, routes)
+				? groupMembers(owner, services, shape.children, [...chain, own], lock, depth + 1, editor, routes)
 				: undefined
 		const route = routes ? ownRoute(shape) : undefined
+		const adjust = editor && route === undefined ? memberAdjust(services, shape) : undefined
 
 		out.push({
 			id: shape.id,
@@ -1160,6 +1209,7 @@ function groupMembers(
 			...(shape.locks === undefined ? {} : { locks: shape.locks }),
 			...(memberLine(services, shape) ? { line: true as const } : {}),
 			...(route === undefined ? {} : { route }),
+			...(adjust === undefined ? {} : { adjust }),
 			...(body === undefined ? {} : { body }),
 			...(lock === undefined ? {} : { lock }),
 			...(shape.media === undefined ? {} : { media: mediaInfo(shape.media, owner, shape.id) }),
@@ -1251,6 +1301,45 @@ function textRequest(
 	}
 }
 
+// A group's shown children whose own 3D shows, which is drawn flat: read from their sources (resolved elements carry no
+// 3D), an edited top bevel standing for the source's a:sp3d. Frames are drawn as frames of their own.
+function children3D(context: ShapeContext, services: RenderServices, shapes: readonly ShapeNode[]): number {
+	let count = 0
+
+	for (const shape of shapes) {
+		if (shape.hidden || shape.kind === "frame") continue
+
+		const source = levelSource(services, shape)
+		const bevel = shape.props?.bevel
+		const effectRef =
+			source === undefined
+				? undefined
+				: styleRef(
+						context,
+						source.reader,
+						source.reader.child(source.reader.child(source.element, D.P, "style"), D.A, "effectRef"),
+						"effect"
+					)
+
+		if (
+			(bevel !== undefined && bevel !== "none" && bevel.w > 0 && bevel.h > 0) ||
+			(source !== undefined &&
+				shows3D(
+					source.reader,
+					source.element,
+					source.properties,
+					effectRef,
+					bevel === undefined ? undefined : bevel === "none" ? "none" : "sized"
+				))
+		)
+			count++
+
+		if (shape.children !== undefined) count += children3D(context, services, shape.children)
+	}
+
+	return count
+}
+
 async function renderEntry(
 	deck: Deck,
 	slide: SlideNode,
@@ -1311,7 +1400,7 @@ async function renderEntry(
 		const finished = (await finishPictures(list, services, report)).list
 
 		if (texts === undefined || texts.texts.length === 0) {
-			layers.push({ ...base, drawing: drawingData(finished), matrix })
+			layers.push({ ...base, drawing: drawingDataOf(finished), matrix })
 
 			return
 		}
@@ -1362,7 +1451,7 @@ async function renderEntry(
 			// Tables (their cell texts) and SmartArt (a shape tree of its own frame) become layers of their own over the
 			// group's drawing, placed through the group.
 			if (frame.kind === "table" || frame.kind === "smartart") {
-				overlays.push({ shape: child, matrix: frameMatrix, width, height, at: drawn.itemCount })
+				overlays.push({ shape: child, matrix: frameMatrix, width, height, at: drawn.itemCount, scope: drawn.effectScope })
 
 				return true
 			}
@@ -1396,14 +1485,11 @@ async function renderEntry(
 	if (conversion.unsupported > 0) report.refuse("element", conversion.unsupported)
 	if (conversion.childEffects > 0) report.approximate("group:childEffects", conversion.childEffects)
 
-	// 3D is never copied into the resolved element: counted from the nearest level that has it.
-	for (const name of FLAT) {
-		const level = entry.levels.find(
-			candidate => candidate.source !== undefined && candidate.source.reader.child(candidate.source.properties, D.A, name) >= 0
-		)
+	for (const preset of conversion.approximateWarps) report.approximate(`prstTxWarp:${preset}`)
 
-		if (level !== undefined) report.approximate(name)
-	}
+	const flatChildren = entry.shape.children === undefined ? 0 : children3D(context, services, entry.shape.children)
+
+	if (flatChildren > 0) report.approximate("group:child3d", flatChildren)
 
 	const element = scratch.document.firstChildElement(tree)
 	// A shape that draws no fill or line: PowerPoint draws its effects (its first outer shadow too, which no item
@@ -1418,14 +1504,44 @@ async function renderEntry(
 	}
 
 	const effects = element < 0 ? undefined : layerEffects(context, scratch.reader, element, report, carried)
+	// 3D is never copied into the resolved element: read from the nearest level that has it, else the style's.
+	const solid =
+		element < 0 || entry.slideSpace
+			? undefined
+			: readShape3D(
+					entry.levels,
+					styleRef(
+						context,
+						scratch.reader,
+						scratch.reader.child(scratch.reader.child(element, D.P, "style"), D.A, "effectRef"),
+						"effect"
+					),
+					theme,
+					w,
+					h,
+					xfrm.rot / 60000,
+					report
+				)
+	// Faces and the text cut come from the drawing before its metafile pictures expanded: a picture's 3D is its frame's.
+	const inserted =
+		solid === undefined
+			? []
+			: drawShape3D(list, solid, report, expanded.starts === undefined ? undefined : { list: drawn, starts: expanded.starts })
+	const placed = solid?.projection === undefined ? matrix : multiply(matrix, solid.projection)
+	// The text turns with the shape unless a:flatTx keeps it facing the viewer, then by its own a:bodyPr camera.
+	const textFlat = solid?.flatText === true ? matrix : placed
+	const textTurn = element < 0 || entry.slideSpace ? undefined : readText3D(entry.levels, w, h, report)
+	const textBase = textTurn === undefined ? textFlat : multiply(textFlat, textTurn)
+
 	await layersOf({
 		deck,
 		slide,
 		entry,
 		list,
 		texts: story => scratch.texts[story],
-		overlays: overlays.map(overlay => ({ at: expanded.starts?.[overlay.at] ?? overlay.at, overlay })),
-		matrix,
+		overlays: overlays.map(overlay => ({ at: shiftedItem(expanded.starts?.[overlay.at] ?? overlay.at, inserted), overlay })),
+		matrix: placed,
+		...(textBase === placed ? {} : { textBase }),
 		base,
 		effects,
 		effectsOnText: !painted,
@@ -1434,7 +1550,7 @@ async function renderEntry(
 		report,
 		layers,
 		prompts,
-		overlay: overlay => renderOverlay(deck, slide, entry, overlay, matrix, theme, services, images, slicing, report, layers)
+		overlay: overlay => renderOverlay(deck, slide, entry, overlay, placed, theme, services, images, slicing, report, layers)
 	})
 }
 
@@ -1445,6 +1561,14 @@ interface Overlay {
 	readonly height: number
 	// The item the overlay stacks before (the drawing up to there is under it).
 	readonly at: number
+	// The innermost nested element effects it is drawn in (an index of the drawing's elementEffects), or -1.
+	readonly scope: number
+}
+
+// What an overlay drew: its drawing, placed into its group's drawing space by `matrix`.
+interface OverlayDrawing {
+	readonly list: DrawingList
+	readonly matrix: readonly number[]
 }
 
 // Where a layer is cut from an entry's drawing: after an item, a text page under the overlay (a table or SmartArt frame)
@@ -1467,6 +1591,8 @@ async function layersOf(input: {
 	readonly texts: (story: number) => TextTarget | undefined
 	readonly overlays: readonly { readonly at: number; readonly overlay: Overlay }[]
 	readonly matrix: number[]
+	// What text boxes are placed through when not `matrix` (a:flatTx: text that keeps facing the viewer).
+	readonly textBase?: readonly number[]
 	readonly base: ReturnType<typeof layerBase>
 	readonly effects: SlideLayer["effects"]
 	readonly effectsOnText?: boolean
@@ -1476,11 +1602,11 @@ async function layersOf(input: {
 	readonly layers: SlideLayer[]
 	// The slide's empty placeholders get their prompt laid out (the editor's view).
 	readonly prompts?: PlaceholderPrompts | undefined
-	readonly overlay?: (overlay: Overlay) => Promise<void>
+	readonly overlay?: (overlay: Overlay) => Promise<OverlayDrawing | undefined>
 }): Promise<void> {
 	const { deck, slide, entry, list, matrix, base, effects, theme, services, report, layers } = input
-	const drawing = drawingData(list)
-	const cuts: { readonly at: number; readonly text?: number; readonly overlay?: Overlay }[] = []
+	const drawing = drawingDataOf(list)
+	const cuts: { readonly at: number; readonly text?: number; readonly overlay?: Overlay; readonly index?: number }[] = []
 
 	for (let item = 0; item < list.itemCount; item++) {
 		if (list.kind(item) !== ItemKind.TEXT) continue
@@ -1490,11 +1616,31 @@ async function layersOf(input: {
 		if (text?.kind === "story" && input.texts(text.story) !== undefined) cuts.push({ at: item + 1, text: item })
 	}
 
-	for (const overlay of input.overlays) cuts.push(overlay)
+	input.overlays.forEach((overlay, index) => cuts.push({ ...overlay, index }))
 	cuts.sort(cutOrder)
 
+	// Every cut stays at its place in the shape tree. Effects a cut falls inside (a group's own, a nested element's) are
+	// cast once from all their items, and the overlays they hold, by a layer of their own under them; the pieces draw
+	// without them.
+	const split =
+		cuts.length === 0
+			? undefined
+			: castEffects(drawing, list.elementEffects, cuts, entry.shape.children === undefined ? undefined : effects, input.overlays)
+	const pieces = split?.pieces ?? drawing
+	const casts = split?.casts ?? []
+	// Split (a cut inside its drawing, or an overlay it holds), a group's effects that change its content (inner shadow,
+	// soft edge, blur) go on every piece and every overlay, whether or not it has outer effects.
+	const pieceEffects = split?.split === true ? effects?.filter(effect => !isOuterEffect(effect)) : undefined
+	// What each overlay drew, for the casts that hold it.
+	const shown: (OverlayDrawing | undefined)[] = []
+	// Casts that hold overlays, completed once those are drawn: their layer's index.
+	const pending: { readonly index: number; readonly cast: Cast }[] = []
+	const chains = new Map<number, readonly number[]>()
+	let cast = 0
 	let start = 0
 	let first = true
+	// The entry's own effects go on its first drawing layer, past any overlay stacked before it.
+	let effectsLeft = effects !== undefined && split?.split !== true
 	const segment = (
 		end: number,
 		id: number
@@ -1502,7 +1648,7 @@ async function layersOf(input: {
 		// The entry's own base (its effects, alt, actions) only for its own layer: a group child's text layer is the child's.
 		const piece =
 			id === entry.shape.id ? (first ? base : layerBase(entry, id)) : layerBase(entry, id, childShape(entry.shape.children, id))
-		const part = start === 0 && end === list.itemCount ? drawing : drawingSlice(drawing, start, end)
+		const part = start === 0 && end === list.itemCount ? pieces : drawingSlice(pieces, start, end)
 
 		start = end
 
@@ -1510,14 +1656,61 @@ async function layersOf(input: {
 	}
 	const push = (layer: SlideLayer): void => {
 		layers.push(
-			first && effects !== undefined
+			effectsLeft && effects !== undefined
 				? { ...layer, effects, ...(input.effectsOnText === true ? { effectsOnText: true as const } : {}) }
-				: layer
+				: pieceEffects !== undefined && pieceEffects.length > 0 && layer.drawing.itemCount > 0
+					? { ...layer, effects: pieceEffects }
+					: layer
 		)
 		first = false
+		effectsLeft = false
+	}
+	// A cast's layer: the entry's, with nothing of its own to show, select or act on.
+	const castLayer = (next: Cast): void => {
+		const own = layerBase(entry, entry.shape.id)
+
+		if (next.overlays.length > 0) pending.push({ index: layers.length, cast: next })
+
+		layers.push({
+			shape: own.shape,
+			role: own.role,
+			...(own.lock === undefined ? {} : { lock: own.lock }),
+			...(own.holds === undefined ? {} : { holds: own.holds }),
+			drawing: castDrawing(drawing, next),
+			matrix,
+			effectsOnly: true
+		})
+	}
+	// The casts that open before item `until` (one opening at a cut goes over what the cut stacks, unless it holds the
+	// overlay the cut stacks: `overlay`), each after the items before it.
+	const castBefore = (until: number, overlay = false): void => {
+		for (
+			let next = casts[cast];
+			next !== undefined && (next.at < until || (overlay && next.lead && next.at === until));
+			next = casts[++cast]
+		) {
+			if (next.at > start) push({ ...segment(next.at, entry.shape.id), matrix })
+
+			castLayer(next)
+		}
+	}
+	// The content-changing effects an overlay's layers draw with: the split group's, then those of the nested elements
+	// it is drawn in, outermost first.
+	const overlayEffects = (overlay: Overlay): ShapeEffect[] => {
+		const out: ShapeEffect[] = [...(pieceEffects ?? [])]
+
+		for (const at of effectChain(list.elementEffects, overlay.scope, chains))
+			for (const effect of list.elementEffects[at]?.effects ?? []) if (!isOuterEffect(effect)) out.push(effect)
+
+		return out
 	}
 
+	// A group's own cast goes under everything it holds, an overlay stacked first too.
+	if (split?.own !== undefined) castLayer(split.own)
+
 	for (const cut of cuts) {
+		castBefore(cut.at, cut.overlay !== undefined)
+
 		if (cut.text !== undefined) {
 			const item = cut.text
 			const story = list.texts[list.itemInt(item, ItemInt.REF)]
@@ -1545,11 +1738,14 @@ async function layersOf(input: {
 			const prompt = target.empty === true ? promptPage(deck, slide, services, theme, target, box, input.prompts) : undefined
 
 			push({
-				...segment(cut.at, target.shape.id),
+				...segment(Math.max(start, cut.at), target.shape.id),
 				...(page === undefined ? {} : { text: page }),
 				...(prompt === undefined ? {} : { prompt }),
 				matrix,
-				textMatrix: warp === undefined ? multiply(matrix, box.matrix) : multiply(multiply(matrix, box.matrix), warp)
+				textMatrix:
+					warp === undefined
+						? multiply(input.textBase ?? matrix, box.matrix)
+						: multiply(multiply(input.textBase ?? matrix, box.matrix), warp)
 			})
 
 			continue
@@ -1560,15 +1756,39 @@ async function layersOf(input: {
 		if (overlay === undefined || input.overlay === undefined) continue
 		if (cut.at > start) push({ ...segment(cut.at, entry.shape.id), matrix })
 
-		await input.overlay(overlay)
+		const from = layers.length
+
+		const drew = await input.overlay(overlay)
+
+		if (cut.index !== undefined) shown[cut.index] = drew
+
 		first = false
+
+		const extra = overlayEffects(overlay)
+
+		for (let index = from; extra.length > 0 && index < layers.length; index++) {
+			const layer = layers[index]
+
+			if (layer !== undefined && layer.effectsOnly !== true && layer.drawing.itemCount > 0)
+				layers[index] = { ...layer, effects: [...(layer.effects ?? []), ...extra] }
+		}
 	}
 
+	castBefore(Infinity)
+
 	if (start < list.itemCount || first) push({ ...segment(list.itemCount, entry.shape.id), matrix })
+
+	// The overlays a cast holds are drawn after its layer: their drawings join its own now.
+	for (const { index, cast: held } of pending) {
+		const layer = layers[index]
+		const joined = layer === undefined ? undefined : castWithOverlays(list, held, input.overlays, shown)
+
+		if (layer !== undefined && joined !== undefined) layers[index] = { ...layer, drawing: joined }
+	}
 }
 
-// The affine fit of the WordArt warp the shape or its nearest placeholder writes (warp.ts), in text page px; undefined
-// for none. Sideways text keeps its turn and is not warped.
+// The affine fit of the body's WordArt warp (drawingml/warp.ts): a hosted body's own, else the one its shape or
+// nearest placeholder writes; in text page px, undefined for none. Sideways text keeps its turn and is not warped.
 function warpOf(
 	services: RenderServices,
 	target: TextTarget,
@@ -1576,24 +1796,31 @@ function warpOf(
 	page: TextPage,
 	report: RenderReport
 ): readonly number[] | undefined {
+	const warp = target.warp ?? shapeWarp(services, target)
+
+	if (warp === undefined) return undefined
+
+	if (turnOf(target.bodyPr.vertical) !== 0) {
+		report.approximate("prstTxWarp:vertical")
+
+		return undefined
+	}
+
+	const fit = fitTextWarp(warp, page.page, 0, page.page.lineCount, listedStyles(page.styles), box.width, box.height)
+
+	if (fit === undefined || fit.approximate) report.approximate(`prstTxWarp:${warp.preset}`)
+
+	return fit?.matrix
+}
+
+// The warp the shape or its nearest placeholder writes in its p:txBody.
+function shapeWarp(services: RenderServices, target: TextTarget): TextWarp | undefined {
 	for (const shape of [target.shape, ...target.chain.map(level => level.shape)]) {
 		const source = levelSource(services, shape)
 		const txBody = source === undefined ? -1 : source.reader.child(source.element, D.P, "txBody")
 		const warp = txBody < 0 || source === undefined ? undefined : readTextWarp(source.reader, txBody)
 
-		if (warp === undefined) continue
-		if (turnOf(target.bodyPr.vertical) !== 0) {
-			report.approximate("prstTxWarp:vertical")
-
-			return undefined
-		}
-
-		const fit = fitTextWarp(warp, page.page, page.styles, box.width, box.height)
-
-		if (fit === undefined) report.approximate(`prstTxWarp:${warp.preset}`)
-		else if (fit.approximate) report.approximate(`prstTxWarp:${warp.preset}`)
-
-		return fit?.matrix
+		if (warp !== undefined) return warp
 	}
 
 	return undefined
@@ -1605,7 +1832,8 @@ function smartArtTarget(texts: SmartArtTexts, story: number): TextTarget | undef
 	return text === undefined ? undefined : { ...text, chain: [] }
 }
 
-// A table or SmartArt frame inside a group, as layers of its own placed through the group.
+// A table or SmartArt frame inside a group, as layers of its own placed through the group; what it drew (its layers'
+// drawing), undefined for nothing.
 async function renderOverlay(
 	deck: Deck,
 	slide: SlideNode,
@@ -1618,19 +1846,14 @@ async function renderOverlay(
 	slicing: Slicing,
 	report: RenderReport,
 	layers: SlideLayer[]
-): Promise<void> {
+): Promise<OverlayDrawing | undefined> {
 	const frame = overlay.shape.frame
 	// Drawn at the frame's own size, scaled into the box the group's child space gives it.
 	const cx = overlay.shape.xfrm?.cx ?? overlay.width
 	const cy = overlay.shape.xfrm?.cy ?? overlay.height
-	const placed = multiply(multiply(matrix, overlay.matrix), [
-		cx > 0 ? overlay.width / cx : 1,
-		0,
-		0,
-		cy > 0 ? overlay.height / cy : 1,
-		0,
-		0
-	])
+	// In the group's drawing space; every layer it makes is placed by `placed`.
+	const within = multiply(overlay.matrix, [cx > 0 ? overlay.width / cx : 1, 0, 0, cy > 0 ? overlay.height / cy : 1, 0, 0])
+	const placed = multiply(matrix, within)
 	const own = new DrawingList()
 	const overlayBase = layerBase({ ...entry, role: frame?.kind === "table" ? "table" : "smartart" }, overlay.shape.id)
 
@@ -1652,7 +1875,11 @@ async function renderOverlay(
 			report,
 			layers
 		)
-	} else if (frame !== undefined) {
+
+		return { list: own, matrix: within }
+	}
+
+	if (frame !== undefined) {
 		const texts = frame.kind === "smartart" ? new SmartArtTexts(deck, entry.owner, overlay.shape, services) : undefined
 		const drew = await drawFrame(
 			frame,
@@ -1668,14 +1895,14 @@ async function renderOverlay(
 			texts
 		)
 
-		if (!drew) return
+		if (!drew) return undefined
 
 		const finished = (await finishPictures(own, services, report)).list
 
 		if (texts === undefined || texts.texts.length === 0) {
-			layers.push({ ...overlayBase, drawing: drawingData(finished), matrix: placed })
+			layers.push({ ...overlayBase, drawing: drawingDataOf(finished), matrix: placed })
 
-			return
+			return { list: finished, matrix: within }
 		}
 
 		await layersOf({
@@ -1693,17 +1920,211 @@ async function renderOverlay(
 			report,
 			layers
 		})
+
+		return { list: finished, matrix: within }
+	}
+
+	return undefined
+}
+
+// A layer casting an element's outer effects across cuts (effectsOnly): from items [start, end) and the overlays
+// (indices of layersOf's overlays, ascending) it holds. `at`: the item it opens at; `lead`: one of its overlays stacks
+// at `at`, so it goes under that overlay. `entry`: its element's elementEffects index, -1 for the entry's own.
+interface Cast {
+	readonly at: number
+	readonly lead: boolean
+	readonly entry: number
+	readonly start: number
+	readonly end: number
+	readonly effects: ElementEffects
+	readonly overlays: readonly number[]
+}
+
+// Effects a cut falls inside, each cast once from every item, and every overlay, it is cast from by a layer of its own
+// (effectsOnly) under them: `own`, the entry's outer effects (a group's, §19.3.1.22 grpSp) when the group is `split`
+// (a cut falls inside its drawing, or it holds an overlay); `casts`, in the order they open, every nested element's
+// outer effects when a cut falls inside its items or it holds an overlay. `pieces`: the drawing the layers between the
+// cuts are cut from, those elements keeping only their other effects. `entries`: the drawing's nested element effects,
+// those no item is drawn in too. Undefined when nothing is split.
+function castEffects(
+	data: DrawingData,
+	entries: readonly ElementEffects[],
+	cuts: readonly { readonly at: number }[],
+	effects: SlideLayer["effects"],
+	overlays: readonly { readonly at: number; readonly overlay: Overlay }[]
+): { readonly split: boolean; readonly own?: Cast; readonly casts: readonly Cast[]; readonly pieces: DrawingData } | undefined {
+	// Whether a cut falls strictly inside items [start, end): cuts ascend, so the first past `start` decides.
+	const inside = (start: number, end: number): boolean => {
+		let low = 0
+		let high = cuts.length
+
+		while (low < high) {
+			const middle = (low + high) >>> 1
+
+			if ((cuts[middle]?.at ?? 0) <= start) low = middle + 1
+			else high = middle
+		}
+
+		return (cuts[low]?.at ?? end) < end
+	}
+	const split = effects !== undefined && (overlays.length > 0 || inside(0, data.itemCount))
+	const outer = split ? (effects?.filter(isOuterEffect) ?? []) : []
+	const own: Cast | undefined =
+		outer.length > 0
+			? {
+					at: 0,
+					lead: true,
+					entry: -1,
+					start: 0,
+					end: data.itemCount,
+					effects: { effects: outer, parent: -1, x: 0, y: 0, width: data.width, height: data.height },
+					overlays: overlays.map((_, index) => index)
+				}
+			: undefined
+	// Per nested element casting outer effects, the overlays drawn in it.
+	const held = new Map<number, number[]>()
+	const chains = new Map<number, readonly number[]>()
+
+	overlays.forEach(({ overlay }, index) => {
+		for (const at of effectChain(entries, overlay.scope, chains)) {
+			if (!(entries[at]?.effects.some(isOuterEffect) ?? false)) continue
+
+			const members = held.get(at)
+
+			if (members === undefined) held.set(at, [index])
+			else members.push(index)
+		}
+	})
+
+	const casts: Cast[] = []
+	const opened = new Set<number>()
+	const open = (index: number, entry: ElementEffects, start: number, end: number, members: readonly number[]): void => {
+		let first = Infinity
+
+		for (const member of members) first = Math.min(first, overlays[member]?.at ?? Infinity)
+
+		const lead = start >= end || first <= start
+
+		opened.add(index)
+		casts.push({
+			at: lead ? first : start,
+			lead,
+			entry: index,
+			start,
+			end,
+			effects: { ...entry, effects: entry.effects.filter(isOuterEffect), parent: -1 },
+			overlays: members
+		})
+	}
+	const known = data.elementEffects ?? []
+	let kept: ElementEffects[] | undefined
+
+	for (const run of data.itemEffects === undefined ? [] : paintedEffectRuns(data)) {
+		const entry = known[run.entry]
+
+		if (entry === undefined || !entry.effects.some(isOuterEffect)) continue
+
+		// An element's overlays go with the first of its runs.
+		const members = opened.has(run.entry) ? [] : (held.get(run.entry) ?? [])
+
+		if (members.length === 0 && !inside(run.start, run.end)) continue
+
+		open(run.entry, entry, run.start, run.end, members)
+		kept ??= [...known]
+		kept[run.entry] = { ...entry, effects: entry.effects.filter(effect => !isOuterEffect(effect)) }
+	}
+
+	// An element that draws nothing but overlays.
+	for (const [index, members] of held) {
+		const entry = entries[index]
+
+		if (!opened.has(index) && entry !== undefined) open(index, entry, 0, 0, members)
+	}
+
+	// Ascending by where they open; at one item, those under an overlay first, then the outer element first.
+	casts.sort((a, b) => a.at - b.at || Number(b.lead) - Number(a.lead) || a.entry - b.entry)
+
+	if (!split && casts.length === 0) return undefined
+
+	return {
+		split,
+		...(own === undefined ? {} : { own }),
+		casts,
+		pieces: kept === undefined ? data : { ...data, elementEffects: kept }
 	}
 }
 
-// Items [start, end) of a drawing: its own item arrays, the shared path, paint and image tables.
+// A cast's items as one element casting its effects (a layer's effectsOnly drawing): without the items' own shadows
+// or their elements' effects, which the pieces draw. A cast over the whole drawing shares its item arrays.
+function castDrawing(data: DrawingData, cast: Cast): DrawingData {
+	const { start, end } = cast
+	const whole = start === 0 && end === data.itemCount
+
+	return {
+		...data,
+		itemCount: end - start,
+		itemFloats: whole ? data.itemFloats : data.itemFloats.slice(start * ITEM_FLOATS, end * ITEM_FLOATS),
+		itemInts: whole ? data.itemInts : data.itemInts.slice(start * ITEM_INTS, end * ITEM_INTS),
+		...(data.itemClips === undefined ? {} : { itemClips: whole ? data.itemClips : data.itemClips.slice(start, end) }),
+		shadows: [],
+		elementEffects: [cast.effects],
+		itemEffects: new Int32Array(end - start)
+	}
+}
+
+// A cast's drawing with the overlays it holds (what each drew, placed into the group's drawing space), each among the
+// items in its place; undefined when the drawings exceed what a drawing holds (the cast keeps its items only).
+function castWithOverlays(
+	list: DrawingList,
+	cast: Cast,
+	overlays: readonly { readonly at: number }[],
+	shown: readonly (OverlayDrawing | undefined)[]
+): DrawingData | undefined {
+	const out = new DrawingList()
+
+	out.width = list.width
+	out.height = list.height
+	out.effectScope = out.addElementEffects(cast.effects)
+
+	try {
+		const host = cast.end > cast.start ? new ListCopier(out, list, IDENTITY, -1) : undefined
+		let item = cast.start
+		const copyTo = (end: number): void => {
+			for (; item < end; item++) host?.copy(item)
+		}
+
+		for (const member of cast.overlays) {
+			const drew = shown[member]
+
+			copyTo(Math.min(Math.max(overlays[member]?.at ?? item, item), cast.end))
+
+			if (drew === undefined || drew.list.itemCount === 0) continue
+
+			const copier = new ListCopier(out, drew.list, drew.matrix, -1)
+
+			for (let k = 0; k < drew.list.itemCount; k++) copier.copy(k)
+		}
+
+		copyTo(cast.end)
+	} catch (error) {
+		if (error instanceof MetafileLimit) return undefined
+
+		throw error
+	}
+
+	return { ...drawingDataOf(out), shadows: [] }
+}
+
+// Items [start, end) of a drawing: its own item arrays (their clips and nested elements' effects), the shared path,
+// paint, image, clip and effects tables.
 function drawingSlice(data: DrawingData, start: number, end: number): DrawingData {
 	return {
 		...data,
 		itemCount: end - start,
 		itemFloats: data.itemFloats.slice(start * ITEM_FLOATS, end * ITEM_FLOATS),
 		itemInts: data.itemInts.slice(start * ITEM_INTS, end * ITEM_INTS),
-		...(data.itemClips === undefined ? {} : { itemClips: data.itemClips.slice(start, end) })
+		...(data.itemClips === undefined ? {} : { itemClips: data.itemClips.slice(start, end) }),
+		...(data.itemEffects === undefined ? {} : { itemEffects: data.itemEffects.slice(start, end) })
 	}
 }
 
@@ -1781,9 +2202,13 @@ async function renderTableLayer(
 
 	const areas = new Int32Array(rendered.cells.length * 4)
 	const textBoxes = new Float64Array(rendered.cells.length * 4)
+	const margins = new Float64Array(rendered.cells.length * 4)
+	const cellText = new Uint8Array(rendered.cells.length)
 
 	rendered.cells.forEach((cell, k) => {
 		areas.set([cell.row, cell.column, cell.rowSpan, cell.columnSpan], k * 4)
+		margins.set([cell.marL, cell.marT, cell.marR, cell.marB], k * 4)
+		cellText[k] = cellTextCode(cell.anchor, cell.vert)
 		textBoxes.set(
 			[
 				cell.x + cell.marL,
@@ -1796,13 +2221,15 @@ async function renderTableLayer(
 	})
 	layers.push({
 		...base,
-		drawing: drawingData(list),
+		drawing: drawingDataOf(list),
 		matrix,
 		table: {
 			columnEdges: rendered.columnEdges,
 			rowEdges: rendered.rowEdges,
 			areas,
 			textBoxes,
+			margins,
+			cellText,
 			...(table.styleId === undefined ? {} : { styleId: table.styleId }),
 			flags: { ...table.flags }
 		}

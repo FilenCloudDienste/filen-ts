@@ -6,7 +6,7 @@ import type { NotePositionProps } from "../props/types"
 import { NOTE_SEPARATOR_WIDTH, type NoteNumbers, type PageValues, type StoryContext } from "./content"
 import { ref, refPart } from "./edits"
 import { numberText } from "./fields"
-import type { Engine, FootnoteSink, PageFrame } from "./flow"
+import type { Engine, FootnoteSink, PageFrame, Sideways } from "./flow"
 import { PageGraphic, Layer, PageOutput, Region, SourceFlag } from "./output"
 import { EPSILON, points } from "./units"
 
@@ -279,6 +279,7 @@ export class FootnoteArea implements FootnoteSink {
 	private areaBottom = Infinity
 	private values: PageValues = { page: 1, pageFormat: undefined, numPages: 1, sectionPages: 1 }
 	private frame: PageFrame | undefined = undefined
+	private sideways: Sideways | null = null
 	private separatorHeight = 0
 	private continuationHeight = 0
 
@@ -339,7 +340,16 @@ export class FootnoteArea implements FootnoteSink {
 	}
 
 	// A new page: the area spans [left, left + width); notes continued from the last page come first.
-	startPage(left: number, width: number, values: PageValues, frame: PageFrame, top = 0, bottom = Infinity): void {
+	// `sideways`: the page is a section's sideways frame.
+	startPage(
+		left: number,
+		width: number,
+		values: PageValues,
+		frame: PageFrame,
+		top = 0,
+		bottom = Infinity,
+		sideways: Sideways | null = null
+	): void {
 		this.areaTop = top
 		this.areaBottom = bottom
 
@@ -354,6 +364,7 @@ export class FootnoteArea implements FootnoteSink {
 		this.width = width
 		this.values = values
 		this.frame = frame
+		this.sideways = sideways
 		this.referencedStories.length = 0
 
 		if (this.separatorStory < 0 && this.continuationStory < 0) this.findSeparators()
@@ -505,7 +516,9 @@ export class FootnoteArea implements FootnoteSink {
 					0,
 					0,
 					this.width,
-					trailing === "all" || (trailing === "notes" && !separator)
+					trailing === "all" || (trailing === "notes" && !separator),
+					null,
+					this.sideways
 				)
 			}
 

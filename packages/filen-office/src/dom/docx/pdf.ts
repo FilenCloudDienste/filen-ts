@@ -1,8 +1,10 @@
 import { writeDocxPdf, type DocxPdfReport } from "../../core/docx/pdf/write"
 import type { DocxPdfDocument } from "../../core/docx/pdf/types"
+import { pageRangeIndices } from "../../core/pdfedit/pageRanges"
 import { bytesSource, type ByteSource } from "../../core/opc/index"
 import type { PdfFontAssets } from "../../core/pdfwrite/fonts/index"
-import { PdfWriteError, preparePassword } from "../../core/pdfwrite/index"
+import { ARCHIVAL_PDFA, PdfWriteError, pdfProtectionRefusal, type PdfProtection } from "../../core/pdfwrite/index"
+import { markupInfo, parseDocxMarkupMode } from "./annotations"
 import { DocxEngine, type DocxEngineServices } from "./engine"
 import type { DocxWorkerScope } from "./host"
 import { docxPdfSnapshot } from "./pdfSnapshot"
@@ -19,7 +21,7 @@ import {
 } from "./pdfClient"
 
 // PDF export where the work is done (a worker on the web): a document given as its bytes is opened and laid
-// out here (the Final view, as every page shows it), a snapshot from an editor is painted as it came; then the
+// out here (the Final view, or the review mode asked for), a snapshot from an editor is painted as it came; then the
 // pages are painted into a PDF (core/docx/pdf) and handed back as a Blob. Progress goes out per page; a cancel
 // stops at the next page or slice.
 
@@ -38,7 +40,8 @@ function aborted(): Error {
 	return Object.assign(new Error("The PDF export was aborted"), { name: "AbortError" })
 }
 
-// Opens the document in an engine of its own (Final view, retained) and lays it out.
+// Opens the document in an engine of its own (retained) and lays it out: in the Final view, else as the review mode
+// asked for shows it, with its comments where the mode shows them.
 async function laidOut(
 	source: ByteSource,
 	services: DocxEngineServices,
@@ -46,8 +49,11 @@ async function laidOut(
 ): Promise<{ engine: DocxEngine; document: DocxPdfDocument }> {
 	let failure: { reason: DocxErrorReason; message: string } | undefined
 	let pages = 0
+	// Untrusted (a message): an unknown mode is none.
+	const markup = parseDocxMarkupMode(run.options.markup)
+	const shown = markup === undefined ? undefined : markupInfo(markup)
 	const options: DocxOpenOptions = {
-		view: "final",
+		view: shown?.view ?? "final",
 		retain: true,
 		...(run.options.format === undefined ? {} : { format: run.options.format }),
 		...(run.options.chartText === undefined ? {} : { chartText: run.options.chartText })
@@ -72,7 +78,7 @@ async function laidOut(
 		if (failure !== undefined)
 			throw new DocxPdfExportError(failure.reason === "needsPassword" ? "needsPassword" : "openFailed", failure.message)
 
-		const live = engine.pdfSource()
+		const live = engine.pdfSource(shown)
 
 		if (live === undefined) throw new DocxPdfExportError("openFailed", "The document could not be laid out")
 
@@ -97,13 +103,20 @@ export async function paintDocxPdf(
 	run: DocxPdfRun,
 	services?: Pick<DocxEngineServices, "yield" | "sliceMs" | "now">
 ): Promise<DocxPdfExported> {
-	const total = document.pages.length
+	const pages = run.options.pages === undefined ? undefined : pageRangeIndices(run.options.pages, document.pages.length)
+
+	if (pages?.length === 0) throw new DocxPdfExportError("noPages", "The document has none of the pages asked for")
+
+	const total = pages?.length ?? document.pages.length
+	const password = securityOf(run.options)
 	const result = await writeDocxPdf(document, {
 		assets,
 		signal: run.signal,
-		...(run.options.password === undefined ? {} : { password: run.options.password }),
+		...(password === undefined ? {} : { password }),
+		...(run.options.pdfa === true ? { pdfa: ARCHIVAL_PDFA } : {}),
 		...(run.options.deterministic === true ? { deterministic: true } : {}),
 		...(run.options.lang === undefined ? {} : { lang: run.options.lang }),
+		...(pages === undefined ? {} : { pages }),
 		...(services === undefined
 			? {}
 			: { slicing: { pause: services.yield, sliceMs: services.sliceMs ?? 16, now: services.now ?? Date.now } }),
@@ -136,8 +149,11 @@ export async function exportDocxPdf(
 	assets: PdfFontAssets,
 	run: DocxPdfRun
 ): Promise<DocxPdfExported> {
-	// A password the PDF cannot take is refused before the document is laid out.
-	if (run.options.password !== undefined) preparePassword(run.options.password)
+	// Passwords the PDF cannot take are refused before the document is laid out.
+	const password = securityOf(run.options)
+	const refusal = password === undefined ? undefined : pdfProtectionRefusal(password)
+
+	if (refusal !== undefined) throw refusalError(refusal)
 
 	const { engine, document } = await laidOut(source instanceof Uint8Array ? bytesSource(source) : source, services, run)
 
@@ -148,10 +164,24 @@ export async function exportDocxPdf(
 	}
 }
 
+// The export's protection: chosen for it, else the source's own password.
+function securityOf(options: DocxPdfExportOptions): string | PdfProtection | undefined {
+	return options.protection ?? options.password
+}
+
+function refusalError(refusal: "password" | "protection"): DocxPdfExportError {
+	return refusal === "password"
+		? new DocxPdfExportError("passwordUnsupported", "The PDF cannot be encrypted with this password")
+		: new DocxPdfExportError("protectionInvalid", PROTECTION_MESSAGE)
+}
+
+const PROTECTION_MESSAGE = "The permissions password must be set and differ from the open password"
+
 function errorReason(error: unknown): { reason: DocxPdfErrorReason; message: string } {
 	if (error instanceof DocxPdfExportError) return { reason: error.reason, message: error.message }
 	if (error instanceof Error && error.name === "AbortError") return { reason: "aborted", message: error.message }
 	if (error instanceof PdfWriteError && error.reason === "password") return { reason: "passwordUnsupported", message: error.message }
+	if (error instanceof PdfWriteError && error.reason === "protection") return { reason: "protectionInvalid", message: PROTECTION_MESSAGE }
 
 	return { reason: "failed", message: error instanceof Error ? error.message : String(error) }
 }

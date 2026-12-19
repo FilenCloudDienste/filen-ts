@@ -13,10 +13,16 @@ export function sheetKindOf(extension: string, bytes: Uint8Array, typeSaysTsv: b
 	return { kind: sniffed === "csv" && typeSaysTsv ? "tsv" : sniffed, unnamed: true }
 }
 
-// A legacy binary workbook, an .xls or its template .xlt: opened from its conversion to an .xlsx, view-only, and
+// What a session opened as: the kind its name gave, unless the content is an Excel binary workbook (an .xlsb named
+// otherwise, which the session reports), so its note and Save as .xlsx say the format it is in.
+export function openedSheetKind(named: SheetFileKind, reported: SheetFileKind): SheetFileKind {
+	return reported === "xlsb" ? reported : named
+}
+
+// A binary workbook, an .xls, its template .xlt or an .xlsb: opened from its conversion to an .xlsx, view-only, and
 // edited only as the .xlsx it is saved as.
 export function isLegacySheetKind(kind: SheetFileKind): boolean {
-	return kind === "xls" || kind === "xlt"
+	return kind === "xls" || kind === "xlt" || kind === "xlsb"
 }
 
 // A delimited text file: opened in the text worker, never the workbook worker, and saved back as text.

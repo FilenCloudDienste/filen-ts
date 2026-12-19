@@ -368,7 +368,7 @@ export class TextSpelling {
 	private scan(paragraph: Node, defaults: TextDefaults, unknown: Map<string, Set<string>>): ParagraphScan {
 		const pPr = paragraph.attrs["pPr"] as ParaProps | undefined
 		const level = Math.max(0, Math.min(8, (pPr?.lvl ?? 0) | 0))
-		const inherited = defaults.paragraph(level).defRPr
+		const inherited: RunProps = { ...defaults.paragraph(level).defRPr, ...pPr?.defRPr }
 		const endRPr = paragraph.attrs["endRPr"] as RunProps | null
 		// Per text node: where it starts, and its language (undefined: not checked).
 		const runStarts: number[] = []
@@ -378,10 +378,10 @@ export class TextSpelling {
 		paragraph.forEach(child => {
 			if (child.isText) {
 				const rPr = runPropsOf(child.marks, endRPr)
-				const noProof = rPr.noProof ?? inherited?.noProof ?? false
+				const noProof = rPr.noProof ?? inherited.noProof ?? false
 
 				runStarts.push(text.length)
-				runLanguages.push(noProof ? undefined : (rPr.lang ?? inherited?.lang ?? this.options.defaultLanguage ?? ""))
+				runLanguages.push(noProof ? undefined : (rPr.lang ?? inherited.lang ?? this.options.defaultLanguage ?? ""))
 				text += child.text ?? ""
 			} else if (child.type === nodes.br) {
 				text += "\n"

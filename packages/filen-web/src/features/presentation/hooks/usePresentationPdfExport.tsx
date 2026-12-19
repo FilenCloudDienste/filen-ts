@@ -1,6 +1,7 @@
 import { toast } from "sonner"
 import type { DocxPdfExportReport } from "@filen/office/dom/docx/pdfClient"
 import type { PresentationSessionApi } from "@filen/office/dom/presentation"
+import { exportPdfProtection } from "@/features/office/lib/pdfExportProtection"
 import {
 	makePresentationPdf,
 	PresentationJobRefused,
@@ -16,7 +17,8 @@ import { log } from "@/lib/log"
 
 // File ▸ Export as PDF: slides, notes pages or handouts of the open deck as it is now (unsaved edits included), made
 // in a jobs worker and downloaded as "<name>.pdf". A protected deck's PDF is encrypted under its password, which the
-// presentation worker holds and never hands out. Offered only where the file may be downloaded (never for a link
+// presentation worker holds and never hands out, or, while Encrypt with password is on, under the passwords and
+// permissions asked for first. Offered only where the file may be downloaded (never for a link
 // that disallows downloads).
 
 export interface PresentationExportTarget {
@@ -70,7 +72,9 @@ export function exportToast(progressKey: PreviewKey): {
 				i18n.t(
 					refused?.reason === "passwordUnsupported"
 						? "preview:previewPptxExportPasswordUnsupported"
-						: "preview:previewPptxExportFailed"
+						: refused?.reason === "protectionInvalid"
+							? "preview:previewOfficePdfProtectionInvalid"
+							: "preview:previewPptxExportFailed"
 				)
 			)
 		}
@@ -88,10 +92,15 @@ export function reportPdf(report: DocxPdfExportReport | undefined): void {
 }
 
 async function exportPdf(target: PresentationExportTarget, choice: PresentationPdfChoice): Promise<void> {
+	const protection = await exportPdfProtection()
+
+	if (protection === null) return
+
 	const run = exportToast("previewPptxExportPdfProgress")
 
 	try {
-		const made = await makePresentationPdf(target.session, presentationPdfRequest(target.fileName, target.encrypted, choice), {
+		const request = presentationPdfRequest(target.fileName, target.encrypted, choice, protection)
+		const made = await makePresentationPdf(target.session, request, {
 			signal: run.controller.signal,
 			onProgress: run.progress
 		})

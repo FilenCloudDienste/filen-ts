@@ -30,8 +30,6 @@ declare module "../../sheet/protocol" {
 		readonly shownNotes?: Uint32Array
 	}
 	interface SheetRefusalReasons {
-		// The sheet's notes or threaded comments could not be read (a damaged part beside the sheet; detail: which).
-		notesUnavailable: true
 		// The edit records its author, and the session has none (SheetSessionSettings.author).
 		authorNeeded: true
 	}

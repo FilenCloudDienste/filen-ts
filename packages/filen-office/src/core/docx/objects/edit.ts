@@ -128,6 +128,103 @@ function kindOf(drawing: DrawingInfo): DrawingKind {
 	}
 }
 
+// The elements of a source group's members taken out of it (memberDrawing's), by the drawing standing for each.
+const MEMBER_TOPS = new WeakMap<DrawingInfo, number>()
+
+// A drawing's graphic element: its a:graphicData's (wps:wsp, pic:pic, wpg:wgp...), a member's own; -1 for none.
+export function graphicTop(part: StoryPart, drawing: DrawingInfo): number {
+	const member = MEMBER_TOPS.get(drawing)
+
+	if (member !== undefined) return member
+
+	return drawing.graphicData < 0 ? -1 : part.document.firstChildElement(drawing.graphicData)
+}
+
+// What a source group holds that can be taken out of it (wps:wsp, pic:pic, wpg:grpSp), by its graphic kind.
+const MEMBER_KINDS: ReadonlyMap<string, { readonly ns: Ns; readonly graphic: DrawingInfo["graphic"] }> = new Map([
+	["wsp", { ns: Ns.Wps, graphic: "shape" }],
+	["pic", { ns: Ns.Pic, graphic: "picture" }],
+	["grpSp", { ns: Ns.Wpg, graphic: "group" }]
+])
+
+const memberDrawings = new WeakMap<StoryPart, Map<number, DrawingInfo | null>>()
+
+// The drawing a source group's member `element` of story part `part` stands for once taken out of its group: its kind,
+// its name (its cNvPr, wp:docPr's counterpart) and its text boxes; no frame of its own. Undefined for an element no
+// group member can be taken out as.
+export function memberDrawing(context: DocxEditContext, part: number, element: number): DrawingInfo | undefined {
+	const story = context.model.parts[part]
+
+	if (story === undefined) return undefined
+
+	let known = memberDrawings.get(story)
+
+	if (known === undefined) {
+		known = new Map()
+		memberDrawings.set(story, known)
+	}
+
+	const cached = known.get(element)
+
+	if (cached !== undefined) return cached ?? undefined
+
+	const document = story.document
+	const reader = story.reader
+	const kind = element >= 0 && element < document.count ? MEMBER_KINDS.get(document.localName(element)) : undefined
+	let found: DrawingInfo | null = null
+
+	if (kind !== undefined && reader.group(element) === kind.ns) {
+		let name = -1
+		let textboxes = 0
+
+		for (let child = document.firstChildElement(element); child >= 0 && name < 0; child = document.nextSiblingElement(child)) {
+			const local = document.localName(child)
+
+			if (local === "cNvPr") name = child
+			else if (local.startsWith("nv") && local.endsWith("Pr")) name = reader.child(child, reader.group(child), "cNvPr")
+		}
+
+		if (reader.descendant(element, Ns.W, "txbxContent") >= 0) textboxes = 1
+
+		found = {
+			index: -1,
+			part,
+			item: -1,
+			node: element,
+			frame: -1,
+			placement: "anchor",
+			graphic: kind.graphic,
+			graphicUri: undefined,
+			graphicData: document.parent(element),
+			width: 0,
+			height: 0,
+			effectLeft: 0,
+			effectTop: 0,
+			effectRight: 0,
+			effectBottom: 0,
+			distTop: 0,
+			distBottom: 0,
+			distLeft: 0,
+			distRight: 0,
+			docPr: name,
+			docPrId: name < 0 ? -1 : reader.int(name, Ns.None, "id", -1),
+			hidden: name >= 0 && reader.flag(name, Ns.None, "hidden"),
+			anchor: undefined,
+			blip: kind.graphic === "picture" ? reader.descendant(element, Ns.A, "blip") : -1,
+			embedId: undefined,
+			linkId: undefined,
+			chartId: undefined,
+			diagram: undefined,
+			textboxes
+		}
+		MEMBER_TOPS.set(found, element)
+	}
+
+	known.set(element, found)
+
+	return found ?? undefined
+}
+
 // The a:xfrm of a drawing's graphic (its picture's, shape's or group's own), or -1 (charts and diagrams
 // have none).
 export function graphicTransform(part: StoryPart, drawing: DrawingInfo): number {
@@ -135,7 +232,7 @@ export function graphicTransform(part: StoryPart, drawing: DrawingInfo): number 
 
 	const document = part.document
 	const reader = part.reader
-	const top = document.firstChildElement(drawing.graphicData)
+	const top = graphicTop(part, drawing)
 
 	if (top < 0) return -1
 
@@ -153,7 +250,7 @@ export function pictureFill(part: StoryPart, drawing: DrawingInfo): number {
 	if (drawing.graphic !== "picture" || drawing.graphicData < 0) return -1
 
 	const reader = part.reader
-	const picture = reader.child(drawing.graphicData, Ns.Pic, "pic")
+	const picture = MEMBER_TOPS.get(drawing) ?? reader.child(drawing.graphicData, Ns.Pic, "pic")
 	const fill = picture < 0 ? -1 : reader.child(picture, Ns.Pic, "blipFill")
 
 	return fill >= 0 && reader.child(fill, Ns.A, "blip") >= 0 ? fill : -1
@@ -164,7 +261,7 @@ export function shapeProperties(part: StoryPart, drawing: DrawingInfo): number {
 	if (drawing.graphicData < 0 || (drawing.graphic !== "shape" && drawing.graphic !== "picture")) return -1
 
 	const document = part.document
-	const top = document.firstChildElement(drawing.graphicData)
+	const top = graphicTop(part, drawing)
 
 	if (top < 0) return -1
 
@@ -177,7 +274,7 @@ export function shapeProperties(part: StoryPart, drawing: DrawingInfo): number {
 
 // Whether a shape is a connector (wps:cNvCnPr): a line, which has no fill.
 function isConnector(part: StoryPart, drawing: DrawingInfo): boolean {
-	const top = drawing.graphicData < 0 ? -1 : part.document.firstChildElement(drawing.graphicData)
+	const top = graphicTop(part, drawing)
 
 	return top >= 0 && part.reader.child(top, Ns.Wps, "cNvCnPr") >= 0
 }
@@ -215,7 +312,8 @@ function locksAspect(part: StoryPart, drawing: DrawingInfo): boolean {
 	// xsd:boolean: "1" or "true" (some producers write words).
 	if (frameLocks >= 0 && reader.flag(frameLocks, Ns.None, "noChangeAspect")) return true
 
-	const picLocks = drawing.graphicData < 0 ? -1 : reader.descendant(drawing.graphicData, Ns.A, "picLocks")
+	const graphic = MEMBER_TOPS.get(drawing) ?? drawing.graphicData
+	const picLocks = graphic < 0 ? -1 : reader.descendant(graphic, Ns.A, "picLocks")
 
 	return picLocks >= 0 && reader.flag(picLocks, Ns.None, "noChangeAspect")
 }
@@ -306,6 +404,11 @@ function sourceFacts(context: DocxEditContext, drawing: DrawingInfo): SourceFact
 	facts.set(drawing, found)
 
 	return found
+}
+
+// What a source drawing (or a member taken out of a group, memberDrawing's) is as its markup has it.
+export function sourceFactsOf(context: DocxEditContext, drawing: DrawingInfo): DrawingState {
+	return sourceFacts(context, drawing).state
 }
 
 const NONE: DrawingState = {
@@ -422,7 +525,14 @@ export function drawingName(context: DocxEditContext, node: Node): string {
 
 // Whether the node is a picture a command inserted.
 export function isNewPicture(node: Node): boolean {
-	return node.type === nodes.drawing && node.attrs["src"] === NO_SOURCE && typeof drawingEdit(node)?.media === "number"
+	const edit = node.type === nodes.drawing && node.attrs["src"] === NO_SOURCE ? drawingEdit(node) : null
+
+	return typeof edit?.media === "number" && edit.watermark === undefined
+}
+
+// Whether the node is a watermark a command inserted.
+export function isNewWatermark(node: Node): boolean {
+	return node.type === nodes.drawing && node.attrs["src"] === NO_SOURCE && drawingEdit(node)?.watermark !== undefined
 }
 
 // Whether the node is a shape, text box or WordArt a command inserted.
@@ -445,8 +555,28 @@ export function isNewGroup(node: Node): boolean {
 	return node.type === nodes.drawing && node.attrs["src"] === NO_SOURCE && Array.isArray(drawingEdit(node)?.group)
 }
 
+// Whether the node is a member of a source group a command took out of it.
+export function isNewMember(node: Node): boolean {
+	return node.type === nodes.drawing && node.attrs["src"] === NO_SOURCE && typeof drawingEdit(node)?.member === "number"
+}
+
+// The drawing a member taken out of its group stands for (memberDrawing), undefined for any other node.
+export function memberSource(context: DocxEditContext, node: Node): DrawingInfo | undefined {
+	const edit = isNewMember(node) ? drawingEdit(node) : null
+
+	return typeof edit?.member === "number" && typeof edit.part === "number" ? memberDrawing(context, edit.part, edit.member) : undefined
+}
+
 function isNewDrawing(node: Node): boolean {
-	return isNewPicture(node) || isNewShape(node) || isNewChart(node) || isNewDiagram(node) || isNewGroup(node)
+	return (
+		isNewPicture(node) ||
+		isNewShape(node) ||
+		isNewChart(node) ||
+		isNewDiagram(node) ||
+		isNewGroup(node) ||
+		isNewWatermark(node) ||
+		isNewMember(node)
+	)
 }
 
 // The gallery entries drawn as lines (wps:cNvCnPr): no fill, the outline their look.
@@ -493,9 +623,33 @@ export function drawingState(context: DocxEditContext, node: Node): DrawingState
 	} else if (isNewGroup(node)) {
 		// Resized, its members scale with it; turned, they turn about its middle.
 		base = { ...NONE, kind: "group", resizable: true, rotatable: true, placeable: true }
+	} else if (isNewWatermark(node)) {
+		// A VML shape, as one read from a file: nothing for drawing commands to change (setting the watermark again
+		// replaces it).
+		return NONE
 	} else if (isNewDiagram(node)) {
 		// Its outline is its text (drawing.text lays it out again, as a resize does).
 		base = { ...NONE, kind: "diagram", resizable: true, placeable: true, text: "" }
+	} else if (isNewMember(node)) {
+		// Its own markup as its group held it, placed, sized and turned anew.
+		const member = memberSource(context, node)
+
+		if (member === undefined) return NONE
+
+		const own = sourceFacts(context, member).state
+		// One whose markup the editor reads (not in a fallback) and that has a transform of its own.
+		const known = own.rotatable
+		const part = context.model.parts[member.part]
+		const fill = part === undefined ? -1 : pictureFill(part, member)
+		const crop = fill < 0 || part === undefined ? undefined : cropOf(part, fill)
+
+		base = {
+			...own,
+			resizable: known,
+			placeable: known,
+			croppable: known && crop !== undefined && sensibleCrop(crop),
+			z: undefined
+		}
 	} else {
 		const drawing = sourceDrawing(context, node)
 
@@ -530,6 +684,8 @@ export function drawingState(context: DocxEditContext, node: Node): DrawingState
 		relV: edit.relV ?? base.relV,
 		descr: edit.descr ?? base.descr,
 		rot: edit.rot ?? base.rot,
+		flipH: edit.flipH ?? base.flipH,
+		flipV: edit.flipV ?? base.flipV,
 		crop: cropped,
 		z: floating ? (edit.z ?? (base.wrap === "inline" ? undefined : base.z)) : undefined,
 		fill: edit.fill ?? base.fill,

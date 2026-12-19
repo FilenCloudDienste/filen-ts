@@ -31,8 +31,10 @@ import {
 import { StyleChains } from "../../odt/write/meaning"
 import { RtfAborted, jobOf, turn, type RtfJob, type RtfTurns } from "../../rtf/turns"
 import { decodeUtf8, encodeUtf8, escapeAttribute, escapeText, parseXml, type XmlDocument } from "../../xml/index"
-import { LOWERED_NAMESPACES, LoweredIds, Lowering, MAX_TABLE_COLUMNS, type PartLinks, type Theme } from "./lower"
+import { LOWERED_NAMESPACES, LoweredIds, Lowering, MAX_TABLE_COLUMNS, type PartLinks, type Theme, type TocEvent } from "./lower"
 import { graphicAttributes, OdtDrawings, SHAPE_STYLE_NAME, type DrawingHost } from "./odtDrawings"
+import { FORMULA_MEDIA_TYPE, formulaContent, replacementPath } from "./odtMath"
+import { dataStyleMarkup, ODF_TOC_END, odfFieldMarkup, odfToc, odfTocStart, type OdfFieldSink } from "./odtFields"
 import { convertLists, convertStyles, FontFaces, pt, StyleNames, type ConvertedLists } from "./odtStyles"
 import { LossyCounts, TextConversionError, type TextRefusalReason } from "./report"
 import { isOn, NUMBER_FORMATS } from "./shared"
@@ -41,7 +43,8 @@ import { docToDocx } from "./toDocx"
 // A WordprocessingML document (.docx, .docm, .dotx, .dotm) as an OpenDocument text (ODF 1.3): each story lowered to
 // what the ODF writer's emitter writes (lower.ts), the styles, lists and sections converted (odtStyles.ts), the blocks
 // written by the emitter the ODT writer rewrites blocks with (core/odt/write/emit.ts), pictures and text boxes as
-// frames, shapes, groups, charts and SmartArt as drawing shapes and chart objects (odtDrawings.ts), headers and footers
+// frames, shapes, groups, charts and SmartArt as drawing shapes and chart objects (odtDrawings.ts), Office Math as
+// formula objects (odtMath.ts), headers and footers
 // in master pages. A block the emitter cannot write is written with its text and paragraph style only, and counted;
 // nothing is dropped silently.
 
@@ -60,7 +63,10 @@ const NS = {
 	dc: "http://purl.org/dc/elements/1.1/",
 	meta: "urn:oasis:names:tc:opendocument:xmlns:meta:1.0",
 	svg: "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0",
-	config: "urn:oasis:names:tc:opendocument:xmlns:config:1.0"
+	config: "urn:oasis:names:tc:opendocument:xmlns:config:1.0",
+	// Data styles (date and time fields), and the formula namespace a sequence's text:formula names (ODF 1.3 Part 3 §19.802).
+	number: "urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0",
+	ooow: "http://openoffice.org/2004/writer"
 } as const
 const ROOT_NAMESPACES = Object.entries(NS)
 	.map(([prefix, uri]) => `xmlns:${prefix}="${uri}"`)
@@ -180,7 +186,8 @@ function cm(emu: number): string {
 	return `${String(Math.round((emu / EMU_PER_CM) * 10_000) / 10_000)}cm`
 }
 
-const DOCX_REFUSALS: Readonly<Record<string, TextRefusalReason>> = {
+// Why a package that does not open as a WordprocessingML document is refused.
+export const DOCX_REFUSALS: Readonly<Record<string, TextRefusalReason>> = {
 	encrypted: "encrypted",
 	legacyBinary: "notSource",
 	compoundFile: "notSource",
@@ -346,6 +353,8 @@ class Converter {
 	private readonly pictureSizes = new Map<string, PictureSize | undefined>()
 	// Shapes, groups, charts and diagrams.
 	private readonly drawings = new OdtDrawings()
+	// Formula objects written, by lowered formula id.
+	private readonly formulaPaths = new Map<string, string>()
 	// Tracked changes' regions as written (text:tracked-changes), and those whose blocks are still being written.
 	private readonly changes: Uint8Array[] = []
 	private pendingChanges: { readonly open: string; readonly deleted: string; readonly close: string }[] = []
@@ -357,6 +366,33 @@ class Converter {
 	// Lists written so far, by xml:id (continuable).
 	private readonly listNames = new Set<string>()
 	private spent = 0
+	// Fields written as ODF fields: the sequences they count, data styles by picture, and atoms keyed so far.
+	private readonly sequences = new Set<string>()
+	private readonly dataStyles = new Map<string, { readonly name: string; readonly markup: string }>()
+	private fieldAtoms = 0
+	// meta.xml's properties by element name (readProperties).
+	private readonly properties = new Map<string, string>()
+	private readonly fieldSink: OdfFieldSink = {
+		holds: property => this.properties.has(property),
+		sequence: name => {
+			this.sequences.add(name)
+		},
+		dataStyle: (picture, kind) => {
+			const key = `${kind}\u0000${picture}`
+			let style = this.dataStyles.get(key)
+
+			if (style === undefined) {
+				const name = this.names.name(kind === "time" ? "FieldTime" : "FieldDate")
+
+				style = { name, markup: dataStyleMarkup(name, picture, kind) ?? "" }
+				this.dataStyles.set(key, style)
+			}
+
+			return style.name
+		}
+	}
+	// A table of contents is open in the body (its index body being written).
+	private tocOpen = false
 
 	constructor(pkg: DocxPackage, lossy: LossyCounts, job: RtfJob | undefined) {
 		this.pkg = pkg
@@ -413,6 +449,8 @@ class Converter {
 		}
 
 		const mainRelationships = await pkg.relationships(pkg.mainPart)
+
+		await this.readProperties()
 
 		for (const relationship of mainRelationships.all) {
 			if (!relationship.external && relationship.partName !== undefined && /\/(?:header|footer)$/u.test(relationship.type))
@@ -546,6 +584,7 @@ class Converter {
 
 			if (wanted === undefined || wanted === inSection) return
 
+			this.closeToc(written)
 			written.push(
 				encodeUtf8(
 					inSection
@@ -565,6 +604,8 @@ class Converter {
 
 			if (this.streamed(source, table)) {
 				const name = masters.starts.get(from)
+
+				this.closeToc(written)
 
 				for await (const piece of this.streamTable(content, lowering, table, name, from + 1 >= body.blocks.length, run, masterOf)) {
 					collectReferences(piece, content.registry, referenced)
@@ -603,7 +644,18 @@ class Converter {
 			})
 			run.document = document
 
-			const text = this.continuable(this.resolved(content, this.blocks(content, document, nodes)))
+			const text = this.continuable(
+				this.resolved(
+					content,
+					this.tocBlocks(
+						content,
+						document,
+						nodes,
+						lowered.tocs,
+						level => styles.paragraph.get(`TOC${String(level)}`) ?? `Contents_20_${String(level)}`
+					)
+				)
+			)
 
 			collectReferences(text, content.registry, referenced)
 
@@ -612,6 +664,8 @@ class Converter {
 			this.flushChanges(content.registry, referenced)
 			from = to
 		}
+
+		this.closeToc(written)
 
 		if (inSection) written.push(encodeUtf8("</text:section>"))
 
@@ -668,16 +722,26 @@ class Converter {
 			`${XML_DECLARATION}<office:document-content ${ROOT_NAMESPACES} office:version="1.3">${this.fonts.markup()}` +
 			`<office:automatic-styles>${content.registry.used([], referenced)}</office:automatic-styles>` +
 			"<office:body><office:text>"
+		// The sequences caption numbers count (Part 3 §7.4.13), after the tracked changes (office-text-content-prelude).
+		const sequenceDecls =
+			this.sequences.size === 0
+				? []
+				: [
+						encodeUtf8(
+							`<text:sequence-decls>${[...this.sequences].map(name => `<text:sequence-decl text:name="${escapeAttribute(name)}" text:display-outline-level="0"/>`).join("")}</text:sequence-decls>`
+						)
+					]
 		const contentXml = [
 			encodeUtf8(contentHead),
 			...trackedChanges,
+			...sequenceDecls,
 			...written,
 			encodeUtf8("</office:text></office:body></office:document-content>")
 		]
 		const masterText = this.continuable(this.resolved(stylesStream, masterStyles))
 		const stylesXml =
 			`${XML_DECLARATION}<office:document-styles ${ROOT_NAMESPACES} office:version="1.3">${this.fonts.markup()}` +
-			`<office:styles>${commonStyles}${notesConfiguration}${this.drawings.stylesMarkup()}</office:styles>` +
+			`<office:styles>${commonStyles}${notesConfiguration}${this.drawings.stylesMarkup()}${[...this.dataStyles.values()].map(style => style.markup).join("")}</office:styles>` +
 			`<office:automatic-styles>${masters.layouts}${stylesStream.registry.used([masterText])}</office:automatic-styles>` +
 			`<office:master-styles>${masterText}</office:master-styles></office:document-styles>`
 		const settingsXml =
@@ -689,7 +753,7 @@ class Converter {
 			"</config:config-item-set>" +
 			"</office:settings></office:document-settings>"
 
-		return this.packageOf(contentXml, stylesXml, settingsXml, await this.metaXml())
+		return this.packageOf(contentXml, stylesXml, settingsXml, this.metaXml())
 	}
 
 	// The layout compatibility settings for this document: its compatibility mode and options as LibreOffice's Word
@@ -875,6 +939,7 @@ class Converter {
 			return node === undefined ? undefined : { document, node }
 		}
 		const holder: { stream?: Stream } = {}
+		const atoms = new AtomPool()
 		const context: EmitContext = {
 			scope,
 			sheet: inputs.sheet,
@@ -884,7 +949,7 @@ class Converter {
 			listIds,
 			fonts: this.fonts,
 			tabsRelativeToIndent: false,
-			atoms: new AtomPool(),
+			atoms,
 			declarations: "",
 			paragraphStyle: id => inputs.styles.paragraph.get(id),
 			characterStyle: id => inputs.styles.character.get(id),
@@ -917,7 +982,18 @@ class Converter {
 			spend: (bytes, held) => this.spend(bytes, held),
 			lose: kind => this.lossy.add(kind),
 			commentKey: id => `comment:${id}`,
-			fieldKey: () => "",
+			// A field the lowering kept (odtFields.ts) as its ODF field, holding the result it showed.
+			fieldKey: (document, field) => {
+				const markup = odfFieldMarkup(document.attribute(field, "w:instr") ?? "", document.textContent(field), this.fieldSink)
+
+				if (markup === undefined) return ""
+
+				const key = `field:${String(++this.fieldAtoms)}`
+
+				atoms.add(key, { bytes: markup, used: false })
+
+				return key
+			},
 			referenceMarks: new Set(),
 			sourceBookmarks: new Set(),
 			paragraphSources: new Map(),
@@ -1156,6 +1232,57 @@ class Converter {
 		}
 	}
 
+	// A run's blocks with the tables of contents among them written as indexes (Part 3 §8.3): one open at the run's end
+	// stays open into the next.
+	private tocBlocks(
+		stream: Stream,
+		document: XmlDocument,
+		nodes: readonly number[],
+		events: readonly TocEvent[],
+		entryStyle: (level: number) => string
+	): string {
+		if (events.length === 0) return this.blocks(stream, document, nodes)
+
+		let out = ""
+		let from = 0
+
+		for (const event of events) {
+			const at = Math.max(from, Math.min(event.at, nodes.length))
+
+			if (at > from) out += this.blocks(stream, document, nodes.slice(from, at))
+
+			from = at
+
+			if (event.kind === "end") {
+				if (this.tocOpen) out += ODF_TOC_END
+
+				this.tocOpen = false
+
+				continue
+			}
+
+			const toc = this.tocOpen ? undefined : odfToc(event.instruction)
+
+			if (toc === undefined) continue
+
+			const start = odfTocStart(toc, this.names.name("Table_of_Contents"), entryStyle)
+
+			this.spend(start.length)
+			out += start
+			this.tocOpen = true
+		}
+
+		return from < nodes.length ? out + this.blocks(stream, document, nodes.slice(from)) : out
+	}
+
+	// Ends the table of contents still open, before what an index body cannot hold (a section, a streamed table) or the body's end.
+	private closeToc(written: Uint8Array[]): void {
+		if (!this.tocOpen) return
+
+		written.push(encodeUtf8(ODF_TOC_END))
+		this.tocOpen = false
+	}
+
 	// Blocks written by the emitter: a run at once, or (when the run refuses) each block on its own; a block that
 	// refuses alone is written plain.
 	private blocks(stream: Stream, document: XmlDocument, nodes: readonly number[]): string {
@@ -1373,6 +1500,15 @@ class Converter {
 						break
 					}
 					case "drawing": {
+						// An equation: its formula object's frame.
+						if (child(document, document.firstChildElement(item), "formula") >= 0) {
+							flushSpaces()
+							out += this.frame(document, item, stream)
+							leading = false
+
+							break
+						}
+
 						// Every text box and shape's text, after the paragraph.
 						const boxes = (node: number): void => {
 							for (const at of children(document, node)) {
@@ -1467,6 +1603,26 @@ class Converter {
 				this.drawingHost(stream)
 			)
 
+		const formula = child(document, holder, "formula")
+
+		if (formula >= 0) {
+			const path = this.formulaPath(document.attribute(formula, "id") ?? "")
+
+			if (path === undefined) {
+				const text = document.attribute(formula, "text") ?? ""
+
+				if (text !== "") this.lossy.add("math")
+
+				return escapeText(text)
+			}
+
+			const style = stream.registry.style("graphic", "fr", "", `<style:graphic-properties${graphicAttributes(graphic)}/>`)
+			const name = stream.registry.name("Object", true)
+			const replacement = `<draw:image xlink:href="./${escapeAttribute(replacementPath(path))}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>`
+
+			return `<draw:frame draw:style-name="${escapeAttribute(style)}" draw:name="${escapeAttribute(name)}"${anchor} svg:width="${cm(width)}" svg:height="${cm(height)}"><draw:object xlink:href="./${escapeAttribute(path)}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>${replacement}${titled}</draw:frame>`
+		}
+
 		const box = child(document, holder, "txbxContent")
 		let content: string
 
@@ -1533,6 +1689,26 @@ class Converter {
 		const name = stream.registry.name(box >= 0 ? "Frame" : "Image", true)
 
 		return `<draw:frame draw:style-name="${escapeAttribute(style)}" draw:name="${escapeAttribute(name)}"${anchor}${position} svg:width="${cm(width)}" svg:height="${cm(height)}"${turned}>${content}${titled}</draw:frame>`
+	}
+
+	// The object directory an equation (a lowered formula id) is written to, once per equation; undefined for an id
+	// lowering made none for.
+	private formulaPath(id: string): string | undefined {
+		let path = this.formulaPaths.get(id)
+
+		if (path === undefined) {
+			const formula = this.ids.formulas.get(id)
+
+			if (formula === undefined) return undefined
+
+			const content = encodeUtf8(formulaContent(formula.mathml))
+
+			path = `Object ${String(this.drawings.objects.length + 1)}`
+			this.drawings.objects.push({ path, content, mediaType: FORMULA_MEDIA_TYPE, replacement: encodeUtf8(formula.svg) })
+			this.formulaPaths.set(id, path)
+		}
+
+		return path
 	}
 
 	// The package path a picture part is copied to.
@@ -1889,17 +2065,19 @@ class Converter {
 
 	// --- Package ---
 
-	private async metaXml(): Promise<string | undefined> {
+	// The core properties (ECMA-376 Part 2 §11) as meta.xml's (Part 3 §4.3), read before the body: fields showing them
+	// stay live only where meta.xml holds them.
+	private async readProperties(): Promise<void> {
 		const part = "docProps/core.xml"
 
-		if (!this.pkg.has(part)) return undefined
+		if (!this.pkg.has(part)) return
 
 		let document: XmlDocument
 
 		try {
 			document = await this.pkg.xml(part)
 		} catch {
-			return undefined
+			return
 		}
 
 		const root = document.documentElement()
@@ -1909,24 +2087,38 @@ class Converter {
 
 			return text === "" ? undefined : text
 		}
+		// W3CDTF as xsd:dateTime without its zone, as LibreOffice writes meta.xml's dates.
+		const date = (local: string): string | undefined => {
+			const text = value(local)
+			const match = text === undefined ? null : /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?/u.exec(text)
+
+			return match?.[0]
+		}
 		const fields: [string, string | undefined][] = [
 			["dc:title", value("title")],
 			["dc:subject", value("subject")],
 			["dc:description", value("description")],
 			["meta:initial-creator", value("creator")],
-			["meta:keyword", value("keywords")]
+			["meta:keyword", value("keywords")],
+			["dc:creator", value("lastModifiedBy")],
+			["meta:creation-date", date("created")],
+			["dc:date", date("modified")],
+			["meta:print-date", date("lastPrinted")]
 		]
 
 		this.pkg.release(part)
 
-		const inner = fields
-			.filter((field): field is [string, string] => field[1] !== undefined)
-			.map(([name, text]) => `<${name}>${escapeText(text)}</${name}>`)
-			.join("")
+		for (const [name, text] of fields) if (text !== undefined) this.properties.set(name, text)
+	}
 
-		return inner === ""
-			? undefined
-			: `${XML_DECLARATION}<office:document-meta ${ROOT_NAMESPACES} office:version="1.3"><office:meta>${inner}</office:meta></office:document-meta>`
+	private metaXml(): string | undefined {
+		if (this.properties.size === 0) return undefined
+
+		let inner = ""
+
+		for (const [name, text] of this.properties) inner += `<${name}>${escapeText(text)}</${name}>`
+
+		return `${XML_DECLARATION}<office:document-meta ${ROOT_NAMESPACES} office:version="1.3"><office:meta>${inner}</office:meta></office:document-meta>`
 	}
 
 	private async packageOf(
@@ -1967,10 +2159,10 @@ class Converter {
 			pictures.push({ name: path, item: { kind: "data", name: path, bytes, compress: deflatesWell(type) }, type })
 		}
 
-		// Chart objects (ODF 1.3 Part 2 §4.3: a sub-document's directory, its own media type).
+		// Chart and formula objects (ODF 1.3 Part 2 §4.3: a sub-document's directory, its own media type).
 		const objects = this.drawings.objects
 
-		for (const object of objects) this.spend(object.content.length)
+		for (const object of objects) this.spend(object.content.length + (object.replacement?.length ?? 0))
 
 		const manifest =
 			`${XML_DECLARATION}<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3">` +
@@ -1987,8 +2179,11 @@ class Converter {
 			objects
 				.map(
 					object =>
-						`<manifest:file-entry manifest:full-path="${escapeAttribute(object.path)}/" manifest:version="1.3" manifest:media-type="application/vnd.oasis.opendocument.chart"/>` +
-						`<manifest:file-entry manifest:full-path="${escapeAttribute(object.path)}/content.xml" manifest:media-type="text/xml"/>`
+						`<manifest:file-entry manifest:full-path="${escapeAttribute(object.path)}/" manifest:version="1.3" manifest:media-type="${object.mediaType}"/>` +
+						`<manifest:file-entry manifest:full-path="${escapeAttribute(object.path)}/content.xml" manifest:media-type="text/xml"/>` +
+						(object.replacement === undefined
+							? ""
+							: `<manifest:file-entry manifest:full-path="${escapeAttribute(replacementPath(object.path))}" manifest:media-type="image/svg+xml"/>`)
 				)
 				.join("") +
 			"</manifest:manifest>"
@@ -2004,12 +2199,12 @@ class Converter {
 					{ kind: "data", name: "content.xml", bytes: BytePieces.of(content), compress: true },
 					...streams.map(([name, bytes]) => ({ kind: "data" as const, name, bytes, compress: true })),
 					...pictures.map(picture => picture.item),
-					...objects.map(object => ({
-						kind: "data" as const,
-						name: `${object.path}/content.xml`,
-						bytes: object.content,
-						compress: true
-					})),
+					...objects.flatMap(object => [
+						{ kind: "data" as const, name: `${object.path}/content.xml`, bytes: object.content, compress: true },
+						...(object.replacement === undefined
+							? []
+							: [{ kind: "data" as const, name: replacementPath(object.path), bytes: object.replacement, compress: true }])
+					]),
 					{ kind: "data", name: "META-INF/manifest.xml", bytes: encodeUtf8(manifest), compress: true }
 				]
 			},

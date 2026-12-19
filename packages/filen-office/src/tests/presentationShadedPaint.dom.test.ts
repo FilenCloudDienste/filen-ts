@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { DrawingList, IDENTITY, ItemKind } from "../core/drawingml/displayList"
 import type { SlideRender } from "../core/presentation/output"
-import { drawingData } from "../core/presentation/render/slide"
+import { drawingDataOf } from "../core/drawingml/data"
 import type { PresentationSessionApi } from "../dom/presentation/protocol"
 import { paintSlide } from "../react/presentation/paint/slide"
 import { decodePng } from "./oracles/presentation/pixel"
@@ -70,7 +70,7 @@ function trianglesLayer(count: number, oneMesh = false): SlideRender["layers"][n
 	const base = fixtureSlideRender(fixtureDeck(), 0).layers[0] as SlideRender["layers"][number]
 	const { text: _text, textMatrix: _matrix, ...layer } = base
 
-	return { ...layer, drawing: drawingData(list), matrix: [1, 0, 0, 1, 0, 0] }
+	return { ...layer, drawing: drawingDataOf(list), matrix: [1, 0, 0, 1, 0, 0] }
 }
 
 function meshLayer(size = 100): SlideRender["layers"][number] {
@@ -108,7 +108,7 @@ function meshLayer(size = 100): SlideRender["layers"][number] {
 	const base = fixtureSlideRender(fixtureDeck(), 0).layers[0] as SlideRender["layers"][number]
 	const { text: _text, textMatrix: _matrix, ...layer } = base
 
-	return { ...layer, drawing: drawingData(list), matrix: [1, 0, 0, 1, 10, 10] }
+	return { ...layer, drawing: drawingDataOf(list), matrix: [1, 0, 0, 1, 10, 10] }
 }
 
 afterEach(() => {

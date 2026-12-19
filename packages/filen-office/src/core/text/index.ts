@@ -43,6 +43,7 @@ export {
 	TabStops,
 	UNDERLINE_OFFSET,
 	UNDERLINE_THICKNESS,
+	clusterCount,
 	clusterStart,
 	lineHeightFor,
 	nextCluster,
@@ -61,6 +62,7 @@ export {
 	Kinsoku,
 	type BreakOptions
 } from "./lineBreak"
+export { TATWEEL, kashidaCount, kashidaPositions, kashidaTatweels, kashidaTatweelsBefore } from "./kashida"
 export { MeasureCache, type FontExtents, type TextMeasurer } from "./measure"
 export {
 	BREAK_CHAR,

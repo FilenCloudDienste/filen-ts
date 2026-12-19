@@ -24,6 +24,15 @@ export {
 	type PdfAnnotationStyle
 } from "./edit"
 export { flattenAnnotations } from "./flatten"
-export { listAnnotationAttachments, listDocumentAttachments, listLinks, readAttachment } from "./links"
+export {
+	addLink,
+	deleteLink,
+	listAnnotationAttachments,
+	listDocumentAttachments,
+	listLinks,
+	PDF_LINK_URI_MAX,
+	readAttachment,
+	setLink
+} from "./links"
 export { listAnnotations, plainTextOf, readAnnotation, readCommentThreads } from "./read"
 export { PdfAnnotationError, withPageScope } from "./shared"

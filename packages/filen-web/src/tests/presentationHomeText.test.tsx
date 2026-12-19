@@ -15,7 +15,14 @@ import {
 	type Xfrm
 } from "@filen/office/core/presentation"
 import type { CommandResult, OpenInfo, PresentationSessionApi, SlideLayer, SlideRender, TextSeed } from "@filen/office/dom/presentation"
-import { createShapeSelection, createTextEditing, type TextEditController, type TextEditing } from "@filen/office/react/presentation"
+import { AllSelection, EditorState } from "prosemirror-state"
+import {
+	bodyToDoc,
+	createShapeSelection,
+	createTextEditing,
+	type TextEditController,
+	type TextEditing
+} from "@filen/office/react/presentation"
 import { OfficeRibbon } from "@/features/office/components/ribbon/officeRibbon"
 import { homeTextGroups, presentationTextLabels } from "@/features/presentation/components/ribbon/homeText"
 import { linkOfChoice } from "@/features/presentation/components/ribbon/homeText.logic"
@@ -82,8 +89,12 @@ function fakeController(
 	runs: TextCommand[],
 	bodyPrs: unknown[]
 ): TextEditController {
+	const { doc } = bodyToDoc({ ...BODY, paragraphs: BODY.paragraphs.map(item => ({ ...item, pPr: paragraph })) })
+	const state = EditorState.create({ doc })
+
 	return {
 		shape: { slide: ref, id: 2 },
+		state: state.apply(state.tr.setSelection(new AllSelection(state.doc))),
 		defaults: { paragraph: () => ({}) },
 		format: () => ({ run, paragraph, bodyPr: {} }),
 		run: (command: TextCommand) => {
@@ -107,6 +118,10 @@ function mount(options: {
 	readonly linkHost?: boolean
 	// The shell refuses every command (as for a deck only viewed).
 	readonly refuse?: boolean
+	// a:bodyPr of a shape's body by shape id (none: an empty one).
+	readonly shapeBodyPr?: Readonly<Record<number, TextBody["bodyPr"]>>
+	// The first paragraph's a:pPr of a shape's body by shape id (none: an empty one).
+	readonly shapePPr?: Readonly<Record<number, ParaProps>>
 }): Mounted {
 	const selection = createShapeSelection()
 	const text: TextEditing = createTextEditing()
@@ -131,7 +146,12 @@ function mount(options: {
 			Promise.resolve({
 				shape,
 				revision: 1,
-				body: BODY,
+				body: {
+					...BODY,
+					bodyPr: options.shapeBodyPr?.[shape.id] ?? BODY.bodyPr,
+					paragraphs: BODY.paragraphs.map(item => ({ ...item, pPr: options.shapePPr?.[shape.id] ?? item.pPr }))
+				},
+				chain: [],
 				resolved: [{ pPr: {}, runs: [{}] }],
 				page: {},
 				layout: {},
@@ -186,6 +206,26 @@ function commands(): HTMLElement {
 	return screen.getByRole("toolbar", { name: "Commands" })
 }
 
+// The Text box dialog opens once the boxes' bodyPr is read: the read settles inside act.
+async function openTextBox(): Promise<HTMLElement> {
+	await act(async () => {
+		fireEvent.click(within(commands()).getByRole("button", { name: "Text box options…" }))
+		await Promise.resolve()
+	})
+
+	return screen.findByRole("dialog")
+}
+
+// The Paragraph dialog opens once the paragraphs' pPr is read: the read settles inside act.
+async function openParagraph(): Promise<HTMLElement> {
+	await act(async () => {
+		fireEvent.click(within(commands()).getByRole("button", { name: "Paragraph…" }))
+		await Promise.resolve()
+	})
+
+	return screen.findByRole("dialog")
+}
+
 describe("presentation Home text groups", () => {
 	it("shows Font and Paragraph, none without the editor's text or in a deck only viewed", () => {
 		mount({ body: { run: {} } })
@@ -224,6 +264,109 @@ describe("presentation Home text groups", () => {
 		fireEvent.click(within(commands()).getByRole("button", { name: "Columns" }))
 		fireEvent.click(await screen.findByRole("menuitemradio", { name: "2 columns" }))
 		expect(mounted.bodyPrs).toEqual([{ columns: 2 }])
+	})
+
+	it("sets paragraph spacing and indents from the Paragraph dialog on the open body", async () => {
+		const mounted = mount({ body: { run: {}, paragraph: { marL: 0, spcBef: { pts: 0 } } } })
+
+		const dialog = await openParagraph()
+
+		fireEvent.change(within(dialog).getByLabelText("Space before (pt)"), { target: { value: "12" } })
+		fireEvent.click(within(dialog).getByRole("button", { name: "Apply" }))
+		await waitFor(() => {
+			expect(mounted.runs).toHaveLength(1)
+		})
+		expect(screen.queryByRole("dialog")).toBeNull()
+	})
+
+	it("shows the selected shapes' paragraphs in the Paragraph dialog and adds a tab stop to each paragraph's own", async () => {
+		const INCH = 914_400
+		const mounted = mount({
+			roles: ["placeholder", "shape"],
+			selected: [2, 3],
+			shapePPr: {
+				2: { indent: -INCH / 4, tabs: [{ pos: INCH, algn: "l" }] },
+				3: { indent: -INCH / 4, tabs: [{ pos: 3 * INCH, algn: "r" }] }
+			}
+		})
+
+		const dialog = await openParagraph()
+
+		expect(
+			within(dialog).getByText("The paragraphs have different tab stops. Stops set here are added to each paragraph's own.")
+		).toBeTruthy()
+
+		fireEvent.change(within(dialog).getByLabelText("Tab stop position (in)"), { target: { value: "2" } })
+		fireEvent.click(within(dialog).getByRole("button", { name: "Set" }))
+		fireEvent.click(within(dialog).getByRole("button", { name: "Apply" }))
+		await waitFor(() => {
+			expect(mounted.ops).toHaveLength(1)
+		})
+
+		const sent = mounted.ops[0] as { readonly ops: readonly { readonly body: TextBody }[] }
+		const tabsOf = (index: number) => sent.ops[index]?.body.paragraphs[0]?.pPr.tabs?.map(tab => tab.pos)
+
+		expect(tabsOf(0)).toEqual([INCH, 2 * INCH])
+		expect(tabsOf(1)).toEqual([2 * INCH, 3 * INCH])
+		expect(sent.ops[0]?.body.paragraphs[0]?.pPr.indent).toBe(-INCH / 4)
+	})
+
+	it("sets autofit, wrapping and margins from the Text box dialog on the selected shapes as one command", async () => {
+		const mounted = mount({ roles: ["placeholder", "shape"], selected: [2, 3] })
+
+		const dialog = await openTextBox()
+
+		fireEvent.click(within(dialog).getByRole("radio", { name: "Shrink text on overflow" }))
+		fireEvent.click(within(dialog).getByRole("radio", { name: "Do not wrap text" }))
+		fireEvent.click(within(dialog).getByRole("button", { name: "Apply" }))
+		await waitFor(() => {
+			expect(mounted.ops).toHaveLength(1)
+		})
+		expect(mounted.ops[0]).toMatchObject({
+			family: "batch",
+			ops: [
+				{ kind: "setText", target: { id: 2 }, body: { bodyPr: { autofit: "normal", wrap: false } } },
+				{ kind: "setText", target: { id: 3 }, body: { bodyPr: { autofit: "normal", wrap: false } } }
+			]
+		})
+	})
+
+	it("shows the selected shapes' own text box settings and changes only the margin edited, on each shape's own insets", async () => {
+		const inset = (left: number, top: number, right: number, bottom: number) => ({ left, top, right, bottom })
+		const mounted = mount({
+			roles: ["placeholder", "shape"],
+			selected: [2, 3],
+			shapeBodyPr: {
+				2: { wrap: false, autofit: "none", insets: inset(0, 0, 0, 0) },
+				3: { wrap: false, autofit: "shape", insets: inset(0, 9.6, Number.NaN, 0) }
+			}
+		})
+
+		const dialog = await openTextBox()
+
+		expect(within(dialog).getByRole<HTMLInputElement>("radio", { name: "Do not wrap text" }).getAttribute("aria-checked")).toBe("true")
+		expect(within(dialog).getByRole("radio", { name: "Do not autofit" }).getAttribute("aria-checked")).toBe("false")
+		expect(within(dialog).getByRole("radio", { name: "Resize shape to fit text" }).getAttribute("aria-checked")).toBe("false")
+		expect(within(dialog).getByLabelText<HTMLInputElement>("Left (in)").value).toBe("0")
+		expect(within(dialog).getByLabelText<HTMLInputElement>("Top (in)").value).toBe("")
+		expect(within(dialog).getByLabelText<HTMLInputElement>("Right (in)").value).toBe("")
+		expect(within(dialog).getByLabelText<HTMLInputElement>("Bottom (in)").value).toBe("0")
+
+		fireEvent.change(within(dialog).getByLabelText("Left (in)"), { target: { value: "0.2" } })
+		fireEvent.click(within(dialog).getByRole("radio", { name: "Wrap text in shape" }))
+		fireEvent.click(within(dialog).getByRole("button", { name: "Apply" }))
+		await waitFor(() => {
+			expect(mounted.ops).toHaveLength(1)
+		})
+
+		const ops = (mounted.ops[0] as unknown as { ops: { body: TextBody }[] }).ops
+		const [first, second] = ops.map(op => op.body.bodyPr)
+
+		expect(first).toMatchObject({ wrap: true, autofit: "none", insets: { top: 0, right: 0, bottom: 0 } })
+		expect(first?.insets?.left).toBeCloseTo(19.2)
+		expect(second).toMatchObject({ wrap: true, autofit: "shape", insets: { top: 9.6, bottom: 0 } })
+		expect(second?.insets?.left).toBeCloseTo(19.2)
+		expect(Number.isNaN(second?.insets?.right)).toBe(true)
 	})
 
 	it("formats the selected text shapes whole when no body is open, and is off with nothing text-bearing selected", async () => {

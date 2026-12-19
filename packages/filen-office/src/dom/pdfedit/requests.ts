@@ -7,6 +7,7 @@ import { ANNOTATION_REQUESTS } from "./annotationRequests"
 import { EDIT_REQUESTS, startEdit } from "./editRequests"
 import { FORM_REQUESTS } from "./formRequests"
 import { EXTRACT_REQUESTS } from "./pages/extractRequest"
+import { PAGE_IMAGE_REQUESTS } from "./pageImageRequest"
 import { PAGE_SOURCE_REQUESTS } from "./pages/sources"
 import { PROTECT_REQUESTS } from "./protectRequests"
 import { SIGN_REQUESTS } from "./signRequests"
@@ -252,6 +253,7 @@ export const PDF_ENGINE_REQUESTS: PdfRequestTable = {
 	...ANNOTATION_REQUESTS,
 	...PAGE_SOURCE_REQUESTS,
 	...EXTRACT_REQUESTS,
+	...PAGE_IMAGE_REQUESTS,
 	...PROTECT_REQUESTS,
 	...TOOL_REQUESTS,
 	...SIGN_REQUESTS

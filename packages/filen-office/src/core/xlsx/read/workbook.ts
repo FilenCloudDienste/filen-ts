@@ -155,7 +155,9 @@ export function readWorkbook(document: XmlDocument, part: string, limits: XlsxLi
 		fullCalcOnLoad: calcNode >= 0 && booleanAttribute(document, calcNode, "fullCalcOnLoad", false),
 		iterate: calcNode >= 0 && booleanAttribute(document, calcNode, "iterate", false),
 		iterateCount: calcNode < 0 ? 100 : intAttribute(document, calcNode, "iterateCount", 100),
-		iterateDelta: (calcNode < 0 ? undefined : numberAttribute(document, calcNode, "iterateDelta")) ?? 0.001
+		iterateDelta: (calcNode < 0 ? undefined : numberAttribute(document, calcNode, "iterateDelta")) ?? 0.001,
+		fullPrecision: calcNode < 0 || booleanAttribute(document, calcNode, "fullPrecision", true),
+		calcOnSave: calcNode < 0 || booleanAttribute(document, calcNode, "calcOnSave", true)
 	}
 
 	const protectionNode = childByLocal(document, root, "workbookProtection")

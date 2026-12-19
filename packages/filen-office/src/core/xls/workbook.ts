@@ -1,7 +1,7 @@
 import { BiffCursor, biffRecords, i16, richString, u16, u32, u8, type BiffRecord, type BiffRichString } from "./biff"
 import { sheetNameNeedsQuotes } from "../sheet/refs/formulaRefs"
 import { XlsReadError } from "./errors"
-import { decompileFormula, type FormulaNames } from "./formula"
+import { BIFF8 as BIFF8_DIALECT, decompileFormula, type FormulaDialect, type FormulaNames } from "./formula"
 
 // The workbook globals substream of a BIFF8 Workbook stream ([MS-XLS] §2.1.7.20.1): sheets, shared strings, number
 // formats, fonts, cell formats, the palette, defined names and the links 3-D references go through.
@@ -42,6 +42,8 @@ export interface XlsFont {
 	readonly family: number
 	readonly charset: number
 	readonly name: string
+	// A theme font's scheme: 1 major, 2 minor (BIFF12).
+	readonly scheme?: number
 }
 
 export interface XlsBorder {
@@ -101,6 +103,8 @@ interface RawName {
 	// Where its tokens start in the record, and their size.
 	readonly at: number
 	readonly size: number
+	// Where its extra data starts, when not right after the tokens.
+	readonly extra?: number
 }
 
 export interface XlsSupBook {
@@ -133,7 +137,7 @@ const BUILTIN_NAMES = [
 ]
 
 // Built-in names SpreadsheetML spells with the _xlnm prefix (ECMA-376 §18.2.6).
-const XLNM = new Set([
+export const XLNM: ReadonlySet<string> = new Set([
 	"Consolidate_Area",
 	"Extract",
 	"Database",
@@ -155,7 +159,14 @@ export const DEFAULT_PALETTE: readonly number[] = [
 
 const FIXED_COLORS = [0x000000, 0xffffff, 0xff0000, 0x00ff00, 0x0000ff, 0xffff00, 0xff00ff, 0x00ffff]
 
+// Where colors that are not a palette index (a theme color, an RGB, a tint) are numbered: EXTENDED_COLOR + their index
+// in XlsGlobals.extendedColors.
+export const EXTENDED_COLOR = 0x10000
+
 export class XlsGlobals implements FormulaNames {
+	readonly dialect: FormulaDialect
+	// Columns per row in a cell key (row * columns + column).
+	readonly columns: number
 	readonly sheets: XlsBoundSheet[] = []
 	readonly strings: BiffRichString[] = []
 	readonly formats = new Map<number, string>()
@@ -172,6 +183,32 @@ export class XlsGlobals implements FormulaNames {
 	readonly xtis: XlsXti[] = []
 	// NAME records' raw definitions, decompiled once every name is known (a name may use a later one).
 	private readonly rawNames: RawName[] = []
+	// A <color>'s attributes for each extended color, and the index each was given.
+	readonly extendedColors: string[] = []
+	private readonly extendedIndex = new Map<string, number>()
+
+	constructor(dialect: FormulaDialect = BIFF8_DIALECT) {
+		this.dialect = dialect
+		this.columns = dialect.lastCol + 1
+	}
+
+	// The index of a font as SpreadsheetML lists them: BIFF8 has no font 4, so one past it is one less there.
+	fontIndex(ifnt: number): number {
+		return !this.dialect.biff12 && ifnt >= 4 ? ifnt - 1 : ifnt
+	}
+
+	// The color number of a <color> with these attributes (theme="1" tint="0.5", rgb="FF112233").
+	extendedColor(attributes: string): number {
+		let index = this.extendedIndex.get(attributes)
+
+		if (index === undefined) {
+			index = this.extendedColors.length
+			this.extendedColors.push(attributes)
+			this.extendedIndex.set(attributes, index)
+		}
+
+		return EXTENDED_COLOR + index
+	}
 
 	// An icv as RGB; undefined for the automatic or a system color.
 	color(icv: number): number | undefined {
@@ -213,13 +250,20 @@ export class XlsGlobals implements FormulaNames {
 	resolveNames(): void {
 		for (const raw of this.rawNames) {
 			const tokens = raw.record.data.subarray(raw.at, raw.at + raw.size)
-			const extra = raw.record.data.subarray(raw.at + raw.size)
-			const formula = raw.size === 0 ? undefined : decompileFormula(tokens, extra, this)
+			const extra = raw.record.data.subarray(raw.extra ?? raw.at + raw.size)
+			// A BIFF12 name's 3-D references are relative to the cell that evaluates it (NameParsedFormula).
+			const base = this.dialect.biff12 ? { row: 0, col: 0 } : null
+			const formula = raw.size === 0 ? undefined : decompileFormula(tokens, extra, this, base, this.dialect)
 
 			this.names.push({ name: raw.name, sheet: raw.sheet, hidden: raw.hidden, formula })
 		}
 
 		this.rawNames.length = 0
+	}
+
+	// A defined name read elsewhere (a BIFF12 BrtName): its tokens at `at` in `record`, its extra data from `extra`.
+	addRawName(name: string, sheet: number, hidden: boolean, record: BiffRecord, at: number, size: number, extra: number): void {
+		this.rawNames.push({ name, sheet, hidden, record, at, size, extra })
 	}
 
 	// Lbl (§2.4.150).

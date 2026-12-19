@@ -66,7 +66,12 @@ const PLAIN_RUN_KEYS = [
 	"fitText",
 	"vertAlign",
 	"emphasis",
-	"eastAsianLayout"
+	"eastAsianLayout",
+	"textFill",
+	"textOutline",
+	"textGlow",
+	"textShadow",
+	"textReflection"
 ] as const
 
 const FONT_PAIRS = [

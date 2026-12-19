@@ -175,5 +175,55 @@ export const previewPptxText = {
 	/** Shortcut description — presentation editor: the selected paragraphs below the one after them */
 	previewPptxShortcutMoveParagraphDown: "Move paragraphs down",
 	/** Shortcut description — presentation editor: the next title or body placeholder, or a new slide after the last */
-	previewPptxShortcutNextPlaceholder: "Next placeholder"
+	previewPptxShortcutNextPlaceholder: "Next placeholder",
+	/** Presentation editor Home tab button opening the Paragraph dialog (indents, spacing, tab stops) */
+	previewPptxTextParagraphAction: "Paragraph…",
+	/** Presentation editor Paragraph dialog description */
+	previewPptxTextParagraphDescription: "Indents, spacing and tab stops of the selected paragraphs. Fields left as they are don't change.",
+	/** Presentation editor Paragraph dialog and Text box dialog button: applies the changes */
+	previewPptxTextDialogApply: "Apply",
+	/** Presentation editor line spacing rule: one line */
+	previewPptxTextLineSingle: "Single",
+	/** Presentation editor line spacing rule: one and a half lines */
+	previewPptxTextLineOnePointFive: "1.5 lines",
+	/** Presentation editor line spacing rule: two lines */
+	previewPptxTextLineDouble: "Double",
+	/** Presentation editor Paragraph dialog field: the spacing of the default tab stops; {{unit}} is in or cm */
+	previewPptxTextDefaultTab: "Default tab stops ({{unit}})",
+	/** Presentation editor Paragraph dialog list entry: a tab stop's position ({{position}} {{unit}}) and alignment */
+	previewPptxTextTabStopEntry: "{{position}} {{unit}} · {{alignment}}",
+	/** Presentation editor Paragraph dialog error: the tab stop position is no valid length, or the list is full */
+	previewPptxTextTabInvalid: "Enter a valid position; a paragraph holds at most 32 tab stops.",
+	/** Presentation editor Paragraph dialog note: the selected paragraphs hold different tab stops */
+	previewPptxTextTabsMixed: "The paragraphs have different tab stops. Stops set here are added to each paragraph's own.",
+	/** Presentation editor Home tab button opening the Text box dialog (autofit, wrapping, margins) */
+	previewPptxTextBoxAction: "Text box options…",
+	/** Presentation editor Text box dialog title */
+	previewPptxTextBoxTitle: "Text box",
+	/** Presentation editor Text box dialog description */
+	previewPptxTextBoxDescription: "How the text fits the selected shapes, and the space between the text and the shape's edges.",
+	/** Presentation editor Text box dialog: label of the autofit choice */
+	previewPptxTextAutofit: "Autofit",
+	/** Presentation editor autofit choice: the text keeps its size and may overflow */
+	previewPptxTextAutofitNone: "Do not autofit",
+	/** Presentation editor autofit choice: the text gets smaller when it overflows the shape */
+	previewPptxTextAutofitShrink: "Shrink text on overflow",
+	/** Presentation editor autofit choice: the shape grows or shrinks to fit its text */
+	previewPptxTextAutofitResize: "Resize shape to fit text",
+	/** Presentation editor Text box dialog: label of the wrapping choice */
+	previewPptxTextWrapping: "Wrapping",
+	/** Presentation editor wrapping choice: lines break at the shape's width */
+	previewPptxTextWrap: "Wrap text in shape",
+	/** Presentation editor wrapping choice: each line runs on past the shape's width */
+	previewPptxTextNoWrap: "Do not wrap text",
+	/** Presentation editor Text box dialog: label of the internal margins */
+	previewPptxTextMargins: "Internal margins",
+	/** Presentation editor Text box dialog field: left internal margin; {{unit}} is in or cm */
+	previewPptxTextMarginLeft: "Left ({{unit}})",
+	/** Presentation editor Text box dialog field: right internal margin; {{unit}} is in or cm */
+	previewPptxTextMarginRight: "Right ({{unit}})",
+	/** Presentation editor Text box dialog field: top internal margin; {{unit}} is in or cm */
+	previewPptxTextMarginTop: "Top ({{unit}})",
+	/** Presentation editor Text box dialog field: bottom internal margin; {{unit}} is in or cm */
+	previewPptxTextMarginBottom: "Bottom ({{unit}})"
 }

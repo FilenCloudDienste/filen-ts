@@ -23,6 +23,7 @@ import {
 import { definesName, selectionReference } from "@/features/spreadsheet/names/names.logic"
 import type { SheetFormulaExtension } from "@/features/spreadsheet/formulaBar/useSheetFormula"
 import { FormulaHelper } from "@/features/spreadsheet/formulaBar/formulaHelper"
+import { requestInsertFunction } from "@/features/spreadsheet/formulas/insertFunction.logic"
 
 // A sheet's layout once it is the one shown; null when another is shown first.
 function shownLayout(model: SheetGridModel, sheet: SheetId): Promise<SheetLayout | null> {
@@ -339,6 +340,33 @@ export function SheetFormulaBar({
 							<Button
 								variant="ghost"
 								size="icon-xs"
+								className="shrink-0 font-semibold italic"
+								aria-label={t("previewSheetInsertFunction")}
+								onMouseDown={event => {
+									// The entry stays open to be read as the dialog opens.
+									event.preventDefault()
+								}}
+								onClick={() => {
+									requestInsertFunction(grid.model)
+								}}
+							>
+								fx
+							</Button>
+						}
+					/>
+					<TooltipContent>
+						{t("previewSheetInsertFunction")}
+						<Kbd action={sheetActionId("insertFunction")} />
+					</TooltipContent>
+				</Tooltip>
+			) : null}
+			{editable && formula !== undefined ? (
+				<Tooltip>
+					<TooltipTrigger
+						render={
+							<Button
+								variant="ghost"
+								size="icon-xs"
 								className="shrink-0 font-semibold"
 								aria-label={t("previewSheetAutoSum")}
 								onClick={formula.autoSum}
@@ -405,7 +433,7 @@ export function SheetFormulaBar({
 								return
 							}
 
-							if (model.getSnapshot().editing !== null && document.hasFocus()) {
+							if (model.getSnapshot().editing !== null && document.hasFocus() && !model.holdsEntry()) {
 								void model.commitEditing(null)
 							}
 						}}

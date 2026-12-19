@@ -94,6 +94,8 @@ export interface PresentationStore {
 	setLevel(ref: SlideRef | undefined): void
 	requestThumbnails(refs: readonly SlideRef[], widthPx: number): void
 	unlock(password: string): void
+	// Aborts a call the page made through the snapshot's session (it rejects as aborted).
+	abortCall(call: Promise<unknown>): void
 	dismissNotice(notice: PresentationNotice): void
 	dispose(): void
 }
@@ -696,6 +698,10 @@ class Store implements PresentationStore {
 		// The password stays set, so the page keeps its prompt up until the worker answers.
 		this.set({ status: "loading" })
 		this.connection?.unlock(password)
+	}
+
+	abortCall = (call: Promise<unknown>): void => {
+		this.connection?.abort?.(call)
 	}
 
 	dismissNotice = (notice: PresentationNotice): void => {

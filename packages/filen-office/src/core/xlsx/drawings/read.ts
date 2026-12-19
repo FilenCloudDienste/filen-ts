@@ -7,7 +7,17 @@ import { readAnchor, type DrawingAnchor } from "./anchor"
 // first), what each is, where it sits and what an edit needs to find in it again. Nothing here throws on an object
 // that does not read: it is listed as "unknown" and stays as the file has it.
 
-export type DrawingObjectKind = "picture" | "shape" | "connector" | "group" | "chart" | "chartex" | "graphic" | "unknown"
+export type DrawingObjectKind =
+	| "picture"
+	| "shape"
+	| "connector"
+	| "group"
+	| "chart"
+	| "chartex"
+	| "slicer"
+	| "timeline"
+	| "graphic"
+	| "unknown"
 
 export interface DrawingObjectRecord {
 	// Its index among the part's objects (z-order).
@@ -31,6 +41,8 @@ export interface DrawingObjectRecord {
 	readonly noResize: boolean
 	// The relationship of a chart frame's chart (c:chart or cx:chart r:id).
 	readonly chartRelationship: string | null
+	// The name of the slicer or timeline a frame shows (sle:slicer, tsle:timeslicer name), null for other objects.
+	readonly control: string | null
 	// Every relationship id the object's markup names (pictures, charts, hyperlinks).
 	readonly relationships: readonly string[]
 }
@@ -49,6 +61,9 @@ const CHART_URIS: ReadonlySet<string> = new Set([
 	"http://purl.oclc.org/ooxml/drawingml/chart"
 ])
 const CHARTEX_URI = "http://schemas.microsoft.com/office/drawing/2014/chartex"
+// A slicer's and a timeline's frames ([MS-XLSX] 2.6.x slicer and timeslicer graphic data).
+const SLICER_URI = "http://schemas.microsoft.com/office/drawing/2010/slicer"
+const TIMELINE_URI = "http://schemas.microsoft.com/office/drawing/2012/timeslicer"
 const RELATIONSHIP_URIS: ReadonlySet<string> = new Set([
 	"http://schemas.openxmlformats.org/officeDocument/2006/relationships",
 	"http://purl.oclc.org/ooxml/officeDocument/relationships"
@@ -135,6 +150,13 @@ function graphicUri(document: XmlDocument, frame: number): { uri: string; data: 
 	return { uri: data < 0 ? "" : (document.attribute(data, "uri") ?? ""), data }
 }
 
+// The element an mc:AlternateContent draws: the first of the branch Office 2010 takes, -1 for none.
+export function drawnElement(document: XmlDocument, node: number): number {
+	const branch = selectAlternateContent(drawingReader(document).namespaces, node, uri => UNDERSTOOD.has(uri))
+
+	return branch < 0 ? -1 : document.firstChildElement(branch)
+}
+
 export function readDrawingPart(document: XmlDocument): DrawingPartRecord {
 	const reader = drawingReader(document)
 	const namespaces = reader.namespaces
@@ -155,10 +177,22 @@ export function readDrawingPart(document: XmlDocument): DrawingPartRecord {
 	for (const node of root < 0 ? [] : elements(document, root)) {
 		const local = document.localName(node)
 		let anchorNode = -1
+		// The content of each branch's anchor, for a wsDr-level mc:AlternateContent (a slicer's frame and its fallback).
+		let outer: number[] = []
 
 		if (ANCHORS.has(local)) anchorNode = node
-		else if (namespaces.is(node, "http://schemas.openxmlformats.org/markup-compatibility/2006", "AlternateContent"))
+		else if (namespaces.is(node, "http://schemas.openxmlformats.org/markup-compatibility/2006", "AlternateContent")) {
 			anchorNode = anchorIn(document, node, selectAlternateContent(namespaces, node, understands))
+			outer = elements(document, node).flatMap(branch =>
+				elements(document, branch).flatMap(anchor =>
+					ANCHORS.has(document.localName(anchor))
+						? elements(document, anchor)
+								.filter(child => !PLACEMENT.has(document.localName(child)))
+								.slice(0, 1)
+						: []
+				)
+			)
+		}
 
 		if (anchorNode < 0) continue
 
@@ -190,12 +224,28 @@ export function readDrawingPart(document: XmlDocument): DrawingPartRecord {
 		const named = content >= 0 ? cNvPrOf(document, content) : (properties[0] ?? -1)
 		let kind: DrawingObjectKind = content < 0 ? "unknown" : (KINDS[document.localName(content)] ?? "unknown")
 		let chartRelationship: string | null = null
+		let control: string | null = null
 
-		// A chart frame, in whichever branch holds it (a chartex has a shape as its fallback).
-		for (const element of branches) {
+		// A chart, slicer or timeline frame, in whichever branch holds it (each has a shape as its fallback).
+		for (const element of [...branches, ...outer]) {
 			if (document.localName(element) !== "graphicFrame") continue
 
 			const { uri, data } = graphicUri(document, element)
+
+			// A frame of a branch around the anchor counts only as a slicer or timeline: such a chart stays its fallback.
+			if (!branches.includes(element) && uri !== SLICER_URI && uri !== TIMELINE_URI) continue
+
+			if (uri === SLICER_URI || uri === TIMELINE_URI) {
+				const shown = childByLocal(document, data, uri === SLICER_URI ? "slicer" : "timeslicer")
+				const name = shown < 0 ? undefined : document.attribute(shown, "name")
+
+				if (name === undefined) continue
+
+				kind = uri === SLICER_URI ? "slicer" : "timeline"
+				control = name
+
+				break
+			}
 			const chart = CHART_URIS.has(uri) || uri === CHARTEX_URI ? childByLocal(document, data, "chart") : -1
 
 			if (chart < 0) continue
@@ -230,6 +280,7 @@ export function readDrawingPart(document: XmlDocument): DrawingPartRecord {
 			hidden: named >= 0 && /^(1|true)$/.test(document.attribute(named, "hidden") ?? ""),
 			...(content < 0 ? { noMove: false, noResize: false } : locks(document, content)),
 			chartRelationship,
+			control,
 			relationships: [...new Set(relationships)]
 		})
 	}

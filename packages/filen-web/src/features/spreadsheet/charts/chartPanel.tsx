@@ -5,9 +5,11 @@ import type { SheetId, SheetRange } from "@filen/office/core/sheet"
 import type {
 	ChartAxisInfo,
 	ChartAxisPatch,
+	ChartColor,
 	ChartInfo,
 	ChartLabels,
 	ChartPlotInfo,
+	ChartSeriesFormatPatch,
 	ChartSeriesInfo,
 	SheetChartEdit
 } from "@filen/office/react/sheet/charts"
@@ -15,26 +17,39 @@ import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
+import { DocxColorGrid } from "@/features/office/components/officeColorGrid"
 import type { PreviewKey } from "@/lib/i18n"
 import {
-	CHART_TYPES,
+	SHEET_CHART_TYPES,
+	COLOR_SCHEMES,
 	COMBO_TYPES,
+	DASH_OPTIONS,
+	ERROR_BAR_OPTIONS,
+	ERROR_DIRECTION_OPTIONS,
 	LEGEND_OPTIONS,
+	MARKER_OPTIONS,
+	TRENDLINE_OPTIONS,
 	axisKey,
-	editableType,
+	sheetEditableType,
 	groupingOptions,
 	labelPositionOptions,
 	numberField,
 	numberText,
 	selectionReference,
 	seriesLabel,
-	typeKey
+	seriesLook,
+	styleColumn,
+	styleWithColumn,
+	typeKey,
+	valueErrorBars
 } from "@/features/spreadsheet/charts/chartPanel.logic"
+import { STANDARD_SHEET_SWATCHES } from "@/features/spreadsheet/toolbar/toolbar.logic"
 
-// The chart editor beside the grid (owner's layout A): the chart's type, its series and the cells they read, its axes,
+// The chart editor beside the grid: the chart's type, its series and the cells they read, its axes,
 // and its title, legend and data labels. Every change is one edit the grid's chart shows at once and one undo step;
 // text fields apply on Enter or when they lose focus. A chart holding what the editor cannot change shows read-only.
 // Series edits name their series by its id (c:idx), so a click sent before the panel read the chart again acts on the
@@ -43,7 +58,8 @@ import {
 export type ChartPanelState =
 	| { readonly status: "loading" }
 	| { readonly status: "gone" }
-	| { readonly status: "ready"; readonly info: ChartInfo; readonly readOnly: boolean }
+	// `lookFixed`: the file cannot hold an edit of the series' look or the chart style (its controls are not shown).
+	| { readonly status: "ready"; readonly info: ChartInfo; readonly readOnly: boolean; readonly lookFixed?: boolean }
 
 export interface ChartPanelProps {
 	readonly sheet: SheetId
@@ -228,11 +244,11 @@ function PlotFields({
 	onEdit: (edit: SheetChartEdit) => void
 }) {
 	const { t } = useTranslation("preview")
-	const types = combo ? CHART_TYPES.filter(entry => COMBO_TYPES.has(entry.value)) : CHART_TYPES
+	const types = combo ? SHEET_CHART_TYPES.filter(entry => COMBO_TYPES.has(entry.value)) : SHEET_CHART_TYPES
 	const groupings = groupingOptions(plot.type)
 	const id = `chart-plot-${String(plot.index)}`
 
-	if (!editableType(plot.type) || (combo && !COMBO_TYPES.has(plot.type)))
+	if (!sheetEditableType(plot.type) || (combo && !COMBO_TYPES.has(plot.type)))
 		return <p className="text-sm text-muted-foreground">{t("previewSheetChartTypeReadOnly", { type: t(typeKey(plot.type)) })}</p>
 
 	return (
@@ -258,7 +274,7 @@ function PlotFields({
 					options={groupings}
 					disabled={disabled}
 					onChange={grouping => {
-						if (editableType(plot.type)) onEdit({ kind: "type", plot: plot.index, type: plot.type, grouping })
+						if (sheetEditableType(plot.type)) onEdit({ kind: "type", plot: plot.index, type: plot.type, grouping })
 					}}
 				/>
 			)}
@@ -272,6 +288,7 @@ function SeriesFields({
 	position,
 	count,
 	disabled,
+	lookFixed,
 	onEdit,
 	onRemove
 }: {
@@ -280,6 +297,7 @@ function SeriesFields({
 	position: number
 	count: number
 	disabled: boolean
+	lookFixed: boolean
 	onEdit: (edit: SheetChartEdit) => void
 	onRemove: () => void
 }) {
@@ -358,7 +376,356 @@ function SeriesFields({
 					onEdit({ kind: "series.set", series: series.index, id: series.idx, categories: text.trim() === "" ? null : text })
 				}}
 			/>
+			{lookFixed ? null : (
+				<SeriesLook
+					series={series}
+					plot={plot}
+					disabled={disabled}
+					onEdit={onEdit}
+				/>
+			)}
 		</div>
+	)
+}
+
+// A series' colour: the standard colours, or Automatic (the chart style's).
+function ColorField({
+	id,
+	color,
+	disabled,
+	onPick
+}: {
+	id: string
+	color: ChartColor
+	disabled: boolean
+	onPick: (rgb: string | null) => void
+}) {
+	const { t } = useTranslation("preview")
+	const [open, setOpen] = useState(false)
+	const label = t("previewSheetChartSeriesColor")
+
+	return (
+		<Field>
+			<FieldLabel htmlFor={id}>{label}</FieldLabel>
+			<Popover
+				open={open}
+				onOpenChange={setOpen}
+			>
+				<PopoverTrigger
+					render={
+						<Button
+							id={id}
+							type="button"
+							variant="outline"
+							disabled={disabled}
+							className="justify-start gap-2"
+						>
+							<span
+								aria-hidden="true"
+								className="size-4 rounded-sm ring-1 ring-border"
+								style={{ backgroundColor: color.kind === "rgb" ? `#${color.rgb}` : "transparent" }}
+							/>
+							{color.kind === "rgb"
+								? `#${color.rgb}`
+								: t(color.kind === "auto" ? "previewSheetChartAutomatic" : "previewSheetChartColorCustom")}
+						</Button>
+					}
+				/>
+				<PopoverContent
+					data-preview-surface
+					aria-label={label}
+					className="w-auto gap-2 p-3"
+				>
+					<DocxColorGrid
+						theme={[]}
+						standard={STANDARD_SHEET_SWATCHES}
+						chosen={
+							color.kind === "auto"
+								? "auto"
+								: color.kind === "rgb"
+									? STANDARD_SHEET_SWATCHES.find(swatch => swatch.rgb === color.rgb)?.key
+									: undefined
+						}
+						none={{ label: t("previewSheetChartAutomatic"), key: "auto" }}
+						onPick={swatch => {
+							setOpen(false)
+							onPick(swatch === null ? null : swatch.rgb)
+						}}
+					/>
+				</PopoverContent>
+			</Popover>
+		</Field>
+	)
+}
+
+// Error bars of cells' own amounts show as such; choosing another kind replaces them.
+const CUSTOM_ERROR_BARS = { value: "cust", key: "previewSheetChartErrorBarsCustom" } as const
+
+// A number field's edit: empty is automatic (null), text that is no number NaN (the session refuses it).
+function numberEdit(text: string): number | null {
+	const value = numberField(text)
+
+	return value === undefined ? Number.NaN : value
+}
+
+// The series' look (Excel's Format Data Series): colour, line or border, markers, trendline and error bars.
+function SeriesLook({
+	series,
+	plot,
+	disabled,
+	onEdit
+}: {
+	series: ChartSeriesInfo
+	plot: ChartPlotInfo
+	disabled: boolean
+	onEdit: (edit: SheetChartEdit) => void
+}) {
+	const { t } = useTranslation("preview")
+	const look = seriesLook(plot)
+	const id = `chart-series-${String(series.index)}-look`
+	const { format } = series
+	const trendline = series.trendlines[0] ?? null
+	const errorBars = valueErrorBars(series, plot)
+	const formatEdit = (patch: ChartSeriesFormatPatch): void => {
+		onEdit({ kind: "series.format", series: series.index, id: series.idx, format: patch })
+	}
+
+	if (!look.color && !look.line && !look.trendline && !look.errorBars) return null
+
+	return (
+		<Collapsible className="rounded-lg border border-border">
+			<CollapsibleTrigger className="flex w-full items-center justify-between px-3 py-2 text-left text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/30 [&[data-panel-open]>svg]:rotate-180">
+				{t("previewSheetChartSeriesFormat")}
+				<ChevronDownIcon className="size-4 transition-transform" />
+			</CollapsibleTrigger>
+			<CollapsibleContent className="flex flex-col gap-3 px-3 pb-3">
+				{look.color ? (
+					<ColorField
+						id={`${id}-color`}
+						color={format.color}
+						disabled={disabled}
+						onPick={color => {
+							formatEdit({ color })
+						}}
+					/>
+				) : null}
+				{look.line ? (
+					<div className="grid grid-cols-2 gap-3">
+						<Choice
+							id={`${id}-dash`}
+							label={t(look.lined ? "previewSheetChartSeriesLine" : "previewSheetChartSeriesBorder")}
+							value={format.dash ?? "auto"}
+							options={DASH_OPTIONS}
+							disabled={disabled}
+							onChange={dash => {
+								formatEdit({ dash: dash === "auto" ? null : dash })
+							}}
+						/>
+						<TextField
+							id={`${id}-width`}
+							label={t("previewSheetChartSeriesWidth")}
+							value={numberText(format.width)}
+							placeholder={t("previewSheetChartAuto")}
+							disabled={disabled}
+							onCommit={text => {
+								formatEdit({ width: numberEdit(text) })
+							}}
+						/>
+					</div>
+				) : null}
+				{look.lined ? (
+					<div className="grid grid-cols-2 gap-3">
+						<Choice
+							id={`${id}-marker`}
+							label={t("previewSheetChartSeriesMarker")}
+							value={format.marker ?? "auto"}
+							options={MARKER_OPTIONS}
+							disabled={disabled}
+							onChange={marker => {
+								formatEdit({ marker: marker === "auto" ? null : marker })
+							}}
+						/>
+						<TextField
+							id={`${id}-marker-size`}
+							label={t("previewSheetChartSeriesMarkerSize")}
+							value={numberText(format.markerSize)}
+							placeholder={t("previewSheetChartAuto")}
+							disabled={disabled}
+							onCommit={text => {
+								formatEdit({ markerSize: numberEdit(text) })
+							}}
+						/>
+					</div>
+				) : null}
+				{look.trendline ? (
+					<>
+						<Choice
+							id={`${id}-trendline`}
+							label={t("previewSheetChartTrendline")}
+							value={trendline?.type ?? "none"}
+							options={TRENDLINE_OPTIONS}
+							disabled={disabled}
+							onChange={type => {
+								onEdit({
+									kind: "series.trendline",
+									series: series.index,
+									id: series.idx,
+									trendline: type === "none" ? null : { type }
+								})
+							}}
+						/>
+						{trendline !== null && (trendline.type === "poly" || trendline.type === "movingAvg") ? (
+							<TextField
+								id={`${id}-trendline-order`}
+								label={t(
+									trendline.type === "poly" ? "previewSheetChartTrendlineOrder" : "previewSheetChartTrendlinePeriod"
+								)}
+								value={numberText(trendline.type === "poly" ? trendline.order : trendline.period)}
+								placeholder="2"
+								disabled={disabled}
+								onCommit={text => {
+									const value = numberEdit(text) ?? 2
+
+									onEdit({
+										kind: "series.trendline",
+										series: series.index,
+										id: series.idx,
+										trendline:
+											trendline.type === "poly"
+												? { type: "poly", order: value }
+												: { type: "movingAvg", period: value }
+									})
+								}}
+							/>
+						) : null}
+						{trendline !== null && trendline.type !== "movingAvg" ? (
+							<div className="grid grid-cols-2 gap-3">
+								{(["forward", "backward"] as const).map(direction => (
+									<TextField
+										key={direction}
+										id={`${id}-trendline-${direction}`}
+										label={t(
+											direction === "forward"
+												? "previewSheetChartTrendlineForward"
+												: "previewSheetChartTrendlineBackward"
+										)}
+										value={numberText(trendline[direction])}
+										placeholder="0"
+										disabled={disabled}
+										onCommit={text => {
+											onEdit({
+												kind: "series.trendline",
+												series: series.index,
+												id: series.idx,
+												trendline: {
+													type: trendline.type,
+													...(trendline.order === null ? {} : { order: trendline.order }),
+													...(direction === "forward"
+														? { forward: numberEdit(text) }
+														: { backward: numberEdit(text) })
+												}
+											})
+										}}
+									/>
+								))}
+							</div>
+						) : null}
+					</>
+				) : null}
+				{look.errorBars ? (
+					<>
+						<Choice
+							id={`${id}-error-bars`}
+							label={t("previewSheetChartErrorBars")}
+							value={errorBars?.valueType ?? "none"}
+							options={errorBars?.valueType === "cust" ? [...ERROR_BAR_OPTIONS, CUSTOM_ERROR_BARS] : ERROR_BAR_OPTIONS}
+							disabled={disabled}
+							onChange={valueType => {
+								if (valueType === "cust") return
+
+								onEdit({
+									kind: "series.errorBars",
+									series: series.index,
+									id: series.idx,
+									errorBars:
+										valueType === "none"
+											? null
+											: { type: errorBars?.type ?? "both", valueType, endCap: errorBars?.endCap ?? true }
+								})
+							}}
+						/>
+						{errorBars !== null && errorBars.valueType !== "cust" ? (
+							<>
+								<div className="grid grid-cols-2 gap-3">
+									<Choice
+										id={`${id}-error-direction`}
+										label={t("previewSheetChartErrorBarsDirection")}
+										value={errorBars.type}
+										options={ERROR_DIRECTION_OPTIONS}
+										disabled={disabled}
+										onChange={type => {
+											onEdit({
+												kind: "series.errorBars",
+												series: series.index,
+												id: series.idx,
+												errorBars: {
+													type,
+													valueType: errorBars.valueType === "cust" ? "fixedVal" : errorBars.valueType,
+													...(errorBars.value === null ? {} : { value: errorBars.value }),
+													endCap: errorBars.endCap
+												}
+											})
+										}}
+									/>
+									{errorBars.valueType === "stdErr" ? null : (
+										<TextField
+											id={`${id}-error-amount`}
+											label={t("previewSheetChartErrorBarsAmount")}
+											value={numberText(errorBars.value)}
+											disabled={disabled}
+											onCommit={text => {
+												const value = numberEdit(text)
+
+												onEdit({
+													kind: "series.errorBars",
+													series: series.index,
+													id: series.idx,
+													errorBars: {
+														type: errorBars.type,
+														valueType: errorBars.valueType === "cust" ? "fixedVal" : errorBars.valueType,
+														...(value === null ? {} : { value }),
+														endCap: errorBars.endCap
+													}
+												})
+											}}
+										/>
+									)}
+								</div>
+								<Toggle
+									id={`${id}-error-cap`}
+									label={t("previewSheetChartErrorBarsCap")}
+									checked={errorBars.endCap}
+									disabled={disabled}
+									onChange={endCap => {
+										onEdit({
+											kind: "series.errorBars",
+											series: series.index,
+											id: series.idx,
+											errorBars: {
+												type: errorBars.type,
+												valueType: errorBars.valueType === "cust" ? "fixedVal" : errorBars.valueType,
+												...(errorBars.value === null ? {} : { value: errorBars.value }),
+												endCap
+											}
+										})
+									}}
+								/>
+							</>
+						) : null}
+					</>
+				) : null}
+			</CollapsibleContent>
+		</Collapsible>
 	)
 }
 
@@ -561,7 +928,7 @@ export function ChartPanel(props: ChartPanelProps) {
 				return { key, entry, plot, position, count: plot.series.length }
 			})
 		)
-		const addTo = info.plots.findIndex(plot => editableType(plot.type) || plot.type === "radar")
+		const addTo = info.plots.findIndex(plot => sheetEditableType(plot.type))
 		const values = selectionReference(props.selection)
 
 		return (
@@ -578,6 +945,21 @@ export function ChartPanel(props: ChartPanelProps) {
 						/>
 					))}
 					{combo ? <p className="text-xs text-muted-foreground">{t("previewSheetChartComboHint")}</p> : null}
+					{state.lookFixed === true ? null : (
+						<div className="flex flex-col gap-1">
+							<Choice
+								id="chart-colors"
+								label={t("previewSheetChartColors")}
+								value={styleColumn(info.style)}
+								options={COLOR_SCHEMES}
+								disabled={disabled}
+								onChange={column => {
+									onEdit({ kind: "style", style: styleWithColumn(info.style, column) })
+								}}
+							/>
+							<p className="text-xs text-muted-foreground">{t("previewSheetChartColorsHint")}</p>
+						</div>
+					)}
 				</Section>
 				<Section title={t("previewSheetChartSectionData")}>
 					{series.map(({ key, entry, plot, position, count }) => (
@@ -588,6 +970,7 @@ export function ChartPanel(props: ChartPanelProps) {
 							position={position}
 							count={count}
 							disabled={disabled}
+							lookFixed={state.lookFixed === true}
 							onEdit={onEdit}
 							onRemove={() => {
 								if (removed.current?.state !== state) removed.current = { state, ids: new Set() }

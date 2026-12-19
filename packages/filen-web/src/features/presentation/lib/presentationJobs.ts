@@ -1,4 +1,5 @@
 import type { ByteSink } from "@filen/office/core/opc"
+import type { PdfProtection } from "@filen/office/core/pdfwrite"
 import type { DocxPdfExportReport } from "@filen/office/dom/docx/pdfClient"
 import {
 	presentationJobsClient,
@@ -9,6 +10,7 @@ import {
 	type PresentationSessionApi
 } from "@filen/office/dom/presentation"
 import { PDF_DETERMINISTIC } from "@/features/office/lib/pdfTestMode"
+import { pdfaExport } from "@/features/office/lib/officeViewSettings"
 import { fileStem } from "@/features/spreadsheet/save/sheetSave.logic"
 import { i18n } from "@/lib/i18n"
 import PresentationJobsWorker from "@/features/presentation/workers/presentationJobs.worker.ts?worker"
@@ -162,16 +164,28 @@ export interface PresentationPdfChoice {
 	readonly layout: "slides" | "notes" | "handouts"
 	readonly perPage?: NonNullable<PdfJobRequest["perPage"]>
 	readonly includeHidden: boolean
+	// The slides exported, in deck order, hidden ones as listed (includeHidden is not applied to them). Absent: every
+	// slide.
+	readonly slides?: PdfJobRequest["slides"]
 }
 
 // A deck's PDF as every export asks for it: titled by the file's stem where the deck names no title, in the app's
-// language where it names none, protected with the deck's password when it opened with one.
-export function presentationPdfRequest(fileName: string, encrypted: boolean, choice: PresentationPdfChoice): PdfJobRequest {
+// language where it names none, protected with the passwords and permissions chosen for the export, else with the
+// deck's password when it opened with one (archival PDF/A per the device's setting otherwise).
+export function presentationPdfRequest(
+	fileName: string,
+	encrypted: boolean,
+	choice: PresentationPdfChoice,
+	protection?: PdfProtection
+): PdfJobRequest {
 	return {
 		layout: choice.layout,
 		...(choice.layout === "handouts" ? { perPage: choice.perPage ?? 6 } : {}),
 		includeHidden: choice.includeHidden,
+		...(choice.slides === undefined ? {} : { slides: choice.slides }),
 		protect: encrypted,
+		...(protection === undefined ? {} : { protection }),
+		...(pdfaExport(encrypted || protection !== undefined) ? { pdfa: true } : {}),
 		title: fileStem(fileName),
 		lang: i18n.language,
 		deterministic: PDF_DETERMINISTIC

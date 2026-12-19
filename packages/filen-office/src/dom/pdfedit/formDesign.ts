@@ -11,6 +11,7 @@ import {
 import type { PdfRect } from "../../core/pdfedit/state"
 import { collectFields, deref, type FieldRecord, MAX_FIELD_DEPTH } from "./fields"
 import { describeWidget, fieldOf, findWidget, refreshField, resolverOf, siblingWidgets, type PdfPageResolver } from "./fillSign/fields"
+import { redrawWidget } from "./fillSign/formScripts"
 import { pdfXfaKind } from "./fillSign/forms"
 import { pageRotation } from "./sign"
 
@@ -567,11 +568,11 @@ export function updateFormField(
 }
 
 // Moves or resizes a widget to `rect` (page space) and draws it again.
-export function moveFormField(page: PDFPage, widgetObject: number, rect: PdfRect): void {
+export function moveFormField(document: PDFDocument, page: PDFPage, widgetObject: number, rect: PdfRect): void {
 	const widget = findWidget(page, widgetObject) ?? refuse("notFound")
 
 	widget.setRect([rect[0], rect[1], rect[2], rect[3]])
-	widget.update()
+	redrawWidget(document, widget)
 }
 
 function removeReference(list: PDFObject, number: number): void {

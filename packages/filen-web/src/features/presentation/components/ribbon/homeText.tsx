@@ -32,7 +32,7 @@ export const homeTextGroups: PresentationGroups = context => {
 			id: "paragraph",
 			label: t("previewPptxTextParagraphGroup", { ns: "preview" }),
 			icon: AlignLeftIcon,
-			width: (4 + ALIGN_COUNT + 2) * BUTTON + 6 * MENU,
+			width: (4 + ALIGN_COUNT + 5) * BUTTON + 6 * MENU,
 			priority: 5,
 			content: (
 				<ParagraphGroup

@@ -15,6 +15,7 @@ import {
 import { DOCX_SHAPE_GALLERY, type DocxShapeGalleryGroup } from "@filen/office/core/docx/edit"
 import { INSERT_CHART_TYPES } from "@filen/office/core/presentation"
 import { SMARTART_LAYOUTS, type SmartArtCategory } from "@filen/office/core/smartart"
+import { docxSmartArtPreview } from "@filen/office/react/docx"
 import { cn } from "@filen/shared"
 import { TABLE_GRID, useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
 import {
@@ -29,7 +30,11 @@ import { RibbonButton, RibbonMenuTrigger } from "@/features/office/components/ri
 import { ShapeThumbnail } from "@/features/office/components/shapeGallery"
 import { SHAPE_GROUP_KEYS, SHAPE_PRESET_LABELS } from "@/features/office/lib/shapeGallery"
 import { CHART_ICONS, sampleCells } from "@/features/presentation/components/ribbon/insertCharts"
-import { SMARTART_CATEGORY_KEYS } from "@/features/presentation/components/ribbon/insertSmartArt"
+import {
+	SMARTART_CATEGORY_KEYS,
+	SmartArtPreviewCanvas,
+	useSmartArtPreviews
+} from "@/features/presentation/components/ribbon/insertSmartArt"
 import { typeKey } from "@/features/spreadsheet/charts/chartPanel.logic"
 import {
 	DropdownMenu,
@@ -140,17 +145,29 @@ export function TableMenu(props: DocxCommandProps) {
 				>
 					{t("previewDocxInsertTableCustom")}
 				</DropdownMenuItem>
+				{slotCommand(props.commands, "table.fromText") === undefined ? null : (
+					<DropdownMenuItem
+						disabled={commandOff(props.commands, props.snapshot, props.readOnly, "table.fromText")}
+						onClick={() => {
+							props.requestInput("table.fromText")
+							focus.kept()
+						}}
+					>
+						{t("previewDocxTableFromText")}
+					</DropdownMenuItem>
+				)}
 			</DropdownMenuContent>
 		</DropdownMenu>
 	)
 }
 
-// Breaks ▾ (Insert and Layout): page and line breaks, then each kind of section break.
+// Breaks ▾ (Insert and Layout): page, column and line breaks, then each kind of section break.
 export function DocxBreaksMenu(props: DocxCommandProps) {
 	const { t } = useTranslation("preview")
 	const label = (key: PreviewKey): string => t(key)
 	const entries = [
 		...commandEntry(props, "insert.pageBreak", label),
+		...commandEntry(props, "insert.columnBreak", label),
 		...commandEntry(props, "insert.lineBreak", label),
 		...variantEntries(props, "insert.sectionBreak", label)
 	]
@@ -315,8 +332,51 @@ const SMARTART_CATEGORIES: readonly SmartArtCategory[] = (
 	["list", "process", "cycle", "hierarchy", "relationship", "matrix", "pyramid", "picture"] as const
 ).filter(category => SMARTART_LAYOUTS.some(layout => layout.category === category))
 
-// SmartArt ▾: the gallery's layouts by category (Word's Insert > SmartArt); the one chosen asks for its text (an
-// outline, a shape per line) and goes inline where the caret is, selected.
+// The previews of the document gallery: each layout laid out as smartArt.insert lays it out, drawn in this realm.
+const DOCX_SMARTART_PREVIEWS = { smartArtPreview: docxSmartArtPreview }
+// A preview's width (CSS px): three to a row of the menu.
+const SMARTART_TILE_PX = 84
+
+// The layouts by category, each a preview and its name; previews are drawn as they scroll into view and let go when
+// the menu closes (the gallery unmounts with it).
+function SmartArtGallery({ off, onPick }: { off: boolean; onPick: (uniqueId: string) => void }) {
+	const { t } = useTranslation("preview")
+	const previews = useSmartArtPreviews(DOCX_SMARTART_PREVIEWS)
+
+	return SMARTART_CATEGORIES.map((category, index) => (
+		<DropdownMenuGroup key={category}>
+			{index === 0 ? null : <DropdownMenuSeparator />}
+			<DropdownMenuLabel>{t(SMARTART_CATEGORY_KEYS[category])}</DropdownMenuLabel>
+			<div className="grid grid-cols-3 gap-1 px-1 pb-1">
+				{SMARTART_LAYOUTS.filter(layout => layout.category === category).map(layout => {
+					const name = t(layout.nameKey as PreviewKey)
+
+					return (
+						<DropdownMenuItem
+							key={layout.uniqueId}
+							title={name}
+							disabled={off}
+							className="flex min-w-0 flex-col items-center gap-1 p-1 text-xs"
+							onClick={() => {
+								onPick(layout.uniqueId)
+							}}
+						>
+							<SmartArtPreviewCanvas
+								previews={previews}
+								request={{ layout: { uniqueId: layout.uniqueId, source: "gallery" } }}
+								width={SMARTART_TILE_PX}
+							/>
+							<span className="w-full truncate text-center leading-4">{name}</span>
+						</DropdownMenuItem>
+					)
+				})}
+			</div>
+		</DropdownMenuGroup>
+	))
+}
+
+// SmartArt ▾: the gallery's layouts by category with their previews (Word's Insert > SmartArt); the one chosen asks
+// for its text (an outline, a shape per line) and goes inline where the caret is, selected.
 export function SmartArtMenu(props: DocxCommandProps) {
 	const { t } = useTranslation("preview")
 	const focus = useCommandMenuFocus()
@@ -342,26 +402,15 @@ export function SmartArtMenu(props: DocxCommandProps) {
 			<DropdownMenuContent
 				finalFocus={focus.finalFocus}
 				data-preview-surface
-				className="max-h-96 overflow-y-auto"
+				className="max-h-96 w-[19.5rem] overflow-y-auto"
 			>
-				{SMARTART_CATEGORIES.map((category, index) => (
-					<DropdownMenuGroup key={category}>
-						{index === 0 ? null : <DropdownMenuSeparator />}
-						<DropdownMenuLabel>{t(SMARTART_CATEGORY_KEYS[category])}</DropdownMenuLabel>
-						{SMARTART_LAYOUTS.filter(layout => layout.category === category).map(layout => (
-							<DropdownMenuItem
-								key={layout.uniqueId}
-								disabled={off}
-								onClick={() => {
-									props.requestInput("smartArt.insert", layout.uniqueId)
-									focus.ran()
-								}}
-							>
-								{t(layout.nameKey as PreviewKey)}
-							</DropdownMenuItem>
-						))}
-					</DropdownMenuGroup>
-				))}
+				<SmartArtGallery
+					off={off}
+					onPick={uniqueId => {
+						props.requestInput("smartArt.insert", uniqueId)
+						focus.ran()
+					}}
+				/>
 			</DropdownMenuContent>
 		</DropdownMenu>
 	)

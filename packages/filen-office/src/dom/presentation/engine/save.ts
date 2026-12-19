@@ -1,4 +1,4 @@
-import { OpcPackage, partKey, PRESENTATION_ZIP_LIMITS, type ByteSource } from "../../../core/opc/index"
+import { OpcPackage, partKey, PRESENTATION_ZIP_LIMITS, type ByteSource, type Slicing } from "../../../core/opc/index"
 import { PresentationError, type Deck, type ShapeNode } from "../../../core/presentation/model"
 import { isRawPart } from "../../../core/presentation/edit/ops"
 import { rebaseOdpDeck } from "../../../core/odp/write/rebase"
@@ -26,12 +26,13 @@ import {
 	rebindSources,
 	saveSession,
 	type SaveDependencies,
-	type SavedPackage,
-	type SealPackage
+	type HeldSeal,
+	type SavedPackage
 } from "../save"
 import { sessionEdits } from "./edit"
 import { bindOdpParts, odpParts } from "./open/odp"
 import { pptxDecrypted, pptxParts } from "./open/pptx"
+import { holdChosen, holdOdpSeal, pptxSealer, setDeckPassword } from "./password"
 
 // The save capability: save() streams the session's changes to the upload's port, commitSaved() moves the session
 // onto the file the upload made (save.ts). Each format brings its writer and its rebase.
@@ -334,20 +335,43 @@ function diagramRelIds(document: XmlDocument, frame: number): Partial<Record<"dm
 // One sealer per encrypted deck, over the key its session unlocked (the session's close releases that key).
 const sealers = new WeakMap<Deck, PackageSealer>()
 
-// An encrypted pptx's save sealed as Agile under its key; the sealer reads the sealed file back before answering.
-export const sealPptx: SealPackage = (zip, deck, slicing) => {
-	const decrypted = pptxDecrypted(deck)
+// An encrypted pptx's sealing as its password stands now, for one save: Agile under its key (a password chosen in the
+// session: that password's); the sealer reads the sealed file back before answering.
+function holdPptxSeal(deck: Deck): HeldSeal {
+	const held = holdChosen(deck)
 
-	if (decrypted === undefined) return Promise.reject(new PresentationError("notImplemented", "seal without the deck's key"))
+	return {
+		async seal(zip, slicing) {
+			const chosen = await pptxSealer(held.chosen)
 
-	let sealer = sealers.get(deck)
+			if (chosen !== undefined) return chosen.seal(zip, { slicing })
 
-	if (sealer === undefined) {
-		sealer = packageSealer(decrypted.key).sealer
-		sealers.set(deck, sealer)
+			const decrypted = pptxDecrypted(deck)
+
+			if (decrypted === undefined) throw new PresentationError("notImplemented", "seal without the deck's key")
+
+			let sealer = sealers.get(deck)
+
+			if (sealer === undefined) {
+				sealer = packageSealer(decrypted.key).sealer
+				sealers.set(deck, sealer)
+			}
+
+			return sealer.seal(zip, { slicing })
+		},
+		end: held.end
 	}
+}
 
-	return sealer.seal(zip, { slicing })
+// An encrypted pptx's package sealed once, under the password as it stands now.
+export async function sealPptx(zip: Uint8Array, deck: Deck, slicing: Slicing): Promise<Uint8Array> {
+	const held = holdPptxSeal(deck)
+
+	try {
+		return await held.seal(zip, slicing)
+	} finally {
+		held.end()
+	}
 }
 
 // The session's package with the deck's part map (a slide's part and p:sldId, parsed or not).
@@ -400,14 +424,15 @@ export const SAVE_DEPENDENCIES: SaveDependencies = {
 			writer: pptxSpliceWriter,
 			proof: { gate: gateSnapshot, every: checkDiagramDrawings, baseline: source => sourceDiagramDamage(source.package) },
 			source: pptxSaveSource,
-			seal: sealPptx
+			seal: holdPptxSeal
 		},
-		odp: { writer: odpSpliceWriter, source: odpSaveSource }
+		odp: { writer: odpSpliceWriter, source: odpSaveSource, seal: holdOdpSeal }
 	},
 	rebasers: { pptx: rebasePptx, odp: rebaseOdp }
 }
 
 export const saveCapability: SaveCapability = {
 	save: (context, options) => saveSession(context, options, SAVE_DEPENDENCIES),
-	commitSaved: (context, options) => commitSavedSession(context, options, SAVE_DEPENDENCIES)
+	commitSaved: (context, options) => commitSavedSession(context, options, SAVE_DEPENDENCIES),
+	setPassword: (context, password) => setDeckPassword(context, password)
 }

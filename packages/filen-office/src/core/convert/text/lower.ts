@@ -2,16 +2,19 @@ import { appendAll } from "../../arrays"
 import { MAX_TABLE_COLUMNS } from "../../docx/props/parse"
 import { parseFraction } from "../../drawingml/reader"
 import { symbolTable, symbolToUnicode } from "../../fonts/symbols"
+import { ommlToMathTreeChecked } from "../../math/index"
 import { ByteKeyMap } from "../../odt/write/byteKeys"
 import { paragraphAttributes, runAttributes } from "../../odt/write/inverse"
 import { readProps, StyleChains, type Props } from "../../odt/write/meaning"
 import { encodeUtf8, escapeAttribute, escapeText, NodeKind, parseXml, type XmlDocument } from "../../xml/index"
+import { odfFieldKept, odfToc } from "./odtFields"
+import { formulaDrawing, formulaText, mathMarkup } from "./odtMath"
 import { TextConversionError, type LossyCounts, type TextLossyKind } from "./report"
 import { OFF } from "./shared"
 
 // A WordprocessingML story (the body, a header or footer, the notes, the comments) lowered to what the ODF emitter
 // (core/odt/write/emit.ts) writes: content controls, smart tags and custom XML unwrapped to their content; complex
-// fields to their results (PAGE and NUMPAGES as simple fields, HYPERLINK as a hyperlink); moves as insertions and
+// fields to their results (PAGE, NUMPAGES and fields ODF has a field for as simple fields, HYPERLINK as a hyperlink); moves as insertions and
 // deletions; symbols as characters; page and column breaks as paragraph breaks; highlighting as shading; theme fonts
 // as the fonts they name; properties without an ODF form left out, and each counted. Drawings come out in one
 // normalized form the converter's picture writer reads (an inline or an anchor holding a picture's blip, a text
@@ -21,6 +24,15 @@ import { OFF } from "./shared"
 
 export const LOWERED_NAMESPACES =
 	'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"'
+
+export interface LoweredFormula {
+	readonly mathml: string
+	// Its box, in EMU.
+	readonly cx: number
+	readonly cy: number
+	// Its replacement image.
+	readonly svg: string
+}
 
 export interface PartLinks {
 	// A relationship of the part being lowered: its target and whether it is external.
@@ -45,7 +57,28 @@ export class LoweredIds {
 	readonly diagrams = new Map<string, { readonly links: PartLinks; uses: number }>()
 	// Whether a lowered story shows a shape, group, chart or diagram (the theme is read for their colours).
 	drawn = false
+	// Equations by formula id ("f…"): MathML, box and replacement drawing; the same equation (its MathML, the key of
+	// byMarkup) shares one.
+	readonly formulas = new Map<string, LoweredFormula>()
+	private readonly byMarkup = new Map<string, string>()
 	private readonly byTarget = new Map<string, string>()
+
+	// The id of an equation lowered before with this MathML.
+	formulaOf(mathml: string): string | undefined {
+		return this.byMarkup.get(mathml)
+	}
+
+	formula(formula: LoweredFormula): string {
+		let id = this.byMarkup.get(formula.mathml)
+
+		if (id === undefined) {
+			id = `f${String(this.formulas.size + 1)}`
+			this.formulas.set(id, formula)
+			this.byMarkup.set(formula.mathml, id)
+		}
+
+		return id
+	}
 
 	hyperlink(target: string): string {
 		const key = `h\u0000${target}`
@@ -124,6 +157,19 @@ const BREAK_BEFORE_HEAD = new RegExp(
 	"u"
 )
 const OUTLINE_LEVEL = new RegExp(emptyElement("outlineLvl"), "u")
+const JUSTIFICATION = new RegExp(emptyElement("jc"), "u")
+
+// A lowered start tag (`empty`: an empty element), its quoted values stepped over as emptyElement does.
+function startTag(name: string, empty: boolean): string {
+	return `<${name}(?: [^\\s="]+="[^"]*")*${empty ? "\\/" : ""}>`
+}
+
+// The runs a display equation is lowered to (math): its a:formula marked display="block". An inline equation's
+// run is content of the paragraph like any other.
+const DISPLAY_FORMULA_RUNS = new RegExp(
+	`<w:r><w:drawing>${startTag("wp:inline", false)}${startTag("wp:extent", true)}${startTag("wp:docPr", true)}<a:formula display="block"(?: [^\\s="]+="[^"]*")*\\/><\\/wp:inline><\\/w:drawing><\\/w:r>`,
+	"gu"
+)
 const RUN_FONTS = new RegExp(emptyElement("rFonts"), "u")
 const RUN_STYLE = new RegExp(`^${emptyElement("rStyle")}`, "u")
 // Attributes without a prefix (DrawingML's cx, relativeFrom...) are kept too.
@@ -193,7 +239,15 @@ interface FieldFrame {
 	resultAt: number
 	paragraph: number
 	scope: number
+	// A table of contents written as an ODF index around its paragraphs (tocEvents).
+	toc: boolean
 }
+
+// Where a table of contents starts or ends among the blocks one lowerBlocks call made: `at` is the index of its first
+// block (start), or of the block after its last (end).
+export type TocEvent =
+	| { readonly kind: "start"; readonly at: number; readonly instruction: string }
+	| { readonly kind: "end"; readonly at: number }
 
 interface ParagraphOut {
 	out: string
@@ -206,6 +260,8 @@ interface ParagraphOut {
 	id: number
 	// The inline element being written into (each change, hyperlink or field written as an element has its own).
 	scope: number
+	// A display equation's alignment (Word aligns it, not its paragraph).
+	displayAlign?: "left" | "center" | "right"
 }
 
 // What the converted styles and lists hold, which lowered properties may name.
@@ -267,6 +323,15 @@ export class Lowering {
 	private inNotes = false
 	// A page (column) break that ended the last paragraph: a break before the next.
 	private pendingBreak: "page" | "column" | undefined
+	// Tables of contents among the body's top-level blocks (collected while lowerBlocks runs), and the paragraphs
+	// (ParagraphOut.id) one started or ended in.
+	private tocEvents: TocEvent[] | undefined
+	private tocStart: { readonly paragraph: number; readonly instruction: string } | undefined
+	private tocEnd: number | undefined
+	// A table of contents' field ended in a table or text box: its index ends after the top-level block holding it.
+	private tocEndDeferred = false
+	// A table of contents' field is open (one is written at a time).
+	private tocInside = false
 
 	// `compute`'s markup for the element's bytes, its counts replayed on each use.
 	private memo(kind: string, node: number, compute: () => string): string {
@@ -353,6 +418,10 @@ export class Lowering {
 		this.startedComments.clear()
 		this.tracked = tracked
 		this.pendingBreak = undefined
+		this.tocStart = undefined
+		this.tocEnd = undefined
+		this.tocEndDeferred = false
+		this.tocInside = false
 	}
 
 	// --- Stories ---
@@ -419,22 +488,38 @@ export class Lowering {
 	// Top-level blocks of the body lowered, as one document; `firsts`: per block, the index of the first lowered block
 	// it became (-1: none).
 	// `last`: the body's last run (a page break ending its last paragraph starts an empty page).
-	lowerBlocks(nodes: readonly number[], last: boolean): { readonly xml: string; readonly firsts: readonly number[] } {
+	// `tocs`: where tables of contents start and end among the lowered blocks.
+	lowerBlocks(
+		nodes: readonly number[],
+		last: boolean
+	): { readonly xml: string; readonly firsts: readonly number[]; readonly tocs: readonly TocEvent[] } {
 		this.made = 0
 
 		const blocks: string[] = []
 		const firsts: number[] = []
+		const tocs: TocEvent[] = []
 
-		for (const node of nodes) {
-			const before = blocks.length
+		this.tocEvents = tocs
 
-			this.block(node, blocks, () => undefined)
-			firsts.push(blocks.length > before ? before : -1)
+		try {
+			for (const node of nodes) {
+				const before = blocks.length
+
+				this.block(node, blocks, () => undefined)
+				firsts.push(blocks.length > before ? before : -1)
+
+				if (this.tocEndDeferred) {
+					tocs.push({ kind: "end", at: blocks.length })
+					this.tocEndDeferred = false
+				}
+			}
+		} finally {
+			this.tocEvents = undefined
 		}
 
 		if (last) appendAll(blocks, this.flushBreak())
 
-		return { xml: `<w:document ${LOWERED_NAMESPACES}><w:body>${blocks.join("")}</w:body></w:document>`, firsts }
+		return { xml: `<w:document ${LOWERED_NAMESPACES}><w:body>${blocks.join("")}</w:body></w:document>`, firsts, tocs }
 	}
 
 	private flushBreak(): string[] {
@@ -616,13 +701,17 @@ export class Lowering {
 		const pPr = this.child(node, "pPr")
 		const sectPr = pPr < 0 ? -1 : this.child(pPr, "sectPr")
 		const state: ParagraphOut = { out: "", depth: 0, splits: [], after: [], id: ++this.paragraphs, scope: ++this.scopes }
+		const first = out.length
 
 		this.inline(node, state)
 
 		// The paragraph mark's run properties (w:pPr/w:rPr) format the mark itself: they show in an empty paragraph only
 		// (ODF has no mark; the emitter gives them to the paragraph's text).
 		const empty = !/<w:(?:t|tab|br|cr|drawing|sym|footnoteReference|endnoteReference)\b/u.test(state.out)
-		const properties = pPr < 0 ? "" : this.memo(empty ? "p" : "q", pPr, () => this.paragraphProperties(pPr, empty))
+		const properties = this.displayAligned(
+			pPr < 0 ? "" : this.memo(empty ? "p" : "q", pPr, () => this.paragraphProperties(pPr, empty)),
+			state
+		)
 
 		// Pieces between page (column) breaks, as LibreOffice reads them: a break before anything visible is a break
 		// before the paragraph; one after everything visible, a break before the next paragraph. A piece after a break
@@ -665,6 +754,16 @@ export class Lowering {
 		}
 
 		appendAll(out, state.after)
+
+		if (this.tocStart?.paragraph === state.id) {
+			this.tocEvents?.push({ kind: "start", at: first, instruction: this.tocStart.instruction })
+			this.tocStart = undefined
+		}
+
+		if (this.tocEnd === state.id) {
+			this.tocEvents?.push({ kind: "end", at: out.length })
+			this.tocEnd = undefined
+		}
 
 		if (sectPr >= 0) sectionEnd(this.clean(sectPr))
 	}
@@ -785,6 +884,28 @@ export class Lowering {
 		}
 
 		return out
+	}
+
+	// A paragraph holding display equations and nothing else visible takes their alignment (Word aligns a display
+	// equation by its m:jc, not by the paragraph's w:jc); beside other content, an alignment the paragraph does not
+	// have is counted.
+	private displayAligned(properties: string, state: ParagraphOut): string {
+		const align = state.displayAlign
+
+		if (align === undefined) return properties
+
+		const own = JUSTIFICATION.exec(properties)
+		const current = own === null ? "left" : (/w:val="([^"]*)"/u.exec(own[0])?.[1] ?? "left")
+
+		if (VISIBLE.test(state.out.replace(DISPLAY_FORMULA_RUNS, ""))) {
+			if ((current === "start" ? "left" : current === "end" ? "right" : current) !== align) this.lossy.add("math")
+
+			return properties
+		}
+
+		const jc = `<w:jc w:val="${align}"/>`
+
+		return own === null ? `${properties}${jc}` : properties.replace(JUSTIFICATION, jc)
 	}
 
 	// Spacing and indents in twips (w:spacing, w:ind). Their East Asian forms in lines and characters (used
@@ -960,9 +1081,7 @@ export class Lowering {
 			const prefix = document.prefix(node)
 
 			if (prefix === "m") {
-				// Office Math: its text, as the equation's run of text.
-				this.lossy.add("math")
-				this.text(document.textContent(node), state)
+				this.math(node, state)
 
 				continue
 			}
@@ -1109,6 +1228,15 @@ export class Lowering {
 
 		if (code === "PAGE" || code === "NUMPAGES") {
 			state.out += `<w:fldSimple w:instr=" ${code} ">`
+			this.within(node, state)
+			state.out += "</w:fldSimple>"
+
+			return
+		}
+
+		// A field ODF has a field for (odtFields.ts), its result its text.
+		if (odfFieldKept(instruction)) {
+			state.out += `<w:fldSimple w:instr="${escapeAttribute(` ${instruction.trim()} `)}">`
 			this.within(node, state)
 			state.out += "</w:fldSimple>"
 
@@ -1295,7 +1423,7 @@ export class Lowering {
 		const type = this.document.attribute(node, "w:fldCharType")
 
 		if (type === "begin") {
-			this.fields.push({ phase: "code", code: "", resultAt: -1, paragraph: state.id, scope: -1 })
+			this.fields.push({ phase: "code", code: "", resultAt: -1, paragraph: state.id, scope: -1, toc: false })
 			this.codeFields++
 
 			return
@@ -1313,6 +1441,21 @@ export class Lowering {
 			field.paragraph = state.id
 			field.scope = state.scope
 
+			// A table of contents among the body's top-level blocks, as an index around its paragraphs (one at a time).
+			if (
+				this.tocEvents !== undefined &&
+				this.tableDepth === 0 &&
+				!this.inNotes &&
+				!this.tocInside &&
+				!this.suppressed() &&
+				fieldCode(field.code) === "TOC" &&
+				odfToc(field.code) !== undefined
+			) {
+				field.toc = true
+				this.tocInside = true
+				this.tocStart = { paragraph: state.id, instruction: field.code }
+			}
+
 			return
 		}
 
@@ -1321,6 +1464,17 @@ export class Lowering {
 		this.fields.pop()
 
 		if (field.phase === "code") this.codeFields--
+
+		// Its index ends after this paragraph.
+		if (field.toc) {
+			// A cell's or text box's paragraph writes to its own blocks, not the body's.
+			if (this.tableDepth === 0 && this.tocEvents !== undefined) this.tocEnd = state.id
+			else this.tocEndDeferred = true
+
+			this.tocInside = false
+
+			return
+		}
 
 		if (this.suppressed()) return
 
@@ -1337,6 +1491,12 @@ export class Lowering {
 
 		if (local && (code === "PAGE" || code === "NUMPAGES")) {
 			state.out = `${state.out.slice(0, field.resultAt)}<w:fldSimple w:instr=" ${code} ">${state.out.slice(field.resultAt)}</w:fldSimple>`
+
+			return
+		}
+
+		if (local && odfFieldKept(field.code)) {
+			state.out = `${state.out.slice(0, field.resultAt)}<w:fldSimple w:instr="${escapeAttribute(` ${field.code.trim()} `)}">${state.out.slice(field.resultAt)}</w:fldSimple>`
 
 			return
 		}
@@ -1386,6 +1546,107 @@ export class Lowering {
 		if (text === "" || this.suppressed()) return
 
 		state.out += `<w:r><w:t xml:space="preserve">${escapeText(text)}</w:t></w:r>`
+	}
+
+	// Office Math (m:oMath, m:oMathPara) as a formula object in a frame of its own, inline:
+	//   a:formula (id, the package formula id; text, the equation's text for a block written without frames; display="block"
+	//   on a display equation)
+	// in a wp:inline sized to the equation, at its runs' size (their own, their character style's, their paragraph's
+	// style chain's). One that has no MathML form (or is too deep to convert) is its text, counted. A display
+	// equation's alignment is its paragraph's.
+	private math(node: number, state: ParagraphOut): void {
+		if (this.suppressed()) return
+
+		const document = this.document
+		const facts = this.mathFacts(node)
+
+		if (facts.tracked) this.lossy.add("trackedChange")
+
+		try {
+			const { tree, truncated } = ommlToMathTreeChecked(document, node)
+
+			if (tree !== undefined) {
+				// What the conversion leaves out of an equation nested deeper than it keeps.
+				if (truncated) this.lossy.add("math")
+
+				const size = this.mathSize(node, facts)
+				const mathml = mathMarkup(tree, size)
+				const known = this.ids.formulaOf(mathml)
+				const formula = known === undefined ? undefined : this.ids.formulas.get(known)
+				const drawn = formula ?? { mathml, ...formulaDrawing(tree, size) }
+				const id = known ?? this.ids.formula(drawn)
+				const align = tree.attributes?.display === "block" ? tree.attributes.align : undefined
+
+				if (align !== undefined) state.displayAlign = align === "left" || align === "right" ? align : "center"
+
+				state.out += `<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${String(drawn.cx)}" cy="${String(drawn.cy)}"/><wp:docPr id="0" name=""/><a:formula${align === undefined ? "" : ' display="block"'} id="${id}" text="${escapeAttribute(formulaText(tree))}"/></wp:inline></w:drawing></w:r>`
+
+				return
+			}
+		} catch {
+			// Nesting past what the conversion's recursion holds: the equation's text.
+		}
+
+		const text = document.textContent(node)
+
+		if (text !== "") this.lossy.add("math")
+
+		this.text(text, state)
+	}
+
+	// What an equation's runs state (their first w:sz and w:rStyle), and whether it holds tracked changes: read
+	// without recursion, an equation nested however deep.
+	private mathFacts(node: number): {
+		readonly sz: number
+		readonly rStyle: number
+		readonly tracked: boolean
+	} {
+		const document = this.document
+		const end = document.end(node)
+		let sz = -1
+		let rStyle = -1
+		let tracked = false
+
+		for (let at = node + 1; at < document.count && document.start(at) < end; at++) {
+			if (document.kind(at) !== NodeKind.Element) continue
+			if (document.prefix(at) !== "w") continue
+
+			const local = document.localName(at)
+
+			if (local === "sz") {
+				if (sz < 0) sz = at
+			} else if (local === "rStyle") {
+				if (rStyle < 0) rStyle = at
+			} else if (local === "ins" || local === "del" || local === "moveFrom" || local === "moveTo") tracked = true
+		}
+
+		return { sz, rStyle, tracked }
+	}
+
+	// An equation's size in points: its runs' own, their character style's, or its paragraph's (style chain and
+	// document defaults); undefined when none states one.
+	private mathSize(node: number, facts: { readonly sz: number; readonly rStyle: number }): number | undefined {
+		const document = this.document
+		let value = facts.sz >= 0 ? document.attribute(facts.sz, "w:val") : undefined
+
+		if (value === undefined && facts.rStyle >= 0)
+			value = this.styles.chains.character(document.attribute(facts.rStyle, "w:val")).get("sz")?.attributes.get("val")
+
+		if (value === undefined) {
+			let paragraph = document.parent(node)
+
+			while (paragraph > 0 && !(document.localName(paragraph) === "p" && document.prefix(paragraph) === "w"))
+				paragraph = document.parent(paragraph)
+
+			const pPr = paragraph > 0 ? this.child(paragraph, "pPr") : -1
+			const styleId = pPr < 0 ? undefined : document.attribute(this.child(pPr, "pStyle"), "w:val")
+
+			value = this.styles.chains.paragraph(styleId).rPr.get("sz")?.attributes.get("val")
+		}
+
+		const halfPoints = Number(value ?? Number.NaN)
+
+		return Number.isFinite(halfPoints) && halfPoints >= 2 && halfPoints <= 3276 ? halfPoints / 2 : undefined
 	}
 
 	// --- Drawings ---
@@ -1923,18 +2184,24 @@ export class Lowering {
 		const saved = this.fields
 		const savedCode = this.codeFields
 		const pending = this.pendingBreak
+		// A text box's paragraphs are not the body's blocks: no table of contents is written around them.
+		const tocs = this.tocEvents
 		const blocks: string[] = []
 
 		this.fields = []
 		this.codeFields = 0
 		this.pendingBreak = undefined
+		this.tocEvents = undefined
 
-		for (let child = document.firstChildElement(content); child >= 0; child = document.nextSiblingElement(child))
-			this.block(child, blocks, () => undefined)
-
-		this.fields = saved
-		this.codeFields = savedCode
-		this.pendingBreak = pending
+		try {
+			for (let child = document.firstChildElement(content); child >= 0; child = document.nextSiblingElement(child))
+				this.block(child, blocks, () => undefined)
+		} finally {
+			this.fields = saved
+			this.codeFields = savedCode
+			this.pendingBreak = pending
+			this.tocEvents = tocs
+		}
 
 		return blocks.join("")
 	}
@@ -2023,6 +2290,8 @@ export class Lowering {
 		} finally {
 			this.tableDepth--
 			this.tableWidth = 0
+			// The index is closed before a streamed table, so an end inside it has nothing left to end.
+			this.tocEndDeferred = false
 		}
 	}
 
@@ -2040,6 +2309,7 @@ export class Lowering {
 		} finally {
 			this.tableDepth--
 			this.tableWidth = 0
+			this.tocEndDeferred = false
 		}
 	}
 

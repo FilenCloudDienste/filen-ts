@@ -4,8 +4,9 @@ import type { SliceClock } from "../slicing"
 import { Namespaces, NodeKind, XmlError, type XmlDocument } from "../xml/index"
 
 // settings.xml (ODF 1.3 Part 3 §3.10): LibreOffice's view settings, config:config-item-set "ooo:view-settings" →
-// "Views" → the first view's items and its per-sheet "Tables" map. Only what the sheet view shows is read; a
-// package without the stream, or a stream that does not read, has none.
+// "Views" → the first view's items and its per-sheet "Tables" map, and of its document settings
+// ("ooo:configuration-settings") whether it calculates automatically (AutoCalculate). Only what the sheet view shows
+// is read; a package without the stream, or a stream that does not read, has none.
 
 export interface OdsTableView {
 	readonly cursorCol: number
@@ -29,9 +30,11 @@ export interface OdsSettings {
 	readonly tables: ReadonlyMap<string, OdsTableView>
 	readonly showGrid: boolean
 	readonly headings: boolean
+	// LibreOffice's Data > Calculate > AutoCalculate; off, formulas wait for Recalculate (Excel's manual calculation).
+	readonly autoCalculate: boolean
 }
 
-const NONE: OdsSettings = { activeTable: undefined, tables: new Map(), showGrid: true, headings: true }
+const NONE: OdsSettings = { activeTable: undefined, tables: new Map(), showGrid: true, headings: true, autoCalculate: true }
 
 function children(document: XmlDocument, node: number): number[] {
 	const out: number[] = []
@@ -77,13 +80,17 @@ export async function readSettings(odf: OdfPackage, clock: SliceClock | undefine
 
 	if (settings === undefined) return NONE
 
+	const configuration = children(document, settings).find(
+		node => name(node) === "config:config-item-set" && configName(node) === "ooo:configuration-settings"
+	)
+	const autoCalculate = configuration === undefined || items(configuration).get("AutoCalculate")?.trim() !== "false"
 	const viewSet = children(document, settings).find(
 		node => name(node) === "config:config-item-set" && configName(node) === "ooo:view-settings"
 	)
 	const views = viewSet === undefined ? undefined : children(document, viewSet).find(node => configName(node) === "Views")
 	const view = views === undefined ? undefined : children(document, views).find(node => name(node) === "config:config-item-map-entry")
 
-	if (view === undefined) return NONE
+	if (view === undefined) return { ...NONE, autoCalculate }
 
 	const viewItems = items(view)
 	const tables = new Map<string, OdsTableView>()
@@ -122,6 +129,7 @@ export async function readSettings(odf: OdfPackage, clock: SliceClock | undefine
 		activeTable: viewItems.get("ActiveTable"),
 		tables,
 		showGrid: viewItems.get("ShowGrid") !== "false",
-		headings: viewItems.get("HasColumnRowHeaders") !== "false"
+		headings: viewItems.get("HasColumnRowHeaders") !== "false",
+		autoCalculate
 	}
 }

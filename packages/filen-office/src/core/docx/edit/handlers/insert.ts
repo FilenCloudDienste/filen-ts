@@ -57,9 +57,10 @@ function marksAt(state: EditorState, formats: FormatResolver): readonly Mark[] {
 
 // ---- breaks and characters -----------------------------------------------------------------------------
 
-// Word's Ctrl+Enter: a page break, and the text after it in a paragraph of its own on the next page.
-function pageBreak(context: StoryCommandContext): Transaction | null {
-	const tr = context.state.tr.replaceSelectionWith(nodes.break.create({ type: "page" }), true)
+// A page or column break, and the text after it in a paragraph of its own on the next page or column (Word's
+// Ctrl+Enter and Ctrl+Shift+Enter).
+function breakBefore(context: StoryCommandContext, type: "page" | "column"): Transaction | null {
+	const tr = context.state.tr.replaceSelectionWith(nodes.break.create({ type }), true)
 
 	return tr.split(tr.selection.from).scrollIntoView()
 }
@@ -453,6 +454,11 @@ export function autoLink(session: DocxEditorSession, pos: number): Transaction |
 
 // ---- handlers ------------------------------------------------------------------------------------------
 
+// Only the body breaks pages and columns, and not inside a table.
+function bodyBreakable(context: StoryCommandContext): boolean {
+	return insertable(context) && context.session.story.story.kind === "body" && !inCell(context.state)
+}
+
 function handler<T extends InsertCommand["type"]>(
 	run: (context: StoryCommandContext, command: Cmd<T>) => Transaction | true | null,
 	enabled: (context: StoryCommandContext) => boolean = insertable
@@ -464,11 +470,8 @@ export const INSERT_HANDLERS: FeatureHandlers = {
 	story: {
 		"link.set": handler(setLink),
 		"link.remove": handler(removeLink, context => insertable(context) && selectionHasLink(context.session, context.state)),
-		// Only the body breaks pages, and not inside a table.
-		"insert.pageBreak": handler(
-			pageBreak,
-			context => insertable(context) && context.session.story.story.kind === "body" && !inCell(context.state)
-		),
+		"insert.pageBreak": handler(context => breakBefore(context, "page"), bodyBreakable),
+		"insert.columnBreak": handler(context => breakBefore(context, "column"), bodyBreakable),
 		"insert.lineBreak": handler(lineBreak),
 		"insert.horizontalLine": handler(horizontalLine, insertable),
 		"insert.symbol": handler(symbol)

@@ -484,9 +484,21 @@ export interface TextParagraph {
 	readonly endSize: number
 }
 
+// A WordArt text warp (a:prstTxWarp): its preset (ST_TextShapeType) and the adjust values its a:avLst writes
+// (a:gd fmla "val n").
+export interface TextWarp {
+	readonly preset: string
+	readonly adjust: ReadonlyMap<string, number>
+}
+
 export type DrawingText =
-	// Rich text the drawing carries itself (DrawingML a:txBody, chart text).
-	| { readonly kind: "body"; readonly body: TextBodyProps; readonly paragraphs: readonly TextParagraph[] }
+	// Rich text the drawing carries itself (DrawingML a:txBody, chart text), warped when `warp` is set.
+	| {
+			readonly kind: "body"
+			readonly body: TextBodyProps
+			readonly paragraphs: readonly TextParagraph[]
+			readonly warp?: TextWarp
+	  }
 	// A story the host lays out (a WordprocessingML text box): `story` is the caller's reference.
 	| { readonly kind: "story"; readonly body: TextBodyProps; readonly story: number }
 	// Positioned text (metafile text output): `run` drawn on the baseline through the item's local origin.

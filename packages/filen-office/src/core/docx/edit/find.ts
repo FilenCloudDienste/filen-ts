@@ -1,8 +1,16 @@
-import { Fragment, Slice, type Node } from "prosemirror-model"
+import { Fragment, Slice, type Mark, type Node } from "prosemirror-model"
 import { closeHistory } from "prosemirror-history"
 import { TextSelection, type EditorState, type Transaction } from "prosemirror-state"
+import { ReplaceStep } from "prosemirror-transform"
 import { nfcWithMap, type NfcText } from "../../text/nfc"
-import { findPattern, type DocxFindPatternOptions } from "../findPattern"
+import {
+	FindChar,
+	findPattern,
+	findSpansParagraphs,
+	replacementPieces,
+	type DocxFindPatternOptions,
+	type ReplacementPiece
+} from "../findPattern"
 import { controlAround, controlOf, typeable } from "../forms/controls"
 import { controlSpans } from "../forms/positions"
 import { sessionOfDoc } from "../forms/sessions"
@@ -15,11 +23,14 @@ import type { DocxEditorSession } from "./session"
 
 // Find and replace in a story being edited, on the editing document itself (the viewer's find runs on laid-out
 // pages, whose offsets a replace cannot use). Text is searched paragraph by paragraph: an inline atom counts as
-// one character that matches nothing, so a match never spans a field, a tab or a drawing, and string offsets
-// are document positions. Text is compared in NFC (as the viewer's find does), matches widened back to
-// whole characters. Locked blocks are not searched (nothing in them can be replaced). Replacing leaves matches
-// in content controls whose content cannot be typed into (locked, a checkbox...) as they are, as Word does, and
-// those in deleted text (which stays as it is).
+// one character, its FindChar stand-in (a tab, a break, a note reference, a graphic; anything else matched by no
+// query), so string offsets are document positions. A pattern that can match a paragraph mark (^p) searches
+// each run of consecutive paragraphs in one container as one text, a paragraph mark between each two. Text is
+// compared in NFC (as the viewer's find does), matches widened back to whole characters. Locked blocks are not
+// searched (nothing in them can be replaced). Replacing leaves matches in content controls whose content cannot
+// be typed into (locked, a checkbox...) as they are, as Word does, and those in deleted text (which stays as it
+// is). A replacement's special characters insert tabs, breaks and paragraph breaks, its groups the matched
+// content (formatting and objects kept).
 
 export type StoryFindOptions = DocxFindPatternOptions
 
@@ -30,10 +41,30 @@ export interface StoryMatch {
 	readonly to: number
 }
 
-// Stands for an inline atom in a paragraph's text: one position, matched by no query (a lone surrogate).
-const ATOM = "\uDFFF"
 const nodes = docxSchema.nodes
 const marks = docxSchema.marks
+
+// What an inline atom counts as in a paragraph's text.
+function leafChar(node: Node): string {
+	switch (node.type) {
+		case nodes.tab:
+			return FindChar.tab
+		case nodes.break:
+			return node.attrs["type"] === "page"
+				? FindChar.pageBreak
+				: node.attrs["type"] === "column"
+					? FindChar.columnBreak
+					: FindChar.lineBreak
+		case nodes.hyphen:
+			return node.attrs["soft"] === true ? FindChar.softHyphen : FindChar.noBreakHyphen
+		case nodes.note_ref:
+			return node.attrs["kind"] === "endnote" ? FindChar.endnote : FindChar.footnote
+		case nodes.drawing:
+			return FindChar.graphic
+		default:
+			return FindChar.other
+	}
+}
 
 // Paragraph text by node (nodes are immutable: an edited paragraph is a new node), shared by every search.
 const texts = new WeakMap<Node, NfcText>()
@@ -42,7 +73,7 @@ function paragraphText(node: Node): NfcText {
 	let text = texts.get(node)
 
 	if (text === undefined) {
-		text = nfcWithMap(node.textBetween(0, node.content.size, undefined, ATOM))
+		text = nfcWithMap(node.textBetween(0, node.content.size, undefined, leafChar))
 		texts.set(node, text)
 	}
 
@@ -50,7 +81,7 @@ function paragraphText(node: Node): NfcText {
 }
 
 function searchKey(query: string, options: StoryFindOptions): string {
-	return `${query}\u0000${String(options.caseSensitive === true)}\u0000${String(options.wholeWord === true)}`
+	return `${query}\u0000${String(options.caseSensitive === true)}\u0000${String(options.wholeWord === true)}\u0000${options.syntax ?? "literal"}`
 }
 
 // Matches a find shows at most (a counter shows "10,000+" beyond).
@@ -212,6 +243,12 @@ function collect<T extends StoryMatch>(
 	out: T[],
 	make: (from: number, to: number) => T
 ): void {
+	if (findSpansParagraphs(pattern)) {
+		collectAcross(doc, pattern, limit, out, make)
+
+		return
+	}
+
 	const count = doc.childCount
 	let pos = 0
 
@@ -227,28 +264,438 @@ function collect<T extends StoryMatch>(
 	}
 }
 
-// Whether a match still covers text equal to the query (the document may have changed since it was found).
-export function matchHolds(doc: Node, match: StoryMatch, query: string, options: StoryFindOptions = {}): boolean {
-	if (match.to > doc.content.size || match.from >= match.to) return false
+// Consecutive paragraphs of one container, searched as one text with a paragraph mark between each two.
+interface RunPiece {
+	readonly text: NfcText
+	// Where the paragraph's content starts, and its size.
+	readonly start: number
+	readonly size: number
+	// Where its text starts in the run's.
+	readonly base: number
+}
+
+interface Run {
+	readonly text: string
+	readonly pieces: readonly RunPiece[]
+}
+
+function runOf(paragraphs: readonly { readonly node: Node; readonly start: number }[]): Run {
+	const texts: string[] = []
+	const pieces: RunPiece[] = []
+	let base = 0
+
+	for (const { node, start } of paragraphs) {
+		const text = paragraphText(node)
+
+		pieces.push({ text, start, size: node.content.size, base })
+		texts.push(text.text)
+		base += text.text.length + 1
+	}
+
+	return { text: texts.join(FindChar.paragraph), pieces }
+}
+
+// The piece holding run offset `at` (its text or the paragraph mark after it), looked for from piece `hint` on.
+function pieceAt(pieces: readonly RunPiece[], at: number, hint: number): number {
+	let k = hint
+
+	while (k + 1 < pieces.length && (pieces[k + 1]?.base ?? Number.POSITIVE_INFINITY) <= at) k++
+
+	return k
+}
+
+// The document position run offset `at` starts at (the paragraph mark: the end of its paragraph's content).
+function startOf(run: Run, k: number, at: number): number {
+	const piece = run.pieces[k] as RunPiece
+	const local = at - piece.base
+	const { text, starts } = piece.text
+
+	return local >= text.length ? piece.start + piece.size : piece.start + (starts === null ? local : (starts[local] ?? local))
+}
+
+// The document position just past run offset `at` (a paragraph mark: up to the next paragraph's content).
+function endOf(run: Run, k: number, at: number): number {
+	const piece = run.pieces[k] as RunPiece
+	const local = at - piece.base
+	const { text, ends } = piece.text
+
+	if (local >= text.length) return run.pieces[k + 1]?.start ?? piece.start + piece.size
+
+	return piece.start + (ends === null ? local + 1 : (ends[local] ?? local + 1))
+}
+
+// The document range of run offsets [start, end).
+function rangeOf(run: Run, start: number, end: number, hint = 0): StoryMatch & { readonly first: number; readonly last: number } {
+	const first = pieceAt(run.pieces, start, hint)
+	const last = pieceAt(run.pieces, end - 1, first)
+
+	return { from: startOf(run, first, start), to: endOf(run, last, end - 1), first, last }
+}
+
+function scanRun<T extends StoryMatch>(run: Run, pattern: RegExp, limit: number, out: T[], make: (from: number, to: number) => T): void {
+	let k = 0
+
+	pattern.lastIndex = 0
+
+	for (let match = pattern.exec(run.text); match !== null && out.length < limit; match = pattern.exec(run.text)) {
+		if (match[0].length === 0) {
+			pattern.lastIndex++
+
+			continue
+		}
+
+		const range = rangeOf(run, match.index, match.index + match[0].length, k)
+
+		k = range.first
+		out.push(make(range.from, range.to))
+	}
+}
+
+// Every match of a pattern that can match a paragraph mark: each container's runs of consecutive paragraphs
+// searched as one text (a table, a locked block or anything else not a paragraph ends a run).
+function collectAcross<T extends StoryMatch>(
+	doc: Node,
+	pattern: RegExp,
+	limit: number,
+	out: T[],
+	make: (from: number, to: number) => T
+): void {
+	const walk = (container: Node, contentStart: number): void => {
+		let paragraphs: { node: Node; start: number }[] = []
+		const flush = (): void => {
+			if (paragraphs.length > 0 && out.length < limit) scanRun(runOf(paragraphs), pattern, limit, out, make)
+
+			paragraphs = []
+		}
+
+		container.forEach((child, offset) => {
+			if (out.length >= limit) return
+
+			const pos = contentStart + offset
+
+			if (child.isTextblock) {
+				paragraphs.push({ node: child, start: pos + 1 })
+
+				return
+			}
+
+			flush()
+
+			if (child.type !== nodes.locked_block && !child.isLeaf) walk(child, pos + 1)
+		})
+
+		flush()
+	}
+
+	walk(doc, 0)
+}
+
+// A pattern matching only where it starts, with its groups' ranges.
+const stickies = new WeakMap<RegExp, RegExp>()
+
+function stickyOf(pattern: RegExp): RegExp {
+	let sticky = stickies.get(pattern)
+
+	if (sticky === undefined) {
+		sticky = new RegExp(pattern.source, `${pattern.flags.replace("g", "")}dy`)
+		stickies.set(pattern, sticky)
+	}
+
+	return sticky
+}
+
+// The NFC offset of original offset `offset` in a paragraph's text, or -1 when it falls inside a character.
+function nfcOffset(text: NfcText, offset: number, size: number): number {
+	if (text.starts === null || offset >= size) return offset >= size ? text.text.length : offset
+
+	const starts = text.starts
+	let low = 0
+	let high = starts.length
+
+	while (low < high) {
+		const middle = (low + high) >>> 1
+
+		if ((starts[middle] ?? 0) < offset) low = middle + 1
+		else high = middle
+	}
+
+	return starts[low] === offset ? low : -1
+}
+
+// A match as it stands in `doc`: the pattern found exactly over it, with the run it was found in, so what is
+// around it is judged as a search does (a pattern within paragraphs: the match's paragraphs, whole; one across
+// them: the whole run of consecutive paragraphs holding it, as collectAcross() searched).
+interface Matched {
+	readonly found: RegExpExecArray
+	readonly run: Run
+}
+
+// The last run of consecutive paragraphs built for a container (nodes are immutable) with where its first
+// paragraph's content starts, so matching the matches of one run (in document order) joins its text once.
+const containerRuns = new WeakMap<Node, { readonly first: number; readonly run: Run }>()
+
+// The run of consecutive paragraphs holding child `index` of `container`, which is at `pos`.
+function runAround(container: Node, index: number, pos: number): Run {
+	const cached = containerRuns.get(container)
+
+	if (cached !== undefined && cached.run.pieces[index - cached.first]?.start === pos + 1) return cached.run
+
+	let first = index
+	let start = pos
+
+	while (first > 0 && container.child(first - 1).isTextblock) {
+		first--
+		start -= container.child(first).nodeSize
+	}
+
+	const paragraphs: { node: Node; start: number }[] = []
+
+	for (let k = first; k < container.childCount; k++) {
+		const node = container.child(k)
+
+		if (!node.isTextblock) break
+
+		paragraphs.push({ node, start: start + 1 })
+		start += node.nodeSize
+	}
+
+	const run = runOf(paragraphs)
+
+	containerRuns.set(container, { first, run })
+
+	return run
+}
+
+function matchAt(doc: Node, match: StoryMatch, pattern: RegExp): Matched | null {
+	if (match.from < 0 || match.to > doc.content.size || match.from >= match.to) return null
 
 	const $from = doc.resolve(match.from)
 
-	if (!$from.parent.isTextblock || $from.end() < match.to) return false
+	if (!$from.parent.isTextblock || $from.depth === 0) return null
 
+	const depth = $from.depth
+	const container = $from.node(depth - 1)
+	let run: Run
+	let k = 0
+
+	if (findSpansParagraphs(pattern)) {
+		run = runAround(container, $from.index(depth - 1), $from.before(depth))
+
+		// The match's paragraph's piece.
+		const start = $from.start()
+		let high = run.pieces.length - 1
+
+		while (k < high) {
+			const middle = (k + high) >>> 1
+
+			if ((run.pieces[middle]?.start ?? 0) < start) k = middle + 1
+			else high = middle
+		}
+	} else {
+		const paragraphs: { node: Node; start: number }[] = []
+		let pos = $from.before(depth)
+
+		for (let index = $from.index(depth - 1); index < container.childCount; index++) {
+			const node = container.child(index)
+
+			if (!node.isTextblock || pos + 1 > match.to) break
+
+			paragraphs.push({ node, start: pos + 1 })
+			pos += node.nodeSize
+		}
+
+		run = runOf(paragraphs)
+	}
+
+	const piece = run.pieces[k]
+
+	if (piece === undefined) return null
+
+	const local = nfcOffset(piece.text, match.from - piece.start, piece.size)
+
+	if (local < 0) return null
+
+	const at = piece.base + local
+	const sticky = stickyOf(pattern)
+
+	sticky.lastIndex = at
+
+	const found = sticky.exec(run.text)
+
+	if (found === null || found[0].length === 0 || rangeOf(run, at, at + found[0].length, k).to !== match.to) return null
+
+	return { found, run }
+}
+
+// Whether a match still covers text the query matches (the document may have changed since it was found).
+export function matchHolds(doc: Node, match: StoryMatch, query: string, options: StoryFindOptions = {}): boolean {
 	const pattern = findPattern(query, options)
 
-	if (pattern === null) return false
+	return pattern !== null && matchAt(doc, match, pattern) !== null
+}
 
-	const text = nfcWithMap(doc.textBetween(match.from, match.to, undefined, ATOM)).text
-	// A whole word is judged with the character on either side (two units: a surrogate pair is whole).
-	const before = options.wholeWord === true ? doc.textBetween(Math.max($from.start(), match.from - 2), match.from, undefined, ATOM) : ""
-	const after = options.wholeWord === true ? doc.textBetween(match.to, Math.min($from.end(), match.to + 2), undefined, ATOM) : ""
+// A replacement's text as inline nodes in `set` (stand-ins as tabs, breaks and hyphens; objects it cannot make
+// left out), split at its paragraph marks into the paragraphs' contents.
+function textSegments(text: string, set: readonly Mark[], segments: Node[][]): void {
+	let plain = ""
+	let segment = segments[segments.length - 1] as Node[]
+	const flush = (): void => {
+		if (plain.length > 0) segment.push(docxSchema.text(plain, set))
 
-	pattern.lastIndex = before.length
+		plain = ""
+	}
 
-	const found = pattern.exec(before + text + after)
+	for (const char of text) {
+		let atom: Node | undefined
 
-	return found !== null && found.index === before.length && found[0].length === text.length
+		switch (char) {
+			case FindChar.paragraph:
+				flush()
+				segment = []
+				segments.push(segment)
+
+				continue
+			case FindChar.tab:
+				atom = nodes.tab.create(null, null, set)
+
+				break
+			case FindChar.lineBreak:
+				atom = nodes.break.create({ type: "textWrapping" }, null, set)
+
+				break
+			case FindChar.pageBreak:
+				atom = nodes.break.create({ type: "page" }, null, set)
+
+				break
+			case FindChar.columnBreak:
+				atom = nodes.break.create({ type: "column" }, null, set)
+
+				break
+			case FindChar.softHyphen:
+				atom = nodes.hyphen.create({ soft: true }, null, set)
+
+				break
+			case FindChar.noBreakHyphen:
+				atom = nodes.hyphen.create({ soft: false }, null, set)
+
+				break
+			default: {
+				const code = char.charCodeAt(0)
+
+				// An object's stand-in: nothing a text can give back.
+				if (char.length === 1 && code >= 0xdc00 && code <= 0xdfff) continue
+
+				plain += char
+
+				continue
+			}
+		}
+
+		flush()
+		segment.push(atom)
+	}
+
+	flush()
+}
+
+// The formatting a replacement takes: the match's first character's (its paragraph mark's: what is before it).
+function marksAt(doc: Node, from: number): readonly Mark[] {
+	const $from = doc.resolve(from)
+
+	return $from.parent.isTextblock && from < $from.end() ? doc.resolve(from + 1).marks() : $from.marks()
+}
+
+// What a match is replaced with, as the contents of the paragraphs it makes (more than one: paragraph breaks
+// between them): text in the match's formatting, a group as the document holds it (within one paragraph: its
+// formatting and objects kept; else its text). `matched`: the match as it stands (its groups).
+function replacementSegments(doc: Node, match: StoryMatch, pieces: readonly ReplacementPiece[], matched: Matched | null): Node[][] {
+	const set = marksAt(doc, match.from)
+	const segments: Node[][] = [[]]
+
+	for (const piece of pieces) {
+		if (typeof piece === "string") {
+			textSegments(piece, set, segments)
+
+			continue
+		}
+
+		const span = matched?.found.indices?.[piece]
+
+		if (matched === null || span === undefined || span[1] <= span[0]) continue
+
+		const range = rangeOf(matched.run, span[0], span[1])
+		const piece0 = matched.run.pieces[range.first] as RunPiece
+
+		if (range.first === range.last && span[1] - piece0.base <= piece0.text.text.length) {
+			const segment = segments[segments.length - 1] as Node[]
+
+			doc.slice(range.from, range.to).content.forEach(node => {
+				segment.push(node)
+			})
+		} else textSegments(matched.run.text.slice(span[0], span[1]), set, segments)
+	}
+
+	return segments
+}
+
+function sizeOf(segment: readonly Node[]): number {
+	let size = 0
+
+	for (const node of segment) size += node.nodeSize
+
+	return size
+}
+
+// The paragraph a match ends in when it starts in a sibling one (the replace joins them), else null.
+function endParagraph(doc: Node, match: StoryMatch): Node | null {
+	const $from = doc.resolve(match.from)
+	const $to = doc.resolve(match.to)
+
+	return $to.parent !== $from.parent &&
+		$to.parent.isTextblock &&
+		$to.depth === $from.depth &&
+		$from.sharedDepth(match.to) === $from.depth - 1
+		? $to.parent
+		: null
+}
+
+// Steps applySegments() makes (each copies the document's spine and keeps a document in the transaction).
+function stepsOf(segments: readonly (readonly Node[])[]): number {
+	let steps = 1
+
+	for (let k = 1; k < segments.length; k++) steps += (segments[k] ?? []).length > 0 ? 2 : 1
+
+	return steps
+}
+
+// Replaces a match with `segments` (see replacementSegments()): its content, a paragraph split for each break.
+// The last paragraph keeps the properties (attrs and node marks) of the one the match ends in, as Word keeps
+// the following paragraph's mark.
+function applySegments(tr: Transaction, match: StoryMatch, segments: readonly (readonly Node[])[]): void {
+	const first = segments[0] ?? []
+	const end = segments.length > 1 ? endParagraph(tr.doc, match) : null
+
+	if (first.length === 0) tr.delete(match.from, match.to)
+	else tr.replaceWith(match.from, match.to, first)
+
+	let pos = match.from + sizeOf(first)
+
+	for (let k = 1; k < segments.length; k++) {
+		const segment = segments[k] ?? []
+
+		if (end !== null && k === segments.length - 1) {
+			const before = tr.doc.resolve(pos).parent.copy()
+
+			tr.step(new ReplaceStep(pos, pos, new Slice(Fragment.fromArray([before, end.copy()]), 1, 1), true))
+		} else tr.split(pos)
+
+		pos += 2
+
+		if (segment.length > 0) {
+			tr.insert(pos, segment)
+			pos += sizeOf(segment)
+		}
+	}
 }
 
 // What a node holds, for Replace All: a content control or a block keeping rules of its own (LOCKS: taken out
@@ -324,14 +771,26 @@ function replaceableIn(part: StoryPart | undefined, block: Node, offset: number,
 	return true
 }
 
+// Whether a match (perhaps across top-level blocks) is replaceable: each block's part of it.
 function replaceable(part: StoryPart | undefined, doc: Node, match: StoryMatch): boolean {
-	const { node, offset } = doc.childAfter(match.from)
+	const { index, offset } = doc.childAfter(match.from)
+	let pos = offset
 
-	return node !== null && replaceableIn(part, node, offset + 1, match)
+	for (let k = index; k < doc.childCount && pos < match.to; k++) {
+		const node = doc.child(k)
+		const inner = { from: Math.max(match.from, pos + 1), to: Math.min(match.to, pos + node.nodeSize - 1) }
+
+		if (inner.from < inner.to && !replaceableIn(part, node, pos + 1, inner)) return false
+
+		pos += node.nodeSize
+	}
+
+	return index < doc.childCount
 }
 
-// Replaces matches (each keeping the formatting where it starts) in one step of the undo history; null when
-// none still holds. Matches are applied from the end, so earlier positions stay valid.
+// Replaces matches (each keeping the formatting where it starts, see replacementPieces() for what the
+// replacement can hold) in one step of the undo history; null when none still holds. Matches are applied from
+// the end, so earlier positions stay valid.
 export function replaceMatches(
 	state: EditorState,
 	matches: readonly StoryMatch[],
@@ -339,6 +798,11 @@ export function replaceMatches(
 	replacement: string,
 	options: StoryFindOptions = {}
 ): Transaction | null {
+	const pattern = findPattern(query, options)
+
+	if (pattern === null) return null
+
+	const pieces = replacementPieces(replacement, options.syntax)
 	const tr = state.tr
 	const sorted = [...matches].sort((a, b) => b.from - a.from)
 	let last = Number.POSITIVE_INFINITY
@@ -347,13 +811,13 @@ export function replaceMatches(
 
 	for (const match of sorted) {
 		// Overlapping matches (a query found again inside itself) are replaced once.
-		if (match.to > last || !matchHolds(state.doc, match, query, options) || !replaceable(part, state.doc, match)) continue
+		if (match.to > last) continue
 
-		const marks = state.doc.resolve(match.from + 1).marks()
+		const matched = matchAt(state.doc, match, pattern)
 
-		if (replacement.length === 0) tr.delete(match.from, match.to)
-		else tr.replaceWith(match.from, match.to, docxSchema.text(replacement, marks))
+		if (matched === null || !replaceable(part, state.doc, match)) continue
 
+		applySegments(tr, match, replacementSegments(state.doc, match, pieces, matched))
 		last = match.from
 	}
 
@@ -367,11 +831,6 @@ function pushInline(out: Node[], node: Node): void {
 	if (last?.isText === true && node.isText && last.sameMarkup(node))
 		out[out.length - 1] = docxSchema.text(`${last.text ?? ""}${node.text ?? ""}`, last.marks)
 	else out.push(node)
-}
-
-// A replacement: its text with the formatting where its match starts (`pos` in `node`'s content).
-function replacementText(node: Node, pos: number, replacement: string): Node {
-	return docxSchema.text(replacement, node.resolve(pos + 1).marks())
 }
 
 // Unchanged content (positions) between two blocks with matches past which they are replaced apart: a replace
@@ -445,7 +904,7 @@ function plannedMatches(
 		for (let match = matches[k]; match !== undefined && match.from < end; match = matches[++k]) {
 			flags ??= holdingsOf(child)
 
-			if (flags !== 0 && !replaceableIn(part, child, pos + 1, match)) continue
+			if (match.to > end - 1 ? !replaceable(part, doc, match) : flags !== 0 && !replaceableIn(part, child, pos + 1, match)) continue
 			if (allowed !== undefined && !allowed(match)) continue
 
 			out.push(match)
@@ -515,7 +974,7 @@ interface Recorded {
 }
 
 // What match `k` is replaced with (`node` the paragraph holding it, its content at `start`); undefined deletes it.
-export type ReplacementOf = (k: number, node: Node, start: number) => Node | undefined
+export type ReplacementOf = (k: number, node: Node, start: number) => Node | readonly Node[] | undefined
 
 // Builds Replace All's steps over the matches it was given (in document order, all replaceable).
 class ReplaceAllPlan {
@@ -826,22 +1285,68 @@ export function replaceAll(
 ): ReplaceAllResult | null {
 	const doc = state.doc
 	const session = sessionOfDoc(doc)
+	const pattern = findPattern(query, options)
 	const found = findInStory(doc, query, options, Number.POSITIVE_INFINITY)
 
-	if (found.length === 0) return null
+	if (pattern === null || found.length === 0) return null
 
 	const matches = plannedMatches(session?.story.part, doc, found, session)
 
 	if (matches.length === 0) return { refused: "unreplaceable" }
 
-	const tr = replaceInFewSteps(state, matches, (k, node, start) =>
-		replacement.length > 0 ? replacementText(node, (matches[k] as StoryMatch).from - start, replacement) : undefined
-	)
+	const pieces = replacementPieces(replacement, options.syntax)
+	const grouped = pieces.some(piece => typeof piece === "number")
+	const segmentsOf = (k: number): Node[][] => {
+		const match = matches[k] as StoryMatch
+
+		return replacementSegments(doc, match, pieces, grouped ? matchAt(doc, match, pattern) : null)
+	}
+	const splits = findSpansParagraphs(pattern) || pieces.some(piece => typeof piece === "string" && piece.includes(FindChar.paragraph))
+	const tr = splits
+		? replaceApart(state, matches, segmentsOf)
+		: replaceInFewSteps(state, matches, k => {
+				const [content] = segmentsOf(k)
+
+				return content === undefined || content.length === 0 ? undefined : content
+			})
 
 	if (tr === "tooLarge") return { refused: "tooLarge" }
 
 	// Its own undo step: typing after it never joins it.
 	return tr === null ? { refused: "unreplaceable" } : { tr: closeHistory(tr), count: matches.length }
+}
+
+// Replaces `matches` (in document order, apart) each on its own steps, from the end: what replaces in few steps
+// cannot build (a match across paragraphs, a replacement splitting one). "tooLarge" when the steps would copy past
+// MAX_COPIED_SLOTS.
+function replaceApart(
+	state: EditorState,
+	matches: readonly StoryMatch[],
+	segmentsOf: (k: number) => Node[][]
+): Transaction | "tooLarge" | null {
+	const doc = state.doc
+	const all: Node[][][] = []
+	let copied = 0
+
+	for (const [k, match] of matches.entries()) {
+		const $from = doc.resolve(match.from)
+		const segments = segmentsOf(k)
+		let spine = doc.childCount
+
+		for (let depth = 0; depth < $from.depth; depth++) spine += $from.node(depth).childCount
+
+		copied += spine * stepsOf(segments)
+
+		if (copied > MAX_COPIED_SLOTS) return "tooLarge"
+
+		all.push(segments)
+	}
+
+	const tr = state.tr
+
+	for (let k = matches.length - 1; k >= 0; k--) applySegments(tr, matches[k] as StoryMatch, all[k] as Node[][])
+
+	return tr.docChanged ? tr : null
 }
 
 // Selects a match (as Word's find does), or null when it no longer lies in the document.

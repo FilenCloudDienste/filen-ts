@@ -28,7 +28,7 @@ import { applyTransition } from "./apply/transition"
 // notes slide, its comments), or the whole node. On a slide, `node` means only add, duplicate, restore and setLayout: a whole-p:sld rewrite.
 export type Dirt =
 	| { readonly kind: "xfrm" }
-	| { readonly kind: "props"; readonly group: "geometry" | "fill" | "ln" | "effects" | "bodyPr" | "style" }
+	| { readonly kind: "props"; readonly group: "geometry" | "fill" | "ln" | "effects" | "bevel" | "bodyPr" | "style" }
 	| { readonly kind: "text" }
 	| {
 			readonly kind: "slidePart"
@@ -42,7 +42,7 @@ export type Touch =
 	| { readonly kind: "slide"; readonly slide: SlideRef; readonly dirt: Dirt }
 	| {
 			readonly kind: "presentation"
-			readonly what: "slideList" | "sections" | "customShows" | "size" | "defaults" | "show" | "authors" | "layoutList"
+			readonly what: "slideList" | "sections" | "customShows" | "size" | "defaults" | "show" | "authors" | "layoutList" | "themes"
 	  }
 	| { readonly kind: "part"; readonly part: string; readonly change: "added" | "removed" | "changed" }
 

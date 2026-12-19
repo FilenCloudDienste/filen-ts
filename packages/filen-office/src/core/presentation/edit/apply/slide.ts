@@ -12,14 +12,16 @@ import {
 	type Section,
 	type ShapeNode,
 	type SlideNode,
-	type SlideRef
+	type SlideRef,
+	type TextBody
 } from "../../model"
 import type { ApplyContext, ApplyFamily, ApplyResult, Dirt, Touch } from "../apply"
 import { cloneModel, findShape, sameDigest } from "../changes"
 import { holdDiagramCopies } from "./smartart"
-import { designReadingOf } from "./design"
+import { designReadingOf, importDesigns, importDesignTouches } from "./design"
 import { heldChart, isHeldChart } from "./chart"
-import { namesLostImage, reinstateInsertedImage, reviveWrittenImage, writtenImagesBack } from "./picture"
+import { namesLostImage, registerInsertedImage, reinstateInsertedImage, reviveWrittenImage, writtenImagesBack } from "./picture"
+import { withDeckIds } from "../portable"
 import {
 	partRemoval,
 	planDelete,
@@ -29,7 +31,7 @@ import {
 	type PartOf,
 	type ReferenceFacts
 } from "../integrity"
-import type { DeckOp, ImportedSlide, NotesOp, OpOf, RawPart, SlideOp } from "../ops"
+import type { DeckOp, ImportedSlide, NotesOp, OpOf, PortableSlide, RawPart, SlideOp } from "../ops"
 import { applyNotes } from "./notes"
 import { moveLock, replacingDelete, restoringProps, type SourceReading } from "./shape"
 import { withGluedEnds } from "./connectors"
@@ -697,44 +699,182 @@ export function importLayout(deck: Deck, wanted: ImportedSlide["layout"], at: nu
 // the op as applied: a redo makes them under the same refs.
 const IMPORT_NOTES = new WeakMap<object, readonly NotesOp[]>()
 
-function importSlides(deck: Deck, op: OpOf<"slide"> & { kind: "import" }, context: SlideSourceReading): ApplyResult<typeof op> {
-	if (op.slides.length === 0 || (op.refs !== undefined && op.refs.length !== op.slides.length)) return refused("malformed", "import")
-	if (deck.format !== "pptx" || context.importSlide === undefined) return refused("unsupported", "slides of another deck")
+// What an import reads before it changes the deck: each slide's nodes (the slide first) under its ref and layout, and
+// what its masters' import (Keep Source Formatting) holds.
+interface ImportRead {
+	readonly slides: readonly { readonly ref: SlideRef; readonly layout: SlideRef; readonly nodes: readonly SlideNode[] }[]
+	readonly designs: Exclude<ReturnType<typeof importDesigns>, Refused> | undefined
+	// Each pasted slide's ref by the ref its deck gave it, where the op says (ops.ts PortableSlide.from).
+	readonly jumps?: ReadonlyMap<SlideRef, SlideRef>
+}
 
-	const at = Math.max(0, Math.min(op.at, deck.slides.length))
-	const read: { readonly ref: SlideRef; readonly layout: SlideRef; readonly nodes: readonly SlideNode[] }[] = []
+// A slide's ref in the import: the one the op as applied gave it while free, else a new one.
+function importRef(
+	deck: Deck,
+	op: OpOf<"slide"> & { kind: "import" },
+	k: number,
+	taken: Set<SlideRef>,
+	context: SlideSourceReading
+): SlideRef {
+	const wanted = op.refs?.[k]
+	let ref = wanted !== undefined && !taken.has(wanted) ? freshRef(deck, wanted, context) : context.newSlideRef()
+
+	while (taken.has(ref) || deck.nodes.has(ref)) ref = context.newSlideRef()
+
+	taken.add(ref)
+
+	return ref
+}
+
+// The layout a slide of the import takes on this deck's masters: the op's as applied, else importLayout's.
+function importedLayout(deck: Deck, op: OpOf<"slide"> & { kind: "import" }, k: number, at: number): SlideRef | undefined {
+	const given = op.layouts?.[k]
+
+	return given !== undefined && deck.nodes.get(given)?.kind === "layout" ? given : importLayout(deck, op.slides[k]?.layout ?? {}, at)
+}
+
+// PresentationML slides: their parts read under this deck's layouts (or, with their designs, their own masters').
+function readImported(deck: Deck, op: OpOf<"slide"> & { kind: "import" }, context: SlideSourceReading, at: number): ImportRead | Refused {
+	if (deck.format !== "pptx" || context.importSlide === undefined || op.slides.some(slide => slide.portable !== undefined))
+		return refused("unsupported", "slides of another deck")
+
+	// Their own masters first (Keep Source Formatting), so each slide takes its own layout among them.
+	const designs = importDesigns(deck, op, context)
+
+	if (isRefused(designs)) return designs
+
+	const keepSource = (op.designs?.length ?? 0) > 0
+	const failed = (refusal: Refused): Refused => {
+		designs.rollback()
+
+		return refusal
+	}
+	const slides: ImportRead["slides"][number][] = []
 	const taken = new Set<SlideRef>()
 
-	// Read first, all or nothing: a refusal leaves the deck as it was.
 	for (const [k, entry] of op.slides.entries()) {
-		const given = op.layouts?.[k]
-		const layout = given !== undefined && deck.nodes.get(given)?.kind === "layout" ? given : importLayout(deck, entry.layout, at)
+		const own = keepSource ? designs.layoutOf(entry.design) : undefined
 
-		if (layout === undefined) return refused("notFound", "a layout for the pasted slide")
+		if (keepSource && own === undefined) return failed(refused("malformed", "a pasted slide without its master"))
 
-		const wanted = op.refs?.[k]
-		let ref = wanted !== undefined && !taken.has(wanted) ? freshRef(deck, wanted, context) : context.newSlideRef()
+		const layout = own ?? importedLayout(deck, op, k, at)
 
-		while (taken.has(ref) || deck.nodes.has(ref)) ref = context.newSlideRef()
+		if (layout === undefined) return failed(refused("notFound", "a layout for the pasted slide"))
 
-		taken.add(ref)
-
+		const ref = importRef(deck, op, k, taken, context)
 		const nodes = context.importSlide(ref, entry.parts, layout)
 
-		if (isRefused(nodes)) return nodes
-		if (nodes[0] === undefined) return refused("malformed", "a pasted slide without its part")
+		if (isRefused(nodes)) return failed(nodes)
+		if (nodes[0] === undefined) return failed(refused("malformed", "a pasted slide without its part"))
 
-		read.push({ ref, layout, nodes })
+		slides.push({ ref, layout, nodes })
+	}
+
+	return { slides, designs }
+}
+
+// ODP pages of another ODP deck (ops.ts PortableSlide): each a new page on this deck's matching layout with the
+// shapes, background, transition, animations and visibility it came with, the header and footer of the page it
+// follows; its pictures this deck's inserted images (one for each image the op carries, the same again on a redo while
+// held), its jumps to a page pasted with it that page's copy (portable.ts withDeckIds).
+function readPortable(deck: Deck, op: OpOf<"slide"> & { kind: "import" }, context: SlideSourceReading, at: number): ImportRead | Refused {
+	if ((op.designs?.length ?? 0) > 0) return refused("unsupported", "the masters of another deck's pages")
+
+	const taken = new Set<SlideRef>()
+	const neighbour = deck.slides[at - 1] ?? deck.slides[at]
+	const placed: { readonly portable: PortableSlide; readonly ref: SlideRef; readonly layout: SlideRef }[] = []
+	const jumps = new Map<SlideRef, SlideRef>()
+
+	for (const [k, entry] of op.slides.entries()) {
+		const portable = entry.portable
+
+		if (portable === undefined) return refused("unsupported", "slides of another deck")
+
+		const layout = importedLayout(deck, op, k, at)
+
+		if (layout === undefined || deck.nodes.get(layout)?.kind !== "layout") return refused("notFound", "a layout for the pasted slide")
+
+		const ref = importRef(deck, op, k, taken, context)
+
+		if (portable.from !== undefined) jumps.set(portable.from, ref)
+
+		placed.push({ portable, ref, layout })
+	}
+
+	const slides: ImportRead["slides"][number][] = []
+
+	// An image registered for a page a refusal leaves out is let go of with the images nothing names.
+	for (const { portable, ref, layout } of placed) {
+		const ids = new Map<number, number>()
+
+		for (const carried of portable.images) ids.set(carried.id, registerInsertedImage(deck, carried.image, undefined))
+
+		const shapes = withDeckIds(portable.shapes, ids, jumps)
+
+		if (isRefused(shapes)) return shapes
+
+		const background = portable.background === undefined ? undefined : withDeckIds(portable.background, ids, jumps)
+
+		if (background !== undefined && isRefused(background)) return background
+
+		const node: SlideNode = {
+			ref,
+			kind: "slide",
+			part: context.newPart("slide"),
+			parent: layout,
+			showMasterShapes: portable.showMasterShapes !== false,
+			hidden: portable.hidden === true,
+			shapes: shapes.value as ShapeNode[],
+			...(background === undefined ? {} : { background: background.value }),
+			...(portable.transition === undefined ? {} : { transition: cloneModel(portable.transition) }),
+			...(portable.timing === undefined ? {} : { timing: cloneModel(portable.timing) }),
+			comments: [],
+			revision: 0
+		}
+
+		if (neighbour !== undefined) context.headerFooterFrom?.(node, neighbour)
+
+		slides.push({ ref, layout, nodes: [node] })
+	}
+
+	return { slides, designs: undefined, jumps }
+}
+
+// The notes a pasted slide comes with, as its deck makes them: their jumps to a slide of the deck they came from
+// name that slide's copy (`jumps`), else the next slide.
+function notesOf(body: TextBody, slide: SlideRef, jumps: ReadonlyMap<SlideRef, SlideRef> = new Map()): NotesOp | Refused {
+	const retargeted = withDeckIds(body, new Map(), jumps)
+
+	return isRefused(retargeted) ? retargeted : { family: "notes", kind: "setNotes", slide, body: retargeted.value }
+}
+
+function importSlides(deck: Deck, op: OpOf<"slide"> & { kind: "import" }, context: SlideSourceReading): ApplyResult<typeof op> {
+	if (op.slides.length === 0 || (op.refs !== undefined && op.refs.length !== op.slides.length)) return refused("malformed", "import")
+
+	const at = Math.max(0, Math.min(op.at, deck.slides.length))
+	// Read first, all or nothing: a refusal leaves the deck as it was.
+	const imported = deck.format === "odp" ? readPortable(deck, op, context, at) : readImported(deck, op, context, at)
+
+	if (isRefused(imported)) return imported
+
+	const { slides: read, designs } = imported
+	const keepSource = designs !== undefined && (op.designs?.length ?? 0) > 0
+	const failed = (refusal: Refused): Refused => {
+		designs?.rollback()
+
+		return refusal
 	}
 
 	const before = { slides: [...deck.slides], sections: deck.sections }
 	const order = [...deck.slides]
 	let sections: Section[] | undefined
 
-	read.forEach(({ ref, nodes }, k) => {
+	read.forEach(({ ref, layout, nodes }, k) => {
 		const slide = nodes[0] as SlideNode
 
 		slide.ref = ref
+		// Its layout as the import chose it (one no save wrote yet is no package part its relationship resolves to).
+		slide.parent = layout
 
 		for (const node of nodes) deck.nodes.set(node.ref, node)
 
@@ -758,13 +898,8 @@ function importSlides(deck: Deck, op: OpOf<"slide"> & { kind: "import" }, contex
 
 		if (entry.notes === undefined || slide === undefined || slide.nodes[0]?.notes !== undefined) continue
 
-		const notesOp: NotesOp = made.find(each => each.slide === slide.ref) ?? {
-			family: "notes",
-			kind: "setNotes",
-			slide: slide.ref,
-			body: entry.notes
-		}
-		const applied = applyNotes.apply(deck, notesOp, context)
+		const notesOp = made.find(each => each.slide === slide.ref) ?? notesOf(entry.notes, slide.ref, imported.jumps)
+		const applied = isRefused(notesOp) ? notesOp : applyNotes.apply(deck, notesOp, context)
 
 		if (isRefused(applied)) {
 			for (const each of read) for (const node of each.nodes) deck.nodes.delete(node.ref)
@@ -772,18 +907,28 @@ function importSlides(deck: Deck, op: OpOf<"slide"> & { kind: "import" }, contex
 			deck.slides = before.slides
 			deck.sections = before.sections
 
-			return applied
+			return failed(applied)
 		}
 
 		notesOps.push(applied.op)
 		notesBack.unshift(...applied.inverse.ops)
 	}
 
-	const applied = { ...op, at, refs: read.map(each => each.ref), layouts: read.map(each => each.layout) }
+	const applied = {
+		...op,
+		at,
+		refs: read.map(each => each.ref),
+		layouts: read.map(each => each.layout),
+		...(keepSource ? { designs: designs.designs, designRefs: designs.refs } : {})
+	}
 
 	if (notesOps.length > 0) IMPORT_NOTES.set(applied, notesOps)
 
-	return { kind: "applied", inverse: { ops: [...notesBack, ...back], bytes: 0 }, op: applied }
+	return {
+		kind: "applied",
+		inverse: { ops: [...notesBack, ...back, ...(designs?.inverse === undefined ? [] : [designs.inverse])], bytes: 0 },
+		op: applied
+	}
 }
 
 // The deck's order with `moved` (in deck order) together at `to` of `staying` (clamped).
@@ -1468,6 +1613,7 @@ function slideTouches(op: SlideOp): readonly Touch[] {
 			return [
 				...(op.refs ?? []).map(ref => slideTouch(ref, { kind: "node" })),
 				...(IMPORT_NOTES.get(op) ?? []).flatMap(notes => applyNotes.touches(notes)),
+				...importDesignTouches(op),
 				presentation("slideList"),
 				presentation("sections"),
 				presentation("customShows")

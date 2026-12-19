@@ -43,8 +43,8 @@ import {
 	PIVOT_CACHE_TYPE,
 	PIVOT_RECORDS_TYPE,
 	PIVOT_TABLE_TYPE,
-	cacheIds,
 	cachePart,
+	filteredTable,
 	pageColumns,
 	pivotArea,
 	readPivotHead,
@@ -53,11 +53,13 @@ import {
 	relativePath,
 	relocatedTable,
 	tablePart,
+	takenCacheIds,
 	withCache,
+	withDateFilters,
 	type PivotCacheField,
 	type PivotLocation
 } from "./parts"
-import { cacheRelation, openPivot, partBytes, readSource, relationshipsOf, resolveSource, sheetTables } from "./open"
+import { cacheRelation, keptCacheKeys, openPivot, partBytes, readSource, relationshipsOf, resolveSource, sheetTables } from "./open"
 import { loadPivotDirectory, pivotEntries, setPivotEntries, type PivotEntry } from "./directory"
 import { onPivotsMoved, onPivotsRemoved, type PivotMove, type PivotRemoved } from "./moves"
 import { PIVOT_LIST_ITEMS, type SheetPivotArea, type SheetPivotInfo, type SheetPivotLayout } from "./protocol"
@@ -696,11 +698,13 @@ async function createPivot(
 
 	// The workbook's caches, read before anything is written (a section another edit holds refuses).
 	let caches: string
+	let takenIds: Set<number>
 	let workbookPrefix: string
 	let relationshipsPrefix: string | null
 
 	try {
 		caches = refState(workbook).workbookMarkup("pivotCaches")
+		takenIds = takenCacheIds(caches, refState(workbook).workbookMarkup("extLst"))
 
 		const root = await workbook.parts.read(workbook.workbookPart)
 
@@ -782,7 +786,11 @@ async function createPivot(
 		while (names.has(`pivottable${String(n)}`)) n++
 
 		const name = `PivotTable${String(n)}`
-		const cacheId = cacheIds(caches).reduce((max, id) => Math.max(max, id), 0) + 1
+		let cacheId = 0
+
+		for (const id of takenIds) cacheId = Math.max(cacheId, id)
+
+		cacheId++
 		const fields = cacheFields(source.table, layout)
 
 		const records = freePartName(workbook, n => `${folder}pivotCache/pivotCacheRecords${String(n)}.xml`)
@@ -904,9 +912,36 @@ async function sharedCache(document: XlsxDocument, sheet: SheetId, part: string,
 	return null
 }
 
+// One field's filter as a slicer or timeline sets it: the items hidden (by key; null leaves them), and the date range
+// (null for none; absent leaves it).
+export interface PivotFieldFilter {
+	readonly field: string
+	readonly hidden: ReadonlySet<string> | null
+	readonly dates?: { readonly start: number; readonly end: number; readonly name: string; readonly id: number } | null
+}
+
+// A pivot table's cells calculated again with one field filtered as `filter` says, the field's filter written in its
+// part and the rest of the part kept: what a slicer or timeline connected to it does.
+export function filterPivot(
+	document: XlsxDocument,
+	sheet: SheetId,
+	part: string,
+	filter: PivotFieldFilter,
+	changes: SheetChangeSink,
+	slicing: Slicing | undefined
+): Promise<SheetHandled> {
+	return updatePivot(document, { sheet, part, filter }, changes, slicing)
+}
+
 async function updatePivot(
 	document: XlsxDocument,
-	command: { readonly sheet: SheetId; readonly part: string; readonly layout?: SheetPivotLayout; readonly source?: string },
+	command: {
+		readonly sheet: SheetId
+		readonly part: string
+		readonly layout?: SheetPivotLayout
+		readonly source?: string
+		readonly filter?: PivotFieldFilter
+	},
 	changes: SheetChangeSink,
 	slicing: Slicing | undefined
 ): Promise<SheetHandled> {
@@ -920,7 +955,12 @@ async function updatePivot(
 	if (open === null) return refused({ reason: "pivotUnsupported", detail: "pivot table" })
 
 	const { definition } = open
-	const rewrite = command.layout !== undefined
+	const rewrite = command.layout !== undefined && command.filter === undefined
+	const fieldFilter = command.filter
+	const filterField =
+		fieldFilter === undefined ? -1 : definition.fieldNames.findIndex(name => fieldKey(name) === fieldKey(fieldFilter.field))
+
+	if (fieldFilter !== undefined && filterField < 0) return refused({ reason: "pivotSource", detail: fieldFilter.field })
 
 	if (definition.refreshRefusal !== null) return refused({ reason: "pivotUnsupported", detail: definition.refreshRefusal })
 	if (rewrite && definition.rewriteRefusal !== null) return refused({ reason: "pivotUnsupported", detail: definition.rewriteRefusal })
@@ -966,7 +1006,24 @@ async function updatePivot(
 	const asked = command.layout ?? protocolLayout(definition.layout)
 	const mapped = command.source === undefined ? asked : renamedLayout(asked, definition.fieldNames, fieldsNow)
 	const own = command.source === undefined ? definition.layout : renamedBase(definition.layout, definition.fieldNames, fieldsNow)
-	const base = rewrite ? layoutOf(mapped, source.table, definition.layout.compact, own) : definition.layout
+	const filteredHidden = fieldFilter?.hidden ?? null
+	const base = rewrite
+		? layoutOf(mapped, source.table, definition.layout.compact, own)
+		: filteredHidden === null
+			? definition.layout
+			: {
+					...definition.layout,
+					hidden: new Map([
+						...[...definition.layout.hidden].filter(([field]) => field !== filterField),
+						...(filteredHidden.size === 0 ? [] : [[filterField, new Set(filteredHidden)] as const])
+					])
+				}
+	// The date ranges filtering it: the one asked for in place of the field's own.
+	const dateFilters = new Map(definition.dateFilters)
+	const askedDates = fieldFilter?.dates
+
+	if (askedDates === null) dateFilters.delete(filterField)
+	else if (askedDates !== undefined) dateFilters.set(filterField, askedDates)
 
 	// A refresh reads the fields by their names in the cache: a source that lost one cannot be laid out.
 	if (
@@ -1033,7 +1090,8 @@ async function updatePivot(
 				: { field: value.field, fn: value.fn, name: value.name, format: code }
 		})
 	}
-	const output = computePivot(source.table, layout)
+	const calculated = withDateFilters(layout, source.table, dateFilters)
+	const output = computePivot(source.table, calculated)
 
 	if (output === null) return refused({ reason: "tooLarge", detail: "pivot" })
 
@@ -1138,7 +1196,20 @@ async function updatePivot(
 					writes.writes.setPart(open.cache, workbook.parts.get(open.cache)?.contentType ?? PIVOT_CACHE_TYPE, refreshing)
 			}
 
-			writes.writes.setPart(part, workbook.parts.get(part)?.contentType ?? PIVOT_TABLE_TYPE, relocatedTable(open.table, location))
+			writes.writes.setPart(
+				part,
+				workbook.parts.get(part)?.contentType ?? PIVOT_TABLE_TYPE,
+				fieldFilter === undefined
+					? relocatedTable(open.table, location)
+					: filteredTable(open.table, location, filterField, {
+							keys:
+								open.cache === null || open.cacheBytes === null
+									? []
+									: (keptCacheKeys(document, open.cache, open.cacheBytes)[filterField] ?? []),
+							hidden: filteredHidden,
+							...(askedDates === undefined ? {} : { dates: dateFilters.get(filterField) ?? null })
+						})
+			)
 		}
 	} catch (error) {
 		writes.undo()
@@ -1152,7 +1223,7 @@ async function updatePivot(
 		areasBefore,
 		withArea(areasBefore, part, { part, name: definition.name, range: location.ref, area: pivotArea(location) })
 	)
-	writes.setSnapshot(document, sheet, part, pivotArea(location), { table: source.table, layout }, changes)
+	writes.setSnapshot(document, sheet, part, pivotArea(location), { table: source.table, layout: calculated }, changes)
 
 	const report = (sink: SheetChangeSink): void => {
 		index.cached = null

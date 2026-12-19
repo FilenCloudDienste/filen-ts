@@ -7,6 +7,13 @@ export function officeChartText(): ChartText {
 	return {
 		series: i18n.t("preview:previewOfficeChartSeriesName", { n: "{n}" }),
 		chartTitle: i18n.t("preview:previewOfficeChartTitle"),
-		axisTitle: i18n.t("preview:previewOfficeChartAxisTitle")
+		axisTitle: i18n.t("preview:previewOfficeChartAxisTitle"),
+		displayUnits: {
+			hundreds: i18n.t("preview:previewOfficeChartUnitHundreds"),
+			thousands: i18n.t("preview:previewOfficeChartUnitThousands"),
+			millions: i18n.t("preview:previewOfficeChartUnitMillions"),
+			billions: i18n.t("preview:previewOfficeChartUnitBillions"),
+			trillions: i18n.t("preview:previewOfficeChartUnitTrillions")
+		}
 	}
 }

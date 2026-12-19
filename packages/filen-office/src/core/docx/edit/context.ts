@@ -51,6 +51,8 @@ export interface DocxEditContext {
 	// some settings (edit/protection.ts protectionAvailable, commands/notes.ts notePositions); an RTF file keeps the
 	// definitions of the styles it has (handlers/styles.ts definitionKept).
 	readonly format?: "odt" | "rtf"
+	// The file's name as the host shows it (what FILENAME fields show); undefined when the host gave none.
+	fileName?: string | undefined
 }
 
 // The initials a comment records for an author (w:initials): the first letter of each part of the name, at

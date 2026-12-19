@@ -1,17 +1,9 @@
 import type { Node } from "prosemirror-model"
 import { NodeSelection } from "prosemirror-state"
-import {
-	FRAGMENT_FLOATS,
-	FRAGMENT_INTS,
-	FRAGMENT_KIND_MASK,
-	FragmentKind,
-	LINE_FLOATS,
-	LINE_INTS,
-	LineFloat,
-	LineInt
-} from "../../text/index"
+import { LINE_FLOATS, LineFloat } from "../../text/index"
 import { docxSchema } from "../edit/schema"
 import { Layer, OBJECT_FLOATS, OBJECT_INTS, ObjectKind, type ObjectTable, type PageDisplayList } from "../layout/index"
+import { pageObjects } from "../layout/turns"
 import { Item, type StoryPart } from "../model/index"
 import type { PagedEditor } from "../paged/editor"
 import type { StoryEdits } from "../paged/edits"
@@ -118,51 +110,19 @@ interface Placed {
 }
 
 // The objects on a page: those placed apart (floating), then those on its lines (inline: object fragments, the
-// object's ascent above the baseline), in drawing order.
+// object's ascent above the baseline; upright on a section's sideways page), in drawing order.
 function placedObjects(page: PageDisplayList, objects: ObjectTable): Placed[] {
+	const { count, floats, ints } = pageObjects(page, objects)
 	const out: Placed[] = []
 
-	for (let o = 0; o < page.objectCount; o++) {
+	for (let o = 0; o < count; o++) {
 		const f = o * OBJECT_FLOATS
 
 		out.push({
-			id: page.objectInts[o * OBJECT_INTS] ?? -1,
-			layer: page.objectInts[o * OBJECT_INTS + 1] ?? Layer.TEXT,
-			box: {
-				x: page.objectFloats[f] ?? 0,
-				y: page.objectFloats[f + 1] ?? 0,
-				width: page.objectFloats[f + 2] ?? 0,
-				height: page.objectFloats[f + 3] ?? 0
-			}
+			id: ints[o * OBJECT_INTS] ?? -1,
+			layer: ints[o * OBJECT_INTS + 1] ?? Layer.TEXT,
+			box: { x: floats[f] ?? 0, y: floats[f + 1] ?? 0, width: floats[f + 2] ?? 0, height: floats[f + 3] ?? 0 }
 		})
-	}
-
-	const text = page.text
-
-	for (let line = 0; line < text.lineCount; line++) {
-		const baseline = text.lineFloats[line * LINE_FLOATS + LineFloat.BASELINE] ?? 0
-		const first = text.lineInts[line * LINE_INTS + LineInt.FIRST_FRAGMENT] ?? 0
-		const count = text.lineInts[line * LINE_INTS + LineInt.FRAGMENT_COUNT] ?? 0
-
-		for (let k = first; k < first + count; k++) {
-			if (((text.fragmentInts[k * FRAGMENT_INTS + 3] ?? 0) & FRAGMENT_KIND_MASK) !== FragmentKind.OBJECT) continue
-
-			const id = text.fragmentInts[k * FRAGMENT_INTS + 4] ?? -1
-			const height = objects.heights[id] ?? 0
-
-			if (id < 0 || !(height > 0)) continue
-
-			out.push({
-				id,
-				layer: Layer.TEXT,
-				box: {
-					x: text.fragmentFloats[k * FRAGMENT_FLOATS] ?? 0,
-					y: baseline - (objects.ascents[id] ?? height),
-					width: text.fragmentFloats[k * FRAGMENT_FLOATS + 1] ?? objects.widths[id] ?? 0,
-					height
-				}
-			})
-		}
 	}
 
 	return out

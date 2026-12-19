@@ -2,7 +2,17 @@ import { EMU_PER_PX } from "../../drawingml/reader"
 import type { Format, ShapeNode, SlideNode, SlideRef, TextBody, Xfrm } from "../model"
 import { oneStep } from "./commands/batch"
 import { inDeckOrder } from "./commands/slide"
-import type { CarriedImage, CarriedPart, CarriedRelationship, DeckOp, ImportedSlide, OpOf, PastedShape, RawPart } from "./ops"
+import type {
+	CarriedImage,
+	CarriedPart,
+	CarriedRelationship,
+	DeckOp,
+	ImportedDesign,
+	ImportedSlide,
+	OpOf,
+	PastedShape,
+	RawPart
+} from "./ops"
 
 // Cut, Copy and Paste of shapes and slides, as PowerPoint does them. A clip is what the worker hands the page for a
 // copy (dom/presentation engine/clip.ts); the page keeps it (one app-wide clipboard, so a paste reaches another open
@@ -236,11 +246,29 @@ export function pasteSlidesOps(clip: SlideClip, order: readonly SlideRef[], afte
 }
 
 // Paste of another deck's slides (as it handed them over, ImportedSlide) after the slide at `after` (-1: first): one op,
-// each slide on this deck's layout that matches its own (PowerPoint's "Use Destination Theme").
-export function importSlidesOp(slides: readonly ImportedSlide[], order: readonly SlideRef[], after: number): DeckOp | PasteRefusal {
+// each slide on this deck's layout that matches its own (PowerPoint's "Use Destination Theme"), or with `designs`
+// (their masters as that deck handed them over) on its own master and layout (PowerPoint's "Keep Source Formatting").
+export function importSlidesOp(
+	slides: readonly ImportedSlide[],
+	order: readonly SlideRef[],
+	after: number,
+	designs?: readonly ImportedDesign[]
+): DeckOp | PasteRefusal {
 	if (slides.length === 0) return "notFound"
+	// Every slide keeps its master: one the designs lack cannot.
+	if (
+		designs !== undefined &&
+		slides.some(slide => slide.design === undefined || !designs.some(each => each.master === slide.design?.master))
+	)
+		return "notFound"
 
-	return { family: "slide", kind: "import", at: Math.max(0, Math.min(order.length, after + 1)), slides }
+	return {
+		family: "slide",
+		kind: "import",
+		at: Math.max(0, Math.min(order.length, after + 1)),
+		slides,
+		...(designs === undefined || designs.length === 0 ? {} : { designs })
+	}
 }
 
 // The slides a Cut or Copy in the slide list takes: the selection in deck order.

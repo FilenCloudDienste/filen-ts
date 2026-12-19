@@ -216,6 +216,10 @@ export function readDrawing(reader: PartReader, node: number, index: number, par
 			const chart = reader.child(graphicData, Ns.C, "chart")
 
 			chartId = chart < 0 ? undefined : reader.attr(chart, Ns.R, "id")
+		} else if (kind === "chartEx") {
+			const chart = reader.child(graphicData, Ns.Cx, "chart")
+
+			chartId = chart < 0 ? undefined : reader.attr(chart, Ns.R, "id")
 		} else if (kind === "smartArt") {
 			const ids = reader.child(graphicData, Ns.Dgm, "relIds")
 
@@ -310,7 +314,8 @@ export function readVml(
 		const group = reader.group(n)
 		const local = document.localName(n)
 
-		if (group === Ns.W && (local === "txbxContent" || local === "drawing")) {
+		// A v:shapetype is a template the shapes name: its own children (formulas, path, textpath) are no shape's.
+		if ((group === Ns.W && (local === "txbxContent" || local === "drawing")) || (group === Ns.V && local === "shapetype")) {
 			n = afterSubtree(document, n, node)
 
 			continue

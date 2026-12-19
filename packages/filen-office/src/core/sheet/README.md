@@ -47,11 +47,11 @@ Core stays DOM-free and Hermes-safe (the lint rules for `src/core`). The in-thre
     }
     ```
 
-    The open maps are `SheetCommandMap`, `SheetQueryMap`, `SheetTileLayerMap`, `SheetLayoutExtensionMap`, `SheetCellDetailMap` and `SheetRefusalReasons`.
+    The open maps are `SheetCommandMap`, `SheetQueryMap`, `SheetTileLayerMap`, `SheetLayoutExtensionMap`, `SheetStateExtensionMap` (workbook-wide, carried by `SheetDocState`), `SheetCellDetailMap` and `SheetRefusalReasons`.
     - A command is named `<feature>.<verb>`. Commands and queries share one namespace.
     - A new tile flag claims a free bit in `CellFlag` (17–31).
 
-2. Export a `SheetFeature<D>` (`defineSheetFeature`). It holds the handlers for those names, an optional tile producer, layout producers and cell-detail producers. `D` is the document the session's features work on: the xlsx session's own document, or a text file's.
+2. Export a `SheetFeature<D>` (`defineSheetFeature`). It holds the handlers for those names, an optional tile producer, layout producers, state producers and cell-detail producers. `D` is the document the session's features work on: the xlsx session's own document, or a text file's.
 3. Handlers report what they changed to `SheetChangeSink` and return a `SheetEditStep` (undo and redo report the same way), a `{ refused }`, or null.
     - Recalculation, tile patches and history are the session's.
     - An xlsx edit records what the writer must serialise in `XlsxChangeLog`. For a section or part that the writer does not own, it passes the writer function.

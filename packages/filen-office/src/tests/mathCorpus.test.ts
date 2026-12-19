@@ -1,13 +1,13 @@
 import { existsSync, readFileSync } from "node:fs"
 import { describe, expect, it } from "vitest"
 import { assertMathTree, ommlToMathTree } from "../core/math/index"
+import { MATH_URIS } from "../core/math/namespaces"
 import { OpcPackage, bytesSource } from "../core/opc/index"
 import { Namespaces, NodeKind } from "../core/xml/index"
 import { CORPUS_DIR as CORPUS, corpusFiles } from "./corpusDir"
 
 // The licensed real-world corpus is kept out of the repository; this sweep runs only where it exists.
 const EXTENSIONS = ["docx", "docm", "dotx", "dotm"]
-const MATH_URIS = new Set(["http://schemas.openxmlformats.org/officeDocument/2006/math", "http://purl.oclc.org/ooxml/officeDocument/math"])
 
 describe.skipIf(!existsSync(CORPUS))("OMML over the real-world corpus", () => {
 	it("converts every equation into a valid MathML tree", { timeout: 300_000 }, async () => {

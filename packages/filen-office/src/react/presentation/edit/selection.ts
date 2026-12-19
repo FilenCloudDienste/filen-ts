@@ -1,5 +1,16 @@
 import { useSyncExternalStore } from "react"
-import type { Action, Geometry, LockReason, ShapeConnection, ShapeLocks, ShapeNode, SlideRef, Xfrm } from "../../../core/presentation/model"
+import type {
+	Action,
+	EdgeFractions,
+	Geometry,
+	LockReason,
+	PresetGeometry,
+	ShapeConnection,
+	ShapeLocks,
+	ShapeNode,
+	SlideRef,
+	Xfrm
+} from "../../../core/presentation/model"
 import { ownThrough } from "../../../core/presentation/groupSpace"
 import type { GroupMember, LayerRole, ShapeBodyKind, SlideMediaInfo, SlideRender } from "../../../core/presentation/output"
 
@@ -33,6 +44,8 @@ export interface SlideShape {
 	// The connection sites its connector ends glue to, x y pairs in EMU of its box before its turn and flips (NaN for a
 	// site the deck's format cannot glue to, so the others keep their indices).
 	readonly sites?: readonly number[]
+	// A preset outline with adjust handles (the render box's).
+	readonly adjust?: PresetGeometry
 	// The text body it holds (none: a picture, a group, a chart, a connector).
 	readonly body?: ShapeBodyKind
 	// The roles of the layers that paint it and of the frames and media its members hold (what flipping it would mirror).
@@ -103,6 +116,7 @@ export function slideShapes(render: SlideRender | undefined): readonly SlideShap
 			...(box.route === undefined ? {} : { route: box.route }),
 			...(box.connection === undefined ? {} : { connection: box.connection }),
 			...(box.sites === undefined ? {} : { sites: box.sites }),
+			...(box.adjust === undefined ? {} : { adjust: box.adjust }),
 			...(box.body === undefined ? {} : { body: box.body }),
 			...(layer.actions === undefined || layer.shape.id !== box.id ? {} : { actions: layer.actions }),
 			...(layer.lock === undefined || layer.shape.id !== box.id ? {} : { lock: layer.lock }),
@@ -188,6 +202,7 @@ function shapeIndex(render: SlideRender): ShapeIndex {
 				...(member.media === undefined ? {} : { media: member.media }),
 				...(member.line === true ? { line: true as const } : {}),
 				...(member.route === undefined ? {} : { route: member.route }),
+				...(member.adjust === undefined ? {} : { adjust: member.adjust }),
 				...(member.body === undefined ? {} : { body: member.body }),
 				roles: member.members === undefined && member.media === undefined ? [member.role] : memberRoles(member, []),
 				parent,
@@ -490,7 +505,21 @@ export interface ShapeSelectionState {
 	// A command that adds or removes shapes (group, ungroup) asked to select what the next render of this slide has
 	// that `before` did not: top-level ids, or `placements` (any level; the outermost new ones are selected).
 	readonly pending?: { readonly slide: SlideRef; readonly before: ReadonlySet<number | string>; readonly deep: boolean }
+	// The one selected picture's crop handles are shown in place of its resize handles (Crop on the Picture tab), with
+	// its crop as the editor knows it. Any change of the selection ends it.
+	readonly cropping?: PictureCropping
 }
+
+export interface PictureCropping {
+	readonly id: number
+	readonly crop: EdgeFractions | undefined
+	// A render of the slide arrived (an undo, a crop command, another picture) and the crop is being read again: a
+	// crop handle's drag waits for it.
+	readonly reading?: true
+}
+
+// Reads the picture's crop as the deck now has it.
+export type PictureCropReader = () => Promise<EdgeFractions | undefined>
 
 export interface ShapeSelection {
 	getSnapshot(): ShapeSelectionState
@@ -506,6 +535,11 @@ export interface ShapeSelection {
 	selectNew(slide: SlideRef, before: Iterable<number> | { readonly placements: Iterable<string> }): () => void
 	// The render of the slide in view arrived: keep only ids it still has, resolve a pending selectNew.
 	reconcile(render: SlideRender): void
+	// Crop handles on the one selected shape `id` (ignored unless it is the selection), or its crop after a drag.
+	// `read` gives its crop anew, asked on every later render of the slide while it crops (kept from the last call for
+	// the same picture when left out); without one, a render ends cropping.
+	crop(id: number, crop: EdgeFractions | undefined, read?: PictureCropReader): void
+	endCrop(): void
 }
 
 const EMPTY: ShapeSelectionState = { slide: undefined, ids: [] }
@@ -521,6 +555,11 @@ function freshPlacements(render: SlideRender, before: ReadonlySet<number | strin
 
 export function createShapeSelection(): ShapeSelection {
 	let state = EMPTY
+	// The last render reconciled, the one cropping started from or last read, the crop's reader and the read running.
+	let latest: SlideRender | undefined
+	let cropRender: SlideRender | undefined
+	let cropReader: PictureCropReader | undefined
+	let cropRead: object | undefined
 	const listeners = new Set<() => void>()
 	const commit = (next: ShapeSelectionState): void => {
 		if (next === state) return
@@ -564,6 +603,8 @@ export function createShapeSelection(): ShapeSelection {
 			}
 		},
 		reconcile: render => {
+			latest = render
+
 			if (render.ref !== state.slide) return
 
 			const shapes = slideShapes(render)
@@ -581,7 +622,55 @@ export function createShapeSelection(): ShapeSelection {
 			const top = new Set(shapes.map(shape => shape.id))
 			const kept = state.ids.every(id => top.has(id)) ? state.ids : state.ids.filter(id => shapeOf(render, id) !== undefined)
 
-			if (kept.length !== state.ids.length) commit({ slide: state.slide, ids: kept })
+			if (kept.length !== state.ids.length) {
+				commit({ slide: state.slide, ids: kept })
+
+				return
+			}
+
+			const cropping = state.cropping
+
+			if (cropping === undefined || render === cropRender) return
+
+			// The picture may have changed without a crop handle (undo, redo, Fill, Fit, Reset, Change Picture): its
+			// crop is read again before a drag goes from it.
+			cropRender = render
+
+			const read = cropReader
+
+			if (read === undefined) {
+				commit({ slide: state.slide, ids: state.ids })
+
+				return
+			}
+
+			const ticket = {}
+
+			cropRead = ticket
+			commit({ slide: state.slide, ids: state.ids, cropping: { id: cropping.id, crop: cropping.crop, reading: true } })
+			read().then(
+				crop => {
+					if (cropRead === ticket && state.cropping?.id === cropping.id)
+						commit({ slide: state.slide, ids: state.ids, cropping: { id: cropping.id, crop } })
+				},
+				() => {
+					if (cropRead === ticket && state.cropping?.id === cropping.id) commit({ slide: state.slide, ids: state.ids })
+				}
+			)
+		},
+		crop: (id, crop, read) => {
+			if (state.ids.length !== 1 || state.ids[0] !== id || state.pending !== undefined) return
+
+			if (read !== undefined) cropReader = read
+			else if (state.cropping?.id !== id) cropReader = undefined
+
+			// A crop given now replaces any read still running.
+			cropRead = undefined
+			cropRender = latest
+			commit({ slide: state.slide, ids: state.ids, cropping: { id, crop } })
+		},
+		endCrop: () => {
+			if (state.cropping !== undefined) commit({ slide: state.slide, ids: state.ids })
 		}
 	}
 }

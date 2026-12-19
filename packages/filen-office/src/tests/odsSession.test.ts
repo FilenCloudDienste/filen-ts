@@ -126,10 +126,23 @@ describe("an ODS session", () => {
 		session.close()
 	})
 
-	it("refuses an encrypted package as an encryption it does not implement", async () => {
+	it("asks for a password-encrypted package's password, and refuses an encryption it does not implement", async () => {
 		const host = inThreadSheetHost()
-		const result = await host.open(
+		const locked = await host.open(
 			odsBytes({ body: table("One", NUMBERS([1])), manifestEntries: encryptedEntry("settings.xml") }),
+			{ kind: "ods", slicing: IMMEDIATE },
+			() => undefined
+		)
+
+		expect(locked).toMatchObject({ kind: "needsPassword", locked: { scheme: "odf" } })
+
+		if (locked.kind === "needsPassword") locked.locked.dispose()
+
+		const result = await host.open(
+			odsBytes({
+				body: table("One", NUMBERS([1])),
+				manifestEntries: encryptedEntry("settings.xml").replace("aes256-cbc", "aes256-ctr")
+			}),
 			{ kind: "ods", slicing: IMMEDIATE },
 			() => undefined
 		)
@@ -408,7 +421,7 @@ describe("the check of an ODS edit", () => {
 				type: "validation.set",
 				sheet,
 				ranges: [{ startRow: 0, startCol: 2, endRow: 0, endCol: 2 }],
-				rule: { ...RULE, type: "list", value1: "=Sheet9:Sheet10!A1:A3", value2: "" }
+				rule: { ...RULE, type: "list", value1: "=@A1:A3", value2: "" }
 			})
 		).toBe(false)
 

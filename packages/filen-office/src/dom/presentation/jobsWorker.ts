@@ -80,7 +80,7 @@ export function jobSessionOver(port: JobsPortEnd): { readonly session: JobSessio
 		exportSlides: refs => call("exportSlides", [refs]),
 		notesPage: slide => call("notesPage", [slide]),
 		faces: () => call("faces", []),
-		pdfSecurity: () => call("pdfSecurity", [])
+		pdfSecurity: protection => call("pdfSecurity", protection === undefined ? [] : [protection])
 	}
 
 	return {

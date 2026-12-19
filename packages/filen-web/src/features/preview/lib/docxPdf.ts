@@ -1,7 +1,9 @@
 import { toast } from "sonner"
+import type { PageRange } from "@filen/office/core/pdfedit/pageRanges"
+import type { PdfProtection } from "@filen/office/core/pdfwrite"
 import { bytesSource } from "@filen/office/core/opc"
 import type { Slicing } from "@filen/office/core/opc"
-import { macrotaskYield, type DocxUnlockedDocument } from "@filen/office/dom/docx"
+import { macrotaskYield, type DocxMarkupMode, type DocxUnlockedDocument } from "@filen/office/dom/docx"
 import {
 	DocxPdfExportError,
 	docxPdfSnapshot,
@@ -15,6 +17,7 @@ import { pdfDownloadName, pdfErrorKey, pdfProgressText, pdfReportKey, pdfTitle }
 import { DOCX_FONT_URLS, docxProtection } from "@/features/preview/lib/docxEngine"
 import { PDF_DETERMINISTIC } from "@/features/office/lib/pdfTestMode"
 import { officeChartText } from "@/features/office/lib/chartText"
+import { pdfaExport } from "@/features/office/lib/officeViewSettings"
 import DocxPdfWorker from "@/features/preview/workers/docxPdf.worker.ts?worker"
 import { recoverIfNewerBuild } from "@/lib/appUpdate"
 import { downloadBlob } from "@/lib/downloadBlob"
@@ -23,8 +26,8 @@ import { log } from "@/lib/log"
 
 // Download as PDF for a Word document: made in a worker of its own (ended with the export), with a toast that
 // counts the pages and can cancel; the result is a local download, the file in the drive is unchanged. What
-// is exported is what the pages show: the file laid out again in the worker (Final view), or the editor's
-// layout with its unsaved edits.
+// is exported is what the pages show: the file laid out again in the worker (Final view, or as a review mode shows
+// it), or the editor's layout with its unsaved edits.
 
 // `untranslated` (file, held and editor): what the file shows that the document exported leaves out (an RTF's equations,
 // DocxRtfDocument.untranslated), which the PDF's report counts.
@@ -43,12 +46,10 @@ export type DocxPdfSource =
 	// The package a document held where the engine runs is shown from (an RTF file, a password-encrypted
 	// OpenDocument one), a copy taken for this export.
 	| { readonly kind: "held"; readonly take: () => Promise<Uint8Array>; readonly untranslated?: number }
-	// The editor's document, unsaved edits included, in the Final view; `markup`: the editor shows tracked changes or
-	// comments, which the PDF leaves out (the toast says so).
+	// The editor's document, unsaved edits included: in the Final view, or as shown in review mode `markup`.
 	| {
 			readonly kind: "editor"
-			readonly live: (signal: AbortSignal) => Promise<DocxPdfLive | undefined>
-			readonly markup: boolean
+			readonly live: (signal: AbortSignal, markup: DocxMarkupMode | undefined) => Promise<DocxPdfLive | undefined>
 			readonly untranslated?: number
 	  }
 
@@ -84,7 +85,12 @@ function snapshotSlicing(): Slicing {
 	return { pause: macrotaskYield(), sliceMs: SNAPSHOT_SLICE_MS, now: () => performance.now() }
 }
 
-async function inputOf(source: DocxPdfSource, fileName: string, signal: AbortSignal): Promise<DocxPdfInput> {
+async function inputOf(
+	source: DocxPdfSource,
+	fileName: string,
+	signal: AbortSignal,
+	markup: DocxMarkupMode | undefined
+): Promise<DocxPdfInput> {
 	switch (source.kind) {
 		case "file":
 			// A copy of its own unless the caller's is: the preview cache keeps the file's buffer.
@@ -94,7 +100,7 @@ async function inputOf(source: DocxPdfSource, fileName: string, signal: AbortSig
 		case "held":
 			return { kind: "bytes", bytes: await source.take(), fontUrls: DOCX_FONT_URLS }
 		case "editor": {
-			const live = await source.live(signal)
+			const live = await source.live(signal, markup)
 
 			if (live === undefined) {
 				throw new DocxPdfExportError("openFailed", "The document is not open")
@@ -113,13 +119,20 @@ export interface DocxPdfMake {
 	readonly onProgress: (progress: DocxPdfProgress | null) => void
 	// Encrypts the PDF (a protected document's own password).
 	readonly password?: string | undefined
+	// Encrypts the PDF with the passwords and permissions chosen for the export instead.
+	readonly protection?: PdfProtection | undefined
+	// The pages written (1-based), read against the pages the document lays out; undefined: all.
+	readonly pages?: readonly PageRange[] | undefined
+	// The document as this review mode shows it, its comments as PDF comments where the mode shows them; undefined:
+	// the Final view, without comments.
+	readonly markup?: DocxMarkupMode | undefined
 }
 
 // Makes the PDF in a worker of its own (ended with the export); rejects with a DocxPdfExportError. An unlocked
 // source is released once done, whatever the outcome.
 export async function makeDocxPdf(source: DocxPdfSource, fileName: string, make: DocxPdfMake): Promise<DocxPdfResultData> {
 	try {
-		const input = await inputOf(source, fileName, make.signal)
+		const input = await inputOf(source, fileName, make.signal, make.markup)
 
 		return await exportDocxPdfInWorker(worker, {
 			input,
@@ -132,6 +145,10 @@ export async function makeDocxPdf(source: DocxPdfSource, fileName: string, make:
 					? { untranslated: source.untranslated }
 					: {}),
 				...(make.password === undefined ? {} : { password: make.password }),
+				...(make.protection === undefined ? {} : { protection: make.protection }),
+				...(make.pages === undefined ? {} : { pages: make.pages }),
+				...(make.markup === undefined ? {} : { markup: make.markup }),
+				...(pdfaExport(make.password !== undefined || make.protection !== undefined) ? { pdfa: true } : {}),
 				...(PDF_DETERMINISTIC ? { deterministic: true } : {})
 			},
 			signal: make.signal,
@@ -164,8 +181,17 @@ export function docxPdfFailure(error: unknown, aborted: boolean): PreviewKey | n
 
 let exports = 0
 
-// Makes the PDF and downloads it as "<name>.pdf". `password` encrypts it (a protected document's own).
-export async function downloadDocxPdf(source: DocxPdfSource, fileName: string, password?: string): Promise<void> {
+// Makes the PDF and downloads it as "<name>.pdf". `password` encrypts it (a protected document's own), `protection`
+// (chosen for the export) instead of it; `pages` (1-based) are the pages written, undefined for all; `markup`: the
+// document as that review mode shows it (DocxPdfMake.markup).
+export async function downloadDocxPdf(
+	source: DocxPdfSource,
+	fileName: string,
+	password?: string,
+	protection?: PdfProtection,
+	pages?: readonly PageRange[],
+	markup?: DocxMarkupMode
+): Promise<void> {
 	const id = `docx-pdf-${String(++exports)}`
 	const controller = new AbortController()
 	const action = {
@@ -184,8 +210,7 @@ export async function downloadDocxPdf(source: DocxPdfSource, fileName: string, p
 			{
 				id,
 				action,
-				duration: Number.POSITIVE_INFINITY,
-				...(source.kind === "editor" && source.markup ? { description: i18n.t("preview:previewDocxPdfFinalOnly") } : {})
+				duration: Number.POSITIVE_INFINITY
 			}
 		)
 	}
@@ -193,7 +218,14 @@ export async function downloadDocxPdf(source: DocxPdfSource, fileName: string, p
 	show(null)
 
 	try {
-		const result = await makeDocxPdf(source, fileName, { signal: controller.signal, onProgress: show, password })
+		const result = await makeDocxPdf(source, fileName, {
+			signal: controller.signal,
+			onProgress: show,
+			password,
+			protection,
+			pages,
+			markup
+		})
 
 		downloadBlob(pdfDownloadName(fileName), result.blob as Blob)
 		toast.dismiss(id)

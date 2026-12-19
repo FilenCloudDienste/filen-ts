@@ -7,7 +7,8 @@ import {
 	type DocxEditorHandle,
 	type DocxEditorInteractions,
 	type DocxEditorMark,
-	type DocxMarkLabels
+	type DocxMarkLabels,
+	type DocxReadingLabels
 } from "@filen/office/react/docx/editor"
 
 export interface DocxReflowSurfaceProps {
@@ -27,6 +28,8 @@ export interface DocxReflowSurfaceProps {
 	marks: readonly DocxEditorMark[]
 	// The words formatting marks label breaks with.
 	markLabels?: DocxMarkLabels
+	// The words references the text shows as no text are read with.
+	readingLabels?: DocxReadingLabels
 	onFind: (replace: boolean) => void
 	// Presses on objects in the text (comment highlights, controls), as on the pages.
 	interactions?: DocxEditorInteractions
@@ -59,6 +62,7 @@ export function DocxReflowSurface({ handleRef, interactions, ...props }: DocxRef
 			keyBindings={props.keyBindings}
 			marks={props.marks}
 			{...(props.markLabels === undefined ? {} : { markLabels: props.markLabels })}
+			{...(props.readingLabels === undefined ? {} : { readingLabels: props.readingLabels })}
 			onFind={props.onFind}
 			storyLabel={(kind, mark) => (kind === "textbox" || mark === "" ? t(STORY_LABELS[kind]) : t(NUMBERED_LABELS[kind], { mark }))}
 			{...(interactions === undefined ? {} : { interactions })}

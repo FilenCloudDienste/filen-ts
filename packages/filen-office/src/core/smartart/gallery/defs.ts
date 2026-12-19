@@ -1,5 +1,5 @@
-// The gallery's definitions by uniqueId (worker-only: the presentation worker lays them out; the page never imports
-// this module, so no definition reaches the main bundle). Names and samples are in index.ts.
+// The gallery's definitions by uniqueId. Presentations lay them out in their worker; the document gallery lays its
+// previews out on the page, through the docx SmartArt part writer. Names and samples are in index.ts.
 
 import { COLORS_COLORS_DEFS } from "./colorsDefs"
 import { CYCLE_LAYOUT_DEFS } from "./cycleDefs"

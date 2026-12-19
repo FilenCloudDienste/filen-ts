@@ -64,7 +64,7 @@ export function remapSelection(selected: ReadonlySet<number>, from: readonly num
 
 export type PageChange =
 	| { readonly kind: "moved"; readonly pages: readonly number[]; readonly position: number }
-	| { readonly kind: "rotated" | "deleted" | "duplicated"; readonly pages: readonly number[] }
+	| { readonly kind: "rotated" | "deleted" | "duplicated" | "marked"; readonly pages: readonly number[] }
 	| { readonly kind: "inserted"; readonly count: number; readonly position: number }
 
 // What the live region says after a change ("Page 3 moved to position 2"); positions and pages read 1-based.
@@ -91,6 +91,8 @@ export function pageChangeAnnouncement(t: TFunction<"preview">, change: PageChan
 			return t(singleOrCountKey(count, "previewPdfPagesDeletedSingle", "previewPdfPagesDeleted"), { count, page })
 		case "duplicated":
 			return t(singleOrCountKey(count, "previewPdfPagesDuplicatedSingle", "previewPdfPagesDuplicated"), { count, page })
+		case "marked":
+			return t(singleOrCountKey(count, "previewPdfPagesMarkedSingle", "previewPdfPagesMarked"), { count, page })
 	}
 }
 

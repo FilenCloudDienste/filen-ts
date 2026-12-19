@@ -2,8 +2,18 @@ import { closeHistory } from "prosemirror-history"
 import { Fragment, Slice, type Node } from "prosemirror-model"
 import { NodeSelection, type EditorState, type Transaction } from "prosemirror-state"
 import { addBookmark, bookmarkIndex, canAddBookmark, deleteBookmark, renameBookmark } from "../../fields/bookmarks"
-import { FieldEvaluation, fieldUpdateOf, pagedFieldHost, parseFieldCode, updatableField, type FieldHost } from "../../fields/evaluate"
-import type { FieldUpdate } from "../../fields/result"
+import {
+	FieldEvaluation,
+	fieldNeeds,
+	fieldUpdateOf,
+	pagedFieldHost,
+	parseFieldCode,
+	updatableField,
+	type FieldCounts,
+	type FieldHost
+} from "../../fields/evaluate"
+import { documentProperties, loadedProperties, type DocumentProperties } from "../../fields/properties"
+import { untrackedFieldResult, type FieldUpdate } from "../../fields/result"
 import {
 	addTocBookmarks,
 	buildToc,
@@ -12,6 +22,7 @@ import {
 	tocAt,
 	tocInserted,
 	tocEntries,
+	figuresInstruction,
 	tocInstruction,
 	tocOptions,
 	tocRegions,
@@ -27,7 +38,10 @@ import { NO_MARKERS, NO_SOURCE, docxSchema } from "../schema"
 import type { DocxEditorSession } from "../session"
 import { fieldCodeType, TIME_24_FIELD_CODE } from "../commands/fields"
 import { selectionLanguage } from "./forms"
+import { INDEX_FIELD_CODE } from "../../fields/indexes"
+import { documentSources, loadedSources, type BibliographySources } from "../../fields/bibliography"
 import { numericDatePicture } from "../../fields/datePictures"
+import { mergeSavedResult } from "../../fields/merge"
 import { englishLanguage } from "../../numbering/formats"
 
 // Fields, bookmarks and tables of contents (document commands: an update reads the laid-out pages). Updates
@@ -43,7 +57,7 @@ const nodes = docxSchema.nodes
 
 // An undo step a command began: the document it left, and an empty transaction a later step names as the one
 // it is appended to (the step's own would keep every intermediate document while layout catches up).
-interface Joined {
+export interface Joined {
 	readonly doc: Node
 	readonly tr: Transaction
 }
@@ -151,7 +165,7 @@ function hasToc(session: DocxEditorSession): boolean {
 }
 
 // Applies `tr` to `session` as part of the undo step `joined` began, when nothing changed the document since.
-function dispatchJoined(session: DocxEditorSession, tr: Transaction, joined: Joined | undefined): Joined | undefined {
+export function dispatchJoined(session: DocxEditorSession, tr: Transaction, joined: Joined | undefined): Joined | undefined {
 	if (joined !== undefined && session.state.doc === joined.doc) tr.setMeta("appendedTransaction", joined.tr)
 	else closeHistory(tr)
 
@@ -160,7 +174,7 @@ function dispatchJoined(session: DocxEditorSession, tr: Transaction, joined: Joi
 
 // Who records the session's updates: undefined while not tracking, null while tracking without an author name
 // (nothing can be recorded then).
-function updateStamp(session: DocxEditorSession): RevisionStamp | null | undefined {
+export function updateStamp(session: DocxEditorSession): RevisionStamp | null | undefined {
 	return session.context.review.tracking ? (revisionStamp(session.context.identity) ?? null) : undefined
 }
 
@@ -168,14 +182,12 @@ function updateStamp(session: DocxEditorSession): RevisionStamp | null | undefin
 // its first tracked update, the latest stamp; none when the result is back to that and its code holds no tracked
 // change), except for a field inserted while tracking, whose result is part of its insertion. An update not
 // tracked leaves tracked changes in the code pending, its result not tracked.
-function updated(session: DocxEditorSession, node: Node, result: string, stamp: RevisionStamp | undefined): Record<string, unknown> {
+export function updated(session: DocxEditorSession, node: Node, result: string, stamp: RevisionStamp | undefined): Record<string, unknown> {
+	if (stamp === undefined || docxSchema.marks.insertion.isInSet(node.marks) !== undefined) return untrackedFieldResult(node, result)
+
 	const update = fieldUpdateOf(node)
-	const codeOnly = update?.code !== undefined && update.result === node.attrs["result"]
-
-	if (stamp === undefined || docxSchema.marks.insertion.isInSet(node.marks) !== undefined)
-		return codeOnly ? { result, update: Object.freeze({ ...update, result }) } : { result }
-
-	const before = update?.result ?? (node.attrs["result"] as string)
+	// A merge field showing a record: the result before is what the file holds (its name), not the record's value.
+	const before = update?.result ?? mergeSavedResult(node, session.context) ?? (node.attrs["result"] as string)
 
 	if (before === result && update?.code !== undefined) return { result, update: Object.freeze({ ...update, result }) }
 
@@ -215,7 +227,7 @@ function fieldChanges(host: FieldHost, session: DocxEditorSession, from: number,
 	return changes
 }
 
-function applyChanges(session: DocxEditorSession, changes: AttrChanges, joined: Joined | undefined): Joined | undefined {
+export function applyChanges(session: DocxEditorSession, changes: AttrChanges, joined: Joined | undefined): Joined | undefined {
 	if (changes.empty) return joined
 
 	const tr = session.state.tr
@@ -353,12 +365,64 @@ async function placeToc(
 	return refreshToc(editor, session, tr.mapping.slice(steps).map(at, -1), first)
 }
 
+// What the fields of `session`'s document read besides the story (fieldNeeds), for the whole document.
+function storyNeeds(session: DocxEditorSession): { properties: boolean; counts: boolean; sources: boolean } {
+	const needs = { properties: false, counts: false, sources: false }
+
+	session.state.doc.descendants(node => {
+		if (needs.properties && needs.counts && needs.sources) return false
+		if (node.type !== nodes.field) return !node.isLeaf
+
+		const own = fieldNeeds(parseFieldCode(node.attrs["instruction"] as string))
+
+		needs.properties ||= own.properties
+		needs.counts ||= own.counts
+		needs.sources ||= own.sources
+
+		return false
+	})
+
+	return needs
+}
+
+// The document's properties, the body's statistics and the bibliography sources, read when `needs` asks for them.
+export interface FieldExtras {
+	readonly properties?: DocumentProperties | undefined
+	readonly counts?: FieldCounts | undefined
+	readonly sources?: BibliographySources | undefined
+}
+
+interface ExtraNeeds {
+	readonly properties: boolean
+	readonly counts: boolean
+	readonly sources: boolean
+}
+
+async function fieldExtras(editor: PagedEditor, needs: ExtraNeeds): Promise<FieldExtras> {
+	const context = editor.body.session.context
+	const [properties, counts, sources] = await Promise.all([
+		needs.properties ? documentProperties(context.model.package) : undefined,
+		needs.counts ? editor.bodyCount() : undefined,
+		needs.sources ? documentSources(context) : undefined
+	])
+
+	return { properties, counts, sources }
+}
+
 // Field results of the selection (or the field at the caret), or of the whole story, brought up to date.
 async function update(editor: PagedEditor, all: boolean): Promise<boolean> {
 	const session = editor.session
+	const needs = storyNeeds(session)
+	// The properties and sources are read while layout settles; the statistics once it has (edits made meanwhile
+	// counted).
+	const [properties, sources] = await Promise.all([
+		needs.properties ? documentProperties(session.context.model.package) : undefined,
+		needs.sources ? documentSources(session.context) : undefined
+	])
 
 	await editor.whenSettled()
 
+	const counts = needs.counts ? await editor.bodyCount() : undefined
 	const stamp = updateStamp(session)
 
 	if (session.readOnly || editor.session !== session || stamp === null) return false
@@ -380,7 +444,7 @@ async function update(editor: PagedEditor, all: boolean): Promise<boolean> {
 
 	// A table of the file kept as locked blocks stays as it is: Update Field updates page numbers only (Word's
 	// Update Table offers that first), and its entries are bytes; Update Table rebuilds it.
-	applyChanges(session, fieldChanges(pagedFieldHost(editor), session, from, to, stamp), undefined)
+	applyChanges(session, fieldChanges(pagedFieldHost(editor, { properties, counts, sources }), session, from, to, stamp), undefined)
 
 	return true
 }
@@ -409,24 +473,47 @@ async function updateToc(editor: PagedEditor, pagesOnly: boolean): Promise<boole
 	return (await placeToc(editor, session, region.instruction, region, undefined)) !== undefined
 }
 
-async function insertToc(editor: PagedEditor, levels: number, hyperlinks: boolean): Promise<boolean> {
+async function insertToc(editor: PagedEditor, instruction: string): Promise<boolean> {
 	const session = editor.session
 
 	await editor.whenSettled()
 
 	if (session.readOnly || editor.session !== session || !inParagraph(session.state)) return false
 
-	return (await placeToc(editor, session, tocInstruction(levels, hyperlinks), undefined, undefined)) !== undefined
+	return (await placeToc(editor, session, instruction, undefined, undefined)) !== undefined
 }
 
-// A new field at the selection, its result computed from the pages as they are.
-function insertField(editor: PagedEditor, instruction: string): boolean {
+// INDEX reads the pages its entries are on: after layout has caught up with the edits before it.
+async function insertIndex(editor: PagedEditor): Promise<boolean> {
+	const session = editor.session
+
+	await editor.whenSettled()
+
+	if (editor.session !== session) return false
+
+	return insertField(editor, INDEX_FIELD_CODE)
+}
+
+// A new field at the selection, its result computed from the pages as they are (a field showing the document's
+// properties, statistics or sources once they are read).
+export function insertField(editor: PagedEditor, instruction: string, extras?: FieldExtras): boolean | Promise<boolean> {
 	const session = editor.session
 	const code = parseFieldCode(instruction)
 
 	if (session.readOnly || !inParagraph(session.state) || code.type === "") return false
 
-	if (code.type === "REF" || code.type === "PAGEREF") {
+	if (extras === undefined) {
+		const needs = fieldNeeds(code)
+		const properties = loadedProperties(session.context.model.package)
+		const sources = loadedSources(session.context)
+
+		if (needs.counts || (needs.properties && properties === undefined) || (needs.sources && sources === undefined))
+			return fieldExtras(editor, needs).then(read => editor.session === session && insertField(editor, instruction, read))
+
+		if (needs.properties || needs.sources) return insertField(editor, instruction, { properties, sources })
+	}
+
+	if (code.type === "REF" || code.type === "PAGEREF" || code.type === "NOTEREF") {
 		const name = code.args[0]?.toLowerCase() ?? ""
 		const body = editor.body.session
 
@@ -452,7 +539,10 @@ function insertField(editor: PagedEditor, instruction: string): boolean {
 
 	if (inserted?.type !== nodes.field) return false
 
-	const result = new FieldEvaluation(pagedFieldHost(editor), session, session.context.identity.now(), tr.doc).result(inserted, pos)
+	const result = new FieldEvaluation(pagedFieldHost(editor, extras), session, session.context.identity.now(), tr.doc).result(
+		inserted,
+		pos
+	)
 
 	if (result !== undefined && result !== "") tr.setNodeAttribute(pos, "result", result)
 
@@ -615,7 +705,16 @@ const document: DocumentHandlers = {
 	},
 	"toc.insert": {
 		enabled: context => insertable(context) && !context.editor.suspended && context.session === context.editor.body.session,
-		run: (context, command) => insertToc(context.editor, command.levels, command.hyperlinks)
+		run: (context, command) => insertToc(context.editor, tocInstruction(command.levels, command.hyperlinks))
+	},
+	"toc.insertFigures": {
+		enabled: context => insertable(context) && !context.editor.suspended && context.session === context.editor.body.session,
+		run: (context, command) => insertToc(context.editor, figuresInstruction(command.label, command.hyperlinks))
+	},
+	// Word's default index: a heading per letter. Its entries are the body's: inserted there alone.
+	"index.insert": {
+		enabled: context => insertable(context) && context.session === context.editor.body.session,
+		run: context => insertIndex(context.editor)
 	},
 	"toc.update": {
 		enabled: context => updatable(context) && hasToc(context.session),

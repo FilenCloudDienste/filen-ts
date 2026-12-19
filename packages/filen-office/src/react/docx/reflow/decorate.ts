@@ -3,7 +3,7 @@ import { Decoration, DecorationSet } from "prosemirror-view"
 import { DocxEditorSession, docxSchema } from "../../../core/docx/edit/index"
 import type { RevisionView } from "../../../core/docx/model/kinds"
 import { markerText, type StoryCounters } from "../../../core/docx/reflow/counters"
-import { casesText, paragraphCss, runCss, type CssFaces } from "../../../core/docx/reflow/css"
+import { casesText, paragraphCss, runCss, runFilter, type CssFaces, type RunFilter } from "../../../core/docx/reflow/css"
 import { cellTables, tableLook, type LaidTable } from "../../../core/docx/reflow/tables"
 import { ReviewKind, reviewIndexKept } from "../../../core/docx/review/index"
 import { SECTION_SHIFT, sectionBreakFlags } from "../../../core/docx/layout/output"
@@ -88,6 +88,11 @@ function styleAttrs(css: string, cases = false): Readonly<Record<string, string>
 	return cases ? interned(`cased:${css}`, () => ({ style: css, lang: "" })) : interned(`style:${css}`, () => ({ style: css }))
 }
 
+// An element of its own around a run's filtered glyphs (runFilter).
+function backdropAttrs(css: string): Readonly<Record<string, string>> {
+	return interned(`backdrop:${css}`, () => ({ nodeName: "span", style: css }))
+}
+
 // The look of a paragraph's element: the CSS of its own look and its runs' common one (what the paragraph style
 // gives), and whether that common one cases its text (casesText).
 export interface ParagraphStyle {
@@ -137,16 +142,36 @@ function runLooks(session: ReflowSource, paragraph: Node, faces: CssFaces, faces
 
 	const formats = session.formats
 	const format = formats.paragraph(paragraph)
-	const base = runCss(formats.styleRun(format, []), faces)
+	const styled = formats.styleRun(format, [])
+	const base = runCss(styled, faces)
+	// The paragraph's element never draws a filter (runFilter): its runs do.
+	const filtered = runFilter(styled, faces) !== undefined
 	const locals: Local[] = []
 
 	paragraph.forEach((child, at) => {
-		if (child.marks.length === 0 && child.isText) return
+		if (child.marks.length === 0 && child.isText && !filtered) return
 
 		const run = formats.resolvedRun(format, child.marks)
 		const css = runCss(run, faces)
+		const filter = runFilter(run, faces)
+		const from = 1 + at
+		const to = from + child.nodeSize
 
-		if (css !== base) locals.push({ from: 1 + at, to: 1 + at + child.nodeSize, node: false, attrs: styleAttrs(css, casesText(run)) })
+		if (filter === undefined) {
+			if (css !== base) locals.push({ from, to, node: false, attrs: styleAttrs(css, casesText(run)) })
+
+			return
+		}
+
+		// The glyphs' element first: a later decoration over the same range wraps it.
+		locals.push({
+			from,
+			to,
+			node: false,
+			attrs: styleAttrs(css.length === 0 ? filter.filter : `${css}; ${filter.filter}`, casesText(run))
+		})
+
+		if (filter.backdrop !== undefined) locals.push({ from, to, node: false, attrs: backdropAttrs(filter.backdrop) })
 	})
 
 	paragraphLooks.set(paragraph, { faces: facesVersion, locals })
@@ -562,17 +587,32 @@ function sectionAttrs(label: string): Readonly<Record<string, string>> {
 	return interned(`section:${label}`, () => ({ "data-fo-section": label }))
 }
 
-// `cases`: as for styleAttrs.
-function markerElement(text: string, css: string, cases: boolean): () => HTMLElement {
+// `cases`: as for styleAttrs. A filtered marker (runFilter) draws its glyphs in an element of their own, inside the
+// marker's that draws its backdrop.
+function markerElement(text: string, css: string, cases: boolean, filter: RunFilter | undefined): () => HTMLElement {
 	return () => {
 		const element = document.createElement("span")
 
 		element.className = "fo-docx-reflow-marker"
 		element.contentEditable = "false"
-		element.textContent = text
 
-		if (css.length > 0) element.setAttribute("style", css)
 		if (cases) element.setAttribute("lang", "")
+
+		if (filter === undefined) {
+			element.textContent = text
+
+			if (css.length > 0) element.setAttribute("style", css)
+
+			return element
+		}
+
+		const glyphs = document.createElement("span")
+
+		glyphs.textContent = text
+		glyphs.setAttribute("style", css.length === 0 ? filter.filter : `${css}; ${filter.filter}`)
+		element.append(glyphs)
+
+		if (filter.backdrop !== undefined) element.setAttribute("style", filter.backdrop)
 
 		return element
 	}
@@ -697,11 +737,12 @@ export function storyDecorations(input: StoryDecorations): DecorationSet {
 				}
 
 				const shown = markerText(session, paragraph, text)
+				const filter = run === undefined ? undefined : runFilter(run, faces)
 
 				decorations.push(
-					Decoration.widget(pos, markerElement(shown, css, run !== undefined && casesText(run)), {
+					Decoration.widget(pos, markerElement(shown, css, run !== undefined && casesText(run), filter), {
 						side: -1,
-						key: `m${shown}\u0000${css}`,
+						key: `m${shown}\u0000${css}\u0000${filter === undefined ? "" : `${filter.filter}\u0000${filter.backdrop ?? ""}`}`,
 						marks: [],
 						ignoreSelection: true
 					})

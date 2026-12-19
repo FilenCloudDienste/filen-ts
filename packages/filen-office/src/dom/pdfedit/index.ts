@@ -26,15 +26,19 @@ export {
 	type PdfFormCommands,
 	type PdfFormDesignCommands,
 	type PdfOcrCommands,
+	type PdfOutlineCommands,
+	PDF_OUTLINE_TITLE_MAX,
 	type PdfPageCommands,
 	type PdfRedactCommands,
 	type PdfRedactFinding,
 	type PdfSignCommands,
 	type PdfSignFieldArgs,
 	type PdfTextEditCommands,
+	FORM_VALUE_INVALID,
 	TEXT_EDIT_UNSAFE
 } from "./commands/index"
 export type { PdfExtractArgs, PdfExtractBegun } from "./pages/extractRequest"
+export type { PdfPageImage, PdfPageImageArgs } from "./pageImageRequest"
 export type { PdfSourceAttach } from "./pages/sources"
 export { PdfEngineRefusal, type OpenDocument, type PdfEngineContext, type PdfEngineHost, type ReadDocument } from "./context"
 export { hanFamily, installReadFontHook, readFontFamily, SCRIPT_FAMILY, type ReadFontSource } from "./readFonts"
@@ -63,6 +67,7 @@ export {
 	type PdfOpenResult,
 	type PdfOpenSource,
 	type PdfPageAnnotations,
+	type PdfPageLinks,
 	type PdfPageInfo,
 	type PdfPermission,
 	type PdfPrintRender,

@@ -14,8 +14,10 @@ export const previewPdfNotices = {
 	previewPdfTooLarge: "This PDF is too large to edit in this browser (limit {{size}}). You can still view, print and check signatures.",
 	/** PDF editor — error when one change (e.g. inserting many pages) would need more memory than the browser gives the editor */
 	previewPdfOverBudget: "This change needs more memory than this browser allows for a file this size.",
-	/** PDF editor — notice on a form whose fields are computed or formatted by scripts embedded in the PDF, which the app never runs */
-	previewPdfScripts: "This form uses scripts for calculations or formatting. They don't run here, so calculated fields won't update.",
+	/** PDF editor — notice on a form whose fields are computed or formatted by custom scripts embedded in the PDF, which the app doesn't run (standard totals, number, date and range rules do work) */
+	previewPdfScripts: "This form uses custom scripts that don't run here, so some calculated or formatted fields may not update.",
+	/** PDF editor — error when a value typed into a form field doesn't match the field's format (e.g. a number or date field) or its allowed range */
+	previewPdfFormInvalidValue: "This value doesn't match the field's format or allowed range.",
 	/** PDF editor — notice on a form made only with XFA (an older form technology), whose fields cannot be filled in the app */
 	previewPdfXfaOnly: "This form uses XFA, which can't be filled here. You can still view and print it.",
 	/** PDF editor — notice before a change to a PDF that carries accessibility tags (structure for screen readers) */

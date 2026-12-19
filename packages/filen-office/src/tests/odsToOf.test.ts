@@ -105,8 +105,22 @@ describe("Formulas written as OpenFormula", () => {
 		expect(canonicalFormula("sum('Sheet1'!a1)")).toBe(canonicalFormula("SUM(Sheet1!A1)"))
 	})
 
+	it("writes 3-D references with the sheet at each end, one cell as a range of it (§5.8)", () => {
+		expect(written("SUM(Jan:Dec!B2)")).toBe("of:=SUM([$Jan.B2:$Dec.B2])")
+		expect(written("SUM(Sheet1:Sheet3!$A$1:B2)")).toBe("of:=SUM([$Sheet1.$A$1:$Sheet3.B2])")
+		expect(written("SUM('Jan 1:Mar''s'!A1:B2)")).toBe("of:=SUM([$'Jan 1'.A1:$'Mar''s'.B2])")
+		expect(written("SUM(Jan:Dec!A:B,A1)")).toBe("of:=SUM([$Jan.A:$Dec.B];[.A1])")
+		expect(written("SUM(Jan:Dec!B2:B2)")).toBe("of:=SUM([$Jan.B2:$Dec.B2])")
+	})
+
+	it("never takes an unquoted cell before a span's ':' for a sheet, but does a column-shaped name", () => {
+		expect(written("Jan!A1:B2:C3:Dec!D4")).toBe("of:=[$Jan.A1:.B2]:[.C3]:[$Dec.D4]")
+		expect(written("SUM(A1:Dec!B2)")).toBe("of:=SUM([.A1]:[$Dec.B2])")
+		expect(written("Jan!A1:Foo:Dec!C3")).toBe("of:=[$Jan.A1]:[$Foo.C3:$Dec.C3]")
+	})
+
 	it("refuses what an .ods cannot hold", () => {
-		expect(refusal("SUM(Sheet1:Sheet3!A1)")).toBe("reference")
+		expect(refusal("SUM([1]Jan:Dec!A1)")).toBe("reference")
 		expect(refusal("SUM(Table1[Amount])")).toBe("reference")
 		expect(refusal("[1]Sheet1!A1")).toBe("reference")
 		expect(refusal("Sheet1!Name")).toBe("reference")

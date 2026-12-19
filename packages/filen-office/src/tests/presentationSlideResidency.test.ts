@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { emitPptx } from "../core/pptx/write/emit"
 import type { Deck, SlideRef } from "../core/presentation/model"
-import { findInDeck } from "../dom/presentation/engine/find"
+import { findInDeck, outlineOfSlides } from "../dom/presentation/engine/find"
 import { pptxParts } from "../dom/presentation/engine/open/pptx"
 import { holdSlide, RESIDENT_SLIDES } from "../dom/presentation/engine/residency"
 import { renderSlideFor } from "../dom/presentation/engine/view"
@@ -111,6 +111,35 @@ describe("presentation slide residency", () => {
 
 		expect([...(await findInDeck(h.context, "apple"))]).toEqual([...first])
 		expect(parsedSlides(deck)).toBe(RESIDENT_SLIDES)
+		h.close()
+	})
+
+	it("answers a slide let go of at the revision the caller knows unchanged, without parsing it again", { timeout: 60_000 }, async () => {
+		const h = await editHarness(bigDeck(), { emit: emitPptx } as never)
+		const deck = h.session.deck
+		const first = await outlineOfSlides(h.context)
+
+		expect(first).toHaveLength(COUNT)
+		expect(parsedSlides(deck)).toBe(RESIDENT_SLIDES)
+		expect(deck.nodes.has(refAt(deck, 0))).toBe(false)
+
+		const resident = [...deck.nodes.keys()]
+		const known = new Map(first.map(slide => [slide.ref, slide.revision]))
+		const again = await outlineOfSlides(h.context, known)
+
+		expect(again.map(slide => slide.unchanged)).toEqual(first.map(() => true))
+		expect(again.map(slide => slide.revision)).toEqual(first.map(slide => slide.revision))
+		// Nothing parsed again, nothing let go of.
+		expect([...deck.nodes.keys()]).toEqual(resident)
+
+		// A slide the caller has not read is read.
+		known.delete(refAt(deck, 0))
+
+		const partial = await outlineOfSlides(h.context, known)
+
+		expect(partial[0]).toMatchObject({ index: 0, title: { id: 2 } })
+		expect(partial[0]?.unchanged).toBeUndefined()
+		expect(partial.slice(1).every(slide => slide.unchanged === true)).toBe(true)
 		h.close()
 	})
 

@@ -1,6 +1,6 @@
 import { useEffect } from "react"
 import { useTranslation } from "react-i18next"
-import { ClipboardPasteIcon, CopyIcon, PanelTopIcon, ScissorsIcon, SearchIcon, Undo2Icon } from "lucide-react"
+import { ChevronDownIcon, ClipboardPasteIcon, CopyIcon, PanelTopIcon, ScissorsIcon, SearchIcon, Undo2Icon } from "lucide-react"
 import type { ShapeRef } from "@filen/office/core/presentation"
 import {
 	formatPainterOf,
@@ -10,6 +10,9 @@ import {
 	useTextEditing,
 	type FormatPainterHost
 } from "@filen/office/react/presentation"
+import { Button } from "@/components/ui/button"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 import { FormatPainterButton } from "@/features/office/components/formatPainterButton"
 import { keepFocus } from "@/features/office/lib/officeControls"
@@ -18,6 +21,8 @@ import { isMacPlatform } from "@/lib/keymap/kbd.logic"
 import { KbdKeys } from "@/lib/keymap/kbd"
 import { TEXT_ROLES, editorOf, type TextRibbonEditor } from "@/features/presentation/components/ribbon/homeText.logic"
 import type { PresentationGroups } from "@/features/presentation/components/ribbon/tabs"
+import { PasteSpecialDialog } from "@/features/presentation/components/ribbon/pasteSpecial"
+import { useRibbonDialog } from "@/features/presentation/components/ribbon/ribbonDialogs"
 import {
 	FindMenu,
 	LayoutMenu,
@@ -35,6 +40,7 @@ import {
 // A button's width with its gap, a dropdown trigger's, as the browsers lay them out (ribbonFit's estimates).
 const BUTTON = 30
 const MENU = 44
+const CHEVRON = 20
 const NEW_SLIDE = 124
 
 // The painter's targets: the selected shapes that hold text, and whether a click on the one selected opens its body.
@@ -89,10 +95,12 @@ function FormatPainterControl({ editor }: { editor: TextRibbonEditor }) {
 }
 
 // Paste, Cut and Copy (PowerPoint's Clipboard group): the objects selected on the slide, else the slides selected in
-// the list; Paste reads the clipboard inside the press (the keys work where the browser keeps it from buttons).
-function ClipboardButtons() {
+// the list; Paste reads the clipboard inside the press (the keys work where the browser keeps it from buttons). Its
+// menu holds Paste Special, which asks how to paste what the clipboard holds.
+function ClipboardButtons({ ribbon }: { ribbon: TextRibbonEditor }) {
 	const { t } = useTranslation("preview")
 	const scope = usePresentationEditor()
+	const dialog = useRibbonDialog(ribbon)
 
 	if (scope?.clipboard === undefined) return null
 
@@ -113,6 +121,57 @@ function ClipboardButtons() {
 			>
 				<ClipboardPasteIcon />
 			</TooltipIconButton>
+			<DropdownMenu>
+				<Tooltip>
+					<TooltipTrigger
+						render={
+							<DropdownMenuTrigger
+								render={
+									<Button
+										variant="ghost"
+										size="icon-sm"
+										aria-label={t("previewPptxPasteOptions")}
+										disabled={none}
+										className="-ml-1 w-4 shrink-0"
+										onMouseDown={keepFocus}
+									>
+										<ChevronDownIcon className="size-3" />
+									</Button>
+								}
+							/>
+						}
+					/>
+					<TooltipContent>{t("previewPptxPasteOptions")}</TooltipContent>
+				</Tooltip>
+				<DropdownMenuContent
+					align="start"
+					data-preview-surface
+				>
+					<DropdownMenuItem
+						onClick={() => {
+							clipboard.paste()
+						}}
+					>
+						{t("previewPptxClipboardPaste")}
+					</DropdownMenuItem>
+					<DropdownMenuItem
+						onClick={() => {
+							clipboard.pasteSpecial((choices, paste) => {
+								dialog.open((_live, close) => (
+									<PasteSpecialDialog
+										choices={choices}
+										onPaste={paste}
+										onClose={close}
+									/>
+								))
+							})
+						}}
+					>
+						{t("previewPptxPasteSpecialMenu")}
+					</DropdownMenuItem>
+				</DropdownMenuContent>
+			</DropdownMenu>
+			{dialog.view}
 			<TooltipIconButton
 				label={t("previewPptxClipboardCut")}
 				disabled={none}
@@ -160,11 +219,11 @@ export const homeGroups: PresentationGroups = context => {
 						id: "clipboard",
 						label: context.t("previewOfficeRibbonClipboard", { ns: "preview" }),
 						icon: ClipboardPasteIcon,
-						width: 4 * BUTTON,
+						width: 4 * BUTTON + CHEVRON,
 						priority: 4,
 						content: (
 							<>
-								<ClipboardButtons />
+								<ClipboardButtons ribbon={editor} />
 								<FormatPainterControl editor={editor} />
 							</>
 						)
@@ -182,7 +241,7 @@ export const homeGroups: PresentationGroups = context => {
 						priority: 6,
 						content: (
 							<>
-								<NewSlideControl />
+								<NewSlideControl ribbon={editor} />
 								<LayoutMenu />
 								<SectionMenu />
 								<SlideButtons />

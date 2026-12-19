@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from "vitest"
-import { turnMatrix, turnTransform } from "../core/docx/layout/turns"
+import { TurnFlag, composeTurns, turnMatrix, turnTransform } from "../core/docx/layout/turns"
 import type { DocxPageData, DocxTextStyle } from "../dom/docx/protocol"
 import { paintPage, patchPage } from "../react/docx/paint/page"
 
@@ -28,7 +28,7 @@ function page(angle: number | undefined, top = 100): DocxPageData {
 			? {}
 			: {
 					turnCount: 1,
-					turnFloats: Float32Array.from([96, 100, 40, 200]),
+					turnFloats: Float32Array.from([96, 100, 40, 200, 1, 0, 0, 1, 0, 0]),
 					turnInts: Int32Array.from([angle, 0, 1, 0, 1, 0, 1]),
 					objectTurns: Int32Array.from([0])
 				}
@@ -102,5 +102,24 @@ describe("sideways text on the page", () => {
 
 		expect(upright.lines[0]?.text.style.transform).toBe("")
 		expect(upright.root.querySelector<HTMLElement>(".fo-docx-box")?.style.transform).toBe("")
+	})
+})
+
+describe("turns within a sideways page", () => {
+	it("draws a line of a box's turn through the page's turn too, and upright objects as placed", () => {
+		// The page turned by 90; inside its frame, a box (100, 200, 50, 80) turned by 270 holding the first line.
+		const data: DocxPageData = {
+			...page(undefined),
+			turnCount: 2,
+			turnFloats: Float32Array.from([100, 200, 50, 80, 1, 0, 0, 1, 0, 0, 0, 0, 816, 1056, 1, 0, 0, 1, 0, 0]),
+			turnInts: Int32Array.from([270, 0, 1, 0, 0, 0, 0, 1, 0, 90, 0, 2, 0, 1, 1, 1, -1, TurnFlag.UPRIGHT_OBJECTS]),
+			objectTurns: Int32Array.from([-1])
+		}
+		const painted = paintPage(data, { document, tables })
+		const both = composeTurns(turnMatrix(90, 0, 0, 816, 1056), turnMatrix(270, 100, 200, 50, 80))
+
+		expect(painted.lines[0]?.text.style.transform).toBe(turnTransform(both, 0, 100))
+		expect(painted.lines[1]?.text.style.transform).toBe(turnTransform(turnMatrix(90, 0, 0, 816, 1056), 0, 400))
+		expect(painted.objects[0]?.element.style.transform).toBe("")
 	})
 })

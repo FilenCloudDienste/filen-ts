@@ -29,23 +29,10 @@ export interface LevelSource {
 	readonly properties: number
 }
 
-// The element of an mc:AlternateContent the renderer draws: the Fallback when the Choice holds a14:m math (its
-// Fallback is the equation as a picture), else the Choice's first drawable child, else the Fallback's.
+// The element of an mc:AlternateContent the renderer draws: the Choice's first drawable child, else the Fallback's (an
+// equation in a Choice is drawn from its math, not from the Fallback's picture of it).
 export function drawableElement(reader: DrawingReader, node: number): number {
-	if (!reader.is(node, D.MC, "AlternateContent")) {
-		// A shape inside a Choice that holds math: draw its Fallback instead.
-		const branch = reader.document.parent(node)
-		const holder = branch < 0 ? -1 : reader.document.parent(branch)
-
-		if (branch >= 0 && holder >= 0 && reader.is(branch, D.MC, "Choice") && reader.descendant(node, D.A14, "m") >= 0) {
-			const fallback = reader.child(holder, D.MC, "Fallback")
-			const element = fallback < 0 ? -1 : reader.document.firstChildElement(fallback)
-
-			if (element >= 0) return element
-		}
-
-		return node
-	}
+	if (!reader.is(node, D.MC, "AlternateContent")) return node
 
 	const document = reader.document
 	let choice = -1
@@ -59,9 +46,7 @@ export function drawableElement(reader: DrawingReader, node: number): number {
 	const first = (branch: number): number => (branch < 0 ? -1 : document.firstChildElement(branch))
 	const chosen = first(choice)
 
-	if (chosen >= 0 && reader.descendant(choice, D.A14, "m") < 0) return chosen
-
-	return first(fallback) >= 0 ? first(fallback) : chosen
+	return chosen >= 0 ? chosen : first(fallback)
 }
 
 export function levelSource(services: RenderServices, shape: ShapeNode): LevelSource | undefined {

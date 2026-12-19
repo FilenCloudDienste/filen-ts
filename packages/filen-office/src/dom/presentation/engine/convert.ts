@@ -17,20 +17,21 @@ import { SavePortAbortedError, savePortWriter, type SavePortEnd } from "@filen/s
 import { presentationRealm } from "../services"
 import { MAX_SVG_BYTES } from "../svgPort"
 import { odpParts } from "./open/odp"
-import { pptLosses, pptPassword } from "./open/ppt"
+import { pptLosses } from "./open/ppt"
 import { pptxParts } from "./open/pptx"
 import { pptxSaveSource, sealPptx } from "./save"
+import { deckPassword } from "./password"
 import { relayoutDiagram } from "./smartart"
 import { AVERAGE_MEASURER } from "../../../core/smartart/relayout"
 
 // freshParts: the session's deck, unsaved edits included, written as a new package of the other format (or a
 // Transitional copy of a gated PresentationML deck) and streamed to the port (@filen/shared/savePort; the page reads it or an
 // upload takes it), through the conversions of core/convert/presentation. It runs as one turn of the deck, after the
-// commands before it. A password-protected deck's PresentationML copy is sealed as Agile under the same key (an
-// encrypted pptx through its save sealer, a PowerPoint 97–2003 deck under its open password); its ODF copy is refused
-// "encrypted" (an OpenDocument copy cannot keep the protection) before the port is touched.
+// commands before it. A password-protected deck's PresentationML copy is sealed as Agile under the same password (an
+// encrypted pptx through its save sealer, a PowerPoint 97–2003 or OpenDocument deck under its password); its ODF copy
+// is refused "encrypted" (an OpenDocument copy cannot keep the protection) before the port is touched.
 
-// A PresentationML package sealed as Agile under `password` (a PowerPoint 97–2003 deck's copy, under its open password).
+// A PresentationML package sealed as Agile under `password` (a PowerPoint 97–2003 or OpenDocument deck's copy).
 export function passwordSeal(password: string, slicing?: Slicing): (zip: Uint8Array) => Promise<Uint8Array> {
 	return async zip => {
 		const { sealer, release } = packageSealer(await passwordOfficeKey(password))
@@ -80,7 +81,7 @@ function sealerOf(session: EngineSession, slicing: Slicing): ((zip: Uint8Array) 
 	if (deck.protection.encrypted === undefined) return undefined
 	if (deck.format === "pptx") return zip => sealPptx(zip, deck, slicing)
 
-	const password = pptPassword(deck)
+	const password = deckPassword(deck)
 
 	return password === undefined ? undefined : passwordSeal(password, slicing)
 }

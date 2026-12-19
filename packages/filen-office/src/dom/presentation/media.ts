@@ -299,7 +299,8 @@ function mediaRead(source: ByteSource, offset: number, length: number): Promise<
 
 type ArchiveAt = () => { readonly entry: ZipEntry; readonly source: ByteSource; readonly layout: Promise<{ readonly dataOffset: number }> }
 
-// The entry `name` of the session's package as it is when read (after a save, the saved file's).
+// The entry `name` of the session's package as it is when read (after a save, the saved file's). Offsets are read
+// from the archive's own source: a decrypted package's archive reads the plain bytes, not the encrypted file.
 function archiveOf(session: EngineSession, name: string): ArchiveAt {
 	return () => {
 		const opened = session.package.archive
@@ -307,7 +308,7 @@ function archiveOf(session: EngineSession, name: string): ArchiveAt {
 
 		if (opened === undefined || current === undefined) throw new Error(`${name} is not in the package`)
 
-		return { entry: current, source: session.package.source, layout: opened.layout(current) }
+		return { entry: current, source: opened.source, layout: opened.layout(current) }
 	}
 }
 
@@ -654,7 +655,7 @@ function packageEntry(session: EngineSession, part: string, size: number): Omit<
 			if (archive === undefined || entry === undefined || entry.method !== 0)
 				throw new Error(`${name} is not a stored entry of the package`)
 
-			return owned(await mediaRead(session.package.source, (await archive.layout(entry)).dataOffset + offset, length))
+			return owned(await mediaRead(archive.source, (await archive.layout(entry)).dataOffset + offset, length))
 		}
 	}
 }

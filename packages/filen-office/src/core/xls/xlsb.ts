@@ -1,0 +1,141 @@
+import { relationshipKind } from "../docx/package"
+import { SheetLossyReport } from "../ods/convert/report"
+import { bytesSource, OpcPackage, type ByteSource, type Relationships } from "../opc/index"
+import { XlsxReadError } from "../xlsx/read/errors"
+import { DEFAULT_XLSX_LIMITS, workbookReadLimits, workbookZipLimits } from "../xlsx/read/limits"
+import { XlsReadError } from "./errors"
+import type { XlsConversion } from "./index"
+import { newSheet, type XlsReadState, type XlsSheet } from "./sheet"
+import { writeXlsxPackage } from "./write"
+import { readXlsbComments, readXlsbSheet } from "./xlsbSheet"
+import { readXlsbStrings, readXlsbStyles, readXlsbWorkbook, sheetKindOf } from "./xlsbWorkbook"
+
+export interface XlsbToXlsxOptions {
+	// Cells (stored, blank ones with a format among them) across every sheet; past it an XlsxReadError "tooLarge".
+	readonly maxTotalCells?: number
+	// Checked between parts; once aborted, the conversion throws an AbortError.
+	readonly signal?: { readonly aborted: boolean }
+}
+
+function throwIfAborted(signal: { readonly aborted: boolean } | undefined): void {
+	if (signal?.aborted === true) throw new DOMException("The conversion was aborted.", "AbortError")
+}
+
+// An Excel binary workbook (.xlsb, [MS-XLSB]) as an .xlsx: cell values and formulas (shared and array ones kept as
+// such), number formats, fonts, fills, borders and alignment with their theme colors, the theme, column widths and
+// row heights, merged cells, defined names, notes, hyperlinks, data tables, frozen panes and view settings, sheet and
+// workbook protection and page setup. What it does not read (charts, pictures and other drawing objects, conditional
+// formats, data validation, pivot tables, tables, AutoFilter criteria, sparklines, macros, links to other workbooks
+// and the formulas that use them) is listed in `lossy`; such a formula keeps its cached value. A package that is not
+// a binary workbook throws an XlsReadError "malformed".
+export async function xlsbToXlsx(file: Uint8Array | ByteSource, options: XlsbToXlsxOptions = {}): Promise<XlsConversion> {
+	const maxCells = options.maxTotalCells ?? Number.POSITIVE_INFINITY
+	const limits = Number.isFinite(maxCells) ? workbookReadLimits(maxCells) : DEFAULT_XLSX_LIMITS
+	const opc = await OpcPackage.open(file instanceof Uint8Array ? bytesSource(file) : file, {
+		limits: workbookZipLimits(limits, "xlsx")
+	}).catch((error: unknown) => {
+		throw new XlsReadError("malformed", error instanceof Error ? error.message : String(error))
+	})
+	const main = (await opc.relationships("")).all.find(
+		relationship => !relationship.external && relationshipKind(relationship.type) === "officeDocument"
+	)
+
+	if (main?.partName === undefined || !opc.has(main.partName)) throw new XlsReadError("malformed", "the package has no workbook part")
+
+	const workbookPart = main.partName
+	const rels = await opc.relationships(workbookPart)
+	const related = (kind: string): string | undefined => partOf(opc, rels, kind)
+	const read = (part: string | undefined): Promise<Uint8Array | undefined> =>
+		part === undefined ? Promise.resolve(undefined) : opc.read(part)
+	const [workbookBytes, stylesBytes, stringsBytes, theme] = await Promise.all([
+		opc.read(workbookPart),
+		read(related("styles")),
+		read(related("sharedStrings")),
+		read(related("theme"))
+	])
+	throwIfAborted(options.signal)
+
+	const { globals, sheets: entries, hashedProtection } = readXlsbWorkbook(workbookBytes)
+	const losses = new SheetLossyReport(entries.map(entry => entry.name))
+
+	if (hashedProtection) losses.note("protectionPassword", undefined)
+
+	if (stylesBytes !== undefined) readXlsbStyles(stylesBytes, globals, losses)
+	if (stringsBytes !== undefined) readXlsbStrings(stringsBytes, globals.strings, limits.maxSharedStrings)
+	if (rels.all.some(relationship => relationship.type.endsWith("/vbaProject"))) losses.note("macros", undefined)
+
+	// Each sheet's part and kind from its relationship.
+	const parts = entries.map(entry => {
+		const relationship = entry.relationshipId === null ? undefined : rels.byId(entry.relationshipId)
+		const part = relationship === undefined || relationship.external ? undefined : relationship.partName
+		const kind = sheetKindOf(relationship === undefined ? undefined : relationshipKind(relationship.type))
+
+		globals.sheets.push({ name: entry.name, state: entry.state, kind, offset: 0 })
+
+		return part !== undefined && opc.has(part) ? part : undefined
+	})
+
+	globals.resolveNames()
+	losses.note("externalLink", undefined, globals.supBooks.filter(book => book.kind === "external").length)
+	losses.note("definedName", undefined, globals.names.filter(name => name.formula === undefined).length)
+
+	const state: XlsReadState = {
+		globals,
+		extraStrings: [],
+		cells: 0,
+		maxCells,
+		losses,
+		tooLarge: cells => new XlsxReadError("tooLarge", `The workbook holds ${String(cells)} cells, over the ${String(maxCells)} limit.`)
+	}
+	const sheets: XlsSheet[] = []
+
+	for (const [k, bound] of globals.sheets.entries()) {
+		throwIfAborted(options.signal)
+
+		const part = parts[k]
+
+		if (bound.kind === "chart") losses.note("chart", bound.name)
+		else if (bound.kind === "other") losses.note("other", bound.name)
+
+		if (part === undefined || (bound.kind !== "worksheet" && bound.kind !== "macro")) {
+			sheets.push(newSheet(bound))
+
+			continue
+		}
+
+		const sheetRels = await opc.relationships(part)
+		const links = new Map<string, string>()
+
+		for (const relationship of sheetRels.all) {
+			const kind = relationshipKind(relationship.type)
+
+			if (kind === "hyperlink" && relationship.external) links.set(relationship.id, relationship.target)
+			else if (kind === "pivotTable") losses.note("pivotTable", bound.name)
+		}
+
+		const sheet = readXlsbSheet(await opc.read(part), bound, state, links)
+		const comments = partOf(opc, sheetRels, "comments")
+
+		if (comments !== undefined) readXlsbComments(await opc.read(comments), sheet)
+
+		sheets.push(sheet)
+	}
+
+	throwIfAborted(options.signal)
+
+	return {
+		xlsx: await writeXlsxPackage({ globals, sheets, extraStrings: state.extraStrings, ...(theme !== undefined && { theme }) }),
+		lossy: losses.list()
+	}
+}
+
+// The part an internal relationship of `kind` names, when the package has it.
+function partOf(opc: OpcPackage, rels: Relationships, kind: string): string | undefined {
+	return rels.all.find(
+		relationship =>
+			!relationship.external &&
+			relationship.partName !== undefined &&
+			relationshipKind(relationship.type) === kind &&
+			opc.has(relationship.partName)
+	)?.partName
+}

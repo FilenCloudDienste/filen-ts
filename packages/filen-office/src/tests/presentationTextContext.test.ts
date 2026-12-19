@@ -1,8 +1,12 @@
+import { EditorState } from "prosemirror-state"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
-import { type ShapeRef, type TextBody } from "../core/presentation/model"
+import { selectAllIn, selectionParagraphs, selectionParaProps, setParaProps } from "../core/presentation/edit/commands/text"
+import { type ParaProps, type ShapeRef, type TextBody } from "../core/presentation/model"
+import { bodyToDoc } from "../core/presentation/text/schema"
 import { layoutShapeText, textSeedOf } from "../dom/presentation/engine/text"
 import { presentationTextServices, renderSlideFor } from "../dom/presentation/engine/view"
 import { installPresentationRealm } from "../dom/presentation/services"
+import { defaultsOf } from "../react/presentation/edit/text/controller"
 import { HmtxMeasurer, nodeFontAssets, nodeFontHost } from "./layoutFixtures"
 import { body, buildPptx, COLOR_MAP, para, sp, tree, xfrm } from "./pptxFixtures"
 import { SOURCE_EMITTER, editHarness, type EditHarness } from "./presentationEditFixtures"
@@ -41,6 +45,18 @@ function deck(): Uint8Array {
 					sp(3, "Subtitle 2", 'type="body" idx="1"', xfrm(914400, 1828800, 7315200, 1828800)) +
 					sp(5, "Words", undefined, `${xfrm(914400, 4114800, 3657600, 914400)}${RECT}`, body(para("Hello World"))) +
 					sp(7, "Plain box", undefined, `${xfrm(4572000, 4114800, 2743200, 1371600)}${RECT}`) +
+					sp(
+						11,
+						"Own paragraphs",
+						undefined,
+						`${xfrm(914400, 5486400, 3657600, 914400)}${RECT}`,
+						body(
+							para("Tabbed", "", '<a:pPr><a:tabLst><a:tab pos="914400" algn="l"/></a:tabLst></a:pPr>') +
+								para("Centred", "", '<a:pPr algn="ctr"/>'),
+							"<a:bodyPr/>",
+							'<a:lstStyle><a:lvl1pPr marL="12700"/></a:lstStyle>'
+						)
+					) +
 					TABLE
 			}
 		]
@@ -123,6 +139,44 @@ describe("presentation text context", () => {
 			expect(seed.layout.lineCount, String(id)).toBe(1)
 			expect(seed.resolved, String(id)).toHaveLength(1)
 		}
+
+		h.close()
+	})
+
+	it("seeds each level's chain without any paragraph's own pPr, so one paragraph's stops never show on another", async () => {
+		const h = await harness()
+		const seed = await textSeedOf(h.context, h.ref(11))
+
+		expect(seed.chain).toHaveLength(9)
+		expect(seed.chain[0]?.marL).toBe(12700)
+		expect(seed.chain[0]?.tabs).toBeUndefined()
+		expect(seed.chain[0]?.algn).not.toBe("ctr")
+
+		const defaults = defaultsOf(seed)
+		const state = selectAllIn(EditorState.create({ doc: bodyToDoc(seed.body).doc }))
+
+		expect(selectionParagraphs(state, defaults).map(pPr => pPr.tabs)).toEqual([[{ pos: 914400, algn: "l" }], undefined])
+		expect(selectionParaProps(state, defaults).tabs).toBeUndefined()
+
+		let edited = state
+
+		setParaProps({}, defaults, { set: [{ pos: 1828800, algn: "l" }], clear: [] })(state, tr => {
+			edited = state.apply(tr)
+		})
+
+		const tabs: unknown[] = []
+
+		edited.doc.forEach(paragraph => {
+			tabs.push((paragraph.attrs["pPr"] as ParaProps).tabs)
+		})
+
+		expect(tabs).toEqual([
+			[
+				{ pos: 914400, algn: "l" },
+				{ pos: 1828800, algn: "l" }
+			],
+			[{ pos: 1828800, algn: "l" }]
+		])
 
 		h.close()
 	})

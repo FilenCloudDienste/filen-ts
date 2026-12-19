@@ -15,6 +15,9 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { saveOfficeAutosave, useOfficeSettings } from "@/features/office/lib/officeSettings"
 import { EditorDownloadAsItems, type LiveConversion } from "@/features/drive/components/editorDownloadAs"
+import { EmbeddedFilesMenu } from "@/features/office/components/embeddedFilesMenu"
+import { PdfaMenuItem } from "@/features/office/components/pdfaMenuItem"
+import { PdfEncryptMenuItem } from "@/features/office/components/pdfEncryptMenuItem"
 import { useIsOnline } from "@/lib/useIsOnline"
 
 export interface SheetFileMenuProps {
@@ -25,6 +28,8 @@ export interface SheetFileMenuProps {
 	onDownloadCsv: (() => void) | undefined
 	// Offers Download as ▸ PDF (the sheet on show as it prints); undefined when the file may not be downloaded.
 	onDownloadPdf?: (() => void) | undefined
+	// The workbook is password-protected: its PDF is encrypted, never PDF/A.
+	pdfProtected?: boolean | undefined
 	// Offers Save as .xlsx (asks first).
 	onSaveAsXlsx: (() => void) | undefined
 	// Offers the autosave setting: the file is edited here.
@@ -37,7 +42,16 @@ export interface SheetFileMenuProps {
 
 // The spreadsheet's file actions, first in its ribbon: Save as .xlsx, Download as ▸ PDF, CSV or the formats the
 // workbook converts to, Print, and the autosave setting (the same synced setting as Settings → Advanced → Documents). Nothing to offer: not shown.
-export function SheetFileMenu({ text, onDownloadCsv, onDownloadPdf, onSaveAsXlsx, autosave, onPrint, liveConversion }: SheetFileMenuProps) {
+export function SheetFileMenu({
+	text,
+	onDownloadCsv,
+	onDownloadPdf,
+	pdfProtected,
+	onSaveAsXlsx,
+	autosave,
+	onPrint,
+	liveConversion
+}: SheetFileMenuProps) {
 	const { t } = useTranslation(["preview", "settings"])
 	const settings = useOfficeSettings()
 	const online = useIsOnline()
@@ -76,7 +90,11 @@ export function SheetFileMenu({ text, onDownloadCsv, onDownloadPdf, onSaveAsXlsx
 						<DropdownMenuSubTrigger>{t("previewSheetDownloadAs")}</DropdownMenuSubTrigger>
 						<DropdownMenuSubContent data-preview-surface>
 							{onDownloadPdf === undefined ? null : (
-								<DropdownMenuItem onClick={onDownloadPdf}>{t("previewSheetDownloadPdf")}</DropdownMenuItem>
+								<>
+									<DropdownMenuItem onClick={onDownloadPdf}>{t("previewSheetDownloadPdf")}</DropdownMenuItem>
+									<PdfaMenuItem isProtected={pdfProtected === true} />
+									<PdfEncryptMenuItem />
+								</>
 							)}
 							{onDownloadCsv === undefined ? null : (
 								<DropdownMenuItem onClick={onDownloadCsv}>
@@ -87,6 +105,7 @@ export function SheetFileMenu({ text, onDownloadCsv, onDownloadPdf, onSaveAsXlsx
 						</DropdownMenuSubContent>
 					</DropdownMenuSub>
 				) : null}
+				{downloads ? <EmbeddedFilesMenu /> : null}
 				{onPrint === undefined ? null : <DropdownMenuItem onClick={onPrint}>{t("previewSheetPrintMenu")}</DropdownMenuItem>}
 				{autosave ? (
 					<>

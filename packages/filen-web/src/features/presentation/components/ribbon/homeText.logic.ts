@@ -62,7 +62,13 @@ export interface TextTarget {
 	readonly paragraph: Partial<ParaProps>
 	readonly bodyPr: Partial<TextBodyProps>
 	apply(make: (defaults: TextDefaults) => TextCommand): void
-	setBodyPr(patch: Partial<TextBodyProps>): void
+	// A patch, or one made per box from that box's own a:bodyPr.
+	setBodyPr(patch: Partial<TextBodyProps> | ((own: Partial<TextBodyProps>) => Partial<TextBodyProps>)): void
+	// The a:bodyPr the target's boxes hold alike: the open body's, or what the selected shapes share.
+	readBodyPr(): Promise<Partial<TextBodyProps>>
+	// What each paragraph of the target shows (its own a:pPr over its level's): the open body's selected paragraphs, or
+	// every paragraph of the selected shapes.
+	readParagraphs(): Promise<readonly ParaProps[]>
 }
 
 export const THEME_FONTS: readonly { readonly value: string; readonly label: PreviewKey }[] = [

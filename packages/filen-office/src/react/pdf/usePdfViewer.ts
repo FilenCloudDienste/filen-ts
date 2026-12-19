@@ -1,9 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import {
+	asOptionalContentConfig,
 	pdfFitScale,
+	pdfLayers,
 	pdfPageInView,
 	pdfPageRotation,
 	pdfRotate,
+	pdfStepPage,
 	pdfStepZoomScale,
 	pdfWheelZoomScale,
 	pdfZoomPercent,
@@ -14,11 +17,14 @@ import {
 	PDF_FIND_LIMIT,
 	type PdfDestination,
 	type PdfFindResult,
+	type PdfLayer,
+	type PdfOptionalContentConfig,
+	type PdfSpreadMode,
 	type PdfViewerCommand,
 	type PdfViewerState
 } from "../../dom/pdf/index"
 import type { Slicing } from "../../core/slicing"
-import type { PdfPagesBinding } from "./pageColumn"
+import type { PdfPagesBinding, PdfPagesLayers } from "./pageColumn"
 import type { PdfDomDocument } from "./types"
 
 // The viewer over an open document: page tracking, navigation, zoom, rotation and find, driven by
@@ -151,6 +157,79 @@ function centreAnchor(scroller: HTMLElement, elements: ReadonlyMap<number, HTMLE
 	return zoomAnchor(scroller, elements, scroller.clientWidth / 2, scroller.clientHeight / 2)
 }
 
+// The document's layers as read, with the config the pages render with (toggled in place).
+interface LayerState {
+	readonly document: PdfDomDocument
+	readonly config: PdfOptionalContentConfig
+	readonly binding: PdfPagesLayers
+	readonly rows: readonly PdfLayer[]
+}
+
+// The view a presentation replaces, put back when it ends.
+interface SavedView {
+	readonly scale: number
+	readonly fit: Fit | null
+	readonly spread: PdfSpreadMode
+}
+
+function editableTarget(target: EventTarget | null): boolean {
+	if (!(target instanceof HTMLElement)) return false
+
+	return (
+		target instanceof HTMLInputElement ||
+		target instanceof HTMLTextAreaElement ||
+		target instanceof HTMLSelectElement ||
+		target.isContentEditable
+	)
+}
+
+// Controls that act on Space themselves: buttons and ARIA widgets of those roles.
+const SPACE_ACTIVATABLE =
+	'button, summary, [role="button"], [role="checkbox"], [role="radio"], [role="switch"], [role="menuitem"], [role="tab"]'
+
+// Controls that act on Enter themselves: the above plus links, which ignore Space.
+const ENTER_ACTIVATABLE = `a[href], [role="link"], ${SPACE_ACTIVATABLE}`
+
+function activatableTarget(event: KeyboardEvent, within: Element): boolean {
+	const target = event.target
+
+	if (!(target instanceof Element)) return false
+
+	const selector = event.key === "Enter" ? ENTER_ACTIVATABLE : event.key === " " ? SPACE_ACTIVATABLE : null
+
+	if (selector === null) return false
+
+	const control = target.closest(selector)
+
+	return control !== null && within.contains(control)
+}
+
+// The keys that step a presentation; Escape leaves full screen itself.
+function presentationStep(event: KeyboardEvent): "next" | "previous" | "first" | "last" | null {
+	if (event.ctrlKey || event.metaKey || event.altKey) return null
+
+	switch (event.key) {
+		case "ArrowRight":
+		case "ArrowDown":
+		case "PageDown":
+		case "Enter":
+			return "next"
+		case " ":
+			return event.shiftKey ? "previous" : "next"
+		case "ArrowLeft":
+		case "ArrowUp":
+		case "PageUp":
+		case "Backspace":
+			return "previous"
+		case "Home":
+			return "first"
+		case "End":
+			return "last"
+		default:
+			return null
+	}
+}
+
 function reducedMotion(): boolean {
 	return typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches
 }
@@ -163,6 +242,17 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 	// A document opens fitted to the view (narrow views) or at 100 %.
 	const [fit, setFit] = useState<Fit | null>(OPENING_FIT)
 	const [rotation, setRotation] = useState(0)
+	const [spread, setSpread] = useState<PdfSpreadMode>("none")
+	const [presenting, setPresenting] = useState(false)
+	const [layers, setLayers] = useState<LayerState | null>(null)
+	// The visibility the reader chose per layer id, put on the config of a document opened again (a reopen, the same
+	// file's groups).
+	const chosenLayers = useRef(new Map<string, boolean>())
+	const savedView = useRef<SavedView | null>(null)
+	// The view as last rendered, for the full-screen listener (registered once).
+	const viewRef = useRef<SavedView & { readonly page: number }>({ scale: PDF_BASE_SCALE, fit: OPENING_FIT, spread: "none", page: 1 })
+	// The latest page step, for the presentation's key listener.
+	const presentStepRef = useRef<(step: "next" | "previous" | "first" | "last") => void>(() => undefined)
 	// The page brought back to its start once a turn has laid the pages out again.
 	const keepRef = useRef<number | null>(null)
 	// The point a zoom keeps in place (the pointer's for Ctrl+wheel, else the view's centre). Written by every
@@ -342,7 +432,15 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 				// The view's centre stays put, unless the view is at the document's start (opening, or a fit there).
 				anchorRef.current = scroller.scrollTop > 0 || scroller.scrollLeft > 0 ? centreAnchor(scroller, elements.current) : null
 				setScale(previous =>
-					pdfFitScale(fit.mode, fitted.width, fitted.height, scroller.clientWidth, scroller.clientHeight, previous)
+					pdfFitScale(
+						fit.mode,
+						fitted.width,
+						fitted.height,
+						scroller.clientWidth,
+						scroller.clientHeight,
+						previous,
+						spread === "none" ? 1 : 2
+					)
 				)
 			}
 		}
@@ -367,7 +465,120 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 			live = false
 			observer?.disconnect()
 		}
-	}, [document, fit, rotation])
+	}, [document, fit, rotation, spread])
+
+	// The document's optional content groups, read once per document; a document without any (or an engine without
+	// optional content) shows no layers. The config is pdf.js's default visibility with the reader's choices put back:
+	// untouched, pages painted before it was read stay current (epoch 0).
+	useEffect(() => {
+		const reading = document.getOptionalContentConfig?.()
+
+		if (reading === undefined) return
+
+		let live = true
+
+		reading.then(
+			value => {
+				const config = asOptionalContentConfig(value)
+
+				if (!live || config === null) return
+
+				let changed = false
+
+				for (const [id, visible] of chosenLayers.current) {
+					if (config.getGroup(id) !== null) {
+						config.setVisibility(id, visible, false)
+						changed = true
+					}
+				}
+
+				const rows = pdfLayers(config)
+
+				if (rows.length === 0) return
+
+				setLayers({ document, config, binding: { config: Promise.resolve(config), epoch: changed ? 1 : 0 }, rows })
+			},
+			() => {
+				// Unreadable optional content: the pages keep the document's own visibility.
+			}
+		)
+
+		return () => {
+			live = false
+		}
+	}, [document])
+
+	useEffect(() => {
+		viewRef.current = { scale, fit, spread, page }
+	})
+
+	// Full screen on the page scroller is a presentation: one page at a time fitted to the screen (pdf.css), single
+	// pages. Leaving full screen (Escape, the browser's own controls) puts the view back as it was.
+	useEffect(() => {
+		const scroller = scrollerRef.current
+
+		if (scroller === null) return
+
+		const onChange = (): void => {
+			const now = globalThis.document.fullscreenElement === scroller
+			const current = viewRef.current
+
+			if (now && savedView.current === null) {
+				savedView.current = { scale: current.scale, fit: current.fit, spread: current.spread }
+				keepRef.current = current.page
+				anchorRef.current = null
+				setSpread("none")
+				setFit({ mode: "fitPage", page: current.page })
+				setPresenting(true)
+				scroller.focus({ preventScroll: true })
+			} else if (!now && savedView.current !== null) {
+				const saved = savedView.current
+
+				savedView.current = null
+				keepRef.current = current.page
+				anchorRef.current = null
+				setSpread(saved.spread)
+				setScale(saved.scale)
+				setFit(saved.fit === null ? null : { mode: saved.fit.mode, page: current.page })
+				setPresenting(false)
+			}
+		}
+
+		globalThis.document.addEventListener("fullscreenchange", onChange)
+
+		return () => {
+			globalThis.document.removeEventListener("fullscreenchange", onChange)
+		}
+	}, [])
+
+	// A presentation's keys, on the scroller (focused as it starts) ahead of a host's keymap, which they never reach.
+	useEffect(() => {
+		const scroller = scrollerRef.current
+
+		if (!presenting || scroller === null) return
+
+		const onKeyDown = (event: KeyboardEvent): void => {
+			// A form field's own keys (an overlay's inputs sit inside the scroller) edit it.
+			if (editableTarget(event.target)) return
+
+			const step = presentationStep(event)
+
+			if (step === null) return
+
+			// A focused control activates on its own key (its handler sits above the scroller).
+			if (activatableTarget(event, scroller)) return
+
+			event.preventDefault()
+			event.stopPropagation()
+			presentStepRef.current(step)
+		}
+
+		scroller.addEventListener("keydown", onKeyDown)
+
+		return () => {
+			scroller.removeEventListener("keydown", onKeyDown)
+		}
+	}, [presenting])
 
 	// `left`/`top` (PDF user space) put a destination's point at the view's top-left corner; without `top` the
 	// page's top goes there. The point needs the page's viewport, read only now: a newer navigation while it
@@ -446,7 +657,7 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 		const element = anchor === null ? undefined : elements.current.get(anchor.page)
 
 		if (anchor !== null && element !== undefined && scroller !== null) restoreAnchor(scroller, element, anchor)
-	}, [scale, rotation])
+	}, [scale, rotation, spread])
 
 	const shownPage = Math.min(page, pageCount)
 
@@ -456,6 +667,25 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 
 		return pending !== null && performance.now() < pending.until ? pending.page : page
 	}
+
+	useEffect(() => {
+		presentStepRef.current = step => {
+			switch (step) {
+				case "next":
+					goToPage(pdfStepPage(stepFrom(), 1, "none", pageCount), false)
+					break
+				case "previous":
+					goToPage(pdfStepPage(stepFrom(), -1, "none", pageCount), false)
+					break
+				case "first":
+					goToPage(1, false)
+					break
+				case "last":
+					goToPage(pageCount, false)
+					break
+			}
+		}
+	})
 
 	// Every scale change records where the view's centre is, so the zoom keeps it there.
 	const anchorCentre = (): void => {
@@ -468,10 +698,10 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 	const dispatch = (command: PdfViewerCommand): void => {
 		switch (command.type) {
 			case "page.previous":
-				goToPage(stepFrom() - 1, true)
+				goToPage(pdfStepPage(stepFrom(), -1, spread, pageCount), true)
 				break
 			case "page.next":
-				goToPage(stepFrom() + 1, true)
+				goToPage(pdfStepPage(stepFrom(), 1, spread, pageCount), true)
 				break
 			case "page.first":
 				goToPage(1, false)
@@ -513,6 +743,39 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 				anchorRef.current = null
 				setRotation(previous => pdfRotate(previous, command.type === "rotate.clockwise" ? 1 : -1))
 				break
+			case "view.spread":
+				if (command.mode === spread || presenting) break
+
+				keepRef.current = shownPage
+				anchorRef.current = null
+				setSpread(command.mode)
+				break
+			case "view.presentation": {
+				const scroller = scrollerRef.current
+
+				if (scroller === null || presenting || typeof scroller.requestFullscreen !== "function") break
+
+				scroller.requestFullscreen().catch(() => {
+					// Refused (no user gesture, a frame without the permission): the view stays as it is.
+				})
+				break
+			}
+			case "layer.toggle": {
+				const shown = layers?.document === document ? layers : null
+				const row = shown?.rows.find(entry => entry.id === command.id)
+
+				if (shown === null || row === undefined) break
+
+				shown.config.setVisibility(command.id, !row.visible)
+
+				// A radio-button group may have turned others off: every row's state is the reader's choice now.
+				const rows = pdfLayers(shown.config)
+
+				for (const entry of rows) if (entry.id !== null) chosenLayers.current.set(entry.id, entry.visible)
+
+				setLayers({ ...shown, rows, binding: { config: shown.binding.config, epoch: shown.binding.epoch + 1 } })
+				break
+			}
 			case "find.open":
 				setFind(previous => (previous.open ? previous : { ...CLOSED, open: true, caseSensitive: previous.caseSensitive }))
 				break
@@ -576,6 +839,7 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 	}
 
 	const count = find.result === null ? 0 : find.result.matches.length / PDF_FIND_INTS
+	const shownLayers = layers?.document === document ? layers : null
 	const state: PdfViewerState = {
 		page: shownPage,
 		pageCount,
@@ -583,6 +847,9 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 		zoom: pdfZoomPercent(scale),
 		zoomMode: fit === null || fit.mode === "auto" ? "custom" : fit.mode,
 		rotation,
+		spread,
+		presenting,
+		layers: shownLayers?.rows ?? [],
 		find: {
 			open: find.open,
 			query: find.query,
@@ -603,6 +870,8 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 			document,
 			scale,
 			rotation,
+			spread,
+			layers: shownLayers?.binding ?? null,
 			find: { matches: find.open ? (find.result?.matches ?? null) : null, active: find.active, reveal: find.reveal },
 			scrollerRef,
 			registerPage,

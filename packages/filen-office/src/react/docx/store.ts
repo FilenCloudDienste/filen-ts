@@ -1,3 +1,4 @@
+import type { CSSProperties } from "react"
 import { appendAll } from "../../core/arrays"
 import type { DecorationValue } from "../../core/docx/layout/index"
 import type { FontHost } from "../../core/fonts/index"
@@ -12,6 +13,7 @@ import type {
 	DocxOpenOptions,
 	DocxPageData,
 	DocxSessionApi,
+	DocxTextPaints,
 	DocxTextStyle
 } from "../../dom/docx/protocol"
 import { fontFaceHost } from "../../dom/fontFaceHost"
@@ -35,6 +37,8 @@ export interface DocxTables {
 	readonly styles: readonly DocxTextStyle[]
 	readonly decorations: readonly DecorationValue[]
 	readonly links: readonly DocxLinkTarget[]
+	// The fills, outlines and effects of runs' Word text effects (DocxTextStyle.paint, .outline, .effects).
+	readonly textPaints?: DocxTextPaints
 }
 
 export type DocxStatus = "loading" | "streaming" | "ready" | "error"
@@ -48,10 +52,17 @@ export interface DocxDocument {
 	// Final count once ready, else the larger of the pages so far and the estimate.
 	readonly pageCount: number
 	readonly tables: DocxTables
+	// The colour every page is drawn on (w:background): six hex digits, "" for the paper's.
+	readonly pageColor: string
 	readonly session: DocxSessionApi | undefined
 	// Object URLs of the document's images; revoked when the document closes.
 	readonly media: DocxMediaCache | undefined
 	readonly error: { readonly reason: DocxErrorReason; readonly message: string; readonly mainPartBytes: number | undefined } | undefined
+}
+
+// The style giving the pages the document's page colour (--fo-page-bg, css/docx.css), where it has one.
+export function pageColorStyle(color: string): CSSProperties {
+	return color === "" ? {} : ({ "--fo-page-bg": `#${color}` } as CSSProperties)
 }
 
 const EMPTY_TABLES: DocxTables = { styles: [], decorations: [], links: [] }
@@ -62,6 +73,7 @@ export const IDLE_DOCUMENT: DocxDocument = {
 	pages: [],
 	pageCount: 0,
 	tables: EMPTY_TABLES,
+	pageColor: "",
 	session: undefined,
 	media: undefined,
 	error: undefined
@@ -89,7 +101,13 @@ export class DocxDocumentStore {
 	private readonly styles: DocxTextStyle[] = []
 	private readonly decorations: DecorationValue[] = []
 	private readonly links: DocxLinkTarget[] = []
-	private readonly tables: DocxTables = { styles: this.styles, decorations: this.decorations, links: this.links }
+	private readonly textPaints: { [K in keyof DocxTextPaints]: DocxTextPaints[K][number][] } = { paints: [], strokes: [], textEffects: [] }
+	private readonly tables: DocxTables = {
+		styles: this.styles,
+		decorations: this.decorations,
+		links: this.links,
+		textPaints: this.textPaints
+	}
 	private pages: DocxPageData[] = []
 	// Pages wait for the faces sent before them, so text never paints in a fallback face first.
 	private fontsReady: Promise<unknown> = Promise.resolve()
@@ -217,6 +235,12 @@ export class DocxDocumentStore {
 				appendAll(this.decorations, event.decorations)
 				appendAll(this.links, event.links)
 
+				if (event.textPaints !== undefined) {
+					appendAll(this.textPaints.paints, event.textPaints.paints)
+					appendAll(this.textPaints.strokes, event.textPaints.strokes)
+					appendAll(this.textPaints.textEffects, event.textPaints.textEffects)
+				}
+
 				// A final layout's page count is exact: pages past it (an edit removed them) are dropped, not kept
 				// in memory for the rest of the session. A non-final count may lag the layout, so it drops nothing.
 				// A new array whenever anything changed (a pointer copy): views memoize on the published one.
@@ -237,7 +261,8 @@ export class DocxDocumentStore {
 					status: event.final ? "ready" : this.pages.length > 0 ? "streaming" : "loading",
 					pages: this.pages,
 					pageCount: event.final ? event.pageCount : Math.max(this.pages.length, estimate),
-					tables: this.tables
+					tables: this.tables,
+					pageColor: event.pageColor
 				})
 
 				break

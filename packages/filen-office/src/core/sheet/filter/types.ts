@@ -1,4 +1,4 @@
-import type { SheetRange } from "../protocol"
+import type { SheetRange, SheetRgb } from "../protocol"
 import type { SheetFilterCriteria } from "./criteria"
 
 // What the filter feature shows a client: a sheet's filter ranges with their buttons (the "filters" layout
@@ -23,6 +23,8 @@ export interface SheetFilterRange {
 
 export interface SheetFilterLayout {
 	readonly ranges: readonly SheetFilterRange[]
+	// The list an advanced filter (Data > Advanced) shows in place, without buttons: Clear and Reapply act on it.
+	readonly advanced?: SheetRange
 }
 
 export interface SheetFilterItem {
@@ -31,6 +33,8 @@ export interface SheetFilterItem {
 	readonly checked: boolean
 	// A date's day, for a list that names dates by day (dateGroupItem).
 	readonly date?: { readonly year: number; readonly month: number; readonly day: number }
+	// A slicer's list only: whether a row the other columns' criteria let through holds it.
+	readonly data?: boolean
 }
 
 export interface SheetFilterValues {
@@ -40,7 +44,8 @@ export interface SheetFilterValues {
 	readonly header: string
 	readonly items: readonly SheetFilterItem[]
 	// The column holds blank cells (in the rows other filters let through): whether they are let through.
-	readonly blank: { readonly checked: boolean } | null
+	// A slicer's list also tells whether a row the other columns' criteria let through is blank.
+	readonly blank: { readonly checked: boolean; readonly data?: boolean } | null
 	// More values than `limit`.
 	readonly more: boolean
 	readonly criteria: SheetFilterCriteria | null
@@ -50,7 +55,28 @@ export interface SheetFilterValues {
 	readonly kind: "text" | "number" | "date"
 	// The column's sort direction in the filter's sort state, if any.
 	readonly sorted: "ascending" | "descending" | null
+	// The colours and icons the column's cells show (in the rows other filters let through): Filter by Color.
+	readonly looks: SheetCellLooks
 }
+
+// An icon conditional formatting shows: `iconId` of `iconSet` (§18.18.42), -1 for none.
+export interface SheetCellIcon {
+	readonly iconSet: string
+	readonly iconId: number
+}
+
+// The distinct fill and font colours (null: no fill, the automatic font colour) and icons cells show, conditional
+// formats applied, at most MAX_CELL_LOOKS of each, in the order met. `icons` lists none when no cell shows one.
+export interface SheetCellLooks {
+	readonly fills: readonly (SheetRgb | null)[]
+	readonly fonts: readonly (SheetRgb | null)[]
+	readonly icons: readonly SheetCellIcon[]
+	// Conditional formatting a look of which cannot be told here (a formula not calculated here): only the cells' own
+	// colours are listed, and no icons.
+	readonly undecided: boolean
+}
+
+export const MAX_CELL_LOOKS = 64
 
 declare module "../protocol" {
 	interface SheetCommandMap {
@@ -75,6 +101,18 @@ declare module "../protocol" {
 	}
 
 	interface SheetQueryMap {
+		// The colours and icons the cells of key `key` (a column of `range`, or a row of it when `orientation` is "cols")
+		// show past the header: what a sort by colour or icon offers.
+		"sort.looks": {
+			request: {
+				readonly sheet: SheetId
+				readonly range: SheetRange
+				readonly orientation: "rows" | "cols"
+				readonly header: boolean
+				readonly key: number
+			}
+			result: SheetCellLooks
+		}
 		// The values of column `col` of the filter holding the cell, as its list offers them: the rows the range's
 		// other filters let through, each value once, in sort order, at most `limit`.
 		"filter.values": {
@@ -89,8 +127,8 @@ declare module "../protocol" {
 	}
 
 	interface SheetRefusalReasons {
-		// Criteria this app cannot work out (icons, colours under conditional formatting, a newer kind): the filter
-		// is kept as the file has it.
+		// Criteria this app cannot work out (a newer kind, colours or icons a formula not calculated here decides): the
+		// filter is kept as the file has it.
 		filterCriteria: true
 	}
 }

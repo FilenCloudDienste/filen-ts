@@ -1,7 +1,7 @@
 import { SmartArtError } from "../../smartart/data"
 import { DIAGRAM_CONTENT_TYPES, definitionIds, newDiagramData, withDrawingReference, type DiagramPart } from "../../smartart/edit"
 import { smartArtColorsDef, smartArtLayoutDef, smartArtStyleDef } from "../../smartart/gallery/defs"
-import { SMARTART_COLORS, SMARTART_STYLES } from "../../smartart/gallery/index"
+import { SMARTART_COLORS, SMARTART_STYLES, smartArtLayout } from "../../smartart/gallery/index"
 import { AVERAGE_MEASURER, layoutAndEmit } from "../../smartart/relayout"
 import { XmlError, encodeUtf8, parseXml } from "../../xml/index"
 
@@ -67,6 +67,14 @@ export function newDiagramParts(layout: string, outline: string, cx: number, cy:
 
 		throw error
 	}
+}
+
+// The sample outline of a gallery layout as smartArt.insert takes text (a node per line, a tab per level below the
+// first): what its preview is laid out over.
+export function smartArtSampleOutline(uniqueId: string): string | undefined {
+	return smartArtLayout(uniqueId)
+		?.sample.map(node => `${"\t".repeat(Math.max(0, node.level - 1))}${node.text}`)
+		.join("\n")
 }
 
 // A diagram's data part naming its drawing by relationship `drawingId` (a relationship of the part showing the

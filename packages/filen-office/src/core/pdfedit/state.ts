@@ -74,7 +74,8 @@ export interface PdfEditSecurity extends PdfSecuritySummary {
 export interface PdfFormState {
 	// Fields in the AcroForm.
 	readonly fields: number
-	// Some field has calculate, format, validate or keystroke actions (they never run here).
+	// Some field has calculate, format or validate scripts the editor does not run (anything but the standard helper
+	// calls it does without a script engine).
 	readonly scripts: boolean
 	// XFA data: none, alongside an AcroForm (filled through it), or the whole form.
 	readonly xfa: "none" | "hybrid" | "only"

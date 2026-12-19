@@ -47,7 +47,8 @@ export type OdtLossyReason =
 	| "tableLimit"
 	// A table's space above or below (fo:margin-top/bottom) with no paragraph beside it to carry it: not shown.
 	| "tableSpacing"
-	// Tracked changes beyond inserted and deleted text (format changes, deleted paragraphs).
+	// Tracked changes the translation cannot show whole: a deletion holding a table, or one across paragraph marks
+	// inside a hyperlink or a field.
 	| "trackedChange"
 	// An element the translator does not know; its text content is kept.
 	| "unknownElement"
@@ -86,6 +87,10 @@ export interface OdtTranslation {
 	readonly numbering: ReadonlyMap<number, { readonly style: string; readonly scope: "styles" | "content" }>
 	// Picture parts by the package entry they hold.
 	readonly media: ReadonlyMap<string, string>
+	// The own sizes (points) of the pictures `media` names that say theirs, by package entry (frames.ts pictureSize).
+	readonly pictureSizes?: ReadonlyMap<string, { readonly width: number; readonly height: number }>
+	// The JPEGs read past their first bytes for their own size that gave none (header too far in, stream cut short).
+	readonly unsizedPictures?: ReadonlySet<string>
 	// Each section (each w:sectPr, in order) by the master page and page layout it was read from.
 	// Each section's page style (its first page's follower, when the first is a first page), page layout, and the
 	// master page it starts with.
@@ -95,6 +100,8 @@ export interface OdtTranslation {
 	// The space above and below (twips) of each table of the body that has some, by its index among the body's blocks:
 	// the paragraphs beside it carry it (Translator.spaceTable).
 	readonly tableSpacing?: ReadonlyMap<number, OdtTableSpacing>
+	// The office:name of each named annotation, by the w:id of the comment it became.
+	readonly annotationNames?: ReadonlyMap<string, string>
 }
 
 export interface OdtTableSpacing {

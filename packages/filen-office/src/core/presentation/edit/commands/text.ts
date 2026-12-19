@@ -1,9 +1,13 @@
 import { Fragment, Slice, type Node, type ResolvedPos } from "prosemirror-model"
 import { AllSelection, TextSelection, type EditorState, type Transaction } from "prosemirror-state"
-import { canJoin } from "prosemirror-transform"
+import { ReplaceStep, canJoin } from "prosemirror-transform"
+import { withCaretRunProperties, type MathRun } from "../../math"
 import type { Action, Bullet, Paragraph, ParaProps, RunProps, TextBody } from "../../model"
+import type { LevelCarry } from "../../output"
 import { NO_ORIGIN, RUN_MARK, presentationTextSchema, runPropsOf } from "../../text/schema"
+import { sameDigest } from "../changes"
 import { presentationHref, xmlSafeText } from "../xmlText"
+import { LEVEL_STEP } from "./outlineText"
 
 // Text commands over the editing schema (core/presentation/text/schema.ts): what the keyboard and the ribbon do to
 // the body being edited, as ProseMirror transactions on the page's editor state. The same commands format a whole
@@ -16,6 +20,9 @@ import { presentationHref, xmlSafeText } from "../xmlText"
 export interface TextDefaults {
 	// The paragraph properties of `level` along the chain (bullets, alignment, indents), defRPr included.
 	paragraph(level: number): ParaProps
+	// By level, the list-style formatting the body carries on its text (a layout's or master's placeholder,
+	// TextSeed.levels).
+	readonly carried?: readonly (LevelCarry | undefined)[]
 }
 
 export const NO_DEFAULTS: TextDefaults = { paragraph: () => ({}) }
@@ -41,14 +48,19 @@ export function levelOf(paragraph: Node): number {
 	return Math.max(0, Math.min(8, ((paragraph.attrs["pPr"] as ParaProps | undefined)?.lvl ?? 0) | 0))
 }
 
-// What a paragraph shows: its own pPr over its level's defaults.
+// What a paragraph shows: its own pPr over its level's defaults (defRPr property by property).
 export function effectiveParaProps(paragraph: Node, defaults: TextDefaults): ParaProps {
-	return { ...defaults.paragraph(levelOf(paragraph)), ...(paragraph.attrs["pPr"] as ParaProps) }
+	const level = defaults.paragraph(levelOf(paragraph))
+	const own = paragraph.attrs["pPr"] as ParaProps
+
+	return own.defRPr === undefined || level.defRPr === undefined
+		? { ...level, ...own }
+		: { ...level, ...own, defRPr: { ...level.defRPr, ...own.defRPr } }
 }
 
-// What a run shows: its rPr over its paragraph's level defaults.
+// What a run shows: its rPr over its paragraph's defRPr over its level's.
 export function effectiveRunProps(rPr: RunProps, paragraph: Node, defaults: TextDefaults): RunProps {
-	return { ...(defaults.paragraph(levelOf(paragraph)).defRPr ?? {}), ...rPr }
+	return { ...defaults.paragraph(levelOf(paragraph)).defRPr, ...(paragraph.attrs["pPr"] as ParaProps).defRPr, ...rPr }
 }
 
 // The word around an empty selection, or undefined at a word's edge or outside one: PowerPoint formats the word the
@@ -376,8 +388,37 @@ export function mapParaProps(defaults: TextDefaults, map: (local: ParaProps, sho
 	}
 }
 
-export function setParaProps(patch: ParaPatch, defaults: TextDefaults = NO_DEFAULTS): TextCommand {
-	return mapParaProps(defaults, local => patched(local, patch))
+type TabStop = NonNullable<ParaProps["tabs"]>[number]
+
+// Tab stops set and cleared on each paragraph's own list, leaving its other stops: several paragraphs' lists differ.
+export interface TabStopEdit {
+	readonly set: readonly TabStop[]
+	// Positions (EMU) of stops removed.
+	readonly clear: readonly number[]
+}
+
+// a:tabLst holds at most 32 stops (CT_TextTabStopList).
+const MAX_TAB_STOPS = 32
+
+// `tabs` with `edit` applied, in position order (the first 32: a:tabLst's limit).
+export function editedTabStops(tabs: readonly TabStop[], edit: TabStopEdit): TabStop[] {
+	const gone = new Set([...edit.clear, ...edit.set.map(tab => tab.pos)])
+
+	return [...tabs.filter(tab => !gone.has(tab.pos)), ...edit.set].sort((a, b) => a.pos - b.pos).slice(0, MAX_TAB_STOPS)
+}
+
+// `tabs` edits each paragraph's shown stops (its own a:tabLst, else its level's) into a list of its own.
+export function setParaProps(patch: ParaPatch, defaults: TextDefaults = NO_DEFAULTS, tabs?: TabStopEdit): TextCommand {
+	return mapParaProps(defaults, (local, shown) => {
+		const next = patched(local, patch)
+
+		return tabs === undefined ? next : { ...next, tabs: editedTabStops(shown.tabs ?? [], tabs) }
+	})
+}
+
+// The shown paragraph properties of each paragraph touching the selection.
+export function selectionParagraphs(state: EditorState, defaults: TextDefaults): ParaProps[] {
+	return selectedParagraphs(state).map(({ node }) => effectiveParaProps(node, defaults))
 }
 
 // The shown paragraph properties of the selection, each where every paragraph agrees.
@@ -400,8 +441,6 @@ export function selectionParaProps(state: EditorState, defaults: TextDefaults): 
 
 // PowerPoint's hanging indent for a bullet added to text with none (0.375 inch, EMU).
 const BULLET_INDENT = 342_900
-// One list level's step when a paragraph holds its own indents (0.5 inch, EMU).
-const LEVEL_STEP = 457_200
 
 export const DEFAULT_BULLET: Bullet = { kind: "char", char: "•" }
 export const DEFAULT_NUMBERING: Bullet = { kind: "autoNum", scheme: "arabicPeriod" }
@@ -437,27 +476,138 @@ export function setBullet(bullet: Bullet | undefined, defaults: TextDefaults = N
 	}
 }
 
-// Increase or decrease the list level (Tab and Shift+Tab at a paragraph's start; the ribbon's buttons).
+// `props` moved from a level whose list-style formatting it carries as `from` to one carrying `to`: what it holds of
+// `from` unchanged goes, and `to` fills what it does not set itself. `props` itself when nothing changes.
+function carriedOver<T extends object>(props: T, from: Partial<T> | undefined, to: Partial<T> | undefined): T {
+	const out: Record<string, unknown> = { ...(props as Record<string, unknown>) }
+	let changed = false
+
+	if (from !== undefined)
+		for (const [key, value] of Object.entries(from)) {
+			if (!sameDigest(out[key], value)) continue
+
+			delete out[key]
+			changed = true
+		}
+
+	if (to !== undefined)
+		for (const [key, value] of Object.entries(to)) {
+			if (value === undefined || out[key] !== undefined) continue
+
+			out[key] = value
+			changed = true
+		}
+
+	return changed ? (out as T) : props
+}
+
+// The characters in [from, to) of `tr`'s document moved from level `was` to `now`: their carried level formatting
+// traded (on the text and fields the seed put it on).
+function carryRange(tr: Transaction, from: number, to: number, was: number, now: number, defaults: TextDefaults): void {
+	const before = defaults.carried?.[was]?.rPr
+	const after = defaults.carried?.[now]?.rPr
+
+	if (was === now || from >= to || (before === undefined && after === undefined)) return
+
+	const marks: { readonly from: number; readonly to: number; readonly rPr: RunProps }[] = []
+	const fields: { readonly pos: number; readonly node: Node; readonly rPr: RunProps }[] = []
+
+	tr.doc.nodesBetween(from, to, (node, pos, parent) => {
+		if (node.type.name === "paragraph") return true
+
+		if (node.isText) {
+			const local = runPropsOf(node.marks, (parent?.attrs["endRPr"] as RunProps | null | undefined) ?? null)
+			const next = carriedOver(local, before, after)
+
+			if (next !== local) marks.push({ from: Math.max(from, pos), to: Math.min(to, pos + node.nodeSize), rPr: next })
+		} else if (node.type.name === "field") {
+			const local = node.attrs["rPr"] as RunProps
+			const next = carriedOver(local, before, after)
+
+			if (next !== local) fields.push({ pos, node, rPr: next })
+		}
+
+		return false
+	})
+
+	for (const mark of marks) tr.addMark(mark.from, mark.to, RUN_MARK.create({ rPr: mark.rPr }))
+	for (const field of fields) tr.setNodeMarkup(field.pos, undefined, { ...field.node.attrs, rPr: field.rPr })
+}
+
+// `tr` with the characters its replacements moved into a paragraph of another level (a join, a deletion or a paste
+// across paragraphs: the rest of the paragraph the replaced range ended in) trading their carried level formatting.
+export function carryMovedRuns(tr: Transaction, defaults: TextDefaults): Transaction {
+	if (defaults.carried === undefined || !tr.docChanged) return tr
+
+	const moved: { readonly from: number; readonly to: number; readonly was: number; readonly now: number }[] = []
+	const count = tr.steps.length
+
+	for (let index = 0; index < count; index++) {
+		const step = tr.steps[index]
+
+		if (!(step instanceof ReplaceStep)) continue
+
+		const to = step.to
+		const $to = (tr.docs[index] as Node).resolve(to)
+
+		if ($to.depth !== 1 || $to.parentOffset === $to.parent.content.size) continue
+
+		const mapping = tr.mapping.slice(index, count)
+		const from = mapping.map(to, 1)
+		const end = mapping.map($to.end(), -1)
+		const $now = tr.doc.resolve(from)
+
+		if ($now.depth !== 1 || end <= from || end > $now.end()) continue
+
+		const was = levelOf($to.parent)
+		const now = levelOf($now.parent)
+
+		if (was !== now) moved.push({ from, to: end, was, now })
+	}
+
+	for (const range of moved) carryRange(tr, range.from, range.to, range.was, range.now, defaults)
+
+	return tr
+}
+
+// Increase or decrease the list level (Tab and Shift+Tab at a paragraph's start; the ribbon's buttons). Formatting a
+// paragraph carries from its level's list style (TextDefaults.carried) is the new level's instead.
 export function changeLevel(direction: 1 | -1, defaults: TextDefaults = NO_DEFAULTS): TextCommand {
 	return (state, dispatch) => {
 		const paragraphs = selectedParagraphs(state)
 
-		if (paragraphs.every(({ node }) => levelOf(node) === (direction === 1 ? 8 : 0))) return false
+		if (paragraphs.length === 0 || paragraphs.every(({ node }) => levelOf(node) === (direction === 1 ? 8 : 0))) return false
 
-		return mapParaProps(defaults, local => {
-			const current = Math.max(0, Math.min(8, (local.lvl ?? 0) | 0))
-			const level = Math.max(0, Math.min(8, current + direction))
+		if (dispatch !== undefined) {
+			const tr = state.tr
 
-			// Already at the limit: neither the level nor its own indents move.
-			if (level === current) return local
+			for (const { pos, node } of paragraphs) {
+				const local = node.attrs["pPr"] as ParaProps
+				const current = levelOf(node)
+				const level = Math.max(0, Math.min(8, current + direction))
 
-			const next: ParaProps = { ...local, lvl: level }
+				// Already at the limit: neither the level nor its own indents move.
+				if (level === current) continue
 
-			// Own indents move with the level; inherited ones come from the level's style.
-			if (local.marL !== undefined) return { ...next, marL: Math.max(0, local.marL + direction * LEVEL_STEP) }
+				const from = defaults.carried?.[current]?.pPr
+				const traded = carriedOver(local, from, defaults.carried?.[level]?.pPr)
+				const next: ParaProps = { ...traded, lvl: level }
+				// Own indents move with the level; inherited and carried ones come from the level's style.
+				const own = local.marL !== undefined && !sameDigest(local.marL, from?.marL)
+				const pPr = own
+					? { ...next, marL: Math.max(0, (local.marL ?? 0) + direction * LEVEL_STEP) }
+					: level === 0
+						? (({ lvl: _lvl, ...rest }) => rest)(next)
+						: next
 
-			return level === 0 ? (({ lvl: _lvl, ...rest }) => rest)(next) : next
-		})(state, dispatch)
+				tr.setNodeMarkup(pos, undefined, { ...node.attrs, pPr })
+				carryRange(tr, pos + 1, pos + node.nodeSize - 1, current, level, defaults)
+			}
+
+			dispatch(tr)
+		}
+
+		return true
 	}
 }
 
@@ -517,6 +667,66 @@ export function insertField(type: string, id: string, text: string, lang?: strin
 					.setStoredMarks(marks.length === 0 ? null : marks)
 					.scrollIntoView()
 			)
+		}
+
+		return true
+	}
+}
+
+interface EquationRange {
+	readonly from: number
+	readonly to: number
+	readonly node: Node
+}
+
+// The equation an edit replaces: the one selected whole (a node selection, or a text selection over it and nothing
+// else), or a caret in a paragraph that holds one equation and nothing else (an equation box clicked into).
+function equationRange(state: EditorState): EquationRange | undefined {
+	const math = presentationTextSchema.nodes.math
+	const { from, to, empty, $from } = state.selection
+
+	if (empty) {
+		const parent = $from.parent
+		const only = parent.childCount === 1 ? parent.firstChild : null
+
+		if (only?.type !== math) return undefined
+
+		const start = $from.start()
+
+		return { from: start, to: start + only.nodeSize, node: only }
+	}
+
+	const node = state.doc.nodeAt(from)
+
+	return node?.type === math && from + node.nodeSize === to ? { from, to, node } : undefined
+}
+
+// The equation an Insert ▸ Equation edits (equationRange), else undefined: a new one goes in.
+export function selectedEquation(state: EditorState): MathRun | undefined {
+	const range = equationRange(state)
+
+	if (range === undefined) return undefined
+
+	const attrs = range.node.attrs
+
+	return { kind: "math", omml: String(attrs["omml"]), text: String(attrs["text"]), rPr: attrs["rPr"] as RunProps }
+}
+
+// An equation at the caret, in place of what is selected; the equation selectedEquation names is replaced (edited). A
+// new one takes the caret's run properties.
+export function insertEquation(equation: MathRun): TextCommand {
+	return (state, dispatch) => {
+		if (dispatch !== undefined) {
+			const marks = state.storedMarks ?? state.selection.$from.marks()
+			const range = equationRange(state)
+			const run = range === undefined ? withCaretRunProperties(equation, caretRunProps(state)) : equation
+			const node = presentationTextSchema.nodes.math.create({ omml: run.omml, text: run.text, rPr: run.rPr })
+			const tr = range === undefined ? state.tr.replaceSelectionWith(node, false) : state.tr.replaceWith(range.from, range.to, node)
+
+			// The caret after the edited equation, as after an inserted one.
+			if (range !== undefined) tr.setSelection(TextSelection.create(tr.doc, range.from + node.nodeSize))
+
+			dispatch(tr.setStoredMarks(marks.length === 0 ? null : marks).scrollIntoView())
 		}
 
 		return true

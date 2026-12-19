@@ -16,6 +16,7 @@ import { RECT_FLOATS } from "@filen/office/dom/docx"
 import { indexAnnotations, placeBalloons, type BalloonLayout, type DocxAnnotationIndex, type DocxPageFrame } from "@filen/office/react/docx"
 import type { AnyNamespaceKey, PreviewKey } from "@/lib/i18n"
 import { formatShortDate } from "@/lib/formatDate"
+import { languageName } from "@/lib/i18n/languageNames"
 import { STANDARD_SWATCHES, fromTwips, lengthUnit, type DocxLengthUnit } from "@/features/preview/components/docxEditor.logic"
 
 // The review layer's state for one editor: the live annotations of the pages mounted, read once per animation
@@ -596,7 +597,11 @@ export function asideRoom(frames: readonly DocxPageFrame[], viewportWidth: numbe
 // What a change card or balloon says of a change: its kind, and for a formatting change what changed, as Word's
 // balloons say it ("Formatted: Font: Bold"; a table's "Formatted Table"). Lengths in the units of the browser's
 // region.
-export function changeTitle(revision: Pick<EditAnnotationRevision, "kind" | "target" | "format">, t: ReviewTranslate): string {
+export function changeTitle(
+	revision: Pick<EditAnnotationRevision, "kind" | "target" | "format">,
+	t: ReviewTranslate,
+	uiLanguage?: string
+): string {
 	if (revision.kind !== "formatting") {
 		return t(changeLabel(revision))
 	}
@@ -611,7 +616,9 @@ export function changeTitle(revision: Pick<EditAnnotationRevision, "kind" | "tar
 
 	const locale = typeof navigator === "undefined" ? "en-US" : navigator.language
 
-	return t("previewDocxFormattedProperties", { properties: formatDescription(revision.format, t, lengthUnit(locale), locale) })
+	return t("previewDocxFormattedProperties", {
+		properties: formatDescription(revision.format, t, lengthUnit(locale), locale, uiLanguage ?? locale)
+	})
 }
 
 // ---- what a formatting change changed, in Word's words --------------------------------------------------------
@@ -735,7 +742,13 @@ export function reviewColorName(color: EditFormatColor, t: ReviewTranslate): str
 }
 
 // One item's words (font and indent items without their group's "Font:" and "Indent:").
-function itemWords(item: EditFormatItem, t: ReviewTranslate, number: (value: number) => string, unit: DocxLengthUnit): string {
+function itemWords(
+	item: EditFormatItem,
+	t: ReviewTranslate,
+	number: (value: number) => string,
+	unit: DocxLengthUnit,
+	uiLanguage: string
+): string {
 	const points = (value: number): string => t("previewDocxFormatPoints", { points: number(value) })
 
 	switch (item.kind) {
@@ -839,16 +852,28 @@ function itemWords(item: EditFormatItem, t: ReviewTranslate, number: (value: num
 			return t(item.on ? "previewDocxFormatWidowControl" : "previewDocxFormatNoWidowControl")
 		case "contextualSpacing":
 			return t(item.on ? "previewDocxFormatContextualSpacing" : "previewDocxFormatNoContextualSpacing")
+		case "bidi":
+			return t(item.on ? "previewDocxFormatRightToLeft" : "previewDocxFormatLeftToRight")
 		case "outlineLevel":
 			return item.level === null ? t("previewDocxFormatBodyText") : t("previewDocxFormatLevel", { level: item.level })
+		case "language":
+			return item.language === null ? t("previewDocxFormatNoLanguage") : languageName(item.language, uiLanguage)
+		case "noProof":
+			return t(item.on ? "previewDocxFormatNoProof" : "previewDocxFormatProof")
 	}
 }
 
 // What a formatting change changed, as Word's balloon lists it after "Formatted: " (Revision.FormatDescription,
 // in the grammar of Style.Description): the font's changes after one "Font:", the indents after one "Indent:",
 // "Space Before" then "After", each other property on its own, comma-separated. Lengths in `unit`, numbers
-// as `locale` writes them.
-export function formatDescription(items: readonly EditFormatItem[], t: ReviewTranslate, unit: DocxLengthUnit, locale: string): string {
+// as `locale` writes them, languages named in `uiLanguage`.
+export function formatDescription(
+	items: readonly EditFormatItem[],
+	t: ReviewTranslate,
+	unit: DocxLengthUnit,
+	locale: string,
+	uiLanguage: string = locale
+): string {
 	const numbers = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 })
 	const number = (value: number): string => numbers.format(value)
 	const out: string[] = []
@@ -871,7 +896,7 @@ export function formatDescription(items: readonly EditFormatItem[], t: ReviewTra
 					break
 				}
 
-				group.push(itemWords(next, t, number, unit))
+				group.push(itemWords(next, t, number, unit, uiLanguage))
 				k++
 			}
 
@@ -885,12 +910,12 @@ export function formatDescription(items: readonly EditFormatItem[], t: ReviewTra
 
 			out.push(
 				t(item.side === "before" ? "previewDocxFormatSpaceBefore" : "previewDocxFormatSpaceAfter", {
-					value: itemWords(item, t, number, unit)
+					value: itemWords(item, t, number, unit, uiLanguage)
 				})
 			)
 
 			if (after !== undefined) {
-				out.push(t("previewDocxFormatAfter", { value: itemWords(after, t, number, unit) }))
+				out.push(t("previewDocxFormatAfter", { value: itemWords(after, t, number, unit, uiLanguage) }))
 				k++
 			}
 
@@ -899,7 +924,7 @@ export function formatDescription(items: readonly EditFormatItem[], t: ReviewTra
 			continue
 		}
 
-		out.push(itemWords(item, t, number, unit))
+		out.push(itemWords(item, t, number, unit, uiLanguage))
 		k++
 	}
 

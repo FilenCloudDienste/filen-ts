@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { DrawingList } from "../core/drawingml/index"
 import { slideRef, type ShowSettings } from "../core/presentation/model"
-import { drawingData } from "../core/presentation/render/slide"
+import { drawingDataOf } from "../core/drawingml/data"
 import type { SlideRender } from "../dom/presentation/protocol"
 import { SlideShow, type ShowBarState } from "../react/presentation/show/player"
 import { DEFAULT_SHOW_BINDINGS } from "../react/presentation/presenter/keys"
@@ -21,13 +21,13 @@ Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true)
 const SIZE = { cx: 12_192_000, cy: 6_858_000 }
 const slides = [0, 1, 2].map(n => ({ ref: slideRef(600 + n), hidden: false }))
 
-function drawing(): ReturnType<typeof drawingData> {
+function drawing(): ReturnType<typeof drawingDataOf> {
 	const list = new DrawingList()
 
 	list.width = 1280
 	list.height = 720
 
-	return drawingData(list)
+	return drawingDataOf(list)
 }
 
 const renders = new Map(

@@ -1,13 +1,13 @@
 import { functionPrefix } from "../../sheet/functions/catalogue"
 import { SHEET_MAX_COLS, SHEET_MAX_FORMULA_TEXT, SHEET_MAX_ROWS } from "../../sheet/protocol"
-import { prefixParameters, sheetNameNeedsQuotes, wellFormedFormula } from "../../sheet/refs/formulaRefs"
+import { calledFunctions, prefixParameters, sheetNameNeedsQuotes, wellFormedFormula } from "../../sheet/refs/formulaRefs"
 import { columnIndex, columnName } from "../../sheet/refs/cellRef"
 
 // OpenFormula (ODF 1.3 Part 4) as the store's formula grammar (SpreadsheetML file syntax without "="): references
-// [.A1] [Sheet.A1:.B2] become A1 Sheet!A1:B2, ";" separates arguments as ",", inline arrays {1;2|3;4} become
-// {1,2;3,4}, the union "~" becomes Excel's "," inside parentheses and the intersection "!" a space, and function
-// names take Excel's spelling and file prefix (_xlfn.). What has no Excel equivalent is refused with a reason, never
-// guessed: the cell then keeps its cached result.
+// [.A1] [Sheet.A1:.B2] become A1 Sheet!A1:B2 (in a formula, a 3-D [$Jan.A1:$Mar.B2] Jan:Mar!A1:B2), ";" separates
+// arguments as ",", inline arrays {1;2|3;4} become {1,2;3,4}, the union "~" becomes Excel's "," inside parentheses and
+// the intersection "!" a space, and function names take Excel's spelling and file prefix (_xlfn.). What has no Excel
+// equivalent is refused with a reason, never guessed: the cell then keeps its cached result.
 export type Translated = { readonly text: string } | { readonly refused: string }
 
 // Part 4 names Excel spells otherwise (§6 and the LEGACY.* names of §6.18); COM.MICROSOFT.* are Excel's own.
@@ -35,9 +35,10 @@ const RENAMED: ReadonlyMap<string, string> = new Map([
 	["FLOOR", "FLOOR.MATH"]
 ])
 
-// Part 4 functions with no Excel counterpart of the same meaning.
+// Part 4 functions with no Excel counterpart of the same meaning. MULTIPLE.OPERATIONS has none either but is kept
+// under its own name, which the engine calculates in an OpenDocument spreadsheet alone (engineLacks); a conversion to
+// SpreadsheetML writes its results and refuses it elsewhere (callsOpenDocumentOnly).
 const NO_EQUIVALENT: ReadonlySet<string> = new Set([
-	"MULTIPLE.OPERATIONS",
 	// Its text is the formula in OpenFormula's syntax; Excel's FORMULATEXT gives its own.
 	"FORMULA",
 	"CHISQDIST",
@@ -80,6 +81,13 @@ function inGrid(address: Address): boolean {
 
 export function sheetRef(name: string): string {
 	return sheetNameNeedsQuotes(name) ? `'${name.replaceAll("'", "''")}'!` : `${name}!`
+}
+
+// A 3-D span's prefix (Jan:Mar!), quoted whole where either name needs it.
+function spanRef(first: string, last: string): string {
+	const name = `${first}:${last}`
+
+	return sheetNameNeedsQuotes(first) || sheetNameNeedsQuotes(last) ? `'${name.replaceAll("'", "''")}'!` : `${name}!`
 }
 
 interface Address {
@@ -179,8 +187,9 @@ export function cellAddress(address: string): { readonly row: number; readonly c
 	return { row: Number(read.row.replace("$", "")) - 1, col: gridColumn(read.column.replace("$", "")) }
 }
 
-// The text of a reference in brackets (§5.8), without them; `shift` moves its relative parts.
-function reference(body: string, shift?: ReferenceShift): Translated {
+// The text of a reference in brackets (§5.8), without them; `shift` moves its relative parts. A range whose ends name
+// two sheets is a 3-D one where `spanning` (a formula's; a range address names no such span in SpreadsheetML).
+function reference(body: string, shift?: ReferenceShift, spanning = false): Translated {
 	const trimmed = body.trim()
 
 	if (trimmed.startsWith("'") && /^'[^']*(?:''[^']*)*'#/.test(trimmed)) return { refused: "external reference" }
@@ -204,12 +213,26 @@ function reference(body: string, shift?: ReferenceShift): Translated {
 	if (read === null || (cut >= 0 && readSecond === null)) return { refused: "reference" }
 	if (read.error || readSecond?.error === true) return { text: "#REF!" }
 	if (!inGrid(read) || (readSecond !== null && !inGrid(readSecond))) return { refused: "reference" }
-	if (readSecond !== null && readSecond.sheet !== null && readSecond.sheet !== read.sheet) return { refused: "3D reference" }
+	const span = readSecond !== null && readSecond.sheet !== null && readSecond.sheet !== read.sheet
+
+	// The first end of a 3-D span names its sheet too: the formula's own sheet has no name in the store's grammar.
+	if (span && (!spanning || read.sheet === null)) return { refused: "3D reference" }
 
 	const first = shift === undefined ? read : shifted(read, shift)
 	const second = shift === undefined || readSecond === null ? readSecond : shifted(readSecond, shift)
 
 	if (first === null || (readSecond !== null && second === null)) return { refused: "shifted reference" }
+
+	if (span && second !== null && first.sheet !== null && second.sheet !== null) {
+		if ((first.column === "") !== (second.column === "") || (first.row === "") !== (second.row === "")) return { refused: "reference" }
+
+		const prefix = spanRef(first.sheet, second.sheet)
+
+		// Both ends the same cell: the 3-D reference of one cell (Jan:Mar!A1), as LibreOffice writes it.
+		return first.column === second.column && first.row === second.row && first.column !== "" && first.row !== ""
+			? { text: prefix + first.column + first.row }
+			: { text: `${prefix}${first.column}${first.row}:${second.column}${second.row}` }
+	}
 
 	const prefix = first.sheet === null ? "" : sheetRef(first.sheet)
 
@@ -223,6 +246,14 @@ function reference(body: string, shift?: ReferenceShift): Translated {
 	if ((first.column === "") !== (second.column === "") || (first.row === "") !== (second.row === "")) return { refused: "reference" }
 
 	return { text: `${prefix}${first.column}${first.row}:${second.column}${second.row}` }
+}
+
+const MULTIPLE_OPERATIONS = /MULTIPLE\.OPERATIONS\s*\(/i
+
+// Whether a translated formula calls MULTIPLE.OPERATIONS, which no SpreadsheetML function stands for: the text is
+// for an OpenDocument spreadsheet alone.
+export function callsOpenDocumentOnly(text: string): boolean {
+	return MULTIPLE_OPERATIONS.test(text) && calledFunctions(text).some(name => name.toUpperCase() === "MULTIPLE.OPERATIONS")
 }
 
 // A function's Excel name as a file stores it, null when it has none.
@@ -373,7 +404,7 @@ export function translateExpression(source: string, shift?: ReferenceShift): Tra
 
 			if (j >= source.length) return { refused: "unterminated reference" }
 
-			const translated = reference(source.slice(i + 1, j), shift)
+			const translated = reference(source.slice(i + 1, j), shift, true)
 
 			if ("refused" in translated) return translated
 			if (!operand(translated.text, true)) return { refused: "union" }
@@ -636,19 +667,20 @@ function signGuarded(call: SignedCall, source: string, end: number, out: readonl
 }
 
 // A cell range address of table:cell-range-address or table:target-range-address (§19.595, no brackets): one or
-// more ranges separated by spaces, as Excel references.
-export function rangeAddress(address: string): Translated {
-	const translated = rangeAddresses(address)
+// more ranges separated by spaces, as Excel references. `spanning` takes a range whose ends name two sheets as a 3-D
+// one, which only a defined name holds in SpreadsheetML.
+export function rangeAddress(address: string, spanning = false): Translated {
+	const translated = rangeAddresses(address, spanning)
 
 	return "refused" in translated ? translated : { text: translated.parts.join(",") }
 }
 
 // The same, each range on its own (a sheet name may hold the "," that joins them).
-export function rangeAddresses(address: string): { readonly parts: readonly string[] } | { readonly refused: string } {
+export function rangeAddresses(address: string, spanning = false): { readonly parts: readonly string[] } | { readonly refused: string } {
 	const out: string[] = []
 
 	for (const part of splitOutsideQuotes(address, " ")) {
-		const translated = reference(part)
+		const translated = reference(part, undefined, spanning)
 
 		if ("refused" in translated) return translated
 

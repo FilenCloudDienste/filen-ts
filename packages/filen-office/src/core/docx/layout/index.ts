@@ -15,6 +15,7 @@ export {
 	type TableRange
 } from "./document"
 export { mathBox, type MathBox, type MathMeasure } from "./math"
+export { documentPageColor, sourcePageColor } from "./pageColor"
 export { ObjectKind, ObjectTable, type FloatSpec, type ObjectRef, type ObjectSize, type ObjectSizer } from "./objects"
 export {
 	CLIP_FLOATS,
@@ -52,11 +53,14 @@ export {
 export {
 	TURN_FLOATS,
 	TURN_INTS,
+	TurnFlag,
 	TurnInt,
+	composeTurns,
 	objectTurnsOf,
 	textDirectionTurn,
 	turnCss,
 	turnMatrix,
+	turnAngleOf,
 	turnMatrixAt,
 	turnRect,
 	turnTransform,
@@ -66,6 +70,8 @@ export {
 	unturnX,
 	unturnY,
 	verticalTurn,
+	WARP,
+	type BoxAngle,
 	type TurnAngle,
 	type TurnMatrix,
 	type TurnedRect

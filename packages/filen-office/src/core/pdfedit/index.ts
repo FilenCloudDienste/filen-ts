@@ -66,3 +66,44 @@ export {
 	type PdfFieldProperties
 } from "./formDesign"
 export { detectFormFields, PDF_DETECT_MAX_PER_PAGE, type DetectInput, type PdfDetectedField } from "./formDetect"
+export {
+	batesNumber,
+	PDF_MARK_DIGITS_MAX,
+	PDF_MARK_FACES,
+	PDF_MARK_MARGIN_MAX,
+	PDF_MARK_NUMBER_MAX,
+	PDF_MARK_SIZE_MAX,
+	PDF_MARK_SIZE_MIN,
+	PDF_MARK_SLOTS,
+	PDF_MARK_TEXT_MAX,
+	PDF_MARK_TOKENS,
+	parsePageMarks,
+	type PdfBatesSpec,
+	type PdfHeaderFooterSpec,
+	type PdfMarkFace,
+	type PdfMarkMargin,
+	type PdfMarkSlot,
+	type PdfMarkStyle,
+	type PdfPageMarks,
+	type PdfPageMarksKind,
+	type PdfWatermarkSpec
+} from "./pageMarks"
+export {
+	isPdfReduceLevel,
+	PDF_REDUCE_LEVELS,
+	PDF_REDUCE_SETTINGS,
+	PDF_REDUCE_THRESHOLD,
+	reducedImageSize,
+	type PdfReduceLevel,
+	type PdfReduceSettings
+} from "./reduce"
+export {
+	isPdfPageImageFormat,
+	PDF_PAGE_IMAGE_BYTES_PER_PIXEL,
+	PDF_PAGE_IMAGE_FORMATS,
+	PDF_PAGE_IMAGE_JPEG_QUALITY,
+	PDF_PAGE_IMAGE_MAX_DPI,
+	PDF_PAGE_IMAGE_MIN_DPI,
+	pageImageScale,
+	type PdfPageImageFormat
+} from "./pageImage"

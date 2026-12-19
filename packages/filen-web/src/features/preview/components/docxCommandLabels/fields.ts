@@ -14,5 +14,15 @@ export const FIELDS_LABELS: Required<DocxCommandLabels<"fields">> = {
 	"bookmark.add": "previewDocxBookmark",
 	"insert.field": "previewDocxInsertField",
 	"bookmark.delete": "previewDocxBookmarkDelete",
-	"bookmark.rename": "previewDocxBookmarkRename"
+	"bookmark.rename": "previewDocxBookmarkRename",
+	"caption.insert": "previewDocxInsertCaption",
+	"toc.insertFigures": "previewDocxInsertFigures",
+	"crossref.insert": "previewDocxInsertCrossReference",
+	"index.mark": "previewDocxMarkIndexEntry",
+	"index.insert": "previewDocxInsertIndex",
+	"citation.insert": "previewDocxInsertCitation",
+	"bibliography.insert": "previewDocxInsertBibliography",
+	"merge.insertField": "previewDocxInsertMergeField",
+	"merge.recipients": "previewDocxSelectRecipients",
+	"merge.preview": "previewDocxPreviewResults"
 }

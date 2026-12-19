@@ -7,6 +7,7 @@ import { OPS as pdfjsOps } from "pdfjs-dist/legacy/build/pdf.mjs"
 import { buildDocx } from "./docxSynthetic"
 import { openPdf, pageText, pdfAssets, snapshotOf, structuredDocx } from "./docxPdfFixtures"
 import { engineServices } from "./engineFixtures"
+import { inflatedStreams } from "./pdfWriteFixtures"
 
 function services(): DocxEngineServices {
 	return engineServices({
@@ -272,6 +273,68 @@ describe("PDF export of a document", () => {
 
 		await expect(openPdf(bytes)).rejects.toThrow()
 		expect(await pageText(await openPdf(bytes, "pw 1"), 1)).toContain("Introduction")
+	})
+
+	it("encrypts with the protection chosen for the export instead of the source's password", async () => {
+		const result = await exportDocxPdfInWorker(channel(), {
+			input: { kind: "bytes", bytes: structuredDocx() },
+			options: {
+				title: "Report",
+				password: "source",
+				protection: { userPassword: "open", ownerPassword: "owner", permissions: { print: "low", copy: false } }
+			}
+		})
+		const bytes = await bytesOf(result.blob)
+
+		await expect(openPdf(bytes, "source")).rejects.toThrow()
+
+		const pdf = await openPdf(bytes, "open")
+
+		expect(await pageText(pdf, 1)).toContain("Introduction")
+		// pdf.js lists what /P grants: print (3) only, no copy (5) and no high-quality print (12).
+		const granted = await pdf.getPermissions()
+
+		expect(granted).toContain(4)
+		expect(granted).not.toContain(16)
+		expect(granted).not.toContain(2048)
+		expect(await pageText(await openPdf(bytes, "owner"), 1)).toContain("Introduction")
+	})
+
+	it("refuses restricted permissions a permissions password would not hold, for a file and for a snapshot", async () => {
+		const options = { title: "Report", protection: { userPassword: "same", ownerPassword: "same", permissions: { copy: false } } }
+		const reason = (running: Promise<unknown>): Promise<unknown> =>
+			running.then(
+				() => "exported",
+				(error: unknown) => (error instanceof DocxPdfExportError ? error.reason : error)
+			)
+
+		expect(await reason(exportDocxPdfInWorker(channel(), { input: { kind: "bytes", bytes: structuredDocx() }, options }))).toBe(
+			"protectionInvalid"
+		)
+		expect(
+			await reason(
+				exportDocxPdfInWorker(channel(), { input: { kind: "snapshot", document: await snapshotOf(structuredDocx()) }, options })
+			)
+		).toBe("protectionInvalid")
+	})
+
+	it("writes an archival PDF/A-2b file when asked, and refuses PDF/A with a password", async () => {
+		const result = await exportDocxPdfInWorker(channel(), {
+			input: { kind: "bytes", bytes: structuredDocx() },
+			options: { title: "Report", pdfa: true, deterministic: true }
+		})
+		const bytes = await bytesOf(result.blob)
+		const text = Buffer.from(bytes).toString("latin1")
+
+		expect(text).toContain("<pdfaid:part>2</pdfaid:part>")
+		expect(text).toContain("<pdfaid:conformance>B</pdfaid:conformance>")
+		expect(inflatedStreams(bytes)).toContain("/GTS_PDFA1")
+		await expect(
+			exportDocxPdfInWorker(channel(), {
+				input: { kind: "bytes", bytes: structuredDocx() },
+				options: { title: "Report", pdfa: true, password: "pw 1" }
+			})
+		).rejects.toBeInstanceOf(DocxPdfExportError)
 	})
 
 	it("refuses a password SASLprep prohibits with its own reason, for a file and for a snapshot", async () => {

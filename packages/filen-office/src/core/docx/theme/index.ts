@@ -14,6 +14,7 @@ export {
 } from "./color"
 export {
 	DEFAULT_COLOR_SCHEME_MAPPING,
+	OFFICE_THEME,
 	SCHEME_SLOTS,
 	Theme,
 	parseTheme,

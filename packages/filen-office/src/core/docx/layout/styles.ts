@@ -279,6 +279,32 @@ export function shadingDark(shading: ResolvedShading): boolean | undefined {
 }
 const NON_ASCII = /[^ -~\t\n\r]/
 
+// A section's character grid as text is laid out on it (w:docGrid linesAndChars or snapToChars, ECMA-376 §17.6.5).
+export interface CharGrid {
+	// What tells grids apart: styles made under one are kept for it.
+	readonly key: string
+	// The character pitch in px: the default font size plus `extra`.
+	readonly pitch: number
+	// Px added after each East Asian character (half of it after any other): the pitch minus the default font size.
+	readonly extra: number
+	// snapToChars: an East Asian character fills whole cells of `pitch`.
+	readonly snap: boolean
+}
+
+// The grid of a section with character grid `type` and `charSpace` (px), on a document whose default font is `size` px.
+export function charGridOf(type: "none" | "chars" | "snap", charSpace: number, size: number): CharGrid | null {
+	if (type === "none") return null
+
+	const snap = type === "snap"
+	const pitch = size + charSpace
+
+	if (!snap && charSpace === 0) return null
+	// A pitch of zero or less (a large negative w:charSpace) would stack every character on the one before it.
+	if (!(pitch > 0) || !Number.isFinite(pitch)) return null
+
+	return { key: `${snap ? 1 : 0}|${charSpace}|${size}`, pitch, extra: charSpace, snap }
+}
+
 // Maps resolved run formatting to core/text styles, one TextStyle per distinct look, and tracks the fonts
 // that were needed before they were prepared.
 export class RunStyles {
@@ -289,11 +315,17 @@ export class RunStyles {
 	private readonly fonts: FontSource
 	private readonly byKey = new Map<number, number>()
 	private readonly byFont = new Map<string, number>()
+	private readonly roomy = new Map<string, number>()
 	private readonly prepared = new Set<string>()
 	private readonly pending = new Set<string>()
 	private readonly loads = new Set<Promise<void>>()
 	// Per eastAsia family: whether the font table declares it GB2312 or Big5 (Word's Chinese-font rule).
 	private readonly chineseFonts = new Map<string, boolean>()
+	// The character grid text is styled under (setCharGrid), and per grid the styles made for it, by base style
+	// and whether the text is East Asian.
+	private grid: CharGrid | null = null
+	private gridStyles: Map<number, number> | null = null
+	private readonly gridded = new Map<string, Map<number, number>>()
 	// Per style, the code table of a symbol font drawn without the font itself, whose characters must be
 	// drawn as the Unicode characters they show.
 	private readonly symbols: (SymbolTable | undefined)[] = []
@@ -380,6 +412,121 @@ export class RunStyles {
 		return made.id
 	}
 
+	// `style` with `room` px kept above the line (TextStyle.roomAbove) and `spacing` px more after each character: a
+	// ruby's base text, which makes room for its annotation and spreads under a wider one.
+	withRoom(style: number, room: number, spacing: number): number {
+		if (room <= 0 && spacing <= 0) return style
+
+		const key = `${style}|${Math.round(room * 100)}|${Math.round(spacing * 100)}`
+		const cached = this.roomy.get(key)
+
+		if (cached !== undefined) return cached
+
+		const base = this.table.get(style)
+		const scaleX = base.scaleX ?? 1
+		// The table scales letter spacing with the glyphs (TextStyle.scaleX): spacing is given as drawn.
+		const id = this.table.add({
+			...base,
+			roomAbove: (base.roomAbove ?? 0) + room,
+			letterSpacing: (base.letterSpacing ?? 0) + (scaleX > 0 ? spacing / scaleX : spacing)
+		})
+		const info = this.info[style]
+
+		if (info !== undefined) this.info[id] = info
+
+		this.symbols[id] = this.symbols[style]
+		this.roomy.set(key, id)
+
+		return id
+	}
+
+	// `style` squeezed to `scale` of its width (below 1) or spread by `spacing` px after each character: text fitted
+	// into a width (w:fitText).
+	fitted(style: number, scale: number, spacing: number): number {
+		if (scale === 1 && spacing === 0) return style
+
+		const key = `fit|${style}|${Math.round(scale * 10000)}|${Math.round(spacing * 100)}`
+		const cached = this.roomy.get(key)
+
+		if (cached !== undefined) return cached
+
+		const base = this.table.get(style)
+		const scaleX = (base.scaleX ?? 1) * scale
+		// The table scales letter spacing with the glyphs (TextStyle.scaleX): spacing is given as drawn.
+		const id = this.table.add({
+			...base,
+			scaleX,
+			letterSpacing: ((base.letterSpacing ?? 0) * (base.scaleX ?? 1) + spacing) / scaleX
+		})
+		const info = this.info[style]
+
+		if (info !== undefined) this.info[id] = info
+
+		this.symbols[id] = this.symbols[style]
+		this.roomy.set(key, id)
+
+		return id
+	}
+
+	// The character grid the text styled from now on lies on (null: none). Text of a run with w:snapToGrid off
+	// keeps its own spacing.
+	setCharGrid(grid: CharGrid | null): void {
+		if (grid === this.grid) return
+
+		this.grid = grid
+
+		if (grid === null) {
+			this.gridStyles = null
+
+			return
+		}
+
+		let styles = this.gridded.get(grid.key)
+
+		if (styles === undefined) {
+			styles = new Map()
+			this.gridded.set(grid.key, styles)
+		}
+
+		this.gridStyles = styles
+	}
+
+	// `style` on the character grid: `eastAsian` text spaced to the pitch (or snapped to whole cells), other text by
+	// half the extra pitch, as LibreOffice lays out Word's grid.
+	private onGrid(style: number, run: ResolvedRunProps, eastAsian: boolean): number {
+		const grid = this.grid
+		const styles = this.gridStyles
+
+		if (grid === null || styles === null || !run.snapToGrid) return style
+
+		const key = style * 2 + (eastAsian ? 1 : 0)
+		const cached = styles.get(key)
+
+		if (cached !== undefined) return cached
+
+		const base = this.table.get(style)
+		const scaleX = base.scaleX ?? 1
+		// As drawn: a full-width character is one em wide.
+		const em = base.size * scaleX
+		const add = !eastAsian ? grid.extra / 2 : grid.snap ? Math.max(1, Math.ceil(em / grid.pitch - 1e-6)) * grid.pitch - em : grid.extra
+		let id = style
+
+		if (add !== 0) {
+			// The table scales letter spacing with the glyphs (TextStyle.scaleX): spacing is given as drawn.
+			id = this.table.add({ ...base, letterSpacing: (base.letterSpacing ?? 0) + (scaleX > 0 ? add / scaleX : add) })
+
+			const info = this.info[style]
+
+			if (info !== undefined) this.info[id] = info
+
+			this.symbols[id] = this.symbols[style]
+		}
+
+		styles.set(key, id)
+
+		return id
+	}
+
 	// `text` as `style` draws it: a symbol font's codes become Unicode characters when the font is missing.
 	drawn(style: number, text: string): string {
 		const table = this.symbols[style]
@@ -395,13 +542,13 @@ export class RunStyles {
 		out: (start: number, end: number, style: number) => void
 	): void {
 		if (run.cs || run.rtl) {
-			out(0, text.length, this.style(run, "cs", revision))
+			out(0, text.length, this.onGrid(this.style(run, "cs", revision), run, false))
 
 			return
 		}
 
 		if (!NON_ASCII.test(text)) {
-			out(0, text.length, this.style(run, "ascii", revision))
+			out(0, text.length, this.onGrid(this.style(run, "ascii", revision), run, false))
 
 			return
 		}
@@ -415,7 +562,7 @@ export class RunStyles {
 				// Only the eastAsia hint consults it.
 				chineseFontCharset: run.fonts.hint === "eastAsia" && this.chineseFont(run.fonts.eastAsia)
 			},
-			(start, end, slot) => out(start, end, this.style(run, slot, revision))
+			(start, end, slot) => out(start, end, this.onGrid(this.style(run, slot, revision), run, slot === "eastAsia"))
 		)
 	}
 

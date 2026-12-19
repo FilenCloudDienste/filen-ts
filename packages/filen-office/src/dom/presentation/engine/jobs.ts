@@ -1,7 +1,7 @@
 import { EMU_PER_PX } from "../../../core/drawingml/index"
 import { metaTitle } from "../../../core/odf/meta"
 import { coreProperties, type CoreProperties } from "../../../core/opc/coreTitle"
-import { standardSecurityKey, type PdfSecurityKey } from "../../../core/pdfwrite/crypto"
+import { standardSecurityKey, type PdfPermissions, type PdfProtection, type PdfSecurityKey } from "../../../core/pdfwrite/crypto"
 import { PdfWriteError } from "../../../core/pdfwrite/errors"
 import { findShape } from "../../../core/presentation/edit/changes"
 import {
@@ -26,8 +26,7 @@ import { presentationTransferables, type PortLike } from "../protocol"
 import { convertCapability } from "./convert"
 import { mediaCapability } from "./media"
 import { odpParts } from "./open/odp"
-import { pptPassword } from "./open/ppt"
-import { pptxPassword } from "./open/pptx"
+import { deckPassword } from "./password"
 import { readImage, renderNodeFor, renderSlideFor, sessionFaces, viewParts } from "./view"
 import { holdSlide } from "./residency"
 
@@ -234,18 +233,68 @@ async function facesOf(session: EngineSession): Promise<DocxFontFace[]> {
 	return (await sessionFaces(session)).map(face => (face.kind === "bytes" ? { ...face, bytes: face.bytes.slice() } : face))
 }
 
-// A password the PDF security handler cannot take (SASLprep prohibits it) refuses as passwordUnsupported, so the page
-// tells the user that, not that the export failed.
-async function pdfSecurity(session: EngineSession): Promise<PdfSecurityKey | undefined> {
-	const password = pptPassword(session.deck) ?? pptxPassword(session.deck)
+// The key of the protection chosen for the export, else of the deck's own password (undefined without one). A password
+// the PDF security handler cannot take (SASLprep prohibits it) refuses as passwordUnsupported, and permissions a
+// permissions password would not hold as protectionInvalid, so the page tells the user that, not that the export failed.
+async function pdfSecurity(session: EngineSession, protection: PdfProtection | undefined): Promise<PdfSecurityKey | undefined> {
+	const password = protection ?? deckPassword(session.deck)
 
 	try {
 		return password === undefined ? undefined : await standardSecurityKey(password)
 	} catch (error) {
 		if (error instanceof PdfWriteError && error.reason === "password")
 			throw new PresentationError("passwordUnsupported", `password: ${error.message}`)
+		if (error instanceof PdfWriteError && error.reason === "protection")
+			throw new PresentationError("protectionInvalid", `protection: ${error.message}`)
 
 		throw error
+	}
+}
+
+const PRINT_CHOICES: readonly unknown[] = ["none", "low", "high"]
+const PERMISSION_FLAGS = ["modify", "copy", "annotate", "fillForms", "assemble"] as const
+
+// A PdfProtection as the jobs port carries it; undefined (or null) is none, so the deck's own password applies.
+// Anything else malformed refuses as protectionInvalid rather than falling back to that password.
+function protectionArg(value: unknown): PdfProtection | undefined {
+	if (value === undefined || value === null) return undefined
+
+	const invalid = (): never => {
+		throw new PresentationError("protectionInvalid", "protection: malformed")
+	}
+
+	if (typeof value !== "object") return invalid()
+
+	const userPassword: unknown = Reflect.get(value, "userPassword")
+	const ownerPassword: unknown = Reflect.get(value, "ownerPassword")
+	const given: unknown = Reflect.get(value, "permissions")
+
+	if (typeof userPassword !== "string" || (ownerPassword !== undefined && typeof ownerPassword !== "string")) return invalid()
+
+	let permissions: PdfPermissions | undefined
+
+	if (given !== undefined) {
+		if (typeof given !== "object" || given === null) return invalid()
+
+		const print: unknown = Reflect.get(given, "print")
+		const flags: Partial<Record<(typeof PERMISSION_FLAGS)[number], boolean>> = {}
+
+		if (print !== undefined && !PRINT_CHOICES.includes(print)) return invalid()
+
+		for (const flag of PERMISSION_FLAGS) {
+			const allowed: unknown = Reflect.get(given, flag)
+
+			if (typeof allowed === "boolean") flags[flag] = allowed
+			else if (allowed !== undefined) return invalid()
+		}
+
+		permissions = { ...flags, ...(print === undefined ? {} : { print: print as NonNullable<PdfPermissions["print"]> }) }
+	}
+
+	return {
+		userPassword,
+		...(ownerPassword === undefined ? {} : { ownerPassword }),
+		...(permissions === undefined ? {} : { permissions })
 	}
 }
 
@@ -297,7 +346,7 @@ async function answer(context: CallContext, method: JobPortMethod, args: readonl
 		case "faces":
 			return facesOf(session)
 		case "pdfSecurity":
-			return pdfSecurity(session)
+			return pdfSecurity(session, protectionArg(args[0]))
 	}
 }
 
@@ -385,5 +434,11 @@ export const jobsCapability: JobsCapability = {
 		serveJobsPort(context, port)
 
 		return Promise.resolve()
+	},
+	// The page's print reads notes pages as the jobs worker's PDF does.
+	notesPage: (context, slide) => {
+		if (viewParts(context.session.deck) === undefined) return Promise.reject(new PresentationError("notImplemented", "notes pages"))
+
+		return notesPage(context, slide)
 	}
 }

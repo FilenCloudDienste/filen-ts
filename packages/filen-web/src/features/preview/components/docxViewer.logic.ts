@@ -15,6 +15,7 @@ import type {
 } from "@filen/office/dom/docx"
 import type { BalloonLayout, DocxDocument } from "@filen/office/react/docx"
 import { isCompoundFile } from "@filen/office/core/cfb"
+import type { DocxFindSyntax } from "@filen/office/core/docx/edit"
 import type { DriveItem } from "@/features/drive/lib/item"
 import type { ReadOnlyOrigin } from "@/features/drive/lib/previewSave.logic"
 import { extensionOf, itemFileKind } from "@/features/drive/lib/preview.logic"
@@ -373,13 +374,19 @@ export interface DocxFindControls {
 	caseSensitive: boolean
 	// Word's "Find whole words only"; absent where the find has no such option (its toggle is not shown).
 	wholeWord?: boolean
+	// How the query reads (plain text with special characters, wildcards, a regular expression); absent where the
+	// find has no such option (its options menu is not shown).
+	syntax?: DocxFindSyntax
+	// The query is not valid in its syntax (it matches nothing).
+	invalid?: boolean
 	count: number
 	// There are more matches than `count` (a find shows so many at most).
 	capped: boolean
 	// The current match (0-based), -1 for none.
 	active: number
-	// `wholeWord` is passed back as `wholeWord` holds it (undefined where the find has no such option).
-	search: (query: string, caseSensitive: boolean, wholeWord?: boolean) => void
+	// `wholeWord` and `syntax` are passed back as the controls hold them (undefined where the find has no such
+	// option, or to keep it).
+	search: (query: string, caseSensitive: boolean, wholeWord?: boolean, syntax?: DocxFindSyntax) => void
 	step: (direction: 1 | -1) => void
 	close: () => void
 	// Editing: replace the current match or every match; absent while viewing.

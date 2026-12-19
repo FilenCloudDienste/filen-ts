@@ -1,15 +1,17 @@
-import { estimateSavePeak, fitsBudget, type PdfMemoryProfile } from "../../../core/pdfedit/budget"
+import { estimateSavePeak, fitsBudget, MUPDF_BYTES_PER_PIXEL, type PdfMemoryProfile } from "../../../core/pdfedit/budget"
+import { isPdfReduceLevel, type PdfReduceLevel } from "../../../core/pdfedit/reduce"
 import { PDF_AES256_METHOD } from "../../../core/pdfedit/security"
 import { PdfEngineRefusal } from "../context"
 import type { PdfRequestHandler } from "../requests"
 import { extractDocument, extractSaveOptions } from "./extract"
+import { PDF_REDUCE_WRITE_OPTIONS, reduceImages } from "./reduce"
 
 // A new file made of pages of the edited document (extract, split, a copy without signatures), written into the heap
 // and held there like a save's output: the page checks it in a verifying engine (serveOutput, checkSaved), streams it to
 // its upload (writeOutput) and ends it (saveEnd "copied" or "failed"), one file at a time. The document and its
 // history do not change. Encrypted like the document when it is (AES-256, with the password it was opened with), and
 // without owner access always (`protect` false is the owner's choice only: extractSaveOptions); an unencrypted document
-// makes unencrypted files.
+// makes unencrypted files. With `reduce`, a smaller copy: its images downsampled (reduce.ts) and every stream compressed.
 
 export interface PdfExtractArgs {
 	// 0-based pages of the document as it stands, in order.
@@ -18,6 +20,7 @@ export interface PdfExtractArgs {
 	// The open file's size, for the memory estimate.
 	readonly inputBytes: number
 	readonly memory: PdfMemoryProfile
+	readonly reduce?: PdfReduceLevel
 }
 
 export type PdfExtractBegun =
@@ -29,11 +32,13 @@ export type PdfExtractBegun =
 			readonly encryption: string
 			// Signed signature fields drawn as page content.
 			readonly flattenedSignatures: number
+			// Images downsampled (a smaller copy).
+			readonly reducedImages: number
 	  }
 	| { readonly status: "refused"; readonly reason: "overBudget" | "unsupportedPassword" }
 
 export const EXTRACT_REQUESTS: { readonly extractBegin: PdfRequestHandler<"extractBegin"> } = {
-	extractBegin: (context, { pages, protect, inputBytes, memory }) => {
+	extractBegin: (context, { pages, protect, inputBytes, memory, reduce }) => {
 		const { document, edit } = context.open()
 
 		if (edit === null) throw new PdfEngineRefusal("badRequest", "the document is not open for editing")
@@ -43,6 +48,8 @@ export const EXTRACT_REQUESTS: { readonly extractBegin: PdfRequestHandler<"extra
 
 		if (!Array.isArray(pages) || pages.length === 0 || pages.some(page => !Number.isInteger(page) || page < 0 || page >= count))
 			throw new PdfEngineRefusal("badRequest", "no such page")
+
+		if (reduce !== undefined && !isPdfReduceLevel(reduce)) throw new PdfEngineRefusal("badRequest", "no such size reduction")
 
 		const plan = {
 			mode: "full" as const,
@@ -60,7 +67,8 @@ export const EXTRACT_REQUESTS: { readonly extractBegin: PdfRequestHandler<"extra
 			document,
 			edit.password === undefined ? null : { user: edit.password },
 			protect,
-			edit.access === "owner" || edit.encryption === "None"
+			edit.access === "owner" || edit.encryption === "None",
+			reduce === undefined ? undefined : PDF_REDUCE_WRITE_OPTIONS
 		)
 
 		if (!options.ok) return { value: { status: "refused", reason: options.reason } }
@@ -70,8 +78,18 @@ export const EXTRACT_REQUESTS: { readonly extractBegin: PdfRequestHandler<"extra
 
 		const extracted = extractDocument(context.mupdf, document, pages)
 		let buffer
+		let reducedImages = 0
 
 		try {
+			// An image is decoded whole where its format cannot be decoded scaled: one that would pass the budget is kept.
+			if (reduce !== undefined)
+				reducedImages = reduceImages(
+					context.mupdf,
+					extracted.document,
+					reduce,
+					Math.floor((memory.heapBudget - plan.peakBytes) / MUPDF_BYTES_PER_PIXEL)
+				)
+
 			buffer = extracted.document.saveToBuffer(options.options)
 		} finally {
 			extracted.document.destroy()
@@ -95,7 +113,8 @@ export const EXTRACT_REQUESTS: { readonly extractBegin: PdfRequestHandler<"extra
 				size: buffer.getLength(),
 				pageCount: pages.length,
 				encryption: options.encrypted ? PDF_AES256_METHOD : "None",
-				flattenedSignatures: extracted.flattenedSignatures
+				flattenedSignatures: extracted.flattenedSignatures,
+				reducedImages
 			}
 		}
 	}

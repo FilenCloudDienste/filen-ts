@@ -15,6 +15,15 @@ import { mediaContentType } from "./mediaTypes"
 import { DRAWING_TYPE, drawingStore, type DrawingStore } from "./store"
 import { DrawingWrites } from "./writes"
 
+declare module "../../sheet/protocol" {
+	interface SheetRefusalReasons {
+		// The sheet's drawing part could not be read (detail: why).
+		drawingUnavailable: true
+		// The file locks the object (a:picLocks noMove or noResize).
+		objectLocked: true
+	}
+}
+
 // Edits of a sheet's drawing part: an object moved or resized (its anchor, and the frame its own markup records),
 // deleted (with the relationships nothing else in the part uses), its alternative text set, and an object appended
 // (the part, its relationship and the sheet's <drawing> created when the sheet has none). Every edit writes the
@@ -87,7 +96,7 @@ async function sheetTarget(
 }
 
 // The object `key` of the sheet's drawing, when it still is the one the caller saw (`stamp`).
-async function objectTarget(
+export async function objectTarget(
 	document: XlsxDocument,
 	sheet: SheetId,
 	key: number,

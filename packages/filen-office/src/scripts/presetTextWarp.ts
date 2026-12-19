@@ -6,7 +6,7 @@ import { formatGenerated } from "./formatGenerated"
 import { NodeKind, parseXml } from "../core/xml/index"
 import { SOURCE as GEOMETRY_SOURCE, encodeShape } from "./presetGeometry"
 
-// Generates src/core/presentation/render/warps.generated.ts from the preset text warp definitions that ship with
+// Generates src/core/drawingml/warps.generated.ts from the preset text warp definitions that ship with
 // ECMA-376 Part 1 (5th edition, annex L, OfficeOpenXML-DrawingMLGeometries.zip; §20.1.10.76 ST_TextShapeType), in
 // the preset geometry encoding (program.ts). Every archive layer is checked against its pinned SHA-256.
 //
@@ -14,7 +14,7 @@ import { SOURCE as GEOMETRY_SOURCE, encodeShape } from "./presetGeometry"
 //
 // Without an argument the Part 1 archive is downloaded from ecma-international.org.
 
-export const OUTPUT = fileURLToPath(new URL("../core/presentation/render/warps.generated.ts", import.meta.url))
+export const OUTPUT = fileURLToPath(new URL("../core/drawingml/warps.generated.ts", import.meta.url))
 
 export const SOURCE = {
 	...GEOMETRY_SOURCE,

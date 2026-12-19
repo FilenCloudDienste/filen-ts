@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { insertTextBoxOp, slideRef, type ImportedSlide, type ShapeClip, type SlideClip } from "@filen/office/core/presentation"
+import {
+	insertTableOp,
+	insertTextBoxOp,
+	slideRef,
+	type ImportedSlide,
+	type ShapeClip,
+	type SlideClip
+} from "@filen/office/core/presentation"
 import type { ClipSlidesResult } from "@filen/office/dom/presentation"
 import {
 	clipboardPayload,
@@ -8,6 +15,8 @@ import {
 	forgetClips,
 	heldClip,
 	holdClip,
+	pasteChoices,
+	pastedTableOp,
 	pastedTextOp,
 	planPaste,
 	releaseClipsOf,
@@ -131,7 +140,7 @@ describe("the presentation clipboard", () => {
 			select: 1
 		})
 		expect(deck.clipSlides).toHaveBeenCalledWith([SLIDE])
-		// Between formats: refused.
+		// Into a deck of another format with no copy to take them from: refused.
 		expect(await planPaste(held, target(session(), { format: "odp" }))).toEqual({ kind: "refused", reason: "unsupported" })
 		expect(clipboardRefusalKey("unsupported", true)).toBe("previewPptxClipboardNotHere")
 		expect(clipboardRefusalKey("unsupported", false)).toBe("previewPptxClipboardNotCopied")
@@ -153,6 +162,37 @@ describe("the presentation clipboard", () => {
 		expect(await planPaste(copied, target(session()))).toEqual({ kind: "refused", reason: "notFound" })
 	})
 
+	it("pastes another deck's slides with their own masters when the source formatting is kept", async () => {
+		const master = slideRef(40)
+		const design = { master, parts: [], layouts: [{ ref: slideRef(41), part: "/ppt/slideLayouts/slideLayout1.xml" }] }
+		const kept: ImportedSlide = { ...IMPORTED, design: { master, layout: slideRef(41) } }
+		const deck = session()
+
+		deck.clipSlides.mockResolvedValue({ ok: true, slides: [kept], designs: [design] })
+
+		const copied = holdClip({ kind: "slides", format: "pptx", slides: [SLIDE], text: [] }, deck)
+
+		expect(await planPaste(copied, target(session()), "source")).toEqual({
+			kind: "slides",
+			ops: [{ family: "slide", kind: "import", at: 1, slides: [kept], designs: [design] }],
+			select: 1
+		})
+		expect(deck.clipSlides).toHaveBeenCalledWith([SLIDE], true)
+
+		// A cut's: its masters asked of its deck by their refs (its slides are gone from it).
+		const source = session()
+
+		source.clipSlides.mockResolvedValue({ ok: true, slides: [], designs: [design] })
+
+		const cut = holdClip({ kind: "slides", format: "pptx", slides: [SLIDE], text: [], foreign: [kept] }, source)
+
+		expect(await planPaste(cut, target(session()), "source")).toMatchObject({
+			kind: "slides",
+			ops: [{ kind: "import", slides: [kept], designs: [design] }]
+		})
+		expect(source.clipSlides).toHaveBeenCalledWith([], [master])
+	})
+
 	it("lets go of a clip that needs its closing deck, and keeps one that does not", () => {
 		const deck = session()
 
@@ -168,6 +208,114 @@ describe("the presentation clipboard", () => {
 		holdClip({ kind: "slides", format: "pptx", slides: [SLIDE], text: [], foreign: [IMPORTED] }, deck)
 		releaseClipsOf(deck)
 		expect(heldClip()).toBeDefined()
+	})
+
+	it("pastes an OpenDocument deck's copied slides into a PresentationML deck through its PresentationML copy, and into another as they are", async () => {
+		const deck = session()
+		const convert = vi.fn((): Promise<ClipSlidesResult> => Promise.resolve({ ok: true, slides: [IMPORTED] }))
+		const held = holdClip({ kind: "slides", format: "odp", slides: [SLIDE], text: [] }, deck, "odp-clip", convert)
+
+		expect(await planPaste(held, target(session()))).toEqual({
+			kind: "slides",
+			ops: [{ family: "slide", kind: "import", at: 1, slides: [IMPORTED] }],
+			select: 1
+		})
+		expect(convert).toHaveBeenCalledWith([SLIDE], false, "pptx")
+		expect(deck.clipSlides).not.toHaveBeenCalled()
+		// Into another OpenDocument deck: its pages as it hands them over, nothing converted.
+		expect(await planPaste(held, target(session(), { format: "odp" }))).toMatchObject({
+			kind: "slides",
+			ops: [{ kind: "import", slides: [IMPORTED] }]
+		})
+		expect(deck.clipSlides).toHaveBeenCalledWith([SLIDE])
+		expect(convert).toHaveBeenCalledTimes(1)
+		// Their own masters go into a PresentationML deck only.
+		expect(await planPaste(held, target(session(), { format: "odp" }), "source")).toEqual({ kind: "refused", reason: "unsupported" })
+		// Within its own deck: duplicated as ever.
+		expect(await planPaste(held, target(deck, { format: "odp" }))).toMatchObject({ kind: "slides", ops: [{ kind: "duplicate" }] })
+
+		// Cut slides are not in the deck its copy would be made of; another OpenDocument deck takes them as they were cut.
+		const cut = holdClip(
+			{ kind: "slides", format: "odp", slides: [SLIDE], text: [], held: [], foreign: [IMPORTED] },
+			deck,
+			"odp-cut",
+			convert
+		)
+
+		expect(await planPaste(cut, target(session()))).toEqual({ kind: "refused", reason: "unsupported" })
+		expect(await planPaste(cut, target(session(), { format: "odp" }))).toMatchObject({
+			kind: "slides",
+			ops: [{ kind: "import", slides: [IMPORTED] }]
+		})
+		expect(convert).toHaveBeenCalledTimes(1)
+
+		// No way to convert: refused.
+		const bare = holdClip({ kind: "slides", format: "odp", slides: [SLIDE], text: [] }, deck)
+
+		expect(await planPaste(bare, target(session()))).toEqual({ kind: "refused", reason: "unsupported" })
+	})
+
+	it("pastes a PresentationML deck's slides into an OpenDocument deck through its OpenDocument copy", async () => {
+		const deck = session()
+		const convert = vi.fn((): Promise<ClipSlidesResult> => Promise.resolve({ ok: true, slides: [IMPORTED] }))
+		const held = holdClip({ kind: "slides", format: "pptx", slides: [SLIDE], text: [] }, deck, "pptx-clip", convert)
+
+		expect(await planPaste(held, target(session(), { format: "odp" }))).toMatchObject({
+			kind: "slides",
+			ops: [{ kind: "import", slides: [IMPORTED] }]
+		})
+		expect(convert).toHaveBeenCalledWith([SLIDE], false, "odp")
+		expect(deck.clipSlides).not.toHaveBeenCalled()
+
+		// A cut's slides are PresentationML parts of a deck no longer holding them: refused.
+		const cut = holdClip({ kind: "slides", format: "pptx", slides: [SLIDE], text: [], held: [], foreign: [IMPORTED] }, deck)
+
+		expect(await planPaste(cut, target(session(), { format: "odp" }))).toEqual({ kind: "refused", reason: "unsupported" })
+	})
+
+	it("keeps the tabs of another app's text", () => {
+		const op = pastedTextOp(insertTextBoxOp({ size: { cx: 9_144_000, cy: 6_858_000 }, format: "pptx" }, SLIDE, 5), "Name\tScore")
+
+		expect(op.family === "shape" && op.kind === "insert" ? op.shape.text?.paragraphs[0]?.runs : []).toEqual([
+			{ kind: "r", text: "Name\tScore", rPr: {} }
+		])
+	})
+
+	it("fills a pasted table's cells and merges", () => {
+		const deck = { size: { cx: 9_144_000, cy: 6_858_000 }, format: "pptx" as const }
+		const base = insertTableOp(deck, SLIDE, 2, 2, 5)
+
+		if (base === undefined) throw new Error("no table")
+
+		const op = pastedTableOp(base, {
+			kind: "table",
+			rows: [
+				[
+					{ paragraphs: [{ pPr: {}, runs: [{ kind: "r", text: "Wide", rPr: { b: true } }] }], gridSpan: 2 },
+					{ paragraphs: [], hMerge: true }
+				],
+				[{ paragraphs: [{ pPr: {}, runs: [{ kind: "r", text: "A", rPr: {} }] }] }, { paragraphs: [] }]
+			]
+		})
+		const rows = op.family === "shape" && op.kind === "insert" && op.shape.frame?.kind === "table" ? op.shape.frame.table.rows : []
+
+		expect(rows[0]?.cells[0]).toMatchObject({ gridSpan: 2, text: { paragraphs: [{ runs: [{ text: "Wide", rPr: { b: true } }] }] } })
+		expect(rows[0]?.cells[1]).toMatchObject({ hMerge: true })
+		expect(rows[1]?.cells[0]?.text.paragraphs[0]?.runs).toEqual([{ kind: "r", text: "A", rPr: {} }])
+		// An empty pasted cell keeps the new table's own empty paragraph.
+		expect(rows[1]?.cells[1]?.text.paragraphs).toHaveLength(1)
+	})
+
+	it("offers the paste choices what the clipboard holds allows", () => {
+		const png = new File([new Uint8Array([1])], "image", { type: "image/png" })
+
+		expect(pasteChoices({ html: "<b>Hi</b>", text: "Hi", files: [] }, false)).toEqual(["destination", "source", "text"])
+		expect(pasteChoices({ html: "", text: "Hi", files: [png] }, false)).toEqual(["text", "picture"])
+		// The app's own clip: with the slide's theme (as it is), its text, its picture.
+		expect(pasteChoices({ html: "<meta>", text: "Hi", files: [png] }, true)).toEqual(["destination", "text", "picture"])
+		expect(pasteChoices({ html: "", text: " ", files: [] }, false)).toEqual([])
+		// Slides of another deck: with this deck's theme or their own.
+		expect(pasteChoices({ html: "<meta>", text: "Hi", files: [] }, "slides")).toEqual(["slidesDestination", "slidesSource", "text"])
 	})
 
 	it("makes another app's text a text box, a paragraph a line", () => {

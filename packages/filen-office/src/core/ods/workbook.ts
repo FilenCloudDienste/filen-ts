@@ -165,6 +165,8 @@ export interface OdsWorkbookParts {
 	readonly protection: XlsxWorkbookProtection | null
 	readonly activeTab: number
 	readonly iterate: { readonly enabled: boolean; readonly count: number; readonly delta: number }
+	// table:calculation-settings table:precision-as-shown: numbers calculated as their cells show them.
+	readonly precisionAsShown: boolean
 	// Parts by name, with [Content_Types].xml.
 	readonly parts: Map<string, Uint8Array>
 	// Per sheet, its validations' rules to the names they came from.
@@ -235,7 +237,8 @@ export function* buildSheetsSteps(
 	settings: OdsSettings,
 	issues: OdsIssues,
 	prefixes: ReadonlyMap<string, string>,
-	charts: OdsChartParts = NO_CHARTS
+	charts: OdsChartParts = NO_CHARTS,
+	forExcel = false
 ): Generator<void, OdsWorkbookParts> {
 	const entries: XlsxSheetEntry[] = []
 	const models: XlsxSheetModel[] = []
@@ -245,7 +248,7 @@ export function* buildSheetsSteps(
 		0,
 		content.tables.findIndex(table => table.name === activeName)
 	)
-	const features: OdsFeatureParts = yield* featurePartsSteps(content, styles, issues, prefixes, charts, content.unheld)
+	const features: OdsFeatureParts = yield* featurePartsSteps(content, styles, issues, prefixes, charts, content.unheld, forExcel)
 
 	content.tables.forEach((table: OdsTable, index) => {
 		const id = index
@@ -388,6 +391,7 @@ export function* buildSheetsSteps(
 				}
 			: null,
 		activeTab,
+		precisionAsShown: content.calculation?.attributes.get("table:precision-as-shown") === "true",
 		iterate: {
 			enabled: iteration?.attributes.get("table:status") === "enable",
 			count: Number(iteration?.attributes.get("table:steps") ?? "100") || 100,

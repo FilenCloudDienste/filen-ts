@@ -6,26 +6,32 @@ import {
 	ArrowDownZAIcon,
 	BaselineIcon,
 	BoldIcon,
+	CalculatorIcon,
 	CaptionsIcon,
 	ChartColumnIcon,
 	ClipboardPasteIcon,
 	CodeIcon,
 	CopyXIcon,
+	CombineIcon,
 	CopyIcon,
 	DecimalsArrowLeftIcon,
 	DecimalsArrowRightIcon,
 	EraserIcon,
+	EyeIcon,
+	FileTextIcon,
 	FilterIcon,
 	FilterXIcon,
 	GroupIcon,
 	HighlighterIcon,
 	ImageIcon,
 	ItalicIcon,
+	Link2Icon,
 	LinkIcon,
 	ListIndentDecreaseIcon,
 	ListIndentIncreaseIcon,
 	ListOrderedIcon,
 	ListChecksIcon,
+	ListFilterIcon,
 	MessageSquarePlusIcon,
 	PaintBucketIcon,
 	PencilIcon,
@@ -35,8 +41,10 @@ import {
 	RotateCwIcon,
 	Rows3Icon,
 	ScissorsIcon,
+	ScissorsLineDashedIcon,
 	SearchIcon,
 	Settings2Icon,
+	SheetIcon,
 	ShieldCheckIcon,
 	SigmaIcon,
 	SnowflakeIcon,
@@ -48,17 +56,28 @@ import {
 	Table2Icon,
 	TagPlusIcon,
 	TagsIcon,
+	ZapIcon,
 	ListPlusIcon,
 	TableColumnsSplitIcon,
 	TableIcon,
 	Trash2Icon,
 	TypeIcon,
+	TextCursorInputIcon,
+	SmileIcon,
+	ChartSplineIcon,
 	UnderlineIcon,
 	Undo2Icon,
 	UngroupIcon,
 	WrapTextIcon,
 	ZoomInIcon,
 	ZoomOutIcon,
+	TrendingUpIcon,
+	ArrowRightFromLineIcon,
+	ArrowRightToLineIcon,
+	LibraryIcon,
+	SquareFunctionIcon,
+	TriangleAlertIcon,
+	CalendarRangeIcon,
 	type LucideIcon
 } from "lucide-react"
 import type {
@@ -68,7 +87,8 @@ import type {
 	SheetCommand,
 	SheetFormatChoices,
 	SheetFormatPatch,
-	SheetRenderStyle
+	SheetRenderStyle,
+	FunctionCategory
 } from "@filen/office/core/sheet"
 import {
 	axisMove,
@@ -101,11 +121,18 @@ import { usePainterState, type SheetFormatPainter } from "@/features/spreadsheet
 import { OfficeRibbon, type RibbonGroup, type RibbonTab } from "@/features/office/components/ribbon/officeRibbon"
 import { RibbonButton, RibbonMenuTrigger } from "@/features/office/components/ribbon/ribbonControls"
 import { Kbd, KbdKeys } from "@/lib/keymap/kbd"
-import { CHART_TYPES } from "@/features/spreadsheet/charts/chartPanel.logic"
+import { SHEET_CHART_TYPES } from "@/features/spreadsheet/charts/chartPanel.logic"
 import { requestChart } from "@/features/spreadsheet/charts/chartRequests"
 import { requestPivot } from "@/features/spreadsheet/pivot/pivotRequests"
 import { requestNameDialog } from "@/features/spreadsheet/names/nameRequests"
+import {
+	FUNCTION_CATEGORIES,
+	LIBRARY_CATEGORIES,
+	listedFunctions,
+	requestInsertFunction
+} from "@/features/spreadsheet/formulas/insertFunction.logic"
 import type { SheetRibbonCommands } from "@/features/spreadsheet/components/sheetExtension"
+import { PageLayoutControls } from "@/features/spreadsheet/print/pageLayoutRibbon"
 import { clearFilters, openCustomSort, quickSort, reapplyFilters, toggleFilter } from "@/features/spreadsheet/data/sortCommands"
 import { clearTarget } from "@/features/spreadsheet/data/sortFilter.logic"
 import { SortFilterMenu } from "@/features/spreadsheet/data/sortFilterMenu"
@@ -118,7 +145,12 @@ import { FreezeMenu } from "@/features/spreadsheet/menus/freezeMenu"
 import { MergeMenu } from "@/features/spreadsheet/menus/mergeMenu"
 import { selectionSpans, spanCount, unhideSpans, type FreezeCell, type FreezeTarget } from "@/features/spreadsheet/menus/structure.logic"
 import { requestImage } from "@/features/spreadsheet/objects/insertRequests"
-import { objectsEditable } from "@/features/spreadsheet/objects/objects.logic"
+import { requestIcons, requestShape } from "@/features/spreadsheet/objects/shapeRequests"
+import { requestSlicerInsert } from "@/features/spreadsheet/slicers/slicerRequests"
+import { SheetShapesMenu } from "@/features/spreadsheet/objects/sheetShapesMenu"
+import { requestSparklines } from "@/features/spreadsheet/sparklines/sparklineRequests"
+import { SPARKLINE_KINDS } from "@/features/spreadsheet/sparklines/sparklines.logic"
+import { WORDART_ENTRIES, objectsEditable } from "@/features/spreadsheet/objects/objects.logic"
 import { TAB_COLORS, cssColor } from "@/features/spreadsheet/tabs/sheetTabs.logic"
 import { requestSheetTab } from "@/features/spreadsheet/tabs/tabRequests"
 import { workbookStructureLocks } from "@/features/spreadsheet/lib/modelStore"
@@ -312,7 +344,16 @@ export interface SheetToolbarProps {
 	file?: ReactNode
 	// Badges at the tab row's end (the password one).
 	status?: ReactNode
+	// An OpenDocument workbook: it calculates automatically or not, with no mode holding back data tables alone.
+	ods?: boolean
 }
+
+// Excel's Calculation Options, in its order.
+const CALC_MODES = [
+	{ mode: "auto", label: "previewSheetCalculationAutomatic" },
+	{ mode: "autoNoTable", label: "previewSheetCalculationAutoNoTable" },
+	{ mode: "manual", label: "previewSheetCalculationManual" }
+] as const
 
 // A command dropdown: items running what they say, each closing it.
 interface MenuEntry {
@@ -431,9 +472,15 @@ function HideItems({ grid, run }: { grid: GridFields<"sheet" | "selection" | "la
 }
 
 // What a view-only file's ribbon keeps: copying, finding, zooming and the formulas shown.
-const VIEW_ONLY_GROUPS: ReadonlySet<string> = new Set(["clipboard", "editing", "zoom", "show"])
+const VIEW_ONLY_GROUPS: ReadonlySet<string> = new Set(["clipboard", "editing", "zoom", "show", "workbookViews"])
 
-function tabsOf(t: (key: PreviewKey) => string, formats: boolean, object: SheetRibbonCommands["object"], viewOnly: boolean): RibbonTab[] {
+function tabsOf(
+	t: (key: PreviewKey) => string,
+	formats: boolean,
+	object: SheetRibbonCommands["object"],
+	viewOnly: boolean,
+	pageLayout: boolean
+): RibbonTab[] {
 	if (viewOnly) {
 		return [
 			{ id: "home", label: t("previewOfficeRibbonTabHome") },
@@ -444,6 +491,7 @@ function tabsOf(t: (key: PreviewKey) => string, formats: boolean, object: SheetR
 	return [
 		{ id: "home", label: t("previewOfficeRibbonTabHome") },
 		...(formats ? [{ id: "insert", label: t("previewOfficeRibbonTabInsert") }] : []),
+		...(pageLayout ? [{ id: "pageLayout", label: t("previewSheetRibbonTabPageLayout") }] : []),
 		// A text file holds no defined names.
 		...(formats ? [{ id: "formulas", label: t("previewSheetRibbonTabFormulas") }] : []),
 		{ id: "data", label: t("previewSheetRibbonTabData") },
@@ -481,7 +529,7 @@ function SheetPainterButton({ painter, disabled }: { painter: SheetFormatPainter
 	)
 }
 
-export function SheetToolbar({ model, disabled, formats, onFormat, actions, painter, viewOnly, file, status }: SheetToolbarProps) {
+export function SheetToolbar({ model, disabled, formats, onFormat, actions, painter, viewOnly, file, status, ods }: SheetToolbarProps) {
 	const { t } = useTranslation("preview")
 	const grid = useGridFields(model, TOOLBAR_FIELDS)
 	const [mac] = useState(isMacPlatform)
@@ -513,7 +561,7 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 	const automatic = t("previewOfficeColorAutomatic")
 	const noFill = t("previewSpreadsheetColorNone")
 	const { commands } = actions
-	const tabs = tabsOf(key => t(key), formats, commands.object, viewOnly === true)
+	const tabs = tabsOf(key => t(key), formats, commands.object, viewOnly === true, commands.pageLayout !== undefined)
 	const tab = tabs.some(entry => entry.id === selected) ? selected : "home"
 	const range = grid.selection.ranges[grid.selection.ranges.length - 1]
 	const percent = zoom ?? (grid.layout === null ? 100 : Math.round(model.scale(grid.layout) * 100))
@@ -525,6 +573,8 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 		return combo === undefined || combo === "" ? undefined : <Kbd action={id} />
 	}
 	const sheetProtected = (grid.layout?.protection ?? null) !== null
+	// The workbook's calculation as the session's state carries it (none: automatic, nothing waiting).
+	const calculation = grid.state.extensions?.calculation
 	// The workbook's structure protection as the sheet tabs last read it (one query for both).
 	const structureLocked = workbookStructureLocks.useValue(model)
 	const filtered = clearTarget(grid.layout, grid.selection.active.row, grid.selection.active.col) !== null
@@ -1315,6 +1365,16 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 										label: t("previewSheetFillSeries"),
 										disabled: commands.fillSeries === undefined,
 										run: commands.fillSeries ?? (() => undefined)
+									},
+									{
+										label: t("previewSheetFlashFill"),
+										disabled: commands.flashFill === undefined,
+										run: commands.flashFill ?? (() => undefined)
+									},
+									{
+										label: t("previewSheetFillCustomLists"),
+										disabled: commands.customLists === undefined,
+										run: commands.customLists ?? (() => undefined)
 									}
 								]}
 							/>
@@ -1411,7 +1471,7 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 							icon={<ChartColumnIcon />}
 							text={t("previewSheetChartInsert")}
 							disabled={noCells}
-							entries={CHART_TYPES.map(type => ({
+							entries={SHEET_CHART_TYPES.map(type => ({
 								label: t(type.key),
 								run: () => {
 									requestChart(model, type.value)
@@ -1424,29 +1484,117 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 					id: "illustrations",
 					label: t("previewOfficeRibbonIllustrations"),
 					icon: ImageIcon,
-					width: 96,
+					width: 292,
 					priority: 4,
+					content: (
+						<>
+							<CommandMenu
+								label={t("previewSheetRibbonPictures")}
+								icon={<ImageIcon />}
+								text={t("previewSheetRibbonPictures")}
+								disabled={noCells || !objectsEditable(grid.layout)}
+								entries={[
+									{
+										label: t("previewSheetObjectImageFromFile"),
+										run: () => {
+											requestImage(model, "file")
+										}
+									},
+									{
+										label: t("previewSheetObjectImageFromDrive"),
+										run: () => {
+											requestImage(model, "drive")
+										}
+									}
+								]}
+							/>
+							<SheetShapesMenu
+								disabled={noCells || !objectsEditable(grid.layout)}
+								onPick={preset => {
+									requestShape(model, preset)
+								}}
+							/>
+							<RibbonButton
+								label={t("previewSheetIcons")}
+								icon={<SmileIcon />}
+								text={t("previewSheetIcons")}
+								disabled={noCells || !objectsEditable(grid.layout)}
+								onClick={() => {
+									requestIcons(model)
+								}}
+							/>
+							<RibbonButton
+								label={t("previewSheetTextBox")}
+								icon={<TextCursorInputIcon />}
+								text={t("previewSheetTextBox")}
+								disabled={noCells || !objectsEditable(grid.layout)}
+								onClick={() => {
+									requestShape(model, "textBox")
+								}}
+							/>
+							<CommandMenu
+								label={t("previewSheetWordArt")}
+								icon={<TypeIcon />}
+								text={t("previewSheetWordArt")}
+								disabled={noCells || !objectsEditable(grid.layout)}
+								entries={WORDART_ENTRIES.map(entry => ({
+									label: t(entry.key),
+									run: () => {
+										requestShape(model, `wordArt:${entry.style}`)
+									}
+								}))}
+							/>
+						</>
+					)
+				},
+				{
+					id: "filters",
+					label: t("previewSheetRibbonFilters"),
+					icon: ListFilterIcon,
+					width: 150,
+					priority: 3,
+					content: (
+						<>
+							<RibbonButton
+								label={t("previewSheetInsertSlicer")}
+								icon={<ListFilterIcon />}
+								text={t("previewSheetInsertSlicer")}
+								disabled={noCells || !objectsEditable(grid.layout)}
+								onClick={() => {
+									requestSlicerInsert(model, "slicer")
+								}}
+							/>
+							<RibbonButton
+								label={t("previewSheetInsertTimeline")}
+								icon={<CalendarRangeIcon />}
+								text={t("previewSheetInsertTimeline")}
+								disabled={noCells || !objectsEditable(grid.layout)}
+								onClick={() => {
+									requestSlicerInsert(model, "timeline")
+								}}
+							/>
+						</>
+					)
+				},
+				{
+					id: "sparklines",
+					label: t("previewSheetSparklinesGroup"),
+					icon: ChartSplineIcon,
+					width: 110,
+					priority: 3,
 					single: true,
 					content: (
 						<CommandMenu
-							label={t("previewSheetRibbonPictures")}
-							icon={<ImageIcon />}
-							text={t("previewSheetRibbonPictures")}
-							disabled={noCells || !objectsEditable(grid.layout)}
-							entries={[
-								{
-									label: t("previewSheetObjectImageFromFile"),
-									run: () => {
-										requestImage(model, "file")
-									}
-								},
-								{
-									label: t("previewSheetObjectImageFromDrive"),
-									run: () => {
-										requestImage(model, "drive")
-									}
+							label={t("previewSheetSparklinesGroup")}
+							icon={<ChartSplineIcon />}
+							text={t("previewSheetSparklinesGroup")}
+							disabled={noCells || !formats}
+							entries={SPARKLINE_KINDS.map(entry => ({
+								label: t(entry.key),
+								run: () => {
+									requestSparklines(model, entry.kind)
 								}
-							]}
+							}))}
 						/>
 					)
 				},
@@ -1501,7 +1649,95 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 				}
 			)
 			break
-		case "formulas":
+		case "pageLayout":
+			if (commands.pageLayout !== undefined) {
+				groups.push({
+					id: "pageSetup",
+					label: t("previewSheetPageSetup"),
+					icon: FileTextIcon,
+					width: 640,
+					priority: 4,
+					content: (
+						<PageLayoutControls
+							model={model}
+							grid={grid}
+							commands={commands.pageLayout}
+							disabled={disabled}
+						/>
+					)
+				})
+			}
+
+			break
+		case "formulas": {
+			const tools = commands.formulaTools
+			const insertFunction = tools?.insertFunction
+			const pickFunction = (name: string) => () => {
+				requestInsertFunction(model, name)
+			}
+			const categoryEntries = (category: FunctionCategory): MenuEntry[] =>
+				listedFunctions(category, "").map(entry => ({ label: entry.name, run: pickFunction(entry.name) }))
+
+			groups.push({
+				id: "functionLibrary",
+				label: t("previewSheetFunctionLibraryGroup"),
+				icon: SquareFunctionIcon,
+				width: BUTTON + (LIBRARY_CATEGORIES.length + 1) * MENU + 80,
+				priority: 3,
+				content: (
+					<>
+						<RibbonButton
+							label={t("previewSheetInsertFunction")}
+							icon={<SquareFunctionIcon />}
+							text={t("previewSheetInsertFunction")}
+							shortcut={keys("insertFunction")}
+							disabled={noCells || insertFunction === undefined}
+							onClick={() => {
+								insertFunction?.()
+							}}
+						/>
+						{LIBRARY_CATEGORIES.map(category => {
+							const label = t(
+								FUNCTION_CATEGORIES.find(item => item.category === category)?.key ?? "previewSheetFunctionCategoryAll"
+							)
+
+							return (
+								<CommandMenu
+									key={category}
+									label={label}
+									icon={<LibraryIcon />}
+									text={label}
+									disabled={noCells || insertFunction === undefined}
+									entries={categoryEntries(category)}
+								/>
+							)
+						})}
+						<CommandMenu
+							label={t("previewSheetMoreFunctions")}
+							icon={<LibraryIcon />}
+							text={t("previewSheetMoreFunctions")}
+							disabled={noCells || insertFunction === undefined}
+							entries={[]}
+						>
+							{FUNCTION_CATEGORIES.filter(item => !LIBRARY_CATEGORIES.includes(item.category)).map(item => (
+								<DropdownMenuSub key={item.category}>
+									<DropdownMenuSubTrigger>{t(item.key)}</DropdownMenuSubTrigger>
+									<DropdownMenuSubContent data-preview-surface>
+										{categoryEntries(item.category).map(entry => (
+											<DropdownMenuItem
+												key={entry.label}
+												onClick={entry.run}
+											>
+												{entry.label}
+											</DropdownMenuItem>
+										))}
+									</DropdownMenuSubContent>
+								</DropdownMenuSub>
+							))}
+						</CommandMenu>
+					</>
+				)
+			})
 			groups.push({
 				id: "definedNames",
 				label: t("previewSheetNamesRibbonGroup"),
@@ -1540,13 +1776,129 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 					</>
 				)
 			})
+			groups.push({
+				id: "formulaAuditing",
+				label: t("previewSheetFormulaAuditingGroup"),
+				icon: ArrowRightFromLineIcon,
+				width: 640,
+				priority: 3,
+				content: (
+					<>
+						<RibbonButton
+							label={t("previewSheetTracePrecedents")}
+							icon={<ArrowRightToLineIcon />}
+							text={t("previewSheetTracePrecedents")}
+							shortcut={keys("tracePrecedents")}
+							disabled={tools?.tracePrecedents === undefined}
+							onClick={() => {
+								tools?.tracePrecedents?.()
+							}}
+						/>
+						<RibbonButton
+							label={t("previewSheetTraceDependents")}
+							icon={<ArrowRightFromLineIcon />}
+							text={t("previewSheetTraceDependents")}
+							shortcut={keys("traceDependents")}
+							disabled={tools?.traceDependents === undefined}
+							onClick={() => {
+								tools?.traceDependents?.()
+							}}
+						/>
+						<RibbonButton
+							label={t("previewSheetRemoveArrows")}
+							icon={<EraserIcon />}
+							text={t("previewSheetRemoveArrows")}
+							shortcut={keys("removeArrows")}
+							disabled={tools?.removeArrows === undefined}
+							onClick={() => {
+								tools?.removeArrows?.()
+							}}
+						/>
+						<RibbonButton
+							label={t("previewSheetRibbonShowFormulas")}
+							icon={<CodeIcon />}
+							text={t("previewSheetRibbonShowFormulas")}
+							pressed={grid.showFormulas}
+							shortcut={keys("showFormulas")}
+							onClick={() => {
+								model.setShowFormulas(!grid.showFormulas)
+							}}
+						/>
+						<RibbonButton
+							label={t("previewSheetErrorChecking")}
+							icon={<TriangleAlertIcon />}
+							text={t("previewSheetErrorChecking")}
+							shortcut={keys("errorChecking")}
+							disabled={tools?.errorChecking === undefined}
+							onClick={() => {
+								tools?.errorChecking?.()
+							}}
+						/>
+					</>
+				)
+			})
+			groups.push({
+				id: "calculation",
+				label: t("previewSheetCalculationGroup"),
+				icon: CalculatorIcon,
+				width: 520,
+				priority: 3,
+				content: (
+					<>
+						<CommandMenu
+							label={t("previewSheetCalculationOptions")}
+							icon={<Settings2Icon />}
+							text={t("previewSheetCalculationOptions")}
+							disabled={disabled}
+							entries={CALC_MODES.filter(mode => ods !== true || mode.mode !== "autoNoTable").map(mode => ({
+								label: t(mode.label),
+								checked: (calculation?.mode ?? "auto") === mode.mode,
+								run: () => {
+									command({ type: "calc.mode", mode: mode.mode })
+								}
+							}))}
+						/>
+						<RibbonButton
+							label={t("previewSheetPrecisionAsDisplayed")}
+							icon={<EyeIcon />}
+							text={t("previewSheetPrecisionAsDisplayed")}
+							pressed={calculation?.displayedPrecision === true}
+							disabled={disabled}
+							onClick={() => {
+								command({ type: "calc.precision", displayed: calculation?.displayedPrecision !== true })
+							}}
+						/>
+						<RibbonButton
+							label={t("previewSheetCalculateNow")}
+							icon={<CalculatorIcon />}
+							text={t("previewSheetCalculateNow")}
+							shortcut={keys("calculateNow")}
+							disabled={disabled}
+							onClick={() => {
+								command({ type: "calc.now" })
+							}}
+						/>
+						<RibbonButton
+							label={t("previewSheetCalculateSheet")}
+							icon={<SheetIcon />}
+							text={t("previewSheetCalculateSheet")}
+							shortcut={keys("calculateSheet")}
+							disabled={noCells}
+							onClick={() => {
+								command({ type: "calc.now", sheet: grid.sheet })
+							}}
+						/>
+					</>
+				)
+			})
 			break
+		}
 		case "data":
 			groups.push({
 				id: "sortFilter",
 				label: t("previewSheetRibbonSortFilter"),
 				icon: FilterIcon,
-				width: 2 * BUTTON + 64 + (formats ? 3 * BUTTON : 0),
+				width: 2 * BUTTON + 64 + (formats ? 4 * BUTTON : 0),
 				priority: 4,
 				content: (
 					<>
@@ -1607,6 +1959,12 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 										reapplyFilters(model)
 									}}
 								/>
+								<RibbonButton
+									label={t("previewSheetAdvancedFilter")}
+									icon={<ListFilterIcon />}
+									disabled={commands.advancedFilter === undefined}
+									onClick={commands.advancedFilter ?? (() => undefined)}
+								/>
 							</>
 						) : null}
 					</>
@@ -1618,7 +1976,7 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 					id: "outline",
 					label: t("previewSheetRibbonOutline"),
 					icon: GroupIcon,
-					width: 2 * MENU + 2 * BUTTON,
+					width: 2 * MENU + 3 * BUTTON,
 					priority: 2,
 					content: (
 						<>
@@ -1692,6 +2050,12 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 									detail("hideDetail")
 								}}
 							/>
+							<RibbonButton
+								label={t("previewSheetSubtotal")}
+								icon={<SigmaIcon />}
+								disabled={commands.subtotal === undefined}
+								onClick={commands.subtotal ?? (() => undefined)}
+							/>
 						</>
 					)
 				})
@@ -1701,7 +2065,7 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 				id: "dataTools",
 				label: t("previewSheetRibbonDataTools"),
 				icon: ListChecksIcon,
-				width: (formats ? 140 : 0) + 2 * BUTTON,
+				width: (formats ? 140 + BUTTON : 0) + 3 * BUTTON,
 				priority: 3,
 				content: (
 					<>
@@ -1719,6 +2083,21 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 							disabled={commands.removeDuplicates === undefined}
 							onClick={commands.removeDuplicates ?? (() => undefined)}
 						/>
+						<RibbonButton
+							label={t("previewSheetFlashFill")}
+							shortcut={keys("flashFill")}
+							icon={<ZapIcon />}
+							disabled={commands.flashFill === undefined}
+							onClick={commands.flashFill ?? (() => undefined)}
+						/>
+						{formats ? (
+							<RibbonButton
+								label={t("previewSheetConsolidate")}
+								icon={<CombineIcon />}
+								disabled={commands.consolidate === undefined}
+								onClick={commands.consolidate ?? (() => undefined)}
+							/>
+						) : null}
 						{formats ? (
 							<RibbonButton
 								label={t("previewSheetDataValidation")}
@@ -1732,6 +2111,66 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 					</>
 				)
 			})
+
+			if (formats) {
+				const whatIf = commands.whatIf
+
+				groups.push({
+					id: "forecast",
+					label: t("previewSheetRibbonForecast"),
+					icon: TrendingUpIcon,
+					width: 110,
+					priority: 2,
+					single: true,
+					content: (
+						<CommandMenu
+							label={t("previewSheetWhatIf")}
+							icon={<TrendingUpIcon />}
+							text={t("previewSheetWhatIf")}
+							disabled={whatIf === undefined}
+							entries={[
+								{
+									label: t("previewSheetScenarioManager"),
+									disabled: whatIf?.scenarios !== true,
+									run: () => {
+										whatIf?.run("scenarios")
+									}
+								},
+								{
+									label: t("previewSheetGoalSeek"),
+									run: () => {
+										whatIf?.run("goalSeek")
+									}
+								},
+								{
+									label: t("previewSheetDataTable"),
+									disabled: whatIf?.dataTable !== true,
+									run: () => {
+										whatIf?.run("dataTable")
+									}
+								}
+							]}
+						/>
+					)
+				})
+				groups.push({
+					id: "connections",
+					label: t("previewSheetRibbonConnections"),
+					icon: Link2Icon,
+					width: 90,
+					priority: 2,
+					single: true,
+					content: (
+						<RibbonButton
+							label={t("previewSheetEditLinks")}
+							icon={<Link2Icon />}
+							text={t("previewSheetEditLinks")}
+							disabled={commands.editLinks === undefined}
+							onClick={commands.editLinks ?? (() => undefined)}
+						/>
+					)
+				})
+			}
 
 			break
 		case "review": {
@@ -1837,6 +2276,28 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 							disabled={noCells}
 							onFreeze={actions.freeze}
 							origin={actions.freezeOrigin}
+						/>
+					)
+				})
+			}
+
+			if (commands.pageBreakPreview !== undefined) {
+				const preview = commands.pageBreakPreview
+
+				groups.push({
+					id: "workbookViews",
+					label: t("previewSheetRibbonWorkbookViews"),
+					icon: ScissorsLineDashedIcon,
+					width: 150,
+					priority: 2,
+					single: true,
+					content: (
+						<RibbonButton
+							label={t("previewSheetPageBreakPreview")}
+							icon={<ScissorsLineDashedIcon />}
+							text={t("previewSheetPageBreakPreview")}
+							pressed={preview.shown}
+							onClick={preview.toggle}
 						/>
 					)
 				})

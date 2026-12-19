@@ -19,7 +19,7 @@ import { PENDING_MEDIA, pendingMediaTarget } from "./pendingMedia"
 import { RevisionView } from "./model/kinds"
 import { equationView } from "./layout/objects"
 import { modelAuthors } from "./layout/styles"
-import { DEFAULT_COLOR_SCHEME_MAPPING, parseTheme, type Theme } from "./theme/index"
+import { DEFAULT_COLOR_SCHEME_MAPPING, OFFICE_THEME, parseTheme, type Theme } from "./theme/index"
 
 // Bridges the docx model to the shared drawing layer: w:drawing (pictures, shapes, groups, canvases,
 // charts, SmartArt), VML (w:pict, w:object) and OMML. Media are resolved to part names, never read, except
@@ -58,6 +58,9 @@ export type DocxDrawingResult =
 			readonly effects?: readonly ShapeEffect[]
 			// Effects that are drawn nowhere (effect DAGs, each as one); absent for none.
 			readonly lostEffects?: number
+			// What the drawing draws only approximately (prstTxWarp:<preset>: a WordArt warp fitted by one affine map or
+			// drawn straight), once per occurrence; absent for none.
+			readonly approximated?: readonly string[]
 	  }
 	| { readonly kind: "placeholder"; readonly reason: DrawingPlaceholderReason }
 
@@ -70,6 +73,11 @@ export type DocxVmlResult =
 			readonly unsupported: number
 	  }
 	| { readonly kind: "placeholder"; readonly reason: DrawingPlaceholderReason }
+
+// A conversion's approximately drawn WordArt warps as a result's approximations.
+function warpsOf(presets: readonly string[]): { approximated?: readonly string[] } {
+	return presets.length === 0 ? {} : { approximated: presets.map(preset => `prstTxWarp:${preset}`) }
+}
 
 function isDocumentError(error: unknown): boolean {
 	return error instanceof XmlError || error instanceof OpcError || error instanceof ZipError
@@ -157,10 +165,12 @@ export class DocxDrawings {
 		}
 
 		const mapping = model.settings.colorSchemeMapping ?? DEFAULT_COLOR_SCHEME_MAPPING
+		// A document without a theme part draws in the default Office theme's colours, as Word draws it.
+		const colors = theme ?? (themePart === undefined ? OFFICE_THEME : undefined)
 
 		return new DocxDrawings(
 			model,
-			drawingTheme(document, name => theme?.schemeColor(name, mapping), images),
+			drawingTheme(document, name => colors?.schemeColor(name, mapping), images),
 			options
 		)
 	}
@@ -269,7 +279,13 @@ export class DocxDrawings {
 				if (graphic !== undefined) {
 					const result = convertGraphic(context, document, graphic.graphicData, graphic.width, graphic.height)
 
-					return { kind: "drawing", list: result.list, textboxes: [], unsupported: result.unsupported }
+					return {
+						kind: "drawing",
+						list: result.list,
+						textboxes: [],
+						unsupported: result.unsupported,
+						...warpsOf(result.approximateWarps)
+					}
 				}
 			}
 		}
@@ -344,10 +360,12 @@ export class DocxDrawings {
 					textboxes: result.textboxes.map(node => this.storyOf(info.part, node)),
 					unsupported: result.unsupported,
 					...(outer?.effects === undefined ? {} : { effects: outer.effects }),
-					...(lostEffects > 0 ? { lostEffects } : {})
+					...(lostEffects > 0 ? { lostEffects } : {}),
+					...warpsOf(result.approximateWarps)
 				}
 			}
 			case "chart":
+			case "chartEx":
 				return this.chart(info)
 			case "smartArt":
 				return this.smartArt(info)
@@ -426,7 +444,8 @@ export class DocxDrawings {
 					list: result.list,
 					textboxes: [],
 					unsupported: result.unsupported,
-					...(result.childDags > 0 ? { lostEffects: result.childDags } : {})
+					...(result.childDags > 0 ? { lostEffects: result.childDags } : {}),
+					...warpsOf(result.approximateWarps)
 				}
 	}
 

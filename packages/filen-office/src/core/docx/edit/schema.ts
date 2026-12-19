@@ -9,7 +9,7 @@ import {
 	type NodeSpec,
 	type NodeType
 } from "prosemirror-model"
-import type { ParagraphBordersProps, ParagraphProps, ShadingProps, TabStop } from "../props/index"
+import type { FrameProps, ParagraphBordersProps, ParagraphProps, ShadingProps, TabStop } from "../props/index"
 
 // The editing schema of one DOCX story. Nodes built from the file carry `src`, the model item they came
 // from in the story's part (-1 for content the editor created); a writer re-emits a block whose node is
@@ -61,6 +61,13 @@ export type MarkerList = readonly MarkerAttrs[]
 
 export const NO_MARKERS: MarkerList = Object.freeze([])
 
+// Source items of the row- or cell-level content controls (w:sdt) and custom XML elements around a table row or
+// cell, outermost first: rows and cells stay the table's own children here, and the writer opens and closes the
+// wrappers between them. One array is shared by every row or cell inside the same wrappers.
+export type WrapperList = readonly number[]
+
+export const NO_WRAPPERS: WrapperList = Object.freeze([])
+
 // Why a block cannot be edited: it is kept as its source bytes and shown read-only.
 export type LockReason =
 	// An element the model does not read at block level.
@@ -68,7 +75,8 @@ export type LockReason =
 	| "altChunk"
 	// A block-level customXml, revision or AlternateContent wrapper around blocks.
 	| "blockWrapper"
-	// Rows or cells hold something other than rows, cells and markers, or are empty.
+	// Rows or cells hold something other than rows, cells, markers and the content controls or custom XML around
+	// them, or are empty, or a control around them allows no free edits of its rows, cells or content.
 	| "tableStructure"
 	// A complex field inside the paragraph whose begin, separate and end are not whole sibling runs.
 	| "fieldStructure"
@@ -111,11 +119,19 @@ export interface SpacingAttrs {
 }
 
 // The on/off paragraph properties commands set (w:keepNext, w:keepLines, w:pageBreakBefore, w:widowControl,
-// w:contextualSpacing), attributes under their ParagraphProps names: true or false as written, null when the
-// paragraph does not set it.
-export const PARAGRAPH_FLAGS = ["keepNext", "keepLines", "pageBreakBefore", "widowControl", "contextualSpacing"] as const
+// w:contextualSpacing, w:bidi), attributes under their ParagraphProps names: true or false as written, null when
+// the paragraph does not set it.
+export const PARAGRAPH_FLAGS = ["keepNext", "keepLines", "pageBreakBefore", "widowControl", "contextualSpacing", "bidi"] as const
 
 export type ParagraphFlag = (typeof PARAGRAPH_FLAGS)[number]
+
+// What a paragraph made new from a copy keeps of its source paragraph that no attribute holds (its paragraph_copy
+// mark): its frame (w:framePr), and its w:rsidR where that joins it to the drop cap paragraph before it
+// (CAP_TEXT_RSID, odt/dropCap).
+export interface ParagraphCopy {
+	readonly frame?: FrameProps
+	readonly rsidR?: string
+}
 
 // The direct paragraph properties a command changes (the attributes w:pPrChange records), null where the
 // paragraph does not set them; `outlineLevel` is w:outlineLvl (0–8, 9 for body text).
@@ -148,6 +164,7 @@ export function paragraphAttrsOf(props: ParagraphProps): ParagraphAttrs {
 		pageBreakBefore: props.pageBreakBefore ?? null,
 		widowControl: props.widowControl ?? null,
 		contextualSpacing: props.contextualSpacing ?? null,
+		bidi: props.bidi ?? null,
 		outlineLevel: props.outlineLevel ?? null,
 		shading: props.shading ?? null
 	}
@@ -161,7 +178,7 @@ export interface ColorAttrs {
 }
 
 // Node marks of paragraphs (and of locked blocks standing for them) in block containers.
-const BLOCK_MARKS = "para_id paragraph_change section_change"
+const BLOCK_MARKS = "para_id paragraph_change section_change paragraph_copy"
 // What text and inline atoms may carry: every mark but the node marks of blocks.
 const INLINE_MARKS =
 	"link insertion deletion move_from move_to content_control wrapper run plain char_style bold italic underline strike " +
@@ -210,6 +227,8 @@ const nodes = {
 			pageBreakBefore: nil,
 			widowControl: nil,
 			contextualSpacing: nil,
+			// w:bidi: a right-to-left paragraph.
+			bidi: nil,
 			outlineLevel: nil,
 			// w:shd as ShadingProps; null: none.
 			shading: nil,
@@ -221,7 +240,8 @@ const nodes = {
 	// grid stays the file's; colspan is w:gridSpan and rowspan is always 1. colwidth comes from w:tblGrid.
 	// Properties table commands change (alignment, widths, header row, shading, vertical alignment...): the
 	// table's `props` (null: as the source has them), and on rows and cells the node marks row_props and
-	// cell_props (none on most of the many rows and cells).
+	// cell_props (none on most of the many rows and cells). A row's or cell's `wrappers`: the row- or cell-level
+	// content controls and custom XML around it (WrapperList).
 	table: {
 		group: "block",
 		content: "table_row+",
@@ -234,7 +254,7 @@ const nodes = {
 		content: "table_cell+",
 		tableRole: "row",
 		marks: "cell_props",
-		attrs: { src, before, end, revision: { default: 0 } }
+		attrs: { src, before, end, revision: { default: 0 }, wrappers: { default: NO_WRAPPERS } }
 	},
 	table_cell: {
 		content: "block+",
@@ -249,7 +269,8 @@ const nodes = {
 			rowspan: { default: 1 },
 			colwidth: nil,
 			vMerge: nil,
-			revision: { default: 0 }
+			revision: { default: 0 },
+			wrappers: { default: NO_WRAPPERS }
 		}
 	},
 	// Block-level w:sdt (content control). `lock` is w:lock as written ("sdtLocked" keeps the control from
@@ -499,11 +520,19 @@ const marks = {
 	para_id: { attrs: { id: { default: "" } } },
 	paragraph_change: { attrs: value },
 	section_change: { attrs: value },
+	// A paragraph with no source item: the ParagraphCopy (`value`) it keeps of the paragraph it was copied from.
+	// Every copy of it keeps it.
+	paragraph_copy: { attrs: value },
 	row_props: { attrs: value },
 	cell_props: { attrs: value }
 } satisfies Record<string, MarkSpec>
 
 export const docxSchema = new Schema({ nodes, marks })
+
+// The ParagraphCopy a paragraph keeps (its paragraph_copy mark), if any.
+export function paragraphCopyOf(node: Node): ParagraphCopy | undefined {
+	return docxSchema.marks.paragraph_copy.isInSet(node.marks)?.attrs["value"] as ParagraphCopy | undefined
+}
 
 // Node marks of blocks (see BLOCK_MARKS): only feature commands set them.
 export const BLOCK_NODE_MARKS: readonly DocxMarkName[] = ["para_id", "paragraph_change", "section_change", "row_props", "cell_props"]
@@ -555,7 +584,33 @@ export interface DrawingOverrides {
 	readonly chCx?: number
 	readonly chCy?: number
 	readonly part?: number
+	// A member of a source group taken out of it: its element (wps:wsp, pic:pic or wpg:grpSp) in story part `part`,
+	// written as a drawing of its own, mirrored as `flipH` / `flipV` say (its transform composed with its group's).
+	readonly member?: number
+	readonly flipH?: boolean
+	readonly flipV?: boolean
+	// A watermark this editor made: a VML shape behind the text of a header, as Word's Design > Watermark writes one,
+	// centred on the margins and `cx` × `cy` EMUs; its shape id is numbered by `docPr`, and a picture's bytes are
+	// `media`.
+	readonly watermark?: WatermarkEdit
 }
+
+// What a watermark shows: text (`font`, `color` RRGGBB, half transparent or not, turned 45 degrees up or level) or a
+// picture (washed out or not).
+export type WatermarkEdit =
+	| {
+			readonly kind: "text"
+			readonly text: string
+			readonly font: string
+			readonly color: string
+			readonly semitransparent: boolean
+			readonly diagonal: boolean
+	  }
+	| { readonly kind: "picture"; readonly washout: boolean }
+
+// Word names its watermark shapes by these ids, a number after them (its Remove Watermark finds them so).
+export const TEXT_WATERMARK_ID = "PowerPlusWaterMarkObject"
+export const PICTURE_WATERMARK_ID = "WordPictureWatermark"
 
 // The marks inline content may carry (for a check that every mark is either inline or a block's).
 export const INLINE_MARK_NAMES: readonly string[] = INLINE_MARKS.split(" ")

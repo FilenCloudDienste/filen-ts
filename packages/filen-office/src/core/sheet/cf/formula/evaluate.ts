@@ -1,5 +1,6 @@
 import { SHEET_MAX_CELL_TEXT, SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetId } from "../../protocol"
 import { sheetFunction } from "../../functions/catalogue"
+import { isOpenDocumentCall } from "../../refs/formulaRefs"
 import type { EntryCell } from "../engine"
 import { FUNCTIONS, power, refKey, type FunctionContext } from "./functions"
 import { parseFormula, type AreaRef, type FormulaNode, type ParsedFormula } from "./syntax"
@@ -43,6 +44,8 @@ export interface FormulaHost {
 	today(): number
 	now(): number
 	readonly date1904: boolean
+	// Whether the workbook is an OpenDocument spreadsheet, whose own calls (isOpenDocumentCall) its engine calculates.
+	readonly openDocument?: boolean
 	// The formula (as written for the position's anchor) calculated by the workbook's own engine, where this evaluator
 	// cannot calculate it; undefined where that engine cannot either (cf/engine.ts). `entry`: a cell read as holding a
 	// value it does not hold yet (data validation's entry under check).
@@ -263,7 +266,8 @@ export class FormulaEvaluator implements FunctionContext {
 				if (fn !== undefined) return fn(this, node.args)
 
 				// A name that is no worksheet function is #NAME? in Excel; a real one this evaluator lacks is not guessed.
-				if (sheetFunction(node.name) === undefined) return FormulaError.NAME
+				if (sheetFunction(node.name) === undefined && !(this.host.openDocument === true && isOpenDocumentCall(node.name)))
+					return FormulaError.NAME
 
 				throw new Unsupported(`the function ${node.name}`)
 			}
@@ -480,7 +484,7 @@ export function ruleTruth(value: Scalar): boolean {
 export function formulaSheets(
 	formula: string,
 	sheet: SheetId,
-	host: Pick<FormulaHost, "definedName">
+	host: Pick<FormulaHost, "definedName" | "openDocument">
 ): { all: boolean; spills: boolean; engine: boolean; names: Set<string> } {
 	const names = new Set<string>()
 	let all = false
@@ -517,7 +521,11 @@ export function formulaSheets(
 			case "call":
 				if (node.name === "INDIRECT" || node.name === "OFFSET") all = true
 				else if (node.name === "ANCHORARRAY") spills = true
-				else if (!FUNCTIONS.has(node.name) && sheetFunction(node.name) !== undefined) engine = true
+				else if (
+					!FUNCTIONS.has(node.name) &&
+					(sheetFunction(node.name) !== undefined || (host.openDocument === true && isOpenDocumentCall(node.name)))
+				)
+					engine = true
 
 				for (const arg of node.args) walk(arg, depth)
 				break

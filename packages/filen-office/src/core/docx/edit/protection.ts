@@ -241,9 +241,11 @@ const COMMENTING = new Set<DocxEditorCommandType>([
 	"comment.next",
 	"comment.prev"
 ])
-// Refused under enforced tracked-changes protection: the track switch, accepting or rejecting changes, and style
-// definitions, which change the document's formatting with no revision recorded. With tracking merely on (no
-// protection), definitions change untracked, as anyone may switch tracking off.
+// Refused under enforced tracked-changes protection: the track switch, accepting or rejecting changes, style
+// definitions, which change the document's formatting with no revision recorded, the page colour (w:background has
+// no revision record), the watermark (header shapes made and removed with no revision recorded) and the table
+// edits that no revision records (rows sorted, cells merged or split). With tracking merely on (no protection),
+// they run untracked, as anyone may switch tracking off.
 const NOT_WHILE_TRACKED = new Set<DocxEditorCommandType>([
 	"review.track",
 	"review.accept",
@@ -251,12 +253,17 @@ const NOT_WHILE_TRACKED = new Set<DocxEditorCommandType>([
 	"review.acceptAll",
 	"review.rejectAll",
 	"style.create",
-	"style.modify"
+	"style.modify",
+	"page.color",
+	"page.watermark",
+	"table.sort",
+	"table.cells.merge",
+	"table.cell.split"
 ])
 
 // Commands that apply direct formatting: to text and paragraphs, tables and pictures.
 const DIRECT_FORMATTING =
-	/^(?:format|font|color|align|paragraph|list)\.|^table\.(?:align|cell\.shading|cell\.vAlign|column\.width|distributeColumns)$|^drawing\.(?:resize|position|wrap|rotate|crop)$/
+	/^(?:format|font|color|align|paragraph|list)\.|^table\.(?:align|cell\.shading|cell\.border|cell\.vAlign|cell\.textDirection|column\.width|distributeColumns|borders|row\.height|row\.allowBreak|cellMargins|cell\.margins|distributeRows|autoFit|styleOption)$|^drawing\.(?:resize|position|wrap|rotate|crop)$/
 
 // Commands whose effect is not limited to the selection (the document's changes, fields, notes, sections, headers
 // and footers, page setup): refused under protection that limits edits to ranges or controls, whatever the
@@ -277,6 +284,8 @@ const DOCUMENT_WIDE = new Set<DocxEditorCommandType>([
 	"note.convertAll",
 	"note.options",
 	"page.setup",
+	"page.color",
+	"page.watermark",
 	"insert.sectionBreak",
 	"section.deleteBreak",
 	"header.edit",

@@ -4,17 +4,31 @@ import { odpLayoutType } from "../../../odp/read/layoutType"
 import { odpGalleryMaster } from "../../../templates/themes/odp"
 import { LAYOUT_TYPES, designSet, type FilenLayoutType, type LayoutNames } from "../../../templates/themes/pptx"
 import { encodeUtf8 } from "../../../xml/index"
+import { XML_DECLARATION, relationshipsPartBytes, type PendingRelationship } from "../../../pptx/write/parts"
+import { relationshipKind } from "../../../docx/index"
 import { DEFAULT_CLR_MAP } from "../../theme"
 import { refused, type Background, type Deck, type Refused, type ShapeNode, type SlideNode, type SlideRef, type Xfrm } from "../../model"
 import type { ApplyContext, ApplyFamily, ApplyResult, Touch } from "../apply"
 import type { DesignThemeInfo, PresentationDesignInfo } from "../commands/design"
-import type { DeckOp, DesignOp, InsertedImage } from "../ops"
+import {
+	THEME_SCHEME_SLOTS,
+	type DeckOp,
+	type DesignOp,
+	type ImportedDesign,
+	type ImportedSlide,
+	type InsertedImage,
+	type RawPart,
+	type SlideOp,
+	type ThemeSchemeSlot
+} from "../ops"
 import { ContentScaler, holdsLock, statedValues, statesWithin } from "./designScale"
 import { onHeldPage, pageMarkup, sourceReading } from "./heldPage"
 import { namesLostImage, registerInsertedImage } from "./picture"
 import { moveLock } from "./shape"
 import { isRefused } from "../../refusal"
 import { decodeUtf8 } from "../../../xml/utf8"
+import { crc32, parseRelationships, partKey } from "../../../opc/index"
+import { customTheme, customisedTheme, customThemes, setCustomTheme, validColorScheme, validFontScheme } from "../themeScheme"
 
 // The design family: the deck's theme (a Filen gallery theme, or a master the file has), its colour variant, the
 // slide size, and slide backgrounds.
@@ -55,6 +69,14 @@ export interface DesignReading {
 	masterMoveRefusal?(deck: Deck): Refused | undefined
 	// Pptx: every branch of the mc:AlternateContent a kept shape sits in, as the source has it (undefined: none).
 	keptSource?(shape: ShapeNode): Uint8Array | undefined
+	// Pptx: a theme part's bytes as the session holds it now (undefined: no such theme).
+	themeBytes?(part: string): Uint8Array | undefined
+	// Pptx: a name for a part of another deck's master (a picture it shows), in the directory of `like` and with its
+	// extension, unused in the package and the session.
+	newCarriedPart?(like: string): string
+	// Pptx: a part of another deck's master that is no master, layout or theme, held so the renderer resolves it (an XML
+	// part is read as the package's are) until a save writes it.
+	holdPart?(part: RawPart): Refused | undefined
 }
 
 // ODP: a design op that puts something in styles.xml (a gallery master page, the page layouts' size, a drawing
@@ -134,6 +156,16 @@ const PRIOR = new WeakMap<DesignOp, DesignState>()
 // history still name what it made.
 const MADE = new WeakMap<DesignOp, GalleryDesign>()
 const TOUCHES = new WeakMap<DesignOp, readonly Touch[]>()
+// The steps that take an import's masters out and put them back (they move no slide).
+const IMPORTED = new WeakSet<DesignOp>()
+
+// Whether a design op judges every slide (the engine parses them all first): any but a background of some slides, and
+// the step taking an import's masters out (it names no slide).
+export function judgesEverySlide(op: DesignOp): boolean {
+	if (op.kind === "setBackground") return op.slides === "all"
+
+	return !(op.kind === "setTheme" && op.slides !== undefined && op.slides.length === 0)
+}
 
 // Backgrounds restored from the source's bytes (an undo back to the file's own p:bg): emit/design.ts writes them.
 const BACKGROUND_RAWS = new WeakMap<Background, Uint8Array>()
@@ -263,6 +295,10 @@ function dropUnusedGallery(deck: Deck): void {
 
 // A gallery master's nodes out of the deck's table (its last revisions kept).
 function forgetGallery(deck: Deck, design: GalleryDesign): void {
+	dropNodes(deck, [design.master, ...design.layouts])
+}
+
+function dropNodes(deck: Deck, refs: readonly SlideRef[]): void {
 	let revisions = DROPPED.get(deck)
 
 	if (revisions === undefined) {
@@ -270,7 +306,7 @@ function forgetGallery(deck: Deck, design: GalleryDesign): void {
 		DROPPED.set(deck, revisions)
 	}
 
-	for (const ref of [design.master, ...design.layouts]) {
+	for (const ref of refs) {
 		const node = deck.nodes.get(ref)
 
 		if (node === undefined) continue
@@ -330,14 +366,26 @@ function holdGallery(deck: Deck, design: GalleryDesign, reading: DesignReading, 
 		2_147_483_648,
 		design.layoutNames
 	)
-	const themeHeld = reading.holdDesign({ name: design.names.theme, kind: "theme", bytes: encodeUtf8(set.theme.markup) })
+	// A theme part whose schemes the user set is held with them; held as a save writes it (the base a scheme edit
+	// starts from).
+	const themeHeld = reading.holdDesign({
+		name: design.names.theme,
+		kind: "theme",
+		bytes: customTheme(deck, design.names.theme)?.bytes ?? encodeUtf8(XML_DECLARATION + set.theme.markup)
+	})
 
 	if (isRefused(themeHeld)) return themeHeld
 
 	const masterRevision = again ? nextRevision(deck, design.master) : 0
 	const themeRevision = (deck.nodes.get(design.master)?.theme?.revision ?? -1) + 1
+	// Held as a save adds them (the declaration first), so the nodes' source refs name the written parts' elements.
 	const master = reading.holdDesign(
-		{ name: design.names.master, kind: "slideMaster", bytes: encodeUtf8(set.master.markup), rels: encodeUtf8(set.master.rels ?? "") },
+		{
+			name: design.names.master,
+			kind: "slideMaster",
+			bytes: encodeUtf8(XML_DECLARATION + set.master.markup),
+			rels: encodeUtf8(set.master.rels ?? "")
+		},
 		design.master
 	)
 
@@ -355,7 +403,7 @@ function holdGallery(deck: Deck, design: GalleryDesign, reading: DesignReading, 
 
 		const revision = again ? nextRevision(deck, ref) : 0
 		const layout = reading.holdDesign(
-			{ name, kind: "slideLayout", bytes: encodeUtf8(layoutSet.markup), rels: encodeUtf8(layoutSet.rels ?? "") },
+			{ name, kind: "slideLayout", bytes: encodeUtf8(XML_DECLARATION + layoutSet.markup), rels: encodeUtf8(layoutSet.rels ?? "") },
 			ref
 		)
 
@@ -417,6 +465,330 @@ function holdOdpGallery(deck: Deck, design: GalleryDesign, reading: DesignReadin
 	return undefined
 }
 
+// --- another deck's masters (Keep Source Formatting) ---
+
+// A master of another deck an import holds as this deck's (pptx): the refs of its master and layouts, its parts under
+// this deck's names (the master first) until a save writes them (emit/design.ts), and a digest of what it was made
+// from (a paste of the same master again takes this one).
+export interface ForeignDesign {
+	readonly master: SlideRef
+	readonly layouts: readonly SlideRef[]
+	readonly parts: readonly RawPart[]
+	readonly digest: string
+}
+
+const FOREIGN = new WeakMap<Deck, Map<SlideRef, ForeignDesign>>()
+
+export function foreignDesigns(deck: Deck): ReadonlyMap<SlideRef, ForeignDesign> {
+	return FOREIGN.get(deck) ?? new Map<SlideRef, ForeignDesign>()
+}
+
+// A part of a master of another deck the deck holds (a picture its master or a layout shows), by part name.
+export function foreignDesignPart(deck: Deck, part: string): RawPart | undefined {
+	const designs = FOREIGN.get(deck)
+
+	if (designs === undefined) return undefined
+
+	const key = partKey(part)
+
+	for (const design of designs.values()) for (const each of design.parts) if (partKey(each.name) === key) return each
+
+	return undefined
+}
+
+// The parts' bytes in order (their names and relationships aside, which a paste gives anew).
+function designDigest(parts: readonly RawPart[]): string {
+	return parts.map(part => `${String(part.bytes.length)}:${String(crc32(part.bytes))}`).join(",")
+}
+
+function zipOf(name: string): string {
+	return name.startsWith("/") ? name.slice(1) : name
+}
+
+// A part's relationships with their internal targets renamed by `names` (part key → model name); one to a part the
+// design does not hold is left out (nothing would be there).
+function renamedRelationships(part: RawPart, name: string, names: ReadonlyMap<string, string>): Uint8Array | undefined {
+	if (part.rels === undefined) return undefined
+
+	const out: PendingRelationship[] = []
+
+	for (const relationship of parseRelationships(part.rels, zipOf(part.name)).all) {
+		if (relationship.external) {
+			out.push({ id: relationship.id, type: relationship.type, target: relationship.target, external: true })
+
+			continue
+		}
+
+		const target = relationship.partName === undefined ? undefined : names.get(partKey(relationship.partName))
+
+		if (target !== undefined) out.push({ id: relationship.id, type: relationship.type, target: zipOf(target), external: false })
+	}
+
+	return relationshipsPartBytes(zipOf(name), out)
+}
+
+type ImportOp = Extract<SlideOp, { kind: "import" }>
+
+// What an import's designs made of the deck.
+export interface HeldDesigns {
+	// As applied: under the names they took here (a design the deck held already, with none).
+	readonly designs: readonly ImportedDesign[]
+	// Per design, the refs of its master and its layouts (in its `layouts` order).
+	readonly refs: readonly (readonly SlideRef[])[]
+	// The layout here of a slide's master and layout in the deck it came from.
+	layoutOf(design: ImportedSlide["design"]): SlideRef | undefined
+	// Takes the masters it added out again (an undo), with what it touched; none when it added none.
+	readonly inverse?: DesignOp
+	// Back to the deck as it was (the import refused after its designs were held).
+	rollback(): void
+}
+
+// The masters an import of another deck's slides brings (Keep Source Formatting): each held as this deck's own, with
+// its layouts and theme, under part names free here; a master the deck holds already from the same bytes (a paste of
+// the same slides again) is taken as it is. A redo gives each the names and refs it took.
+export function importDesigns(deck: Deck, op: ImportOp, context: ApplyContext): HeldDesigns | Refused {
+	const designs = op.designs ?? []
+	const before = stateOf(deck)
+	const held: ForeignDesign[] = []
+	const applied: ImportedDesign[] = []
+	const refs: SlideRef[][] = []
+	const byMaster = new Map<SlideRef, number>()
+	const rollback = (): void => {
+		deck.masters = [...before.masters]
+		deck.layouts = [...before.layouts]
+
+		for (const design of held) forgetForeign(deck, design)
+	}
+	const fail = (refusal: Refused): Refused => {
+		rollback()
+
+		return refusal
+	}
+
+	if (designs.length > 0 && deck.format !== "pptx") return refused("unsupported", "another deck's master in this format")
+	if (op.designRefs !== undefined && op.designRefs.length !== designs.length) return refused("malformed", "import designs")
+
+	const reading = designs.length === 0 ? undefined : designReadingOf(context)
+
+	for (const [k, design] of designs.entries()) {
+		if (byMaster.has(design.master)) return fail(refused("malformed", "a master given twice"))
+
+		byMaster.set(design.master, k)
+
+		const given = op.designRefs?.[k]
+
+		if (given !== undefined && given.length !== design.layouts.length + 1) return fail(refused("malformed", "import design refs"))
+
+		// A design the deck holds (a redo onto one an earlier paste made, or one the deck had before).
+		if (given?.[0] !== undefined && deck.masters.includes(given[0])) {
+			applied.push(design)
+			refs.push([...given])
+
+			continue
+		}
+
+		if (design.parts.length === 0) return fail(refused("stale", "the pasted slides' master is no longer held"))
+
+		const digest = designDigest(design.parts)
+		const same =
+			given === undefined
+				? [...(FOREIGN.get(deck)?.values() ?? [])].find(
+						each =>
+							each.digest === digest &&
+							each.layouts.length === design.layouts.length &&
+							deck.masters.includes(each.master) &&
+							each.layouts.every(ref => deck.layouts.includes(ref))
+					)
+				: undefined
+
+		if (same !== undefined) {
+			applied.push({ master: design.master, parts: [], layouts: design.layouts })
+			refs.push([same.master, ...same.layouts])
+
+			continue
+		}
+
+		if (reading === undefined) return fail(refused("notImplemented", "design parts in this session"))
+
+		const made = holdForeign(deck, design, given, digest, reading, context)
+
+		if (isRefused(made)) return fail(made)
+
+		held.push(made.held)
+		applied.push(made.design)
+		refs.push([made.held.master, ...made.held.layouts])
+		deck.masters = [...deck.masters, made.held.master]
+		deck.layouts = [...deck.layouts, ...made.held.layouts]
+	}
+
+	let inverse: DesignOp | undefined
+
+	if (held.length > 0) {
+		const touches: Touch[] = [{ kind: "presentation", what: "themes" }]
+
+		for (const design of held) for (const ref of [design.master, ...design.layouts]) touches.push(slideTouch(ref, { kind: "node" }))
+
+		inverse = { family: "design", kind: "setTheme", theme: { kind: "deck", part: "" }, slides: [] }
+		PRIOR.set(inverse, before)
+		TOUCHES.set(inverse, touches)
+		IMPORTED.add(inverse)
+		deck.revision++
+	}
+
+	return {
+		designs: applied,
+		refs,
+		layoutOf(source) {
+			const k = source === undefined ? undefined : byMaster.get(source.master)
+			const design = k === undefined ? undefined : designs[k]
+			const index = design?.layouts.findIndex(each => each.ref === source?.layout) ?? -1
+
+			return k === undefined || index < 0 ? undefined : refs[k]?.[index + 1]
+		},
+		...(inverse === undefined ? {} : { inverse }),
+		rollback
+	}
+}
+
+// The touches of an import's designs as applied (its masters and layouts, read by the slide family).
+export function importDesignTouches(op: ImportOp): Touch[] {
+	const refs = op.designRefs ?? []
+
+	return refs.length === 0 ? [] : [{ kind: "presentation", what: "themes" }, ...refs.flat().map(ref => slideTouch(ref, { kind: "node" }))]
+}
+
+// One master of another deck held: its parts renamed to names free here (a redo's are named already), the theme, the
+// master and its layouts read into nodes, the rest held for the renderer.
+function holdForeign(
+	deck: Deck,
+	design: ImportedDesign,
+	given: readonly SlideRef[] | undefined,
+	digest: string,
+	reading: DesignReading,
+	context: ApplyContext
+): { readonly held: ForeignDesign; readonly design: ImportedDesign } | Refused {
+	const masterPart = design.parts[0]
+	const newCarriedPart = reading.newCarriedPart
+	const holdPart = reading.holdPart
+
+	if (newCarriedPart === undefined || holdPart === undefined) return refused("notImplemented", "design parts in this session")
+
+	if (masterPart?.rels === undefined) return refused("malformed", "a pasted master without its relationships")
+
+	const themeTarget = parseRelationships(masterPart.rels, zipOf(masterPart.name)).all.find(
+		relationship => !relationship.external && relationshipKind(relationship.type) === "theme"
+	)?.partName
+	const themeKey = themeTarget === undefined ? undefined : partKey(themeTarget)
+	const layoutKeys = new Set(design.layouts.map(layout => partKey(layout.part)))
+	const names = new Map<string, string>()
+	const rename = given === undefined
+
+	if (themeKey === undefined) return refused("malformed", "a pasted master without its theme")
+
+	for (const [index, part] of design.parts.entries()) {
+		const key = partKey(part.name)
+
+		if (names.has(key)) return refused("malformed", "a pasted master's part given twice")
+
+		names.set(
+			key,
+			!rename
+				? part.name
+				: index === 0
+					? reading.newDesignPart("slideMaster")
+					: layoutKeys.has(key)
+						? reading.newDesignPart("slideLayout")
+						: key === themeKey
+							? reading.newDesignPart("theme")
+							: newCarriedPart(part.name)
+		)
+	}
+
+	if (!names.has(themeKey) || design.layouts.some(layout => !names.has(partKey(layout.part))))
+		return refused("malformed", "a pasted master without its layouts or theme")
+
+	const parts: RawPart[] = design.parts.map(part => {
+		const name = names.get(partKey(part.name)) ?? part.name
+		const rels = renamedRelationships(part, name, names)
+
+		return { name, contentType: part.contentType, bytes: part.bytes, ...(rels === undefined ? {} : { rels }) }
+	})
+	const partOf = (key: string): RawPart | undefined => parts[design.parts.findIndex(part => partKey(part.name) === key)]
+	const theme = partOf(themeKey) as RawPart
+	const master = parts[0] as RawPart
+	const masterRef = given?.[0] ?? context.newSlideRef()
+	const layoutRefs = design.layouts.map((_, index) => given?.[index + 1] ?? context.newSlideRef())
+	const themeHeld = reading.holdDesign({ name: theme.name, kind: "theme", bytes: customTheme(deck, theme.name)?.bytes ?? theme.bytes })
+
+	if (isRefused(themeHeld)) return themeHeld
+
+	const kinds = new Set([master.name, theme.name, ...design.layouts.map(layout => partOf(partKey(layout.part))?.name)].map(String))
+
+	for (const part of parts) {
+		if (kinds.has(part.name)) continue
+
+		const refusal = holdPart(part)
+
+		if (refusal !== undefined) return refusal
+	}
+
+	const masterNode = reading.holdDesign(
+		{ name: master.name, kind: "slideMaster", bytes: master.bytes, ...(master.rels === undefined ? {} : { rels: master.rels }) },
+		masterRef
+	)
+
+	if (masterNode === undefined || isRefused(masterNode)) return masterNode ?? refused("failed", "the pasted master was not read")
+
+	masterNode.theme = { part: theme.name, revision: (deck.nodes.get(masterRef)?.theme?.revision ?? -1) + 1 }
+	masterNode.revision = nextRevision(deck, masterRef)
+
+	const layoutNodes: SlideNode[] = []
+
+	for (const [index, layout] of design.layouts.entries()) {
+		const part = partOf(partKey(layout.part)) as RawPart
+		const ref = layoutRefs[index] as SlideRef
+		const node = reading.holdDesign(
+			{ name: part.name, kind: "slideLayout", bytes: part.bytes, ...(part.rels === undefined ? {} : { rels: part.rels }) },
+			ref
+		)
+
+		if (node === undefined || isRefused(node)) return node ?? refused("failed", "a pasted layout was not read")
+
+		node.parent = masterRef
+		node.revision = nextRevision(deck, ref)
+		layoutNodes.push(node)
+	}
+
+	deck.nodes.set(masterRef, masterNode)
+
+	for (const node of layoutNodes) deck.nodes.set(node.ref, node)
+
+	const held: ForeignDesign = { master: masterRef, layouts: layoutRefs, parts, digest }
+	let registry = FOREIGN.get(deck)
+
+	if (registry === undefined) {
+		registry = new Map()
+		FOREIGN.set(deck, registry)
+	}
+
+	registry.set(masterRef, held)
+
+	return {
+		held,
+		design: {
+			master: design.master,
+			parts,
+			layouts: design.layouts.map(layout => ({ ref: layout.ref, part: partOf(partKey(layout.part))?.name ?? layout.part }))
+		}
+	}
+}
+
+// A held master of another deck out of the deck's table (its last revisions kept): a redo holds it again.
+function forgetForeign(deck: Deck, design: ForeignDesign): void {
+	dropNodes(deck, [design.master, ...design.layouts])
+	FOREIGN.get(deck)?.delete(design.master)
+}
+
 // Back to a state an op recorded: a gallery master coming back after a save removed its parts has them made again
 // (the same bytes, so its nodes' source refs stand).
 function restore(deck: Deck, state: DesignState, reading: DesignReading | undefined): Refused | undefined {
@@ -435,6 +807,7 @@ function restore(deck: Deck, state: DesignState, reading: DesignReading | undefi
 	deck.layouts = [...state.layouts]
 
 	for (const design of GALLERY.get(deck)?.values() ?? []) if (!deck.masters.includes(design.master)) forgetGallery(deck, design)
+	for (const design of [...(FOREIGN.get(deck)?.values() ?? [])]) if (!deck.masters.includes(design.master)) forgetForeign(deck, design)
 
 	for (const [slide, parent] of state.parents) {
 		const node = deck.nodes.get(slide)
@@ -666,6 +1039,20 @@ function setTheme(deck: Deck, op: SetTheme, context: ApplyContext): ApplyResult<
 
 		if (refusal !== undefined) return refusal
 
+		const own = IMPORTED.has(op) ? TOUCHES.get(op) : undefined
+
+		// An import's masters taken out or put back: no slide moves, so only they are touched.
+		if (own !== undefined) {
+			const inverse: DesignOp = { family: "design", kind: "setTheme", theme: { kind: "deck", part: "" }, slides: [] }
+
+			PRIOR.set(inverse, before)
+			TOUCHES.set(inverse, own)
+			IMPORTED.add(inverse)
+			deck.revision++
+
+			return { kind: "applied", inverse: { ops: [inverse], bytes: 64 }, op }
+		}
+
 		const applied = themeApplied(deck, op, before)
 
 		return applied
@@ -726,6 +1113,70 @@ function setVariant(deck: Deck, op: SetVariant, context: ApplyContext): ApplyRes
 	if (made !== undefined) MADE.set(op, made)
 
 	return { kind: "applied", inverse: applied.inverse, op }
+}
+
+// --- setThemeScheme ---
+
+type SetThemeScheme = Extract<DesignOp, { kind: "setThemeScheme" }>
+
+// The theme part's colour or font scheme set (or back to the part's own), held under the part's name so every node
+// on it draws with it; the masters on the part are redrawn (their theme revision bumps).
+function setThemeScheme(deck: Deck, op: SetThemeScheme, context: ApplyContext): ApplyResult<SetThemeScheme> {
+	if (deck.format !== "pptx") return refused("unsupported", "theme colours or fonts in this format")
+
+	const master = deck.nodes.get(op.master)
+
+	if (master?.kind !== "master") return refused("notFound", `master ${String(op.master)}`)
+	if (master.theme === undefined) return refused("unsupported", "a master without a theme")
+	if (op.colors !== undefined && op.colors !== "theme" && !validColorScheme(op.colors)) return refused("malformed", "theme colours")
+	if (op.fonts !== undefined && op.fonts !== "theme" && !validFontScheme(op.fonts)) return refused("malformed", "theme fonts")
+
+	const reading = designReadingOf(context)
+
+	if (reading?.themeBytes === undefined) return refused("notImplemented", "design parts in this session")
+
+	const part = master.theme.part
+	const entry = customTheme(deck, part)
+	const base = entry?.base ?? reading.themeBytes(part)
+
+	if (base === undefined) return refused("notFound", `theme ${part}`)
+
+	const colors = op.colors === undefined ? entry?.colors : op.colors === "theme" ? undefined : op.colors
+	const fonts = op.fonts === undefined ? entry?.fonts : op.fonts === "theme" ? undefined : op.fonts
+	const bytes = customisedTheme(base, colors, fonts)
+
+	if (isRefused(bytes)) return bytes
+
+	const held = reading.holdDesign({ name: part, kind: "theme", bytes })
+
+	if (isRefused(held)) return held
+
+	setCustomTheme(deck, { part, base, colors, fonts, bytes })
+
+	const key = partKey(part)
+	const touches: Touch[] = [{ kind: "presentation", what: "themes" }]
+
+	for (const node of deck.nodes.values()) {
+		if (node.theme === undefined || partKey(node.theme.part) !== key) continue
+
+		node.theme.revision++
+
+		if (node.kind === "master") touches.push(slideTouch(node.ref, { kind: "slidePart", part: "attributes" }))
+	}
+
+	const inverse: SetThemeScheme = {
+		family: "design",
+		kind: "setThemeScheme",
+		master: op.master,
+		...(op.colors === undefined ? {} : { colors: entry?.colors ?? "theme" }),
+		...(op.fonts === undefined ? {} : { fonts: entry?.fonts ?? "theme" })
+	}
+
+	TOUCHES.set(op, touches)
+	TOUCHES.set(inverse, touches)
+	deck.revision++
+
+	return { kind: "applied", inverse: { ops: [inverse], bytes: 64 }, op }
 }
 
 // --- setSize ---
@@ -1240,10 +1691,14 @@ export function predictedDesignTouches(deck: Deck, op: DeckOp): Touch[] {
 	switch (op.kind) {
 		case "setTheme":
 		case "setVariant":
+			// An import's masters taken out or put back: only they.
+			if (IMPORTED.has(op)) return [...(TOUCHES.get(op) ?? [])]
+
 			return [...deck.slides, ...deck.layouts, ...deck.masters].map(ref => slideTouch(ref, { kind: "node" }))
 		case "setBackground":
 			return op.slides === "all" ? backgroundTouches({ ...op, slides: deck.slides }) : []
 		case "setSize":
+		case "setThemeScheme":
 			return []
 	}
 }
@@ -1258,6 +1713,8 @@ function applyOne(deck: Deck, op: DesignOp, context: ApplyContext): ApplyResult<
 			return setSize(deck, op, context)
 		case "setBackground":
 			return setBackground(deck, op, context)
+		case "setThemeScheme":
+			return setThemeScheme(deck, op, context)
 	}
 }
 
@@ -1332,6 +1789,8 @@ function stylesChanged(op: DesignOp, gallery: string, deck: Deck): boolean {
 		case "setTheme":
 		case "setVariant":
 			return galleryKey(deck) !== gallery
+		case "setThemeScheme":
+			return false
 	}
 }
 
@@ -1436,6 +1895,8 @@ export const applyDesign: ApplyFamily<DesignOp> = {
 				return (op.slides ?? []).map(slide => slideTouch(slide, { kind: "node" }))
 			case "setVariant":
 				return []
+			case "setThemeScheme":
+				return [{ kind: "presentation", what: "themes" }, slideTouch(op.master, { kind: "slidePart", part: "attributes" })]
 		}
 	}
 }
@@ -1484,11 +1945,38 @@ export function designInfo(deck: Deck, theme: (part: string) => DesignThemeColor
 			...(background === undefined
 				? {}
 				: { colors: { background, text: text ?? (isDark(background) ? "FFFFFF" : "000000"), accents } }),
-			...(read === undefined ? {} : { fonts: { major: read.major.latin, minor: read.minor.latin } })
+			...(read === undefined ? {} : { fonts: { major: read.major.latin, minor: read.minor.latin } }),
+			...(read === undefined || deck.format !== "pptx" ? {} : { scheme: schemeOf(read.colors) }),
+			...customOf(deck, master)
 		})
 	}
 
 	return { themes }
+}
+
+function schemeOf(colors: ReadonlyMap<string, string>): Partial<Record<ThemeSchemeSlot, string>> {
+	const out: Partial<Record<ThemeSchemeSlot, string>> = {}
+
+	for (const slot of THEME_SCHEME_SLOTS) {
+		const value = colors.get(slot)
+
+		if (value !== undefined) out[slot] = value
+	}
+
+	return out
+}
+
+function customOf(deck: Deck, master: SlideNode): Pick<DesignThemeInfo, "custom"> {
+	const entry = master.theme === undefined ? undefined : customThemes(deck).get(partKey(master.theme.part))
+
+	if (entry === undefined || (entry.colors === undefined && entry.fonts === undefined)) return {}
+
+	return {
+		custom: {
+			...(entry.colors === undefined ? {} : { colors: entry.colors.name }),
+			...(entry.fonts === undefined ? {} : { fonts: entry.fonts.name })
+		}
+	}
 }
 
 function isDark(hex: string): boolean {

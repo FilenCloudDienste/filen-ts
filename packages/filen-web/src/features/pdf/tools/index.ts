@@ -9,6 +9,7 @@ import { REDACT_AREA_TOOL, REDACT_FIND_TOOL, REDACT_TEXT_TOOL } from "@/features
 import { PAGES_TOOLS } from "@/features/pdf/tools/pages.tool"
 import { SIGN_CERTIFICATE_TOOL } from "@/features/pdf/tools/sign.tool"
 import { TEXT_ADD_TOOL, TEXT_EDIT_TOOL } from "@/features/pdf/tools/textEdit.tool"
+import { LINK_TOOL } from "@/features/pdf/tools/link.tool"
 import { SELECT_TOOL } from "@/features/pdf/tools/select.tool"
 import { HAND_TOOL } from "@/features/pdf/tools/hand.tool"
 import { TEXT_BOX_TOOL } from "@/features/pdf/tools/textBox.tool"
@@ -43,6 +44,7 @@ export const PDF_TOOLS: readonly PdfTool[] = [
 	REDACT_FIND_TOOL,
 	TEXT_EDIT_TOOL,
 	TEXT_ADD_TOOL,
+	LINK_TOOL,
 	OCR_TOOL,
 	SIGN_CERTIFICATE_TOOL
 ]

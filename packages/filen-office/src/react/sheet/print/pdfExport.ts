@@ -1,4 +1,5 @@
-import { grayRgba, paintDrawingPdf, pictureKey, pictureSource, type PdfDrawingData } from "../../../core/drawingml/pdf"
+import { elementEffectCounts, elementEffectSplits, type ItemRange } from "../../../core/drawingml/canvasEffects"
+import { grayRgba, paintDrawingPdf, pictureKey, pictureSource } from "../../../core/drawingml/pdf"
 import type { DrawingImage } from "../../../core/drawingml/displayList"
 import type { Matrix } from "../../../core/pdfwrite/content"
 import type { PdfDeflate } from "../../../core/pdfwrite/deflate"
@@ -6,7 +7,9 @@ import type { PdfFontAssets } from "../../../core/pdfwrite/fonts/assets"
 import { PdfFontSet, type PdfFontFaceRequest, type PdfShapedText } from "../../../core/pdfwrite/fonts/fontSet"
 import type { PdfImageDecoder } from "../../../core/pdfwrite/images"
 import type { PdfImage, PdfPage } from "../../../core/pdfwrite/page"
-import { preparePassword } from "../../../core/pdfwrite/crypto"
+import { pdfProtectionRefusal, type PdfProtection } from "../../../core/pdfwrite/crypto"
+import type { PdfAConformance } from "../../../core/pdfwrite/metadata"
+import { pageRangeIndices, type PageRange } from "../../../core/pdfedit/pageRanges"
 import { PdfWriteError } from "../../../core/pdfwrite/errors"
 import {
 	PdfWriter,
@@ -36,6 +39,17 @@ import {
 } from "../../../core/sheet/protocol"
 import type { Slicing } from "../../../core/slicing"
 import type { SheetDrawingObject } from "../../../core/xlsx/drawings/feature"
+import type { SheetDrawingData } from "../../../core/xlsx/drawings/render"
+import type { RealmCanvas } from "../../../dom/presentation/services"
+import {
+	DecodedPictures,
+	EFFECTS_PIXELS_PER_PX,
+	layerEffectCounts,
+	outerEffectsBox,
+	rasterizeLayerEffects,
+	visibleDigest,
+	type EffectsLayer
+} from "../../../dom/presentation/thumbs"
 // The query names these modules declare (print.tiles, link.get): types only, nothing of theirs runs from here.
 import type {} from "../../../core/sheet/session"
 import type {} from "../../../core/xlsx/hyperlinks/feature"
@@ -111,19 +125,28 @@ export interface SheetPdfRequest {
 	// Structure tags for accessibility (PDF/UA-1). Default: tagged unless the pages span more than TAGGED_MAX_CELLS
 	// cells, where the structure tree (an element per cell) would outweigh the content.
 	readonly tagged?: boolean
+	// The pages written (1-based, counted through the print from its first page as the print dialog shows them), read
+	// against the pages the print lays out: pages past its last are left out. Absent: every page.
+	readonly pages?: readonly PageRange[]
 }
 
 export interface SheetPdfEnvironment {
 	readonly session: SheetSessionApi
 	readonly assets: PdfFontAssets
-	// The workbook's password, when it opened with one: the PDF is encrypted with it.
-	readonly password?: string
+	// The PDF is encrypted with it: the workbook's password, when it opened with one, or the passwords and permissions
+	// chosen for the export.
+	readonly password?: string | PdfProtection
+	// An archival PDF/A file (not with `password`: a PDF/A file cannot be encrypted).
+	readonly pdfa?: PdfAConformance
 	readonly signal?: PdfAbortSignal & SheetAbortSignal
 	readonly slicing?: Slicing
 	readonly progress?: (done: number, total: number) => void
 	readonly deterministic?: boolean
 	readonly deflate?: PdfDeflate | null
 	readonly decoder?: PdfImageDecoder
+	// The realm's canvases, which draw the objects' outer effects (shadow, glow, reflection) the PDF has no blur for;
+	// without them those effects are left out (and counted).
+	readonly canvas?: RealmCanvas
 }
 
 export type SheetPdfRefusal =
@@ -133,8 +156,10 @@ export type SheetPdfRefusal =
 	| "tooManyPages"
 	// A page holding more cells than a page is drawn with (MAX_PAGE_CELLS, printLayout.ts); `pages` is its number.
 	| "pageTooLarge"
-	// The workbook's password is one the PDF standard security handler cannot take (SASLprep prohibits it).
+	// A password the PDF standard security handler cannot take (SASLprep prohibits it).
 	| "passwordUnsupported"
+	// Restricted permissions with a permissions password that is empty or equal to the open password.
+	| "protectionInvalid"
 
 export type SheetPdfResult =
 	| {
@@ -145,6 +170,10 @@ export type SheetPdfResult =
 			readonly missingImages: number
 			// Objects and charts whose display list could not be made (the session's render failed): left off their pages.
 			readonly missingObjects: number
+			// Objects drawn only approximately (a WordArt warp fitted by one affine map or drawn straight).
+			readonly approximatedObjects: number
+			// Shape effects left out: soft edges, inner shadows and blurs, and outer ones the realm could not draw.
+			readonly undrawnEffects: number
 			// Characters no font has, by script: drawn as missing glyphs.
 			readonly missingGlyphs: number
 			// Runs drawn without their font's layout tables: shaping them went past the shaper's limits.
@@ -154,18 +183,6 @@ export type SheetPdfResult =
 
 const PX_PER_POINT = 4 / 3
 
-// Whether the standard security handler takes the password (SASLprep, ISO 32000-2 §7.6.4.3.3).
-function passwordAccepted(password: string): boolean {
-	try {
-		preparePassword(password)
-
-		return true
-	} catch (error) {
-		if (error instanceof PdfWriteError && error.reason === "password") return false
-
-		throw error
-	}
-}
 // What the headings show: column letters and row numbers.
 const HEADING_TEXT = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 // The em box faces without metrics of their own are placed by (as SVG's text-before-edge and text-after-edge).
@@ -187,18 +204,30 @@ function familyOf(name: string | null | undefined, fallback: string): string {
 // tagged by default.
 export const TAGGED_MAX_CELLS = 500_000
 
-// Whether the pages of `job` span more than `limit` cells.
-function spansMoreCells(job: PrintJob, limit: number): boolean {
+// Whether the pages of `job` written (`pages`, ascending 0-based indices; undefined: all) span more than `limit` cells.
+function spansMoreCells(job: PrintJob, limit: number, pages: readonly number[] | undefined): boolean {
 	const length = (span: { readonly first: number; readonly last: number } | null): number =>
 		span === null ? 0 : Math.max(0, span.last - span.first + 1)
 	let cells = 0
+	let index = 0
+	let next = 0
 
 	for (const sheet of job.sheets) {
 		for (const page of sheet.pagination.pages) {
+			const at = index++
+
+			if (pages !== undefined) {
+				while (next < pages.length && (pages[next] ?? 0) < at) next++
+
+				if (pages[next] !== at) continue
+			}
+
 			cells += (length(page.rows) + length(page.titleRows)) * (length(page.cols) + length(page.titleCols))
 
 			if (cells > limit) return true
 		}
+
+		index += sheet.notesAtEnd.length
 	}
 
 	return false
@@ -235,7 +264,9 @@ class SheetPdfExport {
 	private readonly shapes: PdfShapeCache
 	private readonly styles: SheetRenderStyle[] = [{}]
 	private grayStyles: SheetRenderStyle[] | null = null
-	private readonly drawn = new Map<string, Promise<PdfDrawingData | null>>()
+	private readonly drawn = new Map<string, Promise<SheetDrawingData | null>>()
+	// Pictures the effects rasters draw, decoded once for the export; absent without the realm's canvases.
+	private readonly pictures: DecodedPictures | undefined
 	// A picture part's bytes, held from the first page that draws it until the last (mediaUntil): the writer shares its
 	// image by key and writes it again from them when it is later drawn much larger than the size it was reduced for.
 	private readonly media = new Map<string, Promise<Uint8Array | null>>()
@@ -249,6 +280,8 @@ class SheetPdfExport {
 	private readonly failedImages = new Set<string | Uint8Array>()
 	private missingImages = 0
 	private missingObjects = 0
+	private approximatedObjects = 0
+	private undrawnEffects = 0
 	private writer: PdfWriter | null = null
 
 	private readonly request: SheetPdfRequest
@@ -262,6 +295,7 @@ class SheetPdfExport {
 			...(environment.signal !== undefined && { signal: environment.signal })
 		})
 		this.shapes = new PdfShapeCache(this.fonts)
+		this.pictures = environment.canvas === undefined ? undefined : new DecodedPictures()
 	}
 
 	private get session(): SheetSessionApi {
@@ -300,9 +334,10 @@ class SheetPdfExport {
 
 		if (first === undefined) return { ok: false, reason: "nothing" }
 
-		// A password the PDF cannot take is refused before anything is laid out.
-		if (environment.password !== undefined && !passwordAccepted(environment.password))
-			return { ok: false, reason: "passwordUnsupported" }
+		// Passwords the PDF cannot take are refused before anything is laid out.
+		const refusal = environment.password === undefined ? undefined : pdfProtectionRefusal(environment.password)
+
+		if (refusal !== undefined) return { ok: false, reason: refusal === "password" ? "passwordUnsupported" : "protectionInvalid" }
 
 		const activeLayout = await this.session.layout(first.sheet)
 		const base = new SheetGridModel({
@@ -339,25 +374,31 @@ class SheetPdfExport {
 			if (job.more) return { ok: false, reason: "tooManyPages", pages: pageCount(job) }
 
 			const total = pageCount(job)
+			const pages = request.pages === undefined ? undefined : pageRangeIndices(request.pages, total)
+			const written = pages?.length ?? total
 
-			if (total === 0) return { ok: false, reason: "nothing" }
+			if (written === 0) return { ok: false, reason: "nothing" }
 
 			const writer = await PdfWriter.create({
 				title: request.title,
 				...(request.properties !== undefined && { properties: request.properties }),
 				...(request.lang !== undefined && { lang: request.lang }),
-				tagged: request.tagged ?? !spansMoreCells(job, TAGGED_MAX_CELLS),
+				tagged: request.tagged ?? !spansMoreCells(job, TAGGED_MAX_CELLS, pages),
 				deterministic: environment.deterministic === true,
 				...(environment.password !== undefined && { password: environment.password }),
+				...(environment.pdfa !== undefined && { pdfa: environment.pdfa }),
 				...(environment.signal !== undefined && { signal: environment.signal }),
 				...(environment.slicing !== undefined && { slicing: environment.slicing }),
 				...(environment.deflate !== undefined && { deflate: environment.deflate }),
-				...(environment.decoder !== undefined && { decoder: environment.decoder })
+				...(environment.decoder !== undefined && { decoder: environment.decoder }),
+				...(pages !== undefined && { pages })
 			})
 
 			this.writer = writer
 
+			// Each sheet's section and outline item open on its first page written.
 			let section: number | null = null
+			let done = 0
 
 			for (let index = 0; index < total; index++) {
 				this.aborted()
@@ -369,9 +410,18 @@ class SheetPdfExport {
 				if (found.first) {
 					if (section !== null) writer.close(section)
 
+					section = null
+					this.sheetStart = index
+				}
+
+				if (!writer.includesPage(index)) {
+					this.release(index)
+					continue
+				}
+
+				if (section === null) {
 					section = writer.open("Sect", { title: found.sheet.name })
 					writer.outline(found.sheet.name, 1, { page: index })
-					this.sheetStart = index
 				}
 
 				try {
@@ -383,7 +433,7 @@ class SheetPdfExport {
 				}
 
 				this.release(index)
-				environment.progress?.(index + 1, total)
+				environment.progress?.(++done, written)
 			}
 
 			if (section !== null) writer.close(section)
@@ -396,9 +446,11 @@ class SheetPdfExport {
 			return {
 				ok: true,
 				output,
-				pages: total,
+				pages: written,
 				missingImages: this.missingImages,
 				missingObjects: this.missingObjects,
+				approximatedObjects: this.approximatedObjects,
+				undrawnEffects: this.undrawnEffects,
 				missingGlyphs,
 				unshapedRuns: this.fonts.unshaped()
 			}
@@ -411,6 +463,7 @@ class SheetPdfExport {
 			this.mediaUntil.clear()
 			this.objectUntil.clear()
 			this.failedImages.clear()
+			this.pictures?.clear()
 		}
 	}
 
@@ -477,16 +530,15 @@ class SheetPdfExport {
 		]
 		const node = writer.open("Figure", { alt: labelText(sheet.labels.chartSheet, "name", sheet.name), bbox: box })
 
-		page.beginContent(node)
-		await paintDrawingPdf(this.drawingContext(page, sheet.setup.blackAndWhite, index), data, [
-			box[2] / data.width,
-			0,
-			0,
-			box[3] / data.height,
-			box[0],
-			box[1]
-		])
-		page.endContent()
+		await this.placedDrawing(
+			page,
+			data,
+			[box[2] / data.width, 0, 0, box[3] / data.height, box[0], box[1]],
+			{ view: { x: 0, y: 0, width: page.width, height: page.height }, scale: 1, artifact: true },
+			sheet.setup.blackAndWhite,
+			index,
+			node
+		)
 		writer.close(node)
 	}
 
@@ -930,16 +982,15 @@ class SheetPdfExport {
 				bbox: [base[0] * at.x + base[4], base[3] * at.y + base[5], base[0] * at.width, base[3] * at.height]
 			})
 
-			page.beginContent(node)
-			await paintDrawingPdf(this.drawingContext(page, gray, this.lastPageOf(sheet, key, box, axes, index)), data, [
-				at.width / data.width,
-				0,
-				0,
-				at.height / data.height,
-				at.x,
-				at.y
-			])
-			page.endContent()
+			await this.placedDrawing(
+				page,
+				data,
+				[at.width / data.width, 0, 0, at.height / data.height, at.x, at.y],
+				{ view: clip, scale: scaleOf(base), artifact: true },
+				gray,
+				this.lastPageOf(sheet, key, box, axes, index),
+				node
+			)
 			writer.close(node)
 		}
 
@@ -950,6 +1001,124 @@ class SheetPdfExport {
 		}
 
 		page.restoreState()
+	}
+
+	// A drawing placed by `matrix` (px of the space the page is drawing in, `effects.scale` page px each), in the marked
+	// content of structure element `node` (none: inside an artifact already open), its pictures held until page `until`
+	// (an index), with its shape effects: the outer ones as rasters (under it, and between its items where a nested
+	// element's open, as the canvas draws them over what precedes them), what is left out counted. `effects.view`: what
+	// of that space the page shows; `effects.artifact`: the raster under the drawing is an artifact of its own.
+	private async placedDrawing(
+		page: PdfPage,
+		data: SheetDrawingData,
+		matrix: Matrix,
+		effects: { readonly view: SheetBox; readonly scale: number; readonly artifact: boolean },
+		gray: boolean,
+		until: number,
+		node?: number
+	): Promise<void> {
+		const context = this.drawingContext(page, gray, until)
+		const layer: EffectsLayer = { drawing: data, matrix, ...(data.effects === undefined ? {} : { effects: data.effects }) }
+		const splits = elementEffectSplits(data)
+		const split = splits[0]
+		const { outer, other } = layerEffectCounts(layer, split)
+
+		this.undrawnEffects += other
+
+		const first = split === undefined ? undefined : { start: 0, end: split }
+
+		if (outer > 0 && !(await this.drawingEffects(page, layer, effects, first, gray, until, effects.artifact && node !== undefined)))
+			this.undrawnEffects += outer
+
+		if (node !== undefined) page.beginContent(node)
+
+		let start = 0
+
+		for (let k = 0; k < splits.length; k++) {
+			const at = splits[k] ?? data.itemCount
+			const items = { start: at, end: splits[k + 1] ?? data.itemCount }
+
+			if (at > start) await paintDrawingPdf(context, data, matrix, { start, end: at })
+
+			const later = elementEffectCounts(data, items).outer
+
+			if (later > 0 && !(await this.drawingEffects(page, layer, effects, items, gray, until, false))) this.undrawnEffects += later
+
+			start = at
+		}
+
+		await paintDrawingPdf(context, data, matrix, splits.length === 0 ? undefined : { start, end: data.itemCount })
+
+		if (node !== undefined) page.endContent()
+	}
+
+	// Whether a drawing's outer effects (with `items`, rasterizeLayerEffects's) are drawn: nothing to draw where none
+	// of them reaches the view; else the realm's raster of them placed over what is drawn so far (an artifact of its
+	// own when `artifact`; grey when `gray`, as the vectors are), its pictures' bytes held until page `until`. Undrawn
+	// without the realm's canvases or where they cannot draw them.
+	private async drawingEffects(
+		page: PdfPage,
+		layer: EffectsLayer,
+		effects: { readonly view: SheetBox; readonly scale: number },
+		items: ItemRange | undefined,
+		gray: boolean,
+		until: number,
+		artifact: boolean
+	): Promise<boolean> {
+		const { view, scale } = effects
+		// Rasterised in the view's own space: what lies outside it is not drawn.
+		const [a = 1, b = 0, c = 0, d = 1, e = 0, f = 0] = layer.matrix
+		const shifted: EffectsLayer = { ...layer, matrix: [a, b, c, d, e - view.x, f - view.y] }
+		const size = { width: view.width, height: view.height }
+
+		if (outerEffectsBox(shifted, size, items) === undefined) return true
+
+		const canvas = this.environment.canvas
+		const pictures = this.pictures
+
+		if (canvas === undefined || pictures === undefined) return false
+
+		const raster = await rasterizeLayerEffects(
+			shifted,
+			size,
+			EFFECTS_PIXELS_PER_PX * scale,
+			{ canvas, pictures, read: part => this.mediaBytes(part, until) },
+			items
+		)
+
+		if (raster === undefined) return false
+
+		if (gray) grayPixels(raster.rgba)
+
+		const digest = visibleDigest(raster.rgba)
+
+		// Nothing of them shows (a reflection at no opacity, a shadow wholly transparent).
+		if (digest === undefined) return true
+
+		let image: PdfImage
+
+		try {
+			// The same pixels from other objects are written once.
+			image = await (this.writer as PdfWriter).pixels({
+				width: raster.width,
+				height: raster.height,
+				rgba: raster.rgba,
+				key: `effects:${String(raster.width)}x${String(raster.height)}:${digest}`,
+				interpolate: true
+			})
+		} catch (error) {
+			if (!(error instanceof PdfWriteError)) throw error
+
+			return false
+		}
+
+		if (artifact) page.beginArtifact({ type: "Layout" })
+
+		page.drawImage(image, raster.box.x + view.x, raster.box.y + view.y, raster.box.width, raster.box.height)
+
+		if (artifact) page.endArtifact()
+
+		return true
 	}
 
 	// A drawing's context on a page, its pictures held until page `until` (an index).
@@ -982,7 +1151,7 @@ class SheetPdfExport {
 
 	// An object's display list, once per export: a chart through chart.render at the object's size, a picture or shape
 	// through drawing.render.
-	private objectData(sheet: PrintJobSheet, object: SheetDrawingObject, box: SheetBox, key: string): Promise<PdfDrawingData | null> {
+	private objectData(sheet: PrintJobSheet, object: SheetDrawingObject, box: SheetBox, key: string): Promise<SheetDrawingData | null> {
 		let made = this.drawn.get(key)
 
 		if (made === undefined) {
@@ -1004,7 +1173,10 @@ class SheetPdfExport {
 						stamp: object.stamp
 					})
 
-					return rendered?.kind === "drawing" ? rendered.drawing : null
+					if (rendered?.kind !== "drawing") return null
+					if (rendered.approximated !== undefined) this.approximatedObjects++
+
+					return rendered.drawing
 				} catch (error) {
 					return this.objectFailed(error, key)
 				}
@@ -1041,11 +1213,18 @@ class SheetPdfExport {
 		if (image.bytes !== undefined) return await this.embed(writer, pictureSource(image, image.bytes, undefined, size), image.bytes)
 		if (partName === undefined || image.format === "svg") return undefined
 
+		const data = await this.mediaBytes(partName, until)
+
+		return data === null ? undefined : await this.embed(writer, pictureSource(image, data, partName, size), pictureKey(image, partName))
+	}
+
+	// A picture part's bytes, asked once and held until page `until` (an index); null where the session has none.
+	private mediaBytes(partName: string, until: number): Promise<Uint8Array | null> {
 		let bytes = this.media.get(partName)
 
 		if (bytes === undefined) {
 			// A part whose query failed is counted once, not asked for again on a later page.
-			if (this.failedImages.has(partName)) return undefined
+			if (this.failedImages.has(partName)) return Promise.resolve(null)
 
 			bytes = this.session.query("drawing.media", { partName }).then(
 				media => media?.bytes ?? null,
@@ -1062,9 +1241,7 @@ class SheetPdfExport {
 
 		if (held === undefined || held < until) this.mediaUntil.set(partName, until)
 
-		const data = await bytes
-
-		return data === null ? undefined : await this.embed(writer, pictureSource(image, data, partName, size), pictureKey(image, partName))
+		return bytes
 	}
 
 	// An image through the writer; one it refuses is counted once per picture (`identity`) and not drawn.
@@ -1341,7 +1518,14 @@ class SheetPdfExport {
 			const data = image.image.drawing
 
 			if (data.width > 0 && data.height > 0)
-				await paintDrawingPdf(this.drawingContext(page, gray, until), data, [width / data.width, 0, 0, height / data.height, x, y])
+				await this.placedDrawing(
+					page,
+					data,
+					[width / data.width, 0, 0, height / data.height, x, y],
+					{ view: { x: 0, y: 0, width: page.width, height: page.height }, scale: 1, artifact: false },
+					gray,
+					until
+				)
 
 			return
 		}
@@ -1366,6 +1550,22 @@ class SheetPdfExport {
 		)
 
 		if (picture !== undefined) page.drawImage(picture, x, y, width, height)
+	}
+}
+
+// The page px per px of a placement: its larger scale.
+function scaleOf(matrix: Matrix): number {
+	return Math.max(Math.hypot(matrix[0], matrix[1]), Math.hypot(matrix[2], matrix[3]))
+}
+
+// Straight RGBA turned to its grey in place, as grayRgba turns a colour (a print in black and white).
+function grayPixels(rgba: Uint8Array): void {
+	for (let k = 0; k + 3 < rgba.length; k += 4) {
+		const y = Math.round(0.213 * (rgba[k] ?? 0) + 0.715 * (rgba[k + 1] ?? 0) + 0.072 * (rgba[k + 2] ?? 0))
+
+		rgba[k] = y
+		rgba[k + 1] = y
+		rgba[k + 2] = y
 	}
 }
 

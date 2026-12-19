@@ -146,7 +146,7 @@ const STYLE = {
 }
 
 function pages(objects = 0): DocxEvent {
-	return { type: "pages", pages: [page(objects)], styles: [STYLE], decorations: [], links: [], final: true, pageCount: 1 }
+	return { type: "pages", pages: [page(objects)], styles: [STYLE], decorations: [], links: [], pageColor: "", final: true, pageCount: 1 }
 }
 
 // The same file in the user's own drive (a linked file is its own parent).

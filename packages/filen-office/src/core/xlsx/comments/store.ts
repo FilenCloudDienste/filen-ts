@@ -11,6 +11,13 @@ import { readComments, type CommentsPart } from "./notes"
 import { heldOrSource, PERSON_RELATIONSHIP, relationshipKind } from "./parts"
 import { readVml, type VmlPart } from "./vml"
 
+declare module "../../sheet/protocol" {
+	interface SheetRefusalReasons {
+		// The sheet's notes or threaded comments could not be read (a damaged part beside the sheet; detail: which).
+		notesUnavailable: true
+	}
+}
+
 // What notes and threaded comments read beside a sheet: its comments part, the legacy drawing its notes' shapes are
 // in, its threaded comments and the workbook's persons. Their source bytes are read once per sheet (load, the
 // features' ready hook) and each version parsed once (by its bytes: an edit or a structure edit holds new ones in

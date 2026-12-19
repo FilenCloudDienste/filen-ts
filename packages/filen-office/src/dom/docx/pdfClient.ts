@@ -2,6 +2,9 @@ import type { DocxPdfRefusal } from "../../core/docx/pdf/paint"
 import type { ChartText } from "../../core/drawingml/chart/builder"
 import type { DocxPdfDocument } from "../../core/docx/pdf/types"
 import type { DocxPdfReport } from "../../core/docx/pdf/write"
+import type { PageRange } from "../../core/pdfedit/pageRanges"
+import type { PdfProtection } from "../../core/pdfwrite/crypto"
+import type { DocxMarkupMode } from "./annotations"
 import type { DocxWorkerLike } from "./host"
 import { snapshotTransfer } from "./pdfSnapshot"
 
@@ -32,8 +35,18 @@ export function isBlob(value: unknown): value is DocxPdfBlob {
 }
 
 // passwordUnsupported: the document's password is one the PDF standard security handler cannot take (SASLprep
-// prohibits it, ISO 32000-2 §7.6.4.3.3), so no protected PDF can be made with it.
-export type DocxPdfErrorReason = "aborted" | "needsPassword" | "openFailed" | "passwordUnsupported" | "failed" | "workerFailed"
+// prohibits it, ISO 32000-2 §7.6.4.3.3), so no protected PDF can be made with it. protectionInvalid: restricted
+// permissions with a permissions password that is empty or equal to the open password, which would lift them. noPages:
+// the document laid out has none of the pages asked for.
+export type DocxPdfErrorReason =
+	| "aborted"
+	| "noPages"
+	| "needsPassword"
+	| "openFailed"
+	| "passwordUnsupported"
+	| "protectionInvalid"
+	| "failed"
+	| "workerFailed"
 
 export class DocxPdfExportError extends Error {
 	readonly reason: DocxPdfErrorReason
@@ -49,6 +62,10 @@ export class DocxPdfExportError extends Error {
 export interface DocxPdfExportOptions {
 	// The PDF is encrypted with it (AES-256): a password-protected source's own password.
 	readonly password?: string
+	// The PDF is encrypted with these passwords and permissions instead of `password`.
+	readonly protection?: PdfProtection
+	// An archival PDF/A file (ARCHIVAL_PDFA); not with `password` or `protection`, as a PDF/A file cannot be encrypted.
+	readonly pdfa?: boolean
 	// The title when the document names none: its file name without the extension (a tagged PDF shows one, ISO
 	// 14289-1 §7.1).
 	readonly title: string
@@ -62,6 +79,12 @@ export interface DocxPdfExportOptions {
 	// What the source file shows that the document exported leaves out (DocxRtfDocument.untranslated): reported as
 	// content left out ("untranslated").
 	readonly untranslated?: number
+	// The pages written (1-based, as numbered from the document's first page), read against the pages the document
+	// has once laid out: pages past its last are left out. Absent: every page.
+	readonly pages?: readonly PageRange[]
+	// A document given as bytes: laid out as this review mode shows it, its comments written as notes where the mode
+	// shows comments. Absent: the Final view, no comments. (A snapshot is painted as it was taken.)
+	readonly markup?: DocxMarkupMode
 }
 
 // What is exported: the file's bytes, laid out in the worker as every page shows them in the Final view (a buffer the

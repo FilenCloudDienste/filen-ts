@@ -316,4 +316,12 @@ describe("filters on a sheet", () => {
 		expect(clearTarget(layout, 20, 20)).toEqual({ row: 0, col: 0 })
 		expect(clearTarget(null, 0, 0)).toBeNull()
 	})
+
+	it("acts on an advanced filter shown in place when no autofilter is there", () => {
+		const advanced = {
+			extensions: { filters: { ranges: [], advanced: { startRow: 2, startCol: 1, endRow: 8, endCol: 3 } } }
+		} as unknown as SheetLayout
+
+		expect(clearTarget(advanced, 0, 0)).toEqual({ row: 2, col: 1 })
+	})
 })

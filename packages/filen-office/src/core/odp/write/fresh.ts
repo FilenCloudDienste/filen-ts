@@ -46,6 +46,9 @@ import { bookmarkTriggers, mediaTimingLosses } from "../../anim/media"
 import { withoutShapes } from "../../anim/prune"
 import { OdpContext } from "../read/context"
 import { openOdp } from "../read/document"
+import { FORMULA_MEDIA_TYPE, formulaContent } from "../../convert/text/odtMath"
+import { objectXml } from "./emit/chart"
+import { formulaEquation, formulaMathml, loneEquation } from "./emit/formula"
 import { NEAR_NUMBERINGS, NUMBERING_ALIASES, ODF_NUMBERINGS } from "../read/text"
 import {
 	IDENTITY,
@@ -155,6 +158,26 @@ export interface FreshOdp {
 
 function count(table: Record<string, number>, what: string): void {
 	table[what] = (table[what] ?? 0) + 1
+}
+
+// A flattened text box kept whole for a formula object that is not written as one: its equations as their characters.
+function equationCharacters(flat: ShapeNode, report: FreshReport): ShapeNode {
+	const text = flat.text
+
+	if (text === undefined || !text.paragraphs.some(paragraph => paragraph.runs.some(run => run.kind === "math"))) return flat
+
+	const paragraphs = text.paragraphs.map(paragraph => ({
+		...paragraph,
+		runs: paragraph.runs.map(run => {
+			if (run.kind !== "math") return run
+
+			count(report.approximated, "run kept as its characters: an equation")
+
+			return { kind: "r", text: run.text, rPr: run.rPr } as const
+		})
+	}))
+
+	return { ...flat, text: { ...text, paragraphs } }
 }
 
 // A shape's actions as ODF holds them: a click action ODF has no listener for (a custom show, a medium of its own, one
@@ -397,7 +420,8 @@ class Flattener {
 		if (read === undefined && resolved.geometry !== undefined) count(this.report.approximated, "outline unread")
 
 		const geometry = this.geometry(read, shape)
-		const text = shape.text === undefined ? undefined : this.text(resolved, shape.text, colors, node)
+		const text =
+			shape.text === undefined ? undefined : this.text(resolved, shape.text, colors, node, formulaEquation(shape) !== undefined)
 		// A shape outlined as a line is a line (draw:line).
 		const line = geometry?.kind === "preset" && geometry.preset === "line"
 		// A placeholder is written as a plain shape: one fitting its text only through its layout or master (a:spAutoFit
@@ -563,8 +587,9 @@ class Flattener {
 		return shape.kind === "cxnSp" ? { kind: "preset", preset: "line", guides: [] } : { kind: "preset", preset: "rect", guides: [] }
 	}
 
-	// A body with every paragraph and run property its chain gives written on it.
-	private text(resolved: ResolvedShape, body: TextBody, colors: ColorContext, node: SlideNode): TextBody {
+	// A body with every paragraph and run property its chain gives written on it. `formula`: the body is a formula
+	// object's (its equation kept).
+	private text(resolved: ResolvedShape, body: TextBody, colors: ColorContext, node: SlideNode, formula = false): TextBody {
 		const theme = this.services.theme(node)
 		const font = styleFont(resolved)
 		const paragraphs: Paragraph[] = body.paragraphs.map(paragraph => {
@@ -581,6 +606,13 @@ class Flattener {
 					count(this.report.approximated, "run kept as its source")
 
 					return [{ kind: "r", text: item.text, rPr: run(undefined) } as const]
+				}
+
+				// Impress holds formulas as objects of their own, not in a paragraph's text.
+				if (item.kind === "math" && !formula) {
+					count(this.report.approximated, "run kept as its characters: an equation")
+
+					return [{ kind: "r", text: item.text, rPr: run(item.rPr) } as const]
 				}
 
 				return [{ ...item, rPr: run(item.rPr) }]
@@ -889,6 +921,9 @@ export async function freshOdp(deck: Deck, services: FreshOdpServices): Promise<
 	const extra: PartChange[] = []
 	// Chart objects written, by directory.
 	const objects: string[] = []
+	// Formula objects written, by directory (named after the charts' in one sequence).
+	const formulas: string[] = []
+	const objectPath = (): string => `Object ${String(objects.length + formulas.length + 1)}`
 	const masterPages = new Map<string, string>()
 	const masterMarkup: string[] = []
 
@@ -1018,7 +1053,7 @@ export async function freshOdp(deck: Deck, services: FreshOdpServices): Promise<
 		if (object === undefined || xfrm === undefined) return undefined
 		if (object.lost) count(report.approximated, "chart")
 
-		const path = `Object ${String(objects.length + 1)}`
+		const path = objectPath()
 
 		objects.push(path)
 		extra.push({ name: `${path}/content.xml`, bytes: object.content })
@@ -1027,6 +1062,32 @@ export async function freshOdp(deck: Deck, services: FreshOdpServices): Promise<
 		const common = commonOf({ ...rest, ...writableActions(shape, report) }, styles, owner)
 
 		return `<draw:frame${common.attributes}${boxMarkup(placed(xfrm, m))}><draw:object xlink:href="./${escapeAttribute(path)}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>${common.listeners}${common.alt}</draw:frame>`
+	}
+
+	// A text box of one equation alone as a draw:frame showing a formula object of its own (ODF 1.3 Part 3 §16,
+	// "Object N/" of type application/vnd.oasis.opendocument.formula); undefined when the equation has no math.
+	const formulaMarkup = (shape: ShapeNode, flat: ShapeNode, owner: SlideNode, styles: OdpStyles, m: Affine): string | undefined => {
+		if (formulaEquation(shape) === undefined || flat.xfrm === undefined) return undefined
+
+		const box = placed(flat.xfrm, m)
+
+		// A formula frame holds no flip: a flipped equation is written in its text box.
+		if (box.flipH || box.flipV) return undefined
+
+		// The equation as flattened: its run properties resolved.
+		const equation = loneEquation(flat.text)
+		const mathml = equation === undefined ? undefined : formulaMathml(equation)
+
+		if (mathml === undefined) return undefined
+
+		const path = objectPath()
+
+		formulas.push(path)
+		extra.push({ name: `${path}/content.xml`, bytes: encodeUtf8(formulaContent(mathml)) })
+
+		const common = commonOf(flat, styles, owner)
+
+		return `<draw:frame${common.attributes}${boxMarkup(box)}>${objectXml(path)}${common.listeners}${common.alt}</draw:frame>`
 	}
 
 	// Shapes as markup, flattened; pictures written here (their family is not built for new elements).
@@ -1067,9 +1128,20 @@ export async function freshOdp(deck: Deck, services: FreshOdpServices): Promise<
 				}
 			}
 
-			const flat = flattener.shape(shape, node)
+			const flattened = flattener.shape(shape, node)
 
-			if (flat === undefined) continue
+			if (flattened === undefined) continue
+
+			const formula = formulaMarkup(shape, flattened, owner, styles, m)
+
+			if (formula !== undefined) {
+				out += formula
+
+				continue
+			}
+
+			const flat = formulaEquation(shape) === undefined ? flattened : equationCharacters(flattened, report)
+
 			if (flat.kind !== "pic") await fillPicture(flat.props?.fill)
 
 			if (flat.kind === "pic") {
@@ -1362,6 +1434,7 @@ export async function freshOdp(deck: Deck, services: FreshOdpServices): Promise<
 		{ fullPath: "settings.xml", mediaType: "text/xml" },
 		...(services.meta === undefined ? [] : [{ fullPath: "meta.xml", mediaType: "text/xml" }]),
 		...objects.map(path => ({ fullPath: `${path}/`, mediaType: "application/vnd.oasis.opendocument.chart" })),
+		...formulas.map(path => ({ fullPath: `${path}/`, mediaType: FORMULA_MEDIA_TYPE })),
 		...extra.map(part => ({
 			fullPath: part.name,
 			mediaType: part.name.endsWith(".xml")

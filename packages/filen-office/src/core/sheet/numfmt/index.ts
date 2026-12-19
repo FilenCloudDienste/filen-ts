@@ -1,6 +1,7 @@
 export { builtinFormatCode, EXCEL_BUILTIN_FORMATS, IMPLIED_BUILTINS } from "./builtins"
 export { dateSerial, MAX_SERIAL_1900, MAX_SERIAL_1904, serialDate, type DateParts } from "./date"
 export {
+	displayedNumber,
 	formatGeneral,
 	formatNumberInto,
 	formatTextInto,

@@ -3,6 +3,8 @@ import {
 	DOCX_EDITOR_COMMANDS,
 	MAX_TABLE_COLUMNS,
 	MAX_TABLE_ROWS,
+	MAX_TWIPS,
+	acceptedColumnWidths,
 	parseDocxEditorCommand,
 	type DocxCommandContext,
 	type DocxEditorCommand,
@@ -15,7 +17,11 @@ import {
 	type DocxHighlightColor,
 	type DocxLineNumberRestart,
 	type DocxLineSpacingRule,
+	type DocxBorderStyle,
+	type DocxColumnWidth,
 	type DocxOrientation,
+	type DocxPageAlignment,
+	type DocxPageBorders,
 	type DocxPageNumberFormat,
 	type DocxDrawingContext,
 	type DocxParagraphStyle,
@@ -103,12 +109,23 @@ export const DOCX_COMMAND_CATALOGUE = {
 		"paragraph.hangingIndent",
 		"paragraph.tabs",
 		"paragraph.flow",
+		"paragraph.leftToRight",
+		"paragraph.rightToLeft",
+		"language.set",
 		"paragraph.borders",
 		"paragraph.shading",
 		"format.copy",
 		"format.paste"
 	],
-	insert: ["link.set", "link.remove", "insert.pageBreak", "insert.lineBreak", "insert.horizontalLine", "insert.symbol"],
+	insert: [
+		"link.set",
+		"link.remove",
+		"insert.pageBreak",
+		"insert.columnBreak",
+		"insert.lineBreak",
+		"insert.horizontalLine",
+		"insert.symbol"
+	],
 	comments: [
 		"comment.add",
 		"comment.reply",
@@ -146,7 +163,21 @@ export const DOCX_COMMAND_CATALOGUE = {
 		"table.column.width",
 		"table.cell.shading",
 		"table.cell.vAlign",
-		"table.distributeColumns"
+		"table.distributeColumns",
+		"table.borders",
+		"table.cell.border",
+		"table.row.height",
+		"table.row.allowBreak",
+		"table.cellMargins",
+		"table.autoFit",
+		"table.styleOption",
+		"table.cell.textDirection",
+		"table.cell.margins",
+		"table.distributeRows",
+		"table.sort",
+		"table.split",
+		"table.fromText",
+		"table.toText"
 	],
 	sections: [
 		"insert.sectionBreak",
@@ -158,7 +189,9 @@ export const DOCX_COMMAND_CATALOGUE = {
 		"header.remove",
 		"footer.remove",
 		"section.deleteBreak",
-		"page.setup"
+		"page.setup",
+		"page.color",
+		"page.watermark"
 	],
 	notes: ["note.insertFootnote", "note.insertEndnote", "note.goto", "note.delete", "note.convert", "note.convertAll", "note.options"],
 	fields: [
@@ -173,7 +206,17 @@ export const DOCX_COMMAND_CATALOGUE = {
 		"bookmark.add",
 		"insert.field",
 		"bookmark.delete",
-		"bookmark.rename"
+		"bookmark.rename",
+		"caption.insert",
+		"toc.insertFigures",
+		"crossref.insert",
+		"index.mark",
+		"index.insert",
+		"citation.insert",
+		"bibliography.insert",
+		"merge.insertField",
+		"merge.recipients",
+		"merge.preview"
 	],
 	forms: [
 		"control.check",
@@ -278,6 +321,7 @@ const FEATURE_SLOTS: Readonly<Record<DocxCommandFeature, DocxToolbarSlot | null>
 // header and footer toggles are the header chip's, a field's own code the context menu's.
 const COMMAND_SLOTS: Readonly<Partial<Record<DocxEditorCommandType, DocxToolbarSlot | null>>> = {
 	"table.insert": "insert",
+	"table.fromText": "insert",
 	"image.insert": "insert",
 	"shape.insert": "insert",
 	"textBox.insert": "insert",
@@ -289,6 +333,16 @@ const COMMAND_SLOTS: Readonly<Partial<Record<DocxEditorCommandType, DocxToolbarS
 	"toc.insert": "references",
 	"toc.update": "references",
 	"field.updateAll": "references",
+	"caption.insert": "references",
+	"toc.insertFigures": "references",
+	"crossref.insert": "references",
+	"index.mark": "references",
+	"index.insert": "references",
+	"citation.insert": "references",
+	"bibliography.insert": "references",
+	"merge.insertField": "references",
+	"merge.recipients": "references",
+	"merge.preview": "references",
 	// Word offers Unlink Fields by its key alone (Ctrl+Shift+F9).
 	"field.unlink": null,
 	"header.differentFirst": null,
@@ -297,6 +351,9 @@ const COMMAND_SLOTS: Readonly<Partial<Record<DocxEditorCommandType, DocxToolbarS
 	"header.remove": null,
 	"footer.remove": null,
 	"section.deleteBreak": null,
+	// Layout > Page background's own buttons.
+	"page.color": null,
+	"page.watermark": null,
 	"view.fieldCode": null
 }
 
@@ -527,8 +584,9 @@ export interface DocxToolbarSlotProps extends DocxInputChannelProps {
 	surface: DocxSurface
 }
 
-// The feature whose commands act on each kind of object a press on the pages can hit.
-const OBJECT_FEATURES: Readonly<Record<ObjectHitKind, DocxCommandFeature>> = {
+// The feature whose commands act on each kind of object a press on the pages can hit. A cell is pressed on only
+// while the Border Painter is on (docxEditor.tsx).
+const OBJECT_FEATURES: Readonly<Record<Exclude<ObjectHitKind, "tableCell">, DocxCommandFeature>> = {
 	drawing: "drawings",
 	control: "forms",
 	commentMarker: "comments",
@@ -556,7 +614,7 @@ export function objectInteractions(
 ): DocxEditorInteractions | undefined {
 	const entries: [ObjectHitKind, (press: DocxObjectPress) => boolean][] = []
 
-	for (const kind of Object.keys(OBJECT_FEATURES) as ObjectHitKind[]) {
+	for (const kind of Object.keys(OBJECT_FEATURES) as (keyof typeof OBJECT_FEATURES)[]) {
 		const feature = OBJECT_FEATURES[kind]
 
 		if (featureLanded(feature)) {
@@ -1343,11 +1401,113 @@ export interface DocxPageSetupForm {
 	// Mirror margins (document-wide): `margins.left` is the inside margin, `margins.right` the outside one.
 	readonly mirrored: boolean
 	readonly columns: number
+	// Word's Columns presets: equal columns, two with the narrow one on the left or right, or unequal ones of the
+	// document's own (kept as they are).
+	readonly columnLayout: DocxColumnLayout
+	readonly verticalAlignment: DocxPageAlignment
+	// A box of one border all round the page (Word's Page Borders > Box), none, or the document's own (kept).
+	readonly border: DocxBoxBorder | null | "custom"
 	// null: numbering continues from the previous section.
 	readonly numberStart: number | null
 	readonly numberFormat: DocxPageNumberFormat | null
 	readonly lineNumbers: DocxLineNumberRestart | null
 	readonly scope: "section" | "document"
+}
+
+export type DocxColumnLayout = "equal" | "left" | "right" | "custom"
+
+export interface DocxBoxBorder {
+	readonly style: DocxBorderStyle
+	// Eighths of a point.
+	readonly size: number
+	// "auto" or RRGGBB.
+	readonly color: string
+}
+
+// Word's Page Borders box: 24 points from the page's edge.
+const PAGE_BORDER_SPACE = 24
+// The spacing Word's Columns presets give (0.5").
+const COLUMN_SPACE = 720
+
+// The page border styles and widths (eighths of a point) the Page setup dialog offers, as Word's Borders and
+// Shading dialog lists its first ones.
+export const PAGE_BORDER_STYLES: readonly { readonly style: DocxBorderStyle; readonly label: PreviewKey }[] = [
+	{ style: "single", label: "previewDocxTableBorderSingle" },
+	{ style: "thick", label: "previewDocxTableBorderThick" },
+	{ style: "double", label: "previewDocxTableBorderDouble" },
+	{ style: "dotted", label: "previewDocxTableBorderDotted" },
+	{ style: "dashed", label: "previewDocxTableBorderDashed" },
+	{ style: "dotDash", label: "previewDocxTableBorderDotDash" },
+	{ style: "triple", label: "previewDocxTableBorderTriple" },
+	{ style: "wave", label: "previewDocxTableBorderWave" }
+]
+
+export const PAGE_BORDER_WIDTHS: readonly number[] = [2, 4, 6, 8, 12, 18, 24, 36, 48]
+
+// The widths of Word's Left (narrow column first) or Right preset over `text` twips of text: the narrow column as
+// wide as one of three equal columns, the wide one the rest.
+export function presetColumnWidths(layout: "left" | "right", text: number): DocxColumnWidth[] {
+	const narrow = Math.round((text - 2 * COLUMN_SPACE) / 3)
+	const wide = text - COLUMN_SPACE - narrow
+
+	return layout === "left"
+		? [
+				{ width: narrow, space: COLUMN_SPACE },
+				{ width: wide, space: 0 }
+			]
+		: [
+				{ width: wide, space: COLUMN_SPACE },
+				{ width: narrow, space: 0 }
+			]
+}
+
+// The twips of text a page holds across: its width less the side margins and gutter.
+function textWidthOf(width: number, margins: { readonly left: number; readonly right: number }, gutter: number): number {
+	return width - margins.left - margins.right - gutter
+}
+
+function columnLayoutOf(current: DocxCurrentPageSetup): DocxColumnLayout {
+	const widths = current.columns.widths
+
+	if (widths === undefined) {
+		return "equal"
+	}
+
+	const text = textWidthOf(current.size.width, current.margins, current.margins.gutter)
+	const near = (preset: readonly DocxColumnWidth[]): boolean =>
+		preset.length === widths.length &&
+		preset.every(
+			(column, k) => Math.abs(column.width - (widths[k]?.width ?? 0)) <= PRESET_SLACK && column.space === (widths[k]?.space ?? -1)
+		)
+
+	return near(presetColumnWidths("left", text)) ? "left" : near(presetColumnWidths("right", text)) ? "right" : "custom"
+}
+
+function boxBorderOf(borders: DocxPageBorders | null): DocxBoxBorder | null | "custom" {
+	if (borders === null) {
+		return null
+	}
+
+	const { top, left, bottom, right } = borders
+
+	if (
+		top === undefined ||
+		(borders.offsetFrom ?? "page") !== "page" ||
+		(borders.display ?? "allPages") !== "allPages" ||
+		top.space !== PAGE_BORDER_SPACE ||
+		[left, bottom, right].some(
+			side =>
+				side === undefined ||
+				side.style !== top.style ||
+				side.size !== top.size ||
+				side.color !== top.color ||
+				side.space !== top.space
+		)
+	) {
+		return "custom"
+	}
+
+	return { style: top.style, size: top.size, color: top.color }
 }
 
 export function pageSetupForm(current: DocxCurrentPageSetup): DocxPageSetupForm {
@@ -1360,6 +1520,9 @@ export function pageSetupForm(current: DocxCurrentPageSetup): DocxPageSetupForm 
 		margins: { top: current.margins.top, bottom: current.margins.bottom, left: current.margins.left, right: current.margins.right },
 		mirrored: current.mirrorMargins,
 		columns: current.columns.count,
+		columnLayout: columnLayoutOf(current),
+		verticalAlignment: current.verticalAlignment,
+		border: boxBorderOf(current.pageBorders),
 		numberStart: current.pageNumbers.start,
 		numberFormat: current.pageNumbers.format,
 		lineNumbers: current.lineNumbers?.restart ?? null,
@@ -1403,8 +1566,9 @@ export function turnedMargins(margins: DocxMargins, landscape: boolean): DocxMar
 }
 
 // page.setup with what the dialog changed (the page turns its margins itself; margins typed after turning it
-// go as typed), or null when nothing changed.
-export function pageSetupCommand(current: DocxCurrentPageSetup, form: DocxPageSetupForm): DocxEditorCommand | null {
+// go as typed), or null when nothing changed. `design`: the document keeps unequal columns, vertical alignment and
+// page borders (pageDesignSupportedOf); without it they go only as changed, which the editor then refuses.
+export function pageSetupCommand(current: DocxCurrentPageSetup, form: DocxPageSetupForm, design: boolean): DocxEditorCommand | null {
 	const before = pageSetupForm(current)
 	const turned = form.orientation !== before.orientation
 	const expected = turned ? turnedMargins(before.margins, form.orientation === "landscape") : before.margins
@@ -1416,22 +1580,70 @@ export function pageSetupCommand(current: DocxCurrentPageSetup, form: DocxPageSe
 		form.margins.right !== expected.right
 	const numbers = form.numberStart !== before.numberStart || (form.numberFormat !== before.numberFormat && form.numberFormat !== null)
 	const lines = form.lineNumbers !== before.lineNumbers
-	const columns = form.columns !== before.columns
+	const columns = form.columns !== before.columns || form.columnLayout !== before.columnLayout
 	const mirror = form.mirrored !== before.mirrored
+	const aligned = form.verticalAlignment !== before.verticalAlignment
+	const bordered = form.border !== "custom" && !sameBorder(form.border, before.border)
 
-	// "Whole document" gives every section the dialog's paper, margins, columns and line numbers, changed or not
-	// (Word's Apply to); page numbering stays each section's unless changed.
+	// "Whole document" gives every section the dialog's paper, margins, columns, vertical alignment, page borders and
+	// line numbers, changed or not (Word's Apply to), unequal columns no preset matches going as they are (left out
+	// where page.setup would not take them); page numbering stays each section's unless changed. A section without
+	// borders the dialog can show gives the others none only when that was chosen (its own may be an art border it
+	// does not show).
 	const all = form.scope === "document"
+	const allDesign = all && design
+	const ownWidths =
+		current.columns.widths !== undefined && acceptedColumnWidths(current.columns.widths) ? current.columns.widths : undefined
+	const ownSpace = current.columns.space >= 0 && current.columns.space <= MAX_TWIPS ? { space: current.columns.space } : {}
 
-	if (!sized && !turned && !margins && !numbers && !lines && !columns && !mirror && !all) {
+	if (!sized && !turned && !margins && !numbers && !lines && !columns && !mirror && !aligned && !bordered && !all) {
 		return null
 	}
+
+	const pageWidth = form.orientation === "landscape" ? form.height : form.width
+	const unequal = form.columnLayout === "left" || form.columnLayout === "right" ? form.columnLayout : undefined
+	const border = form.border === "custom" ? null : form.border
 
 	return {
 		type: "page.setup",
 		...(sized || turned || all ? { size: { width: form.width, height: form.height }, orientation: form.orientation } : {}),
 		...(margins || all ? { margins: form.margins } : {}),
-		...(columns || all ? { columns: { count: form.columns } } : {}),
+		...(unequal !== undefined && (columns || allDesign)
+			? {
+					columns: {
+						count: 2,
+						space: COLUMN_SPACE,
+						widths: presetColumnWidths(unequal, textWidthOf(pageWidth, form.margins, current.margins.gutter))
+					}
+				}
+			: (columns || all) && form.columnLayout === "equal"
+				? { columns: { count: form.columns } }
+				: allDesign && form.columnLayout === "custom" && ownWidths !== undefined
+					? {
+							columns: {
+								count: ownWidths.length,
+								...ownSpace,
+								widths: ownWidths
+							}
+						}
+					: {}),
+		...(aligned || allDesign ? { verticalAlignment: form.verticalAlignment } : {}),
+		...(allDesign && !bordered && form.border === "custom" && current.pageBorders !== null
+			? { pageBorders: current.pageBorders }
+			: bordered || (allDesign && form.border !== null && form.border !== "custom")
+				? {
+						pageBorders:
+							border === null
+								? null
+								: {
+										offsetFrom: "page" as const,
+										top: { ...border, space: PAGE_BORDER_SPACE },
+										left: { ...border, space: PAGE_BORDER_SPACE },
+										bottom: { ...border, space: PAGE_BORDER_SPACE },
+										right: { ...border, space: PAGE_BORDER_SPACE }
+									}
+					}
+				: {}),
 		// The document's, whatever the dialog applies to.
 		...(mirror ? { mirrorMargins: form.mirrored } : {}),
 		...(numbers
@@ -1456,6 +1668,19 @@ export function pageSetupCommand(current: DocxCurrentPageSetup, form: DocxPageSe
 			: {}),
 		scope: form.scope
 	}
+}
+
+function sameBorder(a: DocxBoxBorder | null | "custom", b: DocxBoxBorder | null | "custom"): boolean {
+	return (
+		a === b ||
+		(typeof a === "object" &&
+			typeof b === "object" &&
+			a !== null &&
+			b !== null &&
+			a.style === b.style &&
+			a.size === b.size &&
+			a.color === b.color)
+	)
 }
 
 export type HeaderChipKey = `preview${"Header" | "Footer"}Chip${"" | "First" | "Even" | "Odd"}${"" | "Only"}` extends infer K

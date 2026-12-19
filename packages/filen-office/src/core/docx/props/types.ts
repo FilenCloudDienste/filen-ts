@@ -184,9 +184,71 @@ export interface RunProps {
 	readonly emphasis?: string
 	readonly lang?: LanguageProps
 	readonly eastAsianLayout?: EastAsianLayoutProps
+	// Word 2010 text effects (Text Effects and WordArt styles, MS-DOCX §2.6): w14:textFill, w14:textOutline,
+	// w14:glow, w14:shadow and w14:reflection, each a property of its own in the cascade.
+	readonly textFill?: W14Fill
+	readonly textOutline?: W14Outline
+	readonly textGlow?: W14Glow
+	readonly textShadow?: W14Shadow
+	readonly textReflection?: W14Reflection
 	// Paragraph-mark revisions (only in w:pPr/w:rPr).
 	readonly revisions?: readonly RevisionMark[]
 	readonly change?: PropertyChange<RunProps>
+}
+
+// A w14 colour (MS-DOCX CT_SRgbColor, CT_SchemeColor): six hex digits or a scheme colour name ("accent1", "tx1"...),
+// its transforms in document order (DrawingML names; fractions, hue and hueOff in degrees) and its opacity (0..1).
+export interface W14Color {
+	readonly rgb?: string
+	readonly scheme?: string
+	readonly transforms?: readonly (readonly [string, number])[]
+	readonly alpha?: number
+}
+
+// A w14 fill (CT_FillTextEffect): none, a solid colour, or a gradient through stops at fractions 0..1, linear at
+// `angle` degrees (clockwise from +x) or, with `path`, from the focus rectangle `focus` (fractions inset from the
+// left, top, right and bottom).
+export type W14Fill =
+	| { readonly kind: "none" }
+	| { readonly kind: "solid"; readonly color: W14Color }
+	| {
+			readonly kind: "gradient"
+			readonly stops: readonly (readonly [number, W14Color])[]
+			readonly angle: number
+			readonly path?: "circle" | "rect" | "shape"
+			readonly focus?: readonly [number, number, number, number]
+	  }
+
+// w14:textOutline: its width in EMU and the fill of the line (none without one).
+export interface W14Outline {
+	readonly width: number
+	readonly fill?: W14Fill
+}
+
+// w14:glow: its radius in EMU.
+export interface W14Glow {
+	readonly radius: number
+	readonly color: W14Color
+}
+
+// w14:shadow: blur and distance in EMU, direction in degrees (clockwise from +x), scale as fractions.
+export interface W14Shadow {
+	readonly blur: number
+	readonly distance: number
+	readonly direction: number
+	readonly sx: number
+	readonly sy: number
+	readonly color: W14Color
+}
+
+// w14:reflection: blur and distance in EMU, direction in degrees, alphas and positions as fractions.
+export interface W14Reflection {
+	readonly blur: number
+	readonly startAlpha: number
+	readonly endAlpha: number
+	readonly endPos: number
+	readonly distance: number
+	readonly direction: number
 }
 
 export interface TabStop {
@@ -615,6 +677,43 @@ export interface ResolvedRunProps {
 	readonly fitText: FitTextProps | undefined
 	readonly lang: ResolvedLanguage
 	readonly eastAsianLayout: EastAsianLayoutProps | undefined
+	// The run's w14 text effects with colours resolved; absent for none.
+	readonly textEffects?: ResolvedTextEffects
+}
+
+// A resolved w14 fill: colours as 0xRRGGBBAA, gradient stops as [position 0..1, colour].
+export type ResolvedTextFill =
+	| { readonly kind: "none" }
+	| { readonly kind: "solid"; readonly color: number }
+	| {
+			readonly kind: "gradient"
+			readonly stops: readonly (readonly [number, number])[]
+			readonly angle: number
+			readonly path?: "circle" | "rect" | "shape"
+			readonly focus?: readonly [number, number, number, number]
+	  }
+
+// A run's w14 text effects as drawn: lengths in points, colours as 0xRRGGBBAA. `fill` absent: the run's colour.
+export interface ResolvedTextEffects {
+	readonly fill?: ResolvedTextFill
+	readonly outline?: { readonly width: number; readonly fill: ResolvedTextFill }
+	readonly glow?: { readonly radius: number; readonly color: number }
+	readonly shadow?: {
+		readonly blur: number
+		readonly dx: number
+		readonly dy: number
+		readonly sx: number
+		readonly sy: number
+		readonly color: number
+	}
+	readonly reflection?: {
+		readonly blur: number
+		readonly startAlpha: number
+		readonly endAlpha: number
+		readonly endPos: number
+		readonly distance: number
+		readonly direction: number
+	}
 }
 
 export interface ResolvedTabStop {

@@ -15,8 +15,9 @@ import "@/lib/i18n"
 // saved beside it, then says what the copy holds in a dialog with Open the copy (never opened by itself). The
 // PowerPoint 97–2003 bar adds Save as .odp, not for a deck opened with its password.
 
-const { start, uploads, toasts, online } = vi.hoisted(() => ({
+const { start, downloadBlob, uploads, toasts, online } = vi.hoisted(() => ({
 	start: vi.fn(),
+	downloadBlob: vi.fn(),
 	uploads: [] as { bytes: Uint8Array; extension: string }[],
 	toasts: { success: [] as string[], error: [] as string[], loading: [] as string[] },
 	online: { current: true }
@@ -25,6 +26,7 @@ const { start, uploads, toasts, online } = vi.hoisted(() => ({
 vi.mock("@/lib/log", () => ({ log: { warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn() } }))
 vi.mock("@/features/drive/lib/downloadAs", () => ({ startDownloadAs: start }))
 vi.mock("@/lib/useIsOnline", () => ({ useIsOnline: () => online.current }))
+vi.mock("@/lib/downloadBlob", () => ({ downloadBlob }))
 vi.mock("sonner", () => ({
 	toast: {
 		success: (message: string) => toasts.success.push(message),
@@ -143,7 +145,10 @@ interface Menu {
 
 function renderMenu(menu: Menu): void {
 	const downloads = menu.downloads ?? true
-	const scope = { editor: { document: { info: { gate: menu.gate ?? [] } } }, view: {} } as never
+	const scope = {
+		editor: { document: { info: { gate: menu.gate ?? [], protection: { writeProtected: false, encrypted: false } } } },
+		view: {}
+	} as never
 	const tree: ReactNode = (
 		<PreviewDownloadableProvider
 			downloadable={downloads}
@@ -215,6 +220,7 @@ async function openDownloadAs(): Promise<void> {
 
 beforeEach(() => {
 	start.mockReset()
+	downloadBlob.mockReset()
 	online.current = true
 	vi.stubGlobal(
 		"MessageChannel",
@@ -313,6 +319,50 @@ describe("the presentation File menu's Download as", () => {
 
 		expect(screen.getByRole("menuitem", { name: "PowerPoint presentation (.pptx)" })).toBeTruthy()
 		expect(screen.getByRole("menuitem", { name: "OpenDocument presentation (.odp)" })).toBeTruthy()
+	})
+
+	it("lists a deck's embedded files from its session, a 97–2003 deck's included, and none for an OpenDocument one", async () => {
+		const workbook = Uint8Array.of(0xd0, 0xcf, 0x11, 0xe0)
+		const deck = session(undefined)
+		const asked: string[] = []
+
+		Object.assign(deck, {
+			embeddedObjects: () => Promise.resolve([{ part: "ppt/embeddings/oleObject1.bin", name: "oleObject1.xls", executable: false }]),
+			embeddedFile: (part: string) => {
+				asked.push(part)
+
+				return Promise.resolve({ name: "oleObject1.xls", bytes: workbook, executable: false })
+			}
+		})
+		renderMenu({ item: file("deck.ppt"), format: "ppt", session: deck })
+		await openMenu()
+
+		const sub = screen.getByRole("menuitem", { name: "Embedded files" })
+
+		await act(async () => {
+			sub.focus()
+			fireEvent.keyDown(sub, { key: "ArrowRight" })
+			await settle()
+		})
+		await act(async () => {
+			fireEvent.click(screen.getByRole("menuitem", { name: "oleObject1.xls" }))
+			await settle()
+		})
+
+		expect(asked).toEqual(["ppt/embeddings/oleObject1.bin"])
+		expect(downloadBlob).toHaveBeenCalledOnce()
+
+		const [name, blob] = downloadBlob.mock.calls[0] as [string, Blob]
+
+		expect(name).toBe("oleObject1.xls")
+		expect(blob.type).toBe("application/octet-stream")
+		expect(new Uint8Array(await blob.arrayBuffer())).toEqual(workbook)
+		cleanup()
+
+		renderMenu({ item: file("deck.odp"), format: "odp", session: session(undefined) })
+		await openMenu()
+
+		expect(screen.queryByRole("menuitem", { name: "Embedded files" })).toBeNull()
 	})
 
 	it("offers no Download as where the file may not be downloaded", async () => {

@@ -67,7 +67,7 @@ describe.each(["xlsx", "ods"] as const)("a #NAME? read by a SUM (%s)", kind => {
 	it("leaves the SUM as it showed where the function is Excel's and the engine lacks it", async () => {
 		const { session, sheet } = await open(kind)
 
-		expect(await sumAfter(session, sheet, '=CELL("width",A1)')).toBe("5")
+		expect(await sumAfter(session, sheet, '=LENB("ab")')).toBe("5")
 		session.close()
 	})
 })

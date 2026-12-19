@@ -329,6 +329,24 @@ describe("DocxEditToolbar", () => {
 		expect(execute).toHaveBeenLastCalledWith({ type: "view.fieldCodes" })
 	})
 
+	it("shows and hides the rulers from View ▸ Show, offered only where the view has them", () => {
+		const onChange = vi.fn()
+
+		renderRibbon({ ruler: { shown: true, onChange } })
+		tab("View")
+
+		const toggle = screen.getByRole("button", { name: "Ruler" })
+
+		expect(toggle.getAttribute("aria-pressed")).toBe("true")
+		fireEvent.click(toggle)
+		expect(onChange).toHaveBeenLastCalledWith(false)
+		cleanup()
+
+		renderRibbon()
+		tab("View")
+		expect(screen.queryByRole("button", { name: "Ruler" })).toBeNull()
+	})
+
 	it("zooms to 100% and to a step from View ▸ Zoom, with zoom in and out off at the limits", async () => {
 		const { onZoom } = renderRibbon({ zoom: 0.5 })
 

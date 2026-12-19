@@ -12,6 +12,7 @@ import {
 import { saveDocx, writerProof } from "@filen/office/core/docx/write"
 import { docxOutline, docxWordCount, goToOutlineEntry } from "../core/docx/paged/queries"
 import { DOCX_FONT_SIZES } from "../core/docx/edit/commands/formatting"
+import { MARK_PROPS, runPropsOf } from "../core/docx/edit/formatting"
 import { DOCX_COMMON_FONTS, docxFontList } from "../core/docx/edit/fontList"
 import { builtInStyleId } from "../core/docx/edit/formats"
 import { steppedSize } from "../core/docx/edit/handlers/formatting"
@@ -618,6 +619,24 @@ describe("links and insertions", () => {
 		expect(session.state.doc.child(1).textContent).toBe("after")
 		expect(session.state.selection.$from.parent).toBe(session.state.doc.child(1))
 		expect(body(await saved(doc))).toContain('<w:br w:type="page"/>')
+	})
+
+	it("inserts a column break that starts a new paragraph, written as Word's column break", async () => {
+		const doc = await open(p("Left right"))
+		const session = doc.session
+
+		select(session, 5)
+		expect(session.snapshot().enabled["insert.columnBreak"]).toBe(true)
+		run(session, { type: "insert.columnBreak" })
+		expect(session.state.doc.childCount).toBe(2)
+		expect(session.state.doc.child(0).lastChild?.attrs["type"]).toBe("column")
+		expect(session.state.doc.child(1).textContent).toBe(" right")
+		expect(session.state.selection.$from.parent).toBe(session.state.doc.child(1))
+
+		const xml = body(await saved(doc))
+
+		expect(xml).toContain('<w:br w:type="column"/>')
+		expect(xml).not.toContain('w:type="page"')
 	})
 
 	it("inserts a horizontal line", async () => {
@@ -1433,5 +1452,16 @@ describe("the session's toggles and alignment", () => {
 		expect(xml).toMatch(/<w:jc w:val="(left|start)"\/><\/w:pPr><w:r><w:t[^>]*>Cell/)
 		// Outside a table, what the paragraph style gives is left to it.
 		expect(xml).not.toMatch(/<w:jc[^>]*\/><\/w:pPr><w:r><w:t[^>]*>After/)
+	})
+})
+
+describe("property mark keys", () => {
+	it("lists every RunProps key a property mark carries", () => {
+		// Every mark with every attribute set: runPropsOf answers each key a mark can carry.
+		const marks = Object.values(docxSchema.marks).map(type =>
+			type.create(Object.fromEntries(Object.keys(type.spec.attrs ?? {}).map(name => [name, "x"])))
+		)
+
+		expect(new Set(Object.keys(runPropsOf(marks)))).toEqual(MARK_PROPS)
 	})
 })

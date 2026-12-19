@@ -73,8 +73,14 @@ export type EditFormatItem =
 	// The paragraph's own tab stops after the change, by position (twips): "clear" takes away a style's stop.
 	| { readonly kind: "tabs"; readonly stops: readonly EditFormatTab[] }
 	| { readonly kind: "keepNext" | "keepLines" | "pageBreakBefore" | "widowControl" | "contextualSpacing"; readonly on: boolean }
+	// The paragraph's direction: right to left (w:bidi) or left to right.
+	| { readonly kind: "bidi"; readonly on: boolean }
 	// 1..9, or null for body text.
 	| { readonly kind: "outlineLevel"; readonly level: number | null }
+	// The text's language (w:lang), a BCP 47 tag; null for none.
+	| { readonly kind: "language"; readonly language: string | null }
+	// w:noProof: spelling and grammar skip the text.
+	| { readonly kind: "noProof"; readonly on: boolean }
 
 export interface EditFormatTab {
 	readonly position: number
@@ -290,8 +296,10 @@ function highlighted(value: string | undefined): string | null {
 	return value === undefined || value === "none" ? null : value
 }
 
+const LANGUAGE_SLOTS = ["latin", "eastAsia", "bidi"] as const
+
 // What changed in a run's formatting (in a paragraph of style `paragraphStyle`): the font, then its colour,
-// highlight and shading. Values the run does not set are the style's.
+// highlight, shading and language. Values the run does not set are the style's.
 export function runFormatChanges(
 	context: DocxEditContext,
 	before: RunProps,
@@ -363,6 +371,19 @@ export function runFormatChanges(
 		out.push(shadingItem(shading))
 	}
 
+	// Each slot's language that changed, once (a language set is written to more than one slot).
+	for (const slot of LANGUAGE_SLOTS) {
+		const was = before.lang?.[slot] ?? inheritedBefore.lang?.[slot] ?? null
+		const now = after.lang?.[slot] ?? inheritedAfter.lang?.[slot] ?? null
+
+		if (was !== now && !out.some(item => item.kind === "language" && item.language === now))
+			out.push({ kind: "language", language: now })
+	}
+
+	const noProof = of(after, "noProof") === true
+
+	if ((of(before, "noProof") === true) !== noProof) out.push({ kind: "noProof", on: noProof })
+
 	return out
 }
 
@@ -381,6 +402,7 @@ export type ParagraphFormat = Pick<
 	| "pageBreakBefore"
 	| "widowControl"
 	| "contextualSpacing"
+	| "bidi"
 	| "outlineLevel"
 	| "shading"
 >
@@ -427,6 +449,7 @@ interface Effective {
 	readonly pageBreakBefore: boolean
 	readonly widowControl: boolean
 	readonly contextualSpacing: boolean
+	readonly bidi: boolean
 	readonly outlineLevel: number | undefined
 }
 
@@ -460,6 +483,7 @@ function effective(context: DocxEditContext, props: ParagraphFormat): Effective 
 		pageBreakBefore: props.pageBreakBefore ?? style.pageBreakBefore,
 		widowControl: props.widowControl ?? style.widowControl,
 		contextualSpacing: props.contextualSpacing ?? style.contextualSpacing,
+		bidi: props.bidi ?? style.bidi,
 		outlineLevel: props.outlineLevel ?? style.outlineLevel
 	}
 }
@@ -510,7 +534,7 @@ export function paragraphFormatChanges(context: DocxEditContext, before: Paragra
 	if (shadingKey(before.shading) !== shadingKey(after.shading)) out.push(shadingItem(after.shading))
 	if (tabsKey(before.tabs) !== tabsKey(after.tabs)) out.push({ kind: "tabs", stops: formatTabs(after.tabs) })
 
-	for (const kind of ["keepNext", "keepLines", "pageBreakBefore", "widowControl", "contextualSpacing"] as const)
+	for (const kind of ["keepNext", "keepLines", "pageBreakBefore", "widowControl", "contextualSpacing", "bidi"] as const)
 		if (was[kind] !== now[kind]) out.push({ kind, on: now[kind] })
 
 	if (was.outlineLevel !== now.outlineLevel) {
@@ -617,6 +641,7 @@ function pick(props: ParagraphProps | undefined): ParagraphFormat {
 		pageBreakBefore,
 		widowControl,
 		contextualSpacing,
+		bidi,
 		outlineLevel,
 		shading
 	} = props
@@ -635,6 +660,7 @@ function pick(props: ParagraphProps | undefined): ParagraphFormat {
 			pageBreakBefore,
 			widowControl,
 			contextualSpacing,
+			bidi,
 			outlineLevel,
 			shading
 		}).filter(([, value]) => value !== undefined)

@@ -90,6 +90,7 @@ const KEY_ACTIONS: readonly (readonly [action: string, key: string, descriptionK
 	["docx.lineSpacingOneAndHalf", "paragraph.lineSpacing15", "preview:previewDocxKeyLineSpacing15"],
 	["docx.lineSpacingDouble", "paragraph.lineSpacing2", "preview:previewDocxKeyLineSpacing2"],
 	["docx.insertPageBreak", "insert.pageBreak", "preview:previewDocxKeyPageBreak"],
+	["docx.insertColumnBreak", "insert.columnBreak", "preview:previewDocxKeyColumnBreak"],
 	["docx.insertSectionBreak", "insert.sectionBreak", "preview:previewDocxKeySectionBreak"],
 	["docx.insertTable", "table.insert", "preview:previewDocxKeyTable"],
 	["docx.insertSymbol", "insert.symbol", "preview:previewDocxKeySymbol"],

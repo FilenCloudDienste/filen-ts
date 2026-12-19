@@ -92,6 +92,10 @@ export function u32(bytes: Uint8Array, at: number): number {
 	return (u16(bytes, at) | (u16(bytes, at + 2) << 16)) >>> 0
 }
 
+export function i32(bytes: Uint8Array, at: number): number {
+	return u32(bytes, at) | 0
+}
+
 export function f64(bytes: Uint8Array, at: number): number {
 	if (at + 8 > bytes.length) return 0
 
@@ -115,8 +119,8 @@ export function rkNumber(rk: number): number {
 	return (rk & 1) !== 0 ? value / 100 : value
 }
 
-// Characters of a BIFF8 string: 1 byte each (the low byte of UTF-16) or 2 bytes each.
-function decodeChars(bytes: Uint8Array, from: number, count: number, wide: boolean): string {
+// Characters of a BIFF string: 1 byte each (the low byte of UTF-16) or 2 bytes each.
+export function decodeChars(bytes: Uint8Array, from: number, count: number, wide: boolean): string {
 	let out = ""
 	const step = 0x2000
 

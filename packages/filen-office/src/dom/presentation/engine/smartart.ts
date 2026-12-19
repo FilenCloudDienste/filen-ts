@@ -1,11 +1,15 @@
 import { partKey } from "../../../core/opc/index"
 import { diagramDataAsItWas } from "../../../core/presentation/edit/apply/smartart"
+import { drawingDataOf } from "../../../core/drawingml/data"
 import { DrawingList, IDENTITY } from "../../../core/drawingml/displayList"
 import { D, EMU_PER_PX, drawingReader } from "../../../core/drawingml/reader"
 import { convertSmartArt } from "../../../core/drawingml/smartart"
 import type { DeckChanges } from "../../../core/presentation/edit/apply"
 import { findShape } from "../../../core/presentation/edit/changes"
-import { isRawPart, type SmartArtDefRef } from "../../../core/presentation/edit/ops"
+import { isRawPart, type CarriedRelationship, type SmartArtDefRef } from "../../../core/presentation/edit/ops"
+import { insertedImage, insertedImageWritten } from "../../../core/presentation/edit/apply/picture"
+import { insertedPartId } from "../../../core/presentation/inserted"
+import { cachedDrawing, cacheHasShapes } from "../../../core/presentation/render/frame"
 import {
 	PresentationError,
 	type Deck,
@@ -16,24 +20,32 @@ import {
 } from "../../../core/presentation/model"
 import type { SlideRender } from "../../../core/presentation/output"
 import type { RenderServices, SmartArtRenderer } from "../../../core/presentation/render/services"
-import { drawingData } from "../../../core/presentation/render/slide"
 import { ThemeCache } from "../../../core/presentation/render/theme"
 import { themeOf } from "../../../core/presentation/theme"
 import { sliceClock, type Slicing } from "../../../core/slicing"
 import { pointText, SmartArtError, type DataModel, type DataPoint } from "../../../core/smartart/data"
 import { diagramInfo, drawingKey, rememberDrawing, type SmartArtInfo } from "../../../core/smartart/edit"
-import type { EmittedDiagram } from "../../../core/smartart/emit"
+import { isPendingImageId, PART_IMAGE_ID, type EmittedDiagram } from "../../../core/smartart/emit"
 import { smartArtColorsDef, smartArtLayoutDef, smartArtStyleDef } from "../../../core/smartart/gallery/defs"
-import { smartArtLayout } from "../../../core/smartart/gallery/index"
+import {
+	SMARTART_PREVIEW_BOX as PREVIEW_BOX,
+	SMARTART_PREVIEW_MAX_WIDTH as PREVIEW_MAX_WIDTH,
+	SMARTART_PREVIEW_MIN_WIDTH as PREVIEW_MIN_WIDTH,
+	smartArtLayout
+} from "../../../core/smartart/gallery/index"
 import type { TextMeasurer } from "../../../core/smartart/interp"
 import { AVERAGE_MEASURER, layoutAndEmit, type DiagramSources } from "../../../core/smartart/relayout"
+import { diagramShapesMarkup } from "../../../core/smartart/toShapes"
+import { encodeUtf8 } from "../../../core/xml/utf8"
 import { escapeText } from "../../../core/xml/entities"
 import { parseXml, type XmlDocument } from "../../../core/xml/index"
 import type { EngineSession, SmartArtCapability } from "../engine"
+import type { SmartArtShapes } from "../protocol"
 import { presentationRealm } from "../services"
 import { rasterizeSlide } from "../thumbs"
 import { sessionEdits } from "./edit"
 import { pptxParts } from "./open/pptx"
+import { partExtension } from "../../../core/pptx/write/parts"
 
 // The SmartArt engine in the presentation worker: a diagram without a usable drawing cache is laid out from its
 // data and its definitions (core/smartart) and drawn as the drawing PowerPoint would cache (emit.ts); the editor
@@ -52,10 +64,6 @@ export interface SmartArtHost {
 }
 
 const MAX_CACHED = 64
-// The preview's diagram box (4 : 3, as the gallery shows it), EMU.
-const PREVIEW_BOX = { w: 4_572_000, h: 3_429_000 }
-const PREVIEW_MIN_WIDTH = 16
-const PREVIEW_MAX_WIDTH = 1024
 const MAX_SAMPLE = 64
 const MAX_GROUP_DEPTH = 128
 
@@ -515,6 +523,104 @@ function hasPicturePlaceholders(layout: XmlDocument): boolean {
 	return false
 }
 
+const IMAGE_RELATIONSHIP = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+
+// Convert to Shapes: the drawing the diagram is drawn from (the cache beside it, else its layout, as the renderer
+// draws it) as one group of shapes in the frame's place; its pictures go with it (a package part by name, an inserted
+// image no save stored by its bytes). Only a diagram on the slide itself (a drawing inside a group is not placed).
+async function diagramShapesOf(
+	session: EngineSession,
+	target: ShapeRef,
+	names: { readonly group: string; readonly shape: string },
+	slicing: Slicing = UNSLICED
+): Promise<SmartArtShapes> {
+	const host = hostOf(session)
+	const deck = session.deck
+	const slide = deck.nodes.get(target.slide)
+	const { shape, frame } = frameOf(deck, target)
+	const xfrm = shape.xfrm
+
+	if (slide === undefined || !slide.shapes.includes(shape)) throw new PresentationError("unsupported", "a diagram inside a group")
+	if (xfrm === undefined || !(xfrm.cx > 0 && xfrm.cy > 0)) throw new PresentationError("unsupported", "a diagram without a box")
+
+	const cached = frame.drawing ?? cachedDrawing(host.services, frame.data, slide.part)
+	let drawing = cached === undefined ? undefined : await diagramPart(session, cached)
+	let source = cached
+
+	if (drawing !== undefined && !cacheHasShapes(drawing)) drawing = undefined
+
+	if (drawing === undefined) {
+		const emitted = await relayoutTarget(session, host, target, frame, { w: xfrm.cx, h: xfrm.cy }, slicing)
+
+		drawing = parseXml(encodeUtf8(emitted.drawingXml))
+		source = frame.data
+	}
+
+	const relationships: CarriedRelationship[] = []
+	const carried = (part: string | undefined, id: string): Omit<CarriedRelationship, "id"> | undefined => {
+		if (isPendingImageId(id)) {
+			if (id.startsWith(PART_IMAGE_ID))
+				return { type: IMAGE_RELATIONSHIP, target: id.slice(PART_IMAGE_ID.length).replace(/^\//u, "") }
+
+			const inserted = insertedPartId(id)
+
+			if (inserted === undefined) return undefined
+
+			const image = insertedImage(deck, inserted)
+
+			if (image !== undefined)
+				return {
+					type: IMAGE_RELATIONSHIP,
+					target: `ppt/media/image${partExtension(image.contentType) ?? ".bin"}`,
+					bytes: image.bytes,
+					contentType: image.contentType
+				}
+
+			const written = insertedImageWritten(deck, inserted)
+
+			return written === undefined ? undefined : { type: IMAGE_RELATIONSHIP, target: written.part.replace(/^\//u, "") }
+		}
+
+		const relationship = part === undefined ? undefined : host.services.relationship(part, id)
+
+		if (relationship === undefined) return undefined
+		if (relationship.external) return { type: relationship.type ?? IMAGE_RELATIONSHIP, target: relationship.target, external: true }
+
+		return { type: relationship.type ?? IMAGE_RELATIONSHIP, target: relationship.target.replace(/^\//u, "") }
+	}
+	// The ids of one part's relationships as the ids the pasted markup carries them by (each carried once).
+	const mapper = (part: string | undefined): ((id: string) => string | undefined) => {
+		const ids = new Map<string, string | undefined>()
+
+		return id => {
+			if (ids.has(id)) return ids.get(id)
+
+			const made = carried(part, id)
+			const mapped = made === undefined ? undefined : `rIdShape${String(relationships.length + 1)}`
+
+			if (made !== undefined && mapped !== undefined) relationships.push({ id: mapped, ...made })
+
+			ids.set(id, mapped)
+
+			return mapped
+		}
+	}
+	const relationship = mapper(source)
+	// The renderer draws the data model's background and outline under the diagram's shapes.
+	const data = await diagramPart(session, frame.data)
+	const markup = diagramShapesMarkup(drawing, {
+		frame: xfrm,
+		groupName: names.group,
+		shapeName: n => `${names.shape} ${String(n)}`,
+		relationship,
+		...(data === undefined ? {} : { backdrop: { data, relationship: source === frame.data ? relationship : mapper(frame.data) } })
+	})
+
+	if (markup === undefined) throw new PresentationError("unsupported", "a diagram without shapes")
+
+	return { shape: { raw: encodeUtf8(markup) }, relationships }
+}
+
 export const smartartCapability: SmartArtCapability = {
 	async preview(session, layoutRef, options, slicing) {
 		const realm = presentationRealm()
@@ -575,8 +681,8 @@ export const smartartCapability: SmartArtCapability = {
 			index: 0,
 			revision: 0,
 			hidden: false,
-			background: drawingData(background),
-			layers: [{ shape: { slide: themed.ref, id: 0 }, drawing: drawingData(list), matrix: [...IDENTITY], role: "smartart" }],
+			background: drawingDataOf(background),
+			layers: [{ shape: { slide: themed.ref, id: 0 }, drawing: drawingDataOf(list), matrix: [...IDENTITY], role: "smartart" }],
 			notesText: "",
 			animated: false
 		}
@@ -592,6 +698,8 @@ export const smartartCapability: SmartArtCapability = {
 		return raster.bitmap
 	},
 	info: (session, target) => diagramInfoOf(session, target),
+	shapes: (session, target, names) => diagramShapesOf(session, target, names),
 	smartArtPreview: (context, layout, options) => smartartCapability.preview(context.session, layout, options, context.slicing),
-	smartArtInfo: (context, target) => diagramInfoOf(context.session, target, context.slicing)
+	smartArtInfo: (context, target) => diagramInfoOf(context.session, target, context.slicing),
+	smartArtShapes: (context, target, names) => diagramShapesOf(context.session, target, names, context.slicing)
 }

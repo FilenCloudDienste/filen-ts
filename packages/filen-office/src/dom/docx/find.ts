@@ -138,7 +138,7 @@ export class DocxFinder {
 
 		// One past the limit: whoever shows the matches can tell there are more.
 		const limit = (options.limit ?? DOCX_FIND_LIMIT) + 1
-		const key = `${options.caseSensitive === true ? 1 : 0}${options.wholeWord === true ? 1 : 0}${limit}:${query}`
+		const key = `${options.caseSensitive === true ? 1 : 0}${options.wholeWord === true ? 1 : 0}${options.syntax ?? "literal"}${limit}:${query}`
 
 		if (key !== this.key) {
 			this.key = key

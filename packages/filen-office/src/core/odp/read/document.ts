@@ -30,10 +30,13 @@ import {
 	type Xfrm
 } from "../../presentation/model"
 import { tooLarge } from "../../presentation/refusal"
-import { Namespaces, XmlError, decodeUtf8, encodeUtf8, parseXml, parseXmlSliced, type XmlDocument } from "../../xml/index"
+import { Namespaces, NodeKind, XmlError, decodeUtf8, encodeUtf8, parseXml, parseXmlSliced, type XmlDocument } from "../../xml/index"
 import { MAX_CELLS, MAX_POINTS, MAX_SERIES } from "../localTable"
 import { Fragment, OdpContext, type TableTemplate } from "./context"
+import { FORMULA_MEDIA_TYPE } from "../../convert/text/odtMath"
+import { baseFontSize, mathmlFormula, type FormulaMath } from "../../math/mathml"
 import { EMU_PER_PT, fillOf, packagePart } from "./fills"
+import { odfEmbeddedFonts } from "./fonts"
 import { pageFragment, pageHead, scanPages, ScanError, type ContentPages, type PageSpan } from "./scan"
 import { CLASS_TYPES, readShapeElements, readShapes, type ShapeScope } from "./shapes"
 import { levelStyle, listStyleOf } from "./text"
@@ -54,8 +57,9 @@ import type { Transition } from "../../anim/model"
 //                        displays them, their fields resolved from the page's declarations (synthetic);
 //   drawing-page styles → backgrounds, hidden slides, master-shape visibility and transitions;
 //   presentation:settings → show settings and custom shows.
-// Encrypted packages are refused "encrypted" (as ODT and ODS are); packages signed in META-INF/documentsignatures.xml
-// open view-only (gate "signed"). A page's animations are read into its timing (core/anim/odf.ts).
+// An encrypted package is refused "encrypted": its opener unlocks it with its password first (dom/presentation's
+// ODP opener) and reads the plain package it holds. Packages signed in META-INF/documentsignatures.xml open view-only
+// (gate "signed"). A page's animations are read into its timing (core/anim/odf.ts).
 
 export interface OdpOpenOptions {
 	readonly slicing?: Slicing
@@ -213,6 +217,10 @@ export class OdpParts {
 	// Pictures' own sizes by part (pictureSizeOf), undefined for one whose header states none.
 	private readonly sizes = new Map<string, PictureSize | undefined>()
 	private readonly documents = new Map<string, XmlDocument>()
+	// Formula objects' equations by object (null: not one), read before the first page naming them is read.
+	private readonly formulas = new Map<string, FormulaMath | null>()
+	// Whether the manifest names a formula object at all (most decks have none: their pages are not searched for any).
+	private readonly holdsFormulas: boolean
 	private readonly pending = new Map<SlideRef, Promise<SlideNode>>()
 	private readonly spans = new Map<SlideRef, PageSpan>()
 	private readonly heads = new Map<SlideRef, PageHead>()
@@ -255,11 +263,14 @@ export class OdpParts {
 
 		const manifest = new Map((odf.manifest?.entries ?? []).map(entry => [partKey(entry.fullPath.replace(/\/$/u, "")), entry.mediaType]))
 
+		this.holdsFormulas = [...manifest.values()].includes(FORMULA_MEDIA_TYPE)
+
 		this.context = new OdpContext(sheet, budgets, this.tally, pages, {
 			mediaType: part => manifest.get(partKey(part)) ?? this.held?.(part)?.mediaType,
 			has: part => this.entries.has(partKey(part)) || this.held?.(part) !== undefined,
 			templates,
-			pictureSize: part => this.sizes.get(partKey(part))
+			pictureSize: part => this.sizes.get(partKey(part)),
+			formula: part => this.formulas.get(partKey(part)) ?? undefined
 		})
 		this.opc = {
 			entry: name => this.entries.get(partKey(name)),
@@ -402,6 +413,8 @@ export class OdpParts {
 		const clips: ShapeScope["clips"] = []
 		let read: { readonly node: SlideNode; readonly unread: number }
 
+		await this.readFormulas(fragment, slicing)
+
 		try {
 			read = this.tally.count(ref, () => this.readPage(ref, fragment, head, images, charts, clips))
 		} catch (error) {
@@ -431,6 +444,51 @@ export class OdpParts {
 		this.deck.nodes.set(ref, node)
 
 		return node
+	}
+
+	// The formula objects a page's frames name, read as equations before the page is (a reading is synchronous).
+	private async readFormulas(fragment: Fragment, slicing: Slicing | undefined): Promise<void> {
+		if (!this.holdsFormulas) return
+
+		const document = fragment.document
+
+		for (let node = 0; node < document.count; node++) {
+			if (document.kinds[node] !== NodeKind.Element || document.localName(node) !== "object" || fragment.name(node) !== "draw:object")
+				continue
+
+			const path = packagePart(fragment.attributes(node).get("xlink:href"))
+
+			if (path === undefined || this.formulas.has(partKey(path)) || this.context.mediaType(path) !== FORMULA_MEDIA_TYPE) continue
+
+			this.formulas.set(partKey(path), (await this.formulaOf(path, slicing)) ?? null)
+		}
+	}
+
+	// A formula object's equation: its MathML, at the size it states, else its settings' base size.
+	private async formulaOf(path: string, slicing: Slicing | undefined): Promise<FormulaMath | undefined> {
+		const read = async (name: string): Promise<XmlDocument | undefined> => {
+			const entry = this.entries.get(partKey(`${path}/${name}`))
+
+			if (entry === undefined || entry.uncompressedSize > MAX_OBJECT_BYTES) return undefined
+
+			return parseXml(slicing === undefined ? await this.odf.archive.read(entry) : await this.odf.archive.readSliced(entry, slicing))
+		}
+
+		try {
+			const content = await read("content.xml")
+			const formula = content === undefined ? undefined : mathmlFormula(content)
+
+			if (formula === undefined || formula.size !== undefined) return formula
+
+			const settings = await read("settings.xml")
+			const size = settings === undefined ? undefined : baseFontSize(settings)
+
+			return size === undefined ? formula : { ...formula, size }
+		} catch (error) {
+			if (error instanceof XmlError || error instanceof ZipError) return undefined
+
+			throw error
+		}
 	}
 
 	// The sizes of the bitmap fills' pictures (§16.42 draw:fill-image), read before anything is read: a tile sized by
@@ -1100,7 +1158,7 @@ export class OdpParts {
 			customShows: settings.customShows,
 			show: settings.show,
 			defaultTextStyle: listStyleOf([defaultLevel]),
-			embeddedFonts: [],
+			embeddedFonts: odfEmbeddedFonts(sheet.fontFaces.values(), part => this.entries.has(partKey(part))),
 			protection: {},
 			gate: signed ? ["signed"] : [],
 			authors: [],
@@ -1404,6 +1462,7 @@ export class OdpParts {
 		if (settings < 0) return { show, customShows }
 
 		const attributes = fragment.attributes(settings)
+		const showNames = new Set<string>()
 
 		for (let child = document.firstChildElement(settings); child >= 0; child = document.nextSiblingElement(child)) {
 			if (fragment.name(child) !== "presentation:show" || customShows.length >= this.budgets.customShows) continue
@@ -1411,7 +1470,10 @@ export class OdpParts {
 			const showAttributes = fragment.attributes(child)
 			const name = showAttributes.get("presentation:name")
 
-			if (name === undefined) continue
+			// A show is found by its name: a second one by the same name is never reached.
+			if (name === undefined || showNames.has(name)) continue
+
+			showNames.add(name)
 
 			customShows.push({
 				name,
@@ -1748,7 +1810,7 @@ function tableTemplates(fragment: Fragment | undefined): Map<string, TableTempla
 function odfRefusal(reason: string, message: string): Refused {
 	switch (reason) {
 		case "encrypted":
-			return refused("encrypted", "A password-protected OpenDocument presentation")
+			return refused("encrypted", "An encrypted OpenDocument presentation, to be unlocked before it is read")
 		case "tooLarge":
 			return refused("tooLarge", message)
 		case "compoundFile":

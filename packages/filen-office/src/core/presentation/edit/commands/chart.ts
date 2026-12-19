@@ -1,4 +1,4 @@
-import type { ChartEditType, SheetChartEdit } from "../../../xlsx/charts/edit"
+import type { ChartAxisPatch, ChartEditType, SheetChartEdit } from "../../../xlsx/charts/edit"
 import type { ChartGrouping, ChartInfo, ChartLabels, ChartLegendPosition } from "../../../xlsx/charts/model"
 import { XLSX_CONTENT_TYPE } from "../../../xlsx/charts/rows"
 import type { ShapeNode, ShapeRef, SlideRef, Xfrm } from "../../model"
@@ -109,4 +109,21 @@ export function chartLabelsEdit(shown: boolean): SheetChartEdit {
 	const labels: ChartLabels = { value: true, percent: false, category: false, series: false, position: null }
 
 	return { kind: "labels", plot: null, labels: shown ? labels : null }
+}
+
+// One axis's element (ChartAxisInfo.id): the axis itself, its title (null removes it) or its major gridlines.
+function axisEdit(axis: number, patch: ChartAxisPatch): SheetChartEdit {
+	return { kind: "axis", axis, patch }
+}
+
+export function chartAxisVisibleEdit(axis: number, shown: boolean): SheetChartEdit {
+	return axisEdit(axis, { visible: shown })
+}
+
+export function chartAxisTitleEdit(axis: number, text: string | null): SheetChartEdit {
+	return axisEdit(axis, { title: text })
+}
+
+export function chartGridlinesEdit(axis: number, shown: boolean): SheetChartEdit {
+	return axisEdit(axis, { gridlines: shown })
 }

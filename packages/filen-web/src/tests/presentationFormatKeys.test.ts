@@ -44,6 +44,7 @@ function editorOf(): { editor: TextRibbonEditor; commands: DeckOp[]; select: (id
 				shape,
 				revision: 1,
 				body: { bodyPr: {}, paragraphs: [{ pPr: {}, runs: [{ kind: "r", text: "x", rPr: {} }] }] },
+				chain: [],
 				resolved: [{ pPr: {}, runs: [shape.id === 2 ? { b: true, sz: 4000 } : { sz: 1800 }] }],
 				page: {},
 				layout: {},

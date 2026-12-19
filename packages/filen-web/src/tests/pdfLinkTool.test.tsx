@@ -1,0 +1,162 @@
+// @vitest-environment jsdom
+
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import i18n from "i18next"
+import type { PdfOutlineItem } from "@filen/office/dom/pdf"
+import type { PdfDomDocument } from "@filen/office/react/pdf"
+import { PDF_UNRESTRICTED, PDF_UNSIGNED, toolAvailability } from "@filen/office/core/pdfedit"
+import { LinkPanel } from "@/features/pdf/links/linkTool"
+import { linkDestination, linkEditing, linkForm, linkPage, linkUrl, movedLinkRect } from "@/features/pdf/links/linkTool.logic"
+import { PDF_TOOLS } from "@/features/pdf/tools/index"
+import type { PdfToolContext } from "@/features/pdf/tools/registry"
+import { previewPdfAnnotations } from "@/locales/en/previewPdf/annotations"
+import "@/lib/i18n"
+
+// The link tool: where its dialog's fields say a link goes, the dialog's commands, and its place in the ribbon.
+
+i18n.addResourceBundle("en", "preview", previewPdfAnnotations, true, false)
+
+afterEach(() => {
+	cleanup()
+	act(() => {
+		linkEditing.set(null)
+	})
+})
+
+const BOOKMARKS: readonly PdfOutlineItem[] = [
+	{ title: "Part one", depth: 0, dest: null, index: 0 },
+	{ title: "Chapter", depth: 1, dest: "chapter", index: 2 },
+	{ title: "Appendix", depth: 0, dest: [{ num: 4, gen: 0 }, { name: "Fit" }], index: 1 }
+]
+
+describe("link destinations", () => {
+	it("takes only addresses the shared link policy allows, completing bare hosts and email addresses", () => {
+		expect(linkUrl(" https://filen.io/docs ")).toBe("https://filen.io/docs")
+		expect(linkUrl("filen.io/docs?x=1")).toBe("https://filen.io/docs?x=1")
+		expect(linkUrl("ann@example.com")).toBe("mailto:ann@example.com")
+		expect(linkUrl("mailto:ann@example.com")).toBe("mailto:ann@example.com")
+
+		for (const refused of ["javascript:alert(1)", "file:///etc/passwd", "data:text/html,x", "plain words", "", "https:/x"]) {
+			expect(linkUrl(refused)).toBeNull()
+		}
+	})
+
+	it("takes a page of the document, 1-based as typed", () => {
+		expect(linkPage("3", 3)).toBe(2)
+		expect(linkPage("0", 3)).toBeNull()
+		expect(linkPage("4", 3)).toBeNull()
+		expect(linkPage("1.5", 3)).toBeNull()
+	})
+
+	it("names a bookmark by its path and title, never a heading without a destination", () => {
+		const form = { ...linkForm(null), kind: "bookmark" as const }
+
+		expect(linkDestination({ ...form, bookmark: 1 }, 3, BOOKMARKS)).toEqual({ kind: "bookmark", path: [0, 2], was: "Chapter" })
+		expect(linkDestination({ ...form, bookmark: 2 }, 3, BOOKMARKS)).toEqual({ kind: "bookmark", path: [1], was: "Appendix" })
+		expect(linkDestination({ ...form, bookmark: 0 }, 3, BOOKMARKS)).toBeNull()
+		expect(linkDestination(form, 3, BOOKMARKS)).toBeNull()
+	})
+
+	it("fills the form from a link's target", () => {
+		expect(linkForm({ kind: "page", page: 1 })).toMatchObject({ kind: "page", page: "2" })
+		expect(linkForm({ kind: "uri", uri: "https://filen.io" })).toMatchObject({ kind: "uri", uri: "https://filen.io" })
+		expect(linkForm({ kind: "none" })).toMatchObject({ kind: "uri", uri: "" })
+	})
+
+	it("keeps a moved link on its page", () => {
+		expect(movedLinkRect([10, 10, 110, 30], 50, 5, [0, 0, 595, 842])).toEqual([60, 15, 160, 35])
+		expect(movedLinkRect([10, 10, 110, 30], -50, 900, [0, 0, 595, 842])).toEqual([0, 822, 100, 842])
+	})
+})
+
+function harness(): { context: PdfToolContext; dispatch: ReturnType<typeof vi.fn> } {
+	const dispatch = vi.fn(() => Promise.resolve({}))
+	const context = {
+		edit: (change: (session: unknown) => Promise<unknown>) => {
+			void change({ dispatch })
+		},
+		editable: true
+	} as unknown as PdfToolContext
+
+	return { context, dispatch }
+}
+
+const DOCUMENT = { numPages: 3, getOutline: () => Promise.resolve(null) } as unknown as PdfDomDocument
+
+describe("link dialog", () => {
+	it("adds a link to a web address over the drawn rect", async () => {
+		const { context, dispatch } = harness()
+
+		render(
+			<LinkPanel
+				context={context}
+				document={DOCUMENT}
+				active
+				phone={false}
+			/>
+		)
+		act(() => {
+			linkEditing.set({ kind: "new", page: 1, rect: [10, 20, 130, 44] })
+		})
+
+		const add = await screen.findByRole("button", { name: "Add" })
+
+		expect(add).toHaveProperty("disabled", true)
+		fireEvent.change(screen.getByLabelText("Address"), { target: { value: "javascript:alert(1)" } })
+		expect(screen.getByText("Enter a web address (https://…) or an email address.")).toBeDefined()
+		expect(add).toHaveProperty("disabled", true)
+		fireEvent.change(screen.getByLabelText("Address"), { target: { value: "filen.io" } })
+		fireEvent.click(add)
+
+		expect(dispatch).toHaveBeenCalledWith("links.add", {
+			page: 1,
+			rect: [10, 20, 130, 44],
+			destination: { kind: "uri", uri: "https://filen.io" }
+		})
+		expect(linkEditing.get()).toBeNull()
+	})
+
+	it("points an existing link at a page, or removes it", async () => {
+		const { context, dispatch } = harness()
+		const link = { page: 0, id: 12, rect: [0, 0, 10, 10] as const, target: { kind: "page" as const, page: 2 }, locked: false }
+
+		render(
+			<LinkPanel
+				context={context}
+				document={DOCUMENT}
+				active
+				phone={false}
+			/>
+		)
+		act(() => {
+			linkEditing.set({ kind: "edit", link })
+		})
+
+		const field = await screen.findByLabelText("Page number")
+
+		expect(field).toHaveProperty("value", "3")
+		fireEvent.change(field, { target: { value: "2" } })
+		fireEvent.click(screen.getByRole("button", { name: "Save" }))
+		expect(dispatch).toHaveBeenCalledWith("links.set", { page: 0, id: 12, destination: { kind: "page", page: 1 } })
+
+		act(() => {
+			linkEditing.set({ kind: "edit", link })
+		})
+		fireEvent.click(await screen.findByRole("button", { name: "Remove link" }))
+		expect(dispatch).toHaveBeenLastCalledWith("links.delete", { page: 0, id: 12 })
+	})
+})
+
+describe("link tool", () => {
+	it("is a Tools tab mode tool, offered where annotations may be changed", () => {
+		const tool = PDF_TOOLS.find(entry => entry.id === "links.edit")
+
+		expect(tool).toMatchObject({ ribbon: { tab: "tools" }, toolClass: "annotate" })
+		expect(tool?.run).toBeUndefined()
+		expect(tool?.enabledWhen({ editable: true, online: true, tools: toolAvailability(PDF_UNSIGNED, PDF_UNRESTRICTED) })).toEqual({
+			enabled: true
+		})
+		expect(tool?.enabledWhen({ editable: false, online: true, tools: null }).enabled).toBe(false)
+	})
+})

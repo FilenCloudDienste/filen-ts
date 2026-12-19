@@ -35,7 +35,10 @@ import {
 	LINE_FLOATS,
 	LINE_INTS,
 	LineFlag,
-	TabLeader
+	TATWEEL,
+	TabLeader,
+	kashidaPositions,
+	kashidaTatweels
 } from "../../../core/text/index"
 import { LINK_INTS, type DocxPageData, type DocxTextStyle } from "../../../dom/docx/protocol"
 import type { Paint, Stroke } from "../../../core/drawingml/index"
@@ -53,6 +56,8 @@ const HEX = /^[0-9A-Fa-f]{6}$/
 const CSS_FONT =
 	/^(?:italic )?\d{1,4} \d{1,5}(?:\.\d{1,3})? ?px (?:"[A-Za-z0-9_-]{1,128}", )?(?:serif|sans-serif|monospace|cursive|fantasy|system-ui)$/
 const FALLBACK_FONT = "400 16px serif"
+// The tatweels kashida justification adds: drawn, but no text of the document.
+export const KASHIDA_CLASS = "fo-docx-kashida"
 const MAX_PX = 1e6
 
 export interface PaintedText {
@@ -241,7 +246,7 @@ export interface PagePaintContext {
 	readonly document: Document
 	readonly tables: DocxTables
 	// The tables DrawingML text styles index (DocxTextStyle.paint, .outline, .effects; a presentation TextPage's);
-	// absent for documents, whose styles never set those fields.
+	// absent for documents, whose runs' text effects index the session's (DocxTables.textPaints).
 	readonly paints?: TextPaintTables
 }
 
@@ -523,6 +528,9 @@ function paintGraphic(
 	let extra: string
 
 	switch (kind) {
+		case PageGraphic.CELL:
+			// A cell's box for pointing at its edges: nothing to draw.
+			return
 		case PageGraphic.SHADING: {
 			const color = decorationColor(value)
 
@@ -694,6 +702,40 @@ function paintDecoration(
 
 function isLowerCase(char: string): boolean {
 	return char !== char.toUpperCase()
+}
+
+// text[from, to) with the tatweels a fragment with `aux` draws before each of `positions` (kashida justification) in
+// it: the tatweels in spans of their own, kept out of copying, find and screen readers, so the text nodes hold the
+// source's text.
+function appendKashida(
+	document: Document,
+	span: HTMLElement,
+	text: string,
+	from: number,
+	to: number,
+	positions: readonly number[],
+	aux: number
+): void {
+	let at = from
+
+	for (let index = 0; index < positions.length; index++) {
+		const position = positions[index] ?? 0
+		const tatweels = kashidaTatweels(aux, index)
+
+		if (position < from || position >= to || tatweels === 0) continue
+		if (position > at) span.appendChild(document.createTextNode(text.slice(at, position)))
+
+		const kashida = document.createElement("span")
+
+		kashida.className = KASHIDA_CLASS
+		kashida.setAttribute("aria-hidden", "true")
+		kashida.style.userSelect = "none"
+		kashida.textContent = TATWEEL.repeat(tatweels)
+		span.appendChild(kashida)
+		at = position
+	}
+
+	if (at < to) span.appendChild(document.createTextNode(text.slice(at, to)))
 }
 
 // Small caps: lower-case letters as capitals in the smaller face, the rest as is.
@@ -1129,6 +1171,8 @@ function paintLine(
 
 			const pieces = linkPieces(page, sourceLinks, start, end)
 			const smallCaps = (info & FragmentFlag.SMALL_CAPS) !== 0
+			const tatweels = page.fragmentInts[fi + 4] ?? 0
+			const kashida = tatweels > 0 ? kashidaPositions(text, start, end) : undefined
 
 			// A link covering the whole fragment marks the span itself; a partial one becomes an inline child,
 			// so the browser places it exactly where its text runs.
@@ -1136,7 +1180,8 @@ function paintLine(
 				const content = text.slice(from, to)
 				const target = link >= 0 && pieces.length > 1 ? document.createElement("span") : span
 
-				if (smallCaps) appendSmallCaps(document, target, content, css.smallCapsFont)
+				if (kashida !== undefined) appendKashida(document, target, text, from, to, kashida, tatweels)
+				else if (smallCaps) appendSmallCaps(document, target, content, css.smallCapsFont)
 				else target.appendChild(document.createTextNode(content))
 
 				if (link >= 0) markLink(target, link, tables)
@@ -1543,7 +1588,15 @@ export function paintPage(page: DocxPageData, context: PagePaintContext): Painte
 		const count = lineLook(page, line, links)
 		const source = page.lineInts[line * LINE_INTS + 5] ?? -1
 		const text = page.sourceTexts[source] ?? ""
-		const painted = paintLine(document, page, tables, line, links, keptLook(lookHash(count, text), count, text), context.paints)
+		const painted = paintLine(
+			document,
+			page,
+			tables,
+			line,
+			links,
+			keptLook(lookHash(count, text), count, text),
+			context.paints ?? tables.textPaints
+		)
 
 		if (turns !== undefined) turnLine(painted, turns, line)
 
@@ -1649,7 +1702,7 @@ export function patchPage(
 		let next: PaintedLine
 
 		if (kept === undefined) {
-			next = paintLine(document, page, tables, line, links, keptLook(hash, count, text), context.paints)
+			next = paintLine(document, page, tables, line, links, keptLook(hash, count, text), context.paints ?? tables.textPaints)
 		} else {
 			const start = page.lineInts[line * LINE_INTS + 2] ?? 0
 			const shift = start - kept.start

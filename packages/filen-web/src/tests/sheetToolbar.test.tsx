@@ -483,6 +483,28 @@ describe("spreadsheet ribbon", () => {
 		expect(requests.tab).toHaveBeenLastCalledWith(expect.anything(), "protectSheet")
 	})
 
+	it("offers the Page Layout tab once the print feature does: margins, breaks and print titles, and Page Break Preview", async () => {
+		const apply = vi.fn()
+		const pageSetup = vi.fn()
+		const toggle = vi.fn()
+
+		await mounted({ pageLayout: { apply, pageSetup }, pageBreakPreview: { shown: false, toggle } })
+		fireEvent.click(screen.getByRole("tab", { name: "Page Layout" }))
+		// The sheet's setup is read first: the menus wait for it.
+		await waitFor(() => {
+			expect(within(commands()).getByRole("button", { name: "Margins" }).hasAttribute("disabled")).toBe(false)
+		})
+		await pick("Margins", "Wide", "menuitemradio")
+		expect(apply).toHaveBeenLastCalledWith({ margins: { left: 1, right: 1, top: 1, bottom: 1, header: 0.5, footer: 0.5 } })
+		await pick("Print Area", "Set print area")
+		expect(apply).toHaveBeenLastCalledWith({ printArea: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 }] })
+		fireEvent.click(within(commands()).getByRole("button", { name: "Print Titles" }))
+		expect(pageSetup).toHaveBeenLastCalledWith("sheet")
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+		fireEvent.click(screen.getByRole("button", { name: "Page Break Preview" }))
+		expect(toggle).toHaveBeenCalledTimes(1)
+	})
+
 	it("groups and ungroups the selected rows from the Data tab's Outline group", async () => {
 		const { open } = await mounted()
 		const sheet = open.info.activeSheet

@@ -29,6 +29,10 @@ export const previewSheetShortcuts = {
 	previewSheetShortcutValueFromAbove: "Copy value from the cell above",
 	/** Keyboard shortcut (spreadsheet) — shows formulas in the cells instead of their results, or back */
 	previewSheetShortcutShowFormulas: "Show formulas",
+	/** Keyboard shortcut (spreadsheet) — calculates every formula of the workbook that waits to be calculated */
+	previewSheetShortcutCalculateNow: "Calculate now",
+	/** Keyboard shortcut (spreadsheet) — calculates the formulas of the active sheet that wait to be calculated */
+	previewSheetShortcutCalculateSheet: "Calculate sheet",
 	/** Keyboard shortcut (spreadsheet) — inserts cells, rows or columns at the selection */
 	previewSheetShortcutInsertCells: "Insert cells",
 	/** Keyboard shortcut (spreadsheet) — deletes the selected cells, rows or columns */
@@ -179,6 +183,8 @@ export const previewSheetShortcuts = {
 	previewSheetShortcutRemoveDuplicates: "Remove duplicates",
 	/** Keyboard shortcut (spreadsheet) — opens the Text to columns dialog */
 	previewSheetShortcutTextToColumns: "Text to columns",
+	/** Keyboard shortcut (spreadsheet) — fills the column's empty cells by the pattern its typed examples make (Flash Fill) */
+	previewSheetShortcutFlashFill: "Flash fill",
 	/** Keyboard shortcut (spreadsheet) — opens the Create table dialog (Format as table) */
 	previewSheetShortcutFormatAsTable: "Create table",
 	/** Keyboard shortcut (spreadsheet) — opens the active cell's drop-down (a filter's menu, a validation list) */
@@ -201,6 +207,16 @@ export const previewSheetShortcuts = {
 	previewSheetShortcutAltText: "Edit alt text",
 	/** Keyboard shortcut (spreadsheet) — inserts the AutoSum formula */
 	previewSheetShortcutAutoSum: "AutoSum",
+	/** Keyboard shortcut (spreadsheet) — opens the Insert Function dialog */
+	previewSheetShortcutInsertFunction: "Insert function",
+	/** Keyboard shortcut (spreadsheet) — draws arrows from the cells the active cell's formula reads */
+	previewSheetShortcutTracePrecedents: "Trace precedents",
+	/** Keyboard shortcut (spreadsheet) — draws arrows to the formulas that read the active cell */
+	previewSheetShortcutTraceDependents: "Trace dependents",
+	/** Keyboard shortcut (spreadsheet) — removes the tracing arrows */
+	previewSheetShortcutRemoveArrows: "Remove arrows",
+	/** Keyboard shortcut (spreadsheet) — goes to the next cell holding an error */
+	previewSheetShortcutErrorChecking: "Error checking",
 	/** Keyboard shortcut (spreadsheet) — inserts a new sheet before the active one */
 	previewSheetShortcutNewSheet: "Insert sheet",
 	/** Keyboard shortcut (spreadsheet) — renames the active sheet */

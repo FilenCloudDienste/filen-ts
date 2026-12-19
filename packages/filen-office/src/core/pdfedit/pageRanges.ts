@@ -171,6 +171,24 @@ export function* pageRangesPages(ranges: readonly PageRange[]): Generator<number
 	}
 }
 
+// The 0-based indices of the pages `ranges` (1-based, in any order) hold in a document of `pageCount` pages, ascending
+// and distinct: pages past the last are left out, as are ranges that are not whole page numbers. A page set made before
+// the document was laid out (its page count unknown) is read against the count it has.
+export function pageRangeIndices(ranges: readonly PageRange[], pageCount: number): number[] {
+	const indices: number[] = []
+	const whole = ranges.filter(
+		range => Number.isSafeInteger(range.first) && Number.isSafeInteger(range.last) && range.first >= 1 && range.first <= range.last
+	)
+
+	for (const range of normalizePageRanges(whole)) {
+		const last = Math.min(range.last, pageCount)
+
+		for (let page = range.first; page <= last; page++) indices.push(page - 1)
+	}
+
+	return indices
+}
+
 // The canonical text of `ranges` ("1-3, 7, 10-12"), as a field shows it back.
 export function formatPageRanges(ranges: readonly PageRange[]): string {
 	return ranges

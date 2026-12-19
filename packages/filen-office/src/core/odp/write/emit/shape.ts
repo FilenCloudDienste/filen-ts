@@ -43,6 +43,10 @@ import { BOXED, LENGTHS, LINES, changedLengths, emuOf } from "./box"
 import { textScaleOf } from "../../../presentation/edit/apply/design"
 import { keptTextNames, odpKeptTextMarkup, odpResourceFill, odpResourceLine, odpScaledTextChanges, type KeptTextNames } from "./design"
 import { isRefused } from "../../../presentation/refusal"
+import { FORMULA_MEDIA_TYPE } from "../../../convert/text/odtMath"
+import { packagePart } from "../../read/fills"
+import { objectXml } from "./chart"
+import { formulaEquation, formulaObject, loneEquation } from "./formula"
 
 // A shape as ODF drawing markup (ODF 1.3 Part 3 §10.3 draw:frame, §10.6 draw:custom-shape, §10.4 shapes, §10.3.14
 // draw:g). A shape the source has is patched, never rewritten: its start tag keeps every attribute the edit did not
@@ -632,7 +636,28 @@ export class OdpShapeWriter {
 			if (geometry.enhanced !== undefined) replaced.set("draw:enhanced-geometry", geometry.enhanced)
 		} else mirrors = outline
 
-		if (aspects.text === true) {
+		// A formula frame's text is its object: a new one for a changed equation, its stale replacement picture gone;
+		// text that is no longer one equation alone turns it into a text frame.
+		const formula = aspects.text === true && name === "draw:frame" ? this.formulaChild(node) : undefined
+
+		if (formula !== undefined) {
+			const equation = loneEquation(shape.text)
+			const path = equation === undefined ? undefined : formulaObject(this.styles, this.context, equation, aspects.pristine)
+
+			if (isRefused(path)) return path
+
+			if (equation === undefined) {
+				const text = this.text(shape)
+
+				if (isRefused(text)) return text
+
+				replaced.set("draw:object", `<draw:text-box>${text}</draw:text-box>`)
+				replaced.set("draw:image", null)
+			} else if (path !== undefined) {
+				replaced.set("draw:object", objectXml(path))
+				replaced.set("draw:image", null)
+			}
+		} else if (aspects.text === true) {
 			const text = this.text(shape)
 
 			if (isRefused(text)) return text
@@ -1408,6 +1433,22 @@ export class OdpShapeWriter {
 		return markupOf(result)
 	}
 
+	// The draw:object of a frame showing a formula object (its manifest type), or undefined.
+	private formulaChild(node: number): number | undefined {
+		const fragment = this.fragment as Fragment
+		const document = fragment.document
+
+		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
+			if (fragment.name(child) !== "draw:object") continue
+
+			const path = packagePart(fragment.attributes(child).get("xlink:href"))
+
+			return path !== undefined && this.styles.env.context.mediaType(path) === FORMULA_MEDIA_TYPE ? child : undefined
+		}
+
+		return undefined
+	}
+
 	// --- Click action. ---
 
 	private actionChange(
@@ -1554,6 +1595,21 @@ export class OdpShapeWriter {
 
 		const box = placed(xfrm, m)
 		const held = boxMarkup(box)
+		const equation = box.flipH || box.flipV ? undefined : formulaEquation(shape)
+
+		// A text box of one equation alone: a frame showing a formula object of its own.
+		if (equation !== undefined) {
+			const path = formulaObject(this.styles, this.context, equation, undefined) ?? refused("failed", "a formula without its object")
+
+			if (isRefused(path)) return path
+
+			const style = this.newStyle(shape, true)
+
+			if (isRefused(style)) return style
+
+			return `<draw:frame${common}${style}${held}>${objectXml(path)}${listeners}${alt}</draw:frame>`
+		}
+
 		const text = shape.text === undefined ? "" : this.text(shape)
 
 		if (isRefused(text)) return text

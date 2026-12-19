@@ -35,6 +35,7 @@ import type { NewList } from "../edit/formats"
 import { listPictures } from "../edit/listLibrary"
 import type { DocxEditorSession } from "../edit/session"
 import { writtenLinkTarget } from "../edit/commands/insert"
+import { mergeSavedDoc } from "../fields/merge"
 import type { StoryPart } from "../model/index"
 import type { DocxPackage } from "../package"
 import { DocxSaveError, DocxVerifyError } from "./failure"
@@ -116,6 +117,16 @@ export interface DocxChanges extends DocxPartChanges {
 	readonly removed: readonly { readonly part: StoryPart; readonly from: number; readonly to: number }[]
 	// A story part's root start tag as written, where it declares namespaces the source's does not.
 	readonly roots: ReadonlyMap<StoryPart, string>
+	// Children of story parts' roots that are no stories, written anew (RootChild): the source bytes each takes the
+	// place of (none, inserted) and its new bytes (none, taken out).
+	readonly children?: readonly RootChildChange[]
+}
+
+export interface RootChildChange {
+	readonly part: StoryPart
+	readonly from: number
+	readonly to: number
+	readonly bytes: Uint8Array
 }
 
 export interface DocxPrepareOptions {
@@ -336,7 +347,8 @@ async function unreferencedParts(
 // Pieces gathered between looks at the clock.
 const GATHER_STEP = 16_384
 
-// A source range a part is written without (a removed container), or its root start tag written anew.
+// A source range a part is written without (a removed container), or written anew (its root start tag, a root
+// child that is no story).
 interface Replaced {
 	readonly from: number
 	readonly to: number
@@ -350,14 +362,14 @@ interface Replaced {
 async function assemble(
 	part: StoryPart,
 	drafted: readonly DraftedStory[],
-	cuts: readonly { readonly from: number; readonly to: number }[],
+	cuts: readonly { readonly from: number; readonly to: number; readonly bytes?: Uint8Array }[],
 	open: string | undefined,
 	clock: SliceClock | undefined
 ): Promise<{ bytes: BytePieces; stories: StoryChange[] }> {
 	const document = part.document
 	const source = document.bytes
 	const root = document.documentElement()
-	const replaced: Replaced[] = cuts.map(cut => ({ ...cut, bytes: new Uint8Array() }))
+	const replaced: Replaced[] = cuts.map(cut => ({ from: cut.from, to: cut.to, bytes: cut.bytes ?? new Uint8Array() }))
 
 	if (open !== undefined) replaced.push({ from: document.start(root), to: document.openEnd(root), bytes: encodeUtf8(open) })
 	// A self-closing root opened (`open`, the whole root) for new stories: closed after them.
@@ -429,8 +441,9 @@ export async function serializeDocx(input: DocxSaveInput, options: DocxPrepareOp
 	const slicing = options.slicing
 	const clock = slicing === undefined ? undefined : sliceClock(slicing)
 	const writable = input.sessions.filter(session => !session.readOnly)
-	// What the save writes is the documents as they are now, whatever happens between slices.
-	const current = writable.map(session => input.docs?.get(session) ?? session.state.doc)
+	// What the save writes is the documents as they are now, whatever happens between slices (merge fields with
+	// their names while a recipient's record is previewed).
+	const current = writable.map(session => mergeSavedDoc(input.docs?.get(session) ?? session.state.doc, context))
 	const added = context.newStories
 	const sessions = writable
 	const docs = current
@@ -1059,7 +1072,7 @@ export async function serializeDocx(input: DocxSaveInput, options: DocxPrepareOp
 	}
 
 	// Source containers taken out of their part: a story of theirs is not written.
-	const cuts = new Map<StoryPart, { from: number; to: number }[]>()
+	const cuts = new Map<StoryPart, { from: number; to: number; bytes?: Uint8Array }[]>()
 	const removed: { part: StoryPart; from: number; to: number }[] = []
 
 	// What the stories hold of note references, read in slices before notes that lost every reference go (a
@@ -1095,6 +1108,29 @@ export async function serializeDocx(input: DocxSaveInput, options: DocxPrepareOp
 					)
 				}
 			}
+		}
+	}
+
+	const children: RootChildChange[] = []
+
+	for (const contributor of contributors) {
+		for (const child of contributor.rootChildren?.(parts, { sessions: kept, docs: keptDocs }) ?? []) {
+			const { part, node } = child
+			const document = part.document
+
+			if (node < 0 || node >= document.count || document.parent(node) !== document.documentElement())
+				throw new DocxWriteError("unsupported", `A rewritten element of ${part.name} is not a child of its root`)
+
+			const from = document.start(node)
+			const change = { part, from, to: child.before === true ? from : document.end(node), bytes: encodeUtf8(child.markup) }
+			const list = cuts.get(part)
+
+			if (list?.some(other => other.from < change.to && change.from < other.to) === true)
+				throw new DocxWriteError("unsupported", `Rewritten elements of ${part.name} overlap`)
+			if (list === undefined) cuts.set(part, [change])
+			else list.push(change)
+
+			children.push(change)
 		}
 	}
 
@@ -1297,7 +1333,8 @@ export async function serializeDocx(input: DocxSaveInput, options: DocxPrepareOp
 		numIds: numbering.numIds,
 		stories: discarded.size === 0 ? stories : stories.filter(story => stays(story.part.name)),
 		removed: discarded.size === 0 ? removed : removed.filter(cut => stays(cut.part.name)),
-		roots: discarded.size === 0 ? roots : new Map([...roots].filter(([part]) => stays(part.name)))
+		roots: discarded.size === 0 ? roots : new Map([...roots].filter(([part]) => stays(part.name))),
+		...(children.length === 0 ? {} : { children: discarded.size === 0 ? children : children.filter(child => stays(child.part.name)) })
 	}
 }
 

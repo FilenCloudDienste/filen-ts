@@ -36,7 +36,8 @@ import {
 import type { StoryPart } from "../../core/docx/model/index"
 import { viewable } from "../../core/docx/objects/images"
 import { pageObjects } from "../../core/docx/layout/turns"
-import type { DrawingList } from "../../core/drawingml/index"
+import { TextEffectTables } from "../../core/docx/layout/textEffects"
+import { drawingDataOf, type DrawingList } from "../../core/drawingml/index"
 import { textFaces } from "../../core/drawingml/paintShared"
 import {
 	FontManager,
@@ -50,13 +51,22 @@ import {
 	type FontRequest
 } from "../../core/fonts/index"
 import { OpcError, SliceClock, ZipError, type ByteSource, type ContentTypes, type OpcPackage, type Slicing } from "../../core/opc/index"
-import { LINE_FLOATS, LINE_INTS, LineInt, SMALL_CAPS_SCALE, type HyphenationLibrary, type TextMeasurer } from "../../core/text/index"
+import {
+	LINE_FLOATS,
+	LINE_INTS,
+	LineInt,
+	SMALL_CAPS_SCALE,
+	type HyphenationLibrary,
+	type StyleTable,
+	type TextMeasurer
+} from "../../core/text/index"
 import { XmlError, type XmlDocument } from "../../core/xml/index"
 import { odfEncryptionReadable } from "../../core/odf/encryption"
 import type { OdtDocxOpenResult, OdtTranslateOptions } from "../../core/odt/index"
-import { collectAnnotations } from "./annotate"
+import { collectAnnotations, collectPdfMarkup } from "./annotate"
 import type { DocxPdfLive } from "./pdfSnapshot"
-import type { DocxAnnotations } from "./annotations"
+import type { DocxAnnotations, DocxMarkupInfo } from "./annotations"
+import { changeBarRgb } from "../../core/docx/pdf/review"
 import { encryptedPackageVerdict } from "../encryption/sealedPackage"
 import { DocxFinder, type FindablePage } from "./find"
 import { bookmarkIndex, linkMapParagraph, paragraphLinks, paragraphOf, sourceLinkMap, type LinkRange } from "./links"
@@ -73,6 +83,7 @@ import {
 	type DocxOpenOptions,
 	type DocxPageData,
 	type DocxSessionApi,
+	type DocxTextPaints,
 	type DocxTextStyle,
 	type DrawingData
 } from "./protocol"
@@ -227,25 +238,8 @@ interface DrawingFonts {
 }
 
 function drawingData(list: DrawingList, transfer: ArrayBuffer[], fonts?: DrawingFonts): DrawingData {
-	const compact = list.compact()
-	const data: DrawingData = {
-		width: compact.width,
-		height: compact.height,
-		commands: compact.commands,
-		coords: compact.coords,
-		itemCount: compact.itemCount,
-		itemFloats: compact.itemFloats,
-		itemInts: compact.itemInts,
-		paints: compact.paints,
-		strokes: compact.strokes,
-		images: compact.images,
-		texts: compact.texts,
-		shadows: compact.shadows,
-		...(compact.itemClips === null ? {} : { clips: compact.clips, itemClips: compact.itemClips }),
-		...(compact.itemEffects === null ? {} : { elementEffects: compact.elementEffects, itemEffects: compact.itemEffects }),
-		...(fonts === undefined ? {} : { textFonts: fonts.textFonts, runFonts: fonts.runFonts }),
-		...(compact.background === undefined ? {} : { background: compact.background })
-	}
+	const data: DrawingData =
+		fonts === undefined ? drawingDataOf(list) : { ...drawingDataOf(list), textFonts: fonts.textFonts, runFonts: fonts.runFonts }
 
 	for (const array of [
 		data.commands,
@@ -349,6 +343,10 @@ export class DocxEngine implements DocxSessionApi {
 	private shippedStyles = 0
 	private shippedDecorations = 0
 	private shippedLinks = 0
+	// Runs' Word text effects, as the styles index them, and how much of each table was sent.
+	private readonly textEffects = new TextEffectTables()
+	private readonly shippedTextPaints = [0, 0, 0]
+	private shippedPageColor = ""
 
 	// The model the layout reads when editing (overlay parts of edited blocks included).
 	private layoutModel: DocxModel | undefined = undefined
@@ -602,8 +600,12 @@ export class DocxEngine implements DocxSessionApi {
 			if (page !== undefined) pages.push(this.pageData(page, transfer))
 		}
 
-		if (pages.length === 0 && !final) return
+		const pageColor = layout.pageColor()
 
+		// A page colour edit is shipped with the pages it lays out again, or alone.
+		if (pages.length === 0 && !final && pageColor === this.shippedPageColor) return
+
+		this.shippedPageColor = pageColor
 		this.flushFaces()
 
 		const styles = this.newStyles(layout)
@@ -614,8 +616,21 @@ export class DocxEngine implements DocxSessionApi {
 		const links = this.links.slice(this.shippedLinks)
 
 		this.shippedLinks = this.links.length
+
+		const textPaints = this.newTextPaints()
+
 		this.emit(
-			{ type: "pages", pages, styles, decorations, links, final: final && layout.final, pageCount: layout.pages.length },
+			{
+				type: "pages",
+				pages,
+				styles,
+				decorations,
+				links,
+				...(textPaints === undefined ? {} : { textPaints }),
+				pageColor,
+				final: final && layout.final,
+				pageCount: layout.pages.length
+			},
 			transfer
 		)
 	}
@@ -638,6 +653,24 @@ export class DocxEngine implements DocxSessionApi {
 		}
 
 		this.emit({ type: "fonts", faces }, transfer)
+	}
+
+	// The text paint table entries added since the last call; undefined for none.
+	private newTextPaints(): DocxTextPaints | undefined {
+		const tables = this.textEffects
+		const [paints = 0, strokes = 0, effects = 0] = this.shippedTextPaints
+
+		if (paints === tables.paints.length && strokes === tables.strokes.length && effects === tables.textEffects.length) return undefined
+
+		this.shippedTextPaints[0] = tables.paints.length
+		this.shippedTextPaints[1] = tables.strokes.length
+		this.shippedTextPaints[2] = tables.textEffects.length
+
+		return {
+			paints: tables.paints.slice(paints),
+			strokes: tables.strokes.slice(strokes),
+			textEffects: tables.textEffects.slice(effects)
+		}
 	}
 
 	private newStyles(layout: DocumentLayout): DocxTextStyle[] {
@@ -669,7 +702,8 @@ export class DocxEngine implements DocxSessionApi {
 				author: info[id]?.author ?? 0,
 				...(run?.vanish === true || run?.specVanish === true ? { hidden: true as const } : {}),
 				...(effect === undefined || effect === 0 ? {} : { effect }),
-				...(emphasis === undefined || emphasis === 0 ? {} : { emphasis })
+				...(emphasis === undefined || emphasis === 0 ? {} : { emphasis }),
+				...this.textEffects.fields(run?.textEffects)
 			})
 		}
 
@@ -915,7 +949,12 @@ export class DocxEngine implements DocxSessionApi {
 
 			if (result === undefined || result.kind !== "drawing") return { kind: "placeholder", id, reason: result?.reason ?? "missing" }
 
-			return { kind: "drawing", id, drawing: drawingData(result.list, transfer, await this.drawingFonts(result.list)) }
+			return {
+				kind: "drawing",
+				id,
+				drawing: drawingData(result.list, transfer, await this.drawingFonts(result.list)),
+				...(result.approximated === undefined ? {} : { approximated: result.approximated })
+			}
 		}
 
 		if (kind === ObjectKind.MATH) {
@@ -950,13 +989,21 @@ export class DocxEngine implements DocxSessionApi {
 						? drawingAltText(reader, drawingInfo.docPr)
 						: vmlAltText(reader, vmlInfo?.shape ?? -1)
 
+			// The drawing's own approximations, then its text box's warp, which layout draws.
+			const boxWarp = kind === ObjectKind.DRAWING ? table.warpApproximation(id) : undefined
+			const approximated = [
+				...("approximated" in result && result.approximated !== undefined ? result.approximated : []),
+				...(boxWarp === undefined ? [] : [boxWarp])
+			]
+
 			return {
 				kind: "drawing",
 				id,
 				drawing: drawingData(result.list, transfer, await this.drawingFonts(result.list)),
 				...(alt === "" ? {} : { alt }),
 				...("effects" in result && result.effects !== undefined ? { effects: result.effects } : {}),
-				...("lostEffects" in result && result.lostEffects !== undefined ? { lostEffects: result.lostEffects } : {})
+				...("lostEffects" in result && result.lostEffects !== undefined ? { lostEffects: result.lostEffects } : {}),
+				...(approximated.length === 0 ? {} : { approximated })
 			}
 		}
 
@@ -1189,10 +1236,11 @@ export class DocxEngine implements DocxSessionApi {
 	}
 
 	// What a PDF export reads (dom/docx/pdfSnapshot.ts): the document as laid out, while the model is held (a
-	// retained engine, or a viewer's before its release). Undefined before the layout starts or once closed.
-	pdfSource(): DocxPdfLive | undefined {
+	// retained engine, or a viewer's before its release), with what review mode `shown` marks (comments as notes,
+	// change bars) where the document has any. Undefined before the layout starts or once closed.
+	pdfSource(shown?: DocxMarkupInfo): DocxPdfLive | undefined {
 		const model = this.layoutModel ?? this.model
-		const { layout, fonts, resolver, store, pkg } = this
+		const { layout, fonts, resolver, store, pkg, view } = this
 
 		if (
 			this.closed ||
@@ -1211,11 +1259,12 @@ export class DocxEngine implements DocxSessionApi {
 			fonts,
 			resolver,
 			store,
-			view: this.view,
+			view,
 			objects: ids => this.objects(ids),
 			// The export reads the pictures as it paints their pages, and may outlive the engine and this layout: the
 			// reader holds only the package and the editor's media store, never the engine or a model.
-			media: mediaReader(pkg, this.layoutModel?.pendingMedia)
+			media: mediaReader(pkg, this.layoutModel?.pendingMedia),
+			...(markupReader(model, view, layout.styles, shown) ?? {})
 		}
 	}
 
@@ -1280,6 +1329,28 @@ export class DocxEngine implements DocxSessionApi {
 const NO_FLOATS = new Float32Array(0)
 const NO_INTS = new Int32Array(0)
 const NO_KINDS = new Uint8Array(0)
+
+// The markup review mode `shown` adds to a PDF (DocxPdfLive.markup), placed on the pages the snapshot reads: only
+// where the document has comments or tracked changes the mode marks, as the snapshot keeps every page for it.
+function markupReader(
+	model: DocxModel,
+	view: RevisionView,
+	styles: StyleTable,
+	shown: DocxMarkupInfo | undefined
+): Pick<DocxPdfLive, "markup"> | undefined {
+	if (shown === undefined) return undefined
+
+	const want = {
+		comments: shown.comments && model.comments.length > 0,
+		bars: shown.changeBars && model.parts.some(part => part.revisions.count > 0)
+	}
+
+	if (!want.comments && !want.bars) return undefined
+
+	return {
+		markup: { kind: "pages", barColor: changeBarRgb(shown), read: pages => collectPdfMarkup(model, pages, view, want, styles) }
+	}
+}
 
 // The renderer's stand-in for an evicted page: where it goes and its size, nothing to draw (shared empty arrays, never
 // transferred).

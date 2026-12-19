@@ -8,6 +8,9 @@
 //   text rectangle  "l t r b", or empty for the whole shape
 //   paths           "P flags w h" opens a path (w, h 0 when absent), then commands:
 //                   "M x y", "L x y", "A wR hR stAng swAng", "Q x1 y1 x2 y2", "C x1 y1 x2 y2 x3 y3", "Z"
+//   adjust handles  optional (§20.1.9.1 a:ahLst), each "X refX refY minX maxX minY maxY posX posY" (ahXY) or
+//                   "R refR refAng minR maxR minAng maxAng posX posY" (ahPolar): refs are the names of the guides
+//                   the handle sets, the rest arguments; "_" for an attribute the handle does not have
 // An argument is a decimal literal or a slot reference: letters, the first from [A-Za-z] and the rest from
 // [A-Za-z0-9], read as a number in base 52/62. Slots number the built-in guides, then the adjust values,
 // then the guides.
@@ -179,6 +182,24 @@ export const GEOM_COMMAND_LETTERS = "PMLAQCZ"
 // Arguments per command (PATH: flags, w, h).
 export const GEOM_COMMAND_ARITY: readonly number[] = [3, 2, 2, 4, 4, 6, 0]
 
+// An argument a handle does not have (no limit on that side).
+export const NO_ARGUMENT = -0x80000000
+// The token of an absent handle attribute.
+const ABSENT = "_"
+
+// An adjust handle (§20.1.9.3 ahPolar, §20.1.9.14 ahXY).
+export interface GeometryHandle {
+	readonly polar: boolean
+	// gdRefX and gdRefY (polar: gdRefR and gdRefAng): the guides the handle sets, "" for none.
+	readonly refs: readonly [string, string]
+	// minX, maxX, minY, maxY (polar: minR, maxR, minAng, maxAng), then pos x and y: arguments, NO_ARGUMENT where
+	// absent.
+	readonly args: Int32Array
+}
+
+// Tokens per encoded handle.
+export const HANDLE_TOKENS = 9
+
 // A compiled geometry. Arguments are slot indices (>= 0) or -(1 + index) into `literals`.
 export interface GeometryProgram {
 	readonly adjustNames: readonly string[]
@@ -192,6 +213,8 @@ export interface GeometryProgram {
 	// Commands with their arguments inline: code, args...; PATH's flags/w/h are literals.
 	readonly paths: Int32Array
 	readonly literals: Float64Array
+	// Adjust handles in a:ahLst order.
+	readonly handles: readonly GeometryHandle[]
 }
 
 const FIRST_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -331,6 +354,26 @@ export function parseProgram(encoded: string): GeometryProgram {
 		k += 1 + arity
 	}
 
+	const handleTokens = tokens(sections[4])
+	const handles: GeometryHandle[] = []
+
+	for (let k = 0; k + HANDLE_TOKENS <= handleTokens.length; k += HANDLE_TOKENS) {
+		const kind = handleTokens[k]
+
+		if (kind !== "X" && kind !== "R") break
+
+		const ref = (token: string | undefined): string => (token === undefined || token === ABSENT ? "" : token)
+		const args = new Int32Array(6)
+
+		for (let a = 0; a < 6; a++) {
+			const token = handleTokens[k + 3 + a]
+
+			args[a] = token === ABSENT ? NO_ARGUMENT : argument(token)
+		}
+
+		handles.push({ polar: kind === "R", refs: [ref(handleTokens[k + 1]), ref(handleTokens[k + 2])], args })
+	}
+
 	return {
 		adjustNames,
 		adjustDefaults: Float64Array.from(adjustDefaults),
@@ -339,6 +382,24 @@ export function parseProgram(encoded: string): GeometryProgram {
 		guideCount: guides.length / 4,
 		rect,
 		paths: Int32Array.from(paths),
-		literals: Float64Array.from(pool.values)
+		literals: Float64Array.from(pool.values),
+		handles
 	}
+}
+
+// One handle's tokens: refs as names or "_", the limits and the position as `argument` gives them ("_" for absent).
+export function encodeHandle(
+	polar: boolean,
+	refs: readonly [string | undefined, string | undefined],
+	limits: readonly (string | undefined)[],
+	pos: readonly [string, string]
+): string {
+	return [
+		polar ? "R" : "X",
+		refs[0] ?? ABSENT,
+		refs[1] ?? ABSENT,
+		...[0, 1, 2, 3].map(index => limits[index] ?? ABSENT),
+		pos[0],
+		pos[1]
+	].join(" ")
 }

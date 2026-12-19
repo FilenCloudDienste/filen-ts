@@ -1,3 +1,4 @@
+import { elementEffectCounts, elementEffectSplits, type ItemRange } from "../../core/drawingml/canvasEffects"
 import { paintDrawingPdf, pictureKey, pictureSource } from "../../core/drawingml/pdf"
 import {
 	ITEM_FLOATS,
@@ -10,7 +11,7 @@ import {
 	type DrawingImage
 } from "../../core/drawingml/index"
 import { DocxPagePainter, type DocxPdfRefusal, type PagePaintContext } from "../../core/docx/pdf/paint"
-import type { DocxPdfDocument, DocxPdfLinkTarget, DocxPdfRole, DocxPdfStyle } from "../../core/docx/pdf/types"
+import type { DocxPdfDocument, DocxPdfLinkTarget, DocxPdfObject, DocxPdfRole, DocxPdfStyle } from "../../core/docx/pdf/types"
 import type { DocxLinkTarget, DocxTextStyle } from "../../core/docx/layout/index"
 import { NO_HINTS, SUBSTITUTIONS, fallbackFor, type BundledFamily } from "../../core/fonts/substitutes"
 import { readSfnt } from "../../core/fonts/sfnt"
@@ -21,6 +22,7 @@ import {
 	PdfWriteError,
 	PdfWriter,
 	type Matrix,
+	type PdfAConformance,
 	type PdfAbortSignal,
 	type PdfDecodedImage,
 	type PdfDeflate,
@@ -43,12 +45,12 @@ import {
 	type NotesPageExport,
 	type SlideExport
 } from "../../core/presentation/pages"
-import { PICTURE_BULLET_OBJECT, bulletImage, toDocxPdfPage } from "../../core/presentation/text/page"
+import { MATH_OBJECT, PICTURE_BULLET_OBJECT, bulletImage, toDocxPdfPage } from "../../core/presentation/text/page"
 import type { Slicing } from "../../core/slicing"
 import { FRAGMENT_INTS, FRAGMENT_KIND_MASK, FragmentInt, FragmentKind } from "../../core/text/index"
 import type { DocxFontFace } from "../docx/protocol"
 import { MAX_SVG_SIDE } from "./svgPort"
-import { isOuterEffect, outerEffectsBox } from "./thumbs"
+import { EFFECTS_PIXELS_PER_PX, finishDigest, layerEffectCounts, outerEffectsBox, visibleDigest } from "./thumbs"
 
 // A deck as a tagged PDF (PDF 1.7, ISO 14289-1 PDF/UA-1): slides one per page, notes pages, or handouts, each page
 // written as it is painted. A slide is its background, then each layer: its drawing by paintDrawingPdf under the
@@ -71,6 +73,8 @@ export interface PresentationPdfOptions {
 	readonly lang: string
 	// AES-256 under the source's password, made where the password is (the presentation worker).
 	readonly securityKey?: PdfSecurityKey
+	// An archival PDF/A file (not with `securityKey`: a PDF/A file cannot be encrypted).
+	readonly pdfa?: PdfAConformance
 	readonly deterministic?: boolean
 	readonly signal?: PdfAbortSignal
 	readonly slicing?: Slicing
@@ -90,11 +94,13 @@ export interface PresentationPdfSources {
 	// A layer's outer effects (shadow, glow, reflection) drawn alone as straight RGBA, at most `pixelsPerPx` pixels per
 	// slide px, over `box` (slide px, within the slide of `size`): the PDF has no blur of its own. Asked only where
 	// some of them reach the slide (outerEffectsBox); undefined where they cannot be drawn. Without it, they are left
-	// out (and counted).
+	// out (and counted). With `items`, only the nested elements' whose effects open there, the layer's own with the
+	// first item (rasterizeLayerEffects).
 	effects?(
 		layer: SlideLayer,
 		size: { readonly width: number; readonly height: number },
-		pixelsPerPx: number
+		pixelsPerPx: number,
+		items?: ItemRange
 	): Promise<PresentationPdfEffects | undefined>
 }
 
@@ -134,8 +140,6 @@ const ALLOWED_SCHEMES = /^(?:https?:|mailto:)/iu
 // pictures), its side rounded up to a step so near sizes share one raster, and at most the page rasteriser's side.
 const SVG_PIXELS_PER_PX = 2
 const SVG_SIDE_STEP = 128
-// A shape's outer effects are drawn at 2 pixels per px of the page they land on, as SVG pictures.
-const EFFECT_PIXELS_PER_PX = 2
 
 const PARAGRAPH: DocxPdfRole = { kind: "paragraph", level: 0, list: -1, cells: [] }
 const HEADING: DocxPdfRole = { kind: "heading", level: 1, list: -1, cells: [] }
@@ -231,6 +235,16 @@ export class PresentationPdf {
 	private readonly unwritten = new Set<string>()
 	// A layer's outer effects as drawn for this export, by what they are drawn from (effectsKey).
 	private readonly effectRasters = new Map<string, EffectsRaster>()
+	// The last layer's effectsKey, for the item ranges its splits ask about: its drawing is hashed once.
+	private lastEffectsKey:
+		| {
+				readonly layer: SlideLayer
+				readonly width: number
+				readonly height: number
+				readonly pixelsPerPx: number
+				readonly key: string
+		  }
+		| undefined
 	// SVG pictures by part: the largest raster made so far (its side in pixels) and its image.
 	private readonly svgs = new Map<string, { readonly side: number; readonly image: Promise<PdfImage | undefined> }>()
 	// The page px the drawing being painted puts each SVG part at, on its longer side.
@@ -272,6 +286,7 @@ export class PresentationPdf {
 				...(options.properties === undefined ? {} : { properties: options.properties }),
 				lang: options.lang,
 				...(options.securityKey === undefined ? {} : { securityKey: options.securityKey }),
+				...(options.pdfa === undefined ? {} : { pdfa: options.pdfa }),
 				...(options.signal === undefined ? {} : { signal: options.signal }),
 				...(options.slicing === undefined ? {} : { slicing: options.slicing }),
 				...(options.deflate === undefined ? {} : { deflate: options.deflate }),
@@ -461,7 +476,9 @@ export class PresentationPdf {
 				continue
 			}
 
-			await this.layer(page, layer, slide.kinds[k] ?? "content", placement, slide)
+			if (layer.effectsOnly === true) await this.effects(page, layer, placement, render.background)
+			else await this.layer(page, layer, slide.kinds[k] ?? "content", placement, slide)
+
 			await this.writer.yieldIfDue()
 		}
 
@@ -475,19 +492,23 @@ export class PresentationPdf {
 		const text = layer.text
 		const alt = layer.alt?.trim() ?? ""
 		const figure = kind !== "art" && (kind === "picture" || text === undefined) && alt.length > 0
+		const size = slide.render.background
+		// Where a nested element's effects open past the first item: each split's raster goes between the vectors
+		// before and after it, as the canvas draws them over what precedes them.
+		const splits = elementEffectSplits(layer.drawing)
 
-		await this.effects(page, layer, placement, slide.render.background)
+		await this.effects(page, layer, placement, size, splits[0])
 
 		if (figure) {
 			const node = this.writer.open("Figure", { alt, bbox: mapBox(matrix, 0, 0, layer.drawing.width, layer.drawing.height) })
 
 			page.beginContent(node)
-			await this.drawing(page, layer.drawing, matrix)
+			await this.splitDrawing(page, layer, matrix, placement, size, splits)
 			page.endContent()
 			this.writer.close(node)
 		} else {
 			page.beginArtifact({ type: kind === "art" ? "Background" : "Layout" })
-			await this.drawing(page, layer.drawing, matrix)
+			await this.splitDrawing(page, layer, matrix, placement, size, splits)
 			page.endArtifact()
 		}
 
@@ -497,46 +518,89 @@ export class PresentationPdf {
 		this.action(page, layer, matrix, slide.render.ref)
 	}
 
-	// A layer's shape effects under it: the outer ones (its drawing's shadow, glow, reflection, further shadows) as the
-	// source's raster of them, an artifact; what is not drawn is counted.
+	// A layer's shape effects under it: the outer ones (its drawing's shadow, glow, reflection, further shadows, and its
+	// nested elements' that open before item `split`) as the source's raster of them, an artifact; what is not drawn is
+	// counted.
 	private async effects(
 		page: PdfPage,
 		layer: SlideLayer,
 		placement: Matrix,
-		size: { readonly width: number; readonly height: number }
+		size: { readonly width: number; readonly height: number },
+		split?: number
 	): Promise<void> {
-		const effects = layer.effects ?? []
-		// The first outer shadow is the drawing's own (paintDrawingPdf draws no shadow).
-		const carried = layer.drawing.shadows.length > 0 ? 1 : 0
+		// The first outer shadow is the drawing's own (paintDrawingPdf draws no shadow); nested elements' effects opening
+		// at a split are drawn with it (splitDrawing).
+		const { outer, other } = layerEffectCounts(layer, split)
+		let left = other
 
-		if (effects.length === 0 && carried === 0) return
+		if (outer === 0 && other === 0) return
 
-		const outer = effects.filter(isOuterEffect).length + carried
-		let left = effects.length + carried - outer
+		const items = split === undefined ? undefined : { start: 0, end: split }
 
-		if (outer > 0 && !(await this.outerEffects(page, layer, placement, size))) left += outer
+		if (outer > 0 && !(await this.outerEffects(page, layer, placement, size, items, true))) left += outer
 		if (left > 0) this.refuse("untranslated", left)
 	}
 
-	// Whether the layer's outer effects are drawn (placed when anything of them shows): nothing to draw where none of
-	// them reaches the slide; else the source's raster of them, made once per export for the same art (a master's
-	// shadowed logo on every slide).
+	// A layer's drawing as vectors, split at `splits` (elementEffectSplits): the raster of the nested elements' effects
+	// that open at a split goes between the items before and after it, in the marked content open around the drawing.
+	private async splitDrawing(
+		page: PdfPage,
+		layer: SlideLayer,
+		matrix: Matrix,
+		placement: Matrix,
+		size: { readonly width: number; readonly height: number },
+		splits: readonly number[]
+	): Promise<void> {
+		const drawing = layer.drawing
+
+		if (splits.length === 0) {
+			await this.drawing(page, drawing, matrix)
+
+			return
+		}
+
+		// Measured once for every range.
+		this.measureSvgs(drawing, matrix)
+
+		let start = 0
+
+		for (let k = 0; k < splits.length; k++) {
+			const split = splits[k] ?? drawing.itemCount
+			const items = { start: split, end: splits[k + 1] ?? drawing.itemCount }
+
+			await this.drawing(page, drawing, matrix, { start, end: split }, true)
+
+			const outer = elementEffectCounts(drawing, items).outer
+
+			if (outer > 0 && !(await this.outerEffects(page, layer, placement, size, items, false))) this.refuse("untranslated", outer)
+
+			start = split
+		}
+
+		await this.drawing(page, drawing, matrix, { start, end: drawing.itemCount }, true)
+	}
+
+	// Whether the layer's outer effects are drawn (placed when anything of them shows; an artifact of its own when
+	// `artifact`): nothing to draw where none of them reaches the slide; else the source's raster of them, made once
+	// per export for the same art (a master's shadowed logo on every slide). With `items`, rasterizeLayerEffects's.
 	private async outerEffects(
 		page: PdfPage,
 		layer: SlideLayer,
 		placement: Matrix,
-		size: { readonly width: number; readonly height: number }
+		size: { readonly width: number; readonly height: number },
+		items: ItemRange | undefined,
+		artifact: boolean
 	): Promise<boolean> {
-		if (outerEffectsBox(layer, size) === undefined) return true
+		if (outerEffectsBox(layer, size, items) === undefined) return true
 		// No source draws them (a realm without a canvas): nothing to key, the layer's drawing is never hashed.
 		if (this.sources.effects === undefined) return false
 
-		const pixelsPerPx = EFFECT_PIXELS_PER_PX * scaleOf(placement)
-		const key = effectsKey(layer, size, pixelsPerPx)
+		const pixelsPerPx = EFFECTS_PIXELS_PER_PX * scaleOf(placement)
+		const key = `${this.effectsKeyOf(layer, size, pixelsPerPx)}:${items === undefined ? "" : `${String(items.start)}-${String(items.end)}`}`
 		let made = this.effectRasters.get(key)
 
 		if (made === undefined) {
-			made = await this.effectsRaster(layer, size, pixelsPerPx)
+			made = await this.effectsRaster(layer, size, pixelsPerPx, items)
 			this.effectRasters.set(key, made)
 		}
 
@@ -549,23 +613,39 @@ export class PresentationPdf {
 			return true
 		}
 
-		page.beginArtifact({ type: "Layout" })
+		if (artifact) page.beginArtifact({ type: "Layout" })
+
 		page.saveState()
 		page.concat(placement)
 		page.drawImage(made.image, made.box.x, made.box.y, made.box.width, made.box.height)
 		page.restoreState()
-		page.endArtifact()
+
+		if (artifact) page.endArtifact()
 
 		return true
+	}
+
+	private effectsKeyOf(layer: SlideLayer, size: { readonly width: number; readonly height: number }, pixelsPerPx: number): string {
+		const last = this.lastEffectsKey
+
+		if (last?.layer === layer && last.width === size.width && last.height === size.height && last.pixelsPerPx === pixelsPerPx)
+			return last.key
+
+		const key = effectsKey(layer, size, pixelsPerPx)
+
+		this.lastEffectsKey = { layer, width: size.width, height: size.height, pixelsPerPx, key }
+
+		return key
 	}
 
 	// The source's raster of a layer's outer effects, written to the PDF.
 	private async effectsRaster(
 		layer: SlideLayer,
 		size: { readonly width: number; readonly height: number },
-		pixelsPerPx: number
+		pixelsPerPx: number,
+		items: ItemRange | undefined
 	): Promise<EffectsRaster> {
-		const made = await this.sources.effects?.(layer, size, pixelsPerPx)
+		const made = await this.sources.effects?.(layer, size, pixelsPerPx, items)
 
 		if (made === undefined) return "undrawn"
 
@@ -773,14 +853,16 @@ export class PresentationPdf {
 		})
 	}
 
-	private async drawing(page: PdfPage, drawing: DrawingData, matrix: Matrix): Promise<void> {
-		if (drawing.itemCount <= 0) return
+	// `measured`: measureSvgs already ran for this drawing and matrix (a split drawing's ranges).
+	private async drawing(page: PdfPage, drawing: DrawingData, matrix: Matrix, items?: ItemRange, measured = false): Promise<void> {
+		if (drawing.itemCount <= 0 || (items !== undefined && items.end <= items.start)) return
 
-		this.measureSvgs(drawing, matrix)
+		if (!measured) this.measureSvgs(drawing, matrix)
 		await paintDrawingPdf(
 			{ page, fonts: this.fonts, image: (image, size) => this.image(image, size), defaultFamily: DRAWING_FAMILY },
 			drawing,
-			matrix
+			matrix,
+			items
 		)
 	}
 
@@ -1037,14 +1119,20 @@ export class PresentationPdf {
 
 		const layer = this.texts++
 		const base = toDocxPdfPage(text)
-		const page = { ...base, roles, keys: base.keys.map(key => `t${String(layer)}:${key}`) }
+		const equations = pdfEquations(text)
+		const page = {
+			...base,
+			...(equations === undefined ? {} : { objectInts: equations.ints }),
+			roles,
+			keys: base.keys.map(key => `t${String(layer)}:${key}`)
+		}
 		const doc: DocxPdfDocument = {
 			pages: [page],
 			styles,
 			faces: [],
 			decorations: text.decorations,
 			links: this.links(text.links, from),
-			objects: new Map(),
+			objects: equations?.objects ?? new Map(),
 			media: new Map(),
 			destinations: new Map(),
 			outline: [],
@@ -1141,6 +1229,35 @@ export class PresentationPdf {
 			page.endArtifact()
 		}
 	}
+}
+
+// A text page's equations as the docx painter's math objects (drawn as a Formula with its text as alternate
+// description) in their text's colour (0xRRGGBB), and the page's object ints with every other object's id cleared
+// (picture bullets are drawn apart); an equation without a fill is not drawn, as on the slide.
+function pdfEquations(text: TextPage): { readonly ints: Int32Array; readonly objects: Map<number, DocxPdfObject> } | undefined {
+	const maths = text.maths
+	const data = text.page
+
+	if (maths === undefined) return undefined
+
+	const ints = Int32Array.from(data.objectInts)
+	const objects = new Map<number, DocxPdfObject>()
+
+	for (let k = 0; k < data.objectCount; k++) {
+		const id = ints[k * 3] ?? -1
+		const math = data.objectKinds[k] === MATH_OBJECT ? maths[id] : undefined
+		const color = math === undefined || math.color === "" ? Number.NaN : Number.parseInt(math.color, 16)
+
+		if (math === undefined || !Number.isFinite(color)) {
+			ints[k * 3] = -1
+
+			continue
+		}
+
+		objects.set(id, { kind: "math", id, tree: math.tree, fontSize: math.size, color })
+	}
+
+	return { ints, objects }
 }
 
 // A layer's outer effects as an export drew them: placed over `box`, nothing to show, not drawn by the source, or drawn
@@ -1242,34 +1359,6 @@ class Digest {
 	finish(): string {
 		return finishDigest(this.h1, this.h2)
 	}
-}
-
-// A digest of RGBA pixels (cyrb53 over 32-bit words, 53 bits as hex), undefined when every pixel is transparent.
-function visibleDigest(rgba: Uint8Array): string | undefined {
-	const words = rgba.byteOffset % 4 === 0 ? new Uint32Array(rgba.buffer, rgba.byteOffset, rgba.byteLength >>> 2) : undefined
-	let h1 = 0xdeadbeef
-	let h2 = 0x41c6ce57
-	let visible = false
-
-	for (let k = 0, count = rgba.byteLength >>> 2; k < count; k++) {
-		const word =
-			words?.[k] ??
-			((rgba[k * 4] ?? 0) | ((rgba[k * 4 + 1] ?? 0) << 8) | ((rgba[k * 4 + 2] ?? 0) << 16) | ((rgba[k * 4 + 3] ?? 0) << 24)) >>> 0
-
-		if (!visible && (rgba[k * 4 + 3] ?? 0) !== 0) visible = true
-
-		h1 = Math.imul(h1 ^ word, 2654435761)
-		h2 = Math.imul(h2 ^ word, 1597334677)
-	}
-
-	return visible ? finishDigest(h1, h2) : undefined
-}
-
-function finishDigest(h1: number, h2: number): string {
-	const a = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
-	const b = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909)
-
-	return (4294967296 * (2097151 & b) + (a >>> 0)).toString(16)
 }
 
 function pdfStyle(

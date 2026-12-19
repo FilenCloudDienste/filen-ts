@@ -93,9 +93,13 @@ function fakeSession(
 	return fake
 }
 
-function host(fake: FakeSession, overrides: Partial<PdfPagesHost> = {}): PdfPagesHost & { failed: string[]; copied: string[][] } {
+function host(
+	fake: FakeSession,
+	overrides: Partial<PdfPagesHost> = {}
+): PdfPagesHost & { failed: string[]; copied: string[][]; reduced: [string, number, number][] } {
 	const failed: string[] = []
 	const copied: string[][] = []
+	const reduced: [string, number, number][] = []
 
 	return {
 		t,
@@ -108,15 +112,20 @@ function host(fake: FakeSession, overrides: Partial<PdfPagesHost> = {}): PdfPage
 		openVerifier: () => Promise.reject(new Error("no verifier")),
 		openEditor: () => Promise.reject(new Error("no editor")),
 		write: () => Promise.resolve(null),
+		writeFile: () => Promise.resolve(null),
 		fileSize: 1000,
 		onCopied: names => {
 			copied.push([...names])
+		},
+		onReduced: (name, _item, size, original) => {
+			reduced.push([name, size, original])
 		},
 		onFailed: key => {
 			failed.push(key)
 		},
 		failed,
 		copied,
+		reduced,
 		...overrides
 	}
 }
@@ -224,6 +233,53 @@ describe("page changes", () => {
 
 		expect(sent?.command).toBe("pages.insertImage")
 		expect((sent?.args as { bytes: Uint8Array }).bytes.byteLength).toBe(0)
+	})
+
+	it("lays page marks out in the engine, then adds them as one step with the overlay moved, not copied", async () => {
+		const spec = {
+			kind: "bates",
+			prefix: "X",
+			suffix: "",
+			start: 1,
+			digits: 3,
+			slot: "bottomRight",
+			margin: { x: 36, y: 36 },
+			style: { face: "sans", bold: false, size: 10, color: 0, opacity: 1 }
+		} as const
+		const fake = fakeSession(
+			3,
+			() => ({ pages: [0, 2], count: 3 }),
+			op => Promise.resolve(op === "marksPrepare" ? new Uint8Array(8) : null)
+		)
+		const controller = new PdfPagesController()
+
+		controller.bind(host(fake))
+		controller.sync(3)
+
+		expect(await controller.addMarks([0, 2], spec)).toBe(true)
+		expect(fake.calls).toEqual([{ op: "marksPrepare", args: { pages: [0, 2], spec } }])
+		expect(fake.dispatched[0]?.command).toBe("pageMarks.add")
+		expect(fake.dispatched[0]?.args).toMatchObject({ pages: [0, 2], kind: "bates" })
+		expect((fake.dispatched[0]?.args as { overlay: Uint8Array }).overlay.byteLength).toBe(0)
+		expect(controller.getSnapshot().announcement).toBe("Marks added to 2 pages")
+
+		// A layout the engine refuses adds nothing and resolves false (the editor reports it).
+		const refused = fakeSession(
+			3,
+			() => ({ pages: [], count: 3 }),
+			() => Promise.reject(new Error("refused"))
+		)
+		const other = new PdfPagesController()
+
+		other.bind(
+			host(refused, {
+				edit: change => {
+					void change(refused.session).catch(() => undefined)
+				}
+			})
+		)
+		expect(await other.addMarks([0], spec)).toBe(false)
+		expect(refused.dispatched).toEqual([])
 	})
 
 	it("keeps a page chosen in the rail current while it shows, then follows the view", () => {
@@ -614,6 +670,128 @@ describe("new files of pages", () => {
 		await vi.waitFor(() => {
 			expect(refused).toHaveLength(1)
 		})
+	})
+})
+
+describe("smaller copies and pages as pictures", () => {
+	// Uploads the held file over the save port, answering success.
+	async function portUpload(content: { readonly port: MessagePort }, suffix: (number: number) => string) {
+		const reader = savePortReader(content.port)
+
+		while ((await reader.read()) !== undefined) {
+			// drained
+		}
+
+		reader.settled(true)
+
+		return { outcome: { status: "success", item: { data: { uuid: "r" } } as DriveItem }, name: `doc (${suffix(1)}).pdf` } as never
+	}
+
+	function reduceEngine(size: number) {
+		return async (op: string, args: unknown): Promise<unknown> => {
+			switch (op) {
+				case "extractBegin":
+					return { status: "written", size, pageCount: 3, encryption: "None", flattenedSignatures: 0, reducedImages: 2 }
+				case "serveOutput":
+					return null
+				case "writeOutput": {
+					const writer = savePortWriter((args as { port: SavePortEnd }).port)
+
+					writer.announce()
+					await writer.write(new Uint8Array(size))
+					await writer.close()
+					writer.commit()
+
+					return { uploaded: await writer.uploaded }
+				}
+				case "saveEnd":
+					return { state: state(3), heapBytes: 0, history: "kept" }
+				default:
+					return { ok: true }
+			}
+		}
+	}
+
+	const okVerifier = () =>
+		Promise.resolve({
+			client: { call: () => Promise.resolve({ ok: true }) },
+			opened: { status: "open" },
+			close: () => Promise.resolve({ heapBytes: 0 })
+		} as unknown as PdfEngine)
+
+	it("makes a smaller copy of every page and uploads it beside the PDF", async () => {
+		const fake = fakeSession(3, () => ({ pages: [], count: 3 }), reduceEngine(400))
+		const controller = new PdfPagesController()
+		const bound = host(fake, { openVerifier: okVerifier, write: portUpload })
+
+		controller.bind(bound)
+
+		expect(await controller.reduceCopy("small", true, () => "reduced")).toBe("saved")
+		expect(fake.calls.find(call => call.op === "extractBegin")?.args).toMatchObject({
+			pages: [0, 1, 2],
+			protect: true,
+			reduce: "small"
+		})
+		expect(fake.calls.filter(call => call.op === "saveEnd").map(call => (call.args as { outcome: string }).outcome)).toEqual(["copied"])
+		expect(bound.reduced).toEqual([["doc (reduced).pdf", 400, 1000]])
+		expect(bound.failed).toEqual([])
+		expect(controller.getSnapshot().progress).toBeUndefined()
+	})
+
+	it("saves nothing when the copy would not be smaller", async () => {
+		const fake = fakeSession(3, () => ({ pages: [], count: 3 }), reduceEngine(1000))
+		const controller = new PdfPagesController()
+		const write = vi.fn(portUpload)
+		const bound = host(fake, { openVerifier: okVerifier, write })
+
+		controller.bind(bound)
+
+		expect(await controller.reduceCopy("balanced", false, () => "reduced")).toBe("notSmaller")
+		expect(write).not.toHaveBeenCalled()
+		expect(fake.calls.filter(call => call.op === "saveEnd").map(call => (call.args as { outcome: string }).outcome)).toEqual(["failed"])
+		expect(bound.failed).toEqual(["previewPdfReduceNotSmaller"])
+	})
+
+	it("saves each page as a picture in turn, and stops at the first failure", async () => {
+		const drawn = (op: string, args: unknown): Promise<unknown> =>
+			op === "pageImage"
+				? Promise.resolve({ bytes: new Uint8Array([(args as { page: number }).page]), width: 1, height: 1, dpi: 150 })
+				: Promise.resolve(null)
+		const fake = fakeSession(4, () => ({ pages: [], count: 4 }), drawn)
+		const controller = new PdfPagesController()
+		const written: { name: string; type: string; size: number }[] = []
+		const bound = host(fake, {
+			writeFile: (blob, extension, suffix) => {
+				const name = `doc (${suffix(1)}).${extension}`
+
+				written.push({ name, type: blob.type, size: blob.size })
+
+				return Promise.resolve(
+					written.length === 3
+						? null
+						: ({ outcome: { status: "success", item: { data: { uuid: name } } as DriveItem }, name } as never)
+				)
+			}
+		})
+
+		controller.bind(bound)
+
+		expect(await controller.exportImages([0, 2], "jpeg", 150)).toBe(true)
+		expect(fake.calls.map(call => call.args)).toEqual([
+			{ page: 0, format: "jpeg", dpi: 150, memory: PDF_DESKTOP_MEMORY },
+			{ page: 2, format: "jpeg", dpi: 150, memory: PDF_DESKTOP_MEMORY }
+		])
+		expect(written).toEqual([
+			{ name: "doc (page 1).jpg", type: "image/jpeg", size: 1 },
+			{ name: "doc (page 3).jpg", type: "image/jpeg", size: 1 }
+		])
+		expect(bound.copied).toEqual([["doc (page 1).jpg", "doc (page 3).jpg"]])
+
+		// The third upload fails: the page before it stays saved, the one after is never drawn.
+		expect(await controller.exportImages([1, 3], "png", 72)).toBe(false)
+		expect(written.slice(2).map(file => file.name)).toEqual(["doc (page 2).png"])
+		expect(bound.failed).toEqual(["previewPdfExportImagesFailed"])
+		expect(controller.getSnapshot().progress).toBeUndefined()
 	})
 })
 

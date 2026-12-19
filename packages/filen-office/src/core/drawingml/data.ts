@@ -1,4 +1,4 @@
-import type { DrawingClip, DrawingImage, DrawingText, ElementEffects, Paint, Shadow, Stroke } from "./displayList"
+import type { DrawingClip, DrawingImage, DrawingList, DrawingText, ElementEffects, Paint, Shadow, Stroke } from "./displayList"
 
 // A drawing's display list as data (DrawingList.compact() without its interning maps).
 export interface DrawingData {
@@ -30,4 +30,28 @@ export interface DrawingData {
 	readonly runFonts?: ReadonlyMap<string, string>
 	// The surface the drawing starts on (0xRRGGBBAA), absent for a transparent one.
 	readonly background?: number
+}
+
+// A display list as data (its tight copies, ready for transfer): clips and nested elements' effects only where an item
+// is drawn in them.
+export function drawingDataOf(list: DrawingList): DrawingData {
+	const compact = list.compact()
+
+	return {
+		width: compact.width,
+		height: compact.height,
+		commands: compact.commands,
+		coords: compact.coords,
+		itemCount: compact.itemCount,
+		itemFloats: compact.itemFloats,
+		itemInts: compact.itemInts,
+		paints: compact.paints,
+		strokes: compact.strokes,
+		images: compact.images,
+		texts: compact.texts,
+		shadows: compact.shadows,
+		...(compact.itemClips === null ? {} : { clips: compact.clips, itemClips: compact.itemClips }),
+		...(compact.itemEffects === null ? {} : { elementEffects: compact.elementEffects, itemEffects: compact.itemEffects }),
+		...(compact.background === undefined ? {} : { background: compact.background })
+	}
 }

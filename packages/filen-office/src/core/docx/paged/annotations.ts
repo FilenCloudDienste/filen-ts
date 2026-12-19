@@ -307,23 +307,15 @@ export class EditAnnotations {
 		return this.global + (this.pageVersions[page] ?? 0)
 	}
 
-	// The annotations now, with boxes on pages `pages` (the ones mounted) only.
-	read(pages: readonly number[]): EditAnnotationData {
+	// The annotations now, with boxes on pages `pages` (the ones mounted) only. `changes: false` reads no tracked
+	// change, `comments: false` boxes no comment (each is listed without boxes).
+	read(pages: readonly number[], options?: { readonly comments?: boolean; readonly changes?: boolean }): EditAnnotationData {
 		this.reads++
 
 		const located = this.located(pages)
-		const version = this.store.version
-
-		if (this.flat.version !== version) {
-			const list: StoreComment[] = []
-
-			for (const thread of this.store.threads()) list.push(thread.comment, ...thread.replies)
-
-			this.flat = { version, list, order: new Map(list.map((comment, k) => [comment.id, k])) }
-		}
-
-		const { list: flat, order } = this.flat
-
+		const { list: flat, order } = this.flatComments()
+		const boxComments = options?.comments !== false
+		const readChanges = options?.changes !== false
 		const commentBoxes: number[][] = flat.map(() => [])
 		const changes = new Map<string, Change>()
 		const seen = new Set<string>()
@@ -334,9 +326,10 @@ export class EditAnnotations {
 			if (index === undefined) continue
 
 			if (story.session === this.editor.body.session || story.session === this.editor.session) {
-				this.commentBoxesOf(story.geometry, index, order, story.pages, commentBoxes)
+				if (boxComments) this.commentBoxesOf(story.geometry, index, order, story.pages, commentBoxes)
 
-				if (index.revisionCount > 0) for (const page of story.pages) this.pageChanges(story, index, page, changes, seen)
+				if (readChanges && index.revisionCount > 0)
+					for (const page of story.pages) this.pageChanges(story, index, page, changes, seen)
 
 				continue
 			}
@@ -345,7 +338,9 @@ export class EditAnnotations {
 			for (const page of story.pages) {
 				const found = this.storyPage(story, index, page)
 
-				for (const [id, boxes] of found.comments) commentBoxes[order.get(id) ?? -1]?.push(...boxes)
+				if (boxComments) for (const [id, boxes] of found.comments) commentBoxes[order.get(id) ?? -1]?.push(...boxes)
+
+				if (!readChanges) continue
 
 				for (const { key, change, boxes } of found.changes) {
 					const known = changes.get(key)
@@ -359,33 +354,7 @@ export class EditAnnotations {
 		const rectPages: number[] = []
 		const rectFloats: number[] = []
 		const authors = this.authors
-		const comments = flat.map((comment, k): EditAnnotationComment => {
-			const first = rectPages.length
-
-			pack(commentBoxes[k] ?? [], rectPages, rectFloats)
-
-			let base = this.commentBases.get(comment)
-
-			// Read once per comment as the store has it (the same object while it is unchanged).
-			if (base === undefined) {
-				base = {
-					initials: comment.initials?.trim() ?? "",
-					date: dateOf(comment.dateUtc ?? comment.date),
-					paragraphs: plainParagraphs(comment.text)
-				}
-				this.commentBases.set(comment, base)
-			}
-
-			return {
-				id: comment.id,
-				author: authors.index(comment.author),
-				...base,
-				parent: comment.parentId === undefined ? -1 : (order.get(comment.parentId) ?? -1),
-				done: comment.done,
-				firstRect: first,
-				rectCount: rectPages.length - first
-			}
-		})
+		const comments = this.commentsOf(flat, order, commentBoxes, rectPages, rectFloats)
 		const revisions: EditAnnotationRevision[] = []
 		const owned: number[][] = [[]]
 
@@ -433,6 +402,55 @@ export class EditAnnotations {
 		}
 	}
 
+	// The comments now, each with one box (on any page): where its text starts. Reads no tracked change and boxes
+	// no range: what notes placed at the comments need.
+	readStarts(): EditAnnotationData {
+		const editor = this.editor
+		const located = this.located(Array.from({ length: editor.pageCount }, (_, page) => page))
+		const { list: flat, order } = this.flatComments()
+		const starts: number[][] = flat.map(() => [])
+
+		for (const story of located) {
+			const index = this.index(story.session)
+
+			if (index === undefined || index.commentCount === 0) continue
+
+			if (story.session === editor.body.session || story.session === editor.session) {
+				for (const range of commentRanges(index, order)) {
+					const out = starts[range.owner]
+
+					if (out === undefined || out.length > 0) continue
+
+					// Text the view hides: where it would start, as the line before ends.
+					const caret = story.geometry.locate(range.from, 1) ?? story.geometry.locate(range.from, -1)
+
+					if (caret !== undefined) out.push(caret.page, caret.x, caret.top, caret.width ?? 0, caret.height)
+				}
+
+				continue
+			}
+
+			for (const page of story.pages) {
+				for (const [id, boxes] of this.storyPage(story, index, page).comments) {
+					const out = starts[order.get(id) ?? -1]
+
+					if (out !== undefined && out.length === 0) out.push(...boxes.slice(0, BOX))
+				}
+			}
+		}
+
+		const rectPages: number[] = []
+		const rectFloats: number[] = []
+
+		return {
+			authors: this.authors.names,
+			comments: this.commentsOf(flat, order, starts, rectPages, rectFloats),
+			revisions: [],
+			rectPages: Int32Array.from(rectPages),
+			rectFloats: Float32Array.from(rectFloats)
+		}
+	}
+
 	// The tracked change at `pos` of story `story` (index), for a hover card or the caret's change.
 	changeAt(story: number, pos: number): ReviewEntry | undefined {
 		const session = this.editor.sessions.find(candidate => candidate.story.story.index === story)
@@ -460,6 +478,60 @@ export class EditAnnotations {
 	}
 
 	// ---- internals ----------------------------------------------------------------------------------------
+
+	// The store's comments in order (threads, each its first comment and then its replies), kept while it is unchanged.
+	private flatComments(): EditAnnotations["flat"] {
+		const version = this.store.version
+
+		if (this.flat.version !== version) {
+			const list: StoreComment[] = []
+
+			for (const thread of this.store.threads()) list.push(thread.comment, ...thread.replies)
+
+			this.flat = { version, list, order: new Map(list.map((comment, k) => [comment.id, k])) }
+		}
+
+		return this.flat
+	}
+
+	// The comments `flat` with their boxes (per comment, page, x, y, width, height each) packed into the rects.
+	private commentsOf(
+		flat: readonly StoreComment[],
+		order: ReadonlyMap<string, number>,
+		boxes: readonly (readonly number[])[],
+		rectPages: number[],
+		rectFloats: number[]
+	): EditAnnotationComment[] {
+		const authors = this.authors
+
+		return flat.map((comment, k): EditAnnotationComment => {
+			const first = rectPages.length
+
+			pack(boxes[k] ?? [], rectPages, rectFloats)
+
+			let base = this.commentBases.get(comment)
+
+			// Read once per comment as the store has it (the same object while it is unchanged).
+			if (base === undefined) {
+				base = {
+					initials: comment.initials?.trim() ?? "",
+					date: dateOf(comment.dateUtc ?? comment.date),
+					paragraphs: plainParagraphs(comment.text)
+				}
+				this.commentBases.set(comment, base)
+			}
+
+			return {
+				id: comment.id,
+				author: authors.index(comment.author),
+				...base,
+				parent: comment.parentId === undefined ? -1 : (order.get(comment.parentId) ?? -1),
+				done: comment.done,
+				firstRect: first,
+				rectCount: rectPages.length - first
+			}
+		})
+	}
 
 	private notify(): void {
 		if (this.queued || this.disposed) return

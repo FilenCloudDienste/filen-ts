@@ -73,6 +73,11 @@ export class EmbeddedPdfFont {
 		return this.widthOf[code] ?? 0
 	}
 
+	// Whether a code draws .notdef (glyph 0).
+	notdef(code: number): boolean {
+		return (this.sfnt.cff ? code : (this.glyphOf[code] ?? 0)) === 0
+	}
+
 	// The code that draws `glyph` for `text`. Not exact when no code can carry that text (CFF, or 65535 codes
 	// used): the caller then marks the run with /ActualText.
 	code(glyph: number, text: string): { readonly code: number; readonly exact: boolean } {

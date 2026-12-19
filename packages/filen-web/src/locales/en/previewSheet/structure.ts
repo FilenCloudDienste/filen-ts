@@ -69,6 +69,14 @@ export const previewSheetStructure = {
 	previewSheetUnhideBody: "Choose a hidden sheet to show again.",
 	/** Unhide sheets dialog — the button that shows the chosen sheet */
 	previewSheetUnhideAction: "Unhide",
+	/** Sheet tab menu — groups every sheet, so edits on the one shown are made on all of them */
+	previewSheetSelectAllSheets: "Select all sheets",
+	/** Sheet tab menu — ends the sheet group */
+	previewSheetUngroup: "Ungroup sheets",
+	/** Sheet tab bar — badge while sheets are grouped (edits apply to all of them); the number of sheets */
+	previewSheetGroupLabel_one: "Group of {{count}} sheet",
+	/** Sheet tab bar — badge while sheets are grouped (edits apply to all of them); the number of sheets */
+	previewSheetGroupLabel_other: "Group of {{count}} sheets",
 	/** Sheet tab menu — the tab colour submenu */
 	previewSheetTabColor: "Tab color",
 	/** Tab colour submenu — takes the colour off the tab */

@@ -182,7 +182,9 @@ function calcFields(workbook: XlsxWorkbookModel, changes: XlsxChangeLog): Attrib
 		booleanField("fullCalcOnLoad", calc.fullCalcOnLoad || changes.fullCalcOnLoad, false),
 		booleanField("iterate", calc.iterate, false),
 		numberField("iterateCount", calc.iterateCount, 100),
-		numberField("iterateDelta", calc.iterateDelta, 0.001)
+		numberField("iterateDelta", calc.iterateDelta, 0.001),
+		booleanField("fullPrecision", calc.fullPrecision, true),
+		booleanField("calcOnSave", calc.calcOnSave, true)
 	]
 }
 

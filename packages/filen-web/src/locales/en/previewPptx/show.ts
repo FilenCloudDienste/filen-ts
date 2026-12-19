@@ -17,6 +17,77 @@ export const previewPptxShow = {
 	previewPptxShowSetUpGroup: "Set Up",
 	/** Presentation editor, Slide Show tab — opens the slide show settings */
 	previewPptxShowSetUp: "Set up slide show",
+	/** Presentation editor, Slide Show tab — runs the show while timing each slide, to keep the times as the slides' timings */
+	previewPptxShowRehearse: "Rehearse timings",
+	/** Presentation editor, Slide Show tab, custom show menu — opens the dialog that creates, edits and removes custom shows */
+	previewPptxShowCustomShowsEdit: "Edit custom shows…",
+
+	/** Custom Shows dialog — title */
+	previewPptxShowCustomShowsTitle: "Custom shows",
+	/** Custom Shows dialog — what a custom show is */
+	previewPptxShowCustomShowsDescription: "A custom show plays chosen slides of this presentation in an order you set.",
+	/** Custom Shows dialog — label of the list of the presentation's custom shows */
+	previewPptxShowCustomShowsList: "Custom shows",
+	/** Custom Shows dialog — the list of custom shows is empty */
+	previewPptxShowCustomShowsNone: "This presentation has no custom shows. Choose New to make one.",
+	/** Custom Shows dialog — button: adds a custom show */
+	previewPptxShowCustomShowsNew: "New",
+	/** Custom Shows dialog — button: adds a copy of the selected custom show */
+	previewPptxShowCustomShowsCopy: "Copy",
+	/** Custom Shows dialog — button: removes the selected custom show, or the selected slides from it */
+	previewPptxShowCustomShowsRemove: "Remove",
+	/** Custom Shows dialog — the name a new custom show gets; {{number}} keeps it apart from the others */
+	previewPptxShowCustomShowsDefaultName: "Custom show {{number}}",
+	/** Custom Shows dialog — the name a copied custom show gets; {{name}} is the name of the show copied */
+	previewPptxShowCustomShowsCopyName: "Copy of {{name}}",
+	/** Custom Shows dialog — label of the selected custom show's name */
+	previewPptxShowCustomShowsName: "Show name",
+	/** Custom Shows dialog — label of the list of the presentation's slides */
+	previewPptxShowCustomShowsDeckSlides: "Slides in presentation",
+	/** Custom Shows dialog — label of the list of the slides in the selected custom show, in the order it plays them */
+	previewPptxShowCustomShowsShowSlides: "Slides in custom show",
+	/** Custom Shows dialog — button: adds the slides selected in the presentation to the custom show */
+	previewPptxShowCustomShowsAdd: "Add",
+	/** Custom Shows dialog — button: moves the selected slides of the custom show one place earlier */
+	previewPptxShowCustomShowsUp: "Move up",
+	/** Custom Shows dialog — button: moves the selected slides of the custom show one place later */
+	previewPptxShowCustomShowsDown: "Move down",
+	/** Custom Shows dialog — error: a custom show has no name */
+	previewPptxShowCustomShowsNameRequired: "Enter a name for each custom show.",
+	/** Custom Shows dialog — error: two custom shows have the same name */
+	previewPptxShowCustomShowsNameDuplicate: "Give each custom show a different name.",
+	/** Custom Shows dialog — error: a custom show has no slides */
+	previewPptxShowCustomShowsEmpty: "Add at least one slide to each custom show.",
+	/** Custom Shows dialog — confirm button */
+	previewPptxShowCustomShowsSave: "Save",
+	/** Toast — the custom shows could not be saved in the presentation */
+	previewPptxShowCustomShowsFailed: "The custom shows couldn't be saved.",
+
+	/** Rehearse Timings — accessible name of the bar over the show that times each slide */
+	previewPptxShowRehearseBar: "Rehearsal",
+	/** Rehearse Timings bar — button: goes to the next slide or animation */
+	previewPptxShowRehearseNext: "Next",
+	/** Rehearse Timings bar — button: stops the timer for a moment */
+	previewPptxShowRehearsePause: "Pause timing",
+	/** Rehearse Timings bar — button: starts the stopped timer again */
+	previewPptxShowRehearseResume: "Resume timing",
+	/** Rehearse Timings bar — button: times the current slide again from zero */
+	previewPptxShowRehearseRepeat: "Time this slide again",
+	/** Rehearse Timings bar — how long the current slide has been shown */
+	previewPptxShowRehearseSlideTime: "Slide time",
+	/** Rehearse Timings bar — how long the whole rehearsal has taken */
+	previewPptxShowRehearseTotal: "Total time",
+	/** Rehearse Timings, after the show — title of the question whether to keep the timings */
+	previewPptxShowRehearseKeepTitle: "Keep the new slide timings?",
+	/** Rehearse Timings, after the show — {{time}} is how long the rehearsal took (m:ss or h:mm:ss) */
+	previewPptxShowRehearseKeepDescription:
+		"The slide show took {{time}}. Kept timings move to the next slide after each slide's time when the show plays.",
+	/** Rehearse Timings, after the show — keeps the timings */
+	previewPptxShowRehearseKeep: "Keep timings",
+	/** Rehearse Timings, after the show — discards the timings */
+	previewPptxShowRehearseDiscard: "Don't keep",
+	/** Toast — the rehearsed timings could not be kept in the presentation */
+	previewPptxShowRehearseKeepFailed: "The slide timings couldn't be kept.",
 
 	/** Set Up Slide Show dialog — title */
 	previewPptxShowSetUpTitle: "Set up slide show",

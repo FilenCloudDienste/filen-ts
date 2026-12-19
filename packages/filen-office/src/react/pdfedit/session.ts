@@ -20,9 +20,17 @@ export interface PdfEditSnapshot {
 	readonly touched: readonly number[]
 }
 
+// Commands that can change the outline: bookmark edits, a deletion (bookmarks of deleted pages go) and pages inserted
+// from another file (its bookmarks come with them).
+function changesOutline(command: PdfCommandName): boolean {
+	return command.startsWith("outline.") || command === "pages.delete" || command === "pages.insertFrom"
+}
+
 export class PdfEditSessionModel {
 	readonly engine: PdfEditEngine
 	private snapshot: PdfEditSnapshot
+	// A command that can change the outline ran: an undo or redo may change it too.
+	private outlineChanged = false
 	private readonly listeners = new Set<() => void>()
 	// Pages whose widgets were asked for (answered or not).
 	private readonly asked = new Set<number>()
@@ -59,7 +67,7 @@ export class PdfEditSessionModel {
 	}
 
 	// An answer: a newer snapshot replaces the held one, and the touched pages' widgets theirs.
-	private apply(result: PdfCommandResult): void {
+	private apply(result: PdfCommandResult, outline: boolean): void {
 		const current = this.snapshot
 		const widgets = new Map(current.widgets)
 
@@ -90,7 +98,7 @@ export class PdfEditSessionModel {
 		}
 
 		this.set({
-			document: current.document.next(result.pages, result.state.pageCount),
+			document: current.document.next(result.pages, result.state.pageCount, outline),
 			state: result.state.revision >= current.state.revision ? result.state : current.state,
 			widgets,
 			pending: current.pending,
@@ -108,14 +116,14 @@ export class PdfEditSessionModel {
 		return Array.from(this.held).slice(-PDF_STEP_WIDGET_PAGES)
 	}
 
-	private async run(call: () => Promise<PdfCommandResult>): Promise<PdfCommandResult> {
+	private async run(call: () => Promise<PdfCommandResult>, outline: boolean): Promise<PdfCommandResult> {
 		this.pending(1)
 
 		const result = await call().finally(() => {
 			this.pending(-1)
 		})
 
-		this.apply(result)
+		this.apply(result, outline)
 
 		return result
 	}
@@ -128,16 +136,23 @@ export class PdfEditSessionModel {
 		op?: PdfCommandOp,
 		transfer?: Transferable[]
 	): Promise<PdfCommandResult> {
-		return this.run(() => this.engine.call("dispatch", { command, args, ...(op === undefined ? {} : { op }) }, transfer))
+		const outline = changesOutline(command)
+
+		if (outline) this.outlineChanged = true
+
+		return this.run(() => this.engine.call("dispatch", { command, args, ...(op === undefined ? {} : { op }) }, transfer), outline)
 	}
 
 	// `steps` back at once (one rebuild at most where the journal cannot take them back).
 	undo(steps?: number): Promise<PdfCommandResult> {
-		return this.run(() => this.engine.call("undo", { ...(steps === undefined ? {} : { steps }), pages: this.shown() }))
+		return this.run(
+			() => this.engine.call("undo", { ...(steps === undefined ? {} : { steps }), pages: this.shown() }),
+			this.outlineChanged
+		)
 	}
 
 	redo(): Promise<PdfCommandResult> {
-		return this.run(() => this.engine.call("redo", { pages: this.shown() }))
+		return this.run(() => this.engine.call("redo", { pages: this.shown() }), this.outlineChanged)
 	}
 
 	// A snapshot from a request that is not a change (new protection chosen, owner rights unlocked).
@@ -147,7 +162,7 @@ export class PdfEditSessionModel {
 
 	// A placed certificate signature that was not signed or not kept goes (signDiscard).
 	discardSignature(): Promise<PdfCommandResult> {
-		return this.run(() => this.engine.call("signDiscard", {}))
+		return this.run(() => this.engine.call("signDiscard", {}), false)
 	}
 
 	// The widgets of these pages, read once each (batched). A view calls it whenever its page shows: a held page is not
@@ -209,7 +224,8 @@ export class PdfEditSessionModel {
 		this.asked.clear()
 		this.held.clear()
 		this.set({
-			document: current.document.next(all, ended.state.pageCount),
+			// The written file opened in place: its objects (the pages an outline read before refers to) are its own.
+			document: current.document.next(all, ended.state.pageCount, true),
 			state: ended.state,
 			widgets: new Map(),
 			pending: current.pending,

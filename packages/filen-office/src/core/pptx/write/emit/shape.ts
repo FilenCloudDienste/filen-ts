@@ -1,4 +1,4 @@
-import { colorXml, effectsXml, fillXml, geometryXml, lineXml } from "../../../presentation/render/markup"
+import { colorXml, effectListXml, fillXml, geometryXml, lineXml } from "../../../presentation/render/markup"
 import { isRawPart } from "../../../presentation/edit/ops"
 import { isRefused } from "../../../presentation/refusal"
 import { imageId } from "./picture"
@@ -6,9 +6,8 @@ import { RELATIONSHIPS } from "../parts"
 import {
 	refused,
 	type Action,
+	type Bevel,
 	type ConnectionEnd,
-	type Effect,
-	type EffectList,
 	type FillProps,
 	type LineProps,
 	type Paragraph,
@@ -24,7 +23,8 @@ import {
 	type Xfrm
 } from "../../../presentation/model"
 import { partKey, type Relationships } from "../../../opc/index"
-import { NodeKind, encodeUtf8, escapeAttribute, type XmlDocument } from "../../../xml/index"
+import { A14_NAMESPACE } from "../../../presentation/math"
+import { MC_NAMESPACE, NodeKind, encodeUtf8, escapeAttribute, type XmlDocument } from "../../../xml/index"
 import { readXfrm } from "../../read/drawing"
 import { connectionOf, styleOf } from "../../read/slide"
 import { G, partReader, type PartReader } from "../../read/xml"
@@ -76,6 +76,10 @@ export interface EmitExtras {
 	// read again as the reader reads it (what a held shape is spliced against).
 	readonly rawDocument?: (name: string) => XmlDocument | undefined
 	readonly rawPristine?: (name: string) => Pristine | undefined
+	// The shape is written into an a14 mc:Choice (its equations stand as they are), or into that wrapper's Fallback
+	// (each equation written as its characters).
+	readonly mathChoice?: boolean
+	readonly mathAsText?: boolean
 }
 
 export type EmitContext = PptxEmitContext & EmitExtras
@@ -367,15 +371,6 @@ export function mergeChildren(context: EmitContext, parent: number, slots: reado
 }
 
 // --- DrawingML values ---
-
-const EFFECT_ORDER: readonly Effect["kind"][] = ["blur", "glow", "innerShdw", "outerShdw", "prstShdw", "reflection", "softEdge"]
-
-// a:effectLst in schema order (CT_EffectList is a sequence).
-export function effectListXml(effects: EffectList): string {
-	const sorted = [...effects.effects].sort((a, b) => EFFECT_ORDER.indexOf(a.kind) - EFFECT_ORDER.indexOf(b.kind))
-
-	return effectsXml({ effects: sorted })
-}
 
 export function xfrmXml(tag: string, xfrm: Xfrm, group: boolean): string {
 	const children =
@@ -822,8 +817,16 @@ function spPrXml(context: EmitContext, shape: ShapeNode, tag: string, source: nu
 			match: (local, g) => g === G.A && (local === "effectLst" || local === "effectDag"),
 			write: node => (props?.effects !== undefined ? effectListXml(props.effects) : node >= 0 && !reset ? "keep" : "")
 		},
-		{ match: (local, g) => g === G.A && local === "scene3d", write: () => (reset ? "" : "keep") },
-		{ match: (local, g) => g === G.A && local === "sp3d", write: () => (reset ? "" : "keep") },
+		{
+			match: (local, g) => g === G.A && local === "scene3d",
+			write: node => (node >= 0 && !reset ? "keep" : props?.bevel !== undefined && props.bevel !== "none" ? DEFAULT_SCENE : "")
+		},
+		{
+			match: (local, g) => g === G.A && local === "sp3d",
+			// CT_GroupShapeProperties (§20.1.2.2.22) has no a:sp3d.
+			write: node =>
+				props?.bevel !== undefined && !group ? sp3dPieces(context, props.bevel, reset ? -1 : node) : reset ? "" : "keep"
+		},
 		{ match: (local, g) => g === G.A && local === "extLst", write: () => "keep" }
 	]
 
@@ -831,6 +834,36 @@ function spPrXml(context: EmitContext, shape: ShapeNode, tag: string, source: nu
 	mergeChildren(context, source, slots, out)
 
 	return failure ?? out.text(`</${tag}>`)
+}
+
+// The scene written with a bevel on a shape whose own spPr has none (a level's or effect style's scene can change or
+// go after the edit): a front camera, a three-point light from the top.
+const DEFAULT_SCENE = '<a:scene3d><a:camera prst="orthographicFront"/><a:lightRig rig="threePt" dir="t"/></a:scene3d>'
+
+// a:sp3d with its top bevel the model's (none: no a:bevelT), the rest of the source's (`source`, -1: none) kept.
+function sp3dPieces(context: EmitContext, bevel: Bevel | "none", source: number): readonly EmitPiece[] {
+	const out = new Pieces()
+	const kept = (): "keep" => "keep"
+
+	out.text(`<a:sp3d${unmodeledAttributes(context, source, new Set())}>`)
+	// CT_Shape3D is a sequence: bevelT, bevelB, extrusionClr, contourClr, extLst.
+	mergeChildren(
+		context,
+		source,
+		[
+			{
+				match: (local, g) => g === G.A && local === "bevelT",
+				write: () => (bevel === "none" ? "" : `<a:bevelT${attr("w", bevel.w)}${attr("h", bevel.h)}${attr("prst", bevel.prst)}/>`)
+			},
+			{ match: (local, g) => g === G.A && local === "bevelB", write: kept },
+			{ match: (local, g) => g === G.A && local === "extrusionClr", write: kept },
+			{ match: (local, g) => g === G.A && local === "contourClr", write: kept },
+			{ match: (local, g) => g === G.A && local === "extLst", write: kept }
+		],
+		out
+	)
+
+	return out.text("</a:sp3d>").out
 }
 
 // p:style as the source holds it when the model's refs are what it reads as (colour elements the model reads lossily,
@@ -937,7 +970,11 @@ export function shapeElement(context: EmitContext, shape: ShapeNode): EmitResult
 			slots.push(spPr, style, {
 				match: (local, g) => g === G.P && local === "txBody",
 				write: node =>
-					node >= 0 && shape.formatReset !== true && pristine !== undefined && sameTextBody(context, shape, pristine)
+					node >= 0 &&
+					shape.formatReset !== true &&
+					pristine !== undefined &&
+					sameTextBody(context, shape, pristine) &&
+					!(context.mathAsText === true && holdsMath(shape))
 						? "keep"
 						: textSlot(context, shape, take)
 			})
@@ -969,6 +1006,74 @@ export function shapeElement(context: EmitContext, shape: ShapeNode): EmitResult
 	mergeChildren(context, source, slots, out)
 
 	return failure ?? out.text(endTag(context, source)).markup()
+}
+
+function holdsMath(shape: ShapeNode): boolean {
+	return shape.text?.paragraphs.some(paragraph => paragraph.runs.some(run => run.kind === "math")) === true
+}
+
+// The mc:AlternateContent of a shape read from an a14 Choice of equations (the reader leaves those unlocked; any other
+// shape inside mc:AlternateContent is kept whole), else -1. A changed one is written in place of the whole wrapper,
+// whose Fallback would go stale.
+export function equationWrapper(context: EmitContext, shape: ShapeNode): number {
+	const document = context.document
+	const node = sourceNode(context, shape.src)
+
+	if (shape.kind !== "sp" || shape.lock !== undefined || node < 0 || document === undefined) return -1
+
+	const r = partReader(document)
+	const branch = document.parent(node)
+	const unit = branch < 0 ? -1 : document.parent(branch)
+
+	return unit >= 0 && r.is(branch, G.MC, "Choice") && r.is(unit, G.MC, "AlternateContent") ? unit : -1
+}
+
+// A text shape written as PowerPoint writes one holding equations (equationAlternate): a new one, or one read from
+// such a wrapper. A `copy` (markup copied out of its slide, which leaves any wrapper behind) also when its source
+// holds equations bare (a14:m in its paragraphs), which only an a14 Choice may hold; a shape written in place keeps
+// the form its file gave it.
+export function equationShape(context: EmitContext, shape: ShapeNode, copy = false): boolean {
+	if (shape.kind !== "sp" || shape.lock !== undefined || !holdsMath(shape)) return false
+
+	const node = sourceNode(context, shape.src)
+
+	return node < 0 || equationWrapper(context, shape) >= 0 || (copy && bareMath(context, node))
+}
+
+// An a14:m right inside one of the source element's paragraphs.
+function bareMath(context: EmitContext, node: number): boolean {
+	const document = context.document
+
+	if (document === undefined) return false
+
+	const r = partReader(document)
+
+	for (let at = node + 1; at < document.count && document.start(at) < document.end(node); at++)
+		if (r.is(at, G.A14, "m") && r.is(document.parent(at), G.A, "p")) return true
+
+	return false
+}
+
+// mc:AlternateContent (ECMA-376 Part 3 §10.2) whose a14 Choice is the shape with its equations and whose Fallback is
+// the shape with each equation's characters as a plain run (the Fallback PowerPoint writes, a picture of the
+// equations, is not drawn here); `write` writes the shape in a context.
+export function equationAlternate(context: EmitContext, write: (context: EmitContext) => EmitResult): EmitResult {
+	const choice = write({ ...context, mathChoice: true, mathAsText: false })
+
+	if (choice.kind !== "markup") return choice
+
+	const fallback = write({ ...context, mathChoice: false, mathAsText: true })
+
+	if (fallback.kind !== "markup")
+		return fallback.kind === "unchanged" ? refused("failed", "An equation shape's Fallback emitted as unchanged") : fallback
+
+	return new Pieces()
+		.text(`<mc:AlternateContent xmlns:mc="${MC_NAMESPACE}"><mc:Choice xmlns:a14="${A14_NAMESPACE}" Requires="a14">`)
+		.append(choice.pieces)
+		.text("</mc:Choice><mc:Fallback>")
+		.append(fallback.pieces)
+		.text("</mc:Fallback></mc:AlternateContent>")
+		.markup()
 }
 
 // The body is the pristine one: every paragraph, the body properties and list style as read.
@@ -1028,16 +1133,18 @@ export function childShapes(context: EmitContext, shapes: readonly ShapeNode[]):
 			wrappers.add(unit)
 		}
 
-		if (unit >= 0 && unit !== node) {
+		// Unchanged since the source (splice): its element as it was.
+		const pristine = pristineOf(context, child)
+		const unchanged = node >= 0 && pristine !== undefined && sameShape(child, pristine)
+		const equation = equationShape(context, child)
+
+		if (unit >= 0 && unit !== node && (unchanged || equationWrapper(context, child) !== unit)) {
 			out.hole(unit)
 
 			continue
 		}
 
-		// Unchanged since the source (splice): its element as it was.
-		const pristine = pristineOf(context, child)
-
-		if (node >= 0 && pristine !== undefined && sameShape(child, pristine)) {
+		if (unchanged) {
 			out.hole(node)
 
 			continue
@@ -1048,14 +1155,18 @@ export function childShapes(context: EmitContext, shapes: readonly ShapeNode[]):
 			shape: child,
 			touch: { kind: "shape", slide: context.pristine?.slide.ref ?? (0 as SlideRef), shape: child.id, dirt: { kind: "node" } }
 		}
-		let result = context.dispatch === undefined ? shapeElement(context, child) : context.dispatch(request, context)
+		const write = (inner: EmitContext): EmitResult => {
+			const written = inner.dispatch === undefined ? shapeElement(inner, child) : inner.dispatch(request, inner)
 
-		if (result.kind === "refused" && result.reason === "notImplemented") result = shapeElement(context, child)
+			return written.kind === "refused" && written.reason === "notImplemented" ? shapeElement(inner, child) : written
+		}
+		const result = equation ? equationAlternate(context, write) : write(context)
+
 		if (result.kind === "refused") return result
 		if (result.kind === "unchanged") {
 			if (node < 0) return refused("failed", "A new shape emitted as unchanged")
 
-			out.hole(node)
+			out.hole(unit >= 0 ? unit : node)
 
 			continue
 		}
@@ -1140,9 +1251,13 @@ function rawShape(context: EmitContext, shape: ShapeNode): EmitResult {
 		shape,
 		touch: { kind: "shape", slide: context.pristine?.slide.ref ?? (0 as SlideRef), shape: shape.id, dirt: { kind: "node" } }
 	}
-	let result = inner.dispatch === undefined ? shapeElement(inner, shape) : inner.dispatch(request, inner)
+	const write = (within: EmitContext): EmitResult => {
+		const written = within.dispatch === undefined ? shapeElement(within, shape) : within.dispatch(request, within)
 
-	if (result.kind === "refused" && result.reason === "notImplemented") result = shapeElement(inner, shape)
+		return written.kind === "refused" && written.reason === "notImplemented" ? shapeElement(within, shape) : written
+	}
+	const result = equationShape(inner, shape, true) ? equationAlternate(inner, write) : write(inner)
+
 	if (result.kind !== "markup") return result.kind === "unchanged" ? refused("failed", "A held shape emitted as unchanged") : result
 
 	return { kind: "markup", pieces: [joinPieces(document, result.pieces)] }

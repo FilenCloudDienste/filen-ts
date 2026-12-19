@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render as renderUi, screen, waitFor, within } from "@testing-library/react"
 import { createRef, type ReactElement } from "react"
 import { createTestQueryClient, queryClientWrapper } from "@/tests/testQueryClient"
-import type { DeckOp } from "@filen/office/core/presentation"
+import type { DeckOp, TextBody } from "@filen/office/core/presentation"
 import type {
 	CommandResult,
 	OpenInfo,
@@ -40,6 +40,8 @@ interface FakeEngine {
 	held: Map<number, () => void>
 	// Runs as a command arrives, before its answer (a test's "changed" event).
 	onCommand?: ((op: DeckOp) => void) | undefined
+	// The Outline view's read fails.
+	outlineFails: boolean
 	disposed: number
 }
 
@@ -72,6 +74,7 @@ const { sdk, engine, settings, toasts, typing } = vi.hoisted(() => ({
 		steps: [],
 		saves: [],
 		held: new Map(),
+		outlineFails: false,
 		disposed: 0
 	}))(),
 	settings: { loaded: true, autosave: true, authorName: null },
@@ -84,7 +87,7 @@ vi.mock("@/lib/keymap/registry", async importOriginal => ({
 }))
 vi.mock("comlink", () => ({ transfer: (value: unknown) => value }))
 vi.mock("sonner", () => ({ toast: toasts }))
-vi.mock("@/lib/useElementSize", () => ({ useElementSize: () => ({ width: 2000, height: 40 }) }))
+vi.mock("@/lib/useElementSize", () => ({ useElementSize: () => ({ width: 4000, height: 40 }) }))
 vi.mock("@/features/office/lib/officeSettings", () => ({
 	loadOfficeSettings: () => Promise.resolve(),
 	useOfficeSettings: () => settings,
@@ -190,6 +193,30 @@ vi.mock("@/features/presentation/lib/presentationEngine", () => ({
 			image: () => Promise.resolve(null),
 			// The notes pane's review of the slide in view: never answered here.
 			review: () => new Promise(() => undefined),
+			// The Outline view's text: each slide's title, the second slide a body with a second-level line.
+			outlineText: () =>
+				engine.outlineFails
+					? Promise.reject(new Error("unreadable"))
+					: Promise.resolve(
+							[1, 2, 3].map(ref => ({
+								index: ref - 1,
+								ref,
+								revision: 0,
+								title: { id: 2, body: outlineBody([[`Slide ${String(ref)}`, 0]]), locked: false },
+								...(ref === 2
+									? {
+											body: {
+												id: 3,
+												body: outlineBody([
+													["Point", 0],
+													["Detail", 1]
+												]),
+												locked: false
+											}
+										}
+									: {})
+							}))
+						),
 			command: (op: DeckOp) => {
 				engine.commands.push(op)
 				engine.onCommand?.(op)
@@ -234,6 +261,14 @@ const UUID = "aaaaaaaa-0000-0000-0000-000000000078"
 const LAYOUT_TITLE = 900
 const LAYOUT_CONTENT = 901
 const MASTER = 800
+
+// A placeholder's body of plain paragraphs, each with its list level.
+function outlineBody(lines: readonly (readonly [string, number])[]): TextBody {
+	return {
+		bodyPr: {},
+		paragraphs: lines.map(([text, level]) => ({ pPr: level === 0 ? {} : { lvl: level }, runs: [{ kind: "r", text, rPr: {} }] }))
+	}
+}
 
 function slideRender(ref: number): SlideRender {
 	return {
@@ -368,6 +403,7 @@ afterEach(() => {
 	engine.answer = { ok: true, revision: 1, dirty: true }
 	engine.held = new Map()
 	engine.onCommand = undefined
+	engine.outlineFails = false
 	engine.disposed = 0
 	settings.autosave = true
 	setOfficeViewSettings(DEFAULT_OFFICE_VIEW_SETTINGS)
@@ -1004,5 +1040,169 @@ describe("presentation editor zoom", () => {
 		fireEvent.click(within(zoom).getByRole("button", { name: "Fit to Window" }))
 		expect(frameWidth()).toBeCloseTo(640)
 		expect(within(zoom).getByRole("button", { name: "Fit to Window" }).getAttribute("aria-pressed")).toBe("true")
+	})
+})
+
+describe("presentation editor views", () => {
+	function viewButton(name: string): HTMLElement {
+		return within(within(commands()).getByRole("group", { name: "Presentation Views" })).getByRole("button", { name })
+	}
+
+	it("shows the slides as a grid in the Slide Sorter, acts on its selection, zooms its thumbnails and opens a slide with Enter", async () => {
+		await openEditor()
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+		fireEvent.click(viewButton("Slide Sorter"))
+
+		const sorter = screen.getByRole("listbox", { name: "Slide Sorter" })
+
+		expect(viewButton("Slide Sorter").getAttribute("aria-pressed")).toBe("true")
+		expect(sorter.getAttribute("data-fo-layout")).toBe("grid")
+		// The slide and its own panes give way to the grid.
+		expect(document.querySelector("[data-fo-slide-canvas]")?.closest(".hidden")).not.toBeNull()
+
+		const width = (): number => Number.parseFloat(within(sorter).getByRole("option", { name: "Slide 1 of 3" }).style.width)
+		const before = width()
+
+		fireEvent.click(within(within(commands()).getByRole("group", { name: "Zoom" })).getByRole("button", { name: "Zoom in" }))
+		expect(width()).toBeGreaterThan(before)
+
+		fireEvent.click(within(sorter).getByRole("option", { name: "Slide 2 of 3" }))
+		fireEvent.keyDown(sorter, { key: "Delete", code: "Delete" })
+		await waitFor(() => {
+			expect(engine.commands.at(-1)).toEqual({ family: "slide", kind: "delete", slides: [2] })
+		})
+
+		fireEvent.keyDown(sorter, { key: "Enter", code: "Enter" })
+		expect(screen.queryByRole("listbox", { name: "Slide Sorter" })).toBeNull()
+		expect(viewButton("Normal").getAttribute("aria-pressed")).toBe("true")
+		expect(screen.getByRole("listbox", { name: "Slides" })).toBeTruthy()
+	})
+
+	it("opens a slide double-clicked in the Slide Sorter in the Normal view", async () => {
+		await openEditor()
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+		fireEvent.click(viewButton("Slide Sorter"))
+		fireEvent.doubleClick(within(screen.getByRole("listbox", { name: "Slide Sorter" })).getByRole("option", { name: "Slide 3 of 3" }))
+		expect(screen.queryByRole("listbox", { name: "Slide Sorter" })).toBeNull()
+		expect(
+			within(screen.getByRole("listbox", { name: "Slides" }))
+				.getByRole("option", { name: "Slide 3 of 3" })
+				.getAttribute("aria-current")
+		).toBe("true")
+	})
+
+	it("edits the slides' titles and body text as an outline, a step per field left, Tab demoting a line", async () => {
+		await openEditor()
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+		fireEvent.click(viewButton("Outline View"))
+
+		const title = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Slide 1 title" })
+		const body = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Slide 2 text" })
+
+		expect(screen.getByRole("list", { name: "Outline" })).toBeTruthy()
+		expect(body.value).toBe("Point\n\tDetail")
+		expect(screen.queryByRole("textbox", { name: "Slide 1 text" })).toBeNull()
+
+		fireEvent.change(title, { target: { value: "Opening" } })
+		fireEvent.blur(title)
+		expect(engine.commands.at(-1)).toEqual({
+			family: "text",
+			kind: "setText",
+			target: { slide: 1, id: 2 },
+			body: outlineBody([["Opening", 0]])
+		})
+
+		// Focusing a slide's text shows that slide.
+		fireEvent.focus(body)
+		expect(
+			within(screen.getByRole("list", { name: "Outline" }))
+				.getAllByRole("listitem")[1]
+				?.getAttribute("aria-current")
+		).toBe("true")
+
+		body.setSelectionRange(0, 0)
+		fireEvent.keyDown(body, { key: "Tab", code: "Tab" })
+		expect(body.value).toBe("\tPoint\n\tDetail")
+		fireEvent.blur(body)
+		expect(engine.commands.at(-1)).toEqual({
+			family: "text",
+			kind: "setText",
+			target: { slide: 2, id: 3 },
+			body: outlineBody([
+				["Point", 1],
+				["Detail", 1]
+			])
+		})
+
+		// A field left as it was sends nothing.
+		const count = engine.commands.length
+
+		fireEvent.blur(screen.getByRole("textbox", { name: "Slide 3 title" }))
+		expect(engine.commands).toHaveLength(count)
+	})
+
+	it("sends an outline field's typed text when the view closes with the field focused", async () => {
+		await openEditor()
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+		fireEvent.click(viewButton("Outline View"))
+
+		const title = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Slide 3 title" })
+
+		title.focus()
+		fireEvent.change(title, { target: { value: "Closing" } })
+		fireEvent.click(viewButton("Normal"))
+
+		await waitFor(() => {
+			expect(screen.queryByRole("list", { name: "Outline" })).toBeNull()
+		})
+		expect(engine.commands.at(-1)).toEqual({
+			family: "text",
+			kind: "setText",
+			target: { slide: 3, id: 2 },
+			body: outlineBody([["Closing", 0]])
+		})
+		expect(engine.commands.filter(op => op.family === "text")).toHaveLength(1)
+	})
+
+	it("sends an outline field's typed text before a save, once", async () => {
+		const edit = await openEditor()
+
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+		fireEvent.click(viewButton("Outline View"))
+
+		const title = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Slide 2 title" })
+
+		title.focus()
+		fireEvent.change(title, { target: { value: "Middle" } })
+		await act(async () => {
+			await edit.saveRef.current?.({ auto: true })
+		})
+		expect(engine.commands.filter(op => op.family === "text")).toEqual([
+			{ family: "text", kind: "setText", target: { slide: 2, id: 2 }, body: outlineBody([["Middle", 0]]) }
+		])
+		expect(engine.saves).toEqual([{ reason: "auto" }])
+
+		fireEvent.blur(title)
+		expect(engine.commands.filter(op => op.family === "text")).toHaveLength(1)
+	})
+
+	it("says so when the outline's text cannot be read", async () => {
+		engine.outlineFails = true
+		await openEditor()
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+		fireEvent.click(viewButton("Outline View"))
+
+		expect(await screen.findByText("The slides' text could not be read.")).toBeTruthy()
+		expect(screen.queryByText("Reading the slides…")).toBeNull()
+	})
+
+	it("shows the outline read-only in a deck that can only be viewed", async () => {
+		await openEditor({ gate: ["signed"] })
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+		fireEvent.click(viewButton("Outline View"))
+
+		const title = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Slide 1 title" })
+
+		expect(title.readOnly).toBe(true)
 	})
 })

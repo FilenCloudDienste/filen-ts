@@ -9,6 +9,7 @@ import { SHEET_PDF_JOB, sheetPdf, type SheetPdfRequest } from "../react/sheet/pr
 import { sheetPdfJob } from "../react/sheet/print/pdfJob"
 import { DEFAULT_PAGE_SETUP } from "../core/sheet/print/setup"
 import { nodeFontAssets } from "./sheetPdfFixtures"
+import { inflatedStreams } from "./pdfWriteFixtures"
 import { agileStreams, encryptedOfficeFile } from "./encryption/testing"
 import { BASIC, buildFixture, firstTile } from "./sheetSessionFixtures"
 
@@ -200,6 +201,17 @@ describe("sheet worker jobs", () => {
 
 		expect(await bytes(true)).toEqual(first)
 		expect(await bytes(false)).not.toEqual(first)
+
+		const archival = await sheetPdf(result.session, request, { deterministic: true, pdfa: true })
+
+		if (!archival.ok) throw new Error(`expected a PDF, got ${archival.reason}`)
+
+		const archived = new Uint8Array(await archival.blob.arrayBuffer())
+		const text = Buffer.from(archived).toString("latin1")
+
+		expect(text).toContain("<pdfaid:part>2</pdfaid:part>")
+		expect(inflatedStreams(archived)).toContain("/GTS_PDFA1")
+		expect(Buffer.from(first).toString("latin1")).not.toContain("pdfaid:part")
 		host.dispose()
 		close()
 	})

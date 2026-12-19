@@ -9,6 +9,7 @@ import {
 	xmlSafeText,
 	type DeckOp,
 	type Format,
+	type Paragraph,
 	type PasteRefusal,
 	type PresentationClip,
 	type PresentationRefusal,
@@ -18,25 +19,40 @@ import {
 } from "@filen/office/core/presentation"
 import type { ClipPartsResult, ClipSlidesResult, PresentationSessionApi } from "@filen/office/dom/presentation"
 import type { PreviewKey } from "@/lib/i18n"
+import type { PastedHtml } from "@/features/presentation/lib/pastedHtml"
 
 // The presentation editor's clipboard, one for every open deck (PowerPoint keeps one clipboard for all its windows):
 // the clip the last Cut or Copy made, with the session it came from, so a paste reaches another deck. The system
 // clipboard gets its text, HTML naming the clip, and a picture where there is one; a paste reads the clipboard and
 // pastes the clip when the HTML on it names it (or, where the browser gives no HTML back, its text is the clip's),
-// else the other app's picture or text. Slides pasted into another deck take its theme (PowerPoint's default "Use
-// Destination Theme": each on its matching layout); the editor has no paste options to keep their source formatting.
+// else the other app's picture, formatted text (lib/pastedHtml.ts) or text. Slides pasted into another deck take its
+// theme (PowerPoint's "Use Destination Theme": each on its matching layout), or into a PresentationML deck with Paste
+// Special keep their own master, layouts and theme ("Keep Source Formatting"); slides of a deck of another format than
+// the one they go into go through a copy of it in that format (HeldClip.convert). Paste Special chooses how the clip
+// or another app's content goes in.
+
+// The formats a deck takes slides of another deck in (a 97–2003 deck is only viewed).
+export type SlideTargetFormat = Exclude<Format, "ppt">
 
 export interface HeldClip {
 	readonly id: string
 	readonly clip: PresentationClip
 	// The deck's session it came from (its parts and slides are asked for by a paste into another deck).
 	readonly source: Pick<PresentationSessionApi, "clipParts" | "clipSlides">
+	// Slides as a paste into a deck of `format` (another than theirs) takes them: from a copy of their deck in that
+	// format (a PresentationML copy with its masters, for `designs`).
+	readonly convert?: (slides: readonly SlideRef[], designs: boolean, format: SlideTargetFormat) => Promise<ClipSlidesResult>
 }
 
 let held: HeldClip | undefined
 
-export function holdClip(clip: PresentationClip, source: HeldClip["source"], id: string = crypto.randomUUID()): HeldClip {
-	held = { id, clip, source }
+export function holdClip(
+	clip: PresentationClip,
+	source: HeldClip["source"],
+	id: string = crypto.randomUUID(),
+	convert?: HeldClip["convert"]
+): HeldClip {
+	held = { id, clip, source, ...(convert === undefined ? {} : { convert }) }
 
 	return held
 }
@@ -114,33 +130,52 @@ async function partsOf(clip: HeldClip, names: readonly string[]): Promise<ClipPa
 	}
 }
 
-// Slides of another deck as it hands them over (a cut's, as they were cut).
-async function slidesOf(clip: HeldClip, made: SlideClip): Promise<ClipSlidesResult> {
-	if (made.foreign !== undefined) return { ok: true, slides: made.foreign }
-
+// Slides of another deck as a deck of `format` takes them, as their deck hands them over (a cut's, as they were cut:
+// of a deck of that format); with `designs`, their masters too (a cut's asked of its deck by their refs: masters stay
+// when their slides are cut).
+async function slidesOf(clip: HeldClip, made: SlideClip, designs: boolean, format: SlideTargetFormat): Promise<ClipSlidesResult> {
 	try {
-		return await clip.source.clipSlides(made.slides)
+		if (made.foreign !== undefined) {
+			if (made.format !== format) return { ok: false, refusal: "unsupported" }
+			if (!designs) return { ok: true, slides: made.foreign }
+
+			const masters = [...new Set(made.foreign.flatMap(slide => (slide.design === undefined ? [] : [slide.design.master])))]
+			const asked = await clip.source.clipSlides([], masters)
+
+			return asked.ok ? { ok: true, slides: made.foreign, designs: asked.designs ?? [] } : asked
+		}
+
+		if (made.format !== format)
+			return clip.convert === undefined ? { ok: false, refusal: "unsupported" } : await clip.convert(made.slides, designs, format)
+
+		return designs ? await clip.source.clipSlides(made.slides, true) : await clip.source.clipSlides(made.slides)
 	} catch {
 		// Its deck closed meanwhile.
 		return { ok: false, refusal: "notFound" }
 	}
 }
 
-// What a paste of `clip` does here: shapes onto the slide in view, slides after it.
-export async function planPaste(clip: HeldClip, target: PasteTarget): Promise<PastePlan> {
+// What a paste of `clip` does here: shapes onto the slide in view, slides after it; slides of another deck with their
+// own masters for `keep` "source" (into a PresentationML deck).
+export async function planPaste(clip: HeldClip, target: PasteTarget, keep: "destination" | "source" = "destination"): Promise<PastePlan> {
 	const sameDeck = clip.source === target.session
 	const made = clip.clip
 
 	if (made.kind === "slides") {
 		if (!sameDeck) {
-			// PresentationML slides between PresentationML decks (an ODP page names its own document's styles).
-			if (made.format !== "pptx" || target.format !== "pptx") return { kind: "refused", reason: "unsupported" }
+			const format = target.format
 
-			const slides = await slidesOf(clip, made)
+			// Their own masters go into a PresentationML deck only (an ODP page takes the deck's theme).
+			if (format === "ppt" || (keep === "source" && format !== "pptx")) return { kind: "refused", reason: "unsupported" }
+			// A cut's slides are no longer in the deck a copy in another format would be made of.
+			if (made.held !== undefined && (made.foreign === undefined || made.format !== format))
+				return { kind: "refused", reason: "unsupported" }
+
+			const slides = await slidesOf(clip, made, keep === "source", format)
 
 			if (!slides.ok) return { kind: "refused", reason: slides.refusal }
 
-			const op = importSlidesOp(slides.slides, target.order, target.current)
+			const op = importSlidesOp(slides.slides, target.order, target.current, keep === "source" ? (slides.designs ?? []) : undefined)
 
 			return typeof op === "string" ? { kind: "refused", reason: op } : { kind: "slides", ops: [op], select: target.current + 1 }
 		}
@@ -168,20 +203,92 @@ export async function planPaste(clip: HeldClip, target: PasteTarget): Promise<Pa
 	return typeof op === "string" ? { kind: "refused", reason: op } : { kind: "shapes", slide: target.slide, op }
 }
 
-// Another app's text pasted on the slide: a text box holding it, a paragraph a line (what XML cannot carry taken out).
-export function pastedTextOp(op: DeckOp, text: string): DeckOp {
-	if (op.family !== "shape" || op.kind !== "insert" || op.shape.text === undefined) return op
+// Another app's plain text as paragraphs, one a line, tabs kept (what XML cannot carry taken out).
+export function plainParagraphs(text: string): Paragraph[] {
+	return text
+		.replace(/\r\n?/gu, "\n")
+		.replace(/\n$/u, "")
+		.split("\n")
+		.map(line => {
+			const clean = xmlSafeText(line)
+
+			return { pPr: {}, runs: clean === "" ? [] : [{ kind: "r" as const, text: clean, rPr: {} }] }
+		})
+}
+
+// A text box insert (insertTextBoxOp) holding `paragraphs`, each over the box's own paragraph properties.
+export function pastedParagraphsOp(op: DeckOp, paragraphs: readonly Paragraph[]): DeckOp {
+	if (op.family !== "shape" || op.kind !== "insert" || op.shape.text === undefined || paragraphs.length === 0) return op
 
 	const body = op.shape.text
 	const first = body.paragraphs[0] ?? { pPr: {}, runs: [] }
-	const lines = text.replace(/\r\n?/gu, "\n").replace(/\n$/u, "").split("\n")
-	const paragraphs = lines.map(line => {
-		const clean = xmlSafeText(line.replace(/\t/gu, " "))
 
-		return { ...first, runs: clean === "" ? [] : [{ kind: "r" as const, text: clean, rPr: {} }] }
-	})
+	return {
+		...op,
+		shape: {
+			...op.shape,
+			text: {
+				...body,
+				paragraphs: paragraphs.map(paragraph => ({ ...first, ...paragraph, pPr: { ...first.pPr, ...paragraph.pPr } }))
+			}
+		}
+	}
+}
 
-	return { ...op, shape: { ...op.shape, text: { ...body, paragraphs } } }
+// Another app's text pasted on the slide: a text box holding it, a paragraph a line.
+export function pastedTextOp(op: DeckOp, text: string): DeckOp {
+	return pastedParagraphsOp(op, plainParagraphs(text))
+}
+
+// A table insert (insertTableOp, of the pasted table's size) holding the pasted cells and their merges.
+export function pastedTableOp(op: DeckOp, table: Extract<PastedHtml, { kind: "table" }>): DeckOp {
+	if (op.family !== "shape" || op.kind !== "insert" || op.shape.frame?.kind !== "table") return op
+
+	const model = op.shape.frame.table
+	const rows = model.rows.map((row, r) => ({
+		...row,
+		cells: row.cells.map((cell, c) => {
+			const pasted = table.rows[r]?.[c]
+
+			if (pasted === undefined) return cell
+
+			const first = cell.text.paragraphs[0] ?? { pPr: {}, runs: [] }
+			const paragraphs =
+				pasted.paragraphs.length === 0
+					? cell.text.paragraphs
+					: pasted.paragraphs.map(paragraph => ({ ...first, ...paragraph, pPr: { ...first.pPr, ...paragraph.pPr } }))
+
+			return {
+				...cell,
+				text: { ...cell.text, paragraphs },
+				...(pasted.gridSpan === undefined ? {} : { gridSpan: pasted.gridSpan }),
+				...(pasted.rowSpan === undefined ? {} : { rowSpan: pasted.rowSpan }),
+				...(pasted.hMerge === true ? { hMerge: true } : {}),
+				...(pasted.vMerge === true ? { vMerge: true } : {})
+			}
+		})
+	}))
+
+	return { ...op, shape: { ...op.shape, frame: { ...op.shape.frame, table: { ...model, rows } } } }
+}
+
+// How Paste Special can paste what the clipboard holds: the app's own clip (or another app's HTML) with the slide's
+// theme, another app's HTML with its own formatting, slides of another deck with this deck's theme or their own, its
+// text alone, or its picture.
+export type PasteChoice = "destination" | "source" | "slidesDestination" | "slidesSource" | "text" | "picture"
+
+// `own`: the clip is the app's; "slides": slides of another deck that a paste here can give their own masters.
+export function pasteChoices(data: PastedData, own: boolean | "slides"): PasteChoice[] {
+	const choices: PasteChoice[] = []
+	const html = own === false && data.html.trim() !== ""
+
+	if (own === "slides") choices.push("slidesDestination", "slidesSource")
+	else if (own || html) choices.push("destination")
+	if (html) choices.push("source")
+	if (data.text.trim() !== "") choices.push("text")
+	if (data.files.some(file => file.type.startsWith("image/"))) choices.push("picture")
+
+	return choices
 }
 
 // The message a refused Cut, Copy or Paste shows.

@@ -41,6 +41,13 @@ const SIDES = [
 ] as const
 
 const ANCHORS: Readonly<Record<string, string>> = { t: "top", ctr: "middle", b: "bottom" }
+const ROTATIONS: ReadonlyMap<string, string> = new Map([
+	["horz", "0"],
+	["vert", "270"],
+	["eaVert", "270"],
+	["mongolianVert", "270"],
+	["vert270", "90"]
+])
 
 function border(line: LineProps | "none"): string | Refused {
 	if (line === "none") return "none"
@@ -105,6 +112,11 @@ function cellChanges(props: TableCellProps | undefined): StyleChanges | Refused 
 	}
 
 	if (props.anchor !== undefined) setProperty(changes, "table-cell", "style:vertical-align", ANCHORS[props.anchor] ?? "top")
+
+	// The turn of the text (§20.339 style:rotation-angle, counter-clockwise degrees): vert runs top to bottom.
+	const rotation = props.vert === undefined ? undefined : ROTATIONS.get(props.vert)
+
+	if (rotation !== undefined) setProperty(changes, "table-cell", "style:rotation-angle", rotation)
 	if (props.borders?.tl2br !== undefined || props.borders?.bl2tr !== undefined) {
 		for (const [side, name] of [
 			["tl2br", "style:diagonal-tl-br"],

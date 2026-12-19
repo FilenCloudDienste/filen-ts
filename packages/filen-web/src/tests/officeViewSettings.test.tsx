@@ -24,8 +24,14 @@ vi.mock("@/lib/storage/adapter", () => ({
 	}
 }))
 
-const { DEFAULT_OFFICE_VIEW_SETTINGS, loadOfficeViewSettings, officeViewSettings, setOfficeViewSettings, useOfficeViewSettings } =
-	await import("@/features/office/lib/officeViewSettings")
+const {
+	DEFAULT_OFFICE_VIEW_SETTINGS,
+	loadOfficeViewSettings,
+	officeViewSettings,
+	pdfaExport,
+	setOfficeViewSettings,
+	useOfficeViewSettings
+} = await import("@/features/office/lib/officeViewSettings")
 
 describe("office view settings", () => {
 	it("holds the defaults until boot read the stored choice once, then the choice, and stores a change", async () => {
@@ -45,5 +51,25 @@ describe("office view settings", () => {
 
 		expect(result.current.notesPane).toBe(false)
 		expect(stored.get("office.viewSettings.v1")).toEqual({ markup: "all", docxView: "pages", slideRail: false, notesPane: false })
+	})
+
+	it("exports PDF/A only once chosen, and never for a protected file", async () => {
+		await loadOfficeViewSettings()
+
+		// A choice stored before the setting existed: off.
+		expect(pdfaExport(false)).toBe(false)
+
+		act(() => {
+			setOfficeViewSettings({ pdfa: true })
+		})
+
+		expect(pdfaExport(false)).toBe(true)
+		expect(pdfaExport(true)).toBe(false)
+
+		act(() => {
+			setOfficeViewSettings({ pdfa: false })
+		})
+
+		expect(pdfaExport(false)).toBe(false)
 	})
 })

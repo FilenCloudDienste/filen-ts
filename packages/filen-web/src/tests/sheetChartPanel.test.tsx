@@ -10,7 +10,11 @@ import {
 	groupingOptions,
 	labelPositionOptions,
 	numberField,
-	selectionReference
+	selectionReference,
+	seriesLook,
+	styleColumn,
+	styleWithColumn,
+	valueErrorBars
 } from "@/features/spreadsheet/charts/chartPanel.logic"
 
 // The chart editor panel: what it offers for the chart it shows, and the one edit each change sends (text fields on
@@ -20,7 +24,14 @@ afterEach(() => {
 	cleanup()
 })
 
+const LOOK = {
+	format: { color: { kind: "auto" }, dash: null, width: null, marker: null, markerSize: null },
+	trendlines: [],
+	errorBars: []
+} as const
+
 const INFO: ChartInfo = {
+	style: 2,
 	title: "Fruit",
 	legend: "r",
 	plots: [
@@ -30,6 +41,7 @@ const INFO: ChartInfo = {
 			type: "column",
 			grouping: "clustered",
 			threeD: false,
+			filled: true,
 			axes: [111, 222],
 			labels: null,
 			series: [
@@ -41,9 +53,22 @@ const INFO: ChartInfo = {
 					nameRef: "Data!$B$1",
 					categories: "Data!$A$2:$A$4",
 					values: "Data!$B$2:$B$4",
-					labels: null
+					labels: null,
+					...LOOK
 				},
-				{ index: 1, idx: 1, order: 1, name: "Kept", nameRef: null, categories: null, values: "Data!$C$2:$C$4", labels: null }
+				{
+					index: 1,
+					idx: 1,
+					order: 1,
+					name: "Kept",
+					nameRef: null,
+					categories: null,
+					values: "Data!$C$2:$C$4",
+					labels: null,
+					...LOOK,
+					trendlines: [{ type: "poly", order: 3, period: null, forward: null, backward: null }],
+					errorBars: [{ direction: null, type: "both", valueType: "percentage", value: 5, endCap: true }]
+				}
 			]
 		}
 	],
@@ -81,7 +106,7 @@ const INFO: ChartInfo = {
 	]
 }
 
-function panel(readOnly = false, info: ChartInfo = INFO) {
+function panel(readOnly = false, info: ChartInfo = INFO, lookFixed = false) {
 	const edits: SheetChartEdit[] = []
 	const onClose = vi.fn()
 
@@ -89,7 +114,7 @@ function panel(readOnly = false, info: ChartInfo = INFO) {
 		<ChartPanel
 			sheet={1}
 			part="xl/charts/chart1.xml"
-			state={{ status: "ready", info, readOnly }}
+			state={{ status: "ready", info, readOnly, lookFixed }}
 			canEdit
 			selection={{ startRow: 1, startCol: 3, endRow: 3, endCol: 3 }}
 			onEdit={edit => {
@@ -183,9 +208,51 @@ describe("chart editor panel", () => {
 
 		if (plot === undefined) throw new Error("no plot")
 
-		panel(false, { ...INFO, plots: [{ ...plot, type: "radar", element: "radarChart" }] })
+		panel(false, { ...INFO, plots: [{ ...plot, type: "other", element: "stockChart" }] })
 
-		expect(screen.getByText("Chart type: Radar")).toBeTruthy()
+		expect(screen.getByText("Chart type: Other")).toBeTruthy()
+	})
+
+	it("sends a series' colour, line width, trendline order and error amount, naming the series by its id", () => {
+		const { edits } = panel()
+		const sold = within(screen.getByRole("group", { name: "Sold" }))
+
+		fireEvent.click(sold.getByRole("button", { name: "Format" }))
+		fireEvent.click(sold.getByRole("button", { name: "Color" }))
+		fireEvent.click(screen.getByRole("button", { name: "Automatic" }))
+
+		const width = sold.getByLabelText("Width (pt)")
+
+		fireEvent.change(width, { target: { value: "2.25" } })
+		fireEvent.blur(width)
+
+		const kept = within(screen.getByRole("group", { name: "Kept" }))
+
+		fireEvent.click(kept.getByRole("button", { name: "Format" }))
+		expect(kept.getByLabelText<HTMLInputElement>("Order").value).toBe("3")
+		fireEvent.change(kept.getByLabelText("Order"), { target: { value: "4" } })
+		fireEvent.blur(kept.getByLabelText("Order"))
+		fireEvent.change(kept.getByLabelText("Amount"), { target: { value: "10" } })
+		fireEvent.blur(kept.getByLabelText("Amount"))
+		expect(edits).toEqual([
+			{ kind: "series.format", series: 0, id: 0, format: { color: null } },
+			{ kind: "series.format", series: 0, id: 0, format: { width: 2.25 } },
+			{ kind: "series.trendline", series: 1, id: 1, trendline: { type: "poly", order: 4 } },
+			{ kind: "series.errorBars", series: 1, id: 1, errorBars: { type: "both", valueType: "percentage", value: 10, endCap: true } }
+		])
+	})
+
+	it("offers no colours or series format when the file cannot hold them", () => {
+		panel()
+		expect(screen.getByText("Colors")).toBeTruthy()
+		expect(within(screen.getByRole("group", { name: "Sold" })).getByRole("button", { name: "Format" })).toBeTruthy()
+		cleanup()
+
+		panel(false, INFO, true)
+
+		expect(screen.queryByText("Colors")).toBeNull()
+		expect(within(screen.getByRole("group", { name: "Sold" })).queryByRole("button", { name: "Format" })).toBeNull()
+		expect(screen.getByLabelText("Chart title")).toBeTruthy()
 	})
 
 	it("takes focus when it opens, at its heading", () => {
@@ -206,7 +273,7 @@ describe("chart editor panel", () => {
 		const view = render(
 			<ChartPanel
 				{...props}
-				state={{ status: "ready", info: INFO, readOnly: false }}
+				state={{ status: "ready", info: INFO, readOnly: false, lookFixed: false }}
 			/>
 		)
 		const remove = within(screen.getByRole("group", { name: "Sold" })).getByRole("button", { name: "Remove series" })
@@ -222,7 +289,7 @@ describe("chart editor panel", () => {
 		view.rerender(
 			<ChartPanel
 				{...props}
-				state={{ status: "ready", info: { ...INFO, plots: [kept] }, readOnly: false }}
+				state={{ status: "ready", info: { ...INFO, plots: [kept] }, readOnly: false, lookFixed: false }}
 			/>
 		)
 		expect(screen.queryByRole("group", { name: "Sold" })).toBeNull()
@@ -261,5 +328,71 @@ describe("chart editor choices", () => {
 		expect(numberField("")).toBeNull()
 		expect(numberField("ten")).toBeUndefined()
 		expect(selectionReference({ startRow: 0, startCol: 0, endRow: 4, endCol: 1 })).toBe("A1:B5")
+	})
+})
+
+describe("chart series look", () => {
+	type Plot = ChartInfo["plots"][number]
+
+	function first<T>(list: readonly T[]): T {
+		const [item] = list
+
+		if (item === undefined) throw new Error("empty")
+
+		return item
+	}
+
+	const plot = (element: string, grouping: Plot["grouping"] = null, filled = false): Plot => ({
+		...first(INFO.plots),
+		element,
+		grouping,
+		filled
+	})
+
+	it("offers what each plot's series take: no colour of their own on slices, markers on lines, trendlines unstacked", () => {
+		expect(seriesLook(plot("barChart", "clustered", true))).toEqual({
+			color: true,
+			line: true,
+			lined: false,
+			trendline: true,
+			errorBars: true
+		})
+		expect(seriesLook(plot("barChart", "stacked", true))).toMatchObject({ trendline: false, errorBars: true })
+		expect(seriesLook(plot("pieChart", null, true))).toEqual({
+			color: false,
+			line: true,
+			lined: false,
+			trendline: false,
+			errorBars: false
+		})
+		expect(seriesLook(plot("lineChart", "standard"))).toMatchObject({ color: true, lined: true, trendline: true })
+		expect(seriesLook(plot("radarChart"))).toMatchObject({ lined: true, trendline: false, errorBars: false })
+		// A filled radar's series are areas: a fill colour and a border, no markers.
+		expect(seriesLook(plot("radarChart", null, true))).toEqual({
+			color: true,
+			line: true,
+			lined: false,
+			trendline: false,
+			errorBars: false
+		})
+		expect(seriesLook(plot("bar3DChart", "clustered", true))).toMatchObject({ trendline: false, errorBars: false })
+		expect(seriesLook(plot("stockChart"))).toEqual({ color: false, line: false, lined: false, trendline: false, errorBars: false })
+	})
+
+	it("changes the chart style's colour column and keeps its row", () => {
+		expect(styleColumn(2)).toBe("1")
+		expect(styleColumn(26)).toBe("1")
+		expect(styleWithColumn(26, "0")).toBe(25)
+		expect(styleWithColumn(2, "7")).toBe(8)
+	})
+
+	it("edits the error bars along the value axis: y of a scatter series", () => {
+		const series = first(first(INFO.plots).series)
+		const x = { direction: "x", type: "both", valueType: "fixedVal", value: 1, endCap: true } as const
+		const y = { ...x, direction: "y" } as const
+
+		expect(valueErrorBars({ ...series, errorBars: [x, y] }, plot("scatterChart"))).toBe(y)
+		expect(valueErrorBars({ ...series, errorBars: [x] }, plot("scatterChart"))).toBeNull()
+		expect(valueErrorBars({ ...series, errorBars: [] }, plot("barChart"))).toBeNull()
 	})
 })

@@ -250,19 +250,18 @@ describe("presentation media serving", () => {
 		const harness = await mediaHarness(storedMedia(videoDeck(video)))
 		const base = harness.session.package.source
 		const reads = { media: 0 }
+		const source = Object.assign(Object.create(null) as object, {
+			size: base.size,
+			read: (offset: number, length: number) => base.read(offset, length),
+			readMedia: (offset: number, length: number) => {
+				reads.media += length
 
-		harness.session.package = {
-			...harness.session.package,
-			source: Object.assign(Object.create(null) as object, {
-				size: base.size,
-				read: (offset: number, length: number) => base.read(offset, length),
-				readMedia: (offset: number, length: number) => {
-					reads.media += length
+				return base.read(offset, length)
+			}
+		})
 
-					return base.read(offset, length)
-				}
-			})
-		}
+		// The session's archive reads its own source, as an opened package's does.
+		harness.session.package = { ...harness.session.package, source, archive: await ZipArchive.open(source) }
 
 		await harness.media("/ppt/media/media1.mp4")
 
@@ -282,15 +281,13 @@ describe("presentation media serving", () => {
 
 		const harness = await mediaHarness(videoDeck(video))
 		const base = harness.session.package.source
+		const source = Object.assign(Object.create(null) as object, {
+			size: base.size,
+			read: (offset: number, length: number) => base.read(offset, length),
+			readMedia: (offset: number, length: number) => read((at, size) => base.read(at, size), offset, length)
+		})
 
-		harness.session.package = {
-			...harness.session.package,
-			source: Object.assign(Object.create(null) as object, {
-				size: base.size,
-				read: (offset: number, length: number) => base.read(offset, length),
-				readMedia: (offset: number, length: number) => read((at, size) => base.read(at, size), offset, length)
-			})
-		}
+		harness.session.package = { ...harness.session.package, source, archive: await ZipArchive.open(source) }
 
 		return { harness, video }
 	}

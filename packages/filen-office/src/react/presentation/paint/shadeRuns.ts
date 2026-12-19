@@ -68,8 +68,8 @@ function outline(data: DrawingData, item: number): { readonly coords: number; re
 	return { coords: at - start, turn: Math.sign(area) }
 }
 
-// Whether `item` continues the run that `last` ends: same placement, flags and clip, its outline right after and
-// turning the same way.
+// Whether `item` continues the run that `last` ends: same placement, flags, clip and nested element, its outline right
+// after and turning the same way.
 function continues(data: DrawingData, last: number, item: number): boolean {
 	const floats = data.itemFloats
 	const ints = data.itemInts
@@ -86,6 +86,7 @@ function continues(data: DrawingData, last: number, item: number): boolean {
 		ints[i + ItemInt.FLAGS] !== ints[j + ItemInt.FLAGS] ||
 		((ints[j + ItemInt.FLAGS] ?? 0) & ItemFlag.EVEN_ODD) !== 0 ||
 		(data.itemClips?.[last] ?? -1) !== (data.itemClips?.[item] ?? -1) ||
+		(data.itemEffects?.[last] ?? -1) !== (data.itemEffects?.[item] ?? -1) ||
 		ints[j + ItemInt.FIRST_COMMAND] !== commandsEnd
 	)
 		return false
@@ -133,6 +134,7 @@ export function mergeShadedRuns(data: DrawingData): DrawingData {
 	const itemFloats = new Float32Array(count * ITEM_FLOATS)
 	const itemInts = new Int32Array(count * ITEM_INTS)
 	const itemClips = data.itemClips === undefined ? undefined : new Int32Array(count)
+	const itemEffects = data.itemEffects === undefined ? undefined : new Int32Array(count)
 	const paints = [...data.paints]
 	let out = 0
 	let run = 0
@@ -144,6 +146,7 @@ export function mergeShadedRuns(data: DrawingData): DrawingData {
 		itemInts.set(data.itemInts.subarray(item * ITEM_INTS, (item + 1) * ITEM_INTS), out * ITEM_INTS)
 
 		if (itemClips !== undefined) itemClips[out] = data.itemClips?.[item] ?? -1
+		if (itemEffects !== undefined) itemEffects[out] = data.itemEffects?.[item] ?? -1
 
 		if (item !== from) {
 			item++
@@ -210,7 +213,8 @@ export function mergeShadedRuns(data: DrawingData): DrawingData {
 		itemFloats,
 		itemInts,
 		paints,
-		...(itemClips === undefined ? {} : { itemClips })
+		...(itemClips === undefined ? {} : { itemClips }),
+		...(itemEffects === undefined ? {} : { itemEffects })
 	}
 
 	merged.set(data, result)

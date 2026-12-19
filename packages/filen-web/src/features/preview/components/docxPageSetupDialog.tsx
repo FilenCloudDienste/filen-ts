@@ -1,16 +1,21 @@
 import type { SubmitEvent } from "react"
 import { useTranslation } from "react-i18next"
 import {
+	DOCX_PAGE_ALIGNMENTS,
 	DOCX_PAGE_NUMBER_FORMATS,
 	type DocxEditorCommand,
 	type DocxLineNumberRestart,
 	type DocxOrientation,
+	type DocxPageAlignment,
 	type DocxPageNumberFormat
 } from "@filen/office/core/docx/edit"
-import { currentPageSetup, type DocxCurrentPageSetup, type PagedEditor } from "@filen/office/core/docx/paged"
+import { currentPageSetup, pageDesignSupportedOf, type DocxCurrentPageSetup, type PagedEditor } from "@filen/office/core/docx/paged"
 import {
 	MARGIN_PRESETS,
+	PAGE_BORDER_STYLES,
+	PAGE_BORDER_WIDTHS,
 	PAPER_SIZES,
+	STANDARD_SWATCHES,
 	fromTwips,
 	lengthUnit,
 	marginsPresetOf,
@@ -20,6 +25,8 @@ import {
 	toTwips,
 	turnedMargins,
 	useInputForm,
+	type DocxBoxBorder,
+	type DocxColumnLayout,
 	type DocxInputChannelProps,
 	type DocxLengthUnit,
 	type DocxPageSetupForm
@@ -32,7 +39,8 @@ import { Switch } from "@/components/ui/switch"
 import type { PreviewKey } from "@/lib/i18n"
 
 // Word's Page Setup as one dialog (asked for with page.setup's input from the ⋯ menu): paper size (presets
-// or typed), orientation, margins (presets or typed), columns 1–3, where page numbers start and how they are
+// or typed), orientation, margins (presets or typed), columns 1–3 or Word's Left and Right presets, where the text
+// sits between the top and bottom margins, a box of page borders, where page numbers start and how they are
 // written, line numbers, and whether it applies to the caret's section or the whole document. Prefilled from
 // the caret's section as edited (currentPageSetup); only what changes is sent (everything for the whole
 // document). A refusal keeps the dialog open and says so.
@@ -53,8 +61,19 @@ const LINE_NUMBERS: readonly { value: DocxLineNumberRestart | "none"; label: Pre
 	{ value: "newSection", label: "previewDocxLineNumbersSection" }
 ]
 
+const ALIGNMENT_LABELS: Readonly<Record<DocxPageAlignment, PreviewKey>> = {
+	top: "previewDocxPageAlignTop",
+	center: "previewDocxPageAlignCenter",
+	both: "previewDocxPageAlignJustified",
+	bottom: "previewDocxPageAlignBottom"
+}
+
 const NO_FORMAT = "other"
 const CUSTOM = "custom"
+const NO_BORDER = "none"
+const BOX = "box"
+// The box Word's Page Borders > Box draws first: a single ½-point line in the automatic colour.
+const DEFAULT_BOX: DocxBoxBorder = { style: "single", size: 4, color: "auto" }
 
 type LengthKey = "width" | "height" | "top" | "bottom" | "left" | "right"
 
@@ -74,6 +93,9 @@ interface Draft {
 	readonly customMargins: boolean
 	readonly mirrored: boolean
 	readonly columns: number
+	readonly columnLayout: DocxColumnLayout
+	readonly verticalAlignment: DocxPageAlignment
+	readonly border: DocxBoxBorder | null | "custom"
 	readonly continued: boolean
 	readonly start: string
 	readonly format: DocxPageNumberFormat | null
@@ -109,6 +131,9 @@ function draftOf(current: DocxCurrentPageSetup, unit: DocxLengthUnit): Draft {
 		customMargins: false,
 		mirrored: form.mirrored,
 		columns: form.columns,
+		columnLayout: form.columnLayout,
+		verticalAlignment: form.verticalAlignment,
+		border: form.border,
 		continued: form.numberStart === null,
 		start: String(form.numberStart ?? 1),
 		format: form.numberFormat,
@@ -169,6 +194,9 @@ function formOf(draft: Draft, unit: DocxLengthUnit): DocxPageSetupForm | null {
 		margins: { top, bottom, left, right },
 		mirrored: draft.mirrored,
 		columns: draft.columns,
+		columnLayout: draft.columnLayout,
+		verticalAlignment: draft.verticalAlignment,
+		border: draft.border,
 		numberStart: draft.continued ? null : start,
 		numberFormat: draft.format,
 		lineNumbers: draft.lineNumbers,
@@ -230,7 +258,6 @@ export function DocxPageSetupDialog({ editor, readOnly, enabled, inputRequest, o
 	const twips = (key: LengthKey) => lengthOf(draft, key, unit)
 	const orientation = orientationOf(draft, unit)
 	const form = formOf(draft, unit)
-	const command: DocxEditorCommand | null = form === null ? null : pageSetupCommand(draft.current, form)
 	const paper = draft.customPaper ? CUSTOM : paperOf(Math.min(twips("width"), twips("height")), Math.max(twips("width"), twips("height")))
 	const margins = draft.customMargins
 		? CUSTOM
@@ -239,7 +266,25 @@ export function DocxPageSetupDialog({ editor, readOnly, enabled, inputRequest, o
 				draft.mirrored,
 				orientation === "landscape"
 			)
-	const columns = [1, 2, 3, ...(draft.columns > 3 ? [draft.columns] : [])]
+	// Page borders, vertical alignment and unequal columns where the document keeps them; elsewhere the section's own
+	// Left or Right columns alone are offered (kept as they are).
+	const design = pageDesignSupportedOf(editor)
+	const command: DocxEditorCommand | null = form === null ? null : pageSetupCommand(draft.current, form, design)
+	const opened = design ? undefined : pageSetupForm(draft.current).columnLayout
+	const columns = [
+		...[1, 2, 3, ...(draft.columns > 3 ? [draft.columns] : [])].map(count => ({ value: String(count), label: String(count) })),
+		...(["left", "right"] as const).flatMap(layout =>
+			design || opened === layout
+				? [{ value: layout, label: t(layout === "left" ? "previewDocxColumnsLeft" : "previewDocxColumnsRight") }]
+				: []
+		),
+		...(draft.columnLayout === "custom" ? [{ value: CUSTOM, label: t("previewDocxCustom") }] : [])
+	]
+	const columnValue = draft.columnLayout === "equal" ? String(draft.columns) : draft.columnLayout
+	const box = typeof draft.border === "object" ? draft.border : null
+	const setBox = (patch: Partial<DocxBoxBorder>): void => {
+		set({ border: { ...(box ?? DEFAULT_BOX), ...patch } })
+	}
 	const close = (): void => {
 		onInputDone(nonce)
 	}
@@ -426,10 +471,14 @@ export function DocxPageSetupDialog({ editor, readOnly, enabled, inputRequest, o
 				</Field>
 				<DocxChoiceField
 					label={t("previewDocxColumns")}
-					value={String(draft.columns)}
-					items={columns.map(count => ({ value: String(count), label: String(count) }))}
-					onChange={count => {
-						set({ columns: Number(count) })
+					value={columnValue}
+					items={columns}
+					onChange={value => {
+						if (value === "left" || value === "right") {
+							set({ columns: 2, columnLayout: value })
+						} else if (value !== CUSTOM) {
+							set({ columns: Number(value), columnLayout: "equal" })
+						}
 					}}
 				/>
 				<DocxChoiceField
@@ -440,6 +489,78 @@ export function DocxPageSetupDialog({ editor, readOnly, enabled, inputRequest, o
 						set({ lineNumbers: value === "none" ? null : value })
 					}}
 				/>
+				{design ? (
+					<>
+						<DocxChoiceField
+							label={t("previewDocxPageAlign")}
+							value={draft.verticalAlignment}
+							items={DOCX_PAGE_ALIGNMENTS.map(alignment => ({ value: alignment, label: t(ALIGNMENT_LABELS[alignment]) }))}
+							onChange={verticalAlignment => {
+								set({ verticalAlignment })
+							}}
+						/>
+						<DocxChoiceField
+							label={t("previewDocxPageBorders")}
+							value={draft.border === null ? NO_BORDER : draft.border === "custom" ? CUSTOM : BOX}
+							items={[
+								{ value: NO_BORDER, label: t("previewDocxPageBordersNone") },
+								{ value: BOX, label: t("previewDocxPageBordersBox") },
+								...(draft.border === "custom" ? [{ value: CUSTOM, label: t("previewDocxCustom") }] : [])
+							]}
+							onChange={value => {
+								if (value === NO_BORDER) {
+									set({ border: null })
+								} else if (value === BOX) {
+									set({ border: box ?? DEFAULT_BOX })
+								}
+							}}
+						/>
+						{box === null ? null : (
+							<div className="col-span-2 grid grid-cols-3 gap-4">
+								<DocxChoiceField
+									label={t("previewDocxTableBorderStyle")}
+									value={box.style}
+									items={[
+										...PAGE_BORDER_STYLES.map(entry => ({ value: entry.style, label: t(entry.label) })),
+										...(PAGE_BORDER_STYLES.some(entry => entry.style === box.style)
+											? []
+											: [{ value: box.style, label: t("previewDocxCustom") }])
+									]}
+									onChange={style => {
+										setBox({ style })
+									}}
+								/>
+								<DocxChoiceField
+									label={t("previewDocxTableBorderWidth")}
+									value={String(box.size)}
+									items={[...new Set([...PAGE_BORDER_WIDTHS, box.size])]
+										.sort((a, b) => a - b)
+										.map(size => ({
+											value: String(size),
+											label: t("previewDocxTableBorderPoints", { points: size / 8 })
+										}))}
+									onChange={size => {
+										setBox({ size: Number(size) })
+									}}
+								/>
+								<DocxChoiceField
+									label={t("previewDocxTableBorderColor")}
+									value={box.color}
+									items={[
+										{ value: "auto", label: t("previewDocxTableBorderColorAuto") },
+										...STANDARD_SWATCHES.map(swatch => ({ value: swatch.rgb, label: t(swatch.label.name) })),
+										...(box.color === "auto" || STANDARD_SWATCHES.some(swatch => swatch.rgb === box.color)
+											? []
+											: [{ value: box.color, label: `#${box.color}` }])
+									]}
+									onChange={color => {
+										setBox({ color })
+									}}
+								/>
+							</div>
+						)}
+					</>
+				) : null}
 				<Field
 					orientation="horizontal"
 					className="col-span-2"

@@ -202,6 +202,57 @@ describe("presentation jobs over the jobs port", () => {
 		expect(bytes.length).toBe(0)
 	})
 
+	it("protects a PDF with the passwords and permissions chosen for the export", { timeout: 60_000 }, async () => {
+		const context = await openDeck(deck())
+		const { outcome, bytes } = await job(context, "pdf", {
+			layout: "slides",
+			includeHidden: false,
+			protect: false,
+			protection: { userPassword: "open", ownerPassword: "owner", permissions: { print: "none", modify: false } }
+		})
+
+		expect(outcome).toMatchObject({ kind: "done" })
+		await expect(openPdf(bytes)).rejects.toThrow()
+
+		const pdf = await openPdf(bytes, "open")
+
+		expect(pdf.numPages).toBe(2)
+		// pdf.js lists what /P grants: neither print (3) nor modify (4).
+		const granted = await pdf.getPermissions()
+
+		expect(granted).not.toContain(4)
+		expect(granted).not.toContain(8)
+		expect(granted).toContain(16)
+		expect((await openPdf(bytes, "owner")).numPages).toBe(2)
+	})
+
+	it("refuses restricted permissions a permissions password would not hold", { timeout: 60_000 }, async () => {
+		const context = await openDeck(deck())
+		const { outcome, bytes } = await job(context, "pdf", {
+			layout: "slides",
+			includeHidden: false,
+			protect: false,
+			protection: { userPassword: "same", ownerPassword: "same", permissions: { copy: false } }
+		})
+
+		expect(outcome).toMatchObject({ kind: "refused", reason: "protectionInvalid" })
+		expect(bytes.length).toBe(0)
+	})
+
+	it("refuses a malformed protection rather than exporting under the deck's own password", { timeout: 60_000 }, async () => {
+		const context = await openDeck(deck())
+		const malformed: unknown = { userPassword: "open", ownerPassword: "owner", permissions: { print: "all" } }
+		const { outcome, bytes } = await job(context, "pdf", {
+			layout: "slides",
+			includeHidden: false,
+			protect: false,
+			protection: malformed as NonNullable<JobRequests["pdf"]["protection"]>
+		})
+
+		expect(outcome).toMatchObject({ kind: "refused", reason: "protectionInvalid" })
+		expect(bytes.length).toBe(0)
+	})
+
 	const PROTECTED = join(CORPUS_DIR, "pptx", "tika__testPPT_protected_passtika.pptx")
 	// Opt-in: FILEN_OFFICE_PDF_TOOLS=<dir> holding qpdf/bin/qpdf.
 	const QPDF = join(process.env["FILEN_OFFICE_PDF_TOOLS"] ?? "", "qpdf", "bin", "qpdf")

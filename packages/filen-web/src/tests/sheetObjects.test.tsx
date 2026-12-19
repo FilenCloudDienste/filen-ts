@@ -9,7 +9,8 @@ import type { SheetLayout } from "@filen/office/core/sheet"
 import type { SheetBodyExtension } from "@/features/spreadsheet/components/sheetExtension"
 import type { SheetHandle } from "@/features/spreadsheet/hooks/useSheetSession"
 import { requestImage } from "@/features/spreadsheet/objects/insertRequests"
-import { objectLabel, objectsEditable, pictureRefusalKey } from "@/features/spreadsheet/objects/objects.logic"
+import { requestShape } from "@/features/spreadsheet/objects/shapeRequests"
+import { WORDART_ENTRIES, objectLabel, objectsEditable, pictureRefusalKey } from "@/features/spreadsheet/objects/objects.logic"
 import { selectObject, selectedObjectKey } from "@/features/spreadsheet/objects/objectSelection"
 import { openGrid, workbook } from "@/tests/sheetMenusFixtures"
 import { GridHarness } from "@/tests/sheetMenusHarness"
@@ -106,7 +107,8 @@ function Objects({
 		gridRef: { current: handle },
 		handle: { session: grid.model.session } as unknown as SheetHandle,
 		canEdit,
-		text: false
+		text: false,
+		ods: false
 	})
 
 	useEffect(() => {
@@ -583,6 +585,19 @@ describe("sheet objects view", () => {
 		})
 		expect((await screen.findByRole("dialog")).textContent).toBe("Insert an image from your drive")
 	})
+
+	it("inserts WordArt holding placeholder text when the toolbar asks for it, and opens its text", async () => {
+		const { model } = await mount()
+
+		act(() => {
+			requestShape(model, "wordArt:accent1")
+		})
+
+		const field = await screen.findByRole("textbox")
+
+		expect((field as HTMLTextAreaElement).value).toBe("Your text here")
+		expect(model.layout(0)?.extensions?.drawings?.objects.at(-1)?.name).toMatch(/^Rectangle \d+$/)
+	})
 })
 
 describe("sheet objects logic", () => {
@@ -611,6 +626,11 @@ describe("sheet objects logic", () => {
 		expect(objectLabel(object("Logo", "Picture 1", "picture"), t)).toBe("Logo")
 		expect(objectLabel(object(" ", "Picture 1", "picture"), t)).toBe("Picture 1")
 		expect(objectLabel(object("", "", "chart"), t)).toBe("previewSheetObjectChart")
+	})
+
+	it("lists every WordArt look once, each with its own label", () => {
+		expect(new Set(WORDART_ENTRIES.map(entry => entry.style)).size).toBe(WORDART_ENTRIES.length)
+		expect(new Set(WORDART_ENTRIES.map(entry => entry.key)).size).toBe(WORDART_ENTRIES.length)
 	})
 
 	it("says what a refused picture is with the workbook's own words", () => {
