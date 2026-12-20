@@ -543,9 +543,9 @@ export interface DesktopSyncTransfer {
 }
 
 // `skippedSymlinks` is no issue (see DesktopSyncSkippedSymlink), so no part of `unsyncable`. `failed` is how many
-// problems the engine remembers of the pair (see `problems`), which include the `unsyncable` items but for
-// `unsyncableUnlisted` of them: those that failed again and again under a directory that failed in the same sync, whose
-// problem covers them.
+// problems the engine remembers of the pair (see `problems`) but an unreachable server's, which the engine keeps trying
+// and the pair shows as offline. They include the `unsyncable` items but for `unsyncableUnlisted` of them: those that
+// failed again and again under a directory that failed in the same sync, whose problem covers them.
 export interface DesktopSyncIssueCounts {
 	conflicts: number
 	heldDeletions: number

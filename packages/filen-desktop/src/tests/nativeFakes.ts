@@ -524,7 +524,10 @@ export function fakeEngine(pairs: SyncPairInfo[] = [pairInfo()]) {
 					problems: state.problems.slice(Number(offset), Number(offset + limit)),
 					total: BigInt(state.problems.length),
 					more: false,
-					groups: [],
+					groups: [...Map.groupBy(state.problems, known => known.problem.cause)].map(([cause, known]) => ({
+						cause,
+						count: BigInt(known.length)
+					})),
 					deletionsOnHold: false,
 					revision: state.revision
 				})

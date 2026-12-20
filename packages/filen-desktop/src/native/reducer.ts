@@ -1,4 +1,4 @@
-import type { ErrorKind, HaltReason, SyncPairInfo, SyncPassEvent, SyncPassReport, WatchStatus } from "@filen/sdk-rs"
+import type { ErrorKind, HaltReason, SyncPairInfo, SyncPassEvent, SyncPassReport, SyncProblemPage, WatchStatus } from "@filen/sdk-rs"
 import type {
 	DesktopSyncHalt,
 	DesktopSyncIssueCounts,
@@ -594,6 +594,17 @@ function needsAttention(runtime: PairRuntime): boolean {
 	)
 }
 
+export type ProblemCount = Pick<SyncProblemPage, "total" | "revision" | "groups">
+
+// The problems that ask for attention: all but an unreachable server's. The engine keeps trying those on its own, and
+// lists them until a pass that reached the server ends: from that pass's Planned on the pair is no longer offline, and
+// an action that fails as the connection drops is counted before the pass halts offline. The outage shows as offline.
+export function attentionProblems(sdk: NativeSdk, counted: ProblemCount): number {
+	const outage = counted.groups.find(group => group.cause === sdk.SyncProblemCause.ServerUnreachable)?.count ?? 0n
+
+	return Number(counted.total > outage ? counted.total - outage : 0n)
+}
+
 export interface RuntimeFeed {
 	// The engine's pairs as listPairs reads them; a pair's runtime lives while it is listed.
 	setPairs(infos: readonly SyncPairInfo[]): void
@@ -632,8 +643,8 @@ export function createRuntimeFeed(
 		onUnreachable?(): void
 		// Whether a pair's cloud directory is gone; null when the check failed.
 		checkRootGone?(remoteRoot: string): Promise<boolean | null>
-		// How many problems the engine remembers of the pair (listProblems with no page), and their revision.
-		countProblems?(pairId: bigint): Promise<{ total: bigint; revision: bigint }>
+		// How many problems the engine remembers of the pair (listProblems with no page), by cause, and their revision.
+		countProblems?(pairId: bigint): Promise<ProblemCount>
 		log: { info(message: string): void; warn(message: string): void }
 	},
 	intervalMs = FEED_INTERVAL_MS
@@ -738,7 +749,8 @@ export function createRuntimeFeed(
 			})
 	}
 
-	// Into `issues.failed`, from memory: the engine waits for no pass. The total, or null when it could not be counted.
+	// Into `issues.failed`, from memory: the engine waits for no pass. The problems that ask for attention, or null when
+	// they could not be counted.
 	async function countProblems(pairId: string): Promise<number | null> {
 		if (deps.countProblems === undefined) {
 			return null
@@ -748,7 +760,7 @@ export function createRuntimeFeed(
 
 		problemReads.set(pairId, read)
 
-		let counted: { total: bigint; revision: bigint }
+		let counted: ProblemCount
 
 		try {
 			counted = await deps.countProblems(BigInt(pairId))
@@ -761,16 +773,17 @@ export function createRuntimeFeed(
 		}
 
 		const runtime = state.get(pairId)
+		const total = attentionProblems(sdk, counted)
 
 		if (!stopped && runtime !== undefined && problemReads.get(pairId) === read) {
 			// What a pass retrying after an outage still lists is the outage's until it reaches the server (see `retrying`).
-			runtime.issues = { ...runtime.issues, failed: runtime.retryingOffline ? 0 : Number(counted.total) }
+			runtime.issues = { ...runtime.issues, failed: runtime.retryingOffline ? 0 : total }
 			runtime.problemsRevision = counted.revision.toString()
 			dirty = true
 			schedule()
 		}
 
-		return Number(counted.total)
+		return total
 	}
 
 	// The retry's pass ended without failing: none left is resolved. A count read after that end, so none it could

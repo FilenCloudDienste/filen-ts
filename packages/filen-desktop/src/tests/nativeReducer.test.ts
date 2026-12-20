@@ -7,7 +7,8 @@ import {
 	FEED_INTERVAL_MS,
 	reduceEvents,
 	reduceWatchStatus,
-	type PairRuntime
+	type PairRuntime,
+	type ProblemCount
 } from "../native/reducer.ts"
 import { unlistedUnsyncable } from "../native/plans.ts"
 import { DIVERGED, fakeSdk, pairInfo, passEvent, passFailed, REMOTE_ROOT, report, sdkErrorValue, syncFailure } from "./nativeFakes.ts"
@@ -20,10 +21,7 @@ afterEach(() => {
 	vi.useRealTimers()
 })
 
-function feed(
-	checkRootGone?: (remoteRoot: string) => Promise<boolean | null>,
-	countProblems?: (pairId: bigint) => Promise<{ total: bigint; revision: bigint }>
-) {
+function feed(checkRootGone?: (remoteRoot: string) => Promise<boolean | null>, countProblems?: (pairId: bigint) => Promise<ProblemCount>) {
 	const posted: FromNative[] = []
 	const onAuthFailed = vi.fn()
 	const onPassEnded = vi.fn()
@@ -250,7 +248,7 @@ describe("reduceEvents", () => {
 	})
 
 	it("PassCompleted sets issue counts", async () => {
-		const { runtime, of } = feed(undefined, () => Promise.resolve({ total: 1n, revision: 1n }))
+		const { runtime, of } = feed(undefined, () => Promise.resolve({ total: 1n, revision: 1n, groups: [] }))
 
 		runtime.setPairs([pairInfo()])
 		runtime.subscribe(true)
@@ -494,7 +492,7 @@ describe("reduceEvents", () => {
 		}
 
 		// A problem the engine remembers, counted once the host asked.
-		const problems = feed(undefined, () => Promise.resolve({ total: 1n, revision: 1n }))
+		const problems = feed(undefined, () => Promise.resolve({ total: 1n, revision: 1n, groups: [] }))
 
 		problems.runtime.setPairs([pairInfo()])
 		problems.runtime.events([passEvent({ tag: "PassCompleted", inner: { report: report() } })])
@@ -568,7 +566,7 @@ describe("reduceEvents", () => {
 			{ halted: fakeSdk.HaltReason.RemoteUnavailable, passFailure: syncFailure(fakeSdk.ErrorKind.Server, "offline") },
 			{ passFailure: syncFailure(fakeSdk.ErrorKind.Reqwest, "lock") }
 		]) {
-			const { runtime, of } = feed(undefined, () => Promise.resolve({ total: 2n, revision: 1n }))
+			const { runtime, of } = feed(undefined, () => Promise.resolve({ total: 2n, revision: 1n, groups: [] }))
 
 			runtime.setPairs([pairInfo()])
 			runtime.subscribe(true)
@@ -1225,7 +1223,7 @@ describe("a retry", () => {
 	// A feed whose pair 1 has `left` problems when counted, with pass 4 in flight.
 	function retried(left = 0n, listed = pairInfo({ id: 1n })) {
 		const counted = { total: left }
-		const countProblems = vi.fn(() => Promise.resolve({ total: counted.total, revision: 7n }))
+		const countProblems = vi.fn(() => Promise.resolve({ total: counted.total, revision: 7n, groups: [] }))
 		const { runtime, of } = feed(undefined, countProblems)
 
 		runtime.setPairs([listed])
@@ -1455,7 +1453,7 @@ describe("a retry", () => {
 
 describe("a pair's problems", () => {
 	function counting() {
-		const counted = { total: 2n, revision: 3n }
+		const counted: ProblemCount = { total: 2n, revision: 3n, groups: [] }
 		const countProblems = vi.fn(() => Promise.resolve({ ...counted }))
 		const { runtime, of } = feed(undefined, countProblems)
 
@@ -1507,10 +1505,10 @@ describe("a pair's problems", () => {
 	})
 
 	it("keep the newest count when an older one lands after it", async () => {
-		const answers: ((count: { total: bigint; revision: bigint }) => void)[] = []
+		const answers: ((count: ProblemCount) => void)[] = []
 		const countProblems = vi.fn(
 			() =>
-				new Promise<{ total: bigint; revision: bigint }>(resolve => {
+				new Promise<ProblemCount>(resolve => {
 					answers.push(resolve)
 				})
 		)
@@ -1523,8 +1521,8 @@ describe("a pair's problems", () => {
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		expect(answers).toHaveLength(2)
 
-		answers[1]?.({ total: 4n, revision: 9n })
-		answers[0]?.({ total: 1n, revision: 8n })
+		answers[1]?.({ total: 4n, revision: 9n, groups: [] })
+		answers[0]?.({ total: 1n, revision: 8n, groups: [] })
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ issues: { failed: 4 }, problemsRevision: "9" }] })
 	})
@@ -1558,6 +1556,113 @@ describe("a pair's problems", () => {
 		])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS * 2)
 		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ issues: { failed: 1 } }] })
+	})
+})
+
+describe("a connection that drops while a pair syncs", () => {
+	const cause = fakeSdk.SyncProblemCause
+	const unreachable = (count: bigint) => ({ cause: cause.ServerUnreachable, count })
+
+	// A converged pair whose engine lists no problems, counted as the engine answers `counted`.
+	async function converged() {
+		const counted: ProblemCount = { total: 0n, revision: 1n, groups: [] }
+		const countProblems = vi.fn(() => Promise.resolve({ ...counted }))
+		const { runtime, of } = feed(undefined, countProblems)
+
+		runtime.setPairs([pairInfo()])
+		runtime.subscribe(true)
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS * 2)
+
+		// What the rail and the tray read once the feed reported: the pair's failed count and the aggregate.
+		const settled = async () => {
+			await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS * 2)
+
+			const last = of("overview").at(-1)
+			const aggregate = of("aggregate").at(-1)
+
+			return {
+				failed: last?.t === "overview" ? last.pairs[0]?.issues.failed : undefined,
+				state: aggregate?.t === "aggregate" ? aggregate.state : undefined
+			}
+		}
+
+		return { runtime, counted, settled }
+	}
+
+	it("never asks for attention: from the failed upload, through the outage, to the pass after the lift", async () => {
+		const { runtime, counted, settled } = await converged()
+
+		// The edit's pass plans from the cache, and its upload fails as the server is gone; the engine lists that.
+		runtime.events([
+			passEvent({ tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } }, 1n, 1000n, 2n),
+			passEvent({ tag: "Planned", inner: { actions: 1n } }, 1n, 1000n, 2n),
+			passEvent({ tag: "Uploading", inner: { relPath: "edit.txt" } }, 1n, 1000n, 2n)
+		])
+		counted.total = 1n
+		counted.revision = 2n
+		counted.groups = [unreachable(1n)]
+		runtime.events([
+			passEvent(
+				{ tag: "ActionFailed", inner: { failure: syncFailure(fakeSdk.ErrorKind.Reqwest, "connect", "edit.txt") } },
+				1n,
+				1000n,
+				2n
+			)
+		])
+		expect(await settled()).toEqual({ failed: 0, state: "syncing" })
+
+		// The pass ends halted offline; the pair's own problem joins the item's.
+		counted.total = 2n
+		counted.revision = 3n
+		counted.groups = [unreachable(2n)]
+		runtime.events([
+			passEvent(
+				{
+					tag: "PassCompleted",
+					inner: { report: report({ halted: fakeSdk.HaltReason.RemoteUnavailable, failuresTotal: 1n }) }
+				},
+				1n,
+				1000n,
+				2n
+			)
+		])
+		expect(await settled()).toEqual({ failed: 0, state: "offline" })
+
+		// A retry while the block holds fails again.
+		runtime.events([
+			passEvent({ tag: "AwaitingRemote" }, 1n, 2000n, 3n),
+			passEvent(passFailed(fakeSdk.ErrorKind.Reqwest, "connect"), 1n, 2000n, 3n)
+		])
+		expect(await settled()).toEqual({ failed: 0, state: "offline" })
+
+		// The lift: the next pass plans while the engine still lists the outage's problems, until it ends.
+		runtime.events([
+			passEvent({ tag: "AwaitingRemote" }, 1n, 3000n, 4n),
+			passEvent({ tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } }, 1n, 3000n, 4n),
+			passEvent({ tag: "Planned", inner: { actions: 1n } }, 1n, 3000n, 4n),
+			passEvent({ tag: "Uploading", inner: { relPath: "edit.txt" } }, 1n, 3000n, 4n)
+		])
+		expect(await settled()).toEqual({ failed: 0, state: "syncing" })
+
+		counted.total = 0n
+		counted.revision = 4n
+		counted.groups = []
+		runtime.events([passEvent({ tag: "PassCompleted", inner: { report: report({ uploaded: 1n }) } }, 1n, 3000n, 4n)])
+		expect(await settled()).toEqual({ failed: 0, state: "idle" })
+	})
+
+	it("still asks for attention for a real failure among the outage's", async () => {
+		const { runtime, counted, settled } = await converged()
+
+		counted.total = 3n
+		counted.revision = 2n
+		counted.groups = [unreachable(2n), { cause: cause.AccessDenied, count: 1n }]
+		runtime.events([
+			passEvent({ tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } }),
+			passEvent({ tag: "Planned", inner: { actions: 2n } }),
+			passEvent({ tag: "ActionFailed", inner: { failure: syncFailure(fakeSdk.ErrorKind.Io, "denied", "a") } })
+		])
+		expect(await settled()).toEqual({ failed: 1, state: "attention" })
 	})
 })
 
