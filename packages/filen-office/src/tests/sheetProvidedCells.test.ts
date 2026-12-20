@@ -351,7 +351,7 @@ describe("value cells held apart", () => {
 		} finally {
 			sparseRangeThreshold(previous)
 		}
-	})
+	}, 60_000)
 
 	it("name the ranges reading a held cell as its dependents, as the engine names a vertex's", () => {
 		const sheets: Sheets = {

@@ -14,6 +14,7 @@ import { CORPUS_DIR } from "./corpusDir"
 import { ENCRYPTED_ODP, ENCRYPTED_ODP_PASSWORD } from "./fixtures/presentation/protected"
 import { odsBytes, odsDocument, shownRows, table } from "./odsFixtures"
 import { IMMEDIATE } from "./sheetSessionFixtures"
+import { budget } from "./timing"
 
 // ODF package encryption (ODF 1.3 Part 2 §4.8) belongs to the package, not the format: the package-level unlock and
 // seal over presentation packages (the presentation opener's own handling is presentationPassword.test.ts), and the
@@ -152,19 +153,24 @@ function blowfishCfbEncrypt(key: Uint8Array, iv: Uint8Array, data: Uint8Array): 
 
 describe("password-protected spreadsheets (ODS)", () => {
 	// The sealings LibreOffice's own files carry: per entry AES-256-CBC (ODF 1.2 and later), and the whole package as
-	// one AES-256-GCM stream (ODF 1.4 Extended). A save keeps the source's sealing, whatever the format.
-	it.each(["aes-cbc", "aes-gcm"] as const)("opens a workbook sealed %s with its password, and refuses another", async cipher => {
-		const { sealing } = await unlocked(new Uint8Array(readFileSync(join(ODT_FIXTURES, `encrypted-${cipher}.odt`))), ODT_PASSWORD)
-		const sealed = await sealing.seal(plainWorkbook())
+	// one AES-256-GCM stream (ODF 1.4 Extended). A save keeps the source's sealing, whatever the format. The GCM
+	// package derives its key through LibreOffice's Argon2id costs (64 MiB, 3 passes) once per unlock: seconds in all.
+	it.each(["aes-cbc", "aes-gcm"] as const)(
+		"opens a workbook sealed %s with its password, and refuses another",
+		{ timeout: budget(30_000) },
+		async cipher => {
+			const { sealing } = await unlocked(new Uint8Array(readFileSync(join(ODT_FIXTURES, `encrypted-${cipher}.odt`))), ODT_PASSWORD)
+			const sealed = await sealing.seal(plainWorkbook())
 
-		expect(await odfPasswordState(bytesSource(sealed))).toBe("password")
-		expect(await isSealedOdfPackage(sealed)).toBe(true)
-		expect(await unlockOdfPackage(bytesSource(sealed), "wrong")).toMatchObject({ ok: false, reason: "wrongPassword" })
-		expect(await checkOdfPassword(bytesSource(sealed), ODT_PASSWORD)).toEqual({ ok: true })
-		expect(await openOds(bytesSource(sealed))).toMatchObject({ ok: false, reason: "password" })
-		expect(await openOds(bytesSource(sealed), { password: "wrong" })).toMatchObject({ ok: false, reason: "wrongPassword" })
-		expect(await sealedRows(sealed, ODT_PASSWORD)).toEqual([["Secret"]])
-	})
+			expect(await odfPasswordState(bytesSource(sealed))).toBe("password")
+			expect(await isSealedOdfPackage(sealed)).toBe(true)
+			expect(await unlockOdfPackage(bytesSource(sealed), "wrong")).toMatchObject({ ok: false, reason: "wrongPassword" })
+			expect(await checkOdfPassword(bytesSource(sealed), ODT_PASSWORD)).toEqual({ ok: true })
+			expect(await openOds(bytesSource(sealed))).toMatchObject({ ok: false, reason: "password" })
+			expect(await openOds(bytesSource(sealed), { password: "wrong" })).toMatchObject({ ok: false, reason: "wrongPassword" })
+			expect(await sealedRows(sealed, ODT_PASSWORD)).toEqual([["Secret"]])
+		}
+	)
 
 	it("reads an OpenOffice.org Blowfish workbook through its password, and seals it again as AES-256-CBC", async () => {
 		const sealed = await blowfishSealed(plainWorkbook(), "test")
