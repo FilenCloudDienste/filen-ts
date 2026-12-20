@@ -8,6 +8,7 @@ import {
 import type { Locator, Page } from "playwright-core"
 import { sync as SYNC_TEXT } from "../../../../filen-web/src/locales/en/sync.ts"
 import { fail, waitFor } from "../support.ts"
+import { clickSettled, settledCount } from "./settled.ts"
 
 // The 4.x sync pages (filen-web features/sync) driven as a user does: the rail's Computer group, the pair in the sync
 // sidebar, its review card, its notices and its Issues tab (conflicts one by one or all at once, held deletions). Every
@@ -127,8 +128,24 @@ async function openIssues(page: Page, pairName: string, timeoutMs: number): Prom
 	await page.getByRole("link", { name: /^Issues/ }).click({ timeout: timeoutMs })
 }
 
-// One held conflict resolved from its row (issuesTab.tsx). Done once the row is gone (the page hides it when the
-// resolution succeeded; a failure leaves it, with an error toast); resolves with the success toast's text.
+// A confirmation a failed step left open covers the page for every step after it: closed with Escape before the
+// failure goes on.
+async function closingOnFailure<T>(page: Page, dialog: Locator, run: () => Promise<T>): Promise<T> {
+	try {
+		return await run()
+	} catch (error) {
+		if (await dialog.isVisible().catch(() => false)) {
+			await page.keyboard.press("Escape").catch(() => undefined)
+		}
+
+		throw error
+	}
+}
+
+// One held conflict resolved from its row (issuesTab.tsx). The list reads again whenever the conflict count changes
+// (starting empty under the new count), so the row may be gone or shown twice for a moment: its one button is clicked
+// once it settled. Done once the row is gone for good (the page hides it when the resolution succeeded; a failure
+// leaves it, with an error toast); resolves with the success toast's text.
 export async function resolveThroughIssues(
 	page: Page,
 	pairName: string,
@@ -141,14 +158,8 @@ export async function resolveThroughIssues(
 	const row = page.locator('[data-slot="settings-row"]').filter({ has: page.locator(`[title="${relPath}"]`) })
 	const button = row.getByRole("button", { name: syncText(ROW_LABEL[resolution]), exact: true })
 
-	await button.waitFor({ state: "visible", timeout: timeoutMs })
-
-	if ((await button.count()) !== 1) {
-		fail(`${String(await button.count())} ${syncText(ROW_LABEL[resolution])} buttons for ${relPath}`)
-	}
-
-	await button.click({ timeout: timeoutMs })
-	await row.waitFor({ state: "detached", timeout: timeoutMs })
+	await clickSettled(button, `exactly one ${syncText(ROW_LABEL[resolution])} button for ${relPath}`, timeoutMs)
+	await settledCount(row, 0, `the row of ${relPath} to go`, timeoutMs)
 
 	const kept = KEPT[resolution]
 
@@ -168,15 +179,18 @@ export async function resolveAllThroughIssues(
 
 	const { label, body, kept } = BULK[resolution]
 
-	await group(page, "issuesConflictsTitle")
-		.getByRole("button", { name: syncText(label), exact: true })
-		.click({ timeout: timeoutMs })
-
 	const dialog = page.getByRole("alertdialog").filter({ hasText: syncText("conflictsResolveAllTitle") })
 
-	await dialog.getByText(syncCount(body, count), { exact: true }).waitFor({ state: "visible", timeout: timeoutMs })
-	await dialog.getByRole("button", { name: syncText(label), exact: true }).click({ timeout: timeoutMs })
-	await dialog.waitFor({ state: "hidden", timeout: timeoutMs })
+	await closingOnFailure(page, dialog, async () => {
+		await clickSettled(
+			group(page, "issuesConflictsTitle").getByRole("button", { name: syncText(label), exact: true }),
+			`exactly one ${syncText(label)} button`,
+			timeoutMs
+		)
+		await dialog.getByText(syncCount(body, count), { exact: true }).waitFor({ state: "visible", timeout: timeoutMs })
+		await dialog.getByRole("button", { name: syncText(label), exact: true }).click({ timeout: timeoutMs })
+		await dialog.waitFor({ state: "hidden", timeout: timeoutMs })
+	})
 
 	// The run's end: every one kept, some (a warning, titled with how many were kept), or none (an error).
 	const keptPrefix = beforeCount(`${kept}_other` as SyncKey)
@@ -200,13 +214,14 @@ export async function approveHeldThroughIssues(page: Page, pairName: string, pau
 	const held = group(page, "heldTitle")
 	const approve = held.getByRole("button", { name: syncText("heldApprove"), exact: true })
 
-	// Enabled once the held list and its pass token are read.
-	await approve.click({ timeout: timeoutMs })
-
 	const dialog = page.getByRole("alertdialog").filter({ hasText: syncText("heldApproveTitle") })
 
-	await dialog.getByRole("button", { name: syncText("heldApprove"), exact: true }).click({ timeout: timeoutMs })
-	await dialog.waitFor({ state: "hidden", timeout: timeoutMs })
+	await closingOnFailure(page, dialog, async () => {
+		// Enabled once the held list and its pass token are read.
+		await clickSettled(approve, `exactly one ${syncText("heldApprove")} button`, timeoutMs)
+		await dialog.getByRole("button", { name: syncText("heldApprove"), exact: true }).click({ timeout: timeoutMs })
+		await dialog.waitFor({ state: "hidden", timeout: timeoutMs })
+	})
 
 	if (!paused) {
 		return "approved"
@@ -228,15 +243,18 @@ export async function approveHeldThroughIssues(page: Page, pairName: string, pau
 export async function restoreHeldThroughIssues(page: Page, pairName: string, timeoutMs: number): Promise<string> {
 	await openIssues(page, pairName, timeoutMs)
 
-	// Enabled once the held list and its pass token are read, for a hold whose deletions are real.
-	await group(page, "heldTitle")
-		.getByRole("button", { name: syncText("heldRestore"), exact: true })
-		.click({ timeout: timeoutMs })
-
 	const dialog = page.getByRole("alertdialog").filter({ hasText: syncText("heldRestoreTitle") })
 
-	await dialog.getByRole("button", { name: syncText("heldRestore"), exact: true }).click({ timeout: timeoutMs })
-	await dialog.waitFor({ state: "hidden", timeout: timeoutMs })
+	await closingOnFailure(page, dialog, async () => {
+		// Enabled once the held list and its pass token are read, for a hold whose deletions are real.
+		await clickSettled(
+			group(page, "heldTitle").getByRole("button", { name: syncText("heldRestore"), exact: true }),
+			`exactly one ${syncText("heldRestore")} button`,
+			timeoutMs
+		)
+		await dialog.getByRole("button", { name: syncText("heldRestore"), exact: true }).click({ timeout: timeoutMs })
+		await dialog.waitFor({ state: "hidden", timeout: timeoutMs })
+	})
 
 	const restored = syncText("heldRestored")
 
