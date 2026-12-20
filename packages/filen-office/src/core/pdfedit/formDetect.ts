@@ -50,6 +50,13 @@ export interface PdfDetectedField {
 
 // The most fields one page gets.
 export const PDF_DETECT_MAX_PER_PAGE = 500
+// The most characters a page may draw and still be read for fields (a page of more is dense prose, not a form).
+export const PDF_DETECT_MAX_CHARS = 50_000
+// The most places collected before the overlap checks; later ones are left out.
+const MAX_CANDIDATES = 4 * PDF_DETECT_MAX_PER_PAGE
+// The most characters and vertical lines the box and rule checks look at on one page; past it, the boxes and rules
+// not yet checked are left out (only a page built to stall detection gets near it).
+const MAX_VISITS = 2_000_000
 
 // Characters drawn as an empty box (ballot box, white squares).
 const BOX_GLYPHS: ReadonlySet<string> = new Set(["☐", "□", "▢", "◻", "◽", "❏", "❐", "❑", "❒", "⬜"])
@@ -163,20 +170,98 @@ function lineBoxes(lines: readonly DetectLine[]): LineBox[] {
 	return boxes
 }
 
-// Whether a visible character's centre lies inside `rect`.
-function hasText(lines: readonly LineBox[], rect: PdfRect): boolean {
-	for (const { line, rect: bounds } of lines) {
-		if (bounds[2] < rect[0] || bounds[0] > rect[2] || bounds[3] < rect[1] || bounds[1] > rect[3]) continue
+// Bands of this many points index the visible characters by the rows their boxes span: a rule looks at the band it
+// sits on and the one above, a box at the few its height spans.
+const CHAR_BAND = 20
+// A character spanning more bands than this (a huge glyph) is kept apart, and every look includes it.
+const CHAR_MAX_BANDS = 4
 
-		for (const { c, rect: char } of line.chars) {
-			const x = (char[0] + char[2]) / 2
-			const y = (char[1] + char[3]) / 2
+// The visible characters by band, and what is left of the page's visit budget.
+interface CharIndex {
+	readonly bands: ReadonlyMap<number, readonly DetectChar[]>
+	readonly tall: readonly DetectChar[]
+	left: number
+}
 
-			if (!blank(c) && x > rect[0] && x < rect[2] && y > rect[1] && y < rect[3]) return true
+function charIndex(lines: readonly LineBox[]): CharIndex {
+	const bands = new Map<number, DetectChar[]>()
+	const tall: DetectChar[] = []
+
+	for (const { line } of lines) {
+		for (const char of line.chars) {
+			if (blank(char.c)) continue
+
+			const first = Math.floor(char.rect[1] / CHAR_BAND)
+			const last = Math.floor(char.rect[3] / CHAR_BAND)
+
+			// Not finite, upside down or huge: looked at by every query.
+			if (!(last - first >= 0 && last - first < CHAR_MAX_BANDS)) {
+				tall.push(char)
+
+				continue
+			}
+
+			for (let band = first; band <= last; band++) {
+				const chars = bands.get(band)
+
+				if (chars === undefined) bands.set(band, [char])
+				else chars.push(char)
+			}
 		}
 	}
 
-	return false
+	return { bands, tall, left: MAX_VISITS }
+}
+
+// Charges `count` visits to the page's budget; false when it would run out (and then it has).
+function spend(index: CharIndex, count: number): boolean {
+	if (count > index.left) {
+		index.left = 0
+
+		return false
+	}
+
+	index.left -= count
+
+	return true
+}
+
+// Calls `visit` with every visible character whose box may reach rows y0 to y1 (one spanning two bands twice); false
+// when the visit budget ran out first.
+function eachChar(index: CharIndex, y0: number, y1: number, visit: (char: DetectChar) => void): boolean {
+	if (!spend(index, index.tall.length)) return false
+
+	for (const char of index.tall) visit(char)
+
+	const first = Math.floor(y0 / CHAR_BAND)
+	const last = Math.floor(y1 / CHAR_BAND)
+
+	if (!(last - first >= 0 && last - first <= TEXT_MAX_HEIGHT / CHAR_BAND + 1)) return true
+
+	for (let band = first; band <= last; band++) {
+		const chars = index.bands.get(band)
+
+		if (chars === undefined) continue
+		if (!spend(index, chars.length)) return false
+
+		for (const char of chars) visit(char)
+	}
+
+	return true
+}
+
+// Whether a visible character's centre lies inside `rect` (at most TEXT_MAX_HEIGHT tall); null when the visit budget
+// ran out.
+function hasText(index: CharIndex, rect: PdfRect): boolean | null {
+	let found = false
+	const complete = eachChar(index, rect[1], rect[3], ({ rect: char }) => {
+		const x = (char[0] + char[2]) / 2
+		const y = (char[1] + char[3]) / 2
+
+		if (x > rect[0] && x < rect[2] && y > rect[1] && y < rect[3]) found = true
+	})
+
+	return complete ? found : null
 }
 
 // The text naming a field: on its row to its left, else just above it.
@@ -210,10 +295,17 @@ function labelOf(lines: readonly LineBox[], rect: PdfRect): string {
 	return ""
 }
 
-function underscoreFields(lines: readonly LineBox[]): PdfDetectedField[] {
-	const found: PdfDetectedField[] = []
+// A place found: its label is worked out only for the places kept.
+interface Candidate {
+	readonly kind: PdfDetectedField["kind"]
+	readonly rect: PdfRect
+	readonly label: string | (() => string)
+}
 
+function underscoreFields(lines: readonly LineBox[], found: Candidate[]): void {
 	for (const { line } of lines) {
+		if (found.length >= MAX_CANDIDATES) return
+
 		const chars = line.chars
 		let start = 0
 
@@ -239,23 +331,22 @@ function underscoreFields(lines: readonly LineBox[]): PdfDetectedField[] {
 			) {
 				const bottom = Math.max(first.rect[3], last.rect[3])
 				const height = Math.min(FIELD_MAX_HEIGHT, Math.max(12, first.rect[3] - first.rect[1]))
-				const before = textBefore(line, first.rect[0])
+				const x = first.rect[0]
 
-				found.push({ kind: "text", rect: [first.rect[0], bottom - height, last.rect[2], bottom], label: before })
+				found.push({ kind: "text", rect: [x, bottom - height, last.rect[2], bottom], label: () => textBefore(line, x) })
+
+				if (found.length >= MAX_CANDIDATES) return
 			}
 
 			start = end + 1
 		}
 	}
-
-	return found
 }
 
-function glyphFields(lines: readonly LineBox[]): PdfDetectedField[] {
-	const found: PdfDetectedField[] = []
-
+function glyphFields(lines: readonly LineBox[], found: Candidate[]): void {
 	for (const { line } of lines) {
 		for (const char of line.chars) {
+			if (found.length >= MAX_CANDIDATES) return
 			if (!BOX_GLYPHS.has(char.c)) continue
 
 			const [x0, y0, x1, y1] = char.rect
@@ -265,45 +356,56 @@ function glyphFields(lines: readonly LineBox[]): PdfDetectedField[] {
 			const baseline = y1 - height * 0.2
 			const cx = (x0 + x1) / 2
 
-			found.push({ kind: "checkbox", rect: [cx - side / 2, baseline - side, cx + side / 2, baseline], label: textAfter(line, x1) })
+			found.push({
+				kind: "checkbox",
+				rect: [cx - side / 2, baseline - side, cx + side / 2, baseline],
+				label: () => textAfter(line, x1)
+			})
 		}
 	}
-
-	return found
 }
 
-function boxFields(input: DetectInput, lines: readonly LineBox[]): PdfDetectedField[] {
-	const found: PdfDetectedField[] = []
+// The text after a check box on its row.
+function checkLabel(lines: readonly LineBox[], rect: PdfRect): string {
+	const middle = (rect[1] + rect[3]) / 2
+	const row = lines.find(({ rect: bounds }) => bounds[1] <= middle && bounds[3] >= middle && bounds[2] > rect[2])
 
+	return row === undefined ? "" : textAfter(row.line, rect[2])
+}
+
+// False when the visit budget ran out (the rules are then not looked at).
+function boxFields(input: DetectInput, lines: readonly LineBox[], index: CharIndex, found: Candidate[]): boolean {
 	for (const rect of input.boxes) {
+		if (found.length >= MAX_CANDIDATES) return true
+
 		const width = rect[2] - rect[0]
 		const height = rect[3] - rect[1]
-
-		if (hasText(lines, rect)) continue
-
-		if (
+		const check =
 			width >= CHECK_MIN &&
 			width <= CHECK_MAX &&
 			height >= CHECK_MIN &&
 			height <= CHECK_MAX &&
 			Math.abs(width - height) <= 0.2 * Math.max(width, height)
-		) {
-			const middle = (rect[1] + rect[3]) / 2
-			const row = lines.find(({ rect: bounds }) => bounds[1] <= middle && bounds[3] >= middle && bounds[2] > rect[2])
 
-			found.push({ kind: "checkbox", rect, label: row === undefined ? "" : textAfter(row.line, rect[2]) })
+		if (!check && (height < TEXT_MIN_HEIGHT || height > TEXT_MAX_HEIGHT || width < Math.max(TEXT_MIN_WIDTH, 2.5 * height))) continue
+
+		const filled = hasText(index, rect)
+
+		if (filled === null) return false
+		if (filled) continue
+
+		if (check) {
+			found.push({ kind: "checkbox", rect, label: () => checkLabel(lines, rect) })
 
 			continue
 		}
 
-		if (height < TEXT_MIN_HEIGHT || height > TEXT_MAX_HEIGHT || width < Math.max(TEXT_MIN_WIDTH, 2.5 * height)) continue
-
 		const field: PdfRect = [rect[0] + 1, rect[1] + 1, rect[2] - 1, rect[3] - 1]
 
-		found.push({ kind: "text", rect: field, label: labelOf(lines, field) })
+		found.push({ kind: "text", rect: field, label: () => labelOf(lines, field) })
 	}
 
-	return found
+	return true
 }
 
 // The most horizontal bands the verticals are indexed in (a band is at least MIN_BAND points tall).
@@ -340,8 +442,9 @@ function verticalBands(verticals: readonly DetectVertical[], box: PdfRect): Vert
 	return { size, bands }
 }
 
-// A rule some vertical line crosses or meets inside its ends belongs to a table's grid.
-function inGrid(rule: DetectRule, index: VerticalBands): boolean {
+// A rule some vertical line crosses or meets inside its ends belongs to a table's grid; null when the visit budget ran
+// out.
+function inGrid(rule: DetectRule, index: VerticalBands, chars: CharIndex): boolean | null {
 	const lines = index.bands.get(Math.floor(rule.y / index.size))
 
 	if (lines === undefined) return false
@@ -357,37 +460,42 @@ function inGrid(rule: DetectRule, index: VerticalBands): boolean {
 		else low = middle + 1
 	}
 
-	for (let at = low; at < lines.length; at++) {
+	let at = low
+
+	for (; at < lines.length; at++) {
 		const line = lines[at]
 
 		if (line === undefined || line.x >= rule.x1 - 2) break
-		if (line.y0 <= rule.y + 1 && line.y1 >= rule.y - 1) return true
+		if (line.y0 <= rule.y + 1 && line.y1 >= rule.y - 1) return spend(chars, at - low + 1) ? true : null
 	}
 
-	return false
+	return spend(chars, at - low) ? false : null
 }
 
-function ruleFields(input: DetectInput, lines: readonly LineBox[]): PdfDetectedField[] {
-	const found: PdfDetectedField[] = []
+function ruleFields(input: DetectInput, lines: readonly LineBox[], index: CharIndex, found: Candidate[]): void {
 	const grid = input.rules.length > 0 ? verticalBands(input.verticals, input.box) : null
 
 	for (const rule of input.rules) {
-		if (rule.x1 - rule.x0 < TEXT_MIN_WIDTH || (grid !== null && inGrid(rule, grid))) continue
+		if (found.length >= MAX_CANDIDATES) return
+		if (rule.x1 - rule.x0 < TEXT_MIN_WIDTH) continue
+
+		const gridded = grid === null ? false : inGrid(rule, grid, index)
+
+		if (gridded === null) return
+		if (gridded) continue
 
 		let ceiling = -Infinity
 		let underlines = false
+		// Text more than FIELD_HEIGHT + 1 above the rule leaves the field its full height, so only the bands from there
+		// down to the rule matter.
+		const complete = eachChar(index, rule.y - FIELD_HEIGHT - 1, rule.y, ({ rect }) => {
+			if (rect[2] <= rule.x0 + 1 || rect[0] >= rule.x1 - 1 || rect[1] >= rule.y) return
+			// Text standing on the rule: the rule underlines it.
+			if (rect[3] > rule.y - 8) underlines = true
+			else ceiling = Math.max(ceiling, rect[3])
+		})
 
-		for (const { line, rect: bounds } of lines) {
-			if (bounds[2] <= rule.x0 + 1 || bounds[0] >= rule.x1 - 1 || bounds[1] >= rule.y) continue
-
-			for (const { c, rect } of line.chars) {
-				if (blank(c) || rect[2] <= rule.x0 + 1 || rect[0] >= rule.x1 - 1 || rect[1] >= rule.y) continue
-				// Text standing on the rule: the rule underlines it.
-				if (rect[3] > rule.y - 8) underlines = true
-				else ceiling = Math.max(ceiling, rect[3])
-			}
-		}
-
+		if (!complete) return
 		if (underlines) continue
 
 		const height = Math.min(FIELD_HEIGHT, rule.y - ceiling - 1)
@@ -396,18 +504,39 @@ function ruleFields(input: DetectInput, lines: readonly LineBox[]): PdfDetectedF
 
 		const rect: PdfRect = [rule.x0, rule.y - height, rule.x1, rule.y - 0.5]
 
-		found.push({ kind: "text", rect, label: labelOf(lines, rect) })
+		found.push({ kind: "text", rect, label: () => labelOf(lines, rect) })
+	}
+}
+
+// The number of characters in `lines`, or Infinity past PDF_DETECT_MAX_CHARS.
+function charCount(lines: readonly DetectLine[]): number {
+	let count = 0
+
+	for (const line of lines) {
+		count += line.chars.length
+
+		if (count > PDF_DETECT_MAX_CHARS) return Infinity
 	}
 
-	return found
+	return count
 }
 
 // The fields a page's drawing asks for, in the order found (underscores, box characters, boxes, rules), none
-// overlapping another or a field the page has, at most PDF_DETECT_MAX_PER_PAGE.
+// overlapping another or a field the page has, at most PDF_DETECT_MAX_PER_PAGE. A page of more than
+// PDF_DETECT_MAX_CHARS characters gets none.
 export function detectFormFields(input: DetectInput): PdfDetectedField[] {
+	if (charCount(input.lines) > PDF_DETECT_MAX_CHARS) return []
+
 	const lines = lineBoxes(input.lines)
-	const candidates = [...underscoreFields(lines), ...glyphFields(lines), ...boxFields(input, lines), ...ruleFields(input, lines)]
-	const kept: PdfDetectedField[] = []
+	const index = charIndex(lines)
+	const candidates: Candidate[] = []
+
+	underscoreFields(lines, candidates)
+	glyphFields(lines, candidates)
+
+	if (boxFields(input, lines, index, candidates)) ruleFields(input, lines, index, candidates)
+
+	const kept: Candidate[] = []
 
 	for (const candidate of candidates) {
 		if (kept.length >= PDF_DETECT_MAX_PER_PAGE) break
@@ -418,5 +547,5 @@ export function detectFormFields(input: DetectInput): PdfDetectedField[] {
 		kept.push(candidate)
 	}
 
-	return kept
+	return kept.map(({ kind, rect, label }) => ({ kind, rect, label: typeof label === "string" ? label : label() }))
 }

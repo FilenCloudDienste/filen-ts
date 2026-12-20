@@ -162,6 +162,82 @@ describe("sheet history groups", () => {
 		expect(await row(session)).toEqual(["a", "b", ""])
 	})
 
+	it("lets go of older undo steps as an open group grows, the two never weighing more than the budget", async () => {
+		// Steps of about 760 bytes each: three fill 2400.
+		const session = await open(2400)
+		const large = (k: number): string => `${String(k)}${"x".repeat(300)}`
+		const weight = (): number => (session as unknown as { readonly history: { readonly weight: number } }).history.weight
+
+		stateOf(await edit(session, 0, large(1)))
+		stateOf(await edit(session, 1, large(2)))
+		stateOf(await edit(session, 2, large(3)))
+
+		const full = weight()
+
+		expect(full).toBeGreaterThan(1800)
+
+		stateOf(await session.group("begin"))
+		stateOf(await edit(session, 3, large(4)))
+		// The oldest step gave way to the group.
+		expect(weight()).toBeLessThan(full)
+		expect(weight()).toBeGreaterThan(full / 2)
+		stateOf(await edit(session, 4, large(5)))
+		expect(weight()).toBeLessThan(full / 2)
+		expect(weight()).toBeGreaterThan(0)
+
+		expect(stepsOf(await session.group("commit"))).toBe(2)
+		// The group, then the one step left before it; the older ones are gone.
+		expect(stateOf(await session.undo()).canUndo).toBe(true)
+		expect(stateOf(await session.undo()).canUndo).toBe(false)
+		expect(await row(session)).toEqual([large(1), large(2), ""])
+	})
+
+	it("lets go of the redo entries a group set aside once they and the group would weigh more than the budget", async () => {
+		// Steps of about 760 bytes each: three fill 2400.
+		const session = await open(2400)
+		const large = (k: number): string => `${String(k)}${"x".repeat(300)}`
+		const held = (): { readonly weight: number; readonly group: { readonly bytes: number; readonly redoBytes: number } | null } =>
+			(session as unknown as { readonly history: ReturnType<typeof held> }).history
+		const weighed = (): number => {
+			const history = held()
+
+			return history.weight + (history.group?.bytes ?? 0) + (history.group?.redoBytes ?? 0)
+		}
+
+		stateOf(await edit(session, 0, large(1)))
+		stateOf(await edit(session, 1, large(2)))
+		stateOf(await edit(session, 2, large(3)))
+		stateOf(await session.undo())
+		stateOf(await session.undo())
+		stateOf(await session.undo())
+
+		stateOf(await session.group("begin"))
+		stateOf(await edit(session, 0, large(4)))
+		// The three set aside and the group's first step outweigh the budget: the set-aside entries go.
+		expect(weighed()).toBeLessThanOrEqual(2400)
+		stateOf(await edit(session, 1, large(5)))
+		stateOf(await edit(session, 2, large(6)))
+		expect(weighed()).toBeLessThanOrEqual(2400)
+
+		// Rolled back, nothing is left to redo.
+		expect(stateOf(await session.group("rollback"))).toMatchObject({ canUndo: false, canRedo: false })
+		expect(await row(session)).toEqual(["a", "b", ""])
+	})
+
+	it("keeps the redo entries a group set aside while they fit beside it, bringing them back on a rollback", async () => {
+		const session = await open(2400)
+		const large = (k: number): string => `${String(k)}${"x".repeat(300)}`
+
+		stateOf(await edit(session, 0, large(1)))
+		stateOf(await session.undo())
+		stateOf(await session.group("begin"))
+		stateOf(await edit(session, 1, large(2)))
+		stateOf(await session.group("rollback"))
+
+		expect(stateOf(await session.redo())).toMatchObject({ canRedo: false })
+		expect(await row(session)).toEqual([large(1), "b", ""])
+	})
+
 	it("refuses and puts back a sheets.group edit that would take the group past the history budget", async () => {
 		const session = await open(1600)
 		const large = (k: number): string => `${String(k)}${"x".repeat(300)}`

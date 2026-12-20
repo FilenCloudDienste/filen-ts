@@ -9,6 +9,7 @@ import {
 } from "../core/sheet/autoComplete/autoComplete"
 import { openKeys, sheetBody } from "./sheetKeysFixtures"
 import { cells } from "./sheetSessionFixtures"
+import { budget } from "./timing"
 
 // A column from cells: text, numbers, or null for empty.
 function column(values: (string | number | null)[]): AutoCompleteCells {
@@ -70,7 +71,7 @@ describe("AutoComplete entries", () => {
 		const started = performance.now()
 		const found = columnEntries(cells, row, 0, rows)
 
-		expect(performance.now() - started).toBeLessThan(250)
+		expect(performance.now() - started).toBeLessThan(budget(250))
 		expect(found.entries).toHaveLength(AUTO_COMPLETE_ENTRIES)
 		expect(found.entries[0]).toEqual({ row: row - 1, text: `entry ${row - 1}` })
 		expect(found.entries.at(-1)).toEqual({ row: row - AUTO_COMPLETE_ENTRIES, text: `entry ${row - AUTO_COMPLETE_ENTRIES}` })

@@ -209,20 +209,24 @@ export function updated(session: DocxEditorSession, node: Node, result: string, 
 function fieldChanges(host: FieldHost, session: DocxEditorSession, from: number, to: number, stamp?: RevisionStamp): AttrChanges {
 	const evaluation = new FieldEvaluation(host, session, session.context.identity.now(), session.state.doc, { from, to })
 	const changes = new AttrChanges()
+	const walk = (): void =>
+		session.state.doc.nodesBetween(from, to, (node, pos) => {
+			if (node.type !== nodes.field) return !node.isLeaf
+			if (!updatableField(session, node) || isDeleted(node)) return false
 
-	session.state.doc.nodesBetween(from, to, (node, pos) => {
-		if (node.type !== nodes.field) return !node.isLeaf
-		if (!updatableField(session, node) || isDeleted(node)) return false
+			const result = evaluation.result(node, pos)
 
-		const result = evaluation.result(node, pos)
+			if (result !== undefined && result !== node.attrs["result"]) {
+				evaluation.results.set(pos, result)
+				changes.set(node, pos, updated(session, node, result, stamp))
+			}
 
-		if (result !== undefined && result !== node.attrs["result"]) {
-			evaluation.results.set(pos, result)
-			changes.set(node, pos, updated(session, node, result, stamp))
-		}
+			return false
+		})
 
-		return false
-	})
+	// Many fields read many pages (a table of contents, an index, page references): a run at a time, none kept.
+	if (host.pages?.read === undefined) walk()
+	else host.pages.read(walk)
 
 	return changes
 }

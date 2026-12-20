@@ -91,6 +91,13 @@ function cased(text: string, casing: Casing): string {
 	}
 }
 
+// The whole character (code point) at `start`: an astral one is a surrogate pair, never split.
+function charAt(text: string, start: number): string {
+	const code = text.codePointAt(start)
+
+	return code === undefined ? "" : text.slice(start, start + (code > 0xffff ? 2 : 1))
+}
+
 function at(tokens: readonly Token[], index: number): Token | undefined {
 	return tokens[index < 0 ? tokens.length + index : index]
 }
@@ -108,7 +115,7 @@ function pieceText(piece: FlashPiece, inputs: readonly string[], cache: Map<stri
 	const first = at(tokens, piece.from)
 
 	if (first === undefined) return null
-	if (piece.kind === 2) return cased(text.charAt(first.start), piece.casing)
+	if (piece.kind === 2) return cased(charAt(text, first.start), piece.casing)
 
 	const last = at(tokens, piece.to)
 
@@ -213,7 +220,7 @@ function rawOf(piece: PieceShape, text: string, sets: Token[][]): string | null 
 	const first = at(tokens, piece.from)
 
 	if (first === undefined) return null
-	if (piece.kind === 2) return text.charAt(first.start)
+	if (piece.kind === 2) return charAt(text, first.start)
 
 	const last = at(tokens, piece.to)
 
@@ -259,7 +266,7 @@ function flashContext(lead: FlashExample, budget: FlashBudget): FlashContext | n
 			for (let i = 0; i < count; i++) {
 				const first = tokens[i] as Token
 
-				if (held(text.charAt(first.start)))
+				if (held(charAt(text, first.start)))
 					for (const from of [i, i - count])
 						if (!add({ col, kind: 2, cls, from, to: from }, 1.2 + indexCost(from) + cls * 0.01)) return null
 

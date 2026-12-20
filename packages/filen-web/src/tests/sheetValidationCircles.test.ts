@@ -186,9 +186,15 @@ function circling() {
 	return { asked, hook }
 }
 
-async function answer(query: Asked | undefined, cells: number[], more = false, resume: SheetInvalidResume | null = null): Promise<void> {
+async function answer(
+	query: Asked | undefined,
+	cells: number[],
+	more = false,
+	resume: SheetInvalidResume | null = null,
+	unfinished = false
+): Promise<void> {
 	await act(async () => {
-		query?.resolve({ cells: Uint32Array.from(cells), more, resume })
+		query?.resolve({ cells: Uint32Array.from(cells), more, unfinished, resume })
 		await Promise.resolve()
 	})
 }
@@ -265,10 +271,19 @@ describe("Circle invalid data in the sheet", () => {
 		})
 		expect(toast.error).toHaveBeenCalledWith(preview.previewSheetInvalidDataFailed, { id: "sheetInvalidData" })
 
+		// A check that stopped short of the sheet's end says so, whether or not it circled any cell.
+		circle()
+		await answer(asked[3], [], false, null, true)
+		expect(toast.info).toHaveBeenLastCalledWith(preview.previewSheetInvalidDataUnfinished, { id: "sheetInvalidData" })
+
+		circle()
+		await answer(asked[4], [0, 0], false, null, true)
+		expect(toast.info).toHaveBeenLastCalledWith(preview.previewSheetInvalidDataUnfinished, { id: "sheetInvalidData" })
+
 		// Unmounted, the read under way is aborted.
 		circle()
 		hook.unmount()
-		expect(asked[3]?.signal?.aborted).toBe(true)
+		expect(asked[5]?.signal?.aborted).toBe(true)
 	})
 
 	it("asks again when a read stopped for a call queued behind it, keeping the circles shown until then", async () => {

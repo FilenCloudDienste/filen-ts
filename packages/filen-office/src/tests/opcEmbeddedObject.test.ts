@@ -2,6 +2,7 @@ import { zipSync } from "fflate"
 import { describe, expect, it } from "vitest"
 import { cfbBytes } from "@filen/office/core/cfb"
 import { bytesSource, embeddedFile, embeddedFileName, embeddedObjects, OpcPackage } from "@filen/office/core/opc"
+import { budget, cpuMs } from "./timing"
 
 const ascii = (text: string) => new TextEncoder().encode(text)
 
@@ -160,20 +161,34 @@ describe("embedded object files", () => {
 		expect(embeddedFileName(`nul.${"y".repeat(250)}`)).toBe(`nul_.${"y".repeat(250)}`)
 	})
 
-	it("cleans a name with a long run of dots and spaces in linear time", async () => {
-		const run = " .".repeat(200_000)
-		const started = performance.now()
+	it("cleans a name with a long run of dots and spaces in linear time", { timeout: 60_000 }, async () => {
+		// The cleaning's own CPU time (the storage is built first), least of three runs: four times the run may cost
+		// about four times the time, never the sixteen a quadratic scan takes.
+		const cost = async (length: number): Promise<number> => {
+			const run = " .".repeat(length)
+			const storage = await packageStorage(ole10Native({ label: `a${run}b`, path: `C:\\setup.exe${run}`, data: ascii("MZ") }))
+			let least = Infinity
 
-		expect(embeddedFileName(`a${run}b.txt`)).toBe("a.txt")
-		expect(embeddedFileName(`${run}x${run}`)).toBe("x")
+			for (let pass = 0; pass < 3; pass++) {
+				const started = cpuMs()
+				const short = embeddedFileName(`a${run}b.txt`)
+				const middle = embeddedFileName(`${run}x${run}`)
+				const found = await embeddedFile("/word/embeddings/oleObject1.bin", storage)
 
-		const found = await embeddedFile(
-			"/word/embeddings/oleObject1.bin",
-			await packageStorage(ole10Native({ label: `a${run}b`, path: `C:\\setup.exe${run}`, data: ascii("MZ") }))
-		)
+				least = Math.min(least, cpuMs() - started)
 
-		expect(found?.executable).toBe(true)
-		expect(performance.now() - started).toBeLessThan(2000)
+				expect(short).toBe("a.txt")
+				expect(middle).toBe("x")
+				expect(found?.executable).toBe(true)
+			}
+
+			return least
+		}
+		const small = await cost(50_000)
+		const large = await cost(200_000)
+
+		expect(large).toBeLessThan(Math.max(small, 25) * 8)
+		expect(large).toBeLessThan(budget(2000))
 	})
 
 	it("lists a package's embedded objects, leaving out chart data, external targets and parts holding nothing", async () => {

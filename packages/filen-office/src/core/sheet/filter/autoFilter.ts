@@ -1,6 +1,7 @@
 import { XmlEditor, decodeUtf8, encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../xml/index"
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetRange } from "../protocol"
 import { columnIndex, rangeName } from "../refs/cellRef"
+import { NO_ICON_SET } from "../cf/layers"
 import {
 	DYNAMIC_FILTERS,
 	MAX_FILTER_CONDITIONS,
@@ -365,10 +366,9 @@ function numberText(value: number): string {
 	return Number.isInteger(value) ? String(value) : String(Number(value.toPrecision(15)))
 }
 
-// [MS-XLSX] 2.7.10's set for a custom icon left empty: no §18.18.42 ST_IconSetType value, and an iconFilter naming it
-// is ignored ([MS-XLSX] 2.6.57). With no iconId only "no icon" is meant, so the required iconSet takes the default set.
-const NO_ICON_SET = "NoIcons"
-
+// NO_ICON_SET ([MS-XLSX] 2.7.10's set for a custom icon left empty) is no §18.18.42 ST_IconSetType value, and an
+// iconFilter naming it is ignored ([MS-XLSX] 2.6.57). With no iconId only "no icon" is meant, so the required iconSet
+// takes the default set. Any other set is one schemaIcon allows: the edits refuse the 2010 sets.
 function writtenIconSet(set: string): string {
 	return set === NO_ICON_SET ? "3Arrows" : set
 }

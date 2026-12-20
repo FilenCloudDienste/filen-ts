@@ -6,8 +6,12 @@ import { readXlsbStrings } from "../core/xls/xlsbWorkbook"
 import { XlsxReadError } from "../core/xlsx/read/errors"
 import { openXlsx } from "../core/xlsx/package/open"
 import { bytesSource, type ByteSource } from "../core/opc/index"
+import { MAX_WORKBOOK_CELLS } from "../core/sheet/cellBudget"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { IMMEDIATE, firstTile, tileEntry } from "./sheetSessionFixtures"
+import { buildZip } from "./zipBuilder"
+
+const MIB = 1024 * 1024
 
 // Excel binary workbooks ([MS-XLSB] BIFF12) read into an .xlsx: built record by record into a package.
 
@@ -577,6 +581,42 @@ describe("an .xlsb read into an .xlsx", () => {
 		expect(error).toBeInstanceOf(XlsxReadError)
 		expect((error as XlsxReadError).code).toBe("tooLarge")
 		await expect(xlsbToXlsx(zipSync({ "a.txt": strToU8("x") }))).rejects.toThrow()
+	})
+
+	// Only the central directory's declared sizes are needed: a part refused at the gate is never inflated.
+	function declaring(part: string, size: number): Uint8Array {
+		return buildZip(
+			Object.entries(unzipSync(richWorkbook("<a:theme/>"))).map(([name, data]) => ({
+				name,
+				data,
+				...(name === part && { uncompressedSize: size })
+			}))
+		)
+	}
+
+	it("holds every part other than a sheet or the shared strings to 512 MiB under the largest budget", async () => {
+		for (const part of [
+			"xl/workbook.bin",
+			"xl/styles.bin",
+			"xl/theme/theme1.xml",
+			"xl/_rels/workbook.bin.rels",
+			"[Content_Types].xml"
+		]) {
+			const error: unknown = await xlsbToXlsx(declaring(part, 600 * MIB), { maxTotalCells: MAX_WORKBOOK_CELLS }).catch(
+				(thrown: unknown) => thrown
+			)
+
+			expect(error).toBeInstanceOf(XlsxReadError)
+			expect((error as XlsxReadError).code).toBe("tooLarge")
+			expect((error as XlsxReadError).message).toBe(`Part ${part} is too large`)
+		}
+
+		// A sheet may pass the gate when the budget covers it.
+		const sheet: unknown = await xlsbToXlsx(declaring("xl/worksheets/sheet1.bin", 600 * MIB), {
+			maxTotalCells: MAX_WORKBOOK_CELLS
+		}).catch((thrown: unknown) => thrown)
+
+		expect(sheet instanceof Error ? sheet.message : "").not.toMatch(/^Part .* is too large$/)
 	})
 })
 

@@ -213,6 +213,15 @@ export function nearView(view: { readonly width: number; readonly height: number
 	return box.x < view.width + dx && box.x + box.width > -dx && box.y < view.height + dy && box.y + box.height > -dy
 }
 
+// Whether two sets of keys hold the same keys.
+export function sameKeys(a: ReadonlySet<number>, b: ReadonlySet<number>): boolean {
+	if (a.size !== b.size) return false
+
+	for (const key of b) if (!a.has(key)) return false
+
+	return true
+}
+
 // A selection handle: a corner or an edge, by compass point.
 export type Handle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w"
 

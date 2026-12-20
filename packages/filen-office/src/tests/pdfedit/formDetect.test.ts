@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest"
 import { exportValueProblem, fieldNameProblem, newFieldName, optionsFromLines, type PdfRect } from "../../core/pdfedit"
-import { cleanLabel, detectFormFields, PDF_DETECT_MAX_PER_PAGE, type DetectInput, type DetectLine } from "../../core/pdfedit/formDetect"
+import {
+	cleanLabel,
+	detectFormFields,
+	PDF_DETECT_MAX_CHARS,
+	PDF_DETECT_MAX_PER_PAGE,
+	type DetectInput,
+	type DetectLine
+} from "../../core/pdfedit/formDetect"
+import { budget, cpuMs } from "../timing"
 
 // Form field authoring's plain rules: names, export values and options, and where a flat page asks for fields.
 
@@ -100,6 +108,25 @@ describe("form field detection", () => {
 		const many = Array.from({ length: 300 }, (_, index) => line("____ ____", 10, 20 + index * 2.6))
 
 		expect(detectFormFields(page({ lines: many, box: [0, 0, 5000, 5000] })).length).toBeLessThanOrEqual(PDF_DETECT_MAX_PER_PAGE)
+	})
+
+	it("bounds its work on a page of many rules under much text", () => {
+		// Every rule spans the page under all the text: a scan of every character for every rule took seconds.
+		const lines = Array.from({ length: 2_000 }, (_, index) => line("x".repeat(50), 10, 20 + (index % 700)))
+		const rules = Array.from({ length: 20_000 }, (_, index) => ({ x0: 0, x1: 590, y: 760 + (index % 80) }))
+		const boxes = Array.from({ length: 5_000 }, (_, index): PdfRect => [10, 20 + (index % 700), 300, 40 + (index % 700)])
+		const start = cpuMs()
+		const found = detectFormFields(page({ lines, rules, boxes }))
+
+		expect(cpuMs() - start).toBeLessThan(budget(1_500))
+		expect(found.length).toBeLessThanOrEqual(PDF_DETECT_MAX_PER_PAGE)
+	})
+
+	it("reads no fields from a page of more characters than a form has", () => {
+		const prose = Array.from({ length: Math.ceil(PDF_DETECT_MAX_CHARS / 60) + 1 }, (_, index) => line("x".repeat(60), 10, 20 + index))
+
+		expect(detectFormFields(page({ lines: [line("Name: ________", 72, 100)] }))).toHaveLength(1)
+		expect(detectFormFields(page({ lines: [line("Name: ________", 72, 100), ...prose] }))).toEqual([])
 	})
 
 	it("cleans a label: spaces collapsed, a trailing colon dropped, long text cut at the field's side", () => {

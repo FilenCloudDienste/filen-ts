@@ -353,16 +353,19 @@ export class EditAnnotations {
 			if (index === undefined || index.commentCount === 0) continue
 
 			if (story.session === editor.body.session || story.session === editor.session) {
-				for (const range of commentRanges(index, order)) {
-					const out = starts[range.owner]
+				// The pages a run at a time, none kept laid out.
+				story.geometry.read(() => {
+					for (const range of commentRanges(index, order)) {
+						const out = starts[range.owner]
 
-					if (out === undefined || out.length > 0) continue
+						if (out === undefined || out.length > 0) continue
 
-					// Text the view hides: where it would start, as the line before ends.
-					const caret = story.geometry.locate(range.from, 1) ?? story.geometry.locate(range.from, -1)
+						// Text the view hides: where it would start, as the line before ends.
+						const caret = story.geometry.locate(range.from, 1) ?? story.geometry.locate(range.from, -1)
 
-					if (caret !== undefined) out.push(caret.page, caret.x, caret.top, caret.width ?? 0, caret.height)
-				}
+						if (caret !== undefined) out.push(caret.page, caret.x, caret.top, caret.width ?? 0, caret.height)
+					}
+				})
 
 				continue
 			}

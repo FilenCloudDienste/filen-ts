@@ -274,4 +274,79 @@ describe("PdfOutlinePane", () => {
 		await settle()
 		expect(run).toHaveBeenLastCalledWith("outline.add", { parent: [], index: Number.MAX_SAFE_INTEGER, title: "Start", page: 0 })
 	})
+
+	it("keeps the focus on a bookmark moved, so moving it again moves it further, and keeps collapsed items collapsed", async () => {
+		mockViewportHeight(element => element.getAttribute("role") === "tree", 280)
+
+		let items: PdfOutlineItem[] = [
+			{ title: "A", depth: 0, dest: [0], index: 0 },
+			{ title: "B", depth: 0, dest: [1], index: 1 },
+			{ title: "B1", depth: 1, dest: [2], index: 0 },
+			{ title: "C", depth: 0, dest: [3], index: 2 },
+			{ title: "D", depth: 0, dest: [4], index: 3 }
+		]
+		// The editor applies a top-level move and the outline is read again.
+		const run = vi.fn((_command: string, given: object) => {
+			const args = given as { readonly path: readonly number[]; readonly index: number }
+			const groups: PdfOutlineItem[][] = []
+
+			for (const entry of items) {
+				if (entry.depth === 0) groups.push([entry])
+				else groups.at(-1)?.push(entry)
+			}
+
+			const [moved = []] = groups.splice(args.path[0] ?? 0, 1)
+
+			groups.splice(args.index, 0, moved)
+			items = groups.flatMap((group, index) => group.map(entry => (entry.depth === 0 ? { ...entry, index } : entry)))
+		})
+		const view = render(
+			<PdfOutlinePane
+				document={DOCUMENT}
+				outline={items}
+				page={1}
+				onGo={vi.fn()}
+				editor={{ run }}
+			/>
+		)
+		const reread = async (): Promise<void> => {
+			view.rerender(
+				<PdfOutlinePane
+					document={DOCUMENT}
+					outline={items}
+					page={1}
+					onGo={vi.fn()}
+					editor={{ run }}
+				/>
+			)
+			await settle()
+		}
+
+		await settle()
+		act(() => {
+			screen.getByRole("treeitem", { name: /^B$/u }).focus()
+		})
+		fireEvent.keyDown(screen.getByRole("tree"), { key: "ArrowLeft" })
+		expect(screen.queryByText("B1")).toBeNull()
+
+		const moveDown = async (): Promise<void> => {
+			fireEvent.contextMenu(screen.getByRole("treeitem", { name: /^B$/u }))
+			await settle()
+			fireEvent.click(screen.getByRole("menuitem", { name: "Move down" }))
+			// The menu hands the focus back to the row before the edited outline is read (the editor runs off the page).
+			await act(() => new Promise(resolve => setTimeout(resolve, 10)))
+			await reread()
+		}
+
+		await moveDown()
+		expect(run).toHaveBeenLastCalledWith("outline.move", { path: [1], was: "B", parent: [], index: 2 })
+		expect(screen.getAllByRole("treeitem").map(row => row.textContent)).toEqual(["A", "C", "B", "D"])
+		expect(screen.getByRole("treeitem", { name: /^B$/u }).tabIndex).toBe(0)
+		expect(document.activeElement?.textContent).toBe("B")
+		expect(screen.getByRole("treeitem", { name: /^B$/u }).getAttribute("aria-expanded")).toBe("false")
+
+		await moveDown()
+		expect(run).toHaveBeenLastCalledWith("outline.move", { path: [2], was: "B", parent: [], index: 3 })
+		expect(screen.getAllByRole("treeitem").map(row => row.textContent)).toEqual(["A", "C", "D", "B"])
+	})
 })

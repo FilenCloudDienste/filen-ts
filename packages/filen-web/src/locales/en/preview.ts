@@ -18,6 +18,7 @@ import { previewDocxMath } from "@/locales/en/previewDocx/math"
 import { previewDocxReflow } from "@/locales/en/previewDocx/reflow"
 import { previewDocxRibbon } from "@/locales/en/previewDocx/ribbon"
 import { previewOfficeShared } from "@/locales/en/previewOffice/shared"
+import { previewOfficeMacros } from "@/locales/en/previewOffice/macros"
 import { previewOfficeRibbon } from "@/locales/en/previewOffice/ribbon"
 import { previewCommandBar } from "@/locales/en/previewOffice/commandBar"
 import { previewSheetViewer } from "@/locales/en/previewSheet/viewer"
@@ -1312,6 +1313,7 @@ export const preview = {
 	...previewDocxReflow,
 	...previewDocxRibbon,
 	...previewOfficeShared,
+	...previewOfficeMacros,
 	...previewOfficeRibbon,
 	...previewCommandBar,
 	...previewSheetViewer,

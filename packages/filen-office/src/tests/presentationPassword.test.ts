@@ -158,6 +158,26 @@ describe("password-protected ODP decks", () => {
 		opened.package.release?.()
 	})
 
+	it("hands a flat deck's package over for its macros, with the Basic its office:scripts embeds", async () => {
+		const flat = new TextEncoder().encode(
+			'<?xml version="1.0" encoding="UTF-8"?>\n<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" ' +
+				'xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:script="urn:oasis:names:tc:opendocument:xmlns:script:1.0" ' +
+				'xmlns:ooo="http://openoffice.org/2004/office" office:version="1.3" office:mimetype="application/vnd.oasis.opendocument.presentation">' +
+				'<office:scripts><office:script script:language="ooo:Basic"><ooo:libraries><ooo:library-embedded ooo:name="Standard">' +
+				'<ooo:module ooo:name="Module1"><ooo:source-code>Sub Main\nEnd Sub\n</ooo:source-code></ooo:module>' +
+				"</ooo:library-embedded></ooo:libraries></office:script></office:scripts>" +
+				'<office:body><office:presentation><draw:page draw:name="One"/></office:presentation></office:body></office:document>'
+		)
+		const h = await session("odp", flat)
+		const own = await macroCapability.macroPackage(h.context)
+
+		expect(own).not.toBeNull()
+		expect(Object.keys(unzipSync(own?.bytes ?? new Uint8Array(0)))).toEqual(
+			expect.arrayContaining(["Basic/script-lc.xml", "Basic/Standard/script-lb.xml", "Basic/Standard/Module1.xml"])
+		)
+		h.close()
+	})
+
 	it("hands the decrypted package over for its macros, and nothing for a plain deck", async () => {
 		const h = await session("odp", encrypted, ENCRYPTED_ODP_PASSWORD)
 		const own = await macroCapability.macroPackage(h.context)

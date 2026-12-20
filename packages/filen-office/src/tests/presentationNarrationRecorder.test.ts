@@ -107,6 +107,64 @@ describe("narration recorder", () => {
 		expect(takes.has(B)).toBe(false)
 	})
 
+	it("drops a slide's earlier take when it is recorded again too briefly or repeated and left at once", async () => {
+		const revisited = harness()
+
+		revisited.recorder.slide(A, 0)
+		revisited.recorder.slide(B, 20_000)
+		revisited.recorder.slide(A, 22_000)
+		revisited.recorder.slide(B, 22_100)
+
+		const afterRevisit = await revisited.recorder.stop(25_000)
+
+		// A's last visit lasted 100 ms: no take, as its rehearsed time is that visit's.
+		expect(afterRevisit.has(A)).toBe(false)
+		expect(afterRevisit.get(B)?.durationMs).toBe(2900)
+
+		const repeated = harness()
+
+		repeated.recorder.slide(A, 0)
+		repeated.recorder.slide(B, 20_000)
+		repeated.recorder.slide(A, 22_000)
+		repeated.recorder.repeat(27_000)
+		repeated.recorder.slide(B, 27_050)
+
+		expect((await repeated.recorder.stop(30_000)).has(A)).toBe(false)
+	})
+
+	it("keeps a later visit's decision whatever order the recorders stop in", async () => {
+		const { made, recorder } = harness()
+
+		recorder.slide(A, 0)
+
+		// The first visit's recorder reports its stop only after the second visit's (too short) take has ended.
+		const first = made[0]
+		let report = (): void => undefined
+
+		if (first !== undefined) {
+			const stop = first.stop.bind(first)
+
+			first.stop = () => {
+				first.state = "inactive"
+				report = stop
+			}
+		}
+
+		recorder.slide(B, 10_000)
+		recorder.slide(A, 12_000)
+		recorder.slide(B, 12_100)
+
+		const takes = recorder.stop(15_000)
+
+		await new Promise(resolve => setTimeout(resolve, 0))
+		report()
+
+		const kept = await takes
+
+		expect(kept.has(A)).toBe(false)
+		expect(kept.get(B)?.durationMs).toBe(2900)
+	})
+
 	it("keeps nothing once discarded", async () => {
 		const { stopped, recorder } = harness()
 

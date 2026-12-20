@@ -12,6 +12,7 @@ import {
 	type PivotOutput,
 	type PivotTable
 } from "../core/sheet/pivot/compute"
+import { budget, cpuMs } from "./timing"
 
 // Pivot tables calculated from records: grouping, ordering, aggregates, subtotals and grand totals, and the layout
 // Excel gives compact and tabular forms.
@@ -274,14 +275,14 @@ describe("pivot calculation", () => {
 		// Every record its own row item and column item: 10,000 by 10,000 entries.
 		const records = 10_000
 		const table = pivotTable(["R", "C", "V"], records, (record, field) => cell(field === 2 ? 1 : record))
-		const started = performance.now()
+		const started = cpuMs()
 
 		expect(computeOrRefuse(table, layout({ rows: [0], cols: [1], values: [{ field: 2, fn: "sum", name: "S" }] }))).toBeNull()
 		// More column items than a sheet has columns.
 		const wide = pivotTable(["C", "V"], 20_000, (record, field) => cell(field === 1 ? 1 : record))
 
 		expect(computeOrRefuse(wide, layout({ cols: [0], values: [{ field: 1, fn: "sum", name: "S" }] }))).toBeNull()
-		expect(performance.now() - started).toBeLessThan(2000)
+		expect(cpuMs() - started).toBeLessThan(budget(2000))
 		// Within the bounds it is laid out.
 		expect(computeOrRefuse(table, layout({ rows: [0], values: [{ field: 2, fn: "sum", name: "S" }] }))?.rows).toBe(records + 2)
 	})

@@ -162,8 +162,9 @@ interface Scratch {
 	readonly overPath: readonly boolean[]
 	// The custom-geometry path commands of the entries within the per-shape budget.
 	readonly commands: number
-	// The ink points drawn from strokes.
+	// The ink points drawn from strokes, and the traces they are drawn as (a shape each).
 	readonly inkPoints: number
+	readonly inkTraces: number
 }
 
 // What a node draws, back to front: the art of each inherited level it shows (shared), then its own document, whose
@@ -628,8 +629,9 @@ function backgroundMarkup(writer: ScratchWriter, services: RenderServices, deck:
 
 // The scratch document of `owner`'s `shapes`. `own`: the shapes of the node rendered (their placeholder chains and
 // text boxes for the editor), after the node's background; else a level's art as drawn on the nodes under it, which
-// depends on that level and its chain only. `inkPoints` and `commands`: the ink points and path commands the slide
-// has left for it; ink past either is drawn from its fallback picture.
+// depends on that level and its chain only. `inkPoints`, `inkTraces` and `commands`: the ink points, the shapes ink
+// traces may be drawn as and the path commands the slide has left for it; ink past any is drawn from its fallback
+// picture.
 function buildScratch(
 	deck: Deck,
 	owner: SlideNode,
@@ -637,6 +639,7 @@ function buildScratch(
 	own: boolean,
 	services: RenderServices,
 	inkPoints: number,
+	inkTraces: number,
 	commandRoom: number,
 	inkCommands?: number
 ): { readonly scratch: Scratch; readonly background: number } {
@@ -645,7 +648,7 @@ function buildScratch(
 	const texts: TextTarget[] = []
 	const frames: ShapeNode[] = []
 	const budgets = budgetsOf(services)
-	const ink = new InkRoom(inkPoints, inkCommands ?? commandRoom)
+	const ink = new InkRoom(inkPoints, inkCommands ?? commandRoom, inkTraces)
 
 	if (own) backgroundMarkup(writer, services, deck, owner)
 
@@ -708,12 +711,25 @@ function buildScratch(
 			own,
 			services,
 			inkPoints,
+			inkTraces,
 			commandRoom,
 			Math.max(0, ink.commands - (commands - commandRoom))
 		)
 
 	return {
-		scratch: { writer, document, reader, entries, trees, texts, frames, overPath, commands, inkPoints: ink.points },
+		scratch: {
+			writer,
+			document,
+			reader,
+			entries,
+			trees,
+			texts,
+			frames,
+			overPath,
+			commands,
+			inkPoints: ink.points,
+			inkTraces: ink.traces
+		},
 		background
 	}
 }
@@ -737,6 +753,7 @@ function slideScratch(
 	if (count > budgets.shapesPerSlide) throw new PresentationError("tooLarge", "shapes per slide")
 
 	let inkPoints = 0
+	let inkTraces = 0
 	let commands = 0
 	// Each level's room is what the levels behind it leave: those are fixed by the level and its chain, so its cached
 	// art holds for every node under it.
@@ -754,11 +771,13 @@ function slideScratch(
 					false,
 					services,
 					budgets.inkPointsPerSlide - inkPoints,
+					budgets.shapesPerSlide - inkTraces,
 					budgets.pathCommandsPerSlide - commands
 				).scratch
 		)
 
 		inkPoints += part.inkPoints
+		inkTraces += part.inkTraces
 		commands += part.commands
 
 		return part
@@ -770,6 +789,7 @@ function slideScratch(
 		true,
 		services,
 		budgets.inkPointsPerSlide - inkPoints,
+		budgets.shapesPerSlide - count - inkTraces,
 		budgets.pathCommandsPerSlide - commands
 	)
 
@@ -1062,6 +1082,9 @@ async function renderOnce(
 	if (stale()) return undefined
 
 	const notes = notesParagraphs(deck, node)
+	const hiddenPlaceholders = node.shapes.flatMap(shape =>
+		shape.hidden && shape.ph !== undefined ? [{ id: shape.id, type: shape.ph.type, idx: shape.ph.idx }] : []
+	)
 
 	return {
 		ref,
@@ -1072,6 +1095,7 @@ async function renderOnce(
 		...(node.showMasterShapes ? {} : { hidesMasterShapes: true as const }),
 		background: drawingDataOf(background),
 		layers,
+		...(hiddenPlaceholders.length === 0 ? {} : { hiddenPlaceholders }),
 		notesText: notesText(deck, node),
 		...(notes === undefined ? {} : { notes }),
 		animated: node.timing !== undefined

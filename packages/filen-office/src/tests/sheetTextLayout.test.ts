@@ -101,3 +101,29 @@ describe("sheet text layout of a word longer than the line", () => {
 		expect(canvas.measured).toBe(kept)
 	})
 })
+
+describe("sheet text measurer", () => {
+	it("keeps a bounded number of font tables, the least recently used dropped first", () => {
+		const canvas = new UnevenCanvas()
+		const measurer = new TextMeasurer(canvas)
+		const hot = "11px sans-serif"
+
+		measurer.width(hot, "kept")
+
+		// A pinch through hundreds of zoom steps, each a new font, the hot one asked between them.
+		for (let step = 0; step < 400; step++) {
+			measurer.width(`${String(12 + step / 100)}px sans-serif`, "zoomed")
+			measurer.width(hot, "kept")
+		}
+
+		expect(canvas.measured).toBe(401)
+
+		// The first zoom steps' tables are gone: measured again.
+		measurer.width("12px sans-serif", "zoomed")
+		expect(canvas.measured).toBe(402)
+
+		// The last ones stay.
+		measurer.width(`${String(12 + 399 / 100)}px sans-serif`, "zoomed")
+		expect(canvas.measured).toBe(402)
+	})
+})

@@ -178,4 +178,105 @@ describe("the Sort dialog", () => {
 			expect.objectContaining({ keys: [{ index: 1, descending: true, by: { kind: "cellColor", color: 0xff0000 } }] })
 		)
 	})
+
+	it("takes the first look the key's cells show once they are read, without the look list opened", async () => {
+		const query = vi.fn().mockResolvedValue({
+			fills: [0x00ff00, null],
+			fonts: [null],
+			icons: [{ iconSet: "3TrafficLights1", iconId: 2 }],
+			undecided: false
+		})
+		const run = renderSort(query)
+
+		fireEvent.click(screen.getByRole("combobox", { name: preview.previewSheetSortOn }))
+		choose(await screen.findByRole("option", { name: preview.previewSheetSortOnIcon }))
+
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		fireEvent.click(button(preview.previewSheetSortApply))
+		expect(run).toHaveBeenCalledWith(
+			expect.objectContaining({
+				keys: [{ index: 1, descending: false, by: { kind: "icon", iconSet: "3TrafficLights1", iconId: 2 } }]
+			})
+		)
+
+		// Cell Color likewise takes the first colour its cells show, not "no fill".
+		cleanup()
+
+		const again = renderSort(query)
+
+		fireEvent.click(screen.getByRole("combobox", { name: preview.previewSheetSortOn }))
+		choose(await screen.findByRole("option", { name: preview.previewSheetSortOnCellColor }))
+
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		fireEvent.click(button(preview.previewSheetSortApply))
+		expect(again).toHaveBeenCalledWith(
+			expect.objectContaining({ keys: [{ index: 1, descending: false, by: { kind: "cellColor", color: 0x00ff00 } }] })
+		)
+	})
+
+	it("holds sorting while a level's looks are still being read, then sends the first look", async () => {
+		let answer: (looks: unknown) => void = () => undefined
+		const query = vi.fn(
+			() =>
+				new Promise(resolve => {
+					answer = resolve
+				})
+		)
+		const run = renderSort(query)
+
+		fireEvent.click(screen.getByRole("combobox", { name: preview.previewSheetSortOn }))
+		choose(await screen.findByRole("option", { name: preview.previewSheetSortOnIcon }))
+
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		expect(query).toHaveBeenCalledTimes(1)
+		expect(button(preview.previewSheetSortApply).disabled).toBe(true)
+
+		// Enter submits the form itself: nothing is sent with the fallback icon either.
+		const form = button(preview.previewSheetSortApply).closest("form")
+
+		if (form === null) throw new Error("No form")
+
+		fireEvent.submit(form)
+		expect(run).not.toHaveBeenCalled()
+
+		await act(async () => {
+			answer({ fills: [null], fonts: [null], icons: [{ iconSet: "3TrafficLights1", iconId: 0 }], undecided: false })
+			await Promise.resolve()
+		})
+
+		expect(button(preview.previewSheetSortApply).disabled).toBe(false)
+		fireEvent.click(button(preview.previewSheetSortApply))
+		expect(run).toHaveBeenCalledWith(
+			expect.objectContaining({
+				keys: [{ index: 1, descending: false, by: { kind: "icon", iconSet: "3TrafficLights1", iconId: 0 } }]
+			})
+		)
+	})
+
+	it("does not lock the dialog when a level's looks cannot be read", async () => {
+		const query = vi.fn().mockRejectedValue(new Error("worker gone"))
+		const run = renderSort(query)
+
+		fireEvent.click(screen.getByRole("combobox", { name: preview.previewSheetSortOn }))
+		choose(await screen.findByRole("option", { name: preview.previewSheetSortOnCellColor }))
+
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		expect(button(preview.previewSheetSortApply).disabled).toBe(false)
+		fireEvent.click(button(preview.previewSheetSortApply))
+		expect(run).toHaveBeenCalledWith(
+			expect.objectContaining({ keys: [{ index: 1, descending: false, by: { kind: "cellColor", color: null } }] })
+		)
+	})
 })

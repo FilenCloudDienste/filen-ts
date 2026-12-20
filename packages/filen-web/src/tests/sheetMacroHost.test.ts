@@ -12,6 +12,7 @@ import { MACRO_CELL, type MacroTypedCells } from "@filen/office/core/macros/brid
 import { MacroBridge, MacroBridgeRefusal } from "@/features/office/macros/bridge"
 import { SheetMacroHost, SheetMacroUndoError, sheetMacroAdapter } from "@/features/spreadsheet/macros/sheetMacroHost"
 import { SheetMacroRun } from "@/features/spreadsheet/macros/sheetMacroRun"
+import { i18n } from "@/lib/i18n"
 
 // The workbook's side of a macro run against a fake grid: every write goes through the grid's command path inside one
 // history group, a refusal is the app's own words, the group past the history budget stops the run, and [Undo run]
@@ -52,6 +53,8 @@ interface Fake {
 	// Cells ("row:col") the session refuses as locked: a write holding one is refused whole.
 	readonly locked: Set<string>
 	groupOk: boolean
+	// The grid's read-only flag: the view may not be edited (a file shared read-only, one renamed to another format).
+	readOnly: boolean
 	steps: number
 	group: string[]
 	readonly setGroup: ReturnType<typeof vi.fn>
@@ -75,6 +78,7 @@ function fake(): Fake {
 		refuse: null,
 		locked: new Set(),
 		groupOk: true,
+		readOnly: false,
 		steps: 1,
 		group: [],
 		setGroup: vi.fn((ids: number[]) => {
@@ -96,7 +100,14 @@ function fake(): Fake {
 		ranges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 }]
 	}
 	const model = {
-		getSnapshot: () => ({ sheets, sheet: shown, group: state.group, selection, state: { version: state.version } }),
+		getSnapshot: () => ({
+			sheets,
+			sheet: shown,
+			group: state.group,
+			selection,
+			state: { version: state.version },
+			readOnly: state.readOnly
+		}),
 		setGroup: state.setGroup,
 		intent: vi.fn(() => Promise.resolve({ state: "editable" })),
 		layout: (sheet: number) => (sheet === 1 ? layout(10, 3, [{ name: "Fill button", macro: "[0]!Fill" }, { name: "Plain" }]) : null),
@@ -250,6 +261,33 @@ describe("the workbook's macro host", () => {
 		expect(await sheetHost.endGroup("commit")).toBe("unchanged")
 	})
 
+	it("refuses every write in a view the user may not edit, which the session is never told of", async () => {
+		const state = fake()
+		const sheetHost = host(state)
+
+		state.readOnly = true
+		sheetHost.beginGroup(() => undefined)
+		await sheetHost.ready()
+
+		expect(await sheetHost.write({ sheet: 1, cells: cells([[0, 0, 1]]) })).toBeInstanceOf(MacroBridgeRefusal)
+		expect(await sheetHost.command({ type: "cells.clear", sheet: 1, ranges: [], what: "all" })).toBeInstanceOf(MacroBridgeRefusal)
+		expect(state.groups).toEqual([])
+		expect(state.commands).toEqual([])
+		expect(await sheetHost.endGroup("commit")).toBe("unchanged")
+
+		// Turned read-only once the group opened: the write is refused as the user's would be.
+		state.readOnly = false
+		sheetHost.beginGroup(() => undefined)
+		await sheetHost.ready()
+		state.readOnly = true
+
+		const refused = await sheetHost.write({ sheet: 1, cells: cells([[0, 0, 1]]) })
+
+		expect(refused).toBeInstanceOf(MacroBridgeRefusal)
+		expect(refused).toEqual(new MacroBridgeRefusal("refused: readOnly"))
+		expect(state.commands).toEqual([])
+	})
+
 	it("answers a refused edit in the app's words, and stops the run when the group outgrows the history budget", async () => {
 		const state = fake()
 		const sheetHost = host(state)
@@ -333,8 +371,8 @@ describe("the workbook's macro host", () => {
 		// Only the latest copy's text is kept: an earlier one is refused, as the session holds only its latest.
 		state.clip = 8
 		expect(await sheetHost.query(copy, SIGNAL)).toEqual({ clip: 8 })
-		expect(await sheetHost.command({ type: "clipboard.paste", sheet: 1, at: { row: 0, col: 0 }, clip: 7 })).toBeInstanceOf(
-			MacroBridgeRefusal
+		expect(await sheetHost.command({ type: "clipboard.paste", sheet: 1, at: { row: 0, col: 0 }, clip: 7 })).toEqual(
+			new MacroBridgeRefusal(i18n.getFixedT(null, "preview")("previewOfficeMacroRefusedClipGone"))
 		)
 		expect(await sheetHost.command({ type: "clipboard.paste", sheet: 1, at: { row: 0, col: 0 }, clip: 8 })).toEqual({})
 
@@ -388,7 +426,7 @@ describe("the workbook's macro host", () => {
 		expect(sheetHost.extent(3)).toEqual({ rows: 0, cols: 0 })
 		expect(sheetHost.select({ sheet: 9, ranges: [] })).toBeInstanceOf(MacroBridgeRefusal)
 		expect(sheetHost.select({ sheet: 4, ranges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 }] })).toEqual(
-			new MacroBridgeRefusal("The sheet is hidden")
+			new MacroBridgeRefusal(i18n.getFixedT(null, "preview")("previewOfficeMacroRefusedSheetHidden"))
 		)
 		expect(sheetHost.select({ sheet: 2, ranges: [{ startRow: 1, startCol: 1, endRow: 2, endCol: 2 }] })).toEqual({})
 		expect(state.model.getSnapshot()).toMatchObject({ sheet: 2, selection: { active: { row: 1, col: 1 }, focus: { row: 2, col: 2 } } })

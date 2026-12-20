@@ -1,6 +1,10 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+const { recoverIfNewerBuild } = vi.hoisted(() => ({ recoverIfNewerBuild: vi.fn() }))
+
+vi.mock("@/lib/appUpdate", () => ({ recoverIfNewerBuild }))
 import {
 	MACRO_LOAD_LIMITS,
 	MACRO_RUN_INIT_LIMITS,
@@ -221,6 +225,7 @@ const serveOk: MacroCallServer = () => OK
 
 beforeEach(() => {
 	vi.useFakeTimers()
+	recoverIfNewerBuild.mockClear()
 })
 
 afterEach(() => {
@@ -297,6 +302,8 @@ describe("the sandbox frame and its handshake", () => {
 		expect(h.removed).toEqual(["unavailable"])
 		expect(outcome.value?.removed).toBe("unavailable")
 		expect(outcome.value?.result.outcome).toBe("terminated")
+		// A frame whose content-hashed scripts are gone after a deploy never starts: the page checks for a newer build.
+		expect(recoverIfNewerBuild).toHaveBeenCalledTimes(1)
 	})
 
 	it("removes a frame whose project does not load in time", async () => {
@@ -460,6 +467,7 @@ describe("frame lifetime", () => {
 		h.host.dispose()
 		expect(frames()).toHaveLength(0)
 		expect(h.removed).toEqual(["signOut", "close"])
+		expect(recoverIfNewerBuild).not.toHaveBeenCalled()
 		await expect(h.host.run({ procedure: 0, init: { host: "sheet" }, serve: serveOk })).rejects.toThrow(/disposed/)
 		expect(await h.host.procedures()).toBeNull()
 	})

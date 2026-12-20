@@ -173,6 +173,13 @@ describe("the sheet's spelling check", () => {
 
 		const field = await screen.findByLabelText(label("previewSheetSpellingChangeTo"))
 
+		// The step is ready once its suggestions have filled the field; Change all is ignored while it loads.
+		await waitFor(
+			() => {
+				expect((field as HTMLInputElement).value).toBe("the")
+			},
+			{ timeout: 5000 }
+		)
 		fireEvent.change(field, { target: { value: "ten" } })
 		fireEvent.click(screen.getByRole("button", { name: label("previewSheetSpellingChangeAll") }))
 		// Change all rewrites the cells and re-runs the check; under a full-suite load this overruns the 1 s default.

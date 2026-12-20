@@ -539,7 +539,7 @@ function SoundMenu({ editor, state }: { editor: PresentationRibbonEditor; state:
 		const registered = await editor.session.registerMedia({ kind: "file", file }).catch(() => undefined)
 
 		if (registered === undefined || "reason" in registered) {
-			toast.error(t("previewPptxTransitionsSoundFailed"))
+			toast.error(t(registered?.reason === "unsupported" ? "previewPptxMediaFlatUnsupported" : "previewPptxTransitionsSoundFailed"))
 
 			return
 		}

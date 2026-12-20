@@ -9,7 +9,8 @@ export type DocxWatermarkKind = "none" | "text" | "picture"
 // Word's picture scales, in percent; "auto" fits the picture to the margins.
 export const WATERMARK_SCALES = ["auto", 50, 100, 150, 200, 500] as const
 
-export type DocxWatermarkScale = (typeof WATERMARK_SCALES)[number]
+// "keep": the document's own picture at the size it has (offered while that picture stays).
+export type DocxWatermarkScale = (typeof WATERMARK_SCALES)[number] | "keep"
 
 // Word's watermark texts, offered as suggestions.
 export const WATERMARK_TEXTS: readonly PreviewKey[] = [
@@ -53,7 +54,7 @@ export function watermarkForm(current: DocxCurrentWatermark | null, text: string
 		semitransparent: own?.semitransparent ?? true,
 		layout: own?.layout ?? "diagonal",
 		picture: null,
-		scale: "auto",
+		scale: current?.kind === "picture" ? "keep" : "auto",
 		washout: current?.kind === "picture" ? current.washout : true,
 		opened: current
 	}
@@ -69,15 +70,38 @@ export function watermarkFontValid(font: string): boolean {
 	return parseDocxEditorCommand({ type: "page.watermark", watermark: { kind: "text", text: "A", font } }) !== undefined
 }
 
+// Whether the form says what the document's watermark already is on every page (applying it would only remake it,
+// losing a size of its own); one only some pages show is put on every page.
+function unchanged(form: DocxWatermarkForm): boolean {
+	const opened = form.opened
+
+	if (opened === null || opened.partial === true || opened.kind !== form.kind) return false
+
+	if (opened.kind === "picture") return form.picture === null && form.scale === "keep" && form.washout === opened.washout
+
+	return (
+		form.text === opened.text &&
+		form.font.trim() === opened.font &&
+		form.color === opened.color &&
+		form.semitransparent === opened.semitransparent &&
+		form.layout === opened.layout
+	)
+}
+
 // page.watermark with what the form says, or null when it says nothing to send (no text, no picture chosen nor one
-// of the document's own to keep, no watermark to remove).
+// of the document's own to keep, no watermark to remove, the watermark the document has).
 export function watermarkCommand(form: DocxWatermarkForm): DocxEditorCommand | null {
+	if (unchanged(form)) {
+		return null
+	}
+
 	if (form.kind === "none") {
 		return form.opened === null ? null : { type: "page.watermark", watermark: null }
 	}
 
 	if (form.kind === "picture") {
-		// No picture chosen: the document's own stays, at the scale and washout the form says.
+		// No picture chosen: the document's own stays, at the size it has or the scale the form says, with the
+		// washout it says. A picture chosen while the size is kept is fitted to the margins.
 		if (form.picture === null && form.opened?.kind !== "picture") {
 			return null
 		}
@@ -87,7 +111,8 @@ export function watermarkCommand(form: DocxWatermarkForm): DocxEditorCommand | n
 			watermark: {
 				kind: "picture",
 				...(form.picture === null ? {} : { media: form.picture.handle }),
-				...(form.scale === "auto" ? {} : { scale: form.scale }),
+				...(form.scale === "auto" || form.scale === "keep" ? {} : { scale: form.scale }),
+				...(form.scale === "keep" && form.picture === null ? { keepSize: true } : {}),
 				washout: form.washout
 			}
 		}

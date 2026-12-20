@@ -2,13 +2,14 @@ import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { describe, expect, it, vi } from "vitest"
 import { bytesSource } from "@filen/office/core/opc"
-import { buildDocxModel, openDocxPackage } from "@filen/office/core/docx"
+import { PageGraphic, buildDocxModel, openDocxPackage } from "@filen/office/core/docx"
 import { DocxEditorSession, docxSchema, openDocxEditContext } from "@filen/office/core/docx/edit"
-import type { ResolvedRunProps, ResolvedShading } from "@filen/office/core/docx"
+import type { ResolvedRunProps } from "@filen/office/core/docx"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import type { DocxObjectPress } from "@filen/office/react/docx/editor"
 import { MacroBridgeRefusal } from "@/features/office/macros/bridge"
 import { macroTriggerHidden } from "@/features/office/macros/runController"
+import { preview } from "@/locales/en/preview"
 import {
 	DocxMacroHost,
 	DocxMacroSource,
@@ -143,7 +144,12 @@ describe("the Word macro host", () => {
 		expect(await settle(adapter.docx.read({ from: 0, to: 1 }, signal))).toBeInstanceOf(MacroBridgeRefusal)
 
 		adapter.beginGroup(() => undefined)
-		expect(await settle(adapter.docx.read({ from: 0, to: 10_000_000 }, signal))).toBeInstanceOf(MacroBridgeRefusal)
+
+		// The document's refusals reach the macro in the app's words, from the catalog.
+		const outside = await settle(adapter.docx.read({ from: 0, to: 10_000_000 }, signal))
+
+		expect(outside).toBeInstanceOf(MacroBridgeRefusal)
+		expect((outside as MacroBridgeRefusal).reason).toBe(preview.previewOfficeMacroRefusedDocOutside)
 		expect(await adapter.endGroup("commit")).toBe("unchanged")
 	})
 
@@ -238,21 +244,39 @@ describe("MACROBUTTON triggers", () => {
 	// The field's effective run properties (what the session resolves from its styles and direct formatting).
 	interface Drawn {
 		readonly run?: Partial<ResolvedRunProps>
-		readonly paragraphShading?: ResolvedShading
 		readonly page?: string
+		// A shading the page paints behind the field (a paragraph's or a table cell's), six hex digits.
+		readonly behind?: string
 	}
 
 	function fieldEditor(instruction: string, result = "", drawn: Drawn = {}) {
 		const field = docxSchema.nodes.field.create({ instruction, result })
 		const doc = docxSchema.nodes.doc.create(null, docxSchema.nodes.paragraph.create(null, [field]))
 		const run = { vanish: false, specVanish: false, color: undefined, highlight: undefined, shading: undefined, ...drawn.run }
-		const formats = { paragraph: () => ({ props: { shading: drawn.paragraphShading } }), resolvedRun: () => run }
+		const formats = { paragraph: () => ({ props: {} }), resolvedRun: () => run }
+
+		// The page as laid out: nothing painted on it but the shading `behind` over all of it.
+		const shaded = drawn.behind !== undefined
+		const page = {
+			graphicCount: shaded ? 1 : 0,
+			graphicFloats: Float32Array.from(shaded ? [0, 0, PAGE.width, PAGE.height] : []),
+			graphicInts: Int32Array.from(shaded ? [PageGraphic.SHADING, 1, 0] : []),
+			objectCount: 0,
+			objectFloats: new Float32Array(0),
+			objectInts: new Int32Array(0)
+		}
 
 		return {
 			activeStory: 0,
 			state: { doc },
 			session: { formats },
-			layout: { pageColor: () => drawn.page ?? "" }
+			page: () => page,
+			edits: { model: { stories: [{ kind: "body" }] } },
+			layout: {
+				pageColor: () => drawn.page ?? "",
+				objects: {},
+				decorations: shaded ? [{ kind: "color", color: drawn.behind }] : []
+			}
 		} as unknown as PagedEditor
 	}
 
@@ -290,18 +314,12 @@ describe("MACROBUTTON triggers", () => {
 			// Hidden however it is (direct formatting or a style), and special-hidden.
 			docxMacroButtonPress(fieldEditor(button, "", { run: { vanish: true } }), press(2), PAGE),
 			docxMacroButtonPress(fieldEditor(button, "", { run: { specVanish: true } }), press(2), PAGE),
-			// Drawn in the colour behind it: the page, the paragraph's shading, its highlight; or a transparent fill.
+			// Drawn in the colour behind it: the page, its highlight; or a transparent fill.
 			docxMacroButtonPress(fieldEditor(button, "", { run: { color: "FFFFFF" } }), press(2), PAGE),
 			docxMacroButtonPress(fieldEditor(button, "", { run: { color: "112233" }, page: "112233" }), press(2), PAGE),
-			docxMacroButtonPress(
-				fieldEditor(button, "", {
-					run: { color: "000000" },
-					paragraphShading: { pattern: "clear", color: undefined, fill: "000000" }
-				}),
-				press(2),
-				PAGE
-			),
 			docxMacroButtonPress(fieldEditor(button, "", { run: { color: "FFFF00", highlight: "FFFF00" } }), press(2), PAGE),
+			// A paragraph or table cell shaded in its colour, as the page paints it.
+			docxMacroButtonPress(fieldEditor(button, "", { run: { color: "000000" }, behind: "000000" }), press(2), PAGE),
 			docxMacroButtonPress(fieldEditor(button, "", { run: { textEffects: { fill: { kind: "none" } } } }), press(2), PAGE),
 			docxMacroButtonPress(
 				fieldEditor(button, "", { run: { textEffects: { fill: { kind: "solid", color: 0x00000010 } } } }),
@@ -325,6 +343,7 @@ describe("MACROBUTTON triggers", () => {
 		const cases = [
 			fieldEditor(button, "", { run: { color: "000000" } }),
 			fieldEditor(button, "", { run: { color: "FFFFFF" }, page: "000000" }),
+			fieldEditor(button, "", { run: { color: "FFFFFF" }, behind: "000000" }),
 			fieldEditor(button, "", { run: { color: "FFFFFF", highlight: "0000FF" } }),
 			fieldEditor(button, "", { run: { textEffects: { fill: { kind: "solid", color: 0xff0000ff } } } })
 		]
@@ -362,13 +381,18 @@ describe("the Word document's macro source", () => {
 		docm.facts(true)
 		expect((await read)?.input.byteLength).toBe(PLAIN.byteLength)
 
-		// After a save, the stored file is what is read.
+		// After a save, the stored file is what is read: a copy taken before the upload transfers the written buffer.
 		const saved = new Uint8Array([1, 2, 3])
+		const commit = docm.saving(saved)
 
-		docm.saved(saved)
-		expect((await docm.read())?.input).toEqual(saved)
+		structuredClone(saved.buffer, { transfer: [saved.buffer] })
+		expect(saved.byteLength).toBe(0)
+		// Not kept before the save went through.
+		expect((await docm.read())?.input.byteLength).toBe(PLAIN.byteLength)
+		commit()
+		expect((await docm.read())?.input).toEqual(new Uint8Array([1, 2, 3]))
 		// A file without a project keeps no saved copy.
-		none.saved(saved)
+		none.saving(saved)()
 		expect(await none.read()).toBeNull()
 		// The first fact counts.
 		docm.facts(false)
@@ -386,7 +410,20 @@ describe("the Word document's macro source", () => {
 		const project = new DocxMacroSource(take)
 
 		project.facts(true)
-		expect((await project.read())?.input.byteLength).toBe(PLAIN.byteLength)
+
+		const taken = await project.read()
+
+		expect(taken?.input.byteLength).toBe(PLAIN.byteLength)
+		// The taken copy is the read's own: handed to the inspection, never cloned again.
+		expect(taken?.transfer).toBe(true)
+
+		// The bytes opened and the bytes stored are kept: copied for each read.
+		const kept = new DocxMacroSource(PLAIN)
+
+		kept.facts(true)
+		expect((await kept.read())?.transfer).toBeUndefined()
+		kept.saving(new Uint8Array([1]))()
+		expect((await kept.read())?.transfer).toBeUndefined()
 
 		const dropped = new DocxMacroSource(() => Promise.reject(new Error("dropped")))
 

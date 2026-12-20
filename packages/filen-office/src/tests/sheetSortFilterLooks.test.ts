@@ -683,6 +683,62 @@ describe("looks conditional formatting cannot decide here, no-icon markup, and m
 		opened.session.close()
 	})
 
+	it("offers, filters and sorts by no 2010 icon set, whose names the sort and filter markup cannot hold", async () => {
+		const opened = await open({
+			sheets: [
+				{
+					name: "Data",
+					body:
+						rows([[inline("A1", "N")], [num("A2", 1)], [num("A3", 5)], [num("A4", 9)], [num("A5", 3)]]) +
+						'<autoFilter ref="A1:A5"/>' +
+						ARROWS.replace("3Arrows", "3Stars")
+				}
+			],
+			styles: LOOK_STYLES
+		})
+		const sheet = opened.info.sheets[0]!.id
+		const range = { startRow: 0, startCol: 0, endRow: 4, endCol: 0 }
+		const outcome = (result: SheetCommandResult): string | null =>
+			result.ok ? null : `${result.refusal.reason}:${result.refusal.detail ?? ""}`
+		const sort = async (by: { kind: "icon"; iconSet: string; iconId: number }): Promise<string | null> =>
+			outcome(
+				await opened.session.command({
+					type: "sort.apply",
+					sheet,
+					range,
+					orientation: "rows",
+					header: true,
+					caseSensitive: false,
+					keys: [{ index: 0, descending: false, by }]
+				})
+			)
+		const filter = async (iconSet: string, iconId: number): Promise<string | null> =>
+			outcome(
+				await opened.session.command({ type: "filter.column", sheet, row: 0, col: 0, criteria: { kind: "icon", iconSet, iconId } })
+			)
+
+		expect((await opened.session.query("filter.values", { sheet, row: 0, col: 0, limit: 100 }))?.looks.icons).toEqual([])
+		expect((await opened.session.query("sort.looks", { sheet, range, key: 0, orientation: "rows", header: true }))?.icons).toEqual([])
+
+		expect(await filter("3Stars", 0)).toBe("unsupported:iconFilter")
+		expect(await filter("3Stars", -1)).toBe("unsupported:iconFilter")
+		expect(await filter("", -1)).toBe("unsupported:iconFilter")
+		expect(await sort({ kind: "icon", iconSet: "3Stars", iconId: 0 })).toBe("unsupported:sortKeys")
+		expect(await sort({ kind: "icon", iconSet: "5Boxes", iconId: -1 })).toBe("unsupported:sortKeys")
+		expect(await sort({ kind: "icon", iconSet: "", iconId: -1 })).toBe("unsupported:sortKeys")
+		expect(sortByProblem({ kind: "icon", iconSet: "Foo", iconId: -1 })).toBe(true)
+		expect(sortByProblem({ kind: "icon", iconSet: "3Arrows", iconId: -1 })).toBe(false)
+		expect(sortByProblem({ kind: "icon", iconSet: "NoIcons", iconId: -1 })).toBe(false)
+		expect(sortByProblem({ kind: "icon", iconSet: "5Quarters", iconId: 4 })).toBe(false)
+		expect(sortByProblem({ kind: "icon", iconSet: "5Quarters", iconId: 5 })).toBe(true)
+
+		const xml = parts(await savedBytes(opened.session))["xl/worksheets/sheet1.xml"]
+
+		expect(xml).not.toContain("<iconFilter")
+		expect(xml).not.toContain("<sortState")
+		opened.session.close()
+	})
+
 	it("names the column's own icon set for no icon, and never writes NoIcons", async () => {
 		const opened = await open({
 			sheets: [

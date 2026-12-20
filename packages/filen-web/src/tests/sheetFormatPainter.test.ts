@@ -50,12 +50,10 @@ function fakeHost(): SheetPainterHost & {
 
 			return last === undefined ? null : { sheet: host.selected.sheet, range: last, ranges: host.selected.ranges.length }
 		},
-		copy(_sheet: SheetId, picked: SheetRange) {
+		copy(_sheet: SheetId, _picked: SheetRange) {
 			host.copies++
 
-			return Promise.resolve(
-				host.refuse ? null : { clip: host.copies, text: `copy ${String(picked.startRow)}:${String(picked.startCol)}` }
-			)
+			return Promise.resolve(host.refuse ? null : host.copies)
 		},
 		showClip(clip: number) {
 			host.shown = clip
@@ -109,7 +107,6 @@ describe("SheetFormatPainter", () => {
 				type: "clipboard.paste",
 				sheet: 1,
 				at: { row: 4, col: 2 },
-				text: "copy 0:0",
 				clip: 1,
 				target: range(4, 2, 7, 3),
 				special: { paste: "formats", operation: "none", skipBlanks: false, transpose: false }
@@ -323,6 +320,9 @@ describe("SheetFormatPainter on a workbook's grid", () => {
 		await waitFor(() => {
 			expect(model.getSnapshot().state.version).toBeGreaterThan(steps)
 		})
+
+		// The painted cells took the format from the session's held copy, no text of it sent back.
+		expect((await model.session.query("cell", { sheet, row: 2, col: 1 })).numFmt).toBe("0.00%")
 
 		// A paste of the painter's own copy keeps its border.
 		expect(model.clipMark()?.id).toBe(clip)

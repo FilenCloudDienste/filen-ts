@@ -2,7 +2,16 @@ import { type PartBytes } from "../../opc/index"
 import { parseXml, type XmlDocument } from "../../xml/index"
 import { capBefore, isAttachedCap } from "../dropCap"
 import { OdtWriteRefusal } from "./emit"
-import { canonicalElement, DEFAULT_NOTES, DEFAULT_NUMBERING, noteNumberingOf, notesKey, sectionNotes, type NotesNumbering } from "./meaning"
+import {
+	canonicalElement,
+	DEFAULT_NOTES,
+	DEFAULT_NUMBERING,
+	noteNumberingOf,
+	notesKey,
+	sectionNotes,
+	type NoteNumbering,
+	type NotesNumbering
+} from "./meaning"
 import { BODY_PART, OdtPlan, type Segment } from "./plan"
 
 // The edited WordprocessingML package as the docx writer wrote it, read against the translation it was made from.
@@ -313,8 +322,9 @@ export class EditedDocument {
 	mirror: boolean | undefined
 	// The edit switched different even and odd headers (w:evenAndOddHeaders) on or off; undefined when it left it.
 	evenAndOdd: boolean | undefined
-	// How the edit numbers notes (every section alike, Part 3 §16.29.3) where it changed that; undefined when it left it.
-	notes: NotesNumbering | undefined
+	// How the edit numbers each kind of note (every section alike, Part 3 §16.29.3) where it changed that: per kind,
+	// only the fields it changed (a kind it left is absent), and undefined when it left both.
+	notes: Partial<Record<keyof NotesNumbering, Partial<NoteNumbering>>> | undefined
 	private eIndexes: Map<number, number> | undefined
 	private tIndexes: Map<number, number> | undefined
 
@@ -576,9 +586,26 @@ export class EditedDocument {
 			return read ?? { notes: base, key: notesKey(base) }
 		}
 		const now = numbering(this.eBody, this.eBlocks, this.eSection, this.plan.editedXml("word/settings.xml"))
+		const was = numbering(this.tBody, this.tBlocks, this.tSection, this.plan.translatedXml("word/settings.xml"))
 
-		if (now.key !== numbering(this.tBody, this.tBlocks, this.tSection, this.plan.translatedXml("word/settings.xml")).key)
-			this.notes = now.notes
+		if (now.key === was.key) return
+
+		// Only the fields the edit changed: the rest of a configuration keeps what the translation could not show.
+		const changed: { -readonly [K in keyof NotesNumbering]?: Partial<NoteNumbering> } = {}
+
+		for (const kind of ["footnote", "endnote"] as const) {
+			const edited = now.notes[kind]
+			const translated = was.notes[kind]
+			const fields = {
+				...(edited.format === translated.format ? {} : { format: edited.format }),
+				...(edited.start === translated.start ? {} : { start: edited.start }),
+				...(edited.restart === translated.restart ? {} : { restart: edited.restart })
+			}
+
+			if (Object.keys(fields).length > 0) changed[kind] = fields
+		}
+
+		this.notes = changed
 	}
 
 	// A block's key for matching: its bytes, or a key of its own where a note or comment it holds changed.

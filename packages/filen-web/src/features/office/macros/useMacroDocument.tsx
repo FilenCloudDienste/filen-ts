@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { MACRO_ENGINE_SCRIPT, MACRO_FRAME_SCRIPT } from "virtual:macro-frame"
 import { basicTriggerListed } from "@filen/office/core/macros/basic/odf"
@@ -12,7 +13,7 @@ import { inspectMacrosInWorker, type MacroInspectInput } from "@/features/office
 import { MacroBanner } from "@/features/office/macros/macroBanner"
 import { MacroCodeViewer } from "@/features/office/macros/macroCodeViewer"
 import { MacroConsentDialog } from "@/features/office/macros/macroConsentDialog"
-import { MacroRunOverlay } from "@/features/office/macros/macroRunOverlay"
+import { MacroRunningOverlay } from "@/features/office/macros/macroRunOverlay"
 import { MacroRunPrompt } from "@/features/office/macros/macroRunPrompt"
 import { macroBannerModel, macroRunOutcomeText, type MacroBannerConsent } from "@/features/office/macros/macroUi.logic"
 import {
@@ -30,6 +31,7 @@ import {
 import { RunMacroDialog } from "@/features/office/macros/runMacroDialog"
 import { MacroSandboxHost } from "@/features/office/macros/sandboxHost"
 import { TriggerConfirmDialog } from "@/features/office/macros/triggerConfirmDialog"
+import { i18n, type PreviewKey } from "@/lib/i18n"
 import { log } from "@/lib/log"
 import { useLatestRef } from "@/lib/useLatestRef"
 
@@ -90,28 +92,34 @@ interface Opened {
 	readonly sandbox: MacroSandboxHost | undefined
 	readonly language: MacroLanguage
 	readonly modules: readonly MacroModule[]
+	// The project's document event bindings: the run list marks the procedures they name as event procedures.
+	readonly events: readonly MacroEventBinding[]
 }
 
 const IDLE: MacroRunState = Object.freeze({ phase: "idle" })
 const NO_PROCEDURES: readonly MacroProcedureInfo[] = Object.freeze([])
 const NO_MODULES: readonly MacroModule[] = Object.freeze([])
+const NO_EVENTS: readonly MacroEventBinding[] = Object.freeze([])
 
 const noSubscribe = (): (() => void) => () => undefined
 
-export const MACRO_REREAD_FAILED_MESSAGE = "The file's macros could not be read again. Try again."
+export const MACRO_REREAD_FAILED_MESSAGE: PreviewKey = "previewOfficeMacroRereadFailed"
 
-function blockedProp(reason: string | undefined): { readonly blockedReason?: string } {
+function blockedProp(reason: PreviewKey | undefined): { readonly blockedReason?: PreviewKey } {
 	return reason === undefined ? {} : { blockedReason: reason }
 }
 
+// In the language shown when the notice comes, not the one the document opened in.
 function notice(notice: MacroRunNotice): void {
+	const t = i18n.getFixedT(null, "preview")
+
 	if (notice.kind === "refused") {
-		toast.error(notice.message)
+		toast.error(t(notice.message))
 
 		return
 	}
 
-	toast(notice.tooLarge ? MACRO_TOO_LARGE_MESSAGE : macroRunOutcomeText(notice.result))
+	toast(notice.tooLarge ? t(MACRO_TOO_LARGE_MESSAGE) : macroRunOutcomeText(t, notice.result))
 }
 
 async function inspect(read: () => Promise<MacroDocumentRead | null>, signal: AbortSignal): Promise<MacroInspection | null> {
@@ -184,11 +192,13 @@ function open(inspection: MacroInspection, options: MacroDocumentOptions): Opene
 		controller,
 		sandbox,
 		language: project.language,
-		modules: project.readable ? project.modules : NO_MODULES
+		modules: project.readable ? project.modules : NO_MODULES,
+		events: project.readable ? project.events : NO_EVENTS
 	}
 }
 
 export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
+	const { t } = useTranslation("preview")
 	const latest = useLatestRef(options)
 	const [inspection, setInspection] = useState<MacroInspection | undefined>(undefined)
 	const [opened, setOpened] = useState<Opened | undefined>(undefined)
@@ -201,6 +211,19 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 	// The file's uuid the consent is bound to, and whether a save moved the file since its project was last read.
 	const boundUuid = useRef(options.fileUuid)
 	const stale = useRef(false)
+	// Aborted when the host unmounts: an Enable's inspection then stops, and nothing is opened for a gone editor.
+	const mounted = useRef<AbortController | null>(null)
+
+	useEffect(() => {
+		const abort = new AbortController()
+
+		mounted.current = abort
+
+		return () => {
+			abort.abort()
+			mounted.current = null
+		}
+	}, [])
 
 	// The inspection, once per open document (and again after a save changed the project, below).
 	useEffect(() => {
@@ -313,16 +336,35 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 			return
 		}
 
+		const life = mounted.current
+
+		if (life === null) {
+			return
+		}
+
+		// Read after each await: the host may have unmounted meanwhile.
+		const stopped = (): boolean => life.signal.aborted
+
+		if (stopped()) {
+			return
+		}
+
 		if (stale.current) {
-			const fresh = await inspect(() => latest.current.read(), new AbortController().signal).catch((e: unknown) => {
-				log.warn("macros", "the saved file's macros could not be inspected", e)
+			const fresh = await inspect(() => latest.current.read(), life.signal).catch((e: unknown) => {
+				if (!stopped()) {
+					log.warn("macros", "the saved file's macros could not be inspected", e)
+				}
 
 				return null
 			})
 
+			if (stopped()) {
+				return
+			}
+
 			if (fresh === null) {
 				// Still stale: the next Enable reads the project again.
-				toast.error(MACRO_REREAD_FAILED_MESSAGE)
+				toast.error(t(MACRO_REREAD_FAILED_MESSAGE))
 
 				return
 			}
@@ -338,6 +380,10 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 			}
 
 			await current.consent.saved(latest.current.fileUuid, digestOf(fresh))
+
+			if (stopped()) {
+				return
+			}
 		}
 
 		setFindings(undefined)
@@ -362,7 +408,7 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 		const listed = await sandbox.procedures().catch(() => null)
 
 		if (listed === null) {
-			toast.error(MACRO_TRIGGER_MESSAGES.unavailable)
+			toast.error(t(MACRO_TRIGGER_MESSAGES.unavailable))
 			setListing(false)
 
 			return
@@ -436,6 +482,7 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 						onOpenChange={setListing}
 						procedures={procedures}
 						modules={opened?.modules ?? NO_MODULES}
+						events={opened?.events ?? NO_EVENTS}
 						{...blockedProp(controller.blockedReason())}
 						onRun={procedure => {
 							setListing(false)
@@ -462,14 +509,14 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 	return {
 		// The banner shows nothing for an inspection that found no project (an encrypted file among them): the host's own
 		// note says the document has macros then.
-		present: inspection !== undefined && macroBannerModel(inspection, consentState) !== null,
+		present: inspection !== undefined && macroBannerModel(t, inspection, consentState) !== null,
 		projectName: inspection?.kind === "project" && inspection.project.readable ? inspection.project.name : undefined,
 		enabled,
 		state,
 		trigger: async (reference, shape, caller) =>
 			controller === undefined || !enabled ? "disabled" : controller.trigger(reference, shape, caller),
 		notInFile: () => {
-			toast.error(MACRO_TRIGGER_MESSAGES.notInFile)
+			toast.error(t(MACRO_TRIGGER_MESSAGES.notInFile))
 		},
 		banner,
 		dialogs,
@@ -480,11 +527,11 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 
 			if (state.phase === "running") {
 				return (
-					<MacroRunOverlay
+					<MacroRunningOverlay
+						controller={controller}
 						module={state.target.procedure.module}
 						procedure={state.target.procedure.name}
 						fileName={fileName}
-						status={state.status}
 						output=""
 						dialog={state.dialog}
 						onDialogAnswer={answer => {
@@ -508,8 +555,7 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 							void controller.keep().then(() => {
 								const now = controller.getSnapshot()
 
-								if (now.phase === "prompt" && now.failed)
-									toast.error("The changes could not be saved. Try again, or undo the run.")
+								if (now.phase === "prompt" && now.failed) toast.error(t("previewOfficeMacroKeepFailed"))
 							})
 						}}
 						onUndo={() => {
@@ -517,9 +563,7 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 								const now = controller.getSnapshot()
 
 								if (now.phase === "prompt" && now.failed) {
-									toast.error(
-										"The macro's changes can't be undone as one step anymore. Keep them, then undo step by step."
-									)
+									toast.error(t("previewOfficeMacroUndoFailed"))
 								}
 							})
 						}}

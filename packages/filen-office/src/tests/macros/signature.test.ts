@@ -120,14 +120,16 @@ async function state(fixture: FixtureProject, signature: MacroSignatureBlob | Pr
 }
 
 describe("signature verification", () => {
-	it("calls a V3 signature over the project valid", async () => {
+	// No Office-signed V3 or agile sample confirms those normalized data yet: a match is at most weak and a mismatch
+	// cannot be checked, never broken. These fixtures sign the normalizer's own output, so they cannot confirm it.
+	it("calls a V3 signature over the project weak while its normalized data is unconfirmed", async () => {
 		const result = await verify(PROJECT, [await blob("v3")])
 
-		expect(result.state).toBe("valid")
+		expect(result.state).toBe("weak")
 		expect(result.signatures).toEqual([
 			{
 				format: "v3",
-				state: "valid",
+				state: "weak",
 				subjectName: "Fixture Signer",
 				issuerName: "CN=Fixture CA",
 				notBefore: Date.UTC(2025, 0, 1),
@@ -141,11 +143,11 @@ describe("signature verification", () => {
 	it("verifies an ECDSA P-256 signer and the DigSigBlob form", async () => {
 		const ec = await ecKey()
 
-		expect(await state(PROJECT, blob("v3", { key: ec, certificate: certificate({ spki: ec.spki }) }))).toBe("valid")
-		expect(await state(PROJECT, blob("v3", { blobHeader: true }))).toBe("valid")
-		expect(await state(PROJECT, blob("v3", { contentDigest: "SHA-512", signerDigest: "SHA-384" }))).toBe("valid")
+		expect(await state(PROJECT, blob("v3", { key: ec, certificate: certificate({ spki: ec.spki }) }))).toBe("weak")
+		expect(await state(PROJECT, blob("v3", { blobHeader: true }))).toBe("weak")
+		expect(await state(PROJECT, blob("v3", { contentDigest: "SHA-512", signerDigest: "SHA-384" }))).toBe("weak")
 		// The hash bare in the DigestInfo rather than in SigDataV1Serialized.
-		expect(await state(PROJECT, blob("v3", { sigData: false }))).toBe("valid")
+		expect(await state(PROJECT, blob("v3", { sigData: false }))).toBe("weak")
 	})
 
 	it("calls legacy and agile signatures weak, however strong their algorithms", async () => {
@@ -166,18 +168,19 @@ describe("signature verification", () => {
 		expect(await state(TAMPERED, blob("legacy", { signerDigest: "MD5" }))).toBe("invalid")
 	})
 
-	it("calls every format broken after a module changed", async () => {
-		for (const format of ["legacy", "agile", "v3"] as const) {
-			expect(await state(TAMPERED, blob(format))).toBe("invalid")
-		}
+	it("calls a legacy signature broken after a module changed, and cannot check the unconfirmed formats", async () => {
+		expect(await state(TAMPERED, blob("legacy"))).toBe("invalid")
+		expect(await state(TAMPERED, blob("agile"))).toBe("unverifiable")
+		expect(await state(TAMPERED, blob("v3"))).toBe("unverifiable")
 	})
 
-	it("calls a signature over other code broken (a signature copied from another file)", async () => {
-		expect(await state(PROJECT, blob("v3", {}, TAMPERED))).toBe("invalid")
+	it("calls a signature over other code broken (a signature copied from another file) when its format is confirmed", async () => {
+		expect(await state(PROJECT, blob("legacy", {}, TAMPERED))).toBe("invalid")
+		expect(await state(PROJECT, blob("v3", {}, TAMPERED))).toBe("unverifiable")
 	})
 
-	it("breaks a V3 signature, but not an agile one, when the PROJECT stream changes", async () => {
-		expect(await state(PROJECT_EDITED, blob("v3"))).toBe("invalid")
+	it("cannot check a V3 signature, and keeps an agile one, when the PROJECT stream changes", async () => {
+		expect(await state(PROJECT_EDITED, blob("v3"))).toBe("unverifiable")
 		expect(await state(PROJECT_EDITED, blob("agile"))).toBe("weak")
 		expect(await state(PROJECT_EDITED, blob("legacy"))).toBe("weak")
 	})
@@ -240,12 +243,16 @@ describe("signature verification", () => {
 	})
 
 	it("combines several signatures: any broken one wins, otherwise the strongest", async () => {
-		const valid = await blob("v3")
+		const v3 = await blob("v3")
 		const weak = await blob("legacy")
-		const broken = await blob("agile", {}, TAMPERED)
+		const unconfirmed = await blob("agile", {}, TAMPERED)
+		const broken = await blob("legacy", {}, TAMPERED)
 
-		expect((await verify(PROJECT, [weak, valid])).state).toBe("valid")
-		expect((await verify(PROJECT, [weak, valid, broken])).state).toBe("invalid")
+		expect((await verify(PROJECT, [weak, v3])).state).toBe("weak")
+		// A mismatch of an unconfirmed format never outranks a good signature as broken.
+		expect((await verify(PROJECT, [weak, v3, unconfirmed])).state).toBe("weak")
+		expect((await verify(PROJECT, [weak, v3, unconfirmed, broken])).state).toBe("invalid")
+		expect(combineSignatureStates(["weak", "valid"])).toBe("valid")
 		expect(combineSignatureStates([])).toBe("unsigned")
 		expect(combineSignatureStates(["notVerified", "unverifiable", "certificateProblem"])).toBe("certificateProblem")
 		expect(combineSignatureStates(["certificateProblem", "weak"])).toBe("weak")
@@ -261,7 +268,7 @@ describe("signature verification", () => {
 		const result = await verify(PROJECT, [await blob("v3", { certificate: certificate({ spki: key.spki, commonName: name }) })])
 		const banner = signatureBanner(result)
 
-		expect(banner).toEqual({ state: "valid", signed: true })
+		expect(banner).toEqual({ state: "weak", signed: true })
 		expect(JSON.stringify(banner)).not.toContain("Microsoft")
 		expect(result.signatures[0]?.subjectName).toBe("Microsoft Corporation")
 		expect(signatureBanner({ state: "unsigned", signatures: [] })).toEqual({ state: "unsigned", signed: false })

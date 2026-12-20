@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url"
 import { createContext, runInContext } from "node:vm"
 import { BASIC } from "../../tests/sheetSessionFixtures"
 import { buildFixture, type Fixture } from "../../tests/xlsxWriteFixtures"
-import { decodeBase64, encodeBase64 } from "./base64"
+import { decodeBase64, encodeBase64 } from "../../core/xml/base64"
 import { INPUT_GLOBAL, RESULT_PREFIX } from "./protocol"
 
 // Runs the core's open/layout/edit/save scenario (scenario.ts) under Hermes and under V8 from one bundle and
@@ -308,7 +308,11 @@ function runHermes(binary: string, bytecode: string): { out: RunOut; ms: number;
 }
 
 function sha(base64: string): string {
-	return createHash("sha256").update(decodeBase64(base64)).digest("hex").slice(0, 16)
+	const bytes = decodeBase64(base64)
+
+	if (bytes === null) throw new Error("result bytes are not base64")
+
+	return createHash("sha256").update(bytes).digest("hex").slice(0, 16)
 }
 
 function compare(node: RunOut, hermes: RunOut): string[] {

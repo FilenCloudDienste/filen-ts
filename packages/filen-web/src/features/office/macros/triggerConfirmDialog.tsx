@@ -1,3 +1,4 @@
+import { Trans, useTranslation } from "react-i18next"
 import {
 	AlertDialog,
 	AlertDialogAction,
@@ -23,6 +24,8 @@ export interface TriggerConfirmDialogProps {
 }
 
 export function TriggerConfirmDialog({ open, module, procedure, onRun, onCancel }: TriggerConfirmDialogProps) {
+	const { t } = useTranslation("preview")
+
 	return (
 		<AlertDialog
 			open={open}
@@ -35,17 +38,17 @@ export function TriggerConfirmDialog({ open, module, procedure, onRun, onCancel 
 			<AlertDialogContent>
 				<AlertDialogHeader>
 					<AlertDialogTitle>
-						{"Run "}
-						<MacroQualifiedName parts={[module, procedure]} />?
+						<Trans
+							t={t}
+							i18nKey="previewOfficeMacroRunConfirmTitle"
+							components={{ name: <MacroQualifiedName parts={[module, procedure]} /> }}
+						/>
 					</AlertDialogTitle>
-					<AlertDialogDescription>
-						A button or shape in this document starts this macro. It can change this document; you can keep or undo the changes
-						after it ends. Later clicks in this document run without asking.
-					</AlertDialogDescription>
+					<AlertDialogDescription>{t("previewOfficeMacroTriggerConfirmBody")}</AlertDialogDescription>
 				</AlertDialogHeader>
 				<AlertDialogFooter>
-					<AlertDialogCancel autoFocus>Cancel</AlertDialogCancel>
-					<AlertDialogAction onClick={onRun}>Run</AlertDialogAction>
+					<AlertDialogCancel autoFocus>{t("previewOfficeMacroCancel")}</AlertDialogCancel>
+					<AlertDialogAction onClick={onRun}>{t("previewOfficeMacroRun")}</AlertDialogAction>
 				</AlertDialogFooter>
 			</AlertDialogContent>
 		</AlertDialog>

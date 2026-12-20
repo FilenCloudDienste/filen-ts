@@ -12,7 +12,8 @@ import {
 } from "@filen/office/core/drawingml"
 import type { ChartRender } from "@filen/office/react/sheet/charts"
 import type { DrawingRender } from "@filen/office/react/sheet/drawings"
-import type { MacroTriggerReference, MacroTriggerShape } from "@/features/office/macros/runController"
+import { clipOpacity, imageAlpha } from "@/features/office/macros/drawnAlpha"
+import { MACRO_TRIGGER_MIN_ALPHA, type MacroTriggerReference, type MacroTriggerShape } from "@/features/office/macros/runController"
 
 // The workbook's side of macro triggers and reads that the bridge host and the view share: which procedure a shape's or
 // a button's macro reference names, what a shape shows as drawn (for the hidden or transparent check, made at click
@@ -100,8 +101,8 @@ export interface DrawnLooks {
 	readonly picture: boolean
 }
 
-// Text below this alpha does not count as shown (the trigger check's own threshold).
-const TEXT_MIN_ALPHA = 0.1
+// Text or a picture below this alpha does not count as shown (the trigger check's own threshold).
+const MIN_ALPHA = MACRO_TRIGGER_MIN_ALPHA
 
 const NOTHING_DRAWN: DrawnLooks = Object.freeze({ fillAlpha: undefined, lineAlpha: undefined, visibleText: false, picture: false })
 
@@ -118,8 +119,9 @@ function maxAlpha(colors: Iterable<number>): number {
 	return alpha
 }
 
-// The most opaque a paint draws; a picture fill counts as opaque.
-function paintAlpha(paint: Paint | undefined): number {
+// The most opaque a paint draws; a picture fill its picture's alpha, through the drawing's picture table (none: it
+// shows nothing).
+function paintAlpha(paint: Paint | undefined, images: readonly { readonly alpha: number }[]): number {
 	switch (paint?.kind) {
 		case undefined:
 			return 0
@@ -132,7 +134,7 @@ function paintAlpha(paint: Paint | undefined): number {
 		case "pattern":
 			return Math.max(rgbaAlpha(paint.foreground), rgbaAlpha(paint.background))
 		case "image":
-			return 1
+			return imageAlpha(images, paint.image)
 		case "shaded":
 			return Math.max(maxAlpha(paint.colors), paint.ramp === null ? 0 : rgbaAlpha(paint.ramp.center))
 	}
@@ -146,12 +148,16 @@ function shows(
 ): boolean {
 	return (
 		text.trim() !== "" &&
-		(rgbaAlpha(color) * opacity >= TEXT_MIN_ALPHA ||
-			((outline?.width ?? 0) > 0 && rgbaAlpha(outline?.color ?? 0) * opacity >= TEXT_MIN_ALPHA))
+		(rgbaAlpha(color) * opacity >= MIN_ALPHA || ((outline?.width ?? 0) > 0 && rgbaAlpha(outline?.color ?? 0) * opacity >= MIN_ALPHA))
 	)
 }
 
-function textShown(text: DrawingText | undefined, paints: readonly Paint[], opacity: number): boolean {
+function textShown(
+	text: DrawingText | undefined,
+	paints: readonly Paint[],
+	images: readonly { readonly alpha: number }[],
+	opacity: number
+): boolean {
 	switch (text?.kind) {
 		case "body":
 			return text.paragraphs.some(paragraph => paragraph.runs.some(run => shows(run.text, run.color, run.outline, opacity)))
@@ -159,38 +165,12 @@ function textShown(text: DrawingText | undefined, paints: readonly Paint[], opac
 		case "block":
 			return text.fill === undefined
 				? shows(text.run.text, text.run.color, text.run.outline, opacity)
-				: text.run.text.trim() !== "" && paintAlpha(paints[text.fill]) * opacity >= TEXT_MIN_ALPHA
+				: text.run.text.trim() !== "" && paintAlpha(paints[text.fill], images) * opacity >= MIN_ALPHA
 		// A story the host lays out: none in a workbook. Unknown counts as not shown.
 		case "story":
 		case undefined:
 			return false
 	}
-}
-
-// The opacity an item's clips draw it at (each clip's group opacity, its parents' too): 0 when a clip hides it
-// (an empty clip, or opacity 0).
-function clipOpacity(drawing: SheetDrawingData, item: number): number {
-	const clips = drawing.clips ?? []
-	let clip = drawing.itemClips?.[item] ?? -1
-	let opacity = 1
-
-	// Parents are earlier clips: the walk ends within clips.length steps.
-	for (let steps = 0; clip >= 0 && steps <= clips.length; steps++) {
-		const entry = clips[clip]
-
-		if (entry === undefined) {
-			return 0
-		}
-
-		if (entry.commandCount === 0 && (entry.shapes?.length ?? 0) === 0 && (entry.add?.length ?? 0) === 0) {
-			return 0
-		}
-
-		opacity *= entry.opacity ?? 1
-		clip = entry.parent < clip ? entry.parent : -1
-	}
-
-	return opacity
 }
 
 // What a drawn object shows, from its display list as the session renders it now, item by item: the most opaque fill
@@ -244,21 +224,24 @@ export function drawnLooks(render: DrawingRender | ChartRender | null, source?: 
 				const stroke = drawing.strokes[ints[i + ItemInt.STROKE] ?? -1]
 
 				if (area && fill !== undefined) {
-					fillAlpha = Math.max(fillAlpha ?? 0, paintAlpha(fill) * opacity)
-					picture ||= fill.kind === "image"
+					const alpha = paintAlpha(fill, drawing.images) * opacity
+
+					fillAlpha = Math.max(fillAlpha ?? 0, alpha)
+					picture ||= fill.kind === "image" && alpha >= MIN_ALPHA
 				}
 
 				if (stroke !== undefined && stroke.width > 0) {
-					lineAlpha = Math.max(lineAlpha ?? 0, paintAlpha(drawing.paints[stroke.paint]) * opacity)
+					lineAlpha = Math.max(lineAlpha ?? 0, paintAlpha(drawing.paints[stroke.paint], drawing.images) * opacity)
 				}
 
 				break
 			}
 			case ItemKind.IMAGE:
-				picture ||= area && drawing.images[ref] !== undefined
+				// A picture at its own a:alphaModFix, within its clips' opacity.
+				picture ||= area && imageAlpha(drawing.images, ref) * opacity >= MIN_ALPHA
 				break
 			case ItemKind.TEXT:
-				visibleText ||= textShown(drawing.texts[ref], drawing.paints, opacity)
+				visibleText ||= textShown(drawing.texts[ref], drawing.paints, drawing.images, opacity)
 				break
 		}
 	}

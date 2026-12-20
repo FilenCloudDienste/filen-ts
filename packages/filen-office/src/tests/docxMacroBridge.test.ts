@@ -11,7 +11,7 @@ import {
 	type MacroSandboxMessage,
 	macroReplyBytes
 } from "@filen/office/core/macros/bridge/protocol"
-import { MacroDocxBridge, type MacroDocxAnswer } from "@filen/office/dom/docx/macroBridge"
+import { MacroDocxBridge, type MacroDocxAnswer, type MacroDocxRefusalKind } from "@filen/office/dom/docx/macroBridge"
 import { CORPUS_DIR, corpusFiles } from "./corpusDir"
 import { openSpec } from "./docxEditFixtures"
 import { p, type SyntheticDocx } from "./docxSynthetic"
@@ -33,7 +33,7 @@ function ok<T extends object>(answer: MacroDocxAnswer<T>): T {
 	return answer
 }
 
-function refused<T extends object>(answer: MacroDocxAnswer<T>): string {
+function refused<T extends object>(answer: MacroDocxAnswer<T>): MacroDocxRefusalKind {
 	if (!("refused" in answer)) throw new Error("not refused")
 
 	return answer.refused
@@ -97,7 +97,7 @@ describe("docx macro bridge: text projection", () => {
 		expect([...read.paragraphs]).toEqual([0, 12, 19])
 		expect(ok(bridge.read({ from: 12, to: 12 })).paragraphs).toEqual(Uint32Array.from([12]))
 		expect(ok(bridge.read({ from: 3, to: 14 })).text).toBe("lo world\ra\t")
-		expect(refused(bridge.read({ from: 0, to: length + 1 }))).toMatch(/outside/)
+		expect(refused(bridge.read({ from: 0, to: length + 1 }))).toBe("outside")
 	})
 
 	it("projects table cells' paragraphs in document order and refuses edits across them", async () => {
@@ -105,8 +105,8 @@ describe("docx macro bridge: text projection", () => {
 		const length = bridge.begin()
 
 		expect(storyText(bridge, length)).toBe("Before\rA1\rB1\rAfter\r")
-		expect(refused(bridge.replace({ from: 8, to: 11, text: "x" }))).toMatch(/cannot change/)
-		expect(refused(bridge.replace({ from: 4, to: 8, text: "x" }))).toMatch(/cannot change/)
+		expect(refused(bridge.replace({ from: 8, to: 11, text: "x" }))).toBe("structure")
+		expect(refused(bridge.replace({ from: 4, to: 8, text: "x" }))).toBe("structure")
 		ok(bridge.replace({ from: 7, to: 9, text: "Z9" }))
 		expect(storyText(bridge, length)).toBe("Before\rZ9\rB1\rAfter\r")
 	})
@@ -180,7 +180,7 @@ describe("docx macro bridge: one transaction per run", () => {
 		const { bridge } = await opened({ body: p("Only") })
 		const length = bridge.begin()
 
-		expect(refused(bridge.replace({ from: 0, to: length, text: "x" }))).toMatch(/last paragraph mark/)
+		expect(refused(bridge.replace({ from: 0, to: length, text: "x" }))).toBe("finalMark")
 		ok(bridge.replace({ from: 0, to: length - 1, text: "" }))
 		expect(storyText(bridge, 1)).toBe("\r")
 	})
@@ -202,9 +202,9 @@ describe("docx macro bridge: one transaction per run", () => {
 		const { bridge } = await opened({ body: p("Text") })
 
 		bridge.begin()
-		expect(refused(bridge.replace({ from: 0, to: 0, text: "a\u0001b" }))).toMatch(/cannot store/)
-		expect(refused(bridge.replace({ from: 0, to: 0, text: "\ud800" }))).toMatch(/cannot store/)
-		expect(refused(bridge.replace({ from: 0, to: 0, text: "a\nb" }))).toMatch(/cannot store/)
+		expect(refused(bridge.replace({ from: 0, to: 0, text: "a\u0001b" }))).toBe("badText")
+		expect(refused(bridge.replace({ from: 0, to: 0, text: "\ud800" }))).toBe("badText")
+		expect(refused(bridge.replace({ from: 0, to: 0, text: "a\nb" }))).toBe("badText")
 		expect(bridge.changed).toBe(false)
 		expect(bridge.end()).toBe("unchanged")
 	})
@@ -212,8 +212,8 @@ describe("docx macro bridge: one transaction per run", () => {
 	it("answers nothing outside a run", async () => {
 		const { bridge } = await opened({ body: p("Text") })
 
-		expect(refused(bridge.read({ from: 0, to: 0 }))).toMatch(/No macro/)
-		expect(refused(bridge.replace({ from: 0, to: 0, text: "x" }))).toMatch(/No macro/)
+		expect(refused(bridge.read({ from: 0, to: 0 }))).toBe("notRunning")
+		expect(refused(bridge.replace({ from: 0, to: 0, text: "x" }))).toBe("notRunning")
 		expect(bridge.end()).toBe("unchanged")
 	})
 
@@ -327,7 +327,7 @@ describe("docx macro bridge: one transaction per run", () => {
 
 		bridge.begin()
 
-		let refusal: string | undefined
+		let refusal: MacroDocxRefusalKind | undefined
 
 		for (let k = 0; k < 5000 && refusal === undefined; k++) {
 			const answer = bridge.replace({ from: 0, to: 1, text: "Q" })
@@ -335,9 +335,9 @@ describe("docx macro bridge: one transaction per run", () => {
 			if ("refused" in answer) refusal = answer.refused
 		}
 
-		expect(refusal).toMatch(/too many changes/)
+		expect(refusal).toBe("tooLarge")
 		expect(bridge.overflowed).toBe(true)
-		expect(refused(bridge.replace({ from: 0, to: 1, text: "Q" }))).toMatch(/too many changes/)
+		expect(refused(bridge.replace({ from: 0, to: 1, text: "Q" }))).toBe("tooLarge")
 		expect(bridge.end()).toBe("tooLarge")
 		expect(session.state.doc).toBe(before)
 	})
@@ -351,8 +351,8 @@ describe("docx macro bridge: gates", () => {
 		})
 
 		bridge.begin()
-		expect(refused(bridge.replace({ from: 0, to: 6, text: "Free" }))).toMatch(/protected/)
-		expect(refused(bridge.format({ from: 0, to: 6, run: { bold: true } }))).toMatch(/protected/)
+		expect(refused(bridge.replace({ from: 0, to: 6, text: "Free" }))).toBe("protected")
+		expect(refused(bridge.format({ from: 0, to: 6, run: { bold: true } }))).toBe("protected")
 		ok(bridge.replace({ from: 12, to: 16, text: "Shut" }))
 		expect(bridge.end()).toBe("committed")
 		expect(storyOf(session)).toBe("Locked text\rShut text\r")
@@ -363,8 +363,8 @@ describe("docx macro bridge: gates", () => {
 		const bridge = new MacroDocxBridge(new DocxEditorSession(context, { proof: null, readOnly: true }))
 
 		bridge.begin()
-		expect(refused(bridge.replace({ from: 0, to: 0, text: "x" }))).toMatch(/read-only/)
-		expect(refused(bridge.format({ from: 0, to: 4, run: { bold: true } }))).toMatch(/read-only/)
+		expect(refused(bridge.replace({ from: 0, to: 0, text: "x" }))).toBe("readOnly")
+		expect(refused(bridge.format({ from: 0, to: 4, run: { bold: true } }))).toBe("readOnly")
 		expect(ok(bridge.read({ from: 0, to: 5 })).text).toBe("Text\r")
 	})
 
@@ -382,7 +382,7 @@ describe("docx macro bridge: gates", () => {
 
 		anonymous.session.context.review.tracking = true
 		anonymous.bridge.begin()
-		expect(refused(anonymous.bridge.replace({ from: 0, to: 5, text: "Bye" }))).toMatch(/enter your name/)
+		expect(refused(anonymous.bridge.replace({ from: 0, to: 5, text: "Bye" }))).toBe("authorNeeded")
 	})
 
 	it("refuses direct formatting under formatting restrictions", async () => {
@@ -395,8 +395,8 @@ describe("docx macro bridge: gates", () => {
 		)
 
 		bridge.begin()
-		expect(refused(bridge.format({ from: 0, to: 4, run: { bold: true } }))).toMatch(/restricted/)
-		expect(refused(bridge.format({ from: 0, to: 4, paragraph: { alignment: "center" } }))).toMatch(/restricted/)
+		expect(refused(bridge.format({ from: 0, to: 4, run: { bold: true } }))).toBe("formattingRestricted")
+		expect(refused(bridge.format({ from: 0, to: 4, paragraph: { alignment: "center" } }))).toBe("formattingRestricted")
 	})
 
 	it("refuses locked styles under formatting restrictions and sets unlocked ones", async () => {
@@ -417,8 +417,8 @@ describe("docx macro bridge: gates", () => {
 		})
 
 		bridge.begin()
-		expect(refused(bridge.format({ from: 0, to: 4, paragraph: { style: "heading 1" } }))).toMatch(/style is locked/)
-		expect(refused(bridge.format({ from: 0, to: 4, paragraph: { style: "heading 2" } }))).toMatch(/style is locked/)
+		expect(refused(bridge.format({ from: 0, to: 4, paragraph: { style: "heading 1" } }))).toBe("styleLocked")
+		expect(refused(bridge.format({ from: 0, to: 4, paragraph: { style: "heading 2" } }))).toBe("styleLocked")
 		ok(bridge.format({ from: 0, to: 4, paragraph: { style: "heading 3" } }))
 		expect(bridge.end()).toBe("committed")
 		expect(session.state.doc.child(0).attrs["styleId"]).not.toBeNull()
@@ -449,9 +449,9 @@ describe("docx macro bridge: gates", () => {
 		const text = storyText(bridge, length)
 
 		expect(text).toBe("Ax\ryB\rOne\rTwo\r")
-		expect(refused(bridge.replace({ from: 0, to: 2, text: "z" }))).toMatch(/cannot change/)
-		expect(refused(bridge.replace({ from: 3, to: 5, text: "z" }))).toMatch(/cannot change/)
-		expect(refused(bridge.replace({ from: 8, to: 11, text: "z" }))).toMatch(/cannot change/)
+		expect(refused(bridge.replace({ from: 0, to: 2, text: "z" }))).toBe("structure")
+		expect(refused(bridge.replace({ from: 3, to: 5, text: "z" }))).toBe("structure")
+		expect(refused(bridge.replace({ from: 8, to: 11, text: "z" }))).toBe("structure")
 		ok(bridge.replace({ from: 6, to: 8, text: "Uno" }))
 		ok(bridge.replace({ from: 1, to: 2, text: "X" }))
 	})
@@ -462,8 +462,8 @@ describe("docx macro bridge: gates", () => {
 		})
 
 		bridge.begin()
-		expect(refused(bridge.replace({ from: 2, to: 4, text: "x" }))).toMatch(/content control/)
-		expect(refused(bridge.format({ from: 0, to: 5, run: { bold: true } }))).toMatch(/content control/)
+		expect(refused(bridge.replace({ from: 2, to: 4, text: "x" }))).toBe("control")
+		expect(refused(bridge.format({ from: 0, to: 5, run: { bold: true } }))).toBe("control")
 		ok(bridge.replace({ from: 11, to: 16, text: "later" }))
 	})
 
@@ -474,9 +474,9 @@ describe("docx macro bridge: gates", () => {
 		const length = bridge.begin()
 
 		expect(storyText(bridge, length)).toBe("Fixed free\rKeep gone\r")
-		expect(refused(bridge.replace({ from: 1, to: 3, text: "x" }))).toMatch(/content control/)
-		expect(refused(bridge.format({ from: 0, to: 5, run: { italic: true } }))).toMatch(/content control/)
-		expect(refused(bridge.replace({ from: 16, to: 19, text: "x" }))).toMatch(/tracked deletion/)
+		expect(refused(bridge.replace({ from: 1, to: 3, text: "x" }))).toBe("control")
+		expect(refused(bridge.format({ from: 0, to: 5, run: { italic: true } }))).toBe("control")
+		expect(refused(bridge.replace({ from: 16, to: 19, text: "x" }))).toBe("deleted")
 		ok(bridge.replace({ from: 6, to: 10, text: "open" }))
 	})
 
@@ -486,9 +486,9 @@ describe("docx macro bridge: gates", () => {
 		bridge.begin()
 		ok(bridge.format({ from: 0, to: 4, paragraph: { alignment: "center" } }))
 		ok(bridge.format({ from: 9, to: 9, paragraph: { style: "heading 1" } }))
-		expect(refused(bridge.format({ from: 0, to: 1, paragraph: { style: "fancy" } }))).toMatch(/does not exist/)
+		expect(refused(bridge.format({ from: 0, to: 1, paragraph: { style: "fancy" } }))).toBe("styleUnknown")
 		ok(bridge.format({ from: 4, to: 7, run: { size: 14.5, font: "Arial", color: 0xff0000, underline: true, italic: true } }))
-		expect(refused(bridge.format({ from: 4, to: 7, run: { font: "x".repeat(32) } }))).toMatch(/font name/)
+		expect(refused(bridge.format({ from: 4, to: 7, run: { font: "x".repeat(32) } }))).toBe("fontName")
 		expect(bridge.end()).toBe("committed")
 
 		const paragraphs: Node[] = []

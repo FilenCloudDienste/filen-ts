@@ -3,8 +3,10 @@ import { MACRO_CELL } from "@filen/office/core/macros/bridge/protocol"
 import { compileProject } from "@filen/office/core/macros/lang/compile"
 import { excelHarness, FakeSheetHost } from "@filen/office/testing/macroSheetHost"
 import { MACRO_BRIDGE_LIMITS } from "@filen/office/core/macros/limits"
-import { macroRunOutcomeText } from "@/features/office/macros/macroUi.logic"
+import { macroRunOutcomeText as outcomeText } from "@/features/office/macros/macroUi.logic"
+import { i18n } from "@/lib/i18n"
 import { MACRO_TOO_LARGE_MESSAGE } from "@/features/office/macros/runController"
+import type { MacroRunResult } from "@filen/office/core/macros/lang/vm"
 import {
 	FINISHED,
 	hostileCutsCount,
@@ -15,6 +17,11 @@ import {
 	OVER_BUDGET,
 	TOO_LARGE
 } from "@/tests/macros/hostile/sheet"
+
+// The outcome sentence in English, as the page shows it.
+function macroRunOutcomeText(result: Pick<MacroRunResult, "outcome" | "error" | "termination">): string {
+	return outcomeText(i18n.getFixedT("en", "preview"), result)
+}
 
 // The hostile workbook's samples against the real interpreter and Excel model in Node, over an in-memory page: each
 // probe procedure ends as the e2e spec expects, and each sample reads as a refusal, never as an attempt that went
@@ -111,7 +118,7 @@ describe("hostile workbook samples", () => {
 	}, 60_000)
 
 	it("the page's outcome for an undo history outgrown is the run controller's", () => {
-		expect(TOO_LARGE).toBe(MACRO_TOO_LARGE_MESSAGE)
+		expect(TOO_LARGE).toBe(i18n.getFixedT("en", "preview")(MACRO_TOO_LARGE_MESSAGE))
 	})
 
 	it("a Declare is refused when the module compiles, so none of the module runs", () => {

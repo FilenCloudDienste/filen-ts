@@ -82,7 +82,6 @@ const IGNORED_BLOCKS: ReadonlySet<string> = new Set([
 	"text:variable-decls",
 	"text:user-field-decls",
 	"text:dde-connection-decls",
-	"office:forms",
 	"text:soft-page-break",
 	"table:calculation-settings",
 	"table:content-validations",
@@ -632,7 +631,10 @@ export class Translator implements PropsSink {
 	// The index being translated as a TOC field: its code goes before its first entry's content, its end after its
 	// last entry's (entries are siblings, as a table of contents built as paragraphs has them).
 	private indexEntries: { readonly first: number; readonly last: number; readonly instruction: string } | undefined = undefined
-	private tocMarks: boolean | undefined = undefined
+	// Whether the document holds table-of-contents marks anywhere (text:toc-mark, text:toc-mark-start): settled for the
+	// whole of content.xml before an index of it is translated (translate.ts), as batches each hold only part of it.
+	// Unsettled, an index is kept as the entries it shows, which loses none.
+	tocMarks: boolean | undefined = undefined
 
 	// An index as a TOC field: its entries paragraphs only, at least one; undefined for one kept as the entries it shows.
 	private indexField(node: number): { readonly first: number; readonly last: number; readonly instruction: string } | undefined {
@@ -652,7 +654,7 @@ export class Translator implements PropsSink {
 
 					return name === this.styles.defaultParagraphStyle ? "Normal" : (style.displayName ?? style.name)
 				},
-				hasTocMarks: () => (this.tocMarks ??= this.holdsTocMarks())
+				hasTocMarks: () => this.tocMarks ?? true
 			},
 			node
 		)
@@ -689,18 +691,26 @@ export class Translator implements PropsSink {
 		return first < 0 ? undefined : { first, last, instruction }
 	}
 
-	private holdsTocMarks(): boolean {
+	// Whether the current document holds a table of contents and table-of-contents marks.
+	tocNames(): { readonly index: boolean; readonly marks: boolean } {
 		const document = this.document
+		let index = false
+		let marks = false
 
-		for (let node = 0; node < document.count; node++) {
+		for (let node = 0; node < document.count && !marks; node++) {
 			if (document.kind(node) !== NodeKind.Element) continue
+
+			const local = document.localName(node)
+
+			if (local !== "table-of-content" && local !== "toc-mark" && local !== "toc-mark-start") continue
 
 			const name = this.name(node)
 
-			if (name === "text:toc-mark" || name === "text:toc-mark-start") return true
+			if (name === "text:table-of-content") index = true
+			else if (name === "text:toc-mark" || name === "text:toc-mark-start") marks = true
 		}
 
-		return false
+		return { index, marks }
 	}
 
 	// One block element, its translation added to `flow`.
@@ -849,6 +859,10 @@ export class Translator implements PropsSink {
 			case "text:bookmark-start":
 			case "text:bookmark-end":
 				this.lossy("bookmark")
+				break
+			case "office:forms":
+				// Read for the push buttons that controls draw (in any later content batch); shows nothing itself.
+				this.frames.readForms(node)
 				break
 			default:
 				if (!IGNORED_BLOCKS.has(name)) {

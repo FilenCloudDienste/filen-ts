@@ -180,6 +180,51 @@ describe("ODT tables of contents", () => {
 		})
 	}
 
+	it("reads a source style name of whitespace before one character in linear time", async () => {
+		const styles = `${STYLES}<style:style style:name="S" style:display-name="${" ".repeat(200_000)}x" style:family="paragraph"/>`
+		const sources = '<text:index-source-style text:style-name="S"/>'.repeat(8)
+		const started = performance.now()
+		const translation = await translated({
+			styles,
+			body:
+				'<text:table-of-content text:name="T"><text:table-of-content-source text:outline-level="2" text:use-index-source-styles="true">' +
+				template(1) +
+				`<text:index-source-styles text:outline-level="2">${sources}</text:index-source-styles>` +
+				"</text:table-of-content-source><text:index-body>" +
+				entry(1, "Intro", "Intro", "1") +
+				"</text:index-body></text:table-of-content>" +
+				HEADINGS
+		})
+
+		expect(performance.now() - started).toBeLessThan(5000)
+		expect(documentOf(translation)).toContain("fldChar")
+	})
+
+	describe("index marks anywhere in a document translated in several batches", () => {
+		// About 600 KB of paragraphs: content.xml is translated in several batches.
+		const filler = Array.from(
+			{ length: 4000 },
+			(_, index) => `<text:p text:style-name="Standard">Filler paragraph ${String(index)} with some words to give it length.</text:p>`
+		).join("")
+		const marked = '<text:p>Marked<text:toc-mark text:string-value="Marked" text:outline-level="1"/></text:p>'
+		const ranged = '<text:p><text:toc-mark-start text:id="m1" text:outline-level="1"/>Ranged<text:toc-mark-end text:id="m1"/></text:p>'
+
+		for (const [what, body] of [
+			["marks after the table of contents", BODY + filler + marked],
+			["marks before the table of contents", ranged + filler + BODY]
+		] as const) {
+			it(`keeps a table of contents locked with ${what}`, async () => {
+				const translation = await translated({ styles: STYLES, body })
+
+				expect(documentOf(translation)).not.toContain("fldChar")
+			})
+		}
+
+		it("reads a table of contents as its field where the document holds no marks", async () => {
+			expect(documentOf(await translated({ styles: STYLES, body: BODY + filler }))).toContain("fldChar")
+		})
+	})
+
 	it("refuses lists nested 60,000 deep in a table of contents as malformed", async () => {
 		const depth = 60_000
 		const body =

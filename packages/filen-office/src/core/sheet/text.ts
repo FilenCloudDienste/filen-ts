@@ -569,7 +569,7 @@ function filled(document: TextSheetDocument, ranges: readonly SheetRange[]): { r
 
 // The cells of `range` the file holds, as tab-separated text: a whole column, row or sheet selected copies the used
 // cells, not the grid's million rows of blanks.
-function copyTexts(document: TextSheetDocument, range: SheetRange, cut: boolean): SheetQueryResult<"copy"> {
+function copyTexts(document: TextSheetDocument, range: SheetRange, cut: boolean, withText: boolean): SheetQueryResult<"copy"> {
 	if (range.endRow < range.startRow || range.endCol < range.startCol) return { refused: "tooLarge" }
 
 	const held = {
@@ -601,7 +601,7 @@ function copyTexts(document: TextSheetDocument, range: SheetRange, cut: boolean)
 	// Past the data the clip holds nothing: no text to paste back as its own, and a cut with no cell to empty.
 	document.clip = used ? { id, grid: { tsv: text, sheet: "", range: held, cut, inputs: new Map() } } : null
 
-	return { clip: id, text }
+	return { clip: id, text: withText ? text : "" }
 }
 
 // The "text" query: the cells as the file holds them, the held copy untouched.
@@ -785,7 +785,8 @@ export const textFeature = defineSheetFeature<TextSheetDocument>({
 					: pasteTexts(
 							context.doc,
 							command.at,
-							command.text,
+							command.text ??
+								(context.doc.clip !== null && command.clip === context.doc.clip.id ? context.doc.clip.grid.tsv : ""),
 							command.values === true ? undefined : command.clip,
 							context.changes,
 							command.target
@@ -858,7 +859,7 @@ export const textFeature = defineSheetFeature<TextSheetDocument>({
 		}
 	},
 	queries: {
-		copy: { run: (context, request) => copyTexts(context.doc, request.range, request.cut) },
+		copy: { run: (context, request) => copyTexts(context.doc, request.range, request.cut, request.text !== false) },
 		text: { run: (context, request) => fileText(context.doc, request.range, request.maxChars) },
 		fitSample: { run: (context, request) => fitTexts(context.doc, request.axis, request.index, request.limit) }
 	}

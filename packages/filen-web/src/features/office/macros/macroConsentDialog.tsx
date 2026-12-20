@@ -1,4 +1,5 @@
 import { useState } from "react"
+import { Trans, useTranslation } from "react-i18next"
 import type { MacroFinding, MacroRefusalKind } from "@filen/office/core/macros/lang/bytecode"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -57,6 +58,7 @@ export interface MacroConsentDialogProps {
 }
 
 export function MacroConsentDialog({ open, onOpenChange, fileName, canRemember, findings, onEnable, pending }: MacroConsentDialogProps) {
+	const { t } = useTranslation("preview")
 	const [remember, setRemember] = useState(false)
 	// Each opening, and each file, starts with remember off: a choice left from a cancelled opening never turns a
 	// session-only consent into a remembered one.
@@ -86,64 +88,75 @@ export function MacroConsentDialog({ open, onOpenChange, fileName, canRemember, 
 			>
 				<DialogHeader>
 					<DialogTitle>
-						{"Enable macros in "}
-						<MacroText
-							text={fileName}
-							field="fileName"
+						<Trans
+							t={t}
+							i18nKey="previewOfficeMacroConsentTitle"
+							components={{
+								name: (
+									<MacroText
+										text={fileName}
+										field="fileName"
+									/>
+								)
+							}}
 						/>
-						?
 					</DialogTitle>
-					<DialogDescription>
-						Macros run in a sandbox. They have no network access, can&apos;t reach your files or other documents, and can&apos;t
-						save. They can change this document&apos;s content: after each run you choose whether to keep or undo the changes.
-						Nothing runs until you start a macro yourself.
-					</DialogDescription>
+					<DialogDescription>{t("previewOfficeMacroConsentBody")}</DialogDescription>
 				</DialogHeader>
 				{findings === undefined ? (
 					<p className="flex items-center gap-2 text-muted-foreground">
 						<Spinner />
-						Checking what the code tries to do…
+						{t("previewOfficeMacroConsentChecking")}
 					</p>
 				) : findings === null ? (
 					<p
 						data-slot="macro-consent-findings"
 						className="text-muted-foreground"
 					>
-						What the code tries to do could not be checked. The sandbox blocks network, file and system access either way.
+						{t("previewOfficeMacroConsentUnchecked")}
 					</p>
 				) : groups.length === 0 ? (
 					<p
 						data-slot="macro-consent-findings"
 						className="text-muted-foreground"
 					>
-						The code doesn&apos;t try anything the sandbox blocks.
+						{t("previewOfficeMacroConsentNothingBlocked")}
 					</p>
 				) : (
 					<div
 						data-slot="macro-consent-findings"
 						className="flex max-h-60 flex-col gap-2 overflow-y-auto"
 					>
-						<p>The code tries to use the following. The sandbox blocks all of it:</p>
+						<p>{t("previewOfficeMacroConsentBlockedIntro")}</p>
 						<ul className="flex flex-col gap-1.5">
 							{groups.map(group => (
 								<li key={group.kind}>
-									<span className="font-medium">{MACRO_REFUSAL_LABELS[group.kind]}</span>
+									<span className="font-medium">{t(MACRO_REFUSAL_LABELS[group.kind])}</span>
 									<span className="text-muted-foreground">{` (${String(group.count)})`}</span>
 									<ul className="ml-4 text-muted-foreground">
 										{group.findings.map(finding => (
 											<li
 												key={`${finding.module}\u0000${finding.name}\u0000${String(finding.line)}\u0000${String(finding.col)}`}
 											>
-												<MacroText
-													text={finding.name}
-													field="name"
+												<Trans
+													t={t}
+													i18nKey="previewOfficeMacroConsentFinding"
+													values={{ line: finding.line }}
+													components={{
+														name: (
+															<MacroText
+																text={finding.name}
+																field="name"
+															/>
+														),
+														module: (
+															<MacroText
+																text={finding.module}
+																field="name"
+															/>
+														)
+													}}
 												/>
-												{" in "}
-												<MacroText
-													text={finding.module}
-													field="name"
-												/>
-												{`, line ${String(finding.line)}`}
 											</li>
 										))}
 									</ul>
@@ -159,7 +172,7 @@ export function MacroConsentDialog({ open, onOpenChange, fileName, canRemember, 
 							disabled={isPending}
 							onCheckedChange={setRemember}
 						/>
-						Remember for this file
+						{t("previewOfficeMacroConsentRemember")}
 					</Label>
 				)}
 				<DialogFooter>
@@ -170,7 +183,7 @@ export function MacroConsentDialog({ open, onOpenChange, fileName, canRemember, 
 							onOpenChange(false)
 						}}
 					>
-						Cancel
+						{t("previewOfficeMacroCancel")}
 					</Button>
 					<Button
 						disabled={isPending}
@@ -179,7 +192,7 @@ export function MacroConsentDialog({ open, onOpenChange, fileName, canRemember, 
 						}}
 					>
 						{isPending && <Spinner data-icon="inline-start" />}
-						Enable
+						{t("previewOfficeMacroConsentEnable")}
 					</Button>
 				</DialogFooter>
 			</DialogContent>

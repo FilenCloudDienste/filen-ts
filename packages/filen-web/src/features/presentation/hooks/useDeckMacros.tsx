@@ -175,7 +175,15 @@ export function useDeckMacros(input: DeckMacrosInput): DeckMacros {
 					setMacroChromeInert(latest.current.rootRef.current, inert)
 				},
 				save: async () => {
-					if (!(await latest.current.requestSave())) {
+					const { editor, text, requestSave } = latest.current
+
+					// Nothing unsaved (the user saved the run's changes already): kept as they are. The overlay's save
+					// starts nothing then and resolves false.
+					if (!editor.store.getSnapshot().dirty && !text.pending) {
+						return
+					}
+
+					if (!(await requestSave())) {
 						throw new Error("the save did not store the file")
 					}
 				}

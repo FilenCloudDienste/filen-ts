@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises"
 import { CHANNELS } from "../../../src/shared/channels.ts"
 
 // What chain M (chains/macroFrame.ts) runs inside the macro sandbox of the shell's page, and how it reads the answers.
@@ -197,9 +198,11 @@ export function scopeProblems(where: string, report: ScopeReport | null): string
 }
 
 // A browser or URL opener, by its process's name or path in a process table line (support.ts processTable): Windows'
-// "pid ppid created name path" with tabs, ps's "pid ppid lstart comm" elsewhere (comm a full path on macOS).
+// "pid ppid created name path" with tabs, ps's "pid ppid lstart comm" elsewhere (comm a full path on macOS). On Linux
+// comm is the kernel's task name, cut to 15 characters, so the longer names also match as their first 15
+// (sensible-browse, chromium-browse, gnome-www-brows).
 const OPENER =
-	/(?:^|[\s\\/])(?:msedge|chrome|chromium|chromium-browser|firefox|firefox-bin|safari|brave|opera|xdg-open|sensible-browser|x-www-browser|gnome-www-browser|kde-open5?|exo-open|gio)(?:\.exe)?(?=\s|$)/i
+	/(?:^|[\s\\/])(?:msedge|chrome|chromium(?:-browser?)?|firefox|firefox-bin|safari|brave|opera|xdg-open|sensible-browser?|x-www-browser|gnome-www-brows(?:er)?|kde-open5?|exo-open|gio)(?:\.exe)?(?=\s|$)/i
 
 // The browsers and openers in `after` that were not running in `before` (two process tables).
 export function openersStarted(before: string, after: string): string[] {
@@ -209,4 +212,48 @@ export function openersStarted(before: string, after: string): string[] {
 		.split("\n")
 		.map(line => line.trim())
 		.filter(line => line !== "" && !known.has(line) && OPENER.test(line))
+}
+
+export interface OpenerWatch {
+	// Ends the watch with one last sample and answers every browser and opener seen, each once.
+	stop: () => Promise<string[]>
+}
+
+// Samples the process table with `read` every `intervalMs` until stopped, for the browsers and openers not running in
+// `before`: a short-lived opener (xdg-open hands the URL on and exits) shows only in a sample taken while it runs.
+// One sample at a time; a sample's line carries its process's pid and start, so a process seen twice counts once.
+export function watchOpeners(before: string, read: () => Promise<string>, intervalMs: number): OpenerWatch {
+	const seen = new Set<string>()
+	const stopped = new AbortController()
+	let failure: Error | null = null
+
+	const sample = async (): Promise<void> => {
+		for (const line of openersStarted(before, await read())) {
+			seen.add(line)
+		}
+	}
+
+	const loop = (async () => {
+		while (!stopped.signal.aborted) {
+			await sample()
+			await sleep(intervalMs, undefined, { signal: stopped.signal }).catch(() => undefined)
+		}
+	})().catch((error: unknown) => {
+		failure = error instanceof Error ? error : new Error(String(error))
+	})
+
+	return {
+		stop: async () => {
+			stopped.abort()
+			await loop
+
+			if (failure !== null) {
+				throw failure
+			}
+
+			await sample()
+
+			return [...seen]
+		}
+	}
 }

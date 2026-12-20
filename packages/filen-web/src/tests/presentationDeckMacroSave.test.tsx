@@ -162,11 +162,14 @@ async function overlaySave(): Promise<() => Promise<boolean>> {
 	return editing.requestSave
 }
 
-function deckSave(requestSave: () => Promise<boolean>): () => Promise<void> {
+function deckSave(
+	requestSave: () => Promise<boolean>,
+	unsaved: { dirty: boolean; pending: boolean } = { dirty: true, pending: false }
+): () => Promise<void> {
 	const input = {
 		deck: { info: undefined, session: undefined },
-		editor: {},
-		text: {},
+		editor: { store: { getSnapshot: () => ({ dirty: unsaved.dirty }) } },
+		text: { pending: unsaved.pending },
 		item: deck(),
 		fileName: "deck.pptm",
 		anon: false,
@@ -222,5 +225,19 @@ describe("a macro run's save of the deck", () => {
 		const none = deckSave(() => Promise.resolve(false))
 
 		await expect(none()).rejects.toThrow()
+	})
+
+	it("is kept without a save when nothing is unsaved (the user saved the run's changes already)", async () => {
+		const requestSave = vi.fn(() => Promise.resolve(false))
+		const clean = deckSave(requestSave, { dirty: false, pending: false })
+
+		await expect(clean()).resolves.toBeUndefined()
+		expect(requestSave).not.toHaveBeenCalled()
+
+		// Typing the worker has not answered yet is unsaved: that still goes through the save.
+		const typing = deckSave(requestSave, { dirty: false, pending: true })
+
+		await expect(typing()).rejects.toThrow()
+		expect(requestSave).toHaveBeenCalledTimes(1)
 	})
 })

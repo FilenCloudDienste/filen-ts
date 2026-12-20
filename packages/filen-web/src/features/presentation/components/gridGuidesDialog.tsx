@@ -57,6 +57,12 @@ export function GridGuidesDialog({
 		onClose()
 	}
 	const spacing = submittedSpacing(form.spacing, aids.grid.cx, unit)
+	// The field shows the horizontal spacing only: a deck whose grid is not square keeps both while the text is
+	// untouched, and typed spacing sets both.
+	const spacingEdited =
+		spacing !== undefined &&
+		form.spacing.trim() !== gridSpacingText(aids.grid.cx, unit) &&
+		(spacing !== aids.grid.cx || spacing !== aids.grid.cy)
 	const invalid = saved && spacing === undefined
 	const toggle = (key: "snap" | "gridlines" | "guides", label: string, disabled = false) => (
 		<Field orientation="horizontal">
@@ -90,8 +96,12 @@ export function GridGuidesDialog({
 				if (invalid) return
 
 				const grid =
-					saved && spacing !== undefined && (spacing !== aids.grid.cx || spacing !== aids.grid.cy || form.snap !== aids.grid.snap)
-						? { cx: spacing, cy: spacing, snap: form.snap }
+					saved && spacing !== undefined && (spacingEdited || form.snap !== aids.grid.snap)
+						? {
+								cx: spacingEdited ? spacing : aids.grid.cx,
+								cy: spacingEdited ? spacing : aids.grid.cy,
+								snap: form.snap
+							}
 						: undefined
 
 				onApply({ ...(grid === undefined ? {} : { grid }), gridlines: form.gridlines, guides: form.guides })

@@ -373,7 +373,8 @@ function sheetCells(rows: number, cols: number): [number, number, number][] {
 }
 
 describe("large blocks joined to their stored cells", () => {
-	it("give every function the result of the full join, over random sparse and dense data", () => {
+	// About 1.8 s alone (every function over random sparse and dense blocks), over the default 5 s under the full suite's load.
+	it("give every function the result of the full join, over random sparse and dense data", { timeout: budget(20_000) }, () => {
 		for (const dense of [false, true]) {
 			for (const errors of [false, true]) {
 				for (let seed = 1; seed <= 4; seed++) {

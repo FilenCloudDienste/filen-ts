@@ -9,8 +9,6 @@ import {
 	filterContext,
 	todaySerial,
 	NO_ICON,
-	UNKNOWN_ICON,
-	filterIcon,
 	iconCode,
 	type CalendarParts,
 	type FilterCell,
@@ -36,7 +34,7 @@ import {
 	type SheetFilterLayout,
 	type SheetFilterValues
 } from "../../sheet/filter/types"
-import { ICON_SETS } from "../../sheet/cf/layers"
+import { ICON_SETS, schemaIcon } from "../../sheet/cf/layers"
 import { serialDate, type DateParts } from "../../sheet/numfmt/index"
 import {
 	SHEET_MAX_EDIT_CELLS,
@@ -68,7 +66,7 @@ import { intersects } from "../refs/moveRefs"
 import { inGrid } from "../refs/sqref"
 import { nameWithFormula } from "../refs/plan"
 import { isoSerial } from "../../sheet/numfmt/date"
-import type { Slicing } from "../../slicing"
+import { sliceClock, type Slicing } from "../../slicing"
 import { parseRangeRef } from "../write/text"
 import { entryYear, readEntry } from "./cells"
 import type { XlsxDocument } from "./document"
@@ -723,8 +721,10 @@ export function cellLooksOf(
 
 	const colors = (set: ReadonlySet<number>): (SheetRgb | null)[] => [...set].map(rgb => (rgb < 0 ? null : rgb))
 	const setOf = (code: number): string => ICON_SETS[Math.floor(code / 8)] ?? ""
-	// "No icon" names the column's own set: "NoIcons" is not a §18.18.42 ST_IconSetType value.
-	const firstIcon = [...shownIcons].find(code => code !== NO_ICON)
+	// Only icons a filter or sort condition can name: the 2010 sets' are no §18.18.42 ST_IconSetType value.
+	const offered = [...shownIcons].filter(code => code === NO_ICON || schemaIcon(setOf(code), code % 8))
+	// "No icon" names the column's own set: "NoIcons" is not an ST_IconSetType value either.
+	const firstIcon = offered.find(code => code !== NO_ICON)
 
 	return {
 		fills: colors(fills),
@@ -732,7 +732,7 @@ export function cellLooksOf(
 		icons:
 			firstIcon === undefined
 				? []
-				: [...shownIcons].map(code =>
+				: offered.map(code =>
 						code === NO_ICON ? { iconSet: setOf(firstIcon), iconId: -1 } : { iconSet: setOf(code), iconId: code % 8 }
 					),
 		undecided: !decided
@@ -956,7 +956,7 @@ function criteriaRefusal(criteria: SheetFilterCriteria | null): SheetRefusal | n
 		case "color":
 			return null
 		case "icon":
-			return filterIcon(criteria.iconSet, criteria.iconId) === UNKNOWN_ICON ? { reason: "unsupported", detail: "iconFilter" } : null
+			return schemaIcon(criteria.iconSet, criteria.iconId) ? null : { reason: "unsupported", detail: "iconFilter" }
 	}
 }
 
@@ -1653,8 +1653,19 @@ export async function advancedRows(
 	const seen = new Set<string>()
 	const pass = new Uint8Array(Math.max(0, last - range.startRow))
 	const cells: FilterCell[] = new Array<FilterCell>(width).fill(BLANK_CELL)
+	// Up to 4 x SHEET_MAX_EDIT_CELLS cells are read: the list yields between rows, its clock asked every 256 cells.
+	const clock = slicing === undefined ? undefined : sliceClock(slicing)
+	let unchecked = 0
 
 	for (let row = range.startRow + 1; row <= last; row++) {
+		unchecked += width
+
+		if (clock !== undefined && unchecked >= 256) {
+			unchecked = 0
+
+			if (clock.due) await clock.pause()
+		}
+
 		for (let col = range.startCol; col <= range.endCol; col++)
 			cells[col - range.startCol] = readCell(document, model, row, col, store.locate(row, col), true)
 
@@ -1842,7 +1853,8 @@ async function advancedReapply(
 	document: XlsxDocument,
 	model: XlsxSheetModel,
 	list: SheetRange,
-	changes: SheetChangeSink
+	changes: SheetChangeSink,
+	slicing: Slicing | undefined
 ): Promise<SheetHandled> {
 	const formula = localName(document, model.id, CRITERIA_NAME)?.formula
 	const criteria = formula === undefined ? null : nameArea(document, formula)
@@ -1851,7 +1863,7 @@ async function advancedReapply(
 
 	const unique = uniqueOnly.get(model) ?? false
 	const last = Math.min(list.endRow, (model.store as SheetStore).rowExtent - 1)
-	const pass = await advancedRows(document, model, list, last, criteria, unique)
+	const pass = await advancedRows(document, model, list, last, criteria, unique, slicing)
 
 	return "reason" in pass ? { refused: pass } : advancedFilterInPlace(document, model, list, pass, criteria, unique, changes)
 }
@@ -2049,7 +2061,8 @@ async function reapplyFilter(
 	sheet: SheetId,
 	row: number,
 	col: number,
-	changes: SheetChangeSink
+	changes: SheetChangeSink,
+	slicing: Slicing | undefined
 ): Promise<SheetHandled> {
 	const found = await context(document, sheet)
 
@@ -2065,7 +2078,7 @@ async function reapplyFilter(
 		const list = advancedRange(document, model, targets)
 
 		return list !== null && within(list, row, col)
-			? advancedReapply(document, model, list, changes)
+			? advancedReapply(document, model, list, changes, slicing)
 			: { refused: { reason: "unsupported", detail: "noFilter" } }
 	}
 
@@ -2415,7 +2428,7 @@ export const filterFeature = defineSheetFeature<XlsxDocument>({
 		},
 		"filter.reapply": {
 			info: { write: true, protection: "autoFilter" },
-			run: (context, command) => reapplyFilter(context.doc, command.sheet, command.row, command.col, context.changes)
+			run: (context, command) => reapplyFilter(context.doc, command.sheet, command.row, command.col, context.changes, context.slicing)
 		}
 	},
 	queries: {

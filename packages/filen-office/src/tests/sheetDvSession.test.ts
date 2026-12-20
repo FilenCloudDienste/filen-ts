@@ -6,6 +6,7 @@ import { inThreadSheetHost } from "../dom/sheet/host"
 import { IMMEDIATE } from "./sheetCfFixtures"
 import { cells, savedBytes } from "./sheetSessionFixtures"
 import { buildFixture, parts, type Fixture } from "./xlsxWriteFixtures"
+import { budget } from "./timing"
 
 // Data validation in a session: which cells offer a list or show a message, a list's items, an entry checked as
 // Excel checks what is typed, and validations set and cleared through the reference catalogue's sections.
@@ -48,17 +49,43 @@ async function settle(): Promise<void> {
 		})
 }
 
-// A walk that never reaches the limit: every cell of the second rule belongs to the first, whose ranges are split so
-// none holds the second's whole.
+// A walk that never reaches the limit: every cell of the last rule belongs to an earlier one, column A to one whole
+// range and column B to a range per row, so the walk steps over a band of rows at a time.
+const NEVER_LIMITED_ROWS = 29_997
+
 const NEVER_LIMITED: Fixture = {
 	sheets: [
 		{
 			name: "One",
 			body:
 				"<sheetData/>" +
+				'<dataValidations count="4">' +
+				[0, 1, 2]
+					.map(part => {
+						const cells = Array.from(
+							{ length: NEVER_LIMITED_ROWS / 3 },
+							(_, i) => `B${String(part * (NEVER_LIMITED_ROWS / 3) + i + 1)}`
+						)
+
+						return `<dataValidation type="whole" allowBlank="1" sqref="${part === 0 ? "A1:A1048576 " : ""}${cells.join(" ")}"><formula1>1</formula1><formula2>2</formula2></dataValidation>`
+					})
+					.join("") +
+				`<dataValidation type="whole" sqref="A1:B${String(NEVER_LIMITED_ROWS)}"><formula1>1</formula1><formula2>2</formula2></dataValidation>` +
+				"</dataValidations>"
+		}
+	]
+}
+
+// The second rule's cells all the first's, by two ranges each the sheet's full width: a walk steps over their rows.
+const SHADOWED_ROWS: Fixture = {
+	sheets: [
+		{
+			name: "One",
+			body:
+				"<sheetData/>" +
 				'<dataValidations count="2">' +
-				'<dataValidation type="whole" allowBlank="1" sqref="A1:XFD524288 A524289:XFD1048576"><formula1>1</formula1><formula2>2</formula2></dataValidation>' +
-				'<dataValidation type="whole" sqref="A1:XFD1048576"><formula1>1</formula1><formula2>2</formula2></dataValidation>' +
+				'<dataValidation type="none" sqref="A1:XFD524288 A524289:XFD1048576"/>' +
+				'<dataValidation type="whole" allowBlank="0" sqref="A1:XFD1048576"><formula1>1</formula1><formula2>2</formula2></dataValidation>' +
 				"</dataValidations>"
 		}
 	]
@@ -519,6 +546,180 @@ describe("data validation in a session", () => {
 
 		expect(result.cells).toEqual(Uint32Array.from(Array.from({ length: 200 }, (_, i) => [i, 0]).flat()))
 		expect(result.more).toBe(false)
+		session.close()
+	})
+
+	it("steps over the rows an earlier rule's range holds across the whole width", async () => {
+		const { session, sheet } = await open(SHADOWED_ROWS)
+		const started = performance.now()
+		const result = await session.query("validation.invalid", { sheet })
+
+		expect(result.cells.length).toBe(0)
+		expect(result.more).toBe(false)
+		expect(performance.now() - started).toBeLessThan(budget(1_000))
+		session.close()
+	})
+
+	it("steps over an earlier rule's columns and marks the blanks between them", async () => {
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						"<sheetData/>" +
+						'<dataValidations count="2">' +
+						'<dataValidation type="none" sqref="A1:B2 D1:XFD2 A3:XFD1048576"/>' +
+						'<dataValidation type="whole" allowBlank="0" sqref="A1:XFD1048576"><formula1>1</formula1><formula2>2</formula2></dataValidation>' +
+						"</dataValidations>"
+				}
+			]
+		})
+		const result = await session.query("validation.invalid", { sheet })
+
+		expect(Array.from(result.cells)).toEqual([0, 2, 1, 2])
+		expect(result.more).toBe(false)
+		session.close()
+	})
+
+	it("steps over the columns many narrow earlier ranges hold without judging them one by one", async () => {
+		const columns = Array.from({ length: 64 }, (_, i) => {
+			const letter = (i < 26 ? "" : String.fromCharCode(64 + Math.floor(i / 26))) + String.fromCharCode(65 + (i % 26))
+
+			return `${letter}1:${letter}1048576`
+		})
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						"<sheetData/>" +
+						'<dataValidations count="2">' +
+						`<dataValidation type="none" sqref="${columns.join(" ")}"/>` +
+						'<dataValidation type="whole" allowBlank="0" sqref="A1:BL1048576"><formula1>1</formula1><formula2>2</formula2></dataValidation>' +
+						"</dataValidations>"
+				}
+			]
+		})
+		const started = performance.now()
+		const result = await session.query("validation.invalid", { sheet })
+
+		expect(result.cells.length).toBe(0)
+		expect(result.more).toBe(false)
+		expect(result.unfinished).toBe(false)
+		expect(performance.now() - started).toBeLessThan(budget(1_000))
+		session.close()
+	})
+
+	it("steps over the rows of many ranges whose every column earlier ranges hold, each in one step", async () => {
+		const columns = Array.from({ length: 4_096 }, (_, i) => {
+			let name = ""
+
+			for (let n = i + 1; n > 0; n = Math.floor((n - 1) / 26)) name = String.fromCharCode(65 + ((n - 1) % 26)) + name
+
+			return `${name}1:${name}1048576`
+		})
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						"<sheetData/>" +
+						'<dataValidations count="2">' +
+						'<dataValidation type="none" sqref="A1:XFD524288 A524289:XFD1048576"/>' +
+						`<dataValidation type="whole" allowBlank="0" sqref="${columns.join(" ")}"><formula1>1</formula1><formula2>2</formula2></dataValidation>` +
+						"</dataValidations>"
+				}
+			]
+		})
+		const started = performance.now()
+		const result = await session.query("validation.invalid", { sheet })
+
+		expect(result.cells.length).toBe(0)
+		expect(result.more).toBe(false)
+		expect(result.unfinished).toBe(false)
+		expect(performance.now() - started).toBeLessThan(budget(3_000))
+		session.close()
+	})
+
+	it("judges every cell of a range no earlier range meets, however many ranges earlier rules have", async () => {
+		// An earlier list rule over many scattered single cells, as sorting or inserting rows leaves behind.
+		const scattered = Array.from({ length: 2_000 }, (_, i) => `Z${String(i * 2 + 1)}`)
+		const rows = Array.from({ length: 20_000 }, (_, i) => `<row r="${String(i + 1)}"><c r="A${String(i + 1)}"><v>1</v></c></row>`)
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						`<sheetData>${rows.join("")}<row r="20001"><c r="A20001"><v>7</v></c></row></sheetData>` +
+						'<dataValidations count="2">' +
+						`<dataValidation type="list" allowBlank="1" sqref="${scattered.join(" ")}"><formula1>"a,b"</formula1></dataValidation>` +
+						'<dataValidation type="whole" allowBlank="0" sqref="A1:A20001"><formula1>1</formula1><formula2>2</formula2></dataValidation>' +
+						"</dataValidations>"
+				}
+			]
+		})
+		const result = await session.query("validation.invalid", { sheet })
+
+		expect(Array.from(result.cells)).toEqual([20_000, 0])
+		expect(result.more).toBe(false)
+		expect(result.unfinished).toBe(false)
+		session.close()
+	})
+
+	it("marks the blanks between scattered earlier cells inside the range", async () => {
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="2"><c r="B2"><v>1</v></c></row></sheetData>' +
+						'<dataValidations count="2">' +
+						'<dataValidation type="none" sqref="A1 C1 B3 A2:A3"/>' +
+						'<dataValidation type="whole" allowBlank="0" sqref="A1:C3"><formula1>1</formula1><formula2>2</formula2></dataValidation>' +
+						"</dataValidations>"
+				}
+			]
+		})
+		const result = await session.query("validation.invalid", { sheet })
+
+		expect(Array.from(result.cells)).toEqual([0, 1, 1, 2, 2, 2])
+		expect(result.unfinished).toBe(false)
+		session.close()
+	})
+
+	it("stops a walk its earlier rules' overlapping ranges would draw out, and says it did not finish", async () => {
+		// Every column held by its own range, cut into many bands of rows by single cells: each band holds them all.
+		const columns = Array.from({ length: 16_384 }, (_, i) => {
+			let name = ""
+
+			for (let n = i + 1; n > 0; n = Math.floor((n - 1) / 26)) name = String.fromCharCode(65 + ((n - 1) % 26)) + name
+
+			return `${name}1:${name}1048576`
+		})
+		const cuts = Array.from({ length: 1_024 }, (_, i) => `A${String(i * 2 + 2)}`)
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						"<sheetData/>" +
+						'<dataValidations count="4">' +
+						`<dataValidation type="none" sqref="${columns.slice(0, 8_192).join(" ")}"/>` +
+						`<dataValidation type="none" sqref="${columns.slice(8_192).join(" ")}"/>` +
+						`<dataValidation type="none" sqref="${cuts.join(" ")}"/>` +
+						'<dataValidation type="whole" allowBlank="0" sqref="A1:XFD1048576"><formula1>1</formula1><formula2>2</formula2></dataValidation>' +
+						"</dataValidations>"
+				}
+			]
+		})
+		const started = performance.now()
+		const result = await session.query("validation.invalid", { sheet })
+
+		expect(result.cells.length).toBe(0)
+		expect(result.more).toBe(false)
+		expect(result.unfinished).toBe(true)
+		expect(result.resume).toBeNull()
+		expect(performance.now() - started).toBeLessThan(budget(10_000))
 		session.close()
 	})
 

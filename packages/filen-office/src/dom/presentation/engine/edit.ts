@@ -100,9 +100,10 @@ import type { CommandResult } from "../protocol"
 import type { RefusedEdits } from "../refusedEdits"
 import { bindSaveHistory, deckTurn, saveHistoryOf, type SaveHistory } from "../save"
 import { pruneReleased } from "../prune"
-import { odpParts } from "./open/odp"
+import { isFlatOdpDeck, odpParts } from "./open/odp"
 import { pptxParts } from "./open/pptx"
 import { pinSlides } from "./residency"
+import { forgetThumbnailStamps } from "./thumbs"
 import { autofitOp, textSeedOf } from "./text"
 import { isRefused } from "../../../core/presentation/refusal"
 
@@ -781,7 +782,7 @@ function contextFor(
 
 		if (odp === undefined) throw new PresentationError("notImplemented", "editing odp")
 
-		return odpSourceReading(session.deck, odpWriteSource(odp), { next: () => slideRef(state.nextRef++) })
+		return odpSourceReading(session.deck, odpWriteSource(odp), { next: () => slideRef(state.nextRef++) }, !isFlatOdpDeck(session.deck))
 	}
 
 	const parts = partsOf(session)
@@ -1856,8 +1857,12 @@ function burstOf(op: DeckOp): string | undefined {
 function changed(session: EngineSession, state: EditState, touches: readonly Touch[], list: readonly SlideRef[]): void {
 	const deck = session.deck
 
-	// What the history's ops and fingerprints name stays parsed for the session.
-	pinSlides(session, slidesOf(touches))
+	const touched = slidesOf(touches)
+
+	// What the history's ops and fingerprints name stays parsed for the session, and its thumbnails are looked up from
+	// its parsed model only.
+	pinSlides(session, touched)
+	forgetThumbnailStamps(session, touched)
 
 	// The slide list (its order, and each slide's hidden flag) and the sections, re-sent when an op changed them. A
 	// layout's or master's attributes (a rename) are no slide's: the few layouts and masters are looked up, not the slides.

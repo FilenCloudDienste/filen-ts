@@ -59,6 +59,33 @@ describe("macro lexer", () => {
 		expect(lex("[Sheet1!A1:B2]")[0]).toMatchObject({ kind: "word", text: "Sheet1!A1:B2", bracketed: true })
 	})
 
+	it("reads & and ^ as type characters before a character no operand starts with", () => {
+		const suffixes = (source: string) =>
+			lex(source)
+				.filter(t => t.kind === "word" || t.kind === "number")
+				.map(t => t.suffix)
+
+		expect(kinds("Debug.Print n&; 1")).toEqual(["word:debug", "op:.", "word:print", "word:n", "op:;", "number", "newline", "eof"])
+		expect(suffixes("n&; 5&; &HFF&; n^; 5&' note")).toEqual(["&", "&", "&", "^", "&"])
+		expect(suffixes("a&*2 b&/2 c&\\2 d&^2 e&<1 f&>1")).toEqual([
+			"&",
+			undefined,
+			"&",
+			undefined,
+			"&",
+			undefined,
+			"&",
+			undefined,
+			"&",
+			undefined,
+			"&",
+			undefined
+		])
+		// An operand of & may start with a sign: these stay concatenations.
+		expect(kinds("a&-1")).toEqual(["word:a", "op:&", "op:-", "number", "newline", "eof"])
+		expect(kinds("a&+b")).toEqual(["word:a", "op:&", "op:+", "word:b", "newline", "eof"])
+	})
+
 	it("types number literals like VBA", () => {
 		const values = (source: string) =>
 			lex(source)

@@ -54,8 +54,28 @@ function control(key: number, kind: SheetFormControl["kind"], text = ""): SheetF
 	}
 }
 
-// No grid axes: nothing is placed, only drawn.
-const GRID: Pick<SheetGridModel, "axes" | "layout"> = { axes: () => null, layout: () => null }
+function flatAxis(defaultSize: number): SheetAxisLayout {
+	return { defaultSize, indices: new Uint32Array(), sizes: new Float32Array(), styles: new Uint32Array(), flags: new Uint16Array() }
+}
+
+// A grid of 64 × 20 px cells, 800 × 600 px in view, scrolled to `top`.
+function placedGrid(top = 0): { grid: Pick<SheetGridModel, "axes" | "layout">; handle: { current: SheetGridHandle } } {
+	const flat = { cols: createGridAxis(flatAxis(64), 50, 1), rows: createGridAxis(flatAxis(20), 100_000, 1), scale: 1 }
+	const layout = {
+		headings: true,
+		rightToLeft: false,
+		rows: flatAxis(20),
+		cols: flatAxis(64),
+		pane: null,
+		split: null
+	} as unknown as SheetLayout
+	const view = gridView(flat, layout, { top, left: 0 }, 800, 600)
+
+	return {
+		grid: { axes: () => flat as unknown as ReturnType<SheetGridModel["axes"]>, layout: () => layout },
+		handle: { current: { onFrame: () => () => undefined, renderer: { currentView: () => view } } as unknown as SheetGridHandle }
+	}
+}
 
 function render(
 	controls: readonly SheetFormControl[],
@@ -63,14 +83,15 @@ function render(
 	more: Partial<SheetFormControlsProps> = {}
 ): HTMLElement {
 	const container = document.createElement("div")
+	const { grid, handle } = placedGrid()
 
 	document.body.append(container)
 	root = createRoot(container)
 	act(() => {
 		root?.render(
 			<SheetFormControls
-				grid={GRID as SheetGridModel}
-				handle={{ current: null }}
+				grid={grid as SheetGridModel}
+				handle={handle}
 				sheet={0}
 				controls={{ controls }}
 				values={values}
@@ -164,14 +185,26 @@ describe("form controls view", () => {
 		expect(options[0]?.getAttribute("aria-setsize")).toBe("30000")
 	})
 
+	it("mounts only the controls on screen or near it, and the selected one wherever it is", () => {
+		// A check box on every row of a long checklist.
+		const list = Array.from({ length: 5_000 }, (_, row) => ({
+			...control(row, "checkBox", `Row ${String(row + 1)}`),
+			anchor: { ...ANCHOR, from: { ...ANCHOR.from, row }, to: { ...ANCHOR.to, row: row + 1 } }
+		}))
+		const container = render(list, new Map(), { selected: 4_000 })
+		const keys = [...container.querySelectorAll<HTMLElement>("[data-control-key]")].map(element =>
+			Number(element.getAttribute("data-control-key"))
+		)
+
+		// 600 px of 20 px rows in view, and half a view more either way.
+		expect(keys.length).toBeLessThan(80)
+		expect(keys).toContain(0)
+		expect(keys).toContain(4_000)
+		expect(keys).not.toContain(1_000)
+		expect(wrapper(container, 0).parentElement?.style.visibility).toBe("visible")
+	})
+
 	it("draws a control across a split in both panes, the copy clipped to its pane and out of the tab order", () => {
-		const flatAxis = (defaultSize: number): SheetAxisLayout => ({
-			defaultSize,
-			indices: new Uint32Array(),
-			sizes: new Float32Array(),
-			styles: new Uint32Array(),
-			flags: new Uint16Array()
-		})
 		const flat = { cols: createGridAxis(flatAxis(64), 50, 1), rows: createGridAxis(flatAxis(20), 100, 1), scale: 1 }
 		const layout = {
 			headings: true,

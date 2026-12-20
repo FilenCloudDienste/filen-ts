@@ -228,7 +228,10 @@ export class Frames {
 	private groupBinding: string | undefined
 	// While an as-char group is translated: its members' placements and graphics, for one group drawing.
 	private members: { readonly placement: Placement; readonly graphic: string }[] | undefined
-	// The push buttons of the document being translated, by id (formButton).
+	// The push buttons of the office:forms translated so far, by id: content.xml comes in batches, and its forms (at
+	// the start of office:text) are only in the first, while the controls drawing them may be in any later one.
+	private readonly forms = new Map<string, FormButton>()
+	// The push buttons anywhere in the document being translated, by id (formButton), for one not in `forms`.
 	private buttons: { readonly document: XmlDocument; readonly buttons: ReadonlyMap<string, FormButton> } | undefined
 
 	constructor(translator: Translator) {
@@ -399,30 +402,48 @@ export class Frames {
 		return ""
 	}
 
-	// The push button a draw:control draws (by its draw:control id: the button's xml:id or form:id), read from the
-	// document's forms once a control asks.
-	private formButton(id: string): FormButton | undefined {
+	// The push buttons in the current document from node `from` on, up to the node starting at byte `until`, added to
+	// `buttons` by id (nodes are in document order: an element's descendants follow it, before its end).
+	private collectButtons(from: number, until: number, buttons: Map<string, FormButton>): void {
 		const translator = this.translator
 		const document = translator.document
+
+		for (let node = from; node < document.count && document.start(node) < until; node++) {
+			if (document.kinds[node] !== NodeKind.Element || document.localName(node) !== "button") continue
+			if (translator.name(node) !== "form:button") continue
+
+			const attributes = translator.attributes(node)
+			const button = { label: attributes.get("form:label") ?? "", macro: this.binding(node, "form:performaction") }
+
+			for (const key of [attributes.get("xml:id"), attributes.get("form:id")])
+				if (key !== undefined && !buttons.has(key)) buttons.set(key, button)
+		}
+	}
+
+	// An office:forms block (`node`) of the current document: its push buttons kept for controls in any later batch.
+	readForms(node: number): void {
+		this.collectButtons(node + 1, this.translator.document.end(node), this.forms)
+	}
+
+	// The push button a draw:control draws (by its draw:control id: the button's xml:id or form:id): one of the forms
+	// read so far, or else one in the current document, read once a control asks.
+	private formButton(id: string): FormButton | undefined {
+		if (id === "") return undefined
+
+		const kept = this.forms.get(id)
+
+		if (kept !== undefined) return kept
+
+		const document = this.translator.document
 
 		if (this.buttons === undefined || this.buttons.document !== document) {
 			const buttons = new Map<string, FormButton>()
 
-			for (let node = 1; node < document.count; node++) {
-				if (document.kinds[node] !== NodeKind.Element || document.localName(node) !== "button") continue
-				if (translator.name(node) !== "form:button") continue
-
-				const attributes = translator.attributes(node)
-				const button = { label: attributes.get("form:label") ?? "", macro: this.binding(node, "form:performaction") }
-
-				for (const key of [attributes.get("xml:id"), attributes.get("form:id")])
-					if (key !== undefined && !buttons.has(key)) buttons.set(key, button)
-			}
-
+			this.collectButtons(1, Infinity, buttons)
 			this.buttons = { document, buttons }
 		}
 
-		return id === "" ? undefined : this.buttons.buttons.get(id)
+		return this.buttons.buttons.get(id)
 	}
 
 	// Whether a draw:control is drawn: a push button bound to a Basic procedure of this document.

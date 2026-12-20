@@ -1,5 +1,14 @@
 import { appendAll } from "../arrays"
-import { ZipError, sliceClock, type ByteSource, type SliceClock, type Slicing, type ZipArchive, type ZipLimits } from "../opc/index"
+import {
+	ZipError,
+	sliceClock,
+	type ByteSource,
+	type SliceClock,
+	type Slicing,
+	type ZipArchive,
+	type ZipEntry,
+	type ZipLimits
+} from "../opc/index"
 import { runSliced } from "../slicing"
 import type { LinkedPart } from "../opc/package"
 import { METHOD_STORED } from "../opc/zipReader"
@@ -439,6 +448,8 @@ async function translate(odf: OdfPackage, options: OdtTranslateOptions): Promise
 
 	let translator: Translator | undefined
 	let scanner: BodyScanner | undefined
+	// Body batches taken so far.
+	let taken = 0
 	const body = new BodyFlow()
 	const origins: OdtOrigin[] = []
 	let originsExact = true
@@ -474,10 +485,24 @@ async function translate(odf: OdfPackage, options: OdtTranslateOptions): Promise
 	const take = async (batches: readonly BodyBatch[]): Promise<void> => {
 		if (translator === undefined) return
 
+		// A batch with the whole body in it: none came before, and the body ends in it.
+		const whole = taken === 0 && batches.length === 1 && (scanner === undefined || scanner.finished)
+
 		for (const batch of batches) {
+			taken++
 			translator.document = batch.document
 			translator.namespaces = batch.namespaces
 			translator.scope = "content"
+
+			// Whether an index may be a TOC field depends on marks anywhere in content.xml (indexes.ts), settled before
+			// the first batch with an index is translated: from that batch where it is the whole body or holds marks,
+			// else from the stream.
+			if (translator.tocMarks === undefined) {
+				const names = translator.tocNames()
+
+				if (names.marks) translator.tocMarks = true
+				else if (names.index) translator.tocMarks = whole ? false : await streamHoldsTocMarks(odf.archive, content, clock)
+			}
 
 			const last = batch.blocks.at(-1)
 
@@ -625,6 +650,48 @@ async function translate(odf: OdfPackage, options: OdtTranslateOptions): Promise
 }
 
 const BODY = encodeUtf8("body")
+
+const TOC_MARK = "toc-mark"
+const LT = 0x3c
+const COLON = 0x3a
+
+// Whether a stream names a table-of-contents mark anywhere: an element whose local name begins "toc-mark"
+// (text:toc-mark, text:toc-mark-start, under any prefix), found by its bytes, one byte state carried across chunks.
+// A find in a comment or another namespace keeps an index as the entries it shows, which loses none.
+async function streamHoldsTocMarks(archive: ZipArchive, entry: ZipEntry, clock: SliceClock | undefined): Promise<boolean> {
+	// -2: outside a tag name; -1: in one that is not a mark's; 0-8: the local name's characters matching TOC_MARK.
+	let matched = -2
+
+	for await (const chunk of archive.stream(entry, clock)) {
+		let at = 0
+
+		while (at < chunk.length) {
+			if (matched === -2) {
+				const open = chunk.indexOf(LT, at)
+
+				if (open < 0) break
+
+				matched = 0
+				at = open + 1
+
+				continue
+			}
+
+			const byte = chunk[at++] ?? 0
+
+			if (byte === LT) matched = 0
+			// The local name follows the prefix.
+			else if (byte === COLON) matched = 0
+			else if (byte === 0x3e || byte === 0x2f || byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d) {
+				if (matched === TOC_MARK.length) return true
+
+				matched = -2
+			} else if (matched >= 0 && matched < TOC_MARK.length) matched = byte === TOC_MARK.charCodeAt(matched) ? matched + 1 : -1
+		}
+	}
+
+	return false
+}
 
 function indexOfBody(bytes: Uint8Array, from: number): number {
 	for (let at = bytes.indexOf(BODY[0] ?? 0, from); at >= 0 && at + 4 <= bytes.length; at = bytes.indexOf(BODY[0] ?? 0, at + 1)) {

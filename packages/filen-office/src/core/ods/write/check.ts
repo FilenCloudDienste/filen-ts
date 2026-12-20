@@ -382,7 +382,7 @@ function unheldRefusal(
 			command?.type === "clipboard.pasteHtml") &&
 		clip !== null &&
 		command.clip === clip.id &&
-		lineEnds(command.text) === lineEnds(clip.tsv)
+		lineEnds(command.text ?? clip.tsv) === lineEnds(clip.tsv)
 			? clip
 			: null
 

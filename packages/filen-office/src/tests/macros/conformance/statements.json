@@ -12,6 +12,11 @@
 			"output": ["abc", "ab", "xy"]
 		},
 		{
+			"id": "Debug.Print with a type character before the semicolon",
+			"source": ["Dim n As Long", "n = 7", "Debug.Print n&; \"x\"", "Debug.Print 5&; 1", "Debug.Print &HFFFF&; 1"],
+			"output": [" 7 x", " 5  1 ", " 65535  1 "]
+		},
+		{
 			"id": "Debug.Print print zones",
 			"source": ["Debug.Print \"a\", \"b\"", "Debug.Print 1, 2"],
 			"output": ["a             b", " 1             2 "]

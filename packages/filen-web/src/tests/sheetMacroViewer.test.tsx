@@ -256,6 +256,31 @@ describe("a workbook's macros in the viewer", () => {
 		expect(inspected).not.toHaveBeenCalled()
 	}, 30_000)
 
+	it("shows a read-only workbook's macros and never offers to run them", async () => {
+		sheetBytes.current = await macroXlsm({
+			modules: [{ name: "Module1", kind: "standard", source: 'Attribute VB_Name = "Module1"\r\nSub Fill()\r\nEnd Sub\r\n' }],
+			cells: { A1: "Macro workbook" }
+		})
+
+		// A file shared read-only: the user may not edit it, so no macro may either.
+		render(
+			<SheetViewer
+				item={file("shared.xlsm")}
+				documentKey="shared"
+				alt="shared.xlsm"
+				editable={false}
+				requestSave={() => Promise.resolve(true)}
+			/>
+		)
+
+		const banner = await screen.findByRole("region", { name: "Macros" }, { timeout: 20_000 })
+
+		await within(banner).findByText(/VBA, unsigned/)
+		expect(within(banner).queryByRole("button", { name: "Enable…" })).toBeNull()
+		expect(within(banner).queryByRole("button", { name: "Run macro…" })).toBeNull()
+		expect(sandbox.runs).toBe(0)
+	}, 30_000)
+
 	it("runs a macro only when chosen, as one undo step, with the chrome inert and autosave held until the prompt is answered", async () => {
 		sheetBytes.current = await macroXlsm({
 			modules: [{ name: "Module1", kind: "standard", source: 'Attribute VB_Name = "Module1"\r\nSub Fill()\r\nEnd Sub\r\n' }],
@@ -271,7 +296,7 @@ describe("a workbook's macros in the viewer", () => {
 				alt="macros.xlsm"
 				editable
 				saveRef={saveRef}
-				onSave={() => true}
+				requestSave={() => Promise.resolve(true)}
 			/>
 		)
 
@@ -350,9 +375,9 @@ describe("a workbook's macros in the viewer", () => {
 			/>
 		)
 
-		const note = await screen.findByRole("note", { name: "Macros" }, { timeout: 20_000 })
+		const note = await screen.findByRole("note", { name: preview.previewOfficeMacroBannerLabel }, { timeout: 20_000 })
 
-		expect(note.textContent).toBe("This file contains macros.")
+		expect(note.textContent).toBe(preview.previewOfficeMacroNote)
 		expect(screen.queryByRole("region", { name: "Macros" })).toBeNull()
 
 		act(() => {
@@ -361,7 +386,7 @@ describe("a workbook's macros in the viewer", () => {
 		await waitFor(() => {
 			expect(inspected).toHaveBeenCalledTimes(1)
 		})
-		expect(screen.getByRole("note", { name: "Macros" }).textContent).toBe("This file contains macros.")
+		expect(screen.getByRole("note", { name: preview.previewOfficeMacroBannerLabel }).textContent).toBe(preview.previewOfficeMacroNote)
 		expect(screen.queryByRole("button", { name: "Enable…" })).toBeNull()
 	}, 60_000)
 
@@ -377,7 +402,7 @@ describe("a workbook's macros in the viewer", () => {
 				alt="macros.xlsm"
 				editable
 				saveRef={saveRef}
-				onSave={() => true}
+				requestSave={() => Promise.resolve(true)}
 			/>
 		)
 
@@ -446,7 +471,7 @@ describe("a workbook's macros in the viewer", () => {
 				documentKey="macros"
 				alt="macros.xlsm"
 				editable
-				onSave={() => true}
+				requestSave={() => Promise.resolve(true)}
 			/>
 		)
 

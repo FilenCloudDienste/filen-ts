@@ -339,7 +339,7 @@ function relsSource(name: string): string | undefined {
 // A slide, notes or layout part a save added, bound to its node (prepareRebase).
 export interface RebasedPart {
 	readonly ref: SlideRef
-	readonly kind: "slide" | "notes" | "layout"
+	readonly kind: "slide" | "notes" | "layout" | "master"
 	readonly part: string
 	readonly document: XmlDocument | undefined
 	// The charts the part relates, by relationship id (a duplicated slide's own copies of its source's charts).
@@ -440,7 +440,7 @@ export class PptxParts {
 	}
 
 	// What a rebase needs of the saved package, read before anything moves (so the rebase itself is one synchronous
-	// step): its slide list (part → p:sldId/@id) and the slide, notes and layout parts the save added, each bound to the node
+	// step): its slide list (part → p:sldId/@id) and the slide, notes, layout and master parts the save added, each bound to the node
 	// the model named it for and parsed.
 	async prepareRebase(opc: OpcPackage): Promise<RebasePlan> {
 		const slideIds = new Map<string, number>()
@@ -490,12 +490,17 @@ export class PptxParts {
 		return { slideIds, added }
 	}
 
-	// Slide, notes and listed layout nodes whose part the index does not know and `opc` has (new in a save).
+	// Slide, notes, listed layout and master nodes whose part the index does not know and `opc` has (new in a save: a
+	// design's master among them).
 	private unindexed(opc: OpcPackage): SlideNode[] {
 		const out: SlideNode[] = []
 
 		for (const node of this.deck.nodes.values()) {
-			const kind = node.kind === "slide" || node.kind === "notes" || (node.kind === "layout" && this.deck.layouts.includes(node.ref))
+			const kind =
+				node.kind === "slide" ||
+				node.kind === "notes" ||
+				(node.kind === "layout" && this.deck.layouts.includes(node.ref)) ||
+				(node.kind === "master" && this.deck.masters.includes(node.ref))
 
 			if (kind && !this.byPart.has(partKey(node.part)) && opc.has(node.part)) out.push(node)
 		}
@@ -515,7 +520,7 @@ export class PptxParts {
 	// base generation. `documents` replaces the parsed documents of the parts the save rewrote or removed (undefined:
 	// dropped, read again on demand); every other parsed document holds the same bytes, so the model's node indices
 	// into it stand. Slides parsed from now on carry the new epoch. The part index follows the saved package: the slide,
-	// notes and layout parts the save removed are dropped, the ones it added are bound to their nodes (whose refs into the
+	// notes, layout and master parts the save removed are dropped, the ones it added are bound to their nodes (whose refs into the
 	// markup they were written from move into the saved part), and slide ids are the saved list's (`plan`, from
 	// prepareRebase; without one the added parts are found by name and keep no id).
 	rebase(
@@ -579,7 +584,11 @@ export class PptxParts {
 		}
 
 		for (const [key, listed] of this.byPart) {
-			if ((listed.kind !== "slide" && listed.kind !== "notes" && listed.kind !== "layout") || opc.has(listed.part)) continue
+			if (
+				(listed.kind !== "slide" && listed.kind !== "notes" && listed.kind !== "layout" && listed.kind !== "master") ||
+				opc.has(listed.part)
+			)
+				continue
 
 			this.byPart.delete(key)
 			this.slideParts.delete(listed.ref)

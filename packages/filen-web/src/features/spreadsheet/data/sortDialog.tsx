@@ -28,10 +28,15 @@ import { useCustomLists } from "@/features/spreadsheet/fill/customLists"
 
 const MAX_LEVELS = 64
 
+const UNREAD_LOOKS: SheetCellLooks = { fills: [], fonts: [], icons: [], undecided: true }
+
 interface Level {
 	readonly key: number
 	readonly descending: boolean
 	readonly by?: SheetSortBy
+	// A colour or icon level set before its key's looks were read: it holds the fallback until they arrive, then takes
+	// the first one its cells show.
+	readonly pending?: true
 }
 
 type SortOn = "values" | LookPick["kind"]
@@ -47,8 +52,9 @@ function sortOn(level: Level): SortOn {
 	return level.by === undefined || level.by.kind === "list" ? "values" : level.by.kind
 }
 
-// A level on `on`, its key and direction kept: a colour or icon level takes the first look its cells show. With no
-// icon shown, "no icon" of the default set a sort condition names.
+// A level on `on`, its key and direction kept: a colour or icon level takes the first look its cells show (`looks`
+// null: not read yet, so it is pending until they are). With no icon shown, "no icon" of the default set a sort
+// condition names.
 function levelOn(level: Level, on: SortOn, looks: SheetCellLooks | null): Level {
 	if (on === "values") return { key: level.key, descending: level.descending }
 
@@ -57,7 +63,8 @@ function levelOn(level: Level, on: SortOn, looks: SheetCellLooks | null): Level 
 	return {
 		key: level.key,
 		descending: level.descending,
-		by: first ?? (on === "icon" ? { kind: "icon", iconSet: "3Arrows", iconId: -1 } : { kind: on, color: null })
+		by: first ?? (on === "icon" ? { kind: "icon", iconSet: "3Arrows", iconId: -1 } : { kind: on, color: null }),
+		...(looks === null && { pending: true as const })
 	}
 }
 
@@ -111,6 +118,19 @@ export function SortDialog({ model, open, run }: { model: SheetGridModel; open: 
 	const wanted = [...new Set(levels.filter(level => sortOn(level) !== "values").map(level => level.key))]
 		.filter(key => heldLooks?.has(key) !== true)
 		.join(",")
+	// A pending level takes the first look of its key once they are read.
+	const settled = levels.map(level => {
+		const held = level.pending === true ? heldLooks?.get(level.key) : undefined
+
+		return held === undefined ? level : levelOn(level, sortOn(level), held)
+	})
+
+	if (settled.some((level, index) => level !== levels[index])) {
+		setLevels(settled)
+	}
+
+	// Sorting waits for every pending level's looks, so none is sent with its fallback.
+	const canSort = levels.length > 0 && !levels.some(level => level.pending === true)
 
 	useEffect(() => {
 		if (wanted === "") return undefined
@@ -120,13 +140,17 @@ export function SortDialog({ model, open, run }: { model: SheetGridModel; open: 
 
 		void Promise.all(
 			wanted.split(",").map(async key => {
-				const found = await model.session.query("sort.looks", {
-					sheet,
-					range,
-					orientation: columns ? "rows" : "cols",
-					header: columns && header,
-					key: Number(key)
-				})
+				// A key whose looks cannot be read shows none: its pending levels settle on the fallback, so the dialog
+				// can still sort.
+				const found = await model.session
+					.query("sort.looks", {
+						sheet,
+						range,
+						orientation: columns ? "rows" : "cols",
+						header: columns && header,
+						key: Number(key)
+					})
+					.catch(() => UNREAD_LOOKS)
 
 				return [Number(key), found] as const
 			})
@@ -215,7 +239,7 @@ export function SortDialog({ model, open, run }: { model: SheetGridModel; open: 
 			description={t(columns ? "previewSheetSortBody" : "previewSheetSortBodyColumns")}
 			submitLabel={t("previewSheetSortApply")}
 			cancelLabel={t("common:cancel")}
-			canSubmit={levels.length > 0}
+			canSubmit={canSort}
 			wide
 			onOpenChange={next => {
 				if (!next) {
@@ -224,6 +248,9 @@ export function SortDialog({ model, open, run }: { model: SheetGridModel; open: 
 			}}
 			onSubmit={event => {
 				event.preventDefault()
+
+				if (!canSort) return
+
 				run({
 					type: "sort.apply",
 					sheet: model.getSnapshot().sheet,
@@ -513,7 +540,7 @@ function LookOrder({
 				onValueChange={(next: string | null) => {
 					const look = options.find(option => lookValue(option) === next)
 
-					if (look !== undefined) onChange({ ...level, by: look })
+					if (look !== undefined) onChange({ key: level.key, descending: level.descending, by: look })
 				}}
 			>
 				<SelectTrigger

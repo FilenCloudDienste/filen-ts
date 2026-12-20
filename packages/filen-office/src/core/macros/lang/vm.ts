@@ -329,6 +329,11 @@ function forCounterType(base: MacroTypeDesc["base"]): MacroScalarType | undefine
 	}
 }
 
+// A ref to a `Dim x As New T` variable still holding Nothing.
+function isPendingInstance(entry: StackValue | undefined): entry is MacroRef {
+	return entry?.type === "ref" && entry.desc.autoNew && asValue(entry.store[entry.index]).type === "nothing"
+}
+
 function deref(value: StackValue): MacroValue {
 	return value.type === "ref" ? asValue(value.store[value.index]) : value
 }
@@ -577,6 +582,10 @@ export class MacroVm implements MacroNativeContext {
 
 		return this.execute(() => {
 			this.suspended = undefined
+			// What the instruction charged before this host call is now stored somewhere reachable, held (a native's
+			// continuation holds what it keeps across host calls), or garbage: a chain of host calls in one instruction
+			// (Word's ReplaceAll, one call per match) must not keep every earlier reply live in the ledger.
+			this.ledger.settle()
 			this.ledger.chargeReply(bytes)
 			this.complete(suspended.decode(reply), suspended.ret, suspended.index)
 
@@ -2286,34 +2295,146 @@ export class MacroVm implements MacroNativeContext {
 
 	// A `Dim x As New T` variable read while it holds Nothing: a new T is stored into it and pushed.
 	private autoNew(store: MacroSlotValue[], index: number, desc: MacroTypeDesc): boolean {
-		if (!desc.autoNew || desc.array !== "none") {
+		const value = this.createAutoNew(store, index, desc)
+
+		if (value === undefined) {
 			return false
 		}
 
+		this.push(value)
+
+		if (value instanceof MacroInstance && value.module.initialize >= 0) {
+			this.callProcedure(value.module.initialize, value, [], undefined, RET_DISCARD, 0)
+		}
+
+		return true
+	}
+
+	// The new T of a `Dim x As New T` slot holding Nothing, stored into the slot, or undefined when desc is not As New.
+	// A class instance's Class_Initialize is the caller's to start.
+	private createAutoNew(store: MacroSlotValue[], index: number, desc: MacroTypeDesc): MacroObjectValue | undefined {
+		if (!desc.autoNew || desc.array !== "none") {
+			return undefined
+		}
+
 		if (desc.base === "class") {
-			const module = this.program.modules[desc.module] ?? internal("Invalid module")
-			const instance = this.newInstance(module)
+			const instance = this.newInstance(this.program.modules[desc.module] ?? internal("Invalid module"))
 
 			this.assignSlot(store, index, instance)
-			this.push(instance)
 
-			if (module.initialize >= 0) {
-				this.callProcedure(module.initialize, instance, [], undefined, RET_DISCARD, 0)
-			}
-
-			return true
+			return instance
 		}
 
 		if (desc.base === "object" && desc.className !== undefined) {
 			const object = this.newObject(desc.className)
 
 			this.assignSlot(store, index, object)
-			this.push(object)
 
-			return true
+			return object
+		}
+
+		return undefined
+	}
+
+	// `Dim x As New T` variables among the count arguments from stack index from that the callee gets as values (a
+	// native, a library or host object, or a ByVal, ParamArray or differently typed ByRef parameter of procedure proc,
+	// -1 for none): each still holding Nothing is created in place first, as referencing it does in VBA, so the callee
+	// never gets Nothing. A ByRef parameter of its type gets the variable itself and creates it on first use. True when
+	// a Class_Initialize was started: the instruction runs again once it returns.
+	private needInstances(from: number, count: number, proc: number, names: MacroArgNames): boolean {
+		for (let i = 0; i < count; i++) {
+			const entry = this.stack[from + i]
+
+			if (!isPendingInstance(entry) || (proc >= 0 && !this.bindsValue(proc, i, names, entry))) {
+				continue
+			}
+
+			const value = this.createAutoNew(entry.store, entry.index, entry.desc)
+
+			if (value instanceof MacroInstance && value.module.initialize >= 0) {
+				const frame = this.frame ?? internal("No frame")
+
+				frame.pc = this.at
+				this.callProcedure(value.module.initialize, value, [], undefined, RET_DISCARD, 0)
+
+				return true
+			}
 		}
 
 		return false
+	}
+
+	// Whether argument i (named by names, or positional) of a call of procedure index reaches it as a value: bound to a
+	// ByVal or ParamArray parameter, or to a ByRef parameter of another type (which gets a converted copy).
+	private bindsValue(index: number, i: number, names: MacroArgNames, arg: MacroRef): boolean {
+		const proc = this.program.procedures[index]
+
+		if (proc === undefined || callTargetError(this.program, index) !== undefined) {
+			return false
+		}
+
+		const params = proc.params
+		const name = names?.[i]
+		const at = name === undefined ? i : params.findIndex(p => p.key === name && !p.paramArray)
+		const param = params[at]
+
+		if (param === undefined || param.paramArray) {
+			return at >= 0
+		}
+
+		if (proc.slots[at]?.byRef !== true) {
+			return true
+		}
+
+		const desc = this.slotDescs(proc)[at] ?? this.variantDesc
+
+		return !((desc.base === "variant" && desc.array === "none") || sameDesc(arg.desc, desc))
+	}
+
+	// needInstances for the count arguments above the target of a member call or store (mode undefined for a call) at
+	// stack index at, named by namesIndex (an index into the program's names) or by names. Only an object target takes
+	// them: an array's indices are numbers.
+	private needMemberInstances(at: number, count: number, name: string, names: number | MacroArgNames, mode: number | undefined): boolean {
+		const target = deref(this.stack[at] ?? internal("Stack underflow"))
+
+		if (target.type !== "object") {
+			return false
+		}
+
+		let pending = false
+
+		for (let i = at + 1; i <= at + count && !pending; i++) {
+			pending = isPendingInstance(this.stack[i])
+		}
+
+		if (!pending) {
+			return false
+		}
+
+		const argNames = typeof names === "number" ? this.argNames(names) : names
+
+		return this.needInstances(at + 1, count, this.memberProc(target, name, mode), argNames)
+	}
+
+	// The procedure a member call or store on target runs (see needInstances): a class instance's method or property
+	// procedure, or -1 when the arguments go to a native, library or host object (or a field's value).
+	private memberProc(target: MacroValue, name: string, mode: number | undefined): number {
+		if (!(target instanceof MacroInstance)) {
+			return -1
+		}
+
+		const key = name === "" ? target.module.defaultMember : name
+		const member = key === undefined ? undefined : this.memberOf(target.module, key)
+
+		if (member === undefined || member.field >= 0) {
+			return -1
+		}
+
+		if (mode === undefined) {
+			return member.method >= 0 ? member.method : member.get
+		}
+
+		return mode === STORE_SET ? (member.set >= 0 ? member.set : member.let) : member.let >= 0 ? member.let : member.set
 	}
 
 	private predeclaredInstance(index: number): void {
@@ -2639,9 +2760,9 @@ export class MacroVm implements MacroNativeContext {
 					const proc = program.procedures[a] ?? internal("Invalid procedure")
 					const descs = callTargetError(program, a) === undefined ? this.slotDescs(proc) : []
 					const base = this.sp - b
-					let restarted = false
+					let restarted = this.needInstances(base, b, a, undefined)
 
-					for (let i = 0; i < b && i < descs.length && i < proc.params.length; i++) {
+					for (let i = 0; !restarted && i < b && i < descs.length && i < proc.params.length; i++) {
 						const desc = descs[i]
 
 						if (desc !== undefined && isScalarDesc(desc) && this.needValue(base + i)) {
@@ -2665,6 +2786,10 @@ export class MacroVm implements MacroNativeContext {
 					this.callGlobal(program.names[a] ?? internal("Invalid name"), b, c, d)
 					break
 				case OP.MEMBER_GET: {
+					if (b > 0 && this.needMemberInstances(this.sp - b - 1, b, program.names[a] ?? "", c, undefined)) {
+						break
+					}
+
 					const args = this.popArgs(b)
 					const target = this.popValue()
 
@@ -2689,6 +2814,10 @@ export class MacroVm implements MacroNativeContext {
 						break
 					}
 
+					if (b > 0 && this.needMemberInstances(this.sp - b - 2, b, program.names[a] ?? "", c, d)) {
+						break
+					}
+
 					const value = this.popValue()
 					const args = this.popArgs(b)
 					const target = this.popValue()
@@ -2704,6 +2833,10 @@ export class MacroVm implements MacroNativeContext {
 					const target = deref(this.stack[this.sp - a - 2] ?? internal("Stack underflow"))
 
 					if (target.type === "array" && this.needRange(this.sp - a - 1, a)) {
+						break
+					}
+
+					if (a > 0 && this.needMemberInstances(this.sp - a - 2, a, "", b, c)) {
 						break
 					}
 
@@ -2769,6 +2902,7 @@ export class MacroVm implements MacroNativeContext {
 					break
 				}
 				case OP.NEG:
+				case OP.NEG_VARIANT:
 				case OP.NOT: {
 					if (this.needValue(this.sp - 1)) {
 						break
@@ -2777,7 +2911,7 @@ export class MacroVm implements MacroNativeContext {
 					const operand = this.scalarOf(this.popValue())
 
 					this.chargeText(operand)
-					this.push(unaryOp(op === OP.NEG ? "-" : "not", operand))
+					this.push(unaryOp(op === OP.NOT ? "not" : "-", operand, op === OP.NEG_VARIANT))
 					break
 				}
 				case OP.CONCAT:
@@ -2801,7 +2935,12 @@ export class MacroVm implements MacroNativeContext {
 				case OP.XOR:
 				case OP.EQV:
 				case OP.IMP:
-					this.binary(op, frame.scalar)
+					this.binary(op, frame.scalar, false)
+					break
+				case OP.ADD_VARIANT:
+				case OP.SUB_VARIANT:
+				case OP.MUL_VARIANT:
+					this.binary(op - OP.ADD_VARIANT + OP.ADD, frame.scalar, true)
 					break
 				case OP.LIKE:
 					this.like(frame.scalar)
@@ -2994,6 +3133,10 @@ export class MacroVm implements MacroNativeContext {
 			return
 		}
 
+		if (argc > 0 && this.needMemberInstances(this.sp - argc - 1, argc, "", names, undefined)) {
+			return
+		}
+
 		const args = this.popArgs(argc)
 
 		this.pop()
@@ -3028,7 +3171,7 @@ export class MacroVm implements MacroNativeContext {
 			notSupported(name)
 		}
 
-		if (native.objects !== true && this.needValues(argc)) {
+		if (this.needInstances(this.sp - argc, argc, -1, undefined) || (native.objects !== true && this.needValues(argc))) {
 			return
 		}
 
@@ -3039,6 +3182,10 @@ export class MacroVm implements MacroNativeContext {
 
 	private storeGlobal(name: string, argc: number, namesIndex: number, mode: number): void {
 		if (mode === STORE_LET && this.needValue(this.sp - 1)) {
+			return
+		}
+
+		if (this.needInstances(this.sp - 1 - argc, argc, -1, undefined)) {
 			return
 		}
 
@@ -3114,7 +3261,8 @@ export class MacroVm implements MacroNativeContext {
 		return converted.type === "boolean" && converted.value
 	}
 
-	private binary(op: number, scalar: MacroScalarContext): void {
+	// widen: an operand is a Variant (ADD_VARIANT, SUB_VARIANT, MUL_VARIANT), so a result past its type's range widens.
+	private binary(op: number, scalar: MacroScalarContext, widen: boolean): void {
 		if (this.needValues(2)) {
 			return
 		}
@@ -3133,7 +3281,7 @@ export class MacroVm implements MacroNativeContext {
 		this.chargeText(left)
 		this.chargeText(right)
 
-		const result = binaryOp(BINARY_NAMES[op - OP.ADD] ?? internal("Invalid operator"), left, right, scalar)
+		const result = binaryOp(BINARY_NAMES[op - OP.ADD] ?? internal("Invalid operator"), left, right, scalar, widen)
 
 		this.push(result ?? internal("Invalid operator"))
 	}
@@ -3178,7 +3326,7 @@ export class MacroVm implements MacroNativeContext {
 		const counter = deref(this.stack[this.sp - 2] ?? internal("Stack underflow"))
 
 		if (counter.type !== "number" || step.type !== "number") {
-			this.binary(OP.ADD, scalar)
+			this.binary(OP.ADD, scalar, true)
 
 			return
 		}

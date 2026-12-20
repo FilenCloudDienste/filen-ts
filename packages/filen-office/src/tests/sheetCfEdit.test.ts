@@ -6,6 +6,7 @@ import { inThreadSheetHost } from "../dom/sheet/host"
 import { IMMEDIATE, STYLES_WITH, tileEntry } from "./sheetCfFixtures"
 import { savedBytes } from "./sheetSessionFixtures"
 import { buildFixture, parts, type Fixture } from "./xlsxWriteFixtures"
+import { budget, cpuMs } from "./timing"
 
 // Conditional formats added, cleared and managed in a session: the sections written (2007 rules, a data bar's Excel
 // 2010 half), priorities, ranges cut and moved, edits undone, and the rules as the Rules Manager lists them.
@@ -653,11 +654,11 @@ describe("conditional formats edited in a session", () => {
 			styles: STYLES_WITH([RED]),
 			sheets: [{ name: "One", body: `<sheetData/>${bars}${barX14}` }]
 		})
-		const started = performance.now()
+		const started = cpuMs()
 
 		// Cuts that miss the Excel 2010 block and take the first bar.
 		ok(await session.command({ type: "conditionalFormat.clear", sheet, ranges: [range(0, 1, 0, 1)] }))
-		expect(performance.now() - started).toBeLessThan(5_000)
+		expect(cpuMs() - started).toBeLessThan(budget(5_000))
 
 		const xml = await sheetXml(session)
 

@@ -50,6 +50,22 @@ describe("the deck as a macro reads it", () => {
 		expect(again.every(slide => slide.unchanged === true && slide.shapes === undefined)).toBe(true)
 	})
 
+	it("reads just the one slide asked for, and none the deck does not have", async () => {
+		const h = await editHarness(editDeck())
+		const slide = h.session.deck.slides[0] as SlideRef
+		const one = await macroCapability.macroDeck(h.context, undefined, slide)
+
+		expect(one.map(each => each.ref)).toEqual([slide])
+		expect(one[0]?.shapes?.length).toBeGreaterThan(0)
+
+		const known = new Map<SlideRef, number>([[slide, one[0]?.revision ?? -1]])
+
+		expect(await macroCapability.macroDeck(h.context, known, slide)).toEqual([
+			{ ref: slide, revision: one[0]?.revision, unchanged: true }
+		])
+		expect(await macroCapability.macroDeck(h.context, undefined, 999_999 as SlideRef)).toEqual([])
+	})
+
 	it("gives a shape's body, an empty one for a plain shape, and none for a group", async () => {
 		const h = await editHarness(editDeck())
 		const slide = h.session.deck.slides[0] as SlideRef

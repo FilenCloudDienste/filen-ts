@@ -1,5 +1,5 @@
 import type { SheetSortBy, SheetSortKey } from "../protocol"
-import { iconCount, iconSetIndex } from "../cf/layers"
+import { schemaIcon } from "../cf/layers"
 
 // Excel's sort order ("Sort data in a workbook in the browser", support.microsoft.com, "Default sort orders"): in an
 // ascending sort numbers (dates are numbers) come first, from the smallest negative to the largest positive, then
@@ -506,7 +506,8 @@ export function sortPasses(keys: readonly SheetSortKey[]): SortPass[] {
 }
 
 // Whether a key's `by` cannot be sorted on: a list of no items (or too many, or an item holding a comma, which a sort
-// condition's comma-separated customList (§18.3.1.91) cannot hold), a colour that is no rgb, an icon of no set known.
+// condition's comma-separated customList (§18.3.1.91) cannot hold), a colour that is no rgb, an icon a sort condition's
+// iconSet (§18.18.42 ST_IconSetType) cannot name, "no icon" included (schemaIcon).
 export function sortByProblem(by: SheetSortBy | undefined): boolean {
 	if (by === undefined) return false
 
@@ -515,10 +516,7 @@ export function sortByProblem(by: SheetSortBy | undefined): boolean {
 		case "fontColor":
 			return by.color !== null && (!Number.isInteger(by.color) || by.color < 0 || by.color > 0xffffff)
 		case "icon":
-			return (
-				by.iconId !== -1 &&
-				(!Number.isInteger(by.iconId) || by.iconId < 0 || by.iconId >= iconCount(by.iconSet) || iconSetIndex(by.iconSet) < 0)
-			)
+			return !schemaIcon(by.iconSet, by.iconId)
 		case "list":
 			return by.items.length === 0 || by.items.length > MAX_SORT_LIST_ITEMS || by.items.some(item => item.includes(","))
 	}

@@ -311,18 +311,48 @@ describe("what a shape shows as drawn", () => {
 		expect(macroTriggerHidden(triggerShape(box, area, false, drawnLooks(chartRender("", empty))))).toBe(false)
 	})
 
-	it("counts a picture fill or a picture as shown", () => {
-		expect(
+	it("counts a picture fill or a picture as shown at its own alpha and its clips' opacity", () => {
+		const image = (alpha: number) => ({ alpha }) as SheetDrawingData["images"][number]
+		const fill = (alpha: number, clips?: SheetDrawingData["clips"]) =>
 			drawnLooks(
 				drawing({
 					paints: [{ kind: "image", image: 0, stretch: undefined, tile: undefined }],
+					images: [image(alpha)],
+					items: [{ kind: ItemKind.PATH, fill: 0, ...(clips === undefined ? {} : { clip: 0 }) }],
+					...(clips === undefined ? {} : { clips })
+				})
+			)
+		const picture = (alpha: number, clips?: SheetDrawingData["clips"]) =>
+			drawnLooks(
+				drawing({
+					images: [image(alpha)],
+					items: [{ kind: ItemKind.IMAGE, ref: 0, ...(clips === undefined ? {} : { clip: 0 }) }],
+					...(clips === undefined ? {} : { clips })
+				})
+			).picture
+
+		expect(fill(1).picture).toBe(true)
+		expect(picture(1)).toBe(true)
+		// a:alphaModFix amt="0" draws nothing: no picture, no fill.
+		expect(fill(0)).toMatchObject({ fillAlpha: 0, picture: false })
+		expect(picture(0)).toBe(false)
+		expect(picture(Number.NaN)).toBe(false)
+		// A group drawn at opacity 0.01 shows nothing of an opaque picture.
+		expect(fill(1, [{ ...CLIP, opacity: 0.01 }]).picture).toBe(false)
+		expect(picture(1, [{ ...CLIP, opacity: 0.01 }])).toBe(false)
+		// A picture fill whose picture is missing shows nothing.
+		expect(
+			drawnLooks(
+				drawing({
+					paints: [{ kind: "image", image: 3, stretch: undefined, tile: undefined }],
 					items: [{ kind: ItemKind.PATH, fill: 0 }]
 				})
 			).picture
-		).toBe(true)
-		expect(
-			drawnLooks(drawing({ images: [{} as SheetDrawingData["images"][number]], items: [{ kind: ItemKind.IMAGE, ref: 0 }] })).picture
-		).toBe(true)
+		).toBe(false)
+
+		const area = { left: 0, top: 0, width: 800, height: 600 }
+
+		expect(macroTriggerHidden(triggerShape({ left: 0, top: 0, width: 800, height: 600 }, area, false, fill(0)))).toBe(true)
 	})
 
 	it("counts only fill items as fill: a text's glyph fill is no shape fill, and a fill sharing a line's paint still counts", () => {

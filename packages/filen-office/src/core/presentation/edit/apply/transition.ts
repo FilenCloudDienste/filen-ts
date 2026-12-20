@@ -36,7 +36,7 @@ function finite(value: number | undefined, max: number): boolean {
 
 const WAV: ReadonlySet<string> = new Set(["audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"])
 
-function invalid(transition: Transition, deck: Deck, media: SetTransition["media"]): string | undefined {
+function invalid(transition: Transition, deck: Deck, media: SetTransition["media"], holdsMedia: boolean): string | undefined {
 	if (transitionPreset(transition.kind, transition.namespace) === undefined)
 		return `transition ${transition.namespace}:${transition.kind}`
 	if (!finite(transition.durationMs, MAX_DURATION_MS)) return "transition duration"
@@ -49,6 +49,7 @@ function invalid(transition: Transition, deck: Deck, media: SetTransition["media
 	const id = insertedMediaId(sound.part)
 
 	if (id === undefined) return sound.part.startsWith("/") ? undefined : "transition sound part"
+	if (!holdsMedia) return "a transition sound in a file that cannot hold one"
 	if (media !== undefined && (media.id !== id || media.kind !== "audio")) return "transition sound medium"
 
 	const content = insertedMediaContent(deck, id)
@@ -180,7 +181,7 @@ function applySet(deck: Deck, op: SetTransition, context: ApplyContext): ApplyRe
 	const raws = op.raws
 
 	if (raws === undefined && op.transition !== undefined) {
-		const reason = invalid(op.transition, deck, op.media)
+		const reason = invalid(op.transition, deck, op.media, context.holdsMedia !== false)
 
 		if (reason !== undefined) return refused("unsupported", reason)
 	}

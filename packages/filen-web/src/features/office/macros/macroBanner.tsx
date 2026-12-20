@@ -1,5 +1,6 @@
 import { Fragment } from "react"
 import { ShieldAlertIcon, ShieldCheckIcon } from "lucide-react"
+import { useTranslation } from "react-i18next"
 import type { MacroInspection } from "@filen/office/dom/macros/inspect"
 import { sanitizeDisplay } from "@filen/office/core/macros/display"
 import type { MacroDisplayField } from "@filen/office/core/macros/limits"
@@ -16,7 +17,8 @@ import { MACRO_STOMPING_WARNING, macroBannerModel, type MacroBannerConsent } fro
 // - Consent enables, it never runs: the enabled banner offers [Run macro…], nothing starts on its own.
 //
 // Every attacker string anywhere in the macro UI goes through MacroText: the one sanitizer (display.ts) and a <bdi>, so
-// it cannot reorder the fixed text around it. UI copy is English for now, like the rest of the macro UI.
+// it cannot reorder the fixed text around it. In a translated sentence it is a component of <Trans>, never one of its
+// values, so the markup Trans parses never holds attacker text.
 
 // An attacker string as text: sanitized for its field and isolated in a <bdi>.
 export function MacroText({ text, field, className }: { text: string; field: MacroDisplayField; className?: string }) {
@@ -69,7 +71,8 @@ export function MacroBanner({
 	runnable,
 	className
 }: MacroBannerProps) {
-	const model = macroBannerModel(inspection, consent)
+	const { t } = useTranslation("preview")
+	const model = macroBannerModel(t, inspection, consent)
 
 	if (model === null) {
 		return null
@@ -82,7 +85,7 @@ export function MacroBanner({
 	return (
 		<div
 			role="region"
-			aria-label="Macros"
+			aria-label={t("previewOfficeMacroBannerLabel")}
 			data-state={model.state}
 			className={cn("flex flex-wrap items-center gap-x-3 gap-y-2 border-b bg-muted/50 px-3 py-2 text-sm", className)}
 		>
@@ -99,7 +102,7 @@ export function MacroBanner({
 							data-slot="macro-banner-stomping"
 							className="font-medium text-destructive"
 						>
-							{MACRO_STOMPING_WARNING}
+							{t(MACRO_STOMPING_WARNING)}
 						</span>
 					</>
 				)}
@@ -111,7 +114,7 @@ export function MacroBanner({
 						disabled={isBusy}
 						onClick={onRunMacro}
 					>
-						Run macro…
+						{t("previewOfficeMacroRunMacro")}
 					</Button>
 				)}
 				{model.viewable && (
@@ -120,7 +123,7 @@ export function MacroBanner({
 						variant="outline"
 						onClick={onViewCode}
 					>
-						View code
+						{t("previewOfficeMacroViewCode")}
 					</Button>
 				)}
 				{model.state === "disabled" && runnable !== false && (
@@ -129,7 +132,7 @@ export function MacroBanner({
 						variant="outline"
 						onClick={onEnable}
 					>
-						Enable…
+						{t("previewOfficeMacroEnable")}
 					</Button>
 				)}
 				{enabled && (
@@ -139,7 +142,7 @@ export function MacroBanner({
 						disabled={isBusy}
 						onClick={onDisable}
 					>
-						Disable
+						{t("previewOfficeMacroDisable")}
 					</Button>
 				)}
 			</div>

@@ -50,6 +50,7 @@ import {
 } from "@filen/office/core/macros/bridge/protocol"
 import { sanitizeDisplay } from "@filen/office/core/macros/display"
 import { MACRO_BRIDGE_LIMITS, MACRO_RUN_LIMITS } from "@filen/office/core/macros/limits"
+import { i18n, type PreviewKey } from "@/lib/i18n"
 import { log } from "@/lib/log"
 import { MacroCallSchema, type ValidMacroCall, type ValidMacroDeckOp } from "@/features/office/macros/bridgeSchemas"
 
@@ -88,6 +89,11 @@ export class MacroBridgeRefusal {
 	constructor(reason: string) {
 		this.reason = reason
 	}
+}
+
+// A refusal in the app's words (preview namespace), in the language shown when it is made.
+export function macroRefusal(key: PreviewKey): MacroBridgeRefusal {
+	return new MacroBridgeRefusal(i18n.getFixedT(null, "preview")(key))
 }
 
 export type MacroBridgeAnswer<T> = T | MacroBridgeRefusal | Promise<T | MacroBridgeRefusal>
@@ -458,16 +464,16 @@ function paragraphPatch(source: NonNullable<ValidOf<"docx.format">["paragraph"]>
 
 // Why a written formula is refused: writtenFormulaProblem's verdict as VBA error 1004's text. Undefined: allowed.
 // `sheet` is the sheet it goes on or is evaluated on. A formula referencing its own cell is Excel's circular warning,
-// not a refusal, so no cell is given.
-function formulaRefusal(formula: string, sheet: SheetId, sheets: readonly MacroBridgeSheet[]): string | undefined {
+// not a refusal, so no cell is given. The text is only made for a refusal, never for an allowed formula.
+function formulaRefusal(formula: string, sheet: SheetId, sheets: readonly MacroBridgeSheet[]): MacroBridgeRefusal | undefined {
 	if (formula.length > SHEET_MAX_FORMULA_TEXT) {
-		return "The formula is too long"
+		return macroRefusal("previewOfficeMacroRefusedFormulaTooLong")
 	}
 
 	const own = sheets.find(entry => entry.id === sheet)
 
 	if (own === undefined) {
-		return "The sheet does not exist"
+		return macroRefusal("previewOfficeMacroRefusedNoSheet")
 	}
 
 	const problem = writtenFormulaProblem(formula, { sheets: sheets.map(entry => entry.name), sheet: own.name })
@@ -478,11 +484,18 @@ function formulaRefusal(formula: string, sheet: SheetId, sheets: readonly MacroB
 
 	switch (problem.kind) {
 		case "malformed":
-			return "The formula is not valid"
-		case "function":
-			return problem.refused ? `Macros may not write ${problem.name}` : `${problem.name} is not a function this app calculates`
+			return macroRefusal("previewOfficeMacroRefusedFormulaInvalid")
+		case "function": {
+			const t = i18n.getFixedT(null, "preview")
+
+			return new MacroBridgeRefusal(
+				problem.refused
+					? t("previewOfficeMacroRefusedFunctionBlocked", { name: problem.name })
+					: t("previewOfficeMacroRefusedFunctionUnknown", { name: problem.name })
+			)
+		}
 		case "reference":
-			return "The formula refers to another workbook or to a sheet this workbook does not have"
+			return macroRefusal("previewOfficeMacroRefusedFormulaReference")
 	}
 }
 
@@ -805,18 +818,15 @@ function slideOf(view: MacroDeckView, id: number): SlideRef | undefined {
 	return view.slides().find(ref => ref === id)
 }
 
-const NO_SLIDE = new MacroBridgeRefusal("The slide does not exist")
-const NO_SHAPE = new MacroBridgeRefusal("The shape does not exist")
-
 // The shape an op names, when its slide and it exist.
 function shapeOf(view: MacroDeckView, slideId: number, shapeId: number): ShapeRef | MacroBridgeRefusal {
 	const slide = slideOf(view, slideId)
 
 	if (slide === undefined) {
-		return NO_SLIDE
+		return macroRefusal("previewOfficeMacroRefusedNoSlide")
 	}
 
-	return view.shapeIds(slide)?.has(shapeId) === true ? { slide, id: shapeId } : NO_SHAPE
+	return view.shapeIds(slide)?.has(shapeId) === true ? { slide, id: shapeId } : macroRefusal("previewOfficeMacroRefusedNoShape")
 }
 
 // The DeckOp of a primitive MacroDeckOp, built against the deck as it is now. The
@@ -835,7 +845,7 @@ export async function buildMacroDeckOp(op: ValidMacroDeckOp, view: MacroDeckView
 			const body = await view.textBody(target)
 
 			if (body === undefined) {
-				return new MacroBridgeRefusal("This shape has no text frame")
+				return macroRefusal("previewOfficeMacroRefusedNoTextFrame")
 			}
 
 			const next =
@@ -859,7 +869,7 @@ export async function buildMacroDeckOp(op: ValidMacroDeckOp, view: MacroDeckView
 			const base = view.xfrm(target)
 
 			if (base === undefined) {
-				return new MacroBridgeRefusal("This shape has no position")
+				return macroRefusal("previewOfficeMacroRefusedNoPosition")
 			}
 
 			const xfrm: Xfrm = {
@@ -900,7 +910,7 @@ export async function buildMacroDeckOp(op: ValidMacroDeckOp, view: MacroDeckView
 			const ids = slide === undefined ? undefined : view.shapeIds(slide)
 
 			if (slide === undefined || ids === undefined) {
-				return NO_SLIDE
+				return macroRefusal("previewOfficeMacroRefusedNoSlide")
 			}
 
 			const box: Xfrm = { x: op.x, y: op.y, cx: op.width, cy: op.height, rot: 0, flipH: false, flipV: false }
@@ -918,12 +928,10 @@ export async function buildMacroDeckOp(op: ValidMacroDeckOp, view: MacroDeckView
 			const layout = view.layouts()[op.layout]
 
 			if (layout === undefined) {
-				return new MacroBridgeRefusal("The layout does not exist")
+				return macroRefusal("previewOfficeMacroRefusedNoLayout")
 			}
 
-			return op.index > view.slides().length
-				? new MacroBridgeRefusal("The slide index is out of range")
-				: addSlideOp(op.index, layout.ref)
+			return op.index > view.slides().length ? macroRefusal("previewOfficeMacroRefusedSlideIndex") : addSlideOp(op.index, layout.ref)
 		}
 		case "slide.duplicate":
 		case "slide.delete": {
@@ -932,7 +940,7 @@ export async function buildMacroDeckOp(op: ValidMacroDeckOp, view: MacroDeckView
 			const slide = slides[at]
 
 			if (slide === undefined) {
-				return NO_SLIDE
+				return macroRefusal("previewOfficeMacroRefusedNoSlide")
 			}
 
 			return op.op === "slide.duplicate"
@@ -1149,7 +1157,7 @@ export class MacroBridge {
 
 		this.cellsWritten += count
 
-		let refusal: string | undefined
+		let refusal: MacroBridgeRefusal | undefined
 		let sheets: readonly MacroBridgeSheet[] | undefined
 		// The cells whose formula is refused: never written. The rest of the write is (the client coalesces writes of
 		// earlier statements into the one that ends with the formula).
@@ -1227,7 +1235,7 @@ export class MacroBridge {
 			}
 		}
 
-		return refusedReply(refusal)
+		return refusedReply(refusal.reason)
 	}
 
 	private async command(command: ValidCommand, sheet: MacroSheetBridgeHost, signal: AbortSignal): Promise<MacroReply> {

@@ -51,11 +51,17 @@ export function textFont(
 }
 
 const MEASURE_LIMIT = 8192
+// Font tables kept: every zoom step and loaded face names new fonts, so the least recently used one goes past it.
+const MEASURE_FONTS = 32
 
-// Widths by font then text; each font's table is emptied once it holds MEASURE_LIMIT texts.
+// Widths by font then text; each font's table is emptied once it holds MEASURE_LIMIT texts, and at most MEASURE_FONTS
+// fonts are kept.
 export class TextMeasurer {
 	private readonly widths = new Map<string, Map<string, number>>()
 	private font = ""
+	// The font last measured in and its table: most widths are asked in the font of the one before.
+	private lastFont = ""
+	private lastTable: Map<string, number> | null = null
 
 	private readonly canvas: GridCanvas
 	// The faces the text it measures is drawn in (textFont), on screen.
@@ -66,14 +72,31 @@ export class TextMeasurer {
 		this.faces = faces
 	}
 
-	width(font: string, text: string): number {
+	private table(font: string): Map<string, number> {
+		if (this.lastTable !== null && this.lastFont === font) return this.lastTable
+
 		let table = this.widths.get(font)
 
 		if (table === undefined) {
 			table = new Map()
-			this.widths.set(font, table)
-		}
 
+			if (this.widths.size >= MEASURE_FONTS) {
+				const oldest = this.widths.keys().next()
+
+				if (oldest.done !== true) this.widths.delete(oldest.value)
+			}
+		} else this.widths.delete(font)
+
+		// Last in order: the most recently used.
+		this.widths.set(font, table)
+		this.lastFont = font
+		this.lastTable = table
+
+		return table
+	}
+
+	width(font: string, text: string): number {
+		const table = this.table(font)
 		let width = table.get(text)
 
 		if (width === undefined) {

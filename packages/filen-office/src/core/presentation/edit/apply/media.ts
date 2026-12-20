@@ -141,6 +141,8 @@ function mediaShape(deck: Deck, target: { readonly slide: SlideNode["ref"]; read
 }
 
 function insert(deck: Deck, op: OpOf<"media"> & { kind: "insert" }, context: ApplyContext): ApplyResult<typeof op> {
+	if (context.holdsMedia === false) return refused("unsupported", "a medium in a file that cannot hold one")
+
 	const poster = checkPoster(op.media.poster)
 
 	if (isRefused(poster)) return poster

@@ -68,3 +68,20 @@ export function iconCount(set: string): number {
 export function iconSetIndex(set: string): number {
 	return (ICON_SETS as readonly string[]).indexOf(set)
 }
+
+// How many of ICON_SETS §18.18.42 ST_IconSetType names: the rest are the 2010 sets, which only the x14 extension holds.
+const SCHEMA_ICON_SETS = 17
+
+// "No icon" in a filter or sort by icon (a custom icon left empty in a rule): not an ST_IconSetType value either.
+export const NO_ICON_SET = "NoIcons"
+
+// Whether an icon filter or sort condition on `set`'s icon `iconId` (-1: no icon) can be written where the iconSet
+// attribute is an ST_IconSetType (iconFilter, sortCondition): a set of the 2007 schema and an icon it has.
+export function schemaIcon(set: string, iconId: number): boolean {
+	const index = iconSetIndex(set)
+	const schema = index >= 0 && index < SCHEMA_ICON_SETS
+
+	if (iconId === -1) return schema || set === NO_ICON_SET
+
+	return schema && Number.isInteger(iconId) && iconId >= 0 && iconId < iconCount(set)
+}

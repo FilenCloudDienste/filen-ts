@@ -473,6 +473,51 @@ describe("macro sandbox driver: limits", () => {
 		expect(beats.every(m => m.type === "heartbeat" && m.run === run)).toBe(true)
 	})
 
+	it("sends the latest StatusBar text between slices once per heartbeat interval, without the VM waiting on it", () => {
+		const h = new Harness({ sliceInstructions: 1000 })
+		const page = new FakeSheetHost()
+		const procedures = h.load(
+			"excel",
+			main('For i = 1 To 20000: Cells(i, 1).Value = i: Application.StatusBar = "Row " & i: Next\nApplication.StatusBar = "Done"')
+		)
+
+		h.tick = MACRO_RUN_LIMITS.heartbeatIntervalMs / 4
+		h.start(procedureOf(procedures, "Main"), SHEET_INIT)
+
+		const { result, calls } = h.finish(page)
+
+		expect(result.outcome).toBe("done")
+		expect(page.get(19_999, 0)?.number).toBe(20_000)
+		// A few lines while the loop runs, then the last one with the run's end: never one per iteration.
+		expect(page.statuses.length).toBeGreaterThan(2)
+		expect(page.statuses.length).toBeLessThan(200)
+		expect(page.statuses.at(-1)).toBe("Done")
+		expect(page.statuses.slice(0, -1).every(text => text.startsWith("Row "))).toBe(true)
+		expect(calls).toBeLessThan(page.statuses.length + 5)
+	})
+
+	it("stops a run whose status line the page answers with the run's end", () => {
+		const h = new Harness({ sliceInstructions: 1000 })
+		const procedures = h.load("excel", main('On Error Resume Next\nDo: Application.StatusBar = "x": Loop'))
+		const page: Page = {
+			answer: message => {
+				const reply: MacroReply = { outcome: "terminated", reason: "hostTime", message: "slow" }
+
+				expect(message.type === "call" && message.call.op).toBe("status")
+
+				return { seq: message.type === "call" ? message.seq : -1, bytes: 10_000, reply }
+			}
+		}
+
+		h.tick = MACRO_RUN_LIMITS.heartbeatIntervalMs
+		h.start(procedureOf(procedures, "Main"), SHEET_INIT)
+
+		const { result } = h.finish(page)
+
+		expect(result.outcome).toBe("terminated")
+		expect(result.termination).toBe("hostTime")
+	})
+
 	it("posts no heartbeat while the clock has not reached the interval", () => {
 		const h = new Harness({ instructions: 100_000, sliceInstructions: 1000 })
 		const procedures = h.load("excel", LOOP)

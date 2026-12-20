@@ -86,6 +86,9 @@ export interface PdfDocument<S = unknown> {
 	// The optional content groups' visibility (a new config per call), for rendering and the layers list. pdf.js's
 	// documents only.
 	getOptionalContentConfig?(params?: { readonly intent?: string }): Promise<unknown>
+	// Whether this document is a later revision of `other` (an edit's next state), handing out the same page object for
+	// every page the edits between left alone and a new one for each page they touched.
+	revises?(other: PdfDocument<S>): boolean
 }
 
 export interface PdfLoadingTask<S = unknown> {

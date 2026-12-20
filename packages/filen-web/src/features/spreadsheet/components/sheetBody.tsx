@@ -138,8 +138,9 @@ const LAYER_SHORTCUTS: ReadonlySet<SheetShortcut> = new Set<SheetShortcut>([
 const MAC = isMacPlatform()
 
 // The bundled fonts cell text draws in where the fonts a workbook names are not installed (Carlito for Calibri, …),
-// fetched once a sheet first uses one.
-const SHEET_FONTS = fetchFontAssets(OFFICE_FONT_URLS)
+// fetched once a sheet first uses one. Nothing is kept here: the page's faces load each file once and hand its bytes
+// to the FontFace it registers.
+const SHEET_FONTS = fetchFontAssets(OFFICE_FONT_URLS, { cache: false })
 
 // The sheet tabs' commands the keyboard asks for (sheetTabs.tsx takes them).
 type TabShortcut =
@@ -193,10 +194,8 @@ export interface SheetBodyProps {
 	fileBytes?: Uint8Array | undefined
 	// The drive file's uuid a consent to its macros may be remembered under; null or absent for none.
 	macroFileUuid?: string | null | undefined
-	// A save the user asks for ([Keep changes] after a macro); true when one started.
-	onSave?: (() => boolean) | undefined
-	// A save is in flight.
-	saving?: boolean | undefined
+	// A save the user asks for ([Keep changes] after a macro), resolved with whether it stored the file once it ended.
+	requestSave?: (() => Promise<boolean>) | undefined
 }
 
 // The features whose menu groups are about a chartsheet's chart (the others' are about cells, which it has none of).
@@ -223,8 +222,7 @@ export function SheetBody({
 	encryptedFile,
 	fileBytes,
 	macroFileUuid,
-	onSave,
-	saving
+	requestSave
 }: SheetBodyProps) {
 	const { t } = useTranslation(["preview", "common"])
 	const downloadable = usePreviewDownloadable()
@@ -384,10 +382,9 @@ export function SheetBody({
 		fileUuid: macroFileUuid ?? null,
 		refusalText: refusal => t(refusalKey(refusal, kind)),
 		container: containerRef,
-		requestSave: onSave,
-		saving: saving === true,
+		requestSave,
 		dirty,
-		neverEditable
+		readOnly: !mayEdit
 	})
 	const macroRun = macros.run
 
@@ -458,7 +455,6 @@ export function SheetBody({
 		return {
 			bytes: result.bytes,
 			commit: () => {
-				macros.saved()
 				handle.session.markSaved(result.version).then(
 					state => {
 						model.apply({ state, patches: [], invalidated: [], layouts: [] })

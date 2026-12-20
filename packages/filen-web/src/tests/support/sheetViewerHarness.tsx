@@ -2,6 +2,7 @@ import { expect, vi } from "vitest"
 import type { ReactElement } from "react"
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { inThreadSheetHost } from "@filen/office/dom/sheet"
+import type { SheetId, SheetSessionApi, SheetWritability } from "@filen/office/core/sheet"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { preview } from "@/locales/en/preview"
 
@@ -25,15 +26,129 @@ export function previewBytesMock(): object {
 	return { usePreviewBytes: () => ({ status: "success", bytes: sheetBytes.current, refetch: () => undefined }) }
 }
 
+// What the latest opened session still has under way: calls not yet answered, sheets not yet parsed, a proof or an
+// engine build started and not finished.
+interface SheetActivity {
+	pending: number
+	readonly unready: Set<SheetId>
+	intent: boolean
+	// null until the session first tells it.
+	writability: SheetWritability["state"] | null
+	engine: "building" | "ready" | "failed" | null
+}
+
+let activity: SheetActivity | null = null
+
+// The session as a plain object (as the worker host hands it out), counting the calls it has not answered yet.
+function trackedSession(session: SheetSessionApi, tracked: SheetActivity): SheetSessionApi {
+	const wrapper: Record<string, unknown> = {}
+	const names = new Set<string>()
+
+	for (let proto: object | null = session; proto !== null && proto !== Object.prototype; proto = Reflect.getPrototypeOf(proto)) {
+		for (const name of Object.getOwnPropertyNames(proto)) {
+			if (name !== "constructor") names.add(name)
+		}
+	}
+
+	for (const name of names) {
+		const member: unknown = Reflect.get(session, name)
+
+		if (typeof member !== "function") continue
+
+		wrapper[name] = (...args: unknown[]) => {
+			if (name === "intent") tracked.intent = true
+
+			const result: unknown = Reflect.apply(member, session, args)
+
+			if (result instanceof Promise) {
+				tracked.pending++
+				void result.then(
+					() => {
+						tracked.pending--
+					},
+					() => {
+						tracked.pending--
+					}
+				)
+			}
+
+			return result
+		}
+	}
+
+	return wrapper as unknown as SheetSessionApi
+}
+
 // One in-thread host for the file, opening every workbook the viewer asks for.
 export function sheetHostsMock(actual: object): object {
 	const host = inThreadSheetHost()
 
 	return {
 		...actual,
-		openSheet: (source: Uint8Array, options: Parameters<typeof host.open>[1], onEvent: Parameters<typeof host.open>[2]) =>
-			host.open(source, options, onEvent)
+		openSheet: async (source: Uint8Array, options: Parameters<typeof host.open>[1], onEvent: Parameters<typeof host.open>[2]) => {
+			const tracked: SheetActivity = { pending: 0, unready: new Set(), intent: false, writability: null, engine: null }
+
+			activity = tracked
+
+			// A sheet parsed before the open answers is never counted as unparsed.
+			const parsed = new Set<SheetId>()
+			const result = await host.open(source, options, event => {
+				switch (event.type) {
+					case "sheetReady":
+						parsed.add(event.sheet.id)
+						tracked.unready.delete(event.sheet.id)
+						break
+					case "writability":
+						tracked.writability = event.writability.state
+						break
+					case "engine":
+						tracked.engine = event.state
+						break
+					default:
+						break
+				}
+
+				onEvent(event)
+			})
+
+			if (result.kind !== "opened") return result
+
+			for (const sheet of result.info.sheets) {
+				if (!sheet.ready && !parsed.has(sheet.id)) tracked.unready.add(sheet.id)
+			}
+
+			// A verdict heard before the open answered is newer than the opening's info.
+			tracked.writability ??= result.info.writability.state
+
+			return { ...result, session: trackedSession(result.session, tracked) }
+		}
 	}
+}
+
+// What keeps the latest session from being settled; empty once it is.
+function unsettled(): string[] {
+	if (activity === null) return ["nothing opened"]
+
+	const reasons: string[] = []
+
+	if (activity.pending > 0) reasons.push(`${String(activity.pending)} calls unanswered`)
+	if (activity.unready.size > 0) reasons.push(`sheets ${[...activity.unready].join(", ")} not parsed`)
+	if (activity.intent && (activity.writability === null || activity.writability === "unproven" || activity.writability === "checking"))
+		reasons.push("proof under way")
+	if (activity.engine === "building") reasons.push("engine building")
+
+	return reasons
+}
+
+// Resolves once the latest session has nothing under way and React has committed what it answered: no call
+// unanswered, every sheet parsed, the proof and the engine finished once started.
+export async function settleSheet(): Promise<void> {
+	await waitFor(() => {
+		expect(unsettled()).toEqual([])
+	})
+	await act(async () => {
+		await Promise.resolve()
+	})
 }
 
 // jsdom draws no canvas: the grid sees no context. For each test's beforeEach (restoreMocks undoes the spy).

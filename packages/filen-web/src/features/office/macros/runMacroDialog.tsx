@@ -1,4 +1,5 @@
 import { useState } from "react"
+import { Trans, useTranslation } from "react-i18next"
 import type { MacroProcedureInfo } from "@filen/office/core/macros/bridge/protocol"
 import type { MacroEventBinding, MacroModule, MacroModuleKind } from "@filen/office/core/macros/types"
 import { cn } from "@filen/shared"
@@ -7,6 +8,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input"
 import { MacroQualifiedName, MacroText } from "@/features/office/macros/macroBanner"
 import { isMacroEventProcedure, macroEventKeys } from "@/features/office/macros/macroUi.logic"
+import type { PreviewKey } from "@/lib/i18n"
 
 // The Run Macro list, Excel's Alt+F8. It lists the procedures the sandbox can
 // start: public, parameterless Subs of standard modules, and Module.Sub of document modules. Event procedures
@@ -66,11 +68,12 @@ export interface RunMacroDialogProps {
 	// ODF event bindings: their procedures are event procedures too.
 	events?: readonly MacroEventBinding[]
 	// Why nothing can start now (the previous run's prompt is unanswered), or undefined.
-	blockedReason?: string
+	blockedReason?: PreviewKey
 	onRun: (procedure: MacroProcedureInfo) => void
 }
 
 export function RunMacroDialog({ open, onOpenChange, procedures, modules, events, blockedReason, onRun }: RunMacroDialogProps) {
+	const { t } = useTranslation("preview")
 	const [selected, setSelected] = useState<number | null>(null)
 	const [filter, setFilter] = useState("")
 	// The event procedure waiting for its confirm.
@@ -150,10 +153,17 @@ export function RunMacroDialog({ open, onOpenChange, procedures, modules, events
 						/>
 						{reason !== undefined && (
 							<span className="text-xs text-muted-foreground">
-								{"Can't run: "}
-								<MacroText
-									text={reason}
-									field="status"
+								<Trans
+									t={t}
+									i18nKey="previewOfficeMacroRunListCannotRun"
+									components={{
+										reason: (
+											<MacroText
+												text={reason}
+												field="status"
+											/>
+										)
+									}}
 								/>
 							</span>
 						)}
@@ -176,14 +186,12 @@ export function RunMacroDialog({ open, onOpenChange, procedures, modules, events
 				{confirming === null ? (
 					<>
 						<DialogHeader>
-							<DialogTitle>Run macro</DialogTitle>
-							<DialogDescription>
-								Macros run only when you start them. You can keep or undo their changes afterwards.
-							</DialogDescription>
+							<DialogTitle>{t("previewOfficeMacroRunListTitle")}</DialogTitle>
+							<DialogDescription>{t("previewOfficeMacroRunListBody")}</DialogDescription>
 						</DialogHeader>
 						<Input
-							aria-label="Filter macros"
-							placeholder="Filter"
+							aria-label={t("previewOfficeMacroRunListFilterLabel")}
+							placeholder={t("previewOfficeMacroRunListFilter")}
 							value={filter}
 							onChange={event => {
 								setFilter(event.target.value)
@@ -191,31 +199,33 @@ export function RunMacroDialog({ open, onOpenChange, procedures, modules, events
 						/>
 						<div
 							role="listbox"
-							aria-label="Macros"
+							aria-label={t("previewOfficeMacroBannerLabel")}
 							className="flex max-h-72 flex-col gap-2 overflow-y-auto"
 						>
-							{regular.length > 0 && renderGroup("Macros", regular)}
-							{eventRows.length > 0 && renderGroup("Event procedures (never run automatically)", eventRows)}
-							{visible.length === 0 && <p className="px-2 py-1 text-muted-foreground">No macros to run.</p>}
+							{regular.length > 0 && renderGroup(t("previewOfficeMacroBannerLabel"), regular)}
+							{eventRows.length > 0 && renderGroup(t("previewOfficeMacroRunListEvents"), eventRows)}
+							{visible.length === 0 && (
+								<p className="px-2 py-1 text-muted-foreground">{t("previewOfficeMacroRunListEmpty")}</p>
+							)}
 							{matching.length > visible.length && (
 								<p className="px-2 py-1 text-xs text-muted-foreground">
-									{`Showing ${String(visible.length)} of ${String(matching.length)}. Filter to find others.`}
+									{t("previewOfficeMacroRunListShowing", { shown: visible.length, total: matching.length })}
 								</p>
 							)}
 						</div>
-						{blockedReason !== undefined && <p className="text-muted-foreground">{blockedReason}</p>}
+						{blockedReason !== undefined && <p className="text-muted-foreground">{t(blockedReason)}</p>}
 						<DialogFooter>
 							<Button
 								variant="outline"
 								onClick={close}
 							>
-								Cancel
+								{t("previewOfficeMacroCancel")}
 							</Button>
 							<Button
 								disabled={!runnable}
 								onClick={start}
 							>
-								Run
+								{t("previewOfficeMacroRun")}
 							</Button>
 						</DialogFooter>
 					</>
@@ -223,13 +233,15 @@ export function RunMacroDialog({ open, onOpenChange, procedures, modules, events
 					<>
 						<DialogHeader>
 							<DialogTitle>
-								{"Run "}
-								<MacroQualifiedName parts={[confirming.procedure.module, confirming.procedure.name]} />?
+								<Trans
+									t={t}
+									i18nKey="previewOfficeMacroRunConfirmTitle"
+									components={{
+										name: <MacroQualifiedName parts={[confirming.procedure.module, confirming.procedure.name]} />
+									}}
+								/>
 							</DialogTitle>
-							<DialogDescription>
-								This is an event procedure. Office may run it on its own, for example when the file opens; Filen never does.
-								It runs now only because you chose it.
-							</DialogDescription>
+							<DialogDescription>{t("previewOfficeMacroRunEventBody")}</DialogDescription>
 						</DialogHeader>
 						<DialogFooter>
 							<Button
@@ -239,14 +251,14 @@ export function RunMacroDialog({ open, onOpenChange, procedures, modules, events
 									setConfirming(null)
 								}}
 							>
-								Back
+								{t("previewOfficeMacroBack")}
 							</Button>
 							<Button
 								onClick={() => {
 									run(confirming)
 								}}
 							>
-								Run
+								{t("previewOfficeMacroRun")}
 							</Button>
 						</DialogFooter>
 					</>

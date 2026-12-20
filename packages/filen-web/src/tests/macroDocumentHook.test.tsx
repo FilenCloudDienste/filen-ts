@@ -2,6 +2,7 @@
 import { isValidElement, type ReactNode } from "react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react"
+import type { MacroEventBinding } from "@filen/office/core/macros/types"
 import type { MacroInspection } from "@filen/office/dom/macros/inspect"
 import type { MacroBannerProps } from "@/features/office/macros/macroBanner"
 import {
@@ -12,6 +13,8 @@ import {
 	type MacroDocumentOptions,
 	type MacroDocumentRead
 } from "@/features/office/macros/useMacroDocument"
+import { RunMacroDialog, type RunMacroDialogProps } from "@/features/office/macros/runMacroDialog"
+import { preview } from "@/locales/en/preview"
 
 // The macro document hook as a host uses it: whether the document's macros are shown by the banner (else the host's own
 // note says so), and the project read again before the next Enable once a save moved the file, a failed read left to
@@ -21,7 +24,8 @@ const mocks = vi.hoisted(() => ({
 	inspect: vi.fn(),
 	findRefusals: vi.fn(),
 	toastError: vi.fn(),
-	saved: vi.fn()
+	saved: vi.fn(),
+	opened: vi.fn()
 }))
 
 const DIGEST = "a".repeat(64)
@@ -33,8 +37,28 @@ vi.mock("@/features/office/macros/findings", () => ({
 	findMacroRefusals: mocks.findRefusals,
 	macroModuleInputs: () => []
 }))
+const IDLE_RUN = Object.freeze({ phase: "idle" })
+
+vi.mock("@/features/office/macros/sandboxHost", () => ({
+	MacroSandboxHost: class {
+		readonly dispose = vi.fn()
+	}
+}))
+vi.mock("@/features/office/macros/runController", async () => ({
+	...(await vi.importActual<typeof import("@/features/office/macros/runController")>("@/features/office/macros/runController")),
+	MacroRunController: class {
+		readonly subscribe = () => () => undefined
+		readonly getSnapshot = () => IDLE_RUN
+		blockedReason(): undefined {
+			return undefined
+		}
+		readonly setEnabled = vi.fn()
+		readonly dispose = vi.fn()
+	}
+}))
 vi.mock("@/features/office/macros/consent", () => ({
 	openMacroConsent: (_fileUuid: string | null, projectDigest: string | null) => ({
+		opened: mocks.opened(projectDigest) as unknown,
 		enabled: false,
 		remembered: false,
 		canRemember: false,
@@ -84,6 +108,7 @@ beforeEach(() => {
 	mocks.findRefusals.mockResolvedValue([])
 	mocks.saved.mockReset()
 	mocks.saved.mockResolvedValue(undefined)
+	mocks.opened.mockReset()
 })
 
 afterEach(cleanup)
@@ -127,7 +152,7 @@ describe("Enable after a save moved the file", () => {
 			await Promise.resolve()
 		})
 		await waitFor(() => {
-			expect(mocks.toastError).toHaveBeenCalledWith(MACRO_REREAD_FAILED_MESSAGE)
+			expect(mocks.toastError).toHaveBeenCalledWith(preview[MACRO_REREAD_FAILED_MESSAGE])
 		})
 		expect(mocks.findRefusals).not.toHaveBeenCalled()
 		expect(mocks.saved).not.toHaveBeenCalled()
@@ -144,6 +169,89 @@ describe("Enable after a save moved the file", () => {
 		})
 		expect(read.mock.calls.length).toBe(reads + 1)
 		expect(mocks.saved).toHaveBeenCalledWith("second", DIGEST)
+	})
+})
+
+describe("Enable after a save, when the editor closes meanwhile", () => {
+	it("stops the inspection and opens nothing for the closed editor", async () => {
+		mocks.inspect.mockResolvedValue(PROJECT)
+
+		const read = vi.fn((): Promise<MacroDocumentRead | null> => Promise.resolve(BYTES))
+		const { result, rerender, unmount } = renderHook(({ uuid }: { readonly uuid: string }) => useMacroDocument(options(read, uuid)), {
+			initialProps: { uuid: "first" }
+		})
+
+		await inspected(result)
+		rerender({ uuid: "second" })
+		expect(mocks.opened).toHaveBeenCalledTimes(1)
+
+		// The saved file carries another project, and its inspection is still running when the editor closes.
+		let finish = (_inspection: MacroInspection): void => undefined
+		let signal: AbortSignal | undefined
+
+		mocks.inspect.mockImplementationOnce(
+			(_input: unknown, init: { readonly signal: AbortSignal }) =>
+				new Promise<MacroInspection>(resolve => {
+					signal = init.signal
+					finish = resolve
+				})
+		)
+		await act(async () => {
+			bannerProps(result.current.banner).onEnable()
+			await Promise.resolve()
+		})
+		await waitFor(() => {
+			expect(signal).toBeDefined()
+		})
+		unmount()
+		expect(signal?.aborted).toBe(true)
+
+		await act(async () => {
+			finish({ ...PROJECT, projectDigest: "b".repeat(64) } as MacroInspection)
+			await Promise.resolve()
+		})
+		expect(mocks.opened).toHaveBeenCalledTimes(1)
+		expect(mocks.findRefusals).not.toHaveBeenCalled()
+	})
+})
+
+describe("the Run list of a readable project", () => {
+	it("gets the project's document event bindings, so a bound Basic handler lists as an event procedure", async () => {
+		const events: readonly MacroEventBinding[] = [
+			{ event: "OnLoad", library: "Standard", module: "Module1", procedure: "OnDocLoad", location: "document", trigger: false }
+		]
+
+		mocks.inspect.mockResolvedValue({
+			kind: "project",
+			project: { readable: true, language: "basic", name: "Standard", modules: [], scripts: [], events },
+			projectDigest: DIGEST,
+			signature: { state: "none" },
+			stomped: false,
+			xlm: NO_XLM
+		})
+
+		const document: MacroDocumentOptions = {
+			projectHost: "basic",
+			fileName: "Text.odt",
+			fileUuid: null,
+			read: () => Promise.resolve(BYTES),
+			adapter: {} as unknown as MacroDocumentOptions["adapter"]
+		}
+		const { result } = renderHook(() => useMacroDocument(document))
+
+		await inspected(result)
+
+		const dialogs = result.current.dialogs
+
+		if (!isValidElement<{ children: ReactNode }>(dialogs)) throw new Error("no dialogs")
+
+		const list = ([] as ReactNode[])
+			.concat(dialogs.props.children)
+			.find(child => isValidElement(child) && child.type === RunMacroDialog)
+
+		if (!isValidElement<RunMacroDialogProps>(list)) throw new Error("no Run list")
+
+		expect(list.props.events).toBe(events)
 	})
 })
 

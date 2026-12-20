@@ -1,9 +1,11 @@
+import type { TFunction } from "i18next"
 import type { MacroInspection } from "@filen/office/dom/macros/inspect"
 import type { MacroProcedureInfo } from "@filen/office/core/macros/bridge/protocol"
 import type { MacroRefusalKind } from "@filen/office/core/macros/lang/bytecode"
 import type { MacroTerminationReason } from "@filen/office/core/macros/lang/errors"
 import type { MacroRefusalCount, MacroRunResult } from "@filen/office/core/macros/lang/vm"
 import type { MacroEventBinding, MacroLanguage, MacroModuleKind, MacroSignatureState } from "@filen/office/core/macros/types"
+import type { PreviewKey } from "@/lib/i18n"
 
 // The macro UI's pure parts: the banner model, the fixed labels, the run outcome
 // and refusal summaries, the MsgBox button sets and the event-procedure classifier. Kept out of the component files so
@@ -24,17 +26,17 @@ export const MACRO_LANGUAGE_LABELS: Readonly<Record<MacroLanguage, string>> = Ob
 })
 
 // None of these ever names a publisher.
-export const MACRO_SIGNATURE_LABELS: Readonly<Record<MacroSignatureState, string>> = Object.freeze({
-	unsigned: "unsigned",
-	valid: "signed",
-	weak: "signed (weak)",
-	certificateProblem: "signed (certificate expired or not for code signing)",
-	invalid: "signature broken",
-	unverifiable: "signed (cannot check)",
-	notVerified: "signed (not verified)"
+export const MACRO_SIGNATURE_LABELS: Readonly<Record<MacroSignatureState, PreviewKey>> = Object.freeze({
+	unsigned: "previewOfficeMacroSignatureUnsigned",
+	valid: "previewOfficeMacroSignatureValid",
+	weak: "previewOfficeMacroSignatureWeak",
+	certificateProblem: "previewOfficeMacroSignatureCertificateProblem",
+	invalid: "previewOfficeMacroSignatureInvalid",
+	unverifiable: "previewOfficeMacroSignatureUnverifiable",
+	notVerified: "previewOfficeMacroSignatureNotVerified"
 })
 
-export const MACRO_STOMPING_WARNING = "The code shown may not be what Microsoft Office would run."
+export const MACRO_STOMPING_WARNING: PreviewKey = "previewOfficeMacroStompingWarning"
 
 export interface MacroBannerModel {
 	readonly state: MacroBannerState
@@ -49,21 +51,23 @@ export interface MacroBannerModel {
 }
 
 // "VBA, signed", "LibreOffice Basic, signed (not verified)".
-export function macroProjectDescriptor(language: MacroLanguage, signature: MacroSignatureState): string {
-	return `${MACRO_LANGUAGE_LABELS[language]}, ${MACRO_SIGNATURE_LABELS[signature]}`
+export function macroProjectDescriptor(t: TFunction<"preview">, language: MacroLanguage, signature: MacroSignatureState): string {
+	return t("previewOfficeMacroDescriptor", { language: MACRO_LANGUAGE_LABELS[language], signature: t(MACRO_SIGNATURE_LABELS[signature]) })
 }
 
-const XLM_ALSO = " It also has Excel 4.0 macros, which can't be run."
-
 // The banner for a document's inspection and consent, or null when the file has no macros at all.
-export function macroBannerModel(inspection: MacroInspection, consent: MacroBannerConsent): MacroBannerModel | null {
+export function macroBannerModel(
+	t: TFunction<"preview">,
+	inspection: MacroInspection,
+	consent: MacroBannerConsent
+): MacroBannerModel | null {
 	const xlm = inspection.xlm
 
 	if (inspection.kind === "none") {
 		if (xlm.kind === "found") {
 			return {
 				state: "xlmOnly",
-				message: "This file contains Excel 4.0 macros, which can't be run.",
+				message: t("previewOfficeMacroBannerXlmOnly"),
 				stomped: false,
 				viewable: true,
 				warning: false
@@ -73,7 +77,7 @@ export function macroBannerModel(inspection: MacroInspection, consent: MacroBann
 		if (xlm.kind === "unreadable") {
 			return {
 				state: "unreadable",
-				message: "This file contains macros (unreadable).",
+				message: t("previewOfficeMacroBannerUnreadable"),
 				stomped: false,
 				viewable: false,
 				warning: true
@@ -86,7 +90,7 @@ export function macroBannerModel(inspection: MacroInspection, consent: MacroBann
 	if (inspection.kind === "unreadable") {
 		return {
 			state: "unreadable",
-			message: "This file contains macros (unreadable).",
+			message: t("previewOfficeMacroBannerUnreadable"),
 			stomped: false,
 			viewable: xlm.kind === "found",
 			warning: true
@@ -99,22 +103,23 @@ export function macroBannerModel(inspection: MacroInspection, consent: MacroBann
 	if (!project.readable) {
 		return {
 			state: "unreadable",
-			message: "This file contains macros (unreadable).",
+			message: t("previewOfficeMacroBannerUnreadable"),
 			stomped,
 			viewable: xlm.kind === "found",
 			warning: true
 		}
 	}
 
-	const descriptor = macroProjectDescriptor(project.language, signature.state)
-	const also = xlm.kind === "found" ? XLM_ALSO : ""
+	const descriptor = macroProjectDescriptor(t, project.language, signature.state)
+	// The Excel 4.0 sentence, added after the banner's own.
+	const also = (sentence: string): string => (xlm.kind === "found" ? `${sentence} ${t("previewOfficeMacroBannerXlmAlso")}` : sentence)
 	const runnable = project.modules.some(module => module.source !== undefined)
 
 	if (!runnable) {
 		if (project.scripts.length > 0) {
 			return {
 				state: "scriptsOnly",
-				message: `This file contains scripts (Python, JavaScript or BeanShell), which can't be run.${also}`,
+				message: also(t("previewOfficeMacroBannerScriptsOnly")),
 				stomped,
 				viewable: true,
 				warning
@@ -124,7 +129,7 @@ export function macroBannerModel(inspection: MacroInspection, consent: MacroBann
 		if (xlm.kind === "found") {
 			return {
 				state: "xlmOnly",
-				message: "This file contains Excel 4.0 macros, which can't be run.",
+				message: t("previewOfficeMacroBannerXlmOnly"),
 				stomped,
 				viewable: true,
 				warning
@@ -134,7 +139,7 @@ export function macroBannerModel(inspection: MacroInspection, consent: MacroBann
 		// Only protected or linked libraries, or dialogs: there is nothing to show or run.
 		return {
 			state: "unreadable",
-			message: `This file contains macros (${descriptor}, unreadable).`,
+			message: t("previewOfficeMacroBannerUnreadableProject", { descriptor }),
 			stomped,
 			viewable: true,
 			warning: true
@@ -144,7 +149,7 @@ export function macroBannerModel(inspection: MacroInspection, consent: MacroBann
 	if (consent === "off") {
 		return {
 			state: "disabled",
-			message: `This file contains macros (${descriptor}). Disabled.${also}`,
+			message: also(t("previewOfficeMacroBannerDisabled", { descriptor })),
 			stomped,
 			viewable: true,
 			warning
@@ -153,10 +158,11 @@ export function macroBannerModel(inspection: MacroInspection, consent: MacroBann
 
 	return {
 		state: consent === "remembered" ? "enabledRemembered" : "enabledSession",
-		message:
+		message: also(
 			consent === "remembered"
-				? `Macros enabled for this file (${descriptor}).${also}`
-				: `Macros enabled for this file until it is closed (${descriptor}).${also}`,
+				? t("previewOfficeMacroBannerEnabledRemembered", { descriptor })
+				: t("previewOfficeMacroBannerEnabledSession", { descriptor })
+		),
 		stomped,
 		viewable: true,
 		warning
@@ -166,37 +172,37 @@ export function macroBannerModel(inspection: MacroInspection, consent: MacroBann
 // ---------------------------------------------------------------------------------------------------------------
 // Run outcome
 
-// What a refused kind is, singular and plural, for "Blocked: 3 attempts to use files, 1 outside object".
-const REFUSAL_PHRASES: Readonly<Record<MacroRefusalKind, readonly [one: string, many: string]>> = Object.freeze({
-	declare: ["Windows API call", "Windows API calls"],
-	os: ["attempt to run a program or use the system", "attempts to run programs or use the system"],
-	files: ["attempt to use files", "attempts to use files"],
-	registry: ["attempt to use the registry", "attempts to use the registry"],
-	com: ["outside object (such as a network or file object)", "outside objects (such as network or file objects)"],
-	documents: ["attempt to open another document", "attempts to open other documents"],
-	links: ["link or network attempt", "link or network attempts"],
-	lifecycle: ["attempt to save, print or close", "attempts to save, print or close"],
-	selfModification: ["attempt to change its own code", "attempts to change its own code"],
-	forms: ["form or control", "forms or controls"]
-})
+// What a refused kind is, counted, for "Blocked: 3 attempts to use files, 1 outside object" (plural keys).
+const REFUSAL_PHRASES = Object.freeze({
+	declare: "previewOfficeMacroBlockedDeclare",
+	os: "previewOfficeMacroBlockedOs",
+	files: "previewOfficeMacroBlockedFiles",
+	registry: "previewOfficeMacroBlockedRegistry",
+	com: "previewOfficeMacroBlockedCom",
+	documents: "previewOfficeMacroBlockedDocuments",
+	links: "previewOfficeMacroBlockedLinks",
+	lifecycle: "previewOfficeMacroBlockedLifecycle",
+	selfModification: "previewOfficeMacroBlockedSelfModification",
+	forms: "previewOfficeMacroBlockedForms"
+} as const satisfies Record<MacroRefusalKind, string>)
 
 // What a refused kind is, as a heading for the consent dialog's list of what the code tries to do.
-export const MACRO_REFUSAL_LABELS: Readonly<Record<MacroRefusalKind, string>> = Object.freeze({
-	declare: "Windows API calls (Declare)",
-	os: "Running programs or using the system",
-	files: "Files on your device",
-	registry: "The Windows registry",
-	com: "Outside objects (network, files, other programs)",
-	documents: "Other documents",
-	links: "Links and network addresses",
-	lifecycle: "Saving, printing or closing",
-	selfModification: "Changing its own code",
-	forms: "Forms and controls"
+export const MACRO_REFUSAL_LABELS: Readonly<Record<MacroRefusalKind, PreviewKey>> = Object.freeze({
+	declare: "previewOfficeMacroRefusalDeclare",
+	os: "previewOfficeMacroRefusalOs",
+	files: "previewOfficeMacroRefusalFiles",
+	registry: "previewOfficeMacroRefusalRegistry",
+	com: "previewOfficeMacroRefusalCom",
+	documents: "previewOfficeMacroRefusalDocuments",
+	links: "previewOfficeMacroRefusalLinks",
+	lifecycle: "previewOfficeMacroRefusalLifecycle",
+	selfModification: "previewOfficeMacroRefusalSelfModification",
+	forms: "previewOfficeMacroRefusalForms"
 })
 
 // "Blocked: 3 attempts to use files, 1 outside object", or null when nothing was refused. Counts are summed per kind,
 // in the order kinds are first refused; no name (attacker text) is part of it.
-export function macroRefusalSummary(refusals: readonly MacroRefusalCount[]): string | null {
+export function macroRefusalSummary(t: TFunction<"preview">, refusals: readonly MacroRefusalCount[]): string | null {
 	const totals = new Map<MacroRefusalKind, number>()
 
 	for (const refusal of refusals) {
@@ -212,48 +218,46 @@ export function macroRefusalSummary(refusals: readonly MacroRefusalCount[]): str
 	const parts: string[] = []
 
 	for (const [kind, count] of totals) {
-		const [one, many] = REFUSAL_PHRASES[kind]
-
-		parts.push(`${String(count)} ${count === 1 ? one : many}`)
+		parts.push(t(REFUSAL_PHRASES[kind], { count }))
 	}
 
-	return `Blocked: ${parts.join(", ")}`
+	return t("previewOfficeMacroBlocked", { list: parts.join(", ") })
 }
 
-const TERMINATION_TEXT: Readonly<Record<MacroTerminationReason, string>> = Object.freeze({
-	instructions: "This macro was stopped: it ran too long.",
-	busy: "This macro was stopped: it ran too long.",
-	hostTime: "This macro was stopped: it ran too long.",
-	watchdog: "This macro was stopped: it stopped responding.",
-	memory: "This macro was stopped: it used too much memory.",
-	hostBudget: "This macro was stopped: it asked the document for too much.",
-	dialogs: "This macro was stopped: it showed too many messages.",
-	protocol: "This macro was stopped: it broke the sandbox's rules.",
-	stop: "You stopped the macro.",
-	stopStatement: "The macro stopped at a Stop statement.",
-	compileError: "The macro could not run: its module has an error.",
-	internal: "This macro was stopped by an internal error."
+const TERMINATION_TEXT: Readonly<Record<MacroTerminationReason, PreviewKey>> = Object.freeze({
+	instructions: "previewOfficeMacroOutcomeTooLong",
+	busy: "previewOfficeMacroOutcomeTooLong",
+	hostTime: "previewOfficeMacroOutcomeTooLong",
+	watchdog: "previewOfficeMacroOutcomeNotResponding",
+	memory: "previewOfficeMacroOutcomeMemory",
+	hostBudget: "previewOfficeMacroOutcomeHostBudget",
+	dialogs: "previewOfficeMacroOutcomeDialogs",
+	protocol: "previewOfficeMacroOutcomeProtocol",
+	stop: "previewOfficeMacroOutcomeUserStop",
+	stopStatement: "previewOfficeMacroOutcomeStopStatement",
+	compileError: "previewOfficeMacroOutcomeCompileError",
+	internal: "previewOfficeMacroOutcomeInternal"
 })
 
 // The fixed sentence of a run's outcome. An error's own text (attacker text) is rendered separately (MacroRunOutcome).
-export function macroRunOutcomeText(result: Pick<MacroRunResult, "outcome" | "error" | "termination">): string {
+export function macroRunOutcomeText(t: TFunction<"preview">, result: Pick<MacroRunResult, "outcome" | "error" | "termination">): string {
 	switch (result.outcome) {
 		case "done":
 		case "end":
-			return "The macro finished."
+			return t("previewOfficeMacroOutcomeFinished")
 		case "error":
 			return result.error === undefined
-				? "The macro stopped with an error."
-				: `The macro stopped with error ${String(result.error.number)}.`
+				? t("previewOfficeMacroOutcomeError")
+				: t("previewOfficeMacroOutcomeErrorNumber", { number: result.error.number })
 		case "terminated":
-			return result.termination === undefined ? "This macro was stopped." : TERMINATION_TEXT[result.termination]
+			return t(result.termination === undefined ? "previewOfficeMacroOutcomeStopped" : TERMINATION_TEXT[result.termination])
 	}
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // MsgBox
 
-export const MACRO_DIALOG_CAPTION = "Message from a macro in this file. Filen never asks for your password here."
+export const MACRO_DIALOG_CAPTION: PreviewKey = "previewOfficeMacroDialogCaption"
 
 // VBA's MsgBox results.
 const VB_OK = 1
@@ -264,14 +268,14 @@ const VB_IGNORE = 5
 const VB_YES = 6
 const VB_NO = 7
 
-export const MSGBOX_BUTTON_LABELS: Readonly<Record<number, string>> = Object.freeze({
-	[VB_OK]: "OK",
-	[VB_CANCEL]: "Cancel",
-	[VB_ABORT]: "Abort",
-	[VB_RETRY]: "Retry",
-	[VB_IGNORE]: "Ignore",
-	[VB_YES]: "Yes",
-	[VB_NO]: "No"
+export const MSGBOX_BUTTON_LABELS: Readonly<Record<number, PreviewKey>> = Object.freeze({
+	[VB_OK]: "previewOfficeMacroButtonOk",
+	[VB_CANCEL]: "previewOfficeMacroButtonCancel",
+	[VB_ABORT]: "previewOfficeMacroButtonAbort",
+	[VB_RETRY]: "previewOfficeMacroButtonRetry",
+	[VB_IGNORE]: "previewOfficeMacroButtonIgnore",
+	[VB_YES]: "previewOfficeMacroButtonYes",
+	[VB_NO]: "previewOfficeMacroButtonNo"
 })
 
 // vbOKOnly … vbRetryCancel, by the low three bits of Buttons.

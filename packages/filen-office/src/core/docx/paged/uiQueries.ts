@@ -351,33 +351,37 @@ export function docxReferenceTargets(editor: PagedEditor): DocxReferenceTargets 
 	const numbered: DocxReferenceParagraph[] = []
 	const notes: DocxReferenceNote[] = []
 	const counts = { footnote: 0, endnote: 0 }
+	const walk = (): void =>
+		doc.descendants((node, pos) => {
+			if (node.type === nodes.note_ref) {
+				const kind = node.attrs["kind"] === "endnote" ? "endnote" : "footnote"
 
-	doc.descendants((node, pos) => {
-		if (node.type === nodes.note_ref) {
-			const kind = node.attrs["kind"] === "endnote" ? "endnote" : "footnote"
+				counts[kind]++
+				notes.push(Object.freeze({ pos, kind, index: counts[kind] }))
 
-			counts[kind]++
-			notes.push(Object.freeze({ pos, kind, index: counts[kind] }))
+				return false
+			}
 
-			return false
-		}
+			if (node.type !== nodes.paragraph) return node.type !== nodes.locked_block && !node.isLeaf
 
-		if (node.type !== nodes.paragraph) return node.type !== nodes.locked_block && !node.isLeaf
+			const heading = headingAt.has(pos)
 
-		const heading = headingAt.has(pos)
+			if (heading || node.attrs["numId"] !== null) {
+				const text = rangeText(doc, pos + 1, pos + node.nodeSize - 1)
+					.replace(/\s+/g, " ")
+					.trim()
+					.slice(0, MAX_REFERENCE_TEXT)
 
-		if (heading || node.attrs["numId"] !== null) {
-			const text = rangeText(doc, pos + 1, pos + node.nodeSize - 1)
-				.replace(/\s+/g, " ")
-				.trim()
-				.slice(0, MAX_REFERENCE_TEXT)
+				if (text !== "") (heading ? headings : numbered).push(Object.freeze({ pos, number: marker(pos), text }))
+			}
 
-			if (text !== "") (heading ? headings : numbered).push(Object.freeze({ pos, number: marker(pos), text }))
-		}
+			// Note references inside the paragraph.
+			return true
+		})
 
-		// Note references inside the paragraph.
-		return true
-	})
+	// The markers of every heading and numbered paragraph: the pages a run at a time, none kept laid out.
+	if (host.pages?.read === undefined) walk()
+	else host.pages.read(walk)
 
 	return {
 		headings,

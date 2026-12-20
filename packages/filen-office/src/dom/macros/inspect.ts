@@ -138,12 +138,32 @@ async function open(source: ByteSource): Promise<Opened> {
 	const opened = await openMacroContainer(source)
 	const { location } = opened
 
+	// No container, or (a flat document too large to read) one whose project cannot be read.
 	if (opened.kind === "none") {
-		return NOTHING
+		return location.kind === "none" ? NOTHING : { location, xlm: NO_XLM, eventParts: [] }
 	}
 
 	if (opened.kind === "cfb") {
 		return { location, xlm: await readXlmBiff(opened.cfb), eventParts: [] }
+	}
+
+	// A flat document carries its event bindings in itself.
+	if (opened.kind === "flat") {
+		if (location.kind !== "located") {
+			return { location, xlm: NO_XLM, eventParts: [] }
+		}
+
+		return opened.document.length > MACRO_PROJECT_LIMITS.odfEventPartBytes
+			? {
+					location: {
+						kind: "unreadable",
+						container: "odf",
+						reason: "The document is larger than the limit for macro event bindings"
+					},
+					xlm: NO_XLM,
+					eventParts: []
+				}
+			: { location, xlm: NO_XLM, eventParts: [opened.document] }
 	}
 
 	const xlm = opened.pkg === undefined ? NO_XLM : await readXlmOoxml(opened.pkg)

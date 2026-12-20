@@ -288,6 +288,7 @@ describe("form fields from either engine", () => {
 			value: "Ham",
 			selected: ["Ham", "Olives"],
 			onState: null,
+			exportValue: null,
 			options: [
 				{ value: "Ham", label: "Ham" },
 				{ value: "Olives", label: "Olives" }

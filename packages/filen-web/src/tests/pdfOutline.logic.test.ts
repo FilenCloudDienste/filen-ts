@@ -1,10 +1,13 @@
 import { describe, expect, it, vi } from "vitest"
 import type { PdfOutlineItem } from "@filen/office/dom/pdf"
 import {
+	carryOutlineState,
 	currentSection,
 	hasChildren,
 	nextSibling,
 	outlineAddPlace,
+	outlineEditedPath,
+	outlineFind,
 	outlineKeyMove,
 	outlineMove,
 	OUTLINE_END,
@@ -164,5 +167,109 @@ describe("editing the outline", () => {
 		expect(outlineAddPlace(READ, 3)).toEqual({ parent: [2], index: 2 })
 		expect(outlineAddPlace(READ, 1)).toEqual({ parent: [], index: 3 })
 		expect(outlineAddPlace([], null)).toEqual({ parent: [], index: OUTLINE_END })
+	})
+})
+
+describe("carrying the tree's state over an edit", () => {
+	const A = item("A", 0, 0)
+	const B = item("B", 0, 1)
+	const B1 = item("B1", 1, 0)
+	const C = item("C", 0, 2)
+
+	it("follows an address through a move, an add and a delete", () => {
+		const down = { kind: "move", path: [1], title: "B", parent: [], index: 2 } as const
+
+		expect([
+			outlineEditedPath([1], down),
+			outlineEditedPath([1, 0], down),
+			outlineEditedPath([2], down),
+			outlineEditedPath([0], down)
+		]).toEqual([[2], [2, 0], [1], [0]])
+		expect(outlineEditedPath([2], { kind: "move", path: [2], title: "C", parent: [1], index: OUTLINE_END })).toEqual([1, OUTLINE_END])
+		expect(outlineEditedPath([2], { kind: "add", title: "N", parent: [], index: 1 })).toEqual([3])
+		expect([outlineEditedPath([1, 0], { kind: "delete", path: [1] }), outlineEditedPath([2], { kind: "delete", path: [1] })]).toEqual([
+			null,
+			[1]
+		])
+	})
+
+	it("finds items by address, OUTLINE_END being the last of a parent's items", () => {
+		expect(outlineFind([A, B, B1, C], [[1, 0], [2], [OUTLINE_END], [1, OUTLINE_END], [5]])).toEqual([2, 3, 3, 2, null])
+	})
+
+	it("keeps the focus on the item moved, so a second move moves it further", () => {
+		const before = [A, B, C]
+		const after = [A, item("C", 0, 1), item("B", 0, 2)]
+		const moved = carryOutlineState(before, after, 1, new Set(), { kind: "move", path: [1], title: "B", parent: [], index: 2 })
+
+		expect(moved.focused).toBe(2)
+		expect(outlineMove(after, moved.focused, "up")).toEqual({ path: [2], was: "B", parent: [], index: 1 })
+	})
+
+	it("keeps collapsed items collapsed across a move, under their new indexes", () => {
+		const before = [A, B, B1, C]
+		const after = [A, item("C", 0, 1), item("B", 0, 2), item("B1", 1, 0)]
+		const moved = carryOutlineState(before, after, 1, new Set([1]), { kind: "move", path: [1], title: "B", parent: [], index: 2 })
+
+		expect(moved).toEqual({ focused: 2, collapsed: new Set([2]) })
+	})
+
+	it("focuses a bookmark added, and the row after a deleted one", () => {
+		const added = [A, item("New", 0, 1), item("B", 0, 2), item("C", 0, 3)]
+
+		expect(carryOutlineState([A, B, C], added, 0, new Set(), { kind: "add", title: " New ", parent: [], index: 1 }).focused).toBe(1)
+		expect(carryOutlineState([A, B, B1, C], [A, item("C", 0, 1)], 1, new Set([1]), { kind: "delete", path: [1] })).toEqual({
+			focused: 1,
+			collapsed: new Set()
+		})
+		expect(carryOutlineState([A, B], [A], 1, new Set(), { kind: "delete", path: [1] }).focused).toBe(0)
+	})
+
+	it("shows the item moved under a collapsed one, expanding it", () => {
+		const A1 = item("A1", 1, 0)
+		const before = [A, A1, B]
+		const indent = outlineMove(before, 2, "in")
+
+		expect(indent).toEqual({ path: [1], was: "B", parent: [0], index: OUTLINE_END })
+
+		const after = [A, A1, item("B", 1, 1)]
+		const moved = carryOutlineState(before, after, 2, new Set([0]), {
+			kind: "move",
+			path: [1],
+			title: "B",
+			parent: [0],
+			index: OUTLINE_END
+		})
+
+		expect(moved).toEqual({ focused: 2, collapsed: new Set() })
+		expect(visibleRows(after, moved.collapsed)).toContain(moved.focused)
+	})
+
+	it("focuses the nearest row shown when the item deleted was after a collapsed one", () => {
+		const A1 = item("A1", 1, 0)
+		const deleted = carryOutlineState([A, A1, B], [A, A1], 2, new Set([0]), { kind: "delete", path: [1] })
+
+		expect(deleted).toEqual({ focused: 0, collapsed: new Set([0]) })
+		expect(visibleRows([A, A1], deleted.collapsed)).toContain(deleted.focused)
+	})
+
+	it("does not follow a refused delete through the next outline read", () => {
+		// The delete of B was refused; the outline read next is a rename of C.
+		const renamed = [A, B, B1, item("D", 0, 2)]
+		const carried = carryOutlineState([A, B, B1, C], renamed, 1, new Set([1]), { kind: "delete", path: [1] })
+
+		expect(carried).toEqual({ focused: 1, collapsed: new Set([1]) })
+	})
+
+	it("keeps items by address where the outline read is not the edit's", () => {
+		const refused = carryOutlineState([A, B, B1, C], [A, B, B1, C], 1, new Set([1]), {
+			kind: "move",
+			path: [1],
+			title: "B",
+			parent: [],
+			index: 7
+		})
+
+		expect(refused).toEqual({ focused: 1, collapsed: new Set([1]) })
 	})
 })

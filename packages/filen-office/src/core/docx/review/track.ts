@@ -1116,14 +1116,41 @@ export function trackedReplace(block: Node, from: number, to: number, session: D
 	return { real: deletion.real, marked: deletion.marked, kept: deletion.kept }
 }
 
+// How the change tracker records deleting [from, to] of `doc` (a replace step's deletion) for `author`: what goes for
+// real (the author's own insertions), what is marked deleted, the paragraphs whose mark, the table rows and the
+// equations deleted whole; whether anything stays, and whether it cannot be recorded (`refused`).
+export interface TrackedDeletion {
+	readonly real: readonly (readonly [number, number])[]
+	readonly marked: readonly (readonly [number, number])[]
+	readonly paragraphs: readonly number[]
+	readonly rows: readonly number[]
+	readonly equations: readonly number[]
+	readonly kept: boolean
+	readonly refused: boolean
+}
+
+export function trackedDeletionOf(doc: Node, from: number, to: number, author: string, session: DocxEditorSession): TrackedDeletion {
+	return classify(doc, from, to, author, session)
+}
+
+// Blocks a transaction built in its tracked form records as deleted whole (positions in its final document): the
+// paragraphs whose mark, the table rows and the equations.
+export interface PrebuiltBlocks {
+	readonly paragraphs: readonly number[]
+	readonly rows: readonly number[]
+	readonly equations: readonly number[]
+}
+
 // Records `tr` (built from `state` in its tracked form, see trackedReplace) as the change tracker's own rewrite:
 // `deleted` and `inserted` ([from, to] pairs of its final document, in the order the tracker records them, the
-// last replace first) are marked as the tracker marks what it records. False without the author's name.
+// last replace first), and `blocks`, are marked as the tracker marks what it records. False without the author's
+// name.
 export function prebuiltTracking(
 	tr: Transaction,
 	session: DocxEditorSession,
 	deleted: readonly number[],
-	inserted: readonly number[]
+	inserted: readonly number[],
+	blocks?: PrebuiltBlocks
 ): boolean {
 	const stamp = revisionStamp(session.context.identity)
 
@@ -1137,8 +1164,13 @@ export function prebuiltTracking(
 
 		return out
 	}
+	const plan = emptyPlan(stamp, session, false, { inserted: ranges(inserted), deleted: ranges(deleted) })
 
-	plans.set(tr, emptyPlan(stamp, session, false, { inserted: ranges(inserted), deleted: ranges(deleted) }))
+	for (const pos of blocks?.paragraphs ?? []) plan.marks.push({ pos, at })
+	for (const pos of blocks?.rows ?? []) plan.rows.push({ pos, at })
+	for (const pos of blocks?.equations ?? []) plan.equations.push({ pos, at })
+
+	plans.set(tr, plan)
 	sessions.set(tr, session)
 	prebuilt.add(tr)
 

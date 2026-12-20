@@ -9,6 +9,7 @@ import { inThreadEditingHost } from "@filen/office/dom/docx/editing"
 import type { DocxEngineEditing } from "../dom/docx/engine"
 import { DocumentEdits } from "../core/docx/paged/index"
 import { TableLayout } from "../core/docx/layout/table"
+import { docxReferenceTargets } from "../core/docx/paged/uiQueries"
 import { buildDocx, p } from "./docxSynthetic"
 import { engineServices } from "./engineFixtures"
 import { LAYOUT_DATE, layOut, readBytes } from "./layoutFixtures"
@@ -497,3 +498,51 @@ for (const rendererRealm of [true, false]) {
 		})
 	})
 }
+
+// One heading (outline level 1, numbered) a page.
+const HEADED = buildDocx({
+	body: Array.from(
+		{ length: 120 },
+		(_, k) =>
+			`<w:p><w:pPr>${k === 0 ? "" : "<w:pageBreakBefore/>"}<w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Heading ${k}</w:t></w:r></w:p>` +
+			p(`Text under heading ${k}`)
+	).join("")
+})
+
+describe("lookups by position over evicted pages", () => {
+	it("tell a paragraph's page from the pages' sources, and read many markers a run of pages at a time", async () => {
+		const { editor } = await pagedEditor(HEADED)
+
+		await settleAll(editor)
+
+		const session = editor.body.session
+		const headings: number[] = []
+
+		session.state.doc.forEach((node, offset) => {
+			if (node.textContent.startsWith("Heading")) headings.push(offset)
+		})
+
+		const located = headings.map(pos => editor.body.geometry.locate(pos + 1, 1)?.page)
+		const targets = docxReferenceTargets(editor)
+
+		expect(editor.pageCount).toBeGreaterThan(100)
+		expect(new Set(located).size).toBe(headings.length)
+
+		editor.setVisible(0, 0)
+		await Promise.resolve()
+
+		const restore = vi.spyOn(editor.layout, "restore")
+		const peek = vi.spyOn(editor.layout, "peekRange")
+
+		// Each heading alone on its page: told without laying a page out.
+		expect(headings.map(pos => editor.body.geometry.pageOf(pos + 1))).toEqual(located)
+		expect(restore).not.toHaveBeenCalled()
+		expect(peek).not.toHaveBeenCalled()
+
+		// The dialog's markers read the evicted pages a run at a time, keeping none.
+		expect(docxReferenceTargets(editor)).toEqual(targets)
+		expect(restore).not.toHaveBeenCalled()
+		expect(peek.mock.calls.length).toBeLessThanOrEqual(Math.ceil(editor.pageCount / 16) + 1)
+		expect(residents(editor, 0, RESIDENT_MARGIN).outside).toEqual([])
+	})
+})

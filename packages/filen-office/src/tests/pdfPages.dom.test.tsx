@@ -1191,6 +1191,84 @@ describe("PdfPages revisions", () => {
 		expect(pageElement(2).querySelector(".text-layer")?.textContent).toBe("edited")
 	})
 
+	it("keeps the find bar's matches, current match and view across a revision, reading only the changed page again", async () => {
+		const reads = vi.fn()
+		const counted = (text: readonly string[]): FakePage => ({
+			...fakePage(text),
+			getTextContent: () => {
+				reads(text)
+
+				return Promise.resolve({ items: textItems(text) })
+			}
+		})
+		const { pdfjs, document: pdf } = fakePdfJs([counted(["beta"]), counted(["alpha"]), counted(["beta"])])
+		const root = createRoot(host)
+
+		roots.push(root)
+		act(() => {
+			root.render(
+				<Revision
+					pdfjs={pdfjs}
+					document={pdf}
+				/>
+			)
+		})
+		await settle()
+		await show(1)
+		await show(2)
+		await show(3)
+		act(() => {
+			latest.viewer?.dispatch({ type: "find.open" })
+			latest.viewer?.dispatch({ type: "find.query", query: "beta" })
+		})
+		await settle()
+		act(() => {
+			latest.viewer?.dispatch({ type: "find.next" })
+		})
+		await settle()
+
+		expect(latest.viewer?.state.find).toMatchObject({ done: true, count: 2, active: 1 })
+		expect(reads).toHaveBeenCalledTimes(3)
+
+		const shown = scrolled.length
+		const edited = counted(["beta beta"])
+		const next: PdfDomDocument = { ...revised(pdf, { 2: edited }), revises: other => other === pdf }
+
+		act(() => {
+			root.render(
+				<Revision
+					pdfjs={pdfjs}
+					document={next}
+				/>
+			)
+		})
+
+		// The old matches stay until the search on the revision completes.
+		expect(latest.viewer?.state.find).toMatchObject({ count: 2, active: 1 })
+
+		await settle()
+
+		// Still the match on page 3, now the fourth.
+		expect(latest.viewer?.state.find).toMatchObject({ done: true, count: 4, active: 3 })
+		expect(reads).toHaveBeenCalledTimes(4)
+		expect(reads).toHaveBeenLastCalledWith(["beta beta"])
+		expect(scrolled.length).toBe(shown)
+
+		// Another document is searched afresh.
+		act(() => {
+			root.render(
+				<Revision
+					pdfjs={pdfjs}
+					document={revised(pdf, {})}
+				/>
+			)
+		})
+		await settle()
+
+		expect(reads).toHaveBeenCalledTimes(7)
+		expect(latest.viewer?.state.find).toMatchObject({ done: true, count: 2 })
+	})
+
 	it("reads the size of a page with no view again from a new document that turned, removed or moved it", async () => {
 		// Page 3 is twice as tall as the rest.
 		const pages = [fakePage(["one"]), fakePage(["two"]), fakePage(["three"], [], 200)]
@@ -1794,6 +1872,65 @@ describe("find", () => {
 		expect(latest.viewer?.state.find).toMatchObject({ done: true, count: 3, active: 2 })
 		await step("find.next")
 		expect(latest.viewer?.state.find).toMatchObject({ done: true, count: 3, active: 0 })
+	})
+
+	it("holds back a revision's partial results while its search runs again, then keeps the current match where it is", async () => {
+		const third = Promise.withResolvers<{ items: unknown[] }>()
+		const { pdfjs, document: pdf } = fakePdfJs([
+			fakePage(["beta"]),
+			fakePage(["beta"]),
+			{ ...fakePage(["beta"]), getTextContent: () => third.promise }
+		])
+		const root = createRoot(host)
+
+		roots.push(root)
+		act(() => {
+			root.render(
+				<Revision
+					pdfjs={pdfjs}
+					document={pdf}
+				/>
+			)
+		})
+		await settle()
+
+		// Every slice is used up at once, and the hand-overs are far enough apart.
+		let now = 0
+
+		vi.spyOn(performance, "now").mockImplementation(() => (now += 1000))
+
+		act(() => {
+			latest.viewer?.dispatch({ type: "find.open" })
+			latest.viewer?.dispatch({ type: "find.query", query: "beta" })
+		})
+		await settle()
+		act(() => {
+			latest.viewer?.dispatch({ type: "find.next" })
+		})
+		await settle()
+		expect(latest.viewer?.state.find).toMatchObject({ done: false, count: 2, active: 1 })
+
+		// The edit removes the match on page 1 while page 3 is still being read.
+		const next: PdfDomDocument = { ...revised(pdf, { 1: fakePage(["gamma"]) }), revises: other => other === pdf }
+
+		act(() => {
+			root.render(
+				<Revision
+					pdfjs={pdfjs}
+					document={next}
+				/>
+			)
+		})
+		await settle()
+
+		// The search run again from page 1 has fewer matches so far: the old ones and the current one stay meanwhile.
+		expect(latest.viewer?.state.find).toMatchObject({ done: false, count: 2, active: 1 })
+
+		third.resolve({ items: [{ str: "beta", hasEOL: false }] })
+		await settle()
+
+		// Still the match on page 2, now the first.
+		expect(latest.viewer?.state.find).toMatchObject({ done: true, count: 2, active: 0 })
 	})
 
 	it("steps Previous to the last match found when every one so far is before the page searched from", async () => {

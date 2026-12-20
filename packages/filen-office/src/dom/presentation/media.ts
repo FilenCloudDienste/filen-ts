@@ -17,6 +17,7 @@ import { commitInsertedImages, insertedImagesAdded } from "../../core/presentati
 import type { FileLike, InsertedMedia } from "../../core/presentation/edit/ops"
 import type { Deck, MediaRef, ShapeNode, SlideRef } from "../../core/presentation/model"
 import type { CallSignal, EngineSession } from "./engine"
+import { isFlatOdpDeck } from "./engine/open/odp"
 import { pptxParts } from "./engine/open/pptx"
 import { viewParts } from "./engine/view"
 import { pruneCommitted } from "./prune"
@@ -522,6 +523,9 @@ export async function registerMedia(
 	slicing: Slicing,
 	signal: CallSignal
 ): Promise<InsertedMedia | MediaRefusal> {
+	// Refused before a byte is read: a flat document's saves could not write it (core/odp/flat.ts).
+	if (isFlatOdpDeck(session.deck)) return refusal("unsupported")
+
 	const state = stateOf(session)
 	const reader = insertedReader(session, source)
 

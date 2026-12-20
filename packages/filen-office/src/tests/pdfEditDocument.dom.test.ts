@@ -31,13 +31,33 @@ interface Drawn {
 	readonly at: readonly [number, number]
 }
 
-function fakeEngine(): { readonly engine: PdfEditEngine; readonly calls: string[]; readonly tiles: unknown[] } {
+function fakeEngine(): {
+	readonly engine: PdfEditEngine
+	readonly calls: string[]
+	readonly tiles: unknown[]
+	readonly asked: unknown[]
+} {
 	const calls: string[] = []
 	const tiles: unknown[] = []
+	const asked: unknown[] = []
 	const call = (op: string, args: unknown): Promise<unknown> => {
 		calls.push(op)
 
-		if (op === "pages") return Promise.resolve([{ width: 595, height: 842, label: "1" }])
+		if (op === "pages") {
+			const from = Number(Reflect.get(args as object, "from"))
+			const count = Number(Reflect.get(args as object, "count"))
+
+			asked.push([from, count])
+
+			// A 2-page document unless a test reads further.
+			return Promise.resolve(
+				Array.from({ length: Math.max(0, Math.min(count, 2_000 - from)) }, (_, index) => ({
+					width: 595,
+					height: 842,
+					label: String(from + index + 1)
+				}))
+			)
+		}
 		if (op === "text") return Promise.resolve(TEXT)
 		if (op === "destination") return Promise.resolve({ page: 1, left: 10, top: 20 })
 		if (op === "render") {
@@ -55,7 +75,8 @@ function fakeEngine(): { readonly engine: PdfEditEngine; readonly calls: string[
 			queued: ((op: string, args: unknown) => ({ promise: call(op, args), cancel: () => undefined })) as PdfEditEngine["queued"]
 		},
 		calls,
-		tiles
+		tiles,
+		asked
 	}
 }
 
@@ -205,6 +226,24 @@ describe("the editor's document", () => {
 		expect(calls.filter(op => op === "pages")).toHaveLength(3)
 	})
 
+	it("reads the pages asked for together in runs of consecutive pages, a few requests for many", async () => {
+		const { engine, asked } = fakeEngine()
+		const document = MupdfPdfDocument.open(engine, { pageCount: 2_000, tileSize: 512, facts: FACTS })
+		const wanted = [...Array.from({ length: 1_500 }, (_, index) => index + 1), 1_700, 1_702, 1_703, 2_001]
+		const read = await Promise.allSettled(wanted.map(page => document.getPage(page)))
+
+		expect(asked).toEqual([
+			...Array.from({ length: 24 }, (_, index) => [index * 64, index === 23 ? 1_500 - 23 * 64 : 64]),
+			[1_699, 1],
+			[1_701, 2],
+			[2_000, 1]
+		])
+		expect(read.slice(0, -1).every(entry => entry.status === "fulfilled")).toBe(true)
+		expect(read.at(-1)?.status).toBe("rejected")
+		expect(((await document.getPage(1_703)) as unknown as { label: string }).label).toBe("1703")
+		expect(asked).toHaveLength(27)
+	})
+
 	it("finds text through the viewer's finder", async () => {
 		const { engine } = fakeEngine()
 		const document = MupdfPdfDocument.open(engine, { pageCount: 2, tileSize: 512, facts: FACTS })
@@ -212,6 +251,68 @@ describe("the editor's document", () => {
 		const result = await finder.search("world", false, { aborted: false })
 
 		expect(result?.matches.length).toBe(10)
+	})
+
+	it("holds the text of shown pages only: a whole-document read keeps no page's text", async () => {
+		const { engine, calls } = fakeEngine()
+		const document = MupdfPdfDocument.open(engine, { pageCount: 2, tileSize: 512, facts: FACTS })
+		const texts = () => calls.filter(op => op === "text").length
+		const first = await document.getPage(1)
+		const second = await document.getPage(2)
+
+		// Read once each (as Compare does): nothing stays, so a second read asks again.
+		await first.getTextContent()
+		await second.getAnnotations({ intent: "any" })
+		await first.getTextContent()
+		expect(texts()).toBe(3)
+
+		// Two reads at once share one request.
+		await Promise.all([second.getTextContent(), second.getTextContent()])
+		expect(texts()).toBe(4)
+
+		// A shown page (its text layer or links read) keeps its text until the view lets it go.
+		await first.streamTextContent().getReader().read()
+		await first.getTextContent()
+		await first.getAnnotations({ intent: "display" })
+		expect(texts()).toBe(5)
+
+		first.cleanup()
+		await first.getTextContent()
+		await first.getTextContent()
+		expect(texts()).toBe(7)
+	})
+})
+
+describe("find across revisions", () => {
+	it("reads again only the pages a change touched, and anew for another document", async () => {
+		const { engine, calls } = fakeEngine()
+		const slicing = { pause: () => Promise.resolve(), sliceMs: 8, now: () => 0 }
+		const first = MupdfPdfDocument.open(engine, { pageCount: 3, tileSize: 512, facts: FACTS })
+		const finder = new PdfFinder(first, slicing)
+
+		expect((await finder.search("world", false, { aborted: false }))?.matches.length).toBe(15)
+		expect(calls.filter(op => op === "text")).toHaveLength(3)
+
+		const second = first.next([1], 3)
+
+		expect(second.revises(first)).toBe(true)
+		expect(first.revises(MupdfPdfDocument.open(engine, { pageCount: 3, tileSize: 512, facts: FACTS }))).toBe(false)
+
+		const revised = finder.revise(second)
+
+		expect((await revised.search("world", false, { aborted: false }))?.matches.length).toBe(15)
+		expect(calls.filter(op => op === "text")).toHaveLength(4)
+
+		// A revision of a revision keeps what the one before had kept, read or not.
+		const third = second.next([2], 3)
+
+		expect((await revised.revise(third).search("hello", false, { aborted: false }))?.matches.length).toBe(15)
+		expect(calls.filter(op => op === "text")).toHaveLength(5)
+
+		const other = MupdfPdfDocument.open(engine, { pageCount: 3, tileSize: 512, facts: FACTS })
+
+		await finder.revise(other).search("world", false, { aborted: false })
+		expect(calls.filter(op => op === "text")).toHaveLength(8)
 	})
 })
 

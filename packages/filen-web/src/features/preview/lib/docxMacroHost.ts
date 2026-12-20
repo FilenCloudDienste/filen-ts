@@ -1,11 +1,11 @@
 import type { MacroProjectHost, MacroRunInit } from "@filen/office/core/macros/bridge/protocol"
 import { macroButtonHidden, macroButtonName, macroButtonTextShown, shownFieldText } from "@filen/office/core/docx"
 import { docxSchema } from "@filen/office/core/docx/edit"
-import { docxMacroDrawing, type PagedEditor } from "@filen/office/core/docx/paged"
+import { docxMacroDrawing, docxTextBackdrop, type PagedEditor } from "@filen/office/core/docx/paged"
 import { basicTriggerTarget } from "@filen/office/core/macros/basic/odf"
 import type { DocxObjectPress } from "@filen/office/react/docx/editor"
-import { MacroDocxBridge, type MacroDocxAnswer } from "@filen/office/dom/docx/macroBridge"
-import { MacroBridgeRefusal, type MacroDocxBridgeHost } from "@/features/office/macros/bridge"
+import { MacroDocxBridge, type MacroDocxAnswer, type MacroDocxRefusalKind } from "@filen/office/dom/docx/macroBridge"
+import { MacroBridgeRefusal, macroRefusal, type MacroDocxBridgeHost } from "@/features/office/macros/bridge"
 import {
 	MACRO_TRIGGER_MIN_ALPHA,
 	type MacroGroupEnd,
@@ -13,6 +13,7 @@ import {
 	type MacroTriggerReference,
 	type MacroTriggerShape
 } from "@/features/office/macros/runController"
+import type { PreviewKey } from "@/lib/i18n"
 import { log } from "@/lib/log"
 
 // The Word editor's side of a macro run (runController.ts): the run's one transaction on the main story
@@ -40,13 +41,31 @@ export interface DocxMacroHostHooks {
 	save(): Promise<boolean>
 }
 
-const NO_EDITOR = "The document is not open for editing"
-const EDITOR_CHANGED = "The document was reopened while the macro ran"
 const UNDO_FAILED = "The macro's changes can't be undone as one step anymore"
 const SAVE_FAILED = "The document could not be saved now"
 
+const REFUSALS: Readonly<Record<MacroDocxRefusalKind, PreviewKey>> = {
+	notRunning: "previewOfficeMacroRefusedDocNotRunning",
+	outside: "previewOfficeMacroRefusedDocOutside",
+	finalMark: "previewOfficeMacroRefusedDocFinalMark",
+	readTooLong: "previewOfficeMacroRefusedDocReadTooLong",
+	readOnly: "previewOfficeMacroRefusedDocReadOnly",
+	authorNeeded: "previewOfficeMacroRefusedDocAuthorNeeded",
+	protected: "previewOfficeMacroRefusedDocProtected",
+	formattingRestricted: "previewOfficeMacroRefusedDocFormattingRestricted",
+	styleLocked: "previewOfficeMacroRefusedDocStyleLocked",
+	structure: "previewOfficeMacroRefusedDocStructure",
+	control: "previewOfficeMacroRefusedDocControl",
+	deleted: "previewOfficeMacroRefusedDocDeleted",
+	badText: "previewOfficeMacroRefusedDocBadText",
+	fontName: "previewOfficeMacroRefusedDocFontName",
+	fontSize: "previewOfficeMacroRefusedDocFontSize",
+	styleUnknown: "previewOfficeMacroRefusedDocStyleUnknown",
+	tooLarge: "previewOfficeMacroRefusedDocTooLarge"
+}
+
 function answer<T extends object>(result: MacroDocxAnswer<T>): T | MacroBridgeRefusal {
-	return "refused" in result && typeof result.refused === "string" ? new MacroBridgeRefusal(result.refused) : (result as T)
+	return "refused" in result ? macroRefusal(REFUSALS[result.refused]) : result
 }
 
 const NO_HOOKS: DocxMacroHostHooks = Object.freeze({
@@ -187,10 +206,10 @@ export class DocxMacroHost {
 		const run = this.run
 
 		if (run === undefined) {
-			return new MacroBridgeRefusal(NO_EDITOR)
+			return macroRefusal("previewOfficeMacroRefusedDocNotEditable")
 		}
 
-		return run.editor === this.editor ? run.bridge : new MacroBridgeRefusal(EDITOR_CHANGED)
+		return run.editor === this.editor ? run.bridge : macroRefusal("previewOfficeMacroRefusedDocReopened")
 	}
 
 	// A write that made the run too large to be one undo step stops it.
@@ -327,9 +346,13 @@ export function docxMacroButtonPress(
 			// What the field shows is all a reader sees of the button: some of it, in a colour that stands out.
 			visibleText:
 				run !== undefined &&
-				format !== undefined &&
 				/\S/u.test(shownFieldText(result, instruction)) &&
-				macroButtonTextShown(run, format.props.shading, editor.layout.pageColor(), MACRO_TRIGGER_MIN_ALPHA),
+				box !== undefined &&
+				macroButtonTextShown(
+					run,
+					docxTextBackdrop(editor, press.page, box.x + box.width / 2, box.y + box.height / 2, hit.story),
+					MACRO_TRIGGER_MIN_ALPHA
+				),
 			picture: false
 		}
 	}
@@ -429,31 +452,45 @@ export class DocxMacroSource {
 		}
 	}
 
-	// The plain package of a save that went through. Kept only for a file with a project: one without is never read.
-	saved(bytes: Uint8Array): void {
-		if (this.known === true) {
-			this.stored = bytes
+	// The plain package a save wrote, before it goes to the upload (which takes its buffer): a copy is taken now, kept
+	// once the save went through (the returned commit). Only for a file with a project: one without is never read.
+	saving(bytes: Uint8Array): () => void {
+		if (this.known !== true) {
+			return () => undefined
+		}
+
+		const copy = bytes.slice()
+
+		return () => {
+			this.stored = copy
 		}
 	}
 
-	readonly read = async (): Promise<{ readonly input: Uint8Array<ArrayBuffer> } | null> => {
+	// A copy taken for the read (a password-protected file's package) is the read's own: its buffer is handed to the
+	// inspection instead of copied again. The bytes opened and the bytes stored are kept, so they are copied.
+	readonly read = async (): Promise<{ readonly input: Uint8Array<ArrayBuffer>; readonly transfer?: true } | null> => {
 		const macros = this.known ?? (await new Promise<boolean>(resolve => this.waiting.push(resolve)))
 
 		if (!macros) {
 			return null
 		}
 
+		if (this.stored !== null) {
+			return { input: inspectable(this.stored) }
+		}
+
 		const opened = this.opened
-		const bytes =
-			this.stored ??
-			(typeof opened === "function"
-				? await opened().catch((e: unknown) => {
-						log.warn("macros", "the document's package could not be read for its macros", e)
 
-						return null
-					})
-				: opened)
+		if (typeof opened !== "function") {
+			return opened === null ? null : { input: inspectable(opened) }
+		}
 
-		return bytes === null ? null : { input: inspectable(bytes) }
+		const taken = await opened().catch((e: unknown) => {
+			log.warn("macros", "the document's package could not be read for its macros", e)
+
+			return null
+		})
+
+		return taken === null ? null : { input: inspectable(taken), transfer: true }
 	}
 }

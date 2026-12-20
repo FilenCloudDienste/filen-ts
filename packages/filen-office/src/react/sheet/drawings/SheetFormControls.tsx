@@ -21,14 +21,15 @@ import {
 	nearView,
 	otherPanes,
 	placeOnScreen,
+	sameKeys,
 	type Handle,
 	type ScreenPlacement,
 	type SheetBox
 } from "./geometry"
 
 // A sheet's form controls over the grid (SheetGrid's children), drawn as Excel draws its classic controls and placed
-// on their anchors on every frame the grid draws (a style written only when it changes, nothing for a control off
-// screen). Operated as in Excel: a check box toggles, an option button is chosen, a drop-down opens its list, a list
+// on their anchors on every frame the grid draws (a style written only when it changes). Only the controls on screen
+// or near it are mounted (and the selected one): a sheet's thousands of check boxes cost what the view shows. Operated as in Excel: a check box toggles, an option button is chosen, a drop-down opens its list, a list
 // box selects, a spin button and a scroll bar step (a scroll bar's track pages, its thumb drags). A button runs
 // nothing. A secondary press (or Ctrl/Cmd with a press) selects a control instead, for its menu: the selected control
 // is framed, moved by dragging, resized by its handles, and deleted with Delete; Escape gives the keys back to the grid.
@@ -71,6 +72,10 @@ const DARK = "#696969"
 const INK = "#000000"
 const SELECTED = "#0078d7"
 
+// A control is mounted once its box comes within this share of the view's size, and kept until past KEEP_MARGIN.
+const MOUNT_MARGIN = 0.5
+const KEEP_MARGIN = 1
+
 interface Placed {
 	shown: boolean
 	pane: string
@@ -101,6 +106,9 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 	// How many copies each control has (none: not listed), by key.
 	const [echoes, setEchoes] = useState<ReadonlyMap<number, number>>(new Map())
 	const echoesRef = useRef<ReadonlyMap<number, number>>(echoes)
+	// The controls mounted (on screen or near it), by key.
+	const [near, setNear] = useState<ReadonlySet<number>>(new Set())
+	const nearRef = useRef<ReadonlySet<number>>(near)
 	// place() as the frames call it, for a placing that cannot wait for the next frame.
 	const placeNow = useRef<(() => void) | null>(null)
 	const written = useRef(new WeakMap<HTMLElement, Placed>())
@@ -143,6 +151,7 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 			const layout = grid.layout(sheet)
 			const current = latest.current
 			const nextEchoes = new Map<number, number>()
+			const nextNear = new Set<number>()
 			const styles = written.current
 			const placedOf = (element: HTMLElement): Placed => {
 				let placed = styles.get(element)
@@ -170,27 +179,35 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 			for (const control of current.controls?.controls ?? []) {
 				const element = elements.current.get(control.key)
 				const pane = element?.parentElement
-
-				if (element === undefined || pane === null || pane === undefined) continue
-
-				const placed = placedOf(element)
 				const dragged = draft.current?.key === control.key ? draft.current : null
 
 				if (view === null || axes === null || layout === null) {
-					hidePane(pane, placed)
+					if (element !== undefined && pane !== null && pane !== undefined) hidePane(pane, placedOf(element))
+
 					hideEchoes(control.key, 0)
 					continue
 				}
 
 				const box = dragged === null ? anchorBox(control.anchor, axes) : dragged.box
 				const at = placeOnScreen(view, box)
-				const x = layout.rightToLeft ? view.width - at.box.x - at.box.width : at.box.x
-				const clipX = layout.rightToLeft ? view.width - at.clip.x - at.clip.width : at.clip.x
-
 				const others = otherPanes(view, box)
-				const held = others.length === 0 ? undefined : echoElements.current.get(control.key)
+
+				if (
+					dragged !== null ||
+					control.key === current.selected ||
+					others.length > 0 ||
+					nearView(view, at.box, MOUNT_MARGIN) ||
+					(nearRef.current.has(control.key) && nearView(view, at.box, KEEP_MARGIN))
+				)
+					nextNear.add(control.key)
 
 				if (others.length > 0) nextEchoes.set(control.key, others.length)
+				if (element === undefined || pane === null || pane === undefined) continue
+
+				const placed = placedOf(element)
+				const x = layout.rightToLeft ? view.width - at.box.x - at.box.width : at.box.x
+				const clipX = layout.rightToLeft ? view.width - at.clip.x - at.clip.width : at.clip.x
+				const held = others.length === 0 ? undefined : echoElements.current.get(control.key)
 
 				// The other panes of a split window that show part of it draw it too, each clipped to its pane.
 				others.forEach((part, echo) => {
@@ -225,6 +242,11 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 				if (held > (nextEchoes.get(dragging) ?? 0)) nextEchoes.set(dragging, held)
 			}
 
+			if (view !== null && axes !== null && layout !== null && !sameKeys(nearRef.current, nextNear)) {
+				nearRef.current = nextNear
+				setNear(nextNear)
+			}
+
 			if (!sameCounts(echoesRef.current, nextEchoes)) {
 				echoesRef.current = nextEchoes
 				setEchoes(nextEchoes)
@@ -245,10 +267,10 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 		}
 	}, [grid, handle, sheet, controls])
 
-	// Copies just rendered are placed at once: the grid draws no frame until something on it changes.
+	// Controls and copies just rendered are placed at once: the grid draws no frame until something on it changes.
 	useEffect(() => {
-		if (echoes.size > 0) placeNow.current?.()
-	}, [echoes])
+		if (echoes.size > 0 || near.size > 0) placeNow.current?.()
+	}, [echoes, near])
 
 	// A newly selected control takes the keys.
 	useEffect(() => {
@@ -482,6 +504,9 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 	return (
 		<>
 			{ordered.map(control => {
+				// Away from the view: nothing mounted.
+				if (!near.has(control.key) && selected !== control.key) return null
+
 				const count = echoes.get(control.key) ?? 0
 
 				// Its copies beside it: the object's own pane stays the same element as they come and go.

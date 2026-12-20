@@ -1,7 +1,7 @@
 import { openDocxPackage } from "../../docx/package"
 import { bytesSource } from "../../opc/index"
 import { RtfAborted, jobOf, turn, type RtfJob, type RtfTurns } from "../../rtf/turns"
-import { encodeUtf8, escapeAttribute, escapeText } from "../../xml/index"
+import { encodeBase64, encodeUtf8, escapeAttribute, escapeText } from "../../xml/index"
 import {
 	readFlatDocument,
 	type FlatBlock,
@@ -280,36 +280,6 @@ function points(twips: number): string {
 	return `${String(Math.round(twips * 5) / 100)}pt`
 }
 
-const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-
-function base64(bytes: Uint8Array): string {
-	const parts: string[] = []
-	// A multiple of 3 bytes per piece.
-	const piece = 3 * 16_384
-
-	for (let from = 0; from < bytes.length; from += piece) {
-		const end = Math.min(bytes.length, from + piece)
-		let text = ""
-
-		for (let at = from; at < end; at += 3) {
-			const a = bytes[at] ?? 0
-			const b = bytes[at + 1] ?? 0
-			const c = bytes[at + 2] ?? 0
-			const word = (a << 16) | (b << 8) | c
-
-			text +=
-				(BASE64[(word >> 18) & 63] ?? "") +
-				(BASE64[(word >> 12) & 63] ?? "") +
-				(at + 1 < end ? (BASE64[(word >> 6) & 63] ?? "") : "=") +
-				(at + 2 < end ? (BASE64[word & 63] ?? "") : "=")
-		}
-
-		parts.push(text)
-	}
-
-	return parts.join("")
-}
-
 function lookStyle(look: FlatLook): string {
 	let style = ""
 
@@ -362,7 +332,7 @@ class HtmlWriter {
 			return ""
 		}
 
-		const data = await this.pictures.get(inline.part, async () => base64(await this.document.pkg.opc.read(inline.part)))
+		const data = await this.pictures.get(inline.part, async () => encodeBase64(await this.document.pkg.opc.read(inline.part)))
 		const width = Math.round(inline.width / EMU_PER_PIXEL)
 		const height = Math.round(inline.height / EMU_PER_PIXEL)
 

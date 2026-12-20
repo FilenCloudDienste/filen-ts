@@ -80,7 +80,7 @@ export function indexInstruction(reader: IndexSourceReader, index: number): stri
 				const styleName = reader.styleName(reader.attributes(style).get("text:style-name") ?? "")
 
 				// \t separates names and levels by "," or ";", and reads a name of digits only as a level (an empty one as none).
-				if (styleName === undefined || /[,;"]/u.test(styleName) || /^\s*\d*\s*$/u.test(styleName)) return undefined
+				if (styleName === undefined || /[,;"]/u.test(styleName) || /^\d*$/u.test(styleName.trim())) return undefined
 
 				styles.push(`${styleName},${String(level)}`)
 			}

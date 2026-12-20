@@ -8,6 +8,7 @@ import {
 	type TextTargetFormat
 } from "../../core/convert/text/index"
 import type { Slicing } from "../../core/slicing"
+import { compareParagraphs } from "../../core/docx/review/compare"
 import type { DocEncryptionScheme } from "../../core/doc/errors"
 import { PackageSealError, packageSealer } from "../encryption/seal"
 import { decryptionOf } from "../encryption/legacyDecryption"
@@ -35,6 +36,13 @@ export type DocxConversion =
 	  }
 	| { readonly kind: "aborted" }
 
+// A revised version read for Compare (review.compare): its paragraphs, or none for a file that is not a document
+// read here (or past the comparison's limits).
+export type DocxCompareRead =
+	| { readonly kind: "paragraphs"; readonly paragraphs: readonly string[] }
+	| { readonly kind: "unreadable" }
+	| { readonly kind: "aborted" }
+
 export interface DocxConverter {
 	// `bytes` is copied (the caller's buffer stays its own) unless `owned`: a buffer nothing else holds, handed over as is.
 	convert(
@@ -43,6 +51,13 @@ export interface DocxConverter {
 		to: TextTargetFormat,
 		options?: { readonly signal?: DocxAbortSignal; readonly owned?: boolean; readonly password?: string }
 	): Promise<DocxConversion>
+	// The paragraphs of a revised version for Compare: converted to .docx first where it is another format, read in
+	// slices. `bytes` as for convert.
+	paragraphs(
+		bytes: Uint8Array,
+		from: TextSourceFormat,
+		options?: { readonly signal?: DocxAbortSignal; readonly owned?: boolean }
+	): Promise<DocxCompareRead>
 }
 
 // The steps from `from` to `to`: direct, else through .docx; empty when there is no way.
@@ -83,11 +98,15 @@ async function sealed(docx: Uint8Array, password: string, signal: { readonly abo
 
 export interface DocxConvertServer {
 	convert(id: number, bytes: Uint8Array, from: TextSourceFormat, to: TextTargetFormat, password?: string): Promise<TextConversion>
+	paragraphs(id: number, bytes: Uint8Array, from: TextSourceFormat): Promise<DocxCompareRead>
 	// Ends a running job at its next slice; false when `id` is not one.
 	close(id: number): boolean
 }
 
 let realmSlicing: Slicing | undefined
+
+// Thrown by a pause of a job closed meanwhile: the read ends there.
+class JobClosed extends Error {}
 
 // `slicing`: how a job gives the thread back (default a macrotask turn every 12 ms).
 export function docxConvertServer(slicing?: Slicing): DocxConvertServer {
@@ -140,6 +159,47 @@ export function docxConvertServer(slicing?: Slicing): DocxConvertServer {
 						refusal: { reason: error.reason === "check" ? "corrupt" : "aborted", message: error.message }
 					}
 				}
+
+				throw error
+			} finally {
+				running.delete(id)
+			}
+		},
+		async paragraphs(id, bytes, from) {
+			const signal = { aborted: false }
+			// The model read gives the thread back as conversions do, and ends at the first turn after a close.
+			const turns: Slicing = {
+				sliceMs: slices.sliceMs,
+				now: () => slices.now(),
+				pause: async () => {
+					await slices.pause()
+
+					if (signal.aborted) throw new JobClosed()
+				}
+			}
+
+			running.set(id, signal)
+
+			try {
+				let docx = bytes
+
+				if (from !== "docx") {
+					if (!canConvertText(from, "docx")) return { kind: "unreadable" }
+
+					const step = await convertText(bytes, from, "docx", { turns: { signal, slicing: slices } })
+
+					if (!step.ok) return step.refusal.reason === "aborted" ? { kind: "aborted" } : { kind: "unreadable" }
+
+					docx = step.bytes
+				}
+
+				const paragraphs = await compareParagraphs(docx, { slicing: turns })
+
+				if (signal.aborted) return { kind: "aborted" }
+
+				return paragraphs === undefined ? { kind: "unreadable" } : { kind: "paragraphs", paragraphs }
+			} catch (error) {
+				if (error instanceof JobClosed) return { kind: "aborted" }
 
 				throw error
 			} finally {

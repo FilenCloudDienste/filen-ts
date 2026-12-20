@@ -9,11 +9,12 @@ import {
 } from "../../../presentation/edit/apply/design"
 import { customTheme, customThemes } from "../../../presentation/edit/themeScheme"
 import type { DeckChanges } from "../../../presentation/edit/apply"
-import { refused, type Background, type Deck, type Refused, type SlideRef } from "../../../presentation/model"
+import { refused, type Background, type Deck, type Refused, type SlideNode, type SlideRef } from "../../../presentation/model"
+import { isRefused } from "../../../presentation/refusal"
 import { colorXml, fillXml } from "../../../presentation/render/markup"
 import { filenTheme } from "../../../templates/themes/catalog"
 import type { FilenTheme } from "../../../templates/themes/model"
-import { LAYOUT_TYPES, layoutXml, masterXml, themeXml } from "../../../templates/themes/pptx"
+import { LAYOUT_TYPES, layoutXml, masterXml, themeXml, type FilenLayoutType } from "../../../templates/themes/pptx"
 import { XmlEditor, decodeUtf8, encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../../xml/index"
 import { G, P_MAIN, partReader } from "../../read/xml"
 import { PART_CONTENT_TYPES, RELATIONSHIPS, XML_DECLARATION, zipName, type PackageWriter, type PendingRelationship } from "../parts"
@@ -114,9 +115,21 @@ export interface DesignSpliceInput {
 	readonly slidePart: (ref: SlideRef) => string | undefined
 	// The first master or layout id the save's earlier steps left free (the layouts the Slide Master view added).
 	readonly firstId?: number
+	// A layout the Slide Master view put on a master this step adds, written under its model name and related to the
+	// master (zip name); its zip name.
+	readonly addLayout?: (node: SlideNode, masterName: string) => Promise<string | Refused>
 }
 
-function layoutIdsOf(document: XmlDocument): number[] {
+// The layouts the model puts on a master, in order.
+function layoutsOf(deck: Deck, master: SlideRef): SlideNode[] {
+	return deck.layouts.flatMap(ref => {
+		const node = deck.nodes.get(ref)
+
+		return node?.parent === master ? [node] : []
+	})
+}
+
+export function layoutIdsOf(document: XmlDocument): number[] {
 	const r = partReader(document)
 
 	return r.children(r.child(document.documentElement(), G.P, "sldLayoutIdLst"), G.P, "sldLayoutId").flatMap(entry => {
@@ -202,7 +215,8 @@ export async function spliceDesign(input: DesignSpliceInput): Promise<Refused | 
 	for (const master of added) {
 		const design = gallery.get(master.ref)
 		const pasted = design === undefined ? foreign.get(master.ref) : undefined
-		const count = design === undefined ? (pasted?.layouts.length ?? 0) : LAYOUT_TYPES.length
+		// Its list as the model has it: the layouts the Slide Master view added to it and took off it since included.
+		const count = layoutsOf(deck, master.ref).length
 
 		if (design === undefined && pasted === undefined)
 			return refused("failed", `The new master ${master.part} is not one the session made`)
@@ -352,21 +366,25 @@ function galleryThemeBytes(deck: Deck, design: GalleryDesign, theme: FilenTheme)
 	return customTheme(deck, design.names.theme)?.bytes ?? encodeUtf8(XML_DECLARATION + themeXml(theme, design.variant))
 }
 
-// A gallery master's parts added: its theme, the master and its layouts, each with its relationships.
+// A gallery master's parts added: its theme, the master and the layouts the model puts on it (the gallery's own as the
+// gallery makes them, one the Slide Master view added written from the model), each with its relationships; the
+// master's layout list in the model's order, ids from `masterId` on.
 async function addGallery(input: DesignSpliceInput, design: GalleryDesign, masterId: number): Promise<Refused | undefined> {
 	const { writer, deck } = input
 	const theme = filenTheme(design.themeId)
 
 	if (theme === undefined) return refused("unsupported", `theme ${design.themeId}`)
 
-	const names = { theme: zipName(design.names.theme), master: zipName(design.names.master), layouts: design.names.layouts.map(zipName) }
+	const names = { theme: zipName(design.names.theme), master: zipName(design.names.master) }
+	const layouts = layoutsOf(deck, design.master)
+	const own = ownLayouts(design, layouts)
 
-	for (const name of [names.theme, names.master, ...names.layouts])
+	for (const name of [names.theme, names.master, ...[...own.values()].map(each => each.name)])
 		if (!writer.claim(name)) return refused("failed", `The design part ${name} is taken`)
 
 	writer.add(names.theme, PART_CONTENT_TYPES.theme, galleryThemeBytes(deck, design, theme))
 
-	const layoutRefs = names.layouts.map((_, index) => ({ id: masterId + 1 + index, rId: `rId${String(index + 1)}` }))
+	const layoutRefs = layouts.map((_, index) => ({ id: masterId + 1 + index, rId: `rId${String(index + 1)}` }))
 
 	writer.add(
 		names.master,
@@ -376,60 +394,114 @@ async function addGallery(input: DesignSpliceInput, design: GalleryDesign, maste
 
 	const masterRelationships = await writer.loadRelationships(names.master)
 
-	for (const [index, layout] of names.layouts.entries())
-		masterRelationships.add(SLIDE_LAYOUT_RELATIONSHIP, layout, false, `rId${String(index + 1)}`)
+	masterRelationships.add(THEME_RELATIONSHIP, names.theme, false, `rId${String(layouts.length + 1)}`)
 
-	masterRelationships.add(THEME_RELATIONSHIP, names.theme, false, `rId${String(names.layouts.length + 1)}`)
-
-	for (const [index, name] of names.layouts.entries()) {
-		const type = LAYOUT_TYPES[index]
-
-		if (type === undefined) continue
-
+	// The gallery's own first: a layout added as a copy of one copies it as written here.
+	for (const { name, type } of own.values()) {
 		writer.add(name, PART_CONTENT_TYPES.slideLayout, encodeUtf8(XML_DECLARATION + layoutXml(type, deck.size, design.layoutNames)))
 		;(await writer.loadRelationships(name)).add(SLIDE_MASTER_RELATIONSHIP, names.master, false, "rId1")
+	}
+
+	for (const [index, node] of layouts.entries()) {
+		const name = own.get(node.ref)?.name ?? (await addedLayout(input, node, names.master))
+
+		if (isRefused(name)) return name
+
+		masterRelationships.add(SLIDE_LAYOUT_RELATIONSHIP, name, false, layoutRefs[index]?.rId)
 	}
 
 	return undefined
 }
 
+// The gallery's own layouts among `layouts` (the model's on its master), by ref: their zip names and types.
+function ownLayouts(
+	design: GalleryDesign,
+	layouts: readonly SlideNode[]
+): Map<SlideRef, { readonly name: string; readonly type: FilenLayoutType }> {
+	const own = new Map<SlideRef, { readonly name: string; readonly type: FilenLayoutType }>()
+
+	for (const [index, ref] of design.layouts.entries()) {
+		const name = design.names.layouts[index]
+		const type = LAYOUT_TYPES[index]
+
+		if (name !== undefined && type !== undefined && layouts.some(node => node.ref === ref)) own.set(ref, { name: zipName(name), type })
+	}
+
+	return own
+}
+
+// A layout the Slide Master view put on a master this step adds, written by the splice.
+async function addedLayout(input: DesignSpliceInput, node: SlideNode, masterName: string): Promise<string | Refused> {
+	if (input.addLayout === undefined) return refused("failed", `The new layout ${node.part} has no writer`)
+
+	return input.addLayout(node, masterName)
+}
+
 // A master of another deck a paste held (its parts under this deck's names, the master first): every part added with
-// its relationships, the master's layout list given ids from `masterId` on (its layouts' entries in order).
+// its relationships but a layout the model took off it (and what only such layouts reach), a layout the Slide Master
+// view put on it written from the model, the master's layout list in the model's order with ids from `masterId` on.
 async function addForeign(input: DesignSpliceInput, design: ForeignDesign, masterId: number): Promise<Refused | undefined> {
 	const { writer, deck } = input
 	const [master] = design.parts
 
 	if (master === undefined) return refused("malformed", "A pasted master without its part")
 
+	const masterName = zipName(master.name)
+	const layouts = layoutsOf(deck, design.master)
+	const modelKeys = new Set(layouts.map(node => partKey(zipName(node.part))))
+	const relationshipsOf = new Map(
+		design.parts.map(part => [
+			partKey(zipName(part.name)),
+			part.rels === undefined ? [] : parseRelationships(part.rels, zipName(part.name)).all
+		])
+	)
+	const masterLayouts = (relationshipsOf.get(partKey(masterName)) ?? []).filter(
+		relationship => !relationship.external && relationshipKind(relationship.type) === "slideLayout"
+	)
+	const dropped = new Set(
+		masterLayouts.flatMap(relationship =>
+			relationship.partName === undefined || modelKeys.has(partKey(relationship.partName)) ? [] : [partKey(relationship.partName)]
+		)
+	)
+	const reach = (from: readonly string[], skip: ReadonlySet<string>): Set<string> => {
+		const seen = new Set<string>()
+		const queue = [...from]
+
+		for (let key = queue.pop(); key !== undefined; key = queue.pop()) {
+			if (seen.has(key) || skip.has(key)) continue
+
+			seen.add(key)
+
+			for (const relationship of relationshipsOf.get(key) ?? [])
+				if (!relationship.external && relationship.partName !== undefined) queue.push(partKey(relationship.partName))
+		}
+
+		return seen
+	}
+	// Left out: the dropped layouts and the parts only they reach.
+	const left = new Set<string>()
+
+	if (dropped.size > 0) {
+		const reached = reach([partKey(masterName)], dropped)
+
+		for (const key of reach([...dropped], new Set())) if (!reached.has(key)) left.add(key)
+	}
+
+	const parts = design.parts.filter(part => part === master || !left.has(partKey(zipName(part.name))))
 	// A part the package still has under its name (one a save after an undo kept for a redo, as the history names it)
 	// is written over; any other name is claimed.
 	const kept = new Set<string>()
 
-	for (const part of design.parts) {
+	for (const part of parts) {
 		const name = zipName(part.name)
 
 		if (writer.exists(name) && !writer.isAdded(name)) kept.add(partKey(name))
 		else if (!writer.claim(name)) return refused("failed", `The design part ${name} is taken`)
 	}
 
-	for (const part of design.parts) {
+	for (const part of parts) {
 		const name = zipName(part.name)
-		let bytes = customTheme(deck, part.name)?.bytes ?? part.bytes
-
-		if (part === master) {
-			const document = parseXml(bytes)
-			const r = partReader(document)
-			const editor = new XmlEditor(document)
-			let id = masterId
-
-			for (const entry of r.children(r.child(document.documentElement(), G.P, "sldLayoutIdLst"), G.P, "sldLayoutId"))
-				editor.setAttribute(entry, "id", String(++id))
-
-			if (id - masterId > design.layouts.length) return refused("malformed", "A pasted master lists more layouts than it has")
-
-			bytes = editor.changed ? editor.serialize() : bytes
-		}
-
+		const bytes = customTheme(deck, part.name)?.bytes ?? part.bytes
 		const relationships = await writer.loadRelationships(name)
 
 		if (kept.has(partKey(name))) {
@@ -440,12 +512,10 @@ async function addForeign(input: DesignSpliceInput, design: ForeignDesign, maste
 			writer.add(name, part.contentType, bytes)
 		}
 
-		if (part.rels === undefined) continue
-
-		for (const relationship of parseRelationships(part.rels, name).all) {
+		for (const relationship of relationshipsOf.get(partKey(name)) ?? []) {
 			const target = relationship.external ? relationship.target : relationship.partName
 
-			if (target === undefined) continue
+			if (target === undefined || (!relationship.external && left.has(partKey(target)))) continue
 
 			// Under the ids the part's markup names (a kept part's own ones, taken out above, among them).
 			if (kept.has(partKey(name))) relationships.restore(relationship.type, target, relationship.id, relationship.external)
@@ -453,32 +523,92 @@ async function addForeign(input: DesignSpliceInput, design: ForeignDesign, maste
 		}
 	}
 
+	// The master's layout list: an entry of a layout the model keeps as written (its id from `masterId` on), one for a
+	// layout the Slide Master view added to it.
+	const document = parseXml(customTheme(deck, master.name)?.bytes ?? master.bytes)
+	const r = partReader(document)
+	const root = document.documentElement()
+	const list = r.child(root, G.P, "sldLayoutIdLst")
+	const masterRelationships = await writer.loadRelationships(masterName)
+	const byKey = new Map<string, number>()
+
+	for (const entry of r.children(list, G.P, "sldLayoutId")) {
+		const rId = r.rel(entry, "id")
+		const target = rId === undefined ? undefined : masterLayouts.find(relationship => relationship.id === rId)?.partName
+
+		if (target !== undefined && !byKey.has(partKey(target))) byKey.set(partKey(target), entry)
+	}
+
+	const p = r.namespaces.prefixFor(root, P_MAIN) ?? "p"
+	const rel = r.namespaces.prefixFor(root, URIS["r"] ?? "") ?? "r"
+	const q = (local: string): string => (p === "" ? local : `${p}:${local}`)
+	const entries: string[] = []
+	let id = masterId
+
+	for (const node of layouts) {
+		const key = partKey(zipName(node.part))
+		const entry = byKey.get(key)
+
+		id++
+
+		if (entry !== undefined) {
+			byKey.delete(key)
+			entries.push(
+				decodeUtf8(document.bytes.subarray(document.start(entry), document.end(entry))).replace(
+					/^(<[^>]*?\sid\s*=\s*["'])[^"']*(["'])/u,
+					`$1${String(id)}$2`
+				)
+			)
+
+			continue
+		}
+
+		const name = await addedLayout(input, node, masterName)
+
+		if (isRefused(name)) return name
+
+		const rId = masterRelationships.add(SLIDE_LAYOUT_RELATIONSHIP, name, false)
+
+		entries.push(`<${q("sldLayoutId")} id="${String(id)}" ${rel}:id="${escapeAttribute(rId)}"/>`)
+	}
+
+	if (list < 0 && entries.length > 0) return refused("malformed", "A pasted master without p:sldLayoutIdLst")
+
+	if (list >= 0) {
+		const editor = new XmlEditor(document)
+
+		editor.replace(list, `<${q("sldLayoutIdLst")}>${entries.join("")}</${q("sldLayoutIdLst")}>`)
+		writer.replace(masterName, editor.serialize())
+	}
+
 	return undefined
 }
 
-// A gallery master the package has, made again at the deck's size under the ids and relationships it was written
-// with.
+// A gallery master the package has, made again at the deck's size under the ids and relationships its list has as
+// this save writes it (a layout the Slide Master view added or took off since among them). The gallery's own layouts
+// the model keeps are made again; one the view added is the model's, written by the splice.
 async function rewriteGallery(input: DesignSpliceInput, design: GalleryDesign, at: BaseMaster): Promise<Refused | undefined> {
 	const { writer, deck } = input
 	const theme = filenTheme(design.themeId)
 
 	if (theme === undefined) return refused("unsupported", `theme ${design.themeId}`)
 
-	const masterDocument = await writer.loadDocument(at.part)
-	const r = partReader(masterDocument)
-	const entries = r.children(r.child(masterDocument.documentElement(), G.P, "sldLayoutIdLst"), G.P, "sldLayoutId")
+	const written = parseXml(encodeUtf8(await writer.writtenText(at.part)))
+	const r = partReader(written)
+	const entries = r.children(r.child(written.documentElement(), G.P, "sldLayoutIdLst"), G.P, "sldLayoutId")
 	const layoutRefs = entries.map(entry => ({ id: r.int(entry, "id") ?? 0, rId: r.rel(entry, "id") ?? "" }))
+	const rewrite = async (name: string, markup: string): Promise<void> => {
+		// Through the part's editor (its other edits in this save made over): the root as the gallery wrote it.
+		const document = await writer.loadDocument(name)
 
-	if (layoutRefs.length !== LAYOUT_TYPES.length) return refused("malformed", `The gallery master ${at.part} lost its layouts`)
+		writer.editor(name).setContent(document.documentElement(), markup.slice(markup.indexOf(">") + 1, markup.lastIndexOf("</")))
+	}
 
-	writer.replace(at.part, encodeUtf8(XML_DECLARATION + masterXml(theme, design.variant, deck.size, layoutRefs)))
+	await rewrite(at.part, masterXml(theme, design.variant, deck.size, layoutRefs))
 	writer.replace(zipName(design.names.theme), galleryThemeBytes(deck, design, theme))
 
-	for (const [index, name] of design.names.layouts.entries()) {
-		const type = LAYOUT_TYPES[index]
-
-		if (type !== undefined) writer.replace(zipName(name), encodeUtf8(XML_DECLARATION + layoutXml(type, deck.size, design.layoutNames)))
-	}
+	for (const { name, type } of ownLayouts(design, layoutsOf(deck, design.master)).values())
+		if (writer.exists(name) && !writer.isAdded(name)) await rewrite(name, layoutXml(type, deck.size, design.layoutNames))
 
 	return undefined
 }

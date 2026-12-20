@@ -193,8 +193,7 @@ function PreviewBodyContent({
 					onOpenFile={onOpenFile}
 					canSaveCopy={canSaveCopy}
 					onAutosave={onAutosave}
-					onSave={onSave}
-					saving={locked}
+					requestSave={requestSave}
 					macroFileUuid={item.data.uuid}
 				/>
 			)

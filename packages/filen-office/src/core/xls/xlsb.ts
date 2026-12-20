@@ -1,8 +1,8 @@
 import { relationshipKind } from "../docx/package"
 import { SheetLossyReport } from "../ods/convert/report"
-import { bytesSource, OpcPackage, type ByteSource, type Relationships } from "../opc/index"
+import { bytesSource, CONTENT_TYPES_PART, OpcPackage, partKey, type ByteSource, type Relationships } from "../opc/index"
 import { XlsxReadError } from "../xlsx/read/errors"
-import { DEFAULT_XLSX_LIMITS, workbookReadLimits, workbookZipLimits } from "../xlsx/read/limits"
+import { DEFAULT_XLSX_LIMITS, oversizedEntry, workbookReadLimits, workbookZipLimits } from "../xlsx/read/limits"
 import { XlsReadError } from "./errors"
 import { isXlmAutoName, isXlmSheetContentType, isXlmSheetRelationship } from "../macros/xlm"
 import { isVbaProjectRelationship } from "../opc/macroFree"
@@ -38,6 +38,12 @@ export async function xlsbToXlsx(file: Uint8Array | ByteSource, options: XlsbToX
 	}).catch((error: unknown) => {
 		throw new XlsReadError("malformed", error instanceof Error ? error.message : String(error))
 	})
+	// The zip cap follows the cell budget, but every part other than a sheet or the shared strings is read whole: it
+	// is held to MAX_WHOLE_PART. The content types and relationships are read before the sheets are known, so first.
+	const contentTypesKey = partKey(CONTENT_TYPES_PART)
+
+	throwIfOversized(oversizedEntry(opc.entries(), name => partKey(name) !== contentTypesKey && !name.toLowerCase().endsWith(".rels")))
+
 	const main = (await opc.relationships("")).all.find(
 		relationship => !relationship.external && relationshipKind(relationship.type) === "officeDocument"
 	)
@@ -47,6 +53,20 @@ export async function xlsbToXlsx(file: Uint8Array | ByteSource, options: XlsbToX
 	const workbookPart = main.partName
 	const rels = await opc.relationships(workbookPart)
 	const related = (kind: string): string | undefined => partOf(opc, rels, kind)
+	// The parts that may hold cells: the sheets read as worksheets or macro sheets, and the shared strings.
+	const cellParts = new Set<string>()
+
+	for (const relationship of rels.all) {
+		if (relationship.external || relationship.partName === undefined) continue
+
+		const kind = relationshipKind(relationship.type)
+		const sheetKind = sheetKindOf(kind)
+
+		if (sheetKind === "worksheet" || sheetKind === "macro" || kind === "sharedStrings") cellParts.add(partKey(relationship.partName))
+	}
+
+	throwIfOversized(oversizedEntry(opc.entries(), name => cellParts.has(partKey(name))))
+
 	const read = (part: string | undefined): Promise<Uint8Array | undefined> =>
 		part === undefined ? Promise.resolve(undefined) : opc.read(part)
 	const [workbookBytes, stylesBytes, stringsBytes, theme] = await Promise.all([
@@ -143,6 +163,10 @@ export async function xlsbToXlsx(file: Uint8Array | ByteSource, options: XlsbToX
 		lossy: losses.list(),
 		macroFacts: workbookMacroFacts(vba, xlm)
 	}
+}
+
+function throwIfOversized(entry: { readonly name: string } | undefined): void {
+	if (entry !== undefined) throw new XlsxReadError("tooLarge", `Part ${entry.name} is too large`)
 }
 
 // The part an internal relationship of `kind` names, when the package has it.

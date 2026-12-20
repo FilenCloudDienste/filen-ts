@@ -491,6 +491,8 @@ export function DocxFindField({
 	const replaceRef = useRef<HTMLInputElement | null>(null)
 	const focusReplace = useRef(false)
 	const searched = text === find.query
+	// The count of what is typed, once there is one to show (none while a search has found nothing yet).
+	const counted = text.length > 0 && searched && !(find.pending === true && find.count === 0)
 	const current = find.count === 0 ? 0 : find.active + 1
 	const counts = { current, total: find.count }
 	const replace = find.replace
@@ -717,7 +719,7 @@ export function DocxFindField({
 				aria-hidden="true"
 				className="min-w-12 shrink-0 text-center text-xs text-muted-foreground tabular-nums"
 			>
-				{text.length > 0 && searched
+				{counted
 					? find.invalid === true
 						? t("previewDocxFindInvalid")
 						: t(find.capped ? "previewDocxFindCountCapped" : "previewDocxFindCount", counts)
@@ -727,7 +729,7 @@ export function DocxFindField({
 				role="status"
 				className="sr-only"
 			>
-				{text.length > 0 && searched
+				{counted
 					? find.invalid === true
 						? t("previewDocxFindInvalid")
 						: find.count === 0

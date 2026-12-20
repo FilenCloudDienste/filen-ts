@@ -40,6 +40,10 @@ interface PageEntry {
 	readonly page: Promise<MupdfPage>
 }
 
+// The most pages one `pages` request reads: a long run of pages asked at once (every page read before, read again from
+// a new revision) goes as a few requests, not one per page, and a visible page's tiles wait behind one at most.
+const PAGES_PER_REQUEST = 64
+
 // What one revision chain shares: the engine, page sizes and page objects, and each page's text.
 class PageStore {
 	readonly engine: PdfEditEngine
@@ -48,6 +52,11 @@ class PageStore {
 	readonly at: { readonly generation?: number }
 	private readonly pages = new Map<number, PageEntry>()
 	private readonly texts = new Map<number, Promise<PdfPageText>>()
+	// The pages a view shows (its text layer or links read): their text stays until the view lets the page go. Any other
+	// page's text (a whole-document read: compare, find, a form's runs) is held only while it is read.
+	private readonly shown = new Set<number>()
+	// The pages asked for in this task, read together once it ends.
+	private asked: Map<number, PromiseWithResolvers<PdfPageInfo>> | null = null
 
 	constructor(engine: PdfEditEngine, tileSize: number, generation: number | undefined) {
 		this.engine = engine
@@ -59,13 +68,7 @@ class PageStore {
 		let entry = this.pages.get(index)
 
 		if (entry === undefined) {
-			const info = this.engine.call("pages", { from: index, count: 1, ...this.at }).then(pages => {
-				const first = pages[0]
-
-				if (first === undefined) throw new RangeError("no such page")
-
-				return first
-			})
+			const info = this.info(index)
 
 			entry = { info, page: info.then(read => new MupdfPage(this, index, read)) }
 			this.pages.set(index, entry)
@@ -78,15 +81,79 @@ class PageStore {
 		return entry.page
 	}
 
-	text(index: number): Promise<PdfPageText> {
+	// A page's size and label, asked with the other pages asked in the same task: each run of consecutive pages is one
+	// request (of at most PAGES_PER_REQUEST pages).
+	private info(index: number): Promise<PdfPageInfo> {
+		let asked = this.asked
+
+		if (asked === null) {
+			const batch = new Map<number, PromiseWithResolvers<PdfPageInfo>>()
+
+			asked = batch
+			this.asked = batch
+			queueMicrotask(() => {
+				this.read(batch)
+			})
+		}
+
+		let waiting = asked.get(index)
+
+		if (waiting === undefined) {
+			waiting = Promise.withResolvers()
+			asked.set(index, waiting)
+		}
+
+		return waiting.promise
+	}
+
+	private read(asked: ReadonlyMap<number, PromiseWithResolvers<PdfPageInfo>>): void {
+		if (this.asked === asked) this.asked = null
+
+		const indices = [...asked.keys()].sort((a, b) => a - b)
+
+		for (let start = 0; start < indices.length;) {
+			let end = start + 1
+
+			while (end < indices.length && end - start < PAGES_PER_REQUEST && indices[end] === (indices[end - 1] ?? 0) + 1) end++
+
+			const run = indices.slice(start, end)
+
+			this.engine.call("pages", { from: run[0] ?? 0, count: run.length, ...this.at }).then(
+				pages => {
+					for (const [offset, index] of run.entries()) {
+						const page = pages[offset]
+
+						if (page === undefined) asked.get(index)?.reject(new RangeError("no such page"))
+						else asked.get(index)?.resolve(page)
+					}
+				},
+				(error: unknown) => {
+					for (const index of run) asked.get(index)?.reject(error)
+				}
+			)
+			start = end
+		}
+	}
+
+	// A page's text. `show`: a view shows the page, so its text stays until evict (or a change to the page).
+	text(index: number, show: boolean): Promise<PdfPageText> {
+		if (show) this.shown.add(index)
+
 		let text = this.texts.get(index)
 
 		if (text === undefined) {
-			text = this.engine.call("text", { page: index, ...this.at })
-			this.texts.set(index, text)
-			text.catch(() => {
-				if (this.texts.get(index) === text) this.texts.delete(index)
-			})
+			const read = this.engine.call("text", { page: index, ...this.at })
+
+			text = read
+			this.texts.set(index, read)
+			read.then(
+				() => {
+					if (this.texts.get(index) === read && !this.shown.has(index)) this.texts.delete(index)
+				},
+				() => {
+					if (this.texts.get(index) === read) this.texts.delete(index)
+				}
+			)
 		}
 
 		return text
@@ -102,6 +169,7 @@ class PageStore {
 
 	// The page left the view: its text and the engine's display list go; its size stays.
 	evict(index: number): void {
+		this.shown.delete(index)
 		this.texts.delete(index)
 		void this.engine.call("evict", { pages: [index], ...this.at }).catch(() => undefined)
 	}
@@ -228,7 +296,7 @@ class MupdfPage implements PdfPage<ReadableStream> {
 	}
 
 	streamTextContent(): ReadableStream {
-		const text = this.store.text(this.index)
+		const text = this.store.text(this.index, true)
 
 		return new ReadableStream({
 			start: async controller => {
@@ -243,12 +311,13 @@ class MupdfPage implements PdfPage<ReadableStream> {
 	}
 
 	async getTextContent(): Promise<PdfTextContent> {
-		return textContent(await this.store.text(this.index))
+		return textContent(await this.store.text(this.index, false))
 	}
 
-	// Its links as pdf.js gives link annotations: a URL, or an explicit destination by page index.
-	async getAnnotations(): Promise<unknown[]> {
-		const { links } = await this.store.text(this.index)
+	// Its links as pdf.js gives link annotations: a URL, or an explicit destination by page index. The display intent is
+	// a view's (the page is on screen); another (print) reads the page once.
+	async getAnnotations(params?: { readonly intent?: "display" | "print" | "any" }): Promise<unknown[]> {
+		const { links } = await this.store.text(this.index, params?.intent === "display")
 
 		return links.map(link =>
 			"url" in link
@@ -336,6 +405,11 @@ export class MupdfPdfDocument implements PdfDomDocument {
 
 	getPage(pageNumber: number): Promise<PdfPage<ReadableStream>> {
 		return this.store.page(pageNumber - 1)
+	}
+
+	// Revisions of one chain share their page store, which drops the page objects of the pages a change touched.
+	revises(other: unknown): boolean {
+		return other instanceof MupdfPdfDocument && other.store === this.store
 	}
 
 	// A named destination as an explicit one in the engine's page space.

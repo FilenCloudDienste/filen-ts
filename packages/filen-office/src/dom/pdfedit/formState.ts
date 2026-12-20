@@ -59,6 +59,7 @@ export function widgetSummary(
 		value: field.value,
 		selected: field.selected,
 		onState: field.onState,
+		exportValue: field.exportValue,
 		options: field.options,
 		maxLength: field.maxLength,
 		readOnly: field.readOnly,

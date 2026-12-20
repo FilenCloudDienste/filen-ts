@@ -325,14 +325,12 @@ export function SheetSlicerView(props: SheetControlProps) {
 
 export function SheetTimelineView(props: SheetControlProps) {
 	const { t, i18n } = useTranslation("preview")
-	const { handle, sheet, name, version, width, height, scale } = props
+	const { handle, sheet, name, version, width, height, scale, run, usable: allowed } = props
 	const timeline = useControl(handle, "timeline.get", sheet, name, version)
 	const [chosenLevel, setLevel] = useState<SheetTimelineLevel | null>(null)
-	const [scroll, setScroll] = useState(0)
-	const [dragged, setDragged] = useState<{ readonly from: TimelinePeriod; readonly to: TimelinePeriod } | null>(null)
 	const color = hex(timeline?.look.color ?? 0x4472c4)
 	const dark = timeline?.look.dark === true
-	const usable = props.usable && timeline?.refusal === null
+	const usable = allowed && timeline?.refusal === null
 	const level = chosenLevel ?? timeline?.level ?? 2
 	const monthName = new Intl.DateTimeFormat(i18n.language, { month: "short", timeZone: "UTC" })
 	const text: TimelineText = {
@@ -347,7 +345,7 @@ export function SheetTimelineView(props: SheetControlProps) {
 			disabled={!usable || timeline.selection === null}
 			color={color}
 			onClick={() => {
-				void props.run({ type: "timeline.select", sheet, name, range: null })
+				void run({ type: "timeline.select", sheet, name, range: null })
 			}}
 		>
 			<FilterXIcon size={14 * scale} />
@@ -377,29 +375,15 @@ export function SheetTimelineView(props: SheetControlProps) {
 		)
 	}
 
+	// Built only when the bounds, the level or the date system change: the strip's scroll and drag state live in
+	// TimelineStrip, so neither rebuilds the periods (up to tens of thousands at the Days level) or the month names.
 	const periods = timelinePeriods(timeline.bounds, level, timeline.date1904)
-	const cell = TIMELINE_PERIOD_WIDTH[level] * scale
-	const shownSelection = dragged === null ? timeline.selection : periodRange(dragged.from, dragged.to)
-	// Only the periods in view (and one more each side) are drawn.
-	const firstShown = Math.max(0, Math.floor(scroll / cell) - 1)
-	const lastShown = Math.min(periods.length - 1, Math.ceil((scroll + width) / cell) + 1)
-	const rowHeight = 18 * scale
 	const levels: readonly { readonly level: SheetTimelineLevel; readonly label: string }[] = [
 		{ level: 0, label: t("previewSheetTimelineYears") },
 		{ level: 1, label: t("previewSheetTimelineQuarters") },
 		{ level: 2, label: t("previewSheetTimelineMonths") },
 		{ level: 3, label: t("previewSheetTimelineDays") }
 	]
-
-	const periodAt = (event: PointerEvent<HTMLDivElement>): TimelinePeriod | undefined => {
-		const box = event.currentTarget.getBoundingClientRect()
-
-		return periods[Math.floor((event.clientX - box.left + event.currentTarget.scrollLeft) / cell)]
-	}
-
-	const commit = (range: SheetDateRange): void => {
-		void props.run({ type: "timeline.select", sheet, name, range })
-	}
 
 	return (
 		<Frame
@@ -418,6 +402,107 @@ export function SheetTimelineView(props: SheetControlProps) {
 					{clear}
 				</Header>
 			) : null}
+			<TimelineStrip
+				periods={periods}
+				level={level}
+				text={text}
+				caption={timeline.caption}
+				selection={timeline.selection}
+				date1904={timeline.date1904}
+				showSelectionLabel={timeline.showSelectionLabel}
+				allLabel={t("previewSheetTimelineAll")}
+				width={width}
+				scale={scale}
+				color={color}
+				usable={usable}
+				onSelect={range => {
+					void run({ type: "timeline.select", sheet, name, range })
+				}}
+				picker={
+					timeline.showTimeLevel ? (
+						<select
+							aria-label={t("previewSheetTimelineMonths")}
+							value={level}
+							onPointerDown={keep}
+							onChange={event => {
+								setLevel(Number(event.target.value) as SheetTimelineLevel)
+							}}
+							style={{
+								font: "inherit",
+								fontSize: "0.9em",
+								color: color,
+								background: "transparent",
+								border: "none",
+								cursor: "pointer"
+							}}
+						>
+							{levels.map(entry => (
+								<option
+									key={entry.level}
+									value={entry.level}
+								>
+									{entry.label.toUpperCase()}
+								</option>
+							))}
+						</select>
+					) : null
+				}
+			/>
+		</Frame>
+	)
+}
+
+interface TimelineStripProps {
+	readonly periods: readonly TimelinePeriod[]
+	readonly level: SheetTimelineLevel
+	readonly text: TimelineText
+	readonly caption: string
+	readonly selection: SheetDateRange | null
+	readonly date1904: boolean
+	readonly showSelectionLabel: boolean
+	readonly allLabel: string
+	readonly width: number
+	readonly scale: number
+	readonly color: string
+	readonly usable: boolean
+	readonly onSelect: (range: SheetDateRange) => void
+	readonly picker: ReactNode
+}
+
+// The selection's label and the periods' strip: scrolled and dragged over, drawing only the periods in view.
+function TimelineStrip({
+	periods,
+	level,
+	text,
+	caption,
+	selection,
+	date1904,
+	showSelectionLabel,
+	allLabel,
+	width,
+	scale,
+	color,
+	usable,
+	onSelect,
+	picker
+}: TimelineStripProps) {
+	const [scroll, setScroll] = useState(0)
+	const [dragged, setDragged] = useState<{ readonly from: TimelinePeriod; readonly to: TimelinePeriod } | null>(null)
+	const cell = TIMELINE_PERIOD_WIDTH[level] * scale
+	const shownSelection = dragged === null ? selection : periodRange(dragged.from, dragged.to)
+	// Only the periods in view (and one more each side) are drawn.
+	const firstShown = Math.max(0, Math.floor(scroll / cell) - 1)
+	const lastShown = Math.min(periods.length - 1, Math.ceil((scroll + width) / cell) + 1)
+	const rowHeight = 18 * scale
+
+	const periodAt = (event: PointerEvent<HTMLDivElement>): TimelinePeriod | undefined => {
+		const box = event.currentTarget.getBoundingClientRect()
+
+		return periods[Math.floor((event.clientX - box.left + event.currentTarget.scrollLeft) / cell)]
+	}
+
+	return (
+		<>
 			<div
 				style={{
 					display: "flex",
@@ -428,43 +513,13 @@ export function SheetTimelineView(props: SheetControlProps) {
 				}}
 			>
 				<span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-					{timeline.showSelectionLabel
-						? shownSelection === null
-							? t("previewSheetTimelineAll")
-							: selectionLabel(shownSelection, level, timeline.date1904, text)
-						: ""}
+					{showSelectionLabel ? (shownSelection === null ? allLabel : selectionLabel(shownSelection, level, date1904, text)) : ""}
 				</span>
-				{timeline.showTimeLevel ? (
-					<select
-						aria-label={t("previewSheetTimelineMonths")}
-						value={level}
-						onPointerDown={keep}
-						onChange={event => {
-							setLevel(Number(event.target.value) as SheetTimelineLevel)
-						}}
-						style={{
-							font: "inherit",
-							fontSize: "0.9em",
-							color: color,
-							background: "transparent",
-							border: "none",
-							cursor: "pointer"
-						}}
-					>
-						{levels.map(entry => (
-							<option
-								key={entry.level}
-								value={entry.level}
-							>
-								{entry.label.toUpperCase()}
-							</option>
-						))}
-					</select>
-				) : null}
+				{picker}
 			</div>
 			<div
 				role="group"
-				aria-label={timeline.caption}
+				aria-label={caption}
 				onScroll={event => {
 					setScroll(event.currentTarget.scrollLeft)
 				}}
@@ -480,10 +535,7 @@ export function SheetTimelineView(props: SheetControlProps) {
 
 					event.currentTarget.setPointerCapture(event.pointerId)
 
-					const from =
-						event.shiftKey && timeline.selection !== null
-							? periods.find(entry => periodSelected(entry, timeline.selection))
-							: undefined
+					const from = event.shiftKey && selection !== null ? periods.find(entry => periodSelected(entry, selection)) : undefined
 
 					setDragged({ from: from ?? period, to: period })
 				}}
@@ -498,7 +550,7 @@ export function SheetTimelineView(props: SheetControlProps) {
 					if (dragged === null) return
 
 					setDragged(null)
-					commit(periodRange(dragged.from, dragged.to))
+					onSelect(periodRange(dragged.from, dragged.to))
 				}}
 				onPointerCancel={() => {
 					setDragged(null)
@@ -561,6 +613,6 @@ export function SheetTimelineView(props: SheetControlProps) {
 					})}
 				</div>
 			</div>
-		</Frame>
+		</>
 	)
 }

@@ -5,6 +5,7 @@ import { OpcPackage } from "../core/opc/package"
 import { readRtf } from "../core/rtf/index"
 import { decodeUtf8 } from "../core/xml/index"
 import { buildDocx, p, type SyntheticDocx } from "./docxSynthetic"
+import { budget, cpuMs } from "./timing"
 
 const WML = "application/vnd.openxmlformats-officedocument.wordprocessingml"
 // A 1×1 PNG.
@@ -210,6 +211,20 @@ describe("convertText docx → txt, html, rtf", () => {
 		expect(vml.text.match(/<img /gu)).toHaveLength(1)
 	})
 
+	it("reads VML lengths with spaces around their unit, and a hostile one in linear time", async () => {
+		const shape = (style: string): string =>
+			`<w:p><w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml" style="${style}"><v:imagedata r:id="rIdImg"/></v:shape></w:pict></w:r></w:p>`
+		const spaced = await exported(spec(shape("width: 75 pt ;height:37.5pt ")), "html")
+
+		expect(spaced.text).toContain('width="100" height="50"')
+
+		const started = performance.now()
+		const hostile = await exported(spec(shape(`width:1${" ".repeat(200_000)}x;height:37.5pt`)), "html")
+
+		expect(performance.now() - started).toBeLessThan(5000)
+		expect(hostile.text.match(/<img /gu)).toHaveLength(1)
+	})
+
 	it("keeps a link whole around a bookmark in it", async () => {
 		const { text } = await exported(
 			spec(
@@ -285,7 +300,7 @@ describe("convertText docx → txt, html, rtf", () => {
 		expect(spans.text).toContain("Three")
 	})
 
-	it("joins a row's cells past the column bound in linear time, onto a merge's first cell when no cell shows its own", async () => {
+	it("joins a row's cells past the column bound onto a merge's first cell when no cell shows its own", async () => {
 		const table = (rows: string): string => `<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid>${rows}</w:tbl>`
 		const row = (cells: string): string => `<w:tr><w:trPr><w:gridBefore w:val="1023"/></w:trPr>${cells}</w:tr>`
 		const merged = await exported(
@@ -300,14 +315,39 @@ describe("convertText docx → txt, html, rtf", () => {
 
 		expect(merged.text).toContain("Top")
 		expect(merged.text).toContain("Secret")
+	})
 
-		const count = 80_000
-		const many = table(row(Array.from({ length: count }, (_, at) => `<w:tc>${p(`c${at}`)}</w:tc>`).join("")))
-		const started = performance.now()
-		const { text } = await exported(spec(many), "txt")
+	it("joins a row's cells past the column bound in linear time", { timeout: 60_000 }, async () => {
+		// The export's own CPU time (the source is built first), least of three runs: four times the cells may cost
+		// about four times the time, never the sixteen a quadratic join takes.
+		const wide = (count: number): Uint8Array =>
+			buildDocx(
+				spec(
+					`<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:trPr><w:gridBefore w:val="1023"/></w:trPr>${Array.from({ length: count }, (_, at) => `<w:tc>${p(`c${at}`)}</w:tc>`).join("")}</w:tr></w:tbl>`
+				)
+			)
+		const cost = async (count: number): Promise<number> => {
+			const source = wide(count)
+			let least = Infinity
 
-		expect(performance.now() - started).toBeLessThan(2000)
-		expect(text).toContain(`c${count - 1}`)
+			for (let run = 0; run < 3; run++) {
+				const started = cpuMs()
+				const converted = await convertText(source, "docx", "txt")
+
+				least = Math.min(least, cpuMs() - started)
+
+				if (!converted.ok) throw new Error(converted.refusal.message)
+
+				expect(decodeUtf8(converted.bytes)).toContain(`c${count - 1}`)
+			}
+
+			return least
+		}
+		const small = await cost(20_000)
+		const large = await cost(80_000)
+
+		expect(large).toBeLessThan(Math.max(small, 25) * 8)
+		expect(large).toBeLessThan(budget(2000))
 	})
 
 	it("saves another source through its .docx, both steps' losses counted", async () => {

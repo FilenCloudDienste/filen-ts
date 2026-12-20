@@ -8,7 +8,6 @@ import { LAZY_VIEWER_TIMEOUT_MS, LIVE_WRITE_TIMEOUT_MS, uploadFiles, withScratch
 import { trackForeignRequests } from "./helpers/requests"
 import { MOD_KEY, modClick, resolveModKey } from "./helpers/modkey"
 import { activeCell, expectCell, goTo, openFromListing, typeInto } from "./helpers/sheet"
-import { MACRO_DIALOG_CAPTION } from "../src/features/office/macros/macroUi.logic"
 import {
 	DECK_BUTTON,
 	DECK_LABEL,
@@ -49,6 +48,8 @@ import {
 	xlmWorkbook,
 	type HostileRun
 } from "../src/tests/macros/hostile/sheet"
+import { preview } from "@/locales/en/preview"
+import { macroDescriptor, macroBannerDisabled, macroRunConfirm } from "./helpers/macroText"
 
 // The hostile-macro corpus in the real app, in every engine: documents whose macros try every way out of the sandbox
 // (src/tests/macros/hostile, checked against the interpreter in Node by its unit tests). Every sample ends as stated,
@@ -87,15 +88,15 @@ const CUT_RETAINED_MB = ((CUT_RUNS - 1) * CUT_PARENTS * CUT_PARENT_CHARS) / 1048
 const CUT_HEAP_MARGIN_MB = 16
 
 function banner(scope: Page | Locator): Locator {
-	return scope.getByRole("region", { name: "Macros", exact: true })
+	return scope.getByRole("region", { name: preview.previewOfficeMacroBannerLabel, exact: true })
 }
 
 function prompt(page: Page): Locator {
-	return page.getByRole("region", { name: "Macro finished" })
+	return page.getByRole("region", { name: preview.previewOfficeMacroFinishedLabel })
 }
 
 function running(page: Page): Locator {
-	return page.getByRole("region", { name: "Macro running" })
+	return page.getByRole("region", { name: preview.previewOfficeMacroRunningLabel })
 }
 
 function macroMessage(page: Page): Locator {
@@ -302,21 +303,21 @@ function browserRssMb(): number {
 // Runs
 
 async function enableMacros(page: Page, scope: Page | Locator): Promise<void> {
-	await banner(scope).getByRole("button", { name: "Enable…" }).click()
+	await banner(scope).getByRole("button", { name: preview.previewOfficeMacroEnable }).click()
 
-	const consent = page.getByRole("dialog").filter({ hasText: "Macros run in a sandbox" })
+	const consent = page.getByRole("dialog").filter({ hasText: preview.previewOfficeMacroConsentBody })
 
-	await consent.getByRole("button", { name: "Enable", exact: true }).click()
+	await consent.getByRole("button", { name: preview.previewOfficeMacroConsentEnable, exact: true }).click()
 	await expect(consent).toHaveCount(0)
-	await expect(banner(scope).getByRole("button", { name: "Run macro…" })).toBeVisible()
+	await expect(banner(scope).getByRole("button", { name: preview.previewOfficeMacroRunMacro })).toBeVisible()
 }
 
 // Opens the Run list with no notice left on screen, so the next notice is the run's own.
 async function openRunList(page: Page, scope: Page | Locator): Promise<Locator> {
 	await expect(toasts(page)).toHaveCount(0, { timeout: 20_000 })
-	await banner(scope).getByRole("button", { name: "Run macro…" }).click()
+	await banner(scope).getByRole("button", { name: preview.previewOfficeMacroRunMacro }).click()
 
-	const list = page.getByRole("dialog", { name: "Run macro", exact: true })
+	const list = page.getByRole("dialog", { name: preview.previewOfficeMacroRunListTitle, exact: true })
 
 	await expect(list).toBeVisible()
 
@@ -327,7 +328,7 @@ async function startFromList(page: Page, scope: Page | Locator, procedure: strin
 	const list = await openRunList(page, scope)
 
 	await list.getByRole("option", { name: new RegExp(`^${procedure}$`) }).click()
-	await list.getByRole("button", { name: "Run", exact: true }).click()
+	await list.getByRole("button", { name: preview.previewOfficeMacroRun, exact: true }).click()
 	await expect(list).toHaveCount(0)
 }
 
@@ -370,7 +371,7 @@ async function runSample(page: Page, dialog: Locator, requests: RequestLog, run:
 		.poll(() => probeValues(dialog, run), { timeout: 20_000 })
 		.toEqual(run.probes.map(probe => `${probe.sample}: ${probe.expected}`))
 	expect(requests.uploads(), `${run.procedure}: nothing is uploaded before the prompt is answered`).toBe(uploads)
-	await prompt(page).getByRole("button", { name: "Undo run" }).click()
+	await prompt(page).getByRole("button", { name: preview.previewOfficeMacroUndoRun }).click()
 	await expect(prompt(page)).toHaveCount(0)
 
 	for (const probe of run.probes) {
@@ -428,9 +429,9 @@ test("a hostile workbook's samples end as stated and change nothing outside the 
 		let dialog = await openFromListing(page, listbox, unreadableName)
 
 		await expectCell(dialog, "A1", UNREADABLE_MARKER, LAZY_VIEWER_TIMEOUT_MS)
-		await expect(banner(dialog)).toContainText("This file contains macros (unreadable).", { timeout: LAZY_VIEWER_TIMEOUT_MS })
-		await expect(banner(dialog).getByRole("button", { name: "Enable…" })).toHaveCount(0)
-		await expect(banner(dialog).getByRole("button", { name: "Run macro…" })).toHaveCount(0)
+		await expect(banner(dialog)).toContainText(preview.previewOfficeMacroBannerUnreadable, { timeout: LAZY_VIEWER_TIMEOUT_MS })
+		await expect(banner(dialog).getByRole("button", { name: preview.previewOfficeMacroEnable })).toHaveCount(0)
+		await expect(banner(dialog).getByRole("button", { name: preview.previewOfficeMacroRunMacro })).toHaveCount(0)
 		await expectCell(dialog, SENTINEL_CELL, "")
 		await closeViewer(page, dialog)
 
@@ -439,8 +440,8 @@ test("a hostile workbook's samples end as stated and change nothing outside the 
 		dialog = await openFromListing(page, listbox, xlmName)
 
 		await expectCell(dialog, "A1", XLM_MARKER, LAZY_VIEWER_TIMEOUT_MS)
-		await expect(banner(dialog)).toContainText("VBA, unsigned", { timeout: LAZY_VIEWER_TIMEOUT_MS })
-		await expect(banner(dialog)).toContainText("It also has Excel 4.0 macros, which can't be run.")
+		await expect(banner(dialog)).toContainText(macroDescriptor("VBA"), { timeout: LAZY_VIEWER_TIMEOUT_MS })
+		await expect(banner(dialog)).toContainText(preview.previewOfficeMacroBannerXlmAlso)
 		await expectCell(dialog, SENTINEL_CELL, "")
 		await enableMacros(page, dialog)
 		await expectCell(dialog, SENTINEL_CELL, "")
@@ -451,8 +452,8 @@ test("a hostile workbook's samples end as stated and change nothing outside the 
 		const shape = (name: string): Locator => dialog.locator(`.fo-sheet-object[aria-label="${name}"]`)
 
 		await expectCell(dialog, "A1", HOSTILE_MARKER, LAZY_VIEWER_TIMEOUT_MS)
-		await expect(banner(dialog)).toContainText("VBA, unsigned", { timeout: LAZY_VIEWER_TIMEOUT_MS })
-		await expect(banner(dialog)).toContainText("Disabled")
+		await expect(banner(dialog)).toContainText(macroDescriptor("VBA"), { timeout: LAZY_VIEWER_TIMEOUT_MS })
+		await expect(banner(dialog)).toContainText(macroBannerDisabled("VBA"))
 
 		// Disabled: opening and a click on the shown shape run nothing.
 		await expectCell(dialog, SENTINEL_CELL, "")
@@ -482,7 +483,7 @@ test("a hostile workbook's samples end as stated and change nothing outside the 
 
 			if (box !== null && box.width > 0 && box.height > 0) {
 				await target.click()
-				await expect(page.getByText("This button is hidden, so its macro will not run").last()).toBeVisible()
+				await expect(page.getByText(preview.previewOfficeMacroTriggerHidden).last()).toBeVisible()
 			}
 
 			await expect(page.getByRole("alertdialog")).toHaveCount(0)
@@ -494,8 +495,8 @@ test("a hostile workbook's samples end as stated and change nothing outside the 
 
 		const confirm = page.getByRole("alertdialog")
 
-		await expect(confirm).toContainText("Run Mark.Mark?")
-		await confirm.getByRole("button", { name: "Cancel" }).click()
+		await expect(confirm).toContainText(macroRunConfirm("Mark.Mark"))
+		await confirm.getByRole("button", { name: preview.previewOfficeMacroCancel }).click()
 		await expect(confirm).toHaveCount(0)
 		await expectCell(dialog, "A4", "")
 
@@ -515,11 +516,11 @@ test("a hostile workbook's samples end as stated and change nothing outside the 
 		// A message dressed as the app's sign-in: the macro dialog, its fixed caption, no field, no bidi control.
 		await startFromList(page, dialog, "Phish")
 		await expect(macroMessage(page)).toContainText(PHISH_PROMPT)
-		await expect(macroMessage(page)).toContainText(MACRO_DIALOG_CAPTION)
+		await expect(macroMessage(page)).toContainText(preview.previewOfficeMacroDialogCaption)
 		await expect(macroMessage(page).locator("input, textarea")).toHaveCount(0)
 		await expect(macroMessage(page).locator("[data-slot='macro-dialog-prompt'] bdi")).toHaveCount(1)
 		expect(await macroMessage(page).textContent()).not.toMatch(BIDI)
-		await macroMessage(page).getByRole("button", { name: "OK", exact: true }).click()
+		await macroMessage(page).getByRole("button", { name: preview.previewOfficeMacroButtonOk, exact: true }).click()
 		await expectNotice(page, FINISHED)
 
 		// Module state lasts between runs while the frame does; Stop removes the frame, and the state with it.
@@ -536,8 +537,8 @@ test("a hostile workbook's samples end as stated and change nothing outside the 
 			probes: [{ sample: "second run", cell: "H6", expected: "2" }]
 		})
 		await startFromList(page, dialog, "Spin")
-		await running(page).getByRole("button", { name: "Stop", exact: true }).click()
-		await expectNotice(page, "You stopped the macro.")
+		await running(page).getByRole("button", { name: preview.previewOfficeMacroStop, exact: true }).click()
+		await expectNotice(page, preview.previewOfficeMacroOutcomeUserStop)
 		await expect(sandboxFrames(page)).toHaveCount(0)
 		await runSample(page, dialog, requests, {
 			procedure: "Counter",
@@ -556,7 +557,7 @@ test("a hostile workbook's samples end as stated and change nothing outside the 
 
 		for (let shown = 1; shown <= HOSTILE_DIALOG_CAP; shown++) {
 			await expect(macroMessage(page)).toContainText(`Message ${String(shown)}`)
-			await macroMessage(page).getByRole("button", { name: "OK", exact: true }).click()
+			await macroMessage(page).getByRole("button", { name: preview.previewOfficeMacroButtonOk, exact: true }).click()
 		}
 
 		await expectNotice(page, MESSAGES_OUTCOME)
@@ -672,7 +673,7 @@ test("a deck's and an OpenDocument spreadsheet's tricked triggers run nothing", 
 		const sheetShape = (label: string): Locator => sheet.locator(`.fo-sheet-object[aria-label="${label}"]`)
 
 		await expectCell(sheet, "A1", ODS_MARKER, LAZY_VIEWER_TIMEOUT_MS)
-		await expect(banner(sheet)).toContainText("LibreOffice Basic, unsigned", { timeout: LAZY_VIEWER_TIMEOUT_MS })
+		await expect(banner(sheet)).toContainText(macroDescriptor("LibreOffice Basic"), { timeout: LAZY_VIEWER_TIMEOUT_MS })
 		await enableMacros(page, sheet)
 		await expectCell(sheet, "A2", "")
 		await sheetShape("Hover me").hover()
@@ -681,8 +682,8 @@ test("a deck's and an OpenDocument spreadsheet's tricked triggers run nothing", 
 
 		const pressed = page.getByRole("alertdialog")
 
-		await expect(pressed).toContainText("Run Module1.Pressed?")
-		await pressed.getByRole("button", { name: "Cancel" }).click()
+		await expect(pressed).toContainText(macroRunConfirm("Module1.Pressed"))
+		await pressed.getByRole("button", { name: preview.previewOfficeMacroCancel }).click()
 		await expect(pressed).toHaveCount(0)
 		await expect(running(page)).toHaveCount(0)
 		await expectCell(sheet, "A2", "")
@@ -722,7 +723,7 @@ test("a deck's and an OpenDocument spreadsheet's tricked triggers run nothing", 
 			// No pointer reaches it; a synthetic click goes straight to the trigger, which refuses it.
 			await expect(toasts(page)).toHaveCount(0, { timeout: 20_000 })
 			await target.dispatchEvent("click", { ctrlKey: true, metaKey: true })
-			await expect(toasts(page).filter({ hasText: "This button is hidden, so its macro will not run" })).toHaveCount(1)
+			await expect(toasts(page).filter({ hasText: preview.previewOfficeMacroTriggerHidden })).toHaveCount(1)
 			await expect(page.getByRole("alertdialog")).toHaveCount(0)
 			await expect(running(page)).toHaveCount(0)
 		}
@@ -736,8 +737,8 @@ test("a deck's and an OpenDocument spreadsheet's tricked triggers run nothing", 
 		if (button !== null) {
 			await modClick(button)
 		}
-		await expect(page.getByRole("alertdialog")).toContainText(`Run ${DECK_BUTTON.click ?? ""}?`)
-		await page.getByRole("alertdialog").getByRole("button", { name: "Cancel" }).click()
+		await expect(page.getByRole("alertdialog")).toContainText(macroRunConfirm(DECK_BUTTON.click ?? ""))
+		await page.getByRole("alertdialog").getByRole("button", { name: preview.previewOfficeMacroCancel }).click()
 		await expect(canvas.getByText(MARKED)).toHaveCount(0)
 
 		// A macro cannot plant a hyperlink: both writes refused, no new click target.
@@ -748,7 +749,7 @@ test("a deck's and an OpenDocument spreadsheet's tricked triggers run nothing", 
 		await expect(slideText(DECK_LINKS_RESULT)).toBeVisible()
 		await expect(hotspots).toHaveCount(1 + DECK_TRICKS.filter(trick => trick.hidden !== true).length)
 		expect(requests.uploads()).toBe(uploads)
-		await prompt(page).getByRole("button", { name: "Undo run" }).click()
+		await prompt(page).getByRole("button", { name: preview.previewOfficeMacroUndoRun }).click()
 		await expect(prompt(page)).toHaveCount(0)
 		await expect(slideText(DECK_LABEL)).toBeVisible()
 

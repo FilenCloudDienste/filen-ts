@@ -12,6 +12,7 @@ import { R, SML, buildFixture, cells, firstTile, openFixture, savedBytes, tileEn
 import { TYPES } from "./xlsxRefsFixtures"
 import { sheetBody } from "./sheetKeysFixtures"
 import { unzipSync } from "fflate"
+import { budget, cpuMs } from "./timing"
 
 // References into other workbooks calculated from the values the file keeps of them (externalLink sheetDataSet), and
 // Edit Links: the links listed, and one broken (the formulas reading it become their values).
@@ -337,7 +338,7 @@ describe("a workbook linking to another", () => {
 			v: 0
 		}))
 		const { session } = await openFixture(linked(formulas, 1, "", large))
-		const started = performance.now()
+		const started = cpuMs()
 
 		await session.intent()
 		await session.command({ type: "cells.set", sheet: 0, cells: cells([[0, 0, "1"]]) })
@@ -346,7 +347,7 @@ describe("a workbook linking to another", () => {
 
 		for (const k of [0, 14, 30]) expect(tileEntry(tile, 0, k + 1)?.text).toBe(String((k + 1) * 2 + 1))
 		// Each formula reaches the engine as a call naming the range, not its 16,000 values.
-		expect(performance.now() - started).toBeLessThan(5000)
+		expect(cpuMs() - started).toBeLessThan(budget(5000))
 	})
 
 	it("keeps the stored result of a formula reading values the file marks failed to refresh", async () => {

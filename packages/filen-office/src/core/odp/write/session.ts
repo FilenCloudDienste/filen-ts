@@ -127,10 +127,12 @@ function readDesignMaster(source: OdpWriteSource, bytes: Uint8Array, ref: SlideR
 	}
 }
 
+// `holdsMedia`: false for a deck a flat document opened, whose saves hold no medium's stream (ApplyContext).
 export function odpSourceReading(
 	deck: Deck,
 	source: OdpWriteSource,
-	refs: OdpSessionRefs
+	refs: OdpSessionRefs,
+	holdsMedia = true
 ): SlideSourceReading & DesignReading & ComparingReading {
 	const parts = source.parts
 	const content = parts.content
@@ -194,6 +196,7 @@ export function odpSourceReading(
 		sourceBytes: src => source.sourceBytes(src),
 		newShapeId: slide => nextShapeId(deck.nodes.get(slide)?.shapes ?? []),
 		newSlideRef: () => refs.next(),
+		holdsMedia,
 		movable: shape => isBoxWritable(shape, src => source.fragmentOf(src)),
 		readShape: (_slide, raw) => shapeOf(raw, true),
 		compareShape: (_slide, raw) => shapeOf(raw, false),

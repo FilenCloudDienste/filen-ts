@@ -269,6 +269,34 @@ describe("a:bodyPr vertOverflow and horzOverflow", () => {
 		expect(shown(turned, warp)).toHaveLength(5)
 	})
 
+	it("lays out a body whose warp does not apply once, charging its runs to the budget once", () => {
+		const words = ["alpha", "beta", "gamma", "delta", "omega"].map(word => paragraph(word))
+		const run = (textWarp: TextWarp | undefined, paragraphs = words) => {
+			let calls = 0
+			const counting: BodyMeasure = (text, textRun, px) => {
+				calls++
+
+				return measure(text, textRun, px)
+			}
+			const budget = { left: 1000 }
+			const lines =
+				warpedBody(body({ verticalOverflow: "ellipsis" }), paragraphs, textWarp, [10, 20, 100, 50], budget, counting)?.lines.map(
+					line => line.pieces.map(piece => piece.text).join("")
+				) ?? []
+
+			return { lines, calls, spent: 1000 - budget.left }
+		}
+		const plain = run(undefined)
+
+		// An unknown preset is cut as an unwarped body, measured and charged exactly as one.
+		expect(run({ preset: "textNotAPreset", adjust: new Map() })).toEqual(plain)
+
+		// A known warp whose fit fails (no text to place) hands back the runs its whole layout spent.
+		const blank = [paragraph(""), paragraph("")]
+
+		expect(run({ preset: "textArchUp", adjust: new Map() }, blank).spent).toBe(run(undefined, blank).spent)
+	})
+
 	it("clips the canvas painter's text to the rectangle", () => {
 		const clipped = new RecordingCanvas()
 

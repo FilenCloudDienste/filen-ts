@@ -35,6 +35,9 @@ export interface PdfWidgetSummary {
 	readonly selected: readonly string[]
 	// A checkbox's or radio button's "on" state; null for other types.
 	readonly onState: string | null
+	// What a checkbox or radio button exports when on: its field's /Opt entry for it, else its on state; null for
+	// other types.
+	readonly exportValue: string | null
 	// A choice field's options: the export value stored, the text shown.
 	readonly options: readonly PdfWidgetOption[]
 	// 0: no limit.

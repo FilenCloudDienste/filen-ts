@@ -219,6 +219,10 @@ class RebuildMap extends StepMap {
 	}
 }
 
+// Child slots a bulk edit made step by step may copy (each step copies the document's spine; 8 bytes each, kept by
+// the transaction until it is applied): past it, the edit is refused ("tooLarge") before anything is built.
+export const MAX_COPIED_SLOTS = 16_000_000
+
 export class RebuildStep extends ReplaceStep {
 	readonly replaces: readonly Replace[]
 	// What it edits beyond its replaces ([from, to] pairs before it): text a tracked replace leaves to be marked

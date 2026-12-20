@@ -7,7 +7,14 @@ import type { PdfCommandResult, PdfEditState } from "@filen/office/core/pdfedit"
 import type { PdfEditSessionModel } from "@filen/office/react/pdfedit"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { PdfPagesController, type PdfPagesHost } from "@/features/pdf/pages/pagesController"
-import { bookmarkStarts, cropMargins, hasMargins, pageShown, unrotateMargins } from "@/features/pdf/pages/pagesSurface.logic"
+import {
+	BOOKMARK_STARTS_SLACK,
+	bookmarkStarts,
+	cropMargins,
+	hasMargins,
+	pageShown,
+	unrotateMargins
+} from "@/features/pdf/pages/pagesSurface.logic"
 import type { PdfEngine } from "@/features/pdf/session/engineWorker"
 import { previewPdfPages } from "@/locales/en/previewPdf/pages"
 
@@ -981,6 +988,29 @@ describe("crop geometry", () => {
 		}
 
 		expect(await bookmarkStarts(document as never)).toEqual([0, 3])
+	})
+
+	it("stops looking bookmarks up once every page starts one, or past one lookup per page and a margin", async () => {
+		let lookups = 0
+		// 100,000 top-level bookmarks named "n", each going to page n modulo `spread`.
+		const document = (numPages: number, spread: number) => ({
+			numPages,
+			getOutline: () =>
+				Promise.resolve(Array.from({ length: 100_000 }, (_, index) => ({ title: "B", dest: String(index), items: [] }))),
+			getDestination: (name: string) => {
+				lookups++
+
+				return Promise.resolve([Number(name) % spread, { name: "Fit" }])
+			}
+		})
+
+		expect(await bookmarkStarts(document(3, 3) as never)).toEqual([0, 1, 2])
+		expect(lookups).toBe(3)
+
+		lookups = 0
+
+		expect(await bookmarkStarts(document(10, 1) as never)).toEqual([0])
+		expect(lookups).toBe(10 + BOOKMARK_STARTS_SLACK)
 	})
 
 	it("tells whether a page shows in the scroller", () => {

@@ -1,6 +1,7 @@
 import type * as Mupdf from "mupdf"
 import {
 	detectFormFields,
+	PDF_DETECT_MAX_CHARS,
 	type DetectChar,
 	type DetectLine,
 	type DetectRule,
@@ -31,10 +32,12 @@ function quadBounds(quad: Mupdf.Quad): PdfRect {
 	return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
 }
 
-function textLines(page: Mupdf.PDFPage): DetectLine[] {
+// The page's horizontal text lines, or null when it draws more than PDF_DETECT_MAX_CHARS characters (no form).
+function textLines(page: Mupdf.PDFPage): DetectLine[] | null {
 	const text = page.toStructuredText("preserve-whitespace")
 	const lines: DetectLine[] = []
 	let chars: DetectChar[] | null = null
+	let count = 0
 
 	try {
 		text.walk({
@@ -43,7 +46,9 @@ function textLines(page: Mupdf.PDFPage): DetectLine[] {
 				chars = wmode === 0 && Math.abs(direction[1]) < 0.01 && direction[0] > 0 ? [] : null
 			},
 			onChar: (c, _origin, _font, _size, quad) => {
-				chars?.push({ c, rect: quadBounds(quad) })
+				if (chars === null || ++count > PDF_DETECT_MAX_CHARS) return
+
+				chars.push({ c, rect: quadBounds(quad) })
 			},
 			endLine: () => {
 				if (chars !== null && chars.length > 0) lines.push({ chars })
@@ -55,7 +60,7 @@ function textLines(page: Mupdf.PDFPage): DetectLine[] {
 		text.destroy()
 	}
 
-	return lines
+	return count > PDF_DETECT_MAX_CHARS ? null : lines
 }
 
 export interface LineArt {
@@ -213,11 +218,15 @@ function normalised(rect: Mupdf.Rect): PdfRect {
 
 // The fields a page's drawing asks for (page space), none over a field it has.
 export function detectPageFields(mupdf: MupdfModule, page: Mupdf.PDFPage): PdfDetectedField[] {
+	const lines = textLines(page)
+
+	if (lines === null) return []
+
 	const art = lineArt(mupdf, page)
 
 	return detectFormFields({
 		box: normalised(page.getBounds()),
-		lines: textLines(page),
+		lines,
 		boxes: art.boxes,
 		rules: art.rules,
 		verticals: art.verticals,

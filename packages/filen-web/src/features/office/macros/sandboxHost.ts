@@ -19,6 +19,7 @@ import { MACRO_BRIDGE_LIMITS, MACRO_HEAP_LIMITS, MACRO_RUN_LIMITS, MACRO_UTF16_U
 import type { MacroLanguage } from "@filen/office/core/macros/types"
 import type { MacroModuleInput } from "@filen/office/core/macros/lang/resolve"
 import { MacroSandboxProjectSchema } from "@/features/office/macros/bridgeSchemas"
+import { recoverIfNewerBuild } from "@/lib/appUpdate"
 import { log } from "@/lib/log"
 import { registerPreviewDisposer } from "@/lib/workers/previewDisposers"
 import { MACRO_FRAME_CONNECT, createMacroFrame } from "@/macroFrame/frame"
@@ -684,6 +685,12 @@ export class MacroSandboxHost {
 		this.frame = null
 		frame.removed = reason
 		frame.dispose()
+
+		if (reason === "unavailable") {
+			// The frame's scripts are content-hashed assets, and a deploy removes the previous build's files
+			// (appUpdate.ts): a frame that never starts may be one whose build is gone.
+			recoverIfNewerBuild()
+		}
 
 		const run = this.active
 

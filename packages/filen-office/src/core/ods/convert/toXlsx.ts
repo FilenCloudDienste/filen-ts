@@ -25,7 +25,7 @@ import { XlsxDocument } from "../../xlsx/edit/document"
 import { RenderStyleTable } from "../../sheet/session"
 import { TRANSITIONAL } from "../../xlsx/write/namespaces"
 import { cellRef, parseCellRef } from "../../xlsx/write/text"
-import { newVml } from "../../xlsx/comments/vml"
+import { newVml, vmlBlockCount } from "../../xlsx/comments/vml"
 import { planRefEdit } from "../../xlsx/refs/plan"
 import { currentSection } from "../write/features"
 import { textSheetName } from "../../xlsx/convert/text"
@@ -771,6 +771,9 @@ function namesMacro(bytes: Uint8Array): boolean {
 
 // The notes' legacy drawing (the shapes Excel shows notes in): one per sheet with notes, with its relationship.
 function noteDrawings(parts: Map<string, Uint8Array>, overrides: string[], workbook: XlsxWorkbook, sections: Map<number, string>): void {
+	// Each drawing's id blocks follow the one before's: a sheet with 1024 or more notes takes several.
+	let block = 1
+
 	workbook.sheets.forEach((entry, index) => {
 		const model = entry.model
 
@@ -805,7 +808,8 @@ function noteDrawings(parts: Map<string, Uint8Array>, overrides: string[], workb
 
 		const id = `rId${n}`
 
-		parts.set(vml, newVml(index + 1, cells))
+		parts.set(vml, newVml(block, cells))
+		block += vmlBlockCount(cells.length)
 		parts.set(
 			relsName,
 			encodeUtf8(

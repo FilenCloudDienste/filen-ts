@@ -112,6 +112,32 @@ describe("DocxWatermarkDialog", () => {
 		fireEvent.click(apply())
 		expect(execute).toHaveBeenCalledWith({ type: "page.watermark", watermark: { kind: "picture", scale: 200, washout: true } })
 	})
+
+	it("keeps the document's picture at its size when only its washout changes, and sends nothing unchanged", () => {
+		const { execute } = renderDialog({ kind: "picture", washout: true })
+
+		expect(screen.getByRole("combobox", { name: "Scale" }).textContent).toContain("Current size")
+		expect(apply().hasAttribute("disabled")).toBe(true)
+		fireEvent.click(screen.getByRole("switch", { name: "Washout" }))
+		fireEvent.click(apply())
+		expect(execute).toHaveBeenCalledWith({ type: "page.watermark", watermark: { kind: "picture", keepSize: true, washout: false } })
+	})
+
+	it("sends nothing for the document's text watermark unchanged", () => {
+		renderDialog({ kind: "text", text: "URGENT", font: "Arial", color: "FF0000", semitransparent: false, layout: "horizontal" })
+
+		expect(apply().hasAttribute("disabled")).toBe(true)
+		fireEvent.change(screen.getByRole("combobox", { name: "Text" }), { target: { value: "DRAFT" } })
+		expect(apply().hasAttribute("disabled")).toBe(false)
+	})
+
+	it("puts a watermark only some pages show on every page, unchanged", () => {
+		const { execute } = renderDialog({ kind: "picture", washout: true, partial: true })
+
+		expect(apply().hasAttribute("disabled")).toBe(false)
+		fireEvent.click(apply())
+		expect(execute).toHaveBeenCalledWith({ type: "page.watermark", watermark: { kind: "picture", keepSize: true, washout: true } })
+	})
 })
 
 describe("watermark form", () => {
@@ -128,9 +154,23 @@ describe("watermark form", () => {
 		})
 		expect(watermarkCommand({ ...form, font: "  Georgia " })).toMatchObject({ watermark: { font: "Georgia" } })
 		expect(watermarkCommand({ ...form, text: "TWO\nLINES" })).toBeNull()
-		expect(watermarkCommand({ ...watermarkForm({ kind: "picture", washout: false }, "CONFIDENTIAL"), kind: "picture" })).toEqual({
+		// The document's picture, unchanged: nothing to send; its washout changed: its size kept.
+		const own = watermarkForm({ kind: "picture", washout: false }, "CONFIDENTIAL")
+
+		expect(own.scale).toBe("keep")
+		expect(watermarkCommand(own)).toBeNull()
+		expect(watermarkCommand({ ...own, washout: true })).toEqual({
+			type: "page.watermark",
+			watermark: { kind: "picture", keepSize: true, washout: true }
+		})
+		expect(watermarkCommand({ ...own, scale: "auto" })).toEqual({
 			type: "page.watermark",
 			watermark: { kind: "picture", washout: false }
+		})
+		// Another picture chosen while the size is kept: fitted to the margins.
+		expect(watermarkCommand({ ...own, picture: { handle: 4, name: "new.png" } })).toEqual({
+			type: "page.watermark",
+			watermark: { kind: "picture", media: 4, washout: false }
 		})
 	})
 

@@ -109,7 +109,8 @@ export const MAX_WATERMARK_SCALE = 500
 // A watermark (Word's Design > Watermark): text sized to fit the margins, in `font` (default Calibri) and `color`
 // (RRGGBB, default silver), half transparent unless `semitransparent` is false, turned 45 degrees up unless laid out
 // level; or a picture (a media handle; left out: the picture watermark the pages show keeps its picture) at `scale`
-// percent of its natural size (left out: fitted to the margins), washed out unless `washout` is false.
+// percent of its natural size (left out: fitted to the margins), washed out unless `washout` is false. `keepSize`
+// keeps the picture the pages show at the size it has there (without a picture: a new one takes `scale`).
 export type DocxWatermark =
 	| {
 			readonly kind: "text"
@@ -119,7 +120,13 @@ export type DocxWatermark =
 			readonly semitransparent?: boolean
 			readonly layout?: DocxWatermarkLayout
 	  }
-	| { readonly kind: "picture"; readonly media?: number; readonly scale?: number; readonly washout?: boolean }
+	| {
+			readonly kind: "picture"
+			readonly media?: number
+			readonly scale?: number
+			readonly keepSize?: boolean
+			readonly washout?: boolean
+	  }
 
 export type SectionCommand =
 	| { readonly type: "insert.sectionBreak"; readonly kind: DocxSectionBreak }
@@ -443,14 +450,16 @@ function watermark(value: object): DocxWatermark | null | undefined {
 	if (kind === "picture") {
 		const media = optional(holder, "media", (h, key) => intArg(h, key, 1, Number.MAX_SAFE_INTEGER))
 		const scale = optional(holder, "scale", (h, key) => intArg(h, key, 1, MAX_WATERMARK_SCALE))
+		const keepSize = optional(holder, "keepSize", boolArg)
 		const washout = optional(holder, "washout", boolArg)
 
-		if (!media.ok || !scale.ok || !washout.ok) return undefined
+		if (!media.ok || !scale.ok || !keepSize.ok || !washout.ok) return undefined
 
 		return {
 			kind,
 			...(media.value === undefined ? {} : { media: media.value }),
 			...(scale.value === undefined ? {} : { scale: scale.value }),
+			...(keepSize.value === undefined ? {} : { keepSize: keepSize.value }),
 			...(washout.value === undefined ? {} : { washout: washout.value })
 		}
 	}

@@ -2,6 +2,7 @@ import type { MacroProcedureInfo, MacroRunInit } from "@filen/office/core/macros
 import type { MacroRefusalKind } from "@filen/office/core/macros/lang/bytecode"
 import type { MacroRunResult } from "@filen/office/core/macros/lang/vm"
 import type { MacroSignatureState } from "@filen/office/core/macros/types"
+import type { PreviewKey } from "@/lib/i18n"
 import { log } from "@/lib/log"
 import {
 	MacroBridge,
@@ -163,8 +164,6 @@ export type MacroRunState =
 	| {
 			readonly phase: "running"
 			readonly target: MacroRunTarget
-			// Application.StatusBar (sanitized by the bridge); "" for none.
-			readonly status: string
 			readonly dialog: { readonly id: number; readonly request: MacroDialogRequest } | null
 			readonly stopping: boolean
 	  }
@@ -191,20 +190,21 @@ export type MacroTriggerRefusal =
 	// The host could not pause its autosave, so the run did not start.
 	| "notStarted"
 
-export const MACRO_TRIGGER_MESSAGES: Readonly<Record<Exclude<MacroTriggerRefusal, "disabled">, string>> = Object.freeze({
-	hidden: "This button is hidden, so its macro will not run",
-	notInFile: "This button's macro is not in this file",
-	notRunnable: "This macro can't run: its module has an error",
-	busy: "A macro is already running",
-	prompt: "Keep or undo the last macro's changes first",
-	unavailable: "The macro sandbox could not start",
-	notStarted: "The macro could not start"
+// The keys of the messages (preview namespace); the UI translates them.
+export const MACRO_TRIGGER_MESSAGES: Readonly<Record<Exclude<MacroTriggerRefusal, "disabled">, PreviewKey>> = Object.freeze({
+	hidden: "previewOfficeMacroTriggerHidden",
+	notInFile: "previewOfficeMacroTriggerNotInFile",
+	notRunnable: "previewOfficeMacroTriggerNotRunnable",
+	busy: "previewOfficeMacroTriggerBusy",
+	prompt: "previewOfficeMacroTriggerPrompt",
+	unavailable: "previewOfficeMacroTriggerUnavailable",
+	notStarted: "previewOfficeMacroTriggerNotStarted"
 })
 
-export const MACRO_TOO_LARGE_MESSAGE = "This macro was stopped: its changes are too large to undo, so they were undone"
+export const MACRO_TOO_LARGE_MESSAGE: PreviewKey = "previewOfficeMacroOutcomeTooLarge"
 
 export type MacroRunNotice =
-	| { readonly kind: "refused"; readonly reason: Exclude<MacroTriggerRefusal, "disabled">; readonly message: string }
+	| { readonly kind: "refused"; readonly reason: Exclude<MacroTriggerRefusal, "disabled">; readonly message: PreviewKey }
 	// A run that left nothing to keep: it changed nothing, or its changes were too large to undo and were rolled back.
 	| { readonly kind: "finished"; readonly result: MacroRunResult; readonly tooLarge: boolean }
 
@@ -355,6 +355,26 @@ const INTERNAL_RESULT: MacroRunResult = Object.freeze({
 	ledgerPeak: 0
 })
 
+const STATUS_FALLBACK_MS = 16
+
+// Runs `callback` at the next frame (a timer where there are no frames), so a loop of StatusBar assignments draws once
+// per frame. Returns the cancel.
+function nextFrame(callback: () => void): () => void {
+	if (typeof requestAnimationFrame === "function") {
+		const frame = requestAnimationFrame(callback)
+
+		return () => {
+			cancelAnimationFrame(frame)
+		}
+	}
+
+	const timer = setTimeout(callback, STATUS_FALLBACK_MS)
+
+	return () => {
+		clearTimeout(timer)
+	}
+}
+
 interface OpenDialog {
 	readonly id: number
 	readonly request: MacroDialogRequest
@@ -379,6 +399,13 @@ export class MacroRunController {
 	private generation = 0
 	private dialog: OpenDialog | null = null
 	private lastDialog = 0
+	// Application.StatusBar (sanitized by the bridge; "" for none), its own store: only the run overlay reads it, and a
+	// status call never renders the editor (nor anything at all before it returns, as the call's time counts against
+	// the run). `pendingStatus` waits for the next frame.
+	private readonly statusListeners = new Set<() => void>()
+	private status = ""
+	private pendingStatus: string | null = null
+	private cancelStatusFrame: (() => void) | null = null
 
 	public constructor(options: MacroRunControllerOptions) {
 		this.sandbox = options.sandbox
@@ -402,10 +429,21 @@ export class MacroRunController {
 
 	public readonly getSnapshot = (): MacroRunState => this.state
 
+	// The running macro's StatusBar text, for useSyncExternalStore: published at most once per frame.
+	public readonly subscribeStatus = (listener: () => void): (() => void) => {
+		this.statusListeners.add(listener)
+
+		return () => {
+			this.statusListeners.delete(listener)
+		}
+	}
+
+	public readonly getStatus = (): string => this.status
+
 	// Why nothing can start now (for the Run list), or undefined.
-	public blockedReason(): string | undefined {
+	public blockedReason(): PreviewKey | undefined {
 		if (this.disposed || !this.enabled) {
-			return "Macros are disabled for this file"
+			return "previewOfficeMacroTriggerDisabled"
 		}
 
 		switch (this.state.phase) {
@@ -437,7 +475,48 @@ export class MacroRunController {
 	private set(state: MacroRunState): void {
 		this.state = state
 
+		// The status line is the running macro's only.
+		if (state.phase !== "running") {
+			this.publishStatus("")
+		}
+
 		for (const listener of this.listeners) {
+			listener()
+		}
+	}
+
+	// A StatusBar assignment: kept, and published at the next frame (one frame for any number of assignments).
+	private queueStatus(text: string): void {
+		this.pendingStatus = text
+
+		if (this.cancelStatusFrame !== null) {
+			return
+		}
+
+		this.cancelStatusFrame = nextFrame(() => {
+			this.cancelStatusFrame = null
+
+			const pending = this.pendingStatus
+
+			if (pending !== null && this.state.phase === "running") {
+				this.publishStatus(pending)
+			}
+		})
+	}
+
+	// Publishes `text` now, dropping any text waiting for a frame.
+	private publishStatus(text: string): void {
+		this.pendingStatus = null
+		this.cancelStatusFrame?.()
+		this.cancelStatusFrame = null
+
+		if (this.status === text) {
+			return
+		}
+
+		this.status = text
+
+		for (const listener of this.statusListeners) {
 			listener()
 		}
 	}
@@ -491,7 +570,9 @@ export class MacroRunController {
 		this.generation++
 		this.confirmed = false
 		this.sandbox.dispose()
+		this.publishStatus("")
 		this.listeners.clear()
+		this.statusListeners.clear()
 	}
 
 	// -----------------------------------------------------------------------------------------------------------
@@ -626,7 +707,7 @@ export class MacroRunController {
 		let bridge: MacroBridge | null = null
 		let opened = false
 
-		this.set(Object.freeze({ phase: "running", target, status: "", dialog: null, stopping: false }))
+		this.set(Object.freeze({ phase: "running", target, dialog: null, stopping: false }))
 
 		// Autosave first: nothing of the run may be saved before the prompt is answered. Without the pause, no run.
 		try {
@@ -914,10 +995,8 @@ export class MacroRunController {
 				return { value: "value" in answer ? answer.value : undefined }
 			},
 			status: text => {
-				const state = this.state
-
-				if (state.phase === "running" && state.status !== text) {
-					this.set(Object.freeze({ ...state, status: text }))
+				if (this.state.phase === "running") {
+					this.queueStatus(text)
 				}
 
 				return {}

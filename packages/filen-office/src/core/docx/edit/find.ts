@@ -16,7 +16,7 @@ import { controlSpans } from "../forms/positions"
 import { sessionOfDoc } from "../forms/sessions"
 import { prebuiltTracking, trackedReplace } from "../review/track"
 import type { StoryPart } from "../model/index"
-import { RebuildStep, containment, type Replace } from "./invariants/core"
+import { MAX_COPIED_SLOTS, RebuildStep, containment, type Replace } from "./invariants/core"
 import { permissionRanges, protectionOf } from "./protection"
 import { docxSchema } from "./schema"
 import type { DocxEditorSession } from "./session"
@@ -836,10 +836,6 @@ function pushInline(out: Node[], node: Node): void {
 // Unchanged content (positions) between two blocks with matches past which they are replaced apart: a replace
 // copies its spine and every check walks what it spans, so a sparse Replace All costs what it changes.
 const SPARSE = 4096
-
-// Child slots Replace All's paragraph by paragraph replaces may copy (8 bytes each, kept by the transaction
-// until it is applied): past it, the Replace All is refused before anything is built.
-const MAX_COPIED_SLOTS = 16_000_000
 
 export type ReplaceAllResult =
 	| { readonly tr: Transaction; readonly count: number }

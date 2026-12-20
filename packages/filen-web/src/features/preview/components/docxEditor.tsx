@@ -370,8 +370,8 @@ interface SaveSourceOptions {
 	// Opened with its password: what is handed to the upload must be sealed, as a compound file (an Office document)
 	// or as an OpenDocument package whose streams are all encrypted.
 	sealed: SealedUpload | undefined
-	// The file was stored (these bytes): what it holds is saved.
-	onSaved: (bytes: Uint8Array) => void
+	// The file was written (these bytes, before the upload takes their buffer): returns what runs once it was stored.
+	onWritten: (bytes: Uint8Array) => () => void
 	// Autosave is held for a macro run's prompt: an autosave (the editor's idle one, or the overlay's save again) is
 	// refused quietly, a save the user asks for goes through.
 	autosavePaused: () => boolean
@@ -413,7 +413,7 @@ function docxSaveSource({
 	host,
 	editor,
 	sealed,
-	onSaved,
+	onWritten,
 	autosavePaused,
 	onRefused,
 	onLocked,
@@ -447,11 +447,13 @@ function docxSaveSource({
 				encrypted: sealed !== undefined
 			})
 
+			const saved = onWritten(written.bytes)
+
 			return {
 				...written,
 				commit: () => {
 					written.commit()
-					onSaved(written.bytes)
+					saved()
 
 					if (written.locked !== undefined) {
 						onLocked(written.locked)
@@ -734,7 +736,11 @@ export function DocxEditView({
 	const [readAloud] = useState(() => {
 		const engine = browserSpeechEngine()
 
-		return engine === undefined ? undefined : createDocxReadAloud(engine)
+		return engine === undefined
+			? undefined
+			: createDocxReadAloud(engine, () => {
+					toast.error(t("previewDocxReadAloudNoVoice"))
+				})
 	})
 
 	useEffect(() => () => readAloud?.stop(), [readAloud])
@@ -1149,12 +1155,13 @@ export function DocxEditView({
 			host: opened.editing,
 			editor,
 			sealed,
-			onSaved: saved => {
-				setAutosaveHeld(false)
-
+			onWritten: written => {
 				// A sealed file's macros stay read from the plain package opened: the editor never changes its project.
-				if (sealed === undefined) {
-					macroSource.saved(saved)
+				const keep = sealed === undefined ? macroSource.saving(written) : undefined
+
+				return () => {
+					setAutosaveHeld(false)
+					keep?.()
 				}
 			},
 			autosavePaused: () => macroPausedRef.current,

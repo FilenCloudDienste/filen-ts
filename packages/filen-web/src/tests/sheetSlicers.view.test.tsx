@@ -6,6 +6,22 @@ import type { SheetCommand, SheetSlicer, SheetTimeline } from "@filen/office/cor
 import type { SheetHandle } from "@/features/spreadsheet/hooks/useSheetSession"
 import { SheetSlicerView, SheetTimelineView } from "@/features/spreadsheet/slicers/sheetSlicers"
 
+// Counts the timeline's period builds: scrolling or dragging over the strip must not build them again.
+const periodBuilds = vi.hoisted(() => ({ count: 0 }))
+
+vi.mock("@filen/office/core/sheet", async importOriginal => {
+	const actual = await importOriginal<typeof import("@filen/office/core/sheet")>()
+
+	return {
+		...actual,
+		timelinePeriods: (...args: Parameters<typeof actual.timelinePeriods>) => {
+			periodBuilds.count++
+
+			return actual.timelinePeriods(...args)
+		}
+	}
+})
+
 // A slicer and a timeline drawn from what the session answers: a click on an item selects it alone (Ctrl adds), Clear
 // Filter selects every item, and a click on a timeline's period selects it.
 
@@ -120,5 +136,57 @@ describe("slicer and timeline views", () => {
 		fireEvent.pointerDown(strip, { clientX: 50, button: 0, pointerId: 1 })
 		fireEvent.pointerUp(strip, { clientX: 50, pointerId: 1 })
 		expect(run.mock.calls[0]?.[0]).toEqual({ type: "timeline.select", sheet: 0, name: "Date", range: { start: 43862, end: 43890 } })
+	})
+
+	it("builds a timeline's periods once, however the strip is scrolled or dragged over", async () => {
+		const run = vi.fn((_command: SheetCommand) => Promise.resolve(true))
+		const { container } = render(
+			<SheetTimelineView
+				handle={handleOf({ "timeline.get": TIMELINE })}
+				sheet={0}
+				name="Date"
+				version={1}
+				width={300}
+				height={120}
+				scale={1}
+				usable
+				run={run}
+			/>
+		)
+
+		await waitFor(() => {
+			expect(container.querySelector('[role="group"]')).not.toBeNull()
+		})
+
+		const strip = container.querySelector<HTMLElement>('[role="group"]')
+
+		if (strip === null) throw new Error("no strip")
+
+		strip.getBoundingClientRect = () => ({
+			left: 0,
+			top: 0,
+			right: 300,
+			bottom: 100,
+			width: 300,
+			height: 100,
+			x: 0,
+			y: 0,
+			toJSON: () => ({})
+		})
+		strip.setPointerCapture = () => undefined
+
+		const built = periodBuilds.count
+
+		for (const left of [10, 40, 80]) {
+			strip.scrollLeft = left
+			fireEvent.scroll(strip)
+		}
+
+		fireEvent.pointerDown(strip, { clientX: 10, button: 0, pointerId: 1 })
+		fireEvent.pointerMove(strip, { clientX: 100, pointerId: 1 })
+		fireEvent.pointerMove(strip, { clientX: 150, pointerId: 1 })
+		fireEvent.pointerUp(strip, { clientX: 150, pointerId: 1 })
+		expect(run).toHaveBeenCalledTimes(1)
+		expect(periodBuilds.count).toBe(built)
 	})
 })

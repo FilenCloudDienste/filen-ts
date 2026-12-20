@@ -8,7 +8,7 @@ import type { SheetToolbarProps } from "@/features/spreadsheet/toolbar/sheetTool
 import type { SheetTabs as SheetTabsComponent } from "@/features/spreadsheet/tabs/sheetTabs"
 import { registerAllActions } from "@/lib/keymap/actions"
 import { preview } from "@/locales/en/preview"
-import { bar, goTo, nameBox, openViewer, stubSheetCanvas } from "@/tests/support/sheetViewerHarness"
+import { bar, goTo, nameBox, openViewer, settleSheet, stubSheetCanvas } from "@/tests/support/sheetViewerHarness"
 
 // The sheet view as the app builds it (the React Compiler compiles the spreadsheet feature here too): the ribbon and
 // the sheet tabs are not rendered again while an entry is typed, and the tabs not while the selection moves. A
@@ -84,10 +84,8 @@ async function open(): Promise<void> {
 	await openViewer(source)
 	await screen.findByRole("toolbar", { name: preview.previewOfficeRibbonCommands })
 	await screen.findByRole("tab", { name: "Two" })
-	// Whatever the opening still brings (the engine, the active cell's format) has landed.
-	await act(async () => {
-		await new Promise(resolve => setTimeout(resolve, 200))
-	})
+	// Whatever the opening still brings (the other sheets, the active cell's format) has landed.
+	await settleSheet()
 }
 
 describe("the sheet view's chrome", () => {
@@ -104,6 +102,8 @@ describe("the sheet view's chrome", () => {
 		await waitFor(() => {
 			expect(bar().value).toBe("x")
 		})
+		// The first keystroke said the user set out to edit: the proof it started has answered.
+		await settleSheet()
 
 		const before = { ...renders }
 
@@ -114,6 +114,8 @@ describe("the sheet view's chrome", () => {
 			})
 		}
 
+		// Counted once nothing is under way, so a late commit the typing caused is counted too.
+		await settleSheet()
 		expect(renders).toEqual(before)
 	})
 
@@ -126,6 +128,7 @@ describe("the sheet view's chrome", () => {
 		await goTo("A2")
 		await goTo("C5")
 		expect(nameBox()).toBe("C5")
+		await settleSheet()
 		expect(renders.tabs).toBe(before)
 	})
 })

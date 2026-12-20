@@ -125,7 +125,7 @@ async function sealOdp(zip: Uint8Array, deck: Deck, own: Chosen | undefined): Pr
 // An OpenDocument deck's sealing as its password stands now, for one save; a flat XML deck, which holds no
 // encryption, is written as one document instead.
 export function holdOdpSeal(deck: Deck): HeldSeal {
-	if (isFlatOdpDeck(deck)) return { seal: zip => flattenOdp(zip), end: () => undefined }
+	if (isFlatOdpDeck(deck)) return { seal: (zip, slicing) => flattenOdp(zip, { slicing }), end: () => undefined }
 
 	const held = holdChosen(deck)
 

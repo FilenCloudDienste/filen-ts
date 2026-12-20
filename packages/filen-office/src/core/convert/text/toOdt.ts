@@ -2133,8 +2133,9 @@ class Converter {
 			...(meta === undefined ? [] : ([["meta.xml", encodeUtf8(meta)]] as [string, Uint8Array][]))
 		]
 		const opc = this.pkg.opc
-		// Pictures go across as their compressed entries, renamed (never inflated, held or deflated again); one the
-		// archive does not hold as written is read and stored.
+		// Pictures go across as their compressed entries, renamed (never held or deflated again); one the archive does
+		// not hold as written is read and stored. A renamed copy is not checked as it is written, so each is first
+		// inflated and CRC-checked in a stream: a damaged picture refuses the conversion as reading it would.
 		const pictures: { name: string; item: ZipPlanItem; type: string }[] = []
 
 		// The body and the master pages' stories are charged as written: content.xml's head, settings and metadata.
@@ -2148,6 +2149,7 @@ class Converter {
 
 			if (entry !== undefined) {
 				this.spend(entry.compressedSize)
+				await opc.zip.verify(entry, this.job?.aborting)
 				pictures.push({ name: path, item: { kind: "copy", entry, name: path }, type })
 
 				continue

@@ -233,11 +233,28 @@ describe("scopes", () => {
 		expect(listing(ok("Function F(a)\n    F = F + a\nEnd Function"), "F")).toEqual([
 			"LOAD_LOCAL 1",
 			"LOAD_BYREF 0",
-			"ADD",
+			"ADD_VARIANT",
 			"STORE_LOCAL 1 0",
 			"RETURN"
 		])
 		expect(listing(ok("Function F()\n    F = F + 1\nEnd Function"), "F")).not.toContain("CALL F 0 0")
+	})
+
+	it("widens +, - and * only when an operand is a Variant", () => {
+		const program = ok(
+			[
+				"Function T(a As Integer, b) As Long",
+				"    Dim c As Long",
+				"    c = a * 2 + 3 - -a",
+				"    c = a * b",
+				"    c = -b",
+				"    c = T(a, b) * 2",
+				"End Function"
+			].join("\n")
+		)
+		const ops = listing(program, "T").filter(line => /^(ADD|SUB|MUL|NEG)/u.test(line))
+
+		expect(ops).toEqual(["MUL", "ADD", "NEG", "SUB", "MUL_VARIANT", "NEG_VARIANT", "MUL"])
 	})
 
 	it("keeps the function name with arguments or as a statement a recursive call", () => {

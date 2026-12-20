@@ -54,6 +54,10 @@ const EMU_PER_UNIT: Readonly<Record<string, number>> = {
 // Structure walked below the root (definitions, trace groups): deeper markup is not read.
 const MAX_DEPTH = 32
 
+// Children of a trace format searched for the X and Y channels (each trace's decoder holds state for the channels up
+// to them): a format naming either past its first this many is read as the default X, Y pair.
+const MAX_CHANNELS = 64
+
 interface Format {
 	readonly x: number
 	readonly y: number
@@ -101,9 +105,14 @@ function formatOf(document: XmlDocument, traceFormat: number): Format {
 	let x = -1
 	let y = -1
 	let index = 0
+	let visited = 0
 
 	// Regular channels in order; intermittent ones (inkml:intermittentChannels) follow them and are never X or Y here.
-	for (let channel = document.firstChildElement(traceFormat); channel >= 0; channel = document.nextSiblingElement(channel)) {
+	for (
+		let channel = document.firstChildElement(traceFormat);
+		channel >= 0 && visited++ < MAX_CHANNELS;
+		channel = document.nextSiblingElement(channel)
+	) {
 		if (document.localName(channel) !== "channel") continue
 
 		const name = document.attribute(channel, "name")
@@ -371,9 +380,9 @@ interface Scope {
 	readonly brush: InkBrush
 }
 
-// The strokes of an InkML document, or undefined when it holds none or more than `limit` points (its fallback
-// picture is drawn instead).
-export function parseInkml(document: XmlDocument, limit: number): InkDrawing | undefined {
+// The strokes of an InkML document, or undefined when it holds none, more than `limit` points or more than
+// `traceLimit` traces, empty ones included (its fallback picture is drawn instead).
+export function parseInkml(document: XmlDocument, limit: number, traceLimit: number): InkDrawing | undefined {
 	const root = document.documentElement()
 
 	if (root < 0 || document.localName(root) !== "ink") return undefined
@@ -440,6 +449,7 @@ export function parseInkml(document: XmlDocument, limit: number): InkDrawing | u
 
 	const traces: InkTrace[] = []
 	let points = 0
+	let seen = 0
 	let minX = Infinity
 	let minY = Infinity
 	let maxX = -Infinity
@@ -460,6 +470,12 @@ export function parseInkml(document: XmlDocument, limit: number): InkDrawing | u
 
 				scope = { format: contextFormat(document, child, ids) ?? base.format, brush: contextBrush(child) ?? base.brush }
 			} else if (local === "trace") {
+				if (++seen > traceLimit) {
+					over = true
+
+					return
+				}
+
 				const own = scoped(child, scope)
 				const decoded = decodeTrace(document.textContent(child), own.format, limit - points)
 

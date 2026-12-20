@@ -80,12 +80,15 @@ function wordStarts(text: string): Uint8Array {
 	}
 
 	for (let k = 0; k < text.length; k++) {
-		if (LETTER.test(text.charAt(k)) && (k === 0 || !/[\p{L}\p{N}\p{M}'’]/u.test(text.charAt(k - 1)))) starts[k] = 1
+		if (LETTER.test(text.charAt(k)) && (k === 0 || !/[\p{L}\p{N}\p{M}\p{Cf}'’]/u.test(text.charAt(k - 1)))) starts[k] = 1
 	}
 
 	return starts
 }
 
+// What stands in the joined text for an object shown inside a paragraph (a field, a picture, a note reference):
+// a format character, so it breaks no word, and no sentence starts or ends at it.
+const OBJECT = "\u2060"
 const SENTENCE_END = /[.!?\u2026\u3002\uff01\uff1f]/u
 const CLOSING = /[\p{Pe}\p{Pf}"']/u
 
@@ -100,6 +103,8 @@ function sentenceStarts(text: string): Uint8Array {
 		const char = String.fromCodePoint(text.codePointAt(k) ?? 0)
 
 		if (char.length === 2) k++
+
+		if (char === OBJECT) continue
 
 		if (state === 2 && LETTER.test(char)) {
 			starts[k - char.length + 1] = 1
@@ -158,30 +163,64 @@ function mapped(piece: TextPiece, mode: CaseMode, starts: Uint8Array | undefined
 	return out
 }
 
-// The run text of `ranges`, in document order.
+// What an inline node other than run text stands for in the joined text: white space for a tab or a break, the
+// hyphen a nonbreaking hyphen shows, OBJECT for what shows something else, and nothing for what is zero width
+// (range and comment markers, proofing marks, soft hyphens) or deleted.
+function gapOf(node: Node): string {
+	if (isDeleted(node)) return ""
+
+	switch (node.type) {
+		case nodes.tab:
+			return "\t"
+		case nodes.break:
+			return "\u2028"
+		case nodes.hyphen:
+			return node.attrs["soft"] === true ? "" : "-"
+		case nodes.marker:
+		case nodes.comment_ref:
+		case nodes.proof_err:
+		case nodes.rendered_break:
+		case nodes.field_char:
+			return ""
+		default:
+			return OBJECT
+	}
+}
+
+// The run text of `ranges`, in document order: paragraphs (and ranges) apart by "\n", what lies between
+// two pieces of one paragraph by what it stands for (gapOf).
 function textPieces(doc: Node, ranges: readonly { readonly from: number; readonly to: number }[]): { pieces: TextPiece[]; text: string } {
 	const pieces: TextPiece[] = []
 	let text = ""
 
 	for (const { from, to } of ranges) {
+		// The textblock the last piece is in (its position), and what stands between it and the next piece.
+		let block = -1
+		let pieceBlock = -2
+		let gap = ""
+
 		doc.nodesBetween(from, to, (node, pos, parent) => {
-			if (!node.isInline) return node.type !== nodes.locked_block
+			if (!node.isInline) {
+				if (node.isTextblock) block = pos
+
+				return node.type !== nodes.locked_block
+			}
 
 			if (node.isText && parent !== null && parent.type === nodes.paragraph && !isDeleted(node)) {
 				const start = Math.max(from, pos)
 				const end = Math.min(to, pos + node.nodeSize)
-				const last = pieces[pieces.length - 1]
 
 				if (end > start) {
-					// Text apart (another paragraph, an object between) is another word.
-					if (last !== undefined && last.to !== start) text += "\n"
+					if (pieces.length > 0) text += pieceBlock === block ? gap : "\n"
 
 					const slice = (node.text ?? "").slice(start - pos, end - pos)
 
 					pieces.push({ from: start, to: end, node, text: slice, offset: text.length })
 					text += slice
+					pieceBlock = block
+					gap = ""
 				}
-			}
+			} else if (pieceBlock === block && !node.isText) gap += gapOf(node)
 
 			return false
 		})

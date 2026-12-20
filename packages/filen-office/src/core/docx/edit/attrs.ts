@@ -2,6 +2,7 @@ import { Fragment, type Node, type Schema } from "prosemirror-model"
 import type { Transaction } from "prosemirror-state"
 import { Step, StepMap, StepResult, type Mappable } from "prosemirror-transform"
 import { asBuilt, builtBlock } from "./origin"
+import { registerStep } from "./jsonIds"
 
 // A node whose attributes a SetAttrsStep sets: its position (where it starts) and the attributes changed,
 // with their new values (the others stay).
@@ -159,7 +160,7 @@ export class SetAttrsStep extends Step {
 	}
 }
 
-Step.jsonID("docxSetAttrs", SetAttrsStep)
+registerStep("docxSetAttrs", SetAttrsStep)
 
 // The nodes and attributes of a SetAttrsStep gathered (a value a node already has is left out), made into the
 // step at the end.

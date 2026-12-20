@@ -811,6 +811,38 @@ describe("macro VM: heap ledger", () => {
 		expect(decoded).toBe(0)
 	})
 
+	it("does not keep the replies of earlier host calls of one instruction live", () => {
+		const natives = new Map<string, MacroNative>([
+			[
+				"hostchain",
+				{
+					call: ctx => {
+						let left = 50
+						const next = (): ReturnType<MacroNative["call"]> =>
+							ctx.suspend({ op: "read" }, () => {
+								left--
+
+								return left > 0 ? next() : numberValue(50, "long")
+							})
+
+						return next()
+					}
+				}
+			]
+		])
+		const vm = makeVm(main("Debug.Print hostchain()"), { natives, limits: { ledgerBytes: 1024 * 1024 } })
+		let step = vm.start(procedureIndex(vm, "Main"))
+
+		while (step.kind === "host") {
+			step = vm.resume(100_000, "x")
+		}
+
+		const result = finish(vm, step)
+
+		expect(result.termination).toBeUndefined()
+		expect(result.output).toBe(" 50 \n")
+	})
+
 	it("recounts what is reachable before giving up, so garbage does not end a run", () => {
 		const result = runProc(
 			makeVm(main(`Dim i As Long, s As String\nFor i = 1 To 2000\n    s = "${"y".repeat(500)}" & i\nNext`), {

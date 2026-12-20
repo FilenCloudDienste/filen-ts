@@ -1,18 +1,36 @@
 import type { Node } from "prosemirror-model"
 import { basicTriggerTarget } from "../../macros/basic/odf"
 import { docxSchema } from "../edit/schema"
-import { Layer, ObjectKind } from "../layout/index"
+import {
+	GRAPHIC_FLOATS,
+	GRAPHIC_INTS,
+	Layer,
+	OBJECT_FLOATS,
+	OBJECT_INTS,
+	ObjectKind,
+	PageGraphic,
+	type PageDisplayList
+} from "../layout/index"
+import { GraphicInt } from "../layout/output"
 import { Item, type StoryPart } from "../model/index"
 import { macroButtonHidden, macroButtonTextShown } from "../model/macroButton"
 import { Ns } from "../model/namespaces"
 import type { DrawingInfo } from "../model/drawings"
 import type { PagedEditor } from "../paged/editor"
+import type { CaretBox } from "../paged/geometry"
 import { hiddenTypes } from "../paged/queries"
 import type { StoryEdits } from "../paged/edits"
 import type { ObjectHit, ObjectHitProvider } from "../paged/objects"
+import { drawingTheme, type DrawingTheme } from "../../drawingml/color"
+import { DrawingList, rgbaAlpha, rgbaHex } from "../../drawingml/displayList"
+import { GROUP_PAINT, shapeFill, shapeLine, styleRef, type PaintContext } from "../../drawingml/fill"
 import { memberInParent, readMemberXfrm } from "../../drawingml/memberTransform"
+import { readBlip, type ImageTarget } from "../../drawingml/picture"
+import { D, EMU_PER_PX, drawingReader } from "../../drawingml/reader"
+import { propertiesOf } from "../../drawingml/shape"
+import { DEFAULT_COLOR_SCHEME_MAPPING, OFFICE_THEME } from "../theme/index"
 import { drawingState, graphicTop, graphicTransform, memberDrawing, pictureFill, shapeProperties, sourceDrawing } from "./edit"
-import { onText, placedObjects, positionIn, type Placed } from "./hits"
+import { onText, placedObjects, positionIn, type PageBox, type Placed } from "./hits"
 
 // Drawings that carry a click binding to a LibreOffice Basic procedure of the document (an OpenDocument text's shape or
 // push button: the translation writes the binding as wp:docPr's a:hlinkClick action), for a view that offers them as
@@ -33,10 +51,13 @@ export interface DocxMacroDrawing {
 	readonly picture: boolean
 }
 
-const ALPHA_WHOLE = 100_000
 const SHOWN_CHARACTER = /\S/u
+const HEX = /^[0-9a-f]{6}$/iu
 const nodes = docxSchema.nodes
-const FILLS: ReadonlySet<string> = new Set(["gradFill", "pattFill", "blipFill", "grpFill"])
+// The narrowest outline taken as drawn (px), and the width of an a:ln without one (ECMA-376 §20.1.2.2.24: 9525 EMU).
+const MIN_LINE_PX = 0.5
+const DEFAULT_LINE_EMU = 9525
+const ANY_IMAGE: ImageTarget = { partName: "", contentType: undefined }
 
 // The part a source drawing is in.
 function partOf(editor: PagedEditor, drawing: DrawingInfo): StoryPart | undefined {
@@ -53,49 +74,110 @@ function bindingOf(part: StoryPart, drawing: DrawingInfo): string | undefined {
 	return action === undefined || basicTriggerTarget(action) === undefined ? undefined : action
 }
 
-// The alpha of the colour inside a fill element (a:solidFill): its a:alpha, else opaque.
-function colourAlpha(part: StoryPart, fill: number): number {
-	const document = part.document
-	const colour = document.firstChildElement(fill)
+// The drawing theme a bound drawing's style references and scheme colours resolve against, built as the document's
+// drawings are drawn (DocxDrawings.open): the theme part's colours and format scheme; the default Office theme's colours
+// for a document without a theme part; no scheme colours at all when it has one that cannot be read.
+const THEMES = new WeakMap<object, DrawingTheme>()
 
-	if (colour < 0) return 1
+function themeOf(editor: PagedEditor): DrawingTheme {
+	const context = editor.session.context
+	const resolver = context.resolver
+	let drawing = THEMES.get(resolver)
 
-	for (let child = document.firstChildElement(colour); child >= 0; child = document.nextSiblingElement(child)) {
-		if (part.reader.is(child, Ns.A, "alpha")) {
-			const value = Number(part.reader.attr(child, Ns.None, "val"))
+	if (drawing === undefined) {
+		const theme = resolver.theme ?? (context.model.package.part("theme") === undefined ? OFFICE_THEME : undefined)
+		const mapping = context.model.settings.colorSchemeMapping ?? DEFAULT_COLOR_SCHEME_MAPPING
 
-			return Number.isFinite(value) ? Math.max(0, Math.min(1, value / ALPHA_WHOLE)) : Number.NaN
+		drawing = drawingTheme(theme?.document, name => theme?.schemeColor(name, mapping))
+		THEMES.set(resolver, drawing)
+	}
+
+	return drawing
+}
+
+// The highest alpha a paint draws with (its stops', a pattern's two colours', a picture's own), in [0, 1].
+function paintAlpha(list: DrawingList, index: number): number {
+	const paint = list.paints[index]
+
+	if (paint === undefined) return 0
+
+	switch (paint.kind) {
+		case "solid":
+			return rgbaAlpha(paint.color)
+		case "pattern":
+			return Math.max(rgbaAlpha(paint.foreground), rgbaAlpha(paint.background))
+		case "image":
+			return list.images[paint.image]?.alpha ?? 0
+		case "linear":
+		case "path":
+		case "gradient":
+		case "shaded": {
+			const colors = paint.kind === "shaded" ? paint.colors : paint.stops.colors
+			let alpha = 0
+
+			for (const color of colors) alpha = Math.max(alpha, rgbaAlpha(color))
+
+			return alpha
 		}
 	}
-
-	return 1
 }
 
-// A fill (a:spPr's own, or an a:ln's) as an alpha: undefined for a:noFill, the colour's for a:solidFill, opaque for
-// any other; `missing` when it names none.
-function fillAlpha(part: StoryPart, owner: number, missing: number | undefined): number | undefined {
-	const document = part.document
+// A shape's fill and outline as the shared DrawingML painter resolves them (own properties, else the style's theme
+// references, alpha and its modulations applied), and the alpha of its picture: undefined for what is not drawn.
+interface Painted {
+	readonly fill: number | undefined
+	// The fill's colour (six hex digits) when it is one opaque colour; undefined for any other fill.
+	readonly fillColor: string | undefined
+	readonly fillPicture: boolean
+	readonly line: number | undefined
+	readonly picture: number | undefined
+}
 
-	for (let child = document.firstChildElement(owner); child >= 0; child = document.nextSiblingElement(child)) {
-		if (part.reader.group(child) !== Ns.A) continue
+function painted(editor: PagedEditor, part: StoryPart, holder: DrawingInfo, shape: DrawingInfo, spPr: number): Painted {
+	// Every picture resolves (to no part): only its alpha is read, which a missing picture's placeholder would not keep.
+	const context: PaintContext = { list: new DrawingList(), theme: themeOf(editor), images: () => ANY_IMAGE, effects: false }
+	const list = context.list
+	const reader = drawingReader(part.document, part.reader.namespaces)
+	const blipFill = pictureFill(part, shape)
+	const image = blipFill < 0 ? -1 : readBlip(context, reader, blipFill)
+	const picture = image < 0 ? undefined : (list.images[image]?.alpha ?? 0)
 
-		const local = document.localName(child)
+	if (spPr < 0) return { fill: undefined, fillColor: undefined, fillPicture: false, line: undefined, picture }
 
-		if (local === "noFill") return undefined
-		if (local === "solidFill") return colourAlpha(part, child)
-		if (FILLS.has(local)) return 1
+	const owner = part.document.parent(spPr)
+	const style = owner < 0 ? -1 : propertiesOf(reader, owner, "style")
+	let fill = shapeFill(context, reader, spPr, styleRef(context, reader, reader.child(style, D.A, "fillRef"), "fill"))
+
+	// A group member's a:grpFill is the group's own fill (a group's grpSpPr); a drawing outside a group has none.
+	if (fill === GROUP_PAINT) {
+		const top = shape === holder ? -1 : graphicTop(part, holder)
+		const group = top < 0 ? -1 : propertiesOf(reader, top, "grpSpPr")
+
+		fill = group < 0 ? undefined : shapeFill(context, reader, group, undefined)
 	}
 
-	return missing
-}
+	const ln = reader.child(spPr, D.A, "ln")
+	const lnRef = styleRef(context, reader, reader.child(style, D.A, "lnRef"), "line")
+	const line = shapeLine(context, reader, ln, lnRef)
+	const stroke = line === undefined ? undefined : list.strokes[line.stroke]
+	// The width as written (the painter draws a zero width as the thinnest line the device has), own or the theme line's.
+	const width =
+		ln >= 0 && reader.attr(ln, "w") !== undefined
+			? reader.emu(ln, "w", 0)
+			: lnRef !== undefined && lnRef.node >= 0 && lnRef.reader.attr(lnRef.node, "w") !== undefined
+				? lnRef.reader.emu(lnRef.node, "w", 0)
+				: DEFAULT_LINE_EMU
+	const filled = fill === undefined || fill < 0 ? undefined : fill
+	const paint = filled === undefined ? undefined : list.paints[filled]
 
-// Whether the shape's style (wps:style) names a theme fill or line (`ref`: fillRef or lnRef, idx past 0).
-function styleRef(part: StoryPart, spPr: number, ref: "fillRef" | "lnRef"): boolean {
-	const parent = part.document.parent(spPr)
-	const style = parent < 0 ? -1 : part.reader.child(parent, Ns.Wps, "style")
-	const found = style < 0 ? -1 : part.reader.child(style, Ns.A, ref)
-
-	return found >= 0 && Number(part.reader.attr(found, Ns.None, "idx") ?? "0") > 0
+	return {
+		fill: filled === undefined ? undefined : paintAlpha(list, filled),
+		fillColor: paint?.kind === "solid" && rgbaAlpha(paint.color) === 1 ? rgbaHex(paint.color) : undefined,
+		fillPicture: paint?.kind === "image",
+		// An outline thinner than half a pixel (a zero width included) is not taken as one.
+		line: stroke === undefined || !(width / EMU_PER_PX >= MIN_LINE_PX) ? undefined : paintAlpha(list, stroke.paint),
+		picture
+	}
 }
 
 // The story the text box of `shape` (a drawing, or a member of the group drawing `holder`) is laid out as (an edited
@@ -114,35 +196,67 @@ function textboxStory(part: StoryPart, holder: DrawingInfo, shape: DrawingInfo):
 	return -1
 }
 
+// The middle of a caret on its page: of its height, or of its length when its line runs sideways.
+function caretMiddleX(caret: CaretBox): number {
+	return caret.turn === undefined ? caret.x : caret.x + (caret.width ?? 0) / 2
+}
+
+function caretMiddleY(caret: CaretBox): number {
+	return caret.top + caret.height / 2
+}
+
 // Whether a shape's text box shows text as it stands now: a character but white space drawn in a colour at least
-// `minAlpha` opaque that stands out from the page (the shape's own fill counts apart). Hidden text (w:vanish,
-// w:specVanish) and revisions the view does not draw (deleted and moved-away text; in the original view, inserted and
-// moved-in text) count as none, as do fields (instructions are never drawn; a result is not taken as the face).
+// `minAlpha` opaque that stands out from what is painted behind it where it is drawn (docxTextBackdrop: the shape's own
+// fill, else what lies under the shape). Hidden text (w:vanish, w:specVanish) and revisions the view does not draw
+// (deleted and moved-away text; in the original view, inserted and moved-in text) count as none, as do fields
+// (instructions are never drawn; a result is not taken as the face), text that is not laid out on a page and text in a
+// table, whose cells may paint behind it what is not read here.
 function showsText(editor: PagedEditor, part: StoryPart, holder: DrawingInfo, shape: DrawingInfo, minAlpha: number): boolean {
 	const story = textboxStory(part, holder, shape)
-	const session = story < 0 ? undefined : editor.storySession(story)
+	const onPages = story < 0 ? undefined : editor.storyOnPages(story)
 
-	if (session === undefined) return false
+	if (onPages === undefined) return false
 
+	const { session, geometry } = onPages
 	const formats = session.formats
-	const page = editor.layout.pageColor()
 	const hidden = hiddenTypes(editor.view)
 	let shown = false
 
-	session.state.doc.descendants(paragraph => {
-		if (shown) return false
+	session.state.doc.descendants((paragraph, paragraphPos) => {
+		if (shown || paragraph.type === nodes.table) return false
 		if (paragraph.type !== nodes.paragraph) return true
 
 		const format = formats.paragraph(paragraph)
 
-		paragraph.descendants(child => {
+		paragraph.descendants((child, childPos) => {
 			if (shown) return false
-			if (!child.isText || !SHOWN_CHARACTER.test(child.text ?? "")) return true
+
+			const first = child.isText ? (child.text ?? "").search(SHOWN_CHARACTER) : -1
+
+			if (first < 0) return true
 			if (hidden.some(type => type.isInSet(child.marks) !== undefined)) return false
 
 			const run = formats.resolvedRun(format, child.marks)
 
-			shown = !macroButtonHidden(run) && macroButtonTextShown(run, format.props.shading, page, minAlpha)
+			if (macroButtonHidden(run)) return false
+
+			// The backdrop at the middle of the run's first shown character: between the carets on either side of it.
+			const at = paragraphPos + 1 + childPos + first
+			const caret = geometry.locate(at, 1)
+			const next = caret === undefined ? undefined : geometry.locate(at + 1, -1)
+			const pair = next !== undefined && caret !== undefined && next.page === caret.page && next.line === caret.line
+			const backdrop =
+				caret === undefined
+					? undefined
+					: docxTextBackdrop(
+							editor,
+							caret.page,
+							pair ? (caretMiddleX(caret) + caretMiddleX(next)) / 2 : caretMiddleX(caret),
+							pair ? (caretMiddleY(caret) + caretMiddleY(next)) / 2 : caretMiddleY(caret),
+							story
+						)
+
+			shown = macroButtonTextShown(run, backdrop, minAlpha)
 
 			return false
 		})
@@ -151,6 +265,144 @@ function showsText(editor: PagedEditor, part: StoryPart, holder: DrawingInfo, sh
 	})
 
 	return shown
+}
+
+// The flat colour (six hex digits) painted behind text of story `story` at page point (x, y) of page `pageIndex`: the
+// fill of the text box the story is laid out in when it is one; else the fill of the topmost object drawn before the
+// text whose box holds the point and that has one (for the body's text, a drawing behind the text (behindDoc); for a
+// text box's, any object drawn before that text box, in its layer or a lower one); else, as the page paints all shading
+// below every object, the shading painted last there (a paragraph's, a table cell's, row's or table's, wherever it was
+// laid out); else the page colour (white without one).
+// Undefined when it is not one flat colour (a gradient, a pattern, a picture or a see-through colour, or a drawing that
+// is not a shape) or cannot be told (the page or the text box is not laid out): text over it is not taken as shown.
+export function docxTextBackdrop(editor: PagedEditor, pageIndex: number, x: number, y: number, story: number): string | undefined {
+	const page = editor.page(pageIndex)
+
+	if (page === undefined) return undefined
+
+	const model = editor.edits.model
+	const objects = editor.layout.objects
+	const decorations = editor.layout.decorations
+	const inside = (box: PageBox, px: number, py: number): boolean =>
+		px >= box.x && px <= box.x + box.width && py >= box.y && py <= box.y + box.height
+	const textbox = model.stories[story]?.kind === "textbox"
+	// The body's text is drawn over only the drawings placed apart behind it, which never sit on its lines.
+	const placed = textbox ? placedObjects(page, objects) : floatingObjects(page)
+	let holder: Placed | undefined
+	let holderAt = -1
+
+	if (textbox) {
+		for (let o = 0; o < placed.length; o++) {
+			const entry = placed[o] as Placed
+
+			if (objects.textboxes[entry.id]?.includes(story) === true && inside(entry.box, x, y)) {
+				holder = entry
+				holderAt = o
+			}
+		}
+
+		if (holder === undefined) return undefined
+	}
+
+	if (holder !== undefined) {
+		const own = objectFill(editor, holder.id)
+
+		if (own !== null) return own
+	}
+
+	// The fill of the front object drawn before the text under the point (layer by layer, each in slot order) whose box
+	// holds the point and that paints one. Text of the body is drawn over the drawings behind it; a text box's text over
+	// every object drawn before its own, whatever their layers. The page paints all shading, that laid out inside text
+	// boxes included, below every object, so no shading is taken while a fill lies under the point.
+	const layer = holder?.layer ?? Layer.BEHIND
+	const slot = holder === undefined ? placed.length : holderAt
+
+	for (let l = layer; l >= Layer.BEHIND; l--) {
+		for (let o = (l === layer ? slot : placed.length) - 1; o >= 0; o--) {
+			const entry = placed[o] as Placed
+
+			if (entry.layer !== l || !inside(entry.box, x, y)) continue
+
+			const fill = objectFill(editor, entry.id)
+
+			if (fill !== null) return fill
+		}
+	}
+
+	// Then the topmost shading under the point: the page paints every shading in one layer in index order, whatever
+	// story or text box it was laid out in, so the last one painted there is what shows.
+	for (let g = page.graphicCount - 1; g >= 0; g--) {
+		if (page.graphicInts[g * GRAPHIC_INTS + GraphicInt.KIND] !== PageGraphic.SHADING) continue
+
+		const f = g * GRAPHIC_FLOATS
+		const box = {
+			x: page.graphicFloats[f] ?? 0,
+			y: page.graphicFloats[f + 1] ?? 0,
+			width: page.graphicFloats[f + 2] ?? 0,
+			height: page.graphicFloats[f + 3] ?? 0
+		}
+
+		if (!inside(box, x, y)) continue
+
+		const value = decorations[(page.graphicInts[g * GRAPHIC_INTS + GraphicInt.KEY] ?? 0) - 1]
+
+		return value?.kind === "color" && HEX.test(value.color) ? value.color : undefined
+	}
+
+	const color = editor.layout.pageColor()
+
+	return color === "" ? "FFFFFF" : HEX.test(color) ? color : undefined
+}
+
+// The objects a page places apart (floating), in drawing order.
+function floatingObjects(page: PageDisplayList): Placed[] {
+	const out: Placed[] = []
+
+	for (let o = 0; o < page.objectCount; o++) {
+		const f = o * OBJECT_FLOATS
+
+		out.push({
+			id: page.objectInts[o * OBJECT_INTS] ?? -1,
+			layer: page.objectInts[o * OBJECT_INTS + 1] ?? Layer.TEXT,
+			box: {
+				x: page.objectFloats[f] ?? 0,
+				y: page.objectFloats[f + 1] ?? 0,
+				width: page.objectFloats[f + 2] ?? 0,
+				height: page.objectFloats[f + 3] ?? 0
+			}
+		})
+	}
+
+	return out
+}
+
+// The fill of the shape placed as object `id`, as drawn now: its colour when it is one opaque colour, null for none
+// (or a wholly see-through one), undefined for any other, and for an object that is not a shape (a picture, a chart, a
+// group, a VML shape).
+function objectFill(editor: PagedEditor, id: number): string | undefined | null {
+	const objects = editor.layout.objects
+	const partIndex = objects.parts[id] ?? -1
+	const item = objects.items[id] ?? -1
+	const part = editor.edits.model.parts[partIndex]
+
+	if (part === undefined || item < 0 || objects.kinds[id] !== ObjectKind.DRAWING) return undefined
+
+	const context = editor.session.context
+	const drawing = context.model.drawings.find(entry => entry?.part === partIndex && entry.item === item)
+
+	if (drawing?.graphic !== "shape") return undefined
+
+	const pos = positionIn(editor.body.edits, part, item)
+	const node = pos === undefined ? undefined : editor.body.session.state.doc.nodeAt(pos)
+	const edited = node === undefined || node === null || node.type !== nodes.drawing ? undefined : drawingState(context, node).fill
+
+	if (edited !== undefined) return edited === "none" ? null : HEX.test(edited) ? edited : undefined
+
+	const source = painted(editor, part, drawing, drawing, shapeProperties(part, drawing))
+
+	if (source.fill === undefined || source.fill === 0) return null
+
+	return source.fillColor
 }
 
 interface Bound {
@@ -277,29 +529,18 @@ export function docxMacroDrawing(editor: PagedEditor, hit: ObjectHit, minAlpha: 
 	// A group member as its source has it: edits change a group as a whole.
 	const state = shape === drawing ? drawingState(context, node) : undefined
 	const spPr = shapeProperties(part, shape)
-	const line = spPr < 0 ? -1 : part.reader.child(spPr, Ns.A, "ln")
-	const sourceFill = spPr < 0 ? undefined : fillAlpha(part, spPr, styleRef(part, spPr, "fillRef") ? 1 : undefined)
-	const lineWidth = line < 0 ? undefined : Number(part.reader.attr(line, Ns.None, "w") ?? "1")
-	const sourceLine =
-		spPr < 0
-			? undefined
-			: line < 0
-				? styleRef(part, spPr, "lnRef")
-					? 1
-					: undefined
-				: lineWidth === 0
-					? undefined
-					: fillAlpha(part, line, styleRef(part, spPr, "lnRef") ? 1 : undefined)
+	const source = painted(editor, part, drawing, shape, spPr)
 	const name = shape.docPr < 0 ? "" : (part.reader.attr(shape.docPr, Ns.None, "name") ?? "")
+	const shownPicture = (alpha: number | undefined): boolean => alpha !== undefined && alpha >= minAlpha
 
 	return {
 		target,
 		name,
 		hidden: drawing.hidden || shape.hidden,
-		fillAlpha: state?.fill === undefined ? sourceFill : state.fill === "none" ? undefined : 1,
-		lineAlpha: state?.line === undefined ? sourceLine : state.line === "none" ? undefined : 1,
+		fillAlpha: state?.fill === undefined ? source.fill : state.fill === "none" ? undefined : 1,
+		lineAlpha: state?.line === undefined ? source.line : state.line === "none" ? undefined : 1,
 		visibleText: showsText(editor, part, drawing, shape, minAlpha),
-		picture: shape.graphic === "picture" || pictureFill(part, shape) >= 0
+		picture: shownPicture(source.picture) || (state?.fill === undefined && source.fillPicture && shownPicture(source.fill))
 	}
 }
 

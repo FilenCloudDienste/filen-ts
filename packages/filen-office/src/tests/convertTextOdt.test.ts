@@ -196,6 +196,32 @@ describe("convertText docx → odt", () => {
 		)
 	})
 
+	it("refuses a picture whose compressed entry does not match its CRC, never copying it raw", async () => {
+		const bitmap = new Uint8Array(64 * 1024).map((_, at) => at % 5)
+		const source = buildDocx(
+			spec(`<w:p>${PICTURE.replace("rIdImg", "rIdBmp")}</w:p>`, {
+				parts: [{ name: "word/media/image2.bmp", data: bitmap }],
+				relationships: [{ id: "rIdBmp", type: "image", target: "media/image2.bmp" }]
+			})
+		)
+		const archive = await ZipArchive.open(bytesSource(source))
+		const picture = archive.get("word/media/image2.bmp")
+
+		if (picture === undefined) throw new Error("no picture")
+
+		const { dataOffset } = await archive.layout(picture)
+		const damaged = source.slice()
+		const at = dataOffset + Math.floor(picture.compressedSize / 2)
+
+		damaged[at] = (damaged[at] ?? 0) ^ 0xff
+
+		const converted = await convertText(damaged, "docx", "odt")
+
+		expect(converted.ok).toBe(false)
+
+		if (!converted.ok) expect(converted.refusal.reason).toBe("corrupt")
+	})
+
 	it("adds no empty paragraph for a page break at the start or end of a paragraph (as LibreOffice reads it)", async () => {
 		const body =
 			p("A") +

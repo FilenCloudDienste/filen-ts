@@ -28,14 +28,21 @@ import { OVBA_PATHS, type OvbaProject } from "./modules"
 //
 // Where the spec text has not been confirmed against an Office-signed file, the result says so (`uncertain`), so
 // the verifier can report "cannot check" rather than "broken" on a mismatch; an uncertain result never makes a
-// signature valid. Content Normalized Data is confirmed on the signed corpus file; Forms Normalized Data (the order
-// of a designer storage's elements is taken as IStorage enumeration order, the compound-file name order), a
-// REFERENCEORIGINAL under V3 (the spec appends only the original's own fields, not its REFERENCECONTROL) and the V3
-// line split after a CR LF LF are not.
+// signature valid. Only Content Normalized Data is confirmed, on the signed corpus file (a legacy MD5 signature).
+// Forms Normalized Data (the agile signature's second half; the order of a designer storage's elements is taken as
+// IStorage enumeration order, the compound-file name order), V3 Content Normalized Data (among others a
+// REFERENCEORIGINAL, where the spec appends only the original's own fields, not its REFERENCECONTROL, and the line
+// split after a CR LF LF) and Project Normalized Data (the PROJECT properties kept and dropped, the designer
+// storages) have no Office-signed agile or V3 sample to confirm them, so they are always uncertain.
 
 // The largest normalized output: every decompressed source byte at most once plus a line feed per line (V3), and
 // the padded designer streams, all within twice the per-project decompression cap.
 export const NORMALIZED_CAP = 2 * MACRO_PROJECT_LIMITS.decompressedPerProject
+
+// Whether an Office-signed sample confirms the V3 readings (V3 Content and Project Normalized Data) and Forms
+// Normalized Data. Until one does, every such result is uncertain, and only the cases above stay uncertain after.
+const V3_CONFIRMED = false
+const FORMS_CONFIRMED = false
 
 export interface OvbaNormalized {
 	readonly data: Uint8Array
@@ -664,7 +671,7 @@ export function v3ContentNormalizedData(input: OvbaNormalizationInput): OvbaNorm
 		whole(sink, cursor, terminator)
 	})
 
-	return { data, uncertain }
+	return { data, uncertain: uncertain || !V3_CONFIRMED }
 }
 
 // --- Forms Normalized Data ([MS-OVBA] §2.4.2.2) ---
@@ -796,7 +803,7 @@ export function formsNormalizedData(input: OvbaNormalizationInput): OvbaNormaliz
 		}
 	})
 
-	return { data, uncertain: designers }
+	return { data, uncertain: designers || !FORMS_CONFIRMED }
 }
 
 // --- Project Normalized Data ([MS-OVBA] §2.4.2.6) ---
@@ -836,7 +843,7 @@ export function projectNormalizedData(input: OvbaNormalizationInput): OvbaNormal
 		}
 	})
 
-	return { data, uncertain: designers }
+	return { data, uncertain: designers || !V3_CONFIRMED }
 }
 
 // --- Reading the input ---

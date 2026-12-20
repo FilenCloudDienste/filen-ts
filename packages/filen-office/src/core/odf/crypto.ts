@@ -1,9 +1,10 @@
 import { argon2idAsync } from "@noble/hashes/argon2.js"
-import { Inflate, deflateSync } from "fflate"
+import { Inflate, deflateSync, inflateSync } from "fflate"
 import {
 	DEFAULT_ZIP_LIMITS,
 	ZipArchive,
 	bytesSource,
+	crc32,
 	memorySink,
 	writeZip,
 	type ByteSource,
@@ -12,7 +13,8 @@ import {
 	type ZipPlanItem
 } from "../opc/index"
 import { METHOD_DEFLATE, readEntryLayout } from "../opc/zipReader"
-import { encodeUtf8, escapeAttribute } from "../xml/index"
+import type { DeflatedChunks, DeflatedPiece } from "../opc/zipWriter"
+import { decodeBase64, encodeBase64, encodeUtf8, escapeAttribute } from "../xml/index"
 import { blowfishCfbDecrypt } from "./blowfish"
 import { MANIFEST_PATH, parseManifest, type OdfArgon2Costs, type OdfManifest, type OdfManifestEntry } from "./manifest"
 import { AES_CBC, AES_GCM, ARGON2ID, BLOWFISH, PBKDF2 } from "./encryption"
@@ -89,6 +91,10 @@ const MAX_PBKDF2_ITERATIONS = 10_000_000
 const MAX_ARGON2_MEMORY_KIB = 256 * 1024
 const MAX_ARGON2_ITERATIONS = 64
 const MAX_ARGON2_LANES = 64
+// Each distinct key derivation of a package spends a share of these totals (PBKDF2 iterations, Argon2 KiB passes): a
+// manifest of many streams, each under its own salt, is refused past them before any key is derived.
+const MAX_TOTAL_PBKDF2_ITERATIONS = 10 * MAX_PBKDF2_ITERATIONS
+const MAX_TOTAL_ARGON2_WORK = 4 * MAX_ARGON2_MEMORY_KIB * MAX_ARGON2_ITERATIONS
 // Compressed bytes per inflate step: the output is checked against its bound between steps.
 const INFLATE_STEP = 4096
 
@@ -149,51 +155,14 @@ async function digest(hash: HashName, data: Uint8Array): Promise<Uint8Array> {
 
 // --- base64 (RFC 4648), as the manifest stores binary values ---
 
-const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-const BASE64_VALUES = new Map([...BASE64].map((char, index) => [char, index]))
-
 function fromBase64(text: string | undefined, what: string): Uint8Array {
-	const clean = (text ?? "").replace(/[\s=]+/gu, "")
+	if (text === undefined || text.trim().length === 0) throw new Damaged(`The manifest has no ${what}`)
 
-	if (clean.length === 0) throw new Damaged(`The manifest has no ${what}`)
+	const bytes = decodeBase64(text)
 
-	const out = new Uint8Array(Math.floor((clean.length * 3) / 4))
-	let bits = 0
-	let value = 0
-	let at = 0
+	if (bytes === null) throw new Damaged(`The manifest's ${what} is not base64`)
 
-	for (const char of clean) {
-		const digit = BASE64_VALUES.get(char)
-
-		if (digit === undefined) throw new Damaged(`The manifest's ${what} is not base64`)
-
-		value = (value << 6) | digit
-		bits += 6
-
-		if (bits >= 8) {
-			bits -= 8
-			out[at++] = (value >> bits) & 0xff
-		}
-	}
-
-	return out.subarray(0, at)
-}
-
-function toBase64(bytes: Uint8Array): string {
-	let out = ""
-
-	for (let at = 0; at < bytes.length; at += 3) {
-		const a = bytes[at] ?? 0
-		const b = bytes[at + 1] ?? 0
-		const c = bytes[at + 2] ?? 0
-
-		out += BASE64[a >> 2] ?? ""
-		out += BASE64[((a & 3) << 4) | (b >> 4)] ?? ""
-		out += at + 1 < bytes.length ? (BASE64[((b & 15) << 2) | (c >> 6)] ?? "") : "="
-		out += at + 2 < bytes.length ? (BASE64[c & 63] ?? "") : "="
-	}
-
-	return out
+	return bytes
 }
 
 // --- start keys ---
@@ -433,6 +402,43 @@ function schemeOf(manifestEntry: OdfManifestEntry, entry: ZipEntry): EntryScheme
 	}
 }
 
+// Streams whose keys derive alike share one key.
+function derivationId(scheme: EntryScheme): string {
+	const derivation = scheme.derivation
+
+	return [
+		scheme.keySize,
+		scheme.startKeySize ?? "",
+		encodeBase64(derivation.salt),
+		derivation.kind === "pbkdf2"
+			? derivation.iterations
+			: `${String(derivation.costs.iterations)}/${String(derivation.costs.memory)}/${String(derivation.costs.lanes)}`
+	].join(":")
+}
+
+// Refuses a package whose distinct key derivations together cost past the totals.
+function checkDerivationBudget(schemes: readonly EntryScheme[]): void {
+	const seen = new Set<string>()
+	let share = 0
+
+	for (const scheme of schemes) {
+		const id = derivationId(scheme)
+
+		if (seen.has(id)) continue
+
+		seen.add(id)
+
+		const derivation = scheme.derivation
+
+		share +=
+			derivation.kind === "pbkdf2"
+				? derivation.iterations / MAX_TOTAL_PBKDF2_ITERATIONS
+				: (derivation.costs.iterations * derivation.costs.memory) / MAX_TOTAL_ARGON2_WORK
+
+		if (share > 1) throw new Unsupported("Key derivations of that total cost")
+	}
+}
+
 async function deriveKey(startKey: Uint8Array, scheme: EntryScheme, signal?: { readonly aborted: boolean }): Promise<Uint8Array> {
 	const material =
 		scheme.startKeySize !== undefined && scheme.startKeySize < startKey.length ? startKey.subarray(0, scheme.startKeySize) : startKey
@@ -539,8 +545,51 @@ async function openStream(scheme: EntryScheme, key: Uint8Array, data: Uint8Array
 	return inflateBounded(plain, Math.min(limit, scheme.size ?? limit)) ?? (plain.length === scheme.size ? plain : undefined)
 }
 
+// A stream decrypted and checked with `key`, for the plain package: its deflate stream as it is, inflated only for
+// its CRC-32 and size (nothing inflated is kept), or its bytes where it was not deflated; undefined when the key
+// does not open it.
+async function openEntry(
+	scheme: EntryScheme,
+	key: Uint8Array,
+	data: Uint8Array,
+	limit: number
+): Promise<DeflatedPiece | Uint8Array | undefined> {
+	const plain = await decryptStream(scheme, key, data)
+
+	if (plain === undefined) return undefined
+
+	let crc = 0
+	const size = inflateWalk(plain, Math.min(limit, scheme.size ?? limit), chunk => {
+		crc = crc32(chunk, crc)
+	})
+
+	if (size !== undefined) return { deflated: plain, crc, size, final: true }
+
+	return plain.length === scheme.size ? plain : undefined
+}
+
 function inflateBounded(data: Uint8Array, limit: number): Uint8Array | undefined {
 	const chunks: Uint8Array[] = []
+	const total = inflateWalk(data, limit, chunk => {
+		chunks.push(chunk)
+	})
+
+	if (total === undefined) return undefined
+
+	const out = new Uint8Array(total)
+	let at = 0
+
+	for (const chunk of chunks) {
+		out.set(chunk, at)
+		at += chunk.length
+	}
+
+	return out
+}
+
+// `data` inflated a step at a time, each inflated chunk handed to `take`: the inflated size, or undefined when
+// `data` is not one whole deflate stream or inflates past `limit`.
+function inflateWalk(data: Uint8Array, limit: number, take: (chunk: Uint8Array) => void): number | undefined {
 	let total = 0
 	let over = false
 	let ended = false
@@ -548,7 +597,7 @@ function inflateBounded(data: Uint8Array, limit: number): Uint8Array | undefined
 		total += chunk.length
 
 		if (total > limit) over = true
-		else chunks.push(chunk)
+		else take(chunk)
 
 		if (final) ended = true
 	})
@@ -565,17 +614,7 @@ function inflateBounded(data: Uint8Array, limit: number): Uint8Array | undefined
 		return undefined
 	}
 
-	if (over || !ended) return undefined
-
-	const out = new Uint8Array(total)
-	let at = 0
-
-	for (const chunk of chunks) {
-		out.set(chunk, at)
-		at += chunk.length
-	}
-
-	return out
+	return over || !ended ? undefined : total
 }
 
 function deflateWith(options: OdfSealOptions | undefined, data: Uint8Array): Promise<Uint8Array> {
@@ -621,9 +660,10 @@ async function guarded<T>(run: () => Promise<T>): Promise<T | OdfFailure> {
 	}
 }
 
-type StreamOpener = (scheme: EntryScheme, key: Uint8Array, data: Uint8Array, limit: number) => Promise<Uint8Array | undefined>
+// `whole`: the package is the one stream "encrypted-package".
+type StreamOpener<T> = (scheme: EntryScheme, key: Uint8Array, data: Uint8Array, limit: number, whole: boolean) => Promise<T | undefined>
 
-interface Verified {
+interface Verified<T> {
 	readonly ok: true
 	readonly archive: ZipArchive
 	readonly manifest: OdfManifest
@@ -633,12 +673,17 @@ interface Verified {
 	readonly check: EntryScheme
 	readonly startKey: Uint8Array
 	// The check stream as `open` gave it.
-	readonly checked: Uint8Array
+	readonly checked: T
 	keyFor(startKey: Uint8Array, scheme: EntryScheme): Promise<Uint8Array>
 }
 
 // The package's encrypted streams read from its manifest, and the password tried on the smallest of them.
-async function verify(source: ByteSource, password: string, options: OdfUnlockOptions, open: StreamOpener): Promise<Verified | OdfFailure> {
+async function verify<T>(
+	source: ByteSource,
+	password: string,
+	options: OdfUnlockOptions,
+	open: StreamOpener<T>
+): Promise<Verified<T> | OdfFailure> {
 	const limits: ZipLimits = { ...DEFAULT_ZIP_LIMITS, ...options.limits }
 	let archive: ZipArchive
 
@@ -687,18 +732,12 @@ async function verify(source: ByteSource, password: string, options: OdfUnlockOp
 
 	if (check === undefined) throw new Damaged("The package is not encrypted")
 
+	checkDerivationBudget(schemes)
+
 	const signal = options.signal
 	const keys = new Map<string, Uint8Array>()
 	const keyFor = async (startKey: Uint8Array, scheme: EntryScheme): Promise<Uint8Array> => {
-		const derivation = scheme.derivation
-		const id = [
-			scheme.keySize,
-			scheme.startKeySize ?? "",
-			toBase64(derivation.salt),
-			derivation.kind === "pbkdf2"
-				? derivation.iterations
-				: `${String(derivation.costs.iterations)}/${String(derivation.costs.memory)}/${String(derivation.costs.lanes)}`
-		].join(":")
+		const id = derivationId(scheme)
 		const known = keys.get(id)
 
 		if (known !== undefined) return known
@@ -717,7 +756,7 @@ async function verify(source: ByteSource, password: string, options: OdfUnlockOp
 	for (const candidate of await startKeys(password, check.startHash)) {
 		keys.clear()
 
-		const checked = await open(check, await keyFor(candidate, check), checkData, limits.maxEntryUncompressed)
+		const checked = await open(check, await keyFor(candidate, check), checkData, limits.maxEntryUncompressed, whole)
 
 		if (checked !== undefined) {
 			return { ok: true, archive, manifest, limits, schemes, whole, check, startKey: candidate, checked, keyFor }
@@ -728,32 +767,38 @@ async function verify(source: ByteSource, password: string, options: OdfUnlockOp
 }
 
 async function unlock(source: ByteSource, password: string, options: OdfUnlockOptions): Promise<OdfUnlock> {
-	const verified = await verify(source, password, options, openStream)
+	// The whole package is inflated to be read; per entry, each stream is kept deflated for the plain package.
+	const verified = await verify<DeflatedPiece | Uint8Array>(source, password, options, (scheme, key, data, limit, whole) =>
+		whole ? openStream(scheme, key, data, limit) : openEntry(scheme, key, data, limit)
+	)
 
 	if (!verified.ok) return verified
 
 	const { archive, manifest, limits, schemes, whole, check, startKey, checked, keyFor } = verified
 	const signal = options.signal
 	let total = 0
-	const budget = (bytes: Uint8Array): Uint8Array => {
-		total += bytes.length
+	const budget = <T extends DeflatedPiece | Uint8Array>(opened: T): T => {
+		total += opened instanceof Uint8Array ? opened.length : opened.size
 
 		if (total > limits.maxTotalUncompressed) throw new Unsupported("The package inflates past the size limit")
 
-		return bytes
+		return opened
 	}
 	// Only the whole package is authenticated as one: per entry, each stream is checked alone, and a stream swapped
 	// with another's encryption data, or removed with its manifest entry, goes unnoticed.
 	const integrity = whole && check.cipher === "aes-gcm" ? "verified" : "unchecked"
 
 	if (whole) {
+		// Opened inflated (openStream).
+		if (!(checked instanceof Uint8Array)) throw new Damaged("The package does not decrypt")
+
 		const inner = budget(checked)
 		const sealing = await packageSealing(check, await keyFor(startKey, check), manifest, rootMediaType(manifest))
 
 		return { ok: true, bytes: inner, integrity, sealing }
 	}
 
-	const plain = new Map<string, Uint8Array>()
+	const plain = new Map<string, DeflatedPiece | Uint8Array>()
 
 	plain.set(check.path, budget(checked))
 
@@ -763,7 +808,7 @@ async function unlock(source: ByteSource, password: string, options: OdfUnlockOp
 		// Every stream was encrypted from the same password, under the start-key digest the manifest names.
 		if (scheme.startHash !== check.startHash) throw new Unsupported("Streams under different start keys")
 
-		const opened = await openStream(
+		const opened = await openEntry(
 			scheme,
 			await keyFor(startKey, scheme),
 			await archive.read(scheme.entry),
@@ -787,10 +832,11 @@ function rootMediaType(manifest: OdfManifest): string {
 }
 
 // The decrypted streams in the archive's order, the rest copied as they are, under a manifest without encryption data.
+// A deflated stream goes in as its deflate data, never deflated again.
 async function plainPackage(
 	archive: ZipArchive,
 	manifest: OdfManifest,
-	plain: ReadonlyMap<string, Uint8Array>,
+	plain: ReadonlyMap<string, DeflatedPiece | Uint8Array>,
 	schemes: readonly EntryScheme[]
 ): Promise<Uint8Array> {
 	const compressed = new Map(schemes.map(scheme => [scheme.path, scheme.entry.compressedSize]))
@@ -803,6 +849,8 @@ async function plainPackage(
 			items.push({ kind: "data", name: entry.name, bytes: plainManifest(manifest), compress: true })
 		} else if (bytes === undefined) {
 			items.push({ kind: "copy", entry })
+		} else if (!(bytes instanceof Uint8Array)) {
+			items.push({ kind: "data", name: entry.name, bytes: deflatedChunks(bytes), compress: true })
 		} else {
 			// Deflated again only where the stream deflated well before (pictures did not).
 			items.push({ kind: "data", name: entry.name, bytes, compress: (compressed.get(entry.name) ?? 0) * 10 < bytes.length * 9 })
@@ -814,6 +862,19 @@ async function plainPackage(
 	await writeZip({ items }, archive, sink, { level: 1 })
 
 	return sink.bytes()
+}
+
+// One whole deflate stream as an entry's content: spliced in as it is; inflated only if read raw.
+function deflatedChunks(piece: DeflatedPiece): DeflatedChunks {
+	return {
+		length: piece.size,
+		async *pieces() {
+			yield piece
+		},
+		async *chunks() {
+			yield inflateSync(piece.deflated)
+		}
+	}
 }
 
 function manifestHead(version: string | undefined, loext: boolean): string {
@@ -879,7 +940,7 @@ async function packageSealing(scheme: EntryScheme, key: Uint8Array, manifest: Od
 				key += ` manifest:iteration-count="${String(derivation.iterations)}"`
 			}
 
-			key += ` manifest:salt="${toBase64(derivation.salt)}" manifest:key-size="${String(scheme.keySize)}"/>\n`
+			key += ` manifest:salt="${encodeBase64(derivation.salt)}" manifest:key-size="${String(scheme.keySize)}"/>\n`
 
 			const start =
 				source?.startKeyGeneration === undefined
@@ -889,7 +950,7 @@ async function packageSealing(scheme: EntryScheme, key: Uint8Array, manifest: Od
 				manifestHead(manifest.version, true) +
 				`${entryHead({ fullPath: ENCRYPTED_PACKAGE, mediaType: decodeAscii(mimetype), version: undefined, preferredViewMode: undefined }, plain.length)}>\n` +
 				"  <manifest:encryption-data>\n" +
-				`   <manifest:algorithm manifest:algorithm-name="${escapeAttribute(source?.algorithm ?? "")}" manifest:initialisation-vector="${toBase64(iv)}"/>\n` +
+				`   <manifest:algorithm manifest:algorithm-name="${escapeAttribute(source?.algorithm ?? "")}" manifest:initialisation-vector="${encodeBase64(iv)}"/>\n` +
 				start +
 				key +
 				"  </manifest:encryption-data>\n </manifest:file-entry>\n</manifest:manifest>\n"
@@ -980,7 +1041,7 @@ async function entriesSealing(password: string, cipher: "aes-cbc" | "aes-gcm"): 
 				} else {
 					iv = random(16)
 					stream = new Uint8Array(await subtle.encrypt({ name: "AES-CBC", iv }, handle, deflated))
-					encryptionData = `  <manifest:encryption-data manifest:checksum-type="${SHA256_CHECKSUM}" manifest:checksum="${toBase64(await digest("SHA-256", deflated.subarray(0, CHECKSUM_BYTES)))}">\n`
+					encryptionData = `  <manifest:encryption-data manifest:checksum-type="${SHA256_CHECKSUM}" manifest:checksum="${encodeBase64(await digest("SHA-256", deflated.subarray(0, CHECKSUM_BYTES)))}">\n`
 				}
 
 				listed.delete(entry.name)
@@ -988,9 +1049,9 @@ async function entriesSealing(password: string, cipher: "aes-cbc" | "aes-gcm"): 
 				body +=
 					`${entryHead(listedEntry ?? { fullPath: entry.name, mediaType: "", version: undefined, preferredViewMode: undefined }, entry.uncompressedSize)}>\n` +
 					encryptionData +
-					`   <manifest:algorithm manifest:algorithm-name="${cipher === "aes-gcm" ? AES256_GCM : AES256_CBC}" manifest:initialisation-vector="${toBase64(iv)}"/>\n` +
+					`   <manifest:algorithm manifest:algorithm-name="${cipher === "aes-gcm" ? AES256_GCM : AES256_CBC}" manifest:initialisation-vector="${encodeBase64(iv)}"/>\n` +
 					`   <manifest:start-key-generation manifest:start-key-generation-name="${SHA256_START}" manifest:key-size="32"/>\n` +
-					`   <manifest:key-derivation manifest:key-derivation-name="PBKDF2" manifest:key-size="32" manifest:iteration-count="${String(SEAL_ITERATIONS)}" manifest:salt="${toBase64(salt)}"/>\n` +
+					`   <manifest:key-derivation manifest:key-derivation-name="PBKDF2" manifest:key-size="32" manifest:iteration-count="${String(SEAL_ITERATIONS)}" manifest:salt="${encodeBase64(salt)}"/>\n` +
 					"  </manifest:encryption-data>\n </manifest:file-entry>\n"
 			}
 

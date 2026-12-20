@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest"
 import { ZipArchive, ZipError, bytesSource, memorySink, writeZip, type ZipPlanItem } from "@filen/office/core/opc"
 import { SyncDeflate } from "../core/opc/zipWriter"
 
-type Piece = Uint8Array | { readonly deflated: Uint8Array; readonly crc: number; readonly size: number }
+type Piece = Uint8Array | { readonly deflated: Uint8Array; readonly crc: number; readonly size: number; readonly final?: boolean }
 
 // What a pre-deflating producer hands the writer: a fresh stream per piece, ending in a sync flush.
 function predeflated(raw: Uint8Array): Piece {
@@ -166,6 +166,45 @@ describe("writeZip with pre-deflated pieces", () => {
 
 		expect(read.fflate).toEqual(joined(raws))
 		expect(read.own).toEqual(joined(raws))
+	})
+
+	it("ends an entry on a final piece as it is, after raw content or alone", async () => {
+		const [lead, tail] = [markup(15, 40_000), markup(16, 120_000)]
+		const whole = new Uint8Array(deflateRawSync(tail))
+		const final: Piece = { deflated: whole, crc: nodeCrc32(tail), size: tail.length, final: true }
+		const zip = await zipOf([
+			{ kind: "data", name: "alone.xml", bytes: content([final], [tail]), compress: true },
+			{ kind: "data", name: "after.xml", bytes: content([lead, final], [lead, tail]), compress: true }
+		])
+		const archive = await ZipArchive.open(bytesSource(zip))
+		const alone = archive.get("alone.xml")
+
+		if (alone === undefined) throw new Error("no entry alone.xml")
+
+		// Nothing appended: the stream is the entry's data byte for byte.
+		expect(await archive.raw(alone)).toEqual(whole)
+
+		for (const [name, expected] of [
+			["alone.xml", tail],
+			["after.xml", joined([lead, tail])]
+		] as const) {
+			const read = await readBoth(zip, name)
+
+			expect(read.fflate).toEqual(expected)
+			expect(read.own).toEqual(expected)
+			expect(read.crc).toBe(nodeCrc32(expected))
+		}
+	})
+
+	it("refuses content after a final piece", async () => {
+		const [tail, more] = [markup(17, 1000), markup(18, 10)]
+		const final: Piece = { deflated: deflateRawSync(tail), crc: nodeCrc32(tail), size: tail.length, final: true }
+		const error = await zipOf([{ kind: "data", name: "after.xml", bytes: content([final, more], [tail, more]), compress: true }]).catch(
+			(caught: unknown) => caught
+		)
+
+		expect(error).toBeInstanceOf(ZipError)
+		expect((error as ZipError).code).toBe("corrupt")
 	})
 
 	it("refuses pieces that do not add up to the declared length", async () => {

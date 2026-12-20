@@ -1,3 +1,4 @@
+export { decodeBase64, decodeBase64Bytes, encodeBase64, encodeBase64Bytes } from "./base64"
 export { NodeKind, XmlDocument, type XmlAttribute, type XmlEncoding } from "./document"
 export { XmlEditor, type Markup } from "./editor"
 export { decodeCData, decodeCharacterData, escapeAttribute, escapeText } from "./entities"

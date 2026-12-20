@@ -25,7 +25,8 @@ function ink(body: string, definitions: string = ""): InkDrawing | undefined {
 				`<inkml:ink xmlns:inkml="${INKML}"><inkml:definitions>${definitions}</inkml:definitions>${body}</inkml:ink>`
 			)
 		),
-		1_000_000
+		1_000_000,
+		20_000
 	)
 }
 
@@ -87,15 +88,32 @@ describe("InkML traces", () => {
 
 	it("reads nothing from a part with no traces, one that is no InkML, or one over the point budget", () => {
 		expect(ink("", CONTEXT)).toBeUndefined()
-		expect(parseInkml(parseXml(new TextEncoder().encode("<root><trace>1 2</trace></root>")), 10)).toBeUndefined()
+		expect(parseInkml(parseXml(new TextEncoder().encode("<root><trace>1 2</trace></root>")), 10, 10)).toBeUndefined()
 		expect(
 			parseInkml(
 				parseXml(
 					new TextEncoder().encode(`<inkml:ink xmlns:inkml="${INKML}"><inkml:trace>0 0, 1 1, 2 2</inkml:trace></inkml:ink>`)
 				),
-				2
+				2,
+				10
 			)
 		).toBeUndefined()
+	})
+
+	it("reads nothing from a part of more traces than allowed, empty traces counted", () => {
+		const parse = (body: string, traces: number): InkDrawing | undefined =>
+			parseInkml(parseXml(new TextEncoder().encode(`<inkml:ink xmlns:inkml="${INKML}">${body}</inkml:ink>`)), 1_000, traces)
+
+		expect(parse("<inkml:trace>1 2</inkml:trace>".repeat(3), 3)?.traces).toHaveLength(3)
+		expect(parse("<inkml:trace>1 2</inkml:trace>".repeat(4), 3)).toBeUndefined()
+		expect(parse("<inkml:trace/>".repeat(4) + "<inkml:trace>1 2</inkml:trace>", 3)).toBeUndefined()
+	})
+
+	it("reads X and Y as the default pair where a trace format names them past its first channels", () => {
+		const context = `<inkml:context xml:id="c"><inkml:traceFormat>${'<inkml:channel name="Z"/>'.repeat(200)}<inkml:channel name="X"/><inkml:channel name="Y"/></inkml:traceFormat></inkml:context>`
+		const drawing = ink('<inkml:traceGroup contextRef="#c"><inkml:trace>1 2, 3 4</inkml:trace></inkml:traceGroup>', context)
+
+		expect(pointsOf(drawing)).toEqual([1, 2, 3, 4])
 	})
 
 	it("applies a stream context's own brush and ink source trace format to the traces after it", () => {
@@ -240,5 +258,16 @@ describe("ink content parts on a slide", () => {
 		const fits = await renderInkLayers(long, 1, { pathCommandsPerSlide: 200 }, FREEFORM)
 
 		expect(fits.map(drawsPicture)).toEqual([false])
+	})
+
+	it("draws ink of more traces than the slide has shapes left from its fallback picture", async () => {
+		// Each trace is written as a shape: six one-point traces per part, beside the slide's two content parts and the
+		// master's logo and the layout's line.
+		const dots = `<?xml version="1.0" encoding="UTF-8"?><inkml:ink xmlns:inkml="${INKML}">${"<inkml:trace>1 2</inkml:trace>".repeat(6)}</inkml:ink>`
+
+		expect((await renderInkLayers(dots, 2, { shapesPerSlide: 16 })).map(drawsPicture)).toEqual([false, false])
+		expect((await renderInkLayers(dots, 2, { shapesPerSlide: 15 })).map(drawsPicture)).toEqual([false, true])
+		// A part of more traces than a slide may hold shapes is not read at all.
+		expect((await renderInkLayers(dots, 1, { shapesPerSlide: 5 })).map(drawsPicture)).toEqual([true])
 	})
 })

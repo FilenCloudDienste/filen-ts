@@ -84,6 +84,11 @@
 		["32767 + 1&", "Long|32768"],
 		["200 * 200", "#6"],
 		["200& * 200", "Long|40000"],
+		["CVar(200) * 200", "Long|40000"],
+		["CVar(32767) + 1", "Long|32768"],
+		["CVar(2147483647) + 1", "Double|2147483648"],
+		["-CVar(CInt(-32768))", "Long|32768"],
+		["CVar(CByte(200)) + CByte(100)", "Integer|300"],
 		["2147483647 + 1", "#6"],
 		["2147483647 + 1#", "Double|2147483648"],
 		["-32768 \\ -1", "Long|32768"],
@@ -299,6 +304,97 @@
 			"id": "integer division and modulus of negatives in a loop",
 			"source": ["Dim i As Integer", "For i = -3 To 3", "Debug.Print i \\ 2; i Mod 2;", "Next", "Debug.Print"],
 			"output": ["-1 -1 -1  0  0 -1  0  0  0  1  1  0  1  1 "]
+		},
+		{
+			"id": "Variant product widens past Integer",
+			"source": ["Dim a, b", "a = 200: b = 200", "Debug.Print a * b; TypeName(a * b)"],
+			"output": [" 40000 Long"]
+		},
+		{
+			"id": "Variant accumulation widens past Integer",
+			"source": ["Dim a, i", "For i = 1 To 300", "a = a + i * 200", "Next", "Debug.Print a; TypeName(a)"],
+			"output": [" 9030000 Long"]
+		},
+		{
+			"id": "untyped counter counts past 32767",
+			"source": ["Dim n", "Do While n < 40000", "n = n + 1", "Loop", "Debug.Print n; TypeName(n)"],
+			"output": [" 40000 Long"]
+		},
+		{
+			"id": "recursive untyped Function widens to Long and Double",
+			"module": [
+				"Sub Main()",
+				"Debug.Print Fact(8); TypeName(Fact(8)); Fact(13); TypeName(Fact(13))",
+				"End Sub",
+				"Function Fact(n)",
+				"If n <= 1 Then Fact = 1 Else Fact = n * Fact(n - 1)",
+				"End Function"
+			],
+			"output": [" 40320 Long 6227020800 Double"]
+		},
+		{
+			"id": "Variant Byte, Long and negation widen",
+			"source": [
+				"Dim b, l, v",
+				"b = CByte(200): l = 2147483647: v = CInt(-32768)",
+				"Debug.Print b + b; TypeName(b + b); l + 1; TypeName(l + 1); -v; TypeName(-v); v - 1; TypeName(v - 1)"
+			],
+			"output": [" 400 Integer 2147483648 Double 32768 Long-32769 Long"]
+		},
+		{
+			"id": "Dictionary item through the default member widens",
+			"source": [
+				"Dim d As New Dictionary, k",
+				"d(\"k\") = 200",
+				"Debug.Print d(\"k\") * 200; TypeName(d(\"k\") * 200)",
+				"For k = 1 To 40000",
+				"d(\"n\") = d(\"n\") + 1",
+				"Next",
+				"Debug.Print d(\"n\"); TypeName(d(\"n\"))"
+			],
+			"output": [" 40000 Long", " 40000 Long"]
+		},
+		{
+			"id": "late-bound Dictionary item widens",
+			"source": ["Dim d As Object", "Set d = CreateObject(\"Scripting.Dictionary\")", "d(\"k\") = 200", "Debug.Print d(\"k\") * 200"],
+			"output": [" 40000 "]
+		},
+		{
+			"id": "Collection item through the default member widens",
+			"source": ["Dim c As New Collection", "c.Add 200", "Debug.Print c(1) * 200; c.Item(1) * 200"],
+			"output": [" 40000  40000 "]
+		},
+		{
+			"id": "object variable read through its default member widens",
+			"module": ["Sub Main()", "Dim b As New Box", "b.Value = 200", "Debug.Print b * 200; TypeName(b * 200)", "End Sub"],
+			"modules": [
+				{
+					"name": "Box",
+					"kind": "class",
+					"source": [
+						"Private v",
+						"Public Property Get Value()",
+						"Attribute Value.VB_UserMemId = 0",
+						"Value = v",
+						"End Property",
+						"Public Property Let Value(n)",
+						"v = CInt(n)",
+						"End Property"
+					]
+				}
+			],
+			"output": [" 40000 Long"]
+		},
+		{
+			"id": "typed operands still overflow",
+			"source": ["Dim i As Integer", "i = 200", "Debug.Print i * i"],
+			"output": [],
+			"error": 6
+		},
+		{
+			"id": "Variant sum stored in an Integer overflows on the store",
+			"source": ["Dim i As Integer, v", "On Error Resume Next", "i = 32000: v = 1000", "i = i + v", "Debug.Print Err.Number; i"],
+			"output": [" 6  32000 "]
 		}
 	]
 }

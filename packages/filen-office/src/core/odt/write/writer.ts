@@ -1914,8 +1914,8 @@ class OdtWrite {
 		}
 	}
 
-	// Note numbering the edit changed (EditedDocument.notes): each kind's text:notes-configuration in office:styles
-	// (Part 3 §16.29.3) rewritten, or added where there is none.
+	// Note numbering the edit changed (EditedDocument.notes): each changed kind's text:notes-configuration in
+	// office:styles (Part 3 §16.29.3) rewritten, or added where there is none.
 	private writeNotes(): void {
 		const notes = this.doc.notes
 
@@ -1924,11 +1924,24 @@ class OdtWrite {
 		const styles = this.plan.stylesDocument
 		const namespaces = new Namespaces(styles)
 		const root = styles.documentElement()
-		const configurations = (["footnote", "endnote"] as const).map(kind => ({
-			kind,
-			attributes: notesConfiguration(kind, notes[kind], this.plan.sheet.notesConfiguration.get(kind)?.get("text:start-numbering-at")),
-			found: false
-		}))
+		// Only the kinds and fields the edit changed: every other attribute is kept as the source has it.
+		const configurations = (["footnote", "endnote"] as const).flatMap(kind => {
+			const numbering = notes[kind]
+
+			return numbering === undefined
+				? []
+				: [
+						{
+							kind,
+							attributes: notesConfiguration(
+								kind,
+								numbering,
+								this.plan.sheet.notesConfiguration.get(kind)?.get("text:start-numbering-at")
+							),
+							found: false
+						}
+					]
+		})
 
 		for (let container = styles.firstChildElement(root); container >= 0; container = styles.nextSiblingElement(container)) {
 			if (elementName(styles, namespaces, container) !== "office:styles") continue
@@ -1969,7 +1982,7 @@ class OdtWrite {
 			for (const [name, value] of attributes) if (value !== undefined) markup += ` ${name}="${esc(value)}"`
 
 			// Numbering as the defaults have it needs none.
-			if (found || markup === ` style:num-format="1"${kind === "footnote" ? ' text:start-numbering-at="document"' : ""}`) continue
+			if (found || [...attributes].every(([name, value]) => value === NOTES_DEFAULTS.get(name))) continue
 
 			this.newStylesMarkup.push(`<text:notes-configuration${this.styles.declarations} text:note-class="${kind}"${markup}/>`)
 		}
@@ -6398,32 +6411,53 @@ const inverse = (table: Readonly<Record<string, string>>): ReadonlyMap<string, s
 const NOTE_FORMATS = inverse(NUMBER_FORMATS)
 const NOTE_RESTART_VALUES = inverse(NOTE_RESTARTS)
 
-// A note numbering's text:notes-configuration attributes (canonical name -> value, undefined for none); refused where
-// ODF has no form for it. `restartedAt`: the source's text:start-numbering-at for footnotes.
+// The text:notes-configuration attribute values an absent attribute reads as (Part 3 §16.29.3).
+const NOTES_DEFAULTS: ReadonlyMap<string, string | undefined> = new Map([
+	["style:num-format", "1"],
+	["text:start-value", undefined],
+	["text:start-numbering-at", "document"]
+])
+
+// The text:notes-configuration attributes (canonical name -> value, undefined for none) of the note numbering fields
+// an edit changed, a field it left having none; refused where ODF has no form for it. `restartedAt`: the source's
+// text:start-numbering-at for footnotes.
 function notesConfiguration(
 	kind: "footnote" | "endnote",
-	numbering: NoteNumbering,
+	numbering: Partial<NoteNumbering>,
 	restartedAt: string | undefined
 ): ReadonlyMap<string, string | undefined> {
-	const format = NOTE_FORMATS.get(numbering.format)
-	const start = Number(numbering.start)
-	const restart = NOTE_RESTART_VALUES.get(numbering.restart)
+	const attributes = new Map<string, string | undefined>()
 
-	if (format === undefined)
-		throw new OdtWriteRefusal("settings", `${kind}s numbered ${numbering.format} have no form in an OpenDocument text`)
-	if (!Number.isInteger(start) || start < 1)
-		throw new OdtWriteRefusal("settings", `${kind}s numbered from ${numbering.start} have no form in an OpenDocument text`)
-	// Endnotes number through the document (text:start-numbering-at is the footnotes'); "chapter" restarts at each
-	// chapter heading, not each section: kept where the source restarts so, never written for a section restart.
-	if (restart === undefined || (kind === "endnote" && restart !== "document") || (restart === "chapter" && restartedAt !== "chapter"))
-		throw new OdtWriteRefusal("settings", `${kind}s restarting ${numbering.restart} have no form in an OpenDocument text`)
+	if (numbering.format !== undefined) {
+		const format = NOTE_FORMATS.get(numbering.format)
 
-	return new Map([
-		["style:num-format", format],
+		if (format === undefined)
+			throw new OdtWriteRefusal("settings", `${kind}s numbered ${numbering.format} have no form in an OpenDocument text`)
+
+		attributes.set("style:num-format", format)
+	}
+
+	if (numbering.start !== undefined) {
+		const start = Number(numbering.start)
+
+		if (!Number.isInteger(start) || start < 1)
+			throw new OdtWriteRefusal("settings", `${kind}s numbered from ${numbering.start} have no form in an OpenDocument text`)
+
 		// The number before the first (translate.ts notesProperties).
-		["text:start-value", start === 1 ? undefined : String(start - 1)],
-		["text:start-numbering-at", kind === "footnote" ? restart : undefined]
-	])
+		attributes.set("text:start-value", start === 1 ? undefined : String(start - 1))
+	}
+
+	if (numbering.restart !== undefined) {
+		const restart = NOTE_RESTART_VALUES.get(numbering.restart)
+
+		// Endnotes number through the document (text:start-numbering-at is the footnotes'); "chapter" restarts at each
+		// chapter heading, not each section: kept where the source restarts so, never written for a section restart.
+		if (restart === undefined || (kind === "endnote" && restart !== "document") || (restart === "chapter" && restartedAt !== "chapter"))
+			throw new OdtWriteRefusal("settings", `${kind}s restarting ${numbering.restart} have no form in an OpenDocument text`)
+		if (kind === "footnote") attributes.set("text:start-numbering-at", restart)
+	}
+
+	return attributes
 }
 
 // Markup starting with a start tag whose attribute `name` (one already there, of a name with no regex

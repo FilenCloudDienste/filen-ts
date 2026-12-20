@@ -22,6 +22,7 @@ import type {
 import type { SheetGridModel } from "@filen/office/react/sheet"
 import {
 	MacroBridgeRefusal,
+	macroRefusal,
 	type MacroBridgeAnswer,
 	type MacroBridgeSheet,
 	type MacroDefinedName,
@@ -38,17 +39,14 @@ import { log } from "@/lib/log"
 //
 // - Every write goes through the grid's own command path (SheetGridModel.command), so the session's gates (read-only,
 //   protection, the proof, macro sheets) refuse a macro's edit exactly as a user's; a refusal is VBA error 1004 with the
-//   reason the app shows a user. Reads go through the session's block read and queries.
+//   reason the app shows a user. A view the user may not edit (the grid's read-only flag: a file shared read-only, one
+//   renamed to another format) is refused here, as the session is never told of it. Reads go through the session's block read and queries.
 // - A run is one history group: opened before the first write can reach the session, closed as one undo step (or
 //   rolled back) at the end. A write the group refuses as past the history budget stops the run; the controller rolls
 //   it back. If the group does not open, every write is refused, so nothing changes outside one.
 // - The sheets' used extents and the defined names (hidden ones too) are read once a run first costs a formula preview
 //   (previewReady), as the bridge costs it from them synchronously; the run's own edits keep them up to date, or have
 //   them read again when they cannot tell how they changed.
-
-const GROUP_FAILED = "The workbook could not be changed by this macro"
-const NO_SHEET = "The sheet does not exist"
-const STOPPED = "The macro was stopped"
 
 export interface SheetMacroHostOptions {
 	readonly model: SheetGridModel
@@ -165,6 +163,13 @@ export class SheetMacroHost implements MacroSheetBridgeHost {
 			model.setGroup([])
 		}
 
+		// Nothing opens in a view the user may not edit: every write is refused.
+		if (model.getSnapshot().readOnly) {
+			this.group = Promise.resolve(false)
+
+			return
+		}
+
 		this.group = this.prepare()
 			.then(() => model.group("begin"))
 			.then(
@@ -207,11 +212,16 @@ export class SheetMacroHost implements MacroSheetBridgeHost {
 		const group = this.group
 
 		if (group === null) {
-			return refused(STOPPED)
+			return macroRefusal("previewOfficeMacroRefusedStopped")
 		}
 
 		if (!(await group)) {
-			return refused(GROUP_FAILED)
+			return macroRefusal("previewOfficeMacroRefusedWorkbook")
+		}
+
+		// Read as the write is sent: the view may have turned read-only while the group opened.
+		if (this.model.getSnapshot().readOnly) {
+			return refused(this.refusalText({ reason: "readOnly" }))
 		}
 
 		const result = await this.model.command(command, false)
@@ -305,7 +315,9 @@ export class SheetMacroHost implements MacroSheetBridgeHost {
 			{ signal }
 		)
 
-		return "refused" in result ? refused(result.refused === "sheet" ? NO_SHEET : "The range is too large") : result
+		return "refused" in result
+			? macroRefusal(result.refused === "sheet" ? "previewOfficeMacroRefusedNoSheet" : "previewOfficeMacroRefusedRangeTooLarge")
+			: result
 	}
 
 	// One write can carry several statements' cells (the client coalesces them). The session refuses a write whole for
@@ -396,7 +408,7 @@ export class SheetMacroHost implements MacroSheetBridgeHost {
 				const clip = this.clip
 
 				if (clip?.id !== command.clip) {
-					return refused("The copy to paste is gone")
+					return macroRefusal("previewOfficeMacroRefusedClipGone")
 				}
 
 				const text = clip.text
@@ -523,7 +535,7 @@ export class SheetMacroHost implements MacroSheetBridgeHost {
 				const layout = this.model.layout(query.sheet) ?? (await session.layout(query.sheet).catch(() => null))
 
 				if (layout === null) {
-					return refused(NO_SHEET)
+					return macroRefusal("previewOfficeMacroRefusedNoSheet")
 				}
 
 				return { size: axisSpanSize(query.axis === "rows" ? layout.rows : layout.cols, query.spans) }
@@ -548,12 +560,12 @@ export class SheetMacroHost implements MacroSheetBridgeHost {
 		const target = model.getSnapshot().sheets.find(sheet => sheet.id === request.sheet)
 
 		if (target === undefined) {
-			return refused(NO_SHEET)
+			return macroRefusal("previewOfficeMacroRefusedNoSheet")
 		}
 
 		// As in Excel, a hidden sheet cannot be selected (and a very hidden one is the file's machinery, never shown).
 		if (target.state !== "visible") {
-			return refused("The sheet is hidden")
+			return macroRefusal("previewOfficeMacroRefusedSheetHidden")
 		}
 
 		if (first === undefined) {

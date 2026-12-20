@@ -255,7 +255,8 @@ describe("V3 Content Normalized Data ([MS-OVBA] §2.4.2.5)", () => {
 		const { input: normalized } = await readProject(PROJECT)
 		const result = v3ContentNormalizedData(normalized)
 
-		expect(result.uncertain).toBe(false)
+		// No Office-signed V3 sample confirms the reading, so a mismatch cannot be called broken.
+		expect(result.uncertain).toBe(true)
 		expect(result.data).toEqual(
 			concat(
 				projectRecords,
@@ -424,10 +425,10 @@ describe("Project Normalized Data ([MS-OVBA] §2.4.2.6) on the spec's PROJECT st
 		expect(failure(() => formsNormalizedData(input({ project: ascii(SPEC_PROJECT_STREAM) })))).toBe("corrupt")
 	})
 
-	it("is empty of host extenders when the section is missing, and certain without designers", () => {
+	it("is empty of host extenders when the section is missing, and uncertain even without designers", () => {
 		const result = projectNormalizedData(input({ project: ascii('ID="{0}"\r\nModule=Module1\r\nName="P"\r\n') }))
 
-		expect(result.uncertain).toBe(false)
+		expect(result.uncertain).toBe(true)
 		expect(result.data).toEqual(ascii('ModuleModule1Name"P"'))
 	})
 })
@@ -447,6 +448,8 @@ describe("Forms Normalized Data ([MS-OVBA] §2.4.2.2)", () => {
 
 		expect(result.data).toEqual(concat(Uint8Array.of(9), new Uint8Array(1022), DESIGNER_NORMALIZED))
 		expect(formsNormalizedData(input({ project: ascii('Name="P"') })).data).toEqual(new Uint8Array(0))
+		// No Office-signed agile sample confirms it, designers or not.
+		expect(formsNormalizedData(input({ project: ascii('Name="P"') })).uncertain).toBe(true)
 	})
 
 	it("reads the designer storage of a form module in compound-file name order", async () => {

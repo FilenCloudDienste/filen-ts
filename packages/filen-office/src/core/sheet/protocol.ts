@@ -633,11 +633,13 @@ export interface SheetCommandMap {
 	// selection starting at `at`: one whose height and width are whole multiples of the pasted block takes it that
 	// many times, as Excel fills it (each copy's relative references moved to its own origin); a cut, any other area,
 	// or one whose copies would cut through a merged cell takes it once. `special` (Paste Special) takes the place of
-	// `values`.
+	// `values`. Without `text`, `clip` must name the session's held copy, which is pasted as its own text would be (the
+	// Format Painter: nothing passes through the clipboard, so its text need not cross back); naming none, a plain paste
+	// pastes nothing and Paste Special is refused as for any other text.
 	"clipboard.paste": {
 		readonly sheet: SheetId
 		readonly at: { readonly row: number; readonly col: number }
-		readonly text: string
+		readonly text?: string
 		readonly clip?: number
 		readonly values?: boolean
 		readonly target?: SheetRange
@@ -841,7 +843,8 @@ export interface SheetQueryMap {
 	// The cells to copy: tab-separated text for the clipboard, and a clip id a paste of that text can name (the
 	// session holds its latest copy only).
 	copy: {
-		request: { readonly sheet: SheetId; readonly range: SheetRange; readonly cut: boolean }
+		// `text` false: the copy is held but its text is not sent (a paste names it by `clip` alone).
+		request: { readonly sheet: SheetId; readonly range: SheetRange; readonly cut: boolean; readonly text?: boolean }
 		result: { readonly clip: number; readonly text: string } | { readonly refused: "tooLarge" }
 	}
 	// Matches in order from `from` (exclusive), row by row (or column by column), wrapping round; at most `limit` and a

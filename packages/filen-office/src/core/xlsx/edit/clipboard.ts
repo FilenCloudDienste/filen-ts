@@ -72,7 +72,8 @@ export async function copyCells(
 	document: XlsxDocument,
 	sheet: SheetId,
 	range: SheetRange,
-	cut: boolean
+	cut: boolean,
+	withText = true
 ): Promise<SheetQueryResult<"copy">> {
 	const rows = range.endRow - range.startRow + 1
 	const cols = range.endCol - range.startCol + 1
@@ -94,7 +95,7 @@ export async function copyCells(
 
 	document.clip = clip
 
-	return { clip: clip.id, text: clip.grid.tsv }
+	return { clip: clip.id, text: withText ? clip.grid.tsv : "" }
 }
 
 // The "text" query: a sheet's cells as shown, every row (a filter's hidden ones too), the session's held copy untouched.
@@ -544,6 +545,15 @@ function applyCut(document: XlsxDocument, cut: XlsxClip, plan: CutPlan, log: Cel
 	if (plan.names !== null) setNames(document, plan.names.after, log, changes)
 
 	changes.content(cut.sheet, cut.grid.range)
+}
+
+// A paste's text: its own, else (none sent) the held copy's when `clipId` names it, which is then pasted as its own.
+export function pastedText(document: XlsxDocument, clipId: number | undefined, text: string | undefined): string {
+	if (text !== undefined) return text
+
+	const held = document.clip
+
+	return held !== null && clipId === held.id ? held.grid.tsv : ""
 }
 
 // The session's latest copy when `clipId` names it, `text` is still its text and the sheet it came from is still there.

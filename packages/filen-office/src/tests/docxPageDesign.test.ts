@@ -760,12 +760,74 @@ describe("watermark", () => {
 
 		expect(again).toContain("width:72pt;height:36pt")
 		expect(again).toMatch(/<v:imagedata r:id="rId\d+" o:title=""\/>/)
+
+		// Kept at its size: the file's picture at 100% stays so when only its washout changes, as does the editor's own.
+		const sized = await pagedEditor(await saved(reopened.editor, reopened))
+
 		reopened.editor.dispose()
+
+		expect(await sized.editor.execute({ type: "page.watermark", watermark: { kind: "picture", keepSize: true, washout: true } })).toBe(
+			true
+		)
+		expect(headerParts(await saved(sized.editor, sized))[0]).toContain("width:72pt;height:36pt")
+		expect(await sized.editor.execute({ type: "page.watermark", watermark: { kind: "picture", keepSize: true, washout: false } })).toBe(
+			true
+		)
+		expect(headerParts(await saved(sized.editor, sized))[0]).toContain("width:72pt;height:36pt")
+		// Without it, the picture is fitted to the margins again.
+		expect(await sized.editor.execute({ type: "page.watermark", watermark: { kind: "picture", washout: false } })).toBe(true)
+		expect(headerParts(await saved(sized.editor, sized))[0]).toContain("width:468pt;height:234pt")
+		sized.editor.dispose()
 
 		// No picture watermark to keep.
 		expect(await editor.execute({ type: "page.watermark", watermark: null })).toBe(true)
 		expect(await editor.execute({ type: "page.watermark", watermark: { kind: "picture" } })).toBe(false)
 		editor.dispose()
+	})
+
+	it("keeps each section's picture at its own size, and reads a watermark only some pages show as partial", async () => {
+		const margins = '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>'
+		const portrait = `<w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="rIdH"/><w:pgSz w:w="12240" w:h="15840"/>${margins}</w:sectPr></w:pPr><w:r><w:t>One</w:t></w:r></w:p>`
+		const landscape = `<w:sectPr><w:headerReference w:type="default" r:id="rIdL"/><w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/>${margins}</w:sectPr>`
+		const opened = await pagedEditor(
+			buildDocx({ body: portrait + p("Two") + landscape, headers: { rIdH: p("Head"), rIdL: p("Wide") } })
+		)
+		const media = opened.editor.addMedia(PNG) as number
+
+		// Fitted to each section's margins: 6.5 by 9 inches, and 9 by 6.5.
+		expect(await opened.editor.execute({ type: "page.watermark", watermark: { kind: "picture", media } })).toBe(true)
+
+		const bytes = await saved(opened.editor, opened)
+		const fitted = headerParts(bytes).join("")
+
+		expect(fitted).toContain("width:468pt;height:234pt")
+		expect(fitted).toContain("width:648pt;height:324pt")
+		opened.editor.dispose()
+
+		const reopened = await pagedEditor(bytes)
+
+		expect(currentWatermark(reopened.editor)).toEqual({ kind: "picture", washout: true })
+		expect(
+			await reopened.editor.execute({ type: "page.watermark", watermark: { kind: "picture", keepSize: true, washout: false } })
+		).toBe(true)
+
+		const kept = headerParts(await saved(reopened.editor, reopened)).join("")
+
+		expect(kept).toContain("width:468pt;height:234pt")
+		expect(kept).toContain("width:648pt;height:324pt")
+		reopened.editor.dispose()
+
+		// A first page with a header of its own and no watermark: the watermark is not on every page.
+		const titled = `<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/><w:headerReference w:type="first" r:id="rIdF"/><w:pgSz w:w="12240" w:h="15840"/>${margins}<w:titlePg/></w:sectPr>`
+		const partial = await pagedEditor(buildDocx({ body: p("Body text") + titled, headers: { rIdH: WORD_WATERMARK, rIdF: p("First") } }))
+
+		expect(currentWatermark(partial.editor)).toMatchObject({ kind: "text", text: "CONFIDENTIAL", partial: true })
+		partial.editor.dispose()
+
+		const whole = await pagedEditor(buildDocx({ body: p("Body text") + HEADED, headers: { rIdH: WORD_WATERMARK } }))
+
+		expect(currentWatermark(whole.editor)).not.toHaveProperty("partial")
+		whole.editor.dispose()
 	})
 
 	it("parses page.watermark from untrusted input", () => {
@@ -783,6 +845,11 @@ describe("watermark", () => {
 		expect(parseDocxEditorCommand({ type: "page.watermark", watermark: { kind: "text", text: "A", font: "x<y" } })).toBeUndefined()
 		expect(parseDocxEditorCommand({ type: "page.watermark", watermark: { kind: "text", text: "x".repeat(256) } })).toBeUndefined()
 		expect(parseDocxEditorCommand({ type: "page.watermark", watermark: { kind: "picture", media: 0 } })).toBeUndefined()
+		expect(parseDocxEditorCommand({ type: "page.watermark", watermark: { kind: "picture", keepSize: true } })).toEqual({
+			type: "page.watermark",
+			watermark: { kind: "picture", keepSize: true }
+		})
+		expect(parseDocxEditorCommand({ type: "page.watermark", watermark: { kind: "picture", keepSize: 1 } })).toBeUndefined()
 		expect(parseDocxEditorCommand({ type: "page.watermark", watermark: { kind: "picture", washout: false } })).toEqual({
 			type: "page.watermark",
 			watermark: { kind: "picture", washout: false }

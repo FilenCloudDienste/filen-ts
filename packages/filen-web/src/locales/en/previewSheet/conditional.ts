@@ -11,6 +11,8 @@ export const previewSheetConditional = {
 	previewSheetNoInvalidData: "No cell on this sheet breaks its data validation.",
 	/** Toast after Circle invalid data — more cells are invalid than are circled; {{limit}} is how many are circled */
 	previewSheetInvalidDataMore: "Only the first {{limit}} invalid cells are circled.",
+	/** Toast after Circle invalid data — the sheet's validation rules overlap too much for every cell to be checked */
+	previewSheetInvalidDataUnfinished: "Only part of this sheet was checked: its data validation rules overlap too much.",
 	/** Toast when the invalid cells cannot be read */
 	previewSheetInvalidDataFailed: "Could not check the sheet's data validation.",
 	/** Data validation dialog — title */

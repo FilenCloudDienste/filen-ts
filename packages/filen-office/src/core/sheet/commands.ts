@@ -6,7 +6,7 @@ import { XlsxDocument } from "../xlsx/edit/document"
 import { hasMacros } from "../macros/types"
 import { readBlock } from "../xlsx/edit/block"
 import { clearCells, setArrayFormula, setCells, setTypedCells, typedCellRefusals } from "../xlsx/edit/cells"
-import { copyCells, pasteCells, sheetCellsText } from "../xlsx/edit/clipboard"
+import { copyCells, pasteCells, pastedText, sheetCellsText } from "../xlsx/edit/clipboard"
 import { pasteSpecial } from "../xlsx/edit/pasteSpecial"
 import { applyFormat } from "../xlsx/edit/format"
 import { notesFeature } from "../xlsx/comments/feature"
@@ -214,7 +214,7 @@ export const clipboardFeature = defineSheetFeature<XlsxDocument>({
 							context.doc,
 							command.sheet,
 							command.at,
-							command.text,
+							pastedText(context.doc, command.clip, command.text),
 							command.clip,
 							context.changes,
 							context.slicing,
@@ -225,7 +225,7 @@ export const clipboardFeature = defineSheetFeature<XlsxDocument>({
 							context.doc,
 							command.sheet,
 							command.at,
-							command.text,
+							pastedText(context.doc, command.clip, command.text),
 							command.clip,
 							command.special,
 							context.changes,
@@ -235,7 +235,7 @@ export const clipboardFeature = defineSheetFeature<XlsxDocument>({
 		}
 	},
 	queries: {
-		copy: { run: (context, request) => copyCells(context.doc, request.sheet, request.range, request.cut) },
+		copy: { run: (context, request) => copyCells(context.doc, request.sheet, request.range, request.cut, request.text !== false) },
 		text: { run: (context, request) => sheetCellsText(context.doc, request.sheet, request.range, request.maxChars) }
 	}
 })

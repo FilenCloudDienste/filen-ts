@@ -3,6 +3,7 @@ import { Fragment, type Mark, type MarkType, type Node, type Schema } from "pros
 import type { Transaction } from "prosemirror-state"
 import { AddMarkStep, RemoveMarkStep, Step, StepResult, type Mappable } from "prosemirror-transform"
 import { asBuilt, builtBlock } from "./origin"
+import { registerStep } from "./jsonIds"
 import { docxSchema } from "./schema"
 
 // Run-level content of [from, to) and the mark of the step's type it gets (null: none of that type).
@@ -240,7 +241,7 @@ export class SetMarksStep extends PieceMarksStep<MarkPiece> {
 	}
 }
 
-Step.jsonID("docxSetMarks", SetMarksStep)
+registerStep("docxSetMarks", SetMarksStep)
 
 // Sets the marks of several types piece by piece: each piece's content keeps its marks of other types and has
 // exactly the piece's `marks` of `types` (Clear All Formatting and the format painter change a dozen types at
@@ -312,7 +313,7 @@ export class SetMarkSetsStep extends PieceMarksStep<MarksPiece> {
 	}
 }
 
-Step.jsonID("docxSetMarkSets", SetMarkSetsStep)
+registerStep("docxSetMarkSets", SetMarkSetsStep)
 
 export type PieceStep = SetMarksStep | SetMarkSetsStep
 

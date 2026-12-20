@@ -408,9 +408,15 @@ export function outlineEdit(
 				}
 			}
 
-			let next: readonly OutlinePiece[] = assignPieces(list, [{ first: group.start, last: group.end, bits: show }])
-
-			for (const inner of kept) next = assignPieces(next, [{ first: inner.start, last: inner.end, bits: hide }])
+			// Hiding is idempotent, so the kept groups (nested or overlapping, from every level) are hidden in one pass.
+			const shown = assignPieces(list, [{ first: group.start, last: group.end, bits: show }])
+			const next =
+				kept.length === 0
+					? shown
+					: assignPieces(
+							shown,
+							joined(kept).map(inner => ({ first: inner.start, last: inner.end, bits: hide }))
+						)
 
 			if (!inside(summary)) return next
 

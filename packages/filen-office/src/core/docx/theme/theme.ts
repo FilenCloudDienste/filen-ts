@@ -300,15 +300,19 @@ export class Theme {
 	readonly minor: ThemeFontSet
 	// A start tag in the theme part could not be read or repeats an attribute: the document is view-only.
 	readonly malformed: boolean
+	// The theme part, for what reads its format scheme (style references of drawings); undefined without one.
+	readonly document: XmlDocument | undefined
 
 	constructor(
 		name: string | undefined,
 		colors: ReadonlyMap<SchemeSlot, string>,
 		major: ThemeFontSet,
 		minor: ThemeFontSet,
-		malformed: boolean = false
+		malformed: boolean = false,
+		document: XmlDocument | undefined = undefined
 	) {
 		this.malformed = malformed
+		this.document = document
 		this.name = name
 		this.colors = colors
 		this.major = major
@@ -441,6 +445,7 @@ export function parseTheme(document: XmlDocument): Theme {
 		colors,
 		major < 0 ? EMPTY_FONTS : readFontSet(r, major),
 		minor < 0 ? EMPTY_FONTS : readFontSet(r, minor),
-		malformed
+		malformed,
+		document
 	)
 }

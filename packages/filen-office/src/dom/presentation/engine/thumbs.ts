@@ -1,6 +1,7 @@
 import { sliceClock } from "../../../core/slicing"
 import { PresentationError, type Deck, type SlideNode, type SlideRef } from "../../../core/presentation/model"
 import type { SlideRender } from "../../../core/presentation/output"
+import { slideShowsNumber } from "../../../core/presentation/slideNumbers"
 import type { CallContext, EngineSession, ThumbsCapability } from "../engine"
 import type { BitmapLike } from "../protocol"
 import { presentationRealm, type RasterImage } from "../services"
@@ -10,7 +11,8 @@ import { readPart, renderSlideFor } from "./view"
 // Thumbnails for the rail and the slide sorter: each asked slide rendered, drawn on a canvas at the width asked and
 // sent as a bitmap through "thumbs" events, a few at a time, in the order asked (the page asks the visible window
 // first). Kept in the session's cache by slide, revision and width (64 MiB, least recently used out); a cached one
-// is sent as a copy, so the cache keeps its own. Runs in the background lane, yielding between slides. The slides'
+// is sent as a copy, so the cache keeps its own. A slide the residency let go of is looked up by what its node was
+// when its thumbnail was kept (it is let go of only unedited), so it is parsed again only on a real miss. Runs in the background lane, yielding between slides. The slides'
 // pictures are decoded once for the session (DecodedPictures), and the next slides are rendered while the pictures
 // of the ones before them decode (at most AHEAD in flight).
 
@@ -25,6 +27,40 @@ export type RenderSlide = (context: CallContext, ref: SlideRef) => Promise<Slide
 
 const caches = new WeakMap<EngineSession, ThumbnailCache>()
 const pictureCaches = new WeakMap<EngineSession, DecodedPictures>()
+
+// What a slide's stamp is made of, as its node was when its thumbnail was kept.
+interface StampSource {
+	readonly revision: number
+	readonly parent: SlideRef | undefined
+	// Whether it paints a slide number (its place in the deck is then part of its picture).
+	readonly numbered: boolean
+}
+
+// Per session, by slide: the source of the stamp its last thumbnail was kept under.
+const stampSources = new WeakMap<EngineSession, Map<SlideRef, StampSource>>()
+
+function stampSourcesOf(session: EngineSession): Map<SlideRef, StampSource> {
+	let sources = stampSources.get(session)
+
+	if (sources === undefined) {
+		const created = new Map<SlideRef, StampSource>()
+
+		stampSources.set(session, created)
+		session.onClose(() => created.clear())
+		sources = created
+	}
+
+	return sources
+}
+
+// Slides an edit touched: their thumbnails are looked up from their parsed nodes only, never from what they were.
+export function forgetThumbnailStamps(session: EngineSession, refs: Iterable<SlideRef>): void {
+	const sources = stampSources.get(session)
+
+	if (sources === undefined) return
+
+	for (const ref of refs) sources.delete(ref)
+}
 
 export function sessionThumbnails(session: EngineSession): ThumbnailCache {
 	let cache = caches.get(session)
@@ -61,16 +97,23 @@ interface Pending {
 	revision: number
 	// The slide's revision with its layout's and master's (thumbStamp): what its cached raster is kept under.
 	readonly stamp: string
+	// What the stamp was made of (undefined when the slide was not parsed after its render).
+	readonly source: StampSource | undefined
 	readonly cached: RasterImage | undefined
 	readonly raster: Promise<RasterizedSlide | undefined> | undefined
 }
 
-// A slide's revision with those of the levels it is drawn on: an edit of its layout or master changes its picture
-// without touching the slide.
-function thumbStamp(deck: Deck, node: SlideNode): string {
-	let stamp = String(node.revision)
+function stampSourceOf(deck: Deck, node: SlideNode): StampSource {
+	return { revision: node.revision, parent: node.parent, numbered: slideShowsNumber(deck, node) }
+}
 
-	for (let parent = node.parent; parent !== undefined;) {
+// A slide's revision with those of the levels it is drawn on (the levels are never let go of): an edit of its layout
+// or master changes its picture without touching the slide. A slide that paints its number adds it: a reorder
+// changes its picture without touching it either.
+function thumbStamp(deck: Deck, ref: SlideRef, source: StampSource, places: () => ReadonlyMap<SlideRef, number>): string {
+	let stamp = String(source.revision)
+
+	for (let parent = source.parent; parent !== undefined;) {
 		const level = deck.nodes.get(parent)
 
 		if (level === undefined) break
@@ -78,6 +121,8 @@ function thumbStamp(deck: Deck, node: SlideNode): string {
 		stamp += `.${String(level.revision)}`
 		parent = level.parent
 	}
+
+	if (source.numbered) stamp += `#${String(deck.firstSlideNumber + (places().get(ref) ?? 0))}`
 
 	return stamp
 }
@@ -102,7 +147,15 @@ export function thumbsCapabilityOf(
 			// The slides, and the layouts and masters the Slide Master view lists.
 			const known = new Set([...deck.slides, ...deck.layouts, ...deck.masters])
 			const cache = sessionThumbnails(session)
+			const sources = stampSourcesOf(session)
 			const pictures = sessionPictures(session)
+			// Each slide's index, made once a numbered slide needs it.
+			let indices: Map<SlideRef, number> | undefined
+			const places = (): ReadonlyMap<SlideRef, number> => {
+				indices ??= new Map(deck.slides.map((ref, index) => [ref, index]))
+
+				return indices
+			}
 			const clock = sliceClock(context.slicing)
 			const ahead: Pending[] = []
 			let batch: { slide: SlideRef; revision: number; bitmap: BitmapLike }[] = []
@@ -127,6 +180,10 @@ export function thumbsCapabilityOf(
 
 					cache.invalidate(next.slide, next.stamp)
 					cache.put(ThumbnailCache.key(next.slide, next.stamp, width), raster.bitmap)
+
+					if (next.source === undefined) sources.delete(next.slide)
+					else sources.set(next.slide, next.source)
+
 					image = raster.bitmap
 				}
 
@@ -142,20 +199,31 @@ export function thumbsCapabilityOf(
 					if (!known.has(ref)) throw new PresentationError("notFound", "slide")
 
 					const node = deck.nodes.get(ref)
-					const stamp = node === undefined ? undefined : thumbStamp(deck, node)
+					// A slide let go of: what its node was when its thumbnail was kept.
+					const kept = node === undefined ? sources.get(ref) : stampSourceOf(deck, node)
+					const stamp = kept === undefined ? undefined : thumbStamp(deck, ref, kept, places)
 					const key = stamp === undefined ? undefined : ThumbnailCache.key(ref, stamp, width)
 					const cached: RasterImage | undefined = key === undefined ? undefined : cache.get(key)
 
 					if (cached !== undefined) {
-						ahead.push({ slide: ref, revision: node?.revision ?? 0, stamp: stamp ?? "", cached, raster: undefined })
+						ahead.push({
+							slide: ref,
+							revision: kept?.revision ?? 0,
+							stamp: stamp ?? "",
+							source: kept,
+							cached,
+							raster: undefined
+						})
 					} else {
 						const slide = await render(context, ref)
 						const rendered = deck.nodes.get(ref)
+						const source = rendered === undefined ? undefined : stampSourceOf(deck, rendered)
 
 						ahead.push({
 							slide: ref,
 							revision: slide.revision,
-							stamp: rendered === undefined ? String(slide.revision) : thumbStamp(deck, rendered),
+							stamp: source === undefined ? String(slide.revision) : thumbStamp(deck, ref, source, places),
+							source,
 							cached: undefined,
 							raster: rasterizeSlide(slide, {
 								canvas: realm.canvas,

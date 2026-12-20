@@ -1,6 +1,6 @@
 import { unzipSync } from "fflate"
 import { describe, expect, it } from "vitest"
-import { type BiffRecord, biffRecords } from "../core/xls/biff"
+import { BiffCursor, type BiffRecord, biffRecords } from "../core/xls/biff"
 import { decompileFormula, type FormulaNames } from "../core/xls/formula"
 import { XlsReadError, xlsToXlsx } from "../core/xls/index"
 import { inThreadSheetHost } from "../dom/sheet/host"
@@ -141,6 +141,64 @@ function parts(xlsx: Uint8Array): Record<string, string> {
 
 	return out
 }
+
+describe("a BIFF8 cursor across Continue records", () => {
+	// `count` strings of ten narrow characters, a Continue record (its flag byte first) every `every` bytes.
+	function joined(count: number, every: number): { data: Uint8Array; breaks: number[]; strings: string[]; starts: number[] } {
+		const bytes: number[] = []
+		const breaks: number[] = []
+		const strings: string[] = []
+		const starts: number[] = []
+
+		for (let k = 0; k < count; k++) {
+			const text = String.fromCharCode(97 + (k % 26)).repeat(9) + String(k % 10)
+
+			strings.push(text)
+			starts.push(bytes.length)
+
+			for (const char of text) {
+				if (bytes.length > 0 && bytes.length % every === 0) {
+					breaks.push(bytes.length)
+					bytes.push(0)
+				}
+
+				bytes.push(char.charCodeAt(0))
+			}
+		}
+
+		return { data: Uint8Array.from(bytes), breaks, strings, starts }
+	}
+
+	it("reads every string across the breaks, scanning the break list once as it moves forward", () => {
+		const { data, breaks, strings } = joined(5000, 64)
+		let reads = 0
+		const counted = new Proxy(breaks, {
+			get(target, key, receiver) {
+				if (typeof key === "string" && /^\d+$/.test(key)) reads++
+
+				return Reflect.get(target, key, receiver) as unknown
+			}
+		})
+		const cursor = new BiffCursor({ data, breaks: counted })
+
+		expect(strings.map(() => cursor.chars(10, false))).toEqual(strings)
+		expect(cursor.left).toBe(0)
+		// Linear in strings and breaks, where a rescan from the first break per string is quadratic.
+		expect(reads).toBeLessThan(4 * (strings.length + breaks.length))
+	})
+
+	it("finds its place again when moved back before a break it passed", () => {
+		const { data, breaks, strings, starts } = joined(200, 64)
+		const cursor = new BiffCursor({ data, breaks })
+
+		for (let k = 0; k < 150; k++) cursor.chars(10, false)
+
+		cursor.at = starts[20] ?? 0
+		expect(cursor.chars(10, false)).toBe(strings[20])
+		cursor.at = 0
+		expect(strings.map(() => cursor.chars(10, false))).toEqual(strings)
+	})
+})
 
 describe("BIFF8 formula tokens", () => {
 	it("writes operators with the parentheses their precedence needs and the ones the formula has", () => {

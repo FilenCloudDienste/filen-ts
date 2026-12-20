@@ -43,6 +43,8 @@ export const previewDocxReview = {
 	previewDocxCompareReading: "Comparing…",
 	/** Docx editor — compare documents dialog: the chosen file could not be read or compared */
 	previewDocxCompareInvalid: "This file can't be compared with the document.",
+	/** Docx editor — compare documents dialog: the documents differ in too many places to record the changes */
+	previewDocxCompareTooLarge: "The documents differ in too many places to compare.",
 	/** Docx editor — compare documents dialog: the revised version has the same text */
 	previewDocxCompareSame: "The documents have the same text.",
 	/** Docx editor — compare documents dialog: closes it */

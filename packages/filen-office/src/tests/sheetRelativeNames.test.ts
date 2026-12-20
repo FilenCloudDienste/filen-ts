@@ -7,6 +7,7 @@ import { inThreadSheetHost } from "../dom/sheet/host"
 import { buildXlsx } from "./oracles/sheet/synthetic"
 import { odsBytes, table } from "./odsFixtures"
 import { IMMEDIATE } from "./sheetSessionFixtures"
+import { budget, cpuMs } from "./timing"
 
 // Defined names holding relative references (no $), which Excel and LibreOffice read against the cell of each
 // formula using them. SpreadsheetML stores them as read from A1.
@@ -70,10 +71,10 @@ describe("relative name references", () => {
 		// 30 levels: within the depth names may nest, so only the text budget stops it.
 		for (let i = 1; i <= 30; i++) names.set(`NM_${String(i)}`, { formula: `NM_${String(i - 1)}+NM_${String(i - 1)}`, scope: null })
 
-		const started = performance.now()
+		const started = cpuMs()
 
 		expect(positionedNames("NM_30", "S", 1, 1, upper => names.get(upper))).toBeNull()
-		expect(performance.now() - started).toBeLessThan(2000)
+		expect(cpuMs() - started).toBeLessThan(budget(2000))
 		expect(positionedNames("NM_4", "S", 1, 1, upper => names.get(upper))).not.toBeNull()
 	})
 

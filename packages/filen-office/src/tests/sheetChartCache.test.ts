@@ -6,6 +6,7 @@ import { encodeUtf8 } from "../core/xml/index"
 import { changeOf } from "./sheetNotesFixtures"
 import { cells } from "./sheetSessionFixtures"
 import { CHART_PART, KEPT, SOLD, barChart, chartFixture, openCharts, partText } from "./sheetChartFixtures"
+import { budget } from "./timing"
 
 // A chart's cached values (c:numCache, c:strCache) read again from its cells: at once where it is drawn, and at save
 // for every chart whose cells an edit changed. A chart whose cells nobody changed keeps its bytes.
@@ -72,12 +73,12 @@ describe("chart references", () => {
 
 		expect(chartAreas("A", names)).toBeNull()
 		expect(lookups).toBeLessThanOrEqual(1024)
-		expect(performance.now() - started).toBeLessThan(1000)
+		expect(performance.now() - started).toBeLessThan(budget(1000))
 
-		const budget = { left: 1024 }
+		const lookupsLeft = { left: 1024 }
 
-		expect(chartAreas("A", names, 0, budget)).toBeNull()
-		expect(budget.left).toBeLessThan(0)
+		expect(chartAreas("A", names, 0, lookupsLeft)).toBeNull()
+		expect(lookupsLeft.left).toBeLessThan(0)
 	})
 
 	it("still reads a two-level union of names", () => {

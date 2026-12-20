@@ -36,14 +36,13 @@ export interface SheetMacrosOptions {
 	// The view's root: all of it but the cells' area (marked data-macro-run-host, which the run overlay covers) is made
 	// inert for a run.
 	readonly container: RefObject<HTMLElement | null>
-	// Starts the save the user asks for; false when it could not start.
-	readonly requestSave: (() => boolean) | undefined
-	// A save is in flight.
-	readonly saving: boolean
+	// The save the user asks for, resolved with whether it stored the file once it ended (one in flight goes first).
+	readonly requestSave: (() => Promise<boolean>) | undefined
 	readonly dirty: boolean
-	// The view can never be edited (a public link's file, an archive's entry, a nested viewer): macros are shown, never
-	// run.
-	readonly neverEditable: boolean
+	// The user may not edit the view (a public link's file, an archive's entry, a nested viewer, a file shared read-only,
+	// one renamed to another format, an unnamed one): macros are shown, never run, as no edit of theirs may reach the
+	// cells either.
+	readonly readOnly: boolean
 }
 
 export interface SheetMacros {
@@ -55,8 +54,6 @@ export interface SheetMacros {
 	readonly paused: boolean
 	// Read by the save paths at the moment they run.
 	readonly run: SheetMacroRun
-	// A save landed.
-	readonly saved: () => void
 	// While macros are enabled: a click on a shape carrying a macro runs it (`macro`; `area` the group member it is a
 	// member's, undefined for the shape's own).
 	readonly shapeClick:
@@ -117,7 +114,7 @@ export function useSheetMacros(options: SheetMacrosOptions): SheetMacros {
 	const [run] = useState(() => new SheetMacroRun())
 	const cacheScope = usePreviewCacheScope()
 	const [adapter] = useState(() =>
-		facts === undefined || options.neverEditable
+		facts === undefined || options.readOnly
 			? undefined
 			: sheetMacroAdapter({
 					host: new SheetMacroHost({ model, refusalText: refusal => latest.current.refusalText(refusal) }),
@@ -134,7 +131,7 @@ export function useSheetMacros(options: SheetMacrosOptions): SheetMacros {
 						run.setRunning(inert)
 						setMacroChromeInert(latest.current.container.current, inert)
 					},
-					save: () => run.save(() => latest.current.requestSave?.() ?? false, latest.current.dirty)
+					save: () => run.save(() => latest.current.requestSave?.() ?? Promise.resolve(false), latest.current.dirty)
 				})
 	)
 	const macroDocument = useMacroDocument({
@@ -163,12 +160,6 @@ export function useSheetMacros(options: SheetMacrosOptions): SheetMacros {
 		}
 	})
 	const snapshot = useSyncExternalStore(run.subscribe, run.getSnapshot)
-	const saving = options.saving
-
-	useEffect(() => {
-		run.saving(saving)
-	}, [run, saving])
-
 	useEffect(
 		() => () => {
 			run.dispose()
@@ -188,9 +179,6 @@ export function useSheetMacros(options: SheetMacrosOptions): SheetMacros {
 		dialogs: macroDocument.dialogs,
 		paused: snapshot.paused,
 		run,
-		saved: () => {
-			run.committed()
-		},
 		// The shape as it shows now: its box on screen and what its display list draws (a group member's: its own part of
 		// the group's box and only the items it draws).
 		shapeClick: enabled

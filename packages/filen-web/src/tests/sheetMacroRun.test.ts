@@ -21,39 +21,53 @@ describe("a workbook's macro run state", () => {
 		expect(listener).toHaveBeenCalledTimes(4)
 	})
 
-	it("resolves [Keep changes] once the save landed, at once when there is nothing to save", async () => {
+	it("resolves [Keep changes] once the save stored the file, at once when there is nothing to save", async () => {
 		const run = new SheetMacroRun()
-		const request = vi.fn(() => true)
+		const request = vi.fn(() => Promise.resolve(true))
 
 		await expect(run.save(request, false)).resolves.toBeUndefined()
 		expect(request).not.toHaveBeenCalled()
-
-		const kept = run.save(request, true)
-
-		run.saving(true)
-		run.committed()
-		run.saving(false)
-		await expect(kept).resolves.toBeUndefined()
+		await expect(run.save(request, true)).resolves.toBeUndefined()
 		expect(request).toHaveBeenCalledTimes(1)
 	})
 
-	it("rejects [Keep changes] when the save could not start, when it settled without landing, and on close", async () => {
+	it("waits for a save queued behind one in flight, and is answered by it alone", async () => {
+		const run = new SheetMacroRun()
+		let finish = (_stored: boolean): void => undefined
+		// The overlay's save: one already uploading makes this one wait until it ended, then run.
+		const request = vi.fn(
+			() =>
+				new Promise<boolean>(resolve => {
+					finish = resolve
+				})
+		)
+		const kept = run.save(request, true)
+		const settled = vi.fn()
+
+		void kept.then(settled, settled)
+		await Promise.resolve()
+		expect(settled).not.toHaveBeenCalled()
+		finish(true)
+		await expect(kept).resolves.toBeUndefined()
+	})
+
+	it("rejects [Keep changes] when the save could not start or failed, while one is under way, and on close", async () => {
 		const run = new SheetMacroRun()
 
-		await expect(run.save(() => false, true)).rejects.toThrow("could not start")
+		await expect(run.save(() => Promise.resolve(false), true)).rejects.toThrow("did not store")
 
-		const failed = run.save(() => true, true)
+		let finish = (_stored: boolean): void => undefined
+		const open = run.save(
+			() =>
+				new Promise<boolean>(resolve => {
+					finish = resolve
+				}),
+			true
+		)
 
-		// Settled before it was seen to start: still waiting.
-		run.saving(false)
-		run.saving(true)
-		run.saving(false)
-		await expect(failed).rejects.toThrow("failed")
-
-		const open = run.save(() => true, true)
-
-		await expect(run.save(() => true, true)).rejects.toThrow("already under way")
+		await expect(run.save(() => Promise.resolve(true), true)).rejects.toThrow("already under way")
 		run.dispose()
+		finish(true)
 		await expect(open).rejects.toThrow("closed")
 	})
 })

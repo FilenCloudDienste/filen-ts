@@ -59,6 +59,10 @@ import {
 //   violation. Pending writes and cached tiles are held on the ledger until they are sent or dropped.
 // - Early budget checks. Calls, cells read, cells written, `find` limits and dialogs are counted before anything is
 //   sent; the page counts and enforces the same budgets, this only stops a run sooner.
+// - The status line. Application.StatusBar keeps only its latest text here and never suspends the VM: the text rides
+//   at the front of the next document call or dialog, goes alone when the driver yields and a heartbeat interval has
+//   passed since the last one it sent, and with the run-end flush. A loop that sets it every iteration then costs a
+//   few calls a second, not a round trip and a call of the budget per iteration. Only the status calls sent count.
 //
 // Which reads flush pending writes: every "values", "formulas" and "text" read while any write is pending (the same
 // reasons), and a "formats" read of an area a pending write touches. A read that flushes fetches only its own range,
@@ -97,6 +101,9 @@ export type MacroBridgeNext =
 	| { readonly kind: "resume"; readonly bytes: number; readonly reply: unknown }
 	// The run-end flush is complete.
 	| { readonly kind: "ended"; readonly end: MacroBridgeEnd }
+	// A status line sent while the VM was not suspended (statusMessage) is answered: step the VM on, after stopping it
+	// for the reason given (the page ended the run, or broke the protocol).
+	| { readonly kind: "continue"; readonly terminated: MacroTerminationReason | undefined }
 	// A reply when nothing is outstanding: a protocol violation the driver ends the run for.
 	| { readonly kind: "protocol" }
 
@@ -522,6 +529,10 @@ class Ticket {
 	// Messages posted.
 	next = 0
 	seq = -1
+	// Steps at the front that only carry the status line: their refusals and results are not the call's.
+	leading = 0
+	// A status line sent between VM slices (no VM waits on it).
+	background = false
 
 	constructor(
 		steps: readonly Step[],
@@ -573,6 +584,10 @@ export class MacroBridgeClient {
 	private cellsWritten = 0
 	private cellsRead = 0
 	private dialogs = 0
+	// The status line: the latest text not yet sent, the last one sent, and when the driver last sent one alone.
+	private statusText: string | undefined
+	private statusShown: string | undefined
+	private statusSentAt = -Infinity
 
 	// -----------------------------------------------------------------------------------------------------------
 	// Runs
@@ -585,6 +600,9 @@ export class MacroBridgeClient {
 		this.cellsWritten = 0
 		this.cellsRead = 0
 		this.dialogs = 0
+		this.statusText = undefined
+		this.statusShown = undefined
+		this.statusSentAt = -Infinity
 		this.refusing.clear()
 		this.noTile.clear()
 		this.pageBudget = false
@@ -618,10 +636,6 @@ export class MacroBridgeClient {
 
 		const calls = this.flushCalls()
 
-		if (calls === 0) {
-			return { kind: "ended", end: {} }
-		}
-
 		// The page would refuse calls past the budget: the writes are dropped, and the run says so.
 		if (this.calls + calls > MACRO_BRIDGE_LIMITS.callsPerRun) {
 			this.discard()
@@ -631,8 +645,16 @@ export class MacroBridgeClient {
 
 		this.calls += calls
 
-		const ticket = new Ticket(this.flushSteps(), undefined)
+		const status = this.takeStatus()
 
+		if (calls === 0 && status === undefined) {
+			return { kind: "ended", end: {} }
+		}
+
+		const steps = this.flushSteps()
+		const ticket = new Ticket(status === undefined ? steps : [status, ...steps], undefined)
+
+		ticket.leading = status === undefined ? 0 : 1
 		this.ticket = ticket
 		ticket.state = "sent"
 
@@ -716,7 +738,7 @@ export class MacroBridgeClient {
 		} else {
 			ticket.received.push({ bytes: message.bytes, reply })
 
-			if (reply.outcome === "refused") {
+			if (reply.outcome === "refused" && ticket.next > ticket.leading) {
 				const call = ticket.steps[ticket.next - 1]?.call
 
 				ticket.refused = true
@@ -739,6 +761,10 @@ export class MacroBridgeClient {
 		}
 
 		ticket.state = "answered"
+
+		if (ticket.background) {
+			return this.continued(ticket)
+		}
 
 		if (ticket.finish === undefined) {
 			return { kind: "ended", end: this.ended(ticket) }
@@ -782,17 +808,39 @@ export class MacroBridgeClient {
 
 		let refused: string | undefined
 
-		for (const { reply } of ticket.received) {
-			if (reply.outcome === "terminated") {
+		for (let i = 0; i < ticket.received.length; i++) {
+			const reply = ticket.received[i]?.reply
+
+			if (reply?.outcome === "terminated") {
 				return { terminated: { reason: reply.reason, message: reply.message } }
 			}
 
-			if (reply.outcome === "refused") {
+			if (reply?.outcome === "refused" && i >= ticket.leading) {
 				refused ??= reply.reason
 			}
 		}
 
 		return refused === undefined ? {} : { refused }
+	}
+
+	// A status line sent between VM slices is answered: the VM steps on, stopped first when the page ended the run.
+	private continued(ticket: Ticket): MacroBridgeNext {
+		this.ticket = undefined
+		this.release(ticket)
+
+		if (ticket.failure !== undefined) {
+			return { kind: "continue", terminated: ticket.failure.reason }
+		}
+
+		const reply = ticket.received[0]?.reply
+
+		if (reply?.outcome === "terminated") {
+			this.pageBudget ||= reply.reason === "hostBudget"
+
+			return { kind: "continue", terminated: reply.reason }
+		}
+
+		return { kind: "continue", terminated: undefined }
 	}
 
 	// Lets go of everything a ticket holds: its batches, sent or not, and its held replies.
@@ -843,6 +891,12 @@ export class MacroBridgeClient {
 			this.calls--
 			this.cellsRead -= step.cells
 
+			// A status line never sent is still the one to show, unless the macro set a newer one since.
+			if (i < ticket.leading && step.call.op === "status") {
+				this.statusText ??= step.call.text
+				this.statusShown = undefined
+			}
+
 			if (step.batch !== undefined) {
 				unsent.push(step.batch)
 				this.cellsWritten -= step.batch.count
@@ -874,10 +928,12 @@ export class MacroBridgeClient {
 	private suspend(
 		ctx: MacroNativeContext,
 		steps: readonly Step[],
-		finish: (results: readonly unknown[], bytes: readonly number[]) => MacroNativeResult
+		finish: (results: readonly unknown[], bytes: readonly number[]) => MacroNativeResult,
+		leading = 0
 	): MacroNativeResult {
 		const ticket = new Ticket(steps, finish)
 
+		ticket.leading = leading
 		this.ticket = ticket
 
 		return ctx.suspend(ticket, reply => this.decode(ticket, reply))
@@ -911,6 +967,17 @@ export class MacroBridgeClient {
 				ledger.chargeReply(received.bytes)
 			}
 
+			// The status line in front: only the page ending the run there is the call's.
+			if (i < ticket.leading) {
+				if (received.reply.outcome === "terminated") {
+					this.pageBudget ||= received.reply.reason === "hostBudget"
+
+					return terminate(received.reply.reason, received.reply.message)
+				}
+
+				continue
+			}
+
 			if (step.batch !== undefined) {
 				this.invalidate(step.batch.area)
 			} else if (MUTATING.has(step.call.op)) {
@@ -938,7 +1005,7 @@ export class MacroBridgeClient {
 			return raise(1004, refused)
 		}
 
-		if (results.length !== ticket.steps.length) {
+		if (results.length !== ticket.steps.length - ticket.leading) {
 			return protocolError("Missing reply")
 		}
 
@@ -1398,6 +1465,53 @@ export class MacroBridgeClient {
 	// Any call but sheet.read and sheet.write (read and put): flushes pending writes first unless the call neither
 	// reads cells nor changes the document, and drops the read cache after a call that changes the document. decode
 	// gets the call's result.
+	// Application.StatusBar: keeps the text (sanitized) to send with the next call, yield or run end. Never suspends.
+	setStatus(text: string): void {
+		const sanitized = sanitizeDisplay(text, "status")
+
+		this.statusText = sanitized === this.statusShown ? undefined : sanitized
+	}
+
+	// Between VM slices: the status line as a call of its own, when one is waiting, nothing is outstanding, a
+	// heartbeat interval has passed since the last one sent this way (now, the driver's clock) and the budget allows.
+	// Its reply goes to receive, which answers "continue".
+	statusMessage(now: number): MacroSandboxMessage | undefined {
+		if (this.statusText === undefined || this.ticket !== undefined || now - this.statusSentAt < MACRO_RUN_LIMITS.heartbeatIntervalMs) {
+			return undefined
+		}
+
+		const status = this.takeStatus()
+
+		if (status === undefined) {
+			return undefined
+		}
+
+		const ticket = new Ticket([status], undefined)
+
+		ticket.leading = 1
+		ticket.background = true
+		ticket.state = "sent"
+		this.ticket = ticket
+		this.statusSentAt = now
+
+		return this.post(ticket)
+	}
+
+	// The waiting status line as a step, counted, when the budget has room for it; it is then no longer waiting.
+	private takeStatus(): Step | undefined {
+		const text = this.statusText
+
+		if (text === undefined || this.calls + 1 > MACRO_BRIDGE_LIMITS.callsPerRun) {
+			return undefined
+		}
+
+		this.calls++
+		this.statusText = undefined
+		this.statusShown = text
+
+		return { call: { op: "status", text }, batch: undefined, cells: 0 }
+	}
+
 	call<K extends MacroCallOp>(
 		ctx: MacroNativeContext,
 		call: MacroCallOf<K>,
@@ -1447,11 +1561,25 @@ export class MacroBridgeClient {
 			this.dialogs++
 		}
 
-		const steps: Step[] = flushCalls === 0 ? [] : this.flushSteps()
+		// A status call of its own replaces the waiting line; any other call takes the waiting line along in front.
+		let status: Step | undefined
+
+		if (sent.op === "status") {
+			this.statusText = undefined
+			this.statusShown = sent.text
+		} else {
+			status = this.takeStatus()
+		}
+
+		const steps: Step[] = status === undefined ? [] : [status]
+
+		if (flushCalls !== 0) {
+			steps.push(...this.flushSteps())
+		}
 
 		steps.push({ call: sent, batch: undefined, cells: 0 })
 
-		return this.suspend(ctx, steps, results => decode(results[flushCalls] as MacroCallResult<K>))
+		return this.suspend(ctx, steps, results => decode(results[flushCalls] as MacroCallResult<K>), steps.length - flushCalls - 1)
 	}
 }
 

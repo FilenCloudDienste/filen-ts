@@ -79,7 +79,15 @@ export interface PageSource {
 	page(index: number): PageDisplayList | undefined
 	// As shown, evicted or not (its sources are there either way); page() by default.
 	info?(index: number): PageDisplayList | undefined
+	// Pages [first, last] with what they show for a reader that keeps none of them: evicted ones laid out again for it
+	// alone (they stay evicted), a run of them at once. Without it, read() reads each page with page().
+	peek?(first: number, last: number): (PageDisplayList | undefined)[]
 }
+
+// Evicted pages read() lays out again in one run from the one asked for (those right after it that are evicted too),
+// and the most it keeps for the read at once.
+const READ_RUN = 16
+const READ_KEPT = 2 * READ_RUN
 
 interface Located {
 	readonly pos: number
@@ -177,12 +185,88 @@ export class PagedGeometry {
 	private readonly turned = new WeakMap<PageDisplayList, { readonly lines: Int32Array; readonly matrices: readonly TurnMatrix[] }>()
 	private readonly turnedScratch: TurnedRect = { x: 0, y: 0, width: 0, height: 0 }
 
+	// The pages read() laid out again for the read under way, by index (oldest first); undefined outside one.
+	private reading: Map<number, PageDisplayList | undefined> | undefined = undefined
+
 	constructor(story: StoryEdits, index: PageIndex, pages: PageSource, tester: HitTester, region: Region = Region.BODY) {
 		this.story = story
 		this.index = index
 		this.pages = pages
 		this.tester = tester
 		this.region = region
+	}
+
+	// Runs `fn`, whose lookups by position (locate, markerText, atomText, pageOf...) may read many pages, keeping none of
+	// them: an evicted page it reads is laid out again for it alone, with the evicted pages right after it in one run
+	// (READ_RUN), instead of each page restored (laid out and kept) one at a time. Nothing may change the document or
+	// the layout while it runs.
+	read<T>(fn: () => T): T {
+		if (this.reading !== undefined || this.pages.peek === undefined) return fn()
+
+		this.reading = new Map()
+
+		try {
+			return fn()
+		} finally {
+			this.reading = undefined
+		}
+	}
+
+	// Page `index` with what it shows (see read()).
+	private pageAt(index: number): PageDisplayList | undefined {
+		const reading = this.reading
+		const pages = this.pages
+
+		if (reading === undefined || pages.peek === undefined) return pages.page(index)
+		if (reading.has(index)) return reading.get(index)
+
+		const info = pages.info?.(index)
+
+		if (info === undefined || info.resident) return pages.page(index)
+
+		let last = index
+
+		while (last - index < READ_RUN - 1 && pages.info?.(last + 1)?.resident === false) last++
+
+		const laid = pages.peek(index, last)
+
+		for (let k = 0; k < laid.length; k++) {
+			if (reading.size >= READ_KEPT) {
+				const oldest = reading.keys().next().value
+
+				if (oldest !== undefined) reading.delete(oldest)
+			}
+
+			reading.set(index + k, laid[k])
+		}
+
+		return reading.get(index)
+	}
+
+	// The page showing position `pos` (locate(pos, 1)'s), told from the pages' sources when the paragraph holding it is
+	// on one page alone (no page is laid out again for it); else located.
+	pageOf(pos: number): number | undefined {
+		const block = this.textblock(pos)
+
+		if (block === undefined) return undefined
+
+		const key = this.story.keyOf(block.pos, block.node)
+		const entry = this.story.entries[this.story.entryAt(block.pos)]
+
+		if (key === undefined || entry === undefined) return undefined
+
+		let found: number | undefined
+		let count = 0
+
+		for (const index of this.index.pagesOf(entry)) {
+			if (!this.shows(index, key.part, key.item)) continue
+
+			found ??= index
+
+			if (++count > 1) return this.locate(pos, 1)?.page
+		}
+
+		return found
 	}
 
 	// Positions of a story drawn on several pages (a header, a footer) are located on `page` (-1: the first).
@@ -391,7 +475,7 @@ export class PagedGeometry {
 
 	// Whether page `index` has a source of this story's paragraph `item` of `part` in the region, read from its sources.
 	private shows(index: number, part: number, item: number): boolean {
-		const page = this.pages.info?.(index) ?? this.pages.page(index)
+		const page = this.pages.info?.(index) ?? this.pageAt(index)
 
 		if (page === undefined) return false
 
@@ -436,7 +520,7 @@ export class PagedGeometry {
 			// A long block's pages without the paragraph are passed over unread (an evicted one is not laid out again).
 			if (!this.shows(index, key.part, key.item)) continue
 
-			const page = this.pages.page(index)
+			const page = this.pageAt(index)
 
 			if (page === undefined) continue
 
@@ -463,7 +547,7 @@ export class PagedGeometry {
 	// The story positions page `pageIndex` shows: from its first paragraph's start to its last's end, or
 	// undefined when it shows none of the story.
 	pageRange(pageIndex: number): { readonly from: number; readonly to: number } | undefined {
-		const page = this.pages.page(pageIndex)
+		const page = this.pageAt(pageIndex)
 
 		if (page === undefined) return undefined
 
@@ -536,7 +620,7 @@ export class PagedGeometry {
 	// Where position `pos` is drawn (with `affinity` choosing between a line's end and the next line's start).
 	locate(pos: number, affinity: Affinity = 1): CaretBox | undefined {
 		const box = this.locateIn(pos, affinity)
-		const page = box === undefined ? undefined : this.pages.page(box.page)
+		const page = box === undefined ? undefined : this.pageAt(box.page)
 
 		return box === undefined || page === undefined ? box : this.onPage(page, box)
 	}
@@ -561,7 +645,7 @@ export class PagedGeometry {
 		for (const index of order) {
 			if (!this.shows(index, key.part, key.item)) continue
 
-			const page = this.pages.page(index)
+			const page = this.pageAt(index)
 
 			if (page === undefined) continue
 
@@ -617,7 +701,7 @@ export class PagedGeometry {
 
 	// The position under page point (x, y): on the story's line nearest to it.
 	hitTest(pageIndex: number, x: number, y: number): HitResult | undefined {
-		const page = this.pages.page(pageIndex)
+		const page = this.pageAt(pageIndex)
 
 		if (page === undefined) return undefined
 
@@ -689,7 +773,7 @@ export class PagedGeometry {
 
 		if (caret === undefined) return undefined
 
-		let page = this.pages.page(caret.page)
+		let page = this.pageAt(caret.page)
 		let index = caret.page
 
 		if (page === undefined) return undefined
@@ -703,12 +787,12 @@ export class PagedGeometry {
 		for (;;) {
 			index += dir
 
-			const info = this.pages.info?.(index) ?? this.pages.page(index)
+			const info = this.pages.info?.(index) ?? this.pageAt(index)
 
 			if (info === undefined) return undefined
 			if (!this.showsStory(info)) continue
 
-			page = info.resident ? info : this.pages.page(index)
+			page = info.resident ? info : this.pageAt(index)
 
 			if (page === undefined) return undefined
 
@@ -968,7 +1052,7 @@ export class PagedGeometry {
 	// The start (dir -1) or end (1) of the line `pos` is drawn on.
 	lineBoundary(pos: number, affinity: Affinity, dir: 1 | -1): HitResult | undefined {
 		const caret = this.locateIn(pos, affinity)
-		const page = caret === undefined ? undefined : this.pages.page(caret.page)
+		const page = caret === undefined ? undefined : this.pageAt(caret.page)
 
 		if (caret === undefined || page === undefined) return undefined
 
@@ -1006,7 +1090,7 @@ export class PagedGeometry {
 	// undefined at the line's visual edge or on a line with none (logical order is visual order there).
 	visualMove(pos: number, affinity: Affinity, dir: 1 | -1): HitResult | undefined {
 		const caret = this.locateIn(pos, affinity)
-		const page = caret === undefined ? undefined : this.pages.page(caret.page)
+		const page = caret === undefined ? undefined : this.pageAt(caret.page)
 
 		if (caret === undefined || page === undefined) return undefined
 
@@ -1058,7 +1142,7 @@ export class PagedGeometry {
 	// Boxes covering [from, to) on page `pageIndex`, per line and, on lines with right-to-left text, per
 	// fragment; a selection running past a line's end covers the rest of the line (and the paragraph mark).
 	rects(from: number, to: number, pageIndex: number, out: PageRect[] = []): PageRect[] {
-		const page = this.pages.page(pageIndex)
+		const page = this.pageAt(pageIndex)
 
 		if (page === undefined || to < from) return out
 
@@ -1113,7 +1197,7 @@ export class PagedGeometry {
 		pageIndex: number,
 		out: MarkBoxes
 	): void {
-		const page = this.pages.page(pageIndex)
+		const page = this.pageAt(pageIndex)
 
 		if (page === undefined || ranges.length === 0) return
 

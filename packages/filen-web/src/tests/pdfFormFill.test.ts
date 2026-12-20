@@ -155,6 +155,7 @@ describe("accepting a form fill", () => {
 			value,
 			selected: [],
 			onState: null,
+			exportValue: null,
 			options: [],
 			maxLength: 0,
 			readOnly: false,

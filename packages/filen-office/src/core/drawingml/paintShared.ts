@@ -12,7 +12,7 @@ import {
 } from "./displayList"
 import { nextCluster } from "../text/layout"
 import { lumTransfer } from "./lum"
-import { fitWarp } from "./warp"
+import { fitWarp, warpFits } from "./warp"
 
 // What the canvas, PDF and SVG painters read from a display list the same way: number guards, colour maths, dash
 // presets, matrices, picture recolouring and the frame and line-height maths of a text body. Each painter measures
@@ -1003,8 +1003,16 @@ export function warpedBody(
 	budget: RunBudget,
 	measure: BodyMeasure
 ): WarpedBody | null {
+	// Only a warp that can fit (a known preset that does not collapse in this box) lays the body out whole, so an unknown
+	// or collapsing one never takes the second layout below.
 	const whole =
-		typeof textWarp === "object" && textWarp !== null && verticalRotation(body.vertical) === 0 && body.verticalOverflow === "ellipsis"
+		typeof textWarp === "object" &&
+		textWarp !== null &&
+		verticalRotation(body.vertical) === 0 &&
+		body.verticalOverflow === "ellipsis" &&
+		warpFits(textWarp, box[2], box[3])
+	// The runs the whole layout spends are handed back when it is dropped for the cut one.
+	const left = budget.left
 	const frame = bodyFrame(body, paragraphs, box, budget, measure, whole)
 
 	if (frame === null) return null
@@ -1013,6 +1021,8 @@ export function warpedBody(
 	const warp = bodyWarp(textWarp, lines, box, body.vertical)
 
 	if (warp !== undefined || !whole) return { frame, lines, warp }
+
+	budget.left = left
 
 	const cut = bodyFrame(body, paragraphs, box, budget, measure)
 

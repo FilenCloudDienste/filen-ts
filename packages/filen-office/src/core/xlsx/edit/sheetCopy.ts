@@ -24,6 +24,7 @@ import {
 	type XlsxSheetModel,
 	type XlsxWorkbookModel
 } from "../model/types"
+import { idBlocks } from "../comments/vml"
 import { XlsxSheet } from "../read/index"
 import { RefRefused } from "../refs/catalogue"
 import { FormulaShift } from "../refs/formulas"
@@ -345,19 +346,33 @@ class CopyRefused extends Error {
 	}
 }
 
-// A legacy drawing's shape ids live in blocks of 1,024 its idmap names, unique in the workbook: the copy takes the
-// next free block.
+// A legacy drawing's shape ids live in blocks of 1,024 its idmap names, unique in the workbook: each distinct block the
+// copy declares or a shape id uses takes the next free block, in order, its ids keeping their place in it. The count is
+// bounded by the declared blocks plus the shapes, so a stray huge id costs one block, never the span up to it.
 function renumberVml(markup: string, blocks: { next: number }): string {
 	const idmap = /(<o:idmap\b[^>]*\sdata\s*=\s*")([^"]*)(")/.exec(markup)
-	const old = Number((idmap?.[2] ?? "").split(",")[0])
+	const declared = idBlocks(idmap?.[2] ?? "")
 
-	if (idmap === null || !Number.isInteger(old)) return markup
+	if (idmap === null || declared.length === 0) return markup
 
-	const block = blocks.next++
+	const used = new Set(declared)
+
+	for (const match of markup.matchAll(/_x0000_s(\d+)/g)) used.add(Math.floor(Number(match[1]) / 1024))
+
+	const moved = new Map<number, number>()
+
+	for (const block of [...used].sort((a, b) => a - b)) moved.set(block, blocks.next++)
+
+	const data = [...moved.values()].map(String).join(",")
 	const shapes = (text: string): string =>
-		text.replace(/_x0000_s(\d+)/g, (_, id: string) => `_x0000_s${String(Number(id) - old * 1024 + block * 1024)}`)
+		text.replace(/_x0000_s(\d+)/g, (_, id: string) => {
+			const value = Number(id)
+			const block = Math.floor(value / 1024)
 
-	return shapes(markup.replace(idmap[0], `${idmap[1] ?? ""}${String(block)}${idmap[3] ?? ""}`))
+			return `_x0000_s${String((moved.get(block) ?? block) * 1024 + (value - block * 1024))}`
+		})
+
+	return shapes(markup.replace(idmap[0], `${idmap[1] ?? ""}${data}${idmap[3] ?? ""}`))
 }
 
 // A table's copy: the next free id, and a name no table or defined name has ("Name_2", ...).

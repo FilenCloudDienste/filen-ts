@@ -204,6 +204,8 @@ export const previewDocxSections = {
 	previewDocxWatermarkScale: "Scale",
 	/** Docx editor — Watermark scale option: fitted to the page's margins */
 	previewDocxWatermarkScaleAuto: "Auto",
+	/** Docx editor — Watermark scale option: the document's own picture keeps the size it has */
+	previewDocxWatermarkScaleKeep: "Current size",
 	/** Docx editor — Watermark scale option; {{percent}} is the scale */
 	previewDocxWatermarkScalePercent: "{{percent}}%",
 	/** Docx editor — Watermark dialog switch: the picture is shown faded */

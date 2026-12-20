@@ -6,10 +6,21 @@ import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { DocxCompareDialog } from "@/features/preview/components/docxCompareDialog"
 import "@/lib/i18n"
 
-const reads = vi.hoisted(() => ({ outcome: "changes" as "same" | "kept" | "changes" }))
+const reads = vi.hoisted(() => ({
+	outcome: "changes" as "same" | "kept" | "changes" | "tooLarge",
+	// The worker's read of a revised document: unreadable unless a test says otherwise.
+	paragraphs: vi.fn(
+		(
+			_bytes: Uint8Array,
+			_from: string,
+			_options: { readonly signal?: AbortSignal; readonly owned?: boolean }
+		): Promise<{ kind: "paragraphs"; paragraphs: string[] } | { kind: "unreadable" } | { kind: "aborted" }> =>
+			Promise.resolve({ kind: "unreadable" })
+	)
+}))
 
 vi.mock("@/features/preview/lib/docxEngine", () => ({
-	docxConvert: { convert: () => Promise.resolve({ kind: "refused", reason: "corrupt", message: "" }) }
+	docxConvert: { paragraphs: reads.paragraphs }
 }))
 
 vi.mock("@filen/office/core/docx/edit", async () => ({
@@ -34,6 +45,58 @@ describe("DocxCompareDialog", () => {
 	afterEach(() => {
 		cleanup()
 		reads.outcome = "changes"
+		reads.paragraphs.mockClear()
+	})
+
+	it("reads a revised document in the document worker, and ends the read when closed", async () => {
+		const run = vi.fn(() => true)
+		const close = vi.fn()
+
+		reads.paragraphs.mockImplementationOnce(() => Promise.resolve({ kind: "paragraphs", paragraphs: ["Revised"] }))
+		render(
+			<DocxCompareDialog
+				editor={editor}
+				enabled
+				run={run}
+				close={close}
+			/>
+		)
+		choose("revised.docx", "PK")
+
+		await waitFor(() => {
+			expect(close).toHaveBeenCalled()
+		})
+		expect(reads.paragraphs).toHaveBeenCalledWith(expect.any(Uint8Array), "docx", expect.objectContaining({ owned: true }))
+		expect(run).toHaveBeenCalledWith({ type: "review.compare", paragraphs: ["Revised"] })
+
+		cleanup()
+
+		let signal: AbortSignal | undefined
+
+		reads.paragraphs.mockImplementationOnce((_bytes, _from, options) => {
+			signal = options.signal
+
+			return new Promise(() => undefined)
+		})
+
+		const later = vi.fn(() => true)
+
+		render(
+			<DocxCompareDialog
+				editor={editor}
+				enabled
+				run={later}
+				close={vi.fn()}
+			/>
+		)
+		choose("revised.odt", "odt")
+		await waitFor(() => {
+			expect(signal).toBeDefined()
+		})
+		expect(signal?.aborted).toBe(false)
+		for (const button of screen.getAllByRole("button", { name: "Close" })) fireEvent.click(button)
+		expect(signal?.aborted).toBe(true)
+		expect(later).not.toHaveBeenCalled()
 	})
 
 	it("compares a plain text version line by line, then closes", async () => {
@@ -72,6 +135,25 @@ describe("DocxCompareDialog", () => {
 		choose("revised.txt", "One")
 
 		expect(await screen.findByText("The documents have the same text.")).toBeTruthy()
+		expect(run).not.toHaveBeenCalled()
+	})
+
+	it("says when the documents differ in too many places", async () => {
+		reads.outcome = "tooLarge"
+
+		const run = vi.fn(() => true)
+
+		render(
+			<DocxCompareDialog
+				editor={editor}
+				enabled
+				run={run}
+				close={vi.fn()}
+			/>
+		)
+		choose("revised.txt", "One")
+
+		expect(await screen.findByText("The documents differ in too many places to compare.")).toBeTruthy()
 		expect(run).not.toHaveBeenCalled()
 	})
 

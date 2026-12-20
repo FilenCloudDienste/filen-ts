@@ -372,8 +372,9 @@ export const REVIEW_HANDLERS: FeatureHandlers = {
 				const tr = compareTransaction(session, command.paragraphs)
 
 				// Nothing to change: done when the texts are the same, refused when every difference is in what compare
-				// keeps.
+				// keeps, or when the differences are too many to build.
 				if (tr === null) return documentReadsAs(session, command.paragraphs)
+				if (tr === "tooLarge") return false
 
 				const review = context.context.review
 				const tracking = review.tracking

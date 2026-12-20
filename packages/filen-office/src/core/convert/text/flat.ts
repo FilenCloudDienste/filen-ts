@@ -244,7 +244,7 @@ const EMU_PER_POINT = 12_700
 
 // A VML length (CSS: pt, in, cm, mm, px; points without a unit) in EMU.
 function vmlLength(value: string | undefined): number {
-	const match = value === undefined ? null : /^\s*(-?[\d.]+)\s*(pt|in|cm|mm|px|pc)?\s*$/u.exec(value)
+	const match = value === undefined ? null : /^(-?[\d.]+) *(pt|in|cm|mm|px|pc)?$/u.exec(value.trim())
 
 	if (match === null) return 0
 

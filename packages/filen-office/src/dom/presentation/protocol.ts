@@ -318,9 +318,10 @@ export interface PortStreamMeta {
 	readonly seekable: boolean
 }
 
+// unsupported: the deck's file cannot hold a medium (a flat OpenDocument presentation inlines only pictures and objects).
 export type MediaRefusal = {
 	readonly kind: "refused"
-	readonly reason: "notFound" | "linked" | "notMedia" | "preparing" | "tooLarge" | "notImplemented"
+	readonly reason: "notFound" | "linked" | "notMedia" | "preparing" | "tooLarge" | "notImplemented" | "unsupported"
 }
 
 // A medium to insert: a device file (structured-cloned) or a drive file's range port (sdkApi.openRangePort). The
@@ -518,7 +519,8 @@ export interface PresentationSessionApi {
 	// The file one of those parts holds, its bytes its own (transferred); null when the part holds none.
 	embeddedFile(part: string): Promise<EmbeddedFile | null>
 	// The slides and their own top-level shapes as a macro run reads them (MacroDeckSlideInfo); `known` as outlineText's.
-	macroDeck(known?: ReadonlyMap<SlideRef, number>): Promise<readonly MacroDeckSlideInfo[]>
+	// With `only`, just that slide (none when the deck no longer has it), for a read after an op that changed one slide.
+	macroDeck(known?: ReadonlyMap<SlideRef, number>, only?: SlideRef): Promise<readonly MacroDeckSlideInfo[]>
 	// A shape's text body as the model holds it, for a macro's text edit to build the new body from; null when it has no
 	// text frame.
 	macroText(shape: ShapeRef): Promise<TextBody | null>

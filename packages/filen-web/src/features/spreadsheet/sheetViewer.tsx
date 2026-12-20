@@ -37,10 +37,8 @@ export interface SheetViewerProps {
 	canSaveCopy?: boolean
 	// Idle autosave asks the overlay to save; true when a save started.
 	onAutosave?: () => boolean
-	// A save the user asks for ([Keep changes] after a macro); true when one started.
-	onSave?: () => boolean
-	// A save is in flight.
-	saving?: boolean
+	// A save the user asks for ([Keep changes] after a macro), resolved with whether it stored the file once it ended.
+	requestSave?: () => Promise<boolean>
 	// The drive file's uuid a consent to its macros may be remembered under; absent for none (consent then lasts for
 	// this open of the file only).
 	macroFileUuid?: string
@@ -70,8 +68,7 @@ function SheetViewerBody({
 	onOpenFile,
 	canSaveCopy,
 	onAutosave,
-	onSave,
-	saving,
+	requestSave,
 	macroFileUuid
 }: SheetViewerProps) {
 	const { t } = useTranslation("preview")
@@ -141,8 +138,7 @@ function SheetViewerBody({
 					encryptedFile={state.handle.info.encrypted === undefined ? undefined : state.bytes}
 					fileBytes={state.bytes}
 					macroFileUuid={macroFileUuid ?? null}
-					onSave={onSave}
-					saving={saving === true}
+					requestSave={requestSave}
 					onSaveAsXlsx={
 						savesAsXlsx(state.kind) && canSaveCopy === true
 							? async () => {

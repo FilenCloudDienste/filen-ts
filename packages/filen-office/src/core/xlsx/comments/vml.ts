@@ -172,20 +172,32 @@ export function noteShapeMarkup(p: Prefixes, id: number, z: number, row: number,
 	)
 }
 
-// A legacy drawing of its own for a sheet's first note shapes, with id block `block`; a note is hidden (shown on
-// hover) unless its cell says `shown`.
+// The ids of a block a shape can take: 1 to 1,023 (its id 0 is never one, as freeIds does).
+const BLOCK_IDS = BLOCK - 1
+
+// The id blocks a new legacy drawing of `count` note shapes takes (newVml numbers them from its first block's id 1 on).
+export function vmlBlockCount(count: number): number {
+	return Math.max(1, Math.ceil(count / BLOCK_IDS))
+}
+
+// The id newVml gives its `k`th shape: ids 1 to 1,023 of each block from `block` on.
+function newShapeId(block: number, k: number): number {
+	return (block + Math.floor(k / BLOCK_IDS)) * BLOCK + 1 + (k % BLOCK_IDS)
+}
+
+// A legacy drawing of its own for a sheet's first note shapes, with the id blocks from `block` on (vmlBlockCount of
+// them, all named in its idmap); a note is hidden (shown on hover) unless its cell says `shown`.
 export function newVml(
 	block: number,
 	cells: readonly { readonly row: number; readonly col: number; readonly shown?: boolean }[]
 ): Uint8Array {
 	const p = prefixes(null)
-	const shapes = cells
-		.map((cell, k) => noteShapeMarkup(p, block * BLOCK + 1 + k, k + 1, cell.row, cell.col, cell.shown === true))
-		.join("")
+	const shapes = cells.map((cell, k) => noteShapeMarkup(p, newShapeId(block, k), k + 1, cell.row, cell.col, cell.shown === true)).join("")
+	const blocks = Array.from({ length: vmlBlockCount(cells.length) }, (_, k) => String(block + k)).join(",")
 
 	return encodeUtf8(
 		`<xml xmlns:v="${VML_NAMESPACE}" xmlns:o="${OFFICE_NAMESPACE}" xmlns:x="${EXCEL_NAMESPACE}">` +
-			`<o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="${String(block)}"/></o:shapelayout>` +
+			`<o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="${blocks}"/></o:shapelayout>` +
 			`${shapeTypeMarkup(p)}${shapes}</xml>`
 	)
 }

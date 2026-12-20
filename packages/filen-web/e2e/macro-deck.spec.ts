@@ -5,6 +5,7 @@ import { LAZY_VIEWER_TIMEOUT_MS, LIVE_WRITE_TIMEOUT_MS, uploadFiles, withScratch
 import { trackCspViolations } from "./helpers/csp"
 import { modClick } from "./helpers/modkey"
 import { preview } from "@/locales/en/preview"
+import { macroDescriptor, macroBannerDisabled, macroRunConfirm } from "./helpers/macroText"
 
 // Macros in a PowerPoint deck (.pptm): the banner says the deck has them and runs nothing; View code lists the project;
 // enabling runs nothing either. A Ctrl+click on a shape whose click action names a macro asks once, runs it in the
@@ -59,7 +60,7 @@ function slideText(page: Page, text: string): Locator {
 }
 
 function banner(page: Page): Locator {
-	return page.getByRole("region", { name: "Macros", exact: true })
+	return page.getByRole("region", { name: preview.previewOfficeMacroBannerLabel, exact: true })
 }
 
 // The click targets of the slide's actions, in the slide's order.
@@ -81,14 +82,14 @@ async function openDeck(page: Page, listbox: Locator, name: string, shapes: read
 }
 
 async function enableMacros(page: Page): Promise<void> {
-	await banner(page).getByRole("button", { name: "Enable…" }).click()
+	await banner(page).getByRole("button", { name: preview.previewOfficeMacroEnable }).click()
 
-	const dialog = page.getByRole("dialog").filter({ hasText: "Macros run in a sandbox" })
+	const dialog = page.getByRole("dialog").filter({ hasText: preview.previewOfficeMacroConsentBody })
 
-	await expect(dialog).toContainText("doesn't try anything the sandbox blocks")
-	await dialog.getByRole("button", { name: "Enable", exact: true }).click()
+	await expect(dialog).toContainText(preview.previewOfficeMacroConsentNothingBlocked)
+	await dialog.getByRole("button", { name: preview.previewOfficeMacroConsentEnable, exact: true }).click()
 	await expect(dialog).toHaveCount(0)
-	await expect(banner(page).getByRole("button", { name: "Run macro…" })).toBeVisible()
+	await expect(banner(page).getByRole("button", { name: preview.previewOfficeMacroRunMacro })).toBeVisible()
 }
 
 test("a deck's macro runs only when asked, as one undo step, with autosave held until the prompt is answered", async ({ page }) => {
@@ -98,14 +99,14 @@ test("a deck's macro runs only when asked, as one undo step, with autosave held 
 		await openDeck(page, listbox, `e2e-macro-deck-${runId}.pptm`, [BUTTON, HOVER])
 
 		// Disabled on open: nothing ran, and a click is an ordinary (refused) action.
-		await expect(banner(page)).toContainText("VBA, unsigned")
-		await expect(banner(page)).toContainText("Disabled")
+		await expect(banner(page)).toContainText(macroDescriptor("VBA"))
+		await expect(banner(page)).toContainText(macroBannerDisabled("VBA"))
 		await modClick(hotspots(page).first())
 		await expect(page.getByRole("alertdialog")).toHaveCount(0)
 		await expect(slideText(page, LABEL)).toBeVisible()
 
 		// View code lists the project; enabling runs nothing.
-		await banner(page).getByRole("button", { name: "View code" }).click()
+		await banner(page).getByRole("button", { name: preview.previewOfficeMacroViewCode }).click()
 
 		const code = page.getByRole("dialog").filter({ hasText: "Module1" })
 
@@ -118,28 +119,28 @@ test("a deck's macro runs only when asked, as one undo step, with autosave held 
 		// Hovering a shape whose hover action names a macro runs nothing.
 		await slideText(page, "Hover me").hover({ force: true })
 		await expect(page.getByRole("alertdialog")).toHaveCount(0)
-		await expect(page.getByRole("region", { name: "Macro running" })).toHaveCount(0)
+		await expect(page.getByRole("region", { name: preview.previewOfficeMacroRunningLabel })).toHaveCount(0)
 
 		// The first trigger asks first.
 		await modClick(hotspots(page).first())
 
 		const confirm = page.getByRole("alertdialog")
 
-		await expect(confirm).toContainText("Run Module1.Go?")
-		await confirm.getByRole("button", { name: "Run", exact: true }).click()
+		await expect(confirm).toContainText(macroRunConfirm("Module1.Go"))
+		await confirm.getByRole("button", { name: preview.previewOfficeMacroRun, exact: true }).click()
 
 		// The run holds the ribbon inert while its MsgBox waits.
 		const message = page.locator("[data-slot='macro-dialog']")
 
 		await expect(message).toContainText("Changing the button")
-		await expect(page.getByRole("region", { name: "Macro running" })).toBeVisible()
+		await expect(page.getByRole("region", { name: preview.previewOfficeMacroRunningLabel })).toBeVisible()
 		await expect(page.locator("[inert][data-office-ribbon], [inert] [data-office-ribbon]").first()).toBeAttached()
 		await page.keyboard.press("Alt")
 		await expect(page.locator("[data-ribbon-keytips]")).toHaveCount(0)
-		await message.getByRole("button", { name: "OK", exact: true }).click()
+		await message.getByRole("button", { name: preview.previewOfficeMacroButtonOk, exact: true }).click()
 
 		// The prompt: the change is made, and not saved while unanswered.
-		const prompt = page.getByRole("region", { name: "Macro finished" })
+		const prompt = page.getByRole("region", { name: preview.previewOfficeMacroFinishedLabel })
 
 		await expect(prompt).toBeVisible()
 		await expect(slideText(page, DONE)).toBeVisible()
@@ -148,7 +149,7 @@ test("a deck's macro runs only when asked, as one undo step, with autosave held 
 		await expect(page.getByText(preview.previewPptxEditorUnsaved).first()).toBeAttached()
 
 		// [Undo run]: the whole run back in one step.
-		await prompt.getByRole("button", { name: "Undo run" }).click()
+		await prompt.getByRole("button", { name: preview.previewOfficeMacroUndoRun }).click()
 		await expect(prompt).toHaveCount(0)
 		await expect(slideText(page, LABEL)).toBeVisible()
 		await expect(canvas(page).getByText(DONE)).toHaveCount(0)
@@ -156,9 +157,9 @@ test("a deck's macro runs only when asked, as one undo step, with autosave held 
 		// Later triggers in this open run without asking; [Keep changes] saves.
 		await modClick(hotspots(page).first())
 		await expect(page.getByRole("alertdialog")).toHaveCount(0)
-		await message.getByRole("button", { name: "OK", exact: true }).click()
+		await message.getByRole("button", { name: preview.previewOfficeMacroButtonOk, exact: true }).click()
 		await expect(prompt).toBeVisible()
-		await prompt.getByRole("button", { name: "Keep changes" }).click()
+		await prompt.getByRole("button", { name: preview.previewOfficeMacroKeepChanges }).click()
 		await expect(prompt).toHaveCount(0, { timeout: LIVE_WRITE_TIMEOUT_MS })
 		await expect(page.getByText(preview.previewPptxEditorUnsaved)).toHaveCount(0, { timeout: LIVE_WRITE_TIMEOUT_MS })
 		await expect(slideText(page, DONE)).toBeVisible()
@@ -173,9 +174,9 @@ test("a full-slide transparent shape's macro is refused", async ({ page }) => {
 
 		// The cover is the topmost action at any point of the slide.
 		await modClick(hotspots(page).last())
-		await expect(page.getByText("This button is hidden, so its macro will not run")).toBeVisible()
+		await expect(page.getByText(preview.previewOfficeMacroTriggerHidden)).toBeVisible()
 		await expect(page.getByRole("alertdialog")).toHaveCount(0)
-		await expect(page.getByRole("region", { name: "Macro running" })).toHaveCount(0)
+		await expect(page.getByRole("region", { name: preview.previewOfficeMacroRunningLabel })).toHaveCount(0)
 		await expect(slideText(page, LABEL)).toBeVisible()
 	})
 })

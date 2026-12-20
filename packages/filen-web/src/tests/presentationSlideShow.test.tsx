@@ -171,7 +171,9 @@ describe("presentation Slide Show tab", () => {
 describe("Set Up Slide Show saved in the presentation", () => {
 	it("saves the settings in an editable deck as one op, keeping the file's narration, animation and pen settings", async () => {
 		const ops: DeckOp[] = []
-		const pen = { kind: "srgb", hex: "00B050", mods: [] } as unknown as NonNullable<ShowSettings["penColor"]>
+		// An sRGB pen with a modifier: the dialog shows it resolved (#005828) and, left as it is, writes back the file's
+		// own model, not the resolved hex.
+		const pen: NonNullable<ShowSettings["penColor"]> = { kind: "srgb", rgb: "00B050", mods: [{ name: "lumMod", value: 50000 }] }
 		const show = mount([{ id: 4, name: "Short version", slides: [LAST, FIRST] }], true, {
 			command: op => {
 				ops.push(op)
@@ -194,6 +196,11 @@ describe("Set Up Slide Show saved in the presentation", () => {
 		const dialog = await screen.findByRole("dialog", { name: "Set up slide show" })
 
 		expect(within(dialog).getByText(/saved with the presentation/u)).toBeTruthy()
+		expect(
+			within(within(dialog).getByRole("group", { name: "Pen color" }))
+				.getByRole("button", { name: "Color #005828" })
+				.getAttribute("aria-pressed")
+		).toBe("true")
 		fireEvent.click(within(dialog).getByRole("radio", { name: "From slide to slide" }))
 		fireEvent.change(within(dialog).getByRole("textbox", { name: "From" }), { target: { value: "2" } })
 		fireEvent.change(within(dialog).getByRole("textbox", { name: "To" }), { target: { value: "3" } })

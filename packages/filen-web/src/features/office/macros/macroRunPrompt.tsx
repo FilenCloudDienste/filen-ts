@@ -1,3 +1,4 @@
+import { Trans, useTranslation } from "react-i18next"
 import type { MacroRunResult } from "@filen/office/core/macros/lang/vm"
 import { cn } from "@filen/shared"
 import { Button } from "@/components/ui/button"
@@ -12,11 +13,12 @@ import { macroRefusalSummary, macroRunOutcomeText } from "@/features/office/macr
 
 // The outcome, with the error's description and place when there is one. Shared by the prompt and the controller's toast.
 export function MacroRunOutcome({ result }: { result: Pick<MacroRunResult, "outcome" | "error" | "termination"> }) {
+	const { t } = useTranslation("preview")
 	const error = result.outcome === "error" ? result.error : undefined
 
 	return (
 		<p data-slot="macro-run-outcome">
-			{macroRunOutcomeText(result)}
+			{macroRunOutcomeText(t, result)}
 			{error !== undefined && (
 				<>
 					{" "}
@@ -26,9 +28,19 @@ export function MacroRunOutcome({ result }: { result: Pick<MacroRunResult, "outc
 					/>
 					{error.module !== "" && (
 						<>
-							{" (in "}
-							<MacroQualifiedName parts={error.procedure === "" ? [error.module] : [error.module, error.procedure]} />
-							{error.line > 0 ? `, line ${String(error.line)})` : ")"}
+							{" "}
+							<Trans
+								t={t}
+								i18nKey={error.line > 0 ? "previewOfficeMacroErrorInLine" : "previewOfficeMacroErrorIn"}
+								values={{ line: error.line }}
+								components={{
+									name: (
+										<MacroQualifiedName
+											parts={error.procedure === "" ? [error.module] : [error.module, error.procedure]}
+										/>
+									)
+								}}
+							/>
 						</>
 					)}
 				</>
@@ -47,13 +59,14 @@ export interface MacroRunPromptProps {
 }
 
 export function MacroRunPrompt({ result, onKeep, onUndo, pending, className }: MacroRunPromptProps) {
+	const { t } = useTranslation("preview")
 	const isPending = pending === true
-	const blocked = macroRefusalSummary(result.refusals)
+	const blocked = macroRefusalSummary(t, result.refusals)
 
 	return (
 		<section
 			role="region"
-			aria-label="Macro finished"
+			aria-label={t("previewOfficeMacroFinishedLabel")}
 			aria-live="polite"
 			className={cn("flex flex-col gap-3 rounded-lg border bg-popover p-4 text-sm text-popover-foreground shadow-lg", className)}
 		>
@@ -66,21 +79,21 @@ export function MacroRunPrompt({ result, onKeep, onUndo, pending, className }: M
 					{blocked}
 				</p>
 			)}
-			<p className="text-muted-foreground">The document is not saved automatically until you choose.</p>
+			<p className="text-muted-foreground">{t("previewOfficeMacroNotSavedUntilChosen")}</p>
 			<div className="flex justify-end gap-2">
 				<Button
 					variant="outline"
 					disabled={isPending}
 					onClick={onUndo}
 				>
-					Undo run
+					{t("previewOfficeMacroUndoRun")}
 				</Button>
 				<Button
 					disabled={isPending}
 					onClick={onKeep}
 				>
 					{isPending && <Spinner data-icon="inline-start" />}
-					Keep changes
+					{t("previewOfficeMacroKeepChanges")}
 				</Button>
 			</div>
 		</section>

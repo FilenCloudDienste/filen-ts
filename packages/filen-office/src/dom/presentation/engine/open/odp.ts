@@ -1,8 +1,8 @@
 import { unlockOdfPackage, type OdfSealing } from "../../../../core/odf/crypto"
 import { odfPasswordState } from "../../../../core/odf/encryption"
-import { isFlatOdf, unflattenOdp } from "../../../../core/odp/flat"
+import { FLAT_MAX_BYTES, isFlatOdf, unflattenOdp } from "../../../../core/odp/flat"
 import { openOdp, type OdpParts } from "../../../../core/odp/read/document"
-import { bytesSource, MEDIA_LIMITS, PRESENTATION_ZIP_LIMITS } from "../../../../core/opc/index"
+import { bytesSource, PRESENTATION_ZIP_LIMITS } from "../../../../core/opc/index"
 import { DEFAULT_PRESENTATION_BUDGETS } from "../../../../core/presentation/budget"
 import { PresentationError, refused, type Deck } from "../../../../core/presentation/model"
 import type { OpenCapability, OpenOutcome, OpenRequest } from "../../engine"
@@ -16,8 +16,6 @@ import type { OpenCapability, OpenOutcome, OpenRequest } from "../../engine"
 
 const parts = new WeakMap<Deck, OdpParts>()
 const flats = new WeakSet<Deck>()
-// A flat document is read whole: its pictures are inline, so it is held to the non-media total a package is.
-const FLAT_MAX_BYTES = MEDIA_LIMITS.nonMediaTotal
 const sealings = new WeakMap<Deck, OdfSealing>()
 const passwords = new WeakMap<Deck, string>()
 
@@ -119,7 +117,7 @@ async function openFlat(request: OpenRequest): Promise<OpenOutcome> {
 	let zip: Uint8Array
 
 	try {
-		zip = await unflattenOdp(await request.source.read(0, size))
+		zip = await unflattenOdp(await request.source.read(0, size), request.slicing)
 	} catch (error) {
 		if (error instanceof PresentationError) return refused(error.reason, error.message)
 

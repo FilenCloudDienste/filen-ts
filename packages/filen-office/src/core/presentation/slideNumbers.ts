@@ -62,6 +62,11 @@ function showsNumber(deck: Deck, node: SlideNode, inherited: Map<SlideNode, bool
 	return false
 }
 
+// Whether `node` paints a slide number, from its own shapes or those of the levels it is drawn on.
+export function slideShowsNumber(deck: Deck, node: SlideNode): boolean {
+	return node.kind === "slide" && showsNumber(deck, node, new Map())
+}
+
 // The slides of the deck whose place changed since the slide list was `before` and that may paint a slide number: the
 // ones whose render and thumbnail a list change left stale. A slide not in `before` (added) is new to the page anyway.
 // A moved slide not parsed is named too: residency lets rendered slides go while their thumbnails stay cached, and

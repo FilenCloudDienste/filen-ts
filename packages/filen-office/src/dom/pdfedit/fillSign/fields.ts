@@ -39,6 +39,9 @@ export interface PdfFormField {
 	readonly selected: readonly string[]
 	// checkbox/radio: this widget's on state (its value when checked or chosen).
 	readonly onState: string | null
+	// checkbox/radio: what the widget exports when on: its /Opt entry when the field has /Opt (whose on states may then
+	// be mere indices, "0", "1", …), else its on state.
+	readonly exportValue: string | null
 	readonly readOnly: boolean
 	readonly required: boolean
 	readonly password: boolean
@@ -120,6 +123,47 @@ function onStateOf(widget: PDFWidget): string | null {
 	}
 
 	return state
+}
+
+// A button field's /Opt: one export value per widget in its /Kids (ISO 32000-1 §12.7.4.2.4), inheritable. Null when
+// the field has none.
+export function buttonOptions(field: PDFObject): PDFObject | null {
+	const dict = deref(field)
+	const type = deref(dict.getInheritable("FT"))
+	const options = deref(dict.getInheritable("Opt"))
+
+	return type.isName() && type.asName() === "Btn" && options.isArray() ? options : null
+}
+
+// The place of widget object `widget` among the widgets of `field` (its /Kids); 0 for a field that is its own widget,
+// -1 when it is not one of them.
+export function widgetIndex(field: PDFObject, widget: number): number {
+	const kids = deref(deref(field).get("Kids"))
+
+	if (!kids.isArray()) return field.isIndirect() && field.asIndirect() === widget ? 0 : -1
+
+	for (let index = 0; index < kids.length; index++) {
+		const kid = kids.get(index)
+
+		if (kid.isIndirect() && kid.asIndirect() === widget) return index
+	}
+
+	return -1
+}
+
+// A button widget's export value: its /Opt entry when its field has one for it, else its on state.
+function exportValueOf(widget: PDFWidget, onState: string | null): string | null {
+	if (onState === null) return null
+
+	const object = widget.getObject()
+	const field = fieldOf(object)
+	const options = buttonOptions(field)
+
+	if (options === null || !object.isIndirect()) return onState
+
+	const index = widgetIndex(field, object.asIndirect())
+
+	return (index >= 0 && index < options.length ? stringOf(options.get(index)) : null) ?? onState
 }
 
 // The terminal field a widget belongs to: the widget itself when it carries a name, else the nearest named parent.
@@ -206,6 +250,7 @@ export function describeWidget(widget: PDFWidget, page: number): PdfFormField {
 	const button = kind === "checkbox" || kind === "radio"
 	// A button without a value (a cleared form) reads as Off, as viewers show it.
 	const value = choice ? (selected[0] ?? "") : button ? widget.getValue() || "Off" : widget.getValue()
+	const onState = button ? onStateOf(widget) : null
 
 	return {
 		widget: widget.getObject().asIndirect(),
@@ -217,7 +262,8 @@ export function describeWidget(widget: PDFWidget, page: number): PdfFormField {
 		tooltip: stringOf(deref(fieldOf(widget.getObject())).get("TU")) ?? "",
 		value,
 		selected,
-		onState: button ? onStateOf(widget) : null,
+		onState,
+		exportValue: button ? exportValueOf(widget, onState) : null,
 		readOnly: widget.isReadOnly(),
 		required: (flags & FF_REQUIRED) !== 0,
 		password: kind === "text" && widget.isPassword(),

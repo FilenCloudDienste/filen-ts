@@ -1,4 +1,4 @@
-import { decodeBase64, encodeBase64 } from "./base64"
+import { decodeBase64, encodeBase64 } from "../../core/xml/base64"
 import { INPUT_GLOBAL, RESULT_PREFIX } from "./protocol"
 import { runScenario } from "./scenario"
 
@@ -13,6 +13,14 @@ function isInput(value: unknown): value is Input {
 	return typeof value === "object" && value !== null && Array.isArray(Reflect.get(value, "fixtures"))
 }
 
+function fixtureBytes(fixture: Input["fixtures"][number]): Uint8Array {
+	const bytes = decodeBase64(fixture.base64)
+
+	if (bytes === null) throw new Error(`fixture ${fixture.name} is not base64`)
+
+	return bytes
+}
+
 function output(line: string): void {
 	const print: unknown = Reflect.get(globalThis, "print")
 
@@ -22,22 +30,26 @@ function output(line: string): void {
 const input: unknown = Reflect.get(globalThis, INPUT_GLOBAL)
 
 if (isInput(input)) {
-	runScenario(input.fixtures.map(fixture => ({ name: fixture.name, bytes: decodeBase64(fixture.base64) }))).then(
-		result =>
-			output(
-				RESULT_PREFIX +
-					JSON.stringify({
-						...result,
-						fixtures: result.fixtures.map(fixture => ({
-							...fixture,
-							unedited: encodeBase64(fixture.unedited),
-							edited: encodeBase64(fixture.edited)
-						}))
-					})
-			),
-		(error: unknown) =>
-			output(`${RESULT_PREFIX}${JSON.stringify({ fatal: error instanceof Error ? (error.stack ?? error.message) : String(error) })}`)
-	)
+	Promise.resolve()
+		.then(() => runScenario(input.fixtures.map(fixture => ({ name: fixture.name, bytes: fixtureBytes(fixture) }))))
+		.then(
+			result =>
+				output(
+					RESULT_PREFIX +
+						JSON.stringify({
+							...result,
+							fixtures: result.fixtures.map(fixture => ({
+								...fixture,
+								unedited: encodeBase64(fixture.unedited),
+								edited: encodeBase64(fixture.edited)
+							}))
+						})
+				),
+			(error: unknown) =>
+				output(
+					`${RESULT_PREFIX}${JSON.stringify({ fatal: error instanceof Error ? (error.stack ?? error.message) : String(error) })}`
+				)
+		)
 } else {
 	output(`${RESULT_PREFIX}${JSON.stringify({ fatal: "no input" })}`)
 }

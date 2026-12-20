@@ -1,9 +1,22 @@
-import type { PDFAnnotation, PDFDocument, PDFObject, PDFPage } from "mupdf"
+import type { Image, PDFAnnotation, PDFAnnotationBorderStyle, PDFDocument, PDFObject, PDFPage } from "mupdf"
 import { rgbOf, type PdfRect, type PdfRgb, type PdfTextAlign, type PdfTextFont } from "../../../core/pdfedit/annotations"
 import { transformPoint, type PdfMatrix } from "../../../core/pdfedit/matrix"
-import { XFDF_MARKUPS, XFDF_SUBTYPES, type XfdfAnnotation, type XfdfSubtype } from "../../../core/pdfedit/xfdf"
+import {
+	XFDF_MARKUPS,
+	XFDF_MAX_APPEARANCE_DEPTH,
+	XFDF_MAX_APPEARANCE_OBJECTS,
+	XFDF_MAX_FORMATS,
+	XFDF_SUBTYPES,
+	type XfdfAnnotation,
+	type XfdfBorderStyle,
+	type XfdfMeasure,
+	type XfdfNumberFormat,
+	type XfdfObject,
+	type XfdfSubtype
+} from "../../../core/pdfedit/xfdf"
+import { isFatalEngineError } from "../context"
 import { REPLY_FLAGS, STATE_FLAGS, dropPopup } from "./comments"
-import { fontSize, TEXT_ALIGN } from "./create"
+import { fontSize, setStampImageOf, TEXT_ALIGN } from "./create"
 import { plainTextOf } from "./read"
 import { annotationId, dateOf, loadPage, mutableRgb, textOf } from "./shared"
 
@@ -16,6 +29,26 @@ const FONTS: readonly PdfTextFont[] = ["Helv", "TiRo", "Cour"]
 const ALIGNS: readonly PdfTextAlign[] = ["left", "center", "right"]
 // An icon or stamp name as a PDF name may carry it.
 const ICON_NAME = /^[A-Za-z0-9#_.-]{1,64}$/
+// Border styles: /BS /S names to XFDF's and XFDF's to MuPDF's (ISO 32000-2 §12.5.4, table 168).
+const BORDER_STYLE_NAMES: ReadonlyMap<string, XfdfBorderStyle> = new Map([
+	["S", "solid"],
+	["D", "dash"],
+	["B", "bevelled"],
+	["I", "inset"],
+	["U", "underline"]
+])
+const MUPDF_BORDER_STYLES: Readonly<Record<XfdfBorderStyle, PDFAnnotationBorderStyle>> = {
+	solid: "Solid",
+	dash: "Dashed",
+	bevelled: "Beveled",
+	inset: "Inset",
+	underline: "Underline"
+}
+// The keys of a /Measure and of its number formats XFDF carries; a measure with others is not exported (its value
+// stays in its text).
+const MEASURE_KEYS: ReadonlySet<string> = new Set(["Type", "Subtype", "R", "X", "Y", "D", "A"])
+const FORMAT_KEYS: ReadonlySet<string> = new Set(["Type", "U", "C", "D", "F"])
+const MEASURED: ReadonlySet<string> = new Set(["Line", "Polygon", "PolyLine"])
 
 function transform(page: PDFPage): PdfMatrix {
 	const [a = 1, b = 0, c = 0, d = 1, e = 0, f = 0] = page.getTransform()
@@ -85,6 +118,206 @@ function rectOfObject(object: PDFObject): PdfRect | null {
 	return [Math.min(a, c), Math.min(b, d), Math.max(a, c), Math.max(b, d)]
 }
 
+function onlyKeys(object: PDFObject, keys: ReadonlySet<string>): boolean {
+	let only = true
+
+	object.forEach((_, key) => {
+		if (typeof key !== "string" || !keys.has(key)) only = false
+	})
+
+	return only
+}
+
+// A /Measure number format array as XFDF carries it; null when it holds anything XFDF does not.
+function formatsOf(object: PDFObject): XfdfNumberFormat[] | null {
+	if (object.isNull()) return []
+	if (!object.isArray() || object.length > XFDF_MAX_FORMATS) return null
+
+	const out: XfdfNumberFormat[] = []
+
+	for (let index = 0; index < object.length; index++) {
+		const entry = object.get(index)
+
+		if (!entry.isDictionary() || !onlyKeys(entry, FORMAT_KEYS)) return null
+
+		const factor = entry.get("C")
+		const unit = textOf(entry.get("U"))
+		const precision = entry.get("D")
+		const display = textOf(entry.get("F"))
+
+		if (!factor.isNumber() || !Number.isFinite(factor.asNumber())) return null
+		if (!(precision.isNull() || (precision.isNumber() && precision.asNumber() > 0))) return null
+		if (!(display === null || display === "D" || display === "F" || display === "R" || display === "T")) return null
+
+		out.push({ unit: unit ?? "", factor: factor.asNumber(), precision: precision.isNumber() ? precision.asNumber() : null, display })
+	}
+
+	return out
+}
+
+// A rectilinear /Measure as XFDF carries it, or null.
+function measureOf(object: PDFObject): XfdfMeasure | null {
+	const measure = object.get("Measure")
+
+	if (!measure.isDictionary() || !onlyKeys(measure, MEASURE_KEYS)) return null
+
+	const subtype = measure.get("Subtype")
+
+	if (!(subtype.isNull() || textOf(subtype) === "RL")) return null
+
+	const axis = formatsOf(measure.get("X"))
+	const yAxis = formatsOf(measure.get("Y"))
+	const distance = formatsOf(measure.get("D"))
+	const area = formatsOf(measure.get("A"))
+
+	if (axis === null || axis.length === 0 || yAxis === null || distance === null || area === null) return null
+
+	return { rate: textOf(measure.get("R")) ?? "", axis, yAxis, distance, area }
+}
+
+// The image XObject an image stamp's normal appearance draws (MuPDF's form: one image, nothing else), or null.
+function pictureOf(object: PDFObject): PDFObject | null {
+	const normal = object.get("AP").get("N")
+
+	if (!normal.isStream()) return null
+
+	const xobjects = normal.get("Resources").get("XObject")
+	const found: PDFObject[] = []
+
+	if (xobjects.isDictionary())
+		xobjects.forEach(value => {
+			found.push(value)
+		})
+
+	const [only] = found
+
+	return found.length === 1 && only !== undefined && textOf(only.get("Subtype")) === "Image" ? only : null
+}
+
+// A PDF object as XFDF's appearance element carries it: references followed (a cycle, or more than the caps allow,
+// gives null), streams with their data as the file holds it.
+class AppearanceWriter {
+	private count = 0
+	private readonly path = new Set<number>()
+
+	private entries(object: PDFObject, depth: number): [string, XfdfObject][] | null {
+		const out: [string, XfdfObject][] = []
+		let failed = false
+
+		object.forEach((value, key) => {
+			if (failed || typeof key !== "string" || key === "Length") return
+
+			const entry = this.object(value, depth + 1)
+
+			if (entry === null) failed = true
+			else if (entry.type !== "null") out.push([key, entry])
+		})
+
+		return failed ? null : out
+	}
+
+	object(object: PDFObject, depth: number): XfdfObject | null {
+		if (depth > XFDF_MAX_APPEARANCE_DEPTH || ++this.count > XFDF_MAX_APPEARANCE_OBJECTS) return null
+
+		const reference = object.isIndirect() ? object.asIndirect() : null
+
+		if (reference !== null) {
+			if (this.path.has(reference)) return null
+
+			this.path.add(reference)
+		}
+
+		try {
+			return this.direct(object, depth)
+		} finally {
+			if (reference !== null) this.path.delete(reference)
+		}
+	}
+
+	private direct(object: PDFObject, depth: number): XfdfObject | null {
+		if (object.isStream()) {
+			const entries = this.entries(object, depth)
+
+			return entries === null ? null : { type: "stream", entries, data: object.readRawStream().asUint8Array().slice(), raw: true }
+		}
+
+		if (object.isDictionary()) {
+			const entries = this.entries(object, depth)
+
+			return entries === null ? null : { type: "dict", entries }
+		}
+
+		if (object.isArray()) {
+			const items: XfdfObject[] = []
+
+			for (let index = 0; index < object.length; index++) {
+				const item = this.object(object.get(index), depth + 1)
+
+				if (item === null) return null
+
+				items.push(item)
+			}
+
+			return { type: "array", items }
+		}
+
+		if (object.isBoolean()) return { type: "bool", value: object.asBoolean() }
+		if (object.isInteger()) return { type: "int", value: object.asNumber() }
+		if (object.isNumber()) return Number.isFinite(object.asNumber()) ? { type: "fixed", value: object.asNumber() } : null
+		if (object.isName()) return { type: "name", value: object.asName() }
+		if (object.isString()) return { type: "string", value: object.asString() }
+
+		return { type: "null" }
+	}
+}
+
+// An image stamp's normal appearance as XFDF carries it; null when it cannot be read (the stamp is then not exported:
+// no stamp name says what it shows).
+function stampAppearance(object: PDFObject): XfdfObject | null {
+	try {
+		const normal = new AppearanceWriter().object(object.get("AP").get("N"), 0)
+
+		return normal?.type === "stream" ? normal : null
+	} catch (error) {
+		if (isFatalEngineError(error)) throw error
+
+		return null
+	}
+}
+
+// How far a point is from the edge of `box`, inside or out.
+function edgeDistance(box: PdfRect, x: number, y: number): number {
+	const [x0, y0, x1, y1] = box
+	const outside = Math.hypot(Math.max(x0 - x, 0, x - x1), Math.max(y0 - y, 0, y - y1))
+
+	return outside > 0 ? outside : Math.min(x - x0, x1 - x, y - y0, y1 - y)
+}
+
+// /RD as XFDF's fringe: left, top, right, bottom, the order ISO 32000-1 (§12.5.6.8, §12.5.6.6) gives /RD. MuPDF
+// writes and reads it as a rect's corners instead (left, bottom, right, top), which for a callout it makes is uneven
+// at top and bottom: the order whose text box the callout line ends on is taken. Null without /RD.
+function fringeOf(rd: readonly number[], rect: PdfRect, callout: readonly number[]): readonly [number, number, number, number] | null {
+	if (rd.length !== 4) return null
+
+	const [left = 0, top = 0, right = 0, bottom = 0] = rd
+	const spec = [left, top, right, bottom] as const
+	const x = callout.at(-2)
+	const y = callout.at(-1)
+
+	if (top === bottom || x === undefined || y === undefined) return spec
+
+	const [x0, y0, x1, y1] = rect
+	const box = (fringe: readonly [number, number, number, number]): PdfRect => [
+		x0 + fringe[0],
+		y0 + fringe[3],
+		x1 - fringe[2],
+		y1 - fringe[1]
+	]
+	const swapped = [left, bottom, right, top] as const
+
+	return edgeDistance(box(swapped), x, y) < edgeDistance(box(spec), x, y) ? swapped : spec
+}
+
 function exported(annotation: PDFAnnotation, page: number): XfdfAnnotation | null {
 	const type = annotation.getType()
 
@@ -96,9 +329,15 @@ function exported(annotation: PDFAnnotation, page: number): XfdfAnnotation | nul
 
 	if (rect === null) return null
 
+	const intent = object.get("IT")
+	// An image stamp: so marked, or drawn as one picture (MuPDF also names it /Draft, which is not what it shows).
+	const imageStamp = subtype === "Stamp" && ((intent.isName() && intent.asName() === "StampImage") || pictureOf(object) !== null)
+	const appearance = imageStamp ? stampAppearance(object) : null
+
+	if (imageStamp && appearance === null) return null
+
 	const markup = annotation.hasAuthor()
 	const parent = object.get("IRT")
-	const fringe = numbersOf(object.get("RD"))
 	const opacity = object.get("CA")
 	const line = numbersOf(object.get("L"))
 	const ink = object.get("InkList")
@@ -108,12 +347,21 @@ function exported(annotation: PDFAnnotation, page: number): XfdfAnnotation | nul
 
 	const endings = annotation.hasLineEndingStyles() ? annotation.getLineEndingStyles() : null
 	const freeText = subtype === "FreeText"
+	const border = object.get("BS")
+	const borderStyle = border.isDictionary() ? (BORDER_STYLE_NAMES.get(textOf(border.get("S")) ?? "") ?? null) : null
+	const effect = object.get("BE")
+	const cloudy = effect.isDictionary() && textOf(effect.get("S")) === "C"
+	const intensity = cloudy ? effect.get("I") : null
+	const callout = freeText ? numbersOf(object.get("CL")) : []
+	const hasCallout = callout.length === 4 || callout.length === 6
+	const fringe = fringeOf(numbersOf(object.get("RD")), rect, hasCallout ? callout : [])
+	const caption = object.get("Cap")
 
 	return {
 		subtype,
 		page,
 		rect,
-		fringe: fringe.length === 4 ? [fringe[0] ?? 0, fringe[1] ?? 0, fringe[2] ?? 0, fringe[3] ?? 0] : null,
+		fringe,
 		name: nameOf(object, annotationId(annotation)),
 		author: markup ? annotation.getAuthor() : "",
 		subject: annotation.hasSubject() ? annotation.getSubject() : "",
@@ -123,20 +371,29 @@ function exported(annotation: PDFAnnotation, page: number): XfdfAnnotation | nul
 		color: rgbOf(annotation.getColor()),
 		interiorColor: annotation.hasInteriorColor() ? rgbOf(annotation.getInteriorColor()) : null,
 		opacity: opacity.isNumber() ? Math.min(1, Math.max(0, opacity.asNumber())) : null,
-		width: annotation.hasBorder() && !freeText ? annotation.getBorderWidth() : null,
+		width: annotation.hasBorder() ? annotation.getBorderWidth() : null,
 		flags: annotation.getFlags(),
 		inReplyTo: parent.isIndirect() ? nameOf(parent, parent.asIndirect()) : null,
 		replyType: parent.isIndirect() ? (textOf(object.get("RT")) === "Group" ? "group" : "reply") : null,
 		stateModel: textOf(object.get("StateModel")),
 		state: textOf(object.get("State")),
-		icon: annotation.hasIcon() ? annotation.getIcon() : null,
+		icon: !imageStamp && annotation.hasIcon() ? annotation.getIcon() : null,
 		quads: XFDF_MARKUPS.has(subtype) ? numbersOf(object.get("QuadPoints")) : [],
 		ink: subtype === "Ink" ? strokes.filter(stroke => stroke.length >= 2) : [],
 		vertices: subtype === "Polygon" || subtype === "PolyLine" ? numbersOf(object.get("Vertices")) : [],
 		line: subtype === "Line" && line.length === 4 ? [line[0] ?? 0, line[1] ?? 0, line[2] ?? 0, line[3] ?? 0] : null,
 		lineEndings: endings === null || (subtype !== "Line" && subtype !== "PolyLine") ? null : [endings.start, endings.end],
 		defaultAppearance: freeText ? stringOf(object.get("DA")) : null,
-		align: freeText ? (ALIGNS[annotation.getQuadding()] ?? "left") : null
+		align: freeText ? (ALIGNS[annotation.getQuadding()] ?? "left") : null,
+		intent: imageStamp ? "StampImage" : intent.isName() ? intent.asName() : null,
+		borderStyle,
+		dashes: borderStyle === "dash" ? numbersOf(border.get("D")) : [],
+		cloudy: intensity === null ? null : intensity.isNumber() ? Math.min(2, Math.max(0, intensity.asNumber())) : 0,
+		callout: hasCallout ? callout : [],
+		calloutEnding: hasCallout ? annotation.getCalloutStyle() : null,
+		caption: subtype === "Line" && caption.isBoolean() ? caption.asBoolean() : null,
+		measure: MEASURED.has(subtype) ? measureOf(object) : null,
+		appearance
 	}
 }
 
@@ -225,20 +482,183 @@ function applyCommon(document: PDFDocument, annotation: PDFAnnotation, entry: Xf
 	annotation.setModificationDate(new Date(entry.modified ?? entry.created ?? now.getTime()))
 }
 
+// A /Measure dictionary from its XFDF form.
+function measureDictionary(document: PDFDocument, measure: XfdfMeasure): PDFObject {
+	const formats = (list: readonly XfdfNumberFormat[]): PDFObject => {
+		const array = document.newArray()
+
+		for (const format of list) {
+			const entry = document.newDictionary()
+
+			entry.put("Type", document.newName("NumberFormat"))
+			entry.put("U", document.newString(format.unit))
+			entry.put("C", format.factor)
+
+			if (format.precision !== null) entry.put("D", format.precision)
+			if (format.display !== null) entry.put("F", document.newName(format.display))
+
+			array.push(entry)
+		}
+
+		return array
+	}
+	const object = document.newDictionary()
+
+	object.put("Type", document.newName("Measure"))
+	object.put("Subtype", document.newName("RL"))
+	object.put("R", document.newString(measure.rate))
+	object.put("X", formats(measure.axis))
+
+	if (measure.yAxis.length > 0) object.put("Y", formats(measure.yAxis))
+	if (measure.distance.length > 0) object.put("D", formats(measure.distance))
+	if (measure.area.length > 0) object.put("A", formats(measure.area))
+
+	return object
+}
+
+// What the annotation is for and how its border is drawn: intent, border style and dashes, cloudy effect, a callout's
+// leader, a line's caption and a measurement's scale.
+function applyStructure(document: PDFDocument, annotation: PDFAnnotation, entry: XfdfAnnotation, matrix: PdfMatrix): void {
+	const object = annotation.getObject()
+
+	// Written as a name: the binding's intent list has no PolyLineDimension.
+	if (entry.intent !== null) object.put("IT", document.newName(entry.intent))
+
+	if (annotation.hasBorder()) {
+		if (entry.borderStyle !== null) annotation.setBorderStyle(MUPDF_BORDER_STYLES[entry.borderStyle])
+		if (entry.borderStyle === "dash" && entry.dashes.length > 0) annotation.setBorderDashPattern([...entry.dashes])
+	}
+
+	if (entry.cloudy !== null && annotation.hasBorderEffect()) {
+		annotation.setBorderEffect("Cloudy")
+		annotation.setBorderEffectIntensity(entry.cloudy)
+	}
+
+	if (entry.subtype === "FreeText" && entry.callout.length > 0) {
+		annotation.setCalloutLine(mapPoints(matrix, entry.callout))
+		annotation.setCalloutStyle(entry.calloutEnding ?? "None")
+	}
+
+	if (entry.subtype === "Line" && entry.caption !== null) annotation.setLineCaption(entry.caption)
+	if (entry.measure !== null && MEASURED.has(entry.subtype)) object.put("Measure", measureDictionary(document, entry.measure))
+}
+
 function iconOf(entry: XfdfAnnotation, fallback: string): string {
 	return entry.icon !== null && ICON_NAME.test(entry.icon) ? entry.icon : fallback
 }
 
-// The rect an annotation is drawn in: `rect` less its fringe (MuPDF adds the fringe back as it draws).
+// The rect an annotation is drawn in: `rect` less its fringe (left, top, right, bottom, as XFDF orders it; MuPDF adds
+// the fringe back as it draws). A framed text box is set half its border smaller: MuPDF grows it by that once as it
+// draws (as addCallout does).
 function innerRect(entry: XfdfAnnotation): PdfRect {
 	const [x0, y0, x1, y1] = entry.rect
 	const [left, top, right, bottom] = entry.fringe ?? [0, 0, 0, 0]
+	const inner: PdfRect = x1 - x0 > left + right && y1 - y0 > top + bottom ? [x0 + left, y0 + bottom, x1 - right, y1 - top] : entry.rect
 
-	return x1 - x0 > left + right && y1 - y0 > top + bottom ? [x0 + left, y0 + bottom, x1 - right, y1 - top] : entry.rect
+	if (entry.subtype !== "FreeText" || entry.width === null || entry.width <= 0) return inner
+
+	const inset = Math.min(entry.width / 2, (inner[2] - inner[0]) / 4, (inner[3] - inner[1]) / 4)
+
+	return [inner[0] + inset, inner[1] + inset, inner[2] - inset, inner[3] - inset]
+}
+
+function entryOf(entries: readonly (readonly [string, XfdfObject])[], key: string): XfdfObject | undefined {
+	return entries.find(([name]) => name === key)?.[1]
+}
+
+// The image an image stamp's appearance draws (one image XObject, nothing else, as pictureOf reads a stamp; a form
+// that draws one form, as other editors nest it, is looked through), or null: an appearance MuPDF cannot keep (it draws
+// a stamp's appearance anew from its name or picture).
+function appearancePicture(normal: XfdfObject): XfdfObject | null {
+	for (let form: XfdfObject = normal; form.type === "stream";) {
+		const resources = entryOf(form.entries, "Resources")
+		const xobjects = resources?.type === "dict" ? entryOf(resources.entries, "XObject") : undefined
+		const only = xobjects?.type === "dict" && xobjects.entries.length === 1 ? xobjects.entries[0]?.[1] : undefined
+
+		if (only?.type !== "stream") return null
+
+		const subtype = entryOf(only.entries, "Subtype")
+
+		if (subtype?.type !== "name") return null
+		if (subtype.value === "Image") return only
+		if (subtype.value !== "Form") return null
+
+		form = only
+	}
+
+	return null
+}
+
+// `object` built in `document`; each stream is a new object, its number added to `made`. Decoded data loses the
+// filters it no longer has.
+function pdfObjectOf(document: PDFDocument, object: XfdfObject, made: number[]): PDFObject {
+	const dictionary = (entries: readonly (readonly [string, XfdfObject])[], decoded: boolean): PDFObject => {
+		const out = document.newDictionary()
+
+		for (const [key, value] of entries)
+			if (!(decoded && (key === "Filter" || key === "DecodeParms"))) out.put(key, pdfObjectOf(document, value, made))
+
+		return out
+	}
+
+	switch (object.type) {
+		case "null":
+			return document.newNull()
+		case "bool":
+			return document.newBoolean(object.value)
+		case "int":
+			return document.newInteger(object.value)
+		case "fixed":
+			return document.newReal(object.value)
+		case "name":
+			return document.newName(object.value)
+		case "string":
+			return document.newString(object.value)
+		case "array": {
+			const out = document.newArray()
+
+			for (const item of object.items) out.push(pdfObjectOf(document, item, made))
+
+			return out
+		}
+		case "dict":
+			return dictionary(object.entries, false)
+		case "stream": {
+			const stream = document.addRawStream(object.data, dictionary(object.entries, !object.raw))
+
+			made.push(stream.asIndirect())
+
+			return stream
+		}
+	}
+}
+
+// Draws the picture `normal` (an image stamp's appearance) holds as the stamp's own; throws when it does not decode.
+// The objects built to read it are dropped again: MuPDF stores the picture anew.
+function placePicture(document: PDFDocument, annotation: PDFAnnotation, normal: XfdfObject): void {
+	const picture = appearancePicture(normal)
+	const made: number[] = []
+	let image: Image | null = null
+
+	if (picture === null) throw new Error("no picture")
+
+	try {
+		image = document.loadImage(pdfObjectOf(document, picture, made))
+		setStampImageOf(document, annotation, image)
+	} finally {
+		image?.destroy()
+
+		for (const number of made) document.deleteObject(number)
+	}
 }
 
 // A thread's first annotation (not a reply) made on `page` from `entry`.
 function createRoot(document: PDFDocument, page: PDFPage, entry: XfdfAnnotation, now: Date): PDFAnnotation | null {
+	const picture = entry.subtype === "Stamp" && entry.appearance !== null && appearancePicture(entry.appearance) !== null
+
+	// An image stamp without a picture MuPDF can draw is left out, never placed as a named stamp it is not.
+	if (entry.subtype === "Stamp" && entry.intent === "StampImage" && !picture) return null
+
 	const matrix = transform(page)
 	const annotation = page.createAnnotation(entry.subtype)
 
@@ -296,9 +716,22 @@ function createRoot(document: PDFDocument, page: PDFPage, entry: XfdfAnnotation,
 		annotation.setBorderWidth(entry.width ?? 0)
 	} else if (entry.subtype === "Text") {
 		annotation.setIcon(iconOf(entry, "Comment"))
+	} else if (picture && entry.appearance !== null) {
+		// The picture, never the stamp name MuPDF gives an image stamp. A picture that does not decode is left out.
+		try {
+			placePicture(document, annotation, entry.appearance)
+		} catch (error) {
+			if (isFatalEngineError(error)) throw error
+
+			page.deleteAnnotation(annotation)
+
+			return null
+		}
 	} else if (entry.subtype === "Stamp") {
 		annotation.setIcon(iconOf(entry, "Draft"))
 	}
+
+	applyStructure(document, annotation, entry, matrix)
 
 	if (entry.flags !== null) annotation.setFlags(entry.flags)
 

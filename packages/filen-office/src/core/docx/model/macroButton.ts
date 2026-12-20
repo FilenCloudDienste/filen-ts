@@ -1,4 +1,4 @@
-import type { ResolvedRunProps, ResolvedShading } from "../props/types"
+import type { ResolvedRunProps } from "../props/types"
 import { hexToRgb, shadingColor } from "../theme/color"
 
 const MACROBUTTON = /^\s*MACROBUTTON(?:\s+|$)/i
@@ -95,15 +95,12 @@ export function macroButtonHidden(run: ResolvedRunProps): boolean {
 
 // Whether a MACROBUTTON field's text, drawn with its effective run properties, can be seen: some colour of it is at
 // least `minAlpha` opaque (a w14 text fill of none shows nothing) and stands out from what lies behind it: the run's
-// highlight, its shading, the paragraph's shading (`paragraphShading`), then the page colour (`page`: six hex digits,
-// "" for none, white). An automatic colour is drawn to stand out. A colour that is not six hex digits fails.
-export function macroButtonTextShown(
-	run: ResolvedRunProps,
-	paragraphShading: ResolvedShading | undefined,
-	page: string,
-	minAlpha: number
-): boolean {
-	const back = behind(run, paragraphShading, page)
+// highlight, its shading, then what the page paints behind the text (`backdrop`: six hex digits, "" for nothing but a
+// page without a colour, white; docxTextBackdrop: the paragraph's own shading only where nothing is painted over it,
+// as the page paints all shading below every fill; undefined when that is not one flat colour). An automatic colour is
+// drawn to stand out. A colour that is not six hex digits fails, as does text over an undefined backdrop.
+export function macroButtonTextShown(run: ResolvedRunProps, backdrop: string | undefined, minAlpha: number): boolean {
+	const back = behind(run, backdrop)
 	const fill = run.textEffects?.fill
 	const shown = (rgb: string | undefined, alpha: number): boolean =>
 		alpha >= minAlpha && (rgb === undefined || (back !== undefined && HEX.test(rgb) && contrast(rgb, back) >= MIN_CONTRAST))
@@ -120,14 +117,13 @@ export function macroButtonTextShown(
 	}
 }
 
-// The flat colour behind a run; undefined when one of them is not six hex digits.
-function behind(run: ResolvedRunProps, paragraphShading: ResolvedShading | undefined, page: string): string | undefined {
+// The flat colour behind a run; undefined when the nearest is not six hex digits or not known. The run's highlight and
+// shading are painted with its line, over everything the page paints behind the text.
+function behind(run: ResolvedRunProps, backdrop: string | undefined): string | undefined {
 	const own = run.shading === undefined ? undefined : shadingColor(run.shading.pattern, run.shading.color, run.shading.fill)
-	const paragraph =
-		paragraphShading === undefined ? undefined : shadingColor(paragraphShading.pattern, paragraphShading.color, paragraphShading.fill)
-	const color = run.highlight ?? own ?? paragraph ?? (page === "" ? "FFFFFF" : page)
+	const color = run.highlight ?? own ?? (backdrop === "" ? "FFFFFF" : backdrop)
 
-	return HEX.test(color) ? color : undefined
+	return color !== undefined && HEX.test(color) ? color : undefined
 }
 
 function rgbaHex(color: number): string {

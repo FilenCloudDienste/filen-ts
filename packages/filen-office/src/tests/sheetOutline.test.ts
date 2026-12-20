@@ -17,6 +17,7 @@ import {
 import { ColFlag, RowFlag } from "../core/xlsx/model/types"
 import { parts } from "./xlsxWriteFixtures"
 import { changeOf, openFixture, refusalOf, savedBytes } from "./sheetSessionFixtures"
+import { budget } from "./timing"
 
 // Row and column groups: the outline bits an edit gives, and the session's command written and undone.
 
@@ -138,6 +139,26 @@ describe("outline edits", () => {
 			{ first: 2, last: 3, bits: L2 | H },
 			{ first: 4, last: 4, bits: L1 | C }
 		])
+	})
+
+	it("expands an outer group over many collapsed inner groups in one pass, keeping each collapsed", () => {
+		// A subtotal outline: 20,000 level-2 groups of two rows, each closed by a level-1 summary row.
+		const groups = 20_000
+		const list: OutlinePiece[] = []
+
+		for (let g = 0; g < groups; g++) {
+			list.push({ first: 3 * g + 1, last: 3 * g + 2, bits: L2 }, { first: 3 * g + 3, last: 3 * g + 3, bits: L1 })
+		}
+
+		const limit = 3 * groups + 10
+		const two = outlineEdit(list, { op: "level", level: 2 }, true, limit) ?? []
+		const outer = outlineEdit(two, { op: "collapse", at: 1, level: 1 }, true, limit) ?? []
+		const started = performance.now()
+		const expanded = outlineEdit(outer, { op: "expand", at: 1, level: 1 }, true, limit)
+
+		// One pass over the pieces, not one per inner group (seconds at this size).
+		expect(performance.now() - started).toBeLessThan(budget(1000))
+		expect(expanded).toEqual(two)
 	})
 
 	it("shows the outline to a level", () => {

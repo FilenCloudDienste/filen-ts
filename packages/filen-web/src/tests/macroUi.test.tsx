@@ -21,12 +21,14 @@ import {
 	macroOutputTail,
 	macroRefusalSummary
 } from "@/features/office/macros/macroUi.logic"
+import { i18n } from "@/lib/i18n"
 
 // The macro UI: attacker strings render as text, sanitized, inside
 // <bdi>; the banner never names a certificate; stomping and the signature state show together; locked (DPB) source
 // is shown; event procedures and triggers ask first; StatusBar text is labelled as the macro's.
 
-vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }))
+// The real English catalog: the macro UI reads every fixed string from it.
+const t = i18n.getFixedT("en", "preview")
 
 // Right-to-left override and isolate, a C0 control and an HTML-looking payload.
 const RLO = "‮"
@@ -180,14 +182,15 @@ describe("macro banner", () => {
 	})
 
 	it("covers every state", () => {
-		expect(macroBannerModel({ kind: "none", xlm: { kind: "none" } }, "off")).toBeNull()
-		expect(macroBannerModel(inspection(), "session")?.state).toBe("enabledSession")
-		expect(macroBannerModel({ kind: "unreadable", container: "ooxml", reason: "x", xlm: { kind: "none" } }, "off")).toMatchObject({
+		expect(macroBannerModel(t, { kind: "none", xlm: { kind: "none" } }, "off")).toBeNull()
+		expect(macroBannerModel(t, inspection(), "session")?.state).toBe("enabledSession")
+		expect(macroBannerModel(t, { kind: "unreadable", container: "ooxml", reason: "x", xlm: { kind: "none" } }, "off")).toMatchObject({
 			state: "unreadable",
 			viewable: false
 		})
 		expect(
 			macroBannerModel(
+				t,
 				{
 					kind: "project",
 					projectDigest: "a".repeat(64),
@@ -208,16 +211,17 @@ describe("macro banner", () => {
 			)
 		).toMatchObject({ state: "unreadable", message: "This file contains macros (unreadable)." })
 		expect(
-			macroBannerModel({ kind: "none", xlm: { kind: "found", xlm: { sheets: [], autoNames: ["Auto_Open"] } } }, "off")?.state
+			macroBannerModel(t, { kind: "none", xlm: { kind: "found", xlm: { sheets: [], autoNames: ["Auto_Open"] } } }, "off")?.state
 		).toBe("xlmOnly")
 		expect(
 			macroBannerModel(
+				t,
 				inspection({ project: project({ language: "basic", container: "odf", modules: [], scripts: ["Scripts/python/a.py"] }) }),
 				"off"
 			)?.state
 		).toBe("scriptsOnly")
 		// A broken signature still says "contains macros" and warns.
-		expect(macroBannerModel(inspection({ state: "invalid" }), "off")).toMatchObject({ state: "disabled", warning: true })
+		expect(macroBannerModel(t, inspection({ state: "invalid" }), "off")).toMatchObject({ state: "disabled", warning: true })
 	})
 })
 
@@ -507,6 +511,38 @@ describe("run macro dialog", () => {
 		expect(onRun).toHaveBeenCalledWith(procedures[1])
 	})
 
+	it("groups a procedure an ODF event binding names and asks before running it", () => {
+		const onRun = vi.fn()
+		const setup = { index: 0, module: "Module1", name: "Setup", notRunnable: undefined }
+
+		render(
+			<RunMacroDialog
+				open
+				onOpenChange={noop}
+				procedures={[setup, { index: 1, module: "Module1", name: "Other", notRunnable: undefined }]}
+				modules={[module()]}
+				events={[
+					{ event: "OnLoad", library: "Standard", module: "Module1", procedure: "Setup", location: "document", trigger: false }
+				]}
+				onRun={onRun}
+			/>
+		)
+
+		const events = screen.getByRole("group", { name: "Event procedures (never run automatically)" })
+
+		expect(
+			within(events)
+				.getAllByRole("option")
+				.map(option => option.textContent)
+		).toEqual(["Setup"])
+		fireEvent.click(within(events).getByRole("option", { name: "Setup" }))
+		fireEvent.click(screen.getByRole("button", { name: "Run" }))
+		expect(onRun).not.toHaveBeenCalled()
+		expect(screen.getByRole("dialog").textContent).toContain("This is an event procedure.")
+		fireEvent.click(screen.getByRole("button", { name: "Run" }))
+		expect(onRun).toHaveBeenCalledWith(setup)
+	})
+
 	it("keeps a module that did not compile disabled with its reason", () => {
 		const onRun = renderDialog()
 		const option = screen.getByRole("option", { name: /Broken\.Nope/u })
@@ -712,7 +748,7 @@ describe("macro run overlay", () => {
 
 		const dialog = screen.getByRole("dialog")
 
-		expect(dialog.textContent).toContain(MACRO_DIALOG_CAPTION)
+		expect(dialog.textContent).toContain(t(MACRO_DIALOG_CAPTION))
 		expect(dialog.querySelector("b")).toBeNull()
 		expect(dialog.querySelector("img")).toBeNull()
 		expect(dialog.querySelector("[data-slot=macro-dialog-prompt] bdi")?.textContent).toBe("<b>Sign in</b>\nline two")
@@ -790,7 +826,72 @@ describe("macro run prompt", () => {
 	})
 
 	it("summarizes nothing when nothing was refused", () => {
-		expect(macroRefusalSummary([])).toBeNull()
-		expect(macroRefusalSummary([{ kind: "os", name: "Shell", count: 1 }])).toBe("Blocked: 1 attempt to run a program or use the system")
+		expect(macroRefusalSummary(t, [])).toBeNull()
+		expect(macroRefusalSummary(t, [{ kind: "os", name: "Shell", count: 1 }])).toBe(
+			"Blocked: 1 attempt to run a program or use the system"
+		)
+	})
+})
+
+describe("the macro UI's language", () => {
+	it("follows the app's language, keeping file text in its <bdi> wherever the translation puts it", async () => {
+		// A stand-in translation: the tag moved to the start, as a language with another word order puts it.
+		i18n.addResources("de", "preview", {
+			previewOfficeMacroBannerDisabled: "Diese Datei enthält Makros ({{descriptor}}). Deaktiviert.",
+			previewOfficeMacroSignatureUnsigned: "unsigniert",
+			previewOfficeMacroEnable: "Aktivieren…",
+			previewOfficeMacroConsentTitle: "<name/>: Makros aktivieren?",
+			previewOfficeMacroRunning: "<name/> läuft…"
+		})
+		await i18n.changeLanguage("de")
+
+		try {
+			render(
+				<MacroBanner
+					inspection={inspection()}
+					consent="off"
+					onViewCode={noop}
+					onEnable={noop}
+					onRunMacro={noop}
+					onDisable={noop}
+				/>
+			)
+
+			expect(screen.getByRole("region").textContent).toContain("Diese Datei enthält Makros (VBA, unsigniert). Deaktiviert.")
+			expect(screen.getByRole("button", { name: "Aktivieren…" })).toBeTruthy()
+
+			render(
+				<MacroConsentDialog
+					open
+					onOpenChange={noop}
+					fileName={HOSTILE}
+					canRemember={false}
+					findings={[]}
+					onEnable={noop}
+				/>
+			)
+
+			const title = screen.getByRole("heading", { name: /Makros aktivieren/ })
+
+			expect(title.textContent).toBe(`${CLEAN}: Makros aktivieren?`)
+			expect(bdisWith(title, "evil<img").map(node => node.textContent)).toEqual([CLEAN])
+
+			render(
+				<MacroRunOverlay
+					module={HOSTILE}
+					procedure="Go"
+					fileName="Book.xlsm"
+					status=""
+					output=""
+					dialog={null}
+					onDialogAnswer={noop}
+					onStop={noop}
+				/>
+			)
+
+			expect(screen.getByRole("region", { name: "Macro running" }).textContent).toContain(`${CLEAN}.Go läuft…`)
+		} finally {
+			await i18n.changeLanguage("en")
+		}
 	})
 })

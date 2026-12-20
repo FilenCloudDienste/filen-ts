@@ -1,69 +1,15 @@
+import { decodeBase64 as decodeBase64OrNull } from "../../core/xml"
 import { corrupt } from "./errors"
 
-const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-const DECODE = new Int16Array(128).fill(-1)
+export { encodeBase64 } from "../../core/xml"
 
-for (let k = 0; k < ALPHABET.length; k++) DECODE[ALPHABET.charCodeAt(k)] = k
-
-// xsd:base64Binary: whitespace is skipped, padding must be canonical, anything else is refused.
+// xsd:base64Binary: whitespace is skipped, anything else malformed is refused.
 export function decodeBase64(text: string): Uint8Array {
-	const values = new Uint8Array(text.length)
-	let count = 0
-	let padding = 0
+	const bytes = decodeBase64OrNull(text)
 
-	for (let k = 0; k < text.length; k++) {
-		const code = text.charCodeAt(k)
+	if (bytes === null) throw corrupt("Invalid base64")
 
-		if (code === 32 || code === 9 || code === 10 || code === 13) continue
-
-		if (code === 61) {
-			padding++
-
-			continue
-		}
-
-		const value = code < 128 ? (DECODE[code] ?? -1) : -1
-
-		if (value < 0 || padding > 0) throw corrupt("Invalid base64 value")
-
-		values[count++] = value
-	}
-
-	if (padding > 2 || (count + padding) % 4 !== 0 || (padding > 0 && count % 4 === 0)) throw corrupt("Invalid base64 length")
-
-	const out = new Uint8Array(Math.floor((count * 3) / 4))
-	let o = 0
-
-	for (let k = 0; k < count; k += 4) {
-		const a = values[k] ?? 0
-		const b = values[k + 1] ?? 0
-		const c = values[k + 2] ?? 0
-		const d = values[k + 3] ?? 0
-
-		out[o++] = (a << 2) | (b >> 4)
-
-		if (k + 2 < count) out[o++] = ((b & 15) << 4) | (c >> 2)
-		if (k + 3 < count) out[o++] = ((c & 3) << 6) | d
-	}
-
-	return out
-}
-
-export function encodeBase64(bytes: Uint8Array): string {
-	let out = ""
-
-	for (let k = 0; k < bytes.length; k += 3) {
-		const a = bytes[k] ?? 0
-		const b = bytes[k + 1] ?? 0
-		const c = bytes[k + 2] ?? 0
-
-		out += ALPHABET[a >> 2]
-		out += ALPHABET[((a & 3) << 4) | (b >> 4)]
-		out += k + 1 < bytes.length ? ALPHABET[((b & 15) << 2) | (c >> 6)] : "="
-		out += k + 2 < bytes.length ? ALPHABET[c & 63] : "="
-	}
-
-	return out
+	return bytes
 }
 
 export function concatBytes(...parts: readonly Uint8Array[]): Uint8Array {

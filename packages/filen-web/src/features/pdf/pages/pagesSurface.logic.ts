@@ -4,17 +4,30 @@ import type { CropMargins, CropRect } from "@filen/office/core/pdfedit/crop"
 // Plain helpers of the page surfaces: where the top-level bookmarks start (Split by bookmarks), the browser's file
 // picker opened from a click, and the crop drawn on a turned view as the page's own margins.
 
-// The 0-based first page of each top-level bookmark, in order, without repeats (bookmarks going nowhere skipped).
+// Top-level bookmarks looked up past one per page: a few bookmarks sharing a page are common, thousands are not.
+export const BOOKMARK_STARTS_SLACK = 1000
+
+// The 0-based first page of each top-level bookmark, in order, without repeats (bookmarks going nowhere skipped). Each
+// lookup is a round trip to the document, so it stops once every page starts one, or after one lookup per page plus
+// BOOKMARK_STARTS_SLACK.
 export async function bookmarkStarts(document: PdfDocument): Promise<number[]> {
 	const outline = await loadPdfOutline(document).catch(() => [])
 	const pages: number[] = []
+	const seen = new Set<number>()
+	let lookups = document.numPages + BOOKMARK_STARTS_SLACK
 
 	for (const item of outline) {
+		if (pages.length >= document.numPages || lookups <= 0) break
 		if (item.depth !== 0 || item.dest === null) continue
+
+		lookups--
 
 		const target = await resolveDestination(document, item.dest)
 
-		if (target !== null && !pages.includes(target.page - 1)) pages.push(target.page - 1)
+		if (target !== null && !seen.has(target.page - 1)) {
+			seen.add(target.page - 1)
+			pages.push(target.page - 1)
+		}
 	}
 
 	return pages

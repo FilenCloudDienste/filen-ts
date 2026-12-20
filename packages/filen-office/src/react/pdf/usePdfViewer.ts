@@ -50,6 +50,10 @@ interface FindState {
 	readonly result: PdfFindResult | null
 	// The search of `query` finished: `result` holds every match.
 	readonly complete: boolean
+	// A revision of the document landed before the search completed. The search run again from page 1 hands over
+	// fewer matches at first than `result` held, so its partial results are held back (they would leave `active` out
+	// of their range), and its complete result maps the current match through searchedAgain.
+	readonly revising: boolean
 	readonly active: number
 	// The page in view when the query was searched: the first match from it on becomes active.
 	readonly from: number
@@ -62,6 +66,7 @@ const CLOSED: FindState = {
 	caseSensitive: false,
 	result: null,
 	complete: false,
+	revising: false,
 	active: -1,
 	from: 1,
 	reveal: 0
@@ -86,6 +91,38 @@ function withFindResult(previous: FindState, result: PdfFindResult, complete: bo
 	}
 
 	return { ...previous, result, complete, active, reveal: active === previous.active ? previous.reveal : previous.reveal + 1 }
+}
+
+// The find state with the complete `result` of its query searched again on a revision of the document: the current
+// match stays current where it still is (else the next one after its place, else the last), and the view is not moved
+// to it.
+function searchedAgain(previous: FindState, result: PdfFindResult): FindState {
+	const count = result.matches.length / PDF_FIND_INTS
+	const was = previous.result?.matches
+	let active = -1
+
+	if (count > 0 && was !== undefined && previous.active >= 0) {
+		const at = previous.active * PDF_FIND_INTS
+		// Page, first item and offset in it, in match order.
+		const place = [was[at] ?? 0, was[at + 1] ?? 0, was[at + 2] ?? 0]
+
+		active = count - 1
+
+		for (let match = 0; match < count; match++) {
+			let order = 0
+
+			for (let part = 0; part < 3 && order === 0; part++)
+				order = (result.matches[match * PDF_FIND_INTS + part] ?? 0) - (place[part] ?? 0)
+
+			if (order >= 0) {
+				active = match
+
+				break
+			}
+		}
+	}
+
+	return { ...previous, result, complete: true, revising: false, active }
 }
 
 // The search over the document's text gives the page a turn every slice.
@@ -269,10 +306,22 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 	const searching = find.open && find.query.length > 0 ? find.query : null
 	const caseSensitive = find.caseSensitive
 
-	// A new document is searched afresh: nothing of the old one's matches (nor the current one) carries over.
+	// A new document is searched afresh: nothing of the old one's matches (nor the current one) carries over. A revision
+	// of the same one (an edit) keeps the text of the pages it left alone, and its matches and current match until the
+	// search run again on it completes (searchedAgain).
 	if (finder.document !== document) {
-		setFinder({ document, finder: new PdfFinder(document, FIND_SLICING) })
-		setFind(previous => ({ ...previous, result: null, complete: false, active: -1, from: Math.min(page, document.numPages) }))
+		setFinder({ document, finder: finder.finder.revise(document) })
+
+		if (document.revises?.(finder.document) !== true)
+			setFind(previous => ({
+				...previous,
+				result: null,
+				complete: false,
+				revising: false,
+				active: -1,
+				from: Math.min(page, document.numPages)
+			}))
+		else setFind(previous => (previous.complete || previous.revising ? previous : { ...previous, revising: true }))
 	}
 
 	// Ctrl/Cmd+wheel zooms: a native, non-passive listener, as React's wheel handler is passive and could not stop
@@ -402,12 +451,22 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 			.search(searching, caseSensitive, signal, PDF_FIND_LIMIT, partial => {
 				if (signal.aborted) return
 
-				setFind(previous => (forQuery(previous) && !previous.complete ? withFindResult(previous, partial, false) : previous))
+				setFind(previous =>
+					forQuery(previous) && !previous.complete && !previous.revising ? withFindResult(previous, partial, false) : previous
+				)
 			})
 			.then(result => {
 				if (result === null || signal.aborted) return
 
-				setFind(previous => (forQuery(previous) ? withFindResult(previous, result, true) : previous))
+				// A query whose search had completed (or had a current match when the revision landed) is being searched
+				// again on a revision of the document.
+				setFind(previous =>
+					!forQuery(previous)
+						? previous
+						: previous.complete || (previous.revising && previous.active >= 0)
+							? searchedAgain(previous, result)
+							: withFindResult({ ...previous, revising: false }, result, true)
+				)
 			})
 
 		return () => {
@@ -794,6 +853,7 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 					caseSensitive: nextCase,
 					result: null,
 					complete: false,
+					revising: false,
 					active: -1,
 					from: page
 				}))

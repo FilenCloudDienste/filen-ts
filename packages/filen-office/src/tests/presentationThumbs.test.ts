@@ -3,7 +3,7 @@ import { DrawingList, IDENTITY, ItemKind, type DrawingImage } from "../core/draw
 import { slideRef, type SlideRef } from "../core/presentation/model"
 import type { SlideRender } from "../core/presentation/output"
 import type { CallContext, EngineSession } from "../dom/presentation/engine"
-import { thumbsCapabilityOf } from "../dom/presentation/engine/thumbs"
+import { forgetThumbnailStamps, thumbsCapabilityOf } from "../dom/presentation/engine/thumbs"
 import type { PresentationEvent } from "../dom/presentation/protocol"
 import { installPresentationRealm, type RasterCanvas, type RasterImage, type RealmCanvas } from "../dom/presentation/services"
 import { DecodedPictures, paintSlideCanvas, rasterizeSlide, ThumbnailCache } from "../dom/presentation/thumbs"
@@ -314,6 +314,93 @@ describe("thumbnails capability", () => {
 		expect(place.decodes).toHaveLength(1)
 
 		for (const item of items) item.bitmap.close()
+
+		open.close()
+		expect(Bitmap.made).toBe(Bitmap.closed)
+	})
+
+	it("serves a slide the residency let go of from the cache, and renders it again once an edit touched it", async () => {
+		const place = realm()
+
+		installPresentationRealm({ text: undefined as never, canvas: place.canvas })
+
+		const open = session()
+		const deck = open.session.deck
+		const released = deck.slides[1] ?? slideRef(0)
+		const node = deck.nodes.get(released)
+		const rendered: SlideRef[] = []
+		// Rendering a slide parses it again.
+		const capability = thumbsCapabilityOf(
+			(call, ref) => {
+				rendered.push(ref)
+
+				if (ref === released && node !== undefined) deck.nodes.set(ref, node)
+
+				return render(call, ref)
+			},
+			() => Promise.resolve(null)
+		)
+
+		await capability.thumbnails(context(open.session), deck.slides, 192)
+		deck.nodes.delete(released)
+		await capability.thumbnails(context(open.session), deck.slides, 192)
+
+		// Its node is gone, its thumbnail still kept under the stamp it had: no render.
+		expect(rendered).toEqual(deck.slides)
+
+		forgetThumbnailStamps(open.session, [released])
+		await capability.thumbnails(context(open.session), deck.slides, 192)
+
+		expect(rendered).toEqual([...deck.slides, released])
+
+		for (const item of open.events.flatMap(event => (event.type === "thumbs" ? event.items : []))) item.bitmap.close()
+
+		open.close()
+		expect(Bitmap.made).toBe(Bitmap.closed)
+	})
+
+	it("renders a slide that paints its number again when a reorder moved it, and serves the others from the cache", async () => {
+		installPresentationRealm({ text: undefined as never, canvas: realm().canvas })
+
+		const open = session()
+		const deck = open.session.deck
+		const [first, second, third] = deck.slides
+		const numbered = first === undefined ? undefined : deck.nodes.get(first)
+
+		if (numbered !== undefined)
+			numbered.shapes = [
+				...numbered.shapes,
+				{
+					id: 9,
+					name: "Slide Number",
+					hidden: false,
+					kind: "sp",
+					text: {
+						bodyPr: {},
+						paragraphs: [{ pPr: {}, runs: [{ kind: "fld", type: "slidenum", id: "{0}", text: "1", rPr: {} }] }]
+					}
+				}
+			]
+
+		const rendered: SlideRef[] = []
+		const capability = thumbsCapabilityOf(
+			(call, ref) => {
+				rendered.push(ref)
+
+				return Promise.resolve(fixtureSlideRender(call.session.deck, 0))
+			},
+			() => Promise.resolve(null)
+		)
+
+		await capability.thumbnails(context(open.session), deck.slides, 192)
+
+		if (first !== undefined && second !== undefined && third !== undefined) deck.slides = [second, first, third]
+
+		await capability.thumbnails(context(open.session), deck.slides, 192)
+
+		expect(rendered).toEqual([first, second, third, first])
+
+		for (const item of open.events.flatMap(event => (event.type === "thumbs" ? event.items : []))) item.bitmap.close()
 
 		open.close()
 		expect(Bitmap.made).toBe(Bitmap.closed)

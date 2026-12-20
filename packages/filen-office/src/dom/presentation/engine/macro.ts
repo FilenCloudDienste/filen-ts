@@ -11,7 +11,7 @@ import { outlineRole } from "../../../core/presentation/outline"
 import { placeholderChain } from "../../../core/presentation/render/resolve"
 import type { CallContext, EngineSession, MacroCapability } from "../engine"
 import type { MacroDeckShapeInfo, MacroDeckSlideInfo } from "../protocol"
-import { odpSealing } from "./open/odp"
+import { isFlatOdpDeck, odpSealing } from "./open/odp"
 import { pptxParts } from "./open/pptx"
 import { useSlide } from "./residency"
 import { viewParts, type ViewParts } from "./view"
@@ -95,18 +95,19 @@ function shapeInfo(session: EngineSession, node: SlideNode, shape: ShapeNode): M
 	}
 }
 
-// Every slide in order. A slide still parsed at the revision `known` gives for it answers `unchanged`, unread, as does
-// one `known` names that the session let go of: only a slide no edit touched is let go of, and it parses again as it
-// was read.
-async function macroDeck(context: CallContext, known?: ReadonlyMap<SlideRef, number>): Promise<MacroDeckSlideInfo[]> {
+// Every slide in order, or with `only` just that slide (none when the deck no longer has it). A slide still parsed at
+// the revision `known` gives for it answers `unchanged`, unread, as does one `known` names that the session let go of:
+// only a slide no edit touched is let go of, and it parses again as it was read.
+async function macroDeck(context: CallContext, known?: ReadonlyMap<SlideRef, number>, only?: SlideRef): Promise<MacroDeckSlideInfo[]> {
 	const session = context.session
 	const deck = session.deck
 	const parts = viewParts(deck)
 	const releases = pptxParts(deck) !== undefined
 	const clock = sliceClock(context.slicing)
 	const out: MacroDeckSlideInfo[] = []
+	const refs = only === undefined ? deck.slides : deck.slides.includes(only) ? [only] : []
 
-	for (const ref of deck.slides) {
+	for (const ref of refs) {
 		if (context.signal.aborted) throw new PresentationError("aborted", "macroDeck")
 		if (clock.due) await clock.pause()
 
@@ -152,15 +153,16 @@ async function macroText(context: CallContext, target: ShapeRef): Promise<TextBo
 	return shape.text ?? { bodyPr: {}, paragraphs: [] }
 }
 
-// The package a password-encrypted OpenDocument deck holds decrypted (as last opened or saved), for its macros to be
-// read from: the stored file is sealed. null for any other deck, whose stored file is read instead.
+// The package a password-encrypted OpenDocument deck holds decrypted (as last opened or saved), or a flat one holds
+// unflattened (its Basic/ parts drawn from office:scripts), for its macros to be read from. null for any other deck,
+// whose stored file is read instead.
 async function macroPackage(context: CallContext): Promise<{ readonly bytes: Uint8Array } | null> {
 	const session = context.session
 	const deck = session.deck
 	const archive = session.package.archive
 
 	if (session.package.format !== "odp" || archive === undefined) return null
-	if (deck.protection.encrypted === undefined && odpSealing(deck) === undefined) return null
+	if (deck.protection.encrypted === undefined && odpSealing(deck) === undefined && !isFlatOdpDeck(deck)) return null
 
 	const bytes = await archive.source.read(0, archive.source.size)
 
@@ -172,6 +174,6 @@ async function macroPackage(context: CallContext): Promise<{ readonly bytes: Uin
 
 export const macroCapability: MacroCapability = {
 	macroPackage: context => macroPackage(context),
-	macroDeck: (context, known) => macroDeck(context, known),
+	macroDeck: (context, known, only) => macroDeck(context, known, only),
 	macroText: (context, target) => macroText(context, target)
 }

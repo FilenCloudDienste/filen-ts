@@ -305,22 +305,107 @@ function textValue(ctx: MacroNativeContext, source: string, at: number, length: 
 	return stringValue(sliceText(source, at, at + length))
 }
 
-// The first index whose value is greater than value, in an ascending array.
-function upperBound(values: Uint32Array, value: number): number {
-	let low = 0
-	let high = values.length
+// Every paragraph's start, ascending. An edit that keeps the paragraph count rewrites its own starts in place and
+// moves the starts after it lazily: one pending shift applies to every start from a position on, and the next edit
+// moves that position by only the distance between the two edits. A loop that edits paragraph after paragraph
+// (forward or backward) then costs O(1) per edit instead of O(paragraphs).
+class ParagraphStarts {
+	private starts: Uint32Array
+	// starts[from …] are stored without the pending shift by (modulo 2^32, as the array stores them).
+	private from: number
+	private by = 0
+	// A For Each over the paragraphs holds this array as its snapshot: the next edit copies it first.
+	shared = false
 
-	while (low < high) {
-		const middle = (low + high) >>> 1
-
-		if ((values[middle] ?? 0) <= value) {
-			low = middle + 1
-		} else {
-			high = middle
-		}
+	constructor(starts: Uint32Array) {
+		this.starts = starts
+		this.from = starts.length
 	}
 
-	return low
+	get length(): number {
+		return this.starts.length
+	}
+
+	// Start k, or 0 past the last.
+	at(k: number): number {
+		if (k < 0 || k >= this.starts.length) {
+			return 0
+		}
+
+		const stored = this.starts[k] ?? 0
+
+		return k >= this.from ? (stored + this.by) >>> 0 : stored
+	}
+
+	// The first index whose start is greater than value.
+	upperBound(value: number): number {
+		let low = 0
+		let high = this.starts.length
+
+		while (low < high) {
+			const middle = (low + high) >>> 1
+
+			if (this.at(middle) <= value) {
+				low = middle + 1
+			} else {
+				high = middle
+			}
+		}
+
+		return low
+	}
+
+	// Sets start k (an edit that keeps the paragraph count; never while shared).
+	set(k: number, value: number): void {
+		this.starts[k] = k >= this.from ? value - this.by : value
+	}
+
+	// The entries shift(k, …) passes over (its cost in steps).
+	shiftCost(k: number): number {
+		return this.by === 0 ? 0 : Math.abs(k - this.from)
+	}
+
+	// Moves every start from k on by delta.
+	shift(k: number, delta: number): void {
+		if (delta === 0) {
+			return
+		}
+
+		this.move(k)
+		this.by += delta
+	}
+
+	// A copy no later edit changes, for a For Each: the array itself, copied on the next edit.
+	snapshot(): ParagraphStarts {
+		this.move(this.starts.length)
+		this.shared = true
+
+		return new ParagraphStarts(this.starts)
+	}
+
+	// The pending shift applied to the starts between from and k, so it starts at k.
+	private move(k: number): void {
+		const starts = this.starts
+		const by = this.by
+
+		if (by !== 0) {
+			if (k > this.from) {
+				for (let i = this.from; i < k; i++) {
+					starts[i] = (starts[i] ?? 0) + by
+				}
+			} else {
+				for (let i = k; i < this.from; i++) {
+					starts[i] = (starts[i] ?? 0) - by
+				}
+			}
+		}
+
+		this.from = k
+
+		if (k >= starts.length) {
+			this.by = 0
+		}
+	}
 }
 
 function pageName(value: unknown): string | undefined {
@@ -552,7 +637,7 @@ class WordHost {
 	private length: number | undefined
 	// Edits of this run: from, to and inserted length, three numbers each.
 	private log: number[] = []
-	private index: Uint32Array | undefined
+	private index: ParagraphStarts | undefined
 	private spans: Span[] = []
 	private spanChars = 0
 	// Find matches the page returned this run, across every Execute and ReplaceAll (capped per run).
@@ -619,6 +704,11 @@ class WordHost {
 
 	get edits(): number {
 		return this.log.length / 3
+	}
+
+	// The run's edits: from, to and inserted length, three numbers each (read-only).
+	get editLog(): readonly number[] {
+		return this.log
 	}
 
 	private hold(ctx: MacroNativeContext, bytes: number): void {
@@ -774,7 +864,7 @@ class WordHost {
 	}
 
 	// fn with the paragraph index (every paragraph's start), built in one pass over the story the first time.
-	withIndex(ctx: MacroNativeContext, fn: (index: Uint32Array) => MacroNativeResult): MacroNativeResult {
+	withIndex(ctx: MacroNativeContext, fn: (index: ParagraphStarts) => MacroNativeResult): MacroNativeResult {
 		const index = this.index
 
 		if (index !== undefined) {
@@ -784,7 +874,7 @@ class WordHost {
 		return this.scoped(scratch => this.buildIndex(ctx, scratch, fn))
 	}
 
-	private buildIndex(ctx: MacroNativeContext, scratch: Scratch, fn: (index: Uint32Array) => MacroNativeResult): MacroNativeResult {
+	private buildIndex(ctx: MacroNativeContext, scratch: Scratch, fn: (index: ParagraphStarts) => MacroNativeResult): MacroNativeResult {
 		return this.withLength(ctx, length => {
 			const starts: number[] = [0]
 
@@ -809,7 +899,7 @@ class WordHost {
 
 				this.hold(ctx, bytes)
 
-				const built = Uint32Array.from(starts)
+				const built = new ParagraphStarts(Uint32Array.from(starts))
 
 				this.releaseScratch(scratch)
 				this.index = built
@@ -845,17 +935,17 @@ class WordHost {
 	}
 
 	// The index of the paragraph that holds position.
-	paragraphAt(index: Uint32Array, position: number): number {
-		return Math.max(0, upperBound(index, position) - 1)
+	paragraphAt(index: ParagraphStarts, position: number): number {
+		return Math.max(0, index.upperBound(position) - 1)
 	}
 
-	paragraphBounds(index: Uint32Array, k: number, length: number): readonly [number, number] {
-		return [index[k] ?? 0, index[k + 1] ?? length]
+	paragraphBounds(index: ParagraphStarts, k: number, length: number): readonly [number, number] {
+		return [index.at(k), k + 1 < index.length ? index.at(k + 1) : length]
 	}
 
-	// The paragraph index when this run built it.
-	get paragraphIndex(): Uint32Array | undefined {
-		return this.index
+	// The paragraph index as it is now, for a For Each (later edits do not change it), when this run built it.
+	paragraphSnapshot(): ParagraphStarts | undefined {
+		return this.index?.snapshot()
 	}
 
 	// -----------------------------------------------------------------------------------------------------------
@@ -1075,7 +1165,7 @@ class WordHost {
 			return
 		}
 
-		ctx.chargeSteps(index.length + n)
+		ctx.chargeSteps(n)
 
 		let marks = 0
 
@@ -1085,16 +1175,39 @@ class WordHost {
 			}
 		}
 
-		const low = upperBound(index, f)
-		const high = upperBound(index, t)
+		const low = index.upperBound(f)
+		const high = index.upperBound(t)
+
+		// The usual edit keeps the paragraph count: its own starts are rewritten and the later ones shift lazily.
+		if (marks === high - low && !index.shared) {
+			ctx.chargeSteps(marks + index.shiftCost(high))
+
+			let k = low
+
+			for (let i = 0; i < n; i++) {
+				if (text.charCodeAt(i) === CR) {
+					index.set(k++, f + i + 1)
+				}
+			}
+
+			index.shift(high, delta)
+
+			return
+		}
+
 		const size = low + marks + (index.length - high)
+
+		ctx.chargeSteps(size)
+
 		const bytes = MACRO_LEDGER_COSTS.arrayBase + INDEX_START_BYTES * size
 
 		this.hold(ctx, bytes)
 
 		const next = new Uint32Array(size)
 
-		next.set(index.subarray(0, low))
+		for (let j = 0; j < low; j++) {
+			next[j] = index.at(j)
+		}
 
 		let k = low
 
@@ -1105,11 +1218,11 @@ class WordHost {
 		}
 
 		for (let j = high; j < index.length; j++) {
-			next[k++] = (index[j] ?? 0) + delta
+			next[k++] = index.at(j) + delta
 		}
 
 		this.drop(MACRO_LEDGER_COSTS.arrayBase + INDEX_START_BYTES * index.length)
-		this.index = next
+		this.index = new ParagraphStarts(next)
 	}
 
 	// Applies run and paragraph formatting to [from, to); text is unchanged. A character format of an empty span does
@@ -1364,8 +1477,9 @@ class Application extends WordObject {
 				const text = sanitizeDisplay(textArg(ctx, value), "status")
 
 				host.statusBar = text
+				host.client.setStatus(text)
 
-				return host.client.call(ctx, { op: "status", text }, () => EMPTY)
+				return EMPTY
 			}
 			// Accepted as no-ops: the values are kept for reading back.
 			case "screenupdating":
@@ -2055,7 +2169,10 @@ class Paragraphs extends WordObject {
 	}
 
 	// The first and last paragraph index, with the index.
-	private span(ctx: MacroNativeContext, fn: (index: Uint32Array, first: number, last: number) => MacroNativeResult): MacroNativeResult {
+	private span(
+		ctx: MacroNativeContext,
+		fn: (index: ParagraphStarts, first: number, last: number) => MacroNativeResult
+	): MacroNativeResult {
 		const host = this.host
 
 		return host.withIndex(ctx, index => {
@@ -2134,22 +2251,22 @@ class Paragraphs extends WordObject {
 	// The paragraphs as they are when the loop starts; each one then follows the loop's own edits.
 	enumerate(ctx: MacroNativeContext): MacroEnumerator {
 		const host = this.host
-		const index = host.paragraphIndex
+		if (this.range.epoch !== host.epoch) {
+			return hostError(STALE_MESSAGE)
+		}
 
-		if (index === undefined || this.range.epoch !== host.epoch) {
+		const index = host.paragraphSnapshot()
+
+		if (index === undefined) {
 			return hostError(STALE_MESSAGE)
 		}
 
 		host.sync(ctx, this.range)
 
-		const { start, end } = this.range
-		const length = host.requireLength()
-		const synced = host.edits
-		const last = end > start ? host.paragraphAt(index, end - 1) : host.paragraphAt(index, start)
-		let k = host.paragraphAt(index, start)
+		const cursor = new ParagraphCursor(host, index, this.range.start, this.range.end)
 
 		return {
-			next: () => (k <= last ? paragraph(ctx, host, index, k++, length, synced) : undefined),
+			next: () => cursor.next(ctx),
 			visit: fn => {
 				fn(this)
 			}
@@ -2157,10 +2274,101 @@ class Paragraphs extends WordObject {
 	}
 }
 
-// Paragraph k of index: a live range over its text and mark as they were after the run's first synced edits (the
-// story then length long), so it follows every later edit.
-function paragraph(ctx: MacroNativeContext, host: WordHost, index: Uint32Array, k: number, length: number, synced: number): Paragraph {
-	const [start, end] = host.paragraphBounds(index, k, length)
+// A For Each over the paragraphs: the paragraph starts when the loop began, and where they are now. While every edit
+// since lay wholly before the next unvisited paragraph (the usual loop edits the paragraph it was handed, or earlier
+// ones) or wholly past the loop's last paragraph, all unvisited starts moved by the same distance: one position
+// follows them, and each paragraph costs O(1) however many edits the loop made. An edit inside the unvisited part
+// pins the map just before it: paragraphs then replay the log from the pin (as any range does), and the pin moves on
+// once the loop has passed every such edit.
+class ParagraphCursor {
+	private readonly host: WordHost
+	private readonly index: ParagraphStarts
+	private readonly epoch: number
+	// The story's length when the loop began, the last paragraph and the end of the loop's paragraphs, all then.
+	private readonly length: number
+	private readonly last: number
+	private readonly regionEnd: number
+	private k: number
+	// A start of the snapshot at or before the next unvisited paragraph, and where it is after the first `seen`
+	// edits: every snapshot position from base on is then position - base + pos.
+	private base: number
+	private pos: number
+	private seen: number
+
+	constructor(host: WordHost, index: ParagraphStarts, start: number, end: number) {
+		this.host = host
+		this.index = index
+		this.epoch = host.epoch
+		this.length = host.requireLength()
+		this.k = host.paragraphAt(index, start)
+		this.last = end > start ? host.paragraphAt(index, end - 1) : this.k
+		this.regionEnd = host.paragraphBounds(index, this.last, this.length)[1]
+		this.base = host.paragraphBounds(index, this.k, this.length)[0]
+		this.pos = this.base
+		this.seen = host.edits
+	}
+
+	next(ctx: MacroNativeContext): Paragraph | undefined {
+		const host = this.host
+
+		if (host.epoch !== this.epoch) {
+			return hostError(STALE_MESSAGE)
+		}
+
+		if (this.k > this.last) {
+			return undefined
+		}
+
+		const [start, end] = host.paragraphBounds(this.index, this.k++, this.length)
+		const synced = this.follow(ctx, start)
+		const from = start - this.base + this.pos
+		const to = end - this.base + this.pos
+
+		// Followed to the last edit: the next paragraph starts where this one ends.
+		if (synced === host.edits) {
+			this.base = end
+			this.pos = to
+		}
+
+		return paragraph(ctx, host, from, to, synced)
+	}
+
+	// Moves base to start (a later snapshot start), following the edits since seen while they keep every position
+	// from start to the loop's end moving as one; stops before the first edit that does not. The edits followed.
+	private follow(ctx: MacroNativeContext, start: number): number {
+		const log = this.host.editLog
+		let pos = start - this.base + this.pos
+		let end = this.regionEnd - this.base + this.pos
+		let i = this.seen * 3
+
+		for (; i < log.length; i += 3) {
+			const f = log[i] ?? 0
+			const t = log[i + 1] ?? 0
+			const delta = (log[i + 2] ?? 0) - (t - f)
+
+			// Wholly before: everything from pos on moves by delta (an insertion at pos lands before it, as a range's
+			// start would have it).
+			if (t <= pos) {
+				pos += delta
+				end += delta
+			} else if (f < end) {
+				break
+			}
+
+			// Otherwise wholly past the loop's last paragraph, which ends at or before f: nothing moves.
+		}
+
+		ctx.chargeSteps(i / 3 - this.seen + 1)
+		this.base = start
+		this.pos = pos
+		this.seen = i / 3
+
+		return this.seen
+	}
+}
+
+// A paragraph over [start, end) as the run's first synced edits left the story, so it follows every later edit.
+function paragraph(ctx: MacroNativeContext, host: WordHost, start: number, end: number, synced: number): Paragraph {
 	const extent = host.range(ctx, start, end)
 
 	extent.synced = synced
@@ -2170,8 +2378,10 @@ function paragraph(ctx: MacroNativeContext, host: WordHost, index: Uint32Array, 
 }
 
 // Paragraph k of the index as it is now.
-function currentParagraph(ctx: MacroNativeContext, host: WordHost, index: Uint32Array, k: number): Paragraph {
-	return paragraph(ctx, host, index, k, host.requireLength(), host.edits)
+function currentParagraph(ctx: MacroNativeContext, host: WordHost, index: ParagraphStarts, k: number): Paragraph {
+	const [start, end] = host.paragraphBounds(index, k, host.requireLength())
+
+	return paragraph(ctx, host, start, end, host.edits)
 }
 
 class Paragraph extends WordObject {

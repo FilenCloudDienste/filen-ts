@@ -87,6 +87,42 @@ const BINARY_OPS: ReadonlyMap<BinaryOperator, number> = new Map<BinaryOperator, 
 	["imp", OP.IMP]
 ])
 
+// The opcode of a binary operator with a Variant operand: +, - and * widen instead of overflowing.
+function variantOp(op: number): number {
+	switch (op) {
+		case OP.ADD:
+			return OP.ADD_VARIANT
+		case OP.SUB:
+			return OP.SUB_VARIANT
+		case OP.MUL:
+			return OP.MUL_VARIANT
+		default:
+			return op
+	}
+}
+
+// Host globals (lower case) whose result has a declared type other than Variant: the conversion functions but CVar
+// and CDec, Asc, LBound, UBound and RGB. Every other function result counts as a Variant.
+const TYPED_GLOBALS: ReadonlySet<string> = new Set([
+	"cbool",
+	"cbyte",
+	"ccur",
+	"cdate",
+	"cdbl",
+	"cint",
+	"clng",
+	"clnglong",
+	"clngptr",
+	"csng",
+	"cstr",
+	"asc",
+	"ascb",
+	"ascw",
+	"lbound",
+	"ubound",
+	"rgb"
+])
+
 const COMPARISON_OPS: ReadonlyMap<string, number> = new Map([
 	["=", OP.EQ],
 	["<>", OP.NE],
@@ -821,6 +857,101 @@ class ProcedureCompiler {
 		}
 	}
 
+	// Whether e has a declared type other than Variant (MS-VBAL 5.6.9.3: arithmetic on a Variant operand widens past
+	// the range of its value type, on typed operands it overflows): literals, constants, typed variables and array
+	// elements, typed Function results, the typed conversion functions, and operators on typed operands. Anything
+	// else, late-bound members included, is a Variant. Only called for expressions already compiled, so every name
+	// here resolved once without error; walks unary and left-deep binary chains without recursion.
+	private isTyped(expr: Expr): boolean {
+		let e = expr
+
+		for (;;) {
+			switch (e.type) {
+				case "number":
+				case "string":
+				case "date":
+					return true
+				case "constant":
+					return e.value === "true" || e.value === "false"
+				case "paren":
+					e = e.expr
+					break
+				case "unary":
+					e = e.operand
+					break
+				case "binary": {
+					let left: Expr = e
+
+					while (left.type === "binary") {
+						if (!this.isTyped(left.right)) {
+							return false
+						}
+
+						left = left.left
+					}
+
+					e = left
+					break
+				}
+				case "ident":
+					return this.isReturnName(e.key) ? this.typedDesc(this.proc.returnType) : this.typedBinding(this.resolveName(e.key, e))
+				case "member": {
+					const binding = this.qualified(e)
+
+					return binding !== undefined && this.typedBinding(binding)
+				}
+				case "index": {
+					const target = e.target
+
+					if (target.type === "ident") {
+						if (this.isReturnName(target.key)) {
+							return this.typedDesc(this.proc.returnType)
+						}
+
+						return this.typedBinding(this.resolveName(target.key, target))
+					}
+
+					if (target.type === "member") {
+						const binding = this.qualified(target)
+
+						return binding !== undefined && this.typedBinding(binding)
+					}
+
+					return false
+				}
+				default:
+					return false
+			}
+		}
+	}
+
+	private typedBinding(binding: Binding): boolean {
+		switch (binding.kind) {
+			case "var":
+				return this.typedDesc(binding.type)
+			case "constant":
+				return binding.value.type !== "empty" && binding.value.type !== "null"
+			case "procedures": {
+				const proc = binding.group.callable ?? binding.group.get
+
+				return proc?.resolved === true && this.typedDesc(proc.returnType)
+			}
+			case "global":
+				return TYPED_GLOBALS.has(binding.key)
+			default:
+				return false
+		}
+	}
+
+	// A declared scalar type other than Variant: an array of typed elements counts by its element type. An object,
+	// class or Type value is not typed: an operator reads its default member (Item of a Dictionary or Collection,
+	// Value of a Range), which is a Variant, and so is an element read through `d(key)`.
+	private typedDesc(type: number): boolean {
+		const desc = this.project.types[type]
+
+		return desc !== undefined && desc.base !== "variant" && desc.base !== "object" && desc.base !== "class" && desc.base !== "udt"
+	}
+
 	private exprInner(e: Expr): void {
 		switch (e.type) {
 			case "number":
@@ -867,8 +998,10 @@ class ProcedureCompiler {
 				} else {
 					this.expr(e.operand)
 
-					if (e.op !== "+") {
-						this.emit(e.op === "-" ? OP.NEG : OP.NOT)
+					if (e.op === "-") {
+						this.emit(this.isTyped(e.operand) ? OP.NEG : OP.NEG_VARIANT)
+					} else if (e.op === "not") {
+						this.emit(OP.NOT)
 					}
 				}
 
@@ -886,6 +1019,9 @@ class ProcedureCompiler {
 
 				this.expr(left)
 
+				// Whether the operand so far has a declared type other than Variant: +, - and * on a Variant widen.
+				let typed = this.isTyped(left)
+
 				for (let i = chain.length - 1; i >= 0; i--) {
 					const binary = chain[i]!
 
@@ -897,7 +1033,10 @@ class ProcedureCompiler {
 						this.fail("Expected expression", binary)
 					}
 
-					this.emit(op)
+					const both = typed && this.isTyped(binary.right)
+
+					this.emit(both ? op : variantOp(op))
+					typed = both
 				}
 
 				break

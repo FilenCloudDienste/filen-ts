@@ -244,6 +244,52 @@ describe("presentation clipboard: slides with their source formatting", () => {
 		expect(await danglingReferences(bytes)).toEqual([])
 	})
 
+	it("writes the pasted master's layout list as the Slide Master view left it, in the save that adds it and after", async () => {
+		const from = await driveSession(source(), "pptx")
+		const to = await driveSession(destination(), "pptx")
+		const [, second] = from.session.deck.slides as [SlideRef, SlideRef]
+
+		await viewCapability.render(from.context, [second])
+		await pasted(to, await copied(from, [second]), 0)
+
+		const deck = to.session.deck
+		const master = deck.masters[1] as SlideRef
+		const used = new Set(deck.slides.map(ref => deck.nodes.get(ref)?.parent))
+		const spare = deck.layouts.find(ref => deck.nodes.get(ref)?.parent === master && !used.has(ref))
+
+		expect(spare).toBeDefined()
+		expect(await to.command({ family: "slide", kind: "deleteLayout", layout: spare as SlideRef })).toMatchObject({ ok: true })
+		expect(await to.command({ family: "slide", kind: "addLayout", master, name: "Added" })).toMatchObject({ ok: true })
+
+		const uniqueIds = (bytes: Uint8Array): boolean => {
+			const files = unzipSync(bytes)
+			const all = Object.entries(files)
+				.filter(([name]) => name === "ppt/presentation.xml" || /^ppt\/slideMasters\/[^/]+\.xml$/u.test(name))
+				.flatMap(([, data]) => [...strFromU8(data).matchAll(/<p:sld(?:Master|Layout)Id id="(\d+)"/gu)].map(match => match[1]))
+
+			return new Set(all).size === all.length
+		}
+		const layoutNames = async (bytes: Uint8Array): Promise<(string | undefined)[]> => {
+			const back = await openDeck(bytes)
+
+			return back.deck.layouts.map(ref => back.deck.nodes.get(ref)?.name)
+		}
+		const first = await saved(to)
+
+		expect(await danglingReferences(first)).toEqual([])
+		expect(named(first, /^ppt\/slideLayouts\/slideLayout\d+\.xml$/u)).toHaveLength(3)
+		expect(await layoutNames(first)).toEqual(["Title Only", "Title and Content", "Added"])
+		expect(uniqueIds(first)).toBe(true)
+
+		expect(await to.command({ family: "slide", kind: "addLayout", master, name: "Later" })).toMatchObject({ ok: true })
+
+		const again = await saved(to)
+
+		expect(await danglingReferences(again)).toEqual([])
+		expect(await layoutNames(again)).toEqual(["Title Only", "Title and Content", "Added", "Later"])
+		expect(uniqueIds(again)).toBe(true)
+	})
+
 	it("refuses a paste whose slide's master the designs lack", () => {
 		const slide: ImportedSlide = { parts: [], layout: {} }
 

@@ -14,7 +14,8 @@ import {
 	SCOPE_PROBE,
 	scopeGone,
 	scopeProblems,
-	selfNavigationVerdict
+	selfNavigationVerdict,
+	watchOpeners
 } from "../../scripts/ci/e2e/macroSandbox.ts"
 import { CHANNELS } from "../shared/channels.ts"
 
@@ -217,5 +218,79 @@ describe("e2e macro sandbox probes", () => {
 			"300\t4\t2026-12-19T10:01:00Z\tmsedge.exe\tC:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
 		])
 		expect(openersStarted(after, after)).toEqual([])
+	})
+
+	it("finds Linux openers by the 15-character task names ps shows for them", () => {
+		const after = [
+			"  400     1 Fri Dec 19 10:01:00 2026 sensible-browse",
+			"  401     1 Fri Dec 19 10:01:00 2026 chromium-browse",
+			"  402     1 Fri Dec 19 10:01:00 2026 gnome-www-brows",
+			"  403     1 Fri Dec 19 10:01:00 2026 x-www-browser",
+			"  404     1 Fri Dec 19 10:01:00 2026 chromium",
+			"  405     1 Fri Dec 19 10:01:00 2026 xdg-open",
+			"  406     1 Fri Dec 19 10:01:00 2026 chromium-helper",
+			"  407     1 Fri Dec 19 10:01:00 2026 sensible-editor"
+		].join("\n")
+
+		expect(openersStarted("", after)).toEqual(
+			after
+				.split("\n")
+				.slice(0, 6)
+				.map(line => line.trim())
+		)
+	})
+
+	it("sees an opener that exits between the act and the window's end, once however many samples show it", async () => {
+		const before = "  100     1 Fri Dec 19 10:00:00 2026 filen"
+		const opener = "  500     1 Fri Dec 19 10:01:00 2026 xdg-open"
+		const browser = "  501     1 Fri Dec 19 10:01:01 2026 firefox"
+		const tables = [before, `${before}\n${opener}`, `${before}\n${opener}`, before]
+		let reads = 0
+		const watch = watchOpeners(
+			before,
+			async () => {
+				reads++
+
+				return tables[reads - 1] ?? `${before}\n${browser}`
+			},
+			1
+		)
+
+		await new Promise(resolve => {
+			setTimeout(resolve, 50)
+		})
+
+		const started = await watch.stop()
+
+		expect(reads).toBeGreaterThan(tables.length)
+		expect(started).toEqual([opener.trim(), browser.trim()])
+	})
+
+	it("takes a last sample on stop and answers nothing when no opener ran", async () => {
+		let reads = 0
+		const watch = watchOpeners(
+			"a",
+			async () => {
+				reads++
+
+				return "a"
+			},
+			60_000
+		)
+
+		expect(await watch.stop()).toEqual([])
+		expect(reads).toBe(2)
+	})
+
+	it("fails the stop when a sample failed", async () => {
+		const watch = watchOpeners(
+			"",
+			async () => {
+				throw new Error("ps failed")
+			},
+			1
+		)
+
+		await expect(watch.stop()).rejects.toThrow("ps failed")
 	})
 })

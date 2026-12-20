@@ -273,7 +273,7 @@ function trendGeneral(value: number): string {
 	if (magnitude < 1e-4 || magnitude >= 1e10)
 		return value
 			.toExponential(3)
-			.replace(/\.?0+e/, "E")
+			.replace(/\.?0*e/, "E")
 			.replace(/E([+-])(\d)$/, "E$10$2")
 
 	const decimals = magnitude >= 1 ? Math.max(0, 4 - Math.floor(Math.log10(magnitude))) : 4

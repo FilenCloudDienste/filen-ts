@@ -11,6 +11,7 @@ import {
 } from "prosemirror-state"
 import type { Mappable } from "prosemirror-transform"
 import type { DocxEditContext } from "../edit/context"
+import { registerSelection } from "../edit/jsonIds"
 import { markCommand } from "../edit/invariants/index"
 import type { DocumentCommandContext } from "../edit/registry"
 import { NO_SOURCE, docxSchema } from "../edit/schema"
@@ -124,7 +125,7 @@ class DrawingsBookmark implements SelectionBookmark {
 	}
 }
 
-Selection.jsonID("docxDrawings", DrawingsSelection)
+registerSelection("docxDrawings", DrawingsSelection)
 
 // The selection of the drawings at `positions` (a node selection for one); undefined for none.
 export function drawingsSelection(doc: Node, positions: readonly number[]): Selection | undefined {

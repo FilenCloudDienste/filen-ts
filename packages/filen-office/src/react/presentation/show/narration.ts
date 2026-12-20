@@ -62,7 +62,9 @@ export class NarrationRecorder {
 	private stopped = false
 	private next = 0
 	private readonly pending = new Set<Promise<void>>()
-	private readonly takes = new Map<SlideRef, NarrationTake & { readonly order: number }>()
+	private readonly takes = new Map<SlideRef, NarrationTake>()
+	// Per slide, the order of its latest segment that ended.
+	private readonly latest = new Map<SlideRef, number>()
 	private readonly stream: TakeStream
 	private readonly make: MakeRecorder
 	// The recorder's type, and the takes' (without its codecs).
@@ -165,6 +167,7 @@ export class NarrationRecorder {
 		}
 
 		this.takes.clear()
+		this.latest.clear()
 		this.release()
 	}
 
@@ -195,7 +198,16 @@ export class NarrationRecorder {
 				},
 				{ once: true }
 			)
-			recorder.addEventListener("error", resolve, { once: true })
+			// A recorder that failed records nothing: the visit still decides the slide's take (none).
+			recorder.addEventListener(
+				"error",
+				() => {
+					segment.discarded = true
+					this.keep(segment)
+					resolve()
+				},
+				{ once: true }
+			)
 		})
 
 		this.pending.add(done)
@@ -221,19 +233,23 @@ export class NarrationRecorder {
 		if (segment.recorder.state !== "inactive") segment.recorder.stop()
 	}
 
+	// A segment ended: as the slide's latest visit it decides the slide's take, kept or (repeated, too short, empty)
+	// none, so an earlier visit's take never outlives a later one.
 	private keep(segment: Segment): void {
-		if (segment.discarded || segment.held < MIN_TAKE_MS || segment.chunks.length === 0) return
+		// Takes stop in the order they were made; a later visit wins whatever order their events come in.
+		if ((this.latest.get(segment.slide) ?? -1) > segment.order) return
 
-		const prior = this.takes.get(segment.slide)
+		this.latest.set(segment.slide, segment.order)
 
-		// Takes stop in the order they were made; a later visit's take wins whatever order their events come in.
-		if (prior !== undefined && prior.order > segment.order) return
-
-		const blob = new Blob(segment.chunks, { type: this.type })
+		const blob =
+			segment.discarded || segment.held < MIN_TAKE_MS || segment.chunks.length === 0
+				? undefined
+				: new Blob(segment.chunks, { type: this.type })
 
 		segment.chunks.length = 0
 
-		if (blob.size > 0) this.takes.set(segment.slide, { blob, durationMs: Math.round(segment.held), order: segment.order })
+		if (blob !== undefined && blob.size > 0) this.takes.set(segment.slide, { blob, durationMs: Math.round(segment.held) })
+		else this.takes.delete(segment.slide)
 	}
 }
 

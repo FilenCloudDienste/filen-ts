@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { FormulaEngine, type EngineSheet } from "../core/sheet/formula/index"
 import { engineCellFormula } from "../core/sheet/refs/formulaRefs"
+import { budget } from "./timing"
 
 // The app's statistics, matrix, array-shaping, text, conversion and information functions against each function's
 // page on support.microsoft.com (cited by the test): the page's examples, then its stated errors and edges.
@@ -99,7 +100,7 @@ describe("BINOM.DIST.RANGE", () => {
 		)
 
 		expect(answers).toEqual(["!#NUM!", "!#NUM!", "!#NUM!", "!#NUM!"])
-		expect(performance.now() - started).toBeLessThan(1_000)
+		expect(performance.now() - started).toBeLessThan(budget(1_000))
 	})
 
 	it("sums a large trial count within the precision it keeps", () => {
@@ -108,7 +109,7 @@ describe("BINOM.DIST.RANGE", () => {
 
 		expect(whole).toBeCloseTo(1, 5)
 		expect(lower).toBeCloseTo(0.5, 4)
-		expect(performance.now() - started).toBeLessThan(1_000)
+		expect(performance.now() - started).toBeLessThan(budget(1_000))
 	})
 })
 

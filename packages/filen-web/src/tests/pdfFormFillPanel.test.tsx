@@ -70,6 +70,7 @@ function widget(id: number): PdfWidgetSummary {
 		value: "",
 		selected: [],
 		onState: null,
+		exportValue: null,
 		options: [],
 		maxLength: 0,
 		readOnly: false,

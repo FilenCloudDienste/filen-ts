@@ -355,6 +355,8 @@ function DocxViewerBody({ item, alt, variant, editing, canSaveCopy, onOpenFile }
 									onDirtyChange={editing.onDirtyChange}
 									saveRef={editing.saveRef}
 									onAutosave={editing.onAutosave}
+									// [Keep changes] after a macro run stores the file through it.
+									requestSave={editing.requestSave}
 									viewer={() => viewer}
 									template={format === "odt" ? template : undefined}
 								/>

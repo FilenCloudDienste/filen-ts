@@ -86,6 +86,45 @@ export function linkDestination(form: LinkForm, pageCount: number, bookmarks: re
 	}
 }
 
+// The most bookmarks the dialog's list offers at once: an outline may hold far more, and a plain list mounts every
+// entry. The filter field reaches the rest.
+export const LINK_BOOKMARK_LIMIT = 1000
+
+export interface LinkBookmarkChoice {
+	readonly item: PdfOutlineItem
+	// Its place in the flattened outline.
+	readonly index: number
+}
+
+// The bookmarks a link may go to (those with a destination) whose title holds `filter` (any case): the first
+// LINK_BOOKMARK_LIMIT of them, how many more match, and how many there are in all.
+export function linkBookmarkChoices(
+	bookmarks: readonly PdfOutlineItem[],
+	filter: string
+): {
+	readonly choices: readonly LinkBookmarkChoice[]
+	readonly more: number
+	readonly total: number
+} {
+	const needle = filter.trim().toLocaleLowerCase()
+	const choices: LinkBookmarkChoice[] = []
+	let more = 0
+	let total = 0
+
+	for (const [index, item] of bookmarks.entries()) {
+		if (item.dest === null) continue
+
+		total++
+
+		if (needle !== "" && !item.title.toLocaleLowerCase().includes(needle)) continue
+
+		if (choices.length < LINK_BOOKMARK_LIMIT) choices.push({ item, index })
+		else more++
+	}
+
+	return { choices, more, total }
+}
+
 // A link moved by `dx`, `dy` (page space), kept on the page.
 export function movedLinkRect(rect: PdfRect, dx: number, dy: number, box: PdfRect): PdfRect {
 	const width = rect[2] - rect[0]

@@ -4,13 +4,16 @@ import {
 	MAX_UTTERANCE_CHARS,
 	browserSpeechEngine,
 	createDocxReadAloud,
+	localVoice,
 	utterancePieces,
+	VOICES_WAIT_MS,
+	type ReadAloudEnd,
 	type ReadAloudEngine
 } from "@/features/preview/components/docxReadAloud.logic"
 
 function fakeEngine() {
 	const spoken: { text: string; language: string | undefined }[] = []
-	let pending: (() => void) | undefined = undefined
+	let pending: ((end: ReadAloudEnd) => void) | undefined = undefined
 	let cancels = 0
 	const engine: ReadAloudEngine = {
 		speak: (text, language, done) => {
@@ -33,7 +36,7 @@ function fakeEngine() {
 			const done = pending
 
 			pending = undefined
-			done?.()
+			done?.("ended")
 		}
 	}
 }
@@ -103,7 +106,7 @@ describe("read aloud", () => {
 
 		readAloud.start([paragraph("New one"), paragraph("New two")].values())
 		// The cancelled utterance's end, reported late by the engine.
-		oldDone?.()
+		oldDone?.("ended")
 
 		expect(fake.cancels()).toBe(1)
 		expect(readAloud.get()).toBe(true)
@@ -117,19 +120,61 @@ describe("read aloud", () => {
 	})
 })
 
+describe("voices", () => {
+	const voice = (lang: string, localService: boolean, isDefault = false) => ({ lang, localService, default: isDefault })
+	const GOOGLE_DE = voice("de-DE", false)
+	const EN_US = voice("en-US", true, true)
+	const DE_AT = voice("de_AT", true)
+
+	it("reads with a voice on the device only: the language's, its primary language's, else the default", () => {
+		expect(localVoice([GOOGLE_DE, EN_US], "de-DE")).toBe(EN_US)
+		expect(localVoice([GOOGLE_DE, EN_US, DE_AT], "de-DE")).toBe(DE_AT)
+		expect(localVoice([GOOGLE_DE, voice("de-DE", true), DE_AT], "de-de")).toEqual(voice("de-DE", true))
+		expect(localVoice([EN_US], undefined)).toBe(EN_US)
+		expect(localVoice([GOOGLE_DE], "de-DE")).toBeUndefined()
+		expect(localVoice([EN_US].slice(1), undefined)).toBeUndefined()
+	})
+
+	it("stops reading where the device has no voice, and says so", () => {
+		const onNoVoice = vi.fn()
+		const engine: ReadAloudEngine = {
+			speak: (_text, _language, done) => {
+				done("noVoice")
+			},
+			cancel: vi.fn()
+		}
+		const readAloud = createDocxReadAloud(engine, onNoVoice)
+
+		readAloud.start([paragraph("One"), paragraph("Two")].values())
+		expect(readAloud.get()).toBe(false)
+		expect(onNoVoice).toHaveBeenCalledOnce()
+	})
+})
+
 describe("browser speech engine", () => {
 	afterEach(() => {
 		vi.unstubAllGlobals()
+		vi.useRealTimers()
 	})
 
-	it("calls done once for an utterance cancelled while speaking (error then end)", () => {
-		const queued: { onend: (() => void) | null; onerror: (() => void) | null; lang: string }[] = []
+	interface Utterance {
+		onend: (() => void) | null
+		onerror: (() => void) | null
+		lang: string
+		voice: unknown
+		readonly text: string
+	}
+
+	function stubSpeech(voices: () => { lang: string; localService: boolean; default: boolean }[]) {
+		const queued: Utterance[] = []
+		const listeners = new Set<() => void>()
 		let cancels = 0
 
-		class Utterance {
+		class FakeUtterance implements Utterance {
 			onend: (() => void) | null = null
 			onerror: (() => void) | null = null
 			lang = ""
+			voice: unknown = null
 			readonly text: string
 
 			constructor(text: string) {
@@ -137,9 +182,16 @@ describe("browser speech engine", () => {
 			}
 		}
 
-		vi.stubGlobal("SpeechSynthesisUtterance", Utterance)
+		vi.stubGlobal("SpeechSynthesisUtterance", FakeUtterance)
 		vi.stubGlobal("window", {
 			speechSynthesis: {
+				getVoices: voices,
+				addEventListener: (_type: string, listener: () => void) => {
+					listeners.add(listener)
+				},
+				removeEventListener: (_type: string, listener: () => void) => {
+					listeners.delete(listener)
+				},
 				speak: (utterance: Utterance) => {
 					queued.push(utterance)
 				},
@@ -149,6 +201,18 @@ describe("browser speech engine", () => {
 			}
 		})
 
+		return {
+			queued,
+			cancels: () => cancels,
+			listeners: () => listeners.size,
+			voicesChanged: () => {
+				for (const listener of [...listeners]) listener()
+			}
+		}
+	}
+
+	it("calls done once for an utterance cancelled while speaking (error then end)", () => {
+		const speech = stubSpeech(() => [{ lang: "en-GB", localService: true, default: true }])
 		const engine = browserSpeechEngine()
 		let done = 0
 
@@ -156,11 +220,71 @@ describe("browser speech engine", () => {
 		engine?.speak("Hello", "en-GB", () => {
 			done += 1
 		})
-		expect(queued[0]?.lang).toBe("en-GB")
+		expect(speech.queued[0]?.lang).toBe("en-GB")
 		engine?.cancel()
-		expect(cancels).toBe(1)
-		queued[0]?.onerror?.()
-		queued[0]?.onend?.()
+		expect(speech.cancels()).toBe(1)
+		speech.queued[0]?.onerror?.()
+		speech.queued[0]?.onend?.()
 		expect(done).toBe(1)
+	})
+
+	it("sets a voice on the device, never leaving the choice to the browser, and speaks nothing without one", () => {
+		const remote = { lang: "de-DE", localService: false, default: false }
+		const local = { lang: "en-US", localService: true, default: true }
+		const speech = stubSpeech(() => [remote, local])
+		const engine = browserSpeechEngine()
+		const ends: ReadAloudEnd[] = []
+
+		engine?.speak("Hallo", "de-DE", end => ends.push(end))
+		expect(speech.queued[0]?.voice).toBe(local)
+
+		const remoteOnly = stubSpeech(() => [remote])
+
+		browserSpeechEngine()?.speak("Hallo", "de-DE", end => ends.push(end))
+		expect(remoteOnly.queued).toHaveLength(0)
+		expect(ends).toEqual(["noVoice"])
+	})
+
+	it("waits for the voice list the browser loads later", () => {
+		vi.useFakeTimers()
+
+		let voices: { lang: string; localService: boolean; default: boolean }[] = []
+		const speech = stubSpeech(() => voices)
+		const engine = browserSpeechEngine()
+		const ends: ReadAloudEnd[] = []
+
+		engine?.speak("Hello", "en-US", end => ends.push(end))
+		expect(speech.queued).toHaveLength(0)
+		voices = [{ lang: "en-US", localService: true, default: true }]
+		speech.voicesChanged()
+		expect(speech.queued[0]?.voice).toBe(voices[0])
+
+		// A list that never comes: nothing is spoken once the wait is over.
+		voices = []
+
+		const none = stubSpeech(() => voices)
+
+		browserSpeechEngine()?.speak("Hello", "en-US", end => ends.push(end))
+		vi.advanceTimersByTime(VOICES_WAIT_MS)
+		expect(none.queued).toHaveLength(0)
+		expect(ends).toEqual(["noVoice"])
+	})
+
+	it("leaves no listener on the browser's speech engine once a voice list is read", () => {
+		vi.useFakeTimers()
+
+		let voices: { lang: string; localService: boolean; default: boolean }[] = []
+		const speech = stubSpeech(() => voices)
+		const engine = browserSpeechEngine()
+
+		expect(speech.listeners()).toBe(0)
+		engine?.speak("Hello", "en-US", () => undefined)
+		expect(speech.listeners()).toBe(1)
+		voices = [{ lang: "en-US", localService: true, default: true }]
+		speech.voicesChanged()
+		expect(speech.listeners()).toBe(0)
+		engine?.speak("Again", "en-US", () => undefined)
+		expect(speech.listeners()).toBe(0)
+		expect(speech.queued).toHaveLength(2)
 	})
 })

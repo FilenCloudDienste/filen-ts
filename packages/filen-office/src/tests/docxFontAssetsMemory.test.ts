@@ -20,6 +20,11 @@ async function readFonts(location: string, shared: boolean): Promise<number> {
 	return font.byteLength
 }
 
+// One read of `assets`, let go once it returns.
+async function readOnce(assets: ReturnType<typeof fetchFontAssets>): Promise<number> {
+	return (await assets.read("carlito/Carlito-Regular.ttf")).byteLength
+}
+
 type Response = { readonly ok: boolean; readonly status: number; arrayBuffer(): Promise<ArrayBuffer> }
 
 // A counted fetch answering small fonts, or the given responses in order.
@@ -115,6 +120,23 @@ describe("fetchFontAssets", () => {
 
 		expect(first).not.toBe(second)
 		expect(first.buffer).not.toBe(second.buffer)
+	})
+
+	it("keeps nothing of a file for assets that do not cache, however long they are held", async () => {
+		stubFetch()
+
+		// Held for the page's life, as a module's own assets are.
+		const assets = fetchFontAssets("/uncached/", { cache: false })
+		const before = await liveHeap()
+
+		expect(await readOnce(assets)).toBe(FONT_BYTES)
+		expect(((await liveHeap()) - before) / MiB).toBeLessThan(1)
+
+		const fetcher = countedFetch()
+
+		await assets.read(FILE)
+		await assets.read(FILE)
+		expect(fetcher).toHaveBeenCalledTimes(2)
 	})
 
 	it("throws for a file the location does not serve", async () => {

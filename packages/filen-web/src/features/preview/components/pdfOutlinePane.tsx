@@ -15,6 +15,7 @@ import { useBindings } from "@/lib/keymap/registry"
 import { isMacPlatform } from "@/lib/keymap/kbd.logic"
 import { isPdfDeleteKey } from "@/features/pdf/tools/toolKeys.logic"
 import {
+	carryOutlineState,
 	currentSection,
 	hasChildren,
 	outlineAddPlace,
@@ -24,6 +25,7 @@ import {
 	rowsToResolve,
 	visibleRows,
 	type OutlineDirection,
+	type OutlineEdit,
 	type OutlineKey
 } from "@/features/preview/lib/pdfOutline.logic"
 
@@ -115,6 +117,15 @@ export interface PdfOutlineEditor {
 
 const NO_COLLAPSED: ReadonlySet<number> = new Set()
 
+// The focused and the collapsed items of the outline they were taken in, and the last edit sent from the pane, which
+// the next outline read is followed through (an edited outline's indexes are others).
+interface TreeState {
+	readonly outline: readonly PdfOutlineItem[]
+	readonly focused: number
+	readonly collapsed: ReadonlySet<number>
+	readonly edit: OutlineEdit | null
+}
+
 export interface PdfOutlinePaneProps {
 	readonly document: PdfDomDocument
 	readonly outline: readonly PdfOutlineItem[]
@@ -132,13 +143,22 @@ export function PdfOutlinePane({ document, outline, page, onGo, onClose, editor,
 	const { t } = useTranslation("preview")
 	const bindings = useBindings()
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
-	// The collapsed items of the outline they were collapsed in (an edited outline's indexes are others).
-	const [fold, setFold] = useState<{ readonly outline: readonly PdfOutlineItem[]; readonly collapsed: ReadonlySet<number> }>(() => ({
-		outline,
-		collapsed: NO_COLLAPSED
-	}))
-	const collapsed = fold.outline === outline ? fold.collapsed : NO_COLLAPSED
-	const [focused, setFocused] = useState(0)
+	const [stored, setTree] = useState<TreeState>(() => ({ outline, focused: 0, collapsed: NO_COLLAPSED, edit: null }))
+	let tree = stored
+
+	// A new outline (an edit, an undo, a relaid book): the state carried over once, as it is read.
+	if (stored.outline !== outline) {
+		tree = { outline, ...carryOutlineState(stored.outline, outline, stored.focused, stored.collapsed, stored.edit), edit: null }
+		setTree(tree)
+	}
+
+	const { focused, collapsed } = tree
+	const setFocused = (index: number): void => {
+		setTree(current => ({ ...current, focused: index }))
+	}
+	const sent = (edit: OutlineEdit): void => {
+		setTree(current => ({ ...current, edit }))
+	}
 	// The Add or Rename dialog open.
 	const [prompt, setPrompt] = useState<{ readonly kind: "add" } | { readonly kind: "rename"; readonly index: number } | null>(null)
 	const resolved = resolvedOf(document, outline)
@@ -174,6 +194,21 @@ export function PdfOutlinePane({ document, outline, page, onGo, onClose, editor,
 		})
 	}, [document, outline, rows, first, last, resolved])
 
+	// Rows are keyed by index, so after an edit the row element holding the keyboard focus can show another item: the
+	// focus goes to the row of the item followed (the one moved or added, the row after one deleted).
+	useEffect(() => {
+		const active = globalThis.document.activeElement
+
+		if (!(active instanceof HTMLElement) || scrollElement === null || !scrollElement.contains(active)) return
+
+		const item = active.dataset["item"]
+
+		if (item === undefined || item === String(focused)) return
+
+		list.handle.scrollToIndex(Math.max(0, rows.indexOf(focused)))
+		focusWhenMounted(list.handle, () => scrollElement.querySelector<HTMLElement>(`[data-item="${String(focused)}"]`), 3)
+	}, [outline, focused, rows, scrollElement, list.handle])
+
 	const go = (index: number): void => {
 		const dest = outline[index]?.dest ?? null
 
@@ -189,7 +224,7 @@ export function PdfOutlinePane({ document, outline, page, onGo, onClose, editor,
 
 		if (!next.delete(index)) next.add(index)
 
-		setFold({ outline, collapsed: next })
+		setTree(current => ({ ...current, collapsed: next }))
 	}
 
 	const focusedItem = outline[focused]
@@ -197,19 +232,28 @@ export function PdfOutlinePane({ document, outline, page, onGo, onClose, editor,
 	const move = (direction: OutlineDirection): void => {
 		const args = outlineMove(outline, focused, direction)
 
-		if (editor !== undefined && args !== null) editor.run("outline.move", args)
+		if (editor === undefined || args === null) return
+
+		sent({ kind: "move", path: args.path, title: args.was, parent: args.parent, index: args.index })
+		editor.run("outline.move", args)
 	}
 
 	const remove = (): void => {
 		if (editor !== undefined && focusedItem !== undefined) {
-			editor.run("outline.delete", { path: outlinePath(outline, focused), was: focusedItem.title })
+			const path = outlinePath(outline, focused)
+
+			sent({ kind: "delete", path })
+			editor.run("outline.delete", { path, was: focusedItem.title })
 		}
 	}
 
 	const submitPrompt = (title: string): void => {
 		if (editor !== undefined && prompt !== null) {
 			if (prompt.kind === "add") {
-				editor.run("outline.add", { ...outlineAddPlace(outline, outline.length === 0 ? null : focused), title, page: page - 1 })
+				const place = outlineAddPlace(outline, outline.length === 0 ? null : focused)
+
+				sent({ kind: "add", title, ...place })
+				editor.run("outline.add", { ...place, title, page: page - 1 })
 			} else {
 				const item = outline[prompt.index]
 

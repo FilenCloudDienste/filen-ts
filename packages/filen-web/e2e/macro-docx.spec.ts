@@ -4,6 +4,7 @@ import { test, expect } from "./fixtures"
 import { LAZY_VIEWER_TIMEOUT_MS, LIVE_WRITE_TIMEOUT_MS, uploadFiles, withScratchDirectory } from "./helpers/listing"
 import { trackCspViolations } from "./helpers/csp"
 import { preview } from "@/locales/en/preview"
+import { macroDescriptor, macroBannerDisabled, macroRunConfirm } from "./helpers/macroText"
 
 // Macros in a Word document (.docm): the banner says the document has them and runs nothing; View code lists the
 // project; enabling runs nothing either, whatever the project's auto-run procedures (Document_Open, AutoOpen,
@@ -43,7 +44,7 @@ function pageText(page: Page, text: string): Locator {
 }
 
 function banner(page: Page): Locator {
-	return page.getByRole("region", { name: "Macros", exact: true })
+	return page.getByRole("region", { name: preview.previewOfficeMacroBannerLabel, exact: true })
 }
 
 async function openDocument(page: Page, listbox: Locator, name: string): Promise<void> {
@@ -67,14 +68,14 @@ async function openDocument(page: Page, listbox: Locator, name: string): Promise
 }
 
 async function enableMacros(page: Page): Promise<void> {
-	await banner(page).getByRole("button", { name: "Enable…" }).click()
+	await banner(page).getByRole("button", { name: preview.previewOfficeMacroEnable }).click()
 
-	const dialog = page.getByRole("dialog").filter({ hasText: "Macros run in a sandbox" })
+	const dialog = page.getByRole("dialog").filter({ hasText: preview.previewOfficeMacroConsentBody })
 
-	await expect(dialog).toContainText("doesn't try anything the sandbox blocks")
-	await dialog.getByRole("button", { name: "Enable", exact: true }).click()
+	await expect(dialog).toContainText(preview.previewOfficeMacroConsentNothingBlocked)
+	await dialog.getByRole("button", { name: preview.previewOfficeMacroConsentEnable, exact: true }).click()
 	await expect(dialog).toHaveCount(0)
-	await expect(banner(page).getByRole("button", { name: "Run macro…" })).toBeVisible()
+	await expect(banner(page).getByRole("button", { name: preview.previewOfficeMacroRunMacro })).toBeVisible()
 }
 
 // Closing the document asks about unsaved changes; the dialog is cancelled, the document stays open.
@@ -99,14 +100,14 @@ test("a Word document's macro runs only when asked, as one undo step, with autos
 		await openDocument(page, listbox, `e2e-macro-docx-${runId}.docm`)
 
 		// Disabled on open: nothing ran, and a double click on the button is an ordinary one.
-		await expect(banner(page)).toContainText("VBA, unsigned")
-		await expect(banner(page)).toContainText("Disabled")
+		await expect(banner(page)).toContainText(macroDescriptor("VBA"))
+		await expect(banner(page)).toContainText(macroBannerDisabled("VBA"))
 		await pageText(page, BUTTON).dblclick()
 		await expect(page.getByRole("alertdialog")).toHaveCount(0)
 		await expect(page.locator(".fo-docx-page").getByText(AUTO_RAN)).toHaveCount(0)
 
 		// View code lists the project; enabling runs nothing.
-		await banner(page).getByRole("button", { name: "View code" }).click()
+		await banner(page).getByRole("button", { name: preview.previewOfficeMacroViewCode }).click()
 
 		const code = page.getByRole("dialog").filter({ hasText: "Module1" })
 
@@ -121,21 +122,21 @@ test("a Word document's macro runs only when asked, as one undo step, with autos
 
 		const confirm = page.getByRole("alertdialog")
 
-		await expect(confirm).toContainText("Run Module1.Stamp?")
-		await confirm.getByRole("button", { name: "Run", exact: true }).click()
+		await expect(confirm).toContainText(macroRunConfirm("Module1.Stamp"))
+		await confirm.getByRole("button", { name: preview.previewOfficeMacroRun, exact: true }).click()
 
 		// The run holds the ribbon inert while its MsgBox waits.
 		const message = page.locator("[data-slot='macro-dialog']")
 
 		await expect(message).toContainText("Stamping the document")
-		await expect(page.getByRole("region", { name: "Macro running" })).toBeVisible()
+		await expect(page.getByRole("region", { name: preview.previewOfficeMacroRunningLabel })).toBeVisible()
 		await expect(page.locator("[data-office-ribbon][inert]").first()).toBeAttached()
 		await page.keyboard.press("Alt")
 		await expect(page.locator("[data-ribbon-keytips]")).toHaveCount(0)
-		await message.getByRole("button", { name: "OK", exact: true }).click()
+		await message.getByRole("button", { name: preview.previewOfficeMacroButtonOk, exact: true }).click()
 
 		// The prompt: the change is made, and not saved while unanswered.
-		const prompt = page.getByRole("region", { name: "Macro finished" })
+		const prompt = page.getByRole("region", { name: preview.previewOfficeMacroFinishedLabel })
 
 		await expect(prompt).toBeVisible()
 		await expect(pageText(page, STAMP)).toBeVisible()
@@ -144,20 +145,20 @@ test("a Word document's macro runs only when asked, as one undo step, with autos
 		await expectUnsaved(page)
 
 		// [Undo run]: the whole run back in one step.
-		await prompt.getByRole("button", { name: "Undo run" }).click()
+		await prompt.getByRole("button", { name: preview.previewOfficeMacroUndoRun }).click()
 		await expect(prompt).toHaveCount(0)
 		await expect(page.locator(".fo-docx-page").getByText(STAMP)).toHaveCount(0)
 
 		// The Run list runs it too, without the trigger's confirm; [Keep changes] saves.
-		await banner(page).getByRole("button", { name: "Run macro…" }).click()
+		await banner(page).getByRole("button", { name: preview.previewOfficeMacroRunMacro }).click()
 
-		const list = page.getByRole("dialog").filter({ hasText: "Run macro" })
+		const list = page.getByRole("dialog").filter({ hasText: preview.previewOfficeMacroRunListTitle })
 
 		await list.getByRole("option", { name: /Stamp/ }).click()
-		await list.getByRole("button", { name: "Run", exact: true }).click()
-		await message.getByRole("button", { name: "OK", exact: true }).click()
+		await list.getByRole("button", { name: preview.previewOfficeMacroRun, exact: true }).click()
+		await message.getByRole("button", { name: preview.previewOfficeMacroButtonOk, exact: true }).click()
 		await expect(prompt).toBeVisible()
-		await prompt.getByRole("button", { name: "Keep changes" }).click()
+		await prompt.getByRole("button", { name: preview.previewOfficeMacroKeepChanges }).click()
 		await expect(prompt).toHaveCount(0, { timeout: LIVE_WRITE_TIMEOUT_MS })
 		await expect(pageText(page, STAMP)).toBeVisible()
 

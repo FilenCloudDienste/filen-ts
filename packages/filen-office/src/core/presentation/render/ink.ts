@@ -8,9 +8,9 @@ import { drawableElement, writeXfrm } from "./resolve"
 import type { RenderServices } from "./services"
 
 // An ink content part (p:contentPart, p14:contentPart) drawn from its InkML strokes: a group in the part's box holding
-// one round-capped, unfilled freeform per trace. Ink whose part does not read (missing, no traces, over the point
-// budgets) or whose strokes do not fit the slide's ink and path-command room is drawn from the mc:Fallback picture
-// PowerPoint writes beside it.
+// one round-capped, unfilled freeform per trace. Ink whose part does not read (missing, no traces, over the point or
+// shape budgets) or whose strokes do not fit the slide's ink, path-command and shape room is drawn from the
+// mc:Fallback picture PowerPoint writes beside it.
 
 // A highlighter's (InkML rasterOp maskPen) ink, drawn at half opacity: no blend of the raster op is drawn.
 const HIGHLIGHTER_OPACITY = 0.5
@@ -49,7 +49,8 @@ function inkDrawing(services: RenderServices, shape: ShapeNode, reader: DrawingR
 	if (held !== undefined) return held ?? undefined
 
 	const budgets = services.budgets ?? DEFAULT_PRESENTATION_BUDGETS
-	let drawing = parseInkml(document, budgets.inkPointsPerSlide)
+	// Each trace is drawn as a shape of its own: a part of more traces than a slide may hold shapes is not read.
+	let drawing = parseInkml(document, budgets.inkPointsPerSlide, budgets.shapesPerSlide)
 
 	if (drawing !== undefined && drawing.traces.some(trace => trace.points.length / 2 > budgets.pathCommandsPerShape)) drawing = undefined
 
@@ -67,18 +68,21 @@ export function inkCommands(drawing: InkDrawing): number {
 	return commands
 }
 
-// The ink one scratch document draws from its strokes, in document order while it fits `points` and `commands`; each
-// ink shape decided once, so its placement and its markup agree.
+// The ink one scratch document draws from its strokes, in document order while it fits `points`, `commands` and
+// `traces` (each trace written as a shape); each ink shape decided once, so its placement and its markup agree.
 export class InkRoom {
 	points = 0
 	commands = 0
+	traces = 0
 	private readonly chosen = new Map<ShapeNode, InkDrawing | null>()
 	private readonly pointRoom: number
 	private readonly commandRoom: number
+	private readonly traceRoom: number
 
-	constructor(pointRoom: number, commandRoom: number) {
+	constructor(pointRoom: number, commandRoom: number, traceRoom: number) {
 		this.pointRoom = pointRoom
 		this.commandRoom = commandRoom
+		this.traceRoom = traceRoom
 	}
 
 	drawing(services: RenderServices, shape: ShapeNode, reader: DrawingReader | undefined): InkDrawing | undefined {
@@ -93,10 +97,16 @@ export class InkRoom {
 		if (drawing !== undefined) {
 			const commands = inkCommands(drawing)
 
-			if (this.points + drawing.points > this.pointRoom || this.commands + commands > this.commandRoom) drawing = undefined
+			if (
+				this.points + drawing.points > this.pointRoom ||
+				this.commands + commands > this.commandRoom ||
+				this.traces + drawing.traces.length > this.traceRoom
+			)
+				drawing = undefined
 			else {
 				this.points += drawing.points
 				this.commands += commands
+				this.traces += drawing.traces.length
 			}
 		}
 

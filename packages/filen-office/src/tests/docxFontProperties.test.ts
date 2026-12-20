@@ -306,6 +306,30 @@ describe("Change Case modes", () => {
 		expect(run(session, { type: "format.changeCase", mode: "lower" })).toBe(false)
 	})
 
+	it("starts no sentence or word at a marker, a deletion or an object inside a paragraph", async () => {
+		const r = (value: string): string => `<w:r><w:t xml:space="preserve">${value}</w:t></w:r>`
+		const doc = await open(
+			`<w:p>${r("hELLO ")}<w:bookmarkStart w:id="0" w:name="_GoBack"/><w:bookmarkEnd w:id="0"/>${r("wORLD.")}</w:p>` +
+				`<w:p>${r("tHE ")}<w:del w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delText xml:space="preserve">bROWN </w:delText></w:r></w:del>${r("fOX.")}</w:p>` +
+				`<w:p>${r("sEE")}<w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple>${r(" tHIS")}<w:proofErr w:type="spellStart"/>${r("iS.")}<w:r><w:tab/></w:r>${r("nEXT")}</w:p>`
+		)
+		const session = doc.session
+		const all = (): void => {
+			select(session, 1, session.state.doc.content.size - 1)
+		}
+
+		all()
+		expect(run(session, { type: "format.changeCase", mode: "sentence" })).toBe(true)
+		// The deleted revision keeps its case; the field and the tab show no text here.
+		expect(text(session)).toBe("Hello world.\nThe bROWN fox.\nSee thisis.Next")
+
+		const word = await open(`<w:p>${r("hel")}<w:bookmarkStart w:id="0" w:name="a"/><w:bookmarkEnd w:id="0"/>${r("lo world")}</w:p>`)
+
+		select(word.session, 1, word.session.state.doc.content.size - 1)
+		expect(run(word.session, { type: "format.changeCase", mode: "title" })).toBe(true)
+		expect(text(word.session)).toBe("Hello World")
+	})
+
 	it("refuses an unknown mode", () => {
 		expect(parseDocxEditorCommand({ type: "format.changeCase", mode: "camel" })).toBeUndefined()
 	})

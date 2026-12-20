@@ -414,6 +414,8 @@ export interface DocxFindControls {
 	count: number
 	// There are more matches than `count` (a find shows so many at most).
 	capped: boolean
+	// The search for `query` is still under way: a count before its first match is not shown (there may be one yet).
+	pending?: boolean
 	// The current match (0-based), -1 for none.
 	active: number
 	// `wholeWord` and `syntax` are passed back as the controls hold them (undefined where the find has no such

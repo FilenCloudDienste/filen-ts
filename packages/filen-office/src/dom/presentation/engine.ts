@@ -236,6 +236,8 @@ export interface OpenRequest {
 	readonly sourceKind: SourceSpec["kind"]
 	readonly options: PresentationOpenOptions
 	readonly password?: string
+	// Gives the host a turn during long open work (a flat document's decode and zip); absent: none.
+	readonly slicing?: Slicing
 }
 
 export type OpenOutcome =
@@ -445,7 +447,7 @@ export function servePresentation(endpoint: PresentationEndpoint, options: Serve
 		let outcome: OpenOutcome
 
 		try {
-			outcome = await opener.open(request)
+			outcome = await opener.open({ ...request, slicing: scheduler.slicing("priority") })
 		} catch (error) {
 			if (pending.get(s) === entry) pending.delete(s)
 

@@ -113,6 +113,17 @@ describe("LibreOffice Basic triggers in an OpenDocument text", () => {
 		expect(xml.match(/<a:ext uri="urn:oasis:names:tc:opendocument:xmlns:form:1.0"\/>/gu)).toHaveLength(1)
 	})
 
+	it("draws a bound push button in a later content batch than the forms that hold it", async () => {
+		// About 600 KB of paragraphs: content.xml is translated in several batches, its forms only in the first.
+		const filler = Array.from({ length: 4000 }, (_, index) => `Filler paragraph ${String(index)} with some words to give it length.`)
+		const { xml } = await translated(
+			macroOdt({ libraries: LIBRARIES, paragraphs: filler, automatic: GRAPHIC, forms: FORMS, body: BUTTON + PLAIN })
+		)
+
+		expect(xml).toContain("Run it")
+		expect(xml).not.toContain('name="Plain button"')
+	})
+
 	it("finds a bound drawing under a press, its label included, as drawn; never an unbound one", async () => {
 		const bytes = document(CLICKED + HOVERED + BUTTON)
 		const inspection = await inspectMacros(bytes, { deps: macroCryptoDeps })

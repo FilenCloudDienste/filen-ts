@@ -647,6 +647,12 @@ export class ZipArchive {
 		return this.content(entry, sliceClock(slicing))
 	}
 
+	// Checks the entry's content as read() does (inflated, size and CRC) without holding it: for an entry about to be
+	// copied raw, which no copy inflates. Throws the ZipError read() would.
+	async verify(entry: ZipEntry, slicing?: Slicing): Promise<void> {
+		for await (const chunk of this.stream(entry, slicing === undefined ? undefined : sliceClock(slicing))) void chunk
+	}
+
 	// The entry's content in chunks, never held whole: what one inflate step gives (kept near STREAM_CHUNK by sizing
 	// the steps to the ratio seen so far), or views of a stored entry. A chunk is the caller's only until the next one
 	// is asked for. Size and CRC are checked as read() checks them, the CRC once the last chunk was handed over, so a

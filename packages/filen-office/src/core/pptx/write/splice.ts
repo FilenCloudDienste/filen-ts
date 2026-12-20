@@ -48,7 +48,7 @@ import { slideRoot } from "./emit/slide"
 import { placeTransition } from "./emit/transition"
 import { builtinTableStyleIds, builtinTableStylesPart } from "./emit/table"
 import { showPrMarkup, spliceShowPr, spliceViewPr, viewPrPart } from "./emit/presentation"
-import { spliceDesign } from "./emit/design"
+import { layoutIdsOf, spliceDesign } from "./emit/design"
 import { spliceNotes } from "./emit/notes"
 import { spliceComments } from "./emit/comment"
 import { DEFAULT_SHOW } from "../read/props"
@@ -750,7 +750,8 @@ class Splice {
 			changes: this.input.changes,
 			mainPart: this.mainPart,
 			slidePart: ref => this.finalParts.get(ref),
-			firstId: this.nextLayoutId
+			firstId: this.nextLayoutId,
+			addLayout: (node, masterName) => this.addLayout(node, masterName)
 		})
 
 		if (designResult !== undefined) return designResult
@@ -818,22 +819,33 @@ class Splice {
 		}
 	}
 
-	// The layouts the Slide Master view changed (presentation "layoutList"): each master the package has (a gallery
-	// master is the design step's) gets its p:sldLayoutIdLst in the model's order, its kept entries as written, a new
-	// layout's part written (a copy from its source's markup, else from the model) and related; the parts of the layouts
-	// it no longer lists are returned for removal. Ids stay unique across the masters and their layouts.
+	// The layouts the Slide Master view changed (presentation "layoutList"): each master the package has (one a design
+	// adds in this save is the design step's, which writes its list as the model has it) gets its p:sldLayoutIdLst in
+	// the model's order, its kept entries as written, a new layout's part written (a copy from its source's markup, else
+	// from the model) and related; the parts of the layouts it no longer lists are returned for removal. Ids stay unique
+	// across the masters and their layouts.
 	private async layouts(): Promise<string[] | Refused> {
 		const { writer, deck } = this
 
 		if (!this.input.changes.presentation.has("layoutList")) return []
 
-		const gallery = galleryDesigns(deck)
 		const presentation = await writer.loadDocument(this.mainPart)
 		const pr = partReader(presentation)
+		const mainRelationships = await writer.opc.relationships(this.mainPart)
 		let next = FIRST_LAYOUT_ID
 
-		for (const entry of pr.children(pr.child(presentation.documentElement(), G.P, "sldMasterIdLst"), G.P, "sldMasterId"))
+		// Masters and layouts share one id space (ECMA-376 Part 1 §19.2.1.34, §19.3.1.41): every id the package lists is
+		// taken, the layout lists of masters this step leaves as they are among them.
+		for (const entry of pr.children(pr.child(presentation.documentElement(), G.P, "sldMasterIdLst"), G.P, "sldMasterId")) {
 			next = Math.max(next, (pr.int(entry, "id") ?? 0) + 1)
+
+			const rId = pr.rel(entry, "id")
+			const target = rId === undefined ? undefined : mainRelationships.byId(rId)
+
+			if (target?.partName === undefined || target.external || !writer.opc.has(target.partName)) continue
+
+			for (const id of layoutIdsOf(await writer.loadDocument(target.partName))) next = Math.max(next, id + 1)
+		}
 
 		const masters: {
 			readonly node: SlideNode
@@ -845,10 +857,11 @@ class Splice {
 		for (const ref of deck.masters) {
 			const node = deck.nodes.get(ref)
 
-			if (node === undefined || gallery.has(ref)) continue
+			if (node === undefined) continue
 
 			const name = zipName(node.part)
 
+			// A master the package lacks (a design adds it in this save) is left to the design step.
 			if (!writer.opc.has(name) || this.index.refOf(modelName(name)) !== ref) continue
 
 			const document = await writer.loadDocument(name)
@@ -863,6 +876,7 @@ class Splice {
 				const rId = r.rel(entry, "id")
 				const target = rId === undefined ? undefined : relationships.byId(rId)
 
+				// A master the presentation does not list (a damaged deck's) takes its layouts' ids too.
 				next = Math.max(next, id + 1)
 
 				if (rId !== undefined && target?.partName !== undefined && !target.external)
@@ -998,18 +1012,25 @@ class Splice {
 				? zipName(node.src.part)
 				: undefined
 
-		if (original !== undefined && writer.opc.has(original)) {
-			writer.add(own, writer.typeOf(original) ?? PART_CONTENT_TYPES.slideLayout, await writer.opc.read(original))
+		// A copy of a layout of a master the design step adds in this save copies the part as that step wrote it.
+		const designed = original !== undefined && !writer.opc.has(original) && writer.isAdded(original)
+
+		if (original !== undefined && (writer.opc.has(original) || designed)) {
+			writer.add(
+				own,
+				writer.typeOf(original) ?? PART_CONTENT_TYPES.slideLayout,
+				designed ? encodeUtf8(await writer.writtenText(original)) : await writer.opc.read(original)
+			)
 			await writer.copyRelationships(original, own, original, own)
 
-			const refusal = await this.writeFromSource(
-				own,
-				node,
-				modelName(original),
-				await writer.opc.relationships(original),
-				this.index.epoch,
-				false
-			)
+			const relationships = designed
+				? new Relationships(
+						(await writer.loadRelationships(original))
+							.all()
+							.map(relationship => ({ ...relationship, partName: relationship.external ? undefined : relationship.target }))
+					)
+				: await writer.opc.relationships(original)
+			const refusal = await this.writeFromSource(own, node, modelName(original), relationships, this.index.epoch, false)
 
 			if (refusal !== undefined) return refusal
 

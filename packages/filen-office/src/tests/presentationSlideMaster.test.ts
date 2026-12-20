@@ -815,6 +815,57 @@ describe("the Slide Master view's edits", () => {
 		expect(await danglingReferences(saved.bytes as Uint8Array)).toEqual([])
 	})
 
+	it("Title, Footers and Insert Placeholder on a layout whose placeholders are hidden show them again, never adding a second", async () => {
+		const d = await driveSession(editDeck(), "pptx")
+		const deck = d.session.deck
+		const layout = deck.layouts[1] as SlideRef
+		const render = async () =>
+			(await viewCapability.render(d.context, [layout]))[0] as NonNullable<Awaited<ReturnType<typeof viewCapability.render>>[0]>
+		let id = 0
+		const fieldId = (): string => `{00000000-0000-0000-0000-00000000000${String(++id)}}`
+
+		// The blank layout's date placeholder (idx 10) and a title, both hidden in the Selection Pane.
+		expect(await d.command(toggleTitleOp(await render()))).toMatchObject({ ok: true })
+
+		const ids = layoutPlaceholders(await render()).map(placeholder => placeholder.id)
+
+		expect(await d.command({ family: "shape", kind: "setHidden", slide: layout, shapes: ids, hidden: true })).toMatchObject({
+			ok: true
+		})
+		expect(hasTitle(await render())).toBe(false)
+		expect(hasFooters(await render())).toBe(false)
+		expect(layoutPlaceholders(await render()).every(placeholder => placeholder.hidden === true)).toBe(true)
+
+		// Checked: the hidden ones shown again; the footer and slide number made at indices the hidden date does not hold.
+		expect(toggleTitleOp(await render())).toMatchObject({ kind: "setHidden", hidden: false })
+		expect(await d.command(toggleTitleOp(await render()))).toMatchObject({ ok: true })
+
+		for (const op of toggleFootersOps(await render(), fieldId)) expect(await d.command(op as DeckOp)).toMatchObject({ ok: true })
+
+		const placeholders = layoutPlaceholders(await render())
+
+		expect(placeholders.map(placeholder => placeholder.type).sort()).toEqual(["dt", "ftr", "sldNum", "title"])
+		expect(placeholders.some(placeholder => placeholder.hidden === true)).toBe(false)
+		expect(new Set(placeholders.map(placeholder => placeholder.idx)).size).toBe(placeholders.length)
+
+		// A hidden placeholder above every shown index: the inserted one takes the next index after it.
+		const top = placeholders.reduce((most, placeholder) => (placeholder.idx > most.idx ? placeholder : most))
+
+		expect(await d.command({ family: "shape", kind: "setHidden", slide: layout, shapes: [top.id], hidden: true })).toMatchObject({
+			ok: true
+		})
+		expect(await d.command(insertPlaceholderOp(deck, await render(), "picture"))).toMatchObject({ ok: true })
+		expect(layoutPlaceholders(await render()).find(placeholder => placeholder.type === "pic")?.idx).toBe(top.idx + 1)
+
+		// Unchecked: the hidden footer goes with the shown ones.
+		for (const op of toggleFootersOps(await render(), fieldId)) expect(await d.command(op as DeckOp)).toMatchObject({ ok: true })
+		expect(
+			layoutPlaceholders(await render())
+				.map(placeholder => placeholder.type)
+				.sort()
+		).toEqual(["pic", "title"])
+	})
+
 	it("names a copy and a new layout as PowerPoint does", () => {
 		expect(copyLayoutName("Title Slide", ["Title Slide", "1_Title Slide"])).toBe("2_Title Slide")
 		expect(newLayoutName("Custom Layout", ["Blank"])).toBe("Custom Layout")

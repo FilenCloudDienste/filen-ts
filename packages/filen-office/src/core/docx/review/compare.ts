@@ -1,12 +1,15 @@
-import { Fragment, Slice, type Mark, type Node, type NodeType } from "prosemirror-model"
+import { Fragment, Slice, type Mark, type Node, type NodeType, type ResolvedPos } from "prosemirror-model"
 import type { EditorState, Transaction } from "prosemirror-state"
+import { ReplaceStep, Transform } from "prosemirror-transform"
 import { bytesSource } from "../../opc/index"
 import { openDocxPackage } from "../package"
 import { Item, RevisionView, buildDocxModel, revisionHidden, type StoryPart } from "../model/index"
 import { REVISION_MARKS, docxSchema } from "../edit/schema"
 import type { DocxEditorSession } from "../edit/session"
 import { MAX_COMPARE_PARAGRAPHS, MAX_COMPARE_TEXT, comparableText } from "../edit/commands/review"
-import { isDeleted } from "./track"
+import { MAX_COPIED_SLOTS, RebuildStep, type Replace } from "../edit/invariants/core"
+import { isDeleted, prebuiltTracking, trackedDeletionOf } from "./track"
+import type { Slicing } from "../../slicing"
 
 // Compare Documents (Word's Review > Compare, Writer's Edit > Track Changes > Compare Document): the body of the
 // open document (the original) becomes the revised version's, every difference recorded as a tracked change of
@@ -48,13 +51,14 @@ function comparable(text: string): string {
 // ---- the revised version --------------------------------------------------------------------------------------
 
 // The paragraphs of a .docx's body as the document shows them with every tracked change accepted (table cells'
-// paragraphs in order), for compareTransaction; undefined when the file cannot be opened.
-export async function compareParagraphs(bytes: Uint8Array): Promise<string[] | undefined> {
+// paragraphs in order), for compareTransaction; undefined when the file cannot be opened. `slicing`: the package
+// is inflated, parsed and built in slices (a pause that throws ends the read there).
+export async function compareParagraphs(bytes: Uint8Array, options: { readonly slicing?: Slicing } = {}): Promise<string[] | undefined> {
 	const opened = await openDocxPackage(bytesSource(bytes))
 
 	if (!opened.ok) return undefined
 
-	const model = await buildDocxModel(opened.package)
+	const model = await buildDocxModel(opened.package, options.slicing === undefined ? {} : { slicing: options.slicing })
 	const body = model.body
 	const part = body === undefined ? undefined : model.parts[body.part]
 
@@ -948,7 +952,7 @@ function rowEdits(doc: Node, edits: readonly Edit[], held: Int32Array): Edit[] {
 	return out
 }
 
-function insertionMarks(tr: Transaction, pos: number): readonly Mark[] {
+function insertionMarks(tr: Transform, pos: number): readonly Mark[] {
 	return tr.doc
 		.resolve(pos)
 		.marks()
@@ -995,7 +999,7 @@ function pieceNodes(piece: string, runMarks: readonly Mark[], out: Node[]): void
 // Inserts `edit`'s pieces in one step (so tracking records all of it as one insertion, paragraph marks with the
 // text): in a paragraph as its text, split where a paragraph ends (the new paragraphs take its properties), or
 // between blocks as paragraphs of their own.
-function insertPieces(tr: Transaction, edit: Edit): void {
+function insertPieces(tr: Transform, edit: Edit): void {
 	const host = edit.block === true ? undefined : tr.doc.resolve(edit.pos).parent
 	const runMarks = host === undefined ? [] : insertionMarks(tr, edit.pos)
 	const lines: Node[][] = [[]]
@@ -1032,12 +1036,15 @@ export function documentReadsAs(session: DocxEditorSession, paragraphs: readonly
 }
 
 // What comparing the body with a revised version does: nothing (the same text), nothing it can record (every
-// difference is in what compare keeps), or tracked changes.
-export type CompareOutcome = "same" | "kept" | "changes"
+// difference is in what compare keeps), tracked changes, or nothing because the changes are too many to build.
+export type CompareOutcome = "same" | "kept" | "changes" | "tooLarge"
 
 // A comparison compareOutcome made, kept with the state it was made on for the compareTransaction that follows on
 // that state: the documents are compared once. A later state misses it and lets it go.
-const checked = new WeakMap<EditorState, { readonly paragraphs: readonly string[]; readonly tr: Transaction }>()
+const checked = new WeakMap<
+	EditorState,
+	{ readonly paragraphs: readonly string[]; readonly tr: Transaction; readonly author: string | undefined }
+>()
 
 function sameParagraphs(a: readonly string[], b: readonly string[]): boolean {
 	if (a === b) return true
@@ -1053,32 +1060,41 @@ export function compareOutcome(session: DocxEditorSession, paragraphs: readonly 
 	if (documentReadsAs(session, paragraphs)) return "same"
 
 	const state = session.state
-	const tr = comparison(state, paragraphs)
+	const tr = comparison(session, paragraphs)
 
 	if (tr === null) return "kept"
-
-	checked.set(state, { paragraphs, tr })
+	if (tr === "tooLarge") return "tooLarge"
+	if (!unrecorded.has(tr)) checked.set(state, { paragraphs, tr, author: session.context.identity.author })
 
 	return "changes"
 }
 
 // The transaction making the body of `session` (the open document) read as `paragraphs`, or null when nothing
-// changes (the same text, or differences only in what compare keeps). Applied with tracking on, its edits are
-// recorded as tracked changes.
-export function compareTransaction(session: DocxEditorSession, paragraphs: readonly string[]): Transaction | null {
+// changes (the same text, or differences only in what compare keeps); "tooLarge" when it cannot be built in few
+// steps and step by step would copy past MAX_COPIED_SLOTS. Applied with tracking on, its edits are recorded as
+// tracked changes.
+export function compareTransaction(session: DocxEditorSession, paragraphs: readonly string[]): Transaction | "tooLarge" | null {
 	const state = session.state
 	const held = checked.get(state)
 
 	if (held !== undefined) {
 		checked.delete(state)
 
-		if (sameParagraphs(held.paragraphs, paragraphs)) return held.tr
+		if (held.author === session.context.identity.author && sameParagraphs(held.paragraphs, paragraphs)) return held.tr
 	}
 
-	return comparison(state, paragraphs)
+	return comparison(session, paragraphs)
 }
 
-function comparison(state: EditorState, paragraphs: readonly string[]): Transaction | null {
+// A deletion of [from, to] (`edit` undefined), or `edit`'s insertion at `from`, positions in the open document.
+interface Op {
+	readonly from: number
+	readonly to: number
+	readonly edit: Edit | undefined
+}
+
+function comparison(session: DocxEditorSession, paragraphs: readonly string[]): Transaction | "tooLarge" | null {
+	const state = session.state
 	const groups = groupsOf(state.doc)
 	const paragraphIds = new Interner()
 	const pairs = alignSequences(
@@ -1107,7 +1123,7 @@ function comparison(state: EditorState, paragraphs: readonly string[]): Transact
 	// With no edits too: a row of empty cells has no text to delete and still goes.
 	const edits = rowEdits(state.doc, work.edits, Int32Array.from(work.held).sort())
 	const ordered = edits.map((edit, order) => ({ ...edit, order })).sort(editOrder)
-	const tr = state.tr
+	const ops: Op[] = []
 	// A deletion waiting for the one ending where it starts, to go as one range (a paragraph with the table
 	// after it is one step).
 	let from = -1
@@ -1120,17 +1136,483 @@ function comparison(state: EditorState, paragraphs: readonly string[]): Transact
 			continue
 		}
 
-		if (from >= 0) tr.delete(from, to)
+		if (from >= 0) ops.push({ from, to, edit: undefined })
 
 		from = -1
 
 		if (edit.to >= 0) {
 			from = edit.pos
 			to = edit.to
-		} else insertPieces(tr, edit)
+		} else ops.push({ from: edit.pos, to: edit.pos, edit })
 	}
 
-	if (from >= 0) tr.delete(from, to)
+	if (from >= 0) ops.push({ from, to, edit: undefined })
 
-	return tr.docChanged ? tr.setMeta("uiEvent", "compare") : null
+	if (ops.length === 0) return null
+
+	const tr = trackedComparison(session, ops) ?? stepwise(state, ops)
+
+	return tr === "tooLarge" ? tr : tr.setMeta("uiEvent", "compare")
 }
+
+// `ops` (last first) each on its own step, the change tracker recording each: what the few steps of
+// trackedComparison cannot build. "tooLarge" when the steps would copy past MAX_COPIED_SLOTS.
+function stepwise(state: EditorState, ops: readonly Op[]): Transaction | "tooLarge" {
+	const doc = state.doc
+	let copied = 0
+
+	for (const op of ops) {
+		const $from = doc.resolve(op.from)
+
+		for (let depth = 0; depth <= $from.depth; depth++) copied += $from.node(depth).childCount
+
+		if (copied > MAX_COPIED_SLOTS) return "tooLarge"
+	}
+
+	const tr = state.tr
+
+	for (const op of ops) {
+		if (op.edit === undefined) tr.delete(op.from, op.to)
+		else insertPieces(tr, op.edit)
+	}
+
+	return tr
+}
+
+// A part of the document the edits of a comparison change: the children [i, j) of the container whose content
+// starts at `start` (`depth` deep), [from, to] in the document, and the edits inside it (indices into the ops).
+interface Unit {
+	readonly depth: number
+	readonly start: number
+	i: number
+	j: number
+	readonly from: number
+	to: number
+	readonly ops: number[]
+	// Where the unit starts, inside its container (or a child of it).
+	readonly place: Place
+}
+
+// A position of the document as ResolvedPos tells it, resolved inside the top-level block holding it (a document's
+// resolve walks its blocks from the first, which a resolve per difference of a long document makes quadratic).
+interface Place {
+	readonly pos: number
+	readonly depth: number
+	// The top-level block's index (the one after a position between blocks), and whether the position is between.
+	readonly top: number
+	readonly between: boolean
+	readonly inner: ResolvedPos | undefined
+}
+
+class Places {
+	private readonly doc: Node
+	// Where each top-level block starts, and the content's end.
+	private readonly starts: Float64Array
+
+	constructor(doc: Node) {
+		this.doc = doc
+		this.starts = new Float64Array(doc.childCount + 1)
+
+		let pos = 0
+
+		doc.forEach((child, _offset, index) => {
+			this.starts[index] = pos
+			pos += child.nodeSize
+		})
+		this.starts[doc.childCount] = pos
+	}
+
+	at(pos: number): Place {
+		const starts = this.starts
+		let low = 0
+		let high = this.doc.childCount
+
+		// The last block starting at or before `pos`.
+		while (low < high) {
+			const mid = (low + high + 1) >>> 1
+
+			if ((starts[mid] ?? 0) <= pos) low = mid
+			else high = mid - 1
+		}
+
+		const child = this.doc.maybeChild(low)
+
+		if (child === null || pos === (starts[low] ?? 0)) return { pos, depth: 0, top: low, between: true, inner: undefined }
+
+		const inner = child.resolve(pos - (starts[low] ?? 0) - 1)
+
+		return { pos, depth: inner.depth + 1, top: low, between: false, inner }
+	}
+
+	node(place: Place, depth: number): Node {
+		return depth === 0 ? this.doc : (place.inner as ResolvedPos).node(depth - 1)
+	}
+
+	index(place: Place, depth: number): number {
+		return depth === 0 ? place.top : (place.inner as ResolvedPos).index(depth - 1)
+	}
+
+	indexAfter(place: Place, depth: number): number {
+		return depth === 0 ? place.top + (place.between ? 0 : 1) : (place.inner as ResolvedPos).indexAfter(depth - 1)
+	}
+
+	start(place: Place, depth: number): number {
+		return depth === 0 ? 0 : (this.starts[place.top] ?? 0) + 1 + (place.inner as ResolvedPos).start(depth - 1)
+	}
+
+	posAtIndex(place: Place, index: number, depth: number): number {
+		return depth === 0
+			? (this.starts[index] ?? 0)
+			: (this.starts[place.top] ?? 0) + 1 + (place.inner as ResolvedPos).posAtIndex(index, depth - 1)
+	}
+
+	sharedDepth(a: Place, b: Place): number {
+		if (a.between || b.between || a.top !== b.top) return 0
+
+		return (a.inner as ResolvedPos).sharedDepth(b.pos - (this.starts[a.top] ?? 0) - 1) + 1
+	}
+}
+
+// The unit an edit of [a, b] changes: the paragraph it is inside of (taken with its container, which a split adds
+// paragraphs to), else the children of the innermost container holding it; an insertion between blocks takes the
+// block after it (or before it, at a container's end) along. Undefined at the document's own level of inline
+// content, which a body never has.
+function unitOf(places: Places, a: number, b: number, op: number): Unit | undefined {
+	const $a = places.at(a)
+	const $b = a === b ? $a : places.at(b)
+	let depth = places.sharedDepth($a, $b)
+	let i: number
+	let j: number
+
+	if (places.node($a, depth).inlineContent) {
+		if (depth === 0) return undefined
+
+		depth--
+		i = places.index($a, depth)
+		j = i + 1
+	} else {
+		const count = places.node($a, depth).childCount
+
+		i = places.index($a, depth)
+		j = places.indexAfter($b, depth)
+
+		if (j <= i) {
+			if (i < count) j = i + 1
+			else if (i > 0) {
+				i--
+				j = i + 1
+			} else return undefined
+		}
+	}
+
+	return {
+		depth,
+		start: places.start($a, depth),
+		i,
+		j,
+		from: places.posAtIndex($a, i, depth),
+		to: places.posAtIndex($a, j, depth),
+		ops: [op],
+		place: $a
+	}
+}
+
+// The units of `ops`, in document order and apart: one inside another is part of it, two over the same children
+// one.
+function unitsOf(places: Places, ops: readonly Op[]): Unit[] | undefined {
+	const units: Unit[] = []
+
+	for (const [k, op] of ops.entries()) {
+		const unit = unitOf(places, op.from, op.to, k)
+
+		if (unit === undefined) return undefined
+
+		units.push(unit)
+	}
+
+	units.sort((x, y) => x.from - y.from || y.to - x.to)
+
+	const merged: Unit[] = []
+
+	for (const unit of units) {
+		const last = merged[merged.length - 1]
+
+		if (last === undefined || unit.from >= last.to) {
+			merged.push(unit)
+
+			continue
+		}
+
+		if (unit.to > last.to) {
+			// Overlapping children of one container only.
+			if (unit.start !== last.start || unit.depth !== last.depth) return undefined
+
+			last.j = unit.j
+			last.to = unit.to
+		}
+
+		for (const op of unit.ops) last.ops.push(op)
+	}
+
+	for (const unit of merged) unit.ops.sort((x, y) => x - y)
+
+	return merged
+}
+
+// What the change tracker records of the edits, by final position.
+interface Recorded {
+	// [from, to] pairs in the open document (marked deleted), in the order recorded.
+	readonly marked: number[]
+	readonly paragraphs: number[]
+	readonly rows: number[]
+	readonly equations: number[]
+	// The replaces inserting content, in the order recorded.
+	readonly insertions: Replace[]
+}
+
+// A unit's edits applied as the change tracker records them, on a copy of only the unit, its container's children
+// next to it and the containers above it with theirs (so the content a replace fits against reads as in the
+// document): the replaces it makes in the document (in order) and the unit's new children; undefined when they
+// cannot be told so.
+function unitReplaces(
+	places: Places,
+	unit: Unit,
+	ops: readonly Op[],
+	author: string,
+	session: DocxEditorSession,
+	recorded: Recorded
+): { readonly replaces: Replace[]; readonly content: Node[] } | undefined {
+	const $s = unit.place
+	const depth = unit.depth
+	const container = places.node($s, depth)
+	const lo = Math.max(0, unit.i - 1)
+	const hi = Math.min(container.childCount, unit.j + 1)
+	const keptStart = places.posAtIndex($s, lo, depth)
+	const children: Node[] = []
+
+	for (let c = lo; c < hi; c++) children.push(container.child(c))
+
+	let mini = container.copy(Fragment.fromArray(children))
+	// Where the container's copied children start in the copy.
+	let prefix = 0
+	const chain: number[] = []
+
+	for (let k = depth - 1; k >= 0; k--) {
+		const parent = places.node($s, k)
+		const index = places.index($s, k)
+		const first = Math.max(0, index - 1)
+		const kept: Node[] = []
+
+		for (let c = first; c < Math.min(parent.childCount, index + 2); c++) {
+			if (c === index) kept.push(mini)
+			else {
+				kept.push(parent.child(c))
+
+				if (c < index) prefix += parent.child(c).nodeSize
+			}
+		}
+
+		prefix++
+		chain.unshift(index - first)
+		mini = parent.copy(Fragment.fromArray(kept))
+	}
+
+	const toMini = (pos: number): number => prefix + pos - keptStart
+	const toDoc = (pos: number): number => pos - prefix + keptStart
+	const transform = new Transform(mini)
+	const made: { readonly step: number; readonly insertion: boolean }[] = []
+
+	for (const index of unit.ops) {
+		const op = ops[index] as Op
+		const before = transform.steps.length
+
+		if (op.edit !== undefined) insertPieces(transform, { ...op.edit, pos: toMini(op.edit.pos) })
+		else {
+			const from = toMini(op.from)
+			const to = toMini(op.to)
+			const deletion = trackedDeletionOf(transform.doc, from, to, author, session)
+
+			if (deletion.refused) return undefined
+
+			if (!deletion.kept) transform.delete(from, to)
+			else {
+				for (const [a, b] of deletion.marked) recorded.marked.push(toDoc(a), toDoc(b))
+				for (const at of deletion.paragraphs) recorded.paragraphs.push(toDoc(at))
+				for (const at of deletion.rows) recorded.rows.push(toDoc(at))
+				for (const at of deletion.equations) recorded.equations.push(toDoc(at))
+				for (const [a, b] of [...deletion.real].reverse()) transform.delete(a, b)
+			}
+		}
+
+		for (let k = before; k < transform.steps.length; k++) made.push({ step: k, insertion: op.edit !== undefined })
+	}
+
+	// Each step before the one made before it (edits go last first), inside the unit, so each reads the document
+	// as it was.
+	const replaces: Replace[] = []
+	let floor = Number.POSITIVE_INFINITY
+
+	for (const { step: index, insertion } of made) {
+		const step = transform.steps[index]
+
+		if (!(step instanceof ReplaceStep) || step.to > floor) return undefined
+
+		const replace: Replace = { from: toDoc(step.from), to: toDoc(step.to), slice: step.slice }
+
+		if (replace.from < unit.from || replace.to > unit.to) return undefined
+
+		floor = step.from
+		replaces.push(replace)
+
+		if (insertion) recorded.insertions.push(replace)
+	}
+
+	let node = transform.doc
+
+	for (const index of chain) node = node.child(index)
+
+	if (node.type !== container.type) return undefined
+
+	const content: Node[] = []
+	const end = node.childCount - (hi > unit.j ? 1 : 0)
+
+	// The children next to the unit stay as they were.
+	if ((unit.i > lo && node.firstChild !== container.child(lo)) || (hi > unit.j && node.lastChild !== container.child(hi - 1)))
+		return undefined
+
+	for (let c = unit.i > lo ? 1 : 0; c < end; c++) content.push(node.child(c))
+
+	return { replaces: replaces.reverse(), content }
+}
+
+// `node` (content at `start`) with the units [lo, hi) inside it given their new children.
+function rebuilt(node: Node, start: number, units: readonly Unit[], contents: readonly (readonly Node[])[], lo: number, hi: number): Node {
+	const out: Node[] = []
+	let k = lo
+	let pos = start
+	let c = 0
+
+	while (c < node.childCount) {
+		const unit = units[k]
+
+		if (k < hi && unit !== undefined && unit.start === start && unit.i === c) {
+			for (const child of contents[k] ?? []) out.push(child)
+			for (; c < unit.j; c++) pos += node.child(c).nodeSize
+
+			k++
+
+			continue
+		}
+
+		const child = node.child(c)
+		const end = pos + child.nodeSize
+		let m = k
+
+		while (m < hi && (units[m]?.to ?? Number.POSITIVE_INFINITY) <= end) m++
+
+		out.push(m > k ? rebuilt(child, pos + 1, units, contents, k, m) : child)
+		k = m
+		pos = end
+		c++
+	}
+
+	return node.copy(Fragment.fromArray(out))
+}
+
+// `ops` (last first) built as the change tracker records them, in one step over the blocks they change (each edit
+// on its own step copies the document's spine: a comparison of a long document with many differences would copy
+// and keep the spine once per difference), recorded by prebuiltTracking. Undefined when that cannot be told (an
+// edit the tracker refuses, a replace whose fitting reaches past what it changes): the edits then go step by step.
+function trackedComparison(session: DocxEditorSession, ops: readonly Op[]): Transaction | undefined {
+	const state = session.state
+	const doc = state.doc
+	// Without the author's name (asked for after compareOutcome) nothing is anyone's own insertion yet.
+	const author = session.context.identity.author ?? ""
+	const places = new Places(doc)
+	const units = unitsOf(places, ops)
+
+	if (units === undefined || units.length === 0) return undefined
+
+	// Recorded last first, as the change tracker records the edits.
+	const recorded: Recorded = { marked: [], paragraphs: [], rows: [], equations: [], insertions: [] }
+	const byUnit: Replace[][] = []
+	const contents: Node[][] = []
+
+	for (let u = units.length - 1; u >= 0; u--) {
+		const made = unitReplaces(places, units[u] as Unit, ops, author, session, recorded)
+
+		if (made === undefined) return undefined
+
+		byUnit[u] = made.replaces
+		contents[u] = made.content
+	}
+
+	const replaces = byUnit.flat()
+
+	const first = units[0] as Unit
+	const last = units[units.length - 1] as Unit
+	const $head = places.at(first.from)
+	const $tail = places.at(last.to)
+	const head = places.posAtIndex($head, $head.top, 0)
+	const tail = places.posAtIndex($tail, places.indexAfter($tail, 0), 0)
+	let shift = 0
+
+	for (const replace of replaces) shift += replace.slice.size - (replace.to - replace.from)
+
+	const whole = rebuilt(doc, 0, units, contents, 0, units.length)
+
+	if (whole.content.size !== doc.content.size + shift) return undefined
+
+	const pairs: [number, number][] = []
+	const touched: number[] = []
+
+	for (let k = 0; k < recorded.marked.length; k += 2) pairs.push([recorded.marked[k] ?? 0, recorded.marked[k + 1] ?? 0])
+	for (const [a, b] of [...pairs].sort((x, y) => x[0] - y[0])) touched.push(a, b)
+
+	const tr = state.tr
+
+	if (
+		tr.maybeStep(new RebuildStep(head, tail, new Slice(whole.content.cut(head, tail + shift), 0, 0), replaces, touched)).failed !== null
+	)
+		return undefined
+
+	const mapping = tr.mapping
+	const deleted: number[] = []
+	const inserted: number[] = []
+
+	for (const [a, b] of pairs) {
+		const from = mapping.map(a, 1)
+		const to = mapping.map(b, -1)
+
+		if (to > from) deleted.push(from, to)
+	}
+
+	// Where each insertion's content is in the final document, in the order recorded.
+	const finals = new Map<Replace, number>()
+	let moved = 0
+
+	for (const replace of replaces) {
+		finals.set(replace, replace.from + moved)
+		moved += replace.slice.size - (replace.to - replace.from)
+	}
+
+	for (const replace of recorded.insertions) {
+		const from = finals.get(replace) ?? 0
+
+		if (replace.slice.size > 0) inserted.push(from, from + replace.slice.size)
+	}
+
+	const blocks = {
+		paragraphs: recorded.paragraphs.map(pos => mapping.map(pos, 1)),
+		rows: recorded.rows.map(pos => mapping.map(pos, 1)),
+		equations: recorded.equations.map(pos => mapping.map(pos, 1))
+	}
+
+	if (!prebuiltTracking(tr, session, deleted, inserted, blocks)) unrecorded.add(tr)
+
+	return tr
+}
+
+// Comparisons built before the author's name was known: told, not applied (dispatched, the change tracker refuses
+// them for the name).
+const unrecorded = new WeakSet<Transaction>()

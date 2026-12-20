@@ -158,40 +158,76 @@ export interface PdfFindSignal {
 	readonly aborted: boolean
 }
 
+// A page's text as read, the page object it was read from, and its NFC form once a search made it.
+interface FoundPage {
+	readonly page: unknown
+	readonly text: PdfPageText
+	normalized: NfcText | undefined
+}
+
 export class PdfFinder {
 	private readonly document: PdfDocument
 	private readonly slicing: Slicing | undefined
-	private readonly texts: (PdfPageText | undefined)[] = []
-	// Each searched page's text in NFC, made on its first search (a reader of the text alone never needs it).
-	private readonly normalized: (NfcText | undefined)[] = []
+	private readonly pages: (FoundPage | undefined)[] = []
+	// The revision before's pages, not yet checked against this one's: kept while the page object is the same.
+	private readonly carried: (FoundPage | undefined)[] = []
 
 	constructor(document: PdfDocument, slicing?: Slicing) {
 		this.document = document
 		this.slicing = slicing
 	}
 
-	// A page's text (1-based), read once and kept for the next query or reader.
-	async pageText(pageNumber: number): Promise<PdfPageText> {
-		const known = this.texts[pageNumber - 1]
+	// The finder of `document`: when it is a later revision of this one's document (PdfDocument.revises), it keeps the
+	// text read of every page whose page object the revision still hands out, and reads the pages a change touched
+	// again; any other document is read afresh.
+	revise(document: PdfDocument): PdfFinder {
+		const next = new PdfFinder(document, this.slicing)
+
+		if (document !== this.document && document.revises?.(this.document) !== true) return next
+
+		const count = Math.min(document.numPages, Math.max(this.pages.length, this.carried.length))
+
+		for (let index = 0; index < count; index++) next.carried[index] = this.pages[index] ?? this.carried[index]
+
+		return next
+	}
+
+	private async found(pageNumber: number): Promise<FoundPage> {
+		const known = this.pages[pageNumber - 1]
 
 		if (known !== undefined) return known
 
-		let text = EMPTY_PAGE
+		let found: FoundPage = { page: null, text: EMPTY_PAGE, normalized: undefined }
 
 		try {
 			const page = await this.document.getPage(pageNumber)
+			const carried = this.carried[pageNumber - 1]
 
-			// As the text layer reads it: with marked content on a tagged document, whose items can split differently.
-			const marked = await documentTagged(this.document, page)
+			if (carried?.page === page) {
+				found = carried
+			} else {
+				// As the text layer reads it: with marked content on a tagged document, whose items can split differently.
+				const marked = await documentTagged(this.document, page)
 
-			text = pdfPageText((await page.getTextContent(marked ? { includeMarkedContent: true } : undefined)).items)
+				found = {
+					page,
+					text: pdfPageText((await page.getTextContent(marked ? { includeMarkedContent: true } : undefined)).items),
+					normalized: undefined
+				}
+			}
 		} catch {
 			// A page whose text cannot be read has nothing to find; the rest of the document still searches.
 		}
 
-		this.texts[pageNumber - 1] = text
+		this.carried[pageNumber - 1] = undefined
+		this.pages[pageNumber - 1] = found
 
-		return text
+		return found
+	}
+
+	// A page's text (1-based), read once and kept for the next query or reader.
+	async pageText(pageNumber: number): Promise<PdfPageText> {
+		return (await this.found(pageNumber)).text
 	}
 
 	// Every match in the document, in page order. Null when `signal` aborted it (a newer query). `onPartial` is handed
@@ -215,19 +251,13 @@ export class PdfFinder {
 		let publishedAt = Number.NEGATIVE_INFINITY
 
 		for (let pageNumber = 1; pageNumber <= this.document.numPages; pageNumber++) {
-			const known = this.texts[pageNumber - 1]
-			const text = known ?? (await this.pageText(pageNumber))
+			const page = this.pages[pageNumber - 1] ?? (await this.found(pageNumber))
 
 			if (signal.aborted) return null
 
-			let normalized = this.normalized[pageNumber - 1]
+			if (page.normalized === undefined && page.text.starts.length > 0) page.normalized = nfcWithMap(page.text.text)
 
-			if (normalized === undefined && text.starts.length > 0) {
-				normalized = nfcWithMap(text.text)
-				this.normalized[pageNumber - 1] = normalized
-			}
-
-			const full = findInPage(text, pageNumber, pattern, out, looking, normalized)
+			const full = findInPage(page.text, pageNumber, pattern, out, looking, page.normalized)
 
 			if (full) break
 			if (clock?.due === true) {
@@ -250,7 +280,7 @@ export class PdfFinder {
 	}
 
 	dispose(): void {
-		this.texts.length = 0
-		this.normalized.length = 0
+		this.pages.length = 0
+		this.carried.length = 0
 	}
 }

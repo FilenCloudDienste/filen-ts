@@ -1,15 +1,18 @@
+import { flatBasicParts } from "../macros/basic/flat"
 import { parseManifest, writeManifest, type ManifestEntryInit } from "../odf/manifest"
-import { OdfNs } from "../odf/namespaces"
+import { OdfNs, odfPrefixOf } from "../odf/namespaces"
 import { bytesSource, memorySink, type ByteSource } from "../opc/io"
+import { MEDIA_LIMITS } from "../opc/mediaPolicy"
 import { BytePieces } from "../opc/pieces"
-import { ZipArchive, type ZipLimits } from "../opc/zipReader"
+import { ZipArchive, type ZipEntry, type ZipLimits } from "../opc/zipReader"
 import { writeZip, type ZipPlanItem } from "../opc/zipWriter"
 import { PresentationError } from "../presentation/model"
 import { NodeKind, type XmlDocument } from "../xml/document"
+import { decodeBase64Bytes, encodeBase64Bytes } from "../xml/base64"
 import { escapeAttribute } from "../xml/entities"
 import { parseXml, parseXmlSliced } from "../xml/parse"
 import { decodeUtf8, encodeUtf8 } from "../xml/utf8"
-import type { Slicing } from "../slicing"
+import { sliceClock, type SliceClock, type Slicing } from "../slicing"
 
 // Flat XML OpenDocument presentations (.fodp; ODF 1.3 Part 3 §2.1.2, office:document): one XML document holding what
 // a package splits into content.xml, styles.xml, meta.xml and settings.xml, its pictures inline as office:binary-data
@@ -20,11 +23,21 @@ const PRESENTATION = "application/vnd.oasis.opendocument.presentation"
 const PRESENTATION_TEMPLATE = "application/vnd.oasis.opendocument.presentation-template"
 const DECLARATION = '<?xml version="1.0" encoding="UTF-8"?>\n'
 const XLINK_ATTRIBUTES = ["href", "type", "show", "actuate"]
-// Elements office:binary-data may stand in for a package stream in (ODF 1.3 Part 3 §10.4.5 parents).
-const BINARY_PARENTS: ReadonlySet<string> = new Set(["image", "object-ole", "fill-image", "background-image", "list-level-style-image"])
+// Elements office:binary-data may stand in for a package stream in (ODF 1.3 Part 3 §10.4.5 parents), by local name: their
+// namespace.
+const BINARY_PARENTS: ReadonlyMap<string, string> = new Map([
+	["image", OdfNs.draw],
+	["object-ole", OdfNs.draw],
+	["fill-image", OdfNs.draw],
+	["background-image", OdfNs.style],
+	["list-level-style-image", OdfNs.text]
+])
 // The elements of office:document in the order a package's parts hold them (§3.1.3).
 const CONTENT_ORDER = ["scripts", "font-face-decls", "automatic-styles", "body"] as const
 const MAX_DEPTH = 8
+// A flat document is read whole, its pictures inline: it is held to the non-media total a package is, on open and on
+// save (every element that links a picture holds a copy of it, so a save can write far more than the package holds).
+export const FLAT_MAX_BYTES = MEDIA_LIMITS.nonMediaTotal
 
 // Whether a file's first bytes are XML (after a byte order mark and whitespace) rather than a zip.
 export function isFlatOdf(head: Uint8Array): boolean {
@@ -38,74 +51,27 @@ export function isFlatOdf(head: Uint8Array): boolean {
 	return head[at] === 0x3c
 }
 
-// --- base64 (RFC 4648), straight between bytes ---
-
-const ALPHABET = encodeUtf8("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
-const VALUES = (() => {
-	const values = new Int16Array(256).fill(-1)
-
-	ALPHABET.forEach((byte, index) => {
-		values[byte] = index
-	})
-
-	return values
-})()
-
-function decodeBase64(bytes: Uint8Array, start: number, end: number): Uint8Array {
-	const out = new Uint8Array(Math.floor(((end - start) * 3) / 4) + 3)
-	let value = 0
-	let bits = 0
-	let at = 0
-
-	for (let index = start; index < end; index++) {
-		const byte = bytes[index] ?? 0
-		const digit = VALUES[byte] ?? -1
-
-		if (digit < 0) {
-			// Whitespace between lines and the padding are skipped; anything else is not base64.
-			if (byte === 0x3d || byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d) continue
-
-			throw new PresentationError("malformed", "office:binary-data that is not base64")
-		}
-
-		value = ((value << 6) | digit) & 0xffffff
-		bits += 6
-
-		if (bits >= 8) {
-			bits -= 8
-			out[at++] = (value >> bits) & 0xff
-		}
-	}
-
-	return out.slice(0, at)
-}
-
-function encodeBase64(bytes: Uint8Array): Uint8Array {
-	const out = new Uint8Array(Math.ceil(bytes.length / 3) * 4)
-	let at = 0
-
-	for (let index = 0; index < bytes.length; index += 3) {
-		const a = bytes[index] ?? 0
-		const b = bytes[index + 1] ?? 0
-		const c = bytes[index + 2] ?? 0
-
-		out[at++] = ALPHABET[a >> 2] ?? 0
-		out[at++] = ALPHABET[((a & 3) << 4) | (b >> 4)] ?? 0
-		out[at++] = index + 1 < bytes.length ? (ALPHABET[((b & 15) << 2) | (c >> 6)] ?? 0) : 0x3d
-		out[at++] = index + 2 < bytes.length ? (ALPHABET[c & 63] ?? 0) : 0x3d
-	}
-
-	return out
-}
-
 // --- shared ---
 
 class Chunks {
 	readonly parts: Uint8Array[] = []
 	size = 0
+	// The most bytes the document may come to (PresentationError tooLarge past it).
+	private readonly limit: number
+
+	constructor(limit = Number.POSITIVE_INFINITY) {
+		this.limit = limit
+	}
+
+	// Throws tooLarge when `more` bytes would take the document past its limit.
+	reserve(more: number): void {
+		if (this.size + more > this.limit) throw new PresentationError("tooLarge", "The flat document would be too large")
+	}
 
 	push(bytes: Uint8Array): void {
 		if (bytes.length === 0) return
+
+		this.reserve(bytes.length)
 
 		this.parts.push(bytes)
 		this.size += bytes.length
@@ -147,6 +113,32 @@ function declaredPrefix(document: XmlDocument, element: number, namespace: strin
 
 function qualified(prefix: string, local: string): string {
 	return prefix === "" ? local : `${prefix}:${local}`
+}
+
+// The namespace `node`'s prefix is bound to where it stands (its own declaration or an ancestor's), else in `inherited`.
+function namespaceOf(document: XmlDocument, node: number, inherited: readonly { name: string; value: string }[] = []): string | undefined {
+	const prefix = document.prefix(node)
+	const declaration = prefix === "" ? "xmlns" : `xmlns:${prefix}`
+
+	for (let at = node; at >= 0 && document.kind(at) === NodeKind.Element; at = document.parent(at)) {
+		const value = document.attribute(at, declaration)
+
+		if (value !== undefined) return value
+	}
+
+	return inherited.find(each => each.name === declaration)?.value
+}
+
+// Whether `node` is an element office:binary-data may stand in for a stream in: its local name and its namespace.
+function isBinaryParent(document: XmlDocument, node: number, inherited?: readonly { name: string; value: string }[]): boolean {
+	const namespace = BINARY_PARENTS.get(document.localName(node))
+
+	return namespace !== undefined && namespaceOf(document, node, inherited) === namespace
+}
+
+// Whether `node` is a draw:object (an embedded object's frame).
+function isObject(document: XmlDocument, node: number, inherited?: readonly { name: string; value: string }[]): boolean {
+	return document.localName(node) === "object" && namespaceOf(document, node, inherited) === OdfNs.draw
 }
 
 function childElements(document: XmlDocument, element: number): number[] {
@@ -453,14 +445,17 @@ class Unflattening {
 	private objects = 0
 
 	readonly document: XmlDocument
+	// Gives the host a turn between the inline streams decoded.
+	private readonly clock: SliceClock | undefined
 
-	constructor(document: XmlDocument) {
+	constructor(document: XmlDocument, clock: SliceClock | undefined) {
 		this.document = document
+		this.clock = clock
 	}
 
 	// office:document `root` as the package parts under `directory` ("" or "Object N/"); `inherited`: the namespace
 	// declarations in scope (a nested document's own come on top).
-	split(root: number, directory: string, inherited: readonly { name: string; value: string }[], depth: number): void {
+	async split(root: number, directory: string, inherited: readonly { name: string; value: string }[], depth: number): Promise<void> {
 		const document = this.document
 		const office = document.prefix(root)
 		const attributes = new Map<string, string>()
@@ -550,61 +545,60 @@ class Unflattening {
 			}
 		}
 
-		const part = (rootName: string, body: (out: Chunks) => void): Uint8Array => {
+		const part = async (rootName: string, body: (out: Chunks) => Promise<void>): Promise<Uint8Array> => {
 			const out = new Chunks()
 
 			out.text(`${DECLARATION}<${qualified(office, rootName)}${rootAttributes}>`)
-			body(out)
+			await body(out)
 			out.text(`</${qualified(office, rootName)}>`)
 
 			return out.join()
 		}
-		const copy = (out: Chunks, key: string): void => {
+		const copy = async (out: Chunks, key: string): Promise<void> => {
 			const element = children.get(key)
 
-			if (element !== undefined) this.copy(out, element, context)
+			if (element !== undefined) await this.copy(out, element, context)
 		}
-		const automaticStyles = (out: Chunks, styles: readonly number[]): void => {
+		const automaticStyles = async (out: Chunks, styles: readonly number[]): Promise<void> => {
 			out.text(`<${qualified(office, "automatic-styles")}>`)
 
-			for (const style of styles) this.copy(out, style, context)
+			for (const style of styles) await this.copy(out, style, context)
 
 			out.text(`</${qualified(office, "automatic-styles")}>`)
 		}
 
 		this.add(
 			`${directory}content.xml`,
-			part("document-content", out => {
-				copy(out, "scripts")
-				copy(out, "font-face-decls")
-				automaticStyles(out, contentAutomatic)
-				copy(out, "body")
+			await part("document-content", async out => {
+				await copy(out, "scripts")
+				await copy(out, "font-face-decls")
+				await automaticStyles(out, contentAutomatic)
+				await copy(out, "body")
 			}),
 			"text/xml"
 		)
 		this.add(
 			`${directory}styles.xml`,
-			part("document-styles", out => {
-				copy(out, "font-face-decls")
-				copy(out, "styles")
-				automaticStyles(out, stylesAutomatic)
-				copy(out, "master-styles")
+			await part("document-styles", async out => {
+				await copy(out, "font-face-decls")
+				await copy(out, "styles")
+				await automaticStyles(out, stylesAutomatic)
+				await copy(out, "master-styles")
 			}),
 			"text/xml"
 		)
 
-		if (children.has("meta"))
-			this.add(
-				`${directory}meta.xml`,
-				part("document-meta", out => copy(out, "meta")),
-				"text/xml"
-			)
+		// Basic embedded in the document becomes the package's Basic/ parts, where its macros are found and read; content.xml
+		// keeps office:scripts as it is, which a flat save writes back.
+		const scripts = children.get("scripts")
+
+		if (directory === "" && scripts !== undefined) {
+			for (const basic of flatBasicParts(document, scripts)) this.add(basic.path, basic.bytes, "text/xml")
+		}
+
+		if (children.has("meta")) this.add(`${directory}meta.xml`, await part("document-meta", out => copy(out, "meta")), "text/xml")
 		if (children.has("settings"))
-			this.add(
-				`${directory}settings.xml`,
-				part("document-settings", out => copy(out, "settings")),
-				"text/xml"
-			)
+			this.add(`${directory}settings.xml`, await part("document-settings", out => copy(out, "settings")), "text/xml")
 
 		const version = attributes.get(qualified(office, "version"))
 
@@ -622,7 +616,7 @@ class Unflattening {
 
 	// `element` copied as it is, but for a stream inline as office:binary-data (stored as a package stream the element
 	// links) and an embedded object's nested office:document (split into its own directory).
-	private copy(
+	private async copy(
 		out: Chunks,
 		element: number,
 		context: {
@@ -632,7 +626,7 @@ class Unflattening {
 			readonly namespaces: readonly { name: string; value: string }[]
 			readonly depth: number
 		}
-	): void {
+	): Promise<void> {
 		const document = this.document
 		const bytes = document.bytes
 		const end = document.end(element)
@@ -649,18 +643,20 @@ class Unflattening {
 			const inner = document.localName(first)
 			let href: string
 
-			if (inner === "binary-data" && BINARY_PARENTS.has(document.localName(node))) {
-				href = this.stream(
-					decodeBase64(bytes, document.contentStart(first), document.contentEnd(first)),
-					document.localName(node) === "object-ole",
-					context.directory
-				)
-			} else if (inner === "document" && document.localName(node) === "object") {
+			if (inner === "binary-data" && isBinaryParent(document, node, context.namespaces)) {
+				if (this.clock?.due === true) await this.clock.pause()
+
+				const data = decodeBase64Bytes(bytes, document.contentStart(first), document.contentEnd(first))
+
+				if (data === null) throw new PresentationError("malformed", "office:binary-data that is not base64")
+
+				href = this.stream(data, document.localName(node) === "object-ole", context.directory)
+			} else if (inner === "document" && isObject(document, node, context.namespaces)) {
 				if (context.depth >= MAX_DEPTH) throw new PresentationError("tooDeep", "Embedded objects nested too deep")
 
 				const directory = `${context.directory}Object ${String(++this.objects)}/`
 
-				this.split(first, directory, context.namespaces, context.depth + 1)
+				await this.split(first, directory, context.namespaces, context.depth + 1)
 				href = `./${directory.slice(context.directory.length, -1)}`
 			} else continue
 
@@ -702,10 +698,11 @@ class Unflattening {
 // The package a flat ODF presentation describes, zipped in memory as a .odp is (mimetype first and stored, the
 // manifest last). Throws PresentationError (malformed, unsupported) for a document that is no flat presentation.
 export async function unflattenOdp(bytes: Uint8Array, slicing?: Slicing): Promise<Uint8Array> {
+	const clock = slicing === undefined ? undefined : sliceClock(slicing)
 	let document: XmlDocument
 
 	try {
-		document = slicing === undefined ? parseXml(bytes) : await parseXmlSliced(bytes, slicing)
+		document = clock === undefined ? parseXml(bytes) : await parseXmlSliced(bytes, clock)
 	} catch (error) {
 		throw new PresentationError("malformed", error instanceof Error ? error.message : "Not XML")
 	}
@@ -720,9 +717,9 @@ export async function unflattenOdp(bytes: Uint8Array, slicing?: Slicing): Promis
 	if (mimetype !== PRESENTATION && mimetype !== PRESENTATION_TEMPLATE)
 		throw new PresentationError("unsupported", `A flat document of type ${mimetype ?? "none"}`)
 
-	const flat = new Unflattening(document)
+	const flat = new Unflattening(document, clock)
 
-	flat.split(root, "", [], 0)
+	await flat.split(root, "", [], 0)
 
 	const items: ZipPlanItem[] = [
 		{ kind: "data", name: "mimetype", bytes: BytePieces.of([encodeUtf8(mimetype)]), compress: false },
@@ -736,7 +733,7 @@ export async function unflattenOdp(bytes: Uint8Array, slicing?: Slicing): Promis
 	]
 	const sink = memorySink()
 
-	await writeZip({ items }, null, sink)
+	await writeZip({ items }, null, sink, clock === undefined ? {} : { slicing: clock })
 
 	return sink.bytes()
 }
@@ -746,12 +743,24 @@ export async function unflattenOdp(bytes: Uint8Array, slicing?: Slicing): Promis
 interface Flattening {
 	readonly archive: ZipArchive
 	readonly types: ReadonlyMap<string, string>
+	// Gives the host a turn between reads, parses and the pictures inlined.
+	readonly clock: SliceClock | undefined
+}
+
+async function read(flattening: Flattening, entry: ZipEntry): Promise<Uint8Array> {
+	const { archive, clock } = flattening
+
+	return clock === undefined ? archive.read(entry) : archive.readSliced(entry, clock)
 }
 
 async function xmlOf(flattening: Flattening, name: string): Promise<XmlDocument | undefined> {
 	const entry = flattening.archive.get(name)
 
-	return entry === undefined ? undefined : parseXml(await flattening.archive.read(entry))
+	if (entry === undefined) return undefined
+
+	const bytes = await read(flattening, entry)
+
+	return flattening.clock === undefined ? parseXml(bytes) : parseXmlSliced(bytes, flattening.clock)
 }
 
 // The package entry an xlink:href inside `directory` names, when it is one of this package's.
@@ -803,8 +812,11 @@ async function inlineInto(
 		if (document.kind(node) !== NodeKind.Element) continue
 
 		const href = hrefName === undefined ? undefined : document.attribute(node, hrefName)
-		const target = href === undefined ? undefined : packagePath(flattening, context.directory, href)
-		const local = document.localName(node)
+		const linked = href === undefined ? undefined : packagePath(flattening, context.directory, href)
+		const fits = linked !== undefined && (linked.object ? isObject(document, node) : isBinaryParent(document, node))
+		// An element of a namespace ODF does not define keeps its link as written (never a stream inline).
+		const foreign = linked !== undefined && !fits && odfPrefixOf(namespaceOf(document, node) ?? "") === undefined
+		const target = foreign ? undefined : linked
 		const own = node === element ? ownName : undefined
 		const renames =
 			own !== undefined ||
@@ -823,8 +835,7 @@ async function inlineInto(
 			continue
 		}
 
-		if (target.object ? local !== "object" : !BINARY_PARENTS.has(local))
-			throw new PresentationError("unsupported", `A flat document cannot hold ${target.name} (${document.name(node)})`)
+		if (!fits) throw new PresentationError("unsupported", `A flat document cannot hold ${target.name} (${document.name(node)})`)
 
 		out.text(startTag(document, node, name => links.includes(name), renaming, false, own))
 
@@ -837,8 +848,13 @@ async function inlineInto(
 
 			if (entry === undefined) throw new PresentationError("notFound", target.name)
 
+			// Every element that links the stream holds its own copy: judged against the limit before it is read.
+			out.reserve(Math.ceil(entry.uncompressedSize / 3) * 4)
+
+			if (flattening.clock?.due === true) await flattening.clock.pause()
+
 			out.text(`<${qualified(context.office, "binary-data")}>`)
-			out.push(encodeBase64(await flattening.archive.read(entry)))
+			out.push(encodeBase64Bytes(await read(flattening, entry)))
 			out.text(`</${qualified(context.office, "binary-data")}>`)
 		}
 
@@ -1103,9 +1119,15 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
 
 // A saved package (a .odp zip) as one flat XML document (.fodp). Throws PresentationError (unsupported) for what
 // a flat document cannot hold: a package stream an element links that office:binary-data cannot stand in for (a
-// sound or video), or an encrypted package.
-export async function flattenOdp(zip: Uint8Array | ByteSource, limits?: Partial<ZipLimits>): Promise<Uint8Array> {
+// sound or video), or an encrypted package; tooLarge for a document past `maxBytes` (FLAT_MAX_BYTES, what an open
+// reads). `slicing` gives the host a turn between the reads, parses and pictures.
+export async function flattenOdp(
+	zip: Uint8Array | ByteSource,
+	options: { readonly limits?: Partial<ZipLimits>; readonly slicing?: Slicing; readonly maxBytes?: number } = {}
+): Promise<Uint8Array> {
+	const { limits, slicing, maxBytes = FLAT_MAX_BYTES } = options
 	const archive = await ZipArchive.open(zip instanceof Uint8Array ? bytesSource(zip) : zip, limits === undefined ? {} : { limits })
+	const clock = slicing === undefined ? undefined : sliceClock(slicing)
 	const manifestEntry = archive.get("META-INF/manifest.xml")
 	const types = new Map<string, string>()
 
@@ -1123,10 +1145,10 @@ export async function flattenOdp(zip: Uint8Array | ByteSource, limits?: Partial<
 
 	if (mimetype !== undefined) types.set("/", decodeUtf8(await archive.read(mimetype)).trim())
 
-	const out = new Chunks()
+	const out = new Chunks(maxBytes)
 
 	out.text(DECLARATION)
-	await flattenDocument(out, { archive, types }, "", 0)
+	await flattenDocument(out, { archive, types, clock }, "", 0)
 
 	return out.join()
 }

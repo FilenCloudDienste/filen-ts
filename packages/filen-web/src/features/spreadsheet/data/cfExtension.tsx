@@ -128,7 +128,8 @@ export function useSheetConditional({
 
 					announce.current = false
 
-					if (found.cells.length === 0) toast.info(t("previewSheetNoInvalidData"), { id: "sheetInvalidData" })
+					if (found.unfinished) toast.info(t("previewSheetInvalidDataUnfinished"), { id: "sheetInvalidData" })
+					else if (found.cells.length === 0) toast.info(t("previewSheetNoInvalidData"), { id: "sheetInvalidData" })
 					else if (found.more)
 						toast.info(t("previewSheetInvalidDataMore", { limit: found.cells.length / 2 }), { id: "sheetInvalidData" })
 				},

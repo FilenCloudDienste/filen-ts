@@ -1267,8 +1267,8 @@ function countMove(deck: Deck, step: number, by: PageMapping): void {
 	BOX_MOVES.set(deck, { epoch, moves: prior.moves + step, mapping })
 }
 
-// The nodes whose content a size change scales: every master, layout and slide but a gallery master's (made again at
-// the new size).
+// The nodes whose content a size change scales: every master, layout and slide but a gallery master and its own
+// layouts (made again at the new size); a layout the Slide Master view put on such a master is scaled as any other.
 function scaledNodes(deck: Deck, gallery: ReadonlyMap<SlideRef, GalleryDesign> | undefined): SlideNode[] | Refused {
 	const out: SlideNode[] = []
 
@@ -1277,9 +1277,15 @@ function scaledNodes(deck: Deck, gallery: ReadonlyMap<SlideRef, GalleryDesign> |
 
 		if (node === undefined) return refused("notFound", `slide ${String(ref)} is not parsed`)
 
-		const owner = node.kind === "master" ? node.ref : node.kind === "layout" ? node.parent : undefined
+		const design =
+			node.kind === "master"
+				? gallery?.get(node.ref)
+				: node.kind === "layout" && node.parent !== undefined
+					? gallery?.get(node.parent)
+					: undefined
+		const made = design !== undefined && (node.kind === "master" || design.layouts.includes(node.ref))
 
-		if (owner === undefined || gallery?.has(owner) !== true) out.push(node)
+		if (!made) out.push(node)
 	}
 
 	return out
@@ -1558,6 +1564,9 @@ function setSize(deck: Deck, op: SetSize, context: ApplyContext): ApplyResult<Se
 		const refusal = holdGallery(deck, design, reading, true)
 
 		if (refusal !== undefined) return refusal
+
+		// A layout of it the Slide Master view deleted stays out of the node table (its delete's undo puts it back).
+		for (const ref of design.layouts) if (!deck.layouts.includes(ref)) deck.nodes.delete(ref)
 	}
 
 	for (const ref of deck.slides) touches.push(slideTouch(ref, { kind: "slidePart", part: "attributes" }))

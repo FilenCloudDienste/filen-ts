@@ -481,6 +481,8 @@ export const previewDocxEditor = {
 	previewDocxRibbonSpeech: "Speech",
 	/** Docx editor — Review tab toggle: reads the selection, or from the cursor on, out loud with the device's voice (Word's "Read Aloud") */
 	previewDocxReadAloud: "Read Aloud",
+	/** Docx editor — toast: Read Aloud found no speech voice installed on the device (network voices are never used) */
+	previewDocxReadAloudNoVoice: "Read Aloud needs a speech voice installed on this device.",
 
 	// ── Keyboard shortcuts list (Settings → Keyboard, Word group) ───────────
 	/** Shortcuts list, Word — key that gives the paragraphs Word's Normal style */

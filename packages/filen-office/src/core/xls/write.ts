@@ -1,7 +1,7 @@
 import { BytePieces, memorySink, writeZip, type ZipPlanItem } from "../opc/index"
 import { encodeUtf8, escapeAttribute, escapeText } from "../xml/index"
 import { encodeXstring } from "../xlsx/edit/document"
-import { newVml } from "../xlsx/comments/vml"
+import { newVml, vmlBlockCount } from "../xlsx/comments/vml"
 import { cellRef, formatNumber } from "../xlsx/write/text"
 import type { BiffRichString } from "./biff"
 import { biffError } from "./formula"
@@ -537,7 +537,7 @@ export async function writeXlsxPackage(workbook: XlsWorkbookRead): Promise<Uint8
 	sheets.forEach((sheet, k) => {
 		const part = sheetPart(workbook, sheet, k, block, color)
 
-		block += Math.ceil((sheet.notes.length + 1) / 1024)
+		block += vmlBlockCount(sheet.notes.length)
 		overrides += `<Override PartName="/xl/worksheets/sheet${String(k + 1)}.xml" ContentType="${SHEET_TYPE}"/>`
 		workbookRels += `<Relationship Id="rId${String(k + 1)}" Type="${REL}/worksheet" Target="worksheets/sheet${String(k + 1)}.xml"/>`
 

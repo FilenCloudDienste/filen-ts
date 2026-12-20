@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react"
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react"
+import { Trans, useTranslation } from "react-i18next"
 import { CircleAlertIcon, CircleHelpIcon, CircleXIcon, InfoIcon, MessageSquareWarningIcon, TriangleAlertIcon } from "lucide-react"
 import type { MacroCallOf, MacroCallResult } from "@filen/office/core/macros/bridge/protocol"
 import { sanitizeDisplay } from "@filen/office/core/macros/display"
@@ -7,6 +8,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
 import { MacroQualifiedName, MacroText } from "@/features/office/macros/macroBanner"
+import type { MacroRunController } from "@/features/office/macros/runController"
 import {
 	MACRO_DIALOG_CAPTION,
 	MSGBOX_BUTTON_LABELS,
@@ -81,6 +83,7 @@ interface MacroDialogProps {
 }
 
 function MacroDialog({ request, fileName, onAnswer, onStop }: MacroDialogProps) {
+	const { t } = useTranslation("preview")
 	const [value, setValue] = useState(() =>
 		request.op === "dialog.inputbox" && request.default !== undefined ? sanitizeDisplay(request.default, "dialogBody") : ""
 	)
@@ -129,14 +132,21 @@ function MacroDialog({ request, fileName, onAnswer, onStop }: MacroDialogProps) 
 						className="size-4 shrink-0 text-amber-600"
 					/>
 					<span>
-						{"Macro in "}
-						<MacroText
-							text={fileName}
-							field="fileName"
+						<Trans
+							t={t}
+							i18nKey="previewOfficeMacroMessageTitle"
+							components={{
+								name: (
+									<MacroText
+										text={fileName}
+										field="fileName"
+									/>
+								)
+							}}
 						/>
 					</span>
 				</p>
-				<p className="text-xs text-muted-foreground">{MACRO_DIALOG_CAPTION}</p>
+				<p className="text-xs text-muted-foreground">{t(MACRO_DIALOG_CAPTION)}</p>
 			</div>
 			{request.title !== undefined && request.title !== "" && (
 				<p
@@ -175,7 +185,7 @@ function MacroDialog({ request, fileName, onAnswer, onStop }: MacroDialogProps) 
 						type="text"
 						autoComplete="off"
 						inputMode={request.type === 1 ? "decimal" : "text"}
-						aria-label="Answer"
+						aria-label={t("previewOfficeMacroAnswer")}
 						autoFocus
 						value={value}
 						onChange={event => {
@@ -188,7 +198,7 @@ function MacroDialog({ request, fileName, onAnswer, onStop }: MacroDialogProps) 
 							variant="ghost"
 							onClick={onStop}
 						>
-							Stop macro
+							{t("previewOfficeMacroStopMacro")}
 						</Button>
 						<Button
 							type="button"
@@ -197,9 +207,9 @@ function MacroDialog({ request, fileName, onAnswer, onStop }: MacroDialogProps) 
 								onAnswer({ value: undefined })
 							}}
 						>
-							Cancel
+							{t("previewOfficeMacroButtonCancel")}
 						</Button>
-						<Button type="submit">OK</Button>
+						<Button type="submit">{t("previewOfficeMacroButtonOk")}</Button>
 					</div>
 				</form>
 			) : (
@@ -208,7 +218,7 @@ function MacroDialog({ request, fileName, onAnswer, onStop }: MacroDialogProps) 
 						variant="ghost"
 						onClick={onStop}
 					>
-						Stop macro
+						{t("previewOfficeMacroStopMacro")}
 					</Button>
 					{buttons.map((button, index) => (
 						<Button
@@ -219,7 +229,7 @@ function MacroDialog({ request, fileName, onAnswer, onStop }: MacroDialogProps) 
 								onAnswer({ button })
 							}}
 						>
-							{MSGBOX_BUTTON_LABELS[button]}
+							{t(MSGBOX_BUTTON_LABELS[button] ?? "previewOfficeMacroButtonOk")}
 						</Button>
 					))}
 				</div>
@@ -232,6 +242,7 @@ function MacroDialog({ request, fileName, onAnswer, onStop }: MacroDialogProps) 
 export const MACRO_OUTPUT_VISIBLE_LINES = 500
 
 function OutputDrawer({ output }: { output: string }) {
+	const { t } = useTranslation("preview")
 	const { lines: shown, more } = macroOutputTail(output, MACRO_OUTPUT_VISIBLE_LINES)
 
 	return (
@@ -239,7 +250,7 @@ function OutputDrawer({ output }: { output: string }) {
 			data-slot="macro-output"
 			className="max-h-48 overflow-y-auto rounded-md bg-muted p-2 font-mono text-xs"
 		>
-			{more && <p className="text-muted-foreground">Earlier lines not shown</p>}
+			{more && <p className="text-muted-foreground">{t("previewOfficeMacroEarlierLines")}</p>}
 			{shown.map((line, index) => (
 				<p
 					// Lines are positional; the drawer only appends.
@@ -286,6 +297,7 @@ export function MacroRunOverlay({
 	stopping,
 	className
 }: MacroRunOverlayProps) {
+	const { t } = useTranslation("preview")
 	const [outputOpen, setOutputOpen] = useState(false)
 	const isStopping = stopping === true
 	const rootRef = useRef<HTMLDivElement>(null)
@@ -409,7 +421,7 @@ export function MacroRunOverlay({
 		>
 			<section
 				role="region"
-				aria-label="Macro running"
+				aria-label={t("previewOfficeMacroRunningLabel")}
 				className="flex w-full max-w-md flex-col gap-3 rounded-lg border bg-popover p-4 text-sm text-popover-foreground shadow-lg"
 			>
 				<div className="flex items-center gap-3">
@@ -418,12 +430,18 @@ export function MacroRunOverlay({
 						className="min-w-0 flex-1"
 						aria-live="polite"
 					>
-						{"Running "}
-						<MacroQualifiedName
-							parts={[module, procedure]}
-							className="font-medium"
+						<Trans
+							t={t}
+							i18nKey="previewOfficeMacroRunning"
+							components={{
+								name: (
+									<MacroQualifiedName
+										parts={[module, procedure]}
+										className="font-medium"
+									/>
+								)
+							}}
 						/>
-						…
 					</p>
 					<Button
 						ref={stopRef}
@@ -432,7 +450,7 @@ export function MacroRunOverlay({
 						disabled={isStopping}
 						onClick={onStop}
 					>
-						{isStopping ? "Stopping…" : "Stop"}
+						{t(isStopping ? "previewOfficeMacroStopping" : "previewOfficeMacroStop")}
 					</Button>
 				</div>
 				{status !== "" && (
@@ -445,10 +463,17 @@ export function MacroRunOverlay({
 							className="mt-0.5 size-3.5 shrink-0"
 						/>
 						<span className="min-w-0">
-							{"From the macro: "}
-							<MacroText
-								text={status}
-								field="status"
+							<Trans
+								t={t}
+								i18nKey="previewOfficeMacroFromMacro"
+								components={{
+									status: (
+										<MacroText
+											text={status}
+											field="status"
+										/>
+									)
+								}}
 							/>
 						</span>
 					</p>
@@ -464,7 +489,7 @@ export function MacroRunOverlay({
 								setOutputOpen(!outputOpen)
 							}}
 						>
-							{outputOpen ? "Hide output" : "Show output"}
+							{t(outputOpen ? "previewOfficeMacroHideOutput" : "previewOfficeMacroShowOutput")}
 						</Button>
 						{outputOpen && <OutputDrawer output={output} />}
 					</div>
@@ -480,5 +505,21 @@ export function MacroRunOverlay({
 				/>
 			)}
 		</div>
+	)
+}
+
+// The run overlay with the running macro's StatusBar line, read here only: a status update renders the overlay alone,
+// never the editor hosting it.
+export function MacroRunningOverlay({
+	controller,
+	...props
+}: Omit<MacroRunOverlayProps, "status"> & { readonly controller: Pick<MacroRunController, "subscribeStatus" | "getStatus"> }) {
+	const status = useSyncExternalStore(controller.subscribeStatus, controller.getStatus)
+
+	return (
+		<MacroRunOverlay
+			{...props}
+			status={status}
+		/>
 	)
 }

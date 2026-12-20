@@ -15,12 +15,12 @@ import {
 	MACRO_FRAME_SELECTOR,
 	MACRO_WORKER_URL_PREFIX,
 	navigateProbe,
-	openersStarted,
 	parseScopeReport,
 	POST_TO_TOP_PROBE,
 	SCOPE_PROBE,
 	scopeProblems,
 	selfNavigationVerdict,
+	watchOpeners,
 	type NavigationEvaluation
 } from "../macroSandbox.ts"
 import { seedSession } from "../seed.ts"
@@ -72,6 +72,8 @@ const PAGE_CALL_TIMEOUT_MS = 30_000
 const NAVIGATION_TIMEOUT_MS = 20_000
 // After an escape attempt: how long an external open has to show (a connection, a browser process).
 const OPEN_WINDOW_MS = 10_000
+// How often the process table is read during that window, so an opener that exits within it is still seen.
+const OPEN_SAMPLE_MS = 1_000
 const CLEANUP_STEP_MS = 60_000
 
 // A loopback TCP port that counts the connections it is offered and answers none: the system browser opening one of
@@ -192,16 +194,26 @@ export async function runMacroFrame(options: MacroFrameOptions): Promise<void> {
 		await page().getByRole("region", { name: "Macro running" }).waitFor({ state: "hidden", timeout: RUN_TIMEOUT_MS })
 	}
 
-	// Browsers and openers started while `act` ran and for OPEN_WINDOW_MS after, and the probe port's connections.
+	// Browsers and openers started while `act` ran and for OPEN_WINDOW_MS after (the process table sampled throughout),
+	// and the probe port's connections.
 	const nothingOpened = async (act: () => Promise<string>): Promise<string> => {
 		const before = await processTable()
 		const connections = opener.connections()
 		const pages = chain.renderer?.browser.contexts().flatMap(context => context.pages()).length ?? 0
-		const done = await act()
+		const watch = watchOpeners(before, processTable, OPEN_SAMPLE_MS)
+		let done: string
 
-		await sleep(OPEN_WINDOW_MS)
+		try {
+			done = await act()
 
-		const started = openersStarted(before, await processTable())
+			await sleep(OPEN_WINDOW_MS)
+		} catch (error) {
+			await watch.stop()
+
+			throw error
+		}
+
+		const started = await watch.stop()
 		const reached = opener.connections() - connections
 		const pagesNow = chain.renderer?.browser.contexts().flatMap(context => context.pages()).length ?? 0
 		const problems = [

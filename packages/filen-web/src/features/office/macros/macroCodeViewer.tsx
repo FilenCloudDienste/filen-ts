@@ -1,4 +1,6 @@
 import { useState } from "react"
+import type { TFunction } from "i18next"
+import { Trans, useTranslation } from "react-i18next"
 import type { Extension } from "@codemirror/state"
 import { EditorView, highlightSpecialChars } from "@codemirror/view"
 import { codeEditorSetup, codeFillParent, codeLanguageSupport, codeReadOnly, codeTheme } from "@filen/office/dom/code"
@@ -19,8 +21,13 @@ import { Badge } from "@/components/ui/badge"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { formatDateTime } from "@/lib/formatDate"
 import { MacroQualifiedName, MacroText } from "@/features/office/macros/macroBanner"
-import { MACRO_SIGNATURE_LABELS, MACRO_STOMPING_WARNING, macroProjectDescriptor } from "@/features/office/macros/macroUi.logic"
-import { MACRO_REFUSAL_LABELS } from "@/features/office/macros/macroUi.logic"
+import {
+	MACRO_REFUSAL_LABELS,
+	MACRO_SIGNATURE_LABELS,
+	MACRO_STOMPING_WARNING,
+	macroProjectDescriptor
+} from "@/features/office/macros/macroUi.logic"
+import type { PreviewKey } from "@/lib/i18n"
 
 // View code: a read-only listing of everything the inspection
 // found. Nothing here runs or evaluates anything; the source is shown in a read-only CodeMirror, which renders it as
@@ -64,18 +71,18 @@ const PLAIN_EXTENSIONS: Extension = [
 	EditorView.lineWrapping
 ]
 
-const MODULE_KIND_LABELS: Readonly<Record<MacroModuleKind, string>> = Object.freeze({
-	standard: "Module",
-	document: "Document module",
-	class: "Class module",
-	form: "Form (code only; the form is not shown)"
+const MODULE_KIND_LABELS: Readonly<Record<MacroModuleKind, PreviewKey>> = Object.freeze({
+	standard: "previewOfficeMacroModuleStandard",
+	document: "previewOfficeMacroModuleDocument",
+	class: "previewOfficeMacroModuleClass",
+	form: "previewOfficeMacroModuleForm"
 })
 
-const SIGNATURE_FORMAT_LABELS: Readonly<Record<MacroSignatureFormat, string>> = Object.freeze({
-	legacy: "Legacy signature",
-	agile: "Agile signature",
-	v3: "V3 signature",
-	odf: "OpenDocument signature"
+const SIGNATURE_FORMAT_LABELS: Readonly<Record<MacroSignatureFormat, PreviewKey>> = Object.freeze({
+	legacy: "previewOfficeMacroSignatureFormatLegacy",
+	agile: "previewOfficeMacroSignatureFormatAgile",
+	v3: "previewOfficeMacroSignatureFormatV3",
+	odf: "previewOfficeMacroSignatureFormatOdf"
 })
 
 type Entry = { readonly kind: "module"; readonly index: number } | { readonly kind: "xlm"; readonly index: number }
@@ -86,12 +93,14 @@ function moduleParts(module: MacroModule): readonly string[] {
 
 // "+N more" under a list cut at MACRO_VIEW_LIST_CAP, or nothing.
 function MoreItems({ total }: { total: number }) {
+	const { t } = useTranslation("preview")
+
 	return total > MACRO_VIEW_LIST_CAP ? (
 		<span
 			data-slot="macro-more"
 			className="text-xs text-muted-foreground"
 		>
-			{`+${String(total - MACRO_VIEW_LIST_CAP)} more`}
+			{t("previewOfficeMacroViewMore", { count: total - MACRO_VIEW_LIST_CAP })}
 		</span>
 	) : null
 }
@@ -106,42 +115,84 @@ function xlmText(sheet: MacroXlmSheet): string {
 	return text
 }
 
+// A certificate's validity, from either end or both.
+function validity(t: TFunction<"preview">, details: MacroSignatureDetails): string {
+	const from = details.notBefore === undefined ? undefined : formatDateTime(details.notBefore)
+	const until = details.notAfter === undefined ? undefined : formatDateTime(details.notAfter)
+
+	if (from !== undefined && until !== undefined) {
+		return t("previewOfficeMacroSignatureValidRange", { from, until })
+	}
+
+	return from !== undefined
+		? t("previewOfficeMacroSignatureValidFrom", { from })
+		: t("previewOfficeMacroSignatureValidUntil", { until: until ?? "" })
+}
+
 function SignatureRow({ details }: { details: MacroSignatureDetails }) {
+	const { t } = useTranslation("preview")
+
 	return (
 		<li
 			data-slot="macro-signature"
 			className="flex flex-col gap-0.5"
 		>
-			<span className="font-medium">{`${SIGNATURE_FORMAT_LABELS[details.format]}: ${MACRO_SIGNATURE_LABELS[details.state]}`}</span>
+			<span className="font-medium">
+				{t("previewOfficeMacroSignatureRow", {
+					format: t(SIGNATURE_FORMAT_LABELS[details.format]),
+					state: t(MACRO_SIGNATURE_LABELS[details.state])
+				})}
+			</span>
 			{details.subjectName !== undefined && (
 				<span data-slot="macro-signature-subject">
-					{"Name in certificate (unverified): "}
-					<MacroText
-						text={details.subjectName}
-						field="certificateName"
+					<Trans
+						t={t}
+						i18nKey="previewOfficeMacroSignatureSubject"
+						components={{
+							name: (
+								<MacroText
+									text={details.subjectName}
+									field="certificateName"
+								/>
+							)
+						}}
 					/>
 				</span>
 			)}
 			{details.issuerName !== undefined && (
 				<span>
-					{"Issuer (unverified): "}
-					<MacroText
-						text={details.issuerName}
-						field="certificateName"
+					<Trans
+						t={t}
+						i18nKey="previewOfficeMacroSignatureIssuer"
+						components={{
+							name: (
+								<MacroText
+									text={details.issuerName}
+									field="certificateName"
+								/>
+							)
+						}}
 					/>
 				</span>
 			)}
 			{(details.notBefore !== undefined || details.notAfter !== undefined) && (
-				<span className="text-muted-foreground">
-					{`Valid ${details.notBefore === undefined ? "" : `from ${formatDateTime(details.notBefore)} `}${details.notAfter === undefined ? "" : `until ${formatDateTime(details.notAfter)}`}`}
-				</span>
+				<span className="text-muted-foreground">{validity(t, details)}</span>
 			)}
 			{(details.digestAlgorithm !== undefined || details.signatureAlgorithm !== undefined) && (
 				<span className="text-muted-foreground">
-					{"Algorithm: "}
-					<MacroText
-						text={[details.digestAlgorithm, details.signatureAlgorithm].filter(part => part !== undefined).join(", ")}
-						field="name"
+					<Trans
+						t={t}
+						i18nKey="previewOfficeMacroSignatureAlgorithm"
+						components={{
+							name: (
+								<MacroText
+									text={[details.digestAlgorithm, details.signatureAlgorithm]
+										.filter(part => part !== undefined)
+										.join(", ")}
+									field="name"
+								/>
+							)
+						}}
 					/>
 				</span>
 			)}
@@ -150,21 +201,23 @@ function SignatureRow({ details }: { details: MacroSignatureDetails }) {
 }
 
 function SignaturePanel({ signature, stomped }: { signature: MacroSignature; stomped: boolean }) {
+	const { t } = useTranslation("preview")
+
 	return (
 		<section
-			aria-label="Signature"
+			aria-label={t("previewOfficeMacroSignatureLabel")}
 			data-slot="macro-signature-panel"
 			className="flex flex-col gap-1 rounded-md border p-3"
 		>
 			<p>
-				<span className="font-medium">{`Signature: ${MACRO_SIGNATURE_LABELS[signature.state]}.`}</span>
-				{stomped && <span className="font-medium text-destructive">{` ${MACRO_STOMPING_WARNING}`}</span>}
+				<span className="font-medium">
+					{t("previewOfficeMacroSignatureState", { state: t(MACRO_SIGNATURE_LABELS[signature.state]) })}
+				</span>
+				{stomped && <span className="font-medium text-destructive">{` ${t(MACRO_STOMPING_WARNING)}`}</span>}
 			</p>
 			{signature.signatures.length > 0 && (
 				<>
-					<p className="text-xs text-muted-foreground">
-						Anyone can make a certificate with any name, so a name here does not identify who wrote the macros.
-					</p>
+					<p className="text-xs text-muted-foreground">{t("previewOfficeMacroSignatureNamesNote")}</p>
 					<ul className="flex flex-col gap-2">
 						{signature.signatures.map((details, index) => (
 							<SignatureRow
@@ -181,26 +234,34 @@ function SignaturePanel({ signature, stomped }: { signature: MacroSignature; sto
 }
 
 function ModuleDetails({ module, findings }: { module: MacroModule; findings: readonly MacroFinding[] }) {
+	const { t } = useTranslation("preview")
 	const name = module.name.toLowerCase()
 	const own = findings.filter(finding => finding.module.toLowerCase() === name)
 
 	return (
 		<div className="flex flex-wrap items-center gap-1.5 text-xs">
-			<Badge variant="secondary">{MODULE_KIND_LABELS[module.kind]}</Badge>
-			{module.hidden && <Badge variant="outline">Hidden in Office</Badge>}
-			{module.readOnly && <Badge variant="outline">Read-only</Badge>}
-			{module.stomped && <Badge variant="destructive">May not be the code Office runs</Badge>}
+			<Badge variant="secondary">{t(MODULE_KIND_LABELS[module.kind])}</Badge>
+			{module.hidden && <Badge variant="outline">{t("previewOfficeMacroViewHidden")}</Badge>}
+			{module.readOnly && <Badge variant="outline">{t("previewOfficeMacroViewReadOnly")}</Badge>}
+			{module.stomped && <Badge variant="destructive">{t("previewOfficeMacroViewStomped")}</Badge>}
 			{own.map(finding => (
 				<Badge
 					key={`${finding.kind}\u0000${finding.name}\u0000${String(finding.line)}`}
 					variant="destructive"
 				>
-					{`Blocked: ${MACRO_REFUSAL_LABELS[finding.kind]} (`}
-					<MacroText
-						text={finding.name}
-						field="name"
+					<Trans
+						t={t}
+						i18nKey="previewOfficeMacroViewBlocked"
+						values={{ kind: t(MACRO_REFUSAL_LABELS[finding.kind]), line: finding.line }}
+						components={{
+							name: (
+								<MacroText
+									text={finding.name}
+									field="name"
+								/>
+							)
+						}}
 					/>
-					{`, line ${String(finding.line)})`}
 				</Badge>
 			))}
 			{module.attributes.slice(0, MACRO_VIEW_LIST_CAP).map((attribute, index) => (
@@ -228,14 +289,12 @@ function ModuleDetails({ module, findings }: { module: MacroModule; findings: re
 }
 
 function ProjectExtras({ project }: { project: MacroProjectReadable }) {
-	const listed: { readonly title: string; readonly items: readonly string[] }[] = [
-		{
-			title: "Basic libraries that are protected or outside the file (not shown or run)",
-			items: project.refusedLibraries.map(l => l.name)
-		},
-		{ title: "References to other macro projects (refused)", items: project.projectReferences },
-		{ title: "Scripts (Python, JavaScript or BeanShell; never run)", items: project.scripts },
-		{ title: "Basic dialogs (not shown)", items: project.dialogs }
+	const { t } = useTranslation("preview")
+	const listed: { readonly title: PreviewKey; readonly items: readonly string[] }[] = [
+		{ title: "previewOfficeMacroViewRefusedLibraries", items: project.refusedLibraries.map(l => l.name) },
+		{ title: "previewOfficeMacroViewProjectReferences", items: project.projectReferences },
+		{ title: "previewOfficeMacroViewScripts", items: project.scripts },
+		{ title: "previewOfficeMacroViewDialogs", items: project.dialogs }
 	]
 	const events = project.events
 
@@ -247,7 +306,7 @@ function ProjectExtras({ project }: { project: MacroProjectReadable }) {
 						key={group.title}
 						className="flex flex-col gap-1"
 					>
-						<p className="text-xs font-medium text-muted-foreground">{group.title}</p>
+						<p className="text-xs font-medium text-muted-foreground">{t(group.title)}</p>
 						<ul className="flex flex-col text-xs">
 							{group.items.slice(0, MACRO_VIEW_LIST_CAP).map((item, index) => (
 								<li key={index}>
@@ -264,7 +323,7 @@ function ProjectExtras({ project }: { project: MacroProjectReadable }) {
 			)}
 			{events.length > 0 && (
 				<section className="flex flex-col gap-1">
-					<p className="text-xs font-medium text-muted-foreground">Event bindings (never run on their own)</p>
+					<p className="text-xs font-medium text-muted-foreground">{t("previewOfficeMacroViewEvents")}</p>
 					<ul className="flex flex-col text-xs">
 						{events.slice(0, MACRO_VIEW_LIST_CAP).map((binding, index) => (
 							<li
@@ -277,7 +336,7 @@ function ProjectExtras({ project }: { project: MacroProjectReadable }) {
 								/>
 								{" → "}
 								<MacroQualifiedName parts={[binding.library, binding.module, binding.procedure]} />
-								{binding.trigger ? " (runs only when clicked, after enabling)" : " (refused)"}
+								{` ${t(binding.trigger ? "previewOfficeMacroViewEventTrigger" : "previewOfficeMacroViewEventRefused")}`}
 							</li>
 						))}
 					</ul>
@@ -298,6 +357,7 @@ export interface MacroCodeViewerProps {
 }
 
 export function MacroCodeViewer({ open, onOpenChange, fileName, inspection, findings }: MacroCodeViewerProps) {
+	const { t } = useTranslation("preview")
 	const [selected, setSelected] = useState<Entry>({ kind: "module", index: 0 })
 	const project = inspection.kind === "project" && inspection.project.readable ? inspection.project : undefined
 	const xlm = inspection.xlm.kind === "found" ? inspection.xlm.xlm : (project?.xlm ?? undefined)
@@ -326,16 +386,25 @@ export function MacroCodeViewer({ open, onOpenChange, fileName, inspection, find
 			<DialogContent className="flex h-[85vh] flex-col gap-4 sm:max-w-5xl">
 				<DialogHeader>
 					<DialogTitle>
-						{"Macros in "}
-						<MacroText
-							text={fileName}
-							field="fileName"
+						<Trans
+							t={t}
+							i18nKey="previewOfficeMacroViewTitle"
+							components={{
+								name: (
+									<MacroText
+										text={fileName}
+										field="fileName"
+									/>
+								)
+							}}
 						/>
 					</DialogTitle>
 					<DialogDescription>
 						{inspection.kind === "project"
-							? `${macroProjectDescriptor(inspection.project.language, inspection.signature.state)}. Shown for review only; nothing here runs.`
-							: "Shown for review only; nothing here runs."}
+							? t("previewOfficeMacroViewReviewOnlyProject", {
+									descriptor: macroProjectDescriptor(t, inspection.project.language, inspection.signature.state)
+								})
+							: t("previewOfficeMacroViewReviewOnly")}
 					</DialogDescription>
 				</DialogHeader>
 				<div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
@@ -347,32 +416,46 @@ export function MacroCodeViewer({ open, onOpenChange, fileName, inspection, find
 					)}
 					{inspection.kind === "project" && !inspection.project.readable && (
 						<p className="text-destructive">
-							{"The macros can't be read: "}
-							<MacroText
-								text={inspection.project.reason}
-								field="status"
+							<Trans
+								t={t}
+								i18nKey="previewOfficeMacroViewUnreadable"
+								components={{
+									reason: (
+										<MacroText
+											text={inspection.project.reason}
+											field="status"
+										/>
+									)
+								}}
 							/>
 						</p>
 					)}
 					{inspection.kind === "unreadable" && (
 						<p className="text-destructive">
-							{"The macros can't be read: "}
-							<MacroText
-								text={inspection.reason}
-								field="status"
+							<Trans
+								t={t}
+								i18nKey="previewOfficeMacroViewUnreadable"
+								components={{
+									reason: (
+										<MacroText
+											text={inspection.reason}
+											field="status"
+										/>
+									)
+								}}
 							/>
 						</p>
 					)}
 					{project?.lockedForViewing === true && (
 						<p className="flex items-center gap-2">
-							<Badge variant="outline">Locked for viewing in Office</Badge>
-							<span className="text-muted-foreground">Office hides this code; Filen shows it so you can review it.</span>
+							<Badge variant="outline">{t("previewOfficeMacroViewLocked")}</Badge>
+							<span className="text-muted-foreground">{t("previewOfficeMacroViewLockedNote")}</span>
 						</p>
 					)}
 					{project !== undefined && <ProjectExtras project={project} />}
 					{xlm !== undefined && xlm.autoNames.length > 0 && (
 						<p className="text-xs">
-							{"Excel 4.0 names Office would run on its own (never run here): "}
+							{`${t("previewOfficeMacroViewXlmAutoNames")} `}
 							{xlm.autoNames.slice(0, MACRO_VIEW_LIST_CAP).map((name, index) => (
 								<span key={index}>
 									{index > 0 ? ", " : ""}
@@ -382,13 +465,14 @@ export function MacroCodeViewer({ open, onOpenChange, fileName, inspection, find
 									/>
 								</span>
 							))}
-							{xlm.autoNames.length > MACRO_VIEW_LIST_CAP && ` (+${String(xlm.autoNames.length - MACRO_VIEW_LIST_CAP)} more)`}
+							{xlm.autoNames.length > MACRO_VIEW_LIST_CAP &&
+								` (${t("previewOfficeMacroViewMore", { count: xlm.autoNames.length - MACRO_VIEW_LIST_CAP })})`}
 						</p>
 					)}
 					{entry !== undefined && (
 						<div className="flex min-h-80 flex-1 gap-3">
 							<ul
-								aria-label="Modules"
+								aria-label={t("previewOfficeMacroViewModules")}
 								className="flex w-56 shrink-0 flex-col gap-0.5 overflow-y-auto"
 							>
 								{modules.map((item, index) => (
@@ -410,8 +494,8 @@ export function MacroCodeViewer({ open, onOpenChange, fileName, inspection, find
 												className="font-medium"
 											/>
 											<span className="text-xs text-muted-foreground">
-												{MODULE_KIND_LABELS[item.kind]}
-												{item.stomped ? " · may differ" : ""}
+												{t(MODULE_KIND_LABELS[item.kind])}
+												{item.stomped ? ` · ${t("previewOfficeMacroViewMayDiffer")}` : ""}
 											</span>
 										</button>
 									</li>
@@ -435,7 +519,7 @@ export function MacroCodeViewer({ open, onOpenChange, fileName, inspection, find
 												field="name"
 												className="font-medium"
 											/>
-											<span className="text-xs text-muted-foreground">Excel 4.0 macro sheet (never run)</span>
+											<span className="text-xs text-muted-foreground">{t("previewOfficeMacroViewXlmSheet")}</span>
 										</button>
 									</li>
 								))}
@@ -452,7 +536,7 @@ export function MacroCodeViewer({ open, onOpenChange, fileName, inspection, find
 									className="min-h-0 flex-1 overflow-hidden rounded-md border"
 								>
 									{module !== undefined && module.source === undefined ? (
-										<p className="p-3 text-muted-foreground">This module is protected and can&apos;t be shown.</p>
+										<p className="p-3 text-muted-foreground">{t("previewOfficeMacroViewProtected")}</p>
 									) : (
 										<CodeEditor
 											// A different module is a different document: remount.
@@ -460,7 +544,7 @@ export function MacroCodeViewer({ open, onOpenChange, fileName, inspection, find
 											className="size-full"
 											doc={module !== undefined ? (module.source ?? "") : sheet === undefined ? "" : xlmText(sheet)}
 											extensions={module !== undefined ? SOURCE_EXTENSIONS : PLAIN_EXTENSIONS}
-											label="Macro code (read-only)"
+											label={t("previewOfficeMacroViewCodeLabel")}
 										/>
 									)}
 								</div>

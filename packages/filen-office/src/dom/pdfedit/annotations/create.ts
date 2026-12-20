@@ -1,4 +1,4 @@
-import type { PDFAnnotation, PDFDocument, PDFObject } from "mupdf"
+import type { Image, PDFAnnotation, PDFDocument, PDFObject } from "mupdf"
 import type { MupdfModule } from "../protocol"
 import {
 	calloutEnd,
@@ -413,6 +413,26 @@ export function addLine(
 // Image size limits for a stamp: the decoded pixmap lives in the engine heap.
 const MAX_STAMP_PIXELS = 25_000_000
 
+// Draws `bytes` (an encoded image: PNG, JPEG, …) as a stamp's picture and marks it an image stamp. /IT is written as a
+// name: the binding's setIntent writes null for StampImage.
+function setStampPicture(mupdf: MupdfModule, document: PDFDocument, annotation: PDFAnnotation, bytes: Uint8Array): void {
+	const image = new mupdf.Image(bytes)
+
+	try {
+		setStampImageOf(document, annotation, image)
+	} finally {
+		image.destroy()
+	}
+}
+
+// Draws `image` (the caller's to destroy) as a stamp's picture and marks it an image stamp.
+export function setStampImageOf(document: PDFDocument, annotation: PDFAnnotation, image: Image): void {
+	if (image.getWidth() * image.getHeight() > MAX_STAMP_PIXELS) throw new PdfAnnotationError("invalid", "image too large")
+
+	annotation.getObject().put("IT", document.newName("StampImage"))
+	annotation.setStampImage(image)
+}
+
 // An image stamp: `image` is the encoded file (PNG, JPEG, …; HEIC converted by the host first) drawn into `rect`.
 // The caller keeps `rect` at the image's aspect ratio.
 export function addImageStamp(
@@ -420,20 +440,17 @@ export function addImageStamp(
 	document: PDFDocument,
 	input: PdfAuthored & { readonly rect: PdfRect; readonly image: Uint8Array; readonly opacity?: number }
 ): PdfCreated {
-	const image = new mupdf.Image(input.image)
+	const page = loadPage(document, input.page)
+	const annotation = page.createAnnotation("Stamp")
 
-	if (image.getWidth() * image.getHeight() > MAX_STAMP_PIXELS) {
-		image.destroy()
+	try {
+		annotation.setRect(mutableRect(checkRect(input.rect)))
+		setStampPicture(mupdf, document, annotation, input.image)
+	} catch (error) {
+		page.deleteAnnotation(annotation)
 
-		throw new PdfAnnotationError("invalid", "image too large")
+		throw error
 	}
-
-	const annotation = loadPage(document, input.page).createAnnotation("Stamp")
-
-	annotation.setRect(mutableRect(checkRect(input.rect)))
-	annotation.setIntent("StampImage")
-	annotation.setStampImage(image)
-	image.destroy()
 
 	if (input.opacity !== undefined) annotation.setOpacity(clamp01(input.opacity))
 

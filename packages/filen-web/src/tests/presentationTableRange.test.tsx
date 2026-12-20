@@ -8,7 +8,7 @@ import type { CommandResult, OpenInfo, SlideLayer, SlideRender } from "@filen/of
 import { createShapeSelection, createTextEditing, type TextEditController } from "@filen/office/react/presentation"
 import { Schema } from "prosemirror-model"
 import { EditorState, TextSelection } from "prosemirror-state"
-import { PresentationTableRange, tableGroups } from "@/features/presentation/components/ribbon/table"
+import { PresentationTableRange, rangeStoreOf, tableGroups } from "@/features/presentation/components/ribbon/table"
 import type { PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
 import { previewPptxObjects } from "@/locales/en/previewPptx/objects"
 import "@/lib/i18n"
@@ -113,7 +113,7 @@ function mount(areas: readonly number[], open?: TextEditController, rtl = false)
 		</>
 	)
 
-	return { ops, view, slide: screen.getByTestId("slide") }
+	return { ops, view, slide: screen.getByTestId("slide"), selection }
 }
 
 const button = (name: string) => screen.getByRole("button", { name })
@@ -149,6 +149,42 @@ describe("presentation table cell ranges", () => {
 		})
 
 		expect(screen.queryByText("2 × 2 cells selected")).toBeNull()
+	})
+
+	it("notifies the range's subscribers only when a drag reaches another cell", () => {
+		const { slide, selection } = mount(PLAIN)
+		const store = rangeStoreOf(selection)
+		let notified = 0
+		const unsubscribe = store.subscribe(() => {
+			notified++
+		})
+
+		act(() => {
+			fireEvent.pointerDown(slide, { clientX: 50, clientY: 50, shiftKey: true, pointerId: 1, button: 0 })
+		})
+
+		const first = store.get()
+
+		expect(notified).toBe(1)
+
+		// Moves within the pressed cell set nothing new.
+		act(() => {
+			fireEvent.pointerMove(slide, { clientX: 60, clientY: 60, pointerId: 1 })
+			fireEvent.pointerMove(slide, { clientX: 70, clientY: 40, pointerId: 1 })
+		})
+
+		expect(notified).toBe(1)
+		expect(store.get()).toBe(first)
+
+		act(() => {
+			fireEvent.pointerMove(slide, { clientX: 150, clientY: 50, pointerId: 1 })
+			fireEvent.pointerMove(slide, { clientX: 160, clientY: 60, pointerId: 1 })
+			fireEvent.pointerUp(slide, { clientX: 160, clientY: 60, pointerId: 1 })
+		})
+
+		expect(notified).toBe(2)
+		expect(store.get()?.range).toEqual({ row: 0, col: 0, rows: 1, cols: 2 })
+		unsubscribe()
 	})
 
 	it("selects cells by Shift+arrow from the end of an open cell's text, and merges them", async () => {

@@ -8,7 +8,8 @@ import { FOOTER_TYPES, LAST_FOOTER_IDX, LAYOUT_FOOTERS, PLACEHOLDER_NAMES, TITLE
 // The Slide Master view's commands as ops, from what the page holds (the layout's render, the deck's size): Insert
 // Placeholder, and the Title and Footers checkboxes of a layout (PowerPoint's Master Layout group), and the Title, Text
 // and Footers of a master (its Master Layout dialog). A placeholder made on a layout has no box or formatting of its
-// own where its master has one (it inherits them), and an index no other placeholder of the layout has.
+// own where its master has one (it inherits them), and an index no other placeholder of the layout has. A placeholder
+// hidden (the Selection Pane) is still the layout's: a checkbox shows it again rather than adding a second one.
 
 export type MasterPlaceholderKind = "content" | "text" | "picture" | "chart" | "table" | "smartart" | "media"
 
@@ -36,9 +37,11 @@ interface LayoutPlaceholder {
 	readonly id: number
 	readonly type: PlaceholderType
 	readonly idx: number
+	// Not drawn (hidden in the Selection Pane).
+	readonly hidden?: true
 }
 
-// The layout's own placeholders, as its render's boxes name them.
+// The layout's own placeholders: those its render's boxes name, then the hidden ones it carries.
 export function layoutPlaceholders(render: SlideRender): LayoutPlaceholder[] {
 	const out = new Map<number, LayoutPlaceholder>()
 
@@ -48,11 +51,36 @@ export function layoutPlaceholders(render: SlideRender): LayoutPlaceholder[] {
 		if (box?.placeholder !== undefined && !out.has(box.id)) out.set(box.id, { id: box.id, ...box.placeholder })
 	}
 
+	for (const hidden of render.hiddenPlaceholders ?? [])
+		if (!out.has(hidden.id)) out.set(hidden.id, { id: hidden.id, type: hidden.type, idx: hidden.idx, hidden: true })
+
 	return [...out.values()]
 }
 
 function shapeIds(render: SlideRender): number[] {
-	return render.layers.flatMap(layer => (layer.box === undefined ? [] : [layer.box.id]))
+	return [
+		...render.layers.flatMap(layer => (layer.box === undefined ? [] : [layer.box.id])),
+		...(render.hiddenPlaceholders ?? []).map(hidden => hidden.id)
+	]
+}
+
+// The placeholders of a checkbox: shown when any is drawn; else the hidden ones shown again, or none (put back).
+function shownOrHidden(
+	render: SlideRender,
+	matching: readonly LayoutPlaceholder[]
+): { readonly kind: "delete" | "show"; readonly op: ShapeOp } | undefined {
+	if (matching.length === 0) return undefined
+
+	const shown = matching.filter(placeholder => placeholder.hidden !== true)
+
+	// Unchecked: every one goes, the hidden ones with the drawn.
+	if (shown.length > 0)
+		return { kind: "delete", op: { family: "shape", kind: "delete", slide: render.ref, shapes: matching.map(each => each.id) } }
+
+	return {
+		kind: "show",
+		op: { family: "shape", kind: "setHidden", slide: render.ref, shapes: matching.map(each => each.id), hidden: false }
+	}
 }
 
 function nextIdx(placeholders: readonly LayoutPlaceholder[]): number {
@@ -89,17 +117,18 @@ export function insertPlaceholderOp(deck: Pick<Deck, "size">, render: SlideRende
 	return { family: "shape", kind: "insert", slide: render.ref, shape }
 }
 
+// The checkboxes are checked while a placeholder of theirs is drawn (a hidden one is not seen).
 export function hasTitle(render: SlideRender): boolean {
-	return layoutPlaceholders(render).some(placeholder => TITLE_TYPES.has(placeholder.type))
+	return layoutPlaceholders(render).some(placeholder => placeholder.hidden !== true && TITLE_TYPES.has(placeholder.type))
 }
 
 export function hasFooters(render: SlideRender): boolean {
-	return layoutPlaceholders(render).some(placeholder => FOOTER_TYPES.has(placeholder.type))
+	return layoutPlaceholders(render).some(placeholder => placeholder.hidden !== true && FOOTER_TYPES.has(placeholder.type))
 }
 
 // A master's text placeholder (its Master Layout's Text checkbox).
 export function hasText(render: SlideRender): boolean {
-	return layoutPlaceholders(render).some(placeholder => placeholder.type === "body")
+	return layoutPlaceholders(render).some(placeholder => placeholder.hidden !== true && placeholder.type === "body")
 }
 
 // A master's placeholders inherit nothing: one put back takes the box PowerPoint's default master gives it (its
@@ -154,12 +183,15 @@ function masterBox(deck: MasterDeck, which: MasterBox): Xfrm {
 	}
 }
 
-// The Title checkbox: the title placeholder removed, or one put back that takes the master's box and style (on a
-// layout), or the default master's box (on the master, `master` its deck).
+// The Title checkbox: the title placeholder removed, a hidden one shown again, or one put back that takes the master's
+// box and style (on a layout), or the default master's box (on the master, `master` its deck).
 export function toggleTitleOp(render: SlideRender, master?: MasterDeck): DeckOp {
-	const titles = layoutPlaceholders(render).filter(placeholder => TITLE_TYPES.has(placeholder.type))
+	const titles = shownOrHidden(
+		render,
+		layoutPlaceholders(render).filter(placeholder => TITLE_TYPES.has(placeholder.type))
+	)
 
-	if (titles.length > 0) return { family: "shape", kind: "delete", slide: render.ref, shapes: titles.map(title => title.id) }
+	if (titles !== undefined) return titles.op
 
 	const id = nextShapeIdOf(shapeIds(render))
 
@@ -180,15 +212,19 @@ export function toggleTitleOp(render: SlideRender, master?: MasterDeck): DeckOp 
 	}
 }
 
-// The Text checkbox of a master: its text placeholder removed, or one put back in the default master's box (its
-// levels styled by the master's body style).
+// The Text checkbox of a master: its text placeholder removed, a hidden one shown again, or one put back in the default
+// master's box (its levels styled by the master's body style).
 export function toggleTextOp(render: SlideRender, master: MasterDeck): DeckOp {
-	const bodies = layoutPlaceholders(render).filter(placeholder => placeholder.type === "body")
+	const placeholders = layoutPlaceholders(render)
+	const bodies = shownOrHidden(
+		render,
+		placeholders.filter(placeholder => placeholder.type === "body")
+	)
 
-	if (bodies.length > 0) return { family: "shape", kind: "delete", slide: render.ref, shapes: bodies.map(each => each.id) }
+	if (bodies !== undefined) return bodies.op
 
 	const id = nextShapeIdOf(shapeIds(render))
-	const titles = layoutPlaceholders(render).filter(placeholder => TITLE_TYPES.has(placeholder.type)).length
+	const titles = placeholders.filter(placeholder => TITLE_TYPES.has(placeholder.type)).length
 
 	return {
 		family: "shape",
@@ -216,21 +252,27 @@ function footerRuns(type: PlaceholderType, fieldId: () => string): Run[] {
 	return []
 }
 
-// The Footers checkbox: the date, footer and slide number placeholders removed, or put back: on a layout each takes
-// the master's box and style, on the master (`master` its deck) the default master's box and alignment.
-// `fieldId` makes a field's {GUID}.
+// The Footers checkbox: the date, footer and slide number placeholders removed (hidden ones too), or put back: the
+// hidden ones shown again, and each type the layout has none of made: on a layout each takes the master's box and
+// style, on the master (`master` its deck) the default master's box and alignment. `fieldId` makes a field's {GUID}.
 export function toggleFootersOps(render: SlideRender, fieldId: () => string, master?: MasterDeck): readonly DeckOp[] {
 	const placeholders = layoutPlaceholders(render)
 	const footers = placeholders.filter(placeholder => FOOTER_TYPES.has(placeholder.type))
+	const decided = shownOrHidden(render, footers)
 
-	if (footers.length > 0) return [{ family: "shape", kind: "delete", slide: render.ref, shapes: footers.map(footer => footer.id) }]
+	if (decided?.kind === "delete") return [decided.op]
 
 	let id = nextShapeIdOf(shapeIds(render))
 	const used = new Set(placeholders.map(placeholder => placeholder.idx))
+	const present = new Set(footers.map(footer => footer.type))
 	let idx = 0
 	const ops: ShapeOp[] = []
 
+	if (decided !== undefined) ops.push(decided.op)
+
 	for (const { type, idx: preferred } of master === undefined ? LAYOUT_FOOTERS : MASTER_FOOTERS) {
+		if (present.has(type)) continue
+
 		idx = Math.max(idx, preferred)
 
 		while (used.has(idx)) idx++

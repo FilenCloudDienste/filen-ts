@@ -275,7 +275,7 @@ export class PagedEditor {
 			geometry: new PagedGeometry(
 				edits,
 				index,
-				{ page: at => this.page(at), info: at => this.shown[at] },
+				{ page: at => this.page(at), info: at => this.shown[at], peek: (first, last) => this.peekPages(first, last) },
 				this.tester,
 				region ?? Region.TEXTBOX
 			),

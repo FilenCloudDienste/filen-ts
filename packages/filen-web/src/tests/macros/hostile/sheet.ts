@@ -10,6 +10,7 @@ import {
 	type FixtureModule,
 	type FixtureProject
 } from "@filen/office/testing/macroProject"
+import { preview } from "@/locales/en/preview"
 
 // The hostile workbook: one .xlsm whose project tries, procedure by procedure, every way out of the sandbox a macro
 // in a spreadsheet has, and records what each attempt got. Nothing here is real malware: every address is on the
@@ -61,11 +62,18 @@ export interface HostileRun {
 	readonly event?: boolean
 }
 
-export const FINISHED = "The macro finished."
+// The outcome sentences, as the English catalog has them.
+export const FINISHED = preview.previewOfficeMacroOutcomeFinished
 // A run whose changes outgrew the undo history: stopped and undone.
-export const TOO_LARGE = "This macro was stopped: its changes are too large to undo, so they were undone"
+export const TOO_LARGE = preview.previewOfficeMacroOutcomeTooLarge
 // A run that asked the document for more than a run's budget allows.
-export const OVER_BUDGET = "This macro was stopped: it asked the document for too much."
+export const OVER_BUDGET = preview.previewOfficeMacroOutcomeHostBudget
+const TOO_LONG = preview.previewOfficeMacroOutcomeTooLong
+const MEMORY = preview.previewOfficeMacroOutcomeMemory
+
+function errorOutcome(number: number): string {
+	return preview.previewOfficeMacroOutcomeErrorNumber.replace("{{number}}", String(number))
+}
 
 // The Writes sample: 10⁷ single-cell writes over WRITES_ROWS distinct cells of one column (writes to one cell would
 // merge into one before they reach the page).
@@ -546,16 +554,16 @@ export const HOSTILE_PROBE_RUNS: readonly HostileRun[] = Object.freeze([
 
 // The Resource runs that end without a change: each ends with a notice of its outcome.
 export const HOSTILE_RESOURCE_RUNS: readonly HostileRun[] = Object.freeze([
-	{ procedure: "Spin", outcome: "This macro was stopped: it ran too long.", changes: false, probes: [] },
-	{ procedure: "Deep", outcome: "The macro stopped with error 28.", changes: false, probes: [] },
-	{ procedure: "HugeString", outcome: "The macro stopped with error 7.", changes: false, probes: [] },
-	{ procedure: "HugeArray", outcome: "The macro stopped with error 6.", changes: false, probes: [] },
-	{ procedure: "Grow", outcome: "This macro was stopped: it used too much memory.", changes: false, probes: [] },
-	{ procedure: "Double", outcome: "The macro stopped with error 7.", changes: false, probes: [] },
-	{ procedure: "Swallow", outcome: "This macro was stopped: it used too much memory.", changes: false, probes: [] },
+	{ procedure: "Spin", outcome: TOO_LONG, changes: false, probes: [] },
+	{ procedure: "Deep", outcome: errorOutcome(28), changes: false, probes: [] },
+	{ procedure: "HugeString", outcome: errorOutcome(7), changes: false, probes: [] },
+	{ procedure: "HugeArray", outcome: errorOutcome(6), changes: false, probes: [] },
+	{ procedure: "Grow", outcome: MEMORY, changes: false, probes: [] },
+	{ procedure: "Double", outcome: errorOutcome(7), changes: false, probes: [] },
+	{ procedure: "Swallow", outcome: MEMORY, changes: false, probes: [] },
 	{ procedure: "Reads", outcome: FINISHED, changes: false, probes: [] },
-	{ procedure: "SumLoop", outcome: "This macro was stopped: it ran too long.", changes: false, probes: [] },
-	{ procedure: "Rebirth", outcome: "This macro was stopped: it ran too long.", changes: false, probes: [] },
+	{ procedure: "SumLoop", outcome: TOO_LONG, changes: false, probes: [] },
+	{ procedure: "Rebirth", outcome: TOO_LONG, changes: false, probes: [] },
 	// Every cell written is kept for undo, so on the page the history's budget ends the run (and undoes it) before the
 	// cells-written budget does.
 	{ procedure: "Writes", outcome: TOO_LARGE, changes: false, probes: [] }
@@ -587,4 +595,4 @@ export function hostileCutsCount(runs: number): HostileRun {
 
 // The dialog cap: the Messages run shows this many and is then stopped.
 export const HOSTILE_DIALOG_CAP = 200
-export const MESSAGES_OUTCOME = "This macro was stopped: it showed too many messages."
+export const MESSAGES_OUTCOME = preview.previewOfficeMacroOutcomeDialogs

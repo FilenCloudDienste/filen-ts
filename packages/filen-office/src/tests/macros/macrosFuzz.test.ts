@@ -395,7 +395,7 @@ const RICH: FixtureProject = {
 	]
 }
 
-// RICH without what V3 normalization reads uncertainly (references, designer storages), so its V3 signature is valid.
+// RICH without what V3 normalization reads uncertainly in particular (references, designer storages).
 const CERTAIN: FixtureProject = { ...RICH, references: [], modules: RICH.modules.filter(module => module.kind !== "form") }
 
 const VBA7 = 0xb2
@@ -545,8 +545,8 @@ describe("fuzz seeds", () => {
 			const result = await readSource(source)
 			const signature = await verifyMacroSignatures(source, result.project, macroCryptoDeps, { now: NOW })
 
-			// RICH's references and designer storage make its V3 reading uncertain: weak, never valid.
-			expect(signature.signatures.map(details => details.state)).toEqual(["weak", "weak", seed.fixture === RICH ? "weak" : "valid"])
+			// No Office-signed V3 sample confirms the V3 reading: weak, never valid.
+			expect(signature.signatures.map(details => details.state)).toEqual(["weak", "weak", "weak"])
 			expect(await checkProject(seed.streams, seed)).toBe(true)
 		}
 	})

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { convertChart } from "../core/drawingml/chart/index"
 import { secondPlotPoints } from "../core/drawingml/chart/ofPie"
-import { trendFit } from "../core/drawingml/chart/trend"
+import { trendFit, trendLabel } from "../core/drawingml/chart/trend"
 import { drawingTheme } from "../core/drawingml/color"
 import {
 	DrawingList,
@@ -15,6 +15,7 @@ import {
 } from "../core/drawingml/displayList"
 import type { PaintContext } from "../core/drawingml/fill"
 import { drawingReader } from "../core/drawingml/reader"
+import { DEFAULT_TEXT } from "../core/drawingml/text"
 import { parseXml } from "../core/xml/index"
 
 // Up-down bars (c:upDownBars), trendline equation and R² labels, bar-of-pie and pie-of-pie (c:ofPieChart) and the
@@ -353,6 +354,21 @@ describe("trendline labels", () => {
 		expect(power?.coefficients[1]).toBeCloseTo(1.5, 9)
 		expect(fixed?.coefficients).toEqual([0, expect.closeTo(2, 9)])
 		expect(trendFit("exp", xs, [0, 1, 2, 3, 4], Number.NaN, Number.NaN)).toBeUndefined()
+	})
+
+	it("writes General E-notation with an uppercase E and a two-digit exponent, trailing mantissa digit or not", () => {
+		const shown = (value: number): string =>
+			trendLabel({ type: "linear", curve: x => x, coefficients: [], rSquared: value }, false, true, undefined, DEFAULT_TEXT, false)
+				.flatMap(paragraph => paragraph.runs.map(run => run.text))
+				.join("")
+
+		expect(shown(1.2345e-5)).toBe("R² = 1.234E-05")
+		expect(shown(1.2346e12)).toBe("R² = 1.235E+12")
+		expect(shown(12345678901)).toBe("R² = 1.235E+10")
+		expect(shown(0.00001)).toBe("R² = 1E-05")
+		expect(shown(2.5e10)).toBe("R² = 2.5E+10")
+		expect(shown(-1.2e-5)).toBe("R² = -1.2E-05")
+		expect(shown(1.2345e-150)).toBe("R² = 1.234E-150")
 	})
 })
 

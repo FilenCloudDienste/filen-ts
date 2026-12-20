@@ -134,7 +134,9 @@ export function numberText(value: number, type: MacroNumberType): string {
 	return String(rounded)
 }
 
-// A numeric string (decimal, or &H/&O), or undefined. Linear in the text, which is attacker data.
+// A numeric string (decimal, en-US formatted, or &H/&O), or undefined: the string coercion of CDbl, CLng, IsNumeric
+// and the operators (not Val, which stops at the first character that is not part of a plain number). Linear in the
+// text, which is attacker data.
 export function parseNumericText(text: string): number | undefined {
 	const trimmed = text.trim()
 
@@ -150,11 +152,103 @@ export function parseNumericText(text: string): number | undefined {
 		return Number.parseInt(trimmed.slice(2), 8)
 	}
 
-	return undefined
+	return parseFormattedNumber(trimmed)
 }
 
 function isDigit(c: number): boolean {
 	return c >= 0x30 && c <= 0x39
+}
+
+function isSign(c: number): boolean {
+	return c === 0x2b || c === 0x2d
+}
+
+// en-US number text as OLE's locale number parser reads it for a string coercion: thousands separators between the
+// digits of the integer part ("1,000", and "1,2,3" as 123), a leading or trailing $, a leading or trailing sign, and
+// parentheses for a negative number ("(5)"), around a plain decimal number. undefined otherwise.
+function parseFormattedNumber(text: string): number | undefined {
+	let start = 0
+	let end = text.length
+	let negative = false
+	let signed = false
+	let currency = false
+
+	if (text.charCodeAt(0) === 0x28) {
+		if (end < 3 || text.charCodeAt(end - 1) !== 0x29) {
+			return undefined
+		}
+
+		negative = true
+		signed = true
+		start++
+		end--
+	}
+
+	// At most one sign and one $, in either order, before the number and after it.
+	for (let k = 0; k < 2 && start < end; k++) {
+		const c = text.charCodeAt(start)
+
+		if (isSign(c) && !signed) {
+			signed = true
+			negative = c === 0x2d
+			start++
+		} else if (c === 0x24 && !currency) {
+			currency = true
+			start++
+		}
+	}
+
+	for (let k = 0; k < 2 && start < end; k++) {
+		const c = text.charCodeAt(end - 1)
+
+		if (isSign(c) && !signed) {
+			signed = true
+			negative = c === 0x2d
+			end--
+		} else if (c === 0x24 && !currency) {
+			currency = true
+			end--
+		}
+	}
+
+	if (start >= end || isSign(text.charCodeAt(start))) {
+		return undefined
+	}
+
+	// Commas only between two digits of the integer part; a comma after it stays in the body and fails the decimal
+	// check below.
+	let commas = false
+	let intEnd = start
+
+	while (intEnd < end) {
+		const c = text.charCodeAt(intEnd)
+
+		if (c === 0x2c) {
+			if (intEnd === start || intEnd + 1 >= end || !isDigit(text.charCodeAt(intEnd - 1)) || !isDigit(text.charCodeAt(intEnd + 1))) {
+				return undefined
+			}
+
+			commas = true
+		} else if (!isDigit(c)) {
+			break
+		}
+
+		intEnd++
+	}
+
+	if (!commas && !signed && !currency) {
+		return undefined
+	}
+
+	const body = commas ? text.slice(start, intEnd).replaceAll(",", "") + text.slice(intEnd, end) : text.slice(start, end)
+
+	if (!isDecimalText(body)) {
+		return undefined
+	}
+
+	const value = Number(body)
+
+	return negative ? 0 - value : value
 }
 
 // [+-] digits [. digits] [e [+-] digits], with a digit before or after the point. One pass, no RegExp.
@@ -334,17 +428,26 @@ function promoted(type: MacroNumberType): MacroNumberType | undefined {
 	}
 }
 
-// A Variant For counter plus its step: the sum in their common type, widened while it is past that type's range
-// (Variant arithmetic), Overflow only past Currency, LongLong or Double.
-export function forCounterSum(counter: number, counterType: MacroNumberType, step: number, stepType: MacroNumberType): MacroConstValue {
-	const value = counter + step
-	let type = sumType(counterType, stepType)
+// value as a Variant result of type: widened while it is past that type's range (Variant arithmetic), Overflow only
+// past Currency, LongLong or Double.
+function widenedNumber(value: number, type: MacroNumberType): MacroConstValue {
+	let result = type
 
-	while (!inRange(value, type)) {
-		type = promoted(type) ?? overflow()
+	while (!inRange(value, result)) {
+		result = promoted(result) ?? overflow()
 	}
 
-	return checkedNumber(value, type)
+	return checkedNumber(value, result)
+}
+
+// A sum, difference or product of type: widened past its range when an operand is a Variant, Overflow otherwise.
+function sumResult(value: number, type: MacroNumberType, widen: boolean): MacroConstValue {
+	return widen ? widenedNumber(value, type) : checkedNumber(value, type)
+}
+
+// A Variant For counter plus its step: the sum in their common type, widened while it is past that type's range.
+export function forCounterSum(counter: number, counterType: MacroNumberType, step: number, stepType: MacroNumberType): MacroConstValue {
+	return widenedNumber(counter + step, sumType(counterType, stepType))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -392,9 +495,16 @@ function isPlainNumber(type: MacroNumberType): boolean {
 }
 
 // The common case of binaryOp, two Integer, Long or Double operands, without the intermediate objects of the
-// general path: the same rules (wider result type, Overflow, Division by zero), or undefined to take the general
-// path.
-function numberOp(op: string, a: number, aType: MacroNumberType, b: number, bType: MacroNumberType): MacroConstValue | undefined {
+// general path: the same rules (wider result type, Overflow or widening, Division by zero), or undefined to take the
+// general path.
+function numberOp(
+	op: string,
+	a: number,
+	aType: MacroNumberType,
+	b: number,
+	bType: MacroNumberType,
+	widen: boolean
+): MacroConstValue | undefined {
 	if (!isPlainNumber(aType) || !isPlainNumber(bType)) {
 		return undefined
 	}
@@ -403,7 +513,7 @@ function numberOp(op: string, a: number, aType: MacroNumberType, b: number, bTyp
 		case "+":
 		case "-":
 		case "*":
-			return checkedNumber(op === "+" ? a + b : op === "-" ? a - b : a * b, wider(aType, bType))
+			return sumResult(op === "+" ? a + b : op === "-" ? a - b : a * b, wider(aType, bType), widen)
 		case "\\":
 		case "mod":
 			if (aType === "double" || bType === "double") {
@@ -434,7 +544,9 @@ function numberOp(op: string, a: number, aType: MacroNumberType, b: number, bTyp
 
 export type MacroUnaryOperator = "-" | "+" | "not"
 
-export function unaryOp(op: MacroUnaryOperator, value: MacroConstValue): MacroConstValue {
+// widen: the operand is a Variant, so a negation past the range of its type widens it (Integer -32768 to Long 32768)
+// instead of overflowing.
+export function unaryOp(op: MacroUnaryOperator, value: MacroConstValue, widen = false): MacroConstValue {
 	if (value.type === "null") {
 		return NULL_VALUE
 	}
@@ -459,18 +571,23 @@ export function unaryOp(op: MacroUnaryOperator, value: MacroConstValue): MacroCo
 
 	const n = numericOf(value)
 
-	return checkedNumber(-n.value, n.type === "byte" ? "integer" : n.type)
+	return sumResult(-n.value, n.type === "byte" ? "integer" : n.type, widen)
 }
 
 // The binary operators but Like and Is (lower-case keys). undefined for an operator this does not handle.
+//
+// widen: an operand is a Variant, so a sum, difference or product past the range of its type widens it (Byte to
+// Integer, Integer to Long, Long and Single to Double) instead of overflowing, as Variant arithmetic does. Typed
+// operands (literals, typed variables, CInt …) overflow: `200 * 200` is error 6, `Dim a: a = 200: a * 200` is 40000.
 export function binaryOp(
 	op: string,
 	left: MacroConstValue,
 	right: MacroConstValue,
-	context: MacroScalarContext
+	context: MacroScalarContext,
+	widen = false
 ): MacroConstValue | undefined {
 	if (left.type === "number" && right.type === "number") {
-		const fast = numberOp(op, left.value, left.numberType, right.value, right.numberType)
+		const fast = numberOp(op, left.value, left.numberType, right.value, right.numberType, widen)
 
 		if (fast !== undefined) {
 			return fast
@@ -498,14 +615,14 @@ export function binaryOp(
 				return right
 			}
 
-			return arithmetic(op, left, right)
+			return arithmetic(op, left, right, widen)
 		case "-":
 		case "*":
 		case "/":
 		case "\\":
 		case "mod":
 		case "^":
-			return arithmetic(op, left, right)
+			return arithmetic(op, left, right, widen)
 		case "=":
 		case "<>":
 		case "<":
@@ -524,7 +641,7 @@ export function binaryOp(
 	}
 }
 
-function arithmetic(op: string, left: MacroConstValue, right: MacroConstValue): MacroConstValue {
+function arithmetic(op: string, left: MacroConstValue, right: MacroConstValue, widen: boolean): MacroConstValue {
 	if (left.type === "null" || right.type === "null") {
 		return NULL_VALUE
 	}
@@ -577,9 +694,10 @@ function arithmetic(op: string, left: MacroConstValue, right: MacroConstValue): 
 			return checkedNumber(result, "double")
 		}
 		default:
-			return checkedNumber(
+			return sumResult(
 				op === "+" ? a.value + b.value : op === "-" ? a.value - b.value : a.value * b.value,
-				sumType(a.type, b.type)
+				sumType(a.type, b.type),
+				widen
 			)
 	}
 }

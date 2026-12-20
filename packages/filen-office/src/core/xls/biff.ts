@@ -140,6 +140,9 @@ export function decodeChars(bytes: Uint8Array, from: number, count: number, wide
 export class BiffCursor {
 	readonly data: Uint8Array
 	private readonly breaks: readonly number[]
+	// The first break at or past `at` when chars() last ran: a cursor that only moves forward resumes the scan there,
+	// so reading a whole shared string table stays linear in its breaks.
+	private nextBreak = 0
 	at: number
 
 	constructor(record: { readonly data: Uint8Array; readonly breaks: readonly number[] }, at: number = 0) {
@@ -189,9 +192,7 @@ export class BiffCursor {
 	chars(count: number, wide: boolean): string {
 		let out = ""
 		let left = count
-		let k = 0
-
-		while (k < this.breaks.length && (this.breaks[k] ?? 0) < this.at) k++
+		let k = this.breakIndex()
 
 		while (left > 0 && this.at < this.data.length) {
 			if (this.breaks[k] === this.at) {
@@ -214,7 +215,34 @@ export class BiffCursor {
 			left -= fit
 		}
 
+		this.nextBreak = k
+
 		return out
+	}
+
+	// The index of the first break at or past `at`: forward from the last one, or a binary search once `at` has
+	// been moved back before it.
+	private breakIndex(): number {
+		const breaks = this.breaks
+		let k = this.nextBreak
+
+		if (k > 0 && (breaks[k - 1] ?? 0) >= this.at) {
+			let low = 0
+			let high = k - 1
+
+			while (low < high) {
+				const mid = (low + high) >>> 1
+
+				if ((breaks[mid] ?? 0) < this.at) low = mid + 1
+				else high = mid
+			}
+
+			return low
+		}
+
+		while (k < breaks.length && (breaks[k] ?? 0) < this.at) k++
+
+		return k
 	}
 
 	// XLUnicodeString (§2.5.294): a 2-byte count, a flag byte, the characters.

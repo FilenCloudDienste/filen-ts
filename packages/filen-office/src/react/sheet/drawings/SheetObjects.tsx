@@ -36,7 +36,18 @@ import {
 } from "./canvasPicture"
 import { isMacPlatform, shortcutOf, type SheetKeyBindings } from "../keys"
 import { FittedPictures, fittedSize, wantsFit } from "./fitted"
-import { anchorBox, anchorOf, draggedBox, macroAreaAt, nearView, otherPanes, placeOnScreen, type Handle, type SheetBox } from "./geometry"
+import {
+	anchorBox,
+	anchorOf,
+	draggedBox,
+	macroAreaAt,
+	nearView,
+	otherPanes,
+	placeOnScreen,
+	sameKeys,
+	type Handle,
+	type SheetBox
+} from "./geometry"
 
 // A sheet's drawing objects over the grid (SheetGrid's children): each drawn as SVG from its display list (pictures'
 // media read once and shared), or by `renderGraphic` (charts), placed on its anchor and re-placed imperatively on
@@ -1140,14 +1151,6 @@ function sameCounts(a: ReadonlyMap<number, number>, b: ReadonlyMap<number, numbe
 	if (a.size !== b.size) return false
 
 	for (const [key, count] of b) if (a.get(key) !== count) return false
-
-	return true
-}
-
-function sameKeys(a: ReadonlySet<number>, b: ReadonlySet<number>): boolean {
-	if (a.size !== b.size) return false
-
-	for (const key of b) if (!a.has(key)) return false
 
 	return true
 }

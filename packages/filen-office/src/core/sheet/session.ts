@@ -533,9 +533,11 @@ export const SESSION_HISTORY_BYTES = 64 * 1024 * 1024
 interface OpenGroup {
 	readonly steps: SheetEditStep[]
 	bytes: number
-	// The state it opened on, and the redo entries its first edit set aside (null before one): a rollback brings both back.
+	// The state it opened on, and the redo entries its first edit set aside (null before one) with their bytes: a
+	// rollback brings both back.
 	readonly before: number
 	redos: HistoryEntry[] | null
+	redoBytes: number
 }
 
 class StepHistory {
@@ -576,7 +578,21 @@ class StepHistory {
 
 			if (group.redos === null) {
 				group.redos = this.redos
+				group.redoBytes = this.redos.reduce((sum, entry) => sum + entry.bytes, 0)
 				this.redos = []
+			}
+
+			// The open group shares the budget with the undo stack and the redo entries it set aside: as it grows,
+			// those go first (a commit drops them anyway), then the oldest undo entries.
+			if (group.redoBytes > 0 && this.weight + group.bytes + group.redoBytes > this.budget) {
+				group.redos = []
+				group.redoBytes = 0
+			}
+
+			while (this.undos.length > 0 && this.weight + group.bytes > this.budget) {
+				const dropped = this.undos.shift()
+
+				this.weight -= dropped?.bytes ?? 0
 			}
 
 			this.current = after
@@ -589,13 +605,13 @@ class StepHistory {
 		this.current = after
 	}
 
-	// Whether recording `step` would take the open group past the budget.
+	// Whether recording `step` would take the open group past the budget (the undo stack gives way to it up to there).
 	overflows(step: SheetEditStep): boolean {
 		return this.group !== null && this.group.bytes + stepBytes(step) > this.budget
 	}
 
 	begin(): void {
-		this.group = { steps: [], bytes: 0, before: this.current, redos: null }
+		this.group = { steps: [], bytes: 0, before: this.current, redos: null, redoBytes: 0 }
 	}
 
 	// Closes the open group (null when none is): commit keeps its edits as one step; else the caller undoes them, last

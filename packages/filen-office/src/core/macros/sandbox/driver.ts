@@ -672,7 +672,17 @@ export class MacroSandboxDriver {
 		const step = next()
 
 		switch (step.kind) {
-			case "yield":
+			case "yield": {
+				// The status line the macro set since, when it is due: the VM steps on once the page has it.
+				const status = run.project.client.statusMessage(this.env.now())
+
+				if (status !== undefined) {
+					run.phase = "waiting"
+					this.env.post(status)
+
+					return
+				}
+
 				this.beat(run)
 				this.env.schedule(() => {
 					if (this.active === run && run.phase === "running") {
@@ -681,6 +691,7 @@ export class MacroSandboxDriver {
 				})
 
 				return
+			}
 			case "host":
 				run.phase = "waiting"
 				this.env.post(run.project.client.send(step.request))
@@ -735,6 +746,18 @@ export class MacroSandboxDriver {
 				return
 			case "ended":
 				this.finish(run, next.end)
+
+				return
+			case "continue":
+				run.phase = "running"
+
+				if (next.terminated === "protocol") {
+					this.fault()
+				} else if (next.terminated !== undefined) {
+					run.project.vm.stop(next.terminated)
+				}
+
+				this.advance(run, () => run.project.vm.step())
 
 				return
 			case "protocol":

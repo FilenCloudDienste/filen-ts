@@ -405,6 +405,14 @@ export function warpApproximated(warp: TextWarp, width: number, height: number):
 	return evaluate(warp, width, height).approximate
 }
 
+// Whether a warp in a width × height px text box has paths a fit can map text onto: known and not collapsing.
+// Independent of the text (cached per box size), so a host can tell before laying it out.
+export function warpFits(warp: TextWarp, width: number, height: number): boolean {
+	const { paths, degenerate } = evaluate(warp, width, height)
+
+	return paths !== undefined && !degenerate
+}
+
 // The affine map (text box px → text box px) drawing lines [from, to) (their fragments styled by `styles`) warped in
 // their width × height px text box, whose top left corner the lines' coordinates put at (x, y); undefined when the
 // warp is unknown or there is no text to place.

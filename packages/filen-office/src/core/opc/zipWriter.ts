@@ -48,11 +48,13 @@ export type ZipPlanItem =
 
 // A run of content already raw-deflated, spliced into an entry's stream as is: non-final blocks ending on a byte
 // boundary (a sync flush), from a fresh stream (no back-reference before its start). `crc` and `size` are those
-// of the bytes it inflates to.
+// of the bytes it inflates to. A `final` piece is a whole stream to its final block, and ends the entry: no
+// content may follow it.
 export interface DeflatedPiece {
 	readonly deflated: Uint8Array
 	readonly crc: number
 	readonly size: number
+	readonly final?: boolean
 }
 
 // Pieces of which some are already deflated: a compressed entry takes them through pieces(), the others
@@ -543,6 +545,8 @@ async function deflateMixed(
 	let stream: SyncDeflate | undefined = undefined
 	let crc = 0
 	let fed = 0
+	// A final piece went in: the stream is ended.
+	let ended = false
 	const close = (final: boolean): void => {
 		if (stream !== undefined) appendAll(parts, stream.end(final).parts)
 
@@ -550,6 +554,10 @@ async function deflateMixed(
 	}
 
 	for await (const piece of bytes.pieces()) {
+		if (ended && (piece instanceof Uint8Array ? piece.length : piece.size) > 0) {
+			throw new ZipError("corrupt", "Entry content follows the end of its deflate stream")
+		}
+
 		if (piece instanceof Uint8Array) {
 			for (let at = 0; at < piece.length; at += DEFLATE_SLICE) {
 				const slice = piece.subarray(at, Math.min(piece.length, at + DEFLATE_SLICE))
@@ -572,12 +580,13 @@ async function deflateMixed(
 		crc = crc32Combine(crc, piece.crc, piece.size)
 		fed += piece.size
 		parts.push(piece.deflated)
+		ended = piece.final === true
 	}
 
 	if (fed !== bytes.length) throw new ZipError("corrupt", `Entry content is ${fed} bytes, not ${bytes.length}`)
 
 	if (stream !== undefined) close(true)
-	else parts.push(FINAL_EMPTY_BLOCK)
+	else if (!ended) parts.push(FINAL_EMPTY_BLOCK)
 
 	let size = 0
 

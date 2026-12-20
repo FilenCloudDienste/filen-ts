@@ -188,6 +188,21 @@ describe("form controls: reading", () => {
 		expect(part?.properties).toMatchObject({ checked: 1, link: "$C$1", flat: true })
 	})
 
+	it("skips an object type that names an Object.prototype member, so the layout stays cloneable", () => {
+		const hostile = ["constructor", "toString", "valueOf", "hasOwnProperty", "__proto__"]
+		const shapes = hostile.map((type, k) => control(1040 + k, type, "1, 0, 1, 0, 2, 0, 2, 0", "")).join("")
+		const read = readVmlControls(parseXml(encodeUtf8(`${VML_HEAD}${shapes}</xml>`)))
+
+		expect(read).toEqual([])
+
+		for (const type of hostile) {
+			const part = readControlPart(parseXml(encodeUtf8(`<formControlPr xmlns="${X14}" objectType="${type}"/>`)))
+
+			expect(part?.kind).toBeNull()
+			expect(() => structuredClone(part)).not.toThrow()
+		}
+	})
+
 	it("lists the sheet's controls in the layout, with option buttons grouped by their group box", async () => {
 		const { session, sheets } = await open()
 		const sheet = sheets[0] ?? 0

@@ -137,7 +137,7 @@ function FieldForm({ context, widget }: { context: PdfToolContext; widget: PdfWi
 	const tooltip = tooltipDraft.value
 	const maxLengthDraft = useDraft<never>(widget.maxLength === 0 ? "" : String(widget.maxLength))
 	const maxLength = maxLengthDraft.value
-	const exportDraft = useDraft<true>(widget.onState ?? "")
+	const exportDraft = useDraft<true>(widget.exportValue ?? "")
 	const exportValue = exportDraft.value
 	const exportError = exportDraft.error !== null
 	const optionsDraft = useDraft<never>(optionLines(widget))
@@ -261,7 +261,7 @@ function FieldForm({ context, widget }: { context: PdfToolContext; widget: PdfWi
 					/>
 				</div>
 			) : null}
-			{button && widget.onState !== null ? (
+			{button && widget.exportValue !== null ? (
 				<div className="flex flex-col gap-1.5">
 					<Label htmlFor={`${id}-export`}>{t("previewPdfFormDesignExportValue")}</Label>
 					<Input
@@ -276,7 +276,7 @@ function FieldForm({ context, widget }: { context: PdfToolContext; widget: PdfWi
 							exportDraft.edit(event.target.value)
 						}}
 						onBlur={() => {
-							if (exportValue === widget.onState) return
+							if (exportValue === widget.exportValue) return
 							if (exportValueProblem(exportValue) !== null) {
 								exportDraft.fail(true)
 

@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest"
 import { flattenOdp, isFlatOdf, unflattenOdp } from "../core/odp/flat"
-import { openOdp } from "../core/odp/read/document"
+import { ODP_MACROS_PART, openOdp } from "../core/odp/read/document"
 import { bytesSource, ZipArchive } from "../core/opc/index"
-import type { DeckOp } from "../core/presentation/edit/ops"
-import { PresentationError, type SlideNode } from "../core/presentation/model"
+import { registerInsertedMedia } from "../core/presentation/edit/apply/media"
+import type { DeckOp, FileLike, InsertedMedia } from "../core/presentation/edit/ops"
+import { PresentationError, type ShapeNode, type SlideNode } from "../core/presentation/model"
 import { decodeUtf8 } from "../core/xml/index"
+import { mediaCapability } from "../dom/presentation/engine/media"
 import { odpParts } from "../dom/presentation/engine/open/odp"
 import { setDeckPassword } from "../dom/presentation/engine/password"
 import { odpBytes, ODP_NS } from "./odpFixtures"
@@ -19,13 +21,14 @@ const PNG = new Uint8Array([
 const PNG_BASE64 = Buffer.from(PNG).toString("base64")
 const CM = 360_000
 
-function flatDeck(options: { readonly mimetype?: string; readonly object?: string } = {}): Uint8Array {
+function flatDeck(options: { readonly mimetype?: string; readonly object?: string; readonly scripts?: string } = {}): Uint8Array {
 	const mimetype = options.mimetype ?? "application/vnd.oasis.opendocument.presentation"
 
 	return new TextEncoder().encode(
 		`<?xml version="1.0" encoding="UTF-8"?>\n<office:document ${ODP_NS} xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:config="urn:oasis:names:tc:opendocument:xmlns:config:1.0" office:version="1.3" office:mimetype="${mimetype}">` +
 			"<office:meta><dc:title>Flat deck</dc:title></office:meta>" +
 			'<office:settings><config:config-item-set config:name="ooo:view-settings"/></office:settings>' +
+			(options.scripts === undefined ? "" : `<office:scripts>${options.scripts}</office:scripts>`) +
 			'<office:font-face-decls><style:font-face style:name="Liberation Sans" svg:font-family="\'Liberation Sans\'"/></office:font-face-decls>' +
 			"<office:styles>" +
 			`<draw:fill-image draw:name="Tile"><office:binary-data>${PNG_BASE64}</office:binary-data></draw:fill-image>` +
@@ -126,6 +129,32 @@ describe("flat ODF presentations", () => {
 
 		expect(named(slide, "Picture").kind).toBe("pic")
 		expect(opened.deck.size).toEqual({ cx: 28 * CM, cy: 21 * CM })
+	})
+
+	it("reads embedded Basic as the package's Basic parts and keeps it inline when written flat", async () => {
+		const scripts =
+			'<office:script script:language="ooo:Basic"><ooo:libraries xmlns:ooo="http://openoffice.org/2004/office">' +
+			'<ooo:library-embedded ooo:name="Standard"><ooo:module ooo:name="Module1"><ooo:source-code>Sub Main\nEnd Sub\n</ooo:source-code></ooo:module></ooo:library-embedded>' +
+			"</ooo:libraries></office:script>"
+		const zip = await unflattenOdp(flatDeck({ scripts }))
+		const parts = await entries(zip)
+
+		expect(parts.get("Basic/script-lc.xml")).toContain('library:name="Standard" library:link="false"')
+		expect(parts.get("Basic/Standard/script-lb.xml")).toContain('<library:element library:name="Module1"/>')
+		expect(parts.get("Basic/Standard/Module1.xml")).toContain(">Sub Main\nEnd Sub\n</script:module>")
+		expect(parts.get("content.xml")).toContain("ooo:library-embedded")
+
+		const opened = await openOdp(bytesSource(zip))
+
+		if (opened.kind !== "opened") throw new Error(opened.reason)
+
+		// The deck reports macros, so the page inspects them.
+		expect(opened.deck.opaque.some(ref => ref.part === ODP_MACROS_PART)).toBe(true)
+
+		const flat = decodeUtf8(await flattenOdp(zip))
+
+		expect(flat).toContain('<ooo:module ooo:name="Module1"><ooo:source-code>Sub Main\nEnd Sub\n</ooo:source-code>')
+		expect(flat).not.toContain("script-lc")
 	})
 
 	it("splits an embedded object into its own directory and inlines it again when written flat", async () => {
@@ -363,6 +392,145 @@ describe("flat ODF presentations", () => {
 
 		expect(named(slide, "Box").xfrm?.y).toBe(5 * CM)
 		expect(named(slide, "Picture").kind).toBe("pic")
+	})
+
+	it("refuses a video, an audio clip or a transition sound up front, so every save of the flat deck still writes", async () => {
+		const d = await driveSession(flatDeck())
+		const deck = d.session.deck
+		const slide = deck.slides[0] ?? never()
+		const reads = { count: 0 }
+		const clip = new Uint8Array(4096)
+		const file: FileLike = {
+			size: clip.length,
+			name: "clip.mp4",
+			type: "video/mp4",
+			slice: (start = 0, end = clip.length) => ({
+				arrayBuffer: () => {
+					reads.count++
+
+					return Promise.resolve(clip.slice(start, end).buffer)
+				}
+			})
+		}
+
+		// The worker refuses to register one before a byte of it is read.
+		expect(await mediaCapability.registerMedia({ ...d.context, lane: "background" }, { kind: "file", file })).toEqual({
+			kind: "refused",
+			reason: "unsupported"
+		})
+		expect(reads.count).toBe(0)
+
+		// An op naming a medium registered all the same is refused before it lands.
+		registerInsertedMedia(deck, 1, {
+			bytes: {
+				length: clip.length,
+				chunks: async function* () {
+					yield await Promise.resolve(clip)
+				}
+			},
+			size: clip.length,
+			crc32: 0,
+			contentType: "audio/wav",
+			name: "chime.wav",
+			container: "wav"
+		})
+
+		const media: InsertedMedia = { id: 1, kind: "audio", contentType: "audio/wav", size: clip.length, crc32: 0 }
+		const shape: ShapeNode = {
+			id: 0,
+			name: "chime.wav",
+			hidden: false,
+			kind: "pic",
+			xfrm: { x: CM, y: CM, cx: 2 * CM, cy: 2 * CM, rot: 0, flipH: false, flipV: false }
+		}
+
+		expect(
+			await d.command({
+				family: "media",
+				kind: "insert",
+				slide,
+				shape,
+				media: { ...media, poster: { bytes: PNG, contentType: "image/png", width: 1, height: 1 } }
+			})
+		).toMatchObject({ ok: false, refusal: "unsupported" })
+		expect(
+			await d.command({
+				family: "transition",
+				kind: "set",
+				slides: [slide],
+				transition: {
+					kind: "fade",
+					namespace: "p",
+					options: {},
+					durationMs: 700,
+					advance: { onClick: true },
+					sound: { kind: "embedded", part: "inserted:1", name: "chime.wav", loop: false }
+				},
+				media
+			})
+		).toMatchObject({ ok: false, refusal: "unsupported" })
+
+		// A transition without a sound is taken, and the deck saves flat.
+		expect(
+			await d.command({
+				family: "transition",
+				kind: "set",
+				slides: [slide],
+				transition: { kind: "fade", namespace: "p", options: {}, durationMs: 700, advance: { onClick: true } }
+			})
+		).toMatchObject({ ok: true })
+
+		const saved = await d.save()
+
+		expect(saved.result.kind).toBe("written")
+		expect(isFlatOdf(saved.bytes ?? new Uint8Array())).toBe(true)
+		expect(text(saved.bytes)).not.toContain("Media/")
+	})
+
+	it("inlines a picture only for the elements ODF lets hold one, and holds the written document to a limit", async () => {
+		// Links to the slide's picture from elements of a namespace ODF does not define (in the settings, where nothing
+		// else reads them): read and written as they are, never a copy of the picture each.
+		const foreign = Array.from({ length: 50 }, () => '<x:image xlink:href="Pictures/image2.png"/>').join("")
+		const markup = text(flatDeck()).replace(
+			"</office:settings>",
+			`<config:config-item-set config:name="x" xmlns:x="urn:example:foreign">${foreign}</config:config-item-set></office:settings>`
+		)
+		const zip = await unflattenOdp(new TextEncoder().encode(markup))
+		const flat = text(await flattenOdp(zip))
+
+		expect(flat.match(/<office:binary-data>/gu)).toHaveLength(2)
+		expect(flat.match(/<x:image xlink:href="Pictures\/image2\.png"\/>/gu)).toHaveLength(50)
+
+		// The same picture linked by many draw:image elements: each holds its copy, up to the limit.
+		const images = Array.from(
+			{ length: 50 },
+			() => '<draw:frame svg:width="1cm" svg:height="1cm"><draw:image xlink:href="Pictures/image2.png"/></draw:frame>'
+		).join("")
+		const many = await unflattenOdp(new TextEncoder().encode(text(flatDeck()).replace("</draw:page>", `${images}</draw:page>`)))
+		const whole = await flattenOdp(many)
+
+		expect(text(whole).match(/<office:binary-data>/gu)).toHaveLength(52)
+		await expect(flattenOdp(many, { maxBytes: whole.length - 1 })).rejects.toMatchObject({ reason: "tooLarge" })
+		await expect(flattenOdp(many, { maxBytes: whole.length })).resolves.toHaveLength(whole.length)
+	})
+
+	it("gives the host a turn while it reads and writes a flat document, when sliced", async () => {
+		let pauses = 0
+		const slicing = {
+			pause: () => {
+				pauses++
+
+				return Promise.resolve()
+			},
+			sliceMs: 0,
+			now: () => 0
+		}
+		const zip = await unflattenOdp(flatDeck({ object: CHART_OBJECT + OLE_OBJECT }), slicing)
+		const read = pauses
+
+		expect(read).toBeGreaterThan(0)
+		expect(text(await flattenOdp(zip, { slicing }))).toBe(text(await flattenOdp(zip)))
+		expect(pauses).toBeGreaterThan(read)
 	})
 
 	it("refuses a password for a flat deck, which cannot hold one", async () => {

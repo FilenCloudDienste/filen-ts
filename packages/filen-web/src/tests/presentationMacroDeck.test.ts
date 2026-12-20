@@ -169,11 +169,43 @@ describe("the deck a macro reads", () => {
 		host.adapter.beginGroup(() => undefined)
 		await host.bridge.apply(OP, signal)
 
-		// The slide moved to revision 11: read again in full; a later read with nothing changed answers unchanged.
-		expect(session.macroDeck).toHaveBeenLastCalledWith(new Map([[SLIDE, 10]]))
+		// Only the op's slide is read again, at revision 11; a later list with nothing changed answers unchanged.
+		expect(session.macroDeck).toHaveBeenLastCalledWith(new Map([[SLIDE, 10]]), SLIDE)
 		await host.bridge.list(signal)
-		expect(session.macroDeck).toHaveBeenLastCalledWith(new Map([[SLIDE, 11]]))
+		expect(session.macroDeck).toHaveBeenLastCalledWith(new Map([[SLIDE, 11]]), undefined)
 		expect(host.view.shapeIds(SLIDE)).toEqual(new Set([2, 3]))
+	})
+
+	it("reads the whole deck again after an op on the slides themselves", async () => {
+		const { host, session } = fake([{ ok: true, revision: 11, dirty: true, group: "started" }])
+
+		await host.bridge.list(signal)
+		host.adapter.beginGroup(() => undefined)
+		await host.bridge.apply({ family: "slide", kind: "duplicate", slide: SLIDE, at: 1 }, signal)
+
+		expect(session.macroDeck).toHaveBeenLastCalledWith(new Map([[SLIDE, 10]]), undefined)
+	})
+
+	it("lets go of the model a run read when the run ends, a read still in flight included", async () => {
+		const { host, session } = fake([{ ok: true, revision: 11, dirty: true, group: "started" }])
+
+		host.adapter.beginGroup(() => undefined)
+		await host.bridge.list(signal)
+		await host.bridge.apply(OP, signal)
+		expect(host.view.slides()).toEqual([SLIDE])
+		await host.adapter.endGroup("commit")
+		expect(host.view.slides()).toEqual([])
+		expect(host.view.shapeIds(SLIDE)).toBeUndefined()
+
+		// A list answered after the run ended does not fill the model again.
+		host.adapter.beginGroup(() => undefined)
+
+		const listed = host.bridge.list(signal)
+
+		await host.adapter.endGroup("commit")
+		await listed
+		expect(host.view.slides()).toEqual([])
+		expect(session.macroDeck).toHaveBeenCalledTimes(3)
 	})
 })
 
@@ -206,6 +238,37 @@ describe("a macro run's history group", () => {
 
 		host.adapter.beginGroup(() => undefined)
 		expect(await host.adapter.endGroup("commit")).toBe("unchanged")
+	})
+
+	it("counts an op still in the session when the run ends (a Stop answered the sandbox meanwhile)", async () => {
+		const deck = fake([])
+		let answer: (result: CommandResult) => void = () => undefined
+
+		deck.session.command.mockReturnValueOnce(
+			new Promise<CommandResult>(resolve => {
+				answer = result => {
+					deck.revision = 11
+					resolve(result)
+				}
+			})
+		)
+		deck.host.adapter.beginGroup(() => undefined)
+
+		const applied = deck.host.bridge.apply(OP, signal)
+
+		await vi.waitFor(() => {
+			expect(deck.session.command).toHaveBeenCalledTimes(1)
+		})
+
+		const ended = deck.host.adapter.endGroup("commit")
+
+		answer({ ok: true, revision: 11, dirty: true, group: "started" })
+		expect(await ended).toBe("changed")
+		await applied
+
+		// The run is its one step: [Undo run] takes it back.
+		await deck.host.adapter.undoRun()
+		expect(deck.session.undo).toHaveBeenCalledTimes(1)
 	})
 
 	it("refuses [Undo run] once something else was done after the run", async () => {
@@ -486,6 +549,42 @@ describe("a deck trigger's shape as drawn", () => {
 		expect(macroTriggerHidden(deckTriggerShape(opaque, SIZE, Number.NaN))).toBe(true)
 		expect(macroTriggerHidden(deckTriggerShape(opaque, SIZE, 0.5))).toBe(false)
 		expect(macroTriggerHidden(deckTriggerShape(opaque, SIZE))).toBe(false)
+	})
+
+	it("judges each item at its clips' group opacity: an expanded metafile picture at alpha 0 shows nothing", () => {
+		// A metafile picture's a:alphaModFix becomes the opacity of the clip around its expanded, opaque drawing.
+		const clipped = (opacities: readonly (number | undefined)[], items: readonly Item[]): SlideLayer => {
+			const drawn = layer(FULL, items)
+			const clips = opacities.map((opacity, index) => ({
+				matrix: [1, 0, 0, 1, 0, 0],
+				firstCommand: 0,
+				commandCount: 1,
+				firstCoord: 0,
+				evenOdd: false,
+				parent: index - 1,
+				...(opacity === undefined ? {} : { opacity })
+			}))
+
+			return {
+				...drawn,
+				drawing: { ...drawn.drawing, clips, itemClips: new Int32Array(items.length).fill(opacities.length - 1) }
+			}
+		}
+		const opaque: readonly Item[] = [
+			{ fill: solid(1) },
+			{ line: solid(1), width: 2 },
+			{ image: 1 },
+			{ glyphs: "Go", color: 0xff0000ff }
+		]
+
+		expect(hidden(clipped([0], opaque))).toBe(true)
+		expect(hidden(clipped([0.05], opaque))).toBe(true)
+		expect(hidden(clipped([Number.NaN], opaque))).toBe(true)
+		// A parent clip's opacity counts too.
+		expect(hidden(clipped([0.2, 0.2], opaque))).toBe(true)
+		expect(hidden(clipped([undefined, 0.5], opaque))).toBe(false)
+		expect(hidden(clipped([1], [{ image: 1 }]))).toBe(false)
+		expect(hidden(clipped([0.01], [{ picture: 1 }]))).toBe(true)
 	})
 
 	it("refuses a shape off the slide or of no size", () => {

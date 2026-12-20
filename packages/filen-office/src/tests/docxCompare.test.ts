@@ -1,6 +1,6 @@
 import type { Node as ProseMirrorNode } from "prosemirror-model"
 import { undoDepth } from "prosemirror-history"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { bytesSource, OpcPackage } from "@filen/office/core/opc"
 import { compareOutcome, compareParagraphs, compareTextParagraphs, docxSchema, parseDocxEditorCommand } from "@filen/office/core/docx/edit"
 import { saveDocx } from "@filen/office/core/docx/write"
@@ -8,6 +8,7 @@ import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { RevisionView, revisionHidden } from "@filen/office/core/docx"
 import { alignSequences, compareTransaction } from "../core/docx/review/compare"
 import { isDeleted } from "../core/docx/review/track"
+import { docxConvertServer } from "../dom/docx/convert"
 import { buildDocx, p, type SyntheticDocx } from "./docxSynthetic"
 import { pagedEditor, settleAll } from "./pagedFixtures"
 
@@ -316,6 +317,22 @@ describe("review.compare", () => {
 		expect(editor.body.session.state.doc).toBe(before)
 	})
 
+	it("tells what it would do before the author's name is given, and builds it with the name", async () => {
+		const { editor, context } = await open(ORIGINAL, "")
+		const session = editor.body.session
+
+		expect(compareOutcome(session, REVISED)).toBe("changes")
+		context.identity.author = "Ann"
+
+		const tr = compareTransaction(session, REVISED)
+
+		if (tr === null || tr === "tooLarge") throw new Error("nothing built")
+
+		expect(tr.steps.length).toBe(1)
+		expect(await run(editor, REVISED)).toBe(true)
+		expect(finalText(session.state.doc)).toEqual(REVISED)
+	})
+
 	it("needs the author's name", async () => {
 		const { editor } = await open(ORIGINAL, "")
 		const before = editor.body.session.state.doc
@@ -336,6 +353,41 @@ describe("review.compare", () => {
 		expect(xml).toMatch(/<w:ins [^>]*w:author="Ann"/)
 		expect(xml).toMatch(/<w:del [^>]*w:author="Ann"/)
 		expect(xml).toContain("<w:delText")
+	})
+
+	it("builds many differences in one step, recorded as the tracker records each", async () => {
+		const count = 600
+		const original = Array.from({ length: count }, (_, k) => `Paragraph ${String(k)} has a quick brown fox in it.`)
+		const revised = original.map((text, k) => (k % 3 === 2 ? text : text.replace("quick", "slow").replace("fox", "dog")))
+		const opened = await open({ body: original.map(text => p(text)).join("") + `<w:tbl><w:tr>${cell("In a cell")}</w:tr></w:tbl>` })
+		const session = opened.editor.body.session
+		const tr = compareTransaction(session, [...revised, "In a cell, changed", "After"])
+
+		if (tr === null || tr === "tooLarge") throw new Error("nothing built")
+
+		expect(tr.steps.length).toBe(1)
+		expect(await run(opened.editor, [...revised, "In a cell, changed", "After"])).toBe(true)
+		expect(finalText(session.state.doc)).toEqual([...revised, "In a cell, changed", "After"])
+		expect(undoDepth(session.state)).toBe(1)
+		expect(await opened.editor.execute({ type: "review.rejectAll" })).toBe(true)
+		// The paragraph a body ending in a table keeps after it.
+		expect(finalText(session.state.doc)).toEqual([...original, "In a cell", ""])
+	})
+
+	it("deletes the author's own insertions for real, another author's marked", async () => {
+		const insertion = (author: string, text: string): string =>
+			`<w:ins w:id="${author === "Ann" ? "1" : "2"}" w:author="${author}" w:date="2026-01-01T00:00:00Z"><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:ins>`
+		const opened = await open({
+			body:
+				`<w:p><w:r><w:t xml:space="preserve">Keep </w:t></w:r>${insertion("Ann", "mine ")}<w:r><w:t>end.</w:t></w:r></w:p>` +
+				`<w:p><w:r><w:t xml:space="preserve">Keep </w:t></w:r>${insertion("Bob", "theirs ")}<w:r><w:t>end.</w:t></w:r></w:p>`
+		})
+		const session = opened.editor.body.session
+
+		expect(await run(opened.editor, ["Keep end.", "Keep end."])).toBe(true)
+		expect(session.state.doc.child(0).textContent).toBe("Keep end.")
+		expect(session.state.doc.child(1).textContent).toBe("Keep theirs end.")
+		expect(finalText(session.state.doc)).toEqual(["Keep end.", "Keep end."])
 	})
 
 	it("refuses what a paragraph cannot hold", () => {
@@ -496,6 +548,30 @@ describe("compareParagraphs", () => {
 
 	it("refuses what is not a document", async () => {
 		expect(await compareParagraphs(new TextEncoder().encode("plain text"))).toBeUndefined()
+	})
+
+	it("reads in the worker in slices, giving the thread back, and ends at the next slice once closed", async () => {
+		const bytes = buildDocx({ body: Array.from({ length: 200 }, (_, index) => p(`Paragraph ${String(index)}`)).join("") })
+		let clock = 0
+		const pause = vi.fn(() => Promise.resolve())
+		// Every reading of the clock is a millisecond on: each slice is used up at once.
+		const server = docxConvertServer({ pause, sliceMs: 1, now: () => clock++ })
+		const read = await server.paragraphs(1, bytes, "docx")
+
+		expect(read.kind).toBe("paragraphs")
+		expect(read.kind === "paragraphs" ? read.paragraphs.slice(0, 2) : []).toEqual(["Paragraph 0", "Paragraph 1"])
+		expect(pause).toHaveBeenCalled()
+
+		const closing = server.paragraphs(2, bytes, "docx")
+
+		expect(server.close(2)).toBe(true)
+		expect(await closing).toEqual({ kind: "aborted" })
+		expect(await server.paragraphs(3, new TextEncoder().encode("plain text"), "docx")).toEqual({ kind: "unreadable" })
+		// Another format is converted to .docx there first.
+		expect(await server.paragraphs(4, new TextEncoder().encode("{\\rtf1\\ansi Hello\\par World\\par}"), "rtf")).toEqual({
+			kind: "paragraphs",
+			paragraphs: ["Hello", "World"]
+		})
 	})
 
 	it("compares one document with another end to end", async () => {

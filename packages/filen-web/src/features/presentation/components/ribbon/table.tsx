@@ -136,7 +136,18 @@ interface CellRangeStore {
 // One range per editor (its shape selection), shared by the range layer on the slide and the Table tab.
 const rangeStores = new WeakMap<ShapeSelection, CellRangeStore>()
 
-function rangeStoreOf(selection: ShapeSelection): CellRangeStore {
+function sameCells(a: CellRange, b: CellRange): boolean {
+	return a.row === b.row && a.col === b.col && a.rows === b.rows && a.cols === b.cols
+}
+
+// Whether two selections are the same cells of the same table: a drag within one cell sets an equal one on every move.
+function sameRangeSelection(a: CellRangeSelection | undefined, b: CellRangeSelection | undefined): boolean {
+	if (a === undefined || b === undefined) return a === b
+
+	return sameShape(a.table, b.table) && sameCells(a.anchor, b.anchor) && sameCells(a.head, b.head) && sameCells(a.range, b.range)
+}
+
+export function rangeStoreOf(selection: ShapeSelection): CellRangeStore {
 	let store = rangeStores.get(selection)
 
 	if (store === undefined) {
@@ -146,7 +157,8 @@ function rangeStoreOf(selection: ShapeSelection): CellRangeStore {
 		store = {
 			get: () => current,
 			set: next => {
-				if (next === current) return
+				// An equal selection keeps the current one: subscribers re-render only when the cells change.
+				if (sameRangeSelection(next, current)) return
 
 				current = next
 

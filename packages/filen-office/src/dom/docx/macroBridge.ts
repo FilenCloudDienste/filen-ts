@@ -52,8 +52,28 @@ import { foldCase, isWordChar } from "../../core/text/caseFold"
 // ---------------------------------------------------------------------------------------------------------------
 // Results
 
+// Why a call was refused, as a kind the app words in its own language.
+export type MacroDocxRefusalKind =
+	| "notRunning"
+	| "outside"
+	| "finalMark"
+	| "readTooLong"
+	| "readOnly"
+	| "authorNeeded"
+	| "protected"
+	| "formattingRestricted"
+	| "styleLocked"
+	| "structure"
+	| "control"
+	| "deleted"
+	| "badText"
+	| "fontName"
+	| "fontSize"
+	| "styleUnknown"
+	| "tooLarge"
+
 export interface MacroDocxRefusal {
-	readonly refused: string
+	readonly refused: MacroDocxRefusalKind
 }
 
 export type MacroDocxAnswer<T> = T | MacroDocxRefusal
@@ -83,25 +103,25 @@ export interface MacroDocxFind extends MacroDocxRange {
 	readonly limit: number
 }
 
-const NOT_RUNNING = "No macro is running"
-const OUTSIDE = "The range is outside the document"
-const FINAL_MARK = "The last paragraph mark cannot be changed"
-const READ_TOO_LONG = "The macro asked for too much text at once"
-const READ_ONLY = "This document is read-only"
-const AUTHOR_NEEDED = "Changes are tracked in this document: enter your name for tracked changes first"
-const PROTECTED = "This part of the document is protected"
-const FORMATTING_RESTRICTED = "Formatting is restricted in this document"
-const STYLE_LOCKED = "This style is locked in this document"
-const STRUCTURE = "A macro cannot change this part of the document"
-const CONTROL = "A macro cannot change this content control"
-const DELETED = "This text is a tracked deletion"
-const BAD_TEXT = "The text holds characters a document cannot store"
-const FONT_NAME = "The font name is too long"
-const FONT_SIZE = "The font size is out of range"
-const STYLE_UNKNOWN = "The style does not exist"
-const TOO_LARGE = "This macro made too many changes to undo in one step"
+const NOT_RUNNING = "notRunning"
+const OUTSIDE = "outside"
+const FINAL_MARK = "finalMark"
+const READ_TOO_LONG = "readTooLong"
+const READ_ONLY = "readOnly"
+const AUTHOR_NEEDED = "authorNeeded"
+const PROTECTED = "protected"
+const FORMATTING_RESTRICTED = "formattingRestricted"
+const STYLE_LOCKED = "styleLocked"
+const STRUCTURE = "structure"
+const CONTROL = "control"
+const DELETED = "deleted"
+const BAD_TEXT = "badText"
+const FONT_NAME = "fontName"
+const FONT_SIZE = "fontSize"
+const STYLE_UNKNOWN = "styleUnknown"
+const TOO_LARGE = "tooLarge"
 
-function refusal(reason: string): MacroDocxRefusal {
+function refusal(reason: MacroDocxRefusalKind): MacroDocxRefusal {
 	return { refused: reason }
 }
 
@@ -825,7 +845,7 @@ export class MacroDocxBridge {
 
 	// Why [a, b] of `doc` (paragraph records i to j) cannot change: content controls other than editable rich
 	// text, and for a replace tracked deletions and fields spanning paragraphs.
-	private contentGate(doc: Node, a: number, b: number, i: number, j: number, replacing: boolean): string | undefined {
+	private contentGate(doc: Node, a: number, b: number, i: number, j: number, replacing: boolean): MacroDocxRefusalKind | undefined {
 		const part = this.session.story.part
 
 		for (let k = i; k <= j; k++) {
@@ -854,7 +874,7 @@ export class MacroDocxBridge {
 
 		if (!replacing) return undefined
 
-		let why: string | undefined
+		let why: MacroDocxRefusalKind | undefined
 
 		if (a === b) {
 			const $a = doc.resolve(a)
@@ -875,7 +895,7 @@ export class MacroDocxBridge {
 		return why
 	}
 
-	private protectionGate(a: number, b: number): string | undefined {
+	private protectionGate(a: number, b: number): MacroDocxRefusalKind | undefined {
 		const open = this.open
 
 		if (open === undefined) return undefined
@@ -943,7 +963,7 @@ function deletedNode(node: Node | null | undefined): boolean {
 }
 
 // The run patch as marks, or why it cannot be applied.
-function runMarks(run: MacroRunPatch | undefined): Mark[] | string {
+function runMarks(run: MacroRunPatch | undefined): Mark[] | MacroDocxRefusalKind {
 	const out: Mark[] = []
 
 	if (run === undefined) return out

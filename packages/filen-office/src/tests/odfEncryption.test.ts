@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { deflateSync } from "fflate"
 import { describe, expect, it } from "vitest"
+import { budget } from "./timing"
 import { bytesSource, memorySink, writeZip, ZipArchive, type ZipPlanItem } from "@filen/office/core/opc"
 import { DocxEngine, type DocxEngineServices, type DocxEvent } from "@filen/office/dom/docx"
 import type { FontExtents, TextMeasurer } from "@filen/office/core/text"
@@ -191,6 +192,49 @@ describe("password-encrypted ODF packages", () => {
 		expect(await unlockOdfPackage(bytesSource(costly), PASSWORD)).toMatchObject({ ok: false, reason: "unsupported" })
 	})
 
+	it("refuses many streams that each derive a key at the cost limit, before deriving any", async () => {
+		const source = fixture("aes-cbc")
+		const archive = await ZipArchive.open(bytesSource(source))
+		const base64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString("base64")
+		const items: ZipPlanItem[] = []
+		let extra = ""
+
+		for (let index = 0; index < 12; index++) {
+			const name = `Pictures/${String(index)}.bin`
+
+			items.push({ kind: "data", name, bytes: globalThis.crypto.getRandomValues(new Uint8Array(32)), compress: false })
+			extra +=
+				` <manifest:file-entry manifest:full-path="${name}" manifest:media-type="" manifest:size="32">\n` +
+				"  <manifest:encryption-data>\n" +
+				`   <manifest:algorithm manifest:algorithm-name="http://www.w3.org/2001/04/xmlenc#aes256-cbc" manifest:initialisation-vector="${base64(globalThis.crypto.getRandomValues(new Uint8Array(16)))}"/>\n` +
+				'   <manifest:start-key-generation manifest:start-key-generation-name="http://www.w3.org/2000/09/xmldsig#sha256" manifest:key-size="32"/>\n' +
+				`   <manifest:key-derivation manifest:key-derivation-name="PBKDF2" manifest:iteration-count="10000000" manifest:salt="${base64(globalThis.crypto.getRandomValues(new Uint8Array(16)))}" manifest:key-size="32"/>\n` +
+				"  </manifest:encryption-data>\n" +
+				" </manifest:file-entry>\n"
+		}
+
+		for (const entry of archive.entries) {
+			if (entry.name === "META-INF/manifest.xml") {
+				const xml = new TextDecoder()
+					.decode(await archive.read(entry))
+					.replace("</manifest:manifest>", `${extra}</manifest:manifest>`)
+
+				items.push({ kind: "data", name: entry.name, bytes: new TextEncoder().encode(xml), compress: true })
+			} else {
+				items.push({ kind: "copy", entry })
+			}
+		}
+
+		const sink = memorySink()
+
+		await writeZip({ items }, archive, sink)
+
+		const started = performance.now()
+
+		expect(await unlockOdfPackage(bytesSource(sink.bytes()), PASSWORD)).toMatchObject({ ok: false, reason: "unsupported" })
+		expect(performance.now() - started).toBeLessThan(1000)
+	})
+
 	it("reports a damaged stream once the password verified", async () => {
 		const bytes = fixture("aes-cbc")
 		const archive = await ZipArchive.open(bytesSource(bytes))
@@ -227,6 +271,43 @@ describe("password-encrypted ODF packages", () => {
 
 		expect(await unlocked(all)).toMatchObject({ integrity: "unchecked", sealing: { layout: "entries" } })
 		expect(await unlocked(partly)).toMatchObject({ integrity: "unchecked" })
+	})
+
+	it("keeps each decrypted stream's deflate data in the plain package instead of deflating it again", async () => {
+		const plain = (await unlocked(fixture("aes-cbc"))).bytes
+		const source = await ZipArchive.open(bytesSource(plain))
+		const opened = await ZipArchive.open(
+			bytesSource(
+				(
+					await unlocked(
+						await perEntryGcm(
+							plain,
+							() => true,
+							name => name === "styles.xml"
+						)
+					)
+				).bytes
+			)
+		)
+		const entries = (name: string) => {
+			const before = source.get(name)
+			const after = opened.get(name)
+
+			if (before === undefined || after === undefined) throw new Error(`no ${name}`)
+
+			return { before, after }
+		}
+
+		for (const name of ["content.xml", "styles.xml"]) {
+			const { before, after } = entries(name)
+
+			expect(await opened.read(after)).toEqual(await source.read(before))
+		}
+
+		const content = entries("content.xml")
+
+		// Byte for byte the stream that was encrypted: spliced in, not inflated and deflated again.
+		expect(await opened.raw(content.after)).toEqual(deflateSync(await source.read(content.before)))
 	})
 
 	it("seals a per-entry AES-GCM source with AES-GCM again, and an AES-CBC or Blowfish one with AES-CBC", async () => {
@@ -278,8 +359,13 @@ describe("password-encrypted ODF packages", () => {
 })
 
 // A plain package encrypted per entry with AES-256-GCM (PBKDF2 of a SHA-256 start key): entries `encrypt` passes
-// are encrypted, the others stored in the clear and listed without encryption data.
-async function perEntryGcm(plain: Uint8Array, encrypt: (name: string) => boolean): Promise<Uint8Array> {
+// are encrypted (deflated first, except those `undeflated` passes), the others stored in the clear and listed
+// without encryption data.
+async function perEntryGcm(
+	plain: Uint8Array,
+	encrypt: (name: string) => boolean,
+	undeflated: (name: string) => boolean = () => false
+): Promise<Uint8Array> {
 	const archive = await ZipArchive.open(bytesSource(plain))
 	const subtle = globalThis.crypto.subtle
 	const startKey = new Uint8Array(await subtle.digest("SHA-256", new TextEncoder().encode(PASSWORD)))
@@ -304,7 +390,7 @@ async function perEntryGcm(plain: Uint8Array, encrypt: (name: string) => boolean
 		const material = await subtle.importKey("raw", startKey, "PBKDF2", false, ["deriveBits"])
 		const bits = await subtle.deriveBits({ name: "PBKDF2", hash: "SHA-1", salt, iterations: 1 }, material, 256)
 		const key = await subtle.importKey("raw", bits, "AES-GCM", false, ["encrypt"])
-		const sealed = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv }, key, deflateSync(data)))
+		const sealed = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv }, key, undeflated(entry.name) ? data : deflateSync(data)))
 
 		items.push({ kind: "data", name: entry.name, bytes: sealed, compress: false })
 		entries +=
@@ -333,7 +419,8 @@ async function perEntryGcm(plain: Uint8Array, encrypt: (name: string) => boolean
 }
 
 describe("password-encrypted ODT documents held where the engine runs", () => {
-	it("asks for the password, refuses a wrong one, and seals each save again", async () => {
+	// About 2.9 s alone (key derivation for each open and save), over the default 5 s under the full suite's load.
+	it("asks for the password, refuses a wrong one, and seals each save again", { timeout: budget(20_000) }, async () => {
 		const bytes = fixture("aes-gcm")
 		const server = docxRtfServer()
 

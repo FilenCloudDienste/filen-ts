@@ -6,13 +6,14 @@ import { trackCspViolations } from "./helpers/csp"
 import { modClick } from "./helpers/modkey"
 import { expectCell, openFromListing } from "./helpers/sheet"
 import { preview } from "@/locales/en/preview"
+import { macroDescriptor, macroBannerDisabled, macroRunConfirm } from "./helpers/macroText"
 
 // LibreOffice Basic in OpenDocument files, in each host: the banner says the file has macros and runs nothing; View code
 // lists the project with its event bindings and the linked library it refuses. Once enabled, a spreadsheet's push
 // button (its action) and a presentation's shape (its click) ask once and run their procedure in the sandbox; a hover
 // or focus binding never runs, and neither does anything before enabling. A text document's push button runs the same
 // way, and a procedure runs from its Run list. Each run's changes are one undo step, held unsaved until the post-run
-// prompt is answered. Write lane: each file is uploaded into the test's own scratch directory.
+// prompt is answered; [Keep changes] stores them. Write lane: each file is uploaded into the test's own scratch directory.
 test.describe.configure({ mode: "default" })
 
 const ODS_MIME = "application/vnd.oasis.opendocument.spreadsheet"
@@ -55,7 +56,7 @@ function libraries(source: string): readonly OdfMacroLibrary[] {
 }
 
 function banner(scope: Page | Locator): Locator {
-	return scope.getByRole("region", { name: "Macros", exact: true })
+	return scope.getByRole("region", { name: preview.previewOfficeMacroBannerLabel, exact: true })
 }
 
 async function upload(page: Page, listbox: Locator, name: string, mimeType: string, bytes: Uint8Array): Promise<void> {
@@ -64,26 +65,26 @@ async function upload(page: Page, listbox: Locator, name: string, mimeType: stri
 }
 
 async function viewCode(page: Page, scope: Page | Locator): Promise<void> {
-	await banner(scope).getByRole("button", { name: "View code" }).click()
+	await banner(scope).getByRole("button", { name: preview.previewOfficeMacroViewCode }).click()
 
 	const code = page.getByRole("dialog").filter({ hasText: "Module1" })
 
 	await expect(code).toBeVisible()
-	await expect(code).toContainText("Event bindings (never run on their own)")
-	await expect(code).toContainText("Basic libraries that are protected or outside the file (not shown or run)")
+	await expect(code).toContainText(preview.previewOfficeMacroViewEvents)
+	await expect(code).toContainText(preview.previewOfficeMacroViewRefusedLibraries)
 	await expect(code).toContainText("Shared")
 	await page.keyboard.press("Escape")
 	await expect(code).toHaveCount(0)
 }
 
 async function enableMacros(page: Page, scope: Page | Locator): Promise<void> {
-	await banner(scope).getByRole("button", { name: "Enable…" }).click()
+	await banner(scope).getByRole("button", { name: preview.previewOfficeMacroEnable }).click()
 
-	const dialog = page.getByRole("dialog").filter({ hasText: "Macros run in a sandbox" })
+	const dialog = page.getByRole("dialog").filter({ hasText: preview.previewOfficeMacroConsentBody })
 
-	await dialog.getByRole("button", { name: "Enable", exact: true }).click()
+	await dialog.getByRole("button", { name: preview.previewOfficeMacroConsentEnable, exact: true }).click()
 	await expect(dialog).toHaveCount(0)
-	await expect(banner(scope).getByRole("button", { name: "Run macro…" })).toBeVisible()
+	await expect(banner(scope).getByRole("button", { name: preview.previewOfficeMacroRunMacro })).toBeVisible()
 }
 
 function macroMessage(page: Page): Locator {
@@ -91,7 +92,7 @@ function macroMessage(page: Page): Locator {
 }
 
 function prompt(page: Page): Locator {
-	return page.getByRole("region", { name: "Macro finished" })
+	return page.getByRole("region", { name: preview.previewOfficeMacroFinishedLabel })
 }
 
 test("a spreadsheet's Basic button runs only when pressed after enabling, as one undo step", async ({ page }) => {
@@ -124,8 +125,8 @@ test("a spreadsheet's Basic button runs only when pressed after enabling, as one
 		const dialog = await openFromListing(page, listbox, name)
 
 		await expectCell(dialog, "A1", MARKER, LAZY_VIEWER_TIMEOUT_MS)
-		await expect(banner(dialog)).toContainText("LibreOffice Basic, unsigned", { timeout: LAZY_VIEWER_TIMEOUT_MS })
-		await expect(banner(dialog)).toContainText("Disabled")
+		await expect(banner(dialog)).toContainText(macroDescriptor("LibreOffice Basic"), { timeout: LAZY_VIEWER_TIMEOUT_MS })
+		await expect(banner(dialog)).toContainText(macroBannerDisabled("LibreOffice Basic"))
 
 		// Disabled: a click on the button only selects it. A press on a selected object moves it, so Escape lets it go.
 		await shape("Fill button").click()
@@ -137,7 +138,7 @@ test("a spreadsheet's Basic button runs only when pressed after enabling, as one
 
 		// Hovering a shape bound to a macro runs nothing.
 		await shape("Hover me").hover()
-		await expect(page.getByRole("region", { name: "Macro running" })).toHaveCount(0)
+		await expect(page.getByRole("region", { name: preview.previewOfficeMacroRunningLabel })).toHaveCount(0)
 		await expectCell(dialog, "C1", "")
 
 		// The first press asks first, then runs in the sandbox.
@@ -145,15 +146,15 @@ test("a spreadsheet's Basic button runs only when pressed after enabling, as one
 
 		const confirm = page.getByRole("alertdialog")
 
-		await expect(confirm).toContainText("Run Module1.Fill?")
-		await confirm.getByRole("button", { name: "Run", exact: true }).click()
+		await expect(confirm).toContainText(macroRunConfirm("Module1.Fill"))
+		await confirm.getByRole("button", { name: preview.previewOfficeMacroRun, exact: true }).click()
 		await expect(macroMessage(page)).toContainText("Filling the sheet")
-		await macroMessage(page).getByRole("button", { name: "OK", exact: true }).click()
+		await macroMessage(page).getByRole("button", { name: preview.previewOfficeMacroButtonOk, exact: true }).click()
 		await expect(prompt(page)).toBeVisible()
 		await expectCell(dialog, "A2", FILLED)
 
 		// [Undo run]: the whole run back in one step.
-		await prompt(page).getByRole("button", { name: "Undo run" }).click()
+		await prompt(page).getByRole("button", { name: preview.previewOfficeMacroUndoRun }).click()
 		await expect(prompt(page)).toHaveCount(0)
 		await expectCell(dialog, "A2", "")
 		await expectCell(dialog, "C1", "")
@@ -186,7 +187,7 @@ test("a presentation's Basic click runs only after enabling; a hover binding nev
 		)
 		await listbox.getByRole("option", { name }).dblclick()
 		await expect(slideText("Start")).toBeVisible({ timeout: LAZY_VIEWER_TIMEOUT_MS })
-		await expect(banner(page)).toContainText("LibreOffice Basic, unsigned", { timeout: LAZY_VIEWER_TIMEOUT_MS })
+		await expect(banner(page)).toContainText(macroDescriptor("LibreOffice Basic"), { timeout: LAZY_VIEWER_TIMEOUT_MS })
 
 		// Disabled: a Ctrl+click is an ordinary (refused) action.
 		const hotspot = canvas.locator("[data-fo-hotspot]").first()
@@ -203,11 +204,11 @@ test("a presentation's Basic click runs only after enabling; a hover binding nev
 
 		const confirm = page.getByRole("alertdialog")
 
-		await expect(confirm).toContainText("Run Module1.Go?")
-		await confirm.getByRole("button", { name: "Run", exact: true }).click()
+		await expect(confirm).toContainText(macroRunConfirm("Module1.Go"))
+		await confirm.getByRole("button", { name: preview.previewOfficeMacroRun, exact: true }).click()
 		await expect(macroMessage(page)).toContainText("Hello from Basic")
-		await macroMessage(page).getByRole("button", { name: "OK", exact: true }).click()
-		await expect(page.getByRole("region", { name: "Macro running" })).toHaveCount(0)
+		await macroMessage(page).getByRole("button", { name: preview.previewOfficeMacroButtonOk, exact: true }).click()
+		await expect(page.getByRole("region", { name: preview.previewOfficeMacroRunningLabel })).toHaveCount(0)
 		await expect(page.getByText(HOVERED)).toHaveCount(0)
 	})
 	expect(cspViolations).toEqual([])
@@ -244,7 +245,7 @@ test("a text document's Basic button and Run list run their procedure only after
 		await expect(page.getByRole("button", { name: preview.previewDocxBold, exact: true })).toBeEnabled({
 			timeout: LAZY_VIEWER_TIMEOUT_MS
 		})
-		await expect(banner(page)).toContainText("LibreOffice Basic, unsigned", { timeout: LAZY_VIEWER_TIMEOUT_MS })
+		await expect(banner(page)).toContainText(macroDescriptor("LibreOffice Basic"), { timeout: LAZY_VIEWER_TIMEOUT_MS })
 		// Disabled: a click on the button is an ordinary press.
 		await pageText(BUTTON_LABEL).click()
 		await expect(page.getByRole("alertdialog")).toHaveCount(0)
@@ -262,28 +263,35 @@ test("a text document's Basic button and Run list run their procedure only after
 
 		const confirm = page.getByRole("alertdialog")
 
-		await expect(confirm).toContainText("Run Module1.Write?")
-		await confirm.getByRole("button", { name: "Run", exact: true }).click()
+		await expect(confirm).toContainText(macroRunConfirm("Module1.Write"))
+		await confirm.getByRole("button", { name: preview.previewOfficeMacroRun, exact: true }).click()
 		await expect(prompt(page)).toBeVisible()
 		await expect(pageText(WRITTEN)).toBeVisible()
-		await prompt(page).getByRole("button", { name: "Undo run" }).click()
+		await prompt(page).getByRole("button", { name: preview.previewOfficeMacroUndoRun }).click()
 		await expect(prompt(page)).toHaveCount(0)
 		await expect(pageText(MARKER)).toBeVisible()
 		await expect(page.locator(".fo-docx-page").getByText(WRITTEN)).toHaveCount(0)
 
-		await banner(page).getByRole("button", { name: "Run macro…" }).click()
+		await banner(page).getByRole("button", { name: preview.previewOfficeMacroRunMacro }).click()
 
-		const list = page.getByRole("dialog").filter({ hasText: "Run macro" })
+		const list = page.getByRole("dialog").filter({ hasText: preview.previewOfficeMacroRunListTitle })
 
 		await list.getByRole("option", { name: /^Write/ }).click()
-		await list.getByRole("button", { name: "Run", exact: true }).click()
+		await list.getByRole("button", { name: preview.previewOfficeMacroRun, exact: true }).click()
 		await expect(prompt(page)).toBeVisible()
 		await expect(pageText(WRITTEN)).toBeVisible()
 
-		await prompt(page).getByRole("button", { name: "Undo run" }).click()
-		await expect(prompt(page)).toHaveCount(0)
-		await expect(pageText(MARKER)).toBeVisible()
-		await expect(page.locator(".fo-docx-page").getByText(WRITTEN)).toHaveCount(0)
+		// [Keep changes]: the run's changes are stored with the file.
+		await prompt(page).getByRole("button", { name: preview.previewOfficeMacroKeepChanges }).click()
+		await expect(prompt(page)).toHaveCount(0, { timeout: LIVE_WRITE_TIMEOUT_MS })
+		await expect(pageText(WRITTEN)).toBeVisible()
+
+		// Saved: closing asks nothing.
+		await expect(async () => {
+			await page.keyboard.press("Escape")
+			await expect(page.getByRole("alertdialog", { name: preview.previewUnsavedChangesTitle })).toHaveCount(0)
+			await expect(page.locator(".fo-docx-page")).toHaveCount(0)
+		}).toPass({ timeout: LIVE_WRITE_TIMEOUT_MS })
 	})
 	expect(cspViolations).toEqual([])
 })

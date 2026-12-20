@@ -28,6 +28,7 @@ import { docxRtfServer, type DocxRtfOpened, type DocxRtfWritten, type DocxSource
 import {
 	answerOf,
 	docxConvertServer,
+	type DocxCompareRead,
 	type DocxConversion,
 	type DocxConverter,
 	type TextSourceFormat,
@@ -75,6 +76,8 @@ type ToWorker =
 			// A Word 97–2003 document's password to open, for this request only.
 			readonly password?: string
 	  }
+	// A revised version for Compare: its paragraphs read (after a conversion to .docx) in the worker.
+	| { readonly t: "compareRead"; readonly s: number; readonly bytes: Uint8Array; readonly from: TextSourceFormat }
 	| { readonly t: "rtfProve"; readonly s: number; readonly id: number }
 	| { readonly t: "rtfCheck"; readonly s: number; readonly id: number; readonly password: string }
 	| { readonly t: "rtfWrite"; readonly s: number; readonly id: number; readonly edits: DocxRtfEdits }
@@ -104,6 +107,7 @@ type FromWorker =
 	| { readonly t: "converted"; readonly s: number; readonly answer?: DocxConvertAnswer; readonly error?: string }
 	| { readonly t: "rtfOpened"; readonly s: number; readonly answer?: DocxRtfOpened; readonly error?: string }
 	| { readonly t: "textConverted"; readonly s: number; readonly answer?: TextConversion; readonly error?: string }
+	| { readonly t: "compareParagraphs"; readonly s: number; readonly answer?: DocxCompareRead; readonly error?: string }
 	| {
 			readonly t: "rtfProved"
 			readonly s: number
@@ -319,6 +323,22 @@ export function serveDocxWorker(scope: DocxWorkerScope, services: (options: Docx
 					(error: unknown) => {
 						converter.close(id)
 						post({ t: "textConverted", s: id, error: messageOf(error) })
+					}
+				)
+
+				break
+			}
+			case "compareRead": {
+				if (protectReads.has(id) || sessions.has(id) || !(message.bytes instanceof Uint8Array) || !TEXT_SOURCES.has(message.from))
+					return
+
+				converter.paragraphs(id, message.bytes, message.from).then(
+					answer => {
+						post({ t: "compareParagraphs", s: id, answer })
+					},
+					(error: unknown) => {
+						converter.close(id)
+						post({ t: "compareParagraphs", s: id, error: messageOf(error) })
 					}
 				)
 
@@ -799,7 +819,9 @@ export function docxWorkerPool(create: () => DocxWorkerLike, idleMs = 60_000): D
 	}
 	const convert: DocxConverter = {
 		convert: (bytes, from, to, options = {}) =>
-			convertInWorker(pool, options.owned === true ? bytes : bytes.slice(), from, to, options.signal, options.password)
+			convertInWorker(pool, options.owned === true ? bytes : bytes.slice(), from, to, options.signal, options.password),
+		paragraphs: (bytes, from, options = {}) =>
+			paragraphsInWorker(pool, options.owned === true ? bytes : bytes.slice(), from, options.signal)
 	}
 
 	return {
@@ -888,6 +910,56 @@ function convertInWorker(
 			{ t: "textConvert", s: id, bytes, from, to, ...(password === undefined ? {} : { password }) } satisfies ToWorker,
 			buffer === undefined ? [] : [buffer]
 		)
+	})
+}
+
+// The page's side of a revised version read for Compare in the worker: `bytes` (the caller's copy) is transferred
+// there, its paragraphs come back. The signal closes the job (the worker ends it at its next slice).
+function paragraphsInWorker(
+	pool: SessionPool,
+	bytes: Uint8Array,
+	from: TextSourceFormat,
+	signal: DocxAbortSignal | undefined
+): Promise<DocxCompareRead> {
+	if (signal?.aborted === true) return Promise.resolve({ kind: "aborted" })
+
+	const current = pool.connect()
+	const id = pool.nextId()
+
+	return new Promise((resolve, reject) => {
+		let done = false
+		const finish = (answer: DocxCompareRead | Error): void => {
+			if (done) return
+
+			done = true
+			current.sessions.delete(id)
+			current.failures.delete(id)
+			signal?.removeEventListener?.("abort", abort)
+			pool.scheduleIdle(current)
+
+			if (answer instanceof Error) reject(answer)
+			else resolve(answer)
+		}
+		const abort = (): void => {
+			if (done) return
+
+			current.worker.post({ t: "close", s: id } satisfies ToWorker, [])
+			finish({ kind: "aborted" })
+		}
+
+		current.failures.set(id, () => {
+			finish(new Error("The document worker failed"))
+		})
+		current.sessions.set(id, message => {
+			if (message.t !== "compareParagraphs") return
+
+			if (message.answer === undefined) finish(new Error(message.error ?? "The revised version was not read"))
+			else finish(signal?.aborted === true ? { kind: "aborted" } : message.answer)
+		})
+		signal?.addEventListener?.("abort", abort)
+		const buffer = bufferOf(bytes)
+
+		current.worker.post({ t: "compareRead", s: id, bytes, from } satisfies ToWorker, buffer === undefined ? [] : [buffer])
 	})
 }
 

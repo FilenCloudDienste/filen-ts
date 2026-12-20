@@ -11,7 +11,7 @@ import type { SheetCommandResult, SheetOpened, SheetTile } from "../core/sheet/p
 import { SortType } from "../core/sheet/sort/order"
 import { NUMFMT_EN_US, type NumFmtLocale } from "../core/sheet/numfmt/index"
 import { XlsxDocument } from "../core/xlsx/edit/document"
-import { filterFeature, loadTables, trackFilteredRows } from "../core/xlsx/edit/filter"
+import { advancedRows, filterFeature, loadTables, trackFilteredRows } from "../core/xlsx/edit/filter"
 import { openXlsx } from "../core/xlsx/read/index"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { inThreadTextHost } from "../dom/sheet/text"
@@ -19,6 +19,7 @@ import { odsBytes, table } from "./odsFixtures"
 import { IMMEDIATE, openFixture, savedBytes, tileTexts } from "./sheetSessionFixtures"
 import { TYPES, relationship } from "./xlsxRefsFixtures"
 import { buildFixture, parts, type Fixture } from "./xlsxWriteFixtures"
+import { budget, cpuMs } from "./timing"
 
 // Fill lists in the regional format's names and the user's own, Flash Fill, Subtotal, Consolidate and Advanced
 // Filter: the pure parts, then each over a workbook (what the grid shows, what the saved package holds, undo).
@@ -126,6 +127,17 @@ describe("Flash Fill patterns", () => {
 		const writes = flashWrites({ startRow: 0, endRow: 4, startCol: 0, endCol: 2 }, 2, (row, col) => grid[row]?.[col] ?? "")
 
 		expect(writes).toEqual({ rows: [2, 4], texts: ["Lee, Ann", "Ray, Bob"] })
+	})
+
+	it("takes a whole astral character as a token's initial, never half a surrogate pair", () => {
+		const grid = [
+			["John Smith", "J.S."],
+			["Mary Jones", "M.J."],
+			["\u{20BB7}田 太郎", ""]
+		]
+		const writes = flashWrites({ startRow: 0, endRow: 2, startCol: 0, endCol: 1 }, 1, (row, col) => grid[row]?.[col] ?? "")
+
+		expect(writes).toEqual({ rows: [2], texts: ["\u{20BB7}.太."] })
 	})
 
 	it("finds no pattern in examples that disagree", () => {
@@ -395,6 +407,49 @@ describe("filter.advanced and data.consolidate over a workbook", () => {
 		opened.session.close()
 	})
 
+	it("reads a long list's rows in slices, yielding as its clock runs out", async () => {
+		// A label row, then 2,000 rows of two columns where every row repeats the one two above it.
+		const rows = ['<row r="1"><c r="A1" t="inlineStr"><is><t>Key</t></is></c><c r="B1" t="inlineStr"><is><t>Value</t></is></c></row>']
+
+		for (let r = 2; r <= 2001; r++)
+			rows.push(`<row r="${String(r)}"><c r="A${String(r)}"><v>${String(r % 2)}</v></c><c r="B${String(r)}"><v>1</v></c></row>`)
+
+		const read = await openXlsx(
+			bytesSource(buildFixture({ sheets: [{ name: "List", body: `<sheetData>${rows.join("")}</sheetData>` }] }))
+		)
+
+		if (!read.ok) throw new Error(read.reason)
+
+		const document = new XlsxDocument(read.workbook, new RenderStyleTable(), { kind: "xlsx" })
+
+		try {
+			const model = await document.ready(0, IMMEDIATE)
+			let pauses = 0
+			// Always due: each check yields.
+			const slicing = { sliceMs: 0, now: () => 0, pause: () => (pauses++, Promise.resolve()) }
+			const pass = await advancedRows(
+				document,
+				model,
+				{ startRow: 0, startCol: 0, endRow: 2000, endCol: 1 },
+				2000,
+				null,
+				true,
+				slicing
+			)
+
+			if ("reason" in pass) throw new Error(pass.reason)
+
+			// Unique records only: the first two rows.
+			expect(pass.length).toBe(2000)
+			expect(pass.reduce((sum, value) => sum + value, 0)).toBe(2)
+			expect([pass[0], pass[1]]).toEqual([1, 1])
+			// 4,000 cells checked every 256.
+			expect(pauses).toBeGreaterThanOrEqual(15)
+		} finally {
+			document.close()
+		}
+	})
+
 	it("copies the unique passing rows with the labels, and refuses to write over data", async () => {
 		const opened = await openFixture(SALES)
 		const sheet = opened.info.sheets[0]!.id
@@ -620,13 +675,13 @@ describe("Flash Fill at scale", () => {
 		for (const word of [(_: number) => "a", (index: number) => String.fromCharCode(97 + index)]) {
 			const source = Array.from({ length: 24 }, (_, index) => word(index)).join(" ")
 			const output = `${source} ${source} ${source} ${source} ${source}`.slice(0, 240)
-			const started = performance.now()
+			const started = cpuMs()
 			const writes = flashWrites({ startRow: 0, endRow: 6, startCol: 0, endCol: 1 }, 1, (row, col) =>
 				col === 0 ? source : row < 5 ? output : ""
 			)
 
 			// Tens of milliseconds as written; seconds when every placement of every token run was enumerated.
-			expect(performance.now() - started).toBeLessThan(500)
+			expect(cpuMs() - started).toBeLessThan(budget(500))
 			expect(writes?.texts).toEqual([output, output])
 		}
 	})
@@ -638,13 +693,13 @@ describe("Flash Fill at scale", () => {
 			for (const length of [100, 250]) {
 				const source = (row: number): string =>
 					Array.from({ length: 24 }, (_, index) => "a".repeat(1 + ((index + row) % period))).join(" ")
-				const started = performance.now()
+				const started = cpuMs()
 				const writes = flashWrites({ startRow: 0, endRow: 19, startCol: 0, endCol: 1 }, 1, (row, col) =>
 					col === 0 ? source(row) : row < 15 ? source(row).replaceAll(" ", "").slice(0, length) : ""
 				)
 
 				// A few hundred milliseconds as written; seconds when each search had its own budget.
-				expect(performance.now() - started).toBeLessThan(1_000)
+				expect(cpuMs() - started).toBeLessThan(budget(1_000))
 				expect(writes).toBeNull()
 			}
 	})

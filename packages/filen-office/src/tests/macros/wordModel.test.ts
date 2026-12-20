@@ -248,6 +248,59 @@ describe("word model: paragraphs, words and characters", () => {
 		expect(page.reads()).toBeLessThanOrEqual(4)
 	})
 
+	it("edits paragraph after paragraph in time linear in the paragraph count", () => {
+		const count = 4000
+		const page = new FakeDocxHost(Array.from({ length: count }, (_, i) => `p${i}`))
+		const h = wordHarness(
+			main(
+				[
+					"c = ActiveDocument.Paragraphs.Count",
+					'For i = 1 To c: ActiveDocument.Paragraphs(i).Range.InsertBefore "- ": Next',
+					'For i = c To 1 Step -2: ActiveDocument.Paragraphs(i).Range.InsertAfter "!": Next',
+					"Set r = ActiveDocument.Paragraphs(20).Range",
+					'ActiveDocument.Range(r.Start, r.End - 1).Text = "y"',
+					'ActiveDocument.Paragraphs(10).Range.Text = "x"',
+					'ActiveDocument.Paragraphs(3).Range.InsertBefore "<"',
+					"For Each p In ActiveDocument.Paragraphs",
+					'    If p.Range.Start < 40 Then p.Range.InsertBefore "+"',
+					"Next",
+					"Debug.Print ActiveDocument.Paragraphs.Count; ActiveDocument.Paragraphs(c - 1).Range.Text; ActiveDocument.Paragraphs(19).Range.Text"
+				].join("\n")
+			),
+			page
+		)
+		const { result, lines: out } = h.run()
+
+		expect(result.outcome).toBe("done")
+
+		// InsertAfter on a paragraph's range lands after its mark: at the start of the next paragraph.
+		const expected = Array.from({ length: count }, (_, i) => `- p${i}`)
+
+		for (let i = count - 1; i >= 0; i -= 2) {
+			if (i + 1 < count) {
+				expected[i + 1] = `!${expected[i + 1]}`
+			} else {
+				expected[i] = `${expected[i]}!`
+			}
+		}
+
+		expected[19] = "y"
+		expected.splice(9, 2, `x${expected[10]}`)
+		expected[2] = `<${expected[2]}`
+
+		let start = 0
+
+		for (let i = 0; i < expected.length && start < 40; i++) {
+			expected[i] = `+${expected[i]}`
+			start += (expected[i] ?? "").length + 1
+		}
+
+		expect(page.paragraphs()).toEqual(expected)
+		expect(out.map(line => line.replaceAll("\r", "|"))).toEqual([` ${count - 1} ${expected[count - 2]}|${expected[18]}|`])
+		// Quadratic index upkeep would be 4000² = 16M steps for the first loop alone.
+		expect(result.instructions).toBeLessThan(2_000_000)
+	})
+
 	it("keeps paragraphs live while a loop edits them", () => {
 		const page = three()
 
@@ -258,6 +311,43 @@ describe("word model: paragraphs, words and characters", () => {
 		lines("For Each p In ActiveDocument.Paragraphs: p.Range.InsertParagraphAfter: Next", page)
 
 		expect(page.paragraphs()).toEqual(["- One", "", "- Two two", "", "- Three", ""])
+	})
+
+	it("walks paragraphs a loop edits in time linear in the paragraph count", () => {
+		const count = 8000
+		const page = new FakeDocxHost(Array.from({ length: count }, (_, i) => `p${i}`))
+		const h = wordHarness(main('For Each p In ActiveDocument.Paragraphs: p.Range.InsertBefore "- ": Next'), page)
+		const { result } = h.run()
+
+		expect(result.outcome).toBe("done")
+		expect(page.paragraphs()).toEqual(Array.from({ length: count }, (_, i) => `- p${i}`))
+		// Replaying every earlier edit for each paragraph would be count² / 2 = 32M steps.
+		expect(result.instructions).toBeLessThan(4_000_000)
+	})
+
+	it("keeps paragraphs exact while a loop edits paragraphs it has not reached", () => {
+		const page = new FakeDocxHost(["a", "b", "c", "d", "e", "f", "g"])
+
+		// Ranges taken before the loop follow every edit the loop makes: each paragraph must land where they do.
+		expect(
+			lines(
+				[
+					"Dim r(1 To 7)",
+					"For i = 1 To 7: Set r(i) = ActiveDocument.Paragraphs(i).Range: Next",
+					"i = 0",
+					"For Each p In ActiveDocument.Paragraphs",
+					"    i = i + 1",
+					'    If i = 1 Then ActiveDocument.Paragraphs(3).Range.InsertBefore "xx"',
+					'    If i = 2 Then ActiveDocument.Range(r(5).Start + 1, r(6).Start + 1).Text = "E"',
+					'    If i = 3 Then ActiveDocument.Range(r(7).Start + 1, r(7).Start + 1).InsertBefore "z"',
+					'    p.Range.InsertAfter "!"',
+					'    If i = 4 Then p.Range.Text = "D" & vbCr',
+					"    Debug.Print p.Range.Text; p.Range.Start = r(i).Start; p.Range.End = r(i).End",
+					"Next"
+				].join("\n"),
+				page
+			)
+		).toEqual(["a|TrueTrue", "b|TrueTrue", "c|TrueTrue", "D|TrueTrue", "eTrueTrue", "E|TrueTrue", "gz!|TrueTrue"])
 	})
 
 	it("splits words as Word does and walks characters", () => {

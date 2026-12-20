@@ -292,6 +292,63 @@ Debug.Print Err.Number`
 	})
 })
 
+describe("macro objects: As New arguments", () => {
+	const COUNTER: VmModule = {
+		name: "Counter",
+		kind: "class",
+		source: `Public N As Long
+Private Sub Class_Initialize()
+    N = 41
+    Debug.Print "init"
+End Sub`
+	}
+
+	it("creates an As New variable passed to a library method, so the object stored is the variable's", () => {
+		const body = `Dim d As New Collection, c As New Collection, k As New Dictionary
+c.Add d
+Debug.Print TypeName(c(1))
+d.Add 5
+Debug.Print c(1).Count
+k.Add "a", d
+Debug.Print TypeName(k("a")); k("a") Is d
+Debug.Print TypeName(d)`
+
+		expect(lines(body)).toEqual(["Collection", " 1 ", "CollectionTrue", "Collection"])
+	})
+
+	it("runs Class_Initialize of an As New class instance before the library call takes it", () => {
+		const body = `Dim item As New Counter, c As New Collection
+c.Add item
+Debug.Print c(1).N; c(1) Is item
+c.Add item
+Debug.Print c.Count`
+
+		expect(lines(body, [COUNTER])).toEqual(["init", " 41 True", " 2 "])
+	})
+
+	it("creates it for a ByVal parameter, and leaves a ByRef parameter of its type to create it on first use", () => {
+		const module = `Sub Main()
+    Dim a As New Counter, b As New Counter
+    ByValue a
+    ByReference b
+    Debug.Print "after"
+    Debug.Print b.N
+End Sub
+Sub ByValue(ByVal x As Counter)
+    Debug.Print x.N
+End Sub
+Sub ByReference(x As Counter)
+    Debug.Print "byref"
+End Sub`
+
+		expect(
+			output([{ name: "Module1", source: module }, COUNTER], options())
+				.split("\n")
+				.slice(0, -1)
+		).toEqual(["init", " 41 ", "byref", "after", "init", " 41 "])
+	})
+})
+
 describe("macro objects: CallByName", () => {
 	it("calls methods, reads and assigns properties of class instances and library objects", () => {
 		const body = `Dim t As New Tracked, c As New Collection, d As New Dictionary

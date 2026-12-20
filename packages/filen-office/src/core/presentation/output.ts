@@ -300,6 +300,9 @@ export interface SlideRender {
 	// Drawn over the deck's size (OpenInfo.size, EMU / 9525 px).
 	readonly background: DrawingData
 	readonly layers: readonly SlideLayer[]
+	// The node's own top-level placeholders it does not draw (hidden, so no layer has their box): with the drawn
+	// ones, what the Slide Master view's layout commands read. Absent when there are none.
+	readonly hiddenPlaceholders?: readonly { readonly id: number; readonly type: PlaceholderType; readonly idx: number }[]
 	readonly notesText: string
 	// The notes as the presenter view shows them; absent when the notes hold no text.
 	readonly notes?: readonly NotesParagraph[]

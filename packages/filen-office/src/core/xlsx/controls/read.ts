@@ -278,7 +278,7 @@ export function readVmlControls(document: XmlDocument): VmlControl[] {
 	walk(document, root, node => {
 		if (document.localName(node) !== "ClientData") return
 
-		const kind = VML_KINDS[document.attribute(node, "ObjectType") ?? ""]
+		const kind = ownKind(VML_KINDS, document.attribute(node, "ObjectType"))
 		const shape = document.parent(node)
 
 		if (kind === undefined || shape < 0) return
@@ -419,7 +419,13 @@ export function readControlPart(document: XmlDocument): ControlPart | null {
 
 	if (macro !== "") properties.macro = macro
 
-	return { root, kind: PART_KINDS[attribute("objectType") ?? ""] ?? null, properties }
+	return { root, kind: ownKind(PART_KINDS, attribute("objectType")) ?? null, properties }
+}
+
+// A table's kind for a type read from the file: an own key only, so a name such as "constructor" or "__proto__"
+// never resolves to an Object.prototype member.
+function ownKind(table: Readonly<Record<string, SheetFormControlKind>>, type: string | undefined): SheetFormControlKind | undefined {
+	return type !== undefined && Object.hasOwn(table, type) ? table[type] : undefined
 }
 
 // The control properties part named for each shape by the sheet's <controls> (directly, or inside

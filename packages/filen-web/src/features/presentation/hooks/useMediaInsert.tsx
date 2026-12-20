@@ -64,7 +64,8 @@ const REFUSAL_KEYS: Readonly<Record<MediaRefusal["reason"], PreviewKey>> = {
 	notFound: "previewPptxMediaFailed",
 	linked: "previewPptxMediaFailed",
 	preparing: "previewPptxMediaFailed",
-	notImplemented: "previewPptxMediaFailed"
+	notImplemented: "previewPptxMediaFailed",
+	unsupported: "previewPptxMediaFlatUnsupported"
 }
 
 interface Probe {

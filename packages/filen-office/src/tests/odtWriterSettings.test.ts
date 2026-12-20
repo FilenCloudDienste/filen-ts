@@ -264,6 +264,72 @@ describe("ODT writer settings", () => {
 		)
 	})
 
+	it("leaves the other kind's notes configuration as the source has it when one kind is renumbered", async () => {
+		const endnotes = '<text:notes-configuration text:note-class="endnote" style:num-format="一, 二, 三, ..." text:start-value="2"/>'
+		const footnotes =
+			'<text:notes-configuration text:note-class="footnote" style:num-format="*, †, ‡, §, ..." text:start-numbering-at="document"/>'
+
+		for (const [kind, kept] of [
+			["footnote", endnotes],
+			["endnote", footnotes]
+		] as const) {
+			const bytes = odtBytes({ body: "<text:p>One</text:p>", styles: endnotes + footnotes })
+			const editing = await editOdt(bytes)
+
+			expect(
+				await editing.editor.execute({
+					type: "note.options",
+					kind,
+					scope: "document",
+					format: "lowerRoman",
+					start: 1,
+					restart: "continuous"
+				} as DocxEditorCommand)
+			).toBe(true)
+
+			const styles = await zipPartText((await saveOdt(editing)).bytes, "styles.xml")
+
+			expect(styles).toContain(kept)
+			expect(styles).toMatch(new RegExp(`<text:notes-configuration text:note-class="${kind}"[^>]*style:num-format="i"`, "u"))
+		}
+	})
+
+	it("rewrites only the numbering fields the edit changed, keeping a format the translation could not show", async () => {
+		const endnotes = '<text:notes-configuration text:note-class="endnote" style:num-format="一, 二, 三, ..." text:start-value="2"/>'
+		const footnotes =
+			'<text:notes-configuration text:note-class="footnote" style:num-format="*, †, ‡, §, ..." text:start-numbering-at="document"/>'
+
+		for (const [kind, options, expected] of [
+			[
+				"endnote",
+				{ start: 7 },
+				'<text:notes-configuration text:note-class="endnote" style:num-format="一, 二, 三, ..." text:start-value="6"/>'
+			],
+			[
+				"footnote",
+				{ restart: "eachPage" },
+				'<text:notes-configuration text:note-class="footnote" style:num-format="*, †, ‡, §, ..." text:start-numbering-at="page"/>'
+			],
+			[
+				"footnote",
+				{ start: 4 },
+				'<text:notes-configuration text:note-class="footnote" style:num-format="*, †, ‡, §, ..." text:start-numbering-at="document" text:start-value="3"/>'
+			]
+		] as const) {
+			const bytes = odtBytes({ body: "<text:p>One</text:p>", styles: endnotes + footnotes })
+			const editing = await editOdt(bytes)
+
+			expect(await editing.editor.execute({ type: "note.options", kind, scope: "document", ...options } as DocxEditorCommand)).toBe(
+				true
+			)
+
+			const styles = await zipPartText((await saveOdt(editing)).bytes, "styles.xml")
+
+			expect(styles).toContain(expected)
+			expect(styles).toContain(kind === "footnote" ? endnotes : footnotes)
+		}
+	})
+
 	it("keeps a source's chapter restart of footnotes while other numbering changes", async () => {
 		const bytes = odtBytes({
 			body: "<text:p>One</text:p>",
@@ -283,7 +349,7 @@ describe("ODT writer settings", () => {
 		).toBe(true)
 
 		expect(await zipPartText((await saveOdt(editing)).bytes, "styles.xml")).toContain(
-			'<text:notes-configuration text:note-class="footnote" style:num-format="I" text:start-numbering-at="chapter"/>'
+			'<text:notes-configuration text:note-class="footnote" text:start-numbering-at="chapter" style:num-format="I"/>'
 		)
 	})
 

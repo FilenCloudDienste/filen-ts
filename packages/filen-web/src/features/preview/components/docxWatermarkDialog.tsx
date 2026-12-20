@@ -137,7 +137,13 @@ export function DocxWatermarkDialog({ editor, readOnly, enabled, media, pictures
 			}
 
 			pickedRef.current = handle
-			set({ picture: { handle, name: file.name } })
+			// A picture chosen has no size of its own to keep: it is fitted to the margins unless a scale is picked.
+			setForm(previous => ({
+				...previous,
+				picture: { handle, name: file.name },
+				scale: previous.scale === "keep" ? "auto" : previous.scale,
+				refused: false
+			}))
 		} catch (error) {
 			if (!controller.signal.aborted) {
 				log.warn("docx", "watermark picture not read", { error })
@@ -323,15 +329,20 @@ export function DocxWatermarkDialog({ editor, readOnly, enabled, media, pictures
 						<DocxChoiceField
 							label={t("previewDocxWatermarkScale")}
 							value={String(form.scale)}
-							items={WATERMARK_SCALES.map(scale => ({
-								value: String(scale),
-								label:
-									scale === "auto"
-										? t("previewDocxWatermarkScaleAuto")
-										: t("previewDocxWatermarkScalePercent", { percent: scale })
-							}))}
+							items={[
+								...(form.opened?.kind === "picture" && form.picture === null
+									? [{ value: "keep", label: t("previewDocxWatermarkScaleKeep") }]
+									: []),
+								...WATERMARK_SCALES.map(scale => ({
+									value: String(scale),
+									label:
+										scale === "auto"
+											? t("previewDocxWatermarkScaleAuto")
+											: t("previewDocxWatermarkScalePercent", { percent: scale })
+								}))
+							]}
 							onChange={value => {
-								const scale = WATERMARK_SCALES.find(entry => String(entry) === value)
+								const scale = value === "keep" ? value : WATERMARK_SCALES.find(entry => String(entry) === value)
 
 								if (scale !== undefined) {
 									set({ scale: scale satisfies DocxWatermarkScale })

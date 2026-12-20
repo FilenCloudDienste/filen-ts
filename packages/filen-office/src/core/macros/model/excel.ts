@@ -1342,16 +1342,18 @@ class Application extends ExcelObject {
 			case "statusbar": {
 				if (value.type === "boolean" && !value.value) {
 					host.statusBar = undefined
+					host.client.setStatus("")
 
-					return host.client.call(ctx, { op: "status", text: "" }, () => EMPTY)
+					return EMPTY
 				}
 
 				// Kept as shown (sanitized and capped): the host holds it outside the heap ledger.
 				const text = sanitizeDisplay(textArg(ctx, value), "status")
 
 				host.statusBar = text
+				host.client.setStatus(text)
 
-				return host.client.call(ctx, { op: "status", text }, () => EMPTY)
+				return EMPTY
 			}
 			// Accepted as no-ops: the values are kept for reading back.
 			case "screenupdating":

@@ -148,20 +148,366 @@ function inRange(range: SheetRange, row: number, col: number): boolean {
 	return row >= range.startRow && row <= range.endRow && col >= range.startCol && col <= range.endCol
 }
 
-// Whether the cells (those `skip` leaves out excepted) take part of `range` without the rest of it.
-function splits(range: SheetRange, rows: ArrayLike<number>, cols: ArrayLike<number>, skip?: Uint8Array): boolean {
+// The array formulas and data tables of more than one cell: a single-cell range is always written whole.
+function splittableRanges(model: XlsxSheetModel): SheetRange[] {
+	return arrayRanges(model).filter(range => range.endRow > range.startRow || range.endCol > range.startCol)
+}
+
+// Whether `inside` of a range's cells, written, take part of it without the rest.
+function splitBy(range: SheetRange, inside: number): boolean {
+	return inside > 0 && inside < (range.endRow - range.startRow + 1) * (range.endCol - range.startCol + 1)
+}
+
+// Up to this many range-by-cell checks, scanning every cell per range is cheaper than indexing the ranges first.
+const SCAN_LIMIT = 1 << 16
+
+// The distinct values among the written cells' rows or columns (those `skip` leaves out excepted), ascending.
+function distinctSorted(values: ArrayLike<number>, skip?: Uint8Array): Float64Array {
+	const seen = new Set<number>()
+
+	for (let i = 0; i < values.length; i++) if (skip?.[i] !== 1) seen.add(values[i] ?? 0)
+
+	return Float64Array.from(seen).sort()
+}
+
+// The first position of ascending `values` at or past `value`.
+function lowerBound(values: Float64Array, value: number): number {
+	let low = 0
+	let high = values.length
+
+	while (low < high) {
+		const mid = (low + high) >>> 1
+
+		if ((values[mid] ?? 0) < value) low = mid + 1
+		else high = mid
+	}
+
+	return low
+}
+
+// The last range of `bucket` (ascending by `start`) starting at or before `at`, or -1.
+function lastStarting(bucket: readonly number[], ranges: readonly SheetRange[], at: number, start: "startRow" | "startCol"): number {
+	let low = 0
+	let high = bucket.length
+
+	while (low < high) {
+		const mid = (low + high) >>> 1
+
+		if ((ranges[bucket[mid] ?? 0]?.[start] ?? 0) <= at) low = mid + 1
+		else high = mid
+	}
+
+	return low === 0 ? -1 : (bucket[low - 1] ?? -1)
+}
+
+// Per written cell, the index in `ranges` of the range holding it, or -1 (also for the cells `skip` leaves out).
+// The ranges must not overlap (arrayRangesOverlap), so a cell is in at most one. Each range is filed under the written columns it spans
+// when it is no wider than tall, else under the written rows it spans; a bucket's ranges share that line, so they
+// are ascending and separate along the other axis and the one holding a cell is found by binary search. The cost is
+// one pass over the cells plus the filed (range, written line) pairs, never a pass over the cells per range.
+export function arrayRangeOwners(
+	ranges: readonly SheetRange[],
+	rows: ArrayLike<number>,
+	cols: ArrayLike<number>,
+	skip?: Uint8Array
+): Int32Array {
+	const count = rows.length
+	const owners = new Int32Array(count).fill(-1)
+
+	if (ranges.length === 0 || count === 0) return owners
+
+	const writtenRows = distinctSorted(rows, skip)
+	const writtenCols = distinctSorted(cols, skip)
+	const byCol = new Map<number, number[]>()
+	const byRow = new Map<number, number[]>()
+	const file = (buckets: Map<number, number[]>, line: number, id: number): void => {
+		const bucket = buckets.get(line)
+
+		if (bucket === undefined) buckets.set(line, [id])
+		else bucket.push(id)
+	}
+	const ids = Array.from(ranges, (_, id) => id)
+
+	// Down a column the ranges are filed in row order, along a row in column order, so every bucket is ascending.
+	for (const id of ids.sort((a, b) => (ranges[a]?.startRow ?? 0) - (ranges[b]?.startRow ?? 0))) {
+		const range = ranges[id]
+
+		if (range === undefined || range.endCol - range.startCol > range.endRow - range.startRow) continue
+
+		for (let k = lowerBound(writtenCols, range.startCol); k < writtenCols.length && (writtenCols[k] ?? 0) <= range.endCol; k++)
+			file(byCol, writtenCols[k] ?? 0, id)
+	}
+
+	for (const id of ids.sort((a, b) => (ranges[a]?.startCol ?? 0) - (ranges[b]?.startCol ?? 0))) {
+		const range = ranges[id]
+
+		if (range === undefined || range.endCol - range.startCol <= range.endRow - range.startRow) continue
+
+		for (let k = lowerBound(writtenRows, range.startRow); k < writtenRows.length && (writtenRows[k] ?? 0) <= range.endRow; k++)
+			file(byRow, writtenRows[k] ?? 0, id)
+	}
+
+	for (let i = 0; i < count; i++) {
+		if (skip?.[i] === 1) continue
+
+		const row = rows[i] ?? 0
+		const col = cols[i] ?? 0
+		const down = byCol.get(col)
+		const tall = down === undefined ? -1 : lastStarting(down, ranges, row, "startRow")
+
+		if (tall >= 0 && (ranges[tall]?.endRow ?? -1) >= row) {
+			owners[i] = tall
+
+			continue
+		}
+
+		const along = byRow.get(row)
+		const wide = along === undefined ? -1 : lastStarting(along, ranges, col, "startCol")
+
+		if (wide >= 0 && (ranges[wide]?.endCol ?? -1) >= col) owners[i] = wide
+	}
+
+	return owners
+}
+
+// Which of `ranges` the written cells split, from the range holding each cell.
+function splitRanges(ranges: readonly SheetRange[], owners: Int32Array): Uint8Array {
+	const inside = new Float64Array(ranges.length)
+	const split = new Uint8Array(ranges.length)
+
+	for (let i = 0; i < owners.length; i++) {
+		const owner = owners[i] ?? -1
+
+		if (owner >= 0) inside[owner] = (inside[owner] ?? 0) + 1
+	}
+
+	for (let id = 0; id < ranges.length; id++) {
+		const range = ranges[id]
+
+		if (range !== undefined && splitBy(range, inside[id] ?? 0)) split[id] = 1
+	}
+
+	return split
+}
+
+// The cells inside `range`, by a scan of every cell (those `skip` leaves out excepted).
+function scanInside(range: SheetRange, rows: ArrayLike<number>, cols: ArrayLike<number>, skip?: Uint8Array): number {
 	let inside = 0
 
 	for (let i = 0; i < rows.length; i++) {
 		if (skip?.[i] !== 1 && inRange(range, rows[i] ?? 0, cols[i] ?? 0)) inside++
 	}
 
-	return inside > 0 && inside < (range.endRow - range.startRow + 1) * (range.endCol - range.startCol + 1)
+	return inside
 }
 
-// Whether the cells take part of an array formula's range without the rest of it.
+// How many ranges cover each column, kept while a sweep moves down the rows: a range adds to its columns from its first
+// row and is taken off past its last. `own` is what was added to a node's whole span, `top` the most of its span.
+// Only the columns up to the ranges' last one are kept: no range covers a column past it.
+class ColumnCover {
+	private readonly size: number
+	private readonly own: Int32Array
+	private readonly top: Int32Array
+
+	constructor(ranges: readonly SheetRange[]) {
+		let last = 0
+
+		for (const range of ranges) if (range.endCol > last) last = range.endCol
+
+		const columns = Math.min(last + 1, SHEET_MAX_COLS)
+		let size = 1
+
+		while (size < columns) size *= 2
+
+		this.size = size
+		this.own = new Int32Array(size * 2)
+		this.top = new Int32Array(size * 2)
+	}
+
+	add(range: SheetRange, delta: number): void {
+		this.change(Math.max(range.startCol, 0), Math.min(range.endCol, this.size - 1), delta, 1, 0, this.size - 1)
+	}
+
+	// The most ranges covering one column of first..last.
+	most(first: number, last: number): number {
+		return this.query(Math.max(first, 0), Math.min(last, this.size - 1), 1, 0, this.size - 1)
+	}
+
+	private change(first: number, last: number, delta: number, node: number, low: number, high: number): void {
+		if (last < low || first > high) return
+
+		if (first <= low && high <= last) {
+			this.own[node] = (this.own[node] ?? 0) + delta
+			this.top[node] = (this.top[node] ?? 0) + delta
+
+			return
+		}
+
+		const mid = (low + high) >>> 1
+
+		this.change(first, last, delta, node * 2, low, mid)
+		this.change(first, last, delta, node * 2 + 1, mid + 1, high)
+		this.top[node] = (this.own[node] ?? 0) + Math.max(this.top[node * 2] ?? 0, this.top[node * 2 + 1] ?? 0)
+	}
+
+	private query(first: number, last: number, node: number, low: number, high: number): number {
+		if (last < low || first > high) return 0
+		if (first <= low && high <= last) return this.top[node] ?? 0
+
+		const mid = (low + high) >>> 1
+
+		return (
+			(this.own[node] ?? 0) +
+			Math.max(this.query(first, last, node * 2, low, mid), this.query(first, last, node * 2 + 1, mid + 1, high))
+		)
+	}
+}
+
+// The ids of `ranges`, ascending by first row and by last row, for a sweep down the rows.
+function sweepOrders(ranges: readonly SheetRange[]): { readonly starts: Uint32Array; readonly ends: Uint32Array } {
+	const ids = Uint32Array.from(ranges, (_, id) => id)
+
+	return {
+		starts: ids.slice().sort((a, b) => (ranges[a]?.startRow ?? 0) - (ranges[b]?.startRow ?? 0)),
+		ends: ids.sort((a, b) => (ranges[a]?.endRow ?? 0) - (ranges[b]?.endRow ?? 0))
+	}
+}
+
+// Whether any two of `ranges` share a cell. Excel never writes overlapping array ranges, but a file may hold them, and
+// a cell in two ranges has no single owner (arrayRangeOwners). One sweep down the rows: a range overlaps an earlier
+// one exactly when, at its first row, some of its columns are still covered.
+export function arrayRangesOverlap(ranges: readonly SheetRange[]): boolean {
+	if (ranges.length < 2) return false
+
+	const { starts, ends } = sweepOrders(ranges)
+	const cover = new ColumnCover(ranges)
+	let ended = 0
+
+	for (const id of starts) {
+		const range = ranges[id]
+
+		if (range === undefined) continue
+
+		// A range ending above this one started above it too, so it was added already.
+		for (; ended < ends.length && (ranges[ends[ended] ?? 0]?.endRow ?? 0) < range.startRow; ended++) {
+			const done = ranges[ends[ended] ?? 0]
+
+			if (done !== undefined) cover.add(done, -1)
+		}
+
+		if (cover.most(range.startCol, range.endCol) > 0) return true
+
+		cover.add(range, 1)
+	}
+
+	return false
+}
+
+// The last overlap verdict per sheet with the corners of the ranges it was taken for (copied: a formula's range may be
+// changed in place). The ranges change only with the sheet's array formulas, so repeated writes compare them (one
+// pass) instead of sweeping them again.
+const overlapVerdicts = new WeakMap<XlsxSheetModel, { readonly corners: Float64Array; readonly overlap: boolean }>()
+
+function sameCorners(corners: Float64Array, ranges: readonly SheetRange[]): boolean {
+	if (corners.length !== ranges.length * 4) return false
+
+	for (let i = 0; i < ranges.length; i++) {
+		const range = ranges[i]
+
+		if (
+			range === undefined ||
+			corners[i * 4] !== range.startRow ||
+			corners[i * 4 + 1] !== range.startCol ||
+			corners[i * 4 + 2] !== range.endRow ||
+			corners[i * 4 + 3] !== range.endCol
+		)
+			return false
+	}
+
+	return true
+}
+
+function sheetRangesOverlap(model: XlsxSheetModel, ranges: readonly SheetRange[]): boolean {
+	const known = overlapVerdicts.get(model)
+
+	if (known !== undefined && sameCorners(known.corners, ranges)) return known.overlap
+
+	const overlap = arrayRangesOverlap(ranges)
+	const corners = new Float64Array(ranges.length * 4)
+
+	ranges.forEach((range, i) => {
+		corners[i * 4] = range.startRow
+		corners[i * 4 + 1] = range.startCol
+		corners[i * 4 + 2] = range.endRow
+		corners[i * 4 + 3] = range.endCol
+	})
+	overlapVerdicts.set(model, { corners, overlap })
+
+	return overlap
+}
+
+// Whether any written cell lies inside any of `ranges`, stopping at the first.
+function touchesAny(ranges: readonly SheetRange[], rows: ArrayLike<number>, cols: ArrayLike<number>): boolean {
+	for (const range of ranges) {
+		for (let i = 0; i < rows.length; i++) if (inRange(range, rows[i] ?? 0, cols[i] ?? 0)) return true
+	}
+
+	return false
+}
+
+// Per written cell, 1 when it lies inside any of `ranges` (which may overlap), by one sweep down the rows.
+export function insideArrayRanges(ranges: readonly SheetRange[], rows: ArrayLike<number>, cols: ArrayLike<number>): Uint8Array {
+	const inside = new Uint8Array(rows.length)
+
+	if (ranges.length === 0 || rows.length === 0) return inside
+
+	const { starts, ends } = sweepOrders(ranges)
+	const order = Uint32Array.from({ length: rows.length }, (_, i) => i).sort((a, b) => (rows[a] ?? 0) - (rows[b] ?? 0))
+	const cover = new ColumnCover(ranges)
+	let started = 0
+	let ended = 0
+
+	for (const i of order) {
+		const row = rows[i] ?? 0
+		const col = cols[i] ?? 0
+
+		for (; started < starts.length && (ranges[starts[started] ?? 0]?.startRow ?? 0) <= row; started++) {
+			const range = ranges[starts[started] ?? 0]
+
+			if (range !== undefined) cover.add(range, 1)
+		}
+
+		// Every range ending above this row started above it, so it was added before it is taken off.
+		for (; ended < ends.length && (ranges[ends[ended] ?? 0]?.endRow ?? 0) < row; ended++) {
+			const range = ranges[ends[ended] ?? 0]
+
+			if (range !== undefined) cover.add(range, -1)
+		}
+
+		if (col < SHEET_MAX_COLS && cover.most(col, col) > 0) inside[i] = 1
+	}
+
+	return inside
+}
+
+// Whether the cells take part of an array formula's range without the rest of it. Where a file's array ranges
+// overlap, no range has a clear set of cells, so a write into any of them is taken as splitting one.
 export function splitsArray(model: XlsxSheetModel, rows: ArrayLike<number>, cols: ArrayLike<number>): boolean {
-	return arrayRanges(model).some(range => splits(range, rows, cols))
+	const ranges = splittableRanges(model)
+
+	if (ranges.length === 0 || rows.length === 0) return false
+
+	// Few enough checks to scan: a write touching no range splits none, whether or not the ranges overlap.
+	if (ranges.length * rows.length <= SCAN_LIMIT) {
+		if (!touchesAny(ranges, rows, cols)) return false
+		if (sheetRangesOverlap(model, ranges)) return true
+
+		return ranges.some(range => splitBy(range, scanInside(range, rows, cols)))
+	}
+
+	if (sheetRangesOverlap(model, ranges)) return insideArrayRanges(ranges, rows, cols).includes(1)
+
+	return splitRanges(ranges, arrayRangeOwners(ranges, rows, cols)).includes(1)
 }
 
 // The header rows of the sheet's tables: a header cell names its table column (§18.5.1.2), so editing its text
@@ -728,11 +1074,42 @@ export async function typedCellRefusals(
 
 	await changesTableHeader(document, sheet, model, rows, cols, reader.headerText, i => refuse(i, { reason: "tableHeader" }))
 
-	for (const range of arrayRanges(model)) {
-		if (!splits(range, rows, cols, skip)) continue
+	// Separate array ranges: a range's cells left out never change another range's count. Overlapping ones (a malformed
+	// file): every written cell inside one is left out, as splitsArray refuses any such write.
+	const ranges = splittableRanges(model)
 
-		for (let i = 0; i < count; i++) {
-			if (inRange(range, rows[i] ?? 0, cols[i] ?? 0)) refuse(i, { reason: "arrayFormula" })
+	const scan = ranges.length * count <= SCAN_LIMIT
+
+	if (ranges.length > 0 && count > 0 && (!scan || touchesAny(ranges, rows, cols))) {
+		const refuseArray = (i: number): void => refuse(i, { reason: "arrayFormula" })
+
+		if (sheetRangesOverlap(model, ranges)) {
+			const inside = insideArrayRanges(ranges, rows, cols)
+
+			await due(clock)
+
+			for (let i = 0; i < count; i++) {
+				if (inside[i] === 1) refuseArray(i)
+				if ((i & SLICE_MASK) === SLICE_MASK) await due(clock)
+			}
+		} else if (scan) {
+			for (const range of ranges) {
+				if (splitBy(range, scanInside(range, rows, cols, skip))) {
+					for (let i = 0; i < count; i++) if (inRange(range, rows[i] ?? 0, cols[i] ?? 0)) refuseArray(i)
+				}
+			}
+		} else {
+			const owners = arrayRangeOwners(ranges, rows, cols, skip)
+			const split = splitRanges(ranges, owners)
+
+			await due(clock)
+
+			for (let i = 0; i < count; i++) {
+				const owner = owners[i] ?? -1
+
+				if (owner >= 0 && split[owner] === 1) refuseArray(i)
+				if ((i & SLICE_MASK) === SLICE_MASK) await due(clock)
+			}
 		}
 	}
 

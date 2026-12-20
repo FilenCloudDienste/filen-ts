@@ -91,6 +91,12 @@ describe("terms and presets", () => {
 		expect(matchTerm("a.b a+b", term("a.b", false, false))).toEqual([{ start: 0, end: 3 }])
 		expect(matchTerm("Straße STRASSE", term("straße", false, false))).toEqual([{ start: 0, end: 6 }])
 		expect(matchTerm("x", term("", false, false))).toEqual([])
+		expect(matchTerm("İSTANBUL İlker x", term("istanbul", false, false))).toEqual([{ start: 0, end: 8 }])
+		expect(matchTerm("İSTANBUL İlker x", term("ilker", false, true))).toEqual([{ start: 9, end: 14 }])
+		expect(matchTerm("ıstanbul", term("ISTANBUL", false, false))).toEqual([{ start: 0, end: 8 }])
+		expect(matchTerm("İSTANBUL", term("istanbul", true, false))).toEqual([])
+		expect(matchedTerm("Name: İSTANBUL", [term("istanbul", false, false)])?.text).toBe("istanbul")
+		expect(foldCase("İıIΣ")).toBe("iiiσ")
 	})
 
 	it("matches across Unicode composition and white space runs, mapping back to whole characters", () => {
@@ -323,7 +329,7 @@ describe("decoding", () => {
 			let out = ""
 
 			for (const char of text) {
-				const lower = char.toLowerCase()
+				const lower = char === "İ" || char === "ı" ? "i" : char.toLowerCase()
 
 				out += lower.length === char.length ? lower : char
 			}
@@ -356,7 +362,8 @@ describe("decoding", () => {
 			expect(readings).toEqual(expected)
 		}
 
-		for (const text of [mixed, "plain ascii", "ΣΑΣ", "İ", "", mixed.repeat(50)]) expect(foldCase(text)).toBe(reference.fold(text))
+		for (const text of [mixed, "plain ascii", "ΣΑΣ", "İ", "kılıç", "", mixed.repeat(50)])
+			expect(foldCase(text)).toBe(reference.fold(text))
 	})
 
 	// The string-at-a-time loops took over 20 s for this (and gigabytes of heap); the bound leaves room for a busy machine.

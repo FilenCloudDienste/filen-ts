@@ -6,6 +6,7 @@ import { PDF_DESKTOP_MEMORY, type PdfWidgetSummary } from "../../core/pdfedit"
 import type { PdfEngineClient } from "../../dom/pdfedit/client"
 import { collectFields } from "../../dom/pdfedit/fields"
 import { detectedFieldName, detectPageFields, lineArt, PDF_DETECT_MAX_SEGMENTS } from "../../dom/pdfedit/formDetect"
+import { readPageFields } from "../../dom/pdfedit/fillSign/fields"
 import { addFormField, deleteFormField, formFieldNames, updateFormField } from "../../dom/pdfedit/formDesign"
 import { startEngine, stopEngines, upload } from "./harness"
 import { budget } from "../timing"
@@ -508,6 +509,165 @@ describe("form field authoring in the document", () => {
 
 			expect(field.get("V").isString()).toBe(true)
 			expect(field.get("V").asString()).toBe("b")
+		} finally {
+			page.destroy()
+			document.destroy()
+		}
+	})
+
+	// A radio group "Pick" of three buttons as Acrobat writes one: on states named by index, the export values in /Opt
+	// (ISO 32000-1 §12.7.4.2.4), the third button its default. `add` puts another button in the group.
+	function indexedGroup(document: mupdf.PDFDocument, page: mupdf.PDFPage, labels = ["Yes", "No", "Maybe"]) {
+		const add = (group: string | null) =>
+			addFormField(document, page, {
+				kind: "radio",
+				rect: [10, 10, 24, 24],
+				name: group === null ? "Pick" : null,
+				group,
+				tooltip: ""
+			})
+		const ids = [add(null), add("Pick"), add("Pick")]
+		const field = document.newIndirect(ids[0] ?? 0).get("Parent")
+		const options = document.newArray()
+
+		for (const [index, id] of ids.entries()) {
+			const widget = document.newIndirect(id)
+			const [state] = onStatesOf(widget)
+
+			for (const which of ["N", "D"]) {
+				const states = widget.get("AP", which)
+
+				if (state === undefined || !states.isDictionary() || states.get(state).isNull()) continue
+
+				states.put(String(index), states.get(state))
+				states.delete(state)
+			}
+
+			options.push(document.newString(labels[index] ?? ""))
+		}
+
+		field.put("Opt", options)
+		field.put("V", document.newName("1"))
+		field.put("DV", document.newName("2"))
+
+		return { add, ids, field, options }
+	}
+
+	function strings(list: mupdf.PDFObject): string[] {
+		const array = list.resolve()
+
+		return Array.from({ length: array.length }, (_, index) => array.get(index).asString())
+	}
+
+	it("keeps a radio group's /Opt in step with its buttons as one joins, one goes and an export value changes", () => {
+		const { document, page } = blank()
+
+		try {
+			const { add, ids, field } = indexedGroup(document, page)
+			const opt = () => strings(field.get("Opt"))
+			// Read from the page anew, as the engine does after a change.
+			const exported = () => {
+				const fresh = document.loadPage(0)
+				const read = readPageFields(fresh, 0).map(entry => [entry.onState, entry.exportValue])
+
+				fresh.destroy()
+
+				return read
+			}
+
+			expect(exported()).toEqual([
+				["0", "Yes"],
+				["1", "No"],
+				["2", "Maybe"]
+			])
+
+			// A button joining the group gets an /Opt entry.
+			const joined = add("Pick")
+			const [joinedState] = onStatesOf(document.newIndirect(joined))
+
+			expect(opt()).toEqual(["Yes", "No", "Maybe", joinedState])
+
+			// The first button goes: its entry goes, the buttons after it move up an index, the value and the default
+			// value follow their buttons.
+			deleteFormField(document, page, ids[0] ?? 0)
+
+			expect(opt()).toEqual(["No", "Maybe", joinedState])
+			expect(exported()).toEqual([
+				["0", "No"],
+				["1", "Maybe"],
+				[joinedState, joinedState]
+			])
+			expect(field.get("V").asName()).toBe("0")
+			expect(field.get("DV").asName()).toBe("1")
+
+			// An export value is the button's /Opt entry, changed there; its on state stays its index.
+			const fresh = document.loadPage(0)
+
+			updateFormField(document, fresh, 0, ids[2] ?? 0, { exportValue: "Perhaps" })
+			fresh.destroy()
+
+			expect(opt()).toEqual(["No", "Perhaps", joinedState])
+			expect(exported()[1]).toEqual(["1", "Perhaps"])
+			expect(field.get("DV").asName()).toBe("1")
+
+			// The default button goes: the group has no default left.
+			deleteFormField(document, page, ids[2] ?? 0)
+
+			expect(opt()).toEqual(["No", joinedState])
+			expect(field.get("DV").asName()).toBe("Off")
+		} finally {
+			page.destroy()
+			document.destroy()
+		}
+	})
+
+	it("gives a button joining a group with /Opt an export value none of the group's /Opt entries has", () => {
+		const { document, page } = blank()
+
+		try {
+			const { add, field } = indexedGroup(document, page, ["Choice1", "Choice2", "Choice3"])
+			const joined = add("Pick")
+			const [joinedState] = onStatesOf(document.newIndirect(joined))
+			const opt = strings(field.get("Opt"))
+
+			expect(joinedState).toBe("Choice4")
+			expect(opt).toEqual(["Choice1", "Choice2", "Choice3", "Choice4"])
+			expect(new Set(opt).size).toBe(opt.length)
+		} finally {
+			page.destroy()
+			document.destroy()
+		}
+	})
+
+	it("gives a radio group its own copy of an /Opt it inherits before changing it", () => {
+		const { document, page } = blank()
+
+		try {
+			const { ids, field, options } = indexedGroup(document, page)
+			const fields = document.getTrailer().get("Root", "AcroForm", "Fields")
+			const outer = document.addObject(document.newDictionary())
+			const kids = document.newArray()
+
+			// /Opt moves up to a field above the group, which the group inherits it from.
+			outer.put("T", document.newString("Outer"))
+			outer.put("Opt", options)
+			kids.push(field)
+			outer.put("Kids", kids)
+			field.put("Parent", outer)
+			field.delete("Opt")
+
+			for (let index = fields.length - 1; index >= 0; index--) {
+				if (fields.get(index).asIndirect() === field.asIndirect()) fields.delete(index)
+			}
+
+			fields.push(outer)
+
+			deleteFormField(document, page, ids[0] ?? 0)
+
+			expect(strings(field.get("Opt"))).toEqual(["No", "Maybe"])
+			expect(strings(outer.get("Opt"))).toEqual(["Yes", "No", "Maybe"])
+			expect(field.get("V").asName()).toBe("0")
+			expect(field.get("DV").asName()).toBe("1")
 		} finally {
 			page.destroy()
 			document.destroy()

@@ -112,6 +112,23 @@ function odfContent(body: string): Uint8Array {
 	)
 }
 
+// A flat presentation (.fodp) with `scripts` in office:scripts and a shape bound by `listeners`.
+function flatOdf(scripts: string, listeners: string): Uint8Array {
+	return strToU8(
+		`<?xml version="1.0" encoding="UTF-8"?>\n<office:document ${ODF_NS} office:version="1.3" office:mimetype="application/vnd.oasis.opendocument.presentation">` +
+			`<office:scripts>${scripts}</office:scripts>` +
+			`<office:body><office:presentation><draw:page draw:name="One"><draw:custom-shape draw:name="Shape"><office:event-listeners>${listeners}</office:event-listeners></draw:custom-shape></draw:page></office:presentation></office:body>` +
+			"</office:document>"
+	)
+}
+
+// LibreOffice's flat form of a document library with one module, and a linked library.
+const FLAT_BASIC =
+	'<office:script script:language="ooo:Basic"><ooo:libraries>' +
+	'<ooo:library-embedded ooo:name="Standard"><ooo:module ooo:name="Module1"><ooo:source-code>Sub Main\n  MsgBox &quot;a &lt; b &amp; c&quot;\nEnd Sub\n</ooo:source-code></ooo:module></ooo:library-embedded>' +
+	'<ooo:library-linked ooo:name="Tools" xlink:href="file:///tools/script.xlb" xlink:type="simple"/>' +
+	"</ooo:libraries></office:script>"
+
 // A text document with a Basic library, a Python script and `content` as content.xml.
 function odt(content: Uint8Array, extra: Record<string, Uint8Array> = {}): Uint8Array {
 	return zipSync({
@@ -181,7 +198,7 @@ describe("inspectMacros", () => {
 		expect(await inspectMacros(bytesSource(bytes), OPTIONS)).toEqual(await inspectMacros(bytes, OPTIONS))
 	})
 
-	it("verifies the signatures: V3 valid, a tampered project broken", async () => {
+	it("verifies the signatures: V3 weak while its reading is unconfirmed, a tampered project unverifiable", async () => {
 		const streams = projectStreams(PROJECT)
 		const read = await readOvbaProject(memorySource(streams))
 
@@ -200,7 +217,7 @@ describe("inspectMacros", () => {
 			await inspectMacros(xlsm(await vbaProjectBin(streams), { signatures: [["vbaProjectSignatureV3", v3]] }), OPTIONS)
 		)
 
-		expect(signed.signature.state).toBe("valid")
+		expect(signed.signature.state).toBe("weak")
 		// The name is in the details only, unverified; never in anything the banner reads.
 		expect(signed.signature.signatures[0]?.subjectName).toBe("Microsoft Corporation")
 		expect(signed.stomped).toBe(false)
@@ -219,7 +236,8 @@ describe("inspectMacros", () => {
 			await inspectMacros(xlsm(await vbaProjectBin(tampered), { signatures: [["vbaProjectSignatureV3", v3]] }), OPTIONS)
 		)
 
-		expect(broken.signature.state).toBe("invalid")
+		// No Office-signed V3 sample confirms the normalized data: a mismatch cannot be told from a misreading.
+		expect(broken.signature.state).toBe("unverifiable")
 	})
 
 	it("calls an agile signature weak", async () => {
@@ -308,6 +326,42 @@ describe("inspectMacros", () => {
 		])
 		expect(inspection.signature.state).toBe("unsigned")
 		expect(inspection.stomped).toBe(false)
+	})
+
+	it("reads the Basic libraries a flat document embeds in office:scripts, with its event bindings", async () => {
+		const inspection = projectOf(await inspectMacros(flatOdf(FLAT_BASIC, listener("dom:click")), OPTIONS))
+		const project = readable(inspection.project)
+
+		expect(project.container).toBe("odf")
+		expect(project.modules.map(module => [module.library, module.name, module.source])).toEqual([
+			["Standard", "Module1", 'Sub Main\n  MsgBox "a < b & c"\nEnd Sub\n']
+		])
+		expect(project.refusedLibraries).toEqual([{ name: "Tools", reason: "linked" }])
+		expect(project.events.map(event => [event.event, event.trigger])).toEqual([["dom:click", true]])
+		expect(inspection.signature.state).toBe("unsigned")
+	})
+
+	it("never reports a flat document's Basic as no macros: a malformed library is unreadable, plain XML has none", async () => {
+		const broken = projectOf(
+			await inspectMacros(
+				flatOdf(
+					'<office:script script:language="ooo:Basic"><ooo:libraries><ooo:library-embedded ooo:name="../x"/></ooo:libraries></office:script>',
+					""
+				),
+				OPTIONS
+			)
+		)
+
+		expect(broken.project.readable).toBe(false)
+
+		const cut = flatOdf(FLAT_BASIC, "")
+
+		expect((await inspectMacros(cut.subarray(0, cut.length - 40), OPTIONS)).kind).toBe("unreadable")
+		expect(await inspectMacros(flatOdf("", ""), OPTIONS)).toEqual({ kind: "none", xlm: { kind: "none" } })
+		expect(await inspectMacros(strToU8("<svg xmlns='http://www.w3.org/2000/svg'/>"), OPTIONS)).toEqual({
+			kind: "none",
+			xlm: { kind: "none" }
+		})
 	})
 
 	it("shows an ODF macro signature as present, not verified", async () => {

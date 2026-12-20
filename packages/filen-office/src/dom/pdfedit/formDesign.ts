@@ -10,7 +10,17 @@ import {
 } from "../../core/pdfedit/formDesign"
 import type { PdfRect } from "../../core/pdfedit/state"
 import { collectFields, deref, type FieldRecord, MAX_FIELD_DEPTH } from "./fields"
-import { describeWidget, fieldOf, findWidget, refreshField, resolverOf, siblingWidgets, type PdfPageResolver } from "./fillSign/fields"
+import {
+	buttonOptions,
+	describeWidget,
+	fieldOf,
+	findWidget,
+	refreshField,
+	resolverOf,
+	siblingWidgets,
+	widgetIndex,
+	type PdfPageResolver
+} from "./fillSign/fields"
 import { redrawWidget } from "./fillSign/formScripts"
 import { pdfXfaKind } from "./fillSign/forms"
 import { pageRotation } from "./sign"
@@ -197,7 +207,8 @@ function onStates(widget: PDFObject): string[] {
 	return states
 }
 
-// Renames a button widget's on state `from` to `to` in its appearances, its appearance state and its field's value.
+// Renames a button widget's on state `from` to `to` in its appearances, its appearance state and its field's value and
+// default value (the one a form reset restores).
 function renameOnState(document: PDFDocument, widget: PDFObject, from: string, to: string): void {
 	const dict = deref(widget)
 
@@ -219,9 +230,51 @@ function renameOnState(document: PDFDocument, widget: PDFObject, from: string, t
 	if (state.isName() && state.asName() === from) dict.put("AS", document.newName(to))
 
 	const field = deref(fieldOf(widget))
-	const value = deref(field.get("V"))
 
-	if (value.isName() && value.asName() === from) field.put("V", document.newName(to))
+	for (const key of ["V", "DV"]) {
+		const value = deref(field.get(key))
+
+		if (value.isName() && value.asName() === from) field.put(key, document.newName(to))
+	}
+}
+
+// The /Opt of button field `field` to change (ISO 32000-1 §12.7.4.2.4: one export value per widget in /Kids): its own
+// array, else a copy of the one it inherits put on it (the field above keeps its own). Null without /Opt.
+function ownButtonOptions(document: PDFDocument, field: PDFObject): PDFObject | null {
+	const options = buttonOptions(field)
+
+	if (options === null) return null
+
+	const own = deref(deref(field).get("Opt"))
+
+	if (own.isArray()) return own
+
+	const copy = document.newArray()
+
+	for (let index = 0; index < options.length; index++) copy.push(options.get(index))
+
+	deref(field).put("Opt", copy)
+
+	return copy
+}
+
+// Sets the /Opt entry of the widget at `index` of button field `field` to `value`. Entries missing before it (an /Opt
+// shorter than /Kids) take their widgets' on states, which is what they export without one.
+function putButtonOption(document: PDFDocument, field: PDFObject, index: number, value: string): void {
+	const options = ownButtonOptions(document, field)
+
+	if (options === null || index < 0) return
+
+	const kids = deref(deref(field).get("Kids"))
+
+	while (options.length < index) {
+		const kid = kids.isArray() && options.length < kids.length ? kids.get(options.length) : null
+
+		options.push(document.newString((kid === null ? undefined : onStates(kid)[0]) ?? "Off"))
+	}
+
+	if (index < options.length) options.put(index, document.newString(value))
+	else options.push(document.newString(value))
 }
 
 // Sets a button widget's states to off (a new check box or radio button starts unchosen).
@@ -419,9 +472,25 @@ export function addFormField(
 			if (sibling !== own) for (const state of onStates(document.newIndirect(sibling))) used.add(state)
 		}
 
+		// With /Opt the siblings export their entries there (their on states may be indices): those are taken too.
+		const options = joining === null ? null : buttonOptions(joining)
+
+		if (options !== null) {
+			for (let index = 0; index < options.length; index++) {
+				const option = deref(options.get(index))
+
+				if (option.isString()) used.add(option.asString())
+			}
+		}
+
 		const [state] = onStates(object)
 
-		if (state !== undefined) renameOnState(document, object, state, numberedName(PDF_RADIO_EXPORT_BASE, used))
+		const exported = numberedName(PDF_RADIO_EXPORT_BASE, used)
+
+		if (state !== undefined) renameOnState(document, object, state, exported)
+
+		// A group with /Opt gets an entry for its new button, in step with /Kids.
+		if (joining !== null) putButtonOption(document, joining, widgetIndex(joining, own), exported)
 	}
 
 	if (button) startOff(document, object)
@@ -492,7 +561,7 @@ export function updateFormField(
 	if (properties.editable !== undefined && kind !== "combo") refuse("wrongKind")
 	if (properties.multiSelect !== undefined && kind !== "list") refuse("wrongKind")
 	if (properties.exportValue !== undefined) {
-		if ((kind !== "checkbox" && kind !== "radio") || described.onState === null) refuse("wrongKind")
+		if ((kind !== "checkbox" && kind !== "radio") || described.onState === null || described.exportValue === null) refuse("wrongKind")
 		if (exportValueProblem(properties.exportValue) !== null) refuse("badExportValue")
 	}
 
@@ -561,8 +630,18 @@ export function updateFormField(
 		if (!editable && described.selected.some(value => !values.has(value))) field.delete("V")
 	}
 
-	if (properties.exportValue !== undefined && described.onState !== null && properties.exportValue !== described.onState)
-		renameOnState(document, widget.getObject(), described.onState, properties.exportValue)
+	if (
+		properties.exportValue !== undefined &&
+		described.onState !== null &&
+		described.exportValue !== null &&
+		properties.exportValue !== described.exportValue
+	) {
+		const own = widget.getObject().asIndirect()
+
+		// With /Opt the export value is the widget's entry there (its on state may be an index): that entry changes.
+		if (buttonOptions(fieldRef) !== null) putButtonOption(document, fieldRef, widgetIndex(fieldRef, own), properties.exportValue)
+		else renameOnState(document, widget.getObject(), described.onState, properties.exportValue)
+	}
 
 	return refreshField(document, page, pageIndex, widget, resolverOf(document, pageOf))
 }
@@ -573,6 +652,25 @@ export function moveFormField(document: PDFDocument, page: PDFPage, widgetObject
 
 	widget.setRect([rect[0], rect[1], rect[2], rect[3]])
 	redrawWidget(document, widget)
+}
+
+// A button field's widget at `index` of its /Kids is gone: its /Opt entry goes too, and the widgets after it, now one
+// place earlier, take their new index as on state where their index was their on state (/2 becomes /1).
+function dropButtonOption(document: PDFDocument, field: PDFObject, index: number): void {
+	const options = ownButtonOptions(document, field)
+
+	if (options !== null && index < options.length) options.delete(index)
+
+	const kids = deref(deref(field).get("Kids"))
+
+	if (!kids.isArray()) return
+
+	for (let place = index; place < kids.length; place++) {
+		const kid = kids.get(place)
+		const was = String(place + 1)
+
+		if (onStates(kid).includes(was)) renameOnState(document, kid, was, String(place))
+	}
 }
 
 function removeReference(list: PDFObject, number: number): void {
@@ -599,6 +697,9 @@ export function deleteFormField(document: PDFDocument, page: PDFPage, widgetObje
 	const parent = deref(object).get("Parent")
 	const states = onStates(object)
 	const form = deref(document.getTrailer().get("Root", "AcroForm"))
+	// A kid widget's place among its field's widgets, which a button field's /Opt follows (read before MuPDF takes it
+	// out of /Kids).
+	const index = merged || !parent.isIndirect() || buttonOptions(parent) === null ? -1 : widgetIndex(parent, widgetObject)
 
 	page.deleteAnnotation(widget)
 
@@ -611,19 +712,24 @@ export function deleteFormField(document: PDFDocument, page: PDFPage, widgetObje
 
 	removeReference(deref(parent).get("Kids"), widgetObject)
 
-	const value = deref(deref(parent).get("V"))
 	const remaining = deref(deref(parent).get("Kids"))
 
-	// A merged widget's value is its own (gone with it); a kid widget's is its field's.
-	if (!merged && value.isName() && states.includes(value.asName())) {
+	// A merged widget's value and default value are its own (gone with it); a kid widget's are its field's.
+	for (const key of merged ? [] : ["V", "DV"]) {
+		const value = deref(deref(parent).get(key))
+
+		if (!value.isName() || !states.includes(value.asName())) continue
+
 		const kept = remaining.isArray()
 			? Array.from({ length: remaining.length }, (_, index) => remaining.get(index)).some(kid =>
 					onStates(kid).includes(value.asName())
 				)
 			: false
 
-		if (!kept) deref(parent).put("V", document.newName("Off"))
+		if (!kept) deref(parent).put(key, document.newName("Off"))
 	}
+
+	if (index >= 0) dropButtonOption(document, parent, index)
 
 	// Fields left without kids go, up the tree.
 	let empty: PDFObject | null = parent

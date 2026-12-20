@@ -1,6 +1,7 @@
 import type { Node as ProseMirrorNode } from "prosemirror-model"
 import { TextSelection } from "prosemirror-state"
 import { undoDepth } from "prosemirror-history"
+import { strToU8, unzipSync, zipSync } from "fflate"
 import { describe, expect, it, vi } from "vitest"
 import { bytesSource, OpcPackage } from "@filen/office/core/opc"
 import { docxSchema, parseDocxEditorCommand, type DocxEditContext } from "@filen/office/core/docx/edit"
@@ -339,6 +340,43 @@ describe("citations and bibliography in a document", () => {
 		expect(sources.apa).toBe(true)
 		expect(sources.list).toEqual([{ tag: "Acm21", type: "Report", authors: [], corporate: "Acme", year: "2021" }])
 		expect(await read(bytes, "[Content_Types].xml")).toContain("customXmlProperties+xml")
+	})
+
+	it("relates a new list to a main part outside word/ by a target worked out from its folder", async () => {
+		const files = unzipSync(buildDocx({ body: p("Text") }))
+		const moved: Record<string, Uint8Array> = {}
+
+		for (const [name, data] of Object.entries(files)) {
+			const text = decoder.decode(data)
+
+			if (name === "word/document.xml") moved["word/main/document.xml"] = data
+			else if (name === "word/_rels/document.xml.rels") moved["word/main/_rels/document.xml.rels"] = data
+			else if (name === "_rels/.rels")
+				moved[name] = strToU8(text.replace('Target="word/document.xml"', 'Target="word/main/document.xml"'))
+			else if (name === "[Content_Types].xml")
+				moved[name] = strToU8(text.replace('PartName="/word/document.xml"', 'PartName="/word/main/document.xml"'))
+			else moved[name] = data
+		}
+
+		const opened = await open(zipSync(moved))
+
+		caretAtEnd(opened.editor)
+		expect(
+			await opened.editor.execute({
+				type: "citation.insert",
+				source: { type: "Report", authors: [], corporate: "Acme", year: "2021" }
+			})
+		).toBe(true)
+
+		const bytes = await save(opened)
+		const pkg = await OpcPackage.open(bytesSource(bytes))
+		const related = (await pkg.relationships("word/main/document.xml")).byType(
+			"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml"
+		)
+
+		expect(related.map(relationship => relationship.partName)).toEqual(["customXml/item1.xml"])
+		expect(pkg.has("customXml/item1.xml")).toBe(true)
+		expect((await documentSources((await open(bytes)).context)).list.map(entry => entry.tag)).toEqual(["Acm21"])
 	})
 })
 

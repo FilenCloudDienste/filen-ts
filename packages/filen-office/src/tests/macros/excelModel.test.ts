@@ -684,13 +684,39 @@ describe("excel model: Application, Caller, dialogs and status", () => {
 		expect(errorOf('x = Application.InputBox("x", , , , , , , 16)').number).toBe(438)
 	})
 
-	it("sends StatusBar sanitized and reads it back", () => {
+	it("sends StatusBar sanitized with the next call and the run's end, and reads it back", () => {
 		const page = new FakeSheetHost()
 
 		expect(
-			lines('Application.StatusBar = "Working‮…"\nDebug.Print Application.StatusBar\nApplication.StatusBar = False', page)
+			lines(
+				[
+					'Application.StatusBar = "Working‮…"',
+					"Debug.Print Application.StatusBar",
+					'MsgBox "go"',
+					'Application.StatusBar = "replaced before anything was sent"',
+					"Application.StatusBar = False"
+				].join("\n"),
+				page
+			)
 		).toHaveLength(1)
 		expect(page.statuses).toEqual(["Working…", ""])
+		expect(page.dialogs).toHaveLength(1)
+	})
+
+	it("keeps a StatusBar set in a loop off the call budget and off the round trips", () => {
+		const page = new FakeSheetHost()
+		const h = excelHarness(
+			main(
+				'For i = 1 To 120000: Cells(i, 1).Value = i: Application.StatusBar = "Row " & i: Next\nDebug.Print Cells(120000, 1).Value'
+			),
+			page
+		)
+		const { result, lines: out } = h.run()
+
+		expect(result.outcome).toBe("done")
+		expect(out).toEqual([" 120000 "])
+		expect(page.statuses).toEqual(["Row 120000"])
+		expect(h.client.stats.calls).toBeLessThan(10)
 	})
 })
 

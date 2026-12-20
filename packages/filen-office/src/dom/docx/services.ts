@@ -26,9 +26,11 @@ function fontUrl(location: FontLocation, file: string): string | undefined {
 
 // The bundled fonts, fetched on demand. Files are the manifest's paths under assets/fonts. `shared` keeps them
 // for every later document in this realm (a worker); otherwise only as long as these assets are held (a page,
-// which outlives every document).
-export function fetchFontAssets(location: FontLocation, options: { readonly shared?: boolean } = {}): FontAssets {
-	const fetched = options.shared === true ? shared : new Map<string, Promise<Uint8Array>>()
+// which outlives every document). `cache` false keeps none: for a reader whose fonts are loaded once each (a
+// FontManager keeping a face's load, the bytes handed to the platform's FontFace), where a kept copy is never read
+// again.
+export function fetchFontAssets(location: FontLocation, options: { readonly shared?: boolean; readonly cache?: boolean } = {}): FontAssets {
+	const fetched = options.cache === false ? null : options.shared === true ? shared : new Map<string, Promise<Uint8Array>>()
 
 	return {
 		async read(file) {
@@ -36,20 +38,12 @@ export function fetchFontAssets(location: FontLocation, options: { readonly shar
 
 			if (url === undefined) throw new Error(`Font ${file} is not served`)
 
+			if (fetched === null) return fetchFont(url, file)
+
 			let load = fetched.get(url)
 
 			if (load === undefined) {
-				const fetcher: unknown = Reflect.get(globalThis, "fetch")
-
-				if (typeof fetcher !== "function") throw new Error("fetch is not available")
-
-				load = (async () => {
-					const response = await (fetcher as Fetch)(url)
-
-					if (!response.ok) throw new Error(`Font ${file}: HTTP ${response.status}`)
-
-					return new Uint8Array(await response.arrayBuffer())
-				})()
+				load = fetchFont(url, file)
 				fetched.set(url, load)
 				load.catch(() => {
 					if (fetched.get(url) === load) fetched.delete(url)
@@ -60,6 +54,18 @@ export function fetchFontAssets(location: FontLocation, options: { readonly shar
 			return (await load).slice()
 		}
 	}
+}
+
+async function fetchFont(url: string, file: string): Promise<Uint8Array> {
+	const fetcher: unknown = Reflect.get(globalThis, "fetch")
+
+	if (typeof fetcher !== "function") throw new Error("fetch is not available")
+
+	const response = await (fetcher as Fetch)(url)
+
+	if (!response.ok) throw new Error(`Font ${file}: HTTP ${response.status}`)
+
+	return new Uint8Array(await response.arrayBuffer())
 }
 
 // A language whose patterns failed to load is laid out without hyphenation until the next document retries it.

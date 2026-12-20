@@ -16,7 +16,9 @@ export interface SheetPainterHost {
 	selection(): { readonly sheet: SheetId; readonly range: SheetRange; readonly ranges: number } | null
 	// True while a cell's entry is open: a press then points (a formula's reference) or commits, and paints nothing.
 	entryOpen(): boolean
-	copy(sheet: SheetId, range: SheetRange): Promise<{ readonly clip: number; readonly text: string } | null>
+	// The session's copy of the cells, held there without its text (a paint names it by its clip id alone); null when
+	// it was refused.
+	copy(sheet: SheetId, range: SheetRange): Promise<number | null>
 	showClip(clip: number, sheet: SheetId, range: SheetRange): void
 	// The id of the copy whose border shows, undefined when none does.
 	shownClip(): number | undefined
@@ -28,7 +30,6 @@ export interface SheetPainterHost {
 
 interface Held {
 	readonly clip: number
-	readonly text: string
 	readonly sticky: boolean
 }
 
@@ -81,18 +82,18 @@ export class SheetFormatPainter {
 		if (selected === null) return "done"
 
 		const generation = ++this.generation
-		const answer = await this.host.copy(selected.sheet, selected.range)
+		const clip = await this.host.copy(selected.sheet, selected.range)
 
 		if (generation !== this.generation) return "done"
 
-		if (answer === null) {
+		if (clip === null) {
 			this.set(null)
 
 			return "tooLarge"
 		}
 
-		this.set({ clip: answer.clip, text: answer.text, sticky })
-		this.host.showClip(answer.clip, selected.sheet, selected.range)
+		this.set({ clip, sticky })
+		this.host.showClip(clip, selected.sheet, selected.range)
 
 		return "done"
 	}
@@ -134,7 +135,6 @@ export class SheetFormatPainter {
 			type: "clipboard.paste",
 			sheet,
 			at: { row: range.startRow, col: range.startCol },
-			text: held.text,
 			clip: held.clip,
 			...area,
 			special: FORMATS
@@ -173,8 +173,8 @@ function hostOf(model: SheetGridModel): SheetPainterHost {
 		},
 		entryOpen: () => model.getSnapshot().editing !== null,
 		copy: (sheet, range) =>
-			model.session.query("copy", { sheet, range, cut: false }).then(
-				answer => ("refused" in answer ? null : answer),
+			model.session.query("copy", { sheet, range, cut: false, text: false }).then(
+				answer => ("refused" in answer ? null : answer.clip),
 				() => null
 			),
 		showClip: (clip, sheet, range) => {

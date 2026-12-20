@@ -29,6 +29,8 @@ export const previewPptxMedia = {
 	previewPptxMediaTooLarge: "Media files can be at most 4 GB.",
 	/** Presentation editor — error toast: the media file could not be read or inserted */
 	previewPptxMediaFailed: "The media couldn't be added.",
+	/** Presentation editor — error toast: the presentation is a flat OpenDocument file (.fodp), which cannot store video or audio */
+	previewPptxMediaFlatUnsupported: "Flat OpenDocument presentations (.fodp) can't store video or audio.",
 	/** Presentation editor — Video/Audio tab group: how the medium plays in the slide show */
 	previewPptxPlaybackGroup: "Playback",
 	/** Presentation editor — Playback group menu: how loud the medium plays */

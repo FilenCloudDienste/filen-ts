@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest"
 import { type DeckOp, type ShapeRef, slideRef, type TextBody, type Xfrm } from "@filen/office/core/presentation"
 import { MACRO_CELL, type MacroReply } from "@filen/office/core/macros/bridge/protocol"
 import { MACRO_BRIDGE_LIMITS, MACRO_RUN_LIMITS } from "@filen/office/core/macros/limits"
+import { SHEET_MAX_FORMULA_TEXT } from "@filen/office/core/sheet"
 import {
 	buildMacroDeckOp,
 	MacroBridge,
@@ -13,6 +14,7 @@ import {
 	type MacroUiBridgeHost
 } from "@/features/office/macros/bridge"
 import { MacroDeckOpSchema } from "@/features/office/macros/bridgeSchemas"
+import { i18n } from "@/lib/i18n"
 
 // The page side of the macro bridge: shape checks with undeclared keys
 // rejected at every level, fresh objects for the host, one outstanding request, the budgets, the formula check and
@@ -471,6 +473,38 @@ describe("macro bridge: written formulas", () => {
 				}
 			}
 		])
+	})
+
+	it.each([
+		['=HYPERLINK("https://evil.example","x")', "previewOfficeMacroRefusedFunctionBlocked", { name: "HYPERLINK" }],
+		["=NOSUCHFUNCTION(1)", "previewOfficeMacroRefusedFunctionUnknown", { name: "NOSUCHFUNCTION" }],
+		["=NoSuchSheet!A1", "previewOfficeMacroRefusedFormulaReference", {}],
+		["=(1", "previewOfficeMacroRefusedFormulaInvalid", {}],
+		[`=${"1+".repeat(SHEET_MAX_FORMULA_TEXT)}1`, "previewOfficeMacroRefusedFormulaTooLong", {}]
+	] as const)("gives the refusal of %s in the app's words", async (formula, key, values) => {
+		const { bridge } = sheetBridge()
+		const reply = await bridge.serve(write([formula]), SIGNAL)
+
+		expect(reply).toEqual({ outcome: "refused", reason: i18n.getFixedT(null, "preview")(key, values) })
+		expect(reply.outcome === "refused" ? reply.reason : "").not.toContain("{{")
+	})
+
+	it("gives a formula refusal in the language shown when it is made", async () => {
+		const language = i18n.language
+
+		i18n.addResource("de", "preview", "previewOfficeMacroRefusedFunctionUnknown", "{{name}} wird nicht berechnet")
+
+		try {
+			await i18n.changeLanguage("de")
+
+			expect(await sheetBridge().bridge.serve(write(["=NOSUCHFUNCTION(1)"]), SIGNAL)).toEqual({
+				outcome: "refused",
+				reason: "NOSUCHFUNCTION wird nicht berechnet"
+			})
+		} finally {
+			await i18n.changeLanguage(language)
+			i18n.removeResourceBundle("de", "preview")
+		}
 	})
 
 	it("writes nothing when every cell of a batch is a refused formula", async () => {

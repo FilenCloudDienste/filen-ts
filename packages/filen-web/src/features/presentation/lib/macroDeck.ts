@@ -19,7 +19,14 @@ import type {
 	PresentationSessionApi,
 	SlideLayer
 } from "@filen/office/dom/presentation"
-import { MacroBridgeRefusal, type MacroDeckBridgeHost, type MacroDeckView, type MacroDeckViewLayout } from "@/features/office/macros/bridge"
+import { clipOpacity, imageAlpha } from "@/features/office/macros/drawnAlpha"
+import {
+	MacroBridgeRefusal,
+	macroRefusal,
+	type MacroDeckBridgeHost,
+	type MacroDeckView,
+	type MacroDeckViewLayout
+} from "@/features/office/macros/bridge"
 import {
 	MACRO_TRIGGER_MIN_ALPHA,
 	type MacroGroupEnd,
@@ -27,11 +34,14 @@ import {
 	type MacroTriggerShape
 } from "@/features/office/macros/runController"
 import { DEFAULT_SLIDE_SIZE } from "@/features/presentation/components/deckChrome.logic"
+import type { PreviewKey } from "@/lib/i18n"
 
 // The deck's side of a macro run: the bridge's view of the deck and the ops it applies, the run's history group, the
 // autosave pause, the chrome made inert, and the save and undo the post-run prompt answers with. Every op of a run goes
 // through the session's command with the run's group, so the run is one undo step; the deck as the sandbox reads it
-// comes from the session's model (macroDeck), refreshed after every op it applied, slides it did not change unread.
+// comes from the session's model (macroDeck), refreshed after every op it applied: the one slide the op changed, or
+// the whole deck after an op on the slides themselves, slides it did not change unread. The model is let go of when
+// the run ends.
 
 const EMU_PER_PX = 9525
 const EMU_PER_DEGREE = 60_000
@@ -69,21 +79,21 @@ interface IndexedSlide {
 	readonly ids: ReadonlySet<number>
 }
 
-const REFUSALS: Readonly<Partial<Record<string, string>>> = {
-	viewOnly: "This presentation can't be changed here",
-	locked: "The shape is locked",
-	notFound: "The slide or shape does not exist",
-	stale: "The slide or shape does not exist",
-	tooLarge: "The change is too large",
-	tooDeep: "The change is too large",
-	unsupported: "This change is not supported",
-	notImplemented: "This change is not supported",
-	invalidValue: "The value is not valid",
-	malformed: "The shape can't be changed"
+const REFUSALS: Readonly<Partial<Record<string, PreviewKey>>> = {
+	viewOnly: "previewOfficeMacroRefusedDeckViewOnly",
+	locked: "previewOfficeMacroRefusedShapeLocked",
+	notFound: "previewOfficeMacroRefusedSlideOrShapeMissing",
+	stale: "previewOfficeMacroRefusedSlideOrShapeMissing",
+	tooLarge: "previewOfficeMacroRefusedTooLarge",
+	tooDeep: "previewOfficeMacroRefusedTooLarge",
+	unsupported: "previewOfficeMacroRefusedUnsupported",
+	notImplemented: "previewOfficeMacroRefusedUnsupported",
+	invalidValue: "previewOfficeMacroRefusedInvalidValue",
+	malformed: "previewOfficeMacroRefusedShapeMalformed"
 }
 
 function refusalOf(result: Extract<CommandResult, { ok: false }>): MacroBridgeRefusal {
-	return new MacroBridgeRefusal(REFUSALS[result.refusal] ?? "The presentation refused the change")
+	return macroRefusal(REFUSALS[result.refusal] ?? "previewOfficeMacroRefusedDeck")
 }
 
 function macroShape(shape: MacroDeckShapeInfo): MacroDeckShape {
@@ -103,12 +113,35 @@ function macroShape(shape: MacroDeckShapeInfo): MacroDeckShape {
 	}
 }
 
-const NO_SESSION = new MacroBridgeRefusal("The presentation is not open")
+// The one slide an op of a run changes, for the read after it; undefined for an op that changes the slides themselves
+// (their order or membership) or one not known here, after which the whole deck is read.
+export function opSlide(op: DeckOp): SlideRef | undefined {
+	switch (op.family) {
+		case "text":
+			return op.kind === "setText" ? op.target.slide : undefined
+		case "shape":
+			switch (op.kind) {
+				case "insert":
+				case "delete":
+				case "setHidden":
+					return op.slide
+				case "setXfrm":
+				case "setName":
+					return op.target.slide
+				default:
+					return undefined
+			}
+		default:
+			return undefined
+	}
+}
 
 export class DeckMacroHost {
 	private readonly editor: DeckMacroEditor
 	private order: readonly SlideRef[] = []
 	private readonly slides = new Map<SlideRef, IndexedSlide>()
+	// Moved when the model is let go of, so a read in flight then does not fill it again.
+	private generation = 0
 	// The run's history group, while one is open.
 	private group: string | undefined = undefined
 	private overflow: (() => void) | undefined = undefined
@@ -120,6 +153,9 @@ export class DeckMacroHost {
 	// The run's step as the prompt undoes it: the revision it left, when it is exactly one step.
 	private runStep: number | undefined = undefined
 	private flushed = false
+	// The op being applied: a Stop or the host-time limit answers the sandbox while it still awaits the session, and the
+	// run's end waits for it before it reads the group's counters.
+	private applying: Promise<unknown> | undefined = undefined
 
 	constructor(editor: DeckMacroEditor) {
 		this.editor = editor
@@ -128,25 +164,37 @@ export class DeckMacroHost {
 	// -----------------------------------------------------------------------------------------------------------
 	// The deck as the sandbox reads it
 
-	private async refresh(): Promise<void> {
+	// With `only`, reads just that slide again (an op that changed one slide); without, every slide and their order.
+	private async refresh(only?: SlideRef): Promise<void> {
 		const session = this.editor.session()
 
 		if (session === undefined) {
 			return
 		}
 
+		const generation = this.generation
 		const known = new Map<SlideRef, number>()
 
-		for (const [ref, slide] of this.slides) {
-			known.set(ref, slide.revision)
+		if (only === undefined) {
+			for (const [ref, slide] of this.slides) {
+				known.set(ref, slide.revision)
+			}
+		} else {
+			const held = this.slides.get(only)
+
+			if (held !== undefined) {
+				known.set(only, held.revision)
+			}
 		}
 
-		const read: readonly MacroDeckSlideInfo[] = await session.macroDeck(known)
-		const present = new Set<SlideRef>()
+		const read: readonly MacroDeckSlideInfo[] = await session.macroDeck(known, only)
+
+		// The run ended while the read was in flight: its model is let go of, not filled again.
+		if (generation !== this.generation) {
+			return
+		}
 
 		for (const slide of read) {
-			present.add(slide.ref)
-
 			if (slide.unchanged === true && this.slides.has(slide.ref)) {
 				continue
 			}
@@ -161,6 +209,22 @@ export class DeckMacroHost {
 			})
 		}
 
+		if (only !== undefined) {
+			// The deck no longer has the slide.
+			if (read.length === 0) {
+				this.slides.delete(only)
+				this.order = this.order.filter(ref => ref !== only)
+			}
+
+			return
+		}
+
+		const present = new Set<SlideRef>()
+
+		for (const slide of read) {
+			present.add(slide.ref)
+		}
+
 		for (const ref of [...this.slides.keys()]) {
 			if (!present.has(ref)) {
 				this.slides.delete(ref)
@@ -168,6 +232,13 @@ export class DeckMacroHost {
 		}
 
 		this.order = read.map(slide => slide.ref)
+	}
+
+	// The model a run read, let go of when it ends: the next run lists the deck again.
+	private release(): void {
+		this.generation++
+		this.slides.clear()
+		this.order = []
 	}
 
 	// The deck's size and format, read when a text box is built.
@@ -211,7 +282,7 @@ export class DeckMacroHost {
 		view: this.view,
 		list: async () => {
 			if (this.editor.session() === undefined) {
-				return NO_SESSION
+				return macroRefusal("previewOfficeMacroRefusedDeckClosed")
 			}
 
 			await this.refresh()
@@ -224,16 +295,28 @@ export class DeckMacroHost {
 
 			return { slides }
 		},
-		apply: async op => this.apply(op)
+		apply: async op => {
+			const applying = this.apply(op)
+
+			this.applying = applying
+
+			try {
+				return await applying
+			} finally {
+				if (this.applying === applying) {
+					this.applying = undefined
+				}
+			}
+		}
 	}
 
 	private async apply(op: DeckOp): Promise<object | MacroBridgeRefusal> {
 		if (this.editor.session() === undefined) {
-			return NO_SESSION
+			return macroRefusal("previewOfficeMacroRefusedDeckClosed")
 		}
 
 		if (!this.editor.editable()) {
-			return new MacroBridgeRefusal(REFUSALS["viewOnly"] ?? "")
+			return macroRefusal("previewOfficeMacroRefusedDeckViewOnly")
 		}
 
 		// Text typed before the run went in first, as a step of its own before the group's.
@@ -265,7 +348,11 @@ export class DeckMacroHost {
 			this.lastRevision = result.revision
 		}
 
-		await this.refresh()
+		// An op on one slide reads that slide again; one that adds, removes or moves slides (or a model never listed)
+		// reads the deck's order too.
+		const slide = this.order.length === 0 ? undefined : opSlide(op)
+
+		await this.refresh(slide !== undefined && this.slides.has(slide) ? slide : undefined)
 
 		return {}
 	}
@@ -324,11 +411,15 @@ export class DeckMacroHost {
 	}
 
 	private async endGroup(action: "commit" | "rollback"): Promise<MacroGroupEnd> {
+		// An op still in the session counts with the run (its command can still start the group's step).
+		await this.applying?.catch(() => undefined)
+
 		const revision = this.lastRevision
 		const started = this.started
 
 		this.group = undefined
 		this.overflow = undefined
+		this.release()
 
 		if (started === 0) {
 			return "unchanged"
@@ -370,13 +461,6 @@ function maxAlpha(colors: Uint32Array): number {
 	}
 
 	return max
-}
-
-// The alpha a picture shows: its a:alphaModFix; a missing picture, or one whose alpha is not a number, shows nothing.
-function imageAlpha(images: readonly { readonly alpha: number }[], index: number): number {
-	const image = index < 0 ? undefined : images[index]
-
-	return image === undefined || !Number.isFinite(image.alpha) ? 0 : Math.min(1, Math.max(0, image.alpha))
 }
 
 // The most opaque colour a paint shows; a picture fill its picture's alpha, through the table its image indexes (none:
@@ -498,9 +582,9 @@ function drawingTextAlpha(text: DrawingText | undefined, paints: readonly Paint[
 }
 
 // A layer as macroTriggerHidden judges it, from what its drawn items and text fragments show (each item's own fill,
-// line, picture or text; hidden items and whitespace drawn in any colour show nothing), each at the opacity the layer
-// shows at (the slide show's animated state; 1 as drawn), in slide px. A layer is drawn only for a shown shape, so
-// `hidden` is false; its box is its drawing's frame through its matrix.
+// line, picture or text, at its clips' group opacity; hidden items and whitespace drawn in any colour show nothing),
+// each at the opacity the layer shows at (the slide show's animated state; 1 as drawn), in slide px. A layer is drawn
+// only for a shown shape, so `hidden` is false; its box is its drawing's frame through its matrix.
 export function deckTriggerShape(
 	layer: SlideLayer,
 	slide: { readonly cx: number; readonly cy: number },
@@ -525,6 +609,12 @@ export function deckTriggerShape(
 
 		if (((data.itemInts[i + ItemInt.FLAGS] ?? 0) & ItemFlag.HIDDEN) !== 0) continue
 
+		// The item's clips draw it at their group opacity (an expanded metafile picture keeps its alpha there); a clip
+		// that hides it draws nothing.
+		const clipped = clipOpacity(data, item)
+
+		if (clipped <= 0) continue
+
 		switch (data.itemInts[i + ItemInt.KIND]) {
 			case ItemKind.PATH: {
 				if ((data.itemInts[i + ItemInt.COMMAND_COUNT] ?? 0) <= 0) break
@@ -532,7 +622,7 @@ export function deckTriggerShape(
 				const fillIndex = data.itemInts[i + ItemInt.FILL] ?? -1
 
 				if (fillIndex >= 0) {
-					const alpha = paintAt(data.paints, fillIndex, data.images)
+					const alpha = paintAt(data.paints, fillIndex, data.images) * clipped
 
 					if (data.paints[fillIndex]?.kind === "image") picture = Math.max(picture, alpha)
 					else fill = Math.max(fill ?? 0, alpha)
@@ -540,17 +630,17 @@ export function deckTriggerShape(
 
 				const strokeIndex = data.itemInts[i + ItemInt.STROKE] ?? -1
 
-				if (strokeIndex >= 0) line = Math.max(line ?? 0, strokeAlpha(data.strokes, data.paints, strokeIndex, data.images))
+				if (strokeIndex >= 0) line = Math.max(line ?? 0, strokeAlpha(data.strokes, data.paints, strokeIndex, data.images) * clipped)
 
 				break
 			}
 			case ItemKind.IMAGE:
-				picture = Math.max(picture, imageAlpha(data.images, data.itemInts[i + ItemInt.REF] ?? -1))
+				picture = Math.max(picture, imageAlpha(data.images, data.itemInts[i + ItemInt.REF] ?? -1) * clipped)
 				break
 			case ItemKind.TEXT:
 				drawnText = Math.max(
 					drawnText,
-					drawingTextAlpha(data.texts[data.itemInts[i + ItemInt.REF] ?? -1], data.paints, data.images)
+					drawingTextAlpha(data.texts[data.itemInts[i + ItemInt.REF] ?? -1], data.paints, data.images) * clipped
 				)
 				break
 			default:

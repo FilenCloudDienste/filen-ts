@@ -581,15 +581,38 @@ describe("MacroRunController: dialogs and status", () => {
 		expect(state.phase === "running" && state.dialog).toBe(null)
 	})
 
-	it("shows sanitized StatusBar text in the run state only", async () => {
+	it("shows sanitized StatusBar text in its own store, once per frame, and never through the run state", async () => {
 		const { sandbox, controller } = setup()
 
 		controller.runFromList(FILL)
+		await flush()
+
+		const runListener = vi.fn()
+		const statusListener = vi.fn()
+
+		controller.subscribe(runListener)
+		controller.subscribeStatus(statusListener)
+
+		// A progress loop: no listener is told while the calls are served (their time counts against the run).
+		for (let i = 1; i <= 500; i++) {
+			await sandbox.serve({ op: "status", text: `Row ${String(i)}` })
+		}
+
 		await sandbox.serve({ op: "status", text: "Working ‮evil" })
+		expect(runListener).not.toHaveBeenCalled()
+		expect(statusListener).not.toHaveBeenCalled()
+		expect(controller.getStatus()).toBe("")
 
-		const state = controller.getSnapshot()
+		// The next frame publishes the last text alone.
+		await new Promise(resolve => setTimeout(resolve, 40))
+		expect(statusListener).toHaveBeenCalledTimes(1)
+		expect(controller.getStatus()).toBe("Working evil")
+		expect(runListener).not.toHaveBeenCalled()
 
-		expect(state.phase === "running" && state.status).toBe("Working evil")
+		// The run's end clears it.
+		sandbox.end()
+		await flush()
+		expect(controller.getStatus()).toBe("")
 	})
 })
 
@@ -692,7 +715,7 @@ describe("MacroRunController: triggers", () => {
 		expect(await controller.trigger({ procedure: "Fill" }, { ...VISIBLE, hidden: true })).toBe("hidden")
 		expect(sandbox.listed).toBe(0)
 		expect(sandbox.runs).toHaveLength(0)
-		expect(notices[0]).toEqual({ kind: "refused", reason: "hidden", message: "This button is hidden, so its macro will not run" })
+		expect(notices[0]).toEqual({ kind: "refused", reason: "hidden", message: MACRO_TRIGGER_MESSAGES.hidden })
 	})
 
 	it("refuses a target that is not in this file or cannot run", async () => {
@@ -701,7 +724,7 @@ describe("MacroRunController: triggers", () => {
 		expect(await controller.trigger({ procedure: "Book.xlsm!Fill" }, VISIBLE)).toBe("notInFile")
 		expect(await controller.trigger({ procedure: "Twice" }, VISIBLE)).toBe("notInFile")
 		expect(await controller.trigger({ procedure: "Broken" }, VISIBLE)).toBe("notRunnable")
-		expect(notices[0]).toEqual({ kind: "refused", reason: "notInFile", message: "This button's macro is not in this file" })
+		expect(notices[0]).toEqual({ kind: "refused", reason: "notInFile", message: MACRO_TRIGGER_MESSAGES.notInFile })
 		expect(sandbox.runs).toHaveLength(0)
 	})
 
@@ -713,7 +736,7 @@ describe("MacroRunController: triggers", () => {
 		expect(await controller.trigger({ library: "Other", module: "Module1", procedure: "Fill" }, VISIBLE)).toBe("notInFile")
 		expect(await controller.trigger({ procedure: "Fill" }, VISIBLE)).toBe("notInFile")
 		expect(sandbox.listed).toBe(0)
-		expect(notices[0]).toEqual({ kind: "refused", reason: "notInFile", message: "This button's macro is not in this file" })
+		expect(notices[0]).toEqual({ kind: "refused", reason: "notInFile", message: MACRO_TRIGGER_MESSAGES.notInFile })
 		// A hidden trigger is refused as hidden whatever it names.
 		expect(await controller.trigger({ library: "Other", procedure: "Fill" }, { ...VISIBLE, hidden: true })).toBe("hidden")
 		expect(await controller.trigger({ library: "Standard", procedure: "Fill" }, VISIBLE)).toBe("confirm")

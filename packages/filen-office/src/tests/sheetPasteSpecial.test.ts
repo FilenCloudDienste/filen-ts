@@ -254,6 +254,39 @@ describe("sheet session: paste special", () => {
 		).toEqual(["1", "1", "2"])
 	})
 
+	it("pastes formats from the held copy named by its clip alone, the copy's text never sent", async () => {
+		const { session } = await openKeys({ sheets: [{ name: "S", body: sheetBody([[0.5], [null, 7]]) }] })
+
+		changeOf(await session.command({ type: "format.apply", sheet: 0, ranges: [range(0, 0, 0, 0)], patch: { numFmt: "0.00%" } }))
+
+		const copy = await session.query("copy", { sheet: 0, range: range(0, 0, 0, 0), cut: false, text: false })
+
+		if (!("clip" in copy)) throw new Error("copy refused")
+
+		expect(copy.text).toBe("")
+		changeOf(
+			await session.command({
+				type: "clipboard.paste",
+				sheet: 0,
+				at: { row: 1, col: 1 },
+				clip: copy.clip,
+				special: { ...SPECIAL, paste: "formats" }
+			})
+		)
+		expect(await shown(session, [[1, 1]])).toEqual(["700.00%"])
+
+		// A clip the session no longer holds names nothing: refused as other text is.
+		const stale = await session.command({
+			type: "clipboard.paste",
+			sheet: 0,
+			at: { row: 1, col: 1 },
+			clip: copy.clip + 1,
+			special: { ...SPECIAL, paste: "formats" }
+		})
+
+		expect(stale.ok ? "ok" : stale.refusal).toEqual({ reason: "unsupported", detail: "pasteSpecialCopy" })
+	})
+
 	it("transposes plain clipboard text, and pastes nothing of formats from it", async () => {
 		const { session } = await openKeys({ sheets: [{ name: "S", body: sheetBody([[]]) }] })
 		const paste = (special: Partial<SheetPasteSpecial>) =>

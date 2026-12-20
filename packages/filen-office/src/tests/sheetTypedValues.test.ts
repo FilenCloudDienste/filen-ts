@@ -14,7 +14,18 @@ import {
 } from "../core/sheet/protocol"
 import { MACRO_BRIDGE_LIMITS } from "../core/macros/limits"
 import { odsBytes, table } from "./odsFixtures"
-import { BASIC, IMMEDIATE, SML, buildFixture, changeOf, firstTile, openFixture, tileEntry, workerPair } from "./sheetSessionFixtures"
+import {
+	BASIC,
+	IMMEDIATE,
+	SML,
+	buildFixture,
+	changeOf,
+	firstTile,
+	openFixture,
+	refusalOf,
+	tileEntry,
+	workerPair
+} from "./sheetSessionFixtures"
 
 // Values written as they are ("cells.values": no locale, en-US entries) and a range read at once ("cells.block").
 
@@ -270,6 +281,84 @@ describe("typed cell writes", () => {
 
 		changeOf(await session.command({ type: "cells.values", sheet, cells: typed([[0, 0, SheetValueKind.NUMBER, 1]]) }))
 		expect(cell(await block(session, sheet, "values", 0, 0), 0)).toEqual([SheetValueKind.NUMBER, 1])
+	})
+
+	it("finds the array formulas a large write splits among many, single-cell legacy arrays never split", async () => {
+		// Two-row arrays down A, single-cell arrays down C and D, B plain: 1,000 ranges against a 1,600-cell write.
+		const rows: string[] = []
+
+		for (let r = 1; r <= 400; r++) {
+			const a =
+				r % 2 === 1
+					? `<c r="A${String(r)}"><f t="array" ref="A${String(r)}:A${String(r + 1)}">1</f><v>1</v></c>`
+					: `<c r="A${String(r)}"><v>1</v></c>`
+			const single = (col: string): string => `<c r="${col}${String(r)}"><f t="array" ref="${col}${String(r)}">1</f><v>1</v></c>`
+
+			rows.push(`<row r="${String(r)}">${a}${single("C")}${single("D")}</row>`)
+		}
+
+		const { session, info } = await openFixture({ sheets: [{ name: "One", body: `<sheetData>${rows.join("")}</sheetData>` }] })
+		const sheet = info.sheets[0]?.id ?? 0
+		const entries: [number, number, number, number][] = []
+
+		// Column by column, so the write is not in row order; A400 is left out, splitting A399:A400.
+		for (let col = 0; col < 4; col++)
+			for (let row = 0; row < 400; row++) if (col !== 0 || row !== 399) entries.push([row, col, SheetValueKind.NUMBER, 7])
+
+		const cells = typed(entries)
+		const check = await session.query("cells.refusals", { sheet, cells })
+
+		expect([...check.refused]).toEqual([398])
+		expect(check.refusal).toEqual({ reason: "arrayFormula" })
+		expect(refusalOf(await session.command({ type: "cells.values", sheet, cells }))).toBe("arrayFormula")
+
+		const whole = typed([...entries, [399, 0, SheetValueKind.NUMBER, 7]])
+
+		expect([...(await session.query("cells.refusals", { sheet, cells: whole })).refused]).toEqual([])
+		changeOf(await session.command({ type: "cells.values", sheet, cells: whole }))
+		session.close()
+	})
+
+	it("refuses a write into nested array ranges the same way at any size", async () => {
+		// B1:B31 holds B6:B11, which a file may claim although Excel never writes it.
+		const rows: string[] = []
+
+		for (let r = 1; r <= 31; r++) {
+			const f = r === 1 ? '<f t="array" ref="B1:B31">1</f>' : r === 6 ? '<f t="array" ref="B6:B11">2</f>' : ""
+
+			rows.push(`<row r="${String(r)}"><c r="B${String(r)}">${f}<v>1</v></c></row>`)
+		}
+
+		const { session, info } = await openFixture({ sheets: [{ name: "One", body: `<sheetData>${rows.join("")}</sheetData>` }] })
+		const sheet = info.sheets[0]?.id ?? 0
+		// B21, then enough cells down D that the check indexes the ranges rather than scanning them.
+		const small = typed([[20, 1, SheetValueKind.NUMBER, 7]])
+		const large = typed([
+			[20, 1, SheetValueKind.NUMBER, 7],
+			...Array.from({ length: 40_000 }, (_, row): [number, number, number, number] => [row, 3, SheetValueKind.NUMBER, 7])
+		])
+
+		for (const cells of [small, large]) {
+			const check = await session.query("cells.refusals", { sheet, cells })
+
+			expect([...check.refused]).toEqual([0])
+			expect(check.refusal).toEqual({ reason: "arrayFormula" })
+			expect(refusalOf(await session.command({ type: "cells.values", sheet, cells }))).toBe("arrayFormula")
+		}
+
+		// Writes beside the ranges (D1, then B32 below both) go through, cell by cell as a loop would write them.
+		for (const [row, col] of [
+			[0, 3],
+			[31, 1]
+		] as const) {
+			const cells = typed([[row, col, SheetValueKind.NUMBER, 9]])
+
+			expect([...(await session.query("cells.refusals", { sheet, cells })).refused]).toEqual([])
+			changeOf(await session.command({ type: "cells.values", sheet, cells }))
+		}
+
+		expect(cell(await block(session, sheet, "values", 31, 3), 31 * 4 + 1)).toEqual([SheetValueKind.NUMBER, 9])
+		session.close()
 	})
 
 	it("joins a history group and goes through a worker", async () => {

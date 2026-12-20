@@ -193,12 +193,18 @@ export const OP = Object.freeze({
 	FOR_INIT: 74,
 	// Pops a Variant For counter and its step; pushes their sum, widened past the range of its type as Variant
 	// arithmetic does.
-	FOR_STEP: 75
+	FOR_STEP: 75,
+	// +, - and * with a Variant operand, and negation of a Variant: pop the operand(s), push the result, which widens
+	// past the range of its type (Byte to Integer, Integer to Long, Long and Single to Double) instead of overflowing.
+	ADD_VARIANT: 76,
+	SUB_VARIANT: 77,
+	MUL_VARIANT: 78,
+	NEG_VARIANT: 79
 })
 
 export type OpCode = (typeof OP)[keyof typeof OP]
 
-export const OP_COUNT = 76
+export const OP_COUNT = 80
 
 // Operand count per opcode.
 export const OP_OPERANDS: Uint8Array = (() => {

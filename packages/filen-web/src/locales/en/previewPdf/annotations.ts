@@ -231,6 +231,12 @@ export const previewPdfAnnotations = {
 	previewPdfLinkBookmarkLabel: "Bookmark",
 	/** Placeholder of the bookmark picker in the link dialog before one is chosen */
 	previewPdfLinkBookmarkPlaceholder: "Choose a bookmark",
+	/** Link dialog: placeholder and accessible name of the field that narrows the bookmark list by title */
+	previewPdfLinkBookmarkFilter: "Filter bookmarks",
+	/** Link dialog: bookmark list entry shown when no bookmark title holds the filter text */
+	previewPdfLinkBookmarkNoMatch: "No bookmark matches",
+	/** Link dialog: last bookmark list entry when more bookmarks match than the list shows; count = how many are left out */
+	previewPdfLinkBookmarkMore: "Bookmarks not listed: {{count}}. Filter to find them.",
 	/** Link dialog button that removes the link from the page */
 	previewPdfLinkRemove: "Remove link",
 	/** Link dialog button that adds the new link */

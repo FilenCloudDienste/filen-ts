@@ -24,6 +24,7 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import {
 	LINK_KINDS,
 	LINK_SIZE,
+	linkBookmarkChoices,
 	linkDestination,
 	linkEditing,
 	linkForm,
@@ -43,6 +44,9 @@ import { usePdfToolState } from "@/features/pdf/tools/toolState"
 // one, then choose where it goes: a web or email address, a page, or a bookmark. Click a link (or focus it and press
 // Enter) to change where it goes or remove it; drag it to move it; Delete removes the focused one. Locked links are
 // shown, never changed.
+
+// Past this many bookmarks the dialog offers a filter field above the list.
+const LINK_BOOKMARK_FILTER_FROM = 20
 
 const PLACEMENT_KEYS: ReadonlySet<string> = new Set(["Enter", "Escape", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"])
 
@@ -308,7 +312,14 @@ function LinkDialog({ context, document, pageCount }: Pick<PdfToolPanelProps, "c
 	const destination = linkDestination(form, pageCount, bookmarks ?? [])
 	const uriInvalid = form.kind === "uri" && form.uri.trim() !== "" && linkUrl(form.uri) === null
 	const pageInvalid = form.kind === "page" && form.page.trim() !== "" && linkPage(form.page, pageCount) === null
-	const choosable = (bookmarks ?? []).flatMap((item, index) => (item.dest === null ? [] : [{ item, index }]))
+	const [bookmarkFilter, setBookmarkFilter] = useState("")
+	const { choices: choosable, more: moreBookmarks, total: bookmarkCount } = linkBookmarkChoices(bookmarks ?? [], bookmarkFilter)
+	const chosen = form.bookmark === null ? undefined : bookmarks?.[form.bookmark]
+	// The chosen bookmark keeps its label while the filter hides it.
+	const bookmarkItems = choosable.map(({ item, index }) => ({ value: String(index), label: item.title }))
+
+	if (chosen !== undefined && form.bookmark !== null && !choosable.some(entry => entry.index === form.bookmark))
+		bookmarkItems.push({ value: String(form.bookmark), label: chosen.title })
 
 	useEffect(() => {
 		let live = true
@@ -396,13 +407,13 @@ function LinkDialog({ context, document, pageCount }: Pick<PdfToolPanelProps, "c
 									<RadioGroupItem
 										id={`${id}-${kind}`}
 										value={kind}
-										disabled={kind === "bookmark" && bookmarks !== null && choosable.length === 0}
+										disabled={kind === "bookmark" && bookmarks !== null && bookmarkCount === 0}
 									/>
 									<Label htmlFor={`${id}-${kind}`}>{kindLabel(kind)}</Label>
 								</div>
 							))}
 						</RadioGroup>
-						{bookmarks !== null && choosable.length === 0 ? (
+						{bookmarks !== null && bookmarkCount === 0 ? (
 							<p className="text-sm text-muted-foreground">{t("previewPdfSplitNoBookmarks")}</p>
 						) : null}
 					</Field>
@@ -455,8 +466,22 @@ function LinkDialog({ context, document, pageCount }: Pick<PdfToolPanelProps, "c
 					{form.kind === "bookmark" ? (
 						<Field>
 							<FieldLabel htmlFor={`${id}-bookmark-field`}>{t("previewPdfLinkBookmarkLabel")}</FieldLabel>
+							{bookmarkCount > LINK_BOOKMARK_FILTER_FROM ? (
+								<Input
+									type="search"
+									autoComplete="off"
+									spellCheck={false}
+									aria-label={t("previewPdfLinkBookmarkFilter")}
+									placeholder={t("previewPdfLinkBookmarkFilter")}
+									className="leading-5"
+									value={bookmarkFilter}
+									onChange={event => {
+										setBookmarkFilter(event.target.value)
+									}}
+								/>
+							) : null}
 							<Select
-								items={choosable.map(({ item, index }) => ({ value: String(index), label: item.title }))}
+								items={bookmarkItems}
 								value={form.bookmark === null ? null : String(form.bookmark)}
 								onValueChange={next => {
 									const index = Number(next)
@@ -481,6 +506,22 @@ function LinkDialog({ context, document, pageCount }: Pick<PdfToolPanelProps, "c
 												{item.title}
 											</SelectItem>
 										))}
+										{choosable.length === 0 ? (
+											<SelectItem
+												value="none"
+												disabled
+											>
+												{t("previewPdfLinkBookmarkNoMatch")}
+											</SelectItem>
+										) : null}
+										{moreBookmarks > 0 ? (
+											<SelectItem
+												value="more"
+												disabled
+											>
+												{t("previewPdfLinkBookmarkMore", { count: moreBookmarks })}
+											</SelectItem>
+										) : null}
 									</SelectGroup>
 								</SelectContent>
 							</Select>

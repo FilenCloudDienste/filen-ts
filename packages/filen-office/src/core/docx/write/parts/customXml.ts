@@ -1,3 +1,4 @@
+import { relativeTarget } from "../../../opc/index"
 import { encodeUtf8, Namespaces, XmlEditor, type XmlDocument } from "../../../xml/index"
 import { addedSources, sourceMarkup, sourcesPartMarkup, sourcesPart, sourcesPropertiesMarkup } from "../../fields/bibliography"
 import { partReader } from "../../model/reader"
@@ -104,7 +105,7 @@ async function writeSources(parts: SaveParts): Promise<void> {
 	parts.add(item, encodeUtf8(sourcesPartMarkup(sources)), CUSTOM_XML_CONTENT_TYPE, {
 		relationships: [{ id: "rId1", type: CUSTOM_XML_PROPS_TYPE, target: `itemProps${n}.xml` }]
 	})
-	parts.relationship(parts.pkg.mainPart, { type: CUSTOM_XML_TYPE, target: `../${item}` })
+	parts.relationship(parts.pkg.mainPart, { type: CUSTOM_XML_TYPE, target: relativeTarget(parts.pkg.mainPart, item) })
 }
 
 async function contribute(parts: SaveParts, written: WrittenStories): Promise<void> {

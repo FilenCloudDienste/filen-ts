@@ -2,13 +2,17 @@ import { Unzlib } from "fflate"
 import { CfbError, CfbFile, isCompoundFile, type CfbEntry } from "../cfb"
 import { upperName } from "../cfb/reader"
 import { OpcError, OpcPackage, ZipArchive, ZipError, bytesSource, type ByteSource, type ZipEntry } from "../opc"
-import { XmlError } from "../xml"
+import { OdfNs } from "../odf/namespaces"
+import { FLAT_MAX_BYTES, isFlatOdf } from "../odp/flat"
+import { Namespaces, XmlError, parseXml } from "../xml"
+import { FLAT_BASIC_MARKERS, flatBasicParts } from "./basic/flat"
 import { MACRO_PROJECT_LIMITS, MACRO_SIGNATURE_LIMITS } from "./limits"
 import type { MacroContainer, MacroSignatureBlob, MacroSignatureFormat, MacroSource } from "./types"
 
 // Locating a document's macro project: the OOXML vbaProject part, the .doc Macros and
 // .xls _VBA_PROJECT_CUR storages, the compound file a .ppt keeps in an ExOleObjStg, and the Basic/, Dialogs/ and
-// Scripts/ entries of an ODF package. Only containers are read here, through the core/cfb and core/opc APIs; the
+// Scripts/ entries of an ODF package, and the Basic libraries a flat XML OpenDocument file embeds in office:scripts. Only
+// containers are read here, through the core/cfb and core/opc APIs; the
 // project itself is parsed by ovba/* and basic/*.
 //
 // Every byte is attacker data. Each project is capped at MACRO_PROJECT_LIMITS.projectBytes before anything is
@@ -855,13 +859,15 @@ export type OpenedMacroContainer =
 	| { readonly kind: "cfb"; readonly location: MacroLocation; readonly cfb: CfbFile }
 	// A zip: `pkg` when it has [Content_Types].xml (OOXML), always the archive itself.
 	| { readonly kind: "zip"; readonly location: MacroLocation; readonly zip: ZipArchive; readonly pkg: OpcPackage | undefined }
+	// A flat XML OpenDocument file with Basic: the whole document, which also carries its event bindings.
+	| { readonly kind: "flat"; readonly location: MacroLocation; readonly document: Uint8Array }
 
 const NOT_A_CONTAINER: OpenedMacroContainer = Object.freeze({ kind: "none", location: NONE })
 
 // The one container dispatch: a compound file is a .doc, .xls or .ppt; a zip is looked at as both an OOXML package
 // (when it has [Content_Types].xml) and an ODF package, because Office opens it by the first and LibreOffice by the
-// second, and a project either one would run must not be hidden by the other. A zip holding both is unreadable. Anything
-// else has no project. A container that cannot be opened at all throws (isBadBytes tells those errors apart).
+// second, and a project either one would run must not be hidden by the other. A zip holding both is unreadable. An XML
+// file is looked at as a flat OpenDocument file (locateFlatOdf). Anything else has no project. A container that cannot be opened at all throws (isBadBytes tells those errors apart).
 export async function openMacroContainer(source: ByteSource): Promise<OpenedMacroContainer> {
 	const head = source.size >= 8 ? await source.read(0, 8) : new Uint8Array(0)
 
@@ -872,7 +878,9 @@ export async function openMacroContainer(source: ByteSource): Promise<OpenedMacr
 	}
 
 	if (head.length < 4 || head[0] !== 0x50 || head[1] !== 0x4b) {
-		return NOT_A_CONTAINER
+		return source.size > 0 && isFlatOdf(await source.read(0, Math.min(source.size, FLAT_HEAD_BYTES)))
+			? openFlatOdf(source)
+			: NOT_A_CONTAINER
 	}
 
 	const zip = await ZipArchive.open(source)
@@ -895,6 +903,125 @@ export async function openMacroContainer(source: ByteSource): Promise<OpenedMacr
 				: { kind: "unreadable", container: undefined, reason: "The file holds both an OOXML and an ODF macro project" }
 
 	return { kind: "zip", location, zip, pkg }
+}
+
+// --- Flat ODF ---
+
+// The bytes a flat document's first non-blank character is looked for in, and those scanned at once past the size a
+// flat document is read whole at.
+const FLAT_HEAD_BYTES = 64
+const FLAT_SCAN_BYTES = 1024 * 1024
+
+// Whether bytes contain marker, from `from`.
+function includesBytes(bytes: Uint8Array, marker: Uint8Array, from = 0): boolean {
+	const first = marker[0]
+
+	for (let at = bytes.indexOf(first ?? 0, from); at >= 0 && at + marker.length <= bytes.length; at = bytes.indexOf(first ?? 0, at + 1)) {
+		let k = 1
+
+		while (k < marker.length && bytes[at + k] === marker[k]) {
+			k++
+		}
+
+		if (k === marker.length) {
+			return true
+		}
+	}
+
+	return false
+}
+
+function hasBasicMarker(bytes: Uint8Array): boolean {
+	return FLAT_BASIC_MARKERS.some(marker => includesBytes(bytes, marker))
+}
+
+// A flat document past the size read whole: scanned in overlapping chunks for a Basic library, never held whole.
+async function scanForBasic(source: ByteSource): Promise<boolean> {
+	const overlap = Math.max(...FLAT_BASIC_MARKERS.map(marker => marker.length)) - 1
+
+	for (let at = 0; at < source.size; at += FLAT_SCAN_BYTES) {
+		const start = Math.max(0, at - overlap)
+
+		if (hasBasicMarker(await source.read(start, Math.min(source.size, at + FLAT_SCAN_BYTES) - start))) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// A flat XML OpenDocument file (office:document): LibreOffice keeps its Basic libraries inline in office:scripts. They
+// are read as the Basic/ parts a package would hold (basic/flat.ts), so the project is found, listed and refused as a
+// package's is. A file that names no Basic library is parsed no further.
+async function openFlatOdf(source: ByteSource): Promise<OpenedMacroContainer> {
+	if (source.size > FLAT_MAX_BYTES) {
+		return (await scanForBasic(source))
+			? { kind: "none", location: { kind: "unreadable", container: "odf", reason: "The flat document is larger than the limit" } }
+			: NOT_A_CONTAINER
+	}
+
+	const bytes = await source.read(0, source.size)
+
+	if (!hasBasicMarker(bytes)) {
+		return NOT_A_CONTAINER
+	}
+
+	return { kind: "flat", location: await locateFlatOdf(bytes), document: bytes }
+}
+
+// The Basic project of a flat document's bytes, as Basic/ parts. A file that names a Basic library but cannot be read
+// is unreadable, never "none".
+export function locateFlatOdf(bytes: Uint8Array): Promise<MacroLocation> {
+	return guarded("odf", async () => {
+		const document = parseXml(bytes)
+		const namespaces = new Namespaces(document)
+		const root = document.documentElement()
+
+		if (root < 0 || !namespaces.is(root, OdfNs.office, "document")) {
+			return NONE
+		}
+
+		let scripts = -1
+
+		for (let child = document.firstChildElement(root); child >= 0 && scripts < 0; child = document.nextSiblingElement(child)) {
+			if (namespaces.is(child, OdfNs.office, "scripts")) {
+				scripts = child
+			}
+		}
+
+		const parts = scripts < 0 ? [] : flatBasicParts(document, scripts, namespaces)
+
+		if (parts.length === 0) {
+			return NONE
+		}
+
+		const entries = new Map<string, Uint8Array>()
+		let total = 0
+
+		for (const part of parts) {
+			total += part.bytes.length
+
+			if (total > MACRO_PROJECT_LIMITS.projectBytes) {
+				refuse("The macro project is larger than the limit")
+			}
+
+			entries.set(part.path, part.bytes)
+		}
+
+		const paths = [...entries.keys()]
+		const read = (path: string): Promise<Uint8Array | undefined> => Promise.resolve(entries.get(path))
+
+		return {
+			kind: "located",
+			source: {
+				container: "odf",
+				projectDigest: await streamsDigest(paths, async path => (await read(path)) ?? new Uint8Array(0)),
+				paths,
+				read,
+				signatures: []
+			}
+		}
+	})
 }
 
 // Locates the macro project of a document of any supported container from its bytes (openMacroContainer). Malformed

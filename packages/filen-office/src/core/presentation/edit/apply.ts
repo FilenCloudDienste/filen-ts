@@ -78,6 +78,10 @@ export interface ApplyContext {
 	newShapeId(slide: SlideRef): number
 	// A slide reference never used in the session.
 	newSlideRef(): SlideRef
+	// False when the deck's saves cannot hold a medium's own stream: a flat OpenDocument file holds only pictures and
+	// embedded objects inline (core/odp/flat.ts), so an op inserting a video, an audio clip or a transition sound is
+	// refused before it lands. Absent: they can.
+	readonly holdsMedia?: boolean
 }
 
 export interface ApplyFamily<O extends DeckOp> {

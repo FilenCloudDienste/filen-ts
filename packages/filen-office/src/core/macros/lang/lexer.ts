@@ -61,14 +61,20 @@ const CH_AMP = 0x26
 const CH_APOS = 0x27
 const CH_LPAREN = 0x28
 const CH_RPAREN = 0x29
+const CH_STAR = 0x2a
 const CH_PLUS = 0x2b
 const CH_COMMA = 0x2c
 const CH_MINUS = 0x2d
 const CH_DOT = 0x2e
+const CH_SLASH = 0x2f
 const CH_COLON = 0x3a
+const CH_SEMICOLON = 0x3b
+const CH_LT = 0x3c
 const CH_EQ = 0x3d
+const CH_GT = 0x3e
 const CH_AT = 0x40
 const CH_LBRACKET = 0x5b
+const CH_BACKSLASH = 0x5c
 const CH_RBRACKET = 0x5d
 const CH_CARET = 0x5e
 const CH_UNDERSCORE = 0x5f
@@ -138,9 +144,27 @@ function hexDigitValue(c: number): number {
 }
 
 // A character after which `&` or `^` directly behind a name or number is a type character rather than an
-// operator: the end of the operand.
+// operator: the end of the operand, or a character no operand of `&` or `^` can start with (a Print separator, a
+// comment, a closing bracket, a binary operator other than the unary + and -).
 function endsOperand(c: number): boolean {
-	return Number.isNaN(c) || isBlank(c) || isNewline(c) || c === CH_COMMA || c === CH_RPAREN || c === CH_COLON || c === CH_EQ
+	switch (c) {
+		case CH_COMMA:
+		case CH_RPAREN:
+		case CH_COLON:
+		case CH_EQ:
+		case CH_SEMICOLON:
+		case CH_APOS:
+		case CH_RBRACKET:
+		case CH_STAR:
+		case CH_SLASH:
+		case CH_BACKSLASH:
+		case CH_CARET:
+		case CH_LT:
+		case CH_GT:
+			return true
+		default:
+			return Number.isNaN(c) || isBlank(c) || isNewline(c)
+	}
 }
 
 // ---------------------------------------------------------------------------------------------------------------

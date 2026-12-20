@@ -270,6 +270,9 @@ export interface FieldPages {
 	// The list number drawn before the paragraph holding `pos` ("1.2\t"), "" for none.
 	markerAt(session: DocxEditorSession, pos: number): string
 	sectionPages(section: number): number
+	// Runs `fn`, which asks for many positions' pages or markers, reading the pages it needs a run at a time without
+	// keeping them laid out (nothing may change the document while it runs).
+	read?<T>(fn: () => T): T
 }
 
 // The body's statistics (Word's document statistics, as NUMWORDS and NUMCHARS show them).
@@ -2075,8 +2078,9 @@ export function pagedFieldHost(
 				return editor.pageCount
 			},
 			page: index => editor.pageInfo(index),
-			pageAt: (session, pos) => geometryOf(session)?.locate(pos, 1)?.page,
+			pageAt: (session, pos) => geometryOf(session)?.pageOf(pos),
 			markerAt: (session, pos) => geometryOf(session)?.markerText(pos) ?? "",
+			read: fn => editor.body.geometry.read(() => editor.geometry.read(fn)),
 			sectionPages(section) {
 				if (sections === undefined) {
 					const counts = new Map<number, number>()

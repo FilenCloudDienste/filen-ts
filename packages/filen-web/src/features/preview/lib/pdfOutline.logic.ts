@@ -1,4 +1,4 @@
-import { outlinePath, type PdfOutlineItem } from "@filen/office/dom/pdf"
+import { outlinePath, outlineText, type PdfOutlineItem } from "@filen/office/dom/pdf"
 
 // The outline pane's tree over the flattened outline (loadPdfOutline: reading order, each item's depth): which rows
 // show under the collapsed ones, how the arrow keys move, which rows' destinations to resolve (the rows on screen and a
@@ -255,4 +255,204 @@ export function outlineAddPlace(
 	if (focused === null || item === undefined) return { parent: [], index: OUTLINE_END }
 
 	return { parent: outlinePath(items, focused).slice(0, -1), index: item.index + 1 }
+}
+
+// --- Keeping the tree's state across an edit ---
+
+// An edit the pane sent, to carry the focus and the collapsed items over to the outline it makes. Addresses are those
+// read before the edit, as the command took them; `title` is the item moved or added, to tell that the outline read
+// next is the edit's (an edit refused leaves the outline as it was).
+export type OutlineEdit =
+	| {
+			readonly kind: "move"
+			readonly path: readonly number[]
+			readonly title: string
+			readonly parent: readonly number[]
+			readonly index: number
+	  }
+	| { readonly kind: "add"; readonly title: string; readonly parent: readonly number[]; readonly index: number }
+	| { readonly kind: "delete"; readonly path: readonly number[] }
+
+function startsWith(path: readonly number[], prefix: readonly number[]): boolean {
+	return path.length >= prefix.length && prefix.every((step, at) => path[at] === step)
+}
+
+// `path` with the item at `removed` gone (its later siblings one place up); null for the item or one under it.
+function withoutItem(path: readonly number[], removed: readonly number[]): number[] | null {
+	if (startsWith(path, removed)) return null
+
+	const level = removed.length - 1
+	const step = path[level]
+	const at = removed[level]
+	const out = [...path]
+
+	if (step !== undefined && at !== undefined && startsWith(path, removed.slice(0, level)) && step > at) out[level] = step - 1
+
+	return out
+}
+
+// `path` with an item put among the items of `parent` before its item `index` (its later siblings one place down).
+function withItem(path: readonly number[], parent: readonly number[], index: number): number[] {
+	const step = path[parent.length]
+	const out = [...path]
+
+	if (index !== OUTLINE_END && step !== undefined && startsWith(path, parent) && step >= index) out[parent.length] = step + 1
+
+	return out
+}
+
+// Where the item at `path` (an address before `edit`) is after it: null for one deleted. A step of OUTLINE_END is the
+// last of its parent's items (an item moved or added to the end).
+export function outlineEditedPath(path: readonly number[], edit: OutlineEdit): readonly number[] | null {
+	switch (edit.kind) {
+		case "delete":
+			return withoutItem(path, edit.path)
+		case "add":
+			return withItem(path, edit.parent, edit.index)
+		case "move": {
+			const parent = withoutItem(edit.parent, edit.path) ?? edit.parent
+
+			if (startsWith(path, edit.path)) return [...parent, edit.index, ...path.slice(edit.path.length)]
+
+			const rest = withoutItem(path, edit.path)
+
+			return rest === null ? null : withItem(rest, parent, edit.index)
+		}
+	}
+}
+
+// The addresses (outlinePath) of the items `wanted` names, in one pass.
+export function outlinePaths(items: readonly PdfOutlineItem[], wanted: ReadonlySet<number>): Map<number, number[]> {
+	const paths = new Map<number, number[]>()
+	const stack: number[] = []
+
+	if (wanted.size === 0) return paths
+
+	items.forEach((item, index) => {
+		stack.length = item.depth
+		stack.push(item.index)
+
+		if (wanted.has(index)) paths.set(index, [...stack])
+	})
+
+	return paths
+}
+
+// The items (indexes into `items`) at `paths`, null where none is; in one pass.
+export function outlineFind(items: readonly PdfOutlineItem[], paths: readonly (readonly number[])[]): (number | null)[] {
+	if (paths.length === 0) return []
+
+	const byPath = new Map<string, number>()
+	// Each parent's last item read: OUTLINE_END's step.
+	const lastOf = new Map<string, number>()
+	const stack: number[] = []
+
+	items.forEach((item, index) => {
+		stack.length = item.depth
+
+		const parentKey = stack.join(",")
+
+		stack.push(item.index)
+		byPath.set(stack.join(","), index)
+		lastOf.set(parentKey, item.index)
+	})
+
+	return paths.map(path => {
+		const steps: number[] = []
+
+		for (const step of path) {
+			const resolved = step === OUTLINE_END ? lastOf.get(steps.join(",")) : step
+
+			if (resolved === undefined) return null
+
+			steps.push(resolved)
+		}
+
+		return byPath.get(steps.join(",")) ?? null
+	})
+}
+
+// Whether `after` is the outline a delete of the item at `path` in `before` makes: the item and its descendants gone
+// and the item after them in its place. A delete refused leaves the outline as it was, and the next outline read (a
+// rename, an undo) is not its.
+function deleteApplied(before: readonly PdfOutlineItem[], after: readonly PdfOutlineItem[], path: readonly number[]): boolean {
+	const at = outlineFind(before, [path])[0] ?? null
+	const item = at === null ? undefined : before[at]
+
+	if (at === null || item === undefined) return false
+
+	let end = at + 1
+
+	while ((before[end]?.depth ?? -1) > item.depth) end++
+
+	return after.length === before.length - (end - at) && after[at]?.title === before[end]?.title
+}
+
+// The focused and the collapsed items of `before` carried over to `after`: each item followed to where the edit put
+// it (by its address where the outline changed otherwise), the item moved or added focused and shown (the collapsed
+// items it went under expanded), a focus whose item is gone kept at its row or the nearest shown one above.
+export function carryOutlineState(
+	before: readonly PdfOutlineItem[],
+	after: readonly PdfOutlineItem[],
+	focused: number,
+	collapsed: ReadonlySet<number>,
+	sent: OutlineEdit | null
+): { readonly focused: number; readonly collapsed: ReadonlySet<number> } {
+	const old = outlinePaths(before, new Set([focused, ...collapsed]))
+	const keepRow = Math.max(0, Math.min(focused, after.length - 1))
+	const edited = (path: readonly number[], edit: OutlineEdit | null): readonly number[] | null =>
+		edit === null ? path : outlineEditedPath(path, edit)
+	const target = (edit: OutlineEdit | null): readonly number[] | null => {
+		if (edit?.kind === "add") return [...edit.parent, edit.index]
+
+		const path = old.get(focused)
+
+		return path === undefined ? null : edited(path, edit)
+	}
+	const find = (edit: OutlineEdit | null): number | null => {
+		const path = target(edit)
+
+		return path === null ? null : (outlineFind(after, [path])[0] ?? null)
+	}
+	const sentAt = sent === null ? null : find(sent)
+	// Not the edit's outline (the item moved or added is not where the edit put it, the item deleted is still there):
+	// the items keep their addresses.
+	const applied =
+		sent === null
+			? false
+			: sent.kind === "delete"
+				? deleteApplied(before, after, sent.path)
+				: sentAt !== null &&
+					after.length === before.length + (sent.kind === "add" ? 1 : 0) &&
+					after[sentAt]?.title === outlineText(sent.title)
+	const edit = applied ? sent : null
+	const next = applied ? sentAt : find(null)
+
+	const folded = [...collapsed].flatMap(index => {
+		const path = old.get(index)
+		const moved = path === undefined ? null : edited(path, edit)
+
+		return moved === null ? [] : [moved]
+	})
+	const kept = new Set<number>()
+
+	for (const index of folded.length === 0 ? [] : outlineFind(after, folded)) {
+		if (index !== null) kept.add(index)
+	}
+
+	if (next !== null) {
+		// The item followed stays on screen: none of its ancestors is left collapsed.
+		for (let up = parentOf(after, next); up !== null; up = parentOf(after, up)) kept.delete(up)
+
+		return { focused: next, collapsed: kept }
+	}
+
+	// The item focused is gone: the row it was at, or the nearest row above it that shows.
+	let row = keepRow
+
+	for (let up = parentOf(after, row); up !== null; up = parentOf(after, up)) {
+		if (kept.has(up)) row = up
+	}
+
+	return { focused: row, collapsed: kept }
 }

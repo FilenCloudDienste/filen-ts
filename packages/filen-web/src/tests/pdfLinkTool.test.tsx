@@ -7,7 +7,16 @@ import type { PdfOutlineItem } from "@filen/office/dom/pdf"
 import type { PdfDomDocument } from "@filen/office/react/pdf"
 import { PDF_UNRESTRICTED, PDF_UNSIGNED, toolAvailability } from "@filen/office/core/pdfedit"
 import { LinkPanel } from "@/features/pdf/links/linkTool"
-import { linkDestination, linkEditing, linkForm, linkPage, linkUrl, movedLinkRect } from "@/features/pdf/links/linkTool.logic"
+import {
+	LINK_BOOKMARK_LIMIT,
+	linkBookmarkChoices,
+	linkDestination,
+	linkEditing,
+	linkForm,
+	linkPage,
+	linkUrl,
+	movedLinkRect
+} from "@/features/pdf/links/linkTool.logic"
 import { PDF_TOOLS } from "@/features/pdf/tools/index"
 import type { PdfToolContext } from "@/features/pdf/tools/registry"
 import { previewPdfAnnotations } from "@/locales/en/previewPdf/annotations"
@@ -56,6 +65,29 @@ describe("link destinations", () => {
 		expect(linkDestination({ ...form, bookmark: 2 }, 3, BOOKMARKS)).toEqual({ kind: "bookmark", path: [1], was: "Appendix" })
 		expect(linkDestination({ ...form, bookmark: 0 }, 3, BOOKMARKS)).toBeNull()
 		expect(linkDestination(form, 3, BOOKMARKS)).toBeNull()
+	})
+
+	it("offers at most LINK_BOOKMARK_LIMIT bookmarks, counting the rest, and reaches every one through the filter", () => {
+		const outline: PdfOutlineItem[] = Array.from({ length: 100_000 }, (_, index) => ({
+			title: `Section ${String(index)}`,
+			depth: 0,
+			dest: index % 2 === 0 ? [index] : null,
+			index
+		}))
+		const { choices, more, total } = linkBookmarkChoices(outline, "")
+
+		expect(choices).toHaveLength(LINK_BOOKMARK_LIMIT)
+		expect(choices[1]).toMatchObject({ index: 2 })
+		expect(more).toBe(50_000 - LINK_BOOKMARK_LIMIT)
+		expect(total).toBe(50_000)
+		// A bookmark far past the list is found by its title, in any case; one without a destination never is.
+		expect(linkBookmarkChoices(outline, "  section 98766 ")).toEqual({
+			choices: [{ item: outline[98_766], index: 98_766 }],
+			more: 0,
+			total: 50_000
+		})
+		expect(linkBookmarkChoices(outline, "section 98767")).toMatchObject({ choices: [], more: 0, total: 50_000 })
+		expect(linkBookmarkChoices(BOOKMARKS, "")).toMatchObject({ choices: [{ index: 1 }, { index: 2 }], more: 0, total: 2 })
 	})
 
 	it("fills the form from a link's target", () => {
@@ -145,6 +177,39 @@ describe("link dialog", () => {
 		})
 		fireEvent.click(await screen.findByRole("button", { name: "Remove link" }))
 		expect(dispatch).toHaveBeenLastCalledWith("links.delete", { page: 0, id: 12 })
+	})
+
+	it("reaches a bookmark past the list's limit through the filter field", async () => {
+		const { context, dispatch } = harness()
+		const outline = Array.from({ length: LINK_BOOKMARK_LIMIT + 500 }, (_, index) => ({
+			title: `Section ${String(index)}`,
+			dest: `d${String(index)}`,
+			items: []
+		}))
+		const document = { numPages: 3, getOutline: () => Promise.resolve(outline) } as unknown as PdfDomDocument
+
+		render(
+			<LinkPanel
+				context={context}
+				document={document}
+				active
+				phone={false}
+			/>
+		)
+		act(() => {
+			linkEditing.set({ kind: "new", page: 0, rect: [10, 20, 130, 44] })
+		})
+		fireEvent.click(await screen.findByRole("radio", { name: "Bookmark" }))
+		fireEvent.change(await screen.findByLabelText("Filter bookmarks"), { target: { value: "section 1400" } })
+		fireEvent.click(screen.getByRole("combobox"))
+		fireEvent.click(await screen.findByRole("option", { name: "Section 1400" }))
+		fireEvent.click(screen.getByRole("button", { name: "Add" }))
+
+		expect(dispatch).toHaveBeenCalledWith("links.add", {
+			page: 0,
+			rect: [10, 20, 130, 44],
+			destination: { kind: "bookmark", path: [1400], was: "Section 1400" }
+		})
 	})
 })
 
