@@ -66,7 +66,7 @@ A release publishes to two places: the GitHub release (every artifact plus `SHA2
 
 ## Test build
 
-[`desktop-test-build.yml`](../../.github/workflows/desktop-test-build.yml) builds every format the release builds, unsigned (ad-hoc signed on macOS), on every commit to main, and replaces the assets of the rolling prerelease `desktop-test-latest`. `FILEN_DESKTOP_VARIANT=test` selects its identity ([`src/shared/desktopVariant.ts`](src/shared/desktopVariant.ts)): "Filen Test", `io.filen.desktop.test`, its own data directory, keychain entries, install location and Linux package, so it installs beside Filen without touching it. It never updates itself, ships neither Filen in Finder nor Filen in File Explorer, and its version is `<version>-test.<run number>`. Unset, every build is the release.
+[`desktop-test-build.yml`](../../.github/workflows/desktop-test-build.yml) builds every format the release builds, unsigned (ad-hoc signed on macOS), on every commit to main, and replaces the assets of the rolling release `desktop-test-latest` (never marked Latest or Pre-release, like every release here). `FILEN_DESKTOP_VARIANT=test` selects its identity ([`src/shared/desktopVariant.ts`](src/shared/desktopVariant.ts)): "Filen Test", `io.filen.desktop.test`, its own data directory, keychain entries, install location and Linux package, so it installs beside Filen without touching it. It never updates itself, ships neither Filen in Finder nor Filen in File Explorer, and its version is `<version>-test.<run number>`. Unset, every build is the release.
 
 ## Layout
 

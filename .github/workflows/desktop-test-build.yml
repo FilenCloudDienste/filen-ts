@@ -2,7 +2,7 @@
 # Linux for x64 and arm64, under the test identity (FILEN_DESKTOP_VARIANT=test, packages/filen-desktop/src/shared/
 # desktopVariant.ts): "Filen Test", its own app id, data, keychain entries and install location, so it installs and runs
 # beside Filen and never touches its data. No update feed, no Filen in Finder or File Explorer, version
-# <version>-test.<run number>. Builds from main are published to the rolling prerelease desktop-test-latest, every asset
+# <version>-test.<run number>. Builds from main are published to the rolling release desktop-test-latest, every asset
 # replaced; a dispatch from another branch only uploads workflow artifacts.
 #
 # Reads no secret: nothing is signed with a certificate (macOS gets electron-builder's ad-hoc signature), notarized or
@@ -234,7 +234,7 @@ jobs:
       # so GitHub refuses (403) a tag at a commit whose .github/workflows differ from main's. The notes name the commit.
       # New assets go up first, then the ones this build no longer produces go, so the release is never empty.
       # A run whose builds outlasted a newer run's publish must not replace that newer build: run numbers only grow.
-      - name: Publish to the rolling prerelease
+      - name: Publish to the rolling release
         run: |
           set -euo pipefail
           published="$(gh release view "${RELEASE_TAG}" --json body --jq .body 2>/dev/null | grep -oE 'Build #[0-9]+' | head -n 1 | tr -dc '0-9' || true)"
@@ -258,14 +258,14 @@ jobs:
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             gh release upload "${RELEASE_TAG}" assets/* --clobber
           else
-            gh release create "${RELEASE_TAG}" assets/* --prerelease --latest=false --title "Desktop test build (latest)" --notes-file "${notes}"
+            gh release create "${RELEASE_TAG}" assets/* --prerelease=false --latest=false --title "Desktop test build (latest)" --notes-file "${notes}"
           fi
           while IFS= read -r name; do
             if [ ! -f "assets/${name}" ]; then
               gh release delete-asset "${RELEASE_TAG}" "${name}" --yes
             fi
           done < <(gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name')
-          gh release edit "${RELEASE_TAG}" --notes-file "${notes}" --prerelease --latest=false --title "Desktop test build (latest)"
+          gh release edit "${RELEASE_TAG}" --notes-file "${notes}" --prerelease=false --latest=false --title "Desktop test build (latest)"
           {
             echo "## Desktop test build published"
             echo ""
