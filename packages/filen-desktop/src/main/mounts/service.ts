@@ -61,6 +61,8 @@ export interface MountsServiceDeps {
 	// `<userData>/mounts/<userId>`: rclone's state, the cache and the certificates go below it.
 	mountsDir(userId: string): string
 	logFile: string | null
+	// The default mount point's name in the home directory (macOS, Linux): the app's name.
+	mountName: string
 	// The bundled rclone; null when this build has none (or a packaged Linux build lacks its digest).
 	binary: NativeMountsDesired["binary"] | null
 	// fuse.ts: what mounts the drive here, looked up by main (rclone checks it again before mounting).
@@ -466,7 +468,7 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 				return letters
 			}
 
-			const letter = patch.driveLetter ?? defaultMountPoint("", platform, letters.value)
+			const letter = patch.driveLetter ?? defaultMountPoint("", platform, letters.value, deps.mountName)
 
 			if (letter === null || (letter !== drive.driveLetter && !validDriveLetter(letter, letters.value))) {
 				return fail("driveLetterInUse")
@@ -475,10 +477,10 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 			drive.driveLetter = letter
 		}
 
-		// Enabled without a mount point: ~/Filen, made when missing.
+		// Enabled without a mount point: ~/<mountName>, made when missing.
 		if (!windows && patch.enabled === true && drive.mountPoint === null) {
 			const context = await deps.dialogs.mountPointContext(userId)
-			const target = defaultMountPoint(context.home, platform, [])
+			const target = defaultMountPoint(context.home, platform, [], deps.mountName)
 
 			if (target !== null) {
 				await mkdir(target, { recursive: true, mode: 0o700 }).catch(() => undefined)

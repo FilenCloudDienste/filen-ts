@@ -1,4 +1,5 @@
 import type { DesktopPlatform } from "@filen/shared/desktop"
+import { desktopIdentity, type DesktopVariant } from "../shared/desktopVariant.ts"
 import { SHUTDOWN_TIMEOUT_MS } from "./native/supervisor.ts"
 
 // How long a hidden window keeps its page before main destroys it to free the renderer's memory. Reopening reboots
@@ -64,12 +65,19 @@ export function startsHidden(argv: readonly string[], startMinimized: boolean, o
 	return startMinimized || openedAtLogin || argv.includes(HIDDEN_ARG)
 }
 
-// The packaged name and userData directory are the old client's, kept for the migration and the keychain. The name
-// keys the safeStorage entry ("<name> Safe Storage" in the macOS keychain and the Linux keyring), so unpackaged runs
-// get their own name and directory: an ad-hoc signed build owning the signed app's entry makes that app prompt for the
-// password, and development never touches a real installation.
-export function appIdentity(packaged: boolean): { name: string; userData: string } {
-	return packaged ? { name: "Filen", userData: "@filen/desktop" } : { name: "Filen Dev", userData: "@filen/desktop-dev" }
+// The packaged release's name and userData directory are the old client's, kept for the migration and the keychain;
+// the test build has its own (desktopVariant.ts). The name keys the safeStorage entry ("<name> Safe Storage" in the
+// macOS keychain and the Linux keyring), so unpackaged runs get their own name and directory: an ad-hoc signed build
+// owning the signed app's entry makes that app prompt for the password, and development never touches a real
+// installation.
+export function appIdentity(packaged: boolean, variant: DesktopVariant): { name: string; userData: string } {
+	if (!packaged) {
+		return { name: "Filen Dev", userData: "@filen/desktop-dev" }
+	}
+
+	const { productName, userData } = desktopIdentity(variant)
+
+	return { name: productName, userData }
 }
 
 // electron-updater's AppImage install starts the new AppImage with this set to "true" before the old instance quits,

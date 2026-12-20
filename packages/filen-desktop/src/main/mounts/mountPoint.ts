@@ -76,11 +76,11 @@ export function mountPointProblem(realPath: string, ctx: MountPointContext, entr
 // Windows letters from X down to D, the old client's default first.
 const LETTERS_FROM_X = "XWVUTSRQPONMLKJIHGFED".split("")
 
-// `<home>/Filen` on macOS and Linux; on Windows the first of X..D among `available` (rcloneAvailableDriveLetters), or
-// null when none is free.
-export function defaultMountPoint(home: string, platform: NodeJS.Platform, available: readonly string[]): string | null {
+// `<home>/<name>` (the app's name: `Filen` for the release) on macOS and Linux; on Windows the first of X..D among
+// `available` (rcloneAvailableDriveLetters), or null when none is free.
+export function defaultMountPoint(home: string, platform: NodeJS.Platform, available: readonly string[], name: string): string | null {
 	if (platform !== "win32") {
-		return path.posix.join(home, "Filen")
+		return path.posix.join(home, name)
 	}
 
 	return LETTERS_FROM_X.find(letter => available.includes(letter)) ?? null

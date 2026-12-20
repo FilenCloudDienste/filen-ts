@@ -60,12 +60,17 @@ describe("startsHidden", () => {
 })
 
 describe("appIdentity", () => {
-	it("keeps the packaged app's name and directory", () => {
-		expect(appIdentity(true)).toEqual({ name: "Filen", userData: "@filen/desktop" })
+	it("keeps the packaged release's name and directory", () => {
+		expect(appIdentity(true, "release")).toEqual({ name: "Filen", userData: "@filen/desktop" })
+	})
+
+	it("gives the packaged test build its own, so it never shares the release's data or safeStorage entry", () => {
+		expect(appIdentity(true, "test")).toEqual({ name: "Filen Test", userData: "@filen/desktop-test" })
 	})
 
 	it("gives unpackaged runs their own, so their safeStorage entry is separate", () => {
-		expect(appIdentity(false)).toEqual({ name: "Filen Dev", userData: "@filen/desktop-dev" })
+		expect(appIdentity(false, "release")).toEqual({ name: "Filen Dev", userData: "@filen/desktop-dev" })
+		expect(appIdentity(false, "test")).toEqual({ name: "Filen Dev", userData: "@filen/desktop-dev" })
 	})
 })
 

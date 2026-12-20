@@ -2,6 +2,7 @@ import { existsSync, readFileSync, realpathSync } from "node:fs"
 import { readFile } from "node:fs/promises"
 import path from "node:path"
 import type { BuildOptions, Plugin } from "esbuild"
+import { DESKTOP_VARIANT_ENV, desktopVariant } from "../src/shared/desktopVariant.ts"
 import { packageDir } from "./paths.ts"
 
 // node-llama-cpp's real directory (pnpm's store), which holds what it reads beside its code and its optional
@@ -93,7 +94,11 @@ export function bundleOptions(): BuildOptions[] {
 			outfile: "dist/main.js",
 			format: "esm",
 			banner: esmRequire,
-			define: { __FILEN_RCLONE_SHA256__: rcloneSha256 }
+			// The build's variant (src/shared/desktopVariant.ts), fixed when bundling.
+			define: {
+				__FILEN_RCLONE_SHA256__: rcloneSha256,
+				__FILEN_DESKTOP_VARIANT__: JSON.stringify(desktopVariant(process.env[DESKTOP_VARIANT_ENV]))
+			}
 		},
 		// @filen/sdk-rs is imported for its types only; the addon is loaded at runtime by path.
 		{

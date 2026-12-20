@@ -64,6 +64,10 @@ A `filen-desktop@<version>` tag matching `package.json`'s version runs [`release
 
 A release publishes to two places: the GitHub release (every artifact plus `SHA256SUMS`) and the update feed on Cloudflare R2, served at releases.filen.io. [`scripts/uploadFeed.sh`](scripts/uploadFeed.sh) is the feed's only upload path: it stores the version under `desktop/releases/<version>/`, checks it against `SHA256SUMS`, and writes the `desktop/current.json` pointer last; `desktop/latest/<artifact>` redirects to the pointed version's copy. [`rollout-desktop.yml`](../../.github/workflows/rollout-desktop.yml) stages or pauses the live version, or rolls back or promotes to another version stored on R2, by rewriting only that pointer; every mode reads the version's manifests from R2, never from the GitHub release. Installs that already downloaded a version the feed no longer offers drop it at their next hourly check.
 
+## Test build
+
+[`desktop-test-build.yml`](../../.github/workflows/desktop-test-build.yml) builds every format the release builds, unsigned (ad-hoc signed on macOS), on every commit to main, and replaces the assets of the rolling prerelease `desktop-test-latest`. `FILEN_DESKTOP_VARIANT=test` selects its identity ([`src/shared/desktopVariant.ts`](src/shared/desktopVariant.ts)): "Filen Test", `io.filen.desktop.test`, its own data directory, keychain entries, install location and Linux package, so it installs beside Filen without touching it. It never updates itself, ships neither Filen in Finder nor Filen in File Explorer, and its version is `<version>-test.<run number>`. Unset, every build is the release.
+
 ## Layout
 
 | Path                   | What                                                                                                                             |

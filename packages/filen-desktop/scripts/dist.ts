@@ -18,6 +18,10 @@ const { buildDragAddon } = await import("./buildDragAddon.ts")
 const { stageLlama } = await import("./stageLlama.ts")
 const { buildCloudFiles } = await import("./buildCloudFiles.ts")
 const { ARCHS } = await import("./paths.ts")
+const { DESKTOP_VARIANT_ENV, desktopIdentity, desktopVariant } = await import("../src/shared/desktopVariant.ts")
+
+// The test build (FILEN_DESKTOP_VARIANT=test) ships neither the File Provider extension nor the Cloud Files helper.
+const { fileProvider } = desktopIdentity(desktopVariant(process.env[DESKTOP_VARIANT_ENV]))
 
 // `pnpm run dist -- --mac dir` forwards the "--"; electron-builder would treat everything after it as positional.
 const args = process.argv.slice(2).filter(arg => arg !== "--")
@@ -29,10 +33,12 @@ stageNapi({ dev: false })
 buildFpAddon({ dev: false })
 buildMacAddon({ dev: false })
 buildDragAddon({ dev: false })
-buildCloudFiles(onlyArch !== undefined && otherArchs.length === 0 ? { dev: false, arch: onlyArch } : { dev: false })
+if (fileProvider) {
+	buildCloudFiles(onlyArch !== undefined && otherArchs.length === 0 ? { dev: false, arch: onlyArch } : { dev: false })
+}
 
 // Without either, electron-builder's beforePack names both ways to provide the extension.
-if (process.platform === "darwin" && (process.env["FILEN_DESKTOP_FP_APPEX"] ?? "") === "") {
+if (fileProvider && process.platform === "darwin" && (process.env["FILEN_DESKTOP_FP_APPEX"] ?? "") === "") {
 	const { buildFileProvider, fileProviderSubmodulesPresent } = await import("./buildFileProvider.ts")
 
 	if (fileProviderSubmodulesPresent()) {

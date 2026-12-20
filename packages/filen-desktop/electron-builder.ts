@@ -1,19 +1,27 @@
-import { existsSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { Arch, LinuxPackager, type Configuration, type WindowsConfiguration } from "electron-builder"
 import { appexSource, installAppex, signMac } from "./scripts/fileProviderAppex.ts"
 import { legacyLinkFpmMapping, stageLegacyExecutableLink } from "./scripts/legacyExecutable.ts"
 import { signRclone } from "./scripts/signRclone.ts"
+import { DESKTOP_TEST_BUILD_ENV, DESKTOP_VARIANT_ENV, desktopIdentity, desktopVariant, testVersion } from "./src/shared/desktopVariant.ts"
 
 // The identity installed 3.x clients observe (appId, productName, artifact names, install locations, Linux package
 // name) is frozen: changing any of it stops the fleet from upgrading in place. The feed URL of 4.x builds is
 // releases.filen.io. The 3.x CDN feed is maintained by hand outside CI, and a 4.x build installed through it polls
 // releases.filen.io from then on.
+//
+// FILEN_DESKTOP_VARIANT=test builds the unsigned test build instead (src/shared/desktopVariant.ts): its own identity
+// throughout, no update feed, no File Provider extension or Cloud Files helper, ad-hoc signed on macOS, and the
+// version <version>-test.<FILEN_DESKTOP_TEST_BUILD>. Unset, every value below is the release's.
 
 const packageDir = path.dirname(fileURLToPath(import.meta.url))
 const archs: ("x64" | "arm64")[] = ["x64", "arm64"]
 const publisher = "Filen Cloud Dienste UG (haftungsbeschränkt)"
+const variant = desktopVariant(process.env[DESKTOP_VARIANT_ENV])
+const identity = desktopIdentity(variant)
+const test = variant === "test"
 
 /**
  * Electron 45's own LSMinimumSystemVersion. electron-updater compares the feed's minimumSystemVersion to os.release(),
@@ -47,10 +55,23 @@ const azureSignOptions: WindowsConfiguration["azureSignOptions"] =
 			}
 		: null
 
+// The test build's app metadata: the package name (the NSIS uninstaller's app data and the installer cache's directory),
+// the .desktop name (Electron's app_id / WM_CLASS) and the version.
+function testMetadata(): Configuration["extraMetadata"] {
+	const { version } = JSON.parse(readFileSync(path.join(packageDir, "package.json"), "utf8")) as { version: string }
+
+	return {
+		name: identity.packageName,
+		desktopName: identity.desktopName,
+		version: testVersion(version, process.env[DESKTOP_TEST_BUILD_ENV])
+	}
+}
+
 const config: Configuration = {
-	appId: "io.filen.desktop",
-	productName: "Filen",
-	artifactName: "Filen_${os}_${arch}.${ext}",
+	appId: identity.appId,
+	productName: identity.productName,
+	artifactName: `${identity.artifactPrefix}_\${os}_\${arch}.\${ext}`,
+	...(test ? { extraMetadata: testMetadata() } : {}),
 	directories: {
 		output: "release",
 		buildResources: "build"
@@ -64,7 +85,10 @@ const config: Configuration = {
 	extraResources: [
 		{ from: webDist, to: "web" },
 		{ from: "build/tray", to: "tray" },
-		{ from: "build/native/${os}-${arch}", to: "native" },
+		// A stale Cloud Files helper staged by an earlier release build never ships in the test build.
+		test
+			? { from: "build/native/${os}-${arch}", to: "native", filter: ["**/*", "!filen-cloud-files.exe", "!filen-cloud-files.exe.*"] }
+			: { from: "build/native/${os}-${arch}", to: "native" },
 		{ from: "build/rclone/${os}-${arch}", to: "rclone" }
 	],
 	// A missing extraResources source is skipped silently; an app without its addon cannot sync, one without rclone
@@ -92,20 +116,25 @@ const config: Configuration = {
 		if (os === "win") {
 			required.push({ file: path.join(packageDir, "build", "deps", "win", "winfsp.msi"), stage: "scripts/stageRclone.ts" })
 			required.push({ file: path.join(packageDir, "build", "native", staged, "filen-drag.node"), stage: "scripts/buildDragAddon.ts" })
-			required.push({
-				file: path.join(packageDir, "build", "native", staged, "filen-cloud-files.exe"),
-				stage: "scripts/buildCloudFiles.ts"
-			})
+			if (identity.fileProvider) {
+				required.push({
+					file: path.join(packageDir, "build", "native", staged, "filen-cloud-files.exe"),
+					stage: "scripts/buildCloudFiles.ts"
+				})
+			}
 		}
 
-		if (context.packager instanceof LinuxPackager) {
+		if (context.packager instanceof LinuxPackager && identity.legacyData) {
 			stageLegacyExecutableLink(context.packager.executableName)
 		}
 
 		if (os === "mac") {
 			required.push({ file: path.join(packageDir, "build", "native", staged, "filen-fp.node"), stage: "scripts/buildFpAddon.ts" })
 			required.push({ file: path.join(packageDir, "build", "native", staged, "filen-mac.node"), stage: "scripts/buildMacAddon.ts" })
-			appexSource()
+
+			if (identity.fileProvider) {
+				appexSource()
+			}
 		}
 
 		for (const { file, stage } of required) {
@@ -115,7 +144,10 @@ const config: Configuration = {
 		}
 	},
 	afterPack: async context => {
-		installAppex(context)
+		if (identity.fileProvider) {
+			installAppex(context)
+		}
+
 		await signRclone(context)
 	},
 	asar: true,
@@ -123,7 +155,10 @@ const config: Configuration = {
 	nodeGypRebuild: false,
 	// No channel, and none derived from a prerelease version: a channel renames the feed manifests the installed
 	// clients poll. R2 serves one range per request, so differential downloads ask for one range at a time.
-	publish: [{ provider: "generic", url: "https://releases.filen.io/desktop/latest/", useMultipleRangeRequest: false }],
+	// The test build has no feed: no app-update.yml, no update manifests.
+	publish: identity.updates
+		? [{ provider: "generic", url: "https://releases.filen.io/desktop/latest/", useMultipleRangeRequest: false }]
+		: null,
 	detectUpdateChannel: false,
 	electronFuses: {
 		runAsNode: false,
@@ -162,7 +197,19 @@ const config: Configuration = {
 		// Signing identity comes from CSC_LINK / CSC_KEY_PASSWORD (Developer ID, Team 7YTW5D2K7P, which the
 		// installed apps' designated requirement pins); notarization from APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD /
 		// APPLE_TEAM_ID or an App Store Connect API key, and is skipped without them.
-		notarize: true
+		notarize: true,
+		// The test build: ad-hoc signed, which Apple silicon needs to launch it. Without the hardened runtime, as library
+		// validation refuses ad-hoc signed frameworks, and without the app group, which belongs to the release's team.
+		...(test
+			? {
+					identity: "-",
+					// An ad-hoc signature has no certificate to timestamp.
+					timestamp: "none",
+					hardenedRuntime: false,
+					notarize: false,
+					entitlements: "build/entitlements.mac.inherit.plist"
+				}
+			: {})
 	},
 	dmg: {
 		sign: false
@@ -195,13 +242,15 @@ const config: Configuration = {
 		createDesktopShortcut: true,
 		createStartMenuShortcut: true,
 		deleteAppDataOnUninstall: true,
-		include: "build/installer.nsh",
+		// The test build ships no Cloud Files helper, so its uninstaller has none of the helper's clean-up, which would
+		// end the release's helpers and unregister its roots.
+		include: identity.fileProvider ? "build/installer.nsh" : "build/installerBase.nsh",
 		// latest.yml lists this universal installer first, for pre-6.8 electron-updater clients, which take files[0].
 		// The per-architecture installers (scripts/distWinArch.ts, a second pass) come next; 6.8+ clients pick them by
 		// process.arch, so an x64 build running under emulation on Windows on Arm stays x64. A client that updated
 		// before diffs its first per-architecture update against the cached universal installer's blockmap; a fresh
 		// install from Filen_win.exe has none to match and falls back to a full download once.
-		artifactName: "Filen_win.${ext}"
+		artifactName: `${identity.artifactPrefix}_win.\${ext}`
 	},
 	linux: {
 		target: [
@@ -210,7 +259,7 @@ const config: Configuration = {
 			{ target: "AppImage", arch: archs },
 			{ target: "zip", arch: archs }
 		],
-		executableName: "Filen",
+		executableName: identity.linuxExecutable,
 		icon: "build/icons/png",
 		// The .desktop file follows package.json desktopName so it matches Electron's app_id / WM_CLASS.
 		syncDesktopName: true,
@@ -224,8 +273,16 @@ const config: Configuration = {
 	// fuse3 mounts the network drive; recommended rather than required, so the app installs without it. The deb keeps
 	// electron-builder's default recommendation. Both packages also install 3.x's executable name as a link
 	// (scripts/legacyExecutable.ts); the mapping stays last in fpm, which takes it as a source, not an option.
-	deb: { packageName: "Filen", recommends: ["libappindicator3-1", "fuse3"], fpm: [legacyLinkFpmMapping] },
-	rpm: { packageName: "Filen", fpm: ["--rpm-tag", "Recommends: fuse3", legacyLinkFpmMapping] },
+	// The test build installs no 3.x link, which the release's package owns.
+	deb: {
+		packageName: identity.linuxPackage,
+		recommends: ["libappindicator3-1", "fuse3"],
+		fpm: identity.legacyData ? [legacyLinkFpmMapping] : []
+	},
+	rpm: {
+		packageName: identity.linuxPackage,
+		fpm: ["--rpm-tag", "Recommends: fuse3", ...(identity.legacyData ? [legacyLinkFpmMapping] : [])]
+	},
 	toolsets: {
 		appimage: "1.0.3"
 	}

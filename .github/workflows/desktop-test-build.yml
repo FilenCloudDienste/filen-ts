@@ -1,0 +1,273 @@
+# Unsigned filen-desktop test build of every commit on main: every format the release builds, on macOS, Windows and
+# Linux for x64 and arm64, under the test identity (FILEN_DESKTOP_VARIANT=test, packages/filen-desktop/src/shared/
+# desktopVariant.ts): "Filen Test", its own app id, data, keychain entries and install location, so it installs and runs
+# beside Filen and never touches its data. No update feed, no Filen in Finder or File Explorer, version
+# <version>-test.<run number>. Builds from main are published to the rolling prerelease desktop-test-latest, every asset
+# replaced; a dispatch from another branch only uploads workflow artifacts.
+#
+# Reads no secret: nothing is signed with a certificate (macOS gets electron-builder's ad-hoc signature), notarized or
+# uploaded anywhere but the GitHub release.
+name: Desktop test build
+
+on:
+  workflow_dispatch:
+
+  push:
+    branches:
+      - main
+    # The desktop bundles filen-web, filen-office and filen-shared; only mobile-only changes cannot reach it.
+    paths-ignore:
+      - 'packages/filen-mobile/**'
+      - '.github/workflows/build-mobile-*.yml'
+      - '.github/workflows/release-mobile.yml'
+
+permissions:
+  contents: read
+
+env:
+  # apt-get gives up on a stalled mirror after 30 s and retries, instead of waiting out the job's timeout.
+  APT_NET: -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
+  FILEN_DESKTOP_VARIANT: test
+  FILEN_DESKTOP_TEST_BUILD: ${{ github.run_number }}
+  RELEASE_TAG: desktop-test-latest
+
+jobs:
+  # Built once and handed to every platform job: the bundle is platform-independent.
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Only the newest commit builds. The groups sit on the build jobs, not the workflow, so a newer run never cancels a
+    # publish half way through its uploads and deletions.
+    concurrency:
+      group: desktop-test-web-${{ github.ref }}
+      cancel-in-progress: true
+    defaults:
+      run:
+        working-directory: packages/filen-web
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Set up pnpm
+        uses: ./.github/actions/setup-pnpm
+      - name: Set up Node
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          cache: pnpm
+      # The spellchecker's wasm engine is built from source (packages/filen-spellcheck): rustup installs the
+      # toolchain and wasm target that rust-toolchain.toml pins.
+      - name: Set up Rust
+        working-directory: packages/filen-spellcheck
+        run: rustup toolchain install
+      - name: Cache Cargo
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            packages/filen-spellcheck/crate/target
+            packages/filen-encoding-detect/crate/target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/filen-spellcheck/rust-toolchain.toml', 'packages/filen-encoding-detect/rust-toolchain.toml', 'packages/filen-spellcheck/crate/Cargo.lock', 'packages/filen-encoding-detect/crate/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-
+      - name: Cache spellcheck dictionaries
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: packages/filen-spellcheck/.dictionaries
+          key: spellcheck-dictionaries-${{ hashFiles('packages/filen-spellcheck/dictionaries/manifest.json') }}
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --filter @filen/web...
+      - name: Build
+        env:
+          VITE_BUILD_ID: ${{ github.sha }}
+        run: pnpm run build
+      - name: Upload web build
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: web-dist
+          path: packages/filen-web/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  # One job per OS builds both architectures, as the release does. The test identity ships no Cloud Files helper and
+  # no File Provider extension (scripts/dist.ts skips both), so neither is built here.
+  build:
+    needs: web
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: mac
+            runner: macos-26
+            targets: --mac --x64 --arm64
+          - os: windows
+            runner: windows-latest
+            targets: --win --x64 --arm64
+          - os: linux
+            runner: ubuntu-latest
+            targets: --linux --x64 --arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    # One group per OS: a newer run's job cancels this run's job for the same OS, which skips this run's publish.
+    concurrency:
+      group: desktop-test-build-${{ github.ref }}-${{ matrix.os }}
+      cancel-in-progress: true
+    defaults:
+      run:
+        shell: bash
+        working-directory: packages/filen-desktop
+    env:
+      # No identity a runner might hold is picked up; macOS signs ad hoc (the builder config's identity "-").
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      # The app icon is an Icon Composer bundle, which only Xcode 26's actool compiles.
+      - name: Set up Xcode
+        if: matrix.os == 'mac'
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
+        with:
+          xcode-version: '26.5'
+      # The drag-out addon (native/dragOut/win): the toolchain its rust-toolchain.toml pins, with both Windows
+      # targets.
+      - name: Set up Rust for the drag-out addon
+        if: matrix.os == 'windows'
+        working-directory: packages/filen-desktop/native/dragOut/win
+        run: |
+          rustup toolchain install
+          rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+      - name: Cache the drag-out addon's Cargo
+        if: matrix.os == 'windows'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            packages/filen-desktop/native/dragOut/win/target
+          key: drag-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/filen-desktop/native/dragOut/win/rust-toolchain.toml', 'packages/filen-desktop/native/dragOut/win/Cargo.lock') }}
+          restore-keys: drag-cargo-${{ runner.os }}-${{ runner.arch }}-
+      # electron-builder's rpm target shells out to rpmbuild.
+      - name: Install rpm
+        if: matrix.os == 'linux'
+        timeout-minutes: 10
+        run: |
+          read -ra apt_net <<< "${APT_NET}"
+          # A third-party source (packages.microsoft.com) failing fails the update; nothing here comes from it.
+          { grep -lsr packages.microsoft.com /etc/apt/sources.list.d --include="*.list" --include="*.sources" || true; } | xargs -r sudo rm -f
+          sudo apt-get "${apt_net[@]}" update
+          sudo apt-get "${apt_net[@]}" install --yes --no-install-recommends rpm
+      - name: Set up pnpm
+        uses: ./.github/actions/setup-pnpm
+      - name: Set up Node
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --filter @filen/desktop...
+      - name: Download web build
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: web-dist
+          path: packages/filen-web/dist
+      - name: Build
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          read -ra targets <<< "${TARGETS}"
+          pnpm run dist -- "${targets[@]}"
+      # The per-architecture installers beside the universal one, as the release ships them.
+      - name: Build the per-architecture installers
+        if: matrix.os == 'windows'
+        run: node scripts/distWinArch.ts
+      # The installable files only: no unpacked directories, blockmaps or builder logs.
+      - name: Collect the installers
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/desktop-test"
+          mkdir -p "${out}"
+          find release -maxdepth 1 -type f -name 'FilenTest_*' ! -name '*.blockmap' -exec cp {} "${out}/" \;
+          ls -l "${out}"
+          if [ -z "$(ls -A "${out}")" ]; then
+            echo "::error::No FilenTest_* installers in release/"
+            exit 1
+          fi
+      - name: Upload the installers
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: desktop-test-${{ matrix.os }}
+          path: ${{ runner.temp }}/desktop-test
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  # Only main publishes. One group for every ref and never cancelled: a publish that started always finishes, so the
+  # release never holds a mix of two builds.
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:
+      group: desktop-test-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download the installers
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: desktop-test-*
+          path: assets
+          merge-multiple: true
+      - name: Write SHA256SUMS
+        working-directory: assets
+        run: |
+          set -euo pipefail
+          sums="$(find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum --)"
+          printf '%s\n' "${sums}" > SHA256SUMS
+      # The tag is created once at the default branch head and never moved: GITHUB_TOKEN has no workflows permission,
+      # so GitHub refuses (403) a tag at a commit whose .github/workflows differ from main's. The notes name the commit.
+      # New assets go up first, then the ones this build no longer produces go, so the release is never empty.
+      # A run whose builds outlasted a newer run's publish must not replace that newer build: run numbers only grow.
+      - name: Publish to the rolling prerelease
+        run: |
+          set -euo pipefail
+          published="$(gh release view "${RELEASE_TAG}" --json body --jq .body 2>/dev/null | grep -oE 'Build #[0-9]+' | head -n 1 | tr -dc '0-9' || true)"
+          if [ -n "${published}" ] && [ "${published}" -gt "${GITHUB_RUN_NUMBER}" ]; then
+            echo "::notice::Build #${published} is already published; build #${GITHUB_RUN_NUMBER} is older and is not."
+            exit 0
+          fi
+          short="${GITHUB_SHA:0:12}"
+          notes="${RUNNER_TEMP}/notes.md"
+          cat > "${notes}" <<EOF
+          Rolling unsigned test build of Filen Desktop, replaced on every commit to main. Build #${GITHUB_RUN_NUMBER} from commit [\`${short}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}).
+
+          **Filen Test** installs and runs beside Filen with its own data, keychain entries and install location. It never updates itself, and has no Filen in Finder or File Explorer. Sign-in uses your real account.
+
+          - **Windows**: \`FilenTest_win.exe\` (or the \`_x64\` / \`_arm64\` installer). SmartScreen warns about an unsigned app: **More info → Run anyway**.
+          - **macOS**: \`FilenTest_mac_arm64.dmg\` or \`FilenTest_mac_x64.dmg\`. Gatekeeper blocks it: right-click the app → **Open** (on macOS 15 or later: **System Settings → Privacy & Security → Open Anyway**), or run \`xattr -dr com.apple.quarantine "/Applications/Filen Test.app"\`.
+          - **Linux**: \`.deb\`, \`.rpm\` or \`.AppImage\` per architecture. For the AppImage: \`chmod +x FilenTest_linux_*.AppImage\`.
+
+          Verify a download against \`SHA256SUMS\`.
+          EOF
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" assets/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" assets/* --prerelease --latest=false --title "Desktop test build (latest)" --notes-file "${notes}"
+          fi
+          while IFS= read -r name; do
+            if [ ! -f "assets/${name}" ]; then
+              gh release delete-asset "${RELEASE_TAG}" "${name}" --yes
+            fi
+          done < <(gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name')
+          gh release edit "${RELEASE_TAG}" --notes-file "${notes}" --prerelease --latest=false --title "Desktop test build (latest)"
+          {
+            echo "## Desktop test build published"
+            echo ""
+            echo "[${RELEASE_TAG}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}): build #${GITHUB_RUN_NUMBER}, commit ${GITHUB_SHA}."
+          } >> "${GITHUB_STEP_SUMMARY}"

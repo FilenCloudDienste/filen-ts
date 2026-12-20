@@ -55,6 +55,7 @@ import type {
 import { desktopPinSchema } from "@filen/shared/desktopLock"
 import { localName } from "@filen/shared/localName"
 import { CHANNELS } from "../shared/channels.ts"
+import { desktopIdentity, desktopVariant } from "../shared/desktopVariant.ts"
 import type { FromNative, NativeAggregate } from "../shared/nativeProtocol.ts"
 import { offlineStatusPath } from "../shared/offlineLayout.ts"
 import { JOURNAL_FILE, openCopiesRoot } from "../shared/tempLayout.ts"
@@ -257,14 +258,20 @@ const SCHEME = "filen"
 const APP_ORIGIN = `${SCHEME}://app`
 const PLATFORM = process.platform as DesktopPlatform
 
+// The build's variant, baked in by scripts/bundles.ts: the release, or the test build beside it.
+declare const __FILEN_DESKTOP_VARIANT__: string | undefined
+
+const VARIANT = desktopVariant(typeof __FILEN_DESKTOP_VARIANT__ === "undefined" ? undefined : __FILEN_DESKTOP_VARIANT__)
+const BUILD = desktopIdentity(VARIANT)
+
 // Set before ready, when safeStorage reads the name.
-const identity = appIdentity(app.isPackaged)
+const identity = appIdentity(app.isPackaged, VARIANT)
 
 app.setPath("userData", path.join(app.getPath("appData"), identity.userData))
 app.setName(identity.name)
 // Windows shows notifications and groups the taskbar button under the installer shortcut's id, electron-builder's appId.
 if (process.platform === "win32") {
-	app.setAppUserModelId("io.filen.desktop")
+	app.setAppUserModelId(BUILD.appId)
 }
 
 const SCHEME_PRIVILEGES = {
@@ -527,8 +534,9 @@ const migration = createMigration({
 	},
 	// The old client's generated rclone remote: the account's keys, merely obscured.
 	removeRcloneConfig: () => rm(path.join(userDataPath, "rclone", "rclone.conf"), { force: true }),
-	// Development has its own userData beside a real installation's, so only a packaged app deletes the old logs.
-	removeLegacyLogs: () => (app.isPackaged ? removeTree(legacyLogsDir(userDataPath)) : Promise.resolve()),
+	// Development and the test build have their own userData beside a real installation's, so only the packaged release
+	// deletes the old logs.
+	removeLegacyLogs: () => (app.isPackaged && BUILD.legacyData ? removeTree(legacyLogsDir(userDataPath)) : Promise.resolve()),
 	earlyPurge: () => earlyPurge,
 	vault: sessionVault,
 	lock: {
@@ -1340,6 +1348,7 @@ const mountsService = createMountsService({
 	credentialsFor: credentialStoreFor,
 	mountsDir: userId => path.join(mountsRoot, userId),
 	logFile: path.join(userDataPath, "logs", "rclone.log"),
+	mountName: identity.name,
 	binary: rclone?.binary ?? null,
 	fuse: {
 		status: () => fuseStatus(fuseContext),
@@ -1381,8 +1390,9 @@ const fileProviderContext: FileProviderAddonContext = {
 }
 let fileProviderSupport: boolean | undefined
 
+// Never in a build whose identity cannot have its own extension and helper registration (desktopVariant.ts).
 function fileProviderSupported(): boolean {
-	return (fileProviderSupport ??= fileProviderSupportedOn(fileProviderContext))
+	return (fileProviderSupport ??= BUILD.fileProvider && fileProviderSupportedOn(fileProviderContext))
 }
 
 const fileProviderStore = createFileProviderStore(
@@ -1633,10 +1643,10 @@ function currentPrefs() {
 	return prefs?.get() ?? DEFAULT_PREFS
 }
 
-// The Finder extension reads the Transfers card's files-at-once cap from the app group; only a packaged app has the
-// extension and the group's entitlement.
+// The Finder extension reads the Transfers card's files-at-once cap from the app group; only a packaged app of a build
+// with the extension has it and the group's entitlement.
 const filesAtOnceFile =
-	PLATFORM === "darwin" && app.isPackaged
+	PLATFORM === "darwin" && app.isPackaged && BUILD.fileProvider
 		? createFilesAtOnceFile({
 				file: atomicFile(path.join(macAppGroupDir(app.getPath("home")), FILES_AT_ONCE_FILE_NAME)),
 				ensureDir: async () => {
@@ -2778,7 +2788,8 @@ async function applyLaunchAtLogin(enabled: boolean): Promise<void> {
 
 	if (PLATFORM === "linux") {
 		await setAutostart(
-			autostartFile(process.env["XDG_CONFIG_HOME"], app.getPath("home")),
+			autostartFile(process.env["XDG_CONFIG_HOME"], app.getPath("home"), BUILD.desktopName),
+			BUILD.productName,
 			// An AppImage runs from a temporary mount; the image itself is what must start.
 			enabled ? [process.env["APPIMAGE"] ?? process.execPath, HIDDEN_ARG] : null
 		)
@@ -3477,7 +3488,8 @@ if (!instanceLock.held) {
 	// First and on its own, so neither startup nor a renderer can hold it back.
 	app.whenReady()
 		.then(() => {
-			if (app.isPackaged) {
+			// A build without updates has no feed: its updater never starts.
+			if (app.isPackaged && BUILD.updates) {
 				const testFeed = testUpdateFeed(process.env["FILEN_DESKTOP_TEST_UPDATE_FEED"])
 
 				// What the tray and the page last heard: a change of the waiting update may remind.

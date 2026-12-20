@@ -89,10 +89,11 @@ describe("drive letters", () => {
 	})
 
 	it("defaults to X, else the next free letter down", () => {
-		expect(defaultMountPoint("C:\\Users\\u", "win32", ["D", "E", "X"])).toBe("X")
-		expect(defaultMountPoint("C:\\Users\\u", "win32", ["D", "E"])).toBe("E")
-		expect(defaultMountPoint("C:\\Users\\u", "win32", ["A", "C"])).toBeNull()
-		expect(defaultMountPoint("/Users/u", "darwin", [])).toBe("/Users/u/Filen")
+		expect(defaultMountPoint("C:\\Users\\u", "win32", ["D", "E", "X"], "Filen")).toBe("X")
+		expect(defaultMountPoint("C:\\Users\\u", "win32", ["D", "E"], "Filen")).toBe("E")
+		expect(defaultMountPoint("C:\\Users\\u", "win32", ["A", "C"], "Filen")).toBeNull()
+		expect(defaultMountPoint("/Users/u", "darwin", [], "Filen")).toBe("/Users/u/Filen")
+		expect(defaultMountPoint("/home/u", "linux", [], "Filen Test")).toBe("/home/u/Filen Test")
 	})
 
 	it("configured mount points for the sync guard", () => {

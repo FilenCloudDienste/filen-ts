@@ -119,6 +119,7 @@ async function setup(
 		credentialsFor: () => credentials,
 		mountsDir: () => mountsDir,
 		logFile: null,
+		mountName: "Filen",
 		binary: options.binary === false ? null : { path: "/opt/filen/rclone", sha256: null },
 		fuse: {
 			status: () => Promise.resolve(fuse.status),
