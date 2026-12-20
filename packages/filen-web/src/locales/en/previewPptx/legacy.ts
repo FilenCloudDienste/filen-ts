@@ -7,24 +7,39 @@ export const previewPptxLegacy = {
 	previewPptxLegacyViewOnlySaveAs: "PowerPoint 97–2003 presentation. It can be viewed here; save it as .pptx to get a copy you can edit.",
 	/** Presentation viewer — accessible name of the note about the legacy PowerPoint 97–2003 format */
 	previewPptxLegacyLabel: "Legacy format",
-	/** Presentation viewer — button in the legacy note and confirm button: save a PowerPoint 97–2003 deck as a .pptx copy next to it */
+	/** Presentation viewer — button in the legacy note: save a PowerPoint 97–2003 deck as a .pptx file next to it (the first save of a session asks first) */
 	previewPptxSaveAsPptx: "Save as .pptx",
-	/** Presentation viewer — the Save as .pptx confirm dialog's title */
-	previewPptxSaveAsPptxTitle: "Save as .pptx?",
-	/** Presentation viewer — as previewPptxSaveAsPptx, for a deck whose copy is a macro-enabled .pptm (it keeps the deck's VBA project) */
+	/** Presentation viewer — button in the legacy note, as previewPptxSaveAsPptx, for a deck whose new file is a macro-enabled .pptm (it keeps the deck's VBA project) */
 	previewPptxSaveAsPptm: "Save as .pptm",
-	/** Presentation viewer — as previewPptxSaveAsPptxTitle, for a deck whose copy is a macro-enabled .pptm */
-	previewPptxSaveAsPptmTitle: "Save as .pptm?",
-	/** Presentation viewer — the Save as .pptx confirm dialog's body */
-	previewPptxSaveAsPptxBody: "A copy in the current PowerPoint format is saved next to this file and opened. This file stays as it is.",
-	/** Presentation viewer — the Save as .pptx confirm dialog, added for a deck opened with its password */
-	previewPptxSaveAsPptxPassword: "The copy is protected with the same password.",
+	/** Presentation viewer — title of the dialog before the first save of a PowerPoint 97–2003 deck in a session: the format can't be written, so it is saved in the current one */
+	previewPptxLegacySaveTitle: "Save in the current PowerPoint format?",
+	/** Presentation viewer — the first-save dialog's body: why the deck is saved as a new file; {{from}} is the deck's extension (ppt, pps or pot), {{to}} the new file's (pptx, or pptm when it keeps the deck's macros) */
+	previewPptxLegacySaveBody:
+		"PowerPoint 97–2003 (.{{from}}) files can't be written here, so this presentation is saved as PowerPoint (.{{to}}).",
+	/** Presentation viewer — the first-save dialog's body, after previewPptxLegacySaveBody: what each of its two buttons does; {{from}} and {{to}} as there */
+	previewPptxLegacySaveChoices:
+		"Save as new keeps the .{{from}} file and saves the new file next to it, which then opens. Replace does the same and moves the .{{from}} file to the Trash once the new file is saved.",
+	/** Presentation viewer — the first-save dialog's body in place of previewPptxLegacySaveChoices where only Save as new is offered; {{from}} as in previewPptxLegacySaveBody */
+	previewPptxLegacySaveKeepOnly: "The .{{from}} file is kept, and the new file is saved next to it.",
+	/** Presentation viewer — the first-save dialog's main button: save a new file next to the deck and keep the deck; {{to}} is the new file's extension */
+	previewPptxLegacySaveKeep: "Save as new .{{to}}",
+	/** Presentation viewer — the first-save dialog's other button: save the new file, then move the deck to the Trash; {{from}} and {{to}} as in previewPptxLegacySaveBody */
+	previewPptxLegacySaveReplace: "Replace the .{{from}} with .{{to}}",
+	/** Toast — after Replace in the first-save dialog: the new file was saved and opened, but the original deck could not be moved to the Trash (it is still there) */
+	previewPptxLegacyReplaceTrashFailed: "The new file was saved, but the original couldn't be moved to the Trash.",
+	/** Presentation viewer — the first-save dialog and the dialog after the save, added for a deck opened with its password */
+	previewPptxSaveAsPptxPassword: "The new file is protected with the same password.",
 	/** Presentation viewer — toast, and the title of the dialog listing what the copy holds differently, after Save as .pptx; {{name}} is the new file's name */
 	previewPptxSavedAsPptx: "Saved as {{name}}",
 	/** Presentation viewer — the dialog after Save as .pptx: heading of the list of what the copy holds differently from the original */
 	previewPptxSavedDifferently: "Kept differently in the copy:",
 	/** Presentation viewer — the dialog after Save as .pptx: button that opens the saved copy */
 	previewPptxOpenCopy: "Open the copy",
+	/** Presentation viewer — the dialog after Replace in the first-save dialog, when the copy holds something differently: button that closes it and leaves the original deck where it is (not moved to the Trash) */
+	previewPptxKeepOriginal: "Keep the original",
+	/** Presentation viewer — the dialog after Replace in the first-save dialog, when the copy holds something differently: what its two buttons do (previewPptxOpenCopy, previewPptxKeepOriginal) */
+	previewPptxSavedReplaceChoice:
+		"Open the copy opens it and moves the original to the Trash. Keep the original leaves the original where it is, next to the copy.",
 	/** Presentation viewer — toast when Save as .pptx failed */
 	previewPptxSaveAsPptxFailed: "This presentation could not be saved as .pptx",
 	/** Save as .pptx — kept differently: embedded objects that are linked, are controls or are damaged; the copy shows their pictures where they have one */

@@ -168,6 +168,10 @@ export interface SavedPresentationCopy {
 	readonly differently: readonly string[]
 	readonly protected: boolean
 	readonly open: ((item: DriveItem) => void) | undefined
+	// The copy replaces the deck: Open the copy opens it and then runs this; any other close keeps the original and
+	// runs keepOriginal.
+	readonly replace?: (() => void) | undefined
+	readonly keepOriginal?: (() => void) | undefined
 }
 
 let shownCopy: SavedPresentationCopy | null = null
@@ -204,12 +208,19 @@ const FAILED_KEYS: Readonly<Record<PresentationTarget, PreviewKey>> = {
 }
 
 // Writes the copy, uploads it beside the deck and tells what became of it: a toast on failure; a copy that holds
-// something differently (or, `always`, any copy) in the dialog, else opened at once. Resolves once told; never rejects.
+// something differently (or, `always`, any copy) in the dialog, else opened at once. `replace` runs on the original
+// only once the copy is uploaded and opened (with a dialog, once the copy is opened from it; closing it otherwise runs
+// `keepOriginal` instead). Resolves to whether the copy was uploaded; never rejects.
 export async function saveConvertedCopy(
 	copy: LegacySaveCopy,
 	target: PresentationTarget,
-	options: { readonly always?: boolean; readonly failedKey?: PreviewKey } = {}
-): Promise<void> {
+	options: {
+		readonly always?: boolean
+		readonly failedKey?: PreviewKey
+		readonly replace?: (original: DriveItem) => Promise<void>
+		readonly keepOriginal?: () => void
+	} = {}
+): Promise<boolean> {
 	const failedKey = options.failedKey ?? FAILED_KEYS[target]
 	const written = await readPackage(copy.session, target).catch((e: unknown) => {
 		log.error("presentation", `Save as .${target} failed`, e)
@@ -220,7 +231,7 @@ export async function saveConvertedCopy(
 	if (written === null) {
 		toast.error(i18n.t(`preview:${failedKey}`))
 
-		return
+		return false
 	}
 
 	const { report } = written
@@ -233,16 +244,27 @@ export async function saveConvertedCopy(
 	if (outcome.status === "error") {
 		toast.error(outcome.dto === null ? i18n.t(`preview:${failedKey}`) : errorLabel(outcome.dto))
 
-		return
+		return false
 	}
+
+	const { replace } = options
+	// The original goes only once the copy can take its place on screen.
+	const replaceOriginal =
+		replace === undefined || copy.onOpenFile === undefined
+			? undefined
+			: (): void => {
+					void replace(copy.item)
+				}
 
 	const differently = conversionLossLines(report, (key, count) => i18n.t(`preview:${key}`, { count }))
 
 	if (differently.length === 0 && options.always !== true) {
 		toast.success(i18n.t("preview:previewPptxSavedAsPptx", { name: outcome.name }))
+		// The copy takes the original's place on screen before the original goes.
 		copy.onOpenFile?.(outcome.item)
+		replaceOriginal?.()
 
-		return
+		return true
 	}
 
 	showSavedCopy({
@@ -251,8 +273,12 @@ export async function saveConvertedCopy(
 		name: outcome.name,
 		differently,
 		protected: copy.encrypted && target === "pptx",
-		open: copy.onOpenFile
+		open: copy.onOpenFile,
+		replace: replaceOriginal,
+		keepOriginal: replaceOriginal === undefined ? undefined : options.keepOriginal
 	})
+
+	return true
 }
 
 // A deck opened for a conversion alone (no window rendered, view-only): what its open answered.

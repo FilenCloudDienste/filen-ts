@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react"
 import { useTranslation } from "react-i18next"
 import { useLatestRef } from "@/lib/useLatestRef"
+import { LegacySaveKeyContext, type LegacySaveKey } from "@/features/presentation/lib/legacySave"
 import { Dialog as DialogPrimitive } from "@base-ui/react/dialog"
 import {
 	XIcon,
@@ -94,7 +95,7 @@ import {
 import { IMAGE_EDITOR_ACTIONS, PREVIEW_OVERLAY_ACTIONS, type PreviewOverlayAction } from "@/features/preview/lib/keymap"
 import { imageOverlayKey } from "@/features/preview/imageEdit/lib/keys"
 import { isImeKeydown, matchesCombo } from "@filen/shared/keymap"
-import { isRecordingCombo, useBindings, type ActionDef } from "@/lib/keymap/registry"
+import { comboFor, isRecordingCombo, useBindings, type ActionDef } from "@/lib/keymap/registry"
 import { bindingOf } from "@/lib/keymap/bindingOf"
 import { isMacPlatform } from "@/lib/keymap/kbd.logic"
 import { dropPreviewBuffer, setPreviewDirty, usePreviewUnsavedGuardStore } from "@/features/preview/store/usePreviewUnsavedGuard"
@@ -233,6 +234,8 @@ export function PreviewOverlay({
 	const docxRef = useRef<DocxSaveSource | null>(null)
 	// The presentation editor's: a save its worker streams to the upload over a port (the deck is never whole here).
 	const presentationRef = useRef<PresentationSaveSource | null>(null)
+	// A PowerPoint 97–2003 deck's Save as .pptx, which the save key runs while the deck is on screen (legacyView.tsx).
+	const legacySaveRef: LegacySaveKey = useRef(null)
 	// The image viewer's <img>, whose decoded pixels the image editor starts from; and the open image editor's export
 	// (what a save writes) and commands (the header's Revert).
 	const imageRef = useRef<HTMLImageElement | null>(null)
@@ -294,8 +297,8 @@ export function PreviewOverlay({
 	// The slot on screen's pinned renderer and save format (slotPin), and the document it was taken for.
 	const [pinned, setPinned] = useState<PinnedSlot | null>(null)
 	// Single-slot (unlike `saved` above): keyed to the CURRENT pager slot only, so navigating away and
-	// back can forget an earlier slot's lock (accepted — the guarded failure re-asserts on the next
-	// failed save). Mirrors mobile parity's "a failed save locks the file read-only" rule; cleared by a
+	// back can forget an earlier slot's lock (the guarded failure re-asserts on the next failed save).
+	// As on mobile, a failed save locks the file read-only; cleared by a
 	// fresh item or a fresh overlay mount, never by an effect.
 	const [lockedReadOnly, setLockedReadOnly] = useState<{ forUuid: string } | null>(null)
 	// What the slot's text viewer reports (TextState): text a save would change keeps the slot read-only until the
@@ -974,6 +977,14 @@ export function PreviewOverlay({
 				return
 			}
 
+			const legacySave = legacySaveRef.current
+
+			if (legacySave !== null) {
+				if (!isAnyMenuOpen() && !saveBlocked) legacySave()
+
+				return
+			}
+
 			performSave()
 		},
 		IN_EDITORS_AND_FIELDS,
@@ -1023,9 +1034,11 @@ export function PreviewOverlay({
 
 			keyboardEvent.preventDefault()
 
+			// A legacy deck's save key saves it as .pptx instead (preview.save); any other Download key still downloads it.
 			if (
 				editable ||
 				anyEditing ||
+				(legacySaveRef.current !== null && matchesCombo(keyboardEvent, comboFor("preview.save"), isMacPlatform())) ||
 				keyboardEvent.repeat ||
 				isAnyMenuOpen() ||
 				driveItem === undefined ||
@@ -1690,54 +1703,56 @@ export function PreviewOverlay({
 														item={driveItem}
 														asText={asText}
 														render={() => (
-															<PreviewReplaceContext value={replaceInSlot}>
-																<PasswordDraftContext value={passwordDraft.draft}>
-																	<PreviewBody
-																		item={driveItem}
-																		variant={variant}
-																		category={pin?.category}
-																		documentKey={currentDocumentKey}
-																		editable={slotWritable}
-																		renamedReadOnly={renamedReadOnly}
-																		neverEditable={
-																			!ownsWritableFile(driveItem, variant) ||
-																			isViewOnlyPdf(driveItem)
-																		}
-																		locked={saving}
-																		onDirtyChange={setPreviewDirty}
-																		readAs={readAs}
-																		onTextState={state => {
-																			if (rawDriveItem !== undefined) {
-																				const forUuid = rawDriveItem.data.uuid
+															<LegacySaveKeyContext value={legacySaveRef}>
+																<PreviewReplaceContext value={replaceInSlot}>
+																	<PasswordDraftContext value={passwordDraft.draft}>
+																		<PreviewBody
+																			item={driveItem}
+																			variant={variant}
+																			category={pin?.category}
+																			documentKey={currentDocumentKey}
+																			editable={slotWritable}
+																			renamedReadOnly={renamedReadOnly}
+																			neverEditable={
+																				!ownsWritableFile(driveItem, variant) ||
+																				isViewOnlyPdf(driveItem)
+																			}
+																			locked={saving}
+																			onDirtyChange={setPreviewDirty}
+																			readAs={readAs}
+																			onTextState={state => {
+																				if (rawDriveItem !== undefined) {
+																					const forUuid = rawDriveItem.data.uuid
 
-																				setTextState(current =>
-																					current?.forUuid === forUuid &&
-																					current.writable === state.writable &&
-																					current.encoding === state.encoding &&
-																					current.readEncoding === state.readEncoding
-																						? current
-																						: { ...state, forUuid }
-																				)
-																			}
-																		}}
-																		contentRef={contentRef}
-																		spreadsheetRef={spreadsheetRef}
-																		docxRef={docxRef}
-																		presentationRef={presentationRef}
-																		imageRef={imageRef}
-																		imagePageRef={imagePageRef}
-																		onSave={() => performSaveRef.current()}
-																		requestSave={() => requestSaveRef.current()}
-																		onAutosave={() => performSaveRef.current(true)}
-																		canSaveCopy={canSaveCopyBeside(driveItem, variant)}
-																		onOpenFile={opened => {
-																			if (rawDriveItem !== undefined) {
-																				commitSaved(rawDriveItem.data.uuid, opened)
-																			}
-																		}}
-																	/>
-																</PasswordDraftContext>
-															</PreviewReplaceContext>
+																					setTextState(current =>
+																						current?.forUuid === forUuid &&
+																						current.writable === state.writable &&
+																						current.encoding === state.encoding &&
+																						current.readEncoding === state.readEncoding
+																							? current
+																							: { ...state, forUuid }
+																					)
+																				}
+																			}}
+																			contentRef={contentRef}
+																			spreadsheetRef={spreadsheetRef}
+																			docxRef={docxRef}
+																			presentationRef={presentationRef}
+																			imageRef={imageRef}
+																			imagePageRef={imagePageRef}
+																			onSave={() => performSaveRef.current()}
+																			requestSave={() => requestSaveRef.current()}
+																			onAutosave={() => performSaveRef.current(true)}
+																			canSaveCopy={canSaveCopyBeside(driveItem, variant)}
+																			onOpenFile={opened => {
+																				if (rawDriveItem !== undefined) {
+																					commitSaved(rawDriveItem.data.uuid, opened)
+																				}
+																			}}
+																		/>
+																	</PasswordDraftContext>
+																</PreviewReplaceContext>
+															</LegacySaveKeyContext>
 														)}
 													/>
 												</SlideshowSlot>

@@ -428,7 +428,7 @@ describe("the presentation File menu's Download as", () => {
 
 		expect(uploads).toEqual([{ bytes, extension: "pptx" }])
 		expect(toasts.loading).toEqual(["Saving a copy…"])
-		expect(dialog.textContent).toContain("The copy is protected with the same password.")
+		expect(dialog.textContent).toContain("The new file is protected with the same password.")
 		expect(
 			within(dialog)
 				.getAllByRole("listitem")

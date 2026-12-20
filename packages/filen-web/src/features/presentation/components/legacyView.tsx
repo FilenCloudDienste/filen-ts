@@ -1,9 +1,10 @@
-import { useState } from "react"
+import { useContext, useEffect, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { FileClockIcon } from "lucide-react"
 import type { Format } from "@filen/office/core/presentation"
 import type { PresentationSessionApi } from "@filen/office/dom/presentation"
 import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
+import { pendingGuardedOpenChange } from "@/components/dialogs/dismissal.logic"
 import {
 	AlertDialog,
 	AlertDialogAction,
@@ -15,8 +16,17 @@ import {
 	AlertDialogTitle
 } from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
+import { Spinner } from "@/components/ui/spinner"
 import type { DriveItem } from "@/features/drive/lib/item"
+import {
+	LegacySaveKeyContext,
+	legacyExtension,
+	legacySaveChoice,
+	saveLegacyDeck,
+	type LegacySaveChoice
+} from "@/features/presentation/lib/legacySave"
 import { saveConvertedCopy, showSavedCopy, useSavedCopy, type PresentationTarget } from "@/features/presentation/lib/presentationConvert"
+import { useLatestRef } from "@/lib/useLatestRef"
 
 // The read-only face of a PowerPoint 97–2003 deck (.ppt, .pps, .pot): the presentation viewer shows it as it shows any
 // deck (the worker converted it to a pptx it reads), with this bar under the command bar saying it is the legacy
@@ -24,9 +34,13 @@ import { saveConvertedCopy, showSavedCopy, useSavedCopy, type PresentationTarget
 // is never editable: isEditablePresentationExtension). Where a copy may be saved beside the file, the bar offers Save as
 // .pptx and Save as .odp (not for a deck opened with its password: an OpenDocument copy could not keep it): the worker
 // writes a fresh package (a .pptx sealed with the deck's password when it has one) to a port, the copy is uploaded next
-// to the file (the docx Save as path) and opened. A copy that holds something differently is listed in a dialog that
-// stays until it is closed, with the copy opened from there only. The dialog is also where the File menu's Save a copy
-// of a deck viewed only (Strict, signed, protected from changes) tells what it saved: every deck surface mounts it.
+// to the file (the docx Save as path) and opened. No 97–2003 writer exists, so the first Save as .pptx of a session
+// asks whether the original stays beside the new file or is replaced by it (moved to the Trash once the new file is
+// uploaded and opened); the answer holds for the rest of the session (lib/legacySave.ts). A copy that holds something
+// differently is listed in a dialog that stays until it is closed, with the copy opened from there only; a pending
+// replace happens only from its Open the copy, any other close keeps the original. The dialog is also where the File
+// menu's Save a copy of a deck viewed only (Strict, signed, protected from changes) tells what it saved: every deck
+// surface mounts it.
 
 // A copy may be saved beside the deck: its drive file and session, and where the copy opens.
 export interface LegacySaveCopy {
@@ -40,15 +54,28 @@ export interface LegacySaveCopy {
 function SavedCopyDialog({ session }: { session: PresentationSessionApi | undefined }) {
 	const { t } = useTranslation(["preview", "common"])
 	const saved = useSavedCopy(session)
-	const close = (): void => {
+	const replacing = saved?.replace !== undefined
+	// A copy that replaces the deck: Open the copy opens it and lets the original go; any other close keeps both.
+	const close = (openCopy: boolean): void => {
 		showSavedCopy(null)
+
+		if (saved === null) return
+
+		if (openCopy) {
+			saved.open?.(saved.item)
+			saved.replace?.()
+
+			return
+		}
+
+		saved.keepOriginal?.()
 	}
 
 	return (
 		<AlertDialog
 			open={saved !== null}
 			onOpenChange={open => {
-				if (!open) close()
+				if (!open) close(false)
 			}}
 		>
 			<AlertDialogContent>
@@ -79,19 +106,99 @@ function SavedCopyDialog({ session }: { session: PresentationSessionApi | undefi
 						))}
 					</ul>
 				)}
+				{replacing ? <p className="text-sm text-muted-foreground">{t("previewPptxSavedReplaceChoice")}</p> : null}
 				<AlertDialogFooter>
-					<AlertDialogCancel autoFocus={saved?.open === undefined}>{t("common:close")}</AlertDialogCancel>
+					<AlertDialogCancel autoFocus={saved?.open === undefined}>
+						{t(replacing ? "previewPptxKeepOriginal" : "common:close")}
+					</AlertDialogCancel>
 					{saved?.open === undefined ? null : (
 						<AlertDialogAction
 							autoFocus
 							onClick={() => {
-								saved.open?.(saved.item)
-								close()
+								close(true)
 							}}
 						>
 							{t("previewPptxOpenCopy")}
 						</AlertDialogAction>
 					)}
+				</AlertDialogFooter>
+			</AlertDialogContent>
+		</AlertDialog>
+	)
+}
+
+// The first save's question: the deck in its legacy format (`from`) cannot be written, so it is saved as `to`, kept
+// beside the original or replacing it (`canReplace`: only where the new file opens in its place). Cancel leaves both
+// untouched and asks again next time.
+function LegacySaveDialog({
+	open,
+	pending,
+	from,
+	to,
+	encrypted,
+	canReplace,
+	onOpenChange,
+	onChoose
+}: {
+	open: boolean
+	pending: boolean
+	from: string
+	to: string
+	encrypted: boolean
+	canReplace: boolean
+	onOpenChange: (open: boolean) => void
+	onChoose: (choice: LegacySaveChoice) => void
+}) {
+	const { t } = useTranslation(["preview", "common"])
+	// The button the running save came from, which shows its spinner.
+	const [chosen, setChosen] = useState<LegacySaveChoice>("keep")
+	const choose = (choice: LegacySaveChoice): void => {
+		if (pending) return
+
+		setChosen(choice)
+		onChoose(choice)
+	}
+
+	return (
+		<AlertDialog
+			open={open}
+			onOpenChange={pendingGuardedOpenChange(pending, onOpenChange)}
+		>
+			<AlertDialogContent>
+				<AlertDialogHeader>
+					<AlertDialogTitle>{t("previewPptxLegacySaveTitle")}</AlertDialogTitle>
+					<AlertDialogDescription>
+						{[
+							t("previewPptxLegacySaveBody", { from, to }),
+							t(canReplace ? "previewPptxLegacySaveChoices" : "previewPptxLegacySaveKeepOnly", { from, to }),
+							...(encrypted ? [t("previewPptxSaveAsPptxPassword")] : [])
+						].join(" ")}
+					</AlertDialogDescription>
+				</AlertDialogHeader>
+				<AlertDialogFooter>
+					<AlertDialogCancel disabled={pending}>{t("common:cancel")}</AlertDialogCancel>
+					{canReplace ? (
+						<AlertDialogAction
+							variant="outline"
+							disabled={pending}
+							onClick={() => {
+								choose("replace")
+							}}
+						>
+							{pending && chosen === "replace" && <Spinner data-icon="inline-start" />}
+							{t("previewPptxLegacySaveReplace", { from, to })}
+						</AlertDialogAction>
+					) : null}
+					<AlertDialogAction
+						autoFocus
+						disabled={pending}
+						onClick={() => {
+							choose("keep")
+						}}
+					>
+						{pending && chosen === "keep" && <Spinner data-icon="inline-start" />}
+						{t("previewPptxLegacySaveKeep", { to })}
+					</AlertDialogAction>
 				</AlertDialogFooter>
 			</AlertDialogContent>
 		</AlertDialog>
@@ -114,14 +221,51 @@ export function LegacyPresentationBar({
 	// The confirm dialog keeps its words while it closes.
 	const [shown, setShown] = useState<PresentationTarget>("pptx")
 	const dialog = <SavedCopyDialog session={saveCopy?.session} />
-
-	if (format !== "ppt") return saveCopy === undefined ? null : dialog
-
+	const save = (run: () => Promise<unknown>): void => {
+		setSaving(true)
+		void run().finally(() => {
+			setSaving(false)
+			setAsked(null)
+		})
+	}
 	const ask = (target: PresentationTarget): void => {
+		const remembered = saveCopy === undefined || target !== "pptx" ? undefined : legacySaveChoice(saveCopy.session)
+
+		// The session's first save answered the question for the rest of it.
+		if (saveCopy !== undefined && remembered !== undefined) {
+			save(() => saveLegacyDeck(saveCopy, remembered))
+
+			return
+		}
+
 		setShown(target)
 		setAsked(target)
 	}
-	const pptx = shown === "pptx"
+	// The host's save key is Save as .pptx here, once: not while a question is open or a save runs.
+	const saveFromKey = useLatestRef((): void => {
+		if (asked !== null || saving) return
+
+		ask("pptx")
+	})
+	const saveKeyRef = useContext(LegacySaveKeyContext)
+	const keyed = format === "ppt" && saveCopy !== undefined
+
+	useEffect(() => {
+		if (saveKeyRef === null || !keyed) return
+
+		const run = (): void => {
+			saveFromKey.current()
+		}
+
+		saveKeyRef.current = run
+
+		return () => {
+			if (saveKeyRef.current === run) saveKeyRef.current = null
+		}
+	}, [saveKeyRef, keyed, saveFromKey])
+
+	if (format !== "ppt") return saveCopy === undefined ? null : dialog
+
 	const pptm = copyExtension === "pptm"
 
 	return (
@@ -167,33 +311,32 @@ export function LegacyPresentationBar({
 							</Button>
 						)}
 					</div>
-					<ConfirmDialog
-						open={asked !== null}
+					<LegacySaveDialog
+						open={asked !== null && shown === "pptx"}
 						pending={saving}
-						title={t(
-							pptx ? (pptm ? "previewPptxSaveAsPptmTitle" : "previewPptxSaveAsPptxTitle") : "previewPptxConvertSaveAsOdpTitle"
-						)}
-						body={
-							pptx
-								? [
-										t("previewPptxSaveAsPptxBody"),
-										...(saveCopy.encrypted ? [t("previewPptxSaveAsPptxPassword")] : [])
-									].join(" ")
-								: t("previewPptxConvertSaveAsOdpBody")
-						}
-						confirmLabel={t(pptx ? (pptm ? "previewPptxSaveAsPptm" : "previewPptxSaveAsPptx") : "previewPptxConvertSaveAsOdp")}
+						from={legacyExtension(saveCopy.item)}
+						to={pptm ? "pptm" : "pptx"}
+						encrypted={saveCopy.encrypted}
+						canReplace={saveCopy.onOpenFile !== undefined}
+						onOpenChange={open => {
+							if (!open) setAsked(null)
+						}}
+						onChoose={choice => {
+							save(() => saveLegacyDeck(saveCopy, choice))
+						}}
+					/>
+					<ConfirmDialog
+						open={asked !== null && shown === "odp"}
+						pending={saving}
+						title={t("previewPptxConvertSaveAsOdpTitle")}
+						body={t("previewPptxConvertSaveAsOdpBody")}
+						confirmLabel={t("previewPptxConvertSaveAsOdp")}
 						cancelLabel={t("common:cancel")}
 						onOpenChange={open => {
 							if (!open) setAsked(null)
 						}}
 						onConfirm={() => {
-							if (asked === null) return
-
-							setSaving(true)
-							void saveConvertedCopy(saveCopy, asked).finally(() => {
-								setSaving(false)
-								setAsked(null)
-							})
+							save(() => saveConvertedCopy(saveCopy, "odp"))
 						}}
 					/>
 					{dialog}
