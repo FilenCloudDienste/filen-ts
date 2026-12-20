@@ -205,7 +205,7 @@ function legacyAnon(item: DriveItem): string {
 	return cap === null || base.data.size <= cap ? "previewable" : "too-large"
 }
 
-// Changed on purpose since (W6 §3.10): video, audio and RAW entries open at any size, their viewer deciding by the
+// Video, audio and RAW entries open at any size, their viewer deciding by the
 // entry's access kind.
 const ENTRY_BY_ACCESS: ReadonlySet<PreviewCategory> = new Set(["video", "audio", "rawImage"])
 

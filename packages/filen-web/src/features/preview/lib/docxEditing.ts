@@ -176,7 +176,7 @@ export interface DocxSaveSnapshot {
 	commit: () => void
 	// Time spent writing and checking the file (ms), for the log.
 	elapsedMs: number
-	// Edited blocks the writer could not write as edited, written as they were last saved (decision 5): how
+	// Edited blocks the writer could not write as edited, written as they were last saved: how
 	// many, and their edited text (the user may keep it; an undo after the save brings it back too).
 	// `reverted`: how many the editor took back in commit() (0 until then; fewer when some were edited
 	// while the file was stored, which keep those edits, unsaved).

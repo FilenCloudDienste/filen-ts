@@ -9,7 +9,7 @@ import { CORPUS_DIR } from "./corpusDir"
 import { adapterMeasurers, data, layout, model, MM, type PointSpec } from "./smartartFixtures"
 import { budget, cpuMs } from "./timing"
 
-// A whole SmartArt relayout (plan §1.12 smartartPerf: 30 nodes within 60 ms of worker CPU): the data part parsed,
+// A whole SmartArt relayout (30 nodes within 60 ms of worker CPU): the data part parsed,
 // the layout expanded and laid out with text fitted through the slide text adapter, the drawing emitted and read
 // back as model shapes. On our own cycle and hierarchy definitions, and on a connector-routed snake as PowerPoint
 // embeds it.

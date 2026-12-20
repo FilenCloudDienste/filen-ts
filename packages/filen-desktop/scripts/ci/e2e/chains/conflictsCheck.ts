@@ -37,33 +37,33 @@ import {
 	type Chain
 } from "./common.ts"
 
-// P12: conflicts and held deletions through the Issues tab, on N, in the two-way pair (proving C3 and C5).
-//   seed        gap4/ (two keep files, three bulk files, thirty held files) is part of the pair's tree on N-1, so it
+// P12: conflicts and held deletions through the Issues tab, on N, in the two-way pair.
+//   seed        conflicts/ (two keep files, three bulk files, thirty held files) is part of the pair's tree on N-1, so it
 //               uploads during convergence and both sides track it
-//   hold        the cloud's gap4/held purged while the pair runs: more deletions than the engine's guard lets through
+//   hold        the cloud's conflicts/held purged while the pair runs: more deletions than the engine's guard lets through
 //               (max(10, 0.5 x tracked) per pass; ~50 tracked), so the pass holds them (exceededThreshold). The Issues
 //               tab lists held deletions from the last pass, and a paused pair runs none: the hold comes first
 //   edits       then the pair paused, the keep and bulk files edited on disk and in the cloud; a dry run (sync.plan) is
 //               the barrier: five conflicts and the held deletions, exceededThreshold
-//   approve     while paused: the page says the approval applies on resume, Approve off (C5)
+//   approve     while paused: the page says the approval applies on resume, Approve off
 //   resume      the resumed pass applies the approved batch (the held files go to the pair's bin) and holds the five
 //               conflicts
 //   resolve     keep-local with Keep this device's, keep-cloud with Keep the cloud's (the toast names the bin path), the
-//               three bulk files with Keep both for all (C3)
-//   restore     a second batch (gap4/restore, thirty files written on this device while the pair runs) uploads; its
+//               three bulk files with Keep both for all
+//   restore     a second batch (conflicts/restore, thirty files written on this device while the pair runs) uploads; its
 //               cloud copy purged, the pass holds it over the guard (exceededThreshold); Keep them through the Issues
-//               tab puts it back in the cloud from this device's copy and the hold clears (C1)
+//               tab puts it back in the cloud from this device's copy and the hold clears
 //   end state   disk, cloud and bin byte for byte (the bin's day bucket within a day of now), every issue count 0, and
 //               the pair's activity since P12 began holding only what these steps make
 
-export const GAP4_DIR = "gap4"
-const KEEP_LOCAL = `${GAP4_DIR}/keep-local.txt`
-const KEEP_CLOUD = `${GAP4_DIR}/keep-cloud.txt`
-const BULK = [1, 2, 3].map(index => `${GAP4_DIR}/bulk-${String(index)}.txt`)
-const HELD_DIR = `${GAP4_DIR}/held`
+export const CONFLICTS_DIR = "conflicts"
+const KEEP_LOCAL = `${CONFLICTS_DIR}/keep-local.txt`
+const KEEP_CLOUD = `${CONFLICTS_DIR}/keep-cloud.txt`
+const BULK = [1, 2, 3].map(index => `${CONFLICTS_DIR}/bulk-${String(index)}.txt`)
+const HELD_DIR = `${CONFLICTS_DIR}/held`
 export const HELD = Array.from({ length: 30 }, (_, index) => `${HELD_DIR}/h${String(index + 1).padStart(2, "0")}.txt`)
 const CONFLICTS = [KEEP_LOCAL, KEEP_CLOUD, ...BULK]
-const RESTORE_DIR = `${GAP4_DIR}/restore`
+const RESTORE_DIR = `${CONFLICTS_DIR}/restore`
 // Written on N after the first batch went, so they never count toward the first hold's guard.
 export const RESTORE = Array.from({ length: 30 }, (_, index) => `${RESTORE_DIR}/r${String(index + 1).padStart(2, "0")}.txt`)
 
@@ -110,23 +110,23 @@ export async function heldDryRun(
 }
 
 function seedBytes(relPath: string): Buffer {
-	return seededBytes(`gap4/seed/${relPath}`, 700)
+	return seededBytes(`conflicts/seed/${relPath}`, 700)
 }
 
 export function restoreBytes(relPath: string): Buffer {
-	return seededBytes(`gap4/restore/${relPath}`, 900)
+	return seededBytes(`conflicts/restore/${relPath}`, 900)
 }
 
 // The edits while paused: each side's bytes differ from the seed and from each other (different sizes too).
 export function localEdit(relPath: string): Buffer {
-	return seededBytes(`gap4/local/${relPath}`, 1100)
+	return seededBytes(`conflicts/local/${relPath}`, 1100)
 }
 
 export function cloudEdit(relPath: string): Buffer {
-	return seededBytes(`gap4/cloud/${relPath}`, 1300)
+	return seededBytes(`conflicts/cloud/${relPath}`, 1300)
 }
 
-// Adds gap4/ to the pair's tree before N-1 writes it.
+// Adds conflicts/ to the pair's tree before N-1 writes it.
 export function seedConflictsCheck(tree: Tree): void {
 	for (const relPath of [...CONFLICTS, ...HELD]) {
 		tree.files.set(relPath, seedBytes(relPath))
@@ -140,8 +140,8 @@ export function keptAside(relPath: string): string {
 	return `${relPath.slice(0, relPath.length - ext.length)}.old${ext}`
 }
 
-// What both sides hold under gap4/ at the end: keep-local this device's edit, keep-cloud the cloud's, each bulk file the
-// cloud's beside this device's as its copy, the restored batch; gap4/held gone.
+// What both sides hold under conflicts/ at the end: keep-local this device's edit, keep-cloud the cloud's, each bulk file the
+// cloud's beside this device's as its copy, the restored batch; conflicts/held gone.
 export function expectedSides(): Snapshot {
 	const files = new Map<string, Buffer>([
 		...RESTORE.map((relPath): [string, Buffer] => [relPath, restoreBytes(relPath)]),
@@ -170,7 +170,7 @@ export function binPathParts(binPath: string): { day: string; relPath: string } 
 	return at < 0 || day === undefined || parts.length < at + 3 ? null : { day, relPath: parts.slice(at + 2).join("/") }
 }
 
-// What the bin holds under gap4/ at the end: this device's keep-cloud edit in its day's bucket (`keepCloudDay`) and the
+// What the bin holds under conflicts/ at the end: this device's keep-cloud edit in its day's bucket (`keepCloudDay`) and the
 // thirty held files with their seed bytes in the bucket of the pass that applied them (`heldDay`).
 export function expectedBin(keepCloudDay: string, heldDay: string): Snapshot {
 	const bin: Snapshot = new Map()
@@ -282,7 +282,7 @@ export async function runConflictsCheck(chain: Chain, options: ConflictsCheckOpt
 
 	try {
 		const held = await check(
-			"P12 a pass holds the deletions of the purged gap4/held (over the guard); paused, both sides edited, a dry run shows five conflicts and the hold",
+			"P12 a pass holds the deletions of the purged conflicts/held (over the guard); paused, both sides edited, a dry run shows five conflicts and the hold",
 			async () => {
 				const purged = moment(chain)
 
@@ -298,7 +298,7 @@ export async function runConflictsCheck(chain: Chain, options: ConflictsCheckOpt
 					writeFileSync(local(relPath), localEdit(relPath))
 				}
 
-				const edits = path.join(work, "gap4-cloud-edits")
+				const edits = path.join(work, "conflicts-cloud-edits")
 
 				mkdirSync(edits, { recursive: true })
 				await Promise.all(
@@ -325,7 +325,7 @@ export async function runConflictsCheck(chain: Chain, options: ConflictsCheckOpt
 			return
 		}
 
-		const approved = await check("P12 approving the held deletions while paused says it applies on resume (C5)", async () => {
+		const approved = await check("P12 approving the held deletions while paused says it applies on resume", async () => {
 			const shown = await ui(() => approveHeldThroughIssues(page(), pair.name, true, SETUP_TIMEOUT_MS))
 
 			if (!existsSync(local(HELD_DIR))) {
@@ -401,7 +401,7 @@ export async function runConflictsCheck(chain: Chain, options: ConflictsCheckOpt
 			return `toast "${toast}"`
 		})
 
-		await check(`P12 the three bulk conflicts resolved with ${syncText("conflictsKeepAllBoth")} (C3)`, async () => {
+		await check(`P12 the three bulk conflicts resolved with ${syncText("conflictsKeepAllBoth")}`, async () => {
 			const toast = await ui(() => resolveAllThroughIssues(page(), pair.name, "keepBoth", BULK.length, SETUP_TIMEOUT_MS))
 			const want = syncCount("conflictsKeptAllBoth", BULK.length)
 
@@ -458,7 +458,7 @@ export async function runConflictsCheck(chain: Chain, options: ConflictsCheckOpt
 		)
 
 		if (restoreHeld) {
-			const restored = await check(`P12 ${syncText("heldRestore")} through the Issues tab (C1)`, async () => {
+			const restored = await check(`P12 ${syncText("heldRestore")} through the Issues tab`, async () => {
 				const toast = await ui(() => restoreHeldThroughIssues(page(), pair.name, SETUP_TIMEOUT_MS))
 
 				return `toast "${toast}"`
@@ -517,12 +517,12 @@ export async function runConflictsCheck(chain: Chain, options: ConflictsCheckOpt
 				const remote = await cloudSnapshot(cloud, options.cloudDir, work)
 
 				return [
-					...diffSnapshots(want, under(await chain.snapshotOf(pair.name), GAP4_DIR), { identity: false }).map(
+					...diffSnapshots(want, under(await chain.snapshotOf(pair.name), CONFLICTS_DIR), { identity: false }).map(
 						line => `disk ${line}`
 					),
 					...(remote === null
 						? [`cloud ${options.cloudDir} is gone`]
-						: diffSnapshots(want, under(remote, GAP4_DIR), { identity: false }).map(line => `cloud ${line}`))
+						: diffSnapshots(want, under(remote, CONFLICTS_DIR), { identity: false }).map(line => `cloud ${line}`))
 				]
 			}
 
@@ -541,7 +541,7 @@ export async function runConflictsCheck(chain: Chain, options: ConflictsCheckOpt
 				{ pollMs: 15_000, describe: () => differing.join("; ") }
 			)
 
-			const bin = under(await localSnapshot(path.join(pair.localRoot, BIN_DIR)), GAP4_DIR, true)
+			const bin = under(await localSnapshot(path.join(pair.localRoot, BIN_DIR)), CONFLICTS_DIR, true)
 			const days = binDays(Date.now())
 			const heldDay = [...bin.keys()].find(relPath => relPath.endsWith(`/${HELD_DIR}`))?.split("/")[0]
 			const cloudCopy: { day: string } | null = keepCloudBin

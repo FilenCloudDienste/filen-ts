@@ -151,7 +151,7 @@ async function expectTrackedOnce(page: Page, composing: string, committed: strin
 test("in a table cell: one tracked insertion", async ({ page }) => {
 	const cspViolations = trackCspViolations(page)
 
-	await openDocument(page, "docx-edit", "w3-tables.docx")
+	await openDocument(page, "docx-edit", "docx-tables.docx")
 	await trackChanges(page)
 	await caretAtEndOf(page, "B1")
 
@@ -187,7 +187,7 @@ test("in a footnote and an endnote: one tracked insertion each", async ({ page }
 })
 
 test("in a comment's reply field: the reply's text, no change of the document", async ({ page }) => {
-	await openDocument(page, "docx-edit", "w3-comments.docx")
+	await openDocument(page, "docx-edit", "docx-comments.docx")
 	await trackChanges(page)
 
 	const balloon = page.locator("article[data-balloon^='c:']").first()
@@ -210,6 +210,6 @@ test("in a comment's reply field: the reply's text, no change of the document", 
 	// Nothing in the document was changed while tracking.
 	await ribbonTab(page, preview.previewOfficeRibbonTabReview)
 	await expect(await ribbonButton(page, page, preview.previewDocxRibbonChanges, preview.previewDocxNextChange)).toBeDisabled()
-	await pageText(page, DOCX_FIXTURE_TEXT["w3-comments.docx"]).click()
+	await pageText(page, DOCX_FIXTURE_TEXT["docx-comments.docx"]).click()
 	await closeDiscarding(page)
 })

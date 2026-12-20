@@ -135,10 +135,10 @@ function makeDeletedEvent(noteUuid: string): NoteSocketEvent {
 }
 
 // ---------------------------------------------------------------------------
-// Tests — #42 selectedNotes purge on remote Deleted
+// Tests — selectedNotes purge on remote Deleted
 // ---------------------------------------------------------------------------
 
-describe("handleNoteEvent — #42 selectedNotes ghost purge on Deleted", () => {
+describe("handleNoteEvent — selectedNotes ghost purge on Deleted", () => {
 	beforeEach(() => {
 		capturedQueryUpdaters.length = 0
 		capturedStoreUpdaters.length = 0

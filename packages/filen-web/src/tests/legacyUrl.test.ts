@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import { legacyUrlTarget } from "@/lib/legacyUrl.logic"
 import { inspectRouteLink } from "@/features/publicLinks/lib/format.logic"
 
-// Every URL an earlier form of the app handed out, against where it opens now (docs/web-routes-audit.md, Part C).
+// Every URL an earlier form of the app handed out, against where it opens now.
 // `fragment` is what stays after "#" in the new URL: only ever a public link's key or a reset token.
 
 const UUID = "11111111-2222-4333-8444-555555555555"
@@ -29,7 +29,6 @@ function fragmentOf(target: string | null): string | null {
 }
 
 interface Row {
-	audit: string
 	old: string
 	target: string
 	fragment?: string
@@ -37,100 +36,99 @@ interface Row {
 
 // The previous web app's hash routes.
 const HASH_ROWS: readonly Row[] = [
-	{ audit: "A1", old: "#/", target: "/" },
-	{ audit: "A2", old: "#/login", target: "/login" },
-	{ audit: "A3", old: "#/login?planId=30", target: "/settings/plans/30" },
-	{ audit: "A3", old: "#/login?planId=abc", target: "/settings/plans" },
-	{ audit: "A4", old: "#/register", target: "/register" },
-	{ audit: "A4", old: "#/register?ref=abc", target: "/register" },
-	{ audit: "A5", old: `#/reset/${TOKEN}`, target: `/reset#${TOKEN}`, fragment: TOKEN },
-	{ audit: "A6", old: `#/d/${UUID}%23${KEY_HEX}`, target: `/f/${UUID}#${KEY_HEX}`, fragment: KEY_HEX },
-	{ audit: "A6", old: `#/d/${UUID}#${KEY_RAW}`, target: `/f/${UUID}#${KEY_RAW}`, fragment: KEY_RAW },
+	{ old: "#/", target: "/" },
+	{ old: "#/login", target: "/login" },
+	{ old: "#/login?planId=30", target: "/settings/plans/30" },
+	{ old: "#/login?planId=abc", target: "/settings/plans" },
+	{ old: "#/register", target: "/register" },
+	{ old: "#/register?ref=abc", target: "/register" },
+	{ old: `#/reset/${TOKEN}`, target: `/reset#${TOKEN}`, fragment: TOKEN },
+	{ old: `#/d/${UUID}%23${KEY_HEX}`, target: `/f/${UUID}#${KEY_HEX}`, fragment: KEY_HEX },
+	{ old: `#/d/${UUID}#${KEY_RAW}`, target: `/f/${UUID}#${KEY_RAW}`, fragment: KEY_RAW },
 	{
-		audit: "A7",
 		old: `#/d/${UUID}%23${KEY_HEX}?embed=true&theme=dark&color=ff0000&hidePreview=true&chatEmbed=true`,
 		target: `/f/${UUID}#${KEY_HEX}`,
 		fragment: KEY_HEX
 	},
-	{ audit: "A8", old: `#/f/${UUID}%23${KEY_HEX}`, target: `/d/${UUID}#${KEY_HEX}`, fragment: KEY_HEX },
-	{ audit: "A8", old: `#/F/${UUID.toUpperCase()}%23${KEY_RAW}`, target: `/d/${UUID}#${KEY_RAW}`, fragment: KEY_RAW },
-	{ audit: "A9", old: `#/f/${UUID}#${KEY_HEX}?embed=true&theme=light`, target: `/d/${UUID}#${KEY_HEX}`, fragment: KEY_HEX },
-	{ audit: "A6", old: `#/d/${UUID}%23${KEY_HEX_V3}`, target: `/f/${UUID}#${KEY_HEX_V3}`, fragment: KEY_HEX_V3 },
-	{ audit: "A6", old: `#/d/${UUID}%23${KEY_RAW}`, target: `/f/${UUID}#${KEY_RAW}`, fragment: KEY_RAW },
+	{ old: `#/f/${UUID}%23${KEY_HEX}`, target: `/d/${UUID}#${KEY_HEX}`, fragment: KEY_HEX },
+	{ old: `#/F/${UUID.toUpperCase()}%23${KEY_RAW}`, target: `/d/${UUID}#${KEY_RAW}`, fragment: KEY_RAW },
+	{ old: `#/f/${UUID}#${KEY_HEX}?embed=true&theme=light`, target: `/d/${UUID}#${KEY_HEX}`, fragment: KEY_HEX },
+	{ old: `#/d/${UUID}%23${KEY_HEX_V3}`, target: `/f/${UUID}#${KEY_HEX_V3}`, fragment: KEY_HEX_V3 },
+	{ old: `#/d/${UUID}%23${KEY_RAW}`, target: `/f/${UUID}#${KEY_RAW}`, fragment: KEY_RAW },
 	// Keyless: the link page reports it as incomplete.
-	{ audit: "A6 keyless", old: `#/d/${UUID}`, target: `/f/${UUID}` },
-	{ audit: "A6 keyless", old: `#/d/${UUID}/`, target: `/f/${UUID}` },
-	{ audit: "A6 keyless", old: `#/d/${UUID}%23`, target: `/f/${UUID}` },
-	{ audit: "A6 keyless", old: `#/d/${UUID}#`, target: `/f/${UUID}` },
-	{ audit: "A6 keyless", old: `#/d/${UUID}%23?embed=true`, target: `/f/${UUID}` },
-	{ audit: "A8 keyless", old: `#/f/${UUID}`, target: `/d/${UUID}` },
-	{ audit: "A8 keyless", old: `#/f/${UUID}/`, target: `/d/${UUID}` },
-	{ audit: "A8 keyless", old: `#/f/${UUID}.`, target: `/d/${UUID}` },
+	{ old: `#/d/${UUID}`, target: `/f/${UUID}` },
+	{ old: `#/d/${UUID}/`, target: `/f/${UUID}` },
+	{ old: `#/d/${UUID}%23`, target: `/f/${UUID}` },
+	{ old: `#/d/${UUID}#`, target: `/f/${UUID}` },
+	{ old: `#/d/${UUID}%23?embed=true`, target: `/f/${UUID}` },
+	{ old: `#/f/${UUID}`, target: `/d/${UUID}` },
+	{ old: `#/f/${UUID}/`, target: `/d/${UUID}` },
+	{ old: `#/f/${UUID}.`, target: `/d/${UUID}` },
 	// An autolinker's trailing punctuation.
 	...[".", ",", ";", ":", "!", ")", "/", ").", "..."].flatMap(punctuation => [
-		{ audit: "A6 punctuation", old: `#/d/${UUID}%23${KEY_HEX}${punctuation}`, target: `/f/${UUID}#${KEY_HEX}`, fragment: KEY_HEX },
-		{ audit: "A8 punctuation", old: `#/f/${UUID}#${KEY_RAW}${punctuation}`, target: `/d/${UUID}#${KEY_RAW}`, fragment: KEY_RAW }
+		{ old: `#/d/${UUID}%23${KEY_HEX}${punctuation}`, target: `/f/${UUID}#${KEY_HEX}`, fragment: KEY_HEX },
+		{ old: `#/f/${UUID}#${KEY_RAW}${punctuation}`, target: `/d/${UUID}#${KEY_RAW}`, fragment: KEY_RAW }
 	]),
-	{ audit: "A10", old: "#/drive", target: "/drive" },
-	{ audit: "A10", old: `#/drive/${UUID}`, target: "/drive" },
-	{ audit: "A10", old: `#/drive/${UUID}/${UUID_B}/${UUID_C}`, target: `/drive/${UUID_B}/${UUID_C}` },
-	{ audit: "A10", old: `#/drive/${UUID}/${UUID_B.toUpperCase()}`, target: `/drive/${UUID_B}` },
-	{ audit: "A11", old: "#/drive/recents", target: "/recents" },
-	{ audit: "A12", old: "#/drive/favorites", target: "/favorites" },
-	{ audit: "A12", old: `#/drive/favorites/${UUID_B}/${UUID_C}`, target: `/drive/${UUID_B}/${UUID_C}` },
-	{ audit: "A13", old: "#/drive/trash", target: "/trash" },
-	{ audit: "A14", old: "#/drive/shared-in", target: "/shared-in" },
-	{ audit: "A14", old: `#/drive/shared-in/${UUID_B}`, target: `/shared-in/${UUID_B}` },
-	{ audit: "A15", old: "#/drive/shared-out", target: "/shared-out" },
-	{ audit: "A15", old: `#/drive/shared-out/${UUID_B}/${UUID_C}`, target: `/shared-out/${UUID_B}/${UUID_C}` },
-	{ audit: "A16", old: "#/drive/links", target: "/links" },
-	{ audit: "A16", old: `#/drive/links/${UUID_B}`, target: `/drive/${UUID_B}` },
-	{ audit: "A17", old: "#/notes", target: "/notes" },
-	{ audit: "A18", old: `#/notes/${UUID}`, target: `/notes/${UUID}` },
-	{ audit: "A19", old: "#/chats", target: "/chats" },
-	{ audit: "A20", old: `#/chats/${UUID}`, target: `/chats/${UUID}` },
-	{ audit: "A21", old: "#/contacts/online", target: "/contacts/contacts" },
-	{ audit: "A22", old: "#/contacts/all", target: "/contacts/all" },
-	{ audit: "A23", old: "#/contacts/offline", target: "/contacts/contacts" },
-	{ audit: "A24", old: "#/contacts/in", target: "/contacts/requests" },
-	{ audit: "A25", old: "#/contacts/out", target: "/contacts/pending" },
-	{ audit: "A26", old: "#/contacts/blocked", target: "/contacts/blocked" },
-	{ audit: "A21-A26", old: "#/contacts", target: "/contacts/all" },
-	{ audit: "A27", old: "#/settings/general", target: "/settings/appearance" },
-	{ audit: "A28", old: "#/settings/account", target: "/settings/account" },
-	{ audit: "A29", old: "#/settings/security", target: "/settings/security" },
-	{ audit: "A30", old: "#/settings/subscriptions", target: "/settings/billing" },
-	{ audit: "A31", old: "#/settings/invoices", target: "/settings/billing" },
-	{ audit: "A32", old: "#/settings/plans", target: "/settings/plans" },
-	{ audit: "A33", old: "#/settings/plans?id=27", target: "/settings/plans/27" },
-	{ audit: "A33", old: "#/settings/plans?id=-3", target: "/settings/plans" },
-	{ audit: "A33", old: "#/settings/plans?id=99999999999999999999", target: "/settings/plans" },
-	{ audit: "A34", old: "#/settings/events", target: "/settings/events" },
-	{ audit: "A35", old: "#/settings/invite", target: "/settings/billing" },
-	{ audit: "A27-A35", old: "#/settings", target: "/settings" },
-	{ audit: "A36", old: "#/mounts/network-drive", target: "/mounts/drive" },
-	{ audit: "A37", old: "#/mounts/webdav", target: "/mounts/webdav" },
-	{ audit: "A38", old: "#/mounts/s3", target: "/mounts/s3" },
-	{ audit: "A36-A38", old: "#/mounts", target: "/mounts" },
-	{ audit: "A39", old: "#/syncs", target: "/sync" },
-	{ audit: "A40", old: `#/syncs/${UUID}`, target: "/sync" },
-	{ audit: "A41", old: "#/terminal", target: "/" },
-	{ audit: "trailing slash", old: "#/notes/", target: "/notes" }
+	{ old: "#/drive", target: "/drive" },
+	{ old: `#/drive/${UUID}`, target: "/drive" },
+	{ old: `#/drive/${UUID}/${UUID_B}/${UUID_C}`, target: `/drive/${UUID_B}/${UUID_C}` },
+	{ old: `#/drive/${UUID}/${UUID_B.toUpperCase()}`, target: `/drive/${UUID_B}` },
+	{ old: "#/drive/recents", target: "/recents" },
+	{ old: "#/drive/favorites", target: "/favorites" },
+	{ old: `#/drive/favorites/${UUID_B}/${UUID_C}`, target: `/drive/${UUID_B}/${UUID_C}` },
+	{ old: "#/drive/trash", target: "/trash" },
+	{ old: "#/drive/shared-in", target: "/shared-in" },
+	{ old: `#/drive/shared-in/${UUID_B}`, target: `/shared-in/${UUID_B}` },
+	{ old: "#/drive/shared-out", target: "/shared-out" },
+	{ old: `#/drive/shared-out/${UUID_B}/${UUID_C}`, target: `/shared-out/${UUID_B}/${UUID_C}` },
+	{ old: "#/drive/links", target: "/links" },
+	{ old: `#/drive/links/${UUID_B}`, target: `/drive/${UUID_B}` },
+	{ old: "#/notes", target: "/notes" },
+	{ old: `#/notes/${UUID}`, target: `/notes/${UUID}` },
+	{ old: "#/chats", target: "/chats" },
+	{ old: `#/chats/${UUID}`, target: `/chats/${UUID}` },
+	{ old: "#/contacts/online", target: "/contacts/contacts" },
+	{ old: "#/contacts/all", target: "/contacts/all" },
+	{ old: "#/contacts/offline", target: "/contacts/contacts" },
+	{ old: "#/contacts/in", target: "/contacts/requests" },
+	{ old: "#/contacts/out", target: "/contacts/pending" },
+	{ old: "#/contacts/blocked", target: "/contacts/blocked" },
+	{ old: "#/contacts", target: "/contacts/all" },
+	{ old: "#/settings/general", target: "/settings/appearance" },
+	{ old: "#/settings/account", target: "/settings/account" },
+	{ old: "#/settings/security", target: "/settings/security" },
+	{ old: "#/settings/subscriptions", target: "/settings/billing" },
+	{ old: "#/settings/invoices", target: "/settings/billing" },
+	{ old: "#/settings/plans", target: "/settings/plans" },
+	{ old: "#/settings/plans?id=27", target: "/settings/plans/27" },
+	{ old: "#/settings/plans?id=-3", target: "/settings/plans" },
+	{ old: "#/settings/plans?id=99999999999999999999", target: "/settings/plans" },
+	{ old: "#/settings/events", target: "/settings/events" },
+	{ old: "#/settings/invite", target: "/settings/billing" },
+	{ old: "#/settings", target: "/settings" },
+	{ old: "#/mounts/network-drive", target: "/mounts/drive" },
+	{ old: "#/mounts/webdav", target: "/mounts/webdav" },
+	{ old: "#/mounts/s3", target: "/mounts/s3" },
+	{ old: "#/mounts", target: "/mounts" },
+	{ old: "#/syncs", target: "/sync" },
+	{ old: `#/syncs/${UUID}`, target: "/sync" },
+	{ old: "#/terminal", target: "/" },
+	{ old: "#/notes/", target: "/notes" }
 ]
 
 // The search-param forms of the four pages whose param moved into the path.
 const MOVED_PARAM_ROWS: readonly (Row & { pathname: string })[] = [
-	{ audit: "D contacts", old: "?section=blocked", pathname: "/contacts", target: "/contacts/blocked" },
-	{ audit: "D contacts", old: "?section=all", pathname: "/contacts", target: "/contacts/all" },
-	{ audit: "D playlists", old: `?playlist=${UUID}`, pathname: "/playlists", target: `/playlists/${UUID}` },
-	{ audit: "D playlists", old: `?playlist=${UUID.toUpperCase()}`, pathname: "/playlists", target: `/playlists/${UUID}` },
-	{ audit: "D sync", old: "?tab=issues", pathname: "/sync/12", target: "/sync/12/issues" },
-	{ audit: "D sync", old: "?tab=settings", pathname: "/sync/0", target: "/sync/0/settings" },
-	{ audit: "D plans", old: "?plan=27", pathname: "/settings/plans", target: "/settings/plans/27" }
+	{ old: "?section=blocked", pathname: "/contacts", target: "/contacts/blocked" },
+	{ old: "?section=all", pathname: "/contacts", target: "/contacts/all" },
+	{ old: `?playlist=${UUID}`, pathname: "/playlists", target: `/playlists/${UUID}` },
+	{ old: `?playlist=${UUID.toUpperCase()}`, pathname: "/playlists", target: `/playlists/${UUID}` },
+	{ old: "?tab=issues", pathname: "/sync/12", target: "/sync/12/issues" },
+	{ old: "?tab=settings", pathname: "/sync/0", target: "/sync/0/settings" },
+	{ old: "?plan=27", pathname: "/settings/plans", target: "/settings/plans/27" }
 ]
 
 describe("legacyUrlTarget: the previous web app's hash routes", () => {
-	it.each(HASH_ROWS)("$audit $old → $target", ({ old, target, fragment }) => {
+	it.each(HASH_ROWS)("$old → $target", ({ old, target, fragment }) => {
 		const result = hashTarget(old)
 
 		expect(result).toBe(target)
@@ -141,7 +139,7 @@ describe("legacyUrlTarget: the previous web app's hash routes", () => {
 		expect(result?.startsWith("//")).toBe(false)
 	})
 
-	it.each(HASH_ROWS)("$audit: rewriting the result again changes nothing", ({ old }) => {
+	it.each(HASH_ROWS)("$old: rewriting the result again changes nothing", ({ old }) => {
 		const once = hashTarget(old)
 
 		expect(once).not.toBeNull()

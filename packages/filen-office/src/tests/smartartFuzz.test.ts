@@ -5,7 +5,7 @@ import { budget, cpuMs } from "./timing"
 import { data, layout, model, MM, run, type PointSpec } from "./smartartFixtures"
 import { rng } from "./mulberry32"
 
-// Hostile and random layout definitions and data models: every SmartArt budget (plan §1.12: points, layout nodes,
+// Hostile and random layout definitions and data models: every SmartArt budget (points, layout nodes,
 // forEach nesting, constraint passes, rule steps) either refuses with a typed SmartArtError or bounds the work, and
 // whatever lays out has finite boxes.
 

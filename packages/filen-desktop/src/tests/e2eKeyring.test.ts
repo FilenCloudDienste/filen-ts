@@ -231,7 +231,7 @@ describe("chain K's synthetic 3.x profile", () => {
 	})
 })
 
-describe("chain K's expectations against B1", () => {
+describe("chain K's expectations against the import", () => {
 	for (const keychain of ["memory", "probe-rejected", "encrypt-rejected"] as const) {
 		it(`holds the import uncounted while the keyring is ${keychain}, then completes it and keeps the lock usable`, async () => {
 			const files = disk()

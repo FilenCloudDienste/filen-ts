@@ -78,7 +78,7 @@ function ForegroundService() {
 
 		// (Re)arm the foreground service for an active transfer. Idempotent: no-ops when there is
 		// nothing to protect, a start is already in flight, or the service is already running. The
-		// pendingStart controller is cleared once the attempt settles (TC-10) — so a start that was
+		// pendingStart controller is cleared once the attempt settles — so a start that was
 		// rejected because the app was backgrounded (Android 12+ forbids background FGS starts) can be
 		// retried by the AppState→active handler below, where the start is allowed.
 		const attemptStart = (snapshot: TransferProgressSnapshot): void => {
@@ -141,7 +141,7 @@ function ForegroundService() {
 
 		const unsubscribe = useTransfersStore.subscribe(handle)
 
-		// TC-10: a transfer can begin while the app is backgrounded-but-alive (reconnect/foreground-
+		// A transfer can begin while the app is backgrounded-but-alive (reconnect/foreground-
 		// transition kicks camera-upload + offline sync, which enqueue transfers). The 0→>0 edge above
 		// then calls start() from the background, where Android rejects it — and the edge never fires
 		// again. On return to the foreground, retry start() for any still-active, not-yet-running transfer.

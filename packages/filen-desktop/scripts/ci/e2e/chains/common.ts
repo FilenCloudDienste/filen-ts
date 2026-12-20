@@ -599,7 +599,7 @@ export function ok<T>(what: string, result: DesktopSyncResult<T> | DesktopMounts
 	return result.value
 }
 
-// Every path below `root` with its size, sorted; for the owner's review of what stays behind.
+// Every path below `root` with its size, sorted; to show what stays behind.
 export function inventory(root: string): string {
 	const lines: string[] = []
 	const walk = (dir: string) => {

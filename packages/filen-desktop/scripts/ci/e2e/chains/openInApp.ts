@@ -50,7 +50,7 @@ import {
 //   O7  the sign-out, the chain's last step, with an edit not saved (its file trashed again): main's confirm answered
 //       Sign out anyway, the edit in <Downloads>/Filen unsaved edits
 // The confirm before opening an executable is main's own message box and is not driven here: no executable is opened
-// (a manual release-checklist row). Linux is not planned: the runners have no default app for xdg-open.
+// (it stays a manual check before release). Linux is not planned: the runners have no default app for xdg-open.
 
 export interface OpenInAppOptions {
 	target: Target

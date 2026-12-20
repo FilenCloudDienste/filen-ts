@@ -696,7 +696,7 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 	// and is not started again while it is held. It asks the helper to hold the root should it stay: listed in File
 	// Explorer, but no other program downloads its files. For changed files not all on disk, which only the session can
 	// still fetch, the session stays in the helper, which keeps uploading the root's changes; for any other failure it
-	// goes at once, as the owner chose, and the root waits unserved.
+	// goes at once, and the root waits unserved.
 	async function switchOffOrHold(windows: NonNullable<FileProviderDeps["windows"]>, userId: string, asked: boolean): Promise<void> {
 		if (!asked) {
 			await deps.store.setEnabled(userId, false).catch((error: unknown) => {

@@ -292,7 +292,7 @@ describe("upsertDriveItem", () => {
 // would fail `pnpm run typecheck` (no adapter/stripper exists anywhere, by design — see the worker's
 // own comment on this). Runtime toleration of the extra own fields crossing the wasm boundary is a
 // separate, already-verified concern (no serde deny_unknown_fields); confirming it against a live
-// authed call is deferred to QA, since this environment has no session to log in with.
+// authed call is out of scope here: tests run without a session.
 describe("DriveItem.data assignability to the plain SDK shapes the worker's action ops declare", () => {
 	it("a narrowed directory's data satisfies Dir with no adapter", () => {
 		const item = narrowItem(mockDir())

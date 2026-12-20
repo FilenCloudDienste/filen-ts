@@ -63,7 +63,7 @@
 # 7-day wait for the wipe. No sign-in and no cloud: every launch of N runs behind the offline block, on a D-Bus session
 # and Secret Service of its own.
 #
-# Gap 6 (scripts/ci/e2e/chains/realWorld.ts), chain P on linux-x64-deb, win-x64-nsis and mac-arm64-dmg: a remoteToLocal
+# Real-world pairs (scripts/ci/e2e/chains/realWorld.ts), chain P on linux-x64-deb, win-x64-nsis and mac-arm64-dmg: a remoteToLocal
 # pair pulls the permanent scale tree (filen-desktop-e2e-fixtures/scale-v1.<time>, the generation its manifest names,
 # about 8,500 entries, outside the swept root), which job `session` and the sweep check against its manifest once a
 # run (unseeded: a warning) and input `scale_reseed` writes anew as a new generation, run alone;
@@ -76,7 +76,7 @@
 # and a release back over the window write and upload nothing, an in-app move still works, the drops carry the
 # download mark, the transfers feed and screen list the drag. While scripts/ci/e2ePlan.ts DEEP_TRIAL lists it, it runs
 # only in a custom deep dispatch naming it in `scenarios` and the entries in `formats` (macOS needs `signed`); nightly
-# and release once DEEP_READY does. Wayland stays a manual release-checklist row.
+# and release once DEEP_READY does. Wayland is checked by hand.
 #
 # Chain O (scenario openinapp, scripts/ci/e2e/chains/openInApp.ts) on win-x64, win-arm64 and mac-arm64: N installed
 # alone and seeded with the handed session (no login), a file seeded through rclone opened in its default app through

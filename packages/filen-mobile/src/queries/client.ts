@@ -327,7 +327,7 @@ export class QueryPersisterKv {
 	}
 
 	public async restore(): Promise<void> {
-		// Once per instance (audit B2b, 2026-06-11): setup() can run more than once in a
+		// Once per instance: setup() can run more than once in a
 		// process. The buffer leads the disk by up to the persist debounce, so re-reading
 		// rows here would overwrite newer in-memory entries with stale disk state. A failed
 		// restore leaves the flag unset so the next setup() retries; logout ends in a full

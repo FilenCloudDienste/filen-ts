@@ -4,7 +4,7 @@ import type { ColorModel, Deck, ListStyle, ParaProps, Run, RunProps, ShapeNode, 
 import type { TableTextStyle } from "../render/services"
 import type { ColorResolver } from "./color"
 
-// Text properties resolved along the inheritance chain (MS-OI29500 §2.1.1127; plan §1.3): level by level and
+// Text properties resolved along the inheritance chain (MS-OI29500 §2.1.1127): level by level and
 // property by property, the nearest level that writes a property wins. core/presentation/inherit.ts decides which
 // list styles and body properties the chain holds for a shape and owns the merges; this module orders them for a
 // body, so the renderer, the editor's layoutText and the tests resolve a body the same way.

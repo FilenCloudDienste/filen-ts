@@ -230,7 +230,7 @@ function removeSettledTransfer(
 
 	;(awaitExternal ? awaitExternal() : Promise.resolve())
 		.catch(err => {
-			// TC-07: a rejecting external-completion fence (camera-upload / Android MediaStore) must NOT
+			// A rejecting external-completion fence (camera-upload / Android MediaStore) must NOT
 			// block the mandatory store removal in the .then() below — otherwise the transfer is stranded
 			// as a zombie row with a never-stopping speed interval (and, on Android, a foreground-service
 			// notification that never clears). Swallow it (logged) and fall through to the removal.
@@ -402,7 +402,7 @@ function createTransferSession(
 		},
 		// wrapAbortSignalForSdk allocates a uniffi (Rust Arc-backed) ManagedAbortSignal that must be released
 		// explicitly, and its `new ManagedAbortController()` can throw under memory pressure. Arm the disposal
-		// defer() BEFORE that allocation, or an early throw leaks the composite handles created above (TC-08).
+		// defer() BEFORE that allocation, or an early throw leaks the composite handles created above.
 		// Returns the allocator; whatever it allocated is disposed with the rest.
 		armDisposal: (defer: (fn: () => void) => void): (() => ReturnType<typeof wrapAbortSignalForSdk>) => {
 			let wrappedAbortSignal: ReturnType<typeof wrapAbortSignalForSdk> | null = null
@@ -469,7 +469,7 @@ export type DownloadParams = {
 	// re-downloads via the SDK. Used by the offline standalone self-heal, whose destination IS the
 	// offline file's own path: the shortcut resolves the source (offline.getLocalFile) to that SAME
 	// path, then the branch deletes the destination and copies the now-deleted file onto itself —
-	// destroying the bytes the heal exists to replace (TC-04). Defaults to false.
+	// destroying the bytes the heal exists to replace. Defaults to false.
 	bypassCache?: boolean
 	// When true, a FILE download is one the user waits on (Android's Open with): the SDK runs it ahead of bulk
 	// transfers and outside the files-at-once cap. Defaults to false.
@@ -872,7 +872,7 @@ export async function uploadCore(
 	// classifier every drive row uses. Anything the real gate accepts passes this one — an image
 	// only qualifies there with the flag set, and a video only by its preview type.
 	if (canMakeThumbnail || getPreviewType(uploadedFileName, uploadedMime) === "video") {
-		// TC-02: thumbnail generation runs AFTER the run() above settles, but run()'s finally already
+		// Thumbnail generation runs AFTER the run() above settles, but run()'s finally already
 		// disposed compositeAbortSignal — and createCompositeAbortSignal.dispose() detaches its parent
 		// listeners, so the disposed composite can never transition to aborted again (the thumbnail would
 		// be uncancellable). Build a FRESH composite of the still-live parents (global cancelAll + the
@@ -1127,7 +1127,7 @@ export async function downloadCore(
 		session.register(defer, "downloadFile", () => succeededDownloadFile)
 
 		const cachedOrOfflineFile = await run(async () => {
-			// TC-04: the offline self-heal's destination IS the offline file's own path, which the cache
+			// The offline self-heal's destination IS the offline file's own path, which the cache
 			// shortcut resolves the source to — skip the shortcut entirely and re-download fresh.
 			if (bypassCache) {
 				return null

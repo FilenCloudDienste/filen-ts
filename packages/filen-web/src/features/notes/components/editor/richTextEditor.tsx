@@ -121,7 +121,7 @@ export function RichTextEditor({ note, controller }: { note: Note; controller: N
 
 	usePublishNoteDocument(note, transform.host)
 
-	// #40 enforcement: re-apply read-only when the prop flips (the editor only mounts writable today, but
+	// Re-apply read-only when the prop flips (the editor only mounts writable today, but
 	// this keeps a mid-session flip from ever accepting edits that would wedge sync).
 	useEffect(() => {
 		const quill = quillRef.current
@@ -155,7 +155,7 @@ export function RichTextEditor({ note, controller }: { note: Note; controller: N
 		quillRef.current = quill
 		transform.attach(quill)
 
-		// #39 gate: propagate only Quill-source "user" edits (typing/paste/dictation/autocomplete). The
+		// Propagate only Quill-source "user" edits (typing/paste/dictation/autocomplete). The
 		// silent seed paste below never reaches onChange.
 		quill.on("text-change", (_delta, _oldContent, source) => {
 			pullFormats(quill, lastRangeRef, setFormats)
@@ -170,7 +170,7 @@ export function RichTextEditor({ note, controller }: { note: Note; controller: N
 		})
 
 		// Sanitize-before-seed, pasted "silent" so it never propagates (richText/dom.tsx). Never focus a
-		// read-only editor (#40) — web does not autofocus at all, so there is no caret placement to guard.
+		// read-only editor — web does not autofocus at all, so there is no caret placement to guard.
 		seedRichEditor(quill, seedRef.current)
 	}, [t, onChangeRef, transform])
 

@@ -137,7 +137,7 @@ test("archive entry: Download as PDF from the viewer, every page the viewer coun
 
 test.describe("editor", () => {
 	test("comment balloons: a named comments landmark, every control in a balloon named", async ({ page }) => {
-		await openInEditor(page, "docx-edit", "w3-comments.docx")
+		await openInEditor(page, "docx-edit", "docx-comments.docx")
 
 		const column = page.getByRole("complementary", { name: preview.previewDocxComments })
 		const balloon = page.locator("article[data-balloon^='c:']").first()
@@ -173,7 +173,7 @@ test.describe("editor", () => {
 	})
 
 	test("field chip: a named toolbar of named buttons", async ({ page }) => {
-		await openInEditor(page, "docx-edit", "w3-toc.docx")
+		await openInEditor(page, "docx-edit", "docx-toc.docx")
 		await pageText(page, "No table of contents entries found.").click()
 
 		const chip = page.getByRole("toolbar", { name: preview.previewDocxFieldChip })
@@ -183,7 +183,7 @@ test.describe("editor", () => {
 	})
 
 	test("content control popovers: a named list of options, a labelled date field", async ({ page }) => {
-		await openInEditor(page, "docx-edit", "w3-forms.docx")
+		await openInEditor(page, "docx-edit", "docx-forms.docx")
 
 		await clickEnd(lineWith(page, "Colour: Red"))
 

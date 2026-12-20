@@ -14,7 +14,7 @@ import { HTTP_PROVIDER_PRIMARY_PORT } from "@/constants"
 
 const mutex = new Semaphore(1)
 
-// Grace window before a background teardown (spec: docs/pip-video-player.md §5.3). The relative
+// Grace window before a background teardown. The relative
 // order of the PiP-start event vs the AppState "background" event is platform- and path-dependent,
 // so the destroy is deferred and cancellable by PiP-start (and by a quick return to "active")
 // instead of firing immediately. On iOS pending JS timers run in background via RCTTiming; on
@@ -23,7 +23,7 @@ const mutex = new Semaphore(1)
 // consequence: on Android a non-PiP background tears the provider down at the next resume).
 export const PROVIDER_GRACE_DESTROY_MS = 2500
 
-// First-bind candidate ladder vs same-port priority (spec §5.4): provider URLs are stateless
+// First-bind candidate ladder vs same-port priority: provider URLs are stateless
 // bearer capabilities that embed the port, and player sources are initial-only — so once a port is
 // bound for this session, restarts must retry the SAME port (never walk the ladder) or every live
 // player URL breaks. The ladder only handles an external squatter on the session's FIRST bind.
@@ -184,7 +184,7 @@ const PROBE_TIMEOUT_MS = 2000
 // serially destroy+restart (the second would kill a freshly-healthy provider).
 let healthCheckInFlight: Promise<void> | null = null
 
-// Probe + recover the provider during a backgrounded PiP session (spec §5.5). iOS may suspend the
+// Probe + recover the provider during a backgrounded PiP session. iOS may suspend the
 // process while the video is PAUSED in PiP, killing the listening socket; when the user resumes,
 // the player's range requests would fail against a dead port. Any HTTP response (even the 400 the
 // Rust handler returns for a bogus descriptor) proves liveness; connection refusal means dead —
@@ -250,7 +250,7 @@ const InnerHttp = ({ sdkClient }: { sdkClient: JsClientInterface }) => {
 			}
 
 			if (nextAppState === "background") {
-				// PiP session active → the provider must keep streaming (spec §5.3). Otherwise
+				// PiP session active → the provider must keep streaming. Otherwise
 				// schedule the grace teardown — cancellable by PiP-start (event ordering is
 				// platform-dependent) and by a quick bounce back to "active".
 				if (usePipStore.getState().activeKey === null) {
@@ -266,7 +266,7 @@ const InnerHttp = ({ sdkClient }: { sdkClient: JsClientInterface }) => {
 			// the process first, killing the socket under a live handle; the thaw-fired timer then
 			// no-ops on the "active" re-check). startProviderLocked early-returns on a live handle,
 			// so route through the health probe instead: it no-ops when alive and restarts on the
-			// same session port when dead (post-implementation review finding 6).
+			// same session port when dead.
 			if (httpHandle) {
 				await ensureHttpProviderHealthy()
 
@@ -325,7 +325,7 @@ const InnerHttp = ({ sdkClient }: { sdkClient: JsClientInterface }) => {
 				// in-flight start (the same-port retry loop can run for seconds) completes and
 				// publishes first, then this destroys it and nulls the store — instead of racing
 				// it and leaving a zombie provider re-published against a destroyed SDK client
-				// (post-implementation review finding 9). doLogout's reloadAsync rebuilds the JS
+				// doLogout's reloadAsync rebuilds the JS
 				// realm shortly after, which bounds anything that slips through.
 				run(() => mutex.withPermit(destroyProviderLocked)).then(result => {
 					if (!result.success) {

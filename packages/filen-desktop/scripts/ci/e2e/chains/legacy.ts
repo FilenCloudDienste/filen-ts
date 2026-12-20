@@ -153,7 +153,7 @@ import {
 // The old app's tray and notifications are not observed. Linux deb and AppImage, Windows NSIS and macOS dmg so far; what
 // differs per OS is behind scripts/ci/e2e/os.ts.
 //
-// Gap 1 (scripts/ci/e2e/chains/older.ts): from 3.0.55 the pairs also carry two shapes older clients stored (L8, L9);
+// Older clients (scripts/ci/e2e/chains/older.ts): from 3.0.55 the pairs also carry two shapes older clients stored (L8, L9);
 // the same chain runs from 3.0.47 (scenario `older`), without L11, L12 and L14 and with its drive as 3.0.47 leaves it.
 
 const CONVERGE_TIMEOUT_MS = 6 * 60 * 1000
@@ -1196,7 +1196,7 @@ export async function runLegacyDeep(options: Omit<UpdateOptions, "hooks">, artif
 					problems.push(`mount notices ${json(mounts.notices)}`)
 				}
 
-				// The one dialog a migrated session may show: the startup reminder to back up the master keys (owner decision),
+				// The one dialog a migrated session may show: the startup reminder to back up the master keys,
 				// put off with its own "Remind me later" so it covers nothing the later steps use.
 				const reminder = dialogs.filter(text => text.trim().startsWith(MASTER_KEYS_REMINDER))
 
@@ -1396,7 +1396,7 @@ export async function runLegacyDeep(options: Omit<UpdateOptions, "hooks">, artif
 
 				keptCopy = dir === "." ? copy : `${dir}/${copy}`
 
-				// The toast names the copy (plan C6).
+				// The toast names the copy.
 				if (keptAsFromToast(toast) !== copy) {
 					fail(`the toast "${toast}" does not name this device's copy ${copy}`)
 				}

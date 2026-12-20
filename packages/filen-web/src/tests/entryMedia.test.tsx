@@ -5,8 +5,8 @@ import type { AnyFile } from "@filen/sdk-rs"
 import type { ByteOrigin, EntryAccessKind } from "@/lib/sdk/byteOrigin"
 import "@/lib/i18n"
 
-// An archive entry's video or audio (W6 §3.10): a mapped or seekable one streams from its range port, a seekable one
-// with the seek note under the player (§6.2 A), one read only whole (or one the service worker cannot serve, small
+// An archive entry's video or audio: a mapped or seekable one streams from its range port, a seekable one
+// with the seek note under the player, one read only whole (or one the service worker cannot serve, small
 // enough) from one Blob; one the browser cannot play names its codecs from a probe of its stream's head, or of the Blob
 // it plays. A tracker module decodes through the synthesizer's stream.
 

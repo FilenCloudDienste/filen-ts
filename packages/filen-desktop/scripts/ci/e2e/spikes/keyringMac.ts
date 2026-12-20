@@ -16,8 +16,8 @@ import { redactor } from "../redact.ts"
 import { mask } from "../session.ts"
 import { installFrom, legacyInstaller, START_TIMEOUT_MS } from "../update.ts"
 
-// Spike keyring-mac (gap 2): what Electron 45's safeStorage does on macOS when the keychain holding "Filen Safe
-// Storage" is locked as N starts, and what B1's import (src/main/migration.ts) makes of it. A dedicated keychain with a
+// Spike keyring-mac: what Electron 45's safeStorage does on macOS when the keychain holding "Filen Safe
+// Storage" is locked as N starts, and what the import (src/main/migration.ts) makes of it. A dedicated keychain with a
 // random password is made the default (and first in the search list) before 3.0.55 runs, so every item of the run lands
 // there and nothing touches the runner's login keychain. 3.0.55 gets chain K's synthetic signed-in profile
 // (keyringData.ts; no account, no sign-in), N is installed over it (no updater), the keychain is locked, and N

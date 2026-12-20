@@ -10,7 +10,7 @@ export type CameraUploadError = {
 	error?: unknown
 }
 
-// CU-09: a permanently-skipped asset surfaced to the user. `id` is the media-library asset id
+// A permanently-skipped asset surfaced to the user. `id` is the media-library asset id
 // (the engine's `uploadFailures` key); `name` is the asset filename shown in the issues modal so
 // the user can recognise + retry it. This is a UI-surfacing list only — the skip DECISION keys on
 // `uploadFailures >= MAX_UPLOAD_FAILURES` in the engine, not on membership here.
@@ -35,7 +35,7 @@ export type CameraUploadStore = {
 	clearSkippedAssets: () => void
 }
 
-// CU-08: upper bound on the in-session error log. The engine appends one entry per sync pass and
+// Upper bound on the in-session error log. The engine appends one entry per sync pass and
 // syncs fire frequently (mount, every foreground transition, a debounce, reconnect, settings
 // focus-leave, the OS background task), so a durable failure would otherwise grow this array without
 // limit — memory creep, an unusable error screen, and a permanent warning badge that "Clear errors"
@@ -59,7 +59,7 @@ export const useCameraUploadStore = create<CameraUploadStore>(set => ({
 				}
 			]
 
-			// Bound the log (CU-08): keep only the most recent MAX_CAMERA_UPLOAD_ERRORS so a durable
+			// Bound the log: keep only the most recent MAX_CAMERA_UPLOAD_ERRORS so a durable
 			// per-pass failure can't grow it without limit. Slicing from the front drops the oldest.
 			return {
 				errors: next.length > MAX_CAMERA_UPLOAD_ERRORS ? next.slice(next.length - MAX_CAMERA_UPLOAD_ERRORS) : next

@@ -1,7 +1,7 @@
 import { create } from "zustand"
 import { subscribeWithSelector } from "zustand/middleware"
 
-// The active Picture-in-Picture session (spec: docs/pip-video-player.md §5.2). `activeKey` is the
+// The active Picture-in-Picture session. `activeKey` is the
 // gallery player cacheKey of the video currently presented in the system PiP window, or null when
 // no PiP session exists. The KEY (not a boolean) is required: the gallery must exempt exactly this
 // player from LRU eviction and pauseAllExcept, or paging/browsing kills the floating window.

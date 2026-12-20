@@ -44,7 +44,7 @@ export interface PdfPagesRailProps {
 	readonly sparing?: boolean
 }
 
-// Thumbnails stay small (plan: ≤ 96 px wide in the rail); the grid shows them larger.
+// Thumbnails stay small (≤ 96 px wide in the rail); the grid shows them larger.
 export const RAIL_THUMB_WIDTH = 96
 export const GRID_THUMB_WIDTH = 144
 // What an item adds around its thumbnail (pageRail.css: 6 px padding each side), and the number line under it.

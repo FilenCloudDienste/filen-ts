@@ -246,7 +246,7 @@ describe("fetchData (useFileUrl.query)", () => {
 			expect(mockGetFileUrl).not.toHaveBeenCalled()
 		})
 
-		it("waits for the HTTP provider (does NOT return null) when online but getFileUrl is not yet ready (Bug #50)", async () => {
+		it("waits for the HTTP provider (does NOT return null) when online but getFileUrl is not yet ready", async () => {
 			const item = makeFileItem("starting-provider-uuid")
 			mockCacheMap.set("starting-provider-uuid", item)
 
@@ -266,7 +266,7 @@ describe("fetchData (useFileUrl.query)", () => {
 			expect(result).toBe(`http://localhost:8080/file/${item.data.uuid}`)
 		})
 
-		it("forwards the abort signal to waitForHttpProvider so the wait rejects on abort (Bug #50)", async () => {
+		it("forwards the abort signal to waitForHttpProvider so the wait rejects on abort", async () => {
 			const item = makeFileItem("abort-uuid")
 			mockCacheMap.set("abort-uuid", item)
 
@@ -297,7 +297,7 @@ describe("fetchData (useFileUrl.query)", () => {
 			expect(mockWaitForHttpProvider).toHaveBeenCalledWith(controller.signal)
 		})
 
-		it("does NOT wait for the provider when offline — returns null directly (Bug #50 genuine-offline path)", async () => {
+		it("does NOT wait for the provider when offline — returns null directly (genuine-offline path)", async () => {
 			const item = makeFileItem("offline-no-provider-uuid")
 			mockCacheMap.set("offline-no-provider-uuid", item)
 

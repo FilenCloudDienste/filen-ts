@@ -120,11 +120,11 @@ const ChatTextInput = ({
 	)
 }
 
-// M3: sync.flushToDisk never throws — persistence failure comes back as `false`
+// sync.flushToDisk never throws — persistence failure comes back as `false`
 // (sync-internal callers ignore it; their next pass re-flushes). HERE it must surface:
 // a failed SQLite write means the message the user just sent survives in memory only and
 // would die with the process, with zero signal otherwise. Exported so the test exercises
-// the live helper (T5 pattern). Callers still proceed to kick the send — getting the
+// the live helper. Callers still proceed to kick the send — getting the
 // message to the server is the best remaining chance of not losing it.
 export async function flushInflightMessagesWithAlert(): Promise<void> {
 	const flushed = await sync.flushToDisk(useChatsStore.getState().inflightMessages)
@@ -335,7 +335,7 @@ const Input = ({ chat }: { chat: Chat }) => {
 				}
 			}))
 
-			// M3: alerts when the SQLite write fails (the message is memory-only) but never
+			// Alerts when the SQLite write fails (the message is memory-only) but never
 			// bails — the sync kick below is the best remaining chance of delivering it.
 			await flushInflightMessagesWithAlert()
 

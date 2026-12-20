@@ -27,7 +27,7 @@ export const Header = ({
 	setSearchQuery: React.Dispatch<React.SetStateAction<string>>
 	// The search-filtered note rows / tags the list body actually renders. Select-all
 	// and the select/deselect-all toggle MUST operate on these same visible sets — not
-	// the unfiltered query data — or they'd target search-hidden items (#15). With no
+	// the unfiltered query data — or they'd target search-hidden items. With no
 	// search active these equal the full sorted/grouped sets, so behavior is identical.
 	visibleNotes: NoteDataItem[]
 	visibleTags: NoteTag[]
@@ -55,7 +55,7 @@ export const Header = ({
 	const liveNotes = notesQuery.data ?? []
 	// Built only with a selection: notes data changes on every push and note socket event.
 	const liveByUuid = selectedNotes.length > 0 ? new Map(liveNotes.map(note => [note.uuid, note])) : undefined
-	// Drop stale-snapshot entries rather than falling back to them (#42): if the note is
+	// Drop stale-snapshot entries rather than falling back to them: if the note is
 	// no longer in the live query result it has been deleted and must not influence flags
 	// or bulk ops — returning the stale object keeps a ghost in the aggregation.
 	const selectedNotesLive = selectedNotes.flatMap(sel => {

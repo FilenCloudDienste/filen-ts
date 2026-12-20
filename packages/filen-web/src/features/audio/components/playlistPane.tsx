@@ -88,7 +88,7 @@ function moveTrack(playlist: Playlist, movedUuid: string, targetUuid: string): P
 }
 
 // The selected playlist, inline in the /playlists main pane: a hero (artwork, name as the page's h1,
-// meta, Play/Shuffle/Add tracks/⋯) over its track table. Play-from-row keeps mobile #49 semantics
+// meta, Play/Shuffle/Add tracks/⋯) over its track table. Play-from-row keeps mobile's semantics
 // (replaces the queue positioned at that row), drag-reorder is trackDnd.ts's native HTML5 idiom, and
 // `playlist` is always the live query-cache copy, so every mutation's confirm-then-patch lands here
 // without optimistic state of its own. The table is virtualized: only rows on screen mount, and only a

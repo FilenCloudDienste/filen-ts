@@ -89,7 +89,7 @@ describe("startReconnectListener", () => {
 		fireOnlineEvent(true)
 		expect(mockOfflineSync).toHaveBeenCalledTimes(1)
 		// Zero args = auto pass: the AUTO_SYNC_MIN_INTERVAL coalescing applies (a reconnect storm
-		// must not hammer the backend), and the pass stays index-only per design §4.2.
+		// must not hammer the backend), and the pass stays index-only.
 		expect(mockOfflineSync).toHaveBeenCalledWith()
 	})
 

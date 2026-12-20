@@ -197,7 +197,7 @@ test.describe("archive dialogs", () => {
 
 		const browse = await waitForListingSettled(page)
 
-		// An archive leads with Open, then Extract; its submenu in the owner's order.
+		// An archive leads with Open, then Extract; its submenu in a fixed order.
 		await openRowMenu(page, browse.listbox, TREE)
 
 		const items = page.getByRole("menu").first().getByRole("menuitem")

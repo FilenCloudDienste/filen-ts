@@ -61,7 +61,7 @@ import { mediaTriggerConfigKey } from "@/features/cameraUpload/mediaTriggerConfi
 // keys for every name WITHOUT decodable %XX sequences. The real expo Paths.join
 // percent-ENCODES its rest args and normalizeFilePathForSdk percent-DECODES segments —
 // for plain names the two cancel out; for names with literal well-formed %XX they
-// corrupt the key (the bug #E2 removes).
+// corrupt the key (the bug raw keys remove).
 function oldNormalizeFilePathForSdk(filePath: string): string {
 	let normalizedPath = filePath
 		.trim()
@@ -91,7 +91,7 @@ function oldNormalizeFilePathForSdk(filePath: string): string {
 	return pathModule.posix.normalize(normalizedPath)
 }
 
-// ─── composeLocalTreePath / rawRemoteTreePath (#E2 raw dedup keys) ───────────
+// ─── composeLocalTreePath / rawRemoteTreePath (raw dedup keys) ───────────
 
 describe("composeLocalTreePath", () => {
 	it("plain names: byte-identical to the previous join+normalize pipeline's output", () => {
@@ -154,7 +154,7 @@ describe("rawRemoteTreePath", () => {
 	})
 })
 
-// ─── effectiveCreationTimestamp (#B7 ONE timestamp rule) ─────────────────────
+// ─── effectiveCreationTimestamp (ONE timestamp rule) ─────────────────────
 
 describe("effectiveCreationTimestamp", () => {
 	it("returns creationTime when present", () => {
@@ -178,7 +178,7 @@ describe("effectiveCreationTimestamp", () => {
 	})
 })
 
-// ─── collisionNameSuffix (#B2) ───────────────────────────────────────────────
+// ─── collisionNameSuffix ───────────────────────────────────────────────
 
 describe("collisionNameSuffix", () => {
 	it("iteration 0 appends the contentHash directly", () => {
@@ -444,7 +444,7 @@ describe("modifyAssetPathOnCollision", () => {
 		})
 
 		it("returns null when the path has no parent directory prefix", () => {
-			// #E2: the parent is now extracted with plain string ops (no Paths.dirname),
+			// The parent is now extracted with plain string ops (no Paths.dirname),
 			// so a bare filename — which can never be a valid tree key (keys are always
 			// "/<album>/<name>") — deterministically returns null on every platform
 			// instead of depending on dirname fallback behavior.
@@ -516,7 +516,7 @@ describe("modifyAssetPathOnCollision", () => {
 		})
 	})
 
-	describe("seconds-timestamp dedup (#14 regression)", () => {
+	describe("seconds-timestamp dedup (regression)", () => {
 		it("two same-named assets at different creation seconds get different collision paths at iteration 0", () => {
 			// Two IMG_0001.jpg assets created 1 second apart must get different paths.
 			const a = modifyAssetPathOnCollision({
@@ -734,7 +734,7 @@ describe("applyAfterActivationToggle", () => {
 	})
 })
 
-// ─── dedupTreeKey + stripFilenameExtension (#15 regression) ───────────────────
+// ─── dedupTreeKey + stripFilenameExtension (regression) ───────────────────
 
 describe("stripFilenameExtension", () => {
 	it("strips a trailing extension", () => {
@@ -774,7 +774,7 @@ describe("dedupTreeKey", () => {
 		expect(dedupTreeKey({ path: "photo.heic", compress: true, convertHeic: true })).toBe("photo")
 	})
 
-	it("compress ON: .png and .jpg of the same stem collapse to one key (#15 symmetry)", () => {
+	it("compress ON: .png and .jpg of the same stem collapse to one key (symmetry)", () => {
 		// Local lists the source .png; remote (after compression won) lists .jpg.
 		// Both must dedup to the identical key or the asset re-uploads every sync.
 		const local = dedupTreeKey({ path: "/camera roll/photo.png", compress: true })
@@ -923,7 +923,7 @@ describe("convertHeic collision key symmetry", () => {
 	})
 })
 
-describe("#15 — compress-rename key symmetry through the collision suffix", () => {
+describe("compress-rename key symmetry through the collision suffix", () => {
 	it("local (.png, stem name) and remote (.jpg, stem name) collision suffixes match at iteration 0", () => {
 		// listLocal strips the extension from both the key AND the collision name when
 		// compress is on; listRemote does the same. The seconds-timestamp suffix path
@@ -964,9 +964,9 @@ describe("#15 — compress-rename key symmetry through the collision suffix", ()
 	})
 })
 
-// ─── #15 — MULTI-DOT filenames must not diverge under compress ────────────────
+// ─── MULTI-DOT filenames must not diverge under compress ────────────────
 
-describe("#15 — compress collision key symmetry for multi-dot filenames", () => {
+describe("compress collision key symmetry for multi-dot filenames", () => {
 	// Regression: `dedupTreeKey` under compress strips only the LAST extension, leaving a
 	// still-dotted stem (e.g. "vacation.2024"). modifyAssetPathOnCollision used to re-split that
 	// stem via Paths.extname (reading ".2024" as an extension) and inserted the suffix MID-stem
@@ -1044,9 +1044,9 @@ describe("#15 — compress collision key symmetry for multi-dot filenames", () =
 	})
 })
 
-// ─── #B7 — ONE timestamp rule keeps null-creationTime keys symmetric ──────────
+// ─── ONE timestamp rule keeps null-creationTime keys symmetric ──────────
 
-describe("#B7 — null-creationTime local/remote key symmetry through the upload round-trip", () => {
+describe("null-creationTime local/remote key symmetry through the upload round-trip", () => {
 	it("the local identity (creationTime ?? modificationTime ?? 0) mirrors remotely because the upload sends the SAME value as `created`", () => {
 		// The remote side derives its hash from `meta.created` — which IS the value
 		// this pipeline uploaded: effectiveCreationTimestamp(info). So whatever the

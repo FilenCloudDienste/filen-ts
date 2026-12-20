@@ -210,7 +210,7 @@ describe("planTreeReconcile", () => {
 		])
 	})
 
-	// A3 — dir D (d1) deleted remotely, same-name dir D' (d2) created, child f1 still exists
+	// Dir D (d1) deleted remotely, same-name dir D' (d2) created, child f1 still exists
 	// remotely at the same relative path. Without the rescue, the recursive delete of d1 destroys
 	// f1's bytes and forces a full re-transfer.
 	describe("rescues remote-kept entries riding inside a deleted directory", () => {
@@ -318,7 +318,7 @@ describe("planTreeReconcile", () => {
 		})
 	})
 
-	// A4 — degraded passes (allowDeletes: false) must not livelock: a phase-2 destination occupied
+	// Degraded passes (allowDeletes: false) must not livelock: a phase-2 destination occupied
 	// by a kept only-local entry would make the executor's move throw every pass (the delete phase
 	// that would clear the occupant is skipped while the listing is degraded).
 	describe("defers moves onto kept occupants when deletes are skipped (degraded listing)", () => {

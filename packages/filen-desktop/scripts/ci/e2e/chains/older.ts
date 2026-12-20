@@ -14,7 +14,7 @@ import type { DesktopOs } from "../os.ts"
 import { LEGACY_SDK_CONFIG_SHAPE } from "../seed.ts"
 import { pidsOf } from "./common.ts"
 
-// Gap 1 in chain L (scripts/ci/e2e/chains/legacy.ts): what older 3.x clients left behind, and chain L run from one.
+// Chain L (scripts/ci/e2e/chains/legacy.ts) from older clients: what older 3.x clients left behind, and chain L run from one.
 //
 // From 3.0.55 (free coverage, no extra run): two shapes clients before 3.0.39 stored are planted among the five pairs.
 // One pair has neither `excludeDotFiles` nor `localTrashDisabled` (the old engine read both by truthiness: both off),

@@ -75,7 +75,7 @@ const Messages = ({ chat }: { chat: TChat }) => {
 		uuid: chat.uuid
 	})
 
-	// D4c: the chat's pending sends (inflight queue) and failed-send snapshots (error entries,
+	// The chat's pending sends (inflight queue) and failed-send snapshots (error entries,
 	// incl. messages already dropped from the queue by the 3-strike bound) — narrow per-chat
 	// selectors so unrelated chats' inflight churn never re-renders this list.
 	const inflightQueueMessages = useChatsStore(useShallow(state => state.inflightMessages[chat.uuid]?.messages ?? EMPTY_MESSAGES))
@@ -88,7 +88,7 @@ const Messages = ({ chat }: { chat: TChat }) => {
 	)
 
 	// Compose query data (replaced wholesale by every refetch), older paginated pages and the
-	// inflight overlay — pending/failed bubbles must survive refetches (D4c). Dedupe by
+	// inflight overlay — pending/failed bubbles must survive refetches. Dedupe by
 	// inner.uuid + inflightId; sorted newest-first (see composeMessageList).
 	const messages =
 		// Read the DATA, not the last fetch's verdict (#103) — cached history stays readable offline.

@@ -773,10 +773,10 @@ describe("downloadDriveItemToDevice — Android defer cleanup", () => {
 })
 
 // ------------------------------------------------------------------
-// 4. #24 — Android single-file: percent-encoded URI decoded for MediaStore
+// 4. Android single-file: percent-encoded URI decoded for MediaStore
 // ------------------------------------------------------------------
 
-describe("downloadDriveItemToDevice — #24 Android single-file URI decoding", () => {
+describe("downloadDriveItemToDevice — Android single-file URI decoding", () => {
 	beforeEach(() => {
 		setOS("android")
 	})
@@ -915,10 +915,10 @@ describe("downloadDriveItemToDevice — #24 Android single-file URI decoding", (
 })
 
 // ------------------------------------------------------------------
-// 5. #23 — Android directory: allSettled aggregates failures, no fail-fast
+// 5. Android directory: allSettled aggregates failures, no fail-fast
 // ------------------------------------------------------------------
 
-describe("downloadDriveItemToDevice — #23 Android directory partial-failure aggregation", () => {
+describe("downloadDriveItemToDevice — Android directory partial-failure aggregation", () => {
 	beforeEach(() => {
 		setOS("android")
 	})
@@ -1066,10 +1066,10 @@ describe("downloadDriveItemToDevice — #23 Android directory partial-failure ag
 })
 
 // ------------------------------------------------------------------
-// 6. #23 — Android directory: retry skips already-copied files (idempotency)
+// 6. Android directory: retry skips already-copied files (idempotency)
 // ------------------------------------------------------------------
 
-describe("downloadDriveItemToDevice — #23 Android directory retry idempotency", () => {
+describe("downloadDriveItemToDevice — Android directory retry idempotency", () => {
 	beforeEach(() => {
 		setOS("android")
 	})
@@ -1338,10 +1338,10 @@ describe("downloadDriveItemToDevice — #23 Android directory retry idempotency"
 })
 
 // ------------------------------------------------------------------
-// 7. C1 — SDK per-entry download failures surface as a localized error
+// 7. SDK per-entry download failures surface as a localized error
 // ------------------------------------------------------------------
 
-describe("downloadDriveItemToDevice — C1 per-entry download failures (download_missing_files)", () => {
+describe("downloadDriveItemToDevice — per-entry download failures (download_missing_files)", () => {
 	it("Android directory: surfaces download_missing_files AND still copies what downloaded", async () => {
 		setOS("android")
 

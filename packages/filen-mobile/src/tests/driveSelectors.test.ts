@@ -319,7 +319,7 @@ describe("aggregateDriveSelectionFlags", () => {
 })
 
 // ---------------------------------------------------------------------------
-// isFileItem / isDirectoryItem type guards (#37)
+// isFileItem / isDirectoryItem type guards
 // ---------------------------------------------------------------------------
 
 describe("isFileItem", () => {
@@ -757,7 +757,7 @@ describe("resolveDriveNavigationTarget", () => {
 		expect(target?.pathname).toBe("/driveSelect/[uuid]")
 	})
 
-	// --- sharedRootDirectory coverage (#134) ---
+	// --- sharedRootDirectory coverage ---
 
 	it("routes sharedRootDirectory on sharedIn path to /sharedIn/[uuid] carrying its share context", () => {
 		const item = sharedRootDir("r1")

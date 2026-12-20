@@ -174,7 +174,7 @@ export function legacyLinkProblems(oldExecutable: string, executable: string, ro
 	return { problems, seen }
 }
 
-// B4 after the update from a release whose Linux executable had another name: N came back through the old path, as its
+// After the update from a release whose Linux executable had another name: N came back through the old path, as its
 // AT_EXECFN shows (its updater relaunches the argv it was started with; a hooked launch the same less the inspector
 // flag, legacyHook.ts), that path is 4.x's link to its executable, and no alternative the old package registered
 // dangles.

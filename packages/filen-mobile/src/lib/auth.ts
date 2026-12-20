@@ -201,7 +201,7 @@ class Auth {
 		authedClient: JsClientInterface
 		unauthedClient: UnauthJsClientInterface
 	}> {
-		// Same-input fast path (audit B2b, 2026-06-11): a second setup() in the same process
+		// Same-input fast path: a second setup() in the same process
 		// (an iOS cold background launch runs the task body's setup AND RootLayout's; a warm
 		// Android process re-runs setup per WorkManager fire) re-reads the SAME stored blob.
 		// Reconstructing would uniffiDestroy handles that in-flight work captured via

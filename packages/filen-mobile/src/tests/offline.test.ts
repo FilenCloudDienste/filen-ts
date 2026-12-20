@@ -67,7 +67,7 @@ vi.mock("@/lib/utils", () => ({
 // Minimal stubs for @/lib/sdkUnwrap. These only handle the concrete shapes
 // that offline.ts exercises at test time (SDK objects with tag:"Decoded" from
 // mocked listDir/listSharedDir results). They do NOT re-implement the real
-// tag-switching logic — see finding #166. Each stub reads exactly the fields
+// tag-switching logic. Each stub reads exactly the fields
 // that offline.ts reads from the return value, nothing more.
 vi.mock("@/lib/sdkUnwrap", () => ({
 	// offline.ts reads: result.meta (null check), result.meta.name, result.meta.modified,
@@ -799,7 +799,7 @@ describe("Offline", () => {
 			expect(size.dirs).toBe(0)
 		})
 
-		// Ref #167: a zero-byte file (size 0n) must count as one file while reporting size 0.
+		// A zero-byte file (size 0n) must count as one file while reporting size 0.
 		// Number(0n) === 0, which is falsy, but the aggregation is a sum — not a truthiness
 		// check — so the result is {size: 0, files: 1, dirs: 0}.
 		it("returns size 0 with files count 1 for a stored zero-byte file", async () => {
@@ -1311,7 +1311,7 @@ describe("Offline", () => {
 			expect(fs.has(INDEX_FILE_URI)).toBe(false)
 		})
 
-		// Regression (ref #35): two concurrent storeFile calls for the same UUID must not race.
+		// Regression: two concurrent storeFile calls for the same UUID must not race.
 		// Without per-UUID serialization, both pass the cold-cache isItemStored guard, both reach the
 		// destructive `dataFile.parentDirectory.delete()`, and call B wipes call A's in-flight download
 		// target mid-transfer. The per-UUID lock serializes them: the download runs exactly once and the
@@ -1956,7 +1956,7 @@ describe("Offline", () => {
 			expect(result.directories).toHaveLength(0)
 		})
 
-		// Regression (bug #4): after the old sync() rename branch wrote {item, parent} only,
+		// Regression: after the old sync() rename branch wrote {item, parent} only,
 		// readDirectoryMeta would happily return this entries-less object, causing
 		// Object.values(meta.entries) to throw in clearAll and for...in undefined to silently
 		// skip all nested items in listDirectories/listDirectoriesRecursive.
@@ -3114,7 +3114,7 @@ describe("Offline", () => {
 			vi.mocked(unwrapParentUuid).mockImplementation(() => null)
 		})
 
-		// Regression (#46): a stored nested-shared-dir entry whose parent is absent from the cache must NOT
+		// Regression: a stored nested-shared-dir entry whose parent is absent from the cache must NOT
 		// throw inside findParentAnyDirWithContext (which runs in the unguarded Promise.all of
 		// listDirectoriesRecursive). It must return null so the entry is skipped and updateIndex() completes
 		// as a PARTIAL rebuild rather than rejecting and aborting the whole offline index.
@@ -4120,7 +4120,7 @@ describe("Offline", () => {
 		})
 	})
 
-	describe("orphan sweep — degraded-listing safety (OF-01)", () => {
+	describe("orphan sweep — degraded-listing safety", () => {
 		const topUuid = "aa000000-0000-0000-0000-0000000000aa"
 		const keepUuid = "bb000000-0000-0000-0000-0000000000bb"
 
@@ -4175,7 +4175,7 @@ describe("Offline", () => {
 		})
 	})
 
-	describe("updateIndex / clearBarrier participation (OF-02)", () => {
+	describe("updateIndex / clearBarrier participation", () => {
 		it("updateIndex() participates in the clearBarrier — it waits behind an active exclusive clear", async () => {
 			const offline = await createOffline()
 			const barrier = (offline as unknown as { clearBarrier: { runExclusive: (fn: () => Promise<void>) => Promise<void> } })
@@ -4280,7 +4280,7 @@ describe("Offline", () => {
 			expect(fs.get(DIRECTORIES_DIR_URI)).toBe("dir")
 		})
 
-		// Regression (bug #4): a meta written by the old sync() rename branch had only
+		// Regression: a meta written by the old sync() rename branch had only
 		// {item, parent} — no `entries` field. Object.values(meta.entries) threw a
 		// TypeError, preventing clearAll() from completing and leaving orphaned disk usage
 		// that could never be reclaimed from the UI.
@@ -4372,11 +4372,11 @@ describe("Offline", () => {
 		})
 	})
 
-	// Tests for finding #166: verify that the @/lib/sdkUnwrap mock stubs return the
+	// Verify that the @/lib/sdkUnwrap mock stubs return the
 	// same shape that offline.ts relies on. Each assertion targets only the fields
 	// that offline.ts actually reads — not the full real API — so the tests protect
 	// against drift without re-implementing the real tag-switching logic.
-	describe("sdkUnwrap mock contract alignment (finding #166)", () => {
+	describe("sdkUnwrap mock contract alignment", () => {
 		it("unwrapFileMeta: Decoded tag yields non-null meta with correct fields", async () => {
 			const { unwrapFileMeta } = await import("@/lib/sdkUnwrap")
 			const input = {
@@ -5278,7 +5278,7 @@ describe("Offline", () => {
 			expect(meta.entries[fileAUuid]?.path).toBe("/renamed/u.txt")
 		})
 
-		// A4 — degraded move-destination collision: with deletes skipped, the mover's destination
+		// Degraded move-destination collision: with deletes skipped, the mover's destination
 		// stays occupied by a kept only-local entry, so the executor's never-overwrite move would
 		// throw a non-degraded store error and block the commit EVERY pass (livelock). The planner
 		// defers the move instead; the meta commits at the CURRENT path and the next clean pass
@@ -5392,8 +5392,8 @@ describe("Offline", () => {
 			expect(Array.from(fs.get(`${treeUri}/r-new.txt`) as Uint8Array)).toEqual([7])
 		})
 
-		// A3 + downloads — pinning the dedup contract too: two per-entry download errors that
-		// resolve to the SAME remote entry (same `${itemUuid}:${kind}` id) surface as ONE error.
+		// Pinning the dedup contract: two per-entry download errors that resolve to the SAME
+		// remote entry (same `${itemUuid}:${kind}` id) surface as ONE error.
 		it("dedups same-id errors within a pass — two download errors resolving to the same entry surface once", async () => {
 			const { dirItem, parent } = seedTree({
 				entries: {},
@@ -5521,7 +5521,7 @@ describe("Offline", () => {
 			expect((fs.get(`${treeUri}/a.txt`) as Uint8Array).length).toBe(5)
 		})
 
-		// Paired tests pinning the §4.2 local-view semantics precisely: the SAME externally damaged
+		// Paired tests pinning the local-view semantics precisely: the SAME externally damaged
 		// tree (meta claims an entry whose bytes are gone) with an UNCHANGED remote is a TRUE no-op
 		// on an automatic (index-only) pass — the meta is trusted, zero per-entry stats, so nothing
 		// is detected, downloaded, or written — while a thorough pass stat-checks, detects, and
@@ -6278,7 +6278,7 @@ describe("Offline", () => {
 			expect(fs.has(`${FILES_DIR_URI}/${uuid}/corrected.txt`)).toBe(true)
 		})
 
-		// A5 — the meta rewrite must not require a data file: a bytes-missing standalone that was
+		// The meta rewrite must not require a data file: a bytes-missing standalone that was
 		// MOVED remotely must converge (meta parent re-anchored), otherwise the sync re-anchor
 		// no-ops every pass forever and the heal never gets a meta pointing at the new parent.
 		it("rewrites the meta {item, parent} even when no data file exists (bytes-missing standalone converges on a remote move)", async () => {

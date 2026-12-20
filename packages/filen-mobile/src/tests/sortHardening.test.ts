@@ -1,6 +1,5 @@
 /**
- * HARDENING suite for src/lib/sort.ts — contract tripwires added ahead of the perf
- * campaign (2026-06-11), mirroring the offline/cameraUpload lesson: perf rewrites exploit
+ * HARDENING suite for src/lib/sort.ts — contract tripwires: perf rewrites exploit
  * whatever the suite under-specifies.
  *
  * What this file pins (itemSorter's own bigint-fidelity, equal-key-at-scale and dirs-first

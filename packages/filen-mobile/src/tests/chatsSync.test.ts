@@ -72,7 +72,7 @@ vi.mock("@/features/chats/queries/useChats.query", () => ({
 vi.mock("@/lib/alerts", async () => await import("@/tests/mocks/alerts"))
 
 // DO NOT mock @/lib/sdkErrors — the real classifier (unwrapSdkError / isNetworkClassError /
-// isRetryableAuthError) runs against this faithful @filen/sdk-rs mock so the D4a narrowing is
+// isRetryableAuthError) runs against this faithful @filen/sdk-rs mock so the rejection-bound narrowing is
 // exercised end-to-end through the actual sdkErrors.ts code, not a stubbed verdict.
 vi.mock("@filen/sdk-rs", async () => {
 	const m = await import("@/tests/mocks/sdkErrors")
@@ -177,7 +177,7 @@ describe("Sync (Chats)", () => {
 			expect(chatsState.inflightMessages["chat-1"]!.messages).toHaveLength(1)
 		})
 
-		// D1: the restore must MERGE the disk snapshot into the live store, never replace it.
+		// The restore must MERGE the disk snapshot into the live store, never replace it.
 		it("merges the disk snapshot into a live store entry — live messages win by inflightId", async () => {
 			const liveMessage = mockMessage("shared-id", "live copy (newer)", 5000)
 
@@ -207,7 +207,7 @@ describe("Sync (Chats)", () => {
 			expect(messages.some(m => m.inflightId === "disk-only")).toBe(true)
 		})
 
-		// D1 race regression: a message sent DURING the restore (between the disk read and the
+		// Race regression: a message sent DURING the restore (between the disk read and the
 		// chats-list fetch resolving) was previously wiped by the second full REPLACE of the
 		// store — silently losing it from queue and disk. It must survive and be delivered.
 		it("a message sent during the restore fetch window survives the merge + prune and is delivered by the kicked sync", async () => {
@@ -263,7 +263,7 @@ describe("Sync (Chats)", () => {
 			expect(chatsState.inflightMessages["deleted-chat"]).toBeUndefined()
 		})
 
-		// D1: the prune may only ever touch chats seeded purely from THIS disk snapshot. A chat
+		// The prune may only ever touch chats seeded purely from THIS disk snapshot. A chat
 		// that already had live entries before the restore is never pruned here, even when it is
 		// absent from the listing (its removal is owned by the explicit purge paths).
 		it("does NOT prune a chat that had live entries before the restore, even when absent from the chats listing", async () => {
@@ -359,7 +359,7 @@ describe("Sync (Chats)", () => {
 			expect(sqlite.kvAsync.remove).toHaveBeenCalledWith(KV_KEY)
 		})
 
-		// #17 — offline launch must still hydrate the persisted queue. The hydration happens BEFORE
+		// Offline launch must still hydrate the persisted queue. The hydration happens BEFORE
 		// the network prune, and the prune is best-effort: a chatsQueryFetch rejection (offline) must
 		// not abort hydration or drop the queue.
 		it("hydrates the store even when the chats-list fetch rejects (offline launch)", async () => {
@@ -423,7 +423,7 @@ describe("Sync (Chats)", () => {
 			expect(storeHydratedBeforeFetch).toBe(true)
 		})
 
-		// M4: the restore must apply purely FUNCTIONAL store updates. The old code set the store
+		// The restore must apply purely FUNCTIONAL store updates. The old code set the store
 		// to the disk-snapshot object and then `delete`d keys on that SAME reference — mutating
 		// state in place and suppressing zustand subscriber notifications for the prune.
 		it("prunes via purely functional updates — the disk snapshot is never mutated and the store gets a fresh object", async () => {
@@ -467,7 +467,7 @@ describe("Sync (Chats)", () => {
 	})
 
 	describe("flushToDisk", () => {
-		it("writes filtered messages to sqlite and reports success (M3)", async () => {
+		it("writes filtered messages to sqlite and reports success", async () => {
 			const sync = await createSync()
 			const data = {
 				"chat-1": {
@@ -541,7 +541,7 @@ describe("Sync (Chats)", () => {
 			expect(Object.keys(stored)).toEqual(["chat-1"])
 		})
 
-		it("M3: catches write errors — console.error is called, the promise resolves with `false`", async () => {
+		it("catches write errors — console.error is called, the promise resolves with `false`", async () => {
 			const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {})
 
 			const sync = await createSync()
@@ -795,7 +795,7 @@ describe("Sync (Chats)", () => {
 			expect(sqlite.kvAsync.remove).toHaveBeenCalledWith(KV_KEY)
 		})
 
-		// D2: an aborted pass must NEVER write the queue back to disk. Logout aborts in-flight
+		// An aborted pass must NEVER write the queue back to disk. Logout aborts in-flight
 		// sync (Phase 2) and later wipes SQLite (Phase 6) — a late flush would resurrect the
 		// previous account's plaintext queue after the wipe.
 		it("does NOT flush to disk when the pass was aborted", async () => {
@@ -1016,9 +1016,9 @@ describe("Sync (Chats)", () => {
 		})
 	})
 
-	// D4a — the 3-strike drop for permanently rejected sends, classified through the REAL
+	// The 3-strike drop for permanently rejected sends, classified through the REAL
 	// src/lib/sdkErrors helpers (the same ones the notes sync uses).
-	describe("non-retryable rejection bound (D4a)", () => {
+	describe("non-retryable rejection bound", () => {
 		it("drops the message from the queue after MAX consecutive permanent SDK rejections, keeping the error entry visible", async () => {
 			const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {})
 

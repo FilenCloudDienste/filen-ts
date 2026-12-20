@@ -42,9 +42,9 @@ export const PUSH_RETRY_DELAYS_MS = [30_000, 120_000, 600_000] as const
 
 export class Sync extends OutboxSync<InflightContent> {
 	private syncTimeout: ReturnType<typeof createExecutableTimeout> | null = null
-	// VC3: per-note count of CONSECUTIVE non-network, non-auth SDK rejections. Transient (in
+	// Per-note count of CONSECUTIVE non-network, non-auth SDK rejections. Transient (in
 	// memory only — never persisted to disk), reset on any successful sync or when the note's
-	// inflight is dropped/drained. Bounds the #40 drop so a one-off `Server` error never loses
+	// inflight is dropped/drained. Bounds the permanent-rejection drop so a one-off `Server` error never loses
 	// the first edit, while a genuine permission rejection still un-wedges after N attempts.
 	private readonly nonRetryableRejections: Map<string, number> = new Map<string, number>()
 	// Notes whose remote-edit prompt is open, by open prompt count: passes leave them alone, so the answer
@@ -133,7 +133,7 @@ export class Sync extends OutboxSync<InflightContent> {
 	}
 
 	// Drops a note's unsynced edits outside a sync pass (remote-edit reload, restoreFromHistory) so no pass
-	// pushes them over the version being loaded. VC3: resets its strike count too — no pass sees the empty
+	// pushes them over the version being loaded. Resets its strike count too — no pass sees the empty
 	// state to clear it, so the next editing session would otherwise drop a fresh edit after one failure.
 	public async discardInflight(noteUuid: string): Promise<boolean> {
 		useNotesInflightStore.getState().setInflightContent(prev => {
@@ -226,7 +226,7 @@ export class Sync extends OutboxSync<InflightContent> {
 	}
 
 	protected override async restoreFromDisk(): Promise<void> {
-		// #41 fix: this is the ONLY disk→store bridge, so it MUST hydrate the store
+		// This is the ONLY disk→store bridge, so it MUST hydrate the store
 		// even with no network. The previous structure gated `setInflightContent` on
 		// a successful cloud fetch (`listNotes` + `getNoteContent`), so an offline
 		// boot threw before hydration and stranded persisted edits for the whole
@@ -300,7 +300,7 @@ export class Sync extends OutboxSync<InflightContent> {
 						})
 					)
 
-					// #4 principle applied to restore: drop a disk-seeded inflight entry already synced with
+					// The push-prune rule applied to restore: drop a disk-seeded inflight entry already synced with
 					// the cloud or orphaned (note gone) — see notesOutboxReconcile.ts for the full rule. Applied
 					// as a functional update so any edit made during the fetch is preserved.
 					useNotesInflightStore
@@ -326,7 +326,7 @@ export class Sync extends OutboxSync<InflightContent> {
 
 		this.resolveInit()
 
-		// #41 fix: kick sync() when we restored something from disk AND the store
+		// Kick sync() when we restored something from disk AND the store
 		// still holds pending work — driven by the STORE (the source of truth for
 		// pending work), never the fetch result, so offline-restored inflight is
 		// queued for the reconnect listener. `result.data` only reports whether disk
@@ -348,7 +348,7 @@ export class Sync extends OutboxSync<InflightContent> {
 					return null
 				}
 
-				// VC3: drop stale rejection counters for notes whose inflight is gone (drained,
+				// Drop stale rejection counters for notes whose inflight is gone (drained,
 				// cleared via the remote-edit reload, or pruned on reconcile). Otherwise a fresh
 				// edit on a previously-rejected note would inherit a stale count and lose part of
 				// its retry budget.
@@ -358,7 +358,7 @@ export class Sync extends OutboxSync<InflightContent> {
 					}
 				}
 
-				// D3: one overwrite toast per note per pass. Each note is pushed at most once per
+				// One overwrite toast per note per pass. Each note is pushed at most once per
 				// pass anyway (only its most recent entry goes out), so this is belt-and-braces
 				// against ever stacking duplicate toasts for the same note.
 				const toastedConflicts = new Set<string>()
@@ -412,7 +412,7 @@ export class Sync extends OutboxSync<InflightContent> {
 		signal: AbortSignal,
 		toastedConflicts: Set<string>
 	): Promise<void> {
-		// #34 fix: resolve the live note from the query cache so that any
+		// Resolve the live note from the query cache so that any
 		// metadata changes (type, participants, encryptionKey) that arrived
 		// via socket between the render-time snapshot and the debounce flush
 		// are reflected in the setContent call. Fall back to the snapshot
@@ -420,7 +420,7 @@ export class Sync extends OutboxSync<InflightContent> {
 		const cachedNotes = notesQueryGet()
 		const liveNote = cachedNotes?.find(n => n.uuid === noteUuid) ?? snapshot.note
 
-		// D3: conflict DETECTION, never prevention — local edits win and the push below
+		// Conflict DETECTION, never prevention — local edits win and the push below
 		// goes out (user decision: no blocking), except for a note open in an editor,
 		// whose user is asked instead, as over an edit the socket reported. When
 		// the entry carries its session's base hash, peek at the note's current cloud
@@ -474,7 +474,7 @@ export class Sync extends OutboxSync<InflightContent> {
 			mostRecentContent = newest
 		}
 
-		// #4 fix: capture the LOCAL author-time of the entry we are about to
+		// Capture the LOCAL author-time of the entry we are about to
 		// push BEFORE the await. The prune below must remove exactly the
 		// content we actually sent (and strictly-older entries), never use the
 		// server's `editedTimestamp`. The two are different clocks in the same
@@ -514,14 +514,14 @@ export class Sync extends OutboxSync<InflightContent> {
 				contentHash: pushedContentHash
 			})
 		} catch (e) {
-			// #40 hardening: a read-only / shared / history note whose edit
+			// A read-only / shared / history note whose edit
 			// reaches sync (e.g. Quill failed to enforce readOnly) is rejected
 			// by the server with a permanent error. The old behaviour kept the
 			// entry forever, so every sync re-attempted it and `hasInflightContent`
 			// stayed true — permanently DISABLING the note's content query
 			// (`enabled: !hasInflightContent`) and wedging the editor.
 			//
-			// VC3 (data-loss fix): the previous drop fired on ANY non-network SDK
+			// Data-loss fix: the previous drop fired on ANY non-network SDK
 			// error, so a TRANSIENT `Server` (the catch-all for non-`internal_error`
 			// API errors) or an `Unauthenticated` (re-auth-recoverable, e.g. right
 			// after a password change) silently destroyed a real edit on a WRITABLE
@@ -612,7 +612,7 @@ export class Sync extends OutboxSync<InflightContent> {
 			})
 		})
 
-		// D3: the content we just pushed IS the cloud content now, so it becomes the
+		// The content we just pushed IS the cloud content now, so it becomes the
 		// base for every entry typed during the round trip (they survive the prune
 		// below). Without this refresh the next pass would compare those entries
 		// against their stale session base and flag our OWN push as a conflict.
@@ -632,7 +632,7 @@ export class Sync extends OutboxSync<InflightContent> {
 			return updated
 		})
 
-		// D3: toast only AFTER the push landed (a failed push overwrites nothing and
+		// Toast only AFTER the push landed (a failed push overwrites nothing and
 		// is retried — the next pass re-detects), once per note per pass, and never
 		// for an aborted pass (logout must stay silent).
 		if (overwritesNewerRemoteContent && !signal.aborted && !toastedConflicts.has(noteUuid)) {

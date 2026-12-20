@@ -68,7 +68,7 @@ const GalleryHeader = ({
 }: {
 	animatedStyle: ReturnType<typeof useAnimatedStyle<{ opacity: number }>>
 	goBack: () => void
-	// "none" while the gallery hides the header for immersive landscape video (#53) — an
+	// "none" while the gallery hides the header for immersive landscape video — an
 	// opacity-0 overlay still hit-tests, so its close/menu buttons must be taken out of the
 	// touch tree explicitly.
 	pointerEvents?: "auto" | "none"
@@ -104,7 +104,7 @@ const GalleryHeader = ({
 	// The scrim earns its place only once content is actually behind the title, so it fades in on
 	// the scrolled crossing rather than being painted from the first frame. Applied to a wrapper
 	// NESTED inside the header's own animated opacity, so the two multiply: a header hidden for
-	// immersive video (#53) cannot show a visible scrim through it.
+	// immersive video cannot show a visible scrim through it.
 	const scrimAnimatedStyle = useAnimatedStyle(() => {
 		return {
 			opacity: withTiming(contentScrolled ? 1 : 0, {

@@ -82,7 +82,7 @@ export const Menu = ({
 		}
 	} satisfies MenuButton
 
-	// D4c: a failed send only exists locally (it was never committed server-side), so the
+	// A failed send only exists locally (it was never committed server-side), so the
 	// server-bound actions (reply/edit/delete) would target a message uuid the server doesn't
 	// know. Offer retry (re-queue + kick the sync) and remove (discard the failed send) instead.
 	const buttons = isFailedInflight

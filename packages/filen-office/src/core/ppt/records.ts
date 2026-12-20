@@ -138,7 +138,7 @@ export const RT = {
 	subEffect: 0xf145
 } as const
 
-// §1.12 ppt budgets.
+// The reader's hostile-input budgets.
 export interface PptBudgets {
 	readonly records: number
 	readonly persistIds: number

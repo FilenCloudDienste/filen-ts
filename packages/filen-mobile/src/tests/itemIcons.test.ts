@@ -214,9 +214,9 @@ describe("directorySvg", () => {
 })
 
 // ─────────────────────────────────────────────────────────────────────────────
-// resolveFileIconKey — B39 diff-check
+// resolveFileIconKey — diff-check
 //
-// B39 replaced FileIcon's old two-switch classification (a first switch keyed on getPreviewType with
+// resolveFileIconKey replaced FileIcon's old two-switch classification (a first switch keyed on getPreviewType with
 // NO "code" case, falling through to a second, independently hand-maintained extname switch) with
 // @filen/shared's fileIconKey. Every row below is the extension-by-extension diff against that old
 // behavior, run under Platform.OS "ios" (the reactNative mock's default) so the EXPO_*_SUPPORTED_
@@ -224,7 +224,7 @@ describe("directorySvg", () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe("resolveFileIconKey", () => {
-	it("matches mobile's pre-B39 classification for every extension that did not change", () => {
+	it("matches mobile's previous classification for every extension that did not change", () => {
 		const UNCHANGED_CASES: [name: string, expected: string][] = [
 			// image — via EXPO_IMAGE_SUPPORTED_EXTENSIONS
 			["photo.png", "image"],
@@ -297,7 +297,7 @@ describe("resolveFileIconKey", () => {
 			["app.jar", "exe"],
 			["app.exe", "exe"],
 			["app.bin", "exe"],
-			// code — already correctly classified before B39 (mobile's old extname switch already
+			// code — already correctly classified before resolveFileIconKey (mobile's old extname switch already
 			// listed these, including the orphan .ahk entry)
 			["main.ts", "code"],
 			["main.rs", "code"],
@@ -314,7 +314,7 @@ describe("resolveFileIconKey", () => {
 		}
 	})
 
-	// The nine extensions whose icon changes from "other" to "code" as B39's documented side effect:
+	// The nine extensions whose icon changes from "other" to "code" as resolveFileIconKey's documented side effect:
 	// getPreviewType already classified these as "code" (previewType.ts consumes @filen/shared's
 	// CODE_FILE_EXTENSIONS), but FileIcon's old first switch had no "code" case to consume that result,
 	// and its second, independently hand-maintained extname switch never listed these eight — plus

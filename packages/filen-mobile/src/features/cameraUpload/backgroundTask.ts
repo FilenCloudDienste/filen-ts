@@ -224,12 +224,12 @@ TaskManager.defineTask(TASK_NAME, async () => {
 async function runBackgroundSync(mediaTriggered: boolean): Promise<BackgroundTaskResult> {
 	const startedAt = Date.now()
 
-	// Run-log state, written as ONE breadcrumb after the run settles (audit B6). Neither OS scheduler
+	// Run-log state, written as ONE breadcrumb after the run settles. Neither OS scheduler
 	// sees the value this task returns, and a run that skips at a gate logs nothing, so the persisted
 	// entry is the only guaranteed field-diagnosable trace of this run.
 	let phase: BackgroundRunPhase = "setup"
 	let cancelled = false
-	// BG-01: cameraUpload.sync() never rejects (it swallows + store-logs its own failures), so a camera-
+	// cameraUpload.sync() never rejects (it swallows + store-logs its own failures), so a camera-
 	// phase failure would otherwise leave the outer run() successful and the breadcrumb would record
 	// "success" — blinding field diagnosis of "background uploads never run". Capture its surfaced
 	// result so the breadcrumb + return reflect a camera failure symmetrically with the offline phase.
@@ -469,7 +469,7 @@ async function runBackgroundSync(mediaTriggered: boolean): Promise<BackgroundTas
 	})
 
 	// A run is a failure if the outer run() threw (offline phase rejects) OR the camera phase surfaced
-	// a swallowed failure (BG-01). errorMessage prefers the outer error (offline) when present, else
+	// a swallowed failure. errorMessage prefers the outer error (offline) when present, else
 	// the camera error.
 	const runFailed = !result.success || cameraFailed
 	const runError = !result.success ? result.error : cameraError
@@ -496,7 +496,7 @@ async function runBackgroundSync(mediaTriggered: boolean): Promise<BackgroundTas
 	if (runFailed) {
 		logger.error("cameraUpload", "Background sync task failed", { phase, cameraFailed, error: runError })
 
-		// Honest semantics note (audit B3, 2026-06-11): the INSTALLED expo-background-task
+		// Semantics note: the INSTALLED expo-background-task
 		// discards this value on both platforms — iOS always calls
 		// task.setTaskCompleted(success: true) (BackgroundTaskAppDelegate.swift ignores the
 		// completion result) and Android always returns WorkManager Result.success(). The

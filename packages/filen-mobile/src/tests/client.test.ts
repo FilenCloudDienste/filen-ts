@@ -293,7 +293,7 @@ describe("queryClient default query options", () => {
 	})
 })
 
-// ─── decideQueryErrorAction (pure decision, Bug #49) ─────────────────────────
+// ─── decideQueryErrorAction (pure decision) ─────────────────────────
 
 describe("decideQueryErrorAction", () => {
 	const baseDeps = {
@@ -392,7 +392,7 @@ describe("decideQueryErrorAction", () => {
 	})
 })
 
-// ─── QueryCache onError sink (Bug #49: once-per-settled-error UX) ─────────────
+// ─── QueryCache onError sink (once-per-settled-error UX) ─────────────
 
 describe("QueryCache onError sink", () => {
 	type OnError = (err: unknown, query: { queryKey: unknown[] }) => void
@@ -782,7 +782,7 @@ describe("QueryUpdater.set", () => {
 
 // ─── QueryPersisterKv dirty-set restoration on write failure ─────────────────
 //
-// Regression tests for Bug #21:
+// Regression tests:
 // persistNow() and runPersistAsync() must restore dirty sets on SQLite failure
 // so entries are retried by the next debounce cycle rather than silently dropped.
 

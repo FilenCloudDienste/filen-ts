@@ -7,7 +7,7 @@ import { checkState, diffState } from "../grader"
 // The fixture's own answer to each batch case: its call, on the directory the model would have found, leaves exactly
 // the state the case expects, so a model that calls it right passes.
 describe("batch cases", () => {
-	it("cover every language and the plan's categories", () => {
+	it("cover every language and the four categories", () => {
 		expect(new Set(BATCH_CASES.map(item => item.lang))).toEqual(new Set(LANGUAGES))
 		expect(BATCH_CASES.length).toBeGreaterThanOrEqual(80)
 

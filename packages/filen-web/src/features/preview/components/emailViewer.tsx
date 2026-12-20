@@ -538,7 +538,7 @@ function EmailView({ item, bytes }: { item: DriveItem; bytes: Uint8Array }) {
 	)
 }
 
-// An e-mail message (E1): subject, sender, date and recipients; its HTML body in a script-less frame with nothing remote
+// An e-mail message: subject, sender, date and recipients; its HTML body in a script-less frame with nothing remote
 // loaded and its links listed beside it, or its text, or (an .eml's) its source, read-only; its attachments to open here (through
 // NestedFileViewer, from the Blob the parse made), download or save to the drive.
 export function EmailViewer({ item }: { item: DriveItem }) {

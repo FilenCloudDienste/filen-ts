@@ -55,7 +55,7 @@ export const DEFAULT_CUSTOM_CONCURRENCY = TRANSFER_PRESET_VALUES[DEFAULT_TRANSFE
 // at 2× the SDK's own default (16) and leaves a huge FD margin on iOS,
 // prioritising reliable video streaming over peak bulk-transfer parallelism. maxParallelRequests /
 // maxIoMemoryUsage below are mirrored (no consumer found in the pinned SDK, but set to avoid any
-// regression — see the design doc).
+// regression).
 export type ResolvedTransferValues = {
 	concurrency: number
 	fileIoMemoryBudget: bigint

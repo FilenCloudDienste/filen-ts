@@ -401,7 +401,7 @@ describe("tracked changes recorded in equations", () => {
 
 const gate = (inner: string, source = ""): Promise<string | undefined> => mathGate(inner, { source })
 
-// ---- review fixes ---------------------------------------------------------------------------------------------
+// ---- edge cases ------------------------------------------------------------------------------------------------
 
 const W16DU = 'xmlns:w16du="http://schemas.microsoft.com/office/word/2023/wordml/word16du"'
 const plainRun = (text: string): string => `<m:r><m:t>${text}</m:t></m:r>`

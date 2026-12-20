@@ -14,9 +14,9 @@ import { assistant } from "@/locales/en/assistant"
 // editor's own undo, Discard leaves the text alone, and Accept stays off for a result that adds a link the selection
 // did not hold. Read lane: the read-tree DOCX is only changed in the page (read lanes turn the office autosave off).
 
-const DOCUMENT = "w3-headers.docx" satisfies (typeof FIXTURE_FILES)["docx-edit"][number]
+const DOCUMENT = "docx-headers.docx" satisfies (typeof FIXTURE_FILES)["docx-edit"][number]
 const ORIGINAL = DOCX_FIXTURE_TEXT[DOCUMENT]
-const SHORTENED = "W3 short fixture"
+const SHORTENED = "DOCX short fixture"
 
 function line(page: Page, text: string): Locator {
 	return page.locator(".fo-docx-page .fo-docx-line").filter({ hasText: text }).first()

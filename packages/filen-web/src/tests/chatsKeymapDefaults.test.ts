@@ -62,7 +62,7 @@ const DEFAULT_KEYS: ComposerKeys = {
 }
 
 describe("CHATS_ACTIONS", () => {
-	it("ships the batch's defaults", () => {
+	it("ships its defaults", () => {
 		expect(defaultOf("chats.newChat")).toBe("n")
 		expect(defaultOf("chats.search")).toBe("mod+f")
 		expect(defaultOf("chats.nextChat")).toBe("alt+arrowdown")

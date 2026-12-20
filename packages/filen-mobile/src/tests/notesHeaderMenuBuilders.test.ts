@@ -222,7 +222,7 @@ function defaultParams() {
 }
 
 // ---------------------------------------------------------------------------
-// #46 — buildNotesHeaderRightItems
+// buildNotesHeaderRightItems
 // ---------------------------------------------------------------------------
 
 describe("buildNotesHeaderRightItems", () => {

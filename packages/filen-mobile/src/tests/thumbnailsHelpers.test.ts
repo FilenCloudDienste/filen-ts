@@ -45,7 +45,7 @@ beforeEach(() => {
 })
 
 // ---------------------------------------------------------------------------
-// abortError — item #12
+// abortError
 // Branch 1: signal.reason instanceof Error  → return that Error as-is
 // Branch 2: reason is non-null/non-undefined but not an Error → new Error(String(reason))
 // Branch 3: reason is undefined/null / no signal → new Error('Aborted')

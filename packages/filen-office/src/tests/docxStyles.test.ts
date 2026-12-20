@@ -639,7 +639,7 @@ describe("table styles", () => {
 	})
 })
 
-describe("review cases", () => {
+describe("edge cases", () => {
 	it("measures toggles in styles against the document defaults (MS-OI29500)", () => {
 		const f = fixture(
 			NORMAL +

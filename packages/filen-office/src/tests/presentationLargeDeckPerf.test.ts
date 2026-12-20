@@ -24,7 +24,7 @@ const LEFT_SLACK = 8 * MiB
 interface LargeDeck {
 	readonly path: string
 	readonly format: "pptx" | "odp"
-	// §1.12's open and save rows of the format.
+	// The format's open and save budgets.
 	readonly openCpuMs: number
 	readonly modelMiB: number
 	readonly saveCpuMs: number

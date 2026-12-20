@@ -361,7 +361,7 @@ describe("typingLabel", () => {
 	})
 })
 
-// ─── composeMessageList (D4c) ───────────────────────────────────────────────────
+// ─── composeMessageList ───────────────────────────────────────────────────
 
 // Server messages carry a server uuid and an empty inflightId; optimistic/inflight messages use
 // their inflightId as inner.uuid (see input/index.tsx send()).

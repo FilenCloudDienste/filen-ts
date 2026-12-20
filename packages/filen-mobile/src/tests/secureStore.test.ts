@@ -49,7 +49,7 @@ import { fs, File, setMtime, clearMtimes } from "@/tests/mocks/expoFileSystem"
 import { isAvailableAsync, getItemAsync, setItemAsync, AFTER_FIRST_UNLOCK } from "@/tests/mocks/expoSecureStore"
 import { mockMmkv } from "@/tests/mocks/reactNativeMMKV"
 
-// Audit B1 (2026-06-11): every keychain WRITE of the encryption key must carry
+// Every keychain WRITE of the encryption key must carry
 // kSecAttrAccessibleAfterFirstUnlock — the expo-secure-store default (WhenUnlocked) made the
 // key unreadable while the device is locked, killing every locked-device background run.
 const ENCRYPTION_KEY_KEYCHAIN_OPTIONS = { keychainAccessible: AFTER_FIRST_UNLOCK }
@@ -66,7 +66,7 @@ function createSecureStore(): SecureStoreInstance {
  * Captures the encryption key written to ExpoSecureStore during a store.init() call.
  * More robust than indexing mock.calls[0] because it captures the key at call time,
  * insulating the test from any previous calls that may not have been fully cleared.
- * Fresh keys are generated under the AFU-named item (audit B1 revision).
+ * Fresh keys are generated under the AFU-named item.
  */
 function captureEncryptionKey(): Promise<string> {
 	return new Promise(resolve => {
@@ -1050,16 +1050,16 @@ describe("SecureStore", () => {
 		})
 	})
 
-	describe("undecryptable store: recover from backup, else reset — never brick (supersedes the finding-51 throw-forever)", () => {
+	describe("undecryptable store: recover from backup, else reset — never brick", () => {
 		const fileUri = "file:///shared/group.io.filen.app/secureStore/v1/securestore.bin"
 
-		// Spec change (2026-06-12, user-approved): a GCM auth-tag failure is DETERMINISTIC —
+		// A GCM auth-tag failure is DETERMINISTIC —
 		// retrying can never succeed, so the old reject-forever behavior was a permanent
 		// brick (setup-failed retry loop) for disk corruption, key rotation, or restore
 		// mixing. The recovery ladder is: newest valid same-key .bak (zero loss for the
 		// interrupted-write case) → fresh empty store (one-time re-login; the cloud is the
 		// source of truth). Only TRANSIENT IO failures still throw and preserve the file —
-		// that is the surviving core of finding 51 (see the IO test below).
+		// so set()'s merge base never collapses on a hiccup (see the IO test below).
 
 		it("a corrupt destination with a VALID same-key backup recovers the newest good state (zero loss)", async () => {
 			const store1 = createSecureStore()
@@ -1148,7 +1148,7 @@ describe("SecureStore", () => {
 			expect(fs.get(fileUri)).toBeUndefined()
 		})
 
-		it("a TRANSIENT IO read failure still throws and leaves the file untouched (the surviving finding-51 core)", async () => {
+		it("a TRANSIENT IO read failure still throws and leaves the file untouched", async () => {
 			const store1 = createSecureStore()
 			const keyCapture = captureEncryptionKey()
 
@@ -1299,7 +1299,7 @@ describe("SecureStore", () => {
 		})
 	})
 
-	describe("crash-recovery from orphaned backup (finding 52)", () => {
+	describe("crash-recovery from orphaned backup", () => {
 		const fileUri = "file:///shared/group.io.filen.app/secureStore/v1/securestore.bin"
 		const dirUri = "file:///shared/group.io.filen.app/secureStore/v1"
 

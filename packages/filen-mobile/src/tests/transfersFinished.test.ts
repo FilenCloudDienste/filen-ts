@@ -256,7 +256,7 @@ describe("finishedTransferSubtitle", () => {
 		expect(finishedTransferSubtitle(finished, t)).toBe("transfer_failed")
 	})
 
-	it("renders the localized error count for a completedWithErrors transfer (C1 settle honesty)", () => {
+	it("renders the localized error count for a completedWithErrors transfer (settle honesty)", () => {
 		const { t, calls } = makeT()
 		const finished = makeFinished("a", 100, { outcome: "completedWithErrors", errorCount: 3 })
 

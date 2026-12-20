@@ -288,10 +288,10 @@ describe("Sqlite", () => {
 		})
 	})
 
-	// D2 — defense-in-depth for the logout wipe: an aborted sync's late INSERT that
+	// Defense-in-depth for the logout wipe: an aborted sync's late INSERT that
 	// started BEFORE clearAsync() but executes AFTER it must be discarded, never
 	// re-INSERTed into the just-emptied kv. Mirrors cache.ts's clearGeneration pattern.
-	describe("kv clear-generation guard (D2)", () => {
+	describe("kv clear-generation guard", () => {
 		it("discards a write that started before clearAsync and lands after it", async () => {
 			const sqlite = await createSqlite()
 

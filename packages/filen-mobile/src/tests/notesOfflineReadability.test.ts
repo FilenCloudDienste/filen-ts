@@ -42,7 +42,7 @@ const PERSISTED_QUERIES = [
  * `accountQuery` is persisted too and is deliberately NOT here.
  *
  * Its subscription-tier reads (`userIsSubbed`, the plan subtitle) are the one place where showing
- * stale data is arguably worse than showing none, so those stay status-gated as a product decision.
+ * stale data is arguably worse than showing none, so those deliberately stay status-gated.
  * The reads where staleness is plainly better — the storage bar, the avatar, and the
  * master-keys-not-exported warning — were converted, but the query still has status gates, so
  * listing it here would fail the scan for a reason that is not a bug.

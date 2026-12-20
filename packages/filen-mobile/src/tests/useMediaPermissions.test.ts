@@ -222,7 +222,7 @@ describe("hasAllNeededMediaPermissions", () => {
 		expect(result).toBe(false)
 	})
 
-	// #20 — cameraRequest.granted=true but expires!='never' is the untested OR-branch
+	// cameraRequest.granted=true but expires!='never' is the untested OR-branch
 	it("returns false when shouldRequest=true, mediaLibrary request succeeds, camera granted=true but expires!='never'", async () => {
 		// Both permissions fail the initial check
 		mockMediaLibraryPermissions.granted = false
@@ -575,7 +575,7 @@ describe("useMediaPermissions — return shape derivation from query data", () =
 		expect(typeof (result.current as { requestPermissions?: unknown }).requestPermissions).toBe("function")
 	})
 
-	// #221 — actually invoke the hook's requestPermissions wrapper instead of just checking typeof
+	// Actually invoke the hook's requestPermissions wrapper instead of just checking typeof
 	it("requestPermissions returns true when permissions are fully granted and triggers refetch via defer", async () => {
 		// All permissions already granted — hasAllNeededMediaPermissions({shouldRequest:true}) returns true
 		setAllGranted()

@@ -445,7 +445,7 @@ describe("table commands", () => {
 		expect(sum(columns(new DocxEditorSession(context), "Cell text"))).toBe(2769)
 	})
 
-	// Fails until review/accept.ts looks past a table the resolution takes out whole (F4-needs-accept.ts.md).
+	// Accepting or rejecting looks past a table the resolution takes out whole (review/accept.ts).
 	it("rejecting a tracked table insertion joins the paragraph it split", async () => {
 		const layout = await editedLayout(docx(""))
 		const session = layout.session

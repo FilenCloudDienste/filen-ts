@@ -123,7 +123,7 @@ describe("chatsInflight", () => {
 		})
 	})
 
-	describe("purgeChatInflightState (D4b + M5)", () => {
+	describe("purgeChatInflightState", () => {
 		it("removes the chat's queued messages and leaves other chats' queues untouched", async () => {
 			chatsState.inflightMessages = {
 				"chat-1": { chat: mockChat("chat-1"), messages: [mockMessage("msg-1", "chat-1")] },
@@ -166,7 +166,7 @@ describe("chatsInflight", () => {
 			expect(flushed["chat-2"]).toBeDefined()
 		})
 
-		it("removes the three per-chat draft keys (M5)", async () => {
+		it("removes the three per-chat draft keys", async () => {
 			await purgeChatInflightState("chat-1")
 
 			expect(mockSecureStoreRemove).toHaveBeenCalledTimes(3)
@@ -229,7 +229,7 @@ describe("chatsInflight", () => {
 		})
 	})
 
-	describe("retryInflightMessage (D4c)", () => {
+	describe("retryInflightMessage", () => {
 		it("re-enqueues a dropped message from the error snapshot, clears the error, flushes and kicks a sync", async () => {
 			const chat = mockChat("chat-1")
 			const snapshot = mockMessage("msg-1", "chat-1", "snapshot copy")
@@ -314,7 +314,7 @@ describe("chatsInflight", () => {
 		})
 	})
 
-	describe("removeInflightMessage (D4c)", () => {
+	describe("removeInflightMessage", () => {
 		it("drops the message from the queue, its error entry and the query-cache copy, then flushes", async () => {
 			const chat = mockChat("chat-1")
 			const queued = mockMessage("msg-1", "chat-1")

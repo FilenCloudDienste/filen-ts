@@ -42,7 +42,7 @@ class SecureStore {
 
 	public readonly fallbackMmkvId: string = "securestore.fallback.mmkv"
 	public readonly secureStoreFileName: string = "securestore.bin"
-	// Renamed from "encryptionKey" ONCE (2026-06-12): keychain items keep their accessibility
+	// Renamed from "encryptionKey" ONCE: keychain items keep their accessibility
 	// class forever — expo-secure-store's duplicate-item path is a SecItemUpdate whose update
 	// dictionary carries ONLY kSecValueData (SecureStoreModule.swift update()), so a same-name
 	// item written under the old kSecAttrAccessibleWhenUnlocked default could never be moved to
@@ -245,7 +245,7 @@ class SecureStore {
 		}
 	}
 
-	// Cross-process crash-recovery scan (finding 52). write() commits in two non-atomic moveSync
+	// Cross-process crash-recovery scan. write() commits in two non-atomic moveSync
 	// steps; a hard kill between them leaves the only intact copy under a UUID-named
 	// .securestore.bak.* sibling. When the destination is missing/zero-length, enumerate the
 	// backups, pick the newest by mtime, restore it into the canonical destination, and validate
@@ -320,7 +320,7 @@ class SecureStore {
 	// promote newest valid same-key .bak → reset to empty); attempts the same backup recovery
 	// when the destination is missing/zero-length. Returns null when the store is empty after
 	// the ladder (genuinely absent, or reset — caller proceeds logged-out). THROWS only on
-	// transient IO read failures — the surviving core of finding 51, so set()'s merge base
+	// transient IO read failures, so set()'s merge base
 	// never collapses on a hiccup. Callers decide whether to swallow (read() → get()) or
 	// propagate (readExisting() → set()/remove()/init()).
 	private loadFromDisk(encryptionKey: string): Record<string, unknown> | null {
@@ -330,7 +330,7 @@ class SecureStore {
 
 		if (destinationPresent) {
 			// IO read failures stay OUTSIDE the try below: they are transient and must keep
-			// throwing — the surviving core of finding 51 (set()'s read-modify-write merge
+			// throwing (set()'s read-modify-write merge
 			// base must never collapse to {} on a hiccup). Only the deterministic crypto
 			// verdict participates in the recovery ladder.
 			const bytes = this.secureStoreFile.bytesSync()
@@ -338,7 +338,7 @@ class SecureStore {
 			try {
 				return this.adopt(this.decryptStorePayload(bytes, encryptionKey))
 			} catch (e) {
-				// RECOVERY LADDER (2026-06-12, supersedes the old throw-forever): a GCM
+				// RECOVERY LADDER (supersedes the old throw-forever): a GCM
 				// auth-tag failure is deterministic — the payload is cryptographically dead
 				// under the live key (renamed/lost key, disk corruption, restore mixing) and
 				// no retry can ever succeed; the old reject path was a permanent brick
@@ -380,7 +380,7 @@ class SecureStore {
 
 	// Non-destructive read used by get(): degrades a read/decrypt/IO failure to null (logs only).
 	// NEVER use this as the read-modify-write merge base — a degraded null there would clobber a
-	// present-but-unreadable store (finding 51); set()/remove()/init() use readExisting() instead.
+	// present-but-unreadable store; set()/remove()/init() use readExisting() instead.
 	private async read(): Promise<Record<string, unknown> | null> {
 		try {
 			return await this.readExisting()
@@ -395,7 +395,7 @@ class SecureStore {
 	// null ONLY when the store is genuinely absent/zero-length (and no backup is recoverable), and
 	// THROWS on any decrypt/IO/deserialize failure of a present payload. This is what prevents a
 	// transient read failure from collapsing the merge base to {} and destructively overwriting the
-	// whole encrypted store with the single key being written (finding 51).
+	// whole encrypted store with the single key being written.
 	private async readExisting(): Promise<Record<string, unknown> | null> {
 		return await runOrThrow(async defer => {
 			if (this.readCache) {
@@ -525,7 +525,7 @@ class SecureStore {
 				this.ensureDirectories()
 
 				// readExisting() (not read()) so a present-but-unreadable store rejects here WITHOUT ever
-				// reaching write({ [key]: value }) — which would destroy every other stored secret (finding 51).
+				// reaching write({ [key]: value }) — which would destroy every other stored secret.
 				const current = this.readCache ?? (await this.readExisting()) ?? {}
 				// `current` mirrors disk, so an unchanged value is already persisted: skip the whole-store reseal.
 				if (!(Object.hasOwn(current, key) && isEqual(current[key], value))) {
@@ -575,7 +575,7 @@ class SecureStore {
 				this.ensureDirectories()
 
 				// readExisting() (not read()) so a present-but-unreadable store rejects here WITHOUT ever
-				// reaching write({ ...rest }) — which would destroy every other stored secret (finding 51).
+				// reaching write({ ...rest }) — which would destroy every other stored secret.
 				const current = this.readCache ?? (await this.readExisting()) ?? {}
 				// An absent key leaves nothing to rewrite.
 				if (Object.hasOwn(current, key)) {
@@ -742,7 +742,7 @@ export function useSecureStore<T>(key: string, initialValue: T): [T, (fn: T | ((
 						// overlapping cross-instance sets on the same key compute from a stale base and
 						// the loser silently clobbers the winner — the self-echo flag (isLocalUpdateRef)
 						// drops the winner's secureStoreChange echo while this set() is in flight, so
-						// lastValueRef never catches up (CU-06). The direct-value form needs no re-read.
+						// lastValueRef never catches up. The direct-value form needs no re-read.
 						const now =
 							typeof fn === "function" ? (fn as (prev: T) => T)((await secureStore.get<T>(key)) ?? lastValueRef.current) : fn
 

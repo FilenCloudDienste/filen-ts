@@ -304,7 +304,7 @@ async function readOnePlaylistEntry(file: SdkFile, nextParsed: Map<string, Playl
 
 		return { status: "ok", playlist: withoutKnownDead(parsed) }
 	} catch (error) {
-		// AU-05 parity: an isolated per-playlist read failure never collapses the whole screen — skip
+		// An isolated per-playlist read failure never collapses the whole screen — skip
 		// just this row, keep the rest.
 		log.warn("audio", "playlist read failed; skipping it", { uuid: base.data.uuid, error })
 

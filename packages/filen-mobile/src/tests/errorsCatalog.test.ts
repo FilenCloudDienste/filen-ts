@@ -14,7 +14,7 @@ vi.mock("@filen/sdk-rs", () => {
 	// property access). We set Io: "IO" so the mock property matches the SDK constant value.
 	// HeifError is not in the published SDK type union but IS referenced in the switch; we set
 	// HeifError: "HeifError" which means the switch case CAN match if the SDK ever emits that kind,
-	// but in practice it will fall through to the default branch (see deferred note in spec output).
+	// but in practice it will fall through to the default branch.
 	const ErrorKind = {
 		Server: "Server",
 		Unauthenticated: "Unauthenticated",
@@ -48,7 +48,7 @@ vi.mock("@filen/sdk-rs", () => {
 		LockLost: "LockLost",
 		// HeifError is referenced in the utils.ts switch but absent from the SDK published type union.
 		// We set it to "HeifError" so the mock property resolves; whether the SDK emits this value
-		// at runtime is the open question flagged in the deferred section.
+		// at runtime is unconfirmed.
 		HeifError: "HeifError"
 	}
 

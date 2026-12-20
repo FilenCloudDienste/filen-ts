@@ -4,7 +4,7 @@ export const toSignalOpts = (signal?: AbortSignal): { signal: AbortSignal } | un
 
 // wrapAbortSignalForSdk allocates TWO uniffi (Rust Arc-backed) handles per call — a
 // ManagedAbortController AND its .signal() — and the RN bindings have NO FinalizationRegistry, so BOTH
-// must be freed explicitly once the SDK call settles or they leak (TC-01). The controller and the
+// must be freed explicitly once the SDK call settles or they leak. The controller and the
 // source-signal abort listener are tracked here, keyed by the returned signal, so callers free
 // everything via disposeSdkAbortSignal(signal) instead of signal.uniffiDestroy() (which frees only the
 // signal and leaks the controller).

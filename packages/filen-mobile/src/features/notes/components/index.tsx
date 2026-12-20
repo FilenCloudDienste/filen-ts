@@ -136,7 +136,7 @@ const Notes = () => {
 
 	// The visible note rows the list actually renders (data items only). Passed to the
 	// Header so select-all / deselect-all operate on the SAME search-filtered set —
-	// otherwise they'd silently target search-hidden notes (#15).
+	// otherwise they'd silently target search-hidden notes.
 	const visibleNotes = notes.filter((note): note is NoteDataItem => note.type === "note")
 
 	// Built before notesTags: the tags sort (by "last activity" / note count) reads this index.
@@ -180,7 +180,7 @@ const Notes = () => {
 	})()
 
 	// Stale-selection purge against the view's own membership. narrowedNotes only holds live notes
-	// whose owner is not blocked, so this one rule also drops notes that were deleted (#42 — a remote
+	// whose owner is not blocked, so this one rule also drops notes that were deleted (a remote
 	// delete can slip past the socket handler's synchronous prune) or whose owner became blocked. In a
 	// narrowed view a note can also leave the list while still existing, and the header's bulk actions
 	// must not keep counting it. Offline membership IS the ledger (un-mark a note and it goes); shared
@@ -268,7 +268,7 @@ const Notes = () => {
 		}, [])
 	)
 
-	// Selection-ghost purge (#37): a per-tag delete (tag context menu → Delete) or a
+	// Selection-ghost purge: a per-tag delete (tag context menu → Delete) or a
 	// remote delete optimistically strips the tag from notesTagsQuery but never touches
 	// selectedTags, leaving a ghost that breaks the select/deselect-all toggle and lets
 	// bulk ops target a tag that no longer exists. Reconcile selectedTags against the

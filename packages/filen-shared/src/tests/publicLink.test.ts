@@ -38,7 +38,7 @@ describe("parseFilenPublicLink — new path format (letters swapped from legacy)
 		})
 	})
 
-	it("widens to an uppercase host, path letter and uuid (the i-flag this batch adds)", () => {
+	it("widens to an uppercase host, path letter and uuid (case-insensitive match)", () => {
 		const upper = UUID_MIXED.toUpperCase()
 
 		expect(parseFilenPublicLink(`HTTPS://APP.FILEN.IO/F/${upper}#${KEY_HEX}`)).toEqual({

@@ -141,7 +141,7 @@ export function buildNotesHeaderRightItems({
 	// The raw selection — drives selection-count gating, the select-all toggle and the
 	// "N selected" title. May contain ghosts (remote-deleted notes still in the store).
 	selectedNotes: Note[]
-	// #42 / D7: the LIVE, ghost-purged selection (selected notes still present in the query
+	// The LIVE, ghost-purged selection (selected notes still present in the query
 	// result). ALL bulk ops + export + bulk-tag operate on THIS set so a remote-deleted note
 	// can't fail the whole batch. noteFlags is already aggregated from this same set in the caller.
 	selectedNotesLive: Note[]

@@ -129,7 +129,7 @@ export function useNoteEditor(note: Note, currentUserId: bigint | undefined): No
 	const persistFailureNotifiedRef = useRef(false)
 
 	function onChange(value: string): void {
-		// Defense-in-depth (mobile #40): never enqueue a read-only edit — its push is rejected
+		// Defense-in-depth (as on mobile): never enqueue a read-only edit — its push is rejected
 		// server-side and the entry never drains, permanently disabling the content query and wedging
 		// the note. The editor is rendered read-only here anyway; this is the belt-and-braces layer.
 		if (readOnly) {

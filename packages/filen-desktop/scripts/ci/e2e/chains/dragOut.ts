@@ -16,7 +16,7 @@ import { diffSnapshots, localSnapshot, type Snapshot, snapshotText } from "../sn
 import { installFrom, START_TIMEOUT_MS, tail } from "../update.ts"
 import { budgetWatchdog, inventory, json, openChain, pidsOf, SETUP_TIMEOUT_MS } from "./common.ts"
 
-// Chain D (plan 2026-11-11 native transfers and drag-out, task X11): drag-out against the packaged app N, with real OS
+// Chain D: drag-out against the packaged app N, with real OS
 // input. N is installed on its own (no update), seeded with the run's handed session (no login), and shown the drive
 // directory the chain seeds in the cloud (rclone). The app's window and a file manager's (Explorer, Finder, Thunar
 // under Xvfb) are placed side by side; every drag is the OS's own pointer (dragDesktop.ts), never the page's.
@@ -29,7 +29,7 @@ import { budgetWatchdog, inventory, json, openChain, pidsOf, SETUP_TIMEOUT_MS } 
 //       dropped (Linux: ended, startDrag cannot tell); on Windows the release lands under the shell's drag image (our
 //       process's window) and must still count as a drop onto Explorer, not as over our own window
 //   D1q the dropped files carry the download mark: com.apple.quarantine on macOS; on Windows the Zone.Identifier
-//       stream is recorded only (Explorer writes those files from our streams; the plan leaves them unmarked)
+//       stream is recorded only (Explorer writes those files from our streams and leaves them unmarked)
 //   D1t the drag's downloads are in the page's transfers feed with origin "drag", every one settled done
 //   D2  Escape during the OS drag over the file manager: cancelled (Linux: ended), nothing written there. Skipped on
 //       macOS with a warning, a hosted-runner limit: the VM's drag session ignores a synthesized Escape and the page
@@ -40,7 +40,7 @@ import { budgetWatchdog, inventory, json, openChain, pidsOf, SETUP_TIMEOUT_MS } 
 //   D5  the transfers screen lists the drag's rows
 // A drag's end is matched by the id the page prepared in that step, and every step starts with no OS drag running: one
 // whose end the last step never saw is waited for, then ended over the app's window, recorded as information.
-// Wayland stays a manual release-checklist row. Screens, the app's logs and each target's inventory are artifacts.
+// Wayland stays a manual check before release. Screens, the app's logs and each target's inventory are artifacts.
 
 export interface DragOutOptions {
 	target: Target
@@ -963,7 +963,7 @@ export async function runDragOut(options: DragOutOptions): Promise<void> {
 
 	try {
 		if (platform === "linux") {
-			findings.info("D Wayland", "GNOME and KDE Wayland stay manual release-checklist rows; this run is X11 under Xvfb")
+			findings.info("D Wayland", "GNOME and KDE Wayland stay a manual check before release; this run is X11 under Xvfb")
 		}
 
 		await chain.signedOutOnFailure(async () => {

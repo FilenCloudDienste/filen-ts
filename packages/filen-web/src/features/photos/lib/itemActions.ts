@@ -55,7 +55,7 @@ export function photosOffer(items: readonly PhotoItem[], id: DriveActionId, isOn
 // A compress's directory names from what Photos already holds, read only when a default name or
 // destination is made: the listing's path of each directory holding a photo (its last segment), then
 // the drive listings, then the root's name the header asked for. Photos from different directories
-// make an archive named after Photos itself (owner decision).
+// make an archive named after Photos itself.
 export function photosParentNaming(rootUuids: readonly string[], mixedFallback: string): ParentNaming {
 	return {
 		nameOf: uuid => {

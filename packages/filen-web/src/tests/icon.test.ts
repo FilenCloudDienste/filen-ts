@@ -18,8 +18,7 @@ describe("fileIconKey", () => {
 		expect(fileIconKey("deck.pptx")).toBe("ppt")
 		expect(fileIconKey("bundle.zip")).toBe("archive")
 		expect(fileIconKey("main.rs")).toBe("code")
-		// .markdown was already code pre-B39 (web's own CODE_EXTENSIONS already added it); .ahk is
-		// B39's one documented web-side change (previously code nowhere on web, code on mobile).
+		// .markdown and .ahk are code on web as on mobile.
 		expect(fileIconKey("readme.markdown")).toBe("code")
 		expect(fileIconKey("script.ahk")).toBe("code")
 	})

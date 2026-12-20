@@ -315,7 +315,7 @@ describe("document protection: commands", () => {
 	})
 })
 
-describe("document protection: review fixes", () => {
+describe("document protection: edge cases", () => {
 	it("opens only the columns a permission names (w:colFirst, w:colLast) and only to everyone", async () => {
 		const cell = (text: string): string => `<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr>${p(text)}</w:tc>`
 		const table =

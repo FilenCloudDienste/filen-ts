@@ -26,7 +26,7 @@ const TABLET = { width: 820, height: 1180 }
 const PHONE = { width: 390, height: 844 }
 // DocxEditor.tsx's LONG_PRESS_MS, and some.
 const LONG_PRESS_HOLD_MS = 800
-const DOCUMENT: DocxFixtureName = "w3-headers.docx"
+const DOCUMENT: DocxFixtureName = "docx-headers.docx"
 
 interface Point {
 	x: number

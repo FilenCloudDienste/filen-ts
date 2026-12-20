@@ -703,7 +703,7 @@ describe("parseElementHeader", () => {
 	})
 })
 
-// ── Review regressions ──
+// ── Regressions ──
 
 function mp4Video(entry: Uint8Array): Uint8Array {
 	return concat(FTYP, box("moov", mvhd({ duration: 1000 }), trak(tkhd({ id: 1 }), [mdhd({}), hdlr("vide")], entry)))
@@ -715,7 +715,7 @@ function doviBox(type: string, { profile, level, compat }: { profile: number; le
 	return box(type, [1, 0, (profile << 1) | (level >> 5), (level & 31) << 3, compat << 4], zeros(19))
 }
 
-describe("probeVideo — review regressions (MP4)", () => {
+describe("probeVideo — regressions (MP4)", () => {
 	it("keeps the tracks and still filters chapter text when a box after them is broken", async () => {
 		const video = trak(tkhd({ id: 1 }), [mdhd({}), hdlr("vide")], videoEntry("avc1", {}, AVCC), box("tref", box("chap", u32(2))))
 		const chapters = trak(tkhd({ id: 2, enabled: false }), [mdhd({}), hdlr("text")], box("text", zeros(40)))
@@ -847,7 +847,7 @@ describe("probeVideo — MP4 frame rate", () => {
 	})
 })
 
-describe("probeVideo — review regressions (Matroska)", () => {
+describe("probeVideo — regressions (Matroska)", () => {
 	it("survives a run of corrupt headers that each look like a Cluster, scanning the block once", async () => {
 		const junk = concat(...Array.from({ length: 50_000 }, () => [0x1f, 0x43, 0xb6, 0x75, 0x00]))
 		const file = concat(ebmlHeader(), segment(new Uint8Array([0x00]), junk))

@@ -83,7 +83,7 @@ test("Mobile view: shown by itself on a phone, typing, IME and spelling in place
 		page,
 		"docx-mobile",
 		onPhone(page, async ({ listbox, runId }) => {
-			const fixture = "w3-tables.docx"
+			const fixture = "docx-tables.docx"
 			const marker = DOCX_FIXTURE_TEXT[fixture]
 			const name = await upload(page, listbox, runId, fixture)
 
@@ -139,7 +139,7 @@ test("Mobile view: tables fit the screen, the View tab's switch goes to pages an
 		page,
 		"docx-mobile-switch",
 		onPhone(page, async ({ listbox, runId }) => {
-			const fixture = "w3-tables.docx"
+			const fixture = "docx-tables.docx"
 			const marker = DOCX_FIXTURE_TEXT[fixture]
 			const name = await upload(page, listbox, runId, fixture)
 			// The View tab's switch.
@@ -191,15 +191,15 @@ test("Mobile view: comments highlighted and tracked changes inline", async ({ pa
 		page,
 		"docx-mobile-review",
 		onPhone(page, async ({ listbox, runId }) => {
-			const comments = await upload(page, listbox, runId, "w3-comments.docx")
-			const tracked = await upload(page, listbox, runId, "w3-tracked.docx")
+			const comments = await upload(page, listbox, runId, "docx-comments.docx")
+			const tracked = await upload(page, listbox, runId, "docx-tracked.docx")
 
-			await openDocument(page, listbox, comments, DOCX_FIXTURE_TEXT["w3-comments.docx"])
+			await openDocument(page, listbox, comments, DOCX_FIXTURE_TEXT["docx-comments.docx"])
 			// The commented text (the range's empty start and end marks are highlighted too, with no width).
-			await expect(page.locator(".fo-docx-reflow-comment", { hasText: DOCX_FIXTURE_TEXT["w3-comments.docx"] })).toBeVisible()
+			await expect(page.locator(".fo-docx-reflow-comment", { hasText: DOCX_FIXTURE_TEXT["docx-comments.docx"] })).toBeVisible()
 			await closeDocument(page)
 
-			await openDocument(page, listbox, tracked, DOCX_FIXTURE_TEXT["w3-tracked.docx"])
+			await openDocument(page, listbox, tracked, DOCX_FIXTURE_TEXT["docx-tracked.docx"])
 			await expect(
 				page.locator(".fo-docx-reflow ins.fo-docx-reflow-ins, .fo-docx-reflow del.fo-docx-reflow-del").first()
 			).toBeAttached()

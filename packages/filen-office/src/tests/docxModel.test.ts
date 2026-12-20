@@ -958,7 +958,7 @@ describe("hostile and malformed input", () => {
 	})
 })
 
-describe("review fixes", () => {
+describe("edge cases", () => {
 	it("lists the wrappers a section starts inside", async () => {
 		const model = await sound({
 			body: `<w:sdt><w:sdtContent><w:customXml>${p("a", "<w:sectPr/>")}${p("b")}</w:customXml></w:sdtContent></w:sdt>${p("c")}<w:sectPr/>`

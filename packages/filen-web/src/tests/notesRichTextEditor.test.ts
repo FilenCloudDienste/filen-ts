@@ -38,7 +38,7 @@ for (const def of APP_ACTIONS) {
 	registerAction(def)
 }
 
-describe("shouldPropagateRichChange — #39 source gate", () => {
+describe("shouldPropagateRichChange — source gate", () => {
 	it("propagates only genuine user edits", () => {
 		expect(shouldPropagateRichChange("user")).toBe(true)
 	})
@@ -85,7 +85,7 @@ describe("serializeRichEditor — save egress", () => {
 	})
 })
 
-describe("applyRichReadOnly — #40 enforcement", () => {
+describe("applyRichReadOnly — enforcement", () => {
 	it("enables the editor when writable and disables it when read-only", () => {
 		const enable = vi.fn<(enabled: boolean) => void>()
 

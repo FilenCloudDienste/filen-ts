@@ -134,7 +134,7 @@ test.describe("photos compress", () => {
 			const grid = await choosePhotosRoot(page, [scratchName], 3)
 			const [tileA, tileB, tileC] = [tileOf(grid, photoA), tileOf(grid, photoB), tileOf(grid, photoC)]
 
-			// ---- P1: tile menu Compress ▸ ZIP, named after the photo, saved beside it ----
+			// ---- tile menu Compress ▸ ZIP, named after the photo, saved beside it ----
 			const menu = await openTileMenu(page, tileA)
 
 			await expect(menu.getByRole("menuitem", { name: menuItemName("Extract") })).toHaveCount(0)
@@ -143,7 +143,7 @@ test.describe("photos compress", () => {
 			await expectJobCard(page, `Compressed 1 item into e2e-ph-a-${runId}.zip`, LIVE_WRITE_TIMEOUT_MS)
 			await hideJobCards(page)
 
-			// ---- P2: two photos of one directory, bar Compress ▸ 7-Zip, named after that directory ----
+			// ---- two photos of one directory, bar Compress ▸ 7-Zip, named after that directory ----
 			await selectTiles([tileA, tileB])
 			await expect(selectionBar(page).getByRole("button", { name: "Extract", exact: true })).toHaveCount(0)
 			await selectionBar(page).getByRole("button", { name: "Compress", exact: true }).click()
@@ -152,7 +152,7 @@ test.describe("photos compress", () => {
 			await hideJobCards(page)
 			await clearSelection(page, grid)
 
-			// ---- P3: photos of two directories: named "Photos", saved in Cloud Drive unless moved ----
+			// ---- photos of two directories: named "Photos", saved in Cloud Drive unless moved ----
 			await selectTiles([tileA, tileC])
 			await selectionBar(page).getByRole("button", { name: "Compress", exact: true }).click()
 			await page.getByRole("menuitem", { name: menuItemName("More options…") }).click()
@@ -172,7 +172,7 @@ test.describe("photos compress", () => {
 			await hideJobCards(page)
 			await clearSelection(page, grid)
 
-			// ---- P4: More options with "Move the originals to the trash": the photo leaves the grid ----
+			// ---- More options with "Move the originals to the trash": the photo leaves the grid ----
 			await openTileMenu(page, tileB)
 			await openSubmenu(page, "Compress")
 			await page.getByRole("menuitem", { name: menuItemName("More options…") }).click()
@@ -225,7 +225,7 @@ test.describe("photos compress", () => {
 			const grid = await choosePhotosRoot(page, [readFixtureManifest().fixtureRoot, "preview-image"], 2)
 			const [tileA, tileB] = [tileOf(grid, imageA), tileOf(grid, imageB)]
 
-			// ---- P5: the viewer's item menu ----
+			// ---- the viewer's item menu ----
 			await tileA.click()
 
 			const overlay = page.getByRole("dialog").filter({ has: page.getByRole("button", { name: "Next file", exact: true }) })
@@ -245,7 +245,7 @@ test.describe("photos compress", () => {
 			await dismissOverlays(page)
 			await expect(overlay).toHaveCount(0)
 
-			// ---- P6: offline, the bar's Compress and the tile menu's are off, with the reason ----
+			// ---- offline, the bar's Compress and the tile menu's are off, with the reason ----
 			await selectTiles([tileA, tileB])
 			await expect(selectionBar(page).getByRole("button", { name: "Extract", exact: true })).toHaveCount(0)
 			await setAppOffline(page, true)

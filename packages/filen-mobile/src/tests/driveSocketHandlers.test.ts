@@ -832,7 +832,7 @@ describe("handleDriveEvent — drive socket handler", () => {
 	})
 
 	describe("DriveEvent_Tags.FileTrash", () => {
-		it("removes from parent (global update) and adds to trash only — NOT to recents (bug #35)", async () => {
+		it("removes from parent (global update) and adds to trash only — NOT to recents", async () => {
 			const rawFile = { uuid: "file-trash", parent: {} }
 			const trashedDriveItem = { type: "file", data: { uuid: "file-trash" } }
 
@@ -861,7 +861,7 @@ describe("handleDriveEvent — drive socket handler", () => {
 			expect(trashResult[trashResult.length - 1]).toBe(trashedDriveItem)
 		})
 
-		it("does NOT add the trashed file to recents (bug #35 regression guard)", async () => {
+		it("does NOT add the trashed file to recents (regression guard)", async () => {
 			const rawFile = { uuid: "file-trash", parent: {} }
 			const trashedDriveItem = { type: "file", data: { uuid: "file-trash" } }
 
@@ -933,7 +933,7 @@ describe("handleDriveEvent — drive socket handler", () => {
 	})
 
 	describe("DriveEvent_Tags.FolderTrash", () => {
-		it("removes from parent (global update) and adds to trash only — NOT to recents (bug #35)", async () => {
+		it("removes from parent (global update) and adds to trash only — NOT to recents", async () => {
 			const rawDir = { uuid: "dir-trash", parent: {} }
 			const trashedDriveItem = { type: "directory", data: { uuid: "dir-trash" } }
 
@@ -964,7 +964,7 @@ describe("handleDriveEvent — drive socket handler", () => {
 			expect(trashResult[trashResult.length - 1]).toBe(trashedDriveItem)
 		})
 
-		it("does NOT add the trashed folder to recents (bug #35 regression guard)", async () => {
+		it("does NOT add the trashed folder to recents (regression guard)", async () => {
 			const rawDir = { uuid: "dir-trash", parent: {} }
 			mockCacheDirectoryUuidToAnyNormalDirGet.mockReturnValue({
 				tag: AnyNormalDir_Tags.Dir,

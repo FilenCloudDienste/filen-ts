@@ -579,7 +579,7 @@ export class Offline {
 	}
 
 	// Public entry point: participate in the clearBarrier so a concurrent clearAll() drains this
-	// rebuild before it wipes the directory, and a new rebuild can't start mid-clear (OF-02 — without
+	// rebuild before it wipes the directory, and a new rebuild can't start mid-clear (without
 	// this, a disk-scan-then-write here resurrects a stale index after the bytes are gone). The
 	// in-barrier callers (reconcileTree / storeFile / removeItem) call rebuildIndex() directly — they
 	// ALREADY hold the barrier, and re-entering it here would deadlock a queued clearAll (runExclusive
@@ -1072,7 +1072,7 @@ export class Offline {
 	//      deleted. ANY temp found is proof of a crashed mutation pass and escalates this pass to
 	//      the disk-verified local view regardless of `thorough`.
 	//   2. One bulk recursive remote listing → uuid → {item, raw path} map (Linked dirs excluded).
-	//   3. Local view from the existing meta, two modes (design §4.2):
+	//   3. Local view from the existing meta, two modes:
 	//      - INDEX-ONLY (default — automatic passes): every meta entry is trusted as present on
 	//        disk; zero per-entry stats. External deletion/corruption is detected only on thorough
 	//        passes or at file-access time (accepted trade).
@@ -1230,7 +1230,7 @@ export class Offline {
 				this.invalidateCaches()
 			}
 
-			// Local-view mode for this pass (design §4.2): disk-verified on user-explicit thorough
+			// Local-view mode for this pass: disk-verified on user-explicit thorough
 			// passes and on crash escalation, index-only (meta-trusting) otherwise. Declared here
 			// because the pre-materialization fixed-point check below keys off it.
 			const thoroughLocalView = thorough === true || crashEscalation
@@ -1441,7 +1441,7 @@ export class Offline {
 				})
 			}
 
-			// Local view from the existing meta (read at pass entry above), two modes (design §4.2):
+			// Local view from the existing meta (read at pass entry above), two modes:
 			//   - INDEX-ONLY (default — automatic passes): every meta entry is TRUSTED as present on
 			//     disk. Zero per-entry File/Directory constructions in this phase — the dominant
 			//     local cost for big trees. Externally deleted/corrupted bytes are detected only on
@@ -1710,7 +1710,7 @@ export class Offline {
 			// committed meta trustworthy at write time) and on disk-verified passes even without
 			// one. An index-only pass that downloaded nothing changed no bytes — it skips these
 			// stats entirely (external damage is detected on thorough passes or at file-access
-			// time, the design's accepted trade).
+			// time, an accepted trade-off).
 			//
 			// Absence is FATAL (blocks the commit). A size that diverges from the item's meta size
 			// is NOT — meta sizes are client-supplied and remote content can genuinely be shorter
@@ -2032,7 +2032,7 @@ export class Offline {
 				this.invalidateCaches()
 
 				if (!skipIndexUpdate) {
-					// In-barrier: reconcileTree already holds the clearBarrier (OF-02) — rebuild
+					// In-barrier: reconcileTree already holds the clearBarrier — rebuild
 					// directly rather than via updateIndex(), which would re-enter and deadlock a clear.
 					await this.rebuildIndex()
 				}
@@ -2042,7 +2042,7 @@ export class Offline {
 			// with an unreadable meta: delete physical paths the COMMITTED meta does not claim (this
 			// also cleans crashed .filendl partials). Never runs on true no-op passes.
 			//
-			// OF-01: gated on !listingDegraded. The sweep deletes on absence from committedEntries, but
+			// Gated on !listingDegraded. The sweep deletes on absence from committedEntries, but
 			// a degraded listing's absences are untrustworthy (the same reason the delete phase is
 			// skipped — allowDeletes:false). The verified-union normally re-commits the existing-meta
 			// entries a degraded listing omitted — EXCEPT when the tree meta is unreadable, where
@@ -2194,7 +2194,7 @@ export class Offline {
 				this.invalidateCaches()
 
 				if (!skipIndexUpdate) {
-					// In-barrier: storeFile already holds the clearBarrier (OF-02) — rebuild directly
+					// In-barrier: storeFile already holds the clearBarrier — rebuild directly
 					// rather than via updateIndex(), which would re-enter and deadlock a clear.
 					await this.rebuildIndex()
 				}
@@ -2305,7 +2305,7 @@ export class Offline {
 				item,
 				destination: dataFile,
 				background: false,
-				// TC-04: re-download fresh bytes. Without this the download's cache shortcut resolves the
+				// Re-download fresh bytes. Without this the download's cache shortcut resolves the
 				// source to this exact dataFile (offline.getLocalFile returns it), then deletes it and
 				// copies the now-deleted file onto itself — destroying the bytes the heal is replacing.
 				bypassCache: true,
@@ -2945,7 +2945,7 @@ export class Offline {
 				// invalidate for it.
 				this.invalidateCaches()
 
-				// In-barrier: removeItem already holds the clearBarrier (OF-02) — rebuild directly
+				// In-barrier: removeItem already holds the clearBarrier — rebuild directly
 				// rather than via updateIndex(), which would re-enter and deadlock a clear.
 				await this.rebuildIndex()
 

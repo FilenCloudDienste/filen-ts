@@ -1,6 +1,5 @@
 /**
- * HARDENING suite for src/features/cameraUpload/backgroundTask.ts — added by the
- * background-task audit (2026-06-11).
+ * HARDENING suite for src/features/cameraUpload/backgroundTask.ts.
  *
  * What this file pins that backgroundTask.test.ts does not: the FAILURE path of the
  * task callback. The OS schedulers (BGTaskScheduler / WorkManager) feed the returned
@@ -587,7 +586,7 @@ describe("hardening — persist-before-suspend flushes", () => {
 	})
 
 	it("writes exactly one run-log breadcrumb per run, after the phases (healthy authed run)", async () => {
-		// Audit B6 (2026-06-11): release builds no-op console.* and BOTH OS schedulers
+		// Release builds no-op console.* and BOTH OS schedulers
 		// discard the returned result (expo-background-task always reports success to the
 		// OS) — the persisted breadcrumb is the only field-diagnosable trace of a run.
 		mockSetup.setup.mockResolvedValue({ isAuthed: true })
@@ -642,7 +641,7 @@ describe("hardening — persist-before-suspend flushes", () => {
 		)
 	})
 
-	it("BG-01: a swallowed camera-phase failure records result 'failed' and returns Failed (not Success)", async () => {
+	it("a swallowed camera-phase failure records result 'failed' and returns Failed (not Success)", async () => {
 		mockSetup.setup.mockResolvedValue({ isAuthed: true })
 		// cameraUpload.sync never rejects — it surfaces the swallowed failure via its result.
 		mockCameraUpload.sync.mockResolvedValue({ success: false, error: new Error("listing exploded") })
@@ -691,7 +690,7 @@ describe("hardening — persist-before-suspend flushes", () => {
 		)
 	})
 
-	it("BG-02: a throwing engine cancel cannot escape the expiration callback or break the run", async () => {
+	it("a throwing engine cancel cannot escape the expiration callback or break the run", async () => {
 		;(Platform as { OS: string }).OS = "ios"
 		mockSetup.setup.mockResolvedValue({ isAuthed: true })
 		mockSecureStoreGet.mockResolvedValue(true)

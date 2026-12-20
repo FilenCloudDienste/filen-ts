@@ -13,8 +13,8 @@ import "@/lib/i18n"
 
 // Photos compresses like drive, from its tile menus, its selection bar and the preview's menu: the presets
 // and the options dialog name the archive after one photo, after the one directory all of them lie in
-// (from what the photos listing already holds, without asking the SDK), or after Photos for a mix
-// (owner decision). Originals a compress removes leave the photos selection.
+// (from what the photos listing already holds, without asking the SDK), or after Photos for a mix.
+// Originals a compress removes leave the photos selection.
 
 const { sdk, kvGetJson, startCompressWithCard, captured } = vi.hoisted(() => ({
 	sdk: { archiveFormatInfo: vi.fn<(formats: CompressFormat[]) => Promise<ArchiveFormatInfo[]>>() },

@@ -93,7 +93,7 @@ import {
 //   P14 proxy only               N blocked but for a loopback CONNECT proxy syncs and reads the drive through it
 //   P15 connection faults        resets, a throttle and a slow first byte through that proxy (chains/proxyCheck.ts)
 //   P16 file locks (Windows)     files held open without sharing (chains/fileLockCheck.ts)
-//                                P13-P16 never run inside the offline spike (spikes/offline.ts, gap5Checks)
+//                                P13-P16 never run inside the offline spike (spikes/offline.ts, faultChecks)
 //   P17 cloud storage full       Linux x64 deb, after P8: the quota account halts remoteStorageFull and recovers
 //                                (chains/cloudFullCheck.ts; one sign-in on that account)
 //   P18 update UI and busy Restart  in N-1's update launch, the update waiting for Restart: Settings > Desktop > Updates
@@ -104,12 +104,12 @@ import {
 // Linux deb and AppImage, Windows NSIS and macOS dmg; what differs per OS (the native folder chooser, the drive as the
 // OS sees it, quitting, uninstalling) is behind scripts/ci/e2e/os.ts.
 
-// Gap 5's checks as chain P runs them on `platform`: the local disk full (P13), Windows file locks (P16), then N
+// The fault checks as chain P runs them on `platform`: the local disk full (P13), Windows file locks (P16), then N
 // through a proxy only and its faults (P14, P15). None inside the offline spike (E2E_OFFLINE_SPIKE), which measures N
 // offline and nothing else.
-export type Gap5Check = "diskFull" | "fileLock" | "proxy"
+export type FaultCheck = "diskFull" | "fileLock" | "proxy"
 
-export function gap5Checks(platform: Platform, offlineSpike: boolean): Gap5Check[] {
+export function faultChecks(platform: Platform, offlineSpike: boolean): FaultCheck[] {
 	return offlineSpike ? [] : ["diskFull", ...(platform === "win" ? (["fileLock"] as const) : []), "proxy"]
 }
 
@@ -151,7 +151,7 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 	const pin = String(randomInt(100_000, 1_000_000))
 	const trees = new Map(PREVIOUS_PAIRS.map(pair => [pair.name, fixtureTree(`previous/${pair.name}`, false)]))
 
-	// P12's files (gap4/) sync with the two-way pair's tree from N-1 on.
+	// P12's files (conflicts/) sync with the two-way pair's tree from N-1 on.
 	seedConflictsCheck(trees.get("e2e-twoway") ?? fail("no tree for e2e-twoway"))
 	const state: {
 		pairs?: PairState[]
@@ -164,7 +164,7 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 
 	chain.secret(pin)
 
-	// Gap 6: the names and scale pairs (chains/realWorld.ts), on three entries.
+	// The names and scale pairs (chains/realWorld.ts), on three entries.
 	const realWorld = realWorldFor(chain, options.arch)
 	const cloudExclude = [...realWorld.cloudExclude, P18_STAGING]
 	// P18's busy files as staged: what the pair must hold once they are pulled.
@@ -738,7 +738,7 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 				findings.info("P13-P16 (disk full, proxy, faults, locks)", "not run inside the offline spike")
 			}
 
-			for (const check of gap5Checks(target.platform, offline !== null)) {
+			for (const check of faultChecks(target.platform, offline !== null)) {
 				switch (check) {
 					case "diskFull":
 						await runDiskFullCheck(chain)

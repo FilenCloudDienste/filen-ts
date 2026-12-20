@@ -145,7 +145,7 @@ export function pinchZoom(
 
 // Double-click toggle: zoomed in (scale > 1) snaps back to 1x with pan reset (nothing left to clamp
 // against at 1x — the whole content already fits); at rest, jumps to IMAGE_DOUBLE_CLICK_SCALE centered
-// (no pan offset — a centered zoom-in is the sensible default the spec calls for, unlike wheel-zoom's
+// (no pan offset — a centered zoom-in is the sensible default, unlike wheel-zoom's
 // toward-cursor behavior, which double-click doesn't attempt).
 export function doubleClickZoom(current: ZoomTransform): ZoomTransform {
 	return current.scale > 1 ? { scale: 1, x: 0, y: 0 } : { scale: IMAGE_DOUBLE_CLICK_SCALE, x: 0, y: 0 }

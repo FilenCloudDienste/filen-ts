@@ -7,7 +7,7 @@ vi.mock("@filen/sdk-rs", async () => await import("@/tests/mocks/sdkRs"))
 vi.mock("@filen/shared", async () => {
 	const sharedMock = await import("@/tests/mocks/filenShared")
 
-	// The real Semaphore and KeyedSemaphores replace the shared no-ops so the gc fan-out bound (TC-13)
+	// The real Semaphore and KeyedSemaphores replace the shared no-ops so the gc fan-out bound
 	// and the per-key correctness mutexes actually serialize, as they do in production.
 	const actual = await vi.importActual<typeof import("@filen/shared")>("@filen/shared")
 
@@ -1254,7 +1254,7 @@ describe("FileCache", () => {
 			expect(fs.has(filePath)).toBe(true)
 		})
 
-		it("TC-13: bounds Phase-1 fan-out concurrency instead of inspecting every entry at once", async () => {
+		it("bounds Phase-1 fan-out concurrency instead of inspecting every entry at once", async () => {
 			const cache = await createFileCache()
 			const entryCount = 30
 
@@ -1303,7 +1303,7 @@ describe("FileCache", () => {
 			expect(peak).toBeLessThanOrEqual(8)
 		})
 
-		it("TC-17: deletes a sidecar with a non-numeric cachedAt instead of keeping it as an immortal survivor", async () => {
+		it("deletes a sidecar with a non-numeric cachedAt instead of keeping it as an immortal survivor", async () => {
 			const cache = await createFileCache()
 			const uuid = "tc17-uuid"
 			const dir = `${BASE_DIR}/${uuid}`
@@ -1322,7 +1322,7 @@ describe("FileCache", () => {
 			expect(fs.has(dir)).toBe(false)
 		})
 
-		it("TC-16: has() self-heal re-checks under the mutex and keeps a sidecar that is valid under the lock", async () => {
+		it("has() self-heal re-checks under the mutex and keeps a sidecar that is valid under the lock", async () => {
 			const cache = await createFileCache()
 			const item = wrapDrive(makeFileItem("tc16-uuid", "f.txt"))
 			const metaPath = `${BASE_DIR}/tc16-uuid/tc16-uuid.filenmeta`
@@ -1446,7 +1446,7 @@ describe("FileCache", () => {
 			expect(fs.has(dir)).toBe(false)
 		})
 
-		it("TC-14: a concurrent clear() waits for an in-flight gc to finish (gc holds the ClearBarrier)", async () => {
+		it("a concurrent clear() waits for an in-flight gc to finish (gc holds the ClearBarrier)", async () => {
 			const cache = await createFileCache()
 			const uuid = "tc14-uuid"
 			const dir = `${BASE_DIR}/${uuid}`

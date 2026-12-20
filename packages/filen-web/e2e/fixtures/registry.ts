@@ -4,13 +4,13 @@ import { ROUTING_SCENARIOS } from "./routing"
 import { IWORK_SCENARIOS } from "./iwork"
 import { RICH_SCENARIOS } from "./rich"
 import { TEXT_SCENARIOS } from "./text"
-import { W5_SCENARIOS } from "./w5"
+import { MEDIA_SCENARIOS } from "./previewMedia"
 import { RAR_SCENARIOS } from "./rar"
 import { COMIC_SCENARIOS } from "./comics"
 import { SLIDESHOW_SCENARIOS } from "./previewSlideshow"
 import type { FixturePayload, ScenarioFiles, ScenarioModule } from "./scenarios"
 
-// Every scenario module, once. Its scenarios join the shared tree in this order; a workstream adds its module here.
+// Every scenario module, once. Its scenarios join the shared tree in this order; a feature adds its module here.
 const SCENARIO_MODULES = [
 	CORE_SCENARIOS,
 	ROUTING_SCENARIOS,
@@ -18,7 +18,7 @@ const SCENARIO_MODULES = [
 	RICH_SCENARIOS,
 	TEXT_SCENARIOS,
 	IMAGE_SCENARIOS,
-	W5_SCENARIOS,
+	MEDIA_SCENARIOS,
 	RAR_SCENARIOS,
 	COMIC_SCENARIOS,
 	SLIDESHOW_SCENARIOS

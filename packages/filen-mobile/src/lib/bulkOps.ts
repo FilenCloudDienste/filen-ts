@@ -21,7 +21,7 @@ export type BulkActionParams<T> = {
 	// finish: clear the selection immediately and fire each op independently, surfacing per-item
 	// failures via alerts. For ops that kick off long-running transfers (make-available-offline
 	// downloads full files) a blocking overlay would freeze the whole app until every transfer
-	// completed (#60) and hide the floating transfer bar, which is the real progress UI. In this
+	// completed and hide the floating transfer bar, which is the real progress UI. In this
 	// mode runBulk returns `true` as soon as the ops are dispatched — the boolean no longer
 	// reflects op success.
 	background?: boolean
@@ -42,7 +42,7 @@ export type BulkActionParams<T> = {
  * download full files via the transfers system). It skips the overlay, clears the selection up
  * front, and fires each op independently — surfacing per-item failures via alerts — so the app
  * stays interactive and progress shows in the floating transfer bar instead of a blocking
- * spinner (#60).
+ * spinner.
  */
 export async function runBulk<T>({ items, op, clearSelection, confirm, background }: BulkActionParams<T>): Promise<boolean> {
 	if (items.length === 0) {

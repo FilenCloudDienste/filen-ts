@@ -97,7 +97,7 @@ test.describe("archive browser", () => {
 		expect(cspViolations).toEqual([])
 	})
 
-	test("search reaches below the directory shown, and the selection follows the owner's rules", async ({ page }) => {
+	test("search reaches below the directory shown, and the selection clears on navigation and with Escape", async ({ page }) => {
 		const cspViolations = trackCspViolations(page)
 
 		await bootTo(page)

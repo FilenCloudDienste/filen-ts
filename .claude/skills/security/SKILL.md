@@ -18,4 +18,4 @@ description: >
 
 - Web: the SDK session blob is stored plain at rest (`src/lib/sdk/session.ts`); a WebCrypto wrap would need its unwrap key beside it, so the CSP in `vite.config.ts` is the XSS defense.
 - Mobile: the SQLite kv is plaintext (op-sqlite `sqlcipher: false`).
-- Mobile logs keep decrypted names, paths and queries by product decision; there is no redaction layer.
+- Mobile logs keep decrypted names, paths and queries by design; there is no redaction layer.

@@ -9,7 +9,7 @@ import { CORPUS_DIR } from "./corpusDir"
 import { adapterMeasurers, data, model, MM, type PointSpec } from "./smartartFixtures"
 import { budget, cpuMs } from "./timing"
 
-// The interpretation share of a SmartArt relayout (plan §1.12 smartartPerf: 30 nodes, ≤ 30 ms of the 60 ms relayout
+// The interpretation share of a SmartArt relayout (30 nodes, ≤ 30 ms of the 60 ms relayout
 // budget): expansion, constraints, algorithms, rules and text fitting through the slide text adapter, on layout
 // definitions as PowerPoint embeds them in corpus decks.
 

@@ -172,7 +172,7 @@ export function buildSelectionMenuButtons({
 					// Use the build-time selection snapshot (the selectedTracks closure), NOT a live
 					// store re-read: opening the picker pushes /selectPlaylists, which blurs this screen,
 					// whose useFocusEffect clears selectedTracks — so a post-navigation getState() read is
-					// empty and nothing would be appended (AU-13). bulkAddToQueue already uses the closure.
+					// empty and nothing would be appended. bulkAddToQueue already uses the closure.
 					// addTracksToPlaylist dedups against the FRESHEST copy and re-stamps the target uuid.
 					await audio.addTracksToPlaylist({
 						playlist: target,

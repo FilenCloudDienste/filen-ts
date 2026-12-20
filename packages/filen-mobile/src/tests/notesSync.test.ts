@@ -119,8 +119,8 @@ vi.mock("@/features/notes/queries/useNoteContent.query", () => ({
 
 vi.mock("@/lib/alerts", async () => await import("@/tests/mocks/alerts"))
 
-// T2: DO NOT mock @/lib/sdkErrors — the real classifier (unwrapSdkError / isNetworkClassError /
-// isRetryableAuthError) runs against this faithful @filen/sdk-rs mock so the VC3 narrowing is
+// DO NOT mock @/lib/sdkErrors — the real classifier (unwrapSdkError / isNetworkClassError /
+// isRetryableAuthError) runs against this faithful @filen/sdk-rs mock so the rejection-bound narrowing is
 // exercised end-to-end through the actual sdkErrors.ts code, not a stubbed verdict.
 vi.mock("@filen/sdk-rs", async () => {
 	const m = await import("@/tests/mocks/sdkErrors")
@@ -245,8 +245,8 @@ describe("Sync (Notes)", () => {
 			expect(notesState.inflightContent["deleted-note"]).toBeUndefined()
 		})
 
-		it("#4: prunes a disk entry whose content already equals the cloud content", async () => {
-			// #4 principle on the restore path: a disk-seeded inflight entry is
+		it("prunes a disk entry whose content already equals the cloud content", async () => {
+			// On the restore path: a disk-seeded inflight entry is
 			// dropped ONLY when its content matches the freshly-fetched cloud
 			// content (already synced) — never via a cross-clock timestamp compare.
 			kvStore.set(KV_KEY, {
@@ -261,7 +261,7 @@ describe("Sync (Notes)", () => {
 			expect(notesState.inflightContent["note-1"]).toBeUndefined()
 		})
 
-		it("#4: keeps a disk entry whose content differs from the cloud even when the cloud edited-timestamp is newer", async () => {
+		it("keeps a disk entry whose content differs from the cloud even when the cloud edited-timestamp is newer", async () => {
 			// The previous timestamp-based prune dropped this entry (cloud
 			// editedTimestamp > local timestamp). Content differs, so it must
 			// survive — it is a genuine unsynced edit.
@@ -278,7 +278,7 @@ describe("Sync (Notes)", () => {
 			expect(notesState.inflightContent["note-1"]![0]!.content).toBe("unsynced-local")
 		})
 
-		it("#41: hydrates the store from disk WITHOUT a network call when offline", async () => {
+		it("hydrates the store from disk WITHOUT a network call when offline", async () => {
 			const { onlineManager } = await import("@tanstack/react-query")
 			const spy = vi.spyOn(onlineManager, "isOnline").mockReturnValue(false)
 
@@ -303,7 +303,7 @@ describe("Sync (Notes)", () => {
 			}
 		})
 
-		it("#41: functional merge keeps an edit typed during the fetch window", async () => {
+		it("functional merge keeps an edit typed during the fetch window", async () => {
 			// Simulate an edit landing in the store WHILE the cloud fetch is in
 			// flight: the blind-replace structure would obliterate it; the
 			// functional merge must keep the fresher store edit.
@@ -329,7 +329,7 @@ describe("Sync (Notes)", () => {
 			expect(notesState.inflightContent["note-1"]![0]!.content).toBe("typed-during-fetch")
 		})
 
-		it("#41: an offline reconcile failure does not undo the disk hydration", async () => {
+		it("an offline reconcile failure does not undo the disk hydration", async () => {
 			kvStore.set(KV_KEY, {
 				"note-1": [{ timestamp: 5000, content: "pending", note: mockNote("note-1") }]
 			})
@@ -422,7 +422,7 @@ describe("Sync (Notes)", () => {
 	})
 
 	describe("flushToDisk", () => {
-		it("writes inflight content to sqlite and reports success (M3)", async () => {
+		it("writes inflight content to sqlite and reports success", async () => {
 			const sync = await createSync()
 			const data = {
 				"note-1": [{ timestamp: 1000, content: "hello", note: mockNote("note-1") }]
@@ -459,7 +459,7 @@ describe("Sync (Notes)", () => {
 			expect(kvStore.has(KV_KEY)).toBe(false)
 		})
 
-		it("M3: catches write errors and reports them as `false` — does not throw", async () => {
+		it("catches write errors and reports them as `false` — does not throw", async () => {
 			const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {})
 
 			try {
@@ -674,8 +674,8 @@ describe("Sync (Notes)", () => {
 			expect(notesState.inflightContent["note-1"]).toBeUndefined()
 		})
 
-		it("#4: an edit typed DURING the in-flight setContent survives the prune (even when editedTimestamp >= it)", async () => {
-			// Regression for #4. The prune must remove only the entry actually
+		it("an edit typed DURING the in-flight setContent survives the prune (even when editedTimestamp >= it)", async () => {
+			// Regression: the prune must remove only the entry actually
 			// pushed (by its LOCAL timestamp = syncedUpTo), never everything at or
 			// below the SERVER editedTimestamp. We push V1 (timestamp 1000) and,
 			// while setContent is in flight, inject V2 (timestamp 1500). The server
@@ -751,7 +751,7 @@ describe("Sync (Notes)", () => {
 			cancel: vi.fn()
 		})
 
-		it("VC3/#40: KEEPS the inflight entry on the FIRST non-network SDK error (bounded retry — no first-failure data loss)", async () => {
+		it("KEEPS the inflight entry on the FIRST non-network SDK error (bounded retry — no first-failure data loss)", async () => {
 			// A transient `ErrorKind.Server` (the catch-all for non-internal_error API errors)
 			// on a WRITABLE note must NOT lose the edit on the first failure. The real classifier
 			// runs: unwrap → truthy, network-class → false, auth → false → bounded retry path.
@@ -774,7 +774,7 @@ describe("Sync (Notes)", () => {
 			expect(notesState.inflightContent["note-1"]![0]!.content).toBe("writable-edit")
 		})
 
-		it("VC3/#40: drops the inflight entry only after MAX_NON_RETRYABLE_REJECTIONS consecutive non-network SDK errors (un-wedges a genuine permission rejection)", async () => {
+		it("drops the inflight entry only after MAX_NON_RETRYABLE_REJECTIONS consecutive non-network SDK errors (un-wedges a genuine permission rejection)", async () => {
 			// A genuine read-only / permission rejection keeps surfacing the catch-all Server
 			// error. After N consecutive attempts the entry is DROPPED so the content query
 			// re-enables (enabled: !hasInflightContent) instead of wedging forever.
@@ -802,7 +802,7 @@ describe("Sync (Notes)", () => {
 			expect(notesState.inflightContent["note-1"]).toBeUndefined()
 		})
 
-		it("T2/VC3: KEEPS the inflight entry on an Unauthenticated SDK error (re-auth-recoverable — never counted toward the drop bound)", async () => {
+		it("KEEPS the inflight entry on an Unauthenticated SDK error (re-auth-recoverable — never counted toward the drop bound)", async () => {
 			// Feeds a REAL Unauthenticated-kind error through the actual sdkErrors classifier.
 			// api_key_not_found → ErrorKind.Unauthenticated; a writable edit must survive (it will
 			// succeed once the session refreshes) and must NOT be dropped even after many attempts.
@@ -826,7 +826,7 @@ describe("Sync (Notes)", () => {
 			expect(notesState.inflightContent["note-1"]![0]!.content).toBe("edit-during-reauth")
 		})
 
-		it("VC3/#40: keeps the inflight entry indefinitely on a network-class SDK error (still retryable)", async () => {
+		it("keeps the inflight entry indefinitely on a network-class SDK error (still retryable)", async () => {
 			const sync = await createSync()
 
 			notesState.inflightContent = {
@@ -846,7 +846,7 @@ describe("Sync (Notes)", () => {
 			expect(notesState.inflightContent["note-1"]).toHaveLength(1)
 		})
 
-		it("VC3/#40: a successful sync between failures RESETS the rejection counter (no premature drop)", async () => {
+		it("a successful sync between failures RESETS the rejection counter (no premature drop)", async () => {
 			// One Server failure (count 1), then a success drains the note. A subsequent fresh edit
 			// that fails again must start a fresh count — never inherit the earlier failure.
 			const sync = await createSync()
@@ -882,7 +882,7 @@ describe("Sync (Notes)", () => {
 			expect(notesState.inflightContent["note-1"]).toHaveLength(1)
 		})
 
-		it("VC3/#40: keeps the inflight entry when setContent rejects with a non-SDK error (e.g. abort)", async () => {
+		it("keeps the inflight entry when setContent rejects with a non-SDK error (e.g. abort)", async () => {
 			const sync = await createSync()
 
 			notesState.inflightContent = {
@@ -901,7 +901,7 @@ describe("Sync (Notes)", () => {
 			expect(notesState.inflightContent["note-1"]).toHaveLength(1)
 		})
 
-		it("VC3: discardInflight resets the strike count when inflight is cleared OUTSIDE a sync pass (remote-edit reload / restoreFromHistory)", async () => {
+		it("discardInflight resets the strike count when inflight is cleared OUTSIDE a sync pass (remote-edit reload / restoreFromHistory)", async () => {
 			// Regression: the rejection counter is keyed by the stable note uuid and only reset
 			// by the start-of-pass cleanup loop when inflight is empty AT sync entry. The remote-edit
 			// reload and restoreFromHistory clear a note's inflight WITHOUT kicking a sync, so unless
@@ -985,7 +985,7 @@ describe("Sync (Notes)", () => {
 			expect(mockNotesSetContent).not.toHaveBeenCalled()
 		})
 
-		it("uses the live note from query cache when available (#34 fix)", async () => {
+		it("uses the live note from query cache when available", async () => {
 			// If the note's metadata changed (e.g. type change via socket) between
 			// the render-time snapshot stored in inflightContent and the debounce
 			// flush, sync() must use the live cache entry, not the stale snapshot.
@@ -1019,7 +1019,7 @@ describe("Sync (Notes)", () => {
 			)
 		})
 
-		it("falls back to the inflight snapshot when note is absent from cache (#34 fix)", async () => {
+		it("falls back to the inflight snapshot when note is absent from cache", async () => {
 			// If the note was concurrently deleted (cache returns null / note not found),
 			// sync() must fall back to the inflight snapshot rather than dropping the entry.
 			const snapshotNote = { uuid: "note-1" }
@@ -1050,7 +1050,7 @@ describe("Sync (Notes)", () => {
 			)
 		})
 
-		it("falls back to the inflight snapshot when notesWithContentQueryGet returns null (#34 fix)", async () => {
+		it("falls back to the inflight snapshot when notesWithContentQueryGet returns null", async () => {
 			const snapshotNote = { uuid: "note-1" }
 
 			mockNotesWithContentQueryGet.mockReturnValue(null) // cache not yet populated
@@ -1164,10 +1164,10 @@ describe("Sync (Notes)", () => {
 			expect(sqlite.kvAsync.remove).toHaveBeenCalledWith(KV_KEY)
 		})
 
-		// D2: an aborted pass must NEVER write the queue back to disk. Logout aborts in-flight
+		// An aborted pass must NEVER write the queue back to disk. Logout aborts in-flight
 		// sync (Phase 2) and later wipes SQLite (Phase 6) — a late flush would resurrect the
 		// previous account's plaintext queue after the wipe. Mirrors the chats sync fix.
-		it("D2: does NOT flush to disk when the pass was aborted", async () => {
+		it("does NOT flush to disk when the pass was aborted", async () => {
 			const sync = await createSync()
 
 			notesState.inflightContent = {
@@ -1244,11 +1244,11 @@ describe("Sync (Notes)", () => {
 		})
 	})
 
-	// D3 (binding user decision): local edits ALWAYS win — the push is unconditional, the
+	// Local edits ALWAYS win — the push is unconditional, the
 	// conflict machinery only DETECTS that a push buried newer remote work and toasts once,
 	// so the overwrite is never silent ("users won't know history has it" is the failure
 	// being prevented).
-	describe("D3 overwrite-conflict detection", () => {
+	describe("overwrite-conflict detection", () => {
 		it("pushes anyway (local wins) and toasts ONCE per pass when the cloud moved past the session base", async () => {
 			const sync = await createSync()
 

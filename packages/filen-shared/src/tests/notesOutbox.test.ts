@@ -110,7 +110,7 @@ describe("buildInflightEntries — monotonic timestamps (NTP-backstep guard)", (
 	})
 })
 
-describe("mergeInflight — replay-on-launch merge semantics (#41)", () => {
+describe("mergeInflight — replay-on-launch merge semantics", () => {
 	it("seeds uuids the current queue does not have yet", () => {
 		const merged = mergeInflight({}, { a: [{ timestamp: 10, content: "disk", note }] })
 

@@ -181,7 +181,7 @@ export type LocalFile = {
 	}
 	path: string
 	originalPath: string
-	// #B2: the collision suffix this asset's tree key carries ("" for the base slot).
+	// The collision suffix this asset's tree key carries ("" for the base slot).
 	// The upload pipeline appends it to the uploaded filename so the remote listing
 	// reproduces the local key.
 	collisionSuffix: string
@@ -256,7 +256,7 @@ export type CameraUploadSkipReason =
 	| "destinationMissing"
 
 export const MAX_UPLOAD_FAILURES = 3
-// Background runs skip assets with this many persisted budget-aborts (audit B4) — they
+// Background runs skip assets with this many persisted budget-aborts — they
 // upload on the next FOREGROUND sync, which has no run budget. Cleared on success.
 export const MAX_BACKGROUND_UPLOAD_ABORTS = 2
 // Critical: When changing the config type/object, increment the version to invalidate old
@@ -269,7 +269,7 @@ export const VERSION = 1
 // Width of the per-delta upload worker pool in sync(). Bounds the pre-staging
 // probes (getUri/md5) and keeps the stagingMutex(4) waiter queue at O(width)
 // instead of O(deltas) — the mutex itself remains the binding bound for
-// staged-on-disk bytes (#B5).
+// staged-on-disk bytes.
 const UPLOAD_PIPELINE_CONCURRENCY = 16
 
 // Narrower pool for BACKGROUND passes, matching stagingMutex(4) exactly so no worker ever parks on
@@ -442,11 +442,11 @@ async function hashAsset(uri: string, algorithm: "MD5" | "BLAKE3", signal?: Abor
 class CameraUpload {
 	private globalAbortController = new AbortController()
 	private syncing: boolean = false
-	// BG-05: timestamp of the last completed FOREGROUND pass, for the min-interval coalescing gate.
+	// Timestamp of the last completed FOREGROUND pass, for the min-interval coalescing gate.
 	// Only stamped after a pass reaches the upload pipeline (not on early skips) so a sync that
 	// bailed (offline/disabled) never suppresses a retry once conditions improve.
 	private lastCompletedAt: number = 0
-	// BG-03: whether the in-flight pass is a budgeted BACKGROUND pass (deadline-bounded), and whether a
+	// Whether the in-flight pass is a budgeted BACKGROUND pass (deadline-bounded), and whether a
 	// foreground sync arrived and was dropped by the in-flight guard while one was running — so the
 	// background pass can re-fire a full foreground pass on completion instead of silently swallowing it.
 	private syncingBackground: boolean = false
@@ -508,7 +508,7 @@ class CameraUpload {
 		this.foregroundRerunRequested = false
 		this.uploadFailures.clear()
 
-		// BG-05: drop the min-interval stamp. cancel() fires on a config change (album/destination/
+		// Drop the min-interval stamp. cancel() fires on a config change (album/destination/
 		// enable toggled — which invalidates any prior completion, so the next sync must run promptly)
 		// and on teardown/deadline. A reconnect flood drives sync() directly and never calls cancel(),
 		// so the coalescing gate stays intact for the case it targets.
@@ -524,7 +524,7 @@ class CameraUpload {
 	 * deadline (failure counts, skipped assets, the queued foreground re-run).
 	 *
 	 * `syncing` stays as it is: the aborted pass clears it when it unwinds, so no new pass can start
-	 * alongside it, and its BG-03 re-run then serves a foreground request it absorbed.
+	 * alongside it, and its deferred foreground re-run then serves a foreground request it absorbed.
 	 */
 	public cancelBackground(): void {
 		if (!this.syncingBackground) {
@@ -535,7 +535,7 @@ class CameraUpload {
 		this.globalAbortController = new AbortController()
 	}
 
-	// CU-09: a permanently-skipped asset (one that burned MAX_UPLOAD_FAILURES) is otherwise dropped
+	// A permanently-skipped asset (one that burned MAX_UPLOAD_FAILURES) is otherwise dropped
 	// forever — the upload-pipeline skip guard keys on `uploadFailures >= MAX_UPLOAD_FAILURES`, so it
 	// never retries on future syncs unless the count is reset. Retrying CLEARS the skip: drop the
 	// asset's failure count so the guard no longer fires, remove it from the surfaced skipped list,
@@ -550,7 +550,7 @@ class CameraUpload {
 		)
 	}
 
-	// CU-09: retry every permanently-skipped asset at once. Clear the whole failure-count map (so no
+	// Retry every permanently-skipped asset at once. Clear the whole failure-count map (so no
 	// asset is still over the cap) and the surfaced skipped list, then kick a manual sync.
 	public retryAllSkippedAssets(): void {
 		this.uploadFailures.clear()
@@ -895,11 +895,11 @@ class CameraUpload {
 				//
 				// Timestamps are floored to seconds before comparison so that sub-second
 				// rounding differences and network round-trips do not produce different
-				// orderings across syncs. #B7: effectiveCreationTimestamp
+				// orderings across syncs. effectiveCreationTimestamp
 				// (creationTime ?? modificationTime ?? 0) is the ONE rule shared by this
 				// sort, the collision suffix AND the upload's `created` parameter.
 				//
-				// CAVEAT (CU-01): camera uploads run with EXIF-override ON (transferCore
+				// CAVEAT: camera uploads run with EXIF-override ON (transferCore
 				// passes noExif:false/noExifOverride:false), so the SDK lets EXIF win and the
 				// remote `meta.created` can diverge from this effectiveCreationTimestamp by the
 				// WHOLE timezone offset (EXIF naive timestamps are read as UTC), not just
@@ -988,13 +988,13 @@ class CameraUpload {
 					seenInSharedFolder.add(key)
 				}
 
-				// #E2: keys are composed from RAW segments (plain "/" joins) — Paths.join
+				// Keys are composed from RAW segments (plain "/" joins) — Paths.join
 				// percent-ENCODES segments and normalizeFilePathForSdk percent-DECODES
 				// them, corrupting literal %XX sequences in real filenames (the eternal
 				// re-upload class). For names without decodable %XX the composed key is
 				// byte-identical to the previous pipeline's output.
 				const originalPath = composeLocalTreePath({ folderTitle, filename: info.filename })
-				// #15/HEIC: the upload may rewrite the extension — compress to .jpg when smaller
+				// HEIC/compress: the upload may rewrite the extension — compress to .jpg when smaller
 				// (unpredictable ⇒ extension-agnostic key), convertHeic .heic → .jpg
 				// (deterministic ⇒ key NORMALIZED to the post-conversion name). dedupTreeKey
 				// applies the SAME transform here and on the remote side so the
@@ -1104,13 +1104,13 @@ class CameraUpload {
 				const isTaken = (slot: string) => built[slot] !== undefined || (claimantBySlot.get(slot) ?? index) !== index
 				const claimed = claimedSlotByIndex.get(index)
 
-				// The collision identity is the seconds-floored creation timestamp (#B7:
-				// effectiveCreationTimestamp; sortSec IS that value, floored once during the
+				// The collision identity is the seconds-floored creation timestamp
+				// (effectiveCreationTimestamp; sortSec IS that value, floored once during the
 				// pre-sort pass) — no per-asset file read at listing time. The suffix is
-				// baked into the uploaded filename (#B2), so the remote collision key is
+				// baked into the uploaded filename, so the remote collision key is
 				// re-derived from the STORED name, which encodes this floored-seconds value
 				// verbatim. It does NOT rely on the remote `meta.created` matching: under
-				// EXIF-override (CU-01) that value can diverge from
+				// EXIF-override that value can diverge from
 				// effectiveCreationTimestamp by the whole timezone offset.
 				const slot =
 					claimed !== undefined && built[claimed.path] === undefined
@@ -1136,7 +1136,7 @@ class CameraUpload {
 					continue
 				}
 
-				// #B2: the suffix the slot carries ("" = base slot, plain name) is reproduced in the
+				// The suffix the slot carries ("" = base slot, plain name) is reproduced in the
 				// uploaded filename so the remote listing reproduces this key.
 				built[slot.path] = {
 					info: item.info,
@@ -1291,7 +1291,7 @@ class CameraUpload {
 		//
 		// Timestamps are floored to seconds before comparison to APPROXIMATE the
 		// listLocal sort behaviour and absorb sub-second drift / network round-trips.
-		// CAVEAT (CU-01): the upload runs with EXIF-override ON, so for assets with
+		// CAVEAT: the upload runs with EXIF-override ON, so for assets with
 		// EXIF capture data the remote `meta.created` is NOT effectiveCreationTimestamp
 		// (info) — it can differ by the whole timezone offset (EXIF naive timestamps
 		// are read as UTC). This sort therefore only roughly mirrors the local one;
@@ -1327,7 +1327,7 @@ class CameraUpload {
 			})
 
 		for (const { file, meta, sortSec } of sortedFiles) {
-			// #E2: `file.path` is the RAW decrypted path — never percent-encoded. It must
+			// `file.path` is the RAW decrypted path — never percent-encoded. It must
 			// NOT be percent-decoded (a literal "%20" in a name would corrupt and a
 			// literal "%2F" would gain a phantom "/" separator), or the key diverges from
 			// the local raw composition and the asset re-uploads forever.
@@ -1362,7 +1362,7 @@ class CameraUpload {
 
 		return {
 			tree,
-			// #B4: a degraded listing's absences are not evidence of remote deletion —
+			// A degraded listing's absences are not evidence of remote deletion —
 			// mirror-mode cache drops must only act when this is false.
 			degraded: scanErrors.length > 0
 		}
@@ -1718,7 +1718,7 @@ class CameraUpload {
 
 		const result = await run(async defer => {
 			if (this.syncing) {
-				// BG-03: a foreground sync arriving while a budgeted BACKGROUND pass is in flight would be
+				// A foreground sync arriving while a budgeted BACKGROUND pass is in flight would be
 				// silently dropped here — but the background pass still has a bounded window, so the
 				// user's foreground request may still have work to do. Remember to re-fire it on completion.
 				if (this.syncingBackground && !params?.background) {
@@ -1738,7 +1738,7 @@ class CameraUpload {
 				this.syncingBackground = false
 			})
 
-			// BG-05: coalesce non-manual triggers (reconnect/foreground/background fan-out) that arrive
+			// Coalesce non-manual triggers (reconnect/foreground/background fan-out) that arrive
 			// within AUTO_SYNC_MIN_INTERVAL_MS of a completed foreground pass. lastCompletedAt is only
 			// stamped after a real pass (below), so this never suppresses a retry after an early skip,
 			// and manual syncs always bypass.
@@ -1974,7 +1974,7 @@ class CameraUpload {
 				background: params?.background === true
 			})
 
-			// #B4/B6 hygiene: drop md5-cache entries whose local asset is gone from the
+			// Hygiene: drop md5-cache entries whose local asset is gone from the
 			// device (cheap set difference against the local tree). Gated on a
 			// foreground pass (background forces includeVideos=false, so every video
 			// would falsely look "gone") and a CLEAN local listing (a degraded
@@ -2028,7 +2028,7 @@ class CameraUpload {
 				}
 			}
 
-			// #B4 mirror mode ("Re-upload deleted photos", default OFF): when enabled,
+			// Mirror mode ("Re-upload deleted photos", default OFF): when enabled,
 			// an entry whose key is present locally but ABSENT from a CLEAN remote
 			// listing loses its md5-cache shield, so the already-fired delta below
 			// re-uploads it naturally. A degraded listing's absences are not evidence
@@ -2109,7 +2109,7 @@ class CameraUpload {
 			// as-is (no caller does today).
 			//
 			// Background picks also skip assets whose uploads already burned >= MAX_BACKGROUND_UPLOAD_ABORTS
-			// run budgets (audit B4): without the persisted skip, an asset too large for the OS window is
+			// run budgets: without the persisted skip, an asset too large for the OS window is
 			// re-picked every run forever — partial-upload data + battery with zero forward progress. The
 			// skip is silent and background-only; the asset uploads on the next unbudgeted foreground sync.
 			// Explicit rather than truthiness: `maxUploads: 0` is a real (if unused) ceiling meaning
@@ -2256,7 +2256,7 @@ class CameraUpload {
 							maxFailures: MAX_UPLOAD_FAILURES
 						})
 
-						// CU-09: surface the skipped asset (id + filename) so the user can retry it from
+						// Surface the skipped asset (id + filename) so the user can retry it from
 						// the issues modal. The skip DECISION still keys on uploadFailures above — this is
 						// a UI-surfacing list only.
 						useCameraUploadStore.getState().addSkippedAsset({
@@ -2267,7 +2267,7 @@ class CameraUpload {
 						continue
 					}
 
-					// #B6 fast path: iOS bumps asset modificationTime on mere VIEWING,
+					// Fast path: iOS bumps asset modificationTime on mere VIEWING,
 					// so this delta fires every sync for view-touched photos. When the
 					// mtime equals the one we last verified the md5 against, skip
 					// immediately — no getUri() (which re-downloads iCloud-offloaded
@@ -2311,7 +2311,7 @@ class CameraUpload {
 					// second full-file BLAKE3 for the destination check, staging, transform, upload. The
 					// loop-top check alone was not enough — every worker already past it would still run
 					// this entire block after the window closed. The shield skip above stays outside the
-					// gate deliberately: it is a cheap decision on an entry already fetched (see #B6 — the
+					// gate deliberately: it is a cheap decision on an entry already fetched (see the fast path above — the
 					// fetch is an in-memory index read on foreground, one kv point get on background), and
 					// gating it would make the run re-consider those assets next time for nothing.
 					if (windowSpent()) {
@@ -2520,7 +2520,7 @@ class CameraUpload {
 							uploadExt !== "" && uploadExt !== srcExt
 								? `${FileSystem.Paths.basename(localFile.info.filename, extnameOf(localFile.info.filename))}${uploadExt}`
 								: localFile.info.filename
-						// #B2: a collision member uploads under its collision-resolved name
+						// A collision member uploads under its collision-resolved name
 						// (`name_<suffix>.ext`) so the remote listing's base key reproduces
 						// this asset's local tree key — uploading the plain name would
 						// silently REPLACE the base member as a new version (backend: same
@@ -2554,8 +2554,8 @@ class CameraUpload {
 							originalPath: localFile.originalPath
 						})
 
-						// #B7: `created` is effectiveCreationTimestamp — the SAME value the
-						// dedup key suffix and the tree sort are derived from. NOTE (CU-01):
+						// `created` is effectiveCreationTimestamp — the SAME value the
+						// dedup key suffix and the tree sort are derived from. NOTE:
 						// the upload runs with EXIF-override ON, so the remote `meta.created`
 						// can differ from this value (EXIF wins, read as UTC). Dedup stability
 						// comes from the name-encoded collision suffix + the md5 content cache,
@@ -2573,7 +2573,7 @@ class CameraUpload {
 						if (!transferResult) {
 							// Null ⇔ the upload was aborted mid-flight. In a background run
 							// that means the budget deadline / OS expiration killed it —
-							// count it persistently (audit B4): cancel() wipes the in-memory
+							// count it persistently: cancel() wipes the in-memory
 							// failure counter and the next run may be a fresh process.
 							if (params?.background && abortController.signal.aborted) {
 								await cameraUploadState.setAbort(assetId, (cameraUploadState.getAbort(assetId) ?? 0) + 1)
@@ -2585,7 +2585,7 @@ class CameraUpload {
 						}
 
 						// Any completed upload proves the asset fits a window — forget its
-						// background-abort history (audit B4).
+						// background-abort history.
 						await recordAsBackedUp()
 
 						uploaded++
@@ -2598,7 +2598,7 @@ class CameraUpload {
 						if (abortController.signal.aborted) {
 							// Thrown-abort surface (staging copy / parent-dir creation aborted
 							// before transfers.upload resolved null) — same persistent counting
-							// as the null-return surface above (audit B4).
+							// as the null-return surface above.
 							if (params?.background) {
 								await cameraUploadState.setAbort(assetId, (cameraUploadState.getAbort(assetId) ?? 0) + 1)
 							}
@@ -2659,7 +2659,7 @@ class CameraUpload {
 				logger.debug("cameraUpload", "Upload pass completed", pipelinePayload)
 			}
 
-			// BG-05: stamp completion of a real FOREGROUND pass (one that reached the upload pipeline).
+			// Stamp completion of a real FOREGROUND pass (one that reached the upload pipeline).
 			// Background passes are partial (bounded by the run's window) so they must NOT stamp — else they'd
 			// suppress the next foreground pass that would finish the remaining uploads (mirrors
 			// offlineSync, which only stamps non-background passes).
@@ -2685,7 +2685,7 @@ class CameraUpload {
 			}
 		})
 
-		// BG-03: a foreground sync was requested (and dropped by the in-flight guard) while THIS background
+		// A foreground sync was requested (and dropped by the in-flight guard) while THIS background
 		// pass ran — re-fire it now (fire-and-forget) so the user's foreground request isn't lost to the
 		// single dropped AppState→active edge. Only the background pass that absorbed the request re-fires.
 		//
@@ -2736,7 +2736,7 @@ class CameraUpload {
 				error: result.error
 			})
 
-			// BG-01: surface the swallowed failure so the headless background task can record a camera-
+			// Surface the swallowed failure so the headless background task can record a camera-
 			// phase failure in its run log instead of reporting Success (the OS discards the return, but
 			// the persisted breadcrumb is the only field-diagnosable trace of a headless run).
 			return { success: false, error: result.error, uploaded }

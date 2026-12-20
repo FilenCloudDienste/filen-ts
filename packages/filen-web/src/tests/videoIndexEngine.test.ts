@@ -1457,7 +1457,7 @@ function moveMovieIn(engine: VideoIndexEngine, root: string): void {
 	engine.onSocketEvent(driveEvent(++latest, { type: "folderMove", dir: moved }))
 }
 
-describe("library index follow-ups", () => {
+describe("library index edge cases", () => {
 	it("re-lists a directory moved in when the socket dropped before it ran and the check finds no gap", async () => {
 		const engine = engineFor()
 

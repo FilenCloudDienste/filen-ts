@@ -79,9 +79,9 @@ const LINK_STATUS_STALE_MS = 5 * 60 * 1000
 const VERSIONS_SHOWN = 5
 
 // One row of a grouped detail card: a muted label, a right-aligned value. The value column opts into
-// text selection (the global user-select policy leaves it off everywhere else) — see the app-shell
-// spec's text-selection rule. Short values (sizes, dates, counts) stay on one line; `wrap` is for values
-// that can run long (path, MIME type, sharer, an error message), which wrap in full instead of being cut.
+// text selection (the global user-select policy leaves it off everywhere else). Short values (sizes, dates,
+// counts) stay on one line; `wrap` is for values that can run long (path, MIME type, sharer, an error
+// message), which wrap in full instead of being cut.
 export function InfoRow({ label, wrap = false, children }: { label: string; wrap?: boolean; children: ReactNode }) {
 	return (
 		<div className={cn("flex justify-between gap-4 px-3.5 py-2.5 text-sm", wrap ? "items-start" : "items-center")}>

@@ -17,7 +17,7 @@ import { sanitizeFilename } from "@/lib/filename"
 // forcing .txt onto it — e.g. "script.py" exports as "script.py", not "script.py.txt". A code title
 // with an unrecognized/absent extension (including CODE_EXTENSIONS entries with no CodeMirror
 // grammar, like "Makefile" or "readme.mk") still falls back to .txt: this reuses the LANGUAGE map
-// only, per spec, not the broader "is this extension code-ish at all" set.
+// only, not the broader "is this extension code-ish at all" set.
 function targetExtension(noteType: NoteType, sanitizedBase: string): string {
 	switch (noteType) {
 		case "md":

@@ -47,7 +47,7 @@ const PreviewTextInner = ({
 	// extension the preview type was read from, so a Makefile or a .bashrc highlights as one.
 	const typeExtension = galleryItemTypeExtension(item)
 
-	// Rendered-markdown parity with notes (Play review request): markdown files get the
+	// Rendered-markdown parity with notes: markdown files get the
 	// markdown editor + the floating preview toggle instead of the plain code editor. One
 	// shared toggle id for ALL drive markdown files — per-file ids would grow the persisted
 	// toggle record with every file ever previewed, and "show rendered markdown" is a mode

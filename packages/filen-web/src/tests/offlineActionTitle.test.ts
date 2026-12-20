@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-// Proves the offline gating sweep's own "tooltip/label" half actually renders — every gated control
+// Proves the offline gating's own "tooltip/label" half actually renders — every gated control
 // disables itself while offline (covered separately by each surface's own logic tests: selectionActions.ts's
 // offline gating, composer.logic.ts's
 // isAttachDisabled, eventsPagination.ts's

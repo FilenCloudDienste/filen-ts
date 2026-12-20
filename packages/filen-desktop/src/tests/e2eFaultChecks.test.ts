@@ -28,12 +28,12 @@ import {
 	tunnelsPerHost
 } from "../../scripts/ci/e2e/chains/proxyCheck.ts"
 import { noTempBetweenPasses, type QuietProbe, tempFiles } from "../../scripts/ci/e2e/chains/diskFullCheck.ts"
-import { gap5Checks } from "../../scripts/ci/e2e/chains/previous.ts"
+import { faultChecks } from "../../scripts/ci/e2e/chains/previous.ts"
 import { firstPassesDone } from "../../scripts/ci/e2e/chains/common.ts"
 import { MAX_LOGINS_PER_RUN, plan, type PlanInput, QUOTA_ENTRY, SESSION_SLOTS, STEP_MINUTES } from "../../scripts/ci/e2ePlan.ts"
 import { LEASE_MS, leaseName, leaseStart, leaseState } from "../../scripts/ci/e2e/quotaLease.ts"
 
-// The pure parts of the gap-5 checks: the CONNECT proxy and its faults against a local echo server, the
+// The pure parts of the disk-full, file-lock and proxy checks: the CONNECT proxy and its faults against a local echo server, the
 // small volumes' tool scripts and parsers, the lock holder's script, the plan's quota entry and the workflow's wiring.
 // Nothing here installs, launches or mounts anything.
 
@@ -695,7 +695,7 @@ describe("e2e quota lease", () => {
 	})
 })
 
-describe("e2e workflow: the gap-5 checks", () => {
+describe("e2e workflow: the disk-full, file-lock and proxy checks", () => {
 	const text = readFileSync(fileURLToPath(new URL("../../../../.github/workflows/desktop-e2e.yml", import.meta.url)), "utf8")
 	const step = text.slice(text.indexOf("- name: N-1 -> N, signed in"), text.indexOf("- name: N-1 -> N (Fedora container)"))
 
@@ -719,14 +719,14 @@ describe("e2e workflow: the gap-5 checks", () => {
 	})
 })
 
-describe("gap 5 in chain P", () => {
+describe("the fault checks in chain P", () => {
 	it("runs the disk full, then Windows' file locks, then the proxy and its faults, and none inside the offline spike", () => {
-		expect(gap5Checks("win", false)).toEqual(["diskFull", "fileLock", "proxy"])
-		expect(gap5Checks("mac", false)).toEqual(["diskFull", "proxy"])
-		expect(gap5Checks("linux", false)).toEqual(["diskFull", "proxy"])
+		expect(faultChecks("win", false)).toEqual(["diskFull", "fileLock", "proxy"])
+		expect(faultChecks("mac", false)).toEqual(["diskFull", "proxy"])
+		expect(faultChecks("linux", false)).toEqual(["diskFull", "proxy"])
 
 		for (const platform of ["win", "mac", "linux"] as const) {
-			expect(gap5Checks(platform, true)).toEqual([])
+			expect(faultChecks(platform, true)).toEqual([])
 		}
 	})
 })

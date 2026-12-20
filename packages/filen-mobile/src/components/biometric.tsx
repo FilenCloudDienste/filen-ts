@@ -40,7 +40,7 @@ const LOCK_MULTIPLIER_INITIAL = 1
 const LOCK_MULTIPLIER_MAX_SECONDS = 3600
 const LOCK_BASE_MS = 1000
 
-// PiP session suppression (spec: docs/pip-video-player.md §5.6.1) — an active Picture-in-Picture
+// PiP session suppression — an active Picture-in-Picture
 // session extends the foreground session, modeled on the systemPresentation suppression: sticky
 // flag AND grace. The graces absorb the platform-dependent ordering of the PiP events vs the
 // AppState transitions; with the enable-time default lockAfter of 0 ("immediately") there is no
@@ -76,7 +76,7 @@ export function remainingMs(now: number, lockedUntil: number): number {
 	return Math.max(0, lockedUntil - now)
 }
 
-// P4: lock the moment we background (only while authenticated and not inside an in-app presentation),
+// Lock the moment we background (only while authenticated and not inside an in-app presentation),
 // so the lock is already mounted before the app repaints on return — no content-leak frame. iOS
 // suspends JS in the background, so this has to be decided at the background transition, not on return.
 //
@@ -246,7 +246,7 @@ export function reduceBiometricAppState(
 		const elapsed = ctx.now - lastAppCloseTimestamp
 		// A PiP-stop-induced lock moments ago is an expand-back whose stop event beat the "active" event —
 		// widen the promptless window so it auto-unlocks even at the default lockAfter of 0 (mirror of the
-		// presentation machinery's RELOCK_SUPPRESSION_GRACE_MS, spec §5.6.1).
+		// presentation machinery's RELOCK_SUPPRESSION_GRACE_MS).
 		const effectiveLockAfterMs = ctx.pipStopGraceApplies ? Math.max(ctx.lockAfterMs, PIP_STOP_GRACE_MS) : ctx.lockAfterMs
 
 		// Returned within the grace window — clear the background lock without a prompt. Beyond it (or if we
@@ -977,7 +977,7 @@ function Biometric() {
 				// The stop-side grace is one-shot: it exists to absorb the stop-before-active order
 				// of a single expand-back. Once an "active" transition has consumed it, a LATER
 				// ordinary background within the same 1.5s must not inherit the widened promptless
-				// window (post-implementation review finding 5).
+				// window.
 				if (nextAppState === "active") {
 					lastPipStopTimestampRef.current = 0
 				}
@@ -1025,7 +1025,7 @@ function Biometric() {
 				}
 			})
 
-			// PiP session transitions (spec: docs/pip-video-player.md §5.6.1). Mirrors the
+			// PiP session transitions. Mirrors the
 			// presentation-end subscription above: the AppState reducer suppresses the lock while a
 			// session is active; this subscription resolves the two orderings the reducer cannot see.
 			const pipUnsub = usePipStore.subscribe(

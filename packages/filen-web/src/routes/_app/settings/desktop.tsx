@@ -22,7 +22,7 @@ import { storage } from "@/lib/storage/adapter"
 import { routeHead } from "@/lib/head/routeHead"
 import { i18n } from "@/lib/i18n"
 
-// The desktop app's own prefs, kept by the shell (D15). A browser has none, so the section does not exist there.
+// The desktop app's own prefs, kept by the shell. A browser has none, so the section does not exist there.
 export const Route = createFileRoute("/_app/settings/desktop")({
 	beforeLoad: () => {
 		if (desktopBridge() === undefined) {

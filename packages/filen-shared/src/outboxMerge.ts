@@ -1,4 +1,4 @@
-// D1 fix (ported from chat/notes outbox restore): a functional, per-key MERGE used to hydrate a
+// Ported from chat/notes outbox restore: a functional, per-key MERGE used to hydrate a
 // disk-restored send-outbox queue into the (possibly already-populated) live queue without
 // clobbering an entry added during the restore window. Disk seeds keys the live queue doesn't
 // have yet; for keys present on both sides the message lists are UNIONED by inflightId with LIVE

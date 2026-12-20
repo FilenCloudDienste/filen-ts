@@ -153,7 +153,7 @@ test("a document and a spreadsheet download as PDF from the item menu, byte for 
 		await uploadFiles(
 			page,
 			[
-				{ name: document, mimeType: DOCX_MIME, buffer: docxFixtureBytes("w3-headers.docx") },
+				{ name: document, mimeType: DOCX_MIME, buffer: docxFixtureBytes("docx-headers.docx") },
 				{ name: workbook, mimeType: XLSX_MIME, buffer: await xlsxBytes() }
 			],
 			listbox
@@ -171,7 +171,7 @@ test("a document and a spreadsheet download as PDF from the item menu, byte for 
 			exported.push(drivePdf.path)
 		}
 
-		expect((await readPdf(exported[0] ?? "")).text).toContain(DOCX_FIXTURE_TEXT["w3-headers.docx"])
+		expect((await readPdf(exported[0] ?? "")).text).toContain(DOCX_FIXTURE_TEXT["docx-headers.docx"])
 		expect((await readPdf(exported[1] ?? "")).text).toContain("Item 60")
 		expect(cspViolations).toEqual([])
 	})

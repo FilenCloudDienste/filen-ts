@@ -40,7 +40,7 @@ export const EMPTY_RICH_FORMATS: RichActiveFormats = {
 	link: null
 }
 
-// #39 gate (mobile richText/dom.tsx:248): propagate to the outbox ONLY for Quill's own user-vs-
+// Change gate (mobile richText/dom.tsx:248): propagate to the outbox ONLY for Quill's own user-vs-
 // programmatic discriminator being "user". Genuine typing, paste, dictation and autocomplete all emit
 // "user"; the initial dangerouslyPasteHTML(seed, "silent") and any api-source write do not — so the
 // mount-frozen seed never re-enqueues itself as an edit.
@@ -75,7 +75,7 @@ export interface RichEnableTarget {
 	enable: (enabled: boolean) => void
 }
 
-// #40 enforcement (mobile richText/dom.tsx:268): re-apply read-only whenever the prop flips. Quill
+// Read-only enforcement (mobile richText/dom.tsx:268): re-apply read-only whenever the prop flips. Quill
 // honours the construction flag; this keeps a note that turns read-only mid-session (e.g. a permission
 // change over the socket) from accepting edits that would then wedge sync forever.
 export function applyRichReadOnly(target: RichEnableTarget, readOnly: boolean): void {

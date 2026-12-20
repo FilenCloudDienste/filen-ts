@@ -241,7 +241,7 @@ export function recordContentVerdict(file: VerdictFile, verdict: ContentVerdict)
 // keep the literal `"image"` are the render sinks (which route `"svg"` to PreviewSvg and
 // `"rawImage"` to PreviewRawImage), the chat inline-attachment gate (which drops both OUT of the
 // inline-image path rather than decoding untrusted or undisplayable bytes inline via expo-image)
-// and save-to-photos (RAW excluded — product decision, see menuActionsDownload.ts).
+// and save-to-photos (RAW deliberately excluded, see menuActionsDownload.ts).
 export function isImagePreviewType(previewType: PreviewType): previewType is "image" | "svg" | "rawImage" {
 	return previewType === "image" || previewType === "svg" || previewType === "rawImage"
 }

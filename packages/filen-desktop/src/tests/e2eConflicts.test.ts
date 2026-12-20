@@ -13,7 +13,7 @@ import {
 	cloudEdit,
 	expectedBin,
 	expectedSides,
-	GAP4_DIR,
+	CONFLICTS_DIR,
 	HELD,
 	heldDryRun,
 	keptAside,
@@ -45,7 +45,7 @@ import { legacySyncImport } from "../../src/main/sync/legacyPairs.ts"
 const dirs: string[] = []
 
 function tempDir(): string {
-	const dir = mkdtempSync(path.join(os.tmpdir(), "filen-e2e-gap4-"))
+	const dir = mkdtempSync(path.join(os.tmpdir(), "filen-e2e-conflicts-"))
 
 	dirs.push(dir)
 
@@ -71,15 +71,15 @@ describe("e2e sync page labels", () => {
 	})
 
 	it("reads the bin path out of a Keep the cloud's toast, and nothing out of one without it", () => {
-		const posix = `/home/runner/FilenE2E/run/previous/e2e-twoway/.filen-sync-trash/2026-11-03/${GAP4_DIR}/keep-cloud.txt`
-		const windows = "C:\\Users\\runner\\FilenE2E\\run\\previous\\e2e-twoway\\.filen-sync-trash\\2026-11-03\\gap4\\keep-cloud.txt"
+		const posix = `/home/runner/FilenE2E/run/previous/e2e-twoway/.filen-sync-trash/2026-11-03/${CONFLICTS_DIR}/keep-cloud.txt`
+		const windows = "C:\\Users\\runner\\FilenE2E\\run\\previous\\e2e-twoway\\.filen-sync-trash\\2026-11-03\\conflicts\\keep-cloud.txt"
 
 		expect(binPathFromToast(syncText("conflictKeptRemoteBinned", { path: posix }))).toBe(posix)
 		expect(binPathFromToast(` ${syncText("conflictKeptRemoteBinned", { path: windows })} `)).toBe(windows)
 		expect(binPathFromToast(syncText("conflictKeptRemote"))).toBeNull()
-		expect(binPathParts(posix)).toEqual({ day: "2026-11-03", relPath: "gap4/keep-cloud.txt" })
-		expect(binPathParts(windows)).toEqual({ day: "2026-11-03", relPath: "gap4/keep-cloud.txt" })
-		expect(binPathParts("/home/runner/e2e-twoway/gap4/keep-cloud.txt")).toBeNull()
+		expect(binPathParts(posix)).toEqual({ day: "2026-11-03", relPath: "conflicts/keep-cloud.txt" })
+		expect(binPathParts(windows)).toEqual({ day: "2026-11-03", relPath: "conflicts/keep-cloud.txt" })
+		expect(binPathParts("/home/runner/e2e-twoway/conflicts/keep-cloud.txt")).toBeNull()
 		expect(binPathParts("/root/.filen-sync-trash/2026-11-03")).toBeNull()
 	})
 
@@ -118,13 +118,13 @@ describe("P12 conflicts and held deletions", () => {
 		const tree = fixtureTree("previous/e2e-twoway", false)
 		const first = treeSnapshot(tree)
 		// What the pair tracks once the first batch went and the conflicts resolved, before the second batch.
-		const left = new Map([...first, ...expectedSides()].filter(([relPath]) => !/^gap4\/(held|restore)(\/|$)/.test(relPath)))
+		const left = new Map([...first, ...expectedSides()].filter(([relPath]) => !/^conflicts\/(held|restore)(\/|$)/.test(relPath)))
 		const tracked = left.size + RESTORE.length + 1
 		const files = [...left.values()].filter(node => node.kind === "file").length + RESTORE.length
 		const limit = (count: number) => Math.max(10, 0.5 * count)
 
 		expect(RESTORE).toHaveLength(30)
-		expect(RESTORE.every(relPath => relPath.startsWith("gap4/restore/"))).toBe(true)
+		expect(RESTORE.every(relPath => relPath.startsWith("conflicts/restore/"))).toBe(true)
 		expect(RESTORE.length).toBeGreaterThan(limit(tracked + 1))
 		expect(RESTORE.length).toBeGreaterThan(limit(files + 1))
 		expect(restoreBytes(RESTORE[0] ?? "").equals(restoreBytes(RESTORE[1] ?? ""))).toBe(false)
@@ -135,37 +135,37 @@ describe("P12 conflicts and held deletions", () => {
 		const sha = (relPath: string) => sides.get(relPath)?.sha256
 		const of = (bytes: Buffer) => treeSnapshot({ files: new Map([["x", bytes]]), emptyDirs: [] }).get("x")?.sha256
 
-		expect(keptAside("gap4/bulk-1.txt")).toBe("gap4/bulk-1.old.txt")
+		expect(keptAside("conflicts/bulk-1.txt")).toBe("conflicts/bulk-1.old.txt")
 		expect([...sides.keys()].sort()).toEqual(
 			[
-				"gap4",
-				"gap4/keep-local.txt",
-				"gap4/keep-cloud.txt",
-				"gap4/bulk-1.txt",
-				"gap4/bulk-1.old.txt",
-				"gap4/bulk-2.txt",
-				"gap4/bulk-2.old.txt",
-				"gap4/bulk-3.txt",
-				"gap4/bulk-3.old.txt",
-				"gap4/restore",
+				"conflicts",
+				"conflicts/keep-local.txt",
+				"conflicts/keep-cloud.txt",
+				"conflicts/bulk-1.txt",
+				"conflicts/bulk-1.old.txt",
+				"conflicts/bulk-2.txt",
+				"conflicts/bulk-2.old.txt",
+				"conflicts/bulk-3.txt",
+				"conflicts/bulk-3.old.txt",
+				"conflicts/restore",
 				...RESTORE
 			].sort()
 		)
-		expect(sha("gap4/keep-local.txt")).toBe(of(localEdit("gap4/keep-local.txt")))
-		expect(sha("gap4/keep-cloud.txt")).toBe(of(cloudEdit("gap4/keep-cloud.txt")))
-		expect(sha("gap4/bulk-2.txt")).toBe(of(cloudEdit("gap4/bulk-2.txt")))
-		expect(sha("gap4/bulk-2.old.txt")).toBe(of(localEdit("gap4/bulk-2.txt")))
-		expect(localEdit("gap4/bulk-2.txt").equals(cloudEdit("gap4/bulk-2.txt"))).toBe(false)
+		expect(sha("conflicts/keep-local.txt")).toBe(of(localEdit("conflicts/keep-local.txt")))
+		expect(sha("conflicts/keep-cloud.txt")).toBe(of(cloudEdit("conflicts/keep-cloud.txt")))
+		expect(sha("conflicts/bulk-2.txt")).toBe(of(cloudEdit("conflicts/bulk-2.txt")))
+		expect(sha("conflicts/bulk-2.old.txt")).toBe(of(localEdit("conflicts/bulk-2.txt")))
+		expect(localEdit("conflicts/bulk-2.txt").equals(cloudEdit("conflicts/bulk-2.txt"))).toBe(false)
 	})
 
-	it("matches a bin filed by day under gap4 only, whatever else the bin holds", async () => {
+	it("matches a bin filed by day under conflicts only, whatever else the bin holds", async () => {
 		const bin = tempDir()
 		const tree = fixtureTree("previous/e2e-twoway", false)
 
 		seedConflictsCheck(tree)
 		writeTree(path.join(bin, "2026-11-03"), {
 			files: new Map([
-				["gap4/keep-cloud.txt", localEdit("gap4/keep-cloud.txt")],
+				["conflicts/keep-cloud.txt", localEdit("conflicts/keep-cloud.txt")],
 				...HELD.map((relPath): [string, Buffer] => [relPath, tree.files.get(relPath) ?? Buffer.alloc(0)])
 			]),
 			emptyDirs: []
@@ -174,11 +174,11 @@ describe("P12 conflicts and held deletions", () => {
 		mkdirSync(path.join(bin, "2026-11-02", "docs"), { recursive: true })
 		writeFileSync(path.join(bin, "2026-11-02", "docs", "other.txt"), "other")
 
-		const held = under(await localSnapshot(bin), GAP4_DIR, true)
+		const held = under(await localSnapshot(bin), CONFLICTS_DIR, true)
 
 		expect(diffSnapshots(expectedBin("2026-11-03", "2026-11-03"), held, { identity: false })).toEqual([])
 		expect(diffSnapshots(expectedBin("2026-11-02", "2026-11-03"), held, { identity: false })).toContain(
-			"missing 2026-11-02/gap4/keep-cloud.txt"
+			"missing 2026-11-02/conflicts/keep-cloud.txt"
 		)
 	})
 
@@ -186,16 +186,16 @@ describe("P12 conflicts and held deletions", () => {
 		const allowed = conflictsAllowed("e2e-twoway")
 
 		expect(allowed.has("e2e-twoway:deletionsHeld:")).toBe(true)
-		expect(allowed.has("e2e-twoway:conflict:gap4/bulk-3.txt")).toBe(true)
-		expect(allowed.has("e2e-twoway:binned:gap4/held")).toBe(true)
-		expect(allowed.has("e2e-twoway:binned:gap4/held/h30.txt")).toBe(true)
-		expect(allowed.has("e2e-twoway:uploaded:gap4/keep-local.txt")).toBe(true)
-		expect(allowed.has("e2e-twoway:uploaded:gap4/bulk-1.old.txt")).toBe(true)
-		expect(allowed.has("e2e-twoway:uploaded:gap4/restore/r30.txt")).toBe(true)
-		expect(allowed.has("e2e-twoway:createdRemoteDirectory:gap4/restore")).toBe(true)
-		expect(allowed.has("e2e-twoway:downloaded:gap4/restore/r01.txt")).toBe(false)
-		expect(allowed.has("e2e-twoway:uploaded:gap4/keep-cloud.txt")).toBe(false)
-		expect(allowed.has("e2e-twoway:downloaded:gap4/keep-local.txt")).toBe(false)
+		expect(allowed.has("e2e-twoway:conflict:conflicts/bulk-3.txt")).toBe(true)
+		expect(allowed.has("e2e-twoway:binned:conflicts/held")).toBe(true)
+		expect(allowed.has("e2e-twoway:binned:conflicts/held/h30.txt")).toBe(true)
+		expect(allowed.has("e2e-twoway:uploaded:conflicts/keep-local.txt")).toBe(true)
+		expect(allowed.has("e2e-twoway:uploaded:conflicts/bulk-1.old.txt")).toBe(true)
+		expect(allowed.has("e2e-twoway:uploaded:conflicts/restore/r30.txt")).toBe(true)
+		expect(allowed.has("e2e-twoway:createdRemoteDirectory:conflicts/restore")).toBe(true)
+		expect(allowed.has("e2e-twoway:downloaded:conflicts/restore/r01.txt")).toBe(false)
+		expect(allowed.has("e2e-twoway:uploaded:conflicts/keep-cloud.txt")).toBe(false)
+		expect(allowed.has("e2e-twoway:downloaded:conflicts/keep-local.txt")).toBe(false)
 		expect(allowed.has("e2e-twoway:uploaded:docs/notes.txt")).toBe(false)
 	})
 })

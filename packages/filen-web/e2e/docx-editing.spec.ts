@@ -97,10 +97,10 @@ test("tables: the Table tab's commands and a column border dragged on the page",
 	const cspViolations = trackCspViolations(page)
 
 	await withScratchDirectory(page, "docx-editing-tables", async ({ listbox, runId }) => {
-		const names = await upload(page, listbox, runId, ["w3-tables.docx", "w3-rtl-table.docx"])
+		const names = await upload(page, listbox, runId, ["docx-tables.docx", "docx-rtl-table.docx"])
 		const tableTab = page.getByRole("tab", { name: preview.previewDocxTableGroup, exact: true })
 
-		await openDocument(page, listbox, names["w3-tables.docx"] ?? "", DOCX_FIXTURE_TEXT["w3-tables.docx"])
+		await openDocument(page, listbox, names["docx-tables.docx"] ?? "", DOCX_FIXTURE_TEXT["docx-tables.docx"])
 		await expect(tableTab).toHaveCount(0)
 		await pageText(page, "A1").click()
 		await expect(tableTab).toBeVisible()
@@ -137,7 +137,7 @@ test("tables: the Table tab's commands and a column border dragged on the page",
 		await closeDocumentDiscarding(page)
 
 		// Right to left: the border's column is the one on its right, a drag to the left widens it.
-		await openDocument(page, listbox, names["w3-rtl-table.docx"] ?? "", DOCX_FIXTURE_TEXT["w3-rtl-table.docx"])
+		await openDocument(page, listbox, names["docx-rtl-table.docx"] ?? "", DOCX_FIXTURE_TEXT["docx-rtl-table.docx"])
 
 		const rtlA1 = await pageText(page, "A1").boundingBox()
 		const rtlB1 = await pageText(page, "B1").boundingBox()
@@ -178,10 +178,10 @@ async function closeDocumentDiscarding(page: Page): Promise<void> {
 
 test("keyboard: Tab moves through a table's cells and adds a row from the last, and changes a list's level", async ({ page }) => {
 	await withScratchDirectory(page, "docx-editing-tab", async ({ listbox, runId }) => {
-		const names = await upload(page, listbox, runId, ["w3-tables.docx"])
+		const names = await upload(page, listbox, runId, ["docx-tables.docx"])
 		const x = async (text: string): Promise<number> => (await pageText(page, text).boundingBox())?.x ?? Number.NaN
 
-		await openDocument(page, listbox, names["w3-tables.docx"] ?? "", DOCX_FIXTURE_TEXT["w3-tables.docx"])
+		await openDocument(page, listbox, names["docx-tables.docx"] ?? "", DOCX_FIXTURE_TEXT["docx-tables.docx"])
 
 		// The editing area says how Tab works there and how to leave it.
 		const textbox = page.locator(".fo-docx-sink [role='textbox']").first()
@@ -267,10 +267,10 @@ async function showPages(page: Page): Promise<void> {
 
 test("ribbon: fits a phone's width in page view, the overflow menu in reach", async ({ page }) => {
 	await withScratchDirectory(page, "docx-editing-toolbar", async ({ listbox, runId }) => {
-		const names = await upload(page, listbox, runId, ["w3-tables.docx"])
+		const names = await upload(page, listbox, runId, ["docx-tables.docx"])
 		const viewport = page.viewportSize() ?? { width: 1280, height: 800 }
 
-		await openDocument(page, listbox, names["w3-tables.docx"] ?? "", DOCX_FIXTURE_TEXT["w3-tables.docx"])
+		await openDocument(page, listbox, names["docx-tables.docx"] ?? "", DOCX_FIXTURE_TEXT["docx-tables.docx"])
 
 		try {
 			// A phone's width shows Mobile view: pages chosen from the View tab.
@@ -304,20 +304,20 @@ test("ribbon: fits a phone's width in page view, the overflow menu in reach", as
 
 test("ribbon: a pressed picture's tab fits a phone's width", async ({ page }) => {
 	await withScratchDirectory(page, "docx-editing-toolbar-picture", async ({ listbox, runId }) => {
-		const names = await upload(page, listbox, runId, ["w3-tables.docx"])
+		const names = await upload(page, listbox, runId, ["docx-tables.docx"])
 		const viewport = page.viewportSize() ?? { width: 1280, height: 800 }
 		const picture = page.locator(".fo-docx-page image").first()
 		const pictureTab = page.getByRole("tab", { name: preview.previewDocxPictureGroup, exact: true })
 
-		await openDocument(page, listbox, names["w3-tables.docx"] ?? "", DOCX_FIXTURE_TEXT["w3-tables.docx"])
-		await clickEnd(lineWith(page, DOCX_FIXTURE_TEXT["w3-tables.docx"]))
+		await openDocument(page, listbox, names["docx-tables.docx"] ?? "", DOCX_FIXTURE_TEXT["docx-tables.docx"])
+		await clickEnd(lineWith(page, DOCX_FIXTURE_TEXT["docx-tables.docx"]))
 
 		const chooser = page.waitForEvent("filechooser")
 
 		await ribbonTab(page, preview.previewOfficeRibbonTabInsert)
 		await (await ribbonButton(page, page, preview.previewOfficeRibbonIllustrations, preview.previewDocxInsertPicture)).click()
 		await page.getByRole("menuitem", { name: menuItemName(preview.previewDocxPictureFromDevice) }).click()
-		await (await chooser).setFiles({ name: "w3-picture.svg", mimeType: "image/svg+xml", buffer: svgPictureBytes() })
+		await (await chooser).setFiles({ name: "docx-picture.svg", mimeType: "image/svg+xml", buffer: svgPictureBytes() })
 		await expect(picture).toBeVisible({ timeout: LAZY_VIEWER_TIMEOUT_MS })
 
 		try {
@@ -351,17 +351,17 @@ test("ribbon: a pressed picture's tab fits a phone's width", async ({ page }) =>
 		}
 
 		// The picture inserted and deleted: the document as it was saved, nothing to ask.
-		await pageText(page, DOCX_FIXTURE_TEXT["w3-tables.docx"]).click()
+		await pageText(page, DOCX_FIXTURE_TEXT["docx-tables.docx"]).click()
 		await closeDocument(page)
 	})
 })
 
 test("headers: edited from the chip, its toggles, and Close back to the body", async ({ page }) => {
 	await withScratchDirectory(page, "docx-editing-headers", async ({ listbox, runId }) => {
-		const names = await upload(page, listbox, runId, ["w3-headers.docx"])
+		const names = await upload(page, listbox, runId, ["docx-headers.docx"])
 
-		await openDocument(page, listbox, names["w3-headers.docx"] ?? "", DOCX_FIXTURE_TEXT["w3-headers.docx"])
-		await pageText(page, "W3 header text").dblclick()
+		await openDocument(page, listbox, names["docx-headers.docx"] ?? "", DOCX_FIXTURE_TEXT["docx-headers.docx"])
+		await pageText(page, "DOCX header text").dblclick()
 
 		// One section: the chip names the header only.
 		const chip = page.getByRole("group", { name: preview.previewDocxHeaderChipOnly, exact: true })
@@ -379,9 +379,9 @@ test("headers: edited from the chip, its toggles, and Close back to the body", a
 
 test("forms: a checkbox ticked, a dropdown item and a date chosen where the controls are", async ({ page }) => {
 	await withScratchDirectory(page, "docx-editing-forms", async ({ listbox, runId }) => {
-		const names = await upload(page, listbox, runId, ["w3-forms.docx"])
+		const names = await upload(page, listbox, runId, ["docx-forms.docx"])
 
-		await openDocument(page, listbox, names["w3-forms.docx"] ?? "", DOCX_FIXTURE_TEXT["w3-forms.docx"])
+		await openDocument(page, listbox, names["docx-forms.docx"] ?? "", DOCX_FIXTURE_TEXT["docx-forms.docx"])
 
 		await clickEnd(lineWith(page, "Agree: ☐"))
 		await expect(lineWith(page, "Agree:")).toContainText("☒")
@@ -416,7 +416,7 @@ test("forms: a checkbox ticked, a dropdown item and a date chosen where the cont
 		await save.click()
 		await expect(save).toHaveCount(0, { timeout: LIVE_WRITE_TIMEOUT_MS })
 		await closeDocument(page)
-		await openDocument(page, listbox, names["w3-forms.docx"] ?? "", DOCX_FIXTURE_TEXT["w3-forms.docx"])
+		await openDocument(page, listbox, names["docx-forms.docx"] ?? "", DOCX_FIXTURE_TEXT["docx-forms.docx"])
 		await expect(lineWith(page, "Agree:")).toContainText("☒")
 		await expect(lineWith(page, "Colour:")).toContainText("Green")
 		await expect(lineWith(page, "Date:")).toContainText("10/13/2026")
@@ -426,11 +426,11 @@ test("forms: a checkbox ticked, a dropdown item and a date chosen where the cont
 
 test("format: character formatting from the ribbon, kept by a save", async ({ page }) => {
 	await withScratchDirectory(page, "docx-editing-format", async ({ listbox, runId }) => {
-		const names = await upload(page, listbox, runId, ["w3-tables.docx"])
-		const marker = DOCX_FIXTURE_TEXT["w3-tables.docx"]
+		const names = await upload(page, listbox, runId, ["docx-tables.docx"])
+		const marker = DOCX_FIXTURE_TEXT["docx-tables.docx"]
 		const moreFormatting = page.getByRole("button", { name: preview.previewDocxMoreFormatting })
 
-		await openDocument(page, listbox, names["w3-tables.docx"] ?? "", marker)
+		await openDocument(page, listbox, names["docx-tables.docx"] ?? "", marker)
 		await pageText(page, marker).click({ clickCount: 3 })
 		await moreFormatting.click()
 		await page.getByRole("menuitemcheckbox", { name: preview.previewDocxDoubleStrikethrough }).click()
@@ -450,7 +450,7 @@ test("format: character formatting from the ribbon, kept by a save", async ({ pa
 		await expect(save).toHaveCount(0, { timeout: LIVE_WRITE_TIMEOUT_MS })
 		await closeDocument(page)
 
-		await openDocument(page, listbox, names["w3-tables.docx"] ?? "", marker)
+		await openDocument(page, listbox, names["docx-tables.docx"] ?? "", marker)
 		await pageText(page, marker).click()
 		await moreFormatting.click()
 		await expect(page.getByRole("menuitemcheckbox", { name: preview.previewDocxDoubleStrikethrough })).toHaveAttribute(

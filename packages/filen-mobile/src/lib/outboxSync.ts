@@ -50,7 +50,7 @@ export abstract class OutboxSync<S extends object> {
 		return value
 	}
 
-	// M3: reports persistence failure as `false` instead of throwing (it still never
+	// Reports persistence failure as `false` instead of throwing (it still never
 	// throws). Sync-internal callers ignore the return (the next pass re-flushes);
 	// COMPONENT call sites must surface a `false` — a failing SQLite write means the
 	// user's work survives in memory only and would otherwise die with zero signal.
@@ -100,8 +100,8 @@ export abstract class OutboxSync<S extends object> {
 
 			const next = await body(signal)
 
-			// D2: never flush after an aborted pass. Logout aborts in-flight sync (Phase 2) and
-			// later wipes SQLite (Phase 6) — a late flush here would resurrect the previous
+			// Never flush after an aborted pass. Logout aborts in-flight sync (its phase 2) and
+			// later wipes SQLite (its phase 6) — a late flush here would resurrect the previous
 			// account's plaintext queue onto disk after the wipe.
 			if (next !== null && !signal.aborted) {
 				await this.flushToDisk(next)

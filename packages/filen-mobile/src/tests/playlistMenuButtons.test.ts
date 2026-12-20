@@ -108,7 +108,7 @@ function makePlaylist(files: PlaylistTrack[] = []): PlaylistWithItems {
 }
 
 // ---------------------------------------------------------------------------
-// #64 — buildSelectionMenuButtons
+// buildSelectionMenuButtons
 // ---------------------------------------------------------------------------
 
 describe("buildSelectionMenuButtons", () => {
@@ -197,10 +197,10 @@ describe("buildSelectionMenuButtons", () => {
 })
 
 // ---------------------------------------------------------------------------
-// #51 — bulkAddToQueue auto-starts playback on empty queue
+// bulkAddToQueue auto-starts playback on empty queue
 // ---------------------------------------------------------------------------
 
-describe("buildSelectionMenuButtons — bulkAddToQueue #51", () => {
+describe("buildSelectionMenuButtons — bulkAddToQueue", () => {
 	beforeEach(() => {
 		vi.clearAllMocks()
 	})
@@ -322,7 +322,7 @@ describe("buildSelectionMenuButtons — bulkAddToQueue batching", () => {
 	})
 })
 
-describe("buildSelectionMenuButtons — bulkAddToPlaylist selection snapshot (AU-13)", () => {
+describe("buildSelectionMenuButtons — bulkAddToPlaylist selection snapshot", () => {
 	beforeEach(() => {
 		vi.clearAllMocks()
 	})
@@ -335,7 +335,7 @@ describe("buildSelectionMenuButtons — bulkAddToPlaylist selection snapshot (AU
 		// The picker returns the target. In production, pushing /selectPlaylists blurs the source
 		// screen, whose useFocusEffect clears selectedTracks — the store stub already returns [] here,
 		// reproducing that cleared state. The op must use the build-time `selectedTracks` snapshot, not
-		// a post-navigation store re-read (AU-13).
+		// a post-navigation store re-read.
 		vi.mocked(selectPlaylists).mockResolvedValue({ cancelled: false, selectedPlaylists: [target] } as never)
 
 		const buttons = buildSelectionMenuButtons({ t, playlist, selectedTracks: [track] })
@@ -359,7 +359,7 @@ describe("buildSelectionMenuButtons — bulkAddToPlaylist selection snapshot (AU
 })
 
 // ---------------------------------------------------------------------------
-// #65 — buildPlaylistMenuButtons
+// buildPlaylistMenuButtons
 // ---------------------------------------------------------------------------
 
 describe("buildPlaylistMenuButtons", () => {
@@ -367,7 +367,7 @@ describe("buildPlaylistMenuButtons", () => {
 		vi.clearAllMocks()
 	})
 
-	// --- #21: requiresOnline flags ---
+	// --- requiresOnline flags ---
 	it("rename button has requiresOnline:true", () => {
 		const playlist = makePlaylist([])
 		const buttons = buildPlaylistMenuButtons({ t, playlist })

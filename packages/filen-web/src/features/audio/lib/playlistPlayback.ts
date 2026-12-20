@@ -10,7 +10,7 @@ import { errorLabel } from "@/lib/i18n/errorLabel"
 // node. UI components import from HERE for "play"/"shuffle play", not from playlists.ts directly.
 
 // "Play" — replaces the queue with the whole playlist, positioned at `startIndex` (row click-to-play,
-// mobile #49 semantics: opening a track from a list enqueues the list, positioned at that track).
+// mobile parity: opening a track from a list enqueues the list, positioned at that track).
 // Respects whatever the global shuffle toggle is currently set to, same as any other queue replacement.
 export function playPlaylistFrom(playlist: Playlist, startIndex: number): Promise<void> {
 	const tracks = queueTracksFromPlaylist(playlist)

@@ -145,7 +145,7 @@ function buttonIds(buttons: ReturnType<typeof buildBulkActionMenu>): string[] {
 }
 
 // ---------------------------------------------------------------------------
-// #32 — buildSortMenuButton checked-state and 6x2 leaf structure
+// buildSortMenuButton checked-state and 6x2 leaf structure
 // ---------------------------------------------------------------------------
 
 describe("buildSortMenuButton", () => {
@@ -312,7 +312,7 @@ describe("buildSortMenuButton (Android)", () => {
 })
 
 // ---------------------------------------------------------------------------
-// #31 — buildBulkActionMenu conditional button inclusion per type/flag
+// buildBulkActionMenu conditional button inclusion per type/flag
 // ---------------------------------------------------------------------------
 
 describe("buildBulkActionMenu", () => {
@@ -1099,7 +1099,7 @@ describe("buildBulkActionMenu", () => {
 		expect(mockClearSelectedItems).toHaveBeenCalledTimes(1)
 	})
 
-	// --- #28: includesUndecryptable gates meta-requiring bulk ops ---
+	// --- includesUndecryptable gates meta-requiring bulk ops ---
 
 	it("includesUndecryptable=true + type='drive' suppresses all meta-requiring actions", () => {
 		mockIsItemStoredSync.mockReturnValue(false)

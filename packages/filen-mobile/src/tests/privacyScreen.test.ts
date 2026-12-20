@@ -28,7 +28,7 @@ describe("shouldRedact (privacy cover decision)", () => {
 		expect(shouldRedact("inactive", true, false, false)).toBe(false)
 	})
 
-	// PiP (spec: docs/pip-video-player.md §5.6.2): pipPreviewVisible is computed by the caller as
+	// PiP: pipPreviewVisible is computed by the caller as
 	// "PiP session active AND pathname is the drivePreview route" — the pathname gate is what keeps
 	// menu-pushed screens (Move → drive browser) redacted while a PiP session is alive.
 	it("suppresses on background while the PiP session's preview is the last-visible screen", () => {

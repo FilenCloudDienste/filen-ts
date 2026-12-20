@@ -6,7 +6,7 @@ import { desktopBridge } from "@/lib/desktop"
 import { keyboardLayout, subscribeKeyboardLayout } from "@/lib/keymap/layout"
 import { comboFor, subscribeBindings } from "@/lib/keymap/registry"
 
-// The macOS desktop menu (D18) offers a few keymap actions, and the tray of every desktop app the audio transport.
+// The macOS desktop menu offers a few keymap actions, and the tray of every desktop app the audio transport.
 // Main shows each with the combo in effect here and sends the id back on click; the action then runs the same handler
 // its keys run, so this page stays the only key dispatcher. Exhaustive over the shell's union, so a menu action
 // without a keymap entry fails to compile.

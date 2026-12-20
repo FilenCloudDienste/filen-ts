@@ -266,7 +266,7 @@ describe("buildThreadRows — unread divider (old-web NewDivider placement/guard
 		expect(rows.some(r => r.kind === "unread")).toBe(false)
 	})
 
-	// The "mark-read trigger matrix" (spec item 1): the divider's own click handler is a two-line
+	// The "mark-read trigger matrix": the divider's own click handler is a two-line
 	// delegation to lib/actions.ts's markChatRead (covered end-to-end in chatsActions.test.ts — fires
 	// markChatRead + updateLastChatFocusTimesNow together, then upserts the refreshed chat into the
 	// chats-list cache). This proves the OTHER half of that wiring: once the cache's chat.lastFocus
@@ -413,7 +413,7 @@ describe("announcementSubject", () => {
 	})
 })
 
-describe("countNewTailMessages — real arrival vs. older-history prepend (review fix: length alone can't tell)", () => {
+describe("countNewTailMessages — real arrival vs. older-history prepend (length alone can't tell)", () => {
 	it("counts messages appended past the previous last message (a real tail arrival)", () => {
 		const a = mockMessage()
 		const b = mockMessage()

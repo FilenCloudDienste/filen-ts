@@ -11,7 +11,7 @@ import { resolveModKey } from "./helpers/modkey"
 // painted as typed and an error shown inline, and one of the document opened by a press on it and changed.
 // Nothing is saved: the document is only changed in the page.
 
-const NAME = "w3-equations.docx"
+const NAME = "docx-equations.docx"
 
 async function openDocument(page: Page): Promise<Locator> {
 	await bootTo(page)

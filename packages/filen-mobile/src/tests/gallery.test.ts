@@ -116,7 +116,7 @@ vi.mock("zustand/shallow", async () => await import("@/tests/mocks/zustandShallo
 import { galleryItemKey, type GalleryItemTagged } from "@/components/drivePreview/gallery"
 import { compileWithReactCompiler, compilerFailures, memoDependencies, memoSlotsOf } from "@/tests/compileWithReactCompiler"
 
-// ─── #81: galleryItemKey type-discriminated key builder ──────────────────────
+// ─── galleryItemKey type-discriminated key builder ──────────────────────
 
 describe("galleryItemKey", () => {
 	it("returns item.data.data.uuid for a drive item", () => {

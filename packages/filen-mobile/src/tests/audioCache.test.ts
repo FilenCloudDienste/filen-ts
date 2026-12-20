@@ -685,7 +685,7 @@ describe("AudioCache", () => {
 			expect(result!.title).toBe("Meta Song")
 		})
 
-		it("returns the cached sidecar WITHOUT re-downloading when the audio bytes were evicted (AU-08)", async () => {
+		it("returns the cached sidecar WITHOUT re-downloading when the audio bytes were evicted", async () => {
 			const cache = await createAudioCache()
 			const item = wrapDrive(makeFileItem("uuid-meta-only", "song.mp3"))
 			const metaPath = `${AUDIO_BASE_DIR}/uuid-meta-only.filenmeta`
@@ -1072,7 +1072,7 @@ describe("AudioCache", () => {
 			expect(fs.has(metaPath)).toBe(true)
 		})
 
-		it("AU-09: bounds Pass-1 fan-out concurrency instead of reading every sidecar at once", async () => {
+		it("bounds Pass-1 fan-out concurrency instead of reading every sidecar at once", async () => {
 			const cache = await createAudioCache()
 			const now = Date.now()
 
@@ -1250,7 +1250,7 @@ describe("AudioCache", () => {
 			expect(fs.has(picturePath)).toBe(false)
 		})
 
-		it("AU-11: a concurrent clear() waits for an in-flight gc to finish (gc holds the ClearBarrier)", async () => {
+		it("a concurrent clear() waits for an in-flight gc to finish (gc holds the ClearBarrier)", async () => {
 			const cache = await createAudioCache()
 			const now = Date.now()
 			const meta: Metadata = {

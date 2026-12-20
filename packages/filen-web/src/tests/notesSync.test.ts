@@ -242,7 +242,7 @@ describe("enqueue — immediate-persist BEFORE the debounce (survives-window-clo
 	})
 })
 
-describe("push loop — prune by LOCAL author-time during the round trip (#4)", () => {
+describe("push loop — prune by LOCAL author-time during the round trip", () => {
 	it("keeps an entry typed mid-push and drops the one it actually sent", async () => {
 		const s = await startedSync()
 		const note = makeNote("a")
@@ -304,7 +304,7 @@ describe("push loop — search index", () => {
 	})
 })
 
-describe("push loop — offline-keep-forever on a network-class rejection (#40/VC3)", () => {
+describe("push loop — offline-keep-forever on a network-class rejection", () => {
 	it("never drops the entry across repeated passes", async () => {
 		const s = await startedSync()
 		const note = makeNote("a")

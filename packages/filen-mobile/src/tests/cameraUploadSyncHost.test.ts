@@ -4,10 +4,10 @@ import { vi, describe, it, expect, beforeEach, afterEach } from "vitest"
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
 
 // Coverage for the <CameraUploadSync /> host component (src/features/cameraUpload/sync.tsx),
-// specifically the scheduler/timer-hygiene fixes from the 2026-06-21 adversarial review:
-//   CU-02 — register/unregister of the single OS task are serialized (last requested state wins).
-//   CU-03 — a register firing for a logged-out app (isAuthed() === false) is refused.
-//   CU-04 — the 5s syncDebounced is cancelled on unmount, symmetric with updateBackgroundTask.
+// specifically the scheduler/timer hygiene:
+//   - register/unregister of the single OS task are serialized (last requested state wins).
+//   - a register firing for a logged-out app (isAuthed() === false) is refused.
+//   - the 5s syncDebounced is cancelled on unmount, symmetric with updateBackgroundTask.
 // Mirrors the offlineSyncHost render-test pattern.
 
 // es-toolkit/function's debounce is captured so each created debounced fn's trailing body can be
@@ -86,7 +86,7 @@ vi.mock("es-toolkit/function", () => ({
 	}
 }))
 
-// The real Semaphore: the shared mock's no-op would defeat the CU-02 serialization assertion.
+// The real Semaphore: the shared mock's no-op would defeat the register/unregister serialization assertion.
 vi.mock("@filen/shared", async () => ({
 	Semaphore: (await vi.importActual<typeof import("@filen/shared")>("@filen/shared")).Semaphore
 }))
@@ -222,7 +222,7 @@ describe("CameraUploadSync host — scheduler hygiene", () => {
 		expect(updateBackgroundTaskHandle().delay).toBe(1000)
 	})
 
-	it("CU-04: cancels BOTH syncDebounced and updateBackgroundTask on unmount", () => {
+	it("cancels BOTH syncDebounced and updateBackgroundTask on unmount", () => {
 		const { unmount } = render(React.createElement(CameraUploadSync))
 
 		expect(syncDebouncedHandle().cancel).not.toHaveBeenCalled()
@@ -234,7 +234,7 @@ describe("CameraUploadSync host — scheduler hygiene", () => {
 		expect(updateBackgroundTaskHandle().cancel).toHaveBeenCalled()
 	})
 
-	it("CU-03: refuses to register the background task when the app is logged out (isAuthed === false)", async () => {
+	it("refuses to register the background task when the app is logged out (isAuthed === false)", async () => {
 		offlineBg.value = true
 		mockAuth.isAuthed.mockResolvedValue({ isAuthed: false })
 
@@ -326,7 +326,7 @@ describe("CameraUploadSync host — scheduler hygiene", () => {
 		expect(mockBackgroundTask.unregisterBackgroundSync).not.toHaveBeenCalled()
 	})
 
-	it("CU-02: serializes register/unregister so they never overlap and the LAST requested state wins", async () => {
+	it("serializes register/unregister so they never overlap and the LAST requested state wins", async () => {
 		// Gate the first op (register) so it stays in-flight while a second op (unregister) is fired.
 		// Held on an object so TS keeps the function type through the executor-closure assignment.
 		const gate: { release: (() => void) | null } = { release: null }

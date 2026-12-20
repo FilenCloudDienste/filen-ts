@@ -165,7 +165,7 @@ describe("shouldReLockOnForeground", () => {
 	})
 })
 
-// VC1 regression: the residual presentation-end re-lock is gated on the explicit "a real background fired
+// Regression: the residual presentation-end re-lock is gated on the explicit "a real background fired
 // behind a still-pending presentation" flag, NOT a bare elapsed > lockAfter against a possibly stale/zero
 // lastAppCloseTimestamp. The three required cases:
 //   (a) fresh session, picker roundtrip with NO real background → flag false → MUST NOT lock.
@@ -261,7 +261,7 @@ describe("reduceBiometricAppState", () => {
 		expect(result.wasBackground).toBe(true)
 	})
 
-	// VC1: a REAL background fired while a picker was literally on screen → lock-on-background suppressed, but
+	// A REAL background fired while a picker was literally on screen → lock-on-background suppressed, but
 	// arm backgroundedBehindPresentation (with lastAppCloseTimestamp stamped) so the residual presentation-end
 	// subscription can later fail closed. This is the ONLY place the flag is armed.
 	it("arms backgroundedBehindPresentation on a real background behind a literally-on-screen presentation", () => {
@@ -334,7 +334,7 @@ describe("reduceBiometricAppState", () => {
 		expect(active.backgroundedBehindPresentation).toBe(false)
 	})
 
-	// Finding #11 (scenario b): a REAL background within the post-release grace window (presentation already
+	// Scenario b: a REAL background within the post-release grace window (presentation already
 	// off screen → presentationActive false, but suppressed still true) must FAIL CLOSED and lock. The old
 	// single-`suppressed` decision wrongly skipped this — a security gate that failed open.
 	it("locks on a real background within the grace window (presentationActive false but suppressed true)", () => {
@@ -386,7 +386,7 @@ describe("reduceBiometricAppState", () => {
 		expect(result.rekeyPrompt).toBe(true)
 	})
 
-	// Finding #11 (scenario a): the background transition was suppressed because a picker promise stayed pending
+	// Scenario a: the background transition was suppressed because a picker promise stayed pending
 	// the whole absence (presentationActive true at background → no lock applied, still authenticated). The user
 	// was gone longer than lockAfter, so the foreground re-evaluation must FAIL CLOSED and re-lock — even though
 	// we never locked on background. Grace has elapsed by return, so `suppressed` is false here.
@@ -410,7 +410,7 @@ describe("reduceBiometricAppState", () => {
 		expect(result.rekeyPrompt).toBe(true)
 	})
 
-	// Finding #11: returning STRAIGHT from a picker within the post-release grace window must NOT spuriously lock,
+	// Returning STRAIGHT from a picker within the post-release grace window must NOT spuriously lock,
 	// even past lockAfter — the grace-inclusive `suppressed` keeps the foreground re-lock from firing.
 	it("does not re-lock when returning straight from a picker within the grace window", () => {
 		const result = reduceBiometricAppState(
@@ -510,7 +510,7 @@ describe("reduceBiometricAppState", () => {
 	})
 })
 
-// ─── PiP session suppression (spec: docs/pip-video-player.md §5.6.1) ───────────
+// ─── PiP session suppression ───────────
 //
 // An active Picture-in-Picture session extends the foreground session. The reducer suppresses the
 // lock-on-background and the foreground re-lock while the session lives; the PiP-stop store

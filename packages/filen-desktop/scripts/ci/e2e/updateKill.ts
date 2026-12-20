@@ -27,7 +27,7 @@ import { installerProcesses, logMark, logSince } from "./updateFaults.ts"
 //   macOS     ShipIt killed (pkill -9) once N-1 quit for it: the app is N or N-1, passes codesign --verify --deep
 //             --strict and launches
 //   deb       dpkg killed mid-unpack: N-1 keeps running; once it quits, its updater installs N on the way out (ii N)
-//   AppImage  mv failing (a PATH shim that exits 1): the running AppImage is never deleted (F4)
+//   AppImage  mv failing (a PATH shim that exits 1): the running AppImage is never deleted
 //
 //   node scripts/ci/e2e.ts --scenario update-kill ... (see e2e.ts)
 
@@ -307,7 +307,7 @@ async function killDpkg({ target, findings, options, pids, token }: Running): Pr
 }
 
 async function failMv({ target, findings, options, pids, mark }: Running, original: string): Promise<void> {
-	await findings.check("update-kill: a failed mv leaves the running AppImage in place (F4), and the app says so", async () => {
+	await findings.check("update-kill: a failed mv leaves the running AppImage in place, and the app says so", async () => {
 		await waitFor("the updater's mv to fail", INSTALL_WAIT_MS, () => {
 			const text = logSince(target, mark)
 

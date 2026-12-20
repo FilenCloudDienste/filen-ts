@@ -31,7 +31,7 @@ export type BackgroundRunLogEntry = {
 	trigger?: "media"
 }
 
-// Field diagnosability for background runs (audit B6, 2026-06-11): release builds strip
+// Field diagnosability for background runs: release builds strip
 // console.log/info/debug, and the value the JS task RETURNS never reaches either OS scheduler —
 // expo-background-task reports success for any run that completes and returns (only an iOS
 // expiry or an Android infra exception report failure), so our own Success/Failed distinction is

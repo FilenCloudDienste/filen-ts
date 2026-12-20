@@ -47,7 +47,7 @@ import {
 	writesSettled
 } from "./common.ts"
 
-// Chain K (gap 2, proving fix B1 in src/main/migration.ts, sessionVault.ts and appLock.ts): the 3.x import when the
+// Chain K (src/main/migration.ts, sessionVault.ts and appLock.ts): the 3.x import when the
 // keyring is missing, locked or comes back, on Linux deb with no sign-in at all. 3.0.55 is installed and given a
 // synthetic signed-in profile (scripts/ci/e2e/keyringData.ts: random keys and userIds, a PIN with its timeout, both
 // window prefs on, sync, drive and WebDAV settings of a second user); N is then installed over it as a package
@@ -76,8 +76,8 @@ import {
 //                                 unlocks it (the lock is not stuck)
 //   K3   the 7-day wait ran out   importedAt backdated 8 days: verified, wiped and logsDeleted; the old logs gone; the
 //                                 old origin's secrets gone, read through CDP on filendesktop://bundle
-//   KB1-3  k-base, keyring locked  three launches: each one defers, uncounted (never abandoned, though B1's bug gave up
-//                                 after MAX_FAILED_STARTS), or on the fallback key the import completes; the prefs
+//   KB1-3  k-base, keyring locked  three launches: each one defers, uncounted (never abandoned, though earlier builds gave
+//                                 up after MAX_FAILED_STARTS), or on the fallback key the import completes; the prefs
 //                                 imported
 //   KB4  then unlocked            the import completes
 //
@@ -89,7 +89,7 @@ const IMPORT_TIMEOUT_MS = 90_000
 const HIDDEN_PROBE_MS = 30_000
 const SECOND_INSTANCE_MS = 30_000
 const WAIT_EXPIRED_MS = 8 * 24 * 60 * 60 * 1000
-// MAX_FAILED_STARTS in src/main/migration.ts: as many locked launches as gave up before B1.
+// MAX_FAILED_STARTS in src/main/migration.ts: as many locked launches as earlier builds gave up after.
 const LOCKED_LAUNCHES = 3
 
 export interface KeyringOptions {
@@ -395,9 +395,7 @@ export async function runKeyring({ target, nextDir, nextVersion, work, artifacts
 
 		const k1Seen = k1.seen()
 
-		await findings.check("K1 no Secret Service: the import waits or proceeds as B1 has it, uncounted, nothing abandoned", () =>
-			held(k1)
-		)
+		await findings.check("K1 no Secret Service: the import waits or proceeds, uncounted, nothing abandoned", () => held(k1))
 
 		if (k1Seen === "fallback-key") {
 			await findings.check("K1 stored with the fallback key (v10)", () => {

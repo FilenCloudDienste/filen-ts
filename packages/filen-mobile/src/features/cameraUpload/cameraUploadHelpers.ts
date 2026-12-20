@@ -9,7 +9,7 @@ import { extnameOf } from "@/lib/previewType"
 export type CollisionParams = {
 	iteration: number
 	path: string
-	// #15: whether the compress option is on. Under compress `asset.name` is already the
+	// Whether the compress option is on. Under compress `asset.name` is already the
 	// extension-STRIPPED stem (dedupTreeKey strips it because the uploaded extension is
 	// unpredictable), so the suffix must be appended to the WHOLE stem — re-splitting it would
 	// mis-read a dotted stem segment (e.g. "vacation.2024" → ext ".2024") and diverge from the
@@ -26,7 +26,7 @@ export type CollisionParams = {
 		 * on the remote side. The two are symmetric because the upload pipeline sends
 		 * `effectiveCreationTimestamp(info)` as the file's `created` metadata — the
 		 * remote `meta.created` mirrors the exact value the local key was derived from
-		 * (#B7: ONE timestamp rule on both sides). Flooring to seconds absorbs
+		 * (ONE timestamp rule on both sides). Flooring to seconds absorbs
 		 * sub-second drift introduced by the SDK's EXIF-override (which may rewrite
 		 * `meta.created` to DateTimeOriginal) and by network round-trips.
 		 */
@@ -41,7 +41,7 @@ export type CollisionParams = {
  *   0 — `_<contentHash>` (seconds-timestamp string)
  *   1 — `_<xxHash32(name + contentHash) as hex>`
  *
- * Returns null for iteration >= 2 (exhausted). #B2: the upload pipeline appends
+ * Returns null for iteration >= 2 (exhausted). The upload pipeline appends
  * this same suffix to the uploaded filename so the remote listing reproduces the
  * local collision key exactly. The suffix only ever contains `[a-z0-9_-]`
  * characters, so it never needs path-segment sanitization of its own.
@@ -69,7 +69,7 @@ export function collisionNameSuffix({ iteration, asset }: { iteration: number; a
  * deterministic `collisionNameSuffix` to the basename (see above for the
  * iteration strategies and the local/remote symmetry contract).
  *
- * #E2: the path is composed by PLAIN string concatenation on the raw segments —
+ * The path is composed by PLAIN string concatenation on the raw segments —
  * never via `Paths.join` (which percent-ENCODES segments) or
  * `normalizeFilePathForSdk` (which percent-DECODES them and corrupts literal
  * `%XX` sequences in real filenames). Keys must stay byte-identical to the raw
@@ -94,7 +94,7 @@ export function modifyAssetPathOnCollision({ iteration, path, asset, compress }:
 }
 
 function applyCollisionSuffix({ path, name, suffix, compress }: { path: string; name: string; suffix: string; compress?: boolean }): string | null {
-	// #15: under compress the name is ALREADY extension-stripped (dedupTreeKey), so keep it
+	// Under compress the name is ALREADY extension-stripped (dedupTreeKey), so keep it
 	// whole — splitting off a trailing dotted segment as an "extension" would place the suffix
 	// mid-stem ("vacation_<T>.2024") and diverge from the remote key ("vacation.2024_<T>", derived
 	// from the uploaded `<full-stem>_<suffix>.<uploadExt>` name via dedupTreeKey). Otherwise split
@@ -164,7 +164,7 @@ export function* collisionSlots({
  * The first slot of `collisionSlots` that is not taken. listLocal and listRemote both resolve
  * through here so one physical asset lands on the same key on both sides. `isTaken` defaults to
  * occupancy of `tree`; listLocal also counts slots held for other assets (see listLocal). Returns the
- * slot and the suffix it carries (#B2: the upload bakes it into the filename), or null when the
+ * slot and the suffix it carries (the upload bakes it into the filename), or null when the
  * iterations are exhausted or the path is degenerate.
  */
 export function resolveCollisionSlot({
@@ -215,7 +215,7 @@ export function albumFolderTitle(title: string): string | null {
 // Derive the dedup tree-key for a camera-upload asset path so that listLocal and listRemote resolve
 // the SAME physical asset to the SAME key, accounting for the upload pipeline's extension rewrites.
 //
-// #15 — compress: `compress()` may rewrite e.g. `photo.png` → `photo.jpg`, but ONLY when the JPEG
+// Compress: `compress()` may rewrite e.g. `photo.png` → `photo.jpg`, but ONLY when the JPEG
 // output is smaller — an outcome unknowable at listing time. The uploaded extension is therefore
 // unpredictable, so the key is made extension-AGNOSTIC (strip the trailing extension). The local key
 // (source ext) and the remote key (source ext when compression lost, `.jpg` when it won) collapse to
@@ -260,7 +260,7 @@ export function stripFilenameExtension(name: string): string {
 	return name.slice(0, -ext.length)
 }
 
-// #B7: ONE timestamp fallback rule for everything that derives an identity from an
+// ONE timestamp fallback rule for everything that derives an identity from an
 // asset's creation time — the collision tree-key suffix, the collision-group sort
 // AND the upload's `created` parameter. Because the upload sends this exact value
 // as the file's `created` metadata, the remote listing's `meta.created` mirrors it
@@ -274,7 +274,7 @@ export function effectiveCreationTimestamp(info: { creationTime: number | null; 
 	return info.creationTime ?? info.modificationTime ?? 0
 }
 
-// #E2: compose the LOCAL dedup tree path from raw segments — plain "/" joins, no
+// Compose the LOCAL dedup tree path from raw segments — plain "/" joins, no
 // `Paths.join` (percent-ENCODES its rest args) and no `normalizeFilePathForSdk`
 // (percent-DECODES segments, corrupting literal `%XX` in real filenames — the
 // eternal re-upload class). `folderTitle` is already sanitized (no "/") by
@@ -284,7 +284,7 @@ export function composeLocalTreePath({ folderTitle, filename }: { folderTitle: s
 	return `/${folderTitle}/${filename}`.trim()
 }
 
-// #E2: derive the REMOTE dedup tree path from the raw decrypted `file.path` the SDK
+// Derive the REMOTE dedup tree path from the raw decrypted `file.path` the SDK
 // listing returns — NEVER percent-decoded (a literal "%20" in a decrypted name must
 // stay "%20", and a literal "%2F" must never become a phantom "/" separator). Only
 // guarantees the same outer shape the local composition has: trimmed + leading "/".
@@ -319,7 +319,7 @@ export function mergedHashEntryPaths(previous: CameraUploadHashEntry | undefined
 	return paths.includes(path) ? paths : [...paths, path].slice(-HASH_ENTRY_MAX_PATHS)
 }
 
-// #B4: secureStore key for the "Re-upload deleted photos" setting. Boolean; absent/false →
+// secureStore key for the "Re-upload deleted photos" setting. Boolean; absent/false →
 // current behavior (an md5-cache entry shields a remotely-deleted photo from re-upload).
 // When true, camera upload mirrors the library: an entry whose key is present locally but
 // absent from a CLEAN remote listing is dropped, so the photo naturally re-uploads.

@@ -3,7 +3,7 @@ import { getUuidNumber, getNameParts, comparePartsNumeric, type NamePart } from 
 // Generic index-array decorate/sort/permute engine behind drive-item sorting on both platforms —
 // three mode kinds (size / timestamp / lexicographic "parts"), a lazy name tiebreak nested inside
 // the size branch, bigint-safe size handling, and the deterministic primary-key -> name ->
-// numeric-uuid -> uuid tiebreak chain that guards against unstable refetch order (#49). Field
+// numeric-uuid -> uuid tiebreak chain that guards against unstable refetch order. Field
 // access is injected via `accessors` so this stays free of any concrete item shape or SDK type;
 // each app keeps its own mode table, key extractors and directory-ness check.
 //

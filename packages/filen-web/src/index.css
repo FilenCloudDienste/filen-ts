@@ -5,7 +5,7 @@
 
 @custom-variant dark (&:is(.dark *));
 
-/* Electron drag regions (spec: "Electron plumbing") — inert in every browser, `-webkit-app-region`
+/* Electron drag regions — inert in every browser, `-webkit-app-region`
    is a Chromium/Electron-only property browsers elsewhere ignore. `app-region-drag` marks a whole
    background (the title band, rail, sidebar) draggable; `app-region-no-drag` opts individual
    interactive descendants back out so they stay clickable. */
@@ -395,7 +395,7 @@
 	html:has([data-window-shell]) {
 		overflow: hidden;
 	}
-	/* Opt-in text selection (spec: "restrict selection ONLY to components that actually need it") —
+	/* Opt-in text selection, only where a component needs it —
      `body`'s select-none above is the default; inputs/textareas and any contenteditable surface (this
      also covers CodeMirror's .cm-content, which carries the attribute even while read-only) opt back
      in globally since they're native/third-party DOM, not call sites this app's own classNames reach. */

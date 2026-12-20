@@ -1032,7 +1032,7 @@ describe("useDriveSearch — activity-based timers (slow huge-tree / slow networ
 		expect(result.current.status).toBe("background")
 	})
 
-	// Review #1: Effect A re-opens (bumping the generation) on focus/foreground/unlock edges.
+	// Effect A re-opens (bumping the generation) on focus/foreground/unlock edges.
 	// The watchdog effect must re-arm on those same edges, or a search re-opened on foreground
 	// that then wedges (never delivers a snapshot) spins "warming" forever.
 	it("re-arms the watchdog on a foreground re-open so a wedged re-open still goes terminal", async () => {
@@ -1058,7 +1058,7 @@ describe("useDriveSearch — activity-based timers (slow huge-tree / slow networ
 		expect(result.current.status).toBe("terminal")
 	})
 
-	// Review #2: a sticky watchdogFired must clear when progress resumes (a Listing heartbeat
+	// A sticky watchdogFired must clear when progress resumes (a Listing heartbeat
 	// after a dropped Started, resyncing still false) — otherwise it mis-reports terminal on a
 	// visibly-progressing search.
 	it("clears a stale watchdog latch when a progress heartbeat resumes", async () => {
@@ -1104,15 +1104,15 @@ describe("useDriveSearch — activity-based timers (slow huge-tree / slow networ
 	})
 })
 
-// Regression cover for the 2026-06-20 global-search deep-review fixes. The behaviours below were
-// previously untested seams (see docs/global-search-review-2026-06-20.md): #12 stale-rows on an
-// in-place edit, #24 clear→retype wedge, #8 stale-on-failed-reopen, #13 selection ghosts, #19
+// Regression cover for global-search fixes. The behaviours below were
+// previously untested seams: stale rows on an
+// in-place edit, clear→retype wedge, stale-on-failed-reopen, selection ghosts,
 // favorite/color re-map.
-describe("useDriveSearch — global-search review fixes (2026-06-20)", () => {
-	// #24: clearing then retyping the SAME term must NOT wedge. The warm engine suppresses the
+describe("useDriveSearch — global-search regressions", () => {
+	// Clearing then retyping the SAME term must NOT wedge. The warm engine suppresses the
 	// identical snapshot, so the hook keeps the prior results shown (the displayed query is
 	// unchanged) and never resets hasSnapshot — the watchdog can't fire "Search unavailable".
-	it("#24 keeps results (no wedge) when clearing then retyping the same term", async () => {
+	it("keeps results (no wedge) when clearing then retyping the same term", async () => {
 		const { result } = render()
 
 		act(() => {
@@ -1138,10 +1138,10 @@ describe("useDriveSearch — global-search review fixes (2026-06-20)", () => {
 		expect(result.current.searchResults).toHaveLength(1)
 	})
 
-	// #24: clear then retype a DIFFERENT term that is ALSO empty — the window is identically empty,
+	// Clear then retype a DIFFERENT term that is ALSO empty — the window is identically empty,
 	// so the SDK suppresses the snapshot. The engine accepting setName must still re-hydrate (via
 	// the ever-delivered + seq guard) so it settles to "no results", never wedges terminal at 15s.
-	it("#24 settles to no-results (not terminal) when retyping a different identically-empty term", async () => {
+	it("settles to no-results (not terminal) when retyping a different identically-empty term", async () => {
 		const { result } = render()
 
 		act(() => {
@@ -1165,9 +1165,9 @@ describe("useDriveSearch — global-search review fixes (2026-06-20)", () => {
 		expect(result.current.status).toBe("settled")
 	})
 
-	// #12: editing an active query in place (a→b, never through blank) must not leave the old term's
+	// Editing an active query in place (a→b, never through blank) must not leave the old term's
 	// rows on screen — they're hidden (warming) until the new term's snapshot lands.
-	it("#12 hides the previous term's rows during an in-place query edit (no stale flash)", async () => {
+	it("hides the previous term's rows during an in-place query edit (no stale flash)", async () => {
 		const { result } = render()
 
 		act(() => {
@@ -1182,7 +1182,7 @@ describe("useDriveSearch — global-search review fixes (2026-06-20)", () => {
 			result.current.setSearchQuery("invoice")
 		})
 
-		// Warming: the prior rows are hidden until the new snapshot arrives (the core #12 fix).
+		// Warming: the prior rows are hidden until the new snapshot arrives.
 		expect(result.current.status).toBe("warming")
 		expect(result.current.searchResults).toEqual([])
 
@@ -1194,9 +1194,9 @@ describe("useDriveSearch — global-search review fixes (2026-06-20)", () => {
 		expect(result.current.searchResults[0]?.data.uuid).toBe("d2")
 	})
 
-	// #8: a FAILED foreground reopen must surface as terminal — not keep showing the stale
+	// A FAILED foreground reopen must surface as terminal — not keep showing the stale
 	// pre-background results forever (hasSnapshot stays true across the foreground edge).
-	it("#8 goes terminal and hides stale results when a foreground reopen fails", async () => {
+	it("goes terminal and hides stale results when a foreground reopen fails", async () => {
 		const { result, rerender } = render()
 
 		act(() => {
@@ -1225,9 +1225,9 @@ describe("useDriveSearch — global-search review fixes (2026-06-20)", () => {
 		expect(result.current.searchResults).toEqual([])
 	})
 
-	// #13: selected items that leave the visible result set (a query refinement, or a remote
+	// Selected items that leave the visible result set (a query refinement, or a remote
 	// rename/move dropping a hit) must be purged so a bulk action can't target hidden items.
-	it("#13 purges selected items that leave the result set on refinement", () => {
+	it("purges selected items that leave the result set on refinement", () => {
 		const { result } = render()
 
 		act(() => {
@@ -1243,9 +1243,9 @@ describe("useDriveSearch — global-search review fixes (2026-06-20)", () => {
 		expect(removeFromSelection).toHaveBeenCalledWith(["d2", "d3"])
 	})
 
-	// #19: the per-uuid map cache must RE-MAP when a displayed field other than the name changes
+	// The per-uuid map cache must RE-MAP when a displayed field other than the name changes
 	// (favorite / color) — a name-only signature would reuse the stale object + badge.
-	it("#19 re-maps a result whose favorited flag changed (stable uuid + name)", () => {
+	it("re-maps a result whose favorited flag changed (stable uuid + name)", () => {
 		const { result } = render()
 
 		act(() => {

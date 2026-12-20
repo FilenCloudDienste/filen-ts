@@ -185,7 +185,7 @@ const TextEditorDOM = ({
 
 	// The last document value delivered to native — by a change event or a flush. The flush
 	// path only emits when the live document DIFFERS from this, so on devices where change
-	// events work (everywhere but #67's) flushes are pure no-ops.
+	// events work (everywhere but the devices #67 is about) flushes are pure no-ops.
 	const lastReportedValueRef = useRef(decodeEditorInitialValue(initialValue ?? ""))
 
 	// Chunked mode reports "contentEdited" once per mount, not per change.
@@ -201,7 +201,7 @@ const TextEditorDOM = ({
 		})
 	}
 
-	// #39 fix: do NOT gate propagation on a physical keydown. `@uiw/react-codemirror`
+	// Do NOT gate propagation on a physical keydown. `@uiw/react-codemirror`
 	// already filters out programmatic/initial `setValue` changes (it only fires
 	// onChange for real document mutations), so the old `didTypeRef` keydown gate was
 	// redundant and silently dropped paste / voice-dictation / autocomplete inserts

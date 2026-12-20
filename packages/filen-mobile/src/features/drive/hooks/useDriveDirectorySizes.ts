@@ -33,7 +33,7 @@ function directorySizeQueryHashOf(item: DriveItem, type: DirectorySizeType): str
 	return hash
 }
 
-// Feeds REAL directory sizes into the size sort (#49). Directories are constructed with
+// Feeds REAL directory sizes into the size sort. Directories are constructed with
 // `data.size: 0n` (sdkUnwrap) — their true sizes live only in the useDirectorySizeQuery cache the
 // rows display from. This hook makes that cache usable at sort time, cheaply:
 //

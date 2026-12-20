@@ -581,7 +581,7 @@ describe("auth.logout", () => {
 		expect(callLog).toContain("reloadAppAsync")
 	})
 
-	// #1 — the in-memory cache must be wiped BEFORE the SQLite wipe, and every decrypted-at-rest
+	// The in-memory cache must be wiped BEFORE the SQLite wipe, and every decrypted-at-rest
 	// store must be wiped, so no decrypted metadata survives logout.
 	it("clears the in-memory cache before wiping SQLite and wipes all decrypted-at-rest stores", async () => {
 		const promise = auth.logout()
@@ -656,7 +656,7 @@ describe("auth.logout", () => {
 		expect(purgeIdx).toBeLessThan(sqliteClearIdx)
 	})
 
-	// #8 — the SDK client handles must be destroyed and nulled, and clientsReady re-armed, so no
+	// The SDK client handles must be destroyed and nulled, and clientsReady re-armed, so no
 	// post-wipe getSdkClients() hands out a client whose persisted credentials were just erased.
 	it("destroys + nulls the SDK clients and re-arms clientsReady", async () => {
 		const internals = authInternals()
@@ -682,7 +682,7 @@ describe("auth.logout", () => {
 		expect(internals.clientsReady).not.toBe(beforeClientsReady)
 	})
 
-	// #8 — destroy must happen AFTER the cancellations settle (avoid use-after-destroy) and BEFORE
+	// Destroy must happen AFTER the cancellations settle (avoid use-after-destroy) and BEFORE
 	// the cache/disk wipe (destroying the authed client tears down the socket that could mutate it).
 	it("destroys the SDK clients after cancellations and before the cache wipe", async () => {
 		const internals = authInternals()
@@ -761,7 +761,7 @@ describe("auth.logout", () => {
 		expect(destroyIdx).toBeGreaterThan(waitIdx)
 	})
 
-	// #8 — a reload rejection must be retried, not swallowed, since the in-memory state is now safe.
+	// A reload rejection must be retried, not swallowed, since the in-memory state is now safe.
 	it("retries reloadAppAsync when it rejects", async () => {
 		const expo = await import("expo")
 
@@ -904,7 +904,7 @@ describe("auth.setSdkClients", () => {
 		expect(result.unauthedClient).toBeDefined()
 	})
 
-	// #9 — destroy the prior handles before reassigning so the native Arcs are reclaimed
+	// Destroy the prior handles before reassigning so the native Arcs are reclaimed
 	// deterministically rather than orphaned for GC finalization.
 	it("destroys existing authed + unauthed handles before reassigning", async () => {
 		const secureStore = await import("@/lib/secureStore")
@@ -926,7 +926,7 @@ describe("auth.setSdkClients", () => {
 		expect(priorUnauthedDestroy).toHaveBeenCalledTimes(1)
 	})
 
-	// Audit B2b (2026-06-11) — a second setup() in the same process (iOS cold background
+	// A second setup() in the same process (iOS cold background
 	// launch runs the task body's setup AND RootLayout's; warm Android re-runs setup per
 	// WorkManager fire) reads the SAME stored blob. Reconstructing would uniffiDestroy
 	// handles that in-flight work captured via getSdkClients().
@@ -1199,7 +1199,7 @@ describe("auth.login", () => {
 		expect(result).toBe(fakeAuthed)
 	})
 
-	// #9 — login() is called repeatedly (wrong password, post-2FA second attempt), so it must destroy
+	// login() is called repeatedly (wrong password, post-2FA second attempt), so it must destroy
 	// the handles it is about to replace.
 	it("destroys existing authed + unauthed handles before reassigning", async () => {
 		const secureStore = await import("@/lib/secureStore")
@@ -1223,7 +1223,7 @@ describe("auth.login", () => {
 		expect(priorUnauthedDestroy).toHaveBeenCalledTimes(1)
 	})
 
-	// #9 — when login() rejects, the freshly-created unauthed handle is destroyed and nulled so a
+	// When login() rejects, the freshly-created unauthed handle is destroyed and nulled so a
 	// failed attempt does not orphan a native Arc.
 	it("destroys the freshly-created unauthed handle and nulls it when login rejects", async () => {
 		const unauthedDestroy = vi.fn()

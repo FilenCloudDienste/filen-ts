@@ -198,7 +198,7 @@ export class FileCache extends DiskCache {
 				// disk corruption): self-heal at access time — treat as a miss and drop the
 				// sidecar so the next get() re-downloads, instead of throwing until gc.
 				//
-				// TC-16: do the delete UNDER the per-key mutex (has() otherwise holds no per-key lock),
+				// Do the delete UNDER the per-key mutex (has() otherwise holds no per-key lock),
 				// and re-check the sidecar under the lock first. A concurrent get() holds this same mutex
 				// while writing a FRESH sidecar via atomicWrite (delete-temp-then-move) — without this,
 				// has() could delete the valid sidecar get() just materialized, forcing a needless re-download.
@@ -316,7 +316,7 @@ export class FileCache extends DiskCache {
 				const { authedSdkClient } = await auth.getSdkClients()
 				const wrappedSignal = wrapAbortSignalForSdk(signal)
 
-				// TC-12: wrapAbortSignalForSdk allocates uniffi handles (controller + signal) with no GC;
+				// wrapAbortSignalForSdk allocates uniffi handles (controller + signal) with no GC;
 				// free them once the download settles (success OR throw) — previously leaked on every fill.
 				defer(() => {
 					disposeSdkAbortSignal(wrappedSignal)
@@ -505,7 +505,7 @@ export class FileCache extends DiskCache {
 		await Promise.all(
 			[...toDelete, ...capEvict].map(async uuid => {
 				await run(async defer => {
-					// TC-13: bound delete-pass concurrency too. Deferred first so it releases LAST (LIFO),
+					// Bound delete-pass concurrency too. Deferred first so it releases LAST (LIFO),
 					// after the per-key mutex below — the mutex is correctness, this is the throughput cap.
 					await gcSemaphore.acquire()
 

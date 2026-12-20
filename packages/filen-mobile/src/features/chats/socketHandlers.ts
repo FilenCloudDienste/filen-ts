@@ -45,7 +45,7 @@ function findChatByMessageUuid(uuid: string) {
 // another device/session). Returns false when the chats query doesn't know the chat (the inflight
 // purge still runs).
 async function removeChatLocally(uuid: string): Promise<boolean> {
-	// Purge the chat's queued unsent messages, send errors and input drafts immediately (D4b/M5) —
+	// Purge the chat's queued unsent messages, send errors and input drafts immediately —
 	// the sync must never retry into a deleted chat, and a disk-restored queue could reference a
 	// chat the query cache doesn't even know about, so this runs unconditionally before the cache
 	// lookup below. Best-effort (never throws).

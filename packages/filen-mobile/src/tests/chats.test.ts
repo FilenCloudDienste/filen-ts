@@ -101,7 +101,7 @@ vi.mock("@/lib/sdkUnwrap", () => ({
 	makeDriveItemPublicLink: vi.fn()
 }))
 
-// chats.ts purges the removed chat's inflight queue/errors/drafts on delete + leave (D4b/M5) —
+// chats.ts purges the removed chat's inflight queue/errors/drafts on delete + leave —
 // the purge itself is covered by chatsInflight.test.ts; here we only assert the wiring.
 vi.mock("@/features/chats/chatsInflight", () => ({
 	purgeChatInflightState: mockPurgeChatInflightState
@@ -878,7 +878,7 @@ describe("chats.leave", () => {
 		expect(updated[0]!.uuid).toBe("other")
 	})
 
-	// D4b/M5: leaving a chat must purge its inflight queue, send errors and input drafts —
+	// Leaving a chat must purge its inflight queue, send errors and input drafts —
 	// IMMEDIATELY, not behind the deferred (3s) query-cache removal.
 	it("purges the chat's inflight state immediately after leaving (before the deferred cache removal)", async () => {
 		const chat = makeChat({ uuid: "chat-leave-purge" })
@@ -968,7 +968,7 @@ describe("chats.delete", () => {
 		expect(updated).toHaveLength(0)
 	})
 
-	// D4b/M5: deleting a chat must purge its inflight queue, send errors and input drafts —
+	// Deleting a chat must purge its inflight queue, send errors and input drafts —
 	// IMMEDIATELY, not behind the deferred (3s) query-cache removal.
 	it("purges the chat's inflight state immediately after deletion (before the deferred cache removal)", async () => {
 		const chat = makeChat({ uuid: "chat-del-purge" })
@@ -1055,7 +1055,7 @@ describe("chats.sendMessage", () => {
 		expect(result.message?.undecryptable).toBe(false)
 	})
 
-	// #16 — idempotent send. sendChatMessage is the single commit boundary; post-commit housekeeping
+	// Idempotent send. sendChatMessage is the single commit boundary; post-commit housekeeping
 	// (updateLastChatFocusTimesNow / markChatRead) is best-effort and must NOT re-throw, otherwise the
 	// inflight retry path would re-send the already-committed message and create a peer-visible duplicate.
 	it("does NOT throw when updateLastChatFocusTimesNow rejects after a committed send (best-effort housekeeping)", async () => {

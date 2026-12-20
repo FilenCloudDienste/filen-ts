@@ -76,7 +76,7 @@ vi.mock("@filen/shared", async () => {
 	const sharedMock = await import("@/tests/mocks/filenShared")
 
 	// The real KeyedSemaphores replaces the shared no-op so the per-playlist write-lock serialization
-	// (AU-06/AU-07) is actually exercised. audioCache (the other user) is mocked here.
+	// (fresh base + serialization) is actually exercised. audioCache (the other user) is mocked here.
 	const actual = await vi.importActual<typeof import("@filen/shared")>("@filen/shared")
 
 	return {
@@ -148,7 +148,7 @@ vi.mock("@/lib/utils", () => ({
 }))
 
 // A real in-memory stand-in for the playlists query cache so playlistsQueryGet() reflects what
-// playlistsQueryUpdate() writes — this is what lets the AU-06/AU-07 fresh-base + serialization
+// playlistsQueryUpdate() writes — this is what lets the fresh-base + serialization
 // tests below observe mutatePlaylist re-reading the freshest copy. hoisted so the vi.mock factory
 // (which is hoisted above module init) can close over it.
 const playlistsCache = vi.hoisted(() => ({ current: [] as unknown[] }))
@@ -1020,8 +1020,8 @@ describe("Audio", () => {
 	})
 
 	describe("handleTrackEnd", () => {
-		it("does not double-advance when user-initiated next() races with a suspended handleTrackEnd (fix #24)", async () => {
-			// This test exercises the race described in bug #24:
+		it("does not double-advance when user-initiated next() races with a suspended handleTrackEnd", async () => {
+			// This test exercises the race below:
 			// 1. didJustFinish fires → handleTrackEnd stamps trackEndHandledGeneration and
 			//    suspends at the getLoopMode() await (secureStore read).
 			// 2. User taps next() while handleTrackEnd is suspended → next() calls
@@ -1118,7 +1118,7 @@ describe("Audio", () => {
 			expect(playlist.play).toHaveBeenCalled()
 		})
 
-		it("skip-advances on a playback error (AudioStatus.error) so a corrupt track can't wedge the queue (AU-02)", async () => {
+		it("skip-advances on a playback error (AudioStatus.error) so a corrupt track can't wedge the queue", async () => {
 			const { audio, playlist } = await createAudio()
 
 			await audio.addToQueue({ item: makeQueueItem("a", "a.mp3") })
@@ -1136,7 +1136,7 @@ describe("Audio", () => {
 			playlist.play.mockClear()
 
 			// Track 0's bytes loaded but playback errors (corrupt codec / DRM / mediaServicesReset). It
-			// never fires didJustFinish, so without AU-02 the queue wedges silently — no sound, no skip.
+			// never fires didJustFinish, so without skip-on-error the queue wedges silently — no sound, no skip.
 			statusListener!({ error: "decode failed", didJustFinish: false })
 
 			await flushMicrotasks()
@@ -1146,7 +1146,7 @@ describe("Audio", () => {
 			expect(playlist.play).toHaveBeenCalled()
 		})
 
-		it("AU-04: honors a pause issued during an inter-track load (does not resume after the download resolves)", async () => {
+		it("honors a pause issued during an inter-track load (does not resume after the download resolves)", async () => {
 			const { audio, playlist } = await createAudio()
 
 			await audio.addToQueue({ item: makeQueueItem("a", "a.mp3") })
@@ -1184,7 +1184,7 @@ describe("Audio", () => {
 			expect(playlist.play).not.toHaveBeenCalled()
 		})
 
-		it("AU-01: replaceQueue supersedes the outgoing track's end-handling (no over-advance)", async () => {
+		it("replaceQueue supersedes the outgoing track's end-handling (no over-advance)", async () => {
 			const { default: secureStore } = await import("@/lib/secureStore")
 			const { audio, playlist } = await createAudio()
 
@@ -1236,7 +1236,7 @@ describe("Audio", () => {
 			expect(audio.getPosition()).toBe(1)
 		})
 
-		it("AU-03: a user navigation during a failing track's auto-advance is not overridden (skip-on-error keeps the user's track)", async () => {
+		it("a user navigation during a failing track's auto-advance is not overridden (skip-on-error keeps the user's track)", async () => {
 			const { audio, playlist } = await createAudio()
 
 			await audio.addToQueue({ item: makeQueueItem("a", "a.mp3") })
@@ -1889,7 +1889,7 @@ describe("Audio", () => {
 		})
 	})
 
-	describe("previous (NaN guard, fix #4)", () => {
+	describe("previous (NaN guard)", () => {
 		it("treats undefined/NaN currentTime as 'go back', not restart", async () => {
 			const { audio, playlist } = await createAudio()
 
@@ -1908,7 +1908,7 @@ describe("Audio", () => {
 		})
 	})
 
-	describe("loadAndPlay race (fix #3)", () => {
+	describe("loadAndPlay race", () => {
 		it("stale load doesn't overwrite the current track", async () => {
 			const { audio, playlist } = await createAudio()
 
@@ -2010,7 +2010,7 @@ describe("Audio", () => {
 		})
 	})
 
-	describe("addToQueue + shuffle (smell #1, fix #5)", () => {
+	describe("addToQueue + shuffle", () => {
 		it("appended item is reachable via next() in same shuffle pass", async () => {
 			const { audio } = await createAudio()
 
@@ -2059,7 +2059,7 @@ describe("Audio", () => {
 		})
 	})
 
-	describe("getPlaylists (fix #1 - malformed)", () => {
+	describe("getPlaylists (malformed)", () => {
 		it("skips malformed JSON entries and returns the rest", async () => {
 			const { audio } = await createAudio()
 
@@ -2145,7 +2145,7 @@ describe("Audio", () => {
 		})
 	})
 
-	describe("getPlaylists — error isolation (AU-05)", () => {
+	describe("getPlaylists — error isolation", () => {
 		it("skips a playlist whose download throws (transient) and returns the rest", async () => {
 			const { audio } = await createAudio()
 
@@ -2159,7 +2159,7 @@ describe("Audio", () => {
 
 			const goodPlaylist = { uuid: "good-uuid", name: "Good", created: Date.now(), updated: Date.now(), files: [] }
 
-			// First playlist's download fails transiently; without AU-05 this rejects Promise.all and
+			// First playlist's download fails transiently; without isolation this rejects Promise.all and
 			// collapses the WHOLE screen. It must skip just the failed one and keep the good one.
 			mockSdkClient.downloadFileToBytes
 				.mockRejectedValueOnce(new Error("network timeout"))
@@ -2324,7 +2324,7 @@ describe("Audio", () => {
 		})
 	})
 
-	describe("getPlaylists (fix #2 - rewrite-on-load)", () => {
+	describe("getPlaylists (rewrite-on-load)", () => {
 		const setupCleanupScenario = () => {
 			const playlistWithMissingFile = {
 				uuid: "p-uuid",
@@ -3500,7 +3500,7 @@ describe("Audio", () => {
 	})
 
 	// ──────────────────────────────────────────────────────────────────────────
-	// handleTrackEnd gen-guard race for loopMode='track' (finding #63)
+	// handleTrackEnd gen-guard race for loopMode='track'
 	// ──────────────────────────────────────────────────────────────────────────
 
 	describe("handleTrackEnd gen-guard race — loopMode='track'", () => {
@@ -3571,7 +3571,7 @@ describe("Audio", () => {
 	})
 
 	// ──────────────────────────────────────────────────────────────────────────
-	// addFilesToPlaylist filtering guards (finding #60)
+	// addFilesToPlaylist filtering guards
 	// ──────────────────────────────────────────────────────────────────────────
 
 	describe("addFilesToPlaylist", () => {
@@ -3819,10 +3819,10 @@ describe("Audio", () => {
 	})
 
 	// ──────────────────────────────────────────────────────────────────────────
-	// playlist mutation freshness + serialization (AU-06 / AU-07)
+	// playlist mutation freshness + serialization
 	// ──────────────────────────────────────────────────────────────────────────
 
-	describe("playlist mutation freshness + serialization (AU-06/AU-07)", () => {
+	describe("playlist mutation freshness + serialization", () => {
 		function setupPlaylistsDir() {
 			mockSdkClient.listDir.mockImplementation(async () => ({
 				dirs: [],
@@ -3883,7 +3883,7 @@ describe("Audio", () => {
 			expect(parsed.files.map(f => f.name)).toEqual(["Ünïcödé 音楽 🎵.mp3"])
 		})
 
-		it("AU-07: renamePlaylist persists the freshest file list, not the caller's stale snapshot", async () => {
+		it("renamePlaylist persists the freshest file list, not the caller's stale snapshot", async () => {
 			const { audio } = await createAudio()
 
 			setupPlaylistsDir()
@@ -3903,7 +3903,7 @@ describe("Audio", () => {
 			expect(savedPlaylist()?.files.map(f => f.uuid)).toEqual(["b", "a"])
 		})
 
-		it("AU-07: removeFilesFromPlaylist removes against the freshest base", async () => {
+		it("removeFilesFromPlaylist removes against the freshest base", async () => {
 			const { audio } = await createAudio()
 
 			setupPlaylistsDir()
@@ -3920,7 +3920,7 @@ describe("Audio", () => {
 			expect(savedPlaylist()?.files.map(f => f.uuid)).toEqual(["a", "c"])
 		})
 
-		it("AU-07: removeFilesFromPlaylist skips the upload entirely when nothing matches", async () => {
+		it("removeFilesFromPlaylist skips the upload entirely when nothing matches", async () => {
 			const { audio } = await createAudio()
 
 			setupPlaylistsDir()
@@ -3935,7 +3935,7 @@ describe("Audio", () => {
 			expect(mockSdkClient.uploadFileFromBytes).not.toHaveBeenCalled()
 		})
 
-		it("AU-07: concurrent edits to one playlist serialize and compose instead of clobbering", async () => {
+		it("concurrent edits to one playlist serialize and compose instead of clobbering", async () => {
 			const { audio } = await createAudio()
 
 			setupPlaylistsDir()
@@ -3988,7 +3988,7 @@ describe("Audio", () => {
 			expect(mockSdkClient.uploadFileFromBytes).toHaveBeenCalledTimes(2)
 		})
 
-		it("AU-07: reorderPlaylistFile moves against the freshest order", async () => {
+		it("reorderPlaylistFile moves against the freshest order", async () => {
 			const { audio } = await createAudio()
 
 			setupPlaylistsDir()
@@ -4016,7 +4016,7 @@ describe("Audio", () => {
 			mockSdkClient.getFileOptional.mockImplementation(async (uuid: string) => (deadUuids.includes(uuid) ? null : { uuid }))
 		}
 
-		it("AU-06: getPlaylists cleanup skips the rewrite when a save here during the read already dropped the dead files", async () => {
+		it("getPlaylists cleanup skips the rewrite when a save here during the read already dropped the dead files", async () => {
 			const { audio } = await createAudio()
 
 			// Cloud read still carries a now-deleted file → getFileOptional reports it missing.

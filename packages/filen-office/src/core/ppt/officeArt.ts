@@ -123,7 +123,7 @@ function asPpt(record: ArtRecord): PptRecord {
 class ShapeReader {
 	private readonly data: Uint8Array
 	private readonly file: PptFile
-	// Shapes of the drawing read so far, against the shapes-per-slide budget (§1.12).
+	// Shapes of the drawing read so far, against the shapes-per-slide budget.
 	private shapes = 0
 
 	constructor(file: PptFile) {

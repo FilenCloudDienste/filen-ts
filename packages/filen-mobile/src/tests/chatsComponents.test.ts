@@ -216,7 +216,7 @@ vi.mock("@/components/itemIcons", () => ({
 vi.mock("@/features/chats/components/chat/message/menu", () => ({ default: () => null }))
 vi.mock("@/features/drive/driveSelectSession", () => ({ selectDriveItems: vi.fn() }))
 // chat/input subcomponents + the system-presentation wrapper — not under test, the input
-// module is imported only for its flushInflightMessagesWithAlert helper (M3).
+// module is imported only for its flushInflightMessagesWithAlert helper.
 vi.mock("@/features/chats/components/chat/input/mentionSuggestions", () => ({ default: () => null }))
 vi.mock("@/features/chats/components/chat/input/emojiSuggestions", () => ({ default: () => null }))
 vi.mock("@/features/chats/components/chat/input/replyTo", () => ({ default: () => null }))
@@ -434,10 +434,10 @@ describe("createMenuButtons", () => {
 	})
 })
 
-// ─── M3 — a failing SQLite flush must surface from the send path ─────────────────
+// ─── A failing SQLite flush must surface from the send path ─────────────────
 
-// The chat input's send() persists the queued message via this exported helper (T5
-// pattern: the test exercises the LIVE component helper, not a re-implementation).
+// The chat input's send() persists the queued message via this exported helper (the
+// test exercises the LIVE component helper, not a re-implementation).
 // sync.flushToDisk never throws — it reports persistence failure as `false`; before
 // this fix the failure path was unreachable and a failing write left the message
 // memory-only with zero signal.

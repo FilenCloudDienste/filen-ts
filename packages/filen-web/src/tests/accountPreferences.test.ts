@@ -10,7 +10,7 @@ function makeHarness() {
 
 // Covers BOTH toggles (versioning + login alerts share this exact round-trip shape — see
 // accountPreferencesRows.tsx) since the injected-deps harness is toggle-agnostic.
-describe("runPreferenceToggle (injected deps, no worker — mocks the SDK op per the settings study's e2e safety classes)", () => {
+describe("runPreferenceToggle (injected deps, no worker — mocks the SDK op)", () => {
 	it("calls setEnabled with the requested value, then patches it in on success", async () => {
 		const h = makeHarness()
 		h.setEnabled.mockResolvedValue(undefined)

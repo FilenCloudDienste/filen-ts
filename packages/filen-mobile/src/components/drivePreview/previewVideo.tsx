@@ -89,8 +89,7 @@ const PreviewVideo = ({ cacheKey, fileUrl, file }: { cacheKey: string; fileUrl: 
 	// once the view unmounts iOS keeps the window floating with NO controllable handle — reopening a
 	// video then plays a second instance over it (the double-play bug). So on unmount, if this video
 	// owns the active PiP session, CLOSE the window via stopPictureInPicture() before it tears down,
-	// then clear the session signal (or the lock/provider/cover suppressions stay armed forever —
-	// review finding 2). The gallery's width-key freeze prevents a rotation remount from reaching
+	// then clear the session signal (or the lock/provider/cover suppressions stay armed forever). The gallery's width-key freeze prevents a rotation remount from reaching
 	// here mid-session; the remaining unmount triggers (dismiss, paging past the item) should both
 	// end PiP under this model. Android is exempt: stopPictureInPicture throws there, and releasing
 	// the ExoPlayer already tears the window down synchronously.
@@ -114,7 +113,7 @@ const PreviewVideo = ({ cacheKey, fileUrl, file }: { cacheKey: string; fileUrl: 
 		}
 	}, [cacheKey])
 
-	// Backgrounded-PiP resume recovery (spec: docs/pip-video-player.md §5.5): iOS can suspend the
+	// Backgrounded-PiP resume recovery: iOS can suspend the
 	// process while the video is PAUSED in PiP, killing the localhost provider's socket. When the
 	// user taps play in the PiP window, probe the provider and restart it on the same port if dead;
 	// a range-request failure can leave the player item terminally failed, so heal that too — the
@@ -135,7 +134,7 @@ const PreviewVideo = ({ cacheKey, fileUrl, file }: { cacheKey: string; fileUrl: 
 			.catch(e => logger.warn("drivePreview", "PiP provider recovery failed", { cacheKey, error: e }))
 	}, [isPlaying, cacheKey, fileUrl, player])
 
-	// Android PiP-permission-denied guard (spec §5.7): with auto-enter flagged, expo-video elects
+	// Android PiP-permission-denied guard: with auto-enter flagged, expo-video elects
 	// this player as the PiP candidate and never auto-pauses it — if the OS then refuses the PiP
 	// window (special app access revoked), the video keeps playing audio-only in the background.
 	// Android delivers the PiP mode-change (→ our PiP-start event) BEFORE the activity pause when
@@ -193,7 +192,7 @@ const PreviewVideo = ({ cacheKey, fileUrl, file }: { cacheKey: string; fileUrl: 
 		setHasLoadedOnce(true)
 	}
 
-	// In-place immersive landscape (#53): the gallery hides its header + the system bars when a
+	// In-place immersive landscape: the gallery hides its header + the system bars when a
 	// video is viewed in landscape, and this drops the header/safe-area paddings so the VideoView
 	// fills the physical screen (contentFit "contain" letterboxes past any cutout). Portrait keeps
 	// the paddings so the video clears the gallery header and the home indicator.
@@ -227,11 +226,11 @@ const PreviewVideo = ({ cacheKey, fileUrl, file }: { cacheKey: string; fileUrl: 
 				// backgrounding over a PAUSED preview would pop a PiP window (and legitimately
 				// suppress the biometric lock). iOS requires active playback natively. Gate Android
 				// on isPlaying so both platforms mean "keep the video PLAYING in a window", matching
-				// the settings copy (post-implementation review finding 4).
+				// the settings copy.
 				startsPictureInPictureAutomatically={pipEnabled && (Platform.OS === "ios" || isPlaying)}
 				// The Android fullscreen button launches a SEPARATE activity, which pauses
 				// MainActivity → AppState "background" while the user is still watching — tearing
-				// down the HTTP provider mid-playback and arming the biometric lock (spec §3a).
+				// down the HTTP provider mid-playback and arming the biometric lock.
 				// The preview is already full-screen; the button is redundant on Android.
 				fullscreenOptions={{
 					enable: Platform.OS === "ios"

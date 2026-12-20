@@ -723,7 +723,7 @@ describe("notesSorter", () => {
 			expect(headerTitle("header-trashed")?.title).toBe("trashed")
 		})
 
-		it("year-0 note is not dropped from grouped output (bug #26 regression: falsy !year guard)", () => {
+		it("year-0 note is not dropped from grouped output (regression: falsy !year guard)", () => {
 			// Proleptic Gregorian year 0 = 1 BC. new Date(ts).getFullYear() returns 0 for such timestamps.
 			// The old `if (!year) { continue }` guard would skip year 0 due to falsy coercion (!0 === true).
 			// new Date(-62167219200000).getFullYear() === 0 (0000-01-01T00:00:00.000Z)
@@ -748,7 +748,7 @@ describe("notesSorter", () => {
 			expect(yearHeader?.title).toBe("0")
 		})
 
-		// Finding #4: sortDesc editedTimestamp ?? createdTimestamp fallback (coverage gap)
+		// sortDesc editedTimestamp ?? createdTimestamp fallback (coverage gap)
 		// Lines 395 and 417 of sort.ts use `?? createdTimestamp` but makeNote() always provides
 		// editedTimestamp, so the fallback was never exercised.
 
@@ -865,7 +865,7 @@ describe("notesSorter", () => {
 		})
 	})
 
-	// Finding #185: bucket tests rely on uncontrolled Date.now() — fix with vi.useFakeTimers().
+	// Bucket tests rely on uncontrolled Date.now() — fix with vi.useFakeTimers().
 	// All assertions below freeze time so group()'s internal Date.now() and the test's own
 	// timestamp computations always agree, eliminating the midnight/month-rollover boundary race.
 	describe("group (frozen time)", () => {
@@ -990,7 +990,7 @@ describe("notesSorter", () => {
 })
 
 describe("itemSorter — unknown SortByType fallback", () => {
-	// Finding #8: Line 273 of sort.ts: `sortMap[type] ?? sortMap['nameAsc']`.
+	// Line 273 of sort.ts: `sortMap[type] ?? sortMap['nameAsc']`.
 	// A stale persisted preference that no longer exists in SortByType must fall back to
 	// nameAsc silently (no throw, alphabetical result).
 	it("unknown SortByType falls back to nameAsc without throwing", () => {

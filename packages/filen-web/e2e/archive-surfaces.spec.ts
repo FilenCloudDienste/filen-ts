@@ -21,7 +21,7 @@ import {
 } from "./helpers/listing"
 import { closeLinkDialog, createLink, openLinkDialog, setLinkDownloads } from "./helpers/publicLinks"
 
-// Archives on the surfaces beside the drive (b6-design.md): a public file link, a public directory link
+// Archives on the surfaces beside the drive: a public file link, a public directory link
 // (with and without a password), a chat's link card, Shared with me. Every success path needs a public
 // link the account owns, and creating one is premium, so the whole file runs only against a premium
 // account (E2E_PREMIUM). Signed in, a visitor browses an archive only on a click, extracts it into their

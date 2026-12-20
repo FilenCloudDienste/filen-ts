@@ -208,7 +208,7 @@ export class Audio {
 	// Tracks playlist UUIDs whose missing-file cleanup has already been initiated this session, to avoid rewriting on every read.
 	private playlistCleanupDone: Set<string> = new Set()
 
-	// Per-playlist write mutex (AU-06/AU-07): serializes whole-file overwrites to a given playlist so
+	// Per-playlist write mutex: serializes whole-file overwrites to a given playlist so
 	// concurrent edits (rename / add / remove / reorder / dead-file cleanup) re-read the freshest copy
 	// and compose, instead of racing the read-modify-upload and clobbering each other. A delete waits for
 	// them too, or an upload still out would bring the playlist back. Keyed by uuid.
@@ -281,7 +281,7 @@ export class Audio {
 				return
 			}
 
-			// AU-02: a track whose bytes loaded but won't actually play (corrupt/unsupported codec, DRM,
+			// A track whose bytes loaded but won't actually play (corrupt/unsupported codec, DRM,
 			// mediaServicesReset) surfaces status.error and never fires didJustFinish — the queue would
 			// wedge silently (no sound, no skip), permanently in the background. Treat a playback error on
 			// the track we intend to be playing as terminal and skip-advance (forceAdvance), so even
@@ -463,7 +463,7 @@ export class Audio {
 	// caller must re-sync `gen` to. That generation is OUR loadAndPlay's, captured synchronously — it
 	// does `++loadGeneration` before any await — NOT a re-read of loadGeneration, so an external
 	// next()/skipTo() that bumped the counter during our failed load is still detected as a supersede
-	// on the caller's next iteration (AU-03).
+	// on the caller's next iteration.
 	private async loadOwnGeneration(failureMessage: string, trigger: LoadTrigger): Promise<number | null> {
 		const loadPromise = this.loadAndPlay(this.state.position, trigger, true)
 		const ownGeneration = this.loadGeneration
@@ -510,7 +510,7 @@ export class Audio {
 		}
 
 		// On a normal end, loop-track re-plays the same track. On a FORCED advance (a playback error on
-		// the current track — AU-02), skip it instead: re-playing a corrupt/unplayable track would
+		// the current track), skip it instead: re-playing a corrupt/unplayable track would
 		// busy-loop (error → re-play → error → ...).
 		if (loopMode === "track" && !forceAdvance) {
 			try {
@@ -643,7 +643,7 @@ export class Audio {
 					}
 				})
 
-				// AU-04: establish intent-to-play BEFORE the (possibly long) download so a pause() that
+				// Establish intent-to-play BEFORE the (possibly long) download so a pause() that
 				// lands during it flips this to false and is honored by the guard below.
 				this.intendPlaying = true
 
@@ -731,7 +731,7 @@ export class Audio {
 					name: metadata?.title ?? driveItemName(entry.item)
 				}
 
-				// The user paused during the download (AU-04): a pause issued mid-load is honored. The target
+				// The user paused during the download: a pause issued mid-load is honored. The target
 				// is still loaded, paused, so the lock screen, a remote play and the in-app resume all act on it.
 				if (!this.intendPlaying) {
 					this.finishLoadLog("pausedBail", generation)
@@ -757,7 +757,7 @@ export class Audio {
 				// time 0, and the previous `await seekTo(0)` opened a gap between replace() and
 				// play() that could lose the end-of-track observer on very short tracks. Keeping
 				// replace()/play() in one synchronous tick avoids that race. intendPlaying was set
-				// before the download and re-checked after it (AU-04), so it is still true here.
+				// before the download and re-checked after it, so it is still true here.
 				this.nativePlay()
 
 				// Until its first playing status the old player state says nothing about this track.
@@ -1442,7 +1442,7 @@ export class Audio {
 		items: QueueItem[]
 		startingPosition?: number
 	}): Promise<{ droppedUndecryptable: boolean }> {
-		// AU-01: synchronously supersede the outgoing track's end-handling BEFORE any await. replaceQueue
+		// Synchronously supersede the outgoing track's end-handling BEFORE any await. replaceQueue
 		// swaps the queue/position but does NOT load — the caller's subsequent play() does. Without this,
 		// the outgoing track's didJustFinish (firing during the await below) would run handleTrackEnd
 		// against the NEW queue and over-advance past the position just set. Bumping the generation AND
@@ -1770,10 +1770,10 @@ export class Audio {
 
 		const parsedPlaylists = await Promise.all(
 			playlists.files.map(async file => {
-				// AU-05: isolate each playlist. A transient SDK error (network/decrypt/rate-limit) on one
+				// Isolate each playlist. A transient SDK error (network/decrypt/rate-limit) on one
 				// playlist's download must NOT reject Promise.all and collapse the WHOLE playlists screen —
 				// skip just this one and keep the rest. The wrapped abort handle (uniffi, no GC) is freed in
-				// finally — the previously-inline wrap leaked it on every read (TC-01 class).
+				// finally — the previously-inline wrap leaked it on every read.
 				const wrappedAbortSignal = signal ? wrapAbortSignalForSdk(signal) : undefined
 
 				try {
@@ -1808,7 +1808,7 @@ export class Audio {
 									check = authedSdkClient.getFileOptional(file.uuid, toSignalOpts(signal)).then(
 										found => Boolean(found),
 										e => {
-											// AU-05: a transient getFileOptional error is NOT a definitive not-found.
+											// A transient getFileOptional error is NOT a definitive not-found.
 											// Keep the track (present-unknown) rather than dropping it or feeding the
 											// cleanup deletion path — only an explicit not-found (undefined) removes it.
 											logger.warn("audio", "getFileOptional failed for playlist track; keeping it", {
@@ -1846,7 +1846,7 @@ export class Audio {
 							playlist: result,
 							// The copy this read downloaded, not the cached one: that may be a restored row missing
 							// tracks added elsewhere since. Unless the playlist was saved here after the read began,
-							// so the cached copy is newer (one with no dead files left skips the upload, AU-06), or
+							// so the cached copy is newer (one with no dead files left skips the upload), or
 							// deleted, so it stays deleted.
 							mutate: current => {
 								if (!patchedSinceRead(result.uuid)) {
@@ -1879,7 +1879,7 @@ export class Audio {
 						files: filesWithItems
 					}
 				} catch (e) {
-					// AU-05: skip just this playlist on a transient read error; keep the rest.
+					// Skip just this playlist on a transient read error; keep the rest.
 					logger.warn("audio", "playlist read failed; skipping it", { uuid: file.uuid, error: e })
 
 					return null
@@ -1895,7 +1895,7 @@ export class Audio {
 	/**
 	 * Serializes every whole-file write to a given playlist AND re-reads the freshest copy from the
 	 * query cache as the merge base, so concurrent edits (rename / add / remove / reorder / dead-file
-	 * cleanup) compose instead of clobbering each other's full-file overwrite (AU-06/AU-07). Without
+	 * cleanup) compose instead of clobbering each other's full-file overwrite. Without
 	 * this, two edits that overlap in flight each read the same base and the last upload wins, silently
 	 * dropping the other's change. The mutator receives the freshest playlist and returns the next
 	 * state, or `null` to skip the save entirely (a no-op patch) so we never pay an upload for nothing.
@@ -1945,7 +1945,7 @@ export class Audio {
 			files: playlist.files.map(({ item: _item, ...rest }: PlaylistFile & { item?: unknown }) => rest)
 		})
 
-		// TC-01: hoist the wrapped abort handle so its uniffi handles (controller + signal) are freed
+		// Hoist the wrapped abort handle so its uniffi handles (controller + signal) are freed
 		// after the upload settles — an inline wrap here leaked both on every playlist save.
 		const wrappedAbortSignal = signal ? wrapAbortSignalForSdk(signal) : undefined
 
@@ -2009,7 +2009,7 @@ export class Audio {
 	}): Promise<number> {
 		// Pre-filter the raw picker payload to decryptable audio file items. These checks are
 		// base-independent (they don't depend on the playlist's current contents); the dedup against
-		// existing tracks happens inside mutatePlaylist against the FRESHEST copy (AU-07), so a stale
+		// existing tracks happens inside mutatePlaylist against the FRESHEST copy, so a stale
 		// caller snapshot can't reintroduce a track that was concurrently removed.
 		const candidates = items
 			.filter(
@@ -2088,7 +2088,7 @@ export class Audio {
 	}
 
 	/**
-	 * Removes the given file UUIDs from a playlist. Filters against the FRESHEST copy (AU-07) so a
+	 * Removes the given file UUIDs from a playlist. Filters against the FRESHEST copy so a
 	 * stale caller snapshot can't resurrect concurrently-added tracks, and skips the upload entirely
 	 * when nothing actually matches.
 	 */
@@ -2114,7 +2114,7 @@ export class Audio {
 
 	/**
 	 * Moves a track from one index to another within a playlist, applied against the FRESHEST order
-	 * (AU-07) so rapid sequential reorders compose instead of overwriting the cloud copy with a stale
+	 * so rapid sequential reorders compose instead of overwriting the cloud copy with a stale
 	 * order. Out-of-range indices (the fresh list shrank under us) skip the save.
 	 */
 	public async reorderPlaylistFile({

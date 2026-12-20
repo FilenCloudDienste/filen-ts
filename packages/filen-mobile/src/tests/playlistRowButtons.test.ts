@@ -135,7 +135,7 @@ const fakeFile = {
 } as unknown as PlaylistWithItems["files"][number]
 
 // ---------------------------------------------------------------------------
-// Tests — BUG #20 (offline gating), migrated to the Menu contract:
+// Tests — offline gating, migrated to the Menu contract:
 // the builder now returns MenuButton[] where offline gating is declared via
 // requiresOnline:true (resolved to disabled by MenuInner.applyOfflineGate)
 // instead of an inline disabled:!isOnline computed from a builder param.

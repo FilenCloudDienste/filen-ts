@@ -425,7 +425,7 @@ export function gateStopTarGz(): Buffer {
 	return gzip(buildTar([...small, { name: `e2e-arc-gate-stop/${GATE_STOP_BLOB}`, data: prng(17)(GATE_BIG_BLOB_BYTES) }]), 1)
 }
 
-// Archives inside an archive (W6 §6.1 A): a zip and a tar stored in a zip (read by range, `mapped`) and a zip deflated
+// Archives inside an archive: a zip and a tar stored in a zip (read by range, `mapped`) and a zip deflated
 // in it (inflated before it opens, `seekable`), next to a plain file.
 export const NESTED_TEXTS = {
 	zip: "inside the inner zip\n",

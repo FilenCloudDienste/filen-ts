@@ -9,7 +9,7 @@ import { type ChatMessageWithInflightId, type Suggestions, type Typing } from "@
 import useDrivePreviewStore from "@/stores/useDrivePreview.store"
 import { openLinkedFilePreview } from "@/features/drive/linkedFilePreview"
 
-// D4c: pure composition of the rendered message list. The messages query is replaced wholesale
+// Pure composition of the rendered message list. The messages query is replaced wholesale
 // by every refetch, so a list rendered from query data alone loses optimistic pending bubbles on
 // any refetch and never shows failed sends that only live in the inflight queue / error state.
 // Layers, first-wins dedupe:

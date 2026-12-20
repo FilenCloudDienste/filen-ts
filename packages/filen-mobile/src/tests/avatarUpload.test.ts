@@ -72,7 +72,7 @@ describe("prepareAvatarFileForUpload", () => {
 		).rejects.toThrow("avatar_not_an_image")
 	})
 
-	// Findings #72 + #94 — falsy-value guard on fileSize and fileName
+	// Falsy-value guard on fileSize and fileName
 	// Line 25: !asset.fileSize fires for 0 (falsy number); !asset.fileName fires for '' and undefined
 
 	it("throws avatar_not_an_image when fileSize is 0 (zero-byte file — falsy guard)", async () => {

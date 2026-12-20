@@ -7,7 +7,7 @@ import { type Chat } from "@/types"
 import logger from "@/lib/logger"
 import { chatDraftSecureStoreKeys } from "@/features/chats/chatDrafts"
 
-// D4b + M5: purges every piece of per-chat in-flight state when a chat is removed — queued unsent
+// Purges every piece of per-chat in-flight state when a chat is removed — queued unsent
 // messages, their error/strike entries, the persisted queue on disk and the per-chat input drafts.
 // Called from all three removal paths (chats.delete, chats.leave, the ConversationDeleted socket
 // event). Best-effort and silent: it never throws (callers must not fail a succeeded removal over
@@ -37,7 +37,7 @@ export async function purgeChatInflightState(chatUuid: string): Promise<void> {
 		return Object.fromEntries(remaining)
 	})
 
-	// Best-effort: flushToDisk reports failure as `false` and logs internally (M3); the
+	// Best-effort: flushToDisk reports failure as `false` and logs internally; the
 	// run() guard additionally keeps even an unexpected throw from failing a succeeded
 	// removal (defense-in-depth — this purge must never reject).
 	const flushResult = await run(async () => {
@@ -57,7 +57,7 @@ export async function purgeChatInflightState(chatUuid: string): Promise<void> {
 	}
 }
 
-// D4c "Retry": puts a failed send back on the queue (the 3-strike drop removes doomed messages
+// "Retry": puts a failed send back on the queue (the 3-strike drop removes doomed messages
 // from it), clears its error/strike state so the bubble returns to pending with a fresh retry
 // budget, persists the queue and kicks a sync pass. Safe to call while the message is still
 // queued (no duplicate is enqueued). Silent — callers own UX.
@@ -93,7 +93,7 @@ export async function retryInflightMessage({ chat, message }: { chat: Chat; mess
 	sync.syncNow()
 }
 
-// D4c "Remove": discards a failed send entirely — drops it from the queue, its error/strike
+// "Remove": discards a failed send entirely — drops it from the queue, its error/strike
 // entry, the optimistic copy in the messages query cache (so the bubble disappears immediately
 // instead of lingering until the next refetch) and persists the queue. Silent — callers own UX.
 export async function removeInflightMessage({ chat, message }: { chat: Chat; message: ChatMessageWithInflightId }): Promise<void> {

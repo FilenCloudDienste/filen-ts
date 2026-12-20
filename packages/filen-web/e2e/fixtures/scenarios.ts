@@ -1,4 +1,4 @@
-// Scenario modules: each workstream declares its scenarios of the shared, read-only fixture tree
+// Scenario modules: each feature area declares its scenarios of the shared, read-only fixture tree
 // (helpers/fixtures.ts) in a module of its own, registered once in registry.ts, so no two of them edit one
 // list. A module holds the file names, which specs import, and the payloads, which only the setup builds.
 //

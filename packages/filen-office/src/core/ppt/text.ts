@@ -679,7 +679,7 @@ export function readTextBlocks(
 	records: readonly PptRecord[],
 	budgets: PptBudgets,
 	kids: (record: PptRecord) => readonly PptRecord[],
-	// The §1.12 runs-per-body budget, held by each run list (paragraph, character and master levels).
+	// The runs-per-body budget, held by each run list (paragraph, character and master levels).
 	runsPerBody: number
 ): TextBlock[] {
 	const out: TextBlock[] = []

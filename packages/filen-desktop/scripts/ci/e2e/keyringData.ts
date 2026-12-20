@@ -231,7 +231,7 @@ export interface MarkerRead {
 	logsDeleted?: unknown
 }
 
-// What B1 (src/main/migration.ts) leaves after a launch without a working keyring: the attempt waits, uncounted, with
+// What the import (src/main/migration.ts) leaves after a launch without a working keyring: the attempt waits, uncounted, with
 // the prefs imported and nothing wiped. Without secure storage at all (`memory`) the read worked and its stash lives in
 // memory only (volatileStash, read again next launch); on the fallback key (`fallback-key`) N stores with it, so the
 // import proceeds as with the keyring (imported, nothing deferred or in memory); otherwise the keychain refused and the

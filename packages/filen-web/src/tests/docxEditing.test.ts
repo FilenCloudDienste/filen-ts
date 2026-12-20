@@ -10,7 +10,7 @@ import type { DocxEditingHost } from "@filen/office/dom/docx/editing"
 import { inThreadDocxZipper } from "@filen/office/dom/docx/save"
 
 // Saving with the writer refusing some edited blocks: they are locked back to the file's own and the rest is
-// written (decision 5 at save time); a refusal no lock resolves leaves the document as it was.
+// written at save time; a refusal no lock resolves leaves the document as it was.
 
 // `tables`: refuses a document holding a table; `from`: refuses every run from that one on.
 const writer = vi.hoisted(() => ({

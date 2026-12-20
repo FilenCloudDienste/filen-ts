@@ -1,4 +1,4 @@
-// Where the 3.0.47 -> N update runs (gap 1; scripts/ci/legacy.ts OLDER_PIN), for scripts/ci/e2ePlan.ts. No
+// Where the 3.0.47 -> N update runs (scripts/ci/legacy.ts OLDER_PIN), for scripts/ci/e2ePlan.ts. No
 // dependencies: the planner runs before anything is installed.
 //
 //   install depth  3.0.47 installed, its own updater (hooked to the loopback feed) installs N, no sign-in: Windows NSIS

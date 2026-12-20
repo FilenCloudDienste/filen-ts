@@ -8,7 +8,7 @@ import { log } from "@/lib/log"
 import { noteIndexIsStale, noteIndexText, noteSearchCandidates, type NoteSearchHits } from "@/features/notes/lib/searchIndex.logic"
 
 // The notes full-text index: decrypted note text in the origin's private OPFS database (workers/noteIndex.ts), so
-// a search reads only the bodies that changed since they were indexed. The owner chose this trade-off: the text is
+// a search reads only the bodies that changed since they were indexed. The text is
 // wiped with the database on sign-out (performLogout), and rows of another account are never read.
 //
 // Every tab calls through its storage handle, so the leader's db worker runs every write. The text comes from reads

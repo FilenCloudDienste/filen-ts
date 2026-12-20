@@ -54,7 +54,7 @@ export function clearSortCaches(): void {
 // The index-array decorate/sort/permute engine (dirs-first partitioning, the lazy name
 // tiebreak inside the size branch, the bigint-through size handling, and the deterministic
 // primary-key → name → numeric-uuid → uuid tiebreak chain guarding against unstable
-// refetch order, #49) lives in @filen/shared's driveSortEngine — this module only supplies
+// refetch order) lives in @filen/shared's driveSortEngine — this module only supplies
 // the mode table and the field-accessor functions below.
 
 function nameSortKey(item: DriveItem): string {
@@ -144,8 +144,8 @@ export type SortByType = keyof typeof sortModes
 export type SortItemsOptions = {
 	// Real directory sizes (bytes) keyed by directory uuid, fed in by the drive screen from the
 	// useDirectorySizeQuery cache (the same values the rows display). Directories are constructed
-	// with `data.size: 0n` (sdkUnwrap), so without this the size modes cannot order them at all
-	// (#49). Directories missing from the map sort as their raw `data.size` (0n) and fall into the
+	// with `data.size: 0n` (sdkUnwrap), so without this the size modes cannot order them at all.
+	// Directories missing from the map sort as their raw `data.size` (0n) and fall into the
 	// deterministic name tiebreak.
 	directorySizes?: ReadonlyMap<string, number>
 	// The directory that leads the directories whatever the sort (the root `.filen` where it is shown).

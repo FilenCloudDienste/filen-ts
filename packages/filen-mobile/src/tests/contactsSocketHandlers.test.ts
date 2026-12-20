@@ -78,7 +78,7 @@ describe("handleContactEvent — contacts socket handler", () => {
 	})
 
 	// -------------------------------------------------------------------------
-	// #52 — ContactEvent_Tags.ContactRequestReceived
+	// ContactEvent_Tags.ContactRequestReceived
 	// -------------------------------------------------------------------------
 
 	describe("ContactEvent_Tags.ContactRequestReceived", () => {
@@ -276,7 +276,7 @@ describe("handleContactEvent — contacts socket handler", () => {
 	})
 
 	// -------------------------------------------------------------------------
-	// #52 — default branch throws 'Unhandled contact event'
+	// Default branch throws 'Unhandled contact event'
 	// -------------------------------------------------------------------------
 
 	describe("default case — unhandled event tag", () => {

@@ -1954,10 +1954,10 @@ describe("Thumbnails", () => {
 	})
 
 	// ---------------------------------------------------------------------------
-	// #57 — HTTP-provider-not-ready timeout must NOT be counted as a thumbnail
+	// HTTP-provider-not-ready timeout must NOT be counted as a thumbnail
 	// failure (would otherwise permanently blacklist the uuid for the session).
 	// ---------------------------------------------------------------------------
-	describe("generate — ProviderUnavailableError is non-poisoning (#57)", () => {
+	describe("generate — ProviderUnavailableError is non-poisoning", () => {
 		it("video: a 30s provider-unavailable timeout does not increment the failure counter", async () => {
 			vi.useFakeTimers()
 
@@ -2027,11 +2027,11 @@ describe("Thumbnails", () => {
 	})
 
 	// ---------------------------------------------------------------------------
-	// #33 — invalidateFile drops the on-disk artifact + availability-Set entry
+	// invalidateFile drops the on-disk artifact + availability-Set entry
 	// but PRESERVES this.failures, so the consumer's render-error loop stays capped.
 	// (Contrast remove(), which clears this.failures — covered above.)
 	// ---------------------------------------------------------------------------
-	describe("invalidateFile (#33)", () => {
+	describe("invalidateFile", () => {
 		it("deletes the on-disk thumbnail file", () => {
 			const outputPath = `${THUMBNAILS_DIR}/invalidate-uuid.webp`
 			fs.set(outputPath, new Uint8Array([0xff, 0xd8]))

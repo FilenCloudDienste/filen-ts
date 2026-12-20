@@ -334,7 +334,7 @@ describe("useDrivePreviewStore.open — uncovered spec cases", () => {
 	})
 
 	// -------------------------------------------------------------------------
-	// Finding #209 — re-entry guard: open() while already open must be a no-op
+	// Re-entry guard: open() while already open must be a no-op
 	// -------------------------------------------------------------------------
 	describe("re-entry guard (currentIndex / currentItem !== null)", () => {
 		it("does not call router.push a second time when store is already open (guard via currentIndex)", () => {

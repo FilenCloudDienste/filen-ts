@@ -898,7 +898,7 @@ describe("fetchData — offline branch", () => {
 	})
 })
 
-// ─── fetchData drive branch — non-root uuid cache miss resolves by-uuid (Finding #22) ───
+// ─── fetchData drive branch — non-root uuid cache miss resolves by-uuid ───
 
 describe("fetchData — drive branch non-root uuid cache miss", () => {
 	it("resolves a provided non-root uuid via getDirOptional and lists THAT dir (not root)", async () => {
@@ -1112,7 +1112,7 @@ describe("fetchData — photos branch dir filtering", () => {
 })
 
 // ─── fetchData post-processing switch: photos/recents CACHE dirs but don't DISPLAY them ───
-// Finding #47: photos/recents hide directories from the rendered list, but their
+// Photos/recents hide directories from the rendered list, but their
 // subdirectories must still be cached (so consumers like photo bulk "make available
 // offline" can resolve a parent by uuid). So unwrap + cache always run; only the
 // display push is suppressed.

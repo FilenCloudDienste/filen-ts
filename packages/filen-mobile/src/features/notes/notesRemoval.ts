@@ -8,7 +8,7 @@ import useAppStore from "@/stores/useApp.store"
 const OPEN_NOTE_REMOVAL_DELAY_MS = 3000
 
 // Drops a note this account no longer has from local state. The selection purge is always
-// immediate so the header's selection count stays right and bulk ops can't target a ghost (#42).
+// immediate so the header's selection count stays right and bulk ops can't target a ghost.
 export function dropNoteLocally(uuid: string, { deferListRemoval }: { deferListRemoval: boolean }): void {
 	useNotesStore.getState().setSelectedNotes(prev => prev.filter(n => n.uuid !== uuid))
 

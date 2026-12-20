@@ -123,7 +123,7 @@ type ParentListingState =
 			status: "ok"
 			files: {
 				// byUuid intentionally includes undecryptable entries — existence needs no decrypted
-				// name, and an undecryptable meta alone must never cause a deletion (design §5.4).
+				// name, and an undecryptable meta alone must never cause a deletion.
 				byUuid: Map<string, UnwrapFileMetaResult>
 				// byName requires a decrypted name; keys are nameCollisionKey (backend names are
 				// case-insensitively unique per directory).
@@ -187,7 +187,7 @@ function isGoneListingError(error: unknown): boolean {
 // delegates every filesystem mutation to the lock-taking Offline methods (clearBarrier + per-uuid
 // lock + storeMutex), so clearAll/store/sync interleavings stay safe.
 //
-// Pass modes (design §4.2 — manual ⟹ thorough):
+// Pass modes (manual ⟹ thorough):
 //   - AUTOMATIC passes (app start / foreground / reconnect) are INDEX-ONLY: they trust the offline
 //     metas as local truth — reconcileTree performs no per-entry disk stats and the standalone
 //     heal stat is skipped. Listing-driven decisions (rename/move/version adoption/deletion) still
@@ -277,7 +277,7 @@ export class OfflineSync {
 			return
 		}
 
-		// manual ⟹ thorough (design §4.2): user-explicit passes are disk-verified, automatic
+		// manual ⟹ thorough: user-explicit passes are disk-verified, automatic
 		// passes trust the metas. background ⟹ BUDGETED (see runPass): tree selection is gated
 		// by meta size and standalone files are capped, so an OS background window never pays a
 		// deep tree's full listing.
@@ -1098,7 +1098,7 @@ export class OfflineSync {
 					if (!unwrappedRemote.meta) {
 						// Alive but undecryptable: with no readable local meta AND no decryptable
 						// remote name there is nothing to rebuild a meta around — undecidable, so
-						// the orphaned dir is removed (design §5: standalone self-heal).
+						// the orphaned dir is removed (standalone self-heal).
 						await remove(uuid)
 
 						return

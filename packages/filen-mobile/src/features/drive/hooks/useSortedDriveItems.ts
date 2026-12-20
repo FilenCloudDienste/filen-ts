@@ -19,7 +19,7 @@ export function useSortedDriveItems({
 	// dotFilenGuard's rootDotFilenLeads: the root `.filen` leads the directories wherever it is shown.
 	leadsDirectories?: ((item: DriveItem) => boolean) | undefined
 }): DriveItem[] {
-	// Size sort needs the REAL directory sizes (items carry size: 0n for dirs — #49); the hook
+	// Size sort needs the REAL directory sizes (items carry size: 0n for dirs); the hook
 	// prefetches + reads them from the same query cache the rows display from, and returns
 	// undefined for every other sort mode (zero cost there).
 	const directorySizes = useDriveDirectorySizes({

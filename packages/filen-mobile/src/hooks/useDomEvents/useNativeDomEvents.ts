@@ -38,7 +38,7 @@ export function useNativeDomEvents<T>(params: {
 					paramsRef.current.ref.current.postMessage(message)
 				} catch (e) {
 					// console.* (not the RN logger): part of the DOM-event bridge — kept on console with
-					// useDomDomEvents until the deferred WebView-console-proxy work lands.
+					// useDomDomEvents; the WebView side has no console proxy to the RN logger.
 					console.error(e)
 				}
 			})()

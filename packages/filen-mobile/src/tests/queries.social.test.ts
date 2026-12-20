@@ -552,7 +552,7 @@ describe("fetchData (useChats)", () => {
 })
 
 // ---------------------------------------------------------------------------
-// safeParseUrl — real implementation (finding #174)
+// safeParseUrl — real implementation
 //
 // Loaded via vi.importActual so the real SSRF blocklist (the full fc00::/7
 // ULA range etc.) is exercised and can never drift from @/constants PRIVATE_HOST.

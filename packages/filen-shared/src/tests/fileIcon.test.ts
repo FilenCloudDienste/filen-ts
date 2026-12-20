@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest"
 import { fileIconKey, type FileIconSets } from "@filen/shared"
 
-// Plain predicate stubs — no import of either app's real image/video/audio extension sets, per the
-// batch's settled test scope: this exercises fileIconKey's own routing, not either app's coverage.
+// Plain predicate stubs — no import of either app's real image/video/audio extension sets: this
+// exercises fileIconKey's own routing, not either app's coverage.
 const STUB_IMAGE_EXTENSIONS = new Set(["png", "svg", "heic", "nef"])
 const STUB_VIDEO_EXTENSIONS = new Set(["mp4"])
 const STUB_AUDIO_EXTENSIONS = new Set(["mp3"])
@@ -77,9 +77,8 @@ describe("fileIconKey", () => {
 		}
 	)
 
-	// The ninth extension the B39 move changes on mobile: CODE_FILE_EXTENSIONS excludes "markdown" (each
-	// app used to compose it back in independently, and mobile's inline switch never did), but this
-	// classifier's own table includes it directly.
+	// CODE_FILE_EXTENSIONS excludes "markdown" (each app used to compose it back in independently,
+	// and mobile's inline switch never did), but this classifier's own table includes it directly.
 	it("routes markdown as code", () => {
 		expect(fileIconKey("markdown", stubSets)).toBe("code")
 	})

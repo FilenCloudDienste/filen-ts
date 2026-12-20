@@ -1,5 +1,5 @@
 /**
- * Tests for the BACKGROUND offline-sync mode (budgeted pass) added 2026-06-11:
+ * Tests for the BACKGROUND offline-sync mode (budgeted pass):
  *
  * - selectBackgroundTrees / getTreeMetaSize (pure helpers): smallest-first selection
  *   under a per-tree meta-size cap and a cumulative budget; unknown sizes never

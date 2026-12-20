@@ -25,7 +25,7 @@ import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
 import { cn } from "@filen/shared"
 
-// A mailbox (F1): its messages listed on the left, found only as far as the list is scrolled ("≥ N messages" until the
+// A mailbox: its messages listed on the left, found only as far as the list is scrolled ("≥ N messages" until the
 // end, Count all on request), and the one chosen on the right in the email viewer; on a narrow screen the message
 // replaces the list, with a way back. Read in ranges in the pager worker, whatever the file's size.
 

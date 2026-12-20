@@ -12,7 +12,7 @@ import type { PageSpan } from "../read/scan"
 import { latestSnapshotRevision, releaseSnapshotOrders, snapshotBaselines, snapshotSlideOrder } from "./save"
 import { odpWriteSource } from "./source"
 
-// A deck moved onto its saved file (§1.5.6): the saved package read again taking over the session's deck (its refs,
+// A deck moved onto its saved file: the saved package read again taking over the session's deck (its refs,
 // nodes and history), then every source ref of a parsed page rebound into the page the save wrote for it. The saved
 // file's pages are the deck's slides in order, so slide i's page is page i: a ref into the page its slide was read
 // from (or copied from, for a duplicate; or held by an undo) is found again there by its path (element names and

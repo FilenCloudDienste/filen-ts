@@ -168,12 +168,12 @@ export interface PptSlides {
 	readonly handoutMaster: PptSlide | undefined
 }
 
-// Every live slide of the document (§3.3 Parts 5–7).
+// Every live slide of the document ([MS-PPT] §2.1.2 Parts 5–7).
 export function readSlides(document: PptDocument): PptSlides {
 	const file = document.file
 	const budgets = file.deckBudgets
 
-	// The deck budgets (§1.12), before a slide is read: every slide becomes a part of the converted package.
+	// The deck budgets, before a slide is read: every slide becomes a part of the converted package.
 	if (document.slides.length > budgets.slides) tooLarge("slides", budgets.slides)
 	if (document.masters.length > budgets.masters) tooLarge("masters", budgets.masters)
 	if (document.notes.length > budgets.slides) tooLarge("notes slides", budgets.slides)

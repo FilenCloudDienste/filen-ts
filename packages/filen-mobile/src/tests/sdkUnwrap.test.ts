@@ -263,7 +263,7 @@ function sharedRootFileItem(uuid: string): DriveItem {
 }
 
 // ---------------------------------------------------------------------------
-// Tests — finding #5
+// Tests
 // ---------------------------------------------------------------------------
 
 describe("getRealDriveItemParent", () => {

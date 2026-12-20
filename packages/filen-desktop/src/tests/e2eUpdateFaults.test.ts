@@ -206,7 +206,7 @@ describe("e2e update fault steps", () => {
 		])
 	})
 
-	it("fails the truncated zip's step on any ready to install once Squirrel refused it (F2)", () => {
+	it("fails the truncated zip's step on any ready to install once Squirrel refused it", () => {
 		const squirrel = faultSteps("mac", truncated).find(step => step.squirrel) ?? expect.fail("no Squirrel step")
 		const refused = "WARN updater: Squirrel: Cannot open the update archive\n"
 		const ready = "INFO updater: 4.0.1 is ready to install\n"

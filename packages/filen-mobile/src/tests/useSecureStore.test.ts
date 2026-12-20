@@ -716,13 +716,13 @@ describe("useSecureStore", () => {
 			expect(hook1.current[0]).toBe(hook2.current[0])
 		})
 
-		// CU-06 regression: two hook instances bound to the SAME key, each running a functional
+		// Regression: two hook instances bound to the SAME key, each running a functional
 		// set() that mutates a different field of the shared object. Under the old logic the loser's
 		// merge base was its STALE optimistic lastValueRef (its self-echo suppression flag dropped the
 		// winner's secureStoreChange echo), so the loser computed from the pre-winner base and silently
 		// clobbered the winner's field. The functional set must re-read the freshest persisted value as
 		// its merge base so the two writes compose instead of one overwriting the other.
-		it("does not lose a concurrent cross-instance update: overlapping functional sets compose (CU-06)", async () => {
+		it("does not lose a concurrent cross-instance update: overlapping functional sets compose", async () => {
 			type Config = { a: boolean; b: boolean }
 
 			const initial: Config = { a: false, b: false }

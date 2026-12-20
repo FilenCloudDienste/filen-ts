@@ -32,15 +32,15 @@ test("Download as PDF from the editor: the pages as shown, an unsaved edit inclu
 	await withScratchDirectory(page, "docx-pdf", async ({ listbox, runId }) => {
 		const name = `e2e-${runId}-headers.docx`
 
-		await uploadFiles(page, [{ name, mimeType: DOCX_MIME, buffer: docxFixtureBytes("w3-headers.docx") }], listbox)
+		await uploadFiles(page, [{ name, mimeType: DOCX_MIME, buffer: docxFixtureBytes("docx-headers.docx") }], listbox)
 		await listbox.getByRole("option", { name }).dblclick()
-		await expect(pageText(page, DOCX_FIXTURE_TEXT["w3-headers.docx"])).toBeVisible({ timeout: LAZY_VIEWER_TIMEOUT_MS })
+		await expect(pageText(page, DOCX_FIXTURE_TEXT["docx-headers.docx"])).toBeVisible({ timeout: LAZY_VIEWER_TIMEOUT_MS })
 		await expect(page.getByRole("button", { name: preview.previewDocxBold, exact: true })).toBeEnabled({
 			timeout: LAZY_VIEWER_TIMEOUT_MS
 		})
 
 		// An edit the file does not have yet.
-		await pageText(page, DOCX_FIXTURE_TEXT["w3-headers.docx"]).click()
+		await pageText(page, DOCX_FIXTURE_TEXT["docx-headers.docx"]).click()
 		await page.keyboard.press("End")
 		await page.keyboard.type(" unsaved PDF words")
 
@@ -53,7 +53,7 @@ test("Download as PDF from the editor: the pages as shown, an unsaved edit inclu
 		const structure = (await (await pdf.getPage(1)).getStructTree()) as unknown as { role?: string; children?: unknown[] } | null
 
 		expect(download.suggestedFilename()).toBe(name.replace(/\.docx$/, ".pdf"))
-		expect(text).toContain(DOCX_FIXTURE_TEXT["w3-headers.docx"])
+		expect(text).toContain(DOCX_FIXTURE_TEXT["docx-headers.docx"])
 		expect(text).toContain("unsaved PDF words")
 		expect(((await pdf.getMetadata()).info as { Title?: string }).Title).toBeTruthy()
 		expect(structure?.children?.length ?? 0).toBeGreaterThan(0)

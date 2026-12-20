@@ -43,7 +43,7 @@ vi.mock("@/lib/setup", () => ({ default: mockSetup }))
 
 vi.mock("@/features/cameraUpload/cameraUpload", () => ({ default: mockCameraUpload }))
 
-// backgroundTask.ts gained the budgeted offline phase (2026-06-11): mock its three new
+// backgroundTask.ts gained the budgeted offline phase: mock its three new
 // imports so this suite's import graph stays cut at the same boundary as before. The
 // offline branch's behavior is pinned in backgroundTaskHardening.test.ts — these mocks
 // only keep the module loadable; the default (setting absent → null) keeps every

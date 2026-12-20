@@ -50,7 +50,7 @@ function btn(id: string, overrides: Partial<MenuButton> = {}): MenuButton {
 }
 
 // ---------------------------------------------------------------------------
-// #75 — applyOfflineGate
+// applyOfflineGate
 // ---------------------------------------------------------------------------
 
 describe("applyOfflineGate", () => {
@@ -112,7 +112,7 @@ describe("applyOfflineGate", () => {
 })
 
 // ---------------------------------------------------------------------------
-// #77 — findButtonById
+// findButtonById
 // ---------------------------------------------------------------------------
 
 describe("findButtonById", () => {
@@ -153,7 +153,7 @@ describe("findButtonById", () => {
 })
 
 // ---------------------------------------------------------------------------
-// #76 — checkIfButtonIdsAreUnique
+// checkIfButtonIdsAreUnique
 // ---------------------------------------------------------------------------
 
 describe("checkIfButtonIdsAreUnique", () => {
@@ -195,7 +195,7 @@ describe("checkIfButtonIdsAreUnique", () => {
 })
 
 // ---------------------------------------------------------------------------
-// #78 — iosMenuAttributesFromButton
+// iosMenuAttributesFromButton
 // ---------------------------------------------------------------------------
 
 describe("iosMenuAttributesFromButton", () => {
@@ -237,7 +237,7 @@ describe("iosMenuAttributesFromButton", () => {
 })
 
 // ---------------------------------------------------------------------------
-// #79 — toIosMenuElementConfig / toIosMenuSubMenuConfig
+// toIosMenuElementConfig / toIosMenuSubMenuConfig
 // ---------------------------------------------------------------------------
 
 describe("toIosMenuElementConfig", () => {
@@ -320,7 +320,7 @@ describe("toIosMenuSubMenuConfig", () => {
 })
 
 // ---------------------------------------------------------------------------
-// #80 — toReactNativeMenuActions
+// toReactNativeMenuActions
 // ---------------------------------------------------------------------------
 
 const COLORS = {

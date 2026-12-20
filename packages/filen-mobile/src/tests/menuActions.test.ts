@@ -234,10 +234,10 @@ function makeOfflineParent(): OfflineParent {
 }
 
 // ---------------------------------------------------------------------------
-// #33 — buildUndecryptableMenuButtons
+// buildUndecryptableMenuButtons
 // ---------------------------------------------------------------------------
 
-describe("buildUndecryptableMenuButtons (#33)", () => {
+describe("buildUndecryptableMenuButtons", () => {
 	describe("drivePath.type='trash' + file", () => {
 		it("returns [restore, deletePermanently] for a file", () => {
 			const buttons = buildUndecryptableMenuButtons({
@@ -383,10 +383,10 @@ describe("buildUndecryptableMenuButtons (#33)", () => {
 })
 
 // ---------------------------------------------------------------------------
-// #34 — confirmedDriveAction dismiss predicate
+// confirmedDriveAction dismiss predicate
 // ---------------------------------------------------------------------------
 
-describe("confirmedDriveAction (#34)", () => {
+describe("confirmedDriveAction", () => {
 	beforeEach(() => {
 		mockConfirmedAction.mockClear()
 	})
@@ -511,10 +511,10 @@ describe("confirmedDriveAction (#34)", () => {
 })
 
 // ---------------------------------------------------------------------------
-// #40 — preview-context dismiss threading (buildUndecryptableMenuButtons)
+// preview-context dismiss threading (buildUndecryptableMenuButtons)
 // ---------------------------------------------------------------------------
 
-describe("buildUndecryptableMenuButtons dismiss (#40)", () => {
+describe("buildUndecryptableMenuButtons dismiss", () => {
 	beforeEach(() => {
 		mockConfirmedAction.mockClear()
 	})
@@ -560,10 +560,10 @@ describe("buildUndecryptableMenuButtons dismiss (#40)", () => {
 })
 
 // ---------------------------------------------------------------------------
-// #35 — buildDownloadSubButtons
+// buildDownloadSubButtons
 // ---------------------------------------------------------------------------
 
-describe("buildDownloadSubButtons (#35)", () => {
+describe("buildDownloadSubButtons", () => {
 	const baseDownloadArgs = {
 		isStoredOffline: false,
 		parentForOfflineStorage: null as OfflineParent | null,
@@ -684,7 +684,7 @@ describe("buildDownloadSubButtons (#35)", () => {
 			expect(ids).toContain("saveToPhotos")
 		})
 
-		it("omits saveToPhotos for a RAW camera file (previewType=rawImage) — product decision", () => {
+		it("omits saveToPhotos for a RAW camera file (previewType=rawImage)", () => {
 			const buttons = buildDownloadSubButtons({
 				...baseDownloadArgs,
 				item: makeFile({ name: "shot.cr2" }),
@@ -914,7 +914,7 @@ describe("buildExportButton", () => {
 
 		expect(btn).toBeNull()
 	})
-	// Owner decision: Export is a bulk download; only Android's Open with is interactive.
+	// Export is a bulk download; only Android's Open with is interactive.
 	it("downloads in bulk, without asking for an interactive download", async () => {
 		vi.mocked(downloadFileItemToTmp).mockResolvedValueOnce(null)
 

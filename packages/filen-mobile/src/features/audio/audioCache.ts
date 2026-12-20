@@ -426,7 +426,7 @@ export class AudioCache extends DiskCache {
 		const entries = PARENT_DIRECTORY.list()
 		const survivors: GcSurvivor[] = []
 		let hadCandidates = false
-		// AU-09: shared cap across all three passes (created per gc run).
+		// Shared cap across all three passes (created per gc run).
 		const gcSemaphore = new Semaphore(GC_CONCURRENCY)
 
 		// Pass 1: gc expired or corrupt sidecars and their owning picture files; collect
@@ -442,7 +442,7 @@ export class AudioCache extends DiskCache {
 						return
 					}
 
-					// AU-09: bound the fan-out — acquire after the cheap sync filters, before any FS work.
+					// Bound the fan-out — acquire after the cheap sync filters, before any FS work.
 					// Deferred first so it releases LAST (LIFO), after the per-key mutex acquired below.
 					await gcSemaphore.acquire()
 

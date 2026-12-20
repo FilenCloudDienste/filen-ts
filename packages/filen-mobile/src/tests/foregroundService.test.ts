@@ -157,7 +157,7 @@ describe("foregroundService", () => {
 		expect(fgs.isRunning()).toBe(false)
 	})
 
-	it("TC-10: isRunning() stays false when start is rejected (e.g. background-start), so the host can retry", async () => {
+	it("isRunning() stays false when start is rejected (e.g. background-start), so the host can retry", async () => {
 		mockNotifee.displayNotification.mockRejectedValueOnce(new Error("ForegroundServiceStartNotAllowedException"))
 
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
@@ -342,7 +342,7 @@ describe("foregroundService", () => {
 		expect(mockNotifee.stopForegroundService).toHaveBeenCalledTimes(1)
 	})
 
-	it("TC-11: stop clears running and swallows a failing stopForegroundService (no permanent zombie)", async () => {
+	it("stop clears running and swallows a failing stopForegroundService (no permanent zombie)", async () => {
 		mockNotifee.stopForegroundService.mockRejectedValueOnce(new Error("teardown failed"))
 
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
@@ -358,7 +358,7 @@ describe("foregroundService", () => {
 		expect(fgs.isRunning()).toBe(false)
 	})
 
-	it("TC-11: update clears running when displayNotification rejects, so the host can re-arm start()", async () => {
+	it("update clears running when displayNotification rejects, so the host can re-arm start()", async () => {
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
 		await fgs.start({ count: 1, progress: 0.25, speed: 512, copyingItems: null, retryState: null })
@@ -374,7 +374,7 @@ describe("foregroundService", () => {
 		expect(fgs.isRunning()).toBe(false)
 	})
 
-	it("TC-12: the OS timing the foreground service out clears running, so no start is issued from the background", async () => {
+	it("the OS timing the foreground service out clears running, so no start is issued from the background", async () => {
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
 		await fgs.start({ count: 1, progress: 0.25, speed: 512, copyingItems: null, retryState: null })
@@ -401,7 +401,7 @@ describe("foregroundService", () => {
 		expect(mockNotifee.displayNotification).not.toHaveBeenCalled()
 	})
 
-	it("TC-12: the timeout is also observed while backgrounded, where it actually fires", async () => {
+	it("the timeout is also observed while backgrounded, where it actually fires", async () => {
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
 		await fgs.start({ count: 1, progress: 0.25, speed: 512, copyingItems: null, retryState: null })
@@ -417,7 +417,7 @@ describe("foregroundService", () => {
 		expect(fgs.isRunning()).toBe(false)
 	})
 
-	it("TC-12: unrelated notifee events leave the mirror alone", async () => {
+	it("unrelated notifee events leave the mirror alone", async () => {
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
 		await fgs.start({ count: 1, progress: 0.25, speed: 512, copyingItems: null, retryState: null })

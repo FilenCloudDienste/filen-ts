@@ -1376,7 +1376,7 @@ describe("forms fuzz ops", () => {
 	})
 })
 
-describe("content controls: review fixes", () => {
+describe("content controls: edge cases", () => {
 	const ITEM = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><root xmlns="urn:x"><name>Old</name><other>keep</other></root>'
 	const STORE = "{11111111-2222-3333-4444-555555555555}"
 	const bound = (xpath: string, text: string, id: string, kind = "<w:text/>"): string =>

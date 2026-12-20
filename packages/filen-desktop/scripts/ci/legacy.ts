@@ -22,7 +22,7 @@ export const LEGACY_SHA512: Readonly<Record<string, string>> = {
 	"Filen_linux_aarch64.rpm": "ZF15bnKudTh59f56z2DSoNOmqVRk43gkySt/py4o7H7KDW1k8GV7ZAu9gx/tL7D4oqwoT13ingnlLelE1UQQcw=="
 }
 
-// Every old release the e2e tests install, by scenario: chain L's 3.0.55, and 3.0.47 (gap 1), an older 3.x the same
+// Every old release the e2e tests install, by scenario: chain L's 3.0.55, and 3.0.47, an older 3.x the same
 // feed offers 4.x to (it has no channel). On Windows and Linux it updates straight to 4.x; on macOS it cannot
 // (MAC_UPDATE_EXIT_ISSUE), and its users install 4.x from the dmg once. Each is pinned the same way: its old repository's release, the
 // installers' sha512 from that release's latest*.yml. What differs between them is what the harness has to make up

@@ -143,7 +143,7 @@ export function readAheadBudget(retainedBudget: number | undefined): number {
 
 // Files a window reads ahead of the asked one: this many at first, and for an entry opened on its own.
 export const READ_AHEAD_MIN_ENTRIES = 16
-// The most, once a reader keeps turning pages (readAheadEntries; owner decision: an adaptive window).
+// The most, once a reader keeps turning pages (readAheadEntries: an adaptive window).
 export const READ_AHEAD_MAX_ENTRIES = 64
 // Files the window grows by for each page turned in a row.
 const READ_AHEAD_GROWTH = 4

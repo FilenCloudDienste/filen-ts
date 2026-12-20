@@ -32,7 +32,7 @@ export function blockUnloadUnlessAllowed(event: Pick<BeforeUnloadEvent, "prevent
 
 let holds = 0
 
-// The desktop shell keeps a hidden window's page alive and confirms quitting while anything holds (D14).
+// The desktop shell keeps a hidden window's page alive and confirms quitting while anything holds.
 function setHolds(count: number): void {
 	holds = count
 	desktopBridge()?.app.setUnloadHolds(count)

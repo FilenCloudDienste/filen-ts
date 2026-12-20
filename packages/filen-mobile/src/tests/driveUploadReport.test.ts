@@ -165,10 +165,10 @@ function rejected(reason: unknown): PromiseSettledResult<Result<unknown>> {
 const uploadOk = { files: [], directories: [] }
 
 // ------------------------------------------------------------------
-// 1. C2 — summarizeTransferResults: aborts are neither successes nor failures
+// 1. summarizeTransferResults: aborts are neither successes nor failures
 // ------------------------------------------------------------------
 
-describe("summarizeTransferResults (C2)", () => {
+describe("summarizeTransferResults", () => {
 	it("counts a resolved non-null upload as succeeded", () => {
 		const summary = summarizeTransferResults([fulfilled(uploadOk)])
 
@@ -230,10 +230,10 @@ describe("summarizeTransferResults (C2)", () => {
 })
 
 // ------------------------------------------------------------------
-// 2. C2 — toast wiring through the real upload flow (uploadFiles)
+// 2. Toast wiring through the real upload flow (uploadFiles)
 // ------------------------------------------------------------------
 
-describe("useDriveUpload reportTransferResults wiring (C2)", () => {
+describe("useDriveUpload reportTransferResults wiring", () => {
 	// Record key + params so plural/count interpolation is assertable.
 	const t = ((key: string, params?: Record<string, unknown>) =>
 		params ? `${key}:${JSON.stringify(params)}` : key) as unknown as TFunction

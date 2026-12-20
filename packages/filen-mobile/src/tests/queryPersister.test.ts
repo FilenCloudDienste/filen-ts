@@ -386,7 +386,7 @@ describe("QueryPersisterKv", () => {
 			expect(mockDb.executeBatch).not.toHaveBeenCalled()
 		})
 
-		it("restore() is once-per-instance — a repeat skips the scan and never clobbers live buffer entries (audit B2b)", async () => {
+		it("restore() is once-per-instance — a repeat skips the scan and never clobbers live buffer entries", async () => {
 			// setup() can run more than once per process. The buffer leads the disk by up to
 			// the persist debounce, so a second restore re-reading rows would overwrite newer
 			// in-memory entries with stale disk state.

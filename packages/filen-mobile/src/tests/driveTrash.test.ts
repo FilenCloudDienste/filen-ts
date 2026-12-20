@@ -145,10 +145,10 @@ beforeEach(() => {
 })
 
 // ---------------------------------------------------------------------------
-// Bug #11 — restoreFileVersion must refresh the versions list cache
+// restoreFileVersion must refresh the versions list cache
 // ---------------------------------------------------------------------------
 
-describe("restoreFileVersion — versions list cache update (bug #11)", () => {
+describe("restoreFileVersion — versions list cache update", () => {
 	it("calls driveItemVersionsQueryUpdate keyed on the file uuid after a restore", async () => {
 		await restoreFileVersion({ item: fileItem, version: makeVersion("ver-old") })
 
@@ -183,10 +183,10 @@ describe("restoreFileVersion — versions list cache update (bug #11)", () => {
 })
 
 // ---------------------------------------------------------------------------
-// Bug #10 — deleteVersion must purge the version from the selection store
+// deleteVersion must purge the version from the selection store
 // ---------------------------------------------------------------------------
 
-describe("deleteVersion — selection purge (bug #10)", () => {
+describe("deleteVersion — selection purge", () => {
 	it("removes the deleted version from selectedVersions, leaving others intact", async () => {
 		useFileVersionsStore.getState().setSelectedVersions([makeVersion("ver-del"), makeVersion("ver-other")])
 
@@ -212,7 +212,7 @@ describe("deleteVersion — selection purge (bug #10)", () => {
 })
 
 // ---------------------------------------------------------------------------
-// Bug #34 — deletePermanently must remove item from the trash listing
+// deletePermanently must remove item from the trash listing
 // ---------------------------------------------------------------------------
 
 const trashFileItem = {
@@ -233,7 +233,7 @@ const trashDirItem = {
 	}
 } as unknown as DriveItem
 
-describe("deletePermanently — trash listing removal (bug #34)", () => {
+describe("deletePermanently — trash listing removal", () => {
 	it("calls driveItemsQueryUpdate for the trash path after deleting a file", async () => {
 		await deletePermanently({ item: trashFileItem })
 

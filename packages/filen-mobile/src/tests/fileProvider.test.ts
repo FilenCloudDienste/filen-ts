@@ -142,7 +142,7 @@ describe("fileProvider", () => {
 		})
 
 		it("does not re-create auth.json when disable() races a slow getSdkClients()", async () => {
-			// Reproduces ref #22: enable() must hold writeMutex across read ->
+			// enable() must hold writeMutex across read ->
 			// getSdkClients -> write. A concurrent disable() landing inside the
 			// getSdkClients await must NOT be clobbered by enable()'s later write.
 			let resolveSdk: (() => void) | undefined

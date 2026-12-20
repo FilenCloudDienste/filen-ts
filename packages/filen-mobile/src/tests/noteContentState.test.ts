@@ -3,17 +3,17 @@
 // Tests for the pure loading/error state helpers used by
 // src/features/notes/components/content/index.tsx.
 //
-// T5: these helpers are IMPORTED from the component module (computeNoteLoading /
+// These helpers are IMPORTED from the component module (computeNoteLoading /
 //   computeNoteFetchError) — not re-implemented here — so the test actually guards
 //   the live derivation. The component calls the exact same functions. The heavy
 //   transitive imports of content/index.tsx are stubbed below purely so the module
 //   evaluates in the node test runtime; only the two pure helpers are exercised.
 //
-// Bug #13: noteContentQuery.isError must NOT gate the loading flag —
+// noteContentQuery.isError must NOT gate the loading flag —
 //   a genuine server error while online must show an error/retry surface,
 //   not a permanent blocking spinner.
 //
-// Bug #38: the loading overlay shows ONLY when there is NOTHING to render yet
+// The loading overlay shows ONLY when there is NOTHING to render yet
 //   (initialValue is not a string) AND a fetch is genuinely in flight. The
 //   per-note query is deliberately disabled while offline / while inflight
 //   content exists, so isPending stays true forever — gating on it alone would
@@ -72,7 +72,7 @@ vi.mock("@/features/notes/queries/useNoteContent.query", () => ({ default: () =>
 vi.mock("@/features/notes/components/content/checklist", () => ({ default: () => null }))
 vi.mock("@/features/notes/utils", () => ({ noteTypeToEditorType: () => "text" }))
 vi.mock("@/features/notes/checklistView", () => ({ useChecklistHideCompleted: () => [false] }))
-// M3: flushToDisk is the controllable seam — the live flushInflightContentWithAlert helper
+// flushToDisk is the controllable seam — the live flushInflightContentWithAlert helper
 // (exported from the component module) is exercised against it.
 vi.mock("@/features/notes/components/sync", () => ({
 	sync: { flushToDisk: mockFlushToDisk, discardInflight: vi.fn() }
@@ -109,7 +109,7 @@ import { hashNoteContent, buildInflightEntries } from "@filen/shared"
 import alerts from "@/lib/alerts"
 import { type Note } from "@/types"
 
-// ── #38 — loading requires BOTH (no content yet) AND (fetching/pending) ──────────
+// ── Loading requires BOTH (no content yet) AND (fetching/pending) ──────────
 
 describe("computeNoteLoading", () => {
 	it("returns false for a history view regardless of query state", () => {
@@ -128,7 +128,7 @@ describe("computeNoteLoading", () => {
 		expect(computeNoteLoading({ history: false, isFetching: true, isPending: false, initialValue: undefined })).toBe(true)
 	})
 
-	it("#38: returns FALSE when content is already available even while fetching (no eternal spinner over rendered content)", () => {
+	it("returns FALSE when content is already available even while fetching (no eternal spinner over rendered content)", () => {
 		// The key regression: before the fix, loading was driven by isFetching/isPending
 		// alone, so a disabled-query mount (isPending stays true) spun forever even though
 		// inflight/list content was on screen. Now a string initialValue suppresses loading.
@@ -150,7 +150,7 @@ describe("computeNoteLoading", () => {
 	})
 })
 
-// ── #13 — fetchError flag separates error from loading ───────────────────────────
+// ── fetchError flag separates error from loading ───────────────────────────
 
 describe("computeNoteFetchError", () => {
 	it("returns false for a history view even when query errored", () => {
@@ -165,7 +165,7 @@ describe("computeNoteFetchError", () => {
 		expect(computeNoteFetchError({ history: false, isError: false })).toBe(false)
 	})
 
-	it("#13: on a query error the error surface shows and the spinner does not", () => {
+	it("on a query error the error surface shows and the spinner does not", () => {
 		// status==='error': isFetching=false, isPending=false, initialValue=null.
 		const loading = computeNoteLoading({ history: false, isFetching: false, isPending: false, initialValue: null })
 		const fetchError = computeNoteFetchError({ history: false, isError: true })
@@ -177,10 +177,10 @@ describe("computeNoteFetchError", () => {
 	})
 })
 
-// ── D3 — session base hash (the builder itself is tested in @filen/shared) ──────
+// ── Session base hash (the builder itself is tested in @filen/shared) ──────
 
 describe("sessionBaseHashForNewSession", () => {
-	// Regression #79-adjacent solo-toast bug: the base was maintained by a render-keyed effect
+	// Regression, solo-toast bug: the base was maintained by a render-keyed effect
 	// that missed drain boundaries (single-keystroke sessions, incidental re-renders), leaving a
 	// stale mount-time base that flagged every later solo push as "overwrote newer remote
 	// changes". The base now derives from the content cache at the instant a session starts.
@@ -218,7 +218,7 @@ describe("sessionBaseHashForNewSession", () => {
 	})
 })
 
-// ── M3 — a failing SQLite flush must surface from the typing path ─────────────────────────
+// ── A failing SQLite flush must surface from the typing path ─────────────────────────
 
 describe("flushInflightContentWithAlert", () => {
 	beforeEach(() => {

@@ -2,7 +2,7 @@ import { vi, describe, it, expect, beforeEach } from "vitest"
 
 // Fakes live in vi.hoisted so they exist before the hoisted vi.mock factory references them. They
 // track every uniffiDestroy + abort against the fake SDK handles so the tests can assert that
-// disposeSdkAbortSignal frees BOTH the controller (the handle TC-01 leaked) and the signal, and that
+// disposeSdkAbortSignal frees BOTH the controller (the handle that used to leak) and the signal, and that
 // the abort listener is removed before the controller is destroyed (no use-after-free on a late abort).
 const { FakeManagedAbortController, FakeManagedAbortSignal, FakePauseSignal, destroyed } = vi.hoisted(() => {
 	const destroyed: string[] = []
@@ -74,7 +74,7 @@ describe("wrapAbortSignalForSdk + disposeSdkAbortSignal", () => {
 		expect(wrapped).toBeInstanceOf(FakeManagedAbortSignal)
 	})
 
-	it("disposeSdkAbortSignal frees BOTH the signal and the controller (the handle TC-01 leaked)", () => {
+	it("disposeSdkAbortSignal frees BOTH the signal and the controller (the handle that used to leak)", () => {
 		const source = new AbortController()
 		const wrapped = wrapAbortSignalForSdk(source.signal)
 

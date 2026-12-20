@@ -68,7 +68,7 @@ export const PDF_VIEWER_ACTIONS: readonly Def<PdfViewerAction>[] = [
 	pdfAction("preview.pdfOutline", "", "preview:previewKeyPdfOutline")
 ]
 
-// The comic reader's page keys (comicPager.tsx). The arrows stay with paging between the files (X23); the on-screen
+// The comic reader's page keys (comicPager.tsx). The arrows stay with paging between the files; the on-screen
 // arrows follow the reading direction, these never do.
 export type ComicViewerAction = "preview.comicNextPage" | "preview.comicPreviousPage"
 

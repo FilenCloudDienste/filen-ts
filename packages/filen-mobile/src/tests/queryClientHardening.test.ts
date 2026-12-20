@@ -1,16 +1,14 @@
 /**
- * HARDENING suite for src/queries/client.ts — contract tripwires added ahead of the perf
- * campaign (2026-06-11). The existing queryPersister.test.ts + client.test.ts suites are
- * deep; this file pins exactly the two behaviors the planned optimizations touch:
+ * HARDENING suite for src/queries/client.ts — contract tripwires for perf rewrites. The
+ * existing queryPersister.test.ts + client.test.ts suites are deep; this file pins exactly
+ * the two behaviors a perf rewrite is most likely to break:
  *
  * 1. TRAILING-DEBOUNCE WINDOW EXTENSION — a setItem inside the pending window pushes the
- *    persist out to (last write + PERSIST_DEBOUNCE); nothing lands before that. The
- *    per-mutation debounce machinery is being replaced with an O(1) scheduler (same as
- *    the cache campaign) and must reproduce extension semantics, not just "fires
- *    eventually".
+ *    persist out to (last write + PERSIST_DEBOUNCE); nothing lands before that. A
+ *    replacement scheduler must reproduce extension semantics, not just "fires eventually".
  * 2. queryUpdater.set SWALLOWS persist failures — a rejecting persistQueryByKey must
  *    neither prevent the setQueryData from landing nor surface as an unhandled
- *    rejection. The run() wrapper that currently guarantees this is being slimmed.
+ *    rejection. The run() wrapper currently guarantees this.
  */
 import { vi, describe, it, expect, beforeEach, afterEach } from "vitest"
 

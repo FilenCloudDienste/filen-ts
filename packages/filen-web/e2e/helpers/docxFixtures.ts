@@ -28,14 +28,14 @@ const AUTHOR = 'w:author="E2E Reviewer" w:date="2026-01-01T00:00:00Z"'
 
 // The line of text each document is found by, by file name.
 export const DOCX_FIXTURE_TEXT = {
-	"w3-comments.docx": "W3 comments fixture",
-	"w3-tracked.docx": "W3 tracked fixture",
-	"w3-tables.docx": "W3 tables fixture",
-	"w3-rtl-table.docx": "W3 right-to-left table fixture",
-	"w3-toc.docx": "W3 contents fixture",
-	"w3-forms.docx": "W3 forms fixture",
-	"w3-equations.docx": "W3 equations fixture",
-	"w3-headers.docx": "W3 headers fixture",
+	"docx-comments.docx": "DOCX comments fixture",
+	"docx-tracked.docx": "DOCX tracked fixture",
+	"docx-tables.docx": "DOCX tables fixture",
+	"docx-rtl-table.docx": "DOCX right-to-left table fixture",
+	"docx-toc.docx": "DOCX contents fixture",
+	"docx-forms.docx": "DOCX forms fixture",
+	"docx-equations.docx": "DOCX equations fixture",
+	"docx-headers.docx": "DOCX headers fixture",
 	"notes.docx": "Notes document fixture",
 	"described-picture.docx": "Described picture fixture"
 } as const
@@ -141,11 +141,11 @@ function control(properties: string, text: string): string {
 }
 
 const BUILDERS: Readonly<Record<DocxFixtureName, () => Buffer>> = {
-	"w3-comments.docx": () =>
+	"docx-comments.docx": () =>
 		docx({
 			body:
 				paragraph(
-					`<w:commentRangeStart w:id="0"/>${run(DOCX_FIXTURE_TEXT["w3-comments.docx"])}<w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r>`
+					`<w:commentRangeStart w:id="0"/>${run(DOCX_FIXTURE_TEXT["docx-comments.docx"])}<w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r>`
 				) + paragraph(run("A second paragraph without comments.")),
 			parts: [
 				{
@@ -156,21 +156,21 @@ const BUILDERS: Readonly<Record<DocxFixtureName, () => Buffer>> = {
 				}
 			]
 		}),
-	"w3-tracked.docx": () =>
+	"docx-tracked.docx": () =>
 		docx({
 			body:
 				paragraph(
-					`${run(`${DOCX_FIXTURE_TEXT["w3-tracked.docx"]} `)}<w:ins w:id="1" ${AUTHOR}>${run("inserted ")}</w:ins><w:del w:id="2" ${AUTHOR}><w:r><w:delText>deleted</w:delText></w:r></w:del>`
+					`${run(`${DOCX_FIXTURE_TEXT["docx-tracked.docx"]} `)}<w:ins w:id="1" ${AUTHOR}>${run("inserted ")}</w:ins><w:del w:id="2" ${AUTHOR}><w:r><w:delText>deleted</w:delText></w:r></w:del>`
 				) + paragraph(run("An untracked paragraph."))
 		}),
-	"w3-tables.docx": () =>
-		docx({ body: paragraph(run(DOCX_FIXTURE_TEXT["w3-tables.docx"])) + table(false) + paragraph(run("After the table.")) }),
-	"w3-rtl-table.docx": () =>
-		docx({ body: paragraph(run(DOCX_FIXTURE_TEXT["w3-rtl-table.docx"])) + table(true) + paragraph(run("After the table.")) }),
-	"w3-toc.docx": () =>
+	"docx-tables.docx": () =>
+		docx({ body: paragraph(run(DOCX_FIXTURE_TEXT["docx-tables.docx"])) + table(false) + paragraph(run("After the table.")) }),
+	"docx-rtl-table.docx": () =>
+		docx({ body: paragraph(run(DOCX_FIXTURE_TEXT["docx-rtl-table.docx"])) + table(true) + paragraph(run("After the table.")) }),
+	"docx-toc.docx": () =>
 		docx({
 			body:
-				paragraph(run(DOCX_FIXTURE_TEXT["w3-toc.docx"])) +
+				paragraph(run(DOCX_FIXTURE_TEXT["docx-toc.docx"])) +
 				paragraph(
 					'<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \\o "1-3" \\h \\z \\u </w:instrText></w:r>' +
 						`<w:r><w:fldChar w:fldCharType="separate"/></w:r>${run("No table of contents entries found.")}<w:r><w:fldChar w:fldCharType="end"/></w:r>`
@@ -196,10 +196,10 @@ const BUILDERS: Readonly<Record<DocxFixtureName, () => Buffer>> = {
 				}
 			]
 		}),
-	"w3-forms.docx": () =>
+	"docx-forms.docx": () =>
 		docx({
 			body:
-				paragraph(run(DOCX_FIXTURE_TEXT["w3-forms.docx"])) +
+				paragraph(run(DOCX_FIXTURE_TEXT["docx-forms.docx"])) +
 				paragraph(
 					run("Agree: ") +
 						control(
@@ -223,11 +223,11 @@ const BUILDERS: Readonly<Record<DocxFixtureName, () => Buffer>> = {
 				) +
 				paragraph(run("Name: ") + control('<w:id w:val="104"/><w:text/>', "Plain text control"))
 		}),
-	"w3-equations.docx": () =>
+	"docx-equations.docx": () =>
 		docx({
 			body:
 				paragraph(
-					run(`${DOCX_FIXTURE_TEXT["w3-equations.docx"]}: `) +
+					run(`${DOCX_FIXTURE_TEXT["docx-equations.docx"]}: `) +
 						"<m:oMath><m:sSup><m:e><m:r><m:t>a</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup><m:r><m:t>+</m:t></m:r>" +
 						"<m:sSup><m:e><m:r><m:t>b</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath>"
 				) +
@@ -235,9 +235,9 @@ const BUILDERS: Readonly<Record<DocxFixtureName, () => Buffer>> = {
 					"<m:oMathPara><m:oMath><m:r><m:t>x=</m:t></m:r><m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f></m:oMath></m:oMathPara>"
 				)
 		}),
-	"w3-headers.docx": () =>
+	"docx-headers.docx": () =>
 		docx({
-			body: paragraph(run(DOCX_FIXTURE_TEXT["w3-headers.docx"])),
+			body: paragraph(run(DOCX_FIXTURE_TEXT["docx-headers.docx"])),
 			section:
 				'<w:sectPr><w:headerReference w:type="default" r:id="rId1"/><w:footerReference w:type="default" r:id="rId2"/>' +
 				SECTION.slice("<w:sectPr>".length),
@@ -246,13 +246,13 @@ const BUILDERS: Readonly<Record<DocxFixtureName, () => Buffer>> = {
 					name: "header1.xml",
 					type: "header",
 					relationship: "header",
-					xml: `<w:hdr ${NS}>${paragraph(run("W3 header text"))}</w:hdr>`
+					xml: `<w:hdr ${NS}>${paragraph(run("DOCX header text"))}</w:hdr>`
 				},
 				{
 					name: "footer1.xml",
 					type: "footer",
 					relationship: "footer",
-					xml: `<w:ftr ${NS}>${paragraph(run("W3 footer text"))}</w:ftr>`
+					xml: `<w:ftr ${NS}>${paragraph(run("DOCX footer text"))}</w:ftr>`
 				}
 			]
 		}),

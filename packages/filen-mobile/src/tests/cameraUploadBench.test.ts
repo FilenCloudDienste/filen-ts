@@ -831,7 +831,7 @@ describe.skipIf(!BENCH)("cameraUpload benchmark", () => {
 					resetSyncState()
 
 					// Steady-state device: md5 cache holds an entry per tree key, all
-					// verified — the #B4 prune loop scans all of them, deletes none.
+					// verified — the md5-cache prune loop scans all of them, deletes none.
 					for (const asset of fixture) {
 						const path = `/camera roll/${asset.filename.toLowerCase()}`
 

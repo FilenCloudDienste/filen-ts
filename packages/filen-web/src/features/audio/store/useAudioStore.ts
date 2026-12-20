@@ -160,7 +160,7 @@ function persistPrefs(): Promise<void> {
 	return kvSetJsonQuiet(PREFS_KV_KEY, { shuffleEnabled, loopMode }, "audio", "audio prefs")
 }
 
-// The desktop shell keeps a hidden window's page alive while audio plays or is about to (D14).
+// The desktop shell keeps a hidden window's page alive while audio plays or is about to.
 const desktop = desktopBridge()
 
 if (desktop !== undefined) {

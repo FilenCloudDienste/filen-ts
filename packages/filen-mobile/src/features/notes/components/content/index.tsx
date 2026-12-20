@@ -43,12 +43,12 @@ import { useChecklistHideCompleted } from "@/features/notes/checklistView"
 import ListEmpty from "@/components/ui/listEmpty"
 import Button from "@/components/ui/button"
 
-// #38/#13: the blocking loading overlay must show ONLY when there is nothing to render yet AND a
+// The blocking loading overlay must show ONLY when there is nothing to render yet AND a
 // fetch is genuinely in flight. The per-note query is deliberately disabled while offline or while
 // inflight content exists, so `isPending` stays true forever — gating on it alone spins an eternal
 // spinner. We therefore require BOTH (no string content yet) AND (fetching or pending). A history
 // view is always non-loading. Pure + exported so the standalone test mirrors the live component
-// instead of re-implementing a divergent copy of the formula (T5).
+// instead of re-implementing a divergent copy of the formula.
 export function computeNoteLoading({
 	history,
 	isFetching,
@@ -67,7 +67,7 @@ export function computeNoteLoading({
 	return typeof initialValue !== "string" && (isFetching || isPending)
 }
 
-// #13: a genuine server error renders the error/retry surface, never a blocking spinner. The error
+// A genuine server error renders the error/retry surface, never a blocking spinner. The error
 // surface is suppressed for a (read-only) history view.
 export function computeNoteFetchError({ history, isError }: { history: boolean; isError: boolean }): boolean {
 	return !history && isError
@@ -76,7 +76,7 @@ export function computeNoteFetchError({ history, isError }: { history: boolean; 
 // Fix B (data-safety): the note's content is UNAVAILABLE — never fetched, or aged out of the
 // query cache (a maxAge/gcTime TTL now evicts it), with no inflight draft — exactly when the frozen
 // editor seed is NOT a string. A genuinely empty note seeds "", not null/undefined; a history view
-// always carries its own content. Exported pure so the standalone test guards the invariant (T5),
+// always carries its own content. Exported pure so the standalone test guards the invariant,
 // and consumed at BOTH the write gate and the offline render branch: an unavailable note must never
 // render an EDITABLE EMPTY editor, because its first keystroke — or a single ungated checklist tap —
 // would push empty content over the real note on the next sync (silent data loss, especially offline
@@ -92,7 +92,7 @@ export function isNoteContentUnavailable({
 }
 
 /**
- * D3: base hash for a NEW editing session (no inflight entries yet) — the hash of the per-note
+ * Base hash for a NEW editing session (no inflight entries yet) — the hash of the per-note
  * content cache, which sync's post-push write keeps equal to the cloud content at every drain
  * boundary. Read at the instant the session starts (inside onValueChange), NOT maintained by a
  * render-keyed effect: the old sessionBaseHashRef only renewed when the editor-seed STRING
@@ -109,11 +109,11 @@ export function sessionBaseHashForNewSession(entries: InflightContent[string] | 
 	return typeof cachedContent === "string" ? hashNoteContent(cachedContent) : null
 }
 
-// M3: sync.flushToDisk never throws — persistence failure comes back as `false`
+// sync.flushToDisk never throws — persistence failure comes back as `false`
 // (sync-internal callers ignore it; their next pass re-flushes). HERE it must surface:
 // a failed SQLite write means the edit the user just typed survives in memory only and
 // would die with the process, with zero signal otherwise. Exported so the test exercises
-// the live helper (T5 pattern). Callers still proceed to schedule the push — getting the
+// the live helper. Callers still proceed to schedule the push — getting the
 // edit to the server is the best remaining chance of not losing it.
 export async function flushInflightContentWithAlert(): Promise<void> {
 	const flushed = await sync.flushToDisk(useNotesInflightStore.getState().inflightContent)
@@ -133,7 +133,7 @@ const Loading = ({ children, loading, noteType }: { children: React.ReactNode; l
 		<View className="flex-1">
 			{showLoader && (
 				<AnimatedView
-					// #38 fix: the loading overlay must never intercept touches. Before, the
+					// The loading overlay must never intercept touches. Before, the
 					// absolute inset-0 overlay sat on top of the editor and (in the inflight
 					// case, where content is already rendered behind it) swallowed taps. The
 					// spinner is purely informational, so it stays non-interactive.
@@ -232,7 +232,7 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 	// / DOM prop churn → focus + cursor loss on every keystroke). So the seed recomputes
 	// ONLY on a real reseed event: a different note or a completed fetch (dataUpdatedAt —
 	// the same signal that drives the TextEditor remount key). Sources are read
-	// NON-reactively inside, freshest first (#38 semantics preserved): unsynced inflight
+	// NON-reactively inside, freshest first: unsynced inflight
 	// edit wins (cold open with a restored queue must never paint stale pre-edit content)
 	// → per-note content cache (kept truthful by sync's post-push write, so a reseed after
 	// a drain paints exactly what was typed). When none of these has content — never fetched,
@@ -253,12 +253,12 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 		initialValue
 	})
 
-	// #38 fix: decouple loading from the deliberately-disabled query. The query is
+	// Decouple loading from the deliberately-disabled query. The query is
 	// disabled while offline or while inflight content exists (enabled gate below),
 	// so it never resolves and `isPending` stays true forever — the old derivation
 	// spun an eternal spinner. Now we only show the loader when we have NOTHING to
 	// render yet (no inflight, no server, no list content) AND a fetch is genuinely
-	// in flight. #13 fix preserved: a genuine server error renders the retry state
+	// in flight. A genuine server error renders the retry state
 	// (see fetchError below), not an eternal blocking spinner.
 	const loading = computeNoteLoading({
 		history: Boolean(history),
@@ -277,7 +277,7 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 	const hasWriteAccess = !history && hasNoteWriteAccess(note, stringifiedClient?.userId)
 
 	const onValueChange = async (value: string) => {
-		// #40 fix (defense-in-depth): never write to the inflight store for a
+		// Defense-in-depth: never write to the inflight store for a
 		// history view or a read-only note. Persisting a read-only edit would push
 		// it to sync, where notes.setContent is rejected server-side and never
 		// drains the inflight entry — permanently disabling this note's content
@@ -288,7 +288,7 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 
 		const now = Date.now()
 
-		// D3: stamp a NEW session's base from the content cache at this exact instant (see
+		// Stamp a NEW session's base from the content cache at this exact instant (see
 		// sessionBaseHashForNewSession). Synchronous read-then-set is race-free on the JS thread.
 		const sessionBaseHash = sessionBaseHashForNewSession(
 			getInflightContentForNote(note.uuid),
@@ -299,7 +299,7 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 
 		useNotesInflightStore.getState().setInflightContent(prev => ({
 			...prev,
-			// M1: per-note monotonic timestamp + D3: session base hash — see buildInflightEntries.
+			// Per-note monotonic timestamp + session base hash — see buildInflightEntries.
 			[note.uuid]: buildInflightEntries({
 				previous: prev[note.uuid],
 				note,
@@ -309,7 +309,7 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 			})
 		}))
 
-		// M3: alerts when the SQLite write fails (the edit is memory-only) but never bails —
+		// Alerts when the SQLite write fails (the edit is memory-only) but never bails —
 		// the debounced push below is the best remaining chance of preserving it.
 		await flushInflightContentWithAlert()
 
@@ -655,7 +655,7 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 			{note.noteType === NoteType.Checklist ? (
 				<Checklist
 					// Needs a key to reset the editor when the note changes.
-					// #38 fix: this key stays STABLE across the inflight window — while
+					// This key stays STABLE across the inflight window — while
 					// inflight content exists the per-note query is disabled (enabled gate
 					// above) so `dataUpdatedAt` never advances, so the editor is not
 					// remounted mid-edit. It only changes when a fresh fetch completes
@@ -671,7 +671,7 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 			) : (
 				<TextEditor
 					// Needs a key to reset the editor when the note changes, somehow expo-dom compontents does not update the state properly.
-					// #38 fix: this key stays STABLE across the inflight window — while
+					// This key stays STABLE across the inflight window — while
 					// inflight content exists the per-note query is disabled (enabled gate
 					// above) so `dataUpdatedAt` never advances, so the editor is not
 					// remounted mid-edit. It only changes when a fresh fetch completes

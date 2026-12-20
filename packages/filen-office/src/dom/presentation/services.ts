@@ -44,7 +44,7 @@ export interface PresentationRealm {
 	readonly canvas: RealmCanvas
 }
 
-// Decoded pixels allowed per picture (§ hostile-input budgets: 50 M).
+// Decoded pixels allowed per picture (the hostile-input media limit: 50 M).
 export const MAX_DECODED_PIXELS = MEDIA_LIMITS.decodedPixels
 // A canvas side the raster path makes at most (browsers cap 2D canvases near 16k and 268 M pixels).
 export const MAX_CANVAS_SIDE = 8192

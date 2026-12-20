@@ -9,7 +9,7 @@ import {
 	type ReaderTarget
 } from "@/features/archive/lib/archiveReaders"
 
-// The page's nested readers (W6 §6.1 A): one inside another's entry opens through its parent's reader, holds the
+// The page's nested readers: one inside another's entry opens through its parent's reader, holds the
 // parent open while it is, and nests three deep at most.
 
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: {} }))

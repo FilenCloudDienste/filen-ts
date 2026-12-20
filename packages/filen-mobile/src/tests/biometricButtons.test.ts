@@ -61,7 +61,7 @@ beforeEach(() => {
 })
 
 // ────────────────────────────────────────────────────────────────────────────
-// enableBiometric — finding #70 branches
+// enableBiometric branches
 // ────────────────────────────────────────────────────────────────────────────
 describe("enableBiometric", () => {
 	// Shared args used by most tests.  fileProviderEnabled defaults to false.
@@ -141,7 +141,7 @@ describe("enableBiometric", () => {
 			expect(mockSetBiometric).not.toHaveBeenCalled()
 		})
 
-		// ── #53 fix: provider teardown deferred until password validated ──────
+		// ── provider teardown deferred until password validated ──────
 
 		it("does not call fileProvider.disable() when password step is cancelled after confirming warning", async () => {
 			// User confirms the warning but then cancels the fallback-password prompt.

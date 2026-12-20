@@ -149,7 +149,7 @@ function makePlaylist(files: PlaylistWithItems["files"] = [fakeFile]): PlaylistW
 }
 
 // ---------------------------------------------------------------------------
-// Tests — BUG #49 (offline gating), migrated to the Menu contract:
+// Tests — offline gating, migrated to the Menu contract:
 // the builders now return MenuButton[] where offline gating is declared via
 // requiresOnline:true (resolved to disabled by MenuInner.applyOfflineGate)
 // instead of an inline disabled:!isOnline computed from a builder param.

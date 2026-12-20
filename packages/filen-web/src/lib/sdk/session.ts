@@ -47,7 +47,7 @@ async function finishSignOutBeforeSignIn(): Promise<void> {
 }
 
 // On desktop the session lives only in the shell's keychain-backed vault, never in web storage; the same envelope
-// string crosses the bridge. The browser stores it PLAIN in kv, by decision: a best-effort WebCrypto wrap buys no
+// string crosses the bridge. The browser stores it PLAIN in kv, deliberately: a best-effort WebCrypto wrap buys no
 // real protection (the unwrap key would have to live beside it), so XSS defense is the CSP, not a storage trick.
 // The blob is secret-equivalent regardless — never log it, never put it in an error/trace. Every session write and
 // delete goes through these two, so the splash's signed-in hint follows them here.

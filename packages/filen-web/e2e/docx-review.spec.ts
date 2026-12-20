@@ -98,10 +98,10 @@ test("comments: composed, replied to and resolved in the margin", async ({ page 
 	const cspViolations = trackCspViolations(page)
 
 	await withScratchDirectory(page, "docx-review-comments", async ({ listbox, runId }) => {
-		const name = await upload(page, listbox, runId, "w3-comments.docx")
+		const name = await upload(page, listbox, runId, "docx-comments.docx")
 		const balloons = page.locator("article[data-balloon^='c:']")
 
-		await openDocument(page, listbox, name, DOCX_FIXTURE_TEXT["w3-comments.docx"])
+		await openDocument(page, listbox, name, DOCX_FIXTURE_TEXT["docx-comments.docx"])
 		await expect(balloons).toHaveCount(1)
 		await expect(balloons.first()).toContainText("A fixture comment.")
 
@@ -139,9 +139,9 @@ test("comments: composed, replied to and resolved in the margin", async ({ page 
 test.describe("without room for balloons", () => {
 	test("comments open from their marker and are composed in a popover", async ({ page }) => {
 		await withScratchDirectory(page, "docx-review-narrow", async ({ listbox, runId }) => {
-			const name = await upload(page, listbox, runId, "w3-comments.docx")
+			const name = await upload(page, listbox, runId, "docx-comments.docx")
 
-			await openDocument(page, listbox, name, DOCX_FIXTURE_TEXT["w3-comments.docx"], NARROW)
+			await openDocument(page, listbox, name, DOCX_FIXTURE_TEXT["docx-comments.docx"], NARROW)
 			await expect(page.locator("article[data-balloon]")).toHaveCount(0)
 			const marker = page.getByRole("button", { name: new RegExp(`^Comment by `) }).first()
 
@@ -175,9 +175,9 @@ test.describe("without room for balloons", () => {
 
 test("track changes: switched on, typing recorded, changes accepted and rejected", async ({ page }) => {
 	await withScratchDirectory(page, "docx-review-track", async ({ listbox, runId }) => {
-		const name = await upload(page, listbox, runId, "w3-tracked.docx")
+		const name = await upload(page, listbox, runId, "docx-tracked.docx")
 
-		await openDocument(page, listbox, name, DOCX_FIXTURE_TEXT["w3-tracked.docx"])
+		await openDocument(page, listbox, name, DOCX_FIXTURE_TEXT["docx-tracked.docx"])
 		await trackChanges(page)
 
 		// Typed while tracking: an insertion the change card names.
@@ -187,7 +187,7 @@ test("track changes: switched on, typing recorded, changes accepted and rejected
 		await expect(pageText(page, "Typed while tracking")).toBeVisible()
 
 		// From the start of the first paragraph, the next change is the fixture's insertion: its card accepts it.
-		await pageText(page, DOCX_FIXTURE_TEXT["w3-tracked.docx"]).click()
+		await pageText(page, DOCX_FIXTURE_TEXT["docx-tracked.docx"]).click()
 		await page.keyboard.press("Home")
 		await review(page, preview.previewDocxRibbonChanges, preview.previewDocxNextChange)
 
@@ -215,9 +215,9 @@ test("IME composition while tracking is one tracked insertion (Chromium)", async
 	test.skip(browserName !== "chromium", "CDP input is Chromium's")
 
 	await withScratchDirectory(page, "docx-review-ime", async ({ listbox, runId }) => {
-		const name = await upload(page, listbox, runId, "w3-tracked.docx")
+		const name = await upload(page, listbox, runId, "docx-tracked.docx")
 
-		await openDocument(page, listbox, name, DOCX_FIXTURE_TEXT["w3-tracked.docx"])
+		await openDocument(page, listbox, name, DOCX_FIXTURE_TEXT["docx-tracked.docx"])
 		await trackChanges(page)
 		await pageText(page, "An untracked paragraph.").click()
 		await page.keyboard.press("End")

@@ -7,7 +7,7 @@
  * decrypted name into a single string (`base + rawPath`) skips it, so names containing
  * `[ ] ^ |` (and friends) reach the native layer raw and every stat misses — the
  * on-device symptom is "Missing on disk after sync: …" for any such filename
- * (regression 2026-06-11, originally fixed in f855d5d).
+ * (regression, originally fixed in f855d5d).
  *
  * Uses the encoding-faithful strict mock (@/tests/mocks/strictUriExpoFileSystem), which
  * keys its backing store by the fully-encoded uri exactly like the native layer does —

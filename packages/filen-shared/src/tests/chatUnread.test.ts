@@ -46,11 +46,10 @@ function chat(overrides: Partial<UnreadChat> = {}): UnreadChat {
 }
 
 describe("isMessageUnreadCore", () => {
-	it("userId === undefined is NOT unread (settled behaviour — web's guard wins)", () => {
-		// The two mobile sources this batch folds in both asserted `true` here (mobile's own predicate
-		// had no undefined-userId guard). That is a deliberate INVERSION, not a port: the shared core
-		// settles on web's `userId === undefined ⇒ false` guard, since mobile's only caller already
-		// passes `?? 0n` and never actually hits this branch.
+	it("userId === undefined is NOT unread (web's guard wins)", () => {
+		// Mobile's former tests asserted `true` here (mobile's own predicate had no undefined-userId
+		// guard). The shared core deliberately inverts that and follows web's `userId === undefined ⇒ false`
+		// guard, since mobile's only caller already passes `?? 0n` and never hits this branch.
 		expect(isMessageUnreadCore(message(), chat(), undefined, NEVER_BLOCKED)).toBe(false)
 	})
 

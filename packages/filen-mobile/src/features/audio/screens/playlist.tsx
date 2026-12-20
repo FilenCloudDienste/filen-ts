@@ -48,7 +48,7 @@ export function Playlist() {
 
 	// Stale-selection purge: a refetch (e.g. pull-to-refresh) can drop a track that was removed
 	// remotely while it's still selected. Intersect the selection against the freshest track list
-	// by uuid so the header count and any bulk action don't target a phantom (#AU-15). Declared
+	// by uuid so the header count and any bulk action don't target a phantom. Declared
 	// before the early return below to keep hook order stable.
 	useEffect(() => {
 		if (!trackFiles) {

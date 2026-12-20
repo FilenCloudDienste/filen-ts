@@ -117,7 +117,7 @@ const Drive = () => {
 
 	const searchActive = searchQuery.trim().length > 0
 
-	// #26 — use retained data unconditionally (stale-while-error); status "error"
+	// Use retained data unconditionally (stale-while-error); status "error"
 	// with prior data keeps the listing visible instead of flipping to "empty".
 	const sortedSource = useSortedDriveItems({
 		items: isCacheSearch ? searchResults : driveItemsQuery.data,
@@ -494,7 +494,7 @@ const Drive = () => {
 									)
 								}
 
-								// #26 — distinguish a query error with no retained data (show
+								// Distinguish a query error with no retained data (show
 								// error + retry) from a genuinely empty directory (existing empty
 								// state). When data was retained through the error, items.length
 								// will be > 0 and this component is not rendered at all.

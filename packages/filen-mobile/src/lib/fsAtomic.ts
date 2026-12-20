@@ -18,8 +18,8 @@ import logger from "@/lib/logger"
  * the CONSUMER self-healing a missing destination — the offline index is rebuilt from the per-dir
  * metas (`updateIndex`), a missing tree `.filenmeta` is repaired by `healBrokenTrees`, and
  * fileCache/audioCache rebuild their index by re-listing. A genuinely atomic replace would need a
- * native shim (iOS `replaceItemAt`, Android `Files.move(..., ATOMIC_MOVE)`) — deferred by decision
- * (the consumers self-heal; see OF-03).
+ * native shim (iOS `replaceItemAt`, Android `Files.move(..., ATOMIC_MOVE)`) — not used
+ * because the consumers self-heal.
  *
  * Lives in lib (not a feature) because it is shared infrastructure: offline storage, the file cache,
  * and the audio metadata cache all write their on-disk indexes/sidecars through it.

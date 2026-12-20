@@ -422,7 +422,7 @@ describe("offlineSync — normal trees (own cloud)", () => {
 		expect(syncErrors()[0]?.topLevelUuid).toBe("tree-1")
 	})
 
-	// One-level trash containment (A1): trashed dirs vanish from listings but getDirOptional keeps
+	// One-level trash containment: trashed dirs vanish from listings but getDirOptional keeps
 	// resolving their CHILDREN as alive with a normal Uuid parent-tag — only the parent dir's own
 	// parent-tag reveals the trash. Without the gate such trees were kept (and reconciled) forever.
 	it("6b. alive tree whose CONTAINING directory is trashed → removeItem, no reconcile, no meta update", async () => {
@@ -754,7 +754,7 @@ describe("offlineSync — standalone files", () => {
 		expect(vi.mocked(offline.removeItem)).not.toHaveBeenCalled()
 	})
 
-	// Pass modes (design §4.2): the standalone heal stat is disk verification — THOROUGH (manual)
+	// Pass modes: the standalone heal stat is disk verification — THOROUGH (manual)
 	// passes only. Tests 9/9b above pin that it runs on manual; this pins that an automatic pass
 	// skips it entirely while the listing-driven decisions (rename here) still apply.
 	it("9c. AUTOMATIC pass skips the standalone heal stat (no getLocalFile, no redownload for a missing-on-disk file); listing-driven rename still applies", async () => {
@@ -1014,7 +1014,7 @@ describe("offlineSync — standalone files", () => {
 		expect(renameArgs.parent.inner[0].inner[0].uuid).toBe("parent-other")
 	})
 
-	// One-level trash containment (A1): a file moved INTO a directory that itself sits in trash
+	// One-level trash containment: a file moved INTO a directory that itself sits in trash
 	// must be removed like any trashed item — re-anchoring it to a trash-contained parent would
 	// keep the copy (and the re-anchor) forever.
 	it("11b. moved standalone whose NEW parent is trash-contained → removeItem, NOT re-anchored", async () => {
@@ -1305,7 +1305,7 @@ describe("offlineSync — gates & coalescing", () => {
 		expect(vi.mocked(offline.listFiles)).toHaveBeenCalledTimes(2)
 	})
 
-	// Documented coalescing trade (design §4.2 / offlineSync.ts): a manual sync() arriving while
+	// Documented coalescing trade (offlineSync.ts): a manual sync() arriving while
 	// an AUTO pass is in flight JOINS that index-only pass — no queued second pass, no mid-flight
 	// thorough upgrade. The user's next explicit trigger gets its own thorough pass.
 	it("17b. a MANUAL sync joining an in-flight AUTO pass awaits it WITHOUT upgrading it to thorough (one pass, thorough: false)", async () => {
@@ -1581,7 +1581,7 @@ describe("offlineSync — gates & coalescing", () => {
 
 describe("offlineSync — broken standalone metas", () => {
 	// makeRemoteFile defaults to size 100n — dataFileSize: 100 is the RIGHT-size case, so the
-	// cheap meta rewrite is allowed to bless the existing bytes (A2).
+	// cheap meta rewrite is allowed to bless the existing bytes.
 	it("19. own-cloud alive WITH right-size data file → renameStandaloneFile rebuild; undefined → removeStandaloneDirectory", async () => {
 		vi.mocked(offline.listBrokenStandaloneUuids).mockResolvedValue([
 			{
@@ -1684,7 +1684,7 @@ describe("offlineSync — broken standalone metas", () => {
 		expect(syncErrors()).toEqual([])
 	})
 
-	// A2 — the heal must not bless wrong-size bytes: a meta rewrite around a partial/stale data
+	// The heal must not bless wrong-size bytes: a meta rewrite around a partial/stale data
 	// file would commit a standalone whose bytes never matched the remote meta.
 	it("19d. broken dir with data file at the WRONG size → redownloadStandaloneFile, NOT rename-bless", async () => {
 		vi.mocked(offline.listBrokenStandaloneUuids).mockResolvedValue([
@@ -1710,7 +1710,7 @@ describe("offlineSync — broken standalone metas", () => {
 		expect(syncErrors()).toEqual([])
 	})
 
-	// A1 — one-level trash containment also applies to the broken-standalone rebuild: a parent dir
+	// One-level trash containment also applies to the broken-standalone rebuild: a parent dir
 	// that itself sits in trash means the file is trash-contained — remove the leftover dir
 	// instead of rebuilding a meta anchored inside trash.
 	it("19e. broken dir whose resolved parent is trash-contained → removeStandaloneDirectory, no rebuild", async () => {
@@ -1834,7 +1834,7 @@ describe("offlineSync — broken tree metas", () => {
 		expect(syncErrors()[0]?.topLevelUuid).toBe("broken-tree")
 	})
 
-	// A1 — one-level trash containment for the broken-tree rebuild: rebuilding a tree whose parent
+	// One-level trash containment for the broken-tree rebuild: rebuilding a tree whose parent
 	// dir sits in trash would re-download bytes for a trashed tree every pass.
 	it("20d. broken tree whose resolved parent is trash-contained → removeTreeDirectory, no reconcile", async () => {
 		vi.mocked(offline.listBrokenTreeUuids).mockResolvedValue(["broken-tree"])
@@ -1859,7 +1859,7 @@ describe("offlineSync — broken tree metas", () => {
 	})
 })
 
-describe("offlineSync — pass modes (manual ⟹ thorough, design §4.2)", () => {
+describe("offlineSync — pass modes (manual ⟹ thorough)", () => {
 	// Drives all three reconcileTree call sites in one pass: a normal own-cloud tree, a shared
 	// (listed) tree, and a broken-meta tree heal.
 	function givenAllThreeTreeKinds(): void {

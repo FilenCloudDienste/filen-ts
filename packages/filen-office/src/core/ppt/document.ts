@@ -617,7 +617,7 @@ function readShowInfo(file: PptFile, atom: PptRecord | undefined): PptShowInfo |
 	}
 }
 
-// §2.4.1 DocumentContainer, through the persist directory (§3.3 Part 2).
+// §2.4.1 DocumentContainer, through the persist directory ([MS-PPT] §2.1.2 Part 2).
 export function readDocument(file: PptFile): PptDocument {
 	const container = persistRecord(file, file.directory.current.docPersistIdRef, RT.document)
 	const records = kids(file, container)

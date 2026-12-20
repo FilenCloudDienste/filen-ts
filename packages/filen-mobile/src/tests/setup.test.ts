@@ -365,7 +365,7 @@ describe("setup.setup", () => {
 		await expect(setup.setup()).rejects.toThrow("sqlite exploded")
 	})
 
-	// #184 — the setup mutex is always returned, even when the inner callback throws.
+	// The setup mutex is always returned, even when the inner callback throws.
 	it("releases the setup mutex even when the inner callback rejects", async () => {
 		const boom = new Error("init failed")
 		mockSecureStore.init.mockRejectedValue(boom)

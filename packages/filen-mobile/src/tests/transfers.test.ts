@@ -447,7 +447,7 @@ describe("Transfers", () => {
 			})
 
 			it("epoch-0 created/modified survive to the SDK uploadFile params as 0n (null-guard, not falsy-drop)", async () => {
-				// REGRESSION (#B7): `created ? BigInt(created) : undefined` dropped a valid
+				// REGRESSION: `created ? BigInt(created) : undefined` dropped a valid
 				// epoch-0 timestamp to undefined, letting the server assign its own created
 				// and breaking camera upload's dedup identity for both-null-timestamp assets.
 				const file = new FsFile("file:///document/test.txt")
@@ -543,7 +543,7 @@ describe("Transfers", () => {
 				expect(wrapped.value.uniffiDestroy).toHaveBeenCalledTimes(1)
 			})
 
-			// TC-08: wrapAbortSignalForSdk allocates a uniffi ManagedAbortController that can throw under
+			// wrapAbortSignalForSdk allocates a uniffi ManagedAbortController that can throw under
 			// memory pressure. The disposal defer() must be armed BEFORE that allocation, so an early throw
 			// still frees the composite PauseSignal/AbortSignal handles created outside the run() block.
 			it("disposes the composite signals even when wrapAbortSignalForSdk throws before the SDK call (no handle leak on early throw)", async () => {
@@ -855,7 +855,7 @@ describe("Transfers", () => {
 				expect(thumbnails.generateFromLocalFile).not.toHaveBeenCalled()
 			})
 
-			// TC-02: the post-upload thumbnail runs AFTER the upload's run() block, whose finally already
+			// The post-upload thumbnail runs AFTER the upload's run() block, whose finally already
 			// disposed the upload composite — passing that disposed composite would yield an uncancellable
 			// signal. The fix builds a FRESH composite (a SECOND createCompositeAbortSignal call) for the
 			// thumbnail and disposes it after the work settles. Assert the thumbnail gets the live composite,
@@ -1129,7 +1129,7 @@ describe("Transfers", () => {
 				).rejects.toThrow("Local directory does not exist")
 			})
 
-			// TC-08: same as the file branch — the disposal defer() must be armed before the fallible
+			// Same as the file branch — the disposal defer() must be armed before the fallible
 			// wrapAbortSignalForSdk allocation so an early throw cannot leak the composite handles.
 			it("disposes the composite signals even when wrapAbortSignalForSdk throws before the SDK call (directory branch)", async () => {
 				const dir = new FsDirectory("file:///document/testdir")
@@ -1511,7 +1511,7 @@ describe("Transfers", () => {
 				// Mirrors the offline standalone self-heal: the destination IS the offline file's own
 				// path, which is exactly what fileCache.get() resolves to. Without bypassCache the
 				// shortcut deletes the destination then copies the now-deleted file onto itself,
-				// destroying the bytes (TC-04). bypassCache must skip the shortcut and do a real download.
+				// destroying the bytes. bypassCache must skip the shortcut and do a real download.
 				const dest = new FsFile("file:///offline/files/uuid/name.txt")
 				fs.set(dest.uri, new Uint8Array([1, 2, 3]))
 				const item = makeFileItem("file-uuid")
@@ -1695,7 +1695,7 @@ describe("Transfers", () => {
 				expect(result).toEqual({ errors: [], scanErrors: [] })
 			})
 
-			// TC-08: directory-download branch — the disposal defer() must be armed before the fallible
+			// Directory-download branch — the disposal defer() must be armed before the fallible
 			// wrapAbortSignalForSdk allocation so an early throw cannot leak the composite handles.
 			it("disposes the composite signals even when wrapAbortSignalForSdk throws before the SDK call (directory download branch)", async () => {
 				const dest = new FsDirectory("file:///document/destdir")
@@ -1945,10 +1945,10 @@ describe("Transfers", () => {
 				expect(finalEntry).toBeUndefined()
 			})
 
-			// TC-06: a cache miss on the parent's share context is NO LONGER a hard failure when the item
+			// A cache miss on the parent's share context is NO LONGER a hard failure when the item
 			// itself carries its sharingRole (the listing path stamps the parent's role onto the child). The
 			// download recovers using item.data.sharingRole instead of throwing.
-			it("falls back to the item's own sharingRole when the parent share context is not cached (TC-06)", async () => {
+			it("falls back to the item's own sharingRole when the parent share context is not cached", async () => {
 				const dest = new FsDirectory("file:///document/destdir")
 				const sharedDirItem = {
 					type: "sharedDirectory" as const,
@@ -1985,9 +1985,9 @@ describe("Transfers", () => {
 				expect(sharedCtx.dir.inner[0]).toBe(sharedDirItem.data)
 			})
 
-			// TC-06: only when NEITHER the cached parent NOR the item carries a share context do we still
+			// Only when NEITHER the cached parent NOR the item carries a share context do we still
 			// throw — with a clearer, retryable message (open the shared dir once, then retry).
-			it("throws a clearer retryable error when neither the cache nor the item carries the share context (TC-06)", async () => {
+			it("throws a clearer retryable error when neither the cache nor the item carries the share context", async () => {
 				const dest = new FsDirectory("file:///document/destdir")
 				const sharedDirItem = {
 					type: "sharedDirectory" as const,
@@ -2033,7 +2033,7 @@ describe("Transfers", () => {
 				expect(result).not.toBeNull()
 			})
 
-			// Regression (#25): a sharedDirectory (non-root) download must target the CHILD directory itself
+			// Regression: a sharedDirectory (non-root) download must target the CHILD directory itself
 			// (item.data), borrowing only the shareInfo from the cached parent — NOT the parent's whole
 			// AnySharedDirWithContext, which would download the parent's (larger) tree.
 			it("targets the child directory (item.data), not the parent, for a sharedDirectory download", async () => {
@@ -2087,7 +2087,7 @@ describe("Transfers", () => {
 		})
 	})
 
-	// TC-09: pauseAll()/resumeAll() must iterate the live transfers' PER-TRANSFER signals, NOT toggle
+	// pauseAll()/resumeAll() must iterate the live transfers' PER-TRANSFER signals, NOT toggle
 	// the global signal. Each transfer's SDK pause state is the composite of (global, per-transfer) and
 	// the store `paused` flag is flipped from both inputs; driving the global input alone leaves the
 	// store flag and the composite incoherent (a later per-row resume reports "running" while the SDK
@@ -2148,7 +2148,7 @@ describe("Transfers", () => {
 		})
 	})
 
-	// C1 settle honesty: a directory transfer that RESOLVES while having accumulated per-entry
+	// Settle honesty: a directory transfer that RESOLVES while having accumulated per-entry
 	// errors (via the SDK error callbacks) must settle as "completedWithErrors", not "succeeded" —
 	// and a clean resolution stays "succeeded" with errorCount 0.
 	describe("settle honesty (completedWithErrors)", () => {

@@ -14,7 +14,7 @@ import { outlookMessage } from "@/tests/fixtures/outlookMessage"
 import { cfbBytes } from "@filen/office/core/cfb"
 import { storageEntries } from "@filen/office/testing/msg"
 
-// A message (E1): its headers, its HTML sanitized with its remote content counted and its inline pictures resolved,
+// A message: its headers, its HTML sanitized with its remote content counted and its inline pictures resolved,
 // its text and source; attachments listed (inline pictures not), opened in place and back.
 
 const { downloads, linkSaveAsks } = vi.hoisted(() => ({

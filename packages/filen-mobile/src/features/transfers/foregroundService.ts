@@ -225,7 +225,7 @@ class ForegroundService {
 	}
 
 	// Whether the foreground-service notification is currently displayed. Used by the host to retry
-	// start() when the app returns to the foreground after a background-start was rejected (TC-10):
+	// start() when the app returns to the foreground after a background-start was rejected:
 	// on Android 12+ starting a foreground service from the background throws, so start() rejects and
 	// `running` stays false — the host re-attempts once it is foreground (where the start is allowed).
 	public isRunning(): boolean {

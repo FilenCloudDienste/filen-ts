@@ -430,7 +430,7 @@ describe("sortItems", () => {
 		}
 	})
 
-	it("equal-key ties at scale resolve deterministically through the uuid chain, independent of input order (#49)", () => {
+	it("equal-key ties at scale resolve deterministically through the uuid chain, independent of input order", () => {
 		const items: FakeItem[] = []
 
 		for (let i = 0; i < 400; i++) {
@@ -438,7 +438,7 @@ describe("sortItems", () => {
 		}
 
 		// Equal keys must NOT fall through to input order — the input is raw query data whose
-		// order is not stable across refetches (#49). The tiebreak chain ends at the uuid, so any
+		// order is not stable across refetches. The tiebreak chain ends at the uuid, so any
 		// input permutation produces the same output, and desc is the exact reverse of asc.
 		const asc = uuids(sortItems(items, nameAsc, accessors))
 		const desc = uuids(sortItems(items, nameDesc, accessors))

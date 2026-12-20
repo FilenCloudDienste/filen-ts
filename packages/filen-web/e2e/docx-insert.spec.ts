@@ -94,7 +94,7 @@ async function dispatchFile(
 }
 
 test("inserts pictures from this device, the clipboard, a drop and the drive; refuses one over 25 MB", async ({ page, browserName }) => {
-	await openDocument(page, "w3-headers.docx")
+	await openDocument(page, "docx-headers.docx")
 	const pictures = page.locator(".fo-docx-page image")
 
 	await caretAtEnd(page)
@@ -105,14 +105,14 @@ test("inserts pictures from this device, the clipboard, a drop and the drive; re
 	const chooser = page.waitForEvent("filechooser")
 
 	await insertFrom(page, INSERT, ILLUSTRATIONS, preview.previewDocxInsertPicture, preview.previewDocxPictureFromDevice)
-	await (await chooser).setFiles({ name: "w3-picture.svg", mimeType: "image/svg+xml", buffer: svgPictureBytes() })
+	await (await chooser).setFiles({ name: "docx-picture.svg", mimeType: "image/svg+xml", buffer: svgPictureBytes() })
 	await expect(pictures).toHaveCount(before + 1, { timeout: LAZY_VIEWER_TIMEOUT_MS })
 
 	// Over 25 MB: refused from its size.
 	const large = page.waitForEvent("filechooser")
 
 	await insertFrom(page, INSERT, ILLUSTRATIONS, preview.previewDocxInsertPicture, preview.previewDocxPictureFromDevice)
-	await (await large).setFiles({ name: "w3-picture-large.png", mimeType: "image/png", buffer: largePictureBytes() })
+	await (await large).setFiles({ name: "docx-picture-large.png", mimeType: "image/png", buffer: largePictureBytes() })
 	await expect(page.getByText(preview.previewDocxPictureTooLarge)).toBeVisible()
 	await expect(pictures).toHaveCount(before + 1)
 
@@ -122,14 +122,14 @@ test("inserts pictures from this device, the clipboard, a drop and the drive; re
 	// tests cover the paste path there).
 	if (browserName !== "firefox") {
 		await caretAtEnd(page)
-		await dispatchFile(page, ".fo-docx-page", ["paste"], { name: "w3-picture.webp", type: "image/webp", bytes: webpPictureBytes() })
+		await dispatchFile(page, ".fo-docx-page", ["paste"], { name: "docx-picture.webp", type: "image/webp", bytes: webpPictureBytes() })
 		inserted++
 		await expect(pictures).toHaveCount(before + inserted, { timeout: LAZY_VIEWER_TIMEOUT_MS })
 	}
 
 	// A drop at a point on the page.
 	await dispatchFile(page, ".fo-docx-page", ["dragover", "drop"], {
-		name: "w3-picture.svg",
+		name: "docx-picture.svg",
 		type: "image/svg+xml",
 		bytes: svgPictureBytes()
 	})
@@ -143,13 +143,13 @@ test("inserts pictures from this device, the clipboard, a drop and the drive; re
 
 	await picker.getByRole("button", { name: readFixtureManifest().fixtureRoot }).click()
 	await picker.getByRole("button", { name: "docx-pictures" }).click()
-	await picker.getByRole("button", { name: "w3-picture.webp" }).click()
+	await picker.getByRole("button", { name: "docx-picture.webp" }).click()
 	await expect(picker).toHaveCount(0, { timeout: LAZY_VIEWER_TIMEOUT_MS })
 	await expect(pictures).toHaveCount(before + inserted + 1, { timeout: LAZY_VIEWER_TIMEOUT_MS })
 })
 
 test("inserts a table of contents and updates the document's from its chip", async ({ page }) => {
-	await openDocument(page, "w3-toc.docx")
+	await openDocument(page, "docx-toc.docx")
 	const pages = page.locator(".fo-docx-page")
 
 	// The document's table, empty until updated.
@@ -172,7 +172,7 @@ test("inserts a table of contents and updates the document's from its chip", asy
 })
 
 test("inserts a link and a footnote", async ({ page }) => {
-	await openDocument(page, "w3-headers.docx")
+	await openDocument(page, "docx-headers.docx")
 	const pages = page.locator(".fo-docx-page")
 
 	await caretAtEnd(page)

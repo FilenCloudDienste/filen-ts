@@ -53,7 +53,7 @@ vi.mock("@filen/shared", async () => {
 
 	return {
 		...sharedMock,
-		// The real Semaphore replaces the shared no-op so the staging bound (#B5) actually blocks.
+		// The real Semaphore replaces the shared no-op so the staging bound actually blocks.
 		Semaphore: actual.Semaphore,
 		fastLocaleCompare: (a: string, b: string) => a.localeCompare(b)
 	}
@@ -148,7 +148,7 @@ import { currentMediaGeneration, commitMediaWatermark } from "@/modules/filen-me
 import { mockFileHash, blake3BytesForContent, blake3HexForContent, fileHashImplementation } from "@/tests/mocks/reactNativeFileHash"
 import * as FileSystem from "expo-file-system"
 
-// #103 — capture the constructor-registered subscription in beforeAll (after module
+// Capture the constructor-registered subscription in beforeAll (after module
 // evaluation is complete) so the snapshot is not empty when mock-hoisting or
 // lazy-initialisation order changes.
 let configSubscription: Parameters<typeof secureStore.subscribeKey> | undefined
@@ -268,7 +268,7 @@ beforeEach(() => {
 	setupDefaultMocks()
 })
 
-// BG-05: cameraUpload.sync() coalesces back-to-back AUTO triggers within AUTO_SYNC_MIN_INTERVAL_MS.
+// cameraUpload.sync() coalesces back-to-back AUTO triggers within AUTO_SYNC_MIN_INTERVAL_MS.
 // Tests that drive several passes in one test model SEPARATE trigger occasions (a retry on a later
 // reconnect/foreground, ≥60s apart), so they clear the min-interval stamp before each subsequent pass.
 function resetSyncInterval(): void {
@@ -2157,12 +2157,12 @@ describe("sync flow", () => {
 		expect(transfers.upload).toHaveBeenCalledWith(expect.objectContaining({ background: true }))
 	})
 
-	// ─── Audit B4 (2026-06-11): persisted background-abort counter ────────────────
+	// ─── Persisted background-abort counter ────────────────
 	// A budget/expiration abort never reaches the in-memory failure counter (cancel()
 	// clears it, and each background run may be a fresh process) — without persistence,
 	// an asset that can never finish inside the OS window is re-picked every run forever.
 
-	it("B4: a background run skips an asset with >= 2 persisted budget-aborts and picks the next delta", async () => {
+	it("a background run skips an asset with >= 2 persisted budget-aborts and picks the next delta", async () => {
 		setupLocalAssets([
 			{ id: "a1", filename: "photo1.jpg", modificationTime: 5000 },
 			{ id: "a2", filename: "photo2.jpg", modificationTime: 4000 }
@@ -2177,7 +2177,7 @@ describe("sync flow", () => {
 		expect(transfers.upload).toHaveBeenCalledWith(expect.objectContaining({ name: "photo2.jpg" }))
 	})
 
-	it("B4: a deadline abort during a background upload increments the persisted counter (null-return abort surface)", async () => {
+	it("a deadline abort during a background upload increments the persisted counter (null-return abort surface)", async () => {
 		setupLocalAssets([{ id: "a1", filename: "photo.jpg" }])
 
 		vi.mocked(transfers.upload).mockImplementationOnce(async () => {
@@ -2193,7 +2193,7 @@ describe("sync flow", () => {
 		expect(cameraUploadState.aborts.get("a1")).toBe(1)
 	})
 
-	it("B4: a thrown abort during a background upload increments the persisted counter (throw abort surface)", async () => {
+	it("a thrown abort during a background upload increments the persisted counter (throw abort surface)", async () => {
 		setupLocalAssets([{ id: "a1", filename: "photo.jpg" }])
 
 		vi.mocked(transfers.upload).mockImplementationOnce(async () => {
@@ -2207,7 +2207,7 @@ describe("sync flow", () => {
 		expect(cameraUploadState.aborts.get("a1")).toBe(1)
 	})
 
-	it("B4: a foreground abort never touches the persisted counter", async () => {
+	it("a foreground abort never touches the persisted counter", async () => {
 		setupLocalAssets([{ id: "a1", filename: "photo.jpg" }])
 
 		vi.mocked(transfers.upload).mockImplementationOnce(async () => {
@@ -2221,7 +2221,7 @@ describe("sync flow", () => {
 		expect(cameraUploadState.aborts.get("a1")).toBeUndefined()
 	})
 
-	it("B4: a successful upload clears the asset's persisted counter", async () => {
+	it("a successful upload clears the asset's persisted counter", async () => {
 		setupLocalAssets([{ id: "a1", filename: "photo.jpg" }])
 
 		cameraUploadState.aborts.set("a1", 1)
@@ -3019,7 +3019,7 @@ describe("multi-album asset coverage (per-path shield)", () => {
 			albumIds: ["album-trip", "album-recents"]
 		})
 
-		// manual: bypass the BG-05 auto-sync coalescing gate — this is a back-to-back re-sync.
+		// manual: bypass the auto-sync coalescing gate — this is a back-to-back re-sync.
 		await cameraUpload.sync({ manual: true })
 
 		expect(transfers.upload).toHaveBeenCalledTimes(1)
@@ -3136,7 +3136,7 @@ describe("re-entrancy and failure tracking", () => {
 		expect(mockClearSkippedAssets).toHaveBeenCalled()
 	})
 
-	it("retrySkippedAsset resets the asset's failure count, removes it from the store, and kicks a manual sync (CU-09)", () => {
+	it("retrySkippedAsset resets the asset's failure count, removes it from the store, and kicks a manual sync", () => {
 		const failures = (cameraUpload as any).uploadFailures as Map<string, number>
 
 		failures.set("a1", 3)
@@ -3156,7 +3156,7 @@ describe("re-entrancy and failure tracking", () => {
 		syncSpy.mockRestore()
 	})
 
-	it("retryAllSkippedAssets clears all failure counts, clears the store list, and kicks a manual sync (CU-09)", () => {
+	it("retryAllSkippedAssets clears all failure counts, clears the store list, and kicks a manual sync", () => {
 		const failures = (cameraUpload as any).uploadFailures as Map<string, number>
 
 		failures.set("a1", 3)
@@ -3350,12 +3350,12 @@ describe("MD5 hash cache", () => {
 	})
 })
 
-// ─── B6: verified-mtime gate ─────────────────────────────────────────────────
+// ─── Verified-mtime gate ─────────────────────────────────────────────────
 // iOS bumps asset modificationTime on mere VIEWING, so the delta fires every sync
 // for view-touched photos. The verified-mtime entry lets those skip WITHOUT
 // getUri() (which re-downloads iCloud-offloaded originals) and without hashing.
 
-describe("B6 — verified-mtime gate", () => {
+describe("verified-mtime gate", () => {
 	function setupAsset(modificationTime: number) {
 		ml.addAlbum({ id: "album-1", title: "Camera Roll", assetIds: ["a1"] })
 		ml.addAsset({
@@ -4413,7 +4413,7 @@ describe("sync flow — HEIC→JPG conversion dedup", () => {
 		expect(transfers.upload).not.toHaveBeenCalled()
 	})
 
-	// CU-05 data-loss regression: two genuinely-distinct non-HEIC siblings that share a stem must
+	// Data-loss regression: two genuinely-distinct non-HEIC siblings that share a stem must
 	// BOTH upload under convertHeic. The old code stripped the extension off EVERY file when
 	// convertHeic was on, collapsing doc.jpg and doc.png onto one tree key — one overwrote the other
 	// in the local tree and was silently never backed up. convertHeic never rewrites these, so their
@@ -4495,7 +4495,7 @@ describe("afterActivation boundary cases", () => {
 	})
 })
 
-// ─── Falsy-bigint regression (#106) ──────────────────────────────────────────
+// ─── Falsy-bigint regression ──────────────────────────────────────────
 // cameraUpload.ts:524 used truthiness (`remoteFileMeta.meta?.modified &&`) which
 // short-circuits for 0n (Unix epoch), causing the local-newer comparison to be
 // skipped. The guards are now `!= null` so 0n is treated as a real timestamp.
@@ -4667,9 +4667,9 @@ describe("uploadFailures increment on repeated failure", () => {
 	})
 })
 
-// ─── BG-05: min-interval coalescing gate ──────────────────────────────────────
+// ─── Min-interval coalescing gate ──────────────────────────────────────
 
-describe("BG-05 — min-interval coalescing for non-manual sync triggers", () => {
+describe("min-interval coalescing for non-manual sync triggers", () => {
 	function addOneAsset(): void {
 		const uri = "file:///media/a1"
 
@@ -4722,9 +4722,9 @@ describe("BG-05 — min-interval coalescing for non-manual sync triggers", () =>
 	})
 })
 
-// ─── BG-03: foreground sync dropped during a background pass is re-fired ────────
+// ─── Foreground sync dropped during a background pass is re-fired ────────
 
-describe("BG-03 — foreground sync dropped during a background pass is re-fired", () => {
+describe("foreground sync dropped during a background pass is re-fired", () => {
 	it("re-fires a foreground sync that arrived while a background pass was in flight", async () => {
 		let releaseConfig!: () => void
 		const configGate = new Promise<void>(resolve => {
@@ -4771,9 +4771,9 @@ describe("BG-03 — foreground sync dropped during a background pass is re-fired
 	})
 })
 
-// ─── #14 regression: same-named assets at different seconds ─────────────────
+// ─── Regression: same-named assets at different seconds ─────────────────
 
-describe("#14 regression — same-named assets at different seconds get distinct tree paths", () => {
+describe("regression — same-named assets at different seconds get distinct tree paths", () => {
 	it("two same-named assets with different creationTimes are assigned distinct tree paths and uploaded separately", async () => {
 		// Two IMG_0001.jpg assets created 1 second apart must each get a distinct
 		// path in listLocal (via seconds-timestamp dedup) so both are uploaded.
@@ -4839,9 +4839,9 @@ describe("#14 regression — same-named assets at different seconds get distinct
 	})
 })
 
-// ─── #15 regression: compress tmp-file extension ─────────────────────────────
+// ─── Regression: compress tmp-file extension ─────────────────────────────
 
-describe("#15 regression — compress() extension gate", () => {
+describe("regression — compress() extension gate", () => {
 	it("staging tmp file is created with the source extension so the compress extension gate passes for .jpg", async () => {
 		// Before the fix newTmpFile() produced a bare UUID with no extension, so
 		// compress() always got extname("") and returned the file uncompressed.
@@ -4977,12 +4977,12 @@ describe("#15 regression — compress() extension gate", () => {
 	})
 })
 
-// ─── #15 regression: compress-rename dedup tree-key symmetry ─────────────────
+// ─── Regression: compress-rename dedup tree-key symmetry ─────────────────
 // When compress rewrites .png → .jpg the remote tree-key becomes .jpg while the
 // local key would stay .png. listLocal/listRemote now compute extension-agnostic
 // keys when compress is on, so the asset is matched and NOT re-uploaded each sync.
 
-describe("#15 regression — compress-rename dedup tree-key symmetry", () => {
+describe("regression — compress-rename dedup tree-key symmetry", () => {
 	function setupLocalPng(id: string) {
 		ml.addAlbum({ id: "album-1", title: "Camera Roll", assetIds: [id] })
 		ml.addAsset({
@@ -5101,7 +5101,7 @@ describe("#15 regression — compress-rename dedup tree-key symmetry", () => {
 	})
 })
 
-// ─── #B7 regression: null-creationTime collision key symmetry ─────────────────
+// ─── Regression: null-creationTime collision key symmetry ─────────────────
 // ONE timestamp rule (creationTime ?? modificationTime ?? 0) drives the collision
 // suffix, the tree sort AND the upload's `created` parameter. The remote
 // `meta.created` therefore mirrors the exact value the local key was derived
@@ -5109,12 +5109,12 @@ describe("#15 regression — compress-rename dedup tree-key symmetry", () => {
 // while the upload still sent modificationTime as `created` — so the remote
 // suffixed slot diverged anyway and the asset re-evaluated every sync.)
 
-describe("#B7 regression — null-creationTime collision key symmetry", () => {
+describe("regression — null-creationTime collision key symmetry", () => {
 	it("two same-named null-creation assets match their remote counterparts — no re-upload", async () => {
 		// Two IMG_0001.jpg assets, BOTH with null creationTime but distinct
 		// modificationTimes. The remote tree mirrors what THIS pipeline uploads:
 		// created = effectiveCreationTimestamp (= modificationTime here) and — per
-		// #B2 — the collision member sits under its SUFFIXED filename.
+		// The collision member sits under its SUFFIXED filename.
 		ml.addAlbum({ id: "album-1", title: "Camera Roll", assetIds: ["n1", "n2"] })
 		ml.addAsset({
 			id: "n1",
@@ -5171,9 +5171,9 @@ describe("#B7 regression — null-creationTime collision key symmetry", () => {
 	})
 })
 
-// ─── B7: ONE timestamp rule feeds the upload `created` parameter ──────────────
+// ─── ONE timestamp rule feeds the upload `created` parameter ──────────────
 
-describe("B7 — upload `created` uses effectiveCreationTimestamp", () => {
+describe("upload `created` uses effectiveCreationTimestamp", () => {
 	function setupAsset(creationTime: number | null, modificationTime: number | null) {
 		ml.addAlbum({ id: "album-1", title: "Camera Roll", assetIds: ["a1"] })
 		ml.addAsset({
@@ -5225,14 +5225,14 @@ describe("B7 — upload `created` uses effectiveCreationTimestamp", () => {
 	})
 })
 
-// ─── B2: collision members upload under their collision-resolved name ─────────
+// ─── Collision members upload under their collision-resolved name ─────────
 // Backend contract: same name + same parent = NEW VERSION (silently replaces).
 // Uploading every collision member under the plain name made the newest member
 // silently replace its siblings remotely. Members now upload under the suffixed
 // basename their tree key carries, so the remote base keys reproduce the local
 // keys exactly and siblings coexist.
 
-describe("B2 — collision-resolved upload names", () => {
+describe("collision-resolved upload names", () => {
 	function setupTwoSameNamed() {
 		ml.addAlbum({ id: "album-1", title: "Camera Roll", assetIds: ["a1", "a2"] })
 		ml.addAsset({
@@ -5272,10 +5272,10 @@ describe("B2 — collision-resolved upload names", () => {
 	})
 
 	it("an md5-cached collision member with a plain-named remote counterpart does NOT re-upload (migration shield)", async () => {
-		// Migration scenario: pre-B2, the collision member was uploaded under its
+		// Migration scenario: before collision-resolved names, the collision member was uploaded under its
 		// PLAIN name (silently versioning the base member). Remotely there is ONE
 		// plain-named file; locally the member's tree key was ALREADY suffixed and
-		// its md5-cache entry exists. After B2 the suffixed local key has no remote
+		// its md5-cache entry exists. Now the suffixed local key has no remote
 		// counterpart — the md5 entry must keep shielding it from re-upload.
 		setupTwoSameNamed()
 
@@ -5356,13 +5356,13 @@ describe("B2 — collision-resolved upload names", () => {
 	})
 })
 
-// ─── E2/B8: raw dedup keys — literal %XX never decodes ────────────────────────
+// ─── Raw dedup keys — literal %XX never decodes ────────────────────────
 // The remote listing's `file.path` is the RAW decrypted name. The old pipeline
 // percent-DECODED it (and round-tripped the local side through join's encode +
 // normalize's decode), so a literal well-formed %XX in a real filename corrupted
 // the remote key and the asset re-uploaded forever.
 
-describe("E2/B8 — raw dedup keys (literal %XX filenames)", () => {
+describe("raw dedup keys (literal %XX filenames)", () => {
 	function setupLocalAndRemoteSameName(filename: string) {
 		ml.addAlbum({ id: "album-1", title: "Camera Roll", assetIds: ["a1"] })
 		ml.addAsset({
@@ -5436,9 +5436,9 @@ describe("E2/B8 — raw dedup keys (literal %XX filenames)", () => {
 	})
 })
 
-// ─── B4: md5-cache pruning + "Re-upload deleted photos" mirror mode ───────────
+// ─── md5-cache pruning + "Re-upload deleted photos" mirror mode ───────────
 
-describe("B4 — md5-cache pruning and mirror mode", () => {
+describe("md5-cache pruning and mirror mode", () => {
 	function setupAsset() {
 		ml.addAlbum({ id: "album-1", title: "Camera Roll", assetIds: ["a1"] })
 		ml.addAsset({
@@ -5715,14 +5715,14 @@ describe("B4 — md5-cache pruning and mirror mode", () => {
 	})
 })
 
-// ─── B1 regression: compress move must overwrite the staging file ─────────────
+// ─── Regression: compress move must overwrite the staging file ─────────────
 // compress() moves the compressed output back onto the tmp staging file, which
 // ALWAYS exists by construction (the asset was copied into it first). Native move
 // throws when the destination exists unless { overwrite: true } — without it every
 // compression-wins upload failed and the asset was silently skipped after
 // MAX_UPLOAD_FAILURES strikes.
 
-describe("B1 regression — compress move overwrites the existing staging file", () => {
+describe("regression — compress move overwrites the existing staging file", () => {
 	it("mock parity: File.move onto an existing destination throws without overwrite and succeeds with it", async () => {
 		const { File: MockFile } = await import("@/tests/mocks/expoFileSystem")
 
@@ -5790,13 +5790,13 @@ describe("B1 regression — compress move overwrites the existing staging file",
 	})
 })
 
-// ─── B3: degraded remote listing is surfaced, sync still proceeds ─────────────
+// ─── Degraded remote listing is surfaced, sync still proceeds ─────────────
 // Entries inside errored subtrees are silently ABSENT from listDirRecursiveWithPaths'
 // result while the call still resolves Ok. The scan errors are now collected: ONE
 // degraded-listing entry is recorded into the error store and the pass continues
 // (a permanent scan error must not stop camera backup forever).
 
-describe("B3 — degraded remote listing", () => {
+describe("degraded remote listing", () => {
 	function setupSingleAsset() {
 		ml.addAlbum({ id: "album-1", title: "Camera Roll", assetIds: ["a1"] })
 		ml.addAsset({
@@ -5903,9 +5903,9 @@ describe("shared remote walk", () => {
 	})
 })
 
-// ─── B5: staging bound — at most 4 assets staged in filen-tmp concurrently ────
+// ─── Staging bound — at most 4 assets staged in filen-tmp concurrently ────
 
-describe("B5 — staging bound (Semaphore(4) around the per-delta pipeline)", () => {
+describe("staging bound (Semaphore(4) around the per-delta pipeline)", () => {
 	it("with 8 pending deltas at most 4 assets are staged in filen-tmp simultaneously", async () => {
 		const letters = ["a", "b", "c", "d", "e", "f", "g", "h"]
 
@@ -5950,12 +5950,12 @@ describe("B5 — staging bound (Semaphore(4) around the per-delta pipeline)", ()
 	})
 })
 
-// ─── B5: ensureParentDirectoryExists in-flight dedupe ─────────────────────────
+// ─── ensureParentDirectoryExists in-flight dedupe ─────────────────────────
 // Concurrent deltas for the same album each fired their own createDir round trip
 // before the 60s TTL cache populated. The first caller now creates an in-flight
 // promise keyed like the TTL cache; the rest await it.
 
-describe("B5 — ensureParentDirectoryExists in-flight dedupe", () => {
+describe("ensureParentDirectoryExists in-flight dedupe", () => {
 	it("N concurrent calls for the same album fire exactly one createDir", async () => {
 		let resolveCreateDir: ((value: { uuid: string }) => void) | undefined
 		const createDir = vi.fn(
@@ -6035,14 +6035,14 @@ describe("B5 — ensureParentDirectoryExists in-flight dedupe", () => {
 	})
 })
 
-// ─── B10: silent enumeration drops are surfaced ───────────────────────────────
+// ─── Silent enumeration drops are surfaced ───────────────────────────────
 // Per-asset and per-album enumeration rejections were filtered out of the
 // allSettled results and discarded — an asset whose info fetch persistently fails
 // was permanently excluded from backup with zero signal. Each rejection is now
 // recorded once per pass in the error store (the failing entry stays excluded
 // from the tree, which is correct).
 
-describe("B10 — enumeration failures are surfaced", () => {
+describe("enumeration failures are surfaced", () => {
 	it("an asset without a usable filename records an error entry with the asset id and the others still sync", async () => {
 		ml.addAlbum({ id: "album-1", title: "Camera Roll", assetIds: ["good", "bad"] })
 		ml.addAsset({

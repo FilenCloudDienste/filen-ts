@@ -209,6 +209,6 @@ describe("useChatUnreadCount", () => {
 	})
 })
 
-// The former "isMessageUnread — direct unit tests (#192)" block here duplicated chatSelectors.test.ts's
+// The former "isMessageUnread — direct unit tests" block here duplicated chatSelectors.test.ts's
 // raw-predicate coverage; it has been folded into @filen/shared's src/tests/chatUnread.test.ts
 // (isMessageUnreadCore). chatSelectors.test.ts keeps mobile's thin adapter test.

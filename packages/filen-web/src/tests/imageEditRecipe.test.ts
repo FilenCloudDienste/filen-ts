@@ -97,7 +97,7 @@ describe("composeOrientation", () => {
 		}
 	}
 
-	it("matches the review's table", () => {
+	it("matches the composed-orientation table", () => {
 		const table = {
 			rotR: [6, 7, 8, 5, 2, 3, 4, 1],
 			rotL: [8, 5, 6, 7, 4, 1, 2, 3],

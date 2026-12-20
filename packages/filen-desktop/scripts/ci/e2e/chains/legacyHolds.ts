@@ -23,7 +23,7 @@ import { diffSnapshots, localSnapshot, type Snapshot } from "../snapshot.ts"
 import { approveHeldThroughIssues, findingText, removeThroughNotice, startReviewThroughCard, syncText } from "../syncUi.ts"
 import { awaitN, json, LIVE_TIMEOUT_MS, moment, ok, SETUP_TIMEOUT_MS, type Chain } from "./common.ts"
 
-// Chain L's pairs that N's first run does not start on its own (proving C2 and C4):
+// Chain L's pairs that N's first run does not start on its own:
 //   L16  review card         a file uploaded into e2e-l2c's cloud directory while 3.x is closed: a local-to-cloud pair
 //                            whose first sync would delete it, so N holds the pair in review (heldDeletions,
 //                            firstSyncWithDeletions). Through the page: the card's title and finding, its changes in ONE
@@ -329,7 +329,7 @@ export function legacyHolds(chain: Chain, findings: Findings = chain.findings) {
 				const read = async () => (await chain.syncOverview()).pairs.find(pair => pair.id === id) ?? fail(`${name} is gone`)
 
 				const started = await findings.check(
-					`L16 ${name}'s review card: title, finding, its changes in one Show changes click; Start syncing (C4)`,
+					`L16 ${name}'s review card: title, finding, its changes in one Show changes click; Start syncing`,
 					async () => {
 						const asked = moment(chain)
 						const { value, putOff } = await underReminder(page(), () =>
@@ -407,7 +407,7 @@ export function legacyHolds(chain: Chain, findings: Findings = chain.findings) {
 
 			if (root !== undefined && rootFile !== undefined) {
 				await findings.check(
-					`L17 the whole-drive pair is refused honestly: ${syncText("noticeRemove")}, never ${syncText("holdStartAnyway")} (C2); removed, no hold left, the drive root and its directory unchanged`,
+					`L17 the whole-drive pair is refused honestly: ${syncText("noticeRemove")}, never ${syncText("holdStartAnyway")}; removed, no hold left, the drive root and its directory unchanged`,
 					async () => {
 						const before = (await overviewPair(ROOT_PAIR.name)) ?? fail(`no pair ${ROOT_PAIR.name}`)
 

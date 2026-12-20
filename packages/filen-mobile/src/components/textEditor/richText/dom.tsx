@@ -305,7 +305,7 @@ const RichTextEditorDom = ({
 			readOnly: readOnly ?? false
 		})
 
-		// #39 fix: gate propagation on Quill's own user-vs-programmatic discriminator
+		// Gate propagation on Quill's own user-vs-programmatic discriminator
 		// (`source`), NOT a physical keydown. The old `didTypeRef` keydown gate dropped
 		// paste / voice-dictation / autocomplete inserts (they emit no keydown). Quill
 		// fires `source === "user"` for genuine user edits AND for toolbar formatting
@@ -374,7 +374,7 @@ const RichTextEditorDom = ({
 		})
 	}, [placeholder, postFormatUpdates, postMessage, readOnly])
 
-	// #40 fix: actually ENFORCE read-only. The Quill instance honours the construction
+	// Actually ENFORCE read-only. The Quill instance honours the construction
 	// `readOnly` flag, and this effect re-applies it whenever the prop flips so a
 	// read-only / shared / history note cannot be edited at all (CodeMirror already
 	// honours `readOnly`; this was Quill-specific). Without it, a read-only edit wrote

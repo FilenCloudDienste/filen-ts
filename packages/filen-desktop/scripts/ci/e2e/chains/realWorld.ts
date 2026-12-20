@@ -30,7 +30,7 @@ import { currentScale, scaleLayout, scaleTree, SCALE_UNSEEDED } from "../scaleTr
 import { diffSnapshots, localSnapshot, type Snapshot, underAny } from "../snapshot.ts"
 import { awaitN, BIN_DIR, json, LIVE_TIMEOUT_MS, type Moment, moment, ok, quiet, type Chain } from "./common.ts"
 
-// Chain P's real-world pairs (plan gap 6), on linux-x64-deb, win-x64-nsis and mac-arm64-dmg only, added on N-1 once the
+// Chain P's real-world pairs, on linux-x64-deb, win-x64-nsis and mac-arm64-dmg only, added on N-1 once the
 // chain's own three pairs converged and removed on N before P11, so the chain's other checks see its three pairs alone.
 //
 //   PS  the permanent scale tree (scaleTree.ts, about 8,500 entries) pulled by a remoteToLocal pair, e2e-scale; on by

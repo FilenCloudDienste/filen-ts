@@ -27,7 +27,7 @@ function defaultOf(id: string): string | undefined {
 }
 
 describe("CONTACTS_ACTIONS", () => {
-	it("ships the batch's defaults, with the costly row commands unassigned", () => {
+	it("ships its defaults, with the costly row commands unassigned", () => {
 		expect(defaultOf("contacts.selectAll")).toBe("mod+a")
 		expect(defaultOf("contacts.search")).toBe("mod+f")
 		expect(defaultOf("contacts.add")).toBe("n")

@@ -39,7 +39,7 @@ beforeEach(() => {
 	document.body.innerHTML = ""
 })
 
-describe("notes batch 7 defaults", () => {
+describe("notes keymap defaults", () => {
 	it.each([
 		["notes.rename", "f2", "f2"],
 		["notes.duplicate", "mod+shift+d", "mod+shift+d"],

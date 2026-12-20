@@ -1,6 +1,5 @@
 /**
- * HARDENING suite for src/lib/secureStore.ts — contract tripwires added ahead of the
- * perf campaign (2026-06-11).
+ * HARDENING suite for src/lib/secureStore.ts — contract tripwires for perf rewrites.
  *
  * What this file pins that secureStore.test.ts does not: the EXACT on-disk wire format,
  * cross-checked against an INDEPENDENT AES-256-GCM implementation in BOTH directions.

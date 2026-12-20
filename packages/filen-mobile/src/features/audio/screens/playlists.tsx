@@ -55,7 +55,7 @@ export function Playlists() {
 
 	// Stale-selection purge: a refetch (e.g. pull-to-refresh) can drop a playlist that was deleted
 	// on another device while it's still selected. Intersect the selection against the freshest data
-	// by uuid so the header count and any bulk delete don't target a phantom (#AU-15).
+	// by uuid so the header count and any bulk delete don't target a phantom.
 	useEffect(() => {
 		if (!playlistsData) {
 			return

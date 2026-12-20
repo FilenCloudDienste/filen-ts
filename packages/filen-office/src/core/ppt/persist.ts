@@ -121,7 +121,7 @@ export function readPersistDirectory(stream: Uint8Array, user: CurrentUser, budg
 	const offsets = new Map<number, number>()
 	let read = 0
 
-	// Oldest first, so a newer edit's offset replaces an older one (§3.3 step 8).
+	// Oldest first, so a newer edit's offset replaces an older one ([MS-PPT] §2.1.2 Part 1 step 8).
 	for (let k = newest.length - 1; k >= 0; k--) {
 		const edit = newest[k]
 

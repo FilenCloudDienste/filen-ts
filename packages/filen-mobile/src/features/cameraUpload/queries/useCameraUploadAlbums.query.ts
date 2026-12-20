@@ -70,7 +70,7 @@ export function useCameraUploadAlbumsQuery(): UseQueryResult<Awaited<ReturnType<
 	return query
 }
 
-// CU-11: this query intentionally has NO imperative cache updater. The album list is OS-derived
+// This query intentionally has NO imperative cache updater. The album list is OS-derived
 // (expo-media-library) and read-only — there is no producer that should ever write it, and it always
 // refetches (refetchOnMount: "always" via the QueryClient defaults, plus an AppState-active
 // refetch in the albums screen). A queryUpdater.set here would race that always-on refetch and could

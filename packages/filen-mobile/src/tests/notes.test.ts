@@ -1395,7 +1395,7 @@ describe("notes.export", () => {
 		await expect(notes.export({ note })).rejects.toThrow("Note content is empty")
 	})
 
-	it("BUGFIX #17: empty string content exports successfully to an empty .txt file (not thrown)", async () => {
+	it("empty string content exports successfully to an empty .txt file (not thrown)", async () => {
 		const sdkClient = makeMockSdkClient({ getNoteContent: vi.fn().mockResolvedValue("") })
 		mockGetSdkClients.mockResolvedValue({ authedSdkClient: sdkClient })
 
@@ -1504,7 +1504,7 @@ describe("notes.exportMultiple", () => {
 		expect(file).toBeDefined()
 	})
 
-	it("BUGFIX #18: notes with empty string content are included in the zip (not silently dropped)", async () => {
+	it("notes with empty string content are included in the zip (not silently dropped)", async () => {
 		const sdkClient = makeMockSdkClient({ getNoteContent: vi.fn().mockResolvedValue("") })
 		mockGetSdkClients.mockResolvedValue({ authedSdkClient: sdkClient })
 
@@ -2040,7 +2040,7 @@ describe("notes.setParticipantPermission", () => {
 		expect(sdkClient.setNoteParticipantPermission).toHaveBeenCalledWith("note-uuid-1", participant, true, undefined)
 	})
 
-	it("BUGFIX #25: returned note has the updated participant permission (not stale)", async () => {
+	it("returned note has the updated participant permission (not stale)", async () => {
 		const participant = makeParticipant({ userId: 99n, permissionsWrite: false })
 		const updatedParticipant = makeParticipant({ userId: 99n, permissionsWrite: true })
 		const sdkClient = makeMockSdkClient({
@@ -2093,7 +2093,7 @@ describe("notes.setParticipantPermission", () => {
 })
 
 // ---------------------------------------------------------------------------
-// Tests: Notes.importFromFile — finding #48
+// Tests: Notes.importFromFile
 // ---------------------------------------------------------------------------
 
 describe("notes.importFromFile", () => {
@@ -2219,7 +2219,7 @@ describe("notes.importFromFile", () => {
 })
 
 // ---------------------------------------------------------------------------
-// Tests: Notes.createWithOptionalTag — finding #49
+// Tests: Notes.createWithOptionalTag
 // ---------------------------------------------------------------------------
 
 describe("notes.createWithOptionalTag", () => {

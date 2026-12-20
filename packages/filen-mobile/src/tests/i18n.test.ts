@@ -315,7 +315,7 @@ describe("initI18n", () => {
 	})
 
 	it("calls setIntlLanguage with the device languageTag (not the bare language code) after init", async () => {
-		// Bug #16: setIntlLanguage must receive the full BCP-47 tag so region guards
+		// setIntlLanguage must receive the full BCP-47 tag so region guards
 		// (startsWith("en-us"), "en-gb", etc.) inside detectLocaleInfo remain reachable.
 		mockSecureStoreGet.mockResolvedValue("fr")
 		mockGetLocales.mockReturnValue([{ languageCode: "fr", languageTag: "fr-FR" }])
@@ -438,7 +438,7 @@ describe("changeAppLanguage", () => {
 	})
 
 	it("calls setIntlLanguage with the device languageTag (not the bare language code) as a side effect", async () => {
-		// Bug #16: after a language switch the device region tag must be preserved so
+		// After a language switch the device region tag must be preserved so
 		// date/clock format is not silently downgraded to a region-agnostic bare code.
 		mockGetLocales.mockReturnValue([{ languageCode: "ja", languageTag: "ja-JP" }])
 
@@ -464,7 +464,7 @@ describe("changeAppLanguage", () => {
 	})
 })
 
-describe("Bug #16 — setIntlLanguage receives full BCP-47 tag, not bare language code", () => {
+describe("setIntlLanguage receives full BCP-47 tag, not bare language code", () => {
 	it("initI18n passes 'en-US' to setIntlLanguage when device locale is en-US, regardless of resolved Language 'en'", async () => {
 		mockSecureStoreGet.mockResolvedValue("en")
 		mockGetLocales.mockReturnValue([{ languageCode: "en", languageTag: "en-US" }])

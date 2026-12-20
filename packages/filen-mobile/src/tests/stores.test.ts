@@ -183,7 +183,7 @@ describe("useDrivePreviewStore.open", () => {
 	it("for drivePath.type='photos', only image+video items with displayable image extensions survive", () => {
 		const photosDrivePath = makeDrivePath("photos")
 		// The photos filter uses EXPO_IMAGE_SUPPORTED_EXTENSIONS (the displayable set),
-		// which includes .gif — expo-image renders gifs, so they belong in the gallery (#48).
+		// which includes .gif — expo-image renders gifs, so they belong in the gallery.
 		const listing: GalleryItemTagged[] = [
 			makeDriveGalleryItem("img1", "photo.jpg"), // image + displayable ext → included
 			makeDriveGalleryItem("img2", "photo.gif"), // image + displayable ext (gif) → included
@@ -206,7 +206,7 @@ describe("useDrivePreviewStore.open", () => {
 		expect(uuids).toContain("vid1")
 		expect(uuids).not.toContain("aud1")
 		expect(uuids).not.toContain("doc1")
-		// .gif IS displayable (EXPO_IMAGE_SUPPORTED_EXTENSIONS) → included in the gallery (#48)
+		// .gif IS displayable (EXPO_IMAGE_SUPPORTED_EXTENSIONS) → included in the gallery
 		expect(uuids).toContain("img2")
 	})
 
@@ -313,7 +313,7 @@ describe("useDrivePreviewStore.open", () => {
 })
 
 // ---------------------------------------------------------------------------
-// useCameraUploadStore — addSkippedAsset / removeSkippedAsset / clearSkippedAssets (CU-09)
+// useCameraUploadStore — addSkippedAsset / removeSkippedAsset / clearSkippedAssets
 // ---------------------------------------------------------------------------
 
 describe("useCameraUploadStore.addSkippedAsset", () => {
@@ -386,10 +386,10 @@ describe("useCameraUploadStore.addSkippedAsset", () => {
 })
 
 // ---------------------------------------------------------------------------
-// useCameraUploadStore.addError / clearErrors — bounded error log (CU-08)
+// useCameraUploadStore.addError / clearErrors — bounded error log
 // ---------------------------------------------------------------------------
 
-describe("useCameraUploadStore.addError — bounded error log (CU-08)", () => {
+describe("useCameraUploadStore.addError — bounded error log", () => {
 	beforeEach(() => {
 		resetCameraUploadStore()
 	})

@@ -25,7 +25,7 @@ function computeShouldRedact(): boolean {
 	const appState = AppState.currentState
 	const presentationSuppressed = systemPresentation.isReLockSuppressed()
 	const biometricLocked = useAppStore.getState().biometricUnlocked === false
-	// PiP suppression is pathname-gated (spec: docs/pip-video-player.md §5.6.2): the preview
+	// PiP suppression is pathname-gated: the preview
 	// header's menu can push full screens over the mounted preview while a PiP session is alive —
 	// only the preview itself may go uncovered.
 	const pipPreviewVisible = usePipStore.getState().activeKey !== null && useAppStore.getState().pathname.startsWith("/drivePreview")

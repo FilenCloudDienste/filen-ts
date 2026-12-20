@@ -26,12 +26,12 @@ export class Sync extends OutboxSync<InflightChatMessages> {
 					return false
 				}
 
-				// D1: capture the live pre-merge state so the best-effort prune below can only ever
+				// Capture the live pre-merge state so the best-effort prune below can only ever
 				// drop chats that were seeded purely from THIS disk snapshot — a chat the user
 				// created/messaged during restore must survive the prune.
 				const liveBeforeMerge = useChatsStore.getState().inflightMessages
 
-				// Hydrate the store FIRST, before any network call, via a functional MERGE (M4: a new
+				// Hydrate the store FIRST, before any network call, via a functional MERGE (a new
 				// object every update so zustand notifies subscribers; never mutate the disk snapshot
 				// or the live state in place). This must work offline: the persisted queue has to
 				// become visible and deliverable for the session even when the chats-list fetch below
@@ -133,8 +133,8 @@ export class Sync extends OutboxSync<InflightChatMessages> {
 
 							const error = e instanceof Error ? e : (unwrapSdkError(e) ?? new Error(String(e)))
 
-							// D4a: classify the rejection exactly like the notes sync (#40/VC3,
-							// via the shared sdkRetryPolicy classifiers). Network-class errors,
+							// Classify the rejection exactly like the notes sync
+							// (via the shared sdkRetryPolicy classifiers). Network-class errors,
 							// re-auth-recoverable `Unauthenticated` errors and non-SDK errors
 							// (e.g. abort) are KEEP-for-retry and never advance the drop bound.
 							// Any OTHER SDK error (incl. the `Server` catch-all — the only signal

@@ -105,7 +105,7 @@ vi.mock("@/lib/auth", () => ({
 	}
 }))
 
-// The ConversationDeleted handler purges the chat's inflight queue/errors/drafts (D4b/M5) —
+// The ConversationDeleted handler purges the chat's inflight queue/errors/drafts —
 // the purge itself is covered by chatsInflight.test.ts; here we only assert the wiring.
 vi.mock("@/features/chats/chatsInflight", () => ({
 	purgeChatInflightState: mockPurgeChatInflightState
@@ -252,7 +252,7 @@ const OTHER_USER_ID = 200n
 // Tests
 // ---------------------------------------------------------------------------
 
-describe("handleChatEvent — chats socket handler (#51)", () => {
+describe("handleChatEvent — chats socket handler", () => {
 	beforeEach(() => {
 		capturedChatsUpdaters.length = 0
 		capturedMessagesUpdaters.length = 0
@@ -466,7 +466,7 @@ describe("handleChatEvent — chats socket handler (#51)", () => {
 			expect(result[0]!.inner.uuid).toBe("msg-1")
 		})
 
-		// #41 — when the message is NOT already present, it is appended (no duplicate, no removal of others)
+		// When the message is NOT already present, it is appended (no duplicate, no removal of others)
 		it("appends the new message when it is not already present", async () => {
 			const event = makeMessageNewEvent("chat-1", "msg-new", OTHER_USER_ID)
 
@@ -484,7 +484,7 @@ describe("handleChatEvent — chats socket handler (#51)", () => {
 			expect(result.map(m => m.inner.uuid)).toEqual(["msg-existing", "msg-new"])
 		})
 
-		// #41 — when the server uuid is already present (e.g. chats.sendMessage already reconciled the optimistic
+		// When the server uuid is already present (e.g. chats.sendMessage already reconciled the optimistic
 		// copy), the updater leaves the cache untouched instead of removing + re-appending → no brief duplicate / reorder
 		it("does NOT remove and re-append an already-present message (returns prev unchanged)", async () => {
 			const event = makeMessageNewEvent("chat-1", "msg-1", USER_ID)
@@ -957,7 +957,7 @@ describe("handleChatEvent — chats socket handler (#51)", () => {
 			expect(mockEventsEmit).toHaveBeenCalledWith("chatConversationDeleted", { uuid: "chat-gone" })
 		})
 
-		// #17 — the deleted chat must be purged from the selection immediately (not deferred behind the 3s timeout)
+		// The deleted chat must be purged from the selection immediately (not deferred behind the 3s timeout)
 		it("purges the deleted chat from selectedChats immediately (before the 3s timeout)", async () => {
 			mockChatsQueryGet.mockReturnValue([{ uuid: "chat-gone" }])
 
@@ -980,7 +980,7 @@ describe("handleChatEvent — chats socket handler (#51)", () => {
 			expect(mockRemoveFromSelection).not.toHaveBeenCalled()
 		})
 
-		// D4b/M5 — the deleted chat's inflight queue, send errors and input drafts must be purged
+		// The deleted chat's inflight queue, send errors and input drafts must be purged
 		// immediately (not deferred behind the 3s timeout) so the sync never retries into it.
 		it("purges the chat's inflight state immediately (before the 3s timeout)", async () => {
 			mockChatsQueryGet.mockReturnValue([{ uuid: "chat-gone" }])

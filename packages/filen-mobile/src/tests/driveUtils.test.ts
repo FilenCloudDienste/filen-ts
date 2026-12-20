@@ -105,7 +105,7 @@ function decryptableItem(uuid: string, name: string): DriveItem {
 }
 
 // ---------------------------------------------------------------------------
-// #29 — getDriveEmptyState per variant + null-input fallback
+// getDriveEmptyState per variant + null-input fallback
 // ---------------------------------------------------------------------------
 
 describe("getDriveEmptyState", () => {
@@ -138,7 +138,7 @@ describe("getDriveEmptyState", () => {
 })
 
 // ---------------------------------------------------------------------------
-// #28 — resolveDriveHeaderTitle — all branching paths
+// resolveDriveHeaderTitle — all branching paths
 // ---------------------------------------------------------------------------
 
 describe("resolveDriveSearchScopeName", () => {
@@ -750,7 +750,7 @@ describe("directorySizeTypeForDrivePath", () => {
 })
 
 // ---------------------------------------------------------------------------
-// #9 — filterDriveItemsBySearchQuery: the SINGLE source of truth shared by the
+// filterDriveItemsBySearchQuery: the SINGLE source of truth shared by the
 // list body and the header's select-all / deselect-all toggle. With an active
 // search this MUST narrow to the visible subset so select-all never targets
 // search-hidden items; with no search it MUST pass the list through unchanged

@@ -121,7 +121,7 @@ function makeMockSdkClient(overrides: Record<string, unknown> = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Tests: restoreFromHistory (#47)
+// Tests: restoreFromHistory
 // ---------------------------------------------------------------------------
 
 describe("restoreFromHistory", () => {
@@ -327,7 +327,7 @@ describe("restoreFromHistory", () => {
 })
 
 // ---------------------------------------------------------------------------
-// Tests: deleteNote selection purge (#14 — selection ghost)
+// Tests: deleteNote selection purge (selection ghost)
 // ---------------------------------------------------------------------------
 
 describe("deleteNote selection purge", () => {
@@ -398,7 +398,7 @@ describe("deleteNote selection purge", () => {
 })
 
 // ---------------------------------------------------------------------------
-// Tests: leave() selection purge (#14 — selection ghost)
+// Tests: leave() selection purge (selection ghost)
 // ---------------------------------------------------------------------------
 
 describe("leave selection purge", () => {

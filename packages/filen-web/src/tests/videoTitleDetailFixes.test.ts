@@ -34,8 +34,8 @@ function track(id: string, lang: string): PlayerSubtitleTrack {
 	return { id, lang, title: "", forced: false, hi: false, isDefault: false, external: true, file: null, format: "srt", unavailable: null }
 }
 
-describe("title page review fixes", () => {
-	it("starts on the audio track the player would (U3): a natively playable track over a default one needing conversion", () => {
+describe("title page", () => {
+	it("starts on the audio track the player would: a natively playable track over a default one needing conversion", () => {
 		const probe = { audio: [audio("ac3", "eng", true), audio("aac", "eng", false)] }
 
 		expect(defaultAudioIndex({ probe, rememberedLang: null, userLanguages: ["en"] })).toBe(1)
@@ -48,7 +48,7 @@ describe("title page review fixes", () => {
 		).toBe(1)
 	})
 
-	it("falls back to Smart for a subtitle id the item doesn't have (U6)", () => {
+	it("falls back to Smart for a subtitle id the item doesn't have", () => {
 		const tracks = [track("s:en", "eng"), track("s:de", "deu")]
 		const base = { tracks, audioLang: "deu", userLanguages: ["en"], remembered: null }
 
@@ -59,14 +59,14 @@ describe("title page review fixes", () => {
 		expect(resolveSubtitleChoice({ ...base, choice: { kind: "off" } })).toBeNull()
 	})
 
-	it("refuses an NFO over 256 KiB by the index's size, without asking for the file (U8)", async () => {
+	it("refuses an NFO over 256 KiB by the index's size, without asking for the file", async () => {
 		await expect(readNfo({ stableUuid: "big-s", uuid: "big-u", name: "movie.nfo", size: NFO_MAX_BYTES + 1 })).resolves.toBeNull()
 		expect(library.playableFiles).not.toHaveBeenCalled()
 		expect(sdkApi.downloadFileBytes).not.toHaveBeenCalled()
 		expect(NFO_MAX_BYTES).toBe(256 * 1024)
 	})
 
-	it("counts and marks a specials-only series by its specials (U10)", () => {
+	it("counts and marks a specials-only series by its specials", () => {
 		const specials: VideoSeasonView = { number: 0, dirUuid: "", poster: null, backdrop: null, nfo: null, episodes: [] }
 		const withEpisodes = {
 			...specials,
@@ -79,7 +79,7 @@ describe("title page review fixes", () => {
 		expect(countedSeasons(seasonLayout([withEpisodes, { ...withEpisodes, number: 1 }])).map(season => season.number)).toEqual([1])
 	})
 
-	it("words time left the same on every title page (U11)", () => {
+	it("words time left the same on every title page", () => {
 		const t = ((key: string, values: Record<string, unknown>) =>
 			key === "detailTimeLeft"
 				? `${String(values["time"])} left`
@@ -91,7 +91,7 @@ describe("title page review fixes", () => {
 		expect(timeLeftText(91 * 60, t)).toBe("1h 31m left")
 	})
 
-	it("lets a Matroska landscape cover drive the backdrop once the probe records it (C1)", () => {
+	it("lets a Matroska landscape cover drive the backdrop once the probe records it", () => {
 		const library: VideoLibrary = {
 			classifierVersion: 1,
 			videos: [

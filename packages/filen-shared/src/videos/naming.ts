@@ -65,7 +65,7 @@ export const VIDEO_CONTAINERS: ReadonlyMap<string, VideoContainer> = new Map<str
 	["avi", demuxed("avi", "video", true)],
 	["divx", demuxed("avi", undefined, true)],
 	["flv", demuxed("flv", "video", true)],
-	// Adobe's MP4: mediabunny and the MP4 walker read it; outside Photos (R26) and the editor.
+	// Adobe's MP4: mediabunny and the MP4 walker read it; outside Photos and the editor.
 	["f4v", { drive: true, transportStream: false, editorReads: false, photo: false, probe: "mp4", keyframes: true }],
 	["asf", demuxed("asf", undefined, true)],
 	["wmv", demuxed("asf", "unsupportedVideo", true)],

@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url"
 import { tinyMod } from "../../src/tests/support/trackerModules"
 import { scenarioModule } from "./scenarios"
 
-// The media workstream's files (preview-synth.spec.ts, preview-legacy-media.spec.ts, preview-legacy-bframes.spec.ts):
+// The media previews' files (preview-synth.spec.ts, preview-legacy-media.spec.ts, preview-legacy-bframes.spec.ts):
 // tracker modules and a MIDI song generated here, the demuxer tests' legacy containers (AVI, ASF and an MPEG program
 // stream, also as a camcorder `.mod`, all H.264 with B-frames), H.264 with MP2 sound in a transport stream, and an MP4
 // with two audio tracks. The last two were written by ffmpeg 8.1 (libx264, aac, mp2, bit-exact):
@@ -58,7 +58,7 @@ export function tinyMidi(): Buffer {
 	])
 }
 
-export const W5_SCENARIOS = scenarioModule(
+export const MEDIA_SCENARIOS = scenarioModule(
 	{
 		"preview-synth": ["chiptune.mod", "chiptune-15.mod", "piano.mid"],
 		"preview-mod-video": ["camcorder.mod"],

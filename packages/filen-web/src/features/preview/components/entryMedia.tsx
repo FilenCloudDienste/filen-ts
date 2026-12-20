@@ -19,9 +19,9 @@ import { PreviewErrorState, PreviewLoading } from "@/features/preview/components
 import { NON_SEEKABLE_MEDIA_MAX_BYTES } from "@/features/archive/lib/entryAccess.logic"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 
-// An archive entry's video or audio (W6 §3.10), or an attachment's. A `mapped` or `seekable` entry streams through the
+// An archive entry's video or audio, or an attachment's. A `mapped` or `seekable` entry streams through the
 // service worker from the SDK worker's range port (registerPortStream over openOriginRangePort): no JS buffer holds it,
-// and a seekable one says under the player that a seek may pause while it decodes (§6.2 A). One read only whole is
+// and a seekable one says under the player that a seek may pause while it decodes. One read only whole is
 // played from a Blob (the entry viewer caps it at 64 MiB first), and so is a streamable one of that size where the
 // service worker cannot serve it. The browser plays it natively; one it cannot names its codecs from a probe: of the
 // Blob on the page when it is held, else of the stream's head through readOriginProbe.

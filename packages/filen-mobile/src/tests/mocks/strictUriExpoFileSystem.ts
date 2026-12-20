@@ -3,7 +3,7 @@
  *
  * The canonical mock (@/tests/mocks/expoFileSystem) joins paths WITHOUT any percent-encoding,
  * so it cannot catch the class of bug where library code bypasses expo's encoding pipeline
- * (regression 2026-06-11: replacing `Paths.join(base, rawName)` with `base + rawName` string
+ * (regression: replacing `Paths.join(base, rawName)` with `base + rawName` string
  * concatenation broke every filename containing `[ ] ^ |` on device).
  *
  * This mock reproduces the REAL (patched) expo-file-system semantics:

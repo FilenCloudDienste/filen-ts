@@ -2,7 +2,7 @@ import type { SqlValue } from "@sqlite.org/sqlite-wasm"
 import { matchesNameSearch } from "@filen/shared"
 
 // The notes full-text index, in the db worker's own database. Holds decrypted note text in the origin's
-// private OPFS storage, by the owner's decision: sign-out wipes the database files (db.worker.ts wipe),
+// private OPFS storage, deliberately; sign-out wipes the database files (db.worker.ts wipe),
 // and rows of another account are dropped before any use.
 //
 // The version is in the table names: a changed schema or text derivation bumps it, and the old tables are

@@ -1,5 +1,5 @@
 /**
- * Unit suite for src/features/cameraUpload/backgroundRunLog.ts (audit B6, 2026-06-11).
+ * Unit suite for src/features/cameraUpload/backgroundRunLog.ts.
  *
  * Release builds no-op console.* and both OS schedulers discard the task's returned
  * result, so this capped kv row is the ONLY field-diagnosable trace of background

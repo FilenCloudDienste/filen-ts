@@ -95,7 +95,7 @@ describe("createChecklistStore", () => {
 		unsub()
 	})
 
-	// The core of finding #3: two mounted editors (a live note + a history "View" of the same uuid)
+	// The core case: two mounted editors (a live note + a history "View" of the same uuid)
 	// each create their OWN store, so hydrating one must NOT clobber the other.
 	it("two store instances are fully independent (history view does not overwrite the live note)", () => {
 		const liveStore = createChecklistStore()

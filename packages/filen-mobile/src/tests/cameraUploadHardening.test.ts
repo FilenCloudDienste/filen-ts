@@ -1,7 +1,6 @@
 /**
- * HARDENING suite for the cameraUpload lib — contract tripwires added ahead of the perf
- * optimization campaign (2026-06-11), mirroring the lesson from the offline campaign: perf
- * rewrites exploit whatever the suite under-specifies.
+ * HARDENING suite for the cameraUpload lib — contract tripwires: perf rewrites exploit
+ * whatever the suite under-specifies.
  *
  * What this file pins that the main suite does not:
  *
@@ -17,7 +16,7 @@
  *    normalizeModificationTimestampForComparison as identity, so dropping/inlining the call
  *    incorrectly would pass there — here it is mocked with the REAL floor semantics.
  * 4. Iteration-1 collision at SYNC level (a literal `name_<seconds>.ext` file occupying the
- *    iteration-0 slot) incl. B2 suffix reproduction in the uploaded name at iteration 1.
+ *    iteration-0 slot) incl. collision-suffix reproduction in the uploaded name at iteration 1.
  * 5. maxUploads selects the NEWEST-modified deltas, not just any N.
  * 6. Special-character filenames ([ ] ( ) %XX umlauts quotes) flow through the full upload
  *    pipeline: raw byte-identical upload name, uuid-based tmp staging (never the raw name),
@@ -494,7 +493,7 @@ describe("hardening — deltas() uses seconds-floored mtime comparison (real nor
 })
 
 describe("hardening — iteration-1 collision at sync level (literal `name_<seconds>` squatter)", () => {
-	it("a file literally named x_456.jpg occupies the iteration-0 slot; the colliding asset lands on the xxHash slot and uploads under that suffix (B2 at iteration 1)", async () => {
+	it("a file literally named x_456.jpg occupies the iteration-0 slot; the colliding asset lands on the xxHash slot and uploads under that suffix", async () => {
 		addAssets([
 			{
 				id: "squatter",

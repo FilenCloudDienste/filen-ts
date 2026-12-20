@@ -5,7 +5,7 @@ import { bootTo, enterScratchDirectory, trashScratchDirectory, uploadFiles, BOOT
 import { closeLinkDialog, createLink, openAsVisitor, openLinkDialog } from "./helpers/publicLinks"
 import { comicPagePng, COMIC_PAGES } from "./fixtures/comics"
 
-// A comic book on a public file link, read page by page through the public-link client's archive reader (W6 §3.8): by a
+// A comic book on a public file link, read page by page through the public-link client's archive reader: by a
 // signed-out visitor, then by the signed-in owner through the session's unauthenticated view. Creating a link is premium, so this runs only against a premium account (E2E_PREMIUM).
 
 test.describe("comic books on public links", () => {

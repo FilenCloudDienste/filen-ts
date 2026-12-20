@@ -304,7 +304,7 @@ describe("runBulk", () => {
 	})
 })
 
-describe("runBulk — background mode (#60)", () => {
+describe("runBulk — background mode", () => {
 	beforeEach(() => {
 		mockRunWithLoading.mockReset()
 		mockAlertsError.mockReset()
@@ -318,7 +318,7 @@ describe("runBulk — background mode (#60)", () => {
 		const result = await runBulk({ items: [item1, item2], op, clearSelection, background: true })
 
 		expect(result).toBe(true)
-		// The whole point of #60: no full-screen loading overlay in background mode.
+		// The whole point: no full-screen loading overlay in background mode.
 		expect(mockRunWithLoading).not.toHaveBeenCalled()
 		expect(clearSelection).toHaveBeenCalledTimes(1)
 		expect(op).toHaveBeenCalledTimes(2)

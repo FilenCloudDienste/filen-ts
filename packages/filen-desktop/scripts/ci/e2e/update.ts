@@ -1167,7 +1167,7 @@ export async function runUpdate({
 			fail(`${target.executable} is not the AppImage the feed served`)
 		}
 
-		// B4: a release whose Linux executable had another name relaunched N through it.
+		// A release whose Linux executable had another name relaunched N through it.
 		if (pin !== null && from !== target) {
 			console.log(`legacy executable: ${await verifyLegacyLink(target, pin, [...pids])}`)
 		}

@@ -487,7 +487,7 @@ describe("Cache", () => {
 			expect(cache.directoryUuidToAnyLinkedDirWithMeta.has(uuid)).toBe(false)
 		})
 
-		it("removes directoryUuidToAnyLinkedDirWithMeta entry on forgetItem (regression: bug #12)", () => {
+		it("removes directoryUuidToAnyLinkedDirWithMeta entry on forgetItem (regression)", () => {
 			const cache = createCache()
 
 			const uuid = "linked-dir-forget-uuid"

@@ -65,7 +65,7 @@ export class GalleryVideoPlayers {
 
 		if (this.players.size >= MAX_GALLERY_VIDEO_PLAYERS) {
 			// Never evict the player presented in the system PiP window — releasing it kills the
-			// floating window mid-playback (spec: docs/pip-video-player.md §5.7).
+			// floating window mid-playback.
 			const pipActiveKey = usePipStore.getState().activeKey
 			let oldestKey: string | undefined = undefined
 
@@ -115,7 +115,7 @@ export class GalleryVideoPlayers {
 	// front and center. Players stay alive (and resume from their position if
 	// the user pages back); they are only destroyed in releaseAll(). The PiP
 	// player is exempt: during iOS in-app PiP the pager stays scrollable, and
-	// settling elsewhere must not pause the floating window (spec §5.7).
+	// settling elsewhere must not pause the floating window.
 	public pauseAllExcept(key: string | null): void {
 		const pipActiveKey = usePipStore.getState().activeKey
 
@@ -140,7 +140,7 @@ export class GalleryVideoPlayers {
 		this.players.clear()
 
 		// Releasing the players closes any system PiP window with them — end the session signal
-		// so the provider teardown and the biometric lock re-arm (spec §5.2 defensive clears).
+		// so the provider teardown and the biometric lock re-arm (defensive clear).
 		usePipStore.getState().setActiveKey(null)
 	}
 }
@@ -150,7 +150,7 @@ const galleryVideoPlayers = new GalleryVideoPlayers()
 // Logout wipes decrypted state and destroys the SDK client mid-stream — release the players (which
 // also closes any PiP window on both platforms; Android has no stopPictureInPicture API) instead of
 // leaving the floating window over a dead stream. Subscribed here (not called from lib/auth) so the
-// auth module never has to import expo-video-backed component modules (spec §5.7).
+// auth module never has to import expo-video-backed component modules.
 events.subscribe("logout", () => {
 	galleryVideoPlayers.releaseAll()
 })

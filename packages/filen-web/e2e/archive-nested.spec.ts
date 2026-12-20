@@ -6,7 +6,7 @@ import { FIXTURE_FILES, openFixtureRows } from "./helpers/fixtures"
 import { bootTo } from "./helpers/listing"
 import { observeEgest } from "./helpers/requests"
 
-// Archives inside an archive (W6 §6.1 A, fixtures in helpers/archiveFixtures.ts): a zip and a tar stored in a zip, and a
+// Archives inside an archive (fixtures in helpers/archiveFixtures.ts): a zip and a tar stored in a zip, and a
 // zip deflated in it, each browsed in the outer one's place, the crumbs running on through it. A pure read of the shared fixture tree;
 // the public-link case writes, so it lives in archive-surfaces.spec.ts.
 

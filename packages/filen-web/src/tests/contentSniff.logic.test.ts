@@ -251,7 +251,7 @@ describe("sniffAdmits", () => {
 		expect(anonPreviewability(fileNamed("report.pages", 4n * 1024n * MIB))).toBe("previewable")
 	})
 
-	it("admits an archive's .ts at any size: as a transport stream it plays by its access kind (W6 §3.10)", () => {
+	it("admits an archive's .ts at any size: as a transport stream it plays by its access kind", () => {
 		const subject = { name: "clip.ts", mime: null, verdict: null }
 
 		expect(sniffAdmitsFor({ ...subject, size: TEXT_MAX_BYTES }, deviceProfile(), "entry")).toBe(true)

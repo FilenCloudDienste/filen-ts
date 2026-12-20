@@ -274,7 +274,7 @@ describe("handleNoteEvent — notes socket handler", () => {
 	})
 
 	// ---------------------------------------------------------------------------
-	// #38 — NoteEvent_Tags.Deleted filter updater
+	// NoteEvent_Tags.Deleted filter updater
 	// ---------------------------------------------------------------------------
 
 	describe("NoteEvent_Tags.Deleted", () => {
@@ -315,7 +315,7 @@ describe("handleNoteEvent — notes socket handler", () => {
 	})
 
 	// ---------------------------------------------------------------------------
-	// #39 — NoteEvent_Tags.TitleEdited (Decrypted + Encrypted skip branches)
+	// NoteEvent_Tags.TitleEdited (Decrypted + Encrypted skip branches)
 	// ---------------------------------------------------------------------------
 
 	describe("NoteEvent_Tags.TitleEdited", () => {
@@ -377,7 +377,7 @@ describe("handleNoteEvent — notes socket handler", () => {
 	})
 
 	// ---------------------------------------------------------------------------
-	// #40 — NoteEvent_Tags.ParticipantNew upsert updater
+	// NoteEvent_Tags.ParticipantNew upsert updater
 	// ---------------------------------------------------------------------------
 
 	describe("NoteEvent_Tags.ParticipantNew", () => {
@@ -437,7 +437,7 @@ describe("handleNoteEvent — notes socket handler", () => {
 	})
 
 	// ---------------------------------------------------------------------------
-	// #41 — NoteEvent_Tags.ParticipantRemoved filter updater
+	// NoteEvent_Tags.ParticipantRemoved filter updater
 	// ---------------------------------------------------------------------------
 
 	describe("NoteEvent_Tags.ParticipantRemoved", () => {
@@ -495,7 +495,7 @@ describe("handleNoteEvent — notes socket handler", () => {
 	})
 
 	// ---------------------------------------------------------------------------
-	// #42 — NoteEvent_Tags.ParticipantPermissions permissionsWrite patch
+	// NoteEvent_Tags.ParticipantPermissions permissionsWrite patch
 	// ---------------------------------------------------------------------------
 
 	describe("NoteEvent_Tags.ParticipantPermissions", () => {
@@ -568,7 +568,7 @@ describe("handleNoteEvent — notes socket handler", () => {
 	})
 
 	// ---------------------------------------------------------------------------
-	// #44 — NoteEvent_Tags.New refetch-then-replace path
+	// NoteEvent_Tags.New refetch-then-replace path
 	// ---------------------------------------------------------------------------
 
 	describe("NoteEvent_Tags.New", () => {
@@ -655,7 +655,7 @@ describe("handleNoteEvent — notes socket handler", () => {
 	})
 
 	// ---------------------------------------------------------------------------
-	// #43 — NoteEvent_Tags.ContentEdited events.emit + not-found guard
+	// NoteEvent_Tags.ContentEdited events.emit + not-found guard
 	// ---------------------------------------------------------------------------
 
 	describe("NoteEvent_Tags.ContentEdited", () => {
@@ -866,7 +866,7 @@ describe("handleNoteEvent — notes socket handler", () => {
 	})
 
 	// ---------------------------------------------------------------------------
-	// #45/#159 — default case throws 'Unhandled note event'
+	// Default case throws 'Unhandled note event'
 	// ---------------------------------------------------------------------------
 
 	describe("default case — unhandled event tag", () => {

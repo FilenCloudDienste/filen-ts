@@ -82,7 +82,7 @@ describe("useDeviceDiskSpace / readAvailableDiskSpace", () => {
 	})
 })
 
-// ─── AppState reactive update (findings #19, #195) ───────────────────────────
+// ─── AppState reactive update ───────────────────────────
 
 describe("useDeviceDiskSpace / AppState reactive update", () => {
 	// Capture the change-handler that the hook registers so we can fire fake events

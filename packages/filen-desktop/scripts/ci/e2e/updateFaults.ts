@@ -21,7 +21,7 @@ import type { Platform, Target } from "../targets.ts"
 import { createFindings, type Findings } from "./findings.ts"
 import { feedFor, processesAt, START_TIMEOUT_MS, TEST_FEED_ENV, TEST_FEED_LOG } from "./update.ts"
 
-// The update fault launch (proving the updater fixes F1-F4): before the real update, N-1 runs once against
+// The update fault launch: before the real update, N-1 runs once against
 // its own feed server, which fails each of its checks in another way, keyed on the manifest request's ordinal. N-1 is
 // built from the same commit, so it checks every TEST_UPDATE_CHECK_INTERVAL_MS under a test feed.
 //
@@ -30,8 +30,8 @@ import { feedFor, processesAt, START_TIMEOUT_MS, TEST_FEED_ENV, TEST_FEED_LOG } 
 //   3  the update file's socket cut at 40% (the full Content-Length announced)
 //   4  one byte of the update file flipped
 //   5  macOS: a truncated zip with its own sha512 in latest-mac.yml: electron-updater accepts it and Squirrel refuses it,
-//      so it is never reported ready to install (F2: ready only once Squirrel took it) and another check follows
-//   6  the update file stalled at 30% on a live socket: the no-progress watchdog must cancel it (F1), and another check
+//      so it is never reported ready to install (ready only once Squirrel took it) and another check follows
+//   6  the update file stalled at 30% on a live socket: the no-progress watchdog must cancel it, and another check
 //      must follow; the server destroys a stalled file's socket once released, never sending the rest
 //   7  stalled at 30% again, and N-1 ended meanwhile: a hard kill at install depth, a graceful quit in a deep chain
 //
@@ -102,7 +102,7 @@ export function faultSteps(platform: Platform, truncated: { manifest: Buffer; zi
 			? [
 					step({
 						name: "truncated zip",
-						proves: "Squirrel's refusal leaves nothing ready to install and another check follows within 3 intervals (F2)",
+						proves: "Squirrel's refusal leaves nothing ready to install and another check follows within 3 intervals",
 						manifest: { body: truncated.manifest },
 						file: { body: truncated.zip },
 						squirrel: true
@@ -111,7 +111,7 @@ export function faultSteps(platform: Platform, truncated: { manifest: Buffer; zi
 			: []),
 		step({
 			name: `stall at ${String(STALL_AT * 100)}%`,
-			proves: "the no-progress watchdog ends a stalled download and another check follows (F1)",
+			proves: "the no-progress watchdog ends a stalled download and another check follows",
 			file: { stallAt: STALL_AT },
 			watchdog: true,
 			nextWithinMs: UPDATE_STALL_MS + next
@@ -360,7 +360,7 @@ export interface FaultLaunchOptions {
 }
 
 // What a step's main.log lines (`segment`) show wrong, for every step but the last: exactly one failed check (a
-// Squirrel step: its refusal or one failed check, never more), nothing ready to install (F2: not even once Squirrel
+// Squirrel step: its refusal or one failed check, never more), nothing ready to install (not even once Squirrel
 // refused the download), and a stall step's watchdog line.
 export function stepLogProblems(step: FaultStep, segment: string): string[] {
 	const failures = count(segment, CHECK_FAILED_LOG)
