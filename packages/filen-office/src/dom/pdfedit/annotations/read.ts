@@ -8,7 +8,20 @@ import {
 	type PdfPoint,
 	type PdfReviewState
 } from "../../../core/pdfedit/annotations"
-import { annotationId, colorOf, dateOf, isLocked, loadPage, NOT_COMMENTABLE, POINT_TYPES, RECT_TYPES, rectOf, textOf } from "./shared"
+import { textFontOfResource } from "../../../core/pdfedit/textFonts"
+import {
+	annotationId,
+	appearanceFontName,
+	colorOf,
+	dateOf,
+	isLocked,
+	loadPage,
+	NOT_COMMENTABLE,
+	POINT_TYPES,
+	RECT_TYPES,
+	rectOf,
+	textOf
+} from "./shared"
 
 // Reading annotations for the select tool, the popover and the Comments panel. Nothing here changes the document.
 
@@ -53,6 +66,8 @@ function infoOf(annotation: PDFAnnotation, page: number): PdfAnnotationInfo {
 	const markup = annotation.hasAuthor()
 	const freeText = type === "FreeText"
 	const anchor = anchorOf(annotation, freeText)
+	const appearance = freeText ? annotation.getDefaultAppearance() : null
+	const font = appearance === null ? null : textFontOfResource(appearanceFontName(annotation))
 
 	return {
 		page,
@@ -60,7 +75,7 @@ function infoOf(annotation: PDFAnnotation, page: number): PdfAnnotationInfo {
 		type,
 		rect: rectOf(annotation.hasRect() ? annotation.getRect() : annotation.getBounds()),
 		// A text box's colour is its text's (its default appearance); /C would be its background.
-		color: freeText ? colorOf(annotation.getDefaultAppearance().color) : colorOf(annotation.getColor()),
+		color: appearance === null ? colorOf(annotation.getColor()) : colorOf(appearance.color),
 		interiorColor: annotation.hasInteriorColor() ? colorOf(annotation.getInteriorColor()) : null,
 		opacity: opacityOf(object),
 		width: annotation.hasBorder() ? annotation.getBorderWidth() : 0,
@@ -71,7 +86,8 @@ function infoOf(annotation: PDFAnnotation, page: number): PdfAnnotationInfo {
 		replyTo: referenced(object, "IRT"),
 		geometry: RECT_TYPES.has(type) ? "rect" : POINT_TYPES.has(type) ? "points" : null,
 		locked: isLocked(annotation),
-		...(anchor === null ? {} : { anchor })
+		...(anchor === null ? {} : { anchor }),
+		...(font === null ? {} : { font })
 	}
 }
 

@@ -56,7 +56,9 @@ export function selectionKey(event: PdfToolKeyEvent, context: PdfToolContext): b
 		commit.kind === "move"
 			? session.dispatch("annotations.move", { ...commit.ref, dx: commit.dx, dy: commit.dy })
 			: commit.kind === "resize"
-				? session.dispatch("annotations.resize", { ...commit.ref, rect: commit.rect })
+				? selected.type === "FreeText"
+					? session.dispatchText("annotations.resize", { ...commit.ref, rect: commit.rect })
+					: session.dispatch("annotations.resize", { ...commit.ref, rect: commit.rect })
 				: session.dispatch("annotations.delete", commit.ref)
 	)
 

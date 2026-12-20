@@ -26,7 +26,10 @@ export type PdfTextAlign = "left" | "center" | "right"
 // The review states of the Review state model (ISO 32000-2 §12.5.6.4, table 172).
 export type PdfReviewState = "None" | "Accepted" | "Rejected" | "Cancelled" | "Completed"
 // The standard faces a FreeText default appearance can name without embedding a font.
-export type PdfTextFont = "Helv" | "TiRo" | "Cour"
+export type PdfStandardTextFont = "Helv" | "TiRo" | "Cour"
+// The bundled faces a FreeText's text is set in as an embedded subset (core/pdfedit/textFonts.ts).
+export type PdfEmbeddedTextFont = "Arimo" | "Tinos" | "Cousine" | "Carlito" | "Caladea"
+export type PdfTextFont = PdfStandardTextFont | PdfEmbeddedTextFont
 
 // A measurement annotation's kind (ISO 32000-2 §12.9: a Line, PolyLine or Polygon carrying a /Measure dictionary,
 // intent LineDimension, PolyLineDimension or PolygonDimension) and the unit it reports in.
@@ -164,6 +167,8 @@ export interface PdfAnnotationInfo extends PdfAnnotationRef {
 	readonly locked: boolean
 	// A callout's anchor: the spot its leader points at (/CL). Absent on every other annotation.
 	readonly anchor?: PdfPoint
+	// A text box's face, when its default appearance names one the editor offers. Absent on every other annotation.
+	readonly font?: PdfTextFont
 }
 
 // One comment of a thread: the annotation's own note or a reply.

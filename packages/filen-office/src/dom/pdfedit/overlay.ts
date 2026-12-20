@@ -139,35 +139,17 @@ function graftPage(
 	options: GraftOverlayOptions,
 	artifact?: OverlayArtifact
 ): GraftedOverlay {
-	const overlayObject = overlayPage.getObject()
 	const page = document.loadPage(pageIndex)
 
 	try {
 		const pageObject = page.getObject()
-		const box = overlayObject.getInheritable("MediaBox")
-
-		if (!box.isArray() || box.length !== 4) throw new PdfOverlayError("The overlay page has no MediaBox")
-
 		// Overlay content space → overlay display → target display → target content space.
 		const matrix =
 			options.toPage ??
 			concatMatrix(concatMatrix(overlayPage.getTransform(), options.toDisplay ?? IDENTITY_MATRIX), pageInverse(page))
-		const contents = overlayObject.get("Contents")
-		// One content stream is copied as stored (still compressed); a content array is decoded and joined.
-		const xobject = contents.isStream() ? map.graftObject(contents) : document.addStream(joinedContent(contents), {})
+		const xobject = graftPageForm(document, map, overlayPage)
 
-		xobject.put("Type", document.newName("XObject"))
-		xobject.put("Subtype", document.newName("Form"))
-		xobject.put("BBox", [box.get(0).asNumber(), box.get(1).asNumber(), box.get(2).asNumber(), box.get(3).asNumber()])
 		xobject.put("Matrix", [...matrix])
-
-		const resources = overlayObject.getInheritable("Resources")
-
-		if (resources.isDictionary()) xobject.put("Resources", map.graftObject(resources))
-
-		const group = overlayObject.get("Group")
-
-		if (group.isDictionary()) xobject.put("Group", map.graftObject(group))
 
 		const name = attachXObject(document, pageObject, xobject)
 		const draw = `q /${name} Do Q`
@@ -184,6 +166,34 @@ function graftPage(
 	} finally {
 		page.destroy()
 	}
+}
+
+// Page `overlayPage` of another document as a Form XObject of `document` (indirect): its content, its MediaBox as the
+// BBox, its resources and transparency group grafted through `map` (what pages share is copied once per map). Throws
+// PdfOverlayError when the page has no MediaBox.
+export function graftPageForm(document: Mupdf.PDFDocument, map: Mupdf.PDFGraftMap, overlayPage: Mupdf.PDFPage): Mupdf.PDFObject {
+	const overlayObject = overlayPage.getObject()
+	const box = overlayObject.getInheritable("MediaBox")
+
+	if (!box.isArray() || box.length !== 4) throw new PdfOverlayError("The overlay page has no MediaBox")
+
+	const contents = overlayObject.get("Contents")
+	// One content stream is copied as stored (still compressed); a content array is decoded and joined.
+	const xobject = contents.isStream() ? map.graftObject(contents) : document.addStream(joinedContent(contents), {})
+
+	xobject.put("Type", document.newName("XObject"))
+	xobject.put("Subtype", document.newName("Form"))
+	xobject.put("BBox", [box.get(0).asNumber(), box.get(1).asNumber(), box.get(2).asNumber(), box.get(3).asNumber()])
+
+	const resources = overlayObject.getInheritable("Resources")
+
+	if (resources.isDictionary()) xobject.put("Resources", map.graftObject(resources))
+
+	const group = overlayObject.get("Group")
+
+	if (group.isDictionary()) xobject.put("Group", map.graftObject(group))
+
+	return xobject
 }
 
 // A content array is one stream split anywhere (§7.8.2): its parts decoded and joined with line breaks.

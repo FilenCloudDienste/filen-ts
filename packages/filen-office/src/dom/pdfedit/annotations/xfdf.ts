@@ -1,6 +1,14 @@
 import type { Image, PDFAnnotation, PDFAnnotationBorderStyle, PDFDocument, PDFObject, PDFPage } from "mupdf"
-import { rgbOf, type PdfRect, type PdfRgb, type PdfTextAlign, type PdfTextFont } from "../../../core/pdfedit/annotations"
+import {
+	rgbOf,
+	type PdfAnnotationRef,
+	type PdfRect,
+	type PdfRgb,
+	type PdfTextAlign,
+	type PdfTextFont
+} from "../../../core/pdfedit/annotations"
 import { transformPoint, type PdfMatrix } from "../../../core/pdfedit/matrix"
+import { needsTextLayout, textFontOfResource, textFontResource } from "../../../core/pdfedit/textFonts"
 import {
 	XFDF_MARKUPS,
 	XFDF_MAX_APPEARANCE_DEPTH,
@@ -18,14 +26,13 @@ import { isFatalEngineError } from "../context"
 import { REPLY_FLAGS, STATE_FLAGS, dropPopup } from "./comments"
 import { fontSize, setStampImageOf, TEXT_ALIGN } from "./create"
 import { plainTextOf } from "./read"
-import { annotationId, dateOf, loadPage, mutableRgb, textOf } from "./shared"
+import { annotationId, dateOf, loadPage, mutableRgb, readDefaultAppearance, textOf } from "./shared"
 
 // Comments to and from XFDF (core/pdfedit/xfdf.ts). XFDF geometry is the page's user space; MuPDF's annotation calls
 // take page space, so each page's transform maps one to the other. An import is one command: replies follow their
 // parents (by name), and an annotation the page already has is not imported again.
 
 const SUBTYPES: ReadonlySet<string> = new Set(XFDF_SUBTYPES)
-const FONTS: readonly PdfTextFont[] = ["Helv", "TiRo", "Cour"]
 const ALIGNS: readonly PdfTextAlign[] = ["left", "center", "right"]
 // An icon or stamp name as a PDF name may carry it.
 const ICON_NAME = /^[A-Za-z0-9#_.-]{1,64}$/
@@ -413,18 +420,28 @@ export function readXfdfPage(document: PDFDocument, index: number): XfdfAnnotati
 
 // --- Import ---
 
-// A FreeText default appearance's face, size and colour ("/Helv 12 Tf 1 0 0 rg"): a face MuPDF draws without
-// embedding (others as Helvetica), black when no colour is given.
+// A FreeText default appearance's face, size and colour ("/Helv 12 Tf 1 0 0 rg"): one of the faces a text box offers
+// (any other as Helvetica), black when no colour is given.
 function appearanceOf(da: string | null): { font: PdfTextFont; size: number; color: PdfRgb } {
-	const text = da ?? ""
-	const font = /\/([^\s/]+)\s+([-+]?[\d.]+)\s+Tf/.exec(text)
-	const rgb = /([-+]?[\d.]+)\s+([-+]?[\d.]+)\s+([-+]?[\d.]+)\s+rg/.exec(text)
-	const gray = /([-+]?[\d.]+)\s+g(?:\s|$)/.exec(text)
-	const name = FONTS.find(face => face === font?.[1]) ?? "Helv"
-	const size = Number(font?.[2] ?? "12")
-	const color = rgb !== null ? rgbOf([Number(rgb[1]), Number(rgb[2]), Number(rgb[3])]) : gray !== null ? rgbOf([Number(gray[1])]) : null
+	const read = readDefaultAppearance(da ?? "")
+	const size = read.size ?? 12
+	const color = read.color === null ? null : rgbOf(read.color)
 
-	return { font: name, size: Number.isFinite(size) && size > 0 ? size : 12, color: color ?? [0, 0, 0] }
+	return {
+		font: textFontOfResource(read.font) ?? "Helv",
+		size: Number.isFinite(size) && size > 0 ? size : 12,
+		color: color ?? [0, 0, 0]
+	}
+}
+
+// Whether importing `entry` makes a text box whose text takes a layout in embedded fonts (textAppearance.ts): a
+// bundled face, or text its face cannot show. Replies are notes, never boxes.
+export function xfdfNeedsTextLayout(entry: XfdfAnnotation): boolean {
+	return (
+		entry.subtype === "FreeText" &&
+		entry.inReplyTo === null &&
+		needsTextLayout(appearanceOf(entry.defaultAppearance).font, entry.contents)
+	)
 }
 
 // A page's annotations by name: by /NM (and those this import made), and those without one by the name an export gives
@@ -711,7 +728,7 @@ function createRoot(document: PDFDocument, page: PDFPage, entry: XfdfAnnotation,
 	if (entry.subtype === "FreeText") {
 		const style = appearanceOf(entry.defaultAppearance)
 
-		annotation.setDefaultAppearance(style.font, fontSize(style.size), mutableRgb(style.color))
+		annotation.setDefaultAppearance(textFontResource(style.font), fontSize(style.size), mutableRgb(style.color))
 		annotation.setQuadding(TEXT_ALIGN[entry.align ?? "left"])
 		annotation.setBorderWidth(entry.width ?? 0)
 	} else if (entry.subtype === "Text") {
@@ -769,8 +786,14 @@ function createReply(document: PDFDocument, page: PDFPage, parent: PDFAnnotation
 
 // Imports `entries` into the document: every thread's first annotation, then the replies whose parent is in the file
 // or already on the page, each after its parent. Entries on pages the document does not have, and those already there
-// (by /NM, or for an annotation without one by the name its export gave it), are left out. Returns the pages changed.
-export function importXfdf(document: PDFDocument, entries: readonly XfdfAnnotation[], now: Date): number[] {
+// (by /NM, or for an annotation without one by the name its export gave it), are left out. Returns the pages changed;
+// `onTextBox` is told of each text box made (whose text may need a layout in embedded fonts: textAppearance.ts).
+export function importXfdf(
+	document: PDFDocument,
+	entries: readonly XfdfAnnotation[],
+	now: Date,
+	onTextBox?: (ref: PdfAnnotationRef) => void
+): number[] {
 	const count = document.countPages()
 	const names = new Map<number, PageNames>()
 	const touched = new Set<number>()
@@ -824,6 +847,8 @@ export function importXfdf(document: PDFDocument, entries: readonly XfdfAnnotati
 
 		annotation.update()
 		touched.add(entry.page)
+
+		if (entry.subtype === "FreeText") onTextBox?.({ page: entry.page, id: annotationId(annotation) })
 
 		if (entry.name !== null) {
 			placed.set(entry.name, { page: entry.page, annotation })

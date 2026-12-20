@@ -1,5 +1,6 @@
 import type { AnnotColor, PDFAnnotation, PDFPage, Point } from "mupdf"
 import { clamp01, normalizeRect, type PdfRgb } from "../../../core/pdfedit/annotations"
+import { fillTextFont, needsTextLayout, textFontResource, type PdfFillFont } from "../../../core/pdfedit/textFonts"
 import { FLAG_PRINT, mutableRect, stampCreated } from "../annotations/shared"
 import type { MupdfModule } from "../protocol"
 import {
@@ -16,8 +17,7 @@ import {
 // with the PNG, or Ink with the strokes). One call is one change; journal operations are the caller's. Boxes are page
 // space, y down (MuPDF's), as PdfFormField.rect.
 
-// The standard fonts a FreeText appearance can use without embedding.
-export type PdfFillFont = "sans" | "serif" | "mono"
+export type { PdfFillFont } from "../../../core/pdfedit/textFonts"
 export type PdfFillMark = "check" | "cross" | "dot"
 export type { PdfRgb } from "../../../core/pdfedit/annotations"
 
@@ -52,7 +52,6 @@ export interface PdfPlaceSignatureOptions extends PdfAnnotationMeta {
 
 export const PDF_FILL_DEFAULT_INK: PdfRgb = [0.05, 0.1, 0.35]
 
-const FONT_NAMES: Record<PdfFillFont, string> = { sans: "Helv", serif: "TiRo", mono: "Cour" }
 // The subject written on signature annotations, so another viewer's comment list says what they are.
 const SUBJECTS: Record<PdfSignatureRole, string> = { signature: "Signature", initials: "Initials" }
 
@@ -74,16 +73,19 @@ function points(flat: readonly number[]): Point[] {
 	return result
 }
 
-// Text typed onto the page (not into a field): plain text in a standard font, no border, no fill.
+// Text typed onto the page (not into a field): plain text in a text box face, no border, no fill. MuPDF draws text a
+// standard face shows; any other text, or a bundled face, is drawn from a layout made ahead (textAppearance.ts).
 export function addFillText(page: PDFPage, options: PdfFillTextOptions): PDFAnnotation {
 	const annotation = page.createAnnotation("FreeText")
+	const font = fillTextFont(options.font)
 
 	annotation.setRect(mutableRect(normalizeRect(options.box)))
 	annotation.setContents(options.text)
-	annotation.setDefaultAppearance(FONT_NAMES[options.font], Math.max(1, options.size), color(options.color))
+	annotation.setDefaultAppearance(textFontResource(font), Math.max(1, options.size), color(options.color))
 	annotation.setBorderWidth(0)
 	stamp(annotation, options)
-	annotation.update()
+
+	if (!needsTextLayout(font, options.text)) annotation.update()
 
 	return annotation
 }

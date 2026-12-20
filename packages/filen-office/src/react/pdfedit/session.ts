@@ -1,4 +1,7 @@
 import type { PdfCommandResult, PdfEditState, PdfWidgetSummary } from "../../core/pdfedit/state"
+import { TEXT_LAYOUT_STALE } from "../../dom/pdfedit/annotations/textAppearance"
+import { PdfEngineError } from "../../dom/pdfedit/client"
+import type { PdfTextLayoutCommand } from "../../dom/pdfedit/commands/annotations"
 import type { PdfCommandArgs, PdfCommandName } from "../../dom/pdfedit/commands/index"
 import { PDF_STEP_WIDGET_PAGES, type PdfCommandOp, type PdfSaveEnded } from "../../dom/pdfedit/protocol"
 import { MupdfPdfDocument, type PdfEditEngine } from "./mupdfDocument"
@@ -141,6 +144,37 @@ export class PdfEditSessionModel {
 		if (outline) this.outlineChanged = true
 
 		return this.run(() => this.engine.call("dispatch", { command, args, ...(op === undefined ? {} : { op }) }, transfer), outline)
+	}
+
+	// A command that makes or changes text boxes, their text laid out first where embedded fonts draw it
+	// (annotationTextPrepare). A layout another change overtook between the two is made again once. `transfer` moves
+	// buffers of `args` with a command that takes no layout (one that does keeps them for that retry).
+	dispatchText<K extends PdfTextLayoutCommand>(
+		command: K,
+		args: PdfCommandArgs[K],
+		transfer?: Transferable[]
+	): Promise<PdfCommandResult> {
+		return this.laidOutDispatch(command, args, transfer, true)
+	}
+
+	private async laidOutDispatch<K extends PdfTextLayoutCommand>(
+		command: K,
+		args: PdfCommandArgs[K],
+		transfer: Transferable[] | undefined,
+		retry: boolean
+	): Promise<PdfCommandResult> {
+		const layout = await this.engine.call("annotationTextPrepare", { command, args })
+
+		if (layout === null) return this.dispatch(command, args, undefined, transfer)
+
+		try {
+			return await this.dispatch(command, { ...args, layout }, undefined, [layout.bytes.buffer])
+		} catch (error) {
+			if (retry && error instanceof PdfEngineError && error.message === TEXT_LAYOUT_STALE)
+				return this.laidOutDispatch(command, args, transfer, false)
+
+			throw error
+		}
 	}
 
 	// `steps` back at once (one rebuild at most where the journal cannot take them back).

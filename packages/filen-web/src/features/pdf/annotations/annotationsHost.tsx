@@ -24,7 +24,8 @@ import { log } from "@/lib/log"
 // (download, add, remove), and dropping the selection on a press elsewhere.
 
 // Presses there keep the selection.
-const KEEPS_SELECTION = "[data-annotation], [data-pdf-annotation-popover], [data-comments-pane], [role='menu'], [role='dialog']"
+const KEEPS_SELECTION =
+	"[data-annotation], [data-pdf-annotation-popover], [data-comments-pane], [role='menu'], [role='listbox'], [role='dialog']"
 
 export function PdfAnnotationsHost({ context, phone }: PdfToolPanelProps) {
 	const { t } = useTranslation("preview")
@@ -127,7 +128,13 @@ export function PdfAnnotationsHost({ context, phone }: PdfToolPanelProps) {
 				onReply={(root, text, name) =>
 					applied(context, live => live.dispatch("annotations.reply", { ...root, text, author: name }))
 				}
-				onEdit={(ref, text) => applied(context, live => live.dispatch("annotations.text", { ...ref, text }))}
+				onEdit={(ref, text) =>
+					applied(context, live =>
+						store.mayBeTextBox(ref)
+							? live.dispatchText("annotations.text", { ...ref, text })
+							: live.dispatch("annotations.text", { ...ref, text })
+					)
+				}
 				onDelete={ref => applied(context, live => live.dispatch("annotations.delete", ref))}
 				onSetState={(root, value, name) =>
 					applied(context, live => live.dispatch("annotations.state", { ...root, state: value, author: name }))

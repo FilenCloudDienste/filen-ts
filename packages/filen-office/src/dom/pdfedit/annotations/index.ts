@@ -41,4 +41,4 @@ export {
 } from "./links"
 export { listAnnotations, plainTextOf, readAnnotation, readCommentThreads } from "./read"
 export { PdfAnnotationError, withPageScope } from "./shared"
-export { importXfdf, readXfdfPage } from "./xfdf"
+export { importXfdf, readXfdfPage, xfdfNeedsTextLayout } from "./xfdf"

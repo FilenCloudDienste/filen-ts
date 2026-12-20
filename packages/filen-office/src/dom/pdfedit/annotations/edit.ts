@@ -16,9 +16,11 @@ import {
 	type PdfTextAlign,
 	type PdfTextFont
 } from "../../../core/pdfedit/annotations"
+import { textFontResource } from "../../../core/pdfedit/textFonts"
 import { fontSize, TEXT_ALIGN } from "./create"
 import {
 	annotationId,
+	appearanceFontName,
 	checkRect,
 	finite,
 	mutableRect,
@@ -283,7 +285,7 @@ export function setAnnotationStyle(document: PDFDocument, ref: PdfAnnotationRef,
 
 	if (type === "FreeText") {
 		const current = annotation.getDefaultAppearance()
-		const font = style.font ?? current.font
+		const font = style.font === undefined ? appearanceFontName(annotation) || current.font : textFontResource(style.font)
 		const size = style.size === undefined ? current.size : fontSize(style.size)
 
 		annotation.setDefaultAppearance(font, size, style.color === undefined ? current.color : mutableRgb(style.color))

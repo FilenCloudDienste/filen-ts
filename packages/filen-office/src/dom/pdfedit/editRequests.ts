@@ -125,11 +125,13 @@ export function editing(context: PdfEngineContext): Editing {
 	return { ...open, edit: open.edit }
 }
 
-// The command context over `document`: pages loaded once per command, dropped after it.
-function commandContext(
+// The command context over `document`: pages loaded once per command, dropped after it. `textProbe`: a dry run's
+// (PdfCommandContext.textProbe).
+export function commandContext(
 	context: PdfEngineContext,
 	document: Mupdf.PDFDocument,
-	edit: PdfEditSession
+	edit: PdfEditSession,
+	textProbe?: PdfCommandContext["textProbe"]
 ): { readonly command: PdfCommandContext; readonly release: () => void } {
 	const pages = new Map<number, Mupdf.PDFPage>()
 
@@ -149,7 +151,8 @@ function commandContext(
 				return page
 			},
 			pageOf: pageObject => edit.pageOf(document, pageObject),
-			now: () => new Date()
+			now: () => new Date(),
+			...(textProbe === undefined ? {} : { textProbe })
 		},
 		release: () => {
 			for (const page of pages.values()) page.destroy()

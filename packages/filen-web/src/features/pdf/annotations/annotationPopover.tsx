@@ -2,9 +2,11 @@ import { useState } from "react"
 import { useTranslation } from "react-i18next"
 import { DownloadIcon, MessageSquareIcon, Trash2Icon } from "lucide-react"
 import { cn } from "@filen/shared"
-import { hexToRgb, type PdfAnnotationInfo, type PdfRgb } from "@filen/office/core/pdfedit/annotations"
+import { hexToRgb, type PdfAnnotationInfo, type PdfRgb, type PdfTextFont } from "@filen/office/core/pdfedit/annotations"
+import { PDF_TEXT_FONTS } from "@filen/office/core/pdfedit/textFonts"
 import { Button } from "@/components/ui/button"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Slider } from "@/components/ui/slider"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
@@ -15,19 +17,22 @@ import {
 	clampWidth,
 	colorKey,
 	hasColor,
+	hasFont,
 	hasStrokeWidth,
 	opacityPercent,
 	PDF_ANNOT_WIDTH_MAX,
 	PDF_ANNOT_WIDTH_MIN,
-	PDF_ANNOT_WIDTH_STEP
+	PDF_ANNOT_WIDTH_STEP,
+	PDF_TEXT_FONT_KEYS
 } from "@/features/pdf/annotations/annotationPopover.logic"
 
-// The selected annotation's floating toolbar: the office colour grid, opacity, line width (stroked types), its comment
-// thread and delete. Values in, changes out: a slider commits once when released (one journal operation), a colour
+// The selected annotation's floating toolbar: a text box's font, the office colour grid, opacity, line width (stroked
+// types), its comment thread and delete. Values in, changes out: a slider commits once when released (one journal operation), a colour
 // when picked. The host positions it next to the selection and renders it again (keyed by the annotation) after each
 // change. A locked annotation shows why it can't change; its comments stay reachable.
 
 export interface PdfAnnotationStyleChange {
+	readonly font?: PdfTextFont
 	readonly color?: PdfRgb
 	readonly opacity?: number
 	readonly width?: number
@@ -80,6 +85,38 @@ export function PdfAnnotationPopover({
 				<p className="px-1 text-xs text-muted-foreground">{t("previewPdfAnnotLocked")}</p>
 			) : (
 				<>
+					{hasFont(info) ? (
+						<Select
+							items={PDF_TEXT_FONTS.map(font => ({ value: font, label: t(PDF_TEXT_FONT_KEYS[font]) }))}
+							value={info.font ?? null}
+							onValueChange={next => {
+								const font = PDF_TEXT_FONTS.find(entry => entry === next)
+
+								if (font !== undefined && font !== info.font) onStyle({ font })
+							}}
+						>
+							<SelectTrigger
+								size="sm"
+								aria-label={t("previewPdfAnnotFont")}
+								className="min-w-28"
+								onMouseDown={keepFocus}
+							>
+								<SelectValue placeholder={t("previewPdfAnnotFont")} />
+							</SelectTrigger>
+							<SelectContent data-preview-surface>
+								<SelectGroup>
+									{PDF_TEXT_FONTS.map(font => (
+										<SelectItem
+											key={font}
+											value={font}
+										>
+											{t(PDF_TEXT_FONT_KEYS[font])}
+										</SelectItem>
+									))}
+								</SelectGroup>
+							</SelectContent>
+						</Select>
+					) : null}
 					{hasColor(info) ? (
 						<Popover
 							open={colorOpen}

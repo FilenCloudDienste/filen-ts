@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest"
 import type { PdfCommandResult, PdfEditState } from "../core/pdfedit/state"
 import { MupdfPdfDocument, type PdfEditEngine } from "../react/pdfedit/mupdfDocument"
 import { PdfEditSessionModel } from "../react/pdfedit/session"
+import { TEXT_LAYOUT_STALE, type PdfTextLayout } from "../dom/pdfedit/annotations/textAppearance"
+import { PdfEngineError } from "../dom/pdfedit/client"
 
 const STATE = { revision: 1, pageCount: 1, restrictions: { owner: false } } as unknown as PdfEditState
 
@@ -34,6 +36,65 @@ describe("PdfEditSessionModel.dispatch", () => {
 		await model.dispatch("pages.insertImage", { at: 0, bytes: new Uint8Array(1) })
 
 		expect(call.mock.calls[0]?.[2]).toBeUndefined()
+	})
+})
+
+describe("PdfEditSessionModel.dispatchText", () => {
+	const RESULT: PdfCommandResult = { pages: [0], state: STATE, widgets: [] }
+	const ARGS = { page: 0, id: 4, text: "Привет" }
+
+	// An engine answering the layout request with `layouts` in turn, and each dispatch with the next of `dispatches`.
+	function textSession(layouts: (PdfTextLayout | null)[], dispatches: (PdfCommandResult | Error)[]) {
+		const call = vi.fn((op: string) => {
+			const next = op === "annotationTextPrepare" ? layouts.shift() : dispatches.shift()
+
+			return next instanceof Error ? Promise.reject(next) : Promise.resolve(next)
+		})
+		const engine = { call, queued: vi.fn() } as unknown as PdfEditEngine
+		const document = MupdfPdfDocument.open(engine, {
+			pageCount: 1,
+			tileSize: 256,
+			facts: { info: null, permissions: null, signatures: null, outline: null }
+		})
+
+		return { model: new PdfEditSessionModel(engine, document, STATE), call }
+	}
+
+	const layout = (): PdfTextLayout => ({ bytes: new Uint8Array(4), entries: [{ self: true, key: "k" }] })
+
+	it("lays the text out again once when another change overtook the layout", async () => {
+		const first = layout()
+		const second = layout()
+		const { model, call } = textSession([first, second], [new PdfEngineError("badRequest", TEXT_LAYOUT_STALE), RESULT])
+
+		await expect(model.dispatchText("annotations.text", ARGS)).resolves.toBe(RESULT)
+		expect(call.mock.calls.map(([op]) => op)).toEqual(["annotationTextPrepare", "dispatch", "annotationTextPrepare", "dispatch"])
+		expect(call).toHaveBeenNthCalledWith(4, "dispatch", { command: "annotations.text", args: { ...ARGS, layout: second } }, [
+			second.bytes.buffer
+		])
+	})
+
+	it("gives up after the second stale layout, and passes other refusals on", async () => {
+		const stale = new PdfEngineError("badRequest", TEXT_LAYOUT_STALE)
+		const twice = textSession([layout(), layout()], [stale, stale])
+
+		await expect(twice.model.dispatchText("annotations.text", ARGS)).rejects.toBe(stale)
+		expect(twice.call).toHaveBeenCalledTimes(4)
+
+		const refused = new PdfEngineError("badRequest", "other")
+		const once = textSession([layout()], [refused])
+
+		await expect(once.model.dispatchText("annotations.text", ARGS)).rejects.toBe(refused)
+		expect(once.call).toHaveBeenCalledTimes(2)
+	})
+
+	it("moves the arguments' buffers only with a command that takes no layout", async () => {
+		const xfdf = new Uint8Array(8)
+		const { model, call } = textSession([null], [RESULT])
+
+		await model.dispatchText("annotations.importXfdf", { xfdf }, [xfdf.buffer])
+
+		expect(call).toHaveBeenLastCalledWith("dispatch", { command: "annotations.importXfdf", args: { xfdf } }, [xfdf.buffer])
 	})
 })
 

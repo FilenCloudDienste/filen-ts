@@ -63,12 +63,15 @@ function setup(mode: AnnotationMode, variant: string | null, annotations: unknow
 	const commands: [string, unknown][] = []
 	const warm = vi.fn()
 	const swap = { warm } as never
-	const session = {
-		dispatch: (command: string, args: unknown) => {
-			commands.push([command, args])
+	const dispatch = (command: string, args: unknown) => {
+		commands.push([command, args])
 
-			return Promise.resolve({ state: { revision: 1 } })
-		},
+		return Promise.resolve({ state: { revision: 1 } })
+	}
+	// Text box commands lay their text out first in the engine; here they go straight to dispatch.
+	const session = {
+		dispatch,
+		dispatchText: dispatch,
 		getSnapshot: () => ({ state: { revision: 1 } })
 	} as unknown as PdfEditSessionModel
 	const finish = vi.fn()

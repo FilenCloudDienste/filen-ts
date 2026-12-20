@@ -1,3 +1,5 @@
+import type { PdfEmbeddedTextFont, PdfTextFont } from "@filen/office/core/pdfedit/annotations"
+import { fillTextFont, type PdfFillFont } from "@filen/office/core/pdfedit/textFonts"
 import type { PdfFillMark } from "@filen/office/dom/pdfedit/fillSign"
 import type { PdfPageRect, PdfSignatureRole, PdfVisualSignature } from "@filen/office/core/pdfedit/visualSignature"
 import { signatureAspect } from "@filen/office/core/pdfedit/visualSignature"
@@ -62,10 +64,34 @@ export function textBox(rect: PlacementRect, lineWidths: readonly number[], size
 	return { x: rect.x, y: top - height, width, height }
 }
 
+// The family a bundled face is registered under while Fill & Sign text is typed in it (signatureRender.ts): a name of
+// its own, so the box shows and measures the very face its subset embeds, never an installed font of the same name.
+export function fillFaceFamily(font: PdfEmbeddedTextFont): string {
+	return `Filen Fill ${font}`
+}
+
+// The CSS font stack each face is shown and measured in: a bundled face first (once loaded), a standard face where
+// installed; then a font with its advance widths (Arimo Arial's, Tinos Times New Roman's, Cousine Courier New's,
+// Carlito Calibri's, Caladea Cambria's), then a generic family.
+const FONT_STACKS: Readonly<Record<PdfTextFont, string>> = {
+	Helv: "Helvetica, Arial, Arimo, sans-serif",
+	TiRo: '"Times New Roman", Times, Tinos, serif',
+	Cour: '"Courier New", Courier, Cousine, monospace',
+	Arimo: `"${fillFaceFamily("Arimo")}", Arimo, Arial, Helvetica, sans-serif`,
+	Tinos: `"${fillFaceFamily("Tinos")}", Tinos, "Times New Roman", Times, serif`,
+	Cousine: `"${fillFaceFamily("Cousine")}", Cousine, "Courier New", Courier, monospace`,
+	Carlito: `"${fillFaceFamily("Carlito")}", Carlito, Calibri, sans-serif`,
+	Caladea: `"${fillFaceFamily("Caladea")}", Caladea, Cambria, Georgia, serif`
+}
+
+export function fillFontStack(font: PdfFillFont): string {
+	return FONT_STACKS[fillTextFont(font)]
+}
+
 let measure: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null = null
 
-// Widths of `text`'s lines in a Helvetica-like face at `size` points (the FreeText appearance's Helv).
-export function lineWidths(text: string, size: number): number[] {
+// Widths of `text`'s lines in `font` at `size` points.
+export function lineWidths(text: string, size: number, font: PdfFillFont): number[] {
 	measure ??=
 		typeof OffscreenCanvas === "function"
 			? new OffscreenCanvas(1, 1).getContext("2d")
@@ -73,9 +99,10 @@ export function lineWidths(text: string, size: number): number[] {
 
 	const context = measure
 
-	if (context === null) return text.split("\n").map(line => line.length * size * 0.55)
+	// Without a canvas: a monospace face's advance, wider than any proportional face's average.
+	if (context === null) return text.split("\n").map(line => line.length * size * 0.6)
 
-	context.font = `${String(size)}px Helvetica, Arial, sans-serif`
+	context.font = `${String(size)}px ${fillFontStack(font)}`
 
 	return text.split("\n").map(line => context.measureText(line).width)
 }

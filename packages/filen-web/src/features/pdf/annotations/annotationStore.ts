@@ -181,6 +181,14 @@ export class PdfAnnotationStore {
 
 	// --- The editor's annotations ---
 
+	// Whether `ref` may be a text box, whose text a change may lay out again in embedded fonts: false only for an
+	// annotation read as another kind.
+	mayBeTextBox(ref: PdfAnnotationRef): boolean {
+		const info = this.pages.get(ref.page)?.find(entry => entry.id === ref.id)
+
+		return info === undefined || info.type === "FreeText"
+	}
+
 	// A page's annotations as the editor has them, or null while they are read (asked for here).
 	annotations(page: number): readonly PdfAnnotationInfo[] | null {
 		const known = this.pages.get(page)

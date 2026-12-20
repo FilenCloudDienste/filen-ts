@@ -354,7 +354,10 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 				case "move":
 					return session.dispatch("annotations.move", { ...commit.ref, dx: commit.dx, dy: commit.dy })
 				case "resize":
-					return session.dispatch("annotations.resize", { ...commit.ref, rect: commit.rect })
+					// Only a text box's text is laid out again for its new size.
+					return store.mayBeTextBox(commit.ref)
+						? session.dispatchText("annotations.resize", { ...commit.ref, rect: commit.rect })
+						: session.dispatch("annotations.resize", { ...commit.ref, rect: commit.rect })
 				case "anchor":
 					return session.dispatch("annotations.anchor", { ...commit.ref, anchor: commit.anchor })
 				case "delete":
@@ -370,7 +373,7 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 			context.edit(session =>
 				commit.text.trim() === ""
 					? session.dispatch("annotations.delete", ref)
-					: session.dispatch("annotations.text", { ...ref, text: commit.text })
+					: session.dispatchText("annotations.text", { ...ref, text: commit.text })
 			)
 
 			return
@@ -383,14 +386,14 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 			store,
 			(session, author) =>
 				anchor === undefined
-					? session.dispatch("annotations.textBox", {
+					? session.dispatchText("annotations.textBox", {
 							...ANNOTATION_TEXT_STYLE,
 							page,
 							author,
 							rect: commit.rect,
 							text: commit.text
 						})
-					: session.dispatch("annotations.callout", {
+					: session.dispatchText("annotations.callout", {
 							...ANNOTATION_TEXT_STYLE,
 							page,
 							author,
@@ -793,7 +796,12 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 	const restyle = (info: PdfAnnotationInfo, change: PdfAnnotationStyleChange): void => {
 		if (info.locked || !context.editable) return
 
-		context.edit(session => session.dispatch("annotations.style", { page: info.page, id: info.id, style: change }))
+		// Opacity leaves a text box's text as laid out.
+		context.edit(session =>
+			info.type === "FreeText" && (change.font !== undefined || change.color !== undefined || change.width !== undefined)
+				? session.dispatchText("annotations.style", { page: info.page, id: info.id, style: change })
+				: session.dispatch("annotations.style", { page: info.page, id: info.id, style: change })
+		)
 	}
 
 	const remove = (info: PdfAnnotationInfo): void => {

@@ -69,8 +69,9 @@ export function importComments(context: PdfToolContext): void {
 
 			context.edit(async session => {
 				try {
-					// The bytes move to the engine, never copied.
-					const result = await session.dispatch("annotations.importXfdf", { xfdf }, undefined, [xfdf.buffer])
+					// Text boxes whose text a standard face cannot show are laid out in embedded fonts first; the bytes move to
+					// the engine when none is.
+					const result = await session.dispatchText("annotations.importXfdf", { xfdf }, [xfdf.buffer])
 
 					if (result.pages.length === 0) toast.info(i18n.t("preview:previewPdfCommentsImportNothingNew"))
 					else toast.success(i18n.t("preview:previewPdfCommentsImported"))

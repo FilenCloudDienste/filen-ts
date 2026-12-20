@@ -49,6 +49,24 @@ export const previewPdfAnnotations = {
 	previewPdfAnnotPopover: "Annotation",
 	/** Button in the annotation toolbar opening the colour picker */
 	previewPdfAnnotColor: "Color",
+	/** Label of the font picker for text: a text box's in the annotation toolbar, and Fill & Sign text's in its bar */
+	previewPdfAnnotFont: "Font",
+	/** Font picker entry: the standard Helvetica font every PDF reader has (nothing embedded) */
+	previewPdfAnnotFontHelv: "Helvetica",
+	/** Font picker entry: the standard Times font every PDF reader has (nothing embedded) */
+	previewPdfAnnotFontTiRo: "Times",
+	/** Font picker entry: the standard Courier font every PDF reader has (nothing embedded) */
+	previewPdfAnnotFontCour: "Courier",
+	/** Font picker entry: the Arimo font (a font name, embedded in the PDF) */
+	previewPdfAnnotFontArimo: "Arimo",
+	/** Font picker entry: the Tinos font (a font name, embedded in the PDF) */
+	previewPdfAnnotFontTinos: "Tinos",
+	/** Font picker entry: the Cousine font (a font name, embedded in the PDF) */
+	previewPdfAnnotFontCousine: "Cousine",
+	/** Font picker entry: the Carlito font (a font name, embedded in the PDF) */
+	previewPdfAnnotFontCarlito: "Carlito",
+	/** Font picker entry: the Caladea font (a font name, embedded in the PDF) */
+	previewPdfAnnotFontCaladea: "Caladea",
 	/** Label of the annotation's opacity slider */
 	previewPdfAnnotOpacity: "Opacity",
 	/** The opacity slider's value read by assistive technology. {{percent}}: 0 to 100 */

@@ -150,10 +150,10 @@ describe("comments as XFDF", () => {
 		})
 	}
 
-	it("imports a chosen file's bytes, moved to the engine unread here (UTF-16 too)", async () => {
+	it("imports a chosen file's bytes, unread here and moved to the engine when no text needs laying out (UTF-16 too)", async () => {
 		const bytes = new Uint8Array([0xff, 0xfe, 0x3c, 0, 0x78, 0])
-		const dispatch = vi.fn(() => Promise.resolve(RESULT))
-		const { context, changes } = editing({ dispatch })
+		const dispatchText = vi.fn(() => Promise.resolve(RESULT))
+		const { context, changes } = editing({ dispatchText })
 
 		picking(new File([bytes], "c.xfdf"))
 		importComments(context)
@@ -162,7 +162,7 @@ describe("comments as XFDF", () => {
 		})
 		await Promise.all(changes)
 
-		expect(dispatch).toHaveBeenCalledWith("annotations.importXfdf", { xfdf: bytes }, undefined, [expect.any(ArrayBuffer)])
+		expect(dispatchText).toHaveBeenCalledWith("annotations.importXfdf", { xfdf: bytes }, [expect.any(ArrayBuffer)])
 		expect(toast.success).toHaveBeenCalled()
 	})
 
@@ -175,7 +175,7 @@ describe("comments as XFDF", () => {
 		for (const [error, told] of outcomes) {
 			vi.clearAllMocks()
 
-			const { context, changes } = editing({ dispatch: vi.fn(() => Promise.reject(error)) })
+			const { context, changes } = editing({ dispatchText: vi.fn(() => Promise.reject(error)) })
 
 			picking(new File(["x"], "c.xfdf"))
 			importComments(context)
@@ -187,7 +187,7 @@ describe("comments as XFDF", () => {
 		}
 
 		const failed = new PdfEngineError("overBudget", "too big")
-		const session = { dispatch: vi.fn(() => Promise.reject(failed)) } as unknown as PdfEditSessionModel
+		const session = { dispatchText: vi.fn(() => Promise.reject(failed)) } as unknown as PdfEditSessionModel
 		const settled: Promise<unknown>[] = []
 		const edit = vi.fn((change: (live: PdfEditSessionModel) => Promise<unknown>) => {
 			settled.push(

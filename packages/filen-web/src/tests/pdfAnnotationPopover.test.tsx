@@ -3,14 +3,17 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { PDF_PRESET_STAMPS, type PdfAnnotationInfo } from "@filen/office/core/pdfedit/annotations"
+import { PDF_TEXT_FONTS } from "@filen/office/core/pdfedit/textFonts"
 import { PdfAnnotationPopover } from "@/features/pdf/annotations/annotationPopover"
 import {
 	clampWidth,
 	colorKey,
 	hasColor,
+	hasFont,
 	hasStrokeWidth,
 	opacityPercent,
-	PDF_STAMP_KEYS
+	PDF_STAMP_KEYS,
+	PDF_TEXT_FONT_KEYS
 } from "@/features/pdf/annotations/annotationPopover.logic"
 import { i18n } from "@/lib/i18n"
 
@@ -76,6 +79,13 @@ describe("annotation popover logic", () => {
 		expect(clampWidth(40)).toBe(12)
 	})
 
+	it("names every text box font", () => {
+		expect(hasFont({ type: "FreeText" })).toBe(true)
+		expect(hasFont({ type: "Ink" })).toBe(false)
+
+		for (const font of PDF_TEXT_FONTS) expect(i18n.t(`preview:${PDF_TEXT_FONT_KEYS[font]}`)).not.toBe(PDF_TEXT_FONT_KEYS[font])
+	})
+
 	it("names every preset stamp", () => {
 		for (const stamp of PDF_PRESET_STAMPS) expect(i18n.t(`preview:${PDF_STAMP_KEYS[stamp]}`)).not.toBe(PDF_STAMP_KEYS[stamp])
 	})
@@ -110,6 +120,27 @@ describe("PdfAnnotationPopover", () => {
 		fireEvent.keyDown(opacity, { key: "ArrowRight" })
 		expect(onStyle).toHaveBeenCalledTimes(1)
 		expect(onStyle).toHaveBeenCalledWith({ opacity: 0.55 })
+	})
+
+	it("picks a text box's font, and offers none for other annotations", () => {
+		const { onStyle } = popover(info({ type: "FreeText", geometry: "rect", font: "Helv" }))
+		const trigger = screen.getByRole("combobox", { name: "Font" })
+
+		expect(trigger.textContent).toContain("Helvetica")
+		fireEvent.click(trigger)
+
+		const option = screen.getByRole("option", { name: "Carlito" })
+
+		fireEvent.pointerDown(option, { pointerType: "mouse", button: 0 })
+		fireEvent.mouseDown(option, { button: 0 })
+		fireEvent.pointerUp(option, { pointerType: "mouse", button: 0 })
+		fireEvent.mouseUp(option, { button: 0 })
+		fireEvent.click(option)
+		expect(onStyle).toHaveBeenCalledWith({ font: "Carlito" })
+
+		cleanup()
+		popover(info())
+		expect(screen.queryByRole("combobox", { name: "Font" })).toBeNull()
 	})
 
 	it("opens the comment thread and deletes", () => {

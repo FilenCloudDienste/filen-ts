@@ -1,5 +1,6 @@
 import type * as Mupdf from "mupdf"
 import type { PdfSignatureState, PdfToolClass } from "../../../core/pdfedit/signaturePolicy"
+import type { PdfTextProbe } from "../annotations/textAppearance"
 import { PdfEngineRefusal } from "../context"
 import type { MupdfModule } from "../protocol"
 
@@ -18,6 +19,9 @@ export interface PdfCommandContext {
 	// The 0-based index of the page with object number `pageObject`.
 	pageOf(pageObject: number): number | undefined
 	readonly now: () => Date
+	// Set by the text layout request's dry run: a command that changes a text box hands it here instead of drawing its
+	// text (annotations/textAppearance.ts).
+	readonly textProbe?: PdfTextProbe
 }
 
 // A command that makes an object the page then selects (an annotation) reports it beside the pages it touched.
@@ -47,6 +51,9 @@ export interface PdfCommand<A> {
 	readonly target?: "id" | "widget"
 	// The bytes it adds to the document (a picture, a page's file): counted against the size the editor edits.
 	bytes?(args: A, mupdf: MupdfModule): number
+	// Whether a run with these arguments may make or change a text box whose text needs a layout in embedded fonts
+	// (annotations/textAppearance.ts); false spares the layout request its dry run. Absent: it may.
+	mayLayOutText?(args: A): boolean
 	// The arguments when well-formed, else null (answered "badRequest").
 	parse(args: unknown): A | null
 	run(context: PdfCommandContext, args: A): readonly number[] | PdfCommandOutcome

@@ -18,14 +18,17 @@ function contextThat(fate: { readonly session: PdfEditSessionModel } | "drops") 
 	return { context, changes }
 }
 
-function sessionAnswering(dispatch: PdfEditSessionModel["dispatch"]): PdfEditSessionModel {
-	return { dispatch } as unknown as PdfEditSessionModel
+function sessionAnswering(
+	dispatch: PdfEditSessionModel["dispatch"],
+	dispatchText: PdfEditSessionModel["dispatchText"] = vi.fn()
+): PdfEditSessionModel {
+	return { dispatch, dispatchText } as unknown as PdfEditSessionModel
 }
 
 const RESULT = { pages: [0], widgets: [] } as unknown as PdfCommandResult
 
-function fakeStore() {
-	return { compose: vi.fn(), selectRef: vi.fn() }
+function fakeStore(textBox = false) {
+	return { compose: vi.fn(), selectRef: vi.fn(), mayBeTextBox: vi.fn(() => textBox) }
 }
 
 describe("applied", () => {
@@ -75,6 +78,18 @@ describe("postComment", () => {
 		expect(await postComment(context, store as unknown as PdfAnnotationStore, comment, "first", "Ann")).toBe("7")
 		expect(dispatch).toHaveBeenCalledWith("annotations.text", { page: 1, id: 7, text: "first" })
 		expect(store.compose).toHaveBeenCalledWith(null)
+	})
+
+	it("lays out a text box's new text first", async () => {
+		const dispatch = vi.fn(() => Promise.resolve(RESULT))
+		const dispatchText = vi.fn(() => Promise.resolve(RESULT))
+		const { context } = contextThat({ session: sessionAnswering(dispatch, dispatchText) })
+		const store = fakeStore(true)
+		const comment: PdfComposing = { kind: "comment", ref: { page: 1, id: 7 } }
+
+		expect(await postComment(context, store as unknown as PdfAnnotationStore, comment, "Привет", "Ann")).toBe("7")
+		expect(dispatchText).toHaveBeenCalledWith("annotations.text", { page: 1, id: 7, text: "Привет" })
+		expect(dispatch).not.toHaveBeenCalled()
 	})
 
 	it("answers null on refusal, composing cleared and nothing selected", async () => {

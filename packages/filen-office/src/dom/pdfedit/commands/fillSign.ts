@@ -7,8 +7,11 @@ import {
 } from "../../../core/pdfedit/visualSignature"
 import { PdfEngineRefusal } from "../context"
 import { insertedImageBytes } from "../pages/organise"
+import { fillTextFont, isFillFont, needsTextLayout } from "../../../core/pdfedit/textFonts"
 import { addFillMark, addFillText, placeVisualSignature, type PdfFillFont, type PdfFillMark, type PdfRgb } from "../fillSign"
-import { MAX_AUTHOR } from "./annotations"
+import { annotationId } from "../annotations/shared"
+import type { PdfTextLayout } from "../annotations/textAppearance"
+import { guarded, laidOut, MAX_AUTHOR, parseLayout } from "./annotations"
 import {
 	isFiniteNumber,
 	isIndex,
@@ -40,6 +43,8 @@ export interface PdfFillSignCommands {
 		readonly font: PdfFillFont
 		readonly size: number
 		readonly color: PdfRgb
+		// Laid out ahead for a bundled face, or text a standard face cannot show (annotations/textAppearance.ts).
+		readonly layout?: PdfTextLayout
 	}
 	"fillSign.mark": PdfFillPlacement & { readonly mark: PdfFillMark; readonly color: PdfRgb }
 	"fillSign.signature": PdfFillPlacement & { readonly role: PdfSignatureRole; readonly signature: PdfVisualSignature }
@@ -54,7 +59,6 @@ const MAX_FONT_SIZE = 1000
 const MAX_PNG_BYTES = 4 * 1024 * 1024
 const MAX_SIGNATURE_SIDE = 100_000
 const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
-const FONTS: readonly PdfFillFont[] = ["sans", "serif", "mono"]
 const MARKS: readonly PdfFillMark[] = ["check", "cross", "dot"]
 
 function isFiniteIn(value: unknown, min: number, max: number): value is number {
@@ -137,27 +141,45 @@ export const FILL_SIGN_COMMANDS: PdfCommandTable<PdfFillSignCommands> = {
 			if (placement === null || color === null || !isRecord(args)) return null
 
 			const text = args["text"]
-			const font = FONTS.find(candidate => candidate === args["font"])
+			const font = args["font"]
 			const size = args["size"]
 
-			return isText(text, MAX_TEXT) && text.trim() !== "" && font !== undefined && isFiniteIn(size, 1, MAX_FONT_SIZE)
-				? { ...placement, text, font, size, color }
+			const layout = parseLayout(args)
+
+			return isText(text, MAX_TEXT) && text.trim() !== "" && isFillFont(font) && isFiniteIn(size, 1, MAX_FONT_SIZE) && layout.ok
+				? { ...placement, text, font, size, color, ...(layout.value === undefined ? {} : { layout: layout.value }) }
 				: null
 		},
+		bytes: args => args.layout?.bytes.byteLength ?? 0,
+		// The box is new: its arguments alone decide whether it needs a layout.
+		mayLayOutText: args => needsTextLayout(fillTextFont(args.font), args.text),
 		run: (context, args) => {
 			const { page, box } = placeOn(context, args)
+			let made: { readonly page: number; readonly id: number } | null = null
 
-			addFillText(page, {
-				box,
-				text: args.text,
-				font: args.font,
-				size: args.size,
-				color: args.color,
-				author: args.author,
-				date: context.now()
-			})
+			return guarded(context, () =>
+				laidOut(
+					context,
+					null,
+					args.layout,
+					() => {
+						const annotation = addFillText(page, {
+							box,
+							text: args.text,
+							font: args.font,
+							size: args.size,
+							color: args.color,
+							author: args.author,
+							date: context.now()
+						})
 
-			return [args.page]
+						made = { page: args.page, id: annotationId(annotation) }
+
+						return [args.page]
+					},
+					() => made
+				)
+			)
 		}
 	},
 	"fillSign.mark": {

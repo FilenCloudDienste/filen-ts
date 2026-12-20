@@ -23,7 +23,8 @@ vi.mock("@/features/office/lib/officeSettings", () => ({ useOfficeSettings: () =
 const { PdfFieldOverlay } = await import("@/features/pdf/session/fieldOverlay")
 const { combSpacing, controlField, engineFields, fieldEmpty, pdfjsFields } = await import("@/features/pdf/session/fieldOverlay.logic")
 const { pdfFormSaveGate } = await import("@/features/pdf/forms/formSave")
-const { FillSignOverlay, FillSignToolOverlay } = await import("@/features/pdf/fillSign/fillSignPlacement")
+const { FillSignOverlay, FillSignTextPanel, FillSignToolOverlay } = await import("@/features/pdf/fillSign/fillSignPlacement")
+const { setFillTextChoice } = await import("@/features/pdf/fillSign/fillSignChoice")
 const { PdfLiveRegion } = await import("@/features/pdf/tools/pdfLiveRegion")
 const { markSize, pageBox, signatureSize, textBox } = await import("@/features/pdf/fillSign/fillSign.logic")
 
@@ -99,7 +100,8 @@ function pdfjsDocument(): PdfDomDocument {
 function fakeSession() {
 	const dispatch = vi.fn((_command: string, _args: unknown) => Promise.resolve({ pages: [], state: {}, widgets: [] }))
 
-	return { dispatch, session: { dispatch } as unknown as PdfEditSessionModel }
+	// Fill & Sign text lays its text out first in the engine; here it goes straight to dispatch.
+	return { dispatch, session: { dispatch, dispatchText: dispatch } as unknown as PdfEditSessionModel }
 }
 
 function fakeSwap(session: PdfEditSessionModel) {
@@ -478,5 +480,94 @@ describe("Fill & Sign placement", () => {
 			"fillSign.text",
 			expect.objectContaining({ page: 1, text: "Signed in Berlin", font: "sans", size: 12, author: "Jane Doe" })
 		)
+	})
+
+	it("types text in the face picked in its bar: the text box faces, the bundled ones too", async () => {
+		const edit = vi.fn()
+		const added: { readonly family: string; readonly source: string }[] = []
+
+		// The bundled face picked is registered for the typing box and its measure.
+		class FakeFontFace {
+			readonly family: string
+			readonly source: string
+
+			constructor(family: string, source: string) {
+				this.family = family
+				this.source = source
+			}
+
+			load(): Promise<this> {
+				return Promise.resolve(this)
+			}
+		}
+
+		vi.stubGlobal("FontFace", FakeFontFace)
+		Object.defineProperty(document, "fonts", {
+			configurable: true,
+			value: {
+				add: (face: FakeFontFace) => {
+					added.push({ family: face.family, source: face.source })
+				}
+			}
+		})
+
+		render(
+			<FillSignTextPanel
+				context={fakeToolContext({ edit })}
+				document={pdfjsDocument()}
+				active
+				phone={false}
+			/>
+		)
+		// The bar starts the editor, as the other Fill & Sign tools' panels do.
+		expect(edit).toHaveBeenCalledTimes(1)
+
+		const trigger = screen.getByRole("combobox", { name: "Font" })
+
+		expect(trigger.textContent).toContain("Helvetica")
+		fireEvent.click(trigger)
+		expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual([
+			"Helvetica",
+			"Times",
+			"Courier",
+			"Arimo",
+			"Tinos",
+			"Cousine",
+			"Carlito",
+			"Caladea"
+		])
+
+		const option = screen.getByRole("option", { name: "Caladea" })
+
+		fireEvent.pointerDown(option, { pointerType: "mouse", button: 0 })
+		fireEvent.mouseDown(option, { button: 0 })
+		fireEvent.pointerUp(option, { pointerType: "mouse", button: 0 })
+		fireEvent.mouseUp(option, { button: 0 })
+		fireEvent.click(option)
+		await waitFor(() => {
+			expect(screen.getByRole("combobox", { name: "Font" }).textContent).toContain("Caladea")
+		})
+		cleanup()
+
+		try {
+			const { dispatch, surface } = renderOverlay({ kind: "text" })
+
+			fireEvent.click(surface, { clientX: 300, clientY: 200 })
+
+			const editor = await screen.findByRole("textbox", { name: "Text to add" })
+
+			expect(editor.style.fontFamily).toContain("Filen Fill Caladea")
+			expect(added.map(face => face.family)).toEqual(["Filen Fill Caladea"])
+			expect(added[0]?.source).toMatch(/Caladea-Regular[^"]*\.woff2"\) format\("woff2"\)$/u)
+			fireEvent.change(editor, { target: { value: "Caladea text" } })
+			fireEvent.keyDown(editor, { key: "Enter" })
+			await waitFor(() => {
+				expect(dispatch).toHaveBeenCalledWith("fillSign.text", expect.objectContaining({ text: "Caladea text", font: "Caladea" }))
+			})
+		} finally {
+			setFillTextChoice("sans")
+			vi.unstubAllGlobals()
+			Reflect.deleteProperty(document, "fonts")
+		}
 	})
 })

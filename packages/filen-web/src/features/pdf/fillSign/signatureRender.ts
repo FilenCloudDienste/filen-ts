@@ -1,9 +1,13 @@
 import { OFFICE_FONT_URLS } from "virtual:office-fonts"
 import type { PdfSignatureImage } from "@filen/office/core/pdfedit/visualSignature"
+import { bundledFace } from "@filen/office/core/fonts"
+import { fillTextFont, isEmbeddedTextFont, textFontFamily, type PdfFillFont } from "@filen/office/core/pdfedit/textFonts"
 import { PDF_SIGNATURE_MAX_PNG_BYTES } from "@filen/shared/pdfSignatures"
 import { extensionOf } from "@/features/drive/lib/preview.logic"
 import { HEIC_EXTENSIONS } from "@/features/preview/lib/imageFormat"
 import { fittedHeicBitmap } from "@/features/pdf/annotations/stampImage"
+import { fillFaceFamily } from "@/features/pdf/fillSign/fillSign.logic"
+import { log } from "@/lib/log"
 import {
 	needsSignatureFallback,
 	SIGNATURE_FALLBACK_FAMILY,
@@ -64,6 +68,21 @@ export async function loadSignatureFonts(styles: readonly SignatureStyle[], fall
 	if (fallback) loads.push(loadFace(SIGNATURE_FALLBACK_FAMILY, OFFICE_FONT_URLS[FALLBACK_FONT_FILE]))
 
 	await Promise.all(loads)
+}
+
+// Registers the bundled face Fill & Sign text is typed in (its regular, as placed), so the typing box shows it and its
+// box is measured in it. Null for a standard face, which draws no font of the set. Never rejects: a face not loaded
+// leaves its font stack's next font, and the next call tries again.
+export function loadFillTextFace(font: PdfFillFont): Promise<void> | null {
+	const face = fillTextFont(font)
+
+	if (!isEmbeddedTextFont(face)) return null
+
+	const file = bundledFace(textFontFamily(face), 400, false)?.file
+
+	return loadFace(fillFaceFamily(face), file === undefined ? undefined : OFFICE_FONT_URLS[file]).catch((error: unknown) => {
+		log.warn("pdf", "fill text face not loaded", { face, error })
+	})
 }
 
 // Strokes (flat x, y runs) as one SVG path, for thumbnails.

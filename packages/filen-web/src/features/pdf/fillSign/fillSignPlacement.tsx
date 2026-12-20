@@ -1,15 +1,34 @@
 import { useEffect, useEffectEvent, useId, useState, type CSSProperties, type MouseEvent } from "react"
 import { useTranslation } from "react-i18next"
 import { pdfBox, type PdfViewport } from "@filen/office/dom/pdf"
-import { placementPosition, placementStart, useKeyboardPlacement, type PlacementRect } from "@filen/office/react/pdfedit"
+import {
+	placementPosition,
+	placementStart,
+	useKeyboardPlacement,
+	type PdfEditSessionModel,
+	type PlacementRect
+} from "@filen/office/react/pdfedit"
+import { fillTextFont, PDF_FILL_FONTS } from "@filen/office/core/pdfedit/textFonts"
+import { Label } from "@/components/ui/label"
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { PDF_TEXT_FONT_KEYS } from "@/features/pdf/annotations/annotationPopover.logic"
 import { useOfficeSettings } from "@/features/office/lib/officeSettings"
 import { SignatureDialog } from "@/features/pdf/fillSign/signatureDialog"
+import { loadFillTextFace } from "@/features/pdf/fillSign/signatureRender"
 import { useAnnouncement } from "@/features/pdf/tools/liveRegion"
-import { fillSignChoice, setFillSignChoice, useFillSignChoice } from "@/features/pdf/fillSign/fillSignChoice"
+import {
+	fillSignChoice,
+	fillTextChoice,
+	setFillSignChoice,
+	setFillTextChoice,
+	useFillSignChoice,
+	useFillTextChoice
+} from "@/features/pdf/fillSign/fillSignChoice"
 import {
 	FILL_SIGN_MODES,
 	FILL_TEXT_BOX,
 	FILL_TEXT_SIZE,
+	fillFontStack,
 	lineWidths,
 	markSize,
 	pageBox,
@@ -46,6 +65,7 @@ export function FillSignOverlay({ mode, context, page, viewport, editing }: Fill
 	const { t } = useTranslation("preview")
 	const settings = useOfficeSettings()
 	const choice = useFillSignChoice()
+	const font = useFillTextChoice()
 	const hintId = useId()
 	const pageSize = { width: viewport.viewBox[2] ?? 0, height: viewport.viewBox[3] ?? 0 }
 	const signature = mode.kind === "signature" && choice?.role === mode.role ? choice.signature : null
@@ -99,19 +119,26 @@ export function FillSignOverlay({ mode, context, page, viewport, editing }: Fill
 
 		if (text.trim() === "") return
 
-		const rect = textBox(editor.rect, lineWidths(text, FILL_TEXT_SIZE), FILL_TEXT_SIZE)
+		// The face picked now: the bar's picker takes the focus from the box, which commits it.
+		const face = fillTextChoice()
+		const origin = editor.rect
+		const dispatch = (session: PdfEditSessionModel): Promise<unknown> => {
+			const rect = textBox(origin, lineWidths(text, FILL_TEXT_SIZE, face), FILL_TEXT_SIZE)
 
-		context.edit(session =>
-			session.dispatch("fillSign.text", {
+			return session.dispatchText("fillSign.text", {
 				page,
 				box: pageBox(rect, pageSize.height),
 				text,
-				font: "sans",
+				font: face,
 				size: FILL_TEXT_SIZE,
 				color: BLACK,
 				author
 			})
-		)
+		}
+		// A bundled face is measured once loaded (the bar starts loading it when picked).
+		const loading = loadFillTextFace(face)
+
+		context.edit(session => (loading === null ? dispatch(session) : loading.then(() => dispatch(session))))
 	}
 
 	if (!editing || (mode.kind === "signature" && signature === null)) return null
@@ -172,7 +199,7 @@ export function FillSignOverlay({ mode, context, page, viewport, editing }: Fill
 						...viewportRect(viewport, editor.rect),
 						minWidth: FILL_TEXT_BOX.width * viewport.scale,
 						fontSize: FILL_TEXT_SIZE * viewport.scale,
-						fontFamily: "Helvetica, Arial, sans-serif",
+						fontFamily: fillFontStack(font),
 						lineHeight: 1.2
 					}}
 					onChange={event => {
@@ -259,7 +286,66 @@ export function FillSignInitialsPanel(props: PdfToolPanelProps) {
 	)
 }
 
-// The text and mark tools' panel: starts the editor (their overlays draw on its pages).
+// Fill in text's bar: the face text is typed in (the text box faces: the standard ones, then the bundled ones embedded
+// as subsets). Starts the editor, as the other tools' panel does.
+export function FillSignTextPanel({ context }: PdfToolPanelProps) {
+	const { t } = useTranslation("preview")
+	const font = useFillTextChoice()
+	const id = useId()
+	const start = useEffectEvent(() => {
+		context.edit(() => Promise.resolve())
+	})
+
+	useEffect(() => {
+		start()
+	}, [])
+
+	// The picked face, loaded ahead of the box typed in it.
+	useEffect(() => {
+		void loadFillTextFace(font)
+	}, [font])
+
+	return (
+		<div
+			role="toolbar"
+			aria-label={t("previewPdfFillText")}
+			className="flex flex-wrap items-center gap-2 border-b border-border bg-background px-3 py-2"
+			data-preview-surface
+		>
+			<Label htmlFor={`${id}-font`}>{t("previewPdfAnnotFont")}</Label>
+			<Select
+				items={PDF_FILL_FONTS.map(face => ({ value: face, label: t(PDF_TEXT_FONT_KEYS[fillTextFont(face)]) }))}
+				value={font}
+				onValueChange={next => {
+					const face = PDF_FILL_FONTS.find(entry => entry === next)
+
+					if (face !== undefined) setFillTextChoice(face)
+				}}
+			>
+				<SelectTrigger
+					id={`${id}-font`}
+					className="h-8 min-w-32"
+				>
+					<SelectValue />
+				</SelectTrigger>
+				<SelectContent data-preview-surface>
+					<SelectGroup>
+						{PDF_FILL_FONTS.map(face => (
+							<SelectItem
+								key={face}
+								value={face}
+							>
+								{t(PDF_TEXT_FONT_KEYS[fillTextFont(face)])}
+							</SelectItem>
+						))}
+					</SelectGroup>
+				</SelectContent>
+			</Select>
+		</div>
+	)
+}
+
+// The mark tools' panel: starts the editor (their overlays draw on its pages).
 export function FillSignStartPanel({ context }: PdfToolPanelProps) {
 	const start = useEffectEvent(() => {
 		context.edit(() => Promise.resolve())

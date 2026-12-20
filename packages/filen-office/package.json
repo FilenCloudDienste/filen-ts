@@ -108,6 +108,7 @@
 		"./react/pdfedit/tools": "./src/react/pdfedit/tools/index.ts",
 		"./css/pdfedit.css": "./src/css/pdfedit.css",
 		"./core/pdfedit/fontMatch": "./src/core/pdfedit/fontMatch.ts",
+		"./core/pdfedit/textFonts": "./src/core/pdfedit/textFonts.ts",
 		"./core/pdfedit/textLayout": "./src/core/pdfedit/textLayout.ts",
 		"./dom/pdfedit/overlay": "./src/dom/pdfedit/overlay.ts",
 		"./dom/pdfedit/textEdit": "./src/dom/pdfedit/textEdit/index.ts",

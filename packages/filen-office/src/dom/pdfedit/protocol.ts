@@ -17,6 +17,8 @@ import type { OcrRenderedPage } from "./ocr/pipeline"
 import type { TextEditSource, TextEditStyle } from "./textEdit/prepare"
 import type { PdfPageMarks } from "../../core/pdfedit/pageMarks"
 import type { TextEditChar, TextEditHit } from "./textEdit/target"
+import type { PdfTextLayout } from "./annotations/textAppearance"
+import type { PdfTextLayoutCommand } from "./commands/annotations"
 
 // What a page and a PDF engine worker (MuPDF) say to each other. Requests carry an id and get exactly one answer;
 // the worker also posts events (a render started, the engine was poisoned). Everything is plain data; bitmaps and
@@ -337,6 +339,13 @@ export interface PdfEngineOps {
 	textPrepare: {
 		readonly args: { readonly source: TextEditSource; readonly text: string; readonly style: TextEditStyle }
 		readonly value: Uint8Array | null
+	}
+	// The text of the text boxes a command would make or change (`args` as it takes them, without a layout) laid out with
+	// every other laid-out text box in a bundled face they use, for the command's `layout`; null when none needs one (a
+	// standard face shows their text). Served by a worker that registers annotationTextPrepareRequest with its font files.
+	annotationTextPrepare: {
+		readonly args: { readonly command: PdfTextLayoutCommand; readonly args: unknown }
+		readonly value: PdfTextLayout | null
 	}
 	// Page marks laid out into an overlay PDF with a page per page of `pages` (distinct, 0-based), each the size of its
 	// page as it shows, before the command that grafts it (pageMarks.add). Served by a worker that registers

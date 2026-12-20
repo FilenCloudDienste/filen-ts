@@ -21,6 +21,7 @@ import {
 	type PdfTextAlign,
 	type PdfTextFont
 } from "../../../core/pdfedit/annotations"
+import { textFontResource } from "../../../core/pdfedit/textFonts"
 import {
 	annotationId,
 	checkRect,
@@ -93,8 +94,8 @@ export function fontSize(size: number): number {
 	return Math.min(MAX_FONT_SIZE, Math.max(MIN_FONT_SIZE, finite(size, "size")))
 }
 
-// A text box (FreeText) of plain text in `rect`, without border or fill. Its text is drawn with a standard face
-// (no font is embedded), so it shows what that face's encoding covers.
+// A text box (FreeText) of plain text in `rect`, without border or fill. MuPDF draws text a standard face shows; any
+// other text, or a bundled face, is drawn from a layout made ahead (textAppearance.ts).
 export function addTextBox(
 	document: PDFDocument,
 	input: PdfAuthored & PdfTextBoxStyle & { readonly rect: PdfRect; readonly text: string; readonly opacity?: number }
@@ -103,7 +104,7 @@ export function addTextBox(
 
 	annotation.setRect(mutableRect(checkRect(input.rect)))
 	annotation.setContents(input.text)
-	annotation.setDefaultAppearance(input.font, fontSize(input.size), mutableRgb(input.color))
+	annotation.setDefaultAppearance(textFontResource(input.font), fontSize(input.size), mutableRgb(input.color))
 	annotation.setQuadding(TEXT_ALIGN[input.align])
 	annotation.setBorderWidth(0)
 
@@ -222,7 +223,7 @@ export function addCallout(
 
 	annotation.setRect([rect[0] + inset, rect[1] + inset, rect[2] - inset, rect[3] - inset])
 	annotation.setContents(input.text)
-	annotation.setDefaultAppearance(input.font, fontSize(input.size), mutableRgb(input.color))
+	annotation.setDefaultAppearance(textFontResource(input.font), fontSize(input.size), mutableRgb(input.color))
 	annotation.setQuadding(TEXT_ALIGN[input.align])
 	annotation.setIntent("FreeTextCallout")
 	const [endX, endY] = calloutEnd(rect, anchor)

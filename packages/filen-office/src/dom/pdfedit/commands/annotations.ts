@@ -4,6 +4,7 @@ import {
 	PDF_MEASURE_UNITS,
 	PDF_PRESET_STAMPS,
 	PDF_REVIEW_STATES,
+	type PdfAnnotationRef,
 	type PdfLineEnding,
 	type PdfMarkupKind,
 	type PdfMeasureKind,
@@ -45,10 +46,21 @@ import {
 	setCalloutAnchor,
 	setReviewState,
 	withPageScope,
+	xfdfNeedsTextLayout,
 	type PdfAnnotationStyle,
 	type PdfCreated
 } from "../annotations/index"
 import { parseXfdf, XFDF_MAX_BYTES, XfdfError, type XfdfAnnotation } from "../../../core/pdfedit/xfdf"
+import { isTextFont, needsTextLayout } from "../../../core/pdfedit/textFonts"
+import {
+	layOutMade,
+	PDF_TEXT_LAYOUT_MAX_CHARS,
+	PDF_TEXT_LAYOUT_MAX_ENTRIES,
+	PDF_TEXT_LAYOUT_MAX_KEY,
+	withTextLayout,
+	type PdfTextLayout,
+	type PdfTextLayoutEntry
+} from "../annotations/textAppearance"
 import { PdfEngineRefusal } from "../context"
 import { insertedImageBytes } from "../pages/organise"
 import {
@@ -104,9 +116,23 @@ const ENDINGS: readonly PdfLineEnding[] = [
 	"RClosedArrow",
 	"Slash"
 ]
-// Text boxes and callouts name one of the faces MuPDF's appearance synthesis resolves without embedding a font: any
-// other name in /DA is drawn as Helvetica, so it would show a face the box does not say it has.
-const FONTS: readonly PdfTextFont[] = ["Helv", "TiRo", "Cour"]
+// The commands that take a text layout, laid out ahead by the annotationTextPrepare request.
+export const PDF_TEXT_LAYOUT_COMMANDS = [
+	"annotations.textBox",
+	"annotations.callout",
+	"annotations.text",
+	"annotations.style",
+	"annotations.resize",
+	"annotations.importXfdf",
+	"fillSign.text"
+] as const
+
+export type PdfTextLayoutCommand = (typeof PDF_TEXT_LAYOUT_COMMANDS)[number]
+
+// The largest text layout a command takes (core/pdfedit/textBoxLayout.ts: subsets of the faces its boxes use).
+const MAX_LAYOUT_BYTES = 32 * 1024 * 1024
+// A layout's entry keys together: the boxes' texts escaped (at most six characters each) and their geometry.
+const MAX_LAYOUT_KEYS = 6 * PDF_TEXT_LAYOUT_MAX_CHARS + 1024 * PDF_TEXT_LAYOUT_MAX_ENTRIES
 const ALIGNS: readonly PdfTextAlign[] = ["left", "center", "right"]
 
 interface Target {
@@ -119,6 +145,11 @@ interface Authored {
 	readonly author: string
 }
 
+// Laid out ahead (annotationTextPrepare) for a text box whose text is set in embedded fonts (textAppearance.ts).
+interface Laid {
+	readonly layout?: PdfTextLayout
+}
+
 interface Stroke {
 	readonly color?: PdfRgb
 	readonly width?: number
@@ -126,14 +157,15 @@ interface Stroke {
 }
 
 export interface PdfAnnotationCommands {
-	"annotations.textBox": Authored & {
-		readonly rect: PdfRect
-		readonly text: string
-		readonly font: PdfTextFont
-		readonly size: number
-		readonly color: PdfRgb
-		readonly align: PdfTextAlign
-	}
+	"annotations.textBox": Authored &
+		Laid & {
+			readonly rect: PdfRect
+			readonly text: string
+			readonly font: PdfTextFont
+			readonly size: number
+			readonly color: PdfRgb
+			readonly align: PdfTextAlign
+		}
 	"annotations.ink": Authored & Stroke & { readonly strokes: readonly (readonly PdfPoint[])[] }
 	"annotations.inkStroke": Target & { readonly stroke: readonly PdfPoint[] }
 	// Over `quads`, or over the text between `from` and `to` (the page's structured text finds the quads).
@@ -152,24 +184,25 @@ export interface PdfAnnotationCommands {
 	"annotations.stamp": Authored & { readonly rect: PdfRect; readonly name: PdfPresetStamp }
 	"annotations.note": Authored & { readonly at: PdfPoint; readonly text: string; readonly color?: PdfRgb }
 	"annotations.move": Target & { readonly dx: number; readonly dy: number }
-	"annotations.resize": Target & { readonly rect: PdfRect }
+	"annotations.resize": Target & Laid & { readonly rect: PdfRect }
 	// Points a callout's leader at `anchor`.
 	"annotations.anchor": Target & { readonly anchor: PdfPoint }
-	"annotations.style": Target & { readonly style: PdfAnnotationStyle }
-	"annotations.text": Target & { readonly text: string }
+	"annotations.style": Target & Laid & { readonly style: PdfAnnotationStyle }
+	"annotations.text": Target & Laid & { readonly text: string }
 	"annotations.delete": Target
 	"annotations.reply": Target & { readonly text: string; readonly author: string }
 	"annotations.state": Target & { readonly state: PdfReviewState; readonly author: string }
 	// A text box with a leader line pointing at `anchor`.
-	"annotations.callout": Authored & {
-		readonly rect: PdfRect
-		readonly text: string
-		readonly font: PdfTextFont
-		readonly size: number
-		readonly color: PdfRgb
-		readonly align: PdfTextAlign
-		readonly anchor: PdfPoint
-	}
+	"annotations.callout": Authored &
+		Laid & {
+			readonly rect: PdfRect
+			readonly text: string
+			readonly font: PdfTextFont
+			readonly size: number
+			readonly color: PdfRgb
+			readonly align: PdfTextAlign
+			readonly anchor: PdfPoint
+		}
 	// A polygon (optionally filled, or drawn as a cloud) or a polyline (with line endings).
 	"annotations.poly": Authored &
 		Stroke & {
@@ -186,7 +219,7 @@ export interface PdfAnnotationCommands {
 	// Every annotation drawn into its page (the save option "Flatten annotations").
 	"annotations.flatten": Record<string, never>
 	// The comments of an XFDF file (its bytes, UTF-8 or UTF-16) added to the document (core/pdfedit/xfdf.ts).
-	"annotations.importXfdf": { readonly xfdf: Uint8Array }
+	"annotations.importXfdf": { readonly xfdf: Uint8Array } & Laid
 	// A file embedded as a document attachment, and one removed by its key.
 	"annotations.attach": AttachedFile
 	"annotations.detach": { readonly key: string }
@@ -233,7 +266,7 @@ function textStyle(
 	args: Readonly<Record<string, unknown>>
 ): { rect: PdfRect; text: string; font: PdfTextFont; size: number; color: PdfRgb; align: PdfTextAlign } | null {
 	const box = parseRect(args["rect"])
-	const font = oneOf(args["font"], FONTS)
+	const font = isTextFont(args["font"]) ? args["font"] : null
 	const align = oneOf(args["align"], ALIGNS)
 	const color = parseRgb(args["color"])
 	const size = args["size"]
@@ -296,7 +329,7 @@ function parseStyle(value: unknown): PdfAnnotationStyle | null {
 
 	const color = optional(value["color"], parseRgb)
 	const fill = value["fill"] === null ? { ok: true, value: null } : optional(value["fill"], parseRgb)
-	const font = optional(value["font"], entry => oneOf(entry, FONTS))
+	const font = optional(value["font"], entry => (isTextFont(entry) ? entry : null))
 	const align = optional(value["align"], entry => oneOf(entry, ALIGNS))
 	const numeric = (entry: unknown): number | null => (isFiniteNumber(entry) && entry >= 0 ? entry : null)
 	const opacity = optional(value["opacity"], numeric)
@@ -343,6 +376,10 @@ function xfdfEntries(xfdf: Uint8Array): XfdfAnnotation[] {
 	return entries
 }
 
+// The entries mayLayOutText read, for the dry run that follows it in the same request: the file is parsed once there.
+// Taken by that run, so the history's arguments never keep them.
+const preparedXfdf = new WeakMap<Uint8Array, XfdfAnnotation[]>()
+
 function attachedFile(args: unknown): AttachedFile | null {
 	if (!isRecord(args)) return null
 
@@ -355,10 +392,53 @@ function attachedFile(args: unknown): AttachedFile | null {
 	return { name, mime, bytes, ...(modified === undefined ? {} : { modified }) }
 }
 
+function layoutEntry(value: unknown): PdfTextLayoutEntry | null {
+	if (!isRecord(value) || !isText(value["key"], PDF_TEXT_LAYOUT_MAX_KEY)) return null
+	if (value["self"] === true) return { self: true, key: value["key"] }
+
+	return isIndex(value["page"]) && isIndex(value["at"]) ? { page: value["page"], at: value["at"], key: value["key"] } : null
+}
+
+// A command's optional text layout: absent, well-formed, or malformed (ok false). At most one entry is the command's
+// own box; an import names every box by place.
+export function parseLayout(args: Readonly<Record<string, unknown>>): { readonly ok: boolean; readonly value?: PdfTextLayout } {
+	return optional(args["layout"], value => {
+		if (!isRecord(value)) return null
+
+		const { bytes, entries } = value
+
+		if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > MAX_LAYOUT_BYTES) return null
+		if (!Array.isArray(entries) || entries.length === 0 || entries.length > PDF_TEXT_LAYOUT_MAX_ENTRIES) return null
+
+		const parsed = (entries as unknown[]).map(layoutEntry)
+
+		const out = parsed.filter(entry => entry !== null)
+
+		if (out.length !== parsed.length || out.filter(entry => entry.self === true).length > 1) return null
+		if (out.reduce((total, entry) => total + entry.key.length, 0) > MAX_LAYOUT_KEYS) return null
+
+		return { bytes, entries: out }
+	})
+}
+
+// Arguments with their layout parsed in; null when it is malformed.
+function withLayout<A extends object>(args: Readonly<Record<string, unknown>>, parsed: A | null): (A & Laid) | null {
+	const layout = parseLayout(args)
+
+	if (parsed === null || !layout.ok) return null
+
+	return layout.value === undefined ? parsed : { ...parsed, layout: layout.value }
+}
+
+// The bytes a layout adds to the document.
+function layoutBytes(args: Laid): number {
+	return args.layout?.bytes.byteLength ?? 0
+}
+
 // --- Running ---
 
 // Runs an annotation function with its pages closed afterwards, its errors as the editor's refusals.
-function guarded<T>(context: PdfCommandContext, run: () => T): T {
+export function guarded<T>(context: PdfCommandContext, run: () => T): T {
 	try {
 		return withPageScope(context.document, run)
 	} catch (error) {
@@ -372,6 +452,29 @@ function guarded<T>(context: PdfCommandContext, run: () => T): T {
 
 function made(created: PdfCreated): PdfCommandOutcome {
 	return { pages: created.pages, created: created.ref }
+}
+
+// Runs a change of the text box `target` (null: a command that makes one, reporting it) with its laid-out text kept or
+// drawn (textAppearance.ts).
+export function laidOut<T extends readonly number[] | PdfCommandOutcome>(
+	context: PdfCommandContext,
+	target: Target | null,
+	layout: PdfTextLayout | undefined,
+	change: () => T,
+	created: (outcome: T) => Target | null = outcome => ("created" in outcome ? outcome.created : null)
+): T {
+	return withTextLayout(
+		{
+			mupdf: context.mupdf,
+			document: context.document,
+			shareFonts: context.signatures.fields.length === 0,
+			probe: context.textProbe
+		},
+		target === null ? null : { page: target.page, id: target.id },
+		layout,
+		change,
+		created
+	)
 }
 
 // The quads of the text between two points of a page, from its structured text (what a drag over text marks).
@@ -390,6 +493,9 @@ export function textQuadsBetween(context: PdfCommandContext, page: number, from:
 export const ANNOTATION_COMMANDS: PdfCommandTable<PdfAnnotationCommands> = {
 	"annotations.textBox": {
 		tool: "annotate",
+		bytes: layoutBytes,
+		// The box is new: its arguments alone decide whether it needs a layout.
+		mayLayOutText: args => needsTextLayout(args.font, args.text),
 		parse: args => {
 			const base = authored(args)
 
@@ -397,9 +503,12 @@ export const ANNOTATION_COMMANDS: PdfCommandTable<PdfAnnotationCommands> = {
 
 			const style = textStyle(args)
 
-			return style === null ? null : { ...base, ...style }
+			return withLayout(args, style === null ? null : { ...base, ...style })
 		},
-		run: (context, args) => guarded(context, () => made(addTextBox(context.document, { ...args, now: context.now() })))
+		run: (context, args) =>
+			guarded(context, () =>
+				laidOut(context, null, args.layout, () => made(addTextBox(context.document, { ...args, now: context.now() })))
+			)
 	},
 	"annotations.ink": {
 		tool: "annotate",
@@ -591,18 +700,25 @@ export const ANNOTATION_COMMANDS: PdfCommandTable<PdfAnnotationCommands> = {
 				? null
 				: { ...ref, dx: args["dx"], dy: args["dy"] }
 		},
-		run: (context, args) => guarded(context, () => moveAnnotation(context.document, args, args.dx, args.dy, context.now()))
+		run: (context, args) =>
+			guarded(context, () =>
+				laidOut(context, args, undefined, () => moveAnnotation(context.document, args, args.dx, args.dy, context.now()))
+			)
 	},
 	"annotations.resize": {
 		tool: "annotate",
 		target: "id",
+		bytes: layoutBytes,
 		parse: args => {
 			const ref = target(args)
 			const box = isRecord(args) ? parseRect(args["rect"]) : null
 
-			return ref === null || box === null ? null : { ...ref, rect: box }
+			return ref === null || box === null || !isRecord(args) ? null : withLayout(args, { ...ref, rect: box })
 		},
-		run: (context, args) => guarded(context, () => resizeAnnotation(context.document, args, args.rect, context.now()))
+		run: (context, args) =>
+			guarded(context, () =>
+				laidOut(context, args, args.layout, () => resizeAnnotation(context.document, args, args.rect, context.now()))
+			)
 	},
 	"annotations.anchor": {
 		tool: "annotate",
@@ -613,28 +729,41 @@ export const ANNOTATION_COMMANDS: PdfCommandTable<PdfAnnotationCommands> = {
 
 			return ref === null || anchor === null ? null : { ...ref, anchor }
 		},
-		run: (context, args) => guarded(context, () => setCalloutAnchor(context.document, args, args.anchor, context.now()))
+		run: (context, args) =>
+			guarded(context, () =>
+				laidOut(context, args, undefined, () => setCalloutAnchor(context.document, args, args.anchor, context.now()))
+			)
 	},
 	"annotations.style": {
 		tool: "annotate",
 		target: "id",
+		bytes: layoutBytes,
 		parse: args => {
 			const ref = target(args)
 			const style = isRecord(args) ? parseStyle(args["style"]) : null
 
-			return ref === null || style === null ? null : { ...ref, style }
+			return ref === null || style === null || !isRecord(args) ? null : withLayout(args, { ...ref, style })
 		},
-		run: (context, args) => guarded(context, () => setAnnotationStyle(context.document, args, args.style, context.now()))
+		run: (context, args) =>
+			guarded(context, () =>
+				laidOut(context, args, args.layout, () => setAnnotationStyle(context.document, args, args.style, context.now()))
+			)
 	},
 	"annotations.text": {
 		tool: "annotate",
 		target: "id",
+		bytes: layoutBytes,
 		parse: args => {
 			const ref = target(args)
 
-			return ref === null || !isRecord(args) || !isText(args["text"], MAX_TEXT) ? null : { ...ref, text: args["text"] }
+			return ref === null || !isRecord(args) || !isText(args["text"], MAX_TEXT)
+				? null
+				: withLayout(args, { ...ref, text: args["text"] })
 		},
-		run: (context, args) => guarded(context, () => setAnnotationText(context.document, args, args.text, context.now()))
+		run: (context, args) =>
+			guarded(context, () =>
+				laidOut(context, args, args.layout, () => setAnnotationText(context.document, args, args.text, context.now()))
+			)
 	},
 	"annotations.delete": {
 		tool: "annotate",
@@ -671,6 +800,9 @@ export const ANNOTATION_COMMANDS: PdfCommandTable<PdfAnnotationCommands> = {
 	},
 	"annotations.callout": {
 		tool: "annotate",
+		bytes: layoutBytes,
+		// The box is new: its arguments alone decide whether it needs a layout.
+		mayLayOutText: args => needsTextLayout(args.font, args.text),
 		parse: args => {
 			const base = authored(args)
 
@@ -679,9 +811,12 @@ export const ANNOTATION_COMMANDS: PdfCommandTable<PdfAnnotationCommands> = {
 			const style = textStyle(args)
 			const anchor = point(args["anchor"])
 
-			return style === null || anchor === null ? null : { ...base, ...style, anchor }
+			return withLayout(args, style === null || anchor === null ? null : { ...base, ...style, anchor })
 		},
-		run: (context, args) => guarded(context, () => made(addCallout(context.document, { ...args, now: context.now() })))
+		run: (context, args) =>
+			guarded(context, () =>
+				laidOut(context, null, args.layout, () => made(addCallout(context.document, { ...args, now: context.now() })))
+			)
 	},
 	"annotations.poly": {
 		tool: "annotate",
@@ -747,16 +882,42 @@ export const ANNOTATION_COMMANDS: PdfCommandTable<PdfAnnotationCommands> = {
 	"annotations.importXfdf": {
 		tool: "annotate",
 		// The annotations it adds take about the room their XML does.
-		bytes: args => args.xfdf.byteLength,
+		bytes: args => args.xfdf.byteLength + layoutBytes(args),
 		parse: args => {
 			const xfdf = isRecord(args) ? args["xfdf"] : null
 
-			return xfdf instanceof Uint8Array && xfdf.byteLength <= XFDF_MAX_BYTES ? { xfdf } : null
+			return isRecord(args) && xfdf instanceof Uint8Array && xfdf.byteLength <= XFDF_MAX_BYTES ? withLayout(args, { xfdf }) : null
+		},
+		mayLayOutText: args => {
+			const entries = xfdfEntries(args.xfdf)
+			const lays = entries.some(xfdfNeedsTextLayout)
+
+			if (lays) preparedXfdf.set(args.xfdf, entries)
+
+			return lays
 		},
 		run: (context, args) => {
-			const entries = xfdfEntries(args.xfdf)
+			const entries = preparedXfdf.get(args.xfdf) ?? xfdfEntries(args.xfdf)
 
-			return guarded(context, () => importXfdf(context.document, entries, context.now()))
+			preparedXfdf.delete(args.xfdf)
+
+			return guarded(context, () => {
+				const made: PdfAnnotationRef[] = []
+				const pages = importXfdf(context.document, entries, context.now(), ref => made.push(ref))
+
+				layOutMade(
+					{
+						mupdf: context.mupdf,
+						document: context.document,
+						shareFonts: context.signatures.fields.length === 0,
+						probe: context.textProbe
+					},
+					made,
+					args.layout
+				)
+
+				return pages
+			})
 		}
 	},
 	"annotations.attach": {

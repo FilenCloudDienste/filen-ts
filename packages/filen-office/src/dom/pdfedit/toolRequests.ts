@@ -1,11 +1,17 @@
 import { isOcrCandidate } from "../../core/pdfedit/ocrGeometry"
+import type { PdfAnnotationRef } from "../../core/pdfedit/annotations"
 import type { PdfFontAssets } from "../../core/pdfwrite/fonts"
 import { layoutPageMarks } from "../../core/pdfedit/pageMarkLayout"
+import { layoutTextBoxes } from "../../core/pdfedit/textBoxLayout"
+import { PdfAnnotationError, withPageScope } from "./annotations/shared"
+import { collectTextLayout } from "./annotations/textAppearance"
+import { PDF_TEXT_LAYOUT_COMMANDS } from "./commands/annotations"
+import { pdfCommand } from "./commands/index"
 import { parsePageMarks } from "../../core/pdfedit/pageMarks"
 import { parseTextEditChars } from "./commands/textEdit"
-import { checkPage, isPageList, parseRect } from "./commands/types"
+import { checkPage, isPageList, isRecord, parseRect } from "./commands/types"
 import { PdfEngineRefusal, type PdfEngineContext } from "./context"
-import { editing } from "./editRequests"
+import { commandContext, editing, idle } from "./editRequests"
 import { ocrPageSummary, renderPageForOcr } from "./ocr/page"
 import type { PdfRequestHandler } from "./requests"
 import { previewTextEdit } from "./textEdit/apply"
@@ -16,7 +22,7 @@ import { hitTestText } from "./textEdit/target"
 // without the text it replaces, new text and page marks laid out ahead of the commands that graft them, and text
 // recognition's page scan, renders and store flushes.
 
-type ToolOp = "textHit" | "textPreview" | "textPrepare" | "marksPrepare" | "ocrScan" | "ocrRender" | "ocrFlush"
+type ToolOp = "textHit" | "textPreview" | "textPrepare" | "marksPrepare" | "annotationTextPrepare" | "ocrScan" | "ocrRender" | "ocrFlush"
 
 type Handlers = { readonly [K in ToolOp]: PdfRequestHandler<K> }
 
@@ -63,6 +69,73 @@ export function marksPrepareRequest(assets: PdfFontAssets): PdfRequestHandler<"m
 		const { bytes } = await layoutPageMarks({ pages: sizes, spec: parsed, assets })
 
 		return { value: bytes, transfer: [bytes.buffer] }
+	}
+}
+
+// collectTextLayout with its refusals as the editor's.
+function laidOutFor(...args: Parameters<typeof collectTextLayout>): ReturnType<typeof collectTextLayout> {
+	try {
+		return collectTextLayout(...args)
+	} catch (error) {
+		if (error instanceof PdfAnnotationError) throw new PdfEngineRefusal("badRequest", error.message)
+
+		throw error
+	}
+}
+
+// annotationTextPrepare with the font files the worker serves: the command runs in an operation abandoned after it, so
+// the box it makes or changes stands as the command will leave it, and the boxes to lay out are read from there.
+export function annotationTextPrepareRequest(assets: PdfFontAssets): PdfRequestHandler<"annotationTextPrepare"> {
+	return async (context, { command: name, args }) => {
+		const command = (PDF_TEXT_LAYOUT_COMMANDS as readonly string[]).includes(name) ? pdfCommand(name) : undefined
+
+		if (command === undefined || !isRecord(args) || args["layout"] !== undefined) throw new PdfEngineRefusal("badRequest")
+
+		const { document, edit } = editing(context)
+
+		idle(edit)
+
+		const parsed = command.parse(args)
+
+		if (parsed === null) throw new PdfEngineRefusal("badRequest", `malformed arguments for ${name}`)
+		if (edit.snapshot(document).tools[command.tool] !== null)
+			throw new PdfEngineRefusal("notAllowed", `${command.tool} is not allowed on this document`)
+
+		if (command.mayLayOutText?.(parsed) === false) return { value: null }
+
+		// Read from the boxes the dry run's probe hands over, as the command leaves them.
+		const found: { layout: ReturnType<typeof collectTextLayout> } = { layout: null }
+		const ran = edit.preview(document, () => {
+			const probed: { refs: readonly PdfAnnotationRef[]; self: boolean } = { refs: [], self: false }
+			const { command: dryRun, release } = commandContext(context, document, edit, (refs, self) => {
+				probed.refs = refs
+				probed.self = self
+			})
+
+			try {
+				withPageScope(document, () => {
+					command.run(dryRun, parsed)
+					found.layout =
+						probed.refs.length === 0
+							? null
+							: laidOutFor(document, probed.refs, probed.self, edit.signatures.fields.length === 0)
+				})
+			} finally {
+				release()
+			}
+
+			return true
+		})
+
+		if (ran === null) throw new PdfEngineRefusal("badRequest", "an operation or a save is under way")
+
+		const layout = found.layout
+
+		if (layout === null) return { value: null }
+
+		const { bytes } = await layoutTextBoxes(layout.specs, assets)
+
+		return { value: { bytes, entries: layout.entries }, transfer: [bytes.buffer] }
 	}
 }
 
@@ -123,6 +196,9 @@ export const TOOL_REQUESTS: Handlers = {
 		throw new PdfEngineRefusal("badRequest", "text layout is not served")
 	},
 	marksPrepare: () => {
+		throw new PdfEngineRefusal("badRequest", "text layout is not served")
+	},
+	annotationTextPrepare: () => {
 		throw new PdfEngineRefusal("badRequest", "text layout is not served")
 	},
 	ocrScan: (context, { from, count }) => {

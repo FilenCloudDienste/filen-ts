@@ -208,3 +208,76 @@ export function checkRect(rect: PdfRect): PdfRect {
 
 	return out
 }
+
+// The font resource name /DA names (MuPDF's getDefaultAppearance reports any name but the standard ones as "Helv"); ""
+// when it names none.
+export function appearanceFontName(annotation: PDFAnnotation): string {
+	return appearanceFontNameOf(annotation.getObject())
+}
+
+// The longest /DA read: a default appearance is a few operators, and the file's text is untrusted.
+const MAX_APPEARANCE = 1024
+// A content token (ISO 32000-1 7.2): a name, a run of regular characters, or one delimiter. Each alternative matches
+// one way only and the scan never steps back, so a /DA of any shape is read in linear time.
+const APPEARANCE_TOKEN = /\/[^\s/[\]()<>{}%]*|[^\s/[\]()<>{}%]+|[[\]()<>{}%]/gu
+// A whole token as a number: anchored, each part matching one way only.
+const APPEARANCE_NUMBER = /^[-+]?(?:\d+(?:\.\d*)?|\.\d+)$/u
+
+// What a default appearance string sets: the font resource name of its first Tf ("" when none), that Tf's size, and
+// the colour of its first rg, else of its first g (null when neither).
+export interface PdfDefaultAppearance {
+	readonly font: string
+	readonly size: number | null
+	readonly color: readonly number[] | null
+}
+
+// The `count` operands before the operator at `end` as numbers, or null when one is not a number.
+function operands(tokens: readonly string[], end: number, count: number): number[] | null {
+	if (end < count) return null
+
+	const out: number[] = []
+
+	for (let index = end - count; index < end; index++) {
+		const token = tokens[index]
+
+		if (token === undefined || !APPEARANCE_NUMBER.test(token)) return null
+
+		out.push(Number(token))
+	}
+
+	return out
+}
+
+// A /DA string's font, size and colour (its first 1024 characters).
+export function readDefaultAppearance(da: string): PdfDefaultAppearance {
+	const tokens = da.slice(0, MAX_APPEARANCE).match(APPEARANCE_TOKEN) ?? []
+	let font = ""
+	let size: number | null = null
+	let rgb: number[] | null = null
+	let gray: number[] | null = null
+
+	for (const [index, token] of tokens.entries()) {
+		if (token === "Tf" && font === "") {
+			const name = tokens[index - 2]
+			const sized = operands(tokens, index, 1)
+
+			if (name !== undefined && name.length > 1 && name.startsWith("/") && sized !== null) {
+				font = name.slice(1)
+				size = sized[0] ?? null
+			}
+		} else if (token === "rg" && rgb === null) {
+			rgb = operands(tokens, index, 3)
+		} else if (token === "g" && gray === null) {
+			gray = operands(tokens, index, 1)
+		}
+	}
+
+	return { font, size, color: rgb ?? gray }
+}
+
+// appearanceFontName of an annotation's object.
+export function appearanceFontNameOf(object: PDFObject): string {
+	const da = object.get("DA")
+
+	return da.isString() ? readDefaultAppearance(da.asString()).font : ""
+}

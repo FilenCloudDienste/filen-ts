@@ -449,6 +449,11 @@ describe("the annotation store", () => {
 						changes.push([command, args])
 
 						return Promise.resolve({} as PdfCommandResult)
+					},
+					dispatchText: (command: string, args: unknown) => {
+						changes.push(["laidOut", command, args])
+
+						return Promise.resolve({} as PdfCommandResult)
 					}
 				} as unknown as PdfEditSessionModel)
 			},
@@ -478,6 +483,12 @@ describe("the annotation store", () => {
 			["annotations.delete", { page: 0, id: 7 }]
 		])
 		expect(store.getState().selected).toBeNull()
+
+		// A text box's text is laid out again for its new size.
+		changes.length = 0
+		store.select({ ...INFO, type: "FreeText" })
+		expect(press("ArrowDown", { alt: true })).toBe(true)
+		expect(changes).toEqual([["laidOut", "annotations.resize", { page: 0, id: 7, rect: [10, 10, 50, 51] }]])
 
 		// Near the page's right edge a nudge stops at it; flush with it, the arrow is taken and changes nothing.
 		changes.length = 0

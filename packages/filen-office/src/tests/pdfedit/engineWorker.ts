@@ -6,7 +6,7 @@ import * as mupdf from "mupdf"
 import { servePdfEngine, type PdfEngineScope } from "../../dom/pdfedit/server"
 import type { PdfBitmapLike } from "../../dom/pdfedit/protocol"
 import type { PdfRequestTable } from "../../dom/pdfedit/requests"
-import { marksPrepareRequest, textPrepareRequest } from "../../dom/pdfedit/toolRequests"
+import { annotationTextPrepareRequest, marksPrepareRequest, textPrepareRequest } from "../../dom/pdfedit/toolRequests"
 import { signatureHintsRequest, verifySignaturesRequest } from "../../dom/pdfedit/verifyRequest"
 import { verifyRedactionRequest } from "../../dom/pdfedit/protectRequests"
 import { nodeFontAssets } from "../sheetPdfFixtures"
@@ -46,6 +46,7 @@ const requests: Partial<PdfRequestTable> = {
 	verifyRedaction: verifyRedactionRequest,
 	textPrepare: textPrepareRequest(nodeFontAssets),
 	marksPrepare: marksPrepareRequest(nodeFontAssets),
+	annotationTextPrepare: annotationTextPrepareRequest(nodeFontAssets),
 	...(options.trapOnHeap === true
 		? {
 				heap: () => {

@@ -61,7 +61,9 @@ export async function postComment(
 		const done =
 			composing.kind === "note"
 				? await session.dispatch("annotations.note", { page: composing.page, at: composing.at, text, author })
-				: await session.dispatch("annotations.text", { ...composing.ref, text })
+				: store.mayBeTextBox(composing.ref)
+					? await session.dispatchText("annotations.text", { ...composing.ref, text })
+					: await session.dispatch("annotations.text", { ...composing.ref, text })
 
 		target.ref = done.created ?? target.ref
 
