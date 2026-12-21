@@ -115,6 +115,57 @@ describe("cell marks and fitted text", () => {
 		expect(line(lines, "c").top - line(lines, "a").top).toBeCloseTo(LINE, 0)
 	})
 
+	// Shows the edit as a fresh layout of the saved file does, laid out at once and in slices.
+	async function editedAsSaved(body: string, edit: (editor: Awaited<ReturnType<typeof pagedEditor>>["editor"]) => void): Promise<void> {
+		for (const budgetMs of [Infinity, 1]) {
+			const opened = await pagedEditor(buildDocx({ body: body + SECTION }), budgetMs)
+			const editor = opened.editor
+
+			edit(editor)
+			await settleAll(editor)
+
+			const result = await saveDocx({ pkg: opened.pkg, context: opened.context, sessions: editor.sessions })
+
+			if (result.bytes === undefined) throw new Error("no bytes")
+
+			expect(pageDigest(editor.layout)).toEqual(await savedDigest(result.bytes))
+		}
+	}
+
+	it("gives a w:hideMark row the height of text typed into its empty cell", async () => {
+		const body = fixed(
+			`<w:tr>${tc(p("above"))}${tc(p("x"))}</w:tr><w:tr>${tc("<w:p/>", "<w:hideMark/>")}${tc("<w:p/>", "<w:hideMark/>")}</w:tr><w:tr>${tc(p("below"))}${tc(p("y"))}</w:tr>`
+		)
+
+		await editedAsSaved(body, editor => {
+			let at = -1
+
+			editor.state.doc.descendants((node, pos) => {
+				if (at < 0 && node.isTextblock && node.content.size === 0) at = pos + 1
+
+				return at < 0
+			})
+			editor.dispatch(editor.state.tr.setSelection(TextSelection.create(editor.state.doc, at)).insertText("typed"))
+		})
+	})
+
+	it("takes a w:hideMark row's height away when its cell's text is deleted", async () => {
+		const body = fixed(
+			`<w:tr>${tc(p("above"))}${tc(p("x"))}</w:tr><w:tr>${tc(p("gone"), "<w:hideMark/>")}${tc("<w:p/>", "<w:hideMark/>")}</w:tr><w:tr>${tc(p("below"))}${tc(p("y"))}</w:tr>`
+		)
+
+		await editedAsSaved(body, editor => {
+			let at = -1
+
+			editor.state.doc.descendants((node, pos) => {
+				if (at < 0 && node.isTextblock && node.textContent === "gone") at = pos + 1
+
+				return at < 0
+			})
+			editor.dispatch(editor.state.tr.delete(at, at + 4))
+		})
+	})
+
 	it("spreads and squeezes a run's text into its w:fitText width", async () => {
 		const lines = await linesOf(
 			p("Name", '<w:fitText w:val="1440" w:id="1"/>') + p("A much longer label", '<w:fitText w:val="720" w:id="2"/>') + p("Name")

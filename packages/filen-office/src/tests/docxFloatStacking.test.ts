@@ -6,6 +6,9 @@ import { exportDocxPdf } from "../dom/docx/pdf"
 import { openPdf, pdfAssets } from "./docxPdfFixtures"
 import { buildDocx, type SyntheticDocx } from "./docxSynthetic"
 import { layOut } from "./layoutFixtures"
+import { pagedEditor, settleAll } from "./pagedFixtures"
+import { RESIDENT_MARGIN } from "@filen/office/core/docx/paged"
+import { saveDocx } from "@filen/office/core/docx/write"
 import { engineServices } from "./engineFixtures"
 
 // Floating objects stack by wp:anchor/@relativeHeight (ECMA-376 §20.4.2.3), not by where they are anchored: those
@@ -117,6 +120,80 @@ describe("floating object stacking", () => {
 
 		expect(layered(result, Layer.BEHIND)).toEqual([px(3), px(1), px(0)])
 		expect(layered(result, Layer.FRONT)).toEqual([px(2)])
+	})
+
+	it("keeps the body's floats when an edit lays the page's header out again", async () => {
+		const bytes = buildDocx({
+			headers: { rIdH: anchoredIn({ z: 2, y: at(0), behind: true }) },
+			body: `${anchoredIn({ z: 9, y: at(3), behind: true })}${SECTION}`
+		})
+		const opened = await pagedEditor(bytes)
+		const editor = opened.editor
+		const header = editor.body.session.context.model.stories.findIndex(story => story.kind === "header")
+
+		expect(editor.enterStory(header, 0)).toBe(true)
+		editor.session.dispatch(editor.session.state.tr.insertText("Edited ", 1))
+		editor.exitStory()
+		await settleAll(editor)
+
+		const saved = await saveDocx({ pkg: opened.pkg, context: opened.context, sessions: editor.sessions })
+
+		if (saved.bytes === undefined) throw new Error("no bytes")
+
+		expect(layered(editor.layout, Layer.BEHIND)).toEqual([px(0), px(3)])
+		expect(stack(editor.layout)).toEqual(stack(await layOut(saved.bytes)))
+		editor.dispose()
+	})
+
+	// The header's float deleted with the first page evicted, or deleted before and the deletion undone then.
+	it.each([
+		{ name: "loses", steps: ["evict", "delete"] },
+		{ name: "gains", steps: ["delete", "evict", "undo"] }
+	])("keeps the body's floats when the header $name a float while the page is evicted", async ({ steps }) => {
+		const breaks = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'.repeat(4 * RESIDENT_MARGIN)
+		const bytes = buildDocx({
+			headers: { rIdH: anchoredIn({ z: 2, y: at(0), behind: true }) },
+			body: `${anchoredIn({ z: 9, y: at(3), behind: true })}${breaks}${SECTION}`
+		})
+		const opened = await pagedEditor(bytes)
+		const editor = opened.editor
+		const header = editor.body.session.context.model.stories.findIndex(story => story.kind === "header")
+
+		await settleAll(editor)
+		// Entered on the last page: the caret does not keep the first page resident.
+		expect(editor.enterStory(header, editor.pageCount - 1)).toBe(true)
+
+		for (const step of steps) {
+			if (step === "evict") {
+				editor.setVisible(editor.pageCount - 1, editor.pageCount - 1)
+				await Promise.resolve()
+				expect(editor.pageInfo(0)?.resident).toBe(false)
+
+				continue
+			}
+
+			if (step === "undo") expect(editor.execute({ type: "history.undo" })).toBe(true)
+			else editor.session.dispatch(editor.session.state.tr.delete(1, editor.session.state.doc.content.size - 1))
+
+			await settleAll(editor)
+		}
+
+		editor.setVisible(0, 0)
+		await Promise.resolve()
+		expect(editor.pageInfo(0)?.resident).toBe(true)
+
+		// The header edited again with the page laid out again.
+		editor.session.dispatch(editor.session.state.tr.insertText("Edited ", 1))
+		editor.exitStory()
+		await settleAll(editor)
+
+		const saved = await saveDocx({ pkg: opened.pkg, context: opened.context, sessions: editor.sessions })
+
+		if (saved.bytes === undefined) throw new Error("no bytes")
+
+		expect(layered(editor.layout, Layer.BEHIND)).toContain(px(3))
+		expect(stack(editor.layout)).toEqual(stack(await layOut(saved.bytes)))
+		editor.dispose()
 	})
 
 	it("records which text box holds each paragraph laid out inside one", async () => {

@@ -196,6 +196,44 @@ const PIN_INTS = 10
 // A body block's start (blockStart): lines, graphics, objects, clips and turns.
 const BLOCK_INTS = 5
 
+// `view` with only the objects `at` names (stackObjects: the slot each takes), in that order.
+export function withObjectsAt(view: OutputView, at: Int32Array): OutputView {
+	const objectFloats = new Float32Array(at.length * OBJECT_FLOATS)
+	const objectInts = new Int32Array(at.length * OBJECT_INTS)
+
+	for (let k = 0; k < at.length; k++) {
+		const o = at[k] ?? 0
+
+		objectFloats.set(view.objectFloats.subarray(o * OBJECT_FLOATS, (o + 1) * OBJECT_FLOATS), k * OBJECT_FLOATS)
+		objectInts.set(view.objectInts.subarray(o * OBJECT_INTS, (o + 1) * OBJECT_INTS), k * OBJECT_INTS)
+	}
+
+	return {
+		text: view.text,
+		graphicCount: view.graphicCount,
+		graphicFloats: view.graphicFloats,
+		graphicInts: view.graphicInts,
+		objectCount: at.length,
+		objectFloats,
+		objectInts,
+		sourceCount: view.sourceCount,
+		sourceInts: view.sourceInts,
+		sourceTexts: view.sourceTexts,
+		sourceParts: view.sourceParts,
+		sourceOwners: view.sourceOwners,
+		sourceMarks: view.sourceMarks,
+		marked: view.marked,
+		sourceMapPool: view.sourceMapPool,
+		sourceMapRanges: view.sourceMapRanges,
+		clipCount: view.clipCount,
+		clipFloats: view.clipFloats,
+		clipInts: view.clipInts,
+		turnCount: view.turnCount,
+		turnFloats: view.turnFloats,
+		turnInts: view.turnInts
+	}
+}
+
 // A position in an output to roll back to or move content after.
 export class OutputMark {
 	lines = 0
@@ -689,9 +727,13 @@ export class PageOutput {
 	// Puts the objects of each layer in paint order: ascending `z` (wp:anchor/@relativeHeight, ECMA-376 §20.4.2.3),
 	// ties in the order they were placed. Each layer keeps its slots; objects a clip or a turn draws through keep theirs
 	// (both name ranges of objects).
-	stackObjects(z: (id: number) => number): void {
+	// Once an object placed before `boundary` (a page's body; its header and footer follow) moves past it, returns
+	// the slot each object placed before `boundary` now takes; undefined while [0, boundary) holds just them.
+	stackObjects(z: (id: number) => number, boundary = this.objectCount): Int32Array | undefined {
 		const count = this.objectCount
 		let pinned: Uint8Array | undefined
+		// The index each slot's object was placed at, once one moves.
+		let origin: Int32Array | undefined
 
 		for (let c = 0; c < this.clipCount; c++) {
 			const from = this.clipInts[c * CLIP_INTS + 2] ?? 0
@@ -733,6 +775,7 @@ export class PageOutput {
 			const order = slots.map((_, k) => k).sort((a, b) => (keys[a] ?? 0) - (keys[b] ?? 0) || a - b)
 			const floats = this.objectFloats.slice(0, count * OBJECT_FLOATS)
 			const ints = this.objectInts.slice(0, count * OBJECT_INTS)
+			const origins = (origin ??= Int32Array.from({ length: count }, (_, o) => o)).slice()
 
 			for (let k = 0; k < slots.length; k++) {
 				const to = slots[k] ?? 0
@@ -740,8 +783,27 @@ export class PageOutput {
 
 				this.objectFloats.set(floats.subarray(from * OBJECT_FLOATS, (from + 1) * OBJECT_FLOATS), to * OBJECT_FLOATS)
 				this.objectInts.set(ints.subarray(from * OBJECT_INTS, (from + 1) * OBJECT_INTS), to * OBJECT_INTS)
+				origin[to] = origins[from] ?? from
 			}
 		}
+
+		if (origin === undefined) return undefined
+
+		let crossed = false
+
+		for (let o = 0; o < boundary && !crossed; o++) crossed = (origin[o] ?? o) >= boundary
+
+		if (!crossed) return undefined
+
+		const at = new Int32Array(boundary)
+
+		for (let o = 0; o < count; o++) {
+			const placed = origin[o] ?? o
+
+			if (placed < boundary) at[placed] = o
+		}
+
+		return at
 	}
 
 	mark(into: OutputMark = new OutputMark()): OutputMark {
@@ -1476,6 +1538,10 @@ export class PageDisplayList implements OutputView {
 	// Stands for what the page shows as one layout of it gave it: shared by its moved copies, its evicted stand-in
 	// and the same page laid out again from that stand-in; new whenever the page is laid out otherwise.
 	readonly content: object
+	// Where the page shows the body's objects once stacking moved some of a header or footer among them
+	// (stackObjects), undefined while the body's objects are its first. Kept with the list: a page laid out again
+	// for an evicted one stacks with the header and footer of that layout.
+	readonly bodyObjects: Int32Array | undefined
 
 	constructor(
 		output: OutputView,
@@ -1493,10 +1559,12 @@ export class PageDisplayList implements OutputView {
 		// Share the arrays of a finished page (or of an evicted one's few) instead of copying them.
 		shared = false,
 		resident = true,
-		content?: object
+		content?: object,
+		bodyObjects?: Int32Array
 	) {
 		this.resident = shared && output instanceof PageDisplayList ? output.resident && resident : resident
 		this.content = content ?? (shared && output instanceof PageDisplayList ? output.content : {})
+		this.bodyObjects = bodyObjects ?? (shared && output instanceof PageDisplayList ? output.bodyObjects : undefined)
 		this.index = info.index
 		this.number = info.number
 		this.numberText = info.numberText

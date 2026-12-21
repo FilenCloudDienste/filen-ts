@@ -50,7 +50,8 @@ import {
 	SOURCE_INTS,
 	SourceFlag,
 	SourceInt,
-	sectionBreakFlags
+	sectionBreakFlags,
+	withObjectsAt
 } from "./output"
 import { entriesAhead } from "./entriesAhead"
 import { CountsRebase, SectionPageCounts, type PageCounts } from "./sectionCounts"
@@ -2128,6 +2129,13 @@ class Paginator {
 		const totals = this.usesTotals(this.header) || this.usesTotals(this.footer)
 		const numbers = usesFlag(this.header, SourceFlag.PAGE_FIELDS) || usesFlag(this.footer, SourceFlag.PAGE_FIELDS)
 
+		const body = page.mark()
+
+		page.append(this.header, 0, 0)
+		page.append(this.footer, 0, 0)
+
+		const bodyObjects = page.stackObjects(this.zOrderOf, body.objects)
+
 		this.put(this.records, inPlace?.records, index, {
 			index,
 			totals,
@@ -2135,7 +2143,7 @@ class Paginator {
 			headerBottom: this.headerBottom,
 			footerTop: this.footerTop,
 			wraps: this.pageWraps,
-			body: page.mark(),
+			body,
 			header: this.headerStory,
 			footer: this.footerStory,
 			geometry,
@@ -2146,11 +2154,7 @@ class Paginator {
 			keep: this.pageKeep,
 			info
 		})
-
-		page.append(this.header, 0, 0)
-		page.append(this.footer, 0, 0)
-		page.stackObjects(this.zOrderOf)
-		this.put(layout.pages, inPlace?.pages, index, new PageDisplayList(page, info))
+		this.put(layout.pages, inPlace?.pages, index, new PageDisplayList(page, info, false, true, undefined, bodyObjects))
 		this.put(layout.anchors, inPlace?.anchors, index, this.anchor)
 		this.sectionPageCounts.add(this.pageSection)
 		layout.notify(index, index + 1, false)
@@ -3276,11 +3280,21 @@ class Paginator {
 			return "done"
 		}
 
-		page.append(list, 0, 0, -Infinity, Infinity, null, entry.body)
+		page.append(
+			list.bodyObjects === undefined ? list : withObjectsAt(list, list.bodyObjects),
+			0,
+			0,
+			-Infinity,
+			Infinity,
+			null,
+			entry.body
+		)
 		page.append(this.header, 0, 0)
 		page.append(this.footer, 0, 0)
-		page.stackObjects(this.zOrderOf)
-		layout.pages[entry.index] = new PageDisplayList(page, info)
+
+		const bodyObjects = page.stackObjects(this.zOrderOf, entry.body.objects)
+
+		layout.pages[entry.index] = new PageDisplayList(page, info, false, true, undefined, bodyObjects)
 		layout.dirty.add(entry.index)
 		this.records[entry.index] = { ...entry, values, info, headerBottom, footerTop }
 

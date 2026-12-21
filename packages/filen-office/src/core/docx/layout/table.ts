@@ -518,24 +518,56 @@ export class LaidRows {
 	}
 }
 
-// Whether cell `cell` holds nothing but one paragraph mark: no text, tab, break or object.
-function markOnly(part: StoryPart, cell: number): boolean {
+// Whether cell `cell` holds nothing but one paragraph mark: no text, tab, break or object. An edited paragraph
+// is read from the overlay it is laid out from.
+function markOnly(engine: Engine, part: StoryPart, cell: number): boolean {
 	const end = part.end(cell)
+	const edited = engine.edits?.substitutes
+	const substitutes = edited === undefined || edited.size === 0 ? undefined : edited
 	let paragraphs = 0
 
-	for (let item = cell + 1; item < end; item++) {
+	for (let item = cell + 1; item < end;) {
 		const kind = part.kinds[item]
 
 		if (kind === Item.Paragraph) {
 			if (++paragraphs > 1) return false
+
+			const substitute = substitutes?.get(ref(part.index, item))
+			const from = substitute === undefined ? part : engine.part(refPart(substitute))
+			const block = substitute === undefined ? item : refItem(substitute)
+
+			if (from?.kinds[block] !== Item.Paragraph || !paragraphEmpty(from, block)) return false
+
+			item = part.end(item)
 		} else if (kind === Item.Text) {
+			if (part.text(item) !== "") return false
+
+			item++
+		} else if (kind === undefined || !MARK_ONLY.has(kind)) {
+			return false
+		} else {
+			item++
+		}
+	}
+
+	return paragraphs === 1
+}
+
+// Whether paragraph `paragraph` of `part` holds nothing visible.
+function paragraphEmpty(part: StoryPart, paragraph: number): boolean {
+	const end = part.end(paragraph)
+
+	for (let item = paragraph + 1; item < end; item++) {
+		const kind = part.kinds[item]
+
+		if (kind === Item.Text) {
 			if (part.text(item) !== "") return false
 		} else if (kind === undefined || !MARK_ONLY.has(kind)) {
 			return false
 		}
 	}
 
-	return paragraphs === 1
+	return true
 }
 
 // What a paragraph holding nothing visible may hold besides its runs.
@@ -1578,7 +1610,7 @@ export class TableLayout {
 				// thin spacers are as tall as their other cells or their w:trHeight.
 				height = Math.max(
 					height,
-					slot.format.props.hideMark && markOnly(slot.part, slot.item) ? margins.top + margins.bottom : bottom - top
+					slot.format.props.hideMark && markOnly(this.engine, slot.part, slot.item) ? margins.top + margins.bottom : bottom - top
 				)
 			}
 		}
