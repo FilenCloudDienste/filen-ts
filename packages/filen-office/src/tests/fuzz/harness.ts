@@ -178,14 +178,17 @@ export function shownPages(editor: PagedEditor, source: Uint8Array): string[] {
 	return out
 }
 
-// A fresh layout of `bytes` in the view the editor shows.
+// A fresh layout of `bytes` in the view the editor shows, laid out for editing (as reopening the file would) so
+// its cell boxes are compared too.
 export async function freshPages(bytes: Uint8Array, editor: PagedEditor): Promise<string[]> {
 	const loaded = await loadDocx(bytes)
-	const layout = layoutDocument(loaded.model, loaded.resolver, loaded.fonts, new HmtxMeasurer(), {
+	const edits = new DocumentEdits(loaded.model, editor.view)
+	const layout = layoutDocument(edits.model, loaded.resolver, loaded.fonts, new HmtxMeasurer(), {
 		sliceMs: Infinity,
 		store: loaded.store,
 		view: editor.view,
-		date: LAYOUT_DATE
+		date: LAYOUT_DATE,
+		edits
 	})
 
 	await layout.done

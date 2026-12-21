@@ -487,12 +487,13 @@ const VIEWER_BUILDERS: Readonly<Record<DocxViewerFile, () => Buffer>> = {
 			],
 			defaults: [{ extension: "odttf", type: "application/vnd.openxmlformats-officedocument.obfuscatedFont" }]
 		}),
-	// A Word 95 header (FibBase wIdent 0xA5EC, nFib 0x68): readable as Word, a version before Word 97's format.
+	// A Word 2 header (FibBase wIdent 0xA5DC, nFib 0x2D): readable as Word, a version before the Word 6 format (Word 6
+	// and 95 files open).
 	"viewer-legacy.docx": () => {
 		const word = Buffer.alloc(4096)
 
-		word.writeUInt16LE(0xa5ec, 0)
-		word.writeUInt16LE(0x68, 2)
+		word.writeUInt16LE(0xa5dc, 0)
+		word.writeUInt16LE(0x2d, 2)
 
 		return compoundFile([{ name: "WordDocument", data: word }])
 	},

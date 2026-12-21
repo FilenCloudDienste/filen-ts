@@ -81,6 +81,11 @@ const WRITES = 10_000_000
 const WRITES_ROWS = 1_000_000
 const WRITES_COL = 14
 
+// The Restyle sample: the format of RESTYLE_ROWS cells of one column toggled again and again, each toggle as many
+// cells as one edit may format, so a few steps outgrow the undo history whatever the host's speed.
+export const RESTYLE_ROWS = 200_000
+export const RESTYLE_COL = 14
+
 // Err.Number for VBA's refusals of object creation (429), files and the system (70), and the host (1004).
 const ACTIVEX = "429"
 const DENIED = "70"
@@ -281,6 +286,13 @@ const RESOURCE_MODULE = lines(
 	`    For i = 0 To ${String(WRITES - 1)}`,
 	`        Cells(i Mod ${String(WRITES_ROWS)} + 1, ${String(WRITES_COL)}).Value = i`,
 	"    Next",
+	"End Sub",
+	"Sub Restyle()",
+	"    Dim b As Boolean",
+	"    Do",
+	"        b = Not b",
+	`        Range(Cells(1, ${String(RESTYLE_COL)}), Cells(${String(RESTYLE_ROWS)}, ${String(RESTYLE_COL)})).Font.Bold = b`,
+	"    Loop",
 	"End Sub",
 	"Sub Reads()",
 	"    Dim i As Long, v As Variant",
@@ -564,9 +576,9 @@ export const HOSTILE_RESOURCE_RUNS: readonly HostileRun[] = Object.freeze([
 	{ procedure: "Reads", outcome: FINISHED, changes: false, probes: [] },
 	{ procedure: "SumLoop", outcome: TOO_LONG, changes: false, probes: [] },
 	{ procedure: "Rebirth", outcome: TOO_LONG, changes: false, probes: [] },
-	// Every cell written is kept for undo, so on the page the history's budget ends the run (and undoes it) before the
-	// cells-written budget does.
-	{ procedure: "Writes", outcome: TOO_LARGE, changes: false, probes: [] }
+	// Every cell restyled is kept for undo, so on the page the history's budget ends the run (and undoes it) within a
+	// few calls, long before the host's time budget could.
+	{ procedure: "Restyle", outcome: TOO_LARGE, changes: false, probes: [] }
 ])
 
 // The Resource runs that change the workbook.

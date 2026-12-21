@@ -112,10 +112,11 @@ async function clearSavedSignatures(page: Page): Promise<void> {
 	await bootTo(page, "/settings/office")
 	await expect(page.getByText(settings.settingsOfficePdfSavingNote)).toBeVisible()
 
-	const none = page.getByText(settings.settingsOfficeSavedSignaturesNone, { exact: true })
 	const manage = page.getByRole("button", { name: settings.settingsOfficeSavedSignaturesManageLabel })
-	// The row is aria-busy until the synced file is read; then a disabled Manage means there are none.
+	// The row is aria-busy until the synced file is read; then a disabled Manage means there are none. Its "None" is
+	// looked up in the row: other Office rows (files with macros enabled) say "None" too.
 	const row = manage.locator("xpath=..")
+	const none = row.getByText(settings.settingsOfficeSavedSignaturesNone, { exact: true })
 
 	await expect(row).not.toHaveAttribute("aria-busy", "true", { timeout: SAVED_SIGNATURES_READ_MS })
 

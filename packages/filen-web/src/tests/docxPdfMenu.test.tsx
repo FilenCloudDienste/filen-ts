@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { describe, expect, it, vi } from "vitest"
-import { fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { toast } from "sonner"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { DocxFileMenu } from "@/features/preview/components/docxFileMenu"
@@ -44,7 +44,11 @@ vi.mock("@/features/preview/lib/docxPdf", () => ({
 // Download as ▸ PDF, then every page in its dialog.
 async function choosePdf(): Promise<void> {
 	fireEvent.click(await screen.findByRole("menuitem", { name: "PDF document (.pdf)" }))
-	fireEvent.click(await screen.findByRole("button", { name: "Download" }))
+
+	const options = await screen.findByRole("dialog", { name: "Download as PDF" })
+
+	expect(within(options).getByRole("radio", { name: "All" }).getAttribute("aria-checked")).toBe("true")
+	fireEvent.click(within(options).getByRole("button", { name: "Download" }))
 }
 
 const target: DocxPdfExportTarget = { fileName: "Report.docx", source: () => ({ kind: "file", bytes: new Uint8Array([1]) }) }

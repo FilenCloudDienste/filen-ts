@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
-import { markerCounts, moveStarts } from "./fuzz/harness"
+import { buildDocx, p } from "./docxSynthetic"
+import { freshPages, markerCounts, moveStarts, openPaged, savePaged, settle, shownPages } from "./fuzz/harness"
 import { droppedParts, repeatedIds, type PackageView } from "./fuzz/independentReader"
 
 const encode = (xml: string): Uint8Array => new TextEncoder().encode(xml)
@@ -163,5 +164,30 @@ describe("the damage fuzz's marker counts", () => {
 		expect(markerCounts(written("7", "move1"), new Map(), source).get("moveFromRangeStart:7")).toBe(1)
 		// Source bytes: every marker by its w:id.
 		expect(markerCounts(written("2")).get("moveFromRangeStart:2")).toBe(1)
+	})
+})
+
+describe("the paged fuzz's fresh layout", () => {
+	const cell = (text: string): string => `<w:tc><w:tcPr><w:tcW w:w="3000" w:type="dxa"/></w:tcPr>${p(text)}</w:tc>`
+	const table =
+		'<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/></w:tblGrid>' +
+		`<w:tr>${cell("a1")}${cell("b1")}</w:tr><w:tr>${cell("a2")}${cell("b2")}</w:tr></w:tbl>`
+
+	it("is laid out for editing, so a table's cell boxes are compared with the editor's", async () => {
+		const bytes = buildDocx({ body: p("Before") + table + p("After") })
+
+		for (const mode of ["sync", "race"] as const) {
+			const run = await openPaged(bytes, mode, undefined)
+
+			if ("refused" in run) throw new Error(run.refused)
+
+			await settle(run.editor)
+
+			const shown = shownPages(run.editor, bytes)
+			const fresh = await freshPages((await savePaged(run)).bytes, run.editor)
+
+			expect(shown.join("\n").match(/^gfx 8 /gm)).toHaveLength(4)
+			expect(fresh).toEqual(shown)
+		}
 	})
 })

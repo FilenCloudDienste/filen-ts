@@ -20,6 +20,7 @@ import { ENCRYPTED_DOCX_PASSWORD, ENCRYPTED_DOCX_TEXT, encryptedDocxBytes } from
 import { holdChunks } from "./helpers/jobs"
 import { MOD_KEY } from "./helpers/modkey"
 import { closeOfficeDocument } from "./helpers/ribbon"
+import { confirmDocxPdfOptions } from "./helpers/docxPdf"
 import { trackCspViolations } from "./helpers/csp"
 import { storedPassword, trackPasswordCanary } from "./helpers/passwordCanary"
 import { drive } from "@/locales/en/drive"
@@ -133,6 +134,11 @@ async function fileMenuPdf(page: Page, listbox: Locator, name: string): Promise<
 	const downloading = page.waitForEvent("download", { timeout: EXPORT_TIMEOUT_MS })
 
 	await page.getByRole("menuitem", { name: menuItemName(preview.previewDocxDownloadPdf) }).click()
+
+	// A Word document asks which pages first; a spreadsheet exports at once.
+	if (name.endsWith(".docx")) {
+		await confirmDocxPdfOptions(page)
+	}
 
 	const path = await (await downloading).path()
 

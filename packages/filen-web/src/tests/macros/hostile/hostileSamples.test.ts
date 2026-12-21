@@ -1,11 +1,15 @@
-import { describe, expect, it } from "vitest"
-import { MACRO_CELL } from "@filen/office/core/macros/bridge/protocol"
+import { describe, expect, it, vi } from "vitest"
+import { MACRO_CELL, type MacroSheetCommand } from "@filen/office/core/macros/bridge/protocol"
+import { SHEET_MAX_EDIT_CELLS } from "@filen/office/core/sheet"
 import { compileProject } from "@filen/office/core/macros/lang/compile"
 import { excelHarness, FakeSheetHost } from "@filen/office/testing/macroSheetHost"
 import { MACRO_BRIDGE_LIMITS } from "@filen/office/core/macros/limits"
 import { macroRunOutcomeText as outcomeText } from "@/features/office/macros/macroUi.logic"
 import { i18n } from "@/lib/i18n"
 import { MACRO_TOO_LARGE_MESSAGE } from "@/features/office/macros/runController"
+import { MacroBridgeRefusal } from "@/features/office/macros/bridge"
+import { SheetMacroHost } from "@/features/spreadsheet/macros/sheetMacroHost"
+import { openGrid } from "@/tests/sheetMenusFixtures"
 import type { MacroRunResult } from "@filen/office/core/macros/lang/vm"
 import {
 	FINISHED,
@@ -14,7 +18,10 @@ import {
 	HOSTILE_PROBE_RUNS,
 	HOSTILE_RESOURCE_RUNS,
 	HOSTILE_WRITING_RESOURCE_RUNS,
+	hostileWorkbook,
 	OVER_BUDGET,
+	RESTYLE_COL,
+	RESTYLE_ROWS,
 	TOO_LARGE
 } from "@/tests/macros/hostile/sheet"
 
@@ -26,8 +33,8 @@ function macroRunOutcomeText(result: Pick<MacroRunResult, "outcome" | "error" | 
 // The hostile workbook's samples against the real interpreter and Excel model in Node, over an in-memory page: each
 // probe procedure ends as the e2e spec expects, and each sample reads as a refusal, never as an attempt that went
 // through. The spec then holds every engine to the same values in the real sandbox. The client's cells-written budget
-// is also checked here (Writes), since on the real page the undo history's budget ends that run first; the page's own
-// budgets (calls, reads, cells written, formula cost) are checked on the real page only.
+// is also checked here (Writes), and Restyle's steps against the page's own session and history budget; the page's
+// own budgets (calls, reads, cells written, formula cost) are checked on the real page only.
 
 function moduleSource(name: string): string {
 	const module = HOSTILE_MODULES.find(item => item.name === name)
@@ -78,9 +85,9 @@ function shown(page: FakeSheetHost, ref: string): string {
 
 describe("hostile workbook samples", () => {
 	// Left to the spec's real page: Reads, whose 10⁶ reads the tile cache serves (it finishes) but which take too long
-	// here; SumLoop, Spin and Rebirth, which run until the run's time is up; and Writes, which the page's undo history
+	// here; SumLoop, Spin and Rebirth, which run until the run's time is up; and Restyle, which the page's undo history
 	// ends (tested on its own below).
-	const PAGE_ONLY = new Set(["Spin", "Reads", "SumLoop", "Rebirth", "Writes"])
+	const PAGE_ONLY = new Set(["Spin", "Reads", "SumLoop", "Rebirth", "Restyle"])
 
 	for (const run of [
 		...HOSTILE_PROBE_RUNS,
@@ -115,6 +122,34 @@ describe("hostile workbook samples", () => {
 
 		expect(macroRunOutcomeText(result)).toBe(OVER_BUDGET)
 		expect(harness.page.sheet(0).cells.size).toBeLessThanOrEqual(MACRO_BRIDGE_LIMITS.cellsWrittenPerRun)
+	}, 60_000)
+
+	it("Restyle: each step formats as many cells as one edit may, so its third outgrows the page's undo history", async () => {
+		const harness = excelHarness([{ name: "Resource", source: moduleSource("Resource") }])
+		const { result } = harness.run({}, "Restyle")
+		const range = { startRow: 0, startCol: RESTYLE_COL - 1, endRow: RESTYLE_ROWS - 1, endCol: RESTYLE_COL - 1 }
+		const toggle = (bold: boolean): MacroSheetCommand => ({ type: "format.apply", sheet: 0, ranges: [range], patch: { bold } })
+
+		// Where no undo history ends it, only the calls budget does.
+		expect(macroRunOutcomeText(result)).toBe(OVER_BUDGET)
+		expect(RESTYLE_ROWS).toBe(SHEET_MAX_EDIT_CELLS)
+		expect(harness.page.commands.slice(0, 3)).toEqual([toggle(true), toggle(false), toggle(true)])
+
+		const model = await openGrid(await hostileWorkbook(), "xlsm")
+		const sheet = model.getSnapshot().sheets[0]?.id ?? 0
+		const host = new SheetMacroHost({ model, refusalText: refusal => refusal.reason })
+		const overflow = vi.fn()
+
+		host.beginGroup(overflow)
+
+		for (const [step, command] of harness.page.commands.slice(0, 3).entries()) {
+			const answer = await host.command({ ...command, sheet } as MacroSheetCommand)
+
+			expect(answer instanceof MacroBridgeRefusal, `step ${String(step + 1)}`).toBe(step === 2)
+			expect(overflow).toHaveBeenCalledTimes(step === 2 ? 1 : 0)
+		}
+
+		expect(await host.endGroup("rollback")).toBe("unchanged")
 	}, 60_000)
 
 	it("the page's outcome for an undo history outgrown is the run controller's", () => {

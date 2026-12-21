@@ -7,6 +7,7 @@ import {
 	GRAPHIC_INTS,
 	OBJECT_FLOATS,
 	OBJECT_INTS,
+	PageGraphic,
 	TURN_FLOATS,
 	TURN_INTS,
 	type DocumentLayout,
@@ -127,8 +128,8 @@ function blip(
 	return `blip ${bytes === undefined ? name : createHash("sha1").update(bytes).digest("hex").slice(0, 12)}`
 }
 
-// Fills, borders, rules and bars in paint order (kind, layer, box, what the decoration is: keys are each
-// layout's own, 1-based), then the clips rows of exact height cut their cells with (box, lines and objects through it).
+// Fills, borders, rules, bars and (editing layouts) cell boxes in paint order (kind, layer, box, what the
+// decoration is: keys are each layout's own, 1-based; a cell box's key names no decoration), then the clips rows of exact height cut their cells with (box, lines and objects through it).
 function digestGraphics(layout: Pick<DocumentLayout, "decorations">, page: PageDisplayList, out: string[]): void {
 	for (let k = 0; k < page.graphicCount; k++) {
 		const f = k * GRAPHIC_FLOATS
@@ -144,7 +145,7 @@ function digestGraphics(layout: Pick<DocumentLayout, "decorations">, page: PageD
 				round(page.graphicFloats[f + 1]),
 				round(page.graphicFloats[f + 2]),
 				round(page.graphicFloats[f + 3]),
-				JSON.stringify(key > 0 ? (layout.decorations[key - 1] ?? null) : null)
+				JSON.stringify(key > 0 && page.graphicInts[i] !== PageGraphic.CELL ? (layout.decorations[key - 1] ?? null) : null)
 			].join(" ")
 		)
 	}

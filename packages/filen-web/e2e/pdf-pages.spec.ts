@@ -49,8 +49,13 @@ async function openPdf(page: Page, listbox: Locator, name: string): Promise<Loca
 	return dialog
 }
 
+// A ribbon tab. The editor's pages rail has its own Pages tab (beside Outline), so tabs are looked up in the ribbon.
+function ribbonTab(dialog: Locator, name: string): Locator {
+	return dialog.getByRole("tablist", { name: preview.previewPdfRibbonLabel }).getByRole("tab", { name, exact: true })
+}
+
 async function openOrganise(dialog: Locator): Promise<Locator> {
-	await dialog.getByRole("tab", { name: preview.previewPdfTabPages }).click()
+	await ribbonTab(dialog, preview.previewPdfTabPages).click()
 	await dialog.getByRole("button", { name: preview.previewPdfPagesOrganise }).click()
 
 	const grid = dialog.getByRole("region", { name: preview.previewPdfPagesOrganise })
@@ -75,7 +80,7 @@ test("organises pages with the keyboard alone and saves them", async ({ page }) 
 		const rail = dialog.getByRole("listbox", { name: preview.previewPdfPagesRailLabel }).first()
 
 		await expect(rail).toHaveCount(0)
-		await dialog.getByRole("tab", { name: preview.previewPdfTabPages }).click()
+		await ribbonTab(dialog, preview.previewPdfTabPages).click()
 		await dialog.getByRole("button", { name: preview.previewPdfPagesRailToggle }).click()
 		await expect(rail.getByRole("option")).toHaveCount(3)
 
@@ -132,7 +137,7 @@ test("extracts pages as a new unsaved PDF, saved beside this one, and deletes th
 
 		const dialog = await openPdf(page, listbox, name)
 		const extractPages = async (range: string, deleteAfter: boolean): Promise<Locator> => {
-			await dialog.getByRole("tab", { name: preview.previewPdfTabPages }).click()
+			await ribbonTab(dialog, preview.previewPdfTabPages).click()
 			await dialog.getByRole("button", { name: preview.previewPdfPagesExtract }).click()
 
 			const extract = page.getByRole("dialog", { name: preview.previewPdfExtractTitle })
@@ -191,7 +196,7 @@ test("extracts one file per page straight away, beside the PDF", async ({ page }
 
 		const dialog = await openPdf(page, listbox, name)
 
-		await dialog.getByRole("tab", { name: preview.previewPdfTabPages }).click()
+		await ribbonTab(dialog, preview.previewPdfTabPages).click()
 		await dialog.getByRole("button", { name: preview.previewPdfPagesExtract }).click()
 
 		const extract = page.getByRole("dialog", { name: preview.previewPdfExtractTitle })
@@ -216,7 +221,7 @@ test("crops the current page with the handles", async ({ page }) => {
 
 		const dialog = await openPdf(page, listbox, name)
 
-		await dialog.getByRole("tab", { name: preview.previewPdfTabTools }).click()
+		await ribbonTab(dialog, preview.previewPdfTabTools).click()
 		await dialog.getByRole("button", { name: preview.previewPdfCrop }).click()
 
 		// Keyboard placement: the left edge moves right by 30 points (Shift steps 10), Enter crops this page.

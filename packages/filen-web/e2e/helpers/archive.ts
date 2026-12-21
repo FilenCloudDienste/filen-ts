@@ -115,9 +115,14 @@ async function activateMenuItem(page: Page, item: Locator): Promise<void> {
 }
 
 // Opens a submenu from its trigger; the tree levels are submenus of submenus, the newest last. From the keyboard, so
-// a layout shift that moves the menu from under the pointer cannot close it again.
+// a layout shift that moves the menu from under the pointer cannot close it again. Only submenu triggers match: the
+// locator re-resolves after the submenu opens, and a plain item of the same name inside it (Copy's own clipboard
+// "Copy") would then be the last match.
 export async function openSubmenu(page: Page, name: string): Promise<void> {
-	const trigger = page.getByRole("menuitem", { name: menuItemName(name) }).last()
+	const trigger = page
+		.getByRole("menuitem", { name: menuItemName(name) })
+		.and(page.locator('[aria-haspopup="menu"]'))
+		.last()
 
 	await expect(trigger).toBeVisible()
 	await trigger.focus()
