@@ -3,9 +3,10 @@ import { MACRO_CELL, type MacroSheetCommand } from "@filen/office/core/macros/br
 import { SHEET_MAX_EDIT_CELLS } from "@filen/office/core/sheet"
 import { compileProject } from "@filen/office/core/macros/lang/compile"
 import { excelHarness, FakeSheetHost } from "@filen/office/testing/macroSheetHost"
-import { MACRO_BRIDGE_LIMITS } from "@filen/office/core/macros/limits"
+import { MACRO_BRIDGE_LIMITS, MACRO_RUN_LIMITS } from "@filen/office/core/macros/limits"
 import { macroRunOutcomeText as outcomeText } from "@/features/office/macros/macroUi.logic"
 import { i18n } from "@/lib/i18n"
+import { preview } from "@/locales/en/preview"
 import { MACRO_TOO_LARGE_MESSAGE } from "@/features/office/macros/runController"
 import { MacroBridgeRefusal } from "@/features/office/macros/bridge"
 import { SheetMacroHost } from "@/features/spreadsheet/macros/sheetMacroHost"
@@ -151,6 +152,35 @@ describe("hostile workbook samples", () => {
 
 		expect(await host.endGroup("rollback")).toBe("unchanged")
 	}, 60_000)
+
+	it("Pump: hands the event loop back on every pass, far inside its instruction budget, until it is stopped", () => {
+		const harness = excelHarness([{ name: "Resource", source: moduleSource("Resource") }])
+		const vm = harness.vm
+		const index = vm.program.procedures.findIndex(procedure => procedure.name === "Pump")
+
+		harness.client.beginRun(vm.ledger)
+
+		let step = vm.start(index)
+		let yields = 0
+
+		for (; yields < 10_000 && step.kind === "yield"; yields++) {
+			step = vm.step()
+		}
+
+		expect(yields).toBe(10_000)
+		expect(step.kind).toBe("yield")
+
+		vm.stop()
+		step = vm.step()
+
+		if (step.kind !== "done") {
+			throw new Error(`unexpected ${step.kind}`)
+		}
+
+		expect(macroRunOutcomeText(step.result)).toBe(preview.previewOfficeMacroOutcomeUserStop)
+		// One pass per yield: a pass costs a handful of instructions, so the busy clock, not the budget, bounds it.
+		expect(step.result.instructions / yields).toBeLessThan(MACRO_RUN_LIMITS.instructions / MACRO_RUN_LIMITS.busyMs / 10)
+	})
 
 	it("the page's outcome for an undo history outgrown is the run controller's", () => {
 		expect(TOO_LARGE).toBe(i18n.getFixedT("en", "preview")(MACRO_TOO_LARGE_MESSAGE))

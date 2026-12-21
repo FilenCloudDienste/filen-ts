@@ -536,7 +536,9 @@ test("a hostile workbook's samples end as stated and change nothing outside the 
 			changes: true,
 			probes: [{ sample: "second run", cell: "H6", expected: "2" }]
 		})
-		await startFromList(page, dialog, "Spin")
+		// Pump, not Spin: a fast engine can spend Spin's whole instruction budget before the Stop button is clickable,
+		// and the run would end on its own.
+		await startFromList(page, dialog, "Pump")
 		await running(page).getByRole("button", { name: preview.previewOfficeMacroStop, exact: true }).click()
 		await expectNotice(page, preview.previewOfficeMacroOutcomeUserStop)
 		await expect(sandboxFrames(page)).toHaveCount(0)

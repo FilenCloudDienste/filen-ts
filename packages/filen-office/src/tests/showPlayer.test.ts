@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import type { LayerState, TimegraphSource, Transition } from "../core/anim/model"
 import { compile, holdsAdvance, instantiate } from "../core/anim/timegraph"
-import { inRegion, transitionFrame } from "../core/anim/transitions"
+import { inRegion, type TransitionOptions, transitionFrame } from "../core/anim/transitions"
 import { slideRef, type CustomShow } from "../core/presentation/model"
 import type { ShowLayer } from "../dom/presentation/protocol"
 import { clipPathCss, filterFrame } from "../react/presentation/show/filters"
@@ -38,8 +38,10 @@ function polygonsOfCss(css: string): number[][] {
 		.map(part => [...part.matchAll(/[ML](-?[\d.]+) (-?[\d.]+)/gu)].flatMap(match => [Number(match[1]), Number(match[2])]))
 }
 
-function insideEvenOdd(polygons: readonly number[][], x: number, y: number): boolean {
-	let inside = false
+// The x positions where the polygons' edges cross the horizontal line at y, ascending: a point (x, y) is inside the
+// even-odd fill when an odd number of them lie past x.
+function rowCrossings(polygons: readonly number[][], y: number): number[] {
+	const crossings: number[] = []
 
 	for (const points of polygons) {
 		const n = points.length / 2
@@ -50,11 +52,11 @@ function insideEvenOdd(polygons: readonly number[][], x: number, y: number): boo
 			const xj = points[j * 2] ?? 0
 			const yj = points[j * 2 + 1] ?? 0
 
-			if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside
+			if (yi > y !== yj > y) crossings.push(((xj - xi) * (y - yi)) / (yj - yi) + xi)
 		}
 	}
 
-	return inside
+	return crossings.sort((left, right) => left - right)
 }
 
 const GRID_W = 160
@@ -66,10 +68,19 @@ function mismatch(css: string, reference: (u: number, v: number) => boolean, w =
 	let wrong = 0
 
 	for (let j = 0; j < GRID_H; j++) {
+		const v = (j + 0.5) / GRID_H
+		const crossings = polygons === undefined ? undefined : rowCrossings(polygons, v * h)
+		let passed = 0
+
 		for (let i = 0; i < GRID_W; i++) {
 			const u = (i + 0.5) / GRID_W
-			const v = (j + 0.5) / GRID_H
-			const shown = polygons === undefined ? true : insideEvenOdd(polygons, u * w, v * h)
+			let shown = true
+
+			if (crossings !== undefined) {
+				while (passed < crossings.length && (crossings[passed] ?? 0) <= u * w) passed++
+
+				shown = (crossings.length - passed) % 2 === 1
+			}
 
 			if (shown !== reference(u, v)) wrong++
 		}
@@ -154,30 +165,39 @@ describe("transitions as CSS", () => {
 	})
 })
 
-// The animEffect filters PowerPoint's presets write (entrance families; exits play them out), each with its formula.
-const FILTERS: readonly [string, (u: number, v: number, p: number) => boolean][] = [
-	["wipe(down)", (_u, v, p) => v < p],
-	["wipe(up)", (_u, v, p) => v >= 1 - p],
-	["wipe(left)", (u, _v, p) => u >= 1 - p],
-	["wipe(right)", (u, _v, p) => u < p],
-	["barn(inVertical)", (u, _v, p) => u < p / 2 || u >= 1 - p / 2],
-	["barn(outHorizontal)", (_u, v, p) => v >= 0.5 - p / 2 && v < 0.5 + p / 2],
-	["box(out)", (u, v, p) => Math.abs(u - 0.5) <= p / 2 && Math.abs(v - 0.5) <= p / 2],
-	["box(in)", (u, v, p) => !(Math.abs(u - 0.5) < (1 - p) / 2 && Math.abs(v - 0.5) < (1 - p) / 2)],
-	["circle(out)", (u, v, p) => (u - 0.5) ** 2 + (v - 0.5) ** 2 <= (p * Math.SQRT1_2) ** 2],
-	["circle(in)", (u, v, p) => (u - 0.5) ** 2 + (v - 0.5) ** 2 > ((1 - p) * Math.SQRT1_2) ** 2],
-	["diamond(out)", (u, v, p) => Math.abs(u - 0.5) + Math.abs(v - 0.5) <= p],
+// A transition's revealed region at a progress, built once per progress rather than per sample.
+function revealed(kind: string, options: TransitionOptions): (p: number) => (u: number, v: number) => boolean {
+	return p => {
+		const { reveal } = transitionFrame(kind, options, p)
+
+		return (u, v) => inRegion(reveal, u, v)
+	}
+}
+
+// The animEffect filters PowerPoint's presets write (entrance families; exits play them out), each with its formula at a progress.
+const FILTERS: readonly [string, (p: number) => (u: number, v: number) => boolean][] = [
+	["wipe(down)", p => (_u, v) => v < p],
+	["wipe(up)", p => (_u, v) => v >= 1 - p],
+	["wipe(left)", p => (u, _v) => u >= 1 - p],
+	["wipe(right)", p => (u, _v) => u < p],
+	["barn(inVertical)", p => (u, _v) => u < p / 2 || u >= 1 - p / 2],
+	["barn(outHorizontal)", p => (_u, v) => v >= 0.5 - p / 2 && v < 0.5 + p / 2],
+	["box(out)", p => (u, v) => Math.abs(u - 0.5) <= p / 2 && Math.abs(v - 0.5) <= p / 2],
+	["box(in)", p => (u, v) => !(Math.abs(u - 0.5) < (1 - p) / 2 && Math.abs(v - 0.5) < (1 - p) / 2)],
+	["circle(out)", p => (u, v) => (u - 0.5) ** 2 + (v - 0.5) ** 2 <= (p * Math.SQRT1_2) ** 2],
+	["circle(in)", p => (u, v) => (u - 0.5) ** 2 + (v - 0.5) ** 2 > ((1 - p) * Math.SQRT1_2) ** 2],
+	["diamond(out)", p => (u, v) => Math.abs(u - 0.5) + Math.abs(v - 0.5) <= p],
 	[
 		"plus(out)",
-		(u, v, p) => (Math.abs(u - 0.5) <= p / 2 && Math.abs(v - 0.5) <= p) || (Math.abs(u - 0.5) <= p && Math.abs(v - 0.5) <= p / 2)
+		p => (u, v) => (Math.abs(u - 0.5) <= p / 2 && Math.abs(v - 0.5) <= p) || (Math.abs(u - 0.5) <= p && Math.abs(v - 0.5) <= p / 2)
 	],
-	["blinds(horizontal)", (_u, v, p) => (v * 6) % 1 < p],
-	["checkerboard(across)", (u, v, p) => inRegion(transitionFrame("checker", { dir: "horz" }, p).reveal, u, v)],
-	["randombar(horizontal)", (u, v, p) => inRegion(transitionFrame("randomBar", { dir: "horz" }, p).reveal, u, v)],
-	["dissolve", (u, v, p) => inRegion(transitionFrame("dissolve", {}, p).reveal, u, v)],
-	["strips(downRight)", (u, v, p) => u + v < 2 * p],
-	["wedge", (u, v, p) => inRegion(transitionFrame("wedge", {}, p).reveal, u, v)],
-	["wheel(4)", (u, v, p) => inRegion(transitionFrame("wheel", { spokes: 4 }, p).reveal, u, v)]
+	["blinds(horizontal)", p => (_u, v) => (v * 6) % 1 < p],
+	["checkerboard(across)", revealed("checker", { dir: "horz" })],
+	["randombar(horizontal)", revealed("randomBar", { dir: "horz" })],
+	["dissolve", revealed("dissolve", {})],
+	["strips(downRight)", p => (u, v) => u + v < 2 * p],
+	["wedge", revealed("wedge", {})],
+	["wheel(4)", revealed("wheel", { spokes: 4 })]
 ]
 
 describe("animEffect filters as CSS", () => {
@@ -191,10 +211,7 @@ describe("animEffect filters as CSS", () => {
 					const q = reverse ? 1 - p : p
 					const css = frame.clip === undefined ? "" : clipPathCss(frame.clip, box)
 
-					expect(
-						mismatch(css, (u, v) => formula(u, v, q)),
-						`${filter} at ${String(p)}${reverse ? " out" : ""}`
-					).toBeLessThanOrEqual(0.01)
+					expect(mismatch(css, formula(q)), `${filter} at ${String(p)}${reverse ? " out" : ""}`).toBeLessThanOrEqual(0.01)
 				}
 			}
 		}

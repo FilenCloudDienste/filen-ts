@@ -6,6 +6,7 @@ import { arrayCost, ropeCost } from "../../core/macros/lang/ledger"
 import { detachText, numberValue, sliceText, stringValue } from "../../core/macros/lang/variant"
 import { type MacroNative, type MacroRunResult, type MacroStep, MacroVm, type MacroVmOptions } from "../../core/macros/lang/vm"
 import { MACRO_HEAP_LIMITS, MACRO_LEDGER_COSTS, MACRO_RUN_LIMITS, MACRO_UTF16_UNIT_BYTES } from "../../core/macros/limits"
+import { budget } from "../timing"
 import { allBuiltins, run } from "./builtinsHarness"
 import { compileModules, finish, makeVm, output, procedureIndex, runProc, type VmModule } from "./vmHarness"
 
@@ -709,7 +710,8 @@ describe("macro VM: heap ledger", () => {
 		expect(result.output.length).toBe(MACRO_RUN_LIMITS.debugPrintBytes / MACRO_UTF16_UNIT_BYTES)
 	})
 
-	it("charges each Debug.Print piece its string header and slot, and joins runs of pieces", () => {
+	// Runs half a million statements to reach the output cap: about a second and a half alone.
+	it("charges each Debug.Print piece its string header and slot, and joins runs of pieces", { timeout: budget(20_000) }, () => {
 		const loop = (count: number, body: string): MacroRunResult =>
 			runProc(makeVm(main(`Dim i As Long, s As String\nFor i = 1 To ${String(count)}\n${body}\nNext`)))
 		const piece = MACRO_LEDGER_COSTS.stringBase + MACRO_LEDGER_COSTS.arrayPerElement + MACRO_LEDGER_COSTS.stringPerChar

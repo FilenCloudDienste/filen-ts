@@ -240,6 +240,11 @@ const RESOURCE_MODULE = lines(
 	"Sub Spin()",
 	"    Do: Loop",
 	"End Sub",
+	// Hands the event loop back on every pass, so it spends its busy time long before its instruction budget: it is
+	// still running seconds after it starts on every engine, where Spin can use up its budget first.
+	"Sub Pump()",
+	"    Do: DoEvents: Loop",
+	"End Sub",
 	"Sub Deep()",
 	"    Recurse 0",
 	"End Sub",
