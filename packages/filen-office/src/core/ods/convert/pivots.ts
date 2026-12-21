@@ -189,7 +189,11 @@ function dataPilotTable(
 
 		if (chosen !== undefined && text === undefined) whole = false
 
-		fields.push(field(index, "page", text === undefined ? "" : attr("table:selected-page", text), false, chosen === undefined))
+		// table:selected-page is required on a page field; with no item chosen it is written empty and marked ignored
+		// (loext:ignore-selected-page, as LibreOffice writes it), the hidden members filtering instead.
+		const page = text === undefined ? ' table:selected-page="" loext:ignore-selected-page="true"' : attr("table:selected-page", text)
+
+		fields.push(field(index, "page", page, false, chosen === undefined))
 	}
 
 	for (const index of layout.hidden.keys()) if (!onAxis.has(index)) fields.push(field(index, "hidden", "", false, true))

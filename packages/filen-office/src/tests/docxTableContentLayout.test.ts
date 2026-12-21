@@ -1,7 +1,10 @@
+import { TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
 import { Region, type DocumentLayout } from "@filen/office/core/docx"
+import { saveDocx } from "@filen/office/core/docx/write"
 import { buildDocx } from "./docxSynthetic"
 import { layOut, pageLines, type LineInfo } from "./layoutFixtures"
+import { pageDigest, pagedEditor, savedDigest, settleAll } from "./pagedFixtures"
 
 // Tables laid out from their content: autofit columns the grid gives no width (w:gridCol 0, as generators write
 // them) sized by what their cells hold, w:noWrap cells kept on one line there, empty cells whose mark is hidden
@@ -153,5 +156,34 @@ describe("autofit columns sized by pictures and nested tables", () => {
 
 		expect(lines.filter(entry => entry.text.includes("sentence")).length).toBe(1)
 		expect(line(lines, "x").x - 96).toBeGreaterThan(line(lines, LONG).width - 0.5)
+	})
+})
+
+describe("autofit columns of an edited table", () => {
+	it("are sized by the cells' content as edited, as the saved file lays them out", async () => {
+		// 8 pt text in the first column; clearing part of its formatting makes that part wider than the column was.
+		const body = table(`<w:tr>${cell(p("small words here", '<w:sz w:val="16"/>'))}${cell(p(LONG))}</w:tr>`, 2) + p("after")
+
+		for (const budgetMs of [Infinity, 1]) {
+			const opened = await pagedEditor(buildDocx({ body: body + SECTION }), budgetMs)
+			const editor = opened.editor
+			let at = -1
+
+			editor.state.doc.descendants((node, pos) => {
+				if (at < 0 && node.isTextblock && node.textContent === "small words here") at = pos + 1
+
+				return at < 0
+			})
+
+			editor.dispatch(editor.state.tr.setSelection(TextSelection.create(editor.state.doc, at, at + 5)))
+			expect(await editor.execute({ type: "format.clear" })).toBe(true)
+			await settleAll(editor)
+
+			const result = await saveDocx({ pkg: opened.pkg, context: opened.context, sessions: editor.sessions })
+
+			if (result.bytes === undefined) throw new Error("no bytes")
+
+			expect(pageDigest(editor.layout)).toEqual(await savedDigest(result.bytes))
+		}
 	})
 })

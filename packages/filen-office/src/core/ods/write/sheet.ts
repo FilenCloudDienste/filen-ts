@@ -318,8 +318,13 @@ export class SheetView {
 		return kind
 	}
 
-	// What a cell shows (a number's text:p).
-	shown(row: number, col: number): string {
+	// What a number cell written as `value` in format `xf` shows (its text:p). A result the session recalculated and
+	// did not store shows over the stored value in the view; the file holds the stored value, shown as that.
+	shown(row: number, col: number, xf: number, value: number): string {
+		const result = this.document.shownResults.get(this.id)?.get(cellKeyOf(row, col))
+
+		if (result?.recalculated === true && result.edited !== true) return this.document.formatNumber(xf, value)
+
 		return this.document.cellView(this.id, row, col).text
 	}
 }

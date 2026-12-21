@@ -116,6 +116,32 @@ describe("xlsx to ods: pivot tables", () => {
 		await reopens(result.bytes)
 	})
 
+	it("converts a pivot table over a sheet named as a new spreadsheet's first sheet", async () => {
+		const bytes = buildFixture({
+			sheets: [
+				{ name: "Sheet1", body: DATA_BODY },
+				{ name: "Report", body: "<sheetData/>", rels: relationship("rId1", "pivotTable", "../pivotTables/pivotTable1.xml") }
+			],
+			workbookTail: '<pivotCaches><pivotCache cacheId="7" r:id="rId90"/></pivotCaches>',
+			workbookRelationships: relationship("rId90", "pivotCacheDefinition", "pivotCache/pivotCacheDefinition1.xml"),
+			parts: {
+				"xl/pivotCache/pivotCacheDefinition1.xml": {
+					text: cacheOf('<worksheetSource ref="A1:C4" sheet="Sheet1"/>'),
+					type: TYPES.pivotCache
+				},
+				"xl/pivotTables/pivotTable1.xml": { text: byRegion(), type: TYPES.pivotTable },
+				"xl/pivotTables/_rels/pivotTable1.xml.rels": {
+					text: rels(relationship("rId1", "pivotCacheDefinition", "../pivotCache/pivotCacheDefinition1.xml")),
+					type: TYPES.relationships
+				}
+			}
+		})
+		const result = converted(await convertSheet(bytes, "xlsx", "ods"))
+
+		expect(content(result)).toContain('<table:source-cell-range table:cell-range-address="Sheet1.A1:Sheet1.C4"/>')
+		await reopens(result.bytes)
+	})
+
 	it("writes each data function, more data fields' captions as a column field, grand totals and no subtotals", async () => {
 		const table = byRegion({
 			data: '<dataField name="Count" fld="2" subtotal="count"/><dataField name="Dev" fld="2" subtotal="stdDevp"/>',
@@ -129,7 +155,7 @@ describe("xlsx to ods: pivot tables", () => {
 			'table:grand-total="column" table:show-filter-button="false"><table:source-cell-range table:cell-range-address="Data.A1:Data.C4"/>' +
 				'<table:data-pilot-field table:source-field-name="Region" table:orientation="row"/>' +
 				'<table:data-pilot-field table:source-field-name="Data" table:orientation="column" table:is-data-layout-field="true"/>' +
-				'<table:data-pilot-field table:source-field-name="Product" table:orientation="page"/>' +
+				'<table:data-pilot-field table:source-field-name="Product" table:orientation="page" table:selected-page="" loext:ignore-selected-page="true"/>' +
 				'<table:data-pilot-field table:source-field-name="Sales" table:orientation="data" table:function="count"/>' +
 				'<table:data-pilot-field table:source-field-name="Sales" table:orientation="data" table:function="stdevp"/>'
 		)

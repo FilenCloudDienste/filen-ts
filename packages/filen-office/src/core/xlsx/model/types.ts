@@ -180,6 +180,8 @@ export interface XlsxSheetStrings {
 	text(index: number): string
 	// The index of `text`, added once.
 	intern(text: string): number
+	// Retained bytes: entries are never taken out, so what an edit adds stays while its step is kept.
+	estimateBytes(): number
 }
 
 export const FormulaKind = {
@@ -605,6 +607,8 @@ export interface XlsxSharedStrings {
 	find(text: string): number
 	// Appends an entry (a plain one equal to an appended one is reused).
 	append(text: string, runs?: readonly XlsxRichRun[]): number
+	// Retained bytes of the appended entries: never taken out, an undo included.
+	readonly appendedBytes: number
 	adjustReferences(delta: number): void
 }
 

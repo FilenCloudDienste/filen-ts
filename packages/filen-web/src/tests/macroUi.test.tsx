@@ -543,6 +543,50 @@ describe("run macro dialog", () => {
 		expect(onRun).toHaveBeenCalledWith(setup)
 	})
 
+	it("runs a procedure bound only to a button's action or a shape's click without the event confirm", () => {
+		const onRun = vi.fn()
+		const write = { index: 0, module: "Module1", name: "Write", notRunnable: undefined }
+
+		render(
+			<RunMacroDialog
+				open
+				onOpenChange={noop}
+				procedures={[write, { index: 1, module: "Module1", name: "Hovered", notRunnable: undefined }]}
+				modules={[module()]}
+				events={[
+					{
+						event: "form:performaction",
+						library: "Standard",
+						module: "Module1",
+						procedure: "Write",
+						location: "document",
+						trigger: true
+					},
+					{
+						event: "dom:mouseover",
+						library: "Standard",
+						module: "Module1",
+						procedure: "Hovered",
+						location: "document",
+						trigger: false
+					}
+				]}
+				onRun={onRun}
+			/>
+		)
+
+		const events = screen.getByRole("group", { name: "Event procedures (never run automatically)" })
+
+		expect(
+			within(events)
+				.getAllByRole("option")
+				.map(option => option.textContent)
+		).toEqual(["Hovered"])
+		fireEvent.click(screen.getByRole("option", { name: "Write" }))
+		fireEvent.click(screen.getByRole("button", { name: "Run" }))
+		expect(onRun).toHaveBeenCalledWith(write)
+	})
+
 	it("keeps a module that did not compile disabled with its reason", () => {
 		const onRun = renderDialog()
 		const option = screen.getByRole("option", { name: /Broken\.Nope/u })
@@ -567,6 +611,22 @@ describe("run macro dialog", () => {
 		expect(isMacroEventProcedure({ module: "Mod", name: "OnLoad" }, "standard", keys)).toBe(true)
 		expect(isMacroEventProcedure({ module: "mod", name: "onload" }, "standard", keys)).toBe(true)
 		expect(isMacroEventProcedure({ module: "Other", name: "OnLoad" }, "standard", keys)).toBe(false)
+		// A button's action or a shape's click runs only when pressed; a hover binding of the same procedure still counts.
+		const triggers = macroEventKeys([
+			{
+				event: "form:performaction",
+				library: "Standard",
+				module: "Module1",
+				procedure: "Write",
+				location: "document",
+				trigger: true
+			},
+			{ event: "dom:click", library: "Standard", module: "Module1", procedure: "Go", location: "document", trigger: true },
+			{ event: "dom:mouseover", library: "Standard", module: "Module1", procedure: "Go", location: "document", trigger: false }
+		])
+
+		expect(isMacroEventProcedure({ module: "Module1", name: "Write" }, "standard", triggers)).toBe(false)
+		expect(isMacroEventProcedure({ module: "Module1", name: "Go" }, "standard", triggers)).toBe(true)
 		// Word's auto macros by module name: Main of a module named AutoOpen, AutoExec…
 		expect(isMacroEventProcedure({ module: "AutoOpen", name: "Main" }, "standard")).toBe(true)
 		expect(isMacroEventProcedure({ module: "autoexec", name: "MAIN" }, "standard")).toBe(true)

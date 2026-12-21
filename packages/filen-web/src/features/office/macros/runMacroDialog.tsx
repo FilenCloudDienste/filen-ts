@@ -65,7 +65,8 @@ export interface RunMacroDialogProps {
 	procedures: readonly MacroProcedureInfo[]
 	// From the inspection, for each procedure's module kind.
 	modules: readonly MacroModule[]
-	// ODF event bindings: their procedures are event procedures too.
+	// ODF event bindings: a procedure bound to a document or control event (load, hover…) is an event procedure too;
+	// one bound only to a click trigger (a button's form:performaction, a shape's dom:click) is not.
 	events?: readonly MacroEventBinding[]
 	// Why nothing can start now (the previous run's prompt is unanswered), or undefined.
 	blockedReason?: PreviewKey

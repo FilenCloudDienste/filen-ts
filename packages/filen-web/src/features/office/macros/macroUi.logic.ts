@@ -369,11 +369,17 @@ function eventKey(module: string, procedure: string): string {
 }
 
 // The procedures ODF event bindings name, as a set for isMacroEventProcedure: built once per list, so classifying
-// every procedure is one lookup each instead of a scan of every binding.
+// every procedure is one lookup each instead of a scan of every binding. A trigger binding (a shape's click, a
+// button's action) runs only when the user presses it, so it does not make its procedure an event procedure; any
+// other binding of the same procedure still does.
 export function macroEventKeys(events: readonly MacroEventBinding[]): ReadonlySet<string> {
 	const keys = new Set<string>()
 
 	for (const binding of events) {
+		if (binding.trigger) {
+			continue
+		}
+
 		keys.add(eventKey(binding.module, binding.procedure))
 	}
 

@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest"
 import { VBA_MACRO_FACTS } from "../core/macros/types"
 import { bytesSource } from "../core/opc/io"
 import { openXlsxSession } from "../core/sheet/commands"
+import { SESSION_HISTORY_BYTES } from "../core/sheet/session"
 import {
 	SHEET_MAX_BLOCK_CELLS,
+	SHEET_MAX_CELL_TEXT,
 	SheetValueKind,
 	type SheetBlockWhat,
 	type SheetFormatBlock,
@@ -395,6 +397,35 @@ describe("typed cell writes", () => {
 			pair.close()
 		}
 	})
+
+	it("counts the text a write adds to the shared strings in its step, so the history budget bounds it", async () => {
+		const { session, info } = await openFixture(BASIC)
+		const sheet = info.sheets[0]?.id ?? 0
+		// Distinct texts of the longest a cell holds: about 20 MB of shared strings a write, which no undo gives back.
+		const write = (call: number) =>
+			session.command({
+				type: "cells.values",
+				sheet,
+				cells: typed(
+					Array.from(
+						{ length: 300 },
+						(_, i) =>
+							[call * 300 + i, 5, SheetValueKind.STRING, String(call * 300 + i).padStart(SHEET_MAX_CELL_TEXT, "x")] as const
+					)
+				)
+			})
+		const steps = Math.ceil(SESSION_HISTORY_BYTES / (300 * SHEET_MAX_CELL_TEXT * 2))
+
+		await session.group("begin")
+
+		for (let call = 0; call < steps - 1; call++) changeOf(await write(call))
+
+		const last = await write(steps - 1)
+
+		expect(last.ok ? null : last.refusal).toEqual({ reason: "tooLarge", detail: "history" })
+		expect((await session.group("rollback")).ok).toBe(true)
+		session.close()
+	}, 60_000)
 })
 
 describe("block reads", () => {

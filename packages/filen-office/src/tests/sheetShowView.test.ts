@@ -1,6 +1,7 @@
 import { strFromU8, unzipSync } from "fflate"
 import { describe, expect, it } from "vitest"
 import { bytesSource } from "../core/opc/index"
+import { convertSheet } from "../core/ods/convert/index"
 import { openOds } from "../core/ods/open"
 import type { SheetCommand, SheetId } from "../core/sheet/protocol"
 import type { SheetChangeSink } from "../core/sheet/registry"
@@ -10,7 +11,7 @@ import { encodeUtf8 } from "../core/xml/index"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { odsBytes, odsDocument, table } from "./odsFixtures"
 import { IMMEDIATE, changeOf, openFixture, savedBytes } from "./sheetSessionFixtures"
-import { parts } from "./xlsxWriteFixtures"
+import { buildFixture, parts } from "./xlsxWriteFixtures"
 
 // Gridlines and row and column headings turned on and off (View > Show): written into the sheet's view
 // (ECMA-376 §18.3.1.87 showGridLines, showRowColHeaders), into an OpenDocument spreadsheet's settings.xml
@@ -184,5 +185,28 @@ describe("view.show on an OpenDocument spreadsheet", () => {
 
 		expect(settings).toContain('<config:config-item config:name="HasColumnRowHeaders" config:type="boolean">false</config:config-item>')
 		session.close()
+	})
+})
+
+describe("headings converted to OpenDocument", () => {
+	it("gives every sheet the active sheet's headings, as an OpenDocument spreadsheet holds one setting, and notes a sheet that differed", async () => {
+		const bytes = buildFixture({
+			sheets: [
+				{ name: "One", body: '<sheetViews><sheetView showRowColHeaders="0" workbookViewId="0"/></sheetViews><sheetData/>' },
+				{ name: "Two", body: '<sheetViews><sheetView workbookViewId="0"/></sheetViews><sheetData/>' },
+				{ name: "Three", body: '<sheetViews><sheetView showRowColHeaders="0" workbookViewId="0"/></sheetViews><sheetData/>' }
+			]
+		})
+		const result = await convertSheet(bytes, "xlsx", "ods")
+
+		if (!result.ok) throw new Error(`${result.reason}: ${result.message}`)
+
+		expect(result.lossy.find(feature => feature.kind === "other")?.sheets).toEqual(["Two"])
+
+		const opened = await openOds(bytesSource(result.bytes))
+
+		if (!opened.ok) throw new Error(opened.message)
+
+		expect(opened.workbook.sheets.map(entry => entry.model?.view.headings)).toEqual([false, false, false])
 	})
 })

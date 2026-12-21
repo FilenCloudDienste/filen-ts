@@ -1627,7 +1627,7 @@ export class TableWriter {
 			covered,
 			validation: extras.validation,
 			sourceFormula,
-			shown: cell.value === Value.NUMBER ? this.view.shown(row, col) : "",
+			shown: cell.value === Value.NUMBER ? this.view.shown(row, col, cell.xf, cell.number) : "",
 			numberKind: this.view.numberKind(cell.xf),
 			nullDate: this.context.nullDate,
 			calcext: this.context.calcext,

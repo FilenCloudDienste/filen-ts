@@ -16,6 +16,9 @@ export type RichSource = {
 	readonly ends: Uint32Array
 }
 
+// An appended entry beside its UTF-16 text: its slot and its plain-entry lookup.
+const APPENDED_ENTRY_BYTES = 32
+
 const NO_RICH: RichSource = { pool: new Uint8Array(0), indexes: new Uint32Array(0), ends: new Uint32Array(0) }
 
 export class SharedStrings implements XlsxSharedStrings {
@@ -30,6 +33,7 @@ export class SharedStrings implements XlsxSharedStrings {
 	private readonly parseRuns: RunsParser
 	private readonly richParsed = new Map<number, readonly XlsxRichRun[] | null>()
 	private readonly appended: string[] = []
+	private appendedTotal = 0
 	private readonly appendedRuns = new Map<number, readonly XlsxRichRun[]>()
 	private readonly appendedPlain = new Map<string, number>()
 	// Open-addressed hash of the plain source entries (index + 1), built on the first find.
@@ -57,6 +61,10 @@ export class SharedStrings implements XlsxSharedStrings {
 
 	get length(): number {
 		return this.sourceLength + this.appended.length
+	}
+
+	get appendedBytes(): number {
+		return this.appendedTotal
 	}
 
 	// Whether the source has a sharedStrings part (count -1: none, or no count attribute).
@@ -126,6 +134,7 @@ export class SharedStrings implements XlsxSharedStrings {
 		const index = this.sourceLength + this.appended.length
 
 		this.appended.push(text)
+		this.appendedTotal += text.length * 2 + APPENDED_ENTRY_BYTES
 
 		if (runs !== undefined && runs.length > 0) this.appendedRuns.set(index, runs)
 		else this.appendedPlain.set(text, index)
@@ -206,9 +215,7 @@ export class SharedStrings implements XlsxSharedStrings {
 
 		for (const pool of this.pools) bytes += pool.length * 2
 
-		for (const text of this.appended) bytes += text.length * 2 + 32
-
-		return bytes
+		return bytes + this.appendedTotal
 	}
 }
 

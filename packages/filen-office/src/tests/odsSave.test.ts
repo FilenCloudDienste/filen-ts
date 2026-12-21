@@ -66,6 +66,26 @@ describe("an ODS save", () => {
 		session.close()
 	})
 
+	it("writes a volatile formula's stored result as its text when the session shows another, recalculated", async () => {
+		const { session, sheet } = await open({
+			body: table(
+				"One",
+				'<table:table-row><table:table-cell table:formula="of:=INDIRECT(&quot;FOO&quot;)" office:value-type="float" office:value="0"/></table:table-row>'
+			)
+		})
+		const noted = await session.command({ type: "note.set", sheet, row: 0, col: 0, text: "A note" })
+
+		expect(noted.ok).toBe(true)
+
+		const written = await saved(session)
+		const cell = /<table:table-cell table:formula="of:=INDIRECT[^>]*>.*?<\/table:table-cell>/su.exec(odsContent(written))?.[0] ?? ""
+
+		expect(cell).toContain('office:value-type="float" office:value="0"')
+		expect(cell).toContain("<text:p>0</text:p>")
+		expect(cell).not.toContain("#REF!")
+		session.close()
+	})
+
 	it("writes an edited cell, copying the rows it left alone", async () => {
 		const { session, sheet } = await open({ body: table("One", "", ROWS) })
 		const result = await session.command(set(sheet, 0, 1, "hello"))

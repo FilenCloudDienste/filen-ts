@@ -148,6 +148,9 @@ export interface SheetSessionDocument {
 	checkEdit?(touched: ReadonlyMap<SheetId, readonly SheetRange[]>, command: SheetCommand): SheetRefusal | null
 	// The edit checkEdit refused was undone: whatever it recorded of its own goes with it.
 	editUndone?(): void
+	// What the edit since beginEdit added that its step does not hold yet stays while the step is kept (entries of
+	// append-only tables): counted in the step's bytes, so the history budget bounds it.
+	editRetainedBytes?(): number
 	// After an edit, its undo or redo: what its results derive from is brought up to date (formulas reading tables the
 	// edit resized or whose columns it changed calculated again), reporting what that changed.
 	settle?(changes: SheetChangeSink): void | Promise<void>
@@ -1443,14 +1446,16 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 				return this.refused(unwritable)
 			}
 
-			if (this.history.overflows(handled)) {
-				await handled.undo(new ChangeCollector())
+			const step = this.retaining(handled)
+
+			if (this.history.overflows(step)) {
+				await step.undo(new ChangeCollector())
 				this.document.editUndone?.()
 
 				return this.refused(GROUP_OVERFLOW)
 			}
 
-			this.history.record(handled)
+			this.history.record(step)
 		}
 
 		await this.document.settle?.(collector)
@@ -1518,7 +1523,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 					return this.refused(unwritable)
 				}
 
-				steps.push(handled)
+				steps.push(this.retaining(handled))
 			}
 
 			collector.absorb(own)
@@ -1549,6 +1554,15 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		this.rebuildLater()
 
 		return { ok: true, change: this.change(collector) }
+	}
+
+	// An edit's step with what it retains outside the step (editRetainedBytes) added to its bytes.
+	private retaining(step: SheetEditStep): SheetEditStep {
+		const retained = this.document.editRetainedBytes?.() ?? 0
+
+		if (retained <= 0) return step
+
+		return { bytes: step.bytes + retained, undo: changes => step.undo(changes), redo: changes => step.redo(changes) }
 	}
 
 	// An edit that could not keep the engine live (it dropped it): the engine is built again after the edit's answer

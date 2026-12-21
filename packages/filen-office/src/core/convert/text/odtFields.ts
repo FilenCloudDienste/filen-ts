@@ -237,8 +237,16 @@ type PicturePart =
 
 const AM_PM = /^(?:am\/pm|a\/p)/iu
 
-// A picture's items as data style elements; undefined for an item none expresses (an era, a calendar's year...), or a
-// date item in a time-only field.
+// A data style holds no two number:text in a row (Part 3 §16.29.11, §16.29.19): adjacent literals join into one.
+function pushText(parts: PicturePart[], text: string): void {
+	const last = parts.at(-1)
+
+	if (last?.kind === "text") parts[parts.length - 1] = { kind: "text", text: last.text + text }
+	else parts.push({ kind: "text", text })
+}
+
+// A picture's items as data style elements; undefined for an item none expresses (an era, a calendar's year...), a
+// date item in a time-only field, or a picture of literals only.
 export function pictureParts(picture: string, kind: Kind): readonly PicturePart[] | undefined {
 	const parts: PicturePart[] = []
 	let twelve = false
@@ -250,7 +258,7 @@ export function pictureParts(picture: string, kind: Kind): readonly PicturePart[
 			const end = picture.indexOf("'", at + 1)
 			const literal = end < 0 ? picture.slice(at + 1) : picture.slice(at + 1, end)
 
-			parts.push({ kind: "text", text: literal === "" ? "'" : literal })
+			pushText(parts, literal === "" ? "'" : literal)
 			at = end < 0 ? picture.length : end + 1
 
 			continue
@@ -312,7 +320,7 @@ export function pictureParts(picture: string, kind: Kind): readonly PicturePart[
 				// Era and calendar items have no data style form here; other characters are literal.
 				if (/[gebB]/u.test(char)) return undefined
 
-				parts.push({ kind: "text", text: picture.slice(at, at + run) })
+				pushText(parts, picture.slice(at, at + run))
 				at += run
 
 				continue
@@ -326,6 +334,9 @@ export function pictureParts(picture: string, kind: Kind): readonly PicturePart[
 
 	// "h" without AM/PM: a 12-hour clock ODF shows only beside number:am-pm.
 	if (twelve && !parts.some(part => part.kind === "element" && part.markup === "<number:am-pm/>")) return undefined
+
+	// A data style holds at least one date or time item.
+	if (!parts.some(part => part.kind === "element")) return undefined
 
 	return parts
 }

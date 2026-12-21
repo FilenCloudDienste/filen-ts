@@ -588,6 +588,7 @@ export class XlsxDocument {
 
 	constructor(workbook: XlsxWorkbook, interner: RenderStyleInterner, options: XlsxDocumentOptions) {
 		this.workbook = workbook
+		this.sourceSheetEnd = workbook.sheets.reduce((end, sheet) => Math.max(end, sheet.id + 1), 0)
 		this.kind = options.kind
 		this.date1904 = workbook.date1904
 		// Strict SpreadsheetML and OpenDocument count 1900 dates without Excel's 1900-02-29.
@@ -841,6 +842,23 @@ export class XlsxDocument {
 			}
 
 			this.pendingCalc.set(sheet, shifted)
+		}
+
+		const calculated = this.calculatedCells.get(sheet)
+
+		if (calculated !== undefined && calculated.size > 0) {
+			const shifted = new Map<number, CellState>()
+
+			for (const [key, state] of calculated) {
+				const moved = shiftedKey(key, edit)
+
+				if (moved >= 0) shifted.set(moved, state)
+				else this.calculatedDropped = true
+			}
+
+			// Dropped, what is recorded no longer decides anything: freed, and nothing more recorded (keepCalculated).
+			if (this.calculatedDropped) this.calculatedCells.clear()
+			else this.calculatedCells.set(sheet, shifted)
 		}
 
 		const alone = this.alone.get(sheet)
@@ -4657,6 +4675,15 @@ export class XlsxDocument {
 	private readonly pendingCalc = new Map<SheetId, Map<number, RecalculatedCell>>()
 	// While Calculate Now stores what was held back.
 	private calculatingNow = false
+	// The cells Calculate Now wrote results into and what it wrote, by sheet and cell (cellKeyOf), the latest of each:
+	// no undo takes those back. Recorded while recordingCalculated, for the source's sheets alone (ids below
+	// sourceSheetEnd): a sheet an edit added is gone again whenever every edit is undone.
+	private readonly calculatedCells = new Map<SheetId, Map<number, CellState>>()
+	private recordingCalculated = false
+	// A deletion of rows or columns took recorded cells out: their undo puts them back with what Calculate Now wrote,
+	// unrecorded, so a result it stored may be held anywhere from then on.
+	private calculatedDropped = false
+	private readonly sourceSheetEnd: number
 	// The data tables of a sheet's formulas (their ids), by the sheet's formula table, as far as it was read.
 	private readonly dataTables = new WeakMap<object, { read: number; readonly ids: number[] }>()
 
@@ -4933,10 +4960,15 @@ export class XlsxDocument {
 
 		this.calculatingNow = calculating || tables
 
+		const recording = this.recordingCalculated
+
+		this.recordingCalculated = true
+
 		try {
 			await this.applySliced([...results, ...volatile], null, changes, clock)
 		} finally {
 			this.calculatingNow = calculating
+			this.recordingCalculated = recording
 		}
 	}
 
@@ -5084,6 +5116,43 @@ export class XlsxDocument {
 	// Results being stored (apply): the change log records them as calculated, not as an edit of their sheet.
 	private storingResults = false
 
+	// A result Calculate Now stored, recorded.
+	private keepCalculated(sheet: SheetId, row: number, col: number, state: CellState): void {
+		if (this.calculatedDropped || sheet >= this.sourceSheetEnd) return
+
+		let cells = this.calculatedCells.get(sheet)
+
+		if (cells === undefined) {
+			cells = new Map()
+			this.calculatedCells.set(sheet, cells)
+		}
+
+		cells.set(cellKeyOf(row, col), state)
+	}
+
+	// Whether a cell still holds a result Calculate Now stored: undoing every edit leaves it, though the inputs it was
+	// calculated from may be back as they were.
+	private keepsCalculated(): boolean {
+		if (this.calculatedDropped) return true
+
+		for (const [sheet, cells] of this.calculatedCells) {
+			for (const [key, kept] of cells) {
+				const now = this.state(sheet, Math.floor(key / SHEET_MAX_COLS), key % SHEET_MAX_COLS)
+
+				if (
+					now.present === kept.present &&
+					now.kind === kept.kind &&
+					now.value === kept.value &&
+					now.formula === kept.formula &&
+					(now.shown?.edited === true) === (kept.shown?.edited === true)
+				)
+					return true
+			}
+		}
+
+		return false
+	}
+
 	private storeResults(results: readonly RecalculatedCell[], log: CellLog | null, changes: SheetChangeSink): void {
 		// The values dynamic arrays spill, by sheet: written together (writeCells), as one write per cell rebuilds its
 		// row block each time.
@@ -5124,11 +5193,15 @@ export class XlsxDocument {
 
 				if (state.shown?.edited === true) continue
 
-				log?.touch(sheet, result.row, result.col, () => state, false)
-				this.write(sheet, result.row, result.col, {
+				const stale: CellState = {
 					...state,
 					shown: { value: state.shown?.value ?? null, error: state.shown?.error ?? false, edited: true }
-				})
+				}
+
+				log?.touch(sheet, result.row, result.col, () => state, false)
+				this.write(sheet, result.row, result.col, stale)
+
+				if (this.recordingCalculated) this.keepCalculated(sheet, result.row, result.col, stale)
 
 				continue
 			}
@@ -5195,9 +5268,15 @@ export class XlsxDocument {
 
 			this.write(sheet, result.row, result.col, next)
 			changes.content(sheet, { startRow: result.row, startCol: result.col, endRow: result.row, endCol: result.col })
+
+			if (this.recordingCalculated) this.keepCalculated(sheet, result.row, result.col, next)
 		}
 
-		for (const [sheet, writes] of spilled) this.writeCells(sheet, writes)
+		for (const [sheet, writes] of spilled) {
+			this.writeCells(sheet, writes)
+
+			if (this.recordingCalculated) for (const write of writes) this.keepCalculated(sheet, write.row, write.col, write.state)
+		}
 	}
 
 	// A #NAME? that comes from another cell's formula which shows it (holding no result of the file's in its place),
@@ -5379,10 +5458,13 @@ export class XlsxDocument {
 		}
 
 		// Asked for while an edited formula's result is still one this session could not calculate, or one manual
-		// calculation has not calculated yet (an undo takes it back, so it is decided at each save).
+		// calculation has not calculated yet (an undo takes it back, so it is decided at each save). Every edit undone
+		// (untouched), the cells hold the source's inputs and results: what the undos left held back calculates to
+		// what they hold, unless a cell still holds a result Calculate Now stored, which no undo takes back.
 		const changes = this.workbook.changes as ChangeLog
+		const waiting = this.calcPending && (options.untouched !== true || this.keepsCalculated())
 
-		changes.fullCalcOnLoad = this.hasEditedShown() || this.calcPending
+		changes.fullCalcOnLoad = this.hasEditedShown() || waiting
 
 		const saved = await saveXlsx(
 			{ opc: this.workbook.opc, workbook: this.workbook },
@@ -5538,7 +5620,29 @@ export class XlsxDocument {
 	beginEdit(command: SheetCommand): void {
 		this.workbook.changes.editBegun()
 		this.writer?.begin?.(this, command)
+		this.sharedAtEdit = this.workbook.sharedStrings.appendedBytes
+		this.stringsAtEdit.clear()
+
+		for (const entry of this.workbook.sheets) {
+			const model = this.model(entry.id)
+
+			if (model !== null) this.stringsAtEdit.set(entry.id, model.store.strings.estimateBytes())
+		}
 	}
+
+	// What the edit added to the string tables, which never give an entry back, an undo included. A sheet the edit
+	// itself loaded is left out: its own strings came with its parse.
+	editRetainedBytes(): number {
+		let bytes = this.workbook.sharedStrings.appendedBytes - this.sharedAtEdit
+
+		for (const [sheet, before] of this.stringsAtEdit) bytes += (this.model(sheet)?.store.strings.estimateBytes() ?? before) - before
+
+		return Math.max(0, bytes)
+	}
+
+	// The string tables' bytes as the current edit began: the shared table's appended entries, each loaded sheet's own.
+	private sharedAtEdit = 0
+	private readonly stringsAtEdit = new Map<SheetId, number>()
 
 	editUndone(): void {
 		this.writer?.refused?.(this)

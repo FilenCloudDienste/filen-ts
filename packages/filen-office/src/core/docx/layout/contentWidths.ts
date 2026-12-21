@@ -3,6 +3,7 @@ import { Ns } from "../model/namespaces"
 import type { StoryPart } from "../model/part"
 import { EMPTY_RUN } from "../props/parse"
 import { marginTwips } from "../styles/cellMargins"
+import { ref, refItem, refPart } from "./edits"
 import type { Engine } from "./flow"
 import { inlineObjectWidth } from "./objects"
 import { twips } from "./units"
@@ -34,39 +35,44 @@ export function cellContentWidths(engine: Engine, part: StoryPart, cell: number,
 	let min = 0
 	let max = 0
 	let paragraphs = 0
+	const edited = engine.edits?.substitutes
+	const substitutes = edited === undefined || edited.size === 0 ? undefined : edited
 
 	for (let item = cell + 1; item < end && paragraphs < MAX_PARAGRAPHS;) {
 		const kind = part.kinds[item]
 
-		if (kind === Item.Table) {
-			const width = gridWidth(part, item)
-			const nested = width > 0 || depth >= MAX_DEPTH ? { min: width, max: width } : tableWidths(engine, part, item, depth + 1)
-
-			min = Math.max(min, nested.min)
-			max = Math.max(max, nested.max)
-			item = part.end(item)
-
-			continue
-		}
-
-		if (kind !== Item.Paragraph) {
+		if (kind !== Item.Table && kind !== Item.Paragraph) {
 			item++
 
 			continue
 		}
 
-		if (engine.view !== RevisionView.Markup && part.hidden(item, engine.view)) {
-			item = part.end(item)
+		// An edited block is measured as laid out: from its overlay.
+		const substitute = substitutes?.get(ref(part.index, item))
+		const from = substitute === undefined ? part : engine.part(refPart(substitute))
+		const block = substitute === undefined ? item : refItem(substitute)
+
+		item = part.end(item)
+
+		if (from === undefined) continue
+
+		if (kind === Item.Table) {
+			const width = gridWidth(from, block)
+			const nested = width > 0 || depth >= MAX_DEPTH ? { min: width, max: width } : tableWidths(engine, from, block, depth + 1)
+
+			min = Math.max(min, nested.min)
+			max = Math.max(max, nested.max)
 
 			continue
 		}
 
-		const widths = paragraphWidths(engine, part, item)
+		if (engine.view !== RevisionView.Markup && from.hidden(block, engine.view)) continue
+
+		const widths = paragraphWidths(engine, from, block)
 
 		min = Math.max(min, widths.min)
 		max = Math.max(max, widths.max)
 		paragraphs++
-		item = part.end(item)
 	}
 
 	return min === 0 && max === 0 ? NONE : { min, max }

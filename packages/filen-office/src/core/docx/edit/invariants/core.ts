@@ -419,6 +419,18 @@ function ordered(doc: Node): OrderedDoc {
 	return walker
 }
 
+// The nodes before and after `$pos`, whole: a text node holding `$pos` is both. nodeBefore and nodeAfter copy
+// the text on their side of `$pos`, a cost growing with the text node (thousands of replaces in one paragraph).
+function wholeBefore($pos: ResolvedPos): Node | null {
+	const index = $pos.index()
+
+	return $pos.textOffset > 0 ? $pos.parent.child(index) : $pos.parent.maybeChild(index - 1)
+}
+
+function wholeAfter($pos: ResolvedPos): Node | null {
+	return $pos.parent.maybeChild($pos.index())
+}
+
 // Where `pos` of `tr`'s final document was in the document it started from (a rebuild's replaces moving what is
 // between them by their sizes alone).
 export function positionBefore(tr: Transaction, pos: number): number {
@@ -1358,8 +1370,8 @@ export function invariantViolation(tr: Transaction): string | undefined {
 		for (const replace of replacesOf(step)) {
 			if (replace.slice.size === 0) continue
 
-			const before = ordered(doc).resolve(replace.from).$pos.nodeBefore
-			const after = ordered(doc).resolve(replace.to).$pos.nodeAfter
+			const before = wholeBefore(ordered(doc).resolve(replace.from).$pos)
+			const after = wholeAfter(ordered(doc).resolve(replace.to).$pos)
 
 			if (before === null || after === null || !before.isInline || !after.isInline) continue
 
@@ -1647,7 +1659,7 @@ function rangePlaces(doc: Node): Map<string, MarkerPlace> {
 // Adds to `carried` the range ends in the `before` list of the block right after a deleted range whose starts
 // the range held (`found`, its markers by key).
 function carriedEnds(range: DeletedRange, found: ReadonlyMap<string, MarkerAttrs>, carried: Set<string>): void {
-	const next = range.to < range.doc.content.size ? ordered(range.doc).resolve(range.to).$pos.nodeAfter : null
+	const next = range.to < range.doc.content.size ? wholeAfter(ordered(range.doc).resolve(range.to).$pos) : null
 	const before = next?.isBlock === true ? (next.attrs["before"] as MarkerList | undefined) : undefined
 
 	if (before === undefined) return
@@ -2783,18 +2795,24 @@ export function repairTransaction(
 
 			if (holder === undefined) continue
 
+			// Whole text nodes at their own positions (a text node holding `at` is the one before it): the fix
+			// replaces the node there, and the walk's nodes are not scanned again.
 			const $at = holder.node.resolve(at - holder.pos - 1)
-			const before = $at.nodeBefore
-			const after = $at.nodeAfter
+			const inside = $at.textOffset
+			const before = wholeBefore($at)
+			const after = inside > 0 ? null : wholeAfter($at)
+			const beforeAt = at - (inside > 0 ? inside : (before?.nodeSize ?? 0))
 
-			if (before?.isText === true && !seen.has(at - before.nodeSize) && unwritable(before.text ?? "")) {
-				seen.add(at - before.nodeSize)
-				textFixes.push({ pos: at - before.nodeSize, node: before })
+			if (before?.isText === true && !seen.has(beforeAt)) {
+				seen.add(beforeAt)
+
+				if (unwritable(before.text ?? "")) textFixes.push({ pos: beforeAt, node: before })
 			}
 
-			if (after?.isText === true && !seen.has(at) && unwritable(after.text ?? "")) {
+			if (after?.isText === true && !seen.has(at)) {
 				seen.add(at)
-				textFixes.push({ pos: at, node: after })
+
+				if (unwritable(after.text ?? "")) textFixes.push({ pos: at, node: after })
 			}
 		}
 	}
@@ -3390,7 +3408,7 @@ function copiedRevisions(doc: Node, inserted: readonly number[], moved: Readonly
 	const adjacent = new Set<number>()
 
 	for (const [from, to] of spans) {
-		for (const node of [walk.resolve(from).$pos.nodeBefore, walk.resolve(to).$pos.nodeAfter]) {
+		for (const node of [wholeBefore(walk.resolve(from).$pos), wholeAfter(walk.resolve(to).$pos)]) {
 			for (const mark of node?.marks ?? []) if (revisionTypes.includes(mark.type)) adjacent.add(mark.attrs["src"] as number)
 		}
 
@@ -3485,7 +3503,8 @@ function copiedControls(
 	// Next to more of its control: typed into it, or a split of it.
 	const copies = islands.filter(
 		({ from, to, mark }) =>
-			!mark.isInSet(walk.resolve(from).$pos.nodeBefore?.marks ?? []) && !mark.isInSet(walk.resolve(to).$pos.nodeAfter?.marks ?? [])
+			!mark.isInSet(wholeBefore(walk.resolve(from).$pos)?.marks ?? []) &&
+			!mark.isInSet(wholeAfter(walk.resolve(to).$pos)?.marks ?? [])
 	)
 
 	if (copies.length === 0) return []

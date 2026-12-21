@@ -254,4 +254,15 @@ describe("odtFields", () => {
 		)
 		expect(dataStyleMarkup("T", "h:mm", "time")).toBeUndefined()
 	})
+
+	it("joins a picture's adjacent literals into one number:text, as a data style holds no two in a row", () => {
+		expect(dataStyleMarkup("D", "dddd, MMMM d, yyyy", "date")).toBe(
+			'<number:date-style style:name="D"><number:day-of-week number:style="long"/><number:text>, </number:text><number:month number:textual="true" number:style="long"/><number:text> </number:text><number:day/><number:text>, </number:text><number:year number:style="long"/></number:date-style>'
+		)
+		expect(dataStyleMarkup("D", "'Day' d'.' '('M')'", "date")).toBe(
+			'<number:date-style style:name="D"><number:text>Day </number:text><number:day/><number:text>. (</number:text><number:month/><number:text>)</number:text></number:date-style>'
+		)
+		expect(dataStyleMarkup("D", "'today'", "date")).toBeUndefined()
+		expect(odfFieldKept(" DATE \\@ \"'today'\" ")).toBe(false)
+	})
 })

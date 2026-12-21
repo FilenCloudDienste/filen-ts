@@ -1588,8 +1588,15 @@ function emptyPackage(
 			`<style:text-properties${attr("fo:language", tongue)}${script === undefined ? "" : attr("fo:script", script)}${region === undefined ? "" : attr("fo:country", region)}`
 		)
 
+	// The left-out table's name is none of the workbook's: the save treats addresses on it (the database ranges' and
+	// DataPilot tables' written here) as on a deleted table.
+	const taken = new Set(workbook.sheets.map(entry => entry.name.toUpperCase()))
+	let placeholder = "Sheet1"
+
+	for (let n = 2; taken.has(placeholder.toUpperCase()); n++) placeholder = `Sheet${String(n)}`
+
 	return packageOf(
-		`${faces}<office:automatic-styles/><office:body><office:spreadsheet>${calculation(workbook)}<table:table table:name="Sheet1"><table:table-column/><table:table-row><table:table-cell/></table:table-row></table:table>${databaseRanges.length === 0 ? "" : `<table:database-ranges>${databaseRanges.join("")}</table:database-ranges>`}${pilots}</office:spreadsheet></office:body>`,
+		`${faces}<office:automatic-styles/><office:body><office:spreadsheet>${calculation(workbook)}<table:table${attr("table:name", placeholder)}><table:table-column/><table:table-row><table:table-cell/></table:table-row></table:table>${databaseRanges.length === 0 ? "" : `<table:database-ranges>${databaseRanges.join("")}</table:database-ranges>`}${pilots}</office:spreadsheet></office:body>`,
 		`${faces}<office:styles><style:default-style style:family="table-cell">${defaults}</style:default-style>${common}</office:styles>` +
 			`<office:automatic-styles>${pages.automatic}</office:automatic-styles><office:master-styles>${pages.master}</office:master-styles>`,
 		files
@@ -1653,6 +1660,8 @@ export async function xlsxToOds(source: Uint8Array, options: SheetConvertOptions
 	const workbook = opened.workbook
 	const report = new SheetLossyReport(workbook.sheets.map(entry => entry.name))
 	const sheets: SheetPrep[] = []
+	// Chart sheets, written as worksheets holding their chart.
+	const chartSheets = new Set<number>()
 
 	const drawings = new Map<number, string>()
 
@@ -1678,6 +1687,7 @@ export async function xlsxToOds(source: Uint8Array, options: SheetConvertOptions
 
 			;(workbook.sheets as XlsxSheetEntry[])[index] = sheet
 			sheets.push({ entry: sheet, model })
+			chartSheets.add(entry.id)
 
 			if (drawing === undefined || workbook.parts.get(drawing) === undefined) report.note("chart", entry.name)
 			else drawings.set(entry.id, drawing)
@@ -1808,6 +1818,17 @@ export async function xlsxToOds(source: Uint8Array, options: SheetConvertOptions
 
 		;(workbook as { activeTab: number }).activeTab = Math.max(0, first)
 	}
+
+	// OpenDocument shows row and column headings for every sheet or none (LibreOffice's HasColumnRowHeaders): every
+	// sheet takes the active one's, a worksheet that showed otherwise noted (a chart sheet shows none).
+	const headings = workbook.sheets[workbook.activeTab]?.model?.view.headings
+
+	if (headings !== undefined)
+		for (const { entry, model } of sheets)
+			if (model.view.headings !== headings) {
+				model.view = { ...model.view, headings }
+				if (!chartSheets.has(entry.id)) report.note("other", entry.name)
+			}
 
 	const book = workbook as { protection: XlsxWorkbook["protection"] }
 

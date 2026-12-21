@@ -109,6 +109,80 @@ describe("manual calculation", () => {
 		session.close()
 	})
 
+	it("gives the source's workbook part back once every edit is undone, the undone value edits left uncalculated", async () => {
+		const { session, bytes, one, shown } = await chain('<calcPr calcId="191029" calcMode="manual" calcOnSave="0"/>')
+
+		await session.command({ type: "cells.set", sheet: one, cells: cells([[0, 0, "5"]]) })
+		await session.command({ type: "cells.set", sheet: one, cells: cells([[0, 3, "=A1*10"]]) })
+		await session.command({ type: "cells.set", sheet: one, cells: cells([[0, 0, "7"]]) })
+		expect(parts(await savedBytes(session))["xl/workbook.xml"] ?? "").toMatch(/fullCalcOnLoad="1"/)
+
+		for (let undone = 0; undone < 3; undone++) expect((await session.undo()).ok).toBe(true)
+
+		expect(await shown()).toEqual(["1", "2", "3", undefined])
+
+		const saved = parts(await savedBytes(session))
+
+		expect(saved["xl/workbook.xml"]).toBe(parts(bytes)["xl/workbook.xml"])
+		expect(saved["xl/worksheets/sheet1.xml"] ?? "").toMatch(/<f>A1\*2<\/f><v>2<\/v>/)
+		session.close()
+	})
+
+	it("gives the source's workbook part back when Calculate Now stored only into cells the undone edits wrote", async () => {
+		const { session, bytes, one } = await chain('<calcPr calcId="191029" calcMode="manual" calcOnSave="0"/>')
+
+		// D1 reads E1, which only an edit after it writes: Calculate Now stores D1's result, which undoing D1 takes back.
+		await session.command({ type: "cells.set", sheet: one, cells: cells([[0, 3, "=E1*2"]]) })
+		await session.command({ type: "cells.set", sheet: one, cells: cells([[0, 4, "3"]]) })
+		expect((await session.command({ type: "calc.now" })).ok).toBe(true)
+		expect(tileTexts(await firstTile(session, one)).get("0,3")).toBe("6")
+
+		for (let undone = 0; undone < 2; undone++) expect((await session.undo()).ok).toBe(true)
+
+		expect(parts(await savedBytes(session))["xl/workbook.xml"]).toBe(parts(bytes)["xl/workbook.xml"])
+		session.close()
+	})
+
+	it("asks Excel to calculate on open when a result Calculate Now stored outlives the undone edit it came from", async () => {
+		const { session, one, shown } = await chain('<calcPr calcId="191029" calcMode="manual" calcOnSave="0"/>')
+
+		await session.command({ type: "cells.set", sheet: one, cells: cells([[0, 0, "5"]]) })
+		await session.command({ type: "calc.now" })
+		expect((await session.undo()).ok).toBe(true)
+		// Calculate Now is not undone: the dependents keep what it stored from the value undone.
+		expect(await shown()).toEqual(["1", "10", "11", undefined])
+
+		const saved = parts(await savedBytes(session))
+
+		expect(saved["xl/workbook.xml"] ?? "").toMatch(/fullCalcOnLoad="1"/)
+		expect(saved["xl/worksheets/sheet1.xml"] ?? "").toMatch(/<f>A1\*2<\/f><v>10<\/v>/)
+		session.close()
+	})
+
+	it.each([
+		["rows", 0, 1],
+		["cols", 1, 2]
+	] as const)(
+		"asks Excel to calculate on open when deleted %s bring back results Calculate Now stored on undo",
+		async (axis, at, count) => {
+			const { session, one, shown } = await chain('<calcPr calcId="191029" calcMode="manual" calcOnSave="0"/>')
+
+			await session.command({ type: "cells.set", sheet: one, cells: cells([[0, 0, "5"]]) })
+			await session.command({ type: "calc.now" })
+			expect((await session.command({ type: "axis.delete", sheet: one, axis, at, count })).ok).toBe(true)
+
+			for (let undone = 0; undone < 2; undone++) expect((await session.undo()).ok).toBe(true)
+
+			expect(await shown()).toEqual(["1", "10", "11", undefined])
+
+			const saved = parts(await savedBytes(session))
+
+			expect(saved["xl/workbook.xml"] ?? "").toMatch(/fullCalcOnLoad="1"/)
+			expect(saved["xl/worksheets/sheet1.xml"] ?? "").toMatch(/<f>A1\*2<\/f><v>10<\/v>/)
+			session.close()
+		}
+	)
+
 	it("leaves value edits uncalculated in the engine until Calculate Now, reading what formulas last gave meanwhile", async () => {
 		const manual = vi.spyOn(FormulaEngine.prototype, "setManual")
 
