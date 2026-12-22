@@ -1,10 +1,10 @@
 {
 	"generated": {
-		"sdkVersion": "0.5.53",
-		"filenRsRef": "filen-js@0.5.53",
+		"sdkVersion": "0.5.54",
+		"filenRsRef": "filen-js@0.5.54",
 		"web": {
-			"sdkVersion": "0.5.53",
-			"filenRsRef": "filen-js@0.5.53"
+			"sdkVersion": "0.5.54",
+			"filenRsRef": "filen-js@0.5.54"
 		},
 		"fileProviderFilenRs": "c5a7d14b3e79c2ef0beedeac31119eb5d26d2d1b",
 		"cloudFilesHelper": {
