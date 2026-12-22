@@ -125,6 +125,19 @@ describe("drag-out service: macOS", () => {
 		expect(f.service.nativeDragRunning()).toBe(false)
 	})
 
+	it("logs when Finder's drag began and when it settled, with its id and the time", async () => {
+		const f = dragFakes("promise")
+		const page = f.page(1)
+		const id = await preparedId(f.service.prepare(page, [dragItem("a")]))
+		const begun = f.service.begin(page, id, dragImage())
+
+		expect(f.infos).toEqual([expect.stringMatching(new RegExp(`^dragOut: Finder drag ${id} began at \\d+$`))])
+		f.mac.begins[0]?.onEnded("copy")
+		expect(await begun).toBe("dropped")
+		expect(f.infos[1]).toMatch(new RegExp(`^dragOut: Finder drag ${id} settled dropped at \\d+$`))
+		expect(f.infos).toHaveLength(2)
+	})
+
 	it("a missing addon answers unavailable", async () => {
 		const f = dragFakes("promise", { macAddon: null })
 

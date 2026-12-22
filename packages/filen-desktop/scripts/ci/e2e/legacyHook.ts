@@ -238,6 +238,12 @@ export async function evaluateInMain(cdp: Pick<Cdp, "evaluate">, expression: str
 	return answer[0]
 }
 
+// What the quiet updater's expression answers while electron-updater is still loading: an evaluate can interrupt the
+// app inside that require, when the module cache holds its exports half built (no autoUpdater yet).
+export const UPDATER_LOADING = "loading"
+
+const QUIET_UPDATER = `(() => { const updater = main.require("electron-updater").autoUpdater; if (updater === undefined) return "${UPDATER_LOADING}"; updater.checkForUpdates = () => Promise.resolve(null); return "checkForUpdates replaced" })()`
+
 // The old app's setup launch (--inspect), which runs without the E2E hook's env: its updater checks the production feed 15
 // s after its window opens and, finding a newer 3.x there, downloads it and tells the page, which may then prompt over
 // the forms the chain fills. Its checks are switched off before that (no event follows); the update launch hooks its
@@ -246,13 +252,22 @@ export async function quietUpdater(port: number): Promise<string> {
 	const cdp = await inspector(port)
 
 	try {
-		return String(
-			await evaluateInMain(
-				cdp,
-				'(() => { const updater = main.require("electron-updater").autoUpdater; updater.checkForUpdates = () => Promise.resolve(null); return "checkForUpdates replaced" })()'
-			)
-		)
+		return await quietUpdaterIn(cdp)
 	} finally {
 		cdp.close()
 	}
+}
+
+// Asked again until electron-updater has finished loading.
+export async function quietUpdaterIn(cdp: Pick<Cdp, "evaluate">): Promise<string> {
+	return await waitFor(
+		"electron-updater to finish loading",
+		INSPECTOR_TIMEOUT_MS,
+		async () => {
+			const answer = String(await evaluateInMain(cdp, QUIET_UPDATER))
+
+			return answer === UPDATER_LOADING ? null : answer
+		},
+		MAIN_MODULE_POLL_MS
+	)
 }

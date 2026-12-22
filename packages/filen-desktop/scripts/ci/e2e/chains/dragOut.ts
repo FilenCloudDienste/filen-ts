@@ -72,6 +72,9 @@ const JUNK = new Set([".DS_Store", "desktop.ini", "Thumbs.db"])
 // After the drop: Explorer and Finder pull the bytes after the OS drag returned.
 const FILES_TIMEOUT_MS = 3 * 60 * 1000
 const ENDED_TIMEOUT_MS = 60_000
+// macOS: a drop with no end this long after its release gets one more release over the drop point (a hosted VM's drag
+// session can miss the first mouse-up), then the rest of ENDED_TIMEOUT_MS.
+const LOST_RELEASE_MS = 5000
 // How long nothing may appear after a cancelled drag.
 const NOTHING_MS = 15_000
 // How often the cloud directory is listed meanwhile: a page upload of the small seeded file lands well within NOTHING_MS.
@@ -174,6 +177,48 @@ async function dropped(dir: string): Promise<Snapshot> {
 const PAGE_CALL_TIMEOUT_MS = 10_000
 // One step of the wrap-up that bounds nothing of its own.
 const CLEANUP_STEP_MS = 60_000
+
+// Waits for a drag's end. With `retryAfterMs`, one that has not come by then gets `releaseAgain` (its error text, ""
+// when posted, null when not posted) and the wait goes on to `timeoutMs` in all; still none is null, as without it.
+export async function awaitDragEnd<T>(options: {
+	timeoutMs: number
+	retryAfterMs: number | null
+	pollMs: number
+	ended: () => Promise<T | null>
+	releaseAgain: () => Promise<string | null>
+}): Promise<{ ended: T | null; again: string | null }> {
+	const started = Date.now()
+	const poll = (ms: number) => waitFor("the OS drag's end", ms, options.ended, options.pollMs).catch(() => null)
+
+	if (options.retryAfterMs === null) {
+		return { ended: await poll(options.timeoutMs), again: null }
+	}
+
+	const first = await poll(options.retryAfterMs)
+
+	if (first !== null) {
+		return { ended: first, again: null }
+	}
+
+	const again = await options.releaseAgain()
+
+	return { ended: await poll(Math.max(0, options.timeoutMs - (Date.now() - started))), again }
+}
+
+// When main's log (service.ts) says Finder's drag `id` began and settled, against the harness's release at `released`
+// (both epoch ms on this machine).
+export function mainDragTimeline(log: string, id: string, released: number): string {
+	const quoted = id.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")
+	const began = new RegExp(`dragOut: Finder drag ${quoted} began at (\\d+)`).exec(log)
+	const settled = new RegExp(`dragOut: Finder drag ${quoted} settled (\\w+) at (\\d+)`).exec(log)
+	const relative = (at: string | undefined) => {
+		const delta = Number(at) - released
+
+		return `${(Math.abs(delta) / 1000).toFixed(1)} s ${delta <= 0 ? "before" : "after"} the release`
+	}
+
+	return `main: ${began === null ? "no begin logged" : `began ${relative(began[1])}`}, ${settled === null ? "not settled" : `settled ${String(settled[1])} ${relative(settled[2])}`}`
+}
 
 export async function runDragOut(options: DragOutOptions): Promise<void> {
 	const { target, platform, work, artifacts } = options
@@ -329,6 +374,7 @@ export async function runDragOut(options: DragOutOptions): Promise<void> {
 		const windows = platform === "win"
 		let handedOff: boolean | null = null
 		let under = ""
+		let released: number
 
 		try {
 			await desktop.perform(
@@ -379,6 +425,7 @@ export async function runDragOut(options: DragOutOptions): Promise<void> {
 			}
 
 			await desktop.perform(end.primitives())
+			released = Date.now()
 		} catch (error) {
 			// The button never stays down for the next step.
 			await desktop.perform(gesture(drop).release().primitives()).catch(() => undefined)
@@ -390,10 +437,11 @@ export async function runDragOut(options: DragOutOptions): Promise<void> {
 
 		let id: string | null = null
 		let others: string[] = []
-		const ended = await waitFor(
-			"the OS drag's end",
-			ENDED_TIMEOUT_MS,
-			async () => {
+		const { ended, again } = await awaitDragEnd({
+			timeoutMs: ENDED_TIMEOUT_MS,
+			retryAfterMs: platform === "mac" && ending === "drop" ? LOST_RELEASE_MS : null,
+			pollMs: 1000,
+			ended: async () => {
 				const states = (await recorded().catch(() => null))?.states ?? []
 
 				id ??= states.find(state => state.at >= since && state.state !== "ended")?.id ?? null
@@ -403,16 +451,33 @@ export async function runDragOut(options: DragOutOptions): Promise<void> {
 
 				return id === null ? null : (states.find(state => state.id === id && state.state === "ended") ?? null)
 			},
-			1000
-		).catch(() => null)
+			// The same held path: jitter over the drop point, then the mouse-up.
+			releaseAgain: async () =>
+				id === null ? null : desktop.perform(gesture(drop).held().hold(600).release().primitives()).then(() => "", errorMessage)
+		})
+
+		if (again !== null) {
+			findings.info(
+				`${label.toUpperCase()} release`,
+				`first release lost on the hosted VM: no end ${String(LOST_RELEASE_MS / 1000)} s after it, one more release over the drop point${again === "" ? "" : ` (${again})`}: ${ended === null ? "still no end" : `ended ${String(ended.outcome)}`}`
+			)
+		}
 
 		lastDrag = ended === null ? id : null
 
-		return { since, id, outcome: ended?.outcome ?? null, handedOff, under, others }
+		return { since, released, id, outcome: ended?.outcome ?? null, handedOff, under, others }
 	}
 
 	const expectOutcome = async (
-		drag: { since: number; id: string | null; outcome: string | null; handedOff: boolean | null; under: string; others: string[] },
+		drag: {
+			since: number
+			released: number
+			id: string | null
+			outcome: string | null
+			handedOff: boolean | null
+			under: string
+			others: string[]
+		},
 		wanted: string
 	): Promise<string> => {
 		const others = drag.others.length === 0 ? "" : `; meanwhile ${drag.others.join(", ")}`
@@ -422,8 +487,12 @@ export async function runDragOut(options: DragOutOptions): Promise<void> {
 		}
 
 		if (drag.outcome === null) {
+			// macOS: whether main had begun the drag before the release.
+			const main =
+				platform === "mac" ? `; ${mainDragTimeline(tail(chain.userData("logs", "main.log"), 400), drag.id, drag.released)}` : ""
+
 			fail(
-				`no OS drag ended (${drag.id})${drag.handedOff === false ? " (the page never handed the drag to the OS)" : ""}${others}; toasts: ${await toastText()}`
+				`no OS drag ended (${drag.id})${drag.handedOff === false ? " (the page never handed the drag to the OS)" : ""}${main}${others}; toasts: ${await toastText()}`
 			)
 		}
 

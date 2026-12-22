@@ -14,6 +14,7 @@ import {
 	wslRestoreScript,
 	xdotoolArgs
 } from "../../scripts/ci/e2e/dragInput.ts"
+import { awaitDragEnd, mainDragTimeline } from "../../scripts/ci/e2e/chains/dragOut.ts"
 
 // Chain D's real input (scripts/ci/e2e/dragInput.ts): the gestures every OS helper replays, and where the windows go.
 describe("drag gestures", () => {
@@ -154,5 +155,88 @@ describe("the wsl.exe redirect", () => {
 		expect(script[0]).toMatch(/^Remove-Item -Path 'HKLM:\\SOFTWARE\\Microsoft\\.*wsl\.exe' -Recurse/)
 		expect(script[1]).toMatch(/^Remove-ItemProperty -Path 'HKLM:\\SOFTWARE\\WOW6432Node\\.*wsl\.exe' -Name Debugger/)
 		expect(script[2]).toMatch(/Set-ItemProperty .* -Name Debugger -Value 'C:\\it''s\.exe'$/)
+	})
+})
+
+describe("drag-out: a release the OS drag missed", () => {
+	// Answers the end once `after` releases were posted (null: never).
+	const drag = (after: number | null) => {
+		let releases = 1
+		let polls = 0
+
+		return {
+			polls: () => polls,
+			releases: () => releases,
+			ended: () => {
+				polls++
+
+				return Promise.resolve(after !== null && releases >= after ? { outcome: "dropped" } : null)
+			},
+			releaseAgain: () => {
+				releases++
+
+				return Promise.resolve("")
+			}
+		}
+	}
+
+	it("posts no second release when the end came in time", async () => {
+		const d = drag(1)
+
+		expect(await awaitDragEnd({ timeoutMs: 200, retryAfterMs: 50, pollMs: 5, ...d })).toEqual({
+			ended: { outcome: "dropped" },
+			again: null
+		})
+		expect(d.releases()).toBe(1)
+	})
+
+	it("releases once more over the drop point when no end came, and takes the end that follows", async () => {
+		const d = drag(2)
+
+		expect(await awaitDragEnd({ timeoutMs: 200, retryAfterMs: 30, pollMs: 5, ...d })).toEqual({
+			ended: { outcome: "dropped" },
+			again: ""
+		})
+		expect(d.releases()).toBe(2)
+	})
+
+	it("still fails when the second release brings no end either", async () => {
+		const d = drag(null)
+		const started = Date.now()
+
+		expect(await awaitDragEnd({ timeoutMs: 120, retryAfterMs: 30, pollMs: 5, ...d })).toEqual({ ended: null, again: "" })
+		expect(d.releases()).toBe(2)
+		expect(Date.now() - started).toBeGreaterThanOrEqual(110)
+	})
+
+	it("never releases again without a retry, or when the step had no drag to release", async () => {
+		const once = drag(null)
+
+		expect(await awaitDragEnd({ timeoutMs: 40, retryAfterMs: null, pollMs: 5, ...once })).toEqual({ ended: null, again: null })
+		expect(once.releases()).toBe(1)
+		expect(
+			await awaitDragEnd({
+				timeoutMs: 40,
+				retryAfterMs: 10,
+				pollMs: 5,
+				ended: () => Promise.resolve(null),
+				releaseAgain: () => Promise.resolve(null)
+			})
+		).toEqual({ ended: null, again: null })
+	})
+
+	it("places main's begin and end of the drag against the release", () => {
+		const id = "6f1c-2a"
+		const log = [
+			"[2026-01-01T00:00:00.000Z] INFO dragOut: Finder drag other began at 900",
+			`[2026-01-01T00:00:00.000Z] INFO dragOut: Finder drag ${id} began at 7700`,
+			`[2026-01-01T00:00:00.000Z] INFO dragOut: Finder drag ${id} settled dropped at 16000`
+		].join("\n")
+
+		expect(mainDragTimeline(log, id, 10_000)).toBe("main: began 2.3 s before the release, settled dropped 6.0 s after the release")
+		expect(mainDragTimeline(log.split("\n").slice(0, 2).join("\n"), id, 10_000)).toBe(
+			"main: began 2.3 s before the release, not settled"
+		)
+		expect(mainDragTimeline("", id, 10_000)).toBe("main: no begin logged, not settled")
 	})
 })

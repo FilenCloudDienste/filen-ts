@@ -52,7 +52,7 @@ export interface DragOutDeps<Icon extends DragIcon> {
 	windows: { focused(owner: number): DragWindow<Icon> | null }
 	// nativeImage.createFromBuffer(png, { scaleFactor }).
 	decodeIcon(png: Buffer, scaleFactor: number): Icon
-	log: { warn(message: string): void }
+	log: { info(message: string): void; warn(message: string): void }
 }
 
 export interface DragOutService {
@@ -186,7 +186,11 @@ export function createDragOutService<Icon extends DragIcon>(deps: DragOutDeps<Ic
 		png: Buffer
 	): Promise<DesktopDragOutcome> {
 		return new Promise(resolve => {
-			const settle = settler(id, resolve)
+			// Epoch ms, so the e2e harness can place them against its own input (a release AppKit never took).
+			const settle = settler(id, outcome => {
+				log.info(`dragOut: Finder drag ${id} settled ${outcome} at ${String(Date.now())}`)
+				resolve(outcome)
+			})
 
 			try {
 				addon.begin({
@@ -229,6 +233,7 @@ export function createDragOutService<Icon extends DragIcon>(deps: DragOutDeps<Ic
 						settle(operation === "copy" ? "dropped" : "cancelled")
 					}
 				})
+				log.info(`dragOut: Finder drag ${id} began at ${String(Date.now())}`)
 			} catch (error) {
 				const code = addonCode(error)
 

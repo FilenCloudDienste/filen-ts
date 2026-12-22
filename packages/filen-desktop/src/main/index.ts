@@ -1189,7 +1189,7 @@ const dragOut = createDragOutService<NativeImage>({
 		}
 	},
 	decodeIcon: (png, scaleFactor) => nativeImage.createFromBuffer(png, { scaleFactor }),
-	log: { warn }
+	log: { info, warn }
 })
 // Before-quit waits for a native drag to return (Linux's nested loop and macOS's drag tracking run IPC and the tray).
 const quitAfterDrag = createQuitAfterDrag({

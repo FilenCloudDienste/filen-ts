@@ -75,6 +75,7 @@ export function dragFakes(
 	const cancelled: string[] = []
 	const released: string[] = []
 	const warnings: string[] = []
+	const infos: string[] = []
 	const timers = new Map<number, { run: () => void; at: number }>()
 	let clock = 0
 	let nextTimer = 0
@@ -212,6 +213,9 @@ export function dragFakes(
 			}
 		}),
 		log: {
+			info: message => {
+				infos.push(message)
+			},
 			warn: message => {
 				warnings.push(message)
 			}
@@ -259,6 +263,7 @@ export function dragFakes(
 		cancelled,
 		released,
 		warnings,
+		infos,
 		page,
 		advance,
 		settle,

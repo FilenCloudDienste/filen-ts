@@ -36,7 +36,7 @@ import {
 	requireLegacyPrefs,
 	WATCH_LEGACY_SYNC
 } from "../../scripts/ci/e2e/legacyApp.ts"
-import { evaluateInMain, hookReady, hookScript, type HookState } from "../../scripts/ci/e2e/legacyHook.ts"
+import { evaluateInMain, hookReady, hookScript, type HookState, quietUpdaterIn } from "../../scripts/ci/e2e/legacyHook.ts"
 import { execFnAddress, installedBy, legacyLinkProblems, promptShim, updateEnvFor } from "../../scripts/ci/e2e/olderUpdate.ts"
 import { describeStored, LEGACY_SDK_CONFIG_SHAPE, legacySeed } from "../../scripts/ci/e2e/seed.ts"
 import {
@@ -381,8 +381,9 @@ describe("3.0.47 update launch hook", () => {
 
 describe("3.x main-process evaluate over plain --inspect", () => {
 	// The old main process as the inspector meets it: process.mainModule is unset until Electron has resolved the entry
-	// script (`loadsAfter` evaluates in), then requires resolve from the app.
-	const mainProcess = (loadsAfter: number) => {
+	// script (`loadsAfter` evaluates in), then requires resolve from the app; electron-updater's exports stay half built
+	// (no autoUpdater) until `updaterAfter` evaluates in, as when an evaluate interrupts its require.
+	const mainProcess = (loadsAfter: number, updaterAfter = 0) => {
 		const process: { mainModule?: { require(id: string): unknown } } = {}
 		const autoUpdater = { checkForUpdates: (): unknown => "production feed" }
 		const expressions: string[] = []
@@ -398,7 +399,7 @@ describe("3.x main-process evaluate over plain --inspect", () => {
 								throw new Error(`unexpected ${id}`)
 							}
 
-							return { autoUpdater }
+							return expressions.length > updaterAfter ? { autoUpdater } : {}
 						}
 					}
 				}
@@ -434,6 +435,14 @@ describe("3.x main-process evaluate over plain --inspect", () => {
 		const { cdp } = mainProcess(0)
 
 		await expect(evaluateInMain(cdp, 'main.require("electron")')).rejects.toThrow("unexpected electron")
+	})
+
+	it("asks the quiet updater again while electron-updater is still loading", async () => {
+		const { autoUpdater, cdp, expressions } = mainProcess(0, 1)
+
+		expect(await quietUpdaterIn(cdp)).toBe("checkForUpdates replaced")
+		expect(expressions).toHaveLength(2)
+		expect(await autoUpdater.checkForUpdates()).toBeNull()
 	})
 })
 
