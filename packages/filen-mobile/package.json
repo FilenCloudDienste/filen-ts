@@ -27,6 +27,7 @@
 		"test": "vitest run",
 		"translate-i18n": "tsx scripts/translate-i18n.ts",
 		"notices": "tsx scripts/generateThirdPartyNotices.ts",
+		"check:r8": "tsx scripts/checkR8Scores.ts",
 		"verify": "pnpm run lint && pnpm run typecheck && pnpm run test"
 	},
 	"expo": {

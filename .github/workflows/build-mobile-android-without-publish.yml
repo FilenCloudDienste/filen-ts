@@ -134,6 +134,9 @@ jobs:
           rm -f android/app/release.keystore
           rm -f credentials.json
 
+      - name: Check the R8 scores
+        run: pnpm run check:r8
+
       - name: Publish APK to rolling GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

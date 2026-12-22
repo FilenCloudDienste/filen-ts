@@ -1,6 +1,8 @@
 /* eslint-disable eslint-js/no-restricted-imports */
 
 import "ts-node/register"
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
 import type { ExpoConfig, ConfigContext } from "expo/config"
 import { SUPPORTED_LANGUAGES } from "./src/locales/languages"
 import { EXTERNAL_LINK_PROTOCOLS } from "./src/lib/untrustedLinks"
@@ -177,8 +179,11 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
 					minSdkVersion: ANDROID_MIN_SDK_VERSION,
 					buildToolsVersion: ANDROID_BUILD_TOOLS_VERSION,
 					buildArchs: ANDROID_ABIS,
-					enableMinifyInReleaseBuilds: false,
+					// Google Play wants 25% of the DEX shrunk, optimized and obfuscated. Resources stay whole: they do not
+					// count there, and React Native looks drawables up by name.
+					enableMinifyInReleaseBuilds: true,
 					enableShrinkResourcesInReleaseBuilds: false,
+					extraProguardRules: readFileSync(join(__dirname, "gradle", "proguard-rules.pro"), "utf8"),
 					enableBundleCompression: false,
 					useLegacyPackaging: false,
 					enablePngCrunchInReleaseBuilds: false,
