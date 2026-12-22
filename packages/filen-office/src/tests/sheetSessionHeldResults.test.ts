@@ -498,3 +498,69 @@ describe("sheet session: a formula written again as it was", () => {
 		session.close()
 	})
 })
+
+describe("sheet session: a stored result past 15 digits", () => {
+	// Excel stores a result's full double; the engine's is rounded to 15 digits. A recalculation giving the stored value
+	// at 15 digits changes nothing.
+	const STORED = "0.23333333333333336"
+	const BODY =
+		`<sheetData><row r="1"><c r="A1"><f>SUBTOTAL(101,B1:B3)</f><v>${STORED}</v></c><c r="B1"><v>0.1</v></c>` +
+		`<c r="C1"><f>A1</f><v>${STORED}</v></c></row><row r="2"><c r="B2"><v>0.2</v></c></row>` +
+		'<row r="3"><c r="B3"><v>0.4</v></c></row><row r="5"><c r="B5"><v>1</v></c></row></sheetData>'
+
+	it("is a different double at 15 digits", () => {
+		expect(Number(Number(STORED).toPrecision(15))).not.toBe(Number(STORED))
+	})
+
+	it("keeps its text when a row is hidden and shown again", async () => {
+		const { session, info } = await openFixture({ sheets: [{ name: "One", body: BODY }] })
+		const one = info.sheets[0]?.id ?? 0
+
+		changeOf(await session.command({ type: "axis.hide", sheet: one, axis: "rows", spans: [{ start: 4, end: 4 }], hidden: true }))
+		changeOf(await session.command({ type: "axis.hide", sheet: one, axis: "rows", spans: [{ start: 4, end: 4 }], hidden: false }))
+
+		const { sheet } = await saved(session)
+
+		expect(cellXml(sheet, "A1")).toContain(`<v>${STORED}</v>`)
+		expect(cellXml(sheet, "C1")).toContain(`<v>${STORED}</v>`)
+		session.close()
+	})
+
+	it("is saved as the source once a table row's deletion is undone", async () => {
+		const { session, info } = await openFixture({
+			sheets: [
+				{ name: "One", body: `<sheetData><row r="1"><c r="A1"><f>T[[#Totals],[V]]</f><v>${STORED}</v></c></row></sheetData>` },
+				{
+					name: "Two",
+					body:
+						'<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>V</t></is></c></row><row r="2"><c r="A2"><v>0.1</v></c></row>' +
+						`<row r="3"><c r="A3"><v>0.2</v></c></row><row r="4"><c r="A4"><v>0.4</v></c></row><row r="5"><c r="A5"><f>SUBTOTAL(101,T[V])</f><v>${STORED}</v></c></row></sheetData>` +
+						'<tableParts count="1"><tablePart r:id="rId1"/></tableParts>',
+					rels: relationship("rId1", "table", "../tables/table1.xml")
+				}
+			],
+			parts: {
+				"xl/tables/table1.xml": {
+					type: TYPES.table,
+					text: '<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="T" displayName="T" ref="A1:A5" totalsRowCount="1"><tableColumns count="1"><tableColumn id="1" name="V" totalsRowFunction="average"/></tableColumns></table>'
+				}
+			}
+		})
+		const two = info.sheets[1]?.id ?? 0
+		const source = parts(await savedBytes(session))
+
+		changeOf(await session.command({ type: "axis.delete", sheet: two, axis: "rows", at: 2, count: 1 }))
+
+		while (changeOf(await session.undo()).state.canUndo);
+
+		const undone = parts(await savedBytes(session))
+
+		for (const part of ["xl/worksheets/sheet1.xml", "xl/worksheets/sheet2.xml"]) {
+			for (const ref of ["A1", "A2", "A3", "A4", "A5"])
+				expect(cellXml(undone[part] ?? "", ref)).toBe(cellXml(source[part] ?? "", ref))
+		}
+
+		expect(cellXml(undone["xl/worksheets/sheet1.xml"] ?? "", "A1")).toContain(`<v>${STORED}</v>`)
+		session.close()
+	})
+})

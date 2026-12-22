@@ -2741,7 +2741,8 @@ export class XlsxDocument {
 
 		switch (store.kind(slot)) {
 			case CellKind.NUMBER:
-				return result.error !== true && result.value === value
+				// A result is rounded to 15 digits (FormulaEngine.held); the file's keeps them all.
+				return result.error !== true && (result.value === value || result.value === FormulaEngine.held(value))
 			case CellKind.BOOLEAN:
 				return result.error !== true && result.value === (value !== 0)
 			case CellKind.ERROR:

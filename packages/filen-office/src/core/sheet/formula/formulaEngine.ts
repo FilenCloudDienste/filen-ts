@@ -310,7 +310,10 @@ const NUM_ERROR = new DetailedCellError(new CellError(ErrorType.NUM), "#NUM!")
 function heldNumber(held: unknown): number | DetailedCellError {
 	const value = typeof held === "object" && held !== null && "val" in held ? held.val : held
 
-	if (typeof value !== "number" || !Number.isFinite(value)) return NUM_ERROR
+	return typeof value === "number" && Number.isFinite(value) ? heldDigits(value) : NUM_ERROR
+}
+
+function heldDigits(value: number): number {
 	if (Math.abs(value) < SMALLEST) return 0
 
 	const rounded = Number(value.toPrecision(15))
@@ -3560,6 +3563,11 @@ export class FormulaEngine {
 	// read, an array it spills where Excel does not): the file's own result is kept.
 	static unsupported(value: unknown): boolean {
 		return value === "#NAME?" || value === PARSE_ERROR || value === "#SPILL!" || value === CYCLE
+	}
+
+	// A finite number at the 15 digits a result holds (heldNumber); a file's own result keeps all its digits.
+	static held(value: number): number {
+		return heldDigits(value)
 	}
 
 	// Whether the engine can insert or delete these rows or columns (it cannot move a spilled array onto
