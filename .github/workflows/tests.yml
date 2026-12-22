@@ -242,7 +242,18 @@ jobs:
         run: pnpm install --frozen-lockfile --filter @filen/office...
       - name: Test
         working-directory: packages/filen-office
+        env:
+          # A retention check that fails writes a heap snapshot of that moment here (src/tests/retained.ts).
+          FILEN_OFFICE_HEAP_SNAPSHOT_DIR: ${{ runner.temp }}/heap-snapshots
         run: pnpm test --shard=${{ matrix.shard }}/4
+      - name: Upload heap snapshots of failed retention checks
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: office-heap-snapshots-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/heap-snapshots
+          if-no-files-found: ignore
+          retention-days: 14
   # Rust (format, clippy, unit tests on the host) and the TypeScript side, whose tests run the built wasm.
   test-spellcheck:
     needs: changes

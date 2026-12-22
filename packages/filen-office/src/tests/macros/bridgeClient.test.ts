@@ -549,7 +549,10 @@ describe("macro bridge client: one outstanding request", () => {
 
 		h.client.beginRun(h.vm.ledger)
 
-		const step = h.vm.start(procedureIndex(h.vm, "Main"))
+		let step = h.vm.start(procedureIndex(h.vm, "Main"))
+
+		// A slice may end on time before the call on a loaded runner.
+		while (step.kind === "yield") step = h.vm.step()
 
 		expect(step.kind).toBe("host")
 

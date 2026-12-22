@@ -157,7 +157,17 @@ jobs:
         env:
           FILEN_OFFICE_CORPUS: ${{ github.workspace }}/packages/filen-office/.corpus
           FILEN_OFFICE_UNICODE_FULL: '1'
+          # A retention check that fails writes a heap snapshot of that moment here (src/tests/retained.ts).
+          FILEN_OFFICE_HEAP_SNAPSHOT_DIR: ${{ runner.temp }}/heap-snapshots
         run: pnpm test --shard=${{ matrix.shard }}/4
+      - name: Upload heap snapshots of failed retention checks
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: office-heap-snapshots-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/heap-snapshots
+          if-no-files-found: ignore
+          retention-days: 14
       # The web app's .xls/.xlt path (hucre's reader through the workbook worker's opener) over the same corpus.
       - name: Install the web app's dependencies
         if: ${{ !cancelled() && matrix.shard == 1 }}

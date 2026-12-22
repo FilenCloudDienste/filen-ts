@@ -563,6 +563,10 @@ interface TerminationCase {
 const hostNatives = (decode: () => never): ReadonlyMap<string, MacroNative> =>
 	new Map<string, MacroNative>([["hostcall", { call: ctx => ctx.suspend({ op: "test" }, decode) }]])
 
+// A clock that never advances: no slice ends on time, so a run reaches its first host call in its first slice
+// however long the runner takes.
+const stoppedClock = (): number => 0
+
 // A clock that advances 1 ms per reading.
 function tickingClock(): () => number {
 	let now = 0
@@ -581,13 +585,13 @@ const TERMINATIONS: readonly TerminationCase[] = [
 	{
 		reason: "hostBudget",
 		action: "hostcall",
-		options: { natives: hostNatives(() => terminate("hostBudget")) },
+		options: { natives: hostNatives(() => terminate("hostBudget")), clock: stoppedClock },
 		drive: (vm, step) => (step.kind === "host" ? finish(vm, vm.resume(16, {})) : finish(vm, step))
 	},
 	{
 		reason: "protocol",
 		action: "hostcall",
-		options: { natives: hostNatives(() => terminate("internal")) },
+		options: { natives: hostNatives(() => terminate("internal")), clock: stoppedClock },
 		drive: (vm, step) => (step.kind === "host" ? finish(vm, vm.resume(-1, {})) : finish(vm, step))
 	},
 	{
@@ -598,7 +602,7 @@ const TERMINATIONS: readonly TerminationCase[] = [
 	{
 		reason: "hostTime",
 		action: "hostcall",
-		options: { natives: hostNatives(() => terminate("internal")) },
+		options: { natives: hostNatives(() => terminate("internal")), clock: stoppedClock },
 		drive: (vm, step) => {
 			vm.stop("hostTime")
 
@@ -783,7 +787,7 @@ describe("macro VM: heap ledger", () => {
 		])
 		const source = main("Debug.Print hostcall()")
 		const replyRun = (bytes: number, cap?: number): MacroRunResult => {
-			const vm = makeVm(source, { natives, limits: cap === undefined ? {} : { ledgerBytes: cap } })
+			const vm = makeVm(source, { natives, clock: stoppedClock, limits: cap === undefined ? {} : { ledgerBytes: cap } })
 			const step = vm.start(procedureIndex(vm, "Main"))
 
 			expect(step).toEqual({ kind: "host", request: { op: "read" } })
@@ -832,7 +836,7 @@ describe("macro VM: heap ledger", () => {
 				}
 			]
 		])
-		const vm = makeVm(main("Debug.Print hostchain()"), { natives, limits: { ledgerBytes: 1024 * 1024 } })
+		const vm = makeVm(main("Debug.Print hostchain()"), { natives, clock: stoppedClock, limits: { ledgerBytes: 1024 * 1024 } })
 		let step = vm.start(procedureIndex(vm, "Main"))
 
 		while (step.kind === "host") {
@@ -992,7 +996,7 @@ End Sub`
 	})
 
 	it("yields right after an instruction that charged more than a slice", () => {
-		const vm = makeVm(comparisons(5), { clock: () => 0 })
+		const vm = makeVm(comparisons(5), { clock: stoppedClock })
 		let step = vm.start(procedureIndex(vm, "Main"))
 		let yields = 0
 
@@ -1082,7 +1086,7 @@ describe("macro VM: host calls", () => {
 			["hostget", { call: ctx => ctx.suspend("get", reply => stringValue(String(reply))) }],
 			["hostbad", { call: ctx => ctx.suspend("bad", () => raise(1004, "The sheet is protected")) }]
 		])
-		const vm = makeVm(main('Debug.Print hostget() & "!"'), { natives })
+		const vm = makeVm(main('Debug.Print hostget() & "!"'), { natives, clock: stoppedClock })
 		let step = vm.start(procedureIndex(vm, "Main"))
 
 		expect(step).toEqual({ kind: "host", request: "get" })
@@ -1091,7 +1095,10 @@ describe("macro VM: host calls", () => {
 		expect(finish(vm, step).output).toBe("ok!\n")
 		expect(() => vm.resume(0, "late")).toThrow()
 
-		const failing = makeVm(main('On Error Resume Next\nhostbad\nDebug.Print "after"; Err.Number; Err.Description'), { natives })
+		const failing = makeVm(main('On Error Resume Next\nhostbad\nDebug.Print "after"; Err.Number; Err.Description'), {
+			natives,
+			clock: stoppedClock
+		})
 
 		expect(failing.start(procedureIndex(failing, "Main")).kind).toBe("host")
 		expect(finish(failing, failing.resume(0, undefined)).output).toBe("after 1004 The sheet is protected\n")
