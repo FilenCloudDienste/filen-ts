@@ -319,7 +319,8 @@ beforeEach(async () => {
 	calls.length = 0
 	modules = await loadModules()
 	modules.usePreviewUnsavedGuardStore.setState({ dirty: false, logoutRequest: null })
-})
+	// The first one loads every module, which takes seconds among the full suite.
+}, 60_000)
 
 function performLogout(...args: Parameters<typeof modules.performLogout>): ReturnType<typeof modules.performLogout> {
 	return modules.performLogout(...args)
