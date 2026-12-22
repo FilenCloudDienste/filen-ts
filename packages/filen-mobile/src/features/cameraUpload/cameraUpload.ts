@@ -902,8 +902,8 @@ class CameraUpload {
 				// CAVEAT: camera uploads run with EXIF-override ON (transferCore
 				// passes noExif:false/noExifOverride:false), so the SDK lets EXIF win and the
 				// remote `meta.created` can diverge from this effectiveCreationTimestamp by the
-				// WHOLE timezone offset (EXIF naive timestamps are read as UTC), not just
-				// sub-seconds — the remote sort is therefore only APPROXIMATELY this ordering.
+				// WHOLE timezone offset (an EXIF time without an offset is read in the device's
+				// current zone, not the photo's), not just sub-seconds — the remote sort is therefore only APPROXIMATELY this ordering.
 				// Dedup does NOT depend on the orders matching: the tree key is purely
 				// path/name-derived (created never enters it for non-colliding files), and a
 				// colliding member bakes its floored-seconds suffix into the uploaded NAME, so
@@ -1293,8 +1293,8 @@ class CameraUpload {
 		// listLocal sort behaviour and absorb sub-second drift / network round-trips.
 		// CAVEAT: the upload runs with EXIF-override ON, so for assets with
 		// EXIF capture data the remote `meta.created` is NOT effectiveCreationTimestamp
-		// (info) — it can differ by the whole timezone offset (EXIF naive timestamps
-		// are read as UTC). This sort therefore only roughly mirrors the local one;
+		// (info) — it can differ by the whole timezone offset (an EXIF time without an
+		// offset is read in the device's current zone, not the photo's). This sort therefore only roughly mirrors the local one;
 		// collision-key symmetry comes from the name-encoded suffix (re-derived from
 		// the stored name below), not from this ordering. Null meta falls back to 0,
 		// matching the local side's both-null fallback (the upload sends created=0).
@@ -2557,7 +2557,7 @@ class CameraUpload {
 						// `created` is effectiveCreationTimestamp — the SAME value the
 						// dedup key suffix and the tree sort are derived from. NOTE:
 						// the upload runs with EXIF-override ON, so the remote `meta.created`
-						// can differ from this value (EXIF wins, read as UTC). Dedup stability
+						// can differ from this value (EXIF wins, by up to a zone's offset). Dedup stability
 						// comes from the name-encoded collision suffix + the md5 content cache,
 						// not from `meta.created` round-tripping (epoch 0 for both-null assets).
 						const transferResult = await transfers.upload({
