@@ -10,6 +10,7 @@ import { find, findAll, wordPart } from "./docxFixtures"
 import { openSpec } from "./docxEditFixtures"
 import { buildDocx, p } from "./docxSynthetic"
 import { pagedEditor, settleAll } from "./pagedFixtures"
+import { expectCollected } from "./retained"
 
 // What a long editing session keeps: property containers that differ only in tracked-change stamps are drawn
 // from one object, and formatting undone back to the document as built shares the built nodes again.
@@ -221,7 +222,7 @@ describe("snapshots", () => {
 		await new Promise(resolve => setTimeout(resolve, 0))
 		memory()
 
-		expect(formatted.deref()).toBeUndefined()
+		expectCollected(formatted)
 		opened.close()
 	})
 })
@@ -279,7 +280,7 @@ describe("formatting lookups", () => {
 
 		await new Promise(resolve => setTimeout(resolve, 0))
 		memory()
-		expect(ref.deref()).toBeUndefined()
+		expectCollected(ref)
 		session.dispose()
 	})
 })

@@ -11,6 +11,7 @@ import { odpBytes, page } from "./odpFixtures"
 import { driveSession } from "./odpWriteDrive"
 import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
 import { tableDeck } from "./presentationObjectsFixtures"
+import { expectCollected } from "./retained"
 
 // What a session holds across saves: the reading an ODP save's rebase replaced is let go at once (not at the next
 // render), and the faces the session measured with stay prepared, so the page is not sent them again after every save.
@@ -84,7 +85,7 @@ describe("a session across saves", () => {
 			else {
 				expect(partsOf()).not.toBe(replaced.deref())
 				await liveHeap()
-				expect(replaced.deref()).toBeUndefined()
+				expectCollected(replaced)
 			}
 
 			await viewCapability.render(d.context, [slide])

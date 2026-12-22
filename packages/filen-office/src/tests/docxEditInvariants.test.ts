@@ -24,6 +24,7 @@ import { SetMarksStep } from "../core/docx/edit/marks"
 import { RICH, markerKeys, openBytes, openSpec, sessionOf } from "./docxEditFixtures"
 import { buildDocx, p } from "./docxSynthetic"
 import { pagedEditor, settleAll } from "./pagedFixtures"
+import { expectCollected } from "./retained"
 import { ZIP_ENTRY_TIME } from "./zipTime"
 import { rng as random } from "./mulberry32"
 
@@ -1058,7 +1059,7 @@ describe("docx editing invariants", () => {
 
 		await new Promise(resolve => setTimeout(resolve, 0))
 		gc()
-		expect(refs.deref()).toBeUndefined()
+		expectCollected(refs)
 	})
 
 	it("warms up a keystroke's code without changing anything", async () => {

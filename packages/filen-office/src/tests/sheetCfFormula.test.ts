@@ -7,6 +7,7 @@ import { FormulaError, Unsupported, numberText, type FormulaRef, type Scalar } f
 import { listItems, meetsValidation } from "../core/sheet/dv/validate"
 import type { DvRule } from "../core/sheet/dv/rules"
 import { budget } from "./timing"
+import { snapshotIfRetained } from "./retained"
 
 // Rule formulas (conditional formats, validations) read and calculated as Excel does: array semantics, relative
 // references moved from the anchor, the functions those rules use, and what is not calculated refused.
@@ -548,7 +549,10 @@ describe("rule formulas evaluated as one pass", () => {
 		for (let turn = 0; turn < 5; turn++) await new Promise(resolve => setTimeout(resolve, 0))
 
 		// Every cell's own array; of the kept range, the first cell's (asked, not yet kept).
-		expect(collected).toEqual([5, 5, 1, 5])
+		const expected = [5, 5, 1, 5]
+
+		snapshotIfRetained(expected.some((count, at) => (collected[at] ?? 0) < count))
+		expect(collected).toEqual(expected)
 	})
 
 	it("leaves data validation to see the entry under check", () => {

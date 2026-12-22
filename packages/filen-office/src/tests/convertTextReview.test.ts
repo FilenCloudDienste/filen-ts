@@ -11,6 +11,7 @@ import { bytesSource, ZipArchive } from "../core/opc/index"
 import { assertWellFormed, decodeUtf8, encodeUtf8, parseXml, type XmlDocument } from "../core/xml/index"
 import { buildDocx, p, type SyntheticDocx } from "./docxSynthetic"
 import { odtBytes } from "./odtFixtures"
+import { snapshotIfRetained } from "./retained"
 import { buildZip, text } from "./zipBuilder"
 import { budget } from "./timing"
 
@@ -455,6 +456,7 @@ describe("docx → odt memory", () => {
 
 		// 3000 paragraphs are 47 runs of 64 blocks.
 		expect(emitters.size).toBeGreaterThan(0)
+		snapshotIfRetained(collected < 46)
 		expect(collected).toBeGreaterThanOrEqual(46)
 	})
 })
