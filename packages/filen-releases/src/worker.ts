@@ -80,10 +80,11 @@ function sumOf(sums: string, name: string): string | null {
 }
 
 export function createWorker(now: () => number = Date.now): { fetch(request: Request, env: Env): Promise<Response> } {
-	// A pointer read memoised per isolate for POINTER_TTL_MS. Holds the in-flight read too, so concurrent requests in an
-	// isolate share one get.
+	// A pointer memoised per isolate for POINTER_TTL_MS. Only the settled value is kept, never the in-flight promise: a
+	// read belongs to the request that started it, and once that request ends (its client left, or it already failed) the
+	// runtime never settles the promise for the others.
 	function pointerReader<T>(key: string, parse: (text: string) => T | null): (env: Env) => Promise<T | null> {
-		let pointerMemo: { expires: number; pointer: Promise<T | null> } | null = null
+		let pointerMemo: { expires: number; pointer: T | null } | null = null
 
 		async function readPointer(env: Env): Promise<T | null> {
 			const object = await env.RELEASES.get(key)
@@ -95,25 +96,22 @@ export function createWorker(now: () => number = Date.now): { fetch(request: Req
 			return parse(await object.text())
 		}
 
-		return env => {
+		return async env => {
 			const time = now()
 
 			if (pointerMemo !== null && time < pointerMemo.expires) {
 				return pointerMemo.pointer
 			}
 
-			const memo = { expires: time + POINTER_TTL_MS, pointer: readPointer(env) }
+			const pointer = await readPointer(env)
+			const expires = time + POINTER_TTL_MS
 
-			pointerMemo = memo
+			// A slow read never replaces one that started later.
+			if (pointerMemo === null || pointerMemo.expires <= expires) {
+				pointerMemo = { expires, pointer }
+			}
 
-			// A failed read is not remembered; the next request tries again.
-			memo.pointer.catch(() => {
-				if (pointerMemo === memo) {
-					pointerMemo = null
-				}
-			})
-
-			return memo.pointer
+			return pointer
 		}
 	}
 

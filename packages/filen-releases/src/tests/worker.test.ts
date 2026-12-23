@@ -34,6 +34,27 @@ function pointerGets(bucket: FakeBucket): number {
 	return bucket.calls.filter(call => call === `get ${DESKTOP_POINTER_KEY}`).length
 }
 
+// Keeps the first pointer get pending until the returned function answers it with the given text.
+function holdFirstPointerGet(bucket: FakeBucket): (text: string) => void {
+	const get = bucket.get.bind(bucket)
+	const held = Promise.withResolvers<string>()
+	let first = true
+
+	bucket.get = async (key, options) => {
+		const object = await get(key, options)
+
+		if (!first || key !== DESKTOP_POINTER_KEY || object === null) {
+			return object
+		}
+
+		first = false
+
+		return { ...object, body: new Blob([]).stream(), text: () => held.promise }
+	}
+
+	return held.resolve
+}
+
 function expectUnavailable(response: Response): void {
 	expect(response.status).toBe(503)
 	expect(response.headers.get("Cache-Control")).toBe("no-store")
@@ -342,12 +363,64 @@ describe("worker", () => {
 		expect(logged).toHaveBeenCalledOnce()
 	})
 
-	it("concurrent requests share one pointer read", async () => {
+	// The runtime never settles a read whose request ended, so no other request may depend on it.
+	it("a pointer read that never settles does not hold up other requests", async () => {
 		const { bucket, fetch } = setup()
+
+		holdFirstPointerGet(bucket)
+
+		void fetch("/desktop/latest/latest.yml")
+
 		const responses = await Promise.all([fetch("/desktop/latest/latest.yml"), fetch("/desktop/latest/Filen_win.exe")])
 
 		expect(responses.map(response => response.status)).toEqual([200, 302])
-		expect(pointerGets(bucket)).toBe(1)
+		// The first read to settle serves every later request.
+		const gets = pointerGets(bucket)
+
+		expect((await fetch("/desktop/latest/latest.yml")).status).toBe(200)
+		expect(pointerGets(bucket)).toBe(gets)
+	})
+
+	it("a failed listing does not leave its pending pointer read to later requests", async () => {
+		const { bucket, fetch } = setup()
+
+		holdFirstPointerGet(bucket)
+		vi.spyOn(bucket, "list").mockRejectedValueOnce(new Error("R2 unavailable"))
+
+		const logged = silenceErrors()
+
+		expectUnavailable(await fetch("/desktop/"))
+		expect(logged).toHaveBeenCalledOnce()
+		expect((await fetch("/desktop/")).status).toBe(200)
+		expect((await fetch("/desktop/latest/latest.yml")).status).toBe(200)
+	})
+
+	it("a slow pointer read does not replace a newer one", async () => {
+		const { bucket, clock, fetch } = setup()
+		const release = holdFirstPointerGet(bucket)
+		const slow = fetch("/desktop/latest/")
+
+		bucket.put(DESKTOP_POINTER_KEY, '{"version":"4.0.0"}\n')
+		clock.now = 1
+
+		expect((await fetch("/desktop/latest/")).headers.get("Location")).toBe("/desktop/releases/4.0.0/")
+
+		release('{"version":"4.0.1"}\n')
+
+		expect((await slow).headers.get("Location")).toBe("/desktop/releases/4.0.1/")
+		expect((await fetch("/desktop/latest/")).headers.get("Location")).toBe("/desktop/releases/4.0.0/")
+	})
+
+	it("the pointer memo's age counts from the start of the read", async () => {
+		const { bucket, clock, fetch } = setup()
+		const release = holdFirstPointerGet(bucket)
+		const slow = fetch("/desktop/latest/")
+
+		clock.now = POINTER_TTL_MS
+		release('{"version":"4.0.0"}\n')
+
+		expect((await slow).headers.get("Location")).toBe("/desktop/releases/4.0.0/")
+		expect((await fetch("/desktop/latest/")).headers.get("Location")).toBe("/desktop/releases/4.0.1/")
 	})
 
 	it.each([
