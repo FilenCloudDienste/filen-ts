@@ -52,6 +52,12 @@ import {
 	type CollisionParams,
 	hashEntryCoversPath,
 	mergedHashEntryPaths,
+	recordedHashEntry,
+	recordsRemoteFile,
+	recordedHashEntryPaths,
+	recordedSlots,
+	recordsSuffixedSlot,
+	looksLikeDifferentPhoto,
 	HASH_ENTRY_MAX_PATHS
 } from "@/features/cameraUpload/cameraUploadHelpers"
 import { mediaTriggerConfigKey } from "@/features/cameraUpload/mediaTriggerConfig"
@@ -1213,6 +1219,126 @@ describe("per-path hash shield helpers", () => {
 		expect(merged).toHaveLength(HASH_ENTRY_MAX_PATHS)
 		expect(merged[0]).toBe("/p1/x.jpg")
 		expect(merged[merged.length - 1]).toBe("/new/x.jpg")
+	})
+})
+
+describe("recordsRemoteFile", () => {
+	it("matches the file's full name, or its stem as recorded under Compress", () => {
+		expect(recordsRemoteFile(["/a/img_1.jpg"], "/a/img_1.jpg")).toBe(true)
+		expect(recordsRemoteFile(["/a/img_1"], "/a/img_1.jpg")).toBe(true)
+		expect(recordsRemoteFile(["/a/img_1.heic", "/b/img_1.jpg"], "/a/img_1.jpg")).toBe(false)
+		expect(recordsRemoteFile([], "/a/img_1.jpg")).toBe(false)
+	})
+})
+
+describe("recordedHashEntry", () => {
+	const write = { md5: "new", verifiedModificationTime: 2, path: "/b/x.jpg" }
+
+	it("keeps paths recorded for the same content, from both entries", () => {
+		expect(
+			recordedHashEntry({
+				...write,
+				previous: { md5: "new", verifiedModificationTime: 1, paths: ["/a/x.jpg"] },
+				live: { md5: "new", verifiedModificationTime: 1, paths: ["/c/x.jpg"] }
+			})
+		).toEqual({ md5: "new", verifiedModificationTime: 2, paths: ["/a/x.jpg", "/c/x.jpg", "/b/x.jpg"] })
+	})
+
+	it("turns paths recorded for other content stale, and the written one current", () => {
+		const entry = recordedHashEntry({
+			...write,
+			previous: { md5: "old", verifiedModificationTime: 1, paths: ["/a/x.jpg", "/b/x.jpg"], stalePaths: ["/c/x.jpg"] },
+			live: undefined
+		})
+
+		expect(entry.paths).toEqual(["/b/x.jpg"])
+		expect(entry.stalePaths?.sort()).toEqual(["/a/x.jpg", "/c/x.jpg"])
+		expect(hashEntryCoversPath(entry, "/a/x.jpg")).toBe(false)
+		expect(recordedHashEntryPaths(entry)).toHaveLength(3)
+	})
+
+	it("takes the live entry's word over the snapshot's", () => {
+		expect(
+			recordedHashEntry({
+				...write,
+				previous: { md5: "old", verifiedModificationTime: 1, paths: ["/a/x.jpg", "/b/x.jpg"] },
+				live: { md5: "new", verifiedModificationTime: 2, paths: ["/a/x.jpg"], stalePaths: ["/b/x.jpg"] }
+			})
+		).toEqual({ md5: "new", verifiedModificationTime: 2, paths: ["/a/x.jpg", "/b/x.jpg"] })
+	})
+
+	it("narrows a legacy entry to the written path and caps both lists", () => {
+		expect(recordedHashEntry({ ...write, previous: { md5: "new", verifiedModificationTime: 1 }, live: undefined })).toEqual({
+			md5: "new",
+			verifiedModificationTime: 2,
+			paths: ["/b/x.jpg"]
+		})
+		expect(recordedHashEntryPaths({ md5: "m", verifiedModificationTime: 1 })).toBeUndefined()
+
+		const many = (prefix: string) => Array.from({ length: HASH_ENTRY_MAX_PATHS }, (_, i) => `/${prefix}${i}/x.jpg`)
+		const entry = recordedHashEntry({
+			...write,
+			previous: { md5: "new", verifiedModificationTime: 1, paths: many("p"), stalePaths: many("s") },
+			live: { md5: "old", verifiedModificationTime: 1, paths: many("q") }
+		})
+
+		expect(entry.paths).toHaveLength(HASH_ENTRY_MAX_PATHS)
+		expect(entry.paths).toContain("/b/x.jpg")
+		expect(entry.stalePaths).toHaveLength(HASH_ENTRY_MAX_PATHS)
+	})
+})
+
+describe("recordedSlots", () => {
+	const asset = { originalPath: "/Trip/Photo.HEIC", name: "Photo.HEIC", sortSec: 20 }
+	const slots = (paths: string[], settings: { compress: boolean; convertHeic: boolean }) => [...recordedSlots({ ...asset, ...settings, paths })]
+
+	it("maps a path recorded under other settings to its key under those in force", () => {
+		expect(slots(["/trip/photo.jpg"], { compress: false, convertHeic: false })).toEqual([
+			{ path: "/trip/photo.heic", suffix: "", recordedPath: "/trip/photo.jpg", remoteKeys: ["/trip/photo.heic", "/trip/photo.jpg"] }
+		])
+		expect(slots(["/trip/photo_20"], { compress: false, convertHeic: true })).toEqual([
+			{ path: "/trip/photo_20.jpg", suffix: "_20", recordedPath: "/trip/photo_20", remoteKeys: ["/trip/photo_20.jpg"] }
+		])
+	})
+
+	it("lists slots of the settings in force first, and none of another directory, name or second", () => {
+		expect(
+			slots(["/trip/photo.jpg", "/trip/photo_20.heic", "/trip/photo_21.heic", "/trip/photo2.heic", "/other/photo.heic"], {
+				compress: false,
+				convertHeic: false
+			}).map(slot => slot.recordedPath)
+		).toEqual(["/trip/photo_20.heic", "/trip/photo.jpg"])
+	})
+})
+
+describe("recordsSuffixedSlot", () => {
+	it("looks for the suffix after the asset's own stem only", () => {
+		expect(recordsSuffixedSlot(["/my_trip/img_1.jpg", "/other/img_1_20.jpg"], "/my_trip/img_1")).toBe(false)
+		expect(recordsSuffixedSlot(["/my_trip/img_1.jpg", "/my_trip/img_1_20.jpg"], "/my_trip/img_1")).toBe(true)
+		expect(recordsSuffixedSlot(["/my_trip/img_1_20"], "/my_trip/img_1")).toBe(true)
+	})
+})
+
+describe("looksLikeDifferentPhoto", () => {
+	const HOUR = 60 * 60 * 1000
+	const at = 1_600_000_000_000
+	const local = { creationTime: at, modificationTime: at }
+
+	it("needs both times to disagree, creation by more than the zones span", () => {
+		expect(looksLikeDifferentPhoto(local, { created: BigInt(at - 27 * HOUR), modified: BigInt(at - HOUR) })).toBe(true)
+		expect(looksLikeDifferentPhoto(local, { created: BigInt(at + 27 * HOUR), modified: BigInt(at + HOUR) })).toBe(true)
+		expect(looksLikeDifferentPhoto(local, { created: BigInt(at - 26 * HOUR), modified: BigInt(at - HOUR) })).toBe(false)
+		expect(looksLikeDifferentPhoto(local, { created: BigInt(at - 27 * HOUR), modified: BigInt(at + 400) })).toBe(false)
+	})
+
+	it("never decides on an unknown time", () => {
+		const other = { created: BigInt(at - 1000 * HOUR), modified: BigInt(at - HOUR) }
+
+		expect(looksLikeDifferentPhoto({ ...local, creationTime: null }, other)).toBe(false)
+		expect(looksLikeDifferentPhoto(local, { ...other, created: undefined })).toBe(false)
+		expect(looksLikeDifferentPhoto(local, { ...other, created: 0n })).toBe(false)
+		expect(looksLikeDifferentPhoto(local, { ...other, modified: 0n })).toBe(false)
+		expect(looksLikeDifferentPhoto(local, null)).toBe(false)
 	})
 })
 

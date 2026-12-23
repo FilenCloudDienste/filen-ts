@@ -45,7 +45,14 @@ import {
 	composeLocalTreePath,
 	rawRemoteTreePath,
 	hashEntryCoversPath,
-	mergedHashEntryPaths,
+	recordedHashEntryPaths,
+	recordedHashEntry,
+	recordedSlots,
+	recordsRemoteFile,
+	recordsSuffixedSlot,
+	stripFilenameExtension,
+	looksLikeDifferentPhoto,
+	type RecordedSlot,
 	isDirUsable,
 	withReleasedSharedObjectRetry,
 	CAMERA_UPLOAD_REUPLOAD_DELETED_SECURE_STORE_KEY
@@ -69,31 +76,57 @@ export function assetUriOptionsFor(mediaType: MediaLibrary.MediaType): MediaLibr
 	return mediaType === MediaLibrary.MediaType.VIDEO ? VIDEO_URI_OPTIONS : IMAGE_URI_OPTIONS
 }
 
+type KeySettings = { compress: boolean; convertHeic: boolean }
+
+/** recordedSlots for a listed asset. */
+function recordedSlotsOf(paths: string[], file: Pick<LocalFile, "info" | "originalPath">, settings: KeySettings): Generator<RecordedSlot> {
+	return recordedSlots({
+		paths,
+		originalPath: file.originalPath,
+		name: file.info.filename,
+		sortSec: Math.floor(effectiveCreationTimestamp(file.info) / 1000),
+		...settings
+	})
+}
+
+/**
+ * The asset's own slots its entry records, for an entry that does not hold the current content at the
+ * asset's key this pass (it is judged at that key otherwise, as is a legacy one, which records nothing).
+ * Slots with the current content come first; an older one at the key itself ends the search.
+ */
+function* ownSlotsOffKey(entry: CameraUploadHashEntry | undefined, file: LocalFile, settings: KeySettings): Generator<RecordedSlot> {
+	if (entry?.paths === undefined || entry.paths.includes(file.path)) {
+		return
+	}
+
+	yield* recordedSlotsOf(entry.paths, file, settings)
+
+	if (entry.stalePaths !== undefined && !entry.stalePaths.includes(file.path)) {
+		yield* recordedSlotsOf(entry.stalePaths, file, settings)
+	}
+}
+
+/** Whether no OTHER listed asset is keyed to the remote file `key` stands for. */
+function isFreeFor(tree: LocalTree, key: string, file: LocalFile): boolean {
+	const holder = tree[key]
+
+	return holder === undefined || holder === file
+}
+
 /**
  * The slot an asset's shield entry records for it other than its key this pass: one of the asset's OWN
- * collision slots (its name and creation second), so it can only be where this asset was uploaded.
- * Null when the entry already covers the key, records nothing (legacy), or records no slot of this asset.
+ * collision slots (its name and creation second), so it can only be where this asset was uploaded, and
+ * not one another listed asset is keyed to. Null when there is none, or none before the key itself (see
+ * ownSlotsOffKey).
  */
 function recordedOwnSlot(
 	entry: CameraUploadHashEntry | undefined,
 	localFile: LocalFile,
-	compress: boolean,
-	convertHeic: boolean
-): { path: string; suffix: string } | null {
-	const paths = entry?.paths
-
-	if (paths === undefined || paths.includes(localFile.path)) {
-		return null
-	}
-
-	for (const slot of collisionSlots({
-		path: dedupTreeKey({ path: localFile.originalPath.toLowerCase(), compress, convertHeic }),
-		name: localFile.info.filename,
-		sortSec: Math.floor(effectiveCreationTimestamp(localFile.info) / 1000),
-		compress,
-		convertHeic
-	})) {
-		if (paths.includes(slot.path)) {
+	localTree: LocalTree,
+	settings: KeySettings
+): RecordedSlot | null {
+	for (const slot of ownSlotsOffKey(entry, localFile, settings)) {
+		if (slot.remoteKeys.every(key => isFreeFor(localTree, key, localFile))) {
 			return slot
 		}
 	}
@@ -119,7 +152,8 @@ export function isOnPower(state: Battery.BatteryState): boolean {
 // How often a running "only while charging" pass re-reads the battery state itself (see pollPower in sync()).
 const POWER_POLL_INTERVAL_MS = 20_000
 
-// Quiet period before a pass that an unplug stopped re-syncs once power is back; a newer request restarts it.
+// Quiet period before a pass that an unplug or mobile data stopped re-syncs once power or another network is
+// back; a newer request restarts it.
 export const POWER_RESYNC_DELAY_MS = 2_000
 
 /** The battery state, or UNKNOWN (which counts as on power) when it cannot be read: never fails a pass. */
@@ -185,6 +219,12 @@ export type LocalFile = {
 	// The upload pipeline appends it to the uploaded filename so the remote listing
 	// reproduces the local key.
 	collisionSuffix: string
+	// Set when the asset was moved off its base key because the remote file there looks like a different
+	// photo: that key. The upload gate compares content with it where it can.
+	foreignBasePath?: string
+	// Set when that could not be decided (the shield read failed). Not uploaded this pass: the remote file
+	// at its key may be another photo's only copy.
+	unverified?: boolean
 }
 
 export type RemoteFile = FileWithPath
@@ -235,7 +275,8 @@ export const DEFAULT_CONFIG: Config = {
 }
 
 /**
- * Why a sync pass ended before reaching the upload pipeline.
+ * Why a sync pass ended before reaching the upload pipeline. "cellularBlocked" also ends a pass already in
+ * the pipeline when the connection becomes cellular; `uploaded` then counts what it managed before.
  *
  * Every gate in sync() returns bare, publishes no UI state (setSyncing runs AFTER all of them) and
  * logs nothing, so a run that uploaded nothing was indistinguishable from one that had nothing to
@@ -292,6 +333,15 @@ const BACKGROUND_UPLOAD_PIPELINE_CONCURRENCY = 4
 // with the listing objects.
 const remoteFileMetaCache = new WeakMap<object, UnwrapFileMetaResult>()
 
+function remoteMeta(remoteFile: RemoteFile): UnwrapFileMetaResult["meta"] {
+	return (remoteFileMetaCache.get(remoteFile.file) ?? unwrapFileMeta(remoteFile.file)).meta
+}
+
+/** The remote file's full name as listed, lowercased. Under conversion or Compress its tree key differs. */
+function remoteFilePath(remoteFile: RemoteFile): string {
+	return rawRemoteTreePath(remoteFile.path).toLowerCase()
+}
+
 const NO_REMOTE_CONTENT_HASHES: ReadonlySet<string> = new Set()
 
 // directory -> content size -> BLAKE3 hashes, raw until the bucket is first looked up.
@@ -327,7 +377,7 @@ function buildRemoteContentHashIndex(tree: RemoteTree): RemoteContentHashIndex {
 			continue
 		}
 
-		const meta = (remoteFileMetaCache.get(entry.file) ?? unwrapFileMeta(entry.file)).meta
+		const meta = remoteMeta(entry)
 
 		if (!meta?.hash) {
 			continue
@@ -439,9 +489,18 @@ async function hashAsset(uri: string, algorithm: "MD5" | "BLAKE3", signal?: Abor
 	return result.data
 }
 
+// Formats that can hold an animation, which a re-encode to JPEG would reduce to one frame. WebP is also
+// compressed already.
+const ANIMATED_EXTENSIONS: ReadonlySet<string> = new Set([".gif", ".apng", ".webp"])
+
 class CameraUpload {
 	private globalAbortController = new AbortController()
 	private syncing: boolean = false
+	// The pass that took the in-flight slot last, and the one that turned the store's syncing flag on last.
+	// cancel() frees the slot while the cancelled pass is still unwinding, so a pass clears only what no
+	// successor has taken over. Two owners: a successor can end before it ever touches the store.
+	private slotOwner: object | null = null
+	private indicatorOwner: object | null = null
 	// Timestamp of the last completed FOREGROUND pass, for the min-interval coalescing gate.
 	// Only stamped after a pass reaches the upload pipeline (not on early skips) so a sync that
 	// bailed (offline/disabled) never suppresses a retry once conditions improve.
@@ -480,25 +539,25 @@ class CameraUpload {
 		})
 	}
 
-	private resyncAfterPowerTimer: ReturnType<typeof setTimeout> | null = null
+	private resyncTimer: ReturnType<typeof setTimeout> | null = null
 
-	private scheduleResyncAfterPower(): void {
-		if (this.resyncAfterPowerTimer !== null) {
-			clearTimeout(this.resyncAfterPowerTimer)
+	private scheduleResync(): void {
+		if (this.resyncTimer !== null) {
+			clearTimeout(this.resyncTimer)
 		}
 
-		this.resyncAfterPowerTimer = setTimeout(() => {
-			this.resyncAfterPowerTimer = null
+		this.resyncTimer = setTimeout(() => {
+			this.resyncTimer = null
 
-			this.sync().catch(e => logger.warn("cameraUpload", "Sync after power came back failed", { error: e }))
+			this.sync().catch(e => logger.warn("cameraUpload", "Sync after a stopped pass failed", { error: e }))
 		}, POWER_RESYNC_DELAY_MS)
 	}
 
 	public cancel(): void {
-		if (this.resyncAfterPowerTimer !== null) {
-			clearTimeout(this.resyncAfterPowerTimer)
+		if (this.resyncTimer !== null) {
+			clearTimeout(this.resyncTimer)
 
-			this.resyncAfterPowerTimer = null
+			this.resyncTimer = null
 		}
 
 		this.globalAbortController.abort()
@@ -562,10 +621,11 @@ class CameraUpload {
 		)
 	}
 
-	private async compress(file: FileSystem.File): Promise<FileSystem.File> {
+	/** `shouldSkip` (see renderAndSave) returns the file unchanged: the caller asked to stop. */
+	private async compress(file: FileSystem.File, shouldSkip?: () => boolean): Promise<FileSystem.File> {
 		const extname = FileSystem.Paths.extname(file.uri).toLowerCase()
 
-		if (!EXPO_IMAGE_MANIPULATOR_SUPPORTED_EXTENSIONS.has(extname)) {
+		if (!EXPO_IMAGE_MANIPULATOR_SUPPORTED_EXTENSIONS.has(extname) || ANIMATED_EXTENSIONS.has(extname)) {
 			return file
 		}
 
@@ -575,10 +635,19 @@ class CameraUpload {
 			throw new Error(`compress() called on file outside cache directory: ${file.uri}`)
 		}
 
-		const result = await renderAndSave(normalizeFilePathForExpo(file.uri), {
-			compress: 0.8,
-			format: ImageManipulator.SaveFormat.JPEG
-		})
+		const result = await renderAndSave(
+			normalizeFilePathForExpo(file.uri),
+			{
+				compress: 0.8,
+				format: ImageManipulator.SaveFormat.JPEG
+			},
+			undefined,
+			shouldSkip
+		)
+
+		if (result === null) {
+			return file
+		}
 
 		const manipulatedFile = new FileSystem.File(result.uri)
 
@@ -639,7 +708,7 @@ class CameraUpload {
 		signal: AbortSignal
 		/** Background passes keep the hash ledger out of memory (see sync()). */
 		background: boolean
-		/** The destination listing running alongside, awaited only when a collision group may be displaced. */
+		/** The destination listing running alongside: tells displaced collision groups and foreign base keys. */
 		remote?: Promise<RemoteListing>
 	}): Promise<LocalListing> {
 		let tree: LocalTree = {}
@@ -1036,9 +1105,13 @@ class CameraUpload {
 		// pass (a group resolved by a claim, members deleted remotely with mirror off, failing uploads,
 		// same-name-and-second members), bounded by their size. Legacy entries (no paths) record nothing
 		// and keep plain sort order; a failed read keeps plain sort order for the pass (marked degraded).
-		const claimedSlotByIndex = new Map<number, { path: string; suffix: string }>()
+		const claimedSlotByIndex = new Map<number, RecordedSlot>()
 		const claimantBySlot = new Map<string, number>()
 		const itemAt = (index: number) => slotted[index] as (typeof slotted)[number]
+		const settings: KeySettings = {
+			compress: config.compress,
+			convertHeic
+		}
 		const slotsOf = (index: number) => {
 			const item = itemAt(index)
 
@@ -1046,14 +1119,13 @@ class CameraUpload {
 				path: item.basePath,
 				name: item.info.filename,
 				sortSec: item.sortSec,
-				compress: config.compress,
-				convertHeic
+				...settings
 			})
 		}
 		// Claims the first slot of `index`'s own that the entry records. `suffixedOnly` skips the base
 		// slot and any slot that is another asset's base key.
-		const claim = (index: number, paths: string[], suffixedOnly: boolean): boolean => {
-			for (const slot of slotsOf(index)) {
+		const claim = (index: number, recorded: Iterable<RecordedSlot>, suffixedOnly: boolean): boolean => {
+			for (const slot of recorded) {
 				if (suffixedOnly) {
 					const baseOwner = firstAtBase.get(slot.path)
 
@@ -1062,7 +1134,7 @@ class CameraUpload {
 					}
 				}
 
-				if (paths.includes(slot.path) && !claimantBySlot.has(slot.path)) {
+				if (!claimantBySlot.has(slot.path)) {
 					claimantBySlot.set(slot.path, index)
 					claimedSlotByIndex.set(index, slot)
 
@@ -1084,24 +1156,39 @@ class CameraUpload {
 				}
 
 				const item = itemAt(index)
-				const paths = cameraUploadState.getHashSync(item.info.id)?.paths
+				const paths = recordedHashEntryPaths(cameraUploadState.getHashSync(item.info.id))
 
 				if (paths === undefined || paths.includes(item.basePath)) {
 					continue
 				}
 
-				claim(index, paths, true)
+				// Most often a base slot keyed under other settings, for every photo backed up before the switch.
+				if (!recordsSuffixedSlot(paths, stripFilenameExtension(item.originalPath.toLowerCase()))) {
+					continue
+				}
+
+				const recorded = [...recordedSlotsOf(paths, item, settings)]
+
+				if (!recorded.some(slot => slot.suffix === "")) {
+					claim(index, recorded, true)
+				}
 			}
 		}
 
+		// Assets whose base key holds a different photo remotely: they resolve around it.
+		const foreignBase = new Set<number>()
 		const placedPathByIndex: (string | undefined)[] = []
 		const build = (): LocalTree => {
 			const built: LocalTree = {}
 
 			for (let index = 0; index < slotted.length; index++) {
 				const item = itemAt(index)
-				// Taken: occupied, or held for another asset by its shield entry.
-				const isTaken = (slot: string) => built[slot] !== undefined || (claimantBySlot.get(slot) ?? index) !== index
+				const isForeignBase = foreignBase.has(index)
+				// Taken: occupied, held for another asset by its shield entry, or by a different photo remotely.
+				const isTaken = (slot: string) =>
+					built[slot] !== undefined ||
+					(claimantBySlot.get(slot) ?? index) !== index ||
+					(isForeignBase && slot === item.basePath)
 				const claimed = claimedSlotByIndex.get(index)
 
 				// The collision identity is the seconds-floored creation timestamp
@@ -1138,12 +1225,18 @@ class CameraUpload {
 
 				// The suffix the slot carries ("" = base slot, plain name) is reproduced in the
 				// uploaded filename so the remote listing reproduces this key.
-				built[slot.path] = {
+				const localFile: LocalFile = {
 					info: item.info,
 					path: slot.path,
 					originalPath: item.originalPath,
 					collisionSuffix: slot.suffix
 				}
+
+				if (isForeignBase) {
+					localFile.foreignBasePath = item.basePath
+				}
+
+				built[slot.path] = localFile
 			}
 
 			return built
@@ -1151,11 +1244,11 @@ class CameraUpload {
 
 		tree = build()
 
-		if (contested !== null && remote !== undefined && !signal.aborted) {
+		if (slotted.length > 0 && remote !== undefined && !signal.aborted) {
 			const remoteTree = (await remote).tree
 			const groups = new Map<string, number[]>()
 
-			for (const index of contested) {
+			for (const index of contested ?? []) {
 				const basePath = itemAt(index).basePath
 				const members = groups.get(basePath)
 
@@ -1200,9 +1293,14 @@ class CameraUpload {
 					let moved = false
 
 					for (const index of indices) {
-						const paths = entries.get(itemAt(index).info.id)?.paths
+						const item = itemAt(index)
+						const paths = recordedHashEntryPaths(entries.get(item.info.id))
 
-						if (paths !== undefined && !claimedSlotByIndex.has(index) && claim(index, paths, false)) {
+						if (
+							paths !== undefined &&
+							!claimedSlotByIndex.has(index) &&
+							claim(index, recordedSlotsOf(paths, item, settings), false)
+						) {
 							moved ||= claimedSlotByIndex.get(index)?.path !== placedPathByIndex[index]
 						}
 					}
@@ -1210,6 +1308,100 @@ class CameraUpload {
 					if (moved) {
 						tree = build()
 					}
+				}
+			}
+
+			// A remote file at an asset's base key is taken for its backup by name alone, but camera names
+			// restart and wrap, and several devices share a destination. Where both times say it is another
+			// photo and no entry of the asset records the key, the asset takes a suffixed slot of its own, as
+			// two such photos on one device do: under the plain name it would replace the other photo, or, if
+			// it is the older one, never be uploaded. A slot already in the destination counts as backed up.
+			// Entries are read for time mismatches only, in one batch. A key recorded under other settings can
+			// stand for another file than the one there now (IMG_1.heic once converted: the key of IMG_1.jpg), so
+			// it is the file itself the entry has to record.
+			const isForeign = (index: number): boolean => {
+				const item = itemAt(index)
+				const remoteFile = remoteTree[item.basePath]
+
+				return remoteFile !== undefined && looksLikeDifferentPhoto(item.info, remoteMeta(remoteFile))
+			}
+			const suspects = new Set<number>()
+
+			for (let index = 0; index < slotted.length; index++) {
+				const basePath = itemAt(index).basePath
+
+				if (placedPathByIndex[index] !== basePath || !isForeign(index)) {
+					continue
+				}
+
+				const claimed = claimedSlotByIndex.get(index)
+
+				if (claimed !== undefined && recordsRemoteFile([claimed.recordedPath], remoteFilePath(remoteTree[basePath] as RemoteFile))) {
+					continue
+				}
+
+				suspects.add(index)
+
+				// Whoever leaves the base frees it for the rest of its group.
+				for (const member of groups.get(basePath) ?? []) {
+					if (isForeign(member)) {
+						suspects.add(member)
+					}
+				}
+			}
+
+			if (suspects.size > 0) {
+				const items = [...suspects].map(index => ({ index, item: itemAt(index) }))
+				// Both key generations, as everywhere the ledger is read.
+				const { entries, failed } = await cameraUploadState.getHashManyChecked([
+					...items.map(({ item }) => item.info.id),
+					...items.map(({ item }) => item.basePath)
+				])
+
+				if (failed) {
+					degraded = true
+
+					logger.warn("cameraUpload", "Shield read for assets whose remote file looks different failed; not uploading them this pass", {
+						assets: items.length
+					})
+				}
+
+				for (const { index, item } of items) {
+					if (failed) {
+						const placed = tree[item.basePath]
+
+						if (placed?.info === item.info) {
+							placed.unverified = true
+						}
+
+						continue
+					}
+
+					const entry = entries.get(item.info.id) ?? entries.get(item.basePath)
+					const paths = recordedHashEntryPaths(entry)
+
+					if (entry !== undefined && paths === undefined) {
+						continue
+					}
+
+					if (paths !== undefined && recordsRemoteFile(paths, remoteFilePath(remoteTree[item.basePath] as RemoteFile))) {
+						continue
+					}
+
+					foreignBase.add(index)
+
+					if (claimedSlotByIndex.get(index)?.path === item.basePath) {
+						claimedSlotByIndex.delete(index)
+						claimantBySlot.delete(item.basePath)
+					}
+
+					if (paths !== undefined && !claimedSlotByIndex.has(index)) {
+						claim(index, recordedSlotsOf(paths, item, settings), true)
+					}
+				}
+
+				if (foreignBase.size > 0) {
+					tree = build()
 				}
 			}
 		}
@@ -1331,7 +1523,7 @@ class CameraUpload {
 			// NOT be percent-decoded (a literal "%20" in a name would corrupt and a
 			// literal "%2F" would gain a phantom "/" separator), or the key diverges from
 			// the local raw composition and the asset re-uploads forever.
-			const fullPath = rawRemoteTreePath(file.path).toLowerCase()
+			const fullPath = remoteFilePath(file)
 			// Mirror listLocal's key transform exactly (dedupTreeKey):
 			// compress ⇒ extension-agnostic stem; convertHeic ⇒ normalize to the post-
 			// conversion name. The remote listing already holds the uploaded name (the
@@ -1465,6 +1657,10 @@ class CameraUpload {
 		// Assets whose remote copy looks older. Whether each is a REAL delta or an already-verified
 		// modification time is decided below, once the ledger has been read for all of them at once.
 		const mtimeCandidates: { file: LocalFile; path: string; modificationTime: number }[] = []
+		// Assets missing at their key while the destination holds a .jpg of their name: backed up converted or
+		// compressed before that setting was switched off, perhaps. Their entries tell, in the same read; left
+		// to the upload gate each would cost a background pass its own round trips, on every pass.
+		const rewrittenCandidates: LocalFile[] = []
 
 		for (const path in localTree) {
 			const localFile = localTree[path]
@@ -1473,19 +1669,24 @@ class CameraUpload {
 				continue
 			}
 
+			if (localFile.unverified) {
+				continue
+			}
+
 			const remoteFile = remoteTree[path]
 
 			if (!remoteFile) {
-				deltas.push(localFile)
+				if (!config.compress && remoteTree[`${stripFilenameExtension(path)}.jpg`]) {
+					rewrittenCandidates.push(localFile)
+				} else {
+					deltas.push(localFile)
+				}
 
 				continue
 			}
 
-			// Reuse the unwrap listRemote already performed for this exact file object —
-			// the fallback covers nothing in practice (every tree entry was unwrapped
-			// during the pre-sort pass) but keeps the loop total.
-			const remoteFileMeta = remoteFileMetaCache.get(remoteFile.file) ?? unwrapFileMeta(remoteFile.file)
-			const remoteModified = remoteFileMeta.meta?.modified
+			// Reuses the unwrap listRemote already performed for this exact file object.
+			const remoteModified = remoteMeta(remoteFile)?.modified
 			const localModified = localFile.info.modificationTime
 
 			if (
@@ -1518,21 +1719,38 @@ class CameraUpload {
 			}
 		}
 
-		if (mtimeCandidates.length > 0) {
+		if (mtimeCandidates.length > 0 || rewrittenCandidates.length > 0) {
+			const settings: KeySettings = {
+				compress: config.compress,
+				convertHeic
+			}
 			// Both key generations in one read: the stable asset id, and the legacy tree path that a
 			// clean foreground pass has not re-keyed yet.
 			const entries = await cameraUploadState.getHashMany([
 				...mtimeCandidates.map(candidate => candidate.file.info.id),
-				...mtimeCandidates.map(candidate => candidate.path)
+				...mtimeCandidates.map(candidate => candidate.path),
+				...rewrittenCandidates.map(file => file.info.id)
 			])
+
+			for (const file of rewrittenCandidates) {
+				const entry = entries.get(file.info.id)
+				const home = recordedOwnSlot(entry, file, localTree, settings)
+
+				// The upload gate's decision, and only where the file it stands on is still there.
+				if (
+					home === null ||
+					!home.remoteKeys.some(key => remoteTree[key] !== undefined) ||
+					!shieldCoversModification(entry, file.info.modificationTime, home.recordedPath)
+				) {
+					deltas.push(file)
+				}
+			}
 
 			for (const candidate of mtimeCandidates) {
 				const entry = entries.get(candidate.file.info.id) ?? entries.get(candidate.path)
 				// Same coverage as the upload gate: judged at a slot of its own the entry records, unless
 				// another listed asset holds it.
-				const home = recordedOwnSlot(entry, candidate.file, config.compress, convertHeic)
-				const homeTree = home === null ? undefined : localTree[home.path]
-				const coveredPath = home !== null && (homeTree === undefined || homeTree === candidate.file) ? home.path : candidate.path
+				const coveredPath = recordedOwnSlot(entry, candidate.file, localTree, settings)?.recordedPath ?? candidate.path
 
 				if (shieldCoversModification(entry, candidate.modificationTime, coveredPath)) {
 					continue
@@ -1644,7 +1862,8 @@ class CameraUpload {
 		 * window shut: at the loop top, which stops new pickups; before the expensive block, since
 		 * every worker already past the loop top would otherwise hash, stage, transform and upload a
 		 * whole delta regardless; and once the staging permit is in hand, which is the moment the work
-		 * would really start. That leaves the hard abort as the backstop it was meant to be.
+		 * would really start. A transform that had to wait for its turn to decode asks once more. That
+		 * leaves the hard abort as the backstop it was meant to be.
 		 */
 		deadlineAt?: number
 	}): Promise<{
@@ -1669,6 +1888,13 @@ class CameraUpload {
 		// fresh one for future syncs — reliably stops every operation in this sync via
 		// the captured reference, regardless of when during execution cancel() fires.
 		const abortController = this.globalAbortController
+		const pass = {}
+		// The transfer scope this pass's uploads run under. When it is cancelled the pass stops picking up
+		// work, or the next photos would start in place of the cancelled ones. The background scope is only
+		// ever cancelled by an explicit "cancel all", which is what tells the user's cancel from the one the
+		// app makes on leaving the foreground.
+		let scopeSignal = transfers.scopeSignal(params?.background === true)
+		const cancelAllSignal = transfers.scopeSignal(true)
 		let skipped: CameraUploadSkipReason | undefined = undefined
 		let uploaded = 0
 		// Set when a soft-stop checkpoint ends the pass (see windowSpent below). Every checkpoint sits where a
@@ -1685,6 +1911,8 @@ class CameraUpload {
 		let waitingForPower: boolean | null = null
 		let stoppedUnplugged = false
 		let replugged = false
+		// The connection became cellular while the setting forbids uploading over it.
+		let stoppedOnCellular = false
 		let watchingPower = false
 		let lastPowerPollAt = Date.now()
 		const observePower = (state: Battery.BatteryState): void => {
@@ -1732,10 +1960,13 @@ class CameraUpload {
 
 			this.syncing = true
 			this.syncingBackground = params?.background === true
+			this.slotOwner = pass
 
 			defer(() => {
-				this.syncing = false
-				this.syncingBackground = false
+				if (this.slotOwner === pass) {
+					this.syncing = false
+					this.syncingBackground = false
+				}
 			})
 
 			// Coalesce non-manual triggers (reconnect/foreground/background fan-out) that arrive
@@ -1914,11 +2145,20 @@ class CameraUpload {
 				})
 			}
 
+			// Cancelled at the gates: a successor may be publishing its own state already.
+			if (abortController.signal.aborted) {
+				return
+			}
+
 			// Update UI state
+			this.indicatorOwner = pass
+
 			useCameraUploadStore.getState().setSyncing(true)
 
 			defer(() => {
-				useCameraUploadStore.getState().setSyncing(false)
+				if (this.indicatorOwner === pass) {
+					useCameraUploadStore.getState().setSyncing(false)
+				}
 			})
 
 			// Read the global HEIC→JPG toggle ONCE per sync so listLocal, listRemote and
@@ -2043,29 +2283,19 @@ class CameraUpload {
 			// An asset keyed this pass away from the slot its entry records for it (its collision group
 			// shrank) is not missing from the destination while that slot is still there: dropping its
 			// entry would re-upload it under its current key, over whatever sits there.
+			const keySettings: KeySettings = {
+				compress: config.compress,
+				convertHeic
+			}
 			const ownSlotInDestination = (entry: CameraUploadHashEntry | undefined, file: LocalFile): boolean => {
-				const paths = entry?.paths
-
-				// An entry covering the current key is about the current key (as in recordedOwnSlot).
-				if (paths === undefined || paths.includes(file.path)) {
-					return false
-				}
-
-				for (const slot of collisionSlots({
-					path: dedupTreeKey({ path: file.originalPath.toLowerCase(), compress: config.compress, convertHeic }),
-					name: file.info.filename,
-					sortSec: Math.floor(effectiveCreationTimestamp(file.info) / 1000),
-					compress: config.compress,
-					convertHeic
-				})) {
-					if (slot.path === file.path || !paths.includes(slot.path) || remoteListing.tree[slot.path] === undefined) {
-						continue
+				for (const slot of ownSlotsOffKey(entry, file, keySettings)) {
+					if (slot.remoteKeys.some(key => remoteListing.tree[key] !== undefined && isFreeFor(localListing.tree, key, file))) {
+						return true
 					}
 
-					const holder = localListing.tree[slot.path]
-
-					if (holder === undefined || holder === file) {
-						return true
+					// The current key as other settings recorded it: about the current key too, and gone.
+					if (slot.path === file.path) {
+						return false
 					}
 				}
 
@@ -2200,10 +2430,86 @@ class CameraUpload {
 				return remoteContentHashBucket(remoteContentHashes, parentTreePath(treePath), size)
 			}
 
-			// One definition for all three soft-stop checkpoints below (see deadlineAt on sync()). A pass
-			// given no deadline — every foreground pass — is never window-bound, so this is always false
-			// for it. A true answer also records stoppedAtDeadline: the checkpoint is about to give up.
+			// Destination files by their full name, and the full names of the listed assets. Built on first need:
+			// only an upload to a key whose remote file has another name, or an unrecorded one, asks.
+			let remoteFilesByPath: Map<string, RemoteFile> | null = null
+			let listedPaths: Set<string> | null = null
+
+			const remoteFileAt = (path: string): RemoteFile | undefined => {
+				const atKey = remoteListing.tree[dedupTreeKey({ path, ...keySettings })]
+
+				// A file is never keyed elsewhere while its own key is free.
+				if (atKey === undefined || remoteFilePath(atKey) === path) {
+					return atKey
+				}
+
+				if (remoteFilesByPath === null) {
+					remoteFilesByPath = new Map()
+
+					for (const key in remoteListing.tree) {
+						const file = remoteListing.tree[key] as RemoteFile
+
+						remoteFilesByPath.set(remoteFilePath(file), file)
+					}
+				}
+
+				return remoteFilesByPath.get(path)
+			}
+
+			const isListedPath = (path: string): boolean => {
+				if (listedPaths === null) {
+					listedPaths = new Set()
+
+					for (const key in localListing.tree) {
+						listedPaths.add((localListing.tree[key] as LocalFile).originalPath.toLowerCase())
+					}
+				}
+
+				return listedPaths.has(path)
+			}
+
+			// Whether uploading an asset as `path` would replace a remote file that is not its own. Conversion and
+			// Compress rename the upload, so the file its entry records under other settings need not be the one
+			// of that name. An entry without paths covers every one.
+			const replacesOtherFile = (
+				path: string,
+				file: LocalFile,
+				entry: CameraUploadHashEntry | undefined,
+				recordedElsewhere: boolean
+			): boolean => {
+				const remoteFile = remoteFileAt(path)
+				const paths = recordedHashEntryPaths(entry)
+
+				if (remoteFile === undefined || (entry !== undefined && (paths === undefined || recordsRemoteFile(paths, path)))) {
+					return false
+				}
+
+				return (
+					recordedElsewhere ||
+					looksLikeDifferentPhoto(file.info, remoteMeta(remoteFile)) ||
+					(path !== file.originalPath.toLowerCase() && isListedPath(path))
+				)
+			}
+
+			// One definition for all three soft-stop checkpoints below (see deadlineAt on sync()). A cancelled
+			// transfer scope, a connection that became cellular while that is not allowed (null, no interface
+			// reported yet, is not cellular) and lost power stop any pass; the clock stops only one given a
+			// deadline, so never a foreground pass. A true answer also records stoppedAtDeadline: the
+			// checkpoint is about to give up.
 			const windowSpent = (): boolean => {
+				if (scopeSignal.aborted) {
+					stoppedAtDeadline = true
+
+					return true
+				}
+
+				if (stoppedOnCellular || (!config.cellular && reachability.getInterfaceType() === "cellular")) {
+					stoppedAtDeadline = true
+					stoppedOnCellular = true
+
+					return true
+				}
+
 				pollPower()
 
 				if (stoppedUnplugged || onPowerNow === false) {
@@ -2287,18 +2593,15 @@ class CameraUpload {
 					// from its key this pass (its collision group shrank, or a background pass made no
 					// claim), unless another listed asset holds that slot. Uploading under the key instead
 					// would write a new version over whatever sits there.
-					const home = recordedOwnSlot(cachedEntry, localFile, config.compress, convertHeic)
-					const homeTree = home === null ? undefined : localListing.tree[home.path]
-					const target =
-						home !== null && (homeTree === undefined || homeTree === localFile)
-							? home
-							: {
-									path: localFile.path,
-									suffix: localFile.collisionSuffix
-								}
-					// The entry is judged at the target, exactly as for any asset at its own key: a target
-					// deleted from the destination stays deleted unless mirror mode drops the entry.
-					const coveredPath = target.path
+					const home = recordedOwnSlot(cachedEntry, localFile, localListing.tree, keySettings)
+					let target: { path: string; suffix: string } = home ?? {
+						path: localFile.path,
+						suffix: localFile.collisionSuffix
+					}
+					// The entry is judged at the target (as recorded, which toggled settings may have keyed
+					// differently), exactly as for any asset at its own key: a target deleted from the
+					// destination stays deleted unless mirror mode drops the entry.
+					const coveredPath = home?.recordedPath ?? target.path
 
 					if (shieldCoversModification(cachedEntry, modificationTime, coveredPath)) {
 						shieldSkips++
@@ -2348,6 +2651,30 @@ class CameraUpload {
 
 						const md5 = await hashAsset(uri, "MD5", abortController.signal)
 
+						// The live entry is read and replaced with no await in between, so workers uploading one
+						// asset to several albums at once keep each other's paths (setHash updates memory before
+						// it first awaits, in background passes too). Not shieldEntry: in a background pass that
+						// awaits the kv, and could bring back an entry the mirror wave dropped.
+						const recordHash = async (path: string, coversAll: boolean): Promise<void> => {
+							const verifiedModificationTime = modificationTime ?? -1
+
+							await cameraUploadState.setHash(
+								assetId,
+								coversAll
+									? {
+											md5,
+											verifiedModificationTime
+										}
+									: recordedHashEntry({
+											previous: cachedEntry,
+											live: cameraUploadState.getHashSync(assetId),
+											md5,
+											verifiedModificationTime,
+											path
+										})
+							)
+						}
+
 						if (cachedEntry && md5 === cachedEntry.md5 && hashEntryCoversPath(cachedEntry, coveredPath)) {
 							// Content unchanged (view-touched mtime bump or a remotely-
 							// deleted photo with mirror mode off). Record the mtime this
@@ -2356,11 +2683,7 @@ class CameraUpload {
 							// to the object shape (and re-keys legacy path entries by id).
 							// Path coverage is part of the guard: unchanged content still
 							// uploads to an album folder the entry doesn't cover yet.
-							await cameraUploadState.setHash(localFile.info.id, {
-								md5,
-								verifiedModificationTime: modificationTime ?? -1,
-								paths: cachedEntry.paths
-							})
+							await recordHash(coveredPath, cachedEntry.paths === undefined)
 
 							settled++
 
@@ -2371,23 +2694,28 @@ class CameraUpload {
 						// paying for: if this exact content already sits in the destination folder
 						// under another name, it cancels a whole file transfer. Recording the shield
 						// entry is what an upload would have done, so the next pass takes the mtime
-						// fast path instead of hashing again.
-						const alreadyInDestination = async (file: FileSystem.File): Promise<boolean> => {
+						// fast path instead of hashing again. Resolves the path to record, null when not there.
+						const pathInDestination = async (file: FileSystem.File): Promise<string | null> => {
+							// The file at the base key this asset was moved off (see foreignBasePath): with equal
+							// content it is this photo after all, whatever its times say.
+							const foreignBasePath = localFile.foreignBasePath
+							const foreignBase = foreignBasePath === undefined ? undefined : remoteListing.tree[foreignBasePath]
+							const foreignMeta = foreignBase === undefined ? undefined : remoteMeta(foreignBase)
+							const foreignHash = foreignMeta && Number(foreignMeta.size) === file.size ? foreignMeta.hash : undefined
 							// Mirror mode ("Re-upload deleted photos") asks for anything missing from its
 							// remote path to be put back. Cancelling that because the same bytes sit in the
 							// folder under another name both overrides the setting and never converges: the
 							// mirror wave drops the shield entry every pass, this re-creates it, and the
 							// asset pays a full MD5 + BLAKE3 read forever. Only this branch is affected —
 							// with mirror off, skipping a duplicate is exactly what should happen.
-							if (reuploadDeleted && !remoteListing.tree[target.path]) {
-								return false
-							}
-
-							const candidates = remoteContentHashesIn(target.path, file.size)
+							const candidates =
+								reuploadDeleted && !remoteListing.tree[target.path]
+									? NO_REMOTE_CONTENT_HASHES
+									: remoteContentHashesIn(target.path, file.size)
 
 							// Nothing of this length is up there, so nothing of this content is either.
-							if (candidates.size === 0) {
-								return false
+							if (candidates.size === 0 && foreignHash === undefined) {
+								return null
 							}
 
 							// The check is an OPTIMISATION, so a hash failure falls through to the upload
@@ -2397,18 +2725,18 @@ class CameraUpload {
 							const digest = await run(async () => await hashAsset(file.uri, "BLAKE3", abortController.signal))
 
 							if (!digest.success) {
-								return false
+								return null
 							}
 
-							return candidates.has(digest.data)
+							if (foreignBasePath !== undefined && foreignHash !== undefined && blake3ToHex(foreignHash) === digest.data) {
+								return foreignBasePath
+							}
+
+							return candidates.has(digest.data) ? target.path : null
 						}
 
-						const recordAsBackedUp = async (): Promise<void> => {
-							await cameraUploadState.setHash(localFile.info.id, {
-								md5,
-								verifiedModificationTime: modificationTime ?? -1,
-								paths: mergedHashEntryPaths(cachedEntry, target.path)
-							})
+						const recordAsBackedUp = async (path: string): Promise<void> => {
+							await recordHash(path, false)
 
 							await cameraUploadState.deleteAbort(assetId)
 						}
@@ -2427,10 +2755,46 @@ class CameraUpload {
 						// of being conservative is only that the check waits until after staging.
 						const transformsUploadBytes = convertHeic || config.compress
 
-						if (!transformsUploadBytes && (await alreadyInDestination(assetFile))) {
+						// Moves an upload that would replace another photo's file to a suffixed slot of the asset's own.
+						const keepOffOtherFiles = (name: string): void => {
+							if (
+								target.suffix !== "" ||
+								!replacesOtherFile(
+									`${parentTreePath(localFile.originalPath)}/${name}`.toLowerCase(),
+									localFile,
+									cachedEntry,
+									home !== null
+								)
+							) {
+								return
+							}
+
+							for (const slot of collisionSlots({
+								path: dedupTreeKey({ path: localFile.originalPath.toLowerCase(), ...keySettings }),
+								name: localFile.info.filename,
+								sortSec: Math.floor(effectiveCreationTimestamp(localFile.info) / 1000),
+								...keySettings
+							})) {
+								if (slot.suffix !== "" && isFreeFor(localListing.tree, slot.path, localFile)) {
+									target = slot
+
+									return
+								}
+							}
+
+							throw new Error(i18n.t("error_generic"))
+						}
+
+						if (!transformsUploadBytes) {
+							keepOffOtherFiles(localFile.info.filename)
+						}
+
+						const assetPathInDestination = transformsUploadBytes ? null : await pathInDestination(assetFile)
+
+						if (assetPathInDestination !== null) {
 							remoteSkips++
 
-							await recordAsBackedUp()
+							await recordAsBackedUp(assetPathInDestination)
 
 							settled++
 
@@ -2489,26 +2853,46 @@ class CameraUpload {
 
 						await assetFile.copy(tmpFile)
 
-						let uploadFile = tmpFile
+						// A transform may wait for other full-size renders. One whose turn comes after the pass
+						// stopped decodes nothing; the asset is then left for the next pass.
+						let stoppedBeforeRender = false
+						const stopRender = (): boolean => {
+							stoppedBeforeRender ||= windowSpent() || abortController.signal.aborted
+
+							return stoppedBeforeRender
+						}
 
 						// HEIC→JPG runs BEFORE compress so the two compose: convert at max
 						// quality, then (optionally) compress for size. convertHeicToJpg
-						// returns a SEPARATE tmp file (compress renames in place), so it is
-						// cleaned up below alongside the staging file.
-						if (convertHeic) {
-							uploadFile = await convertHeicToJpg(uploadFile)
+						// returns a SEPARATE tmp file, whose delete is registered before
+						// compress() can throw.
+						const convertedFile = convertHeic ? await convertHeicToJpg(tmpFile, stopRender) : tmpFile
+
+						if (convertedFile !== tmpFile) {
+							defer(() => {
+								if (convertedFile.exists) {
+									convertedFile.delete()
+								}
+							})
 						}
 
-						if (config.compress) {
-							uploadFile = await this.compress(uploadFile)
+						if (stoppedBeforeRender) {
+							return
 						}
 
-						if (uploadFile.uri !== tmpFile.uri) {
+						// compress() works in place, renaming the file when it was not a JPEG.
+						const uploadFile = config.compress ? await this.compress(convertedFile, stopRender) : convertedFile
+
+						if (uploadFile !== tmpFile && uploadFile !== convertedFile) {
 							defer(() => {
 								if (uploadFile.exists) {
 									uploadFile.delete()
 								}
 							})
+						}
+
+						if (stoppedBeforeRender) {
+							return
 						}
 
 						// When compress() rewrites the content to JPEG (e.g. .png → .jpg),
@@ -2520,6 +2904,11 @@ class CameraUpload {
 							uploadExt !== "" && uploadExt !== srcExt
 								? `${FileSystem.Paths.basename(localFile.info.filename, extnameOf(localFile.info.filename))}${uploadExt}`
 								: localFile.info.filename
+
+						if (transformsUploadBytes) {
+							keepOffOtherFiles(plainUploadName)
+						}
+
 						// A collision member uploads under its collision-resolved name
 						// (`name_<suffix>.ext`) so the remote listing's base key reproduces
 						// this asset's local tree key — uploading the plain name would
@@ -2538,10 +2927,12 @@ class CameraUpload {
 						// can run for it. Re-encoding is not bit-reproducible in general, so a match
 						// here is not guaranteed even for content that IS backed up — it costs one
 						// hash and cancels the transfer whenever it does hit.
-						if (transformsUploadBytes && (await alreadyInDestination(uploadFile))) {
+						const uploadPathInDestination = transformsUploadBytes ? await pathInDestination(uploadFile) : null
+
+						if (uploadPathInDestination !== null) {
 							remoteSkips++
 
-							await recordAsBackedUp()
+							await recordAsBackedUp(uploadPathInDestination)
 
 							settled++
 
@@ -2553,6 +2944,14 @@ class CameraUpload {
 							signal: abortController.signal,
 							originalPath: localFile.originalPath
 						})
+
+						// Cancelled while this file was being prepared: transfers.upload() would start it under the
+						// scope's fresh signal.
+						if (scopeSignal.aborted) {
+							unresolved++
+
+							return
+						}
 
 						// `created` is effectiveCreationTimestamp — the SAME value the
 						// dedup key suffix and the tree sort are derived from. NOTE:
@@ -2586,7 +2985,7 @@ class CameraUpload {
 
 						// Any completed upload proves the asset fits a window — forget its
 						// background-abort history.
-						await recordAsBackedUp()
+						await recordAsBackedUp(target.path)
 
 						uploaded++
 						settled++
@@ -2620,6 +3019,12 @@ class CameraUpload {
 						})
 					}
 				}
+			}
+
+			// The app was left and is active again, all before any upload: the cancel had nothing to stop, and
+			// stopping now would only throw the listing away.
+			if (scopeSignal.aborted && !cancelAllSignal.aborted && AppState.currentState === "active") {
+				scopeSignal = transfers.scopeSignal(params?.background === true)
 			}
 
 			const uploadWorkers: Promise<void>[] = []
@@ -2663,9 +3068,13 @@ class CameraUpload {
 			// Background passes are partial (bounded by the run's window) so they must NOT stamp — else they'd
 			// suppress the next foreground pass that would finish the remaining uploads (mirrors
 			// offlineSync, which only stamps non-background passes).
-			// Not after a pass that unplugging stopped: plugging back in must not be coalesced away.
-			if (!params?.background && !stoppedUnplugged) {
-				this.lastCompletedAt = Date.now()
+			// A pass that an unplug, mobile data or a cancelled transfer scope stopped clears the stamp, an
+			// earlier pass's included: the sync that resumes the work must not be coalesced away. An aborted
+			// one leaves it alone: cancel() has cleared it, and a successor may have completed since.
+			if (!params?.background && !abortController.signal.aborted) {
+				const stopped = stoppedUnplugged || stoppedOnCellular || (scopeSignal.aborted && (stoppedAtDeadline || unresolved > 0))
+
+				this.lastCompletedAt = stopped ? 0 : Date.now()
 			}
 
 			// Lets the media trigger skip wakes for photos this pass already covered. Only a pass that
@@ -2696,10 +3105,14 @@ class CameraUpload {
 		// the OS window, racing the offline phases for the reserve and getting cut mid-transfer. The flag
 		// is cleared either way, so a stale request cannot leak into a later run; the next real
 		// AppState→active edge re-triggers a foreground sync anyway.
-		if (params?.background && this.foregroundRerunRequested) {
+		//
+		// An aborted pass re-fires too: that is cancelBackground() (deadline, expiration); cancel() clears the
+		// flag, and a cancelled pass that unwinds late must not take a request its successor absorbed. Not
+		// after "cancel all", which nothing may undo at once.
+		if (params?.background && this.foregroundRerunRequested && this.slotOwner === pass) {
 			this.foregroundRerunRequested = false
 
-			if (AppState.currentState === "active" && !abortController.signal.aborted) {
+			if (AppState.currentState === "active" && !cancelAllSignal.aborted) {
 				this.sync().catch(e => logger.warn("cameraUpload", "deferred foreground sync after background pass failed", { error: e }))
 			}
 		}
@@ -2710,18 +3123,28 @@ class CameraUpload {
 		// listing left nothing the pass knows of. And only after progress (see `incomplete` above).
 		// An unplug stop is incomplete even before anything settled: the follow-up it asks for waits for
 		// power (on Android, the media trigger's charge-wait relay), so it cannot repeat on its own.
+		// Never after "cancel all": a follow-up would restart what the user just cancelled.
 		const incomplete =
-			stoppedUnplugged || (settled > 0 && (stoppedAtDeadline || (abortController.signal.aborted && (deltasLeft || unresolved > 0))))
+			!cancelAllSignal.aborted &&
+			(stoppedUnplugged ||
+				(settled > 0 && (stoppedAtDeadline || (abortController.signal.aborted && (deltasLeft || unresolved > 0)))))
 
-		if (waitingForPower !== null) {
+		// Not from a cancelled pass that unwinds late: the line is its successor's by then.
+		if (waitingForPower !== null && this.slotOwner === pass) {
 			useCameraUploadStore.getState().setWaitingForPower(waitingForPower || (stoppedUnplugged && !replugged))
 		}
 
-		// Power came back while an unplug-stopped pass finished its in-flight uploads: the plug-in sync
-		// (sync.tsx) found this pass running and was dropped, so pick the work back up here. Never after a
-		// cancel (logout, a config change), and debounced, so a flapping connector cannot chain passes.
-		if (stoppedUnplugged && replugged && !params?.background && !abortController.signal.aborted && AppState.currentState === "active") {
-			this.scheduleResyncAfterPower()
+		// What stopped the pass passed while it finished its in-flight uploads, and the sync that would resume
+		// the work (sync.tsx: plug-in, leaving mobile data; the foreground edge) found this pass running and was
+		// dropped, so pick it back up here. Never after a cancel (logout, a config change) or "cancel all".
+		if (!params?.background && !abortController.signal.aborted && !cancelAllSignal.aborted && AppState.currentState === "active") {
+			if (scopeSignal.aborted && (stoppedAtDeadline || unresolved > 0)) {
+				// Left the app and came back.
+				this.sync().catch(e => logger.warn("cameraUpload", "Sync after returning to the app failed", { error: e }))
+			} else if ((stoppedUnplugged && replugged) || (stoppedOnCellular && reachability.getInterfaceType() !== "cellular")) {
+				// Debounced, so a flapping connector or network cannot chain passes.
+				this.scheduleResync()
+			}
 		}
 
 		if (!result.success) {
@@ -2744,7 +3167,7 @@ class CameraUpload {
 
 		return {
 			success: true,
-			skipped,
+			skipped: skipped ?? (stoppedOnCellular ? "cellularBlocked" : undefined),
 			uploaded,
 			incomplete,
 			...(stoppedUnplugged ? { stoppedOffPower: true } : {})

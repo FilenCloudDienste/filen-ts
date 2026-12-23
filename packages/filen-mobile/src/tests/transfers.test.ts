@@ -741,6 +741,19 @@ describe("Transfers", () => {
 				)
 			})
 
+			it("hands the thumbnail the frame width the caller asks for, and none when it asks for none", async () => {
+				const file = new FsFile("file:///document/clip.mov")
+				fs.set(file.uri, new Uint8Array([1, 2, 3]))
+				const parent = makeParentDir("parent-uuid")
+
+				const { default: thumbnails } = await import("@/lib/thumbnails")
+
+				await transfers.upload({ localFileOrDir: file, parent, thumbnailWidth: 768 })
+				await transfers.upload({ localFileOrDir: file, parent })
+
+				expect(vi.mocked(thumbnails.generateFromLocalFile).mock.calls.map(([params]) => params.width)).toEqual([768, undefined])
+			})
+
 			// A .dng is absent from the manipulator list, so this upload used to produce no thumbnail.
 			it("thumbnails an uploaded RAW the manipulator list excluded, on the SDK's verdict alone", async () => {
 				const file = new FsFile("file:///document/IMG_0001.dng")
@@ -2484,6 +2497,22 @@ describe("Transfers", () => {
 
 			expect(result).toBeNull()
 		})
+	})
+
+	it("scopeSignal follows the scope a transfer runs under: leaving the app reaches only the foreground one", () => {
+		const foreground = transfers.scopeSignal(false)
+		const background = transfers.scopeSignal(true)
+
+		transfers.cancelForegroundTransfers()
+
+		expect(foreground.aborted).toBe(true)
+		expect(background.aborted).toBe(false)
+
+		transfers.cancelAll()
+
+		expect(background.aborted).toBe(true)
+		expect(transfers.scopeSignal(false).aborted).toBe(false)
+		expect(transfers.scopeSignal(true).aborted).toBe(false)
 	})
 
 	describe("copies", () => {

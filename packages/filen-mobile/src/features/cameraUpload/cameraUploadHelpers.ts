@@ -5,6 +5,7 @@ import { type CameraUploadHashEntry } from "@/features/cameraUpload/cameraUpload
 import { isTrashParent } from "@/lib/sdkUnwrap"
 import { isHeicFile } from "@/lib/imageConversion"
 import { extnameOf } from "@/lib/previewType"
+import { normalizeModificationTimestampForComparison } from "@/lib/utils"
 
 export type CollisionParams = {
 	iteration: number
@@ -294,8 +295,8 @@ export function rawRemoteTreePath(path: string): string {
 	return trimmed.startsWith("/") ? trimmed : `/${trimmed}`
 }
 
-// Stale path strings (config toggles rewrite tree keys) never match again but would otherwise
-// accumulate forever — keep the most recent few instead.
+// Paths recorded under earlier settings (config toggles rewrite tree keys) would otherwise accumulate
+// forever — keep the most recent few instead.
 export const HASH_ENTRY_MAX_PATHS = 16
 
 /**
@@ -317,6 +318,201 @@ export function mergedHashEntryPaths(previous: CameraUploadHashEntry | undefined
 	const paths = previous?.paths ?? []
 
 	return paths.includes(path) ? paths : [...paths, path].slice(-HASH_ENTRY_MAX_PATHS)
+}
+
+/** Every path the entry records for its asset, whatever content sits there; undefined for a legacy entry. */
+export function recordedHashEntryPaths(entry: CameraUploadHashEntry | undefined): string[] | undefined {
+	return entry?.paths === undefined || entry.stalePaths === undefined ? entry?.paths : [...entry.paths, ...entry.stalePaths]
+}
+
+/**
+ * Whether the recorded paths name the remote file at `remotePath` (its full name, lowercased). A path
+ * recorded under Compress carries no extension and stands for whichever the upload got.
+ */
+export function recordsRemoteFile(paths: string[], remotePath: string): boolean {
+	return paths.includes(remotePath) || paths.includes(stripFilenameExtension(remotePath))
+}
+
+/**
+ * The entry to write once `path` is known to hold the content `md5`. `previous` is the entry the decision
+ * was made on, `live` the one recorded right now: another worker may have recorded the same asset in
+ * another album since, and its word is the newer one. Paths recorded for other content become stale.
+ */
+export function recordedHashEntry({
+	previous,
+	live,
+	md5,
+	verifiedModificationTime,
+	path
+}: {
+	previous: CameraUploadHashEntry | undefined
+	live: CameraUploadHashEntry | undefined
+	md5: string
+	verifiedModificationTime: number
+	path: string
+}): CameraUploadHashEntry {
+	const holdsContent = new Map<string, boolean>()
+
+	for (const entry of [previous, live]) {
+		for (const recorded of entry?.stalePaths ?? []) {
+			holdsContent.set(recorded, false)
+		}
+
+		for (const recorded of entry?.paths ?? []) {
+			holdsContent.set(recorded, entry?.md5 === md5)
+		}
+	}
+
+	const current: string[] = []
+	const stale: string[] = []
+
+	for (const [recorded, holds] of holdsContent) {
+		if (holds) {
+			current.push(recorded)
+		} else if (recorded !== path) {
+			stale.push(recorded)
+		}
+	}
+
+	const entry: CameraUploadHashEntry = {
+		md5,
+		verifiedModificationTime
+	}
+
+	entry.paths = mergedHashEntryPaths({ ...entry, paths: current.slice(-HASH_ENTRY_MAX_PATHS) }, path)
+
+	if (stale.length > 0) {
+		entry.stalePaths = stale.slice(-HASH_ENTRY_MAX_PATHS)
+	}
+
+	return entry
+}
+
+export type RecordedSlot = {
+	/** The slot's key under the settings in force, and the suffix an upload to it carries. */
+	path: string
+	suffix: string
+	/** The path as the entry records it. Differs from `path` when recorded under other settings. */
+	recordedPath: string
+	/** Keys, under the settings in force, of the remote files the recorded path can stand for. */
+	remoteKeys: string[]
+}
+
+/** Whether a recorded path carries a suffix after `stem` (the asset's lowercased path without its extension). */
+export function recordsSuffixedSlot(paths: string[], stem: string): boolean {
+	return paths.some(path => path.startsWith(stem) && path.includes("_", stem.length))
+}
+
+// dedupTreeKey's distinct outcomes; compress dominates convertHeic.
+const KEY_SETTINGS = [
+	{ compress: true, convertHeic: false },
+	{ compress: false, convertHeic: true },
+	{ compress: false, convertHeic: false }
+] as const
+
+/**
+ * The asset's OWN slots (its name and creation second) among the paths its entry records, so each can only
+ * be where this asset was uploaded. Those keyed under the settings in force come first, then those recorded
+ * while compress/convertHeic were set differently: the toggles rewrite keys, not where the asset was put.
+ */
+export function* recordedSlots({
+	paths,
+	originalPath,
+	name,
+	sortSec,
+	compress,
+	convertHeic
+}: {
+	paths: string[]
+	originalPath: string
+	name: string
+	sortSec: number
+	compress: boolean
+	convertHeic: boolean
+}): Generator<RecordedSlot> {
+	const fullPath = originalPath.toLowerCase()
+	const stem = stripFilenameExtension(fullPath)
+	const own = paths.filter(path => path.startsWith(stem))
+
+	if (own.length === 0) {
+		return
+	}
+
+	// Without one, the suffixed slots (and the hash the last one needs) are not worth deriving.
+	const anySuffixed = recordsSuffixedSlot(own, stem)
+	const inForce = { compress, convertHeic }
+	const basePath = dedupTreeKey({ path: fullPath, ...inForce })
+	const seenBases = new Set<string>()
+
+	for (const settings of [inForce, ...KEY_SETTINGS]) {
+		const base = dedupTreeKey({ path: fullPath, ...settings })
+
+		if (seenBases.has(base)) {
+			continue
+		}
+
+		seenBases.add(base)
+
+		for (const slot of collisionSlots({ path: base, name, sortSec, ...settings })) {
+			if (own.includes(slot.path)) {
+				const path =
+					settings === inForce
+						? slot.path
+						: slot.suffix === ""
+							? basePath
+							: applyCollisionSuffix({
+									path: basePath,
+									name: dedupTreeKey({ path: name, ...inForce }),
+									suffix: slot.suffix,
+									compress
+								})
+
+				if (path !== null) {
+					// Under other settings the upload may have been rewritten to .jpg.
+					const rewritten = settings === inForce ? path : dedupTreeKey({ path: `${stem}${slot.suffix}.jpg`, ...inForce })
+
+					yield {
+						path,
+						suffix: slot.suffix,
+						recordedPath: slot.path,
+						remoteKeys: rewritten === path ? [path] : [path, rewritten]
+					}
+				}
+			}
+
+			if (!anySuffixed) {
+				break
+			}
+		}
+	}
+}
+
+// The widest gap between two readings of one capture time: an EXIF time without an offset is read in the
+// uploading device's zone (UTC-12 to UTC+14).
+const SAME_PHOTO_MAX_CREATED_GAP_MS = 26 * 60 * 60 * 1000
+
+/**
+ * Whether the remote file at an asset's key looks like ANOTHER photo that happens to have the same name
+ * (camera names restart and wrap; several devices share a destination). Both times have to disagree, and an
+ * unknown one (absent or 0 remotely, no creation time locally) never does: the same photo uploading once more
+ * under a suffix is the cost of a wrong yes.
+ */
+export function looksLikeDifferentPhoto(
+	info: { creationTime: number | null; modificationTime: number | null },
+	remote: { created?: bigint | number | null; modified?: bigint | number | null } | null | undefined
+): boolean {
+	const created = Number(remote?.created ?? 0)
+	const modified = Number(remote?.modified ?? 0)
+
+	if (info.creationTime === null || created === 0 || modified === 0) {
+		return false
+	}
+
+	return (
+		Math.abs(created - info.creationTime) > SAME_PHOTO_MAX_CREATED_GAP_MS &&
+		normalizeModificationTimestampForComparison(modified) !==
+			normalizeModificationTimestampForComparison(info.modificationTime ?? info.creationTime)
+	)
 }
 
 // secureStore key for the "Re-upload deleted photos" setting. Boolean; absent/false →

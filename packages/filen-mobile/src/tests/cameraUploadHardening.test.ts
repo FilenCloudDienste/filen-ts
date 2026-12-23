@@ -99,7 +99,8 @@ vi.mock("@/lib/auth", () => ({
 
 vi.mock("@/features/transfers/transfers", () => ({
 	default: {
-		upload: vi.fn()
+		upload: vi.fn(),
+		scopeSignal: vi.fn(() => new AbortController().signal)
 	}
 }))
 

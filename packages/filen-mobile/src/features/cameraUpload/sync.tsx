@@ -11,6 +11,7 @@ import { OFFLINE_BACKGROUND_SYNC_SECURE_STORE_KEY } from "@/features/offline/off
 import useNotesOfflineStore from "@/features/notes/store/useNotesOffline.store"
 import auth from "@/lib/auth"
 import { Semaphore } from "@filen/shared"
+import reachability from "@/lib/reachability"
 import useForegroundTrigger from "@/hooks/useForegroundTrigger"
 import { requestMediaFollowUp, type MediaTriggerSettings } from "@/modules/filen-media-trigger"
 import { mediaTriggerConfigKey } from "@/features/cameraUpload/mediaTriggerConfig"
@@ -222,6 +223,37 @@ const CameraUploadSync = () => {
 			appStateSubscription.remove()
 		}
 	}, [syncOnPlugIn])
+
+	// Cellular off: a pass skipped (or stopped) on mobile data resumes once another network takes over while
+	// the app is open. The reconnect sync misses a direct switch, which never goes offline.
+	const syncOffCellular = shouldSync && !config.cellular
+
+	useEffect(() => {
+		if (!syncOffCellular) {
+			return
+		}
+
+		let wasCellular = reachability.getInterfaceType() === "cellular"
+
+		return reachability.subscribeInterface(() => {
+			if (reachability.getInterfaceType() === "cellular") {
+				wasCellular = true
+
+				return
+			}
+
+			// In between networks: wait for the next one.
+			if (!wasCellular || reachability.getInterfaceConnected() === false) {
+				return
+			}
+
+			wasCellular = false
+
+			if (AppState.currentState === "active") {
+				syncDebounced()
+			}
+		})
+	}, [syncOffCellular])
 
 	useEffect(() => {
 		// Same mount-vs-foreground rule as useForegroundTrigger: the initial run of this effect must

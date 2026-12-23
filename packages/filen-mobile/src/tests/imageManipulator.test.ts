@@ -86,4 +86,84 @@ describe("renderAndSave", () => {
 
 		expect(context.release).toHaveBeenCalledTimes(1)
 	})
+
+	// One gate per started decode, in start order; opening it finishes (or fails) that render.
+	function mockGatedContexts() {
+		const gates: ((error?: Error) => void)[] = []
+
+		vi.mocked(ImageManipulator.ImageManipulator.manipulate).mockImplementation((() => {
+			const { promise, resolve, reject } = Promise.withResolvers<void>()
+			const context = {
+				renderAsync: async () => {
+					await promise
+
+					return {
+						saveAsync: async () => ({ uri: "file:///cache/out.jpg" }),
+						release: () => {}
+					}
+				},
+				resize: () => context,
+				release: () => {}
+			}
+
+			gates.push(error => (error ? reject(error) : resolve()))
+
+			return context
+		}) as never)
+
+		return gates
+	}
+
+	const save = { format: ImageManipulator.SaveFormat.JPEG }
+
+	it("decodes at most two full-size images at once, and a failed render frees its place", async () => {
+		const gates = mockGatedContexts()
+		const renders = Array.from({ length: 4 }, (_, index) => renderAndSave(`file:///cache/${index}.heic`, save))
+		const settled = Promise.allSettled(renders)
+
+		await vi.waitFor(() => expect(gates).toHaveLength(2))
+
+		gates[0]?.(new Error("decode failed"))
+		await vi.waitFor(() => expect(gates).toHaveLength(3))
+
+		gates[1]?.()
+		await vi.waitFor(() => expect(gates).toHaveLength(4))
+
+		gates[2]?.()
+		gates[3]?.()
+
+		expect((await settled).map(result => result.status)).toEqual(["rejected", "fulfilled", "fulfilled", "fulfilled"])
+	})
+
+	it("does not make a render with a target width wait for full-size ones", async () => {
+		const gates = mockGatedContexts()
+		const renders = [0, 1, 2].map(index => renderAndSave(`file:///cache/${index}.heic`, save, index === 2 ? 256 : undefined))
+
+		await vi.waitFor(() => expect(gates).toHaveLength(3))
+
+		for (const open of gates) {
+			open()
+		}
+
+		await Promise.all(renders)
+	})
+
+	it("asks a waiting render whether to skip once its turn came, before it decodes", async () => {
+		const gates = mockGatedContexts()
+		const shouldSkip = vi.fn(() => true)
+		const running = [renderAndSave("file:///cache/0.heic", save), renderAndSave("file:///cache/1.heic", save)]
+		const waiting = renderAndSave("file:///cache/2.heic", save, undefined, shouldSkip)
+
+		await vi.waitFor(() => expect(gates).toHaveLength(2))
+
+		expect(shouldSkip).not.toHaveBeenCalled()
+
+		gates[0]?.()
+
+		expect(await waiting).toBeNull()
+		expect(gates).toHaveLength(2)
+
+		gates[1]?.()
+		await Promise.all(running)
+	})
 })

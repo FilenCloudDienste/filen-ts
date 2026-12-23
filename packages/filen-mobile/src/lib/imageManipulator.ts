@@ -1,13 +1,44 @@
 import * as ImageManipulator from "expo-image-manipulator"
+import { Semaphore } from "@filen/shared"
+
+// A decode without a target width holds the full-resolution bitmap (about 200 MB at 48 MP) from manipulate()
+// until release(), so bulk callers share this bound. Never nested: a caller must not hold it already.
+const fullSizeRenders = new Semaphore(2)
 
 // Decode `uri` (already in expo's encoded file:// form), optionally resize to `resizeWidth`, and
 // save a new file. Every expo-image-manipulator decode goes through here so the two rules below
 // can't be forgotten by a new caller.
+//
+// A full-size render may wait for others first. `shouldSkip` is asked once its turn came, before anything
+// is decoded; true resolves null.
 export async function renderAndSave(
 	uri: string,
-	save: { format: ImageManipulator.SaveFormat; compress?: number },
-	resizeWidth?: number
-): Promise<ImageManipulator.ImageResult> {
+	save: SaveOptions,
+	resizeWidth?: number,
+	shouldSkip?: undefined
+): Promise<ImageManipulator.ImageResult>
+export async function renderAndSave(
+	uri: string,
+	save: SaveOptions,
+	resizeWidth: number | undefined,
+	shouldSkip: (() => boolean) | undefined
+): Promise<ImageManipulator.ImageResult | null>
+export async function renderAndSave(
+	uri: string,
+	save: SaveOptions,
+	resizeWidth?: number,
+	shouldSkip?: () => boolean
+): Promise<ImageManipulator.ImageResult | null> {
+	if (resizeWidth !== undefined) {
+		return await render(uri, save, resizeWidth)
+	}
+
+	return await fullSizeRenders.withPermit(async () => (shouldSkip?.() === true ? null : await render(uri, save)))
+}
+
+type SaveOptions = { format: ImageManipulator.SaveFormat; compress?: number }
+
+async function render(uri: string, save: SaveOptions, resizeWidth?: number): Promise<ImageManipulator.ImageResult> {
 	// Hold the Context in a local binding across the awaits: it cancels its native coroutine on
 	// sharedObjectDidRelease, so a Context that became Hermes-GC-eligible mid-render would reject
 	// with JobCancellationException.

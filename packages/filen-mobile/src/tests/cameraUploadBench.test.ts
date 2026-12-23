@@ -166,6 +166,7 @@ vi.mock("@/lib/auth", () => ({
 
 vi.mock("@/features/transfers/transfers", () => ({
 	default: {
+		scopeSignal: () => new AbortController().signal,
 		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		upload: async (args: any) => {
 			H.counters.uploads++

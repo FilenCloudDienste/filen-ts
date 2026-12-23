@@ -27,10 +27,16 @@ class Transfers {
 		this.epoch++
 	}
 
-	// The signal a copy starting now is cancelled through: cancelAll() and the app→background lifecycle
-	// (cancelForegroundTransfers) both reach it. Read at start — each reset installs a fresh controller.
+	// The signal of the scope a transfer starting now runs under. cancelAll() reaches both scopes, the
+	// app→background lifecycle (cancelForegroundTransfers) only the foreground one. Read at start: each
+	// reset installs a fresh controller.
+	public scopeSignal(background: boolean): AbortSignal {
+		return (background ? this.backgroundAbortController : this.foregroundAbortController).signal
+	}
+
+	// Copies run under the foreground scope.
 	public copyScopeSignal(): AbortSignal {
-		return this.foregroundAbortController.signal
+		return this.scopeSignal(false)
 	}
 
 	public trackCopy(copy: Promise<unknown>): void {

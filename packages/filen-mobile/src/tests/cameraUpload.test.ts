@@ -64,7 +64,7 @@ vi.mock("@/lib/auth", () => ({
 }))
 
 vi.mock("@/features/transfers/transfers", () => ({
-	default: { upload: vi.fn() }
+	default: { upload: vi.fn(), scopeSignal: vi.fn(() => new AbortController().signal) }
 }))
 
 vi.mock("@/features/cameraUpload/store/useCameraUpload.store", async () => await import("@/tests/mocks/useCameraUploadStore"))

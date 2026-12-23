@@ -44,16 +44,26 @@ export async function isConvertHeicToJpgEnabled(): Promise<boolean> {
 // input is returned unchanged. On ANY conversion failure the ORIGINAL file is returned
 // so the upload still succeeds (as HEIC) — and because the camera-upload dedup key is
 // extension-agnostic whenever this option is on, an un-converted fallback never loops.
-export async function convertHeicToJpg(file: FileSystem.File): Promise<FileSystem.File> {
+// `shouldSkip` (see renderAndSave) also returns the original: the caller asked to stop.
+export async function convertHeicToJpg(file: FileSystem.File, shouldSkip?: () => boolean): Promise<FileSystem.File> {
 	if (!isHeicFile(file.uri)) {
 		return file
 	}
 
 	try {
-		const result = await renderAndSave(normalizeFilePathForExpo(file.uri), {
-			compress: HEIC_JPG_QUALITY,
-			format: ImageManipulator.SaveFormat.JPEG
-		})
+		const result = await renderAndSave(
+			normalizeFilePathForExpo(file.uri),
+			{
+				compress: HEIC_JPG_QUALITY,
+				format: ImageManipulator.SaveFormat.JPEG
+			},
+			undefined,
+			shouldSkip
+		)
+
+		if (result === null) {
+			return file
+		}
 
 		const converted = new FileSystem.File(result.uri)
 

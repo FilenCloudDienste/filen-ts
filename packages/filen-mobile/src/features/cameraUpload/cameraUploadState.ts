@@ -43,6 +43,10 @@ type Ledger<T> = {
  * upload-skip shield applies per path, not per asset. An entry without `paths` (legacy shape)
  * covers all paths, preserving the pre-`paths` skip semantics.
  *
+ * `stalePaths` lists the paths that still hold OLDER content of this asset (an edit has reached another
+ * album only). They cover nothing, but the slot there is still this asset's: whatever asks where the asset
+ * lives reads both lists (recordedHashEntryPaths). Absent when empty and in entries saved before it existed.
+ *
  * Keys are the media-library ASSET ID (Android contentUri / iOS ph:// identifier) —
  * stable across the compress/convertHeic toggles that rewrite tree paths. Entries
  * persisted before this keying used the tree path (always "/"-prefixed, so the two key
@@ -54,6 +58,7 @@ export type CameraUploadHashEntry = {
 	md5: string
 	verifiedModificationTime: number
 	paths?: string[]
+	stalePaths?: string[]
 }
 
 // Legacy rows are bare md5 strings; "never verified" (-1) makes the next encounter hash once.

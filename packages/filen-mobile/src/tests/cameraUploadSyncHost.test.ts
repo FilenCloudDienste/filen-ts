@@ -135,6 +135,7 @@ vi.mock("@/features/offline/offlineHelpers", () => ({
 import CameraUploadSync from "@/features/cameraUpload/sync"
 import useNotesOfflineStore from "@/features/notes/store/useNotesOffline.store"
 import { AppState } from "react-native"
+import reachability from "@/lib/reachability"
 import { requestMediaFollowUp } from "@/modules/filen-media-trigger"
 import { render, cleanup } from "@testing-library/react"
 import React from "react"
@@ -512,5 +513,73 @@ describe("CameraUploadSync host — only while charging", () => {
 		render(React.createElement(CameraUploadSync))
 
 		expect(mockStore.setWaitingForPower).not.toHaveBeenCalled()
+	})
+})
+
+describe("CameraUploadSync host: leaving mobile data", () => {
+	const enabled = (cellular: boolean) => ({
+		enabled: true,
+		albumIds: ["album"],
+		remoteDir: { inner: [{ uuid: "remote" }] },
+		cellular
+	})
+
+	function mount(config: Record<string, unknown>): void {
+		configOverrides.value = config
+		render(React.createElement(CameraUploadSync))
+		syncDebouncedHandle().invokeCount = 0
+	}
+
+	beforeEach(() => {
+		reachability.setInterface(true, "cellular")
+	})
+
+	afterEach(() => {
+		reachability.setInterface(true, "wifi")
+	})
+
+	it("syncs once another network takes over, directly or after a gap", () => {
+		mount(enabled(false))
+		reachability.setInterface(true, "wifi")
+
+		expect(syncDebouncedHandle().invokeCount).toBe(1)
+
+		reachability.setInterface(true, "ethernet")
+
+		expect(syncDebouncedHandle().invokeCount).toBe(1)
+
+		reachability.setInterface(true, "cellular")
+		reachability.setInterface(false, "none")
+
+		expect(syncDebouncedHandle().invokeCount).toBe(1)
+
+		reachability.setInterface(true, "wifi")
+
+		expect(syncDebouncedHandle().invokeCount).toBe(2)
+	})
+
+	it("does nothing with Cellular on, with camera upload off, in the background, or after unmount", () => {
+		for (const config of [enabled(true), {}]) {
+			mount(config)
+			reachability.setInterface(true, "wifi")
+
+			expect(syncDebouncedHandle().invokeCount).toBe(0)
+
+			cleanup()
+			reachability.setInterface(true, "cellular")
+		}
+
+		mount(enabled(false))
+		;(AppState as unknown as { currentState: string }).currentState = "background"
+		reachability.setInterface(true, "wifi")
+
+		expect(syncDebouncedHandle().invokeCount).toBe(0)
+
+		reachability.setInterface(true, "cellular")
+		cleanup()
+		;(AppState as unknown as { currentState: string }).currentState = "active"
+		reachability.setInterface(true, "wifi")
+
+		expect(syncDebouncedHandle().invokeCount).toBe(0)
 	})
 })
