@@ -18,6 +18,9 @@ export const TINY_DIC = "5\nhello\nworld/S\ncafé\nphone\nspell/S\n"
 // A dictionary where the fast pass finds nothing for "spelign" and the n-gram pass finds "spelling".
 export const NGRAM_AFF = "SET UTF-8\nTRY esianrtolcdugmphbyfvkwz\n"
 export const NGRAM_DIC = "2\nmonitor\nspelling\n"
+// A dictionary that converts "ij" to its ligature on input, with two forbidden words.
+export const CONVERTING_AFF = "SET UTF-8\nFORBIDDENWORD !\nICONV 2\nICONV ij \u0133\nICONV IJ \u0132\n"
+export const CONVERTING_DIC = "3\nt\u0133d\nblau/!\nrot/!\n"
 
 export const BASE = "https://app.test/"
 

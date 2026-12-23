@@ -4,7 +4,18 @@ import { fileURLToPath } from "node:url"
 import { beforeAll, describe, expect, it } from "vitest"
 import { SpellEngine, type SpellDictionary } from "../engine"
 import { DICTIONARY_IDS } from "../languages"
-import { MANIFEST_URL, NGRAM_AFF, NGRAM_DIC, TINY_AFF, TINY_DIC, dictionariesBuilt, readDictionary, wasmBytes } from "./fixtures"
+import {
+	CONVERTING_AFF,
+	CONVERTING_DIC,
+	MANIFEST_URL,
+	NGRAM_AFF,
+	NGRAM_DIC,
+	TINY_AFF,
+	TINY_DIC,
+	dictionariesBuilt,
+	readDictionary,
+	wasmBytes
+} from "./fixtures"
 
 const encode = (text: string): Uint8Array => new TextEncoder().encode(text)
 
@@ -59,6 +70,18 @@ describe("SpellEngine", () => {
 		expect([...tiny.check(["filen", "Filen", "FILEN"])]).toEqual([1, 1, 1])
 		expect(tiny.add("A/S")).toBe(true)
 		expect([...tiny.check(["A/S"])]).toEqual([1])
+	})
+
+	it("accepts added words the dictionary converts on input or forbids", () => {
+		const dictionary = engine.load(encode(CONVERTING_AFF), encode(CONVERTING_DIC))
+		const words = ["tijdlijn", "Tijdlijn", "TIJDLIJN", "ijsplan", "IJsplan", "Ijsplan", "blau", "Blau", "rot"]
+
+		expect([...(dictionary?.check(words) ?? [])]).toEqual(words.map(() => 0))
+
+		for (const word of ["tijdlijn", "ijsplan", "blau"]) expect(dictionary?.add(word)).toBe(true)
+
+		expect([...(dictionary?.check(words) ?? [])]).toEqual([1, 1, 1, 1, 1, 0, 1, 1, 0])
+		dictionary?.dispose()
 	})
 
 	// The raw exports with arbitrary ids, lengths and scratch contents: every call answers a number, none
@@ -204,6 +227,21 @@ describe.skipIf(!dictionariesBuilt())("shipped dictionaries", () => {
 	it("covers every dictionary id", () => {
 		expect(Object.keys(cases).sort()).toEqual([...DICTIONARY_IDS].sort())
 		expect(JSON.parse(readFileSync(MANIFEST_URL, "utf8")).dictionaries.map((d: { id: string }) => d.id)).toEqual([...DICTIONARY_IDS])
+	})
+
+	it.each([
+		{ id: "nl_NL", words: ["Kruijswijkse", "tijdlijnapp", "ijsklontq"], accepted: ["KRUIJSWIJKSE", "IJsklontq", "IJSKLONTQ"] },
+		{ id: "de_DE", words: ["Blautonne"], accepted: ["BLAUTONNE"] }
+	])("$id accepts the words the user adds", async ({ id, words, accepted }) => {
+		const { aff, dic } = readDictionary(id)
+		const dictionary = (await SpellEngine.instantiate(wasmBytes())).load(aff, dic)
+		const all = [...words, ...accepted]
+
+		expect([...(dictionary?.check(all) ?? [])]).toEqual(all.map(() => 0))
+
+		for (const word of words) expect(dictionary?.add(word)).toBe(true)
+
+		expect([...(dictionary?.check(all) ?? [])]).toEqual(all.map(() => 1))
 	})
 
 	for (const id of DICTIONARY_IDS) {
