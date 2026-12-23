@@ -6,6 +6,7 @@ import {
 	removeTracksFromPlaylist,
 	renamePlaylist,
 	reorderPlaylistFile,
+	reorderPlaylistTrack,
 	type Playlist,
 	type PlaylistFile
 } from "@filen/shared"
@@ -125,6 +126,24 @@ describe("reorderPlaylistFile", () => {
 		[0, 2]
 	])("is a no-op for an out-of-range index pair (%i -> %i) against a 2-track playlist", (from, to) => {
 		expect(reorderPlaylistFile(playlist([file("a"), file("b")]), from, to, 4000)).toBeNull()
+	})
+})
+
+describe("reorderPlaylistTrack", () => {
+	it("moves the named track to the target track's place, not to an older snapshot's index", () => {
+		// The caller saw [a, b] and dropped a on b; x and y were added elsewhere since.
+		const next = reorderPlaylistTrack(playlist([file("x"), file("a"), file("y"), file("b")]), "a", "b", 4000)
+
+		expect(next?.files.map(f => f.uuid)).toEqual(["x", "y", "b", "a"])
+		expect(next?.updated).toBe(4000)
+	})
+
+	it.each([
+		["gone", "a"],
+		["a", "gone"],
+		["a", "a"]
+	])("is a no-op for %s onto %s", (moved, target) => {
+		expect(reorderPlaylistTrack(playlist([file("a"), file("b")]), moved, target, 4000)).toBeNull()
 	})
 })
 

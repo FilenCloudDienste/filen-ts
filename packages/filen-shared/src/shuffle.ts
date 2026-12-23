@@ -29,7 +29,7 @@ export function buildShuffleOrder(length: number, currentIndex: number, random: 
 	return anchored ? [currentIndex, ...pool] : pool
 }
 
-// The order of a fresh shuffle lap under loop "all": the track that just finished never comes first (it would replay
+// The order of a fresh shuffle lap when the queue repeats: the track that just finished never comes first (it would replay
 // at once), so the others are shuffled and it goes to a random later slot.
 export function buildLapShuffleOrder(length: number, finishedIndex: number, random: () => number = Math.random): number[] {
 	if (length <= 1 || finishedIndex < 0 || finishedIndex >= length) {

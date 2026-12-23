@@ -3,7 +3,12 @@ import { AppState, Platform } from "react-native"
 import { Asset } from "expo-asset"
 import audioCache, { type Metadata, type AudioLoadResult, type AudioLoadStats } from "@/features/audio/audioCache"
 import { cachedAudioMetadataQueryGet, cachedAudioMetadataQuerySet } from "@/features/audio/queries/useCachedAudioMetadata.query"
+import { beginTrackCheck, goneTracks, isTrackFound, resetCheckedTracks } from "@/features/audio/checkedTracks"
+import { isUndecodable } from "@/features/audio/playerFormats"
 import { extnameOf } from "@/lib/previewType"
+import fileCache from "@/lib/fileCache"
+import i18n from "@/lib/i18n"
+import reachability from "@/lib/reachability"
 import { TRANSFER_PERFORMANCE_PRESET_SECURE_STORE_KEY, normalizeTransferChoice } from "@/features/settings/transferConfig"
 import type { DriveItem, DriveItemFileExtracted } from "@/types"
 import { useEffect, useState, useSyncExternalStore } from "react"
@@ -16,15 +21,17 @@ import {
 	parsePlaylist,
 	type Playlist,
 	type PlaylistFile,
+	buildLapShuffleOrder,
+	sdkNetworkOnline,
 	addTracksToPlaylist as addTracksToPlaylistShared,
 	pruneDeadTracks as pruneDeadTracksShared,
 	removeTracksFromPlaylist as removeTracksFromPlaylistShared,
 	renamePlaylist as renamePlaylistShared,
-	reorderPlaylistFile as reorderPlaylistFileShared
+	reorderPlaylistTrack as reorderPlaylistTrackShared
 } from "@filen/shared"
 import auth from "@/lib/auth"
 import { ensureDotFilenSubdirectory } from "@/lib/dotFilenDirectory"
-import { AnyNormalDir, AnyFile, FileMeta_Tags, FileMeta, ParentUuid, type Dir } from "@filen/sdk-rs"
+import { AnyNormalDir, AnyFile, FileMeta_Tags, FileMeta, ParentUuid, type Dir, type File } from "@filen/sdk-rs"
 import { Buffer } from "react-native-quick-crypto"
 import { wrapAbortSignalForSdk, disposeSdkAbortSignal, toSignalOpts } from "@/lib/signals"
 import { playlistsQueryUpdate, playlistsQueryGet, playlistPatchedSinceNow } from "@/features/audio/queries/usePlaylists.query"
@@ -132,6 +139,23 @@ export class Audio {
 	// late didJustFinish can't both advance the same track.
 	private trackEndHandledGeneration: number = -1
 
+	// Where the player stood when that track ended by itself; null when a playback error or a superseded load
+	// consumed its end, whose recovery is a reload (see rearmTrackEnd).
+	private endedAt: number | null = null
+
+	// Tracks in a row that failed to load, failed in the player or were passed over, since the last one that played or
+	// the user's last start.
+	private unplayedInRow: number = 0
+
+	// Tracks the player reported an error for, or that failed to load from the device, and that haven't played since: the
+	// prefetch and the offline lookup look past them.
+	private readonly failedUuids = new Set<string>()
+
+	// Tracks that can't be played, passed over since the last one that played, and those already reported since the
+	// user's last start (a repeating queue passes over them on every pass).
+	private readonly passedOver = new Map<string, string>()
+	private readonly reportedPassedOver = new Set<string>()
+
 	// Whether we currently intend to be playing; gates the watchdog so it doesn't poll while paused/stopped.
 	// Emitted so controls can show the intended state while a track loads.
 	private intendPlayingValue: boolean = false
@@ -205,12 +229,16 @@ export class Audio {
 	// Lazily-resolved file:// URI for the lock-screen artwork placeholder shown when a track has no embedded cover art.
 	private placeholderArtworkUri: string | null = null
 
+	// What each playlist file holds, tracks gone from the drive included, by the file's own uuid. That uuid changes
+	// with every content change, so a parse stays right for as long as its file is listed. null: not a playlist.
+	private parsedPlaylistFiles = new Map<string, Playlist | null>()
+
 	// Tracks playlist UUIDs whose missing-file cleanup has already been initiated this session, to avoid rewriting on every read.
 	private playlistCleanupDone: Set<string> = new Set()
 
 	// Per-playlist write mutex: serializes whole-file overwrites to a given playlist so
-	// concurrent edits (rename / add / remove / reorder / dead-file cleanup) re-read the freshest copy
-	// and compose, instead of racing the read-modify-upload and clobbering each other. A delete waits for
+	// concurrent edits (rename / add / remove / reorder / dead-file cleanup) build on each other's result
+	// instead of racing the read-modify-upload and clobbering each other. A delete waits for
 	// them too, or an upload still out would bring the playlist back. Keyed by uuid.
 	private readonly playlistWriteMutexes = new KeyedSemaphores()
 
@@ -262,10 +290,14 @@ export class Audio {
 
 			events.emit("audioStatus", status)
 
-			this.mirrorNativePlayback(status)
+			// An errored player also reads as paused: mirrored, that would clear the intent the skip below needs.
+			if (!status.error) {
+				this.mirrorNativePlayback(status)
+			}
 
-			// A muted status still describes the outgoing track (or the new one before it is unmuted).
-			if (status.playing && !this.silenced && status.mute !== true) {
+			// A muted status still describes the outgoing track (or the new one before it is unmuted). A failed
+			// item's status can itself say playing.
+			if (status.playing && !status.error && !this.silenced && status.mute !== true) {
 				const pendingLoad = this.pendingLoadLog
 
 				if (pendingLoad && pendingLoad.replacedAt !== null && pendingLoad.generation === this.loadGeneration) {
@@ -289,6 +321,12 @@ export class Audio {
 			// loadGeneration, so repeated error statuses for the same track advance at most once. Gated on
 			// intendPlaying so an error while paused doesn't resurrect playback.
 			if (status.error && this.intendPlaying) {
+				if (this.playerItem && this.trackEndHandledGeneration !== this.loadGeneration) {
+					this.unplayedInRow++
+					this.failedUuids.add(this.playerItem.item.data.uuid)
+					this.notePassedOver(this.playerItem)
+				}
+
 				this.finishLoadLog("error")
 				this.setPendingStart(false)
 
@@ -306,6 +344,11 @@ export class Audio {
 				)
 
 				return
+			}
+
+			// Past the start, not merely playing: Android says so while it still buffers a track it then fails on.
+			if (status.playing && !status.error && status.isLoaded && status.mute !== true && status.currentTime > 0) {
+				this.noteTrackPlayed()
 			}
 
 			if (status.didJustFinish || this.statusIndicatesTrackEnded(status)) {
@@ -344,6 +387,12 @@ export class Audio {
 				this.reconcileOnForeground()
 			}
 		})
+
+		events.subscribe("logout", () => {
+			this.parsedPlaylistFiles = new Map()
+
+			resetCheckedTracks()
+		})
 	}
 
 	public setAudioMode(): void {
@@ -368,10 +417,10 @@ export class Audio {
 	}
 
 	/**
-	 * Rebuilds the shuffle order from the start of a new pass. If `firstIdx` is provided, that index
-	 * is placed first (used when toggling shuffle on so the current track keeps playing).
+	 * Rebuilds the shuffle order from the start of a new pass with `firstIdx` placed first, so the current
+	 * track keeps playing.
 	 */
-	private reshuffleFrom(firstIdx?: number, length: number = this.state.queue.length): void {
+	private reshuffleFrom(firstIdx: number, length: number = this.state.queue.length): void {
 		const indices = Array.from(
 			{
 				length
@@ -379,7 +428,7 @@ export class Audio {
 			(_, i) => i
 		)
 
-		this.shuffleOrder = firstIdx === undefined ? shuffle(indices) : [firstIdx, ...shuffle(indices.filter(i => i !== firstIdx))]
+		this.shuffleOrder = [firstIdx, ...shuffle(indices.filter(i => i !== firstIdx))]
 		this.shufflePosition = 0
 	}
 
@@ -423,8 +472,9 @@ export class Audio {
 		const shuffle = await this.isShuffleEnabled()
 
 		if (shuffle && this.state.queue.length > 0) {
-			// Reshuffle on loop so the second pass isn't the same order.
-			this.reshuffleFrom()
+			// Reshuffle on loop so the second pass isn't the same order; it never starts with the track that just ended.
+			this.shuffleOrder = buildLapShuffleOrder(this.state.queue.length, this.state.position)
+			this.shufflePosition = 0
 			this.state.position = this.shuffleOrder[0] ?? 0
 
 			return
@@ -450,6 +500,169 @@ export class Audio {
 		this.state.position = this.state.queue.length - 1
 	}
 
+	// Whether the queue starts over at its end. Not after a pass over it in which nothing played: a track the player fails
+	// on loads fine and then errors, so it would go round without end.
+	private startsOver(loopMode: LoopMode): boolean {
+		return loopMode === "queue" && this.state.queue.length > 0 && this.unplayedInRow < this.state.queue.length
+	}
+
+	// The queue indices after the current one in this pass, in play order.
+	private restOfPass(shuffleEnabled: boolean): number[] {
+		if (shuffleEnabled) {
+			return this.shuffleOrder.slice(this.shufflePosition + 1)
+		}
+
+		return Array.from({ length: Math.max(0, this.state.queue.length - this.state.position - 1) }, (_, i) => this.state.position + 1 + i)
+	}
+
+	// Offline, a load that needs the network waits for it as long as it takes, so the queue moves to the next track in
+	// play order that is on the device and hasn't failed before. "none" leaves the queue as it was: the next track
+	// then waits, and plays once the network is back. "stop": the user paused or went elsewhere meanwhile.
+	private async moveToLocalTrack(loopMode: LoopMode, generation: number): Promise<"moved" | "none" | "stop"> {
+		const shuffleEnabled = await this.isShuffleEnabled()
+
+		if (generation !== this.loadGeneration) {
+			return "stop"
+		}
+
+		if (shuffleEnabled && this.shuffleOrder.length !== this.state.queue.length) {
+			this.reshuffleFrom(this.state.position)
+		}
+
+		const { queue, position } = this.state
+		const shuffleOrder = this.shuffleOrder
+		const rest = this.restOfPass(shuffleEnabled)
+		const nextPass = !this.startsOver(loopMode)
+			? []
+			: shuffleEnabled
+				? buildLapShuffleOrder(queue.length, position)
+				: Array.from({ length: position + 1 }, (_, i) => i)
+		const candidates = [...new Set([...rest, ...nextPass])].filter(index => {
+			const entry = queue[index]
+
+			return entry !== undefined && !this.failedUuids.has(entry.item.data.uuid) && !isUndecodable(entry.item)
+		})
+
+		if (candidates.length === 0) {
+			return "none"
+		}
+
+		// As in a load, the ended track keeps running muted meanwhile: a locked phone suspends an app gone silent.
+		this.intendPlaying = true
+		this.silenceOutgoing()
+		this.state.loading = true
+
+		for (const index of candidates) {
+			const entry = queue[index]
+			const local = entry !== undefined && (await this.isOnDevice(entry))
+
+			if (generation !== this.loadGeneration) {
+				return "stop"
+			}
+
+			if (!this.intendPlaying) {
+				this.state.loading = false
+
+				return "stop"
+			}
+
+			// A jump on its way to its own load; a queue edit moves the position too, but not away from the track.
+			if (this.state.queue === queue && this.state.position !== position) {
+				return "stop"
+			}
+
+			// Edited or reshuffled meanwhile: these indices no longer hold.
+			if (this.state.queue !== queue || this.shuffleOrder !== shuffleOrder) {
+				return await this.moveToLocalTrack(loopMode, generation)
+			}
+
+			if (!local) {
+				continue
+			}
+
+			if (shuffleEnabled) {
+				if (!rest.includes(index)) {
+					this.shuffleOrder = nextPass
+				}
+
+				this.shufflePosition = this.shuffleOrder.indexOf(index)
+			}
+
+			this.state.position = index
+
+			return "moved"
+		}
+
+		return "none"
+	}
+
+	private async isOnDevice(entry: QueueItem): Promise<boolean> {
+		try {
+			return await fileCache.has({
+				type: "drive",
+				data: entry.item
+			})
+		} catch (e) {
+			logger.warn("audio", "offline lookup failed for queued track", {
+				uuid: entry.item.data.uuid,
+				error: e
+			})
+
+			return false
+		}
+	}
+
+	private notePassedOver(entry: QueueItem): void {
+		this.passedOver.set(entry.item.data.uuid, driveItemName(entry.item))
+	}
+
+	// Whether the current track is one the player can't decode, so it is passed over without its download.
+	private passOverUndecodable(): boolean {
+		const entry = this.state.queue[this.state.position]
+
+		if (!entry || !isUndecodable(entry.item)) {
+			return false
+		}
+
+		this.unplayedInRow++
+		this.notePassedOver(entry)
+
+		return true
+	}
+
+	private noteTrackPlayed(): void {
+		this.unplayedInRow = 0
+
+		if (this.playerItem) {
+			this.failedUuids.delete(this.playerItem.item.data.uuid)
+		}
+
+		this.reportPassedOver(false)
+	}
+
+	// One event per run of tracks passed over, once a track plays again or playback stopped for lack of one.
+	private reportPassedOver(stopped: boolean): void {
+		if (this.passedOver.size === 0) {
+			return
+		}
+
+		const tracks = [...this.passedOver]
+			.filter(([uuid]) => stopped || !this.reportedPassedOver.has(uuid))
+			.map(([uuid, name]) => ({ uuid, name }))
+
+		this.passedOver.clear()
+
+		if (tracks.length === 0) {
+			return
+		}
+
+		for (const { uuid } of tracks) {
+			this.reportedPassedOver.add(uuid)
+		}
+
+		events.emit("audioTracksPassedOver", { tracks, stopped })
+	}
+
 	private fireTrackEnd(): void {
 		this.handleTrackEnd().catch(e =>
 			logger.error("audio", "handleTrackEnd failed from status listener", {
@@ -473,6 +686,8 @@ export class Audio {
 
 			return null
 		} catch (e) {
+			this.unplayedInRow++
+
 			logger.warn("audio", failureMessage, {
 				position: this.state.position,
 				uuid: this.state.queue[this.state.position]?.item.data.uuid,
@@ -492,6 +707,11 @@ export class Audio {
 		}
 
 		this.trackEndHandledGeneration = this.loadGeneration
+		this.endedAt = forceAdvance ? null : this.player.currentTime
+
+		if (!forceAdvance) {
+			this.noteTrackPlayed()
+		}
 
 		// Capture the generation we are acting on. Any user-initiated next()/previous()/
 		// skipTo() that arrives while we are suspended at an await will call loadAndPlay(),
@@ -529,20 +749,38 @@ export class Audio {
 		// track can't stall the whole queue. Bounded by the queue length so a queue where every
 		// remaining track fails can't loop forever.
 		for (let attempt = 0; attempt < this.state.queue.length; attempt++) {
-			const advanced = await this.advance(1)
+			const step = sdkNetworkOnline(reachability.getInterfaceConnected()) ? "none" : await this.moveToLocalTrack(loopMode, gen)
 
-			if (gen !== this.loadGeneration) {
+			if (step === "stop") {
 				return
 			}
 
-			if (!advanced) {
-				break
+			if (step === "none") {
+				const advanced = await this.advance(1)
+
+				if (gen !== this.loadGeneration) {
+					return
+				}
+
+				if (!advanced) {
+					break
+				}
+
+				if (this.passOverUndecodable()) {
+					continue
+				}
 			}
 
+			const uuid = this.state.queue[this.state.position]?.item.data.uuid
 			const failedGeneration = await this.loadOwnGeneration("track skipped during auto-advance due to load failure", "auto")
 
 			if (failedGeneration === null) {
 				return
+			}
+
+			// On the device, so the network is not what it failed for: the lookup would pick it again.
+			if (step === "moved" && uuid !== undefined) {
+				this.failedUuids.add(uuid)
 			}
 
 			gen = failedGeneration
@@ -550,7 +788,7 @@ export class Audio {
 
 		// Reached the end with nothing playing. Loop back to the start if asked, again skipping
 		// any tracks that fail to load (bounded to a single pass over the queue).
-		if (loopMode === "queue" && this.state.queue.length > 0) {
+		if (this.startsOver(loopMode)) {
 			await this.wrapToStart()
 
 			if (gen !== this.loadGeneration) {
@@ -558,13 +796,18 @@ export class Audio {
 			}
 
 			for (let attempt = 0; attempt < this.state.queue.length; attempt++) {
-				const failedGeneration = await this.loadOwnGeneration("track skipped during queue loop-wrap due to load failure", "loop")
+				if (!this.passOverUndecodable()) {
+					const failedGeneration = await this.loadOwnGeneration(
+						"track skipped during queue loop-wrap due to load failure",
+						"loop"
+					)
 
-				if (failedGeneration === null) {
-					return
+					if (failedGeneration === null) {
+						return
+					}
+
+					gen = failedGeneration
 				}
-
-				gen = failedGeneration
 
 				const advanced = await this.advance(1)
 
@@ -578,9 +821,50 @@ export class Audio {
 			}
 		}
 
+		if (gen !== this.loadGeneration) {
+			return
+		}
+
+		// Set by a lookup for a local track that no load followed.
+		this.state.loading = false
 		this.intendPlaying = false
 
 		this.nativePause()
+		this.reportPassedOver(true)
+	}
+
+	// Moved off the end the queue finished at (a seek here or on the lock screen, or a native play there), the last track
+	// plays on from there and ends again. `endedAt` rather than the duration: a track can end short of the one it reports.
+	private rearmTrackEnd(time?: number): void {
+		if (
+			this.endedAt === null ||
+			this.trackEndHandledGeneration !== this.loadGeneration ||
+			(time !== undefined && !(time < this.endedAt - TRACK_END_STATUS_EPSILON_S))
+		) {
+			return
+		}
+
+		this.trackEndHandledGeneration = -1
+		this.endedAt = null
+	}
+
+	// A start the user asked for. A track the player can't decode is passed over as one it failed on, without its download.
+	private async startAt(queueIndex: number, trigger: LoadTrigger): Promise<void> {
+		this.unplayedInRow = 0
+		this.reportPassedOver(false)
+		this.reportedPassedOver.clear()
+
+		if (!this.passOverUndecodable()) {
+			await this.loadAndPlay(queueIndex, trigger)
+
+			return
+		}
+
+		// The prefetch may be of the track this moves on to.
+		this.supersedeLoad("superseded", this.prefetchUuid ?? undefined)
+		this.trackEndHandledGeneration = -1
+
+		await this.handleTrackEnd(true)
 	}
 
 	// `keepSilentOnFailure`: handleTrackEnd's skip-on-error retry pauses only once it gives up, so a failed
@@ -906,10 +1190,15 @@ export class Audio {
 
 		if (status.playing && !this.intendPlaying) {
 			this.intendPlaying = true
+
+			this.rearmTrackEnd()
 		} else if (definitePause && this.intendPlaying) {
 			this.intendPlaying = false
 
 			this.clearTrackEndWatchdog()
+		} else if (!this.intendPlaying && Number.isFinite(status.duration) && status.duration > 0) {
+			// Sought natively while stopped.
+			this.rearmTrackEnd(status.currentTime)
 		}
 	}
 
@@ -922,6 +1211,7 @@ export class Audio {
 	private supersedeLoad(outcome: LoadOutcome, keepUuid?: string): void {
 		this.loadGeneration++
 		this.trackEndHandledGeneration = this.loadGeneration
+		this.endedAt = null
 
 		if (keepUuid === undefined || this.loadUuid !== keepUuid) {
 			this.loadAbort?.abort()
@@ -1243,31 +1533,33 @@ export class Audio {
 	}
 
 	private peekNextPlayIndex(shuffle: boolean, loopMode: LoopMode): number | null {
-		// The queue index that WILL play after the current track ends, computed without mutating
-		// any playback state. Returns null when there is nothing worth prefetching: an empty
-		// queue, track-loop (same track, already cached), the end of a non-looping queue, or a
-		// shuffle wrap (loop reshuffles unpredictably, so the next track can't be known here).
+		// The queue index that WILL play after the current track ends, past those bound to be passed over,
+		// computed without mutating any playback state. Returns null when there is nothing worth
+		// prefetching: an empty queue, track-loop (same track, already cached), the end of a non-looping
+		// queue, or a shuffle wrap (loop reshuffles unpredictably, so the next track can't be known here).
 		if (this.state.queue.length === 0 || loopMode === "track") {
 			return null
 		}
 
-		if (shuffle) {
-			if (this.shuffleOrder.length !== this.state.queue.length) {
-				return null
+		if (shuffle && this.shuffleOrder.length !== this.state.queue.length) {
+			return null
+		}
+
+		const upcoming = this.restOfPass(shuffle)
+
+		if (!shuffle && loopMode === "queue") {
+			for (let index = 0; index <= this.state.position; index++) {
+				upcoming.push(index)
 			}
-
-			const next = this.shufflePosition + 1
-
-			return next < this.shuffleOrder.length ? (this.shuffleOrder[next] ?? null) : null
 		}
 
-		const next = this.state.position + 1
+		return (
+			upcoming.find(index => {
+				const entry = this.state.queue[index]
 
-		if (next < this.state.queue.length) {
-			return next
-		}
-
-		return loopMode === "queue" ? 0 : null
+				return entry !== undefined && !this.failedUuids.has(entry.item.data.uuid) && !isUndecodable(entry.item)
+			}) ?? null
+		)
 	}
 
 	private async prefetchNextTrack(generation: number): Promise<void> {
@@ -1504,7 +1796,7 @@ export class Audio {
 
 	public async play(trigger: LoadTrigger = "tap"): Promise<void> {
 		if (this.state.queue.length > 0) {
-			await this.loadAndPlay(this.state.position, trigger)
+			await this.startAt(this.state.position, trigger)
 		}
 	}
 
@@ -1525,6 +1817,8 @@ export class Audio {
 		if (this.state.queue.length === 0) {
 			return
 		}
+
+		this.unplayedInRow = 0
 
 		// Paused during a load: the in-flight load plays once it is ready; the muted outgoing track runs
 		// again meanwhile, keeping the session and focus.
@@ -1548,7 +1842,7 @@ export class Audio {
 			this.silenced ||
 			this.playerItem !== this.state.queue[this.state.position]
 		) {
-			this.loadAndPlay(this.state.position, trigger).catch(e =>
+			this.startAt(this.state.position, trigger).catch(e =>
 				logger.error("audio", "loadAndPlay failed from resume", {
 					position: this.state.position,
 					uuid: this.state.queue[this.state.position]?.item.data.uuid,
@@ -1566,7 +1860,7 @@ export class Audio {
 
 	public async next(trigger: LoadTrigger = "next"): Promise<void> {
 		if (await this.advance(1)) {
-			await this.loadAndPlay(this.state.position, trigger)
+			await this.startAt(this.state.position, trigger)
 
 			return
 		}
@@ -1575,7 +1869,7 @@ export class Audio {
 
 		if (loopMode === "queue" && this.state.queue.length > 0) {
 			await this.wrapToStart()
-			await this.loadAndPlay(this.state.position, trigger)
+			await this.startAt(this.state.position, trigger)
 		}
 	}
 
@@ -1592,7 +1886,7 @@ export class Audio {
 		}
 
 		if (await this.advance(-1)) {
-			await this.loadAndPlay(this.state.position, trigger)
+			await this.startAt(this.state.position, trigger)
 
 			return
 		}
@@ -1601,7 +1895,7 @@ export class Audio {
 
 		if (loopMode === "queue" && this.state.queue.length > 0) {
 			await this.wrapToEnd()
-			await this.loadAndPlay(this.state.position, trigger)
+			await this.startAt(this.state.position, trigger)
 
 			return
 		}
@@ -1617,11 +1911,16 @@ export class Audio {
 			return
 		}
 
+		if (!this.intendPlaying) {
+			this.rearmTrackEnd(seconds)
+		}
+
 		await this.player.seekTo(seconds)
 	}
 
 	public async stop(): Promise<void> {
 		this.supersedeLoad("stopped")
+		this.passedOver.clear()
 
 		this.intendPlaying = false
 
@@ -1655,7 +1954,7 @@ export class Audio {
 			}
 		}
 
-		await this.loadAndPlay(index, "tap")
+		await this.startAt(index, "tap")
 	}
 
 	public async setLoopMode(mode: LoopMode): Promise<void> {
@@ -1756,6 +2055,96 @@ export class Audio {
 		return parsePlaylist(parsed)
 	}
 
+	// null: the file's bytes are no playlist.
+	private async downloadPlaylistFile(file: File, signal?: AbortSignal): Promise<Playlist | null> {
+		const { authedSdkClient } = await auth.getSdkClients()
+		// The wrapped abort handle (uniffi, no GC) is freed in finally.
+		const wrappedAbortSignal = signal ? wrapAbortSignalForSdk(signal) : undefined
+
+		try {
+			// The user waits on it: ahead of bulk transfers, outside the files-at-once cap.
+			const bytes = await authedSdkClient.downloadFileToBytes(
+				new AnyFile.File(file),
+				{
+					abortSignal: wrappedAbortSignal,
+					pauseSignal: undefined,
+					interactive: true
+				},
+				toSignalOpts(signal)
+			)
+
+			const parsed = this.parsePlaylistBytes(bytes)
+
+			if (!parsed) {
+				logger.warn("audio", "playlist file failed to parse", { uuid: file.uuid })
+			}
+
+			return parsed
+		} finally {
+			disposeSdkAbortSignal(wrappedAbortSignal)
+		}
+	}
+
+	private async findPlaylistFile(uuid: string, signal?: AbortSignal): Promise<File | undefined> {
+		const { authedSdkClient } = await auth.getSdkClients()
+		const playlistsDir = await this.getPlaylistsDirectory(signal)
+		// Built once instead of per candidate file: the template concat + toLowerCase + trim are pure.
+		const playlistFileName = `${uuid}.json`.toLowerCase().trim()
+		const { files } = await authedSdkClient.listDir(new AnyNormalDir.Dir(playlistsDir), toSignalOpts(signal))
+
+		return files.find(f => f.meta.tag === FileMeta_Tags.Decoded && f.meta.inner[0].name.toLowerCase().trim() === playlistFileName)
+	}
+
+	// In place of the playlist's earlier file, which the new one replaced.
+	private rememberPlaylistFile(fileUuid: string, playlist: Playlist): void {
+		for (const [knownUuid, known] of this.parsedPlaylistFiles) {
+			if (known?.uuid === playlist.uuid) {
+				this.parsedPlaylistFiles.delete(knownUuid)
+			}
+		}
+
+		this.parsedPlaylistFiles.set(fileUuid, playlist)
+	}
+
+	private showPlaylist(playlist: Playlist): void {
+		const now = Date.now()
+		const playlistWithItems = {
+			...playlist,
+			files: playlist.files.map(file => this.playlistFileWithItem(file, now))
+		}
+
+		playlistsQueryUpdate({
+			updater: prev => [...prev.filter(p => p.uuid !== playlist.uuid), playlistWithItems]
+		})
+	}
+
+	private async trackExists(uuid: string, signal?: AbortSignal): Promise<boolean> {
+		if (isTrackFound(uuid)) {
+			return true
+		}
+
+		const { authedSdkClient } = await auth.getSdkClients()
+		const settle = beginTrackCheck(uuid)
+
+		try {
+			const exists = Boolean(await authedSdkClient.getFileOptional(uuid, toSignalOpts(signal)))
+
+			settle(exists)
+
+			return exists
+		} catch (e) {
+			// A transient getFileOptional error is NOT a definitive not-found. Keep the track
+			// (present-unknown) rather than dropping it or feeding the cleanup deletion path — only an
+			// explicit not-found (undefined) removes it.
+			logger.warn("audio", "getFileOptional failed for playlist track; keeping it", {
+				uuid,
+				error: e
+			})
+
+			return true
+		}
+	}
+
 	public async getPlaylists(signal?: AbortSignal): Promise<PlaylistWithItems[]> {
 		const patchedSinceRead = playlistPatchedSinceNow()
 		const { authedSdkClient } = await auth.getSdkClients()
@@ -1767,32 +2156,20 @@ export class Audio {
 
 		// One existence check per track uuid per read: a track shared by several playlists costs one request.
 		const existence = new Map<string, Promise<boolean>>()
+		const parsedPlaylistFiles = new Map<string, Playlist | null>()
 
 		const parsedPlaylists = await Promise.all(
 			playlists.files.map(async file => {
 				// Isolate each playlist. A transient SDK error (network/decrypt/rate-limit) on one
 				// playlist's download must NOT reject Promise.all and collapse the WHOLE playlists screen —
-				// skip just this one and keep the rest. The wrapped abort handle (uniffi, no GC) is freed in
-				// finally — the previously-inline wrap leaked it on every read.
-				const wrappedAbortSignal = signal ? wrapAbortSignalForSdk(signal) : undefined
-
+				// skip just this one and keep the rest.
 				try {
-					// The playlists screen waits on it: ahead of bulk transfers, outside the files-at-once cap.
-					const read = await authedSdkClient.downloadFileToBytes(
-						new AnyFile.File(file),
-						{
-							abortSignal: wrappedAbortSignal,
-							pauseSignal: undefined,
-							interactive: true
-						},
-						toSignalOpts(signal)
-					)
+					const known = this.parsedPlaylistFiles.get(file.uuid)
+					const result = known === undefined ? await this.downloadPlaylistFile(file, signal) : known
 
-					const result = this.parsePlaylistBytes(read)
+					parsedPlaylistFiles.set(file.uuid, result)
 
 					if (!result) {
-						logger.warn("audio", "playlist file failed to parse", { uuid: file.uuid })
-
 						return null
 					}
 
@@ -1805,20 +2182,7 @@ export class Audio {
 								let check = existence.get(file.uuid)
 
 								if (!check) {
-									check = authedSdkClient.getFileOptional(file.uuid, toSignalOpts(signal)).then(
-										found => Boolean(found),
-										e => {
-											// A transient getFileOptional error is NOT a definitive not-found.
-											// Keep the track (present-unknown) rather than dropping it or feeding the
-											// cleanup deletion path — only an explicit not-found (undefined) removes it.
-											logger.warn("audio", "getFileOptional failed for playlist track; keeping it", {
-												uuid: file.uuid,
-												error: e
-											})
-
-											return true
-										}
-									)
+									check = this.trackExists(file.uuid, signal)
 
 									existence.set(file.uuid, check)
 								}
@@ -1838,24 +2202,23 @@ export class Audio {
 						this.playlistCleanupDone.add(result.uuid)
 
 						// Fire-and-forget: don't block the read on cleanup persistence. UI already sees the
-						// filtered list via filesWithItems, so a delayed persist is harmless. Routed through
-						// mutatePlaylist so it serializes with this playlist's other writes — the
-						// playlistCleanupDone guard already caps this to once per playlist per session, so
-						// cleanup uploads stay rare.
-						this.mutatePlaylist({
-							playlist: result,
-							// The copy this read downloaded, not the cached one: that may be a restored row missing
+						// filtered list via filesWithItems, so a delayed persist is harmless. Under the playlist's
+						// write lock like its other writes — the playlistCleanupDone guard already caps this to
+						// once per playlist per session, so cleanup uploads stay rare.
+						this.rewritePlaylist({
+							uuid: result.uuid,
+							// The copy this read got, not the cached one: that may be a restored row missing
 							// tracks added elsewhere since. Unless the playlist was saved here after the read began,
 							// so the cached copy is newer (one with no dead files left skips the upload), or
 							// deleted, so it stays deleted.
-							mutate: current => {
+							next: () => {
 								if (!patchedSinceRead(result.uuid)) {
 									return pruneDeadTracksShared(result, nonExistentFileUuids)
 								}
 
-								return playlistsQueryGet()?.some(p => p.uuid === result.uuid)
-									? pruneDeadTracksShared(current, nonExistentFileUuids)
-									: null
+								const saved = playlistsQueryGet()?.find(p => p.uuid === result.uuid)
+
+								return saved ? pruneDeadTracksShared(saved, nonExistentFileUuids) : null
 							},
 							signal
 						}).catch(e => {
@@ -1883,22 +2246,62 @@ export class Audio {
 					logger.warn("audio", "playlist read failed; skipping it", { uuid: file.uuid, error: e })
 
 					return null
-				} finally {
-					disposeSdkAbortSignal(wrappedAbortSignal)
 				}
 			})
 		)
+
+		// Only what the listing holds, so replaced files drop out, plus what was saved here since it was made.
+		if (!signal?.aborted) {
+			for (const [fileUuid, playlist] of this.parsedPlaylistFiles) {
+				if (playlist && patchedSinceRead(playlist.uuid)) {
+					parsedPlaylistFiles.set(fileUuid, playlist)
+				}
+			}
+
+			this.parsedPlaylistFiles = parsedPlaylistFiles
+		}
 
 		return parsedPlaylists.filter(p => p !== null)
 	}
 
 	/**
-	 * Serializes every whole-file write to a given playlist AND re-reads the freshest copy from the
-	 * query cache as the merge base, so concurrent edits (rename / add / remove / reorder / dead-file
-	 * cleanup) compose instead of clobbering each other's full-file overwrite. Without
-	 * this, two edits that overlap in flight each read the same base and the last upload wins, silently
-	 * dropping the other's change. The mutator receives the freshest playlist and returns the next
-	 * state, or `null` to skip the save entirely (a no-op patch) so we never pay an upload for nothing.
+	 * Serializes every whole-file write to a given playlist, so concurrent edits (rename / add / remove /
+	 * reorder / dead-file cleanup) compose instead of clobbering each other's full-file overwrite. `next`
+	 * runs under the lock and returns the state to save, or `null` to skip the save entirely (a no-op) so
+	 * we never pay an upload for nothing.
+	 */
+	private async rewritePlaylist({
+		uuid,
+		next,
+		signal
+	}: {
+		uuid: string
+		next: () => Playlist | null | Promise<Playlist | null>
+		signal?: AbortSignal
+	}): Promise<void> {
+		const release = await this.playlistWriteMutexes.acquire(uuid)
+
+		try {
+			const playlist = await next()
+
+			if (!playlist) {
+				return
+			}
+
+			await this.savePlaylist({
+				playlist,
+				signal
+			})
+		} finally {
+			release()
+		}
+	}
+
+	/**
+	 * Applies a user edit to what the playlist's file holds NOW. The cached list can be hours old (nothing
+	 * refreshes it while a playlist is open), and saving an edit of that copy would drop the tracks another
+	 * device added since. The file's uuid tells whether it changed, so an edit costs one listing, and a
+	 * download only then. A lookup, download or parse that fails is the edit's failure.
 	 */
 	private async mutatePlaylist({
 		playlist,
@@ -1909,26 +2312,44 @@ export class Audio {
 		mutate: (current: Playlist) => Playlist | null
 		signal?: AbortSignal
 	}): Promise<void> {
-		const uuid = playlist.uuid
-		const release = await this.playlistWriteMutexes.acquire(uuid)
+		await this.rewritePlaylist({
+			uuid: playlist.uuid,
+			next: async () => {
+				const file = await this.findPlaylistFile(playlist.uuid, signal)
 
-		try {
-			// playlistsQueryGet() is the local source of truth the UI renders from; prefer it over the
-			// caller's (possibly stale) snapshot. Fall back to the caller's copy if the cache is cold.
-			const freshest = (playlistsQueryGet()?.find(p => p.uuid === uuid) as Playlist | undefined) ?? playlist
-			const next = mutate(freshest)
+				if (!file) {
+					// Deleted elsewhere: a save would bring it back.
+					playlistsQueryUpdate({
+						updater: prev => prev.filter(p => p.uuid !== playlist.uuid)
+					})
 
-			if (!next) {
-				return
-			}
+					throw new Error(i18n.t("playlist_not_found"))
+				}
 
-			await this.savePlaylist({
-				playlist: next,
-				signal
-			})
-		} finally {
-			release()
-		}
+				const known = this.parsedPlaylistFiles.get(file.uuid)
+				const stored = known === undefined ? await this.downloadPlaylistFile(file, signal) : known
+
+				if (!stored) {
+					throw new Error(i18n.t("error_generic"))
+				}
+
+				// The list leaves out tracks gone from the drive, which the file may still hold.
+				const current = pruneDeadTracksShared(stored, goneTracks()) ?? stored
+				const next = mutate(current)
+
+				if (known === undefined) {
+					this.rememberPlaylistFile(file.uuid, stored)
+
+					// Nothing to save, but the list still shows the older copy.
+					if (!next) {
+						this.showPlaylist(current)
+					}
+				}
+
+				return next
+			},
+			signal
+		})
 	}
 
 	public async savePlaylist({ playlist, signal }: { playlist: Playlist; signal?: AbortSignal }): Promise<void> {
@@ -1950,7 +2371,7 @@ export class Audio {
 		const wrappedAbortSignal = signal ? wrapAbortSignalForSdk(signal) : undefined
 
 		try {
-			await authedSdkClient.uploadFileFromBytes(playlistEncoder.encode(JSON.stringify(playlistToSerialize)).buffer, {
+			const file = await authedSdkClient.uploadFileFromBytes(playlistEncoder.encode(JSON.stringify(playlistToSerialize)).buffer, {
 				fileBuilderParams: {
 					parent: new AnyNormalDir.Dir(playlistsDir),
 					name: `${playlist.uuid}.json`,
@@ -1966,21 +2387,14 @@ export class Audio {
 					interactive: undefined
 				}
 			})
+
+			this.rememberPlaylistFile(file.uuid, playlistToSerialize)
 		} finally {
 			disposeSdkAbortSignal(wrappedAbortSignal)
 		}
 
 		markDirectorySizesStale()
-
-		const now = Date.now()
-		const playlistWithItems = {
-			...playlist,
-			files: playlist.files.map(file => this.playlistFileWithItem(file, now))
-		}
-
-		playlistsQueryUpdate({
-			updater: prev => [...prev.filter(p => p.uuid !== playlist.uuid), playlistWithItems]
-		})
+		this.showPlaylist(playlist)
 	}
 
 	/**
@@ -2113,28 +2527,29 @@ export class Audio {
 	}
 
 	/**
-	 * Moves a track from one index to another within a playlist, applied against the FRESHEST order
+	 * Moves a track to another track's place within a playlist, applied against the FRESHEST order
 	 * so rapid sequential reorders compose instead of overwriting the cloud copy with a stale
-	 * order. Out-of-range indices (the fresh list shrank under us) skip the save.
+	 * order. By uuid: an index counts in the list on screen, which the fresh one can differ from. A track
+	 * no longer in the playlist skips the save.
 	 */
 	public async reorderPlaylistFile({
 		playlist,
-		from,
-		to,
+		movedUuid,
+		targetUuid,
 		signal
 	}: {
 		playlist: Playlist
-		from: number
-		to: number
+		movedUuid: string
+		targetUuid: string
 		signal?: AbortSignal
 	}): Promise<void> {
-		if (from === to) {
+		if (movedUuid === targetUuid) {
 			return
 		}
 
 		await this.mutatePlaylist({
 			playlist,
-			mutate: current => reorderPlaylistFileShared(current, from, to, Date.now()),
+			mutate: current => reorderPlaylistTrackShared(current, movedUuid, targetUuid, Date.now()),
 			signal
 		})
 	}
@@ -2156,17 +2571,7 @@ export class Audio {
 
 		try {
 			const { authedSdkClient } = await auth.getSdkClients()
-			const playlistsDir = await this.getPlaylistsDirectory(signal)
-			// Built once instead of per candidate file: `playlist.uuid` cannot change during the synchronous
-			// find below, and the template concat + toLowerCase + trim are pure.
-			const playlistFileName = `${playlist.uuid}.json`.toLowerCase().trim()
-
-			const file = (
-				await authedSdkClient.listDir(
-					new AnyNormalDir.Dir(playlistsDir),
-					toSignalOpts(signal)
-				)
-			).files.find(f => f.meta.tag === FileMeta_Tags.Decoded && f.meta.inner[0].name.toLowerCase().trim() === playlistFileName)
+			const file = await this.findPlaylistFile(playlist.uuid, signal)
 
 			if (file) {
 				await authedSdkClient.deleteFilePermanently(

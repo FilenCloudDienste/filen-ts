@@ -99,11 +99,13 @@ vi.mock("@/lib/cache", () => ({
 
 vi.mock("@filen/sdk-rs", () => ({}))
 
-import { restoreFileVersion, deleteVersion, deletePermanently, restore } from "@/features/drive/driveTrash"
+import { restoreFileVersion, deleteVersion, deletePermanently, emptyTrash, restore } from "@/features/drive/driveTrash"
 import events from "@/lib/events"
 import useFileVersionsStore from "@/features/drive/store/useFileVersions.store"
 import type { DriveItem } from "@/types"
 import type { FileVersion } from "@filen/sdk-rs"
+import { beginTrackCheck, isTrackFound, resetCheckedTracks } from "@/features/audio/checkedTracks"
+import useSocketStore from "@/stores/useSocket.store"
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -131,7 +133,8 @@ beforeEach(() => {
 			restoreFileVersion: mockRestoreFileVersion,
 			deleteFileVersion: mockDeleteFileVersion,
 			deleteFilePermanently: mockDeleteFilePermanently,
-			deleteDirPermanently: mockDeleteDirPermanently
+			deleteDirPermanently: mockDeleteDirPermanently,
+			emptyTrash: vi.fn(async () => {})
 		}
 	})
 
@@ -354,5 +357,43 @@ describe("directory sizes", () => {
 		await expect(deletePermanently({ item: trashFileItem })).rejects.toThrow("boom")
 
 		expect(mockMarkDirectorySizesStale).not.toHaveBeenCalled()
+	})
+})
+
+// ---------------------------------------------------------------------------
+// Playlist tracks — a permanent deletion here has them checked again, without waiting for its socket event
+// ---------------------------------------------------------------------------
+
+describe("playlist tracks known to be on the drive", () => {
+	beforeEach(() => {
+		useSocketStore.setState({ state: "connected", connectedAt: 1 })
+		resetCheckedTracks()
+
+		for (const uuid of [trashFileItem.data.uuid, "version-1", "other"]) {
+			beginTrackCheck(uuid)(true)
+		}
+	})
+
+	const found = () => [trashFileItem.data.uuid, "version-1", "other"].filter(isTrackFound)
+
+	it("a deleted file or version is checked again", async () => {
+		await deletePermanently({ item: trashFileItem })
+
+		expect(found()).toEqual(["version-1", "other"])
+
+		await deleteVersion({ item: fileItem, version: makeVersion("version-1") })
+
+		expect(found()).toEqual(["other"])
+	})
+
+	it("all are after a directory went or the trash was emptied", async () => {
+		await deletePermanently({ item: trashDirItem })
+
+		expect(found()).toEqual([])
+
+		beginTrackCheck("other")(true)
+		await emptyTrash()
+
+		expect(found()).toEqual([])
 	})
 })

@@ -1,5 +1,5 @@
 import type { AnyFile } from "@filen/sdk-rs"
-import { buildLapShuffleOrder, buildShuffleOrder } from "@/lib/shuffle"
+import { buildLapShuffleOrder, buildShuffleOrder } from "@filen/shared"
 
 // Pure, DOM-free playback+queue logic for the audio module: the shuffle/loop math, next/previous
 // resolution, the smart-previous rule, the replace-queue builder, the bounded auto-skip predicate and
@@ -55,7 +55,7 @@ export interface AdvanceResult {
 	shuffleOrder: number[]
 }
 
-export { buildLapShuffleOrder, buildShuffleOrder } from "@/lib/shuffle"
+export { buildLapShuffleOrder, buildShuffleOrder } from "@filen/shared"
 
 // Resolves the current shuffle order against the queue, rebuilding it anchored at the current index if
 // it is stale (wrong length, or the current index isn't in it — e.g. the queue changed underneath a

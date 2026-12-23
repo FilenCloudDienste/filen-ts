@@ -18,6 +18,7 @@ import { upsertItem } from "@filen/shared"
 import useFileVersionsStore from "@/features/drive/store/useFileVersions.store"
 import cache from "@/lib/cache"
 import events from "@/lib/events"
+import { forgetFoundTracks } from "@/features/audio/checkedTracks"
 
 export async function deletePermanently({ item }: { item: DriveItem }) {
 	if (item.type !== "directory" && item.type !== "file") {
@@ -34,6 +35,8 @@ export async function deletePermanently({ item }: { item: DriveItem }) {
 	}
 
 	cache.forgetItem(item.data.uuid)
+	// A directory takes files with it that nothing names.
+	forgetFoundTracks(item.type === "file" ? item.data.uuid : undefined)
 	markDirectorySizesStale()
 
 	// Always remove from the trash listing — trash items carry `parent = Trash`
@@ -150,6 +153,8 @@ export async function emptyTrash() {
 
 	await authedSdkClient.emptyTrash()
 
+	forgetFoundTracks()
+
 	// Forget every previously-trashed item so cache.uuidToAnyDriveItem doesn't
 	// retain zombies. Read the trash listing before clearing it.
 	const trashed = driveItemsQueryGet({
@@ -227,6 +232,8 @@ export async function deleteVersion({ item, version }: { item: DriveItem; versio
 	const { authedSdkClient } = await auth.getSdkClients()
 
 	await authedSdkClient.deleteFileVersion(version)
+
+	forgetFoundTracks(version.uuid)
 
 	driveItemVersionsQueryUpdate({
 		params: {

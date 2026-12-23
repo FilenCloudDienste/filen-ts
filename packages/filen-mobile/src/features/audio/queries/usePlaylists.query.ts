@@ -7,9 +7,9 @@ import { type DriveItem } from "@/types"
 
 export const BASE_QUERY_KEY = "usePlaylistsQuery"
 
-// A read is 3 listDirs, one download per playlist and one existence check per track, and no socket
-// covers playlists, so a mount rereads only once the list is a minute old or the drive changed
-// since (a deleted track must drop out). Local edits patch the cache; pull-to-refresh always reads.
+// A read is 3 listDirs, one download per playlist that changed and one existence check per track not yet found over this
+// socket connection, and no socket covers playlists, so a mount rereads only once the list is a minute old or the drive
+// changed since (a deleted track must drop out). Local edits patch the cache; pull-to-refresh always reads.
 const PLAYLISTS_STALE_TIME = 60 * 1000
 
 type Playlists = Awaited<ReturnType<typeof audio.getPlaylists>>

@@ -5,6 +5,7 @@
 //   - cannotDecryptScreen.tsx (decryption-failure body copy)
 //   - offlineBanner.tsx     (offline / back-online indicator)
 //   - textEditor/richText/toolbar.tsx (link editor prompts + format menu labels)
+//   - features/audio/components/passedOverNotice.tsx (tracks the player could not play)
 // Shared keys (cancel, close, open, edit, remove, later, ok) live in common.ts and must not be
 // redefined here.
 export const misc = {
@@ -113,5 +114,19 @@ export const misc = {
 	/** Toast shown when a home screen shortcut was tapped while a text file has unsaved edits, which it would have to close */
 	home_screen_unsaved_edits: "Save or discard your changes to open the shortcut",
 	/** Error shown when a home screen shortcut's item is not on the device and the device is offline */
-	home_screen_item_offline: "Connect to the internet to open this item"
+	home_screen_item_offline: "Connect to the internet to open this item",
+
+	// ── Audio player notice (features/audio/components/passedOverNotice.tsx) ──
+	/** Toast: the player skipped one track the device can't play; {{name}} is its file name */
+	audio_track_skipped: "Skipped {{name}}. This device can't play it.",
+	/** Toast: the player skipped several tracks the device can't play; {{count}} is how many */
+	audio_tracks_skipped_one: "Skipped {{count}} track. This device can't play it.",
+	/** Plural form of audio_tracks_skipped_one */
+	audio_tracks_skipped_other: "Skipped {{count}} tracks. This device can't play them.",
+	/** Toast: playback stopped at a track the device can't play; {{name}} is its file name */
+	audio_track_unplayable: "This device can't play {{name}}.",
+	/** Toast: playback stopped because the device can't play the last {{count}} tracks */
+	audio_tracks_unplayable_one: "This device can't play {{count}} track.",
+	/** Plural form of audio_tracks_unplayable_one */
+	audio_tracks_unplayable_other: "This device can't play {{count}} tracks."
 } as const

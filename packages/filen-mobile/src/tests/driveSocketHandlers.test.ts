@@ -136,6 +136,22 @@ import { DriveEvent_Tags, AnyNormalDir_Tags, NonRootItem_Tags, SocketEvent_Tags 
 import logger from "@/lib/logger"
 import events from "@/lib/events"
 import { socketEvent } from "@/tests/fixtures/socketEvents"
+import { beginTrackCheck, isTrackFound, resetCheckedTracks } from "@/features/audio/checkedTracks"
+import useSocketStore from "@/stores/useSocket.store"
+
+// Whether playlist reads still trust that the tracks named were found on the drive.
+function foundTracks(...uuids: string[]): string[] {
+	return uuids.filter(isTrackFound)
+}
+
+function findTracks(...uuids: string[]): void {
+	useSocketStore.setState({ state: "connected", connectedAt: 1 })
+	resetCheckedTracks()
+
+	for (const uuid of uuids) {
+		beginTrackCheck(uuid)(true)
+	}
+}
 
 // Collects one app event's payloads for the length of `run`.
 async function collect(name: "driveItemUpdated" | "driveFileGone", run: () => Promise<void>): Promise<unknown[]> {
@@ -1542,6 +1558,41 @@ describe("handleDriveEvent — drive socket handler", () => {
 			handleDriveMalformedEvent()
 
 			expect(mockClearDotFilenDirectoryMemo).toHaveBeenCalledOnce()
+		})
+	})
+
+	describe("playlist tracks known to be on the drive", () => {
+		beforeEach(() => {
+			findTracks("track-1", "track-2")
+		})
+
+		it("a file deleted for good is checked again, the others are not", async () => {
+			await handleDriveEvent({ event: makeFileDeletedPermanentEvent("track-1") })
+
+			expect(foundTracks("track-1", "track-2")).toEqual(["track-2"])
+		})
+
+		it.each([
+			["FolderDeletedPermanent", makeFolderDeletedPermanentEvent("dir-1")],
+			["TrashEmpty", makeTrashEmptyEvent()],
+			["DeleteAll", makeEvent(DriveEvent_Tags.DeleteAll, {})],
+			["DeleteVersioned", makeEvent(DriveEvent_Tags.DeleteVersioned, {})]
+		])("%s names no file, so all are checked again", async (_name, event) => {
+			await handleDriveEvent({ event })
+
+			expect(foundTracks("track-1", "track-2")).toEqual([])
+		})
+
+		it("a drive event the SDK could not read has all checked again", () => {
+			handleDriveMalformedEvent()
+
+			expect(foundTracks("track-1", "track-2")).toEqual([])
+		})
+
+		it("a trashed file is still on the drive", async () => {
+			await handleDriveEvent({ event: makeFileTrashEvent("track-1") })
+
+			expect(foundTracks("track-1", "track-2")).toEqual(["track-1", "track-2"])
 		})
 	})
 

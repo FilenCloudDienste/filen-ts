@@ -63,8 +63,13 @@ vi.mock("@/features/audio/queries/useCachedAudioMetadata.query", () => ({
 }))
 
 vi.mock("@/lib/previewType", () => ({
-	extnameOf: (name: string) => (name.lastIndexOf(".") > 0 ? name.slice(name.lastIndexOf(".")) : "")
+	extnameOf: (name: string) => (name.lastIndexOf(".") > 0 ? name.slice(name.lastIndexOf(".")) : ""),
+	fileTypeExtension: (name: string) => name.slice(name.lastIndexOf(".") + 1).toLowerCase()
 }))
+
+vi.mock("@/lib/fileCache", () => ({ default: { has: vi.fn(async () => false) } }))
+vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
+vi.mock("@/lib/reachability", () => ({ default: { getInterfaceConnected: () => null } }))
 
 vi.mock("@/features/settings/transferConfig", () => ({
 	TRANSFER_PERFORMANCE_PRESET_SECURE_STORE_KEY: "transfers.performancePreset",

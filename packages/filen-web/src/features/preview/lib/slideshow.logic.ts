@@ -1,8 +1,7 @@
-import type { FileVerdict } from "@filen/shared"
+import { buildLapShuffleOrder, buildShuffleOrder, type FileVerdict } from "@filen/shared"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { previewType } from "@/features/drive/lib/preview.logic"
 import { isPhotoItem } from "@/features/photos/lib/predicate"
-import { buildLapShuffleOrder, buildShuffleOrder } from "@/lib/shuffle"
 
 // Pure order and dwell rules of the preview slideshow: which items take part, in which order, and when
 // a slide is due. No DOM, no timers, no store.

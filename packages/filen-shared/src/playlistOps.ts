@@ -66,6 +66,17 @@ export function reorderPlaylistFile(current: Playlist, from: number, to: number,
 	return { ...current, files, updated: now }
 }
 
+// reorderPlaylistFile by uuid: the moved track lands where the target track is in `current`, whatever indices the
+// caller's older snapshot had for either. A track gone from `current` is a no-op.
+export function reorderPlaylistTrack(current: Playlist, movedUuid: string, targetUuid: string, now: number): Playlist | null {
+	return reorderPlaylistFile(
+		current,
+		current.files.findIndex(file => file.uuid === movedUuid),
+		current.files.findIndex(file => file.uuid === targetUuid),
+		now
+	)
+}
+
 // Drops every file whose uuid is in `deadUuids` (the drive-side existence check came back negative).
 // Separated from removeTracksFromPlaylist only so the dead-track-prune call site never has to build a
 // throwaway array just to reuse the same filter — the semantics are identical. Deliberately does NOT

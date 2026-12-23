@@ -11,6 +11,7 @@ import { markDirectorySizesStale } from "@/features/drive/queries/useDirectorySi
 import { driveItemsQueryInvalidateAfterDeleteAll } from "@/features/drive/queries/useDriveItems.query"
 import { clearClipboardAfterDeleteAll } from "@/features/drive/clipboardFollow"
 import { clearDotFilenDirectoryMemo } from "@/lib/dotFilenDirectory"
+import { forgetFoundTracks } from "@/features/audio/checkedTracks"
 import { router } from "@/lib/router"
 import { serialize } from "@/lib/serializer"
 import { shareTmpFile } from "@/lib/share"
@@ -84,6 +85,7 @@ export function buildDangerZoneButtons({
 					const { authedSdkClient } = await auth.getSdkClients()
 
 					await authedSdkClient.deleteAllVersions()
+					forgetFoundTracks()
 					markDirectorySizesStale()
 					await accountQuery.refetch()
 				})
@@ -142,6 +144,7 @@ export function buildDangerZoneButtons({
 					const { authedSdkClient } = await auth.getSdkClients()
 
 					await authedSdkClient.deleteAllItems()
+					forgetFoundTracks()
 					markDirectorySizesStale()
 					// The socket echo does the same, but not while the socket is down.
 					driveItemsQueryInvalidateAfterDeleteAll()

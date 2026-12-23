@@ -11,7 +11,7 @@ import {
 	pruneDeadTracks as pruneDeadTracksPure,
 	removeTracksFromPlaylist as removeTracksPure,
 	renamePlaylist as renamePlaylistPure,
-	reorderPlaylistFile as reorderPure
+	reorderPlaylistTrack as reorderPure
 } from "@filen/shared"
 import type { DriveEvent, File as SdkFile, FileEncryptionVersion, UuidStr } from "@filen/sdk-rs"
 import { sdkApi } from "@/lib/sdk/client"
@@ -497,12 +497,7 @@ export function removeTracksFromPlaylistAction(playlist: Playlist, uuids: string
 // applies to the freshest copy after waiting on the write lock, which an earlier edit may have
 // reordered. `targetUuid` is the track whose slot the moved one takes.
 export function reorderPlaylistFileAction(playlist: Playlist, movedUuid: string, targetUuid: string): Promise<Playlist | null> {
-	return mutatePlaylist(playlist.uuid, playlist, current => {
-		const from = current.files.findIndex(file => file.uuid === movedUuid)
-		const to = current.files.findIndex(file => file.uuid === targetUuid)
-
-		return from === -1 || to === -1 ? null : reorderPure(current, from, to, Date.now())
-	})
+	return mutatePlaylist(playlist.uuid, playlist, current => reorderPure(current, movedUuid, targetUuid, Date.now()))
 }
 
 // Deletes the playlist's own `${uuid}.json` file from the Playlists directory. Re-lists rather than

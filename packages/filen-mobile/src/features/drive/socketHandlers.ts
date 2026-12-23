@@ -26,6 +26,7 @@ import {
 import logger from "@/lib/logger"
 import events from "@/lib/events"
 import { clearDotFilenDirectoryMemo } from "@/lib/dotFilenDirectory"
+import { forgetFoundTracks } from "@/features/audio/checkedTracks"
 
 export type DriveSocketEvent = Extract<SocketEvent, { tag: typeof SocketEvent_Tags.Drive }>
 
@@ -52,10 +53,19 @@ const FOLDER_STRUCTURE_TAGS = new Set<DriveEvent_Tags>([
 	DriveEvent_Tags.DeleteAll
 ])
 
+// Permanent deletions that don't name every file they took.
+const UNNAMED_DELETION_TAGS = new Set<DriveEvent_Tags>([
+	DriveEvent_Tags.FolderDeletedPermanent,
+	DriveEvent_Tags.TrashEmpty,
+	DriveEvent_Tags.DeleteAll,
+	DriveEvent_Tags.DeleteVersioned
+])
+
 // A drive event the SDK couldn't read (SocketEvent_Tags.DriveMalformed): some change happened that no
 // listing got, so every listing reads again on its next mount.
 export function handleDriveMalformedEvent(): void {
 	clearDotFilenDirectoryMemo()
+	forgetFoundTracks()
 	driveItemsQueryMarkAllStale()
 	// An open editor, too, can no longer take its file for current: its next save checks.
 	events.emit("driveChangesMissed")
@@ -118,6 +128,10 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 
 	if (FOLDER_STRUCTURE_TAGS.has(eventTag)) {
 		clearDotFilenDirectoryMemo()
+	}
+
+	if (UNNAMED_DELETION_TAGS.has(eventTag)) {
+		forgetFoundTracks()
 	}
 
 	if (!BATCHED_CREATE_TAGS.has(eventTag)) {
@@ -220,6 +234,7 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 
 			leaveListings(inner.uuid, fromCache ? unwrapParentUuid(fromCache.parent) : null)
 			cache.forgetItem(inner.uuid)
+			forgetFoundTracks(inner.uuid)
 
 			// Without a stableUuid only an old version went, not the file.
 			if (inner.stableUuid) {

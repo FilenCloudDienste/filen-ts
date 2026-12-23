@@ -22,7 +22,8 @@ import {
 	buildPlaylistMenuButtons,
 	addTracksToPlaylistFlow
 } from "@/features/audio/components/playlistMenuButtons"
-import { driveItemDisplayName } from "@/lib/decryption"
+import { cachedAudioMetadataQueryGet } from "@/features/audio/queries/useCachedAudioMetadata.query"
+import { trackMatchesSearch } from "@/features/audio/utils"
 import logger from "@/lib/logger"
 
 const clearSelectedTracks = () => usePlaylistTracksStore.getState().clearSelectedTracks()
@@ -109,7 +110,7 @@ export function Playlist() {
 
 		const normalized = searchQuery.trim().toLowerCase()
 
-		return playlist.files.filter(track => driveItemDisplayName(track.item).toLowerCase().includes(normalized))
+		return playlist.files.filter(track => trackMatchesSearch(track.item, normalized, cachedAudioMetadataQueryGet))
 	})()
 
 	const baseRightMenuButtons = tracksInSelectionMode ? buildSelectionMenuButtons({ t, playlist, selectedTracks, visibleTracks }) : []
@@ -155,14 +156,21 @@ export function Playlist() {
 						flex: 1
 					}}
 					onReorder={async ({ from, to }) => {
+						const moved = visibleTracks[from]
+						const target = visibleTracks[to]
+
+						if (!moved || !target) {
+							return
+						}
+
 						const result = await runWithLoading(async () => {
 							// reorderPlaylistFile applies the move against the FRESHEST order under a per-playlist
 							// write lock, so rapid sequential reorders compose instead of overwriting the cloud
 							// copy with a stale order captured in this handler's render snapshot.
 							await audio.reorderPlaylistFile({
 								playlist,
-								from,
-								to
+								movedUuid: moved.uuid,
+								targetUuid: target.uuid
 							})
 						})
 

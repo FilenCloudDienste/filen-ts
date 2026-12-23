@@ -112,7 +112,11 @@ const INTENTIONAL_PLURAL_KEYS = new Set([
 	"relative_hours_ago_one",
 	"relative_hours_ago_other",
 	"relative_days_ago_one",
-	"relative_days_ago_other"
+	"relative_days_ago_other",
+	"audio_tracks_skipped_one",
+	"audio_tracks_skipped_other",
+	"audio_tracks_unplayable_one",
+	"audio_tracks_unplayable_other"
 ])
 
 describe("auth catalog", () => {

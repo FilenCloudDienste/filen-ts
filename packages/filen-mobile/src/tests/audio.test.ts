@@ -109,7 +109,7 @@ vi.mock("@/lib/secureStore", () => ({
 const mockSdkClient = {
 	listDir: vi.fn(),
 	downloadFileToBytes: vi.fn(),
-	uploadFileFromBytes: vi.fn().mockResolvedValue(undefined),
+	uploadFileFromBytes: vi.fn().mockResolvedValue({ uuid: "uploaded-file" }),
 	deleteFilePermanently: vi.fn().mockResolvedValue(undefined),
 	getFileOptional: vi.fn()
 }
@@ -133,7 +133,16 @@ vi.mock("@/lib/cache", () => ({
 }))
 
 vi.mock("@/lib/fileCache", () => ({
-	default: { getCachedUri: vi.fn().mockResolvedValue(null) }
+	default: { getCachedUri: vi.fn().mockResolvedValue(null), has: vi.fn(async () => false) }
+}))
+
+vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
+
+// What NetInfo says of the interface: null (not told yet) and true are online.
+const network = vi.hoisted(() => ({ connected: null as boolean | null }))
+
+vi.mock("@/lib/reachability", () => ({
+	default: { getInterfaceConnected: () => network.connected }
 }))
 
 vi.mock("@tanstack/react-query", () => ({
@@ -161,7 +170,8 @@ vi.mock("@/features/audio/queries/useCachedAudioMetadata.query", () => ({
 }))
 
 vi.mock("@/lib/previewType", () => ({
-	extnameOf: (name: string) => (name.lastIndexOf(".") > 0 ? name.slice(name.lastIndexOf(".")) : "")
+	extnameOf: (name: string) => (name.lastIndexOf(".") > 0 ? name.slice(name.lastIndexOf(".")) : ""),
+	fileTypeExtension: (name: string) => name.slice(name.lastIndexOf(".") + 1).toLowerCase()
 }))
 
 vi.mock("@/features/settings/transferConfig", () => ({
@@ -222,6 +232,9 @@ import logger from "@/lib/logger"
 import { cachedAudioMetadataQuerySet } from "@/features/audio/queries/useCachedAudioMetadata.query"
 import { playlistsQueryUpdate } from "@/features/audio/queries/usePlaylists.query"
 import { driveFileItem } from "@/tests/fixtures/driveItems"
+import fileCache from "@/lib/fileCache"
+import useSocketStore from "@/stores/useSocket.store"
+import { forgetFoundTracks, resetCheckedTracks } from "@/features/audio/checkedTracks"
 
 // ──────────────────────────────────────────────
 // Helpers
@@ -287,12 +300,15 @@ beforeEach(() => {
 
 	mockSdkClient.listDir.mockReset()
 	mockSdkClient.downloadFileToBytes.mockReset()
-	mockSdkClient.uploadFileFromBytes.mockReset().mockResolvedValue(undefined)
+	mockSdkClient.uploadFileFromBytes.mockReset().mockResolvedValue({ uuid: "uploaded-file" })
 	mockSdkClient.deleteFilePermanently.mockReset().mockResolvedValue(undefined)
 	mockSdkClient.getFileOptional.mockReset()
 
 	playlistsCache.current = []
 	patchedSinceRead.uuids.clear()
+	network.connected = null
+	useSocketStore.setState({ state: "disconnected", connectedAt: 0, disconnectedAt: 0 })
+	resetCheckedTracks()
 })
 
 afterEach(() => {
@@ -2324,6 +2340,181 @@ describe("Audio", () => {
 		})
 	})
 
+	describe("getPlaylists — reuse between reads", () => {
+		const row = (uuid: string, trackUuids: string[]) => ({
+			uuid,
+			name: uuid,
+			created: 0,
+			updated: 0,
+			files: trackUuids.map(trackUuid => ({
+				uuid: trackUuid,
+				name: `${trackUuid}.mp3`,
+				mime: "audio/mpeg",
+				size: 100,
+				bucket: "b",
+				key: "k",
+				version: 2,
+				chunks: 1,
+				region: "r",
+				playlist: uuid
+			}))
+		})
+
+		// The drive files of the Playlists directory by uuid, and the tracks still on the drive.
+		let cloud: Record<string, ReturnType<typeof row>>
+		let onDrive: Set<string>
+
+		beforeEach(() => {
+			cloud = { "file-1": row("p1", ["a", "shared"]), "file-2": row("p2", ["b", "shared"]) }
+			onDrive = new Set(["a", "b", "shared"])
+
+			mockSdkClient.listDir.mockImplementation(async () => ({
+				dirs: [],
+				files: Object.entries(cloud).map(([uuid, playlist]) => ({
+					uuid,
+					meta: { tag: "Decoded", inner: [{ name: `${playlist.uuid}.json` }] }
+				}))
+			}))
+			mockSdkClient.downloadFileToBytes.mockImplementation(async (file: { inner: { uuid: string } }) =>
+				Buffer.from(JSON.stringify(cloud[file.inner.uuid]), "utf-8")
+			)
+			mockSdkClient.getFileOptional.mockImplementation(async (uuid: string) => (onDrive.has(uuid) ? { uuid } : undefined))
+			useSocketStore.setState({ state: "connected", connectedAt: 1000 })
+		})
+
+		const downloads = () => mockSdkClient.downloadFileToBytes.mock.calls.map(call => (call[0] as { inner: { uuid: string } }).inner.uuid)
+		const checks = () => mockSdkClient.getFileOptional.mock.calls.map(call => call[0] as string).sort()
+		const listed = (playlists: { files: { uuid: string }[] }[]) => playlists.map(p => p.files.map(f => f.uuid))
+
+		it("a second read of unchanged playlists downloads and checks nothing", async () => {
+			const { audio } = await createAudio()
+			const first = await audio.getPlaylists()
+
+			mockSdkClient.downloadFileToBytes.mockClear()
+			mockSdkClient.getFileOptional.mockClear()
+
+			const second = await audio.getPlaylists()
+
+			expect(downloads()).toEqual([])
+			expect(checks()).toEqual([])
+			expect(listed(second)).toEqual(listed(first))
+		})
+
+		it("downloads only a playlist whose file changed and checks only its new track", async () => {
+			const { audio } = await createAudio()
+
+			await audio.getPlaylists()
+
+			mockSdkClient.downloadFileToBytes.mockClear()
+			mockSdkClient.getFileOptional.mockClear()
+			delete cloud["file-2"]
+			cloud["file-3"] = row("p2", ["b", "shared", "new"])
+			onDrive.add("new")
+
+			const second = await audio.getPlaylists()
+
+			expect(downloads()).toEqual(["file-3"])
+			expect(checks()).toEqual(["new"])
+			expect(listed(second)).toEqual([
+				["a", "shared"],
+				["b", "shared", "new"]
+			])
+		})
+
+		it("retries a playlist whose download failed", async () => {
+			const { audio } = await createAudio()
+
+			mockSdkClient.downloadFileToBytes.mockRejectedValueOnce(new Error("network timeout"))
+
+			expect(await audio.getPlaylists()).toHaveLength(1)
+			expect(await audio.getPlaylists()).toHaveLength(2)
+		})
+
+		it("keeps nothing of a read cancelled under way", async () => {
+			const { audio } = await createAudio()
+			const read = new AbortController()
+
+			mockSdkClient.getFileOptional.mockImplementationOnce(async (uuid: string) => {
+				read.abort()
+
+				return { uuid }
+			})
+
+			await audio.getPlaylists(read.signal)
+
+			mockSdkClient.downloadFileToBytes.mockClear()
+			await audio.getPlaylists()
+
+			expect(downloads().sort()).toEqual(["file-1", "file-2"])
+		})
+
+		it("checks a track again after a failed check", async () => {
+			const { audio } = await createAudio()
+
+			mockSdkClient.getFileOptional.mockImplementation(async (uuid: string) => {
+				if (uuid === "shared") {
+					throw new Error("decrypt blip")
+				}
+
+				return { uuid }
+			})
+
+			await audio.getPlaylists()
+			mockSdkClient.getFileOptional.mockClear()
+			await audio.getPlaylists()
+
+			expect(checks()).toEqual(["shared"])
+		})
+
+		it("drops a track deleted for good, named or not", async () => {
+			const { audio } = await createAudio()
+
+			await audio.getPlaylists()
+			mockSdkClient.getFileOptional.mockClear()
+
+			onDrive.delete("shared")
+			forgetFoundTracks("shared")
+
+			expect(listed(await audio.getPlaylists())).toEqual([["a"], ["b"]])
+			expect(checks()).toEqual(["shared"])
+
+			mockSdkClient.getFileOptional.mockClear()
+			onDrive.delete("a")
+			forgetFoundTracks()
+
+			expect(listed(await audio.getPlaylists())).toEqual([[], ["b"]])
+			expect(checks()).toEqual(["a", "b", "shared"])
+		})
+
+		it("doesn't keep an answer a deletion overtook", async () => {
+			const { audio } = await createAudio()
+
+			mockSdkClient.getFileOptional.mockImplementationOnce(async (uuid: string) => {
+				// The server answered before the deletion the socket reports meanwhile.
+				forgetFoundTracks(uuid)
+
+				return { uuid }
+			})
+
+			await audio.getPlaylists()
+			mockSdkClient.getFileOptional.mockClear()
+			await audio.getPlaylists()
+
+			expect(checks()).toHaveLength(1)
+		})
+
+		it("checks every track again once the socket was down", async () => {
+			const { audio } = await createAudio()
+
+			await audio.getPlaylists()
+			mockSdkClient.getFileOptional.mockClear()
+			useSocketStore.setState({ state: "connected", connectedAt: 2000 })
+			await audio.getPlaylists()
+
+			expect(checks()).toEqual(["a", "b", "shared"])
+		})
+	})
+
 	describe("getPlaylists (rewrite-on-load)", () => {
 		const setupCleanupScenario = () => {
 			const playlistWithMissingFile = {
@@ -3575,16 +3766,20 @@ describe("Audio", () => {
 	// ──────────────────────────────────────────────────────────────────────────
 
 	describe("addFilesToPlaylist", () => {
+		// The playlist's file in the cloud: the last one a test made.
+		let stored: unknown = null
+
 		function setupPlaylistsDirForSave() {
 			mockSdkClient.listDir.mockImplementation(async () => ({
 				dirs: [],
-				files: []
+				files: [{ uuid: "pl-test-file", meta: { tag: "Decoded", inner: [{ name: "pl-test.json" }] } }]
 			}))
-			mockSdkClient.uploadFileFromBytes.mockReset().mockResolvedValue(undefined)
+			mockSdkClient.downloadFileToBytes.mockImplementation(async () => Buffer.from(JSON.stringify(stored), "utf-8"))
+			mockSdkClient.uploadFileFromBytes.mockReset().mockResolvedValue({ uuid: "uploaded-file" })
 		}
 
 		function makePlaylist(extraUuids: string[] = []) {
-			return {
+			const playlist = {
 				uuid: "pl-test",
 				name: "Test Playlist",
 				created: Date.now(),
@@ -3602,6 +3797,10 @@ describe("Audio", () => {
 					playlist: "pl-test"
 				}))
 			}
+
+			stored = playlist
+
+			return playlist
 		}
 
 		function makeDriveItem(
@@ -3787,6 +3986,8 @@ describe("Audio", () => {
 			const staleUpdated = 1000
 			const playlist = { ...makePlaylist(), updated: staleUpdated }
 
+			stored = playlist
+
 			await audio.addFilesToPlaylist({
 				playlist,
 				items: [makeDriveItem("bump-me")]
@@ -3823,11 +4024,21 @@ describe("Audio", () => {
 	// ──────────────────────────────────────────────────────────────────────────
 
 	describe("playlist mutation freshness + serialization", () => {
+		// The cloud holds what the cached rows do, each version under a file uuid of its own.
 		function setupPlaylistsDir() {
+			const cloudFiles = () =>
+				(playlistsCache.current as { uuid: string }[]).map(row => ({
+					uuid: JSON.stringify(row, (key, value) => (key === "item" ? undefined : value)),
+					meta: { tag: "Decoded", inner: [{ name: `${row.uuid}.json` }] }
+				}))
+
 			mockSdkClient.listDir.mockImplementation(async () => ({
 				dirs: [],
-				files: []
+				files: cloudFiles()
 			}))
+			mockSdkClient.downloadFileToBytes.mockImplementation(async (cloudFile: { inner: { uuid: string } }) =>
+				Buffer.from(cloudFile.inner.uuid, "utf-8")
+			)
 		}
 
 		function file(uuid: string, name: string = `${uuid}.mp3`) {
@@ -3947,8 +4158,8 @@ describe("Audio", () => {
 
 			mockSdkClient.uploadFileFromBytes.mockImplementation(
 				() =>
-					new Promise<void>(resolve => {
-						gates.push(resolve)
+					new Promise(resolve => {
+						gates.push(() => resolve({ uuid: `gated-${gates.length}` }))
 					})
 			)
 
@@ -3996,14 +4207,127 @@ describe("Audio", () => {
 			// Freshest = [a, b, c]; caller's snapshot is stale [c, b, a].
 			playlistsCache.current = [makePlaylist("pl1", [file("a"), file("b"), file("c")])]
 
-			// Move index 0 → index 2 against the FRESH list: [a,b,c] → [b,c,a].
+			// Move a to where c is in the FRESH list: [a,b,c] → [b,c,a].
 			await audio.reorderPlaylistFile({
 				playlist: makePlaylist("pl1", [file("c"), file("b"), file("a")]),
-				from: 0,
-				to: 2
+				movedUuid: "a",
+				targetUuid: "c"
 			})
 
 			expect(savedPlaylist()?.files.map(f => f.uuid)).toEqual(["b", "c", "a"])
+		})
+
+		describe("edits of a playlist another device changed", () => {
+			const edits: Record<string, { run: (audio: AudioTestContext["audio"], shown: ReturnType<typeof makePlaylist>) => Promise<unknown>; saved: string[] }> = {
+				add: { run: (audio, shown) => audio.addTracksToPlaylist({ playlist: shown, tracks: [file("n")] }), saved: ["a", "b", "c", "d", "n"] },
+				remove: { run: (audio, shown) => audio.removeFilesFromPlaylist({ playlist: shown, uuids: ["a"] }), saved: ["b", "c", "d"] },
+				reorder: {
+					run: (audio, shown) => audio.reorderPlaylistFile({ playlist: shown, movedUuid: "b", targetUuid: "a" }),
+					saved: ["b", "a", "c", "d"]
+				},
+				rename: { run: (audio, shown) => audio.renamePlaylist({ playlist: shown, name: "new" }), saved: ["a", "b", "c", "d"] }
+			}
+
+			// The phone shows [a, b]; the cloud file holds [a, b, c, d].
+			function setupStaleRow() {
+				const shown = makePlaylist("pl1", [file("a"), file("b")])
+
+				playlistsCache.current = [shown]
+				mockSdkClient.listDir.mockImplementation(async () => ({
+					dirs: [],
+					files: [{ uuid: "remote-file", meta: { tag: "Decoded", inner: [{ name: "pl1.json" }] } }]
+				}))
+				mockSdkClient.downloadFileToBytes.mockImplementation(async () =>
+					Buffer.from(JSON.stringify(makePlaylist("pl1", [file("a"), file("b"), file("c"), file("d")])), "utf-8")
+				)
+
+				return shown
+			}
+
+			it.each(Object.keys(edits))("%s keeps the tracks added elsewhere", async name => {
+				const { audio } = await createAudio()
+
+				await edits[name]?.run(audio, setupStaleRow())
+
+				const uploaded = JSON.parse(Buffer.from(mockSdkClient.uploadFileFromBytes.mock.calls[0]?.[0] as ArrayBuffer).toString("utf-8")) as {
+					files: { uuid: string }[]
+				}
+
+				expect(uploaded.files.map(f => f.uuid)).toEqual(edits[name]?.saved)
+				expect(savedPlaylist()?.files.map(f => f.uuid)).toEqual(edits[name]?.saved)
+			})
+
+			it("downloads nothing while the file is the one it last read or wrote", async () => {
+				const { audio } = await createAudio()
+				const shown = setupStaleRow()
+
+				await audio.renamePlaylist({ playlist: shown, name: "one" })
+
+				expect(mockSdkClient.downloadFileToBytes).toHaveBeenCalledTimes(1)
+
+				mockSdkClient.listDir.mockImplementation(async () => ({
+					dirs: [],
+					files: [{ uuid: "uploaded-file", meta: { tag: "Decoded", inner: [{ name: "pl1.json" }] } }]
+				}))
+
+				await audio.removeFilesFromPlaylist({ playlist: shown, uuids: ["a"] })
+
+				expect(mockSdkClient.downloadFileToBytes).toHaveBeenCalledTimes(1)
+				expect(savedPlaylist()?.name).toBe("one")
+				expect(savedPlaylist()?.files.map(f => f.uuid)).toEqual(["b", "c", "d"])
+			})
+
+			it("shows the newer copy when the edit turns out to change nothing", async () => {
+				const { audio } = await createAudio()
+
+				await audio.removeFilesFromPlaylist({ playlist: setupStaleRow(), uuids: ["gone-already"] })
+
+				expect(mockSdkClient.uploadFileFromBytes).not.toHaveBeenCalled()
+				expect(savedPlaylist()?.files.map(f => f.uuid)).toEqual(["a", "b", "c", "d"])
+			})
+
+			it("fails, and never saves the shown copy, when the file can't be looked up, read or parsed", async () => {
+				const { audio } = await createAudio()
+				const shown = setupStaleRow()
+
+				mockSdkClient.listDir.mockRejectedValueOnce(new Error("lookup failed"))
+				await expect(audio.renamePlaylist({ playlist: shown, name: "x" })).rejects.toThrow("lookup failed")
+
+				mockSdkClient.downloadFileToBytes.mockRejectedValueOnce(new Error("download failed"))
+				await expect(audio.renamePlaylist({ playlist: shown, name: "x" })).rejects.toThrow("download failed")
+
+				mockSdkClient.downloadFileToBytes.mockResolvedValueOnce(Buffer.from("not json{{{", "utf-8"))
+				await expect(audio.renamePlaylist({ playlist: shown, name: "x" })).rejects.toThrow("error_generic")
+
+				expect(mockSdkClient.uploadFileFromBytes).not.toHaveBeenCalled()
+			})
+
+			it("doesn't bring back a playlist deleted elsewhere", async () => {
+				const { audio } = await createAudio()
+				const shown = setupStaleRow()
+
+				mockSdkClient.listDir.mockImplementation(async () => ({ dirs: [], files: [] }))
+
+				await expect(audio.renamePlaylist({ playlist: shown, name: "x" })).rejects.toThrow("playlist_not_found")
+
+				expect(mockSdkClient.uploadFileFromBytes).not.toHaveBeenCalled()
+				expect(savedPlaylist()).toBeUndefined()
+			})
+
+			it("leaves out tracks a read found gone from the drive", async () => {
+				const { audio } = await createAudio()
+				const shown = setupStaleRow()
+
+				mockSdkClient.getFileOptional.mockImplementation(async (uuid: string) => (uuid === "d" ? undefined : { uuid }))
+				// The read's own cleanup fails, so the file still lists d.
+				mockSdkClient.uploadFileFromBytes.mockRejectedValueOnce(new Error("quota"))
+
+				await audio.getPlaylists()
+				await flushMicrotasks()
+				await audio.renamePlaylist({ playlist: shown, name: "x" })
+
+				expect(savedPlaylist()?.files.map(f => f.uuid)).toEqual(["a", "b", "c"])
+			})
 		})
 
 		// The one playlist file a read downloads, and the tracks the drive no longer has.
@@ -4084,8 +4408,8 @@ describe("Audio", () => {
 			setupPlaylistRead(makePlaylist("p-uuid", [file("a"), file("dead")]), ["dead"])
 			mockSdkClient.uploadFileFromBytes.mockImplementation(
 				() =>
-					new Promise<void>(resolve => {
-						uploads.push(resolve)
+					new Promise(resolve => {
+						uploads.push(() => resolve({ uuid: "pruned-file" }))
 					})
 			)
 
@@ -4121,7 +4445,7 @@ describe("Audio", () => {
 				dirs: [],
 				files: []
 			}))
-			mockSdkClient.uploadFileFromBytes.mockReset().mockResolvedValue(undefined)
+			mockSdkClient.uploadFileFromBytes.mockReset().mockResolvedValue({ uuid: "uploaded-file" })
 		}
 
 		it("calls uploadFileFromBytes with JSON-encoded playlist content", async () => {
@@ -5287,5 +5611,580 @@ describe("Audio — load supersede, controls and load logging", () => {
 		expect(audio.getLoading()).toBe(false)
 
 		await expect(playing).resolves.toBeUndefined()
+	})
+})
+
+describe("Audio — tracks that can't be played", () => {
+	const PLAYS = 20
+
+	// A player that answers every replaced source: an error for the broken ones, else a playing status. Stops
+	// answering after PLAYS sources, so a queue going round without end fails its test instead of hanging it.
+	async function createQueue(names: string[], broken: string[] = [], failedStatus: Record<string, unknown> = {}) {
+		const { audio, playlist } = await createAudio()
+		const played: string[] = []
+
+		vi.mocked(audioCache.get).mockClear()
+		vi.mocked(audioCache.get).mockImplementation((async ({ item }: { item: { data: DriveItemFileExtracted } }) => ({
+			audio: { uri: item.data.data.uuid },
+			metadata: null
+		})) as never)
+
+		playlist.replace.mockImplementation(({ uri }: { uri: string }) => {
+			played.push(uri)
+
+			if (played.length > PLAYS) {
+				return
+			}
+
+			setTimeout(() => {
+				status(
+					broken.includes(uri)
+						? { error: "Cannot Open", playing: false, isLoaded: false, currentTime: 0, duration: 0, ...failedStatus }
+						: { playing: true, isLoaded: true, currentTime: 1, duration: 100 }
+				)
+			}, 0)
+		})
+
+		const status = (value: Record<string, unknown>): void => getPlaylistStatusListener(playlist)?.(value)
+
+		for (const name of names) {
+			await audio.addToQueue({ item: makeQueueItem(name, name) })
+		}
+
+		return {
+			audio,
+			playlist,
+			played,
+			status,
+			// The held track runs to its end.
+			end: async () => {
+				playlist.currentTime = 100
+				playlist.duration = 100
+				status({ didJustFinish: true, playing: false, isLoaded: true, currentTime: 100, duration: 100 })
+				await settle()
+			},
+			downloaded: () =>
+				vi.mocked(audioCache.get).mock.calls.map(call => (call[0].item as unknown as { data: DriveItemFileExtracted }).data.data.uuid)
+		}
+	}
+
+	async function settle(): Promise<void> {
+		for (let i = 0; i < PLAYS + 10; i++) {
+			await new Promise(resolve => setTimeout(resolve, 0))
+		}
+	}
+
+	const notices = () =>
+		vi
+			.mocked(events.emit)
+			.mock.calls.filter(call => call[0] === "audioTracksPassedOver")
+			.map(call => {
+				const { tracks, stopped } = call[1] as { tracks: { name: string }[]; stopped: boolean }
+
+				return `${stopped ? "stopped" : "skipped"} ${tracks.map(track => track.name).join(" ")}`
+			})
+
+	afterEach(() => {
+		vi.mocked(fileCache.has).mockReset()
+		vi.mocked(fileCache.has).mockResolvedValue(false)
+	})
+
+	it.each([
+		["one bad track", ["a.mp3"], {}],
+		["several bad tracks", ["a.mp3", "b.mp3", "c.mp3"], {}],
+		// iOS can report the failed item as playing.
+		["errors that say playing", ["a.mp3", "b.mp3"], { playing: true }]
+	])("a repeating queue of %s stops after one pass", async (_name, names, failedStatus) => {
+		const { audio, played, playlist } = await createQueue(names, names, failedStatus)
+
+		await audio.setLoopMode("queue")
+		await audio.play()
+		await settle()
+
+		expect(played).toEqual(names)
+		expect(audio.getIntendPlaying()).toBe(false)
+		expect(playlist.pause).toHaveBeenCalled()
+		expect(notices()).toEqual([`stopped ${names.join(" ")}`])
+	})
+
+	it("tracks passed over or failing to load count towards the pass a repeating queue stops after", async () => {
+		const names = ["bad.mp3", "a.wma", "gone1.mp3", "b.wma", "gone2.mp3"]
+		const { audio, downloaded, played } = await createQueue(names, ["bad.mp3"])
+		const load = vi.mocked(audioCache.get).getMockImplementation()
+
+		vi.mocked(audioCache.get).mockImplementation((async (params: { item: { data: DriveItemFileExtracted } }) => {
+			if (params.item.data.data.uuid.startsWith("gone")) {
+				throw new Error("not found")
+			}
+
+			return await load?.(params as never)
+		}) as never)
+
+		await audio.setLoopMode("queue")
+		await audio.play()
+		await settle()
+
+		expect(played).toEqual(["bad.mp3"])
+		// The first gone1 is the prefetch.
+		expect(downloaded()).toEqual(["bad.mp3", "gone1.mp3", "gone1.mp3", "gone2.mp3"])
+		expect(audio.getIntendPlaying()).toBe(false)
+		expect(audio.getLoading()).toBe(false)
+	})
+
+	it("a user's start tries the queue again after it gave up", async () => {
+		const { audio, played } = await createQueue(["a.mp3", "b.mp3"], ["a.mp3", "b.mp3"])
+
+		await audio.setLoopMode("queue")
+		await audio.play()
+		await settle()
+		await audio.skipTo(0)
+		await settle()
+
+		expect(played).toEqual(["a.mp3", "b.mp3", "a.mp3", "b.mp3"])
+	})
+
+	it.each([false, true])("one good track keeps a repeating queue going, its bad ones reported once (shuffle %s)", async shuffled => {
+		const { audio, played, end } = await createQueue(["a.mp3", "good.mp3", "b.mp3"], ["a.mp3", "b.mp3"])
+
+		await audio.setLoopMode("queue")
+		await audio.setShuffleEnabled(shuffled)
+		await audio.play()
+		await settle()
+
+		for (let lap = 0; lap < 4; lap++) {
+			expect(audio.getQueue()[audio.getPosition()]?.item.data.uuid).toBe("good.mp3")
+
+			await end()
+		}
+
+		expect(played.filter(name => name === "good.mp3")).toHaveLength(5)
+		expect(
+			notices()
+				.join(" ")
+				.split(" ")
+				.filter(word => word !== "skipped")
+				.sort()
+		).toEqual(["a.mp3", "b.mp3"])
+	})
+
+	it("an error that also reads as a pause still skips on (Android)", async () => {
+		const { audio, played, status } = await createQueue(["a.mp3", "b.mp3"], ["a.mp3"], {
+			timeControlStatus: "paused",
+			isBuffering: false
+		})
+
+		await audio.play()
+		// Buffering, which the player reports as playing.
+		status({ playing: true, isLoaded: false, isBuffering: true, currentTime: 0, duration: 0 })
+		await settle()
+
+		expect(played).toEqual(["a.mp3", "b.mp3"])
+		expect(notices()).toEqual(["skipped a.mp3"])
+	})
+
+	it("passes over formats without a decoder and downloads none of them", async () => {
+		const { audio, downloaded, played } = await createQueue(["a.wma", "b.mid", "c.xm", "d.mp3", "e.wma", "f.mp3"])
+
+		await audio.play()
+		await settle()
+
+		expect(played).toEqual(["d.mp3"])
+		// f is the prefetch: the next track that plays, not the one after d.
+		expect(downloaded()).toEqual(["d.mp3", "f.mp3"])
+		expect(audio.getPosition()).toBe(3)
+		expect(notices()).toEqual(["skipped a.wma b.mid c.xm"])
+	})
+
+	it("still loads formats outside the preview list that do play", async () => {
+		const { audio, played } = await createQueue(["a.ac3"])
+
+		await audio.play()
+		await settle()
+
+		expect(played).toEqual(["a.ac3"])
+	})
+
+	it("stops with one notice where nothing can be decoded, whatever repeats", async () => {
+		for (const loopMode of ["none", "track", "queue"] as const) {
+			const { audio, downloaded } = await createQueue(["a.wma", "b.wma"])
+
+			vi.mocked(events.emit).mockClear()
+
+			await audio.setLoopMode(loopMode)
+			await audio.play()
+			await settle()
+
+			expect(downloaded()).toEqual([])
+			expect(audio.getIntendPlaying()).toBe(false)
+			expect(audio.getLoading()).toBe(false)
+			expect(notices()).toEqual(["stopped a.wma b.wma"])
+		}
+	})
+
+	it("next onto a format without a decoder keeps the prefetch of the track after it", async () => {
+		const { audio, played } = await createQueue(["a.mp3", "b.wma", "c.mp3"])
+		const signals: AbortSignal[] = []
+		const load = vi.mocked(audioCache.get).getMockImplementation()
+
+		vi.mocked(audioCache.get).mockImplementation((async (params: { item: { data: DriveItemFileExtracted }; signal: AbortSignal }) => {
+			if (params.item.data.data.uuid === "c.mp3") {
+				signals.push(params.signal)
+
+				// The prefetch never ends by itself.
+				if (signals.length === 1) {
+					return new Promise(() => {})
+				}
+
+				// Joined while still running.
+				expect(signals[0]?.aborted).toBe(false)
+			}
+
+			return await load?.(params as never)
+		}) as never)
+
+		await audio.play()
+		await settle()
+		await audio.next()
+		await settle()
+
+		expect(played).toEqual(["a.mp3", "c.mp3"])
+		expect(signals).toHaveLength(2)
+	})
+
+	it("prefetches past a track the player failed on", async () => {
+		const { audio, downloaded, end } = await createQueue(["a.mp3", "bad.mp3", "b.mp3"], ["bad.mp3"])
+
+		await audio.setLoopMode("queue")
+		await audio.play()
+		await settle()
+		await end()
+		await end()
+
+		vi.mocked(audioCache.get).mockClear()
+		await audio.skipTo(0)
+		await settle()
+
+		expect(downloaded()).toEqual(["a.mp3", "b.mp3"])
+	})
+
+	describe("offline", () => {
+		const local = (...names: string[]) => {
+			vi.mocked(fileCache.has).mockImplementation((async ({ data }: { data: DriveItemFileExtracted }) => names.includes(data.data.uuid)) as never)
+		}
+
+		it("goes to the next track that is on the device", async () => {
+			const { audio, downloaded, end } = await createQueue(["a.mp3", "b.mp3", "c.mp3", "d.mp3"])
+
+			await audio.play()
+			await settle()
+			vi.mocked(audioCache.get).mockClear()
+			network.connected = false
+			local("a.mp3", "d.mp3")
+			await end()
+
+			expect(audio.getPosition()).toBe(3)
+			expect(downloaded()).toEqual(["d.mp3"])
+		})
+
+		it("goes round to one before it when the queue repeats", async () => {
+			const { audio, end } = await createQueue(["a.mp3", "b.mp3", "c.mp3"])
+
+			await audio.setLoopMode("queue")
+			await audio.play()
+			await settle()
+			await audio.skipTo(1)
+			await settle()
+			network.connected = false
+			local("a.mp3")
+			await end()
+
+			expect(audio.getPosition()).toBe(0)
+		})
+
+		it("follows the shuffle order and stays in it", async () => {
+			const { audio, end, played } = await createQueue(["a.mp3", "b.mp3", "c.mp3", "d.mp3"])
+
+			await audio.setShuffleEnabled(true)
+			await audio.play()
+			await settle()
+
+			const order = (audio as unknown as { shuffleOrder: number[] }).shuffleOrder
+			const names = order.map(index => audio.getQueue()[index]?.item.data.uuid ?? "")
+
+			network.connected = false
+			local(names[2] ?? "")
+			await end()
+
+			expect(played.at(-1)).toBe(names[2])
+
+			network.connected = true
+			await end()
+
+			expect(played.at(-1)).toBe(names[3])
+		})
+
+		it("waits at the next track when none is on the device, keeping the place", async () => {
+			const { audio, downloaded, end } = await createQueue(["a.mp3", "b.mp3", "c.mp3"])
+
+			await audio.play()
+			await settle()
+			vi.mocked(audioCache.get).mockClear()
+			vi.mocked(audioCache.get).mockImplementation((() => new Promise(() => {})) as never)
+			network.connected = false
+			// A lookup that fails is no track on the device.
+			vi.mocked(fileCache.has).mockRejectedValue(new Error("io"))
+			await end()
+
+			expect(audio.getPosition()).toBe(1)
+			expect(audio.getLoading()).toBe(true)
+			expect(downloaded()).toEqual(["b.mp3"])
+		})
+
+		it("holds the audio session, muted, while it looks", async () => {
+			const { audio, end, playlist } = await createQueue(["a.mp3", "b.mp3"])
+
+			await audio.play()
+			await settle()
+			network.connected = false
+			vi.mocked(fileCache.has).mockImplementation(() => new Promise(() => {}))
+			playlist.play.mockClear()
+			playlist.pause.mockClear()
+			await end()
+
+			expect(playlist.muted).toBe(true)
+			expect(playlist.loop).toBe(true)
+			expect(playlist.play).toHaveBeenCalled()
+			expect(playlist.pause).not.toHaveBeenCalled()
+		})
+
+		it.each(["pause", "skipTo"] as const)("a %s while it looks wins", async action => {
+			const { audio, end, played } = await createQueue(["a.mp3", "b.mp3", "c.mp3"])
+
+			await audio.play()
+			await settle()
+
+			let answer: (has: boolean) => void = () => {}
+
+			network.connected = false
+			vi.mocked(fileCache.has).mockImplementation(
+				() =>
+					new Promise(resolve => {
+						answer = resolve
+					})
+			)
+			await end()
+
+			await (action === "pause" ? audio.pause() : audio.skipTo(2))
+			answer(true)
+			await settle()
+
+			expect(played).toEqual(action === "pause" ? ["a.mp3"] : ["a.mp3", "c.mp3"])
+			expect(audio.getIntendPlaying()).toBe(action !== "pause")
+			expect(audio.getLoading()).toBe(false)
+		})
+
+		it("a queue edited while it looks is looked through again", async () => {
+			const { audio, end, played } = await createQueue(["a.mp3", "b.mp3"])
+
+			await audio.play()
+			await settle()
+			network.connected = false
+
+			let edited = false
+
+			vi.mocked(fileCache.has).mockImplementation((async ({ data }: { data: DriveItemFileExtracted }) => {
+				if (!edited) {
+					edited = true
+					await audio.addToQueue({ item: makeQueueItem("c.mp3", "c.mp3") })
+				}
+
+				return data.data.uuid === "c.mp3"
+			}) as never)
+			await end()
+
+			expect(played).toEqual(["a.mp3", "c.mp3"])
+		})
+
+		it("a local track the player failed on is not looked up or loaded again while the queue waits", async () => {
+			const names = Array.from({ length: 10 }, (_, i) => `${i}.mp3`)
+			const { audio, played } = await createQueue(names, ["0.mp3"])
+			const get = vi.mocked(audioCache.get).getMockImplementation()
+
+			// What isn't on the device waits for the network.
+			vi.mocked(audioCache.get).mockImplementation(((args: { item: { data: DriveItemFileExtracted } }) =>
+				args.item.data.data.uuid === "0.mp3" ? get?.(args as never) : new Promise(() => {})) as never)
+			await audio.setLoopMode("queue")
+			network.connected = false
+			local("0.mp3")
+			vi.mocked(fileCache.has).mockClear()
+			await audio.play()
+			await settle()
+
+			expect(played).toEqual(["0.mp3"])
+			expect(vi.mocked(fileCache.has).mock.calls.map(([{ data }]) => (data as DriveItemFileExtracted).data.uuid)).toEqual(names.slice(1))
+			expect(audio.getPosition()).toBe(1)
+			expect(audio.getLoading()).toBe(true)
+		})
+
+		it("a local track that fails to load is tried once, then the queue waits", async () => {
+			const { audio, downloaded, end } = await createQueue(["a.mp3", "b.mp3", "c.mp3", "d.mp3"])
+
+			await audio.setLoopMode("queue")
+			await audio.play()
+			await settle()
+			vi.mocked(audioCache.get).mockClear()
+			vi.mocked(audioCache.get).mockImplementation(((args: { item: { data: DriveItemFileExtracted } }) =>
+				args.item.data.data.uuid === "b.mp3" ? Promise.reject(new Error("io")) : new Promise(() => {})) as never)
+			network.connected = false
+			local("b.mp3")
+			await end()
+
+			expect(downloaded()).toEqual(["b.mp3", "c.mp3"])
+			expect(audio.getPosition()).toBe(2)
+			expect(audio.getLoading()).toBe(true)
+			expect(audio.getIntendPlaying()).toBe(true)
+		})
+
+		it("is not left loading when shuffle is turned off while it looks and the queue ends there", async () => {
+			const { audio, end, playlist } = await createQueue(["a.mp3", "b.mp3", "c.mp3"])
+
+			await audio.skipTo(2)
+			await audio.setShuffleEnabled(true)
+			await settle()
+			network.connected = false
+			vi.mocked(fileCache.has).mockImplementation((async () => {
+				await audio.setShuffleEnabled(false)
+
+				return false
+			}) as never)
+			playlist.pause.mockClear()
+			await end()
+
+			expect(fileCache.has).toHaveBeenCalled()
+			expect(audio.getPosition()).toBe(2)
+			expect(audio.getIntendPlaying()).toBe(false)
+			expect(audio.getLoading()).toBe(false)
+			expect(playlist.pause).toHaveBeenCalled()
+		})
+	})
+
+	describe("after the queue finished", () => {
+		async function finished() {
+			const queue = await createQueue(["a.mp3"])
+
+			await queue.audio.play()
+			await settle()
+			await queue.end()
+
+			expect(queue.audio.getIntendPlaying()).toBe(false)
+
+			queue.playlist.replace.mockClear()
+			queue.playlist.play.mockClear()
+
+			return queue
+		}
+
+		it("plays on from where the user seeks, and the next end counts", async () => {
+			const { audio, end, playlist, status } = await finished()
+
+			await audio.seek(60)
+			audio.resume()
+			await settle()
+
+			expect(playlist.replace).not.toHaveBeenCalled()
+			expect(playlist.play).toHaveBeenCalledTimes(1)
+
+			status({ playing: true, isLoaded: true, currentTime: 61, duration: 100 })
+			await audio.setLoopMode("queue")
+			await end()
+
+			expect(playlist.replace).toHaveBeenCalledTimes(1)
+		})
+
+		it("plays on from a seek on the lock screen", async () => {
+			const { audio, playlist, status } = await finished()
+
+			status({ playing: false, isLoaded: true, currentTime: 60, duration: 100, timeControlStatus: "paused" })
+			audio.resume()
+			await settle()
+
+			expect(playlist.replace).not.toHaveBeenCalled()
+			expect(playlist.play).toHaveBeenCalledTimes(1)
+		})
+
+		it("counts the next end after a play from the lock screen", async () => {
+			const { audio, end, playlist, status } = await finished()
+
+			status({ playing: true, isLoaded: true, currentTime: 60, duration: 100 })
+			await audio.setLoopMode("queue")
+			await end()
+
+			expect(playlist.replace).toHaveBeenCalledTimes(1)
+		})
+
+		it.each([
+			["the end", 99.9, 100],
+			// Nothing known of the track.
+			["an unknown duration", 0, 0]
+		])("still reloads from %s", async (_name, currentTime, duration) => {
+			const { audio, playlist, status } = await finished()
+
+			status({ playing: false, isLoaded: true, currentTime, duration, timeControlStatus: "paused" })
+			audio.resume()
+			await settle()
+
+			expect(playlist.replace).toHaveBeenCalledTimes(1)
+		})
+
+		it("still reloads a track that ended short of the duration it reports", async () => {
+			const { audio, playlist, status } = await createQueue(["a.mp3"])
+
+			await audio.play()
+			await settle()
+			playlist.currentTime = 95
+			playlist.duration = 100
+			status({ didJustFinish: true, playing: false, isLoaded: true, currentTime: 95, duration: 100 })
+			await settle()
+			status({ playing: false, isLoaded: true, currentTime: 95, duration: 100, timeControlStatus: "paused" })
+			playlist.replace.mockClear()
+			audio.resume()
+			await settle()
+
+			expect(playlist.replace).toHaveBeenCalledTimes(1)
+		})
+
+		it("still reloads a track that ended in an error, wherever it is sought", async () => {
+			const { audio, playlist, status } = await createQueue(["a.mp3"])
+
+			await audio.play()
+			await settle()
+			playlist.currentTime = 80
+			playlist.duration = 100
+			status({ error: "decode failed", playing: false, isLoaded: false, currentTime: 80, duration: 100 })
+			await settle()
+			playlist.replace.mockClear()
+			await audio.seek(20)
+			status({ playing: false, isLoaded: true, currentTime: 20, duration: 100, timeControlStatus: "paused" })
+			audio.resume()
+			await settle()
+
+			expect(playlist.replace).toHaveBeenCalledTimes(1)
+		})
+	})
+
+	it.each(["next", "end"] as const)("a shuffled queue never starts over with the track that just played (%s)", async action => {
+		const { audio, end, played } = await createQueue(["a.mp3", "b.mp3"])
+
+		await audio.setLoopMode("queue")
+		await audio.setShuffleEnabled(true)
+		await audio.play()
+		await settle()
+
+		for (let i = 0; i < 16; i++) {
+			await (action === "next" ? audio.next() : end())
+		}
+
+		expect(played).toHaveLength(17)
+		expect(played.filter((name, index) => name === played[index - 1])).toEqual([])
 	})
 })

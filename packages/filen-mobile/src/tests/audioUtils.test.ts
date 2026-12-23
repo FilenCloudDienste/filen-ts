@@ -18,7 +18,7 @@ vi.mock("@/lib/decryption", () => ({
 // Real module under test
 // ---------------------------------------------------------------------------
 
-import { resolveAudioTrackLabels, type AudioTrackLabels } from "@/features/audio/utils"
+import { resolveAudioTrackLabels, trackMatchesSearch, type AudioTrackLabels } from "@/features/audio/utils"
 import type { QueueItem } from "@/features/audio/audio"
 
 // ---------------------------------------------------------------------------
@@ -167,5 +167,40 @@ describe("resolveAudioTrackLabels", () => {
 				expect(typeof result.artistLabel).toBe("string")
 			}
 		})
+	})
+})
+
+describe("trackMatchesSearch", () => {
+	const item = makeQueueItem({ uuid: "track", decryptedName: "01 - Track 1.mp3" }).item
+	const tags = { title: "Yesterday", artist: "The Beatles" }
+
+	beforeEach(() => {
+		mockDriveItemDisplayName.mockReturnValue("01 - Track 1.mp3")
+	})
+
+	it.each([
+		["yesterday", true],
+		["beatles", true],
+		["01 - track", true],
+		["abc", false]
+	])("%s against a tagged track: %s", (query, matches) => {
+		expect(trackMatchesSearch(item, query, () => tags)).toBe(matches)
+	})
+
+	it.each([undefined, null, { title: null, artist: null }, {}])("goes by the name alone without tags (%s)", missing => {
+		expect(trackMatchesSearch(item, "yesterday", () => missing)).toBe(false)
+		expect(trackMatchesSearch(item, "track", () => missing)).toBe(true)
+	})
+
+	it("reads the tags only when the name doesn't match", () => {
+		const tagsOf = vi.fn(() => tags)
+
+		trackMatchesSearch(item, "track", tagsOf)
+
+		expect(tagsOf).not.toHaveBeenCalled()
+	})
+
+	it("ignores the tags of an undecryptable track, whose row shows a placeholder", () => {
+		expect(trackMatchesSearch(makeQueueItem({ undecryptable: true }).item, "yesterday", () => tags)).toBe(false)
 	})
 })

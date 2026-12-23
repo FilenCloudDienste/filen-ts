@@ -1,5 +1,7 @@
 import { type QueueItem } from "@/features/audio/audio"
 import { driveItemDisplayName } from "@/lib/decryption"
+import type { Events } from "@/lib/events"
+import type { DriveItemFileExtracted } from "@/types"
 
 export type AudioTrackLabels = {
 	titleLabel: string
@@ -55,4 +57,39 @@ export function resolveAudioTrackLabels(
 		titleLabel,
 		artistLabel: labels.unknownArtist
 	}
+}
+
+/**
+ * Whether a playlist row matches a search: its file name, or the title or artist its tags show instead.
+ * `query` is trimmed and lowercase. `tagsOf` is asked only when the name doesn't match.
+ */
+export function trackMatchesSearch(
+	item: DriveItemFileExtracted,
+	query: string,
+	tagsOf: (uuid: string) => { title?: string | null; artist?: string | null } | null | undefined
+): boolean {
+	if (driveItemDisplayName(item).toLowerCase().includes(query)) {
+		return true
+	}
+
+	if (item.data.undecryptable) {
+		return false
+	}
+
+	const tags = tagsOf(item.data.uuid)
+
+	return [tags?.title, tags?.artist].some(tag => tag?.toLowerCase().includes(query) ?? false)
+}
+
+export type PassedOverTracks = Events["audioTracksPassedOver"]
+
+/** Notices that waited on each other as one: each track counts once, and how the latest run ended is how it stands. */
+export function mergePassedOver(earlier: PassedOverTracks | null, later: PassedOverTracks): PassedOverTracks {
+	if (!earlier) {
+		return later
+	}
+
+	const tracks = new Map([...earlier.tracks, ...later.tracks].map(track => [track.uuid, track]))
+
+	return { tracks: [...tracks.values()], stopped: later.stopped }
 }

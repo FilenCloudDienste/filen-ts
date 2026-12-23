@@ -91,6 +91,11 @@ export type Events = {
 	audioLoading: boolean
 	audioIntendPlaying: boolean
 	audioHoldsCurrent: boolean
+	// Tracks this device can't play, in one event per run of them, once playback got past them or `stopped` there.
+	audioTracksPassedOver: {
+		tracks: { uuid: string; name: string }[]
+		stopped: boolean
+	}
 	audioQueue: QueueItem[]
 	audioQueuePosition: number
 	playlistsSelect: SelectionResult<"selectedPlaylists", PlaylistWithItems[]>

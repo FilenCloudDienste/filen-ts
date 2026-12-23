@@ -36,6 +36,7 @@ import OfflineSync from "@/features/offline/sync"
 import IncomingShareHandler from "@/features/incomingShare/incomingShareHandler"
 import HomeScreenShortcutHandler from "@/features/homeScreen/components/homeScreenShortcutHandler"
 import FloatingBar from "@/components/floatingBar"
+import PassedOverNotice from "@/features/audio/components/passedOverNotice"
 import ForegroundService from "@/features/transfers/components/foregroundService"
 import TransferLifecycle from "@/features/transfers/components/transferLifecycle"
 import Biometric from "@/components/biometric"
@@ -247,6 +248,7 @@ const RootLayout = () => {
 										{isAuthed && (
 											<Fragment>
 												<FloatingBar />
+												<PassedOverNotice />
 												<Socket />
 												<Http />
 												<NotesSync />
