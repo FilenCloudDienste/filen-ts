@@ -2,7 +2,7 @@ import { type MenuButton } from "@/components/ui/menu"
 import type { DriveItem } from "@/types"
 import { type TFunction } from "i18next"
 import { type PreviewType } from "@/lib/previewType"
-import { type OfflineParent } from "@/features/offline/offlineHelpers"
+import { type OfflineParent, type OfflineUuidParent } from "@/features/offline/offlineHelpers"
 import alerts from "@/lib/alerts"
 import { run } from "@filen/shared"
 import { storeItemOffline } from "@/features/offline/storeItem"
@@ -18,7 +18,7 @@ import {
 	ensureSaveToPhotosPermission,
 	saveDriveItemToPhotos
 } from "@/features/drive/driveDownload"
-import { isFileItem } from "@/features/drive/driveSelectors"
+import { isFileItem, photoLibraryAcceptsSvg } from "@/features/drive/driveSelectors"
 import logger from "@/lib/logger"
 
 // Builds the "Download" submenu buttons (download-to-device / make-available-offline /
@@ -34,7 +34,7 @@ export function buildDownloadSubButtons({
 }: {
 	item: DriveItem
 	isStoredOffline: boolean
-	parentForOfflineStorage: OfflineParent | null
+	parentForOfflineStorage: OfflineParent | OfflineUuidParent | null
 	previewType: PreviewType | null
 	t: TFunction
 }): MenuButton[] {
@@ -81,7 +81,11 @@ export function buildDownloadSubButtons({
 	// Literal types on purpose: "rawImage" is excluded from save-to-photos (product decision — the OS
 	// photo libraries accept DNG but not every RAW family, and the app cannot verify per format).
 	// The bulk action (driveSelectors.isImageOrVideoExtension) matches.
-	if (isFileItem(item) && (previewType === "image" || previewType === "svg" || previewType === "video") && item.data.decryptedMeta) {
+	if (
+		isFileItem(item) &&
+		(previewType === "image" || (previewType === "svg" && photoLibraryAcceptsSvg()) || previewType === "video") &&
+		item.data.decryptedMeta
+	) {
 		downloadSubButtons.push({
 			id: "saveToPhotos",
 			requiresOnline: true,

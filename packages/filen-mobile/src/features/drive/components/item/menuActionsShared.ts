@@ -63,8 +63,15 @@ export function confirmedDriveAction({
 // (dismissOnSuccess: false): a second pop double-navigated past a single-item preview and closed
 // a multi-item gallery instead of advancing.
 
-export function offersTrash(drivePath: DrivePath): boolean {
-	return drivePath.type !== "trash" && drivePath.type !== "sharedIn" && drivePath.type !== "offline" && drivePath.type !== "linked"
+// By item type too: drive.trash rejects the shared variants the Shared Out rows are.
+export function offersTrash(drivePath: DrivePath, item: DriveItem): boolean {
+	return (
+		(item.type === "file" || item.type === "directory") &&
+		drivePath.type !== "trash" &&
+		drivePath.type !== "sharedIn" &&
+		drivePath.type !== "offline" &&
+		drivePath.type !== "linked"
+	)
 }
 
 export function buildTrashButton({ item, t }: { item: DriveItem; t: TFunction }): MenuButton {
@@ -126,4 +133,82 @@ export function buildDeletePermanentlyButton({ item, t }: { item: DriveItem; t: 
 			dotFilenOperation: "delete"
 		})
 	}
+}
+
+// Remove share / Stop sharing / Disable public link: the one action that ends the share or link a root row
+// stands for, or null below the root and for item types the call rejects. All three go by uuid, so the
+// undecryptable menu offers them too. None emits driveItemRemoved, so the preview has to pop itself.
+export function buildRevokeButton({
+	item,
+	drivePath,
+	isPreview,
+	t
+}: {
+	item: DriveItem
+	drivePath: DrivePath
+	isPreview?: boolean
+	t: TFunction
+}): MenuButton | null {
+	if (drivePath.uuid) {
+		return null
+	}
+
+	const dismissOnSuccess = isPreview === true
+	const isShare = item.type === "sharedRootDirectory" || item.type === "sharedRootFile" || item.type === "sharedFile"
+
+	if (drivePath.type === "sharedIn" && isShare) {
+		return {
+			id: "removeShare",
+			requiresOnline: true,
+			title: t("remove_share"),
+			icon: "delete",
+			destructive: true,
+			onPress: confirmedDriveAction({
+				item,
+				promptTitle: t("remove_share"),
+				promptMessage: t("confirm_remove_share"),
+				promptOkText: t("remove_share"),
+				action: () => drive.removeShare({ item }),
+				dismissOnSuccess
+			})
+		}
+	}
+
+	if (drivePath.type === "sharedOut" && isShare) {
+		return {
+			id: "stopSharing",
+			requiresOnline: true,
+			title: t("stop_sharing"),
+			icon: "delete",
+			destructive: true,
+			onPress: confirmedDriveAction({
+				item,
+				promptTitle: t("stop_sharing"),
+				promptMessage: t("confirm_stop_sharing"),
+				promptOkText: t("stop_sharing"),
+				action: () => drive.removeShare({ item }),
+				dismissOnSuccess
+			})
+		}
+	}
+
+	if (drivePath.type === "links" && (item.type === "file" || item.type === "directory")) {
+		return {
+			id: "disablePublicLink",
+			requiresOnline: true,
+			title: t("disable_public_link"),
+			icon: "delete",
+			destructive: true,
+			onPress: confirmedDriveAction({
+				item,
+				promptTitle: t("disable_public_link"),
+				promptMessage: t("confirm_disable_public_link"),
+				promptOkText: t("disable"),
+				action: () => drive.disablePublicLink({ item }),
+				dismissOnSuccess
+			})
+		}
+	}
+
+	return null
 }

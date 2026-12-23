@@ -36,6 +36,7 @@ import {
 	isReadableView,
 	offersBulkFavoriteShare
 } from "@/features/drive/driveSelectors"
+import { Platform } from "react-native"
 import type { DriveItem } from "@/types"
 import type { DrivePath, DrivePathType, SelectOptions } from "@/hooks/useDrivePath"
 
@@ -261,6 +262,20 @@ describe("aggregateDriveSelectionFlags", () => {
 
 	it("everyImageOrVideoFile false on empty selection (via EMPTY_DRIVE_FLAGS)", () => {
 		expect(aggregateDriveSelectionFlags([]).everyImageOrVideoFile).toBe(false)
+	})
+
+	it("everyImageOrVideoFile false for an SVG on iOS only, whose photo library cannot decode it", () => {
+		const selection = [file("a", false, "photo.jpg"), file("b", false, "Logo.SVG")]
+
+		expect(aggregateDriveSelectionFlags(selection).everyImageOrVideoFile).toBe(false)
+
+		Platform.OS = "android"
+
+		try {
+			expect(aggregateDriveSelectionFlags(selection).everyImageOrVideoFile).toBe(true)
+		} finally {
+			Platform.OS = "ios"
+		}
 	})
 
 	it("everyImageOrVideoFile false for a RAW camera file — bulk save-to-photos stays on the expo-image ∪ video sets", () => {

@@ -79,6 +79,7 @@ vi.mock("@/features/drive/components/item/menuActionsDownload", () => ({
 	buildOpenWithButton: vi.fn(() => null)
 }))
 vi.mock("@/features/drive/driveSelectSession", () => ({ openDriveSelect: vi.fn(), selectCopyDestination: vi.fn() }))
+vi.mock("@/features/drive/nameConflicts", () => ({ planMove: vi.fn(), runPlannedMove: vi.fn() }))
 vi.mock("@/features/copy/copyRunner", () => ({ default: { start: vi.fn(() => "job-1") } }))
 vi.mock("@/features/drive/linkedSave", () => ({
 	buildSaveToCloudDriveButton: vi.fn(({ id, title }: { id: string; title: string }) => ({ id, title })),
@@ -87,6 +88,7 @@ vi.mock("@/features/drive/linkedSave", () => ({
 
 import { createMenuButtons } from "@/features/drive/components/item/menuActions"
 import { buildDownloadSubButtons } from "@/features/drive/components/item/menuActionsDownload"
+import { buildUndecryptableMenuButtons } from "@/features/drive/components/item/menuActionsUndecryptable"
 import { buildCopyMenuButton, offersCopy } from "@/features/drive/components/item/menuActionsCopy"
 import { selectCopyDestination } from "@/features/drive/driveSelectSession"
 import copyRunner from "@/features/copy/copyRunner"
@@ -305,6 +307,86 @@ describe("link-view Download", () => {
 
 	it("the gate is the link's alone: a view it lets through keeps Download", () => {
 		expect(idsFor("file", "drive")).toContain("download")
+	})
+})
+
+// The menu of a kept row is not built again once a read has cached its directory.
+describe("make available offline", () => {
+	const item = { type: "file", data: { ...makeItem("file").data, parent: "dir-1" } } as unknown as DriveItem
+
+	it.each(["drive", "favorites", "recents", "links", "photos"] as const)("names an uncached directory by uuid in %s", pathType => {
+		vi.mocked(buildDownloadSubButtons).mockClear()
+		createMenuButtons({ item, drivePath: makeDrivePath(pathType), isStoredOffline: false, t })
+
+		expect(buildDownloadSubButtons).toHaveBeenCalledWith(
+			expect.objectContaining({ parentForOfflineStorage: { kind: "uuid", uuid: "dir-1" } })
+		)
+	})
+
+	it("has no directory for a link's file", () => {
+		vi.mocked(buildDownloadSubButtons).mockClear()
+		createMenuButtons({ item, drivePath: makeDrivePath("linked"), isStoredOffline: false, t })
+
+		expect(buildDownloadSubButtons).toHaveBeenCalledWith(expect.objectContaining({ parentForOfflineStorage: null }))
+	})
+})
+
+describe("trash-view Download", () => {
+	beforeEach(() => {
+		vi.mocked(buildDownloadSubButtons).mockReturnValue([{ id: "downloadToDevice", title: "download_to_device" }])
+	})
+
+	it("is offered for a file but not for a directory, which the server refuses to list there", () => {
+		const idsFor = (itemType: "file" | "directory") =>
+			flatIds(createMenuButtons({ item: makeItem(itemType), drivePath: makeDrivePath("trash"), isStoredOffline: false, t }))
+
+		expect(idsFor("file")).toEqual(expect.arrayContaining(["download", "downloadToDevice"]))
+		expect(idsFor("directory")).not.toContain("download")
+		expect(idsFor("directory")).toEqual(expect.arrayContaining(["restore", "deletePermanently"]))
+	})
+})
+
+describe("destructive entries", () => {
+	const TRASH_VIEWS: ReadonlySet<DrivePathType> = new Set(["drive", "favorites", "recents", "sharedOut", "links", "photos"])
+	const REMOVABLE_SHARES: ReadonlySet<DriveItem["type"]> = new Set(["sharedRootDirectory", "sharedRootFile", "sharedFile"])
+
+	for (const pathType of DRIVE_PATH_TYPES) {
+		it.each(ITEM_TYPES)(`${pathType} × %s: only what the call behind it accepts`, itemType => {
+			const own = itemType === "file" || itemType === "directory"
+			const idsAt = (uuid: string | null) =>
+				flatIds(
+					createMenuButtons({
+						item: makeItem(itemType),
+						drivePath: { ...makeDrivePath(pathType), uuid } as DrivePath,
+						isStoredOffline: false,
+						t
+					})
+				)
+			const root = idsAt(null)
+			const nested = idsAt("dir-1")
+
+			expect(root.includes("trash")).toBe(own && TRASH_VIEWS.has(pathType))
+			expect(nested.includes("trash")).toBe(own && TRASH_VIEWS.has(pathType))
+			expect(root.includes("removeShare")).toBe(pathType === "sharedIn" && REMOVABLE_SHARES.has(itemType))
+			expect(root.includes("stopSharing")).toBe(pathType === "sharedOut" && REMOVABLE_SHARES.has(itemType))
+			expect(root.includes("disablePublicLink")).toBe(pathType === "links" && own)
+
+			for (const id of ["removeShare", "stopSharing", "disablePublicLink"]) {
+				expect(nested).not.toContain(id)
+			}
+		})
+	}
+
+	it("tells the undecryptable menu whether it is shown in the preview", () => {
+		createMenuButtons({
+			item: makeItem("file", "u1", true),
+			drivePath: makeDrivePath("links"),
+			isStoredOffline: false,
+			isPreview: true,
+			t
+		})
+
+		expect(buildUndecryptableMenuButtons).toHaveBeenCalledWith(expect.objectContaining({ isPreview: true }))
 	})
 })
 

@@ -89,6 +89,7 @@ vi.mock("@/features/offline/offline", () => ({
 
 vi.mock("@/features/contacts/contactsSelect", () => ({ selectContacts: vi.fn() }))
 vi.mock("@/features/drive/driveSelectSession", () => ({ selectCopyDestination: vi.fn() }))
+vi.mock("@/features/offline/resolveOfflineParent", () => ({ resolveOfflineParent: vi.fn() }))
 vi.mock("@/features/copy/copyRunner", () => ({ default: { start: vi.fn(() => "job-1") } }))
 vi.mock("@/features/drive/linkedSave", () => ({
 	buildSaveToCloudDriveButton: vi.fn(({ id, title }: { id: string; title: string }) => ({ id, title }))
@@ -1097,6 +1098,24 @@ describe("buildBulkActionMenu", () => {
 		expect(copyRunner.start).toHaveBeenCalledTimes(1)
 		expect(copyRunner.start).toHaveBeenCalledWith({ items, ...picked })
 		expect(mockClearSelectedItems).toHaveBeenCalledTimes(1)
+	})
+
+	it("offers neither Trash nor Share with Filen user for shared item variants, which both calls reject", () => {
+		for (const uuid of [null, "dir-1"]) {
+			const ids = buttonIds(
+				buildBulkActionMenu({
+					drivePath: makeDrivePath("sharedOut", uuid),
+					selectedDriveItems: selectedItems,
+					liveItems,
+					driveFlags: makeFlags({ everyNormalItem: false }),
+					t: t as never
+				})
+			)
+
+			expect(ids).not.toContain("bulkTrash")
+			expect(ids).not.toContain("bulkShareFilenUser")
+			expect(ids).toContain("bulkDownload")
+		}
 	})
 
 	// --- includesUndecryptable gates meta-requiring bulk ops ---

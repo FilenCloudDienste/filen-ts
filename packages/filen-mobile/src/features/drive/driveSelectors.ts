@@ -1,3 +1,4 @@
+import { Platform } from "react-native"
 import type { DriveItem, DriveItemFileExtracted, DriveItemDirectoryExtracted } from "@/types"
 import type { DrivePath, DrivePathType, SharedNavContext } from "@/hooks/useDrivePath"
 import type { PreviewType } from "@/lib/previewType"
@@ -5,13 +6,23 @@ import { EXPO_IMAGE_SUPPORTED_EXTENSIONS, EXPO_VIDEO_SUPPORTED_EXTENSIONS } from
 import { serialize } from "@/lib/serializer"
 import { serializeSelectOptions } from "@/features/drive/driveSelectParams"
 
+// Saving to the iOS photo library decodes the image first, and iOS has no SVG decoder. Android stores the file as it is.
+export function photoLibraryAcceptsSvg(): boolean {
+	return Platform.OS !== "ios"
+}
+
 // Local extension check — kept inline (rather than calling getPreviewType from
-// src/lib/previewType) so this module doesn't pull in the SDK at test time. IMAGE ∪ VIDEO only:
-// RAW camera files ("rawImage") stay out of bulk save-to-photos — see menuActionsDownload.ts.
+// src/lib/previewType) so this module doesn't pull in the SDK at test time. IMAGE ∪ VIDEO only,
+// less what the photo library refuses: RAW camera files ("rawImage") stay out of bulk save-to-photos — see
+// menuActionsDownload.ts — and so does SVG on iOS.
 function isImageOrVideoExtension(name: string): boolean {
 	const trimmed = name.trim().toLowerCase()
 	const dot = trimmed.lastIndexOf(".")
 	const ext = dot >= 0 ? trimmed.slice(dot) : ""
+
+	if (ext === ".svg" && !photoLibraryAcceptsSvg()) {
+		return false
+	}
 
 	return EXPO_IMAGE_SUPPORTED_EXTENSIONS.has(ext) || EXPO_VIDEO_SUPPORTED_EXTENSIONS.has(ext)
 }
@@ -33,8 +44,8 @@ export type DriveSelectionFlags = {
 	everyDirectory: boolean
 	/**
 	 * True iff every selected item is a file AND its decryptedMeta resolves
-	 * to an image or video preview type. Gates the Save-to-photos bulk
-	 * action (the OS photo library only accepts those two media types).
+	 * to an image or video the OS photo library accepts (no SVG on iOS).
+	 * Gates the Save-to-photos bulk action.
 	 */
 	everyImageOrVideoFile: boolean
 	/**
@@ -44,7 +55,7 @@ export type DriveSelectionFlags = {
 	 */
 	includesUndecryptable: boolean
 	/**
-	 * True iff every selected item is a plain "file" or "directory". Move, favorite and a cut's paste
+	 * True iff every selected item is a plain "file" or "directory". Move, favorite, trash, share and a cut's paste
 	 * throw "Invalid item type" for the shared variants every Shared Out row is.
 	 */
 	everyNormalItem: boolean

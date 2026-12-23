@@ -51,6 +51,7 @@ vi.mock("@/features/drive/drive", () => ({
 	}
 }))
 
+vi.mock("@/features/offline/resolveOfflineParent", () => ({ resolveOfflineParent: vi.fn() }))
 vi.mock("@/features/offline/offline", () => ({
 	default: { storeFile: vi.fn(), storeDirectory: vi.fn() }
 }))
@@ -318,6 +319,54 @@ describe("buildUndecryptableMenuButtons", () => {
 			})
 
 			expect(buttons).toHaveLength(0)
+		})
+	})
+
+	describe("share and link roots", () => {
+		function idsFor(item: DriveItem, type: DrivePath["type"], uuid: string | null = null) {
+			return buildUndecryptableMenuButtons({ item, drivePath: { ...makeDrivePath(type), uuid } as DrivePath, t }).map(b => b.id)
+		}
+
+		const sharedRootFile = { ...makeSharedFile(null), type: "sharedRootFile" } as DriveItem
+		const sharedDirectory = { ...makeSharedRootDirectory(), type: "sharedDirectory" } as DriveItem
+
+		it("offers only Remove share at the sharedIn root", () => {
+			expect(idsFor(makeSharedRootDirectory(), "sharedIn")).toEqual(["removeShare"])
+			expect(idsFor(sharedRootFile, "sharedIn")).toEqual(["removeShare"])
+		})
+
+		it("offers only Stop sharing at the sharedOut root", () => {
+			expect(idsFor(makeSharedRootDirectory(), "sharedOut")).toEqual(["stopSharing"])
+			expect(idsFor(sharedRootFile, "sharedOut")).toEqual(["stopSharing"])
+		})
+
+		it("offers Disable public link beside Trash at the links root", () => {
+			expect(idsFor(makeFile(null), "links")).toEqual(["disablePublicLink", "trash"])
+			expect(idsFor(makeDirectory(null), "links")).toEqual(["disablePublicLink", "trash"])
+		})
+
+		it("offers neither inside a shared or linked directory", () => {
+			for (const type of ["sharedIn", "sharedOut"] as const) {
+				expect(idsFor(makeSharedFile(null), type, "dir-1")).toEqual([])
+				expect(idsFor(sharedDirectory, type, "dir-1")).toEqual([])
+			}
+
+			expect(idsFor(makeFile(null), "links", "dir-1")).toEqual(["trash"])
+		})
+
+		it.each([
+			["sharedIn", sharedRootFile],
+			["sharedOut", sharedRootFile],
+			["links", makeFile(null)]
+		] as const)("closes the preview after the %s action, and only from the preview", (type, item) => {
+			for (const isPreview of [true, false]) {
+				mockConfirmedAction.mockClear()
+				buildUndecryptableMenuButtons({ item, drivePath: makeDrivePath(type), isPreview, t })
+
+				const { dismiss } = mockConfirmedAction.mock.calls[0]?.[0] as { dismiss?: () => boolean }
+
+				expect(dismiss?.() ?? false).toBe(isPreview)
+			}
 		})
 	})
 
@@ -693,6 +742,27 @@ describe("buildDownloadSubButtons", () => {
 			const ids = buttons.map(b => b.id)
 
 			expect(ids).not.toContain("saveToPhotos")
+		})
+
+		it("omits saveToPhotos for an SVG on iOS only, whose photo library cannot decode it", () => {
+			const idsFor = () =>
+				buildDownloadSubButtons({
+					...baseDownloadArgs,
+					item: makeFile({ name: "logo.svg" }),
+					previewType: "svg"
+				}).map(b => b.id)
+
+			expect(idsFor()).not.toContain("saveToPhotos")
+			// Still exportable and downloadable.
+			expect(idsFor()).toEqual(expect.arrayContaining(["downloadToDevice", "export"]))
+
+			Platform.OS = "android"
+
+			try {
+				expect(idsFor()).toContain("saveToPhotos")
+			} finally {
+				Platform.OS = "ios"
+			}
 		})
 
 		it("omits saveToPhotos when previewType='text'", () => {

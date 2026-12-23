@@ -12,7 +12,7 @@ import { type SortByType } from "@/lib/sort"
 import alerts from "@/lib/alerts"
 import drive from "@/features/drive/drive"
 import { clearDriveSelection } from "@/features/drive/store/useDrive.store"
-import { getRealDriveItemParent } from "@/lib/sdkUnwrap"
+import { offlineParentOf } from "@/features/offline/offlineParent"
 import offline from "@/features/offline/offline"
 import { storeItemOffline } from "@/features/offline/storeItem"
 import { runBulk } from "@/lib/bulkOps"
@@ -366,7 +366,7 @@ export function buildBulkActionMenu({
 	// recipient's public key (SDK shareDir / shareFile). Grouped with
 	// the other "output" actions (download / save-to-photos). The
 	// picker is the confirmation gesture; no extra confirm dialog.
-	if (!hasUndecryptable && offersBulkFavoriteShare(drivePath)) {
+	if (!hasUndecryptable && driveFlags.everyNormalItem && offersBulkFavoriteShare(drivePath)) {
 		menuButtons.push({
 			id: "bulkShareFilenUser",
 			title: t("share_filen_user"),
@@ -414,13 +414,11 @@ export function buildBulkActionMenu({
 	// "show" when the per-item cache hasn't been populated yet.
 	const everySelectedKnownStoredOffline = liveItems.every(it => offline.isItemStoredSync(it) === true)
 
-	// Offline storage needs each item's PARENT directory resolved from cache
-	// (getRealDriveItemParent). A cache-search result from a never-browsed directory has an
-	// uncached parent → unresolvable. Mirror the single-item Make-offline contract (which
-	// HIDES its button when the parent is null, menuActionsDownload.ts) by hiding the bulk
-	// action unless EVERY selected item's parent resolves — otherwise the op below would
-	// silently skip those items while runBulk reports success (clearing the selection).
-	const everySelectedParentResolvable = liveItems.every(it => getRealDriveItemParent({ item: it, drivePath }) !== null)
+	// Offline storage needs each item's PARENT directory (offlineParentOf). Mirror the single-item
+	// Make-offline contract (which HIDES its button without one, menuActionsDownload.ts) by hiding the
+	// bulk action unless EVERY selected item has one — otherwise the op below would silently skip those
+	// items while runBulk reports success (clearing the selection).
+	const everySelectedParentResolvable = liveItems.every(it => offlineParentOf({ item: it, drivePath }) !== null)
 
 	if (
 		!hasUndecryptable &&
@@ -444,7 +442,7 @@ export function buildBulkActionMenu({
 					background: true,
 					clearSelection: clearDriveSelection,
 					op: async item => {
-						const parent = getRealDriveItemParent({ item, drivePath })
+						const parent = offlineParentOf({ item, drivePath })
 
 						if (!parent) {
 							// Defense-in-depth: the visibility gate above hides this action when any
@@ -491,8 +489,9 @@ export function buildBulkActionMenu({
 		)
 	}
 
-	// Trash — owned content the user can move to trash (excludes sharedIn / offline)
-	if (isOwnEditableView(drivePath)) {
+	// Trash — owned content the user can move to trash (excludes sharedIn / offline). By uuid alone, so
+	// undecryptable items keep it.
+	if (driveFlags.everyNormalItem && isOwnEditableView(drivePath)) {
 		menuButtons.push(
 			confirmBulkButton({
 				id: "bulkTrash",

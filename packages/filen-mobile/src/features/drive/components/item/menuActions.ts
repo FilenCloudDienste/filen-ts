@@ -6,6 +6,7 @@ import alerts from "@/lib/alerts"
 import {
 	buildDeletePermanentlyButton,
 	buildRestoreButton,
+	buildRevokeButton,
 	buildTrashButton,
 	confirmedDriveAction,
 	offersTrash
@@ -24,7 +25,8 @@ import { inputPrompt } from "@/lib/promptFlow"
 import { run, type ContentVerdict } from "@filen/shared"
 import { randomUUID } from "expo-crypto"
 import offline from "@/features/offline/offline"
-import { getRealDriveItemParent, normalParentUuidOf } from "@/lib/sdkUnwrap"
+import { offlineParentOf } from "@/features/offline/offlineParent"
+import { normalParentUuidOf } from "@/lib/sdkUnwrap"
 import * as Clipboard from "expo-clipboard"
 import { fetchData as fetchPublicLinkStatus, publicLinkUrlFromStatus } from "@/features/drive/queries/useDriveItemPublicLinkStatus.query"
 import { getDriveItemFileKind, getPreviewType } from "@/lib/previewType"
@@ -92,14 +94,14 @@ export function createMenuButtons({
 	t: TFunction
 }): MenuButton[] {
 	if (item.data.undecryptable) {
-		return buildUndecryptableMenuButtons({ item, drivePath, t })
+		return buildUndecryptableMenuButtons({ item, drivePath, isPreview, t })
 	}
 
 	const menuButtons: MenuButton[] = []
 	const fileKind = isFileItem(item) ? getDriveItemFileKind(item, verdict) : null
 	const previewType = fileKind === null ? null : (fileKind.kind ?? "unknown")
 
-	const parentForOfflineStorage = getRealDriveItemParent({
+	const parentForOfflineStorage = offlineParentOf({
 		item,
 		drivePath
 	})
@@ -431,7 +433,8 @@ export function createMenuButtons({
 	if (
 		downloadSubButtons.length > 0 &&
 		drivePath.type !== "offline" &&
-		(isFileItem(item) ? (item.data.decryptedMeta?.size ?? 0) > 0 : true)
+		// The server refuses to list a directory inside the trash, so only files download from there.
+		(isFileItem(item) ? (item.data.decryptedMeta?.size ?? 0) > 0 : drivePath.type !== "trash")
 	) {
 		menuButtons.push({
 			id: "download",
@@ -509,48 +512,6 @@ export function createMenuButtons({
 		})
 	}
 
-	if (drivePath.type === "sharedIn" && !drivePath.uuid) {
-		menuButtons.push({
-			id: "removeShare",
-			requiresOnline: true,
-			title: t("remove_share"),
-			icon: "delete",
-			destructive: true,
-			onPress: confirmedDriveAction({
-				item,
-				promptTitle: t("remove_share"),
-				promptMessage: t("confirm_remove_share"),
-				promptOkText: t("remove_share"),
-				action: () =>
-					drive.removeShare({
-						item,
-						parentUuid: drivePath.uuid ?? undefined
-					}),
-				// Close the preview when removing the share from inside it.
-				dismissOnSuccess: isPreview === true
-			})
-		})
-	}
-
-	if (drivePath.type === "sharedOut" && !drivePath.uuid) {
-		menuButtons.push({
-			id: "stopSharing",
-			requiresOnline: true,
-			title: t("stop_sharing"),
-			icon: "delete",
-			destructive: true,
-			onPress: confirmedDriveAction({
-				item,
-				promptTitle: t("stop_sharing"),
-				promptMessage: t("confirm_stop_sharing"),
-				promptOkText: t("stop_sharing"),
-				action: () => drive.removeShare({ item }),
-				// Close the preview when stopping sharing from inside it.
-				dismissOnSuccess: isPreview === true
-			})
-		})
-	}
-
 	if (drivePath.type === "links" && (item.type === "file" || item.type === "directory") && !drivePath.uuid) {
 		menuButtons.push({
 			id: "editPublicLink",
@@ -601,23 +562,12 @@ export function createMenuButtons({
 				alerts.normal(t("copied_to_clipboard"))
 			}
 		})
+	}
 
-		menuButtons.push({
-			id: "disablePublicLink",
-			requiresOnline: true,
-			title: t("disable_public_link"),
-			icon: "delete",
-			destructive: true,
-			onPress: confirmedDriveAction({
-				item,
-				promptTitle: t("disable_public_link"),
-				promptMessage: t("confirm_disable_public_link"),
-				promptOkText: t("disable"),
-				action: () => drive.disablePublicLink({ item }),
-				// Close the preview when disabling the link from inside it.
-				dismissOnSuccess: isPreview === true
-			})
-		})
+	const revokeButton = buildRevokeButton({ item, drivePath, isPreview, t })
+
+	if (revokeButton) {
+		menuButtons.push(revokeButton)
 	}
 
 	// Removing offline only makes sense on items that are TOP-LEVEL stored entries.
@@ -652,7 +602,7 @@ export function createMenuButtons({
 		})
 	}
 
-	if (offersTrash(drivePath)) {
+	if (offersTrash(drivePath, item)) {
 		menuButtons.push(buildTrashButton({ item, t }))
 	}
 
