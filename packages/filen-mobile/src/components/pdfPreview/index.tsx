@@ -3,7 +3,7 @@ import { ActivityIndicator } from "react-native"
 import { useTranslation } from "react-i18next"
 import { run } from "@filen/shared"
 import Dom from "@/components/pdfPreview/dom"
-import DomKeyboardHost, { DOM_HOST_WEBVIEW_PROPS } from "@/components/domKeyboardHost"
+import DomKeyboardHost, { DOM_HOST_BOOT_TIMEOUT_MS, DOM_HOST_WEBVIEW_PROPS } from "@/components/domKeyboardHost"
 import Text from "@/components/ui/text"
 import { PressableScale } from "@/components/ui/pressables"
 import View from "@/components/ui/view"
@@ -24,21 +24,10 @@ import { useResolveClassNames } from "@/hooks/useResolveClassNames"
 
 type Phase = "loading" | "ready" | "unsupported" | "error" | "passwordCancelled"
 
-// How long to wait for the viewer to announce itself before deciding the WebView is not going to
-// boot. Generous, because it covers bundle parse on a cold, slow device — but finite, because the
-// alternative is an opaque overlay with nothing behind it and no way out.
-//
-// This budget covers BOOT ONLY, and is cancelled the moment the viewer says `ready`. It deliberately
-// does not cover opening or painting the document: a large file can legitimately take longer than
-// this, and a password prompt can sit open for as long as the user needs. Timing those here turned a
-// slow document — or a user typing carefully — into a hard error. Once the viewer is alive, failures
-// arrive as events, so there is nothing left for a timer to catch.
-const BOOT_TIMEOUT_MS = 20000
-
 /**
  * How long to wait for the viewer to answer a save request before giving up on it.
  *
- * Distinct from the boot budget above, which is cleared once the viewer says `ready` and so can
+ * Distinct from the boot budget, which is cleared once the viewer says `ready` and so can
  * never cover a save. Serialising a large document is slow, hence generous — but finite, because
  * the promise is awaited behind a modal that blocks every touch, so a renderer killed mid-save
  * would otherwise leave the app unusable until it is force-quit.
@@ -93,11 +82,19 @@ const PdfPreview = ({
 	const promptingRef = useRef<boolean>(false)
 	const lastRequestIdRef = useRef<string | null>(null)
 	const lastPasswordIncorrectRef = useRef<boolean>(false)
+	const rendererDeadRef = useRef<boolean>(false)
 	const bgBackground = useResolveClassNames("bg-background")
+	const textForeground = useResolveClassNames("text-foreground")
 
 	// The viewer posts `ready` once its bundle has evaluated and its capability checks have passed. If
 	// that never arrives, nothing else will either — no document, no error — so the overlay would stay
 	// up forever.
+	//
+	// The budget covers BOOT ONLY, and is cancelled the moment the viewer says `ready`. It deliberately
+	// does not cover opening or painting the document: a large file can legitimately take longer than
+	// this, and a password prompt can sit open for as long as the user needs. Timing those here turned a
+	// slow document — or a user typing carefully — into a hard error. Once the viewer is alive, failures
+	// arrive as events, so there is nothing left for a timer to catch.
 	useEffect(() => {
 		if (booted || phase !== "loading") {
 			return
@@ -107,7 +104,7 @@ const PdfPreview = ({
 			logger.error("pdfPreview", "the viewer did not report ready in time")
 
 			setPhase("error")
-		}, BOOT_TIMEOUT_MS)
+		}, DOM_HOST_BOOT_TIMEOUT_MS)
 
 		return () => {
 			clearTimeout(timeout)
@@ -184,9 +181,16 @@ const PdfPreview = ({
 	// A dead renderer is definitive: it will never answer a save. Settling here rather than waiting
 	// out the watchdog is the difference between a moment's error and two minutes behind a modal that
 	// blocks every touch.
+	//
+	// The same goes for a save started later, so the death is recorded and never reset: nothing revives
+	// the renderer in place, a reopened document gets a new instance. The edits lived only in the dead
+	// page, so they are reported gone rather than offered for a save that cannot succeed.
 	const rendererDied = () => {
+		rendererDeadRef.current = true
+
 		saveTarget.discard()
 		settleSave(null)
+		onEditedChange(false)
 
 		setPhase("error")
 	}
@@ -199,8 +203,8 @@ const PdfPreview = ({
 			: () =>
 					new Promise<File | null>(resolve => {
 						// A save already in flight owns the write target; starting a second one would
-						// re-arm it under the first and strand this promise.
-						if (saveResolverRef.current) {
+						// re-arm it under the first and strand this promise. A dead renderer never answers one.
+						if (rendererDeadRef.current || saveResolverRef.current) {
 							resolve(null)
 
 							return
@@ -398,7 +402,7 @@ const PdfPreview = ({
 					{phase === "loading" ? (
 						<ActivityIndicator
 							size="small"
-							color="white"
+							color={textForeground.color}
 						/>
 					) : phase === "passwordCancelled" ? (
 						<PressableScale

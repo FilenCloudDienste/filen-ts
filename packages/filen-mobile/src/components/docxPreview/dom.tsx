@@ -1,6 +1,6 @@
 "use dom"
 
-import { useRef, useState } from "react"
+import { useRef } from "react"
 import { renderAsync } from "docx-preview"
 import { readAllBytes, type RangeReader } from "@/lib/rangeTransfer"
 import useEffectOnce from "@/hooks/useEffectOnce"
@@ -8,7 +8,8 @@ import { installDomConsoleProxy } from "@/hooks/useDomEvents/domConsoleProxy"
 import { installDomViewportReset } from "@/lib/domViewport"
 import { hardenDocxDom } from "@/components/docxPreview/linkSafety"
 import { classifyUntrustedLinkHref } from "@/lib/untrustedLinks"
-import { EXTERNAL_URL_ATTRIBUTE, postExternalLink } from "@/lib/domExternalLink"
+import { EXTERNAL_URL_ATTRIBUTE, postExternalLink, postToNativeWebView } from "@/lib/domExternalLink"
+import { DOCX_STATUS_KEY, type DocxStatus } from "@/components/docxPreview/protocol"
 
 // Forward this WebView's console.* to the RN diagnostic logger (see domConsoleProxy).
 installDomConsoleProxy()
@@ -65,6 +66,12 @@ contentSecurityPolicy.setAttribute(
 
 document.head.appendChild(contentSecurityPolicy)
 
+function postStatus(status: DocxStatus): void {
+	postToNativeWebView({
+		[DOCX_STATUS_KEY]: status
+	})
+}
+
 const Dom = ({
 	readRange,
 	fileSize,
@@ -86,7 +93,6 @@ const Dom = ({
 	const container = useRef<HTMLDivElement>(null)
 	const didLoadRef = useRef<boolean>(false)
 	const cancelledRef = useRef<boolean>(false)
-	const [error, setError] = useState<string | null>(null)
 
 	const load = async () => {
 		const containerElement = container.current
@@ -141,17 +147,26 @@ const Dom = ({
 			// creates no anchors. The capture-phase click handler below re-checks at tap time
 			// regardless, so a node this sweep somehow misses still cannot navigate anywhere.
 			hardenDocxDom(containerElement)
+
+			if (!cancelledRef.current) {
+				postStatus("ready")
+			}
 		} catch (e) {
 			console.error(e)
 
-			didLoadRef.current = false
-			setError("Failed to render document")
+			// The host covers the page with the translated message.
+			if (!cancelledRef.current) {
+				postStatus("failed")
+			}
 		}
 	}
 
 	// Safe as a mount-only effect: the host renders this component only once its range source is open,
 	// so `readRange` is present at mount and never changes for a given document.
 	useEffectOnce(() => {
+		// Boot handshake, before the load it does not cover: retires the host's boot watchdog.
+		postStatus("booted")
+
 		load()
 
 		return () => {
@@ -240,26 +255,6 @@ const Dom = ({
 			visualViewport.removeEventListener("resize", onResize)
 		}
 	})
-
-	if (error !== null) {
-		return (
-			<div
-				style={{
-					width: "100%",
-					height: "100%",
-					display: "flex",
-					alignItems: "center",
-					justifyContent: "center",
-					// Same reason as the viewer box below: height + padding must not exceed the clipped root.
-					boxSizing: "border-box",
-					paddingTop: paddingTop ? `${paddingTop}px` : undefined,
-					paddingBottom: paddingBottom ? `${paddingBottom}px` : undefined
-				}}
-			>
-				<span style={{ color: "#888", fontSize: "14px" }}>{error}</span>
-			</div>
-		)
-	}
 
 	return (
 		<div

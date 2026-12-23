@@ -1,3 +1,4 @@
+import { useState } from "react"
 import View from "@/components/ui/view"
 import DocxPreview from "@/components/docxPreview"
 import { MAX_DOCX_BYTES } from "@/components/docxPreview/constants"
@@ -13,9 +14,13 @@ const PreviewDocx = ({ item }: { item: GalleryItemTagged }) => {
 	const { t } = useTranslation()
 	const headerHeight = useDrivePreviewStore(useShallow(state => state.headerHeight))
 	const insets = useSafeAreaInsets()
+	const [attempt, setAttempt] = useState<number>(0)
 
 	return (
 		<PreviewDocumentGate
+			// Retry reopens the file instead of only remounting the viewer: the range source has a
+			// cumulative read budget, which every reload of the same document would keep spending.
+			key={attempt}
 			item={item}
 			maxBytes={MAX_DOCX_BYTES}
 			// A .docx is a zip, so the header check is on the archive signature rather than on anything
@@ -35,6 +40,7 @@ const PreviewDocx = ({ item }: { item: GalleryItemTagged }) => {
 						key={galleryItemKey(item)}
 						readRange={source.readRange}
 						fileSize={source.size}
+						onRetry={() => setAttempt(current => current + 1)}
 						paddingTop={headerHeight ? headerHeight : undefined}
 						paddingBottom={insets.bottom}
 					/>

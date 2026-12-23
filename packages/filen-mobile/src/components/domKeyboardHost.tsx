@@ -41,6 +41,14 @@ export const DOM_HOST_WEBVIEW_PROPS = {
 	contentInsetAdjustmentBehavior: "never"
 } as const
 
+/**
+ * How long to wait for a DOM page to announce itself before deciding the WebView is not going to
+ * boot. Generous, because it covers bundle parse on a cold, slow device — but finite, because the
+ * alternative is a loading overlay with nothing behind it and no way out. Covers boot only: opening
+ * and rendering a document can legitimately take longer.
+ */
+export const DOM_HOST_BOOT_TIMEOUT_MS = 20000
+
 export const DomKeyboardHost = ({ children, className }: { children: React.ReactNode; className?: string }) => {
 	const insets = useSafeAreaInsets()
 
