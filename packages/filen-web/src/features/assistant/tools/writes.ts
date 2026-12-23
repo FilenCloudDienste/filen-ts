@@ -1,6 +1,6 @@
 import type { Note, NoteType } from "@filen/sdk-rs"
 import type { Playlist } from "@filen/shared"
-import { noteFlagChange } from "@filen/shared/assistant"
+import { COPY_STARTED_NOTE, noteFlagChange } from "@filen/shared/assistant"
 import type { BulkOutcome, BulkProgress } from "@/lib/actions/bulk"
 import { runBulkActivity } from "@/lib/activity/activity"
 import type { ActivityKeys } from "@/lib/activity/activity.logic"
@@ -516,7 +516,7 @@ export const copyItemsTool: ToolAdapter = async (input, scope) => {
 	}
 
 	return {
-		value: { copying: items.map(driveName), to: path ?? destination.name, note: "The copy runs as a transfer; it shows in Transfers." }
+		value: { copying: items.map(driveName), to: path ?? destination.name, note: COPY_STARTED_NOTE }
 	}
 }
 

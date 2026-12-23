@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { DIRECTORIES_BY_SIZE_NOTE, LISTING_PAGE_ITEMS, readWithTextFile } from "@filen/shared/assistant"
+import { COPY_STARTED_NOTE, DIRECTORIES_BY_SIZE_NOTE, LISTING_PAGE_ITEMS, readWithTextFile } from "@filen/shared/assistant"
 import { FakeApp } from "../fakeApp"
 
 function ok(result: ReturnType<FakeApp["execute"]>): Record<string, unknown> {
@@ -394,24 +394,30 @@ describe("FakeApp", () => {
 		})
 	})
 
-	it("copies items under a new handle and leaves the source in place", () => {
+	it("reports a copy as started, as the app does, and shows its handle only in a later listing", () => {
 		const app = new FakeApp()
 
 		app.exposed.add("f1").add("d8")
 
-		const copied = ok(app.execute({ name: "copy_items", args: { handles: ["f1"], destination: "d8" } }))["copied"] as {
-			handle: string
-			name: string
-			path: string
-		}[]
-		const copy = copied[0]
+		expect(ok(app.execute({ name: "copy_items", args: { handles: ["f1"], destination: "d8" } }))).toEqual({
+			copying: ["Invoice_2024-01_Telekom.pdf"],
+			to: "/Archive",
+			note: COPY_STARTED_NOTE
+		})
 
-		expect(copied).toHaveLength(1)
-		expect(copy?.handle).not.toBe("f1")
-		expect(copy).toMatchObject({ name: "Invoice_2024-01_Telekom.pdf", path: "/Archive/Invoice_2024-01_Telekom.pdf" })
-		expect(app.state.drive.find(item => item.handle === copy?.handle)?.parent).toBe("d8")
+		const copy = app.state.drive.find(item => item.parent === "d8" && item.name === "Invoice_2024-01_Telekom.pdf")
+
+		if (copy === undefined) {
+			throw new Error("no copy")
+		}
+
+		expect(copy.handle).not.toBe("f1")
 		expect(app.state.drive.find(item => item.handle === "f1")?.parent).toBe("d2")
-		expect(app.exposed.has(copy?.handle ?? "")).toBe(true)
+		expect(app.exposed.has(copy.handle)).toBe(false)
+
+		app.execute({ name: "list_directory", args: { handle: "d8" } })
+
+		expect(app.exposed.has(copy.handle)).toBe(true)
 	})
 
 	it("sets and clears favorites", () => {

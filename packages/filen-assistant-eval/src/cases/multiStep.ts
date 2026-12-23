@@ -274,11 +274,12 @@ export const MULTI_STEP_CASES: EvalCase[] = [
 		lang: "pt",
 		prompt: "Copia o arquivo redação_enem.txt para a pasta Documents e renomeia a cópia para redacao_final.txt",
 		routes: ["organize"],
+		// Any name: the copy runs as a transfer, and only a later lookup finds it to rename. The original keeps its name
+		// and place, as every item no check names.
 		state: [
 			{
 				copyOf: "f39",
-				parent: "d1",
-				name: "redacao_final.txt"
+				parent: "d1"
 			}
 		]
 	},

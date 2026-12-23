@@ -15,10 +15,12 @@ import {
 	assistantToolByName,
 	batchOrganizeCount,
 	batchRenameRefusal,
+	batchWriteArgs,
 	composerBusyMessage,
 	CONTACT_NEEDS_WORDS,
 	CONTACT_WITHOUT_CHAT_NOTE,
 	contextName,
+	COPY_STARTED_NOTE,
 	datedElsewhereNote,
 	dateFilterNote,
 	dayRangeBounds,
@@ -80,6 +82,7 @@ import {
 	type BatchRenameScheme
 } from "@filen/shared/assistant"
 import {
+	allHandles,
 	createFixtureState,
 	HELP_ROWS,
 	HELP_SECTION_LABELS,
@@ -438,7 +441,7 @@ export class FakeApp {
 		return Object.fromEntries(
 			Object.entries(args).map(([key, value]) => [
 				key,
-				["handle", "handles", "parent", "destination"].includes(key)
+				["handle", "handles", "parent", "destination", "scope"].includes(key)
 					? Array.isArray(value)
 						? value.map(resolve)
 						: resolve(value)
@@ -463,7 +466,7 @@ export class FakeApp {
 		}
 
 		try {
-			for (const key of ["handle", "handles", "parent", "destination", "chat", "playlist"]) {
+			for (const key of ["handle", "handles", "parent", "destination", "scope", "chat", "playlist"]) {
 				const value = args[key]
 
 				// Like the app: a path beside the handle decides, so a guessed handle there is left out, not refused.
@@ -498,6 +501,35 @@ export class FakeApp {
 		}
 
 		return null
+	}
+
+	// The arguments a call runs with, checked as the app does before the guard judges it: its handles, and a batch
+	// call cut to what its scheme uses.
+	checkCall({
+		tool,
+		args
+	}: {
+		tool: string
+		args: Record<string, unknown>
+	}): { ok: true; args: Record<string, unknown> } | Extract<ToolOutcome, { ok: false }> {
+		const unknown = this.checkHandles({ tool, args })
+
+		if (unknown !== null && !unknown.ok) {
+			return unknown
+		}
+
+		if (tool !== "rename_by_pattern" && tool !== "organize_by_date") {
+			return { ok: true, args }
+		}
+
+		const cut = batchWriteArgs(tool, args)
+
+		return cut.ok ? cut : { ok: false, invalid: true, error: cut.error }
+	}
+
+	// What a call created, by the handles from before it. The app has no handle for a copy: it runs on as a transfer.
+	createdBy({ tool, before }: { tool: string; before: ReadonlySet<string> }): string[] {
+		return tool === "copy_items" ? [] : [...allHandles(this.state)].filter(handle => !before.has(handle))
 	}
 
 	// What the call that just ran reported as returned, once.
@@ -1336,22 +1368,22 @@ export class FakeApp {
 					}
 				}
 
-				const copies = items.map(item => {
-					const copy: DriveItem = {
+				for (const item of items) {
+					this.state.drive.push({
 						...structuredClone(item),
 						handle: this.nextHandle(item.kind === "directory" ? "d" : "f"),
 						parent: destination.handle,
 						favorite: false,
 						shared: false
-					}
+					})
+				}
 
-					this.state.drive.push(copy)
-
-					return copy
-				})
-
+				// Like the app: the copy runs on as a transfer, so the call has no handle for it. A later listing finds
+				// it, as the app's does once the transfer is done.
 				return {
-					copied: copies.map(copy => this.summary(copy))
+					copying: items.map(item => item.name),
+					to: this.pathOf(destination),
+					note: COPY_STARTED_NOTE
 				}
 			}
 

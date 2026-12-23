@@ -221,6 +221,7 @@ export function trashSectionNote(count: number): { note?: string } {
 export const ROOT_NOT_SHAREABLE = "The drive root cannot be shared or linked; ask about an item in it"
 export const SHARED_WITH_YOU_NOTE = "Its owner manages its links and shares."
 export const NO_TRANSFERS_NOTE = "No uploads or downloads in this tab since it was opened."
+export const COPY_STARTED_NOTE = "The copy runs as a transfer; it shows in Transfers."
 
 // search_note_text reads only the note text already on this device, never fetching one, and stops past this
 // many characters of it in one call.

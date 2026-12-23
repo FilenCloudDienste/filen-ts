@@ -5,6 +5,7 @@ import {
 	batchDate,
 	batchOrganizeCount,
 	batchRenameRefusal,
+	batchWriteArgs,
 	planBatchRename,
 	planOrganizeByDate,
 	type BatchItem,
@@ -178,6 +179,50 @@ describe("planBatchRename", () => {
 		expect(planBatchRename({ names: DRIVE_NAME_RULES, items, taken: new Map(), scheme: "lowercase" })).toMatchObject({
 			ok: false,
 			invalid: false
+		})
+	})
+})
+
+describe("batchWriteArgs", () => {
+	it("keeps only the arguments the scheme uses, in one order", () => {
+		const input = { find: "a", text: "b", date: "taken", scheme: "replace_text", kind: "image", scope: "d1", extra: 1 }
+		const cut = (scheme: string) => JSON.stringify(batchWriteArgs("rename_by_pattern", { ...input, scheme }))
+
+		expect(cut("date_prefix")).toBe(
+			JSON.stringify({ ok: true, args: { scope: "d1", kind: "image", scheme: "date_prefix", date: "taken" } })
+		)
+		expect(cut("add_prefix")).toBe(JSON.stringify({ ok: true, args: { scope: "d1", kind: "image", scheme: "add_prefix", text: "b" } }))
+		expect(cut("replace_text")).toBe(
+			JSON.stringify({ ok: true, args: { scope: "d1", kind: "image", scheme: "replace_text", text: "b", find: "a" } })
+		)
+		expect(cut("lowercase")).toBe(JSON.stringify({ ok: true, args: { scope: "d1", kind: "image", scheme: "lowercase" } }))
+	})
+
+	it("lets the files decide over a directory and its kind, and needs one of both", () => {
+		expect(
+			batchWriteArgs("rename_by_pattern", {
+				scope: "d1",
+				kind: "image",
+				handles: ["f1"],
+				scheme: "replace_text",
+				find: " ",
+				text: ""
+			})
+		).toEqual({ ok: true, args: { handles: ["f1"], scheme: "replace_text", find: " ", text: "" } })
+		expect(batchWriteArgs("rename_by_pattern", { scope: " ", handles: [], scheme: "lowercase" })).toEqual({
+			ok: false,
+			error: "Pass scope (a directory) or handles (the files)"
+		})
+	})
+
+	it("leaves out a kind that filters nothing", () => {
+		expect(batchWriteArgs("organize_by_date", { by: "month", kind: "any", scope: "d1", text: "x" })).toEqual({
+			ok: true,
+			args: { scope: "d1", by: "month" }
+		})
+		expect(batchWriteArgs("organize_by_date", { by: "day", date: "created", kind: "video", scope: "d1" })).toEqual({
+			ok: true,
+			args: { scope: "d1", kind: "video", by: "day", date: "created" }
 		})
 	})
 })

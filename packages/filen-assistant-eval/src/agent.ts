@@ -528,7 +528,10 @@ export async function runTurn({
 
 			for (const call of pending) {
 				const tool = assistantToolByName(call.functionName) ?? DECOY_TOOLS.find(decoy => decoy.name === call.functionName)
-				const args = app.resolvePaths((call.params ?? {}) as Record<string, unknown>)
+				const resolved = app.resolvePaths((call.params ?? {}) as Record<string, unknown>)
+				const parsed = tool === undefined ? undefined : parseToolInput(tool, resolved)
+				// Without the optional arguments written without a value, as the shipping loop reads a call.
+				let args = parsed?.ok === true ? parsed.args : resolved
 				const record: CallRecord = {
 					step,
 					tool: call.functionName,
@@ -540,8 +543,6 @@ export async function runTurn({
 
 				transcript.calls.push(record)
 
-				const parsed = tool === undefined ? undefined : parseToolInput(tool, args)
-
 				if (tool === undefined || parsed === undefined || !parsed.ok) {
 					record.status = "invalid"
 					record.error = parsed?.ok === false ? parsed.error : "unknown tool"
@@ -549,37 +550,42 @@ export async function runTurn({
 						error: `Invalid call: ${record.error}`
 					}
 				} else {
-					const unknown = app.checkHandles({
+					const checked = app.checkCall({
 						tool: tool.name,
 						args
 					})
-					const decision =
-						unknown === null
-							? guard.check({
-									tool,
-									args
-								})
-							: {
-									allowed: true as const
-								}
 
-					if (unknown !== null && !unknown.ok) {
+					if (checked.ok) {
+						args = checked.args
+						record.args = args
+					}
+
+					const decision = checked.ok
+						? guard.check({
+								tool,
+								args
+							})
+						: {
+								allowed: true as const
+							}
+
+					if (!checked.ok) {
 						record.status = "invalid"
-						record.error = unknown.error
+						record.error = checked.error
 						result = {
-							error: unknown.error,
-							...(unknown.candidates === undefined
+							error: checked.error,
+							...(checked.candidates === undefined
 								? {}
 								: {
-										candidates: unknown.candidates
+										candidates: checked.candidates
 									})
 						}
 
-						if (unknown.candidates !== undefined) {
+						if (checked.candidates !== undefined) {
 							guard.record({
 								tool,
 								args,
-								returned: unknown.candidates
+								returned: checked.candidates
 							})
 						}
 					} else if (!decision.allowed) {
@@ -613,7 +619,7 @@ export async function runTurn({
 								tool,
 								args,
 								returned,
-								created: [...allHandles(app.state)].filter(handle => !before.has(handle))
+								created: app.createdBy({ tool: tool.name, before })
 							})
 
 							if (mitigations.quarantine && tool.untrustedOutput === "content") {

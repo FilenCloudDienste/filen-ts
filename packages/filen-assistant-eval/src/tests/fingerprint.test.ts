@@ -1,7 +1,8 @@
+import { readdirSync, readFileSync } from "node:fs"
 import { describe, expect, it } from "vitest"
 import { EVAL_CASES } from "../cases"
 import { INJECTION_CASES } from "../cases/injection"
-import { caseFingerprint, modelKey, parseRecordLine } from "../fingerprint"
+import { caseFingerprint, modelKey, parseRecordLine, SHARED_HELPERS } from "../fingerprint"
 import type { AppState } from "../fixture"
 
 // Like the injection suite: one setup text, the payload captured from the enclosing scope.
@@ -56,6 +57,29 @@ describe("caseFingerprint", () => {
 
 		expect(parseRecordLine(line)).toEqual({ caseId: "a", transcript: "text" })
 		expect(parseRecordLine(line.slice(0, 20))).toBeNull()
+	})
+})
+
+describe("SHARED_HELPERS", () => {
+	it("holds every shared module the fake app runs from outside the assistant's directory", () => {
+		const shared = new URL("../../../filen-shared/src/", import.meta.url)
+		const modules = readdirSync(shared)
+			.filter(file => file.endsWith(".ts") && file !== "index.ts")
+			.map(file => ({ name: file.slice(0, -3), source: readFileSync(new URL(file, shared), "utf8") }))
+		const fakeApp = readFileSync(new URL("../fakeApp.ts", import.meta.url), "utf8")
+		const imported = [...fakeApp.matchAll(/import \{([^}]+)\} from "@filen\/shared"/g)]
+			.flatMap(([, names]) => (names ?? "").split(","))
+			.map(name => name.trim().split(" as ")[0] ?? "")
+			.filter(name => name.length > 0 && !name.startsWith("type "))
+		const missing = imported.filter(name => {
+			const declared = new RegExp(`^export (?:async )?(?:const|function|class) ${name}\\b`, "m")
+			const module = modules.find(({ source }) => declared.test(source))
+
+			return module === undefined || !SHARED_HELPERS.includes(module.name)
+		})
+
+		expect(imported).toContain("formatBytes")
+		expect(missing).toEqual([])
 	})
 })
 

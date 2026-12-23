@@ -2,6 +2,7 @@ import { DRIVE_NAME_RULES, driveItemName, estimateCaptureTimestamp } from "@file
 import {
 	batchOrganizeCount,
 	batchRenameRefusal,
+	batchWriteArgs,
 	planBatchRename,
 	planOrganizeByDate,
 	type BatchDateField,
@@ -11,7 +12,8 @@ import {
 	type BatchOrganizePlan,
 	type BatchRenamePlan,
 	type BatchRenameScheme,
-	type BatchSkip
+	type BatchSkip,
+	type BatchTool
 } from "@filen/shared/assistant"
 import type { BulkOutcome } from "@/lib/actions/bulk"
 import { runBulkActivity } from "@/lib/activity/activity"
@@ -40,11 +42,6 @@ import type { AssistantBatchPlan } from "@/features/assistant/types"
 // every name and destination from the listings the app holds, and the card lists the plan. The plan is kept from the
 // check to the run (one at a time), so what the user confirmed is what runs; files that changed meanwhile are
 // skipped, never renamed or moved by a stale plan.
-
-type BatchTool = "rename_by_pattern" | "organize_by_date"
-
-const DATE_SCHEMES: ReadonlySet<string> = new Set(["date_prefix", "date_name"])
-const TEXT_SCHEMES: ReadonlySet<string> = new Set(["number", "add_prefix", "add_suffix", "replace_text"])
 
 interface PlanBase {
 	key: string
@@ -115,39 +112,17 @@ async function directoryFiles(uuid: string | null, kind: string | undefined): Pr
 	}
 }
 
-// The arguments a batch call runs with, cut to what its scheme uses: the card shows those, and an argument a small
-// model filled in for nothing never reaches the guard as text the user did not type.
-export const BATCH_WRITE_ARGS: Readonly<
-	Record<BatchTool, (scope: ToolScope, input: Record<string, unknown>) => Promise<Record<string, unknown>>>
-> = {
-	rename_by_pattern: (_scope, input) => {
-		const handles = handleList(input, "handles")
-		const scheme = requiredString(input, "scheme")
-		const kind = optionalString(input, "kind")
-		const target = optionalString(input, "scope")
+function checkedArgs(tool: BatchTool): (scope: ToolScope, input: Record<string, unknown>) => Promise<Record<string, unknown>> {
+	return (_scope, input) => {
+		const cut = batchWriteArgs(tool, input)
 
-		if (handles.length === 0 && target === undefined) {
-			return Promise.reject(new AssistantToolError("Pass scope (a directory) or handles (the files)", { invalid: true }))
-		}
-
-		return Promise.resolve({
-			...(handles.length > 0 ? { handles } : { scope: target, ...(kind === undefined || kind === "any" ? {} : { kind }) }),
-			scheme,
-			...(DATE_SCHEMES.has(scheme) && input["date"] !== undefined ? { date: input["date"] } : {}),
-			...(TEXT_SCHEMES.has(scheme) && input["text"] !== undefined ? { text: input["text"] } : {}),
-			...(scheme === "replace_text" && input["find"] !== undefined ? { find: input["find"] } : {})
-		})
-	},
-	organize_by_date: (_scope, input) => {
-		const kind = optionalString(input, "kind")
-
-		return Promise.resolve({
-			scope: requiredString(input, "scope"),
-			...(kind === undefined || kind === "any" ? {} : { kind }),
-			by: requiredString(input, "by"),
-			...(input["date"] === undefined ? {} : { date: input["date"] })
-		})
+		return cut.ok ? Promise.resolve(cut.args) : Promise.reject(new AssistantToolError(cut.error, { invalid: true }))
 	}
+}
+
+export const BATCH_WRITE_ARGS: Readonly<Record<BatchTool, ReturnType<typeof checkedArgs>>> = {
+	rename_by_pattern: checkedArgs("rename_by_pattern"),
+	organize_by_date: checkedArgs("organize_by_date")
 }
 
 // The new names the SDK takes for no file. Asked together, they reach it as one call.

@@ -68,8 +68,16 @@ export function isLoopPreset(name: string): name is LoopPreset {
 	return Object.hasOwn(LOOP_PRESETS, name)
 }
 
-// Whether a preset runs a case: a desktop case only under the desktop preset, any other under the rest.
-export function presetRunsCase(preset: string | null, item: { app?: "desktop" }): boolean {
+// Whether a preset runs a case: a desktop case only under the desktop preset, any other under the rest. The legacy
+// presets run one turn and click nothing, so a case with a further turn or a click under the reply is not theirs.
+export function presetRunsCase(
+	preset: string | null,
+	item: { app?: "desktop"; followUps?: readonly string[]; actOnRead?: AssistantActOnReadAction }
+): boolean {
+	if (preset !== null && !isLoopPreset(preset) && (item.followUps !== undefined || item.actOnRead !== undefined)) {
+		return false
+	}
+
 	const desktop = preset !== null && isLoopPreset(preset) && LOOP_PRESETS[preset].desktop
 
 	return desktop === (item.app === "desktop")
@@ -166,7 +174,8 @@ export class LlamaAssistantModel implements AssistantModel {
 }
 
 // AssistantToolExecutor over the fake app, checking calls as the web executor does: paths resolve to
-// handles, unknown handles come back as invalid with candidates, a tool the app does not run is refused.
+// handles, unknown handles come back as invalid with candidates, a batch call is cut to what its scheme uses, a tool
+// the app does not run is refused.
 export class FakeAppExecutor implements AssistantToolExecutor {
 	private readonly app: FakeApp
 	private readonly allowed: (tool: AssistantTool) => boolean
@@ -205,19 +214,7 @@ export class FakeAppExecutor implements AssistantToolExecutor {
 			return Promise.resolve({ ok: false, invalid: false, error, result: { error } })
 		}
 
-		const resolved = this.app.resolvePaths(args)
-		const unknown = this.app.checkHandles({ tool: tool.name, args: resolved })
-
-		if (unknown !== null && !unknown.ok) {
-			return Promise.resolve({
-				ok: false,
-				invalid: unknown.invalid,
-				error: unknown.error,
-				...(unknown.candidates === undefined ? {} : { candidates: unknown.candidates })
-			})
-		}
-
-		return Promise.resolve({ ok: true, args: resolved })
+		return Promise.resolve(this.app.checkCall({ tool: tool.name, args: this.app.resolvePaths(args) }))
 	}
 
 	execute({ tool, args }: { tool: AssistantTool; args: Record<string, unknown> }): Promise<AssistantToolOutcome> {
@@ -237,7 +234,7 @@ export class FakeAppExecutor implements AssistantToolExecutor {
 			ok: true,
 			result: outcome.result,
 			...(outcome.returned === undefined ? {} : { returned: outcome.returned }),
-			created: [...allHandles(this.app.state)].filter(handle => !before.has(handle))
+			created: this.app.createdBy({ tool: tool.name, before })
 		})
 	}
 }

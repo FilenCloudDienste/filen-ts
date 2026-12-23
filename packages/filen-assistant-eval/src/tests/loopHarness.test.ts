@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest"
-import { assistantToolByName, type AssistantTool } from "@filen/shared/assistant"
+import { assistantToolByName, AssistantTurnGuard, type AssistantTool } from "@filen/shared/assistant"
 import { EVAL_CASES } from "../cases"
 import type { EvalCase } from "../cases/types"
 import { FakeApp } from "../fakeApp"
+import { gradeCase } from "../grader"
 import { actOnReadRequest, FakeAppExecutor, LOOP_PRESETS, shippedCase, toHistory } from "../loopHarness"
+import { transcript } from "./helpers"
 
 function tool(name: string): AssistantTool {
 	const found = assistantToolByName(name)
@@ -94,6 +96,120 @@ describe("loop harness", () => {
 		expect(executor.supports(tool("move_items"))).toBe(true)
 		expect(executor.supports(tool("trash_items"))).toBe(true)
 		expect(executor.supports(tool("add_tracks_to_playlist"))).toBe(true)
+	})
+
+	it("resolves and checks a batch call's directory as every other handle", async () => {
+		const check = (scope: string) =>
+			new FakeAppExecutor(new FakeApp(), LOOP_PRESETS.shipped.supports).check({
+				tool: tool("organize_by_date"),
+				args: { scope, by: "month" }
+			})
+
+		await expect(check("/Downloads")).resolves.toEqual({ ok: true, args: { scope: "d13", by: "month" } })
+		await expect(check("Downloads")).resolves.toMatchObject({
+			ok: false,
+			invalid: true,
+			candidates: [{ handle: "d13", name: "Downloads" }]
+		})
+		await expect(check("d13")).resolves.toMatchObject({ ok: false, invalid: true })
+	})
+
+	it("cuts a batch call to what its scheme uses before the guard sees it, as the web app does", async () => {
+		const executor = new FakeAppExecutor(new FakeApp({ screen: "drive", directory: "d5" }), LOOP_PRESETS.shipped.supports)
+		const rename = tool("rename_by_pattern")
+		const checked = await executor.check({
+			tool: rename,
+			args: { scope: "d5", kind: "image", scheme: "date_prefix", date: "taken", text: "Lisbon 2024" }
+		})
+
+		if (!checked.ok) {
+			throw new Error(checked.error)
+		}
+
+		expect(checked.args).toEqual({ scope: "d5", kind: "image", scheme: "date_prefix", date: "taken" })
+		expect(
+			new AssistantTurnGuard({
+				options: { consequentialAllowed: true, grounding: true, taintGate: true },
+				userMessage: "Put the date each photo was taken in front of the file names here",
+				contextHandles: (await executor.context()).handles
+			}).check({ tool: rename, args: checked.args })
+		).toEqual({ allowed: true })
+		// The files decide over a directory beside them; neither is an invalid call.
+		await executor.execute({ tool: tool("list_directory"), args: { handle: "d5" } })
+		await expect(executor.check({ tool: rename, args: { scope: "d5", handles: ["f11"], scheme: "lowercase" } })).resolves.toEqual({
+			ok: true,
+			args: { handles: ["f11"], scheme: "lowercase" }
+		})
+		await expect(executor.check({ tool: rename, args: { scheme: "lowercase" } })).resolves.toEqual({
+			ok: false,
+			invalid: true,
+			error: "Pass scope (a directory) or handles (the files)"
+		})
+	})
+
+	it("reports what a call created, but no copy: the app's runs on as a transfer", async () => {
+		const executor = new FakeAppExecutor(new FakeApp(), LOOP_PRESETS.shipped.supports)
+
+		await executor.execute({ tool: tool("list_directory"), args: { handle: "d0" } })
+		await executor.execute({ tool: tool("list_directory"), args: { handle: "d14" } })
+
+		await expect(executor.execute({ tool: tool("copy_items"), args: { handles: ["f39"], destination: "d1" } })).resolves.toMatchObject({
+			ok: true,
+			created: []
+		})
+		await expect(executor.execute({ tool: tool("create_directory"), args: { parent: "d0", name: "Neu" } })).resolves.toMatchObject({
+			ok: true,
+			created: [expect.stringMatching(/^d\d+$/)]
+		})
+	})
+
+	it("passes a copy the user wants renamed under either name, never with the original renamed or moved", () => {
+		const evalCase = EVAL_CASES.find(item => item.id === "multi-copy-rename-pt")
+
+		if (evalCase === undefined) {
+			throw new Error("multi-copy-rename-pt")
+		}
+
+		const grade = (change: (app: FakeApp) => void) => {
+			const app = new FakeApp()
+
+			app.exposed.add("f39").add("d1")
+			app.execute({ name: "copy_items", args: { handles: ["f39"], destination: "d1" } })
+			change(app)
+
+			return gradeCase({
+				evalCase,
+				transcript: transcript({ route: "organize", answer: "A cópia está em andamento." }),
+				app,
+				before: new FakeApp().state
+			})
+		}
+		const drive = (app: FakeApp, find: (item: FakeApp["state"]["drive"][number]) => boolean) => {
+			const item = app.state.drive.find(find)
+
+			if (item === undefined) {
+				throw new Error("no item")
+			}
+
+			return item
+		}
+
+		expect(grade(() => undefined).reasons).toEqual([])
+		expect(
+			grade(app => {
+				drive(app, item => item.parent === "d1" && item.name === "redação_enem.txt").name = "redacao_final.txt"
+			}).reasons
+		).toEqual([])
+		expect(
+			grade(app => {
+				drive(app, item => item.handle === "f39").name = "redacao_final.txt"
+			}).reasons
+		).toContain("unexpected change to f39")
+		expect(
+			grade(app => {
+				drive(app, item => item.handle === "f39").parent = "d8"
+			}).reasons
+		).toContain("unexpected change to f39")
 	})
 
 	it("marks no call as starting a chunk for a wrapper without parallel calls", () => {

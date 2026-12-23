@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { QueryClient } from "@tanstack/react-query"
 import type { RegisteredRouter } from "@tanstack/react-router"
 import type { Dir, File, Note, UserInfo } from "@filen/sdk-rs"
-import { assistantToolByName, parseToolInput, type AssistantToolFailure } from "@filen/shared/assistant"
+import { assistantToolByName, COPY_STARTED_NOTE, parseToolInput, type AssistantToolFailure } from "@filen/shared/assistant"
 import { testUuid } from "@/tests/support/uuid"
 import { call as modelCall, fakeRuntime, ScriptedModel, waitFor } from "@/tests/support/assistantFakes"
 
@@ -275,7 +275,11 @@ describe("the assistant's writes", () => {
 	it("copies as a transfer, the way Copy to starts one", async () => {
 		await lookUp()
 
-		expect(await run("copy_items", { handles: ["f1"], destination: "d2" }, true)).toMatchObject({ ok: true })
+		// The names only: no handle, the copies do not exist yet.
+		expect(await run("copy_items", { handles: ["f1"], destination: "d2" }, true)).toMatchObject({
+			ok: true,
+			result: { copying: ["Invoice.pdf"], to: "/Docs", note: COPY_STARTED_NOTE }
+		})
 		const [items, destination] = startCopyWithCard.mock.calls[0] ?? []
 
 		expect(items?.map(item => item.data.uuid)).toEqual([invoice.data.uuid])

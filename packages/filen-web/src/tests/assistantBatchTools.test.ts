@@ -199,6 +199,12 @@ describe("rename_by_pattern", () => {
 		expect(call.checked).toMatchObject({ ok: false, error: "No file would get a new name; nothing to rename" })
 	})
 
+	it("sends a call that names neither a directory nor files back to be corrected", async () => {
+		const call = await run("rename_by_pattern", { scheme: "lowercase" })
+
+		expect(call.checked).toMatchObject({ ok: false, invalid: true, error: "Pass scope (a directory) or handles (the files)" })
+	})
+
 	it("skips a name the SDK refuses, asked once for the whole plan", async () => {
 		refused.add("hike_y.jpg")
 

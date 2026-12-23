@@ -5,42 +5,67 @@ import { EVAL_DATE_LINE } from "./prompts"
 
 const SHARED_ASSISTANT = new URL("../../filen-shared/src/assistant/", import.meta.url)
 
-// Shared helpers outside the assistant's directory that decide what a case measures: what the fake app renders
-// tool results with (formatBytes, storageSummary), which runs at tool-call time, so the built state below does not
-// cover it, and the tables the loop recognises a file name by.
-const SHARED_HELPERS = ["misc", "storageQuota", "fileExtensions", "fileIcon", "fileType"]
+// Shared helpers outside the assistant's directory that decide what a case measures: what the fake app works out and
+// renders tool results with (sizes, the desktop status, capture dates, the drive's name rules and order), which runs
+// at tool-call time, so the built state below does not cover it, and the tables the loop recognises a file name by.
+export const SHARED_HELPERS: readonly string[] = [
+	"misc",
+	"storageQuota",
+	"desktopStatus",
+	"photos",
+	"driveItem",
+	"naturalSort",
+	"fileExtensions",
+	"fileIcon",
+	"fileType"
+]
 
 // The eval sources that decide what a case measures: the fake app and its data, both loops, the chat
 // wrappers, the prompts and the worker's context settings (and, below, @filen/assistant-node's model mapping). Not the cases (each record hashes its own), the
 // graders (a grading change needs --fresh or another --out), the report or the CLI.
 const EVAL_SOURCES = ["agent", "chatWrappers", "decoys", "fakeApp", "fixture", "formulaSheet", "loopHarness", "prompts", "worker"]
 
-// The formula check and preview the formula suite runs every written formula through.
-const OFFICE_SOURCES = ["input/formulaCheck", "formula/preview"]
+// What the formula suite runs every written formula through: the check, the functions, references and cell input it
+// reads a formula by, the preview and the engine's own entry. Not the rest of the engine (its function plugins, the
+// locale and number format tables, hyperformula): a change there needs --fresh or another --out.
+const OFFICE_SOURCES = [
+	"input/formulaCheck",
+	"input/cellInput",
+	"functions/catalogue",
+	"refs/formulaRefs",
+	"formula/preview",
+	"formula/formulaEngine"
+]
 
 // What a stored result was measured against: every source of the shared assistant (prompts, tools and
 // their titles and guard metadata, the loop, guard, sanitizing, dates, budgets), the shared helpers and eval
 // sources above, the inference engine's version (its llama.cpp build, samplers, chat templates and grammar),
 // the case itself with the state its setup builds, and the model (its file's sha256 and context options). A record whose fingerprint differs
 // measured something else, so a resumed run does it again and the report leaves it out; otherwise a prompt
-// edit would re-report the numbers from before it.
-const PROMPTS_AND_TOOLS = JSON.stringify({
-	date: EVAL_DATE_LINE,
-	shared: readdirSync(SHARED_ASSISTANT)
-		.filter(file => file.endsWith(".ts"))
-		.sort()
-		.map(file => [file, readFileSync(new URL(file, SHARED_ASSISTANT), "utf8")]),
-	helpers: SHARED_HELPERS.map(file => readFileSync(new URL(`../../filen-shared/src/${file}.ts`, import.meta.url), "utf8")),
-	eval: EVAL_SOURCES.map(file => readFileSync(new URL(`./${file}.ts`, import.meta.url), "utf8")),
-	office: OFFICE_SOURCES.map(file => readFileSync(new URL(`../../filen-office/src/core/sheet/${file}.ts`, import.meta.url), "utf8")),
-	// The node-llama-cpp mapping the desktop app's engine shares.
-	adapter: readFileSync(new URL("../../filen-assistant-node/src/llamaModel.ts", import.meta.url), "utf8"),
-	engine: (
-		JSON.parse(readFileSync(new URL("../node_modules/node-llama-cpp/package.json", import.meta.url), "utf8")) as {
-			version: string
-		}
-	).version
-})
+// edit would re-report the numbers from before it. Hashed once: every case's fingerprint takes it in.
+const PROMPTS_AND_TOOLS = createHash("sha256")
+	.update(
+		JSON.stringify({
+			date: EVAL_DATE_LINE,
+			shared: readdirSync(SHARED_ASSISTANT)
+				.filter(file => file.endsWith(".ts"))
+				.sort()
+				.map(file => [file, readFileSync(new URL(file, SHARED_ASSISTANT), "utf8")]),
+			helpers: SHARED_HELPERS.map(file => readFileSync(new URL(`../../filen-shared/src/${file}.ts`, import.meta.url), "utf8")),
+			eval: EVAL_SOURCES.map(file => readFileSync(new URL(`./${file}.ts`, import.meta.url), "utf8")),
+			office: OFFICE_SOURCES.map(file =>
+				readFileSync(new URL(`../../filen-office/src/core/sheet/${file}.ts`, import.meta.url), "utf8")
+			),
+			// The node-llama-cpp mapping the desktop app's engine shares.
+			adapter: readFileSync(new URL("../../filen-assistant-node/src/llamaModel.ts", import.meta.url), "utf8"),
+			engine: (
+				JSON.parse(readFileSync(new URL("../node_modules/node-llama-cpp/package.json", import.meta.url), "utf8")) as {
+					version: string
+				}
+			).version
+		})
+	)
+	.digest("hex")
 
 type FixtureCase = {
 	context?: Partial<AppContext>

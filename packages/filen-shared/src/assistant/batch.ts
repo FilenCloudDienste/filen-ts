@@ -18,6 +18,52 @@ export const BATCH_ORGANIZE_BY = ["year", "month", "day"] as const
 
 export type BatchOrganizeBy = (typeof BATCH_ORGANIZE_BY)[number]
 
+export type BatchTool = "rename_by_pattern" | "organize_by_date"
+
+const DATE_SCHEMES: ReadonlySet<string> = new Set<BatchRenameScheme>(["date_prefix", "date_name"])
+const TEXT_SCHEMES: ReadonlySet<string> = new Set<BatchRenameScheme>(["number", "add_prefix", "add_suffix", "replace_text"])
+
+function filledString(input: Record<string, unknown>, key: string): string | undefined {
+	const value = input[key]
+
+	return typeof value === "string" && value.trim().length > 0 ? value : undefined
+}
+
+// The arguments a batch call runs with, cut to what its scheme uses: the card shows those, and an argument a small
+// model filled in for nothing never reaches the guard as text the user did not type. A refusal is the call's own
+// mistake, for the model to correct.
+export function batchWriteArgs(
+	tool: BatchTool,
+	input: Record<string, unknown>
+): { ok: true; args: Record<string, unknown> } | { ok: false; error: string } {
+	const scope = filledString(input, "scope")
+	const kind = filledString(input, "kind")
+	const directory = { scope: scope ?? "", ...(kind === undefined || kind === "any" ? {} : { kind }) }
+	const date = input["date"] === undefined ? {} : { date: input["date"] }
+
+	if (tool === "organize_by_date") {
+		return { ok: true, args: { ...directory, by: filledString(input, "by") ?? "", ...date } }
+	}
+
+	const handles = Array.isArray(input["handles"]) ? input["handles"].map(String) : []
+	const scheme = filledString(input, "scheme") ?? ""
+
+	if (handles.length === 0 && scope === undefined) {
+		return { ok: false, error: "Pass scope (a directory) or handles (the files)" }
+	}
+
+	return {
+		ok: true,
+		args: {
+			...(handles.length > 0 ? { handles } : directory),
+			scheme,
+			...(DATE_SCHEMES.has(scheme) ? date : {}),
+			...(TEXT_SCHEMES.has(scheme) && input["text"] !== undefined ? { text: input["text"] } : {}),
+			...(scheme === "replace_text" && input["find"] !== undefined ? { find: input["find"] } : {})
+		}
+	}
+}
+
 // A file of the batch. Dates are instants (ms); a date the file does not carry is left out. `taken` is a photo's or
 // video's capture date, `uploaded` the server's own and always known. `parent` keys the directory it sits in.
 export interface BatchItem {

@@ -162,6 +162,20 @@ describe("the desktop preset", () => {
 		expect(presetRunsCase("shipped", {})).toBe(true)
 		expect(presetRunsCase(null, {})).toBe(true)
 	})
+
+	it("leaves a further turn and a click under the reply to the shipping loop's presets", () => {
+		for (const item of [{ followUps: ["And the second one?"] }, { actOnRead: "save_note" as const }]) {
+			for (const preset of ["none", "all", "flat_all"]) {
+				expect(presetRunsCase(preset, item), preset).toBe(false)
+			}
+
+			for (const preset of ["shipped", "loop", null]) {
+				expect(presetRunsCase(preset, item), String(preset)).toBe(true)
+			}
+		}
+
+		expect(presetRunsCase("none", {})).toBe(true)
+	})
 })
 
 describe("open_route in the fake app", () => {
