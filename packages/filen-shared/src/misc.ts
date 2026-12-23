@@ -606,16 +606,28 @@ function isAsciiOnly(value: string): boolean {
 	return true
 }
 
-// Lowercased, then NFC only when it holds a non-ASCII unit: names are stored as uploaded, so one typed on macOS
-// can be decomposed (NFD) where the query is composed, or the reverse. ASCII is its own NFC form.
-function foldForNameSearch(value: string): string {
+// Letters lowercasing leaves apart: a final sigma (U+03C2, which depends on the letters after it, so a query's end can
+// differ from the name's middle), "İ" (lowercased to i plus U+0307) and the dotless "ı".
+const NAME_SEARCH_VARIANTS = /\u03c2|i\u0307|\u0131/g
+
+/**
+ * The form `matchesNameSearch` compares: lowercased, then NFC only when it holds a non-ASCII unit, since names are
+ * stored as uploaded and one typed on macOS can be decomposed (NFD) where the query is composed, or the reverse. ASCII
+ * is its own NFC form. Final sigma folds to sigma, and "İ" and "ı" to a plain i. For search only: two names that fold
+ * alike can sit in one directory (`nameCollisionKey` tells those apart).
+ */
+export function foldForNameSearch(value: string): string {
 	const lower = value.toLowerCase()
 
-	return isAsciiOnly(lower) ? lower : lower.normalize("NFC")
+	if (isAsciiOnly(lower)) {
+		return lower
+	}
+
+	return lower.normalize("NFC").replace(NAME_SEARCH_VARIANTS, variant => (variant === "\u03c2" ? "\u03c3" : "i"))
 }
 
 /**
- * The search key for `matchesNameSearch`: trimmed, lowercased and NFC-normalized. Compute it once per query, not
+ * The search key for `matchesNameSearch`: trimmed and folded (`foldForNameSearch`). Compute it once per query, not
  * per row. An empty key matches every name.
  */
 export function nameSearchKey(text: string): string {

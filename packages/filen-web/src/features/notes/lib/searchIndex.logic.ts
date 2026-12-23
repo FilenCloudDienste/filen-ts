@@ -13,7 +13,7 @@ export interface NoteSearchHits {
 	indexed: ReadonlySet<string>
 }
 
-// The note's visible text, as indexed. Composed (NFC) like the search key; letter case is left to the index's
+// The note's visible text, as indexed. Composed (NFC) like the query; letter case is left to the index's
 // tokenizer, so a snippet reads as the note does.
 export function noteIndexText(noteType: NoteType, content: string): string {
 	return notePlainText({ noteType }, content).normalize("NFC")

@@ -157,6 +157,19 @@ describe("filterNotesBySearch", () => {
 			filterNotesBySearch([bodyNote, previewNote], "  LAUNCH Checklist ", noteSearchHits([bodyNote.uuid])).map(n => n.title)
 		).toEqual(["delta", "echo"])
 	})
+
+	// The index keeps these letters apart, so a preview matched across them would drop out once its body is indexed.
+	it("matches a preview as the index matches a body: Turkish i letters apart, case and sigma folded", () => {
+		const turkish = mockNote({ uuid: testUuid("f"), title: "foxtrot", preview: "İstanbul gezisi, kırmızı" })
+		const greek = mockNote({ uuid: testUuid("g"), title: "golf", preview: "ΟΔΟΣΤΡΩΜΑ" })
+		const find = (search: string) => filterNotesBySearch([turkish, greek], search).map(n => n.title)
+
+		expect(find("istanbul")).toEqual([])
+		expect(find("kirmizi")).toEqual([])
+		expect(find("İSTANBUL GEZISI")).toEqual(["foxtrot"])
+		expect(find("kırmızı")).toEqual(["foxtrot"])
+		expect(find("ΟΔΟΣ")).toEqual(["golf"])
+	})
 })
 
 describe("noteTitleMatchesSearch", () => {

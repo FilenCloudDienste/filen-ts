@@ -8,7 +8,7 @@ import type {
 	LinkedDirsAndFiles,
 	NonRootLinkedItem
 } from "@filen/sdk-rs"
-import { copyJobGlyph, driveItemName, nameSearchKey, type CopyJobGlyph } from "@filen/shared"
+import { copyJobGlyph, driveItemName, nameCollisionKey, type CopyJobGlyph } from "@filen/shared"
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { sortByDriveItem, type DriveSortBy } from "@/features/drive/lib/sort"
 import { ACTION_DEFS } from "@/features/drive/lib/actionDefs"
@@ -275,14 +275,14 @@ export function withoutNestedPicks(entries: readonly BrowseEntry[]): readonly Br
 	return entries.filter(entry => entry.trail?.some(dir => pickedDirs.has(dir.inner.uuid)) !== true)
 }
 
-// Whether two picks share a name, compared as the search compares names (case and composition aside). A zip holds its
+// Whether two picks share a name, compared as a directory compares its names (nameCollisionKey). A zip holds its
 // picks at its top under their bare names, so such a selection would lose one of them on extraction. A level's own
 // entries never do; a search's results from different directories can.
 export function picksShareName(entries: readonly BrowseEntry[]): boolean {
 	const names = new Set<string>()
 
 	for (const entry of entries) {
-		const key = nameSearchKey(entryName(entry))
+		const key = nameCollisionKey(entryName(entry))
 
 		if (names.has(key)) {
 			return true

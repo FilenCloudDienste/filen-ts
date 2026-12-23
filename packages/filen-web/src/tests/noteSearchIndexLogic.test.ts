@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { noteIndexIsStale, noteIndexText, splitSnippet } from "@/features/notes/lib/searchIndex.logic"
+import { noteIndexQuery } from "@/features/notes/lib/sort"
 import { SNIPPET_CLOSE, SNIPPET_OPEN } from "@/workers/noteIndex"
 import { mockNote } from "@/tests/fixtures/notes"
 import { testUuid } from "@/tests/support/uuid"
@@ -20,6 +21,15 @@ describe("noteIndexText", () => {
 	it("indexes a checklist's item text and composes decomposed text", () => {
 		expect(noteIndexText("checklist", '<ul data-checked="false"><li>milk</li></ul>')).toContain("milk")
 		expect(noteIndexText("text", "Übersicht")).toBe("Übersicht")
+	})
+})
+
+describe("noteIndexQuery", () => {
+	it("trims, composes and lowercases, but keeps the Turkish i letters", () => {
+		expect(noteIndexQuery("  Q3 Übersicht ".normalize("NFD"))).toBe("q3 übersicht")
+		expect(noteIndexQuery("KIRMIZI kırmızı")).toBe("kirmizi kırmızı")
+		expect(noteIndexQuery("İSTANBUL".normalize("NFD"))).toBe("İstanbul")
+		expect(noteIndexQuery("   ")).toBe("")
 	})
 })
 

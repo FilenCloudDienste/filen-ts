@@ -74,6 +74,20 @@ export function normalizeSearch(search: string): string {
 	return nameSearchKey(search)
 }
 
+// A search as the index takes it: trimmed, composed and lowercased like the title key, but with "İ" kept, which the
+// index's tokenizer never matches by its lower case.
+export function noteIndexQuery(search: string): string {
+	return search
+		.trim()
+		.normalize("NFC")
+		.replace(/[^İ]+/g, run => run.toLowerCase())
+}
+
+// Text as the index's tokenizer compares it: "İ", "ı" and "i" stay apart, both sigmas are one letter.
+function noteIndexFold(text: string): string {
+	return noteIndexQuery(text).replaceAll("ς", "σ")
+}
+
 // Title-only half of the search match: a title hit never needs its body searched. A query equal to the full
 // uuid also matches, so an undecryptable note stays findable without phantom single-character hits.
 export function noteTitleMatchesSearch(note: Note, normalizedSearch: string): boolean {
@@ -82,14 +96,17 @@ export function noteTitleMatchesSearch(note: Note, normalizedSearch: string): bo
 
 // Search filter over title, then the note's indexed body (`hits`, searchIndex.ts), mirroring mobile's title +
 // content search. A note the index holds no text for (not read yet, unreadable, undecryptable, or no index at
-// all) falls back to `preview`, the SDK's short summary of the same content. Empty/whitespace query returns the
-// list unchanged, same as mobile.
+// all) falls back to `preview`, the SDK's short summary of the same content, matched only where the index would match
+// it too: a note listed on its preview must not drop out once its body is indexed. Empty/whitespace query returns
+// the list unchanged, same as mobile.
 export function filterNotesBySearch(notes: readonly Note[], search: string, hits?: NoteSearchHits): Note[] {
 	const normalized = normalizeSearch(search)
 
 	if (normalized.length === 0) {
 		return [...notes]
 	}
+
+	const indexFolded = noteIndexFold(search)
 
 	return notes.filter(note => {
 		if (noteTitleMatchesSearch(note, normalized) || hits?.body.has(note.uuid) === true) {
@@ -100,7 +117,9 @@ export function filterNotesBySearch(notes: readonly Note[], search: string, hits
 			return false
 		}
 
-		return note.preview !== undefined && matchesNameSearch(note.preview, normalized)
+		return (
+			note.preview !== undefined && matchesNameSearch(note.preview, normalized) && noteIndexFold(note.preview).includes(indexFolded)
+		)
 	})
 }
 

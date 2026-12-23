@@ -359,4 +359,18 @@ describe("acting on a search's picks", () => {
 		expect(picksShareName(results.slice(2))).toBe(true)
 		expect(picksShareName(results.slice(0, 4))).toBe(false)
 	})
+
+	it("keeps names apart that a directory keeps apart, though the search folds them together", () => {
+		const dotless = makeFile("f0000000-0000-0000-0000-0000000000c4", "ılık.txt", 1n, 1n)
+		const dotted = makeFile("f0000000-0000-0000-0000-0000000000c5", "ilik.txt", 1n, 1n)
+
+		expect(
+			picksShareName(
+				toSearchEntries([
+					{ item: dotless, trail: [] },
+					{ item: dotted, trail: [outer] }
+				])
+			)
+		).toBe(false)
+	})
 })

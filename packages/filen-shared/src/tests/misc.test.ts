@@ -561,6 +561,30 @@ describe("nameSearchKey / matchesNameSearch", () => {
 		expect(matchesNameSearch("anything", nameSearchKey("   "))).toBe(true)
 	})
 
+	it.each([
+		["İmza.pdf", "imza"],
+		["İmza.pdf", "İmza"],
+		["İstanbul 2024.jpg", "istanbul"],
+		["İstanbul 2024.jpg".normalize("NFD"), "istanbul"],
+		["Işık.pdf", "ışık"],
+		["KIRMIZI.pdf", "kırmızı"]
+	])("folds the Turkish i letters together: %s for %s", (name, query) => {
+		expect(matchesNameSearch(name, nameSearchKey(query))).toBe(true)
+	})
+
+	it.each([
+		["ΛΟΓΑΡΙΑΣΜΟΣ.pdf", "ΛΟΓΑΡΙΑΣ"],
+		["ΟΔΟΣ.txt", "ΟΔΟΣ"],
+		["ΟΔΟΣ.txt", "οδος"]
+	])("matches a sigma wherever it stands in the word: %s for %s", (name, query) => {
+		expect(matchesNameSearch(name, nameSearchKey(query))).toBe(true)
+	})
+
+	it("keeps other letters and diacritics apart", () => {
+		expect(matchesNameSearch("Übersicht", nameSearchKey("ubersicht"))).toBe(false)
+		expect(matchesNameSearch("naïve.txt", nameSearchKey("naive"))).toBe(false)
+	})
+
 	it("does not normalize an ASCII name or key", () => {
 		const normalize = vi.spyOn(String.prototype, "normalize")
 

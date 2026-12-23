@@ -94,6 +94,32 @@ describe("note index", () => {
 		expect((await uuids("üb")).sort()).toEqual(["a", "c"])
 	})
 
+	it("matches the Turkish i letters as written in a long part, and folded as the title search does in a short one", async () => {
+		await api.noteIndexPut(ACCOUNT, [row("a", 1, "Kırmızı araba"), row("b", 2, "İstanbul notları")])
+
+		expect(await uuids("kırmızı")).toEqual(["a"])
+		expect(await uuids("Kırmızı")).toEqual(["a"])
+		expect(await uuids("İstanbul")).toEqual(["b"])
+		expect(await uuids("ır")).toEqual(["a"])
+		expect(await uuids("is")).toEqual(["b"])
+		expect(await uuids("İs")).toEqual(["b"])
+		expect(await uuids("notları İS")).toEqual(["b"])
+	})
+
+	it("matches a Greek sigma in either form", async () => {
+		await api.noteIndexPut(ACCOUNT, [row("a", 1, "ΟΔΟΣ.txt")])
+
+		expect(await uuids("οδος")).toEqual(["a"])
+		expect(await uuids("ος")).toEqual(["a"])
+	})
+
+	it("marks a short hit found through folding in its snippet", async () => {
+		await api.noteIndexPut(ACCOUNT, [row("a", 1, "  Plan: İzmir, KIŞ")])
+
+		expect((await api.noteIndexSearch(ACCOUNT, "iz", 100))[0]?.[1]).toBe(`  Plan: ${SNIPPET_OPEN}İz${SNIPPET_CLOSE}mir, KIŞ`)
+		expect((await api.noteIndexSearch(ACCOUNT, "ış", 100))[0]?.[1]).toBe(`  Plan: İzmir, K${SNIPPET_OPEN}IŞ${SNIPPET_CLOSE}`)
+	})
+
 	it("ranks the denser match first and marks the hits in its snippet", async () => {
 		await api.noteIndexPut(ACCOUNT, [
 			row("sparse", 1, "a long note that mentions launch once among many other words about other things"),

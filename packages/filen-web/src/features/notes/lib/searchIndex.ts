@@ -6,6 +6,7 @@ import type { NoteIndexRow } from "@/workers/noteIndex"
 import { createListenerSet } from "@/lib/listenerSet"
 import { log } from "@/lib/log"
 import { noteIndexIsStale, noteIndexText, noteSearchCandidates, type NoteSearchHits } from "@/features/notes/lib/searchIndex.logic"
+import { normalizeSearch, noteIndexQuery } from "@/features/notes/lib/sort"
 
 // The notes full-text index: decrypted note text in the origin's private OPFS database (workers/noteIndex.ts), so
 // a search reads only the bodies that changed since they were indexed. The text is
@@ -154,8 +155,8 @@ export class NoteSearchIndex {
 		await this.call((api, account) => api.noteIndexPrune(account, keep))
 	}
 
-	public search(key: string, limit: number): Promise<[string, string][] | null> {
-		return this.call((api, account) => api.noteIndexSearch(account, key, limit))
+	public search(query: string, limit: number): Promise<[string, string][] | null> {
+		return this.call((api, account) => api.noteIndexSearch(account, query, limit))
 	}
 
 	// One body read for the index; null when the content does not decrypt.
@@ -204,11 +205,14 @@ const EMPTY_STATE: NoteSearchState = { hits: EMPTY_HITS, pending: 0, failed: 0 }
 const READ_BATCH = 8
 const RESULT_LIMIT = 1000
 
-// One search box's view of the index. While its key is non-empty it reads the candidates (title misses) whose
-// indexed text is missing or older than the list, a batch at a time, and re-queries as rows land. A blank key stops
+// One search box's view of the index. While its search is non-empty it reads the candidates (title misses) whose
+// indexed text is missing or older than the list, a batch at a time, and re-queries as rows land. A blank search stops
 // it: nothing is read outside a search.
 export class NoteSearchSession {
 	private notes: readonly Note[] = []
+	// The search as the index takes it (noteIndexQuery) and as titles are matched with it (normalizeSearch). Two texts
+	// can share a key and still match different bodies, so the text is what identifies a search.
+	private text = ""
 	private key = ""
 	private online = true
 	private active = false
@@ -222,7 +226,7 @@ export class NoteSearchSession {
 	private readonly reading = new Set<string>()
 	private draining = false
 	private body: NoteSearchHits["body"] = new Map()
-	private bodyKey = ""
+	private bodyText = ""
 	private querying = false
 	private requery = false
 	private hits: NoteSearchHits = EMPTY_HITS
@@ -241,21 +245,24 @@ export class NoteSearchSession {
 
 	public readonly getState = (): NoteSearchState => this.state
 
-	public update(notes: readonly Note[], key: string, online: boolean): void {
-		if (key.length === 0) {
+	public update(notes: readonly Note[], search: string, online: boolean): void {
+		const text = noteIndexQuery(search)
+
+		if (text.length === 0) {
 			this.stop()
 
 			return
 		}
 
-		const keyChanged = key !== this.key
+		const textChanged = text !== this.text
 
-		if (this.active && notes === this.notes && !keyChanged && online === this.online) {
+		if (this.active && notes === this.notes && !textChanged && online === this.online) {
 			return
 		}
 
 		this.notes = notes
-		this.key = key
+		this.text = text
+		this.key = normalizeSearch(text)
 		this.online = online
 
 		if (!this.active) {
@@ -266,7 +273,7 @@ export class NoteSearchSession {
 
 		this.refresh()
 
-		if (keyChanged) {
+		if (textChanged) {
 			this.query()
 		}
 	}
@@ -344,6 +351,7 @@ export class NoteSearchSession {
 		this.generation++
 		this.unsubscribeIndex?.()
 		this.unsubscribeIndex = null
+		this.text = ""
 		this.key = ""
 		this.notes = []
 		this.stamps = null
@@ -352,7 +360,7 @@ export class NoteSearchSession {
 		this.failedAt.clear()
 		this.queued.clear()
 		this.body = new Map()
-		this.bodyKey = ""
+		this.bodyText = ""
 		this.indexed = new Set()
 		this.publish()
 	}
@@ -461,11 +469,11 @@ export class NoteSearchSession {
 			return
 		}
 
-		const key = this.key
+		const text = this.text
 		const generation = this.generation
 
 		if (this.unavailable) {
-			this.setBody(new Map(), key)
+			this.setBody(new Map(), text)
 
 			return
 		}
@@ -473,11 +481,11 @@ export class NoteSearchSession {
 		this.querying = true
 
 		void this.index
-			.search(key, RESULT_LIMIT)
+			.search(text, RESULT_LIMIT)
 			.then(
 				rows => {
-					if (generation === this.generation && key === this.key) {
-						this.setBody(new Map((rows ?? []).map(([uuid, snippet], rank) => [uuid, { rank, snippet }])), key)
+					if (generation === this.generation && text === this.text) {
+						this.setBody(new Map((rows ?? []).map(([uuid, snippet], rank) => [uuid, { rank, snippet }])), text)
 					}
 				},
 				(e: unknown) => {
@@ -487,16 +495,16 @@ export class NoteSearchSession {
 			.finally(() => {
 				this.querying = false
 
-				if (this.requery || (generation === this.generation && key !== this.key)) {
+				if (this.requery || (generation === this.generation && text !== this.text)) {
 					this.requery = false
 					this.query()
 				}
 			})
 	}
 
-	private setBody(body: NoteSearchHits["body"], key: string): void {
+	private setBody(body: NoteSearchHits["body"], text: string): void {
 		this.body = body
-		this.bodyKey = key
+		this.bodyText = text
 		this.publish()
 	}
 
@@ -517,13 +525,13 @@ export class NoteSearchSession {
 				}
 			}
 
-			// A key whose query has not answered yet counts as still searching when nothing else is.
-			if (pending === 0 && failed === 0 && this.bodyKey !== this.key && !this.unavailable) {
+			// A search whose query has not answered yet counts as still searching when nothing else is.
+			if (pending === 0 && failed === 0 && this.bodyText !== this.text && !this.unavailable) {
 				pending = 1
 			}
 		}
 
-		const body = this.bodyKey === this.key ? this.body : EMPTY_HITS.body
+		const body = this.bodyText === this.text ? this.body : EMPTY_HITS.body
 
 		if (this.hits.body !== body || this.hits.indexed !== this.indexed) {
 			this.hits = { body, indexed: this.indexed }

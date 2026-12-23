@@ -188,6 +188,36 @@ describe("note search results", () => {
 		expect(state.hits.body.get(testUuid("b"))?.rank).toBe(1)
 		expect(state.hits.body.get(testUuid("b"))?.snippet).toContain("launch")
 	})
+
+	it("searches bodies for the Turkish i letters as typed, and re-queries when only those differ", async () => {
+		bodies.set(testUuid("a"), "Kırmızı araba")
+		bodies.set(testUuid("b"), "İstanbul")
+
+		expect([...(await searchOnce(newIndex(), NOTES, "  kırmızı ")).hits.body.keys()]).toEqual([testUuid("a")])
+		expect([...(await searchOnce(newIndex(), NOTES, "İSTANBUL")).hits.body.keys()]).toEqual([testUuid("b")])
+
+		const session = new NoteSearchSession(newIndex())
+
+		session.update(NOTES, "kirmizi", true)
+		await vi.waitFor(() => {
+			expect(session.getState().pending).toBe(0)
+		})
+		expect(session.getState().hits.body.size).toBe(0)
+
+		session.update(NOTES, "kırmızı", true)
+		await vi.waitFor(() => {
+			expect([...session.getState().hits.body.keys()]).toEqual([testUuid("a")])
+		})
+		session.stop()
+	})
+
+	it("matches a title the typed letters fold onto, without reading its body", async () => {
+		const titled = [note("t", "İmza")]
+
+		await searchOnce(newIndex(), titled, "imza")
+
+		expect(reads).not.toHaveBeenCalled()
+	})
 })
 
 describe("note search index upkeep", () => {

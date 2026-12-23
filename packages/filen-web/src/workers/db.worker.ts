@@ -410,7 +410,8 @@ const api = {
 	noteIndexPrune: (account: string, keep: string[]): void => {
 		noteIndexPrune(requireDb(), account, keep)
 	},
-	noteIndexSearch: (account: string, key: string, limit: number): [string, string][] => noteIndexSearch(requireDb(), account, key, limit),
+	noteIndexSearch: (account: string, query: string, limit: number): [string, string][] =>
+		noteIndexSearch(requireDb(), account, query, limit),
 	noteIndexClear: (): void => {
 		noteIndexClear(requireDb())
 	},

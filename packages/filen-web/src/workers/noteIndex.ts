@@ -1,5 +1,5 @@
 import type { SqlValue } from "@sqlite.org/sqlite-wasm"
-import { matchesNameSearch } from "@filen/shared"
+import { foldForNameSearch, matchesNameSearch, nameSearchKey } from "@filen/shared"
 
 // The notes full-text index, in the db worker's own database. Holds decrypted note text in the origin's
 // private OPFS storage, deliberately; sign-out wipes the database files (db.worker.ts wipe),
@@ -182,10 +182,10 @@ const SNIPPET_LEAD = 24
 const SNIPPET_CHARS = 72
 
 // A snippet for a hit the trigram index did not find (every query part under 3 characters): the text around the
-// first part's first occurrence, marked like snippet()'s. Located on the lowercased text, which keeps its indexes
+// first part's first occurrence, marked like snippet()'s. Located on the folded text, which keeps its indexes
 // for all but a few characters; a miss there shows the text's start.
 function plainSnippet(text: string, part: string): string {
-	const at = text.toLowerCase().indexOf(part)
+	const at = foldForNameSearch(text).indexOf(part)
 
 	if (at === -1) {
 		return text.slice(0, SNIPPET_CHARS) + (text.length > SNIPPET_CHARS ? "…" : "")
@@ -206,16 +206,17 @@ function plainSnippet(text: string, part: string): string {
 	)
 }
 
-// Notes whose text holds every whitespace-separated part of `key` (a nameSearchKey), anywhere, best first, each with
-// a snippet around its hits. Parts of 3+ characters go through the trigram index (bm25 order, snippet()); shorter
-// ones are checked on the candidates it returns with the title search's own match. With no part long enough the rows
-// are scanned with that match alone, newest first: local text, bounded by the note count.
-export function noteIndexSearch(db: Exec, account: string, key: string, limit: number): [string, string][] {
+// Notes whose text holds every whitespace-separated part of `query` (a noteIndexQuery), anywhere, best first, each with
+// a snippet around its hits. Parts of 3+ characters go through the trigram index (bm25 order, snippet()) as they are:
+// its tokenizer folds case and sigma itself but keeps "İ", "ı" and "i" apart, so a part folded like a title key would
+// miss them. Shorter ones are folded and checked on the candidates it returns with the title search's own match. With
+// no part long enough the rows are scanned with that match alone, newest first: local text, bounded by the note count.
+export function noteIndexSearch(db: Exec, account: string, query: string, limit: number): [string, string][] {
 	claim(db, account)
 
-	const parts = key.split(/\s+/u).filter(part => part.length > 0)
+	const parts = query.split(/\s+/u).filter(part => part.length > 0)
 	const long = parts.filter(part => Array.from(part).length >= TRIGRAM_MIN)
-	const short = parts.filter(part => Array.from(part).length < TRIGRAM_MIN)
+	const short = parts.filter(part => Array.from(part).length < TRIGRAM_MIN).map(nameSearchKey)
 	const shortFilter = short.map(() => ` AND ${MATCHES_FN}(r.text, ?) = 1`).join("")
 	const out: [string, string][] = []
 
