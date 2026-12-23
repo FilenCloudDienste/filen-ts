@@ -10,7 +10,8 @@ import {
 	toggle,
 	type Selection
 } from "@/features/archive/lib/selection"
-import { dirRef } from "@/features/archive/lib/sortedChildren"
+import { resolveSelection } from "@/features/archive/lib/extractSelection"
+import { dirOfRef, dirRef } from "@/features/archive/lib/sortedChildren"
 import type { EntryStore } from "@/features/archive/lib/entryStore"
 import { packEntries, storeOf } from "@/tests/support/archiveEntries"
 
@@ -77,7 +78,8 @@ describe("archive selection", () => {
 		expect(selection.rules.get(docs)).toBe(true)
 		expect(selection.rules.get(2)).toBe(false)
 		expect(rowCheck(store, selection, docs)).toBe("mixed")
-		expect(rowCheck(store, selection, dir(store, "docs/sub"))).toBe("mixed")
+		// It holds nothing but the exclusion.
+		expect(rowCheck(store, selection, dir(store, "docs/sub"))).toBe("off")
 		expect(rowCheck(store, selection, 2)).toBe("off")
 		expect(selectionTotals(store, selection)).toEqual({ files: 2, bytes: 30, entries: 2 })
 
@@ -102,6 +104,65 @@ describe("archive selection", () => {
 		expect([...on.rules]).toEqual([[docs, true]])
 		expect([...on.inner]).toEqual([[0, 1]])
 		expect(selectionTotals(store, on)).toEqual({ files: 3, bytes: 70, entries: 3 })
+	})
+
+	it("shows a directory as on once all of it is selected piece by piece, and off once none is", () => {
+		const store = sample()
+		const docs = dir(store, "docs")
+		const sub = dir(store, "docs/sub")
+		const pieces = setMany(store, EMPTY_SELECTION, [0, 1, 2], true)
+		const none = setMany(store, selectAll(store, 0), [0, 1, 2], false)
+
+		expect(rowCheck(store, pieces, docs)).toBe("on")
+		expect(rowCheck(store, pieces, sub)).toBe("on")
+		expect(rowCheck(store, none, docs)).toBe("off")
+		expect(rowCheck(store, none, sub)).toBe("off")
+		expect(rowCheck(store, setMany(store, none, [2], true), docs)).toBe("mixed")
+
+		// Toggling either leaves no rule inside it.
+		expect(toggle(store, pieces, docs).rules.size).toBe(0)
+		expect([...toggle(store, none, docs).rules]).toEqual([[dirRef(0), true]])
+	})
+
+	it("counts a directory's own entry, which none of its contents take in", () => {
+		const store = storeOf(["d/", "d/x.txt"])
+		const d = dir(store, "d")
+		const contents = toggle(store, EMPTY_SELECTION, 1)
+
+		expect(rowCheck(store, contents, d)).toBe("mixed")
+		expect(rowCheck(store, toggle(store, contents, d), d)).toBe("on")
+		expect(rowCheck(store, toggle(store, toggle(store, EMPTY_SELECTION, d), 1), d)).toBe("mixed")
+	})
+
+	it("totals no own entry of a directory partly in, which an extract doesn't name", () => {
+		const store = storeOf(["d/", "d/x.txt", "d/y.txt", "d/sub/", "d/sub/z.txt"])
+		const d = dir(store, "d")
+		const sub = dir(store, "d/sub")
+		const all = selectAll(store, dirOfRef(d))
+		const none = setMany(store, all, [1, 2, sub], false)
+
+		expect(selectionTotals(store, all)).toEqual({ files: 3, bytes: 3, entries: 5 })
+		expect(selectionTotals(store, setMany(store, all, [1], false))).toEqual({ files: 2, bytes: 2, entries: 3 })
+		expect(selectionTotals(store, none)).toEqual({ files: 0, bytes: 0, entries: 0 })
+		expect(resolveSelection(store, none, dirOfRef(d), "zip")).toMatchObject({ kind: "entries", indexes: [] })
+		expect(resolveSelection(store, none, 0, "zip")).toMatchObject({ kind: "entries", indexes: [] })
+	})
+
+	it("checks a directory against what is listed by now", () => {
+		const store = storeOf([{ path: "docs/a.txt" }, { path: "docs/sub/b.txt" }])
+		const docs = dir(store, "docs")
+		const files = setMany(store, EMPTY_SELECTION, [0, 1], true)
+		const bySub = setMany(store, EMPTY_SELECTION, [0, dir(store, "docs/sub")], true)
+
+		expect(rowCheck(store, files, docs)).toBe("on")
+		expect(rowCheck(store, bySub, docs)).toBe("on")
+
+		for (const batch of packEntries([{ path: "docs/sub/c.txt", index: 2 }])) {
+			store.append(batch)
+		}
+
+		expect(rowCheck(store, files, docs)).toBe("mixed")
+		expect(rowCheck(store, bySub, docs)).toBe("on")
 	})
 
 	it("keeps rules normalised through nested re-inclusions", () => {

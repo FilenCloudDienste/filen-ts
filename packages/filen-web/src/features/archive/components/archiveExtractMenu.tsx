@@ -52,8 +52,8 @@ export function ArchiveExtractMenu({
 	return (
 		<>
 			<DropdownMenu>
-				{/* Only the icon-only trigger, whose name is otherwise unseen. */}
-				<Tooltip disabled={label !== null}>
+				{/* Only the icon-only trigger, whose name is otherwise unseen, and not over the reason in its title. */}
+				<Tooltip disabled={label !== null || (disabled && disabledTitle !== undefined)}>
 					<TooltipTrigger
 						render={
 							<DropdownMenuTrigger
@@ -116,9 +116,11 @@ export interface ArchiveExtractItemsProps {
 
 // The places an extract goes, as the entries of a menu (the footer's, or a row's Extract submenu).
 export function ArchiveExtractItems({ family, source, newFolderName, onPick, onChooseDestination }: ArchiveExtractItemsProps) {
-	const { t } = useTranslation(["preview", "archive", "drive"])
+	const { t } = useTranslation(["preview", "archive", "drive", "common"])
 	const { Item } = family
+	// Each place but the picker starts the extract at once, and the connection can drop while the menu is open.
 	const isOnline = useIsOnline()
+	const offlineTitle = isOnline ? undefined : t("common:offlineActionDisabled")
 	// Shared with the user, linked, a chat's or in the trash: it has no directory of the user's own.
 	const beside = source.ownParent !== undefined
 
@@ -126,6 +128,8 @@ export function ArchiveExtractItems({ family, source, newFolderName, onPick, onC
 		<>
 			{beside && newFolderName !== null ? (
 				<Item
+					disabled={!isOnline}
+					title={offlineTitle}
 					onClick={() => {
 						onPick({ type: "besideNewFolder" })
 					}}
@@ -136,6 +140,8 @@ export function ArchiveExtractItems({ family, source, newFolderName, onPick, onC
 			) : null}
 			{beside ? (
 				<Item
+					disabled={!isOnline}
+					title={offlineTitle}
 					onClick={() => {
 						onPick({ type: "beside" })
 					}}
@@ -191,6 +197,7 @@ export function ArchiveExtractPicker({ initialPath, onPick, onClose }: ArchiveEx
 	return (
 		<MoveTargetDialog
 			mode="pick"
+			startsWork
 			// An archive's contents may land anywhere.
 			items={[]}
 			initialPath={initialPath}

@@ -18,8 +18,10 @@ import type { ListingPhase, ListingSnapshot, ListSummary } from "@/features/arch
 import {
 	EMPTY_SELECTION,
 	isSelectable,
+	ownEntries,
 	rowCheck,
 	selectAll,
+	selectedEntries,
 	selectionTotals,
 	setMany,
 	toggle,
@@ -264,15 +266,26 @@ export function selectionTotalsOf(snapshot: ListingSnapshot, selection: Selectio
 	return selectionTotals(snapshot.store, selection)
 }
 
-// The header checkbox: on when the directory shown (or every selectable search match) is in, mixed when
-// some are. A match is in by its own rule or one above it.
+// The header checkbox: on when everything in the directory shown (or every selectable search match) is in,
+// mixed when some is. A match is in by its own rule or one above it.
 export function headerCheck(snapshot: ListingSnapshot, selection: Selection, dir: number, searchRefs: Int32Array | null): RowCheck {
 	if (selection.rules.size === 0) {
 		return "off"
 	}
 
 	if (searchRefs === null) {
-		return selection.rules.get(dirRef(dir)) === true && !selection.inner.has(dir) ? "on" : "mixed"
+		const { store } = snapshot
+		const whole = selection.rules.get(dirRef(dir)) === true
+
+		if (whole && !selection.inner.has(dir)) {
+			return "on"
+		}
+
+		// Compared by entries, never row by row. The directory's own entry is no row: only its own rule takes it in.
+		const own = ownEntries(store, dir)
+		const picked = selectedEntries(store, selection, dir) - (whole ? own : 0)
+
+		return picked === 0 ? "off" : picked === store.aggEntries(dir) - own ? "on" : "mixed"
 	}
 
 	let on = 0
@@ -361,11 +374,15 @@ export function readingRowOf(store: EntryStore, phase: ListingPhase, dir: number
 }
 
 // What a row's context menu offers under `selection`, the one it opens with (see RowMenu); null for a row
-// with no menu: an entry that can't be selected and isn't a directory to open.
-export function rowMenuOf(store: EntryStore, selection: Selection, ref: RowRef): RowMenu | null {
-	const sole = selection.rules.size === 1 && selection.rules.get(ref) === true
+// with no menu: an entry that can't be selected and isn't a directory to open. `dir` is the directory shown, null in
+// search, where any directory selected can be a row.
+export function rowMenuOf(store: EntryStore, selection: Selection, ref: RowRef, dir: number | null): RowMenu | null {
+	// The directory shown selected whole brings its own entry, which is no row.
+	const own = dir !== null && selection.rules.get(dirRef(dir)) === true && !selection.inner.has(dir) ? ownEntries(store, dir) : 0
+	const entries = isDirRef(ref) ? store.aggEntries(dirOfRef(ref)) : 1
 
-	if (!sole && rowCheck(store, selection, ref) === "on") {
+	// Selected along with more than the row holds, by whichever rules.
+	if (rowCheck(store, selection, ref) === "on" && selectionTotals(store, selection).entries - own !== entries) {
 		return { type: "selection" }
 	}
 

@@ -3,7 +3,7 @@ import { preview } from "@/locales/en/preview"
 import { ENTRY_FLAG, ENTRY_KIND, SKIP_REASONS } from "@/lib/sdk/archiveListing"
 import type { ErrorDTO } from "@/lib/sdk/errors"
 import type { ListingPhase, ListingSnapshot, ListSummary } from "@/features/archive/lib/listingSession"
-import { EMPTY_SELECTION, selectAll, setMany } from "@/features/archive/lib/selection"
+import { EMPTY_SELECTION, rowCheck, selectAll, setMany } from "@/features/archive/lib/selection"
 import { childRows, dirRef } from "@/features/archive/lib/sortedChildren"
 import {
 	browserKeyAction,
@@ -296,19 +296,68 @@ describe("row context menus", () => {
 	})
 
 	it("offers a file its own items, a directory Open, anything else selectable the selection's Extract", () => {
-		expect(rowMenuOf(store, sole(0), 0)).toEqual({ type: "entry", slot: 0 })
-		expect(rowMenuOf(store, sole(dirRef(d)), dirRef(d))).toEqual({ type: "dir", dir: d, extract: true })
-		expect(rowMenuOf(store, sole(2), 2)).toEqual({ type: "selection" })
+		expect(rowMenuOf(store, sole(0), 0, 0)).toEqual({ type: "entry", slot: 0 })
+		expect(rowMenuOf(store, sole(dirRef(d)), dirRef(d), 0)).toEqual({ type: "dir", dir: d, extract: true })
+		expect(rowMenuOf(store, sole(2), 2, 0)).toEqual({ type: "selection" })
 	})
 
 	it("offers the selection's Extract on a row among several selected", () => {
-		expect(rowMenuOf(store, selectAll(store, 0), 0)).toEqual({ type: "selection" })
-		expect(rowMenuOf(store, setMany(store, EMPTY_SELECTION, [0, 2], true), 0)).toEqual({ type: "selection" })
+		expect(rowMenuOf(store, selectAll(store, 0), 0, 0)).toEqual({ type: "selection" })
+		expect(rowMenuOf(store, setMany(store, EMPTY_SELECTION, [0, 2], true), 0, 0)).toEqual({ type: "selection" })
+	})
+
+	it("offers Open on a directory holding all that is selected, however it was picked", () => {
+		const docs = storeOf(["docs/a.pdf", "docs/b.pdf", "docs/sub/c.pdf", "f"])
+		const row = dirRef(docs.findDir("docs"))
+		const pieces = setMany(docs, EMPTY_SELECTION, [0, 1, 2], true)
+		const open = { type: "dir", dir: docs.findDir("docs"), extract: true }
+
+		expect(rowMenuSelection(docs, pieces, row)).toBe(pieces)
+		expect(rowMenuOf(docs, pieces, row, 0)).toEqual(open)
+		expect(rowMenuOf(docs, setMany(docs, pieces, [3], true), row, 0)).toEqual({ type: "selection" })
+		expect(rowMenuOf(docs, pieces, dirRef(docs.findDir("docs/sub")), 0)).toEqual({ type: "selection" })
+	})
+
+	it("offers a row its own items once it is all that is left of a selected directory", () => {
+		const owned = storeOf(["d/", "d/x", "d/sub/y"])
+		const d = owned.findDir("d")
+		const sub = owned.findDir("d/sub")
+		const all = selectAll(owned, d)
+
+		expect(rowMenuOf(owned, setMany(owned, all, [1], false), dirRef(sub), d)).toEqual({ type: "dir", dir: sub, extract: true })
+		expect(rowMenuOf(owned, setMany(owned, all, [dirRef(sub)], false), 1, d)).toEqual({ type: "entry", slot: 1 })
+	})
+
+	// The directory's own entry comes with it, but is no row that can be picked besides.
+	it("offers the only row of a directory its own items after select all", () => {
+		const nested = storeOf(["d/", "d/e/x", "d/e/y"])
+		const e = nested.findDir("d/e")
+		const single = storeOf(["d/", "d/x"])
+		const two = storeOf(["d/", "d/e/x", "d/y"])
+
+		const allOf = (listed: typeof nested, ref: number) => {
+			const shown = listed.findDir("d")
+
+			return rowMenuOf(listed, selectAll(listed, shown), ref, shown)
+		}
+
+		expect(allOf(nested, dirRef(e))).toEqual({ type: "dir", dir: e, extract: true })
+		expect(allOf(single, 1)).toEqual({ type: "entry", slot: 1 })
+		expect(allOf(two, 2)).toEqual({ type: "selection" })
+	})
+
+	// Searched for "doc", both are rows.
+	it("offers the selection's Extract on a match selected along with its directory", () => {
+		const docs = storeOf(["docs/", "docs/docx.txt"])
+		const both = setMany(docs, EMPTY_SELECTION, [dirRef(docs.findDir("docs")), 1], true)
+
+		expect(rowMenuOf(docs, both, 1, null)).toEqual({ type: "selection" })
+		expect(rowMenuOf(docs, both, dirRef(docs.findDir("docs")), null)).toEqual({ type: "dir", dir: docs.findDir("docs"), extract: true })
 	})
 
 	it("opens a directory holding nothing to extract but extracts nothing, and offers nothing on an entry it can't select", () => {
-		expect(rowMenuOf(store, EMPTY_SELECTION, dirRef(e))).toEqual({ type: "dir", dir: e, extract: false })
-		expect(rowMenuOf(store, EMPTY_SELECTION, 3)).toBeNull()
+		expect(rowMenuOf(store, EMPTY_SELECTION, dirRef(e), 0)).toEqual({ type: "dir", dir: e, extract: false })
+		expect(rowMenuOf(store, EMPTY_SELECTION, 3, 0)).toBeNull()
 	})
 })
 
@@ -335,6 +384,57 @@ describe("headerCheck", () => {
 		expect(headerCheck(snapshot, selectAll(store, 0), 0, null)).toBe("on")
 		expect(headerCheck(snapshot, setMany(store, selectAll(store, 0), [2], false), 0, null)).toBe("mixed")
 		expect(headerCheck(snapshot, setMany(store, EMPTY_SELECTION, [dirRef(a)], true), 0, null)).toBe("mixed")
+	})
+
+	it("is on once every row is, however they were selected, and off once none is", () => {
+		const every = setMany(store, EMPTY_SELECTION, [dirRef(a), 2], true)
+		const none = setMany(store, selectAll(store, 0), [dirRef(a), 2], false)
+
+		expect(headerCheck(snapshot, every, 0, null)).toBe("on")
+		expect(headerCheck(snapshot, none, 0, null)).toBe("off")
+	})
+
+	// Its rows' rules don't take in the directory's own entry; its own rule does.
+	it("leaves the shown directory's own entry out of what its rows hold", () => {
+		const owned = storeOf(["d/", "d/x.txt", "d/y.txt", "d/e/z.txt"])
+		const shown: ListingSnapshot = { ...snapshot, store: owned }
+		const d = owned.findDir("d")
+		const rows = [dirRef(owned.findDir("d/e")), 1, 2]
+		const all = selectAll(owned, d)
+
+		expect(headerCheck(shown, all, d, null)).toBe("on")
+		expect(headerCheck(shown, setMany(owned, EMPTY_SELECTION, rows, true), d, null)).toBe("on")
+		expect(headerCheck(shown, setMany(owned, EMPTY_SELECTION, rows.slice(1), true), d, null)).toBe("mixed")
+		expect(headerCheck(shown, setMany(owned, all, [1], false), d, null)).toBe("mixed")
+		expect(headerCheck(shown, setMany(owned, all, rows, false), d, null)).toBe("off")
+	})
+
+	it("agrees with a directory's row whose contents were selected in a search", () => {
+		const nested = storeOf(["p/a.jpg", "p/b.jpg"])
+		const shown: ListingSnapshot = { ...snapshot, store: nested }
+		const p = dirRef(nested.findDir("p"))
+		const every = setMany(nested, EMPTY_SELECTION, [0, 1], true)
+		const none = setMany(nested, selectAll(nested, 0), [0, 1], false)
+
+		expect([headerCheck(shown, every, 0, null), rowCheck(nested, every, p)]).toEqual(["on", "on"])
+		expect([headerCheck(shown, none, 0, null), rowCheck(nested, none, p)]).toEqual(["off", "off"])
+	})
+
+	it("counts no own entry an extract would skip", () => {
+		const skipped = storeOf([{ path: "d/", skip: "pathTooLong" }, "d/x.txt", "d/y.txt"])
+		const shown: ListingSnapshot = { ...snapshot, store: skipped }
+		const d = skipped.findDir("d")
+
+		expect(headerCheck(shown, setMany(skipped, EMPTY_SELECTION, [1, 2], true), d, null)).toBe("on")
+		expect(headerCheck(shown, setMany(skipped, EMPTY_SELECTION, [1], true), d, null)).toBe("mixed")
+		expect(headerCheck(shown, setMany(skipped, selectAll(skipped, d), [1, 2], false), d, null)).toBe("off")
+	})
+
+	it("is on for a directory holding only its own entry once that is selected", () => {
+		const bare = storeOf(["d/"])
+		const d = bare.findDir("d")
+
+		expect(headerCheck({ ...snapshot, store: bare }, selectAll(bare, d), d, null)).toBe("on")
 	})
 
 	it("is on in search mode once every match is", () => {

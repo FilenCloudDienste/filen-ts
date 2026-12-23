@@ -13,8 +13,9 @@ import "@/lib/i18n"
 // Where the browser's extracts go: the menu's entries per source, the request each pick starts (with the
 // listing's password), and the hard-link dialog for links whose files lie outside the directory shown.
 
-const { openListingSession, startExtractWithCard } = vi.hoisted(() => ({
+const { openListingSession, pickProps, startExtractWithCard } = vi.hoisted(() => ({
 	openListingSession: vi.fn(),
+	pickProps: { current: null as null | { startsWork?: boolean; onPick: (destination: JobDestination) => void } },
 	startExtractWithCard: vi.fn<(request: Omit<ExtractJobRequest, "id">, password: string | undefined) => string>(() => "job")
 }))
 
@@ -36,22 +37,27 @@ vi.mock("@/features/drive/queries/drive", async importOriginal => ({
 }))
 // The picker browses the drive; here it hands back one directory at once.
 vi.mock("@/features/drive/components/moveTargetDialog", () => ({
-	MoveTargetDialog: ({ onPick }: { onPick: (destination: JobDestination) => void }) => (
-		<button
-			type="button"
-			onClick={() => {
-				onPick({ uuid: "picked", name: "Picked" })
-			}}
-		>
-			pick
-		</button>
-	)
+	MoveTargetDialog: (props: NonNullable<(typeof pickProps)["current"]>) => {
+		pickProps.current = props
+
+		return (
+			<button
+				type="button"
+				onClick={() => {
+					props.onPick({ uuid: "picked", name: "Picked" })
+				}}
+			>
+				pick
+			</button>
+		)
+	}
 }))
 
 import { queryClient } from "@/queries/client"
 import type { EntryStore } from "@/features/archive/lib/entryStore"
 import type { ArchiveSource } from "@/features/archive/lib/archiveSource"
 import type { ListingPhase, ListingSession, ListingSnapshot, ListSummary } from "@/features/archive/lib/listingSession"
+import type { ExtractTarget } from "@/features/archive/lib/extractSelection"
 import { ArchiveSourceBrowser } from "@/features/archive/components/archiveBrowser"
 import { ArchiveExtractMenu } from "@/features/archive/components/archiveExtractMenu"
 import { createEntryStore } from "@/features/archive/lib/entryStore"
@@ -204,6 +210,7 @@ const TREE = ["docs/a.txt", "docs/b.txt", "readme.md"]
 
 beforeEach(() => {
 	onlineManager.setOnline(true)
+	pickProps.current = null
 	mockListViewport()
 })
 
@@ -212,7 +219,7 @@ afterEach(() => {
 })
 
 describe("ArchiveExtractMenu", () => {
-	function menu(ownParent: string | null | undefined, newFolderName: string | null) {
+	function menu(ownParent: string | null | undefined, newFolderName: string | null, onPick = vi.fn<(target: ExtractTarget) => void>()) {
 		render(
 			<QueryClientProvider client={queryClient}>
 				<ArchiveExtractMenu
@@ -221,7 +228,7 @@ describe("ArchiveExtractMenu", () => {
 					label="Extract"
 					variant="default"
 					disabled={false}
-					onPick={vi.fn()}
+					onPick={onPick}
 				/>
 			</QueryClientProvider>
 		)
@@ -251,6 +258,82 @@ describe("ArchiveExtractMenu", () => {
 		await openMenu("Extract")
 
 		expect(entries()).toEqual(["Extract next to the archive", "Extract to", "Choose destination…"])
+	})
+
+	// The menu can be open when the connection drops.
+	it("greys out next to the archive while offline, and says why", async () => {
+		const onPick = vi.fn<(target: ExtractTarget) => void>()
+
+		menu("parent-dir", "photos", onPick)
+		await openMenu("Extract")
+
+		const beside = ["Extract to “photos/” next to the archive", "Extract next to the archive"].map(name =>
+			screen.getByRole("menuitem", { name })
+		)
+
+		for (const item of beside) {
+			expect(item.getAttribute("aria-disabled")).not.toBe("true")
+			expect(item.getAttribute("title")).toBeNull()
+		}
+
+		act(() => {
+			onlineManager.setOnline(false)
+		})
+
+		for (const item of beside) {
+			expect(item.getAttribute("aria-disabled")).toBe("true")
+			expect(item.getAttribute("title")).toBe("Unavailable while offline")
+			fireEvent.click(item)
+		}
+
+		expect(onPick).not.toHaveBeenCalled()
+	})
+
+	it("has the picker gate its confirm while offline, as the pick starts the extract", async () => {
+		menu("parent-dir", "photos")
+		await openMenu("Extract")
+		await pick("Choose destination…")
+
+		expect(pickProps.current?.startsWork).toBe(true)
+	})
+})
+
+// Its name shows as a tooltip, the reason it is disabled as its native title: never both at once.
+describe("ArchiveExtractMenu: the icon-only trigger", () => {
+	afterEach(() => {
+		vi.useRealTimers()
+	})
+
+	it.each([
+		{ disabled: true, disabledTitle: "Unavailable while offline", tooltip: false },
+		{ disabled: false, disabledTitle: undefined, tooltip: true }
+	])("tooltip: $tooltip (disabled: $disabled, reason: $disabledTitle)", ({ disabled, disabledTitle, tooltip }) => {
+		vi.useFakeTimers()
+		render(
+			<QueryClientProvider client={queryClient}>
+				<ArchiveExtractMenu
+					source={source(null)}
+					newFolderName={null}
+					label={null}
+					ariaLabel="Extract options"
+					variant="default"
+					disabled={disabled}
+					disabledTitle={disabledTitle}
+					onPick={vi.fn()}
+				/>
+			</QueryClientProvider>
+		)
+
+		const trigger = screen.getByRole("button", { name: "Extract options" })
+
+		fireEvent.pointerEnter(trigger, { pointerType: "mouse" })
+		fireEvent.mouseEnter(trigger)
+		fireEvent.mouseMove(trigger)
+		act(() => {
+			vi.advanceTimersByTime(2000)
+		})
+
+		expect(screen.queryByText("Extract options") !== null).toBe(tooltip)
 	})
 })
 
