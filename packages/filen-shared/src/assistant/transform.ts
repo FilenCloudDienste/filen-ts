@@ -141,18 +141,32 @@ export class TransformTooLongError extends Error {
 	}
 }
 
-// What the model wrapped around its answer though told not to: the delimiters or quotes around the whole of it.
-function unwrapped(text: string): string {
+// What the model wrapped around its answer though told not to: the delimiters or quotes around the whole of it. A code
+// fence or triple quote the selection itself starts or ends with is its own and stays; ⟦⟧ never is (transformData).
+function unwrapped(text: string, selection: string): string {
 	const trimmed = text.trim()
 	const wrapped = /^(?:⟦([\s\S]*)⟧|"""([\s\S]*)"""|```(?:[a-z]*\n)?([\s\S]*?)\n?```)$/u.exec(trimmed)
 
-	return wrapped === null ? trimmed : (wrapped[1] ?? wrapped[2] ?? wrapped[3] ?? "").trim()
+	if (wrapped === null) {
+		return trimmed
+	}
+
+	if (wrapped[1] === undefined) {
+		const delimiter = trimmed.slice(0, 3)
+		const selected = selection.trim()
+
+		if (selected.startsWith(delimiter) || selected.endsWith(delimiter)) {
+			return trimmed
+		}
+	}
+
+	return (wrapped[1] ?? wrapped[2] ?? wrapped[3] ?? "").trim()
 }
 
 // The output with the whitespace the selection had at its edges (a selection ending in a space or line break
 // keeps it), so the replacement joins the text around it as the original did.
 export function transformOutput(selection: string, output: string): string {
-	const body = unwrapped(output)
+	const body = unwrapped(output, selection)
 
 	if (body.length === 0) {
 		return ""

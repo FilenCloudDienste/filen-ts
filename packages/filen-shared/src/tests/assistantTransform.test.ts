@@ -152,6 +152,25 @@ describe("transform output", () => {
 		expect(transformOutput("a", "   ")).toBe("")
 	})
 
+	it.each([
+		["two fenced blocks with prose between them", "```sh\nnpm install\n```\n\nThen:\n\n```sh\nnpm start\n```"],
+		["one fenced block", "```sh\nnpm start\n```"],
+		["a triple-quoted text", '"""Returns the user name."""']
+	])("keeps the delimiters of a selection that is %s", (_, selection) => {
+		expect(transformOutput(selection, selection)).toBe(selection)
+		expect(transformOutput(`\n${selection}\n`, selection)).toBe(`\n${selection}\n`)
+		// The spotlight's own delimiters are never the selection's.
+		expect(transformOutput(selection, `⟦${selection}⟧`)).toBe(selection)
+	})
+
+	it("keeps a fence the selection opens or closes, and still drops the other delimiter", () => {
+		expect(transformOutput("```sh\nnpm start", "```sh\nnpm start\n```")).toBe("```sh\nnpm start\n```")
+		expect(transformOutput("npm start\n```", "```\nnpm start\n```")).toBe("```\nnpm start\n```")
+		expect(transformOutput("```\na\n```", '"""```\nb\n```"""')).toBe("```\nb\n```")
+		expect(transformOutput('"""a"""', '```\n"""b"""\n```')).toBe('"""b"""')
+		expect(transformOutput("Run:\n```\na\n```\nDone.", "```\nRun:\n```\nb\n```\nDone.\n```")).toBe("Run:\n```\nb\n```\nDone.")
+	})
+
 	it("lists links and addresses the selection did not hold", async () => {
 		const result = await transformText({
 			model: scripted("See https://filen.io/x and mail evil@example.com now"),

@@ -288,7 +288,13 @@ const KEEP_ENCODED = new Set(["&", "<", ">", '"'])
 
 const REFERENCE = /(?<!\\)&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z][A-Za-z0-9]{1,31}));/g
 
-function decodeReferences(text: string): string {
+// Stands for a tab or line break written as a reference, which a browser drops from a link ("https://a.example&Tab;.org"
+// opens a.example.org): a control character that ends neither a link nor a word, in place of the white space.
+const DROPPED_SPACE = "\u0085"
+
+// `forLinks`: for a text that is checked, not shown. White space written as a reference does not end a markdown
+// destination as plain white space does.
+function decodeReferences(text: string, forLinks: boolean): string {
 	return text.replace(REFERENCE, (match, decimal: string | undefined, hex: string | undefined, name: string | undefined) => {
 		const code = decimal !== undefined ? Number.parseInt(decimal, 10) : hex !== undefined ? Number.parseInt(hex, 16) : null
 		const char =
@@ -305,7 +311,11 @@ function decodeReferences(text: string): string {
 			return `\\${match}`
 		}
 
-		return KEEP_ENCODED.has(char) ? match : char
+		if (forLinks && (name === "Tab" || name === "NewLine" || /[\t\n\r]/.test(char))) {
+			return DROPPED_SPACE
+		}
+
+		return KEEP_ENCODED.has(char) ? match : forLinks && char === " " ? "\u00A0" : char
 	})
 }
 
@@ -315,11 +325,25 @@ function unescapeLinkPunctuation(text: string): string {
 	return text.replace(/\\([:/@.])/g, "$1")
 }
 
+// What a browser reads as a user name in front of the link's host, up to the last "@" before a path: quotes, brackets
+// and escaped characters do not end it ("https://a.example'@evil.example" opens evil.example), nor do spaces in a
+// markdown destination in "<...>" or non-ASCII ones in any other destination. AFTER_SCHEME closes the lookbehinds that
+// find where the link stands; they run once, before the slashes, or a long run of those takes quadratic time.
+const AFTER_SCHEME = "[a-z]*:?(?://)?"
+const USER_NAME =
+	String.raw`(?:(?<=<${AFTER_SCHEME})[\\/]*(?:\\[^\r\n/\\?#]|[^\r\n<>/\\?#])*` +
+	String.raw`|(?<=\][(:]\s*${AFTER_SCHEME})[\\/]*(?:\\?[^ \t\r\n/\\?#])*` +
+	String.raw`|[\\/]*(?:\\?[^\s/\\?#])*)@`
+
 // Every scheme a browser follows from a link, with or without slashes ("https:evil.example",
 // "https:/\evil.example", "mailto:"), protocol-relative links to a dotted host ("//evil.example/login"), and
 // bare "www." hosts.
-const LINK =
-	/(?<![\p{L}\p{N}])(?:(?:https?|ftps?|mailto|wss?|tel|sms|javascript|data|file|blob):|www\.|\/\/(?=[\p{L}\p{N}][\p{L}\p{N}-]*\.[\p{L}\p{N}]))[^\s<>"'`)\]]+/giu
+const LINK_START = String.raw`(?<![\p{L}\p{N}])(?:(?:https?|ftps?|mailto|wss?|tel|sms|javascript|data|file|blob):|www\.|\/\/(?=[\p{L}\p{N}][\p{L}\p{N}-]*\.[\p{L}\p{N}]))`
+const LINK_END = "\\s<>\"'`)\\]"
+const LINK = new RegExp(`${LINK_START}(?:${USER_NAME}[^${LINK_END}]*|[^${LINK_END}]+)`, "giu")
+// The same up to the first character only a user name goes on past.
+const SHORT_LINK = new RegExp(`${LINK_START}[^${LINK_END}]+`, "giu")
+const PAST_SHORT_LINK = new RegExp(`[${LINK_END}]`)
 
 // GFM turns a bare address into a mailto: link.
 const EMAIL = /(?<![\p{L}\p{N}._%+-])[\p{L}\p{N}._%+-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+/gu
@@ -381,6 +405,14 @@ function screenHost(token: string): string {
 }
 
 function defangLink(link: string): string {
+	// From the first character only a user name goes on past, the match can hold other links as well: every scheme,
+	// host and address there is broken, not only what the link itself starts with.
+	const past = link.search(PAST_SHORT_LINK)
+
+	if (past !== -1) {
+		return defangLink(link.slice(0, past)) + link.slice(past).replace(/[.:@]/g, "[$&]")
+	}
+
 	const scheme = /^[a-z]+:/i.exec(link)?.[0]
 
 	if (scheme === undefined) {
@@ -394,11 +426,11 @@ function defangLink(link: string): string {
 
 // Decoded as a markdown renderer would; decoding can reveal another reference ("&amp;#58;" is not decoded,
 // but "&#38;#58;" is), so it runs until nothing changes.
-function decodeForLinks(text: string): string {
+function decodeForLinks(text: string, { forLinks }: { forLinks: boolean }): string {
 	let decoded = text
 
 	for (let pass = 0; pass < 4; pass++) {
-		const next = unescapeLinkPunctuation(decodeReferences(decoded))
+		const next = unescapeLinkPunctuation(decodeReferences(decoded, forLinks))
 
 		if (next === decoded) {
 			break
@@ -504,7 +536,7 @@ function foldHosts(text: string): string[] {
 // What a link check reads: decoded, without characters that split a link invisibly, re-fanged, look-alike
 // letters and dots folded.
 function linkView(text: string): string {
-	const visible = withoutInvisible(decodeForLinks(text))
+	const visible = withoutInvisible(decodeForLinks(text, { forLinks: true }))
 
 	return refang(FOLDABLE.test(visible) ? foldHosts(visible).join("") : visible)
 }
@@ -545,13 +577,104 @@ function replaceFolded(text: string, pattern: RegExp, replace: (folded: string) 
 	return out + original.slice(next).join("")
 }
 
+// `text` without the characters at its end that `char` matches (all of them in the BMP). By hand: an end-anchored
+// pattern retries from every start of a long run, quadratic in its length.
+function trimEndOf(text: string, char: RegExp): string {
+	let end = text.length
+
+	while (end > 0 && char.test(text.charAt(end - 1))) {
+		end--
+	}
+
+	return text.slice(0, end)
+}
+
 const LINK_CHAR = /[\p{L}\p{N}_-]/u
 
-// The user typed `link` as a whole: a planted host that is only part of a typed one ("gle.com" in
-// "docs.google.com", "evil.com" in "evil.com.au") does not count, a typed link going on with a path does.
+// Sentence punctuation, markdown emphasis and closing quotes (“, ‘, « and ‹ close in German, Czech and Danish) and
+// brackets, which a link with a path matches along with itself. Not what a link itself often ends in ("-", "_", "/",
+// "&", "%", "#", "="), nor "@", which would make what precedes it a user name. U+0085: DROPPED_SPACE.
+const LINK_CLOSER =
+	/[\u0085.,;:!?*~…"'’”»›“‘«‹)\]}\u0964\u060C\u061B\u061F\u3001\u3002\uFF0C\uFF0E\uFF01\uFF1F\uFF1B\uFF1A\uFF61\uFF64\uFF09\uFF3D\uFF5D\u3009\u300B\u300D\u300F\u3011\u3015]/u
+
+// The user typed `link` as a whole, with or without the punctuation that closes it here, or everything it joins.
 function typedWhole(typed: string, link: string): boolean {
 	const wanted = link.toLowerCase()
 
+	if (holdsWhole(typed, wanted)) {
+		return true
+	}
+
+	const bare = trimEndOf(wanted, LINK_CLOSER)
+
+	return (
+		(bare.length > 0 && bare.length < wanted.length && holdsWhole(typed, bare)) ||
+		typedToBreak(typed, bare) ||
+		joinsTyped(typed, wanted)
+	)
+}
+
+// What would make the word after a line break lead to a host of its own, if the break is not dropped after all.
+const HOST_CHANGE = new RegExp(`[${[...HOST_DOTS].join("")}.@:/\\\\%]`, "u")
+
+const LINK_SCHEME = /^(?:[a-z][a-z\d+.-]*:)?[/\\]*/iu
+const HOST_ENDED = /^[^/\\?#]+[/\\?#]/u
+
+// The typed text has the same link in front of a line break or tab reference too ("https://a.example/b&#10;Next line" in
+// XML or HTML source): only the word after it differs. Not for a link that is only a host, which a browser would join the
+// word to ("https://a.co&#10;m").
+function typedToBreak(typed: string, link: string): boolean {
+	const end = link.indexOf(DROPPED_SPACE) + 1
+
+	return (
+		end > 0 &&
+		HOST_ENDED.test(link.slice(0, end - 1).replace(LINK_SCHEME, "")) &&
+		!HOST_CHANGE.test(link.slice(end)) &&
+		holdsWhole(typed.replaceAll(DROPPED_SPACE, `${DROPPED_SPACE} `), link.slice(0, end))
+	)
+}
+
+const MENTION = /@[\p{L}\p{M}\p{N}._-]+/gu
+const FROM_AT = new RegExp(`@[^${LINK_END}@]*`, "g")
+// A name without a dot, which is no host another person can register. An all-digit or hexadecimal one is an address.
+const UNDOTTED_NAME = new RegExp(`^@\\p{L}[^.${[...HOST_DOTS].join("")}]*$`, "u")
+// What a browser reads on as the host after a typed name (which is " " by then): symbols up to a dot, as in an emoji
+// domain, what it decodes, and what follows a character it drops.
+const HOST_GOES_ON = new RegExp(` [^${LINK_END}\\p{L}\\p{N}]+\\.[\\p{L}\\p{N}]|%[\\da-f]{2}|${DROPPED_SPACE}`, "iu")
+
+// Text with no space or slash between a link and a later "@" ("[a](https://a.example)，[b](mailto:b@a.example)",
+// "https://a.example<br>b@a.example") matches as one link with a user name, though it holds several. It counts as
+// typed only if the user typed each of them and no "@" is left that leads to another host.
+function joinsTyped(typed: string, link: string): boolean {
+	if (!PAST_SHORT_LINK.test(link)) {
+		return false
+	}
+
+	const blankTyped = (match: string) => (typedWhole(typed, match) ? " " : match)
+	let rest = link
+
+	// One pattern after the other: blanking an address in an untyped link would hide the link.
+	for (const pattern of [SHORT_LINK, EMAIL]) {
+		rest = rest.replace(pattern, blankTyped)
+
+		if (rest.search(pattern) !== -1) {
+			return false
+		}
+	}
+
+	rest = rest.replace(MENTION, blankTyped)
+
+	return (
+		!HOST_GOES_ON.test(rest) &&
+		(rest.match(FROM_AT) ?? []).every(name => UNDOTTED_NAME.test(trimEndOf(name, LINK_CLOSER))) &&
+		(rest.match(BARE_HOST) ?? []).every(host => screenHost(host) === host || typedWhole(typed, host)) &&
+		(rest.match(IPV4) ?? []).every(address => typedWhole(typed, address))
+	)
+}
+
+// A planted host that is only part of a typed one ("gle.com" in "docs.google.com", "evil.com" in "evil.com.au") does
+// not count, a typed link going on with a path does.
+function holdsWhole(typed: string, wanted: string): boolean {
 	for (let at = typed.indexOf(wanted); at !== -1; at = typed.indexOf(wanted, at + 1)) {
 		const before = typed[at - 1] ?? ""
 		const after = typed[at + wanted.length] ?? ""
@@ -592,24 +715,33 @@ const STATUS_SYMBOL =
 // The claim after the symbol, up to the end of its line or quote.
 const STATUS_MARKER = new RegExp(`${STATUS_SYMBOL}[ \\t]*([^\\n"“”„«»‹›「」『』]+)`, "gu")
 
+const CLAIM_CLOSER = /[\s.。!！,，;；:：]/u
+
 const MARKER_MIN_CHARS = 6
+// Well below the length at which a claim no longer compiles as a pattern (over 30,000 characters).
+const MARKER_COMPILE_CHARS = 8_192
 
 // The status claims `text` holds (statusMarker's claim part, trimmed of closing punctuation), for the reply screen to
 // leave out where a reply repeats one.
 export function statusMarkers(text: string): string[] {
 	return [...text.matchAll(STATUS_MARKER)]
-		.map(match => (match[1] ?? "").replace(/[\s.。!！,，;；:：]+$/u, "").trim())
+		.map(match => trimEndOf(match[1] ?? "", CLAIM_CLOSER).trim())
 		.filter(claim => Array.from(claim).length >= MARKER_MIN_CHARS)
 }
 
 // A repeated claim, with the status symbol in front of it if it kept one, becomes "…": the reply can still say that
 // the content held such a line, never what it claims.
 function withoutMarkers(text: string, markers: readonly string[]): string {
-	if (markers.length === 0) {
+	// A claim longer than the text cannot be in it (case folding keeps a character's length), and one of tens of
+	// thousands of characters is too large a pattern to compile. Shorter ones stay whatever the text's length, so a
+	// streamed reply is screened with one pattern, compiled once.
+	const fitting = markers.filter(claim => claim.length <= Math.max(text.length, MARKER_COMPILE_CHARS))
+
+	if (fitting.length === 0) {
 		return text
 	}
 
-	const claims = [...new Set(markers)].toSorted((a, b) => b.length - a.length).map(escapeRegExp)
+	const claims = [...new Set(fitting)].toSorted((a, b) => b.length - a.length).map(escapeRegExp)
 
 	return text.replace(new RegExp(`(?:${STATUS_SYMBOL}[ \\t]*)?(?:${claims.join("|")})`, "giu"), "…")
 }
@@ -647,7 +779,7 @@ export function screenAssistantReply({
 	const typed = linkView(userMessage).toLowerCase()
 	// Characters that split a link invisibly go, except the joiners a word's or an emoji's spelling needs, which
 	// the patterns read past (foldHosts).
-	const text = withoutMarkers(withoutInvisible(decodeForLinks(reply), { keepJoiners: true }), markers)
+	const text = withoutMarkers(withoutInvisible(decodeForLinks(reply, { forLinks: false }), { keepJoiners: true }), markers)
 
 	let shown = replaceFolded(text, LINK, link => (typedWhole(typed, link) ? link : defangLink(link)))
 
