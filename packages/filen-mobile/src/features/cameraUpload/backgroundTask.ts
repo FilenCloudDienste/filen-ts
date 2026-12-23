@@ -1,7 +1,7 @@
 import * as TaskManager from "expo-task-manager"
 import * as BackgroundTask from "expo-background-task"
-import { BackgroundTaskResult, BackgroundTaskStatus } from "expo-background-task"
-import { Platform } from "react-native"
+import { BackgroundTaskResult, BackgroundTaskStatus, type BackgroundTaskOptions } from "expo-background-task"
+import { AppState, Platform } from "react-native"
 import logger from "@/lib/logger"
 import { run, errorMessage } from "@filen/shared"
 import setup from "@/lib/setup"
@@ -38,6 +38,19 @@ const TASK_NAME = "filen-camera-upload-sync"
 // 120s x 4 runs = 480s fits inside a frequent-bucket window, 480s x 4 would not. The throughput
 // fix is to USE this window (see the camera phase's deadlineAt), not to widen it.
 export const BACKGROUND_RUN_BUDGET_MS = 120_000
+
+// Minutes. Two independent reasons this stays at 3 hours rather than going shorter:
+//
+// Each fire pays a full bundle eval + cache/query restore, so rare fires that each drain a
+// whole window beat frequent fires that each pay that overhead for a few photos. And Android
+// meters jobs by DURATION, not by count — against the documented frequent-bucket quota of 10
+// minutes per rolling 12h, this cadence at BACKGROUND_RUN_BUDGET_MS costs 4 x 120s = 480s and
+// fits; at 2h it would be 6 x 120s = 720s and the OS would start refusing fires.
+//
+// iOS throttles background wakes far below this regardless (BGProcessingTask runs only when
+// the device is idle, at a time the system picks), and the foreground drain — uncapped and
+// unbudgeted — stays the primary path on both platforms.
+const MINIMUM_INTERVAL_MINUTES = 180
 
 // Head-room subtracted from the run budget for the camera phase's soft stop. Covers two things:
 // transfers already in flight when the phase stops taking on new work need time to land (the
@@ -526,19 +539,10 @@ export async function registerBackgroundSync({ mediaTrigger }: { mediaTrigger: M
 			return
 		}
 
+		await dropTaskWithOutdatedInterval()
+
 		await BackgroundTask.registerTaskAsync(TASK_NAME, {
-			// Minutes. Two independent reasons this stays at 3 hours rather than going shorter:
-			//
-			// Each fire pays a full bundle eval + cache/query restore, so rare fires that each drain a
-			// whole window beat frequent fires that each pay that overhead for a few photos. And Android
-			// meters jobs by DURATION, not by count — against the documented frequent-bucket quota of 10
-			// minutes per rolling 12h, this cadence at BACKGROUND_RUN_BUDGET_MS costs 4 x 120s = 480s and
-			// fits; at 2h it would be 6 x 120s = 720s and the OS would start refusing fires.
-			//
-			// iOS throttles background wakes far below this regardless (BGProcessingTask runs only when
-			// the device is idle, at a time the system picks), and the foreground drain — uncapped and
-			// unbudgeted — stays the primary path on both platforms.
-			minimumInterval: 180
+			minimumInterval: MINIMUM_INTERVAL_MINUTES
 		})
 
 		registered = true
@@ -550,6 +554,39 @@ export async function registerBackgroundSync({ mediaTrigger }: { mediaTrigger: M
 		// Applied on every outcome: a trigger armed by an earlier launch must not keep waking the app
 		// once the task it runs is unavailable or registration failed.
 		setMediaTrigger(registered ? mediaTrigger : null)
+	}
+}
+
+// expo-task-manager restores a registered task with the options it was first stored with, and
+// registerTaskAsync returns early for it without applying new ones. So a task stored with another
+// interval is dropped here to be registered afresh. Only then: re-registering also restarts the wait
+// for the next run.
+// Never throws: a task left on its old interval still runs, so it must not count as a failed registration.
+async function dropTaskWithOutdatedInterval(): Promise<void> {
+	// An iOS background launch mounts the tree, so this can be reached while the task is running. Replacing
+	// the task then loses the run's completion: expo-task-manager matches it by task instance, and iOS would
+	// keep the app awake until the run expires. "inactive" is not a background launch (a Face ID prompt at
+	// start reports it), and skipping it too could put this off on every start.
+	if (AppState.currentState === "background") {
+		return
+	}
+
+	try {
+		// Null when the task is not registered.
+		const storedOptions = await TaskManager.getTaskOptionsAsync<BackgroundTaskOptions | null>(TASK_NAME)
+
+		if (!storedOptions || storedOptions.minimumInterval === MINIMUM_INTERVAL_MINUTES) {
+			return
+		}
+
+		// Not unregisterBackgroundSync, which also disarms the media trigger.
+		await BackgroundTask.unregisterTaskAsync(TASK_NAME)
+
+		logger.debug("cameraUpload", "Dropped background task with outdated interval", {
+			minimumInterval: storedOptions.minimumInterval
+		})
+	} catch (e) {
+		logger.warn("cameraUpload", "Updating the background task interval failed", { error: e })
 	}
 }
 

@@ -30,7 +30,8 @@ const {
 		defineTask: vi.fn((_name: string, fn: (data: unknown) => Promise<unknown>) => {
 			capturedTaskCallback.fn = fn
 		}),
-		isTaskRegisteredAsync: vi.fn(async () => false)
+		isTaskRegisteredAsync: vi.fn(async () => false),
+		getTaskOptionsAsync: vi.fn(async () => null)
 	}
 
 	const mockBackgroundTask = {

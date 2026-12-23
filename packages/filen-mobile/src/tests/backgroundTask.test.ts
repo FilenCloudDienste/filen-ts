@@ -12,7 +12,8 @@ const { mockTaskManager, mockBackgroundTask, mockRemoveListener, mockSetup, mock
 		defineTask: vi.fn((_name: string, fn: (data: unknown) => Promise<unknown>) => {
 			capturedTaskCallback.fn = fn
 		}),
-		isTaskRegisteredAsync: vi.fn().mockResolvedValue(false)
+		isTaskRegisteredAsync: vi.fn().mockResolvedValue(false),
+		getTaskOptionsAsync: vi.fn().mockResolvedValue(null)
 	}
 
 	const mockBackgroundTask = {
@@ -100,7 +101,7 @@ import {
 	BACKGROUND_RUN_BUDGET_MS,
 	CAMERA_PHASE_RESERVE_MS
 } from "@/features/cameraUpload/backgroundTask"
-import { Platform } from "react-native"
+import { AppState, Platform } from "react-native"
 import backgroundRunLog from "@/features/cameraUpload/backgroundRunLog"
 import { enableMediaTrigger, disableMediaTrigger } from "@/modules/filen-media-trigger"
 
@@ -126,9 +127,11 @@ beforeEach(() => {
 	mockBackgroundTask.unregisterTaskAsync.mockResolvedValue(undefined)
 	mockBackgroundTask.addExpirationListener.mockReturnValue({ remove: mockRemoveListener })
 	mockTaskManager.isTaskRegisteredAsync.mockResolvedValue(false)
+	mockTaskManager.getTaskOptionsAsync.mockResolvedValue(null)
 	mockSetup.setup.mockResolvedValue({ isAuthed: false })
 	mockCameraUpload.sync.mockResolvedValue({ success: true })
 	;(Platform as { OS: string }).OS = "ios"
+	AppState.currentState = "active"
 })
 
 // ─── registerBackgroundSync ───────────────────────────────────────────────────
@@ -173,9 +176,45 @@ describe("registerBackgroundSync", () => {
 		await registerBackgroundSync({ mediaTrigger: null })
 		await registerBackgroundSync({ mediaTrigger: null })
 
-		// registerBackgroundSync has no isTaskRegisteredAsync guard, so both calls
-		// reach registerTaskAsync — this documents and verifies that behavior.
+		// registerBackgroundSync leaves the already-registered check to registerTaskAsync, which returns
+		// early for a registered task (and ignores the options passed), so both calls reach it.
 		expect(mockBackgroundTask.registerTaskAsync).toHaveBeenCalledTimes(2)
+	})
+
+	it("re-registers a task stored with another interval, because registerTaskAsync ignores new options", async () => {
+		mockTaskManager.isTaskRegisteredAsync.mockResolvedValue(true)
+		mockTaskManager.getTaskOptionsAsync.mockResolvedValue({ minimumInterval: 15 })
+
+		await registerBackgroundSync({ mediaTrigger: null })
+
+		expect(mockBackgroundTask.unregisterTaskAsync).toHaveBeenCalledExactlyOnceWith("filen-camera-upload-sync")
+		expect(mockBackgroundTask.registerTaskAsync).toHaveBeenCalledExactlyOnceWith("filen-camera-upload-sync", { minimumInterval: 180 })
+		expect(mockBackgroundTask.unregisterTaskAsync).toHaveBeenCalledBefore(mockBackgroundTask.registerTaskAsync)
+	})
+
+	it("keeps a task stored with the current interval, so its pending run is not pushed back", async () => {
+		mockTaskManager.isTaskRegisteredAsync.mockResolvedValue(true)
+		mockTaskManager.getTaskOptionsAsync.mockResolvedValue({ minimumInterval: 180 })
+
+		await registerBackgroundSync({ mediaTrigger: null })
+
+		expect(mockBackgroundTask.unregisterTaskAsync).not.toHaveBeenCalled()
+	})
+
+	it("re-registers an outdated task while a system prompt keeps the app inactive", async () => {
+		AppState.currentState = "inactive"
+		mockTaskManager.isTaskRegisteredAsync.mockResolvedValue(true)
+		mockTaskManager.getTaskOptionsAsync.mockResolvedValue({ minimumInterval: 15 })
+
+		await registerBackgroundSync({ mediaTrigger: null })
+
+		expect(mockBackgroundTask.unregisterTaskAsync).toHaveBeenCalledTimes(1)
+	})
+
+	it("does not unregister a task that is not registered yet", async () => {
+		await registerBackgroundSync({ mediaTrigger: null })
+
+		expect(mockBackgroundTask.unregisterTaskAsync).not.toHaveBeenCalled()
 	})
 })
 
@@ -214,6 +253,49 @@ describe("registerBackgroundSync — media trigger", () => {
 
 		expect(enableMediaTrigger).not.toHaveBeenCalled()
 		expect(disableMediaTrigger).toHaveBeenCalledTimes(1)
+	})
+
+	it("keeps the media trigger armed while re-registering a task stored with another interval", async () => {
+		mockTaskManager.isTaskRegisteredAsync.mockResolvedValue(true)
+		mockTaskManager.getTaskOptionsAsync.mockResolvedValue({ minimumInterval: 15 })
+
+		await registerBackgroundSync({ mediaTrigger: SETTINGS })
+
+		expect(mockBackgroundTask.unregisterTaskAsync).toHaveBeenCalledTimes(1)
+		expect(enableMediaTrigger).toHaveBeenCalledExactlyOnceWith(SETTINGS)
+		expect(disableMediaTrigger).not.toHaveBeenCalled()
+	})
+
+	it("leaves an outdated task alone in the background, where the OS may be running it", async () => {
+		AppState.currentState = "background"
+		mockTaskManager.isTaskRegisteredAsync.mockResolvedValue(true)
+		mockTaskManager.getTaskOptionsAsync.mockResolvedValue({ minimumInterval: 15 })
+
+		await registerBackgroundSync({ mediaTrigger: SETTINGS })
+
+		expect(mockBackgroundTask.unregisterTaskAsync).not.toHaveBeenCalled()
+		expect(mockBackgroundTask.registerTaskAsync).toHaveBeenCalledTimes(1)
+		expect(enableMediaTrigger).toHaveBeenCalledExactlyOnceWith(SETTINGS)
+	})
+
+	it.each([
+		["reading the stored options", () => mockTaskManager.getTaskOptionsAsync.mockRejectedValue(new Error("query failed"))],
+		[
+			"dropping the stored task",
+			() => {
+				mockTaskManager.getTaskOptionsAsync.mockResolvedValue({ minimumInterval: 15 })
+				mockBackgroundTask.unregisterTaskAsync.mockRejectedValue(new Error("unregister failed"))
+			}
+		]
+	])("still registers and arms the media trigger when %s fails", async (_step, fail) => {
+		mockTaskManager.isTaskRegisteredAsync.mockResolvedValue(true)
+		fail()
+
+		await registerBackgroundSync({ mediaTrigger: SETTINGS })
+
+		expect(mockBackgroundTask.registerTaskAsync).toHaveBeenCalledTimes(1)
+		expect(enableMediaTrigger).toHaveBeenCalledExactlyOnceWith(SETTINGS)
+		expect(disableMediaTrigger).not.toHaveBeenCalled()
 	})
 
 	it("does not throw when the native trigger throws", async () => {
