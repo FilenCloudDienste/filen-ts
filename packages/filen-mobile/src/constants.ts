@@ -173,7 +173,8 @@ export const AUDIO_METADATA_MAX_CONCURRENT_PARSES = 1
 // What expo-image can render — gates the preview gallery and the photos tab. Both platforms
 // sniff bytes (iOS: SDWebImage falls through to an ImageIO catch-all, which is why TIFF/JXL/BMP
 // decode even though the expo-image docs table omits them; Android: Glide → BitmapFactory plus
-// bundled libavif/APNG/SVG decoders), so entries here are the UI gate, not the decoder truth.
+// bundled libavif/APNG decoders, and an SVG one the expo-image patch keeps to the app's own images),
+// so entries here are the UI gate, not the decoder truth.
 // .hif is HEIC bytes under the Sony/Fujifilm extension; .icns/.tiff/.tif/.jxl are iOS-only (no
 // Android decoder). Keep this a superset of EXPO_IMAGE_MANIPULATOR_SUPPORTED_EXTENSIONS per
 // platform — raster formats missing here would thumbnail without being openable (the old

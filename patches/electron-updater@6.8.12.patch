@@ -78,7 +78,7 @@ index a483ec5a34295d4da09a8afc0a0b14dfe10d441b..2934b3f5b7dd42332fbfc0ffe3bd9ba2
          this.emit("error", e, (e.stack || e).toString());
      }
 diff --git a/out/BaseUpdater.js b/out/BaseUpdater.js
-index f7c2965929a773ff54ac3124eec7a023e13ef1c9..a1252c5a96f579cd754cc62fdbaea6fb4691de41 100644
+index f7c2965929a773ff54ac3124eec7a023e13ef1c9..af08bc857d471f797afc8d3ff3537fc1e0682479 100644
 --- a/out/BaseUpdater.js
 +++ b/out/BaseUpdater.js
 @@ -9,20 +9,41 @@ class BaseUpdater extends AppUpdater_1.AppUpdater {
@@ -133,6 +133,31 @@ index f7c2965929a773ff54ac3124eec7a023e13ef1c9..a1252c5a96f579cd754cc62fdbaea6fb
          try {
              this._logger.info(`Install: isSilent: ${isSilent}, isForceRunAfter: ${isForceRunAfter}`);
              return this.doInstall({
+@@ -115,7 +137,7 @@ class BaseUpdater extends AppUpdater_1.AppUpdater {
+         }
+         else if (status != null && status !== 0) {
+             this._logger.error(stderr);
+-            throw new Error(`Command ${cmd} exited with code ${status}`);
++            throw Object.assign(new Error(`Command ${cmd} exited with code ${status}`), { status });
+         }
+         return stdout.trim();
+     }
+diff --git a/out/DebUpdater.js b/out/DebUpdater.js
+index cb55d12dfd89db27ed77fecf504c529a0bf43f67..77e29a398b8ff3817b48aebcc1815549001176d3 100644
+--- a/out/DebUpdater.js
++++ b/out/DebUpdater.js
+@@ -56,6 +56,11 @@ class DebUpdater extends LinuxUpdater_1.LinuxUpdater {
+                 commandRunner(["dpkg", "-i", installerPath]);
+             }
+             catch (error) {
++                // pkexec's own codes: the prompt was dismissed (126) or not authorized (127). dpkg never ran, and another
++                // command would only prompt again.
++                if (error.status === 126 || error.status === 127) {
++                    throw error;
++                }
+                 // Handle missing dependencies via apt-get
+                 logger.warn((_a = error.message) !== null && _a !== void 0 ? _a : error);
+                 logger.warn("dpkg installation failed, trying to fix broken dependencies with apt-get");
 diff --git a/out/NsisUpdater.js b/out/NsisUpdater.js
 index 6fb70b4275a59741d28aecc389c2736909130a3e..87dda653d0e912d92342d01db8463531f5b57f02 100644
 --- a/out/NsisUpdater.js

@@ -70,7 +70,8 @@ allowBuilds:
   "uniffi-bindgen-react-native@https://codeload.github.com/Enduriel/uniffi-bindgen-react-native/tar.gz/e0282ad3eb972eaea74225dcc06247b7a67204dd": true
 patchedDependencies:
   # Android prompts: non-login inputs opt out of autofill (Google Password Manager popped up and broke IME
-  # composition) and capitalise sentences. Drop once upstream does both.
+  # composition) and capitalise sentences; a prompt always answers, also when it cannot be shown or its activity is
+  # destroyed (JS waited forever and no later dialog opened). Drop each once upstream does it.
   '@blazejkustra/react-native-alert@1.1.1': patches/@blazejkustra__react-native-alert@1.1.1.patch
   # DOM component WebViews: file access and off-origin main-frame navigation off, Android selection toolbar kept
   # below the header, pinch-zoom controls for docx, a mount-race injectJavaScript rejection swallowed. JS hunks
@@ -103,8 +104,9 @@ patchedDependencies:
   # header says so). Re-author on every bump; propose upstream.
   dxf-viewer@1.0.51: patches/dxf-viewer@1.0.51.patch
   # Desktop updates: the AppImage is replaced only after the new one is moved into place (a failed mv deleted the
-  # running app), and the Windows app quits only once elevate.exe started the installer (a declined UAC prompt
-  # quit it with nothing installed). Drop each once upstream fixes it.
+  # running app), the Windows app quits only once elevate.exe started the installer (a declined UAC prompt
+  # quit it with nothing installed), and a refused pkexec prompt fails the .deb install instead of prompting again
+  # for apt-get. Drop each once upstream fixes it.
   electron-updater@6.8.12: patches/electron-updater@6.8.12.patch
   # A single AudioPlayer shows previous/next on the lock screen and notification and hands the presses to JS
   # (remoteNextTrack/remotePreviousTrack) for the app's own queue. Drop once expo-audio supports that.
@@ -122,7 +124,9 @@ patchedDependencies:
   # guarded with isActive. Drop once upstream fixes it.
   expo-image-manipulator@58.0.16: patches/expo-image-manipulator@58.0.16.patch
   # iOS: drops the bundled libavif/dav1d coder, which aborts on some AVIF files in release builds, so ImageIO
-  # decodes AVIF. Re-author on every bump; drop once the bundled coder is fixed.
+  # decodes AVIF; drop once the bundled coder is fixed. Android: SVGs are drawn only when the app itself supplies them
+  # (resources, data URIs, Metro's assets in debug), as AndroidSVG aborts the process on hostile ones and Glide picks
+  # it by content, not by name; keep it unless upstream bounds the renderer. Re-author on every bump.
   expo-image@58.0.19: patches/expo-image@58.0.19.patch
   # iOS: currentViewController() presents from the first visible normal-level window with a root view
   # controller, not whatever window is key, so pickers and share sheets stop failing with "no current view

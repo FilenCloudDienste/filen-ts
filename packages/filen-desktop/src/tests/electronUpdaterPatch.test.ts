@@ -6,6 +6,7 @@ import path from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { AppAdapter } from "electron-updater/out/AppAdapter.js"
 import { AppImageUpdater } from "electron-updater/out/AppImageUpdater.js"
+import { DebUpdater } from "electron-updater/out/DebUpdater.js"
 import { DownloadedUpdateHelper } from "electron-updater/out/DownloadedUpdateHelper.js"
 import { ElectronHttpExecutor } from "electron-updater/out/electronHttpExecutor.js"
 import { NsisUpdater } from "electron-updater/out/NsisUpdater.js"
@@ -67,6 +68,16 @@ class TestAppImageUpdater extends AppImageUpdater {
 class TestNsisUpdater extends NsisUpdater {
 	use(helper: DownloadedUpdateHelper): void {
 		this.downloadedUpdateHelper = helper
+	}
+}
+
+class TestDebUpdater extends DebUpdater {
+	use(helper: DownloadedUpdateHelper): void {
+		this.downloadedUpdateHelper = helper
+	}
+
+	protected override isRunningAsRoot(): boolean {
+		return false
 	}
 }
 
@@ -187,6 +198,50 @@ describe.runIf(POSIX)("NsisUpdater", () => {
 		expect((await failed).message).toContain("ENOENT")
 		await new Promise(resolve => setImmediate(resolve))
 		expect(app.quit).not.toHaveBeenCalled()
+	})
+})
+
+describe.runIf(POSIX)("DebUpdater", () => {
+	// Installs with a pkexec that exits with `dpkgStatus` for dpkg and with 0 for anything else, and gives its calls.
+	async function installWith(dpkgStatus: number): Promise<{ commands: string[]; errors: string[]; relaunches: number; result: boolean }> {
+		const bin = path.join(dir, "bin")
+		const log = path.join(dir, "commands")
+
+		mkdirSync(bin)
+		script(path.join(bin, "dpkg"), "exit 0")
+		script(path.join(bin, "pkexec"), `echo "$4" >> "${log}"\ncase "$4" in dpkg*) exit ${dpkgStatus} ;; esac`)
+		// No other sudo helper or package manager of this machine.
+		vi.stubEnv("PATH", bin)
+
+		const relaunch = vi.fn<() => void>()
+		const updater = new TestDebUpdater(null, { ...fakeApp(dir), relaunch })
+		const errors: string[] = []
+
+		updater.logger = null
+		updater.on("error", error => errors.push(error.message))
+		updater.use(await helperFor(dir, path.join(dir, "Filen.deb"), true))
+
+		const result = updater.install(true, true)
+
+		return { commands: readFileSync(log, "utf8").trim().split("\n"), errors, relaunches: relaunch.mock.calls.length, result }
+	}
+
+	it.each([126, 127])("reports a refused password prompt (pkexec %i) without a second one", async status => {
+		expect(await installWith(status)).toEqual({
+			commands: [`dpkg -i ${path.join(dir, "Filen.deb")}`],
+			errors: [`Command pkexec exited with code ${status}`],
+			relaunches: 0,
+			result: false
+		})
+	})
+
+	it("installs missing dependencies after a failed dpkg", async () => {
+		expect(await installWith(1)).toEqual({
+			commands: [`dpkg -i ${path.join(dir, "Filen.deb")}`, "apt-get install -f -y"],
+			errors: [],
+			relaunches: 1,
+			result: true
+		})
 	})
 })
 

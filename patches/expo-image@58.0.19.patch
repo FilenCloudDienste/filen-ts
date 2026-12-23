@@ -1,3 +1,113 @@
+diff --git a/android/src/main/java/expo/modules/image/CustomOptions.kt b/android/src/main/java/expo/modules/image/CustomOptions.kt
+index 6f76d8e343c8e5c5456739c0708a051052ddb7ed..88f395c9072204110e5e071a5c3f9d17b37304e7 100644
+--- a/android/src/main/java/expo/modules/image/CustomOptions.kt
++++ b/android/src/main/java/expo/modules/image/CustomOptions.kt
+@@ -11,4 +11,9 @@ object CustomOptions {
+   // ignores the variables, while the memory cache keys decoded pictures by them, so two different
+   // sets of variables share one download but can never be served for each other.
+   val svgVariables = Option.memory<Map<String, String>>("ExpoSVGVariables")
++
++  // Whether the SVG decoders may read the source. Glide picks a decoder by content, so SVG bytes under any name reach
++  // AndroidSVG, whose pattern tiling is unbounded and aborts the process in native code. Only images the app itself
++  // supplies are drawn; for everything else, `Image.loadAsync` included, it stays off and the load fails.
++  val allowSvg = Option.memory("ExpoAllowSVG", false)
+ }
+diff --git a/android/src/main/java/expo/modules/image/records/SourceMap.kt b/android/src/main/java/expo/modules/image/records/SourceMap.kt
+index 0071b4fda335459bcd13e84f16908498edb95b55..1699f12a768eb40819232456feef93358aa5f2e6 100644
+--- a/android/src/main/java/expo/modules/image/records/SourceMap.kt
++++ b/android/src/main/java/expo/modules/image/records/SourceMap.kt
+@@ -1,6 +1,7 @@
+ package expo.modules.image.records
+ 
+ import android.content.Context
++import android.content.pm.ApplicationInfo
+ import android.graphics.drawable.Drawable
+ import android.net.Uri
+ import com.bumptech.glide.load.engine.DiskCacheStrategy
+@@ -9,7 +10,9 @@ import com.bumptech.glide.load.model.Headers
+ import com.bumptech.glide.load.model.LazyHeaders
+ import com.bumptech.glide.request.RequestOptions
+ import com.bumptech.glide.signature.ApplicationVersionSignature
++import com.facebook.react.bridge.ReactContext
+ import expo.modules.image.BlurhashModelProvider
++import expo.modules.image.CustomOptions
+ import expo.modules.image.DecodedModelProvider
+ import expo.modules.image.GlideModelProvider
+ import expo.modules.image.RawModelProvider
+@@ -84,6 +87,29 @@ data class SourceMap(
+ 
+   private fun isThumbhash() = parsedUri?.scheme?.startsWith("thumbhash") ?: false
+ 
++  /**
++   * Whether the app itself supplies the image: a bundled resource or an inline data URI. File, content and http sources
++   * hold other people's bytes (the app's local file server is http too).
++   */
++  private fun isAppAsset(context: Context) =
++    isResourceUri() || isLocalResourceUri() || isDataUrl() || isMetroAsset(context)
++
++  /**
++   * Whether it is a bundled asset served by the dev server the JS bundle came from, in a debuggable build only.
++   */
++  private fun isMetroAsset(context: Context): Boolean {
++    if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
++      return false
++    }
++
++    val asset = parsedUri ?: return false
++    val bundle = (context as? ReactContext)?.sourceURL?.let(Uri::parse) ?: return false
++    return bundle.encodedAuthority != null &&
++      asset.scheme == bundle.scheme &&
++      asset.encodedAuthority == bundle.encodedAuthority &&
++      asset.path?.startsWith("/assets/") == true
++  }
++
+   override fun usesPlaceholderContentFit(): Boolean {
+     return !isBlurhash() && !isThumbhash()
+   }
+@@ -155,6 +181,8 @@ data class SourceMap(
+       // sure the cache does not return the wrong image, we should clear the cache when the
+       // application version changes.
+       apply(RequestOptions.signatureOf(ApplicationVersionSignature.obtain(context)))
++    }.customize(`when` = isAppAsset(context)) {
++      set(CustomOptions.allowSvg, true)
+     }
+   }
+ 
+diff --git a/android/src/main/java/expo/modules/image/svg/ByteBufferSVGDecoder.kt b/android/src/main/java/expo/modules/image/svg/ByteBufferSVGDecoder.kt
+index 03672220ff9de73f3b78f7842d72672ed47f8889..5863cafef583b10246564454fefb5aa8242a7e06 100644
+--- a/android/src/main/java/expo/modules/image/svg/ByteBufferSVGDecoder.kt
++++ b/android/src/main/java/expo/modules/image/svg/ByteBufferSVGDecoder.kt
+@@ -5,6 +5,7 @@ import com.bumptech.glide.load.ResourceDecoder
+ import com.bumptech.glide.load.engine.Resource
+ import com.bumptech.glide.util.ByteBufferUtil
+ import com.caverock.androidsvg.SVG
++import expo.modules.image.CustomOptions
+ import java.io.IOException
+ import java.nio.ByteBuffer
+ 
+@@ -14,7 +15,7 @@ import java.nio.ByteBuffer
+  * decoder an SVG load fails at that point while a raster one succeeds.
+  */
+ class ByteBufferSVGDecoder(private val decoder: SVGDecoder = SVGDecoder()) : ResourceDecoder<ByteBuffer, SVG> {
+-  override fun handles(source: ByteBuffer, options: Options) = true
++  override fun handles(source: ByteBuffer, options: Options) = options.get(CustomOptions.allowSvg) == true
+ 
+   @Throws(IOException::class)
+   override fun decode(source: ByteBuffer, width: Int, height: Int, options: Options): Resource<SVG>? {
+diff --git a/android/src/main/java/expo/modules/image/svg/SVGDecoder.kt b/android/src/main/java/expo/modules/image/svg/SVGDecoder.kt
+index 713a208c2df552170fc691f5f5017c2af6b3cefe..bc0819c6d19004a2cba43a8b301729830b718ae2 100644
+--- a/android/src/main/java/expo/modules/image/svg/SVGDecoder.kt
++++ b/android/src/main/java/expo/modules/image/svg/SVGDecoder.kt
+@@ -22,8 +22,7 @@ import java.nio.charset.CodingErrorAction
+  * and rewritten to Kotlin.
+  */
+ class SVGDecoder : ResourceDecoder<InputStream, SVG> {
+-  // TODO: Can we tell?
+-  override fun handles(source: InputStream, options: Options) = true
++  override fun handles(source: InputStream, options: Options) = options.get(CustomOptions.allowSvg) == true
+ 
+   @Throws(IOException::class)
+   override fun decode(source: InputStream, width: Int, height: Int, options: Options): Resource<SVG>? {
 diff --git a/ios/ExpoImage.podspec b/ios/ExpoImage.podspec
 index ea72ce827b184cdec4972c9c4202abd64cb43c3d..017fd2a529661ac4430e348b1da4ddfe3de12fa1 100644
 --- a/ios/ExpoImage.podspec

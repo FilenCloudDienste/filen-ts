@@ -652,6 +652,73 @@ describe("AudioCache", () => {
 
 			// The finally block must have released the image reference
 			expect(mockRelease).toHaveBeenCalled()
+
+			// The cover itself loads, so it is still shown
+			expect(result.metadata!.pictureUri).toBe(`${AUDIO_BASE_DIR}/${uuid}.jpg`)
+		})
+
+		it("stores no picture when the cover cannot be loaded", async () => {
+			const cache = await createAudioCache()
+			const uuid = "uuid-cover-unloadable"
+			const item = wrapDrive(makeFileItem(uuid, "song.mp3"))
+			const audioPath = `${FILE_CACHE_BASE_DIR}/${uuid}/${uuid}.mp3`
+
+			fs.set(audioPath, new Uint8Array([1, 2, 3]))
+			vi.mocked(fileCache.get).mockResolvedValueOnce(new File(audioPath) as any)
+
+			vi.mocked(parseWebStream).mockResolvedValueOnce({
+				common: {
+					artist: "Artist",
+					title: "Song",
+					album: null,
+					date: null,
+					picture: [{ format: "image/svg+xml", data: new Uint8Array([1]), type: "Cover (front)", description: "" }]
+				},
+				format: { duration: 10.0 }
+			} as any)
+
+			vi.mocked(Image.loadAsync).mockRejectedValueOnce(new Error("Could not load the image"))
+
+			const result = await cache.get({ item })
+
+			expect(result.metadata).toMatchObject({ pictureUri: null, pictureBlurhash: null, artist: "Artist", title: "Song" })
+			expect(fs.has(`${AUDIO_BASE_DIR}/${uuid}.svg`)).toBe(false)
+		})
+
+		it("keeps the tags when an unloadable cover cannot be deleted", async () => {
+			const cache = await createAudioCache()
+			const uuid = "uuid-cover-undeletable"
+			const item = wrapDrive(makeFileItem(uuid, "song.mp3"))
+			const audioPath = `${FILE_CACHE_BASE_DIR}/${uuid}/${uuid}.mp3`
+
+			fs.set(audioPath, new Uint8Array([1, 2, 3]))
+			vi.mocked(fileCache.get).mockResolvedValueOnce(new File(audioPath) as any)
+
+			vi.mocked(parseWebStream).mockResolvedValueOnce({
+				common: {
+					artist: "Artist",
+					title: "Song",
+					album: null,
+					date: null,
+					picture: [{ format: "image/svg+xml", data: new Uint8Array([1]), type: "Cover (front)", description: "" }]
+				},
+				format: { duration: 10.0 }
+			} as any)
+
+			vi.mocked(Image.loadAsync).mockRejectedValueOnce(new Error("Could not load the image"))
+
+			const deleteSpy = vi.spyOn(File.prototype, "delete").mockImplementationOnce(() => {
+				throw new Error("Could not delete the file")
+			})
+
+			try {
+				const result = await cache.get({ item })
+
+				expect(deleteSpy).toHaveBeenCalled()
+				expect(result.metadata).toMatchObject({ pictureUri: null, artist: "Artist", title: "Song" })
+			} finally {
+				deleteSpy.mockRestore()
+			}
 		})
 	})
 

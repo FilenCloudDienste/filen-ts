@@ -355,6 +355,21 @@ export class AudioCache extends DiskCache {
 									uuid: cacheId,
 									error: e
 								})
+
+								// The cover itself does not load: rows show the note icon instead of an empty box. The file
+								// goes too, since gc finds a picture only through its sidecar.
+								if (!image) {
+									pictureUri = null
+
+									try {
+										deletePictureAt(pictureFile.uri)
+									} catch (deleteError) {
+										logger.warn("audioCache", "unloadable cover art could not be deleted", {
+											uuid: cacheId,
+											error: deleteError
+										})
+									}
+								}
 							} finally {
 								if (image) {
 									image.release()
