@@ -4,6 +4,7 @@ import {
 	BATCH_MAX_ITEMS,
 	batchDate,
 	batchOrganizeCount,
+	batchRenameRefusal,
 	planBatchRename,
 	planOrganizeByDate,
 	type BatchItem,
@@ -103,6 +104,60 @@ describe("planBatchRename", () => {
 
 		expect(plan.changes).toEqual([])
 		expect(plan.skipped).toEqual([{ id: "f2", name: "b", reason: "invalid-name" }])
+	})
+
+	it("tidies the whitespace a removal leaves, there only", () => {
+		const names = ["Draft report.docx", "Report draft.docx", "My draft  plan.txt", "a  draft-b.txt", "Draft Draft notes"]
+		const plan = rename({
+			items: names.map((name, index) => item(`f${String(index)}`, name)),
+			scheme: "replace_text",
+			find: "Draft"
+		})
+
+		expect(new Map(plan.changes.map(change => [change.from, change.to]))).toEqual(
+			new Map([
+				["Draft report.docx", "report.docx"],
+				["Report draft.docx", "Report (2).docx"],
+				["My draft  plan.txt", "My plan.txt"],
+				["a  draft-b.txt", "a  -b.txt"],
+				["Draft Draft notes", "notes"]
+			])
+		)
+		// A name without the text keeps its own odd spaces.
+		expect(rename({ items: [item("f1", " odd  name .txt")], scheme: "replace_text", find: "Draft" })).toEqual({
+			changes: [],
+			skipped: []
+		})
+		// A replacement that is text stays as typed.
+		expect(rename({ items: [item("f1", "a  b.txt")], scheme: "replace_text", find: "b", text: "c " }).changes[0]?.to).toBe("a  c .txt")
+	})
+
+	it("skips a name the removal leaves only the extension of", () => {
+		const plan = rename({ items: [item("f1", "Draft.docx"), item("f2", "draft draft.txt")], scheme: "replace_text", find: "Draft" })
+
+		expect(plan.changes).toEqual([])
+		expect(plan.skipped).toEqual([
+			{ id: "f2", name: "draft draft.txt", reason: "invalid-name" },
+			{ id: "f1", name: "Draft.docx", reason: "invalid-name" }
+		])
+		expect(batchRenameRefusal(plan)).toBe("The new names would not be valid file names; nothing to rename")
+	})
+
+	it("replaces with spaces and replaces or removes spaces", () => {
+		const to = (name: string, find: string, text?: string) =>
+			rename({ items: [item("f1", name)], scheme: "replace_text", find, text }).changes[0]?.to
+
+		expect(to("My_holiday photo.jpg", "_", " ")).toBe("My holiday photo.jpg")
+		expect(to("_a__b_ c_.jpg", "_", " ")).toBe("a b c.jpg")
+		expect(to("My holiday photo.jpg", " ", "_")).toBe("My_holiday_photo.jpg")
+		expect(to("My  holiday photo.jpg", " ")).toBe("Myholidayphoto.jpg")
+	})
+
+	it("says why a rename changes nothing", () => {
+		expect(batchRenameRefusal(rename({ items: [item("f1", "a.txt")], scheme: "lowercase" }))).toBe(
+			"No file would get a new name; nothing to rename"
+		)
+		expect(batchRenameRefusal(rename({ items: [item("f1", "A.txt")], scheme: "lowercase" }))).toBeNull()
 	})
 
 	it("asks for the arguments a scheme needs", () => {

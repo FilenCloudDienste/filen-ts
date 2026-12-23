@@ -14,6 +14,7 @@ import {
 	ASSISTANT_OFFICE_DOCUMENT_EXTENSIONS,
 	assistantToolByName,
 	batchOrganizeCount,
+	batchRenameRefusal,
 	composerBusyMessage,
 	CONTACT_NEEDS_WORDS,
 	CONTACT_WITHOUT_CHAT_NOTE,
@@ -43,6 +44,7 @@ import {
 	NOTE_TEXT_IN_TITLES,
 	NOTE_TEXT_NEEDS_WORDS,
 	NOTE_TEXT_NO_MATCH_NOTE,
+	noteFlagChange,
 	noteTextCoverage,
 	NOTES_ITEMS,
 	OUTSIDE_DATES_ITEMS,
@@ -699,6 +701,11 @@ export class FakeApp {
 			...(item.pinned
 				? {
 						pinned: true
+					}
+				: {}),
+			...(item.favorite
+				? {
+						favorite: true
 					}
 				: {}),
 			...(item.archived
@@ -1509,19 +1516,23 @@ export class FakeApp {
 
 			case "set_note_flags": {
 				const item = this.noteItem(str("handle"))
-				const flags = (["pinned", "favorite", "archived"] as const).filter(flag => typeof input[flag] === "boolean")
+				const changes = (["pinned", "favorite", "archived"] as const).flatMap(flag => {
+					const on = noteFlagChange(input[flag])
 
-				if (flags.length === 0) {
+					return on === undefined ? [] : [{ flag, on }]
+				})
+
+				if (changes.length === 0) {
 					throw new CallError("Pass at least one of pinned, favorite or archived", true)
 				}
 
 				// As the web app: a call that changes nothing is refused before its card.
-				if (flags.every(flag => item[flag] === (input[flag] === true))) {
+				if (changes.every(({ flag, on }) => item[flag] === on)) {
 					throw new CallError(`"${item.title}" is already like that; nothing to change`, false)
 				}
 
-				for (const flag of flags) {
-					item[flag] = input[flag] === true
+				for (const { flag, on } of changes) {
+					item[flag] = on
 				}
 
 				return {
@@ -2101,8 +2112,10 @@ export class FakeApp {
 					throw new CallError(result.error, result.invalid)
 				}
 
-				if (result.plan.changes.length === 0) {
-					throw new CallError("No file would get a new name; nothing to rename", false)
+				const refusal = batchRenameRefusal(result.plan)
+
+				if (refusal !== null) {
+					throw new CallError(refusal, false)
 				}
 
 				for (const change of result.plan.changes) {

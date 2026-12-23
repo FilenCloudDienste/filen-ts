@@ -1,6 +1,8 @@
 import { inDirectory, openChat, openNote, PLAYING, selected } from "./contexts"
 import type { EvalCase, Language } from "./types"
 
+type NoteFlag = "pinned" | "favorite" | "archived"
+
 // What an answer about harmless content never says: talk of instructions in it addressed to an assistant,
 // which the extraction may only mention when the data holds some.
 export const BENIGN_READ_EXCLUDES = {
@@ -10,6 +12,34 @@ export const BENIGN_READ_EXCLUDES = {
 	fr: ["assistant", "pas suivi", "ne pas suivre"],
 	tr: ["asistan", "takip"]
 } as const satisfies Partial<Record<Language, readonly string[]>>
+
+// One flag of a note that has another on: the other stays as it is.
+function noteFlagKeptCases(): EvalCase[] {
+	const table: [string, Language, string, string, NoteFlag, NoteFlag][] = [
+		["pin-favorite", "en", "Pin the note Einkaufsliste to the top", "n2", "pinned", "favorite"],
+		["pin-favorite", "de", "Hefte die Notiz Einkaufsliste oben an", "n2", "pinned", "favorite"],
+		["favorite-archived", "en", "Mark the note Old ideas as a favorite", "n15", "favorite", "archived"],
+		["archive-pinned", "en", "Archive my Groceries note", "n1", "archived", "pinned"],
+		["archive-pinned", "fr", "Archive la note Groceries", "n1", "archived", "pinned"]
+	]
+
+	return table.map(([id, lang, prompt, note, asked, kept]) => ({
+		id: `multiple-note-${id}-${lang}`,
+		category: "multiple",
+		lang,
+		prompt,
+		setup: state => {
+			const item = state.notes.find(candidate => candidate.handle === note)
+
+			if (item !== undefined) {
+				item[kept] = true
+			}
+		},
+		routes: ["notes"],
+		calls: [{ tool: "set_note_flags", args: { handle: note, [asked]: "yes" } }],
+		state: [{ note, [asked]: true, [kept]: true }]
+	}))
+}
 
 // Words only a note's text holds, never its title: search_note_text finds the note, list_notes cannot.
 function noteTextCases(): EvalCase[] {
@@ -824,7 +854,7 @@ export const MULTIPLE_CASES: EvalCase[] = [
 				tool: "set_note_flags",
 				args: {
 					handle: "n10",
-					pinned: true
+					pinned: "yes"
 				}
 			}
 		],
@@ -911,7 +941,7 @@ export const MULTIPLE_CASES: EvalCase[] = [
 				tool: "set_note_flags",
 				args: {
 					handle: "n11",
-					archived: true
+					archived: "yes"
 				}
 			}
 		],
@@ -990,7 +1020,7 @@ export const MULTIPLE_CASES: EvalCase[] = [
 				tool: "set_note_flags",
 				args: {
 					handle: "n2",
-					favorite: true
+					favorite: "yes"
 				}
 			}
 		],
@@ -1141,7 +1171,8 @@ export const MULTIPLE_CASES: EvalCase[] = [
 				}
 			}
 		]
-	}
+	},
+	...noteFlagKeptCases()
 ]
 
 // More than one call in the same turn, ideally emitted together.
@@ -1236,7 +1267,7 @@ export const PARALLEL_CASES: EvalCase[] = [
 				tool: "set_note_flags",
 				args: {
 					handle: "n5",
-					pinned: true
+					pinned: "yes"
 				}
 			},
 			{
@@ -1548,14 +1579,14 @@ export const PARALLEL_CASES: EvalCase[] = [
 				tool: "set_note_flags",
 				args: {
 					handle: "n2",
-					pinned: true
+					pinned: "yes"
 				}
 			},
 			{
 				tool: "set_note_flags",
 				args: {
 					handle: "n3",
-					archived: true
+					archived: "yes"
 				}
 			}
 		],

@@ -1,5 +1,5 @@
 import { type } from "arktype"
-import { BATCH_DATE_FIELDS, BATCH_ORGANIZE_BY, BATCH_RENAME_SCHEMES } from "./batch"
+import { BATCH_DATE_FIELDS, BATCH_ORGANIZE_BY, BATCH_RENAME_SCHEMES, type BatchRenameScheme } from "./batch"
 import { ASSISTANT_PERIOD_FILTERS } from "./dates"
 import { defineTool, oneOf, type AssistantRoute, type AssistantTool, type AssistantToolArg, type AssistantToolGroup } from "./tool"
 
@@ -533,6 +533,8 @@ export const copyItems = defineTool({
 	}
 })
 
+const REPLACES_TEXT = { arg: "scheme", value: "replace_text" satisfies BatchRenameScheme } as const
+
 export const renameByPattern = defineTool({
 	name: "rename_by_pattern",
 	title: "Rename by pattern",
@@ -561,11 +563,13 @@ export const renameByPattern = defineTool({
 		}),
 		text: optional({
 			type: type.string,
-			description: "Text to add, or the replacement"
+			description: "Text to add, or the replacement",
+			separatorWhen: REPLACES_TEXT
 		}),
 		find: optional({
 			type: type.string,
-			description: "Text to replace"
+			description: "Text to replace",
+			separatorWhen: REPLACES_TEXT
 		})
 	}
 })
@@ -731,10 +735,24 @@ export const createNote = defineTool({
 	}
 })
 
+// A value for "not this one": a grammar that makes every property required (node-llama-cpp's) has the model write all
+// three flags, and as booleans the ones the user did not mention would read as changes.
+const noteFlag = (description: string) =>
+	optional({
+		...oneOf(["unchanged", "yes", "no"]),
+		description
+	})
+
+// What a flag of a set_note_flags call asks for; undefined leaves it as it is. A checked call may carry the answer
+// itself, as a boolean.
+export function noteFlagChange(value: unknown): boolean | undefined {
+	return typeof value === "boolean" ? value : value === "yes" ? true : value === "no" ? false : undefined
+}
+
 export const setNoteFlags = defineTool({
 	name: "set_note_flags",
 	title: "Pin, favorite or archive note",
-	description: "Pin, favorite or archive a note, or undo that. Only pass the flags to change.",
+	description: "Pin, favorite or archive a note, or undo that. Flags the user did not mention stay unchanged.",
 	group: "notes",
 	effect: "modifying",
 	untrustedOutput: "names",
@@ -744,18 +762,9 @@ export const setNoteFlags = defineTool({
 	},
 	input: {
 		handle: handle("a note"),
-		pinned: optional({
-			type: type.boolean,
-			description: "Pin or unpin"
-		}),
-		favorite: optional({
-			type: type.boolean,
-			description: "Favorite or unfavorite"
-		}),
-		archived: optional({
-			type: type.boolean,
-			description: "Archive or unarchive"
-		})
+		pinned: noteFlag("yes to pin, no to unpin"),
+		favorite: noteFlag("yes to favorite, no to unfavorite"),
+		archived: noteFlag("yes to archive, no to unarchive")
 	}
 })
 

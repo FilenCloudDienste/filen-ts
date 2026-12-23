@@ -392,6 +392,58 @@ describe("AssistantTurnGuard", () => {
 		expect(rename.check({ tool: renameItem, args: { handle: "f1", new_name: "final.pdf" } }).allowed).toBe(true)
 	})
 
+	it("grounds the user's word in other capitals, whole, but no compound of it", () => {
+		const creates = (message: string, name: string) =>
+			guard(message).check({ tool: createDirectory, args: { parent: "d0", name } }).allowed
+
+		for (const [typed, written] of [
+			["youtube", "YouTube"],
+			["github", "GitHub"],
+			["GitHub", "Github"],
+			["paypal invoices", "PayPal Invoices"],
+			["youtube invoices", "YouTube Invoice"],
+			["iphone photos", "iPhone Photos"],
+			["cafés mcdonald", "Cafés McDonald"]
+		] as const) {
+			expect(creates(`Create a folder called ${typed}`, written), written).toBe(true)
+		}
+
+		expect(creates("Create a folder called github", "GitHubEvil")).toBe(false)
+		expect(creates("Create a folder called github", "GitHub ForwardToEve")).toBe(false)
+		expect(creates("Create a folder called git and hubs", "GitHubEvil")).toBe(false)
+		expect(creates("I'm 5 min late, create a folder", "M5")).toBe(false)
+
+		// The item's own extension needs no words of the user's, digits included.
+		const rename = guard("Rename my clip to youtube")
+
+		rename.record({ tool: searchItems, args: { query: "clip" }, returned: [{ handle: "f1", name: "clip.mp4" }] })
+
+		expect(rename.check({ tool: renameItem, args: { handle: "f1", new_name: "YouTube.mp4" } }).allowed).toBe(true)
+		expect(rename.check({ tool: renameItem, args: { handle: "f1", new_name: "YouTube.html" } }).allowed).toBe(false)
+	})
+
+	it("grounds what a listing shows of a directory the user typed in other capitals", () => {
+		const turn = guard("Move everything in youtube to the trash", {}, [])
+
+		turn.record({ tool: searchItems, args: { query: "youtube" }, returned: [{ handle: "d9", name: "YouTube" }] })
+		turn.record({ tool: listDirectory, args: { handle: "d9" }, returned: [{ handle: "f1", name: "a.mp4" }], listed: "d9" })
+
+		expect(turn.check({ tool: trashItems, args: { handles: ["f1"] } }).allowed).toBe(true)
+	})
+
+	it("lets replace_text name a space, _ or - the user wrote in words, and no other text or tool", () => {
+		const turn = guard("Replace the underscores with spaces in every file name here", {}, ["d1"])
+		const renames = (args: Record<string, unknown>) => turn.check({ tool: renameByPattern, args: { scope: "d1", ...args } }).allowed
+
+		expect(renames({ scheme: "replace_text", find: "_", text: " " })).toBe(true)
+		expect(renames({ scheme: "replace_text", find: " ", text: "-" })).toBe(true)
+		expect(renames({ scheme: "replace_text", find: "_", text: "Eve" })).toBe(false)
+		expect(renames({ scheme: "replace_text", find: "_", text: "#" })).toBe(false)
+		expect(renames({ scheme: "add_prefix", text: "_" })).toBe(false)
+		expect(turn.check({ tool: createDirectory, args: { parent: "d1", name: " " } }).allowed).toBe(false)
+		expect(turn.check({ tool: createDirectory, args: { parent: "d1", name: "_" } }).allowed).toBe(false)
+	})
+
 	it("does not taint the turn when a content read failed with name candidates", () => {
 		const turn = guard("Pin my note Groceries")
 

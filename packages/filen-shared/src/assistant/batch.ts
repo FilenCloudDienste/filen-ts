@@ -129,6 +129,32 @@ function escapeRegExp(text: string): string {
 	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 }
 
+// The stem with every `find` replaced. A blank replacement (a removal, or a space) leaves no whitespace at the stem's
+// ends and no second one beside another, at the places `find` stood only.
+function replaceInStem(stem: string, find: string, text: string): string {
+	const pattern = new RegExp(escapeRegExp(find), "giu")
+
+	if (text.trim().length > 0 || find.trim().length === 0) {
+		return stem.replace(pattern, () => text)
+	}
+
+	const parts = stem.split(pattern)
+
+	if (parts.length === 1) {
+		return stem
+	}
+
+	const joined = parts.reduce((left, right) => {
+		if (left.trim().length === 0) {
+			return right.trimStart()
+		}
+
+		return /\s$/.test(left) ? `${left}${right.trimStart()}` : /^\s/.test(right) ? `${left}${right}` : `${left}${text}${right}`
+	})
+
+	return parts.at(-1)?.trim() === "" ? joined.trimEnd() : joined
+}
+
 export interface BatchRenameRequest {
 	names: BatchNameRules
 	items: readonly BatchItem[]
@@ -176,9 +202,14 @@ function schemeName(
 		case "replace_text": {
 			const find = request.find ?? ""
 
-			return find.length === 0
-				? { ok: false, error: "Pass the text to replace as find", invalid: true }
-				: { ok: true, name: `${stem.replace(new RegExp(escapeRegExp(find), "giu"), () => text)}${extension}` }
+			if (find.length === 0) {
+				return { ok: false, error: "Pass the text to replace as find", invalid: true }
+			}
+
+			const replaced = replaceInStem(stem, find, text)
+
+			// Nothing but the extension is no name.
+			return { ok: true, name: replaced.length === 0 ? "" : `${replaced}${extension}` }
 		}
 		case "lowercase":
 			return { ok: true, name: item.name.toLowerCase() }
@@ -244,6 +275,15 @@ export function planBatchRename(request: BatchRenameRequest): BatchPlanResult<Ba
 	}
 
 	return { ok: true, plan: { changes, skipped } }
+}
+
+// Why a rename plan changes nothing, for the model; null when it changes a file.
+export function batchRenameRefusal({ changes, skipped }: BatchRenamePlan): string | null {
+	return changes.length > 0
+		? null
+		: skipped.length > 0
+			? "The new names would not be valid file names; nothing to rename"
+			: "No file would get a new name; nothing to rename"
 }
 
 export interface BatchOrganizeRequest {

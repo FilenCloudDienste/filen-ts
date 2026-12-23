@@ -86,9 +86,9 @@ describe("loop harness", () => {
 			invalid: true
 		})
 		await executor.execute({ tool: tool("list_notes"), args: {} })
-		await expect(executor.check({ tool: tool("set_note_flags"), args: { handle: "n1", archived: true } })).resolves.toEqual({
+		await expect(executor.check({ tool: tool("set_note_flags"), args: { handle: "n1", archived: "yes" } })).resolves.toEqual({
 			ok: true,
-			args: { handle: "n1", archived: true }
+			args: { handle: "n1", archived: "yes" }
 		})
 		expect(executor.supports(tool("draft_chat_message"))).toBe(true)
 		expect(executor.supports(tool("move_items"))).toBe(true)

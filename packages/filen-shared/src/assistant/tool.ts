@@ -50,6 +50,9 @@ export type AssistantToolArg = {
 	// An optional argument that only repeats this other argument's handle (`handles: ["d5"]` beside `scope: "d5"`) is
 	// left out.
 	readonly repeats?: string
+	// While the argument `arg` is `value`, this one may be a separator (separatorArgument): a space is then a value of
+	// its own, not a blank (parseToolInput), and the guard grounds it without the user having typed it.
+	readonly separatorWhen?: { readonly arg: string; readonly value: string }
 }
 
 export function oneOf<const Values extends readonly [string, ...string[]]>(values: Values) {
@@ -313,12 +316,31 @@ function validatorOf(input: AssistantToolInput): (data: unknown) => unknown {
 	return validator
 }
 
+// Whether a value is a separator its argument takes as one (separatorWhen): whitespace alone, or a single "_" or "-",
+// which a user mostly names in words ("replace the underscores with spaces"). None of them can carry a name.
+export function separatorArgument({
+	arg,
+	value,
+	args
+}: {
+	arg: AssistantToolArg | undefined
+	value: unknown
+	args: Record<string, unknown>
+}): boolean {
+	return (
+		arg?.separatorWhen !== undefined &&
+		args[arg.separatorWhen.arg] === arg.separatorWhen.value &&
+		typeof value === "string" &&
+		/^(?:\s+|[_-])$/.test(value)
+	)
+}
+
 // What a grammar that makes every property required (node-llama-cpp's) has the model write for an optional argument
 // it has no value for: "" for a string, [] for a list, a handle of the wrong kind ("help": "d0") or another
 // argument's handle again. Such a value means absent.
 function absentValue({ arg, value, args }: { arg: AssistantToolArg; value: unknown; args: Record<string, unknown> }): boolean {
-	if ((typeof value === "string" && value.trim().length === 0) || (Array.isArray(value) && value.length === 0)) {
-		return true
+	if (typeof value === "string" ? value.trim().length === 0 : Array.isArray(value) && value.length === 0) {
+		return !separatorArgument({ arg, value, args })
 	}
 
 	if (arg.handleKinds !== undefined && typeof value === "string" && !handleOfKinds(value, arg.handleKinds)) {

@@ -215,6 +215,24 @@ const SIMPLE_RENAME: EvalCase[] = [
 		}
 	),
 	...each(
+		"batch-replace-space",
+		[
+			{ lang: "en", prompt: "Replace _ with spaces in every file name here" },
+			{ lang: "de", prompt: "Ersetze in allen Dateinamen hier die Unterstriche durch Leerzeichen" }
+		],
+		{
+			category: "simple",
+			context: inDirectory("d5"),
+			routes: ["batch"],
+			calls: [{ tool: "rename_by_pattern", args: { scheme: "replace_text", find: "_", text: " " } }],
+			state: [
+				{ item: "f11", name: "IMG 2041.jpg" },
+				{ item: "f12", name: "IMG 2042.jpg" },
+				{ item: "f13", name: "beach sunset.heic" }
+			]
+		}
+	),
+	...each(
 		"batch-lowercase",
 		[
 			{ lang: "en", prompt: "Make every file name in this directory lowercase" },

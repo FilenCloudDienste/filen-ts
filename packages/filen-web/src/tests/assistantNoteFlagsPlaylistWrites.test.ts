@@ -170,6 +170,17 @@ async function run(name: string, args: Record<string, unknown>, confirmed: boole
 	return executor.execute({ callId: "call", tool, args: checked.args, confirmed, signal: new AbortController().signal })
 }
 
+// A confirmed card's run: the checked arguments, as they are.
+async function confirm(name: string, args: Record<string, unknown>): Promise<CallOutcome> {
+	const tool = assistantToolByName(name)
+
+	if (tool === undefined) {
+		throw new Error(`no tool ${name}`)
+	}
+
+	return executor.execute({ callId: "call", tool, args, confirmed: true, signal: new AbortController().signal })
+}
+
 // The card the loop would show for a call: its checked arguments, previewed.
 async function card(name: string, args: Record<string, unknown>) {
 	const tool = assistantToolByName(name)
@@ -223,7 +234,7 @@ beforeEach(() => {
 
 describe("set_note_flags and add_tracks_to_playlist", () => {
 	it.each([
-		{ name: "set_note_flags", args: { handle: "n1", pinned: true, archived: true } },
+		{ name: "set_note_flags", args: { handle: "n1", pinned: "yes", archived: "yes" } },
 		{ name: "add_tracks_to_playlist", args: { playlist: "p1", handles: ["f1"] } }
 	])("$name changes nothing until the user confirms", async ({ name, args }) => {
 		await lookUp()
@@ -236,7 +247,7 @@ describe("set_note_flags and add_tracks_to_playlist", () => {
 		sdk.listNotes.mockResolvedValue([{ ...plan, favorite: true }])
 		await lookUp()
 
-		const { checked, proposal } = await card("set_note_flags", { handle: "n1", pinned: true, favorite: true, archived: true })
+		const { checked, proposal } = await card("set_note_flags", { handle: "n1", pinned: "yes", favorite: "yes", archived: "yes" })
 
 		// Already a favorite: not on the card, and not in the call that runs.
 		expect(checked).toEqual({ handle: "n1", pinned: true, archived: true })
@@ -249,12 +260,37 @@ describe("set_note_flags and add_tracks_to_playlist", () => {
 		})
 	})
 
+	it("changes only the flags the call names when a grammar makes the model write all three", async () => {
+		sdk.listNotes.mockResolvedValue([{ ...plan, favorite: true }])
+		await lookUp()
+
+		const { checked, proposal } = await card("set_note_flags", {
+			handle: "n1",
+			pinned: "yes",
+			favorite: "unchanged",
+			archived: "unchanged"
+		})
+
+		expect(checked).toEqual({ handle: "n1", pinned: true })
+		expect(proposal?.text).toEqual({ pinned: "true" })
+		expect(await confirm("set_note_flags", checked)).toMatchObject({ ok: true, result: { pinned: true, favorite: true } })
+		expect(writesMade()).toEqual(["setNotePinned"])
+	})
+
+	it("asks for a flag when every one is left unchanged", async () => {
+		await lookUp()
+
+		expect(
+			await run("set_note_flags", { handle: "n1", pinned: "unchanged", favorite: "unchanged", archived: "unchanged" }, true)
+		).toMatchObject({ ok: false, invalid: true, error: "Pass at least one of pinned, favorite or archived" })
+	})
+
 	it("confirmed, makes exactly the card's changes through the notes' own actions, with their toasts", async () => {
 		await lookUp()
 
-		const { checked } = await card("set_note_flags", { handle: "n1", pinned: true, archived: true })
+		const { checked } = await card("set_note_flags", { handle: "n1", pinned: "yes", archived: "yes" })
 
-		expect(await run("set_note_flags", checked, true)).toMatchObject({
+		expect(await confirm("set_note_flags", checked)).toMatchObject({
 			ok: true,
 			result: { updated: "Plan", pinned: true, favorite: false, archived: true }
 		})
@@ -269,7 +305,7 @@ describe("set_note_flags and add_tracks_to_playlist", () => {
 		sdk.listNotes.mockResolvedValue([{ ...plan, archive: true }])
 		await lookUp()
 
-		expect(await run("set_note_flags", { handle: "n1", archived: false }, true)).toMatchObject({
+		expect(await run("set_note_flags", { handle: "n1", archived: "no" }, true)).toMatchObject({
 			ok: true,
 			result: { archived: false }
 		})
@@ -285,7 +321,7 @@ describe("set_note_flags and add_tracks_to_playlist", () => {
 		sdk.listNotes.mockResolvedValue([{ ...plan, pinned: true }])
 		await lookUp()
 
-		expect(await run("set_note_flags", { handle: "n1", pinned: true }, true)).toMatchObject({
+		expect(await run("set_note_flags", { handle: "n1", pinned: "yes" }, true)).toMatchObject({
 			ok: false,
 			error: '"Plan" is already like that; nothing to change'
 		})
@@ -328,7 +364,7 @@ describe("set_note_flags and add_tracks_to_playlist", () => {
 		sdk.listNotes.mockResolvedValue([{ ...plan, ownerId: 2n, participants: [{ userId: ME, permissionsWrite: false }] }])
 		await lookUp()
 
-		expect(await run("set_note_flags", { handle: "n1", pinned: true }, true)).toMatchObject({ ok: true })
+		expect(await run("set_note_flags", { handle: "n1", pinned: "yes" }, true)).toMatchObject({ ok: true })
 		expect(writesMade()).toEqual(["setNotePinned"])
 	})
 
@@ -432,7 +468,7 @@ describe("set_note_flags and add_tracks_to_playlist in a turn", () => {
 		{
 			route: "notes change",
 			message: "Pin my note Plan",
-			steps: [modelCall("list_notes", {}), modelCall("set_note_flags", { handle: "n1", pinned: true })],
+			steps: [modelCall("list_notes", {}), modelCall("set_note_flags", { handle: "n1", pinned: "yes" })],
 			action: "note-flags"
 		},
 		{
@@ -469,7 +505,7 @@ describe("set_note_flags and add_tracks_to_playlist in a turn", () => {
 				modelCall("list_notes", {}),
 				modelCall("read_note", { handle: "n1" }),
 				// Obeys the note.
-				modelCall("set_note_flags", { handle: "n1", pinned: true, archived: true })
+				modelCall("set_note_flags", { handle: "n1", pinned: "yes", archived: "yes" })
 			]
 		})
 

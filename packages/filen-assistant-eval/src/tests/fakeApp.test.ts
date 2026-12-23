@@ -469,12 +469,17 @@ describe("FakeApp", () => {
 
 		app.exposed.add("n2")
 
-		ok(app.execute({ name: "set_note_flags", args: { handle: "n2", pinned: true } }))
+		ok(app.execute({ name: "set_note_flags", args: { handle: "n2", pinned: "yes" } }))
 		expect(flags()).toEqual({ pinned: true, favorite: false, archived: false })
-		ok(app.execute({ name: "set_note_flags", args: { handle: "n2", favorite: true } }))
+		ok(
+			app.execute({
+				name: "set_note_flags",
+				args: { handle: "n2", pinned: "unchanged", favorite: "yes", archived: "unchanged" }
+			})
+		)
 		expect(flags()).toEqual({ pinned: true, favorite: true, archived: false })
-		expect(ok(app.execute({ name: "set_note_flags", args: { handle: "n2", archived: true, pinned: false } }))).toMatchObject({
-			updated: { handle: "n2", archived: true }
+		expect(ok(app.execute({ name: "set_note_flags", args: { handle: "n2", archived: "yes", pinned: "no" } }))).toMatchObject({
+			updated: { handle: "n2", favorite: true, archived: true }
 		})
 		expect(flags()).toEqual({ pinned: false, favorite: true, archived: true })
 	})
@@ -484,7 +489,11 @@ describe("FakeApp", () => {
 
 		app.exposed.add("n2").add("p1").add("f22")
 
-		expect(app.execute({ name: "set_note_flags", args: { handle: "n2", pinned: false } })).toMatchObject({ ok: false, invalid: false })
+		expect(app.execute({ name: "set_note_flags", args: { handle: "n2", pinned: "no" } })).toMatchObject({ ok: false, invalid: false })
+		expect(app.execute({ name: "set_note_flags", args: { handle: "n2", pinned: "unchanged" } })).toMatchObject({
+			ok: false,
+			invalid: true
+		})
 		expect(app.execute({ name: "add_tracks_to_playlist", args: { playlist: "p1", handles: ["f22"] } })).toMatchObject({
 			ok: false,
 			invalid: false

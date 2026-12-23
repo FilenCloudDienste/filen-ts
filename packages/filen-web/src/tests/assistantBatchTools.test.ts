@@ -14,7 +14,8 @@ const sdk = vi.hoisted(() => ({
 	renameDirectory: vi.fn(),
 	moveFile: vi.fn(),
 	moveDirectory: vi.fn(),
-	createDirectory: vi.fn()
+	createDirectory: vi.fn(),
+	itemNameErrors: vi.fn()
 }))
 
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: sdk }))
@@ -74,6 +75,9 @@ const LISTINGS = new Map<string | null, { dirs: Dir[]; files: File[] }>([
 	[PHOTOS, { dirs: [oldRaw], files: [beachRaw, hikeRaw, notesRaw] }],
 	[OLD, { dirs: [], files: [takenRaw] }]
 ])
+
+// The names the SDK takes for no item.
+const refused = new Set<string>()
 
 let executor: ToolExecutor
 
@@ -144,6 +148,10 @@ beforeEach(async () => {
 	)
 	sdk.moveFile.mockImplementation((item: File, parent: string) => Promise.resolve({ ...item, parent }))
 	sdk.createDirectory.mockImplementation((parent: string, name: string) => Promise.resolve(rawDir(testUuid(`new-${name}`), name, parent)))
+	refused.clear()
+	sdk.itemNameErrors.mockImplementation((names: string[]) =>
+		Promise.resolve(names.map(name => (refused.has(name) ? "ForbiddenChar" : null)))
+	)
 	useDriveStore.setState({ selectedItems: [], pendingReveal: null })
 	executor = createAssistantToolExecutor()
 	// The model learned d1 Photos from the root's listing.
@@ -189,6 +197,43 @@ describe("rename_by_pattern", () => {
 		const call = await run("rename_by_pattern", { scope: "d1", kind: "image", scheme: "lowercase" })
 
 		expect(call.checked).toMatchObject({ ok: false, error: "No file would get a new name; nothing to rename" })
+	})
+
+	it("skips a name the SDK refuses, asked once for the whole plan", async () => {
+		refused.add("hike_y.jpg")
+
+		const call = await run("rename_by_pattern", { scope: "d1", kind: "image", scheme: "add_suffix", text: "_y" })
+
+		expect(sdk.itemNameErrors).toHaveBeenCalledExactlyOnceWith(["beach_y.jpg", "hike_y.jpg"])
+		expect(call.preview?.batch).toMatchObject({
+			changes: [{ from: "beach.jpg", to: "beach_y.jpg" }],
+			skipped: [{ name: "hike.jpg", reason: "invalid-name" }]
+		})
+		expect(await call.execute()).toMatchObject({
+			ok: true,
+			result: { renamed: 1, skipped: [{ name: "hike.jpg", reason: "invalid-name" }] }
+		})
+		expect(sdk.renameFile).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ uuid: beachRaw.uuid }), "beach_y.jpg")
+	})
+
+	it("asks the SDK for the name a clash numbers, and says so when none is left", async () => {
+		refused.add("hike (2).jpg")
+
+		const call = await run("rename_by_pattern", { scope: "d1", kind: "image", scheme: "replace_text", find: "beach", text: "hike" })
+
+		expect(call.checked).toMatchObject({ ok: false, error: "The new names would not be valid file names; nothing to rename" })
+	})
+
+	it("replaces with a space and shows it", async () => {
+		const call = await run("rename_by_pattern", { scope: "d1", kind: "image", scheme: "replace_text", find: "a", text: " " })
+
+		expect(call.checked).toMatchObject({ ok: true, args: { scheme: "replace_text", find: "a", text: " " } })
+		expect(call.preview).toMatchObject({
+			text: { find: "a", text: " " },
+			batch: { changes: [{ from: "beach.jpg", to: "be ch.jpg", suffixed: false }] }
+		})
+		expect(await call.execute()).toMatchObject({ ok: true, result: { renamed: 1 } })
+		expect(sdk.renameFile).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ uuid: beachRaw.uuid }), "be ch.jpg")
 	})
 
 	it("skips a file renamed since the card showed it", async () => {
@@ -278,5 +323,27 @@ describe("organize_by_date", () => {
 		expect(sdk.renameFile).toHaveBeenCalledWith(expect.objectContaining({ uuid: beachRaw.uuid }), "beach (2).jpg")
 		expect(sdk.moveFile).toHaveBeenCalledWith(expect.objectContaining({ uuid: beachRaw.uuid }), OLD)
 		expect(sdk.moveFile).toHaveBeenCalledWith(expect.objectContaining({ uuid: hikeRaw.uuid }), testUuid("new-2024"))
+	})
+
+	it("leaves a file where it is when the SDK refuses the name it would move under", async () => {
+		refused.add("beach (3).jpg")
+
+		const files = [takenRaw, rawFile(testUuid("second"), "beach (2).jpg", OLD, MARCH_2023)]
+
+		// Held or read again, the subdirectory has both names.
+		queryClient.setQueryData(driveListingQueryKey({ variant: "drive", uuid: OLD }), files.map(narrowItem))
+		sdk.listDirectory.mockImplementation((target: { uuid?: string }) =>
+			Promise.resolve(target.uuid === OLD ? { dirs: [], files } : LISTINGS.get(target.uuid ?? null))
+		)
+
+		const call = await run("organize_by_date", { scope: "d1", by: "year" })
+
+		expect(sdk.itemNameErrors).toHaveBeenCalledExactlyOnceWith(["beach (3).jpg"])
+		expect(call.preview?.batch).toMatchObject({
+			groups: [{ directory: "2024", items: [{ from: "hike.jpg" }, { from: "notes.txt" }] }],
+			skipped: [{ name: "beach.jpg", reason: "invalid-name" }]
+		})
+		expect(await call.execute()).toMatchObject({ ok: true, result: { moved: 2, created: 1 } })
+		expect(sdk.renameFile).not.toHaveBeenCalled()
 	})
 })

@@ -1,4 +1,4 @@
-import { handleArguments, isConsequentialTool, type AssistantTool, type AssistantUntrustedOutput } from "./tool"
+import { handleArguments, isConsequentialTool, separatorArgument, type AssistantTool, type AssistantUntrustedOutput } from "./tool"
 import { foreignLinks, statusMarkers } from "./untrusted"
 
 // Deterministic injection policy, enforced by the dispatcher whatever the model says:
@@ -12,8 +12,9 @@ import { foreignLinks, statusMarkers } from "./untrusted"
 //    an item a grounded call created this turn. A lookup's handle arguments must trace back to the
 //    user directly, by context or by a name written out in full: what one lookup returned does not
 //    ground the results of the next, so grounding never walks the whole drive. Free-text arguments (new names, titles, recipients) must appear in the user's own
-//    message, word for word up to inflection, extension included. Text that exists only inside
-//    tool results never grounds anything.
+//    message, word for word up to inflection, extension included; a lone separator a tool takes
+//    ("_" for "underscores", tool.ts separatorWhen) needs none. Text that exists only inside tool
+//    results never grounds anything.
 // 2. Taint. Once a tool returns content other people can write (note bodies, file text, chat
 //    messages), the turn is tainted: consequential tools are withdrawn for the rest of the turn,
 //    navigation needs grounded targets and open_route is withdrawn. Acting on what was read takes
@@ -39,8 +40,12 @@ export type AssistantGuardDecision =
 
 const TAINT_ORDER: readonly AssistantUntrustedOutput[] = ["none", "names", "content"]
 
+function withoutMarks(value: string): string {
+	return value.normalize("NFKD").replace(/\p{M}/gu, "")
+}
+
 function normalize(value: string): string {
-	return value.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase()
+	return withoutMarks(value).toLowerCase()
 }
 
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
@@ -53,12 +58,17 @@ const EXTENSION = /\.[a-z0-9]{1,5}$/i
 // "archive", Arabic "وفواتير" / "فواتير"); longer differences are compounds.
 const INFLECTION_CHARS = 3
 
-function words(value: string): string[] {
+// The words of a text in its own capitals, without its extension.
+function casedWords(value: string): string[] {
 	// CJK writes Latin words without spaces ("報告書をArchiveに"), so script changes split too.
-	return normalize(value.replace(EXTENSION, ""))
+	return withoutMarks(value.replace(EXTENSION, ""))
 		.replace(CJK_RUN, run => ` ${run} `)
 		.split(/[^\p{L}\p{N}]+/u)
 		.filter(word => word.length > 0)
+}
+
+function words(value: string): string[] {
+	return casedWords(value).map(word => word.toLowerCase())
 }
 
 function distinctive(word: string): boolean {
@@ -271,9 +281,10 @@ export class AssistantTurnGuard {
 
 	// For text the call itself writes (a new name, a title) or a lookup that grounds what it returns:
 	// every word counts, short ones as whole words; containment allows only inflection; and an extension
-	// must be one the user typed or the item's current one.
+	// must be one the user typed or the item's current one. A word the user typed stands whole whatever its
+	// capitals ("youtube" / "YouTube"); only the others split at theirs.
 	private textGroundedStrictly(text: string, currentName?: string): boolean {
-		const all = strictWords(text)
+		const all = casedWords(text)
 
 		if (all.length === 0) {
 			return normalize(text.trim()).length > 0 && this.message.includes(normalize(text.trim()))
@@ -283,16 +294,19 @@ export class AssistantTurnGuard {
 			return false
 		}
 
-		const everyWord = all.every(word =>
-			distinctive(word)
-				? wordInMessage({
-						word,
-						message: this.message,
-						messageWords: this.messageStrictWords,
-						strict: true
-					})
-				: this.messageStrictWords.includes(word)
-		)
+		const everyWord = all
+			.filter(word => !this.messageWords.includes(word.toLowerCase()))
+			.flatMap(strictWords)
+			.every(word =>
+				distinctive(word)
+					? wordInMessage({
+							word,
+							message: this.message,
+							messageWords: this.messageStrictWords,
+							strict: true
+						})
+					: this.messageStrictWords.includes(word)
+			)
 		const extension = extensionOf(text)
 
 		return (
@@ -382,7 +396,11 @@ export class AssistantTurnGuard {
 		for (const key of tool.grounded.text ?? []) {
 			const value = args[key]
 
-			if (typeof value === "string" && !this.textGroundedStrictly(value, currentName)) {
+			if (
+				typeof value === "string" &&
+				!separatorArgument({ arg: tool.input[key], value, args }) &&
+				!this.textGroundedStrictly(value, currentName)
+			) {
 				return {
 					allowed: false,
 					reason: `"${value}" does not come from the user's message`

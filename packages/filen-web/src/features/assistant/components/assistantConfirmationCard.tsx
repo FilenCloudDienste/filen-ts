@@ -92,6 +92,11 @@ const TEXT_LABEL_KEYS = new Map<string, AssistantKey>([
 	["find", "assistantProposalFind"]
 ])
 
+// A text of spaces alone (a batch rename's) in quotes, or its row would read as empty.
+function shownText(value: string): string {
+	return value.length > 0 && value.trim().length === 0 ? `"${value}"` : value
+}
+
 function SettledStatus({ status }: { status: Exclude<ProposalStatus, "pending"> }) {
 	const { t } = useTranslation("assistant")
 
@@ -258,7 +263,7 @@ function WriteBody({ proposal }: { proposal: AssistantProposal }) {
 							className="contents"
 						>
 							<dt className="text-muted-foreground">{t(TEXT_LABEL_KEYS.get(key) ?? "assistantProposalText")}</dt>
-							<dd className="min-w-0 font-medium wrap-anywhere whitespace-pre-wrap">{value}</dd>
+							<dd className="min-w-0 font-medium wrap-anywhere whitespace-pre-wrap">{shownText(value)}</dd>
 						</div>
 					))}
 				</dl>

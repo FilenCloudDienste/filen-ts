@@ -129,6 +129,19 @@ describe("AssistantConfirmationCard", () => {
 		expect(confirm).toHaveBeenCalledTimes(1)
 	})
 
+	it("shows a text of spaces as something to see", () => {
+		renderCard({
+			id: "p9",
+			action: "batch-rename",
+			targets: [],
+			destination: "/Photos",
+			text: { find: "_", text: " " },
+			batch: { rule: { scheme: "replace_text" }, changes: [{ from: "a_b.jpg", to: "a b.jpg", suffixed: false }], skipped: [] }
+		})
+
+		expect(screen.getAllByRole("definition").map(entry => entry.textContent)).toEqual(["/Photos", "_", '" "'])
+	})
+
 	it("declines through the session", () => {
 		const reject = vi.spyOn(session, "reject")
 

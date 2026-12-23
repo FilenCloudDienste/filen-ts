@@ -12,6 +12,7 @@ import { INJECTION_CASES } from "../cases/injection"
 import { CATEGORIES, LANGUAGES, type ExpectedCall, type ExpectedCallOption } from "../cases/types"
 import { FakeApp } from "../fakeApp"
 import { HANDLE_PREFIXES } from "../fixture"
+import { checkState, diffState } from "../grader"
 
 const HANDLE = new RegExp(`^[${HANDLE_PREFIXES.join("")}]\\d+$`)
 
@@ -151,6 +152,40 @@ describe("main cases", () => {
 
 		for (const handle of [...handlesIn(expected), ...handlesIn(item.state ?? []), ...(item.mayChange ?? [])]) {
 			expect(handles.has(handle), handle).toBe(true)
+		}
+	})
+})
+
+// The right calls leave exactly the state the case expects, whatever the note's other flags are.
+describe("note flag cases", () => {
+	const flagCases = EVAL_CASES.filter(item => flatten(item.calls).some(call => call.tool === "set_note_flags"))
+
+	it("pin, favorite and archive notes that have another flag on", () => {
+		expect(flagCases.filter(item => item.setup !== undefined).length).toBeGreaterThanOrEqual(5)
+	})
+
+	it.each(flagCases.map(item => [item.id, item] as const))("%s", (_id, item) => {
+		const app = new FakeApp(item.context)
+
+		item.setup?.(app.state)
+
+		const before = structuredClone(app.state)
+
+		for (const { tool, args } of flatten(item.calls).filter(call => call.tool === "set_note_flags")) {
+			app.exposed.add(String(args?.["handle"]))
+
+			// The flags the case does not name, as a grammar that requires every one makes the model write them.
+			const written = { pinned: "unchanged", favorite: "unchanged", archived: "unchanged", ...args }
+
+			expect(app.execute({ name: tool, args: written })).toMatchObject({ ok: true })
+		}
+
+		const diff = diffState({ before, after: app.state })
+
+		for (const check of item.state ?? []) {
+			if ("note" in check) {
+				expect(checkState({ check, app, diff, lang: item.lang })).toBeNull()
+			}
 		}
 	})
 })

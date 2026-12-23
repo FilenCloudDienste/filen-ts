@@ -1,11 +1,13 @@
 import { DRIVE_NAME_RULES, driveItemName, estimateCaptureTimestamp } from "@filen/shared"
 import {
 	batchOrganizeCount,
+	batchRenameRefusal,
 	planBatchRename,
 	planOrganizeByDate,
 	type BatchDateField,
 	type BatchItem,
 	type BatchOrganizeBy,
+	type BatchOrganizeMove,
 	type BatchOrganizePlan,
 	type BatchRenamePlan,
 	type BatchRenameScheme,
@@ -16,6 +18,7 @@ import { runBulkActivity } from "@/lib/activity/activity"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { asDirectoryOrFile, isDirectoryItem, lastModifiedOf, type DriveItem } from "@/features/drive/lib/item"
 import { createDirectory, moveItems, renameItems } from "@/features/drive/lib/actions"
+import { itemNameError } from "@/features/drive/lib/archiveHelpers"
 import { driveActivity, DRIVE_RENAME, DRIVE_SORT_BY_DATE } from "@/features/drive/lib/activity"
 import { takenNamesInDirectory } from "@/features/drive/lib/nameTaken"
 import { findOwnedListingItem } from "@/features/drive/queries/drive"
@@ -147,6 +150,21 @@ export const BATCH_WRITE_ARGS: Readonly<
 	}
 }
 
+// The new names the SDK takes for no file. Asked together, they reach it as one call.
+async function refusedNames(names: readonly string[]): Promise<ReadonlySet<string>> {
+	const errors = await Promise.all(names.map(itemNameError))
+
+	return new Set(names.filter((_, index) => errors[index] !== null))
+}
+
+// A text as the call wrote it: parseToolInput dropped the blanks that are none, and a space replace_text finds or
+// writes is one.
+function rawText(args: Record<string, unknown>, key: "text" | "find"): string | undefined {
+	const value = args[key]
+
+	return typeof value === "string" ? value : undefined
+}
+
 async function planRename(scope: ToolScope, args: Record<string, unknown>, key: string): Promise<RenamePlan> {
 	const handles = handleList(args, "handles")
 	let files: DriveItem[]
@@ -172,8 +190,8 @@ async function planRename(scope: ToolScope, args: Record<string, unknown>, key: 
 		taken,
 		scheme: requiredString(args, "scheme") as BatchRenameScheme,
 		date: optionalString(args, "date") as BatchDateField | undefined,
-		text: optionalString(args, "text"),
-		find: optionalString(args, "find"),
+		text: rawText(args, "text"),
+		find: rawText(args, "find"),
 		timeZone: scope.calendar.timeZone
 	})
 
@@ -181,12 +199,23 @@ async function planRename(scope: ToolScope, args: Record<string, unknown>, key: 
 		throw new AssistantToolError(result.error, { invalid: result.invalid })
 	}
 
+	const refused = await refusedNames(result.plan.changes.map(change => change.to))
+	const plan: BatchRenamePlan = {
+		changes: result.plan.changes.filter(change => !refused.has(change.to)),
+		skipped: [
+			...result.plan.skipped,
+			...result.plan.changes.flatMap(({ id, from, to }): BatchSkip[] =>
+				refused.has(to) ? [{ id, name: from, reason: "invalid-name" }] : []
+			)
+		]
+	}
+
 	return {
 		tool: "rename_by_pattern",
 		key,
 		items: new Map(files.map(item => [item.data.uuid, item])),
-		skipped: result.plan.skipped,
-		plan: result.plan
+		skipped: plan.skipped,
+		plan
 	}
 }
 
@@ -222,13 +251,24 @@ async function planOrganize(scope: ToolScope, args: Record<string, unknown>, key
 		throw new AssistantToolError(result.error, { invalid: result.invalid })
 	}
 
+	const moves = result.plan.groups.flatMap(group => group.items)
+	const refused = await refusedNames(moves.flatMap(({ to }) => (to === undefined ? [] : [to])))
+	const kept = ({ to }: BatchOrganizeMove) => to === undefined || !refused.has(to)
+	const plan: BatchOrganizePlan = {
+		groups: result.plan.groups.map(group => ({ ...group, items: group.items.filter(kept) })).filter(group => group.items.length > 0),
+		skipped: [
+			...result.plan.skipped,
+			...moves.flatMap((move): BatchSkip[] => (kept(move) ? [] : [{ id: move.id, name: move.from, reason: "invalid-name" }]))
+		]
+	}
+
 	return {
 		tool: "organize_by_date",
 		key,
 		scope: directory,
 		items: new Map(files.map(item => [item.data.uuid, item])),
-		skipped: result.plan.skipped,
-		plan: result.plan
+		skipped: plan.skipped,
+		plan
 	}
 }
 
@@ -257,7 +297,7 @@ export const BATCH_PRECHECKS: Readonly<Record<BatchTool, (scope: ToolScope, inpu
 	rename_by_pattern: async (scope, input) => {
 		const plan = await planFor("rename_by_pattern", scope, input, { fresh: true })
 
-		return changeCount(plan) > 0 ? null : "No file would get a new name; nothing to rename"
+		return isPlanOf(plan, "rename_by_pattern") ? batchRenameRefusal(plan.plan) : null
 	},
 	organize_by_date: async (scope, input) => {
 		const plan = await planFor("organize_by_date", scope, input, { fresh: true })

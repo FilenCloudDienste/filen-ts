@@ -7,12 +7,14 @@ import {
 	assistantRouteDescription,
 	createDirectory,
 	defineTool,
+	noteFlagChange,
 	openRoute,
 	parseToolInput,
 	portableSchemaViolations,
 	readChat,
 	renameByPattern,
 	isConsequentialTool,
+	setNoteFlags,
 	toolInputJsonSchema
 } from "@filen/shared/assistant"
 
@@ -114,8 +116,49 @@ describe("assistant tool input parsing", () => {
 			ok: true,
 			args: { route: "sync", pair: "s2" }
 		})
+		// Blank text is no value for a scheme that adds text.
+		expect(parseToolInput(renameByPattern, { scope: "d5", scheme: "add_prefix", text: " " })).toEqual({
+			ok: true,
+			args: { scope: "d5", scheme: "add_prefix" }
+		})
 		// A required argument stays, whatever it holds: the check refuses it.
 		expect(parseToolInput(readChat, { handle: "" })).toEqual({ ok: true, args: { handle: "" } })
+	})
+
+	it("keeps a space replace_text finds or writes, but not an empty text", () => {
+		expect(parseToolInput(renameByPattern, { scope: "d1", scheme: "replace_text", find: "_", text: " " })).toEqual({
+			ok: true,
+			args: { scope: "d1", scheme: "replace_text", find: "_", text: " " }
+		})
+		expect(parseToolInput(renameByPattern, { scope: "d1", scheme: "replace_text", find: " ", text: "" })).toEqual({
+			ok: true,
+			args: { scope: "d1", scheme: "replace_text", find: " " }
+		})
+		// Its other arguments blank out as anywhere.
+		expect(parseToolInput(renameByPattern, { scope: " ", handles: ["f1"], scheme: "replace_text", find: "a" })).toEqual({
+			ok: true,
+			args: { handles: ["f1"], scheme: "replace_text", find: "a" }
+		})
+	})
+
+	it("takes a note flag as unchanged, yes or no, so a grammar that requires every flag still asks for one change", () => {
+		const args = { handle: "n1", pinned: "yes", favorite: "unchanged", archived: "no" }
+
+		expect(parseToolInput(setNoteFlags, args)).toEqual({ ok: true, args })
+		expect(parseToolInput(setNoteFlags, { handle: "n1", pinned: true })).toMatchObject({ ok: false })
+		expect(toolInputJsonSchema(setNoteFlags).properties["pinned"]).toMatchObject({
+			type: "string",
+			enum: ["unchanged", "yes", "no"]
+		})
+		// The model's words, then the checked call's booleans.
+		expect(["unchanged", "yes", "no", true, false, undefined].map(noteFlagChange)).toEqual([
+			undefined,
+			true,
+			false,
+			true,
+			false,
+			undefined
+		])
 	})
 
 	it("names every problem for the model to correct", () => {

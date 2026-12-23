@@ -1,5 +1,6 @@
 import type { Note, NoteType } from "@filen/sdk-rs"
 import type { Playlist } from "@filen/shared"
+import { noteFlagChange } from "@filen/shared/assistant"
 import type { BulkOutcome, BulkProgress } from "@/lib/actions/bulk"
 import { runBulkActivity } from "@/lib/activity/activity"
 import type { ActivityKeys } from "@/lib/activity/activity.logic"
@@ -215,9 +216,9 @@ async function noteFlagChanges(scope: ToolScope, input: Record<string, unknown>)
 	}
 
 	const requested = NOTE_FLAG_ARGS.flatMap(flag => {
-		const value = input[flag]
+		const on = noteFlagChange(input[flag])
 
-		return typeof value === "boolean" ? [{ flag, on: value }] : []
+		return on === undefined ? [] : [{ flag, on }]
 	})
 
 	if (requested.length === 0) {
