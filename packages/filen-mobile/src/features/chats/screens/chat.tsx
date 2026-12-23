@@ -141,7 +141,11 @@ const Unread = ({ chat, unreadCount }: { chat: TChat; unreadCount: number }) => 
 				numberOfLines={1}
 				ellipsizeMode="middle"
 			>
-				{t("new_messages_since", { count: unreadCount, date: simpleDateNoTime(Number(chat.lastFocus)) })}
+				{t("new_messages_since", {
+					count: unreadCount,
+					// A chat never focused has no last focus to show; every message in it is new since the chat was created.
+					date: simpleDateNoTime(Number(chat.lastFocus ?? chat.created))
+				})}
 			</Text>
 			<Ionicons
 				className="shrink-0"

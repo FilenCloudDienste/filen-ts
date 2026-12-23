@@ -1,11 +1,17 @@
 // Unread derivation core — the two-tier rule behind every chat unread badge: unmuted, newer than
 // lastFocus, not sent by self, not from a blocked sender. Runs over pre-normalized primitives only;
 // mobile's uniffi Chat/ChatMessage (nested `.inner.senderId: bigint`, optional `lastFocus`) and web's
-// wasm Chat/ChatMessage (flat `senderId: number`, `lastFocus` typed non-optional yet undefined for a chat
-// never focused, which web passes in as the epoch) are shaped too differently to share a function that
-// takes them directly, so each app adapts its own shape into these types before calling in. Blocking is
-// injected (`isSenderBlocked`) rather than imported, keeping this module independent of which
-// blocked-user set an app is using.
+// wasm Chat/ChatMessage (flat `senderId: number`, `lastFocus` typed non-optional) are shaped too
+// differently to share a function that takes them directly, so each app adapts its own shape into these
+// types before calling in. Blocking is injected (`isSenderBlocked`) rather than imported, keeping this
+// module independent of which blocked-user set an app is using.
+
+// The SDK hands over no `lastFocus` for a chat this account never focused. Read that as the epoch, as the server's
+// own unread count does, so every message from someone else counts; passed through as undefined, the core below
+// would count none of them. The epoch is a falsy 0n: compare the result, never test it for truth.
+export function chatLastFocus(chat: { lastFocus?: bigint | undefined }): bigint {
+	return chat.lastFocus ?? 0n
+}
 
 export type UnreadMessage = {
 	sentTimestamp: bigint

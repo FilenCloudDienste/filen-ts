@@ -229,6 +229,7 @@ vi.mock("@/lib/systemPresentation", () => ({
 import { customEmojiSrcById } from "@/features/chats/components/chat/message/regexed"
 
 import { createMenuButtons } from "@/features/chats/components/list/chat/menu"
+import prompts from "@/lib/prompts"
 import { flushInflightMessagesWithAlert } from "@/features/chats/components/chat/input"
 import { sync } from "@/features/chats/components/sync"
 import alerts from "@/lib/alerts"
@@ -318,6 +319,20 @@ describe("createMenuButtons", () => {
 			const ids = buttons.map(b => b.id)
 			expect(ids).toContain("editName")
 			expect(ids).toContain("delete")
+		})
+
+		it.each([
+			["the raw name", "Project Alpha", "Project Alpha"],
+			["nothing for an unnamed chat", undefined, ""]
+		])("owner: the rename prompt opens with %s", async (_, name, defaultValue) => {
+			const chat = makeChat({ undecryptable: false, ownerId: 42n, name })
+			const editName = createMenuButtons({ chat, userId: 42n, origin: "chats", unreadCount: 0 }).find(b => b.id === "editName")
+
+			vi.mocked(prompts.input).mockResolvedValueOnce({ cancelled: true })
+
+			await editName?.onPress?.()
+
+			expect(prompts.input).toHaveBeenLastCalledWith(expect.objectContaining({ defaultValue }))
 		})
 
 		it("owner: does NOT contain leave button", () => {

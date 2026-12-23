@@ -123,14 +123,14 @@ describe("useChatUnreadCount", () => {
 		expect(result.current).toBe(0)
 	})
 
-	it("returns 0 when chat.lastFocus is null/undefined", () => {
+	it("counts messages from others when the chat was never focused (lastFocus undefined)", () => {
 		mocks.chatMessages = [makeChatMessage({ sentTimestamp: 200n, inner: { senderId: 999n } })]
 
-		const chat = makeChat({ ...UNREAD, lastFocus: null as unknown as bigint })
+		const chat = makeChat({ ...UNREAD, lastFocus: undefined })
 
 		const { result } = renderHook(() => useChatUnreadCount(chat))
 
-		expect(result.current).toBe(0)
+		expect(result.current).toBe(1)
 	})
 
 	it("returns 0 when chat.lastMessage is null/undefined", () => {

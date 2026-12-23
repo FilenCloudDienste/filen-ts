@@ -107,6 +107,7 @@ const Tag = ({ tag, targetNotes }: { tag: NoteTag; targetNotes: readonly Note[] 
 							{
 								title: t("new_tag_name"),
 								message: t("enter_tag_name"),
+								defaultValue: tag.name,
 								cancelText: t("cancel"),
 								okText: t("save")
 							},

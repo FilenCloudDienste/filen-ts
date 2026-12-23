@@ -3,6 +3,7 @@ import { runWithLoading } from "@/components/ui/fullScreenLoadingModal"
 import alerts from "@/lib/alerts"
 import { selectContacts } from "@/features/contacts/contactsSelect"
 import chatsLib from "@/features/chats/chats"
+import useChatsStore from "@/features/chats/store/useChats.store"
 import logger from "@/lib/logger"
 import type { Chat } from "@/types"
 
@@ -27,6 +28,20 @@ export async function createChatFlow(): Promise<void> {
 	}
 
 	router.push(`/chat/${result.data.uuid}`)
+}
+
+// The list keeps the row for a moment after a leave or delete, so pruning to the list alone would leave the chat
+// selected until then, and the server sends no event to the one who left.
+export async function leaveChat(chat: Chat): Promise<void> {
+	await chatsLib.leave({ chat })
+
+	useChatsStore.getState().removeFromSelection([chat.uuid])
+}
+
+export async function deleteChat(chat: Chat): Promise<void> {
+	await chatsLib.delete({ chat })
+
+	useChatsStore.getState().removeFromSelection([chat.uuid])
 }
 
 export async function addChatParticipantsFlow(chat: Chat): Promise<void> {

@@ -8,7 +8,7 @@ import { homeScreenMenuButtons } from "@/features/homeScreen/homeScreenMenuButto
 import { chatDisplayName } from "@/lib/decryption"
 import alerts from "@/lib/alerts"
 import chats from "@/features/chats/chats"
-import { addChatParticipantsFlow } from "@/features/chats/chatsActions"
+import { addChatParticipantsFlow, deleteChat, leaveChat } from "@/features/chats/chatsActions"
 import { router } from "@/lib/router"
 import useChatsStore from "@/features/chats/store/useChats.store"
 import { useShallow } from "zustand/shallow"
@@ -32,7 +32,7 @@ function deleteChatButton(chat: TChat): MenuButton {
 			promptTitle: t("delete_chat"),
 			promptMessage: t("delete_chat_confirmation"),
 			promptOkText: t("delete"),
-			action: () => chats.delete({ chat }),
+			action: () => deleteChat(chat),
 			dismissPathnamePrefix: `/chat/${chat.uuid}`
 		})
 	}
@@ -49,7 +49,7 @@ function leaveChatButton(chat: TChat): MenuButton {
 			promptTitle: t("leave_chat"),
 			promptMessage: t("leave_chat_confirmation"),
 			promptOkText: t("leave"),
-			action: () => chats.leave({ chat }),
+			action: () => leaveChat(chat),
 			dismissPathnamePrefix: `/chat/${chat.uuid}`
 		})
 	}
@@ -176,6 +176,7 @@ export function createMenuButtons({
 								{
 									title: t("edit_chat_name"),
 									message: t("enter_chat_name"),
+									defaultValue: chat.name ?? "",
 									cancelText: t("cancel"),
 									okText: t("save")
 								},

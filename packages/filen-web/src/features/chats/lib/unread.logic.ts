@@ -1,6 +1,8 @@
 import type { Chat, ChatMessage } from "@filen/sdk-rs"
-import { isBlocked, EMPTY_BLOCKED_USERS, isMessageUnreadCore, chatHasUnreadCore, type BlockedUsers } from "@filen/shared"
+import { isBlocked, EMPTY_BLOCKED_USERS, isMessageUnreadCore, chatHasUnreadCore, chatLastFocus, type BlockedUsers } from "@filen/shared"
 import { toSenderRef } from "@/features/chats/lib/sender"
+
+export { chatLastFocus }
 
 // Per-conversation unread derivation — thin adapters over @filen/shared's chatUnread core. In-app unread
 // signals are DERIVED client-side (mobile's chatSelectors), never a per-chat SDK round trip
@@ -11,13 +13,6 @@ import { toSenderRef } from "@/features/chats/lib/sender"
 //     "is there anything unread" without a per-chat message list (the menu's "Mark as read" gate).
 //
 // `lastFocus` is read through chatLastFocus, and there is no per-chat `lastMessage` presence gate to carry (`hasLastMessage: true` always).
-
-// sdk-rs.d.ts types `lastFocus` as bigint, but the SDK hands over undefined for a chat this account never
-// focused. Read that as the epoch, as the server's own unread count does, so every message from someone
-// else counts; passed through as undefined, the shared core would count none of them.
-export function chatLastFocus(chat: { lastFocus?: bigint | undefined }): bigint {
-	return chat.lastFocus ?? 0n
-}
 
 export function isMessageUnread(
 	message: ChatMessage,

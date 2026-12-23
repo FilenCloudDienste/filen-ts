@@ -5,11 +5,14 @@ import {
 	isBlocked,
 	countUnreadCore,
 	chatHasUnreadCore,
+	chatLastFocus,
+	contactDisplayName,
 	isListedChat,
 	isOneOnOneWithBlocked
 } from "@filen/shared"
 import type { ChatMessageWithInflightId } from "@/features/chats/store/useChats.store"
 import { NO_INFLIGHT_ID } from "@/features/chats/chatsWrap"
+import { chatDisplayName } from "@/lib/decryption"
 
 /**
  * Aggregated flags for a Chats selection, computed in a single pass.
@@ -62,7 +65,7 @@ export function countUnreadMessages(
 ): number {
 	return countUnreadCore(
 		messages,
-		{ muted: chat.muted, lastFocus: chat.lastFocus ?? undefined, hasLastMessage: !!chat.lastMessage },
+		{ muted: chat.muted, lastFocus: chatLastFocus(chat), hasLastMessage: !!chat.lastMessage },
 		userId,
 		message => message.sentTimestamp,
 		message => message.inner.senderId,
@@ -77,7 +80,7 @@ export function chatHasUnread(
 	getMessages?: (uuid: string) => readonly ChatMessage[] | undefined
 ): boolean {
 	return chatHasUnreadCore(
-		{ muted: c.muted, lastFocus: c.lastFocus ?? undefined },
+		{ muted: c.muted, lastFocus: chatLastFocus(c) },
 		c.lastMessage
 			? { sentTimestamp: c.lastMessage.sentTimestamp, senderId: c.lastMessage.inner.senderId, senderEmail: c.lastMessage.inner.senderEmail }
 			: undefined,
@@ -85,6 +88,16 @@ export function chatHasUnread(
 		sender => isBlocked(sender, blocked),
 		() => getMessages?.(c.uuid)?.map(m => ({ sentTimestamp: m.sentTimestamp, senderId: m.inner.senderId, senderEmail: m.inner.senderEmail }))
 	)
+}
+
+/**
+ * Whether `message` is the first one after the chat's last focus, given the message before it. The caller
+ * checks the sender.
+ */
+export function startsUnreadMessages(message: ChatMessage, prevMessage: ChatMessage | undefined, chat: Chat): boolean {
+	const lastFocus = chatLastFocus(chat)
+
+	return message.sentTimestamp > lastFocus && !(prevMessage && prevMessage.sentTimestamp > lastFocus)
 }
 
 /**
@@ -124,11 +137,39 @@ export function cachedMessagesMatchLastMessage(chat: Chat, messages: readonly Ch
 }
 
 /**
- * The chats the list renders: owned by us or holding a message, minus 1:1s with a blocked user.
- * The header's select-all and flags read the same set, so both call this.
+ * The chats the list holds: owned by us or holding a message, minus 1:1s with a blocked user.
+ * Membership of this set decides whether a chat can stay selected; a search only hides rows.
  */
 export function visibleChats(chats: readonly Chat[], selfUserId: bigint | undefined, blocked: BlockedUsers): Chat[] {
 	return chats.filter(chat => isListedChat(chat, selfUserId) && !isOneOnOneWithBlocked(chat, selfUserId, blocked))
+}
+
+/** The chats whose shown name, last message or participants match the search. */
+export function filterChatsBySearchQuery(
+	chats: Chat[],
+	searchQuery: string,
+	selfUserId: bigint | undefined,
+	soloFallback: string
+): Chat[] {
+	const query = searchQuery.toLowerCase().trim()
+
+	if (query.length === 0) {
+		return chats
+	}
+
+	return chats.filter(chat => {
+		if (selfUserId !== undefined && chatDisplayName(chat, selfUserId, soloFallback).toLowerCase().includes(query)) {
+			return true
+		}
+
+		if (chat.lastMessage?.inner.message?.toLowerCase().includes(query)) {
+			return true
+		}
+
+		return chat.participants.some(
+			participant => participant.email.toLowerCase().includes(query) || contactDisplayName(participant).toLowerCase().includes(query)
+		)
+	})
 }
 
 /**

@@ -5,9 +5,11 @@ import {
 	EMPTY_CHAT_FLAGS,
 	chatHasUnread,
 	countUnreadMessages,
-	cachedMessagesMatchLastMessage
+	cachedMessagesMatchLastMessage,
+	filterChatsBySearchQuery,
+	startsUnreadMessages
 } from "@/features/chats/chatSelectors"
-import { deriveBlockedUsers, isBlocked, isMessageUnreadCore, type BlockedUsers } from "@filen/shared"
+import { chatLastFocus, deriveBlockedUsers, isBlocked, isMessageUnreadCore, type BlockedUsers } from "@filen/shared"
 import type { ChatParticipant } from "@filen/sdk-rs"
 import type { Chat, ChatMessage } from "@/types"
 import type { ChatMessageWithInflightId } from "@/features/chats/store/useChats.store"
@@ -228,19 +230,23 @@ describe("chatHasUnread", () => {
 		expect(chatHasUnread(c, ME)).toBe(true)
 	})
 
-	it("false when no lastFocus (undefined / never opened, mapped via `?? undefined`)", () => {
+	it("true when no lastFocus (undefined / never focused, read as the epoch)", () => {
 		const c = chat({ lastMessage: chatMessage(SOMEONE_ELSE, 200n) })
 
-		expect(chatHasUnread(c, ME)).toBe(false)
+		expect(chatHasUnread(c, ME)).toBe(true)
 	})
 
-	it("false when chat.lastFocus is explicitly null (defensive null-guard mapping)", () => {
+	it("false when never focused and the only message is our own", () => {
+		expect(chatHasUnread(chat({ lastMessage: chatMessage(ME, 200n) }), ME)).toBe(false)
+	})
+
+	it("true when chat.lastFocus is explicitly null (never focused)", () => {
 		const c = chat({
 			lastFocus: null as unknown as Chat["lastFocus"],
 			lastMessage: chatMessage(SOMEONE_ELSE, 200n)
 		})
 
-		expect(chatHasUnread(c, ME)).toBe(false)
+		expect(chatHasUnread(c, ME)).toBe(true)
 	})
 
 	it("false when no lastMessage", () => {
@@ -325,14 +331,20 @@ describe("countUnreadMessages adapter mapping", () => {
 		expect(countUnreadMessages([msg], c, undefined)).toBe(0)
 	})
 
-	it("0 when chat.lastFocus is explicitly null (defensive null-guard mapping)", () => {
+	it("counts every message from someone else in a chat never focused (undefined lastFocus)", () => {
+		const messages = [chatMessage(SOMEONE_ELSE, 200n), chatMessage(ME, 250n), chatMessage(SOMEONE_ELSE, 300n)]
+
+		expect(countUnreadMessages(messages, chat({ lastMessage: chatMessage(SOMEONE_ELSE, 300n) }), ME)).toBe(2)
+	})
+
+	it("1 when chat.lastFocus is explicitly null (never focused)", () => {
 		const msg = chatMessage(SOMEONE_ELSE, 200n)
 		const c = chat({
 			lastFocus: null as unknown as Chat["lastFocus"],
 			lastMessage: chatMessage(SOMEONE_ELSE, 200n)
 		})
 
-		expect(countUnreadMessages([msg], c, ME)).toBe(0)
+		expect(countUnreadMessages([msg], c, ME)).toBe(1)
 	})
 
 	it("0 when chat has no lastMessage (hasLastMessage derived from `!!chat.lastMessage`)", () => {
@@ -360,7 +372,7 @@ describe("countUnreadMessages adapter mapping", () => {
 function isMessageUnreadOracle(message: ChatMessage, c: Chat, userId: bigint | undefined, blocked: BlockedUsers): boolean {
 	return isMessageUnreadCore(
 		{ sentTimestamp: message.sentTimestamp, senderId: message.inner.senderId, senderEmail: message.inner.senderEmail },
-		{ muted: c.muted, lastFocus: c.lastFocus ?? undefined, hasLastMessage: !!c.lastMessage },
+		{ muted: c.muted, lastFocus: chatLastFocus(c), hasLastMessage: !!c.lastMessage },
 		userId,
 		sender => isBlocked(sender, blocked)
 	)
@@ -392,6 +404,47 @@ describe("countUnreadMessages", () => {
 
 	it("skips own, already-read and blocked (by id or email) senders", () => {
 		expect(countUnreadMessages(messages, chat({ lastFocus: 100n as unknown as Chat["lastFocus"], lastMessage }), ME, blocked)).toBe(2)
+	})
+})
+
+describe("startsUnreadMessages", () => {
+	const focused = chat({ lastFocus: 100n as unknown as Chat["lastFocus"] })
+
+	it("true only for the first message after lastFocus", () => {
+		expect(startsUnreadMessages(chatMessage(SOMEONE_ELSE, 200n), chatMessage(SOMEONE_ELSE, 100n), focused)).toBe(true)
+		expect(startsUnreadMessages(chatMessage(SOMEONE_ELSE, 300n), chatMessage(SOMEONE_ELSE, 200n), focused)).toBe(false)
+		expect(startsUnreadMessages(chatMessage(SOMEONE_ELSE, 100n), undefined, focused)).toBe(false)
+	})
+
+	it("true for the oldest message of a chat never focused, false for the ones after it", () => {
+		expect(startsUnreadMessages(chatMessage(SOMEONE_ELSE, 200n), undefined, chat())).toBe(true)
+		expect(startsUnreadMessages(chatMessage(SOMEONE_ELSE, 300n), chatMessage(SOMEONE_ELSE, 200n), chat())).toBe(false)
+	})
+})
+
+describe("filterChatsBySearchQuery", () => {
+	const person = (userId: bigint, email: string, nickName = "") => ({ userId, email, nickName }) as ChatParticipant
+	const text = (message: string) => ({ ...chatMessage(SOMEONE_ELSE, 1n), inner: { senderId: SOMEONE_ELSE, message } }) as ChatMessage
+	const named = chat({ uuid: "named", name: "Project Alpha" })
+	const byMessage = chat({ uuid: "message", name: "x", lastMessage: text("See you TOMORROW") })
+	const byEmail = chat({ uuid: "email", name: "x", participants: [person(ME, "me@x.io"), person(SOMEONE_ELSE, "bob@x.io")] })
+	const byNickName = chat({ uuid: "nick", name: "x", participants: [person(SOMEONE_ELSE, "c@x.io", "Carol")] })
+	const solo = chat({ uuid: "solo", participants: [] })
+	const all = [named, byMessage, byEmail, byNickName, solo]
+
+	it.each([
+		["the chat name", " alpha ", ["named"]],
+		["the last message", "tomorrow", ["message"]],
+		["a participant's email", "BOB@", ["email"]],
+		["a participant's nickname", "carol", ["nick"]],
+		["the name shown for a chat without others", "just", ["solo"]],
+		["nothing", "zzz", []]
+	])("matches %s", (_, query, uuids) => {
+		expect(filterChatsBySearchQuery(all, query, ME, "Just you").map(c => c.uuid)).toEqual(uuids)
+	})
+
+	it("keeps every chat without a query", () => {
+		expect(filterChatsBySearchQuery(all, "", ME, "Just you")).toEqual(all)
 	})
 })
 

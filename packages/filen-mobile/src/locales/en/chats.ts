@@ -35,6 +35,8 @@ export const chats = {
 	// ── Chat list empty states ────────────────────────────────────────────────
 	/** Empty-state title shown when the chat list has no chats at all */
 	no_chats: "No chats",
+	/** Error-state title shown when the chat list could not be loaded */
+	could_not_load_chats: "Couldn't load your chats",
 
 	// ── Chat list row — last-message preview ─────────────────────────────────
 	/** Placeholder shown in the last-message preview when a chat has no messages yet */
@@ -84,6 +86,8 @@ export const chats = {
 	// ── Conversation view — empty state ─────────────────────────────────────
 	/** Empty-state title shown in a conversation that has no messages yet */
 	no_messages: "No messages",
+	/** Error-state title shown when a conversation's messages could not be loaded */
+	could_not_load_messages: "Couldn't load messages",
 
 	// ── Conversation view — connection status bar ────────────────────────────
 	/** Status-bar label shown while the WebSocket is fully disconnected */

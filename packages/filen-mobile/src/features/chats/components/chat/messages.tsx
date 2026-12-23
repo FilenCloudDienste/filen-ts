@@ -4,7 +4,7 @@ import View, { CrossGlassContainerView } from "@/components/ui/view"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 import useChatMessagesQuery from "@/features/chats/queries/useChatMessages.query"
 import VirtualList, { type ListRef } from "@/components/ui/virtualList"
-import ListEmpty from "@/components/ui/listEmpty"
+import ListEmpty, { LoadErrorEmpty } from "@/components/ui/listEmpty"
 import { useReanimatedKeyboardAnimation } from "react-native-keyboard-controller"
 import { AnimatedView } from "@/components/ui/animated"
 import { interpolate, useAnimatedStyle } from "react-native-reanimated"
@@ -252,11 +252,20 @@ const Messages = ({ chat }: { chat: TChat }) => {
 								]
 							}}
 						>
-							<ListEmpty
-								icon="chatbubble-outline"
-								title={t("no_messages")}
-								description={t("no_messages_description")}
-							/>
+							{chatMessagesQuery.status === "error" && !chatMessagesQuery.data ? (
+								<LoadErrorEmpty
+									title={t("could_not_load_messages")}
+									onRetry={() => {
+										void chatMessagesQuery.refetch()
+									}}
+								/>
+							) : (
+								<ListEmpty
+									icon="chatbubble-outline"
+									title={t("no_messages")}
+									description={t("no_messages_description")}
+								/>
+							)}
 						</View>
 					)}
 				/>

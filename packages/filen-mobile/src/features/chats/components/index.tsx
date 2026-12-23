@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useState } from "react"
-import { pruneSelection, isOneOnOneWithBlocked } from "@filen/shared"
+import { compareChats, pruneSelection } from "@filen/shared"
+import type { Chat } from "@/types"
 import SafeAreaView from "@/components/ui/safeAreaView"
 import StackHeader, { type HeaderItem } from "@/components/ui/header"
 import { Platform } from "react-native"
@@ -12,9 +13,15 @@ import useClearSelectionOnFocusChange from "@/hooks/useClearSelectionOnFocusChan
 import chatsLib from "@/features/chats/chats"
 import type { MenuButton } from "@/components/ui/menu"
 import { selectAllMenuButton } from "@/components/ui/selectAllMenuButton"
-import { createChatFlow } from "@/features/chats/chatsActions"
+import { createChatFlow, deleteChat, leaveChat } from "@/features/chats/chatsActions"
 import { runBulk } from "@/lib/bulkOps"
-import { aggregateChatSelectionFlags, allVisibleChatsSelected, chatHasUnread, visibleChats } from "@/features/chats/chatSelectors"
+import {
+	aggregateChatSelectionFlags,
+	allVisibleChatsSelected,
+	chatHasUnread,
+	filterChatsBySearchQuery,
+	visibleChats
+} from "@/features/chats/chatSelectors"
 import { useTranslation } from "react-i18next"
 import { LazyWrapper } from "@/components/lazyWrapper"
 import useBlockedUsers from "@/features/contacts/hooks/useBlockedUsers"
@@ -22,45 +29,54 @@ import { chatMessagesQueryGet } from "@/features/chats/queries/useChatMessages.q
 
 const clearSelectedChats = () => useChatsStore.getState().clearSelectedChats()
 
-const Header = ({ setSearchQuery }: { setSearchQuery: React.Dispatch<React.SetStateAction<string>> }) => {
+const Header = ({
+	liveChats,
+	listedChats,
+	setSearchQuery
+}: {
+	// Every chat of the list, whatever the search hides. undefined while there is no list.
+	liveChats: Chat[] | undefined
+	// The rows on screen: select-all must not reach chats the search hides.
+	listedChats: Chat[]
+	setSearchQuery: React.Dispatch<React.SetStateAction<string>>
+}) => {
 	const { t } = useTranslation()
 	const stringigiedClient = useStringifiedClient()
 	const selectedChats = useChatsStore(useShallow(state => state.selectedChats))
 	const blocked = useBlockedUsers()
 
-	const chatsQuery = useChatsQuery({
-		enabled: false
-	})
-
-	const chats = (() => {
-		// Read the DATA, not the last fetch's verdict: an offline refetch fails and flips `status` to
-	// "error" while keeping it (#103).
-		if (!chatsQuery.data) {
-			return []
+	// The selection holds the rows as they were when selected; flags and bulk actions need them as they are now.
+	const liveSelectedChats = (() => {
+		if (!liveChats || selectedChats.length === 0) {
+			return selectedChats
 		}
 
-		return visibleChats(chatsQuery.data, stringigiedClient?.userId, blocked)
+		const selectedUuids = new Set(selectedChats.map(chat => chat.uuid))
+
+		return liveChats.filter(chat => selectedUuids.has(chat.uuid))
 	})()
 
-	// Live-list cross-reference: stale selections could carry old `undecryptable`
-	// flags after a refresh. Resolve against `chats` to read the current flag.
-	const liveSelectedChats = selectedChats.map(sel => chats.find(live => live.uuid === sel.uuid) ?? sel)
 	const chatFlags = aggregateChatSelectionFlags(liveSelectedChats, stringigiedClient?.userId, blocked, uuid =>
 		chatMessagesQueryGet({
 			uuid
 		})
 	)
 
-	// Stale-selection purge: if a selected chat becomes a 1:1-with-blocked (e.g. you block its
-	// partner while the selection is active) it's hidden from the list, so drop it from the
-	// selection too — keeps bulk actions and the select-all toggle honest. Guarded to avoid loops.
+	// Drop selected chats that left the list: deleted or left on another device, or a 1:1 whose partner got
+	// blocked. Skipped without a list, so an unloaded one never clears the selection. `selectedChats` is in the
+	// deps so a write from a menu opened before the change is checked too.
 	useEffect(() => {
-		const kept = pruneSelection(selectedChats, chat => !isOneOnOneWithBlocked(chat, stringigiedClient?.userId, blocked))
+		if (!liveChats || selectedChats.length === 0) {
+			return
+		}
+
+		const liveUuids = new Set(liveChats.map(chat => chat.uuid))
+		const kept = pruneSelection(selectedChats, chat => liveUuids.has(chat.uuid))
 
 		if (kept !== selectedChats) {
 			useChatsStore.getState().setSelectedChats(kept)
 		}
-	}, [selectedChats, blocked, stringigiedClient?.userId])
+	}, [selectedChats, liveChats])
 
 	const headerLeftItems = (() => {
 		if (selectedChats.length === 0) {
@@ -79,14 +95,21 @@ const Header = ({ setSearchQuery }: { setSearchQuery: React.Dispatch<React.SetSt
 		const items: HeaderItem[] = []
 		const menuButtons: MenuButton[] = []
 
-		const allSelected = allVisibleChatsSelected(chats, selectedChats)
+		const allSelected = allVisibleChatsSelected(listedChats, selectedChats)
 
 		menuButtons.push(
 			selectAllMenuButton({
 				t,
 				allSelected,
 				onClear: () => useChatsStore.getState().clearSelectedChats(),
-				onSelectAll: () => useChatsStore.getState().selectAllChats(chats)
+				// An empty filtered list would replace the selection with [].
+				onSelectAll: () => {
+					if (listedChats.length === 0) {
+						return
+					}
+
+					useChatsStore.getState().selectAllChats(listedChats)
+				}
 			})
 		)
 
@@ -104,7 +127,7 @@ const Header = ({ setSearchQuery }: { setSearchQuery: React.Dispatch<React.SetSt
 
 		if (selectedChats.length > 0) {
 			if (chatFlags.includesUnread) {
-				const unreadChats = selectedChats.filter(c =>
+				const unreadChats = liveSelectedChats.filter(c =>
 					chatHasUnread(c, stringigiedClient?.userId ?? 0n, blocked, uuid =>
 						chatMessagesQueryGet({
 							uuid
@@ -135,7 +158,7 @@ const Header = ({ setSearchQuery }: { setSearchQuery: React.Dispatch<React.SetSt
 				icon: "mute",
 				onPress: async () => {
 					await runBulk({
-						items: selectedChats,
+						items: liveSelectedChats,
 						clearSelection: () => useChatsStore.getState().clearSelectedChats(),
 						op: chat => chatsLib.mute({ chat, mute: !chatFlags.includesMuted })
 					})
@@ -151,7 +174,7 @@ const Header = ({ setSearchQuery }: { setSearchQuery: React.Dispatch<React.SetSt
 					destructive: true,
 					onPress: async () => {
 						await runBulk({
-							items: selectedChats,
+							items: liveSelectedChats,
 							clearSelection: () => useChatsStore.getState().clearSelectedChats(),
 							confirm: {
 								title: t("delete_all_chats"),
@@ -160,7 +183,7 @@ const Header = ({ setSearchQuery }: { setSearchQuery: React.Dispatch<React.SetSt
 								cancelText: t("cancel"),
 								destructive: true
 							},
-							op: chat => chatsLib.delete({ chat })
+							op: deleteChat
 						})
 					}
 				})
@@ -175,7 +198,7 @@ const Header = ({ setSearchQuery }: { setSearchQuery: React.Dispatch<React.SetSt
 					destructive: true,
 					onPress: async () => {
 						await runBulk({
-							items: selectedChats,
+							items: liveSelectedChats,
 							clearSelection: () => useChatsStore.getState().clearSelectedChats(),
 							confirm: {
 								title: t("leave_all_chats"),
@@ -184,7 +207,7 @@ const Header = ({ setSearchQuery }: { setSearchQuery: React.Dispatch<React.SetSt
 								cancelText: t("cancel"),
 								destructive: true
 							},
-							op: chat => chatsLib.leave({ chat })
+							op: leaveChat
 						})
 					}
 				})
@@ -218,15 +241,35 @@ const Header = ({ setSearchQuery }: { setSearchQuery: React.Dispatch<React.SetSt
 
 export const Chats = () => {
 	const [searchQuery, setSearchQuery] = useState<string>("")
+	const { t } = useTranslation()
+	const userId = useStringifiedClient()?.userId
+	const blocked = useBlockedUsers()
+
+	// List holds the fetching observer.
+	const chatsQuery = useChatsQuery({
+		enabled: false
+	})
 
 	useClearSelectionOnFocusChange(clearSelectedChats)
 
+	// Read the DATA, not the last fetch's verdict: an offline refetch fails and flips `status` to
+	// "error" while keeping it (#103).
+	const liveChats = chatsQuery.data ? visibleChats(chatsQuery.data, userId, blocked).sort(compareChats) : undefined
+	const listedChats = liveChats ? filterChatsBySearchQuery(liveChats, searchQuery, userId, t("just_you")) : []
+
 	return (
 		<Fragment>
-			<Header setSearchQuery={setSearchQuery} />
+			<Header
+				liveChats={liveChats}
+				listedChats={listedChats}
+				setSearchQuery={setSearchQuery}
+			/>
 			<SafeAreaView edges={["left", "right"]}>
 				<LazyWrapper>
-					<List searchQuery={searchQuery} />
+					<List
+						chats={listedChats}
+						searchQuery={searchQuery}
+					/>
 				</LazyWrapper>
 			</SafeAreaView>
 		</Fragment>

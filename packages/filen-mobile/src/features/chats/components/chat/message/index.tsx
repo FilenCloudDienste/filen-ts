@@ -8,6 +8,7 @@ import { useStringifiedClient } from "@/lib/auth"
 import useChatsStore, { type ChatMessageWithInflightId } from "@/features/chats/store/useChats.store"
 import { useShallow } from "zustand/shallow"
 import { messageSenderLabel, isTimestampSameMinute } from "@/features/chats/utils"
+import { startsUnreadMessages } from "@/features/chats/chatSelectors"
 import { extractLinks, safeParseUrl } from "@/lib/linkParser"
 import { Fragment } from "react"
 import { formatRelativeTime } from "@/lib/time"
@@ -28,6 +29,12 @@ function computeIsMessageOnlyLink(message: string | undefined): boolean {
 	}
 
 	const normalized = message.trim().toLowerCase()
+
+	// Only an https link without whitespace can equal its own href below; most messages skip the link scan here.
+	if (!normalized.startsWith("https://") || /\s/.test(normalized)) {
+		return false
+	}
+
 	const links = extractLinks(normalized).map(link => safeParseUrl(link.url))
 	const link = links.length === 1 ? links[0] : null
 
@@ -86,24 +93,20 @@ const Message = ({
 					</Text>
 				</View>
 			)}
-			{chat.lastFocus &&
-				info.item.sentTimestamp > chat.lastFocus &&
-				!fromSelf &&
-				!senderBlocked &&
-				!(prevMessage && prevMessage.sentTimestamp > chat.lastFocus) && (
-					<View className="flex-1 flex-row px-4 items-center pb-2">
-						<View className="flex-row items-center justify-center bg-red-500 rounded-3xl p-1 px-2">
-							<Text
-								className="text-xs text-white"
-								numberOfLines={1}
-								ellipsizeMode="middle"
-							>
-								{t("new")}
-							</Text>
-						</View>
-						<View className="flex-1 bg-red-500 h-px" />
+			{!fromSelf && !senderBlocked && startsUnreadMessages(info.item, prevMessage, chat) && (
+				<View className="flex-1 flex-row px-4 items-center pb-2">
+					<View className="flex-row items-center justify-center bg-red-500 rounded-3xl p-1 px-2">
+						<Text
+							className="text-xs text-white"
+							numberOfLines={1}
+							ellipsizeMode="middle"
+						>
+							{t("new")}
+						</Text>
 					</View>
-				)}
+					<View className="flex-1 bg-red-500 h-px" />
+				</View>
+			)}
 			{senderLabel !== null && (
 				<View className="max-w-3/4 flex-row items-center px-4 pb-1 pl-6">
 					<Text className="text-xs text-muted-foreground">{senderLabel}</Text>

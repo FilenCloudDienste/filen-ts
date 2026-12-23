@@ -1,6 +1,6 @@
 import { isBlocked, type BlockedUsers } from "./blocking"
 import { chatDisplayNameCore, type NamedChat } from "./chatNames"
-import { isMessageUnreadCore } from "./chatUnread"
+import { chatLastFocus, isMessageUnreadCore } from "./chatUnread"
 import { contactDisplayName } from "./contacts"
 
 // What a caller outside the root entry (the desktop host) needs beside the rule.
@@ -39,7 +39,7 @@ export interface NotificationMessage {
 
 export interface NotificationChat extends NamedChat {
 	muted: boolean
-	// undefined for a chat this account never focused, read as the epoch (as the server's unread count does).
+	// undefined for a chat this account never focused, see chatLastFocus.
 	lastFocus?: bigint | undefined
 	// The chat's key did not decrypt.
 	undecryptable: boolean
@@ -76,7 +76,7 @@ export function chatMessageNotification(
 			? message.senderId !== userId && !senderBlocked({ userId: message.senderId, email: message.senderEmail })
 			: isMessageUnreadCore(
 					message,
-					{ muted: chat.muted, lastFocus: chat.lastFocus ?? 0n, hasLastMessage: true },
+					{ muted: chat.muted, lastFocus: chatLastFocus(chat), hasLastMessage: true },
 					userId,
 					senderBlocked
 				)

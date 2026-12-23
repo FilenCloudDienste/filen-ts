@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import {
+	chatLastFocus,
 	isMessageUnreadCore,
 	chatHasUnreadCore,
 	countUnreadCore,
@@ -44,6 +45,17 @@ function chat(overrides: Partial<UnreadChat> = {}): UnreadChat {
 		...overrides
 	}
 }
+
+describe("chatLastFocus", () => {
+	it("reads a chat never focused as the epoch, whether lastFocus is undefined or absent", () => {
+		expect(chatLastFocus({ lastFocus: undefined })).toBe(0n)
+		expect(chatLastFocus({})).toBe(0n)
+	})
+
+	it("passes a focus time through", () => {
+		expect(chatLastFocus({ lastFocus: 100n })).toBe(100n)
+	})
+})
 
 describe("isMessageUnreadCore", () => {
 	it("userId === undefined is NOT unread (web's guard wins)", () => {
