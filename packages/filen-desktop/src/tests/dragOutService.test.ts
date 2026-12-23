@@ -65,6 +65,19 @@ describe("drag-out service: macOS", () => {
 		expect(f.mac.fulfilled).toEqual([2, 3, 4, 5, 6, 8].map(ticket => [ticket, "invalidPath"]))
 	})
 
+	it("a decomposed path is written exactly as supplied", async () => {
+		const f = dragFakes("promise")
+		const page = f.page(1)
+		const id = await preparedId(f.service.prepare(page, [dragItem("B\u00fccher.txt")]))
+
+		void f.service.begin(page, id, dragImage())
+		f.mac.begins[0]?.onWrite(1, 0, "/d/Bu\u0308cher.txt")
+		await flush()
+
+		expect(f.started.map(s => s.path)).toEqual(["/d/Bu\u0308cher.txt"])
+		expect(f.mac.fulfilled).toEqual([])
+	})
+
 	it("Finder cancel cancels that transfer", async () => {
 		const f = dragFakes("promise")
 		const page = f.page(1)
@@ -153,6 +166,32 @@ describe("drag-out service: macOS", () => {
 		expect(suppliedPathFits("/d/dir 02", "dir")).toBe(false)
 		expect(suppliedPathFits("/d//dir", "dir")).toBe(false)
 		expect(suppliedPathFits("/", "")).toBe(false)
+	})
+
+	it("supplied paths: AppKit's decomposed form of the planned name", () => {
+		for (const [planned, unique] of [
+			["B\u00fccher.txt", "B\u00fccher 2.txt"],
+			["\ud55c\uae00", "\ud55c\uae00 2"],
+			["\u30ac\u30c0.tar.gz", "\u30ac\u30c0.tar 12.gz"]
+		] as const) {
+			expect(planned.normalize("NFD")).not.toBe(planned)
+			expect(suppliedPathFits(`/d/${planned}`, planned)).toBe(true)
+			expect(suppliedPathFits(`/d/${planned.normalize("NFD")}`, planned)).toBe(true)
+			expect(suppliedPathFits(`/u\u0308/${unique.normalize("NFD")}`, planned)).toBe(true)
+		}
+
+		expect(suppliedPathFits("/d/Bucher.txt", "B\u00fccher.txt")).toBe(false)
+		expect(suppliedPathFits("/d/Bucher 2.txt", "B\u00fccher.txt")).toBe(false)
+		expect(suppliedPathFits("/d/Bu\u0308cher.txt", "Bucher.txt")).toBe(false)
+	})
+
+	it("supplied paths: the unique form's number in the locale's digits", () => {
+		expect(suppliedPathFits("/d/a \u0662.pdf", "a.pdf")).toBe(true)
+		expect(suppliedPathFits("/d/a \u0661\u0667.pdf", "a.pdf")).toBe(true)
+		expect(suppliedPathFits("/d/dir \u06f2", "dir")).toBe(true)
+		expect(suppliedPathFits("/d/dir \u06f1\u06f2", "dir")).toBe(true)
+		expect(suppliedPathFits("/d/b \u0662.pdf", "a.pdf")).toBe(false)
+		expect(suppliedPathFits("/d/a \u0662x.pdf", "a.pdf")).toBe(false)
 	})
 })
 

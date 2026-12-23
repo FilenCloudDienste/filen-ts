@@ -82,20 +82,23 @@ function addonCode(error: unknown): string | null {
 	return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" ? error.code : null
 }
 
-// Finder's URL for promised item `planned`: absolute and normalized, a direct child of the drop's directory, named
-// `planned` or Finder's unique form of it ("name 2.ext", "name 2"), which it picks when the name is taken.
+// Finder's URL for promised item `planned` (NFC): absolute and normalized, a direct child of the drop's directory, named
+// `planned` or Finder's unique form of it ("name 2.ext", "name 2"), which it picks when the name is taken. AppKit decomposes
+// the name (NFD) and writes the number in the locale's digits.
 export function suppliedPathFits(target: string, planned: string): boolean {
-	const name = path.posix.basename(target)
+	const base = path.posix.basename(target)
 
-	if (!path.posix.isAbsolute(target) || name.length === 0 || path.posix.join(path.posix.dirname(target), name) !== target) {
+	if (!path.posix.isAbsolute(target) || base.length === 0 || path.posix.join(path.posix.dirname(target), base) !== target) {
 		return false
 	}
+
+	const name = base.normalize("NFC")
 
 	if (name === planned) {
 		return true
 	}
 
-	for (const match of name.matchAll(/ (?:[2-9]|[1-9]\d+)(?=\.|$)/g)) {
+	for (const match of name.matchAll(/ (?:[2-9]|[1-9]\d+|(?:(?!\d)\p{Nd})+)(?=\.|$)/gu)) {
 		if (name.slice(0, match.index) + name.slice(match.index + match[0].length) === planned) {
 			return true
 		}
