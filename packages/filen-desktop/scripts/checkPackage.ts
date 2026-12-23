@@ -10,6 +10,7 @@ import { checkCloudFilesHelper } from "./buildCloudFiles.ts"
 import { LEGACY_EXECUTABLE, LINUX_INSTALL_DIR, listsLegacyExecutableLink } from "./legacyExecutable.ts"
 import { nativeArchOf } from "./nativeArch.ts"
 import { MAC_TEAM } from "./signRclone.ts"
+import { missingVcRuntime } from "./stageVcRuntime.ts"
 
 // Checks the unpacked apps electron-builder leaves in release/: the web build, Electron's and Chromium's license files, tray assets, the sync addon and rclone
 // (both built for the app's arch) and, on Windows, WinFsp's installer made it in, and the app-update.yml baked into
@@ -22,7 +23,8 @@ import { MAC_TEAM } from "./signRclone.ts"
 // runtime, a secure timestamp and exactly their entitlements (build/entitlements.mac.plist, .fileprovider.plist).
 // A Windows app carries filen-drag.node (drag-out to Explorer) and filen-cloud-files.exe (the Filen in File Explorer
 // helper) built for its arch, with --signed both Authenticode-signed by the publisher; the helper of the host's arch
-// must run and refuse an empty command line with its usage line (exit 2), which touches no sync root or key.
+// must run and refuse an empty command line with its usage line (exit 2), which touches no sync root or key. Every
+// module under resources/native must have the Visual C++ runtime DLLs it imports beside it.
 // DESKTOP_FEED_URL, when set, must equal the builder config's feed, so a workflow cannot upload somewhere else.
 //
 //   node scripts/checkPackage.ts <mac|win|linux> <x64|arm64>... [--signed]
@@ -313,6 +315,12 @@ for (const arch of archs) {
 			if (failure !== null) {
 				failures.push(`${helper}: did not answer an empty command line with its usage line (${failure})`)
 			}
+		}
+	}
+
+	if (platform === "win") {
+		for (const file of missingVcRuntime(path.join(resources, "native"))) {
+			failures.push(`${app}: ${file} is missing, which a module beside it imports`)
 		}
 	}
 

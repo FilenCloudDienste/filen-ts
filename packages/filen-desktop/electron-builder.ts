@@ -5,6 +5,7 @@ import { Arch, LinuxPackager, type Configuration, type WindowsConfiguration } fr
 import { appexSource, installAppex, signMac } from "./scripts/fileProviderAppex.ts"
 import { legacyLinkFpmMapping, stageLegacyExecutableLink } from "./scripts/legacyExecutable.ts"
 import { signRclone } from "./scripts/signRclone.ts"
+import { missingVcRuntime } from "./scripts/stageVcRuntime.ts"
 import { DESKTOP_TEST_BUILD_ENV, DESKTOP_VARIANT_ENV, desktopIdentity, desktopVariant, testVersion } from "./src/shared/desktopVariant.ts"
 
 // The identity installed 3.x clients observe (appId, productName, artifact names, install locations, Linux package
@@ -95,7 +96,8 @@ const config: Configuration = {
 	// cannot mount or serve, a Windows one without WinFsp's installer cannot mount, a macOS one without the File
 	// Provider addon and extension cannot offer Filen in Finder, one without filen-mac.node cannot quarantine downloads,
 	// a Windows one without filen-drag.node cannot drag items out to Explorer, one without filen-cloud-files.exe cannot
-	// offer Filen in File Explorer, and one without the assistant's engine runs the assistant on the page's own (WebGPU)
+	// offer Filen in File Explorer, one without the Visual C++ runtime beside those modules loads none of them where no
+	// other program installed it, and one without the assistant's engine runs the assistant on the page's own (WebGPU)
 	// engine only.
 	beforePack: context => {
 		const os = context.packager.platform.buildConfigurationKey
@@ -121,6 +123,10 @@ const config: Configuration = {
 					file: path.join(packageDir, "build", "native", staged, "filen-cloud-files.exe"),
 					stage: "scripts/buildCloudFiles.ts"
 				})
+			}
+
+			for (const file of missingVcRuntime(path.join(packageDir, "build", "native", staged))) {
+				required.push({ file, stage: "scripts/stageVcRuntime.ts" })
 			}
 		}
 
@@ -225,7 +231,9 @@ const config: Configuration = {
 		// signature (only .exe and signExts files are signed).
 		extraResources: [{ from: "build/deps/win", to: "deps" }],
 		// The sync addon and the assistant engine's backends (llama.cpp's DLLs) are code the app loads, so they are signed
-		// like the executables (rclone.exe and the Cloud Files helper, filen-cloud-files.exe, among them).
+		// like the executables (rclone.exe and the Cloud Files helper, filen-cloud-files.exe, among them). ".dll" also
+		// signs the Visual C++ runtime beside them, as it does Electron's DLLs; a negative pattern could not exempt it, as
+		// a positive match wins.
 		signExts: [".node", ".dll"],
 		// The default, kept explicit: app-update.yml then names azureSignOptions.publisherName, and electron-updater
 		// installs only an update signed by that publisher.
