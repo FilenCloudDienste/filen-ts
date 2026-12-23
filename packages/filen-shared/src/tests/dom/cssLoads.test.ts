@@ -69,7 +69,9 @@ describe("css loads", () => {
 		"a{background:url('https://x.test/a.png')}",
 		"a{background:image-set('a.png' 1x)}",
 		"@import 'a.css';",
-		"@font-face{font-family:x}",
+		"@font-face{font-family:x;src:url(https://x.test/a.woff)}",
+		"@font-face{font-family:x;src:url(data:font/woff2;base64,AAAA)}",
+		"@font-face{font-family:x;src:src('a.woff')}",
 		"a{background:url(a b)}",
 		'a{content:"x\n}',
 		"a{background:url(cid:other)}",
@@ -79,12 +81,16 @@ describe("css loads", () => {
 		expect(loads(css)).toBe(true)
 	})
 
-	it.each(["a{color:red}", "a{background:url(data:image/png;base64,AAAA)}", "a{background:url(cid:part)}", 'a{content:"url(x)"}'])(
-		"judges %j as inert",
-		css => {
-			expect(loads(css)).toBe(false)
-		}
-	)
+	it.each([
+		"a{color:red}",
+		"a{background:url(data:image/png;base64,AAAA)}",
+		"a{background:url(cid:part)}",
+		'a{content:"url(x)"}',
+		"@font-face{font-family:x}",
+		"@font-face{font-family:x;src:local(Calibri)}"
+	])("judges %j as inert", css => {
+		expect(loads(css)).toBe(false)
+	})
 
 	it("splits rules at the top level and declarations at semicolons outside blocks", () => {
 		expect(keptCss("a{b:c}@media x{d{e:url(https://e.vil/x)}}g{h:i}", "sheet", resolve)).toEqual({ css: "a{b:c}g{h:i}", dropped: 1 })
@@ -183,7 +189,7 @@ describe("css loads against a reference tokenizer", () => {
 
 					break
 				case TokenType.AtKeyword:
-					if (token[4].value.toLowerCase() === "import" || token[4].value.toLowerCase() === "font-face") return true
+					if (token[4].value.toLowerCase() === "import") return true
 
 					break
 				case TokenType.Function: {

@@ -48,6 +48,58 @@ describe("sanitizeEmailHtml", () => {
 		expect(result.remoteBlocked).toBe(0)
 	})
 
+	// Mail clients wrap a style element's CSS in an HTML comment, and DOMPurify removes a style element that holds "<!--".
+	it("keeps a style element whose CSS is wrapped in a comment, as Outlook on the web writes it", () => {
+		const { doc, remoteBlocked } = sanitized(
+			'<html><head><style type="text/css" style="display:none;"><!-- P {margin-top:0;margin-bottom:0;} --></style></head>' +
+				'<body dir="ltr"><p>Hi</p></body></html>'
+		)
+
+		expect(doc.querySelector("style")?.textContent.trim()).toBe("P {margin-top:0;margin-bottom:0;} -->")
+		expect(remoteBlocked).toBe(0)
+	})
+
+	it("keeps the rules of an Outlook desktop head and counts none of its @font-face rules without a source", () => {
+		const { doc, remoteBlocked } = sanitized(
+			"<html><head><style><!--\r\n/* Font Definitions */\r\n" +
+				'@font-face\r\n\t{font-family:"Cambria Math";\r\n\tpanose-1:2 4 5 3 5 4 6 3 2 4;}\r\n' +
+				"@font-face\r\n\t{font-family:Calibri;\r\n\tpanose-1:2 15 5 2 2 2 4 3 2 4;}\r\n" +
+				"/* Style Definitions */\r\np.MsoNormal, li.MsoNormal, div.MsoNormal\r\n\t{margin:0cm;\r\n\tfont-size:11.0pt;}\r\n" +
+				'@page WordSection1\r\n\t{size:612.0pt 792.0pt;}\r\n--></style></head><body><p class="MsoNormal">Hi</p></body></html>'
+		)
+		const css = doc.querySelector("style")?.textContent ?? ""
+
+		expect(css).toContain("p.MsoNormal, li.MsoNormal, div.MsoNormal\n\t{margin:0cm;\n\tfont-size:11.0pt;}")
+		expect(css).toContain("@page WordSection1")
+		expect(css).not.toContain("<!--")
+		expect(remoteBlocked).toBe(0)
+	})
+
+	it("drops and counts only the @font-face rule with a remote source in a comment-wrapped sheet", () => {
+		const { html, remoteBlocked } = sanitized(
+			"<style><!-- @font-face{font-family:A} @font-face{font-family:B;src:url(https://e.vil/b.woff)} p{margin:0} --></style>"
+		)
+
+		expect(html).toContain("@font-face{font-family:A}")
+		expect(html).toContain("p{margin:0}")
+		expect(html).not.toContain("e.vil")
+		expect(remoteBlocked).toBe(1)
+	})
+
+	// "-->" can also be a string's text or a class name's end before a child combinator.
+	it.each(['a::after{content:"-->"}', ".b--mod-->p{color:red}"])("keeps the --> in %s", css => {
+		const { doc, remoteBlocked } = sanitized(`<style>${css}</style>`)
+
+		expect(doc.querySelector("style")?.textContent).toBe(css)
+		expect(remoteBlocked).toBe(0)
+	})
+
+	// Judged as it is kept, a space where each "<!--" was: nothing joins into a url or re-forms into another.
+	it("joins nothing around a comment opener it takes out of a style element", () => {
+		expect(sanitized("<style>p{background:u<!--rl(https://e.vil/c)}</style>").html).toContain("p{background:u rl(https://e.vil/c)}")
+		expect(sanitized("<style><!<!----p{margin:0}</style>").html).not.toContain("<!--")
+	})
+
 	it("drops what runs, submits, embeds or redirects", () => {
 		const { doc } = sanitized(
 			'<meta http-equiv="refresh" content="0;url=https://x.y"><base href="https://x.y/"><link rel="stylesheet" href="https://x.y/a.css">' +
@@ -143,6 +195,7 @@ describe("sanitizeEmailHtml", () => {
 		["a url after a number's dot in an SVG style", "<svg><style>a{x:1.url(/*)}rect{fill:url(https://e.vil/s#g)}b{y:*/}</style></svg>"],
 		// "<!--" is a token of its own: the url after it is a url token, the comment opener inside it.
 		["a url after <!--", "<style>p{x:<!--url(/*)}q{background-image:url(https://e.vil/c)}r{y:*/}</style>"],
+		["a comment marker around another", "<style><!<!----p{background:url(https://e.vil/c)}</style>"],
 		["a url after <!-- in a style attribute", '<q style="x:&lt;!--url(/*);background-image:url(https://e.vil/q);y:*/)">x</q>']
 	])("refuses %s", (_, html) => {
 		const result = sanitized(html)

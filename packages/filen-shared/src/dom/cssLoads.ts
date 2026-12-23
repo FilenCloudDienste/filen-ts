@@ -385,7 +385,8 @@ const LOADING_FUNCTIONS: ReadonlySet<string> = new Set([
 	"element",
 	"-moz-element"
 ])
-const LOADING_AT_RULES: ReadonlySet<string> = new Set(["import", "font-face"])
+// @font-face loads only through a url() or src() in it, each judged on its own: mail clients write it without a source.
+const LOADING_AT_RULES: ReadonlySet<string> = new Set(["import"])
 
 // A data: URL that is one clean token: an image type, parameters, and a payload of URL-safe characters only.
 const CLEAN_DATA_IMAGE = /^data:image\/[a-z0-9.+-]+(?:;[a-z0-9-]+=[a-z0-9.+-]+)*(?:;base64)?,[a-z0-9+/=%._~!$&*,;:@-]*$/i

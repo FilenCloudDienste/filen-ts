@@ -71,9 +71,10 @@ export interface SheetClipboardPurifier {
 	removed: unknown[]
 }
 
-// A style element's content as Excel writes it, inside an HTML comment (for browsers without CSS): DOMPurify drops an
-// element whose content holds a comment's end, so the markers go first. The rules are the same without them. A scan, not
-// one regex over the whole element: a lazy body retried from every unclosed opening is quadratic in the paste's length.
+// A style element's content as Excel writes it, inside an HTML comment (for browsers without CSS): DOMPurify drops a
+// style element whose content holds a comment's start, so the markers go first. The rules are the same without them. A
+// scan, not one regex over the whole element: a lazy body retried from every unclosed opening is quadratic in the
+// paste's length.
 const STYLE_OPEN = /<style\b/giu
 const STYLE_CLOSE = /<\/style\s*>/giu
 const COMMENT_MARKERS = /<!--|-->/gu

@@ -6,8 +6,9 @@
 // submits or redirects. Nothing remote may load: every URL attribute that does not point at the message's own parts
 // (cid:, resolved to a local URL) or an inline image (data:image/), and every CSS rule, declaration or attribute value
 // (SVG presentation attributes included) that could load anything else, is removed and counted. CSS is never
-// rewritten: it is judged on its escapes decoded, and kept byte for byte or dropped whole. The frame's own Content
-// Security Policy is the guarantee; this keeps the count honest and the console free of refused loads.
+// rewritten: once the "<!--" in a style element are gone, it is judged on its escapes decoded, and kept byte for byte
+// or dropped whole. The frame's own Content Security Policy is the guarantee; this keeps the count honest and the
+// console free of refused loads.
 //
 // Links never stay links: a kept one's address moves to data-filen-href (normalized, http(s) and mailto only), so the
 // frame can never navigate, and the host opens it through its own gate. They are also returned, once each, labelled
@@ -274,7 +275,9 @@ export function createEmailHtmlSanitizer(
 
 	purifier.addHook("uponSanitizeElement", node => {
 		if (current !== null && node.nodeName.toLowerCase() === "style" && node.textContent !== null) {
-			node.textContent = cleanCss(node.textContent, "sheet", current)
+			// DOMPurify removes a style element that holds "<!--", which mail clients put around its CSS. It goes before the
+			// judge, so what is kept is what was judged; a space for each, so nothing joins. CSS itself ignores the "-->".
+			node.textContent = cleanCss(node.textContent.replaceAll("<!--", " "), "sheet", current)
 		}
 	})
 	purifier.addHook("afterSanitizeAttributes", node => {
