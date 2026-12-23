@@ -268,4 +268,18 @@ describe("Needs attention", () => {
 		// The host also follows main's open copies.
 		expect(openInApp.onEvents).toHaveBeenCalledOnce()
 	})
+
+	it.each<{ target: DesktopNotificationTarget; opens: unknown }>([
+		{ target: { kind: "chat", chat: "c1" }, opens: { to: "/chats/$uuid", params: { uuid: "c1" } } },
+		{ target: { kind: "contactRequests" }, opens: { to: "/contacts/$section", params: { section: "requests" } } },
+		{ target: { kind: "mounts", role: "drive" }, opens: { to: "/mounts/$role", params: { role: "drive" } } },
+		{ target: { kind: "sync" }, opens: { to: "/sync" } }
+	])("the click on a $target.kind notification opens its page", ({ target, opens }) => {
+		render(<DesktopHost />)
+
+		const [callback] = app.onOpenNotification.mock.calls.at(-1) ?? []
+
+		callback?.(target)
+		expect(navigate).toHaveBeenCalledExactlyOnceWith(opens)
+	})
 })

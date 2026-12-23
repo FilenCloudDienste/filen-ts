@@ -1,3 +1,5 @@
+import { errorCode } from "./atomicFile.ts"
+
 // Windows has no badge count; the taskbar button takes an overlay icon instead. A plain anti-aliased dot, drawn once,
 // avoids rendering numbers: the count goes in the overlay's accessible description.
 export const BADGE_DOT_SIZE = 16
@@ -23,4 +25,38 @@ export function badgeDotBitmap(size: number = BADGE_DOT_SIZE): Buffer {
 	}
 
 	return bitmap
+}
+
+export interface Badge {
+	set(count: number): void
+	// Shows the count held again, where the OS forgot it.
+	apply(): void
+	// Signed out: nothing is unread. Never throws, so the sign-out goes on.
+	clear(): void
+}
+
+// The unread count for the app's lifetime: it outlives the page and its window while the user stays signed in.
+export function createBadge(show: (count: number) => void, warn: (message: string) => void): Badge {
+	let shown = 0
+
+	function set(count: number): void {
+		if (count !== shown) {
+			shown = count
+			show(count)
+		}
+	}
+
+	return {
+		set,
+		apply: () => {
+			show(shown)
+		},
+		clear: () => {
+			try {
+				set(0)
+			} catch (error) {
+				warn(`unread badge not cleared: ${errorCode(error)}`)
+			}
+		}
+	}
 }

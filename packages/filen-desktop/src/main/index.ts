@@ -25,6 +25,7 @@ import {
 	screen,
 	session,
 	shell,
+	systemPreferences,
 	Tray,
 	utilityProcess,
 	webContents,
@@ -63,9 +64,19 @@ import { type AppLock, inactivityLock, loadAppLock } from "./appLock.ts"
 import { registerAssistantIpc } from "./assistant/ipc.ts"
 import { createAssistantService } from "./assistant/service.ts"
 import { atomicFile, codedError, errorCode, errorMessage, readStoreFile, type StoreFileRead, writeAtomicSync } from "./atomicFile.ts"
-import { autostartFile, setAutostart } from "./autostart.ts"
-import { BUSY_CONFIRM_PROCEED, busyConfirmOptions, openCopiesSignOutOptions, SIGN_OUT_ANYWAY } from "./confirmDialogs.ts"
-import { BADGE_DOT_SIZE, badgeDotBitmap } from "./badge.ts"
+import { runningAppImage } from "./appImage.ts"
+import { autostartFile, repairAutostart, setAutostart } from "./autostart.ts"
+import {
+	BUSY_CONFIRM_PROCEED,
+	busyConfirmOptions,
+	lastRoleOffOptions,
+	openCopiesSignOutOptions,
+	PARKED_SIGN_OUT,
+	parkedSignOutOptions,
+	SIGN_OUT_ANYWAY,
+	TURN_OFF_ANYWAY
+} from "./confirmDialogs.ts"
+import { BADGE_DOT_SIZE, badgeDotBitmap, createBadge } from "./badge.ts"
 import { parseHeaders } from "./headers.ts"
 import { createFileLog } from "./fileLog.ts"
 import { createDragOutAddon, type DragOutAddonMac } from "./dragOut/addon.ts"
@@ -159,7 +170,7 @@ import { endLegacyDriveRclone } from "./mounts/legacyRclone.ts"
 import { configuredMountPoints } from "./mounts/mountPoint.ts"
 import { bakedRcloneSha256, rclonePaths } from "./mounts/rclonePath.ts"
 import { createMountsService } from "./mounts/service.ts"
-import { loadMountsStore, type MountsStore } from "./mounts/store.ts"
+import { enabledRoles, loadMountsStore, type MountsStore } from "./mounts/store.ts"
 import { ensureCertificate } from "./mounts/tls.ts"
 import { anyDemand, createNativeSupervisor, notificationsDemand } from "./native/supervisor.ts"
 import { registerOfflineIpc } from "./offline/ipc.ts"
@@ -175,9 +186,10 @@ import { createNetworkNudge, createNetworkState } from "./networkNudge.ts"
 import { notificationOpens, notificationsConfig, notificationTag, showsNotification } from "./chatNotifications.ts"
 import { createForegroundRendering } from "./foregroundRendering.ts"
 import { classifyNavigation, isTrustedSender } from "./navigation.ts"
-import { isPermissionAllowed } from "./permissions.ts"
+import { type AlertTarget, createNotifier, mountsAlertOpens, syncAlertOpens } from "./notifications.ts"
+import { answerPermissionRequest, isPermissionAllowed } from "./permissions.ts"
 import { DEFAULT_PREFS, loadPrefs, nativeSpeedOf, prefsPatchSchema, type PrefsStore, transfersFilesAtOnce } from "./prefs.ts"
-import { type HostProxy, PROXY_RESOLVE_WAIT_MS, resolveHostProxy } from "./proxy.ts"
+import { createProxyRecheck, type HostProxy, PROXY_RESOLVE_WAIT_MS, resolveHostProxy } from "./proxy.ts"
 import { createSwBypassLog, registerAppProtocol, registerDevProxy } from "./serve.ts"
 import {
 	type BusyState,
@@ -203,6 +215,7 @@ import {
 } from "./signOut.ts"
 import { parseSessionBlob } from "@filen/shared/session"
 import {
+	createRevocation,
 	createSessionVault,
 	isSessionBlob,
 	lazyCipher,
@@ -213,7 +226,7 @@ import {
 } from "./sessionVault.ts"
 import { registerSyncIpc } from "./sync/ipc.ts"
 import { createRootTokens, overlaps, realOrBelowParent } from "./sync/localRoot.ts"
-import { createSyncService } from "./sync/service.ts"
+import { createSyncService, type SyncPairs } from "./sync/service.ts"
 import { readLegacyIgnorer, retireLegacySyncState } from "./sync/legacyState.ts"
 import { heldRemotes, loadSyncStore, type SyncStore } from "./sync/store.ts"
 import {
@@ -230,7 +243,7 @@ import {
 import { registerTransfersIpc } from "./transfers/ipc.ts"
 import { createStagingJournal } from "./transfers/journal.ts"
 import { createTransfersService, localPlatformOf } from "./transfers/service.ts"
-import { startUpdater, testInstallMode, testUpdateFeed, type Updater, type UpdaterEngine } from "./updater.ts"
+import { canSelfUpdate, startUpdater, testInstallMode, testUpdateFeed, type Updater, type UpdaterEngine } from "./updater.ts"
 import { parseUpdateReminder, reminderDue, UPDATE_REMINDER_FILE, type UpdateReminderRecord, windowInUse } from "./updateReminder.ts"
 import { drawsOwnBorder, initialColors, titleBarOverlayOf, titleBarStyleSchema, trafficLightPosition, windowOptions } from "./window.ts"
 import {
@@ -386,6 +399,7 @@ const vaultCipher = lazyCipher(async () => {
 })
 const sessionVaultPath = path.join(app.getPath("userData"), "session.vault")
 const sessionVault = createSessionVault(vaultCipher, atomicFile(sessionVaultPath), warn)
+const revocation = createRevocation(sessionVault)
 
 // Read before ready; the window and every pref-dependent decision come after ready, once this has settled.
 const prefsLoading = loadPrefs(atomicFile(path.join(app.getPath("userData"), "prefs.json")), warn)
@@ -507,6 +521,8 @@ let profileWipe: ProfileOutcome = { result: "not-due" }
 
 // What a sign-out left is deleted once this instance holds the single-instance lock, before ready.
 const signOutResumed = Promise.withResolvers<void>()
+// Settled once the staging files an earlier run left are swept; no host starts new downloads beside the sweep.
+const stagingSwept = Promise.withResolvers<void>()
 // Read from before ready like the prefs (decrypting waits for ready), once what a sign-out left is gone; no window is
 // created before it has settled, and neither the sync nor the mounts stores are read before.
 const appLockLoading = signOutResumed.promise.then(() => loadAppLock(atomicFile(lockFilePath), vaultCipher, warn))
@@ -747,9 +763,20 @@ const fuseContext: FuseContext = {
 }
 const { fuseInstaller } = fuseContext
 
-// Resolved once the app is ready; the host's first start waits for it, and the rclone it starts inherits its
+// Resolved once the app is ready and asked again for each start of the host; the rclone it starts inherits its
 // environment.
 let hostProxy: HostProxy | null = null
+// What the last host was started with.
+let hostEnv: NodeJS.ProcessEnv | null = null
+// After a wake or the network's return: a host started with another proxy than the network has now is restarted.
+const recheckProxy = createProxyRecheck({
+	proxy: () => hostProxy,
+	isOnline: () => net.isOnline(),
+	hostEnv: () => (nativeSupervisor.active() ? hostEnv : null),
+	restart: due => {
+		nativeSupervisor.restart("proxy changed", due)
+	}
+})
 
 // Lazy closures: the supervisor and the Cloud Files addon are declared below. The one network state feeds both the
 // native host and a running Cloud Files helper.
@@ -762,6 +789,7 @@ const networkNudge = createNetworkNudge({
 	nudge: () => {
 		nativeSupervisor.reconnectSocket()
 		openInAppService.networkBack()
+		recheckProxy()
 	},
 	setOnline: networkState.set
 })
@@ -773,15 +801,26 @@ function watchNetwork(): void {
 }
 
 const nativeSupervisor = createNativeSupervisor({
-	cleared: () => signOutResumed.promise,
-	fork: () =>
-		utilityProcess.fork(path.join(import.meta.dirname, "native.js"), [], {
+	cleared: () => Promise.all([signOutResumed.promise, stagingSwept.promise]).then(() => undefined),
+	fork: () => {
+		hostEnv = hostProxy?.env() ?? process.env
+
+		// Started without a proxy the network had, whose return is watched for, or before the resolver answered.
+		if (hostProxy?.lostProxy() === true || hostProxy?.unanswered() === true) {
+			recheckProxy()
+		}
+
+		return utilityProcess.fork(path.join(import.meta.dirname, "native.js"), [], {
 			serviceName: "Filen Helper",
 			stdio: "pipe",
-			env: hostProxy?.env() ?? process.env
-		}),
-	forkReady: () => hostProxy?.ready ?? Promise.resolve(),
-	vault: sessionVault,
+			env: hostEnv
+		})
+	},
+	// Offline keeps the last answer: a PAC script out of reach would answer DIRECT. The network's return asks again.
+	forkReady: async () => {
+		await (net.isOnline() ? hostProxy?.refresh() : hostProxy?.ready)
+	},
+	vault: { get: () => sessionVault.get(), clear: () => revocation.clear() },
 	addonPath: () => addonPath(nativeFiles),
 	macAddonPath: () => macAddonPath(nativeFiles),
 	dirFor: engineDir,
@@ -851,6 +890,14 @@ const nativeSupervisor = createNativeSupervisor({
 			syncRunning = false
 		}
 
+		if (state.state === "failed") {
+			readStoppedMounts().catch((error: unknown) => {
+				warn(`mounts: the settings of a failed host were not read: ${errorCode(error)}`)
+			})
+		} else {
+			stoppedMounts = null
+		}
+
 		syncService.hostChanged(state)
 		mountsService.hostChanged(state)
 		transfersService.hostChanged(state, nativeSupervisor.generation())
@@ -903,6 +950,7 @@ const transfersJournal = createStagingJournal({
 	schedule: run => {
 		setImmediate(run)
 	},
+	setTimer: (run, ms) => startTimer(run, ms, { unref: true }),
 	log: { warn }
 })
 
@@ -983,38 +1031,40 @@ const openInAppJournal = deferredJournal(
 	{ warn }
 )
 
-const openInAppAlertsShown = new Set<Notification>()
+// Every notification main shows goes through it.
+const notifier = createNotifier({
+	platform: PLATFORM,
+	supported: () => Notification.isSupported(),
+	sound: () => currentPrefs().notificationSound,
+	create: options => new Notification(options)
+})
 
 // Edits that need the user: always told, with or without a window.
 function notifyOpenInApp(title: string, body: string, onClick: () => void): void {
-	if (!Notification.isSupported()) {
-		return
-	}
-
-	const shown = new Notification({ title, body, silent: !currentPrefs().notificationSound })
-
-	openInAppAlertsShown.add(shown)
-	shown.on("click", () => {
-		openInAppAlertsShown.delete(shown)
-		onClick()
-	})
-	shown.on("close", () => {
-		openInAppAlertsShown.delete(shown)
-	})
-	shown.show()
+	notifier.notify({ title, body, onClick })
 }
 
 // A sign-out moved edits not saved to Filen into Downloads: always told; without notifications the directory opens.
 function notifyOpenCopiesMoved(dir: string): void {
-	if (!Notification.isSupported()) {
+	const open = () => {
 		void shell.openPath(dir)
-
-		return
 	}
 
-	notifyOpenInApp("Filen", shellText("shellOpenInAppMovedToDownloads"), () => {
-		void shell.openPath(dir)
-	})
+	if (!notifier.notify({ title: "Filen", body: shellText("shellOpenInAppMovedToDownloads"), onClick: open })) {
+		open()
+	}
+}
+
+// A sign-out could not move the unsaved edits of `count` copies, `target` among them: always told; without notifications
+// its directory opens.
+function notifyOpenCopiesKept(count: number, target: string): void {
+	const reveal = () => {
+		shell.showItemInFolder(target)
+	}
+
+	if (!notifier.notify({ title: "Filen", body: shellPlural("shellOpenInAppKept", count), onClick: reveal })) {
+		reveal()
+	}
 }
 
 async function confirmOpenCopiesSignOut(unsynced: number): Promise<boolean> {
@@ -1099,7 +1149,8 @@ const openInAppService = createOpenInAppService({
 						() => true,
 						(error: unknown) => errorCode(error) !== "ENOENT"
 					)
-			}
+			},
+			{ warn }
 		),
 	user: async () => (await nativeSupervisor.user())?.userId ?? null,
 	shell: { showItemInFolder: target => shell.showItemInFolder(target) },
@@ -1117,6 +1168,7 @@ const openInAppService = createOpenInAppService({
 		plural: shellPlural
 	}),
 	notifyMoved: notifyOpenCopiesMoved,
+	notifyKept: notifyOpenCopiesKept,
 	demandChanged: () => {
 		nativeSupervisor.ensure("open-in-app")
 	},
@@ -1261,6 +1313,10 @@ const syncService = createSyncService({
 		syncHeld = held
 		applyTray()
 	},
+	onPairs: pairs => {
+		syncPairs = pairs
+		applyTray()
+	},
 	now: Date.now,
 	log: { info, warn }
 })
@@ -1278,6 +1334,20 @@ async function confirmMountsSignOut(pending: number): Promise<boolean> {
 	const { response } = await messageBoxOn(mainWindow, options)
 
 	return response === 1
+}
+
+// Files the drive left on this device when the last role that uploads them went ask before a sign-out too.
+async function confirmParkedMountsSignOut(parked: number): Promise<boolean> {
+	const { response } = await messageBoxOn(mainWindow, parkedSignOutOptions(parked))
+
+	return response === PARKED_SIGN_OUT
+}
+
+// Switching off the last role that uploads stops the drive's uploads until one is on again.
+async function confirmLastRoleOff(waiting: number): Promise<boolean> {
+	const { response } = await messageBoxOn(mainWindow, lastRoleOffOptions(waiting))
+
+	return response === TURN_OFF_ANYWAY
 }
 
 // Windows: edits in the Filen in File Explorer root not uploaded yet ask before a sign-out, which keeps them aside once
@@ -1362,6 +1432,8 @@ const mountsService = createMountsService({
 		showOpenDialog,
 		mountPointContext,
 		confirmSignOut: confirmMountsSignOut,
+		confirmParkedSignOut: confirmParkedMountsSignOut,
+		confirmLastRoleOff,
 		confirmOpenCopies: () => openInAppService.confirmSignOut(),
 		...(PLATFORM === "win32" ? { confirmFileProviderSignOut: confirmCloudFilesSignOut } : {})
 	},
@@ -1413,80 +1485,49 @@ const fileProviderStore = createFileProviderStore(
 
 let cloudFiles: CloudFilesAddon | null = null
 
-// The kept notifications shown, held until clicked or closed: one reply may report several, and a notification
-// nothing holds may be collected with its click handler.
-const cloudFilesKeptNotifications = new Set<Notification>()
-
 // Items an unregister kept, renamed aside: always told, as they are the user's only copy of those changes. Without
 // notifications, the folder they are in is opened instead, as the helper forgets a report once main read it.
 function notifyCloudFilesKept(kept: { count: number; path: string }): void {
-	if (!Notification.isSupported()) {
-		warn("cloud-files: notifications are not supported; opening where the kept items are")
+	const open = () => {
 		void shell.openPath(kept.path)
-
-		return
 	}
 
-	const shown = new Notification({ title: "Filen", body: shellPlural("shellCloudFilesKept", kept.count) })
-
-	cloudFilesKeptNotifications.add(shown)
-	shown.on("click", () => {
-		cloudFilesKeptNotifications.delete(shown)
-		void shell.openPath(kept.path)
-	})
-	shown.on("close", () => {
-		cloudFilesKeptNotifications.delete(shown)
-	})
-	shown.show()
+	if (!notifier.notify({ title: "Filen", body: shellPlural("shellCloudFilesKept", kept.count), onClick: open })) {
+		warn("cloud-files: notifications are not supported; opening where the kept items are")
+		open()
+	}
 }
 
 // A switch-off the helper held back, as it would delete changed files not downloaded yet: told, as the user expects
 // Filen in File Explorer gone.
 function notifyCloudFilesHeld(): void {
-	if (!Notification.isSupported()) {
+	if (!notifier.notify({ title: "Filen", body: shellText("shellCloudFilesSwitchOffHeld") })) {
 		warn("cloud-files: notifications are not supported; the held switch-off is not told")
-
-		return
 	}
-
-	const shown = new Notification({ title: "Filen", body: shellText("shellCloudFilesSwitchOffHeld") })
-
-	cloudFilesKeptNotifications.add(shown)
-	shown.on("close", () => {
-		cloudFilesKeptNotifications.delete(shown)
-	})
-	shown.on("click", () => {
-		cloudFilesKeptNotifications.delete(shown)
-	})
-	shown.show()
 }
 
 // Conflict copies and kept items in the served root, as the addon gathers them: told, a click opens the Filen
 // directory. Without notifications they are in the log's counts only.
 function notifyCloudFilesNoticed(notice: CloudFilesNotice): void {
-	if (!Notification.isSupported()) {
-		warn("cloud-files: notifications are not supported; conflict copies and kept items are not told")
-
-		return
-	}
-
 	const bodies = [
 		...(notice.conflicts > 0 ? [shellPlural("shellCloudFilesConflicts", notice.conflicts)] : []),
 		...(notice.kept > 0 ? [shellPlural("shellCloudFilesKeptLocal", notice.kept)] : [])
 	]
 
 	for (const body of bodies) {
-		const shown = new Notification({ title: "Filen", body })
+		const told = notifier.notify({
+			title: "Filen",
+			body,
+			onClick: () => {
+				void shell.openPath(cloudFilesPaths.root)
+			}
+		})
 
-		cloudFilesKeptNotifications.add(shown)
-		shown.on("click", () => {
-			cloudFilesKeptNotifications.delete(shown)
-			void shell.openPath(cloudFilesPaths.root)
-		})
-		shown.on("close", () => {
-			cloudFilesKeptNotifications.delete(shown)
-		})
-		shown.show()
+		if (!told) {
+			warn("cloud-files: notifications are not supported; conflict copies and kept items are not told")
+
+			return
+		}
 	}
 }
 
@@ -1628,6 +1669,7 @@ let lastPageUrl: string | null = null
 
 function signOut(userId: string | null): Promise<void> {
 	lastPageUrl = null
+	badge.clear()
 
 	return signOutFlow.signOut(userId)
 }
@@ -2171,23 +2213,22 @@ function confirmUnload(window: BrowserWindow | null, action: string, detail = sh
 	return messageBoxSyncOn(window, options) === BUSY_CONFIRM_PROCEED
 }
 
-let badgeCount = 0
 let badgeDot: NativeImage | null = null
 
-function applyBadge(): void {
+const badge = createBadge(count => {
 	if (PLATFORM !== "win32") {
 		// Linux shows it only in launchers that support the Unity count.
-		app.setBadgeCount(badgeCount)
+		app.setBadgeCount(count)
 
 		return
 	}
 
-	if (badgeCount > 0) {
+	if (count > 0) {
 		badgeDot ??= nativeImage.createFromBitmap(badgeDotBitmap(), { width: BADGE_DOT_SIZE, height: BADGE_DOT_SIZE })
 	}
 
-	mainWindow?.setOverlayIcon(badgeCount > 0 ? badgeDot : null, badgeCount > 0 ? shellPlural("shellBadgeUnread", badgeCount) : "")
-}
+	mainWindow?.setOverlayIcon(count > 0 ? badgeDot : null, count > 0 ? shellPlural("shellBadgeUnread", count) : "")
+}, warn)
 
 // The main window as a log line says it: none, or visible, minimized or hidden.
 function windowState(window: BrowserWindow | null): string {
@@ -2396,7 +2437,6 @@ function createWindow(): void {
 		}
 
 		window.show()
-		applyBadge()
 	})
 
 	window.on("close", event => {
@@ -2430,8 +2470,18 @@ function createWindow(): void {
 		scheduleIdleDestroy()
 		lockInactivity.check()
 		maybeRemind()
+		badge.apply()
 	})
 	window.on("focus", maybeRemind)
+
+	// The taskbar button takes no overlay while the window is hidden and comes back without one; Windows may add it only
+	// after "show".
+	if (PLATFORM === "win32") {
+		window.on("focus", () => {
+			badge.apply()
+		})
+	}
+
 	window.on("restore", () => {
 		lockInactivity.check()
 	})
@@ -2518,6 +2568,7 @@ function applyMenu(): void {
 						transport: mediaTransport,
 						smoothTransitions,
 						assistantHidden,
+						locked: isLocked(),
 						onAction: action => {
 							if (TRANSPORT_ACTIONS.has(action)) {
 								runTransportAction(action)
@@ -2552,9 +2603,10 @@ let syncAggregate: NativeAggregate = "idle"
 // A pass runs or waits to in any pair, which the aggregate hides behind attention, offline or idle.
 let syncRunning = false
 let syncHeld = false
+let syncPairs: SyncPairs | null = null
+// What a failed host no longer runs: its user's mounts, and whether the previous app's still wait to be taken over.
+let stoppedMounts: { store: MountsStore; legacy: boolean } | null = null
 let trayView: TrayView = INITIAL_TRAY_VIEW
-// Held so it is not collected before it is clicked.
-let notification: Notification | null = null
 // A pair to open once the page has loaded.
 let pendingOpenPair: string | null = null
 // Windows: a File Explorer command's dialog to open once the page has loaded.
@@ -2597,10 +2649,8 @@ function openSyncPair(pairId: string): void {
 	}
 }
 
-// A clicked chat or contact notification's target, to open once the page has loaded.
+// A clicked notification's target, to open once the page has loaded.
 let pendingNotificationTarget: DesktopNotificationTarget | null = null
-// The chat and contact notifications shown, by tag; held so they are not collected before they are clicked.
-const chatNotificationsShown = new Map<string, Notification>()
 // Whether the host was last told to raise any: a change is a change of demand.
 let notificationsWanted: boolean | null = null
 
@@ -2630,73 +2680,86 @@ function openNotificationTarget(target: DesktopNotificationTarget): void {
 // A chat message or contact request the host raised, as the page showed them: only while the user is elsewhere, with
 // that kind's pref on and the app unlocked; one per chat or request, replacing the one before.
 function showChatNotification(message: Extract<FromNative, { t: "notification" }>): void {
-	const prefs = currentPrefs()
-
-	if (!showsNotification(message.target, prefs, isLocked(), BrowserWindow.getFocusedWindow() !== null) || !Notification.isSupported()) {
+	if (!showsNotification(message.target, currentPrefs(), isLocked(), BrowserWindow.getFocusedWindow() !== null)) {
 		return
 	}
 
-	const tag = notificationTag(message.target)
 	const opens = notificationOpens(message.target)
-	const shown = new Notification({ title: message.title, body: message.body, silent: !prefs.notificationSound })
-	const forget = () => {
-		if (chatNotificationsShown.get(tag) === shown) {
-			chatNotificationsShown.delete(tag)
-		}
-	}
 
-	chatNotificationsShown.get(tag)?.close()
-	chatNotificationsShown.set(tag, shown)
-	shown.on("click", () => {
-		forget()
-		showWindow()
-		openNotificationTarget(opens)
+	notifier.notify({
+		title: message.title,
+		body: message.body,
+		tag: notificationTag(message.target),
+		onClick: () => {
+			showWindow()
+			openNotificationTarget(opens)
+		}
 	})
-	shown.on("close", forget)
-	shown.show()
 }
 
 // Sync and mount alerts, only while the user is elsewhere and wants them.
-function notify(body: string, onClick: () => void): void {
-	const { syncNotifications, notificationSound } = currentPrefs()
-
-	if (!syncNotifications || BrowserWindow.getFocusedWindow() !== null || !Notification.isSupported()) {
+function notifyAlert(body: string, opens: AlertTarget): void {
+	if (!currentPrefs().syncNotifications || BrowserWindow.getFocusedWindow() !== null) {
 		return
 	}
 
-	notification = new Notification({ title: "Filen", body, silent: !notificationSound })
-	notification.on("click", () => {
-		notification = null
-		showWindow()
-		onClick()
-	})
-	notification.show()
-}
+	notifier.notify({
+		title: "Filen",
+		body,
+		onClick: () => {
+			showWindow()
 
-// The click opens the pair that asked last.
-function notifySyncAttention(host: DesktopSyncHostState): void {
-	const pairId = host.state === "failed" ? null : trayView.attentionPair
-
-	notify(shellText(host.state === "failed" ? "shellNotifySyncStopped" : "shellNotifySyncAttention"), () => {
-		if (pairId !== null) {
-			openSyncPair(pairId)
+			if (opens.kind === "syncPair") {
+				openSyncPair(opens.pairId)
+			} else {
+				openNotificationTarget(opens)
+			}
 		}
 	})
 }
 
+function notifySyncAttention(host: DesktopSyncHostState): void {
+	notifyAlert(
+		shellText(host.state === "failed" ? "shellNotifySyncStopped" : "shellNotifySyncAttention"),
+		syncAlertOpens(host, trayView.attentionPair)
+	)
+}
+
 function notifyMountsFailed(roles: readonly DesktopMountsRole[]): void {
-	if (roles.length > 0) {
-		notify(roleFailureMessage(roles), () => undefined)
+	const opens = mountsAlertOpens(roles)
+
+	if (opens !== null) {
+		notifyAlert(roleFailureMessage(roles), opens)
+	}
+}
+
+async function readStoppedMounts(): Promise<void> {
+	const user = await nativeSupervisor.user()
+
+	if (user === null) {
+		return
+	}
+
+	const store = await mountsStoreFor(user.userId)
+	const legacy = await legacyMounts.wanted(user.userId)
+
+	if (nativeSupervisor.state().state === "failed") {
+		stoppedMounts = { store, legacy }
+		applyTray()
 	}
 }
 
 function applyTray(): void {
 	const host = nativeSupervisor.state()
+	const stopped = stoppedMounts === null ? [] : enabledRoles(stoppedMounts.store.get())
 	const update = nextTray(trayView, {
 		syncAggregate,
+		syncRunning,
 		syncHeld,
+		syncPairs,
 		host,
 		mounts: mountsService.trayView(),
+		mountsWanted: stopped.length > 0 || stoppedMounts?.legacy === true,
 		update: updater?.ready() ?? null
 	})
 
@@ -2713,6 +2776,10 @@ function applyTray(): void {
 
 	if (update.notify) {
 		notifySyncAttention(host)
+	}
+
+	if (update.notifyMounts) {
+		notifyAlert(roleFailureMessage(stopped), mountsAlertOpens(stopped) ?? { kind: "mounts", role: "drive" })
 	}
 }
 
@@ -2758,6 +2825,7 @@ function applyTrayMenu(): void {
 			...(trayView.lines.length === 0 ? [] : [{ type: "separator" as const }]),
 			...transportItems(mediaTransport, smoothTransitions).map(({ action, ...item }) => ({
 				...item,
+				enabled: !isLocked(),
 				click: () => {
 					runTransportAction(action)
 				}
@@ -2775,7 +2843,35 @@ function createTray(): void {
 	tray = new Tray(trayImage(trayView.icon))
 	tray.setToolTip(trayTooltip(trayView.lines))
 	applyTrayMenu()
-	tray.on("click", showWindow)
+
+	// macOS opens the menu on the same click.
+	if (PLATFORM !== "darwin") {
+		tray.on("click", showWindow)
+	}
+}
+
+function linuxAutostartFile(): string {
+	return autostartFile(process.env["XDG_CONFIG_HOME"], app.getPath("home"), BUILD.desktopName)
+}
+
+// An AppImage runs from a temporary mount; the image itself is what must start.
+function linuxProgram(): string {
+	return runningAppImage(process.env, process.execPath) ?? process.execPath
+}
+
+// Linux: the autostart entry follows an AppImage that was moved or renamed. Never throws: an update's install calls it.
+function repairLaunchAtLogin(program: string): void {
+	if (!app.isPackaged || PLATFORM !== "linux" || prefs?.get().launchAtLogin !== true) {
+		return
+	}
+
+	try {
+		if (repairAutostart(linuxAutostartFile(), program)) {
+			info("launch at login: the autostart entry named a program that is gone, now this one")
+		}
+	} catch (error) {
+		warn(`launch at login: could not repair the autostart entry: ${errorMessage(error)}`)
+	}
 }
 
 async function applyLaunchAtLogin(enabled: boolean): Promise<void> {
@@ -2787,12 +2883,7 @@ async function applyLaunchAtLogin(enabled: boolean): Promise<void> {
 	}
 
 	if (PLATFORM === "linux") {
-		await setAutostart(
-			autostartFile(process.env["XDG_CONFIG_HOME"], app.getPath("home"), BUILD.desktopName),
-			BUILD.productName,
-			// An AppImage runs from a temporary mount; the image itself is what must start.
-			enabled ? [process.env["APPIMAGE"] ?? process.execPath, HIDDEN_ARG] : null
-		)
+		await setAutostart(linuxAutostartFile(), BUILD.productName, enabled ? [linuxProgram(), HIDDEN_ARG] : null)
 
 		return
 	}
@@ -3044,6 +3135,11 @@ if (!instanceLock.held) {
 		// The page is where chats are muted and contacts blocked: the host reads them again before its next notification.
 		nativeSupervisor.notificationsStale()
 		nativeSupervisor.ensure("focus")
+
+		// Only once the host runs without the lost proxy: before that, asking anew would put off confirming DIRECT.
+		if (hostProxy?.lostProxy() === true && hostEnv === hostProxy.env()) {
+			recheckProxy()
+		}
 	})
 	app.on("activate", showWindow)
 	// Every web contents, including any created later: no <webview>, no new windows and no navigation off the app
@@ -3116,7 +3212,7 @@ if (!instanceLock.held) {
 		})
 	}
 
-	handle(CHANNELS.sessionGet, () => sessionVault.get())
+	handle(CHANNELS.sessionGet, () => revocation.get())
 	handle(CHANNELS.sessionSet, async blob => {
 		if (!isSessionBlob(blob)) {
 			throw new Error("invalid session")
@@ -3129,6 +3225,7 @@ if (!instanceLock.held) {
 		}
 
 		await sessionVault.set(blob)
+		revocation.acknowledge()
 		nativeSupervisor.sessionChanged(blob)
 		void openInAppService.resume(userId)
 		void fileProvider.sessionChanged(blob)
@@ -3144,6 +3241,9 @@ if (!instanceLock.held) {
 		try {
 			await sessionVault.clear()
 		} finally {
+			// The page marked its own sign-out as pending first, so it finishes the wipes. After the clear, so a revocation
+			// meanwhile is acknowledged too.
+			revocation.acknowledge()
 			await signOut(user?.userId ?? null)
 		}
 	})
@@ -3207,6 +3307,7 @@ if (!instanceLock.held) {
 			networkState.set(true)
 			nativeSupervisor.reconnectSocket()
 			openInAppService.networkBack()
+			recheckProxy()
 		}
 	})
 
@@ -3219,12 +3320,11 @@ if (!instanceLock.held) {
 	ipcMain.on(CHANNELS.setBadge, (event, payload: unknown) => {
 		const count = countSchema(payload)
 
-		if (!isTrusted(event.senderFrame) || count instanceof type.errors || count === badgeCount) {
+		if (!isTrusted(event.senderFrame) || count instanceof type.errors) {
 			return
 		}
 
-		badgeCount = count
-		applyBadge()
+		badge.set(count)
 	})
 
 	ipcMain.on(CHANNELS.setUnloadHolds, (event, payload: unknown) => {
@@ -3319,7 +3419,7 @@ if (!instanceLock.held) {
 		applyMenu()
 		applyTray()
 		applyTrayMenu()
-		applyBadge()
+		badge.apply()
 		applyNotifications()
 	})
 
@@ -3490,6 +3590,20 @@ if (!instanceLock.held) {
 		.then(() => {
 			// A build without updates has no feed: its updater never starts.
 			if (app.isPackaged && BUILD.updates) {
+				if (
+					!canSelfUpdate({
+						platform: PLATFORM,
+						appImage: runningAppImage(process.env, process.execPath),
+						resourcesPath: process.resourcesPath,
+						exists: existsSync,
+						read: file => readFileSync(file, "utf8")
+					})
+				) {
+					info("updater: not started, this build cannot install updates")
+
+					return
+				}
+
 				const testFeed = testUpdateFeed(process.env["FILEN_DESKTOP_TEST_UPDATE_FEED"])
 
 				// What the tray and the page last heard: a change of the waiting update may remind.
@@ -3500,6 +3614,9 @@ if (!instanceLock.held) {
 					testFeed,
 					load: async () => {
 						const engine: UpdaterEngine = (await import("electron-updater")).autoUpdater
+
+						// An update that installs on quit renames the AppImage without a relaunch.
+						engine.on("appimage-filename-updated", repairLaunchAtLogin)
 
 						return engine
 					},
@@ -3550,14 +3667,20 @@ if (!instanceLock.held) {
 			appLock = await appLockLoading
 			applyMenu()
 			createTray()
+			// Off the startup path.
+			setImmediate(() => {
+				repairLaunchAtLogin(linuxProgram())
+			})
 
 			const { defaultSession } = session
 
+			const askForMicrophone = process.platform === "darwin" ? () => systemPreferences.askForMediaAccess("microphone") : undefined
+
 			defaultSession.setPermissionRequestHandler((_webContents, permission, callback, details) => {
-				callback(isPermissionAllowed(permission, details.requestingUrl, APP_ORIGIN))
+				answerPermissionRequest(permission, details, APP_ORIGIN, askForMicrophone, callback)
 			})
-			defaultSession.setPermissionCheckHandler((_webContents, permission, requestingOrigin) =>
-				isPermissionAllowed(permission, requestingOrigin, APP_ORIGIN)
+			defaultSession.setPermissionCheckHandler((_webContents, permission, requestingOrigin, details) =>
+				isPermissionAllowed(permission, requestingOrigin, APP_ORIGIN, [details.mediaType])
 			)
 
 			// A sleep stops the inactivity timer; the screen lock is a moment to lock too, under Never as well.
@@ -3618,8 +3741,9 @@ if (!instanceLock.held) {
 			// The migration may have stored a lock-after choice, past the prefs handler.
 			lockInactivity.rearm()
 
-			// What an unclean exit left of downloads in flight, before a host can start new ones beside it.
-			await transfersJournal.sweep()
+			// What an unclean exit left of downloads in flight. The host waits for it (`cleared`), the window does not: a
+			// large tree or a slow share takes long.
+			void transfersJournal.sweep().finally(stagingSwept.resolve)
 			// What an earlier run's drags left (older than an hour, so another instance's live ones stay).
 			void dragTemp.sweep(3_600_000)
 

@@ -14,8 +14,8 @@ import { startNativeTransfersFeed } from "@/features/transfers/lib/nativeTransfe
 import { installDragOut } from "@/features/drive/lib/dragOut"
 import { followUpdateToast } from "@/features/desktop/lib/updateState"
 
-// Desktop-only duties of the authed shell: opening what a clicked chat, contact or open-in-app notification names (the
-// native host raises them, with or without this page), the sync overview, the offline store, the open copies and the
+// Desktop-only duties of the authed shell: opening what a clicked notification names (the shell raises them, with or
+// without this page), the sync overview, the offline store, the open copies and the
 // sign-out after a revoked session, and the daily reminder to restart into a downloaded update. Mounted by appShell
 // only with the desktop bridge. Renders nothing.
 export function DesktopHost(): null {
@@ -80,12 +80,22 @@ export function DesktopHost(): null {
 
 	useEffect(() => {
 		return desktopBridge()?.app.onOpenNotification(target => {
-			if (target.kind === "chat") {
-				void navigate({ to: "/chats/$uuid", params: { uuid: target.chat } })
-			} else if (target.kind === "openInAppAttention") {
-				void navigate({ to: "/transfers", hash: NEEDS_ATTENTION_ID })
-			} else {
-				void navigate({ to: "/contacts/$section", params: { section: "requests" } })
+			switch (target.kind) {
+				case "chat":
+					void navigate({ to: "/chats/$uuid", params: { uuid: target.chat } })
+					break
+				case "contactRequests":
+					void navigate({ to: "/contacts/$section", params: { section: "requests" } })
+					break
+				case "openInAppAttention":
+					void navigate({ to: "/transfers", hash: NEEDS_ATTENTION_ID })
+					break
+				case "mounts":
+					void navigate({ to: "/mounts/$role", params: { role: target.role } })
+					break
+				case "sync":
+					void navigate({ to: "/sync" })
+					break
 			}
 		})
 	}, [navigate])

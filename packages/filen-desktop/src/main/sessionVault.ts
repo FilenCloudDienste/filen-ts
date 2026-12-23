@@ -220,3 +220,39 @@ export function createSessionVault(
 			})
 	}
 }
+
+export interface Revocation {
+	// The page's read of the vault.
+	get(): Promise<SessionRead>
+	// The native host's clear, after the server rejected the session.
+	clear(): Promise<void>
+	// A page signed out or in: its wipe has run, or runs at its next boot.
+	acknowledge(): void
+}
+
+// Remembers a revocation until a page acknowledges it: with no window (or a page not listening yet) nothing wiped what
+// the page stored for that account, so the next page is told to. In memory only: a sign-out no sign-in followed deletes
+// the browser profile at the next launch anyway.
+export function createRevocation(vault: Pick<SessionVault, "get" | "clear">): Revocation {
+	let unheard = false
+
+	return {
+		get: async () => {
+			const read = await vault.get()
+
+			return read.status === "absent" && unheard ? { ...read, revoked: true } : read
+		},
+		clear: async () => {
+			// Already absent: a page signed this session out while the server refused it, and wipes on its own. Set before the
+			// clear, so no page reads a plain absent first.
+			if ((await vault.get()).status !== "absent") {
+				unheard = true
+			}
+
+			await vault.clear()
+		},
+		acknowledge: () => {
+			unheard = false
+		}
+	}
+}

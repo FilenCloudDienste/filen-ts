@@ -37,7 +37,7 @@ import {
 	rememberAppliedTransferConfig
 } from "@/features/settings/lib/transferConfig"
 import { getArchivePreferences, buildArchiveClientConfig, DEFAULT_ARCHIVE_PREFERENCES } from "@/features/settings/lib/archiveConfig"
-import { isDesktopApp } from "@/lib/desktop"
+import { desktopBridge, isDesktopApp } from "@/lib/desktop"
 import { installDesktopFileTurns } from "@/features/desktop/lib/fileTurns"
 import { loadDesktopPrefs, useDesktopPrefs } from "@/features/desktop/lib/prefs"
 import { desktopBootTransferConfig } from "@/features/desktop/lib/transferPrefs"
@@ -76,6 +76,25 @@ const bootReady = new Promise<void>(resolve => {
 
 export function whenBootReady(): Promise<void> {
 	return bootReady
+}
+
+// The desktop shell signed out a session the server rejected with no page there to wipe its data: that sign-out becomes
+// this page's to finish (true). An unreadable session, or a read that fails, is the resume's to tell.
+async function takeOverRevokedSignOut(): Promise<boolean> {
+	try {
+		const read = await desktopBridge()?.session.get()
+
+		if (read?.status === "absent" && read.revoked === true) {
+			log.info("boot", "the session was revoked with no page open; finishing the sign-out")
+			writeSignOutPending(true)
+
+			return true
+		}
+	} catch (e) {
+		log.warn("boot", "failed to ask for a revoked session", e)
+	}
+
+	return false
 }
 
 // Finishes a sign-out the previous page did not live to complete (see signOutPending.ts): every wipe again,
@@ -158,6 +177,16 @@ async function resumeAndOpen(injected = false, signedOut = false): Promise<boole
 		useBootStore.getState().setSessionUnreadable()
 
 		return false
+	}
+
+	// The shell may have signed the session out since the boot asked, or behind the recovery screen. The tree map loaded
+	// meanwhile is that account's.
+	if (!resumed && !signedOut && (await takeOverRevokedSignOut())) {
+		clearDirectoryTreeState()
+
+		if (!(await finishPendingSignOut())) {
+			deferPendingSignOut(finishPendingSignOut)
+		}
 	}
 
 	// Consumed whether or not a session resumed: the locks belong to the session the page before held, and no later
@@ -286,6 +315,8 @@ export async function bootSdk(): Promise<void> {
 			return
 		}
 		advanceBootSplash("storage")
+		// Before anything reads what the signed-out account left.
+		await takeOverRevokedSignOut()
 		// A sign-out whose wipes failed again: this boot opens signed out instead of resuming what they left, and the next
 		// sign-in redoes them before it saves its session.
 		let signedOut = readSignOutPending() && !(await finishPendingSignOut())

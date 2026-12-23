@@ -3,6 +3,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
+	createRevocation,
 	createSessionVault,
 	isSessionBlob,
 	removeIfUndecryptable,
@@ -345,5 +346,85 @@ describe("atomicFile", () => {
 		await file.remove()
 		await file.remove()
 		await expect(file.read()).resolves.toBeNull()
+	})
+})
+
+describe("createRevocation", () => {
+	function setup() {
+		const vault = createSessionVault(
+			() => Promise.resolve(fakeCipher()),
+			memoryFile(),
+			() => undefined
+		)
+
+		return { vault, revocation: createRevocation(vault) }
+	}
+
+	it("tells the next page of a revocation until one acknowledges it", async () => {
+		const { vault, revocation } = setup()
+
+		await vault.set(BLOB)
+		await revocation.clear()
+
+		expect(await revocation.get()).toEqual({ status: "absent", revoked: true })
+		expect(await revocation.get()).toEqual({ status: "absent", revoked: true })
+
+		revocation.acknowledge()
+		expect(await revocation.get()).toEqual({ status: "absent" })
+	})
+
+	it("reads a session never revoked, or signed out by the page, as plainly absent", async () => {
+		const { vault, revocation } = setup()
+
+		expect(await revocation.get()).toEqual({ status: "absent" })
+
+		await vault.set(BLOB)
+		await vault.clear()
+		expect(await revocation.get()).toEqual({ status: "absent" })
+	})
+
+	it("answers no page reading during the revocation with a plain absent", async () => {
+		const { vault, revocation } = setup()
+
+		await vault.set(BLOB)
+
+		const clearing = revocation.clear()
+		const reads = [await revocation.get(), await revocation.get()]
+
+		await clearing
+		reads.push(await revocation.get())
+		expect(reads).not.toContainEqual({ status: "absent" })
+		expect(reads.at(-1)).toEqual({ status: "absent", revoked: true })
+	})
+
+	it("is no news once the page has signed the session out", async () => {
+		const { vault, revocation } = setup()
+
+		await vault.set(BLOB)
+		await vault.clear()
+		revocation.acknowledge()
+		await revocation.clear()
+
+		expect(await revocation.get()).toEqual({ status: "absent" })
+	})
+
+	it("stays unheard when the session is refused again", async () => {
+		const { vault, revocation } = setup()
+
+		await vault.set(BLOB)
+		await revocation.clear()
+		await revocation.clear()
+
+		expect(await revocation.get()).toEqual({ status: "absent", revoked: true })
+	})
+
+	it("leaves a stored session's read alone", async () => {
+		const { vault, revocation } = setup()
+
+		await vault.set(BLOB)
+		await revocation.clear()
+		await vault.set(BLOB)
+
+		expect(await revocation.get()).toEqual({ status: "present", blob: BLOB })
 	})
 })

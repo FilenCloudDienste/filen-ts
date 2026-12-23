@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import type { DesktopSessionRead } from "@filen/shared/desktop"
 
 // A sign-out cut short leaves its flag set; the next boot redoes every wipe before any session resume,
 // and keeps the flag for another try while a wipe still fails.
 const {
 	calls,
 	kv,
+	desktop,
 	kvClear,
 	clearSessionOutsideKv,
 	wipeThumbnailStore,
@@ -20,6 +22,7 @@ const {
 	return {
 		calls,
 		kv,
+		desktop: { read: null as (() => Promise<DesktopSessionRead>) | null },
 		kvClear: vi.fn(() => {
 			calls.push("kvClear")
 			kv.clear()
@@ -79,6 +82,11 @@ vi.mock("@/lib/storage/adapter", () => ({
 	kvEntriesJson: () => Promise.resolve([]),
 	kvClear
 }))
+// The desktop shell's vault read, swapped in per test; null is a plain browser.
+vi.mock("@/lib/desktop", async importOriginal => ({
+	...(await importOriginal<typeof import("@/lib/desktop")>()),
+	desktopBridge: () => (desktop.read === null ? undefined : { session: { get: desktop.read } })
+}))
 vi.mock("@/lib/storage/capability", () => ({ isOpfsApiAvailable: () => true }))
 // The real persistSession: a sign-in after a boot that opened signed out finishes the sign-out first.
 vi.mock("@/lib/sdk/session", async importOriginal => ({
@@ -128,6 +136,7 @@ beforeEach(() => {
 	})
 	calls.length = 0
 	kv.clear()
+	desktop.read = null
 	vi.clearAllMocks()
 	useBootStore.setState({ phase: "idle" })
 })
@@ -220,6 +229,98 @@ describe("bootSdk after a sign-out cut short", () => {
 	})
 
 	it("wipes nothing when no sign-out is pending", async () => {
+		await bootSdk()
+
+		expect(calls).toEqual(["resumeSession"])
+	})
+})
+
+// The desktop shell signed out a session the server rejected while no page was there to wipe what it had stored.
+describe("bootSdk after a revocation no page heard", () => {
+	// The shell tells it until the page clears the session.
+	const revokedRead = (): Promise<DesktopSessionRead> =>
+		Promise.resolve(calls.includes("clearSession") ? { status: "absent" } : { status: "absent", revoked: true })
+
+	it("redoes every wipe before anything of the signed-out account is loaded, then opens signed out", async () => {
+		desktop.read = revokedRead
+		kv.set("drive.treeOpen.v1", { "dir-a": "root" })
+		useDirectoryTreeStore.setState({ open: {} })
+
+		await bootSdk()
+
+		expect(calls.toSorted()).toEqual([...WIPES.map(wipe => wipe.call), "resumeSession"].toSorted())
+		expect(calls.at(-1)).toBe("resumeSession")
+		expect(useDirectoryTreeStore.getState().open).toEqual({})
+		expect(readSignOutPending()).toBe(false)
+		expect(useBootStore.getState().phase).toBe("ready")
+	})
+
+	it("keeps the sign-out pending while a wipe fails, although the shell tells it once", async () => {
+		desktop.read = revokedRead
+		kvClear.mockRejectedValueOnce(new Error("storage busy"))
+
+		await bootSdk()
+
+		expect(calls).not.toContain("resumeSession")
+		expect(readSignOutPending()).toBe(true)
+	})
+
+	// The shell cleared the session after the boot asked for a revocation and before the resume read it.
+	describe("that lands between the boot's first question and the resume", () => {
+		beforeEach(() => {
+			desktop.read = () => (calls.includes("resumeSession") ? revokedRead() : Promise.resolve({ status: "present", blob: "{}" }))
+			kv.set("drive.treeOpen.v1", { "dir-a": "root" })
+			useDirectoryTreeStore.setState({ open: {} })
+		})
+
+		it("redoes every wipe before the page opens signed out", async () => {
+			let phaseAtWipe: string | undefined
+
+			kvClear.mockImplementationOnce(() => {
+				calls.push("kvClear")
+				phaseAtWipe = useBootStore.getState().phase
+
+				return Promise.resolve()
+			})
+
+			await bootSdk()
+
+			expect(calls.toSorted()).toEqual([...WIPES.map(wipe => wipe.call), "resumeSession"].toSorted())
+			expect(phaseAtWipe).toBe("booting")
+			expect(useDirectoryTreeStore.getState().open).toEqual({})
+			expect(readSignOutPending()).toBe(false)
+			expect(useBootStore.getState().phase).toBe("ready")
+		})
+
+		it("leaves a failed wipe to the next sign-in", async () => {
+			kvClear.mockRejectedValueOnce(new Error("storage busy"))
+
+			await bootSdk()
+
+			expect(readSignOutPending()).toBe(true)
+			expect(useDirectoryTreeStore.getState().open).toEqual({})
+			expect(useBootStore.getState().phase).toBe("ready")
+
+			const session = { userId: 1n } as unknown as StringifiedClient
+
+			kvClear.mockClear()
+			desktop.read = null
+			await persistSession(session)
+
+			expect(kvClear).toHaveBeenCalledTimes(1)
+			expect(readSignOutPending()).toBe(false)
+			expect(kv.get("sdk.session.v1")).toBe(session)
+		})
+	})
+
+	it.each<{ name: string; read: () => Promise<DesktopSessionRead> }>([
+		{ name: "is plainly absent", read: () => Promise.resolve({ status: "absent" }) },
+		{ name: "is stored", read: () => Promise.resolve({ status: "present", blob: "{}" }) },
+		{ name: "is unreadable", read: () => Promise.resolve({ status: "unreadable" }) },
+		{ name: "cannot be asked for", read: () => Promise.reject(new Error("no answer")) }
+	])("wipes nothing when the session $name", async ({ read }) => {
+		desktop.read = read
+
 		await bootSdk()
 
 		expect(calls).toEqual(["resumeSession"])
