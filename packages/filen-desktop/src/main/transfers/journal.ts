@@ -8,6 +8,10 @@ import { type AtomicFile, errorCode } from "../atomicFile.ts"
 // removes what neither the host nor the SDK could: our `<id>.filendl` staging names and the SDK's `<file uuid>.filendl`
 // temps. Only uuid-stem `.filendl` regular files are ever removed; a symlink or a user's own file never is.
 
+// How long the removals of settled files wait for one write: the file holds every entry, and a large selection settles a
+// few at a time. A name of a file that is gone costs the next start's sweep a lookup.
+export const REMOVALS_WRITE_MS = 5000
+
 // `names`: files in `dir`. `tree`: `dir` is a downloaded directory, walked (never through links) for uuid-stem temps.
 export interface StagingEntry {
 	id: string
@@ -30,7 +34,8 @@ export interface StagingJournal {
 	// Ended without the host (interrupted, signed out, never started): their files are removed, then forgotten. One
 	// that cannot be removed now (in use) stays for the next startup's sweep.
 	discard(ids: readonly string[]): Promise<void>
-	// At startup, before the host can start: removes what the last run left.
+	// At startup, before the host can start: removes what the last run left. Entries may be added meanwhile; one not
+	// swept yet stays in the file.
 	sweep(): Promise<void>
 }
 
@@ -53,6 +58,8 @@ export function createStagingJournal(deps: {
 	fs: JournalFs
 	// Runs the write after the current round of changes (main: setImmediate).
 	schedule(run: () => void): void
+	// A cancellable timer that does not keep the process alive.
+	setTimer(run: () => void, ms: number): () => void
 	log: { warn(message: string): void }
 }): StagingJournal {
 	const { file, fs, log } = deps
@@ -61,9 +68,14 @@ export function createStagingJournal(deps: {
 	let scheduled = false
 	// What the file holds is not known to be empty (an earlier run's entries, or ours).
 	let written = true
+	// Set while settled files' removals wait for their write.
+	let cancelRemovals: (() => void) | null = null
 
 	function write(): Promise<void> {
 		return writes(async () => {
+			cancelRemovals?.()
+			cancelRemovals = null
+
 			if (entries.size === 0) {
 				if (written) {
 					await file.remove()
@@ -88,6 +100,44 @@ export function createStagingJournal(deps: {
 				void write()
 			})
 		}
+	}
+
+	function changedLater(): void {
+		if (!scheduled) {
+			cancelRemovals ??= deps.setTimer(() => {
+				cancelRemovals = null
+				void write()
+			}, REMOVALS_WRITE_MS)
+		}
+	}
+
+	// What the last run left, listed with what was added since; read in the write queue, so no write that lacks it
+	// replaces the file.
+	function readStored(): Promise<StagingEntry[]> {
+		return writes(async () => {
+			try {
+				const data = await file.read()
+				const parsed = data === null ? [] : storedSchema(JSON.parse(data.toString("utf8")))
+
+				if (parsed instanceof type.errors) {
+					log.warn("transfers: staging journal unreadable; dropped")
+
+					return []
+				}
+
+				const stored = parsed.filter(entry => !entries.has(entry.id))
+
+				for (const entry of stored) {
+					entries.set(entry.id, entry)
+				}
+
+				return stored
+			} catch (error) {
+				log.warn(`transfers: staging journal unreadable (${errorCode(error)}); dropped`)
+
+				return []
+			}
+		})
 	}
 
 	async function removeFile(target: string): Promise<boolean> {
@@ -181,14 +231,17 @@ export function createStagingJournal(deps: {
 			}
 		},
 		remove: ids => {
-			let any = false
+			const removed = ids.flatMap(id => entries.get(id) ?? [])
 
-			for (const id of ids) {
-				any = entries.delete(id) || any
+			for (const entry of removed) {
+				entries.delete(entry.id)
 			}
 
-			if (any) {
+			// The next start would walk a directory left in the file.
+			if (removed.some(entry => entry.tree) || (removed.length > 0 && entries.size === 0)) {
 				changed()
+			} else if (removed.length > 0) {
+				changedLater()
 			}
 		},
 		discard: async ids => {
@@ -206,25 +259,10 @@ export function createStagingJournal(deps: {
 			}
 		},
 		sweep: async () => {
-			let stored: typeof storedSchema.infer = []
-
-			try {
-				const data = await file.read()
-				const parsed = data === null ? [] : storedSchema(JSON.parse(data.toString("utf8")))
-
-				if (parsed instanceof type.errors) {
-					log.warn("transfers: staging journal unreadable; dropped")
-				} else {
-					stored = parsed
-				}
-			} catch (error) {
-				log.warn(`transfers: staging journal unreadable (${errorCode(error)}); dropped`)
-			}
-
-			for (const entry of stored) {
+			for (const entry of await readStored()) {
 				// Kept for the next start when something could not be removed.
-				if (!entries.has(entry.id) && !(await clean(entry))) {
-					entries.set(entry.id, entry)
+				if (entries.get(entry.id) === entry && (await clean(entry)) && entries.get(entry.id) === entry) {
+					entries.delete(entry.id)
 				}
 			}
 

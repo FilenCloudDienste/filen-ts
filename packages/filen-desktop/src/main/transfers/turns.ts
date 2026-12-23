@@ -15,8 +15,9 @@ import type { NativeSupervisor } from "../native/supervisor.ts"
 //
 // A pause, resume or release is sent at once to a running host, also for a turn still in line there; one that reaches
 // the host before the take it belongs to (a take that waited for the host to start) is kept there for the take. A
-// release made while no host runs is sent once one does, so the place it would take is freed at once, and so is the
-// latest pause state of a take sent meanwhile: a paused take is never had, so it cannot wait for the answer.
+// release made while no host runs, or one stops, is sent once the next runs, so the place it would take is freed at
+// once, and so is the latest pause state of a take sent meanwhile: a paused take is never had, so it cannot wait for the
+// answer.
 //
 // While the host has failed (a crash loop, a missing addon, a locked keychain) no turn can be had: every take is
 // answered "hostDown" and the pages are told, so they cap their own client's files at once until the host runs again.
@@ -70,7 +71,7 @@ export function createFileTurns(deps: {
 	// The generation of the host running now; null while none does.
 	let running: number | null = null
 	let down = false
-	// Released while no host ran, their takes maybe still on their way: sent once one does.
+	// Released while no host ran or one stopped, their takes maybe still on their way: sent once one does.
 	let unsent: string[] = []
 
 	function send(ids: readonly string[]): void {
@@ -80,8 +81,23 @@ export function createFileTurns(deps: {
 			return
 		}
 
+		const sentTo = running
+
 		for (let at = 0; at < ids.length; at += TRANSFER_ITEMS_MAX) {
-			void supervisor.callTransfersIfRunning("transfersReleaseTurns", { ids: ids.slice(at, at + TRANSFER_ITEMS_MAX) })
+			const part = ids.slice(at, at + TRANSFER_ITEMS_MAX)
+
+			void supervisor.callTransfersIfRunning("transfersReleaseTurns", { ids: part }).then(result => {
+				if (result.ok || result.error.code !== "hostUnavailable") {
+					return
+				}
+
+				// The host was stopping or went: their takes may wait for the next one, which may run already.
+				if (running === sentTo) {
+					unsent.push(...part)
+				} else {
+					send(part)
+				}
+			})
 		}
 	}
 
@@ -138,7 +154,8 @@ export function createFileTurns(deps: {
 				}
 
 				if (result.ok && result.value.turn === "held") {
-					turn.generation = sentTo ?? running
+					// The host that answered: a take sent while one stopped was answered by the next.
+					turn.generation = running ?? sentTo
 
 					// A change made while no host ran reached none.
 					if (turn.paused !== turn.sentPaused) {

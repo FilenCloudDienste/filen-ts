@@ -9,6 +9,7 @@ import {
 	IDLE_STOP_MS,
 	notificationsDemand,
 	SESSION_DEBOUNCE_MS,
+	SESSION_RECHECK_MS,
 	KILL_WAIT_MS,
 	SHUTDOWN_TIMEOUT_MS,
 	type NativeSupervisorDeps,
@@ -299,7 +300,7 @@ describe("createNativeSupervisor", () => {
 		await settle()
 		ready(last())
 		last().reply({ t: "authRevoked" })
-		await settle()
+		await settle(SESSION_RECHECK_MS)
 
 		expect(last().sent.at(-1)).toEqual({ t: "shutdown" })
 		expect(last().killed).toBe(true)
@@ -326,9 +327,370 @@ describe("createNativeSupervisor", () => {
 		last().reply({ t: "reply", id: last().calls()[0]?.id ?? -1, ok: false, error: { code: "unauthenticated" } })
 
 		expect(await result).toEqual({ ok: false, error: { code: "unauthenticated" } })
-		await settle()
+		await settle(SESSION_RECHECK_MS)
 		expect(vault.clear).toHaveBeenCalledOnce()
 		expect(deps.onRevoked).toHaveBeenCalledOnce()
+	})
+
+	describe("a refused session", () => {
+		const NEW = SESSION_OF("1", "new-key")
+
+		async function running() {
+			const all = harness()
+
+			all.supervisor.ensure("launch")
+			await settle()
+			ready(all.last())
+			await settle()
+
+			return { ...all, first: all.last() }
+		}
+
+		function store({ vault, supervisor }: Awaited<ReturnType<typeof running>>, blob: string): void {
+			vault.read = { status: "present", blob }
+			supervisor.sessionChanged(blob)
+		}
+
+		it("the page replaced already is never cleared: the host restarts with the stored one", async () => {
+			const all = await running()
+			const { forks, vault, deps, first, last } = all
+
+			store(all, NEW)
+			await settle(SESSION_DEBOUNCE_MS / 2)
+			first.reply({ t: "authRevoked" })
+			await settle()
+
+			expect(first.sent.at(-1)).toEqual({ t: "shutdown" })
+			expect(forks).toHaveLength(2)
+			expect(last().sent[0]).toMatchObject({ t: "init", session: NEW })
+
+			// The debounced restart finds the host with the stored session.
+			await settle(SESSION_DEBOUNCE_MS + SESSION_RECHECK_MS)
+			expect(forks).toHaveLength(2)
+			expect(vault.clear).not.toHaveBeenCalled()
+			expect(deps.onRevoked).not.toHaveBeenCalled()
+		})
+
+		it("reported while its host is stopped for the new one leaves the new host alone", async () => {
+			const all = await running()
+			const { supervisor, forks, states, vault, deps, first, last } = all
+
+			first.cooperative = false
+			store(all, NEW)
+			await settle(SESSION_DEBOUNCE_MS)
+			expect(first.sent.at(-1)).toEqual({ t: "shutdown" })
+			first.reply({ t: "authRevoked" })
+			first.reply({ t: "stopped" })
+			await settle()
+			expect(forks).toHaveLength(2)
+			ready(last())
+			await settle(SESSION_RECHECK_MS)
+
+			expect(last().sent.some(message => message.t === "shutdown")).toBe(false)
+			expect(supervisor.state()).toEqual({ state: "running" })
+			expect(states.some(state => state.state === "off")).toBe(false)
+			expect(vault.clear).not.toHaveBeenCalled()
+			expect(deps.onRevoked).not.toHaveBeenCalled()
+		})
+
+		it("the page replaces only after the refusal: no host starts with the refused one, the new one starts at once", async () => {
+			const all = await running()
+			const { supervisor, forks, vault, deps, first, last } = all
+
+			first.reply({ t: "authRevoked" })
+			await settle()
+			expect(first.killed).toBe(true)
+
+			supervisor.ensure("focus")
+
+			const result = supervisor.call("listPairs", {})
+
+			await settle(SESSION_RECHECK_MS - 1)
+			expect(forks).toHaveLength(1)
+			expect(supervisor.state()).toEqual({ state: "starting" })
+
+			// The same session stored again does not end the wait.
+			supervisor.sessionChanged(SESSION_OF("1"))
+			await settle()
+			expect(forks).toHaveLength(1)
+
+			store(all, NEW)
+			await settle()
+			expect(forks).toHaveLength(2)
+			expect(last().sent[0]).toMatchObject({ t: "init", session: NEW })
+			ready(last())
+			await settle()
+			last().reply({ t: "reply", id: last().calls()[0]?.id ?? -1, ok: true, value: [] })
+			expect(await result).toEqual({ ok: true, value: [] })
+			expect(vault.clear).not.toHaveBeenCalled()
+			expect(deps.onRevoked).not.toHaveBeenCalled()
+		})
+
+		it("a second host that got it meanwhile is stopped too", async () => {
+			const { supervisor, forks, vault, deps, first, last } = await running()
+
+			first.cooperative = false
+			supervisor.restart("test", () => true)
+			await settle()
+			first.reply({ t: "authRevoked" })
+			first.reply({ t: "stopped" })
+			await settle(SESSION_RECHECK_MS)
+
+			expect(forks).toHaveLength(2)
+			expect(last().sent.at(-1)).toEqual({ t: "shutdown" })
+			expect(vault.clear).toHaveBeenCalledOnce()
+			expect(deps.onRevoked).toHaveBeenCalledExactlyOnceWith("1")
+			expect(supervisor.state()).toEqual({ state: "off" })
+		})
+
+		it("an unreadable vault is no sign-out", async () => {
+			const { supervisor, forks, vault, deps, first, last } = await running()
+
+			first.reply({ t: "authRevoked" })
+			await settle()
+			vault.read = { status: "unreadable" }
+			await settle(SESSION_RECHECK_MS)
+			expect(supervisor.state()).toEqual({ state: "failed", reason: "keychainLocked" })
+			expect(vault.clear).not.toHaveBeenCalled()
+			expect(deps.onRevoked).not.toHaveBeenCalled()
+
+			// Readable again, the still refused session signs out.
+			vault.read = { status: "present", blob: SESSION_OF("1") }
+			supervisor.ensure("focus")
+			await settle()
+			expect(forks).toHaveLength(2)
+			last().reply({ t: "authRevoked" })
+			await settle(SESSION_RECHECK_MS)
+			expect(vault.clear).toHaveBeenCalledOnce()
+			expect(deps.onRevoked).toHaveBeenCalledOnce()
+		})
+
+		it("an empty vault still ends as revoked", async () => {
+			const { supervisor, vault, deps, first } = await running()
+
+			vault.read = { status: "absent" }
+			first.reply({ t: "authRevoked" })
+			await settle()
+			expect(deps.onRevoked).toHaveBeenCalledExactlyOnceWith("1")
+			expect(supervisor.state()).toEqual({ state: "off" })
+		})
+
+		it("a sign-out during the wait goes on at once, and is the only one", async () => {
+			const { supervisor, forks, vault, deps, first } = await running()
+
+			first.reply({ t: "authRevoked" })
+			await settle()
+			supervisor.signingOut(true)
+			await vault.clear()
+
+			const called = supervisor.callMounts("clearCache", { stateDir: "/s", dir: "/c" }, "1")
+
+			await settle()
+			expect(await called).toEqual({ ok: false, error: { code: "hostUnavailable" } })
+			await supervisor.signedOut()
+
+			expect(vault.clear).toHaveBeenCalledOnce()
+			expect(deps.onRevoked).not.toHaveBeenCalled()
+			expect(forks).toHaveLength(1)
+			expect(supervisor.state()).toEqual({ state: "off" })
+		})
+
+		it("a stop asked for while its host still stops skips the wait", async () => {
+			const { supervisor, vault, deps, first } = await running()
+			const onSignedOut = vi.fn()
+
+			first.cooperative = false
+			first.reply({ t: "authRevoked" })
+			await settle()
+			void supervisor.signedOut().then(onSignedOut)
+			first.reply({ t: "stopped" })
+			await settle()
+
+			expect(onSignedOut).toHaveBeenCalledOnce()
+			expect(vault.clear).not.toHaveBeenCalled()
+			expect(deps.onRevoked).not.toHaveBeenCalled()
+		})
+
+		it("quitting during the wait clears nothing: the next launch's host is refused again", async () => {
+			const { supervisor, forks, vault, deps, first } = await running()
+			const onStopped = vi.fn()
+
+			first.reply({ t: "authRevoked" })
+			await settle()
+			void supervisor.stop().then(onStopped)
+			await settle()
+			expect(onStopped).toHaveBeenCalledOnce()
+
+			await settle(SESSION_RECHECK_MS)
+			expect(vault.clear).not.toHaveBeenCalled()
+			expect(deps.onRevoked).not.toHaveBeenCalled()
+			expect(forks).toHaveLength(1)
+		})
+	})
+
+	it("a call made while the host stops for another session waits for the next host", async () => {
+		const { supervisor, forks, vault, last } = harness()
+
+		supervisor.ensure("launch")
+		await settle()
+		ready(last())
+
+		const first = last()
+
+		first.cooperative = false
+		vault.read = { status: "present", blob: SESSION_OF("1", "new-key") }
+		supervisor.sessionChanged(SESSION_OF("1", "new-key"))
+		await settle(SESSION_DEBOUNCE_MS)
+		expect(first.sent.at(-1)).toEqual({ t: "shutdown" })
+
+		const result = supervisor.callTransfers("transfersCancel", { ids: [ROOT] })
+
+		await settle()
+		first.reply({ t: "stopped" })
+		await settle()
+		expect(forks).toHaveLength(2)
+		ready(last())
+		await settle()
+		expect(first.calls()).toEqual([])
+		last().reply({ t: "reply", id: last().calls()[0]?.id ?? -1, ok: true, value: null })
+		expect(await result).toEqual({ ok: true, value: null })
+	})
+
+	it("a call to a running host only never reaches one that stops", async () => {
+		const { supervisor, forks, last } = harness()
+
+		supervisor.ensure("launch")
+		await settle()
+		ready(last())
+
+		const first = last()
+
+		first.cooperative = false
+		supervisor.restart("proxy", () => true)
+		await settle()
+		expect(first.sent.at(-1)).toEqual({ t: "shutdown" })
+
+		const unavailable = { ok: false, error: { code: "hostUnavailable" } }
+
+		expect(await supervisor.callTransfersIfRunning("transfersReleaseTurns", { ids: [ROOT] })).toEqual(unavailable)
+		expect(await supervisor.callOfflineIfRunning("offlineMissing", { uuid: ROOT })).toEqual(unavailable)
+		expect(first.calls()).toEqual([])
+
+		first.reply({ t: "stopped" })
+		await settle()
+		ready(last())
+		void supervisor.callTransfersIfRunning("transfersReleaseTurns", { ids: [ROOT] })
+		expect(forks).toHaveLength(2)
+		expect(last().calls()).toHaveLength(1)
+	})
+
+	it("a call made while an idle host stops gets a new one", async () => {
+		const { supervisor, forks, deps, last } = harness()
+
+		supervisor.ensure("launch")
+		await settle()
+		ready(last())
+		deps.demand.mockResolvedValue(false)
+		supervisor.ensure("idle")
+		await settle()
+
+		const first = last()
+
+		first.cooperative = false
+		await settle(IDLE_STOP_MS)
+		expect(first.sent.at(-1)).toEqual({ t: "shutdown" })
+
+		void supervisor.call("listPairs", {})
+		first.reply({ t: "stopped" })
+		await settle()
+		expect(forks).toHaveLength(2)
+		ready(last())
+		await settle()
+		expect(first.calls()).toEqual([])
+		expect(last().calls()).toHaveLength(1)
+	})
+
+	it("a call made while the idle stop reads the demand keeps its host", async () => {
+		const { supervisor, deps, last } = harness()
+		const demand = Promise.withResolvers<boolean>()
+
+		supervisor.ensure("launch")
+		await settle()
+		ready(last())
+		deps.demand.mockResolvedValue(false)
+		supervisor.ensure("idle")
+		await settle(IDLE_STOP_MS - 1)
+		deps.demand.mockReturnValueOnce(demand.promise)
+		await settle(1)
+
+		const result = supervisor.call("listPairs", {})
+
+		demand.resolve(false)
+		await settle()
+		expect(last().sent.some(message => message.t === "shutdown")).toBe(false)
+		last().reply({ t: "reply", id: last().calls()[0]?.id ?? -1, ok: true, value: [] })
+		expect(await result).toEqual({ ok: true, value: [] })
+	})
+
+	it("restart replaces a running host, never as a crash, and only while it is still due", async () => {
+		const { supervisor, forks, states, last } = harness()
+
+		supervisor.restart("proxy", () => true)
+		await settle()
+		expect(forks).toHaveLength(0)
+
+		supervisor.ensure("launch")
+		await settle()
+		ready(last())
+		supervisor.restart("proxy", () => false)
+		await settle()
+		expect(forks).toHaveLength(1)
+
+		supervisor.restart("proxy", () => true)
+		await settle()
+		expect(forks[0]?.sent.at(-1)).toEqual({ t: "shutdown" })
+		expect(forks).toHaveLength(2)
+		ready(last())
+		expect(states.map(state => state.state)).toEqual(["starting", "running", "starting", "running"])
+
+		// A sign-out still calls the host, and stops it itself.
+		supervisor.signingOut(true)
+		supervisor.restart("proxy", () => true)
+		await settle()
+		expect(forks).toHaveLength(2)
+		expect(last().sent.some(message => message.t === "shutdown")).toBe(false)
+	})
+
+	it("a sign-out never waits for what the start waits for", async () => {
+		const { supervisor, forks, vault, deps } = harness()
+		const cleared = Promise.withResolvers<void>()
+		const onSignedOut = vi.fn()
+
+		deps.cleared.mockReturnValue(cleared.promise)
+		supervisor.ensure("launch")
+
+		const waiting = supervisor.call("listPairs", {})
+
+		await settle()
+		supervisor.signingOut(true)
+		await vault.clear()
+		expect(await waiting).toEqual({ ok: false, error: { code: "hostUnavailable" } })
+		expect(await supervisor.callMounts("clearCache", { stateDir: "/s", dir: "/c" }, "1")).toEqual({
+			ok: false,
+			error: { code: "hostUnavailable" }
+		})
+		void supervisor.signedOut().then(onSignedOut)
+		await settle()
+		expect(onSignedOut).toHaveBeenCalledOnce()
+
+		// The next session still waits for it.
+		vault.read = { status: "present", blob: SESSION_OF("2") }
+		supervisor.sessionChanged(SESSION_OF("2"))
+		await settle(SESSION_DEBOUNCE_MS)
+		expect(forks).toHaveLength(0)
+		cleared.resolve()
+		await settle()
+		expect(forks).toHaveLength(1)
 	})
 
 	it("session.set for another user restarts with the new dir", async () => {

@@ -40,6 +40,9 @@ export const SHUTDOWN_TIMEOUT_MS = 25_000
 export const KILL_WAIT_MS = 2_000
 // A sign-in writes the session more than once in a row; the host restarts once for all of them.
 export const SESSION_DEBOUNCE_MS = 1000
+// The server refuses the old key from the moment a password change commits; the page stores the new session only after
+// its answer and one more request. So long a refused session may still be replaced before it counts as revoked.
+export const SESSION_RECHECK_MS = 3000
 
 // The part of Electron's UtilityProcess the supervisor uses; tests pass a fake.
 export interface UtilityProcessLike {
@@ -78,7 +81,8 @@ export type NativeEvent = Extract<
 export type NativeTopic = "overview" | "mounts"
 
 export interface NativeSupervisorDeps {
-	// Settles once what an earlier sign-out left is deleted: no user's data is read and no host starts before.
+	// Settles once what an earlier sign-out left is deleted and the staging files of an earlier run are swept: no user's
+	// data is read and no host starts before. The sweep can hang on a dead share, so a sign-out or a quit cuts the wait.
 	cleared(): Promise<void>
 	fork(): UtilityProcessLike
 	// Settles once what `fork` passes on is complete; a start waits for it.
@@ -106,7 +110,8 @@ export interface NativeSupervisorDeps {
 	// never spans processes). Once per start and once per end.
 	onHostReset(userId: string): void
 	onState(state: DesktopSyncHostState): void
-	// The server rejected the session of `userId`; the vault is cleared already and the host has exited.
+	// The server rejected the session of `userId` and the vault held no newer one; it is cleared already and the host has
+	// exited.
 	onRevoked(userId: string): void
 }
 
@@ -133,11 +138,11 @@ export interface NativeSupervisor {
 		userId?: string,
 		timeoutMs?: number | null
 	): Promise<NativeTransfersResult<K>>
-	// A transfers call to a host that is ready now (cancel, pause, release): never starts, waits for or keeps one.
+	// A transfers call to a host that is ready and not stopping (cancel, pause, release): never starts, waits for or keeps one.
 	callTransfersIfRunning<K extends TransfersOp>(op: K, args: NativeOpArgs<K>, userId?: string): Promise<NativeTransfersResult<K>>
 	// The same for the offline store.
 	callOffline<K extends OfflineOp>(op: K, args: NativeOpArgs<K>, userId?: string, timeoutMs?: number): Promise<NativeOfflineResult<K>>
-	// An offline call to a host that is ready now: never starts, waits for or keeps one.
+	// An offline call to a host that is ready and not stopping: never starts, waits for or keeps one.
 	callOfflineIfRunning<K extends OfflineOp>(op: K, args: NativeOpArgs<K>, userId?: string): Promise<NativeOfflineResult<K>>
 	// Counts the host's entries into `running`: what a running host acked belongs to the generation it ran in.
 	generation(): number
@@ -159,6 +164,9 @@ export interface NativeSupervisor {
 	// The chats or blocked contacts may have changed (the window was focused): a running host reads them again before
 	// its next notification. Never starts a host.
 	notificationsStale(): void
+	// Replaces a running host with one of a new environment, if `due` still holds once earlier starts and stops are done.
+	// Never starts a host where none runs.
+	restart(reason: string, due: () => boolean): void
 	// After a failure: start again from a clean slate.
 	retry(): void
 	// The signed-in user, from the vault; null when signed out or unreadable.
@@ -221,6 +229,12 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 	// (the file provider's teardown, unbounded on macOS) never end the sign-out early: one that hangs leaves the wipe
 	// undone whether or not the host runs, and a quit stops the host regardless (stop() ignores this).
 	let signingOut = false
+	// deps.cleared() settled.
+	let cleared = false
+	// Ends the wait of the queue's current operation, for a sign-out or a quit queued behind it.
+	let cutWait: (() => void) | null = null
+	// The session whose replacement a refusal waits for.
+	let refused: string | null = null
 	// A failure only retry() or another user clears (the keychain one clears itself once the vault reads).
 	let stuck = false
 	let lastUserId: string | null = null
@@ -275,6 +289,19 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 		void serial(() => evaluate(reason))
 	}
 
+	// Waits for `wait` inside the queue, at most until cutWait().
+	async function cuttable(wait: Promise<void>): Promise<void> {
+		const cut = Promise.withResolvers<void>()
+
+		cutWait = cut.resolve
+
+		try {
+			await Promise.race([wait, cut.promise])
+		} finally {
+			cutWait = null
+		}
+	}
+
 	function clearIdle(): void {
 		clearTimeout(idleTimer)
 		idleTimer = undefined
@@ -285,9 +312,11 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 			idleTimer = undefined
 			void serial(async () => {
 				const child = current
-
 				// A sign-out's calls need it until signedOut() stops it.
-				if (child === null || quitting || signingOut || subscribed || inFlight > 0 || (await deps.demand(child.userId))) {
+				const needed = () => current !== child || quitting || signingOut || subscribed || inFlight > 0
+
+				// Again after the demand was read: a call may have come meanwhile.
+				if (child === null || needed() || (await deps.demand(child.userId)) || needed()) {
 					return
 				}
 
@@ -345,9 +374,16 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 	}
 
 	async function evaluate(reason: string): Promise<void> {
-		await deps.cleared()
+		if (!cleared && !signingOut && !quitting) {
+			await cuttable(
+				deps.cleared().then(() => {
+					cleared = true
+				})
+			)
+		}
 
-		if (quitting) {
+		// No host exists before `cleared`: a sign-out has none to call or stop.
+		if (quitting || !cleared) {
 			return
 		}
 
@@ -556,19 +592,75 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 		}
 
 		child.revoked = true
-		deps.log.warn("native: the server rejected the session; signing out")
-		void serial(async () => {
-			await stopChild(child)
+		deps.log.warn("native: the server rejected the session")
+		void serial(() => refusedSession(child))
+	}
 
-			try {
-				await deps.vault.clear()
-			} catch (error) {
-				deps.log.warn(`native: session removal failed: ${errorCode(error)}`)
+	// The key of `child` is refused: its session was revoked, or replaced (a password change in the page), and then the
+	// vault holds the new one, or will shortly.
+	async function refusedSession(child: Child): Promise<void> {
+		// The host itself, or one started with the same session since; never one that has the new session.
+		if (current?.blob === child.blob) {
+			await stopChild(current)
+			setState({ state: "starting" })
+		}
+
+		let read = await readVault()
+
+		// Inside the queue, so no host starts with the refused session meanwhile.
+		if (read.status === "present" && read.blob === child.blob) {
+			await replacementOf(child.blob)
+
+			// The sign-out ends the session itself. After a quit the next launch's host is refused again.
+			if (signingOut || quitting) {
+				setState({ state: "off" })
+
+				return
 			}
 
-			setState({ state: "off" })
-			deps.onRevoked(child.userId)
-		})
+			read = await readVault()
+		}
+
+		// Unreadable is no sign-out here either: what the vault holds is not known to be the refused session. If it is, the
+		// next host is refused again.
+		if (read.status === "unreadable" || (read.status === "present" && read.blob !== child.blob)) {
+			await evaluate("session replaced")
+
+			return
+		}
+
+		deps.log.warn("native: the session was revoked; signing out")
+
+		try {
+			await deps.vault.clear()
+		} catch (error) {
+			deps.log.warn(`native: session removal failed: ${errorCode(error)}`)
+		}
+
+		setState({ state: "off" })
+		deps.onRevoked(child.userId)
+	}
+
+	// Settles once another session than `blob` is stored, a sign-out or a quit begins, or after SESSION_RECHECK_MS.
+	async function replacementOf(blob: string): Promise<void> {
+		if (signingOut || quitting) {
+			return
+		}
+
+		let timer: NodeJS.Timeout | undefined
+
+		refused = blob
+
+		try {
+			await cuttable(
+				new Promise(resolve => {
+					timer = setTimeout(resolve, SESSION_RECHECK_MS)
+				})
+			)
+		} finally {
+			clearTimeout(timer)
+			refused = null
+		}
 	}
 
 	function onMessage(child: Child, raw: unknown): void {
@@ -659,8 +751,9 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 		crashed(child)
 	}
 
+	// A host being stopped takes no more calls.
 	function ready(): boolean {
-		return current?.ready === true
+		return current?.ready === true && !current.expected
 	}
 
 	// Starts the host when needed and waits for it to be ready, then calls through its rpc.
@@ -684,7 +777,7 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 
 			const child = current
 
-			return child?.ready === true && (userId === undefined || child.userId === userId) ? await through(child.rpc) : UNAVAILABLE
+			return child !== null && ready() && (userId === undefined || child.userId === userId) ? await through(child.rpc) : UNAVAILABLE
 		} finally {
 			inFlight--
 
@@ -694,11 +787,11 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 		}
 	}
 
-	// Calls a host that is ready now, for `userId` when given; never starts, waits for or keeps one.
+	// Calls a host that is ready now and not being stopped, for `userId` when given; never starts, waits for or keeps one.
 	function ifRunning<R>(userId: string | undefined, through: (rpc: NativeRpc) => Promise<R>): Promise<R | typeof UNAVAILABLE> {
 		const child = current
 
-		return child?.ready === true && !child.revoked && (userId === undefined || child.userId === userId)
+		return child !== null && ready() && !child.revoked && (userId === undefined || child.userId === userId)
 			? through(child.rpc)
 			: Promise.resolve(UNAVAILABLE)
 	}
@@ -724,6 +817,10 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 			clearTimeout(sessionTimer)
 			sessionTimer = undefined
 
+			if (refused !== null && refused !== blob) {
+				cutWait?.()
+			}
+
 			if (current?.blob !== blob) {
 				sessionTimer = setTimeout(() => {
 					sessionTimer = undefined
@@ -734,6 +831,10 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 		signingOut: on => {
 			signingOut = on
 
+			if (on) {
+				cutWait?.()
+			}
+
 			// An idle stop that fired during the hold left the host up: decided again.
 			if (!on) {
 				ensure("sign-out released")
@@ -742,6 +843,9 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 		signedOut: () => {
 			clearTimeout(sessionTimer)
 			sessionTimer = undefined
+			// Whatever is queued before the stop waits for nothing.
+			signingOut = true
+			cutWait?.()
 
 			return serial(async () => {
 				signingOut = false
@@ -820,6 +924,17 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 				send(current, { t: "notificationsStale" })
 			}
 		},
+		restart: (reason, due) => {
+			void serial(async () => {
+				if (current === null || quitting || signingOut || !due()) {
+					return
+				}
+
+				deps.log.info(`native: restarting (${reason})`)
+				await stopChild(current)
+				await evaluate(reason)
+			})
+		},
 		retry: () => {
 			stuck = false
 			crashes.reset()
@@ -839,6 +954,7 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 			clearTimeout(sessionTimer)
 			clearTimeout(retryTimer)
 			clearIdle()
+			cutWait?.()
 
 			return serial(async () => {
 				if (current !== null) {

@@ -1,6 +1,6 @@
 import path from "node:path"
 import { describe, expect, it, vi } from "vitest"
-import { createStagingJournal, type JournalFs } from "../main/transfers/journal.ts"
+import { createStagingJournal, type JournalFs, REMOVALS_WRITE_MS } from "../main/transfers/journal.ts"
 import { memoryFile } from "./fileFakes.ts"
 
 const DIR = path.resolve("downloads")
@@ -55,11 +55,21 @@ function setup(nodes: Record<string, Node>, stored: unknown = null) {
 	const file = memoryFile(stored === null ? null : Buffer.from(JSON.stringify(stored)))
 	const { fs, tree } = treeFs(nodes)
 	const queue: (() => void)[] = []
+	const timers = new Set<{ run: () => void; ms: number }>()
 	const journal = createStagingJournal({
 		file,
 		fs,
 		schedule: run => {
 			queue.push(run)
+		},
+		setTimer: (run, ms) => {
+			const timer = { run, ms }
+
+			timers.add(timer)
+
+			return () => {
+				timers.delete(timer)
+			}
 		},
 		log: { warn: vi.fn() }
 	})
@@ -73,9 +83,17 @@ function setup(nodes: Record<string, Node>, stored: unknown = null) {
 		})
 		await new Promise(resolve => setImmediate(resolve))
 	}
+	const fireTimers = async () => {
+		for (const timer of timers) {
+			timers.delete(timer)
+			timer.run()
+		}
+
+		await runRound()
+	}
 	const written = () => (file.data === null ? null : (JSON.parse(file.data.toString()) as unknown))
 
-	return { journal, file, fs, tree, queue, runRound, written }
+	return { journal, file, fs, tree, queue, timers, runRound, fireTimers, written }
 }
 
 describe("staging journal", () => {
@@ -214,5 +232,113 @@ describe("staging journal", () => {
 		await runRound()
 
 		expect(written()).toEqual([{ id: ID2, dir: DIR, names: [`${ID2}.filendl`], tree: false }])
+	})
+
+	describe("removals", () => {
+		const UUID = (index: number) => `0d3c6b1e-8f4a-4c2d-9b7e-${index.toString(16).padStart(12, "0")}`
+		const entry = (index: number, tree = false) => ({ id: UUID(index), dir: DIR, names: tree ? [] : [`${UUID(index)}.filendl`], tree })
+
+		it("of files wait for one timer, however many rounds they take, and the last one writes at once", async () => {
+			const { journal, file, timers, runRound, fireTimers, written } = setup({ [DIR]: "dir" })
+
+			journal.add(Array.from({ length: 1000 }, (_, index) => entry(index)))
+			await runRound()
+			expect(file.writes).toBe(1)
+
+			for (let index = 0; index < 500; index++) {
+				journal.remove([UUID(index)])
+				await runRound()
+			}
+
+			expect(file.writes).toBe(1)
+			expect([...timers].map(timer => timer.ms)).toEqual([REMOVALS_WRITE_MS])
+			await fireTimers()
+			expect(file.writes).toBe(2)
+			expect(written()).toHaveLength(500)
+
+			journal.remove([UUID(500)])
+			expect(timers.size).toBe(1)
+			journal.remove(Array.from({ length: 499 }, (_, index) => UUID(501 + index)))
+			await runRound()
+			expect(file.data).toBeNull()
+			expect(file.writes).toBe(2)
+			expect(timers.size).toBe(0)
+		})
+
+		it("go with the next write, whatever made it, and it cancels their timer", async () => {
+			const { journal, file, timers, runRound, written } = setup({ [DIR]: "dir" })
+
+			journal.add([entry(1), entry(2), entry(3), entry(4)])
+			await runRound()
+
+			journal.remove([UUID(1)])
+			journal.add([entry(5)])
+			await runRound()
+			expect(file.writes).toBe(2)
+			expect(timers.size).toBe(0)
+			expect(written()).toEqual([entry(2), entry(3), entry(4), entry(5)])
+
+			journal.remove([UUID(2)])
+			await journal.discard([UUID(3)])
+			await runRound()
+			expect(file.writes).toBe(3)
+			expect(timers.size).toBe(0)
+			expect(written()).toEqual([entry(4), entry(5)])
+		})
+
+		it("of a directory are written on the next round: the next start would walk it", async () => {
+			const { journal, timers, runRound, written } = setup({ [DIR]: "dir" })
+
+			journal.add([entry(1, true), entry(2)])
+			await runRound()
+			journal.remove([UUID(1)])
+			await runRound()
+			expect(timers.size).toBe(0)
+			expect(written()).toEqual([entry(2)])
+		})
+	})
+
+	it("an entry added while a sweep still cleans loses none it has not come to", async () => {
+		const stored = [
+			{ id: ID, dir: DIR, names: [`${ID}.filendl`], tree: false },
+			{ id: FILE_UUID, dir: DIR, names: [`${FILE_UUID}.filendl`], tree: false }
+		]
+		const added = { id: ID2, dir: DIR, names: [`${ID2}.filendl`], tree: false }
+		const { journal, fs, tree, runRound, written } = setup({ [DIR]: "dir", [at(`${ID}.filendl`)]: "file" }, stored)
+		const lstat = fs.lstat
+		const answer = Promise.withResolvers<void>()
+
+		// A share that does not answer.
+		fs.lstat = target => answer.promise.then(() => lstat(target))
+
+		const sweeping = journal.sweep()
+
+		await runRound()
+		journal.add([added])
+		await runRound()
+		expect(written()).toEqual([...stored, added])
+
+		answer.resolve()
+		await sweeping
+		expect(tree.has(at(`${ID}.filendl`))).toBe(false)
+		expect(written()).toEqual([added])
+	})
+
+	it("an entry added before the sweep has read the file is stored beside the earlier ones", async () => {
+		const stored = [{ id: ID, dir: DIR, names: [`${ID}.filendl`], tree: false }]
+		const added = { id: ID2, dir: DIR, names: [`${ID2}.filendl`], tree: false }
+		const { journal, file, fs, runRound, written } = setup({ [DIR]: "dir" }, stored)
+		const read = file.read
+		const opened = Promise.withResolvers<void>()
+
+		file.read = () => opened.promise.then(() => read())
+		fs.lstat = () => new Promise(() => undefined)
+		void journal.sweep()
+		journal.add([added])
+		await runRound()
+		opened.resolve()
+		await new Promise(resolve => setImmediate(resolve))
+
+		expect(written()).toEqual([added, ...stored])
 	})
 })

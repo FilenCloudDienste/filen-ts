@@ -349,6 +349,62 @@ describe("main file turns", () => {
 		expect(host$().turns.held).toBe(1)
 	})
 
+	it("a turn taken while its host stops belongs to the next host, which answered it", async () => {
+		const { broker, boot, crash, host, supervisor } = setup(1)
+
+		boot()
+		// Stopping: the call waits for the next host while the old one is still the running one here.
+		host.running = false
+		host.starting = true
+
+		const taking = broker.take(PAGE, A, false)
+
+		expect(supervisor.callTransfers).toHaveBeenCalledOnce()
+		boot()
+		await expect(taking).resolves.toEqual({ ok: true, value: "held" })
+		expect(broker.count()).toBe(1)
+
+		crash()
+		expect(broker.count()).toBe(0)
+	})
+
+	it("a paused turn released while a host stops is released on the next host, which the take waits for", async () => {
+		const { broker, boot, host, host$, releasesSent } = setup(1)
+
+		boot()
+		// Stopping: still the running one here, yet no call reaches it.
+		host.running = false
+		host.starting = true
+
+		const taking = broker.take(PAGE, A, true)
+
+		broker.release(PAGE, A)
+		await flush()
+		expect(releasesSent()).toEqual([])
+
+		boot()
+		await expect(taking).resolves.toEqual({ ok: true, value: "released" })
+		expect(releasesSent()).toEqual([{ ids: [A] }])
+		expect(host$().takes).toHaveLength(0)
+		expect(broker.count()).toBe(0)
+	})
+
+	it("a release its host's end kept from an answer goes to the host that runs by then", async () => {
+		const { broker, boot, supervisor, releasesSent } = setup(1)
+		const answer = Promise.withResolvers<typeof UNAVAILABLE>()
+
+		boot()
+		await broker.take(PAGE, A, false)
+		supervisor.callTransfersIfRunning.mockReturnValueOnce(answer.promise)
+		broker.release(PAGE, A)
+		boot()
+		expect(releasesSent()).toEqual([])
+
+		answer.resolve(UNAVAILABLE)
+		await flush()
+		expect(releasesSent()).toEqual([{ ids: [A] }])
+	})
+
 	it("a turn released while its host starts is given back as the host runs, before the take can hold a place", async () => {
 		const { broker, boot, host, host$, releasesSent } = setup(1)
 
