@@ -532,7 +532,10 @@ jobs:
           mapping="${RUNNER_TEMP}/Filen-${VERSION}-mapping.txt.gz"
           cp "${RUNNER_TEMP}/release/android-store/mapping.txt.gz" "${mapping}"
           if ! gh release view "${GITHUB_REF_NAME}" > /dev/null 2>&1; then
-            gh release create "${GITHUB_REF_NAME}" --draft --latest=false --verify-tag --title "${GITHUB_REF_NAME}" --generate-notes
+            # A failed lookup leaves the start to GitHub: the notes never block a release.
+            prev="$(bash packages/filen-releases/scripts/previousRelease.sh "${GITHUB_REF_NAME}")" || prev=""
+            gh release create "${GITHUB_REF_NAME}" --draft --latest=false --verify-tag --title "${GITHUB_REF_NAME}" \
+              --generate-notes ${prev:+--notes-start-tag "${prev}"}
           fi
           if [ "$(gh release view "${GITHUB_REF_NAME}" --json isDraft --jq .isDraft)" = "true" ]; then
             gh release upload "${GITHUB_REF_NAME}" "${apk}" "${mapping}" --clobber

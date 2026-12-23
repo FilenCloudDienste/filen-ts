@@ -72,4 +72,11 @@ describe("e2ePlan update-kill", () => {
 		expect(step).toMatch(/timeout-minutes: \d+/)
 		expect(step).not.toContain("secrets.")
 	})
+
+	it("uploads its evidence, on an install-depth entry too", () => {
+		const text = readFileSync(fileURLToPath(new URL("../../../../.github/workflows/desktop-e2e.yml", import.meta.url)), "utf8")
+		const condition = /- name: Upload evidence\n\s+if: \$\{\{ always\(\) && \((.+)\) \}\}\n/.exec(text)?.[1]
+
+		expect(condition?.split(" || ")).toContain("matrix.updateKill")
+	})
 })

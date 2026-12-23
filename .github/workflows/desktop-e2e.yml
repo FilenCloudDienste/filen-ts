@@ -1128,7 +1128,7 @@ jobs:
         run: node scripts/ci/e2e.ts --scenario spike-${{ matrix.spike }} ${{ env.TEST_ARGS }} --artifacts e2e-artifacts
       # The harness redacts the account's credentials and every secret it holds from everything it writes there.
       - name: Upload evidence
-        if: ${{ always() && (matrix.spike || matrix.deep || matrix.updateFlow) }}
+        if: ${{ always() && (matrix.spike || matrix.deep || matrix.updateKill || matrix.updateFlow) }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: desktop-e2e-${{ matrix.spike && format('spike-{0}', matrix.spike) || matrix.deep && 'deep' || 'install' }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.format }}${{ matrix.lane && format('-{0}', matrix.lane) || '' }}-${{ github.run_attempt }}

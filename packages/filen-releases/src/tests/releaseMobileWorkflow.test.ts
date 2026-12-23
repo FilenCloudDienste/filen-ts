@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process"
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { describe, expect, it } from "vitest"
@@ -65,6 +65,54 @@ describe("release-mobile.yml", () => {
 		expect(step(text, "Archive the IPA on R2").body).toContain("uploadRelease.sh ios-archive ")
 		expect(step(text, "Publish the GitHub release").body).toContain("--draft=false --latest=false")
 		expect(step(text, "Attach the APK to a draft GitHub release").body).toContain("--draft --latest=false --verify-tag")
+	})
+
+	it.each([
+		[
+			"the previous mobile release",
+			"echo filen-mobile@4.0.19; echo filen-desktop@4.0.20",
+			"--generate-notes --notes-start-tag filen-mobile@4.0.19"
+		],
+		["GitHub's own choice when the lookup fails", "exit 1", "--generate-notes"]
+	])("creates the draft with notes since %s", (_, list, expected) => {
+		const root = mkdtempSync(path.join(tmpdir(), "attach-apk-"))
+
+		try {
+			const bin = path.join(root, "bin")
+			const log = path.join(root, "gh.log")
+
+			for (const directory of [bin, path.join(root, "release", "release-android"), path.join(root, "release", "android-store")]) {
+				mkdirSync(directory, { recursive: true })
+			}
+
+			writeFileSync(path.join(root, "release", "release-android", "Filen.apk"), "apk")
+			writeFileSync(path.join(root, "release", "android-store", "mapping.txt.gz"), "mapping")
+			writeFileSync(
+				path.join(bin, "gh"),
+				`#!/usr/bin/env bash\necho "$*" >> "${log}"\ncase "$2 $*" in\nlist*) ${list} ;;\nview*--json*) echo true ;;\nview*) exit 1 ;;\nesac\n`
+			)
+			chmodSync(path.join(bin, "gh"), 0o755)
+
+			const result = spawnSync("bash", ["-e", "-c", script("Attach the APK to a draft GitHub release")], {
+				cwd: path.resolve(import.meta.dirname, "../../../.."),
+				encoding: "utf8",
+				env: {
+					...process.env,
+					PATH: `${bin}:${process.env["PATH"] ?? ""}`,
+					RUNNER_TEMP: root,
+					GITHUB_REF_NAME: "filen-mobile@4.0.21"
+				}
+			})
+
+			expect(result.status, result.stderr).toBe(0)
+
+			const calls = readFileSync(log, "utf8").split("\n")
+
+			expect(calls.find(call => call.startsWith("release create "))?.endsWith(` ${expected}`)).toBe(true)
+			expect(calls.some(call => call.startsWith("release upload "))).toBe(true)
+		} finally {
+			rmSync(root, { recursive: true, force: true })
+		}
 	})
 
 	it("refuses a tag that does not match app.config.ts before anything builds", () => {

@@ -605,8 +605,12 @@ jobs:
       - name: Attach artifacts to a draft GitHub release
         if: steps.release.outputs.published != 'true'
         run: |
-          gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 || \
-            gh release create "${GITHUB_REF_NAME}" --draft --latest=false --verify-tag --title "${GITHUB_REF_NAME}" --generate-notes
+          if ! gh release view "${GITHUB_REF_NAME}" > /dev/null 2>&1; then
+            # A failed lookup leaves the start to GitHub: the notes never block a release.
+            prev="$(bash packages/filen-releases/scripts/previousRelease.sh "${GITHUB_REF_NAME}")" || prev=""
+            gh release create "${GITHUB_REF_NAME}" --draft --latest=false --verify-tag --title "${GITHUB_REF_NAME}" \
+              --generate-notes ${prev:+--notes-start-tag "${prev}"}
+          fi
           gh release upload "${GITHUB_REF_NAME}" release/* --clobber
       # Downloads what the release now holds: every file must match SHA256SUMS, and the release must hold exactly
       # the files SHA256SUMS names, before anything reaches the feed or the release is made public.

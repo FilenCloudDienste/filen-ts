@@ -303,4 +303,36 @@ describe("every workflow's GitHub releases", () => {
 			}
 		}
 	})
+
+	// Without a start tag GitHub compares with the repository's previous release, which is usually another product's.
+	it("generates notes only since the same product's previous release", () => {
+		const generating: string[] = []
+
+		for (const name of files) {
+			const text = readFileSync(new URL(name, dir), "utf8").replace(/\\\n\s*/g, " ")
+
+			for (const { name: stepName, body } of steps(text)) {
+				if (!body.includes("--generate-notes")) {
+					continue
+				}
+
+				generating.push(name)
+
+				const lookup = body.indexOf(
+					'\n            prev="$(bash packages/filen-releases/scripts/previousRelease.sh "${GITHUB_REF_NAME}")" || prev=""\n'
+				)
+				const missing = body.indexOf('\n          if ! gh release view "${GITHUB_REF_NAME}" ')
+
+				expect(missing, `${name}: ${stepName}`).toBeGreaterThan(-1)
+				expect(lookup, `${name}: ${stepName}`).toBeGreaterThan(missing)
+				expect(body.indexOf("gh release create ")).toBeGreaterThan(lookup)
+
+				for (const [command] of body.matchAll(/\bgh release create [^\n]*/g)) {
+					expect(command, `${name}: ${command}`).toContain('--generate-notes ${prev:+--notes-start-tag "${prev}"}')
+				}
+			}
+		}
+
+		expect(generating.sort()).toEqual(["release-desktop.yml", "release-mobile.yml"])
+	})
 })

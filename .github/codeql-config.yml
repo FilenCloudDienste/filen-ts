@@ -1,5 +1,3 @@
 name: 'CodeQL Configuration'
 paths:
-  - 'packages/filen-web/**/*'
-  - 'packages/filen-mobile/**/*'
-  - 'packages/filen-desktop/**/*'
+  - 'packages/**'
