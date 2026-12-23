@@ -6,6 +6,7 @@ import PreviewVideo from "@/components/drivePreview/previewVideo"
 import PreviewAudio from "@/components/drivePreview/previewAudio"
 import PreviewText from "@/components/drivePreview/previewText"
 import UnavailableOfflineNotice from "@/components/drivePreview/unavailableOfflineNotice"
+import PreviewLoadFailedNotice from "@/components/drivePreview/previewLoadFailedNotice"
 import { useShallow } from "zustand/shallow"
 import useDrivePreviewStore from "@/stores/useDrivePreview.store"
 import useFileUrlQuery from "@/queries/useFileUrl.query"
@@ -21,6 +22,7 @@ import TransportStreamGate from "@/components/drivePreview/transportStreamGate"
 import useGalleryDimensions from "@/components/drivePreview/useGalleryDimensions"
 import ListEmpty from "@/components/ui/listEmpty"
 import { verdictFileOf } from "@/lib/previewType"
+import { providerImageCacheKey } from "@/lib/providerImageCacheKey"
 import { useTranslation } from "react-i18next"
 
 const GalleryItem = ({
@@ -101,6 +103,7 @@ const GalleryItem = ({
 					<ListEmpty
 						icon="eye-off-outline"
 						title={t("no_preview")}
+						onBlack={true}
 					/>
 				) : (
 					spinner
@@ -113,6 +116,15 @@ const GalleryItem = ({
 
 			case "image":
 			case "video": {
+				if (fileUrlQuery.status === "error") {
+					return (
+						<PreviewLoadFailedNotice
+							className="bg-transparent"
+							onRetry={() => fileUrlQuery.refetch()}
+						/>
+					)
+				}
+
 				if (fileUrl === null) {
 					// Resolver succeeded but produced no URL — happens when the device is offline AND the
 					// item is in neither the offline store nor the file cache. An explicit "unavailable
@@ -121,9 +133,12 @@ const GalleryItem = ({
 				}
 
 				if (previewType === "image") {
+					// Keyed by the file: the list hands a removed page's slot to another one, which must not inherit its zoom.
 					return (
 						<PreviewImage
+							key={galleryItemKey(info.item)}
 							fileUrl={fileUrl}
+							cacheKey={providerImageCacheKey(info.item.type === "drive" ? info.item.data.data.uuid : undefined, fileUrl)}
 							zoomScale={galleryZoomScale}
 							onPinchDismiss={goBack}
 							onZoomChange={onZoomChange}

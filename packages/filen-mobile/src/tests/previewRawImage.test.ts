@@ -44,8 +44,12 @@ vi.mock("@/components/ui/listEmpty", async () => {
 	const { createElement: h } = await import("react")
 
 	return {
-		default: (props: { icon: string; title: string; description?: string }) =>
-			h("div", { "data-testid": "list-empty", "data-icon": props.icon }, `${props.title}|${props.description ?? ""}`)
+		default: (props: { icon: string; title: string; description?: string; onBlack?: boolean }) =>
+			h(
+				"div",
+				{ "data-testid": "list-empty", "data-icon": props.icon, "data-on-black": props.onBlack },
+				`${props.title}|${props.description ?? ""}`
+			)
 	}
 })
 
@@ -135,6 +139,7 @@ describe("PreviewRawImage", () => {
 
 		expect(empty?.textContent).toBe("no_preview|")
 		expect(empty?.getAttribute("data-icon")).toBe("eye-off-outline")
+		expect(empty?.getAttribute("data-on-black")).toBe("true")
 		expect(container.querySelector("img")).toBeNull()
 	})
 

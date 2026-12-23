@@ -55,7 +55,7 @@ vi.mock("react-native-safe-area-context", () => ({
 }))
 
 vi.mock("uniwind", () => ({
-	useResolveClassNames: () => ({ backgroundColor: "#000" }),
+	useResolveClassNames: (className: string) => ({ backgroundColor: "#000", color: `resolved:${className}` }),
 	useUniwind: () => ({ theme: "dark" })
 }))
 
@@ -74,7 +74,7 @@ vi.mock("@/components/drivePreview/previewStatus", async () => {
 	const { createElement: h } = await import("react")
 
 	return {
-		PreviewSpinner: () => h("div", { "data-testid": "spinner" }),
+		PreviewSpinner: (props: { color?: string }) => h("div", { "data-testid": "spinner", "data-color": props.color }),
 		PreviewMessage: (props: { text: string }) => h("div", { "data-testid": "message" }, props.text),
 		PreviewStatusMessage: (props: { text: string }) => h("div", null, props.text)
 	}
@@ -92,7 +92,10 @@ function marker(testId: string) {
 	return async () => {
 		const { createElement: h } = await import("react")
 
-		return { default: () => h("div", { "data-testid": testId }), backgroundColors: { normal: { dark: "#000", light: "#fff" } } }
+		return {
+			default: (props: { onBlack?: boolean }) => h("div", { "data-testid": testId, "data-on-black": props.onBlack }),
+			backgroundColors: { normal: { dark: "#000", light: "#fff" } }
+		}
 	}
 }
 
@@ -162,5 +165,30 @@ describe("PreviewDocumentGate — a drive file over its viewer's cap", () => {
 		const { container } = render(createElement(PreviewPdf, { item: page("scan.pdf", 10) }))
 
 		expect(container.querySelector("[data-testid='message']")?.textContent).toBe("pdf_too_large")
+	})
+})
+
+describe("PreviewDocumentGate — colours of its opaque page", () => {
+	beforeEach(() => {
+		mockUseRangeSource.mockReset().mockReturnValue({ status: "pending" })
+	})
+
+	it("loads with a spinner in the theme's foreground", () => {
+		mockUseFileUriQuery.mockReset().mockReturnValue({ status: "pending", fetchStatus: "fetching", data: undefined })
+
+		const { container } = render(createElement(PreviewPdf, { item: page("scan.pdf", 10) }))
+
+		expect(container.querySelector("[data-testid='spinner']")?.getAttribute("data-color")).toBe("resolved:text-foreground")
+	})
+
+	it.each([
+		["offline", { status: "pending", fetchStatus: "paused" }],
+		["failed", { status: "error", fetchStatus: "idle" }]
+	])("shows the %s notice in theme colours", (testId, query) => {
+		mockUseFileUriQuery.mockReset().mockReturnValue({ ...query, data: undefined })
+
+		const { container } = render(createElement(PreviewPdf, { item: page("scan.pdf", 10) }))
+
+		expect(container.querySelector(`[data-testid='${testId}']`)?.getAttribute("data-on-black")).toBe("false")
 	})
 })

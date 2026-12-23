@@ -81,6 +81,7 @@ const PreviewRawImage = ({
 				<ListEmpty
 					icon="eye-off-outline"
 					title={t("no_preview")}
+					onBlack={true}
 				/>
 			)
 		}

@@ -2,7 +2,7 @@
 
 import { vi, describe, it, expect, beforeEach } from "vitest"
 import { createElement } from "react"
-import { render } from "@testing-library/react"
+import { fireEvent, render } from "@testing-library/react"
 
 const { mockUseFileUrlQuery } = vi.hoisted(() => ({
 	mockUseFileUrlQuery: vi.fn()
@@ -80,7 +80,20 @@ vi.mock("@/components/drivePreview/previewImage", async () => {
 	const { createElement: h } = await import("react")
 
 	return {
-		default: (props: { fileUrl: string }) => h("img", { "data-testid": "preview-image", src: props.fileUrl })
+		default: (props: { fileUrl: string; cacheKey?: string }) =>
+			h("img", {
+				"data-testid": "preview-image",
+				src: props.fileUrl,
+				"data-cache-key": props.cacheKey
+			})
+	}
+})
+
+vi.mock("@/components/drivePreview/previewLoadFailedNotice", async () => {
+	const { createElement: h } = await import("react")
+
+	return {
+		default: (props: { onRetry: () => void }) => h("button", { "data-testid": "load-failed", onClick: props.onRetry })
 	}
 })
 
@@ -94,7 +107,13 @@ function marker(testId: string) {
 
 vi.mock("react-i18next", async () => await import("@/tests/mocks/reactI18next"))
 vi.mock("@/components/drivePreview/transportStreamGate", marker("ts-gate"))
-vi.mock("@/components/ui/listEmpty", marker("no-preview"))
+
+vi.mock("@/components/ui/listEmpty", async () => {
+	const { createElement: h } = await import("react")
+
+	return { default: (props: { onBlack?: boolean }) => h("div", { "data-testid": "no-preview", "data-on-black": props.onBlack }) }
+})
+
 vi.mock("@/components/drivePreview/previewSvg", marker("preview-svg"))
 vi.mock("@/components/drivePreview/previewVideo", marker("preview-video"))
 vi.mock("@/components/drivePreview/previewAudio", marker("preview-audio"))
@@ -106,31 +125,31 @@ import GalleryItem from "@/components/drivePreview/galleryItem"
 import fileKindVerdicts from "@/lib/fileKindVerdicts"
 import { isUnavailableOffline } from "@/components/drivePreview/previewAvailability"
 
-function renderItem(
-	name: string,
-	index = 0,
-	{ size = 1n, verdict, unplayable }: { size?: bigint; verdict?: string; unplayable?: boolean } = {}
-) {
-	return render(
-		createElement(GalleryItem, {
-			info: {
-				item: {
-					type: "drive" as const,
-					data: {
-						type: "file" as const,
-						data: { uuid: "file-uuid", size, canMakeThumbnail: true, undecryptable: false, decryptedMeta: { name } }
-					},
-					...(verdict === undefined ? {} : { verdict }),
-					...(unplayable ? { unplayable } : {})
+type ItemOptions = { size?: bigint; verdict?: string; unplayable?: boolean; uuid?: string }
+
+function itemElement(name: string, index = 0, { size = 1n, verdict, unplayable, uuid = "file-uuid" }: ItemOptions = {}) {
+	return createElement(GalleryItem, {
+		info: {
+			item: {
+				type: "drive" as const,
+				data: {
+					type: "file" as const,
+					data: { uuid, size, canMakeThumbnail: true, undecryptable: false, decryptedMeta: { name } }
 				},
-				index,
-				target: "Cell",
-				extraData: undefined
-			} as never,
-			galleryZoomScale: { value: 1 } as never,
-			goBack: vi.fn()
-		})
-	)
+				...(verdict === undefined ? {} : { verdict }),
+				...(unplayable ? { unplayable } : {})
+			},
+			index,
+			target: "Cell",
+			extraData: undefined
+		} as never,
+		galleryZoomScale: { value: 1 } as never,
+		goBack: vi.fn()
+	})
+}
+
+function renderItem(name: string, index = 0, options: ItemOptions = {}) {
+	return render(itemElement(name, index, options))
 }
 
 describe("GalleryItem — URL resolution only for URL-rendered types", () => {
@@ -212,6 +231,47 @@ describe("GalleryItem — rawImage", () => {
 		expect(container.querySelector("[data-testid='offline-notice']")).not.toBeNull()
 	})
 
+	it("keys an image the HTTP provider serves by its file, and one on disk by its URL", () => {
+		mockUseFileUrlQuery.mockReturnValue({ status: "success", data: "http://127.0.0.1:4000/file?token=a" })
+
+		expect(renderItem("photo.jpg").container.querySelector("img")?.getAttribute("data-cache-key")).toBe("full:file-uuid")
+
+		mockUseFileUrlQuery.mockReturnValue({ status: "success", data: "file:///cache/photo.jpg" })
+
+		expect(renderItem("photo.jpg").container.querySelector("img")?.hasAttribute("data-cache-key")).toBe(false)
+	})
+
+	it("mounts the image page anew for another file in the same slot, not for another URL of the same one", () => {
+		mockUseFileUrlQuery.mockReturnValue({ status: "success", data: "http://127.0.0.1:4000/file?token=a" })
+
+		const { container, rerender } = renderItem("photo.jpg", 0, { uuid: "first" })
+		const image = () => container.querySelector("[data-testid='preview-image']")
+		const first = image()
+
+		mockUseFileUrlQuery.mockReturnValue({ status: "success", data: "file:///cache/photo.jpg" })
+		rerender(itemElement("photo.jpg", 0, { uuid: "first" }))
+
+		expect(image()).toBe(first)
+
+		rerender(itemElement("photo.jpg", 0, { uuid: "second" }))
+
+		expect(image()).not.toBeNull()
+		expect(image()).not.toBe(first)
+	})
+
+	it.each(["photo.jpg", "clip.mp4"])("offers a Retry when the URL of %s could not be resolved", name => {
+		const refetch = vi.fn()
+
+		mockUseFileUrlQuery.mockReturnValue({ status: "error", data: undefined, error: new Error("timeout"), refetch })
+
+		const { container } = renderItem(name)
+
+		fireEvent.click(container.querySelector("[data-testid='load-failed']") as Element)
+
+		expect(refetch).toHaveBeenCalledTimes(1)
+		expect(container.querySelector("[data-testid='spinner']")).toBeNull()
+	})
+
 	it("never shows the offline notice for RAW from the disabled file-url query", () => {
 		mockUseFileUrlQuery.mockReturnValue({ status: "success", data: null })
 
@@ -266,7 +326,7 @@ describe("GalleryItem — transport stream gate", () => {
 	it("shows no preview for a stream the gate found unplayable", () => {
 		const { container } = renderItem("clip.m2ts", 0, { size: STREAM_SIZED, unplayable: true })
 
-		expect(container.querySelector("[data-testid='no-preview']")).not.toBeNull()
+		expect(container.querySelector("[data-testid='no-preview']")?.getAttribute("data-on-black")).toBe("true")
 		expect(container.querySelector("[data-testid='ts-gate']")).toBeNull()
 	})
 

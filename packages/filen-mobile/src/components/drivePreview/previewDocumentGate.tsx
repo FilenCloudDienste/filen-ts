@@ -3,6 +3,7 @@ import { type StyleProp, type ViewStyle } from "react-native"
 import useFileUriQuery from "@/queries/useFileUri.query"
 import useRangeSource, { type RangeSource } from "@/hooks/useRangeSource"
 import useIsOnline from "@/hooks/useIsOnline"
+import { useResolveClassNames } from "@/hooks/useResolveClassNames"
 import { isUnavailableOffline } from "@/components/drivePreview/previewAvailability"
 import UnavailableOfflineNotice from "@/components/drivePreview/unavailableOfflineNotice"
 import PreviewLoadFailedNotice from "@/components/drivePreview/previewLoadFailedNotice"
@@ -32,6 +33,7 @@ const PreviewDocumentGate = ({
 	children: (source: Extract<RangeSource, { status: "ready" }>) => ReactNode
 }) => {
 	const isOnline = useIsOnline()
+	const textForeground = useResolveClassNames("text-foreground")
 	// A drive file its size already refuses is never fetched.
 	const declaredTooLarge = item.type === "drive" && Number(item.data.data.decryptedMeta?.size ?? 0) > maxBytes
 	const query = useFileUriQuery(galleryItemFileSource(item), {
@@ -55,6 +57,7 @@ const PreviewDocumentGate = ({
 	if (isUnavailableOffline(query, isOnline)) {
 		return (
 			<UnavailableOfflineNotice
+				onBlack={false}
 				className="bg-background"
 				style={style}
 			/>
@@ -64,6 +67,7 @@ const PreviewDocumentGate = ({
 	if (query.status === "error") {
 		return (
 			<PreviewLoadFailedNotice
+				onBlack={false}
 				style={style}
 				onRetry={() => query.refetch()}
 			/>
@@ -93,7 +97,12 @@ const PreviewDocumentGate = ({
 		return children(source)
 	}
 
-	return <PreviewSpinner style={style} />
+	return (
+		<PreviewSpinner
+			style={style}
+			color={textForeground.color}
+		/>
+	)
 }
 
 export default PreviewDocumentGate

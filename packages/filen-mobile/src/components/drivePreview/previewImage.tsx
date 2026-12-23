@@ -7,6 +7,7 @@ import { type SharedValue } from "react-native-reanimated"
 
 const PreviewImage = ({
 	fileUrl,
+	cacheKey,
 	zoomScale,
 	onPinchDismiss,
 	onZoomChange,
@@ -14,6 +15,8 @@ const PreviewImage = ({
 	onPinchActiveChange
 }: {
 	fileUrl: string
+	// Names the image where its URL does not last (providerImageCacheKey.ts); without one the URL does.
+	cacheKey?: string
 	zoomScale: SharedValue<number>
 	onPinchDismiss: () => void
 	onZoomChange?: (zoom: number) => void
@@ -23,12 +26,23 @@ const PreviewImage = ({
 	const dimensions = useWindowDimensions()
 	const [loadStatus, setLoadStatus] = useState<"loading" | "loaded" | "error">("loading")
 	const [contentSize, setContentSize] = useState<{ width: number; height: number } | null>(null)
-	const [prevFileUrl, setPrevFileUrl] = useState<string>(fileUrl)
+	// Counts the retries, each in a new native view: with an unchanged source the same view would not load again.
+	const [attempt, setAttempt] = useState<number>(0)
+	const imageKey = cacheKey ?? fileUrl
+	const [prevSource, setPrevSource] = useState<{ fileUrl: string; imageKey: string }>({ fileUrl, imageKey })
 
-	if (fileUrl !== prevFileUrl) {
-		setPrevFileUrl(fileUrl)
+	const startOver = () => {
 		setLoadStatus("loading")
 		setContentSize(null)
+	}
+
+	if (fileUrl !== prevSource.fileUrl || imageKey !== prevSource.imageKey) {
+		setPrevSource({ fileUrl, imageKey })
+
+		// Under the same key an image already shown stays valid. The native view loads a changed URL by itself.
+		if (imageKey !== prevSource.imageKey || loadStatus !== "loaded") {
+			startOver()
+		}
 	}
 
 	const imageStyle = {
@@ -56,14 +70,16 @@ const PreviewImage = ({
 				contentSize={contentSize ?? undefined}
 			>
 				<Image
+					key={attempt}
 					className="flex-1 bg-transparent"
 					source={{
-						uri: fileUrl
+						uri: fileUrl,
+						cacheKey
 					}}
 					contentFit="contain"
 					cachePolicy="disk"
 					style={imageStyle}
-					recyclingKey={`preview-image-${fileUrl}`}
+					recyclingKey={`preview-image-${imageKey}`}
 					onLoad={e =>
 						setContentSize({
 							width: e.source.width,
@@ -74,7 +90,15 @@ const PreviewImage = ({
 					onError={() => setLoadStatus("error")}
 				/>
 			</ZoomableView>
-			{loadStatus !== "loaded" ? <PreviewLoadingOverlay status={loadStatus} /> : null}
+			{loadStatus !== "loaded" ? (
+				<PreviewLoadingOverlay
+					status={loadStatus}
+					onRetry={() => {
+						setAttempt(attempt + 1)
+						startOver()
+					}}
+				/>
+			) : null}
 		</>
 	)
 }

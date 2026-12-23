@@ -1,3 +1,4 @@
+import { cn } from "@filen/shared"
 import View from "@/components/ui/view"
 import Text from "@/components/ui/text"
 import Ionicons from "@expo/vector-icons/Ionicons"
@@ -9,28 +10,32 @@ import { useTranslation } from "react-i18next"
 // `flex-1` + center alignment puts the content at the true middle of the list area.
 // For `FlashList.ListEmptyComponent` usage, the list must set
 // `contentContainerStyle={{ flexGrow: 1 }}` so this view can stretch to fill.
+// `onBlack`: shown on a backdrop that is black in both themes.
 const ListEmpty = ({
 	icon,
 	title,
 	description,
-	action
+	action,
+	onBlack = false
 }: {
 	icon: React.ComponentProps<typeof Ionicons>["name"]
 	title: string
 	description?: string
 	action?: React.ReactNode
+	onBlack?: boolean
 }) => {
-	const textMutedForeground = useResolveClassNames("text-muted-foreground")
+	const mutedClassName = onBlack ? "text-white/70" : "text-muted-foreground"
+	const mutedStyle = useResolveClassNames(mutedClassName)
 
 	return (
 		<View className="flex-1 items-center justify-center bg-transparent gap-0.5 px-16">
 			<Ionicons
 				name={icon}
 				size={64}
-				color={textMutedForeground.color}
+				color={mutedStyle.color}
 			/>
-			<Text className="text-base text-foreground mt-1 text-center max-w-xs">{title}</Text>
-			{description ? <Text className="text-xs text-muted-foreground text-center max-w-xs">{description}</Text> : null}
+			<Text className={cn("text-base mt-1 text-center max-w-xs", onBlack ? "text-white" : "text-foreground")}>{title}</Text>
+			{description ? <Text className={cn("text-xs text-center max-w-xs", mutedClassName)}>{description}</Text> : null}
 			{action ? <View className="mt-4 bg-transparent">{action}</View> : null}
 		</View>
 	)

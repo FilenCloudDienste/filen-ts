@@ -37,6 +37,7 @@ export function AudioThumbnail({
 				}}
 				contentFit="contain"
 				cachePolicy="disk"
+				enforceEarlyResizing={true}
 				recyclingKey={recyclingKey}
 			/>
 		)
