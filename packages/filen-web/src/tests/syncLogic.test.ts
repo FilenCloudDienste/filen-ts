@@ -130,6 +130,7 @@ describe("sync copy", () => {
 			"rootExpired",
 			"rootRefused",
 			"localRootMissing",
+			"binMissing",
 			"localRootUnsupported",
 			"localRootChanged",
 			"remoteRootMissing",

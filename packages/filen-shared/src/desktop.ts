@@ -805,6 +805,8 @@ export type DesktopSyncErrorCode =
 	| "rootExpired"
 	| "rootRefused"
 	| "localRootMissing"
+	// Nothing was moved to the pair's bin yet, so there is no directory to show.
+	| "binMissing"
 	| "localRootUnsupported"
 	| "localRootChanged"
 	| "remoteRootMissing"
@@ -1636,8 +1638,8 @@ export interface DesktopOfflineUuids {
 
 // snapshot: everything the store holds, replacing what the page has; re-read what it shows. changed: `added`/`removed`
 // apply to the uuid sets; `rows` true when the store's rows changed (a uuid added or removed, or a row changed in place:
-// a rename, a move, a re-root), so re-read what it shows; false when only `status` changed (a pass starting or ending),
-// so nothing need be re-read.
+// a rename, a move, a re-root, an item's state, error or totals), so re-read what it shows; false when only `status`
+// changed (a pass starting or ending), so nothing need be re-read.
 export type DesktopOfflineEvent =
 	| { t: "snapshot"; status: DesktopOfflineStatus; local: DesktopOfflineUuids }
 	| { t: "changed"; status: DesktopOfflineStatus; added: DesktopOfflineUuids; removed: DesktopOfflineUuids; rows: boolean }

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -1554,6 +1554,26 @@ describe("registerSyncIpc", () => {
 		expect(await invoke("reveal", "7", "bin")).toEqual({ ok: true, value: null })
 		expect(await service.reveal("8", "root")).toEqual({ ok: false, error: { code: "pairNotFound" } })
 		await expect(invoke("reveal", "7", "empty")).rejects.toThrow("invalid sync payload")
+	})
+
+	it("says why a root or bin did not open: missing root, bin not created yet, or neither", async () => {
+		const gone = path.join(directory, "gone")
+		const { invoke, openPath } = setup({
+			pairs: [shellPair({ localRoot: directory }), shellPair({ pairId: "8", localRoot: gone })]
+		})
+		const bin = path.join(directory, ".filen-sync-trash")
+
+		openPath.mockResolvedValue("Failed to open path")
+
+		expect(await invoke("reveal", "8", "root")).toEqual({ ok: false, error: { code: "localRootMissing" } })
+		expect(await invoke("reveal", "8", "bin")).toEqual({ ok: false, error: { code: "localRootMissing" } })
+		expect(await invoke("reveal", "7", "root")).toEqual({ ok: false, error: { code: "unknown" } })
+		expect(await invoke("reveal", "7", "bin")).toEqual({ ok: false, error: { code: "binMissing" } })
+		// The engine marks only the bins it creates itself.
+		await expect(stat(bin)).rejects.toThrow("ENOENT")
+
+		await mkdir(bin)
+		expect(await invoke("reveal", "7", "bin")).toEqual({ ok: false, error: { code: "unknown" } })
 	})
 
 	it("shows engine text with verbatim paths as Windows spells them (activity, unsyncable details)", async () => {

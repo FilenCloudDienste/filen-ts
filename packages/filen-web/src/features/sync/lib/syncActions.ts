@@ -8,7 +8,8 @@ export function syncErrorLabel(error: DesktopSyncError): string {
 	return i18n.t(`sync:${syncErrorKey(error)}`)
 }
 
-// A sync call whose failure the user only needs to hear about: the error as a toast, null for the caller.
+// A sync call whose failure the user only needs to hear about: the error as a toast, null for the caller. A bin with
+// nothing in it yet is no failure to them.
 export async function runSyncAction<T>(call: () => Promise<DesktopSyncResult<T>>): Promise<{ value: T } | null> {
 	let result: DesktopSyncResult<T>
 
@@ -20,7 +21,13 @@ export async function runSyncAction<T>(call: () => Promise<DesktopSyncResult<T>>
 	}
 
 	if (!result.ok) {
-		toast.error(syncErrorLabel(result.error))
+		const label = syncErrorLabel(result.error)
+
+		if (result.error.code === "binMissing") {
+			toast.info(label)
+		} else {
+			toast.error(label)
+		}
 
 		return null
 	}

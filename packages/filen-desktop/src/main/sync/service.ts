@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { lstat } from "node:fs/promises"
 import path from "node:path"
 import type { OpenDialogOptions, OpenDialogReturnValue } from "electron"
 import {
@@ -173,6 +174,13 @@ function plainUnsyncable(entry: DesktopSyncUnsyncable): DesktopSyncUnsyncable {
 
 function plainProblem(entry: DesktopSyncProblem): DesktopSyncProblem {
 	return { ...entry, relPath: stripVerbatimIn(entry.relPath), detail: stripVerbatimIn(entry.detail) }
+}
+
+function isMissing(target: string): Promise<boolean> {
+	return lstat(target).then(
+		() => false,
+		(error: unknown) => errorCode(error) === "ENOENT"
+	)
 }
 
 function fail(code: DesktopSyncErrorCode, message?: string): { ok: false; error: { code: DesktopSyncErrorCode; message?: string } } {
@@ -1480,7 +1488,16 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 			const directory = target === "root" ? root : path.join(root, BIN_DIR)
 
 			// openPath answers with an error message, "" on success.
-			return (await deps.shell.openPath(directory)) === "" ? DONE : fail("localRootMissing")
+			if ((await deps.shell.openPath(directory)) === "") {
+				return DONE
+			}
+
+			if ((await realDirectory(root)) === null) {
+				return fail("localRootMissing")
+			}
+
+			// The engine creates the bin with the first item it moves there.
+			return fail(target === "bin" && (await isMissing(directory)) ? "binMissing" : "unknown")
 		},
 		// A pair kept only to tell the user the engine refused it goes with its notice.
 		dismissNotice: async (pairId, notice) => {

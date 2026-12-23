@@ -772,6 +772,8 @@ export const sync = {
 	errorRootRefused: "This directory can't be synced.",
 	/** Error — the local directory is gone */
 	errorLocalRootMissing: "The directory on this device is missing.",
+	/** Toast — the pair's bin can't be shown because nothing was moved to it yet */
+	errorBinMissing: "This pair's bin is empty.",
 	/** Error — the local directory's path has characters sync can't read */
 	errorLocalRootUnsupported: "The path of the directory on this device can't be read. Rename it or choose another.",
 	/** Error — another directory took the place of the chosen one after it was checked */

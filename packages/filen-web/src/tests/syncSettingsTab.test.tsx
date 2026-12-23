@@ -1,14 +1,24 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { cleanup, render, screen } from "@testing-library/react"
-import type { DesktopSyncPair } from "@filen/shared/desktop"
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import type { DesktopSyncErrorCode, DesktopSyncPair } from "@filen/shared/desktop"
 import "@/lib/i18n"
 import { useSyncStore } from "@/features/sync/lib/syncStore"
 
 // The Settings tab's Pause row is gated like the detail header's: a running pair whose cloud directory was deleted
 // keeps retrying, which resumes it after a restore from the trash.
 
+const { reveal, toast } = vi.hoisted(() => ({
+	reveal: vi.fn((_pairId: string, _target: string): Promise<unknown> => Promise.resolve({ ok: true, value: null })),
+	toast: { error: vi.fn(), info: vi.fn() }
+}))
+
+vi.mock("sonner", () => ({ toast }))
+vi.mock("@/lib/desktop", async original => ({
+	...(await original<typeof import("@/lib/desktop")>()),
+	desktopBridge: () => ({ sync: { reveal } })
+}))
 vi.mock("@/features/sync/hooks/useRemoteDirectoryName", () => ({ useRemoteDirectoryName: () => "Projects" }))
 vi.mock("@/features/sync/components/removePairDialog", () => ({ RemovePairDialog: () => null }))
 vi.mock("@/features/sync/components/backlogDialog", () => ({ BacklogDialog: () => null }))
@@ -17,6 +27,7 @@ const { SettingsTab } = await import("@/features/sync/components/settingsTab")
 
 afterEach(() => {
 	cleanup()
+	vi.clearAllMocks()
 	useSyncStore.setState({ overview: null })
 })
 
@@ -70,5 +81,29 @@ describe("SettingsTab pause row", () => {
 		show({ ...PAIR, phase: "idle", halted: null })
 
 		expect(screen.getByRole("button", { name: "Pause" }).hasAttribute("disabled")).toBe(false)
+	})
+})
+
+describe("SettingsTab bin row", () => {
+	async function showBin(code: DesktopSyncErrorCode): Promise<void> {
+		reveal.mockResolvedValueOnce({ ok: false, error: { code } })
+		show({ ...PAIR, phase: "idle", halted: null })
+		fireEvent.click(screen.getByRole("button", { name: "Show", description: "Bin" }))
+		await waitFor(() => {
+			expect(toast.info.mock.calls.length + toast.error.mock.calls.length).toBe(1)
+		})
+		expect(reveal).toHaveBeenCalledExactlyOnceWith("pair-1", "bin")
+	}
+
+	it("says without an error that a bin the pair never used is empty", async () => {
+		await showBin("binMissing")
+
+		expect(toast.info).toHaveBeenCalledWith("This pair's bin is empty.")
+	})
+
+	it("reports a missing local directory as an error", async () => {
+		await showBin("localRootMissing")
+
+		expect(toast.error).toHaveBeenCalledWith("The directory on this device is missing.")
 	})
 })

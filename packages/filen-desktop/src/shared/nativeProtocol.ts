@@ -119,6 +119,7 @@ const errorCodeSchema = pinned<DesktopSyncErrorCode>()(
 		"rootExpired",
 		"rootRefused",
 		"localRootMissing",
+		"binMissing",
 		"localRootUnsupported",
 		"localRootChanged",
 		"remoteRootMissing",
@@ -1380,8 +1381,9 @@ export type NativeFatalReason = "addonLoad" | "session" | "baselineInUse" | "ope
 // new host's first message starts a round. A host never changes the flag mid-round; main drops the pending round when
 // one does (a snapshot message drops a pending delta, a delta message a pending snapshot). A starting host may post
 // before `ready`; main takes those messages like any other. `rows`: the store's rows changed (a uuid added or removed,
-// or a row changed in place: a rename, a move, a re-root), so a page re-reads what it shows; false when only the status
-// changed. The same on every message of a round, and true on every message of a snapshot round.
+// or a row changed in place: a rename, a move, a re-root, an item's state, error or totals), so a page re-reads what it
+// shows; false when only the status changed. The same on every message of a round, and true on every message of a
+// snapshot round.
 export interface NativeOfflineMessage {
 	t: "offline"
 	snapshot: boolean
