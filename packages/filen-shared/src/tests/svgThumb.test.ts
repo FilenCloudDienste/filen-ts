@@ -70,6 +70,14 @@ describe("prepareSvgThumb — sizing", () => {
 		expect(rootTag(result.markup)).toContain('data-x="1')
 	})
 
+	it("starts the markup with one byte order mark, so no declared encoding makes it read differently", () => {
+		const declared = '<?xml version="1.0" encoding="ISO-2022-JP"?><svg viewBox="0 0 1 1"/>'
+
+		for (const text of [declared, `\uFEFF${declared}`]) {
+			expect(prepared(text).markup).toMatch(/^\uFEFF<\?xml /)
+		}
+	})
+
 	it("keeps a self-closing root self-closing", () => {
 		expect(prepared('<svg viewBox="0 0 1 1"/>').markup.endsWith("/>")).toBe(true)
 	})
@@ -124,6 +132,41 @@ describe("prepareSvgThumb — refusals", () => {
 	it("accepts a plain string entity, as Illustrator exports declare", () => {
 		const illustrator =
 			'<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "x.dtd" [<!ENTITY ns_svg "http://www.w3.org/2000/svg">]><svg viewBox="0 0 2 1"/>'
+
+		expect(prepareSvgThumb(illustrator, MAX)).toMatchObject({ type: "ok", width: 384, height: 192 })
+	})
+
+	it("refuses one large entity referenced many times (quadratic blowup)", () => {
+		const bomb = `<!DOCTYPE svg [<!ENTITY a "${"<g/>".repeat(16 * 1024)}">]><svg>${"&a;".repeat(1000)}</svg>`
+
+		expect(prepareSvgThumb(bomb, MAX)).toEqual({ type: "rejected", reason: "unsupported" })
+	})
+
+	it("bounds the expansion at 4 MiB, counting references in the root tag too", () => {
+		const entity = `<!ENTITY a "${"x".repeat(1024 * 1024 + 1)}">`
+		const svg = (inBody: number): string => `<!DOCTYPE svg [${entity}]><svg data-a="&a;">${"&a;".repeat(inBody)}</svg>`
+
+		expect(prepareSvgThumb(svg(2), MAX).type).toBe("ok")
+		expect(prepareSvgThumb(svg(3), MAX)).toEqual({ type: "rejected", reason: "unsupported" })
+	})
+
+	it("accepts namespace entities used throughout, with thousands of references that expand nothing", () => {
+		const names = Array.from({ length: 24 }, (_, index) => `ns_${String(index)}`)
+		const declared = names.map(name => `<!ENTITY ${name} "http://ns.adobe.com/${name}/${"1.0/".repeat(12)}">`).join("\n")
+		const used = names.map(name => `xmlns:${name}="&${name};"`).join(" ")
+		const inert = "&#xA;&#10;&amp;&lt;&gt;&quot;&apos;".repeat(5000)
+		const illustrator = `<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "x.dtd" [${declared}]><svg ${used} viewBox="0 0 2 1"><metadata>${inert}</metadata></svg>`
+
+		expect(prepareSvgThumb(illustrator, MAX)).toMatchObject({ type: "ok", width: 384, height: 192 })
+	})
+
+	it("accepts one short entity per style, referenced on every drawn element", () => {
+		const declared = Array.from(
+			{ length: 60 },
+			(_, index) => `<!ENTITY st${String(index)} "fill:#0${String(index)};stroke:#${"0".repeat(60)};">`
+		)
+		const drawn = Array.from({ length: 3000 }, (_, index) => `<path style="&st${String(index % 60)};" d="M0 0h1"/>`)
+		const illustrator = `<!DOCTYPE svg [${declared.join("\n")}]><svg viewBox="0 0 2 1">${drawn.join("")}</svg>`
 
 		expect(prepareSvgThumb(illustrator, MAX)).toMatchObject({ type: "ok", width: 384, height: 192 })
 	})

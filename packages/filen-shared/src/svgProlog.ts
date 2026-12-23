@@ -25,12 +25,14 @@ function skipWhitespace(text: string, from: number): number {
 	return index
 }
 
-// The index of the ">" closing a DOCTYPE whose name starts at `from`, and its internal subset, if any; null
-// when it never closes. Tokenised, never searched for: a quoted literal, a comment or a processing
-// instruction may contain "]>" or ">", and a scan that stopped there would judge only a prefix of the
-// subset (letting an entity chain after it through) or take a "<svg" inside it for the root.
-function doctypeEnd(text: string, from: number): { end: number; subset?: string } | null {
+// The index of the ">" closing a DOCTYPE whose name starts at `from`, its internal subset, if any, and the
+// length of its longest quoted literal; null when it never closes. Tokenised, never searched for: a quoted
+// literal, a comment or a processing instruction may contain "]>" or ">", and a scan that stopped there would
+// judge only a prefix of the subset (letting an entity chain after it through) or take a "<svg" inside it for
+// the root.
+function doctypeEnd(text: string, from: number): { end: number; subset?: string; longestLiteral: number } | null {
 	let subsetStart = -1
+	let longestLiteral = 0
 
 	for (let index = from; index < text.length; index++) {
 		const char = text.charAt(index)
@@ -58,15 +60,16 @@ function doctypeEnd(text: string, from: number): { end: number; subset?: string 
 				return null
 			}
 
+			longestLiteral = Math.max(longestLiteral, close - index - 1)
 			index = close
 		} else if (char === "[" && subsetStart === -1) {
 			subsetStart = index
 		} else if (char === "]" && subsetStart !== -1) {
 			const close = skipWhitespace(text, index + 1)
 
-			return text.charAt(close) === ">" ? { end: close, subset: text.slice(subsetStart, index + 1) } : null
+			return text.charAt(close) === ">" ? { end: close, subset: text.slice(subsetStart, index + 1), longestLiteral } : null
 		} else if (char === ">" && subsetStart === -1) {
-			return { end: index }
+			return { end: index, longestLiteral }
 		}
 	}
 
@@ -74,9 +77,11 @@ function doctypeEnd(text: string, from: number): { end: number; subset?: string 
 }
 
 // Index just past the prolog of `text` (a leading byte order mark skipped), where the root element should
-// start; "unsafe" for a DOCTYPE that could expand, "corrupt" for a prolog that never ends.
-export function svgRootStart(text: string): number | SvgPrologRefusal {
+// start, and an upper bound for the length of any entity the DOCTYPE declares, 0 when it declares none; "unsafe"
+// for a DOCTYPE that could expand, "corrupt" for a prolog that never ends.
+export function readSvgProlog(text: string): { rootStart: number; maxEntityLength: number } | SvgPrologRefusal {
 	let index = skipWhitespace(text, text.charCodeAt(0) === 0xfeff ? 1 : 0)
+	let maxEntityLength = 0
 
 	for (;;) {
 		if (text.startsWith("<?", index)) {
@@ -106,9 +111,19 @@ export function svgRootStart(text: string): number | SvgPrologRefusal {
 				return "unsafe"
 			}
 
+			if (doctype.subset?.includes("<!ENTITY") === true) {
+				maxEntityLength = doctype.longestLiteral
+			}
+
 			index = skipWhitespace(text, doctype.end + 1)
 		} else {
-			return index
+			return { rootStart: index, maxEntityLength }
 		}
 	}
+}
+
+export function svgRootStart(text: string): number | SvgPrologRefusal {
+	const prolog = readSvgProlog(text)
+
+	return typeof prolog === "string" ? prolog : prolog.rootStart
 }

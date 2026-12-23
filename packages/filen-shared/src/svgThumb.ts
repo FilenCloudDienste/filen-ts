@@ -1,4 +1,4 @@
-import { svgRootStart } from "./svgProlog"
+import { readSvgProlog } from "./svgProlog"
 
 // Readies an untrusted SVG document for rasterising into a thumbnail. The security boundary is not
 // here: the markup is only ever loaded as an <img>, where the SVG spec's secure mode runs no script,
@@ -7,8 +7,9 @@ import { svgRootStart } from "./svgProlog"
 // rendering starts) and stamps a thumbnail-sized width and height on the root, which every engine
 // needs to draw the image crisply and Firefox needs to draw it at all.
 //
-// Only the prolog and the root start tag are read, never the whole document: the browser parses it
-// once, for the <img>, and a second DOM parse here would double the main-thread cost for nothing.
+// Only the prolog and the root start tag are read, and the rest only searched for entity references when
+// the DOCTYPE declares any: the browser parses the document once, for the <img>, and a second DOM parse
+// here would double the main-thread cost for nothing.
 
 export type SvgThumbSource =
 	| { type: "ok"; markup: string; width: number; height: number }
@@ -17,6 +18,10 @@ export type SvgThumbSource =
 const SVG_NS = "http://www.w3.org/2000/svg"
 
 const WHITESPACE = /\s/
+
+// Leads the markup, as it overrides an encoding the document declares: the browser would otherwise decode
+// the markup by that one, and could read a DOCTYPE or an entity where the checks here saw none.
+const BYTE_ORDER_MARK = "\uFEFF"
 
 // End of a start tag: the first ">" outside a quoted attribute value.
 function startTagEnd(text: string, from: number): number {
@@ -72,17 +77,46 @@ function viewBoxSize(value: string | undefined): { width: number; height: number
 	return Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0 ? { width, height } : undefined
 }
 
+// What the entities a document declares may add to it: as much as the largest source thumbnails accept.
+const MAX_ENTITY_EXPANSION = 4 * 1024 * 1024
+
+// Whether the references from `from` on could expand past the budget. Each counts as the longest entity, which
+// none exceeds: one that nests is refused with the prolog. Character references and the predefined entities
+// expand to a single character.
+function expandsTooFar(text: string, from: number, maxEntityLength: number): boolean {
+	if (maxEntityLength === 0) {
+		return false
+	}
+
+	const reference = /&(?!#|(?:amp|lt|gt|quot|apos);)/g
+	let expansion = 0
+
+	reference.lastIndex = from
+
+	while (expansion <= MAX_ENTITY_EXPANSION && reference.test(text)) {
+		expansion += maxEntityLength
+	}
+
+	return expansion > MAX_ENTITY_EXPANSION
+}
+
 // `maxDim` is the long side of the result: a vector scales up losslessly, so a 16px icon renders at
 // thumbnail size rather than as a speck.
 export function prepareSvgThumb(text: string, maxDim: number): SvgThumbSource {
-	const rootStart = svgRootStart(text)
+	const prolog = readSvgProlog(text)
 
-	if (rootStart === "unsafe") {
+	if (prolog === "unsafe") {
 		return { type: "rejected", reason: "unsupported" }
 	}
 
-	if (rootStart === "corrupt") {
+	if (prolog === "corrupt") {
 		return { type: "rejected", reason: "corrupt" }
+	}
+
+	const { rootStart, maxEntityLength } = prolog
+
+	if (expandsTooFar(text, rootStart, maxEntityLength)) {
+		return { type: "rejected", reason: "unsupported" }
 	}
 
 	const afterName = text.charAt(rootStart + 4)
@@ -131,9 +165,11 @@ export function prepareSvgThumb(text: string, maxDim: number): SvgThumbSource {
 		rootAttributes += ` xmlns="${SVG_NS}"`
 	}
 
+	const mark = text.startsWith(BYTE_ORDER_MARK) ? "" : BYTE_ORDER_MARK
+
 	return {
 		type: "ok",
-		markup: `${text.slice(0, rootStart)}<svg${rootAttributes.startsWith(" ") ? "" : " "}${rootAttributes}${selfClosing ? "/" : ""}${text.slice(tagEnd)}`,
+		markup: `${mark}${text.slice(0, rootStart)}<svg${rootAttributes.startsWith(" ") ? "" : " "}${rootAttributes}${selfClosing ? "/" : ""}${text.slice(tagEnd)}`,
 		width,
 		height
 	}
