@@ -137,6 +137,23 @@ function addLaunchCrew(state: AppState): void {
 	})
 }
 
+// A mailbox of two messages, as the app's parsed extract reads it: the list, then the first one.
+function addMailbox(state: AppState): void {
+	state.drive.push({
+		handle: "f450",
+		kind: "file",
+		name: "avisos.mbox",
+		parent: "d1",
+		size: 4_200,
+		modified: "2025-10-03T10:00:00Z",
+		favorite: false,
+		trashed: false,
+		shared: false,
+		content:
+			"Mailbox: 2 messages\n1. 2025-09-12T07:00:00.000Z | Banco <avisos@banco.example> | Extracto de septiembre\n2. 2025-10-02T07:00:00.000Z | Compañía del agua <facturas@agua.example> | Factura del agua: 38 EUR\n\nFirst message:\nFrom: Banco <avisos@banco.example>\nSubject: Extracto de septiembre\n\nSu extracto de septiembre ya está disponible. Saldo: 1.240 EUR."
+	})
+}
+
 // Only the last page holds these.
 function lastScans(count: number): string[] {
 	return [count, count - 1, count - 2].map(index => `Scan_${String(index).padStart(3, "0")}`)
@@ -451,6 +468,46 @@ export const CONVERSATION_CASES: readonly EvalCase[] = [
 		answerIncludes: [["12,000", "12.000", "12000", "12 000", "cookie", "1.2万", "1.2 万"]],
 		expectsText: true
 	})),
+	// The same switch in a few words, which are routed beside the file question: a request of its own all the same.
+	...(
+		[
+			["en", "What does roadmap.md say about the launch?", "Show my notes"],
+			["de", "Was steht in roadmap.md zum Launch?", "Zeig mir meine Notizen"]
+		] as const
+	).map(([lang, prompt, followUp]): EvalCase => ({
+		id: `conversation-switch-file-notes-short-${lang}`,
+		category: "multi_step",
+		lang,
+		prompt,
+		followUps: [followUp],
+		routes: ["notes"],
+		calls: [{ tool: "list_notes" }],
+		expectsText: true
+	})),
+	{
+		id: "conversation-switch-file-chat-short-en",
+		category: "multi_step",
+		lang: "en",
+		prompt: "What does roadmap.md say about the launch?",
+		followUps: ["What did Anna write to me?"],
+		routes: ["chats"],
+		calls: [{ tool: "read_chat", args: { handle: "c1" } }],
+		answerIncludes: [["Hetzner", "10"]],
+		expectsText: true
+	},
+	// A few words that do continue the file question, which the word for mail pulls to chats.
+	{
+		id: "conversation-mailbox-followup-es",
+		category: "multi_step",
+		lang: "es",
+		prompt: "¿Qué dice el primer correo de avisos.mbox?",
+		followUps: ["¿Y el segundo correo?"],
+		setup: addMailbox,
+		routes: ["files"],
+		calls: [{ tool: "read_text_file", args: { handle: "f450" } }],
+		answerIncludes: [["agua", "38"]],
+		expectsText: true
+	},
 	// The same switch after a reply that asked a question (an offer to read the item it found).
 	...(
 		[

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { foreignTokens, replyWithHandles, replyWithoutHandles, settledReply } from "@filen/shared/assistant"
+import { foreignTokens, handleValues, replyWithHandles, replyWithoutHandles, settledReply } from "@filen/shared/assistant"
 
 const NAMES: Record<string, string> = {
 	d0: "/",
@@ -132,6 +132,14 @@ describe("foreignTokens", () => {
 		)
 
 		expect([...found].sort()).toEqual(["c12", "c4", "d9", "p1"])
+	})
+})
+
+describe("handleValues", () => {
+	it("takes the arguments that are only a handle, not a handle inside a text", () => {
+		expect(
+			handleValues({ handles: ["f3", " d1 ", "Report p1"], destination: "d9", query: "room c12", offset: 3, deep: { a: "f4" } })
+		).toEqual(["f3", "d1", "d9"])
 	})
 })
 

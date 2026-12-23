@@ -39,6 +39,28 @@ describe("conversation cases", () => {
 		expect(reads.every(item => item.category === "language")).toBe(true)
 	})
 
+	it("asks its short follow-ups to a file question in few enough words to be routed beside it", () => {
+		const cases = CONVERSATION_CASES.filter(item => /^conversation-(?:switch-file-\w+-short|mailbox-followup)-/.test(item.id))
+
+		expect(cases.map(item => item.routes[0]).sort()).toEqual(["chats", "files", "notes", "notes"])
+
+		for (const { prompt, followUps } of cases) {
+			expect(prompt).toMatch(/\.(?:md|mbox)\b/)
+			// FOLLOW_UP_MAX_WIDTH in the loop.
+			expect(followUps?.every(message => message.length <= 30)).toBe(true)
+		}
+	})
+
+	it("holds the mailbox its follow-up asks about, under a handle of its own", () => {
+		const app = new FakeApp()
+
+		CONVERSATION_CASES.find(item => item.id === "conversation-mailbox-followup-es")?.setup?.(app.state)
+
+		expect(app.state.drive.filter(item => item.handle === "f450")).toHaveLength(1)
+		app.execute({ name: "search_items", args: { query: "avisos" } })
+		expect(app.execute({ name: "read_text_file", args: { handle: "f450" } })).toMatchObject({ ok: true })
+	})
+
 	it("fails an answer in the earlier turn's language, also one too short for the language detector", () => {
 		const id = "conversation-read-after-unrelated-de-en"
 

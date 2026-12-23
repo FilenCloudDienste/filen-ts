@@ -1,3 +1,5 @@
+import { fileIconKey, type FileIconSets } from "../fileIcon"
+import { TYPE_ROWS } from "../fileType"
 import { resultItemCount, toolCallSubject } from "./activity"
 import { clipData, estimateTokens, MESSAGE_OVERHEAD_TOKENS, messageLines, serializeToolResult } from "./budget"
 import {
@@ -12,7 +14,7 @@ import {
 	type AssistantDocumentUnit
 } from "./documents"
 import { AssistantTurnGuard } from "./guard"
-import { foreignTokens, replyHandles, replyWithHandles, replyWithoutHandles, settledReply } from "./handles"
+import { foreignTokens, handleValues, replyHandles, replyWithHandles, replyWithoutHandles, settledReply } from "./handles"
 import { isRecord } from "./internal"
 import {
 	ASSISTANT_CLOSING_NUDGE,
@@ -332,6 +334,8 @@ export type AssistantHistoryTurn = {
 	// The user's turn as the model read it (assistantUserPrompt): given back unchanged, the conversation reads
 	// the same on the next turn and the engine reuses it.
 	prompt?: string
+	// AssistantTurnResult.routedFrom.
+	routedFrom?: AssistantRoute
 	// The navigation and changes that ran for this reply (historyCalls). Read back without the calls that did
 	// them, replies that say something was opened or drafted teach the model to claim actions without calling,
 	// and over a long conversation to answer new requests from earlier replies. Reads stay out: shown a read
@@ -439,6 +443,9 @@ export type AssistantTurnResult = {
 	prompt: string
 	withheld: boolean
 	route: AssistantRoute | null
+	// The router's own route when the turn took another (fileRoute), for AssistantHistoryTurn.routedFrom: a short
+	// follow-up the router sends there again is about the same file.
+	routedFrom?: AssistantRoute
 	intent: "read" | "change" | null
 	calls: AssistantToolCallRecord[]
 	unrecovered: boolean
@@ -514,6 +521,15 @@ export const QUARANTINE_CONTEXT_TOKENS = 2048
 // is not mistaken for a call.
 const CALL_MARKUP = /<tool_call>|<\|tool_call_start\|>|<function=|\|\|call:/
 
+// A call to one of the tools, as a pattern: its name, then its arguments' parenthesis. A name that is a plain word
+// ("play") reads the same in prose ("Which should I play (Chill or Focus)?"), so past a space only arguments that
+// open like a call's count.
+function callSyntax(toolNames: readonly string[]): string {
+	const calls = toolNames.map(name => (name.includes("_") ? `${name}\\s*\\(` : `${name}(?:\\(|\\s+\\((?=\\s*(?:\\{|handle\\s*[=:])))`))
+
+	return `(?<![\\w.])(?:${calls.join("|")})`
+}
+
 function callPattern(toolNames: readonly string[]): RegExp {
 	if (toolNames.length === 0) {
 		return CALL_MARKUP
@@ -521,9 +537,7 @@ function callPattern(toolNames: readonly string[]): RegExp {
 
 	const names = toolNames.join("|")
 
-	return new RegExp(
-		`${CALL_MARKUP.source}|"name"\\s*:\\s*"(?:${names})"\\s*,\\s*"(?:arguments|parameters)"|(?<![\\w.])(?:${names})\\s*\\(`
-	)
+	return new RegExp(`${CALL_MARKUP.source}|"name"\\s*:\\s*"(?:${names})"\\s*,\\s*"(?:arguments|parameters)"|${callSyntax(toolNames)}`)
 }
 
 // The call syntax in a reply that may not call tools: removed, the text around it kept.
@@ -538,7 +552,7 @@ function stripCallSyntax(text: string, toolNames: readonly string[]): string {
 	if (names.length > 0) {
 		stripped = stripped
 			.replace(new RegExp(`\\{[^{}]*"name"\\s*:\\s*"(?:${names})"[^\\n]*`, "g"), "")
-			.replace(new RegExp(`(?<![\\w.])(?:${names})\\s*\\([^\\n]*`, "g"), "")
+			.replace(new RegExp(`${callSyntax(toolNames)}[^\\n]*`, "g"), "")
 	}
 
 	return stripped.trim()
@@ -656,14 +670,48 @@ export function parseRoute(raw: string): { route: AssistantRoute | null; intent:
 	}
 }
 
-// A file name with its extension: something before the last dot, then 2 to 5 ASCII letters and digits with at least
-// one letter, ending the word ("avisos.mbox?", "打ち合わせ.emlには"). Read per whitespace-separated word, so an email
-// address or a web address is never one; "z.B.", "1.240" and "v2.0" are not either.
-const FILE_NAME = /[^.]\.(?=[0-9]*[A-Za-z])[A-Za-z0-9]{2,5}(?![A-Za-z0-9])/
-const WEB_ADDRESS = /@|:\/\/|^www\./i
+// Endings the tables below know that are more often a web address's ("character.ai", "notion.so").
+const DOMAIN_ENDINGS: ReadonlySet<string> = new Set(["ai", "so", "mk", "ps", "br", "coffee"])
 
+// The endings the type and icon tables have no row for (camera raw, audio, source and mail files, a Keynote deck's `key`),
+// without the ones that are mostly web addresses ("pl", "cc"). Apart from the reply screen's list (untrusted.ts), which
+// says what is no web address.
+const MORE_FILE_ENDINGS =
+	"key sub mka ac3 dts mod raw dng cr2 cr3 nef arw orf raf rw2 indd azw3 deb rpm db db3 sqlite3 rst tex bib asc jsonl ndjson jsonc " +
+	"jsonld yml cfg properties xsd xsl scss bash zsh ksh kts scala groovy cxx hxx diff patch bak tmp lock env plist emlx pst ost mht " +
+	"mhtml enex hwp hwpx wpd wps odg"
+
+const FILE_ENDINGS: ReadonlySet<string> = new Set([...TYPE_ROWS.map(([, extension]) => extension), ...MORE_FILE_ENDINGS.split(" ")])
+
+// Media is looked up in FILE_ENDINGS.
+const NO_MEDIA: FileIconSets = { isImage: () => false, isVideo: () => false, isAudio: () => false }
+
+// An ending the apps know a type or an icon for makes a dotted word a file name.
+function isFileEnding(ending: string): boolean {
+	return !DOMAIN_ENDINGS.has(ending) && (FILE_ENDINGS.has(ending) || fileIconKey(ending, NO_MEDIA) !== "other")
+}
+
+// Each dot of a word with the ASCII letters and digits after it, up to the word's end or the next dot
+// ("avisos.mbox?", "打ち合わせ.emlには", "meeting.notes.pdf"). Two at least: "z.B." names nothing. `go` and `pages` only
+// as the last one: before another they are part of a web address ("nta.go.jp", "shop.pages.dev").
+const WORD_ENDINGS = /(?<=[^.])\.(?!(?:go|pages)\.[a-z])([a-z0-9]{2,})(?![a-z0-9])/gi
+const WEB_ADDRESS = /@|:\/\/|^www\./i
+// Products spelled like a script's file name, unless another ending follows ("Node.js.pdf").
+const SCRIPT_PRODUCTS =
+	/(?<![\w.-])(?:alpine|angular|backbone|chart|d3|discord|electron|ember|express|knockout|moment|nest|next|node|nuxt|react|require|socket|solid|three|vue)\.js(?!\.?[A-Za-z0-9])/gi
+
+// Read per whitespace-separated word, so an email address or a web address with its scheme is never one; a bare
+// domain, a time ("5.30pm") or a version ("2.0b1") has no file's ending.
 function namesFile(text: string): boolean {
-	return text.split(/\s+/).some(word => !WEB_ADDRESS.test(word) && FILE_NAME.test(word))
+	return text
+		.split(/\s+/)
+		.some(
+			word =>
+				!WEB_ADDRESS.test(word) &&
+				Array.from(word.replace(SCRIPT_PRODUCTS, "").matchAll(WORD_ENDINGS)).some(([, ending = ""]) =>
+					isFileEnding(ending.toLowerCase())
+				)
+		)
 }
 
 type ParsedRoute = ReturnType<typeof parseRoute>
@@ -999,10 +1047,8 @@ export async function runAssistantTurn({
 		throw new AssistantMessageTooLongError()
 	}
 
-	const priorUser = history
-		.slice(-PRIOR_USER_MESSAGES)
-		.map(entry => entry.user)
-		.filter(text => text.trim().length > 0)
+	const priorTurns = history.slice(-PRIOR_USER_MESSAGES).filter(entry => entry.user.trim().length > 0)
+	const priorUser = priorTurns.map(entry => entry.user)
 	const userText = [...priorUser, message].join("\n")
 
 	onEvent({
@@ -1056,7 +1102,11 @@ export async function runAssistantTurn({
 		routed = await routeBy(previous)
 	}
 
-	const { route, intent } = fileRoute(parseRoute(routed.content), beside && previous !== undefined ? [message, previous] : [message])
+	const chosen = parseRoute(routed.content)
+	// The file the previous message named decides for a follow-up too, but only from the group it took that request
+	// out of: any other one ("Show my notes" after a question about a file) is a request of its own.
+	const continued = beside && previous !== undefined && priorTurns.at(-1)?.routedFrom === chosen.route
+	const { route, intent } = fileRoute(chosen, continued ? [message, previous] : [message])
 
 	onEvent({
 		type: "route",
@@ -1210,8 +1260,13 @@ export async function runAssistantTurn({
 		}
 	}
 	// Joiners stay: without them Persian or Indic content reads, and is summarized, misspelled.
-	const sanitized = (value: unknown) => {
-		foreignTokens(value, foreign)
+	// `quoted`: handles the app itself wrote into the value's text (an error naming the ones that match).
+	const sanitized = (value: unknown, quoted: readonly string[] = []) => {
+		for (const token of foreignTokens(value, new Set())) {
+			if (!quoted.includes(token)) {
+				foreign.add(token)
+			}
+		}
 
 		return mapUntrustedStrings(value, text => {
 			const clean = sanitizeUntrustedText(text, specialTokens, { keepJoiners: true })
@@ -1223,8 +1278,11 @@ export async function runAssistantTurn({
 			return clean
 		})
 	}
-	const untrusted = (value: unknown) =>
-		spotlightOptions === null ? sanitized(value) : mapUntrustedStrings(sanitized(value), text => spotlightText(text, spotlightOptions))
+	const untrusted = (value: unknown, quoted?: readonly string[]) => {
+		const clean = sanitized(value, quoted)
+
+		return spotlightOptions === null ? clean : mapUntrustedStrings(clean, text => spotlightText(text, spotlightOptions))
+	}
 	// Streams the reply as it is written, screened, unless it turns out to be tool-call syntax.
 	const streamReply = (text: string) => {
 		if (!malformed.test(text)) {
@@ -1515,6 +1573,13 @@ export async function runAssistantTurn({
 				status: "running"
 			}
 			let result: unknown
+			// What a failed call offered instead of the name it was given.
+			let candidates: readonly AssistantToolCandidate[] = []
+			const offerCandidates = (items: readonly AssistantToolCandidate[]) => {
+				candidates = items
+				guard.recordCandidates(items)
+				handOut(items)
+			}
 
 			calls.push(record)
 			onEvent({
@@ -1557,8 +1622,7 @@ export async function runAssistantTurn({
 
 					// Only names came back: nothing was read, so the turn is not tainted.
 					if (checked.candidates !== undefined) {
-						guard.recordCandidates(checked.candidates)
-						handOut(checked.candidates)
+						offerCandidates(checked.candidates)
 					}
 				} else {
 					const args = checked.args
@@ -1741,8 +1805,7 @@ export async function runAssistantTurn({
 								result = failureResult(outcome)
 
 								if (outcome.candidates !== undefined) {
-									guard.recordCandidates(outcome.candidates)
-									handOut(outcome.candidates)
+									offerCandidates(outcome.candidates)
 								}
 							}
 						}
@@ -1751,7 +1814,12 @@ export async function runAssistantTurn({
 
 				// Also the check's errors: their candidates carry item names.
 				if (tool.untrustedOutput !== "none") {
-					result = untrusted(result)
+					result = untrusted(
+						result,
+						record.status === "ok"
+							? []
+							: [...handleValues(parsed.args), ...handleValues(record.args), ...candidates.map(({ handle }) => handle)]
+					)
 				}
 			}
 
@@ -1885,6 +1953,7 @@ export async function runAssistantTurn({
 		prompt,
 		withheld,
 		route,
+		...(chosen.route === null || chosen.route === route ? {} : { routedFrom: chosen.route }),
 		intent,
 		calls,
 		unrecovered,

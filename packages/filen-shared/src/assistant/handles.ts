@@ -198,13 +198,26 @@ export function replyHandles(reply: string): string[] {
 	return Array.from(reply.matchAll(new RegExp(HANDLE, "gu")), match => match[0])
 }
 
+function isLoneToken(text: string, tokens: readonly string[]): boolean {
+	return tokens.length === 1 && tokens[0] === text.trim()
+}
+
+// The arguments of a call that are only a handle, those in a list too.
+export function handleValues(args: Record<string, unknown>): string[] {
+	return Object.values(args)
+		.flat()
+		.filter(value => typeof value === "string")
+		.filter(value => isLoneToken(value, replyHandles(value)))
+		.map(value => value.trim())
+}
+
 // Handle-like tokens in what other people wrote: the strings a tool result carries outside the app's own
 // fields. A string that is only a token is the app pointing at an item ("chat": "c1"), unless it is a name.
 export function foreignTokens(value: unknown, into: Set<string>, key?: string): Set<string> {
 	if (typeof value === "string") {
 		if (key === undefined || !isAppResultKey(key)) {
 			const tokens = replyHandles(value)
-			const pointer = tokens.length === 1 && tokens[0] === value.trim() && key !== "name" && key !== "title"
+			const pointer = isLoneToken(value, tokens) && key !== "name" && key !== "title"
 
 			if (!pointer) {
 				for (const token of tokens) {

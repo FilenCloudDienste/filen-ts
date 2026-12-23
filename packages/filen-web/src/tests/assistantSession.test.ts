@@ -248,7 +248,11 @@ describe("assistant session", () => {
 	it("never asks about a consequential call its check refused", async () => {
 		const model = new ScriptedModel({
 			route: "notes change",
-			steps: [call("list_notes", { query: "Plan" }), call("set_note_flags", { handle: "n1", archived: true }), "I can't do that yet."]
+			steps: [
+				call("list_notes", { query: "Plan" }),
+				call("set_note_flags", { handle: "n1", pinned: "unchanged", favorite: "unchanged", archived: "yes" }),
+				"I can't do that yet."
+			]
 		})
 		const executor = fakeExecutor({ list_notes: { notes: [{ handle: "n1", title: "Plan" }] } })
 		const session = createAssistantSession({ runtime: fakeRuntime(model), executor })
@@ -902,6 +906,31 @@ describe("assistant session", () => {
 		expect(session.getHistory()).toEqual([
 			{ user: "Hi", reply: "Hello.", prompt: expect.stringMatching(/\n\nHi$/) as unknown, calls: [] }
 		])
+	})
+
+	it("routes a short follow-up with a file question the router took for chats, and a short new request on its own", async () => {
+		const routes = async (first: string, followUp: string) => {
+			const session = createAssistantSession({
+				runtime: fakeRuntime(new ScriptedModel({ route: "chats read", steps: ["Done.", "Done.", "Done.", "Done."] })),
+				executor: fakeExecutor()
+			})
+			const events: AssistantEvent[] = []
+
+			session.subscribe(event => events.push(event))
+
+			for (const message of [first, followUp]) {
+				const turnId = session.send(message)
+
+				await waitFor(events, event => event.type === "turn-end" && event.turnId === turnId)
+			}
+
+			return session.getHistory()
+		}
+
+		expect((await routes("¿Qué dice el primer correo de avisos.mbox?", "¿Y el segundo correo?")).at(-1)).toMatchObject({
+			routedFrom: "chats"
+		})
+		expect((await routes("Tell me what Tom wrote", "¿Y el segundo correo?")).at(-1)).not.toHaveProperty("routedFrom")
 	})
 
 	it("lets the model read the handles of the items a reply named, and saves and resumes only what the user saw", async () => {

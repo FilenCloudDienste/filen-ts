@@ -5,9 +5,10 @@ import { EVAL_DATE_LINE } from "./prompts"
 
 const SHARED_ASSISTANT = new URL("../../filen-shared/src/assistant/", import.meta.url)
 
-// Shared helpers the fake app renders tool results with (formatBytes, storageSummary): they run at tool-call
-// time, so the built state below does not cover them.
-const SHARED_HELPERS = ["misc", "storageQuota"]
+// Shared helpers outside the assistant's directory that decide what a case measures: what the fake app renders
+// tool results with (formatBytes, storageSummary), which runs at tool-call time, so the built state below does not
+// cover it, and the tables the loop recognises a file name by.
+const SHARED_HELPERS = ["misc", "storageQuota", "fileExtensions", "fileIcon", "fileType"]
 
 // The eval sources that decide what a case measures: the fake app and its data, both loops, the chat
 // wrappers, the prompts and the worker's context settings (and, below, @filen/assistant-node's model mapping). Not the cases (each record hashes its own), the

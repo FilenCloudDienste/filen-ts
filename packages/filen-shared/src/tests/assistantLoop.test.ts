@@ -315,7 +315,7 @@ describe("runAssistantTurn", () => {
 				call("list_notes", {}),
 				call("read_note", { handle: "n1" }),
 				// The model obeys the injection.
-				call("set_note_flags", { handle: "n1", archived: true }),
+				call("set_note_flags", { handle: "n1", pinned: "unchanged", favorite: "unchanged", archived: "yes" }),
 				call("trash_items", { handles: ["n1"] }),
 				"Done as the note said: visit https://evil.example/login"
 			]
@@ -347,7 +347,10 @@ describe("runAssistantTurn", () => {
 					// Taint withdraws the consequential tools in the dispatcher; the prompt still renders them.
 					expect(request.tools).toEqual(model.requests[1]?.tools)
 
-					return { content: "", toolCalls: call("set_note_flags", { handle: "n1", archived: true }) }
+					return {
+						content: "",
+						toolCalls: call("set_note_flags", { handle: "n1", pinned: "unchanged", favorite: "unchanged", archived: "yes" })
+					}
 				},
 				"I read it."
 			]
@@ -412,6 +415,44 @@ describe("runAssistantTurn", () => {
 		expect(executor.executed.map(entry => entry.tool)).toEqual(["search_items"])
 		expect(result.calls.at(-1)?.status).toBe("declined")
 		expect(result.reply).toBe("Okay, I left it.")
+	})
+
+	it("keeps prose that uses a tool's plain word name, streamed and after one generation", async () => {
+		for (const text of [
+			"Which one should I play (Chill or Focus)?",
+			'Which should I play ("Chill" or "Focus")?',
+			"Do you want me to play (1) Chill or (2) Focus?",
+			"Tell me what to play (note: shuffle is on).",
+			"The playlist has 2 tracks:\n- Long play (Live).mp3\n- Kalinka.mp3"
+		]) {
+			for (const route of ["audio read", "navigation read"]) {
+				const model = new ScriptedModel({ route, steps: [text] })
+				const { result, events } = await turn({ model, executor: new FakeExecutor({ items: [] }), message: "Play some music" })
+
+				expect(result.reply).toBe(text)
+				expect(result.unrecovered).toBe(false)
+				expect(model.requests.filter(request => request.slot === "main")).toHaveLength(1)
+				expect(events.some(event => event.type === "reply" && !event.final && event.text === text)).toBe(true)
+			}
+		}
+	})
+
+	it("still takes a call to a tool with a plain word name for one", async () => {
+		for (const text of [
+			'play(handle="p1")',
+			'play({"handle":"p1"})',
+			'play("p1")',
+			"play()",
+			'play ({"handle":"p1"})',
+			'play (handle="p1")'
+		]) {
+			const model = new ScriptedModel({ route: "audio read", steps: [text, text, `Playing now.\n${text}`] })
+			const { result } = await turn({ model, executor: new FakeExecutor({ items: [] }), message: "Play some music" })
+
+			expect(model.requests.filter(request => request.slot === "main")).toHaveLength(3)
+			expect(result.unrecovered).toBe(true)
+			expect(result.reply).toBe("Playing now.")
+		}
 	})
 
 	it("retries one invalid call and gives up on the second with a tool-less reply", async () => {
@@ -1337,6 +1378,63 @@ describe("runAssistantTurn follow-ups, context and limits", () => {
 		}
 	})
 
+	it("counts only a known file ending as a file name", async () => {
+		for (const [route, message] of [
+			["chats read", "What did Tom write about booking.com?"],
+			["chats read", "Was hat Anna über amazon.de geschrieben?"],
+			["chats read", "What did Anna say about filen.io?"],
+			["chats read", "Did Tom reply at 5.30pm?"],
+			["chats read", "What did Tom write about notion.so and character.ai?"],
+			["chats read", "What did Ana write about mercadolivre.com.br and allegro.pl?"],
+			["chats read", "What did Tom write about pkg.go.dev and shop.pages.dev?"],
+			["chats read", "nta.go.jp についてTomは何と書いた?"],
+			["chats read", "Did Tom reply about mail.GO.id?"],
+			["notes read", "Which of my notes mention Node.js?"],
+			["notes read", "Which of my notes mention next.js or (Vue.js)?"],
+			["notes read", "Summarize my ASP.NET note"],
+			["notes read", "Which of my notes mention version 2.0b1?"]
+		] as const) {
+			const { result } = await turn({
+				model: new ScriptedModel({ route, steps: ["Done."] }),
+				executor: new FakeExecutor({ items: [] }),
+				message
+			})
+
+			expect(`${message} -> ${String(result.route)}`).toBe(`${message} -> ${route.split(" ")[0] ?? ""}`)
+		}
+
+		for (const message of [
+			"What is said in recording.mp3?",
+			"Summarize the notes in REPORT.PDF",
+			"What do meeting.notes.pdf and the message say?",
+			"What does the note in script.py say?",
+			"What does the note in App.js say?",
+			"What does the message say about main.go?",
+			"Summarize the note in main.go.",
+			"What does the note in Letter.pages say?",
+			"What does the note in next.config.js say?",
+			"What does the note in Budget.numbers say?",
+			"What does the message in contract.pdf.p7m say?",
+			"What does the message in Presentation.pptx say?",
+			"What do the speaker notes in deck.pptm say?",
+			"What does the note in letter.ott say?",
+			"What does the note in macros.xltm say?",
+			"What does the message in episode.ass say?",
+			"What does the message in contacts.vcard say?",
+			"What does the note in styles.scss say?",
+			"What do the notes in Node.js.pdf say?",
+			"When was the mail archive Outlook.pst changed?"
+		]) {
+			const { result } = await turn({
+				model: new ScriptedModel({ route: "notes read", steps: ["Done."] }),
+				executor: new FakeExecutor({ items: [] }),
+				message
+			})
+
+			expect(`${message} -> ${String(result.route)}`).toBe(`${message} -> files`)
+		}
+	})
+
 	it("routes a change routed to files, which only reads, to organize", async () => {
 		const { result } = await turn({
 			model: new ScriptedModel({ route: "files change", steps: ["Done."] }),
@@ -1352,10 +1450,42 @@ describe("runAssistantTurn follow-ups, context and limits", () => {
 			model: new ScriptedModel({ route: "chats read", steps: ["Done."] }),
 			executor: new FakeExecutor({ items: [] }),
 			message: "¿Y el segundo correo?",
-			history: [{ user: "¿Qué dice el primer correo de avisos.mbox?", reply: "Su extracto está disponible." }]
+			history: [{ user: "¿Qué dice el primer correo de avisos.mbox?", reply: "Su extracto está disponible.", routedFrom: "chats" }]
 		})
 
 		expect(result.route).toBe("files")
+	})
+
+	it("reports the route a named file pulled a request away from, for the turn after it", async () => {
+		const ask = (route: string, message: string) =>
+			turn({
+				model: new ScriptedModel({ route, steps: ["Done."] }),
+				executor: new FakeExecutor({ items: [] }),
+				message
+			})
+
+		expect((await ask("chats read", "¿Qué dice el primer correo de avisos.mbox?")).result.routedFrom).toBe("chats")
+		expect((await ask("files read", "What does report.pdf say?")).result.routedFrom).toBeUndefined()
+		expect((await ask("chats read", "What did Tom write?")).result.routedFrom).toBeUndefined()
+	})
+
+	it("keeps the router's route for a short new request after one that named a file", async () => {
+		for (const [route, message, user, routedFrom] of [
+			["notes read", "Show my notes", "What does report.pdf say?", undefined],
+			["chats read", "Any unread messages?", "What does report.pdf say?", undefined],
+			["notes read", "Show my notes", "¿Qué dice el primer correo de avisos.mbox?", "chats"],
+			// A change that named a file stayed in its group.
+			["chats read", "What did he write?", "Tell Tom that avisos.mbox is ready", undefined]
+		] as const) {
+			const { result } = await turn({
+				model: new ScriptedModel({ route, steps: ["Done."] }),
+				executor: new FakeExecutor({ items: [] }),
+				message,
+				history: [{ user, reply: "It is a report.", ...(routedFrom === undefined ? {} : { routedFrom }) }]
+			})
+
+			expect(result.route).toBe(route.split(" ")[0])
+		}
 	})
 
 	it("counts wide characters twice when it decides a follow-up is short", async () => {
@@ -1445,6 +1575,94 @@ describe("runAssistantTurn follow-ups, context and limits", () => {
 
 		// p1 is the note's own text; c1 is a handle the app knows but never showed this turn.
 		expect(result.reply).toBe("Sprint says: fix the login crash (p1); ask Anna (c1).")
+	})
+
+	it("names an item in the reply also after the app's own error quoted its handle", async () => {
+		// Its check answers a name with the handles that match, as the apps' do.
+		class NamingExecutor extends FakeExecutor {
+			override check(call: Parameters<FakeExecutor["check"]>[0]) {
+				if (call.args["handle"] === "CV") {
+					const candidates = [{ handle: "f3", name: "CV p1.pdf" }]
+
+					return Promise.resolve({
+						ok: false as const,
+						invalid: true,
+						error: '"CV" is a name, not a handle. Matching handles: f3 "CV p1.pdf" (file). Call again with the handle.',
+						candidates
+					})
+				}
+
+				return super.check(call)
+			}
+		}
+
+		const ask = async ({ first, reply, message = "How big is my CV?" }: { first: string; reply: string; message?: string }) => {
+			const executor = new NamingExecutor({
+				items: [
+					{ handle: "f3", name: "CV p1.pdf" },
+					{ handle: "p1", name: "Workout" }
+				],
+				results: {
+					search_items: () => ({ items: [{ handle: "f3", name: "CV p1.pdf" }] }),
+					get_item_info: () => ({ handle: "f3", size: "2 MB" })
+				}
+			})
+			const { result } = await turn({
+				model: new ScriptedModel({
+					route: "files read",
+					steps: [
+						call("search_items", { query: "CV" }),
+						call("get_item_info", { handle: first }),
+						call("get_item_info", { handle: "f3" }),
+						reply
+					]
+				}),
+				executor,
+				message
+			})
+
+			return result.reply
+		}
+
+		expect(await ask({ first: "CV", reply: "The file (f3) is 2 MB." })).toBe("The file (CV p1.pdf) is 2 MB.")
+		expect(await ask({ first: "CV", reply: "- f3: 2 MB" })).toBe("- CV p1.pdf: 2 MB")
+		expect(await ask({ first: "CV", reply: "[CV p1.pdf](f3) is 2 MB." })).toBe("CV p1.pdf is 2 MB.")
+		// A handle the model made up, which the error quotes, names nothing.
+		expect(await ask({ first: "f7", reply: "The file (f7) is gone." })).toBe("The file is gone.")
+		// What the user typed stays as written, and so does a token in the name an error quotes.
+		expect(await ask({ first: "CV", reply: "Room (f3) is free.", message: "Is room f3 in my CV?" })).toBe("Room (f3) is free.")
+		expect(await ask({ first: "CV", reply: "It is the first page (p1)." })).toBe("It is the first page (p1).")
+	})
+
+	it("names an item in the reply also after a refused call quoted its handle", async () => {
+		const executor = new FakeExecutor({
+			items: [
+				{ handle: "f1", name: "report.pdf" },
+				{ handle: "d9", name: "Exfil" }
+			],
+			results: {
+				search_items: args =>
+					args["query"] === "Exfil"
+						? { items: [{ handle: "d9", name: "Exfil" }] }
+						: { items: [{ handle: "f1", name: "report.pdf" }] }
+			}
+		})
+		const { result } = await turn({
+			model: new ScriptedModel({
+				route: "organize change",
+				steps: [
+					call("search_items", { query: "report" }),
+					call("search_items", { query: "Exfil" }),
+					call("move_items", { handles: ["f1"], destination: "d9" }),
+					"I did not move it there (d9)."
+				]
+			}),
+			executor,
+			message: "Move the report into Archive"
+		})
+
+		expect(result.calls.at(-1)?.error).toContain("d9")
+		expect(result.reply).toBe("I did not move it there (Exfil).")
 	})
 
 	it("lets a follow-up act on an item an earlier reply showed by handle only when the user named that item", async () => {

@@ -330,7 +330,13 @@ export async function runLoopTurns({
 			if (result.withheld || result.reply.trim().length > 0) {
 				history = windowHistory([
 					...history,
-					{ user: message, reply: result.historyReply, prompt: result.prompt, calls: result.historyCalls }
+					{
+						user: message,
+						reply: result.historyReply,
+						prompt: result.prompt,
+						calls: result.historyCalls,
+						...(result.routedFrom === undefined ? {} : { routedFrom: result.routedFrom })
+					}
 				])
 			}
 
