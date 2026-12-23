@@ -3,7 +3,6 @@ import { useTranslation } from "react-i18next"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Spinner } from "@/components/ui/spinner"
-import { cn } from "@filen/shared"
 
 export interface PrintDialogFrameProps {
 	title: string
@@ -61,7 +60,7 @@ export function PrintDialogFrame({
 			<DialogContent
 				closeButtonDisabled={busy}
 				data-preview-surface
-				className={cn("max-h-[calc(100dvh-2rem)] overflow-y-auto", className)}
+				className={className}
 			>
 				<DialogHeader>
 					<DialogTitle>{title}</DialogTitle>

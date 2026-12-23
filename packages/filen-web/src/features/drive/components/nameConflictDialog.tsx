@@ -80,7 +80,8 @@ export function NameConflictPrompt({ ask }: NameConflictPromptProps) {
 		>
 			<DialogContent>
 				<DialogHeader>
-					<DialogTitle>
+					{/* Clear of the close button: the title is a sentence with a file name, so it fills its line. */}
+					<DialogTitle className="pr-8">
 						{conflicts.length === 1
 							? t("driveConflictTitleSingle", { name: conflict.name, destination: ask.destination })
 							: t("driveConflictTitle", { count: conflicts.length, destination: ask.destination })}

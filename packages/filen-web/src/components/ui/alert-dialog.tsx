@@ -39,8 +39,10 @@ function AlertDialogContent({ className, ...props }: AlertDialogPrimitive.Popup.
 			<AlertDialogPrimitive.Popup
 				data-slot="alert-dialog-content"
 				data-size="default"
+				// Local addition (keep across a shadcn regen): the height cap and scrolling, or content taller than
+				// the viewport is cut off at both ends with the page behind scroll-locked.
 				className={cn(
-					"group/alert-dialog-content fixed top-1/2 left-1/2 z-50 grid w-full -translate-x-1/2 -translate-y-1/2 gap-6 rounded-[min(var(--radius-4xl),24px)] bg-popover p-6 text-popover-foreground shadow-xl ring-1 ring-foreground/5 duration-100 outline-none data-[size=default]:max-w-xs data-[size=default]:sm:max-w-md dark:ring-foreground/10 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
+					"group/alert-dialog-content fixed top-1/2 left-1/2 z-50 grid max-h-[calc(100dvh-2rem)] w-full -translate-x-1/2 -translate-y-1/2 gap-6 overflow-y-auto rounded-[min(var(--radius-4xl),24px)] bg-popover p-6 text-popover-foreground shadow-xl ring-1 ring-foreground/5 duration-100 outline-none data-[size=default]:max-w-xs data-[size=default]:sm:max-w-md dark:ring-foreground/10 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
 					className
 				)}
 				{...props}
@@ -76,7 +78,9 @@ function AlertDialogTitle({ className, ...props }: React.ComponentProps<typeof A
 	return (
 		<AlertDialogPrimitive.Title
 			data-slot="alert-dialog-title"
-			className={cn("font-heading text-lg font-medium", className)}
+			// Local addition (keep across a shadcn regen): wrap-anywhere, as a file name is one long word as far
+			// as line breaking goes; break-words would not lower the min-content width the grid column takes.
+			className={cn("font-heading text-lg font-medium wrap-anywhere", className)}
 			{...props}
 		/>
 	)
@@ -86,8 +90,9 @@ function AlertDialogDescription({ className, ...props }: React.ComponentProps<ty
 	return (
 		<AlertDialogPrimitive.Description
 			data-slot="alert-dialog-description"
+			// Local addition (keep across a shadcn regen): wrap-anywhere, as on the title.
 			className={cn(
-				"text-sm text-balance text-muted-foreground md:text-pretty *:[a]:underline *:[a]:underline-offset-3 *:[a]:hover:text-foreground",
+				"text-sm text-balance wrap-anywhere text-muted-foreground md:text-pretty *:[a]:underline *:[a]:underline-offset-3 *:[a]:hover:text-foreground",
 				className
 			)}
 			{...props}

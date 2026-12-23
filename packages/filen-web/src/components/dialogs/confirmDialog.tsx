@@ -1,4 +1,4 @@
-import type { ComponentProps } from "react"
+import { useState, type ComponentProps } from "react"
 import {
 	AlertDialog,
 	AlertDialogAction,
@@ -55,8 +55,22 @@ function ConfirmDialog({
 	finalFocus
 }: ConfirmDialogProps) {
 	// Not a destructuring default, which the React Compiler cannot lower.
-	const destructive = destructiveProp ?? false
+	const live = { title, body, confirmLabel, destructive: destructiveProp ?? false }
+	// The words last seen while open stay through the exit animation: closing usually clears the target the
+	// caller builds them from.
+	const [shown, setShown] = useState(live)
 
+	if (
+		open &&
+		(shown.title !== live.title ||
+			shown.body !== live.body ||
+			shown.confirmLabel !== live.confirmLabel ||
+			shown.destructive !== live.destructive)
+	) {
+		setShown(live)
+	}
+
+	const view = open ? live : shown
 	const handleOpenChange = pendingGuardedOpenChange(pending, onOpenChange)
 
 	return (
@@ -66,19 +80,19 @@ function ConfirmDialog({
 		>
 			<AlertDialogContent finalFocus={finalFocus}>
 				<AlertDialogHeader>
-					<AlertDialogTitle>{title}</AlertDialogTitle>
-					<AlertDialogDescription>{body}</AlertDialogDescription>
+					<AlertDialogTitle>{view.title}</AlertDialogTitle>
+					<AlertDialogDescription>{view.body}</AlertDialogDescription>
 				</AlertDialogHeader>
 				<AlertDialogFooter>
 					<AlertDialogCancel
-						autoFocus={destructive}
+						autoFocus={view.destructive}
 						disabled={pending}
 					>
 						{cancelLabel}
 					</AlertDialogCancel>
 					<AlertDialogAction
-						autoFocus={!destructive}
-						variant={destructive ? "destructive" : "default"}
+						autoFocus={!view.destructive}
+						variant={view.destructive ? "destructive" : "default"}
 						disabled={pending}
 						onClick={() => {
 							if (pending) {
@@ -88,7 +102,7 @@ function ConfirmDialog({
 						}}
 					>
 						{pending && <Spinner data-icon="inline-start" />}
-						{confirmLabel}
+						{view.confirmLabel}
 					</AlertDialogAction>
 				</AlertDialogFooter>
 			</AlertDialogContent>

@@ -1,5 +1,4 @@
 import type { ReactNode, SubmitEvent } from "react"
-import { cn } from "@filen/shared"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
@@ -50,8 +49,7 @@ function FormDialog({
 		>
 			<DialogContent
 				closeButtonDisabled={pending}
-				// Scrolls rather than spilling past a short viewport: a tall form stacked to one column.
-				className={cn("max-h-[calc(100dvh-2rem)] overflow-y-auto", wide === true && "sm:max-w-lg")}
+				className={wide === true ? "sm:max-w-lg" : undefined}
 			>
 				<form
 					onSubmit={onSubmit}

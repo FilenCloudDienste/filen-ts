@@ -80,8 +80,7 @@ export function RemoteChangeDialog({
 			>
 				<AlertDialogHeader>
 					<AlertDialogTitle>{title}</AlertDialogTitle>
-					{/* A file name is one long word as far as line breaking goes. */}
-					<AlertDialogDescription className="wrap-anywhere">{body}</AlertDialogDescription>
+					<AlertDialogDescription>{body}</AlertDialogDescription>
 					{onSaveMineAsNew === undefined ? (
 						<AlertDialogDescription>{t("previewRemoteSaveUnavailable")}</AlertDialogDescription>
 					) : null}

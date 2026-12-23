@@ -80,9 +80,7 @@ function SavedCopyDialog({ session }: { session: PresentationSessionApi | undefi
 		>
 			<AlertDialogContent>
 				<AlertDialogHeader>
-					<AlertDialogTitle className="break-words">
-						{saved === null ? "" : t("previewPptxSavedAsPptx", { name: saved.name })}
-					</AlertDialogTitle>
+					<AlertDialogTitle>{saved === null ? "" : t("previewPptxSavedAsPptx", { name: saved.name })}</AlertDialogTitle>
 					<AlertDialogDescription>
 						{[
 							t(

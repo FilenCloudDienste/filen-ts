@@ -310,7 +310,7 @@ function EventDetailContent({
 						tone={description.tone}
 					/>
 					<div className="flex min-w-0 flex-col items-center gap-1">
-						<DialogTitle className="leading-snug break-words select-text">
+						<DialogTitle className="leading-snug select-text">
 							{eventTitleSegments(description, t, true).map((segment, i) =>
 								segment.strong ? <bdi key={i}>{segment.text}</bdi> : segment.text
 							)}

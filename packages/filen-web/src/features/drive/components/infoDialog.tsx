@@ -36,7 +36,7 @@ export function InfoDialog({ item, variant, onClose }: InfoDialogProps) {
 				}
 			}}
 		>
-			<DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
+			<DialogContent>
 				{/* The DialogTitle is kept for the dialog's accessible name; the explainer owns its own heading. */}
 				{item.data.undecryptable ? (
 					<>
