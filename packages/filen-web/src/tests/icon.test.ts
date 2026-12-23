@@ -13,6 +13,12 @@ describe("fileIconKey", () => {
 		expect(fileIconKey("song.mp3")).toBe("audio")
 	})
 
+	it("gives media without a preview its glyph", () => {
+		expect(fileIconKey("memo.amr")).toBe("audio")
+		expect(fileIconKey("take.aifc")).toBe("audio")
+		expect(fileIconKey("app.icns")).toBe("image")
+	})
+
 	it("routes document, archive and code types", () => {
 		expect(fileIconKey("report.pdf")).toBe("pdf")
 		expect(fileIconKey("deck.pptx")).toBe("ppt")

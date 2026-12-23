@@ -671,13 +671,13 @@ export function parseRoute(raw: string): { route: AssistantRoute | null; intent:
 }
 
 // Endings the tables below know that are more often a web address's ("character.ai", "notion.so").
-const DOMAIN_ENDINGS: ReadonlySet<string> = new Set(["ai", "so", "mk", "ps", "br", "coffee"])
+const DOMAIN_ENDINGS: ReadonlySet<string> = new Set(["ai", "so", "mk", "ps", "br", "coffee", "nrw"])
 
 // The endings the type and icon tables have no row for (camera raw, audio, source and mail files, a Keynote deck's `key`),
 // without the ones that are mostly web addresses ("pl", "cc"). Apart from the reply screen's list (untrusted.ts), which
 // says what is no web address.
 const MORE_FILE_ENDINGS =
-	"key sub mka ac3 dts mod raw dng cr2 cr3 nef arw orf raf rw2 indd azw3 deb rpm db db3 sqlite3 rst tex bib asc jsonl ndjson jsonc " +
+	"key sub mod raw dng cr2 cr3 nef arw orf raf rw2 indd azw3 deb rpm db db3 sqlite3 rst tex bib asc jsonl ndjson jsonc " +
 	"jsonld yml cfg properties xsd xsl scss bash zsh ksh kts scala groovy cxx hxx diff patch bak tmp lock env plist emlx pst ost mht " +
 	"mhtml enex hwp hwpx wpd wps odg"
 
@@ -692,9 +692,10 @@ function isFileEnding(ending: string): boolean {
 }
 
 // Each dot of a word with the ASCII letters and digits after it, up to the word's end or the next dot
-// ("avisos.mbox?", "打ち合わせ.emlには", "meeting.notes.pdf"). Two at least: "z.B." names nothing. `go` and `pages` only
-// as the last one: before another they are part of a web address ("nta.go.jp", "shop.pages.dev").
-const WORD_ENDINGS = /(?<=[^.])\.(?!(?:go|pages)\.[a-z])([a-z0-9]{2,})(?![a-z0-9])/gi
+// ("avisos.mbox?", "打ち合わせ.emlには", "meeting.notes.pdf"). Two at least: "z.B." names nothing. `go`, `pages`,
+// `mos`, `srf`, `erf` and `mrw` only as the last one: before another they are part of a web address ("nta.go.jp",
+// "play.srf.ch").
+const WORD_ENDINGS = /(?<=[^.])\.(?!(?:go|pages|mos|srf|erf|mrw)\.[a-z])([a-z0-9]{2,})(?![a-z0-9])/gi
 const WEB_ADDRESS = /@|:\/\/|^www\./i
 // Products spelled like a script's file name, unless another ending follows ("Node.js.pdf").
 const SCRIPT_PRODUCTS =

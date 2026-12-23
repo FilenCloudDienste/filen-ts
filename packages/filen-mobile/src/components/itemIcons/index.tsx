@@ -25,19 +25,13 @@ const FILE_ICONS = {
 	other: require("@/components/itemIcons/svg/other.svg")
 } satisfies Record<FileIconKey, unknown>
 
-// Extensions the old two-switch FileIcon iconned as image/video that EXPO_*_SUPPORTED_EXTENSIONS
-// doesn't cover on every platform (.tiff has no Android decode entry; .jfif/.jpe/.wmv/.avi/.mkv/.webm
-// aren't in either platform's decode-capability set) — kept so moving to @filen/shared's classifier
-// doesn't change which icon a file gets.
-const IMAGE_ICON_FALLBACK_EXTENSIONS = new Set(["jfif", "jpe", "tiff"])
-const VIDEO_ICON_FALLBACK_EXTENSIONS = new Set(["wmv", "avi", "mkv", "webm"])
-
+// What this platform decodes; @filen/shared's icon table covers the media it does not.
 function isImageIconExtension(ext: string): boolean {
-	return EXPO_IMAGE_SUPPORTED_EXTENSIONS.has(`.${ext}`) || SDK_RAW_PREVIEW_EXTENSIONS.has(`.${ext}`) || IMAGE_ICON_FALLBACK_EXTENSIONS.has(ext)
+	return EXPO_IMAGE_SUPPORTED_EXTENSIONS.has(`.${ext}`) || SDK_RAW_PREVIEW_EXTENSIONS.has(`.${ext}`)
 }
 
 function isVideoIconExtension(ext: string): boolean {
-	return EXPO_VIDEO_SUPPORTED_EXTENSIONS.has(`.${ext}`) || VIDEO_ICON_FALLBACK_EXTENSIONS.has(ext)
+	return EXPO_VIDEO_SUPPORTED_EXTENSIONS.has(`.${ext}`)
 }
 
 function isAudioIconExtension(ext: string): boolean {

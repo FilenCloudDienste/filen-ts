@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach } from "vitest"
+import { vi, describe, it, expect, beforeEach, afterEach } from "vitest"
 
 vi.mock("@filen/shared", async () => ({
 	...(await import("@/tests/mocks/filenShared")),
@@ -235,7 +235,7 @@ describe("resolveFileIconKey", () => {
 			["photo.heic", "image"],
 			["photo.bmp", "image"],
 			["vector.svg", "image"],
-			// image — the old extname-switch fallback, kept as its own fallback set (not in
+			// image — the old extname-switch fallback, now the shared table's rows (not in
 			// EXPO_IMAGE_SUPPORTED_EXTENSIONS on either platform, or — .tiff — on Android only)
 			["photo.jfif", "image"],
 			["photo.jpe", "image"],
@@ -442,5 +442,49 @@ describe("resolveFileIconKey", () => {
 		expect(resolveFileIconKey("clip.m2ts")).toBe("other")
 		expect(resolveFileIconKey("recording", "video/mp2t")).toBe("other")
 		expect(resolveFileIconKey("clip.m2ts", null, "transportStream")).toBe("video")
+	})
+})
+
+// The glyph says what a file is, not whether this platform plays it. A fresh module graph per platform:
+// @/constants reads Platform.OS once, at load.
+describe.each(["ios", "android"] as const)("resolveFileIconKey for media on %s", os => {
+	afterEach(() => {
+		vi.resetModules()
+	})
+
+	it.each([
+		["song.ogg", "audio"],
+		["memo.amr", "audio"],
+		["song.aiff", "audio"],
+		["song.caf", "audio"],
+		["song.wma", "audio"],
+		["scan.tif", "image"],
+		["scan.tiff", "image"],
+		["photo.jxl", "image"],
+		["photo.jfif", "image"],
+		["photo.jpe", "image"],
+		["app.icns", "image"],
+		["sprite.qoi", "image"],
+		["logo.svgz", "image"],
+		["DSC_0001.NRW", "image"],
+		["clip.mpg", "video"],
+		["clip.flv", "video"],
+		["clip.ogv", "video"],
+		["clip.wmv", "video"],
+		["clip.avi", "video"],
+		["clip.mkv", "video"],
+		["clip.webm", "video"],
+		["clip.m2ts", "other"],
+		["main.ts", "code"]
+	])("icons %s as %s", async (name, expected) => {
+		vi.resetModules()
+
+		const { Platform } = await import("react-native")
+
+		Platform.OS = os
+
+		const { resolveFileIconKey: resolve } = await import("@/components/itemIcons/index")
+
+		expect(resolve(name)).toBe(expected)
 	})
 })

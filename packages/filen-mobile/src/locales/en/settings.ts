@@ -456,7 +456,7 @@ export const settings = {
 	export_logs_description: "Save app diagnostic logs to share with Filen support.",
 	/** Advanced — consent shown before exporting; logs may contain personal data but never secrets */
 	export_logs_consent:
-		"Logs may contain file and folder names, paths, and other personal information — but never your password or encryption keys. Only share them with people you trust, such as Filen support.",
+		"Logs may contain file and directory names, paths, and other personal information — but never your password or encryption keys. Only share them with people you trust, such as Filen support.",
 	/** Advanced — confirm button on the export-logs consent dialog */
 	export_logs_action: "Export",
 	/** Advanced — toast shown when there are no logs to export yet */

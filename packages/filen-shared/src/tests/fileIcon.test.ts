@@ -102,8 +102,24 @@ describe("fileIconKey", () => {
 		}
 	})
 
+	// Media the injected sets do not claim: an app's sets may hold only what its players open.
+	it.each([
+		["audio", "ogg oga opus amr aiff aif aifc caf weba mka ac3 eac3 ec3 dts mp2 mpa"],
+		["video", "mpg mpeg vob flv f4v ogv asf wmv avi divx mkv mk3d webm qt"],
+		["image", "tif tiff jxl jfif jpe pjpeg pjp icns qoi svgz"],
+		["image", "3fr erf iiq kdc mos mrw nrw rwl srf x3f"]
+	] as const)("routes %s formats no injected set claims to their glyph", (key, extensions) => {
+		for (const extension of extensions.split(" ")) {
+			expect(fileIconKey(extension, stubSets), extension).toBe(key)
+		}
+	})
+
+	it("asks the injected sets before the media rows", () => {
+		expect(fileIconKey("webm", { isImage: () => false, isVideo: () => false, isAudio: ext => ext === "webm" })).toBe("audio")
+	})
+
 	// Each of these means more than one format; it gets a glyph once a read can tell which.
-	it.each("mod it obj db key vhd".split(" "))("leaves .%s on the generic glyph", ext => {
+	it.each("mod it obj db key vhd raw".split(" "))("leaves .%s on the generic glyph", ext => {
 		expect(fileIconKey(ext, stubSets)).toBe("other")
 	})
 

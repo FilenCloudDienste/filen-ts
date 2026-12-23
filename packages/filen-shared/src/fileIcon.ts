@@ -36,10 +36,10 @@ function rows(key: FileIconKey, extensions: readonly string[]): (readonly [strin
 	return extensions.map(extension => [extension, key] as const)
 }
 
-// Every non-media, non-code extension plus the extensions this ICON classifier treats as code even
-// where an app's own PREVIEW category splits them out (md/markdown/mkd/log — none of which are in the
-// shared preview set; see CODE_FILE_EXTENSIONS' own comment). Groups are disjoint, so a single lookup
-// replaces an ordered chain.
+// Every non-code extension, media included where an app's injected sets may not claim it, plus the
+// extensions this ICON classifier treats as code even where an app's own PREVIEW category splits them
+// out (md/markdown/mkd/log — none of which are in the shared preview set; see CODE_FILE_EXTENSIONS'
+// own comment). Groups are disjoint, so a single lookup replaces an ordered chain.
 const ICON_KEY_BY_EXTENSION: ReadonlyMap<string, FileIconKey> = new Map<string, FileIconKey>([
 	["pdf", "pdf"],
 	["txt", "txt"],
@@ -131,6 +131,13 @@ const ICON_KEY_BY_EXTENSION: ReadonlyMap<string, FileIconKey> = new Map<string, 
 	...rows("cad", ["stl", "gltf", "glb", "3mf", "fbx", "ply", "usdz", "dxf"]),
 	...rows("audio", ["mid", "midi", "kar", "rmi", "xm", "s3m", "mptm", "wma"]),
 	...rows("image", ["dcm", "dicom"]),
+	// Media an app's own sets may lack because its players cannot open it. `.ts`, `.mts`, `.m2ts`, `.mod` and `.it` stay
+	// out: a name alone does not say what they are.
+	...rows("audio", ["ogg", "oga", "opus", "amr", "aiff", "aif", "aifc", "caf", "weba", "mka", "ac3", "eac3", "ec3", "dts", "mp2", "mpa"]),
+	...rows("video", ["mpg", "mpeg", "vob", "flv", "f4v", "ogv", "asf", "wmv", "avi", "divx", "mkv", "mk3d", "webm", "qt"]),
+	...rows("image", ["tif", "tiff", "jxl", "jfif", "jpe", "pjpeg", "pjp", "icns", "qoi", "svgz"]),
+	// Camera raw an app's own sets may lack. `.raw` stays out: it also names raw audio and disk images.
+	...rows("image", ["3fr", "erf", "iiq", "kdc", "mos", "mrw", "nrw", "rwl", "srf", "x3f"]),
 	...rows("psd", ["psb", "ai", "eps"]),
 	...rows("exe", ["dll", "msi", "sys", "efi", "scr", "ocx", "cpl", "elf", "so", "ko", "axf", "dylib"]),
 	...rows("iso", ["img", "vhdx", "vmdk"]),
