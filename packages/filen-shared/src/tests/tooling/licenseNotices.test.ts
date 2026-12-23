@@ -121,6 +121,61 @@ describe("describeCargoCrate", () => {
 		expect(describeCargoCrate("crate", "1.0.0", null)).toMatchObject(expected)
 		expect(describeCargoCrate("crate", "1.0.0", packageDir({}))).toMatchObject(expected)
 	})
+
+	it("describes a workspace checkout by the member that declares the crate", () => {
+		const root = packageDir({
+			"Cargo.toml": '[workspace]\nmembers = ["codec", "codec-derive"]\n',
+			LICENSE: "Copyright (c) 2019 Root\n\nRoot terms apply."
+		})
+
+		for (const member of ["codec", "codec-derive"]) {
+			mkdirSync(join(root, member))
+			writeFileSync(
+				join(root, member, "Cargo.toml"),
+				`[package]\nname = "${member}"\nlicense = "MIT"\nrepository = "https://github.com/o/${member}"\n\n[lib]\nname = "codec"\n`
+			)
+		}
+
+		writeFileSync(join(root, "codec", "LICENSE"), "Copyright (c) 2020 Member\n\nMember terms apply.")
+
+		expect(describeCargoCrate("codec", "1.0.0", root)).toMatchObject({
+			license: "MIT",
+			repository: "https://github.com/o/codec",
+			copyright: ["Copyright (c) 2020 Member"],
+			terms: ["Member terms apply."]
+		})
+		// A member without a license file is covered by the workspace's.
+		expect(describeCargoCrate("codec-derive", "1.0.0", root)).toMatchObject({
+			license: "MIT",
+			repository: "https://github.com/o/codec-derive",
+			copyright: ["Copyright (c) 2019 Root"],
+			terms: ["Root terms apply."]
+		})
+	})
+
+	it("reads the fields a workspace member inherits from the workspace root", () => {
+		const root = packageDir({
+			"Cargo.toml":
+				'[workspace]\nmembers = ["dotted", "inline", "silent"]\n\n[workspace.package]\nlicense = "MIT"\nrepository = "https://github.com/o/workspace"\n'
+		})
+		const members = {
+			dotted: "license.workspace = true\nrepository.workspace = true\n",
+			inline: "license = { workspace = true }\nrepository = { workspace = true }\n",
+			// Inherits nothing, so cargo gives it no license either.
+			silent: ""
+		}
+
+		for (const [member, fields] of Object.entries(members)) {
+			mkdirSync(join(root, member))
+			writeFileSync(join(root, member, "Cargo.toml"), `[package]\nname = "${member}"\n${fields}`)
+		}
+
+		const inherited = { license: "MIT", repository: "https://github.com/o/workspace" }
+
+		expect(describeCargoCrate("dotted", "1.0.0", root)).toMatchObject(inherited)
+		expect(describeCargoCrate("inline", "1.0.0", root)).toMatchObject(inherited)
+		expect(describeCargoCrate("silent", "1.0.0", root)).toMatchObject({ license: "UNKNOWN", repository: null })
+	})
 })
 
 describe("finalizeNotices", () => {

@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
-import { fileURLToPath } from "node:url"
-import { dirname, join, relative } from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
+import { dirname, join, relative, resolve } from "node:path"
 
 /**
  * Emits the pdf.js binary assets as an inlined base64 module.
@@ -73,7 +73,7 @@ function main(): void {
 	}
 
 	// LICENSE_* are attribution text, never requested by name at runtime. They stay in node_modules and
-	// must be reflected in the app's third-party notices rather than shipped through this map.
+	// ship through the app's third-party notices (thirdPartyNoticesSources.ts) rather than this map.
 	const fontNames = readdirSync(FONT_DIRECTORY)
 		.filter(fileName => !fileName.startsWith("LICENSE"))
 		.sort()
@@ -120,4 +120,7 @@ function main(): void {
 	)
 }
 
-main()
+// The notices generator imports BUNDLED_WASM, so only a direct run writes the module.
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+	main()
+}

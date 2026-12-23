@@ -1,10 +1,11 @@
 import { describe, it, expect } from "vitest"
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import path from "node:path"
-import { listInstalledNpm } from "@filen/shared/tooling"
+import { gitIn, HEIF_DECODERS, listInstalledNpm } from "@filen/shared/tooling"
 import { LICENSE_TEXTS, THIRD_PARTY_NOTICES } from "@/features/settings/thirdPartyNotices.generated"
 import { noticeRepositoryLink } from "@/features/settings/thirdPartyNotices"
 import { classifyUntrustedLinkHref } from "@/lib/untrustedLinks"
+import { pdfjsAssetNotices } from "../../scripts/thirdPartyNoticesSources"
 
 /**
  * The notices payload discharges a legal obligation, so the failure that matters is a SILENT one:
@@ -21,6 +22,8 @@ import { classifyUntrustedLinkHref } from "@/lib/untrustedLinks"
 const POD_INFRASTRUCTURE = new Set(["Headers", "Local Podspecs", "Target Support Files", "Pods.xcodeproj", "hermes-engine-artifacts"])
 
 const PACKAGE_ROOT = path.join(__dirname, "..", "..")
+
+const VENDORED = THIRD_PARTY_NOTICES.filter(notice => (notice.ecosystem as string) === "vendored")
 
 describe("third-party notices payload", () => {
 	it("covers exactly the installed npm packages that ship", () => {
@@ -39,7 +42,39 @@ describe("third-party notices payload", () => {
 		// A machine missing one of the four caches would otherwise emit a payload that looks complete.
 		const covered = new Set(THIRD_PARTY_NOTICES.map(notice => notice.ecosystem))
 
-		expect([...covered].sort()).toEqual(["gradle", "npm", "pod", "rust"])
+		// "vendored" is checked below, from the first payload generated with that step.
+		expect([...covered]).toEqual(expect.arrayContaining(["gradle", "npm", "pod", "rust"]))
+	})
+
+	// The vendored checks are skipped, not passed, while the committed payload predates the generator's vendored step.
+	it.skipIf(VENDORED.length === 0)("describes the linked decoders at the filen-rs commit the app builds from", () => {
+		// Read from the tree, so it needs no initialised submodule. The decoder versions and pins follow from this commit.
+		const commit = gitIn(PACKAGE_ROOT, ["rev-parse", "HEAD:./filen-rs"]).trim()
+
+		for (const decoder of HEIF_DECODERS) {
+			const notice = VENDORED.find(entry => entry.name === decoder.name)
+			const terms = (notice?.texts ?? []).map(index => LICENSE_TEXTS[index]).join("\n")
+
+			expect(notice?.license, decoder.name).toBe(decoder.license)
+			expect(terms, decoder.name).toContain(`/filen-rs/tree/${commit}`)
+		}
+	})
+
+	it.skipIf(VENDORED.length === 0)("describes the pdf.js assets of the installed pdfjs-dist", () => {
+		const decoders = new Set(HEIF_DECODERS.map(decoder => decoder.name))
+		const assets = VENDORED.filter(notice => !decoders.has(notice.name)).map(({ name, version, texts }) => ({
+			name,
+			version,
+			terms: texts.map(index => LICENSE_TEXTS[index])
+		}))
+		const expected = pdfjsAssetNotices(path.join(PACKAGE_ROOT, "node_modules", "pdfjs-dist")).map(({ name, version, terms }) => ({
+			name,
+			version,
+			terms
+		}))
+		const byName = (left: { name: string }, right: { name: string }) => left.name.localeCompare(right.name)
+
+		expect(assets.sort(byName)).toEqual(expected.sort(byName))
 	})
 
 	it("covers every pod CocoaPods vendors into the iOS build", () => {

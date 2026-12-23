@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 
 /**
  * The platform-free core of the apps' third-party notices generators: license-file discovery, SPDX
@@ -363,18 +363,64 @@ export function describedNotice<E extends string>(fields: {
 	}
 }
 
-/** A Rust crate unpacked at `dir`, described from its Cargo.toml. A null or manifest-less dir is UNKNOWN. */
+/** The body of one table of a Cargo.toml, empty when it has none. */
+function cargoTable(manifest: string, table: string): string {
+	return manifest.split(/^\[/m).find(section => section.startsWith(`${table}]`)) ?? ""
+}
+
+/** The value of a `key = "value"` line of a Cargo.toml or one of its tables. */
+function cargoString(toml: string, key: string): string | undefined {
+	return new RegExp(`^\\s*${key}\\s*=\\s*"([^"]+)"`, "m").exec(toml)?.[1]
+}
+
+/** The name in the `[package]` table of the Cargo.toml in `dir`. Undefined for a virtual workspace, which has none. */
+function cargoPackageName(dir: string): string | undefined {
+	return cargoString(cargoTable(readIfPresent(dir, "Cargo.toml") ?? "", "package"), "name")
+}
+
+/** Where under `dir` the crate's own Cargo.toml is: a git checkout can be a workspace the crate is a member of. */
+function crateManifestDir(dir: string, name: string): string {
+	if (cargoPackageName(dir) === name) {
+		return dir
+	}
+
+	const member = readdirSync(dir, { recursive: true, encoding: "utf8" })
+		.filter(path => baseName(path) === "Cargo.toml")
+		.sort((a, b) => a.length - b.length)
+		.map(path => dirname(join(dir, path)))
+		.find(candidate => cargoPackageName(candidate) === name)
+
+	return member ?? dir
+}
+
+/**
+ * A Rust crate unpacked at `dir`, described from its Cargo.toml. A null or manifest-less dir is UNKNOWN. A workspace
+ * member takes the fields it marks `workspace = true` from the workspace root, whose license file covers a member without
+ * one of its own.
+ */
 export function describeCargoCrate(name: string, version: string, dir: string | null): CollectedNotice<"rust"> {
-	const manifestPath = dir === null ? null : join(dir, "Cargo.toml")
-	const manifest = manifestPath !== null && existsSync(manifestPath) ? readFileSync(manifestPath, "utf8") : ""
+	const crateDir = dir === null ? null : crateManifestDir(dir, name)
+	const manifest = crateDir === null ? "" : (readIfPresent(crateDir, "Cargo.toml") ?? "")
+	const field = (key: string): string | undefined => {
+		const inherited = new RegExp(`^\\s*${key}(?:\\.workspace\\s*=\\s*true|\\s*=\\s*\\{\\s*workspace\\s*=\\s*true)`, "m").test(manifest)
+
+		return (
+			cargoString(manifest, key) ??
+			(inherited && dir !== null
+				? cargoString(cargoTable(readIfPresent(dir, "Cargo.toml") ?? "", "workspace.package"), key)
+				: undefined)
+		)
+	}
+	const license = field("license") ?? "UNKNOWN"
+	const licensed = crateDir === dir || describeLicensing(crateDir, license).terms.length > 0
 
 	return describedNotice({
 		name,
 		version,
-		license: /^\s*license\s*=\s*"([^"]+)"/m.exec(manifest)?.[1] ?? "UNKNOWN",
+		license,
 		ecosystem: "rust",
-		dir,
-		repository: /^\s*repository\s*=\s*"([^"]+)"/m.exec(manifest)?.[1] ?? null
+		dir: licensed ? crateDir : dir,
+		repository: field("repository") ?? null
 	})
 }
 
@@ -801,6 +847,52 @@ export function crateSourceDir(roots: readonly string[], crate: LockedCrate): st
 		})
 		.find(({ entry }) => rev.startsWith(entry))?.path
 }
+
+/**
+ * A C or C++ decoder filen-rs links statically through its `heif-decoder` feature, vendored as a submodule. Its license
+ * text is the file `licenseFile`, its holder the copyright line of `holderFile` (the LGPL license files name none of
+ * their own) and its version the one its build file declares.
+ */
+export interface HeifDecoder {
+	name: string
+	// The submodule's path in filen-rs.
+	path: string
+	license: string
+	licenseFile: string
+	holderFile: string
+	versionFile: string
+	version: RegExp
+}
+
+export const HEIF_DECODERS: readonly HeifDecoder[] = [
+	{
+		name: "libheif",
+		path: "heif-decoder/deps/libheif",
+		license: "LGPL-3.0-or-later",
+		licenseFile: "COPYING",
+		holderFile: "libheif/api/libheif/heif.h",
+		versionFile: "CMakeLists.txt",
+		version: /project\s*\(\s*libheif\b[^)]*\bVERSION\s+(\d+(?:\.\d+)+)/
+	},
+	{
+		name: "libde265",
+		path: "heif-decoder/deps/libde265",
+		license: "LGPL-3.0-or-later",
+		licenseFile: "COPYING",
+		holderFile: "libde265/de265.h",
+		versionFile: "CMakeLists.txt",
+		version: /project\s*\(\s*libde265\b[^)]*\bVERSION\s+(\d+(?:\.\d+)+)/
+	},
+	{
+		name: "dav1d",
+		path: "heif-decoder/deps/dav1d",
+		license: "BSD-2-Clause",
+		licenseFile: "COPYING",
+		holderFile: "COPYING",
+		versionFile: "meson.build",
+		version: /project\s*\(\s*'dav1d'[^)]*\bversion\s*:\s*'(\d+(?:\.\d+)+)'/
+	}
+]
 
 export function gitIn(checkout: string, args: string[]): string {
 	return execFileSync("git", ["-C", checkout, ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
