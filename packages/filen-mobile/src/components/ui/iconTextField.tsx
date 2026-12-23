@@ -1,5 +1,5 @@
 import { Fragment } from "react"
-import { TextInput, type TextInputProps } from "react-native"
+import { TextInput, type TextInputInstance, type TextInputProps } from "react-native"
 import Ionicons from "@expo/vector-icons/Ionicons"
 import { cn } from "@filen/shared"
 import View from "@/components/ui/view"
@@ -14,6 +14,7 @@ const IconTextField = ({
 	icon: React.ComponentProps<typeof Ionicons>["name"]
 	iconColor: string
 	showDividerBelow?: boolean
+	ref?: React.Ref<TextInputInstance>
 } & TextInputProps) => {
 	return (
 		<Fragment>

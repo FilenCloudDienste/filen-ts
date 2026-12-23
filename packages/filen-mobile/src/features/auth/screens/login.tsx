@@ -1,5 +1,5 @@
-import { Fragment, useState } from "react"
-import { Platform, Image } from "react-native"
+import { Fragment, useRef, useState } from "react"
+import { Platform, Image, type TextInputInstance } from "react-native"
 import { Trans, useTranslation } from "react-i18next"
 import { router } from "@/lib/router"
 import { useUniwind } from "uniwind"
@@ -47,6 +47,7 @@ const Login = () => {
 	const [email, setEmail] = useState<string>("")
 	const { theme } = useUniwind()
 	const [password, setPassword] = useState<string>("")
+	const passwordRef = useRef<TextInputInstance>(null)
 
 	const canSubmit = isValidEmail(email) && password.length > 0 && isOnline
 
@@ -206,10 +207,13 @@ const Login = () => {
 							textContentType="username"
 							importantForAutofill="yes"
 							returnKeyType="next"
+							submitBehavior="submit"
 							value={email}
 							onChangeText={setEmail}
+							onSubmitEditing={() => passwordRef.current?.focus()}
 						/>
 						<IconTextField
+							ref={passwordRef}
 							icon="lock-closed-outline"
 							iconColor={textMutedForeground.color as string}
 							placeholderTextColor={textMutedForeground.color as string}

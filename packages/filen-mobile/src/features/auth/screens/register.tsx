@@ -1,4 +1,5 @@
-import { Fragment, useState } from "react"
+import { Fragment, useRef, useState } from "react"
+import { type TextInputInstance } from "react-native"
 import { Trans, useTranslation } from "react-i18next"
 import useDismissStack from "@/hooks/useDismissStack"
 import { useResolveClassNames } from "@/hooks/useResolveClassNames"
@@ -53,6 +54,8 @@ const Register = () => {
 	const [email, setEmail] = useState<string>("")
 	const [password, setPassword] = useState<string>("")
 	const [confirmPassword, setConfirmPassword] = useState<string>("")
+	const passwordRef = useRef<TextInputInstance>(null)
+	const confirmPasswordRef = useRef<TextInputInstance>(null)
 	const isOnline = useIsOnline()
 	const registerCheckQuery = useRegisterCheckQuery()
 
@@ -164,10 +167,13 @@ const Register = () => {
 							textContentType="username"
 							importantForAutofill="yes"
 							returnKeyType="next"
+							submitBehavior="submit"
 							value={email}
 							onChangeText={setEmail}
+							onSubmitEditing={() => passwordRef.current?.focus()}
 						/>
 						<IconTextField
+							ref={passwordRef}
 							className="bg-transparent"
 							icon="lock-closed-outline"
 							iconColor={textMutedForeground.color as string}
@@ -181,10 +187,13 @@ const Register = () => {
 							textContentType="newPassword"
 							importantForAutofill="yes"
 							returnKeyType="next"
+							submitBehavior="submit"
 							value={password}
 							onChangeText={setPassword}
+							onSubmitEditing={() => confirmPasswordRef.current?.focus()}
 						/>
 						<IconTextField
+							ref={confirmPasswordRef}
 							className="bg-transparent"
 							icon="lock-closed-outline"
 							iconColor={textMutedForeground.color as string}
