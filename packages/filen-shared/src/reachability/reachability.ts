@@ -49,6 +49,9 @@ export interface ReachabilityHost<Signal extends { readonly aborted: boolean }> 
  * is dropped, and the new network is probed as soon as it ends, without the evidence spacing; probes replaced
  * again before one answers keep it. The first interface report is no change: it discards nothing.
  *
+ * The socket authenticating discards a probe in flight too: the socket is the newer proof, so no probe
+ * replaces it. Evidence that arrives before a discarded probe ends gets its own, spaced probe after it.
+ *
  * The same evidence that the network may be back (a network interface coming up or changing, becoming
  * active, Filen answering again) asks the SDK to cut its socket's reconnect backoff short, through the
  * hook auth registers, while no authenticated socket is up. The app hears of it through its own hook
@@ -73,12 +76,12 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 	private networkBack: ((reason: NetworkBackReason) => void) | null = null
 	private probePending = false
 	private inFlight = false
-	// Bumped on every interface change; a probe started under an older one answers for a network that is gone.
-	private generation = 0
 	private inFlightAbort: (() => void) | null = null
-	// The flight a network change discarded ends with a probe of the new network.
-	private reprobe = false
-	// The first such probe skips the evidence spacing; until a probe answers, the next ones keep it (a flapping handover).
+	// The network changed or the socket authenticated since the probe in flight started: its answer is out of date.
+	private discarded = false
+	// The probe a discarded flight ends with: of the network that replaced the old one, or for evidence since the discard.
+	private reprobe: "network" | "evidence" | null = null
+	// The first probe of a new network skips the evidence spacing; until one answers, the next ones keep it (a flapping handover).
 	private unspacedReprobeUsed = false
 	private lastProbeAt: number | null = null
 	private timer: ReturnType<typeof setTimeout> | null = null
@@ -206,7 +209,9 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 			this.socketConnected = connected
 
 			if (connected) {
-				// An authenticated socket is a verified round trip to Filen.
+				// An authenticated socket is a verified round trip to Filen, newer than whatever a probe in flight finds.
+				this.discardInFlight(null)
+				this.unspacedReprobeUsed = false
 				this.apply("reachable")
 				this.schedule()
 
@@ -250,13 +255,8 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 		}
 
 		if (changed) {
-			this.generation++
-
 			// The probe in flight asks the network that is gone; its end probes the new one (if any).
-			if (this.inFlight) {
-				this.reprobe = isConnected !== false
-				this.inFlightAbort?.()
-			}
+			this.discardInFlight(isConnected === false ? null : "network")
 		}
 
 		if (isConnected === false) {
@@ -276,9 +276,17 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 		this.requestProbe()
 	}
 
-	/** Asks for a probe as soon as the spacing allows. One already in flight answers it. */
+	/** Asks for a probe as soon as the spacing allows. One already in flight answers it, unless it was discarded. */
 	public requestProbe(): void {
-		if (this.interfaceConnected === false || this.inFlight) {
+		if (this.interfaceConnected === false) {
+			return
+		}
+
+		if (this.inFlight) {
+			if (this.discarded) {
+				this.reprobe ??= "evidence"
+			}
+
 			return
 		}
 
@@ -300,13 +308,23 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 		this.run(this.probe)
 	}
 
+	private discardInFlight(reprobe: "network" | null): void {
+		if (!this.inFlight) {
+			return
+		}
+
+		this.discarded = true
+		this.reprobe = reprobe
+		this.inFlightAbort?.()
+	}
+
 	private run(probe: ReachabilityProbe<Signal>): void {
 		this.cancelTimer()
 
 		this.inFlight = true
+		this.discarded = false
 		this.lastProbeAt = Date.now()
 
-		const generation = this.generation
 		const controller = this.host.createAbortController()
 		const timeout = setTimeout(() => {
 			controller.abort()
@@ -328,23 +346,24 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 				this.inFlight = false
 				this.inFlightAbort = null
 
-				// The network changed while it ran: its answer is about a network that is gone.
-				if (generation !== this.generation) {
-					if (this.reprobe) {
-						this.reprobe = false
+				if (this.discarded) {
+					const reprobe = this.reprobe
 
-						// The new network is fresh evidence and the dropped probe answered nothing: no spacing, once.
-						if (!this.unspacedReprobeUsed) {
-							this.unspacedReprobeUsed = true
-							this.lastProbeAt = null
-						}
+					this.reprobe = null
 
-						this.requestProbe()
+					if (reprobe === null) {
+						this.schedule()
 
 						return
 					}
 
-					this.schedule()
+					// The new network is fresh evidence and the dropped probe answered nothing: no spacing, once.
+					if (reprobe === "network" && !this.unspacedReprobeUsed) {
+						this.unspacedReprobeUsed = true
+						this.lastProbeAt = null
+					}
+
+					this.requestProbe()
 
 					return
 				}

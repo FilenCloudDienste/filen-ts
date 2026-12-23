@@ -1042,6 +1042,204 @@ describe("reachability: interface change during a probe", () => {
 	})
 })
 
+describe("reachability: socket connecting during a probe", () => {
+	// Reachable with the socket up, then dropped: the drop's probe is in flight.
+	async function droppedWithProbeInFlight(options: HostOptions = {}) {
+		const context = setup(options)
+		const held = heldProbe()
+
+		context.reachability.setInterface(true, "wifi")
+		context.reachability.setProbe(held.probe)
+		context.reachability.start()
+		await settle()
+		held.flights[0]?.resolve("reachable")
+		await settle()
+		context.setSocket(true)
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.minGapMs)
+
+		context.setSocket(false)
+
+		expect(held.probe).toHaveBeenCalledTimes(2)
+
+		return { ...context, held }
+	}
+
+	it("aborts the probe, stays online and sends no other", async () => {
+		const { reachability, flips, setSocket, held } = await droppedWithProbeInFlight()
+
+		await vi.advanceTimersByTimeAsync(1_000)
+		setSocket(true)
+
+		expect(held.flights[1]?.signal.aborted).toBe(true)
+
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.timeoutMs + REACHABILITY_PROBE.reachableIntervalMs * 10)
+
+		expect(reachability.isOnline()).toBe(true)
+		expect(flips).toEqual([])
+		expect(held.probe).toHaveBeenCalledTimes(2)
+	})
+
+	it.each(["unreachable", "unverified"] as const)("ignores a late %s answer of a probe that does not heed the abort", async outcome => {
+		const { reachability, connectionTrust, flips, setSocket } = setup()
+		const flights: ((outcome: ProbeOutcome) => void)[] = []
+
+		reachability.setProbe(
+			() =>
+				new Promise<ProbeOutcome>(resolve => {
+					flights.push(resolve)
+				})
+		)
+		reachability.start()
+		setSocket(true)
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.timeoutMs)
+		flights[0]?.(outcome)
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.reachableIntervalMs * 10)
+
+		expect(reachability.isOnline()).toBe(true)
+		expect(connectionTrust.isUnverified()).toBe(false)
+		expect(flips).toEqual([])
+		expect(flights).toHaveLength(1)
+	})
+
+	it("ignores the probe sent on becoming active once the socket is up", async () => {
+		const { reachability, flips, setActive, setSocket } = setup({ active: false })
+		const held = heldProbe()
+
+		reachability.setProbe(held.probe)
+		reachability.start()
+		setActive(true)
+
+		expect(held.probe).toHaveBeenCalledTimes(1)
+
+		setSocket(true)
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.timeoutMs)
+
+		expect(reachability.isOnline()).toBe(true)
+		expect(flips).toEqual([])
+		expect(held.probe).toHaveBeenCalledTimes(1)
+	})
+
+	it("a second drop before the discarded probe ends gets exactly one new probe, spaced", async () => {
+		const { reachability, setSocket, held } = await droppedWithProbeInFlight()
+
+		setSocket(true)
+		setSocket(false)
+		await settle()
+
+		expect(held.probe).toHaveBeenCalledTimes(2)
+		expect(reachability.isOnline()).toBe(true)
+
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.minGapMs)
+
+		expect(held.probe).toHaveBeenCalledTimes(3)
+
+		held.flights[2]?.resolve("unreachable")
+		await settle()
+
+		expect(reachability.isOnline()).toBe(false)
+		expect(held.probe).toHaveBeenCalledTimes(3)
+	})
+
+	it("a socket that came back again before the discarded probe ends needs no new probe", async () => {
+		const { setSocket, held } = await droppedWithProbeInFlight()
+
+		setSocket(true)
+		setSocket(false)
+		setSocket(true)
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.reachableIntervalMs * 10)
+
+		expect(held.probe).toHaveBeenCalledTimes(2)
+	})
+
+	it("a certificate failure before the discarded probe ends gets its own probe", async () => {
+		const { reachability, connectionTrust, setSocket, held } = await droppedWithProbeInFlight()
+
+		setSocket(true)
+		connectionTrust.markUnverified()
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.minGapMs)
+
+		expect(held.probe).toHaveBeenCalledTimes(3)
+
+		held.flights[2]?.resolve("reachable")
+		await settle()
+
+		expect(connectionTrust.isUnverified()).toBe(false)
+		expect(reachability.isOnline()).toBe(true)
+	})
+
+	it("a failed request before the discarded probe ends gets its own probe, whose answer counts", async () => {
+		const { reachability, setSocket, held } = await droppedWithProbeInFlight()
+
+		setSocket(true)
+		reachability.requestProbe()
+		reachability.requestProbe()
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.minGapMs)
+
+		expect(held.probe).toHaveBeenCalledTimes(3)
+
+		held.flights[2]?.resolve("unreachable")
+		await settle()
+
+		expect(reachability.isOnline()).toBe(false)
+	})
+
+	it("an interface change before the discarded probe ends probes the new network at once", async () => {
+		const { reachability, setSocket, held } = await droppedWithProbeInFlight()
+
+		setSocket(true)
+		reachability.setInterface(true, "cellular")
+		await settle()
+
+		expect(held.probe).toHaveBeenCalledTimes(3)
+	})
+
+	it("proves the new network too: the probe an interface change wanted is not sent", async () => {
+		const { reachability, setSocket, held } = await droppedWithProbeInFlight()
+
+		reachability.setInterface(true, "cellular")
+		setSocket(true)
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.reachableIntervalMs * 10)
+
+		expect(held.probe).toHaveBeenCalledTimes(2)
+		expect(reachability.isOnline()).toBe(true)
+	})
+
+	it("ends a flapping handover like an answered probe does", async () => {
+		const { reachability, setSocket, held } = await droppedWithProbeInFlight()
+
+		reachability.setInterface(true, "cellular")
+		await settle()
+
+		expect(held.probe).toHaveBeenCalledTimes(3)
+
+		setSocket(true)
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.minGapMs)
+		reachability.requestProbe()
+
+		expect(held.probe).toHaveBeenCalledTimes(4)
+
+		reachability.setInterface(true, "wifi")
+		await settle()
+
+		expect(held.probe).toHaveBeenCalledTimes(5)
+	})
+
+	it("a probe asked for by an interface change while the socket reads connected still counts", async () => {
+		const { reachability, setSocket, held } = await droppedWithProbeInFlight()
+
+		setSocket(true)
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.minGapMs)
+		reachability.setInterface(true, "cellular")
+
+		expect(held.probe).toHaveBeenCalledTimes(3)
+
+		held.flights[2]?.resolve("unreachable")
+		await settle()
+
+		expect(reachability.isOnline()).toBe(false)
+	})
+})
+
 describe("reachability: confirmed reachable", () => {
 	it("fires on a probe's reachable answer and on a socket connect, never on other answers", async () => {
 		const { reachability, probe, outcomes, setSocket } = setup()

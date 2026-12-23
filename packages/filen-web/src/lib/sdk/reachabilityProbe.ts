@@ -11,8 +11,8 @@ export function classifyProbeError(error: unknown): ProbeOutcome {
 
 // Neither wasm nor Comlink can cancel a health call, so one a probe gave up on keeps running.
 // `current` is the call the live probe waits on; the next probe reuses it while it is outstanding.
-// A probe that gives up (a timeout, or a network change) abandons `current` to `stale`, so the next
-// probe sends a fresh call instead of waiting on one that may be stuck on a network that is gone.
+// A probe that gives up (a timeout, a network change, or the socket authenticating) abandons `current` to
+// `stale`, so the next probe sends a fresh call instead of waiting on one that may be stuck on a network that is gone.
 // While a stale call is still outstanding `current` stays shared: at most two calls are ever alive.
 let current: Promise<void> | null = null
 let stale: Promise<void> | null = null
