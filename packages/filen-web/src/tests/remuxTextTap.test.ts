@@ -248,6 +248,34 @@ describe("TextTap", () => {
 		expect(live.max).toBe(1)
 	})
 
+	it("drops an ASS override block of any length, plain and compressed", async () => {
+		const clip = "\\clip(m 0 0 l".concat(" 400 300.25".repeat(2000), ")")
+		const sign = `0,0,Sign,,0,0,0,,{\\an8${clip}}SHOP`
+		const drawing = `1,0,Sign,,0,0,0,,{${clip}\\p1}m 0 0 l 10 10`
+		const deflate = async (value: string): Promise<Uint8Array> =>
+			new Uint8Array(await new Response(new Blob([value]).stream().pipeThrough(new CompressionStream("deflate"))).arrayBuffer())
+		const file = cluster(0, [
+			simpleBlock(4, 0, text(sign)),
+			simpleBlock(4, 10, text(drawing)),
+			simpleBlock(5, 20, await deflate(sign)),
+			simpleBlock(5, 30, await deflate(drawing)),
+			simpleBlock(5, 40, await deflate(`2,0,Sign,,0,0,0,,{${"x".repeat(64 * 1024)}}bomb`))
+		])
+		const { instance, cues } = tap(
+			[ASS, { number: 5, codecId: "S_TEXT/ASS", compression: { algorithm: 0, settings: new Uint8Array(0) } }],
+			1 << 20
+		)
+
+		expect(sign.length).toBeGreaterThan(16 * 1024)
+		feed(instance, file, 1 << 20)
+		await settle()
+
+		expect(cues.map(cue => [cue.track, cue.text, cue.hint])).toEqual([
+			[4, "SHOP", 8],
+			[5, "SHOP", 8]
+		])
+	})
+
 	it("decodes no track whose stripped header is longer than a header", async () => {
 		const { instance, cues } = tap(
 			[{ number: 6, codecId: "S_TEXT/UTF8", compression: { algorithm: 3, settings: new Uint8Array(4096).fill(0x41) } }],

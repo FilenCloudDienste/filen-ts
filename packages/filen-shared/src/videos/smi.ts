@@ -1,5 +1,5 @@
 import { normalizeLanguage } from "./languages"
-import { CueBuilder, MAX_SUBTITLE_CUE_CHARS, MAX_SUBTITLE_CHARS, normalizeCueText, type CueStore } from "./subtitles/cues"
+import { CueBuilder, isLetter, MAX_SUBTITLE_CUE_CHARS, MAX_SUBTITLE_CHARS, normalizeCueText, type CueStore } from "./subtitles/cues"
 
 export interface SmiTrack {
 	// The `Class` attribute of the `<P>` tags, "" when absent.
@@ -31,6 +31,36 @@ function indexOfCI(text: string, needle: string, from: number): number {
 		if (j === needle.length) {
 			return i
 		}
+	}
+
+	return -1
+}
+
+// Index ending the tag whose name starts at `from`: its `>`, or the next `<` outside a quoted attribute value, which opens
+// another tag; -1 when neither follows. A quote not closed before the next `>` is plain text, so scans stay linear.
+function tagEnd(text: string, from: number): number {
+	let valueStart = false
+
+	for (let i = from; i < text.length; i++) {
+		const code = text.charCodeAt(i)
+
+		if (code === 62 || code === 60) {
+			return i
+		}
+
+		if (valueStart && (code === 34 || code === 39)) {
+			let close = i + 1
+
+			while (close < text.length && text.charCodeAt(close) !== code && text.charCodeAt(close) !== 62) {
+				close++
+			}
+
+			if (text.charCodeAt(close) === code) {
+				i = close
+			}
+		}
+
+		valueStart = code === 61 || (valueStart && code <= 32)
 	}
 
 	return -1
@@ -252,25 +282,33 @@ export function parseSmi(input: string): SmiTrack[] | null {
 			continue
 		}
 
-		const gt = input.indexOf(">", lt + 1)
+		let nameEnd = input.charCodeAt(lt + 1) === 47 ? lt + 2 : lt + 1
 
-		if (gt === -1) {
+		// A `<` that opens no tag is cue text.
+		if (!isLetter(input.charCodeAt(nameEnd))) {
+			i = lt + 1
+
+			continue
+		}
+
+		const end = tagEnd(input, nameEnd)
+
+		if (end === -1) {
 			break
 		}
 
-		let nameEnd = input.charCodeAt(lt + 1) === 47 ? lt + 2 : lt + 1
+		const next = input.charCodeAt(end) === 62 ? end + 1 : end
 
-		while (nameEnd < gt && input.charCodeAt(nameEnd) > 32 && input.charCodeAt(nameEnd) !== 47) {
+		while (nameEnd < end && input.charCodeAt(nameEnd) > 32 && input.charCodeAt(nameEnd) !== 47) {
 			nameEnd++
 		}
 
 		const name = input.slice(lt + 1, nameEnd).toLowerCase()
 
 		if (name === "style") {
-			const close = indexOfCI(input, "</style", gt)
-			const end = close === -1 ? len : close
+			const close = indexOfCI(input, "</style", end)
 
-			parseStyleLanguages(input.slice(gt + 1, end), languages)
+			parseStyleLanguages(input.slice(next, close === -1 ? len : close), languages)
 			i = close === -1 ? len : input.indexOf(">", close) + 1 || len
 
 			continue
@@ -280,7 +318,7 @@ export function parseSmi(input: string): SmiTrack[] | null {
 			commit(lt)
 			endBlankSync()
 
-			const start = Number(attribute(input.slice(lt, gt), "start"))
+			const start = Number(attribute(input.slice(lt, end), "start"))
 
 			if (Number.isFinite(start) && start >= 0) {
 				syncMs = start
@@ -289,18 +327,18 @@ export function parseSmi(input: string): SmiTrack[] | null {
 			inSync = true
 			syncHadEntry = false
 			currentClass = null
-			segmentStart = gt + 1
+			segmentStart = next
 		} else if (name === "p" && inSync) {
 			commit(lt)
-			currentClass = attribute(input.slice(lt, gt), "class")
-			segmentStart = gt + 1
+			currentClass = attribute(input.slice(lt, end), "class")
+			segmentStart = next
 		} else if (name === "/p" || name === "/sync" || name === "/body" || name === "/sami") {
 			commit(lt)
 			currentClass = name === "/p" ? currentClass : null
 			segmentStart = len + 1
 		}
 
-		i = gt + 1
+		i = next
 	}
 
 	commit(len)

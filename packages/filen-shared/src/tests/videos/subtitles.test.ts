@@ -439,6 +439,17 @@ describe("parseSrt", () => {
 		expect(noIndex.texts).toEqual(["A", "B"])
 	})
 
+	it("reads CR CR LF as one line break, and CR CR as a blank line", () => {
+		const store = mustParse(parseSrt(SRT.replace(/\n/g, "\r\r\n")))
+
+		expect(store.texts).toEqual(["Hello <i>world</i>", "Top line\nsecond line", "Last"])
+		expect(Array.from(store.starts)).toEqual([1, 4, 60])
+		expect(mustParse(parseSrt("00:00:01,000 --> 00:00:02,000\rA\r\rnot a cue\r00:00:03,000 --> 00:00:04,000\rB\r\r")).texts).toEqual([
+			"A",
+			"B"
+		])
+	})
+
 	it("keeps numeric text lines that are not indexes", () => {
 		const store = mustParse(parseSrt("1\n00:00:01,000 --> 00:00:02,000\n42\nsecond\n"))
 
@@ -490,6 +501,10 @@ bottom &amp; <b>bold</b>
 
 	it("accepts a header-less file and CRLF", () => {
 		expect(mustParse(parseVtt("00:01.000 --> 00:02.000\r\nx\r\n")).texts).toEqual(["x"])
+	})
+
+	it("reads CR CR LF as one line break", () => {
+		expect(mustParse(parseVtt(VTT.replace(/\n/g, "\r\r\n"))).texts).toEqual(["Hi there", "middle", "bottom &amp; <b>bold</b>"])
 	})
 })
 
@@ -620,6 +635,51 @@ describe("SMI blank sync", () => {
 	})
 })
 
+describe("SMI text with a literal <", () => {
+	const only = (input: string): CueStore => {
+		const tracks = parseSmi(input) ?? []
+
+		expect(tracks.map(track => track.className)).toEqual(["E"])
+
+		return (tracks[0] as { store: CueStore }).store
+	}
+
+	it.each([
+		["I <3 you", "I &lt;3 you"],
+		["5 < 6", "5 &lt; 6"],
+		["broken </3", "broken &lt;/3"],
+		["a <b you", "a &lt;b you"],
+		["<i>a</i> <", "<i>a</i> &lt;"],
+		['a <b x="you', 'a &lt;b x="you']
+	])("%j never swallows the sync after it", (line, text) => {
+		const next = only(`<SYNC Start=1000><P Class=E>${line}\n<SYNC Start=5000><P Class=E>Next\n<SYNC Start=7000><P Class=E>&nbsp;`)
+
+		expect(next.texts).toEqual([text, "Next"])
+		expect(Array.from(next.starts)).toEqual([1, 5])
+		expect(Array.from(next.ends)).toEqual([5, 7])
+
+		const blank = only(
+			`<SYNC Start=1000><P Class=E>${line}\n<SYNC Start=3000><P Class=E>&nbsp;\n<SYNC Start=5000><P Class=E>Next\n<SYNC Start=7000><P Class=E>&nbsp;`
+		)
+
+		expect(blank.texts).toEqual([text, "Next"])
+		expect(Array.from(blank.starts)).toEqual([1, 5])
+		expect(Array.from(blank.ends)).toEqual([3, 7])
+	})
+
+	it("keeps a < inside a quoted attribute part of the tag", () => {
+		const tracks =
+			parseSmi(
+				'<SYNC Start=1000><P Class="a<b">one<P title = \'x <sync start=9\' Class=c>two<SYNC Start=2000><P Class="a<b">&nbsp;<P Class=c>&nbsp;'
+			) ?? []
+
+		expect(tracks.map(track => [track.className, track.store.texts, Array.from(track.store.ends)])).toEqual([
+			["a<b", ["one"], [2]],
+			["c", ["two"], [2]]
+		])
+	})
+})
+
 describe("long markup is stripped, not leaked", () => {
 	it("removes long <font> tags and long ASS overrides", () => {
 		const attrs = "x=".concat("a".repeat(300))
@@ -628,6 +688,36 @@ describe("long markup is stripped, not leaked", () => {
 		expect(normalizeCueText(`{\\fn${"a".repeat(500)}}hello`, "ass").text).toBe("hello")
 		expect(normalizeCueText(`{\\fn${"a".repeat(500)}}hello`, "srt").text).toBe("hello")
 		expect(normalizeCueText(`a<${"b".repeat(5000)}`, "srt").text.startsWith("a&lt;")).toBe(true)
+	})
+
+	describe("ASS override blocks of any length", () => {
+		const dialogue = (text: string): CueStore =>
+			mustParse(parseAss(`[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,${text}\n`))
+		const clip = (chars: number): string => `\\clip(m 0 0 l${" 400 300.25".repeat(Math.ceil(chars / 11))})`
+
+		it.each([2100, 5000, 60_000])("drops a clip of over %i characters and keeps the text and hint", chars => {
+			const store = dialogue(`{\\an8\\pos(1,2)${clip(chars)}}SHOP`)
+
+			expect(store.texts).toEqual(["SHOP"])
+			expect(Array.from(store.hints ?? [])).toEqual([8])
+		})
+
+		it.each([2100, 5000])("drops a drawing whose block is over %i characters", chars => {
+			expect(dialogue(`{\\an7${clip(chars)}\\p1}m 0 0 l 10 10`).texts).toEqual([])
+		})
+
+		it("reads a per-letter line over 4096 raw characters whole", () => {
+			const letters = "abcdefghijklmnopqrstuvwxyz".repeat(5)
+			const raw = Array.from(letters, letter => `{\\alpha&HFF&\\t(3250,3350,\\alpha&H00&)}${letter}`).join("")
+
+			expect(raw.length).toBeGreaterThan(4096)
+			expect(dialogue(raw).texts).toEqual([letters])
+		})
+
+		it("still caps the text shown, and the blocks of other formats", () => {
+			expect(normalizeCueText("x".repeat(100_000), "ass").text).toHaveLength(2048)
+			expect(normalizeCueText(`{${clip(2100)}}x`, "srt").text.startsWith("{\\clip(")).toBe(true)
+		})
 	})
 
 	it("keeps output free of raw angle brackets from markup", () => {
@@ -822,6 +912,33 @@ describe("robustness", () => {
 				const ms = performance.now() - started
 
 				expect(ms, `${parser} on ${name}: ${String(Math.round(ms))} ms`).toBeLessThan(2000)
+			}
+		}
+	})
+
+	it("stays linear on SMI tag openers and ASS override blocks", () => {
+		const n = 2 * 1024 * 1024
+		const smi: Record<string, string> = {
+			tagOpenersClosed: `${"<i".repeat(n / 2)}>`,
+			lessBeforeText: "< ".repeat(n / 2),
+			quotedOpeners: `${'<i a="'.repeat(n / 6)}>`,
+			mixedQuotes: `${"<i a='b' c=\"".repeat(n / 12)}<i a='${"<i".repeat(n / 4)}>`
+		}
+		const ass: Record<string, string> = {
+			assBraces: `[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,,,0,0,0,,${"{".repeat(n)}`,
+			assBlocks: `[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,,,0,0,0,,${"{\\p}".repeat(n / 4)}`
+		}
+
+		for (const [parse, shapes] of [
+			[parseSmi, smi],
+			[parseAss, ass]
+		] as const) {
+			for (const [name, input] of Object.entries(shapes)) {
+				const started = performance.now()
+
+				parse(input)
+
+				expect(performance.now() - started, name).toBeLessThan(2000)
 			}
 		}
 	})

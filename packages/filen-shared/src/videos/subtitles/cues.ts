@@ -420,7 +420,7 @@ function findWithin(text: string, code: number, from: number, max: number): numb
 	return -1
 }
 
-function isLetter(code: number): boolean {
+export function isLetter(code: number): boolean {
 	return (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
 }
 
@@ -491,10 +491,11 @@ const MAX_TAG_CHARS = 1024
 const MAX_OVERRIDE_CHARS = 2048
 
 // Single pass; unknown tags are dropped, text is escaped into cue payload syntax. `{\anN}` becomes the hint.
+// ASS is read whole: an override block, such as a vector clip, may be far longer than the text it styles.
 export function normalizeCueText(raw: string, mode: CueTextMode): NormalizedCueText {
 	const ass = mode === "ass"
 	const vtt = mode === "vtt"
-	const len = Math.min(raw.length, MAX_SUBTITLE_CUE_CHARS * 2)
+	const len = ass ? raw.length : Math.min(raw.length, MAX_SUBTITLE_CUE_CHARS * 2)
 
 	if (raw.length > len) {
 		raw = raw.slice(0, len)
@@ -553,7 +554,7 @@ export function normalizeCueText(raw: string, mode: CueTextMode): NormalizedCueT
 				nextBrace = raw.indexOf("}", i + 1)
 			}
 
-			const end = nextBrace !== -1 && nextBrace - i <= MAX_OVERRIDE_CHARS ? nextBrace : -1
+			const end = nextBrace !== -1 && (ass || nextBrace - i <= MAX_OVERRIDE_CHARS) ? nextBrace : -1
 
 			if (end !== -1 && (ass || raw.charCodeAt(i + 1) === 92)) {
 				const inner = raw.slice(i + 1, end)
@@ -741,7 +742,8 @@ export function parseSubtitleTimestamp(value: string, from = 0): { seconds: numb
 	}
 }
 
-// Forward-only line iterator over `\n`, `\r\n` and lone `\r`; no intermediate array.
+// Forward-only line iterator over `\n`, `\r\n`, `\r\r\n` (a CRLF file written in text mode again) and lone `\r`; no
+// intermediate array.
 export class SubtitleLineReader {
 	public pos = 0
 
@@ -774,8 +776,12 @@ export class SubtitleLineReader {
 
 		const line = text.slice(start, i)
 
-		if (i < len && text.charCodeAt(i) === 13 && text.charCodeAt(i + 1) === 10) {
-			i++
+		if (i < len && text.charCodeAt(i) === 13) {
+			if (text.charCodeAt(i + 1) === 10) {
+				i++
+			} else if (text.charCodeAt(i + 1) === 13 && text.charCodeAt(i + 2) === 10) {
+				i += 2
+			}
 		}
 
 		this.pos = i + 1

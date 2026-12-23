@@ -44,7 +44,8 @@ const MAX_STEPS = 50_000
 export const SIMPLE_BLOCK_CUE_SECONDS = 3
 const MAX_CUE_BYTES = 64 * 1024
 // Inflated bytes a compressed cue may take: normalizeCueText reads at most 2 * MAX_SUBTITLE_CUE_CHARS
-// characters, of at most 4 UTF-8 bytes each. A cue inflating past it is dropped.
+// characters, of at most 4 UTF-8 bytes each. ASS is read whole, so it may take MAX_CUE_BYTES like an
+// uncompressed cue. A cue inflating past its limit is dropped.
 const MAX_INFLATED_CUE_BYTES = 8 * MAX_SUBTITLE_CUE_CHARS
 // A header-stripping prefix is a few bytes; a track declaring a longer one is not decoded.
 const MAX_STRIPPED_HEADER_BYTES = 256
@@ -609,6 +610,7 @@ export class TextTap {
 
 	private async decode(cue: PendingCue): Promise<TextTapCue | null> {
 		const compression = cue.track.compression
+		const mode = TEXT_MODES.get(cue.track.codecId) ?? "srt"
 		let bytes: Uint8Array | null = cue.frame
 
 		if (compression !== null && compression !== "unsupported") {
@@ -619,7 +621,7 @@ export class TextTap {
 				joined.set(bytes, compression.settings.length)
 				bytes = joined
 			} else {
-				bytes = await inflateCapped(bytes, MAX_INFLATED_CUE_BYTES)
+				bytes = await inflateCapped(bytes, mode === "ass" ? MAX_CUE_BYTES : MAX_INFLATED_CUE_BYTES)
 			}
 		}
 
@@ -627,7 +629,6 @@ export class TextTap {
 			return null
 		}
 
-		const mode = TEXT_MODES.get(cue.track.codecId) ?? "srt"
 		const raw = new TextDecoder().decode(bytes)
 		const normalized = normalizeCueText(mode === "ass" ? assBlockText(raw) : raw, mode)
 
