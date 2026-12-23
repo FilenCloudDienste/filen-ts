@@ -1,6 +1,6 @@
 import Alert from "@blazejkustra/react-native-alert"
 import { Semaphore } from "@filen/shared"
-import { Platform } from "react-native"
+import { Platform, type AlertButton } from "react-native"
 
 export type AlertPromptResult =
 	| {
@@ -42,6 +42,21 @@ export type ThreeButtonPromptOptions = {
 	// A condition the alert shows under only (an alert that must not draw over the biometric lock waits for
 	// the unlock). Waited for without holding the prompts queue, so the lock's own PIN prompt is never stuck
 	// behind it, and checked again once the alert's turn comes, as the app can lock while it waits.
+	gate?: PromptGate
+}
+
+export type ChoicePromptOptions<T extends string> = {
+	title: string
+	message?: string
+	// Most affirmative first, three at most: Android shows no more buttons.
+	choices: readonly {
+		value: T
+		text: string
+		destructive?: boolean
+	}[]
+	// A cancel button where there is room for one; on Android three choices leave none, and a dismiss cancels.
+	cancelText?: string
+	// See ThreeButtonPromptOptions.gate.
 	gate?: PromptGate
 }
 
@@ -197,6 +212,39 @@ const prompts = {
 					: [primaryButton, destructiveButton, cancelButton],
 				dismissOptions(options.cancellable, () => {
 					resolve("cancel")
+				})
+			)
+		})
+	},
+
+	// An alert of up to three choices: the one made, or null for a cancel or a dismiss (tap-outside / back, Android).
+	// Button order as in confirm3.
+	async choose<T extends string>(options: ChoicePromptOptions<T>): Promise<T | null> {
+		return await presentPrompt<T | null>(options.gate, resolve => {
+			const buttons: AlertButton[] = options.choices.map(({ value, text, destructive }) => ({
+				text,
+				style: destructive ? "destructive" : "default",
+				onPress: () => {
+					resolve(value)
+				}
+			}))
+
+			if (options.cancelText !== undefined && (Platform.OS !== "android" || buttons.length < 3)) {
+				buttons.push({
+					text: options.cancelText,
+					style: "cancel",
+					onPress: () => {
+						resolve(null)
+					}
+				})
+			}
+
+			Alert.alert(
+				options.title,
+				options.message,
+				Platform.OS === "android" ? buttons.reverse() : buttons,
+				dismissOptions(true, () => {
+					resolve(null)
 				})
 			)
 		})

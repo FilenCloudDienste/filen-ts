@@ -1,4 +1,4 @@
-import { nameCollisionKey } from "@filen/shared"
+import { nameCollisionKey, type HeldKind } from "@filen/shared"
 import { accountQueryGet } from "@/queries/account"
 import { normalizeParentUuid } from "@/features/drive/queries/drive"
 
@@ -6,8 +6,6 @@ import { normalizeParentUuid } from "@/features/drive/queries/drive"
 // until they settled: what no listing holds yet (a file still sending, a directory a run has not created, a file
 // waiting on its parent) but a check made meanwhile must see. A check reads the listing, then these and claims its
 // own names in the same synchronous step, so two uploads started together never both take a name.
-
-export type HeldKind = "file" | "directory"
 
 interface Claim {
 	readonly kind: HeldKind

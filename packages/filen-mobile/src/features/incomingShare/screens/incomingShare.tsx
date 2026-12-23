@@ -15,6 +15,7 @@ import alerts from "@/lib/alerts"
 import { uploadQuotaRefusal } from "@/features/transfers/quota"
 import useIsOnline from "@/hooks/useIsOnline"
 import { selectDriveDirectory } from "@/features/drive/driveSelectSession"
+import { planUploadNames, type PlannedUploadNames } from "@/features/drive/nameConflicts"
 import { runWithLoading } from "@/components/ui/fullScreenLoadingModal"
 import { newTmpFile } from "@/lib/tmp"
 import { isEqual } from "es-toolkit"
@@ -209,6 +210,7 @@ function IncomingShare() {
 
 		const batch = payloads
 		const generation = shareGenerationRef.current
+		let names: PlannedUploadNames | null = null
 
 		try {
 			const selectResult = await run(async () => {
@@ -228,17 +230,34 @@ function IncomingShare() {
 				return
 			}
 
+			// Names the directory holds are asked about before anything is staged, so a dismissed prompt leaves the share as
+			// it is. A name the SDK refuses uploads encoded; the OS's junk is left out.
+			const uploadable = batch.flatMap(payload => {
+				const name = uploadNameOrOwn(payload.originalName)
+
+				return name === null ? [] : [{ payload, name }]
+			})
+			const planned = await planUploadNames({ parent: remoteDir, names: uploadable.map(({ name }) => name), behindLoader: true })
+
+			names = planned
+
+			if (planned === null) {
+				return
+			}
+
+			const sending = uploadable.filter((_, index) => !planned.skipped.has(index))
+
 			const assetsResult = await runWithLoading(async defer => {
 				// Both share extensions name a staged source by display name only, so same-named items share one
 				// file: those copy, and a unique one moves (a same-volume rename) instead of duplicating its bytes.
 				const sourceCounts = new Map<string, number>()
 
-				for (const payload of payloads) {
+				for (const { payload } of sending) {
 					sourceCounts.set(payload.contentUri, (sourceCounts.get(payload.contentUri) ?? 0) + 1)
 				}
 
 				return await Promise.all(
-					payloads.map(async payload => {
+					sending.map(async ({ payload, name }) => {
 						const file = new FileSystem.File(payload.contentUri)
 
 						// A fresh handle: move() rebinds `file` to the tmp path.
@@ -263,7 +282,7 @@ function IncomingShare() {
 						}
 
 						return {
-							name: payload.originalName,
+							name,
 							file: tmpFile
 						}
 					})
@@ -273,7 +292,7 @@ function IncomingShare() {
 			if (!assetsResult.success) {
 				logger.error("incomingShare", "failed to stage share payloads in tmp dir", {
 					error: assetsResult.error,
-					payloadCount: payloads.length
+					payloadCount: sending.length
 				})
 				alerts.error(assetsResult.error)
 
@@ -301,37 +320,35 @@ function IncomingShare() {
 				return
 			}
 
-			const result = await run(async defer => {
-				return await Promise.all(
-					assets.map(async asset => {
-						defer(() => {
-							if (asset.file.exists) {
-								asset.file.delete()
-							}
+			// One scope per file: a failure leaves the others their files, and their names stay claimed until all have settled.
+			const results = await Promise.all(
+				assets.map(
+					async asset =>
+						await run(async defer => {
+							defer(() => {
+								if (asset.file.exists) {
+									asset.file.delete()
+								}
+							})
+
+							return await transfers.upload({
+								localFileOrDir: asset.file,
+								parent: remoteDir,
+								name: planned.settle(asset.name)
+							})
 						})
-
-						// A name the SDK refuses uploads encoded; the OS's junk is left out.
-						const name = uploadNameOrOwn(asset.name)
-
-						return name === null
-							? null
-							: await transfers.upload({
-									localFileOrDir: asset.file,
-									parent: remoteDir,
-									name
-								})
-					})
 				)
-			})
+			)
 
-			if (!result.success) {
-				logger.error("incomingShare", "upload of shared files failed", { error: result.error, assetCount: assets.length })
-				alerts.error(result.error)
-
-				return
+			for (const result of results) {
+				if (!result.success) {
+					logger.error("incomingShare", "upload of a shared file failed", { error: result.error, assetCount: assets.length })
+					alerts.error(result.error)
+				}
 			}
 		} finally {
 			isUploadingRef.current = false
+			names?.release()
 
 			// A new batch replaced this one mid-flight: nothing references this batch's source
 			// files anymore (the swap effect deliberately skipped deleting them) — clean them up

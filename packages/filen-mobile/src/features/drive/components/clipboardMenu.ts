@@ -8,12 +8,12 @@ import type { DrivePath } from "@/hooks/useDrivePath"
 import { isOwnEditableView } from "@/features/drive/driveSelectors"
 import alerts from "@/lib/alerts"
 import logger from "@/lib/logger"
-import drive from "@/features/drive/drive"
 import copyRunner from "@/features/copy/copyRunner"
 import { canPasteInto } from "@/features/drive/clipboard"
 import { copyDestinationOf } from "@/features/drive/copyDestination"
 import { restoreFailedCut, takeCutForPaste } from "@/features/drive/clipboardFollow"
 import { confirmDotFilenOperation } from "@/features/drive/dotFilenGuard"
+import { planMove, runPlannedMove } from "@/features/drive/nameConflicts"
 import useDriveClipboardStore, { type DriveClipboardEntry } from "@/features/drive/store/useDriveClipboard.store"
 
 // Pastes the clipboard into `targetDir`. A copy starts one copy job and stays on the clipboard for more
@@ -49,17 +49,16 @@ export async function pasteClipboard({ targetDir, allowCut }: { targetDir: AnyNo
 		return
 	}
 
-	takeCutForPaste(entry)
+	const moves = await planMove({ items: entry.items, newParent: targetDir })
+
+	if (moves === null || moves.length === 0 || useDriveClipboardStore.getState().entry !== entry) {
+		return
+	}
+
+	takeCutForPaste({ mode: "cut", items: moves.map(move => move.item) })
 
 	const result = await runWithLoading(async () => {
-		return await Promise.allSettled(
-			entry.items.map(async item => {
-				await drive.move({
-					item,
-					newParent: targetDir
-				})
-			})
-		)
+		return await Promise.allSettled(moves.map(move => runPlannedMove(move, targetDir)))
 	})
 
 	const failedIndexes: number[] = []
@@ -73,7 +72,7 @@ export async function pasteClipboard({ targetDir, allowCut }: { targetDir: AnyNo
 			}
 		})
 	} else {
-		entry.items.forEach((_, index) => {
+		moves.forEach((_, index) => {
 			failedIndexes.push(index)
 		})
 	}
@@ -84,7 +83,7 @@ export async function pasteClipboard({ targetDir, allowCut }: { targetDir: AnyNo
 		return
 	}
 
-	logger.error("drive", "paste: move failed", { error: firstError, failed: failedIndexes.length, count: entry.items.length })
+	logger.error("drive", "paste: move failed", { error: firstError, failed: failedIndexes.length, count: moves.length })
 	alerts.error(firstError)
 }
 

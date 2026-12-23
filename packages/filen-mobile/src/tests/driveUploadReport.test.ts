@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach } from "vitest"
+import { vi, describe, it, expect, beforeEach, afterEach } from "vitest"
 
 // ------------------------------------------------------------------
 // Hoisted mocks (must be defined before any imports)
@@ -11,8 +11,30 @@ const {
 	mockPickDocuments,
 	mockUploadQuotaRefusal,
 	mockIsConvertHeicToJpgEnabled,
-	mockConvertHeicToJpg
+	mockConvertHeicToJpg,
+	mockListing,
+	mockCachedListing,
+	mockChoose,
+	mockLaunchCamera,
+	mockScanDocument,
+	mockInput,
+	mockSaveToLibrary,
+	mockSavePermission,
+	mockUnlocked,
+	mockOpenPreview,
+	account
 } = vi.hoisted(() => ({
+	mockListing: vi.fn(async (_parentUuid: string): Promise<unknown[]> => []),
+	mockCachedListing: vi.fn((_params: { path: { type: string; uuid: string | null } }): unknown[] | undefined => undefined),
+	mockChoose: vi.fn(async (_options: { title: string; message?: string; choices: { value: string }[] }): Promise<string | null> => null),
+	mockLaunchCamera: vi.fn(),
+	mockScanDocument: vi.fn(),
+	mockInput: vi.fn(),
+	mockSaveToLibrary: vi.fn(async (_uri: string) => {}),
+	mockSavePermission: vi.fn(async () => true),
+	mockUnlocked: vi.fn(async () => {}),
+	mockOpenPreview: vi.fn(),
+	account: { versioningEnabled: true },
 	mockTransfersUpload: vi.fn(),
 	mockAlertsError: vi.fn(),
 	mockAlertsNormal: vi.fn(),
@@ -43,7 +65,11 @@ vi.mock("@/lib/imageConversion", () => ({
 vi.mock("@filen/sdk-rs", async () => {
 	const { parseName, encodeName } = await import("@/tests/mocks/sdkName")
 
-	return { AnyNormalDir: class {}, parseName, encodeName }
+	return {
+		...(await import("@/tests/mocks/sdkRs")),
+		parseName,
+		encodeName
+	}
 })
 
 vi.mock("@/lib/documentPicker", () => ({
@@ -52,12 +78,12 @@ vi.mock("@/lib/documentPicker", () => ({
 
 vi.mock("expo-image-picker", () => ({
 	launchImageLibraryAsync: vi.fn(),
-	launchCameraAsync: vi.fn(),
+	launchCameraAsync: mockLaunchCamera,
 	UIImagePickerPresentationStyle: { PAGE_SHEET: "pageSheet" }
 }))
 
 vi.mock("react-native-document-scanner-plugin", () => ({
-	default: { scanDocument: vi.fn() },
+	default: { scanDocument: mockScanDocument },
 	ResponseType: { ImageFilePath: "imageFilePath" },
 	ScanDocumentResponseStatus: { Success: "success" }
 }))
@@ -97,25 +123,68 @@ vi.mock("@/lib/alerts", () => ({
 vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
 
 vi.mock("@/lib/prompts", () => ({
-	default: { input: vi.fn(), alert: vi.fn() }
+	default: { input: mockInput, alert: vi.fn(), choose: mockChoose }
 }))
 
-vi.mock("@/components/ui/fullScreenLoadingModal", () => ({
-	runWithLoading: vi.fn()
+vi.mock("@/components/ui/fullScreenLoadingModal", async () => await import("@/tests/mocks/fullScreenLoadingModal"))
+
+vi.mock("@/lib/tmp", async () => {
+	const { Directory } = await import("@/tests/mocks/expoFileSystem")
+
+	return { newTmpDir: () => new Directory("file:///cache/filen-tmp/new") }
+})
+
+// The upload flows' name checks (nameConflicts.ts) read the directory and the account through these.
+vi.mock("@/features/drive/queries/useDriveItems.query", () => ({
+	driveItemsQueryReadNormalParent: mockListing,
+	driveItemsQueryGet: mockCachedListing
 }))
 
-vi.mock("@/lib/tmp", () => ({
-	newTmpDir: vi.fn()
+vi.mock("@/queries/useAccount.query", () => ({
+	accountQueryGet: () => account
+}))
+
+vi.mock("@/features/drive/drive", () => ({
+	default: {}
+}))
+
+vi.mock("@/features/drive/driveDownload", () => ({
+	ensureSaveToPhotosPermission: mockSavePermission
+}))
+
+vi.mock("expo-media-library/legacy", () => ({
+	saveToLibraryAsync: mockSaveToLibrary
+}))
+
+vi.mock("@/lib/unlockedForeground", () => ({
+	unlockedForegroundGate: {},
+	whenUnlockedForeground: mockUnlocked
+}))
+
+vi.mock("@/lib/cache", () => ({
+	default: { rootUuid: "root", directoryUuidToAnyNormalDir: new Map(), uuidToAnyDriveItem: new Map() }
+}))
+
+vi.mock("@/lib/auth", () => ({
+	default: {
+		getSdkClients: async () => ({
+			authedSdkClient: {
+				root: () => ({ uuid: "root" }),
+				getDirOptional: async (uuid: string) => ({ uuid, parent: { tag: "Uuid" } })
+			}
+		})
+	}
 }))
 
 vi.mock("@/lib/sdkUnwrap", () => ({
 	unwrapFileMeta: vi.fn(),
-	unwrappedFileIntoDriveItem: vi.fn()
+	unwrappedFileIntoDriveItem: vi.fn(() => ({ type: "file", data: { uuid: "created" } })),
+	isTrashParent: () => false
 }))
 
 vi.mock("@/stores/useDrivePreview.store", () => ({
 	useDrivePreviewStore: {
-		getState: () => ({ open: vi.fn() })
+		getState: () => ({ open: mockOpenPreview })
 	}
 }))
 
@@ -124,9 +193,12 @@ vi.mock("@/stores/useDrivePreview.store", () => ({
 // ------------------------------------------------------------------
 
 import { type TFunction } from "i18next"
+import { onlineManager } from "@tanstack/react-query"
 import { type Result } from "@filen/shared"
 import { fs } from "@/tests/mocks/expoFileSystem"
 import { summarizeTransferResults, useDriveUpload } from "@/features/drive/hooks/useDriveUpload"
+import { offerLeftoverCaptures } from "@/features/drive/driveUpload"
+import { CAPTURES_DIRECTORY } from "@/lib/storageRoots"
 import type { DrivePath } from "@/hooks/useDrivePath"
 
 // ------------------------------------------------------------------
@@ -467,5 +539,502 @@ describe("useDriveUpload HEIC conversion bound", () => {
 		expect(mockTransfersUpload).toHaveBeenCalledTimes(uris.length)
 		expect(mockAlertsError).not.toHaveBeenCalled()
 		expect(mockAlertsNormal).toHaveBeenCalledWith("upload_complete")
+	})
+})
+
+// ------------------------------------------------------------------
+// 4. Names: one file per name, in the directory and within the batch
+// ------------------------------------------------------------------
+
+describe("useDriveUpload names", () => {
+	const t = ((key: string) => key) as unknown as TFunction
+	const parent = { tag: "Dir", inner: [{ uuid: "parent-uuid" }] } as never
+	const drivePath = { type: "drive", uuid: null } as unknown as DrivePath
+	const hook = () => useDriveUpload({ parent, drivePath, t })
+
+	function pick(names: string[]): string[] {
+		const uris = names.map((name, index) => `file:///document/${index}/pick${name.slice(name.lastIndexOf("."))}`)
+
+		mockPickDocuments.mockResolvedValue({
+			canceled: false,
+			documents: names.map((name, index) => ({ uri: uris[index], name, lastModified: 1000 }))
+		})
+
+		for (const uri of uris) {
+			fs.set(uri, new Uint8Array([1]))
+		}
+
+		return uris
+	}
+
+	function holds(...items: [type: "file" | "directory", name: string | null][]): void {
+		mockListing.mockResolvedValue(
+			items.map(([type, name], index) => ({ type, data: { uuid: `held-${index}`, decryptedMeta: name === null ? null : { name } } }))
+		)
+	}
+
+	const uploadedNames = () => mockTransfersUpload.mock.calls.map(([params]) => (params as { name: string }).name)
+
+	beforeEach(() => {
+		fs.clear()
+		account.versioningEnabled = true
+		mockUploadQuotaRefusal.mockReset().mockResolvedValue(null)
+		mockTransfersUpload.mockReset().mockResolvedValue(uploadOk)
+		mockAlertsError.mockClear()
+		mockAlertsNormal.mockClear()
+		mockPickDocuments.mockReset()
+		mockIsConvertHeicToJpgEnabled.mockReset().mockResolvedValue(false)
+		mockConvertHeicToJpg.mockReset().mockImplementation(async file => file)
+		mockListing.mockReset().mockResolvedValue([])
+		mockCachedListing.mockReset().mockReturnValue(undefined)
+		mockChoose.mockReset().mockResolvedValue(null)
+		mockOpenPreview.mockClear()
+	})
+
+	it("numbers same-named files of one batch without asking, clear of the names the directory and the batch hold", async () => {
+		pick(["IMG_0001.jpg", "img_0001.JPG", "IMG_0001 (1).jpg"])
+		holds(["file", "IMG_0001 (2).jpg"])
+
+		await hook().uploadFiles()
+
+		expect(mockChoose).not.toHaveBeenCalled()
+		expect(uploadedNames()).toEqual(["IMG_0001.jpg", "img_0001 (3).JPG", "IMG_0001 (1).jpg"])
+	})
+
+	it("a converted HEIC never takes the name of a picked JPG, and a failed conversion keeps its extension", async () => {
+		pick(["IMG_0001.heic", "IMG_0001.jpg", "IMG_0002.heic", "IMG_0002.jpg"])
+		mockIsConvertHeicToJpgEnabled.mockResolvedValue(true)
+		mockConvertHeicToJpg.mockImplementation(async file => {
+			if (file.uri === "file:///document/0/pick.heic") {
+				const { File } = await import("@/tests/mocks/expoFileSystem")
+
+				fs.set("file:///cache/converted.jpg", new Uint8Array([1]))
+
+				return new File("file:///cache/converted.jpg")
+			}
+
+			return file
+		})
+
+		await hook().uploadFiles()
+
+		expect(uploadedNames().sort()).toEqual(["IMG_0001 (1).jpg", "IMG_0001.jpg", "IMG_0002.heic", "IMG_0002.jpg"])
+	})
+
+	it("asks once, before any transfer, about names the directory holds in any case; Replace uploads onto the file", async () => {
+		pick(["A.txt", "b.txt", "new.txt"])
+		holds(["file", "a.TXT"], ["file", "B.txt"])
+		mockChoose.mockImplementation(async () => {
+			expect(mockTransfersUpload).not.toHaveBeenCalled()
+
+			return "replace"
+		})
+
+		await hook().uploadFiles()
+
+		expect(mockListing).toHaveBeenCalledExactlyOnceWith("parent-uuid")
+		expect(mockChoose).toHaveBeenCalledTimes(1)
+		expect(mockChoose.mock.calls[0]?.[0].choices.map(choice => choice.value)).toEqual(["replace", "keepBoth", "skip"])
+		expect(uploadedNames()).toEqual(["A.txt", "b.txt", "new.txt"])
+	})
+
+	it("Replace replaces a held file once: a second pick under its name keeps both", async () => {
+		pick(["a.txt", "a.txt"])
+		holds(["file", "a.txt"])
+		mockChoose.mockResolvedValue("replace")
+
+		await hook().uploadFiles()
+
+		expect(mockChoose.mock.calls[0]?.[0].message).toContain("name_conflict_replace_partly")
+		expect(uploadedNames()).toEqual(["a.txt", "a (1).txt"])
+	})
+
+	it("Keep both numbers the file", async () => {
+		pick(["a.txt"])
+		holds(["file", "a.txt"], ["file", "a (1).txt"])
+		mockChoose.mockResolvedValue("keepBoth")
+
+		await hook().uploadFiles()
+
+		expect(uploadedNames()).toEqual(["a (2).txt"])
+	})
+
+	it("offers no Replace onto a directory", async () => {
+		pick(["docs"])
+		holds(["directory", "Docs"])
+		mockChoose.mockResolvedValue("keepBoth")
+
+		await hook().uploadFiles()
+
+		expect(mockChoose.mock.calls[0]?.[0].choices.map(choice => choice.value)).toEqual(["keepBoth", "skip"])
+		expect(uploadedNames()).toEqual(["docs (1)"])
+	})
+
+	it("Skip leaves the clashing file out, deletes its pick and does not count its size", async () => {
+		const uris = pick(["a.txt", "b.txt"])
+
+		holds(["file", "a.txt"])
+		mockChoose.mockResolvedValue("skip")
+
+		await hook().uploadFiles()
+
+		expect(uploadedNames()).toEqual(["b.txt"])
+		expect(mockUploadQuotaRefusal).toHaveBeenCalledExactlyOnceWith([1])
+		expect(uris.some(uri => fs.has(uri))).toBe(false)
+	})
+
+	it("a dismissed prompt uploads nothing and deletes the picks", async () => {
+		const uris = pick(["a.txt", "b.txt"])
+
+		holds(["file", "a.txt"])
+
+		await hook().uploadFiles()
+
+		expect(mockTransfersUpload).not.toHaveBeenCalled()
+		expect(uris.some(uri => fs.has(uri))).toBe(false)
+		expect(mockAlertsError).not.toHaveBeenCalled()
+	})
+
+	it("a name an upload of an earlier pick still takes is asked about, and Keep both avoids it", async () => {
+		let settle = (_: unknown): void => {}
+
+		mockTransfersUpload.mockImplementationOnce(() => new Promise(resolve => (settle = resolve)))
+		pick(["report.pdf"])
+
+		const first = hook().uploadFiles()
+
+		await vi.waitFor(() => expect(mockTransfersUpload).toHaveBeenCalledTimes(1))
+		pick(["Report.pdf"])
+		mockChoose.mockResolvedValueOnce("keepBoth")
+		await hook().uploadFiles()
+
+		expect(mockChoose).toHaveBeenCalledTimes(1)
+		expect(uploadedNames()).toEqual(["report.pdf", "Report (1).pdf"])
+
+		settle(null)
+		await first
+		pick(["report.pdf"])
+		await hook().uploadFiles()
+
+		expect(mockChoose).toHaveBeenCalledTimes(1)
+	})
+
+	it("a pick made while an earlier one is still being asked about sees that one's names", async () => {
+		holds(["file", "held.txt"])
+		mockChoose
+			.mockImplementationOnce(async () => {
+				pick(["a.txt"])
+				await hook().uploadFiles()
+				pick(["held.txt", "a.txt"])
+
+				return "replace"
+			})
+			.mockResolvedValueOnce("keepBoth")
+		pick(["held.txt", "a.txt"])
+
+		await hook().uploadFiles()
+
+		expect(uploadedNames()).toEqual(["a (1).txt", "held.txt", "a.txt"])
+	})
+
+	it("goes on without a check when the directory can't be read", async () => {
+		pick(["a.txt", "a.txt"])
+		mockListing.mockRejectedValue(new Error("offline"))
+
+		await hook().uploadFiles()
+
+		expect(mockChoose).not.toHaveBeenCalled()
+		expect(uploadedNames()).toEqual(["a.txt", "a (1).txt"])
+	})
+
+	describe("the directory's cached rows", () => {
+		const root = { tag: "Root", inner: [{ uuid: "root" }] } as never
+		const rows = [{ type: "file", data: { uuid: "held", decryptedMeta: { name: "a.txt" } } }]
+
+		afterEach(() => {
+			onlineManager.setOnline(true)
+		})
+
+		it.each([
+			["under its own uuid", parent, "drive", "parent-uuid"],
+			["opened from the favorites", parent, "favorites", "parent-uuid"],
+			["as the root", root, "drive", null]
+		] as const)("answer when it can't be read (%s)", async (_, target, type, uuid) => {
+			pick(["a.txt"])
+			mockListing.mockRejectedValue(new Error("network"))
+			mockCachedListing.mockImplementation(({ path }) => (path.type === type && path.uuid === uuid ? rows : undefined))
+			mockChoose.mockResolvedValueOnce("keepBoth")
+
+			await useDriveUpload({ parent: target, drivePath, t }).uploadFiles()
+
+			expect(mockChoose).toHaveBeenCalledTimes(1)
+			expect(uploadedNames()).toEqual(["a (1).txt"])
+		})
+
+		it("answer without a read while offline", async () => {
+			pick(["a.txt"])
+			onlineManager.setOnline(false)
+			mockCachedListing.mockReturnValue(rows)
+			mockChoose.mockResolvedValueOnce("keepBoth")
+
+			await hook().uploadFiles()
+
+			expect(mockListing).not.toHaveBeenCalled()
+			expect(uploadedNames()).toEqual(["a (1).txt"])
+		})
+	})
+
+	describe("createTextFile", () => {
+		beforeEach(() => {
+			mockInput.mockReset().mockResolvedValue({ cancelled: false, value: "notes" })
+			mockTransfersUpload.mockResolvedValue({ files: [{}], directories: [] })
+		})
+
+		it.each([
+			["a file differing in case", "file", "Notes.TXT"],
+			["a directory", "directory", "notes.txt"]
+		] as const)("refuses a name %s holds: an error, no upload, nothing opened or written", async (_, type, name) => {
+			holds([type, name])
+
+			await hook().createTextFile()
+
+			expect(mockAlertsError).toHaveBeenCalledExactlyOnceWith("name_already_taken")
+			expect(mockTransfersUpload).not.toHaveBeenCalled()
+			expect(mockOpenPreview).not.toHaveBeenCalled()
+			expect(fs.size).toBe(0)
+		})
+
+		it("uploads a free name from a neutral temp file and opens it", async () => {
+			mockInput.mockResolvedValue({ cancelled: false, value: "a/b.txt" })
+			holds(["file", "other.txt"])
+
+			await hook().createTextFile()
+
+			const params = mockTransfersUpload.mock.calls[0]?.[0] as { name: string; localFileOrDir: { uri: string } }
+
+			expect(params.name).toBe("a/b.txt")
+			expect(params.localFileOrDir.uri).toBe("file:///cache/filen-tmp/new/new.txt")
+			expect(mockOpenPreview).toHaveBeenCalledTimes(1)
+		})
+
+		it("uploads nothing when the directory can't be read", async () => {
+			const error = new Error("offline")
+
+			mockListing.mockRejectedValue(error)
+
+			await hook().createTextFile()
+
+			expect(mockAlertsError).toHaveBeenCalledExactlyOnceWith(error)
+			expect(mockTransfersUpload).not.toHaveBeenCalled()
+		})
+	})
+})
+
+// ------------------------------------------------------------------
+// 5. Camera and scan files are kept until uploaded, saved or discarded
+// ------------------------------------------------------------------
+
+describe("useDriveUpload captures", () => {
+	const t = ((key: string) => key) as unknown as TFunction
+	const parent = { tag: "Dir", inner: [{ uuid: "parent-uuid" }] } as never
+	const drivePath = { type: "drive", uuid: null } as unknown as DrivePath
+	const hook = () => useDriveUpload({ parent, drivePath, t })
+	const kept = () => [...fs].filter(([uri, entry]) => uri.startsWith(`${CAPTURES_DIRECTORY.uri}/`) && entry instanceof Uint8Array)
+
+	function scan(pages: number): void {
+		const scannedImages = Array.from({ length: pages }, (_, index) => `file:///document/DOCUMENT_SCAN_${index}.jpg`)
+
+		for (const uri of scannedImages) {
+			fs.set(uri, new Uint8Array([1]))
+		}
+
+		mockScanDocument.mockResolvedValue({ status: "success", scannedImages })
+	}
+
+	beforeEach(() => {
+		fs.clear()
+		mockUploadQuotaRefusal.mockReset().mockResolvedValue(null)
+		mockTransfersUpload.mockReset().mockResolvedValue(uploadOk)
+		mockAlertsError.mockClear()
+		mockAlertsNormal.mockClear()
+		mockIsConvertHeicToJpgEnabled.mockReset().mockResolvedValue(false)
+		mockConvertHeicToJpg.mockReset().mockImplementation(async file => file)
+		mockListing.mockReset().mockResolvedValue([])
+		mockCachedListing.mockReset().mockReturnValue(undefined)
+		mockChoose.mockReset().mockResolvedValue(null)
+		mockSaveToLibrary.mockReset().mockResolvedValue(undefined)
+		mockSavePermission.mockReset().mockResolvedValue(true)
+		mockUnlocked.mockReset().mockResolvedValue(undefined)
+		mockLaunchCamera.mockReset().mockImplementation(async () => {
+			fs.set("file:///cache/ImagePicker/shot.jpg", new Uint8Array([1]))
+
+			return { canceled: false, assets: [{ uri: "file:///cache/ImagePicker/shot.jpg", mimeType: "image/jpeg", fileName: null }] }
+		})
+	})
+
+	it("names every page of a scan once, in page order", async () => {
+		scan(12)
+
+		await hook().scanDocument()
+
+		const names = mockTransfersUpload.mock.calls.map(([params]) => (params as { name: string }).name)
+
+		expect(new Set(names).size).toBe(12)
+		expect(names[0]).toMatch(/^scanned_document_name_[^_]+_01\.jpg$/)
+		expect(names[11]).toMatch(/_12\.jpg$/)
+	})
+
+	it("a single page has no page number", async () => {
+		scan(1)
+
+		await hook().scanDocument()
+
+		expect((mockTransfersUpload.mock.calls[0]?.[0] as { name: string }).name).toMatch(/^scanned_document_name_[^_]+Z\.jpg$/)
+	})
+
+	it("an uploaded capture is deleted without a question", async () => {
+		await hook().takePhotoOrVideo()
+
+		expect(mockTransfersUpload).toHaveBeenCalledTimes(1)
+		expect(mockChoose).not.toHaveBeenCalled()
+		expect([...fs.values()].filter(entry => entry instanceof Uint8Array)).toHaveLength(0)
+	})
+
+	describe("offline", () => {
+		beforeEach(() => {
+			onlineManager.setOnline(false)
+		})
+
+		afterEach(() => {
+			onlineManager.setOnline(true)
+		})
+
+		it("a capture is handed to the transfers at once, which wait for the network", async () => {
+			await hook().takePhotoOrVideo()
+
+			expect(mockTransfersUpload).toHaveBeenCalledTimes(1)
+			expect(mockAlertsError).not.toHaveBeenCalled()
+			expect(mockChoose).not.toHaveBeenCalled()
+		})
+
+		it("so is a Retry", async () => {
+			mockTransfersUpload.mockResolvedValueOnce(null)
+			mockChoose.mockResolvedValueOnce("retry")
+
+			await hook().takePhotoOrVideo()
+
+			expect(mockTransfersUpload).toHaveBeenCalledTimes(2)
+			expect(mockAlertsError).not.toHaveBeenCalled()
+			expect(kept()).toHaveLength(0)
+		})
+	})
+
+	it.each([
+		["stopped", () => mockTransfersUpload.mockResolvedValue(null)],
+		["failed", () => mockTransfersUpload.mockRejectedValue(new Error("network"))],
+		["refused for the quota", () => mockUploadQuotaRefusal.mockResolvedValue("not_enough_storage")]
+	])("a capture whose upload was %s is kept outside the cache and asked about", async (_, arrange) => {
+		arrange()
+
+		await hook().takePhotoOrVideo()
+
+		expect(mockChoose).toHaveBeenCalledTimes(1)
+		expect(mockChoose.mock.calls[0]?.[0].choices.map(choice => choice.value)).toEqual(["retry", "save", "discard"])
+		// The capture and its index.
+		expect(kept()).toHaveLength(2)
+		expect(fs.has("file:///cache/ImagePicker/shot.jpg")).toBe(false)
+	})
+
+	it("the prompt can be cancelled, which keeps the captures", async () => {
+		mockTransfersUpload.mockResolvedValue(null)
+
+		await hook().takePhotoOrVideo()
+
+		// An iOS alert closes only through a button.
+		expect(mockChoose).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cancelText: "cancel" }))
+		expect(kept()).toHaveLength(2)
+	})
+
+	it("asks only once the app is unlocked and in front", async () => {
+		let unlock = (): void => {}
+
+		mockUnlocked.mockImplementation(() => new Promise<void>(resolve => (unlock = resolve)))
+		mockTransfersUpload.mockResolvedValue(null)
+
+		const done = hook().takePhotoOrVideo()
+
+		await vi.waitFor(() => expect(mockUnlocked).toHaveBeenCalled())
+		expect(mockChoose).not.toHaveBeenCalled()
+
+		unlock()
+		await done
+
+		expect(mockChoose).toHaveBeenCalledTimes(1)
+	})
+
+	it("Retry uploads only what is left, under its name and time", async () => {
+		scan(2)
+		mockTransfersUpload.mockResolvedValueOnce(uploadOk).mockResolvedValueOnce(null)
+		mockChoose.mockResolvedValueOnce("retry")
+
+		await hook().scanDocument()
+
+		expect(mockTransfersUpload).toHaveBeenCalledTimes(3)
+
+		const [, stopped, again] = mockTransfersUpload.mock.calls.map(([params]) => params as { name: string; created: number })
+
+		expect(again).toMatchObject({ name: stopped?.name, created: stopped?.created })
+		expect(mockChoose).toHaveBeenCalledTimes(1)
+		expect(kept()).toHaveLength(0)
+	})
+
+	it("Save to device deletes a capture only once saved, and asks again after a failure", async () => {
+		mockTransfersUpload.mockResolvedValue(null)
+		mockSaveToLibrary.mockRejectedValueOnce(new Error("disk full"))
+		mockChoose.mockResolvedValueOnce("save").mockImplementationOnce(async () => {
+			expect(kept()).toHaveLength(2)
+
+			return "save"
+		})
+
+		await hook().takePhotoOrVideo()
+
+		expect(mockSaveToLibrary).toHaveBeenCalledTimes(2)
+		expect(mockAlertsError).toHaveBeenCalledTimes(1)
+		expect(mockAlertsNormal).toHaveBeenCalledExactlyOnceWith("captures_saved_to_device")
+		expect(kept()).toHaveLength(0)
+	})
+
+	it("Discard deletes the captures", async () => {
+		scan(3)
+		mockTransfersUpload.mockResolvedValue(null)
+		mockChoose.mockResolvedValueOnce("discard")
+
+		await hook().scanDocument()
+
+		expect(mockChoose).toHaveBeenCalledTimes(1)
+		expect(kept()).toHaveLength(0)
+	})
+
+	it("offers what an earlier process left once, and uploads it where it was going", async () => {
+		mockTransfersUpload.mockResolvedValueOnce(null)
+		await hook().takePhotoOrVideo()
+
+		const name = (mockTransfersUpload.mock.calls[0]?.[0] as { name: string }).name
+
+		mockTransfersUpload.mockClear()
+		mockChoose.mockClear().mockResolvedValueOnce("retry")
+
+		await offerLeftoverCaptures()
+		await offerLeftoverCaptures()
+
+		expect(mockChoose).toHaveBeenCalledTimes(1)
+		expect(mockTransfersUpload).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				name,
+				parent: expect.objectContaining({ inner: [expect.objectContaining({ uuid: "parent-uuid" })] })
+			})
+		)
+		expect(kept()).toHaveLength(0)
 	})
 })

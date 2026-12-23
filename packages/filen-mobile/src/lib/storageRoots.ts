@@ -105,6 +105,13 @@ export const LOGS_VERSION = 1
 export const LOGS_PARENT_DIRECTORY = new FileSystem.Directory(FileSystem.Paths.join(SHARED_BASE_DIRECTORY_URI, "logs"))
 export const LOGS_DIRECTORY = new FileSystem.Directory(FileSystem.Paths.join(LOGS_PARENT_DIRECTORY.uri, `v${LOGS_VERSION}`))
 
+// Camera and scan files until they are uploaded, saved to the device or discarded (captures.ts): often the only copy, so
+// kept outside the OS-purged cache and filen-tmp, which the user's cleanups wipe. Wiped on logout. Bump on any layout change.
+export const CAPTURES_VERSION = 1
+export const CAPTURES_DIRECTORY = new FileSystem.Directory(
+	FileSystem.Paths.join(SHARED_BASE_DIRECTORY_URI, "captures", `v${CAPTURES_VERSION}`)
+)
+
 // secureStore.ts: the encrypted file store and the MMKV fallback. Bump on any layout change.
 export const SECURE_STORE_VERSION = 1
 export const SECURE_STORE_DIRECTORY = new FileSystem.Directory(

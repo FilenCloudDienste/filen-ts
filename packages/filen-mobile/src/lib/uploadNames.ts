@@ -1,5 +1,12 @@
 import { parseName, encodeName } from "@filen/sdk-rs"
-import { canonicalUploadName, resolveUploadName, type SdkNameRules, type UploadName } from "@filen/shared"
+import {
+	canonicalUploadName,
+	driveKeepBothName,
+	nameCollisionKey,
+	resolveUploadName,
+	type SdkNameRules,
+	type UploadName
+} from "@filen/shared"
 
 function nameOrNull(check: (name: string) => string, name: string): string | null {
 	try {
@@ -51,4 +58,36 @@ export function uploadNameOrOwn(name: string): string | null {
 	const resolved = uploadName(name)
 
 	return resolved.kind === "skip" ? null : resolved.kind === "name" ? resolved.name : name
+}
+
+// The final names of one upload batch, as the server keeps one file per name: a name the directory (`held`, by collision
+// key, asked anew for every file) or an earlier file of the batch has is numbered as the SDK numbers it, unless the user
+// chose to replace the file holding it (`replace`), which one file of the batch does. `names`: those the batch is
+// expected to upload under, which a number never takes. The returned function is synchronous, so a file whose name
+// settles only after a conversion never keeps the others waiting: call it once per file, right before its upload.
+export function uploadNameSettler({
+	names,
+	held,
+	replace
+}: {
+	names: readonly string[]
+	held: { has: (key: string) => boolean }
+	replace: ReadonlySet<string>
+}): (name: string) => string {
+	const expected = new Set(names.map(nameCollisionKey))
+	const given = new Set<string>()
+	const taken = { has: (key: string) => expected.has(key) || given.has(key) || held.has(key) }
+
+	return name => {
+		const key = nameCollisionKey(name)
+		let settled = name
+
+		if (given.has(key) || (held.has(key) && !replace.has(key))) {
+			settled = driveKeepBothName({ name, isDirectory: false, taken })
+		}
+
+		given.add(nameCollisionKey(settled))
+
+		return settled
+	}
 }

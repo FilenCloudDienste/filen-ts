@@ -6,7 +6,7 @@ vi.mock("@filen/sdk-rs", async () => {
 	return { parseName, encodeName }
 })
 
-import { canonicalRemoteName, uploadName, uploadNameOrOwn } from "@/lib/uploadNames"
+import { canonicalRemoteName, uploadName, uploadNameOrOwn, uploadNameSettler } from "@/lib/uploadNames"
 import { mockParseName } from "@/tests/mocks/sdkName"
 
 describe("uploadName", () => {
@@ -47,5 +47,45 @@ describe("uploadNameOrOwn", () => {
 
 		expect(uploadNameOrOwn(name)).toBe("shared-memo-probe：1.jpg")
 		expect(mockParseName).not.toHaveBeenCalled()
+	})
+})
+
+describe("uploadNameSettler", () => {
+	it("keeps free names, and numbers repeated ones past the names the batch and the directory hold", () => {
+		const names = ["a.txt", "A.TXT", "a (1).txt"]
+		const settle = uploadNameSettler({ names, held: new Set(["a (2).txt"]), replace: new Set() })
+
+		expect(names.map(settle)).toEqual(["a.txt", "A (3).TXT", "a (1).txt"])
+	})
+
+	it("collides across NFC and NFD", () => {
+		const names = ["Caf\u00e9.txt", "Cafe\u0301.txt"]
+		const settle = uploadNameSettler({ names, held: new Set(), replace: new Set() })
+
+		expect(names.map(settle)).toEqual(["Caf\u00e9.txt", "Caf\u00e9 (1).txt"])
+	})
+
+	it("numbers a held name unless it is to be replaced, which one file does", () => {
+		const names = ["a.txt", "b.txt", "b.txt"]
+		const settle = uploadNameSettler({ names, held: new Set(["a.txt", "b.txt"]), replace: new Set(["b.txt"]) })
+
+		expect(names.map(settle)).toEqual(["a (1).txt", "b.txt", "b (1).txt"])
+	})
+
+	it("sees names taken since it was made", () => {
+		const held = new Set<string>()
+		const settle = uploadNameSettler({ names: ["a.txt", "a.txt"], held, replace: new Set() })
+
+		expect(settle("a.txt")).toBe("a.txt")
+
+		held.add("a (1).txt")
+
+		expect(settle("a.txt")).toBe("a (2).txt")
+	})
+
+	it("numbers a name that was not expected, a conversion that failed onto a held one", () => {
+		const settle = uploadNameSettler({ names: ["IMG.jpg"], held: new Set(["img.heic"]), replace: new Set() })
+
+		expect(settle("IMG.heic")).toBe("IMG (1).heic")
 	})
 })

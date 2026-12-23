@@ -1,6 +1,6 @@
 import { type TFunction } from "i18next"
-import { run, Semaphore, type Result } from "@filen/shared"
-import { AnyNormalDir } from "@filen/sdk-rs"
+import { run } from "@filen/shared"
+import { type AnyNormalDir } from "@filen/sdk-rs"
 import * as FileSystem from "expo-file-system"
 import { ensureDirectory } from "@/lib/fsUtils"
 import { extnameOf } from "@/lib/previewType"
@@ -9,71 +9,24 @@ import DocumentScanner, {
 	ScanDocumentResponseStatus
 } from "react-native-document-scanner-plugin"
 import { normalizeFilePathForExpo } from "@/lib/paths"
-import { isConvertHeicToJpgEnabled, convertHeicToJpg, isHeicFile } from "@/lib/imageConversion"
 import { withSystemPresentation } from "@/lib/systemPresentation"
 import { pickDocuments } from "@/lib/documentPicker"
-import { pickMedia, pickedAssetName, requireMediaPermissions, type MediaSource } from "@/lib/mediaPicker"
+import { pickMedia, pickedAssetName, requireMediaPermissions } from "@/lib/mediaPicker"
 import { notifyIfNameIsHidden } from "@/features/drive/components/hiddenNameNotice"
 import { hiddenFilterAppliesTo, isFileItem } from "@/features/drive/driveSelectors"
 import transfers from "@/features/transfers/transfers"
 import alerts from "@/lib/alerts"
 import { inputPrompt } from "@/lib/promptFlow"
 import { runWithLoading } from "@/components/ui/fullScreenLoadingModal"
-import { uploadQuotaRefusal } from "@/features/transfers/quota"
 import { newTmpDir } from "@/lib/tmp"
 import { unwrapFileMeta, unwrappedFileIntoDriveItem } from "@/lib/sdkUnwrap"
 import { useDrivePreviewStore } from "@/stores/useDrivePreview.store"
 import type { DrivePath } from "@/hooks/useDrivePath"
 import logger from "@/lib/logger"
-import { uploadNameOrOwn } from "@/lib/uploadNames"
+import { uploadAssets, uploadCaptures } from "@/features/drive/driveUpload"
+import { isNameTaken } from "@/features/drive/nameConflicts"
 
-// Convert a picked HEIC/HEIF asset to JPG when the global option is on, adjusting the
-// upload name + mime to match. Returns the file to upload plus the converted tmp file
-// (if any) so the caller can clean it up. convertHeicToJpg no-ops on non-HEIC input and
-// returns the original on failure, so a non-image or a failed conversion uploads as-is.
-async function maybeConvertHeicForUpload({
-	file,
-	name,
-	mime,
-	enabled
-}: {
-	file: FileSystem.File
-	name: string
-	mime: string | undefined
-	enabled: boolean
-}): Promise<{
-	file: FileSystem.File
-	name: string
-	mime: string | undefined
-	convertedTmpFile: FileSystem.File | null
-}> {
-	if (!enabled) {
-		return {
-			file,
-			name,
-			mime,
-			convertedTmpFile: null
-		}
-	}
-
-	const converted = await convertHeicToJpg(file)
-
-	if (converted.uri === file.uri) {
-		return {
-			file,
-			name,
-			mime,
-			convertedTmpFile: null
-		}
-	}
-
-	return {
-		file: converted,
-		name: `${FileSystem.Paths.basename(name, extnameOf(name))}.jpg`,
-		mime: "image/jpeg",
-		convertedTmpFile: converted
-	}
-}
+export { summarizeTransferResults } from "@/features/drive/driveUpload"
 
 export type UseDriveUpload = {
 	uploadFiles: () => Promise<void>
@@ -83,46 +36,12 @@ export type UseDriveUpload = {
 	createTextFile: () => Promise<void>
 }
 
-// Pure, unit-testable tally of a settled upload fan-out. `transfers.upload` resolves `null`
-// when the transfer was aborted/cancelled — that is neither a success nor a failure, so
-// aborted entries are excluded from BOTH counts (an all-aborted batch must not produce an
-// "Upload complete" toast, and aborts must not inflate the "{{failed}} failed" suffix).
-export function summarizeTransferResults(results: PromiseSettledResult<Result<unknown>>[]): {
-	succeeded: number
-	failed: number
-	aborted: number
-	errors: unknown[]
-} {
-	let succeeded = 0
-	let aborted = 0
-	const errors: unknown[] = []
-
-	for (const r of results) {
-		if (r.status === "rejected") {
-			errors.push(r.reason)
-		} else if (!r.value.success) {
-			errors.push(r.value.error)
-		} else if (r.value.data === null) {
-			aborted++
-		} else {
-			succeeded++
-		}
-	}
-
-	return {
-		succeeded,
-		failed: errors.length,
-		aborted,
-		errors
-	}
-}
-
 /**
- * The four near-identical "add content" upload flows surfaced in the Drive
- * header's Upload menu: document picker, photo-library picker, camera capture,
- * and document scanner. Each resolves a set of local assets, fans them out with
- * `Promise.allSettled`, uploads each via `transfers.upload`, then surfaces any
- * per-item failures. Behavior is identical to the previous inline handlers.
+ * The "add content" flows surfaced in the Drive header's Upload menu: document
+ * picker, photo-library picker, camera capture, document scanner and a new text
+ * file. Each resolves a set of local assets and hands them to driveUpload.ts:
+ * picks to `uploadAssets`, camera and scan files, which exist nowhere else, to
+ * `uploadCaptures`.
  *
  * `parent` may be null (hooks can't be called conditionally); each handler
  * no-ops when there is no upload target — the menu only renders these entries
@@ -137,160 +56,6 @@ export function useDriveUpload({
 	drivePath: DrivePath
 	t: TFunction
 }): UseDriveUpload {
-	// Shared tail: surface rejected fan-out entries + failed uploads, then a success
-	// toast summarizing the batch. Per-failure errors are still shown above; the toast
-	// only appears when at least one upload ACTUALLY succeeded (an all-failed batch is
-	// already fully covered by the error banners, and an all-aborted batch was cancelled
-	// by the user — a "success" toast in either case would be a lie).
-	const reportTransferResults = (results: PromiseSettledResult<Result<unknown>>[]): void => {
-		const { succeeded, failed, errors } = summarizeTransferResults(results)
-
-		for (const error of errors) {
-			logger.error("drive-upload", "upload item failed", { error: error })
-			alerts.error(error)
-		}
-
-		if (succeeded === 0) {
-			return
-		}
-
-		alerts.normal(
-			failed > 0
-				? t("upload_complete_with_failures", {
-						count: succeeded,
-						failed
-					})
-				: t("upload_complete", {
-						count: succeeded
-					})
-		)
-	}
-
-	// Refuses a batch that won't fit before any transfer row exists, shown like any failed upload; the
-	// picked files are then this flow's to delete.
-	const fitsOrRefuse = async (files: FileSystem.File[]): Promise<boolean> => {
-		const refusal = await uploadQuotaRefusal(files.map(file => (file.exists ? file.size : 0)))
-
-		if (!refusal) {
-			return true
-		}
-
-		for (const file of files) {
-			if (file.exists) {
-				file.delete()
-			}
-		}
-
-		alerts.error(refusal)
-
-		return false
-	}
-
-	// The shared fan-out: quota gate, then each picked asset uploaded (after optional HEIC conversion)
-	// and deleted afterwards, whatever the outcome.
-	const uploadAssets = async <T>({
-		parent,
-		assets,
-		uriOf,
-		describe,
-		convertHeic,
-		label
-	}: {
-		parent: AnyNormalDir
-		assets: T[]
-		uriOf: (asset: T) => string
-		// Called per asset right before its upload, so "now" timestamps and names are taken at upload time.
-		describe: (asset: T) => {
-			name: string
-			mime: string | undefined
-			created?: number
-			modified?: number
-		}
-		convertHeic: boolean
-		label: string
-	}): Promise<void> => {
-		if (!(await fitsOrRefuse(assets.map(asset => new FileSystem.File(uriOf(asset)))))) {
-			return
-		}
-
-		const convertHeicEnabled = convertHeic && (await isConvertHeicToJpgEnabled())
-		// Android decodes each conversion to a full-resolution bitmap the moment it starts, so an unbounded
-		// fan-out holds one per picked HEIC at once. Non-HEIC assets never wait on it.
-		const conversionLimit = new Semaphore(2)
-
-		const transferResult = await run(async () => {
-			return await Promise.allSettled(
-				assets.map(async asset => {
-					return await run(
-						async defer => {
-							const assetFile = new FileSystem.File(uriOf(asset))
-
-							defer(() => {
-								if (assetFile.exists) {
-									assetFile.delete()
-								}
-							})
-
-							if (!assetFile.exists) {
-								throw new Error("Asset file does not exist")
-							}
-
-							const { name: pickedName, mime, created, modified } = describe(asset)
-							// A name the SDK refuses uploads encoded; the OS's junk is left out, counted like an abort.
-							const name = uploadNameOrOwn(pickedName)
-
-							if (name === null) {
-								return null
-							}
-
-							const convert = () =>
-								maybeConvertHeicForUpload({
-									file: assetFile,
-									name,
-									mime,
-									enabled: convertHeicEnabled
-								})
-
-							const converted =
-								convertHeicEnabled && isHeicFile(assetFile.uri) ? await conversionLimit.withPermit(convert) : await convert()
-
-							if (converted.convertedTmpFile) {
-								const convertedTmpFile = converted.convertedTmpFile
-
-								defer(() => {
-									if (convertedTmpFile.exists) {
-										convertedTmpFile.delete()
-									}
-								})
-							}
-
-							return await transfers.upload({
-								localFileOrDir: converted.file,
-								parent,
-								name: converted.name,
-								mime: converted.mime,
-								created,
-								modified
-							})
-						},
-						{
-							throw: true
-						}
-					)
-				})
-			)
-		})
-
-		if (!transferResult.success) {
-			logger.error("drive-upload", `${label} fan-out failed`, { error: transferResult.error, count: assets.length })
-			alerts.error(transferResult.error)
-
-			return
-		}
-
-		reportTransferResults(transferResult.data)
-	}
-
 	const uploadFiles = async (): Promise<void> => {
 		if (!parent) {
 			return
@@ -316,51 +81,67 @@ export function useDriveUpload({
 
 		await uploadAssets({
 			parent,
-			assets: documentPickerResult.data.documents,
-			uriOf: asset => asset.uri,
-			describe: asset => ({
-				name: asset.name,
-				mime: asset.mimeType,
-				modified: asset.lastModified
-			}),
+			assets: documentPickerResult.data.documents.map(document => ({
+				uri: document.uri,
+				name: document.name,
+				mime: document.mimeType,
+				modified: document.lastModified
+			})),
 			convertHeic: true,
-			label: "uploadFiles"
+			label: "uploadFiles",
+			t
 		})
 	}
 
-	// Shared body for library-picker and camera-capture flows. Camera captures record the current
-	// time; library assets already carry their own metadata via the OS.
-	const uploadFromPicker = async (source: MediaSource): Promise<void> => {
+	const uploadPhotosOrVideos = async (): Promise<void> => {
 		if (!parent) {
 			return
 		}
 
-		const assets = await pickMedia({ source })
+		const assets = await pickMedia({ source: "library" })
 
 		if (!assets) {
 			return
 		}
 
+		// Library assets carry their own metadata via the OS.
 		await uploadAssets({
 			parent,
-			assets,
-			uriOf: asset => asset.uri,
-			describe: asset => ({
+			assets: assets.map(asset => ({
+				uri: asset.uri,
 				name: pickedAssetName(asset),
-				mime: asset.mimeType,
-				...(source === "camera" ? { created: Date.now(), modified: Date.now() } : {})
-			}),
+				mime: asset.mimeType
+			})),
 			convertHeic: true,
-			label: "uploadFromPicker"
+			label: "uploadPhotosOrVideos",
+			t
 		})
 	}
 
-	const uploadPhotosOrVideos = (): Promise<void> => {
-		return uploadFromPicker("library")
-	}
+	const takePhotoOrVideo = async (): Promise<void> => {
+		if (!parent) {
+			return
+		}
 
-	const takePhotoOrVideo = (): Promise<void> => {
-		return uploadFromPicker("camera")
+		const assets = await pickMedia({ source: "camera" })
+
+		if (!assets) {
+			return
+		}
+
+		const now = Date.now()
+
+		await uploadCaptures({
+			parent,
+			captures: assets.map(asset => ({
+				uri: asset.uri,
+				name: pickedAssetName(asset),
+				mime: asset.mimeType,
+				created: now,
+				modified: now
+			})),
+			label: "takePhotoOrVideo"
+		})
 	}
 
 	const scanDocument = async (): Promise<void> => {
@@ -399,17 +180,20 @@ export function useDriveUpload({
 			return
 		}
 
-		await uploadAssets({
+		// One time for the whole scan, and the page number: the server keeps one file per name.
+		const now = Date.now()
+		const name = `${t("scanned_document_name")}_${new Date(now).toISOString().replace(/[:.]/g, "-")}`
+		const pageDigits = String(scans.length).length
+
+		await uploadCaptures({
 			parent,
-			assets: scans,
-			uriOf: scan => normalizeFilePathForExpo(scan),
-			describe: () => ({
-				name: `${t("scanned_document_name")}_${new Date().toISOString().replace(/[:.]/g, "-")}.jpg`,
+			captures: scans.map((scan, index) => ({
+				uri: normalizeFilePathForExpo(scan),
+				name: scans.length > 1 ? `${name}_${String(index + 1).padStart(pageDigits, "0")}.jpg` : `${name}.jpg`,
 				mime: "image/jpeg",
-				created: Date.now(),
-				modified: Date.now()
-			}),
-			convertHeic: false,
+				created: now,
+				modified: now
+			})),
 			label: "scanDocument"
 		})
 	}
@@ -441,8 +225,13 @@ export function useDriveUpload({
 		}
 
 		const result = await runWithLoading(async defer => {
+			// An upload onto a taken name would become a new, empty version of that file.
+			if (await isNameTaken(parent, fileName)) {
+				return "taken"
+			}
+
 			const tmpDir = newTmpDir()
-			const tmpFile = new FileSystem.File(FileSystem.Paths.join(tmpDir.uri, fileName))
+			const tmpFile = new FileSystem.File(FileSystem.Paths.join(tmpDir.uri, "new.txt"))
 
 			defer(() => {
 				if (tmpDir.exists) {
@@ -473,6 +262,12 @@ export function useDriveUpload({
 		if (!result.success) {
 			logger.error("drive-upload", "createTextFile failed", { error: result.error, fileName })
 			alerts.error(result.error)
+
+			return
+		}
+
+		if (result.data === "taken") {
+			alerts.error(t("name_already_taken"))
 
 			return
 		}

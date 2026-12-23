@@ -1,10 +1,13 @@
-import { vi, describe, it, expect, beforeEach } from "vitest"
+import { vi, describe, it, expect, beforeEach, afterEach } from "vitest"
 import { type TFunction } from "i18next"
 
 const h = vi.hoisted(() => ({
 	items: new Map<string, unknown>(),
 	dirs: new Map<string, unknown>(),
-	cache: { rootUuid: "root" as string | null }
+	cache: { rootUuid: "root" as string | null },
+	// What a paste's destination holds, and what the cache holds of its sources, by directory uuid.
+	listings: new Map<string, unknown[]>(),
+	choose: vi.fn(async (_options: { choices: { value: string }[] }): Promise<string | null> => null)
 }))
 
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
@@ -41,7 +44,14 @@ vi.mock("@/lib/cache", () => ({
 vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
 vi.mock("@/lib/alerts", () => ({ default: { error: vi.fn() } }))
 vi.mock("@/components/ui/fullScreenLoadingModal", async () => await import("@/tests/mocks/fullScreenLoadingModal"))
-vi.mock("@/features/drive/drive", () => ({ default: { move: vi.fn() } }))
+vi.mock("@/features/drive/drive", () => ({ default: { move: vi.fn(), rename: vi.fn() } }))
+vi.mock("@/lib/prompts", () => ({ default: { choose: h.choose } }))
+vi.mock("@/lib/unlockedForeground", () => ({ unlockedForegroundGate: { isOpen: () => true, whenOpen: async () => {} } }))
+vi.mock("@/queries/useAccount.query", () => ({ accountQueryGet: () => undefined }))
+vi.mock("@/features/drive/queries/useDriveItems.query", () => ({
+	driveItemsQueryReadNormalParent: vi.fn(async (uuid: string) => h.listings.get(uuid) ?? []),
+	driveItemsQueryGet: ({ path }: { path: { uuid: string | null } }) => h.listings.get(path.uuid ?? "")
+}))
 vi.mock("@/features/copy/copyRunner", () => ({ default: { start: vi.fn(() => "job-1") } }))
 
 import { ancestryHits } from "@filen/shared"
@@ -51,7 +61,9 @@ import { buildPasteHereMenuButtons, buildPasteIntoMenuButton, pasteClipboard } f
 import useDriveClipboardStore, { type DriveClipboardEntry } from "@/features/drive/store/useDriveClipboard.store"
 import { runWithLoading } from "@/components/ui/fullScreenLoadingModal"
 import drive from "@/features/drive/drive"
+import { driveItemsQueryReadNormalParent } from "@/features/drive/queries/useDriveItems.query"
 import copyRunner from "@/features/copy/copyRunner"
+import { unlockedForegroundGate } from "@/lib/unlockedForeground"
 import alerts from "@/lib/alerts"
 import events from "@/lib/events"
 import type { AnyNormalDir } from "@filen/sdk-rs"
@@ -88,6 +100,8 @@ beforeEach(() => {
 	vi.clearAllMocks()
 	h.items.clear()
 	h.dirs.clear()
+	h.listings.clear()
+	h.choose.mockReset().mockResolvedValue(null)
 	h.cache.rootUuid = "root"
 	useDriveClipboardStore.getState().clear()
 	seedTree()
@@ -313,6 +327,215 @@ describe("pasteClipboard", () => {
 
 		expect(drive.move).not.toHaveBeenCalled()
 		expect(useDriveClipboardStore.getState().entry).not.toBeNull()
+	})
+})
+
+describe("pasteClipboard onto taken names", () => {
+	const named = (item: DriveItem, name: string): DriveItem =>
+		({ ...item, data: { ...item.data, decryptedMeta: { name } } }) as unknown as DriveItem
+	const cut = (items: DriveItem[]) => useDriveClipboardStore.getState().set({ mode: "cut", items })
+	const offered = () => h.choose.mock.calls[0]?.[0].choices.map(choice => choice.value)
+
+	beforeEach(() => {
+		vi.mocked(drive.rename).mockImplementation(async ({ item, newName }) => named(item, newName) as never)
+	})
+
+	afterEach(() => {
+		vi.mocked(drive.move).mockReset()
+		vi.mocked(drive.rename).mockReset()
+	})
+
+	it("asks once for the batch before anything moves; Replace moves onto the file", async () => {
+		const items = [named(file("f1", "a"), "Report.pdf"), named(file("f2", "a"), "free.txt")]
+
+		h.listings.set("b", [named(file("x", "b"), "report.PDF")])
+		h.choose.mockImplementation(async () => {
+			expect(drive.move).not.toHaveBeenCalled()
+			expect(runWithLoading).not.toHaveBeenCalled()
+
+			return "replace"
+		})
+		cut(items)
+
+		await pasteClipboard({ targetDir: normalDir("b"), allowCut: true })
+
+		expect(h.choose).toHaveBeenCalledTimes(1)
+		expect(offered()).toEqual(["replace", "keepBoth", "skip"])
+		expect(drive.rename).not.toHaveBeenCalled()
+		expect(vi.mocked(drive.move).mock.calls.map(([{ item }]) => item.data.uuid)).toEqual(["f1", "f2"])
+	})
+
+	it("Keep both renames the item where it is, clear of the names there, then moves it", async () => {
+		h.listings.set("a", [named(file("s", "a"), "a (1).txt")])
+		h.listings.set("b", [named(file("x", "b"), "a.txt")])
+		h.choose.mockResolvedValue("keepBoth")
+		cut([named(file("f1", "a"), "a.txt")])
+
+		await pasteClipboard({ targetDir: normalDir("b"), allowCut: true })
+
+		expect(drive.rename).toHaveBeenCalledExactlyOnceWith({ item: expect.anything(), newName: "a (2).txt" })
+		expect(drive.move).toHaveBeenCalledExactlyOnceWith({ item: named(file("f1", "a"), "a (2).txt"), newParent: normalDir("b") })
+	})
+
+	it("names the item back when the move fails after the rename", async () => {
+		h.listings.set("b", [named(file("x", "b"), "a.txt")])
+		h.choose.mockResolvedValue("keepBoth")
+		vi.mocked(drive.move).mockRejectedValue(new Error("move failed"))
+		cut([named(file("f1", "a"), "a.txt")])
+
+		await pasteClipboard({ targetDir: normalDir("b"), allowCut: true })
+
+		expect(vi.mocked(drive.rename).mock.calls.map(([{ newName }]) => newName)).toEqual(["a (1).txt", "a.txt"])
+		expect(alerts.error).toHaveBeenCalledTimes(1)
+		expect(useDriveClipboardStore.getState().entry?.items).toHaveLength(1)
+	})
+
+	it("offers directories no Replace, and Skip leaves only the clashing item", async () => {
+		h.listings.set("b", [named(dir("x", "b"), "docs")])
+		h.choose.mockResolvedValue("skip")
+		cut([named(dir("d1", "a"), "Docs"), named(file("f1", "a"), "free.txt")])
+
+		await pasteClipboard({ targetDir: normalDir("b"), allowCut: true })
+
+		expect(offered()).toEqual(["keepBoth", "skip"])
+		expect(vi.mocked(drive.move).mock.calls.map(([{ item }]) => item.data.uuid)).toEqual(["f1"])
+	})
+
+	it("reads a directory that doesn't answer at once behind the loader, which is gone before the question", async () => {
+		let answer = (_: DriveItem[]): void => {}
+		let isLoading = false
+
+		vi.mocked(driveItemsQueryReadNormalParent).mockImplementationOnce(() => new Promise(resolve => (answer = resolve)))
+		vi.mocked(runWithLoading).mockImplementationOnce(async fn => {
+			isLoading = true
+
+			const data = await fn(() => {})
+
+			isLoading = false
+
+			return { success: true, data, error: null } as never
+		})
+		h.choose.mockImplementation(async () => {
+			expect(isLoading).toBe(false)
+
+			return null
+		})
+		cut([named(file("f1", "a"), "a.txt")])
+
+		const done = pasteClipboard({ targetDir: normalDir("b"), allowCut: true })
+
+		await vi.waitFor(() => expect(isLoading).toBe(true))
+		answer([named(file("x", "b"), "a.txt")])
+		await done
+
+		expect(h.choose).toHaveBeenCalledTimes(1)
+		expect(drive.move).not.toHaveBeenCalled()
+	})
+
+	it("never shows the question over the biometric lock", async () => {
+		h.listings.set("b", [named(file("x", "b"), "a.txt")])
+		cut([named(file("f1", "a"), "a.txt")])
+
+		await pasteClipboard({ targetDir: normalDir("b"), allowCut: true })
+
+		expect(h.choose).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ gate: unlockedForegroundGate }))
+	})
+
+	it("an item that got there under another name since isn't asked about or renamed again", async () => {
+		const there = named(file("f1", "b"), "a (1).txt")
+
+		h.listings.set("b", [named(file("x", "b"), "a.txt"), there])
+		h.choose.mockResolvedValue("keepBoth")
+		cut([named(file("f1", "a"), "a.txt"), named(file("f2", "a"), "b.txt")])
+
+		await pasteClipboard({ targetDir: normalDir("b"), allowCut: true })
+
+		expect(h.choose).not.toHaveBeenCalled()
+		expect(drive.rename).not.toHaveBeenCalled()
+		// As it is there, which drive.move leaves alone.
+		expect(drive.move).toHaveBeenCalledWith({ item: there, newParent: normalDir("b") })
+	})
+
+	it("two items of one name clash with each other, and Replace never lets one replace the other", async () => {
+		h.listings.set("b", [named(file("x", "b"), "a.txt")])
+		h.choose.mockResolvedValue("replace")
+		cut([named(file("f1", "a"), "a.txt"), named(file("f2", "c"), "a.txt")])
+
+		await pasteClipboard({ targetDir: normalDir("b"), allowCut: true })
+
+		expect(
+			vi
+				.mocked(drive.move)
+				.mock.calls.map(([{ item }]) => item.data.decryptedMeta?.name)
+				.sort()
+		).toEqual(["a (1).txt", "a.txt"])
+	})
+
+	it("moves nothing and keeps the cut when the prompt is dismissed or everything is skipped", async () => {
+		h.listings.set("b", [named(file("x", "b"), "a.txt")])
+		cut([named(file("f1", "a"), "a.txt")])
+
+		const entry = useDriveClipboardStore.getState().entry
+
+		for (const answer of [null, "skip"]) {
+			h.choose.mockResolvedValue(answer)
+
+			await pasteClipboard({ targetDir: normalDir("b"), allowCut: true })
+		}
+
+		expect(runWithLoading).not.toHaveBeenCalled()
+		expect(useDriveClipboardStore.getState().entry).toBe(entry)
+	})
+
+	it("does not paste a cut that was replaced while the prompt was up", async () => {
+		h.listings.set("b", [named(file("x", "b"), "a.txt")])
+		h.choose.mockImplementation(async () => {
+			cut([file("other", "a")])
+
+			return "replace"
+		})
+		cut([named(file("f1", "a"), "a.txt")])
+
+		await pasteClipboard({ targetDir: normalDir("b"), allowCut: true })
+
+		expect(drive.move).not.toHaveBeenCalled()
+		expect(useDriveClipboardStore.getState().entry?.items[0]?.data.uuid).toBe("other")
+	})
+
+	it("an item already there and undecryptable names are no conflict", async () => {
+		const own = named(file("f1", "b"), "a.txt")
+		const undecryptable = (uuid: string, parent: string) =>
+			({ type: "file", data: { uuid, parent, decryptedMeta: null } }) as unknown as DriveItem
+
+		h.listings.set("b", [own, undecryptable("u1", "b")])
+		cut([own, undecryptable("u2", "a"), undecryptable("u3", "a")])
+
+		await pasteClipboard({ targetDir: normalDir("b"), allowCut: true })
+
+		expect(h.choose).not.toHaveBeenCalled()
+		expect(drive.move).toHaveBeenCalledTimes(3)
+	})
+
+	it("asks about the cached names when the destination can't be read, and still moves an item they show there", async () => {
+		vi.mocked(driveItemsQueryReadNormalParent).mockRejectedValueOnce(new Error("network"))
+		h.listings.set("b", [named(file("x", "b"), "a.txt"), named(file("f2", "b"), "gone.txt")])
+		h.choose.mockResolvedValueOnce("skip")
+		cut([named(file("f1", "a"), "a.txt"), named(file("f2", "a"), "gone.txt")])
+
+		await pasteClipboard({ targetDir: normalDir("b"), allowCut: true })
+
+		expect(h.choose).toHaveBeenCalledTimes(1)
+		expect(vi.mocked(drive.move).mock.calls.map(([{ item }]) => item)).toEqual([named(file("f2", "a"), "gone.txt")])
+	})
+
+	it("moves as before when the destination can't be read", async () => {
+		vi.mocked(driveItemsQueryReadNormalParent).mockRejectedValueOnce(new Error("offline"))
+		cut([file("f1", "a")])
+
+		await pasteClipboard({ targetDir: normalDir("b"), allowCut: true })
+
+		expect(h.choose).not.toHaveBeenCalled()
+		expect(drive.move).toHaveBeenCalledTimes(1)
 	})
 })
 

@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach } from "vitest"
+import { vi, describe, it, expect, beforeEach, afterEach } from "vitest"
 
 // Capture the mock functions for Alert before any imports so vi.mock factories can reference them
 const { mockAlertAlert, mockAlertPrompt } = vi.hoisted(() => ({
@@ -15,6 +15,7 @@ vi.mock("@blazejkustra/react-native-alert", () => ({
 
 vi.mock("@filen/shared", async () => await import("@/tests/mocks/filenShared"))
 
+import { Platform } from "react-native"
 import prompts from "@/lib/prompts"
 
 // ---------- type aliases for call argument shapes ----------
@@ -340,5 +341,53 @@ describe("Prompts.info — single-button alert shaping", () => {
 		expect(buttons[0]?.text).toBe("Got it")
 		buttons[0]?.onPress?.()
 		await promise
+	})
+})
+
+// ---------------------------------------------------------------------------
+// Prompts.choose — up to three choices and a cancel
+// ---------------------------------------------------------------------------
+
+describe("Prompts.choose", () => {
+	const three = [
+		{ value: "replace", text: "Replace", destructive: true },
+		{ value: "keepBoth", text: "Keep both" },
+		{ value: "skip", text: "Skip" }
+	] as const
+	const shownTexts = () => (mockAlertAlert.mock.lastCall?.[2] as AlertButton[]).map(button => button.text)
+	const os = Platform.OS
+
+	afterEach(() => {
+		Platform.OS = os
+	})
+
+	it("iOS: the choices in order, then Cancel", async () => {
+		Platform.OS = "ios"
+
+		const promise = prompts.choose({ title: "t", choices: three, cancelText: "Cancel" })
+
+		await tick()
+		expect(shownTexts()).toEqual(["Replace", "Keep both", "Skip", "Cancel"])
+		pressAlertButton(1)
+		expect(await promise).toBe("keepBoth")
+	})
+
+	it("Android: three buttons at most, the first choice last; a dismiss cancels", async () => {
+		Platform.OS = "android"
+
+		const promise = prompts.choose({ title: "t", choices: three, cancelText: "Cancel" })
+
+		await tick()
+		expect(shownTexts()).toEqual(["Skip", "Keep both", "Replace"])
+		expect(lastAlertOptions().cancelable).toBe(true)
+		dismissAlert()
+		expect(await promise).toBeNull()
+
+		const two = prompts.choose({ title: "t", choices: three.slice(1), cancelText: "Cancel" })
+
+		await tick()
+		expect(shownTexts()).toEqual(["Cancel", "Skip", "Keep both"])
+		pressAlertButton(0)
+		expect(await two).toBeNull()
 	})
 })

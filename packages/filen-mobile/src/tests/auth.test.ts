@@ -277,6 +277,12 @@ vi.mock("@/lib/thumbnails", () => ({
 	}
 }))
 
+vi.mock("@/lib/captures", () => ({
+	clearCaptures: vi.fn(async () => {
+		callLog.push("clearCaptures")
+	})
+}))
+
 vi.mock("@/lib/sandboxCache", () => ({
 	default: {
 		clear: vi.fn(async () => {
@@ -647,6 +653,7 @@ describe("auth.logout", () => {
 		expect(callLog).toContain("audioCache.clear")
 		expect(callLog).toContain("thumbnails.clear")
 		expect(callLog).toContain("sandboxCache.clear")
+		expect(callLog).toContain("clearCaptures")
 
 		// logger.purge() runs after the in-memory cache clear and before the SQLite/disk wipe — so it's
 		// part of the decrypted-state wipe and can't run after a (Phase 7) reload where it'd never fire.

@@ -10,7 +10,6 @@ import { cn } from "@filen/shared"
 import { runWithLoading } from "@/components/ui/fullScreenLoadingModal"
 import { promptAndCreateDirectory } from "@/features/drive/components/driveCreateMenu"
 import alerts from "@/lib/alerts"
-import drive from "@/features/drive/drive"
 import cache from "@/lib/cache"
 import { AnyNormalDir } from "@filen/sdk-rs"
 import { useSdkClients } from "@/lib/auth"
@@ -24,6 +23,7 @@ import { useTranslation } from "react-i18next"
 import useIsOnline from "@/hooks/useIsOnline"
 import logger from "@/lib/logger"
 import { confirmDotFilenOperation } from "@/features/drive/dotFilenGuard"
+import { planMove, runPlannedMove } from "@/features/drive/nameConflicts"
 
 function emitRootSelection(id: string, parentDir: AnyNormalDir) {
 	events.emit("driveSelect", {
@@ -126,16 +126,26 @@ const DriveSelectToolbar = () => {
 
 					return
 				}
+
+				// So does dismissing the prompt about names the directory already holds; skipping every item closes it.
+				const moves = await planMove({ items, newParent: parentDir })
+
+				if (moves === null) {
+					isSubmitting.current = false
+
+					return
+				}
+
 				// runWithLoading returns a Result and never throws, so the guard always resets.
 				const result = await runWithLoading(async () => {
-					await Promise.all(
-						items.map(async item => {
-							await drive.move({
-								newParent: parentDir,
-								item
-							})
-						})
+					// All of them settled before a failure shows: the picker stays open for a retry.
+					const failed = (await Promise.allSettled(moves.map(move => runPlannedMove(move, parentDir)))).find(
+						outcome => outcome.status === "rejected"
 					)
+
+					if (failed) {
+						throw failed.reason
+					}
 				})
 
 				isSubmitting.current = false

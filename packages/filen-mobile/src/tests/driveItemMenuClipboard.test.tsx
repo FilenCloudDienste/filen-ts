@@ -21,7 +21,7 @@ vi.mock("@/lib/cache", () => ({ default: { rootUuid: "root", uuidToAnyDriveItem:
 vi.mock("@/lib/alerts", () => ({ default: { error: vi.fn() } }))
 vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
 vi.mock("@/components/ui/fullScreenLoadingModal", () => ({ runWithLoading: vi.fn() }))
-vi.mock("@/features/drive/drive", () => ({ default: { move: vi.fn() } }))
+vi.mock("@/features/drive/nameConflicts", () => ({ planMove: vi.fn(), runPlannedMove: vi.fn() }))
 vi.mock("@/features/copy/copyRunner", () => ({ default: { start: vi.fn() } }))
 
 import Menu from "@/features/drive/components/item/menu"

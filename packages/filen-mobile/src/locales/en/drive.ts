@@ -176,6 +176,45 @@ export const drive = {
 	/** Create-text-file dialog message */
 	enter_text_file_name: "Enter a name for the new text file",
 
+	/** Error shown when the name typed for a new file is already taken by a file or directory in that directory */
+	name_already_taken: "A file or directory with this name already exists here.",
+
+	// ── Name conflicts (moving or uploading onto taken names) ─────────────────
+	/** Name conflict prompt — title when one uploaded or moved item clashes; {{name}} = its name, {{destination}} = the directory it goes into */
+	name_conflict_title: "“{{name}}” already exists in {{destination}}",
+	/** Name conflict prompt — title when several items clash; {{count}} = clashing items, {{destination}} = the directory they go into */
+	name_conflicts_title_one: "{{count}} item already exists in {{destination}}",
+	/** Name conflict prompt — title when several items clash (plural) */
+	name_conflicts_title_other: "{{count}} items already exist in {{destination}}",
+	/** Name conflict prompt — button: the item becomes the existing file's new version */
+	name_conflict_replace: "Replace",
+	/** Name conflict prompt — button: the item is written under a numbered name, "name (1).ext" */
+	name_conflict_keep_both: "Keep both",
+	/** Name conflict prompt — button: the item is left out */
+	name_conflict_skip: "Skip",
+	/** Name conflict prompt — what Replace does while the account keeps file versions */
+	name_conflict_replace_versioned: "Replace keeps the existing file as a previous version in its version history.",
+	/** Name conflict prompt — what Replace does while file versioning is off in the account settings */
+	name_conflict_replace_unversioned: "Replace overwrites the existing file. File versioning is off, so no previous version is kept.",
+	/** Name conflict prompt — several items clash and Replace is not possible for all of them (directories) */
+	name_conflict_replace_partly: "Items that can't replace a file, such as directories, are kept under a new name.",
+
+	// ── Camera and scan files that did not upload (drive/driveUpload.ts) ──────
+	/** Prompt title after photos, videos or scans made in the app did not upload; {{count}} = files */
+	captures_not_uploaded_title_one: "{{count}} file was not uploaded",
+	/** Prompt title after photos, videos or scans made in the app did not upload (plural) */
+	captures_not_uploaded_title_other: "{{count}} files were not uploaded",
+	/** Prompt message after photos, videos or scans made in the app did not upload: the files exist nowhere else */
+	captures_not_uploaded_message: "You took these photos, videos or scans in Filen. They are only stored in the app until you decide.",
+	/** Button of that prompt: upload the files again */
+	captures_retry: "Retry",
+	/** Button of that prompt: save the files to the device's photo library */
+	captures_save_to_device: "Save to device",
+	/** Button of that prompt: delete the files */
+	captures_discard: "Discard",
+	/** Toast after the files were saved to the device's photo library */
+	captures_saved_to_device: "Saved to device",
+
 	// ── Scanned document filename base (drive/index.tsx) ─────────────────────
 	// The component appends an ISO-8601 timestamp and ".jpg" to form the final filename.
 	// Translators: keep it filename-safe (no slashes, colons, or special characters).

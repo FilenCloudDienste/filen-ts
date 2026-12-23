@@ -125,6 +125,7 @@ vi.mock("@/features/settings/fileProvider", () => ({
 vi.mock("@/features/drive/driveSearch", () => ({
 	default: { init: vi.fn(async () => {}), closeActive: vi.fn(async () => {}), teardownOnLogout: vi.fn(async () => {}) }
 }))
+vi.mock("@/features/drive/driveUpload", () => ({ offerLeftoverCaptures: vi.fn(async () => {}) }))
 vi.mock("@/lib/tmp", () => ({ sweepTmpDir: mockSweepTmpDir, sweepOrphanedPicks: mockSweepOrphanedPicks }))
 vi.mock("@/lib/fsUtils", () => ({ sweepStrayDownloadFiles: mockSweepStrayDownloadFiles }))
 vi.mock("@/lib/reconnect", () => ({ startReconnectListener: mockStartReconnectListener }))
@@ -138,6 +139,7 @@ vi.mock("@/lib/i18n", () => ({ initI18n: mockInitI18n, t: (key: string) => key }
 vi.mock("@/lib/theme", () => ({ initTheme: mockInitTheme }))
 
 import setup from "@/lib/setup"
+import { offerLeftoverCaptures } from "@/features/drive/driveUpload"
 import logger from "@/lib/logger"
 import fileProvider from "@/features/settings/fileProvider"
 
@@ -286,6 +288,23 @@ describe("setup.setup", () => {
 		await setup.setup({ background: true })
 
 		expect(mockSweepOrphanedPicks).toHaveBeenCalledTimes(2)
+	})
+
+	it("offers leftover captures only to a signed-in user with the app in use", async () => {
+		mockAuth.isAuthed.mockResolvedValue({ isAuthed: true, stringifiedClient: { rootUuid: "root" } })
+
+		await setup.setup({ background: true })
+
+		expect(offerLeftoverCaptures).not.toHaveBeenCalled()
+
+		await setup.setup()
+
+		expect(offerLeftoverCaptures).toHaveBeenCalledOnce()
+
+		mockAuth.isAuthed.mockResolvedValue({ isAuthed: false })
+		await setup.setup()
+
+		expect(offerLeftoverCaptures).toHaveBeenCalledOnce()
 	})
 
 	it("initialises secureStore, sqlite, queries, i18n, and theme unconditionally", async () => {

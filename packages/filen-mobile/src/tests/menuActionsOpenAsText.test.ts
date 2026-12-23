@@ -74,6 +74,7 @@ vi.mock("@/features/drive/components/item/menuActionsDownload", () => ({
 	buildOpenWithButton: vi.fn(() => null)
 }))
 vi.mock("@/features/drive/driveSelectSession", () => ({ openDriveSelect: vi.fn(), selectCopyDestination: vi.fn() }))
+vi.mock("@/features/drive/nameConflicts", () => ({ planMove: vi.fn(), runPlannedMove: vi.fn() }))
 vi.mock("@/features/copy/copyRunner", () => ({ default: { start: vi.fn(() => "job-1") } }))
 vi.mock("@/features/drive/linkedSave", () => ({
 	buildSaveToCloudDriveButton: vi.fn(() => null),

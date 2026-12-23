@@ -7,6 +7,7 @@ import { restoreQueries } from "@/queries/client"
 import sqlite from "@/lib/sqlite"
 import foregroundService from "@/features/transfers/foregroundService"
 import driveSearch from "@/features/drive/driveSearch"
+import { offerLeftoverCaptures } from "@/features/drive/driveUpload"
 import { warmSeedDriveCaches } from "@/features/drive/driveWarmSeed"
 import fileProvider from "@/features/settings/fileProvider"
 import { startReconnectListener } from "@/lib/reconnect"
@@ -207,6 +208,11 @@ const setup = {
 					// background run (no search worker there), and only when authed.
 					driveSearch.init().catch(e => {
 						logger.error("setup", "driveSearch.init failed", { error: e })
+					})
+
+					// Camera and scan files an earlier process could not upload. Asks once the app is unlocked and in front.
+					offerLeftoverCaptures().catch(e => {
+						logger.error("setup", "offerLeftoverCaptures failed", { error: e })
 					})
 
 					// One-time (per launch) beta migration: re-encrypt a legacy plaintext auth.json if the

@@ -41,6 +41,16 @@ describe("SHARED_BASE_DIRECTORY_URI derivation", () => {
 	})
 })
 
+describe("CAPTURES_DIRECTORY", () => {
+	it.each(["ios", "android"] as const)("on %s: is outside the cache, which the OS and the user's cleanups empty", async platform => {
+		const { CAPTURES_DIRECTORY, SHARED_BASE_DIRECTORY_URI } = await importRoots(platform)
+		const { Paths } = await import("expo-file-system")
+
+		expect(CAPTURES_DIRECTORY.uri.startsWith(Paths.cache.uri)).toBe(false)
+		expect(CAPTURES_DIRECTORY.uri).toBe(Paths.join(SHARED_BASE_DIRECTORY_URI, "captures", "v1"))
+	})
+})
+
 describe("version segments embedded in paths", () => {
 	it("OFFLINE_DIRECTORY.uri contains 'offline/v2' (OFFLINE_VERSION=2)", async () => {
 		const { OFFLINE_DIRECTORY, OFFLINE_VERSION } = await importRoots("android")

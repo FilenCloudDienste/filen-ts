@@ -1,5 +1,13 @@
 import { describe, it, expect } from "vitest"
-import { driveKeepBothName, editedCopyName, ellipsizedUtf8, nameCollisionKey } from "@filen/shared"
+import {
+	driveKeepBothName,
+	editedCopyName,
+	ellipsizedUtf8,
+	findNameConflicts,
+	nameCollisionKey,
+	resolveNames,
+	type HeldName
+} from "@filen/shared"
 
 function keys(...names: string[]): Set<string> {
 	return new Set(names.map(nameCollisionKey))
@@ -140,5 +148,43 @@ describe("ellipsizedUtf8", () => {
 		expect(ellipsizedUtf8("abcdef", 6)).toBe("abcdef")
 		expect(ellipsizedUtf8("abcdefg", 6)).toBe("abc…")
 		expect(ellipsizedUtf8("a\u{1F600}\u{1F600}", 8)).toBe("a\u{1F600}…")
+	})
+})
+
+describe("name conflicts", () => {
+	const held = new Map<string, HeldName>([
+		["a.txt", { kind: "file", item: { data: { uuid: "own" } } }],
+		["docs", { kind: "directory" }]
+	])
+
+	it("finds clashes with held names and within the batch, not an item with itself", () => {
+		const candidates = [
+			{ name: "A.txt", isDirectory: false, uuid: "own" },
+			{ name: "a.txt", isDirectory: false, uuid: "other" },
+			{ name: "Docs", isDirectory: true },
+			{ name: "b.txt", isDirectory: false },
+			{ name: "B.txt", isDirectory: false }
+		]
+
+		expect(findNameConflicts(candidates, held).map(({ index, existing }) => [index, existing])).toEqual([
+			[1, "file"],
+			[2, "directory"],
+			[4, "file"]
+		])
+	})
+
+	it("names Keep both clear of held names and of the batch's own", () => {
+		const candidates = [
+			{ name: "a.txt", isDirectory: false },
+			{ name: "a (1).txt", isDirectory: false },
+			{ name: "docs", isDirectory: true }
+		]
+		const conflicts = findNameConflicts(candidates, held)
+
+		expect(resolveNames({ candidates, held, conflicts, answer: { choices: ["keepBoth", "skip"], nested: "keepBoth" } })).toEqual([
+			{ action: "rename", name: "a (2).txt" },
+			{ action: "keep", name: "a (1).txt" },
+			{ action: "skip" }
+		])
 	})
 })

@@ -133,6 +133,11 @@ function cachedAccountState() {
 	return queryClient.getQueryState<Account>([BASE_QUERY_KEY])
 }
 
+// The account as last read, never a request.
+export function accountQueryGet(): Account | undefined {
+	return cachedAccountState()?.data
+}
+
 // One read through the query, so a mounted screen shares it and the cache keeps the result.
 export function fetchFreshAccount(): Promise<Account> {
 	return queryClient.fetchQuery({
