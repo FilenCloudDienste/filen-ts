@@ -326,6 +326,14 @@ describe("drive Thumbnail — settled contract", () => {
 		expect(mockGenerate).toHaveBeenCalledTimes(2)
 	}, 5000)
 
+	it("generates a video frame at the width its caller asks for", async () => {
+		mockGenerate.mockResolvedValue(null)
+
+		render(createElement(Thumbnail, { item, size: { icon: 0, thumbnail: 200 }, generateWidth: 768 }))
+
+		await waitFor(() => expect(mockGenerate).toHaveBeenCalledWith(expect.objectContaining({ item, width: 768 })))
+	})
+
 	it("renders the Image when generate() resolves a path", async () => {
 		mockGenerate.mockResolvedValue("file:///shared/group.io.filen.app/thumbnails/v4/raw-uuid.webp")
 

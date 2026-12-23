@@ -49,6 +49,7 @@ const FileThumbnailWithGenerate = ({
 	size,
 	className,
 	contentFit,
+	generateWidth,
 	target = "Cell"
 }: {
 	item: DriveItemFileExtracted
@@ -57,6 +58,7 @@ const FileThumbnailWithGenerate = ({
 	size: ThumbnailSize
 	className?: string
 	contentFit?: React.ComponentProps<typeof Image>["contentFit"]
+	generateWidth?: number
 	target?: RenderTarget
 }) => {
 	const abortControllerRef = useRef<AbortController | null>(null)
@@ -134,6 +136,7 @@ const FileThumbnailWithGenerate = ({
 				const result = await run(async () => {
 					return await thumbnails.generate({
 						item,
+						width: generateWidth,
 						signal
 					})
 				})
@@ -168,7 +171,7 @@ const FileThumbnailWithGenerate = ({
 
 			return
 		}
-	}, [item, verdict, setLocalPath, target, mode])
+	}, [item, verdict, setLocalPath, target, mode, generateWidth])
 
 	const generateRef = useRef(generate)
 
@@ -313,6 +316,7 @@ const FileThumbnail = ({
 	size,
 	className,
 	contentFit,
+	generateWidth,
 	target
 }: {
 	item: DriveItemFileExtracted
@@ -320,6 +324,7 @@ const FileThumbnail = ({
 	size: ThumbnailSize
 	className?: string
 	contentFit?: React.ComponentProps<typeof Image>["contentFit"]
+	generateWidth?: number
 	target?: RenderTarget
 }) => {
 	const mode = useThumbnailMode()
@@ -382,19 +387,22 @@ const FileThumbnail = ({
 			size={size}
 			className={className}
 			contentFit={contentFit}
+			generateWidth={generateWidth}
 			target={target}
 		/>
 	)
 }
 
 // `verdict`: the file's content verdict as its row holds it (useFileKindVerdict), so the icon and the thumbnail
-// gate follow a change; the store's at render when absent.
+// gate follow a change; the store's at render when absent. `generateWidth`: pixel width of a video frame made
+// here, the lib's default when absent; one already on disk is shown as it is.
 const Thumbnail = ({
 	item,
 	verdict,
 	size,
 	className,
 	contentFit,
+	generateWidth,
 	target
 }: {
 	item: DriveItem
@@ -402,6 +410,7 @@ const Thumbnail = ({
 	size: ThumbnailSize
 	className?: string
 	contentFit?: React.ComponentProps<typeof Image>["contentFit"]
+	generateWidth?: number
 	target?: RenderTarget
 }) => {
 	if (isFileItem(item)) {
@@ -412,6 +421,7 @@ const Thumbnail = ({
 				size={size}
 				className={className}
 				contentFit={contentFit}
+				generateWidth={generateWidth}
 				target={target}
 			/>
 		)

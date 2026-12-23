@@ -28,10 +28,12 @@ function stopAndRelease(player: VideoPlayer): void {
 	}
 }
 
-// Native players hold decode buffers (tens of MB each) — cap how many stay
-// alive. The cap preserves resume-position for the realistic back-and-forth
-// pattern while bounding memory in video-heavy directories; only videos this
-// many pages back lose their position and start over.
+// Native players hold their buffers while paused (on Android up to 50 seconds or
+// 144 MB each) — cap how many stay alive. No byte cap per player: a paused one
+// that stops reading its stream half-way holds transfer memory in the SDK. The
+// cap preserves resume-position for the realistic back-and-forth pattern while
+// bounding memory in video-heavy directories; only videos this many pages back
+// lose their position and start over.
 export const MAX_GALLERY_VIDEO_PLAYERS = 3
 
 type SessionPlayer = {

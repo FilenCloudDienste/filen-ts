@@ -50,16 +50,20 @@ const FILEN_LINK = "https://app.filen.io/#/d/f1"
 const EXTERNAL_LINK = "https://example.com/page"
 const SUCCESSFUL = { type: "internal", success: true, data: { type: "file", file: { uuid: "f1" } } }
 
-function renderAttachments(text: string, single: boolean) {
-	return render(
-		createElement(Attachments, {
-			chat: {} as never,
-			message: { inner: { uuid: "m1", message: text } } as never,
-			fromSelf: false,
-			single,
-			maxWidth: 200
-		})
-	)
+type MessageFlags = { embedDisabled?: boolean }
+
+function attachments(text: string, single: boolean, flags: MessageFlags = {}) {
+	return createElement(Attachments, {
+		chat: {} as never,
+		message: { inner: { uuid: "m1", message: text }, ...flags } as never,
+		fromSelf: false,
+		single,
+		maxWidth: 200
+	})
+}
+
+function renderAttachments(text: string, single: boolean, flags: MessageFlags = {}) {
+	return render(attachments(text, single, flags))
 }
 
 beforeEach(() => {
@@ -126,6 +130,40 @@ describe("Attachments", () => {
 
 		expect(getByTestId("regexed")).toBeTruthy()
 		expect(mocks.linksQuery).toHaveBeenCalledWith({ urls: [] }, { enabled: false })
+	})
+
+	describe("with previews disabled by the sender", () => {
+		beforeEach(() => {
+			mocks.linksQuery.mockImplementation(({ urls }: { urls: string[] }) => ({
+				data: urls.length > 0 ? urls.map(() => SUCCESSFUL) : undefined
+			}))
+		})
+
+		it("shows a link-only message as text and looks nothing up", () => {
+			const { getByTestId, queryByTestId } = renderAttachments(FILEN_LINK, true, { embedDisabled: true })
+
+			expect(mocks.linksQuery).toHaveBeenCalledWith({ urls: [] }, { enabled: false })
+			expect(getByTestId("regexed")).toBeTruthy()
+			expect(queryByTestId("internal")).toBeNull()
+		})
+
+		it("adds nothing below a mixed message and looks nothing up", () => {
+			const { container } = renderAttachments(`see ${FILEN_LINK}`, false, { embedDisabled: true })
+
+			expect(mocks.linksQuery).toHaveBeenCalledWith({ urls: [] }, { enabled: false })
+			expect(container.childElementCount).toBe(0)
+		})
+
+		it("drops a preview that is on screen when the flag arrives", () => {
+			const { rerender, getByTestId, queryByTestId } = renderAttachments(FILEN_LINK, true, { embedDisabled: false })
+
+			expect(getByTestId("internal")).toBeTruthy()
+
+			rerender(attachments(FILEN_LINK, true, { embedDisabled: true }))
+
+			expect(queryByTestId("internal")).toBeNull()
+			expect(getByTestId("regexed")).toBeTruthy()
+		})
 	})
 
 	it("follows the content verdict of each linked file alone, and of none for a message without one", () => {

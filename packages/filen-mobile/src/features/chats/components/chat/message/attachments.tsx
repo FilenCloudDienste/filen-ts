@@ -43,11 +43,8 @@ const LinkMedia = ({ link, fromSelf, maxWidth, getFileUrl, onLoadFailed }: LinkM
 		}
 
 		case "video": {
-			// Keyed by url: since expo-video 58, useVideoPlayer swaps a changed source in with replaceAsync and
-			// never re-runs setup, so a recycled row would keep the previous file's verdict listener.
 			return (
 				<VideoAttachment
-					key={media.url}
 					url={media.url}
 					name={media.name}
 					maxWidth={maxWidth}
@@ -91,12 +88,13 @@ export const Attachments = ({
 	const [singleAttachmentLoadFailed, setSingleAttachmentLoadFailed] = useRecyclingState<boolean>(false, [message.inner.uuid])
 
 	// Only Filen public links can resolve to a preview; external URLs are never fetched (see fetchData),
-	// so querying them would only persist a constant failure.
-	const urls = message.undecryptable
-		? []
-		: extractLinks(message.inner.message ?? "")
-				.map(link => link.url)
-				.filter(url => parseFilenPublicLink(url) !== null)
+	// so querying them would only persist a constant failure. A sender can turn a message's previews off.
+	const urls =
+		message.undecryptable || message.embedDisabled
+			? []
+			: extractLinks(message.inner.message ?? "")
+					.map(link => link.url)
+					.filter(url => parseFilenPublicLink(url) !== null)
 
 	const chatMessageLinksQuery = useChatMessageLinksQuery(
 		{

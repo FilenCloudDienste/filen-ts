@@ -453,6 +453,9 @@ export type UploadParams = {
 	created?: number
 	modified?: number
 	mime?: string
+	// Pixel width of the thumbnail made from an uploaded video, the lib's default when absent. The file keeps that
+	// thumbnail everywhere, so a caller whose screen shows it larger asks for that size here.
+	thumbnailWidth?: number
 }
 
 export type DownloadParams = {
@@ -496,7 +499,8 @@ export async function uploadCore(
 		name,
 		created,
 		modified,
-		mime
+		mime,
+		thumbnailWidth
 	}: UploadParams
 ): Promise<
 	| {
@@ -900,6 +904,7 @@ export async function uploadCore(
 				name: uploadedFileName,
 				mime: uploadedMime,
 				canMakeThumbnail,
+				width: thumbnailWidth,
 				signal: thumbnailAbortSignal
 			})
 			.catch(err => {

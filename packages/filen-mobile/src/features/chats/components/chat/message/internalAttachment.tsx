@@ -15,6 +15,11 @@ import { type InternalLinkData } from "@/features/chats/utils"
 import logger from "@/lib/logger"
 
 export const InternalAttachment = ({ data, maxWidth, fromSelf }: { data: InternalLinkData; maxWidth: number; fromSelf: boolean }) => {
+	// The own card is blue in both themes, so its text is a fixed white (see regexed.tsx). 90% is the most
+	// transparent white that keeps 4.5:1 on it.
+	const nameClassName = fromSelf ? "text-white" : undefined
+	const detailClassName = cn("text-xs", fromSelf ? "text-white/90" : "text-muted-foreground")
+
 	return (
 		<PressableScale
 			className={cn(
@@ -86,6 +91,7 @@ export const InternalAttachment = ({ data, maxWidth, fromSelf }: { data: Interna
 					/>
 					<View className="flex-col w-full h-auto bg-transparent">
 						<Text
+							className={nameClassName}
 							numberOfLines={1}
 							ellipsizeMode="middle"
 						>
@@ -93,7 +99,7 @@ export const InternalAttachment = ({ data, maxWidth, fromSelf }: { data: Interna
 								? data.info.root.inner.meta.inner[0].name
 								: cannotDecryptPlaceholder(data.info.root.inner.uuid)}
 						</Text>
-						<Text className="text-xs text-muted-foreground">
+						<Text className={detailClassName}>
 							{simpleDate(
 								Number(
 									data.info.root.inner.meta.tag === DirMeta_Tags.Decoded && data.info.root.inner.meta.inner[0].created
@@ -114,6 +120,7 @@ export const InternalAttachment = ({ data, maxWidth, fromSelf }: { data: Interna
 					/>
 					<View className="flex-col w-full h-auto bg-transparent">
 						<Text
+							className={nameClassName}
 							numberOfLines={1}
 							ellipsizeMode="middle"
 						>
@@ -121,7 +128,7 @@ export const InternalAttachment = ({ data, maxWidth, fromSelf }: { data: Interna
 								? data.file.name.inner[0]
 								: cannotDecryptPlaceholder(data.file.uuid)}
 						</Text>
-						<Text className="text-xs text-muted-foreground">{formatBytes(Number(data.file.size))}</Text>
+						<Text className={detailClassName}>{formatBytes(Number(data.file.size))}</Text>
 					</View>
 				</Fragment>
 			)}
