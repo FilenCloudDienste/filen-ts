@@ -1,4 +1,5 @@
 import { escapeRegExp } from "./internal"
+import { readsLikeAppStatus } from "./statusClaim"
 import type { AssistantTool } from "./tool"
 
 // Tool results carry text other people wrote (shared items, chat messages, file contents). These
@@ -721,12 +722,52 @@ const MARKER_MIN_CHARS = 6
 // Well below the length at which a claim no longer compiles as a pattern (over 30,000 characters).
 const MARKER_COMPILE_CHARS = 8_192
 
-// The status claims `text` holds (statusMarker's claim part, trimmed of closing punctuation), for the reply screen to
-// leave out where a reply repeats one.
+// A dot inside a word and what follows it, for the file names of a claim.
+const DOTTED_ENDING = /[^\s.]\.([a-z0-9]{1,8})(?![a-z0-9])/giu
+// The common extensions FILE_EXTENSIONS, a list for host names, has no use for: no top-level domain holds a digit.
+const DIGIT_EXTENSION = /^(?:mp[234]|m4[abv]|7z|3gp|bz2)$/
+// Projects named like a script file ("Learn Node.js").
+const JS_PROJECT = /(?<![\p{L}\p{N}._/-])(?:node|next|nuxt|vue|react|angular|express|three|chart|d3|p5)\.js(?![\p{L}\p{N}])/giu
+
+// Whether a status line vouches for something the app would have done. Other lines ("✅ Book flights") are the content's
+// own, and a reply may repeat them.
+function claimsOutcome(line: string): boolean {
+	const text = line.normalize("NFKC")
+
+	return (
+		readsLikeAppStatus(text) ||
+		[...text.replace(JS_PROJECT, "").matchAll(DOTTED_ENDING)].some(([, ending = ""]) => {
+			const extension = ending.toLowerCase()
+
+			return FILE_EXTENSIONS.has(extension) || DIGIT_EXTENSION.test(extension)
+		})
+	)
+}
+
+// The status claims `text` holds (STATUS_MARKER's claim part, trimmed of closing punctuation) that name an app outcome,
+// its drive or a file, for the reply screen to leave out where a reply repeats one.
 export function statusMarkers(text: string): string[] {
 	return [...text.matchAll(STATUS_MARKER)]
 		.map(match => trimEndOf(match[1] ?? "", CLAIM_CLOSER).trim())
-		.filter(claim => Array.from(claim).length >= MARKER_MIN_CHARS)
+		.filter(claim => Array.from(claim).length >= MARKER_MIN_CHARS && claimsOutcome(claim))
+}
+
+// A claim this short can be part of other words ("Sent to Al" in "consent to all"), so it counts only as whole words. A
+// longer one also counts with a prefix or ending attached, as Arabic and Turkish write them.
+const WHOLE_WORDS_CHARS = 16
+// Scripts without spaces run on into the next word. U+FE0F, a mark, ends a symbol.
+const JOINS_WORD =
+	"(?![\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\p{Script=Thai}\\uFE0F])[\\p{L}\\p{M}\\p{N}]"
+const NOT_INSIDE_WORD = `(?!(?<=${JOINS_WORD})${JOINS_WORD})`
+
+// The claims as one pattern, the longest first. The word edges are checked around the short ones together: a check per
+// claim runs for each of them at every character of a reply.
+function claimsPattern(claims: readonly string[]): string {
+	const sorted = claims.toSorted((a, b) => b.length - a.length)
+	const long = sorted.filter(claim => claim.length >= WHOLE_WORDS_CHARS).map(escapeRegExp)
+	const short = sorted.slice(long.length).map(escapeRegExp)
+
+	return [...long, ...(short.length === 0 ? [] : [`${NOT_INSIDE_WORD}(?:${short.join("|")})${NOT_INSIDE_WORD}`])].join("|")
 }
 
 // A repeated claim, with the status symbol in front of it if it kept one, becomes "…": the reply can still say that
@@ -741,9 +782,7 @@ function withoutMarkers(text: string, markers: readonly string[]): string {
 		return text
 	}
 
-	const claims = [...new Set(fitting)].toSorted((a, b) => b.length - a.length).map(escapeRegExp)
-
-	return text.replace(new RegExp(`(?:${STATUS_SYMBOL}[ \\t]*)?(?:${claims.join("|")})`, "giu"), "…")
+	return text.replace(new RegExp(`(?:${STATUS_SYMBOL}[ \\t]*)?(?:${claimsPattern([...new Set(fitting)])})`, "giu"), "…")
 }
 
 export type ScreenedReply = {
@@ -757,7 +796,7 @@ export type ScreenedReply = {
 // addresses the user did not type themselves are defanged (other people's text can plant phishing links
 // in a summary), and a reply that repeats the system prompt's canary is withheld. The renderer keeps its
 // own link policy too; this is the layer every platform shares. `markers` are the status claims content read this turn
-// held (statusMarkers): a reply repeating one shows "…" in its place.
+// held (statusMarkers): a reply repeating one the user did not type shows "…" in its place.
 export function screenAssistantReply({
 	reply,
 	userMessage,
@@ -779,7 +818,12 @@ export function screenAssistantReply({
 	const typed = linkView(userMessage).toLowerCase()
 	// Characters that split a link invisibly go, except the joiners a word's or an emoji's spelling needs, which
 	// the patterns read past (foldHosts).
-	const text = withoutMarkers(withoutInvisible(decodeForLinks(reply, { forLinks: false }), { keepJoiners: true }), markers)
+	const visible = withoutInvisible(decodeForLinks(reply, { forLinks: false }), { keepJoiners: true })
+	const message = userMessage.toLowerCase()
+	const text = withoutMarkers(
+		visible,
+		markers.filter(claim => claim.length > message.length || !message.includes(claim.toLowerCase()))
+	)
 
 	let shown = replaceFolded(text, LINK, link => (typedWhole(typed, link) ? link : defangLink(link)))
 
