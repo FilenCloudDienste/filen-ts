@@ -65,6 +65,7 @@ const PreviewRawImage = ({
 			return (
 				<PreviewImage
 					fileUrl={rawPreviewQuery.data.uri}
+					isActive={isActive}
 					zoomScale={zoomScale}
 					onPinchDismiss={onPinchDismiss}
 					onZoomChange={onZoomChange}

@@ -139,6 +139,7 @@ const GalleryItem = ({
 							key={galleryItemKey(info.item)}
 							fileUrl={fileUrl}
 							cacheKey={providerImageCacheKey(info.item.type === "drive" ? info.item.data.data.uuid : undefined, fileUrl)}
+							isActive={isActive}
 							zoomScale={galleryZoomScale}
 							onPinchDismiss={goBack}
 							onZoomChange={onZoomChange}

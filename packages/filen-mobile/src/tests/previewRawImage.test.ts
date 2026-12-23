@@ -66,7 +66,8 @@ vi.mock("@/components/drivePreview/previewImage", async () => {
 	const { createElement: h } = await import("react")
 
 	return {
-		default: (props: { fileUrl: string }) => h("img", { "data-testid": "preview-image", src: props.fileUrl })
+		default: (props: { fileUrl: string; isActive: boolean }) =>
+			h("img", { "data-testid": "preview-image", src: props.fileUrl, "data-active": String(props.isActive) })
 	}
 })
 
@@ -128,6 +129,7 @@ describe("PreviewRawImage", () => {
 		const { container } = renderRaw()
 
 		expect(container.querySelector("img[data-testid='preview-image']")?.getAttribute("src")).toBe("file:///cache/raw-uuid.jpg")
+		expect(container.querySelector("img[data-testid='preview-image']")?.getAttribute("data-active")).toBe("true")
 	})
 
 	it("renders the existing empty-state (no_preview, no subtitle) on noPreview", () => {

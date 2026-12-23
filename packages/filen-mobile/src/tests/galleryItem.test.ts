@@ -80,9 +80,10 @@ vi.mock("@/components/drivePreview/previewImage", async () => {
 	const { createElement: h } = await import("react")
 
 	return {
-		default: (props: { fileUrl: string; cacheKey?: string }) =>
+		default: (props: { fileUrl: string; cacheKey?: string; isActive: boolean }) =>
 			h("img", {
 				"data-testid": "preview-image",
+				"data-active": String(props.isActive),
 				src: props.fileUrl,
 				"data-cache-key": props.cacheKey
 			})
@@ -221,6 +222,13 @@ describe("GalleryItem — rawImage", () => {
 		expect(mockUseFileUrlQuery).toHaveBeenCalledWith(expect.objectContaining({ type: "drive" }), { enabled: true })
 		expect(container.querySelector("img[data-testid='preview-image']")?.getAttribute("src")).toBe("file:///cache/photo.jpg")
 		expect(container.querySelector("[data-testid='preview-raw-image']")).toBeNull()
+	})
+
+	it("tells an image page whether it is the one on screen", () => {
+		mockUseFileUrlQuery.mockReturnValue({ status: "success", data: "file:///cache/photo.jpg" })
+
+		expect(renderItem("photo.jpg").container.querySelector("img")?.getAttribute("data-active")).toBe("true")
+		expect(renderItem("photo.jpg", 1).container.querySelector("img")?.getAttribute("data-active")).toBe("false")
 	})
 
 	it("renders the shared offline notice for an ordinary image the resolver could not serve", () => {
