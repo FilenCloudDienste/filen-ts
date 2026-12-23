@@ -90,6 +90,60 @@ describe("conflictCopyName", () => {
 			"a (conflicted copy 2026-09-27 09-05 3).txt"
 		)
 	})
+
+	const free = () => Promise.resolve(false)
+	const utf8Bytes = (value: string) => new TextEncoder().encode(value).length
+
+	it("cuts the base of a long name to stay within 255 bytes, keeping the time and the extension", async () => {
+		const suffix = " (conflicted copy 2026-09-27 09-05).txt"
+
+		// One byte over the longest name that fits whole.
+		expect(await conflictCopyName(`${"a".repeat(216)}.txt`, at, label, free)).toBe(`${"a".repeat(216)}${suffix}`)
+		expect(await conflictCopyName(`${"a".repeat(217)}.txt`, at, label, free)).toBe(`${"a".repeat(216)}${suffix}`)
+		expect(await conflictCopyName(`${"a".repeat(251)}.txt`, at, label, free)).toBe(`${"a".repeat(216)}${suffix}`)
+		expect(await conflictCopyName(`${"文".repeat(83)}.txt`, at, label, free)).toBe(`${"文".repeat(72)}${suffix}`)
+	})
+
+	it("measures the label as it is worded", async () => {
+		const wide = ({ base, date, ext }: { base: string; date: string; ext: string }) => `${base}（競合コピー ${date}）${ext}`
+		const named = await conflictCopyName(`${"文".repeat(83)}.txt`, at, wide, free)
+
+		expect(utf8Bytes(named)).toBeLessThanOrEqual(255)
+		expect(utf8Bytes(named)).toBeGreaterThan(252)
+		expect(named.endsWith("文（競合コピー 2026-09-27 09-05）.txt")).toBe(true)
+	})
+
+	it("never splits a surrogate pair", async () => {
+		const named = await conflictCopyName(`a${"\u{1F600}".repeat(62)}.txt`, at, label, free)
+
+		expect(named).toBe(`a${"\u{1F600}".repeat(53)} (conflicted copy 2026-09-27 09-05).txt`)
+	})
+
+	it("folds an extension that leaves no room for the base into it", async () => {
+		const named = await conflictCopyName(`a.${"b".repeat(250)}`, at, label, free)
+
+		expect(named).toBe(`a.${"b".repeat(218)} (conflicted copy 2026-09-27 09-05)`)
+	})
+
+	it("cuts from the whole base again for each counter", async () => {
+		const seen: string[] = []
+		const named = await conflictCopyName(`${"a".repeat(251)}.txt`, at, label, candidate => {
+			seen.push(candidate)
+
+			return Promise.resolve(seen.length < 12)
+		})
+
+		expect(named).toBe(`${"a".repeat(213)} (conflicted copy 2026-09-27 09-05 12).txt`)
+		expect(new Set(seen).size).toBe(12)
+		expect(seen.every(candidate => utf8Bytes(candidate) === 255)).toBe(true)
+	})
+
+	it("measures the composed form, which is the one stored", async () => {
+		// 3 bytes each decomposed, 2 composed.
+		expect(await conflictCopyName(`${"e\u0301".repeat(108)}.txt`, at, label, free)).toBe(
+			`${"\u00e9".repeat(108)} (conflicted copy 2026-09-27 09-05).txt`
+		)
+	})
 })
 
 describe("PushEchoes", () => {

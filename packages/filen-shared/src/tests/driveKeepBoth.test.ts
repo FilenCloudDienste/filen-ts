@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest"
-import { driveKeepBothName, editedCopyName, nameCollisionKey } from "@filen/shared"
+import { driveKeepBothName, editedCopyName, ellipsizedUtf8, nameCollisionKey } from "@filen/shared"
 
 function keys(...names: string[]): Set<string> {
 	return new Set(names.map(nameCollisionKey))
@@ -132,5 +132,13 @@ describe("driveKeepBothName with a random suffix", () => {
 		expect(
 			utf8Bytes(driveKeepBothName({ name: "a.txt", isDirectory: false, taken: keys(), random: "r".repeat(300) }))
 		).toBeLessThanOrEqual(255)
+	})
+})
+
+describe("ellipsizedUtf8", () => {
+	it("keeps a text that fits and marks a cut one, within the limit", () => {
+		expect(ellipsizedUtf8("abcdef", 6)).toBe("abcdef")
+		expect(ellipsizedUtf8("abcdefg", 6)).toBe("abc…")
+		expect(ellipsizedUtf8("a\u{1F600}\u{1F600}", 8)).toBe("a\u{1F600}…")
 	})
 })

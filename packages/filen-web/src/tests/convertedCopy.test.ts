@@ -51,6 +51,20 @@ describe("convertedCopyName", () => {
 
 		expect(await convertedCopyName("report.doc", "docx", name => Promise.resolve(taken.has(name)))).toBe("report (3).docx")
 	})
+
+	it("cuts the base to stay within the drive's 255 bytes, from the whole base for each counter", async () => {
+		const free = () => Promise.resolve(false)
+
+		expect(await convertedCopyName(`${"a".repeat(250)}.doc`, "docx", free)).toBe(`${"a".repeat(250)}.docx`)
+		expect(await convertedCopyName(`${"a".repeat(251)}.doc`, "docx", free)).toBe(`${"a".repeat(250)}.docx`)
+		expect(await convertedCopyName(`${"文".repeat(84)}.md`, "docx", free)).toBe(`${"文".repeat(83)}.docx`)
+
+		const taken = new Set([`${"a".repeat(250)}.docx`, `${"a".repeat(246)} (2).docx`])
+
+		expect(await convertedCopyName(`${"a".repeat(251)}.doc`, "docx", name => Promise.resolve(taken.has(name)))).toBe(
+			`${"a".repeat(246)} (3).docx`
+		)
+	})
 })
 
 describe("uploadConvertedCopy", () => {

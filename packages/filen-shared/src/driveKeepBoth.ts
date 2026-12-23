@@ -79,7 +79,7 @@ function firstFreeName(
 	suffix: (n: number) => string
 ): string {
 	for (let n = from; ; n++) {
-		const candidate = fittedName(base, suffix(n), extension)
+		const candidate = suffixedName(base, suffix(n), extension)
 
 		if (!taken.has(nameCollisionKey(candidate))) {
 			return candidate
@@ -112,19 +112,33 @@ function stripCounter(stem: string): { base: string; next: bigint } | undefined 
 
 // `base (n)ext` within MAX_NAME_BYTES.
 function numberedCandidate(base: string, n: bigint, extension: string): string {
-	return fittedName(base, ` (${n.toString()})`, extension)
+	return suffixedName(base, ` (${n.toString()})`, extension)
 }
 
-// `base + suffix + extension` within MAX_NAME_BYTES: the base cut first; an extension that leaves no room for the base's
-// first character is folded into the base and cut with it.
-function fittedName(base: string, suffix: string, extension: string): string {
-	const budget = MAX_NAME_BYTES - utf8Length(suffix) - utf8Length(extension)
+// `base + suffix + extension` within MAX_NAME_BYTES (fittedName).
+function suffixedName(base: string, suffix: string, extension: string): string {
+	return fittedName(base, extension, (fitted, ext) => `${fitted}${suffix}${ext}`)
+}
 
-	if (budget > 0 && utf8Prefix(base, budget).length > 0) {
-		return `${utf8Prefix(base, budget)}${suffix}${extension}`
+// `label(base, extension)` within MAX_NAME_BYTES of its NFC form, as the SDK stores and measures names: the base cut
+// first; an extension that leaves no room for the base's first character is folded into the base and cut with it. What
+// `label` adds is never cut. `base` and `extension` are NFC, and `label` holds each once.
+export function fittedName(base: string, extension: string, label: (base: string, extension: string) => string): string {
+	const whole = label(base, extension).normalize("NFC")
+	const overflow = utf8Length(whole) - MAX_NAME_BYTES
+
+	if (overflow <= 0) {
+		return whole
 	}
 
-	return `${utf8Prefix(base + extension, MAX_NAME_BYTES - utf8Length(suffix))}${suffix}`
+	const cut = utf8Prefix(base, utf8Length(base) - overflow)
+
+	return cut.length === 0 && extension.length > 0 ? fittedName(base + extension, "", label) : label(cut, extension).normalize("NFC")
+}
+
+// `text` within `maxBytes` UTF-8 bytes, a cut one ending in an ellipsis (3 bytes).
+export function ellipsizedUtf8(text: string, maxBytes: number): string {
+	return utf8Length(text) <= maxBytes ? text : `${utf8Prefix(text, maxBytes - 3)}…`
 }
 
 // The name an edited copy goes up under next to the file it was opened from, in a directory holding `taken` (collision

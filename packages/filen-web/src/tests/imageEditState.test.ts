@@ -237,4 +237,23 @@ describe("editedCopyName", () => {
 	it("keeps a dot-file's whole name as the base", () => {
 		expect(editedCopyName(".hidden", "png", suffix, new Set())).toBe(".hidden (edited).png")
 	})
+
+	it("cuts the base to stay within the drive's 255 bytes, never the suffix or the extension", () => {
+		expect(editedCopyName(`${"a".repeat(251)}.jpg`, "jpg", suffix, new Set())).toBe(`${"a".repeat(242)} (edited).jpg`)
+		expect(editedCopyName(`${"a".repeat(251)}.jpg`, "jpg", suffix, new Set([`${"a".repeat(242)} (edited).jpg`]))).toBe(
+			`${"a".repeat(240)} (edited 2).jpg`
+		)
+		expect(editedCopyName(`${"\u{1F600}".repeat(62)}.jpg`, "jpg", suffix, new Set())).toBe(`${"\u{1F600}".repeat(60)} (edited).jpg`)
+	})
+
+	it("cuts a suffix that would crowd out the name, keeping its number", () => {
+		const pages = Array.from({ length: 200 }, (_, page) => String(page * 2 + 1)).join(", ")
+		const listed = (n: number) => (n === 1 ? `pages ${pages}` : `pages ${pages} ${String(n)}`)
+		const first = editedCopyName("report.pdf", "pdf", listed, new Set())
+		const second = editedCopyName("report.pdf", "pdf", listed, new Set([first]))
+
+		expect(first).toMatch(/^report \(pages 1, 3, 5, .*…\)\.pdf$/)
+		expect(second).toMatch(/^report \(pages 1, 3, 5, .*… 2\)\.pdf$/)
+		expect(new TextEncoder().encode(second).length).toBeLessThanOrEqual(255)
+	})
 })

@@ -1,3 +1,4 @@
+import { fittedName } from "./driveKeepBoth"
 import { extensionStart } from "./fileExtensions"
 
 // How an open editor answers a newer version of what it edits, saved elsewhere: another device, another
@@ -91,20 +92,22 @@ export function conflictCopyStamp(now: Date): string {
 
 // "notes.md" → "notes (conflicted copy 2026-09-27 14-03).md", via the caller's localised `label`, then
 // " 2", " 3"… after the time until `taken` says no. The extension keeps its case; a leading dot (a
-// dotfile) or a trailing one is not an extension.
+// dotfile) or a trailing one is not an extension. The base is cut to keep the name within the drive's limit (fittedName).
 export async function conflictCopyName(
 	name: string,
 	now: Date,
 	label: (args: { base: string; date: string; ext: string }) => string,
 	taken: (candidate: string) => Promise<boolean>
 ): Promise<string> {
-	const dot = extensionStart(name)
-	const ext = dot === -1 ? "" : name.slice(dot)
-	const base = dot === -1 ? name : name.slice(0, dot)
+	const normalized = name.normalize("NFC")
+	const dot = extensionStart(normalized)
+	const extension = dot === -1 ? "" : normalized.slice(dot)
+	const stem = dot === -1 ? normalized : normalized.slice(0, dot)
 	const date = conflictCopyStamp(now)
 
 	for (let attempt = 1; ; attempt++) {
-		const candidate = label({ base, date: attempt === 1 ? date : `${date} ${String(attempt)}`, ext })
+		const stamp = attempt === 1 ? date : `${date} ${String(attempt)}`
+		const candidate = fittedName(stem, extension, (base, ext) => label({ base, date: stamp, ext }))
 
 		if (!(await taken(candidate))) {
 			return candidate
