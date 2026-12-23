@@ -5,6 +5,7 @@ import { type Chat, type ChatMessage, type DriveItem } from "@/types"
 import { chatsQueryUpdate, chatsQueryFetch, chatsQueryGet, chatsQueryPatch } from "@/features/chats/queries/useChats.query"
 import {
 	chatMessagesQueryUpdate,
+	chatMessagesQueryPatchReads,
 	chatMessagesQueryFetch,
 	chatMessagesQueryGet,
 	chatMessagesQueryIsActive
@@ -18,6 +19,7 @@ import drive from "@/features/drive/drive"
 import { unwrapFileMeta, unwrappedFileIntoDriveItem, makeDriveItemPublicLink } from "@/lib/sdkUnwrap"
 import * as FileSystem from "expo-file-system"
 import { purgeChatInflightState } from "@/features/chats/chatsInflight"
+import parkedOwnMessages from "@/features/chats/parkedOwnMessages"
 import useChatsStore, { applyChatMessagePatch, type ChatMessagePatch } from "@/features/chats/store/useChats.store"
 import logger from "@/lib/logger"
 import { uploadQuotaRefusal } from "@/features/transfers/quota"
@@ -43,7 +45,8 @@ export function dropChatFromCachesDeferred(uuid: string): void {
 	}, CHAT_CACHE_REMOVAL_DELAY_MS)
 }
 
-// Older paginated pages live outside the query, so every per-message patch has to reach both.
+// Older paginated pages live outside the query, so every per-message patch has to reach both, and a page of
+// them still being read.
 export function patchChatMessage({ chatUuid, messageUuid, patch }: { chatUuid: string; messageUuid: string; patch: ChatMessagePatch }): void {
 	chatMessagesQueryUpdate({
 		params: {
@@ -51,6 +54,8 @@ export function patchChatMessage({ chatUuid, messageUuid, patch }: { chatUuid: s
 		},
 		updater: prev => applyChatMessagePatch(prev, messageUuid, patch)
 	})
+
+	chatMessagesQueryPatchReads(messageUuid, patch)
 
 	useChatsStore.getState().patchOlderMessage(messageUuid, patch)
 }
@@ -190,6 +195,9 @@ class Chats {
 		)
 
 		const { uuid, lastMessage } = chat
+
+		// Sent moments ago, its own echo may still be held back and would append it again.
+		parkedOwnMessages.cancel(messageUuid)
 
 		patchChatMessage({
 			chatUuid: uuid,

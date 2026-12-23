@@ -71,6 +71,7 @@ vi.mock("@/features/chats/queries/useChats.query", () => ({
 
 vi.mock("@/features/chats/queries/useChatMessages.query", () => ({
 	chatMessagesQueryUpdate: mockChatMessagesQueryUpdate,
+	chatMessagesQueryPatchReads: vi.fn(),
 	chatMessagesQueryFetch: mockChatMessagesQueryFetch,
 	chatMessagesQueryGet: mockChatMessagesQueryGet,
 	chatMessagesQueryIsActive: mockChatMessagesQueryIsActive
@@ -116,6 +117,7 @@ import chats from "@/features/chats/chats"
 import type { Chat, DriveItem } from "@/types"
 import type { Contact } from "@filen/sdk-rs"
 import useChatsStore, { type ChatMessageWithInflightId } from "@/features/chats/store/useChats.store"
+import parkedOwnMessages from "@/features/chats/parkedOwnMessages"
 import { makeChat, makeChatMessage, makeParticipant } from "@/tests/fixtures/chats"
 import transfers from "@/features/transfers/transfers"
 import drive from "@/features/drive/drive"
@@ -816,6 +818,18 @@ describe("chats.deleteMessage", () => {
 
 		expect(updated).toHaveLength(1)
 		expect(updated[0]!.inner.uuid).toBe("keep-msg")
+	})
+
+	it("drops the deleted message's held-back socket echo", async () => {
+		const chat = makeChat({ uuid: "chat-del-echo" })
+		const message = makeMessage("bye", { inner: { uuid: "del-msg-echo" } } as Partial<ChatMessageWithInflightId>)
+
+		parkedOwnMessages.park(message, setTimeout(() => undefined, 3000))
+		mockSdkClient.deleteMessage.mockResolvedValueOnce({ ...chat, key: "some-key" })
+
+		await chats.deleteMessage({ chat, message })
+
+		expect(parkedOwnMessages.cancel("del-msg-echo")).toBe(false)
 	})
 
 	it("removes the message from an open screen's older pages too", async () => {

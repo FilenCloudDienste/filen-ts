@@ -1,11 +1,13 @@
-import { ChatEvent_Tags, ChatTypingType, MaybeEncryptedUniffi_Tags, SocketEvent_Tags, type SocketEvent } from "@filen/sdk-rs"
-import useChatsStore, { olderMessagesChatUuid, type ChatMessageWithInflightId, type Typing } from "@/features/chats/store/useChats.store"
-import { chatMessagesQueryUpdate, chatMessagesQueryGet } from "@/features/chats/queries/useChatMessages.query"
+import { ChatEvent_Tags, ChatTypingType, MaybeEncryptedUniffi_Tags, SocketEvent_Tags, type ChatMessage, type SocketEvent } from "@filen/sdk-rs"
+import useChatsStore, { olderMessagesChatUuid, type Typing } from "@/features/chats/store/useChats.store"
+import { chatMessagesQueryUpdate, chatMessagesQueryPatchReads, chatMessagesQueryGet } from "@/features/chats/queries/useChatMessages.query"
 import { chatsQueryGet, chatsQueryUpdate, replaceChatInCache } from "@/features/chats/queries/useChats.query"
-import { wrapChat, wrapQueryMessage, NO_INFLIGHT_ID } from "@/features/chats/chatsWrap"
+import { wrapChat, wrapQueryMessage, isOptimisticCopy } from "@/features/chats/chatsWrap"
 import events from "@/lib/events"
 import { purgeChatInflightState } from "@/features/chats/chatsInflight"
 import { dropChatFromCachesDeferred, newestCachedMessage, patchChatMessage } from "@/features/chats/chats"
+import parkedOwnMessages from "@/features/chats/parkedOwnMessages"
+import { cancelReadPositionWrite, isChatWatched, scheduleReadPositionWrite } from "@/features/chats/watchedChat"
 import logger from "@/lib/logger"
 import auth from "@/lib/auth"
 import { newestMessage } from "@filen/shared"
@@ -45,6 +47,9 @@ function findChatByMessageUuid(uuid: string) {
 // another device/session). Returns false when the chats query doesn't know the chat (the inflight
 // purge still runs).
 async function removeChatLocally(uuid: string): Promise<boolean> {
+	parkedOwnMessages.cancelForChat(uuid)
+	cancelReadPositionWrite(uuid)
+
 	// Purge the chat's queued unsent messages, send errors and input drafts immediately —
 	// the sync must never retry into a deleted chat, and a disk-restored queue could reference a
 	// chat the query cache doesn't even know about, so this runs unconditionally before the cache
@@ -123,37 +128,45 @@ export async function handleChatEvent({ event }: { event: ChatSocketEvent }): Pr
 
 			useChatsStore.getState().setTyping(prev => withoutTypingSender(prev, inner.msg.chat, inner.msg.inner.senderId))
 
-			setTimeout(
-				() => {
-					// The own echo usually lands after chats.sendMessage already reconciled the committed message;
-					// skipping the no-op update spares a full persist of the messages array.
-					const alreadyCached =
-						userId === inner.msg.inner.senderId &&
-						chatMessagesQueryGet({ uuid: inner.msg.chat })?.some(m => m.inner.uuid === inner.msg.inner.uuid) === true
+			const isOwn = userId === inner.msg.inner.senderId
+			// At event time: the user may have left the chat by the time the message is applied.
+			const watched = !isOwn && isChatWatched(inner.msg.chat)
 
-					if (!alreadyCached) {
+			const timeoutId = setTimeout(
+				() => {
+					// The held-back copy carries any edit or embed change that arrived while it waited.
+					const msg = (isOwn ? parkedOwnMessages.release(inner.msg.inner.uuid) : undefined) ?? inner.msg
+
+					const applyToThread = () => {
+						// The own echo usually lands after chats.sendMessage already reconciled the committed message;
+						// skipping the no-op update spares a full persist of the messages array.
+						if (isOwn && chatMessagesQueryGet({ uuid: msg.chat })?.some(m => m.inner.uuid === msg.inner.uuid) === true) {
+							return
+						}
+
 						chatMessagesQueryUpdate({
 							params: {
-								uuid: inner.msg.chat
+								uuid: msg.chat
 							},
 							// Dedupe by server uuid: if the message is already present (e.g. chats.sendMessage already
 							// reconciled the optimistic in-flight copy into the cache for our own message), leave it
 							// untouched instead of removing and re-appending it, which would cause a brief duplicate.
 							updater: prev => {
-								if (prev.some(m => m.inner.uuid === inner.msg.inner.uuid)) {
+								if (prev.some(m => m.inner.uuid === msg.inner.uuid)) {
 									return prev
 								}
 
-								const committed = wrapQueryMessage(inner.msg)
+								const committed = wrapQueryMessage(msg)
 
 								// Slow own send (longer than the 3s self-delay): the optimistic copy still
 								// carries its inflight uuid, invisible to the server-uuid dedupe above — swap
-								// the first matching in-flight copy (same sender + content) for the committed
-								// message instead of appending a duplicate. sendMessage's post-commit
-								// reconcile later drops either shape idempotently.
-								if (userId === inner.msg.inner.senderId) {
+								// the first matching in-flight copy (same sender + content as SENT, whatever an
+								// edit made of it since) for the committed message instead of appending a
+								// duplicate. sendMessage's post-commit reconcile later drops either shape
+								// idempotently.
+								if (isOwn) {
 									const inflightIndex = prev.findIndex(
-										m => m.inflightId !== NO_INFLIGHT_ID && m.inner.senderId === userId && m.inner.message === inner.msg.inner.message
+										m => isOptimisticCopy(m) && m.inner.senderId === userId && m.inner.message === inner.msg.inner.message
 									)
 
 									if (inflightIndex !== -1) {
@@ -166,30 +179,61 @@ export async function handleChatEvent({ event }: { event: ChatSocketEvent }): Pr
 						})
 					}
 
-					// Update messages query first, then chats query to ensure our unread count logic works correctly
-					setTimeout(() => {
+					const applyToChat = () => {
+						const live = chatsQueryGet()?.find(c => c.uuid === msg.chat)
+						const read = watched && live !== undefined && (live.lastFocus === undefined || msg.sentTimestamp > live.lastFocus)
+
 						// Same uuid: the preview already holds this message, so skip the full chats-list persist.
-						if (chatsQueryGet()?.find(c => c.uuid === inner.msg.chat)?.lastMessage?.inner.uuid === inner.msg.inner.uuid) {
+						if (!read && live?.lastMessage?.inner.uuid === msg.inner.uuid) {
 							return
 						}
 
 						chatsQueryUpdate({
 							updater: prev =>
 								prev.map(c =>
-									c.uuid === inner.msg.chat
+									c.uuid === msg.chat
 										? {
 												...c,
 												// The delayed self-delivery (3s) can land after a peer's newer message
-												lastMessage: newestMessage(c.lastMessage, inner.msg)
+												lastMessage: newestMessage(c.lastMessage, msg),
+												...(read ? { lastFocus: msg.sentTimestamp } : {})
 											}
 										: c
 								)
 						})
-					}, 1)
+
+						if (read) {
+							scheduleReadPositionWrite(msg.chat)
+						}
+					}
+
+					// The read position moves before the message lands: the other way round it counts as unread for a moment.
+					if (watched) {
+						applyToChat()
+						applyToThread()
+
+						return
+					}
+
+					applyToThread()
+
+					// No longer held back, so nothing may come between the two writes: a delete would miss the second.
+					if (isOwn) {
+						applyToChat()
+
+						return
+					}
+
+					// Update messages query first, then chats query to ensure our unread count logic works correctly
+					setTimeout(applyToChat, 1)
 				},
 				// We delay this slightly to ensure local updates process first when sending a message
-				userId === inner.msg.inner.senderId ? 3000 : 1
+				isOwn ? 3000 : 1
 			)
+
+			if (isOwn) {
+				parkedOwnMessages.park(inner.msg, timeoutId)
+			}
 
 			break
 		}
@@ -231,18 +275,23 @@ export async function handleChatEvent({ event }: { event: ChatSocketEvent }): Pr
 				case MaybeEncryptedUniffi_Tags.Decrypted: {
 					const [newContent] = inner.newContent.inner
 
+					const patch = <M extends ChatMessage>(m: M): M => ({
+						...m,
+						edited: true,
+						editedTimestamp: inner.editedTimestamp,
+						inner: {
+							...m.inner,
+							message: newContent
+						}
+					})
+
+					// An own message still held back is in no cache for the writes below to find.
+					parkedOwnMessages.amend(inner.uuid, patch)
+
 					patchChatMessage({
 						chatUuid: inner.chat,
 						messageUuid: inner.uuid,
-						patch: m => ({
-							...m,
-							edited: true,
-							editedTimestamp: inner.editedTimestamp,
-							inner: {
-								...m.inner,
-								message: newContent
-							}
-						})
+						patch
 					})
 
 					// If the edited message is the chat's lastMessage, the chats-list preview reads it from the
@@ -253,15 +302,7 @@ export async function handleChatEvent({ event }: { event: ChatSocketEvent }): Pr
 								c.uuid === inner.chat && c.lastMessage?.inner.uuid === inner.uuid
 									? {
 											...c,
-											lastMessage: {
-												...c.lastMessage,
-												edited: true,
-												editedTimestamp: inner.editedTimestamp,
-												inner: {
-													...c.lastMessage.inner,
-													message: newContent
-												}
-											}
+											lastMessage: patch(c.lastMessage)
 										}
 									: c
 							)
@@ -284,12 +325,18 @@ export async function handleChatEvent({ event }: { event: ChatSocketEvent }): Pr
 		case ChatEvent_Tags.MessageDelete: {
 			const [inner] = eventInner.inner.inner
 
+			// Held back, it would be appended after this delete. The send may have cached it as well.
+			const wasParked = parkedOwnMessages.cancel(inner.uuid)
 			const chat = findChatByMessageUuid(inner.uuid)
 
 			if (!chat) {
+				chatMessagesQueryPatchReads(inner.uuid, "delete")
+
 				// Only an open screen's older pages hold it; the query and chat preview never did.
 				if (olderMessagesChatUuid(useChatsStore.getState().olderMessages, inner.uuid) === undefined) {
-					logger.warn("chats", "MessageDelete: message not found in cache", { msgUuid: inner.uuid })
+					if (!wasParked) {
+						logger.warn("chats", "MessageDelete: message not found in cache", { msgUuid: inner.uuid })
+					}
 
 					break
 				}
@@ -321,14 +368,18 @@ export async function handleChatEvent({ event }: { event: ChatSocketEvent }): Pr
 		case ChatEvent_Tags.MessageEmbedDisabled: {
 			const [inner] = eventInner.inner.inner
 
-			const patch = (m: ChatMessageWithInflightId): ChatMessageWithInflightId => ({
+			const patch = <M extends ChatMessage>(m: M): M => ({
 				...m,
 				embedDisabled: true
 			})
 
+			parkedOwnMessages.amend(inner.uuid, patch)
+
 			const chat = findChatByMessageUuid(inner.uuid)
 
 			if (!chat) {
+				chatMessagesQueryPatchReads(inner.uuid, patch)
+
 				// Only an open screen's older pages can still hold it.
 				useChatsStore.getState().patchOlderMessage(inner.uuid, patch)
 

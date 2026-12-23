@@ -11,6 +11,7 @@ const {
 	mockChatsQueryUpdate,
 	mockReplaceChatInCache,
 	mockChatMessagesQueryUpdate,
+	mockChatMessagesQueryPatchReads,
 	mockChatsQueryGet,
 	mockChatMessagesQueryGet,
 	mockEventsEmit,
@@ -37,6 +38,7 @@ const {
 		mockChatsQueryUpdate,
 		mockReplaceChatInCache: vi.fn(),
 		mockChatMessagesQueryUpdate,
+		mockChatMessagesQueryPatchReads: vi.fn(),
 		mockChatsQueryGet: vi.fn().mockReturnValue([]),
 		mockChatMessagesQueryGet: vi.fn().mockReturnValue([]),
 		mockEventsEmit: vi.fn(),
@@ -61,6 +63,7 @@ vi.mock("@/features/chats/queries/useChats.query", () => ({
 
 vi.mock("@/features/chats/queries/useChatMessages.query", () => ({
 	chatMessagesQueryUpdate: mockChatMessagesQueryUpdate,
+	chatMessagesQueryPatchReads: mockChatMessagesQueryPatchReads,
 	chatMessagesQueryGet: mockChatMessagesQueryGet
 }))
 
@@ -156,6 +159,10 @@ vi.mock("@filen/sdk-rs", () => ({
 import { handleChatEvent, chatTypingTimeoutsRef, type ChatSocketEvent } from "@/features/chats/socketHandlers"
 import { ChatEvent_Tags, ChatTypingType, MaybeEncryptedUniffi_Tags, SocketEvent_Tags } from "@filen/sdk-rs"
 import { socketEvent } from "@/tests/fixtures/socketEvents"
+import { watchChat } from "@/features/chats/watchedChat"
+import chats from "@/features/chats/chats"
+import useAppStore from "@/stores/useApp.store"
+import logger from "@/lib/logger"
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -259,6 +266,7 @@ describe("handleChatEvent — chats socket handler", () => {
 		mockChatsQueryUpdate.mockClear()
 		mockReplaceChatInCache.mockClear()
 		mockChatMessagesQueryUpdate.mockClear()
+		mockChatMessagesQueryPatchReads.mockClear()
 		mockChatsQueryGet.mockReset()
 		mockChatMessagesQueryGet.mockReset()
 		mockEventsEmit.mockClear()
@@ -648,6 +656,18 @@ describe("handleChatEvent — chats socket handler", () => {
 			expect(result.map(m => m.inner.uuid)).toEqual(["inflight-y", "msg-server"])
 		})
 
+		it("does NOT replace an earlier committed own message with the same text", async () => {
+			mockChatMessagesQueryGet.mockReturnValue([])
+
+			await handleChatEvent({ event: makeMessageNewEvent("chat-1", "msg-server", USER_ID) })
+			vi.advanceTimersByTime(3001)
+
+			const updater = capturedMessagesUpdaters[0] as (prev: unknown[]) => Array<{ inner: { uuid: string } }>
+			const earlier = { inner: { uuid: "msg-0", senderId: USER_ID, message: "hello" }, inflightId: "sent", undecryptable: false }
+
+			expect(updater([earlier]).map(m => m.inner.uuid)).toEqual(["msg-0", "msg-server"])
+		})
+
 		it("does NOT regress lastMessage to an older self message (delayed 3s delivery after a newer peer message)", async () => {
 			const event = makeMessageNewEvent("chat-1", "msg-old-self", USER_ID, 100n)
 
@@ -683,6 +703,218 @@ describe("handleChatEvent — chats socket handler", () => {
 			expect(result[0]!.lastMessage.inner.uuid).toBe("msg-new-self")
 			// Other chats untouched.
 			expect(result[1]!.lastMessage.inner.uuid).toBe("msg-older-peer")
+		})
+	})
+
+	// ---------------------------------------------------------------------------
+	// MessageNew against live caches: what the thread and the list hold afterwards
+	// ---------------------------------------------------------------------------
+
+	describe("ChatEvent_Tags.MessageNew — against live caches", () => {
+		type CachedMessage = {
+			sentTimestamp: bigint
+			edited?: boolean
+			editedTimestamp?: bigint
+			embedDisabled?: boolean
+			inflightId?: string
+			inner: { uuid: string; senderId: bigint; message: string }
+		}
+		type CachedChat = { uuid: string; lastFocus?: bigint | undefined; lastMessage?: CachedMessage | undefined }
+
+		const oldMessage: CachedMessage = { sentTimestamp: 1n, inner: { uuid: "old", senderId: OTHER_USER_ID, message: "old" } }
+		let cachedChats: CachedChat[] = []
+		let cachedMessages: CachedMessage[] = []
+		// Unread by the list's own rule, after every single cache write.
+		let unreadAfterWrite: number[] = []
+
+		function recordUnread(): void {
+			const lastFocus = cachedChats[0]?.lastFocus
+
+			unreadAfterWrite.push(
+				lastFocus === undefined ? 0 : cachedMessages.filter(m => m.sentTimestamp > lastFocus && m.inner.senderId !== USER_ID).length
+			)
+		}
+
+		const thread = () => cachedMessages.map(m => `${m.inner.uuid}:${m.inner.message}`)
+		const preview = () => cachedChats[0]?.lastMessage
+		const edit = (text: string) =>
+			makeMessageEditedEvent("chat-1", "msg-1", { tag: MaybeEncryptedUniffi_Tags.Decrypted, inner: [text] })
+
+		beforeEach(() => {
+			cachedChats = [{ uuid: "chat-1", lastFocus: 50n, lastMessage: oldMessage }]
+			cachedMessages = [oldMessage]
+			unreadAfterWrite = []
+			mockChatsQueryGet.mockImplementation(() => cachedChats)
+			mockChatMessagesQueryGet.mockImplementation(({ uuid }: { uuid: string }) => (uuid === "chat-1" ? cachedMessages : undefined))
+			mockChatsQueryUpdate.mockImplementation(({ updater }) => {
+				cachedChats = updater(cachedChats) as CachedChat[]
+				recordUnread()
+			})
+			mockChatMessagesQueryUpdate.mockImplementation(({ updater }) => {
+				cachedMessages = updater(cachedMessages) as CachedMessage[]
+				recordUnread()
+			})
+			vi.mocked(logger.warn).mockClear()
+		})
+
+		afterEach(() => {
+			mockChatsQueryUpdate.mockReset()
+			mockChatMessagesQueryUpdate.mockReset()
+		})
+
+		describe("an own message still held back", () => {
+			beforeEach(async () => {
+				await handleChatEvent({ event: makeMessageNewEvent("chat-1", "msg-1", USER_ID, 100n) })
+
+				vi.advanceTimersByTime(1000)
+			})
+
+			it("stays gone when it was deleted meanwhile", async () => {
+				await handleChatEvent({ event: makeMessageDeleteEvent("msg-1") })
+				vi.advanceTimersByTime(4000)
+
+				expect(thread()).toEqual(["old:old"])
+				expect(preview()?.inner.uuid).toBe("old")
+				expect(logger.warn).not.toHaveBeenCalled()
+			})
+
+			it("stays gone when it was cached by the send and then deleted", async () => {
+				cachedMessages = [...cachedMessages, { sentTimestamp: 100n, inner: { uuid: "msg-1", senderId: USER_ID, message: "hello" } }]
+
+				await handleChatEvent({ event: makeMessageDeleteEvent("msg-1") })
+				vi.advanceTimersByTime(4000)
+
+				expect(thread()).toEqual(["old:old"])
+				expect(preview()?.inner.uuid).toBe("old")
+			})
+
+			it("arrives with the text of an edit made meanwhile", async () => {
+				await handleChatEvent({ event: edit("fixed") })
+				vi.advanceTimersByTime(4000)
+
+				expect(thread()).toEqual(["old:old", "msg-1:fixed"])
+				expect(cachedMessages[1]).toMatchObject({ edited: true, editedTimestamp: 777n })
+				expect(preview()).toMatchObject({ edited: true, editedTimestamp: 777n, inner: { uuid: "msg-1", message: "fixed" } })
+			})
+
+			it("still replaces the pending copy of its original text once edited", async () => {
+				cachedMessages = [
+					...cachedMessages,
+					{ sentTimestamp: 100n, inflightId: "inflight-x", inner: { uuid: "inflight-x", senderId: USER_ID, message: "hello" } }
+				]
+
+				await handleChatEvent({ event: edit("fixed") })
+				vi.advanceTimersByTime(4000)
+
+				expect(thread()).toEqual(["old:old", "msg-1:fixed"])
+			})
+
+			it("arrives with its embeds disabled meanwhile", async () => {
+				await handleChatEvent({ event: makeMessageEmbedDisabledEvent("msg-1") })
+				vi.advanceTimersByTime(4000)
+
+				expect(cachedMessages[1]).toMatchObject({ embedDisabled: true, inner: { uuid: "msg-1" } })
+			})
+
+			it("never arrives in a chat deleted meanwhile", async () => {
+				await handleChatEvent({ event: makeConversationDeletedEvent("chat-1") })
+				vi.advanceTimersByTime(2500)
+
+				expect(thread()).toEqual(["old:old"])
+			})
+		})
+
+		describe("read position of the chat on screen", () => {
+			const updateLastFocusTimesNow = vi.spyOn(chats, "updateLastFocusTimesNow")
+			let leave: (() => void) | null = null
+
+			beforeEach(() => {
+				updateLastFocusTimesNow.mockReset().mockResolvedValue([])
+				useAppStore.setState({ biometricUnlocked: true })
+				leave = watchChat("chat-1")
+			})
+
+			afterEach(() => {
+				leave?.()
+				leave = null
+				vi.runAllTimers()
+			})
+
+			async function receive(uuid: string, sentTimestamp: bigint, senderId = OTHER_USER_ID): Promise<void> {
+				await handleChatEvent({ event: makeMessageNewEvent("chat-1", uuid, senderId, sentTimestamp) })
+				vi.advanceTimersByTime(2)
+			}
+
+			it("moves with each message, without an unread flash, and is written once per burst", async () => {
+				await receive("msg-1", 100n)
+				await receive("msg-2", 200n)
+
+				expect(thread()).toEqual(["old:old", "msg-1:hello", "msg-2:hello"])
+				expect(cachedChats[0]).toMatchObject({ lastFocus: 200n, lastMessage: { inner: { uuid: "msg-2" } } })
+				expect(unreadAfterWrite.every(count => count === 0)).toBe(true)
+				expect(updateLastFocusTimesNow).not.toHaveBeenCalled()
+
+				vi.advanceTimersByTime(10_000)
+
+				expect(updateLastFocusTimesNow).toHaveBeenCalledTimes(1)
+				expect(updateLastFocusTimesNow).toHaveBeenCalledWith({ chats: [cachedChats[0]] })
+			})
+
+			it("moves even when the list already shows the message", async () => {
+				cachedChats = [
+					{
+						uuid: "chat-1",
+						lastFocus: 50n,
+						lastMessage: { sentTimestamp: 100n, inner: { uuid: "msg-1", senderId: OTHER_USER_ID, message: "hello" } }
+					}
+				]
+
+				await receive("msg-1", 100n)
+
+				expect(cachedChats[0]?.lastFocus).toBe(100n)
+			})
+
+			it("never moves backwards", async () => {
+				cachedChats = [{ uuid: "chat-1", lastFocus: 500n, lastMessage: oldMessage }]
+
+				await receive("msg-1", 100n)
+				vi.advanceTimersByTime(10_000)
+
+				expect(cachedChats[0]?.lastFocus).toBe(500n)
+				expect(updateLastFocusTimesNow).not.toHaveBeenCalled()
+			})
+
+			it("stays for an own message", async () => {
+				await receive("msg-1", 100n, USER_ID)
+				vi.advanceTimersByTime(10_000)
+
+				expect(cachedChats[0]).toMatchObject({ lastFocus: 50n, lastMessage: { inner: { uuid: "msg-1" } } })
+				expect(updateLastFocusTimesNow).not.toHaveBeenCalled()
+			})
+
+			it("stays while the app is locked, and once the chat is left", async () => {
+				useAppStore.setState({ biometricUnlocked: false })
+				await receive("msg-1", 100n)
+
+				useAppStore.setState({ biometricUnlocked: true })
+				leave?.()
+				leave = null
+				await receive("msg-2", 200n)
+				vi.advanceTimersByTime(10_000)
+
+				expect(cachedChats[0]?.lastFocus).toBe(50n)
+				expect(updateLastFocusTimesNow).not.toHaveBeenCalled()
+			})
+
+			it("is not written for a chat deleted meanwhile", async () => {
+				await receive("msg-1", 100n)
+				await handleChatEvent({ event: makeConversationDeletedEvent("chat-1") })
+				leave?.()
+				leave = null
+				vi.advanceTimersByTime(10_000)
+
+				expect(updateLastFocusTimesNow).not.toHaveBeenCalled()
+			})
 		})
 	})
 
@@ -828,6 +1060,15 @@ describe("handleChatEvent — chats socket handler", () => {
 			expect(mockChatMessagesQueryUpdate).not.toHaveBeenCalled()
 		})
 
+		it("reaches the page of a read under way when no cached list holds the message", async () => {
+			mockChatsQueryGet.mockReturnValue([{ uuid: "chat-1" }])
+			mockChatMessagesQueryGet.mockReturnValue([])
+
+			await handleChatEvent({ event: makeMessageDeleteEvent("msg-page") })
+
+			expect(mockChatMessagesQueryPatchReads).toHaveBeenCalledExactlyOnceWith("msg-page", "delete")
+		})
+
 		it("no-op when chatsQueryGet returns null/undefined", async () => {
 			mockChatsQueryGet.mockReturnValue(undefined)
 
@@ -900,6 +1141,15 @@ describe("handleChatEvent — chats socket handler", () => {
 			await handleChatEvent({ event })
 
 			expect(mockChatMessagesQueryUpdate).not.toHaveBeenCalled()
+		})
+
+		it("reaches the page of a read under way when no cached list holds the message", async () => {
+			mockChatsQueryGet.mockReturnValue([{ uuid: "chat-1" }])
+			mockChatMessagesQueryGet.mockReturnValue([])
+
+			await handleChatEvent({ event: makeMessageEmbedDisabledEvent("msg-page") })
+
+			expect(mockChatMessagesQueryPatchReads).toHaveBeenCalledExactlyOnceWith("msg-page", expect.any(Function))
 		})
 
 		it("disables the embed on a message held only by an open screen's older page", async () => {

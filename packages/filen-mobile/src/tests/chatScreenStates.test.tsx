@@ -9,13 +9,21 @@ const mocks = vi.hoisted(() => ({
 		status: "success" as string,
 		data: undefined as unknown,
 		refetch: vi.fn(async () => {})
-	}
+	},
+	canGoBack: vi.fn(() => true),
+	dismissTo: vi.fn(),
+	focusEffect: undefined as (() => (() => void) | undefined) | undefined
 }))
 
 vi.mock("@filen/sdk-rs", () => ({ FilenSdkError: class {}, ChatTypingType: { Up: 0, Down: 1 } }))
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
 vi.mock("@/lib/alerts", async () => await import("@/tests/mocks/alerts"))
-vi.mock("expo-router", () => ({ useLocalSearchParams: () => ({ uuid: "chat-1" }) }))
+vi.mock("expo-router", () => ({
+	useLocalSearchParams: () => ({ uuid: "chat-1" }),
+	useFocusEffect: (effect: () => (() => void) | undefined) => {
+		mocks.focusEffect = effect
+	}
+}))
 vi.mock("expo-crypto", () => ({ randomUUID: () => "uuid" }))
 vi.mock("react-i18next", () => ({
 	useTranslation: () => ({ t: (key: string, params?: { date?: string }) => (params?.date ? `${key}:${params.date}` : key) })
@@ -26,9 +34,8 @@ vi.mock("react-native-keyboard-controller", () => ({
 vi.mock("react-native-reanimated", () => ({ useAnimatedStyle: () => ({}), interpolate: () => 0 }))
 vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }))
 vi.mock("@expo/vector-icons/Ionicons", () => ({ default: () => null }))
-vi.mock("@/lib/router", () => ({ router: {} }))
+vi.mock("@/lib/router", () => ({ router: { canGoBack: mocks.canGoBack, dismissTo: mocks.dismissTo } }))
 vi.mock("@/lib/auth", () => ({ useStringifiedClient: () => ({ userId: 1n }) }))
-vi.mock("@/lib/events", () => ({ default: { subscribe: () => ({ remove: () => {} }) } }))
 vi.mock("@/lib/time", () => ({ simpleDateNoTime: (timestamp: number) => String(timestamp) }))
 vi.mock("@/hooks/useResolveClassNames", () => ({ useResolveClassNames: () => ({ color: "#000" }) }))
 vi.mock("@/hooks/useViewLayout", () => ({ default: () => ({ layout: { width: 1, height: 1 }, onLayout: () => {} }) }))
@@ -74,6 +81,9 @@ vi.mock("@/features/chats/components/list/chat/menu", () => ({ createMenuButtons
 
 import Chat from "@/features/chats/screens/chat"
 import { makeChat, makeChatMessage } from "@/tests/fixtures/chats"
+import events from "@/lib/events"
+import useAppStore from "@/stores/useApp.store"
+import { isChatWatched } from "@/features/chats/watchedChat"
 
 const message = makeChatMessage({ sentTimestamp: 200n, inner: { senderId: 2n } })
 
@@ -120,5 +130,47 @@ describe("conversation without messages", () => {
 		mocks.messagesQuery.data = []
 
 		expect(render(<Chat />).container.textContent).toContain("no_messages")
+	})
+})
+
+describe("chat deleted while it is open", () => {
+	beforeEach(() => {
+		mocks.canGoBack.mockReturnValue(true)
+		useAppStore.setState({ pathname: "/chat/chat-1" })
+	})
+
+	it("returns to the tabs below, and leaves nothing for the app's own delete to pop", () => {
+		render(<Chat />)
+		events.emit("chatConversationDeleted", { uuid: "chat-1" })
+
+		expect(mocks.dismissTo).toHaveBeenCalledExactlyOnceWith("/tabs/chats")
+		expect(useAppStore.getState().pathname).toBe("/tabs/chats")
+	})
+
+	it("stays for another chat, and without anything to go back to", () => {
+		render(<Chat />)
+		events.emit("chatConversationDeleted", { uuid: "chat-2" })
+		mocks.canGoBack.mockReturnValue(false)
+		events.emit("chatConversationDeleted", { uuid: "chat-1" })
+
+		expect(mocks.dismissTo).not.toHaveBeenCalled()
+		expect(useAppStore.getState().pathname).toBe("/chat/chat-1")
+	})
+})
+
+describe("chat on screen", () => {
+	it("is watched only while its screen has navigation focus", () => {
+		useAppStore.setState({ biometricUnlocked: true })
+		render(<Chat />)
+
+		expect(isChatWatched("chat-1")).toBe(false)
+
+		const blur = mocks.focusEffect?.()
+
+		expect(isChatWatched("chat-1")).toBe(true)
+
+		blur?.()
+
+		expect(isChatWatched("chat-1")).toBe(false)
 	})
 })

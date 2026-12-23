@@ -7,65 +7,22 @@
 // The same holds for an edit or embed-disable of a parked message: it matches nothing in any cache, so it
 // is folded into the parked copy (amendOwnMessageEcho) and the patch later applies the amended message.
 //
-// Dependency-free on purpose (the delete action imports it too), and bounded by the delay itself: an
+// Its own module on purpose (the delete action imports it too), and bounded by the delay itself: an
 // entry lives at most one reconcile window.
 
 import type { ChatMessage } from "@filen/sdk-rs"
+import { createParkedEchoes } from "@filen/shared/parkedEchoes"
 
-interface ParkedEcho {
-	message: ChatMessage
-	timeoutId: ReturnType<typeof setTimeout>
-}
+const parked = createParkedEchoes<ChatMessage>({ uuidOf: message => message.uuid, chatOf: message => message.chat })
 
-const parked = new Map<string, ParkedEcho>()
-
-export function parkOwnMessageEcho(message: ChatMessage, timeoutId: ReturnType<typeof setTimeout>): void {
-	parked.set(message.uuid, { message, timeoutId })
-}
-
-// The parked patch fired on its own — drop the bookkeeping, never the timer. Returns the message as
-// amended while parked, or undefined when it is not parked.
-export function releaseOwnMessageEcho(messageUuid: string): ChatMessage | undefined {
-	const echo = parked.get(messageUuid)
-
-	parked.delete(messageUuid)
-
-	return echo?.message
-}
+export const {
+	park: parkOwnMessageEcho,
+	release: releaseOwnMessageEcho,
+	cancel: cancelOwnMessageEcho,
+	cancelForChat: cancelOwnMessageEchoesForChat
+} = parked
 
 // Folds a change into a parked echo. Returns whether one was parked.
 export function amendOwnMessageEcho(messageUuid: string, patch: Partial<ChatMessage>): boolean {
-	const echo = parked.get(messageUuid)
-
-	if (echo === undefined) {
-		return false
-	}
-
-	echo.message = { ...echo.message, ...patch }
-
-	return true
-}
-
-// Returns whether an echo was actually parked, so a caller can tell "this uuid is unknown to us" from
-// "we were holding it and just dropped it".
-export function cancelOwnMessageEcho(messageUuid: string): boolean {
-	const echo = parked.get(messageUuid)
-
-	if (echo === undefined) {
-		return false
-	}
-
-	clearTimeout(echo.timeoutId)
-	parked.delete(messageUuid)
-
-	return true
-}
-
-export function cancelOwnMessageEchoesForChat(chatUuid: string): void {
-	for (const [messageUuid, echo] of parked) {
-		if (echo.message.chat === chatUuid) {
-			clearTimeout(echo.timeoutId)
-			parked.delete(messageUuid)
-		}
-	}
+	return parked.amend(messageUuid, message => ({ ...message, ...patch }))
 }

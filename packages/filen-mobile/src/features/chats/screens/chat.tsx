@@ -1,8 +1,8 @@
-import { Fragment, useEffect } from "react"
+import { Fragment, useCallback, useEffect } from "react"
 import useRevealedBlockedMessages from "@/features/chats/store/useRevealedBlockedMessages.store"
 import SafeAreaView from "@/components/ui/safeAreaView"
 import StackHeader, { type HeaderItem } from "@/components/ui/header"
-import { useLocalSearchParams } from "expo-router"
+import { useFocusEffect, useLocalSearchParams } from "expo-router"
 import { router } from "@/lib/router"
 import { type Chat as TChat } from "@/types"
 import { chatDisplayName } from "@/lib/decryption"
@@ -21,6 +21,8 @@ import { useShallow } from "zustand/shallow"
 import Input from "@/features/chats/components/chat/input"
 import events from "@/lib/events"
 import useSocketStore from "@/stores/useSocket.store"
+import useAppStore from "@/stores/useApp.store"
+import { watchChat } from "@/features/chats/watchedChat"
 import Messages from "@/features/chats/components/chat/messages"
 import { createMenuButtons } from "@/features/chats/components/list/chat/menu"
 import { PressableOpacity } from "@/components/ui/pressables"
@@ -240,7 +242,12 @@ const Chat = () => {
 					return
 				}
 
-				router.replace("/tabs/chats")
+				// Back to the tabs below, closing anything over this chat; a replace would mount a second tab navigator.
+				router.dismissTo("/tabs/chats")
+
+				// The app's own delete pops this screen too while the pathname names it, and the store follows the
+				// route only a commit later: that pop would leave the chats tab.
+				useAppStore.getState().setPathname("/tabs/chats")
 			})
 
 			defer(() => {
@@ -252,6 +259,8 @@ const Chat = () => {
 			cleanup()
 		}
 	}, [uuid])
+
+	useFocusEffect(useCallback(() => watchChat(uuid), [uuid]))
 
 	// Reveals of tombstoned blocked messages are per-visit — reset them when leaving or
 	// switching chats so re-entering re-hides them.
