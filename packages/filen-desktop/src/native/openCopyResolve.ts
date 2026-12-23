@@ -26,6 +26,12 @@ export function normalDirOf(client: Pick<Napi.JsClient, "root">, ref: DesktopSdk
 	}
 }
 
+// A napi time as a number, its sign kept (a file can be dated before 1970); past what a number holds exactly it is cut to
+// that, never a value main's protocol refuses.
+function signedTime(value: bigint): number {
+	return Math.min(Math.max(Number(value), Number.MIN_SAFE_INTEGER), Number.MAX_SAFE_INTEGER)
+}
+
 // A gone head (none, or in the trash) is fileGone: it names no parent worth a lookup. A live head's directory must be
 // live and not trashed itself (one level), else parentGone.
 export async function resolveOpenCopy(
@@ -53,7 +59,7 @@ export async function resolveOpenCopy(
 	const verdict = head.uuid === args.openedUuid ? "same" : "newer"
 	const size = Number(head.size)
 	// The modification time the upload stamped (the local file's mtime), in ms.
-	const modified = meta === null ? 0 : Number(meta.modified)
+	const modified = meta === null ? 0 : signedTime(meta.modified)
 	const rootUuid = client.root().uuid
 
 	if (parentUuid === rootUuid) {

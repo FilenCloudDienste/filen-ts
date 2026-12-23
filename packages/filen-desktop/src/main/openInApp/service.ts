@@ -13,6 +13,7 @@ import type {
 } from "@filen/shared/desktop"
 import { isNetworkClassErrorKind, isTlsVerificationErrorKind } from "@filen/shared/offlineRules"
 import { CHANNELS } from "../../shared/channels.ts"
+import { nodeTransferCode } from "../../shared/nodeErrors.ts"
 import { serialQueue } from "../../shared/serial.ts"
 import { isTempSessionFile } from "../../shared/tempLayout.ts"
 import { errorCode } from "../atomicFile.ts"
@@ -64,6 +65,8 @@ export interface OpenInAppDeps extends Omit<OpenCopyDeps, "temp" | "transfers" |
 	alerts: OpenInAppAlerts
 	// A sign-out moved unsaved edits into `dir`: always told.
 	notifyMoved(dir: string): void
+	// A sign-out could not move the unsaved edits of `count` copies, `path` among them: always told.
+	notifyKept(count: number, path: string): void
 	// Whether any save waits for the network changed: the host's demand follows waiting().
 	demandChanged(): void
 	// Unref'd.
@@ -237,7 +240,8 @@ export function isEditorLeftover(name: string): boolean {
 	return EDITOR_LEFTOVERS.some(pattern => pattern.test(name))
 }
 
-// The files of `paths` into `dir` under keep-both names; a move across volumes copies (never over a file) and deletes.
+// The files of `paths` into `dir` under keep-both names; a move across volumes copies (never over a file) and deletes. The
+// copy is what counts: one whose source cannot be deleted is moved. Codes only are logged.
 export async function moveIntoDirectory(
 	dir: string,
 	paths: readonly string[],
@@ -247,7 +251,8 @@ export async function moveIntoDirectory(
 		copyFile(from: string, to: string, mode: number): Promise<void>
 		unlink(path: string): Promise<void>
 		exists(path: string): Promise<boolean>
-	}
+	},
+	log: { warn(message: string): void }
 ): Promise<{ dir: string; moved: string[] }> {
 	await fs.mkdir(dir)
 
@@ -265,12 +270,19 @@ export async function moveIntoDirectory(
 				}
 
 				await fs.copyFile(source, target, constants.COPYFILE_EXCL)
-				await fs.unlink(source)
+				await fs.unlink(source).catch((unlinkError: unknown) => {
+					log.warn(`open-in-app: moved file's source not deleted: ${errorCode(unlinkError)}`)
+				})
 			}
 
 			moved.push(source)
-		} catch {
+		} catch (error) {
 			// Left where it is: its entry and copy are kept.
+			const code = errorCode(error)
+
+			if (code !== "ENOENT") {
+				log.warn(`open-in-app: unsaved file not moved: ${code}`)
+			}
 		}
 	}
 
@@ -494,12 +506,20 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 	// 24 h after the open: the last change is saved, then the copy is no longer watched.
 	// A copy that was gone or unwatched stops counting at quit then: what is left is read by the sweep and sign-out.
 	async function expire(live: Live): Promise<void> {
+		const openedAt = entryOf(live.id)?.openedAt
+
 		unwatch(live)
 		await check(live)
 		await live.queue(() => Promise.resolve())
+
+		// Reopened meanwhile: watched again from then.
+		if (entryOf(live.id)?.openedAt !== openedAt) {
+			return
+		}
+
 		live.absent = false
 		live.unwatched = false
-		await change(live.id, entry => (entry.state === "watching" ? { state: "idle" } : {}))
+		await change(live.id, entry => (entry.state === "watching" && entry.openedAt === openedAt ? { state: "idle" } : {}))
 	}
 
 	// Nothing left to save: watching while watched, else idle.
@@ -508,47 +528,53 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 	}
 
 	// The copy goes, then its session directory only if that left it empty: a file the user saved beside the copy (a Save
-	// As) is never deleted. True once the directory is gone; false when something is left (the entry then stays, so the
-	// orphan sweep never takes it and sign-out moves it to Downloads).
-	async function deleteCopy(entry: JournalEntry): Promise<boolean> {
+	// As) is never deleted. `gone` once the directory is; when something is left the entry stays, so the orphan sweep never
+	// takes it and sign-out moves it to Downloads. `code`: why the copy itself was not deleted.
+	async function deleteCopy(entry: JournalEntry): Promise<{ gone: boolean; code: string | null }> {
 		if (!isTempSessionFile(deps.root, entry.path)) {
 			log.warn(`open-in-app: ${entry.id} is not in a session directory; not deleted`)
 
-			return true
+			return { gone: true, code: null }
 		}
 
 		try {
 			// A package directory an app saved in the copy's place is never deleted: it holds the user's edits.
 			await deps.unlinkFile(entry.path)
 		} catch (error) {
-			log.warn(`open-in-app: ${entry.id} copy not deleted: ${errorCode(error)}`)
+			const code = errorCode(error)
 
-			return false
+			log.warn(`open-in-app: ${entry.id} copy not deleted: ${code}`)
+
+			return { gone: false, code }
 		}
 
-		return removeEmptySession(entry)
+		return { gone: await removeEmptySession(entry), code: null }
 	}
 
 	// The entry goes: "all" deletes its copy first (and its directory once empty); "none" leaves the disk as it is (its
 	// directory is gone already). With files left beside the deleted copy the entry stays, idle and without a notice.
-	async function drop(entry: JournalEntry, session: "all" | "none" = "all"): Promise<void> {
+	// Resolves with why the copy is still there, null otherwise.
+	async function drop(entry: JournalEntry, session: "all" | "none" = "all"): Promise<string | null> {
 		const live = lives.get(entry.id)
 		const hadAttention = entry.attention !== null
+		const deleted = session === "all" ? await deleteCopy(entry) : null
 
-		if (session === "all" && !(await deleteCopy(entry))) {
+		if (deleted?.gone === false) {
 			const copyGone = (await deps.nodeKind(entry.path).catch(() => "other" as const)) === null
 
 			// The copy could not be deleted: nothing changes. It was: what is left stays under the entry.
-			if (copyGone) {
-				log.info(`open-in-app: ${entry.id} copy deleted; files beside it kept`)
-				await change(entry.id, () => ({ state: "idle", attention: null }))
-
-				if (hadAttention) {
-					emitAttention()
-				}
+			if (!copyGone) {
+				return deleted.code ?? "copyNotDeleted"
 			}
 
-			return
+			log.info(`open-in-app: ${entry.id} copy deleted; files beside it kept`)
+			await change(entry.id, () => ({ state: "idle", attention: null }))
+
+			if (hadAttention) {
+				emitAttention()
+			}
+
+			return null
 		}
 
 		if (live !== undefined) {
@@ -562,7 +588,7 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		} catch (error) {
 			log.warn(`open-in-app: entry ${entry.id} not removed: ${errorCode(error)}`)
 
-			return
+			return null
 		}
 
 		if (before !== waiting() > 0) {
@@ -572,6 +598,8 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		if (hadAttention) {
 			emitAttention()
 		}
+
+		return null
 	}
 
 	// The files in the copy's session directory; "missing" when the directory itself is gone; null when it cannot be
@@ -1089,24 +1117,25 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		}
 	}
 
+	// At rest, nothing of it being saved, last opened 24 h ago or longer. A notice (an edited copy, a save as a version) stays
+	// until the user dismisses it.
+	function sweepable(entry: JournalEntry): boolean {
+		return (
+			(entry.state === "idle" || entry.state === "stale") &&
+			entry.attention === null &&
+			deps.now() - entry.openedAt >= WATCH_MS &&
+			lives.get(entry.id)?.saving !== true
+		)
+	}
+
 	async function sweep(userId: string): Promise<void> {
 		// Never while the journal is corrupt or unreadable: what it lost may name copies with edits.
 		if (!journal.sweepAllowed()) {
 			return
 		}
 
-		const now = deps.now()
-
 		for (const entry of journal.entries(userId)) {
-			const live = lives.get(entry.id)
-
-			// A notice (an edited copy, a save as a version) stays until the user dismisses it.
-			if (
-				(entry.state !== "idle" && entry.state !== "stale") ||
-				entry.attention !== null ||
-				now - entry.openedAt < WATCH_MS ||
-				live?.saving === true
-			) {
+			if (!sweepable(entry)) {
 				continue
 			}
 
@@ -1142,7 +1171,14 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 				continue
 			}
 
-			await drop(entry)
+			const current = entryOf(entry.id)
+
+			// Reopened while it was looked at, or an open running may be handing it to its app: a later sweep looks again.
+			if (current === undefined || !sweepable(current) || inFlight.has(userId)) {
+				continue
+			}
+
+			await drop(current)
 		}
 
 		if (!journal.sweepAllowed()) {
@@ -1217,9 +1253,14 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		}
 
 		if (!young) {
-			// A notice stays until it is dismissed, a copy still open in an editor until its lock is gone: the sweep takes the
-			// copy after that.
-			await (entry.attention === null && !(await editorHolds(entry)) ? drop(entry) : change(entry.id, () => ({ state: "idle" })))
+			// A notice stays until it is dismissed, a copy still open in an editor until its lock is gone, any while an open
+			// runs that may be handing it to its app: the sweep takes the copy after that.
+			const kept = entry.attention !== null || (await editorHolds(entry)) || inFlight.has(entry.userId)
+
+			// Not when it was reopened while it was looked at: that open watches it.
+			if (entryOf(entry.id)?.openedAt === entry.openedAt) {
+				await (kept ? change(entry.id, current => (current.openedAt === entry.openedAt ? { state: "idle" } : {})) : drop(entry))
+			}
 
 			return
 		}
@@ -1351,6 +1392,25 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 			}
 		}
 
+		const kept: string[] = []
+
+		// Counted by copy, as the sign-out dialog counts; a file that is gone is not kept.
+		for (const files of unsaved.values()) {
+			for (const file of files) {
+				if (!moved.has(file) && (await deps.nodeKind(file).catch(() => "other" as const)) !== null) {
+					kept.push(file)
+
+					break
+				}
+			}
+		}
+
+		const [first] = kept
+
+		if (first !== undefined) {
+			deps.notifyKept(kept.length, first)
+		}
+
 		// A copy that could not be moved keeps its entry, for the user's next sign-in.
 		for (const entry of entries) {
 			const files = unsaved.get(entry)
@@ -1412,8 +1472,7 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 
 				// By lineage: an open of the version a save just made and one of the version before it never race.
 				const key = `${userId}\n${item.stableUuid ?? item.uuid}`
-				// The read-only entries before the open: one it reuses writable was made writable by it.
-				let readOnly = new Set<string>()
+				let reused = false
 				const run = (opening.get(key) ?? Promise.resolve()).then(async () => {
 					// A save of this copy in flight settles first: the reuse decision reads the uuid it leaves.
 					await Promise.all(
@@ -1423,14 +1482,25 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 							.map(entry => lives.get(entry.id)?.queue(() => Promise.resolve()))
 					)
 
-					readOnly = new Set(
-						journal
-							.entries(userId)
-							.filter(entry => !entry.writable)
-							.map(entry => entry.id)
-					)
+					const startedAt = deps.now()
+					const opened = await openCopy(deps, userId, item, options, signedInStill)
 
-					return openCopy(deps, userId, item, options, signedInStill)
+					// A copy this open made is newer.
+					if (!opened.ok || !signedInStill() || opened.value.openedAt > startedAt) {
+						return opened
+					}
+
+					reused = true
+
+					// A reopened copy starts its 24 h over; one whose watch ended is watched again. Not written: open all the same.
+					const renewed = await change(opened.value.id, current => ({
+						openedAt: deps.now(),
+						...(syncsBack(current) && current.state === "idle" && (lives.get(current.id)?.watcher ?? null) === null
+							? { state: "watching" }
+							: {})
+					}))
+
+					return { ok: true as const, value: renewed ?? opened.value }
 				})
 				const tail = run.then(
 					() => undefined,
@@ -1463,21 +1533,28 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 					return UNAUTHENTICATED
 				}
 
-				let entry = result.value
+				const entry = result.value
+				const live = lives.get(entry.id)
+				const unwatched = (live?.watcher ?? null) === null
 
-				// A copy reopened after its watch ended is watched again from now.
-				if (syncsBack(entry) && entry.state === "idle" && (lives.get(entry.id)?.watcher ?? null) === null) {
-					entry = (await change(entry.id, () => ({ state: "watching", openedAt: deps.now() }))) ?? entry
+				// Counted from this open, not the one before it.
+				if (live !== undefined) {
+					live.expiry?.()
+					live.expiry = null
 				}
 
 				watch(entry)
 
-				// A read-only copy made writable: what was edited in it meanwhile goes up now (an unchanged copy needs nothing).
-				if (readOnly.has(entry.id) && syncsBack(entry)) {
+				// Not watched until now (its watch ended, or it was read-only): what was edited in it meanwhile goes up now. An
+				// unchanged copy needs nothing, one that asks waits for the user.
+				if (reused && unwatched && entry.state !== "ask" && syncsBack(entry)) {
 					void check(liveOf(entry))
 				}
 
-				void sweepOnce(userId)
+				// Not while the renewal is not written: the sweep would take the copy just opened.
+				if (deps.now() - entry.openedAt < WATCH_MS) {
+					void sweepOnce(userId)
+				}
 
 				return { ok: true, value: { watching: (lives.get(entry.id)?.watcher ?? null) !== null } }
 			})
@@ -1653,10 +1730,11 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 					return DONE
 				}
 
-				await drop(entry)
+				const undeleted = await drop(entry)
+
 				emitAttention()
 
-				return DONE
+				return undeleted === null ? DONE : failed(nodeTransferCode(undeleted), undeleted)
 			}),
 		subscribe: (page, on) => {
 			if (!on) {

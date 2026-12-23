@@ -39,6 +39,26 @@ describe("resolveOpenCopy", () => {
 		expect(result).toMatchObject({ verdict: "same", uuid: OPENED, name: "a.txt", size: 42, modified: 2, parent: { uuid: PARENT } })
 	})
 
+	test("a head dated before 1970 keeps its signed time; one past what a number holds exactly is cut to that", async () => {
+		const cases: [bigint, number][] = [
+			[-315_622_800_000n, -315_622_800_000],
+			[2n ** 63n - 1n, Number.MAX_SAFE_INTEGER],
+			[-(2n ** 63n), Number.MIN_SAFE_INTEGER]
+		]
+
+		for (const [modified, expected] of cases) {
+			const head = napiFile(OPENED, { stableUuid: STABLE })
+
+			if (head.meta.tag !== "Decoded") {
+				throw new Error("expected decoded metadata")
+			}
+
+			const dated: File = { ...head, meta: { tag: "Decoded", inner: [{ ...head.meta.inner[0], modified }] } }
+
+			expect(await resolveOpenCopy(client(dated), ARGS)).toMatchObject({ verdict: "same", modified: expected })
+		}
+	})
+
 	test("a renamed or moved head is same under its new name and parent", async () => {
 		const sdk = client(napiFile(OPENED, { parent: MOVED_TO, name: "renamed.txt", stableUuid: STABLE }), {
 			[MOVED_TO]: napiDir(MOVED_TO, { parent: PARENT })

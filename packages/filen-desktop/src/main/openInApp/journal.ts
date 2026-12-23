@@ -9,7 +9,7 @@ import { type AtomicFile, codedError, errorCode } from "../atomicFile.ts"
 // entry belongs to the user who opened it and is acted on only while that user is signed in. Read once, served from
 // memory, written only when an entry changes.
 
-// lstat with { bigint: true }: `mtimeNs` is the nanosecond mtime as a decimal string.
+// lstat with { bigint: true }: `mtimeNs` is the nanosecond mtime as a decimal string, negative before 1970.
 export interface CopySnapshot {
 	size: number
 	mtimeNs: string
@@ -64,7 +64,7 @@ export type JournalStatus = "ok" | "corrupt" | "unreadable"
 
 const idSchema = type("0 < string <= 64")
 
-const snapshotSchema = pinned<CopySnapshot>()(type({ size: countSchema, mtimeNs: /^(?:0|[1-9]\d{0,29})$/, "+": "delete" }))
+const snapshotSchema = pinned<CopySnapshot>()(type({ size: countSchema, mtimeNs: /^(?:0|-?[1-9]\d{0,29})$/, "+": "delete" }))
 
 const attentionSchema = pinned<JournalAttention>()(
 	type({

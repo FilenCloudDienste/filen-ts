@@ -1,6 +1,7 @@
 import type { DesktopTransferError, DesktopTransferErrorCode } from "@filen/shared/desktop"
 import { SdkShapeError } from "@filen/shared/sdkShapes"
 import { ERROR_KIND_MAX } from "../shared/nativeProtocol.ts"
+import { nodeTransferCode } from "../shared/nodeErrors.ts"
 import { clip } from "./errors.ts"
 
 // The SDK surface classifyTransfer reads.
@@ -20,18 +21,6 @@ export class TransferCommitError extends Error {
 		super(message)
 		this.code = code
 	}
-}
-
-// Node's codes for a local step the host ran itself (stat, mkdir, link, rename).
-const NODE_CODES: Partial<Record<string, DesktopTransferErrorCode>> = {
-	ENOENT: "localMissing",
-	ENOTDIR: "localMissing",
-	EACCES: "localDenied",
-	EPERM: "localDenied",
-	EROFS: "localDenied",
-	ENOSPC: "localFull",
-	EDQUOT: "localFull",
-	EBUSY: "localInUse"
 }
 
 // The SDK's Io errors carry std::io::Error's text: the OS's description and its code ("(os error 2)"). The codes
@@ -118,9 +107,9 @@ export function classifyTransfer(
 
 	if (!sdk.FilenSdkError.hasInner(error)) {
 		const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined
-		const mapped = typeof code === "string" ? NODE_CODES[code] : undefined
+		const mapped = typeof code === "string" ? nodeTransferCode(code) : "unknown"
 
-		return { code: mapped ?? "unknown", message: clip(error instanceof Error ? error.message : String(error)) }
+		return { code: mapped, message: clip(error instanceof Error ? error.message : String(error)) }
 	}
 
 	const inner = sdk.FilenSdkError.getInner(error)

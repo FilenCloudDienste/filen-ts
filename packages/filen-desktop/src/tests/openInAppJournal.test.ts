@@ -56,6 +56,25 @@ describe("openJournal", () => {
 		expect((await openJournal(file, { warn: vi.fn() })).all()).toEqual([theirs])
 	})
 
+	test("a copy dated before 1970 round-trips; an entry an older version kept as invalid for it is read again", async () => {
+		const opened = { size: 10, mtimeNs: "-315622800000000000" }
+		const old = entry("a", "1", { opened, uploaded: { size: 12, mtimeNs: "-3600000000000" } })
+		const file = memoryFile(stored([old]))
+		const warn = vi.fn()
+		const journal = await openJournal(file, { warn })
+
+		expect(journal.all()).toEqual([old])
+		expect(journal.status()).toBe("ok")
+		expect(journal.sweepAllowed()).toBe(true)
+		expect(warn).not.toHaveBeenCalled()
+
+		for (const mtimeNs of ["-0", "-", "--1", "-01"]) {
+			const invalid = await openJournal(memoryFile(stored([entry("a", "1", { opened: { size: 10, mtimeNs } })])), { warn })
+
+			expect(invalid.status(), mtimeNs).toBe("corrupt")
+		}
+	})
+
 	test("updates queued back to back each see the one before; a missing entry is not written", async () => {
 		const file = memoryFile()
 		const journal = await openJournal(file, { warn: vi.fn() })
