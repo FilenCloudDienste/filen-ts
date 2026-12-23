@@ -508,6 +508,23 @@ describe("open in app: opening a copy", () => {
 		expect(unconfirmedExecutableName(await openCopy(setup().deps, USER, item()))).toBeNull()
 	})
 
+	test("a colon, kept in the local name off Windows, does not hide an executable", async () => {
+		for (const platform of ["darwin", "linux"] as const) {
+			for (const name of ["Report 12:30.command", "notes.txt:run.desktop", "setup.exe:x"]) {
+				const { deps, startDownload, openPath } = setup({ platform })
+
+				expect(unconfirmedExecutableName(await openCopy(deps, USER, item({ name }))), `${platform} ${name}`).toBe(name)
+				expect(startDownload).not.toHaveBeenCalled()
+				expect(openPath).not.toHaveBeenCalled()
+			}
+
+			const plain = setup({ platform })
+
+			expect(valueOf(await openCopy(plain.deps, USER, item({ name: "Report 12:30.pdf" }))).state).toBe("watching")
+			expect(plain.openPath).toHaveBeenCalledTimes(1)
+		}
+	})
+
 	test("a target outside the temp root is refused before any download", async () => {
 		const { deps, startDownload, startStoredDownload } = setup()
 

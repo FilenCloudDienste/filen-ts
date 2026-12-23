@@ -8,12 +8,13 @@ const REQUIRED = [
 	"chm inf xbap jnlp appx msix appxbundle msixbundle diagcab library-ms iso img vhd vhdx py pyw pl rb xll",
 	"vb sct shb shs hlp ins isp prf ops vsmacros cer crt",
 	"accdb accde accda accdr accdt mdb mde ade adp mda mdn mdt mdw mdz",
-	"website msu appinstaller rdp vsix searchconnector-ms ppkg pyz pyzw",
+	"website msu appinstaller rdp vsix searchconnector-ms ppkg pyc pyo pyz pyzw rbw ahk",
 	"ps2xml psc2 msh1xml msh2xml bas cnt der hpj its mad maf mag mam maq mar mas mat mau mav maw xnk vsw plg prg pcd",
 	// macOS
 	"app command pkg dmg tool terminal workflow action mpkg fileloc inetloc webloc scpt scptd applescript mobileconfig",
+	"udif sparseimage asif cdr dvdr toast",
 	// Linux
-	"appimage sh desktop run bin deb rpm snap flatpakref bash zsh fish csh ksh"
+	"appimage sh desktop run bin deb rpm snap flatpak flatpakref bash zsh fish csh ksh"
 ].flatMap(line => line.split(" "))
 
 describe("isExecutableName", () => {
@@ -55,13 +56,19 @@ describe("isExecutableName", () => {
 
 		expect(isExecutableName(`a${run}b`)).toBe(false)
 		expect(isExecutableName(`setup.exe${run}`)).toBe(true)
+		expect(isExecutableName(`a${run}b:c${run}d`)).toBe(false)
+		expect(isExecutableName(`a${run}:setup.exe${run}`)).toBe(true)
 		expect(performance.now() - started).toBeLessThan(1000)
 	})
 
-	it("reads an NTFS stream name as the file it names", () => {
+	it("reads a name with a colon both as an NTFS stream and as a plain name", () => {
 		expect(isExecutableName("setup.exe:x")).toBe(true)
 		expect(isExecutableName("setup.exe::$DATA")).toBe(true)
 		expect(isExecutableName("setup.exe. :x")).toBe(true)
-		expect(isExecutableName("notes.txt:evil.exe")).toBe(false)
+		expect(isExecutableName("notes.txt:evil.exe")).toBe(true)
+		expect(isExecutableName("Report 12:30.command")).toBe(true)
+		expect(isExecutableName("Report 12:30:15.sh. ")).toBe(true)
+		expect(isExecutableName("Report 12:30.pdf")).toBe(false)
+		expect(isExecutableName("a:b")).toBe(false)
 	})
 })

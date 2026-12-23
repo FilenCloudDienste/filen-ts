@@ -61,8 +61,13 @@ export const EXECUTABLE_EXTENSIONS: ReadonlySet<string> = new Set([
 	"xll",
 	"py",
 	"pyw",
+	"pyc",
+	"pyo",
 	"pl",
 	"rb",
+	"rbw",
+	// AutoHotkey
+	"ahk",
 	// Internet shortcuts, update and app installers, remote desktop connections, VS extensions, search connectors and
 	// provisioning packages
 	"website",
@@ -138,6 +143,13 @@ export const EXECUTABLE_EXTENSIONS: ReadonlySet<string> = new Set([
 	"pkg",
 	"mpkg",
 	"dmg",
+	// The other disk images DiskImageMounter opens
+	"udif",
+	"sparseimage",
+	"asif",
+	"cdr",
+	"dvdr",
+	"toast",
 	"fileloc",
 	"inetloc",
 	"webloc",
@@ -155,6 +167,7 @@ export const EXECUTABLE_EXTENSIONS: ReadonlySet<string> = new Set([
 	"deb",
 	"rpm",
 	"snap",
+	"flatpak",
 	"flatpakref",
 	"sh",
 	"bash",
@@ -164,15 +177,20 @@ export const EXECUTABLE_EXTENSIONS: ReadonlySet<string> = new Set([
 	"ksh"
 ])
 
-// Whether `name` is executable by its last extension, case-insensitively, as Windows reads the name: an NTFS stream
-// suffix (from the first ":", as in "setup.exe::$DATA") is dropped, then trailing dots and spaces ("setup.exe. " runs
-// as "setup.exe").
-export function isExecutableName(name: string): boolean {
-	const colon = name.indexOf(":")
-	let end = colon === -1 ? name.length : colon
-
+// Whether the last extension of `name` up to `end` is listed, without trailing dots and spaces, which Windows drops
+// ("setup.exe. " runs as "setup.exe").
+function hasExecutableExtension(name: string, end: number): boolean {
 	// A backward scan: an end-anchored regex retries from every start of a long dot or space run, quadratic in its length.
 	while (end > 0 && (name[end - 1] === "." || name[end - 1] === " ")) end--
 
 	return EXECUTABLE_EXTENSIONS.has(extensionOf(name.slice(0, end)))
+}
+
+// Whether `name` is executable by its last extension, case-insensitively. A name with a ":" is read both ways: whole, as
+// macOS and Linux do ("Report 12:30.command"), and up to the first ":", as Windows does, where the rest names an NTFS
+// stream ("setup.exe::$DATA").
+export function isExecutableName(name: string): boolean {
+	const colon = name.indexOf(":")
+
+	return hasExecutableExtension(name, name.length) || (colon !== -1 && hasExecutableExtension(name, colon))
 }
