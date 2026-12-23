@@ -7,16 +7,19 @@ import { SvgAst, parse, type JsxAST } from "react-native-svg"
 import useFileTextQuery from "@/queries/useFileText.query"
 import { type GalleryItemTagged, galleryItemKey } from "@/components/drivePreview/gallery"
 import { galleryItemFileSource } from "@/components/drivePreview/galleryRenderName"
+import { derivedViewBox, prepareSvgTree } from "@/components/drivePreview/svgTree"
 import UnavailableOfflineNotice from "@/components/drivePreview/unavailableOfflineNotice"
 import { isUnavailableOffline } from "@/components/drivePreview/previewAvailability"
 import useIsOnline from "@/hooks/useIsOnline"
 
 // Coarse cap on SVG source length (UTF-16 code units of the decoded document, not exact bytes)
-// before we hand it to react-native-svg. Unlike the native androidsvg path this can't take the
-// process down — a bad parse is caught JS-side — but a pathologically large document could still
-// stall the JS thread while parsing, so oversized input shows the error state instead. ~8M units
-// clears any real icon / illustration while rejecting obvious abuse.
+// before we hand it to react-native-svg. A bad parse is caught JS-side, but a pathologically large
+// document could still stall the JS thread while parsing, so oversized input shows the error state
+// instead. ~8M units clears any real icon / illustration while rejecting obvious abuse.
 const MAX_SVG_SOURCE_LENGTH = 8 * 1024 * 1024
+
+// One UTF-16 code unit is at most three bytes of UTF-8, so a larger file always decodes past the cap.
+const MAX_SVG_SOURCE_BYTES = 3 * MAX_SVG_SOURCE_LENGTH
 
 // Guards the rarer failure mode: react-native-svg PARSES fine but throws while reconciling the
 // resulting tree into native elements (parse errors are caught by the parse below, reconcile errors
@@ -57,7 +60,11 @@ const PreviewSvg = ({
 	const dimensions = useWindowDimensions()
 	const isOnline = useIsOnline()
 
-	const fileTextQuery = useFileTextQuery(galleryItemFileSource(item))
+	// A drive file its size already refuses is never fetched.
+	const declaredTooLarge = item.type === "drive" && Number(item.data.data.decryptedMeta?.size ?? 0) > MAX_SVG_SOURCE_BYTES
+	const fileTextQuery = useFileTextQuery(galleryItemFileSource(item), {
+		enabled: !declaredTooLarge
+	})
 
 	const xml = fileTextQuery.status === "success" ? fileTextQuery.data : null
 	const tooLarge = xml !== null && xml.length > MAX_SVG_SOURCE_LENGTH
@@ -79,7 +86,7 @@ const PreviewSvg = ({
 			// parses to null WITHOUT throwing, which would render an empty tree (silent blank).
 			// Treat a null root as a failure so it shows the error overlay too; parse() returns
 			// non-null for any document that actually has an <svg> root.
-			const ast = parse(xml)
+			const ast = parse(xml, prepareSvgTree)
 
 			return { ast, failed: ast === null }
 		} catch {
@@ -88,6 +95,7 @@ const PreviewSvg = ({
 	}, [xml, tooLarge])
 
 	const parseFailed = parsed.failed
+	const viewBox = derivedViewBox(parsed.ast?.props)
 
 	// Latched when react-native-svg throws while reconciling this specific (parseable) source.
 	// Keyed to the source string so a recycled cell re-attempts its new item.
@@ -103,14 +111,11 @@ const PreviewSvg = ({
 		return <UnavailableOfflineNotice />
 	}
 
+	const fetchFailed = fileTextQuery.status === "error"
+
+	// A refused file's query never starts, so it stays without a document.
 	const status: "loading" | "loaded" | "error" =
-		fileTextQuery.status === "error"
-			? "error"
-			: xml === null
-				? "loading"
-				: tooLarge || parseFailed || renderFailed
-					? "error"
-					: "loaded"
+		fetchFailed || declaredTooLarge || tooLarge || parseFailed || renderFailed ? "error" : xml === null ? "loading" : "loaded"
 
 	// Renders straight into galleryItem's window-sized cell, which the overlay's absolute inset-0 resolves against.
 	return (
@@ -141,13 +146,19 @@ const PreviewSvg = ({
 							override={{
 								width: dimensions.width,
 								height: dimensions.height,
-								preserveAspectRatio: "xMidYMid meet"
+								preserveAspectRatio: "xMidYMid meet",
+								...(viewBox === undefined ? {} : { viewBox })
 							}}
 						/>
 					</SvgRenderBoundary>
 				) : null}
 			</ZoomableView>
-			{status !== "loaded" ? <PreviewLoadingOverlay status={status === "error" ? "error" : "loading"} /> : null}
+			{status !== "loaded" ? (
+				<PreviewLoadingOverlay
+					status={status}
+					onRetry={fetchFailed ? () => fileTextQuery.refetch() : undefined}
+				/>
+			) : null}
 		</>
 	)
 }

@@ -23,8 +23,14 @@ export async function fetchData(
 	return Buffer.from(await file.bytes()).toString("utf8")
 }
 
-export function useFileTextQuery(params: UseFileTextQueryParams): UseQueryResult<Awaited<ReturnType<typeof fetchData>>, Error> {
+export function useFileTextQuery(
+	params: UseFileTextQueryParams,
+	options?: {
+		enabled?: boolean
+	}
+): UseQueryResult<Awaited<ReturnType<typeof fetchData>>, Error> {
 	const query = useQuery<Awaited<ReturnType<typeof fetchData>>, Error>({
+		enabled: options?.enabled ?? true,
 		// File contents can be MB-sized; evict immediately when the last subscriber unmounts. fileCache backs us on disk, so refetch is cheap.
 		gcTime: 0,
 		// Key off identity only (fileSourceKey strips the by-value item).

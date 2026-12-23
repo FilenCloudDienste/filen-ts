@@ -1,8 +1,11 @@
 import { vi, describe, it, expect, beforeEach } from "vitest"
 
-const { mockResolveFile } = vi.hoisted(() => ({
-	mockResolveFile: vi.fn()
+const { mockResolveFile, mockUseQuery } = vi.hoisted(() => ({
+	mockResolveFile: vi.fn(),
+	mockUseQuery: vi.fn()
 }))
+
+vi.mock("@tanstack/react-query", () => ({ useQuery: mockUseQuery }))
 
 vi.mock("react-native-quick-crypto", async () => await import("@/tests/mocks/reactNativeQuickCrypto"))
 
@@ -11,10 +14,11 @@ vi.mock("@filen/shared", async () => await import("@/tests/mocks/filenShared"))
 vi.mock("@filen/sdk-rs", async () => await import("@/tests/mocks/sdkRs"))
 
 vi.mock("@/queries/fileSource", () => ({
-	resolveFile: mockResolveFile
+	resolveFile: mockResolveFile,
+	fileSourceKey: (source: unknown) => source
 }))
 
-import { fetchData } from "@/queries/useFileText.query"
+import { fetchData, useFileTextQuery } from "@/queries/useFileText.query"
 import { type UseFileTextQueryParams } from "@/queries/useFileText.query"
 
 /** Create a minimal File-like object whose bytes() resolves to the given content. */
@@ -107,5 +111,16 @@ describe("fetchData (useFileText.query)", () => {
 		await fetchData(params)
 
 		expect(fileLike.bytes).toHaveBeenCalledOnce()
+	})
+})
+
+describe("useFileTextQuery", () => {
+	const params: UseFileTextQueryParams = { type: "drive", data: { uuid: "some-uuid" } }
+
+	it("fetches unless the caller disables it", () => {
+		useFileTextQuery(params)
+		useFileTextQuery(params, { enabled: false })
+
+		expect(mockUseQuery.mock.calls.map(([options]) => options.enabled)).toEqual([true, false])
 	})
 })

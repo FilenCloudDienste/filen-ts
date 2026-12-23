@@ -51,7 +51,7 @@ function attribute(attributes: string, name: string): string | undefined {
 }
 
 // A plain or px length; percentages and relative units say nothing about the drawing's own extent.
-function absoluteLength(value: string | undefined): number | undefined {
+export function absoluteLength(value: string | undefined): number | undefined {
 	if (value === undefined) {
 		return undefined
 	}
@@ -62,7 +62,7 @@ function absoluteLength(value: string | undefined): number | undefined {
 	return Number.isFinite(length) && length > 0 ? length : undefined
 }
 
-function viewBoxSize(value: string | undefined): { width: number; height: number } | undefined {
+export function viewBoxSize(value: string | undefined): { width: number; height: number } | undefined {
 	const parts = value
 		?.trim()
 		.split(/[\s,]+/)
