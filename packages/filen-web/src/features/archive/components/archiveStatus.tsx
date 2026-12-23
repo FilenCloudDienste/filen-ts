@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react"
+import { useEffect, useState, type ReactNode, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
 import { HourglassIcon, InfoIcon, LockIcon, TriangleAlertIcon } from "lucide-react"
 import { cn, formatBytes, formatBytesPerSecond, formatSecondsToMediaClock } from "@filen/shared"
@@ -134,6 +134,43 @@ export function ArchiveReading({ phase, wholeArchive, onStop }: ArchiveReadingPr
 	)
 }
 
+// An entry holding an archive is asked how it reads before it opens.
+export function ArchiveEntering({
+	name,
+	cancelRef,
+	onCancel
+}: {
+	name: string
+	cancelRef: RefObject<HTMLButtonElement | null>
+	onCancel: () => void
+}) {
+	const { t } = useTranslation(["preview", "common"])
+
+	return (
+		<Banner
+			tone="info"
+			icon={
+				<Spinner
+					aria-hidden="true"
+					className="size-4 text-muted-foreground"
+				/>
+			}
+			action={
+				<Button
+					ref={cancelRef}
+					variant="outline"
+					size="xs"
+					onClick={onCancel}
+				>
+					{t("common:cancel")}
+				</Button>
+			}
+		>
+			<p className="truncate">{t("previewArchiveReadingMember", { name })}</p>
+		</Banner>
+	)
+}
+
 export interface ArchiveStatusProps {
 	phase: ListingPhase
 	summary: ListSummary | null
@@ -143,11 +180,13 @@ export interface ArchiveStatusProps {
 	onEnterPassword: () => void
 	// Stops a password check.
 	onCancelCheck: () => void
+	// Announced with its own banners.
+	children?: ReactNode
 }
 
 // What the list above it can't say: a stopped or failed listing, an encrypted part, entries that never
 // reached the page, duplicate paths.
-export function ArchiveStatus({ phase, summary, entries, onListAgain, onEnterPassword, onCancelCheck }: ArchiveStatusProps) {
+export function ArchiveStatus({ phase, summary, entries, onListAgain, onEnterPassword, onCancelCheck, children }: ArchiveStatusProps) {
 	const { t } = useTranslation(["preview", "common"])
 	const failureKey = phase.type === "failed" ? failureLabelKey(phase.error) : null
 	const duplicates = summary?.duplicates ?? null
@@ -161,6 +200,7 @@ export function ArchiveStatus({ phase, summary, entries, onListAgain, onEnterPas
 				aria-live="polite"
 				className="contents"
 			>
+				{children}
 				{phase.type === "stopped" ? (
 					<Banner
 						tone="info"

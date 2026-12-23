@@ -4,7 +4,7 @@ import { LONG_PRESS_DELAY_MS } from "@/lib/useTouchLongPress"
 
 // A finger landing, as a browser reports it: a touch pointerdown, then the touchstart Base UI's own
 // long-press runs off.
-function touchDown(target: Element): void {
+export function touchDown(target: Element): void {
 	fireEvent.pointerDown(target, { pointerType: "touch", pointerId: 1, isPrimary: true, clientX: 5, clientY: 5, button: 0 })
 	fireEvent.touchStart(target, { touches: [{ clientX: 5, clientY: 5 }] })
 }

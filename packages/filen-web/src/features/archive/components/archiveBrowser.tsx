@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useId, useRef, useState, type MouseEvent, type ReactNode } from "react"
+import { useEffect, useEffectEvent, useId, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
 import { formatBytes } from "@filen/shared"
 import { isImeKeydown, matchesCombo } from "@filen/shared/keymap"
@@ -8,6 +8,7 @@ import { bindingOf } from "@/lib/keymap/bindingOf"
 import { ARCHIVE_ACTIONS } from "@/features/archive/lib/keymap"
 import type { DriveItem } from "@/features/drive/lib/item"
 import type { DriveVariant } from "@/features/drive/lib/preferences"
+import { touchTapIntent } from "@/features/drive/lib/listbox"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { useIsOnline } from "@/lib/useIsOnline"
 import { usePreviewDownloadable } from "@/features/preview/lib/accessMode"
@@ -67,7 +68,7 @@ import {
 import { useArchiveListing } from "@/features/archive/components/useArchiveListing"
 import { useArchiveSearch } from "@/features/archive/components/useArchiveSearch"
 import { ArchiveGate } from "@/features/archive/components/archiveGate"
-import { ArchiveReading, ArchiveStatus, ArchiveWaiting, Delayed } from "@/features/archive/components/archiveStatus"
+import { ArchiveEntering, ArchiveReading, ArchiveStatus, ArchiveWaiting, Delayed } from "@/features/archive/components/archiveStatus"
 import { ArchiveToolbar, type OuterCrumb } from "@/features/archive/components/archiveToolbar"
 import { ArchiveEntryList } from "@/features/archive/components/archiveEntryList"
 import { ArchiveFooter } from "@/features/archive/components/archiveFooter"
@@ -94,6 +95,8 @@ interface PendingExtract {
 
 interface LinkTargetsAsk extends PendingExtract {
 	resolved: Extract<ResolvedSelection, { kind: "entries" }>
+	// What was asked to extract: the browser's selection, or a row's own.
+	from: Selection
 	// The directory holding the base and every target outside it.
 	common: number
 	// The selection without those links; null when nothing would be left to extract.
@@ -238,22 +241,11 @@ export function ArchiveSourceBrowser({ source, deps, extractable }: ArchiveSourc
 	)
 }
 
-interface InnerLevelFrameProps {
-	outer: readonly OuterCrumb[]
-	rootName: string
-	active: boolean
-	onLeave: () => void
-	children: ReactNode
-}
-
-// An inner archive while no list is shown (its gate, password, wait, failure): the outer crumbs stay, and Escape (or the
-// back key) leaves it as the list's would, instead of closing the overlay. Heard at the document before the overlay's
-// dismissal, for a key pressed in the frame and for one nothing shown holds (focus on the overlay or the page, or left on
-// the hidden outer list it was entered from); a key in a dialog or menu over it (the password prompt's Escape, which
-// only dismisses that prompt) is not its own.
-function InnerLevelFrame({ outer, rootName, active, onLeave, children }: InnerLevelFrameProps) {
+// Escape (or the back key) while `active`, for a frame it goes back from instead of closing the overlay. Heard at the
+// document before the overlay's dismissal, for a key pressed in the frame and for one nothing shown holds (focus on the
+// overlay or the page, or left on the hidden outer list); a key in a dialog or menu over it is not its own.
+function useBackKey(frameRef: RefObject<HTMLElement | null>, active: boolean, onBack: () => void): void {
 	const bindings = useBindings()
-	const frameRef = useRef<HTMLDivElement>(null)
 
 	const handleDocumentKey = useEffectEvent((event: KeyboardEvent) => {
 		const frame = frameRef.current
@@ -280,7 +272,7 @@ function InnerLevelFrame({ outer, rootName, active, onLeave, children }: InnerLe
 		event.stopPropagation()
 
 		if (!event.repeat) {
-			onLeave()
+			onBack()
 		}
 	})
 
@@ -299,6 +291,22 @@ function InnerLevelFrame({ outer, rootName, active, onLeave, children }: InnerLe
 			document.removeEventListener("keydown", listener, true)
 		}
 	}, [active])
+}
+
+interface InnerLevelFrameProps {
+	outer: readonly OuterCrumb[]
+	rootName: string
+	active: boolean
+	onLeave: () => void
+	children: ReactNode
+}
+
+// An inner archive while no list is shown (its gate, password, wait, failure): the outer crumbs stay, and Escape (or the
+// back key) leaves it as the list's would. The password prompt's Escape only dismisses that prompt.
+function InnerLevelFrame({ outer, rootName, active, onLeave, children }: InnerLevelFrameProps) {
+	const frameRef = useRef<HTMLDivElement>(null)
+
+	useBackKey(frameRef, active, onLeave)
 
 	return (
 		<div
@@ -342,6 +350,7 @@ function ArchiveLevelBrowser({ source, deps, extractable, active, outer, revisit
 	// A public link that allows no downloads can still be browsed, but nothing leaves it.
 	const downloadable = usePreviewDownloadable()
 	const listId = useId()
+	const browserRef = useRef<HTMLDivElement>(null)
 	const searchBoxRef = useRef<HTMLDivElement>(null)
 	const listing = useArchiveListing(source, deps)
 	const { snapshot } = listing
@@ -376,6 +385,12 @@ function ArchiveLevelBrowser({ source, deps, extractable, active, outer, revisit
 			onEnter(inner, path, how)
 		}
 	})
+	const enteringCancelRef = useRef<HTMLButtonElement>(null)
+	// Focus goes back to the list from the banner's button, which goes with it; the list stays where it is scrolled to.
+	const cancelEntering = (): void => {
+		entries.cancelEntering()
+		browserRef.current?.querySelector<HTMLElement>('[role="listbox"]')?.focus({ preventScroll: true })
+	}
 	// Ends the wait for a password check that an extract is waiting on.
 	const pendingCheck = useRef<(() => void) | null>(null)
 	// The last marquee step: the rows it covered and the selection that made.
@@ -410,6 +425,13 @@ function ArchiveLevelBrowser({ source, deps, extractable, active, outer, revisit
 		setQuery("")
 		setPicked({ store, selection: EMPTY_SELECTION })
 		setFocusKey(focusKey + 1)
+
+		// The cursor is on the archive's row, which another directory doesn't show (one entered from a search match lies
+		// below the directory searched).
+		if (cursor === null || isDirRef(cursor.ref) || store.dirPath(store.parent(cursor.ref)) !== revisit.dirPath) {
+			setCursor(null)
+			setAnchor(null)
+		}
 	}
 
 	// Shown again after an archive it holds: focus goes back to its list, the cursor on that archive's row.
@@ -456,9 +478,35 @@ function ArchiveLevelBrowser({ source, deps, extractable, active, outer, revisit
 		enteredCheck()
 	}, [phase.type])
 
-	// The last marquee step's rows read the store they were built from.
+	const rememberRevisit = useEffectEvent(() => {
+		if (revisit !== null) {
+			listing.session()?.rememberDirPath(revisit.dirPath)
+		}
+	})
+
 	useEffect(() => {
+		rememberRevisit()
+	}, [revisit])
+
+	// The key back from an inner archive's question ends it before anything else it would do. Focus elsewhere than on its
+	// banner (typing in the search box) stays there.
+	useBackKey(browserRef, active && entries.entering !== null, () => {
+		if (document.activeElement === enteringCancelRef.current) {
+			cancelEntering()
+		} else {
+			entries.cancelEntering()
+		}
+	})
+
+	const handleStoreReplaced = useEffectEvent(() => {
+		// The last marquee step's rows read the store they were built from.
 		marqueeStep.current = null
+		// Asked of an entry of the store replaced, whose slot is another one's in this.
+		entries.cancelEntering()
+	})
+
+	useEffect(() => {
+		handleStoreReplaced()
 	}, [store])
 
 	const dir = dirOfPath(snapshot, path)
@@ -507,6 +555,7 @@ function ArchiveLevelBrowser({ source, deps, extractable, active, outer, revisit
 	function navigate(target: number, focus: RowRef | null): void {
 		const nextPath = store.dirPath(target)
 
+		entries.cancelEntering()
 		setPath(nextPath)
 		listing.session()?.rememberDirPath(nextPath)
 		select(EMPTY_SELECTION)
@@ -546,21 +595,41 @@ function ArchiveLevelBrowser({ source, deps, extractable, active, outer, revisit
 		return result
 	}
 
-	function toggleAt(index: number): void {
-		if (index < 0) {
-			return
-		}
-
-		const ref = rows.at(index)
-
+	// By the row pressed, not where it was: a listing still streaming merges rows in above it, also while a touch is held.
+	function toggleRow(index: number, ref: RowRef): void {
 		select(toggle(store, selection, ref))
 		placeCursor({ ref, index }, true)
 	}
 
+	// As Enter does: a directory opens, a file previews or is saved, and one that does neither is toggled.
+	function openOrToggle(index: number, ref: RowRef): void {
+		if (isDirRef(ref)) {
+			navigate(dirOfRef(ref), null)
+		} else if (!entries.activate({ store, slot: ref })) {
+			toggleRow(index, ref)
+		}
+	}
+
 	// Like the drive listing: a click selects only that row (or clears it when it was all there was),
-	// mod-click toggles, shift-click selects the range from the anchor.
-	function handlePointer(index: number, ref: RowRef, event: MouseEvent<HTMLDivElement>): void {
+	// mod-click toggles, shift-click selects the range from the anchor. A touch tap opens, or toggles once
+	// something is selected.
+	function handlePointer(index: number, ref: RowRef, event: MouseEvent<HTMLDivElement>, pointerType: string): void {
 		const position = { ref, index }
+		// By what is selected, not by its rules: unticking every row of a selected directory leaves some.
+		const tap = touchTapIntent(pointerType, event, headerCheck(snapshot, selection, dir, null) === "off" ? 0 : 1)
+
+		if (tap === "toggle") {
+			toggleRow(index, ref)
+
+			return
+		}
+
+		if (tap === "open") {
+			placeCursor(position, true)
+			openOrToggle(index, ref)
+
+			return
+		}
 
 		if (event.shiftKey) {
 			const anchorIndex = anchorIndexNow()
@@ -674,6 +743,7 @@ function ArchiveLevelBrowser({ source, deps, extractable, active, outer, revisit
 					target,
 					resolved,
 					baseDir,
+					from,
 					common: commonBaseDir(store, baseDir, resolved.outsideBase),
 					leaveOut: rest.kind === "entries" && rest.indexes.length === 0 ? null : leaveOut
 				})
@@ -701,8 +771,13 @@ function ArchiveLevelBrowser({ source, deps, extractable, active, outer, revisit
 
 		switch (action.type) {
 			case "open":
+				// Closed again, the list comes back to its row.
+				placeCursor({ ref: slot, index: -1 }, true)
+				entries.request(entry, "open")
+
+				break
 			case "download":
-				entries.request(entry, action.type)
+				entries.request(entry, "download")
 
 				break
 			case "extract":
@@ -733,7 +808,7 @@ function ArchiveLevelBrowser({ source, deps, extractable, active, outer, revisit
 	// the cursor there, as a click would) before its menu opens.
 	function openRowMenu(index: number, ref: RowRef): RowMenu | null {
 		const next = rowMenuSelection(store, selection, ref)
-		const menu = rowMenuOf(store, next, ref)
+		const menu = rowMenuOf(store, next, ref, searchRefs === null ? dir : null)
 
 		if (menu !== null) {
 			select(next)
@@ -768,7 +843,7 @@ function ArchiveLevelBrowser({ source, deps, extractable, active, outer, revisit
 
 	function extractFromCommon(ask: LinkTargetsAsk): void {
 		setLinkAsk(null)
-		proceed({ target: ask.target, resolved: resolveAt(selection, ask.common), baseDir: ask.common })
+		proceed({ target: ask.target, resolved: resolveAt(ask.from, ask.common), baseDir: ask.common })
 	}
 
 	function handleKeyAction(action: BrowserListKeyAction, pageSize: number): number | null {
@@ -795,22 +870,16 @@ function ArchiveLevelBrowser({ source, deps, extractable, active, outer, revisit
 				return next
 			}
 			case "open": {
-				if (cursorIndex < 0) {
-					return null
-				}
-
-				const ref = rows.at(cursorIndex)
-
-				if (isDirRef(ref)) {
-					navigate(dirOfRef(ref), null)
-				} else if (!entries.activate({ store, slot: ref })) {
-					toggleAt(cursorIndex)
+				if (cursorIndex >= 0) {
+					openOrToggle(cursorIndex, rows.at(cursorIndex))
 				}
 
 				return null
 			}
 			case "toggle":
-				toggleAt(cursorIndex)
+				if (cursorIndex >= 0) {
+					toggleRow(cursorIndex, rows.at(cursorIndex))
+				}
 
 				return null
 			case "parent":
@@ -1059,7 +1128,10 @@ function ArchiveLevelBrowser({ source, deps, extractable, active, outer, revisit
 		)
 
 	return (
-		<div className="flex size-full flex-col">
+		<div
+			ref={browserRef}
+			className="flex size-full flex-col"
+		>
 			<ArchiveToolbar
 				outer={outer}
 				rootName={source.name}
@@ -1095,7 +1167,20 @@ function ArchiveLevelBrowser({ source, deps, extractable, active, outer, revisit
 					setPasswordAsk({ wrong: summary?.password === "wrong", extract: null })
 				}}
 				onCancelCheck={cancelCheck}
-			/>
+			>
+				{entries.entering === null ? null : (
+					<Delayed
+						key={entries.entering.slot}
+						ms={ARCHIVE_SPINNER_DELAY_MS}
+					>
+						<ArchiveEntering
+							name={entries.entering.store.name(entries.entering.slot)}
+							cancelRef={enteringCancelRef}
+							onCancel={cancelEntering}
+						/>
+					</Delayed>
+				)}
+			</ArchiveStatus>
 			{searchRefs !== null && search.shown?.truncated === true ? (
 				<p className="shrink-0 border-b border-border px-3 py-1.5 text-xs text-muted-foreground">
 					{t("previewArchiveSearchTruncated", { count: SEARCH_CAP })}
@@ -1123,7 +1208,7 @@ function ArchiveLevelBrowser({ source, deps, extractable, active, outer, revisit
 					onKeyAction={handleKeyAction}
 					onPointer={handlePointer}
 					onOpen={handleOpen}
-					onCheck={toggleAt}
+					onCheck={toggleRow}
 					onSelect={select}
 					onMarquee={coverMarquee}
 					onCursor={index => {

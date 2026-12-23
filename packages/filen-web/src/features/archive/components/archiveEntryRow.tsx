@@ -16,6 +16,7 @@ import type { RowCheck } from "@/features/archive/lib/selection"
 import type { RowRef } from "@/features/archive/lib/sortedChildren"
 import { ArchiveEntryMenuContent } from "@/features/archive/components/archiveEntryMenu"
 import { MARQUEE_SKIP_PROPS } from "@/features/drive/hooks/useMarqueeSelection"
+import { useTouchLongPress } from "@/lib/useTouchLongPress"
 import { RowMenuTrigger } from "@/components/rowMenuTrigger"
 import { DropdownMenu } from "@/components/ui/dropdown-menu"
 
@@ -48,7 +49,7 @@ export interface ArchiveEntryRowProps {
 	parentPath: string | null
 	// A file to extract, which the ⋯ menu offers to open, save or extract.
 	menu: boolean
-	onPointer: (index: number, ref: RowRef, event: MouseEvent<HTMLDivElement>) => void
+	onPointer: (index: number, ref: RowRef, event: MouseEvent<HTMLDivElement>, pointerType: string) => void
 	onOpen: (ref: RowRef) => void
 	onCheck: (index: number, ref: RowRef) => void
 }
@@ -156,6 +157,12 @@ export function ArchiveEntryRow({
 	onCheck
 }: ArchiveEntryRowProps) {
 	const { t } = useTranslation(["preview", "drive"])
+	// A held touch selects, as in drive; the list's context menu stays mouse-only.
+	const press = useTouchLongPress<HTMLDivElement>({
+		onLongPress: () => {
+			onCheck(index, rowRef)
+		}
+	})
 	const skipped = skipLabel !== null
 	const sizeLabel = kind === "dir" ? t("previewArchiveDirItems", { count: childCount }) : size < 0 ? "" : formatBytes(size)
 	const dateLabel = Number.isNaN(modified) ? "" : formatShortDate(modified)
@@ -193,11 +200,15 @@ export function ArchiveEntryRow({
 				// The listbox holds focus; its cursor row shows it.
 				cursor && "group-focus:ring-2 group-focus:ring-ring/50 group-focus:ring-inset"
 			)}
+			{...press.handlers}
 			onClick={event => {
-				onPointer(index, rowRef, event)
+				onPointer(index, rowRef, event, press.pointerType(event))
 			}}
-			onDoubleClick={() => {
-				onOpen(rowRef)
+			// A touch tap already opened it.
+			onDoubleClick={event => {
+				if (press.pointerType(event) !== "touch") {
+					onOpen(rowRef)
+				}
 			}}
 		>
 			<span

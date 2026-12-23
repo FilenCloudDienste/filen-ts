@@ -58,6 +58,10 @@ export interface EntryActions {
 	// A double-click or Enter on a file: opened when it previews, else saved; false when neither applies.
 	activate: (target: EntryTarget) => boolean
 	offers: (target: EntryTarget) => EntryOffers
+	// The entry holding an archive whose access question still runs: a tar's can read the whole archive again. Opening
+	// another entry cancels it.
+	entering: EntryTarget | null
+	cancelEntering: () => void
 	// The cost confirms (a solid block's, an inner archive's inflate) and the password prompt of a download.
 	dialogs: ReactNode
 }
@@ -99,15 +103,21 @@ export function useEntryActions({ source, session, downloadable, isOnline, onEnt
 	const [passwordAsk, setPasswordAsk] = useState<(EntryTarget & { wrong: boolean; enter?: boolean }) | null>(null)
 	// An inner archive in a seekable entry above NESTED_INFLATE_CONFIRM_BYTES, waiting for its inflate to be confirmed.
 	const [inflateAsk, setInflateAsk] = useState<InflateAsk | null>(null)
-	// The access question of the inner archive asked last: a newer one, or the browser going, cancels it.
-	const entering = useRef<AbortController | null>(null)
+	const [entering, setEntering] = useState<EntryTarget | null>(null)
+	// That question's, aborted by whatever supersedes it, or the browser going.
+	const question = useRef<AbortController | null>(null)
 
 	useEffect(
 		() => () => {
-			entering.current?.abort()
+			question.current?.abort()
 		},
 		[]
 	)
+
+	function cancelEntering(): void {
+		question.current?.abort()
+		setEntering(null)
+	}
 
 	// An archive held in the entry, opened in this one's place (`enter`), or an iWork document previewed through a
 	// reader of its own (`enter` too); one too deep to (`tooDeep`, past MAX_NESTED_DEPTH) says why rather than be saved.
@@ -174,13 +184,16 @@ export function useEntryActions({ source, session, downloadable, isOnline, onEnt
 		}
 		const controller = new AbortController()
 
-		entering.current?.abort()
-		entering.current = controller
+		question.current?.abort()
+		question.current = controller
+		setEntering({ store: target.store, slot: target.slot })
 		void entryAccessOf(source, password, target.store.index(target.slot), controller.signal).then(
 			access => {
 				if (controller.signal.aborted) {
 					return
 				}
+
+				setEntering(null)
 
 				const opening = nestedOpening(access, inner.size)
 
@@ -196,6 +209,7 @@ export function useEntryActions({ source, session, downloadable, isOnline, onEnt
 			},
 			(e: unknown) => {
 				if (!controller.signal.aborted) {
+					setEntering(null)
 					toast.error(errorLabel(asErrorDTO(e)))
 				}
 			}
@@ -296,6 +310,15 @@ export function useEntryActions({ source, session, downloadable, isOnline, onEnt
 			toast.error(t("previewArchiveEntryDownloadUnsupported"))
 
 			return
+		}
+
+		if (intent === "open") {
+			// Asked for again, its question goes on.
+			if (entering?.store === target.store && entering.slot === target.slot) {
+				return
+			}
+
+			cancelEntering()
 		}
 
 		// A solid block above SOLID_BLOCK_READ_MAX_BYTES: no cost covers reading it from here. Opened, its card offers the extract.
@@ -453,6 +476,8 @@ export function useEntryActions({ source, session, downloadable, isOnline, onEnt
 		request,
 		activate,
 		offers,
+		entering,
+		cancelEntering,
 		dialogs
 	}
 }

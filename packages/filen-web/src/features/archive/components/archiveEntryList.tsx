@@ -65,7 +65,7 @@ export interface ArchiveEntryListProps {
 	onHeaderCheck: () => void
 	// The cursor's new index, which the list scrolls to; null when it didn't move.
 	onKeyAction: (action: BrowserListKeyAction, pageSize: number) => number | null
-	onPointer: (index: number, ref: RowRef, event: MouseEvent<HTMLDivElement>) => void
+	onPointer: (index: number, ref: RowRef, event: MouseEvent<HTMLDivElement>, pointerType: string) => void
 	onOpen: (ref: RowRef) => void
 	onCheck: (index: number, ref: RowRef) => void
 	onSelect: (next: Selection) => void
@@ -173,8 +173,8 @@ export function ArchiveEntryList({
 	const menuHost = useContext(EntryMenuContext)
 	// What the open context menu offers; set as it opens.
 	const [rowMenu, setRowMenu] = useState<RowMenu | null>(null)
-	const handlePointer = (index: number, ref: RowRef, event: MouseEvent<HTMLDivElement>) => {
-		handlers.current.onPointer(index, ref, event)
+	const handlePointer = (index: number, ref: RowRef, event: MouseEvent<HTMLDivElement>, pointerType: string) => {
+		handlers.current.onPointer(index, ref, event, pointerType)
 	}
 	const handleOpen = (ref: RowRef) => {
 		handlers.current.onOpen(ref)
@@ -213,9 +213,12 @@ export function ArchiveEntryList({
 		})
 	})
 
+	// Mounted again (an entry's viewer closed), the list has nothing to scroll until its element is there.
 	useEffect(() => {
-		revealCursor()
-	}, [viewKey])
+		if (scrollElement !== null) {
+			revealCursor()
+		}
+	}, [viewKey, scrollElement])
 
 	// Focus starts on the list once it has rows, unless the user is typing somewhere already.
 	useEffect(() => {
@@ -322,8 +325,8 @@ export function ArchiveEntryList({
 		}
 	}
 
-	// A right-click (or a touch held) on a row: the browser selects it if need be and says what its menu
-	// offers. Anywhere else in the list, or on a row with nothing to offer, no menu opens.
+	// A right-click on a row: the browser selects it if need be and says what its menu offers (a touch held
+	// selects instead, and never gets here). Anywhere else in the list, or on a row with nothing to offer, no menu opens.
 	function handleMenuOpenChange(open: boolean, details: ContextMenuPrimitive.Root.ChangeEventDetails): void {
 		if (!open) {
 			return

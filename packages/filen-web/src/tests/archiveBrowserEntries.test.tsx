@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi, type Mock } from "vitest"
 import { mockViewportHeight } from "@/tests/support/viewport"
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 import { onlineManager, QueryClientProvider } from "@tanstack/react-query"
@@ -131,8 +131,12 @@ import { ArchiveSourceBrowser } from "@/features/archive/components/archiveBrows
 import { PreviewDownloadableProvider } from "@/features/preview/lib/accessMode"
 import { clearPreviewCache } from "@/features/preview/lib/previewCache"
 import { isTextEditingTarget } from "@/features/preview/components/previewOverlay.logic"
-import { storeOf, TEST_ARCHIVE, type EntrySpec } from "@/tests/support/archiveEntries"
+import { packEntries, storeOf, TEST_ARCHIVE, type EntrySpec } from "@/tests/support/archiveEntries"
 import { withCode } from "@/tests/support/keys"
+import { touchDown, touchLongPress, touchTap } from "@/tests/support/touch"
+import { LONG_PRESS_DELAY_MS } from "@/lib/useTouchLongPress"
+import { sdkApi } from "@/lib/sdk/client"
+import { startExtractWithCard } from "@/features/transfers/lib/archiveToast"
 
 const SUMMARY: ListSummary = {
 	format: { type: "sevenZ" },
@@ -200,12 +204,15 @@ function fakeSession(
 }
 
 // A session whose phase the test moves on, heard by the browser as a real run's would be.
-function liveSession(phase: ListingSnapshot["phase"]): {
+function liveSession(
+	phase: ListingSnapshot["phase"],
+	store: EntryStore = storeOf([])
+): {
 	session: ReturnType<typeof fakeSession>
-	set: (next: ListingSnapshot["phase"]) => void
+	set: (next: ListingSnapshot["phase"], store?: EntryStore) => void
 } {
 	const listeners = new Set<() => void>()
-	const base = fakeSession(storeOf([]), undefined, phase)
+	const base = fakeSession(store, undefined, phase)
 	let snapshot = base.getSnapshot()
 	const session = {
 		...base,
@@ -221,8 +228,8 @@ function liveSession(phase: ListingSnapshot["phase"]): {
 
 	return {
 		session,
-		set: next => {
-			snapshot = { ...snapshot, phase: next, version: snapshot.version + 1 }
+		set: (next, nextStore = snapshot.store) => {
+			snapshot = { ...snapshot, phase: next, store: nextStore, version: snapshot.version + 1 }
 			act(() => {
 				for (const listener of listeners) {
 					listener()
@@ -234,6 +241,23 @@ function liveSession(phase: ListingSnapshot["phase"]): {
 
 function mockListViewport(): void {
 	mockViewportHeight(element => element.getAttribute("role") === "listbox", 360)
+}
+
+// jsdom neither lays a list of `rows` out nor scrolls it.
+function mockListScroll(rows: number): void {
+	const scrollHeight = vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(rows * 36)
+
+	Object.defineProperty(Element.prototype, "scrollTo", {
+		configurable: true,
+		value(this: Element, options: ScrollToOptions) {
+			this.scrollTop = options.top ?? 0
+			this.dispatchEvent(new Event("scroll"))
+		}
+	})
+	onTestFinished(() => {
+		scrollHeight.mockRestore()
+		Reflect.deleteProperty(Element.prototype, "scrollTo")
+	})
 }
 
 const overlayStep = vi.fn<(key: string) => void>()
@@ -1283,5 +1307,494 @@ describe("an archive entry on its own", () => {
 
 		expect(await screen.findByText("text: hi!")).toBeTruthy()
 		expect(checked.acceptPassword).toHaveBeenCalledWith("pw")
+	})
+
+	it("shows the list where it was after an entry is closed, its cursor row in view and named", async () => {
+		mockListScroll(400)
+		show(Array.from({ length: 400 }, (_, i) => ({ path: `f${String(i).padStart(3, "0")}.md`, size: 3, access: DIRECT })))
+
+		press("End")
+		await vi.waitFor(() => {
+			expect(row("f399.md")).toBeTruthy()
+		})
+		press("Enter")
+		expect(await screen.findByText("markdown: hi!")).toBeTruthy()
+		fireEvent.click(screen.getByRole("button", { name: "Back to the archive" }))
+
+		await vi.waitFor(() => {
+			expect(list().getAttribute("aria-activedescendant")).toBe(row("f399.md").id)
+		})
+		expect(list().scrollTop).toBeGreaterThan(0)
+	})
+
+	it("comes back to the row of an entry opened from its own menu", async () => {
+		show([
+			{ path: "a.md", size: 3, access: DIRECT },
+			{ path: "b.md", size: 3, access: DIRECT }
+		])
+
+		press("ArrowDown")
+		fireEvent.click(within(row("b.md")).getByRole("button", { name: "More actions" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Open" }))
+		expect(await screen.findByText("markdown: hi!")).toBeTruthy()
+		fireEvent.click(screen.getByRole("button", { name: "Back to the archive" }))
+
+		expect(row("b.md").hasAttribute("data-cursor")).toBe(true)
+		expect(row("a.md").hasAttribute("data-cursor")).toBe(false)
+	})
+
+	describe("a hard link extracted from its own menu, its file outside the directory shown", () => {
+		const LINKED: EntrySpec[] = [
+			{ path: "data/t", size: 10, access: DIRECT },
+			{
+				path: "sel/link",
+				size: 10,
+				access: DIRECT,
+				kind: { type: "hardlink", target: "data/t", targetId: { archive: TEST_ARCHIVE, index: 0 } }
+			},
+			{ path: "sel/other", size: 1, access: DIRECT }
+		]
+
+		async function extractLink(): Promise<void> {
+			fireEvent.click(within(row("link")).getByRole("button", { name: "More actions" }))
+			fireEvent.click(await screen.findByRole("menuitem", { name: "Extract" }))
+			fireEvent.click(await screen.findByRole("menuitem", { name: "Extract next to the archive" }))
+			fireEvent.click(await screen.findByRole("button", { name: "Extract from “bundle.7z” instead" }))
+		}
+
+		for (const { state, select } of [
+			{ state: "nothing", select: () => undefined },
+			{
+				state: "another row",
+				select: () => {
+					fireEvent.click(row("other"), { detail: 1 })
+				}
+			}
+		]) {
+			it(`extracts the link and its file from the directory holding both, ${state} selected`, async () => {
+				openListingSession.mockReturnValue(fakeSession(storeOf(LINKED)))
+				renderBrowser({ ...SOURCE, ownParent: null })
+				fireEvent.doubleClick(row("sel"))
+				select()
+				await extractLink()
+
+				const call = vi.mocked(startExtractWithCard).mock.calls[0]?.[0].calls[0]
+
+				expect(call).toMatchObject({ type: "entries", base: "" })
+				expect(call?.type === "entries" ? call.entries.map(entry => entry.index).sort((x, y) => x - y) : null).toEqual([0, 1])
+			})
+		}
+	})
+
+	describe("under touch", () => {
+		function selected(name: string): string | null {
+			return row(name).getAttribute("aria-selected")
+		}
+
+		it("opens a directory and a file on a tap, once each, the cursor left on the file", async () => {
+			show([
+				{ path: "docs/a.md", size: 3, access: DIRECT },
+				{ path: "docs/b.md", size: 3, access: DIRECT }
+			])
+
+			touchTap(row("docs"))
+			expect(screen.getByRole("listbox", { name: /docs/ })).toBeTruthy()
+
+			const b = row("b.md")
+
+			touchTap(b)
+			fireEvent.doubleClick(b, { detail: 2 })
+			expect(await screen.findByText("markdown: hi!")).toBeTruthy()
+			expect(loadEntryBytes).toHaveBeenCalledTimes(1)
+
+			fireEvent.click(screen.getByRole("button", { name: "Back to the archive" }))
+			expect(row("b.md").hasAttribute("data-cursor")).toBe(true)
+			expect(selected("b.md")).toBe("false")
+		})
+
+		it("opens nothing again on the double click two taps end in", () => {
+			show([{ path: "z.bin", size: 3, access: DIRECT }])
+
+			const target = row("z.bin")
+
+			touchTap(target)
+			fireEvent.doubleClick(target, { detail: 2 })
+			expect(runEntryDownload).toHaveBeenCalledTimes(1)
+		})
+
+		it("selects an entry a tap can neither open nor save", () => {
+			show([{ path: "readme.md", size: 3, access: { type: "sequential" } }])
+
+			touchTap(row("readme.md"))
+			expect(selected("readme.md")).toBe("true")
+		})
+
+		it("selects on a held touch, opening no menu, then toggles on a tap", () => {
+			show([
+				{ path: "docs/a.md", size: 3, access: DIRECT },
+				{ path: "z.bin", size: 3, access: DIRECT }
+			])
+			vi.useFakeTimers()
+
+			try {
+				touchLongPress(row("docs"))
+				// Past the list trigger's own long press too.
+				act(() => {
+					vi.advanceTimersByTime(1000)
+				})
+			} finally {
+				vi.useRealTimers()
+			}
+
+			expect(screen.queryByRole("menu")).toBeNull()
+			expect(selected("docs")).toBe("true")
+
+			touchTap(row("z.bin"))
+			expect(selected("z.bin")).toBe("true")
+			expect(runEntryDownload).not.toHaveBeenCalled()
+
+			touchTap(row("docs"))
+			touchTap(row("z.bin"))
+			expect(selected("docs")).toBe("false")
+			expect(selected("z.bin")).toBe("false")
+
+			touchTap(row("docs"))
+			expect(screen.getByRole("listbox", { name: /docs/ })).toBeTruthy()
+		})
+
+		it("selects the row held when the listing puts another above it meanwhile", () => {
+			const store = storeOf([
+				{ path: "m.txt", size: 3, access: DIRECT },
+				{ path: "z.txt", size: 3, access: DIRECT }
+			])
+			const { session, set } = liveSession(readingPhase(null), store)
+
+			openListingSession.mockReturnValue(session)
+			renderBrowser()
+			vi.useFakeTimers()
+
+			try {
+				touchDown(row("m.txt"))
+				act(() => {
+					vi.advanceTimersByTime(LONG_PRESS_DELAY_MS / 2)
+				})
+
+				for (const batch of packEntries([{ path: "a.txt", index: 2, size: 3, access: DIRECT }])) {
+					store.append(batch)
+				}
+
+				set(readingPhase(null))
+				expect(row("a.txt").getAttribute("data-index")).toBe("0")
+				act(() => {
+					vi.advanceTimersByTime(LONG_PRESS_DELAY_MS / 2)
+				})
+			} finally {
+				vi.useRealTimers()
+			}
+
+			expect(selected("a.txt")).toBe("false")
+			expect(selected("m.txt")).toBe("true")
+			expect(row("m.txt").hasAttribute("data-cursor")).toBe(true)
+		})
+
+		it("declines the menu a browser raises for a held touch, and keeps a mouse's", async () => {
+			show([{ path: "docs/a.md", size: 3, access: DIRECT }])
+
+			const docs = row("docs")
+
+			act(() => {
+				docs.dispatchEvent(new PointerEvent("contextmenu", { bubbles: true, cancelable: true, pointerType: "touch" }))
+			})
+			expect(screen.queryByRole("menu")).toBeNull()
+
+			act(() => {
+				docs.dispatchEvent(new PointerEvent("contextmenu", { bubbles: true, cancelable: true, pointerType: "mouse" }))
+			})
+			expect(await screen.findByRole("menuitem", { name: "Open" })).toBeTruthy()
+		})
+
+		it("opens on a tap once everything selected at once was unticked row by row", () => {
+			// The directory shown has an entry of its own, which is no row to untick.
+			show([{ path: "trip/" }, { path: "trip/docs/a.md", size: 3, access: DIRECT }, { path: "trip/z.bin", size: 3, access: DIRECT }])
+
+			touchTap(row("trip"))
+			fireEvent.click(screen.getByRole("checkbox", { name: "Select all" }))
+			touchTap(row("docs"))
+			touchTap(row("z.bin"))
+			expect(selected("docs")).toBe("false")
+			expect(selected("z.bin")).toBe("false")
+
+			touchTap(row("docs"))
+			expect(screen.getByRole("listbox", { name: /docs/ })).toBeTruthy()
+		})
+	})
+
+	describe("an outer crumb out of an inner archive", () => {
+		function openInner(path: string): ListingSession {
+			const outer = fakeSession(storeOf(["aaa.txt", { path, size: MiB, access: DIRECT }]))
+			const inner = fakeSession(storeOf(["a.txt"]))
+
+			archiveEntryAccess.mockResolvedValue("mapped")
+			openListingSession.mockImplementation((source: ArchiveSource) => (source.nested === null ? outer : inner))
+			renderBrowser()
+
+			return outer
+		}
+
+		async function clickCrumb(name: string): Promise<void> {
+			await screen.findByRole("listbox", { name: /inner\.zip/ })
+			fireEvent.click(within(screen.getByRole("navigation", { name: "Location in the archive" })).getByRole("button", { name }))
+		}
+
+		it("remembers the directory it shows, with no row current", async () => {
+			const outer = openInner("trip/inner.zip")
+
+			fireEvent.doubleClick(row("trip"))
+			fireEvent.doubleClick(row("inner.zip"))
+			await clickCrumb("bundle.7z")
+
+			expect(outer.rememberDirPath).toHaveBeenLastCalledWith("")
+			expect(row("trip")).toBeTruthy()
+			expect(list().querySelector("[data-cursor]")).toBeNull()
+		})
+
+		it("keeps the cursor on the archive's row in the directory it was entered from", async () => {
+			const outer = openInner("trip/inner.zip")
+
+			fireEvent.doubleClick(row("trip"))
+			fireEvent.doubleClick(row("inner.zip"))
+			await clickCrumb("trip")
+
+			expect(outer.rememberDirPath).toHaveBeenLastCalledWith("trip")
+			expect(row("inner.zip").hasAttribute("data-cursor")).toBe(true)
+		})
+
+		it("shows no row current for an archive entered from a search match below the directory", async () => {
+			openInner("trip/inner.zip")
+
+			fireEvent.change(screen.getByRole("searchbox"), { target: { value: "inner" } })
+			await vi.waitFor(() => {
+				expect(row("inner.zip")).toBeTruthy()
+			})
+			fireEvent.doubleClick(row("inner.zip"))
+			await clickCrumb("bundle.7z")
+
+			expect(row("trip")).toBeTruthy()
+			expect(list().querySelector("[data-cursor]")).toBeNull()
+		})
+	})
+
+	describe("while an inner archive's access question runs", () => {
+		const READING = "Reading inner.zip…"
+		let answer: (kind: string | Promise<string>) => void = () => undefined
+
+		function outerStore(more: EntrySpec[] = []): EntryStore {
+			return storeOf([
+				{ path: "docs/a.txt", size: 3, access: DIRECT },
+				{ path: "inner.zip", size: MiB, access: DIRECT },
+				{ path: "readme.md", size: 3, access: DIRECT },
+				{ path: "z.bin", size: 3, access: DIRECT },
+				...more
+			])
+		}
+
+		// inner.zip double-clicked, its question unanswered until `answer`.
+		async function ask(outer: ListingSession = fakeSession(outerStore())): Promise<void> {
+			const inner = fakeSession(storeOf(["deep.txt"]))
+
+			archiveEntryAccess.mockReturnValue(
+				new Promise(resolve => {
+					answer = resolve
+				})
+			)
+			openListingSession.mockImplementation((source: ArchiveSource) => (source.nested === null ? outer : inner))
+			renderBrowser()
+
+			const target = row("inner.zip")
+
+			fireEvent.click(target, { detail: 1 })
+			fireEvent.doubleClick(target, { detail: 2 })
+			await vi.waitFor(() => {
+				expect(archiveEntryAccess).toHaveBeenCalledTimes(1)
+			})
+		}
+
+		async function settle(kind: string): Promise<void> {
+			await act(async () => {
+				answer(kind)
+				await Promise.resolve()
+			})
+		}
+
+		function expectCancelled(): void {
+			expect(sdkApi.cancelPreviewDownload).toHaveBeenCalledWith(archiveEntryAccess.mock.calls[0]?.[2])
+		}
+
+		it("says so after a moment over the list, and enters on the answer", async () => {
+			await ask()
+			expect(screen.queryByText(READING)).toBeNull()
+			expect(await screen.findByText(READING)).toBeTruthy()
+			expect(row("readme.md")).toBeTruthy()
+
+			await settle("mapped")
+			expect(await screen.findByRole("listbox", { name: /inner\.zip/ })).toBeTruthy()
+			expect(sdkApi.cancelPreviewDownload).not.toHaveBeenCalled()
+		})
+
+		it("cancels from its button, focus back on the list, and never enters", async () => {
+			await ask()
+			await screen.findByText(READING)
+			fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
+
+			expectCancelled()
+			expect(screen.queryByText(READING)).toBeNull()
+			expect(document.activeElement).toBe(list())
+
+			await settle("mapped")
+			expect(screen.getByRole("listbox", { name: /bundle\.7z/ })).toBeTruthy()
+		})
+
+		it("leaves the list where it was scrolled to when its button cancels", async () => {
+			mockListScroll(404)
+			await ask(
+				fakeSession(outerStore(Array.from({ length: 400 }, (_, i) => ({ path: `z${String(i)}.md`, size: 3, access: DIRECT }))))
+			)
+			await screen.findByText(READING)
+			act(() => {
+				list().scrollTo({ top: 200 * 36 })
+			})
+			fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
+
+			expectCancelled()
+			expect(document.activeElement).toBe(list())
+			expect(list().scrollTop).toBe(200 * 36)
+		})
+
+		it("ends when the archive is listed again", async () => {
+			const { session, set } = liveSession({ type: "stopped", summary: SUMMARY }, outerStore())
+
+			vi.mocked(session.retry).mockImplementation(() => {
+				set({ type: "starting" }, storeOf([]))
+			})
+			await ask(session)
+			fireEvent.click(screen.getByRole("button", { name: "List again" }))
+			expectCancelled()
+
+			set({ type: "done", summary: SUMMARY }, outerStore())
+			await settle("mapped")
+			expect(screen.getByRole("listbox", { name: /bundle\.7z/ })).toBeTruthy()
+			expect(screen.queryByText(READING)).toBeNull()
+			expect(list().querySelector("[data-cursor]")).toBeNull()
+		})
+
+		it("goes on while a password is checked against the entries shown", async () => {
+			const { session, set } = liveSession({ type: "done", summary: SUMMARY }, outerStore())
+
+			await ask(session)
+			set({ type: "done", summary: { ...SUMMARY, verifying: true } })
+			expect(sdkApi.cancelPreviewDownload).not.toHaveBeenCalled()
+
+			await settle("mapped")
+			expect(await screen.findByRole("listbox", { name: /inner\.zip/ })).toBeTruthy()
+		})
+
+		it("cancels on Escape, taken from the overlay and before the selection", async () => {
+			await ask()
+
+			let notPrevented = true
+
+			act(() => {
+				notPrevented = fireEvent.keyDown(list(), withCode({ key: "Escape" }))
+			})
+			expect(notPrevented).toBe(false)
+			expectCancelled()
+			expect(row("inner.zip").getAttribute("aria-selected")).toBe("true")
+
+			// The next one is the list's again.
+			press("Escape")
+			expect(row("inner.zip").getAttribute("aria-selected")).toBe("false")
+		})
+
+		it("leaves focus in the search box on an Escape pressed there", async () => {
+			await ask()
+
+			const box = screen.getByRole("searchbox")
+
+			box.focus()
+			act(() => {
+				fireEvent.keyDown(box, withCode({ key: "Escape" }))
+			})
+			expectCancelled()
+			expect(document.activeElement).toBe(box)
+		})
+
+		it("gives focus back to the list on an Escape pressed on its button", async () => {
+			await ask()
+			await screen.findByText(READING)
+
+			const button = screen.getByRole("button", { name: "Cancel" })
+
+			button.focus()
+			act(() => {
+				fireEvent.keyDown(button, withCode({ key: "Escape" }))
+			})
+			expectCancelled()
+			expect(document.activeElement).toBe(list())
+		})
+
+		it("goes on over a second double-click on the same entry", async () => {
+			await ask()
+			fireEvent.doubleClick(row("inner.zip"), { detail: 2 })
+
+			expect(sdkApi.cancelPreviewDownload).not.toHaveBeenCalled()
+			expect(archiveEntryAccess).toHaveBeenCalledTimes(1)
+		})
+
+		it("ends when another entry opens, whose viewer the late answer leaves alone", async () => {
+			await ask()
+			fireEvent.doubleClick(row("readme.md"))
+			expectCancelled()
+			expect(await screen.findByText("markdown: hi!")).toBeTruthy()
+
+			await settle("mapped")
+			expect(screen.getByText("markdown: hi!")).toBeTruthy()
+			expect(screen.queryByRole("listbox")).toBeNull()
+		})
+
+		it("ends when a directory opens", async () => {
+			await ask()
+			fireEvent.doubleClick(row("docs"))
+			expectCancelled()
+
+			await settle("mapped")
+			expect(screen.getByRole("listbox", { name: /docs/ })).toBeTruthy()
+		})
+
+		it("goes on while another entry is saved", async () => {
+			await ask()
+			fireEvent.doubleClick(row("z.bin"))
+			expect(runEntryDownload).toHaveBeenCalledTimes(1)
+			expect(sdkApi.cancelPreviewDownload).not.toHaveBeenCalled()
+
+			await settle("mapped")
+			expect(await screen.findByRole("listbox", { name: /inner\.zip/ })).toBeTruthy()
+		})
+
+		it("clears once the question fails, and can be asked again", async () => {
+			await ask()
+			await screen.findByText(READING)
+			await act(async () => {
+				answer(Promise.reject(new Error("network down")))
+				await Promise.resolve()
+			})
+			await vi.waitFor(() => {
+				expect(screen.queryByText(READING)).toBeNull()
+			})
+			expect(row("inner.zip")).toBeTruthy()
+
+			// Asked again, not taken for the question that failed.
+			fireEvent.doubleClick(row("inner.zip"))
+			expect(archiveEntryAccess).toHaveBeenCalledTimes(2)
+		})
 	})
 })
