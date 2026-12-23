@@ -1,5 +1,5 @@
 import { type } from "arktype"
-import type { DesktopMountsNotice, DesktopServeProtocol, DesktopVfsTuning } from "@filen/shared/desktop"
+import type { DesktopMountsNotice, DesktopMountsRole, DesktopServeProtocol, DesktopVfsTuning } from "@filen/shared/desktop"
 import {
 	DEFAULT_TUNING,
 	driveLetterSchema,
@@ -179,8 +179,21 @@ export function parseMountsConfig(data: string | null, warn: (message: string) =
 	}
 }
 
+// Whether a role keeps the cache's files uploading: a read-only one has a cache of its own, and restic writes past it.
+export function uploadsCache(role: DesktopMountsRole, readOnly: boolean): boolean {
+	return !readOnly && role !== "restic"
+}
+
+// The roles that are switched on, the drive first.
+export function enabledRoles(config: MountsConfig): DesktopMountsRole[] {
+	return [
+		...(config.drive.enabled ? (["drive"] as const) : []),
+		...SERVE_PROTOCOLS.filter(protocol => config.serves[protocol]?.enabled === true)
+	]
+}
+
 export function anyEnabled(config: MountsConfig): boolean {
-	return config.drive.enabled || Object.values(config.serves).some(serve => serve.enabled)
+	return enabledRoles(config).length > 0
 }
 
 export interface MountsStore {

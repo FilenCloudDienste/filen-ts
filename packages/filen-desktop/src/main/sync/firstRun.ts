@@ -461,7 +461,7 @@ const REFUSED: Partial<Record<DesktopSyncErrorCode, DesktopSyncNotice>> = {
 }
 
 // The real path of an existing directory; null when it is missing (an unplugged drive), which is never created.
-async function realDirectory(localRoot: string): Promise<string | null> {
+export async function realDirectory(localRoot: string): Promise<string | null> {
 	try {
 		const real = await realpath(localRoot)
 

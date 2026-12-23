@@ -53,11 +53,12 @@ import {
 	BIN_DIR,
 	type FirstRunDeps,
 	holdReviewed,
+	realDirectory,
 	startPreparing,
 	wholeDriveOverlaps,
 	wholeDriveRefusal
 } from "./firstRun.ts"
-import { applyLegacySync } from "./legacyPairs.ts"
+import { applyLegacySync, legacySyncImport } from "./legacyPairs.ts"
 import { chooseLocalDirectory, inspectLocalRoot, type LocalRootContext, type RootTokens } from "./localRoot.ts"
 import { reconcileMirror, shellPairId } from "./mirror.ts"
 import { mergeOverview } from "./overview.ts"
@@ -71,6 +72,9 @@ export const RESOLVE_BATCH = 25
 
 // The most conflicts the engine lists at a time.
 const CONFLICT_PAGE = 1000
+
+// The user's pairs, for the tray: none, some but none that runs (paused, in review, still being added), or some that run.
+export type SyncPairs = "none" | "stopped" | "running"
 
 export interface SyncServiceDeps {
 	supervisor: Pick<NativeSupervisor, "call" | "subscribe" | "ensure" | "retry" | "user" | "state">
@@ -95,8 +99,10 @@ export interface SyncServiceDeps {
 	}
 	// The user's drive root directory, from the stored session; null when unknown.
 	driveRoot(userId: string): Promise<string | null>
-	// Whether some pair waits for the user (a hold), for the tray.
+	// Whether some pair waits for the user (a hold, a review, a missing local directory), for the tray.
 	onHeld(held: boolean): void
+	// Whether the user has pairs and any runs, for the tray; null until a host was ready or failed, and after a sign-out.
+	onPairs(pairs: SyncPairs | null): void
 	now(): number
 	log: { info(message: string): void; warn(message: string): void }
 }
@@ -212,7 +218,8 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 	// The pairs (bridge ids) whose directory took longer to walk than a call may: added one at a time beside the rounds,
 	// which would otherwise wait for hours.
 	const slow = new Set<string>()
-	let addingSlow = false
+	// The cloud directory of the one being added.
+	let addingSlow: string | null = null
 	// The pairs (bridge ids) replaceRemoteRoot is adding: no round adds them too.
 	const replacing = new Set<string>()
 	let host = supervisor.state()
@@ -232,7 +239,18 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 	// The pairs whose pass ended while the pair now starting was being started.
 	const endedWhileStarting = new Set<string>()
 	const listingRounds = new Map<string, number>()
+	// What the tray was last told, of the pairs in `followed`: the signed-in user's store, null until a host was ready or
+	// failed. Work still under way for a user who signed out changes another store, which tells the tray nothing.
 	let held = false
+	let toldPairs: SyncPairs | null = null
+	let followed: SyncStore | null = null
+	// Pairs of the previous app wait to be imported.
+	let importWaits = false
+	// The pairs (by cloud directory, the same before and after the engine holds them) the last round left in review or
+	// without their directory.
+	let waiting: ReadonlySet<string> = new Set()
+	// Bumped by a sign-out: a store asked for before it is not followed.
+	let session = 0
 
 	async function overview(): Promise<DesktopSyncOverview> {
 		const user = await supervisor.user()
@@ -246,12 +264,106 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 		return mergeOverview(host, user.userId === hostUser ? runtime : [], state.pairs, state.importNote)
 	}
 
-	function noteHeld(store: SyncStore): void {
-		const next = store.get().pairs.some(pair => pair.holds.some(hold => SYNC_ATTENTION_HOLDS.has(hold)))
+	// A pair a round left waiting still does while a later round tries it again: a migrated one is preparing meanwhile.
+	function stillWaits(pair: ShellPair): boolean {
+		return (
+			waiting.has(pair.remoteRoot) &&
+			(pair.state === "review" || pair.state === "waitingForRoot" || (pair.state === "preparing" && pair.pairId === null))
+		)
+	}
 
-		if (next !== held) {
-			held = next
-			deps.onHeld(next)
+	function pairsOf(pairs: readonly ShellPair[]): SyncPairs {
+		if (pairs.length === 0) {
+			return importWaits ? "stopped" : "none"
+		}
+
+		// One the engine lost is active without an id until it is added again.
+		return pairs.some(pair => pair.pairId !== null && pair.state === "active" && !pair.paused) ? "running" : "stopped"
+	}
+
+	// Holds count at once, reviews and missing directories only as settle() found them.
+	function noteTray(store: SyncStore): void {
+		if (store !== followed) {
+			return
+		}
+
+		const { pairs } = store.get()
+
+		waiting = new Set(pairs.filter(stillWaits).map(pair => pair.remoteRoot))
+
+		const nextHeld = waiting.size > 0 || pairs.some(pair => pair.holds.some(hold => SYNC_ATTENTION_HOLDS.has(hold)))
+		const nextPairs = pairsOf(pairs)
+
+		if (nextHeld !== held) {
+			held = nextHeld
+			deps.onHeld(nextHeld)
+		}
+
+		if (nextPairs !== toldPairs) {
+			toldPairs = nextPairs
+			deps.onPairs(nextPairs)
+		}
+	}
+
+	function follow(store: SyncStore, asked: number, imports = false): void {
+		if (asked !== session) {
+			return
+		}
+
+		if (store !== followed) {
+			followed = store
+			waiting = new Set()
+		}
+
+		importWaits = imports
+		noteTray(store)
+	}
+
+	// A host that failed may never have been ready: its user's pairs are read without it.
+	async function followUser(): Promise<void> {
+		const asked = session
+		const user = await supervisor.user()
+
+		if (user === null) {
+			return
+		}
+
+		const store = await deps.storeFor(user.userId)
+		const stash = store.get().legacyApplied ? undefined : await deps.legacySync.pending(user.userId)
+
+		// Running again: its `ready` reads them.
+		if (host.state === "failed") {
+			follow(store, asked, (legacySyncImport(stash)?.pairs.length ?? 0) > 0)
+		}
+	}
+
+	// Whether a round that is over left the pair waiting for the user: in review, or its directory still missing. Every
+	// imported pair starts out waiting for its directory, and one is in review while its directory is walked, so neither
+	// counts while the pair is being added, nor when its add failed for a passing reason.
+	async function leftWaiting(pair: ShellPair): Promise<boolean> {
+		if (pair.remoteRoot === addingSlow) {
+			return false
+		}
+
+		if (pair.state === "review") {
+			return pair.pairId !== null
+		}
+
+		return pair.state === "waitingForRoot" && (await realDirectory(pair.localRoot)) === null
+	}
+
+	async function settle(store: SyncStore, scheduled: number): Promise<void> {
+		const settled = new Set<string>()
+
+		for (const pair of store.get().pairs) {
+			if (await leftWaiting(pair)) {
+				settled.add(pair.remoteRoot)
+			}
+		}
+
+		if (scheduled === epoch) {
+			waiting = settled
+			noteTray(store)
 		}
 	}
 
@@ -280,7 +392,7 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 
 	async function updatePairs(store: SyncStore, change: (pairs: ShellPair[]) => ShellPair[]): Promise<void> {
 		await store.update(state => ({ ...state, pairs: change(state.pairs) }))
-		noteHeld(store)
+		noteTray(store)
 		schedulePush()
 	}
 
@@ -406,7 +518,7 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 				update: async change => {
 					const next = await store.update(change)
 
-					noteHeld(store)
+					noteTray(store)
 					schedulePush()
 
 					return next
@@ -452,7 +564,7 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 	// attachable still brings.
 	function addSlow(run: FirstRunDeps, userId: string, store: SyncStore, scheduled: number): void {
 		const isSlow = (pair: ShellPair) => attachable(pair) && slow.has(shellPairId(pair)) && !replacing.has(shellPairId(pair))
-		const pair = addingSlow ? undefined : store.get().pairs.find(isSlow)
+		const pair = addingSlow !== null ? undefined : store.get().pairs.find(isSlow)
 
 		if (pair === undefined) {
 			return
@@ -460,13 +572,13 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 
 		const id = shellPairId(pair)
 
-		addingSlow = true
+		addingSlow = pair.remoteRoot
 		void attach(run, pair)
 			.catch((error: unknown) => {
 				deps.log.warn(`sync: adding a slow pair failed: ${errorCode(error)}`)
 			})
 			.then(() => {
-				addingSlow = false
+				addingSlow = null
 
 				if (store.get().pairs.some(entry => shellPairId(entry) === id && isSlow(entry))) {
 					return
@@ -501,34 +613,36 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 			deps.log.warn(`sync: adding pairs failed: ${errorCode(error)}`)
 		}
 
-		let waiting = false
+		let again = false
 
 		if (firstPass === null) {
 			try {
 				const moved = await startPreparing(run)
 
-				waiting = moved.waiting && moved.started === null
+				again = moved.waiting && moved.started === null
 
 				// Its pass ended before the start returned: the next pair need not wait.
 				if (moved.started !== null && scheduled === epoch && endedWhileStarting.has(moved.started)) {
 					firstPass = null
-					waiting = true
+					again = true
 					roundTries = 0
 				}
 			} catch (error) {
 				deps.log.warn(`sync: starting migrated pairs failed: ${errorCode(error)}`)
-				waiting = true
+				again = true
 			}
 		}
 
 		endedWhileStarting.clear()
 
-		if (scheduled === epoch) {
-			addSlow(run, userId, store, scheduled)
+		if (scheduled === epoch && (again || store.get().pairs.some(attachable))) {
+			scheduleRound(userId, store, backoffDelay(roundTries++))
 		}
 
-		if (scheduled === epoch && (waiting || store.get().pairs.some(attachable))) {
-			scheduleRound(userId, store, backoffDelay(roundTries++))
+		await settle(store, scheduled)
+
+		if (scheduled === epoch) {
+			addSlow(run, userId, store, scheduled)
 		}
 	}
 
@@ -723,7 +837,7 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 			}
 		}
 
-		noteHeld(store)
+		noteTray(store)
 		await round(userId, store, epoch)
 	}
 
@@ -744,11 +858,18 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 				activityLog.clear()
 			}
 
+			const asked = session
+
 			switch (message.t) {
 				case "ready":
 					return readyWork(async () => {
 						const store = await deps.storeFor(userId)
 						let lost = 0
+
+						// A host told to stop may still have sent it: the session is gone from the vault before the sign-out.
+						if (store === followed || (await supervisor.user())?.userId === userId) {
+							follow(store, asked)
+						}
 
 						await store.update(state => {
 							const { pairs, readd } = reconcileMirror(state.pairs, message.pairs, { reset: message.reset, now: deps.now() })
@@ -822,10 +943,29 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 				stopRounds()
 			}
 
+			if (state.state === "failed") {
+				followUser().catch((error: unknown) => {
+					deps.log.warn(`sync: the pairs were not read: ${errorCode(error)}`)
+				})
+			}
+
 			schedulePush()
 		},
 		signedOut: () => {
 			epoch++
+			session++
+			followed = null
+
+			if (held) {
+				held = false
+				deps.onHeld(false)
+			}
+
+			if (toldPairs !== null) {
+				toldPairs = null
+				deps.onPairs(null)
+			}
+
 			firstPass = null
 			stopRounds()
 			hostUser = null
@@ -1043,7 +1183,7 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 		// The engine refuses a second pair on the same local directory, so the old pair goes before the new one is added.
 		// Everything that can be checked is checked first, so a refusal leaves the old pair as it was. Once it is gone
 		// there is no rollback: it is not added again (a trashed directory restored later would have resumed it). The new pair
-		// is recorded in its place before its directory is walked, so quitting meanwhile loses neither: the next `ready` adds
+		// is recorded in its place before its directory is walked, so quitting meanwhile loses neither: the next round adds
 		// it, paused in review.
 		replaceRemoteRoot: async (pairId, remoteRoot) => {
 			const user = await supervisor.user()
@@ -1116,7 +1256,9 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 				const drop = () => updatePairs(found.store, pairs => pairs.filter(entry => shellPairId(entry) !== id))
 
 				if (!added.ok) {
-					if (!PASSING.has(added.error.code)) {
+					if (PASSING.has(added.error.code)) {
+						nextRound(user.userId, found.store, "pair not added")
+					} else {
 						await drop()
 					}
 

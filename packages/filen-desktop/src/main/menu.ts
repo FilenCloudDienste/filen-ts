@@ -180,6 +180,8 @@ export interface MenuOptions {
 	smoothTransitions: boolean
 	// The user hid the assistant: Toggle Assistant is left out.
 	assistantHidden: boolean
+	// The app is locked: playback goes on, but the lock screen takes no web actions.
+	locked: boolean
 	onAction: (action: DesktopMenuAction) => void
 	// Offered only while a PIN is set and the app is unlocked.
 	onLock: (() => void) | null
@@ -213,6 +215,7 @@ export function menuTemplate({
 	transport,
 	smoothTransitions,
 	assistantHidden,
+	locked,
 	onAction,
 	onLock,
 	onClose,
@@ -309,14 +312,14 @@ export function menuTemplate({
 				role("togglefullscreen", "shellMenuToggleFullScreen")
 			]
 		},
-		// Disabled while nothing is queued; the first item says Pause while audio plays.
+		// Disabled while nothing is queued or the app is locked; the first item says Pause while audio plays.
 		{
 			label: shellText("shellMenuControls"),
 			submenu: (controls.length === 0 ? transportItems("paused", smoothTransitions) : controls).map(
 				({ action: id, label, ...item }) => ({
 					...action(id, label),
 					...item,
-					enabled: controls.length > 0
+					enabled: controls.length > 0 && !locked
 				})
 			)
 		},

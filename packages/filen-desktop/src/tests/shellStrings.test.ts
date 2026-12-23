@@ -46,7 +46,7 @@ describe("shell strings", () => {
 		expect(strings.shellText("shellOpen")).toBe("Filen öffnen")
 		expect(strings.shellText("shellQuit")).toBe("Quit Filen")
 		expect(tray.roleFailureMessage(["drive"])).toBe("Das Netzlaufwerk wurde beendet.")
-		expect(tray.trayStatusLines("idle", "idle", { state: "running" } as never, "/mnt/filen")).toContain(
+		expect(tray.trayStatusLines("idle", "idle", { state: "running" } as never, "/mnt/filen", "running")).toContain(
 			"Netzlaufwerk: eingehängt unter /mnt/filen"
 		)
 		expect(strings.shellPlural("shellSignOutUploadingDetail", 3)).toBe("3 Dateien fehlen noch.")
@@ -57,6 +57,7 @@ describe("shell strings", () => {
 			transport: "none",
 			smoothTransitions: false,
 			assistantHidden: false,
+			locked: false,
 			onAction: vi.fn(),
 			onLock: null,
 			onClose: vi.fn(),

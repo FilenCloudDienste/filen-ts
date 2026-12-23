@@ -82,11 +82,12 @@ function runtimeOf(id: string, halted: NativePairRuntime["halted"]): NativePairR
 
 type Answers = { [K in NativeOp]?: ((args: NativeOpArgs<K>) => unknown) | undefined }
 
-function setup(options: { pairs?: ShellPair[]; answers?: Answers; senderUrl?: string; driveRoot?: string } = {}) {
+function setup(options: { pairs?: ShellPair[]; answers?: Answers; senderUrl?: string; driveRoot?: string; legacy?: unknown } = {}) {
 	let clock = 1_000
 	let added = 6
 	let prepared = 0
 	const onHeld = vi.fn()
+	const onPairs = vi.fn()
 	const openPath = vi.fn((_directory: string) => Promise.resolve(""))
 	const retire = vi.fn(() => Promise.resolve())
 	const store = memoryStore(options.pairs)
@@ -149,13 +150,14 @@ function setup(options: { pairs?: ShellPair[]; answers?: Answers; senderUrl?: st
 		},
 		shell: { openPath },
 		legacySync: {
-			pending: () => Promise.resolve(undefined),
+			pending: () => Promise.resolve(options.legacy),
 			consume: () => Promise.resolve(),
 			ignorer: () => Promise.resolve(null),
 			retire
 		},
 		driveRoot: () => Promise.resolve(options.driveRoot ?? null),
 		onHeld,
+		onPairs,
 		now: () => clock,
 		log: { info: vi.fn(), warn: vi.fn() }
 	})
@@ -180,6 +182,7 @@ function setup(options: { pairs?: ShellPair[]; answers?: Answers; senderUrl?: st
 		store,
 		tokens,
 		onHeld,
+		onPairs,
 		retire,
 		call,
 		supervisor,
@@ -1011,6 +1014,281 @@ describe("registerSyncIpc", () => {
 		expect(ops()).toContain("resume")
 		expect(store.get().pairs[0]).toMatchObject({ state: "active", holds: [], wholeDriveConfirmed: true })
 		expect(onHeld).toHaveBeenLastCalledWith(false)
+	})
+
+	it("tells the tray of a pair whose directory is missing once its round is over, once however often it is tried, until it is back", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		const late = path.join(directory, "drive")
+		const { service, store, onHeld } = setup({
+			pairs: [
+				shellPair({ pairId: null, legacyUuid: "11111111-2222-4333-8444-555555555555", localRoot: late, state: "waitingForRoot" })
+			]
+		})
+
+		await service.nativeEvent({ t: "ready", pairs: [], reset: false }, "1")
+		expect(onHeld.mock.calls).toEqual([[true]])
+
+		await vi.advanceTimersByTimeAsync(60_000)
+		await service.nativeEvent({ t: "ready", pairs: [], reset: false }, "1")
+		expect(onHeld.mock.calls).toEqual([[true]])
+
+		await mkdir(late)
+		await vi.advanceTimersByTimeAsync(2000)
+		await until(() => store.get().pairs[0]?.state === "active")
+		await until(() => onHeld.mock.calls.length > 1)
+		expect(onHeld.mock.calls).toEqual([[true], [false]])
+	})
+
+	it("tells the tray of a pair its first run left in review, until the user starts it", async () => {
+		for (const pair of [
+			shellPair({ pairId: null, legacyUuid: "11111111-2222-4333-8444-555555555555", localRoot: directory, state: "waitingForRoot" }),
+			shellPair({ pairId: null, localRoot: directory })
+		]) {
+			const { service, store, invoke, onHeld } = setup({
+				pairs: [pair],
+				answers: {
+					evaluatePlan: () => ({
+						status: "ok",
+						planId: "plan-1",
+						summary: { ...SUMMARY, heldDeletions: 500, passToken: null } satisfies NativePlanSummary,
+						check: null
+					})
+				}
+			})
+
+			await service.nativeEvent({ t: "ready", pairs: [], reset: true }, "1")
+			expect(store.get().pairs[0]).toMatchObject({ pairId: "7", state: "review" })
+			expect(onHeld.mock.calls).toEqual([[true]])
+
+			await invoke("startPair", "7")
+			expect(onHeld.mock.calls).toEqual([[true], [false]])
+		}
+	})
+
+	it("tells the tray of a pair whose cloud directory could not be planned, and clears it with the pair", async () => {
+		const { service, invoke, onHeld } = setup({
+			pairs: [shellPair({ localRoot: directory })],
+			answers: { evaluatePlan: () => ({ status: "unconverged" }) }
+		})
+
+		await service.nativeEvent({ t: "ready", pairs: [], reset: true }, "1")
+		expect(onHeld.mock.calls).toEqual([[true]])
+		await invoke("removePair", "7")
+		expect(onHeld.mock.calls).toEqual([[true], [false]])
+	})
+
+	it("never tells the tray of a pair that starts by itself, nor of one that is still being added", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		const migrated = { pairId: null, legacyUuid: "11111111-2222-4333-8444-555555555555", localRoot: directory } as const
+		const imported = {
+			enabled: true,
+			syncPairs: [
+				{
+					uuid: "11111111-2222-4333-8444-555555555555",
+					name: "Work",
+					localPath: directory,
+					remoteParentUUID: REMOTE,
+					mode: "twoWay",
+					excludeDotFiles: false,
+					paused: false
+				}
+			]
+		}
+
+		for (const options of [
+			{ pairs: [shellPair({ ...migrated, state: "waitingForRoot" })] },
+			{ pairs: [shellPair({ localRoot: directory })] },
+			{ legacy: imported }
+		]) {
+			let answer: Refusal | null = new Refusal("unknown")
+			const { service, store, onHeld } = setup({
+				...options,
+				answers: { userIgnore: () => "", setUserIgnore: () => null, addPair: () => answer ?? { pairId: "7" } }
+			})
+
+			await service.nativeEvent({ t: "ready", pairs: [], reset: true }, "1")
+			expect(store.get().pairs[0]?.pairId).toBe(null)
+			answer = null
+			await vi.advanceTimersByTimeAsync(2000)
+			await until(() => store.get().pairs.some(pair => pair.state === "active" && pair.pairId === "7"))
+			service.signedOut()
+			expect(onHeld).not.toHaveBeenCalled()
+		}
+	})
+
+	it("tells the tray nothing of a slow pair while it is added beside the rounds, then what became of it", async () => {
+		let finish: (value: unknown) => void = () => undefined
+		let adds = 0
+		const { service, store, onHeld, argsOf } = setup({
+			pairs: [shellPair({ localRoot: directory })],
+			answers: {
+				addPair: () =>
+					++adds === 1
+						? new Refusal("timeout")
+						: new Promise(resolve => {
+								finish = resolve
+							}),
+				evaluatePlan: () => ({ status: "unconverged" })
+			}
+		})
+
+		await service.nativeEvent({ t: "ready", pairs: [], reset: true }, "1")
+		await until(() => argsOf("addPair").length === 2)
+		expect(store.get().pairs[0]).toMatchObject({ pairId: null, state: "review" })
+		expect(onHeld).not.toHaveBeenCalled()
+
+		finish({ pairId: "8" })
+		await vi.waitFor(() => {
+			expect(onHeld.mock.calls).toEqual([[true]])
+		})
+		expect(store.get().pairs[0]).toMatchObject({ pairId: "8", state: "review" })
+		service.signedOut()
+	})
+
+	it("tells the tray nothing of a replacement while its directory is walked, and adds one that failed in the next round", async () => {
+		// With and without a round beside it.
+		for (const ready of [true, false]) {
+			let adds = 0
+			const { invoke, service, store, onHeld, halt } = setup({
+				pairs: [shellPair({ pairId: "3", localRoot: directory })],
+				answers: {
+					addPair: async () => {
+						if (++adds > 1) {
+							return { pairId: "9" }
+						}
+
+						if (ready) {
+							await service.nativeEvent({ t: "ready", pairs: [], reset: false }, "1")
+						}
+
+						return new Refusal("timeout")
+					}
+				}
+			})
+
+			await halt(["3"])
+			expect(await invoke("replaceRemoteRoot", "3", OTHER_REMOTE)).toMatchObject({ ok: true, value: { status: "removed" } })
+			await vi.waitFor(() => {
+				expect(store.get().pairs).toEqual([expect.objectContaining({ pairId: "9", state: "active", paused: true })])
+			})
+			expect(onHeld).not.toHaveBeenCalled()
+			service.signedOut()
+		}
+	})
+
+	it("a sign-out clears the tray, and late work of the signed-out user never sets it again", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		let added: (value: unknown) => void = () => undefined
+		const pair = shellPair({ pairId: null, legacyUuid: "11111111-2222-4333-8444-555555555555", localRoot: directory })
+		const held = setup({ pairs: [{ ...pair, state: "waitingForRoot" }], driveRoot: REMOTE })
+
+		await held.service.nativeEvent({ t: "ready", pairs: [], reset: false }, "1")
+		expect(held.onHeld.mock.calls).toEqual([[true]])
+		expect(held.onPairs).toHaveBeenLastCalledWith("stopped")
+		held.service.signedOut()
+		expect(held.onHeld.mock.calls).toEqual([[true], [false]])
+		expect(held.onPairs).toHaveBeenLastCalledWith(null)
+
+		const late = setup({
+			pairs: [
+				{ ...pair, state: "waitingForRoot" },
+				shellPair({ pairId: "3", holds: ["ruleFileUnwritable"], remoteRoot: ACCOUNT_ROOT })
+			],
+			answers: {
+				addPair: () =>
+					new Promise(resolve => {
+						added = resolve
+					})
+			}
+		})
+		const known = { id: "3", localRoot: "/Users/u/Work", remoteRoot: ACCOUNT_ROOT, mode: "twoWay", paused: false } as const
+		const ready = late.service.nativeEvent({ t: "ready", pairs: [{ ...known, firstPassCompleted: true }], reset: false }, "1")
+
+		await until(() => late.argsOf("addPair").length === 1)
+		expect(late.onHeld).toHaveBeenLastCalledWith(true)
+
+		// Queued behind the first one's round.
+		const queued = late.service.nativeEvent({ t: "ready", pairs: [{ ...known, firstPassCompleted: true }], reset: false }, "1")
+
+		late.service.signedOut()
+		late.onHeld.mockClear()
+		late.onPairs.mockClear()
+		late.supervisor.user.mockResolvedValue(null)
+		added(new Refusal("hostUnavailable"))
+		await ready
+		await queued
+		expect(late.onHeld).not.toHaveBeenCalled()
+		expect(late.onPairs).not.toHaveBeenCalled()
+
+		// Sent by the host before it was told to stop, delivered after the sign-out, the next user signed in or not.
+		for (const user of [null, { userId: "2" }]) {
+			late.supervisor.user.mockResolvedValue(user)
+			await late.service.nativeEvent({ t: "ready", pairs: [{ ...known, firstPassCompleted: true }], reset: false }, "1")
+			expect(late.onHeld).not.toHaveBeenCalled()
+			expect(late.onPairs).not.toHaveBeenCalled()
+		}
+	})
+
+	it("tells the tray whether there are pairs and any runs, as they are added, paused, resumed and removed", async () => {
+		const { service, invoke, tokens, onPairs } = setup()
+
+		await service.nativeEvent({ t: "ready", pairs: [], reset: false }, "1")
+		expect(onPairs.mock.calls).toEqual([["none"]])
+
+		await invoke("preparePair", REQUEST, newPair(tokens.issue(directory)))
+		await invoke("confirmPair", "1")
+		expect(onPairs).toHaveBeenLastCalledWith("running")
+		await invoke("pausePair", "7")
+		expect(onPairs).toHaveBeenLastCalledWith("stopped")
+		await invoke("resumePair", "7")
+		expect(onPairs).toHaveBeenLastCalledWith("running")
+		await invoke("removePair", "7")
+		expect(onPairs).toHaveBeenLastCalledWith("none")
+	})
+
+	it("tells the tray that no pair runs while the engine could not be given the only one again", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		let answer: Refusal | null = new Refusal("unknown")
+		const { service, store, onPairs } = setup({
+			pairs: [shellPair({ localRoot: directory })],
+			answers: { addPair: () => answer ?? { pairId: "7" } }
+		})
+
+		await service.nativeEvent({ t: "ready", pairs: [], reset: true }, "1")
+		expect(store.get().pairs[0]).toMatchObject({ pairId: null, state: "active", paused: false })
+		expect(onPairs).toHaveBeenLastCalledWith("stopped")
+
+		answer = null
+		await vi.advanceTimersByTimeAsync(2000)
+		await until(() => store.get().pairs[0]?.state === "active" && store.get().pairs[0]?.pairId === "7")
+		expect(onPairs).toHaveBeenLastCalledWith("running")
+		service.signedOut()
+	})
+
+	it("reads the pairs of a host that failed before it was ready, the ones still to be imported included", async () => {
+		const syncPairs = [
+			{ uuid: "11111111-2222-4333-8444-555555555555", name: "Work", localPath: directory, remoteParentUUID: REMOTE, mode: "twoWay" }
+		]
+
+		const cases: [Parameters<typeof setup>[0], string][] = [
+			[{}, "none"],
+			[{ pairs: [shellPair()] }, "running"],
+			[{ legacy: { enabled: true, syncPairs } }, "stopped"],
+			[{ legacy: { enabled: true, syncPairs: [] } }, "none"]
+		]
+
+		for (const [options, told] of cases) {
+			const { hostState, onPairs } = setup(options)
+
+			hostState({ state: "failed", reason: "addonMissing" })
+			await vi.waitFor(() => {
+				expect(onPairs.mock.calls).toEqual([[told]])
+			})
+		}
 	})
 
 	it("does not start a pair of the whole drive another pair now overlaps, telling why instead", async () => {

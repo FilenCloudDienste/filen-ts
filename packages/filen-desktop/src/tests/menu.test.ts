@@ -61,6 +61,7 @@ function template(options: Partial<MenuOptions> = {}): MenuItemConstructorOption
 		transport: "none",
 		smoothTransitions: false,
 		assistantHidden: false,
+		locked: false,
 		onAction: vi.fn(),
 		onLock: null,
 		onClose: vi.fn(),
@@ -225,6 +226,21 @@ describe("menuTemplate", () => {
 		expect(find(playing, "Next Track")?.accelerator).toBe("CmdOrCtrl+Shift+Right")
 		;(find(playing, "Pause")?.click as () => void)()
 		expect(onTransport).toHaveBeenCalledWith("audio.playPause")
+	})
+
+	it("disables the Controls menu while locked", () => {
+		const controls = (locked: boolean) =>
+			template({ transport: "playing", locked }).find(item => item.label === "Controls")?.submenu as MenuItemConstructorOptions[]
+
+		expect(controls(true).map(item => [item.label, item.enabled])).toEqual([
+			["Pause", false],
+			["Next Track", false],
+			["Previous Track", false],
+			["Shuffle", false],
+			["Repeat", false],
+			["Smooth Transitions", false]
+		])
+		expect(controls(false).every(item => item.enabled === true)).toBe(true)
 	})
 
 	it("checks Smooth Transitions while tracks blend", () => {

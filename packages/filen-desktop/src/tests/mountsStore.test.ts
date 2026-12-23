@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import { anyDemand } from "../main/native/supervisor.ts"
-import { DEFAULT_MOUNTS, defaultServe, loadMountsStore, parseMountsConfig } from "../main/mounts/store.ts"
+import { DEFAULT_MOUNTS, defaultServe, enabledRoles, loadMountsStore, parseMountsConfig } from "../main/mounts/store.ts"
 import { DEFAULT_TUNING } from "../shared/nativeProtocol.ts"
 import { memoryFile } from "./fileFakes.ts"
 
@@ -39,6 +39,23 @@ describe("parseMountsConfig", () => {
 			legacyApplied: true,
 			notices: ["addressInvalid"]
 		})
+	})
+})
+
+describe("enabledRoles", () => {
+	it("names what is switched on, the drive first", () => {
+		expect(enabledRoles(DEFAULT_MOUNTS)).toEqual([])
+		expect(
+			enabledRoles({
+				...DEFAULT_MOUNTS,
+				drive: { ...DEFAULT_MOUNTS.drive, enabled: true },
+				serves: {
+					nfs: { ...defaultServe("nfs"), enabled: true },
+					s3: defaultServe("s3"),
+					webdav: { ...defaultServe("webdav"), enabled: true }
+				}
+			})
+		).toEqual(["drive", "webdav", "nfs"])
 	})
 })
 
