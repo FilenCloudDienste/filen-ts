@@ -395,6 +395,97 @@ describe("sign-out", () => {
 		expect(await marker()).toBeNull()
 	})
 
+	for (const step of ["fileProvider", "mounts", "stopHost"] as const) {
+		// A session the server revoked never begins its sign-out.
+		for (const begun of [true, false]) {
+			it(`finishes on the next start a sign-out cut short in ${step}${begun ? "" : ", never begun"}, keeping the mounts directory`, async () => {
+				const { signOut, steps, remove } = setup()
+
+				steps[step].mockImplementation(() => new Promise<never>(() => undefined))
+
+				if (begun) {
+					await signOut.begin()
+				}
+
+				void signOut.signOut(USER)
+				await vi.waitFor(() => {
+					expect(steps[step]).toHaveBeenCalledOnce()
+				})
+				await vi.waitFor(async () => {
+					expect(await marker()).toEqual(
+						pendingOf({
+							users: { [USER]: ["sync", "offline"] },
+							stash: true,
+							lock: true,
+							assistant: true,
+							logs: true,
+							profile: true
+						})
+					)
+				})
+				expect(remove).not.toHaveBeenCalled()
+
+				const next = setup({ profile: { result: "deleted" } })
+
+				await next.signOut.resume()
+
+				expect(existsSync(at("offline", USER))).toBe(false)
+				expect(existsSync(at("sync-engine", USER))).toBe(false)
+				expect(existsSync(at("lock.vault"))).toBe(false)
+				expect(existsSync(at("migration.stash"))).toBe(false)
+				expect(existsSync(at("logs"))).toBe(false)
+				// Its cache may hold uploads.
+				expect(existsSync(at("mounts", USER, "cache", "item"))).toBe(true)
+				expect(existsSync(at("offline", OTHER, "files", "uuid"))).toBe(true)
+				expect(existsSync(at("sync-engine", OTHER, "baseline.db"))).toBe(true)
+				expect(await marker()).toBeNull()
+			})
+		}
+	}
+
+	for (const step of ["fileProvider", "stopHost"] as const) {
+		it(`finishes on the next start an unknown user's sign-out cut short in ${step}`, async () => {
+			const { signOut, steps } = setup()
+
+			steps[step].mockImplementation(() => new Promise<never>(() => undefined))
+			void signOut.signOut(null)
+			await vi.waitFor(() => {
+				expect(steps[step]).toHaveBeenCalledOnce()
+			})
+			await vi.waitFor(async () => {
+				expect(await marker()).toEqual(
+					pendingOf({ stash: true, lock: true, assistant: true, logs: true, profile: true, offline: true })
+				)
+			})
+
+			const next = setup({ profile: { result: "deleted" } })
+
+			await next.signOut.resume()
+
+			expect(existsSync(at("offline"))).toBe(false)
+			expect(existsSync(at("lock.vault"))).toBe(false)
+			expect(existsSync(at("sync-engine", USER, "baseline.db"))).toBe(true)
+			expect(existsSync(at("mounts", USER, "cache", "item"))).toBe(true)
+			expect(await marker()).toBeNull()
+		})
+	}
+
+	it("takes a mounts directory listed earlier off the list before its cache is checked again", async () => {
+		const { signOut, steps } = setup({ failing: new Set([at("mounts", USER)]) })
+
+		await signOut.signOut(USER)
+		expect(await marker()).toEqual(pendingOf({ users: { [USER]: ["mounts"] }, profile: true }))
+
+		steps.mounts.mockImplementation(() => new Promise<never>(() => undefined))
+		void signOut.signOut(USER)
+		await vi.waitFor(async () => {
+			expect(await marker()).toMatchObject({ users: { [USER]: ["sync", "offline"] } })
+		})
+
+		await setup().signOut.resume()
+		expect(existsSync(at("mounts", USER, "cache", "item"))).toBe(true)
+	})
+
 	it("reads a marker written before the stash, logs and profile were listed", async () => {
 		await writeFile(at("signOut.pending"), JSON.stringify({ version: 1, users: { [USER]: ["sync"] }, lock: true }))
 

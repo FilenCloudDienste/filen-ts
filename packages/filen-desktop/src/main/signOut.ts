@@ -412,6 +412,21 @@ export function createSignOut(deps: SignOutDeps): SignOut {
 	async function run(userId: string | null): Promise<void> {
 		const user = userId !== null && !(userIdSchema(userId) instanceof type.errors) ? userId : null
 
+		// Replaces anything listed for the user before: whether the mounts directory may go is known only after its step.
+		if (user !== null) {
+			pending.users.set(user, new Set<WipePart>(["sync", "offline"]))
+		} else {
+			pending.globals.add("offline")
+		}
+
+		for (const entry of EVERY_SIGN_OUT) {
+			pending.globals.add(entry)
+		}
+
+		// Listed before the slow steps, so a sign-out cut short in one finishes on the next start. The steps need not wait
+		// for the write, which never rejects.
+		const listed = save()
+
 		if (deps.fileProviderWaitMs === undefined) {
 			await attempt("file provider", () => steps.fileProvider(user))
 		} else {
@@ -425,21 +440,13 @@ export function createSignOut(deps: SignOutDeps): SignOut {
 		// After the host stopped: the offline store's database and copies are closed.
 		const parts: WipePart[] = user === null ? [] : mountsCleared ? ["sync", "mounts", "offline"] : ["sync", "offline"]
 
-		// Replaces anything listed for the user before: a mounts directory kept now is never deleted later.
 		if (user !== null) {
 			pending.users.set(user, new Set(parts))
 			steps.forget(user, parts)
 		}
 
-		for (const entry of EVERY_SIGN_OUT) {
-			pending.globals.add(entry)
-		}
-
-		if (user === null) {
-			pending.globals.add("offline")
-		}
-
-		// Listed before anything is deleted, so a sign-out cut short finishes on the next start.
+		// Before anything is deleted: the mounts directory too, once its cache holds no upload. Marker writes never overlap.
+		await listed
 		await save()
 
 		const when = "on sign-out, tried again next start"
