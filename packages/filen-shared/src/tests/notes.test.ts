@@ -42,6 +42,61 @@ describe("createNotePreviewFromContentText", () => {
 		it("keeps a typed entity literal (&amp;lt; reads as &lt;)", () => {
 			expect(createNotePreviewFromContentText("rich", "<p>&amp;lt;</p>")).toBe("&lt;")
 		})
+
+		it("separates adjacent blocks with one space and keeps inline tags joined", () => {
+			expect(createNotePreviewFromContentText("rich", "<p>Milk</p><p>Eggs</p>")).toBe("Milk Eggs")
+			expect(createNotePreviewFromContentText("rich", "<h1>Shopping</h1><ul><li>A</li><li><br></li><li>B</li></ul>")).toBe(
+				"Shopping A B"
+			)
+			expect(createNotePreviewFromContentText("rich", "<p>one<br>two</p><blockquote>three</blockquote>")).toBe("one two three")
+			expect(createNotePreviewFromContentText("rich", "<p>bo<strong>ld</strong></p>")).toBe("bold")
+			expect(createNotePreviewFromContentText("rich", "<p>&lt;/p&gt;x</p>")).toBe("</p>x")
+		})
+
+		it("fills the 128 characters with text, not with the space of leading empty blocks", () => {
+			const html = '<p class="ql-align-center"><br></p>'.repeat(400) + "<p>" + "a".repeat(5000) + "</p>"
+
+			expect(createNotePreviewFromContentText("rich", html)).toBe("a".repeat(128))
+		})
+
+		it("skips leading blank paragraphs and newlines", () => {
+			expect(createNotePreviewFromContentText("rich", "<p><br></p><p>Hello</p>")).toBe("Hello")
+			expect(createNotePreviewFromContentText("rich", "<p><br></p>\n<p><br></p><p>Hello</p><p><br></p><p>next</p>")).toBe("Hello")
+			expect(createNotePreviewFromContentText("rich", "\n<p>Hello</p>\n<p>next</p>")).toBe("Hello")
+		})
+
+		it("skips leading blocks without text, whatever their markup", () => {
+			for (const block of [
+				"<h1><br></h1>",
+				'<p class="ql-align-center"><br></p>',
+				"<p> </p>",
+				"<p>&nbsp;</p>",
+				'<p><img src="a.png"></p>'
+			]) {
+				expect(createNotePreviewFromContentText("rich", `${block}<p><br></p><p>Hello</p><p><br></p><p>next</p>`)).toBe("Hello")
+				expect(createNotePreviewFromContentText("rich", `${block}\n${block}\n<p>Hello</p>\n<p>next</p>`)).toBe("Hello")
+				expect(createNotePreviewFromContentText("rich", `${block}<p><br></p>${block}`)).toBe("")
+			}
+		})
+
+		it("keeps a newline inside a leading tag's attribute out of the preview", () => {
+			expect(createNotePreviewFromContentText("rich", '<p><img alt="a\nb" src="a.png"></p><p>Hello</p>')).toBe("Hello")
+		})
+
+		it("previews a long note of blocks without text quickly", () => {
+			const start = performance.now()
+
+			for (const block of ["<h1><br></h1>\n", "<p>&nbsp;</p>\n", "<p>&nbsp;</p><p><br></p>", "<p>&nbsp;</p>"]) {
+				expect(createNotePreviewFromContentText("rich", block.repeat(50_000) + "<p>Hello</p>")).toBe("Hello")
+			}
+
+			expect(performance.now() - start).toBeLessThan(budget(1000))
+		})
+
+		it("previews a blank note as an empty string", () => {
+			expect(createNotePreviewFromContentText("rich", "<p><br></p>")).toBe("")
+			expect(createNotePreviewFromContentText("rich", "<p><br></p>\n<p><br></p>")).toBe("")
+		})
 	})
 
 	describe("checklist", () => {
@@ -117,7 +172,7 @@ describe("createNotePreviewFromContentText", () => {
 	})
 
 	describe("other types", () => {
-		it("should strip tags and return first line", () => {
+		it("should return first line", () => {
 			const result = createNotePreviewFromContentText("other", "Line 1\nLine 2\nLine 3")
 
 			expect(result).toBe("Line 1")
@@ -127,6 +182,22 @@ describe("createNotePreviewFromContentText", () => {
 			const result = createNotePreviewFromContentText("other", "a".repeat(200))
 
 			expect(result.length).toBeLessThanOrEqual(128)
+		})
+
+		it('keeps "<" and entities as typed', () => {
+			for (const line of ["I <3 you", "#include <stdio.h>", "<!DOCTYPE html>", "Map<string, number> x", "Tom &amp; Jerry"]) {
+				expect(createNotePreviewFromContentText("other", `${line}\nsecond`)).toBe(line)
+			}
+		})
+
+		it("skips leading blank lines and keeps the first text line's indentation", () => {
+			expect(createNotePreviewFromContentText("other", "\nHello\nWorld")).toBe("Hello")
+			expect(createNotePreviewFromContentText("other", "\r\n \t\r\n\n  Hello\nWorld")).toBe("  Hello")
+		})
+
+		it("previews a blank note as an empty string", () => {
+			expect(createNotePreviewFromContentText("other", "\n")).toBe("")
+			expect(createNotePreviewFromContentText("other", "\r\n  \n ")).toBe("")
 		})
 	})
 
@@ -141,17 +212,29 @@ describe("createNotePreviewFromContentText", () => {
 	})
 })
 
-// The preview stops stripping once its first 128 characters are settled; it must match stripping and decoding
-// the whole first segment.
+// The preview stops stripping once its first 128 characters are settled; it must match separating, stripping and
+// decoding the whole first segment.
 describe("createNotePreviewFromContentText matches the whole-segment preview", () => {
 	function wholeSegmentPreview(type: "rich" | "other", content: string): string {
 		if (type === "rich") {
-			const segment = content.indexOf("<p><br></p>") === -1 ? (content.split("\n")[0] ?? "") : (content.split("<p><br></p>")[0] ?? "")
+			let from = 0
 
-			return decodeHtmlEntities(striptags(segment)).slice(0, 128)
+			while (true) {
+				const separator = content.includes("<p><br></p>", from) ? "<p><br></p>" : "\n"
+				const cut = content.indexOf(separator, from)
+				const segment = cut === -1 ? content : content.slice(0, cut)
+				const separated = segment.replace(/<\/(?:p|li|h[1-6]|div|blockquote|pre)>|<br\s*\/?>/gi, "$& ")
+				const text = decodeHtmlEntities(striptags(separated)).replace(/\s+/g, " ").trimStart()
+
+				if (text !== "" || cut === -1) {
+					return text.slice(0, 128).trimEnd()
+				}
+
+				from = cut + separator.length
+			}
 		}
 
-		return striptags(content.split("\n")[0] ?? "").slice(0, 128)
+		return (content.split("\n").find(line => line.trim() !== "") ?? "").slice(0, 128)
 	}
 
 	function expectSame(content: string): void {
@@ -178,6 +261,19 @@ describe("createNotePreviewFromContentText matches the whole-segment preview", (
 			expectSame(atCut("<a title=\"1 > 0\" href='x>y'>", before))
 			expectSame(atCut("<!-- a > b -- c -->", before))
 			expectSame(atCut("&amp;&lt;&#65;&#x42;", before))
+		}
+	})
+
+	it("a block end straddling the chunk cut", () => {
+		const untilCut = "<b></b>".repeat(580)
+
+		for (const end of ["</p>", "</h1>", "</blockquote>", "<br>", "<br />"]) {
+			for (let before = 1; before <= end.length; before++) {
+				const content = untilCut + "w".repeat(4096 - before - untilCut.length) + end + "next".repeat(2000)
+
+				expect(createNotePreviewFromContentText("rich", content)).toContain("w next")
+				expectSame(content)
+			}
 		}
 	})
 
@@ -217,6 +313,10 @@ describe("createNotePreviewFromContentText matches the whole-segment preview", (
 		expectSame("x".repeat(127) + "😀" + "y".repeat(5000))
 	})
 
+	it("whitespace runs and references straddling many chunks", () => {
+		expectSame("<p>a" + "&nbsp; ".repeat(5000) + "b</p>" + "<p>&nbsp;</p>".repeat(1000) + "c&nbsp;&amp;d" + "e".repeat(5000))
+	})
+
 	it("a long zero-padded numeric reference", () => {
 		expectSame("<p>" + "a".repeat(100) + "&#" + "0".repeat(9000) + "65;" + "b".repeat(200) + "</p>")
 		expectSame("<p>" + "a".repeat(100) + "&#" + "0".repeat(9000) + "65" + "b".repeat(200) + "</p>")
@@ -239,6 +339,9 @@ describe("createNotePreviewFromContentText matches the whole-segment preview", (
 		expectSame("\nsecond")
 		expectSame("<p><br></p>")
 		expectSame("<p><br></p><p>after</p>")
+		expectSame("<h1><br></h1><p><br></p><p>after</p>")
+		expectSame("<h1><br></h1>\n<p>&nbsp;</p>\n<p>after</p>\n<p>next</p>")
+		expectSame("<h1><br></h1><p><br></p><p>a</p>\n<p>b</p>")
 		expectSame("<p>a</p>\n<p>b</p><p><br></p><p>c</p>")
 		expectSame("<p>a</p><p><br></p><p>b</p>\n<p>c</p><p><br></p>")
 		expectSame(("<p>" + "line ".repeat(40) + "</p>\n").repeat(500))
@@ -284,6 +387,7 @@ describe("createNotePreviewFromContentText matches the whole-segment preview", (
 			}
 
 			expectSame(content)
+			expectSame("<h1><br></h1><p><br></p>\n<p>&nbsp;</p>\n" + content)
 		}
 	})
 })

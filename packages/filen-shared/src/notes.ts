@@ -4,56 +4,105 @@ import { decodeHtmlEntities } from "./htmlEntities"
 
 const PREVIEW_LENGTH = 128
 const STRIP_CHUNK = 4096
+const BLANK_PARAGRAPH = "<p><br></p>"
+const BLOCK_END = /<\/(?:p|li|h[1-6]|div|blockquote|pre)>|<br\s*\/?>/gi
 // Characters a strict reference can hold between its "&" and its closing ";".
 const REFERENCE_BODY_END = /[^#0-9A-Za-z]/g
 
-function beforeFirst(content: string, separator: string): string {
-	const index = content.indexOf(separator)
-
-	return index === -1 ? content : content.slice(0, index)
-}
-
-// striptags' stream keeps its tag state across chunks, so the chunk outputs concatenate to striptags(text)
-// and only grow at the end: once `enough` holds, later chunks only append past the preview.
-function stripUntil(text: string, enough: (stripped: string) => boolean): string {
-	if (text.length <= STRIP_CHUNK) {
-		return striptags(text)
-	}
-
-	const strip = striptags.init_streaming_mode()
-	let stripped = ""
-
-	for (let start = 0; start < text.length; start += STRIP_CHUNK) {
-		stripped += strip(text.slice(start, start + STRIP_CHUNK))
-
-		if (enough(stripped)) {
-			break
-		}
-	}
-
-	return stripped
-}
-
-// A reference match starts at "&" and holds no other "&", so only one starting at the last "&" can straddle
-// the cut, and only while everything after that "&" could still be its body.
-function decodedPreviewSettled(stripped: string): boolean {
-	const amp = stripped.lastIndexOf("&")
-
-	if (amp === -1) {
-		return stripped.length >= PREVIEW_LENGTH
-	}
-
-	REFERENCE_BODY_END.lastIndex = amp + 1
-
-	const settledEnd = REFERENCE_BODY_END.test(stripped) ? stripped.length : amp
-
-	return decodeHtmlEntities(stripped.slice(0, settledEnd)).length >= PREVIEW_LENGTH
+// Without a separator, stripping glues the text of adjacent blocks together.
+function separateBlocks(html: string): string {
+	return html.replace(BLOCK_END, "$& ")
 }
 
 // Rich notes are Quill HTML, whose text escapes `&`, `<` and `>`. Decoding after the tags are gone keeps
 // an escaped "<Header>" as text instead of stripping it.
-function richPreview(html: string): string {
-	return decodeHtmlEntities(stripUntil(html, decodedPreviewSettled)).slice(0, PREVIEW_LENGTH)
+function appendStripped(text: string, stripped: string): string {
+	return (text + decodeHtmlEntities(stripped)).replace(/\s+/g, " ").trimStart()
+}
+
+// A reference match starts at "&" and holds no other "&", so only one starting at the last "&" can straddle
+// the cut, and only while everything after that "&" could still be its body.
+function decodableLength(stripped: string): number {
+	const amp = stripped.lastIndexOf("&")
+
+	if (amp === -1) {
+		return stripped.length
+	}
+
+	REFERENCE_BODY_END.lastIndex = amp + 1
+
+	return REFERENCE_BODY_END.test(stripped) ? stripped.length : amp
+}
+
+// The text up to the first blank paragraph, or up to the first newline in a note that has none. A segment without
+// text (an empty heading, an image) is passed over like a leading blank line.
+// striptags' stream keeps its tag state across chunks, so the chunk outputs concatenate to the stripped text of
+// everything read and only grow at the end: once the preview is full, later chunks only append past it.
+function richPreview(content: string): string {
+	const strip = striptags.init_streaming_mode()
+	let separator = BLANK_PARAGRAPH
+	let start = 0
+	let searchFrom = 0
+	let text = ""
+	// Stripped text from an "&" on whose reference may continue in the next chunk.
+	let pending = ""
+
+	while (true) {
+		let cut = content.indexOf(separator, searchFrom)
+
+		// No blank paragraph is left, so none is searched for again.
+		if (cut === -1 && separator === BLANK_PARAGRAPH) {
+			separator = "\n"
+			cut = content.indexOf(separator, searchFrom)
+		}
+
+		const end = cut === -1 ? content.length : cut
+
+		while (start < end && text.length < PREVIEW_LENGTH) {
+			let chunkEnd = Math.min(start + STRIP_CHUNK, end)
+
+			// A chunk ends before its last "<", so no block end straddles two chunks.
+			if (chunkEnd < end) {
+				const lastTag = content.slice(start, chunkEnd).lastIndexOf("<")
+
+				chunkEnd = lastTag > 0 ? start + lastTag : chunkEnd
+			}
+
+			pending += strip(separateBlocks(content.slice(start, chunkEnd)))
+			start = chunkEnd
+
+			const decodable = decodableLength(pending)
+
+			text = appendStripped(text, pending.slice(0, decodable))
+			pending = pending.slice(decodable)
+		}
+
+		if (text !== "" || pending !== "" || cut === -1) {
+			return appendStripped(text, pending).slice(0, PREVIEW_LENGTH).trimEnd()
+		}
+
+		searchFrom = cut + separator.length
+	}
+}
+
+// Plain text, Markdown and code are stored as typed: "<" and "&" are text. The first line that is not blank
+// keeps its indentation.
+function firstTextLine(content: string): string {
+	const text = content.search(/\S/)
+
+	if (text === -1) {
+		return ""
+	}
+
+	const start = content.lastIndexOf("\n", text) + 1
+	const end = content.indexOf("\n", text)
+
+	return content.slice(start, end === -1 ? content.length : end)
+}
+
+// A slice keeps the string it was cut from alive, and previews outlive the note content in list caches.
+function detachedPreview(text: string): string {
+	return Array.from(text.slice(0, PREVIEW_LENGTH)).join("")
 }
 
 export function createNotePreviewFromContentText(type: "rich" | "checklist" | "other", content?: string): string {
@@ -63,16 +112,14 @@ export function createNotePreviewFromContentText(type: "rich" | "checklist" | "o
 		}
 
 		if (type === "rich") {
-			const blank = content.indexOf("<p><br></p>")
-
-			return richPreview(blank === -1 ? beforeFirst(content, "\n") : content.slice(0, blank))
+			return richPreview(content)
 		}
 
 		if (type === "checklist") {
-			return checklistParser.firstNonEmptyContent(content).slice(0, PREVIEW_LENGTH)
+			return detachedPreview(checklistParser.firstNonEmptyContent(content))
 		}
 
-		return stripUntil(beforeFirst(content, "\n"), stripped => stripped.length >= PREVIEW_LENGTH).slice(0, PREVIEW_LENGTH)
+		return detachedPreview(firstTextLine(content))
 	} catch {
 		return ""
 	}
