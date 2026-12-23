@@ -42,7 +42,7 @@ import { confirmDiscardUnsavedPreview, usePreviewUnsavedGuardStore } from "@/fea
 import { queryClient } from "@/queries/client"
 import { toast } from "sonner"
 import { i18n } from "@/lib/i18n"
-import { writeSignOutPending } from "@/lib/signOutPending"
+import { holdSignOutWrites, writeSignOutPending } from "@/lib/signOutPending"
 import { showSignOutOverlay } from "@/features/shell/lib/signOutOverlay"
 import { confirmMountsSignOut } from "@/features/mounts/lib/mountsStore"
 
@@ -192,6 +192,7 @@ async function signOut(run: SignOutRun): Promise<boolean> {
 	// live to complete (see signOutPending.ts); the overlay covers the wait, which the thumbnail wipe can
 	// stretch to seconds.
 	writeSignOutPending(true)
+	holdSignOutWrites()
 	showSignOutOverlay()
 
 	// The assistant first: a running turn's tools would otherwise keep reading (refilling the caches about to

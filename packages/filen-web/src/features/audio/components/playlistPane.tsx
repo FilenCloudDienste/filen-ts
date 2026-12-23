@@ -15,7 +15,12 @@ import {
 	ShuffleIcon,
 	XIcon
 } from "lucide-react"
-import { playlistFileTrack, removeTracksFromPlaylistAction, reorderPlaylistFileAction } from "@/features/audio/lib/playlists"
+import {
+	movePlaylistTrackAction,
+	playlistFileTrack,
+	removeTracksFromPlaylistAction,
+	reorderPlaylistFileAction
+} from "@/features/audio/lib/playlists"
 import { queueTracks } from "@/features/audio/lib/queueActions"
 import { AddPlaylistTracksDialog } from "@/features/audio/components/addPlaylistTracksDialog"
 import { PlaylistArtwork } from "@/features/audio/components/playlistArtwork"
@@ -26,7 +31,6 @@ import { isTrackReorderDrag, TRACK_DRAG_TYPE } from "@/features/audio/lib/trackD
 import { useKnownCoverUrl, useTrackMetadata } from "@/features/audio/hooks/useTrackMetadata"
 import { trackDisplayTitle } from "@/features/audio/lib/trackTags.logic"
 import { getTrackTags } from "@/features/audio/store/useTrackTagsStore"
-import { runBulk } from "@/lib/actions/bulk"
 import { runBulkActivity } from "@/lib/activity/activity"
 import { activityKeys } from "@/lib/activity/activity.logic"
 import type { Playlist, PlaylistFile } from "@filen/shared"
@@ -45,7 +49,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription } from "@/components/ui/empty"
 import { ignoredUnderOverlays, OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
-import { TRACK_ROW_ATTRIBUTE, trackMoveTarget, trackUuidOf } from "@/features/audio/lib/playlistKeys.logic"
+import { TRACK_ROW_ATTRIBUTE, trackUuidOf } from "@/features/audio/lib/playlistKeys.logic"
 import type { Options } from "react-hotkeys-hook"
 
 // The track moves fire only with focus in a track row, and stand down under any dialog or menu.
@@ -63,12 +67,13 @@ const TRACK_COLUMN_COUNT = 6
 // A track moved by drag, in the words its activity toast uses (locales/en/audio.ts, "Activity toasts").
 const PLAYLIST_TRACK_MOVE = activityKeys("audio:playlistTrackMove")
 
-// Moves a track onto another's place, by drag or by key. The row only moves once the save lands, so the wait shows as
-// an activity; resolves once it has.
-function moveTrack(playlist: Playlist, movedUuid: string, targetUuid: string): Promise<unknown> {
+// Runs a track's move, by drag or by key. The row only moves once the save lands, so the wait shows as an activity;
+// `write` resolves whether there was anything to move, and one that moved nothing leaves no result behind. Resolves
+// once the row has moved.
+function moveTrack(playlist: Playlist, movedUuid: string, write: () => Promise<boolean>): Promise<unknown> {
 	const moved = playlist.files.find(entry => entry.uuid === movedUuid)
 
-	if (moved === undefined || movedUuid === targetUuid) {
+	if (moved === undefined) {
 		return Promise.resolve()
 	}
 
@@ -76,14 +81,7 @@ function moveTrack(playlist: Playlist, movedUuid: string, targetUuid: string): P
 		items: [moved],
 		keys: PLAYLIST_TRACK_MOVE,
 		name: entry => trackDisplayTitle(getTrackTags(entry.uuid), entry.name),
-		run: (entries, onSettled) =>
-			runBulk(
-				entries,
-				async entry => {
-					await reorderPlaylistFileAction(playlist, entry.uuid, targetUuid)
-				},
-				onSettled
-			)
+		run: async entries => ({ succeeded: (await write()) ? entries : [], failed: [] })
 	})
 }
 
@@ -310,9 +308,24 @@ function TrackTableBody({
 	currentTrackUuid: string | null
 	disabled: boolean
 }) {
-	const [removingUuid, setRemovingUuid] = useState<string | null>(null)
+	// The tracks whose removal is running; one settling never ends another's spinner.
+	const [removingUuids, setRemovingUuids] = useState<ReadonlySet<string>>(() => new Set())
 	const [dragOverIndex, setDragOverIndex] = useState<number | null>(null)
 	const tbodyRef = useRef<HTMLTableSectionElement | null>(null)
+
+	function setRemoving(uuid: string, running: boolean): void {
+		setRemovingUuids(prev => {
+			const next = new Set(prev)
+
+			if (running) {
+				next.add(uuid)
+			} else {
+				next.delete(uuid)
+			}
+
+			return next
+		})
+	}
 
 	// Defs in features/audio/lib/playlistKeymap.ts: the keyboard's drag, on the track whose row holds focus. Scoped to
 	// this table and stopped here, so nothing bound to the same keys further up runs as well.
@@ -321,13 +334,13 @@ function TrackTableBody({
 		event.stopPropagation()
 
 		const uuid = trackUuidOf(event.target)
-		const target = uuid === null ? null : trackMoveTarget(playlist, uuid, step)
 
-		if (disabled || uuid === null || target === null) {
+		if (disabled || uuid === null) {
 			return
 		}
 
-		void moveTrack(playlist, uuid, target).then(() => {
+		// By step, not by the neighbour shown here: an earlier press may still be saving.
+		void moveTrack(playlist, uuid, async () => (await movePlaylistTrackAction(playlist, uuid, step)) !== null).then(() => {
 			// A reorder can take focus with the row React moved; give it back once the move has rendered.
 			requestAnimationFrame(() => {
 				if (document.activeElement === null || document.activeElement === document.body) {
@@ -444,9 +457,9 @@ function TrackTableBody({
 						index={virtualRow.index}
 						playing={file.uuid === currentTrackUuid}
 						dragOver={dragOverIndex === virtualRow.index}
-						removing={removingUuid === file.uuid}
+						removing={removingUuids.has(file.uuid)}
 						disabled={disabled}
-						setRemovingUuid={setRemovingUuid}
+						setRemoving={setRemoving}
 						setDragOverIndex={setDragOverIndex}
 					/>
 				)
@@ -480,13 +493,13 @@ interface TrackRowProps {
 	dragOver: boolean
 	removing: boolean
 	disabled: boolean
-	setRemovingUuid: (uuid: string | null) => void
+	setRemoving: (uuid: string, running: boolean) => void
 	setDragOverIndex: (index: number | null) => void
 }
 
 // Its handlers are built here from stable props (the live playlist, the body's state setters), so a
 // scroll that re-renders the body leaves every row whose own props did not change untouched.
-function TrackRow({ playlist, file, index, playing, dragOver, removing, disabled, setRemovingUuid, setDragOverIndex }: TrackRowProps) {
+function TrackRow({ playlist, file, index, playing, dragOver, removing, disabled, setRemoving, setDragOverIndex }: TrackRowProps) {
 	const { t } = useTranslation("audio")
 	const { record, pending, coverUrl } = useTrackMetadata(file)
 	const title = trackDisplayTitle(record, file.name)
@@ -495,7 +508,7 @@ function TrackRow({ playlist, file, index, playing, dragOver, removing, disabled
 	const cellClass = cn("py-1.5 transition-colors", dragOver ? "bg-accent" : "group-hover/trow:bg-accent/50")
 
 	async function handleRemove(): Promise<void> {
-		setRemovingUuid(file.uuid)
+		setRemoving(file.uuid, true)
 
 		try {
 			await removeTracksFromPlaylistAction(playlist, [file.uuid])
@@ -503,11 +516,15 @@ function TrackRow({ playlist, file, index, playing, dragOver, removing, disabled
 			toast.error(errorLabel(error))
 		}
 
-		setRemovingUuid(null)
+		setRemoving(file.uuid, false)
 	}
 
 	function handleReorder(movedUuid: string): void {
-		void moveTrack(playlist, movedUuid, file.uuid)
+		if (movedUuid === file.uuid) {
+			return
+		}
+
+		void moveTrack(playlist, movedUuid, async () => (await reorderPlaylistFileAction(playlist, movedUuid, file.uuid)) !== null)
 	}
 
 	function handleDragLeave(): void {

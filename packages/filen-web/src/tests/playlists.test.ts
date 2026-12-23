@@ -2,28 +2,57 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { QueryClient } from "@tanstack/react-query"
 import type { Dir, File as SdkFile, SocketEvent, UuidStr } from "@filen/sdk-rs"
 import { DIRECTORY_NOT_FOUND_PREFIX, PARENT_NOT_FOUND_PREFIX, type ErrorDTO } from "@/lib/sdk/errors"
+import { sdkErrorDTO } from "@/tests/support/sdkError"
 import { testUuid } from "@/tests/support/uuid"
 import type { Playlist } from "@filen/shared"
 
 const DOT_FILEN_UUID = testUuid("dotfilen")
 const PLAYLISTS_DIR_UUID = testUuid("playlistsdir")
 
-const { createDirectory, findDirectoryUuid, listDirectory, downloadFileBytes, uploadFileBytes, getFile, deleteFilePermanently } =
-	vi.hoisted(() => ({
-		createDirectory: vi.fn(),
-		findDirectoryUuid: vi.fn(),
-		listDirectory: vi.fn(),
-		downloadFileBytes: vi.fn(),
-		uploadFileBytes: vi.fn(),
-		getFile: vi.fn(),
-		deleteFilePermanently: vi.fn()
-	}))
+const {
+	createDirectory,
+	findDirectoryUuid,
+	listDirectory,
+	downloadFileBytes,
+	uploadFileBytes,
+	getFile,
+	readFileBytesRange,
+	getLastDriveEventId,
+	deleteFilePermanently
+} = vi.hoisted(() => ({
+	createDirectory: vi.fn(),
+	findDirectoryUuid: vi.fn(),
+	listDirectory: vi.fn(),
+	downloadFileBytes: vi.fn(),
+	uploadFileBytes: vi.fn(),
+	getFile: vi.fn(),
+	readFileBytesRange: vi.fn(),
+	getLastDriveEventId: vi.fn(),
+	deleteFilePermanently: vi.fn()
+}))
 
 // Mock boundary matching notesQueries.test.ts/drive.test.ts: the real sdk client module imports a Vite
 // `?worker`, unresolvable under node vitest.
 vi.mock("@/lib/sdk/client", () => ({
-	sdkApi: { createDirectory, findDirectoryUuid, listDirectory, downloadFileBytes, uploadFileBytes, getFile, deleteFilePermanently }
+	sdkApi: {
+		createDirectory,
+		findDirectoryUuid,
+		listDirectory,
+		downloadFileBytes,
+		uploadFileBytes,
+		getFile,
+		readFileBytesRange,
+		getLastDriveEventId,
+		deleteFilePermanently
+	}
 }))
+
+// Every load starts with nothing stored by an earlier one (playlistsServerState.test.ts covers those).
+vi.mock("@/lib/storage/adapter", async () => {
+	const { memoryKv } = await import("@/tests/support/memoryKv")
+
+	return { ...memoryKv().kv, kvEntriesJson: () => Promise.resolve([]), kvGetJson: () => Promise.resolve(null) }
+})
 
 // A bare, unconfigured QueryClient stands in for the real singleton — same rationale as
 // notesQueries.test.ts: only genuine setQueryData/getQueryData/cancelQueries mechanics are needed,
@@ -36,12 +65,13 @@ vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 async function freshPlaylists() {
 	vi.resetModules()
 
-	const [playlistsLib, playlistsQueries, socketHandlers, dotFilen, clientModule] = await Promise.all([
+	const [playlistsLib, playlistsQueries, socketHandlers, dotFilen, clientModule, socketSession] = await Promise.all([
 		import("@/features/audio/lib/playlists"),
 		import("@/features/audio/queries/playlists"),
 		import("@/features/audio/lib/socketHandlers"),
 		import("@/lib/dotFilen"),
-		import("@/queries/client")
+		import("@/queries/client"),
+		import("@/lib/sdk/socketSession")
 	])
 
 	// A factory-mocked module keeps its instance across vi.resetModules(): the cache is emptied here instead.
@@ -56,7 +86,14 @@ async function freshPlaylists() {
 			socketHandlers.handlePlaylistsDriveEvent(event)
 			dotFilen.handleDotFilenDriveEvent(event)
 		},
-		queryClient: clientModule.queryClient
+		queryClient: clientModule.queryClient,
+		// A clean read of an empty directory under a live socket: what is patched in from here on is the current list,
+		// which edits build on without a listing.
+		syncEmptyList: async () => {
+			socketSession.socketAuthenticated()
+			listDirectory.mockResolvedValueOnce({ dirs: [], files: [] })
+			await playlistsQueries.playlistsQueryRead()
+		}
 	}
 }
 
@@ -102,6 +139,9 @@ function mockDirectoryResolve(): void {
 
 beforeEach(() => {
 	vi.clearAllMocks()
+	// A file the drive no longer lists has no data left either.
+	readFileBytesRange.mockRejectedValue(sdkErrorDTO("FileChunkNotFound", "404"))
+	getLastDriveEventId.mockResolvedValue(1n)
 })
 
 describe("getPlaylistsDirectoryUuid", () => {
@@ -219,7 +259,9 @@ describe("mutatePlaylist (via renamePlaylistAction) — freshest-copy recompose"
 		mockDirectoryResolve()
 		uploadFileBytes.mockResolvedValue(fakeJsonFile(testUuid("saved"), "saved.json"))
 
-		const { renamePlaylistAction, playlistsQueryUpsert, playlistsQueryGet } = await freshPlaylists()
+		const { renamePlaylistAction, playlistsQueryUpsert, playlistsQueryGet, syncEmptyList } = await freshPlaylists()
+
+		await syncEmptyList()
 
 		const freshest = {
 			uuid: "p-1",
@@ -271,10 +313,15 @@ describe("write-lock serialization", () => {
 		mockDirectoryResolve()
 		uploadFileBytes.mockResolvedValue(fakeJsonFile(testUuid("saved"), "saved.json"))
 
-		const { addTracksToPlaylistAction, playlistsQueryGet } = await freshPlaylists()
+		const { addTracksToPlaylistAction, playlistsQueryUpsert, playlistsQueryGet, syncEmptyList } = await freshPlaylists()
 		const { narrowItem } = await import("@/features/drive/lib/item")
 
+		await syncEmptyList()
+
 		const base = { uuid: "p-1", name: "Mix", created: 1000, updated: 1000, files: [] }
+
+		playlistsQueryUpsert(base)
+
 		const driveItemA = narrowItem(fakeJsonFile(testUuid("a"), "a.mp3"))
 		const driveItemB = narrowItem(fakeJsonFile(testUuid("b"), "b.mp3"))
 
@@ -433,6 +480,8 @@ describe("dead-track prune (once per session)", () => {
 		})
 
 		// Removed and picked again while its check is out: the track is live after all.
+		listDirectory.mockResolvedValue({ dirs: [], files: [fakeJsonFile(testUuid("removed"), "p-1.json")] })
+		downloadFileBytes.mockResolvedValue(playlistJsonBytes(playlistWith("p-1", ["alive"], 2000)))
 		await addTracksToPlaylistAction(playlistWith("p-1", ["alive"], 2000), [narrowItem(fakeJsonFile(dead, "dead.mp3"))])
 		releaseDeadCheck()
 		await flushTasks()
@@ -735,7 +784,9 @@ describe("reorderPlaylistFileAction", () => {
 		mockDirectoryResolve()
 		uploadFileBytes.mockResolvedValue(fakeJsonFile(testUuid("saved"), "saved.json"))
 
-		const { reorderPlaylistFileAction, playlistsQueryUpsert, playlistsQueryGet } = await freshPlaylists()
+		const { reorderPlaylistFileAction, playlistsQueryUpsert, playlistsQueryGet, syncEmptyList } = await freshPlaylists()
+
+		await syncEmptyList()
 
 		// The displayed snapshot still shows A..E; the cache already holds the first drag's E-first order.
 		const displayed = playlistWith("p-1", ["A", "B", "C", "D", "E"])
@@ -752,7 +803,10 @@ describe("reorderPlaylistFileAction", () => {
 	it("is a no-op when either track has left the playlist", async () => {
 		mockDirectoryResolve()
 
-		const { reorderPlaylistFileAction } = await freshPlaylists()
+		const { reorderPlaylistFileAction, playlistsQueryUpsert, syncEmptyList } = await freshPlaylists()
+
+		await syncEmptyList()
+		playlistsQueryUpsert(playlistWith("p-1", ["A", "B"]))
 
 		await expect(reorderPlaylistFileAction(playlistWith("p-1", ["A", "B"]), "gone", "A")).resolves.toBeNull()
 		expect(uploadFileBytes).not.toHaveBeenCalled()

@@ -4,6 +4,7 @@ import { fileTypeExtension } from "@/features/drive/lib/preview.logic"
 import { kvGetJson } from "@/lib/storage/adapter"
 import { kvSetJsonQuiet } from "@/lib/storage/kvBestEffort"
 import { log } from "@/lib/log"
+import { signOutWritesHeld } from "@/lib/signOutPending"
 import { rangeReads, type RangeReadBudget } from "@/lib/media/rangeReads"
 import { holdRemuxWorker } from "@/lib/media/remuxClient"
 import type { EdgeAnalysis, WindowPermits } from "@/lib/media/remuxTypes"
@@ -313,7 +314,9 @@ async function analyzeInWorker(track: QueueTrack, signal: AbortSignal, permits: 
 export const trackEdges = new TrackEdgesService({
 	readRecord: uuid => kvGetJson(trackEdgesKey(uuid), trackEdgesRecordSchema),
 	writeRecord: (uuid, record) => {
-		void kvSetJsonQuiet(trackEdgesKey(uuid), record, "audio", "track edges")
+		if (!signOutWritesHeld()) {
+			void kvSetJsonQuiet(trackEdgesKey(uuid), record, "audio", "track edges")
+		}
 	},
 	analyze: analyzeInWorker,
 	reads: rangeReads,

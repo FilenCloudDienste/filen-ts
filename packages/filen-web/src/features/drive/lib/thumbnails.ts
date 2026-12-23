@@ -2,6 +2,7 @@ import * as Comlink from "comlink"
 import { onlineManager } from "@tanstack/react-query"
 import { sdkApi } from "@/lib/sdk/client"
 import { log } from "@/lib/log"
+import { onSignOutWritesHeld, signOutWritesHeld } from "@/lib/signOutPending"
 import { defaultObjectUrlFns, type ObjectUrlFns } from "@/lib/objectUrl"
 import { readThumbnailBlob, deleteThumbnail as deleteThumbnailBlob } from "@/features/drive/lib/thumbCache"
 import { thumbnailCategory, type ThumbnailCategory, type ThumbnailCopy, SDK_THUMBNAIL_DECODES } from "@/features/drive/lib/thumbnails.logic"
@@ -92,15 +93,22 @@ export interface ThumbnailServiceDeps extends ObjectUrlFns {
 // The real wiring: readThumbnailBlob/deleteThumbnail go straight to the main-thread OPFS read side
 // (no worker round trip — see thumbCache.ts), storeThumbnail crosses to the sdk worker (which owns
 // writeThumb and arms the once-per-session cache sweep there). storeThumbnail Comlink.transfers its
-// buffer in, mirroring previewSave.logic.ts's uploadFileBytes.
+// buffer in, mirroring previewSave.logic.ts's uploadFileBytes. Once a sign-out started nothing is stored:
+// the bytes in hand are still shown.
 export const defaultThumbnailDeps: ThumbnailServiceDeps = {
 	readThumbnailBlob,
 	deleteThumbnail: deleteThumbnailBlob,
-	storeThumbnail: (uuid, bytes) => sdkApi.storeThumbnail(uuid, Comlink.transfer(bytes, [bytes.buffer])),
-	copyThumbnails: copies => sdkApi.copyThumbnails(copies),
+	storeThumbnail: (uuid, bytes) =>
+		signOutWritesHeld() ? Promise.resolve() : sdkApi.storeThumbnail(uuid, Comlink.transfer(bytes, [bytes.buffer])),
+	copyThumbnails: copies => (signOutWritesHeld() ? Promise.resolve() : sdkApi.copyThumbnails(copies)),
 	...defaultObjectUrlFns,
 	getGenerator: category => generators.get(category)
 }
+
+// The worker also stores audio covers and finishes writes already handed to it.
+onSignOutWritesHeld(() => {
+	void sdkApi.holdThumbnailWrites()
+})
 
 // uuid -> live objectURL for a rendered thumbnail. Module-level for the tab's whole lifetime, bounded
 // to a viewport-derived LRU capacity (see thumbnailUrlCache.ts) — every entry is dropped either by

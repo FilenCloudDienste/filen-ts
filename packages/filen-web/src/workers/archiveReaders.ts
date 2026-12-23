@@ -15,7 +15,7 @@ import type {
 } from "@filen/sdk-rs"
 import { ErrorWithDTO } from "@/lib/sdk/errors"
 import { liftError } from "@/lib/sdk/jobErrors"
-import { raceAbort } from "@/lib/abort"
+import { cancelledError, raceAbort } from "@/lib/abort"
 import { log } from "@/lib/log"
 import type { EntryReadPlan } from "@/lib/sdk/archiveListing"
 
@@ -234,11 +234,7 @@ export function entryBuffer(size: number): { writer: WritableStream<Uint8Array>;
 
 // A read of a closed reader (sign-out, the archive left): the page shows it as a cancel, not a failure.
 export function readerClosed(): Error {
-	const error = new Error("archive reader is closed")
-
-	error.name = "Cancelled"
-
-	return error
+	return cancelledError("archive reader is closed")
 }
 
 // The SDK resolves with its report however the download ended, the writer aborted on an early end: a

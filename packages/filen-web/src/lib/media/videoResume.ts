@@ -1,6 +1,7 @@
 import { type } from "arktype"
 import { isResumablePosition } from "@filen/shared/videos"
 import { kvLoadOnce, kvSetJsonQuiet } from "@/lib/storage/kvBestEffort"
+import { signOutWritesHeld } from "@/lib/signOutPending"
 
 // Where a long video opened from Drive or Photos was left, kept on this device across sessions so the next open
 // resumes there. The Videos tab keeps its own synced progress for library titles (videos/lib/watchState.ts); this is
@@ -65,7 +66,9 @@ function trim(): void {
 }
 
 function persist(): void {
-	void kvSetJsonQuiet(KV_KEY, [...entries.values()], "media", "video resume positions")
+	if (!signOutWritesHeld()) {
+		void kvSetJsonQuiet(KV_KEY, [...entries.values()], "media", "video resume positions")
+	}
 }
 
 // The remembered position for `file`, in seconds, or undefined.

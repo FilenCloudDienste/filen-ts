@@ -5,30 +5,54 @@ import { act, renderHook, waitFor } from "@testing-library/react"
 import { focusManager, onlineManager } from "@tanstack/react-query"
 import type { Dir, File as SdkFile, SocketEvent, UuidStr } from "@filen/sdk-rs"
 
-const { createDirectory, findDirectoryUuid, listDirectory, downloadFileBytes, uploadFileBytes, getFile, subscribeToSocket, socket } =
-	vi.hoisted(() => {
-		// The bridge subscribes once per module life, so the callback it hands over is kept here.
-		const socket: { emit: (event: SocketEvent) => void } = { emit: () => undefined }
+const {
+	createDirectory,
+	findDirectoryUuid,
+	listDirectory,
+	downloadFileBytes,
+	uploadFileBytes,
+	getFile,
+	readFileBytesRange,
+	getLastDriveEventId,
+	subscribeToSocket,
+	socket
+} = vi.hoisted(() => {
+	// The bridge subscribes once per module life, so the callback it hands over is kept here.
+	const socket: { emit: (event: SocketEvent) => void } = { emit: () => undefined }
 
-		return {
-			createDirectory: vi.fn(),
-			findDirectoryUuid: vi.fn(),
-			listDirectory: vi.fn(),
-			downloadFileBytes: vi.fn(),
-			uploadFileBytes: vi.fn(),
-			getFile: vi.fn(),
-			subscribeToSocket: vi.fn((callback: (event: SocketEvent) => void) => {
-				socket.emit = callback
+	return {
+		createDirectory: vi.fn(),
+		findDirectoryUuid: vi.fn(),
+		listDirectory: vi.fn(),
+		downloadFileBytes: vi.fn(),
+		uploadFileBytes: vi.fn(),
+		getFile: vi.fn(),
+		readFileBytesRange: vi.fn(),
+		getLastDriveEventId: vi.fn(),
+		subscribeToSocket: vi.fn((callback: (event: SocketEvent) => void) => {
+			socket.emit = callback
 
-				return Promise.resolve()
-			}),
-			socket
-		}
-	})
+			return Promise.resolve()
+		}),
+		socket
+	}
+})
 
 vi.mock("@/lib/sdk/client", () => ({
-	sdkApi: { createDirectory, findDirectoryUuid, listDirectory, downloadFileBytes, uploadFileBytes, getFile, subscribeToSocket }
+	sdkApi: {
+		createDirectory,
+		findDirectoryUuid,
+		listDirectory,
+		downloadFileBytes,
+		uploadFileBytes,
+		getFile,
+		readFileBytesRange,
+		getLastDriveEventId,
+		subscribeToSocket
+	}
 }))
+
+vi.mock("@/lib/storage/adapter", async () => (await import("@/tests/support/memoryKv")).memoryKv().kv)
 
 // The same instance backs the provider below AND the write path's cache patches.
 vi.mock("@/queries/client", async () => ({ queryClient: (await import("@/tests/testQueryClient")).createTestQueryClient() }))
@@ -40,6 +64,8 @@ import { createPlaylist, forgetPlaylistsDirectory } from "@/features/audio/lib/p
 import { handlePlaylistsDriveEvent, registerPlaylistSocketHandlers } from "@/features/audio/lib/socketHandlers"
 import { socketBridge } from "@/lib/sdk/socket"
 import { socketAuthenticated, socketDropped } from "@/lib/sdk/socketSession"
+import { ErrorWithDTO } from "@/lib/sdk/errors"
+import { sdkErrorDTO } from "@/tests/support/sdkError"
 import { testUuid } from "@/tests/support/uuid"
 
 type DriveEvent = Extract<SocketEvent, { type: "drive" }>["inner"]
@@ -132,6 +158,9 @@ beforeEach(() => {
 	downloadFileBytes.mockImplementation((file: SdkFile) => Promise.resolve(playlistBytes(file)))
 	uploadFileBytes.mockImplementation(() => Promise.resolve(fakeJsonFile(testUuid("ownsave"))))
 	getFile.mockImplementation((uuid: string) => Promise.resolve(fakeJsonFile(uuid as UuidStr)))
+	// A file the drive no longer lists has no data left either.
+	readFileBytesRange.mockImplementation(() => Promise.reject(new ErrorWithDTO(sdkErrorDTO("FileChunkNotFound", "404"))))
+	getLastDriveEventId.mockImplementation(() => Promise.resolve(1n))
 
 	// The sync markers and the parsed-playlist memo are module state that outlives a test; each test
 	// starts from none, as a page load does, under a live socket.

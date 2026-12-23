@@ -36,15 +36,3 @@ export const TRACK_ROW_ATTRIBUTE = "data-track-uuid"
 export function trackUuidOf(target: EventTarget | null): string | null {
 	return hasClosest(target) ? (target.closest(`[${TRACK_ROW_ATTRIBUTE}]`)?.getAttribute(TRACK_ROW_ATTRIBUTE) ?? null) : null
 }
-
-// The track a move swaps places with: the one `step` rows away from `uuid`, or null at either end (or for a track no
-// longer listed).
-export function trackMoveTarget(playlist: Playlist, uuid: string, step: -1 | 1): string | null {
-	const index = playlist.files.findIndex(file => file.uuid === uuid)
-
-	if (index === -1) {
-		return null
-	}
-
-	return playlist.files[index + step]?.uuid ?? null
-}

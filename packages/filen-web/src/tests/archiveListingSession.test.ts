@@ -3,6 +3,7 @@ import type { AnyFile, ArchiveFormat, ListUpdate } from "@filen/sdk-rs"
 import type { ErrorDTO } from "@/lib/sdk/errors"
 import type { ListReportDTO } from "@/lib/sdk/jobErrors"
 import { log } from "@/lib/log"
+import { cancelledError } from "@/lib/abort"
 import type { ArchiveNameInfo, ListJobEvent, ListJobParams } from "@/workers/sdk.worker"
 import type { ArchiveSource } from "@/features/archive/lib/archiveSource"
 import { archiveEntry, packEntries, TEST_ARCHIVE, type EntrySpec } from "@/tests/support/archiveEntries"
@@ -524,6 +525,29 @@ describe("openListingSession", () => {
 		expect(session.getSnapshot().phase.type).toBe("starting")
 	})
 
+	// The reader's opening takes the slot and reads the index: a stop during it rejects the call, with no report.
+	it.each([
+		{ stage: "waiting for the slot", event: update("waitingForWorker") },
+		{ stage: "reading the index", event: update("reading", { bytesRead: MiB_N }) }
+	])("a stop while the archive is still being opened, $stage, shows the gate again", async ({ event }) => {
+		const { call, deps } = harness()
+		const session = openListingSession(source("a.zip", 10), deps)
+
+		session.start()
+		call(0).emit(event)
+		session.stop()
+		call(0).reject(cancelledError("cancelled"))
+		await settled()
+
+		expect(session.getSnapshot().phase).toEqual({ type: "gate", format: { type: "zip" } })
+		expect(deps.release).toHaveBeenCalledWith("job-1")
+
+		session.start()
+
+		expect(call(1).params.deliverEntries).toBe(true)
+		expect(session.getSnapshot().phase.type).toBe("starting")
+	})
+
 	it("stopping before the delay ran out shows the gate", async () => {
 		const { calls, deps } = harness()
 		const session = openListingSession(source("a.zip", 10), deps)
@@ -760,6 +784,32 @@ describe("openListingSession", () => {
 
 		expect(summary()).toMatchObject({ password: "required", verifying: false, verifyWaiting: false, verifyError: null })
 		expect(session.getSnapshot().store.entryCount).toBe(1)
+		expect(session.password()).toBeUndefined()
+	})
+
+	it("a stop while a check's reader is still being opened leaves no error", async () => {
+		const { call, deps } = harness()
+		const session = openListingSession(source("a.zip", 10), deps)
+
+		session.start()
+		call(0).emit(entriesEvent(["secret"]))
+		call(0).resolve(report({ password: "required" }))
+		await settled()
+
+		session.submitPassword("pw")
+		call(1).emit(update("waitingForWorker"))
+		session.stop()
+		call(1).reject(cancelledError("cancelled"))
+		await settled()
+
+		const phase = session.getSnapshot().phase
+
+		expect(phase.type === "done" ? phase.summary : null).toMatchObject({
+			password: "required",
+			verifying: false,
+			verifyWaiting: false,
+			verifyError: null
+		})
 		expect(session.password()).toBeUndefined()
 	})
 

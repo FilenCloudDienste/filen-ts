@@ -2,6 +2,7 @@ import { create } from "zustand"
 import { kvDelete, kvEntriesJson, kvGetJson } from "@/lib/storage/adapter"
 import { kvSetJsonQuiet } from "@/lib/storage/kvBestEffort"
 import { log } from "@/lib/log"
+import { signOutWritesHeld } from "@/lib/signOutPending"
 import {
 	planTrackTagEvictions,
 	trackTagRecordSchema,
@@ -31,7 +32,9 @@ let epoch = 0
 const elementDurations = new Map<string, number>()
 
 function persist(uuid: string, record: TrackTagRecord): void {
-	void kvSetJsonQuiet(trackTagsKey(uuid), record, "audio", "track tags")
+	if (!signOutWritesHeld()) {
+		void kvSetJsonQuiet(trackTagsKey(uuid), record, "audio", "track tags")
+	}
 }
 
 // byUuid (up to TRACK_TAGS_MAX_RECORDS keys) is written in place to skip an O(n) copy per record: every

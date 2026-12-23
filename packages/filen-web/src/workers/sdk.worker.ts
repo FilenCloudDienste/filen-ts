@@ -148,6 +148,7 @@ import { THUMB_CACHE_CAP, type ThumbnailCopy } from "@/features/drive/lib/thumbn
 import {
 	DRIVE_THUMB_STORE,
 	copyThumbs,
+	holdThumbWrites,
 	removeStaleThumbGenerations,
 	storeCapSweeper,
 	writeStoreEntry,
@@ -167,6 +168,7 @@ import {
 import { createLinkedSearch, type LinkedSearchRange, type LinkedSearchRequest } from "@/workers/linkedSearch"
 import { createListBatcher } from "@/workers/archiveListPacker"
 import { createArchiveReaders, readerClosed, settleEntryReport } from "@/workers/archiveReaders"
+import { cancelledError } from "@/lib/abort"
 import { readAheadBudget, type EntryReadPlan } from "@/lib/sdk/archiveListing"
 import type { PackedEntryBatch } from "@/lib/sdk/archiveListing"
 import type { TransferClientConfig } from "@/features/settings/lib/transferConfig"
@@ -2337,7 +2339,7 @@ const api = {
 	// By upload/download transfer id, upload run id or drive job id; each is a no-op once that transfer has
 	// settled or the job or run is released. Pause stops bytes/progress without erroring the call.
 	cancelTransfer(id: string): void {
-		transferControls.get(id)?.abort.abort()
+		transferControls.get(id)?.abort.abort(cancelledError("cancelled"))
 	},
 	pauseTransfer(id: string): void {
 		transferControls.get(id)?.pause.pause()
@@ -3467,6 +3469,10 @@ const api = {
 
 		return copyThumbs(copies)
 	},
+	// A sign-out started, in this tab or another (lib/signOutPending.ts, which a worker can't read): see holdThumbWrites.
+	holdThumbnailWrites(): void {
+		holdThumbWrites()
+	},
 	// ── Audio metadata ───────────────────────────────────────────────────────
 	// Tags plus a cover thumbnail for one audio file, parsed here so the parser's reads go straight to
 	// the SDK by range. The cover is decoded through `makeThumbnail`, a Comlink proxy onto the thumbnail SDK; the
@@ -3935,7 +3941,7 @@ const api = {
 		if (prev !== null) {
 			// The calls that take an abort end now; the rest settle on their own before the client is freed.
 			for (const controls of transferControls.values()) {
-				controls.abort.abort()
+				controls.abort.abort(cancelledError("cancelled"))
 			}
 			for (const controller of previewAborts.values()) {
 				controller.abort()

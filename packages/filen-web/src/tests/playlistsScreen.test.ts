@@ -45,7 +45,8 @@ vi.mock("@/features/audio/lib/playlists", () => ({
 	deletePlaylistAction: vi.fn(),
 	renamePlaylistAction: vi.fn(),
 	removeTracksFromPlaylistAction: vi.fn(),
-	reorderPlaylistFileAction: vi.fn()
+	reorderPlaylistFileAction: vi.fn(),
+	movePlaylistTrackAction: vi.fn()
 }))
 
 // startPlaylist/startShuffledPlaylist import the real audioEngine singleton (real DOM/media-session
@@ -123,7 +124,8 @@ const { useAudioStore } = await import("@/features/audio/store/useAudioStore")
 const { resetTrackTags } = await import("@/features/audio/store/useTrackTagsStore")
 const { stringifyEnvelope } = await import("@filen/shared/session")
 const { trackTagsKey } = await import("@/features/audio/lib/trackTags.logic")
-const { reorderPlaylistFileAction } = await import("@/features/audio/lib/playlists")
+const { movePlaylistTrackAction, removeTracksFromPlaylistAction, reorderPlaylistFileAction } =
+	await import("@/features/audio/lib/playlists")
 const { registerAllActions } = await import("@/lib/keymap/actions")
 const { liveActionIds } = await import("@/lib/keymap/liveActions")
 const { onlineManager } = await import("@tanstack/react-query")
@@ -446,7 +448,7 @@ describe("playlists split view", () => {
 		}
 
 		it("shows the move as an activity naming the moved track", async () => {
-			vi.mocked(reorderPlaylistFileAction).mockResolvedValue(null)
+			vi.mocked(reorderPlaylistFileAction).mockResolvedValue(playlist())
 			usePlaylistsQuery.mockReturnValue(success(TWO))
 
 			renderSplitView("p2")
@@ -457,6 +459,19 @@ describe("playlists split view", () => {
 				expect(toast.success).toHaveBeenCalledWith("Moved Outro.mp3", expect.anything())
 			})
 			expect(reorderPlaylistFileAction).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ uuid: "p2" }), "f3", "f2")
+		})
+
+		it("reports no move when the drop changed nothing", async () => {
+			vi.mocked(reorderPlaylistFileAction).mockResolvedValue(null)
+			usePlaylistsQuery.mockReturnValue(success(TWO))
+
+			renderSplitView("p2")
+			dropOnto("Highway.flac", "f3")
+
+			await waitFor(() => {
+				expect(toast.dismiss).toHaveBeenCalled()
+			})
+			expect(toast.success).not.toHaveBeenCalled()
 		})
 
 		it("says why a move failed", async () => {
@@ -470,6 +485,89 @@ describe("playlists split view", () => {
 				expect(toast.error).toHaveBeenCalledWith("Couldn't move Outro.mp3", expect.objectContaining({ description: "Disk full" }))
 			})
 		})
+	})
+})
+
+describe("moving a track by key", () => {
+	function pressUp(rowButtonName: string): void {
+		const button = screen.getByRole("button", { name: rowButtonName })
+
+		act(() => {
+			button.focus()
+		})
+		fireEvent.keyDown(button, {
+			key: "ArrowUp",
+			code: "ArrowUp",
+			altKey: true,
+			shiftKey: true
+		})
+	}
+
+	it("moves by step, wherever the row is shown", async () => {
+		vi.mocked(movePlaylistTrackAction).mockResolvedValue(playlist())
+		usePlaylistsQuery.mockReturnValue(success(TWO))
+
+		renderSplitView("p2")
+		pressUp("Outro.mp3")
+		pressUp("Outro.mp3")
+
+		await waitFor(() => {
+			expect(toast.success).toHaveBeenCalledTimes(2)
+		})
+		expect(vi.mocked(movePlaylistTrackAction).mock.calls.map(([, uuid, step]) => [uuid, step])).toEqual([
+			["f3", -1],
+			["f3", -1]
+		])
+	})
+
+	it("reports no move when the track was already at the end", async () => {
+		vi.mocked(movePlaylistTrackAction).mockResolvedValue(null)
+		usePlaylistsQuery.mockReturnValue(success(TWO))
+
+		renderSplitView("p2")
+		pressUp("Highway.flac")
+
+		await waitFor(() => {
+			expect(toast.dismiss).toHaveBeenCalled()
+		})
+		expect(toast.success).not.toHaveBeenCalled()
+	})
+})
+
+describe("removing tracks", () => {
+	it("keeps each row busy until its own removal is saved", async () => {
+		const saves: (() => void)[] = []
+
+		vi.mocked(removeTracksFromPlaylistAction).mockImplementation(
+			() =>
+				new Promise(resolve => {
+					saves.push(() => {
+						resolve(null)
+					})
+				})
+		)
+		usePlaylistsQuery.mockReturnValue(success(TWO))
+
+		renderSplitView("p2")
+
+		const buttons = () =>
+			within(screen.getByRole("region", { name: "Focus" })).getAllByRole<HTMLButtonElement>("button", {
+				name: "Remove from playlist"
+			})
+		const busy = () => buttons().map(button => button.disabled)
+
+		for (const button of buttons()) {
+			fireEvent.click(button)
+		}
+
+		expect(busy()).toEqual([true, true])
+
+		await act(async () => {
+			saves[0]?.()
+			await Promise.resolve()
+		})
+
+		expect(busy()).toEqual([false, true])
 	})
 })
 

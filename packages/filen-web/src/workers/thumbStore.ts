@@ -28,18 +28,23 @@ export const DRIVE_THUMB_STORE: OpfsBlobStore = { dir: THUMB_DIR, ext: THUMB_EXT
 
 // Persists one entry's bytes, keyed by the uuid of the file it derives from (plus whatever the store
 // adds) — uuid rotates on any content change, so this is a plain overwrite-or-create with no versioning
-// concern of its own. A second tab (or a second in-worker caller) already holding this exact file's sync
-// access handle makes createSyncAccessHandle throw NoModificationAllowedError (proven live,
-// cross-context) — caught here and skipped: the caller's own bytes still render, there is simply
-// nothing new to persist this turn. Anything else that fails after the handle is acquired
-// (write/flush/quota) propagates, so the caller's own defensive wrapping (see sdk.worker.ts's
-// makeThumbnail/storeThumbnail) logs it once.
-export async function writeStoreEntry(store: OpfsBlobStore, key: string, bytes: Uint8Array): Promise<void> {
+// concern of its own. `held` is asked right before the entry is created; true drops the write.
+// A second tab (or a second in-worker caller) already holding this exact file's sync access handle makes
+// createSyncAccessHandle throw NoModificationAllowedError (proven live, cross-context) — caught here and
+// skipped: the caller's own bytes still render, there is simply nothing new to persist this turn.
+// Anything else that fails after the handle is acquired (write/flush/quota) propagates, so the caller's
+// own defensive wrapping (see sdk.worker.ts's makeThumbnail/storeThumbnail) logs it once.
+export async function writeStoreEntry(store: OpfsBlobStore, key: string, bytes: Uint8Array, held?: () => boolean): Promise<void> {
 	const name = `${key}${store.ext}`
-	let fileHandle: FileSystemFileHandle
+	const createEntry = async (): Promise<FileSystemFileHandle | null> => {
+		const dir = await cachedOpfsDirectory(store.dir)
+
+		return held?.() === true ? null : dir.getFileHandle(name, { create: true })
+	}
+	let fileHandle: FileSystemFileHandle | null
 
 	try {
-		fileHandle = await (await cachedOpfsDirectory(store.dir)).getFileHandle(name, { create: true })
+		fileHandle = await createEntry()
 	} catch (e) {
 		if (!isNotFoundError(e)) {
 			throw e
@@ -55,7 +60,11 @@ export async function writeStoreEntry(store: OpfsBlobStore, key: string, bytes: 
 
 		// Any other walks again, re-creating it.
 		forgetOpfsDirectory(store.dir)
-		fileHandle = await (await cachedOpfsDirectory(store.dir)).getFileHandle(name, { create: true })
+		fileHandle = await createEntry()
+	}
+
+	if (fileHandle === null) {
+		return
 	}
 
 	let handle: FileSystemSyncAccessHandle
@@ -84,8 +93,17 @@ export async function writeStoreEntry(store: OpfsBlobStore, key: string, bytes: 
 	}
 }
 
+// Set once a sign-out started, here or in another tab, and never lifted: the page reloads when it is done.
+let thumbWritesHeld = false
+
+// The drive's thumbnails (audio covers included) are written no more, so none lands after the wipe. The store itself
+// stays one a write re-creates: clearing the cache in the settings goes on without a reload.
+export function holdThumbWrites(): void {
+	thumbWritesHeld = true
+}
+
 export function writeThumb(uuid: string, bytes: Uint8Array): Promise<void> {
-	return writeStoreEntry(DRIVE_THUMB_STORE, uuid, bytes)
+	return writeStoreEntry(DRIVE_THUMB_STORE, uuid, bytes, () => thumbWritesHeld)
 }
 
 // How many thumbnail copies run at once in this worker: a copy job hands its files over in batches,

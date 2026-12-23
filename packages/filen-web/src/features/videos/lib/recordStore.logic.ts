@@ -2,7 +2,7 @@ import type { Type } from "arktype"
 import { InFlight, planSizeCapEviction } from "@filen/shared"
 import type { kvDelete, kvDeleteIfAt, kvEntriesJson, kvGetJson, kvKeys, kvSetJson } from "@/lib/storage/adapter"
 import { log } from "@/lib/log"
-import { readSignOutPending } from "@/lib/signOutPending"
+import { signOutWritesHeld } from "@/lib/signOutPending"
 
 // Small per-file records in kv under one prefix (probe records, artwork metadata, frame hints): read one
 // at a time and only when asked for, kept in a bounded memory cache, written behind, and held to a record
@@ -98,7 +98,7 @@ export class RecordStore<T extends StoredRecord> {
 
 	// Whether writes still reach kv: false once a sign-out started, here or in another tab.
 	public writable(): boolean {
-		if (!this.held && readSignOutPending()) {
+		if (!this.held && signOutWritesHeld()) {
 			this.held = true
 		}
 

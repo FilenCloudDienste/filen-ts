@@ -907,6 +907,30 @@ describe("sdk worker archive entries", () => {
 		expect(managedFuture.pauseSignal.freed).toBe(1)
 	})
 
+	it("rejects as cancelled when stopped while the reader is still being opened", async () => {
+		const opening = Promise.withResolvers<unknown>()
+
+		fakeClient.openArchiveReader.mockClear()
+		fakeClient.openArchiveReader.mockReturnValue(opening.promise)
+
+		const listing = listThroughReader("list-opening", { keepReportEntries: false, deliverEntries: true }, undefined, () => undefined)
+		const download = downloadThroughReader("entry-opening", PARAMS, undefined, sink().writer, () => undefined)
+		const listed = expect(listing).rejects.toMatchObject({ kind: "Cancelled" })
+		const downloaded = expect(download).rejects.toMatchObject({ kind: "Cancelled" })
+
+		await vi.waitFor(() => {
+			expect(fakeClient.openArchiveReader).toHaveBeenCalledTimes(2)
+		})
+
+		await api.cancelTransfer("list-opening")
+		await api.cancelTransfer("entry-opening")
+		await listed
+		await downloaded
+		await api.releaseJob("list-opening")
+
+		opening.reject(new Error("aborted"))
+	})
+
 	it("loads an entry's bytes into a buffer of its listed size, telling each phase once", async () => {
 		writing([
 			[1, 2],

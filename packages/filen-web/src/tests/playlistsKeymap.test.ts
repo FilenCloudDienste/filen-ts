@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import type { Playlist, PlaylistFile } from "@filen/shared"
+import type { Playlist } from "@filen/shared"
 import type { PlaylistEntry } from "@/features/audio/queries/playlists"
 import { PLAYLISTS_ACTIONS } from "@/features/audio/lib/playlistKeymap"
-import { playlistForKeyTarget, trackMoveTarget, trackUuidOf } from "@/features/audio/lib/playlistKeys.logic"
+import { playlistForKeyTarget, trackUuidOf } from "@/features/audio/lib/playlistKeys.logic"
 
 // The registry's only storage boundary, as every other keymap test stubs it.
 const { kvStore } = vi.hoisted(() => ({ kvStore: new Map<string, unknown>() }))
@@ -29,23 +29,8 @@ async function freshRegistry() {
 	return import("@/lib/keymap/registry")
 }
 
-function track(uuid: string): PlaylistFile {
-	return {
-		uuid,
-		name: `${uuid}.mp3`,
-		mime: "audio/mpeg",
-		size: 1,
-		bucket: "b",
-		key: "k",
-		version: 2,
-		chunks: 1,
-		region: "r",
-		playlist: "p"
-	}
-}
-
-function playlist(uuid: string, tracks: readonly string[] = []): Playlist {
-	return { uuid, name: uuid, created: 0, updated: 0, files: tracks.map(track) }
+function playlist(uuid: string): Playlist {
+	return { uuid, name: uuid, created: 0, updated: 0, files: [] }
 }
 
 function ok(entry: Playlist): PlaylistEntry {
@@ -126,19 +111,6 @@ describe("playlistForKeyTarget", () => {
 })
 
 describe("track moves", () => {
-	const list = playlist("p", ["a", "b", "c"])
-
-	it("swap with the neighbour in the move's direction", () => {
-		expect(trackMoveTarget(list, "b", -1)).toBe("a")
-		expect(trackMoveTarget(list, "b", 1)).toBe("c")
-	})
-
-	it("stop at either end and for a track no longer listed", () => {
-		expect(trackMoveTarget(list, "a", -1)).toBeNull()
-		expect(trackMoveTarget(list, "c", 1)).toBeNull()
-		expect(trackMoveTarget(list, "gone", 1)).toBeNull()
-	})
-
 	it("only fire with focus in a track row", () => {
 		const row = document.createElement("tr")
 		const button = document.createElement("button")

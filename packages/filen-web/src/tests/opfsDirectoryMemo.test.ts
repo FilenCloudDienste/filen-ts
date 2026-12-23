@@ -243,4 +243,36 @@ describe("thumbnail store over the memoized directory", () => {
 		expect(await readThumbnailBlob("a")).not.toBeNull()
 		expect(getDirectory).toHaveBeenCalledTimes(2)
 	})
+
+	it("writes no thumbnail once held, not even one already under way, and copies none", async () => {
+		const { root } = installRoot()
+
+		vi.resetModules()
+
+		const { copyThumbs, holdThumbWrites, writeThumb: write } = await import("@/workers/thumbStore")
+
+		await write("a", new Uint8Array([1]))
+
+		const late = write("b", new Uint8Array([2]))
+
+		holdThumbWrites()
+		await late
+		await write("c", new Uint8Array([3]))
+		await copyThumbs([{ from: "a", to: "d" }])
+
+		expect([...(await leaf(root)).files.keys()]).toEqual([`a${THUMB_EXT}`])
+	})
+
+	it("holds no other store with it", async () => {
+		const { root } = installRoot()
+
+		vi.resetModules()
+
+		const { holdThumbWrites, writeStoreEntry: write } = await import("@/workers/thumbStore")
+
+		holdThumbWrites()
+		await write({ dir: ["links"], ext: ".thumb" }, "a", new Uint8Array([1]))
+
+		expect([...(root.directories.get("links")?.files.keys() ?? [])]).toEqual(["a.thumb"])
+	})
 })

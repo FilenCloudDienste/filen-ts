@@ -48,6 +48,21 @@ export function markPlaylistsUnsynced(): void {
 	unsyncSignals++
 }
 
+// What vouches for a server read taken from here on: playlistsUnchangedSince.
+export interface PlaylistsMark {
+	signals: number
+	epoch: number | null
+}
+
+export function playlistsMark(): PlaylistsMark {
+	return { signals: unsyncSignals, epoch: currentSocketEpoch() }
+}
+
+// Whether the socket was live since the mark was taken and reported nothing about the Playlists directory.
+export function playlistsUnchangedSince(mark: PlaylistsMark): boolean {
+	return mark.signals === unsyncSignals && socketLiveSince(mark.epoch)
+}
+
 async function fetchPlaylistsQuery(): Promise<PlaylistEntry[]> {
 	const signals = unsyncSignals
 	const patches = patchCount
@@ -64,8 +79,13 @@ async function fetchPlaylistsQuery(): Promise<PlaylistEntry[]> {
 	return entries
 }
 
+// Whether the cache holds what the last clean read found, plus this tab's own writes, with nothing reported since.
+export function arePlaylistsSynced(): boolean {
+	return syncedAtSignal === unsyncSignals && socketLiveSince(syncedEpoch)
+}
+
 function playlistsStaleTime(): number {
-	return syncedAtSignal === unsyncSignals && socketLiveSince(syncedEpoch) ? PLAYLISTS_STALE_TIME : 0
+	return arePlaylistsSynced() ? PLAYLISTS_STALE_TIME : 0
 }
 
 export function usePlaylistsQuery(): UseQueryResult<PlaylistEntry[]> {

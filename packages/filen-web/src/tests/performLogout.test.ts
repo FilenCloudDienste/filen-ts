@@ -139,7 +139,7 @@ vi.mock("@/features/chats/lib/typing", () => ({ clearAllTyping }))
 vi.mock("@/features/chats/lib/messagesVersion", () => ({ detachUnreadBadges }))
 vi.mock("@/features/transfers/lib/control", () => ({ cancelActiveTransfers }))
 vi.mock("@/lib/sdk/socket", () => ({ socketBridge: { stop: socketStop } }))
-vi.mock("@/lib/sdk/client", () => ({ sdkApi: { logout: vi.fn() } }))
+vi.mock("@/lib/sdk/client", () => ({ sdkApi: { logout: vi.fn(), holdThumbnailWrites: vi.fn() } }))
 vi.mock("@/features/drive/lib/saveDownload", () => ({ wipeSwClient: vi.fn() }))
 vi.mock("@/lib/sdk/session", () => ({ clearSession: vi.fn(), broadcastAuth: vi.fn() }))
 vi.mock("@/lib/storage/adapter", () => ({
@@ -330,6 +330,14 @@ describe("performLogout", () => {
 	it("runs the wipe straight away when no preview buffer is dirty", async () => {
 		await expect(performLogout()).resolves.toBe(true)
 		expect(runLogout).toHaveBeenCalledTimes(1)
+	})
+
+	it("holds this page's gated writes until the reload, the flag being cleared before it", async () => {
+		const { signOutWritesHeld } = await import("@/lib/signOutPending")
+
+		await performLogout()
+
+		expect(signOutWritesHeld()).toBe(true)
 	})
 
 	it("wipes kv only while holding the assistant history's write lock", async () => {

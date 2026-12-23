@@ -465,6 +465,9 @@ export function openListingSession(
 			} else if (isArchivePasswordError(error)) {
 				// The reader's opening refused it: a 7z or RAR whose index is encrypted.
 				setPhase({ type: "needsPassword", wrong: error.kind === "ArchiveWrongPassword" || password !== undefined }, current.store)
+			} else if (error.kind === "Cancelled") {
+				// Stopped while the reader was still opening, which lists nothing: as if never started.
+				setPhase({ type: "gate", format: snapshot.info?.format ?? null }, current.store)
 			} else {
 				setPhase({ type: "failed", error, summary: null })
 			}

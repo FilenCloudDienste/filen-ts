@@ -20,6 +20,9 @@ export interface PlaylistFile {
 	// The owning playlist's uuid, restamped on every write, so a track snapshot built for one
 	// playlist can never silently carry into another's serialized file.
 	playlist: string
+	// Set on a track someone else shared: another account's file, which this one's drive never lists, so its absence
+	// there does not mean it is gone. Left out for the user's own files and by older app builds.
+	shared?: boolean
 }
 
 export interface Playlist {

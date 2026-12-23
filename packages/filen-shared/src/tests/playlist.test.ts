@@ -62,6 +62,14 @@ describe("parsePlaylist", () => {
 		expect(result?.files).toHaveLength(1)
 	})
 
+	it("keeps a track's shared mark, and reads a track without one as before", () => {
+		const files = [validPlaylistFile({ shared: true, coverArtUuid: "future-field" }), validPlaylistFile()]
+		const result = parsePlaylist(JSON.parse(JSON.stringify(validPlaylist({ files }))))
+
+		expect(result?.files).toEqual(files)
+		expect(result?.files.map(file => file.shared)).toEqual([true, undefined])
+	})
+
 	it.each([
 		["null", null],
 		["a string", "not an object"],

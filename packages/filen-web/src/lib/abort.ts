@@ -18,6 +18,16 @@ export function onAbort(signal: AbortSignal | undefined, callback: () => void): 
 	}
 }
 
+// The abort reason of work the user called off. Its kind reads as the SDK's own cancel (asErrorDTO), so whoever settles
+// on the reason before the SDK does still sees a cancel, not a failure.
+export function cancelledError(message: string): Error {
+	const error = new Error(message)
+
+	error.name = "Cancelled"
+
+	return error
+}
+
 function abortReason(signal: AbortSignal): Error {
 	return signal.reason instanceof Error ? signal.reason : new DOMException("aborted", "AbortError")
 }
