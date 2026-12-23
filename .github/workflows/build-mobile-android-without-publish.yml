@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   NODE_ENV: production
@@ -137,24 +137,51 @@ jobs:
       - name: Check the R8 scores
         run: pnpm run check:r8
 
+      - name: Collect the APK
+        run: |
+          APK=$(ls android/app/build/outputs/apk/release/*.apk | head -1)
+          cp "$APK" "${RUNNER_TEMP}/Filen-android.apk"
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: android-test-apk
+          path: ${{ runner.temp }}/Filen-android.apk
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  # Its own job: the only one whose token can write, and it runs no repository or third-party code.
+  publish:
+    needs: build-android-without-publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download the APK
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: android-test-apk
+          path: ${{ runner.temp }}/apk
+
       - name: Publish APK to rolling GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           # Attach the signed release APK to a rolling release so it can be tapped-to-install
           # directly on a phone. GitHub artifact downloads are always zipped; release assets are not.
-          APK=$(ls android/app/build/outputs/apk/release/*.apk | head -1)
-          cp "$APK" "${RUNNER_TEMP}/Filen-android.apk"
           # The tag is created once at the default branch head and never moved: GITHUB_TOKEN has no
           # workflows permission, so GitHub refuses (403) a tag at a commit whose .github/workflows
           # differ from main's, which is the case whenever main moved on during the build.
           NOTES="Rolling latest signed release APK for on-device testing. Build #${{ github.run_number }} · commit ${GITHUB_SHA}. On your phone, tap **Filen-android.apk** below to install (allow 'install unknown apps' if prompted)."
           if gh release view android-test-latest >/dev/null 2>&1; then
-            gh release upload android-test-latest "${RUNNER_TEMP}/Filen-android.apk" --clobber
+            gh release upload android-test-latest "${RUNNER_TEMP}/apk/Filen-android.apk" --clobber
             gh release edit android-test-latest --notes "$NOTES" --prerelease=false --latest=false
           else
             gh release create android-test-latest \
-              "${RUNNER_TEMP}/Filen-android.apk" \
+              "${RUNNER_TEMP}/apk/Filen-android.apk" \
               --latest=false \
               --title "Android test build (latest)" \
               --notes "$NOTES"

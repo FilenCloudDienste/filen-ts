@@ -16,6 +16,7 @@ on:
       - 'packages/filen-web/**'
       - 'packages/filen-office/**'
       - 'packages/filen-shared/**'
+      - 'packages/filen-assistant-node/**'
       - 'packages/filen-spellcheck/**'
       - 'packages/filen-encoding-detect/**'
       - 'scripts/build-rust-wasm.mjs'
@@ -32,6 +33,7 @@ on:
       - 'packages/filen-web/**'
       - 'packages/filen-office/**'
       - 'packages/filen-shared/**'
+      - 'packages/filen-assistant-node/**'
       - 'packages/filen-spellcheck/**'
       - 'packages/filen-encoding-detect/**'
       - 'scripts/build-rust-wasm.mjs'
@@ -45,8 +47,10 @@ on:
 permissions:
   contents: read
 
+# One run per push on main: the paths filter below compares only that push there, so a run cancelled by the next push
+# would leave the Cloud Files helper unbuilt.
 concurrency:
-  group: build-desktop-${{ github.ref }}
+  group: build-desktop-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:

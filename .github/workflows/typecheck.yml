@@ -13,6 +13,8 @@ on:
       - 'packages/filen-spellcheck/**'
       - 'packages/filen-encoding-detect/**'
       - 'packages/filen-releases/**'
+      - 'packages/filen-assistant-node/**'
+      - 'packages/filen-assistant-eval/**'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
       - 'patches/**'
@@ -29,19 +31,30 @@ on:
       - 'packages/filen-spellcheck/**'
       - 'packages/filen-encoding-detect/**'
       - 'packages/filen-releases/**'
+      - 'packages/filen-assistant-node/**'
+      - 'packages/filen-assistant-eval/**'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
       - 'patches/**'
       - 'package.json'
       - '.github/workflows/typecheck.yml'
 
+permissions:
+  contents: read
+
+# One run per push on main: the paths filter there sees that push only, so a run cancelled by the next push would leave
+# the packages it was checking unchecked. A branch's or pull request's filter compares all of it, so the newest run is enough.
 concurrency:
-  group: typecheck-${{ github.ref }}
+  group: typecheck-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
   changes:
     runs-on: ubuntu-latest
+    # paths-filter lists a pull request's files through the API.
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       filen-web: ${{ steps.filter.outputs.filen-web }}
       filen-mobile: ${{ steps.filter.outputs.filen-mobile }}
@@ -88,6 +101,12 @@ jobs:
               - 'packages/filen-desktop/**'
               - 'packages/filen-shared/**'
               - 'packages/filen-releases/**'
+              - 'packages/filen-assistant-node/**'
+              # The assistant bench (scripts/assistantBench) compiles the eval, and through it the document engines.
+              - 'packages/filen-assistant-eval/**'
+              - 'packages/filen-office/**'
+              # The e2e harness types its texts on the web app's English catalogs.
+              - 'packages/filen-web/src/locales/en/**'
               - 'pnpm-lock.yaml'
               - 'pnpm-workspace.yaml'
               - 'patches/**'

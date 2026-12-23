@@ -72,8 +72,8 @@ linked from the workspace — a change there is visible to the clients immediate
 ## CI
 
 Lint, typecheck and tests (`lint.yml`, `typecheck.yml`, `tests.yml`) run per package on every push
-and pull request that touches it (only tests for `filen-assistant-eval`); the web e2e suite runs nightly and on dispatch, and CodeQL on
-`main` and weekly.
+and pull request that touches it (`tests.yml` runs all three for `filen-assistant-eval` and
+`filen-assistant-node`); the web e2e suite runs nightly and on dispatch, and CodeQL on `main` and weekly.
 
 The mobile builds are the interesting ones. iOS and Android both build on every push to `main`
 without publishing, and a `filen-mobile@<version>` tag additionally ships them to TestFlight and

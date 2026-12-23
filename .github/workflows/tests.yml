@@ -33,15 +33,15 @@ on:
       - 'packages/filen-mobile/**'
       - 'packages/filen-web/**'
       - 'packages/filen-assistant-eval/**'
+      - 'packages/filen-assistant-node/**'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
       - 'patches/**'
       - 'package.json'
-      - '.github/workflows/tests.yml'
-      - '.github/workflows/release-desktop.yml'
-      - '.github/workflows/rollout-desktop.yml'
-      - '.github/workflows/desktop-e2e.yml'
-      - '.github/workflows/deploy-releases.yml'
+      - '.oxfmtrc.json'
+      # Suites in filen-releases and filen-desktop read them.
+      - '.github/workflows/**'
+      - '.github/actions/**'
 
   pull_request:
     paths:
@@ -55,15 +55,18 @@ on:
       - 'packages/filen-mobile/**'
       - 'packages/filen-web/**'
       - 'packages/filen-assistant-eval/**'
+      - 'packages/filen-assistant-node/**'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
       - 'patches/**'
       - 'package.json'
-      - '.github/workflows/tests.yml'
-      - '.github/workflows/release-desktop.yml'
-      - '.github/workflows/rollout-desktop.yml'
-      - '.github/workflows/desktop-e2e.yml'
-      - '.github/workflows/deploy-releases.yml'
+      - '.oxfmtrc.json'
+      # Suites in filen-releases and filen-desktop read them.
+      - '.github/workflows/**'
+      - '.github/actions/**'
+
+permissions:
+  contents: read
 
 env:
   # apt-get gives up on a stalled mirror after 30 s and retries, instead of waiting out the job's timeout.
@@ -75,6 +78,10 @@ jobs:
     # every job gated on it.
     if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || (inputs.spec == '' && inputs.project == '' && inputs.repeat == ''))
     runs-on: ubuntu-latest
+    # paths-filter lists a pull request's files through the API.
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       filen-shared: ${{ steps.filter.outputs.filen-shared }}
       filen-office: ${{ steps.filter.outputs.filen-office }}
@@ -101,6 +108,8 @@ jobs:
             filen-office:
               - '.github/workflows/tests.yml'
               - 'packages/filen-office/**'
+              - 'packages/filen-desktop/scripts/ci/e2e/assets/macroFrame.xlsm'
+              - 'packages/filen-web/src/tests/macroBridgeFuzz.test.ts'
               - 'packages/filen-shared/**'
               - 'pnpm-lock.yaml'
               - 'pnpm-workspace.yaml'
@@ -117,28 +126,35 @@ jobs:
             filen-encoding-detect:
               - '.github/workflows/tests.yml'
               - 'packages/filen-encoding-detect/**'
+              - 'packages/filen-spellcheck/rust-toolchain.toml'
               - 'scripts/build-rust-wasm.mjs'
               - 'pnpm-lock.yaml'
               - 'pnpm-workspace.yaml'
               - 'patches/**'
               - 'package.json'
             filen-releases:
-              - '.github/workflows/tests.yml'
-              - '.github/workflows/release-desktop.yml'
-              - '.github/workflows/rollout-desktop.yml'
-              - '.github/workflows/desktop-e2e.yml'
-              - '.github/workflows/deploy-releases.yml'
+              - '.github/workflows/**'
+              - '.github/actions/**'
               - 'packages/filen-releases/**'
+              - 'packages/filen-desktop/scripts/**'
               - 'packages/filen-shared/**'
               - 'pnpm-lock.yaml'
               - 'pnpm-workspace.yaml'
               - 'patches/**'
               - 'package.json'
+            # Of the workflows only those its suites read: this also starts the Windows and macOS jobs.
             filen-desktop:
               - '.github/workflows/tests.yml'
+              - '.github/workflows/release-desktop.yml'
+              - '.github/workflows/desktop-e2e.yml'
+              - '.github/workflows/build-desktop.yml'
+              - '.github/actions/**'
               - 'packages/filen-desktop/**'
               - 'packages/filen-shared/**'
               - 'packages/filen-releases/**'
+              - 'packages/filen-assistant-node/**'
+              - 'packages/filen-web/src/locales/en/**'
+              - 'packages/filen-web/src/features/settings/thirdPartyNotices.gen.ts'
               - 'pnpm-lock.yaml'
               - 'pnpm-workspace.yaml'
               - 'patches/**'
@@ -154,6 +170,7 @@ jobs:
             filen-web:
               - '.github/workflows/tests.yml'
               - 'packages/filen-web/**'
+              - 'packages/filen-mobile/src/locales/*.json'
               - 'packages/filen-office/**'
               - 'packages/filen-shared/**'
               - 'packages/filen-spellcheck/**'
@@ -166,7 +183,10 @@ jobs:
             filen-assistant-eval:
               - '.github/workflows/tests.yml'
               - 'packages/filen-assistant-eval/**'
+              - 'packages/filen-assistant-node/**'
+              - 'packages/filen-office/**'
               - 'packages/filen-shared/**'
+              - '.oxfmtrc.json'
               - 'pnpm-lock.yaml'
               - 'pnpm-workspace.yaml'
               - 'patches/**'
@@ -578,8 +598,9 @@ jobs:
       - name: Test
         working-directory: packages/filen-mobile
         run: pnpm test
-  # The eval imports the shipped assistant loop, prompts and tool schemas from @filen/shared; its
-  # typecheck, lint and unit suite need no model. arm64 because node-llama-cpp's prebuilt binaries are
+  # The eval imports the shipped assistant loop, prompts and tool schemas from @filen/shared and the
+  # model mapping from @filen/assistant-node, which the eval's install covers; neither package's
+  # typecheck, lint and unit suite needs a model. arm64 because node-llama-cpp's prebuilt binaries are
   # optional dependencies a frozen install cannot skip: ~7 MB there against ~355 MB of x64 CPU, CUDA
   # and Vulkan builds. The arch is also in setup-node's cache key, so this store never displaces the
   # x64 jobs' one.
@@ -611,6 +632,15 @@ jobs:
         run: pnpm run lint
       - name: Test
         working-directory: packages/filen-assistant-eval
+        run: pnpm test
+      - name: Typecheck (assistant-node)
+        working-directory: packages/filen-assistant-node
+        run: pnpm run typecheck
+      - name: Lint (assistant-node)
+        working-directory: packages/filen-assistant-node
+        run: pnpm run lint
+      - name: Test (assistant-node)
+        working-directory: packages/filen-assistant-node
         run: pnpm test
   # Everything for filen-web that needs NO live account and NO secrets. Deliberately outside the
   # `filen-web-e2e` concurrency group below: these used to sit in that group, so a six-second unit

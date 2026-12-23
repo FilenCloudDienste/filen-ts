@@ -37,13 +37,22 @@ on:
       - '.oxfmtrc.json'
       - '.github/workflows/lint.yml'
 
+permissions:
+  contents: read
+
+# One run per push on main: the paths filter there sees that push only, so a run cancelled by the next push would leave
+# the packages it was checking unchecked. A branch's or pull request's filter compares all of it, so the newest run is enough.
 concurrency:
-  group: lint-${{ github.ref }}
+  group: lint-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
   changes:
     runs-on: ubuntu-latest
+    # paths-filter lists a pull request's files through the API.
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       filen-web: ${{ steps.filter.outputs.filen-web }}
       filen-mobile: ${{ steps.filter.outputs.filen-mobile }}

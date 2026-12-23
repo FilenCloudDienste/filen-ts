@@ -19,6 +19,9 @@ concurrency:
   group: build-mobile-ios-without-publish-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
   NODE_ENV: production
   APP_ENV: production

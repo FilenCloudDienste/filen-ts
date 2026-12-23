@@ -40,6 +40,9 @@ on:
       - 'package.json'
       - '.github/workflows/office-corpus.yml'
 
+permissions:
+  contents: read
+
 env:
   # apt-get gives up on a stalled mirror after 30 s and retries, instead of waiting out the job's timeout.
   APT_NET: -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
@@ -47,10 +50,11 @@ env:
 jobs:
   # Vitest's --shard splits the test files by a hash of their path, so the shards together run every file once.
   # Each runner keeps Vitest's default pool (CPUs - 1 workers), so a timing test shares its machine as it did
-  # unsharded. One concurrency group per shard: shards sharing a group would cancel each other.
+  # unsharded. One concurrency group per shard: shards sharing a group would cancel each other. And one per event:
+  # a push to main has the nightly's ref, and a cancelled shard skips the nightly-only jobs below.
   test-office-corpus:
     concurrency:
-      group: filen-office-corpus-${{ github.ref }}-${{ matrix.shard }}
+      group: filen-office-corpus-${{ github.event_name }}-${{ github.ref }}-${{ matrix.shard }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     # The Open XML SDK suites add to each shard what the other suites take.
@@ -186,7 +190,7 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     needs: test-office-corpus
     concurrency:
-      group: filen-office-pdf-ua-${{ github.ref }}
+      group: filen-office-pdf-ua-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -282,7 +286,7 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     needs: test-office-corpus
     concurrency:
-      group: filen-office-fuzz-${{ github.ref }}
+      group: filen-office-fuzz-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -345,7 +349,7 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     needs: test-office-corpus
     concurrency:
-      group: filen-office-interop-${{ github.ref }}
+      group: filen-office-interop-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -446,7 +450,7 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     needs: test-office-corpus
     concurrency:
-      group: filen-office-fuzz-formats-${{ github.ref }}
+      group: filen-office-fuzz-formats-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -516,7 +520,7 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     needs: test-office-corpus
     concurrency:
-      group: filen-office-fuzz-macros-${{ github.ref }}
+      group: filen-office-fuzz-macros-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -589,7 +593,7 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     needs: test-office-corpus
     concurrency:
-      group: filen-office-sheet-${{ github.ref }}
+      group: filen-office-sheet-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -715,7 +719,7 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     needs: test-office-corpus
     concurrency:
-      group: filen-office-odf-${{ github.ref }}
+      group: filen-office-odf-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 90

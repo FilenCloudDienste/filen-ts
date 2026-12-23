@@ -45,6 +45,14 @@ describe("office corpus workflow", () => {
 		expect(WORKFLOW).toContain("dotnet restore --locked-mode")
 	})
 
+	it("keeps a push to main from cancelling the nightly, which has the same ref", () => {
+		const groups = [...WORKFLOW.matchAll(/^ {6}group: (.+)$/gmu)].map(match => match[1] ?? "")
+
+		expect(groups.length).toBeGreaterThan(1)
+
+		for (const group of groups) expect(group).toContain("-${{ github.event_name }}-${{ github.ref }}")
+	})
+
 	it("gives the ODF suites a pinned odfvalidator", () => {
 		const read = /process\.env\["(FILEN_OFFICE_ODFVALIDATOR)"\]/u
 
