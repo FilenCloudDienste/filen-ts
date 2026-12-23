@@ -3,14 +3,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { create } from "zustand"
-import type { DesktopSyncProblem, DesktopSyncProblemCause, DesktopSyncRetryOutcome } from "@filen/shared/desktop"
+import type {
+	DesktopSyncDeletionDecision,
+	DesktopSyncProblem,
+	DesktopSyncProblemCause,
+	DesktopSyncRetryOutcome
+} from "@filen/shared/desktop"
 import { DESKTOP_SYNC_PROBLEM_CAUSES } from "@filen/shared/desktop"
 import "@/lib/i18n"
 import { EN_CATALOGS } from "@/lib/i18n/catalog"
 import { PROBLEM_CAUSE_KEY } from "@/features/sync/lib/syncErrors.logic"
 
 const { api, copyText, toast } = vi.hoisted(() => ({
-	api: { problems: vi.fn(), retryAll: vi.fn() },
+	api: { problems: vi.fn(), retryAll: vi.fn(), heldDeletions: vi.fn() },
 	copyText: vi.fn(() => Promise.resolve(true)),
 	toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() }
 }))
@@ -23,13 +28,15 @@ function pairOf(
 		retryOutcome?: DesktopSyncRetryOutcome | null
 		problemsRevision?: string | null
 		paused?: boolean
+		heldDeletions?: number
+		deletionDecision?: DesktopSyncDeletionDecision
 	} = {}
 ) {
-	const { failed = 0, ...rest } = overrides
+	const { failed = 0, heldDeletions = 0, ...rest } = overrides
 
 	return {
 		id: "7",
-		issues: { conflicts: 0, heldDeletions: 0, unsyncable: 0, unsyncableUnlisted: 0, skippedSymlinks: 0, failed },
+		issues: { conflicts: 0, heldDeletions, unsyncable: 0, unsyncableUnlisted: 0, skippedSymlinks: 0, failed },
 		lastError: null as string | null,
 		halted: null,
 		refused: null,
@@ -242,6 +249,31 @@ describe("a pair's problems", () => {
 		for (const cause of DESKTOP_SYNC_PROBLEM_CAUSES) {
 			expect(sync[PROBLEM_CAUSE_KEY[cause]]).toBeTruthy()
 		}
+	})
+})
+
+describe("held deletions", () => {
+	const PARTIAL = /^Some or all of the deletions you approved couldn't be applied/
+
+	it("say above the list that a decision wasn't carried out, while it is so, with the same deletions still held", async () => {
+		api.heldDeletions.mockResolvedValue({
+			ok: true,
+			value: { passToken: "t1", reason: "scanIncomplete", total: 1, entries: [], gaps: [], gapsTotal: 0 }
+		})
+		push(pairOf({ heldDeletions: 1 }))
+		render(<IssuesTab pairId="7" />)
+
+		const reason = await screen.findByText(/because a scan didn't finish/)
+
+		expect(screen.queryByText(PARTIAL)).toBeNull()
+
+		push(pairOf({ heldDeletions: 1, deletionDecision: "approvalPartial" }))
+		expect(screen.getByText(PARTIAL).compareDocumentPosition(reason)).toBe(Node.DOCUMENT_POSITION_FOLLOWING)
+		// From the overview: the list itself is not read again.
+		expect(api.heldDeletions).toHaveBeenCalledOnce()
+
+		push(pairOf({ heldDeletions: 1 }))
+		expect(screen.queryByText(PARTIAL)).toBeNull()
 	})
 })
 

@@ -1,5 +1,6 @@
 import type { ErrorKind, HaltReason, SyncPairInfo, SyncPassEvent, SyncPassReport, SyncProblemPage, WatchStatus } from "@filen/sdk-rs"
 import type {
+	DesktopSyncDeletionDecision,
 	DesktopSyncHalt,
 	DesktopSyncIssueCounts,
 	DesktopSyncRefusal,
@@ -18,7 +19,7 @@ import { transferRetryStateOf } from "@filen/shared/transferRetry"
 import { stripVerbatimIn } from "../shared/verbatimPath.ts"
 import { modeName, type NativeSdk } from "./addon.ts"
 import { actionFailureText, classify, clip, clipPath, failureText } from "./errors.ts"
-import { refusal, reportSplit, unlistedUnsyncable } from "./plans.ts"
+import { deletionDecision, refusal, reportSplit, unlistedUnsyncable } from "./plans.ts"
 
 // How often at most the host reports what changed: overview pushes stay at 4 Hz however fast the engine emits.
 export const FEED_INTERVAL_MS = 250
@@ -56,6 +57,8 @@ export interface PairRuntime {
 	// it has the lock.
 	retryingOffline: boolean
 	refused: DesktopSyncRefusal | null
+	// What became of the user's last decision on the held deletions, and the token of the batch it left held.
+	heldDecision: HeldDecision | null
 	// The pair's cloud directory was deleted or trashed. The engine keeps retrying it, so only a pass that succeeds
 	// (after a restore from the trash) clears it; a failed or offline retry, or a paused pass that read nothing, keeps it.
 	rootDeleted: boolean
@@ -76,6 +79,11 @@ export interface PairRuntime {
 	retryOutcome: DesktopSyncRetryOutcome | null
 	// The revision of the pair's problems last counted; null before.
 	problemsRevision: string | null
+}
+
+export interface HeldDecision {
+	outcome: DesktopSyncDeletionDecision
+	token: string
 }
 
 export interface PairDegraded {
@@ -116,6 +124,7 @@ export function createPairRuntime(info?: SyncPairInfo, sdk?: NativeSdk): PairRun
 		halted: sdk === undefined ? null : connectionHalt(sdk, info?.lastPassFailure?.error.kind()),
 		retryingOffline: false,
 		refused: null,
+		heldDecision: null,
 		rootDeleted: false,
 		rootGeneration: 0,
 		passEnded: false,
@@ -188,6 +197,22 @@ function passHalt(sdk: NativeSdk, report: SyncPassReport): DesktopSyncHalt | nul
 	const connection = connectionHalt(sdk, report.passFailure?.error.kind())
 
 	return connection === "certificateUnverified" ? connection : (halt(sdk, report.halted) ?? connection)
+}
+
+// Only the pass that took a decision reports what became of it, while the batch it left stays held under the token of
+// that report: it is true until another batch or none is held.
+function decisionAfter(report: SyncPassReport, previous: HeldDecision | null): HeldDecision | null {
+	const token = report.deletionToken
+
+	if (token === undefined) {
+		return null
+	}
+
+	if (report.deletionDecision !== undefined) {
+		return { outcome: deletionDecision(report.deletionDecision), token }
+	}
+
+	return previous?.token === token ? previous : null
 }
 
 // The actions the engine announces before it runs them.
@@ -483,6 +508,11 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 				runtime.halted = passHalt(sdk, report)
 				runtime.refused = refusal(sdk, report.refused)
 
+				// A pass that found the pair paused looked at no deletion.
+				if (!report.paused) {
+					runtime.heldDecision = decisionAfter(report, runtime.heldDecision)
+				}
+
 				if (readCloudDirectory(report)) {
 					runtime.rootDeleted = false
 					runtime.rootGeneration++
@@ -615,7 +645,8 @@ export function runtimeOf(sdk: NativeSdk, info: SyncPairInfo, runtime: PairRunti
 		degraded: runtime.degraded,
 		stage: runtime.stage,
 		halted: runtime.rootDeleted ? "remoteRootDeleted" : runtime.halted,
-		refused: runtime.refused
+		refused: runtime.refused,
+		...(runtime.heldDecision === null ? {} : { deletionDecision: runtime.heldDecision.outcome })
 	}
 }
 
@@ -656,6 +687,9 @@ export interface RuntimeFeed {
 	rootsDeleted(roots: readonly string[]): void
 	// The user resumed the pair: its next InvalidState failure checks the cloud directory again, checked or not.
 	resumed(pairId: string): void
+	// The user decides anew on the pair's held deletions, before the engine is told: what became of the last decision is
+	// over.
+	heldDecided(pairId: string): void
 	// A retry of the pair's failures is asked for, before retryAll: the pages show it from now on. Its id, which
 	// `retryPass` names; null for a pair not listed.
 	retryAsked(pairId: string): number | null
@@ -1068,6 +1102,15 @@ export function createRuntimeFeed(
 		rootsDeleted: markRootsDeleted,
 		resumed: pairId => {
 			rootChecked.delete(pairId)
+		},
+		heldDecided: pairId => {
+			const runtime = state.get(pairId)
+
+			if (runtime !== undefined && runtime.heldDecision !== null) {
+				runtime.heldDecision = null
+				dirty = true
+				schedule()
+			}
 		},
 		retryAsked: pairId => {
 			if (!infos.has(pairId)) {

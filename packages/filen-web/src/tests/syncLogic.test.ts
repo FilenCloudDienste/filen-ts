@@ -23,6 +23,7 @@ import {
 	conflictsResolvedTone,
 	HALT_KEY,
 	HELD_REASON_KEY,
+	DELETION_DECISION_KEY,
 	HOLD_KEY,
 	INFO_NOTICE_KEY,
 	isRootRuleFile,
@@ -205,6 +206,7 @@ describe("sync copy", () => {
 			"exceededThreshold",
 			"restoreUnfinished"
 		])
+		expectAllKeysExist(DELETION_DECISION_KEY, ["approvalRefused", "approvalPartial", "restoreRefused"])
 		expectAllKeysExist(REFUSAL_KEY, ["remoteCollision", "localCollision"])
 		expectAllKeysExist(PLAN_LIST_KEY, ["actions", "held", "conflicts", "unsyncable", "skippedSymlinks", "ignored"])
 		expectAllKeysExist(ACTION_KIND_KEY, [

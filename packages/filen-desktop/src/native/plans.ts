@@ -4,6 +4,7 @@ import type {
 	PlannedAction,
 	PlannedConflict,
 	PlannedNodeKind,
+	SyncDeletionDecisionOutcome,
 	SyncFailure,
 	SyncFailureStep,
 	SyncGuardReason,
@@ -17,6 +18,7 @@ import type {
 import type {
 	DesktopSyncActionKind,
 	DesktopSyncConflict,
+	DesktopSyncDeletionDecision,
 	DesktopSyncHeldReason,
 	DesktopSyncIgnored,
 	DesktopSyncNodeKind,
@@ -121,6 +123,12 @@ const HELD_REASONS: Record<SyncGuardReason["tag"], DesktopSyncHeldReason> = {
 	RemoteEmptied: "remoteEmptied",
 	ExceededThreshold: "exceededThreshold",
 	RestoreUnfinished: "restoreUnfinished"
+}
+
+const DELETION_DECISIONS: Record<SyncDeletionDecisionOutcome["tag"], DesktopSyncDeletionDecision> = {
+	ApprovalRefused: "approvalRefused",
+	ApprovalPartial: "approvalPartial",
+	RestoreRefused: "restoreRefused"
 }
 
 // A directory that syncs under another path (a symlink to a directory inside the root, or to one outside that another
@@ -480,6 +488,10 @@ export function toIgnored(path: IgnoredPath): DesktopSyncIgnored {
 
 export function heldReason(guard: SyncGuardReason | undefined): DesktopSyncHeldReason | null {
 	return guard === undefined ? null : HELD_REASONS[guard.tag]
+}
+
+export function deletionDecision(outcome: SyncDeletionDecisionOutcome): DesktopSyncDeletionDecision {
+	return DELETION_DECISIONS[outcome.tag]
 }
 
 export function refusal(sdk: NativeSdk, reason: SyncPlanSummary["refused"]): DesktopSyncRefusal | null {

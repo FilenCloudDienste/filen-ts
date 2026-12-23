@@ -689,13 +689,19 @@ export function createHostEngine(ctx: OpsContext): HostEngine {
 		},
 		// The approval only covers the next pass, so one runs now; a paused pair's waits for the resume.
 		approveDeletions: async ({ pairId, passToken }) => {
-			await engine.approveDeletions(held(pairId).id, passToken)
+			const { id } = held(pairId)
+
+			feed.heldDecided(pairId)
+			await engine.approveDeletions(id, passToken)
 
 			return ops.requestPass({ pairId })
 		},
 		// Like an approval: the restore is the next pass's, which runs now unless the pair is paused.
 		restoreDeletions: async ({ pairId, passToken }) => {
-			await engine.restoreDeletions(held(pairId).id, passToken)
+			const { id } = held(pairId)
+
+			feed.heldDecided(pairId)
+			await engine.restoreDeletions(id, passToken)
 
 			return ops.requestPass({ pairId })
 		},

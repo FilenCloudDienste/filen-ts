@@ -100,6 +100,7 @@ export function mergeOverview(
 				stage: entry?.stage ?? null,
 				halted: entry?.halted ?? null,
 				refused: entry?.refused ?? null,
+				...(entry?.deletionDecision === undefined ? {} : { deletionDecision: entry.deletionDecision }),
 				review: pair.review,
 				notices: pair.notices,
 				rootProblem: pair.rootProblem,

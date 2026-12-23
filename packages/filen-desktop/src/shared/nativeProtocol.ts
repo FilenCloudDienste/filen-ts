@@ -18,6 +18,7 @@ import {
 	type DesktopSyncActivityKind,
 	type DesktopSyncConflict,
 	type DesktopSyncConflictResolved,
+	type DesktopSyncDeletionDecision,
 	type DesktopSyncError,
 	type DesktopSyncErrorCode,
 	type DesktopSyncHeldConflict,
@@ -222,6 +223,8 @@ const refusalSchema = type("'remoteCollision' | 'localCollision'")
 
 const retryOutcomeSchema = pinned<DesktopSyncRetryOutcome>()(type("'resolved' | 'remaining' | 'failed'"))
 
+const deletionDecisionSchema = pinned<DesktopSyncDeletionDecision>()(type("'approvalRefused' | 'approvalPartial' | 'restoreRefused'"))
+
 // A pair plus what the host knows live about it.
 const nativePairRuntimeSchema = type({
 	...pairFields,
@@ -239,6 +242,7 @@ const nativePairRuntimeSchema = type({
 	stage: stageSchema.or("null"),
 	halted: type("'localStorageFull' | 'remoteStorageFull' | 'offline' | 'certificateUnverified' | 'remoteRootDeleted' | null"),
 	refused: refusalSchema.or("null"),
+	"deletionDecision?": deletionDecisionSchema,
 	"+": "reject"
 })
 

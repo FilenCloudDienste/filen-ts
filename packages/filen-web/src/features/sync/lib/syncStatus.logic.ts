@@ -1,6 +1,7 @@
 import {
 	type DesktopSyncConflict,
 	type DesktopSyncConflictResolved,
+	type DesktopSyncDeletionDecision,
 	type DesktopSyncHalt,
 	type DesktopSyncHeldConflict,
 	type DesktopSyncHold,
@@ -182,6 +183,12 @@ export const HELD_REASON_KEY: Record<DesktopSyncHeldReason, SyncKey> = {
 	remoteEmptied: "heldRemoteEmptied",
 	exceededThreshold: "heldExceededThreshold",
 	restoreUnfinished: "heldRestoreUnfinished"
+}
+
+export const DELETION_DECISION_KEY: Record<DesktopSyncDeletionDecision, SyncKey> = {
+	approvalRefused: "heldApprovalRefused",
+	approvalPartial: "heldApprovalPartial",
+	restoreRefused: "heldRestoreRefused"
 }
 
 // The holds whose deletions are real, so Keep them can put the items back. The others may be deletions that never

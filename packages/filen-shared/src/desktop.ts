@@ -254,7 +254,8 @@ export interface DesktopLockStatus {
 }
 
 // A PIN check. A rejected one carries the backoff in effect; an attempt during it is rejected without being checked.
-export type DesktopLockAttempt = { ok: true } | { ok: false; retryAt: number | null }
+// `canceled`: the user chose to wait for the uploads of Filen in Finder (macOS), so no PIN was set.
+export type DesktopLockAttempt = { ok: true } | { ok: false; retryAt: number | null; canceled?: true }
 
 export interface DesktopLock {
 	status(): Promise<DesktopLockStatus>
@@ -501,6 +502,13 @@ export type DesktopSyncHeldReason =
 	| "exceededThreshold"
 	| "restoreUnfinished"
 
+// Why the approval or restoration of held deletions was not carried out whole; the batch, or what is left of it, stays
+// held.
+// approvalRefused: the cloud listing could not be trusted; the engine keeps the approval and applies it once it can.
+// approvalPartial: some or all were left out, as paths of the directory could not be read.
+// restoreRefused: the deletions may never have happened, so nothing was put back.
+export type DesktopSyncDeletionDecision = "approvalRefused" | "approvalPartial" | "restoreRefused"
+
 // Why a pass applies nothing: two items on one side resolve to the same path (only a mode switch adopting the
 // destination across such a pair refuses).
 export type DesktopSyncRefusal = "remoteCollision" | "localCollision"
@@ -596,6 +604,8 @@ export interface DesktopSyncPair {
 	stage: DesktopSyncStage | null
 	halted: DesktopSyncHalt | null
 	refused: DesktopSyncRefusal | null
+	// What became of the user's last decision on the deletions held now; absent when there is nothing to say of it.
+	deletionDecision?: DesktopSyncDeletionDecision
 	review: DesktopSyncReview | null
 	notices: DesktopSyncNotice[]
 	rootProblem: DesktopSyncRootProblem | null

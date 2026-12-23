@@ -367,6 +367,58 @@ describe("reduceEvents", () => {
 		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "idle", syncing: false })
 	})
 
+	it("keeps what became of a decision on held deletions while the same batch stays held", async () => {
+		const { runtime, posted } = feed()
+		const guard = { tag: "ScanIncomplete" } as const
+		const partial = { tag: "ApprovalPartial", inner: { reason: guard } } as const
+		const completes = (overrides: Parameters<typeof report>[0]) => {
+			runtime.events([passEvent({ tag: "PassCompleted", inner: { report: report(overrides) } })])
+		}
+		const heldAs = (deletionToken: string, overrides: Parameters<typeof report>[0] = {}) => {
+			completes({ heldDeletions: 3n, heldTotal: 3n, guard, deletionToken, ...overrides })
+		}
+		const shown = async () => {
+			await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+
+			return posted.findLast(message => message.t === "overview")?.pairs[0]
+		}
+
+		runtime.setPairs([pairInfo()])
+		runtime.subscribe(true)
+		heldAs("t1")
+		expect(await shown()).not.toHaveProperty("deletionDecision")
+
+		heldAs("t1", { deletionDecision: partial })
+		expect(await shown()).toHaveProperty("deletionDecision", "approvalPartial")
+
+		// Later passes hold the same batch without a word on the decision, and one that found the pair paused read nothing.
+		heldAs("t1")
+		completes({ paused: true })
+		runtime.events([passEvent(passFailed(fakeSdk.ErrorKind.Reqwest, "offline"))])
+		expect(await shown()).toHaveProperty("deletionDecision", "approvalPartial")
+		heldAs("t1")
+		expect(await shown()).toHaveProperty("deletionDecision", "approvalPartial")
+
+		// Another batch.
+		heldAs("t2")
+		expect(await shown()).not.toHaveProperty("deletionDecision")
+
+		heldAs("t2", {
+			deletionDecision: { tag: "ApprovalRefused", inner: { reason: { tag: "RemoteUnconverged", inner: { deletions: 3n } } } }
+		})
+		expect(await shown()).toHaveProperty("deletionDecision", "approvalRefused")
+
+		// A decision of a later pass replaces it.
+		heldAs("t2", { deletionDecision: { tag: "RestoreRefused", inner: { refusal: { tag: "Untrusted", inner: { absence: 0 } } } } })
+		expect(await shown()).toHaveProperty("deletionDecision", "restoreRefused")
+
+		// Nothing is held any more.
+		completes({})
+		expect(await shown()).not.toHaveProperty("deletionDecision")
+		heldAs("t2")
+		expect(await shown()).not.toHaveProperty("deletionDecision")
+	})
+
 	it("says a pass runs while another pair needs attention", async () => {
 		const { runtime, of } = feed()
 

@@ -228,6 +228,16 @@ describe("mergeOverview", () => {
 	})
 })
 
+describe("mergeOverview's decision on held deletions", () => {
+	const pairOf = (overrides: Partial<NativePairRuntime>) =>
+		mergeOverview({ state: "running" }, [runtimeOf(enginePair(), overrides)], [shellPair()], null).pairs[0]
+
+	it("is there while the host reports one", () => {
+		expect(pairOf({ deletionDecision: "approvalRefused" })).toHaveProperty("deletionDecision", "approvalRefused")
+		expect(pairOf({})).not.toHaveProperty("deletionDecision")
+	})
+})
+
 describe("mergeOverview display of verbatim Windows roots", () => {
 	const host: DesktopSyncHostState = { state: "running" }
 	const shown = (localRoot: string, lastError: string | null = null) =>

@@ -4,6 +4,7 @@ import { toast } from "sonner"
 import { useShallow } from "zustand/shallow"
 import { CircleCheckIcon } from "lucide-react"
 import type {
+	DesktopSyncDeletionDecision,
 	DesktopSyncHalt,
 	DesktopSyncHeldConflict,
 	DesktopSyncHeldDeletions,
@@ -31,6 +32,7 @@ import {
 	conflictDetailKey,
 	conflictResolvedToast,
 	conflictsResolvedTone,
+	DELETION_DECISION_KEY,
 	HALT_KEY,
 	HELD_REASON_KEY,
 	isRootRuleFile,
@@ -322,8 +324,19 @@ const HELD_DECISIONS = {
 type HeldDecision = keyof typeof HELD_DECISIONS
 
 // The deletions the last pass held back, and the approval or restoration of exactly those (the shell's pass token).
-// A paused pair runs no pass, so the decision waits for the resume and the same list stays.
-function HeldSection({ pairId, count, paused }: { pairId: string; count: number; paused: boolean }) {
+// A paused pair runs no pass, so the decision waits for the resume and the same list stays. `outcome`: what became of the
+// last decision on what is still held, when it was not carried out whole.
+function HeldSection({
+	pairId,
+	count,
+	paused,
+	outcome
+}: {
+	pairId: string
+	count: number
+	paused: boolean
+	outcome: DesktopSyncDeletionDecision | null
+}) {
 	const { t } = useTranslation(["sync", "common"])
 	const read = useSyncRead(`${pairId}:${String(count)}`, () => syncApi().heldDeletions(pairId))
 	const [confirming, setConfirming] = useState(false)
@@ -375,6 +388,7 @@ function HeldSection({ pairId, count, paused }: { pairId: string; count: number;
 	return (
 		<>
 			<SettingsGroup title={t("heldTitle")}>
+				{outcome === null ? null : <SettingsBlock className="text-sm">{t(DELETION_DECISION_KEY[outcome])}</SettingsBlock>}
 				{held === undefined ? (
 					read.error === null ? (
 						<SettingsBlock className="flex justify-center">
@@ -735,6 +749,7 @@ export function IssuesTab({ pairId }: { pairId: string }) {
 				lastError: pair?.lastError ?? null,
 				halted: pair?.halted ?? null,
 				refused: pair?.refused ?? null,
+				deletionDecision: pair?.deletionDecision ?? null,
 				paused: pair?.paused ?? false,
 				lastSyncedAt: pair?.lastSyncedAt ?? null,
 				retryId: pair?.retryId ?? 0,
@@ -806,6 +821,7 @@ export function IssuesTab({ pairId }: { pairId: string }) {
 					pairId={pairId}
 					count={issues.heldDeletions}
 					paused={issues.paused}
+					outcome={issues.deletionDecision}
 				/>
 			) : null}
 			{issues.unsyncable > 0 ? (

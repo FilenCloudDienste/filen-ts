@@ -417,10 +417,17 @@ export const sync = {
 	/** Held deletions — keep confirm body */
 	heldRestoreBody_other:
 		"{{count}} items deleted on one side are put back from the other side's copy, so they stay on both. Nothing is deleted.",
-	/** Toast — the held items are being put back */
-	heldRestored: "Keeping them. Filen puts them back on the side they were deleted from.",
+	/** Toast — Filen is about to try to put the held items back; it may not be able to */
+	heldRestored: "Keeping them. Filen tries to put them back on the side they were deleted from.",
 	/** Held deletions — kept while the pair is paused */
 	heldRestoredPaused: "Kept. Applies when you resume.",
+	/** Held deletions — shown above the list: none of the approved deletions is applied yet; Filen applies them later without being asked again */
+	heldApprovalRefused:
+		"The deletions you approved aren't applied yet. Filen applies them on its own once it can trust what it reads from the cloud directory.",
+	/** Held deletions — shown above the list: the deletions still listed were approved but not applied; possibly none was applied */
+	heldApprovalPartial: "Some or all of the deletions you approved couldn't be applied, because parts of the directory couldn't be read.",
+	/** Held deletions — shown above the list: the items the user chose to keep were not put back */
+	heldRestoreRefused: "Filen couldn't put these items back, so their deletions are still held.",
 	/** Held deletions — how many more are not listed */
 	heldMore: "and {{count}} more",
 	/** Held reason — a scan did not finish */

@@ -445,6 +445,10 @@ describe("fromNativeSchema", () => {
 				]
 			},
 			{ t: "overview", pairs: [{ ...runtime, halted: "remoteRootDeleted" }] },
+			...["approvalRefused", "approvalPartial", "restoreRefused"].map(deletionDecision => ({
+				t: "overview",
+				pairs: [{ ...runtime, deletionDecision }]
+			})),
 			{ t: "aggregate", state: "attention", syncing: false },
 			{ t: "aggregate", state: "offline", syncing: false },
 			{ t: "passEnded", pairId: "1" },
@@ -472,6 +476,7 @@ describe("fromNativeSchema", () => {
 		expect(accepts(fromNativeSchema, { t: "reply", id: 1, ok: true, value: null, error: { code: "unknown" } })).toBe(false)
 		expect(accepts(fromNativeSchema, { t: "overview", pairs: [{ ...runtime, id: 1 }] })).toBe(false)
 		expect(accepts(fromNativeSchema, { t: "overview", pairs: [{ ...runtime, secret: "x" }] })).toBe(false)
+		expect(accepts(fromNativeSchema, { t: "overview", pairs: [{ ...runtime, deletionDecision: "approved" }] })).toBe(false)
 		expect(accepts(fromNativeSchema, { t: "activity", entries: [{ pairId: "1", at: 1, kind: "passCompleted", relPath: "a\0" }] })).toBe(
 			false
 		)

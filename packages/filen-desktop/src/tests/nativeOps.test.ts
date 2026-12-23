@@ -5,7 +5,7 @@ import { createConvergence } from "../native/convergence.ts"
 import { classify } from "../native/errors.ts"
 import { createHostEngine } from "../native/ops.ts"
 import { createPlanRegistry } from "../native/plans.ts"
-import { createRuntimeFeed } from "../native/reducer.ts"
+import { createRuntimeFeed, FEED_INTERVAL_MS } from "../native/reducer.ts"
 import { type FromNative, opResult } from "../shared/nativeProtocol.ts"
 import {
 	action,
@@ -785,6 +785,36 @@ describe("native ops", () => {
 
 		await host.ops.restoreDeletions({ pairId: "1", passToken: "t3" })
 		expect(engine.requestPass.mock.calls).toEqual([[1n]])
+	})
+
+	it.each(["approveDeletions", "restoreDeletions"] as const)("drops what became of the last decision with %s", async op => {
+		const { feed, host, posted } = setup()
+		const shown = async () => {
+			await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+
+			return posted.findLast(message => message.t === "overview")?.pairs[0]
+		}
+
+		await host.refreshPairs()
+		feed.subscribe(true)
+		feed.events([
+			passEvent({
+				tag: "PassCompleted",
+				inner: {
+					report: report({
+						heldDeletions: 1n,
+						heldTotal: 1n,
+						guard: { tag: "ScanIncomplete" },
+						deletionToken: "t1",
+						deletionDecision: { tag: "ApprovalPartial", inner: { reason: { tag: "ScanIncomplete" } } }
+					})
+				}
+			})
+		])
+		expect(await shown()).toHaveProperty("deletionDecision", "approvalPartial")
+
+		await host.ops[op]({ pairId: "1", passToken: "t1" })
+		expect(await shown()).not.toHaveProperty("deletionDecision")
 	})
 
 	it("returns where a resolution put the copy that lost", async () => {
