@@ -7,7 +7,7 @@ import { TrashIcon, XIcon } from "lucide-react"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
-import { BulkActionButton, BulkActionMenuButton } from "@/components/selectionActionBar"
+import { BulkActionButton, BulkActionMenuButton, SelectionActionBar } from "@/components/selectionActionBar"
 import "@/lib/i18n"
 
 afterEach(() => {
@@ -27,6 +27,26 @@ function pressEnter(element: HTMLElement): void {
 	fireEvent.keyDown(element, { key: "Enter" })
 	fireEvent.keyUp(element, { key: "Enter" })
 }
+
+describe("SelectionActionBar", () => {
+	it("lets the actions wrap, so they stay inside a bar narrower than their row", async () => {
+		await renderSettled(
+			<SelectionActionBar
+				count={2}
+				onClear={vi.fn()}
+				clearKbdAction="drive.clearSelection"
+			>
+				<BulkActionButton
+					icon={TrashIcon}
+					label="Trash"
+					onClick={vi.fn()}
+				/>
+			</SelectionActionBar>
+		)
+
+		expect(screen.getByRole("button", { name: "Trash" }).parentElement?.classList.contains("flex-wrap")).toBe(true)
+	})
+})
 
 describe("BulkActionButton", () => {
 	it("keeps a disabled button with a reason focusable, described by the reason and inert", async () => {

@@ -20,25 +20,28 @@ export function RowTooltipContent({ className, children }: { className?: string;
 	)
 }
 
-// A styled tooltip that costs nothing until the pointer reaches its element: the tooltip is created on
-// pointer enter and dropped on leave, for marks repeated in every row of a long list. The stable wrapper owns
-// the hover, since the element under the pointer is swapped for the tooltip's trigger. The element should
-// carry its own accessible text; the tooltip is a visual aid only.
+// A styled tooltip that costs nothing until the pointer reaches its element, for marks repeated in every row of a
+// long list: it is created on the first pointer enter and only closed on leave, since dropping it would remount the
+// element, which may hold the focus or anchor an open menu. The stable wrapper owns the hover, since that first enter
+// does swap the element for the tooltip's trigger. The element should carry its own accessible text; the tooltip is a
+// visual aid only.
 export function LazyTooltip({ label, className, children }: { label: string; className?: string; children: ReactElement }) {
+	const [armed, setArmed] = useState(false)
 	const [open, setOpen] = useState(false)
 
 	return (
 		<span
 			className={className}
 			onPointerEnter={() => {
+				setArmed(true)
 				setOpen(true)
 			}}
 			onPointerLeave={() => {
 				setOpen(false)
 			}}
 		>
-			{open ? (
-				<Tooltip open>
+			{armed ? (
+				<Tooltip open={open}>
 					<TooltipTrigger render={children} />
 					<RowTooltipContent className="whitespace-pre-line">{label}</RowTooltipContent>
 				</Tooltip>

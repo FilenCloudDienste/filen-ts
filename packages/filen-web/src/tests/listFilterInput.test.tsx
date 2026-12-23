@@ -28,4 +28,34 @@ describe("ListFilterInput", () => {
 
 		expect(onChange).toHaveBeenCalledWith("")
 	})
+
+	it.each([{ isComposing: true }, { keyCode: 229 }])("leaves the keys of an input method alone (%o)", init => {
+		const onChange = vi.fn()
+		const onKeyDown = vi.fn()
+
+		render(
+			<ListFilterInput
+				value="ali"
+				onChange={onChange}
+				placeholder="Search contacts"
+				ariaLabel="Search contacts"
+				onKeyDown={onKeyDown}
+			/>
+		)
+
+		const box = screen.getByLabelText("Search contacts")
+
+		for (const key of ["Enter", "ArrowDown", "Escape"]) {
+			// fireEvent answers false once a handler prevents the default.
+			expect(fireEvent.keyDown(box, { key, ...init })).toBe(true)
+		}
+
+		expect(onKeyDown).not.toHaveBeenCalled()
+		expect(onChange).not.toHaveBeenCalled()
+
+		fireEvent.keyDown(box, { key: "Escape" })
+
+		expect(onKeyDown).toHaveBeenCalledTimes(1)
+		expect(onChange).toHaveBeenCalledWith("")
+	})
 })

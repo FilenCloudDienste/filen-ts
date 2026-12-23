@@ -40,7 +40,7 @@ export function SelectionActionBar(props: {
 				</TooltipIconButton>
 				<p className="text-sm text-muted-foreground">{props.countLabel ?? t("selectedCount", { count: props.count })}</p>
 			</div>
-			<div className="flex items-center gap-2">{props.children}</div>
+			<div className="flex min-w-0 flex-wrap items-center gap-2">{props.children}</div>
 		</div>
 	)
 }

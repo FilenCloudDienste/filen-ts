@@ -127,6 +127,24 @@ describe("SettingsSidebar search", () => {
 		expect(screen.getByRole("link", { name: "Appearance" })).toBeTruthy()
 	})
 
+	it.each([{ isComposing: true }, { keyCode: 229 }])("ignores the keys of an input method (%o)", init => {
+		type("password")
+
+		const active = searchBox().getAttribute("aria-activedescendant")
+
+		fireEvent.keyDown(searchBox(), { key: "ArrowDown", ...init })
+
+		expect(searchBox().getAttribute("aria-activedescendant")).toBe(active)
+
+		fireEvent.keyDown(searchBox(), { key: "Enter", ...init })
+
+		expect(navigate).not.toHaveBeenCalled()
+
+		fireEvent.keyDown(searchBox(), { key: "Escape", ...init })
+
+		expect(searchBox().value).toBe("password")
+	})
+
 	it("focuses the search on Mod+F, unless the page has a search of its own", () => {
 		function pressModF(): void {
 			act(() => {

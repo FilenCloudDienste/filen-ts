@@ -5,21 +5,20 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 // Image and Fallback stay direct children of Avatar (its Base UI Root): Fallback only renders while no
 // image has loaded (Base UI's own imageLoadingStatus gate). `src` is guarded here, the one sink: an SDK
 // avatar field can carry a non-URL placeholder, which as an <img> source would be requested from the
-// app's own origin before falling back to the initials.
+// app's own origin before falling back to the initials. The image is decorative: every caller names the
+// person beside it.
 export function UserAvatar({
 	src,
 	name,
 	size,
 	className,
-	fallbackClassName,
-	alt
+	fallbackClassName
 }: {
 	src: string | undefined
 	name: string
 	size?: "default" | "sm" | "lg"
 	className?: string
 	fallbackClassName?: string | undefined
-	alt?: string
 }) {
 	const safeSrc = safeAvatarUrl(src)
 
@@ -35,7 +34,7 @@ export function UserAvatar({
 			{safeSrc !== undefined ? (
 				<AvatarImage
 					src={safeSrc}
-					alt={alt}
+					alt=""
 					crossOrigin="anonymous"
 				/>
 			) : null}

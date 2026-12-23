@@ -10,7 +10,7 @@ import { UserAvatar } from "@/components/userAvatar"
 // stand-in shows what the sink hands it.
 vi.mock("@/components/ui/avatar", () => ({
 	Avatar: ({ children }: { children: ReactNode }) => createElement("span", null, children),
-	AvatarImage: ({ src }: { src: string }) => createElement("img", { src, alt: "" }),
+	AvatarImage: ({ src, alt }: { src: string; alt?: string }) => createElement("img", { src, alt }),
 	AvatarFallback: ({ children }: { children: ReactNode }) => createElement("span", { "data-testid": "fallback" }, children)
 }))
 
@@ -67,5 +67,11 @@ describe("UserAvatar", () => {
 		const { container } = render(createElement(UserAvatar, { src: "https://cdn.example/a.png", name: "alice" }))
 
 		expect(container.querySelector("img")?.getAttribute("src")).toBe("https://cdn.example/a.png")
+	})
+
+	it("marks the image as decorative, since the name stands beside it", () => {
+		const { container } = render(createElement(UserAvatar, { src: "https://cdn.example/a.png", name: "alice" }))
+
+		expect(container.querySelector("img")?.getAttribute("alt")).toBe("")
 	})
 })

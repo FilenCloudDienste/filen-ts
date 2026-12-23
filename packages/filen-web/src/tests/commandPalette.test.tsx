@@ -154,6 +154,28 @@ describe("PaletteBody", () => {
 		fireEvent.keyDown(box(), { key: "Escape" })
 		expect(onClose).toHaveBeenCalled()
 	})
+
+	it.each([{ isComposing: true }, { keyCode: 229 }])("ignores the keys of an input method (%o)", init => {
+		const onPick = vi.fn()
+		const onClose = vi.fn()
+
+		render(
+			<PaletteBody
+				items={ROWS}
+				onPick={onPick}
+				onClose={onClose}
+			/>
+		)
+
+		fireEvent.keyDown(box(), { key: "ArrowDown", ...init })
+		expect(box().getAttribute("aria-activedescendant")).toBe(screen.getAllByRole("option")[0]?.id)
+
+		fireEvent.keyDown(box(), { key: "Enter", ...init })
+		expect(onPick).not.toHaveBeenCalled()
+
+		fireEvent.keyDown(box(), { key: "Escape", ...init })
+		expect(onClose).not.toHaveBeenCalled()
+	})
 })
 
 describe("CommandPaletteHost", () => {

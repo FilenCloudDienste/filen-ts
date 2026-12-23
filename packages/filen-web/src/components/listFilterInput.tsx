@@ -1,6 +1,7 @@
 import type { KeyboardEvent, Ref } from "react"
 import { useTranslation } from "react-i18next"
 import { cn } from "@filen/shared"
+import { isImeKeydown } from "@filen/shared/keymap"
 import { SearchIcon, XIcon } from "lucide-react"
 import { Input } from "@/components/ui/input"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
@@ -56,6 +57,11 @@ export function ListFilterInput({
 					onChange(event.target.value)
 				}}
 				onKeyDown={event => {
+					// The input method's own keys: its candidates, its confirming Enter, its cancelling Escape.
+					if (isImeKeydown(event.nativeEvent)) {
+						return
+					}
+
 					onKeyDown?.(event)
 
 					if (event.defaultPrevented) {
