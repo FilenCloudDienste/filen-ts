@@ -438,6 +438,10 @@ export class SheetSpellingCheck {
 					? this.options.origin
 					: { row: held.cells[last * 2] ?? 0, col: held.cells[last * 2 + 1] ?? 0 }
 			const fetched = await this.source.cells(from, held === null ? "at" : "after")
+
+			// Its words are not checked: the spellchecker may have let its dictionary go with the dialog.
+			if (this.stopped) return null
+
 			// Past the origin the walk came round: the cells from there were checked.
 			let count = 0
 			let rank = this.rank

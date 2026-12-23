@@ -53,6 +53,13 @@ export class SpellcheckAbortError extends Error {
 	}
 }
 
+// Its worker was ended to stop another suggestion request, for something else than a new word: any request but the one
+// stopped is asked again.
+class SpellcheckWorkerEndedError extends SpellcheckAbortError {}
+
+// As above, and that request had overrun.
+class SpellcheckOverrunError extends SpellcheckWorkerEndedError {}
+
 interface Pending {
 	resolve: (response: SpellcheckResponse) => void
 	reject: (error: unknown) => void
@@ -188,7 +195,7 @@ export class SpellcheckHost {
 	// Bumped when verdicts may change (the user's words): answers to older requests are not cached.
 	private generation = 0
 	// The suggestion request running in the suggest worker, so a newer one can abandon it.
-	private running: { readonly slow: boolean; readonly abort: () => void } | undefined = undefined
+	private running: { readonly slow: boolean; readonly abort: (reason: SpellcheckAbortError) => void } | undefined = undefined
 	private disposed = false
 	// Documents being checked (open()); once none is, nothing is kept.
 	private documents = 0
@@ -316,7 +323,8 @@ export class SpellcheckHost {
 	}
 
 	// Corrections for a word, best first. A newer request abandons an older slow one; a request that overruns
-	// the time limit answers [] (its worker is replaced).
+	// the time limit answers []. Both replace the worker: the other requests it had are asked again, unless a new word
+	// is what abandoned the slow one, which supersedes them all.
 	async suggest(dictionary: string, word: string, options: SuggestOptions = {}): Promise<readonly string[]> {
 		const more = options.more ?? false
 		const key = `${dictionary}\u0000${more ? 1 : 0}\u0000${word}`
@@ -327,47 +335,76 @@ export class SpellcheckHost {
 
 		options.signal?.throwIfAborted()
 
-		// Only a slow (n-gram) request is worth a new worker; a fast one finishes first.
-		if (this.running?.slow === true) this.running.abort()
+		// Only a slow (n-gram) request is worth a new worker; a fast one finishes first. A slow one may follow up on an
+		// older word, so it supersedes nothing else.
+		if (this.running?.slow === true) this.running.abort(more ? new SpellcheckWorkerEndedError() : new SpellcheckAbortError())
 
 		const slot = this.suggester
 		const generation = this.generation
 		let timer: ReturnType<typeof setTimeout> | undefined
 		let timedOut = false
-		const abort = (): void => slot.terminate(new SpellcheckAbortError())
+		let abandoned = false
+		const abort = (reason: SpellcheckAbortError): void => {
+			abandoned = true
+			slot.terminate(reason)
+		}
 		const running = { slow: more, abort }
 		const onAbort = (): void => {
-			if (this.running === running) abort()
+			if (this.running === running) abort(new SpellcheckWorkerEndedError())
 		}
 
 		this.running = running
 		options.signal?.addEventListener("abort", onAbort, { once: true })
 
 		try {
-			await slot.ensure(dictionary)
+			for (;;) {
+				try {
+					await slot.ensure(dictionary)
 
-			const answer = slot.request(id => ({ type: "suggest", id, dictionary, word, ngram: more }))
-			const response = await new Promise<SpellcheckResponse>((resolve, reject) => {
-				timer = setTimeout(() => {
-					timedOut = true
-					abort()
-				}, this.options.suggestTimeoutMs ?? SUGGEST_TIMEOUT_MS)
-				answer.then(resolve, reject)
-			})
-			const suggestions = response.type === "suggested" ? response.suggestions : []
+					const answer = slot.request(id => ({ type: "suggest", id, dictionary, word, ngram: more }))
+					const response = await new Promise<SpellcheckResponse>((resolve, reject) => {
+						timer = setTimeout(() => {
+							timedOut = true
+							slot.terminate(new SpellcheckOverrunError())
+						}, this.options.suggestTimeoutMs ?? SUGGEST_TIMEOUT_MS)
+						answer.then(resolve, reject)
+					})
+					const suggestions = response.type === "suggested" ? response.suggestions : []
 
-			if (generation === this.generation) this.remember(key, suggestions)
+					if (generation === this.generation) this.remember(key, suggestions)
 
-			return suggestions
-		} catch (error) {
-			if (timedOut) {
-				// The same request would overrun again: its empty answer stands until the caches go.
-				if (generation === this.generation) this.remember(key, [])
+					return suggestions
+				} catch (error) {
+					clearTimeout(timer)
 
-				return []
+					if (timedOut) {
+						// The same request would overrun again: its empty answer stands until the caches go.
+						if (generation === this.generation) this.remember(key, [])
+
+						return []
+					}
+
+					// Asked again without waiting, so it is ahead of what an overrun request's caller asks next. Each
+					// ended worker settles the request it was ended for, so this ends.
+					const again =
+						error instanceof SpellcheckWorkerEndedError &&
+						!abandoned &&
+						options.signal?.aborted !== true &&
+						!this.disposed &&
+						generation === this.generation
+
+					if (!again) throw error
+
+					// The same word may be what overran.
+					const answered = this.suggestions.get(key)
+
+					if (answered !== undefined) return answered
+
+					// After an overrun, that next request must not end the new worker to abandon an older slow one: this one
+					// would wait behind it. Otherwise the request that ended the worker stays marked.
+					if (!more && error instanceof SpellcheckOverrunError) this.running = running
+				}
 			}
-
-			throw error
 		} finally {
 			clearTimeout(timer)
 			options.signal?.removeEventListener("abort", onAbort)

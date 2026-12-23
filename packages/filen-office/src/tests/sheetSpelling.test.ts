@@ -5,7 +5,8 @@ import {
 	cellSpellingIssues,
 	repeatedDeletionStart,
 	type SheetSpellingIssue,
-	type SheetSpellingSource
+	type SheetSpellingSource,
+	type SpellingCellBatch
 } from "../core/sheet"
 import { CellFlag, type SheetQueryResult, type SheetSessionApi } from "../core/sheet/protocol"
 import type { SpellingChecker } from "../core/spelling/checker"
@@ -345,6 +346,25 @@ describe("a spelling check", () => {
 
 		expect(tileEntry(tile, 0, 0)?.text).toBe("the")
 		expect(tileEntry(tile, 2, 0)?.text).toBe("teh")
+	})
+
+	it("checks no words once stopped while the cells were read", async () => {
+		const checker = fakeChecker()
+		const read = Promise.withResolvers<SpellingCellBatch>()
+		const source: SheetSpellingSource = { cells: () => read.promise, change: () => Promise.resolve(null) }
+		const spelling = new SheetSpellingCheck(checker, source, {
+			...RULES,
+			dictionary: DICTIONARY,
+			ignored: new SheetSpellingIgnores(),
+			origin: { row: 0, col: 0 }
+		})
+		const pending = spelling.next()
+
+		spelling.stop()
+		read.resolve({ cells: Uint32Array.of(0, 0), texts: ["teh"], more: false })
+
+		expect(await pending).toBeNull()
+		expect(checker.checks).toBe(0)
 	})
 
 	it("checks a text file's cells as typed", async () => {
