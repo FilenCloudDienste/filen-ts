@@ -1,14 +1,33 @@
+import type { KeyboardEvent as ReactKeyboardEvent } from "react"
 import { Radio as RadioPrimitive } from "@base-ui/react/radio"
 import { RadioGroup as RadioGroupPrimitive } from "@base-ui/react/radio-group"
+import type { BaseUIEvent } from "@base-ui/react/types"
 
 import { cn } from "@filen/shared"
 import { INVALID_RING_CLASS } from "@/components/ui/surface"
 
-function RadioGroup({ className, ...props }: RadioGroupPrimitive.Props) {
+// Only an arrow key on a radio is the group's. Any other control inside it, or in a popup it renders, keeps its own:
+// Base UI would move focus to a radio, and take the next focus of a radio for a choice.
+function leaveArrowsToControl(event: BaseUIEvent<ReactKeyboardEvent<HTMLDivElement>>): void {
+	if (event.key.startsWith("Arrow") && event.target instanceof Element && event.target.closest("[role=radio]") === null) {
+		event.preventBaseUIHandler()
+	}
+}
+
+function RadioGroup({ className, onKeyDown, onKeyDownCapture, ...props }: RadioGroupPrimitive.Props) {
 	return (
 		<RadioGroupPrimitive
 			data-slot="radio-group"
 			className={cn("grid w-full gap-3", className)}
+			onKeyDown={event => {
+				onKeyDown?.(event)
+				leaveArrowsToControl(event)
+			}}
+			// Both phases: the capture one marks the group as moved through by keyboard.
+			onKeyDownCapture={event => {
+				onKeyDownCapture?.(event)
+				leaveArrowsToControl(event)
+			}}
 			{...props}
 		/>
 	)

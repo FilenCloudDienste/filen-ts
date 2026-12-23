@@ -7,7 +7,17 @@ interface SliderProps extends SliderPrimitive.Root.Props {
 	getAriaValueText?: ((formattedValue: string, value: number, index: number) => string) | undefined
 }
 
-function Slider({ className, defaultValue, value, min: minProp, max: maxProp, getAriaValueText, ...props }: SliderProps) {
+// aria-label goes to the thumb's input, the control itself: Base UI passes only aria-labelledby on from the root.
+function Slider({
+	className,
+	defaultValue,
+	value,
+	min: minProp,
+	max: maxProp,
+	getAriaValueText,
+	"aria-label": label,
+	...props
+}: SliderProps) {
 	// Not destructuring defaults, which the React Compiler cannot lower.
 	const min = minProp ?? 0
 	const max = maxProp ?? 100
@@ -39,6 +49,7 @@ function Slider({ className, defaultValue, value, min: minProp, max: maxProp, ge
 					<SliderPrimitive.Thumb
 						data-slot="slider-thumb"
 						key={index}
+						aria-label={label}
 						getAriaValueText={getAriaValueText}
 						className="block size-4 shrink-0 rounded-2xl bg-white shadow-md ring-1 ring-black/10 transition-[color,box-shadow] duration-200 select-none not-dark:bg-clip-padding hover:ring-4 hover:ring-ring/30 has-focus-visible:ring-4 has-focus-visible:ring-ring/30 data-disabled:pointer-events-none"
 					/>

@@ -151,6 +151,17 @@ function press(key: string): void {
 	})
 }
 
+// The slider thumb's range input (jsdom lays nothing out, so Base UI keeps the thumb hidden from role queries).
+function range(): HTMLInputElement {
+	const input = document.querySelector<HTMLInputElement>("input[type=range]")
+
+	if (input === null) {
+		throw new Error("no slider")
+	}
+
+	return input
+}
+
 beforeAll(() => {
 	for (const def of PREVIEW_ACTIONS) {
 		registerAction(def)
@@ -282,18 +293,9 @@ describe("ComicPager", () => {
 
 		expect(await screen.findByText("page 1")).toBeTruthy()
 
-		// The thumb's range input (jsdom lays nothing out, so Base UI keeps the thumb hidden from role queries).
-		const range = (): HTMLInputElement => {
-			const input = document.querySelector<HTMLInputElement>("input[type=range]")
-
-			if (input === null) {
-				throw new Error("no slider")
-			}
-
-			return input
-		}
 		const thumb = range()
 
+		expect(thumb.getAttribute("aria-label")).toBe("Page")
 		expect(thumb.getAttribute("aria-valuetext")).toBe("Page 1 of 5")
 		act(() => {
 			fireEvent.keyDown(thumb, { key: "PageDown", code: "PageDown" })
@@ -301,6 +303,26 @@ describe("ComicPager", () => {
 		expect(await screen.findByText("page 2")).toBeTruthy()
 		expect(screen.getAllByText("2 / 5").length).toBeGreaterThan(0)
 		expect(range().getAttribute("aria-valuetext")).toBe("Page 2 of 5")
+	})
+
+	it.each([
+		{ step: "ArrowRight", direction: "ltr", forward: () => fireEvent.keyDown(range(), { key: "ArrowRight" }) },
+		{ step: "ArrowLeft", direction: "rtl", forward: () => fireEvent.keyDown(range(), { key: "ArrowLeft" }) },
+		{
+			step: "an assistive technology's increment",
+			direction: "ltr",
+			forward: () => fireEvent.change(range(), { target: { value: String(Number(range().value) + 1) } })
+		}
+	] as const)("steps the slider on from a spread with $step ($direction)", async ({ direction, forward }) => {
+		setComicLayout("spread")
+		setComicDirection(direction)
+		showComic(7)
+		expect(await screen.findByText("page 1")).toBeTruthy()
+
+		for (const pages of ["2–3", "4–5", "6–7", "6–7"]) {
+			forward()
+			expect(await screen.findAllByText(`${pages} / 7`)).toHaveLength(2)
+		}
 	})
 
 	it("keeps a page too large to show in its place with a note, the numbering the book's", async () => {

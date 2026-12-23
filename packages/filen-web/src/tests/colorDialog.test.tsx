@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { createElement } from "react"
 import type { Dir } from "@filen/sdk-rs"
 
@@ -134,6 +134,29 @@ describe("ColorDialog", () => {
 		})
 		expect(setColor.mock.calls[0]?.[1]).toBe("#1a2b3c")
 		expect(saveRecentDirColors).toHaveBeenCalledWith(["#1a2b3c"])
+	})
+
+	it("leaves arrow keys to the custom color's hue slider", async () => {
+		renderDialog("blue")
+		fireEvent.click(screen.getByRole("button", { name: "Custom color" }))
+
+		const input = await screen.findByLabelText<HTMLInputElement>("Hex value")
+		const before = input.value
+		const hue = screen.getByRole("slider", { name: "Hue" })
+
+		act(() => {
+			hue.focus()
+		})
+		// keyCode is what the picker reads.
+		await act(async () => {
+			fireEvent.keyDown(hue, { key: "ArrowRight", keyCode: 39 })
+			await Promise.resolve()
+		})
+
+		expect(input.value).not.toBe(before)
+		expect(document.activeElement).toBe(hue)
+		expect(setColor).not.toHaveBeenCalled()
+		expect(onClose).not.toHaveBeenCalled()
 	})
 
 	it("offers recent colors and applies one", async () => {

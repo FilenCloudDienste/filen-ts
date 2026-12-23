@@ -442,9 +442,18 @@ export function ComicPager({ source, store, pages, session }: ComicPagerProps) {
 							onValueChange={moved => {
 								setScrub(sliderPage(moved))
 							}}
-							onValueCommitted={moved => {
+							onValueCommitted={(moved, { reason }) => {
+								const position = sliderPage(moved)
+								const stepped = reason === "keyboard" || reason === "input-change"
+
 								setScrub(null)
-								jump(sliderPage(moved))
+
+								// A step onto the second page of the spread shown goes on to the next view.
+								if (stepped && position > (view[0] ?? 0) && viewOf(views, position) === viewIndex) {
+									forward()
+								} else {
+									jump(position)
+								}
 							}}
 						/>
 					</DirectionProvider>
