@@ -1,7 +1,7 @@
 import type { PdfLinkDestination, PdfLinkInfo, PdfLinkTarget, PdfRect } from "@filen/office/core/pdfedit/annotations"
 import { outlinePath, type PdfOutlineItem } from "@filen/office/dom/pdf"
 import type { RectSize } from "@filen/office/react/pdfedit/tools"
-import { classifyLink } from "@filen/shared/linkPolicy"
+import { typedLinkUrl } from "@filen/shared/linkPolicy"
 import { pdfToolState } from "@/features/pdf/tools/toolState"
 
 // The link tool's choices: where a link goes, read from and written to its dialog's fields, and the link being made or
@@ -37,21 +37,6 @@ export function linkForm(target: PdfLinkTarget | null): LinkForm {
 	return { kind: "uri", uri: target?.kind === "uri" ? target.uri : "", page: "", bookmark: null }
 }
 
-// A host name typed without a scheme ("example.com/docs"): a web address.
-const BARE_HOST = /^[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+(?::\d+)?(?:[/?#]\S*)?$/u
-// An email address typed without "mailto:".
-const BARE_EMAIL = /^[^\s@/:]+@[^\s@/:]+\.[^\s@/:]+$/u
-
-// The address as the link takes it: the shared link policy's URL, "https://" before a bare host name and "mailto:"
-// before a bare email address; null when the policy refuses it.
-export function linkUrl(typed: string): string | null {
-	const value = typed.trim()
-	const candidate = BARE_EMAIL.test(value) ? `mailto:${value}` : BARE_HOST.test(value) ? `https://${value}` : value
-	const verdict = classifyLink(candidate)
-
-	return verdict.kind === "external" ? verdict.url : null
-}
-
 // The 0-based page a typed page number names, null when it is not one of the document's.
 export function linkPage(typed: string, pageCount: number): number | null {
 	const value = typed.trim()
@@ -67,7 +52,7 @@ export function linkPage(typed: string, pageCount: number): number | null {
 export function linkDestination(form: LinkForm, pageCount: number, bookmarks: readonly PdfOutlineItem[]): PdfLinkDestination | null {
 	switch (form.kind) {
 		case "uri": {
-			const uri = linkUrl(form.uri)
+			const uri = typedLinkUrl(form.uri)
 
 			return uri === null ? null : { kind: "uri", uri }
 		}

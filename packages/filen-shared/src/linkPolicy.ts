@@ -78,3 +78,40 @@ export function classifyLink(raw: string | null | undefined): LinkVerdict {
 export function isWebLinkScheme(scheme: LinkScheme): boolean {
 	return scheme === "http:" || scheme === "https:"
 }
+
+// A host name typed without a scheme ("example.com/docs"): a web address.
+const BARE_HOST = /^[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+(?::\d+)?(?:[/?#]\S*)?$/u
+// An email address typed without "mailto:".
+const BARE_EMAIL = /^[^\s@/:]+@[^\s@/:]+\.[^\s@/:]+$/u
+
+// The schemes Quill's link format keeps (PROTOCOL_WHITELIST); it stores any other address as "about:blank".
+const RICH_TEXT_SCHEMES: readonly LinkScheme[] = ["http:", "https:", "mailto:", "tel:", "sms:"]
+
+function completeTypedLink(typed: string): string {
+	const value = typed.trim()
+
+	if (BARE_EMAIL.test(value)) {
+		return `mailto:${value}`
+	}
+
+	if (value.startsWith("//")) {
+		return `https:${value}`
+	}
+
+	return BARE_HOST.test(value) ? `https://${value}` : value
+}
+
+// An address the user typed as a link takes it: "https://" before a bare host name, "mailto:" before a bare email
+// address; null when classifyLink refuses it.
+export function typedLinkUrl(typed: string): string | null {
+	const verdict = classifyLink(completeTypedLink(typed))
+
+	return verdict.kind === "external" ? verdict.url : null
+}
+
+// typedLinkUrl for a link in a rich text note.
+export function typedRichTextLinkUrl(typed: string): string | null {
+	const verdict = classifyLink(completeTypedLink(typed))
+
+	return verdict.kind === "external" && RICH_TEXT_SCHEMES.includes(verdict.scheme) ? verdict.url : null
+}

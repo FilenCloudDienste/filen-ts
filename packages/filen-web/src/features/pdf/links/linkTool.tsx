@@ -14,6 +14,7 @@ import {
 	type ToolKeyName,
 	type ToolPointer
 } from "@filen/office/react/pdfedit/tools"
+import { typedLinkUrl } from "@filen/shared/linkPolicy"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Field, FieldError, FieldLabel } from "@/components/ui/field"
@@ -29,7 +30,6 @@ import {
 	linkEditing,
 	linkForm,
 	linkPage,
-	linkUrl,
 	movedLinkRect,
 	type LinkForm,
 	type LinkKind
@@ -310,7 +310,7 @@ function LinkDialog({ context, document, pageCount }: Pick<PdfToolPanelProps, "c
 	const [form, setForm] = useState<LinkForm>(() => linkForm(existing?.target ?? null))
 	const [bookmarks, setBookmarks] = useState<readonly PdfOutlineItem[] | null>(null)
 	const destination = linkDestination(form, pageCount, bookmarks ?? [])
-	const uriInvalid = form.kind === "uri" && form.uri.trim() !== "" && linkUrl(form.uri) === null
+	const uriInvalid = form.kind === "uri" && form.uri.trim() !== "" && typedLinkUrl(form.uri) === null
 	const pageInvalid = form.kind === "page" && form.page.trim() !== "" && linkPage(form.page, pageCount) === null
 	const [bookmarkFilter, setBookmarkFilter] = useState("")
 	const { choices: choosable, more: moreBookmarks, total: bookmarkCount } = linkBookmarkChoices(bookmarks ?? [], bookmarkFilter)

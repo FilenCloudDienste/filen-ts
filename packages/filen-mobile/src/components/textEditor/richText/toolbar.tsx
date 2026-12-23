@@ -8,10 +8,12 @@ import Menu, { type MenuButton } from "@/components/ui/menu"
 import useRichtextStore from "@/stores/useRichtext.store"
 import type { TextEditorEvents } from "@/components/textEditor"
 import type { QuillFormats, HeaderLevel } from "@/components/textEditor/richText/dom"
+import { listKind, type ListKind } from "@/components/textEditor/richText/quillFormats"
 import Text from "@/components/ui/text"
 import prompts from "@/lib/prompts"
-import { cn } from "@filen/shared"
-import { Platform } from "react-native"
+import alerts from "@/lib/alerts"
+import { cn, typedRichTextLinkUrl } from "@filen/shared"
+import { Platform, type AccessibilityProps } from "react-native"
 import logger from "@/lib/logger"
 import useOpenExternalLink from "@/hooks/useOpenExternalLink"
 
@@ -21,6 +23,12 @@ import useOpenExternalLink from "@/hooks/useOpenExternalLink"
 // ScrollView absorbs the rest on narrow devices.
 const ICON_SIZE = 16
 const BUTTON_CLASS = "flex-row items-center justify-center shrink-0 size-8"
+
+// Spread because pressto leaves importantForAccessibility out of its prop type, although it does reach native.
+const HIDDEN_FROM_SCREEN_READERS = {
+	accessible: false,
+	importantForAccessibility: "no-hide-descendants"
+} satisfies AccessibilityProps
 
 type IconName = ComponentProps<typeof FontAwesome6>["name"]
 
@@ -37,7 +45,7 @@ const TOGGLE_EVENT: Partial<Record<keyof QuillFormats, ToggleEventType>> = {
 	blockquote: "quillToggleBlockquote"
 }
 
-const ICON: Partial<Record<keyof QuillFormats, IconName>> = {
+const ICON = {
 	header: "heading",
 	bold: "bold",
 	italic: "italic",
@@ -45,38 +53,72 @@ const ICON: Partial<Record<keyof QuillFormats, IconName>> = {
 	link: "link",
 	"code-block": "code",
 	blockquote: "quote-right"
+} as const satisfies Partial<Record<keyof QuillFormats, IconName>>
+
+const LIST_ICON: Record<ListKind, IconName> = {
+	ordered: "list-ol",
+	bullet: "list-ul",
+	checklist: "list-check"
 }
 
-function listIcon(active: unknown): IconName {
-	switch (active) {
-		case "ordered": {
-			return "list-ol"
-		}
+const LIST_LABEL = {
+	ordered: "ordered_list",
+	bullet: "bullet_list",
+	checklist: "checklist"
+} as const satisfies Record<ListKind, string>
 
-		case "bullet": {
-			return "list-ul"
-		}
+const LABEL = {
+	header: "format_heading",
+	bold: "format_bold",
+	italic: "format_italic",
+	underline: "format_underline",
+	"code-block": "format_code_block",
+	link: "format_link",
+	blockquote: "format_quote",
+	list: "format_list"
+} as const satisfies Partial<Record<keyof QuillFormats, string>>
 
-		case "checked":
-		case "unchecked": {
-			return "list-check"
-		}
+type ButtonType = keyof typeof LABEL
 
-		default: {
-			return "list"
-		}
-	}
-}
+const BUTTON_TYPES: ButtonType[] = ["header", "bold", "italic", "underline", "code-block", "link", "blockquote", "list"]
 
-const BUTTON_TYPES: (keyof QuillFormats)[] = ["header", "bold", "italic", "underline", "code-block", "link", "blockquote", "list"]
-
-const Button = ({ type, dispatch }: { type: keyof QuillFormats; dispatch: (event: TextEditorEvents) => void }) => {
+const Button = ({ type, dispatch }: { type: ButtonType; dispatch: (event: TextEditorEvents) => void }) => {
 	const openExternalLink = useOpenExternalLink("textEditor")
 
 	const { t } = useTranslation()
 	const active = useRichtextStore(state => state.formats[type])
+	const list = useRichtextStore(state => (type === "list" ? listKind(state.formats.list) : null))
+	const href = useRichtextStore(state => (type === "link" && typeof state.formats.link === "string" ? state.formats.link : undefined))
+	const level = type === "header" && typeof active === "number" ? active : null
 	const textForeground = useResolveClassNames("text-foreground")
 	const textPrimary = useResolveClassNames("text-primary")
+
+	const promptForLink = (options: { title: string; okText: string; defaultValue?: string }) => {
+		prompts
+			.input({
+				...options,
+				message: t("enter_url"),
+				cancelText: t("cancel")
+			})
+			.then(response => {
+				if (response.cancelled || !response.value.trim()) {
+					return
+				}
+
+				const url = typedRichTextLinkUrl(response.value)
+
+				if (url === null) {
+					alerts.error(t("cannot_open_link"))
+
+					return
+				}
+
+				dispatch({
+					type: "quillAddLink",
+					data: url
+				})
+			})
+	}
 
 	const menuButtons = ((): MenuButton[] => {
 		switch (type) {
@@ -109,43 +151,34 @@ const Button = ({ type, dispatch }: { type: keyof QuillFormats; dispatch: (event
 				}
 
 				return [
-					{
-						id: "open",
-						title: t("open"),
-						icon: "openExternal" as const,
-						onPress: () => {
-							// The href comes from note content, which can be authored by another user, and
-							// arrives over the WebView bridge. It goes through the same funnel as every
-							// other untrusted link rather than straight to the OS — this was the one link
-							// surface in the app with no scheme check and no confirmation.
-							openExternalLink(active as string).catch(e =>
-								logger.warn("textEditor", "failed to open a link from the richtext toolbar", { error: e })
-							)
-						}
-					},
+					...(href !== undefined
+						? [
+								{
+									id: "open",
+									title: t("open"),
+									icon: "openExternal" as const,
+									onPress: () => {
+										// The href comes from note content, which can be authored by another user, and
+										// arrives over the WebView bridge. It goes through the same funnel as every
+										// other untrusted link rather than straight to the OS — this was the one link
+										// surface in the app with no scheme check and no confirmation.
+										openExternalLink(href).catch(e =>
+											logger.warn("textEditor", "failed to open a link from the richtext toolbar", { error: e })
+										)
+									}
+								}
+							]
+						: []),
 					{
 						id: "edit",
 						title: t("edit"),
 						icon: "edit" as const,
 						onPress: () => {
-							prompts
-								.input({
-									title: t("edit_link"),
-									message: t("enter_url"),
-									defaultValue: active as string,
-									okText: t("save"),
-									cancelText: t("cancel")
-								})
-								.then(response => {
-									if (response.cancelled || !response.value.trim()) {
-										return
-									}
-
-									dispatch({
-										type: "quillAddLink",
-										data: response.value.trim()
-									})
-								})
+							promptForLink({
+								title: t("edit_link"),
+								okText: t("save"),
+								defaultValue: href
+							})
 						}
 					},
 					{
@@ -236,49 +269,60 @@ const Button = ({ type, dispatch }: { type: keyof QuillFormats; dispatch: (event
 			return
 		}
 
-		prompts
-			.input({
-				title: t("insert_link"),
-				message: t("enter_url"),
-				okText: t("insert"),
-				cancelText: t("cancel")
-			})
-			.then(response => {
-				if (response.cancelled || !response.value.trim()) {
-					return
-				}
-
-				dispatch({
-					type: "quillAddLink",
-					data: response.value.trim()
-				})
-			})
+		promptForLink({
+			title: t("insert_link"),
+			okText: t("insert")
+		})
 	}
 
+	const hasMenu = menuButtons.length > 0
+
+	const accessibility = {
+		accessibilityRole: "button",
+		accessibilityLabel: level !== null ? t("format_heading_level", { level }) : list !== null ? t(LIST_LABEL[list]) : t(LABEL[type]),
+		accessibilityState: { selected: !!active }
+	} satisfies AccessibilityProps
+
+	const pressable = (
+		<PressableOpacity
+			rippleColor="transparent"
+			className={BUTTON_CLASS}
+			onPress={onPress}
+			hitSlop={5}
+			{...(hasMenu ? HIDDEN_FROM_SCREEN_READERS : accessibility)}
+		>
+			<FontAwesome6
+				name={type !== "list" ? ICON[type] : list !== null ? LIST_ICON[list] : "list"}
+				size={ICON_SIZE}
+				color={active ? (textPrimary.color as string) : (textForeground.color as string)}
+			/>
+			{level !== null && (
+				<View className="flex-row items-center justify-center absolute rounded-full size-4 -mt-4 -mr-4 overflow-hidden bg-background-secondary border border-border">
+					<Text className="text-foreground text-xs">{level}</Text>
+				</View>
+			)}
+		</PressableOpacity>
+	)
+
+	// On Android the menu makes only its direct child open it for TalkBack, and a gesture-handler button drops that click.
+	// So a plain view carries the name when there is a menu, and the pressable itself when there is none.
 	return (
 		<Menu
 			type="dropdown"
-			disabled={menuButtons.length === 0}
+			disabled={!hasMenu}
 			buttons={menuButtons}
 		>
-			<PressableOpacity
-				rippleColor="transparent"
-				className={BUTTON_CLASS}
-				enabled={menuButtons.length === 0}
-				onPress={onPress}
-				hitSlop={5}
-			>
-				<FontAwesome6
-					name={type === "list" ? listIcon(active) : (ICON[type] ?? "question")}
-					size={ICON_SIZE}
-					color={active ? (textPrimary.color as string) : (textForeground.color as string)}
-				/>
-				{type === "header" && active && (
-					<View className="flex-row items-center justify-center absolute rounded-full size-4 -mt-4 -mr-4 overflow-hidden bg-background-secondary border border-border">
-						<Text className="text-foreground text-xs">{active}</Text>
-					</View>
-				)}
-			</PressableOpacity>
+			{hasMenu ? (
+				<View
+					className="bg-transparent"
+					accessible={true}
+					{...accessibility}
+				>
+					{pressable}
+				</View>
+			) : (
+				pressable
+			)}
 		</Menu>
 	)
 }

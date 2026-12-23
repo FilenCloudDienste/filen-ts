@@ -42,6 +42,7 @@ const MarkdownPreviewButton = ({ id }: { id: string }) => {
 		>
 			<CrossGlassContainerView className="flex-row items-center justify-center rounded-full overflow-hidden size-12">
 				<PressableScale
+					className="size-12 items-center justify-center"
 					rippleColor="transparent"
 					onPress={onPress}
 				>

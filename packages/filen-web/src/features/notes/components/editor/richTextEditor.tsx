@@ -16,6 +16,7 @@ import {
 	LinkIcon,
 	UnlinkIcon
 } from "lucide-react"
+import { typedRichTextLinkUrl } from "@filen/shared/linkPolicy"
 import { RICH_TEXT_QUILL_FORMATS } from "@filen/shared/dom"
 import type { NoteEditorController } from "@/features/notes/hooks/useNoteEditor"
 import { useLatestRef } from "@/lib/useLatestRef"
@@ -116,6 +117,8 @@ export function RichTextEditor({ note, controller }: { note: Note; controller: N
 	const [formats, setFormats] = useState<RichActiveFormats>(EMPTY_RICH_FORMATS)
 	const [linkOpen, setLinkOpen] = useState(false)
 	const [linkUrl, setLinkUrl] = useState("")
+	const linkHref = typedRichTextLinkUrl(linkUrl)
+	const linkInvalid = linkHref === null && linkUrl.trim() !== ""
 	// The assistant's selection transform: its host follows the Quill instance (attached at construction).
 	const [transform] = useState(quillTransformHost)
 
@@ -193,16 +196,18 @@ export function RichTextEditor({ note, controller }: { note: Note; controller: N
 	}
 
 	function submitLink(): void {
-		const url = linkUrl.trim()
+		if (linkInvalid) {
+			return
+		}
 
 		setLinkOpen(false)
 		setLinkUrl("")
 
-		if (url.length === 0) {
+		if (linkHref === null) {
 			return
 		}
 
-		runFormat(quill => quill.format("link", url, "user"))
+		runFormat(quill => quill.format("link", linkHref, "user"))
 	}
 
 	return (
@@ -329,9 +334,14 @@ export function RichTextEditor({ note, controller }: { note: Note; controller: N
 							}}
 						>
 							<Input
-								type="url"
+								type="text"
+								inputMode="url"
+								autoComplete="off"
+								autoCapitalize="none"
+								spellCheck={false}
 								value={linkUrl}
 								autoFocus
+								aria-invalid={linkInvalid}
 								aria-label={t("noteRichLinkUrl")}
 								placeholder={t("noteRichLinkUrl")}
 								onChange={event => {

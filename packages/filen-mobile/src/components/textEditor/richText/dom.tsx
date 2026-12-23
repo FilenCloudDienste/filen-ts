@@ -11,11 +11,12 @@ import { installDomViewportReset, onViewportChange, VIEWPORT_HEIGHT } from "@/li
 import { decodeEditorInitialValue } from "@/components/textEditor/initialValueCodec"
 import { FLUSH_COMPOSITION_COMMIT_MS } from "@/components/textEditor/domTiming"
 import { classifyUntrustedLinkHref } from "@/lib/untrustedLinks"
-import { quillV2ToLegacyV1, RICH_TEXT_ALLOWED_TAGS, RICH_TEXT_ALLOWED_ATTR } from "@filen/shared/dom"
+import { formatQuillLink, quillV2ToLegacyV1, RICH_TEXT_ALLOWED_TAGS, RICH_TEXT_ALLOWED_ATTR } from "@filen/shared/dom"
 import Quill from "quill"
 import DOMPurify from "dompurify"
 import QuillThemeCustomizer, { getThemeOptions } from "@/components/textEditor/richText/quillTheme"
 import { getQuillOptions } from "@/components/textEditor/richText/quillOptions"
+import { nextListValue } from "@/components/textEditor/richText/quillFormats"
 import type { TextEditorEvents, Colors, Font } from "@/components/textEditor"
 
 // How long after the last DOM `input` event the live document is mirrored to native (#67).
@@ -76,19 +77,22 @@ export type HeaderLevel = 1 | 2 | 3 | 4 | 5 | 6
 export type ListType = "ordered" | "bullet" | "checked" | "unchecked"
 export type ScriptType = "sub" | "super"
 
+// getFormat reports an array when the selected lines or words carry different values of a format.
+export type Mixed<T> = T | T[]
+
 export type QuillFormats = {
-	header?: HeaderLevel
+	header?: Mixed<HeaderLevel>
 	bold?: boolean
 	italic?: boolean
 	underline?: boolean
 	"code-block"?: "plain"
-	link?: string
+	link?: Mixed<string>
 	blockquote?: boolean
-	list?: ListType
-	indent?: number
-	script?: ScriptType
+	list?: Mixed<ListType>
+	indent?: Mixed<number>
+	script?: Mixed<ScriptType>
 	direction?: "rtl" | "ltr"
-	align?: "right" | "left" | "center"
+	align?: Mixed<"right" | "left" | "center">
 }
 
 const RichTextEditorDom = ({
@@ -210,24 +214,7 @@ const RichTextEditorDom = ({
 			}
 
 			case "quillToggleList": {
-				const currentList = quillFormatsRef.current.list
-				let newList: ListType | false
-
-				if (
-					(message.data === "ordered" && currentList === "ordered") ||
-					(message.data === "bullet" && currentList === "bullet") ||
-					(message.data === "checklist" && (currentList === "checked" || currentList === "unchecked"))
-				) {
-					newList = false
-				} else {
-					if (message.data === "checklist") {
-						newList = "unchecked"
-					} else {
-						newList = message.data
-					}
-				}
-
-				quillRef.current.format("list", newList, "user")
+				quillRef.current.format("list", nextListValue(quillFormatsRef.current.list, message.data), "user")
 
 				break
 			}
@@ -245,13 +232,13 @@ const RichTextEditorDom = ({
 			}
 
 			case "quillAddLink": {
-				quillRef.current.format("link", message.data, "user")
+				formatQuillLink(quillRef.current, message.data)
 
 				break
 			}
 
 			case "quillRemoveLink": {
-				quillRef.current.format("link", false, "user")
+				formatQuillLink(quillRef.current, false)
 
 				break
 			}

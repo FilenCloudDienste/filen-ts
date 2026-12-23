@@ -5,7 +5,7 @@
 
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { createElement } from "react"
-import { act, cleanup, render } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import Quill from "quill"
 import type { NoteEditorController } from "@/features/notes/hooks/useNoteEditor"
 import { sanitizeRichTextHtml } from "@/features/notes/lib/sanitizeRichText"
@@ -292,5 +292,48 @@ describe("RichTextEditor — only the formats the sanitizer keeps", () => {
 		]) {
 			expect(reloaded).toContain(fragment)
 		}
+	})
+})
+
+describe("RichTextEditor — add link", () => {
+	beforeAll(() => {
+		Range.prototype.getBoundingClientRect = () => new DOMRect()
+		Range.prototype.getClientRects = () => document.createElement("div").getClientRects()
+	})
+
+	afterEach(() => {
+		cleanup()
+	})
+
+	async function submitLink(quill: Quill, typed: string): Promise<HTMLElement> {
+		act(() => {
+			quill.setSelection(0, 5, "user")
+		})
+		fireEvent.click(screen.getByRole("button", { name: "noteRichLink" }))
+
+		const field = await screen.findByLabelText("noteRichLinkUrl")
+
+		fireEvent.change(field, { target: { value: typed } })
+		fireEvent.click(screen.getByRole("button", { name: "noteRichLinkAdd" }))
+
+		return field
+	}
+
+	it("completes an address typed without a scheme", async () => {
+		const quill = mountEditor("<p>hello</p>")
+		const field = await submitLink(quill, "example.com/docs")
+
+		expect(field).toHaveProperty("type", "text")
+		expect(field.getAttribute("spellcheck")).toBe("false")
+		expect(quill.getFormat(0, 5)["link"]).toBe("https://example.com/docs")
+	})
+
+	it("keeps the field open and marked invalid for an address it cannot store", async () => {
+		const quill = mountEditor("<p>hello</p>")
+		const field = await submitLink(quill, "javascript:alert(1)")
+
+		expect(field.getAttribute("aria-invalid")).toBe("true")
+		expect(field.isConnected).toBe(true)
+		expect(quill.getFormat(0, 5)["link"]).toBeUndefined()
 	})
 })

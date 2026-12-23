@@ -1,4 +1,5 @@
 export * from "./quillCompat"
+export * from "./quillLink"
 export * from "./richTextSanitizer"
 export * from "./sheetClipboardSanitizer"
 export * from "./emailSanitizer"

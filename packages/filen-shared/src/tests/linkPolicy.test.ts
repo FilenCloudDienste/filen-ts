@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { classifyLink, isWebLinkScheme, LINK_SCHEMES } from "@filen/shared"
+import { classifyLink, isWebLinkScheme, LINK_SCHEMES, typedLinkUrl, typedRichTextLinkUrl } from "@filen/shared"
 
 describe("classifyLink", () => {
 	it("allows the eight user-navigable schemes, keeping the url's casing", () => {
@@ -105,5 +105,56 @@ describe("classifyLink", () => {
 describe("isWebLinkScheme", () => {
 	it("is true for http(s) only", () => {
 		expect(LINK_SCHEMES.filter(([, scheme]) => isWebLinkScheme(scheme)).map(([, scheme]) => scheme)).toEqual(["http:", "https:"])
+	})
+})
+
+describe("typedLinkUrl", () => {
+	it("completes bare hosts, scheme-relative addresses and email addresses", () => {
+		expect(typedLinkUrl("example.com")).toBe("https://example.com")
+		expect(typedLinkUrl("  www.example.com/Docs?x=1#A ")).toBe("https://www.example.com/Docs?x=1#A")
+		expect(typedLinkUrl("example.com:8080/a")).toBe("https://example.com:8080/a")
+		expect(typedLinkUrl("münchen.de")).toBe("https://münchen.de")
+		expect(typedLinkUrl("//example.com/x")).toBe("https://example.com/x")
+		expect(typedLinkUrl("ann@example.com")).toBe("mailto:ann@example.com")
+	})
+
+	it("keeps an address that carries an allowed scheme", () => {
+		for (const url of ["https://example.com/A", "HTTP://example.com", "mailto:ann@example.com", "tel:+15551234", "geo:1,2"]) {
+			expect(typedLinkUrl(url)).toBe(url)
+		}
+	})
+
+	it("never completes another scheme, and refuses what the policy refuses", () => {
+		for (const typed of [
+			"javascript:alert(1)",
+			"java\tscript:alert(1)",
+			"data:text/html,x",
+			"file:///etc/passwd",
+			"ftp://example.com",
+			"https:/x",
+			"//",
+			"///etc/passwd",
+			"localhost:3000",
+			"plain words",
+			"example.com/a b",
+			"#section",
+			""
+		]) {
+			expect(typedLinkUrl(typed)).toBeNull()
+		}
+	})
+})
+
+describe("typedRichTextLinkUrl", () => {
+	it("allows only the schemes the rich text editor stores", () => {
+		expect(typedRichTextLinkUrl("example.com")).toBe("https://example.com")
+		expect(typedRichTextLinkUrl("http://example.com")).toBe("http://example.com")
+		expect(typedRichTextLinkUrl("ann@example.com")).toBe("mailto:ann@example.com")
+		expect(typedRichTextLinkUrl("tel:+15551234")).toBe("tel:+15551234")
+		expect(typedRichTextLinkUrl("sms:+15551234")).toBe("sms:+15551234")
+
+		for (const typed of ["whatsapp://send?text=hi", "geo:1,2", "maps:?q=x", "javascript:alert(1)"]) {
+			expect(typedRichTextLinkUrl(typed)).toBeNull()
+		}
 	})
 })

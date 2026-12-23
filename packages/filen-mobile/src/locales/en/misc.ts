@@ -72,6 +72,24 @@ export const misc = {
 	bullet_list: "Bulleted list",
 	/** List-style menu item: checklist (tappable checkboxes) */
 	checklist: "Checklist",
+	/** Screen reader name of the toolbar button that makes the selected line a heading */
+	format_heading: "Heading",
+	/** Screen reader name of the heading button while the caret is in a heading. {{level}} is its level, 1 to 6 */
+	format_heading_level: "Heading {{level}}",
+	/** Screen reader name of the bold toolbar button */
+	format_bold: "Bold",
+	/** Screen reader name of the italic toolbar button */
+	format_italic: "Italic",
+	/** Screen reader name of the underline toolbar button */
+	format_underline: "Underline",
+	/** Screen reader name of the toolbar button that formats lines as a block of code */
+	format_code_block: "Code block",
+	/** Screen reader name of the toolbar button that adds or changes a web link */
+	format_link: "Link",
+	/** Screen reader name of the toolbar button that formats lines as a quotation */
+	format_quote: "Quote",
+	/** Screen reader name of the toolbar button that chooses a list style (numbered, bulleted or checklist) */
+	format_list: "List",
 
 	// ── Root-layout setup-failure screen (routes/_layout.tsx) ─────────────────
 	/** Title shown when app initialization fails on launch */

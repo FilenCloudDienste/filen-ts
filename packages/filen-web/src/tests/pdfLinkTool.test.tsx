@@ -6,6 +6,7 @@ import i18n from "i18next"
 import type { PdfOutlineItem } from "@filen/office/dom/pdf"
 import type { PdfDomDocument } from "@filen/office/react/pdf"
 import { PDF_UNRESTRICTED, PDF_UNSIGNED, toolAvailability } from "@filen/office/core/pdfedit"
+import { typedLinkUrl } from "@filen/shared/linkPolicy"
 import { LinkPanel } from "@/features/pdf/links/linkTool"
 import {
 	LINK_BOOKMARK_LIMIT,
@@ -14,7 +15,6 @@ import {
 	linkEditing,
 	linkForm,
 	linkPage,
-	linkUrl,
 	movedLinkRect
 } from "@/features/pdf/links/linkTool.logic"
 import { PDF_TOOLS } from "@/features/pdf/tools/index"
@@ -41,13 +41,13 @@ const BOOKMARKS: readonly PdfOutlineItem[] = [
 
 describe("link destinations", () => {
 	it("takes only addresses the shared link policy allows, completing bare hosts and email addresses", () => {
-		expect(linkUrl(" https://filen.io/docs ")).toBe("https://filen.io/docs")
-		expect(linkUrl("filen.io/docs?x=1")).toBe("https://filen.io/docs?x=1")
-		expect(linkUrl("ann@example.com")).toBe("mailto:ann@example.com")
-		expect(linkUrl("mailto:ann@example.com")).toBe("mailto:ann@example.com")
+		expect(typedLinkUrl(" https://filen.io/docs ")).toBe("https://filen.io/docs")
+		expect(typedLinkUrl("filen.io/docs?x=1")).toBe("https://filen.io/docs?x=1")
+		expect(typedLinkUrl("ann@example.com")).toBe("mailto:ann@example.com")
+		expect(typedLinkUrl("mailto:ann@example.com")).toBe("mailto:ann@example.com")
 
 		for (const refused of ["javascript:alert(1)", "file:///etc/passwd", "data:text/html,x", "plain words", "", "https:/x"]) {
-			expect(linkUrl(refused)).toBeNull()
+			expect(typedLinkUrl(refused)).toBeNull()
 		}
 	})
 
