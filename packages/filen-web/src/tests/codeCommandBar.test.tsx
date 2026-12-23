@@ -29,8 +29,8 @@ vi.mock("@/lib/storage/adapter", () => ({
 	kvDelete: () => Promise.resolve()
 }))
 
-// Every command button counts its renders by name: the tests run uncompiled, so a render of the bar renders every
-// one of them again.
+// Every command button counts its renders by name: the bar runs uncompiled here (only CodeSurface around it is compiled,
+// vitest.config.ts), so a render of the bar renders every one of them again.
 vi.mock("@/features/office/components/ribbon/ribbonControls", async () => {
 	const actual = await vi.importActual<typeof import("@/features/office/components/ribbon/ribbonControls")>(
 		"@/features/office/components/ribbon/ribbonControls"
@@ -234,6 +234,21 @@ describe("the text and code command bar", () => {
 		fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: "3:1" } })
 		fireEvent.click(within(dialog).getByRole("button", { name: "Go" }))
 		expect(view.state.doc.lineAt(view.state.selection.main.head).number).toBe(3)
+	})
+
+	it("tells the file's lines in go to line, as they are when it opens", async () => {
+		const view = mount("a\nb\nc\nd")
+
+		fireEvent.click(screen.getByRole("button", { name: "Go to line" }))
+		expect((await screen.findByRole("dialog", { name: "Go to line" })).textContent).toContain("Line number (1–4)")
+		fireEvent.click(screen.getByRole("button", { name: "Close" }))
+		await waitFor(() => {
+			expect(screen.queryByRole("dialog", { name: "Go to line" })).toBeNull()
+		})
+
+		type(view, "\ne")
+		expect(press(view, "g", { ctrlKey: true, altKey: true })).toBe(true)
+		expect((await screen.findByRole("dialog", { name: "Go to line" })).textContent).toContain("Line number (1–5)")
 	})
 
 	it("keeps wrap, line numbers and the font size on this device and applies them at once", async () => {

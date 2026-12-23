@@ -17,9 +17,10 @@ export default defineConfig({
 	// tests as in the app.
 	plugins: [
 		// Components a test must run the way the app builds them, through the React Compiler (vite.config.ts): the
-		// spreadsheet view's tests count what its memoization saves.
+		// spreadsheet view's tests count what its memoization saves, the code surface's that it keeps no value read from
+		// the editor before there is one.
 		babel({
-			include: /\/src\/(tests\/compiled\/[^/]+|features\/spreadsheet\/.+)\.tsx?$/,
+			include: /\/src\/(tests\/compiled\/[^/]+|features\/spreadsheet\/.+|features\/preview\/components\/codeSurface)\.tsx?$/,
 			presets: ["@babel/preset-typescript"],
 			plugins: [["babel-plugin-react-compiler", {}]]
 		}),

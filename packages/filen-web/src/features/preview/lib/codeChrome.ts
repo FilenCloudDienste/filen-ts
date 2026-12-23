@@ -129,7 +129,6 @@ export interface CodeChromeInit {
 	readonly settings: CodeViewSettings
 	readonly language: CodeLanguageId | ""
 	readonly indent: CodeIndent
-	readonly editable: boolean
 }
 
 export class CodeChrome {
@@ -141,6 +140,8 @@ export class CodeChrome {
 	private status: CodeStatus = START
 	private readonly listeners = new Set<() => void>()
 	private frame = 0
+	// The replace key opens find alone in a read-only file.
+	private editable = false
 	readonly find: CodeFind
 	// Wrapping, line numbers, language and indentation, find, and the status listener: in the editor's
 	// configuration in place of its own wrapping, line numbers and language.
@@ -151,7 +152,7 @@ export class CodeChrome {
 	private goToLineRequest: (() => void) | null = null
 
 	constructor(init: CodeChromeInit) {
-		this.find = new CodeFind(() => this.view, init.editable)
+		this.find = new CodeFind(() => this.view)
 		this.extensions = [
 			this.wrap.of(init.settings.wrap ? EditorView.lineWrapping : []),
 			this.lines.of(init.settings.lineNumbers ? codeLineNumbers : []),
@@ -169,7 +170,7 @@ export class CodeChrome {
 		const openFind =
 			(replace: boolean): Command =>
 			() => {
-				this.find.open(replace)
+				this.find.open(replace && this.editable)
 
 				return true
 			}
@@ -183,7 +184,7 @@ export class CodeChrome {
 
 		this.keymap = {
 			find: openFind(false),
-			replace: openFind(init.editable),
+			replace: openFind(true),
 			findNext: step(1),
 			findPrevious: step(-1),
 			goToLine: () => {
@@ -271,6 +272,10 @@ export class CodeChrome {
 
 	private reconfigure(compartment: Compartment, extension: Extension): void {
 		this.view?.dispatch({ effects: compartment.reconfigure(extension) })
+	}
+
+	setEditable(editable: boolean): void {
+		this.editable = editable
 	}
 
 	setWrap(wrap: boolean): void {

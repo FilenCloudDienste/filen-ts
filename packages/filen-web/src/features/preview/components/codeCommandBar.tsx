@@ -109,14 +109,14 @@ export function CodePosition({ chrome }: { chrome: CodeChrome }) {
 }
 
 // Find and replace in the groups' place: reads the find store, so counting again re-renders it alone.
-function CodeFindField({ chrome, locked }: { chrome: CodeChrome; locked: boolean }) {
+function CodeFindField({ chrome, editable, locked }: { chrome: CodeChrome; editable: boolean; locked: boolean }) {
 	const find = useSyncExternalStore(chrome.find.subscribe, chrome.find.get)
 
 	return (
 		<DocxFindField
 			// Asked for replace while finding: opened again with its replace field.
 			key={find.replace ? "replace" : "find"}
-			find={chrome.find.controls(find, locked)}
+			find={chrome.find.controls(find, locked, editable)}
 			focus={find.focus}
 			replaceOpen={find.replace}
 			onClosed={() => {
@@ -718,6 +718,7 @@ export function CodeCommandBar({
 				finding ? (
 					<CodeFindField
 						chrome={chrome}
+						editable={editable}
 						locked={locked}
 					/>
 				) : undefined

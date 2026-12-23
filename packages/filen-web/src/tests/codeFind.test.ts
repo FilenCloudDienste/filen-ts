@@ -36,7 +36,7 @@ function setup(doc: string, editable = true): { view: EditorView; find: CodeFind
 
 	views.push(view)
 
-	return { view, find: new CodeFind(() => view, editable) }
+	return { view, find: new CodeFind(() => view) }
 }
 
 // Walks of the whole document (the highlighter walks the viewport only, between bounds).
@@ -113,7 +113,7 @@ describe("CodeFind", () => {
 		find.search("cat", false)
 		expect(find.get().replace).toBe(true)
 
-		const replace = find.controls(find.get(), false).replace
+		const replace = find.controls(find.get(), false, true).replace
 
 		replace?.one("dog")
 		expect(view.state.doc.toString()).toBe("dog cat cat")
@@ -126,11 +126,11 @@ describe("CodeFind", () => {
 	it("offers no replace for a read-only file, and a locked one has it disabled", () => {
 		const readOnly = setup("a", false)
 
-		expect(readOnly.find.controls(readOnly.find.get(), false).replace).toBeUndefined()
+		expect(readOnly.find.controls(readOnly.find.get(), false, false).replace).toBeUndefined()
 
 		const { find } = setup("a")
 
-		expect(find.controls(find.get(), true).replace?.disabled).toBe(true)
+		expect(find.controls(find.get(), true, true).replace?.disabled).toBe(true)
 	})
 
 	it("never opens CodeMirror's panel for a step without a query", () => {

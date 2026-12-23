@@ -191,12 +191,9 @@ export class CodeFind {
 	private matchesQuery: SearchQuery | null = null
 	private matchesDoc: Text | null = null
 	private readonly view: () => EditorView | null
-	// Replace is offered (an editable file).
-	private readonly editable: boolean
 
-	constructor(view: () => EditorView | null, editable: boolean) {
+	constructor(view: () => EditorView | null) {
 		this.view = view
-		this.editable = editable
 	}
 
 	readonly subscribe = (listener: () => void): (() => void) => {
@@ -410,8 +407,9 @@ export class CodeFind {
 		this.forget()
 	}
 
-	// The field's view of it (DocxFindField).
-	controls(snapshot: CodeFindSnapshot, locked: boolean): DocxFindControls {
+	// The field's view of it (DocxFindField); replace is offered for an editable file. `editable` may change while open (a
+	// conversion to UTF-8), so it is passed in, where a render's memoization sees it.
+	controls(snapshot: CodeFindSnapshot, locked: boolean, editable: boolean): DocxFindControls {
 		const controls: DocxFindControls = {
 			query: snapshot.query,
 			caseSensitive: snapshot.caseSensitive,
@@ -429,7 +427,7 @@ export class CodeFind {
 			}
 		}
 
-		return this.editable
+		return editable
 			? {
 					...controls,
 					replace: {

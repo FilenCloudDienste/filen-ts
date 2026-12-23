@@ -75,9 +75,12 @@ export function CodeSurface({
 	const settings = useCodeViewSettings()
 	const [language, setLanguage] = useState<CodeLanguageId | "">(() => (isCodeLanguageId(tag) ? tag : ""))
 	const [indent, setIndent] = useState<CodeIndent>(() => detectIndent(file.text))
-	const [chrome] = useState(() => new CodeChrome({ settings, language, indent, editable }))
+	const [chrome] = useState(() => new CodeChrome({ settings, language, indent }))
 	const [dirty, setDirty] = useState(false)
 	const [goToLine, setGoToLine] = useState(false)
+	// The file's lines as the go to line dialog opened, kept while it closes. Not read from `chrome` in render: compiled,
+	// that read is kept from the first render, before there is an editor.
+	const [goToLineTotal, setGoToLineTotal] = useState(1)
 	// The edits being compared with the file as opened, while View changes is open.
 	const [changes, setChanges] = useState<string | null>(null)
 	// A save refused: the file's encoding cannot hold this character.
@@ -181,6 +184,7 @@ export function CodeSurface({
 
 	useEffect(() => {
 		return chrome.onGoToLine(() => {
+			setGoToLineTotal(chrome.lineCount())
 			setGoToLine(true)
 		})
 	}, [chrome])
@@ -190,6 +194,10 @@ export function CodeSurface({
 	useEffect(() => {
 		onDirtyChange?.(dirty)
 	}, [dirty, onDirtyChange])
+
+	useEffect(() => {
+		chrome.setEditable(editable)
+	}, [chrome, editable])
 
 	useEffect(() => {
 		chrome.setWrap(settings.wrap)
@@ -288,7 +296,7 @@ export function CodeSurface({
 				format={file}
 				encoding={menuEncoding}
 				onGoToLine={() => {
-					setGoToLine(true)
+					chrome.requestGoToLine()
 				}}
 				onViewChanges={() => {
 					setChanges(chrome.text())
@@ -322,7 +330,7 @@ export function CodeSurface({
 				open={goToLine}
 				pending={false}
 				title={t("previewCommandBarGoToLine")}
-				body={t("previewCommandBarGoToLineLabel", { total: chrome.lineCount() })}
+				body={t("previewCommandBarGoToLineLabel", { total: goToLineTotal })}
 				label={t("previewCommandBarGoToLine")}
 				inputMode="numeric"
 				submitLabel={t("previewCommandBarGoToLineSubmit")}

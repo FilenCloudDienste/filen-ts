@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react"
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react"
 import { Compartment, Text, type Extension } from "@codemirror/state"
 import { EditorView } from "@codemirror/view"
 import { codeEditorSetup, codeFillParent, codeReadOnly, codeTheme } from "@filen/office/dom/code"
@@ -285,7 +285,9 @@ export function CodeMirrorSource({
 		}
 	}, [chrome])
 
-	useEffect(() => {
+	// A layout effect: remounted by its key, the next editor reports its view in this same commit's layout effects, and a
+	// passive cleanup would clear that one after it.
+	useLayoutEffect(() => {
 		return () => {
 			onView?.(null)
 		}

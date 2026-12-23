@@ -3,7 +3,7 @@
 import { createRef } from "react"
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
-import { EditorView } from "@codemirror/view"
+import { EditorView, runScopeHandlers } from "@codemirror/view"
 import type { File, UuidStr } from "@filen/sdk-rs"
 import "@/lib/i18n"
 import type { TextBuffer } from "@/features/preview/lib/textFile"
@@ -39,6 +39,8 @@ const { TextViewer } = await import("@/features/preview/components/textViewer")
 const { narrowItem } = await import("@/features/drive/lib/item")
 const { PREVIEW_ACTIONS } = await import("@/features/preview/lib/keymap")
 const { registerAction } = await import("@/lib/keymap/registry")
+const { PreviewDocumentContext } = await import("@/features/preview/lib/activeDocumentScope")
+const { getActiveDocument } = await import("@/lib/activeDocument")
 
 beforeAll(() => {
 	for (const def of PREVIEW_ACTIONS) {
@@ -90,16 +92,20 @@ async function mount(bytes: Uint8Array<ArrayBuffer>, readAs?: string) {
 	const onDirtyChange = vi.fn<(dirty: boolean) => void>()
 	const onTextState = vi.fn()
 
+	const item = named("notes.txt")
+
 	render(
-		<TextViewer
-			item={named("notes.txt")}
-			alt="notes.txt"
-			editable
-			contentRef={contentRef}
-			onDirtyChange={onDirtyChange}
-			onTextState={onTextState}
-			{...(readAs === undefined ? {} : { readAs })}
-		/>
+		<PreviewDocumentContext value={item}>
+			<TextViewer
+				item={item}
+				alt="notes.txt"
+				editable
+				contentRef={contentRef}
+				onDirtyChange={onDirtyChange}
+				onTextState={onTextState}
+				{...(readAs === undefined ? {} : { readAs })}
+			/>
+		</PreviewDocumentContext>
 	)
 
 	// Bytes that are not Unicode wait for the detector first.
@@ -111,6 +117,31 @@ async function mount(bytes: Uint8Array<ArrayBuffer>, readAs?: string) {
 async function openMenu(name: RegExp): Promise<void> {
 	fireEvent.click(screen.getByRole("button", { name }))
 	await screen.findByRole("menu")
+}
+
+// Selects the editor's first characters and returns what the open document tells of it.
+function selectFirst(chars: number): ReturnType<typeof getActiveDocument> {
+	const view = editorView()
+
+	act(() => {
+		view.dispatch({ selection: { anchor: 0, head: chars } })
+		document.dispatchEvent(new Event("selectionchange"))
+	})
+
+	for (let round = 0; round < 3; round++) {
+		act(() => {
+			for (const frame of frames.splice(0)) frame(0)
+		})
+	}
+
+	return getActiveDocument()
+}
+
+async function convertLossy(): Promise<void> {
+	await openMenu(/Encoding: UTF-8/)
+	fireEvent.click(screen.getByRole("menuitem", { name: "Convert to UTF-8" }))
+	await screen.findByRole("alertdialog", { name: "Replace unreadable characters?" })
+	fireEvent.click(screen.getByRole("button", { name: "Convert to UTF-8" }))
 }
 
 // "Grüße" as UTF-8 with a stray byte: lossy UTF-8, which a save would change.
@@ -168,6 +199,18 @@ describe("the encoding menu", () => {
 		expect(onTextState).toHaveBeenLastCalledWith({ writable: true, encoding: "windows-1251", readEncoding: "windows-1251" })
 	})
 
+	it("still tells the open document's selection after a reopen", async () => {
+		await mount(CYRILLIC)
+		expect(selectFirst(3)?.selection).toEqual({ chars: 3 })
+
+		await openMenu(/Encoding: Windows-1252/)
+		fireEvent.click(screen.getByRole("menuitem", { name: "Reopen with encoding" }))
+		fireEvent.click(await screen.findByRole("menuitemradio", { name: "Cyrillic (Windows-1251)" }))
+
+		expect(selectFirst(2)?.selection).toEqual({ chars: 2 })
+		expect((await getActiveDocument()?.reader.text("selection", new AbortController().signal, 100))?.text).toBe("Пр")
+	})
+
 	it("converts a lossy read to UTF-8 only once the loss is accepted: then editable, and unsaved until saved", async () => {
 		const { contentRef, onDirtyChange, onTextState } = await mount(STRAY)
 
@@ -189,6 +232,47 @@ describe("the encoding menu", () => {
 		expect(screen.queryByText("Read-only")).toBeNull()
 		expect(screen.getByText("UTF-8 (unsaved)")).toBeTruthy()
 		expect(contentRef.current?.bytes()).toEqual({ bytes: new TextEncoder().encode("Grüße, Köln\uFFFD") })
+	})
+
+	it("offers replace from the bar once a read-only file is converted", async () => {
+		await mount(STRAY)
+		expect(screen.queryByRole("button", { name: "Find and replace" })).toBeNull()
+
+		const view = editorView()
+
+		await convertLossy()
+		// The same editor: a new one would drop unsaved edits.
+		expect(editorView()).toBe(view)
+
+		fireEvent.click(screen.getByRole("button", { name: "Find and replace" }))
+		fireEvent.change(await screen.findByRole("searchbox", { name: "Find" }), { target: { value: "Köln" } })
+		fireEvent.keyDown(screen.getByRole("searchbox", { name: "Find" }), { key: "Enter" })
+		fireEvent.change(screen.getByRole("textbox", { name: "Replace with" }), { target: { value: "Bonn" } })
+		fireEvent.click(screen.getByRole("button", { name: "Replace all" }))
+		expect(view.state.doc.toString()).toBe("Grüße, Bonn\uFFFD")
+	})
+
+	it("opens replace for the editor's own key once a read-only file is converted, and find alone before", async () => {
+		await mount(STRAY)
+
+		const view = editorView()
+		const pressReplace = (): void => {
+			act(() => {
+				runScopeHandlers(view, new KeyboardEvent("keydown", { key: "f", code: "KeyF", ctrlKey: true, altKey: true }), "editor")
+			})
+		}
+
+		pressReplace()
+		expect(screen.getByRole("searchbox", { name: "Find" })).toBeTruthy()
+		expect(screen.queryByRole("textbox", { name: "Replace with" })).toBeNull()
+		expect(screen.queryByRole("button", { name: "Toggle replace" })).toBeNull()
+
+		await convertLossy()
+		// Find, still open, now offers it.
+		expect(screen.getByRole("button", { name: "Toggle replace" })).toBeTruthy()
+
+		pressReplace()
+		expect(screen.getByRole("textbox", { name: "Replace with" })).toBeTruthy()
 	})
 
 	it("does not offer Convert for a file that is UTF-8 as is", async () => {
