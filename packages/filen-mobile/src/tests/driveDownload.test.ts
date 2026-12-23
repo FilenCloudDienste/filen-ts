@@ -1386,6 +1386,127 @@ describe("downloadDriveItemToDevice — per-entry download failures (download_mi
 		expect(mockCopyToMediaStore).toHaveBeenCalledTimes(1)
 	})
 
+	it("Android directory: a full device is named, after what downloaded was copied without the SDK's temp files", async () => {
+		setOS("android")
+
+		const tmpBase = `${TMP_BASE}/disk-full-test`
+		const destUri = `${tmpBase}/mydir`
+
+		fs.set(tmpBase, "dir")
+		mockNewTmpDir.mockReturnValue(new FileSystem.Directory(tmpBase))
+
+		mockTransfersDownload.mockImplementation(async () => {
+			fs.set(destUri, "dir")
+			fs.set(`${destUri}/downloaded.txt`, new Uint8Array([1]))
+			fs.set(`${destUri}/notes.filendl`, new Uint8Array([1]))
+			// A stopped call returns before the SDK has removed the files it was writing.
+			fs.set(`${destUri}/3f2504e0-4f89-41d3-9a0c-0305e82c3301.filendl`, new Uint8Array([1]))
+
+			return { errors: [{ path: "/big.bin", error: new Error("entry failed") }], scanErrors: [], diskFull: true }
+		})
+
+		mockCopyToMediaStore.mockResolvedValue(undefined)
+
+		const result = await downloadDriveItemToDevice({ item: makeDirItem({ name: "mydir" }) })
+
+		expect(result.success).toBe(false)
+		expect((result as { success: false; error: Error }).error.message).toBe("download_device_storage_full")
+		expect(mockCopyToMediaStore.mock.calls.map(([file]) => (file as { name: string }).name).sort()).toEqual([
+			"downloaded.txt",
+			"notes.filendl"
+		])
+	})
+
+	it("Android directory: on a full device each copy gets the room of the staged file before it, and a failed copy leaves nothing", async () => {
+		setOS("android")
+
+		const tmpBase = `${TMP_BASE}/disk-full-room-test`
+		const destUri = `${tmpBase}/mydir`
+		const publicDir = "/storage/emulated/0/Download/Filen/mydir"
+		const staged: [string, number][] = [
+			["a.txt", 2],
+			["b.txt", 2],
+			["big.bin", 5],
+			["c.txt", 2],
+			["3f2504e0-4f89-41d3-9a0c-0305e82c3301.filendl", 2]
+		]
+		const capacity = staged.reduce((total, [, size]) => total + size, 0)
+		const publicFiles = new Map<string, number>([[`${publicDir}/big.bin`, 0]])
+
+		const freeBytes = (): number => {
+			let used = 0
+
+			for (const value of fs.values()) {
+				used += value instanceof Uint8Array ? value.length : 0
+			}
+
+			for (const size of publicFiles.values()) {
+				used += size
+			}
+
+			return capacity - used
+		}
+
+		fs.set(tmpBase, "dir")
+		mockNewTmpDir.mockReturnValue(new FileSystem.Directory(tmpBase))
+
+		mockTransfersDownload.mockImplementation(async () => {
+			fs.set(destUri, "dir")
+
+			for (const [name, size] of staged) {
+				fs.set(`${destUri}/${name}`, new Uint8Array(size))
+			}
+
+			return { errors: [{ path: "/last.bin", error: new Error("entry failed") }], scanErrors: [], diskFull: true }
+		})
+
+		mockPublicExists.mockImplementation(async (path: string) => publicFiles.has(path))
+		mockPublicUnlink.mockImplementation(async (path: string) => {
+			publicFiles.delete(path)
+		})
+		// A copy that runs out of space rejects but leaves the bytes it wrote under the real name.
+		mockCopyToMediaStore.mockImplementation(async ({ name, parentFolder }: { name: string; parentFolder: string }) => {
+			const size = staged.find(([stagedName]) => stagedName === name)?.[1] ?? 0
+			const written = Math.min(size, freeBytes())
+
+			publicFiles.set(FileSystem.Paths.join("/storage/emulated/0/Download", parentFolder, name), written)
+
+			await Promise.resolve()
+
+			if (written < size) {
+				throw new Error("Failed to get output stream.")
+			}
+		})
+		onTestFinished(() => {
+			mockCopyToMediaStore.mockReset().mockResolvedValue(undefined)
+		})
+
+		const result = await downloadDriveItemToDevice({ item: makeDirItem({ name: "mydir" }) })
+
+		expect((result as { success: false; error: Error }).error.message).toBe("download_device_storage_full")
+		expect(Object.fromEntries(publicFiles)).toEqual({
+			[`${publicDir}/a.txt`]: 2,
+			[`${publicDir}/b.txt`]: 2,
+			[`${publicDir}/c.txt`]: 2
+		})
+	})
+
+	it("iOS directory: a full device is named and the partial directory stays", async () => {
+		const destUri = "file:///document/Downloads/mydir"
+
+		mockTransfersDownload.mockImplementation(async () => {
+			fs.set(destUri, "dir")
+			fs.set(`${destUri}/downloaded.txt`, new Uint8Array([1]))
+
+			return { errors: [{ path: "/big.bin", error: new Error("entry failed") }], scanErrors: [], diskFull: true }
+		})
+
+		const result = await downloadDriveItemToDevice({ item: makeDirItem({ name: "mydir" }) })
+
+		expect((result as { success: false; error: Error }).error.message).toBe("download_device_storage_full")
+		expect(fs.has(`${destUri}/downloaded.txt`)).toBe(true)
+	})
+
 	it("Android: download errors take precedence over a MediaStore copy failure (one alert, root cause first)", async () => {
 		setOS("android")
 

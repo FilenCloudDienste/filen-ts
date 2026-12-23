@@ -3,9 +3,9 @@ import * as FileSystem from "expo-file-system"
 import * as ReactNativeBlobUtil from "react-native-blob-util"
 import * as MediaLibrary from "expo-media-library/legacy"
 import { type TFunction } from "i18next"
-import { run, runOrThrow, type Result, driveItemName } from "@filen/shared"
+import { run, runOrThrow, type Result, driveItemName, validateUuid } from "@filen/shared"
 import type { DriveItem } from "@/types"
-import { ensureDirectory, listLocalDirectoryRecursive } from "@/lib/fsUtils"
+import { ensureDirectory, listLocalDirectoryRecursive, STRAY_DOWNLOAD_EXTENSION } from "@/lib/fsUtils"
 import { normalizeFilePathForSdk } from "@/lib/paths"
 import { newTmpDir, newTmpStagedFile } from "@/lib/tmp"
 import { createCompletionGate } from "@/lib/completionGate"
@@ -66,15 +66,35 @@ async function copyToPublicDownloads({
 	// A plain path, never a file:// URL: blob-util percent-decodes a file:// source, so a real name
 	// such as "Report%202024.pdf" would resolve to a file that does not exist.
 
-	await ReactNativeBlobUtil.default.media.copyToMediaStore(
-		{
-			name,
-			parentFolder,
-			mimeType
-		},
-		"Download",
-		sourceUri
-	)
+	try {
+		await ReactNativeBlobUtil.default.media.copyToMediaStore(
+			{
+				name,
+				parentFolder,
+				mimeType
+			},
+			"Download",
+			sourceUri
+		)
+	} catch (e) {
+		// blob-util leaves the bytes it wrote before the failure under the real name.
+		await removeExistingPublicCopy(`${parentFolder}/${name}`)
+
+		throw e
+	}
+}
+
+// The SDK writes a file to "<uuid>.filendl" beside its path before renaming it into place.
+function isSdkTempFile(name: string): boolean {
+	return name.endsWith(STRAY_DOWNLOAD_EXTENSION) && validateUuid(name.slice(0, -STRAY_DOWNLOAD_EXTENSION.length))
+}
+
+function deleteStagedFile(file: FileSystem.File): void {
+	try {
+		file.delete()
+	} catch {
+		// Best-effort: the whole staging directory is deleted at the end, and the SDK removes its own temp files.
+	}
 }
 
 /**
@@ -136,6 +156,7 @@ export async function downloadDriveItemToDevice({ item }: { item: DriveItem }): 
 		// the SDK's error callbacks). The throw is deferred to AFTER the Android MediaStore block
 		// so everything that DID download still gets copied to Downloads first.
 		const missingFileCount = "errors" in result ? result.errors.length : 0
+		const diskFull = "errors" in result && result.diskFull === true
 
 		let mediaStoreCopyResult: Result<void> | null = null
 
@@ -155,72 +176,82 @@ export async function downloadDriveItemToDevice({ item }: { item: DriveItem }): 
 				}
 
 				if (destination instanceof FileSystem.Directory) {
-					const entries = listLocalDirectoryRecursive(destination)
-
-					const files = entries.filter(entry => entry instanceof FileSystem.File)
+					const files = listLocalDirectoryRecursive(destination).filter(entry => entry instanceof FileSystem.File)
 					const mimeTypes = await loadMimeTypes()
 
-					// Use allSettled so a single failure does not abort sibling copies that are
-					// still in flight, and so the defer does not delete the staging dir while a
-					// copy is still reading from it.
-					const results = await Promise.allSettled(
-						files.map(async entry => {
-							const normalizedEntryPath = normalizeFilePathForSdk(entry.uri)
-							const destinationUriNormalized = normalizeFilePathForSdk(destination.uri)
+					const copyEntry = async (entry: FileSystem.File): Promise<void> => {
+						const normalizedEntryPath = normalizeFilePathForSdk(entry.uri)
+						const destinationUriNormalized = normalizeFilePathForSdk(destination.uri)
 
-							// Relative path of this entry inside the destination dir — drives the
-							// public Download/ path (parentFolder) for this entry.
-							const relPath = normalizedEntryPath.slice(destinationUriNormalized.length)
+						// Relative path of this entry inside the destination dir — drives the
+						// public Download/ path (parentFolder) for this entry.
+						const relPath = normalizedEntryPath.slice(destinationUriNormalized.length)
 
-							// `entry.name` (already decoded by expo's Paths.basename) and the decrypted
-							// plaintext name are passed raw — decoding them again threw URIError on names
-							// with a bare "%" (e.g. "50% off.jpg"). The parentFolder segments are
-							// different: FileSystem.Paths.join re-encodes them (" " -> "%20", "%" -> "%25"),
-							// so they must be decoded back, otherwise files land in literally mis-named
-							// directories ("Sub%20Folder"). The per-segment decode is guarded so a malformed
-							// sequence falls back to the raw segment instead of throwing.
-							const parentFolder = FileSystem.Paths.join(
-								"Filen",
-								driveItemName(item),
-								FileSystem.Paths.dirname(relPath)
-							)
-								.split("/")
-								.map(segment => {
-									if (segment.length === 0) {
-										return segment
-									}
+						// `entry.name` (already decoded by expo's Paths.basename) and the decrypted
+						// plaintext name are passed raw — decoding them again threw URIError on names
+						// with a bare "%" (e.g. "50% off.jpg"). The parentFolder segments are
+						// different: FileSystem.Paths.join re-encodes them (" " -> "%20", "%" -> "%25"),
+						// so they must be decoded back, otherwise files land in literally mis-named
+						// directories ("Sub%20Folder"). The per-segment decode is guarded so a malformed
+						// sequence falls back to the raw segment instead of throwing.
+						const parentFolder = FileSystem.Paths.join("Filen", driveItemName(item), FileSystem.Paths.dirname(relPath))
+							.split("/")
+							.map(segment => {
+								if (segment.length === 0) {
+									return segment
+								}
 
-									try {
-										return decodeURIComponent(segment)
-									} catch {
-										return segment
-									}
-								})
-								.join("/")
-
-							const normalizedParentFolder = parentFolder.startsWith("/") ? parentFolder.slice(1) : parentFolder
-
-							// Replace-then-copy per entry (see removeExistingPublicCopy): keeps retries
-							// duplicate-free WITHOUT the old session cache, and recreates entries the
-							// user deleted from Downloads.
-							await copyToPublicDownloads({
-								name: entry.name,
-								parentFolder: normalizedParentFolder,
-								mimeType: mimeTypes.lookup(entry.name) || "application/octet-stream",
-								sourceUri: normalizedEntryPath
+								try {
+									return decodeURIComponent(segment)
+								} catch {
+									return segment
+								}
 							})
-						})
-					)
+							.join("/")
 
-					const failedCount = results.filter(r => r.status === "rejected").length
+						const normalizedParentFolder = parentFolder.startsWith("/") ? parentFolder.slice(1) : parentFolder
+
+						// Replace-then-copy per entry (see removeExistingPublicCopy): keeps retries
+						// duplicate-free WITHOUT the old session cache, and recreates entries the
+						// user deleted from Downloads.
+						await copyToPublicDownloads({
+							name: entry.name,
+							parentFolder: normalizedParentFolder,
+							mimeType: mimeTypes.lookup(entry.name) || "application/octet-stream",
+							sourceUri: normalizedEntryPath
+						})
+					}
+
+					let results: PromiseSettledResult<void>[] = []
+
+					if (diskFull) {
+						// The stopped download may not have removed its temp files yet.
+						files.filter(entry => isSdkTempFile(entry.name)).forEach(deleteStagedFile)
+
+						// The staging directory shares the full volume with Downloads: one at a time, each copy
+						// followed by deleting its source, so the next one has room.
+						for (const entry of files.filter(entry => !isSdkTempFile(entry.name))) {
+							results.push(...(await Promise.allSettled([copyEntry(entry)])))
+							deleteStagedFile(entry)
+						}
+					} else {
+						// Use allSettled so a single failure does not abort sibling copies that are
+						// still in flight, and so the defer does not delete the staging dir while a
+						// copy is still reading from it.
+						results = await Promise.allSettled(files.map(copyEntry))
+					}
+
+					const failures = results.filter(r => r.status === "rejected")
+					const failedCount = failures.length
 
 					if (failedCount > 0) {
 						logger.error("drive-download", "MediaStore copy partially failed", {
 							uuid: item.data.uuid,
 							failedCount,
-							total: files.length
+							total: results.length,
+							error: failures[0]?.reason
 						})
-						throw new Error(i18n.t("download_partial_failure", { failed: failedCount, total: files.length }))
+						throw new Error(i18n.t("download_partial_failure", { failed: failedCount, total: results.length }))
 					}
 				}
 			})
@@ -229,6 +260,11 @@ export async function downloadDriveItemToDevice({ item }: { item: DriveItem }): 
 		// One alert per run, root cause first: files the SDK never downloaded outrank a
 		// (secondary) MediaStore copy failure of the files that DID download — a retry
 		// surfaces whatever failure class remains.
+		if (diskFull) {
+			logger.error("drive-download", "directory download stopped: device storage full", { uuid: item.data.uuid, missingFileCount })
+			throw new Error(i18n.t("download_device_storage_full"))
+		}
+
 		if (missingFileCount > 0) {
 			logger.error("drive-download", "directory download incomplete: some files missing", { uuid: item.data.uuid, missingFileCount })
 			throw new Error(i18n.t("download_missing_files", { count: missingFileCount }))

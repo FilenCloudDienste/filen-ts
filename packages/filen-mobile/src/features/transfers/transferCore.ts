@@ -20,6 +20,7 @@ import {
 } from "@filen/sdk-rs"
 import useTransfersStore, { type Transfer, type FinishedTransfer } from "@/features/transfers/store/useTransfers.store"
 import { unwrapDirMeta, unwrapFileMeta, unwrapParentUuid } from "@/lib/sdkUnwrap"
+import { isDeviceStorageFullError } from "@/lib/sdkErrors"
 import { driveItemDisplayName } from "@/lib/decryption"
 import { isDirectoryItem } from "@/features/drive/driveSelectors"
 import { normalizeFilePathForExpo, normalizeFilePathForSdk } from "@/lib/paths"
@@ -196,9 +197,8 @@ function buildFinishedSnapshot(args: {
 }
 
 // Unwraps a thrown transfer error into a single diagnostic line for the finished list. Reads the
-// SDK's inner message directly via FilenSdkError (no i18n / human-readable kind localization — that
-// path drags the localization runtime into this silent infra module and the UI alert layer already
-// owns the translated presentation). Falls back to the JS Error message / stringified value.
+// SDK's inner message directly via FilenSdkError (no i18n / human-readable kind localization — the UI
+// alert layer already owns the translated presentation). Falls back to the JS Error message / stringified value.
 function finishedTransferErrorMessage(error: unknown): string | null {
 	if (FilenSdkError.hasInner(error)) {
 		const inner = FilenSdkError.getInner(error)
@@ -370,12 +370,17 @@ function createTransferSession(
 ) {
 	const id = randomUUID()
 	const transferAbortController = new AbortController()
+	// Stops the SDK call without counting as an abort: isAborted() must not see it.
+	const stopController = new AbortController()
 	// Its inner SdkPauseSignal is a uniffi (Rust Arc-backed) handle, disposed once the transfer settles.
 	const transferPauseSignal = new PauseSignal()
 	const compositePauseSignal = createCompositePauseSignal(globalPauseSignal, transferPauseSignal)
-	const compositeAbortSignal = signal
-		? createCompositeAbortSignal(globalAbortController.signal, transferAbortController.signal, signal)
-		: createCompositeAbortSignal(globalAbortController.signal, transferAbortController.signal)
+	const compositeAbortSignal = createCompositeAbortSignal(
+		globalAbortController.signal,
+		transferAbortController.signal,
+		stopController.signal,
+		...(signal ? [signal] : [])
+	)
 
 	const isAborted = (): boolean =>
 		transferAbortController.signal.aborted || globalAbortController.signal.aborted || (signal?.aborted ?? false)
@@ -385,6 +390,7 @@ function createTransferSession(
 		compositePauseSignal,
 		compositeAbortSignal,
 		isAborted,
+		stopSdkCall: (): void => stopController.abort(),
 		controls: {
 			abort: () => {
 				if (transferAbortController.signal.aborted) {
@@ -938,6 +944,8 @@ export async function downloadCore(
 	| {
 			errors: DownloadError[]
 			scanErrors: FilenSdkErrorInterface[]
+			// The device ran out of space and the rest of the directory was not tried.
+			diskFull?: boolean
 	  }
 	| DownloadFileResult
 	| null
@@ -989,6 +997,7 @@ export async function downloadCore(
 				// the download set while the call still resolves Ok — callers that verify
 				// completeness (the offline layer) need these to tell "scan-degraded" from "done".
 				scanErrors: FilenSdkErrorInterface[]
+				diskFull?: boolean
 			} = {
 				errors: [],
 				scanErrors: []
@@ -1000,7 +1009,7 @@ export async function downloadCore(
 				destination.delete()
 			}
 
-			await authedSdkClient.downloadDirRecursively(
+			const downloading = authedSdkClient.downloadDirRecursively(
 				normalizeFilePathForSdk(destination.uri),
 				{
 					onDownloadErrors(errors) {
@@ -1012,6 +1021,13 @@ export async function downloadCore(
 							}
 						}))
 						transferred.errors.push(...errors)
+
+						// The SDK would go on fetching every remaining file only to fail its write. The offline
+						// layer's in-place reconcile handles each entry itself.
+						if (!preserveDestinationOnStart && errors.some(({ error }) => isDeviceStorageFullError(error))) {
+							transferred.diskFull = true
+							session.stopSdkCall()
+						}
 					},
 					onDownloadUpdate(_downloadedDirs, _downloadedFiles, downloadedBytes) {
 						patchTransfer(id, "downloadDirectory", t => movedBy(t, downloadedBytes))
@@ -1054,6 +1070,13 @@ export async function downloadCore(
 					signal: compositeAbortSignal
 				}
 			)
+
+			await downloading.catch(e => {
+				// Stopped above: settle with what was downloaded, so the caller keeps it. A user abort still wins.
+				if (!transferred.diskFull || isAborted()) {
+					throw e
+				}
+			})
 
 			succeededDownloadDirectory = true
 

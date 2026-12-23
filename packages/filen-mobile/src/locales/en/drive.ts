@@ -465,6 +465,9 @@ export const drive = {
 	/** Error shown when a directory download-to-device resolved but the SDK reported per-entry
 	 *  failures — the saved directory is missing {{count}} files (plural) */
 	download_missing_files_other: "Downloaded with {{count}} missing files",
+	/** Error shown when a directory download-to-device stopped because the phone or tablet has no free space left;
+	 *  the files downloaded before that are kept */
+	download_device_storage_full: "Your device's storage is full. Only part of the directory was downloaded.",
 
 	// ── Bottom tab labels (routes/tabs/_layout.tsx) ───────────────────────────
 	/** Bottom tab label and start-screen option for the drive (files) tab */

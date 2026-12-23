@@ -181,6 +181,7 @@ vi.mock("@/queries/useAccount.query", () => ({
 vi.mock("@filen/sdk-rs", async () => ({
 	...(await import("@/tests/mocks/sdkRs")),
 	File: class {},
+	ErrorKind: { Io: "Io", Cancelled: "Cancelled", Reqwest: "Reqwest" },
 	FilenSdkError: {
 		hasInner: vi.fn(() => false),
 		getInner: vi.fn(() => new Error("sdk error"))
@@ -195,6 +196,8 @@ vi.mock("@/lib/auth", () => ({
 		getSdkClients: mockGetSdkClients
 	}
 }))
+
+vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
 
 vi.mock("@/features/transfers/store/useTransfers.store", () => ({
 	default: {
@@ -1752,6 +1755,117 @@ describe("Transfers", () => {
 				expect(result && "files" in result).toBe(false)
 				expect(result && "errors" in result ? result.errors : null).toEqual([entryError])
 				expect(bytesAfterUpdate).toBe(128)
+			})
+
+			describe("device storage full", () => {
+				type SdkOpts = { signal: AbortSignal }
+
+				const entryError = (kind: string, message: string) => ({
+					error: { kind: () => kind, message: () => message },
+					path: "/document/destdir/big.bin"
+				})
+				const diskFullError = () => entryError("Io", "Error of kind IO: error: No space left on device (os error 28)")
+
+				// One file lands, then the given entry error arrives. The call goes on, as the SDK's does, unless its signal aborts.
+				function mockEntryError(destUri: string, error: unknown, afterError?: () => void): void {
+					mockDownloadDirRecursively.mockImplementationOnce(
+						async (_path: string, callbacks: any, _dir: unknown, _future: unknown, { signal }: SdkOpts) => {
+							fs.set(destUri, "dir")
+							fs.set(`${destUri}/done.txt`, new Uint8Array([1]))
+							callbacks.onDownloadErrors([error])
+							afterError?.()
+
+							if (signal.aborted) {
+								throw new Error("Cancelled")
+							}
+						}
+					)
+				}
+
+				it("stops the SDK call, keeps what was downloaded and settles as completedWithErrors", async () => {
+					const dest = new FsDirectory("file:///document/destdir")
+					const error = diskFullError()
+
+					mockEntryError(dest.uri, error)
+
+					const result = await transfers.download({ item: makeDirItem("dir-uuid"), destination: dest })
+
+					expect((mockDownloadDirRecursively.mock.calls[0]?.[4] as SdkOpts).signal.aborted).toBe(true)
+					expect(result).toEqual({ errors: [error], scanErrors: [], diskFull: true })
+					expect(fs.has(`${dest.uri}/done.txt`)).toBe(true)
+
+					await new Promise(res => setTimeout(res, 0))
+
+					expect(mockAddFinishedTransfer).toHaveBeenCalledExactlyOnceWith(
+						expect.objectContaining({ type: "downloadDirectory", outcome: "completedWithErrors", errorCount: 1 })
+					)
+					expect(mockTransfersState.transfers).toEqual([])
+				})
+
+				it("reports it when the call resolved before the stop reached it", async () => {
+					const dest = new FsDirectory("file:///document/destdir")
+					const error = diskFullError()
+
+					mockDownloadDirRecursively.mockImplementationOnce(async (_path: string, callbacks: any) => {
+						callbacks.onDownloadErrors([error])
+					})
+
+					expect(await transfers.download({ item: makeDirItem("dir-uuid"), destination: dest })).toEqual({
+						errors: [error],
+						scanErrors: [],
+						diskFull: true
+					})
+				})
+
+				it("a user abort after it still resolves null and removes the destination", async () => {
+					const dest = new FsDirectory("file:///document/destdir")
+					const controller = new AbortController()
+
+					mockEntryError(dest.uri, diskFullError(), () => controller.abort())
+
+					const result = await transfers.download({
+						item: makeDirItem("dir-uuid"),
+						destination: dest,
+						signal: controller.signal
+					})
+
+					expect(result).toBeNull()
+					expect(fs.has(dest.uri)).toBe(false)
+
+					await new Promise(res => setTimeout(res, 0))
+
+					expect(mockAddFinishedTransfer).not.toHaveBeenCalled()
+				})
+
+				it("does not stop a preserveDestinationOnStart download", async () => {
+					const dest = new FsDirectory("file:///document/destdir")
+					const error = diskFullError()
+
+					mockEntryError(dest.uri, error)
+
+					const result = await transfers.download({
+						item: makeDirItem("dir-uuid"),
+						destination: dest,
+						preserveDestinationOnStart: true
+					})
+
+					expect((mockDownloadDirRecursively.mock.calls[0]?.[4] as SdkOpts).signal.aborted).toBe(false)
+					expect(result).toEqual({ errors: [error], scanErrors: [] })
+				})
+
+				it.each([
+					["another io error", entryError("Io", "Permission denied (os error 13)")],
+					["the same text under another kind", entryError("Reqwest", "No space left on device (os error 28)")]
+				])("does not stop on %s", async (_name, error) => {
+					const dest = new FsDirectory("file:///document/destdir")
+
+					mockEntryError(dest.uri, error)
+
+					expect(await transfers.download({ item: makeDirItem("dir-uuid"), destination: dest })).toEqual({
+						errors: [error],
+						scanErrors: []
+					})
+				})
 			})
 
 			// Offline's in-place tree reconcile contract: the destination IS the live stored tree.

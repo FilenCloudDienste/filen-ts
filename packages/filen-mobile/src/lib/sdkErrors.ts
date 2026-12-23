@@ -1,4 +1,4 @@
-import { FilenSdkError, ErrorKind } from "@filen/sdk-rs"
+import { FilenSdkError, ErrorKind, type FilenSdkErrorInterface } from "@filen/sdk-rs"
 import { isNetworkClassErrorKind, isPermanentRejection } from "@filen/shared"
 import i18n from "@/lib/i18n"
 import type { ParseKeysWithoutVariables } from "i18next"
@@ -42,6 +42,11 @@ export function isTlsVerificationError(error: unknown): boolean {
 	const unwrapped = unwrapSdkError(error)
 
 	return unwrapped !== null && isTlsVerificationErrorKind(unwrapped.kind())
+}
+
+// The device has no space left: an Io error carries the OS error's text, and ENOSPC is 28 on iOS and Android.
+export function isDeviceStorageFullError(error: FilenSdkErrorInterface): boolean {
+	return error.message().includes("(os error 28)") && error.kind() === ErrorKind.Io
 }
 
 /**
