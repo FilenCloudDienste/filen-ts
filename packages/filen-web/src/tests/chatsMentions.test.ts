@@ -29,6 +29,16 @@ describe("messageAddressing", () => {
 		expect(addressing("hey @Me@Filen.io")).toBe("mention")
 	})
 
+	it("flags an @mention of a reader whose email holds a plus or a percent sign", () => {
+		for (const email of ["me+chat@filen.io", "me%chat@filen.io"]) {
+			const message = mockChatMessage({ senderId: 2, message: `hey @${email} look` })
+
+			expect(messageAddressing(message, segmentMessage(message.message), [mockChatParticipant({ userId: ME, email })], ME)).toBe(
+				"mention"
+			)
+		}
+	})
+
 	it("flags @everyone", () => {
 		expect(addressing("@everyone meeting")).toBe("mention")
 	})

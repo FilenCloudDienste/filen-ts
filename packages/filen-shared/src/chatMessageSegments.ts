@@ -8,7 +8,7 @@
 // label resolution (participant lookup, i18n) are each app's own concern, applied at the render layer.
 
 // @<local>@<domain>.<tld> or the literal @everyone.
-const MENTION_SOURCE = "@[\\w.-]+@[\\w.-]+\\.\\w+|@everyone"
+const MENTION_SOURCE = "@[\\w.%+-]+@[\\w.-]+\\.\\w+|@everyone"
 // Triple-backtick fenced block, non-greedy across newlines.
 const CODE_SOURCE = "```[\\s\\S]*?```"
 // Non-ASCII characters no apostrophe inside a word comes before, as code-unit ranges, without the `u` flag the Unicode
@@ -28,10 +28,14 @@ const NOT_LETTER =
 // backtick, which a URL never holds unencoded, so a quoted or bracketed link leaves the closing character
 // out. An apostrophe ends it in the host, and in the path when what follows is no letter or digit, or one
 // of the letters NOT_LETTER holds: a closing quote. So "Hitchhiker's_Guide" stays whole, and a closing quote
-// before "를" or "を" ends the link. Ending it here rather than cutting the match afterwards keeps
-// segmentation one linear pass.
+// before "를" or "を" ends the link. Punctuation and brackets at the end are cut afterwards, see linkEnd.
 const URL_SOURCE =
 	"https?://[^\\s<>\"'`/?#]*(?:[/?#][^\\s<>\"'`]*(?:'(?=[\\dA-Za-z\\u0080-\\uffff])(?![" + NOT_LETTER + "])[^\\s<>\"'`]*)*)?"
+// Sentence punctuation, ASCII and CJK, that is no part of the link it follows.
+const SENTENCE_PUNCTUATION = ".,;:!?\u2026\u3001\u3002\uff01\uff0c\uff0e\uff1a\uff1b\uff1f\uff61\uff64"
+// Bracket pairs, ASCII and CJK: the closer of an opener has the same index.
+const OPENING_BRACKETS = "([{\uff08\uff3b\uff5b\u3008\u300a\u300c\u300e\u3010"
+const CLOSING_BRACKETS = ")]}\uff09\uff3d\uff5d\u3009\u300b\u300d\u300f\u3011"
 // :shortcode: (optionally ::skin-tone-N:). Detected so the ordering slot exists and the emoji-only
 // heuristic below can be computed; resolving a shortcode to a glyph or image is a render-layer concern.
 const EMOJI_SOURCE = ":[\\d+_a-z-]+(?:::skin-tone-\\d+)?:"
@@ -51,19 +55,63 @@ export type MessageSegment =
 	// every colon (":thumbsup::skin-tone-2:" is "thumbsupskin-tone-2").
 	| { kind: "emoji"; shortcode: string; raw: string }
 
-// Strips the ``` fences and surrounding blank lines from a code match.
+// Strips the ``` fences and surrounding blank lines from a code match. The first line of a multi-line block keeps its
+// indentation.
 function extractCode(match: string): string {
-	let code = match.split("```").join("").trim()
+	const code = match.split("```").join("")
 
-	while (code.startsWith("\n")) {
-		code = code.slice(1)
+	return code.includes("\n") ? code.replace(/^(?:[^\S\n]*\n)+/, "").trimEnd() : code.trim()
+}
+
+// Per bracket pair, how many more closers than openers a link holds.
+function countUnopenedBrackets(link: string): number[] {
+	const counts = new Array<number>(CLOSING_BRACKETS.length).fill(0)
+
+	for (let i = 0; i < link.length; i++) {
+		const char = link.charAt(i)
+		const closing = CLOSING_BRACKETS.indexOf(char)
+		const pair = closing === -1 ? OPENING_BRACKETS.indexOf(char) : closing
+
+		if (pair !== -1) {
+			counts[pair] = (counts[pair] ?? 0) + (closing === -1 ? -1 : 1)
+		}
 	}
 
-	while (code.endsWith("\n")) {
-		code = code.slice(0, -1)
+	return counts
+}
+
+// Where a URL match ends without the sentence punctuation and the closing brackets it holds no opener for, in any
+// order: "(see https://example.com/a.)" links "https://example.com/a", and "/wiki/Foo_(bar)" stays whole. The brackets
+// are counted once, so a long run of them stays linear.
+function linkEnd(link: string): number {
+	let unopened: number[] | null = null
+	let end = link.length
+
+	while (end > 0) {
+		const char = link.charAt(end - 1)
+
+		if (!SENTENCE_PUNCTUATION.includes(char)) {
+			const pair = CLOSING_BRACKETS.indexOf(char)
+
+			if (pair === -1) {
+				break
+			}
+
+			unopened ??= countUnopenedBrackets(link)
+
+			const count = unopened[pair] ?? 0
+
+			if (count <= 0) {
+				break
+			}
+
+			unopened[pair] = count - 1
+		}
+
+		end--
 	}
 
-	return code
+	return end
 }
 
 function classify(match: string): MessageSegment {
@@ -117,11 +165,15 @@ export function segmentMessage(text: string | undefined): MessageSegment[] {
 			segments.push({ kind: "text", value: text.slice(lastIndex, match.index) })
 		}
 
-		segments.push(classify(match[0]))
-		lastIndex = match.index + match[0].length
+		const matched = match[0].startsWith("http") ? match[0].slice(0, linkEnd(match[0])) : match[0]
+
+		segments.push(classify(matched))
+		lastIndex = match.index + matched.length
+		// What was cut off a link is scanned as the text after it.
+		COMBINED.lastIndex = lastIndex
 
 		// Zero-length guard: no alternative can match empty, but keep the loop total-safe.
-		if (match[0].length === 0) {
+		if (matched.length === 0) {
 			COMBINED.lastIndex += 1
 		}
 

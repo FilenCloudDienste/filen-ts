@@ -40,6 +40,20 @@ describe("segmentMessage", () => {
 		expect(segments).toEqual([{ kind: "code", code: "const x = 1" }])
 	})
 
+	it.each([
+		["spaces", "```\n    if x:\n        y()\n    z()\n```", "    if x:\n        y()\n    z()"],
+		["tabs", "```\n\tfoo\n\tbar\n```", "\tfoo\n\tbar"],
+		["CRLF line ends", "```\r\n  a\r\n  b\r\n```", "  a\r\n  b"],
+		["blank lines before it", "```\n \t\n\n  a\n  b\n\n \n```", "  a\n  b"]
+	])("keeps the first line's indentation in a multi-line code block: %s", (_name, message, code) => {
+		expect(segmentMessage(message)).toEqual([{ kind: "code", code }])
+	})
+
+	it("trims a one-line code fence, and empties one that holds only blank lines", () => {
+		expect(segmentMessage("```  a b  ```")).toEqual([{ kind: "code", code: "a b" }])
+		expect(segmentMessage("```\n  \n```")).toEqual([{ kind: "code", code: "" }])
+	})
+
 	it("classifies @everyone and @email mentions", () => {
 		expect(segmentMessage("@everyone hi")).toEqual([
 			{ kind: "mention", everyone: true, email: null },
@@ -49,6 +63,14 @@ describe("segmentMessage", () => {
 		expect(segmentMessage("hey @user@host.com")).toEqual([
 			{ kind: "text", value: "hey " },
 			{ kind: "mention", everyone: false, email: "user@host.com" }
+		])
+	})
+
+	it.each(["john+filen@gmail.com", "a%b@host.com", "a_b.c-d@host.com"])("keeps the whole address of a mention of %s", email => {
+		expect(segmentMessage(`hi @${email} ok`)).toEqual([
+			{ kind: "text", value: "hi " },
+			{ kind: "mention", everyone: false, email },
+			{ kind: "text", value: " ok" }
 		])
 	})
 
@@ -193,6 +215,79 @@ describe("segmentMessage — where a link ends", () => {
 
 		expect(segments).toHaveLength(14548)
 		expect(segments.filter(segment => segment.kind === "link" && segment.raw === "http://a")).toHaveLength(7274)
+	})
+})
+
+describe("segmentMessage — punctuation after a link", () => {
+	it.each([
+		["Read ", "https://example.com/docs/install", "."],
+		["see ", "https://filen.io", ", and"],
+		["(see ", "https://example.com/a", "), thanks"],
+		["(see ", "https://example.com/a", ".)"],
+		["(see ", "https://example.com/a", "?!)."],
+		["[docs](", "https://example.com/a", ")"],
+		["[{", "https://example.com/a", "}]:"],
+		["(", "https://en.wikipedia.org/wiki/Foo_(bar)", ").)"],
+		["wait ", "https://example.com/a", "..."],
+		["wait ", "https://example.com/a", "\u2026"],
+		["\u8bf7\u770b ", "https://example.com/a", "\u3002"],
+		["\u8bf7\u770b ", "https://example.com/a", "\uff0c \u8c22\u8c22"],
+		["\uff08\u8bf7\u770b ", "https://example.com/a", "\uff09\u3002"],
+		["\u300c", "https://example.com/a", "\u300d\u3001"]
+	])("leaves it out of the link: %s%s%s", (before, url, after) => {
+		expect(segmentMessage(`${before}${url}${after}`)).toEqual([
+			{ kind: "text", value: before },
+			{ kind: "link", raw: url },
+			{ kind: "text", value: after }
+		])
+	})
+
+	it.each([
+		"https://en.wikipedia.org/wiki/Foo_(bar)",
+		"https://zh.wikipedia.org/wiki/Foo\uff08bar\uff09",
+		"https://example.com/a(b.)",
+		"https://example.com/?ids[]=1&ids[]",
+		"http://[::1]",
+		"https://example.com/a.b,c;d:e!f?g=h",
+		"https://example.com/a/"
+	])("keeps %s whole", url => {
+		expect(segmentMessage(url)).toEqual([{ kind: "link", raw: url }])
+	})
+
+	it("loses no character when only the scheme is left", () => {
+		expect(segmentMessage("https://...)")).toEqual([
+			{ kind: "link", raw: "https://" },
+			{ kind: "text", value: "...)" }
+		])
+	})
+
+	it("segments what follows the punctuation", () => {
+		expect(segmentMessage("https://a.example.com.\n(https://b.example.com) :smile:")).toEqual([
+			{ kind: "link", raw: "https://a.example.com" },
+			{ kind: "text", value: "." },
+			{ kind: "linebreak" },
+			{ kind: "text", value: "(" },
+			{ kind: "link", raw: "https://b.example.com" },
+			{ kind: "text", value: ") " },
+			{ kind: "emoji", shortcode: "smile", raw: ":smile:" }
+		])
+	})
+
+	// Recounting the brackets for every cut character takes seconds on these.
+	it.each([
+		["closing brackets", ")".repeat(65_000)],
+		["punctuation", ".".repeat(65_000)],
+		["both in turn", ".)".repeat(32_500)]
+	])("cuts a message-length run of %s in linear time", (_name, tail) => {
+		const start = performance.now()
+		const segments = segmentMessage(`https://example.com/a${tail}`)
+		const elapsed = performance.now() - start
+
+		expect(segments).toEqual([
+			{ kind: "link", raw: "https://example.com/a" },
+			{ kind: "text", value: tail }
+		])
+		expect(elapsed).toBeLessThan(500)
 	})
 })
 
