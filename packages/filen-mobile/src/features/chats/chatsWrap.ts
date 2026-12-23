@@ -34,3 +34,20 @@ export function wrapQueryMessage(message: SdkChatMessage): ChatMessageWithInflig
 		inflightId: NO_INFLIGHT_ID
 	}
 }
+
+// An optimistic copy's uuid is still its inflight id; a committed own message keeps that id beside its server uuid.
+export function isOptimisticCopy(message: ChatMessageWithInflightId): boolean {
+	return message.inner.uuid === message.inflightId
+}
+
+export function oldestServerMessage(messages: readonly ChatMessageWithInflightId[]): ChatMessageWithInflightId | undefined {
+	let oldest: ChatMessageWithInflightId | undefined
+
+	for (const message of messages) {
+		if (!isOptimisticCopy(message) && (!oldest || message.sentTimestamp < oldest.sentTimestamp)) {
+			oldest = message
+		}
+	}
+
+	return oldest
+}

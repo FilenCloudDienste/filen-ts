@@ -2,13 +2,22 @@ import { useQuery, type UseQueryOptions, type UseQueryResult } from "@tanstack/r
 import queryClient, { queryUpdater, getCachedQuery, type QueryUpdater } from "@/queries/client"
 import auth from "@/lib/auth"
 import { type Chat } from "@/types"
-import type { ChatMessageWithInflightId } from "@/features/chats/store/useChats.store"
-import { wrapQueryMessage } from "@/features/chats/chatsWrap"
+import useChatsStore, {
+	applyChatMessagePatch,
+	type ChatMessagePatch,
+	type ChatMessageWithInflightId
+} from "@/features/chats/store/useChats.store"
+import { isOptimisticCopy, oldestServerMessage, wrapQueryMessage } from "@/features/chats/chatsWrap"
 import { chatsQueryGet } from "@/features/chats/queries/useChats.query"
 import { socketCoveredRefetchOnMount } from "@/queries/socketSession"
+import { createReadPatches } from "@/queries/readPatches"
 import { toSignalOpts } from "@/lib/signals"
 
 export const BASE_QUERY_KEY = "useChatMessagesQuery"
+
+// How far past the device clock the newest page is asked for: a clock running behind would leave out the messages the
+// server stamped later. The SDK's own margin.
+const NEWEST_PAGE_CURSOR_OFFSET_MS = 86_400_000
 
 export type UseChatMessagesQueryParams = {
 	uuid: string
@@ -38,11 +47,60 @@ export async function fetchData(
 
 	const messages = await authedSdkClient.listMessagesBefore(
 		chat,
-		BigInt(Date.now() + 3600000),
+		BigInt(Date.now() + NEWEST_PAGE_CURSOR_OFFSET_MS),
 		toSignalOpts(params?.signal)
 	)
 
-	return messages.map(wrapQueryMessage)
+	return withLoadedHistory(params.uuid, messages.map(wrapQueryMessage))
+}
+
+// Keeps the newest page joined to the older pages a mounted list has loaded. Those begin right below the oldest message
+// the cache held, so the cached messages the page pushed out of its window stay in front of it. Older pages the page
+// no longer reaches (more than a page arrived meanwhile) are dropped: the list loads on from the page's end. With no
+// older pages the page replaces the cache, so messages deleted meanwhile drop out and the stored row stays one page.
+function withLoadedHistory(chatUuid: string, page: ChatMessageWithInflightId[]): ChatMessageWithInflightId[] {
+	const { olderMessages, clearOlderMessages } = useChatsStore.getState()
+	const loaded = Object.entries(olderMessages).filter(([, entry]) => entry.chatUuid === chatUuid && entry.messages.length > 0)
+
+	if (loaded.length === 0) {
+		return page
+	}
+
+	const oldest = oldestServerMessage(page)
+	const reachedBy = (messages: ChatMessageWithInflightId[]): boolean => messages.some(m => m.inner.uuid === oldest?.inner.uuid)
+	// Read after the page arrived: patches made meanwhile are in it.
+	const cached = chatMessagesQueryGet({ uuid: chatUuid }) ?? []
+
+	if (oldest && reachedBy(cached)) {
+		return [...cached.filter(m => m.sentTimestamp < oldest.sentTimestamp && !isOptimisticCopy(m)), ...page]
+	}
+
+	for (const [instanceId, entry] of loaded) {
+		// Deletions can make the page reach into the older pages themselves.
+		if (!reachedBy(entry.messages)) {
+			clearOlderMessages(instanceId)
+		}
+	}
+
+	return page
+}
+
+const messagesReadPatches = createReadPatches<Awaited<ReturnType<typeof fetchData>>>()
+
+// The read behind every messages query: what lands on the chat meanwhile (a socket event, a send, an edit, a delete)
+// stays on top of the server's page (see createReadPatches).
+async function readMessages(params: Parameters<typeof fetchData>[0]): Promise<Awaited<ReturnType<typeof fetchData>>> {
+	return (await messagesReadPatches.read(chatMessagesQueryFullKey(params), () => fetchData(params))).patched
+}
+
+// A page of older history on its way to a mounted list: a message patched or deleted meanwhile is patched on it too.
+// Under a key of its own, because what is appended to the chat's newest page does not belong on it. `snapshot` is the
+// server's page.
+export function chatMessagesReadOlder(
+	chatUuid: string,
+	fetchPage: () => Promise<ChatMessageWithInflightId[]>
+): Promise<{ snapshot: ChatMessageWithInflightId[]; patched: ChatMessageWithInflightId[] }> {
+	return messagesReadPatches.read([BASE_QUERY_KEY, "older", chatUuid], fetchPage)
 }
 
 // Stable query key: identity (uuid) only, with the optional by-value chat stripped so its object
@@ -66,7 +124,7 @@ export function useChatMessagesQuery(
 		...options,
 		queryKey: chatMessagesQueryFullKey(params),
 		queryFn: ({ signal }) =>
-			fetchData({
+			readMessages({
 				...params,
 				signal
 			})
@@ -75,6 +133,7 @@ export function useChatMessagesQuery(
 	return query as UseQueryResult<Awaited<ReturnType<typeof fetchData>>, Error>
 }
 
+// The updater is applied again to a page being read, so it must be safe to apply twice.
 export function chatMessagesQueryUpdate({
 	params,
 	updater
@@ -82,17 +141,26 @@ export function chatMessagesQueryUpdate({
 	params: UseChatMessagesQueryParams
 	updater: QueryUpdater<Awaited<ReturnType<typeof fetchData>>>
 }) {
-	queryUpdater.set<Awaited<ReturnType<typeof fetchData>>>(chatMessagesQueryFullKey(params), prev => {
+	const queryKey = chatMessagesQueryFullKey(params)
+
+	messagesReadPatches.record(queryKey, updater)
+
+	queryUpdater.set<Awaited<ReturnType<typeof fetchData>>>(queryKey, prev => {
 		return typeof updater === "function" ? updater(prev ?? []) : updater
 	})
 }
 
-// Through the query registry rather than the bare fetchData, so an open chat's in-flight read is shared.
+// Patches a message on every page being read, whichever chat it belongs to: an event may not name its chat.
+export function chatMessagesQueryPatchReads(messageUuid: string, patch: ChatMessagePatch): void {
+	messagesReadPatches.recordAll(prev => applyChatMessagePatch(prev, messageUuid, patch))
+}
+
+// Through the query registry rather than a bare read, so an open chat's in-flight read is shared.
 export function chatMessagesQueryFetch(params: UseChatMessagesQueryParams): Promise<Awaited<ReturnType<typeof fetchData>>> {
 	return queryClient.fetchQuery({
 		queryKey: chatMessagesQueryFullKey(params),
 		queryFn: ({ signal }) =>
-			fetchData({
+			readMessages({
 				...params,
 				signal
 			})

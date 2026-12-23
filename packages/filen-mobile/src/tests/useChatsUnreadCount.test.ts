@@ -29,6 +29,12 @@ vi.mock("@/features/chats/queries/useChatMessages.query", () => ({
 	fetchData: vi.fn().mockResolvedValue([])
 }))
 
+// The version source subscribes to the query client → op-sqlite; chatsUnreadBadge.test.tsx covers it.
+vi.mock("@/features/chats/messagesVersion", () => ({
+	subscribeMessagesVersion: () => () => {},
+	getMessagesVersion: () => 0
+}))
+
 vi.mock("@/features/chats/chats", () => ({
 	default: {
 		refetchChatsAndMessages: () => mocks.refetchChatsAndMessages(),

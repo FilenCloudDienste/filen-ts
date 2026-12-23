@@ -14,8 +14,7 @@ import Message from "@/features/chats/components/chat/message"
 import { ActivityIndicator, type NativeSyntheticEvent, type NativeScrollEvent } from "react-native"
 import { useResolveClassNames } from "@/hooks/useResolveClassNames"
 import { run } from "@filen/shared"
-import chats from "@/features/chats/chats"
-import { withoutInflight } from "@/features/chats/chatsWrap"
+import { loadOlderMessages, oldestLoadedMessage } from "@/features/chats/olderMessages"
 import useViewLayout from "@/hooks/useViewLayout"
 import alerts from "@/lib/alerts"
 import { onlineManager } from "@tanstack/react-query"
@@ -43,7 +42,8 @@ const Messages = ({ chat }: { chat: TChat }) => {
 	const textForeground = useResolveClassNames("text-foreground")
 	const [isFetchingMore, setIsFetchingMore] = useState<boolean>(false)
 	const isFetchingMoreRef = useRef<boolean>(false)
-	const hasMoreRef = useRef<boolean>(true)
+	// The message nothing older exists below; a refetch can move the list's end away from it.
+	const historyStartRef = useRef<string | null>(null)
 	const { onLayout, layout } = useViewLayout()
 	const [scrolledUp, setScrolledUp] = useState<boolean>(false)
 	const scrolledUpRef = useRef<boolean>(false)
@@ -87,7 +87,7 @@ const Messages = ({ chat }: { chat: TChat }) => {
 		)
 	)
 
-	// Compose query data (replaced wholesale by every refetch), older paginated pages and the
+	// Compose query data (replaced by every refetch), older paginated pages and the
 	// inflight overlay — pending/failed bubbles must survive refetches. Dedupe by
 	// inner.uuid + inflightId; sorted newest-first (see composeMessageList).
 	const messages =
@@ -171,12 +171,13 @@ const Messages = ({ chat }: { chat: TChat }) => {
 						)
 					}}
 					onEndReached={async () => {
-						if (
-							isFetchingMoreRef.current ||
-							!chatMessagesQuery.data ||
-							messages.length === 0 ||
-							!hasMoreRef.current
-						) {
+						if (isFetchingMoreRef.current || !chatMessagesQuery.data || messages.length === 0) {
+							return
+						}
+
+						const oldest = oldestLoadedMessage(chat.uuid, olderMessagesId)
+
+						if (!oldest || oldest.inner.uuid === historyStartRef.current) {
 							return
 						}
 
@@ -199,18 +200,11 @@ const Messages = ({ chat }: { chat: TChat }) => {
 								setIsFetchingMore(false)
 							})
 
-							const lastMessage = messages[messages.length - 1]
-
-							if (!lastMessage) {
-								return []
-							}
-
-							const moreMessages = await chats.listBefore({
+							return await loadOlderMessages({
 								chat,
-								before: lastMessage.sentTimestamp
+								instanceId: olderMessagesId,
+								isMounted: () => mountedRef.current
 							})
-
-							return moreMessages.map(withoutInflight)
 						})
 
 						if (!result.success) {
@@ -220,18 +214,9 @@ const Messages = ({ chat }: { chat: TChat }) => {
 							return
 						}
 
-						if (result.data.length === 0) {
-							hasMoreRef.current = false
-
-							return
+						if (result.data !== null) {
+							historyStartRef.current = result.data
 						}
-
-						// A page landing after unmount would otherwise outlive the screen in the store.
-						if (!mountedRef.current) {
-							return
-						}
-
-						useChatsStore.getState().appendOlderMessages(olderMessagesId, chat.uuid, result.data)
 					}}
 					maintainVisibleContentPosition={{
 						disabled: true

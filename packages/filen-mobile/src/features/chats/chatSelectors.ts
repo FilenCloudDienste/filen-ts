@@ -11,7 +11,7 @@ import {
 	isOneOnOneWithBlocked
 } from "@filen/shared"
 import type { ChatMessageWithInflightId } from "@/features/chats/store/useChats.store"
-import { NO_INFLIGHT_ID } from "@/features/chats/chatsWrap"
+import { isOptimisticCopy } from "@/features/chats/chatsWrap"
 import { chatDisplayName } from "@/lib/decryption"
 
 /**
@@ -113,7 +113,7 @@ export function cachedMessagesMatchLastMessage(chat: Chat, messages: readonly Ch
 	let newest: ChatMessageWithInflightId | undefined
 
 	for (const message of messages) {
-		if (message.inflightId !== NO_INFLIGHT_ID && message.inner.uuid === message.inflightId) {
+		if (isOptimisticCopy(message)) {
 			continue
 		}
 

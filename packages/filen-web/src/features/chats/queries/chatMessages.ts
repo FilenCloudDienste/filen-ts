@@ -26,7 +26,9 @@ export function chatMessagesQueryKey(chatUuid: string) {
 // slice; the cursor for the NEXT older page is then the caller's own concern (the oldest message
 // currently in the composed list), never something this module persists or re-derives.
 
-const INITIAL_CURSOR_OFFSET_MS = 3_600_000 // mirrors mobile's `Date.now() + 1h` initial cursor
+// How far past the device clock the newest page is asked for: a clock running behind would leave out the messages
+// the server stamped later. The SDK's own margin, and mobile's.
+const INITIAL_CURSOR_OFFSET_MS = 86_400_000
 
 function sortAscending(messages: readonly ChatMessage[]): ChatMessage[] {
 	return [...messages].sort(compareMessagesForDisplay)

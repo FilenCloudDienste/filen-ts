@@ -135,6 +135,22 @@ describe("useChatMessages.query fetchData (resolution + cache coherence)", () =>
 		expect(result).toEqual([])
 	})
 
+	it("asks for the newest page a day ahead: a message sent now is inside it on a device whose clock runs hours behind", async () => {
+		const sentAt = Date.now()
+
+		vi.useFakeTimers({ toFake: ["Date"], now: sentAt - 14 * 3600 * 1000 })
+
+		try {
+			mockSdkClient.listMessagesBefore.mockResolvedValueOnce([])
+
+			await fetchData({ uuid: "chat-1", chat: makeChat("chat-1") })
+
+			expect(mockSdkClient.listMessagesBefore.mock.calls[0]?.[1]).toBeGreaterThan(BigInt(sentAt))
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
 	it("chatMessagesQueryKey strips the by-value chat — { uuid, chat } keys identically to { uuid }", () => {
 		const withChat = chatMessagesQueryKey({ uuid: "chat-1", chat: makeChat("chat-1") })
 		const withoutChat = chatMessagesQueryKey({ uuid: "chat-1" })

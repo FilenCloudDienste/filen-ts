@@ -25,6 +25,14 @@ export function createReadPatches<T>() {
 				patches.push(updater)
 			}
 		},
+		// For a write that cannot tell which key it belongs to. It must do nothing to a snapshot it does not concern.
+		recordAll(updater: QueryUpdater<T>): void {
+			for (const keyReads of reads.values()) {
+				for (const patches of keyReads) {
+					patches.push(updater)
+				}
+			}
+		},
 		async read(queryKey: unknown[], fetchSnapshot: () => Promise<T>): Promise<{ snapshot: T; patched: T }> {
 			const hash = hashKey(queryKey)
 			const patches: QueryUpdater<T>[] = []
