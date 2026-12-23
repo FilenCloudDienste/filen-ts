@@ -8,7 +8,14 @@ const { compressItems, extractArchive, extractArchiveEntries, releaseJob, cancel
 	compressItems: vi.fn<(id: string, params: unknown, password: string | undefined, onEvent: unknown) => Promise<CompressReportDTO>>(),
 	extractArchive: vi.fn<(id: string, params: unknown, password: string | undefined, onEvent: unknown) => Promise<ExtractReportDTO>>(),
 	extractArchiveEntries:
-		vi.fn<(id: string, params: unknown, password: string | undefined, onEvent: unknown) => Promise<ExtractReportDTO>>(),
+		vi.fn<
+			(
+				id: string,
+				params: { entries: unknown },
+				password: string | undefined,
+				onEvent: (event: ExtractJobEvent) => void
+			) => Promise<ExtractReportDTO>
+		>(),
 	releaseJob: vi.fn<(id: string) => void>(),
 	cancelTransfer: vi.fn<(id: string) => void>(),
 	resumeTransfer: vi.fn<(id: string) => void>()
@@ -1061,6 +1068,125 @@ describe("entry points", () => {
 		expect(row(id)).toBeUndefined()
 		expect(retryFailedExtract(id)).toBeNull()
 		expect(jobPassword(retryId)).toBeUndefined()
+	})
+
+	describe("a retry of an extract's failures that ends early", () => {
+		const dirs = [mockDir("dir-a"), mockDir("dir-b"), mockDir("dir-c")] as const
+		const failure = (index: number, dir: Dir) => ({
+			entry: { archive: ARCHIVE.uuid, index },
+			path: `x/${String(index)}`,
+			destParent: dir.uuid,
+			destName: String(index),
+			stage: { type: "upload" as const },
+			retry: { destination: dir.uuid, destinationDir: dir, base: "x" },
+			error: sdkErrorDTO("Server", "boom")
+		})
+		const NETWORK = sdkErrorDTO("Reqwest", "reading the archive failed")
+
+		// One failure in each of the three directories, so its retry makes three calls.
+		async function startFailedExtract(): Promise<string> {
+			extractArchive.mockResolvedValueOnce(extractReport({ failures: dirs.map((dir, index) => failure(index + 1, dir)) }))
+
+			const id = startExtract(extractFields(), "pw")
+
+			await settled(id)
+
+			return id
+		}
+
+		async function settled(id: string): Promise<void> {
+			await vi.waitFor(() => {
+				expect(getJobOf("extract", id)?.outcome.status).not.toBe("running")
+			})
+		}
+
+		async function retry(id: string): Promise<string> {
+			const retryId = retryFailedExtract(id) ?? ""
+
+			await settled(retryId)
+
+			return retryId
+		}
+
+		function failedEntries(id: string): number[] | undefined {
+			return getJobOf("extract", id)?.failures.items.map(item => item.entry.index)
+		}
+
+		it.each([
+			["failed", () => Promise.resolve(extractReport({ counts: itemCounts(), error: NETWORK }))],
+			["quotaExceeded", () => Promise.resolve(extractReport({ counts: itemCounts({ filesNotAttempted: 1n }), error: QUOTA_ERROR }))],
+			["failed", () => Promise.reject(new Error("worker gone"))]
+		] as const)("offers every entry again, with the password, when its first call never starts (%s)", async (status, end) => {
+			const id = await startFailedExtract()
+
+			extractArchiveEntries.mockImplementation(end)
+
+			const first = await retry(id)
+
+			expect(getJobOf("extract", first)?.outcome.status).toBe(status)
+			expect(failedEntries(first)).toEqual([1, 2, 3])
+			expect(jobPassword(first)).toBe("pw")
+			expect(row(first)?.status).toBe("error")
+
+			const second = await retry(first)
+
+			expect(failedEntries(second)).toEqual([1, 2, 3])
+			expect(extractArchiveEntries.mock.calls.map(call => call[1].entries)).toEqual([
+				[{ archive: ARCHIVE.uuid, index: 1 }],
+				[{ archive: ARCHIVE.uuid, index: 1 }]
+			])
+		})
+
+		it("offers what an earlier call failed and what no call reached, never what was extracted", async () => {
+			const id = await startFailedExtract()
+
+			extractArchiveEntries
+				.mockResolvedValueOnce(extractReport({ counts: itemCounts({ filesFailed: 1n }), failures: [failure(1, dirs[0])] }))
+				.mockResolvedValueOnce(extractReport({ counts: itemCounts({ filesDone: 1n }), error: NETWORK }))
+
+			expect(failedEntries(await retry(id))).toEqual([1, 3])
+		})
+
+		it("offers only the calls after one that rejected with something already written", async () => {
+			const id = await startFailedExtract()
+
+			extractArchiveEntries.mockResolvedValueOnce(extractReport()).mockImplementationOnce((_id, _params, _password, onEvent) => {
+				onEvent({ type: "update", update: extractUpdate({ counts: itemCounts({ dirsCreated: 1n }) }) })
+
+				return Promise.reject(new Error("worker gone"))
+			})
+
+			expect(failedEntries(await retry(id))).toEqual([3])
+		})
+
+		it("offers nothing after a stop", async () => {
+			const id = await startFailedExtract()
+
+			extractArchiveEntries.mockImplementationOnce(rejectCancelled)
+
+			const retryId = await retry(id)
+
+			expect(getJobOf("extract", retryId)?.outcome.status ?? "cancelled").toBe("cancelled")
+			expect(failedEntries(retryId) ?? []).toEqual([])
+			expect(jobPassword(retryId)).toBeUndefined()
+		})
+
+		it("keeps them through a rerun with another password", async () => {
+			const id = await startFailedExtract()
+
+			extractArchiveEntries
+				.mockResolvedValueOnce(extractReport({ counts: itemCounts(), error: sdkErrorDTO("ArchiveWrongPassword", "wrong") }))
+				.mockResolvedValueOnce(extractReport({ counts: itemCounts(), error: NETWORK }))
+
+			const retryId = await retry(id)
+
+			expect(getJobOf("extract", retryId)).toMatchObject({ outcome: { status: "wrongPassword" }, failures: { items: [] } })
+			expect(rerunExtractWithPassword(retryId, "right")).toBe(true)
+
+			await settled(retryId)
+
+			expect(failedEntries(retryId)).toEqual([1, 2, 3])
+		})
 	})
 
 	it("reruns a failed compress as a new job with the same request and password", async () => {

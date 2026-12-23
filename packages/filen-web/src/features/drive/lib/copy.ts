@@ -41,6 +41,7 @@ import {
 	createCopyJob,
 	isCopyTrashPending,
 	retryEntries,
+	type CopyCarried,
 	type CopyDestination,
 	type CopyJob,
 	type CopyJobGlyph,
@@ -96,6 +97,8 @@ export interface CopyJobRequest {
 	itemCount: number
 	name: string
 	glyph: CopyJobGlyph
+	// A retry's: the failures it takes over.
+	carried?: CopyCarried
 }
 
 async function attempt(
@@ -136,7 +139,8 @@ function trashFailedDTO(count: number): ErrorDTO {
 // Outside runCopyJob, so the report isn't kept alive by the callbacks the worker may still hold.
 function settleJob(jobs: RunCopyDeps["jobs"], id: string, settlement: CopySettlement, delivered: readonly DriveItem[]): void {
 	jobs.update(id, job => {
-		const settled = settleCopyJob(job, settlement)
+		// An item can land without an update counting it before its call rejects.
+		const settled = settleCopyJob(delivered.length === 0 ? job : { ...job, carried: null }, settlement)
 
 		// Only "move copied items to trash" reads what the job made.
 		return { ...settled, created: settled.cancelRequest === "trash" ? copiedTopLevel(settlement, delivered) : [] }
@@ -192,7 +196,7 @@ function settleRow(transfers: RunCopyDeps["transfers"], id: string, job: CopyJob
 // Never throws: every way a job can end is an outcome on its job. Resolves undefined only if the job
 // was dropped from the store meanwhile.
 export async function runCopyJob(deps: RunCopyDeps, request: CopyJobRequest): Promise<CopyJob | undefined> {
-	const { id, source, destination, itemCount, name, glyph } = request
+	const { id, source, destination, itemCount, name, glyph, carried } = request
 	const row: Parameters<RunCopyDeps["transfers"]["add"]>[0] = {
 		id,
 		direction: "copy",
@@ -205,7 +209,7 @@ export async function runCopyJob(deps: RunCopyDeps, request: CopyJobRequest): Pr
 		startedAt: Date.now()
 	}
 
-	deps.jobs.put(createCopyJob(id, destination, itemCount, glyph))
+	deps.jobs.put(createCopyJob(id, destination, itemCount, glyph, carried))
 	deps.transfers.add(row)
 
 	let rowSize = 0
@@ -438,8 +442,9 @@ export function startLinkedCopy(items: AnyItemWithContext[], name: string, glyph
 
 // A new job for what the given one could not copy, each item back into the directory it was meant for.
 // It supersedes the given one, which would only copy the same items again: that one offers no retry
-// any more and loses its row, so it goes once its card does. A row reporting copies its stop couldn't
-// move to the trash stays, as nothing else says they are still at the destination.
+// any more and loses its row, so it goes once its card does. Its failures go along, to be offered again
+// should the new job end before it attempts any. A row reporting copies its stop couldn't move to the
+// trash stays, as nothing else says they are still at the destination.
 export function retryFailedCopy(jobId: string): string | null {
 	const job = getCopyJob(jobId)
 	const first = job?.retryable[0]
@@ -458,7 +463,8 @@ export function retryFailedCopy(jobId: string): string | null {
 		destination: job.destination,
 		itemCount: job.retryable.length,
 		name: copyRowName(job.retryable.length, first.info.destName),
-		glyph: copyGlyphForEntries(entries)
+		glyph: copyGlyphForEntries(entries),
+		carried: { failures: job.failures, retryable: job.retryable }
 	})
 
 	useDriveJobsStore.getState().update("copy", jobId, retried => ({ ...retried, retryable: [] }))

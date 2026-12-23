@@ -1180,6 +1180,72 @@ describe("startCopy and retryFailedCopy", () => {
 		expect(getCopyJob("job")).toBeUndefined()
 	})
 
+	describe("a retry that never gets started", () => {
+		const NETWORK = sdkErrorDTO("Reqwest", "listing the destination failed")
+		const failures = [copyFailure("one"), copyFailure("two")]
+
+		async function failedJob(): Promise<void> {
+			const deps = makeDeps()
+
+			deps.copyItems.mockResolvedValue(copyReport({ failures }))
+			await runCopyJob(deps, request())
+		}
+
+		async function settledRetry(id: string | null): Promise<string> {
+			const retryId = id ?? ""
+
+			await vi.waitFor(() => {
+				expect(getCopyJob(retryId)?.outcome.status).not.toBe("running")
+			})
+
+			return retryId
+		}
+
+		it.each([
+			["a failed scan", () => Promise.resolve(copyReport({ counts: counts(), error: NETWORK })), "failed"],
+			["a refusal for storage", () => Promise.resolve(QUOTA_REPORT), "failed"],
+			["a rejected call", () => Promise.reject(new Error("no client")), "failed"]
+		] as const)("after %s, offers the same items again, retry after retry", async (_label, end, status) => {
+			await failedJob()
+
+			copyItemsTo.mockImplementation(end)
+
+			let id = "job"
+
+			for (let attempt = 0; attempt < 2; attempt++) {
+				id = await settledRetry(retryFailedCopy(id))
+
+				expect(getCopyJob(id)).toMatchObject({ outcome: { status }, retryable: failures })
+				expect(getCopyJob(id)?.failures.map(failure => failure.destName)).toEqual(["one.txt", "two.txt"])
+				expect(row(id)?.status).toBe("error")
+			}
+
+			expect(copyItemsTo).toHaveBeenCalledTimes(2)
+			expect(copyItemsTo.mock.calls[1]?.[1]).toEqual(copyItemsTo.mock.calls[0]?.[1])
+		})
+
+		it("lists none of them as failed while it runs", async () => {
+			await failedJob()
+			copyItemsTo.mockReturnValue(new Promise(() => undefined))
+
+			expect(getCopyJob(retryFailedCopy("job") ?? "")).toMatchObject({ outcome: { status: "running" }, failures: [], retryable: [] })
+		})
+
+		// The item is in the drive, though no update counted it yet.
+		it("offers nothing again once an item was created", async () => {
+			await failedJob()
+			copyItemsTo.mockImplementation((_id, _entries, _max, onEvent) => {
+				;(onEvent as (event: CopyJobEvent) => void)({ type: "created", item: createdFile(mockFile("copied")) })
+
+				return Promise.reject(new Error("worker gone"))
+			})
+
+			const id = await settledRetry(retryFailedCopy("job"))
+
+			expect(getCopyJob(id)).toMatchObject({ outcome: { status: "failed" }, failures: [], retryable: [] })
+		})
+	})
+
 	// A retry takes the job's row, which must first say where the copies a stop asked to trash ended up.
 	it("retries nothing while a stop is still moving the copies to the trash", async () => {
 		const deps = makeDeps()

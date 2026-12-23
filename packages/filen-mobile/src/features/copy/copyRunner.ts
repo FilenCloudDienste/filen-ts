@@ -42,6 +42,7 @@ import {
 	emptyCopyEvents,
 	retryEntries,
 	versionTargets,
+	type CopyCarried,
 	type CopyDestination,
 	type CopyJob,
 	type CopyJobFailure,
@@ -76,6 +77,8 @@ type CopyRequest = {
 	itemCount: number
 	name: string
 	glyph: CopyJobGlyph
+	// A retry's: the failures it takes over.
+	carried?: CopyCarried | null
 }
 
 type CopyControls = {
@@ -261,6 +264,7 @@ class CopyRunner {
 	}
 
 	// A new job for what the given one could not copy, each item back into the directory it was meant for.
+	// The failures go along: the given one's row goes, and the new job may end before it attempts any.
 	public retryFailed(jobId: string): string | null {
 		const job = getCopyJob(jobId)
 		const first = job?.retryable[0]
@@ -275,7 +279,11 @@ class CopyRunner {
 				entries: retryEntries(job.retryable)
 			},
 			destination: job.destination,
-			singleName: first.info.destName
+			singleName: first.info.destName,
+			carried: {
+				failures: job.failures,
+				retryable: job.retryable
+			}
 		})
 	}
 
@@ -350,7 +358,17 @@ class CopyRunner {
 		this.controls.get(jobId)?.pause.resume()
 	}
 
-	private launch({ source, destination, singleName }: { source: CopySource; destination: CopyDestination; singleName: string }): string {
+	private launch({
+		source,
+		destination,
+		singleName,
+		carried = null
+	}: {
+		source: CopySource
+		destination: CopyDestination
+		singleName: string
+		carried?: CopyCarried | null
+	}): string {
 		const id = randomUUID()
 		const itemCount = source.kind === "items" ? source.items.length : source.entries.length
 		const job = this.run({
@@ -359,7 +377,8 @@ class CopyRunner {
 			destination,
 			itemCount,
 			name: copyRowName(itemCount, singleName),
-			glyph: copyGlyph(itemCount, source.kind === "items" ? source.items[0] : source.entries[0]?.item)
+			glyph: copyGlyph(itemCount, source.kind === "items" ? source.items[0] : source.entries[0]?.item),
+			carried
 		}).catch((e: unknown) => {
 			logger.error("copy", "copy job threw", { id, error: e })
 
@@ -373,7 +392,7 @@ class CopyRunner {
 
 	// Never throws: every way a job can end is an outcome on its job.
 	public async run(request: CopyRequest): Promise<CopyJob | undefined> {
-		const { id, source, destination, itemCount, name, glyph } = request
+		const { id, source, destination, itemCount, name, glyph, carried = null } = request
 		const epoch = transfers.sessionEpoch
 		const live = () => transfers.sessionEpoch === epoch
 		const abort = new AbortController()
@@ -403,7 +422,8 @@ class CopyRunner {
 				itemCount,
 				glyph,
 				rowName: name,
-				startedAt
+				startedAt,
+				carried
 			})
 		)
 
@@ -692,7 +712,8 @@ class CopyRunner {
 			const final = settlement
 
 			useCopyJobsStore.getState().update(id, job => ({
-				...settleCopyJob(job, final),
+				// An item can land without an update counting it before its call rejects.
+				...settleCopyJob(copied.length === 0 ? job : { ...job, carried: null }, final),
 				created: copied
 			}))
 

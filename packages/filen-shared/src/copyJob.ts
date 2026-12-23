@@ -115,6 +115,12 @@ export type CopyJobOutcome<TError> =
 	| { status: "quotaExceeded"; neededBytes: number; freeBytes: number }
 	| { status: "failed"; error: TError }
 
+// A settled job's failures, for the retry that takes them over.
+export interface CopyCarried<TFailure, TRetryable> {
+	failures: TFailure[]
+	retryable: TRetryable[]
+}
+
 export interface CopyJob<TItem, TFailure, TRetryable, TError> {
 	id: string
 	destination: CopyDestination
@@ -138,6 +144,8 @@ export interface CopyJob<TItem, TFailure, TRetryable, TError> {
 	created: TItem[]
 	// The report's failures, as the SDK takes them back for a retry.
 	retryable: TRetryable[]
+	// What a retry took over, until it settles; apart from its own failures, which its card shows as it runs.
+	carried: CopyCarried<TFailure, TRetryable> | null
 	cancelRequest: "keep" | "trash" | null
 	// What "move copied items to trash" did, once it ran.
 	trashResult: { moved: number; failed: number } | null
@@ -178,7 +186,8 @@ export const ZERO_ITEM_COUNTS: Readonly<CopyJobCounts> = {
 export function createCopyJob<TItem, TFailure, TRetryable, TError>(
 	id: string,
 	destination: CopyDestination,
-	itemCount: number
+	itemCount: number,
+	carried: CopyCarried<TFailure, TRetryable> | null = null
 ): CopyJob<TItem, TFailure, TRetryable, TError> {
 	return {
 		id,
@@ -201,6 +210,7 @@ export function createCopyJob<TItem, TFailure, TRetryable, TError>(
 		propagationFailedCount: 0,
 		created: [],
 		retryable: [],
+		carried,
 		cancelRequest: null,
 		trashResult: null,
 		outcome: { status: "running" }
@@ -222,6 +232,11 @@ export function toItemCounts(counts: CopyCountsInput): CopyJobCounts {
 		entriesSkipped: Number(counts.entriesSkipped),
 		bytesSkipped: Number(counts.bytesSkipped)
 	}
+}
+
+// Whether a job, or one call of it, got as far as an item, whatever became of it.
+export function attemptedAnyItem(counts: CopyJobCounts): boolean {
+	return counts.dirsCreated > 0 || counts.dirsFailed > 0 || counts.filesDone > 0 || counts.filesFailed > 0
 }
 
 export function toPlanTotals(totals: CopyTotalsInput): CopyJobTotals {
@@ -282,6 +297,24 @@ export type CopySettlement<TFailure, TRetryable, TError extends CopyJobErrorLike
 	| { report: CopyReportInput<TFailure, TRetryable, TError>; maxBytes: number | undefined }
 	| { error: TError }
 
+// A retry that ended before it attempted anything has no failures of its own to offer: those it took over
+// are still the ones to retry. Past that they are dropped, as going again would copy what landed twice.
+function settleCarried<TFailure, TRetryable, TError, TJob extends CopyJob<unknown, TFailure, TRetryable, TError>>(job: TJob): TJob {
+	const { carried, outcome } = job
+
+	if (carried === null) {
+		return job
+	}
+
+	const restores =
+		(outcome.status === "failed" || outcome.status === "quotaExceeded") &&
+		!attemptedAnyItem(job.counts) &&
+		job.savedAsVersionCount === 0 &&
+		job.failures.length === 0
+
+	return restores ? { ...job, ...carried, carried: null } : { ...job, carried: null }
+}
+
 // The report is authoritative once the job is over, so it replaces what the updates accumulated.
 export function settleCopyJob<
 	TFailure,
@@ -293,7 +326,7 @@ export function settleCopyJob<
 		const outcome: CopyJobOutcome<TError> =
 			settlement.error.kind === "Cancelled" ? { status: "cancelled" } : { status: "failed", error: settlement.error }
 
-		return { ...job, active: [], pausing: false, paused: false, outcome }
+		return settleCarried<TFailure, TRetryable, TError, TJob>({ ...job, active: [], pausing: false, paused: false, outcome })
 	}
 
 	const { report, maxBytes } = settlement
@@ -309,7 +342,7 @@ export function settleCopyJob<
 		outcome = { status: "failed", error: report.error }
 	}
 
-	return {
+	return settleCarried<TFailure, TRetryable, TError, TJob>({
 		...job,
 		totals: toPlanTotals(report.totals),
 		counts: toItemCounts(report.counts),
@@ -321,5 +354,5 @@ export function settleCopyJob<
 		renamedCount: report.renamedCount,
 		retryable: report.failures.map(entry => entry.retryable),
 		outcome
-	}
+	})
 }

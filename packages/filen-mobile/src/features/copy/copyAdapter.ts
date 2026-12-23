@@ -16,6 +16,7 @@ import {
 } from "@filen/sdk-rs"
 import {
 	createCopyJob as createSharedCopyJob,
+	type CopyCarried as SharedCopyCarried,
 	type CopyDestination,
 	type CopyJob as SharedCopyJob,
 	type CopyJobOutcome as SharedCopyJobOutcome,
@@ -60,6 +61,8 @@ export type CopyJob = SharedCopyJob<DriveItem, CopyJobFailure, CopyFailure, Copy
 	trashFailed: DriveItem[]
 }
 
+export type CopyCarried = SharedCopyCarried<CopyJobFailure, CopyFailure>
+
 export type CopyJobOutcome = SharedCopyJobOutcome<CopyJobError>
 
 export type CopySettlement = SharedCopySettlement<CopyJobFailure, CopyFailure, CopyJobError>
@@ -70,7 +73,8 @@ export function createCopyJob({
 	itemCount,
 	glyph,
 	rowName,
-	startedAt
+	startedAt,
+	carried = null
 }: {
 	id: string
 	destination: CopyDestination
@@ -78,9 +82,10 @@ export function createCopyJob({
 	glyph: CopyJobGlyph
 	rowName: string
 	startedAt: number
+	carried?: CopyCarried | null
 }): CopyJob {
 	return {
-		...createSharedCopyJob<DriveItem, CopyJobFailure, CopyFailure, CopyJobError>(id, destination, itemCount),
+		...createSharedCopyJob<DriveItem, CopyJobFailure, CopyFailure, CopyJobError>(id, destination, itemCount, carried),
 		glyph,
 		rowName,
 		startedAt,

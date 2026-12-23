@@ -305,6 +305,88 @@ describe("settleCopyJob", () => {
 		expect(settled.active).toEqual([])
 		expect(settled.paused).toBe(false)
 	})
+
+	describe("a retry carrying the failures it takes over", () => {
+		const CARRIED = { failures: [{ destName: "a" }, { destName: "b" }], retryable: ["raw-a", "raw-b"] }
+		const NETWORK = { kind: "Reqwest", label: "offline" }
+
+		function retry(overrides: Partial<Job> = {}): Job {
+			return { ...createCopyJob<string, Failure, string, TestError>("r", DESTINATION, 2, CARRIED), ...overrides }
+		}
+
+		function neverStarted(error: TestError): Report {
+			return report({ counts: counts({ filesNotAttempted: 2n, bytesNotAttempted: 100n, dirsNotAttempted: 1n }), error })
+		}
+
+		it("shows none of them while it runs", () => {
+			const running = applyCopyUpdate(retry(), update())
+
+			expect(running.failures).toEqual([])
+			expect(running.retryable).toEqual([])
+		})
+
+		it("offers them again when it ended before attempting anything", () => {
+			const failed = settleCopyJob(retry(), { report: neverStarted(NETWORK), maxBytes: undefined })
+			const refused = settleCopyJob(retry(), { report: neverStarted({ kind: "MaxStorageReached", label: "full" }), maxBytes: 42 })
+			const rejectedJob = settleCopyJob(retry(), rejected({ label: "no client" }))
+
+			expect(failed.outcome.status).toBe("failed")
+			expect(refused.outcome.status).toBe("quotaExceeded")
+			expect(rejectedJob.outcome.status).toBe("failed")
+
+			for (const settled of [failed, refused, rejectedJob]) {
+				expect(settled).toMatchObject({ ...CARRIED, carried: null })
+			}
+		})
+
+		// Going again with all of them would copy what did land a second time.
+		it("drops them once anything was attempted, by the report or by the job's own last counts", () => {
+			const attempts: Partial<CopyCountsInput>[] = [{ dirsCreated: 1n }, { dirsFailed: 1n }, { filesDone: 1n }, { filesFailed: 1n }]
+
+			for (const attempt of attempts) {
+				const reported = settleCopyJob(retry(), {
+					report: report({ counts: counts(attempt), error: NETWORK }),
+					maxBytes: undefined
+				})
+				const counted = settleCopyJob(applyCopyUpdate(retry(), update({ counts: counts(attempt) })), rejected(NETWORK))
+
+				expect(reported).toMatchObject({ failures: [], retryable: [], carried: null })
+				expect(counted).toMatchObject({ failures: [], retryable: [], carried: null })
+			}
+
+			expect(
+				settleCopyJob(retry(), {
+					report: report({ counts: counts(), savedAsVersionCount: 1, error: NETWORK }),
+					maxBytes: undefined
+				})
+			).toMatchObject({ failures: [], retryable: [] })
+			expect(settleCopyJob(retry({ failures: [{ destName: "own" }] }), rejected(NETWORK))).toMatchObject({
+				failures: [{ destName: "own" }],
+				retryable: []
+			})
+		})
+
+		it("lists the report's own failures instead", () => {
+			const settled = settleCopyJob(retry(), {
+				report: report({ counts: counts(), failures: [{ failure: { destName: "b" }, retryable: "new-b" }], error: NETWORK }),
+				maxBytes: undefined
+			})
+
+			expect(settled).toMatchObject({ failures: [{ destName: "b" }], retryable: ["new-b"], carried: null })
+		})
+
+		it("carries nothing out of a stopped or finished retry", () => {
+			const cancelled = { kind: "Cancelled", label: "c" }
+
+			for (const settled of [
+				settleCopyJob(retry(), { report: neverStarted(cancelled), maxBytes: undefined }),
+				settleCopyJob(retry(), rejected(cancelled)),
+				settleCopyJob(retry(), { report: report({ counts: counts() }), maxBytes: undefined })
+			]) {
+				expect(settled).toMatchObject({ failures: [], retryable: [], carried: null })
+			}
+		})
+	})
 })
 
 describe("toItemCounts and toPlanTotals", () => {

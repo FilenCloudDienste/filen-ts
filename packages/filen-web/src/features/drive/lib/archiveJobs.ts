@@ -1,8 +1,10 @@
 import * as Comlink from "comlink"
 import {
 	addItemCounts,
+	appendCapped,
 	applyCompressUpdate,
 	applyExtractUpdate,
+	attemptedAnyItem,
 	compressJobRowFigures,
 	copyMaxBytes,
 	extractJobRowFigures,
@@ -21,6 +23,7 @@ import {
 	type CompressReportInput,
 	type CompressUpdateInput,
 	type CopyJobCounts,
+	type ExtractFailure,
 	type ExtractUpdateInput,
 	type JobDisposition,
 	type JobOutcome,
@@ -474,6 +477,16 @@ export async function runCompressJob(deps: RunArchiveDeps, request: CompressJobR
 
 // ── Extract ─────────────────────────────────────────────────────────────────
 
+type ExtractCallFailures = readonly ExtractFailure<AnyNormalDir, ErrorDTO>[]
+
+// A retry's call holds the failures it takes over. They stay with the job's request, so a rerun with a
+// password has them too.
+type ExtractRunCall = ExtractCall & { carried?: ExtractCallFailures }
+
+interface ExtractRunRequest extends ExtractJobRequest {
+	calls: ExtractRunCall[]
+}
+
 type ExtractCallResult = { report: ExtractJobReport } | { error: ErrorDTO }
 
 async function attemptExtract(
@@ -593,9 +606,33 @@ function extractEffects(job: ExtractJob, request: ExtractJobRequest, writtenDirs
 	}
 }
 
+// Whether a call's report says it got as far as an entry, whatever became of it.
+function reportsAttempt(report: ExtractJobReport): boolean {
+	return (
+		attemptedAnyItem(toItemCounts(report.counts)) ||
+		report.topLevelCount > 0 ||
+		report.failures.length > 0 ||
+		report.omitted.failures > 0n
+	)
+}
+
+// Of a job that ended in an error, what the calls that attempted nothing took over is still to retry. A
+// stopped job keeps none of it, and one that asks for its password runs every call again.
+function withUnreachedFailures(job: ExtractJob, unreached: readonly ExtractRunCall[]): ExtractJob {
+	return job.outcome.status === "failed" || job.outcome.status === "quotaExceeded"
+		? {
+				...job,
+				failures: appendCapped(
+					job.failures,
+					unreached.flatMap(call => call.carried ?? [])
+				)
+			}
+		: job
+}
+
 // Never throws: every way a job can end is an outcome on its job. Resolves undefined only if the job
 // was dropped from the store meanwhile.
-export async function runExtractJob(deps: RunArchiveDeps, request: ExtractJobRequest): Promise<ExtractJob | undefined> {
+export async function runExtractJob(deps: RunArchiveDeps, request: ExtractRunRequest): Promise<ExtractJob | undefined> {
 	const { id } = request
 	const row = jobRow(id, "extract", request.rowName, request.destination.uuid)
 
@@ -617,6 +654,9 @@ export async function runExtractJob(deps: RunArchiveDeps, request: ExtractJobReq
 	const trashing = new Set<string>()
 	// What the job's earlier calls counted: each call's own counts start from zero.
 	let earlierCounts: CopyJobCounts | undefined
+	// Whether the current call got as far as an entry; a call that rejects has no report to say so.
+	let callAttempted = false
+	const attempted = (result: ExtractCallResult): boolean => callAttempted || ("report" in result && reportsAttempt(result.report))
 
 	const writeLateReveal = (): void => {
 		if (revealChanged) {
@@ -645,6 +685,8 @@ export async function runExtractJob(deps: RunArchiveDeps, request: ExtractJobReq
 
 	const onEvent: OnExtractEvent = event => {
 		if (event.type === "topLevelBatch") {
+			callAttempted = true
+
 			for (const entry of event.items) {
 				const item = narrowItem(entry.item)
 
@@ -672,6 +714,8 @@ export async function runExtractJob(deps: RunArchiveDeps, request: ExtractJobReq
 
 		const update = extractUpdateInput(event.update)
 		const { topLevelTrashed, dispositions } = update.events
+
+		callAttempted ||= attemptedAnyItem(toItemCounts(update.counts))
 
 		// A late wrong password trashed folders already handed over: they leave the listings, the items a
 		// stop would trash, and the reveal.
@@ -728,10 +772,11 @@ export async function runExtractJob(deps: RunArchiveDeps, request: ExtractJobReq
 	let report: ExtractJobReport | undefined
 	let rejection: ErrorDTO | undefined
 	let refusedUpFront = false
+	let unreached: readonly ExtractRunCall[] = []
 
 	// One call after another, each queueing for the page's archive slot again; a stop ends the run
 	// between them, and so does a call that stopped early.
-	for (const call of request.calls) {
+	for (const [index, call] of request.calls.entries()) {
 		if (cancelRequested()) {
 			break
 		}
@@ -739,6 +784,7 @@ export async function runExtractJob(deps: RunArchiveDeps, request: ExtractJobReq
 		const before = deps.extractJobs.get(id)
 
 		callMaxBytes = remainingMaxBytes()
+		callAttempted = false
 
 		let result = await attemptExtract(deps, request, call, callMaxBytes, onEvent)
 
@@ -757,11 +803,16 @@ export async function runExtractJob(deps: RunArchiveDeps, request: ExtractJobReq
 					deps.extractJobs.update(id, job => rewindExtractEvents(job, before))
 				}
 
+				callAttempted = false
 				result = await attemptExtract(deps, request, call, callMaxBytes, onEvent)
 			} else if (freshMaxBytes !== undefined && freshMaxBytes <= maxBytes) {
 				maxBytes = freshMaxBytes
 				callMaxBytes = remainingMaxBytes()
 			}
+		}
+
+		if ("error" in result || result.report.error !== undefined) {
+			unreached = request.calls.slice(attempted(result) ? index + 1 : index)
 		}
 
 		if ("error" in result) {
@@ -795,7 +846,7 @@ export async function runExtractJob(deps: RunArchiveDeps, request: ExtractJobReq
 
 	revealChanged = false
 	deps.extractJobs.update(id, job => {
-		const settled = settleExtractJob(job, settlement)
+		const settled = withUnreachedFailures(settleExtractJob(job, settlement), unreached)
 
 		// A stop that came while the archive was being removed found it already gone: what was extracted
 		// is all that is left of it, so the stop keeps it.
@@ -907,7 +958,8 @@ export function startExtract(request: Omit<ExtractJobRequest, "id">, password: s
 }
 
 // A new job for what the given one could not extract, each entry back into the directory it was meant
-// for, one call per directory. It supersedes the given one, as a copy's retry does.
+// for, one call per directory. It supersedes the given one, as a copy's retry does, and offers again
+// what none of its calls got to.
 export function retryFailedExtract(jobId: string): string | null {
 	const job = getJobOf("extract", jobId)
 
@@ -931,11 +983,12 @@ export function retryFailedExtract(jobId: string): string | null {
 		id,
 		root: { type: "destination" },
 		// Every failure is an entry of this job's own archive, whose SDK uuid the call takes.
-		calls: groups.map((group): ExtractCall => ({
+		calls: groups.map((group): ExtractRunCall => ({
 			type: "entries",
 			entries: group.entries.map(entry => ({ archive: request.archive.file.uuid, index: entry.index })),
 			base: group.base,
-			destination: { dir: group.destinationDir }
+			destination: { dir: group.destinationDir },
+			carried: job.failures.items.filter(({ retry }) => retry?.destination === group.destination && retry.base === group.base)
 		})),
 		dispose: null,
 		// A tar is read whole for any of its entries, so one call's archive bytes measure it; several calls

@@ -4,6 +4,7 @@ import {
 	createCopyJob as createSharedCopyJob,
 	isCopyJobRunning,
 	transferRetryStateOf,
+	type CopyCarried as SharedCopyCarried,
 	type CopyJob as SharedCopyJob,
 	type CopyReportInput,
 	type CopyUpdateEvents,
@@ -48,6 +49,8 @@ export interface CopyJob extends SharedCopyJob<DriveItem, CopyJobFailure, CopyFa
 	cardVisible: boolean
 }
 
+export type CopyCarried = SharedCopyCarried<CopyJobFailure, CopyFailureDTO>
+
 export interface CopyJobReport extends CopyReportInput<CopyJobFailure, CopyFailureDTO, ErrorDTO> {
 	// The top-level items the report lists as created.
 	topLevel: CopiedTopLevelItem[]
@@ -57,9 +60,15 @@ export interface CopyJobReport extends CopyReportInput<CopyJobFailure, CopyFailu
 
 export type CopySettlement = { report: CopyJobReport; maxBytes: number | undefined } | { error: ErrorDTO }
 
-export function createCopyJob(id: string, destination: CopyDestination, itemCount: number, glyph: CopyJobGlyph = "items"): CopyJob {
+export function createCopyJob(
+	id: string,
+	destination: CopyDestination,
+	itemCount: number,
+	glyph: CopyJobGlyph = "items",
+	carried: CopyCarried | null = null
+): CopyJob {
 	return {
-		...createSharedCopyJob<DriveItem, CopyJobFailure, CopyFailureDTO, ErrorDTO>(id, destination, itemCount),
+		...createSharedCopyJob<DriveItem, CopyJobFailure, CopyFailureDTO, ErrorDTO>(id, destination, itemCount, carried),
 		kind: "copy",
 		glyph,
 		cardVisible: false

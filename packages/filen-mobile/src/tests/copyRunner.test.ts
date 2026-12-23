@@ -1214,6 +1214,82 @@ describe("retry and pause", () => {
 		expect(h.sdk.copyItemsTo.mock.calls[0]).toHaveLength(4)
 	})
 
+	describe("a retry that never gets started", () => {
+		const failureOf = (name: string) => ({
+			item: { tag: "File", inner: [{ name }] },
+			info: {
+				sourceUuid: name,
+				sourcePath: `/${name}`,
+				destParent: "sub",
+				destParentDir: { tag: "Dir", inner: [{ uuid: "sub" }] },
+				destName: name,
+				stage: new CopyStage.Upload(),
+				error: sdkError(ErrorKind.Server),
+				affectedFiles: 1n,
+				affectedBytes: 1n
+			}
+		})
+		const failures = [failureOf("x"), failureOf("y")]
+
+		// As the transfers screen does it: the retried job's row goes at once, its job with it.
+		async function retry(id: string): Promise<string> {
+			h.tracked.length = 0
+
+			const retryId = copyRunner.retryFailed(id) as string
+
+			useTransfersStore.getState().removeFinishedTransfer(id)
+
+			await Promise.all(h.tracked)
+
+			return retryId
+		}
+
+		it.each([
+			["a failed scan", async () => report({ counts: ZERO, error: sdkError(ErrorKind.Reqwest) })],
+			[
+				"a refusal for storage",
+				async () => report({ counts: ZERO, totals: { dirs: 0n, files: 2n, bytes: 50_000n }, error: sdkError(ErrorKind.MaxStorageReached) })
+			],
+			["a rejected call", async () => Promise.reject(new Error("no client"))]
+		] as const)("after %s, offers the same items again, retry after retry", async (_label, end) => {
+			scriptCopy(async () => report({ failures }))
+
+			const id = await runJob()
+
+			h.sdk.copyItemsTo.mockImplementation(end)
+
+			const retryId = await retry(id)
+
+			expect(getCopyJob(id)).toBeUndefined()
+			expect(getCopyJob(retryId)?.retryable).toEqual(failures)
+			expect(useTransfersStore.getState().finishedTransfers).toEqual([
+				expect.objectContaining({ id: retryId, outcome: "errored", errorCount: 2 })
+			])
+
+			const again = await retry(retryId)
+
+			expect(getCopyJob(again)?.retryable).toEqual(failures)
+			expect(h.sdk.copyItemsTo.mock.calls[1]?.[0]).toEqual(h.sdk.copyItemsTo.mock.calls[0]?.[0])
+		})
+
+		it("offers nothing again once an item was created", async () => {
+			scriptCopy(async () => report({ failures }))
+
+			const id = await runJob()
+
+			h.sdk.copyItemsTo.mockImplementationOnce(async (_entries, _options, callback: CopyItemsCallback) => {
+				callback.onTopLevelCreated(createdFile("copied", "sub") as never)
+
+				throw new Error("dropped")
+			})
+
+			const retryId = await retry(id)
+
+			expect(getCopyJob(retryId)).toMatchObject({ outcome: { status: "failed" }, failures: [], retryable: [] })
+			expect(useTransfersStore.getState().finishedTransfers[0]?.errorCount).toBe(0)
+		})
+	})
+
 	it.each([
 		["Remove from list", (id: string) => useTransfersStore.getState().removeFinishedTransfer(id)],
 		["Clear finished", () => useTransfersStore.getState().clearFinishedTransfers()]
