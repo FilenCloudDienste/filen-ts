@@ -26,6 +26,11 @@ describe("reLockSuppressed", () => {
 		expect(reLockSuppressed(0, 1000, 1000 + RELOCK_SUPPRESSION_GRACE_MS)).toBe(false)
 		expect(reLockSuppressed(0, 1000, 1000 + RELOCK_SUPPRESSION_GRACE_MS + 5000)).toBe(false)
 	})
+
+	it("is not suppressed when the clock was set back to before the release", () => {
+		expect(reLockSuppressed(0, 1000, 999)).toBe(false)
+		expect(reLockSuppressed(1, 1000, 999)).toBe(true)
+	})
 })
 
 describe("systemPresentation begin/end", () => {

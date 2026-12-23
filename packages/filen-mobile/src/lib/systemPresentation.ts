@@ -1,4 +1,5 @@
 import { create } from "zustand"
+import { elapsedSince } from "@/lib/elapsedSince"
 
 // Coordinates "an in-app native presentation is on screen" across the privacy cover and the biometric
 // lock, so neither reacts to the resign-active / background that such a presentation causes. An
@@ -21,7 +22,7 @@ export function reLockSuppressed(
 	now: number,
 	graceMs: number = RELOCK_SUPPRESSION_GRACE_MS
 ): boolean {
-	return activeCount > 0 || now - lastEndedAt < graceMs
+	return activeCount > 0 || elapsedSince(lastEndedAt, now) < graceMs
 }
 
 type SystemPresentationStore = {

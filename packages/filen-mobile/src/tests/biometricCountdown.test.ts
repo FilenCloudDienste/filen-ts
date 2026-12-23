@@ -510,6 +510,44 @@ describe("reduceBiometricAppState", () => {
 	})
 })
 
+describe("reduceBiometricAppState — device clock set back during the absence", () => {
+	it.each([0, 300_000])("does not auto-unlock a background lock at lockAfter %i ms", lockAfterMs => {
+		const bg = reduceBiometricAppState("background", ctx({ lockAfterMs, now: 1_000_000 }))
+		const active = reduceBiometricAppState(
+			"active",
+			ctx({
+				authenticated: false,
+				wasBackground: bg.wasBackground,
+				lockedByBackground: bg.lockedByBackground,
+				lastAppCloseTimestamp: bg.lastAppCloseTimestamp,
+				lockAfterMs,
+				now: 1_000_000 - 90_000
+			})
+		)
+
+		expect(active.setAuthenticated).toBe(null)
+		expect(active.rekeyPrompt).toBe(true)
+	})
+
+	it.each([0, 300_000])("re-locks when the background lock was suppressed by a picker at lockAfter %i ms", lockAfterMs => {
+		const bg = reduceBiometricAppState("background", ctx({ presentationActive: true, lockAfterMs, now: 1_000_000 }))
+		const active = reduceBiometricAppState(
+			"active",
+			ctx({
+				wasBackground: bg.wasBackground,
+				lockedByBackground: bg.lockedByBackground,
+				backgroundedBehindPresentation: bg.backgroundedBehindPresentation,
+				lastAppCloseTimestamp: bg.lastAppCloseTimestamp,
+				lockAfterMs,
+				now: 1_000_000 - 90_000
+			})
+		)
+
+		expect(active.setAuthenticated).toBe(false)
+		expect(active.backgroundedBehindPresentation).toBe(false)
+	})
+})
+
 // ─── PiP session suppression ───────────
 //
 // An active Picture-in-Picture session extends the foreground session. The reducer suppresses the

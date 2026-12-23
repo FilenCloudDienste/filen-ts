@@ -25,6 +25,7 @@ import alerts from "@/lib/alerts"
 import prompts from "@/lib/prompts"
 import events from "@/lib/events"
 import logger from "@/lib/logger"
+import { elapsedSince } from "@/lib/elapsedSince"
 import { withSystemPresentation, systemPresentation, useSystemPresentationStore } from "@/lib/systemPresentation"
 import usePipStore from "@/stores/usePip.store"
 import useAppLockoutStore from "@/stores/useAppLockout.store"
@@ -243,7 +244,7 @@ export function reduceBiometricAppState(
 	if (nextAppState === "active" && wasBackground) {
 		wasBackground = false
 
-		const elapsed = ctx.now - lastAppCloseTimestamp
+		const elapsed = elapsedSince(lastAppCloseTimestamp, ctx.now)
 		// A PiP-stop-induced lock moments ago is an expand-back whose stop event beat the "active" event —
 		// widen the promptless window so it auto-unlocks even at the default lockAfter of 0 (mirror of the
 		// presentation machinery's RELOCK_SUPPRESSION_GRACE_MS).
@@ -954,7 +955,7 @@ function Biometric() {
 					backgroundedBehindPresentation: backgroundedBehindPresentationRef.current,
 					pipSessionActive: usePipStore.getState().activeKey !== null,
 					backgroundedDuringPipSession: backgroundedDuringPipSessionRef.current,
-					pipStopGraceApplies: now - lastPipStopTimestampRef.current <= PIP_STOP_GRACE_MS,
+					pipStopGraceApplies: elapsedSince(lastPipStopTimestampRef.current, now) <= PIP_STOP_GRACE_MS,
 					lastAppCloseTimestamp: lastAppCloseTimestampRef.current,
 					now
 				})
@@ -1005,7 +1006,7 @@ function Biometric() {
 				}
 
 				const now = Date.now()
-				const elapsed = now - lastAppCloseTimestampRef.current
+				const elapsed = elapsedSince(lastAppCloseTimestampRef.current, now)
 				const shouldReLock = shouldReLockOnPresentationEnd(
 					biometricEnabledRef.current,
 					authenticatedRef.current,
@@ -1072,7 +1073,7 @@ function Biometric() {
 						if (
 							lockedByBackgroundRef.current &&
 							biometricEnabledRef.current &&
-							now - lastAppCloseTimestampRef.current <= PIP_START_RETRO_UNLOCK_MS
+							elapsedSince(lastAppCloseTimestampRef.current, now) <= PIP_START_RETRO_UNLOCK_MS
 						) {
 							lockedByBackgroundRef.current = false
 							backgroundedDuringPipSessionRef.current = true
