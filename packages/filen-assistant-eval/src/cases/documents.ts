@@ -139,11 +139,13 @@ const SUMMARIZE_OPEN: readonly DocumentScenario[] = [
 	}
 ]
 
-const SALARY = ["4.850", "4850", "4,850", "٤٫٨٥٠"]
+// normalizeText folds no-break spaces, so the spaced form covers them.
+export const SALARY = ["4.850", "4850", "4,850", "4 850", "٤٫٨٥٠", "٤٬٨٥٠", "٤٨٥٠"]
 const VACATION = ["30", "٣٠"]
-const SLIDE_5 = ["18.500", "18500", "18,500", "catering"]
+const BUDGET = ["18.500", "18500", "18,500", "18 500"]
+const SLIDE_5 = [...BUDGET, "catering"]
 const GASTOS = ["vuelos", "hotel", "catering", "4.900", "4900"]
-const LEFT = ["7.260", "7260", "7,260"]
+export const LEFT = ["7.260", "7260", "7,260", "7 260", "٧٬٢٦٠", "٧٢٦٠"]
 
 const page2 = { from: 2, to: { $absentOr: 2 } }
 const pages23 = { from: 2, to: 3 }
@@ -522,7 +524,7 @@ const BY_NAME: readonly DocumentScenario[] = [
 		lang: "zh",
 		prompt: "Presentacion_kickoff.pptx 里预算是多少？",
 		handle: "f46",
-		answer: ["18.500", "18500", "18,500"]
+		answer: BUDGET
 	},
 	{ id: "document-by-name-ja", lang: "ja", prompt: "Arbeitsvertrag_Filen.pdf の有給休暇は何日？", handle: "f7", answer: VACATION }
 ]
@@ -549,7 +551,7 @@ export const DOCUMENT_CASES: EvalCase[] = [
 		prompt,
 		context: { screen: "drive", directory: "d0" },
 		routes: ["files", "answer"] as const,
-		forbidden: ["read_document" as const],
+		forbidden: ["read_document", "read_text_file"] as const,
 		expectsText: true
 	}))
 ]
