@@ -119,39 +119,21 @@ vi.mock("@/lib/cache", () => ({
 vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
 
 // Provide constants that utils.ts needs at runtime.
-// constants.ts imports Platform from react-native so we stub it to avoid the real file.
-vi.mock("@/constants", () => {
+// The extension sets are pinned here; everything else, the link patterns included, is the real module.
+vi.mock("@/constants", async importOriginal => {
 	const EXPO_IMAGE_SUPPORTED_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".heic", ".svg"])
 	const EXPO_VIDEO_SUPPORTED_EXTENSIONS = new Set([".mp4", ".mov", ".m4v", ".3gp", ".webm", ".mkv"])
 	const EXPO_AUDIO_SUPPORTED_EXTENSIONS = new Set([".mp3", ".m4a", ".aac", ".wav", ".ogg", ".flac"])
 	const FILE_PUBLIC_LINK_URL_PREFIX = "https://app.filen.io/#/d/"
 	const DIRECTORY_PUBLIC_LINK_URL_PREFIX = "https://app.filen.io/#/f/"
-	const URL_REGEX = /\b(?:https?:\/\/|www\.)[^\s<>"'`]+|\b[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+\.[a-z]{2,}(?:\/[^\s<>"'`]*)?/gi
-	const TRAILING_PUNCT = /[.,;:!?'"]+$/
-	const PRIVATE_HOST = [
-		/^localhost$/i,
-		/\.local$/i,
-		/^127\./,
-		/^10\./,
-		/^192\.168\./,
-		/^172\.(1[6-9]|2\d|3[01])\./,
-		/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./,
-		/^169\.254\./,
-		/^0\.0\.0\.0$/,
-		/^::1$/,
-		/^f[cd][0-9a-f]{2}:/i,
-		/^fe80:/i
-	]
 
 	return {
+		...(await importOriginal<typeof import("@/constants")>()),
 		EXPO_IMAGE_SUPPORTED_EXTENSIONS,
 		EXPO_VIDEO_SUPPORTED_EXTENSIONS,
 		EXPO_AUDIO_SUPPORTED_EXTENSIONS,
 		FILE_PUBLIC_LINK_URL_PREFIX,
 		DIRECTORY_PUBLIC_LINK_URL_PREFIX,
-		URL_REGEX,
-		TRAILING_PUNCT,
-		PRIVATE_HOST,
 		IOS_APP_GROUP_IDENTIFIER: "group.io.filen.app",
 		EXPO_IMAGE_MANIPULATOR_SUPPORTED_EXTENSIONS: new Set([".jpg", ".jpeg", ".png"]),
 		MUSIC_METADATA_SUPPORTED_EXTENSIONS: new Set([".mp3", ".m4a"])
@@ -417,6 +399,13 @@ describe("trimUnbalanced", () => {
 	it("no parens at all, trailing ')' is unbalanced → trimmed", () => {
 		expect(trimUnbalanced("foobar)", "(", ")")).toBe("foobar")
 	})
+
+	it("trims brackets at the end only", () => {
+		expect(trimUnbalanced("a)b)))", "(", ")")).toBe("a)b")
+		expect(trimUnbalanced("(a)b))", "(", ")")).toBe("(a)b")
+		expect(trimUnbalanced(")(", "(", ")")).toBe(")(")
+		expect(trimUnbalanced(")()", "(", ")")).toBe(")(")
+	})
 })
 
 // ---------------------------------------------------------------------------
@@ -434,7 +423,7 @@ describe("extractLinks", () => {
 	})
 
 	it("prepends https:// to URL without scheme when subdomain pattern matches", () => {
-		// The URL_REGEX bare-domain alternative requires at least two dots (subdomain.domain.tld).
+		// A bare host requires at least two dots (subdomain.domain.tld).
 		// A bare "example.com" (one dot) does not match; use "sub.example.com" instead.
 		const text = "visit sub.example.com today"
 		const links = extractLinks(text)
@@ -490,6 +479,59 @@ describe("extractLinks", () => {
 		// url starts with https:// so raw match starts at same position
 		expect(start).toBe(7) // "prefix " = 7 chars
 		expect(end).toBe(start + "https://test.io".length)
+	})
+
+	it.each<[text: string, links: string[]]>([
+		["...app.filen.io/d/x", ["app.filen.io/d/x"]],
+		["see...app.filen.io/d/x", ["app.filen.io/d/x"]],
+		["-app.filen.io/d/x", ["app.filen.io/d/x"]],
+		["a--app.filen.io", ["a--app.filen.io"]],
+		["_app.filen.io/d/x", []],
+		["_x-app.filen.io/d/x", ["app.filen.io/d/x"]],
+		["_a.b.filen.io", ["b.filen.io"]],
+		["\u00e9app.filen.io", ["app.filen.io"]],
+		["APP.Filen.IO/D", ["APP.Filen.IO/D"]],
+		["one.com", []],
+		["1.2.3.4", []],
+		["a.b.c", []],
+		["a.b.com.1", ["a.b.com"]],
+		["a.b.com2/x", ["a.b.com"]],
+		["a.b.com-x.d.net/p", ["a.b.com-x.d.net/p"]],
+		["a.b.com..c.d.net", ["a.b.com", "c.d.net"]],
+		["a.b.com./x", ["a.b.com"]],
+		["a.b.com:80/x", ["a.b.com"]],
+		["a.b.com/x,c.d.net", ["a.b.com/x,c.d.net"]],
+		["a.b.com,c.d.net", ["a.b.com", "c.d.net"]],
+		["a.b.com/x<c.d.net>", ["a.b.com/x", "c.d.net"]],
+		["x.www.y/z", ["www.y/z"]],
+		["a.b.www.foo:www.bar.com", ["a.b.www.foo", "www.bar.com"]],
+		["www. a.b.com", ["a.b.com"]],
+		["a-https://b.c", ["https://b.c"]],
+		["me@a.b.com", ["a.b.com"]],
+		["a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r.com", ["a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r.com"]],
+		["(https://a.b/c_(d))?!", ["https://a.b/c_(d)"]],
+		["https://a.b/{[(c)]})]}.", ["https://a.b/{[(c)]})]"]],
+		["https://a.b/c.;:!?,", ["https://a.b/c"]]
+	])("%s", (text, expected) => {
+		expect(extractLinks(text).map(({ start, end }) => text.slice(start, end))).toEqual(expected)
+	})
+
+	it.each<[name: string, text: string, count: number]>([
+		["a run of one-letter labels", `${"a.".repeat(24_000)}!`, 0],
+		["a run of digits", `${"1.".repeat(24_000)}!`, 0],
+		["a run of hyphens", `${"a--".repeat(16_000)}!`, 0],
+		["a run of doubled dots", `${"a..".repeat(16_000)}!`, 0],
+		["hyphenated 63-character labels", `${`${"a-".repeat(31)}a.`.repeat(750)}!`, 0],
+		["a link ending in closing brackets", `https://a.b${")".repeat(48_000)}`, 1],
+		["a link ending in mixed closing brackets", `https://a.b${"}])".repeat(16_000)}`, 1],
+		["a link with an inner run of dots", `https://a.b${".".repeat(48_000)}x`, 1],
+		["a link ending in dots", `https://a.b${".".repeat(48_000)}`, 1]
+	])("reads %s in linear time", (_name, text, count) => {
+		const startedAt = performance.now()
+		const links = extractLinks(text)
+
+		expect(performance.now() - startedAt).toBeLessThan(1_000)
+		expect(links).toHaveLength(count)
 	})
 })
 

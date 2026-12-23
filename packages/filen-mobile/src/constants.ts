@@ -37,8 +37,9 @@ export const NETINFO_CONFIG: Partial<NetInfoConfiguration> = {
 
 export { REACHABILITY_PROBE } from "@filen/shared/reachability"
 
-// What expo-image-manipulator can decode into a bitmap — gates camera-upload compression and avatar
-// upload. Thumbnails are NOT on this list any more: every one of them, remote or from a local path,
+// What expo-image-manipulator can decode into a bitmap — gates avatar upload and camera-upload
+// compression, which also skips .gif, .apng and .webp itself.
+// Thumbnails are NOT on this list any more: every one of them, remote or from a local path,
 // is an SDK decode, gated on the preview classifier plus that file's own `canMakeThumbnail`
 // (getThumbnailKind in thumbnailsHelpers.ts). iOS loads local files via
 // UIImage(data:), i.e. full ImageIO
@@ -129,18 +130,21 @@ export const MUSIC_METADATA_SUPPORTED_EXTENSIONS = new Set<string>([
 	".mp2",
 	".aac",
 	".ogg",
+	".oga",
 	".opus",
 	".spx",
 	".flac",
 	".wav",
 	".aiff",
 	".aif",
-	".afc",
+	".aifc",
+	".caf",
 	".wv",
 	".ape",
 	".bwf",
 	".mp4",
 	".m4a",
+	".m4b",
 	".m4v",
 	".mka",
 	".mkv",
@@ -217,8 +221,11 @@ export const EXPO_IMAGE_SUPPORTED_EXTENSIONS = new Set<string>(
 	}) as string[]
 )
 
-export const URL_REGEX = /\b(?:https?:\/\/|www\.)[^\s<>"'`]+|\b[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+\.[a-z]{2,}(?:\/[^\s<>"'`]*)?/gi
-export const TRAILING_PUNCT = /[.,;:!?'"]+$/
+// Where a link can start: a whole link with a scheme or `www.` (captured), or the first word of a possible bare
+// host, which extractLinks reads itself. Matching bare hosts here would read a long dotted run again from every label.
+export const LINK_START_REGEX = /\b(?:((?:https?:\/\/|www\.)[^\s<>"'`]+)|[a-z0-9]+(?=\.[a-z0-9-]|-))/gi
+export const LINK_TAIL_REGEX = /[^\s<>"'`]*/y
+export const TRAILING_PUNCT = ".,;:!?'\""
 export const PRIVATE_HOST = [
 	/^localhost$/i,
 	/\.local$/i,

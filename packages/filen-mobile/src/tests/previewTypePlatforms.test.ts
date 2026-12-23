@@ -146,3 +146,23 @@ describe.each([
 		expect(verdicts.get("m2ts-not")).toBe(reads ? "notTransportStream" : undefined)
 	})
 })
+
+describe.each(["ios", "android"] as const)("audio tags on %s", os => {
+	afterEach(() => {
+		vi.resetModules()
+	})
+
+	it("are read for every playable format but .amr and .3gp", async () => {
+		await loadFor(os)
+
+		const { EXPO_AUDIO_SUPPORTED_EXTENSIONS, MUSIC_METADATA_SUPPORTED_EXTENSIONS } = await import("@/constants")
+		// music-metadata has no AMR loader, and .3gp opens as video.
+		const withoutTags = new Set([".amr", ".3gp"])
+
+		expect(
+			[...EXPO_AUDIO_SUPPORTED_EXTENSIONS].filter(
+				extension => !withoutTags.has(extension) && !MUSIC_METADATA_SUPPORTED_EXTENSIONS.has(extension)
+			)
+		).toEqual([])
+	})
+})
