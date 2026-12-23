@@ -752,7 +752,7 @@ describe("Sync (Notes)", () => {
 		})
 
 		it("KEEPS the inflight entry on the FIRST non-network SDK error (bounded retry — no first-failure data loss)", async () => {
-			// A transient `ErrorKind.Server` (the catch-all for non-internal_error API errors)
+			// A transient `ErrorKind.Server` (the kind of every API error without one of its own)
 			// on a WRITABLE note must NOT lose the edit on the first failure. The real classifier
 			// runs: unwrap → truthy, network-class → false, auth → false → bounded retry path.
 			const sync = await createSync()
@@ -800,6 +800,123 @@ describe("Sync (Notes)", () => {
 
 			// Dropped after N consecutive non-retryable rejections — query can re-enable.
 			expect(notesState.inflightContent["note-1"]).toBeUndefined()
+		})
+
+		it("tells the user once when an edit is dropped, not on the rejections before", async () => {
+			const sync = await createSync()
+
+			notesState.inflightContent = {
+				"note-1": [{ timestamp: 1000, content: "too large", note: mockNote("note-1") }]
+			}
+
+			mockNotesSetContent.mockRejectedValue(asSdkError(new Error("invalid"), ErrorKind.Server, "invalid_params"))
+
+			for (let attempt = 1; attempt <= MAX_NON_RETRYABLE_REJECTIONS; attempt++) {
+				expect(alerts.error).not.toHaveBeenCalled()
+
+				sync.executeNow()
+
+				await new Promise(resolve => setTimeout(resolve, 0))
+			}
+
+			expect(alerts.error).toHaveBeenCalledExactlyOnceWith("note_edit_not_synced")
+		})
+
+		it("the dropped-edit notice waits for the unlock, and never shows after a logout meanwhile", async () => {
+			const sync = await createSync()
+			const dropEdit = async () => {
+				notesState.inflightContent = {
+					"note-1": [{ timestamp: 1000, content: "rejected", note: mockNote("note-1") }]
+				}
+
+				for (let attempt = 1; attempt <= MAX_NON_RETRYABLE_REJECTIONS; attempt++) {
+					sync.executeNow()
+
+					await new Promise(resolve => setTimeout(resolve, 0))
+				}
+
+				expect(notesState.inflightContent["note-1"]).toBeUndefined()
+			}
+
+			mockNotesSetContent.mockRejectedValue(asSdkError(new Error("forbidden"), ErrorKind.Server))
+			useAppStore.setState({ biometricUnlocked: false })
+
+			await dropEdit()
+			expect(alerts.error).not.toHaveBeenCalled()
+
+			useAppStore.getState().setBiometricUnlocked(true)
+			await new Promise(resolve => setTimeout(resolve, 0))
+			expect(alerts.error).toHaveBeenCalledTimes(1)
+
+			useAppStore.setState({ biometricUnlocked: false })
+			await dropEdit()
+			sync.cancel()
+			useAppStore.getState().setBiometricUnlocked(true)
+			await new Promise(resolve => setTimeout(resolve, 0))
+			expect(alerts.error).toHaveBeenCalledTimes(1)
+		})
+
+		it("a rejection that arrives after the pass was aborted shows nothing", async () => {
+			const sync = await createSync()
+
+			notesState.inflightContent = {
+				"note-1": [{ timestamp: 1000, content: "rejected", note: mockNote("note-1") }]
+			}
+
+			mockNotesSetContent.mockRejectedValue(asSdkError(new Error("forbidden"), ErrorKind.Server))
+
+			for (let attempt = 1; attempt < MAX_NON_RETRYABLE_REJECTIONS; attempt++) {
+				sync.executeNow()
+
+				await new Promise(resolve => setTimeout(resolve, 0))
+			}
+
+			mockNotesSetContent.mockImplementation(async () => {
+				sync.cancel()
+
+				throw asSdkError(new Error("forbidden"), ErrorKind.Server)
+			})
+
+			sync.executeNow()
+
+			await new Promise(resolve => setTimeout(resolve, 0))
+
+			expect(alerts.error).not.toHaveBeenCalled()
+		})
+
+		it.each(["internal_error", "rate_limited"])("a %s answer never counts toward the drop bound, nor resets it", async serverCode => {
+			const sync = await createSync()
+			const pass = async () => {
+				sync.executeNow()
+
+				await new Promise(resolve => setTimeout(resolve, 0))
+			}
+
+			notesState.inflightContent = {
+				"note-1": [{ timestamp: 1000, content: "keep-me", note: mockNote("note-1") }]
+			}
+
+			mockNotesSetContent.mockRejectedValue(asSdkError(new Error("forbidden"), ErrorKind.Server))
+
+			for (let attempt = 1; attempt < MAX_NON_RETRYABLE_REJECTIONS; attempt++) {
+				await pass()
+			}
+
+			mockNotesSetContent.mockRejectedValue(asSdkError(new Error("server"), ErrorKind.Server, serverCode))
+
+			for (let attempt = 0; attempt <= MAX_NON_RETRYABLE_REJECTIONS; attempt++) {
+				await pass()
+			}
+
+			expect(notesState.inflightContent["note-1"]).toHaveLength(1)
+			expect(alerts.error).not.toHaveBeenCalled()
+
+			mockNotesSetContent.mockRejectedValue(asSdkError(new Error("forbidden"), ErrorKind.Server))
+			await pass()
+
+			expect(notesState.inflightContent["note-1"]).toBeUndefined()
+
+			sync.cancel()
 		})
 
 		it("KEEPS the inflight entry on an Unauthenticated SDK error (re-auth-recoverable — never counted toward the drop bound)", async () => {
@@ -1929,6 +2046,15 @@ describe("Sync (Notes)", () => {
 			await pass()
 
 			expect(vi.getTimerCount()).toBe(0)
+		})
+
+		it("re-drives a push the server answered with a fault of its own", async () => {
+			mockNotesSetContent.mockRejectedValue(asSdkError(new Error("fault"), ErrorKind.Server, "internal_error"))
+
+			await pass()
+			await vi.advanceTimersByTimeAsync(30_000)
+
+			expect(mockNotesSetContent).toHaveBeenCalledTimes(2)
 		})
 
 		it("is cleared when the app goes to the background, and when the sync host unmounts", async () => {

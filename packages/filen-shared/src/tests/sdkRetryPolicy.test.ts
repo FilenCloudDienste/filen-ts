@@ -5,6 +5,7 @@ import {
 	isRetryableLockErrorKind,
 	isTlsVerificationErrorKind,
 	isPermanentRejection,
+	resendDelay,
 	TLS_VERIFICATION_ERROR_KIND
 } from "@filen/shared"
 
@@ -73,5 +74,22 @@ describe("isPermanentRejection", () => {
 	it("is permanent for any other SDK error kind", () => {
 		expect(isPermanentRejection({ hasSdkError: true, kind: "Server" })).toBe(true)
 		expect(isPermanentRejection({ hasSdkError: true, kind: undefined })).toBe(true)
+	})
+
+	it("keeps a server answer that is about the server, not the item, for retry", () => {
+		expect(isPermanentRejection({ hasSdkError: true, kind: "Server", serverCode: "internal_error" })).toBe(false)
+		expect(isPermanentRejection({ hasSdkError: true, kind: "Server", serverCode: "rate_limited" })).toBe(false)
+	})
+
+	it("is permanent for any other server code, or none", () => {
+		expect(isPermanentRejection({ hasSdkError: true, kind: "Server", serverCode: "note_not_found" })).toBe(true)
+		expect(isPermanentRejection({ hasSdkError: true, kind: "Server", serverCode: "invalid_params" })).toBe(true)
+		expect(isPermanentRejection({ hasSdkError: true, kind: "Server", serverCode: undefined })).toBe(true)
+	})
+})
+
+describe("resendDelay", () => {
+	it("waits 30 s, 2 min, then 10 min for good", () => {
+		expect([0, 1, 2, 3, 50].map(resendDelay)).toEqual([30_000, 120_000, 600_000, 600_000, 600_000])
 	})
 })

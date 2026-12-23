@@ -375,6 +375,40 @@ describe("push loop — bounded drop at 3 non-retryable SDK rejections + reset o
 	})
 })
 
+describe("push loop — a server fault or rate limit is keep-for-retry, never counted toward the drop", () => {
+	it.each(["internal_error", "rate_limited"])(
+		"survives more than three %s answers and leaves the strike count alone",
+		async serverCode => {
+			const s = await startedSync()
+			const note = makeNote("a")
+			const pass = async () => {
+				s.executeNow()
+				await settled()
+			}
+
+			setStore({ a: [{ timestamp: 1, content: "edit", note }] })
+			setNoteContent.mockRejectedValue(sdkError("Server"))
+			await pass()
+			await pass()
+
+			setNoteContent.mockRejectedValue({ ...sdkError("Server"), serverCode })
+
+			for (let i = 0; i < 4; i += 1) {
+				await pass()
+			}
+
+			expect(queued("a")).toBe(true)
+			expect(toast.error).not.toHaveBeenCalled()
+
+			setNoteContent.mockRejectedValue(sdkError("Server"))
+			await pass()
+
+			expect(queued("a")).toBe(false)
+			s.cancel()
+		}
+	)
+})
+
 describe("push loop — Unauthenticated is keep-for-retry, never counted toward the drop", () => {
 	it("survives more than three Unauthenticated rejections", async () => {
 		const s = await startedSync()

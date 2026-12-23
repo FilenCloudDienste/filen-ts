@@ -397,6 +397,31 @@ describe("deleteNote selection purge", () => {
 	})
 })
 
+describe("deleteNote unsynced edits", () => {
+	beforeEach(() => {
+		mockGetSdkClients.mockReset()
+		mockDiscardInflight.mockClear()
+	})
+
+	it("discards the deleted note's unsynced edits once the delete lands, so no pass pushes them to a note that is gone", async () => {
+		const sdkClient = { deleteNote: vi.fn().mockResolvedValue(undefined) }
+		mockGetSdkClients.mockResolvedValue({ authedSdkClient: sdkClient })
+
+		await deleteNote({ note: makeNote({ uuid: "note-uuid-1", trash: true }) })
+
+		expect(mockDiscardInflight).toHaveBeenCalledExactlyOnceWith("note-uuid-1")
+	})
+
+	it("keeps the unsynced edits when the delete fails", async () => {
+		const sdkClient = { deleteNote: vi.fn().mockRejectedValue(new Error("network")) }
+		mockGetSdkClients.mockResolvedValue({ authedSdkClient: sdkClient })
+
+		await expect(deleteNote({ note: makeNote({ uuid: "note-uuid-1", trash: true }) })).rejects.toThrow("network")
+
+		expect(mockDiscardInflight).not.toHaveBeenCalled()
+	})
+})
+
 // ---------------------------------------------------------------------------
 // Tests: leave() selection purge (selection ghost)
 // ---------------------------------------------------------------------------
@@ -455,5 +480,36 @@ describe("leave selection purge", () => {
 		vi.advanceTimersByTime(3000)
 
 		expect(mockNotesWithContentQueryUpdate).toHaveBeenCalledTimes(1)
+	})
+})
+
+describe("leave unsynced edits", () => {
+	beforeEach(() => {
+		mockGetSdkClients.mockReset()
+		mockDiscardInflight.mockClear()
+	})
+
+	it("discards the left note's unsynced edits once the leave lands, so no pass pushes them to a note the account lost", async () => {
+		const sdkClient = {
+			removeNoteParticipant: vi.fn().mockResolvedValue(makeSdkNote("note-uuid-1")),
+			toStringified: vi.fn().mockResolvedValue({ userId: 1n })
+		}
+		mockGetSdkClients.mockResolvedValue({ authedSdkClient: sdkClient })
+
+		await leave({ note: makeNote({ uuid: "note-uuid-1" }) })
+
+		expect(mockDiscardInflight).toHaveBeenCalledExactlyOnceWith("note-uuid-1")
+	})
+
+	it("keeps the unsynced edits when the leave fails", async () => {
+		const sdkClient = {
+			removeNoteParticipant: vi.fn().mockRejectedValue(new Error("network")),
+			toStringified: vi.fn().mockResolvedValue({ userId: 1n })
+		}
+		mockGetSdkClients.mockResolvedValue({ authedSdkClient: sdkClient })
+
+		await expect(leave({ note: makeNote({ uuid: "note-uuid-1" }) })).rejects.toThrow("network")
+
+		expect(mockDiscardInflight).not.toHaveBeenCalled()
 	})
 })

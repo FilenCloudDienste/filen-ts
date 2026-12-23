@@ -4,8 +4,8 @@
 // KEPT-for-retry-forever (offline-safe / recoverable-auth) or counted toward a bounded drop.
 //
 // Operates on plain strings only: each platform's generated SDK error type stays app-side (mobile's
-// numeric uniffi ErrorKind enum, web's wasm ErrorDTO), reduced to a raw `kind: string | undefined` by
-// a thin per-platform adapter before it reaches these predicates.
+// numeric uniffi ErrorKind enum, web's wasm ErrorDTO), reduced to a raw `kind: string | undefined` (and
+// the server's code, when it sent one) by a thin per-platform adapter before it reaches these predicates.
 //
 // SPELLING GUARD: only the seven kind names below (Reqwest, RetryFailed, Response, Unauthenticated,
 // LockLost, TlsVerification, Cancelled) are verified identical on both generated SDK surfaces — e.g.
@@ -51,21 +51,43 @@ export function isCancelledErrorKind(kind: string | undefined): boolean {
 	return kind === CANCELLED_ERROR_KIND
 }
 
+// Server codes that say nothing about the item: the server failed on its side (the SDK retries that one a few
+// times at once, then gives it back), or the account sent too much in a short time. Both carry the kind
+// `Server`, like a genuine rejection, so only the code tells them apart. Keep-for-retry, never counts
+// toward the drop.
+const RETRYABLE_SERVER_CODES: ReadonlySet<string> = new Set(["internal_error", "rate_limited"])
+
 // A genuine read-only/permission rejection must eventually DROP so the wedged consumer (a note's
-// content query, a chat's send queue) un-wedges — but a TRANSIENT non-network error (e.g. a one-off
-// `Server`, the catch-all for non-`Internal` API failures) must NOT lose the first edit/message. We
-// bound the drop: only after this many CONSECUTIVE non-network, non-auth, non-lock, non-TLS SDK rejections for the same
-// item do we discard it.
+// content query, a chat's send queue) un-wedges — but a one-off `Server` (the kind of every API error the
+// SDK gives no kind of its own) must NOT lose the first edit/message. We bound the drop: only after this many
+// rejections isPermanentRejection counts for the same item, with no success between them, do we discard it.
 export const MAX_NON_RETRYABLE_REJECTIONS = 3
 
 // `hasSdkError` is false for a non-SDK throw (e.g. abort, a plain worker Error) — always keep-for-retry,
-// never counted toward the drop bound.
-export function isPermanentRejection({ hasSdkError, kind }: { hasSdkError: boolean; kind: string | undefined }): boolean {
+// never counted toward the drop bound. `serverCode` is the server's code for the error, if it sent one.
+export function isPermanentRejection({
+	hasSdkError,
+	kind,
+	serverCode
+}: {
+	hasSdkError: boolean
+	kind: string | undefined
+	serverCode?: string | undefined
+}): boolean {
 	return (
 		hasSdkError &&
+		(serverCode === undefined || !RETRYABLE_SERVER_CODES.has(serverCode)) &&
 		!isNetworkClassErrorKind(kind) &&
 		!isRetryableAuthErrorKind(kind) &&
 		!isRetryableLockErrorKind(kind) &&
 		!isTlsVerificationErrorKind(kind)
 	)
+}
+
+// Waits before an outbox sends its failed items again, from the last attempt: 30 s, 2 min, 10 min, then
+// every 10 min. `step` counts the waits used since an item last landed.
+const RESEND_BACKOFF_MS = [30_000, 120_000, 600_000] as const
+
+export function resendDelay(step: number): number {
+	return RESEND_BACKOFF_MS[Math.min(step, RESEND_BACKOFF_MS.length - 1)] ?? 600_000
 }

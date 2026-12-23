@@ -1,5 +1,6 @@
 import { useEffect } from "react"
-import { run, mergeInflightQueuesByUnion, MAX_NON_RETRYABLE_REJECTIONS } from "@filen/shared"
+import { run, mergeInflightQueuesByUnion, MAX_NON_RETRYABLE_REJECTIONS, resendDelay } from "@filen/shared"
+import { onlineManager } from "@tanstack/react-query"
 import chats from "@/features/chats/chats"
 import { AppState } from "react-native"
 import useChatsStore, { type InflightChatMessages } from "@/features/chats/store/useChats.store"
@@ -8,8 +9,20 @@ import { chatsQueryFetch } from "@/features/chats/queries/useChats.query"
 import { unwrapSdkError, isPermanentSdkRejection } from "@/lib/sdkErrors"
 import logger from "@/lib/logger"
 import { OutboxSync } from "@/lib/outboxSync"
+import { type Chat } from "@/types"
+
+function isQueued(chatUuid: string, inflightId: string): boolean {
+	return useChatsStore.getState().inflightMessages[chatUuid]?.messages.some(m => m.inflightId === inflightId) ?? false
+}
 
 export class Sync extends OutboxSync<InflightChatMessages> {
+	// Chats whose last pass stopped at a message that stays queued. The messages behind it wait too, so one timer
+	// for the whole outbox runs the pass again (scheduleResend).
+	private readonly failedChats: Set<string> = new Set<string>()
+	private resendTimer: ReturnType<typeof setTimeout> | null = null
+	// The step of resendDelay the next resend waits; back to the first after any send lands.
+	private resendStep = 0
+
 	public constructor() {
 		super({
 			sqliteKvKey: "inflightChatMessages",
@@ -91,6 +104,59 @@ export class Sync extends OutboxSync<InflightChatMessages> {
 		return Object.fromEntries(Object.entries(inflightChatMessages).filter(([_, { messages }]) => messages.length > 0))
 	}
 
+	public override cancel(): void {
+		super.cancel()
+		this.failedChats.clear()
+		this.resendStep = 0
+		this.pauseResend()
+	}
+
+	// No resend pending: in the background, offline, or on the way out. What resumes it (foreground,
+	// reconnect) runs a pass, which schedules again.
+	public pauseResend(): void {
+		if (this.resendTimer !== null) {
+			clearTimeout(this.resendTimer)
+			this.resendTimer = null
+		}
+	}
+
+	// After a pass: only while a chat is stopped, the app is in front and online.
+	private scheduleResend(): void {
+		this.pauseResend()
+
+		const queued = useChatsStore.getState().inflightMessages
+
+		// A stopped chat whose queue went since (message removed, chat left) needs nothing more.
+		for (const chatUuid of this.failedChats) {
+			if ((queued[chatUuid]?.messages ?? []).length === 0) {
+				this.failedChats.delete(chatUuid)
+			}
+		}
+
+		if (this.failedChats.size === 0) {
+			this.resendStep = 0
+
+			return
+		}
+
+		if (AppState.currentState !== "active" || !onlineManager.isOnline()) {
+			return
+		}
+
+		this.resendTimer = setTimeout(() => {
+			this.resendTimer = null
+
+			// Backgrounded or offline meanwhile (Android keeps JS timers running): the foreground or reconnect
+			// sends again.
+			if (AppState.currentState !== "active" || !onlineManager.isOnline()) {
+				return
+			}
+
+			this.resendStep++
+			this.syncNow()
+		}, resendDelay(this.resendStep))
+	}
+
 	private sync(): Promise<void> {
 		return this.runPass(async signal => {
 			const inflightMessages = useChatsStore.getState().inflightMessages
@@ -105,7 +171,12 @@ export class Sync extends OutboxSync<InflightChatMessages> {
 						return
 					}
 
+					// This pass decides afresh whether the chat stops at a message that stays queued.
+					this.failedChats.delete(chatUuid)
+
+					// Oldest first, one by one: the server orders messages by when it accepts them.
 					const sorted = [...messages].sort((a, b) => Number(a.sentTimestamp) - Number(b.sentTimestamp))
+					let lastCommitted: Chat | null = null
 
 					for (const message of sorted) {
 						if (signal.aborted) {
@@ -116,8 +187,13 @@ export class Sync extends OutboxSync<InflightChatMessages> {
 							continue
 						}
 
+						// Removed while the ones before it were sent.
+						if (!isQueued(chatUuid, message.inflightId)) {
+							continue
+						}
+
 						try {
-							await chats.sendMessage({
+							const committed = await chats.sendMessage({
 								chat,
 								message: message.inner.message,
 								replyTo: message.replyTo,
@@ -125,21 +201,27 @@ export class Sync extends OutboxSync<InflightChatMessages> {
 								signal
 							})
 
+							lastCommitted = committed.chat
+
 							useChatsStore.getState().clearInflightError(message.inflightId)
 						} catch (e) {
 							if (signal.aborted) {
 								return
 							}
 
+							// Removed while it was being sent: an error entry would bring its bubble back.
+							if (!isQueued(chatUuid, message.inflightId)) {
+								continue
+							}
+
 							const error = e instanceof Error ? e : (unwrapSdkError(e) ?? new Error(String(e)))
 
 							// Classify the rejection exactly like the notes sync
 							// (via the shared sdkRetryPolicy classifiers). Network-class errors,
-							// re-auth-recoverable `Unauthenticated` errors and non-SDK errors
-							// (e.g. abort) are KEEP-for-retry and never advance the drop bound.
-							// Any OTHER SDK error (incl. the `Server` catch-all — the only signal
-							// for a permanent rejection the SDK exposes) increments the per-message
-							// consecutive-rejection counter.
+							// re-auth-recoverable `Unauthenticated` errors, a server fault or rate limit
+							// (told by the server's code) and non-SDK errors (e.g. abort) are
+							// KEEP-for-retry and never advance the drop bound. Any OTHER SDK error
+							// increments the per-message consecutive-rejection counter.
 							const permanent = isPermanentSdkRejection(e)
 							const previousRejections =
 								useChatsStore.getState().inflightErrors[message.inflightId]?.permanentRejections ?? 0
@@ -162,12 +244,35 @@ export class Sync extends OutboxSync<InflightChatMessages> {
 								logger.error("chats-sync", "dropping inflight message after max permanent rejections", { inflightId: message.inflightId, chatUuid, permanentRejections, error: e })
 
 								useChatsStore.getState().dequeueInflightMessage(chatUuid, message.inflightId)
+
+								await this.flushToDisk(useChatsStore.getState().inflightMessages)
+
+								continue
 							}
 
-							continue
+							// Stays queued, so the chat stops here: a later message sent now would land before it for
+							// good. The resend timer runs the pass again, this message first.
+							this.failedChats.add(chatUuid)
+
+							break
 						}
 
 						useChatsStore.getState().dequeueInflightMessage(chatUuid, message.inflightId)
+
+						// A send landed: the next failure waits the shortest time again.
+						this.resendStep = 0
+
+						// Off disk now, not at the end of the pass (which the slowest chat holds open): a restart
+						// sends again whatever is still listed there, and the server cannot tell it is a repeat.
+						// Never after an abort: logout wipes the disk copy next.
+						if (!signal.aborted) {
+							await this.flushToDisk(useChatsStore.getState().inflightMessages)
+						}
+					}
+
+					// Once per chat, best-effort: outside the send's try, so a failure can never read as a failed send.
+					if (lastCommitted && !signal.aborted) {
+						chats.markAsRead({ chat: lastCommitted, signal }).catch(() => {})
 					}
 				})
 			)
@@ -179,7 +284,7 @@ export class Sync extends OutboxSync<InflightChatMessages> {
 			}
 
 			return useChatsStore.getState().inflightMessages
-		})
+		}, () => this.scheduleResend())
 	}
 
 	public syncNow(): void {
@@ -195,14 +300,27 @@ export const SyncHost = () => {
 
 		const appStateListener = AppState.addEventListener("change", nextAppState => {
 			if (nextAppState === "background" || nextAppState === "active") {
+				// No resend waits out the background; the pass on return schedules one again.
+				if (nextAppState === "background") {
+					sync.pauseResend()
+				}
+
 				sync.syncNow()
 
 				return
 			}
 		})
 
+		const unsubscribeOnline = onlineManager.subscribe(isOnline => {
+			if (!isOnline) {
+				sync.pauseResend()
+			}
+		})
+
 		return () => {
 			appStateListener.remove()
+			unsubscribeOnline()
+			sync.pauseResend()
 		}
 	}, [])
 

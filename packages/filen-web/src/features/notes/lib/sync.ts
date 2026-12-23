@@ -3,6 +3,7 @@ import {
 	Semaphore,
 	createExecutableTimeout,
 	isPermanentRejection,
+	resendDelay,
 	hashNoteContent,
 	buildInflightEntries,
 	mergeInflight,
@@ -28,7 +29,6 @@ import { toast } from "sonner"
 import { asErrorDTO } from "@/lib/sdk/errors"
 import { kvGetJson, kvSetJson, kvDelete } from "@/lib/storage/adapter"
 import { decodeOutboxPayload, type OutboxChannelTransport, type OutboxRole, type PushDetail } from "@/lib/storage/outboxChannel"
-import { resendDelay } from "@/lib/storage/outboxResend"
 import { noteContentQueryKey, readNoteContent } from "@/features/notes/queries/noteContent"
 import { noteSearchIndex } from "@/features/notes/lib/searchIndex"
 import { fetchNotes, notesQueryFind, notesQueryUpdate } from "@/features/notes/queries/notes"
@@ -1179,20 +1179,22 @@ export class Sync {
 							})
 
 					if (!push.success) {
-						// KEEP-for-retry on a network-class error, a retryable-auth error, or any non-SDK
-						// throw — re-throw so allSettled records it and the entry survives to the next pass
-						// (offline-safe, never counted toward the drop). The SDK owns retries, with one
-						// exception: scheduleResend sends such an entry again on a slow timer. For any OTHER
-						// SDK error bound the drop: increment a per-note consecutive-rejection counter and only
-						// drop once it reaches MAX_NON_RETRYABLE_REJECTIONS — a one-off transient keeps the
-						// edit, a genuine read-only/permission rejection un-wedges the query after N attempts.
+						// KEEP-for-retry on a network-class error, a retryable-auth error, a server fault or
+						// rate limit (told by the server's code), or any non-SDK throw — re-throw so
+						// allSettled records it and the entry survives to the next pass (offline-safe, never
+						// counted toward the drop). The SDK owns retries, with one exception: scheduleResend
+						// sends such an entry again on a slow timer. For any OTHER SDK error bound the drop:
+						// increment a per-note consecutive-rejection counter and only drop once it reaches
+						// MAX_NON_RETRYABLE_REJECTIONS — a one-off keeps the edit, a genuine read-only/permission
+						// rejection un-wedges the query after N attempts.
 						const e = push.error
 						const dto = asErrorDTO(e)
 
 						if (
 							!isPermanentRejection({
 								hasSdkError: dto.species === "sdk",
-								kind: dto.species === "sdk" ? dto.kind : undefined
+								kind: dto.species === "sdk" ? dto.kind : undefined,
+								serverCode: dto.serverCode
 							})
 						) {
 							this.failedNotes.add(noteUuid)

@@ -3,6 +3,7 @@ import {
 	Semaphore,
 	mergeInflightQueuesByUnion,
 	isPermanentRejection,
+	resendDelay,
 	MAX_NON_RETRYABLE_REJECTIONS,
 	newestMessage
 } from "@filen/shared"
@@ -15,7 +16,6 @@ import { withoutKey } from "@/lib/utils"
 import { asErrorDTO } from "@/lib/sdk/errors"
 import { kvGetJson, kvSetJson, kvDelete } from "@/lib/storage/adapter"
 import { decodeOutboxPayload, type OutboxChannelTransport, type OutboxRole } from "@/lib/storage/outboxChannel"
-import { resendDelay } from "@/lib/storage/outboxResend"
 import { chatsQueryUpdate, chatsQueryGet, chatsQueryFetch } from "@/features/chats/queries/chats"
 import { chatMessagesQueryUpdate, chatMessagesQueryAppend } from "@/features/chats/queries/chatMessages"
 import { compareBySentTimestamp } from "@/features/chats/lib/sort"
@@ -53,6 +53,10 @@ export type ChatOutboxTransport = OutboxChannelTransport<RemoteChatEnqueue, Infl
 // load-bearing.
 function isAborted(signal: AbortSignal): boolean {
 	return signal.aborted
+}
+
+function isQueued(chatUuid: string, inflightId: string): boolean {
+	return useChatsInflightStore.getState().inflightMessages[chatUuid]?.messages.some(m => m.inflightId === inflightId) ?? false
 }
 
 // A faithful port of filen-mobile's chats Sync class (features/chats/components/sync.tsx): the durable
@@ -652,7 +656,7 @@ export class Sync {
 					if (!resolved.success) {
 						// A failed read (getChat on a cache miss) sends nothing: the oldest send shows as failed, with
 						// Retry, without counting toward the drop, and the resend timer runs the pass again.
-						const head = sorted.find(m => m.message !== undefined)
+						const head = sorted.find(m => m.message !== undefined && isQueued(chatUuid, m.inflightId))
 
 						log.warn("chats-sync", "could not resolve the chat to send to; will retry", chatUuid, resolved.error)
 
@@ -702,6 +706,11 @@ export class Sync {
 								continue
 							}
 
+							// Removed since the pass began.
+							if (!isQueued(chatUuid, message.inflightId)) {
+								continue
+							}
+
 							// Mark this inflightId as actually in flight for the whole unrecallable window (the
 							// send call is issued below and cannot be cancelled once started) — cleared in
 							// `finally` regardless of outcome, so a message that stays queued for a later retry
@@ -720,15 +729,21 @@ export class Sync {
 									return
 								}
 
+								// Removed (or its chat left) while it was being sent: an error record would outlive it.
+								if (!isQueued(chatUuid, message.inflightId)) {
+									continue
+								}
+
 								// Classify the rejection with the shared outbox classifiers (@filen/shared's
-								// sdkRetryPolicy). Network-class, re-auth-recoverable Unauthenticated, and
-								// non-SDK errors are KEEP-for-retry and never advance the drop bound. Any OTHER
-								// SDK error (incl. the `Server` catch-all — the only permanent-rejection signal
-								// the SDK exposes) increments the per-message consecutive-rejection counter.
+								// sdkRetryPolicy). Network-class, re-auth-recoverable Unauthenticated and non-SDK
+								// errors, and a server fault or rate limit (told by the server's code), are
+								// KEEP-for-retry and never advance the drop bound. Any OTHER SDK error
+								// increments the per-message consecutive-rejection counter.
 								const dto = asErrorDTO(e)
 								const permanent = isPermanentRejection({
 									hasSdkError: dto.species === "sdk",
-									kind: dto.species === "sdk" ? dto.kind : undefined
+									kind: dto.species === "sdk" ? dto.kind : undefined,
+									serverCode: dto.serverCode
 								})
 								const previousRejections =
 									useChatsInflightStore.getState().inflightErrors[message.inflightId]?.permanentRejections ?? 0

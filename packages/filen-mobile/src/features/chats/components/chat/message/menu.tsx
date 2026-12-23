@@ -34,6 +34,10 @@ export const Menu = ({
 	const { t } = useTranslation()
 	const stringifiedClient = useStringifiedClient()
 	const isFailedInflight = useChatsStore(useShallow(state => state.inflightErrors[info.item.inflightId ?? ""] !== undefined))
+	// Not sent yet, but nothing failed either: it may wait behind a failed one for a while.
+	const isQueued = useChatsStore(
+		useShallow(state => state.inflightMessages[chat.uuid]?.messages.some(m => m.inflightId === info.item.inflightId) ?? false)
+	)
 
 	const isOwner = info.item.inner.senderId === stringifiedClient?.userId
 	const blocked = useBlockedUsers()
@@ -82,23 +86,27 @@ export const Menu = ({
 		}
 	} satisfies MenuButton
 
-	// A failed send only exists locally (it was never committed server-side), so the
+	// A failed or queued send only exists locally (it was never committed server-side), so the
 	// server-bound actions (reply/edit/delete) would target a message uuid the server doesn't
-	// know. Offer retry (re-queue + kick the sync) and remove (discard the failed send) instead.
-	const buttons = isFailedInflight
+	// know. Offer remove (discard the send) and, for a failed one, retry (re-queue + kick the sync) instead.
+	const buttons = isFailedInflight || isQueued
 		? ([
 				copyButton,
-				{
-					id: "retry",
-					title: t("retry"),
-					icon: "restore" as const,
-					onPress: () => {
-						retryInflightMessage({
-							chat,
-							message: info.item
-						}).catch(e => logger.warn("chats", "retryInflightMessage failed", { error: e }))
-					}
-				},
+				...(isFailedInflight
+					? [
+							{
+								id: "retry",
+								title: t("retry"),
+								icon: "restore" as const,
+								onPress: () => {
+									retryInflightMessage({
+										chat,
+										message: info.item
+									}).catch(e => logger.warn("chats", "retryInflightMessage failed", { error: e }))
+								}
+							}
+						]
+					: []),
 				{
 					id: "remove",
 					title: t("remove"),

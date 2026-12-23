@@ -4,6 +4,7 @@ import { type Note, type NoteParticipant } from "@/types"
 import { wrapSdkNote } from "@/features/notes/utils"
 import { notesQueryReplace, notesQueryPatch } from "@/features/notes/queries/useNotesQuery"
 import { dropNoteLocally } from "@/features/notes/notesRemoval"
+import { sync } from "@/features/notes/components/sync"
 import { toSignalOpts } from "@/lib/signals"
 
 export async function leave({ note, signal }: { note: Note; signal?: AbortSignal }) {
@@ -18,6 +19,10 @@ export async function leave({ note, signal }: { note: Note; signal?: AbortSignal
 	)
 
 	dropNoteLocally(note.uuid, { deferListRemoval: true })
+
+	// As after a delete: the server rejects every later push of the note's queued edits, and the last one would
+	// be reported as not saved.
+	await sync.discardInflight(note.uuid)
 
 	return note
 }

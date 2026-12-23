@@ -1,8 +1,10 @@
-import { vi, describe, it, expect, beforeEach } from "vitest"
+// @vitest-environment happy-dom
+
+import { vi, describe, it, expect, beforeEach, afterEach } from "vitest"
 import logger from "@/lib/logger"
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
 
-const { kvStore, chatsState, mockSendMessage, mockFetchChats, mockSetInflightMessages, mockSetInflightErrors } = vi.hoisted(() => {
+const { kvStore, chatsState, mockSendMessage, mockMarkAsRead, mockFetchChats, mockSetInflightMessages, mockSetInflightErrors } = vi.hoisted(() => {
 	const chatsState = {
 		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		inflightMessages: {} as Record<string, any>,
@@ -17,6 +19,7 @@ const { kvStore, chatsState, mockSendMessage, mockFetchChats, mockSetInflightMes
 			chat: { uuid: "chat-1" },
 			message: { inner: { uuid: "msg-1" } }
 		}),
+		mockMarkAsRead: vi.fn().mockResolvedValue(undefined),
 		mockFetchChats: vi.fn().mockResolvedValue([]),
 		mockSetInflightMessages: vi.fn((fn: unknown) => {
 			if (typeof fn === "function") {
@@ -61,7 +64,8 @@ vi.mock("@/features/chats/store/useChats.store", async () => {
 
 vi.mock("@/features/chats/chats", () => ({
 	default: {
-		sendMessage: mockSendMessage
+		sendMessage: mockSendMessage,
+		markAsRead: mockMarkAsRead
 	}
 }))
 
@@ -88,8 +92,11 @@ vi.mock("@filen/sdk-rs", async () => {
 vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
 
 import { onlineManager } from "@tanstack/react-query"
+import { AppState } from "react-native"
 import { ErrorKind, sdkErrorState, asSdkError } from "@/tests/mocks/sdkErrors"
-import { Sync } from "@/features/chats/components/sync"
+import { Sync, SyncHost, sync as singletonSync } from "@/features/chats/components/sync"
+import { render } from "@testing-library/react"
+import React from "react"
 import { MAX_NON_RETRYABLE_REJECTIONS } from "@filen/shared"
 import sqlite from "@/lib/sqlite"
 import type { InflightChatMessages, InflightChatMessageErrors } from "@/features/chats/store/useChats.store"
@@ -128,6 +135,8 @@ describe("Sync (Chats)", () => {
 			chat: { uuid: "chat-1" },
 			message: { inner: { uuid: "msg-1" } }
 		})
+		mockMarkAsRead.mockReset()
+		mockMarkAsRead.mockResolvedValue(undefined)
 		mockFetchChats.mockReset()
 		mockFetchChats.mockResolvedValue([])
 		mockSetInflightMessages.mockClear()
@@ -595,6 +604,64 @@ describe("Sync (Chats)", () => {
 			expect(calls).toEqual(["first", "second", "third"])
 		})
 
+		it("does not send a message removed while the one before it was being sent", async () => {
+			const sync = await createSync()
+			const calls: string[] = []
+			const chat = mockChat("chat-1")
+			const first = mockMessage("msg-1", "first", 1000)
+
+			mockSendMessage.mockImplementation(async ({ message }: { message: string }) => {
+				calls.push(message)
+
+				if (message === "first") {
+					chatsState.inflightMessages = { "chat-1": { chat, messages: [first, mockMessage("msg-3", "third", 3000)] } }
+				}
+
+				return { chat, message: { inner: { uuid: "x" } } }
+			})
+
+			chatsState.inflightMessages = {
+				"chat-1": { chat, messages: [first, mockMessage("msg-2", "second", 2000), mockMessage("msg-3", "third", 3000)] }
+			}
+
+			sync.syncNow()
+
+			await new Promise(resolve => setTimeout(resolve, 0))
+
+			expect(calls).toEqual(["first", "third"])
+		})
+
+		it("leaves no failed entry for a message removed while its own send ran, and sends the ones behind it", async () => {
+			const sync = await createSync()
+			const calls: string[] = []
+			const chat = mockChat("chat-1")
+			const second = mockMessage("msg-2", "second", 2000)
+
+			mockSendMessage.mockImplementation(async ({ message }: { message: string }) => {
+				calls.push(message)
+
+				if (message === "first") {
+					chatsState.inflightMessages = { "chat-1": { chat, messages: [second] } }
+
+					throw new Error("network")
+				}
+
+				return { chat, message: { inner: { uuid: "x" } } }
+			})
+
+			chatsState.inflightMessages = {
+				"chat-1": { chat, messages: [mockMessage("msg-1", "first", 1000), second] }
+			}
+
+			sync.syncNow()
+
+			await new Promise(resolve => setTimeout(resolve, 0))
+
+			expect(chatsState.inflightErrors).toEqual({})
+			expect(calls).toEqual(["first", "second"])
+			expect(chatsState.inflightMessages["chat-1"]).toBeUndefined()
+		})
+
 		it("removes sent messages from store", async () => {
 			const sync = await createSync()
 
@@ -612,17 +679,24 @@ describe("Sync (Chats)", () => {
 			expect(chatsState.inflightMessages["chat-1"]).toBeUndefined()
 		})
 
-		it("continues on message failure and stores the error entry (with the message snapshot)", async () => {
+		it("stops the chat at a send that stays queued: the error entry is stored, and the next pass sends both in order", async () => {
 			const sync = await createSync()
+			const calls: string[] = []
 
-			mockSendMessage
-				.mockRejectedValueOnce(new Error("network error"))
-				.mockResolvedValueOnce({ chat: mockChat("chat-1"), message: { inner: { uuid: "x" } } })
+			mockSendMessage.mockImplementation(async ({ message }: { message: string }) => {
+				calls.push(message)
+
+				if (calls.length === 1) {
+					throw new Error("network error")
+				}
+
+				return { chat: mockChat("chat-1"), message: { inner: { uuid: "x" } } }
+			})
 
 			chatsState.inflightMessages = {
 				"chat-1": {
 					chat: mockChat("chat-1"),
-					messages: [mockMessage("msg-1", "will-fail", 1000), mockMessage("msg-2", "will-succeed", 2000)]
+					messages: [mockMessage("msg-1", "first", 1000), mockMessage("msg-2", "second", 2000)]
 				}
 			}
 
@@ -630,13 +704,12 @@ describe("Sync (Chats)", () => {
 
 			await new Promise(resolve => setTimeout(resolve, 0))
 
-			// Failed message stays in store
-			expect(chatsState.inflightMessages["chat-1"]!.messages.some((m: { inflightId: string }) => m.inflightId === "msg-1")).toBe(true)
-
-			// Succeeded message was removed
-			expect(chatsState.inflightMessages["chat-1"]!.messages.some((m: { inflightId: string }) => m.inflightId === "msg-2")).toBe(
-				false
-			)
+			// The server orders messages by when it accepts them, so the second must not go out yet.
+			expect(calls).toEqual(["first"])
+			expect(chatsState.inflightMessages["chat-1"]!.messages.map((m: { inflightId: string }) => m.inflightId)).toEqual([
+				"msg-1",
+				"msg-2"
+			])
 
 			// Error entry was stored: the error itself, a zero strike count (plain Error — not an
 			// SDK rejection) and the message snapshot for the failed-bubble overlay.
@@ -644,6 +717,48 @@ describe("Sync (Chats)", () => {
 			expect(chatsState.inflightErrors["msg-1"]!.error).toBeInstanceOf(Error)
 			expect(chatsState.inflightErrors["msg-1"]!.permanentRejections).toBe(0)
 			expect(chatsState.inflightErrors["msg-1"]!.message.inflightId).toBe("msg-1")
+			expect(chatsState.inflightErrors["msg-2"]).toBeUndefined()
+
+			sync.syncNow()
+
+			await new Promise(resolve => setTimeout(resolve, 0))
+
+			expect(calls).toEqual(["first", "first", "second"])
+			expect(chatsState.inflightMessages["chat-1"]).toBeUndefined()
+		})
+
+		it("goes on past a message dropped at the rejection bound, in the same pass", async () => {
+			const sync = await createSync()
+
+			chatsState.inflightErrors = {
+				"msg-1": {
+					error: new Error("forbidden"),
+					permanentRejections: MAX_NON_RETRYABLE_REJECTIONS - 1,
+					message: mockMessage("msg-1", "rejected", 1000)
+				}
+			}
+			chatsState.inflightMessages = {
+				"chat-1": {
+					chat: mockChat("chat-1"),
+					messages: [mockMessage("msg-1", "rejected", 1000), mockMessage("msg-2", "fine", 2000)]
+				}
+			}
+
+			mockSendMessage.mockImplementation(async ({ message }: { message: string }) => {
+				if (message === "rejected") {
+					throw asSdkError(new Error("forbidden"), ErrorKind.Server)
+				}
+
+				return { chat: mockChat("chat-1"), message: { inner: { uuid: "x" } } }
+			})
+
+			sync.syncNow()
+
+			await new Promise(resolve => setTimeout(resolve, 0))
+
+			expect(mockSendMessage).toHaveBeenCalledTimes(2)
+			expect(chatsState.inflightMessages["chat-1"]).toBeUndefined()
+			expect(chatsState.inflightErrors["msg-1"]!.permanentRejections).toBe(MAX_NON_RETRYABLE_REJECTIONS)
 		})
 
 		it("skips when store is empty", async () => {
@@ -793,6 +908,173 @@ describe("Sync (Chats)", () => {
 			await new Promise(resolve => setTimeout(resolve, 0))
 
 			expect(sqlite.kvAsync.remove).toHaveBeenCalledWith(KV_KEY)
+		})
+
+		// A kill mid-pass restores what is on disk and sends it again: a committed message still
+		// listed there reaches everyone in the chat twice.
+		it("takes each sent message off disk at once, not when the slowest send of the pass settles", async () => {
+			const sync = await createSync()
+
+			chatsState.inflightMessages = {
+				"chat-1": {
+					chat: mockChat("chat-1"),
+					messages: [mockMessage("msg-1", "sent", 1000), mockMessage("msg-2", "stalled", 2000)]
+				},
+				"chat-2": {
+					chat: mockChat("chat-2"),
+					messages: [mockMessage("msg-3", "sent", 1000)]
+				}
+			}
+
+			await sync.flushToDisk(chatsState.inflightMessages)
+
+			mockSendMessage.mockImplementation(({ message, chat }: { message: string; chat: { uuid: string } }) =>
+				message === "stalled" ? new Promise(() => {}) : Promise.resolve({ chat, message: { inner: { uuid: "x" } } })
+			)
+
+			sync.syncNow()
+
+			await new Promise(resolve => setTimeout(resolve, 0))
+
+			const stored = kvStore.get(KV_KEY) as InflightChatMessages
+
+			expect(Object.keys(stored)).toEqual(["chat-1"])
+			expect(stored["chat-1"]!.messages.map(m => m.inflightId)).toEqual(["msg-2"])
+		})
+
+		it("takes a dropped message off disk at once too", async () => {
+			const sync = await createSync()
+
+			chatsState.inflightErrors = {
+				"msg-1": {
+					error: new Error("forbidden"),
+					permanentRejections: MAX_NON_RETRYABLE_REJECTIONS - 1,
+					message: mockMessage("msg-1", "rejected", 1000)
+				}
+			}
+			chatsState.inflightMessages = {
+				"chat-1": {
+					chat: mockChat("chat-1"),
+					messages: [mockMessage("msg-1", "rejected", 1000), mockMessage("msg-2", "stalled", 2000)]
+				}
+			}
+
+			mockSendMessage.mockImplementation(({ message }: { message: string }) =>
+				message === "stalled" ? new Promise(() => {}) : Promise.reject(asSdkError(new Error("forbidden"), ErrorKind.Server))
+			)
+
+			sync.syncNow()
+
+			await new Promise(resolve => setTimeout(resolve, 0))
+
+			const stored = kvStore.get(KV_KEY) as InflightChatMessages
+
+			expect(stored["chat-1"]!.messages.map(m => m.inflightId)).toEqual(["msg-2"])
+		})
+
+		it("marks a chat read once per pass, off its last sent message, and never waits for it", async () => {
+			const sync = await createSync()
+
+			mockSendMessage.mockImplementation(async ({ message }: { message: string }) => ({
+				chat: { uuid: "chat-1", lastMessage: message },
+				message: { inner: { uuid: "x" } }
+			}))
+			mockMarkAsRead.mockReturnValue(new Promise(() => {}))
+
+			chatsState.inflightMessages = {
+				"chat-1": {
+					chat: mockChat("chat-1"),
+					messages: [mockMessage("msg-1", "first", 1000), mockMessage("msg-2", "second", 2000)]
+				}
+			}
+
+			sync.syncNow()
+
+			await new Promise(resolve => setTimeout(resolve, 0))
+
+			expect(mockMarkAsRead).toHaveBeenCalledExactlyOnceWith({
+				chat: { uuid: "chat-1", lastMessage: "second" },
+				signal: expect.any(AbortSignal)
+			})
+			expect(chatsState.inflightMessages["chat-1"]).toBeUndefined()
+			expect(kvStore.has(KV_KEY)).toBe(false)
+		})
+
+		it("marks the chat read for what was sent when a later message fails, and not when nothing was", async () => {
+			const sync = await createSync()
+
+			mockSendMessage.mockImplementation(async ({ message, chat }: { message: string; chat: { uuid: string } }) => {
+				if (message === "fails") {
+					throw new Error("network error")
+				}
+
+				return { chat, message: { inner: { uuid: "x" } } }
+			})
+
+			chatsState.inflightMessages = {
+				"chat-1": {
+					chat: mockChat("chat-1"),
+					messages: [mockMessage("msg-1", "sent", 1000), mockMessage("msg-2", "fails", 2000)]
+				},
+				"chat-2": {
+					chat: mockChat("chat-2"),
+					messages: [mockMessage("msg-3", "fails", 1000)]
+				}
+			}
+
+			sync.syncNow()
+
+			await new Promise(resolve => setTimeout(resolve, 0))
+
+			expect(mockMarkAsRead).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ chat: mockChat("chat-1") }))
+
+			sync.cancel()
+		})
+
+		it("a failed mark-read never puts a sent message back on the queue", async () => {
+			const sync = await createSync()
+
+			mockMarkAsRead.mockRejectedValue(new Error("mark-read network error"))
+
+			chatsState.inflightMessages = {
+				"chat-1": {
+					chat: mockChat("chat-1"),
+					messages: [mockMessage("msg-1", "hello", 1000)]
+				}
+			}
+
+			sync.syncNow()
+
+			await new Promise(resolve => setTimeout(resolve, 0))
+
+			expect(mockSendMessage).toHaveBeenCalledTimes(1)
+			expect(chatsState.inflightMessages["chat-1"]).toBeUndefined()
+			expect(chatsState.inflightErrors["msg-1"]).toBeUndefined()
+		})
+
+		it("a send that lands after a logout is neither flushed nor marked read", async () => {
+			const sync = await createSync()
+
+			mockSendMessage.mockImplementation(async () => {
+				sync.cancel()
+
+				return { chat: mockChat("chat-1"), message: { inner: { uuid: "x" } } }
+			})
+
+			chatsState.inflightMessages = {
+				"chat-1": {
+					chat: mockChat("chat-1"),
+					messages: [mockMessage("msg-1", "hello", 1000), mockMessage("msg-2", "later", 2000)]
+				}
+			}
+
+			sync.syncNow()
+
+			await new Promise(resolve => setTimeout(resolve, 0))
+
+			expect(sqlite.kvAsync.set).not.toHaveBeenCalled()
+			expect(sqlite.kvAsync.remove).not.toHaveBeenCalled()
+			expect(mockMarkAsRead).not.toHaveBeenCalled()
 		})
 
 		// An aborted pass must NEVER write the queue back to disk. Logout aborts in-flight
@@ -1112,6 +1394,30 @@ describe("Sync (Chats)", () => {
 			expect(chatsState.inflightErrors["msg-auth"]!.permanentRejections).toBe(0)
 		})
 
+		it.each(["internal_error", "rate_limited"])("a %s answer does NOT count toward the drop bound", async serverCode => {
+			const sync = await createSync()
+
+			chatsState.inflightMessages = {
+				"chat-1": {
+					chat: mockChat("chat-1"),
+					messages: [mockMessage("msg-fault", "during a server fault", 1000)]
+				}
+			}
+
+			mockSendMessage.mockRejectedValue(asSdkError(new Error("server"), ErrorKind.Server, serverCode))
+
+			for (let attempt = 0; attempt < MAX_NON_RETRYABLE_REJECTIONS + 2; attempt++) {
+				sync.syncNow()
+
+				await new Promise(resolve => setTimeout(resolve, 0))
+			}
+
+			expect(chatsState.inflightMessages["chat-1"]!.messages).toHaveLength(1)
+			expect(chatsState.inflightErrors["msg-fault"]!.permanentRejections).toBe(0)
+
+			sync.cancel()
+		})
+
 		it("non-SDK errors do NOT count toward the drop bound", async () => {
 			const sync = await createSync()
 
@@ -1180,6 +1486,216 @@ describe("Sync (Chats)", () => {
 
 			expect(chatsState.inflightErrors["msg-1"]!.permanentRejections).toBe(1)
 			expect(chatsState.inflightMessages["chat-1"]!.messages).toHaveLength(1)
+		})
+	})
+
+	describe("resending after a failed send (backoff timer)", () => {
+		const appState = AppState as { currentState: string }
+		let sync: Sync
+
+		beforeEach(async () => {
+			sync = await createSync()
+			vi.useFakeTimers()
+			chatsState.inflightMessages = {
+				"chat-1": {
+					chat: mockChat("chat-1"),
+					messages: [mockMessage("msg-1", "first", 1000), mockMessage("msg-2", "second", 2000)]
+				}
+			}
+		})
+
+		afterEach(() => {
+			sync.cancel()
+			vi.useRealTimers()
+			appState.currentState = "active"
+			onlineManager.setOnline(true)
+		})
+
+		async function pass(): Promise<void> {
+			sync.syncNow()
+			await vi.advanceTimersByTimeAsync(0)
+		}
+
+		it("waits 30s, 2m, then every 10m between passes, on one timer", async () => {
+			mockSendMessage.mockRejectedValue(new Error("network"))
+
+			await pass()
+
+			let sends = 1
+
+			for (const wait of [30_000, 120_000, 600_000, 600_000]) {
+				expect(mockSendMessage).toHaveBeenCalledTimes(sends)
+				expect(vi.getTimerCount()).toBe(1)
+
+				await vi.advanceTimersByTimeAsync(wait - 1)
+				expect(mockSendMessage).toHaveBeenCalledTimes(sends)
+
+				await vi.advanceTimersByTimeAsync(1)
+				sends++
+			}
+
+			expect(mockSendMessage).toHaveBeenCalledTimes(sends)
+		})
+
+		it("sends what waited behind the failed message, in order, then stops", async () => {
+			mockSendMessage.mockRejectedValueOnce(new Error("network"))
+
+			await pass()
+			await vi.advanceTimersByTimeAsync(30_000)
+
+			expect(mockSendMessage.mock.calls.map(([args]) => (args as { message: string }).message)).toEqual(["first", "first", "second"])
+			expect(chatsState.inflightMessages["chat-1"]).toBeUndefined()
+			expect(vi.getTimerCount()).toBe(0)
+		})
+
+		it("drops a rejected head by itself, so the messages behind it are not held for long", async () => {
+			mockSendMessage.mockImplementation(async ({ message, chat }: { message: string; chat: { uuid: string } }) => {
+				if (message === "first") {
+					throw asSdkError(new Error("forbidden"), ErrorKind.Server)
+				}
+
+				return { chat, message: { inner: { uuid: "x" } } }
+			})
+
+			await pass()
+			await vi.advanceTimersByTimeAsync(30_000 + 120_000)
+
+			expect(chatsState.inflightMessages["chat-1"]).toBeUndefined()
+			expect(chatsState.inflightErrors["msg-1"]).toBeDefined()
+			expect(vi.getTimerCount()).toBe(0)
+		})
+
+		it("goes back to 30s once any send lands", async () => {
+			mockSendMessage.mockImplementation(async ({ message, chat }: { message: string; chat: { uuid: string } }) => {
+				if (message === "first") {
+					throw new Error("network")
+				}
+
+				return { chat, message: { inner: { uuid: "x" } } }
+			})
+
+			await pass()
+			await vi.advanceTimersByTimeAsync(30_000)
+
+			// Now at 2m. Another chat's send lands meanwhile.
+			chatsState.inflightMessages = {
+				...chatsState.inflightMessages,
+				"chat-2": {
+					chat: mockChat("chat-2"),
+					messages: [mockMessage("msg-3", "other", 1000)]
+				}
+			}
+			await pass()
+			mockSendMessage.mockClear()
+
+			await vi.advanceTimersByTimeAsync(30_000)
+
+			expect(mockSendMessage).toHaveBeenCalledTimes(1)
+		})
+
+		it("sets no timer when every send landed, or the failed message was removed", async () => {
+			await pass()
+			expect(vi.getTimerCount()).toBe(0)
+
+			chatsState.inflightMessages = {
+				"chat-1": {
+					chat: mockChat("chat-1"),
+					messages: [mockMessage("msg-1", "removed", 1000)]
+				}
+			}
+			mockSendMessage.mockImplementation(async () => {
+				chatsState.inflightMessages = {}
+
+				throw new Error("network")
+			})
+
+			await pass()
+			expect(vi.getTimerCount()).toBe(0)
+		})
+
+		it("never runs in the background or offline", async () => {
+			mockSendMessage.mockRejectedValue(new Error("network"))
+
+			await pass()
+			appState.currentState = "background"
+			await vi.advanceTimersByTimeAsync(30_000)
+			expect(mockSendMessage).toHaveBeenCalledTimes(1)
+
+			// A pass run from the background schedules nothing.
+			await pass()
+			expect(vi.getTimerCount()).toBe(0)
+
+			appState.currentState = "active"
+			await pass()
+			expect(vi.getTimerCount()).toBe(1)
+			mockSendMessage.mockClear()
+
+			onlineManager.setOnline(false)
+			await vi.advanceTimersByTimeAsync(600_000)
+			expect(mockSendMessage).not.toHaveBeenCalled()
+			expect(vi.getTimerCount()).toBe(0)
+		})
+
+		it("is cleared on logout", async () => {
+			mockSendMessage.mockRejectedValue(new Error("network"))
+
+			await pass()
+			expect(vi.getTimerCount()).toBe(1)
+
+			sync.cancel()
+			expect(vi.getTimerCount()).toBe(0)
+
+			await vi.advanceTimersByTimeAsync(600_000)
+			expect(mockSendMessage).toHaveBeenCalledTimes(1)
+		})
+
+		it("is cleared when the app goes to the background or offline, and when the sync host unmounts", async () => {
+			vi.useRealTimers()
+
+			let changeAppState: (state: string) => void = () => {}
+			const addEventListener = vi.spyOn(AppState, "addEventListener").mockImplementation(((_type: string, handler: (state: string) => void) => {
+				changeAppState = state => {
+					appState.currentState = state
+					handler(state)
+				}
+
+				return { remove: () => {} }
+			}) as unknown as typeof AppState.addEventListener)
+
+			try {
+				const host = render(React.createElement(SyncHost))
+
+				await (singletonSync as unknown as { initPromise: Promise<void> }).initPromise
+				vi.useFakeTimers()
+				mockSendMessage.mockRejectedValue(new Error("network"))
+
+				singletonSync.syncNow()
+				await vi.advanceTimersByTimeAsync(0)
+				expect(vi.getTimerCount()).toBe(1)
+
+				changeAppState("background")
+				await vi.advanceTimersByTimeAsync(0)
+				expect(vi.getTimerCount()).toBe(0)
+
+				changeAppState("active")
+				await vi.advanceTimersByTimeAsync(0)
+				expect(vi.getTimerCount()).toBe(1)
+
+				onlineManager.setOnline(false)
+				expect(vi.getTimerCount()).toBe(0)
+
+				onlineManager.setOnline(true)
+				singletonSync.syncNow()
+				await vi.advanceTimersByTimeAsync(0)
+				expect(vi.getTimerCount()).toBe(1)
+
+				host.unmount()
+				expect(vi.getTimerCount()).toBe(0)
+
+				singletonSync.cancel()
+			} finally {
+				addEventListener.mockRestore()
+			}
 		})
 	})
 })

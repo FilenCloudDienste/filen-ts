@@ -3,6 +3,7 @@ import {
 	run,
 	createExecutableTimeout,
 	MAX_NON_RETRYABLE_REJECTIONS,
+	resendDelay,
 	hashNoteContent,
 	mergeInflight,
 	newestEntry,
@@ -37,12 +38,9 @@ function newestEntryOnBase(noteUuid: string, base: string): InflightContent[stri
 	return newest?.baseContentHash === base ? newest : undefined
 }
 
-// Waits between re-drives of a failed push: 30s, 2m, then every 10m.
-export const PUSH_RETRY_DELAYS_MS = [30_000, 120_000, 600_000] as const
-
 export class Sync extends OutboxSync<InflightContent> {
 	private syncTimeout: ReturnType<typeof createExecutableTimeout> | null = null
-	// Per-note count of CONSECUTIVE non-network, non-auth SDK rejections. Transient (in
+	// Per-note count of the rejections isPermanentSdkRejection counts. Transient (in
 	// memory only — never persisted to disk), reset on any successful sync or when the note's
 	// inflight is dropped/drained. Bounds the permanent-rejection drop so a one-off `Server` error never loses
 	// the first edit, while a genuine permission rejection still un-wedges after N attempts.
@@ -63,7 +61,7 @@ export class Sync extends OutboxSync<InflightContent> {
 	// for the next keystroke, foreground or reconnect. A rejection counted toward the drop bound is not.
 	private readonly failed: Set<string> = new Set<string>()
 	private retryTimer: ReturnType<typeof setTimeout> | null = null
-	// Which of PUSH_RETRY_DELAYS_MS the next re-drive waits; back to the first after any push lands.
+	// The step of resendDelay the next re-drive waits; back to the first after any push lands.
 	private retryStep = 0
 	private pushLanded = false
 
@@ -115,8 +113,6 @@ export class Sync extends OutboxSync<InflightContent> {
 			return
 		}
 
-		const delay = PUSH_RETRY_DELAYS_MS[Math.min(this.retryStep, PUSH_RETRY_DELAYS_MS.length - 1)] ?? 600_000
-
 		this.retryTimer = setTimeout(() => {
 			this.retryTimer = null
 
@@ -129,12 +125,13 @@ export class Sync extends OutboxSync<InflightContent> {
 			this.retryStep++
 			// The normal mutexed pass (a pending debounce runs now instead): never a second push of a note.
 			this.executeNow()
-		}, delay)
+		}, resendDelay(this.retryStep))
 	}
 
-	// Drops a note's unsynced edits outside a sync pass (remote-edit reload, restoreFromHistory) so no pass
-	// pushes them over the version being loaded. Resets its strike count too — no pass sees the empty
-	// state to clear it, so the next editing session would otherwise drop a fresh edit after one failure.
+	// Drops a note's unsynced edits outside a sync pass (remote-edit reload, restoreFromHistory, delete) so no
+	// pass pushes them over the version being loaded, or to a note that is gone. Resets its strike count
+	// too — no pass sees the empty state to clear it, so the next editing session would otherwise drop a
+	// fresh edit after one failure.
 	public async discardInflight(noteUuid: string): Promise<boolean> {
 		useNotesInflightStore.getState().setInflightContent(prev => {
 			const updated = {
@@ -521,23 +518,20 @@ export class Sync extends OutboxSync<InflightContent> {
 			// stayed true — permanently DISABLING the note's content query
 			// (`enabled: !hasInflightContent`) and wedging the editor.
 			//
-			// Data-loss fix: the previous drop fired on ANY non-network SDK
-			// error, so a TRANSIENT `Server` (the catch-all for non-`internal_error`
-			// API errors) or an `Unauthenticated` (re-auth-recoverable, e.g. right
-			// after a password change) silently destroyed a real edit on a WRITABLE
-			// note. The SDK exposes only `kind()`/`message()` (no permission code),
-			// so we cannot positively identify a permission rejection — `Server` is
-			// the only signal and it is a catch-all. We therefore:
+			// But a first rejection is no proof of a permanent one: most API errors come back as the kind
+			// `Server`, whatever they are about, so one must not destroy a real edit on a WRITABLE note.
+			// isPermanentSdkRejection decides, by kind and by the server's code. We therefore:
 			//   1. KEEP-for-retry on a network-class error (re-throw, existing path).
 			//   2. KEEP-for-retry on an `Unauthenticated` error (re-throw — it resolves
 			//      once the session refreshes; never count it toward the drop bound).
-			//   3. For any OTHER non-network SDK error (incl. the `Server` catch-all),
-			//      BOUND the drop: increment a per-note consecutive-rejection counter
-			//      and only drop once it reaches MAX_NON_RETRYABLE_REJECTIONS. A
-			//      one-off transient error keeps the edit (re-throw to retry); a
-			//      genuine read-only/permission rejection still un-wedges the query
-			//      after N attempts.
-			//   4. Any non-SDK error (e.g. abort) is re-thrown unchanged.
+			//   3. KEEP-for-retry on a server fault or rate limit (re-throw — it says nothing
+			//      about the note; never counted either).
+			//   4. For any OTHER SDK error, BOUND the drop: increment a per-note
+			//      consecutive-rejection counter and only drop once it reaches
+			//      MAX_NON_RETRYABLE_REJECTIONS. A one-off error keeps the edit (re-throw to
+			//      retry); a genuine read-only/permission rejection still un-wedges the
+			//      query after N attempts.
+			//   5. Any non-SDK error (e.g. abort) is re-thrown unchanged.
 			if (!isPermanentSdkRejection(e)) {
 				// Re-driven on the backoff timer; an aborted pass (logout) is not a failure.
 				if (!signal.aborted) {
@@ -583,6 +577,20 @@ export class Sync extends OutboxSync<InflightContent> {
 				rejections,
 				error: e
 			})
+
+			// Never silent: the edit is queued nowhere any more, and nothing else marks the note as unsaved. An
+			// aborted pass (logout) stays silent.
+			if (!signal.aborted) {
+				const message = i18n.t("note_edit_not_synced", {
+					name: noteDisplayTitle(liveNote)
+				})
+
+				void whenUnlockedForeground().then(() => {
+					if (!signal.aborted) {
+						alerts.error(message)
+					}
+				})
+			}
 
 			return
 		}

@@ -68,7 +68,8 @@ vi.mock("@/features/notes/queries/useNotesTags.query", () => ({
 // react/native deps that crash in node env, so stub it.
 vi.mock("@/features/notes/components/sync", () => ({
 	sync: {
-		flushToDisk: vi.fn().mockResolvedValue(undefined)
+		flushToDisk: vi.fn().mockResolvedValue(undefined),
+		discardInflight: vi.fn().mockResolvedValue(true)
 	}
 }))
 

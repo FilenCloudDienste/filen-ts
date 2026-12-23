@@ -45,6 +45,13 @@ describe("TLS verification error mapping", () => {
 	it("keeps an outbox entry that failed certificate verification for retry", () => {
 		expect(isPermanentSdkRejection(asSdkError(new Error("tls"), "TlsVerification"))).toBe(false)
 	})
+
+	it("a server fault or rate limit is no rejection of the item, any other server code is", () => {
+		expect(isPermanentSdkRejection(asSdkError(new Error("fault"), "Server", "internal_error"))).toBe(false)
+		expect(isPermanentSdkRejection(asSdkError(new Error("limited"), "Server", "rate_limited"))).toBe(false)
+		expect(isPermanentSdkRejection(asSdkError(new Error("gone"), "Server", "note_not_found"))).toBe(true)
+		expect(isPermanentSdkRejection(asSdkError(new Error("no code"), "Server"))).toBe(true)
+	})
 })
 
 describe("ConnectionTrust", () => {

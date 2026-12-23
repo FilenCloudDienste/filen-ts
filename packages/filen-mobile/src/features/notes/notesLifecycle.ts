@@ -154,4 +154,8 @@ export async function deleteNote({ note, signal }: { note: Note; signal?: AbortS
 	)
 
 	dropNoteLocally(note.uuid, { deferListRemoval: true })
+
+	// Otherwise passes would push the note's queued edits until the server rejected them often enough, and
+	// then report them as not saved.
+	await sync.discardInflight(note.uuid)
 }

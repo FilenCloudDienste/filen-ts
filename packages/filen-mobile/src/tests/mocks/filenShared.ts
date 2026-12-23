@@ -115,6 +115,7 @@ export const {
 	isTlsVerificationErrorKind,
 	TLS_VERIFICATION_ERROR_KIND,
 	MAX_NON_RETRYABLE_REJECTIONS,
+	resendDelay,
 	createTypingSender,
 	DOT_FILEN_DIR_NAME,
 	DOT_FILEN_SUBDIRS,

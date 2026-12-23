@@ -99,6 +99,8 @@ export const notes = {
 	// ── In-flight content sync (note/content + sync) ──────────────────────────
 	/** Toast after a queued local edit was synced OVER newer remote changes — the buried version stays in the note's history. {{name}} is the note title */
 	note_overwrote_newer_remote_changes: "\"{{name}}\" had newer changes — the previous version is in the note's history",
+	/** Error banner when the server kept rejecting a queued edit and the app gave up on it — the edit is lost once it is off the screen. Shows wherever the user is, also when the note is not open. {{name}} is the note title */
+	note_edit_not_synced: "Your latest changes to \"{{name}}\" couldn't be saved. If you still see them in the note, copy them now.",
 	/** Error banner when a typed edit could not be persisted to device storage (it survives in memory only until synced) */
 	note_edit_not_saved_to_device: "Your edit could not be saved on this device. Keep the app open until it has synced.",
 	/** Shown in place of the editor when a note's content isn't cached and can't be fetched offline — read-only so an empty seed can't overwrite the real note */

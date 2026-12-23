@@ -133,13 +133,8 @@ class Chats {
 			})
 		}
 
-		// Post-commit housekeeping is best-effort — a rejection here must NOT bubble, or the
-		// committed message would be retried and duplicated.
-		await this.markAsRead({
-			chat,
-			signal
-		}).catch(() => {})
-
+		// Marking the chat read is the caller's (sync.tsx), once the committed message is off the persisted
+		// queue: awaited here, an app killed during those round trips would send the message again.
 		return {
 			chat,
 			message: lastMessage
@@ -423,8 +418,14 @@ class Chats {
 			)
 		).map(wrapChat)
 
+		// Each returned chat is the one passed in with its focus time moved, so only that is taken: a message
+		// that landed during the call stays the row's lastMessage.
+		const cachedChats = chatsQueryGet()
+
 		for (const chat of chats) {
-			replaceChatInCache(chat)
+			const cached = cachedChats?.find(c => c.uuid === chat.uuid)
+
+			replaceChatInCache(cached ? { ...cached, lastFocus: chat.lastFocus } : chat)
 		}
 
 		return chats

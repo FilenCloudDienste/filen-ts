@@ -1,7 +1,7 @@
 /**
  * The slice of @filen/sdk-rs the real src/lib/sdkErrors.ts classifiers touch, so they run end-to-end
  * instead of a stubbed verdict. By default no value is an SDK error (hasInner → false); asSdkError
- * marks a thrown value as a FilenSdkError of a chosen kind. Clear sdkErrorState.innerOf in beforeEach.
+ * marks a thrown value as a FilenSdkError of a chosen kind (and server code). Clear sdkErrorState.innerOf in beforeEach.
  *
  * Usage:
  *   vi.mock("@filen/sdk-rs", async () => {
@@ -24,7 +24,7 @@ export const ErrorKind = {
 } as const
 
 export const sdkErrorState = {
-	innerOf: new Map<unknown, { kind: () => string; message: () => string }>()
+	innerOf: new Map<unknown, { kind: () => string; message: () => string; serverCode: () => string | undefined }>()
 }
 
 export class FilenSdkError {
@@ -37,10 +37,11 @@ export class FilenSdkError {
 	}
 }
 
-export function asSdkError<E>(error: E, kind: string): E {
+export function asSdkError<E>(error: E, kind: string, serverCode?: string): E {
 	sdkErrorState.innerOf.set(error, {
 		kind: () => kind,
-		message: () => `mock ${kind}`
+		message: () => `mock ${kind}`,
+		serverCode: () => serverCode
 	})
 
 	return error

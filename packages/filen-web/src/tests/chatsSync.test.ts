@@ -26,6 +26,7 @@ import { chatMessagesQueryGet } from "@/features/chats/queries/chatMessages"
 import { chatsQueryGet, chatsQueryUpdate, chatsQueryUpsert } from "@/features/chats/queries/chats"
 import {
 	useChatsInflightStore,
+	dequeueInflightMessage,
 	type ChatMessageWithInflightId,
 	type InflightChatMessageError,
 	type InflightChatMessageErrors,
@@ -420,6 +421,23 @@ describe("failed transition — 3 strikes drops from the queue but KEEPS the err
 		expect(queue()["chat-a-a-a"]?.messages).toHaveLength(1)
 		expect(useChatsInflightStore.getState().inflightErrors["inf-1-1-1"]?.permanentRejections).toBe(0)
 	})
+
+	it.each(["internal_error", "rate_limited"])(
+		"keeps a send the server answered with %s queued, never counted toward the drop",
+		async serverCode => {
+			sendChatMessage.mockRejectedValue({ ...sdkError("Server"), serverCode })
+			seed("chat-a-a-a", [optimistic("chat-a-a-a", "inf-1-1-1", 1n, "hi")])
+
+			for (let pass = 0; pass < 5; pass += 1) {
+				sync.syncNow()
+				await tick()
+				await tick()
+			}
+
+			expect(queue()["chat-a-a-a"]?.messages).toHaveLength(1)
+			expect(useChatsInflightStore.getState().inflightErrors["inf-1-1-1"]?.permanentRejections).toBe(0)
+		}
+	)
 })
 
 describe("retry / remove of a failed send", () => {
@@ -470,6 +488,74 @@ describe("retry / remove of a failed send", () => {
 		expect(useChatsInflightStore.getState().inflightErrors).toEqual({})
 		const cached = chatMessagesQueryGet("chat-b-b-b") ?? []
 		expect(message ? cached.some(m => m.uuid === message.uuid) : false).toBe(false)
+	})
+
+	it("removing the send a chat stopped at sends the ones behind it at once", async () => {
+		sendChatMessage.mockRejectedValue(sdkError("Reqwest"))
+
+		const first = optimistic("chat-a-a-a", "inf-1-1-1", 1n, "first")
+
+		seed("chat-a-a-a", [first, optimistic("chat-a-a-a", "inf-2-2-2", 2n, "second")])
+		sync.syncNow()
+		await tick()
+		await tick()
+
+		expect(sendChatMessage.mock.calls.map(call => call[1])).toEqual(["first"])
+
+		sendChatMessage.mockImplementation((chat: Chat) =>
+			Promise.resolve({ ...chat, lastMessage: confirmedMessage(chat.uuid, "srv-2-2-2") })
+		)
+
+		await removeInflightMessage({ chat: outboxChat("chat-a-a-a"), message: first })
+		await tick()
+		await tick()
+
+		expect(sendChatMessage.mock.calls.map(call => call[1])).toEqual(["first", "second"])
+		expect(queue()["chat-a-a-a"]).toBeUndefined()
+	})
+})
+
+describe("a send removed while a pass runs", () => {
+	it("leaves no failed send behind when it then fails, and the ones behind it go out", async () => {
+		let failSend: (() => void) | undefined
+		const first = optimistic("chat-a-a-a", "inf-1-1-1", 1n, "first")
+
+		sendChatMessage.mockImplementationOnce(
+			() =>
+				new Promise((_resolve, reject) => {
+					failSend = () => {
+						reject(new Error("network"))
+					}
+				})
+		)
+		seed("chat-a-a-a", [first, optimistic("chat-a-a-a", "inf-2-2-2", 2n, "second")])
+		sync.syncNow()
+		await tick()
+
+		dequeueInflightMessage("chat-a-a-a", first.inflightId)
+		failSend?.()
+		await tick()
+		await tick()
+
+		expect(useChatsInflightStore.getState().inflightErrors).toEqual({})
+		expect(sendChatMessage.mock.calls.map(call => call[1])).toEqual(["first", "second"])
+		expect(queue()["chat-a-a-a"]).toBeUndefined()
+	})
+
+	it("is not sent when it was removed before its turn", async () => {
+		const second = optimistic("chat-a-a-a", "inf-2-2-2", 2n, "second")
+
+		sendChatMessage.mockImplementationOnce((chat: Chat) => {
+			dequeueInflightMessage("chat-a-a-a", second.inflightId)
+
+			return Promise.resolve({ ...chat, lastMessage: confirmedMessage(chat.uuid, "srv-1-1-1") })
+		})
+		seed("chat-a-a-a", [optimistic("chat-a-a-a", "inf-1-1-1", 1n, "first"), second])
+		sync.syncNow()
+		await tick()
+		await tick()
+
+		expect(sendChatMessage.mock.calls.map(call => call[1])).toEqual(["first"])
 	})
 })
 
@@ -886,6 +972,24 @@ describe("a chat the pass cannot resolve", () => {
 		expect(sendChatMessage.mock.calls.map(call => call[1])).toEqual(["m1", "m2"])
 		expect(queue()["chat-c-c-c"]).toBeUndefined()
 		expect(useChatsInflightStore.getState().inflightErrors["inf-1-1-1"]).toBeUndefined()
+	})
+
+	it("shows no failed send that was removed while the chat was being read", async () => {
+		vi.useFakeTimers()
+
+		const only = optimistic("chat-a-a-a", "inf-1-1-1", 1n, "hi")
+
+		getChat.mockImplementationOnce(() => {
+			dequeueInflightMessage("chat-a-a-a", only.inflightId)
+
+			return Promise.reject(new Error("network"))
+		})
+		seed("chat-a-a-a", [only])
+		sync.syncNow()
+		await vi.advanceTimersByTimeAsync(0)
+
+		expect(getChat).toHaveBeenCalledTimes(1)
+		expect(useChatsInflightStore.getState().inflightErrors).toEqual({})
 	})
 
 	it("retries a chat getChat found missing while the list has not loaded", async () => {

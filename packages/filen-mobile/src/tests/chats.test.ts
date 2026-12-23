@@ -1021,8 +1021,6 @@ describe("chats.sendMessage", () => {
 		const updatedChat = { ...chat, key: "some-key", lastMessage: sdkLastMessage }
 
 		mockSdkClient.sendChatMessage.mockResolvedValueOnce(updatedChat)
-		mockSdkClient.updateLastChatFocusTimesNow.mockResolvedValueOnce([updatedChat])
-		mockSdkClient.markChatRead.mockResolvedValueOnce(undefined)
 
 		await chats.sendMessage({ chat, message: "hi", inflightId: "inflight-1" })
 
@@ -1044,8 +1042,6 @@ describe("chats.sendMessage", () => {
 		const sdkChat = { ...chat, key: "some-key", lastMessage: sdkLastMessage }
 
 		mockSdkClient.sendChatMessage.mockResolvedValueOnce(sdkChat)
-		mockSdkClient.updateLastChatFocusTimesNow.mockResolvedValueOnce([sdkChat])
-		mockSdkClient.markChatRead.mockResolvedValueOnce(undefined)
 
 		const result = await chats.sendMessage({ chat, message: "hello world", inflightId: "inflight-2" })
 
@@ -1055,63 +1051,20 @@ describe("chats.sendMessage", () => {
 		expect(result.message?.undecryptable).toBe(false)
 	})
 
-	// Idempotent send. sendChatMessage is the single commit boundary; post-commit housekeeping
-	// (updateLastChatFocusTimesNow / markChatRead) is best-effort and must NOT re-throw, otherwise the
-	// inflight retry path would re-send the already-committed message and create a peer-visible duplicate.
-	it("does NOT throw when updateLastChatFocusTimesNow rejects after a committed send (best-effort housekeeping)", async () => {
+	// The sync dequeues a committed message before it marks the chat read, so the send itself must not wait on either call.
+	it("makes no mark-read request of its own", async () => {
 		const chat = makeChat({ uuid: "chat-send3" })
-		const sdkLastMessage = {
-			chat: "chat-send3",
-			inner: { uuid: "msg-commit-1", message: "committed", senderId: 1n, senderEmail: "test@test.com", senderNickName: undefined },
-			embedDisabled: false,
-			edited: false,
-			editedTimestamp: 0n,
-			sentTimestamp: 0n,
-			replyTo: undefined
-		}
-		const sdkChat = { ...chat, key: "some-key", lastMessage: sdkLastMessage }
 
-		mockSdkClient.sendChatMessage.mockResolvedValueOnce(sdkChat)
-		// Housekeeping rejects AFTER the commit — must be swallowed, not bubbled.
-		mockSdkClient.updateLastChatFocusTimesNow.mockRejectedValueOnce(new Error("focus-times network error"))
-		mockSdkClient.markChatRead.mockResolvedValueOnce(undefined)
+		mockSdkClient.sendChatMessage.mockResolvedValueOnce({ ...chat, key: "some-key", lastMessage: undefined })
 
-		const result = await chats.sendMessage({ chat, message: "committed", inflightId: "inf-3" })
+		await chats.sendMessage({ chat, message: "committed", inflightId: "inf-3" })
 
-		// The send resolved with the committed message — the inflight retry path will therefore
-		// remove it from the queue (no re-send / no duplicate).
-		expect(result.message).not.toBeNull()
-		expect(result.message?.inner.uuid).toBe("msg-commit-1")
-		// The optimistic copy was reconciled into the messages cache exactly once on the commit.
-		expect(mockChatMessagesQueryUpdate).toHaveBeenCalled()
+		expect(mockSdkClient.updateLastChatFocusTimesNow).not.toHaveBeenCalled()
+		expect(mockSdkClient.markChatRead).not.toHaveBeenCalled()
 	})
 
-	it("does NOT throw when markChatRead rejects after a committed send (best-effort housekeeping)", async () => {
-		const chat = makeChat({ uuid: "chat-send4" })
-		const sdkLastMessage = {
-			chat: "chat-send4",
-			inner: { uuid: "msg-commit-2", message: "committed2", senderId: 1n, senderEmail: "test@test.com", senderNickName: undefined },
-			embedDisabled: false,
-			edited: false,
-			editedTimestamp: 0n,
-			sentTimestamp: 0n,
-			replyTo: undefined
-		}
-		const sdkChat = { ...chat, key: "some-key", lastMessage: sdkLastMessage }
-
-		mockSdkClient.sendChatMessage.mockResolvedValueOnce(sdkChat)
-		mockSdkClient.updateLastChatFocusTimesNow.mockResolvedValueOnce([sdkChat])
-		mockSdkClient.markChatRead.mockRejectedValueOnce(new Error("mark-read network error"))
-
-		const result = await chats.sendMessage({ chat, message: "committed2", inflightId: "inf-4" })
-
-		expect(result.message).not.toBeNull()
-		expect(result.message?.inner.uuid).toBe("msg-commit-2")
-	})
-
-	it("reconciles the messages cache exactly once on the commit, before housekeeping resolves", async () => {
-		// Asserts the commit-boundary reconcile (drop optimistic inflight copy + append committed
-		// message) happens off the chat returned by sendChatMessage, not after the focus/mark-read steps.
+	it("reconciles the messages cache off the committed chat", async () => {
+		// Drop the optimistic inflight copy + append the committed message.
 		const chat = makeChat({ uuid: "chat-send-reconcile" })
 		const sdkLastMessage = {
 			chat: "chat-send-reconcile",
@@ -1125,9 +1078,6 @@ describe("chats.sendMessage", () => {
 		const sdkChat = { ...chat, key: "some-key", lastMessage: sdkLastMessage }
 
 		mockSdkClient.sendChatMessage.mockResolvedValueOnce(sdkChat)
-		// Housekeeping rejects to prove the reconcile already happened independently of it.
-		mockSdkClient.updateLastChatFocusTimesNow.mockRejectedValueOnce(new Error("boom"))
-		mockSdkClient.markChatRead.mockRejectedValueOnce(new Error("boom"))
 
 		await chats.sendMessage({ chat, message: "reconcile", inflightId: "inf-reconcile" })
 
@@ -1166,8 +1116,6 @@ describe("chats.sendMessage", () => {
 		const sdkChat = { ...chat, key: "some-key", lastMessage: sdkLastMessage }
 
 		mockSdkClient.sendChatMessage.mockResolvedValueOnce(sdkChat)
-		mockSdkClient.updateLastChatFocusTimesNow.mockResolvedValueOnce([sdkChat])
-		mockSdkClient.markChatRead.mockResolvedValueOnce(undefined)
 
 		await chats.sendMessage({ chat, message: "text", inflightId })
 
@@ -1297,6 +1245,18 @@ describe("chats.updateLastFocusTimesNow", () => {
 		expect(mockReplaceChatInCache).toHaveBeenCalledTimes(2)
 		expect(mockReplaceChatInCache).toHaveBeenNthCalledWith(1, result[0])
 		expect(mockReplaceChatInCache).toHaveBeenNthCalledWith(2, result[1])
+	})
+
+	it("a late answer moves only the focus time: a newer lastMessage that landed meanwhile stays", async () => {
+		const sent = makeChat({ uuid: "focus-late", lastMessage: makeChatMessage({ inner: { uuid: "older" } }) })
+		const cached = { ...sent, lastMessage: makeChatMessage({ inner: { uuid: "newer" } }), muted: true }
+
+		mockChatsQueryGet.mockReturnValueOnce([cached])
+		mockSdkClient.updateLastChatFocusTimesNow.mockResolvedValueOnce([{ ...sent, key: "some-key", lastFocus: 5000n }])
+
+		await chats.updateLastFocusTimesNow({ chats: [sent] })
+
+		expect(mockReplaceChatInCache).toHaveBeenCalledExactlyOnceWith({ ...cached, lastFocus: 5000n })
 	})
 })
 

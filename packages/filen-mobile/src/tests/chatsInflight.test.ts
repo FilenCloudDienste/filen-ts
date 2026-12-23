@@ -380,5 +380,48 @@ describe("chatsInflight", () => {
 			expect(mockChatMessagesQueryUpdate).toHaveBeenCalledTimes(1)
 			expect(mockFlushToDisk).toHaveBeenCalledTimes(1)
 		})
+
+		it("kicks a sync pass for the messages that waited behind the removed one", async () => {
+			const chat = mockChat("chat-1")
+			const queued = mockMessage("msg-1", "chat-1")
+
+			chatsState.inflightMessages = {
+				"chat-1": { chat, messages: [queued, mockMessage("msg-other", "chat-1")] }
+			}
+
+			await removeInflightMessage({ chat, message: queued })
+
+			expect(mockSyncNow).toHaveBeenCalledTimes(1)
+			expect(mockSyncNow.mock.invocationCallOrder[0]).toBeGreaterThan(mockFlushToDisk.mock.invocationCallOrder[0]!)
+		})
+
+		it("kicks no sync pass when the chat has nothing left to send", async () => {
+			const chat = mockChat("chat-1")
+			const queued = mockMessage("msg-1", "chat-1")
+
+			chatsState.inflightMessages = {
+				"chat-1": { chat, messages: [queued] },
+				"chat-2": { chat: mockChat("chat-2"), messages: [mockMessage("msg-2", "chat-2")] }
+			}
+
+			await removeInflightMessage({ chat, message: queued })
+
+			expect(mockSyncNow).not.toHaveBeenCalled()
+		})
+
+		it("kicks no sync pass when the removed message was already dropped from the queue: it held nothing up", async () => {
+			const chat = mockChat("chat-1")
+
+			chatsState.inflightMessages = {
+				"chat-1": { chat, messages: [mockMessage("msg-other", "chat-1")] }
+			}
+			chatsState.inflightErrors = {
+				"msg-1": mockErrorEntry("msg-1", "chat-1")
+			}
+
+			await removeInflightMessage({ chat, message: mockMessage("msg-1", "chat-1") })
+
+			expect(mockSyncNow).not.toHaveBeenCalled()
+		})
 	})
 })

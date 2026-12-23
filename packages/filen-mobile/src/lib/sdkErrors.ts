@@ -28,7 +28,8 @@ export function isPermanentSdkRejection(error: unknown): boolean {
 
 	return isPermanentRejection({
 		hasSdkError: unwrapped !== null,
-		kind: unwrapped !== null ? ErrorKind[unwrapped.kind()] : undefined
+		kind: unwrapped !== null ? ErrorKind[unwrapped.kind()] : undefined,
+		serverCode: unwrapped?.serverCode()
 	})
 }
 

@@ -95,8 +95,12 @@ export async function retryInflightMessage({ chat, message }: { chat: Chat; mess
 
 // "Remove": discards a failed send entirely — drops it from the queue, its error/strike
 // entry, the optimistic copy in the messages query cache (so the bubble disappears immediately
-// instead of lingering until the next refetch) and persists the queue. Silent — callers own UX.
+// instead of lingering until the next refetch), persists the queue and sends what waited behind it.
+// Silent — callers own UX.
 export async function removeInflightMessage({ chat, message }: { chat: Chat; message: ChatMessageWithInflightId }): Promise<void> {
+	const wasQueued =
+		useChatsStore.getState().inflightMessages[chat.uuid]?.messages.some(m => m.inflightId === message.inflightId) ?? false
+
 	useChatsStore.getState().dequeueInflightMessage(chat.uuid, message.inflightId)
 	useChatsStore.getState().clearInflightError(message.inflightId)
 
@@ -111,5 +115,10 @@ export async function removeInflightMessage({ chat, message }: { chat: Chat; mes
 
 	if (!removeFlushed) {
 		logger.warn("chats-inflight", "removeInflightMessage flush failed — removed message may re-appear", { inflightId: message.inflightId, chatUuid: chat.uuid })
+	}
+
+	// A chat stops at a failed message that stays queued: the ones behind it go out now, not on the resend timer.
+	if (wasQueued && (useChatsStore.getState().inflightMessages[chat.uuid]?.messages.length ?? 0) > 0) {
+		sync.syncNow()
 	}
 }
