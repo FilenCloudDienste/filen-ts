@@ -15,6 +15,7 @@ import { quillV2ToLegacyV1, RICH_TEXT_ALLOWED_TAGS, RICH_TEXT_ALLOWED_ATTR } fro
 import Quill from "quill"
 import DOMPurify from "dompurify"
 import QuillThemeCustomizer, { getThemeOptions } from "@/components/textEditor/richText/quillTheme"
+import { getQuillOptions } from "@/components/textEditor/richText/quillOptions"
 import type { TextEditorEvents, Colors, Font } from "@/components/textEditor"
 
 // How long after the last DOM `input` event the live document is mirrored to native (#67).
@@ -296,14 +297,7 @@ const RichTextEditorDom = ({
 			return
 		}
 
-		quillRef.current = new Quill(editorRef.current, {
-			modules: {
-				toolbar: false
-			},
-			placeholder,
-			theme: "snow",
-			readOnly: readOnly ?? false
-		})
+		quillRef.current = new Quill(editorRef.current, getQuillOptions({ placeholder, readOnly }))
 
 		// Gate propagation on Quill's own user-vs-programmatic discriminator
 		// (`source`), NOT a physical keydown. The old `didTypeRef` keydown gate dropped
