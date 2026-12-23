@@ -4,7 +4,6 @@ import type { DriveItem } from "@/types"
 import { unwrapParentUuid } from "@/lib/sdkUnwrap"
 import { itemFromModified } from "@/features/drive/driveModified"
 import {
-	driveItemsQueryUpdateGlobal,
 	driveItemsQueryUpdateRoot,
 	driveItemsQueryUpdateForNormalParent,
 	driveItemsQueryGet,
@@ -12,11 +11,13 @@ import {
 	driveItemsQueryRemoveDirectoryDescendantsFromRoots
 } from "@/features/drive/queries/useDriveItems.query"
 import socketCreateBatcher from "@/features/drive/socketCreateBatcher"
-import { driveItemVersionsQueryUpdate } from "@/features/drive/queries/useDriveItemVersions.query"
+import { driveItemVersionsQueryInvalidate, driveItemVersionsQueryReadCurrent } from "@/features/drive/queries/useDriveItemVersions.query"
+import { deselectFileVersion, dropFileVersion } from "@/features/drive/heldFileVersions"
+import { replaceSupersededVersion } from "@/features/drive/driveListingPatches"
 import { markDirectorySizesStale } from "@/features/drive/queries/useDirectorySize.query"
 import { upsertItem } from "@filen/shared"
-import useFileVersionsStore from "@/features/drive/store/useFileVersions.store"
 import cache from "@/lib/cache"
+import i18n from "@/lib/i18n"
 import events from "@/lib/events"
 import { forgetFoundTracks } from "@/features/audio/checkedTracks"
 
@@ -34,22 +35,18 @@ export async function deletePermanently({ item }: { item: DriveItem }) {
 		await authedSdkClient.deleteFilePermanently(item.data)
 	}
 
-	cache.forgetItem(item.data.uuid)
 	// A directory takes files with it that nothing names.
 	forgetFoundTracks(item.type === "file" ? item.data.uuid : undefined)
 	markDirectorySizesStale()
 
-	// Always remove from the trash listing — trash items carry `parent = Trash`
-	// sentinel, so unwrappedParentUuidPrevious is always null for them and the
-	// global block below never fires for this function's only real callers.
-	driveItemsQueryUpdateRoot("trash", prev => prev.filter(i => i.data.uuid !== item.data.uuid))
-
-	if (unwrappedParentUuidPrevious) {
-		driveItemsQueryUpdateGlobal({
-			parentUuid: unwrappedParentUuidPrevious,
-			updater: prev => prev.filter(i => i.data.uuid !== item.data.uuid)
-		})
-	}
+	// Always removed from the trash listing: trash items carry the `parent = Trash` sentinel, so
+	// unwrappedParentUuidPrevious is always null for this function's only real callers.
+	socketCreateBatcher.remove({
+		uuid: item.data.uuid,
+		parentUuid: unwrappedParentUuidPrevious,
+		trash: "remove",
+		forget: true
+	})
 
 	// Drop the item from an open preview showing it (permanently gone).
 	events.emit("driveItemRemoved", {
@@ -73,15 +70,15 @@ export async function trash({ item }: { item: DriveItem }) {
 	item = itemFromModified(modifiedItem)
 
 	markDirectorySizesStale()
-	// A queued create of this item must not land after the removal below.
-	socketCreateBatcher.flushNow()
 
-	if (unwrappedParentUuidPrevious) {
-		driveItemsQueryUpdateGlobal({
-			parentUuid: unwrappedParentUuidPrevious,
-			updater: prev => prev.filter(i => i.data.uuid !== item.data.uuid)
-		})
-	}
+	// Recents is intentionally not re-added here: the removal takes the item out of every listing, and the
+	// recents query refetches on mount (listRecents returns recent trashed items), so recents stays
+	// server-authoritative.
+	socketCreateBatcher.remove({
+		uuid: item.data.uuid,
+		parentUuid: unwrappedParentUuidPrevious,
+		trash: item
+	})
 
 	if (item.type === "directory") {
 		driveItemsQueryRemoveDirectoryFromPhotos({
@@ -90,11 +87,6 @@ export async function trash({ item }: { item: DriveItem }) {
 
 		driveItemsQueryRemoveDirectoryDescendantsFromRoots(item.data.uuid)
 	}
-
-	// Recents is intentionally not re-added here: the global update above already
-	// removed the item from every listing, and the recents query refetches on focus
-	// (listRecents returns recent trashed items), so recents stays server-authoritative.
-	driveItemsQueryUpdateRoot("trash", prev => [...prev.filter(i => i.data.uuid !== item.data.uuid), item])
 
 	// Drop the item from an open preview showing it (now lives in trash).
 	events.emit("driveItemRemoved", {
@@ -120,6 +112,8 @@ export async function restore({ item }: { item: DriveItem }) {
 	item = itemFromModified(modifiedItem)
 
 	markDirectorySizesStale()
+	// A queued removal of this item (its trash event) must not land after the insert below.
+	socketCreateBatcher.flushNow()
 
 	const unwrappedParentUuid = unwrapParentUuid(item.data.parent)
 
@@ -154,6 +148,7 @@ export async function emptyTrash() {
 	await authedSdkClient.emptyTrash()
 
 	forgetFoundTracks()
+	socketCreateBatcher.flushNow()
 
 	// Forget every previously-trashed item so cache.uuidToAnyDriveItem doesn't
 	// retain zombies. Read the trash listing before clearing it.
@@ -185,33 +180,47 @@ export async function restoreFileVersion({ item, version }: { item: DriveItem; v
 	const previousUuid = item.data.uuid
 
 	const { authedSdkClient } = await auth.getSdkClients()
-	const modifiedFile = await authedSdkClient.restoreFileVersion(item.data, version)
+
+	// Before the call, which can still fail once the restore has landed: a later delete of the selected
+	// versions would then take the live file with it.
+	deselectFileVersion(version.uuid)
+
+	const modifiedFile = await authedSdkClient.restoreFileVersion(item.data, version).catch((e: unknown) => {
+		driveItemVersionsQueryInvalidate({ uuid: previousUuid })
+
+		throw e
+	})
 
 	item = itemFromModified(modifiedFile)
 	markDirectorySizesStale()
+	// A queued removal of the version (from when an edit archived it) must not land after the insert below.
+	socketCreateBatcher.flushNow()
 
 	const unwrappedParentUuid = unwrapParentUuid(item.data.parent)
 
 	if (unwrappedParentUuid) {
+		replaceSupersededVersion({
+			previousUuid,
+			item,
+			parentUuid: unwrappedParentUuid
+		})
+
 		driveItemsQueryUpdateForNormalParent({
 			parentUuid: unwrappedParentUuid,
-			updater: prev => upsertItem(prev, item)
+			updater: prev => upsertItem(prev, item),
+			sharedOut: false
 		})
 	}
 
-	// Drop the now-promoted version from the versions list so the screen
-	// reflects the restore without a manual refetch. Keyed on `previousUuid`, NOT
+	// Drop the now-promoted version from the versions list. Keyed on `previousUuid`, NOT
 	// item.data.uuid: a version restore ROTATES the file's uuid (the SDK sets
 	// file.uuid = version.uuid), so item.data.uuid is now the NEW uuid, while the
 	// file-versions screen queries by the PRE-rotation uuid it was opened with (route
-	// param, never re-set). Writing to the new key would land on an unobserved cache
-	// entry, leaving the restored version on screen until a manual refetch.
+	// param, never re-set).
 	// (deleteVersion below does NOT rotate the uuid, so its item.data.uuid key is correct.)
-	driveItemVersionsQueryUpdate({
-		params: {
-			uuid: previousUuid
-		},
-		updater: prev => prev.filter(v => v.uuid !== version.uuid)
+	dropFileVersion({
+		fileUuid: previousUuid,
+		versionUuid: version.uuid
 	})
 
 	// Re-point an open drive preview from the old uuid to the restored file, so it
@@ -229,20 +238,25 @@ export async function deleteVersion({ item, version }: { item: DriveItem; versio
 		throw new Error("Invalid item type")
 	}
 
+	// The server deletes whatever the uuid names, the live file included, and nothing brings it back. A version
+	// restored elsewhere since it was picked is that file, and gone from the list.
+	if (
+		version.uuid === item.data.uuid ||
+		!(await driveItemVersionsQueryReadCurrent({ uuid: item.data.uuid })).some(listed => listed.uuid === version.uuid)
+	) {
+		throw new Error(i18n.t("remote_change_title"))
+	}
+
 	const { authedSdkClient } = await auth.getSdkClients()
 
 	await authedSdkClient.deleteFileVersion(version)
 
 	forgetFoundTracks(version.uuid)
 
-	driveItemVersionsQueryUpdate({
-		params: {
-			uuid: item.data.uuid
-		},
-		updater: prev => prev.filter(v => v.uuid !== version.uuid)
+	// Purged from any active selection too, so the header count and a later bulk-delete can't reference
+	// a UUID that no longer exists.
+	dropFileVersion({
+		fileUuid: item.data.uuid,
+		versionUuid: version.uuid
 	})
-
-	// Purge the deleted version from any active selection so the header count and
-	// a later bulk-delete can't reference a UUID that no longer exists.
-	useFileVersionsStore.getState().setSelectedVersions(prev => prev.filter(v => v.uuid !== version.uuid))
 }

@@ -10,7 +10,8 @@ import { Fragment } from "react"
 import { useTranslation } from "react-i18next"
 import { useResolveClassNames } from "@/hooks/useResolveClassNames"
 import { run, formatBytes } from "@filen/shared"
-import useDriveItemVersionsQuery from "@/features/drive/queries/useDriveItemVersions.query"
+import useDriveItemVersionsQuery, { BASE_QUERY_KEY } from "@/features/drive/queries/useDriveItemVersions.query"
+import useFileSuperseded from "@/features/drive/hooks/useFileSuperseded"
 import VirtualList from "@/components/ui/virtualList"
 import { simpleDate } from "@/lib/time"
 import drive from "@/features/drive/drive"
@@ -28,25 +29,26 @@ import EllipsisMenuTrigger from "@/components/ui/ellipsisMenuTrigger"
 import ListRow from "@/components/ui/listRow"
 import useIsOnline from "@/hooks/useIsOnline"
 import useClearSelectionOnFocusChange from "@/hooks/useClearSelectionOnFocusChange"
+import useRefetchAfterSocketGap from "@/hooks/useRefetchAfterSocketGap"
 import logger from "@/lib/logger"
 
 const clearSelectedVersions = () => useFileVersionsStore.getState().clearSelectedVersions()
 
-const Version = ({ version, item }: { version: FileVersion; item: DriveItem }) => {
+// What is ticked among the listed versions: the store can hold one the list no longer shows.
+function selectedAmong(versions: readonly FileVersion[], selected: readonly FileVersion[]): FileVersion[] {
+	return selected.length === 0 ? [] : versions.filter(version => selected.some(v => v.uuid === version.uuid))
+}
+
+const Version = ({ version, item, selecting }: { version: FileVersion; item: DriveItem; selecting: boolean }) => {
 	const { t } = useTranslation()
 	const isSelected = useFileVersionsStore(useShallow(state => state.selectedVersions.some(v => v.uuid === version.uuid)))
-	const areVersionsSelected = useFileVersionsStore(useShallow(state => state.selectedVersions.length > 0))
 
 	return (
 		<ListRow
 			separator={true}
-			selectable={areVersionsSelected}
+			selectable={selecting}
 			selected={isSelected}
-			onPress={() => {
-				if (areVersionsSelected) {
-					useFileVersionsStore.getState().toggleSelectedVersion(version)
-				}
-			}}
+			onPress={selecting ? () => useFileVersionsStore.getState().toggleSelectedVersion(version) : undefined}
 			title={simpleDate(Number(version.timestamp))}
 			subtitle={formatBytes(Number(version.size))}
 			trailing={
@@ -101,7 +103,7 @@ const FileVersionsHeader = ({ versions, item }: { versions: FileVersion[]; item:
 	const textForeground = useResolveClassNames("text-foreground")
 	const dismiss = useDismissStack()
 	const isOnline = useIsOnline()
-	const selectedVersions = useFileVersionsStore(useShallow(state => state.selectedVersions))
+	const selectedVersions = selectedAmong(versions, useFileVersionsStore(useShallow(state => state.selectedVersions)))
 
 	const inSelectionMode = selectedVersions.length > 0
 
@@ -212,10 +214,19 @@ const FileVersions = () => {
 		}
 	)
 
+	// Whatever the socket sent while down was missed: a version restored elsewhere meanwhile is still listed.
+	useRefetchAfterSocketGap({
+		enabled: item?.type === "file",
+		reads: [{ queryKey: [BASE_QUERY_KEY, { uuid: item?.data.uuid ?? "" }], read: driveItemVersionsQuery.refetch }]
+	})
+
+	const superseded = useFileSuperseded(item)
+
 	const versions =
 		driveItemVersionsQuery.data && item
 			? driveItemVersionsQuery.data.filter(version => version.uuid !== item.data.uuid)
 			: []
+	const selecting = useFileVersionsStore(state => state.selectedVersions.some(selected => versions.some(v => v.uuid === selected.uuid)))
 
 	if (!item || item.type !== "file") {
 		return <DismissStack />
@@ -223,6 +234,7 @@ const FileVersions = () => {
 
 	return (
 		<Fragment>
+			{superseded && <DismissStack />}
 			<FileVersionsHeader
 				versions={versions}
 				item={item}
@@ -264,6 +276,7 @@ const FileVersions = () => {
 							<Version
 								version={version}
 								item={item}
+								selecting={selecting}
 							/>
 						)
 					}}

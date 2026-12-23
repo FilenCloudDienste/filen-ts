@@ -1,4 +1,5 @@
 import { vi, describe, it, expect, beforeEach } from "vitest"
+import type { DriveRemoval } from "@/features/drive/driveRemovals"
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
 
 const { mockMarkDirectorySizesStale } = vi.hoisted(() => ({ mockMarkDirectorySizesStale: vi.fn() }))
@@ -145,7 +146,11 @@ const {
 			forgetItem: mockCacheForgetItem,
 			cacheNewFile: vi.fn(),
 			cacheNewNormalDir: vi.fn(),
+			cacheDriveItem: vi.fn(),
 			directoryUuidToAnyNormalDir: new Map(),
+			directoryUuidToAnySharedDirWithContext: new Map(),
+			fileUuidToNormalFile: new Map(),
+			getNormalDir: vi.fn(),
 			rootUuid: null as string | null
 		},
 		mockUnwrapParentUuid: vi.fn().mockReturnValue("parent-uuid-0001"),
@@ -193,18 +198,29 @@ const { mockRemoveDirectoryFromPhotos, mockBatcherFlushNow } = vi.hoisted(() => 
 	mockBatcherFlushNow: vi.fn()
 }))
 
-vi.mock("@/features/drive/socketCreateBatcher", () => ({
-	default: {
-		flushNow: mockBatcherFlushNow,
-		enqueue: vi.fn()
+// Outside a window: a removal flushes the creates before it and applies at once.
+vi.mock("@/features/drive/socketCreateBatcher", async () => {
+	const { applyDriveRemovals } = await import("@/features/drive/driveRemovals")
+
+	return {
+		default: {
+			flushNow: mockBatcherFlushNow,
+			enqueue: vi.fn(),
+			remove: (removal: DriveRemoval) => {
+				mockBatcherFlushNow()
+				applyDriveRemovals([removal])
+			}
+		}
 	}
-}))
+})
 
 vi.mock("@/features/drive/queries/useDriveItems.query", () => ({
 	driveItemsQueryUpdate: mockDriveItemsQueryUpdate,
 	driveItemsQueryUpdateRoot: (type: string, updater: unknown) =>
 		mockDriveItemsQueryUpdate({ params: { path: { type, uuid: null } }, updater }),
 	driveItemsQueryUpdateGlobal: mockDriveItemsQueryUpdateGlobal,
+	driveItemsQueryUpdateForPhotos: vi.fn(),
+	driveItemsQueryMoveFileInPhotos: vi.fn(),
 	driveItemsQueryUpdateForNormalParent: mockDriveItemsQueryUpdateForNormalParent,
 	driveItemsQueryGet: mockDriveItemsQueryGet,
 	driveItemsQueryRemoveDirectoryFromPhotos: mockRemoveDirectoryFromPhotos,
@@ -212,6 +228,8 @@ vi.mock("@/features/drive/queries/useDriveItems.query", () => ({
 }))
 
 vi.mock("@/features/drive/queries/useDriveItemVersions.query", () => ({
+	driveItemVersionsQueryInvalidate: vi.fn(),
+	driveItemVersionsQueryReadCurrent: vi.fn(),
 	driveItemVersionsQueryUpdate: vi.fn()
 }))
 

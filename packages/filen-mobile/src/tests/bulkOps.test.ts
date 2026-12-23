@@ -25,6 +25,7 @@ vi.mock("@/lib/prompts", () => ({
 }))
 
 import { runBulk } from "@/lib/bulkOps"
+import events from "@/lib/events"
 
 type Item = { id: string }
 
@@ -380,5 +381,31 @@ describe("runBulk — background mode", () => {
 		expect(op).not.toHaveBeenCalled()
 		expect(clearSelection).not.toHaveBeenCalled()
 		expect(mockRunWithLoading).not.toHaveBeenCalled()
+	})
+
+	it.each([
+		["succeeded", async () => undefined],
+		["failed", async () => Promise.reject(new Error("boom"))]
+	])("says it settled once the ops %s, the overlay still up", async (_name, op) => {
+		const order: string[] = []
+		const subscription = events.subscribe("bulkActionSettled", () => {
+			order.push("settled")
+		})
+
+		mockRunWithLoading.mockImplementationOnce(async (fn: () => Promise<unknown>) => {
+			const success = await fn().then(
+				() => true,
+				() => false
+			)
+
+			order.push("overlay down")
+
+			return { success, error: undefined }
+		})
+
+		await runBulk({ items: [item1, item2], op, clearSelection: vi.fn() })
+		subscription.remove()
+
+		expect(order).toEqual(["settled", "overlay down"])
 	})
 })

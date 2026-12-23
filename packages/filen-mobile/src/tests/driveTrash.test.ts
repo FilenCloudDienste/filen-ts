@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach } from "vitest"
+import { vi, describe, it, expect, beforeEach, afterEach } from "vitest"
 
 // ---------------------------------------------------------------------------
 // Hoisted state
@@ -13,6 +13,10 @@ const {
 	mockDeleteDirPermanently,
 	mockDriveItemsQueryUpdateForNormalParent,
 	mockDriveItemsQueryUpdate,
+	mockDriveItemsQueryUpdateGlobal,
+	mockDriveItemsQueryGet,
+	mockDriveItemVersionsQueryReadCurrent,
+	mockDriveItemVersionsQueryInvalidate,
 	mockDriveItemVersionsQueryUpdate,
 	mockCacheNewFile,
 	mockCacheForgetItem,
@@ -28,6 +32,10 @@ const {
 	mockDeleteDirPermanently: vi.fn().mockResolvedValue(undefined),
 	mockDriveItemsQueryUpdateForNormalParent: vi.fn(),
 	mockDriveItemsQueryUpdate: vi.fn(),
+	mockDriveItemsQueryUpdateGlobal: vi.fn(),
+	mockDriveItemsQueryGet: vi.fn(),
+	mockDriveItemVersionsQueryReadCurrent: vi.fn(),
+	mockDriveItemVersionsQueryInvalidate: vi.fn(),
 	mockDriveItemVersionsQueryUpdate: vi.fn(),
 	mockCacheNewFile: vi.fn(),
 	mockCacheForgetItem: vi.fn(),
@@ -75,22 +83,28 @@ vi.mock("@/lib/sdkUnwrap", () => ({
 }))
 
 vi.mock("@/features/drive/queries/useDriveItems.query", () => ({
-	driveItemsQueryUpdateGlobal: vi.fn(),
+	driveItemsQueryUpdateGlobal: mockDriveItemsQueryUpdateGlobal,
+	driveItemsQueryUpdateForPhotos: vi.fn(),
 	driveItemsQueryUpdate: mockDriveItemsQueryUpdate,
 	driveItemsQueryUpdateRoot: (type: string, updater: unknown) =>
 		mockDriveItemsQueryUpdate({ params: { path: { type, uuid: null } }, updater }),
 	driveItemsQueryUpdateForNormalParent: mockDriveItemsQueryUpdateForNormalParent,
-	driveItemsQueryGet: vi.fn(),
+	driveItemsQueryGet: mockDriveItemsQueryGet,
 	driveItemsQueryRemoveDirectoryFromPhotos: vi.fn(),
 	driveItemsQueryRemoveDirectoryDescendantsFromRoots: vi.fn()
 }))
 
 vi.mock("@/features/drive/queries/useDriveItemVersions.query", () => ({
+	driveItemVersionsQueryReadCurrent: mockDriveItemVersionsQueryReadCurrent,
+	driveItemVersionsQueryInvalidate: mockDriveItemVersionsQueryInvalidate,
 	driveItemVersionsQueryUpdate: mockDriveItemVersionsQueryUpdate
 }))
 
+vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
+
 vi.mock("@/lib/cache", () => ({
 	default: {
+		rootUuid: "root-1",
 		cacheNewFile: mockCacheNewFile,
 		cacheNewNormalDir: vi.fn(),
 		forgetItem: mockCacheForgetItem
@@ -100,6 +114,7 @@ vi.mock("@/lib/cache", () => ({
 vi.mock("@filen/sdk-rs", () => ({}))
 
 import { restoreFileVersion, deleteVersion, deletePermanently, emptyTrash, restore } from "@/features/drive/driveTrash"
+import socketCreateBatcher from "@/features/drive/socketCreateBatcher"
 import events from "@/lib/events"
 import useFileVersionsStore from "@/features/drive/store/useFileVersions.store"
 import type { DriveItem } from "@/types"
@@ -126,6 +141,9 @@ beforeEach(() => {
 	vi.clearAllMocks()
 
 	useFileVersionsStore.getState().clearSelectedVersions()
+	// Closes the window the previous test's removal opened.
+	socketCreateBatcher.flushNow()
+	vi.clearAllMocks()
 
 	mockGetSdkClients.mockResolvedValue({
 		authedSdkClient: {
@@ -143,6 +161,7 @@ beforeEach(() => {
 	mockRestoreFile.mockResolvedValue({ uuid: "file-1", region: "us" })
 	mockRestoreFileVersion.mockResolvedValue({ uuid: "file-1", region: "us" })
 	mockDeleteFileVersion.mockResolvedValue(undefined)
+	mockDriveItemVersionsQueryReadCurrent.mockResolvedValue([makeVersion("ver-del"), makeVersion("version-1")])
 	mockDeleteFilePermanently.mockResolvedValue(undefined)
 	mockDeleteDirPermanently.mockResolvedValue(undefined)
 })
@@ -182,6 +201,74 @@ describe("restoreFileVersion — versions list cache update", () => {
 		expect(mockDriveItemVersionsQueryUpdate).toHaveBeenCalledTimes(1)
 		// Must be the screen's key ("file-1"), NOT the post-rotation uuid ("ver-old").
 		expect(mockDriveItemVersionsQueryUpdate.mock.calls[0]?.[0]?.params).toEqual({ uuid: "file-1" })
+	})
+})
+
+// The restored version is the live file from then on: left selected, "Delete selected" deletes the file.
+describe("restoreFileVersion — selection purge", () => {
+	it("removes the restored version from selectedVersions, leaving others intact", async () => {
+		useFileVersionsStore.getState().setSelectedVersions([makeVersion("ver-old"), makeVersion("ver-keep")])
+
+		await restoreFileVersion({ item: fileItem, version: makeVersion("ver-old") })
+
+		expect(useFileVersionsStore.getState().selectedVersions.map(v => v.uuid)).toEqual(["ver-keep"])
+	})
+
+	it("does so when the call fails too, which it can after the restore landed, and has the list read again", async () => {
+		useFileVersionsStore.getState().setSelectedVersions([makeVersion("ver-old"), makeVersion("ver-keep")])
+		mockRestoreFileVersion.mockRejectedValueOnce(new Error("touch failed"))
+
+		await expect(restoreFileVersion({ item: fileItem, version: makeVersion("ver-old") })).rejects.toThrow("touch failed")
+
+		expect(useFileVersionsStore.getState().selectedVersions.map(v => v.uuid)).toEqual(["ver-keep"])
+		expect(mockDriveItemVersionsQueryInvalidate).toHaveBeenCalledExactlyOnceWith({ uuid: "file-1" })
+	})
+})
+
+// ---------------------------------------------------------------------------
+// deleteVersion must refuse the live file: the server deletes whatever the uuid names
+// ---------------------------------------------------------------------------
+
+describe("deleteVersion — live version guard", () => {
+	afterEach(() => {
+		mockDriveItemsQueryGet.mockReset()
+	})
+
+	async function refused(uuid: string, reason: string): Promise<void> {
+		await expect(deleteVersion({ item: fileItem, version: makeVersion(uuid) })).rejects.toThrow(reason)
+		expect(mockDeleteFileVersion).not.toHaveBeenCalled()
+	}
+
+	it("refuses the file's own uuid, which the server lists too", async () => {
+		mockDriveItemVersionsQueryReadCurrent.mockResolvedValue([makeVersion("file-1")])
+
+		await refused("file-1", "remote_change_title")
+	})
+
+	it("refuses a version that left the file's versions since it was picked", async () => {
+		mockDriveItemVersionsQueryReadCurrent.mockResolvedValue([makeVersion("ver-2")])
+
+		await refused("ver-1", "remote_change_title")
+		expect(mockDriveItemVersionsQueryReadCurrent).toHaveBeenCalledExactlyOnceWith({ uuid: "file-1" })
+	})
+
+	it("deletes nothing when the versions cannot be read", async () => {
+		mockDriveItemVersionsQueryReadCurrent.mockRejectedValue(new Error("offline"))
+
+		await refused("ver-1", "offline")
+	})
+
+	// A listing nobody has opened since an edit elsewhere still shows the version it replaced as the file.
+	it("deletes an old version that a listing of the directory still shows", async () => {
+		mockDriveItemsQueryGet.mockReturnValue([{ data: { uuid: "ver-1" } }])
+		mockDriveItemVersionsQueryReadCurrent.mockResolvedValue([makeVersion("file-1"), makeVersion("ver-1")])
+
+		await deleteVersion({
+			item: { ...fileItem, data: { ...fileItem.data, parent: "root-1" } } as unknown as DriveItem,
+			version: makeVersion("ver-1")
+		})
+
+		expect(mockDeleteFileVersion).toHaveBeenCalledOnce()
 	})
 })
 

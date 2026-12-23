@@ -1,4 +1,5 @@
 import { vi, describe, it, expect, beforeEach } from "vitest"
+import type { DriveRemoval } from "@/features/drive/driveRemovals"
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
 
 const {
@@ -26,12 +27,19 @@ const {
 		}
 	})
 
-vi.mock("@/features/drive/socketCreateBatcher", () => ({
-	default: {
-		enqueue: mockEnqueue,
-		flushNow: mockFlushNow
+// Outside a window: a removal applies at once.
+vi.mock("@/features/drive/socketCreateBatcher", async () => {
+	const { applyDriveRemovals } = await import("@/features/drive/driveRemovals")
+
+	return {
+		default: {
+			enqueue: mockEnqueue,
+			flushNow: mockFlushNow,
+			flushCreates: mockFlushNow,
+			remove: (removal: DriveRemoval) => applyDriveRemovals([removal])
+		}
 	}
-}))
+})
 
 vi.mock("@/features/drive/queries/useDirectorySize.query", () => ({
 	markDirectorySizesStale: mockMarkDirectorySizesStale
@@ -84,6 +92,7 @@ vi.mock("@/features/drive/queries/useDriveItems.query", () => ({
 		mockDriveItemsQueryUpdate({ params: { path: { type, uuid: null } }, updater }),
 	driveItemsQueryUpdateForNormalParent: mockDriveItemsQueryUpdateForNormalParent,
 	driveItemsQueryUpdateForPhotos: vi.fn(),
+	driveItemsQueryMoveFileInPhotos: vi.fn(),
 	driveItemsQueryRemoveDirectoryFromPhotos: mockRemoveDirectoryFromPhotos,
 	driveItemsQueryRemoveDirectoryDescendantsFromRoots: mockRemoveDirectoryDescendantsFromRoots,
 	driveItemsQueryInvalidateAfterDeleteAll: mockInvalidateAfterDeleteAll,

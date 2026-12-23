@@ -8,6 +8,8 @@ import {
 	driveItemsQueryUpdateForRecents
 } from "@/features/drive/queries/useDriveItems.query"
 import { markDirectorySizesStale } from "@/features/drive/queries/useDirectorySize.query"
+import { applyDriveRemovals, type DriveRemoval } from "@/features/drive/driveRemovals"
+import events from "@/lib/events"
 import logger from "@/lib/logger"
 
 export const SOCKET_CREATE_FLUSH_MS = 250
@@ -23,8 +25,13 @@ type PendingCreate = {
 // and queued for persisting) the whole parent listing, Photos and Recents — O(k·n) for k creates into
 // a listing of n. Pending items live at most one window; every other drive event flushes them first so
 // a remove, move or trash never lands before the create it follows.
+//
+// Removals are batched the same way, in the same order: a bulk trash or delete here, whose socket events
+// arrive one by one before the bulk reply, or one on another device. The first applies at once and opens a
+// window for those that follow. Creates and removals are never queued together: each flushes the other.
 export class SocketCreateBatcher {
 	private pending = new Map<string, Map<string, PendingCreate>>()
+	private removals: DriveRemoval[] = []
 	private timer: ReturnType<typeof setTimeout> | null = null
 	// Set by discard, never cleared: logout ends in a JS reload.
 	private closed = false
@@ -32,6 +39,10 @@ export class SocketCreateBatcher {
 	public enqueue({ parentUuid, item, recent }: { parentUuid: string; item: DriveItem; recent: boolean }): void {
 		if (this.closed) {
 			return
+		}
+
+		if (this.removals.length > 0) {
+			this.flushNow()
 		}
 
 		let byUuid = this.pending.get(parentUuid)
@@ -48,13 +59,44 @@ export class SocketCreateBatcher {
 			recent
 		})
 
-		if (!this.timer) {
-			this.timer = setTimeout(() => {
-				this.timer = null
+		this.openWindow()
+	}
 
-				this.flushNow()
-			}, SOCKET_CREATE_FLUSH_MS)
+	// What reads the caches for the removed item, or cleans up after it, runs once creates are flushed.
+	public remove(removal: DriveRemoval): void {
+		if (this.closed) {
+			return
 		}
+
+		this.flushCreates()
+
+		if (this.timer) {
+			this.removals.push(removal)
+
+			return
+		}
+
+		this.applyRemovals([removal])
+		this.openWindow()
+	}
+
+	public flushCreates(): void {
+		if (this.pending.size > 0) {
+			this.flushNow()
+		}
+	}
+
+	private openWindow(): void {
+		this.timer ??= setTimeout(() => {
+			const removing = this.removals.length > 0
+
+			this.flushNow()
+
+			// More of a run of removals may follow: they wait for the next window's end.
+			if (removing) {
+				this.openWindow()
+			}
+		}, SOCKET_CREATE_FLUSH_MS)
 	}
 
 	public flushNow(): void {
@@ -64,7 +106,19 @@ export class SocketCreateBatcher {
 			this.timer = null
 		}
 
-		if (this.closed || this.pending.size === 0) {
+		if (this.closed) {
+			return
+		}
+
+		if (this.removals.length > 0) {
+			const removals = this.removals
+
+			this.removals = []
+
+			this.applyRemovals(removals)
+		}
+
+		if (this.pending.size === 0) {
 			return
 		}
 
@@ -92,6 +146,15 @@ export class SocketCreateBatcher {
 		}
 
 		this.pending = new Map()
+		this.removals = []
+	}
+
+	private applyRemovals(removals: DriveRemoval[]): void {
+		try {
+			applyDriveRemovals(removals)
+		} catch (e) {
+			logger.error("drive-socket", "applying batched removals failed", { error: e })
+		}
 	}
 
 	private apply(pending: Map<string, Map<string, PendingCreate>>): void {
@@ -149,5 +212,10 @@ export class SocketCreateBatcher {
 }
 
 const socketCreateBatcher = new SocketCreateBatcher()
+
+// What a bulk run removed is gone from the listings before its overlay is.
+events.subscribe("bulkActionSettled", () => {
+	socketCreateBatcher.flushNow()
+})
 
 export default socketCreateBatcher

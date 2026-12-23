@@ -53,13 +53,16 @@ vi.mock("@/features/drive/queries/useDriveItems.query", () => ({
 	driveItemsQueryUpdateRoot: vi.fn(),
 	driveItemsQueryUpdateForNormalParent: vi.fn(),
 	driveItemsQueryUpdateForPhotos: vi.fn(),
+	driveItemsQueryMoveFileInPhotos: vi.fn(),
 	driveItemsQueryRemoveDirectoryFromPhotos: vi.fn(),
 	driveItemsQueryRemoveDirectoryDescendantsFromRoots: vi.fn(),
 	driveItemsQueryInvalidateAfterDeleteAll: vi.fn(),
 	driveItemsQueryMarkAllStale: vi.fn()
 }))
 vi.mock("@/features/drive/queries/useDirectorySize.query", () => ({ markDirectorySizesStale: vi.fn() }))
-vi.mock("@/features/drive/socketCreateBatcher", () => ({ default: { enqueue: vi.fn(), flushNow: vi.fn() } }))
+vi.mock("@/features/drive/socketCreateBatcher", () => ({
+	default: { enqueue: vi.fn(), flushNow: vi.fn(), flushCreates: vi.fn(), remove: vi.fn() }
+}))
 vi.mock("@/features/drive/store/useDrive.store", () => ({ default: { getState: () => ({ removeFromSelection: vi.fn() }) } }))
 
 import events from "@/lib/events"

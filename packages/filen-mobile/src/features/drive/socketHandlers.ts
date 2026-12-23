@@ -12,10 +12,12 @@ import {
 } from "@/features/drive/queries/useDriveItems.query"
 import { unwrapParentUuid, unwrapFileMeta, unwrappedFileIntoDriveItem, unwrapDirMeta, unwrappedDirIntoDriveItem } from "@/lib/sdkUnwrap"
 import { applyMembershipPatch, upsertItem } from "@filen/shared"
+import { replaceMovedItem, replaceSupersededVersion } from "@/features/drive/driveListingPatches"
 import cache from "@/lib/cache"
 import useDriveStore from "@/features/drive/store/useDrive.store"
 import { markDirectorySizesStale } from "@/features/drive/queries/useDirectorySize.query"
 import socketCreateBatcher from "@/features/drive/socketCreateBatcher"
+import type { DriveRemoval } from "@/features/drive/driveRemovals"
 import {
 	clearClipboardAfterDeleteAll,
 	dropDriveItem,
@@ -42,6 +44,15 @@ const SIZE_NEUTRAL_TAGS = new Set<DriveEvent_Tags>([
 // Applied in batches per parent (socketCreateBatcher), which also marks sizes stale once per batch.
 const BATCHED_CREATE_TAGS = new Set<DriveEvent_Tags>([DriveEvent_Tags.FileNew, DriveEvent_Tags.FolderSubCreated])
 
+// Items that only leave listings, batched as well, in order with the creates.
+const BATCHED_REMOVAL_TAGS = new Set<DriveEvent_Tags>([
+	DriveEvent_Tags.FileArchived,
+	DriveEvent_Tags.FileTrash,
+	DriveEvent_Tags.FileDeletedPermanent,
+	DriveEvent_Tags.FolderTrash,
+	DriveEvent_Tags.FolderDeletedPermanent
+])
+
 // Any of these may change which directory a name lookup under the root or ".filen" finds.
 const FOLDER_STRUCTURE_TAGS = new Set<DriveEvent_Tags>([
 	DriveEvent_Tags.FolderTrash,
@@ -64,24 +75,21 @@ const UNNAMED_DELETION_TAGS = new Set<DriveEvent_Tags>([
 // A drive event the SDK couldn't read (SocketEvent_Tags.DriveMalformed): some change happened that no
 // listing got, so every listing reads again on its next mount.
 export function handleDriveMalformedEvent(): void {
+	// As for every other event: what is queued must not land on a listing read after this one.
+	socketCreateBatcher.flushNow()
 	clearDotFilenDirectoryMemo()
 	forgetFoundTracks()
 	driveItemsQueryMarkAllStale()
-	// An open editor, too, can no longer take its file for current: its next save checks.
+	// An open editor, too, can no longer take its file for current: its next save checks. Nor can a held list
+	// of file versions be trusted.
 	events.emit("driveChangesMissed")
 }
 
-// The item left its listing: also purged from the selection so the count, select-all toggle and bulk ops
-// never target a ghost.
-function leaveListings(uuid: string, parentUuid: string | null | undefined): void {
-	useDriveStore.getState().removeFromSelection([uuid])
-
-	if (parentUuid) {
-		driveItemsQueryUpdateGlobal({
-			parentUuid,
-			updater: prev => prev.filter(i => i.data.uuid !== uuid)
-		})
-	}
+// The item left its listing: also purged from the selection, at once, so the count, select-all toggle and
+// bulk ops never target a ghost.
+function leaveListings(removal: DriveRemoval): void {
+	useDriveStore.getState().removeFromSelection([removal.uuid])
+	socketCreateBatcher.remove(removal)
 }
 
 // Route the listing patch via the payload item's own parent — no cache read needed; the map updater
@@ -135,8 +143,13 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 	}
 
 	if (!BATCHED_CREATE_TAGS.has(eventTag)) {
-		// Queued creates land first, so nothing this event removes, moves or edits is re-added after it.
-		socketCreateBatcher.flushNow()
+		// Queued creates land first, so nothing this event removes, moves or edits is re-added after it, and
+		// queued removals, so nothing it adds or edits is removed after it.
+		if (BATCHED_REMOVAL_TAGS.has(eventTag)) {
+			socketCreateBatcher.flushCreates()
+		} else {
+			socketCreateBatcher.flushNow()
+		}
 
 		if (!SIZE_NEUTRAL_TAGS.has(eventTag)) {
 			markDirectorySizesStale()
@@ -171,14 +184,33 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 		case DriveEvent_Tags.FileRestore: {
 			const [inner] = eventInner.inner.inner
 
+			// The file's version until now, which the restored one takes over from.
+			const supersededUuid =
+				eventInner.inner.tag === DriveEvent_Tags.FileArchiveRestored ? eventInner.inner.inner[0].currentUuid : undefined
+			// The restored version is a favourite if the file was, but its payload carries the version's own flag.
+			const favorited =
+				supersededUuid === undefined ? undefined : cache.fileUuidToNormalFile.get(supersededUuid)?.favorited
 			const unwrappedParentUuid = unwrapParentUuid(inner.file.parent)
 			// Cached so useFileUrlQuery / driveItemInfo / etc. resolve the item without a refetch.
-			const driveItem = cacheFile(inner.file)
+			const driveItem = cacheFile(favorited === undefined ? inner.file : { ...inner.file, favorited })
+
+			if (supersededUuid !== undefined) {
+				useDriveStore.getState().removeFromSelection([supersededUuid])
+			}
 
 			if (unwrappedParentUuid) {
+				if (supersededUuid !== undefined) {
+					replaceSupersededVersion({
+						previousUuid: supersededUuid,
+						item: driveItem,
+						parentUuid: unwrappedParentUuid
+					})
+				}
+
 				driveItemsQueryUpdateForNormalParent({
 					parentUuid: unwrappedParentUuid,
-					updater: prev => upsertItem(prev, driveItem)
+					updater: prev => upsertItem(prev, driveItem),
+					sharedOut: supersededUuid === undefined
 				})
 
 				// Mirror into the recursive Photos grid too — a SEPARATE virtual-root query from the parent's
@@ -186,16 +218,16 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 				// there (an unrelated file must not be inserted into this recursive query).
 				driveItemsQueryUpdateForPhotos({
 					parentUuid: unwrappedParentUuid,
-					updater: prev => [...prev.filter(i => i.data.uuid !== inner.file.uuid), driveItem]
+					updater: prev => [
+						...prev.filter(i => i.data.uuid !== inner.file.uuid && i.data.uuid !== supersededUuid),
+						driveItem
+					]
 				})
 			}
 
-			// The restored version takes over from the file's current one.
-			if (eventInner.inner.tag === DriveEvent_Tags.FileArchiveRestored) {
-				const [archiveRestored] = eventInner.inner.inner
-
-				followDriveItem(archiveRestored.currentUuid, driveItem)
-				events.emit("driveFileRevised", { item: driveItem, previousUuid: archiveRestored.currentUuid })
+			if (supersededUuid !== undefined) {
+				followDriveItem(supersededUuid, driveItem)
+				events.emit("driveFileRevised", { item: driveItem, previousUuid: supersededUuid })
 			}
 
 			// A restore leaves mtime unchanged, so it is not surfaced in Recents (a new file is, via the batcher).
@@ -215,7 +247,10 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 			// Not a forget: the file still exists in the archive listing and stays previewable there.
 			const fromCache = cache.fileUuidToNormalFile.get(inner.uuid)
 
-			leaveListings(inner.uuid, fromCache ? unwrapParentUuid(fromCache.parent) : null)
+			leaveListings({
+				uuid: inner.uuid,
+				parentUuid: fromCache ? unwrapParentUuid(fromCache.parent) : null
+			})
 
 			// Without newUuid another file replaced this one and its lineage ended; with it, the clipboard
 			// and an open editor follow the paired FileNew instead.
@@ -232,8 +267,12 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 
 			const fromCache = cache.fileUuidToNormalFile.get(inner.uuid)
 
-			leaveListings(inner.uuid, fromCache ? unwrapParentUuid(fromCache.parent) : null)
-			cache.forgetItem(inner.uuid)
+			leaveListings({
+				uuid: inner.uuid,
+				parentUuid: fromCache ? unwrapParentUuid(fromCache.parent) : null,
+				trash: "remove",
+				forget: true
+			})
 			forgetFoundTracks(inner.uuid)
 
 			// Without a stableUuid only an old version went, not the file.
@@ -250,7 +289,12 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 
 			const fromCache = cache.getNormalDir(inner.uuid)
 
-			leaveListings(inner.uuid, fromCache ? unwrapParentUuid(fromCache.parent) : null)
+			leaveListings({
+				uuid: inner.uuid,
+				parentUuid: fromCache ? unwrapParentUuid(fromCache.parent) : null,
+				trash: "remove",
+				forget: true
+			})
 
 			driveItemsQueryRemoveDirectoryFromPhotos({
 				dirUuid: inner.uuid
@@ -258,7 +302,6 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 
 			driveItemsQueryRemoveDirectoryDescendantsFromRoots(inner.uuid)
 
-			cache.forgetItem(inner.uuid)
 			dropDriveItem(inner.uuid)
 
 			break
@@ -339,6 +382,8 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 				})
 			}
 
+			replaceMovedItem({ item: driveItem, previousParentUuid: unwrappedParentUuidOld })
+
 			// As a rename: an open preview's next save lands in the new directory.
 			events.emit("driveItemUpdated", { previousUuid: inner.file.uuid, item: driveItem })
 
@@ -362,8 +407,8 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 
 			const unwrappedParentUuidOld = fromCacheOldDir ? unwrapParentUuid(fromCacheOldDir.parent) : null
 			const unwrappedParentUuidNew = unwrapParentUuid(inner.dir.parent)
-			// Cached from the payload: Dir.parent changed.
-			const driveItem = cacheDir(inner.dir)
+			// Cached from the payload: Dir.parent changed. It carries no colour (the SDK fills in the default one).
+			const driveItem = cacheDir(fromCacheOldDir ? { ...inner.dir, color: fromCacheOldDir.color } : inner.dir)
 
 			if (unwrappedParentUuidOld) {
 				driveItemsQueryUpdateForNormalParent({
@@ -384,6 +429,12 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 					previousParentUuid: unwrappedParentUuidOld
 				})
 			}
+
+			replaceMovedItem({
+				item: driveItem,
+				previousParentUuid: unwrappedParentUuidOld,
+				colorKnown: fromCacheOldDir !== undefined
+			})
 
 			followDriveItem(inner.dir.uuid, driveItem)
 
@@ -431,22 +482,16 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 				events.emit("driveFileGone", { uuid: inner.uuid, reason: "trashed", stableUuid: fromCache?.stableUuid })
 			}
 
-			leaveListings(inner.uuid, fromCache ? unwrapParentUuid(fromCache.parent) : null)
-
-			if (fromCache) {
-				// `newUuid` means this uuid was superseded by an edit on a versioning-disabled account,
-				// NOT a user trash action — the server retires the old version through the same event.
-				// Dropping the superseded row above is right either way; showing it in Trash is not,
-				// and would make every save on such an account look like the file was thrown away.
-				if (!inner.newUuid) {
-					const item = unwrappedFileIntoDriveItem(unwrapFileMeta(fromCache))
-
-					// Do NOT re-add to recents: the global removal above already
-					// removed the item from every listing including recents, which is
-					// correct — trashed files must not appear there.
-					driveItemsQueryUpdateRoot("trash", prev => [...prev.filter(i => i.data.uuid !== fromCache.uuid), item])
-				}
-			}
+			// `newUuid` means this uuid was superseded by an edit on a versioning-disabled account,
+			// NOT a user trash action — the server retires the old version through the same event.
+			// Dropping the superseded row is right either way; showing it in Trash is not, and would
+			// make every save on such an account look like the file was thrown away.
+			// A trashed file is not re-added to Recents: it must not appear there.
+			leaveListings({
+				uuid: inner.uuid,
+				parentUuid: fromCache ? unwrapParentUuid(fromCache.parent) : null,
+				trash: fromCache && !inner.newUuid ? unwrappedFileIntoDriveItem(unwrapFileMeta(fromCache)) : undefined
+			})
 
 			break
 		}
@@ -458,26 +503,21 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 
 			// The payload's `{ parent, uuid }` is enough to drop the item from its previous listing
 			// without the cache. Building the trash-listing ROW still needs the full Dir, so that half
-			// stays cache-gated (the `{ parent, uuid }` payload can't reconstruct a DriveItem).
-			leaveListings(inner.uuid, inner.parent)
+			// stays cache-gated (the `{ parent, uuid }` payload can't reconstruct a DriveItem). Not re-added
+			// to Recents, which lists files only.
+			const fromCache = cache.getNormalDir(inner.uuid)
+
+			leaveListings({
+				uuid: inner.uuid,
+				parentUuid: inner.parent,
+				trash: fromCache ? unwrappedDirIntoDriveItem(unwrapDirMeta(fromCache)) : undefined
+			})
 
 			driveItemsQueryRemoveDirectoryFromPhotos({
 				dirUuid: inner.uuid
 			})
 
 			driveItemsQueryRemoveDirectoryDescendantsFromRoots(inner.uuid)
-
-			const fromCache = cache.getNormalDir(inner.uuid)
-
-			if (fromCache) {
-				const item = unwrappedDirIntoDriveItem(unwrapDirMeta(fromCache))
-
-				// Do NOT re-add to recents: the global removal above already
-				// removed the item from every listing including recents, which is
-				// correct — trashed directories must not appear there (recents is
-				// files-only per the server contract).
-				driveItemsQueryUpdateRoot("trash", prev => [...prev.filter(i => i.data.uuid !== inner.uuid), item])
-			}
 
 			break
 		}

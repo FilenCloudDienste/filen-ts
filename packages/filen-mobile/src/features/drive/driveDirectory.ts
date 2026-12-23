@@ -4,6 +4,7 @@ import type { DriveItem } from "@/types"
 import { unwrapParentUuid } from "@/lib/sdkUnwrap"
 import { itemFromModified } from "@/features/drive/driveModified"
 import { driveItemsQueryUpdateForNormalParent, driveItemsQueryRemoveDirectoryFromPhotos } from "@/features/drive/queries/useDriveItems.query"
+import { replaceMovedItem } from "@/features/drive/driveListingPatches"
 import socketCreateBatcher from "@/features/drive/socketCreateBatcher"
 import { markDirectorySizesStale } from "@/features/drive/queries/useDirectorySize.query"
 import { upsertItem } from "@filen/shared"
@@ -86,6 +87,8 @@ export async function move({ item, newParent }: { item: DriveItem; newParent: An
 			})
 		}
 	}
+
+	replaceMovedItem({ item, previousParentUuid: unwrappedParentUuidPrevious })
 
 	// Re-point an open drive preview to the moved item. A move keeps the uuid but
 	// changes the parent, so this refreshes the preview's item — its own save then

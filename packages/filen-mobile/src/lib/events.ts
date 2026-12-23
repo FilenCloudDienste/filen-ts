@@ -36,6 +36,9 @@ export type Events = {
 	logout: void
 	showFullScreenLoadingModal: void
 	hideFullScreenLoadingModal: void
+	// A foreground bulk action finished or failed, its loading overlay still up: listing patches held back
+	// while it ran are written now.
+	bulkActionSettled: void
 	showActionSheet: ShowActionSheetOptions
 	chatConversationDeleted: {
 		uuid: string

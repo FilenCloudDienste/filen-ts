@@ -1,6 +1,7 @@
 import { run } from "@filen/shared"
 import { runWithLoading } from "@/components/ui/fullScreenLoadingModal"
 import alerts from "@/lib/alerts"
+import events from "@/lib/events"
 import { confirmPrompt } from "@/lib/promptFlow"
 import logger from "@/lib/logger"
 
@@ -91,7 +92,11 @@ export async function runBulk<T>({ items, op, clearSelection, confirm, backgroun
 	}
 
 	const result = await runWithLoading(async () => {
-		await Promise.all(items.map(item => op(item)))
+		try {
+			await Promise.all(items.map(item => op(item)))
+		} finally {
+			events.emit("bulkActionSettled")
+		}
 	})
 
 	if (!result.success) {
