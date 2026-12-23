@@ -71,7 +71,7 @@ export async function mountsDesired(config: MountsConfig, deps: DesiredDeps): Pr
 				host: serve.host,
 				port: serve.port,
 				auth,
-				tls: certificate === null ? null : { cert: certificate.cert, key: certificate.key },
+				tls: certificate === null ? null : { cert: certificate.cert, key: certificate.key, fingerprint: certificate.fingerprint },
 				readOnly: serve.readOnly
 			})
 		} catch (error) {

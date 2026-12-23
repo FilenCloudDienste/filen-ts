@@ -1,6 +1,7 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
+import { DatabaseSync } from "node:sqlite"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { JsClient } from "@filen/sdk-rs"
 import { clientsFromSession } from "../native/client.ts"
@@ -83,6 +84,110 @@ describe("openEngine", () => {
 		await expect(openEngine(fakeSdk, handle, dir, listeners)).resolves.toMatchObject({ fatal: "baselineInUse" })
 		expect(client.openSyncEngine).toHaveBeenCalledTimes(1)
 		expect(existsSync(path.join(dir, "baseline.db"))).toBe(true)
+	})
+
+	describe("an open that fails without a refusal", () => {
+		const PAGE = 8192
+		const baseline = () => path.join(dir, "baseline.db")
+		const openFailed = () => sdkError(fakeSdk.ErrorKind.Internal, "opening the sync baseline DB")
+
+		// A valid database in WAL mode, as the engine leaves one, of more than ten pages.
+		function writeBaseline(): void {
+			const db = new DatabaseSync(baseline())
+
+			db.exec(`PRAGMA page_size = ${String(PAGE)}; PRAGMA journal_mode = WAL; PRAGMA user_version = 7;
+				CREATE TABLE baseline (path TEXT PRIMARY KEY, data BLOB) WITHOUT ROWID;
+				WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+				INSERT INTO baseline SELECT 'file-' || i, zeroblob(1000) FROM n;`)
+			db.close()
+			expect(readFileSync(baseline()).length).toBeGreaterThan(10 * PAGE)
+		}
+
+		// The first open fails, a second one opens.
+		function failingOnce() {
+			const { engine } = fakeEngine()
+			let opens = 0
+
+			return { engine, ...fakeClient(() => (opens++ === 0 ? Promise.reject(openFailed()) : Promise.resolve(engine))) }
+		}
+
+		let logged: ReturnType<typeof vi.spyOn>
+
+		beforeEach(() => {
+			logged = vi.spyOn(console, "error").mockImplementation(() => undefined)
+		})
+
+		afterEach(() => {
+			logged.mockRestore()
+		})
+
+		it.each([
+			[
+				"garbage",
+				() => {
+					writeFileSync(baseline(), "x".repeat(PAGE))
+				}
+			],
+			[
+				"zero-filled",
+				() => {
+					writeFileSync(baseline(), Buffer.alloc(PAGE))
+				}
+			],
+			[
+				"intact up to a damaged later page",
+				() => {
+					writeBaseline()
+
+					const fd = openSync(baseline(), "r+")
+
+					writeSync(fd, Buffer.alloc(PAGE, 0xff), 0, PAGE, 5 * PAGE)
+					closeSync(fd)
+				}
+			]
+		])("resets a baseline that is %s", async (_name, damage) => {
+			damage()
+			writeFileSync(path.join(dir, "baseline.db-lock"), "")
+			writeFileSync(path.join(dir, "cache.db"), "x")
+
+			const { client, engine, handle } = failingOnce()
+
+			await expect(openEngine(fakeSdk, handle, dir, listeners)).resolves.toEqual({ engine, reset: true })
+			expect(client.openSyncEngine).toHaveBeenCalledTimes(2)
+			expect(["", "-wal", "-shm"].some(suffix => existsSync(baseline() + suffix))).toBe(false)
+			expect(existsSync(path.join(dir, "baseline.db-lock"))).toBe(true)
+			expect(existsSync(path.join(dir, "cache.db"))).toBe(true)
+			expect(logged).toHaveBeenCalledTimes(1)
+		})
+
+		it("keeps a healthy baseline and stays fatal", async () => {
+			writeBaseline()
+
+			const before = readFileSync(baseline())
+			const { client, handle } = failingOnce()
+
+			await expect(openEngine(fakeSdk, handle, dir, listeners)).resolves.toMatchObject({ fatal: "open" })
+			expect(client.openSyncEngine).toHaveBeenCalledTimes(1)
+			expect(readFileSync(baseline()).equals(before)).toBe(true)
+			expect(logged).not.toHaveBeenCalled()
+		})
+
+		it("stays fatal without a baseline file, and creates none", async () => {
+			const { client, handle } = failingOnce()
+
+			await expect(openEngine(fakeSdk, handle, dir, listeners)).resolves.toMatchObject({ fatal: "open" })
+			expect(client.openSyncEngine).toHaveBeenCalledTimes(1)
+			expect(existsSync(baseline())).toBe(false)
+		})
+
+		it("gives up when the open after the reset fails too", async () => {
+			writeFileSync(baseline(), "x".repeat(PAGE))
+
+			const { client, handle } = fakeClient(() => Promise.reject(openFailed()))
+
+			await expect(openEngine(fakeSdk, handle, dir, listeners)).resolves.toMatchObject({ fatal: "open" })
+			expect(client.openSyncEngine).toHaveBeenCalledTimes(2)
+		})
 	})
 })
 

@@ -67,7 +67,7 @@ const DESIRED: NativeMountsDesired = {
 			host: "192.168.1.20",
 			port: 1800,
 			auth: { kind: "s3", accessKeyId: "AKIA0123456789ABCDEF", secretAccessKey: "a".repeat(40) },
-			tls: { cert: "/data/mounts/1/tls/s3.crt", key: "/data/mounts/1/tls/s3.key" },
+			tls: { cert: "/data/mounts/1/tls/s3.crt", key: "/data/mounts/1/tls/s3.key", fingerprint: "AA:BB" },
 			readOnly: true
 		},
 		{ protocol: "sftp", host: "::1", port: 2022, auth: BASIC, tls: null, readOnly: false },
@@ -633,7 +633,8 @@ describe("mounts", () => {
 		expect(withServe({ host: "192.168.1.20" }, 3)).toBe(false)
 		expect(withServe({ auth: BASIC }, 3)).toBe(false)
 		// TLS only where the protocol is HTTP.
-		expect(withServe({ tls: { cert: "/c", key: "/k" } }, 2)).toBe(false)
+		expect(withServe({ tls: { cert: "/c", key: "/k", fingerprint: "AA:BB" } })).toBe(true)
+		expect(withServe({ tls: { cert: "/c", key: "/k", fingerprint: "AA:BB" } }, 2)).toBe(false)
 		expect(apply({ ...DESIRED, serves: [DESIRED.serves[0], DESIRED.serves[0]] })).toBe(false)
 		expect(apply({ ...DESIRED, binary: { path: "/r", sha256: "XYZ" } })).toBe(false)
 		expect(apply({ ...DESIRED, tuning: { ...TUNING, cacheMaxGiB: 0 } })).toBe(false)
@@ -889,6 +890,9 @@ describe("transfers", () => {
 		expect(accepts(result, { ...located, name: "" })).toBe(false)
 		expect(accepts(result, { ...located, size: -1 })).toBe(false)
 		expect(accepts(result, { ...located, modified: undefined })).toBe(false)
+		// A file older than 1970.
+		expect(accepts(result, { ...located, modified: -86_400_000 })).toBe(true)
+		expect(accepts(result, { ...located, modified: -(2 ** 53) })).toBe(false)
 		expect(accepts(result, { verdict: "fileGone" })).toBe(true)
 		expect(accepts(result, { verdict: "parentGone" })).toBe(true)
 		expect(accepts(result, { verdict: "fileGone", uuid: TRANSFER_ID })).toBe(false)

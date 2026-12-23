@@ -649,7 +649,8 @@ const serveSchema = type({
 	host: listenHostSchema,
 	port: portSchema,
 	auth: serveAuthSchema,
-	tls: type({ cert: localPathSchema, key: localPathSchema, "+": "reject" }).or("null"),
+	// `fingerprint` tells a replaced certificate from the one before it at the same paths.
+	tls: type({ cert: localPathSchema, key: localPathSchema, fingerprint: "0 < string <= 256", "+": "reject" }).or("null"),
 	readOnly: "boolean",
 	"+": "reject"
 }).narrow(
@@ -926,9 +927,6 @@ export const treeEntrySchema = type({
 
 export type NativeTreeEntry = typeof treeEntrySchema.infer
 
-// A held listing not used for this long is dropped by the host (it holds file keys in memory); main forgets it then too.
-export const LISTING_TTL_MS = 30 * 60_000
-
 // SDK values of at most 16 MiB together. These narrows take the value alone: one that also takes arktype's context
 // makes every check of its schema collect errors as it goes, ~20 times slower jitless on a 10k-item call.
 function specsFit(args: { specs: NativeTransferSpec[] }): boolean {
@@ -940,7 +938,7 @@ function listItemsFit(args: { items: { ref: DesktopSdkRef }[] }): boolean {
 }
 
 // The calls that run drive transfers on real paths. transfersListTree lists each directory item once
-// (listDirRecursiveWithPaths); the host keeps the files under `listingId` until released, restarted or 30 min unused.
+// (listDirRecursiveWithPaths); the host keeps the files under `listingId` until released or restarted.
 export const TRANSFER_OPS = {
 	transfersStart: {
 		args: type({ specs: transferSpecSchema.array().moreThanLength(0).atMostLength(TRANSFER_ITEMS_MAX), "+": "reject" }).narrow(
@@ -985,7 +983,8 @@ export const TRANSFER_OPS = {
 				uuid: type(DESKTOP_OFFLINE_UUID_RE),
 				name: "0 < string <= 1024",
 				size: countSchema,
-				modified: countSchema,
+				// Negative before 1970.
+				modified: "-9007199254740991 <= number.integer <= 9007199254740991",
 				parent: type({ uuid: type(DESKTOP_OFFLINE_UUID_RE), ref: normalDirRefSchema, "+": "reject" }),
 				"+": "reject"
 			},

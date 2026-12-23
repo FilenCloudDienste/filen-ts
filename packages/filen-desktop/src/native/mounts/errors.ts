@@ -64,6 +64,12 @@ export function classifyMounts(sdk: NativeSdk, error: unknown): NativeMountsErro
 	return code === "unknown" ? { code, message: clip(inner.innerMessage() ?? inner.message()) } : { code }
 }
 
+// Whether an unmount failed because the SDK does not list the drive (any more): it takes one off its list before the
+// last step of an unmount, which can still fail.
+export function notMounted(sdk: NativeSdk, error: unknown): boolean {
+	return sdk.FilenSdkError.hasInner(error) && sdk.FilenSdkError.getInner(error).kind() === sdk.ErrorKind.InvalidState
+}
+
 // The number of files a cache-clearing refusal says are not uploaded yet; null for any other error.
 export function pendingRefusal(sdk: NativeSdk, error: unknown): number | null {
 	if (!sdk.FilenSdkError.hasInner(error)) {

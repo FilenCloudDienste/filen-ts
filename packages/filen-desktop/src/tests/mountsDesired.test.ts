@@ -44,6 +44,8 @@ describe("mountsDesired", () => {
 			["s3", "s3", null],
 			["nfs", "none", null]
 		])
+		// The fingerprint goes along, so a certificate replaced at the same paths restarts its server.
+		expect(desired.serves[0]?.tls).toEqual({ cert: "/tls/webdav.crt", key: "/tls/webdav.key", fingerprint: "AA" })
 		expect(toNativeSchema({ t: "call", id: 1, op: "mountsApply", args: { desired } })).not.toBeInstanceOf(type.errors)
 	})
 

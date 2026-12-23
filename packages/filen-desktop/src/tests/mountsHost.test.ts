@@ -8,6 +8,7 @@ import { allocatedBytes, cacheUsage } from "../native/mounts/cacheUsage.ts"
 import { classifyMounts } from "../native/mounts/errors.ts"
 import { CRASH_BACKOFF_MS, CRASH_LIMIT, createMountsHost } from "../native/mounts/host.ts"
 import { DRAIN_POLL_MS } from "../native/mounts/legacy.ts"
+import { mountedAt } from "../native/mounts/mountedAt.ts"
 import { IDLE_POLL_MS, SUBSCRIBED_POLL_MS } from "../native/mounts/stats.ts"
 import { fakeRclone, fakeSdk, rcloneError, rcloneStats, sdkError } from "./nativeFakes.ts"
 
@@ -26,7 +27,15 @@ const DESIRED: NativeMountsDesired = {
 
 const NOTHING: NativeMountsDesired = { ...DESIRED, drive: null, serves: [] }
 
-function harness(options: { verified?: boolean; verifyBinary?: () => Promise<boolean>; post?: (message: FromNative) => void } = {}) {
+function harness(
+	options: {
+		platform?: NodeJS.Platform
+		verified?: boolean
+		verifyBinary?: () => Promise<boolean>
+		mountedAt?: (dir: string) => Promise<boolean>
+		post?: (message: FromNative) => void
+	} = {}
+) {
 	const rclone = fakeRclone()
 	const posted: FromNative[] = []
 	const onAuthFailed = vi.fn()
@@ -34,9 +43,10 @@ function harness(options: { verified?: boolean; verifyBinary?: () => Promise<boo
 	const host = createMountsHost({
 		sdk: rclone.nativeSdk,
 		client: rclone.client as never,
-		platform: "darwin",
+		platform: options.platform ?? "darwin",
 		userAgent: "filen-desktop/4.0.0",
 		verifyBinary: options.verifyBinary ?? (() => Promise.resolve(options.verified ?? true)),
+		mountedAt: options.mountedAt ?? (() => Promise.resolve(false)),
 		post: message => {
 			options.post?.(message)
 			posted.push(message)
@@ -294,6 +304,76 @@ describe("mountsHost", () => {
 		expect(daemon()?.daemon.unmount).not.toHaveBeenCalled()
 	})
 
+	it("a replaced certificate at the same paths restarts only its serve", async () => {
+		const { host, daemon } = harness()
+		const secured = (fingerprint: string): NativeMountsDesired => ({
+			...DESIRED,
+			serves: [{ ...WEBDAV, tls: { cert: "/tls/webdav.crt", key: "/tls/webdav.key", fingerprint } }]
+		})
+
+		await host.ops.mountsApply({ desired: secured("AA:BB") })
+		await host.ops.mountsApply({ desired: secured("AA:BB") })
+		expect(daemon()?.daemon.startServe).toHaveBeenCalledTimes(1)
+
+		expect(states(await host.ops.mountsApply({ desired: secured("CC:DD") }))).toEqual({ drive: "running", webdav: "running" })
+		expect(daemon()?.daemon.stopServe).toHaveBeenCalledTimes(1)
+		expect(daemon()?.daemon.startServe).toHaveBeenCalledTimes(2)
+		// The SDK takes the two paths only.
+		expect(daemon()?.daemon.startServe).toHaveBeenLastCalledWith(
+			expect.objectContaining({ tls: { certPath: "/tls/webdav.crt", keyPath: "/tls/webdav.key" } })
+		)
+		expect(daemon()?.daemon.mount).toHaveBeenCalledTimes(1)
+	})
+
+	it("a server rclone took off its list counts as stopped although its stop failed", async () => {
+		const { host, daemon } = harness()
+		const off = { ...DESIRED, serves: [] }
+
+		await host.ops.mountsApply({ desired: DESIRED })
+
+		const running = daemon()
+
+		// rclone drops a server whose shutdown failed, and answers every later stop with "not found".
+		const dropped = (id: string) => {
+			if (running !== undefined) {
+				running.state.served = running.state.served.filter(serve => serve.id !== id)
+			}
+
+			return Promise.reject(sdkError(fakeSdk.ErrorKind.Io, "use of closed network connection"))
+		}
+
+		running?.daemon.stopServe.mockImplementationOnce(dropped).mockImplementationOnce(dropped)
+
+		const moved = { ...DESIRED, serves: [{ ...WEBDAV, port: 1901 }] }
+
+		expect(states(await host.ops.mountsApply({ desired: moved }))).toEqual({ drive: "running", webdav: "running" })
+		expect(states(await host.ops.mountsApply({ desired: off }))).toEqual({ drive: "running" })
+		expect(states(await host.ops.mountsApply({ desired: DESIRED }))).toEqual({ drive: "running", webdav: "running" })
+		expect(running?.daemon.stopServe).toHaveBeenCalledTimes(2)
+		expect(running?.daemon.startServe).toHaveBeenCalledTimes(3)
+	})
+
+	it("a server that did not stop, or may not have, stays in error and is stopped before it starts again", async () => {
+		const { host, daemon } = harness()
+		const off = { ...DESIRED, serves: [] }
+		const failed = sdkError(fakeSdk.ErrorKind.Io, "rclone did not answer")
+		const inError = { role: "webdav", state: "error", error: { code: "unknown", message: "rclone did not answer" } }
+
+		await host.ops.mountsApply({ desired: DESIRED })
+
+		const running = daemon()
+
+		running?.daemon.stopServe.mockRejectedValueOnce(failed).mockRejectedValueOnce(failed)
+		expect((await host.ops.mountsApply({ desired: off })).roles.find(role => role.role === "webdav")).toEqual(inError)
+
+		running?.daemon.stats.mockRejectedValueOnce(failed)
+		expect((await host.ops.mountsApply({ desired: off })).roles.find(role => role.role === "webdav")).toEqual(inError)
+
+		expect(states(await host.ops.mountsApply({ desired: DESIRED }))).toEqual({ drive: "running", webdav: "running" })
+		expect(running?.daemon.stopServe).toHaveBeenCalledTimes(3)
+		expect(running?.state.served).toHaveLength(1)
+	})
+
 	it("a drive that does not unmount stays listed in error and is stopped again on the next apply", async () => {
 		const { host, daemon } = harness()
 
@@ -309,6 +389,57 @@ describe("mountsHost", () => {
 		})
 		expect(states(await host.ops.mountsApply({ desired: { ...DESIRED, drive: null } }))).toEqual({ webdav: "running" })
 		expect(daemon()?.daemon.unmount).toHaveBeenCalledTimes(2)
+	})
+
+	it("a drive that did not unmount is unmounted before it is mounted again, and stays stoppable", async () => {
+		const { host, daemon } = harness()
+		const off = { ...DESIRED, drive: null }
+		const busy = sdkError(fakeSdk.ErrorKind.Io, "resource busy")
+
+		await host.ops.mountsApply({ desired: DESIRED })
+
+		const running = daemon()
+
+		running?.daemon.unmount.mockRejectedValueOnce(busy).mockRejectedValueOnce(busy)
+		await host.ops.mountsApply({ desired: off })
+
+		// Wanted again while it still does not unmount: it is not mounted over the old one.
+		expect((await host.ops.mountsApply({ desired: DESIRED })).roles.find(role => role.role === "drive")).toEqual({
+			role: "drive",
+			state: "error",
+			error: { code: "unknown", message: "resource busy" }
+		})
+		expect(running?.daemon.mount).toHaveBeenCalledTimes(1)
+
+		expect(states(await host.ops.mountsApply({ desired: DESIRED }))).toEqual({ drive: "running", webdav: "running" })
+		expect(running?.daemon.unmount).toHaveBeenCalledTimes(3)
+		expect(running?.daemon.mount).toHaveBeenCalledTimes(2)
+
+		expect(states(await host.ops.mountsApply({ desired: off }))).toEqual({ webdav: "running" })
+		expect(running?.daemon.unmount).toHaveBeenCalledTimes(4)
+		expect(running?.state.mounts).toEqual([])
+	})
+
+	it("a drive the SDK took off its list before its unmount failed is mounted again", async () => {
+		const { host, daemon } = harness()
+		const off = { ...DESIRED, drive: null }
+
+		await host.ops.mountsApply({ desired: DESIRED })
+
+		const running = daemon()
+
+		// The drive is gone and off the list; only the pidfile was not written.
+		running?.daemon.unmount.mockImplementationOnce((mountPoint: string) => {
+			running.state.recorded.delete(mountPoint)
+			running.state.mounts = []
+
+			return Promise.reject(sdkError(fakeSdk.ErrorKind.Io, "no space left on device"))
+		})
+
+		expect(states(await host.ops.mountsApply({ desired: off }))).toEqual({ drive: "error", webdav: "running" })
+		expect(states(await host.ops.mountsApply({ desired: DESIRED }))).toEqual({ drive: "running", webdav: "running" })
+		expect(running?.daemon.mount).toHaveBeenCalledTimes(2)
+		expect(running?.state.mounts).toEqual(["/Users/u/Filen"])
 	})
 
 	it("crash backs off and re-applies", async () => {
@@ -362,6 +493,99 @@ describe("mountsHost", () => {
 
 		expect(states(await host.ops.mountsApply({ desired: DESIRED }))).toEqual({ drive: "running", webdav: "running" })
 		expect(daemons).toHaveLength(CRASH_LIMIT + 1)
+	})
+
+	// The daemon of an applied DESIRED, crashed, with a stop that waits for `release`.
+	async function crashedDaemon(h: ReturnType<typeof harness>) {
+		await h.host.ops.mountsApply({ desired: DESIRED })
+
+		const dead = h.daemons[0]
+		let release: () => void = () => undefined
+
+		dead?.daemon.stop.mockImplementationOnce(async () => {
+			await new Promise<void>(resolve => {
+				release = resolve
+			})
+			dead.state.stopped = true
+
+			return { pendingUploads: 0, forced: false }
+		})
+		dead?.crash()
+		await vi.advanceTimersByTimeAsync(0)
+		expect(dead?.daemon.stop).toHaveBeenCalledTimes(1)
+
+		return {
+			release: () => {
+				release()
+			}
+		}
+	}
+
+	it("an apply during the backoff waits until the crashed rclone is released", async () => {
+		const h = harness()
+		const dead = await crashedDaemon(h)
+		const applied = h.host.ops.mountsApply({ desired: DESIRED })
+
+		await vi.advanceTimersByTimeAsync(CRASH_BACKOFF_MS)
+		expect(h.client.startRcloneDaemon).toHaveBeenCalledTimes(1)
+		expect(states(h.statuses().at(-1) ?? { roles: [] })).toEqual({ drive: "starting", webdav: "starting" })
+
+		dead.release()
+		expect(states(await applied)).toEqual({ drive: "running", webdav: "running" })
+		expect(h.daemons).toHaveLength(2)
+	})
+
+	it("clearCache after a crash waits until the crashed rclone is released", async () => {
+		const h = harness()
+		const dead = await crashedDaemon(h)
+
+		await h.host.ops.mountsApply({ desired: NOTHING })
+
+		const cleared = h.host.ops.clearCache({ stateDir: DESIRED.stateDir, dir: DESIRED.cacheDir })
+
+		await vi.advanceTimersByTimeAsync(0)
+		expect(h.sdk.rcloneClearCache).not.toHaveBeenCalled()
+
+		dead.release()
+		expect(await cleared).toBeNull()
+	})
+
+	it("a shutdown waits until the crashed rclone is released, and a waiting apply starts nothing", async () => {
+		const h = harness()
+		const dead = await crashedDaemon(h)
+		const applied = h.host.ops.mountsApply({ desired: DESIRED })
+		const rejected = expect(applied).rejects.toThrow()
+		let down = false
+		const shutdown = h.host.shutdown().then(() => {
+			down = true
+		})
+
+		await vi.advanceTimersByTimeAsync(CRASH_BACKOFF_MS)
+		expect(down).toBe(false)
+
+		dead.release()
+		await shutdown
+		await rejected
+		expect(h.daemons).toHaveLength(1)
+	})
+
+	it("a crashed rclone that fails to stop is logged and does not hold back the restart", async () => {
+		const h = harness()
+
+		await h.host.ops.mountsApply({ desired: DESIRED })
+
+		const dead = h.daemons[0]
+
+		dead?.daemon.stop.mockImplementationOnce(() => {
+			dead.state.stopped = true
+
+			return Promise.reject(new Error("gone"))
+		})
+		dead?.crash()
+		await vi.advanceTimersByTimeAsync(CRASH_BACKOFF_MS)
+
+		expect(h.daemons).toHaveLength(2)
+		expect(h.warn).toHaveBeenCalledWith("mounts: the crashed rclone was not released cleanly: gone")
 	})
 
 	it("no polling while idle and unsubscribed", async () => {
@@ -434,6 +658,130 @@ describe("mountsHost", () => {
 		// The next apply mounts it again.
 		expect(states(await host.ops.mountsApply({ desired: DESIRED }))).toEqual({ drive: "running", webdav: "running" })
 		expect(running?.daemon.mount).toHaveBeenCalledTimes(2)
+	})
+
+	it("retryFailed mounts a lost drive again; it can be switched off and on after that", async () => {
+		const { host, daemon, statuses } = harness()
+
+		await host.ops.mountsApply({ desired: DESIRED })
+
+		const running = daemon()
+		const eject = async () => {
+			if (running !== undefined) {
+				running.state.mounts = []
+			}
+
+			await vi.advanceTimersByTimeAsync(IDLE_POLL_MS)
+			expect(states(statuses().at(-1) ?? { roles: [] })).toEqual({ drive: "error", webdav: "running" })
+		}
+
+		await eject()
+		await host.retryFailed()
+		expect(states(statuses().at(-1) ?? { roles: [] })).toEqual({ drive: "running", webdav: "running" })
+		expect(running?.daemon.unmount).toHaveBeenCalledTimes(1)
+
+		await eject()
+		expect(states(await host.ops.mountsApply({ desired: { ...DESIRED, drive: null } }))).toEqual({ webdav: "running" })
+		expect(states(await host.ops.mountsApply({ desired: DESIRED }))).toEqual({ drive: "running", webdav: "running" })
+		expect(running?.daemon.mount).toHaveBeenCalledTimes(3)
+	})
+
+	it("a lost drive whose mount point something else took can be moved and switched off, and comes back once it is free", async () => {
+		const { host, daemon, warn } = harness({ platform: "win32" })
+		const at = (mountPoint: string) => ({ ...DESIRED, drive: { mountPoint, readOnly: false } })
+
+		await host.ops.mountsApply({ desired: at("X:") })
+
+		const running = daemon()
+
+		if (running !== undefined) {
+			running.state.mounts = []
+			running.state.taken.add("X:")
+		}
+
+		await vi.advanceTimersByTimeAsync(IDLE_POLL_MS)
+
+		// Neither touches what is at the mount point now.
+		expect(states(await host.ops.mountsApply({ desired: at("Y:") }))).toEqual({ drive: "running", webdav: "running" })
+		expect(states(await host.ops.mountsApply({ desired: { ...DESIRED, drive: null } }))).toEqual({ webdav: "running" })
+		expect(running?.daemon.unmount.mock.calls).toEqual([["Y:"]])
+
+		expect((await host.ops.mountsApply({ desired: at("X:") })).roles.find(role => role.role === "drive")).toEqual({
+			role: "drive",
+			state: "error",
+			error: { code: "mountPointInUse" }
+		})
+		expect(warn).toHaveBeenCalledWith("mounts: the lost drive was not released: X: was not unmounted within 5s")
+		expect(states(await host.ops.mountsApply({ desired: { ...DESIRED, drive: null } }))).toEqual({ webdav: "running" })
+
+		running?.state.taken.clear()
+		expect(states(await host.ops.mountsApply({ desired: at("X:") }))).toEqual({ drive: "running", webdav: "running" })
+		expect(running?.state.mounts).toEqual(["X:"])
+	})
+
+	it("a lost drive leaves the SDK's list at once, so that a later stop forces off nothing mounted there since", async () => {
+		const { host, daemon } = harness()
+
+		await host.ops.mountsApply({ desired: DESIRED })
+
+		const running = daemon()
+
+		if (running !== undefined) {
+			running.state.mounts = []
+		}
+
+		await vi.advanceTimersByTimeAsync(IDLE_POLL_MS)
+		expect(running?.daemon.unmount.mock.calls).toEqual([["/Users/u/Filen"]])
+		expect(running?.state.recorded.size).toBe(0)
+		expect(running?.daemon.mount).toHaveBeenCalledTimes(1)
+	})
+
+	it("a lost drive never forces off what is mounted in its place", async () => {
+		let foreign = false
+		const { host, daemon, statuses } = harness({ mountedAt: dir => Promise.resolve(foreign && dir === "/Users/u/Filen") })
+		const drive = () =>
+			statuses()
+				.at(-1)
+				?.roles.find(role => role.role === "drive")
+
+		await host.ops.mountsApply({ desired: DESIRED })
+
+		const running = daemon()
+
+		if (running !== undefined) {
+			running.state.mounts = []
+		}
+
+		// Mounted there before the loss was seen.
+		foreign = true
+		await vi.advanceTimersByTimeAsync(IDLE_POLL_MS)
+		expect(running?.daemon.unmount).not.toHaveBeenCalled()
+		await host.retryFailed()
+		expect(running?.daemon.unmount).not.toHaveBeenCalled()
+		expect(drive()).toEqual({ role: "drive", state: "error", error: { code: "mountPointInUse" } })
+
+		foreign = false
+		await host.retryFailed()
+		expect(running?.daemon.unmount).toHaveBeenCalledTimes(1)
+		expect(drive()?.state).toBe("running")
+	})
+
+	it("stats read before the drive was mounted do not report it lost", async () => {
+		const { host, daemon, statuses } = harness()
+
+		await host.ops.mountsApply({ desired: { ...DESIRED, drive: null } })
+
+		let answer: (stats: ReturnType<typeof rcloneStats>) => void = () => undefined
+
+		daemon()?.daemon.stats.mockImplementationOnce(() => new Promise(resolve => (answer = resolve)))
+
+		const early = host.ops.mountsStatus({})
+
+		await host.ops.mountsApply({ desired: DESIRED })
+		answer(rcloneStats())
+
+		expect(states(await early)).toEqual({ drive: "running", webdav: "running" })
+		expect(states(statuses().at(-1) ?? { roles: [] })).toEqual({ drive: "running", webdav: "running" })
 	})
 
 	it("auth failure revokes", async () => {
@@ -661,6 +1009,22 @@ describe("binaryCheck", () => {
 		expect(await createBinaryCheck({ platform: "linux", execPath: "/x", run, log: () => undefined })("/r")).toBe(true)
 		expect(await createBinaryCheck({ platform: "win32", execPath: "/x", run, log: () => undefined })("/r")).toBe(true)
 		expect(run).toHaveBeenCalledTimes(1)
+	})
+})
+
+describe("mountedAt", () => {
+	it.skipIf(process.platform === "win32")("tells a mount from a plain or missing directory", async () => {
+		vi.useRealTimers()
+
+		const dir = await mkdtemp(path.join(tmpdir(), "filen-mounted-at-"))
+
+		try {
+			expect(await mountedAt("/dev")).toBe(true)
+			expect(await mountedAt(dir)).toBe(false)
+			expect(await mountedAt(path.join(dir, "missing"))).toBe(false)
+		} finally {
+			await rm(dir, { recursive: true, force: true })
+		}
 	})
 })
 

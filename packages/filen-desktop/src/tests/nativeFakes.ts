@@ -286,31 +286,69 @@ export function fakeDaemon(pid: number) {
 	const exit = new Promise<RcloneExit>(resolve => {
 		ended = resolve
 	})
-	const state = { stats: rcloneStats(), mounts: [] as string[], serves: 0 }
+	// `mounts` is what rclone has mounted now. `recorded` is the SDK's own list, which only unmount takes a mount off.
+	// `taken` are mount points something else uses: the SDK cannot see its own mount go there. `served` is what rclone
+	// serves now.
+	const state = {
+		stats: rcloneStats(),
+		mounts: [] as string[],
+		recorded: new Set<string>(),
+		taken: new Set<string>(),
+		serves: 0,
+		served: [] as RcloneStats["serves"],
+		stopped: false
+	}
 	const daemon = {
 		pid: () => pid,
 		exited: () => exit,
-		stats: vi.fn(() => Promise.resolve({ ...state.stats, mounts: [...state.mounts] })),
+		stats: vi.fn(() => Promise.resolve({ ...state.stats, mounts: [...state.mounts], serves: [...state.served] })),
 		mount: vi.fn((options: { mountPoint: string }) => {
+			if (state.recorded.has(options.mountPoint)) {
+				return Promise.reject(rcloneError({ tag: "MountPointInUse" }))
+			}
+
+			state.recorded.add(options.mountPoint)
 			state.mounts.push(options.mountPoint)
 
 			return Promise.resolve({ mountPoint: options.mountPoint, provider: 0 })
 		}),
 		unmount: vi.fn((mountPoint: string) => {
+			if (!state.recorded.has(mountPoint)) {
+				return Promise.reject(sdkError(fakeSdk.ErrorKind.InvalidState, `${mountPoint} is not mounted by this rclone daemon`))
+			}
+
+			if (state.taken.has(mountPoint)) {
+				return Promise.reject(sdkError(fakeSdk.ErrorKind.Io, `${mountPoint} was not unmounted within 5s`))
+			}
+
+			state.recorded.delete(mountPoint)
 			state.mounts = state.mounts.filter(point => point !== mountPoint)
 
 			return Promise.resolve()
 		}),
-		startServe: vi.fn((options: { protocol: number; host: string; port: number }) =>
-			Promise.resolve({
+		startServe: vi.fn((options: { protocol: number; host: string; port: number }) => {
+			const serve = {
 				id: `serve-${String(++state.serves)}`,
 				protocol: options.protocol,
 				addr: `${options.host}:${String(options.port)}`
-			})
-		),
-		stopServe: vi.fn(() => Promise.resolve()),
+			}
+
+			state.served.push(serve)
+
+			return Promise.resolve(serve)
+		}),
+		stopServe: vi.fn((id: string) => {
+			if (!state.served.some(serve => serve.id === id)) {
+				return Promise.reject(sdkError(fakeSdk.ErrorKind.Io, `server with id="${id}" not found`))
+			}
+
+			state.served = state.served.filter(serve => serve.id !== id)
+
+			return Promise.resolve()
+		}),
 		serveTypes: vi.fn(() => Promise.resolve([])),
 		stop: vi.fn(() => {
+			state.stopped = true
 			ended({ tag: "Stopped" })
 
 			return Promise.resolve({ pendingUploads: 0, forced: false })
@@ -332,19 +370,29 @@ export function fakeRclone() {
 	const daemons: ReturnType<typeof fakeDaemon>[] = []
 	// What a daemon started from now on reads at first.
 	const initial = { stats: rcloneStats() }
+	// The SDK holds a cache from a daemon's start until its stop, also after rclone crashed.
+	const holders = new Map<string, ReturnType<typeof fakeDaemon>>()
+	const cacheInUse = (dir: string) => holders.get(dir)?.state.stopped === false
 	const sdk = {
 		...fakeSdk,
 		rcloneAvailableDriveLetters: vi.fn(() => Promise.resolve(["D", "X", "Z"])),
-		rcloneClearCache: vi.fn(() => Promise.resolve()),
+		rcloneClearCache: vi.fn((_stateDir: string, dir: string) =>
+			cacheInUse(dir) ? Promise.reject(rcloneError({ tag: "CacheInUse" })) : Promise.resolve()
+		),
 		rcloneForceUnmount: vi.fn(() => Promise.resolve(false)),
 		rcloneRecoverStale: vi.fn(() => Promise.resolve({ stopped: false, unmounted: [] })),
 		rcloneStopUnder: vi.fn(() => Promise.resolve(0))
 	}
 	const client = {
-		startRcloneDaemon: vi.fn(() => {
+		startRcloneDaemon: vi.fn(({ cacheDir }: { cacheDir: string }) => {
+			if (cacheInUse(cacheDir)) {
+				return Promise.reject(rcloneError({ tag: "CacheInUse" }))
+			}
+
 			const started = fakeDaemon(1000 + daemons.length)
 
 			started.state.stats = initial.stats
+			holders.set(cacheDir, started)
 			daemons.push(started)
 
 			return Promise.resolve(started.handle)
